@@ -1,8 +1,9 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The per-layer work interface (2D offload, L1/L3 boundary): each layer kind's
 // model code turns an L2 placement plus an execution shape plus routing data
-// into an ordered list of dependent stages. L3 only divides work by rates and
-// schedules stages by their dependencies: it never branches on layer kind.
+// into an ordered list of dependent stages. L3 prices compute/kernel stages
+// from measured samples and transfer stages from measured transfer rates,
+// scheduling stages by their dependencies: it never branches on layer kind.
 //
 // Layering: pure shared types and declarations only. This header holds zero
 // implementations: every formula lives next to its layer kind's model code in
@@ -136,12 +137,10 @@ struct LayerPlacementInput {
   std::optional<double> host_staging_bytes;
   std::optional<double> disk_read_bytes;
   // Explicitly measured KV access positions, where L2/backend measured each
-  // physical partition independently:
-  //   1. measured_tile_positions: distinct KV positions the GPU reads from VRAM;
-  //   2. measured_gpu_host_positions: distinct KV positions the GPU reads from host RAM over PCIe;
-  //   3. measured_cpu_positions: KV positions the CPU reads and computes on.
+  // physical host/CPU partition independently:
+  //   1. measured_gpu_host_positions: distinct KV positions the GPU reads from host RAM over PCIe;
+  //   2. measured_cpu_positions: KV positions the CPU reads and computes on.
   // Absent: that partition stays on its model/estimate and keeps its non-measurement tag.
-  std::optional<double> measured_tile_positions;
   std::optional<double> measured_gpu_host_positions;
   std::optional<double> measured_cpu_positions;
 };
@@ -151,8 +150,7 @@ struct ExecutionShape {
   int rows = 0;                 // r: the rows this pass computes
   int context_pos = 0;          // p: the first row's context position
   int rows_per_pass = 0;        // the pass width (vertical streaming chunks)
-  int attention_q_tile_rows = 0;  // kernel tiling factor for KV reuse (0: no tiling)
-  int kv_block_rows = 0;        // KV rows per fetch block (0: whole segment)
+  int attention_q_tile_rows = 0;  // kernel tiling factor for host-KV PCIe reads (0: no tiling)
   int cpu_threads = 0;          // CPU threads sharing parallel expert work
   flyx_dtype weight_dtype = FLYX_DT_BF16;
   flyx_dtype compute_dtype = FLYX_DT_BF16;
@@ -218,11 +216,9 @@ struct LayerWork {
   double cpu_attention_pairs = 0;
   // Newly produced KV write-back, counted ONCE.
   double kv_writeback_bytes = 0;
-  // Three independent physical KV read partitions (bytes):
-  //   1. gpu_vram_kv_bytes: KV the GPU reads from VRAM;
-  //   2. gpu_host_kv_bytes: KV the GPU reads from host RAM over PCIe;
-  //   3. cpu_kv_read_bytes: KV the CPU reads and computes on.
-  double gpu_vram_kv_bytes = 0;
+  // Two independent physical host/CPU KV read partitions (bytes):
+  //   1. gpu_host_kv_bytes: KV the GPU reads from host RAM over PCIe;
+  //   2. cpu_kv_read_bytes: KV the CPU reads and computes on.
   double gpu_host_kv_bytes = 0;
   double cpu_kv_read_bytes = 0;
   // Per-expert rows carried for inspection and tests.
@@ -231,15 +227,14 @@ struct LayerWork {
   // here (valid = false with an explicit error) so L3 never prices them.
   bool valid = true;
   std::string error;
-  // How the routing counts (expert_rows) and each physical KV access partition
-  // were established: a uniform prior or a modeled access pattern tags
-  // estimate and never authorizes execution; a partition tags measurement
-  // ONLY when that partition itself was observed. Modeled pair splits (and
-  // any whole-pattern summary containing an estimated partition) stay
-  // estimates.
+  // How the routing counts (expert_rows) and each physical host/CPU KV access
+  // partition were established: a uniform prior or a modeled access pattern
+  // tags estimate and never authorizes execution; a partition tags
+  // measurement ONLY when that partition itself was observed. Modeled pair
+  // splits (and any whole-pattern summary containing an estimated partition)
+  // stay estimates.
   BytesCountedBy routing_counted_by = BytesCountedBy::backend_formula;
   BytesCountedBy access_pattern_counted_by = BytesCountedBy::backend_formula;
-  BytesCountedBy device_access_counted_by = BytesCountedBy::backend_formula;
   BytesCountedBy host_access_counted_by = BytesCountedBy::backend_formula;
   BytesCountedBy cpu_access_counted_by = BytesCountedBy::backend_formula;
   // The execution shape this work prices: rows and first context position.

@@ -168,12 +168,11 @@ int work_hc_scatter(WorkContext& ctx, int dep, const char* id) {
 
 namespace {
 
-// Shared attention traffic: per-row pair spans plus the device/host/CPU
-// split of the read range. QSA overrides the traffic model below.
+// Shared attention traffic: per-row pair spans plus the host/PCIe and CPU
+// partitions of the read range. QSA overrides the traffic model below.
 struct AttnTraffic {
   double gpu_pairs = 0, cpu_pairs = 0;
-  int read_lo = 0, read_hi = 0;
-  double device_read = 0, host_read = 0, cpu_read_pos = 0;
+  double host_read = 0, cpu_read_pos = 0;
 };
 
 AttnTraffic gqa_traffic(const interfaces::LayerWorkInput& in, const interfaces::LayerDims& dims) {
@@ -182,25 +181,18 @@ AttnTraffic gqa_traffic(const interfaces::LayerWorkInput& in, const interfaces::
   const int p = in.shape.context_pos;
   const int cb_seg = std::max(0, in.placement.cpu_kv_begin);
   const int ce_seg = std::max(cb_seg, in.placement.cpu_kv_end);
-  t.read_lo = dims.sliding_window > 0 ? std::max(0, p + 1 - dims.sliding_window) : 0;
-  t.read_hi = p + r;
-  const int distinct = std::max(0, t.read_hi - t.read_lo);
-  const int dev_hi = std::min(t.read_hi, in.placement.gpu_kv_positions);
-  const int dev_n = std::max(0, dev_hi - t.read_lo);
-  const int host_n = distinct - dev_n;
-  const int cpu_in_dev = std::max(0, std::min(dev_hi, ce_seg) - std::max(t.read_lo, cb_seg));
-  const int cpu_in_host = std::max(0, std::min(t.read_hi, ce_seg) - std::max(dev_hi, cb_seg));
-  // All three physical KV partitions are computed independently: an
+  const int read_lo = dims.sliding_window > 0 ? std::max(0, p + 1 - dims.sliding_window) : 0;
+  const int read_hi = p + r;
+  const int dev_hi = std::min(read_hi, in.placement.gpu_kv_positions);
+  const int host_lo = std::max(read_lo, dev_hi);
+  const int host_n = std::max(0, read_hi - host_lo);
+  const int cpu_in_dev = std::max(0, std::min(dev_hi, ce_seg) - std::max(read_lo, cb_seg));
+  const int cpu_in_host = std::max(0, std::min(read_hi, ce_seg) - std::max(host_lo, cb_seg));
+  // Host/PCIe and CPU physical KV partitions are computed independently: an
   // observation on one partition never skips, zeroes, or tags another.
   const int q_tile = in.shape.attention_q_tile_rows > 0 ? in.shape.attention_q_tile_rows : r;
   const double tiles = double((r + q_tile - 1) / q_tile);
-  const double device_formula = tiles * double(dev_n - cpu_in_dev);
   const double host_formula = tiles * double(host_n - cpu_in_host);
-  if (in.placement.measured_tile_positions && *in.placement.measured_tile_positions >= 0) {
-    t.device_read = *in.placement.measured_tile_positions;
-  } else {
-    t.device_read = device_formula;
-  }
   if (in.placement.measured_gpu_host_positions && *in.placement.measured_gpu_host_positions >= 0) {
     t.host_read = *in.placement.measured_gpu_host_positions;
   } else {
@@ -231,7 +223,6 @@ int emit_attention_tail(WorkContext& ctx, int front, int index, const AttnTraffi
   const int r = in.shape.rows;
   const int H = dims.hidden, nh = dims.n_heads, hd = dims.head_dim;
   const double cpu_pairs = t.cpu_pairs, gpu_pairs = t.gpu_pairs;
-  const double tiled_gpu_kv = t.device_read * kv_row;
   const double host_kv_bytes = t.host_read * kv_row;
   const double cpu_pos = t.cpu_read_pos;
 
@@ -260,7 +251,9 @@ int emit_attention_tail(WorkContext& ctx, int front, int index, const AttnTraffi
   }
   int gpu = -1;
   if (gpu_pairs > 0 || cpu_pairs == 0) {
-    gpu = add_stage(out, in, "attn_gpu", WorkStage::Device::gpu, tiled_gpu_kv + 2.0 * double(r) * double(H) * ctx.cb,
+    // GPU compute stage carries its FLOP work axis w and Q/O activations only
+    // (no modeled GPU VRAM KV read traffic).
+    gpu = add_stage(out, in, "attn_gpu", WorkStage::Device::gpu, 2.0 * double(r) * double(H) * ctx.cb,
                     4.0 * gpu_pairs * double(nh) * double(hd), in.shape.compute_dtype);
     out.stages[size_t(gpu)].reads_prior_pass_kv = true;
     out.stages[size_t(gpu)].depends_on.push_back(front);
@@ -301,25 +294,19 @@ int work_gqa_attention(WorkContext& ctx, int dep) {
   const AttnTraffic t = gqa_traffic(in, dims);
   out.gpu_attention_pairs = t.gpu_pairs;
   out.cpu_attention_pairs = t.cpu_pairs;
-  out.gpu_vram_kv_bytes = t.device_read * kv_row;
   out.gpu_host_kv_bytes = t.host_read * kv_row;
   out.cpu_kv_read_bytes = t.cpu_read_pos * kv_row;
-  // All three physical KV partitions carry independent tags: each is
+  // Both host/PCIe and CPU KV partitions carry independent tags: each is
   // measurement ONLY when that partition itself was observed.
-  const bool dev_measured =
-      (in.placement.measured_tile_positions && *in.placement.measured_tile_positions >= 0);
   const bool gpu_host_measured =
       (in.placement.measured_gpu_host_positions && *in.placement.measured_gpu_host_positions >= 0);
   const bool cpu_measured =
       (in.placement.measured_cpu_positions && *in.placement.measured_cpu_positions >= 0);
-  out.device_access_counted_by =
-      dev_measured ? interfaces::BytesCountedBy::measurement : interfaces::BytesCountedBy::backend_formula;
   out.host_access_counted_by =
       gpu_host_measured ? interfaces::BytesCountedBy::measurement : interfaces::BytesCountedBy::backend_formula;
   out.cpu_access_counted_by =
       cpu_measured ? interfaces::BytesCountedBy::measurement : interfaces::BytesCountedBy::backend_formula;
-  if (out.device_access_counted_by == interfaces::BytesCountedBy::measurement &&
-      out.host_access_counted_by == interfaces::BytesCountedBy::measurement &&
+  if (out.host_access_counted_by == interfaces::BytesCountedBy::measurement &&
       out.cpu_access_counted_by == interfaces::BytesCountedBy::measurement) {
     out.access_pattern_counted_by = interfaces::BytesCountedBy::measurement;
   } else {
@@ -413,19 +400,14 @@ int work_qsa_attention(WorkContext& ctx, int dep) {
   out.gpu_attention_pairs = gpu_pairs;
   out.cpu_attention_pairs = cpu_pairs;
 
-  // Per-tile distinct QSA read traffic. The sink range [0, sink_take) is
-  // partitioned directly; E_nonsink (the union-of-groups estimate) is
-  // partitioned across [sink_take, avail) by exact CPU / GPU-device /
-  // GPU-host fractions. Device and host partitions are computed
-  // independently: a device-only observation never skips or zeroes the host
-  // computation (and vice versa). Device tags measurement only where its own
-  // observation supplied it; host tags measurement only where its own
-  // observation supplied it. The combined pattern is measurement only where
-  // BOTH are measured.
-  double device_read = 0, host_read = 0, cpu_read_pos = 0;
-  // Union estimates computed independently of any observation (host side
-  // never zeroed by a device-only observation).
-  double union_device = 0, union_host = 0, union_cpu = 0;
+  // Per-tile QSA host-PCIe and CPU read partitions. The sink range [0,
+  // sink_take) is partitioned directly; E_nonsink (the union-of-groups
+  // estimate) is partitioned across [sink_take, avail) by exact host-PCIe /
+  // CPU fractions. Host-PCIe and CPU partitions are computed independently:
+  // an observation on one never skips, zeroes, or tags the other. Modeled GPU
+  // VRAM read traffic is deleted; only real host/PCIe and CPU work remain.
+  double host_read = 0, cpu_read_pos = 0;
+  double union_host = 0, union_cpu = 0;
   bool union_ran = false;
   if (group > 0) {
     const int q_tile = in.shape.attention_q_tile_rows > 0 ? in.shape.attention_q_tile_rows : r;
@@ -436,10 +418,8 @@ int work_qsa_attention(WorkContext& ctx, int dep) {
       const int snt = std::min(sink, avail);
       const int nonsink_len = avail - snt;
       const int total_groups = (nonsink_len + group - 1) / group;
-      // Sink [0, snt) partitioned directly across CPU / device / host.
+      // Sink [0, snt) partitioned directly across CPU and host-PCIe.
       const double cpu_sink_t = overlap_len(0, snt, cb_seg, ce_seg);
-      const double dev_sink_t =
-          overlap_len(0, snt, 0, gpu_kv) - overlap_len(0, std::min(snt, gpu_kv), cb_seg, ce_seg);
       const double host_sink_t = double(std::max(0, snt - std::max(0, gpu_kv))) -
                                  overlap_len(std::max(0, gpu_kv), snt, cb_seg, ce_seg);
       double e_nonsink = 0;
@@ -449,37 +429,23 @@ int work_qsa_attention(WorkContext& ctx, int dep) {
                              double(total_groups) * (1.0 - std::pow(1.0 - keep_eff / double(total_groups), double(qn))) *
                                  double(group));
       }
-      double cpu_frac = 0, dev_frac = 0;
+      double cpu_frac = 0, host_frac = 0;
       if (nonsink_len > 0) {
         cpu_frac = overlap_len(snt, avail, cb_seg, ce_seg) / double(nonsink_len);
-        dev_frac = (overlap_len(snt, avail, 0, gpu_kv) -
-                    overlap_len(snt, std::min(avail, gpu_kv), cb_seg, ce_seg)) /
-                   double(nonsink_len);
+        const int host_lo = std::max(snt, gpu_kv);
+        const double host_non_cpu =
+            std::max(0.0, double(std::max(0, avail - host_lo)) - overlap_len(host_lo, avail, cb_seg, ce_seg));
+        host_frac = std::max(0.0, host_non_cpu / double(nonsink_len));
       }
-      const double host_frac = std::max(0.0, 1.0 - cpu_frac - dev_frac);
       union_cpu += cpu_sink_t + e_nonsink * cpu_frac;
-      union_device += std::max(0.0, dev_sink_t) + e_nonsink * dev_frac;
       union_host += std::max(0.0, host_sink_t) + e_nonsink * host_frac;
     }
     union_ran = true;
   }
-  const bool dev_observed =
-      (in.placement.measured_tile_positions && *in.placement.measured_tile_positions >= 0);
   const bool gpu_host_observed =
       (in.placement.measured_gpu_host_positions && *in.placement.measured_gpu_host_positions >= 0);
   const bool cpu_observed =
       (in.placement.measured_cpu_positions && *in.placement.measured_cpu_positions >= 0);
-  if (dev_observed) {
-    device_read = *in.placement.measured_tile_positions;
-  } else if (union_ran) {
-    device_read = union_device;
-  } else {
-    // Degenerate QSA (group <= 0): reads are the sink prefix only, tiled.
-    const int s = std::min(sink, p + r);
-    const int q_tile = in.shape.attention_q_tile_rows > 0 ? in.shape.attention_q_tile_rows : r;
-    const double tiles = double((r + q_tile - 1) / q_tile);
-    device_read = tiles * overlap_len(0, s, 0, gpu_kv);
-  }
   // GPU-read host-RAM PCIe partition: observed ONLY via
   // measured_gpu_host_positions, never conflated with measured_cpu_positions.
   if (gpu_host_observed) {
@@ -501,15 +467,8 @@ int work_qsa_attention(WorkContext& ctx, int dep) {
     // No union estimate ran: model the CPU share from the pass span overlap.
     cpu_read_pos = overlap_len(p, p + r, cb_seg, ce_seg) + overlap_len(0, std::min(sink, p + r), cb_seg, ce_seg);
   }
-  // Each of the three physical partitions has its own independent tag:
+  // Both host-PCIe and CPU physical partitions carry their own independent tag:
   // measurement ONLY when that partition itself was observed.
-  if (dev_observed) {
-    out.device_access_counted_by = interfaces::BytesCountedBy::measurement;
-  } else if (union_ran) {
-    out.device_access_counted_by = interfaces::BytesCountedBy::estimate;
-  } else {
-    out.device_access_counted_by = interfaces::BytesCountedBy::backend_formula;
-  }
   if (gpu_host_observed) {
     out.host_access_counted_by = interfaces::BytesCountedBy::measurement;
   } else if (union_ran) {
@@ -541,26 +500,20 @@ int work_qsa_attention(WorkContext& ctx, int dep) {
     }
   }
   if (modeled_pair_split ||
-      out.device_access_counted_by == interfaces::BytesCountedBy::estimate ||
       out.host_access_counted_by == interfaces::BytesCountedBy::estimate ||
       out.cpu_access_counted_by == interfaces::BytesCountedBy::estimate) {
     out.access_pattern_counted_by = interfaces::BytesCountedBy::estimate;
-  } else if (out.device_access_counted_by == interfaces::BytesCountedBy::measurement &&
-             out.host_access_counted_by == interfaces::BytesCountedBy::measurement &&
+  } else if (out.host_access_counted_by == interfaces::BytesCountedBy::measurement &&
              out.cpu_access_counted_by == interfaces::BytesCountedBy::measurement) {
     out.access_pattern_counted_by = interfaces::BytesCountedBy::measurement;
   } else {
     out.access_pattern_counted_by = interfaces::BytesCountedBy::backend_formula;
   }
-  out.gpu_vram_kv_bytes = device_read * kv_row;
   out.gpu_host_kv_bytes = host_read * kv_row;
   out.cpu_kv_read_bytes = cpu_read_pos * kv_row;
   AttnTraffic t;
   t.gpu_pairs = gpu_pairs;
   t.cpu_pairs = cpu_pairs;
-  t.read_lo = p;
-  t.read_hi = p + r;
-  t.device_read = device_read;
   t.host_read = host_read;
   t.cpu_read_pos = cpu_read_pos;
 

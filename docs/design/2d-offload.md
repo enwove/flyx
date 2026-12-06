@@ -26,23 +26,25 @@ which tier, with which experts of those layers resident.
 Each layer kind's arithmetic lives next to its model code (`layer_work` in
 `models/`, taking L2 placement plus execution shape plus routing data through
 one shared interface in `core/interfaces/`), and outputs an ordered list of
-dependent stages. Uniform hardware rates live in `HardwareSpecs` (L1, measured
-uniformly for every model); scoped measured stage times live in `SpeedTable`
-(L1, `measured_stage_ms` only). L3 takes both as separate inputs and computes
-work divided by speed in execution order. L2 quotes
-bytes, fit, and switch feasibility per candidate (fake in PR 1; PR 2 owns
-`MemoryTable`, which will issue `CandidateQuote`). L3 combines work with rates through dependency-ordered stage
-scheduling, ranks, and serves microsecond lookups from an immutable
-`BestCandidateTable` via `pick_candidate`. L4 applies the winning quote.
-Estimates rank labeled; only measurements (or provable conservative bounds)
-authorize execution.
+dependent stages. Measured transfer rates, fixed costs, and scoped measured
+stage times live in `SpeedTable` (L1, `core/plan/speed_table.h`); optional
+nominal peak rates live separately in `DiagnosticPeakRates` on `RankInputs`
+solely for `MeasuredTimeDiff` diagnosis (zero effect on timing, ranking, gates,
+authorization, or lookup keys). L3 takes work and `SpeedTable` and schedules
+dependent stages in execution order. L2 quotes bytes, fit, and switch
+feasibility per candidate (fake in PR 1; PR 2 owns `MemoryTable`, which will
+issue `CandidateQuote`). L3 combines work with `SpeedTable` through
+dependency-ordered stage scheduling, refuses any unmeasured compute stage scope
+(no roofline fallback), ranks, and serves microsecond lookups from an immutable
+`BestCandidateTable` via `pick_candidate`. L4 applies the winning quote. Only
+measurements (or provable conservative bounds) authorize execution.
 
-Every executed pass used to need its own complete scoped timing; now
-complete model inputs (`Model::layer_work` + scoped pass/interval quotes +
-`HardwareSpecs` + scoped `SpeedTable`) plus separate execution proof
-(measured elapsed time or proven conservative bound + issued quote reference)
-guarantee it. Every pass prices its own complete nonempty stage work: a layer
-covered by a pass with missing or empty stages refuses, never ranks at 0 ms.
+Every executed pass used to need its own complete scoped timing; now complete
+model inputs (`Model::layer_work` + scoped pass/interval quotes + scoped
+`SpeedTable`) plus separate execution proof (measured elapsed time or proven
+conservative bound + issued quote reference) guarantee it. Every pass prices its
+own complete nonempty stage work: a layer covered by a pass with missing or
+empty stages refuses, never ranks at 0 ms.
 
 Standing rule (owner): reason from first principles. A measurement that
 contradicts the physical model is a defect to root-cause and fix, never a
@@ -70,22 +72,26 @@ Any contradicting pair disables the bound across that pair and records a
 | Layer | Decides | Never |
 |---|---|---|
 | Per-layer work `layer_work` (model code, `models/`) | Given L2 placement, rows `r`, context position `p`, and per-expert rows: the ordered dependent stages, each with device, precision, kernel, bytes, flops, and explicit cross-pass flags | Hardware rates; placement decisions |
-| L1 `HardwareSpecs` + `SpeedTable` (`core/plan/speed_table.h`) | Uniform hardware rates (`HardwareSpecs`, plain doubles, unknown where non-positive); scoped measured stage times (`SpeedTable`, `measured_stage_ms` only with threads, devices, kernels, spread) | Fit; choices |
+| L1 `SpeedTable` (`core/plan/speed_table.h`) | Scoped measured stage times (`measured_stage_ms` with threads, devices, kernels, spread) plus measured transfer rates (`pcie`, `disk_read_bytes_per_ms`, `shared_ram_bytes_per_ms`) and fixed costs (`copy_start_ms`, `sync_ms`, `graph_capture_ms`) | Fit; choices; peak-rate roofline guesses |
 | L2 MemoryTable (PR 2 owns it; PR 1 defines `CandidateQuote`) | Bytes, fit, and switch feasibility per candidate; one immutable `(epoch, quote_id)` binding every executed edge (PR 1's minimal pricing input `CandidateQuote`) | Speed |
-| L3 ranking (`core/plan/rank_candidates.h`) | Dependency-ordered pricing, ordering, anti-flap, `BestCandidateTable` / `pick_candidate` | Layer-kind branches (zero `if kind` in L3); device access |
+| L3 ranking (`core/plan/rank_candidates.h`) | Dependency-ordered pricing (time from measurement only; optional `DiagnosticPeakRates` for `MeasuredTimeDiff` only), ordering, anti-flap, `BestCandidateTable` / `pick_candidate` | Layer-kind branches (zero `if kind` in L3); device access; roofline fallbacks |
 | L4 `apply_candidate` | Applies the chosen candidate under its quote | Re-ranking |
 
-L1 (`HardwareSpecs` uniform rates plus scoped `SpeedTable` samples) and L2
-are parallel inputs that never depend on each other; only L3 combines them by
-dividing work by speed. Routing statistics (`ExpertRowCounts`,
-`rows_per_expert`) are not time and live outside both, filled while running
-and estimated uniformly before any sample exists. The old
-`StartupMeasurements` is replaced by both and is gone.
+L1 (`SpeedTable`) and L2 are parallel inputs that never depend on each other;
+only L3 combines them. Optional `DiagnosticPeakRates` (`diagnostic_peaks` on
+`RankInputs`) is diagnostic-only and never enters `SpeedTable` or
+`BestCandidateTable` / `PickQuery` keys. Routing statistics (`ExpertRowCounts`,
+`rows_per_expert`) are not time and live outside both, filled while running and
+estimated uniformly before any sample exists. The old `StartupMeasurements` is
+replaced by `SpeedTable` and is gone.
 
 ### What each removed rule guaranteed, and what guarantees it now
 
-- Old per-width compute/wall timing quotes priced passes directly. Now every
-  layer's work is divided by uniform hardware rates, so adding a layer kind
+- Old per-width compute/wall timing quotes priced passes directly, and old
+  roofline heuristics estimated compute times from hardware peaks. Now
+  every compute stage (`gpu` / `cpu`) takes time **only from measurement**
+  (`measured_stage_ms` or proven conservative bound in `stage_bounds`); any
+  unmeasured scope refuses and names the missing scope. Adding a layer kind
   touches only its model code; L1 and L3 do not change.
 - The old cover inequality (`max(GPU, PCIe, CPU)`) was a lower bound. Now
   the pass price is the finish of the last scheduled stage, which the old
@@ -117,8 +123,9 @@ minimal pricing input `CandidateQuote`: its one immutable `(epoch, quote_id)`
 4. `decode`.
 
 Zero rate fields live on the workload, the phase quotes, the switch edges,
-or the quote: uniform rates live solely in `HardwareSpecs`, scoped times
-solely in `SpeedTable`.
+or the quote: measured stage times, transfer rates, and fixed costs live solely
+in `SpeedTable` (optional peak rates live in `DiagnosticPeakRates` for
+diagnostics only).
 
 A `Placement` fixes `gpu_layers`, `gpu_experts_per_layer`, `rows_per_pass`,
 `order` (`PrefillOrder`: `pass_by_pass` / `layer_by_layer`), `cold_path`
@@ -202,11 +209,14 @@ Rules the scheduler enforces, never a second lower bound:
 - Attention split late: the CPU segment's stage holds CPU compute ONLY
   (bytes, flops); delivery, partial return (with logsumexp/max merge state),
   host-mapped KV reads, and merge are separate stages, never added twice.
-- Tiled VRAM estimate: attention pairs (`r*p + r*(r+1)/2` full causal, window
-  or sparse range where they apply) set FLOPs only. VRAM traffic comes from
-  the kernel's tiled reads (`ceil(r / q_tile)` over the reused KV positions;
-  QSA's per-tile union-of-groups estimate, tagged `estimate`) plus Q/O
-  reads/writes and projection weights, never pairs times a logical pair size.
+- Attention traffic and compute: attention pairs (`r*p + r*(r+1)/2` full causal,
+  window, or sparse range where they apply) set `flops` (`4 * pairs * n_heads *
+  head_dim`). `models/layer_work.cpp` keeps Q/O activation bytes (`2 * r *
+  hidden * compute_bytes`), stage kernel identity, host-PCIe reads (`gpu_host_kv_bytes`
+  / `host_access_counted_by`), and CPU KV reads (`cpu_kv_read_bytes` /
+  `cpu_access_counted_by`), while omitting GPU VRAM KV read modeling (GPU compute
+  times come solely from kernel-scoped measurements in `SpeedTable`, not VRAM
+  bandwidth division).
 - Disk-backed weights hop disk to host to device, each hop priced and spaced
   on its own timeline. Transfer sizes are L2's and never synthesized; missing
   quotes refuse.
@@ -222,87 +232,92 @@ after the token.
 
 ### Stage duration
 
-A stage first checks `measured_stage_ms` for an exact match: `phase`
-(prefill sample never prices a decode round), device, precision, kernel,
-placement key, context range covering `[p, p + r]`, rows range, execution
-shape (`rows`, `cpu_threads`, dtype, kernel), covered devices and kernels, a
-NON-EMPTY timing boundary naming exactly the stage, the declared stage list,
-and the exact layer. An empty timing boundary never matches anything; an
-empty kernel never matches anything (never a wildcard). A matching
-single-stage sample prices the stage directly; a matching whole-layer sample
-(non-empty boundary and block kernel, at least two stages all present in one
-layer with no duplicates, every covered stage's device/kernel/dtype/threads/
-rows verified, convex dependency-safe subgraph) replaces its declared stages
-ONCE collectively, scheduled only when ALL of the unioned footprint
-resources and all external inputs are ready (never double-counted, honoring
-the reservation finish on the measured-block path); the
-formula still runs beside either for diagnosis with the measured spread as the
-bound (no fixed percentage): with fewer than 2 samples only the ratio is
-reported with no verdict, with 2 or more outside the spread a verdict is
-emitted (rank order unchanged), inside the spread nothing is emitted. Zero
-time for nonzero work, or faster than the physical bus floor, refuses as a
-physics contradiction, never authorizes.
-A matching sample with an unpriceable formula still prices: the gap is
-skipped, never a refusal. Otherwise the formula applies (and the stage is a
-formula estimate, even fed with measured rates — measured bandwidth through
-a formula is never measured elapsed time):
+A compute stage (`gpu` / `cpu`) takes its duration **only from measurement**
+via `measured_stage_ms` matching: `phase` (prefill sample never prices a decode
+round), device, precision, kernel, placement key, context range covering
+`[p, p + r]`, rows range, execution shape (`rows`, `cpu_threads`, dtype,
+kernel), covered devices and kernels, a NON-EMPTY timing boundary naming
+exactly the stage, the declared stage list, and the exact layer. An empty timing
+boundary never matches anything; an empty kernel never matches anything (never a
+wildcard). A matching single-stage sample prices the stage directly; a matching
+whole-layer sample (non-empty boundary and block kernel, at least two stages all
+present in one layer with no duplicates, every covered stage's device/kernel/
+dtype/threads/rows verified, convex dependency-safe subgraph) replaces its
+declared stages ONCE collectively, scheduled only when ALL of the unioned
+footprint resources and all external inputs are ready (never double-counted,
+honoring the reservation finish on the measured-block path). For valid points in
+one scope on the step's work axis, a matching `StageBound` gives a proven
+conservative upper bound.
 
-- GPU: `max(bytes / HardwareSpecs.vram_bytes_per_ms, flops / HardwareSpecs.gpu_flops_per_ms)`.
-- CPU: each `cpu_items` entry takes
-  `max(bytes / HardwareSpecs.ram_bytes_per_ms, flops / HardwareSpecs.cpu_flops_per_ms)`, scheduled across
-  `cpu_threads`; whole-stage CPU scales with the pool.
-- PCIe: `bytes / HardwareSpecs.pcie_*_bytes_per_ms` (pinning must agree) plus
-  `HardwareSpecs.copy_start_ms` where the stage starts a copy.
-- Disk / host staging: bytes over `HardwareSpecs` rates; `HardwareSpecs.sync_ms`
-  where the stage joins at a barrier/merge.
+If a compute stage (`gpu` / `cpu`) has NO matching measurement or proven bound,
+the candidate **refuses** as `"unmeasured scope"` naming `stage`, `layer`,
+`device`, `precision`, `kernel`, `cpu_threads`, `phase`, and `placement` — there
+is NO peak-rate roofline fallback.
 
-Any required rate or fixed cost still `unknown` makes the candidate an
-`incomplete estimate`: reported in `refused`, never ranked.
+Optional `diagnostic_peaks` (`DiagnosticPeakRates`) may be supplied alongside
+`RankInputs` to compute a diagnostic roofline reference formula (`formula` /
+`max(bytes / rate, flops / flops_per_ms)`) ONLY to emit `MeasuredTimeDiff`
+(`compared_with = formula`) with the measured spread as bound (no fixed
+percentage): with fewer than 2 samples only the ratio is reported with no
+verdict, with 2 or more outside the spread a verdict is emitted (rank order
+unchanged), inside the spread nothing is emitted. `diagnostic_peaks` NEVER
+ranks, filters gates, authorizes, vetoes measured stage times, or keys lookup
+tables; removing or scaling `diagnostic_peaks` leaves candidate times, order,
+gates, and authorization strictly unchanged.
+
+Transfer and barrier stages (`pcie_h2d`, `pcie_d2h`, `disk_read`, `host_ram`
+sync) may take an explicit `measured_stage_ms` sample or price from `SpeedTable`
+measured transfer rates and fixed costs (`pcie`, `disk_read_bytes_per_ms`,
+`shared_ram_bytes_per_ms`, `copy_start_ms`, `sync_ms` — each requiring
+`TimeCountedBy::measurement`; missing/non-measurement refuses as an
+`incomplete estimate`).
+
+Zero time for nonzero work, or measured time faster than a measured physical bus
+floor (`measured_ms < bytes / measured_bus_rate`), refuses as a `"physics
+contradiction"`, never authorizes.
 
 ---
 
 ## 4. Hardware rates, scoped times, and routing statistics
 
-`HardwareSpecs` records uniform hardware only (plain doubles, unknown where
-non-positive): `vram_bytes_per_ms`, `gpu_flops_per_ms` (at
-`gpu_flops_dtype`), `ram_bytes_per_ms`, `cpu_flops_per_ms` (per thread at
-`cpu_flops_dtype`), `pcie_h2d/d2h_bytes_per_ms` (pinning must agree),
-`disk_read_bytes_per_ms`, `shared_ram_bytes_per_ms` (0 means unknown:
-serialize), `copy_start_ms`, `sync_ms`, `graph_capture_ms` (negative means
-unknown). `SpeedTable` records scoped measured stage times only
-(`measured_stage_ms` with threads, devices, kernels, `sample_count` and
-`spread_ms`, empty in PR 1, filled while running in PR 3).
-`ExpertRowCounts::uniform_estimate` (outside both) spreads
-`rows * top_k / experts` per expert until router samples arrive.
+`SpeedTable` records scoped measured stage times (`measured_stage_ms` with
+threads, devices, kernels, `sample_count` and `spread_ms`, empty in PR 1,
+filled while running in PR 3) together with measured transfer rates and fixed
+costs (`PcieRates pcie`, `SpeedTableValue disk_read_bytes_per_ms`,
+`shared_ram_bytes_per_ms`, `copy_start_ms`, `sync_ms`, `graph_capture_ms`).
+`DiagnosticPeakRates` (`diagnostic_peaks` on `RankInputs`, optional) carries
+nominal `vram_bytes_per_ms`, `gpu_flops_per_ms` (at `gpu_flops_dtype`),
+`ram_bytes_per_ms`, and `cpu_flops_per_ms` (at `cpu_flops_dtype`) solely for
+`MeasuredTimeDiff` diagnosis. `ExpertRowCounts::uniform_estimate` (outside
+both) spreads `rows * top_k / experts` per expert until router samples arrive.
 
-`measured_stage_ms` matching: same phase, device, precision, kernel,
-placement key, context range covering the stage, rows range, execution shape
+`measured_stage_ms` matching: same phase, device, precision, kernel, placement
+key, context range covering the stage, rows range, execution shape
 (`cpu_threads`, dtype, kernel), covered devices and kernels, non-empty timing
-boundary and block kernel, and exact layer; empty boundary or empty kernel
-never matches; a short-context sample never replaces a long-context stage; a
+boundary and block kernel, and exact layer; empty boundary or empty kernel never
+matches; a short-context sample never replaces a long-context stage; a
 whole-layer sample declares every stage it covers with per-stage
 devices/kernels and counts them once; a multi-layer whole-pass sample only
 cross-checks with the measured spread (no fixed percentage). Gaps are
-diagnostics to locate, never a reason to edit the arithmetic, and never drive
-retreat or fallback.
+diagnostics to locate, never a reason to edit the arithmetic, never veto valid
+measurements, and never drive retreat or fallback.
 
 Estimates rank labeled `has_estimates = true`. Capacity, move, return, and KV
 bytes are L2's: estimates never fill them, and unknown capacity/move/return
-refuses. Unknown required launch/sync/capture cost refuses as an incomplete
-estimate. Device and host access partitions carry independent counts
-(`device_access_counted_by`, `host_access_counted_by`): a device-only
-observation never zeroes the host computation and never tags the whole pattern
-measured; either partition estimated blocks authorization. Execution gates
-(`min_tokens_per_second`, chat decode at most 1% slower, chat TTFT at most 5%
-slower against the same chat baseline) filter and key the lookup; every gate
+refuses. Unknown required transfer/launch/sync/capture cost refuses. Host-PCIe
+and CPU KV access partitions carry independent counts (`host_access_counted_by`,
+`cpu_access_counted_by`): observing one partition never tags the other or the
+whole pattern measured; either partition estimated blocks authorization. Execution
+gates (`min_tokens_per_second`, chat decode at most 1% slower, chat TTFT at most
+5% slower against the same chat baseline) filter and key the lookup; every gate
 input is validated (negative or non-finite refuses everything), and the TTFT
 bar binds even with a cached (empty) prompt. `authorized_for_execution` holds
 only where ALL of these prove it: an issued quote reference (`epoch > 0`,
-non-empty `quote_id`), non-estimated bytes/routing/device/host access,
-every executed stage and switch edge priced by matched elapsed-time samples
-or an explicit zero move (a proven conservative bound certifies a measured
-time, never a formula; zero time for nonzero work or faster than the bus
-floor refuses as a physics contradiction), and all gates passing.
+non-empty `quote_id`), non-estimated bytes/routing/host/cpu access, every
+executed stage and switch edge priced by matched elapsed-time samples or an
+explicit zero move (a proven conservative bound certifies a measured time; zero
+time for nonzero work or faster than a measured bus floor refuses as a physics
+contradiction), and all gates passing.
 
 ---
 
@@ -312,10 +327,10 @@ A `PlacementChangeQuote` proves feasibility directionally: coexistence peak,
 download/upload bytes, return bytes, drain/rebuild/graph-capture needs, and
 — where KV does not stay in place — the KV download, KV upload, and KV
 staging sizes; unknown capacity, peak, move, return, or KV refuses. Switch
-time is move bytes over their directional `HardwareSpecs` PCIe rates plus
+time is move bytes over their directional `SpeedTable` PCIe rates plus
 drain/rebuild capture, or the edge's measured elapsed time where L2 measured
-it (zero time for nonzero moves, or faster than the bus floor, refuses as a
-physics contradiction). Whole-session time is `prefill + switch + decode +
+it (zero time for nonzero moves, or faster than the measured bus floor, refuses
+as a physics contradiction). Whole-session time is `prefill + switch + decode +
 future requests`, with the return priced beside the plan that incurs it.
 Post-prefill requote needs a bound L2-issued `(quote_id, epoch)` for the new
 edge (`prefill -> new decode`) and decode scope: missing, unbound, wrong
@@ -333,27 +348,26 @@ instead of passing. Nailed by three cases: short requests never switch,
 mid-request bucket crossings switch once, no switch back afterwards.
 
 `BestCandidateTable` is the immutable background table keyed by the full
-key: `speed_table_version`, `HardwareSpecs` uniform rates, `quote_epoch`
-(uniform across every entry, `> 0`), `cpu_threads`, `current_placement`,
-workload (`prompt_rows`, `reused_prefix`, `remaining_decode_tokens`) inside
-the exact range `[min_prompt_rows, max_prompt_rows]`, and ALL THREE gates
-(`min_tokens_per_second` plus both relative bars): a lower floor never serves
-a higher one, and out-of-range prompts never clamp. Each run and piece binds
-its originating input key and quote authority at ranking time; mismatched runs
-or pieces invalidate the table rather than relabeling with the builder's key.
-It holds exact evaluations only: a single run builds `[prompt_rows,
-prompt_rows]` exactly; offline runs keep each run's own exact costs with no
-interpolation between evaluated lengths (unevaluated lengths refuse);
-offline-proven linear pieces (`CandidateCostPiece` intervals `[prompt_lo,
-prompt_hi]`) form the EXACT geometric lower envelope at every integer prompt
-length. Every candidate that is strictly cheapest anywhere — including
-interior winners — survives, in buckets of at most 4 exact segments
-(subdivided where needed), with each segment's own proven authorization
+key: `speed_table_version`, `quote_epoch` (uniform across every entry, `> 0`),
+`cpu_threads`, `current_placement`, workload (`prompt_rows`, `reused_prefix`,
+`remaining_decode_tokens`) inside the exact range `[min_prompt_rows,
+max_prompt_rows]`, and ALL THREE gates (`min_tokens_per_second` plus both
+relative bars): a lower floor never serves a higher one, and out-of-range
+prompts never clamp. Each run and piece binds its originating input key and
+quote authority at ranking time; mismatched runs or pieces invalidate the table
+rather than relabeling with the builder's key. It holds exact evaluations only:
+a single run builds `[prompt_rows, prompt_rows]` exactly; offline runs keep
+each run's own exact costs with no interpolation between evaluated lengths
+(unevaluated lengths refuse); offline-proven linear pieces (`CandidateCostPiece`
+intervals `[prompt_lo, prompt_hi]`) form the EXACT geometric lower envelope at
+every integer prompt length. Every candidate that is strictly cheapest anywhere
+— including interior winners — survives, in buckets of at most 4 exact
+segments (subdivided where needed), with each segment's own proven authorization
 (never carried across intervals). `pick_candidate` verifies the full key
-(including hardware), jumps to the bucket, returns the exact interval winner
-with its `(epoch, quote_id)`, a valid flag or invalidation reason, and a
-bounded `steps_taken` (`<= kPickMaxSteps`): full-key invalidation, no full
-scan, no line fitting, zero heap allocations, `noexcept`.
+(excluding any diagnostic peak rates), jumps to the bucket, returns the exact
+interval winner with its `(epoch, quote_id)`, a valid flag or invalidation
+reason, and a bounded `steps_taken` (`<= kPickMaxSteps`): full-key
+invalidation, no full scan, no line fitting, zero heap allocations, `noexcept`.
 
 ---
 
@@ -382,8 +396,8 @@ Types are `CamelCase`; fields, functions, and files are `snake_case`. No
 
 | Type (CamelCase) | Meaning |
 |---|---|
-| `SpeedTable` | Scoped measured stage times only (`measured_stage_ms` with threads, devices, kernels, spread); replaces `StartupMeasurements` with `HardwareSpecs` |
-| `HardwareSpecs` | Uniform hardware rates, measured uniformly for every model; separate input from scoped times |
+| `SpeedTable` | Scoped measured stage times (`measured_stage_ms` with threads, devices, kernels, spread) plus measured transfer rates and fixed costs (`pcie`, `disk_read_bytes_per_ms`, `shared_ram_bytes_per_ms`, `copy_start_ms`, `sync_ms`, `graph_capture_ms`); replaces `StartupMeasurements` |
+| `DiagnosticPeakRates` | Optional nominal peak rates (`diagnostic_peaks` on `RankInputs`) for `MeasuredTimeDiff(formula)` diagnosis only; never used in timing, ranking, gates, authorization, or lookup keys |
 | `TimeCountedBy` (`measurement` / `physics_estimate` / `unknown`) | How a scoped value was established (kept for compatibility) |
 | `SpeedTableValue` | One labeled scoped value (kept for compatibility) |
 | `BytesCountedBy` (`backend_formula` / `measurement` / `estimate`) | How bytes, routing, or access counts were established |
@@ -415,10 +429,7 @@ Types are `CamelCase`; fields, functions, and files are `snake_case`. No
 | `picked_candidate` | The winning table entry for a `PickResult` |
 | `all_stage_times_measured` | Every executed stage priced by measurement or proven bound |
 | `remaining_decode_tokens` | The shortest justified remaining decode remainder |
-| `vram_bytes_per_ms` | Device memory bandwidth |
-| `gpu_flops_per_ms` | GPU compute by dtype |
-| `ram_bytes_per_ms` | Host memory bandwidth |
-| `cpu_flops_per_ms` | CPU compute by dtype and threads |
+| `vram_bytes_per_ms` / `gpu_flops_per_ms` / `ram_bytes_per_ms` / `cpu_flops_per_ms` | Optional diagnostic peak rates on `DiagnosticPeakRates` only (never price candidates) |
 | `copy_start_ms` / `sync_ms` / `graph_capture_ms` | Launch / join / graph-recapture fixed costs |
 | `measured_stage_ms` | Staged samples collected while running |
 | `rows_per_expert` | Rows each expert serves in one pass |

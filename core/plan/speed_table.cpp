@@ -105,15 +105,6 @@ SpeedTableValue PcieRates::at(bool h2d, bool pinned, double bytes, bool* interpo
   return unknown();
 }
 
-SpeedTable SpeedTable::nominal_estimate(const HardwareSpecs& hw) {
-  (void)hw;
-  // Uniform rates live in HardwareSpecs directly; the scoped table carries
-  // only version + samples. Nominal construction only stamps the version.
-  SpeedTable s;
-  s.version = 1;
-  return s;
-}
-
 }  // namespace flyx::plan
 
 namespace flyx::interfaces {

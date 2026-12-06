@@ -349,13 +349,26 @@ int main() {
     check(w.cpu_attention_pairs == 0, "no CPU segment: all pairs on GPU");
   }
 
-  {  // 8b. Tiled VRAM reads stay strictly under pairs * kv_row_bytes.
-    const auto w = models::build_layer_work(llama_input(256, 4096), llama_dims());
-    const double kv_row = 2.0 * 2.0 * 64.0 * 2.0;  // 2 KV heads * head_dim * bf16, K and V
-    const double logical = (256.0 * 4096.0 + 256.0 * 257.0 / 2.0) * kv_row;
-    const interfaces::WorkStage* gpu = find_stage(w, "attn_gpu");
-    check(gpu, "GPU attention stage exists");
-    if (gpu) check(gpu->bytes < logical, "tiled VRAM reads stay strictly under pairs * kv_row_bytes");
+  {  // 8b. Slim layer_work: GPU compute stages carry work axis w (growing with
+    // history position p) and kernel identity without modeled GPU VRAM KV
+    // read traffic.
+    auto in_short = llama_input(64, 512);
+    in_short.stage_kernels = {{"attn_gpu", "flash_v2"}};
+    auto in_long = llama_input(64, 4096);
+    in_long.stage_kernels = {{"attn_gpu", "flash_v2"}};
+    in_long.shape.attention_q_tile_rows = 16;  // must not synthesize GPU VRAM KV bytes
+    const auto w_short = models::build_layer_work(in_short, llama_dims());
+    const auto w_long = models::build_layer_work(in_long, llama_dims());
+    const interfaces::WorkStage* g_short = find_stage(w_short, "attn_gpu");
+    const interfaces::WorkStage* g_long = find_stage(w_long, "attn_gpu");
+    check(g_short && g_long, "GPU attention stages exist");
+    if (g_short && g_long) {
+      const double act_bytes = 2.0 * 64.0 * 512.0 * 2.0;
+      check(near(g_short->bytes, act_bytes) && near(g_long->bytes, act_bytes),
+            "attn_gpu carries Q/O activation bytes only, without modeled GPU VRAM KV read traffic");
+      check(g_long->flops > g_short->flops && g_short->kernel == "flash_v2" && g_long->kernel == "flash_v2",
+            "attn_gpu carries kernel identity and p-dependent FLOP work axis w");
+    }
   }
 
   {  // 8c. Sliding-window attention counts only pairs inside the window.
@@ -814,24 +827,30 @@ int main() {
           "the QSA layer counts its own sink + kept groups, capped by position");
     check(hooked.access_pattern_counted_by == interfaces::BytesCountedBy::estimate,
           "the per-tile union-of-groups estimate tags estimate");
-    // Explicit device-only measurement tags only its own partition: the host
-    // partition is computed independently and keeps its own estimate tag.
-    in.placement.measured_tile_positions = 100.0;
+    // Explicit GPU-host PCIe observation tags only its own partition: the CPU
+    // partition is computed independently and keeps its own non-measurement tag.
+    in.placement.gpu_kv_positions = 0;
+    in.placement.cpu_kv_begin = 0;
+    in.placement.cpu_kv_end = 10;
+    in.placement.measured_gpu_host_positions = 100.0;
     const auto measured = qwen_model.model->layer_work(in);
     check(measured.valid, "measured QSA hook valid");
-    check(measured.device_access_counted_by == interfaces::BytesCountedBy::measurement,
-          "device-only observation tags the device partition measurement");
-    check(measured.host_access_counted_by != interfaces::BytesCountedBy::measurement,
-          "host partition keeps its own non-measurement tag");
+    check(measured.host_access_counted_by == interfaces::BytesCountedBy::measurement,
+          "host-PCIe observation tags the host partition measurement");
+    check(measured.cpu_access_counted_by != interfaces::BytesCountedBy::measurement,
+          "CPU partition keeps its own non-measurement tag");
     check(measured.access_pattern_counted_by != interfaces::BytesCountedBy::measurement,
-          "device-only observation never tags the whole pattern measured");
+          "host-only observation never tags the whole pattern measured");
+    const interfaces::WorkStage* khost = find_stage(measured, "kv_host_h2d");
+    if (khost) check(near(khost->bytes, 100.0 * 2.0 * 2.0 * 8.0 * 2.0, 1e-9),
+                     "explicit GPU-host observation sizes kv_host_h2d PCIe reads");
     const interfaces::WorkStage* mgpu = find_stage(measured, "attn_gpu");
-    if (mgpu) check(near(mgpu->bytes, 100.0 * 2.0 * 2.0 * 8.0 * 2.0 + 2.0 * 64.0 * 32.0 * 2.0, 1e-9),
-                    "explicit measurement sizes the KV reads");
-    // Exact 81,920-byte QSA three-partition repro: observing device (VRAM)
-    // and CPU partitions only leaves GPU-read host-RAM PCIe traffic (81,920
-    // bytes) estimated; neither host_access_counted_by nor
-    // access_pattern_counted_by may tag measurement.
+    if (mgpu) check(near(mgpu->bytes, 2.0 * 64.0 * 32.0 * 2.0, 1e-9),
+                    "attn_gpu keeps activation bytes only without modeled GPU VRAM read traffic");
+    // Exact 81,920-byte QSA two-partition repro (host-PCIe + CPU): observing
+    // CPU partition only leaves GPU-read host-RAM PCIe traffic (81,920 bytes)
+    // estimated; neither host_access_counted_by nor access_pattern_counted_by
+    // may tag measurement.
     {
       interfaces::LayerDims qd;
       qd.hidden = 512;
@@ -846,7 +865,6 @@ int main() {
       qi.placement.gpu_kv_positions = 0;
       qi.placement.cpu_kv_begin = 0;
       qi.placement.cpu_kv_end = 32;
-      qi.placement.measured_tile_positions = 10.0;
       qi.placement.measured_cpu_positions = 32.0;
       // No measured_gpu_host_positions: GPU-read host-RAM PCIe stays estimated.
       const auto qw = models::build_layer_work(qi, qd);
@@ -856,8 +874,6 @@ int main() {
       const interfaces::WorkStage* kh = find_stage(qw, "kv_host_h2d");
       check(kh != nullptr && near(kh->bytes, 81920.0, 1e-6),
             "kv_host_h2d stage carries the exact 81,920 bytes");
-      check(qw.device_access_counted_by == interfaces::BytesCountedBy::measurement,
-            "device VRAM partition tags measurement when observed");
       check(qw.cpu_access_counted_by == interfaces::BytesCountedBy::measurement,
             "CPU partition tags measurement when observed");
       check(qw.host_access_counted_by == interfaces::BytesCountedBy::estimate,
@@ -866,23 +882,23 @@ int main() {
             "whole-pattern summary stays estimate when GPU-read host-RAM partition is estimated");
       // Observing GPU-read host-RAM PCIe too: with a modeled non-sink CPU
       // pair split (cpu_kv_end past sink=64), whole-pattern summary still
-      // stays estimate; without a CPU segment, all 3 observed partitions
+      // stays estimate; without a CPU segment, both observed partitions
       // yield measurement.
       auto qi_split = qi;
       qi_split.placement.cpu_kv_end = 96;
       qi_split.placement.measured_cpu_positions = 96.0;
       qi_split.placement.measured_gpu_host_positions = 96.0;
-      const auto all3_split = models::build_layer_work(qi_split, qd);
-      check(all3_split.host_access_counted_by == interfaces::BytesCountedBy::measurement,
+      const auto all_split = models::build_layer_work(qi_split, qd);
+      check(all_split.host_access_counted_by == interfaces::BytesCountedBy::measurement,
             "GPU-read host-RAM PCIe tags measurement only when itself observed");
-      check(all3_split.access_pattern_counted_by == interfaces::BytesCountedBy::estimate,
+      check(all_split.access_pattern_counted_by == interfaces::BytesCountedBy::estimate,
             "modeled QSA pair split keeps whole-pattern summary as estimate");
       qi.placement.cpu_kv_end = 0;
       qi.placement.measured_cpu_positions = 0.0;
       qi.placement.measured_gpu_host_positions = 128.0;
-      const auto all3_exact = models::build_layer_work(qi, qd);
-      check(all3_exact.access_pattern_counted_by == interfaces::BytesCountedBy::measurement,
-            "all three partitions observed with no modeled pair split tags measurement");
+      const auto all_exact = models::build_layer_work(qi, qd);
+      check(all_exact.access_pattern_counted_by == interfaces::BytesCountedBy::measurement,
+            "host-PCIe and CPU partitions observed with no modeled pair split tags measurement");
       // Kernel is never copied from stage_id when unknown.
       check(kh != nullptr && kh->kernel.empty(), "unknown kernel stays empty, never copied from stage_id");
     }

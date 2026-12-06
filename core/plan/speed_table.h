@@ -1,11 +1,12 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// L1 SpeedTable (2D offload): the uniformly measured hardware rates and fixed
-// costs plus the staged samples collected while running. It records only what
-// the hardware decides (bytes/ms, flops/ms, launch/sync/capture costs, one
+// L1 SpeedTable (2D offload): the uniformly measured transfer rates, fixed
+// costs, and staged kernel/stage samples collected while running. It records
+// only what the hardware measured (bytes/ms, launch/sync/capture costs, one
 // step's measured time); per-layer work comes from each layer kind's model
 // code (core/interfaces/layer_work.h), bytes/fit/switch from L2, and pricing
-// from L3 (core/plan/rank_candidates.h). It replaces StartupMeasurements and
-// never decides a placement.
+// from L3 (core/plan/rank_candidates.h). Time comes ONLY from measurement:
+// peak hardware rates live separately in DiagnosticPeakRates and never
+// participate in ranking, gates, or authorization.
 #pragma once
 
 #include <cstdint>
@@ -103,42 +104,20 @@ struct PcieRates {
   SpeedTableValue at(bool h2d, bool pinned, double bytes, bool* interpolated = nullptr) const;
 };
 
-// Nominal hardware for uniform rates: device physics measured uniformly for
-// every model, separate from scoped stage timings. L3 takes both as separate
-// inputs (HardwareSpecs for uniform rates, SpeedTable for scoped samples)
-// and computes work / speed in execution order.
-struct HardwareSpecs {
-  double vram_bytes_per_ms = 0;
-  double ram_bytes_per_ms = 0;
-  // Concurrent host-RAM bandwidth (shared by CPU compute, PCIe copies, host
-  // staging). 0/unknown: L3 serializes all host-RAM users on one timeline.
-  double shared_ram_bytes_per_ms = 0;
-  double gpu_flops_per_ms = 0;  // at weight_dtype_precision below
-  int gpu_flops_dtype = FLYX_DT_BF16;
-  double cpu_flops_per_ms = 0;  // per thread, at cpu_flops_dtype
-  int cpu_flops_dtype = FLYX_DT_BF16;
-  int cpu_threads = 1;
-  double pcie_h2d_bytes_per_ms = 0;
-  double pcie_d2h_bytes_per_ms = 0;
-  double disk_read_bytes_per_ms = 0;
-  bool pcie_pinned = true;
-  // Fixed costs: unknown unless explicitly given (never guessed).
-  double copy_start_ms = -1;    // < 0: unknown
-  double sync_ms = -1;          // < 0: unknown
-  double graph_capture_ms = -1;  // < 0: unknown
-  bool operator==(const HardwareSpecs&) const = default;
-};
-
 struct SpeedTable {
   uint64_t version = 0;
-  // Staged samples collected while running (empty in PR1, filled in PR3):
-  // scoped measured stage times only. Uniform hardware rates live solely in
-  // HardwareSpecs (separate input); L3 computes work / speed in order.
+  // Staged samples collected while running: scoped measured stage times only.
+  // Compute and VRAM-bound kernel stages take time ONLY from these samples
+  // (exact match, whole-layer match, or two-rule work-axis bound).
   std::vector<MeasuredStageSample> measured_stage_ms;
-
-  // Physics-estimate table version: uniform rates come from HardwareSpecs
-  // directly, so this only stamps the version. Kept for RankInputs keying.
-  static SpeedTable nominal_estimate(const HardwareSpecs& hw);
+  // Measured transfer rates and fixed costs (TimeCountedBy::measurement
+  // required for pricing transfer stages and switch edges).
+  PcieRates pcie;
+  SpeedTableValue disk_read_bytes_per_ms;
+  SpeedTableValue shared_ram_bytes_per_ms;
+  SpeedTableValue copy_start_ms;
+  SpeedTableValue sync_ms;
+  SpeedTableValue graph_capture_ms;
 };
 
 // Logical bytes of one element of a dtype (weights and activations).
