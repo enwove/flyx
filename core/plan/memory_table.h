@@ -612,6 +612,7 @@ class MemoryTable {
   int target_layer_count() const;
   // Current quote ledger epoch on this table (live, never cached by callers).
   uint64_t current_quote_version() const { return epoch_; }
+  void advance_quote_version();
   std::optional<QuoteRequest> issued_request_for(const std::string& quote_id) const;
   void set_observed_sizing(ObservedSizing observed) const { observed_ = std::move(observed); }
   // Validate + move: re-validates fully at move time (never trusts the
@@ -662,7 +663,6 @@ class MemoryTable {
   bool shadow_only() const { return shadow_only_; }
   uint64_t quote_version() const { return epoch_; }
   uint64_t table_id() const { return memory_table_id_; }
-  void advance_quote_version();
   std::optional<MemoryNeeded> memory_needed_many(
       const std::vector<QuoteRequest>& reqs,
       const std::optional<AvailableMemory>& live_snapshot,

@@ -654,6 +654,60 @@ class Engine {
   // it is the only generation and its request boundary is not open.  `next`: the prompt about to run.  True where the
   // session's state moved (prepare it again; *out the change, recorded, with its measured time and bytes); false where
   // nothing moved (out->why).
+  struct NewPlannerLayerMeta {
+    int n_experts = 0;
+    int top_k = 0;
+    uint64_t dense_bytes = 0;
+    uint64_t per_expert_bytes = 0;
+    bool has_kv = false;
+    uint64_t kv_bytes_per_pos = 0;
+    int kv_window = 0;
+    int kv_token_budget = 0;
+  };
+  struct NewPlannerReplaceRequest {
+    int gpu_layers = -1;
+    int gpu_experts_per_layer = -1;
+    int rows_per_pass = 0;
+    std::vector<plan::LayerResidency> layer_residency;
+    flyx_seq_layout layout{};
+    bool has_layout = false;
+    interfaces::PrefillOrder order = interfaces::PrefillOrder::pass_by_pass;
+    interfaces::ColdExpertPath cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+    bool has_order = false;
+    bool has_cold_path = false;
+    bool in_place = true;
+    bool another_request_open = false;
+    bool move_requested = true;
+    uint64_t return_bytes = 0;
+    std::vector<int32_t> next_tokens;
+    std::string why;
+  };
+  struct NewPlannerReplaceResult {
+    plan::ApplyStatus status = plan::ApplyStatus::rejected;
+    std::string reason;
+    plan::ChosenCandidate active;
+    uint64_t published_epoch = 0;
+    std::string published_quote_id;
+    bool moved = false;
+    bool return_reserved = false;
+    bool checked_before_move = false;
+    bool applied_via_l4 = false;
+    bool relayout_moved = false;
+    uint64_t relayout_bytes = 0;
+  };
+  // Post-load in-place placement replacement (PR 4 Step B Part 2, P7):
+  // Pass-boundary validation goes strictly through MemoryTable::check_plan,
+  // and move-time execution/revalidation goes strictly through
+  // MemoryTable::apply_plan / apply_candidate -> L4 four states.
+  NewPlannerReplaceResult plan_replace(Session& s, const NewPlannerReplaceRequest& target);
+  NewPlannerReplaceResult settle_replace_return(bool another_request_open = false);
+  bool new_planner_active() const { return new_planner_.initialized; }
+  const plan::ChosenCandidate& new_planner_active_candidate() const { return new_planner_.active; }
+  uint64_t new_planner_epoch() const { return new_planner_.epoch; }
+  const std::optional<plan::MemoryReservation>& new_planner_deferred_return() const {
+    return new_planner_.deferred_return_fence;
+  }
+
   bool plan_move(Session& s, const PlanEstimate& target, const std::vector<int32_t>& next, const std::string& why,
                  PlanChange* out);
   // After a request: what it was and what it cost, for the next boundaries' expectations.
@@ -1150,6 +1204,51 @@ class Engine {
   std::vector<plan::LayerResidency> loaded_layer_residency_;
   std::vector<int32_t> loaded_kv_device_positions_;
   std::vector<int32_t> loaded_kv_copy_host_;
+  struct NewPlannerState {
+    bool initialized = false;
+    std::unique_ptr<plan::MemoryTable> table;
+    plan::ChosenCandidate active;
+    uint64_t epoch = 0;
+    std::string quote_id;
+    uint64_t last_backend_epoch = 0;
+    plan::KvTiers tiers{};
+    flyx_seq_layout current_layout{};
+    std::vector<int32_t> kv_dev_pos;
+    std::vector<int32_t> kv_copy_host;
+    std::vector<plan::LayerResidency> layer_residency;
+    std::vector<NewPlannerLayerMeta> layer_meta;
+    std::vector<plan::MemoryEntry> entries;
+    plan::MemorySizeCalculator shape_calc{};
+    int n_layers = 0;
+    int max_experts = 0;
+    bool has_device_budget = false;
+    bool exact_load = false;
+    bool pinned_load = false;
+    int vdev_abi = 0;
+    int vquant_abi = 0;
+    int dw_abi = 0;
+    std::string open_opts_text;
+    std::optional<plan::MemoryReservation> deferred_return_fence;
+    std::optional<plan::MemoryNeeded::CandidateQuote> deferred_return_quote;
+    std::optional<flyx_seq_layout> deferred_source_layout;
+    std::optional<flyx_memory_info> last_verified_memory;
+  };
+  NewPlannerState new_planner_;
+  std::optional<plan::MemoryTable::AvailableMemory> new_planner_live_available(bool has_device_budget) const;
+  std::vector<int32_t> new_planner_layer_experts(int cap, const std::vector<plan::LayerResidency>& layers,
+                                                   int max_experts, const std::vector<NewPlannerLayerMeta>& meta) const;
+  flyx_open_options new_planner_build_open_opts(int gpu_layers, int gpu_experts, int ctx,
+                                                interfaces::ColdExpertPath cold_path, interfaces::PrefillOrder order,
+                                                const plan::KvTiers& tiers, int vdev_abi, int vquant_abi, int dw_abi,
+                                                const std::string& clean_backend_opts, std::string* opts_storage,
+                                                std::optional<uint64_t> sized_host_room = std::nullopt) const;
+  bool new_planner_verify_expert_split(int expected_cap, const std::vector<plan::LayerResidency>& layers,
+                                       std::string* why) const;
+  plan::MemoryTable::ObservedCandidateSizing new_planner_observe_post_open_sizing(
+      const plan::QuoteRequest& q, const plan::MemoryTable::SizingInputs& inputs,
+      std::optional<int> prior_layers, std::optional<int> prior_experts, uint64_t prior_ws) const;
+  void trace_plan_event(const std::string& json_line) const;
+  static std::string trace_json_escape(const std::string& s);
   mutable std::mutex host_keep_mu_;
   plan::HostKeepProfile host_keep_profile_;
   std::string host_keep_dir_, host_keep_key_;

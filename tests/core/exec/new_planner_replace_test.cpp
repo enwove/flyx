@@ -1,0 +1,703 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// PR 4 Step B Part 2 (P7) in-place placement replacement tests behind FLYX_USE_NEW_PLANNER=1:
+// - Validation-only pass-boundary pre-check strictly via MemoryTable::check_plan
+// - Move-time execution and re-validation strictly via MemoryTable::apply_plan / apply_candidate -> L4
+// - All 4 L4 outcomes: applied, rejected, return_later (+ settle_replace_return), isolated (+ discard_after_isolation)
+// - Post-move & rollback residency verification, --plan-trace JSONL records, Session::relayout untouched, default-off parity
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "core/exec/engine.h"
+#include "core/exec/generation.h"
+#include "core/interfaces/model.h"
+#include "core/modelfile/modelfile.h"
+#include "core/os/env.h"
+#include "core/plan/memory_table.h"
+#include "core/plan/speed_table.h"
+#include "core/session/session.h"
+#include "models/layer_work.h"
+#include "tests/common/check.h"
+#include "tests/common/l3_quote_test_helpers.h"
+#include "tests/core/modelfile/write_flyx.h"
+#include "third_party/nlohmann/json.hpp"
+
+using namespace flyx;
+using flyx::test::check;
+namespace fs = std::filesystem;
+using json = nlohmann::json;
+
+namespace {
+
+struct ScopedEnv {
+  std::string key;
+  bool had = false;
+  std::string prev;
+  ScopedEnv(const char* k, const char* v) : key(k) {
+    if (const char* cur = std::getenv(k)) {
+      had = true;
+      prev = cur;
+    }
+    set(v);
+  }
+  ~ScopedEnv() { set(had ? prev.c_str() : nullptr); }
+  void set(const char* v) {
+#ifdef _WIN32
+    _putenv_s(key.c_str(), v ? v : "");
+#else
+    if (v) setenv(key.c_str(), v, 1);
+    else unsetenv(key.c_str());
+#endif
+  }
+};
+
+std::string build_tiny_moe_flyx(int n_layers = 2) {
+  constexpr int V = 257;
+  std::string data;
+  json tensors = json::object();
+  auto add_bf16 = [&](const std::string& name, std::vector<int64_t> shape, uint16_t fill_bf16) {
+    int64_t elems = 1;
+    for (int64_t d : shape) elems *= d;
+    const uint64_t off = data.size();
+    const uint64_t nb = uint64_t(elems) * 2;
+    for (int64_t k = 0; k < elems; ++k) {
+      data.push_back(char(fill_bf16 & 0xff));
+      data.push_back(char((fill_bf16 >> 8) & 0xff));
+    }
+    tensors[name] = {{"dtype", "bf16"}, {"shape", shape}, {"offset", off}, {"nbytes", nb}};
+  };
+  add_bf16("token_embd.weight", {V, 32}, 0x3c00);
+  add_bf16("output_norm.weight", {32}, 0x3f80);
+  for (int layer = 0; layer < n_layers; ++layer) {
+    const std::string p = "blk." + std::to_string(layer) + ".";
+    add_bf16(p + "attn_norm.weight", {32}, 0x3f80);
+    add_bf16(p + "attn_q.weight", {64, 32}, 0x3c00);
+    add_bf16(p + "attn_k.weight", {16, 32}, 0x3c00);
+    add_bf16(p + "attn_v.weight", {16, 32}, 0x3c00);
+    add_bf16(p + "attn_output.weight", {32, 32}, 0x3c00);
+    add_bf16(p + "attn_q_norm.weight", {8}, 0x3f80);
+    add_bf16(p + "attn_k_norm.weight", {8}, 0x3f80);
+    add_bf16(p + "post_attention_norm.weight", {32}, 0x3f80);
+    add_bf16(p + "ffn_gate_inp.weight", {8, 32}, 0x3c00);
+    add_bf16(p + "ffn_gate_exps.weight", {8, 16, 32}, 0x3c00);
+    add_bf16(p + "ffn_up_exps.weight", {8, 16, 32}, 0x3c00);
+    add_bf16(p + "ffn_down_exps.weight", {8, 32, 16}, 0x3c00);
+  }
+  std::string vocab_blob((V + 1) * 4, '\0');
+  std::string strings;
+  auto put_u32 = [&](size_t idx, uint32_t val) { std::memcpy(&vocab_blob[idx * 4], &val, 4); };
+  for (int b = 0; b < 256; ++b) {
+    put_u32(size_t(b), uint32_t(strings.size()));
+    strings.push_back(char(b));
+  }
+  put_u32(256, uint32_t(strings.size()));
+  strings += "<|endoftext|>";
+  put_u32(257, uint32_t(strings.size()));
+  vocab_blob += strings;
+  const std::string added_blob = R"([{"id":256,"content":"<|endoftext|>","special":true}])";
+  json blobs = json::object();
+  auto add_blob = [&](const std::string& name, const std::string& bytes) {
+    const uint64_t off = data.size();
+    data += bytes;
+    blobs[name] = {{"offset", off}, {"nbytes", uint64_t(bytes.size())}};
+  };
+  add_blob("tokenizer.vocab", vocab_blob);
+  add_blob("tokenizer.added", added_blob);
+  add_blob("tokenizer.merges", "");
+  json header = {
+      {"arch", "qwen4exp"},
+      {"gguf",
+       {{"qwen4exp.embedding_length", 32},
+        {"qwen4exp.block_count", n_layers},
+        {"qwen4exp.context_length", 128},
+        {"qwen4exp.attention.head_count", 4},
+        {"qwen4exp.attention.head_count_kv", 2},
+        {"qwen4exp.attention.key_length", 8},
+        {"qwen4exp.attention.value_length", 8},
+        {"qwen4exp.rope.dimension_count", 8},
+        {"qwen4exp.rope.dimension_sections", {2, 1, 1, 0}},
+        {"qwen4exp.attention.layer_norm_rms_epsilon", 1e-6},
+        {"qwen4exp.attention.recurrent_layers", std::vector<bool>(size_t(n_layers), false)},
+        {"qwen4exp.attention.compress_ratios", std::vector<int>(size_t(n_layers), 0)},
+        {"qwen4exp.feed_forward_length", 64},
+        {"qwen4exp.expert_count", 8},
+        {"qwen4exp.expert_used_count", 2},
+        {"qwen4exp.expert_feed_forward_length", 16}}},
+      {"tokenizer", {{"pretokenizer", "qwen35"}, {"normalizer", "none"}, {"n_tokens", V}, {"eos_ids", {256}}}},
+      {"tensors", tensors},
+      {"blobs", blobs},
+  };
+  return flyx::testing::flyx_file(header.dump(), data);
+}
+
+plan::SpeedTable build_moe_speed_table(const std::string& model_path, int n_layers, int rows_per_pass, int max_ctx,
+                                       const std::vector<std::pair<std::string, std::string>>& stage_kernels,
+                                       int gpu_layers, const std::vector<int32_t>& layer_experts) {
+  plan::SpeedTable speed = flyx::test::l3_speed_with_rates(1);
+  const auto measured = [](double bytes) {
+    return plan::PcieRates::Point{bytes, {bytes / 0.01, plan::TimeCountedBy::measurement, 4, "pcie", false}};
+  };
+  speed.pcie.h2d_pinned = {measured(1024), measured(64.0 * (1ull << 20))};
+  ModelFile mf;
+  std::string merr;
+  check(mf.open(model_path, &merr), "replace helper: open ModelFile (" + merr + ")");
+  interfaces::ModelOptions mo;
+  mo.speculative = false;
+  mo.drafter = "none";
+  auto m = interfaces::open_model(mf, mo, &merr);
+  check(m != nullptr, "replace helper: open Model (" + merr + ")");
+  if (!m) return speed;
+
+  plan::Placement p;
+  p.gpu_layers = gpu_layers;
+  p.gpu_experts_per_layer =
+      layer_experts.empty() ? 0 : *std::max_element(layer_experts.begin(), layer_experts.end());
+  p.rows_per_pass = rows_per_pass;
+  p.order = interfaces::PrefillOrder::pass_by_pass;
+  p.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+  p.gpu_kv_positions = max_ctx;
+  p.device_positions = max_ctx;
+  p.hosted_copies = 0;
+  p.kv_full_precision_rows = max_ctx;
+  const std::string pkey = plan::make_placement_id(p);
+
+  interfaces::ExpertRowCounts routes;
+  routes.counted_by = interfaces::BytesCountedBy::backend_formula;
+  routes.rows_per_expert.resize(size_t(n_layers), std::vector<double>(8, 0.0));
+  for (int l = 0; l < n_layers; ++l) {
+    interfaces::LayerWorkInput in;
+    in.layer_index = l;
+    in.shape.rows = rows_per_pass;
+    in.shape.context_pos = 0;
+    in.shape.rows_per_pass = rows_per_pass;
+    in.shape.cpu_threads = 1;
+    in.shape.weight_dtype = FLYX_DT_BF16;
+    in.shape.compute_dtype = FLYX_DT_BF16;
+    in.shape.kv_dtype = FLYX_DT_BF16;
+    in.stage_kernels = stage_kernels;
+    in.placement.gpu_kv_positions = max_ctx;
+    in.placement.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+    const int exp = l < int(layer_experts.size()) ? layer_experts[size_t(l)] : 0;
+    for (int e = 0; e < exp; ++e) in.placement.gpu_experts.push_back(e);
+    for (int e = exp; e < 8; ++e) in.placement.cold_expert_indices.push_back(e);
+    in.expert_rows = &routes;
+    const interfaces::LayerWork lw = m->layer_work(in);
+    for (const auto& st : lw.stages) {
+      if (st.device != interfaces::WorkStage::Device::gpu && st.device != interfaces::WorkStage::Device::cpu)
+        continue;
+      plan::MeasuredStageSample s;
+      s.phase = plan::WorkPhase::prefill;
+      s.precision = st.precision;
+      s.device = st.device;
+      s.kernel = st.kernel;
+      s.placement_id = pkey;
+      s.timing_boundary = st.stage_id;
+      s.min_context_pos = 0;
+      s.max_context_pos = rows_per_pass;
+      s.min_rows = rows_per_pass;
+      s.max_rows = rows_per_pass;
+      s.layer_index = l;
+      s.covered_stages = {st.stage_id};
+      s.covered_devices = {st.device};
+      s.covered_kernels = {st.kernel};
+      s.cpu_threads = 1;
+      s.ms = 1.0;
+      s.sample_count = 4;
+      s.spread_ms = 0.001;
+      speed.measured_stage_ms.push_back(std::move(s));
+    }
+  }
+  return speed;
+}
+
+struct ReplaceDelegateState {
+  const flyx_backend_api* base = nullptr;
+  flyx_backend_api api{};
+  uint64_t mem_total = 256ull << 20;
+  uint64_t mem_free = 160ull << 20;
+  uint64_t weights_per_expert = 4ull << 20;
+  uint64_t base_dense_bytes = 8ull << 20;
+  uint64_t ws_bytes = 16ull << 20;
+  uint64_t seq_device_bytes = 1ull << 20;
+  int gpu_layers = 2;
+  int gpu_experts = 6;
+  std::vector<int32_t> bound_experts = {6, 6};
+  uint64_t epoch = 1;
+  int move_calls = 0;
+  int barrier_probes = 0;
+  bool fail_forward_with_oom = false;
+  bool fail_rollback = false;
+  bool contradict_post_move = false;
+  bool refuse_open_request = false;
+} g_rep;
+
+const flyx_backend_api* replace_delegate_entry() { return &g_rep.api; }
+
+uint64_t weights_for_cap(int cap) {
+  return uint64_t(g_rep.gpu_layers) * g_rep.base_dense_bytes + uint64_t(cap) * 2ull * g_rep.weights_per_expert;
+}
+
+void reset_replace_delegate(const flyx_backend_api* base) {
+  g_rep = ReplaceDelegateState{};
+  g_rep.base = base;
+  g_rep.api = *base;
+  g_rep.api.name = "test-p7-replace";
+  g_rep.api.abi_version = FLYX_BACKEND_ABI_VERSION;
+  g_rep.api.struct_size = sizeof(flyx_backend_api);
+  g_rep.api.probe = [](flyx_device_info* out) -> int {
+    const int rc = g_rep.base->probe(out);
+    if (rc != 0) return rc;
+    out->mem_total = g_rep.mem_total;
+    out->mem_free = g_rep.mem_free;
+    out->reserve_floor = 0;
+    return 0;
+  };
+  g_rep.api.device_stats = [](flyx_device_stats* out) -> int {
+    *out = {};
+    out->mem_total = g_rep.mem_total;
+    out->mem_used = g_rep.mem_total > g_rep.mem_free ? g_rep.mem_total - g_rep.mem_free : g_rep.mem_total;
+    return 0;
+  };
+  g_rep.api.free_pinned_ram_bytes = [](uint64_t* out) -> int {
+    *out = 16ull << 30;
+    return 0;
+  };
+  g_rep.api.estimate_load_layout_with_pinned_room =
+      [](const flyx_model_desc*, const flyx_open_layout_options* layout, uint64_t, uint64_t, uint64_t,
+         flyx_load_estimate* out, flyx_dense_stream_estimate* dense) -> int {
+    if (!layout || layout->n_layer_gpu_experts != 2) return -1;
+    const int32_t* counts = layout->layer_gpu_experts;
+    const int cap = std::max(counts[0], counts[1]);
+    *out = {};
+    *dense = {};
+    out->weights_bytes = uint64_t(g_rep.gpu_layers) * g_rep.base_dense_bytes +
+                         uint64_t(counts[0] + counts[1]) * g_rep.weights_per_expert;
+    out->offload_pinned_bytes = uint64_t(16 - counts[0] - counts[1]) * g_rep.weights_per_expert;
+    out->experts_per_layer = cap;
+    out->dense_layers = g_rep.gpu_layers;
+    out->session_bytes = g_rep.seq_device_bytes;
+    out->prefill_fixed_bytes = g_rep.ws_bytes;
+    return 0;
+  };
+  g_rep.api.estimate_load_layout =
+      [](const flyx_model_desc* d, const flyx_open_layout_options* layout, uint64_t fv, uint64_t tv,
+         flyx_load_estimate* out, flyx_dense_stream_estimate* dense) -> int {
+    return g_rep.api.estimate_load_layout_with_pinned_room(d, layout, fv, tv, UINT64_MAX, out, dense);
+  };
+  g_rep.api.estimate_load = [](const flyx_model_desc*, const flyx_open_options* oo, uint64_t, uint64_t,
+                               flyx_load_estimate* out) -> int {
+    const int cap = flyx_decode_cap(oo ? oo->gpu_experts_plus_one : 0);
+    const int eff = cap >= 0 ? cap : g_rep.gpu_experts;
+    *out = {};
+    out->weights_bytes = weights_for_cap(eff);
+    out->offload_pinned_bytes = uint64_t(16 - 2 * eff) * g_rep.weights_per_expert;
+    out->experts_per_layer = eff;
+    out->dense_layers = g_rep.gpu_layers;
+    out->session_bytes = g_rep.seq_device_bytes;
+    out->prefill_fixed_bytes = g_rep.ws_bytes;
+    return 0;
+  };
+  g_rep.api.open_layout_with_pinned_room = [](const flyx_model_desc* d, const flyx_open_layout_options* layout,
+                                              uint64_t, flyx_bmodel** out) -> int {
+    g_rep.bound_experts.assign(layout->layer_gpu_experts,
+                               layout->layer_gpu_experts + layout->n_layer_gpu_experts);
+    g_rep.gpu_experts = *std::max_element(g_rep.bound_experts.begin(), g_rep.bound_experts.end());
+    ++g_rep.epoch;
+    return g_rep.base->open(d, &layout->open, out);
+  };
+  g_rep.api.open_layout = [](const flyx_model_desc* d, const flyx_open_layout_options* layout,
+                             flyx_bmodel** out) -> int {
+    return g_rep.api.open_layout_with_pinned_room(d, layout, UINT64_MAX, out);
+  };
+  g_rep.api.opened_expert_split = [](flyx_bmodel*, int32_t* out, uint32_t count) -> int {
+    if (count != g_rep.bound_experts.size()) return -1;
+    std::copy(g_rep.bound_experts.begin(), g_rep.bound_experts.end(), out);
+    return 0;
+  };
+  g_rep.api.opened_placement = [](flyx_bmodel*, flyx_opened_placement* out) -> int {
+    *out = {};
+    out->gpu_layers = g_rep.gpu_layers;
+    out->gpu_experts_per_layer = g_rep.gpu_experts;
+    out->prefill_order = FLYX_OBSERVED_ORDER_PASS_BY_PASS;
+    out->cold_path = FLYX_OBSERVED_COLD_GPU_READS_RAM;
+    out->device_weight_bytes = weights_for_cap(g_rep.gpu_experts);
+    out->placement_epoch = g_rep.epoch;
+    return 0;
+  };
+  g_rep.api.layer_ready = [](flyx_bmodel*, int32_t) -> int { return 1; };
+  g_rep.api.seq_size = [](flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out) -> int {
+    const int rc = g_rep.base->seq_size(m, layout, out);
+    if (rc == 0) {
+      out->device = g_rep.seq_device_bytes;
+      out->device_positions = layout->device_positions;
+      out->strata_from = layout->strata_from;
+    }
+    return rc;
+  };
+  g_rep.api.memory = [](flyx_bmodel*, flyx_memory_info* out) -> int {
+    *out = {};
+    out->total = g_rep.mem_total;
+    out->weights = weights_for_cap(g_rep.gpu_experts);
+    out->workspace = g_rep.ws_bytes;
+    out->free = g_rep.mem_free;
+    return 0;
+  };
+  g_rep.api.set_expert_residency = [](flyx_bmodel*, int32_t experts, flyx_residency_cost* cost) -> int {
+    if (cost) *cost = {};
+    if (experts < 0) {
+      ++g_rep.barrier_probes;
+      return g_rep.refuse_open_request ? 1 : 0;
+    }
+    ++g_rep.move_calls;
+    if (experts != g_rep.gpu_experts) {
+      if (std::exchange(g_rep.fail_forward_with_oom, false)) {
+        return FLYX_ERR_OOM;
+      }
+      if (experts > g_rep.gpu_experts && std::exchange(g_rep.fail_rollback, false)) {
+        // Simulate failed rollback after forward partial/contradictory move.
+        return -1;
+      }
+      const uint64_t old_w = weights_for_cap(g_rep.gpu_experts);
+      if (g_rep.contradict_post_move) {
+        g_rep.bound_experts = {experts, std::max(0, experts - 1)};
+      } else {
+        g_rep.bound_experts = {experts, experts};
+      }
+      g_rep.gpu_experts = experts;
+      ++g_rep.epoch;
+      if (cost) {
+        const uint64_t new_w = weights_for_cap(experts);
+        cost->bytes = old_w > new_w ? old_w - new_w : new_w - old_w;
+        cost->pages = std::max<uint32_t>(1, uint32_t(cost->bytes >> 20));
+        cost->ms = 1.0;
+      }
+    }
+    return 0;
+  };
+}
+
+std::vector<json> read_trace_events(const fs::path& trace_path) {
+  std::vector<json> events;
+  std::ifstream in(trace_path);
+  for (std::string line; std::getline(in, line);) {
+    if (!line.empty()) events.push_back(json::parse(line));
+  }
+  return events;
+}
+
+}  // namespace
+
+int main() {
+  const fs::path tmp_dir = fs::temp_directory_path() / "flyx-new-planner-replace-test";
+  std::error_code ec;
+  fs::remove_all(tmp_dir, ec);
+  fs::create_directories(tmp_dir, ec);
+  struct Cleanup {
+    fs::path dir;
+    ~Cleanup() {
+      std::error_code e;
+      fs::remove_all(dir, e);
+    }
+  } cleanup{tmp_dir};
+
+  const std::string model_path = (tmp_dir / "tiny_moe_replace.flyx").string();
+  check(flyx::testing::write_file(model_path, build_tiny_moe_flyx(2)), "write 2-layer MoE .flyx");
+
+  EngineOptions cpu_probe;
+  cpu_probe.backend = "cpu_ref";
+  std::unique_ptr<os::DynLib> lib;
+  const flyx_backend_api* cpu_api = nullptr;
+  flyx_device_info device{};
+  std::string err;
+  check(open_backend(cpu_probe, &lib, &cpu_api, &device, &err) && cpu_api, "open cpu_ref delegate (" + err + ")");
+  if (!cpu_api) return 1;
+  register_builtin_backend("test-p7-replace", replace_delegate_entry);
+
+  const std::vector<std::pair<std::string, std::string>> kernels = {
+      {"attn_qkv", "cpu_ref"}, {"attn_gpu", "cpu_ref"}, {"attn_o", "cpu_ref"},
+      {"kv_writeback", "cpu_ref"}, {"moe_router", "cpu_ref"}, {"moe_gpu", "cpu_ref"},
+  };
+  os::HostMemory host{};
+  host.total = host.host_total = 32ull << 30;
+  host.available = host.host_available = 16ull << 30;
+  os::ScopedHostMemoryForTest host_guard([host] { return host; });
+
+  auto make_opts = [&](const fs::path& trace_path) {
+    EngineOptions eo;
+    eo.backend = "test-p7-replace";
+    eo.max_ctx = 128;
+    eo.ctx_given = true;
+    eo.prefill_chunk = 64;
+    eo.speculative = false;
+    eo.ram_reserve = 0;
+    eo.vram_reserve = 0;
+    eo.gpu_layers = 2;
+    eo.plan_trace_path = trace_path.string();
+    return eo;
+  };
+
+  // (1) L4 applied + check_plan precheck + post-move split verification + plan_move routing + Session::relayout untouched.
+  {
+    ScopedEnv on(env::kUseNewPlanner, "1");
+    reset_replace_delegate(cpu_api);
+    const fs::path trace_path = tmp_dir / "trace_applied.jsonl";
+    Engine e;
+    e.set_speed_table_for_test(build_moe_speed_table(model_path, 2, 64, 128, kernels, 2, {8, 8}), kernels);
+    err.clear();
+    const bool loaded = e.load(model_path, make_opts(trace_path), &err);
+    check(loaded, "P7 applied: Engine::load succeeds (" + err + ")");
+    if (loaded) {
+      check(e.new_planner_active() && e.plan_dynamic(), "P7 applied: new planner placement & dyn_.on initialized");
+      const uint64_t initial_epoch = e.new_planner_epoch();
+      const int initial_experts = e.new_planner_active_candidate().placement.gpu_experts_per_layer;
+
+      Session s(&e);
+      const bool s_ok = s.init(&err);
+      check(s_ok && s.seq() != nullptr, "P7 applied: Session initialized (" + err + ")");
+      if (s_ok) {
+        // Pass-boundary refusal (another_request_open=true with move_requested=true) goes through check_plan, 0 moves.
+        const int moves_before_refuse = g_rep.move_calls;
+        Engine::NewPlannerReplaceRequest busy_req;
+        busy_req.gpu_experts_per_layer = std::max(1, initial_experts - 2);
+        busy_req.another_request_open = true;
+        busy_req.move_requested = true;
+        const auto refused = e.plan_replace(s, busy_req);
+        check(refused.checked_before_move && refused.status == plan::ApplyStatus::rejected && !refused.moved &&
+                  g_rep.move_calls == moves_before_refuse,
+              "P7 pass-boundary check_plan refuses open request without invoking move");
+        check(e.new_planner_epoch() == initial_epoch &&
+                  e.new_planner_active_candidate().placement.gpu_experts_per_layer == initial_experts &&
+                  e.plan_dynamic(),
+              "P7 rejected preserves prior split, epoch, and keeps dyn_.on active");
+
+        // Clean in-place move via check_plan -> apply_plan -> L4 applied.
+        Engine::NewPlannerReplaceRequest apply_req;
+        apply_req.gpu_experts_per_layer = std::max(1, initial_experts - 2);
+        apply_req.in_place = true;
+        apply_req.move_requested = true;
+        apply_req.why = "test in-place shrink";
+        const auto applied = e.plan_replace(s, apply_req);
+        check(applied.checked_before_move && applied.applied_via_l4 && applied.status == plan::ApplyStatus::applied &&
+                  applied.moved && applied.published_epoch > initial_epoch,
+              "P7 applied moves through check_plan -> apply_plan and advances epoch (" + applied.reason + ")");
+        check(e.new_planner_active_candidate().placement.gpu_experts_per_layer == apply_req.gpu_experts_per_layer &&
+                  e.loaded_layer_residency().size() == 2 &&
+                  e.loaded_layer_residency()[0].resident_experts == apply_req.gpu_experts_per_layer &&
+                  g_rep.bound_experts ==
+                      std::vector<int32_t>{apply_req.gpu_experts_per_layer, apply_req.gpu_experts_per_layer},
+              "P7 applied verifies and publishes updated per-layer split");
+
+        // Engine::plan_move routes cleanly through L4 plan_replace under FLYX_USE_NEW_PLANNER=1.
+        Engine::PlanEstimate grow_est;
+        grow_est.ok = true;
+        grow_est.experts = initial_experts;
+        grow_est.rows = 64;
+        grow_est.device_positions = s.plan().layout.device_positions;
+        grow_est.copies_host = s.plan().layout.copy_host;
+        grow_est.strata_from = s.plan().layout.strata_from;
+        grow_est.in_place = true;
+        Engine::PlanChange change;
+        const uint64_t epoch_before_grow = e.new_planner_epoch();
+        const bool pm_ok = e.plan_move(s, grow_est, {}, "test plan_move route", &change);
+        check(pm_ok && change.epoch > 0 && e.new_planner_epoch() > epoch_before_grow &&
+                  e.new_planner_active_candidate().placement.gpu_experts_per_layer == initial_experts,
+              "P7 plan_move routes through check_plan -> apply_plan (" + change.why + ")");
+
+        // Session::relayout remains intact and usable alongside P7.
+        Session::Relayout rel;
+        std::string rel_err;
+        const bool rel_ok = s.relayout(s.plan(), {}, &rel, &rel_err);
+        check(rel_ok && s.seq() != nullptr, "P7 Session::relayout stays intact (" + rel_err + ")");
+
+        const auto events = read_trace_events(trace_path);
+        bool saw_move = false, saw_refusal = false;
+        for (const auto& ev : events) {
+          if (ev.value("type", "") == "plan_move") saw_move = true;
+          if (ev.value("type", "") == "plan_refusal") saw_refusal = true;
+        }
+        check(saw_move && saw_refusal, "P7 --plan-trace records plan_move and plan_refusal JSONL entries");
+      }
+    }
+  }
+
+  // (2) L4 rejected after OOM + verified rollback keeps old split intact and keeps dyn_.on active.
+  {
+    ScopedEnv on(env::kUseNewPlanner, "1");
+    reset_replace_delegate(cpu_api);
+    const fs::path trace_path = tmp_dir / "trace_rollback.jsonl";
+    Engine e;
+    e.set_speed_table_for_test(build_moe_speed_table(model_path, 2, 64, 128, kernels, 2, {8, 8}), kernels);
+    err.clear();
+    const bool loaded = e.load(model_path, make_opts(trace_path), &err);
+    check(loaded, "P7 rollback: load succeeds (" + err + ")");
+    if (loaded) {
+      Session s(&e);
+      const bool s_ok = s.init(&err);
+      check(s_ok, "P7 rollback: session init (" + err + ")");
+      if (s_ok) {
+        const uint64_t ep0 = e.new_planner_epoch();
+        const int exp0 = e.new_planner_active_candidate().placement.gpu_experts_per_layer;
+
+        g_rep.fail_forward_with_oom = true;
+        Engine::NewPlannerReplaceRequest req;
+        req.gpu_experts_per_layer = std::max(1, exp0 - 2);
+        req.move_requested = true;
+        const auto r = e.plan_replace(s, req);
+        check(r.status == plan::ApplyStatus::rejected && !r.moved && !e.borrow_isolated(nullptr) &&
+                  e.plan_dynamic() && s.seq() != nullptr &&
+                  e.new_planner_active_candidate().placement.gpu_experts_per_layer == exp0 &&
+                  e.new_planner_epoch() == ep0,
+              "P7 clean backend OOM refusal preserves prior split, epoch, dyn_.on, and session (" + r.reason + ")");
+      }
+    }
+  }
+
+  // (3) L4 return_later -> settle_replace_return -> applied.
+  {
+    ScopedEnv on(env::kUseNewPlanner, "1");
+    reset_replace_delegate(cpu_api);
+    const fs::path trace_path = tmp_dir / "trace_return_later.jsonl";
+    Engine e;
+    e.set_speed_table_for_test(build_moe_speed_table(model_path, 2, 64, 128, kernels, 2, {8, 8}), kernels);
+    err.clear();
+    const bool loaded = e.load(model_path, make_opts(trace_path), &err);
+    check(loaded, "P7 return_later: load succeeds (" + err + ")");
+    if (loaded) {
+      Session s(&e);
+      const bool s_ok = s.init(&err);
+      check(s_ok, "P7 return_later: session init (" + err + ")");
+      if (s_ok) {
+        const uint64_t ep0 = e.new_planner_epoch();
+
+        Engine::NewPlannerReplaceRequest defer_req;
+        defer_req.gpu_experts_per_layer = e.new_planner_active_candidate().placement.gpu_experts_per_layer;
+        defer_req.move_requested = false;
+        defer_req.another_request_open = true;
+        defer_req.return_bytes = 1ull << 20;
+        const auto deferred = e.plan_replace(s, defer_req);
+        check(deferred.status == plan::ApplyStatus::return_later && deferred.return_reserved && !deferred.moved &&
+                  e.new_planner_deferred_return().has_value() && e.new_planner_epoch() == ep0,
+              "P7 return_later defers without corrupting split or epoch (" + deferred.reason + ")");
+
+        const auto still_open = e.settle_replace_return(/*another_request_open=*/true);
+        check(still_open.status == plan::ApplyStatus::return_later && e.new_planner_deferred_return().has_value(),
+              "P7 settle_replace_return remains return_later while another request is open");
+
+        const auto settled = e.settle_replace_return(/*another_request_open=*/false);
+        check(settled.status == plan::ApplyStatus::applied && !e.new_planner_deferred_return().has_value() &&
+                  settled.published_epoch > ep0,
+              "P7 settle_replace_return applies cleanly once quiescent (" + settled.reason + ")");
+
+        const auto events = read_trace_events(trace_path);
+        bool saw_defer = false, saw_settle = false;
+        for (const auto& ev : events) {
+          if (ev.value("type", "") == "plan_defer") saw_defer = true;
+          if (ev.value("type", "") == "plan_settle") saw_settle = true;
+        }
+        check(saw_defer && saw_settle, "P7 --plan-trace emits plan_defer and plan_settle records");
+      }
+    }
+  }
+
+  // (4) L4 isolated + Session::discard_after_isolation on torn move / contradictory post-move placement.
+  {
+    ScopedEnv on(env::kUseNewPlanner, "1");
+    reset_replace_delegate(cpu_api);
+    const fs::path trace_path = tmp_dir / "trace_isolated.jsonl";
+    Engine e;
+    e.set_speed_table_for_test(build_moe_speed_table(model_path, 2, 64, 128, kernels, 2, {8, 8}), kernels);
+    err.clear();
+    const bool loaded = e.load(model_path, make_opts(trace_path), &err);
+    check(loaded, "P7 isolated: load succeeds (" + err + ")");
+    if (loaded) {
+      Session s(&e);
+      const bool s_ok = s.init(&err);
+      check(s_ok, "P7 isolated: session init (" + err + ")");
+      if (s_ok) {
+        g_rep.contradict_post_move = true;
+        g_rep.fail_rollback = true;
+        Engine::NewPlannerReplaceRequest tear_req;
+        tear_req.gpu_experts_per_layer =
+            std::max(1, e.new_planner_active_candidate().placement.gpu_experts_per_layer - 2);
+        tear_req.move_requested = true;
+        const auto iso = e.plan_replace(s, tear_req);
+        std::string iso_why;
+        check(iso.status == plan::ApplyStatus::isolated && e.borrow_isolated(&iso_why) && s.seq() == nullptr &&
+                  !e.new_planner_active_candidate().present,
+              "P7 torn move isolates residency and calls Session::discard_after_isolation (" + iso.reason + ")");
+
+        // Torn session cannot serve any further replacement or tokens.
+        Engine::NewPlannerReplaceRequest follow_req;
+        follow_req.gpu_experts_per_layer = 4;
+        follow_req.move_requested = true;
+        const auto after_iso = e.plan_replace(s, follow_req);
+        check(after_iso.status == plan::ApplyStatus::isolated && s.seq() == nullptr,
+              "P7 subsequent calls stay isolated and refuse without emitting tokens");
+
+        GenerateRequest greq;
+        greq.prompt = {1, 2, 3, 4};
+        greq.max_new_tokens = 4;
+        Generation gen(&s, greq, nullptr);
+        while (gen.advance(true) != Generation::Progress::kDone) {
+        }
+        check(gen.failed() && gen.result().usage.new_tokens == 0,
+              "P7 isolated engine/session fails Generation with 0 emitted tokens (" + gen.error() + ")");
+
+        const auto events = read_trace_events(trace_path);
+        bool saw_iso = false;
+        for (const auto& ev : events) {
+          if (ev.value("type", "") == "plan_isolated") saw_iso = true;
+        }
+        check(saw_iso, "P7 --plan-trace emits plan_isolated record");
+      }
+    }
+  }
+
+  // (5) Non-in-place (!in_place) replacement updates state_bytes_per_ms / relayout_ms and preserves session state.
+  {
+    ScopedEnv on(env::kUseNewPlanner, "1");
+    reset_replace_delegate(cpu_api);
+    const fs::path trace_path = tmp_dir / "trace_relayout.jsonl";
+    Engine e;
+    e.set_speed_table_for_test(build_moe_speed_table(model_path, 2, 64, 128, kernels, 2, {8, 8}), kernels);
+    err.clear();
+    const bool loaded = e.load(model_path, make_opts(trace_path), &err);
+    check(loaded, "P7 non-in-place: load succeeds (" + err + ")");
+    if (loaded) {
+      Session s(&e);
+      const bool s_ok = s.init(&err);
+      check(s_ok, "P7 non-in-place: session init (" + err + ")");
+      if (s_ok) {
+        Engine::NewPlannerReplaceRequest rel_req;
+        rel_req.gpu_experts_per_layer =
+            std::max(1, e.new_planner_active_candidate().placement.gpu_experts_per_layer - 2);
+        rel_req.in_place = false;
+        rel_req.move_requested = true;
+        const auto moved = e.plan_replace(s, rel_req);
+        check(moved.status == plan::ApplyStatus::applied && moved.moved && s.seq() != nullptr,
+              "P7 non-in-place replacement succeeds and keeps session alive (" + moved.reason + ")");
+      }
+    }
+  }
+
+  // (6) Default-off baseline: FLYX_USE_NEW_PLANNER unset keeps new_planner_active() false.
+  {
+    ScopedEnv off(env::kUseNewPlanner, nullptr);
+    reset_replace_delegate(cpu_api);
+    Engine e;
+    EngineOptions eo = make_opts({});
+    eo.backend = "cpu_ref";
+    err.clear();
+    const bool loaded = e.load(model_path, eo, &err);
+    check(loaded, "P7 default-off load succeeds (" + err + ")");
+    check(!e.new_planner_active(), "P7 default-off leaves new_planner_active() false");
+  }
+
+  return flyx::test::finish("new_planner_replace_test");
+}

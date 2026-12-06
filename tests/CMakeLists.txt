@@ -246,6 +246,8 @@ flyx_add_unit_test(apply_candidate_test core/exec/apply_candidate_test.cpp)
 flyx_add_unit_test(borrow_atomicity_test core/exec/borrow_atomicity_test.cpp)
 flyx_add_unit_test(new_planner_load_test core/exec/new_planner_load_test.cpp)
 add_dependencies(new_planner_load_test flyx-cpu_ref)
+flyx_add_unit_test(new_planner_replace_test core/exec/new_planner_replace_test.cpp)
+add_dependencies(new_planner_replace_test flyx-cpu_ref)
 flyx_add_unit_test(plan_trace_test core/exec/plan_trace_test.cpp)
 flyx_add_unit_test(request_plan_test core/plan/request_plan_test.cpp)
 flyx_add_unit_test(pass_width_test core/plan/pass_width_test.cpp)
@@ -622,6 +624,8 @@ add_test(NAME apply_candidate COMMAND apply_candidate_test)
 add_test(NAME borrow_atomicity COMMAND borrow_atomicity_test)
 # PR 4 Step A straight-line new-planner load behind FLYX_USE_NEW_PLANNER (pure CPU, no CUDA).
 add_test(NAME new_planner_load COMMAND new_planner_load_test)
+# PR 4 Step B Part 2 in-place placement replacement P7 behind FLYX_USE_NEW_PLANNER (pure CPU, no CUDA).
+add_test(NAME new_planner_replace COMMAND new_planner_replace_test)
 # PR 4 Step B plan trace (Section 8 load & residency JSONL records, pure CPU, no CUDA).
 add_test(NAME plan_trace COMMAND plan_trace_test)
 # A request's plan: a request priced on two plans by its prefill passes' and decode rounds' link bytes, and the rule
