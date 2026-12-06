@@ -21,7 +21,6 @@
 
 #include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/offload/cold_pool.h"
-#include "backends/cuda/runtime/offload/cpu_gate_up.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
@@ -224,48 +223,22 @@ double best_pass(int threads, size_t n, Fn fn) {
   return best;
 }
 
-// The CPU path's NVFP4 dot (its kernels as ColdMatrix::resolve picks them: with expert_cpu_kernels ggml's Q8_0 inputs
-// and integer dot, or the GPU's q8 order with expert_cpu_order=gpu — directly from planes under expert_cpu_planes —
-// else the generic float kernel) over NVFP4 rows of the plane, one input row.
-double measure_cpu_path(const uint8_t* plane, int threads, CpuIsa isa, bool fast, bool gpu_order, bool planes) {
+// The CPU path's NVFP4 dot with its own fast kernels (ColdMatrix::resolve's choice: ggml's Q8_0 inputs and integer
+// dot where the type takes it, else the generic float kernel; never the removed GPU order) over NVFP4 rows of the
+// plane, one input row.
+double measure_cpu_path(const uint8_t* plane, int threads, CpuIsa isa, bool fast) {
   const int dt = FLYX_DT_GGML_NVFP4;
-  if (fast && gpu_order && planes) {
-    PlaneExpertKernel shared = nullptr;
-    const PlaneQuantDot dot = cold_gpu_q8_plane_kernel(dt, kHidden, isa, &shared);
-    if (!dot || !shared) return 0;
-    const size_t p_row = kHidden / 2, s_row = kHidden / 16, row = p_row + s_row, rows = kPlaneBytes / row;
-    const uint8_t* payload = plane;
-    const uint8_t* scales = plane + rows * p_row;
-    const std::vector<float> x32(kHidden, 1.f);
-    std::vector<ColdQ8> x8(kHidden / 32);
-    prepare_cold_q8(x32.data(), x8.data(), kHidden, isa);
-    const int slot = 0;
-    ActRows x{&slot, 1, 1, kHidden, dt, x32.data(), x8.data(), 1.f, nullptr, nullptr};
-    std::atomic<float> sink{0};
-    const double s = best_pass(threads, rows, [&](size_t first, size_t last) {
-      float buf[64], sum = 0;
-      for (size_t r = first; r < last; r += 64) {
-        const size_t stop = std::min(r + 64, last);
-        shared(payload, p_row, scales, s_row, int(r), int(stop), x, buf, 64);
-        for (size_t i = 0; i < stop - r; ++i) sum += buf[i];
-      }
-      sink.store(sum, std::memory_order_relaxed);
-    });
-    return s > 0 ? double(rows * row) / s / 1e9 : 0;
-  }
   const size_t row = size_t(kHidden) / size_t(flyx_block_values(dt)) * size_t(flyx_block_bytes(dt));
   const size_t rows = kPlaneBytes / row;
-  const QuantDot quant = !fast        ? nullptr
-                         : gpu_order ? cold_gpu_q8_kernel(dt, kHidden, isa)
-                                     : cold_ggml_kernel(dt, kHidden, isa);
+  const QuantDot quant = !fast ? nullptr : cold_ggml_kernel(dt, kHidden, isa);
   const FloatDot floats = quant ? nullptr : cold_float_kernel(dt, kHidden, isa);
   if (!quant && !floats) return 0;
   const std::vector<float> x32(kHidden, 1.f);
   std::vector<ColdQ8> x8(kHidden / 32);
-  if (fast && gpu_order)
-    prepare_cold_q8(x32.data(), x8.data(), kHidden, isa);
-  else if (quant)
+  if (quant)
     quantize_ggml_q8_0(x32.data(), x8.data(), kHidden, isa);
+  else
+    prepare_cold_q8(x32.data(), x8.data(), kHidden, isa);
   std::atomic<float> sink{0};
   const double s = best_pass(threads, rows, [&](size_t first, size_t last) {
     float sum = 0;
@@ -281,8 +254,8 @@ double measure_cpu_path(const uint8_t* plane, int threads, CpuIsa isa, bool fast
 // dispatch (ColdPool or RowPool) for gate|up and down over fresh DRAM rows of `plane`.  `*cursor` advances
 // monotonically through the 256 MiB plane across passes and calls so large L3 caches cannot inflate 1-row visits.
 template <class DispatchFn>
-double measure_cpu_visit(const uint8_t* plane, DispatchFn&& dispatch_range, CpuIsa isa, bool fast, bool gpu_order,
-                         bool planes, bool use_ticket_handoff, int round_rows, size_t* cursor) {
+double measure_cpu_visit(const uint8_t* plane, DispatchFn&& dispatch_range, CpuIsa isa, bool fast,
+                         bool use_ticket_handoff, int round_rows, size_t* cursor) {
   int device = 0;
   cudaDeviceProp prop{};
   const cudaError_t dev_err = cudaGetDevice(&device);
@@ -298,40 +271,25 @@ double measure_cpu_visit(const uint8_t* plane, DispatchFn&& dispatch_range, CpuI
     return 0;
   }
   const int dt = FLYX_DT_GGML_NVFP4;
-  const bool use_planes = fast && gpu_order && planes;
-  PlaneExpertKernel shared = nullptr;
   QuantDot quant = nullptr;
   FloatDot floats = nullptr;
-  size_t p_row = 0, s_row = 0, row = 0;
-  if (use_planes) {
-    const PlaneQuantDot dot = cold_gpu_q8_plane_kernel(dt, kHidden, isa, &shared);
-    if (!dot || !shared) return 0;
-    p_row = kHidden / 2;
-    s_row = kHidden / 16;
-    row = p_row + s_row;
-  } else {
-    row = size_t(kHidden) / size_t(flyx_block_values(dt)) * size_t(flyx_block_bytes(dt));
-    quant = !fast ? nullptr : gpu_order ? cold_gpu_q8_kernel(dt, kHidden, isa) : cold_ggml_kernel(dt, kHidden, isa);
-    floats = quant ? nullptr : cold_float_kernel(dt, kHidden, isa);
-    if (!quant && !floats) return 0;
-  }
+  size_t row = 0;
+  row = size_t(kHidden) / size_t(flyx_block_values(dt)) * size_t(flyx_block_bytes(dt));
+  quant = !fast ? nullptr : cold_ggml_kernel(dt, kHidden, isa);
+  floats = quant ? nullptr : cold_float_kernel(dt, kHidden, isa);
+  if (!quant && !floats) return 0;
   const size_t total_rows = kPlaneBytes / row;
   const size_t gu_rows = size_t(round_rows) * kVisitGuRows;
   const size_t down_rows = size_t(round_rows) * kVisitDownRows;
   const size_t visit_rows = gu_rows + down_rows;
   if (visit_rows > total_rows) return 0;
   const size_t visit_bytes = visit_rows * row;
-  const uint8_t* payload = plane;
-  const uint8_t* scales = plane + total_rows * p_row;
   const std::vector<float> x32(kHidden, 1.f);
   std::vector<ColdQ8> x8(kHidden / 32);
-  const bool use_gpu_q8 = use_planes || (fast && gpu_order);
-  if (use_gpu_q8)
-    prepare_cold_q8(x32.data(), x8.data(), kHidden, isa);
-  else if (quant)
+  if (quant)
     quantize_ggml_q8_0(x32.data(), x8.data(), kHidden, isa);
-  const int slot = 0;
-  ActRows x{&slot, 1, 1, kHidden, dt, x32.data(), x8.data(), 1.f, nullptr, nullptr};
+  else
+    prepare_cold_q8(x32.data(), x8.data(), kHidden, isa);
 
   std::vector<double> rates;
   rates.reserve(3);
@@ -346,10 +304,10 @@ double measure_cpu_visit(const uint8_t* plane, DispatchFn&& dispatch_range, CpuI
 
     auto run_visit_body = [&] {
       for (int rr = 0; rr < round_rows; ++rr) {
-        if (use_gpu_q8)
-          prepare_cold_q8(x32.data(), x8.data(), kHidden, isa);
-        else if (quant)
+        if (quant)
           quantize_ggml_q8_0(x32.data(), x8.data(), kHidden, isa);
+        else
+          prepare_cold_q8(x32.data(), x8.data(), kHidden, isa);
       }
       for (size_t phase_rows : {gu_rows, down_rows}) {
         if (pos + phase_rows > total_rows) pos = 0;
@@ -359,18 +317,9 @@ double measure_cpu_visit(const uint8_t* plane, DispatchFn&& dispatch_range, CpuI
           const size_t first = base + off_begin;
           const size_t stop = base + off_end;
           float sum = 0;
-          if (use_planes) {
-            float buf[64];
-            for (size_t r0 = first; r0 < stop; r0 += 64) {
-              const size_t r1 = std::min(r0 + 64, stop);
-              shared(payload, p_row, scales, s_row, int(r0), int(r1), x, buf, 64);
-              for (size_t i = 0; i < r1 - r0; ++i) sum += buf[i];
-            }
-          } else {
-            for (size_t rr_i = first; rr_i < stop; ++rr_i)
-              sum += quant ? quant(plane + rr_i * row, x8.data(), kHidden)
-                           : floats(plane + rr_i * row, x32.data(), kHidden);
-          }
+          for (size_t rr_i = first; rr_i < stop; ++rr_i)
+            sum += quant ? quant(plane + rr_i * row, x8.data(), kHidden)
+                         : floats(plane + rr_i * row, x32.data(), kHidden);
           sink.store(sum, std::memory_order_relaxed);
         });
       }
@@ -546,26 +495,22 @@ double measure_cpu_visit(const uint8_t* plane, DispatchFn&& dispatch_range, CpuI
   return rates[rates.size() / 2];
 }
 
-// The hybrid's exact NVFP4 gate|up (cpu_gate_up) over the plane's rows (K / 2 code bytes, then the scales), one row:
-// the vector rounds' order on float32 inputs (FLYX_DT_NVFP4), or the q8 rounds' on 8-bit ones (FLYX_DT_GGML_NVFP4).
+// The hybrid's fast NVFP4 gate|up (cold_fast_dot) over split planes for both vector (FLYX_DT_NVFP4) and q8
+// (FLYX_DT_GGML_NVFP4) rounds.
 double measure_exact(const uint8_t* plane, int threads, CpuIsa isa, int dtype) {
-  const size_t row = kHidden / 2 + kHidden / 16, rows = kPlaneBytes / row;
-  const std::vector<float> x(kHidden, 1.f), dx(kHidden / 32, 1.f / 127);
-  const std::vector<int8_t> x8(kHidden, 127);
-  std::vector<float> out(rows);
-  CpuGateUpJob job;
-  job.dtype = dtype;
-  job.K = kHidden;
-  job.payload = plane;
-  job.scales = plane + rows * (kHidden / 2);
-  job.xf = x.data();
-  job.x = x8.data();
-  job.dx = dx.data();
-  job.rows = 1;
-  job.out = out.data();
-  job.ld_out = rows;
+  if (dtype != FLYX_DT_NVFP4 && dtype != FLYX_DT_GGML_NVFP4) return 0;
+  const size_t p_row = kHidden / 2, s_row = kHidden / 16, row = p_row + s_row, rows = kPlaneBytes / row;
+  const uint8_t* payload = plane;
+  const uint8_t* scales = plane + rows * p_row;
+  const std::vector<float> x(kHidden, 1.f);
+  std::atomic<float> sink{0};
   const double s = best_pass(threads, rows, [&](size_t first, size_t last) {
-    cpu_gate_up(job, int(first), int(last), isa);
+    thread_local std::vector<uint8_t> tmp;
+    if (tmp.size() < cold_fast_scratch_bytes(kHidden)) tmp.resize(cold_fast_scratch_bytes(kHidden));
+    float sum = 0;
+    for (size_t r = first; r < last; ++r)
+      sum += cold_fast_dot(dtype, payload + r * p_row, scales + r * s_row, x.data(), kHidden, tmp.data(), isa);
+    sink.store(sum, std::memory_order_relaxed);
   });
   return s > 0 ? double(rows * row) / s / 1e9 : 0;
 }
@@ -628,27 +573,16 @@ void measure_hybrid_concurrent(const uint8_t* plane, int threads, CpuIsa isa, do
         for (int i = 0; i < 3 && r.fatal == cudaSuccess; ++i) *link_mapped = std::max(*link_mapped, gpu_scan(2));
       }
 
-      // Concurrent GPU mapped read + hybrid CPU gate|up over shared host DDR.
-      const size_t row = kHidden / 2 + kHidden / 16, rows = kPlaneBytes / row;
-      const std::vector<float> x(kHidden, 1.f), dx(kHidden / 32, 1.f / 127);
-      const std::vector<int8_t> x8(kHidden, 127);
-      std::vector<float> out(rows);
+      // Concurrent GPU mapped read + hybrid CPU gate|up over shared host DDR (q8 rounds only: the vector rounds'
+      // float32 visits stay on the GPU, so their concurrent rate is not measured).
+      const size_t p_row = kHidden / 2, s_row = kHidden / 16, row = p_row + s_row, rows = kPlaneBytes / row;
+      const std::vector<float> x(kHidden, 1.f);
       struct alignas(64) Progress {
         std::atomic<uint64_t> bytes{0};
       };
       auto measure_pair = [&](int dtype, double* out_link, double* out_exact) {
-        if (!(*link_mapped > 0) || r.fatal != cudaSuccess) return;
-        CpuGateUpJob job;
-        job.dtype = dtype;
-        job.K = kHidden;
-        job.payload = plane;
-        job.scales = plane + rows * (kHidden / 2);
-        job.xf = x.data();
-        job.x = x8.data();
-        job.dx = dx.data();
-        job.rows = 1;
-        job.out = out.data();
-        job.ld_out = rows;
+        if ((dtype != FLYX_DT_NVFP4 && dtype != FLYX_DT_GGML_NVFP4) || !(*link_mapped > 0) || r.fatal != cudaSuccess)
+          return;
         auto progress = std::make_unique<Progress[]>(size_t(threads));
         Progress* const prog = progress.get();
         std::atomic<bool> stop{false};
@@ -660,19 +594,28 @@ void measure_hybrid_concurrent(const uint8_t* plane, int threads, CpuIsa isa, do
         constexpr size_t kChunkRows = 256;
         uint64_t b0 = 0, b1 = 0;
         double gl = 0, wall = 0;
+        std::atomic<float> sink{0};
         {
           StopJoinGuard guard{stop, workers};
           for (int t = 0; t < threads; ++t) {
-            workers.emplace_back([&job, &stop, &failed, &err_mu, &first_err, prog, rows, row, threads, isa, t] {
+            workers.emplace_back([&plane, &stop, &failed, &err_mu, &first_err, prog, rows, row, p_row, s_row, threads,
+                                  isa, t, &sink, dtype] {
               try {
                 const size_t lo = rows * size_t(t) / size_t(threads);
                 const size_t hi = rows * size_t(t + 1) / size_t(threads);
                 size_t pos = lo;
                 uint64_t done = 0;
+                thread_local std::vector<uint8_t> tmp;
+                if (tmp.size() < cold_fast_scratch_bytes(kHidden)) tmp.resize(cold_fast_scratch_bytes(kHidden));
+                const std::vector<float> in(kHidden, 1.f);
                 invoke_probe_worker_hook(1, t);
                 while (!stop.load(std::memory_order_relaxed)) {
                   const size_t stop_r = std::min(pos + kChunkRows, hi);
-                  cpu_gate_up(job, int(pos), int(stop_r), isa);
+                  float sum = 0;
+                  for (size_t w = pos; w < stop_r; ++w)
+                    sum += cold_fast_dot(dtype, plane + w * p_row,
+                                         plane + rows * p_row + w * s_row, in.data(), kHidden, tmp.data(), isa);
+                  sink.store(sum, std::memory_order_relaxed);
                   done += uint64_t(stop_r - pos) * uint64_t(row);
                   prog[size_t(t)].bytes.store(done, std::memory_order_relaxed);
                   pos = stop_r < hi ? stop_r : lo;
@@ -747,7 +690,7 @@ int hybrid_threads(const BackendOptions& o) {
   return o.expert_hybrid_threads > 0 ? std::min(o.expert_hybrid_threads, 64) : hybrid_pool_threads(o);
 }
 CpuIsa hybrid_isa(const BackendOptions& o) {
-  const CpuIsa widest = cpu_gate_up_isa();
+  const CpuIsa widest = cold_fast_isa();
   return o.expert_simd >= 512 ? widest : o.expert_simd >= 256 ? std::min(widest, CpuIsa::avx2) : CpuIsa::scalar;
 }
 
@@ -862,11 +805,10 @@ bool rates_complete_for(const PathRates& r, std::optional<bool> can_map, bool us
   if (!can_map.has_value()) return false;
   const bool visit_expected = !use_ticket_handoff || *can_map;
   const bool hybrid_expected = *can_map;
-  return r.link > 0 && r.cpu_ggml > 0 && r.cpu_gpu > 0 && r.exact_vec > 0 && r.exact_q8 > 0 &&
-         (!visit_expected ||
-          (r.cpu_ggml_r1 > 0 && r.cpu_ggml_r4 > 0 && r.cpu_gpu_r1 > 0 && r.cpu_gpu_r4 > 0)) &&
-         (!hybrid_expected || (r.link_mapped > 0 && r.hybrid_link_vec > 0 && r.hybrid_exact_vec > 0 &&
-                               r.hybrid_link_q8 > 0 && r.hybrid_exact_q8 > 0));
+  // The removed GPU-order CPU rates (cpu_gpu*, exact_vec) and the vector hybrid rates stay 0 and are not required;
+  // the v4 file format is unchanged, so older caches still decode.
+  return r.link > 0 && r.cpu_ggml > 0 && r.exact_q8 > 0 && (!visit_expected || (r.cpu_ggml_r1 > 0 && r.cpu_ggml_r4 > 0)) &&
+         (!hybrid_expected || (r.link_mapped > 0 && r.hybrid_link_q8 > 0 && r.hybrid_exact_q8 > 0));
 }
 
 PathRates measure_rates(const BackendOptions& o, bool* complete, std::optional<bool> known_can_map = std::nullopt) {
@@ -876,7 +818,6 @@ PathRates measure_rates(const BackendOptions& o, bool* complete, std::optional<b
   r.cpu_threads = cpu_path_threads(o);
   r.hybrid_threads = hybrid_threads(o);
   const std::optional<bool> can_map = known_can_map.has_value() ? known_can_map : query_can_map_host_memory();
-  const bool use_planes = effective_cpu_planes(o);
   const bool use_ticket_handoff = effective_ticket_handoff(o);
   std::vector<uint8_t> plane;
   try {
@@ -891,6 +832,8 @@ PathRates measure_rates(const BackendOptions& o, bool* complete, std::optional<b
     std::memcpy(plane.data() + i, &v, 8);
   }
   // Every choice's CPU-side rate (a chooser compares them from one probe); cpu and exact: the options' own.
+  // The GPU-order CPU rates were removed with the GPU-bits kernels (Gate 4): new probes leave them at 0, and the
+  // removed vector-round hybrid rates too (their float32 visits stay on the GPU).
   const CpuIsa isa = cpu_isa_limit(o.expert_simd);
   auto safe_probe = [](auto&& fn) {
     try {
@@ -902,31 +845,20 @@ PathRates measure_rates(const BackendOptions& o, bool* complete, std::optional<b
     }
   };
   safe_probe([&] {
-    r.cpu_ggml = measure_cpu_path(plane.data(), r.cpu_threads, isa, o.expert_cpu_kernels, false, false);
-    r.cpu_gpu = o.expert_cpu_kernels
-                    ? measure_cpu_path(plane.data(), r.cpu_threads, isa, true, true, use_planes)
-                    : r.cpu_ggml;
+    r.cpu_ggml = measure_cpu_path(plane.data(), r.cpu_threads, isa, o.expert_cpu_kernels);
+    r.cpu_gpu = r.cpu_gpu_r1 = r.cpu_gpu_r4 = 0;
   });
   safe_probe([&] {
-    r.exact_vec = measure_exact(plane.data(), r.hybrid_threads, hybrid_isa(o), FLYX_DT_NVFP4);
+    r.exact_vec = 0;
     r.exact_q8 = measure_exact(plane.data(), r.hybrid_threads, hybrid_isa(o), FLYX_DT_GGML_NVFP4);
   });
   safe_probe([&] {
     size_t cursor = 0;
     auto run_visits = [&](auto&& dispatch_range) {
-      r.cpu_ggml_r1 = measure_cpu_visit(plane.data(), dispatch_range, isa, o.expert_cpu_kernels, false, false,
-                                        use_ticket_handoff, 1, &cursor);
-      r.cpu_ggml_r4 = measure_cpu_visit(plane.data(), dispatch_range, isa, o.expert_cpu_kernels, false, false,
-                                        use_ticket_handoff, kPathProbeWideRows, &cursor);
-      if (o.expert_cpu_kernels) {
-        r.cpu_gpu_r1 = measure_cpu_visit(plane.data(), dispatch_range, isa, true, true, use_planes,
-                                         use_ticket_handoff, 1, &cursor);
-        r.cpu_gpu_r4 = measure_cpu_visit(plane.data(), dispatch_range, isa, true, true, use_planes,
-                                         use_ticket_handoff, kPathProbeWideRows, &cursor);
-      } else {
-        r.cpu_gpu_r1 = r.cpu_ggml_r1;
-        r.cpu_gpu_r4 = r.cpu_ggml_r4;
-      }
+      r.cpu_ggml_r1 =
+          measure_cpu_visit(plane.data(), dispatch_range, isa, o.expert_cpu_kernels, use_ticket_handoff, 1, &cursor);
+      r.cpu_ggml_r4 = measure_cpu_visit(plane.data(), dispatch_range, isa, o.expert_cpu_kernels, use_ticket_handoff,
+                                        kPathProbeWideRows, &cursor);
     };
     if (o.expert_cpu_pool) {
       ColdPool pool(r.cpu_threads, std::max(0, o.expert_cpu_spin_us));
@@ -1029,51 +961,9 @@ bool expert_path_ticket_eligible(const flyx_model_desc& d, const BackendOptions&
   return false;
 }
 
-bool cpu_path_bit_identical(const flyx_model_desc& d, const BackendOptions& bo) {
-  if (nvfp4_rounds_of(bo.kernels) != kNvfp4RoundsQ8 || bo.kernels.moe_situ != kSituExact ||
-      !bo.expert_cpu_gpu_order || !bo.expert_cpu_kernels || !bo.keep_expert_archive)
-    return false;
-  if (d.n_blocks < 0 || (d.n_blocks && !d.blocks) || d.n_weights < 0 || (d.n_weights && !d.weights)) return false;
-  const CpuIsa isa = cpu_isa_limit(bo.expert_simd);
-  bool any_nvfp4 = false;
-  auto projection_ok = [&](int w) -> bool {
-    if (w < 0 || w >= d.n_weights || !d.weights[w].t) return false;
-    const flyx_weight& wt = d.weights[w];
-    const flyx_tensor_view& t = *wt.t;
-    if (t.ndim != 3 || t.shape[0] <= 0 || t.shape[1] <= 0 || t.shape[2] <= 0 || t.shape[2] > INT_MAX ||
-        t.shape[0] > INT_MAX / t.shape[1] || wt.scale)
-      return false;
-    const int cols = int(t.shape[2]);
-    // Mirror expert_layout() + ColdMatrix + ColdMatrix::resolve() + WeightLoader::expert_mat():
-    // 1) GGUF NVFP4 always loads as ExpertLayout::nvfp4 (even under blocks=bf16) and runs GPU-order q8 on both paths.
-    if (t.dtype == FLYX_DT_GGML_NVFP4) {
-      if (cols % 64 != 0 || size_t(cols) / 64 * 36 > kLoadSlotBytes - 16) return false;
-      any_nvfp4 = true;
-      return cold_gpu_q8_kernel(t.dtype, cols, isa) != nullptr;
-    }
-    // 2) GGUF Q8_0 loads as ExpertLayout::ggml_blocks only with packed_blocks (not blocks=bf16) and enters GPU-order
-    //    q8 only when activations are FLYX_ACT_Q8 (not --activations exact); otherwise CPU falls back to float/bf16
-    //    dots whose reduction order differs from the GPU kernels.
-    if (t.dtype == FLYX_DT_GGML_Q8_0) {
-      if (!bo.packed_blocks || wt.activations != FLYX_ACT_Q8) return false;
-      const BlockLayout lo = blocks_layout(t.dtype);
-      if (!lo.values || cols % lo.values != 0) return false;
-      const size_t blocks = size_t(cols) / size_t(lo.values);
-      if (size_mul(blocks, lo.stride + lo.scales * sizeof(uint16_t)) > kLoadSlotBytes - 16) return false;
-      return cold_gpu_q8_kernel(t.dtype, cols, isa) != nullptr;
-    }
-    return false;
-  };
-  for (int i = 0; i < d.n_blocks; ++i) {
-    if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
-    const auto& f = d.blocks[i].moe;
-    for (int w : {f.separate_gate_up ? f.gate : f.gate_up, f.separate_gate_up ? f.up : -1, f.down}) {
-      if (w < 0) continue;
-      if (!projection_ok(w)) return false;
-    }
-  }
-  return any_nvfp4;
-}
+// Removed with the GPU-bits reproduction kernels in Gate 4: no CPU arithmetic reproduces the mapped path's bits
+// (this was cpu_path_bit_identical's check). The CPU path always uses its own arithmetic, so auto prices it at the
+// plain 1-row shape; see resolve_expert_path and cpu_path_moves_tokens (loader/bind.cpp).
 
 PathRates expert_path_rates(const BackendOptions& o, const char** source) {
   {
@@ -1159,22 +1049,29 @@ void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::stri
   const bool rounds_given = o->nvfp4_rounds_given || o->kernels.moe_vec;
   const bool file = nvfp4_expert_file(d);
   if (!o->moe_pairs_f16_given) o->kernels.moe_pairs_f16 = file;
-  if (rounds_given && o->moe_situ_given && o->expert_cpu_order_given) return;
+  if (rounds_given && o->moe_situ_given && o->expert_cpu_order_given) {
+    // A given expert_cpu_order=gpu is a deprecated no-op (the GPU-order kernels were removed in Gate 4).
+    o->expert_cpu_gpu_order = false;
+    return;
+  }
   const Nvfp4Decode c = nvfp4_decode_for(file, rounds_given ? nvfp4_rounds_of(o->kernels) : -1,
                                          o->moe_situ_given ? int(o->kernels.moe_situ == kSituExact) : -1,
-                                         o->expert_cpu_order_given ? int(o->expert_cpu_gpu_order) : -1);
+                                         // Ignored (deprecated no-op): the CPU path always uses its own arithmetic.
+                                         -1);
   if (!o->kernels.moe_vec) o->kernels.moe_nvfp4_rounds = c.rounds;
   o->kernels.moe_situ = c.exact_situ ? kSituExact : kSituFast;
-  o->expert_cpu_gpu_order = c.cpu_gpu_order;
+  o->expert_cpu_gpu_order = false;
   if (!why || !file) return;
   const char* rounds[] = {"mma", "vec", "q8"};
-  const bool q8x = c.rounds == kNvfp4RoundsQ8 && c.exact_situ && o->cpu_uses_gpu_order() &&
-                   nvfp4_expert_file(d, o->packed_blocks);
-  *why = std::string(q8x ? "q8x" : "not q8x") +
+  // q8exact: the auto bundle on an NVFP4 expert file (q8 rounds, exact SiTU). Unlike the old q8x it carries no
+  // placement-invariance promise: the CPU path uses its own arithmetic (Gate 4: KL close, not bits).
+  const bool q8exact =
+      c.rounds == kNvfp4RoundsQ8 && c.exact_situ && nvfp4_expert_file(d, o->packed_blocks);
+  *why = std::string(q8exact ? "q8exact" : "not q8exact") +
          " (auto, NVFP4 expert file): moe_nvfp4_rounds=" + rounds[std::clamp(c.rounds, 0, 2)] +
          (rounds_given ? " (given)" : "") + ", moe_situ=" + (c.exact_situ ? "exact" : "fast") +
-         (o->moe_situ_given ? " (given)" : "") + ", expert_cpu_order=" + (c.cpu_gpu_order ? "gpu" : "ggml") +
-         (o->expert_cpu_order_given ? " (given)" : "") + (o->expert_cpu_kernels ? "" : ", expert_cpu_kernels=0");
+         (o->moe_situ_given ? " (given)" : "") + ", expert_cpu_order=ggml (the GPU order was removed)" +
+         (o->expert_cpu_kernels ? "" : ", expert_cpu_kernels=0");
 }
 
 namespace {
@@ -1196,11 +1093,8 @@ bool check_cpu_path_host_commit(const BackendOptions& o, uint64_t bytes, uint64_
   if (why) why->clear();
   if (o.host_room && !cpu_path_fits_host(bytes, o.host_room)) {
     if (why) {
-      const char* what =
-          o.expert_cpu_planes && o.keep_expert_archive && o.expert_cpu_gpu_order && o.expert_cpu_kernels
-              ? "the cold experts' planes"
-              : !o.keep_expert_archive ? "the CPU's copy of the cold experts"
-                                       : "the cold experts' planes and the CPU's copy of them";
+      const char* what = !o.keep_expert_archive ? "the CPU's copy of the cold experts"
+                                                : "the cold experts' archive and the CPU's copy of them";
       char msg[256];
       std::snprintf(msg, sizeof(msg), "its host memory (%.2f GiB: %s) is past %.0f%% of the host room (%.2f GiB)",
                     double(bytes) / (1 << 30), what, 100 * kCpuPathHostShare, double(o.host_room) / (1 << 30));
@@ -1249,12 +1143,8 @@ void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::strin
       if (why) why->clear();
       return;
     }
-    // Gate 4: a drafter's width may change expert_path=auto only among bit-identical implementations (q8x on an
-    // all-NVFP4/Q8_0 expert file with GPU-order CPU kernels enabled and prompt archive retained).  When the CPU path
-    // uses placement-dependent arithmetic, price at the plain 1-row shape so enabling a drafter cannot switch
-    // arithmetic contracts on the same split.
-    const bool drafter_free = cpu_path_bit_identical(d, *o);
-    const int round_rows = drafter_free ? std::max(1, o->round_rows) : 1;
+    // Price at the requested round_rows under relaxed Gate 4 (no artificial 1-row pinning).
+    const int round_rows = std::max(1, o->round_rows);
     BackendOptions probe_o = *o;
     if (!expert_path_ticket_eligible(d, *o, round_rows)) probe_o.expert_ticket = false;
     const char* source = "";
@@ -1267,9 +1157,9 @@ void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::strin
     expert_path_times(r, round_rows, &mapped, &hybrid, &cpu, gu_share);
     int n = std::snprintf(
         reason, sizeof(reason),
-        "auto (%d-row rounds%s, %s rates): link %.1f GB/s (mapped %.1f), CPU %.1f GB/s (visit %.1f at 1r / %.1f at "
+        "auto (%d-row rounds, %s rates): link %.1f GB/s (mapped %.1f), CPU %.1f GB/s (visit %.1f at 1r / %.1f at "
         "%dr) on %d threads, hybrid %.1f + %.1f GB/s on %d; predicted cold reads mapped %.1f, hybrid %.1f, cpu %.1f GB/s",
-        round_rows, (!drafter_free && o->round_rows > 1) ? " [pinned to plain: CPU path not bit-identical]" : "", source,
+        round_rows, source,
         r.link,
         r.link_mapped > 0 ? r.link_mapped : r.link, r.cpu, r.cpu_r1, r.cpu_r4, kPathProbeWideRows, r.cpu_threads,
         r.hybrid_link, r.hybrid_exact, r.hybrid_threads, 1 / mapped, 1 / hybrid, 1 / cpu);

@@ -65,6 +65,23 @@ void OffloadRuntime::report(FILE* file) {
 }
 
 void OffloadRuntime::init_experts(flyx_bmodel* m, const OffloadPlan& plan) {
+  // The unified cold-path default for later per-layer refinement (cold_executor.h): the CPU path computes whole
+  // experts on the CPU, a hybrid load splits them through the mailbox, otherwise the GPU reads host pages. Recorded
+  // only (no per-layer policies are set here, so the dispatch keeps the placement-driven behavior); the planner owns
+  // per-layer refinement. A negative hybrid share (auto, tuned, measured) starts at half until the online take tunes
+  // it (HybridPool::tune); shares stay per layer, never one global scalar.
+  {
+    ColdLayerPolicy policy;
+    if (!m->opt.expert_direct) {
+      policy.path = ColdExpertPath::cpu;
+      policy.cpu_share = 255;
+    } else if (m->opt.expert_hybrid) {
+      policy.path = ColdExpertPath::gpu_and_cpu;
+      const int share = m->opt.expert_hybrid_share;
+      policy.cpu_share = uint8_t(share >= 0 ? std::min(255, (share * 255 + 50) / 100) : 128);
+    }
+    cold_executor_.set_default_policy(policy);
+  }
   const auto& shape = plan.cold;
   const size_t threads = m->opt.expert_threads ? std::min<size_t>(size_t(m->opt.expert_threads),
                                                                   std::max(1u, std::thread::hardware_concurrency()))
@@ -138,6 +155,29 @@ void OffloadRuntime::init_experts(flyx_bmodel* m, const OffloadPlan& plan) {
   CK(cudaEventRecord(w->ready, nullptr));
   cold_ = std::move(w);
   if (m->opt.expert_cpu_profile) place_from_profile(m, plan);
+  init_cold_executor(m);
+}
+
+void OffloadRuntime::init_cold_executor(flyx_bmodel* m) {
+  if (!m) return;
+  HybridPool* pool = hybrid();
+  cold_executor_.bind_hybrid_pool(pool);
+  const int opt_share = m->opt.expert_hybrid_share;
+  const uint8_t hybrid_share =
+      opt_share >= 0 ? uint8_t(std::clamp((opt_share * 255 + 50) / 100, 0, 255)) : uint8_t(255);
+  for (auto& blk : m->blocks) {
+    auto* f = std::get_if<MoeBlock>(&blk);
+    if (!f) continue;
+    if (f->cold_gu) {
+      cold_executor_.set_layer_policy(f, {ColdExpertPath::cpu, 255});
+    } else if (f->mapped && f->mapped->cpu_ok && pool) {
+      if (f->mapped->hybrid_index >= 0) cold_executor_.bind_layer_hybrid_index(f, f->mapped->hybrid_index);
+      cold_executor_.set_layer_policy(f, {ColdExpertPath::gpu_and_cpu, hybrid_share});
+    } else {
+      if (f->mapped && f->mapped->hybrid_index >= 0) cold_executor_.bind_layer_hybrid_index(f, f->mapped->hybrid_index);
+      cold_executor_.set_layer_policy(f, {ColdExpertPath::gpu_reads_ram, 0});
+    }
+  }
 }
 
 // expert_cpu_profile: each layer's resident experts the ones the local decode profile routed to most, from the plan's

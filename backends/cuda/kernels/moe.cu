@@ -1120,7 +1120,7 @@ __global__ void __launch_bounds__(256)
 }
 
 // Whether the GGML block (packed) path launches its 8-bit staging and its weighted sum as programmatic dependents
-// (launch_dependent).  It pays under an NVFP4 expert file's q8 rounds (q8x: f78df819, A5's K1).  Elsewhere the early
+// (launch_dependent).  It pays under an NVFP4 expert file's q8 rounds (measured as q8x in f78df819, A5's K1).  Elsewhere the early
 // launches sit resident, waiting, beside the large dp4a gate|up kernels and take their SM slots: UD-Q2_K_XL's plain
 // decoding lost 0.9% (IQ2_S's one-row gate|up +2.6%), so those launches stay plain there.  Either way the same bits.
 inline bool packed_pdl(const Launch& L) { return nvfp4_rounds_of(opts(L)) == kNvfp4RoundsQ8; }
@@ -1605,9 +1605,8 @@ __global__ void __launch_bounds__(32 * kVecWarps)
 }
 
 // The hybrid cold experts' NVFP4 pairs (hybrid.cu, weight-offload.md): a block a pair and kVecWarps warps of columns,
-// as k_moe_nvfp4_vec takes them.  In time: the CPU's raw sums (cpu_gate_up's, this kernel's order; __ldcv: host memory
-// the CPU wrote after this kernel's last visit read it), through SiTU as the fused vector kernel applies it.  Late:
-// the pair's columns by the vector kernel's own products from the expert's pages.  Either way the round's bits.
+// as k_moe_nvfp4_vec takes them.  The pool takes no vector-round visits (its fast dots read staged 8-bit rows only),
+// so the GPU computes every pair, in time and late: the round's bits.
 template <bool FUSE_ACT>
 __global__ void __launch_bounds__(32 * kVecWarps) k_hybrid_finish_nvfp4(HybridFinish a) {
   const HybridVisit& v = *a.visit;
@@ -1684,8 +1683,8 @@ __global__ void k_moe_nvfp4_vec_sum(const float* act, int ld, const uint8_t* Q, 
 
 // The rounds' arithmetic contracts (moe_nvfp4_rounds_kind): by default the tensor-core path (bf16 inputs, MMA) at
 // every width.  With option moe_nvfp4_rounds=vec the rounds, and the prompt passes of 16 rows or fewer that compute as
-// rounds, take the F32 column-at-a-time vector kernels, an order a CPU reproduces bit for bit (the hybrid cold experts,
-// cpu_gate_up.h); longer prompt passes keep the tensor cores.  Option moe_vec=1 takes the vector kernels everywhere.
+// rounds, take the F32 column-at-a-time vector kernels, whose float32 visits stay on the GPU (the hybrid cold experts
+// take no vector visits); longer prompt passes keep the tensor cores.  Option moe_vec=1 takes the vector kernels everywhere.
 // Measured (RTX 5070 Ti, Inkling-2-Mini NVFP4, 71 of 128 experts resident): vector rounds give the same KL against the
 // BF16 release (0.00228 against 0.00234) and decode within -4.6..+1.7% of the tensor-core ones in plain decoding, and
 // 9-12% slower on a cached chat turn at DSpark width 3, where they accepted fewer tokens a round on that text (2.63
@@ -3327,7 +3326,7 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
                    int top_k, int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc,
                    const Launch& L, const bf16* act_bf16, int grouped, BankDispatch dispatch, const float* bias,
                    const uint8_t* act8, const NextNorm& then, bool q8_ready) {
-  // An NVFP4 expert file's q8 rounds (q8x) on the planes' 8-bit view: moe_down's calls as a bank's
+  // An NVFP4 expert file's q8 rounds (q8exact) on the planes' 8-bit view: moe_down's calls as a bank's
   if (!W.packed() && W.q && !act_bf16 && moe_nvfp4_rounds_kind(L, rows) == kNvfp4RoundsQ8)
     return moe_down_rows(act, ld_act, nvfp4_q8_view(W), eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, L,
                          nullptr, grouped, dispatch, bias, act8, then, q8_ready);

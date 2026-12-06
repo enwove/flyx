@@ -12,7 +12,7 @@
 //
 // On a GPU every operation is an explicit __f*_rn intrinsic, which nvcc never fuses; a CPU translation unit using it
 // must not contract a multiply and an add either, and must not flush subnormals.  The build gives every such unit
-// -ffp-contract=off where GCC or Clang compile it (cold_q8.cpp and cpu_gate_up.cpp, in backends/cuda, tests and bench);
+// -ffp-contract=off where GCC or Clang compile it (cold_q8.cpp, in backends/cuda, tests and bench);
 // MSVC does not contract under /fp:precise.  No pragma here: GCC ignores #pragma STDC FP_CONTRACT (a warning under
 // -Wall), and under Clang it would stay in force for the rest of the including file.
 #pragma once

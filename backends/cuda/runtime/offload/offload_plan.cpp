@@ -12,9 +12,9 @@
 #include <string>
 #include <tuple>
 
-#include "backends/cuda/runtime/offload/cpu_gate_up.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_profile.h"
+#include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 
 namespace flyx::cuda {
@@ -571,8 +571,9 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
         }
         plan.cold.archive_bytes = size_add(plan.cold.archive_bytes, bank.archive_bytes(e - hot));
       }
-      if (!cold_uses_planes(src, layout, o.expert_cpu_planes, o.keep_expert_archive, o.expert_cpu_kernels,
-                            o.expert_cpu_gpu_order)) {
+      // The CPU path always keeps its own copy of the cold experts (the bank-plane fast path was removed with the
+      // GPU-bits reproduction kernels in Gate 4: expert_cpu_planes is a deprecated no-op).
+      {
         const size_t raw = layout.format == ExpertLayout::bf16_rows ? layout.payload_bytes() : src.t->nbytes;
         plan.pageable_bytes =
             size_add(plan.pageable_bytes, size_mul(e - hot, raw / e + (src.scale2 ? sizeof(float) : 0)));
@@ -609,16 +610,17 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
           plan.pageable_bytes =
               size_add(plan.pageable_bytes, n * (3 * sizeof(uint32_t) + 2 * sizeof(int) + 3 * sizeof(uint64_t)));
         }
-        if (o.expert_hybrid >= 1 && o.kernels.moe_situ == kSituExact && f.hidden % 256 == 0 &&
-            f.hidden <= kCpuGateUpMaxK) {
-          const int dtype = mapped_hybrid_dtype(first(f), hot);
+        // Whole-expert hybrid scratch for cold_hybrid_down_type whenever gate|up takes 8-bit inputs.
+        const int dtype = mapped_hybrid_dtype(first(f), hot);
+        const int align = cold_fast_block_align(dtype);
+        if (o.expert_hybrid >= 1 && !cold_fast_f32_input(dtype) && align > 0 && f.hidden % align == 0 &&
+            f.hidden <= kColdFastMaxK) {
           const int up_dtype = f.gate_up < 0 ? mapped_hybrid_dtype(f.up, hot) : dtype;
-          if (cpu_gate_up_type(dtype) && !cpu_gate_up_f32(dtype) && (f.gate_up >= 0 || up_dtype == dtype)) {
+          if (cold_fast_dot_type(dtype) && (f.gate_up >= 0 || up_dtype == dtype)) {
             const int down_dtype = mapped_hybrid_dtype(f.down, hot);
-            const bool down_ok = down_dtype == FLYX_DT_GGML_NVFP4 || down_dtype == FLYX_DT_GGML_Q8_0 ||
-                                 down_dtype == FLYX_DT_GGML_Q4_K || down_dtype == FLYX_DT_GGML_IQ3_XXS;
-            const int down_align = (down_dtype == FLYX_DT_GGML_NVFP4 || down_dtype == FLYX_DT_GGML_Q8_0) ? 32 : 256;
-            if (down_ok && f.inter > 0 && f.inter % down_align == 0 && f.inter <= kCpuGateUpMaxK)
+            const int down_align = cold_fast_block_align(down_dtype);
+            if (cold_hybrid_down_type(down_dtype) && f.inter > 0 && down_align > 0 && f.inter % down_align == 0 &&
+                f.inter <= kColdFastMaxK)
               max_hybrid_down_I = std::max(max_hybrid_down_I, f.inter);
           }
         }

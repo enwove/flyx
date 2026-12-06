@@ -115,7 +115,7 @@ struct MoeBlockOps {
   bool rounds_only = false;
 };
 
-// The block types whose gate|up the CPU computes with the GPU's bits (runtime/offload/cpu_gate_up.h).
+// The block types whose gate|up the hybrid workers compute with the fast whole-expert dots.
 constexpr bool moe_hybrid_type(int dtype) {
   return dtype == FLYX_DT_GGML_IQ1_S || dtype == FLYX_DT_GGML_IQ2_XXS || dtype == FLYX_DT_GGML_IQ2_XS ||
          dtype == FLYX_DT_GGML_IQ2_S || dtype == FLYX_DT_GGML_IQ3_XXS || dtype == FLYX_DT_GGML_Q4_K ||

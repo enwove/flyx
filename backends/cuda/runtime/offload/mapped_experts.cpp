@@ -2,7 +2,7 @@
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 
 #include "backends/cuda/regions/layers.h"
-#include "backends/cuda/runtime/offload/cpu_gate_up.h"
+#include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/offload/hybrid_cache.h"
 #include "core/interfaces/atomic_file.h"
 
@@ -1803,7 +1803,8 @@ std::string hybrid_machine(int threads, CpuIsa isa, int wait_us, const std::stri
 void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
   const auto& o = model->opt;
   if (!o.expert_hybrid || pairs_.empty() || hybrid_) return;
-  const CpuIsa widest = cpu_gate_up_isa();
+  // The fast whole-expert dots cap the SIMD from expert_simd (cold_fast_isa); the pool refuses the rest.
+  const CpuIsa widest = cold_fast_isa();
   const CpuIsa isa =
       o.expert_simd >= 512 ? widest : o.expert_simd >= 256 ? std::min(widest, CpuIsa::avx2) : CpuIsa::scalar;
   try {
@@ -1821,24 +1822,24 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
     std::lock_guard lock(mutex_);
     for (auto& layer : pairs_) {
       const ExpertMat& g = layer.gate.mat;
-      // The hybrid's finish applies SiTU or SwiGLU with no biases: none of a layer of another activation (base_act),
-      // nor of one with expert biases (its GEMM leaves the CPU's experts out as a bank, which takes no bias).
-      // GGML blocks on 8-bit inputs (dp4a rounds), or NVFP4 with its rounds on the vector kernels
-      // (moe_nvfp4_rounds=vec) or on 8-bit inputs (q8: FLYX_DT_GGML_NVFP4): the GPU kernels the CPU reproduces
-      // (cpu_gate_up.h); the tensor-core rounds (mma) it cannot.
+      // The fast path computes all 9 hybrid block types (cold_fast_dot_type) in aligned whole blocks; every other
+      // block type stays on the GPU (refused). GGML blocks on 8-bit inputs (dp4a rounds), NVFP4 with q8 rounds
+      // (moe_nvfp4_rounds=q8 -> FLYX_DT_GGML_NVFP4), and NVFP4 vector rounds (moe_nvfp4_rounds=vec -> FLYX_DT_NVFP4).
       const int rounds = nvfp4_rounds_of(model->opt.kernels);
       auto mat_dtype = [&](const ExpertMat& m) -> int {
         if (m.packed()) return m.blk.q8 ? m.blk.dtype : 0;
-        if (m.q && m.s && rounds != kNvfp4RoundsMma)
-          return rounds == kNvfp4RoundsQ8 ? FLYX_DT_GGML_NVFP4 : FLYX_DT_NVFP4;
+        if (m.q && m.s) return rounds == kNvfp4RoundsQ8 ? FLYX_DT_GGML_NVFP4 : rounds == kNvfp4RoundsVec ? FLYX_DT_NVFP4 : 0;
         return 0;
       };
       const int dtype = mat_dtype(g);
       const int up_dtype = layer.separate ? mat_dtype(layer.up.mat) : dtype;
-      if (!layer.base_act || layer.biased || !cpu_gate_up_type(dtype) ||
-          (layer.separate && (!cpu_gate_up_type(up_dtype) || cpu_gate_up_f32(up_dtype) != cpu_gate_up_f32(dtype) ||
-                              layer.up.mat.N != g.N)) ||
-          layer.hidden % 256 || layer.hidden > kCpuGateUpMaxK)
+      const int align = cold_fast_block_align(dtype);
+      const int up_align = cold_fast_block_align(up_dtype);
+      if (!layer.base_act || layer.biased || !cold_fast_dot_type(dtype) ||
+          (layer.separate &&
+           (!cold_fast_dot_type(up_dtype) || cold_fast_f32_input(up_dtype) != cold_fast_f32_input(dtype) ||
+            layer.up.mat.N != g.N || up_align <= 0 || layer.hidden % up_align)) ||
+          align <= 0 || layer.hidden % align || layer.hidden > kColdFastMaxK)
         continue;
       // Its gate|up (or gate and up, plus down for expert_hybrid >= 1) payload and scale planes: the host reads of
       // their host pages, and the workers' map of them.  A scale plane small enough to sit in device memory leaves the
@@ -1884,17 +1885,17 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
       };
       if (!grant_mat(g, &layer.cpu_scales) || (layer.separate && !grant_mat(layer.up.mat, &layer.up_cpu_scales)))
         continue;
-      if (o.expert_hybrid >= 1 && o.kernels.moe_situ == kSituExact && !cpu_gate_up_f32(dtype) &&
-          (!layer.separate || up_dtype == dtype)) {
+      // Whole pairs (gate|up + SiTU/SwiGLU + down): CPU's down supports cold_hybrid_down_type (GGML_NVFP4, Q8_0,
+      // Q4_K, IQ3_XXS) whenever gate|up takes 8-bit inputs (regardless of moe_situ mode).
+      if (o.expert_hybrid >= 1 && !cold_fast_f32_input(dtype) && (!layer.separate || up_dtype == dtype)) {
         const ExpertMat& d = layer.down.mat;
         const bool down_nvfp4 = !d.packed() && d.q && d.s && rounds == kNvfp4RoundsQ8;
         const int down_dtype = d.packed() ? d.blk.dtype : down_nvfp4 ? FLYX_DT_GGML_NVFP4 : 0;
-        const bool down_ok = down_dtype == FLYX_DT_GGML_NVFP4 || down_dtype == FLYX_DT_GGML_Q8_0 ||
-                             down_dtype == FLYX_DT_GGML_Q4_K || down_dtype == FLYX_DT_GGML_IQ3_XXS;
-        const int down_align = (down_dtype == FLYX_DT_GGML_NVFP4 || down_dtype == FLYX_DT_GGML_Q8_0) ? 32 : 256;
+        const int down_align = cold_fast_block_align(down_dtype);
         const int I = layer.separate ? g.N : g.N / 2;
-        if (down_ok && (down_nvfp4 || (d.packed() && d.blk.q8)) && (layer.separate || g.N == 2 * I) && I > 0 &&
-            I % down_align == 0 && I <= kCpuGateUpMaxK && grant_mat(d, &layer.down_cpu_scales)) {
+        if (cold_hybrid_down_type(down_dtype) && (down_nvfp4 || (d.packed() && d.blk.q8)) &&
+            (layer.separate || g.N == 2 * I) && I > 0 && down_align > 0 && I % down_align == 0 &&
+            I <= kColdFastMaxK && grant_mat(d, &layer.down_cpu_scales)) {
           layer.hybrid_down = true;
           max_down_I = std::max(max_down_I, I);
         }
@@ -2589,7 +2590,8 @@ HybridTake ExpertAddressSpace::calibrate_take(flyx_bmodel* model, const MappedEx
     if (note) *note = "not measured (a route shape the hybrid does not take)";
     return take;
   }
-  const size_t blocks = size_t(K) / 256, stride = size_t(cpu_gate_up_stride(g.blk.dtype));
+  const size_t p_row = cold_row_payload_bytes(g.blk.dtype, K),
+               s_row = cold_row_scale_bytes(g.blk.dtype, K);
   // The visit's buffers: inputs and their staging, routed slots, output, a mailbox in mapped host memory.
   std::vector<void*> device;
   auto dev = [&](size_t bytes) {
@@ -2701,15 +2703,15 @@ HybridTake ExpertAddressSpace::calibrate_take(flyx_bmodel* model, const MappedEx
         a.dtype = g.blk.dtype;
         a.payload = g.blk.data;
         a.scales = layer.cpu_scales;
-        a.expert_payload = size_t(g.N) * blocks * stride;
-        a.expert_scales = size_t(g.N) * blocks * size_t(cpu_gate_up_scale_bytes(g.blk.dtype));
+        a.expert_payload = size_t(g.N) * p_row;
+        a.expert_scales = size_t(g.N) * s_row;
         a.gains = g.rs;
         if (up) {
           a.up_dtype = up->blk.dtype;
           a.up_payload = up->blk.data;
           a.up_scales = layer.up_cpu_scales;
-          a.up_expert_payload = size_t(up->N) * blocks * size_t(cpu_gate_up_stride(up->blk.dtype));
-          a.up_expert_scales = size_t(up->N) * blocks * size_t(cpu_gate_up_scale_bytes(up->blk.dtype));
+          a.up_expert_payload = size_t(up->N) * cold_row_payload_bytes(up->blk.dtype, K);
+          a.up_expert_scales = size_t(up->N) * cold_row_scale_bytes(up->blk.dtype, K);
           a.up_gains = up->rs;
         }
         a.box = box;

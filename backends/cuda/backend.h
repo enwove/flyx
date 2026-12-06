@@ -268,25 +268,24 @@ struct BackendOptions {
   // The CPU path's staged banks of cold experts: at most this many experts each (0: about 128 MiB of them).
   int expert_bank_experts = 0;
   // The CPU cold-expert path's own kernels (weight-offload.md): GGUF NVFP4 and Q8_0 on 8-bit inputs with exact integer
-  // dots (cold_q8.cpp); 0 keeps the generic cold dots.  The expert_cpu_* options but expert_cpu_order are on by default:
-  // they apply only where the CPU path runs.
+  // dots (cold_q8.cpp); 0 keeps the generic cold dots. expert_cpu_kernels applies only where the CPU path runs.
+  // (expert_cpu_order=gpu and expert_cpu_planes were removed with the GPU-bits reproduction kernels in Gate 4: both
+  // still parse as deprecated no-ops, the CPU path always keeping its own copy in its own arithmetic.)
   bool expert_cpu_kernels = true;
-  // ... and their order (option expert_cpu_order): llama.cpp's CPU arithmetic, as Basalt's RAM experts (ggml), or the
-  // GPU's q8 rounds' (gpu: the GPU's 8-bit groups, 32 lanes, the xor tree), whose output equals the mapped path's at
-  // every placement under moe_nvfp4_rounds=q8 and moe_situ=exact.  Another arithmetic contract.  auto (the default)
-  // leaves it to resolve_nvfp4_decode: gpu on an NVFP4 expert file under q8x, else ggml.
+  // Deprecated no-op (parsed so existing callers keep loading): the GPU's q8 order was removed in Gate 4.
+  // auto (the default) leaves it to resolve_nvfp4_decode, which always resolves ggml now.
   bool expert_cpu_gpu_order = false;
   bool cpu_uses_gpu_order() const { return expert_cpu_kernels && expert_cpu_gpu_order; }
-  // Under expert_cpu_order=gpu with the bank archive kept, compute cold NVFP4 and Q8_0 experts directly from the bank
-  // planes and drop ColdMatrix::data (the duplicate GGUF-block copy).  Bit-identical to expert_cpu_planes=0, which
-  // keeps the copy (for comparison).  On by default: the same bits, no slower anywhere measured, and the cold experts
-  // held once (a pageable copy Windows paged out after the load, the first request then decoding at half speed).
+  // Deprecated no-op (parsed so existing callers keep loading): the bank-plane fast path was removed with the
+  // GPU-bits reproduction kernels in Gate 4. The CPU path always keeps its own copy of the cold experts.
   bool expert_cpu_planes = true;
-  // The load estimate reports every split that leaves cold experts to the CPU as moving the tokens (cpu_experts), as
-  // before q8x made them placement-invariant: the engine's refusal beside a drafter at another split, for tests.
+  // Deprecated no-op (parsed so existing callers keep loading): the load estimate always reports every split
+  // that leaves cold experts to the CPU as moving the tokens (cpu_experts), now that no CPU arithmetic is
+  // placement-invariant.
   bool expert_split_strict = false;
   // moe_nvfp4_rounds (or moe_vec_rounds), moe_situ and expert_cpu_order given by name: auto, the default, leaves each
-  // to resolve_nvfp4_decode at load (runtime/offload/expert_path.h), which gives an NVFP4 expert file q8x.
+  // to resolve_nvfp4_decode at load (runtime/offload/expert_path.h), which gives an NVFP4 expert file the q8exact
+  // bundle (q8 rounds, exact SiTU; the CPU order always resolves ggml now).
   bool nvfp4_rounds_given = false, moe_situ_given = false, expert_cpu_order_given = false, moe_pairs_f16_given = false;
   // The CPU cold-expert path places each layer's resident experts from the local decode profile at load (expert_profile
   // names its folder): 1 within each layer's count, 2 the layers' counts from it too (the uniform split's bytes, by

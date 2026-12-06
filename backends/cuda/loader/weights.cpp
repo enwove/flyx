@@ -936,13 +936,11 @@ ExpertMat WeightLoader::expert_mat(const std::vector<int>& ws, int hot, bool map
   layout.rows = all * N;
   if (E < all) {
     if (ws.size() > 1) throw std::logic_error("experts stacked at load leave no cold expert to the CPU");
-    const bool use_planes = cold_uses_planes(weights_[w], layout, m_->opt.expert_cpu_planes,
-                                             m_->opt.keep_expert_archive, m_->opt.expert_cpu_kernels,
-                                             m_->opt.expert_cpu_gpu_order);
-    auto matrix = std::make_shared<ColdMatrix>(weights_[w], int(E), layout, !use_planes);
+    // The bank-plane fast path was removed with the GPU-bits reproduction kernels in Gate 4 (expert_cpu_planes is a
+    // deprecated no-op): the CPU path always keeps its own copy of the cold experts.
+    auto matrix = std::make_shared<ColdMatrix>(weights_[w], int(E), layout, true);
     matrix->resolve(m_->opt.expert_simd, m_->opt.expert_integer, m_->opt.expert_cpu_kernels,
-                    m_->opt.cpu_uses_gpu_order(),
-                    m_->opt.kernels.moe_situ == kSituExact, use_planes);
+                    m_->opt.kernels.moe_situ == kSituExact);
     if (m_->opt.keep_expert_archive) {
       uint8_t* pinned = nullptr;
       if (pinned_archive) {

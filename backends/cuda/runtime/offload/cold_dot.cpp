@@ -37,14 +37,48 @@ float cold_dot_scalar(int dtype, const uint8_t* row, const float* x, int cols) {
   return sum;
 }
 
-#ifdef FLYX_AVX2
-namespace {
-
 const auto kFp4Codes = [] {
   std::array<float, 16> codes{};
   for (size_t i = 0; i < codes.size(); ++i) codes[i] = .5f * kvalues_mxfp4[i];
   return codes;
 }();
+
+const auto kFullE4m3Signed = [] {
+  std::array<float, 256> table{};
+  for (int i = 0; i < 256; ++i) {
+    const int v = i & 127;
+    const float mag =
+        v == 127 ? 0.f : v < 8 ? std::ldexp(float(v), -9) : std::ldexp(float(8 + (v & 7)), (v >> 3) - 10);
+    table[size_t(i)] = (i & 128) && v != 127 ? -mag : mag;
+  }
+  return table;
+}();
+
+float nvfp4_split_f32_scalar(const uint8_t* codes, const uint8_t* scales, const float* x, int cols) {
+  float sum = 0.f;
+  for (int k = 0; k < cols; k += 16) {
+    const float scale = kFullE4m3Signed[scales[k / 16]];
+    const uint8_t* q = codes + k / 2;
+    for (int i = 0; i < 8; ++i) {
+      const uint8_t b = q[i];
+      sum = std::fma(kFp4Codes[b & 15] * scale, x[k + 2 * i], sum);
+      sum = std::fma(kFp4Codes[b >> 4] * scale, x[k + 2 * i + 1], sum);
+    }
+  }
+  return sum;
+}
+
+float iq_q8_dot_scalar(int dtype, const uint8_t* row, const ColdQ8* x, int cols) {
+  flyx_tensor_view v{};
+  v.dtype = dtype;
+  v.data = row;
+  float sum = 0.f;
+  for (int i = 0; i < cols; ++i) sum = std::fma(float(ops::load(&v, i)), x[i / 32].d * x[i / 32].q[i % 32], sum);
+  return sum;
+}
+
+#ifdef FLYX_AVX2
+namespace {
 
 template <bool Nv>
 const float* fp4_scales() {
@@ -548,6 +582,57 @@ FLYX_AVX512 void vector_dot_512_rows(const uint8_t* row, const float* const* inp
   for (int r = 0; r < M; ++r) result[r] = _mm512_reduce_add_ps(acc[r]);
 }
 
+template <int M>
+FLYX_AVX2 void nvfp4_split_f32_avx2_rows(const uint8_t* codes, const uint8_t* scales, const float* const* inputs,
+                                         int cols, float* result) {
+  const __m256 lut_lo = _mm256_loadu_ps(kFp4Codes.data());
+  const __m256 lut_hi = _mm256_loadu_ps(kFp4Codes.data() + 8);
+  const __m128i mask15 = _mm_set1_epi8(15);
+  __m256 acc[M]{};
+  for (int k = 0; k < cols; k += 16) {
+    const __m256 scale = _mm256_set1_ps(kFullE4m3Signed[scales[k / 16]]);
+    for (int j = 0; j < 2; ++j) {
+      uint32_t raw = 0;
+      std::memcpy(&raw, codes + k / 2 + 4 * j, 4);
+      const __m128i b4 = _mm_cvtsi32_si128(int(raw));
+      const __m128i lo = _mm_and_si128(b4, mask15);
+      const __m128i hi = _mm_and_si128(_mm_srli_epi16(b4, 4), mask15);
+      const __m256i c8 = _mm256_cvtepu8_epi32(_mm_unpacklo_epi8(lo, hi));
+      const __m256 w = _mm256_blendv_ps(_mm256_permutevar8x32_ps(lut_lo, c8), _mm256_permutevar8x32_ps(lut_hi, c8),
+                                        _mm256_castsi256_ps(_mm256_slli_epi32(c8, 28)));
+      const __m256 ws = _mm256_mul_ps(w, scale);
+      for (int r = 0; r < M; ++r) acc[r] = _mm256_fmadd_ps(ws, _mm256_loadu_ps(inputs[r] + k + 8 * j), acc[r]);
+    }
+  }
+  for (int r = 0; r < M; ++r) {
+    alignas(32) float lanes[8];
+    _mm256_store_ps(lanes, acc[r]);
+    float sum = 0.f;
+    for (float v : lanes) sum += v;
+    result[r] = sum;
+  }
+}
+
+template <int M>
+FLYX_AVX512 void nvfp4_split_f32_512_rows(const uint8_t* codes, const uint8_t* scales, const float* const* inputs,
+                                          int cols, float* result) {
+  const __m512 lookup = _mm512_loadu_ps(kFp4Codes.data());
+  const __m128i mask15 = _mm_set1_epi8(15);
+  __m512 acc[M]{};
+  for (int k = 0; k < cols; k += 16) {
+    const __m512 scale = _mm512_set1_ps(kFullE4m3Signed[scales[k / 16]]);
+    uint64_t raw = 0;
+    std::memcpy(&raw, codes + k / 2, 8);
+    const __m128i b8 = _mm_cvtsi64_si128(static_cast<long long>(raw));
+    const __m128i lo = _mm_and_si128(b8, mask15);
+    const __m128i hi = _mm_and_si128(_mm_srli_epi16(b8, 4), mask15);
+    const __m512i c16 = _mm512_cvtepu8_epi32(_mm_unpacklo_epi8(lo, hi));
+    const __m512 ws = _mm512_mul_ps(_mm512_permutexvar_ps(c16, lookup), scale);
+    for (int r = 0; r < M; ++r) acc[r] = _mm512_fmadd_ps(ws, _mm512_loadu_ps(inputs[r] + k), acc[r]);
+  }
+  for (int r = 0; r < M; ++r) result[r] = _mm512_reduce_add_ps(acc[r]);
+}
+
 template <int Type, class B, int Span> FLYX_AVX512 float vector_dot_512(const uint8_t* row, const float* x, int cols) {
   float sum;
   vector_dot_512_rows<Type, B, Span, 1>(row, &x, cols, &sum);
@@ -724,5 +809,195 @@ float cold_dot_limited(int dtype, const uint8_t* row, const float* input, int co
 }
 float cold_dot(int dtype, const uint8_t* row, const float* input, int cols) {
   return cold_dot_limited(dtype, row, input, cols, CpuIsa::avx512);
+}
+
+namespace {
+
+float nvfp4_split_f32_dot(const uint8_t* codes, const uint8_t* scales, const float* input, int cols, CpuIsa limit) {
+#ifdef FLYX_AVX2
+  static const bool avx2 = has_avx2(), avx512 = has_avx512();
+  if (avx512 && limit >= CpuIsa::avx512) {
+    float sum = 0.f;
+    nvfp4_split_f32_512_rows<1>(codes, scales, &input, cols, &sum);
+    return sum;
+  }
+  if (avx2 && limit >= CpuIsa::avx2) {
+    float sum = 0.f;
+    nvfp4_split_f32_avx2_rows<1>(codes, scales, &input, cols, &sum);
+    return sum;
+  }
+#endif
+  (void)limit;
+  return nvfp4_split_f32_scalar(codes, scales, input, cols);
+}
+
+void interleave_iq_or_q8_row(int dtype, const uint8_t* codes, const uint8_t* scales, int cols, uint8_t* dst) {
+  const int align = cold_fast_block_align(dtype);
+  const size_t p_blk = cold_row_payload_bytes(dtype, align);
+  const size_t s_blk = cold_row_scale_bytes(dtype, align);
+  const size_t blk_bytes = s_blk + p_blk;
+  const int blocks = cols / align;
+  for (int b = 0; b < blocks; ++b) {
+    std::memcpy(dst + size_t(b) * blk_bytes, scales + size_t(b) * s_blk, s_blk);
+    std::memcpy(dst + size_t(b) * blk_bytes + s_blk, codes + size_t(b) * p_blk, p_blk);
+  }
+}
+
+using SplitNvfpF32Fn = void (*)(const uint8_t*, const uint8_t*, const float* const*, int, float*);
+using RowDotF32Fn = void (*)(const uint8_t*, const float* const*, int, float*);
+using RowDotQ8Fn = void (*)(const uint8_t*, const ColdQ8* const*, int, float*);
+
+bool project_nvfp4_f32(const uint8_t* payload, size_t payload_stride, const uint8_t* scales, size_t scale_stride, int c0,
+                       int c1, int cols, const float* const* in, const int* out_rows, int n_rows, float gain,
+                       float* out, size_t ld_out, CpuIsa limit) {
+  SplitNvfpF32Fn d1 = nullptr, d2 = nullptr, d4 = nullptr, d8 = nullptr;
+#ifdef FLYX_AVX2
+  static const bool avx2 = has_avx2(), avx512 = has_avx512();
+  if (avx512 && limit >= CpuIsa::avx512) {
+    d1 = nvfp4_split_f32_512_rows<1>;
+    d2 = nvfp4_split_f32_512_rows<2>;
+    d4 = nvfp4_split_f32_512_rows<4>;
+    d8 = nvfp4_split_f32_512_rows<8>;
+  } else if (avx2 && limit >= CpuIsa::avx2) {
+    d1 = nvfp4_split_f32_avx2_rows<1>;
+    d2 = nvfp4_split_f32_avx2_rows<2>;
+    d4 = nvfp4_split_f32_avx2_rows<4>;
+    d8 = nvfp4_split_f32_avx2_rows<8>;
+  }
+#endif
+  (void)limit;
+  for (int r = 0; r < n_rows;) {
+    const int left = n_rows - r;
+    const int n = d8 ? (left >= 8 ? 8 : left >= 4 ? 4 : left >= 2 ? 2 : 1) : 1;
+    const SplitNvfpF32Fn fn = n == 8 ? d8 : n == 4 ? d4 : n == 2 ? d2 : d1;
+    for (int c = c0; c < c1; ++c) {
+      const uint8_t* c_ptr = payload + size_t(c) * payload_stride;
+      const uint8_t* s_ptr = scales + size_t(c) * scale_stride;
+      float sums[8];
+      if (fn)
+        fn(c_ptr, s_ptr, in + r, cols, sums);
+      else
+        sums[0] = nvfp4_split_f32_scalar(c_ptr, s_ptr, in[r], cols);
+      for (int i = 0; i < n; ++i) out[size_t(out_rows[r + i]) * ld_out + size_t(c)] = gain * sums[i];
+    }
+    r += n;
+  }
+  return true;
+}
+
+bool project_iq_or_q4k(int dtype, const uint8_t* payload, size_t payload_stride, const uint8_t* scales,
+                       size_t scale_stride, int c0, int c1, int cols, const ColdQ8* const* q8_in,
+                       const float* const* f32_in, const int* out_rows, int n_rows, float gain, float* out,
+                       size_t ld_out, uint8_t* scratch, CpuIsa limit) {
+  const bool q4k = dtype == FLYX_DT_GGML_Q4_K;
+  RowDotQ8Fn q2 = nullptr, q4 = nullptr, q8 = nullptr;
+  QuantDot q1 = nullptr;
+  RowDotF32Fn f2 = nullptr, f4 = nullptr, f8 = nullptr;
+  FloatDot f1 = nullptr;
+#ifdef FLYX_AVX2
+  static const bool avx2 = has_avx2(), vnni = has_vnni();
+  if (!q4k && q8_in && avx2 && limit >= CpuIsa::avx2) {
+    switch (dtype) {
+#define FLYX_IQ_TILE(T, B)                                                                                             \
+  case T:                                                                                                              \
+    if (vnni && limit >= CpuIsa::avx512) {                                                                           \
+      q1 = iq_dot_vnni<T, B>;                                                                                          \
+      q2 = iq_dot_vnni_rows<T, B, 2>;                                                                                  \
+      q4 = iq_dot_vnni_rows<T, B, 4>;                                                                                  \
+      q8 = iq_dot_vnni_rows<T, B, 8>;                                                                                  \
+    } else {                                                                                                           \
+      q1 = iq_dot_avx2<T, B>;                                                                                          \
+      q2 = iq_dot_avx2_rows<T, B, 2>;                                                                                  \
+      q4 = iq_dot_avx2_rows<T, B, 4>;                                                                                  \
+      q8 = iq_dot_avx2_rows<T, B, 8>;                                                                                  \
+    }                                                                                                                  \
+    break
+      FLYX_IQ_TILE(FLYX_DT_GGML_IQ1_S, block_iq1_s);
+      FLYX_IQ_TILE(FLYX_DT_GGML_IQ2_XXS, block_iq2_xxs);
+      FLYX_IQ_TILE(FLYX_DT_GGML_IQ2_XS, block_iq2_xs);
+      FLYX_IQ_TILE(FLYX_DT_GGML_IQ2_S, block_iq2_s);
+      FLYX_IQ_TILE(FLYX_DT_GGML_IQ3_XXS, block_iq3_xxs);
+#undef FLYX_IQ_TILE
+    }
+  } else if (f32_in && avx2 && limit >= CpuIsa::avx2) {
+    if (q4k) {
+      f1 = vector_dot<FLYX_DT_GGML_Q4_K, block_q4_K, 256>;
+      f2 = vector_dot_rows<FLYX_DT_GGML_Q4_K, block_q4_K, 256, 2>;
+      f4 = vector_dot_rows<FLYX_DT_GGML_Q4_K, block_q4_K, 256, 4>;
+      f8 = vector_dot_rows<FLYX_DT_GGML_Q4_K, block_q4_K, 256, 8>;
+    } else {
+      f1 = cold_float_kernel(dtype, cols, limit);
+    }
+  }
+#endif
+  if (!q4k && !scratch) return false;
+  for (int r = 0; r < n_rows;) {
+    const int left = n_rows - r;
+    int n = 1;
+    if (q8)
+      n = left >= 8 ? 8 : left >= 4 ? 4 : left >= 2 ? 2 : 1;
+    else if (f8)
+      n = left >= 8 ? 8 : left >= 4 ? 4 : left >= 2 ? 2 : 1;
+    for (int c = c0; c < c1; ++c) {
+      const uint8_t* p_col = payload + size_t(c) * payload_stride;
+      const uint8_t* row_ptr = p_col;
+      if (!q4k) {
+        interleave_iq_or_q8_row(dtype, p_col, scales + size_t(c) * scale_stride, cols, scratch);
+        row_ptr = scratch;
+      }
+      float sums[8];
+      if (!q4k && q8_in) {
+        if (n > 1)
+          (n == 8 ? q8 : n == 4 ? q4 : q2)(row_ptr, q8_in + r, cols, sums);
+        else
+          sums[0] = q1 ? q1(row_ptr, q8_in[r], cols) : iq_q8_dot_scalar(dtype, row_ptr, q8_in[r], cols);
+      } else if (f32_in) {
+        if (n > 1)
+          (n == 8 ? f8 : n == 4 ? f4 : f2)(row_ptr, f32_in + r, cols, sums);
+        else
+          sums[0] = f1 ? f1(row_ptr, f32_in[r], cols) : cold_dot_scalar(dtype, row_ptr, f32_in[r], cols);
+      } else {
+        return false;
+      }
+      for (int i = 0; i < n; ++i) out[size_t(out_rows[r + i]) * ld_out + size_t(c)] = gain * sums[i];
+    }
+    r += n;
+  }
+  return true;
+}
+
+}  // namespace
+
+bool cold_split_fast_project(int dtype, const uint8_t* payload, size_t payload_stride, const uint8_t* scales,
+                             size_t scale_stride, int c0, int c1, int cols, const ColdQ8* const* q8_in,
+                             const float* const* f32_in, const int* out_rows, int n_rows, float gain, float* out,
+                             size_t ld_out, uint8_t* scratch, CpuIsa limit) {
+  if (!cold_fast_dot_type(dtype) || cols <= 0 || cols % cold_fast_block_align(dtype) != 0) return false;
+  if (n_rows <= 0 || c1 <= c0) return true;
+  if (dtype == FLYX_DT_NVFP4 || dtype == FLYX_DT_GGML_NVFP4) {
+    if (!f32_in) return false;
+    return project_nvfp4_f32(payload, payload_stride, scales, scale_stride, c0, c1, cols, f32_in, out_rows, n_rows,
+                             gain, out, ld_out, limit);
+  }
+  if (dtype == FLYX_DT_GGML_Q8_0) {
+    if (q8_in)
+      return cold_split_q8_project(dtype, payload, payload_stride, scales, scale_stride, c0, c1, cols, q8_in, out_rows,
+                                   n_rows, gain, out, ld_out, limit);
+    return false;
+  }
+  return project_iq_or_q4k(dtype, payload, payload_stride, scales, scale_stride, c0, c1, cols, q8_in, f32_in, out_rows,
+                           n_rows, gain, out, ld_out, scratch, limit);
+}
+
+// The hybrid workers' fast float-input dot over split planes (payload codes, then scales) for all 9 fast hybrid
+// dtypes in fixed ascending K order; returns 0.f on unsupported dtypes or unaligned column counts.
+float cold_fast_dot(int dtype, const uint8_t* codes, const uint8_t* scales, const float* input, int cols,
+                    uint8_t* scratch, CpuIsa limit) {
+  if (!cold_fast_dot_type(dtype) || cols <= 0 || cols % cold_fast_block_align(dtype) != 0) return 0.f;
+  if (dtype == FLYX_DT_NVFP4 || dtype == FLYX_DT_GGML_NVFP4)
+    return nvfp4_split_f32_dot(codes, scales, input, cols, limit);
+  if (dtype == FLYX_DT_GGML_Q4_K) return cold_dot_limited(dtype, codes, input, cols, limit);
+  interleave_iq_or_q8_row(dtype, codes, scales, cols, scratch);
+  return cold_dot_limited(dtype, scratch, input, cols, limit);
 }
 }  // namespace flyx::cuda

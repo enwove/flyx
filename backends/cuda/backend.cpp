@@ -590,7 +590,8 @@ const std::vector<OptionSpec>& option_specs() {
       flag_opt("expert_mapped_output", &BackendOptions::expert_mapped_output),
       flag_opt("expert_integer", &BackendOptions::expert_integer),
       flag_opt("expert_cpu_kernels", &BackendOptions::expert_cpu_kernels),
-      // auto (the default): resolve_nvfp4_decode's choice at load (gpu on an NVFP4 expert file under q8x, else ggml).
+      // Deprecated no-op (parsed so existing callers keep loading): the GPU-order kernels were removed in Gate 4,
+      // the CPU path always uses its own arithmetic. Kept accepted (never a hard load failure for a legacy key).
       {"expert_cpu_order",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!check_choice(key, val, {"auto", "ggml", "gpu"}, err)) return false;

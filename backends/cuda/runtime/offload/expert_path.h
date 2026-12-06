@@ -28,15 +28,16 @@ const char* expert_path_name(ExpertPath path);
 // Wide round row count measured by the visit-level CPU path probe (plain 1-row vs 4-row verify rounds).
 constexpr int kPathProbeWideRows = 4;
 
-// A machine's rates, GB/s of expert bytes (0: not measured), every choice's from one probe.
+// A machine's rates, GB/s of expert bytes (0: not measured), every choice's from one probe. The v4 file format is
+// unchanged (old caches still decode); new probes leave the removed GPU-order CPU fields at 0.
 struct PathRates {
   double link = 0;   // pinned host memory to the device
   double cpu = 0;    // the CPU path's NVFP4 dots (its kernels, one input row) on cpu_threads over host memory, in the
-                     // order the options give (cpu_ggml or cpu_gpu)
-  double exact = 0;  // the hybrid's exact NVFP4 gate|up (cpu_gate_up, one row) on hybrid_threads, for the options'
-                     // rounds (exact_vec or exact_q8; 0 under the tensor-core rounds, which it cannot pair with)
-  double cpu_ggml = 0, cpu_gpu = 0;    // the CPU path's NVFP4 dot in ggml's order, and in the GPU's q8 order
-  double exact_vec = 0, exact_q8 = 0;  // the hybrid's NVFP4 gate|up under the vector and the q8 rounds
+                     // active order (select_active_rates: always ggml's now)
+  double exact = 0;  // the hybrid's fast NVFP4 gate|up (one row) on hybrid_threads, for the options' rounds
+                     // (exact_q8; 0 under the vector and tensor-core rounds, which take no CPU visits)
+  double cpu_ggml = 0, cpu_gpu = 0;    // the CPU path's NVFP4 dot in ggml's order (cpu_gpu: removed GPU order, 0)
+  double exact_vec = 0, exact_q8 = 0;  // the hybrid's NVFP4 gate|up under the vector (0: refused) and the q8 rounds
   // Visit-level CPU path rates (GB/s) at 1 and kPathProbeWideRows round rows, including the GPU<->Host ticket handoff
   // and ColdPool dispatch over cold DRAM. Active selection (cpu_r1, cpu_r4) follows cpu_gpu vs cpu_ggml.
   double cpu_r1 = 0, cpu_r4 = 0;
@@ -52,23 +53,27 @@ struct PathRates {
 };
 
 // One choice of NVFP4 offload arithmetic (weight-offload.md, numerics.md), what a chooser picks per request
-// (unified-planner A3): where the cold experts compute, the NVFP4 rounds' kernels, the CPU path's order and the 8-bit
-// rounds' SiTU.  Each combination is its own arithmetic contract: spec == plain holds within one; tokens change between
-// two except mapped against hybrid (the hybrid gives the GPU's bits).  Switching rounds or SiTU rebuilds the rounds'
-// graphs; switching the path also moves the placement (the CPU path ranks residents its own way).
+// (unified-planner A3): where the cold experts compute, the NVFP4 rounds' kernels, and the 8-bit rounds' SiTU.  Each
+// combination is its own arithmetic contract: within one, the CPU path's output still depends on the placement (its
+// own arithmetic: Gate 4, KL close to the mapped path, not bits), and the hybrid's on worker timing; tokens change
+// between two.  Switching rounds or SiTU rebuilds the rounds' graphs; switching the path also moves the placement
+// (the CPU path ranks residents its own way).
 struct ExpertChoice {
   ExpertPath path = ExpertPath::mapped;  // mapped, hybrid or cpu (not automatic)
   int rounds = 0;                        // moe_nvfp4_rounds: 0 mma (tensor cores), 1 vec, 2 q8 (kNvfp4Rounds*)
-  bool cpu_gpu_order = false;            // expert_cpu_order=gpu (the CPU path only)
+  bool cpu_gpu_order = false;            // deprecated no-op (expert_cpu_order=gpu; the GPU-order kernels were
+                                         // removed in Gate 4: the CPU path always uses its own arithmetic)
   bool exact_situ = false;               // moe_situ=exact (the 8-bit rounds' kernels only)
 };
 // The backend options that pin c (comma-separated, for --backend-opt or a /v1/load field).
 std::string expert_choice_options(const ExpertChoice& c);
-// Whether c's output is the same at every placement of the resident experts: the mapped path and the hybrid always
-// (the GPU's bits); the CPU path in the GPU's q8 order under the q8 rounds and the exact SiTU.
+// Whether c's output is the same at every placement of the resident experts: the mapped path only (the GPU computes
+// every expert the same way). The CPU path uses its own arithmetic (Gate 4), and the hybrid's answer depends on
+// worker timing, so neither is placement-invariant anymore.
 bool expert_choice_placement_invariant(const ExpertChoice& c);
-// What c leaves out ("" if nothing): the hybrid hands no NVFP4 gate|up to the CPU under the tensor-core rounds; the GPU
-// order is the CPU path's; the exact SiTU acts only on 8-bit rounds (GGML blocks, NVFP4 under q8).
+// What c leaves out ("" if nothing): the hybrid hands no NVFP4 gate|up to the CPU under the tensor-core or vector
+// rounds (its workers take q8 visits only); expert_cpu_order=gpu is a deprecated no-op; the exact SiTU acts only on
+// 8-bit rounds (GGML blocks, NVFP4 under q8); the CPU path's output depends on the placement.
 std::string expert_choice_caveat(const ExpertChoice& c);
 // The predicted seconds per GB of a round's cold experts under c, from the rates (expert_path_times with c's own
 // CPU-side rates); infinity where a rate it needs is not measured.
@@ -127,18 +132,16 @@ double nvfp4_expert_gu_share(const flyx_model_desc& d, int gpu_experts, bool pac
 // With the packed-blocks option supplied, also require Q8_0 experts to remain packed and take Q8 inputs.
 bool nvfp4_expert_file(const flyx_model_desc& d, std::optional<bool> packed_blocks = std::nullopt);
 // The NVFP4 decode options a load leaves to auto (option values "auto", the default; resolve_nvfp4_decode in
-// expert_path_rates.cpp sets them): on an NVFP4 expert file q8x, the q8 rounds, the exact SiTU and the CPU path in the
-// GPU's order, under which the mapped path, the hybrid and the CPU path give the same output at every placement (the
-// file's Q8_0 experts too: they take the exact SiTU and the GPU order with the rest, or a placement would move their
-// bits); elsewhere the tensor-core rounds, the fast SiTU and ggml's order, the defaults before q8x.  An option given
-// keeps its value; one left to auto follows q8x only where q8x still holds (the exact SiTU under q8 rounds, the GPU
-// order under both).
+// expert_path_rates.cpp sets them): on an NVFP4 expert file the q8 rounds and the exact SiTU (the q8exact bundle),
+// elsewhere the tensor-core rounds and the fast SiTU. The CPU path always uses its own arithmetic now (the GPU-order
+// kernels were removed in Gate 4: expert_cpu_order is a deprecated no-op). An option given keeps its value; one left
+// to auto follows the bundle only where it still holds (the exact SiTU under q8 rounds).
 struct Nvfp4Decode {
   int rounds;          // moe_nvfp4_rounds (kNvfp4Rounds*)
   bool exact_situ;     // moe_situ=exact
-  bool cpu_gpu_order;  // expert_cpu_order=gpu
+  bool cpu_gpu_order;  // deprecated no-op (expert_cpu_order=gpu; always resolved to false)
 };
-// The choice for a file (q8x or not) from the options given (-1: left to auto; rounds kNvfp4Rounds*).
+// The choice for a file (q8exact bundle or not) from the options given (-1: left to auto; rounds kNvfp4Rounds*).
 Nvfp4Decode nvfp4_decode_for(bool nvfp4_file, int rounds_given, int situ_exact_given, int gpu_order_given);
 
 // "0": none; "auto": beside the decode profiles; else that folder.
@@ -169,11 +172,9 @@ void apply_expert_choice(const ExpertChoice& c, BackendOptions* o);
 // auto chose, for the verbose report ("" where nothing was left to auto).
 void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::string* why = nullptr);
 
-// Whether cold experts on the CPU produce the exact bits of the mapped/hybrid GPU path for this model and options:
-// every MoE projection loads into a GPU-order q8 layout (GGUF NVFP4, or packed GGUF Q8_0 with FLYX_ACT_Q8 inputs —
-// not blocks=bf16 or --activations exact) under q8x (q8 rounds, exact SiTU, GPU-order CPU kernels enabled) with the
-// prompt archive retained so prompt passes > FLYX_MAX_ROWS stage to the GPU's prompt kernels.
-bool cpu_path_bit_identical(const flyx_model_desc& d, const BackendOptions& bo);
+// Removed with the GPU-bits reproduction kernels in Gate 4: no CPU arithmetic reproduces the mapped path's bits
+// anymore (cpu_path_bit_identical was its check). The CPU path always uses its own arithmetic; see cpu_path_moves_tokens
+// (loader/bind.cpp) and resolve_expert_path's plain-shape pricing (expert_path_rates.cpp).
 
 // Whether this model, option set, and decode round width can actually use the deferred ticketed CPU handoff at
 // runtime (matching offload_plan.cpp placement_blocks and hybrid_moe.cpp direct/ticketed/deferred gates).

@@ -7,6 +7,7 @@
 #include <shared_mutex>
 #include <cuda_runtime_api.h>
 
+#include "backends/cuda/runtime/offload/cold_executor.h"
 #include "backends/cuda/runtime/offload/offload_stats.h"
 
 struct flyx_bmodel;
@@ -64,6 +65,10 @@ class OffloadRuntime {
                      uint64_t* pages) const;
   ExpertAddressSpace& mapped_experts();
   bool maps_experts() const { return bool(mapped_); }
+  // The unified cold-path interface (cold_executor.h): the per-layer cold-execution policies and the single entry
+  // point the runner consults for a layer visit's dispatch (plan_work). Set from the backend options at open.
+  ColdExpertExecutor& cold_executor() { return cold_executor_; }
+  const ColdExpertExecutor& cold_executor() const { return cold_executor_; }
   uint64_t gather_gen() const;
   bool wraps_node(size_t block) const;
   auto lease_node(int block, bool round, cudaStream_t compute);
@@ -71,11 +76,14 @@ class OffloadRuntime {
   LayerRing* layers() const { return layers_.get(); }
   ColdWorkspace* experts() const { return cold_.get(); }
   void init_experts(flyx_bmodel* m, const struct OffloadPlan& plan);
+  // Populate per-layer ColdLayerPolicy and bind HybridPool slots for every MoE block at load.
+  void init_cold_executor(flyx_bmodel* m);
 
  private:
   static void maintain_locked(flyx_bmodel* m, ColdWorkspace& ws);
   void place_from_profile(flyx_bmodel* m, const struct OffloadPlan& plan);
   OffloadStats stats_;
+  ColdExpertExecutor cold_executor_;
   std::unique_ptr<ExpertAddressSpace> mapped_;
   std::unique_ptr<LayerRing> layers_;
   std::unique_ptr<ColdWorkspace> cold_;

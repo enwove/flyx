@@ -62,6 +62,74 @@ inline CpuIsa cpu_isa_limit(int bits) {
   return bits >= 512 ? CpuIsa::avx512 : bits >= 256 ? CpuIsa::avx2 : CpuIsa::scalar;
 }
 
+// The hybrid workers' fast whole-expert CPU dots (cold_q8.cpp / cold_dot.cpp, Gate 4): block types read from the
+// mapped pages' split planes (payload codes, then their scales) in a fixed ascending K order (Gate 4: KL stays close
+// across placements and paths; no GPU-bits claim). Every other block type stays on the GPU (refusal path). The byte
+// counts below are layout facts used for mailbox buffer sizing and bounds checks.
+constexpr int kColdFastMaxK = 32768;  // a wider visit exceeds the in-graph mailbox the pool was sized for
+inline bool cold_fast_dot_type(int dtype) {
+  switch (dtype) {
+    case FLYX_DT_GGML_IQ1_S:
+    case FLYX_DT_GGML_IQ2_XXS:
+    case FLYX_DT_GGML_IQ2_XS:
+    case FLYX_DT_GGML_IQ2_S:
+    case FLYX_DT_GGML_IQ3_XXS:
+    case FLYX_DT_GGML_Q4_K:
+    case FLYX_DT_GGML_Q8_0:
+    case FLYX_DT_NVFP4:
+    case FLYX_DT_GGML_NVFP4: return true;
+    default: return false;
+  }
+}
+inline int cold_fast_block_align(int dtype) {
+  switch (dtype) {
+    case FLYX_DT_GGML_Q8_0: return 32;
+    case FLYX_DT_NVFP4:
+    case FLYX_DT_GGML_NVFP4: return 64;
+    case FLYX_DT_GGML_Q4_K:
+    case FLYX_DT_GGML_IQ1_S:
+    case FLYX_DT_GGML_IQ2_XXS:
+    case FLYX_DT_GGML_IQ2_XS:
+    case FLYX_DT_GGML_IQ2_S:
+    case FLYX_DT_GGML_IQ3_XXS: return 256;
+    default: return 0;
+  }
+}
+inline bool cold_hybrid_down_type(int dtype) {
+  return dtype == FLYX_DT_GGML_NVFP4 || dtype == FLYX_DT_GGML_Q8_0 || dtype == FLYX_DT_GGML_Q4_K ||
+         dtype == FLYX_DT_GGML_IQ3_XXS;
+}
+// Whether the type's mailbox rows are float32 (3D NVFP4 vector rounds) rather than staged 8-bit rows.
+inline bool cold_fast_f32_input(int dtype) { return dtype == FLYX_DT_NVFP4; }
+inline size_t cold_row_payload_bytes(int dtype, int K) {
+  switch (dtype) {
+    case FLYX_DT_GGML_IQ1_S: return size_t(K / 256) * 48;
+    case FLYX_DT_GGML_IQ2_XXS: return size_t(K / 256) * 64;
+    case FLYX_DT_GGML_IQ2_XS: return size_t(K / 256) * 72;
+    case FLYX_DT_GGML_IQ2_S: return size_t(K / 256) * 80;
+    case FLYX_DT_GGML_IQ3_XXS: return size_t(K / 256) * 96;
+    case FLYX_DT_GGML_Q4_K: return size_t(K / 256) * 144;
+    case FLYX_DT_GGML_Q8_0: return size_t(K);
+    case FLYX_DT_NVFP4:
+    case FLYX_DT_GGML_NVFP4: return size_t(K) / 2;
+    default: return 0;
+  }
+}
+inline size_t cold_row_scale_bytes(int dtype, int K) {
+  switch (dtype) {
+    case FLYX_DT_GGML_IQ1_S:
+    case FLYX_DT_GGML_IQ2_XXS:
+    case FLYX_DT_GGML_IQ2_XS:
+    case FLYX_DT_GGML_IQ2_S:
+    case FLYX_DT_GGML_IQ3_XXS: return size_t(K / 256) * 2;
+    case FLYX_DT_GGML_Q4_K: return size_t(K / 256) * 4;
+    case FLYX_DT_GGML_Q8_0: return size_t(K / 32) * 2;
+    case FLYX_DT_NVFP4:
+    case FLYX_DT_GGML_NVFP4: return size_t(K) / 16;
+    default: return 0;
+  }
+}
+
 using QuantDot = float (*)(const uint8_t*, const ColdQ8*, int);
 void prepare_cold_q8(const float* input, ColdQ8* out, int cols, CpuIsa limit = CpuIsa::avx512);
 void round_cold_q8(float* input, int cols, CpuIsa limit);
@@ -76,6 +144,14 @@ struct ColdCpu {
 const ColdCpu& cold_cpu();
 const float* cold_half_values();  // every binary16 bit pattern's value as float32
 
+// The widest SIMD the fast dots use here (cold_dot.cpp picks the kernels; scalar where the CPU has none).
+inline CpuIsa cold_fast_isa() {
+  const ColdCpu& cpu = cold_cpu();
+  if (cpu.avx512 || cpu.vnni) return CpuIsa::avx512;
+  if (cpu.avx2) return CpuIsa::avx2;
+  return CpuIsa::scalar;
+}
+
 struct ActRows {
   const int* slots;
   int n_rows, divisor, cols, dtype;
@@ -87,10 +163,6 @@ struct ActRows {
 };
 using ExpertKernel = void (*)(const uint8_t* weights, size_t stride, int begin, int end, const ActRows& x, float* out,
                               size_t ld_out);
-using PlaneQuantDot = float (*)(const uint8_t* payload, const uint8_t* scales, const ColdQ8* x, int cols);
-using PlaneExpertKernel = void (*)(const uint8_t* payload, size_t payload_stride, const uint8_t* scales,
-                                   size_t scale_stride, int begin, int end, const ActRows& x, float* out,
-                                   size_t ld_out);
 
 QuantDot cold_q8_kernel(int dtype, CpuIsa max_isa = CpuIsa::avx512, ExpertKernel* shared = nullptr);
 FloatDot cold_float_kernel(int dtype, int cols, CpuIsa limit, ExpertKernel* shared = nullptr);
@@ -103,39 +175,33 @@ FloatDot cold_float_kernel(int dtype, int cols, CpuIsa limit, ExpertKernel* shar
 void quantize_ggml_q8_0(const float* input, ColdQ8* out, int cols, CpuIsa limit = CpuIsa::avx512);
 QuantDot cold_ggml_kernel(int dtype, int cols, CpuIsa limit, ExpertKernel* shared = nullptr, bool vnni = true);
 float cold_ggml_dot_scalar(int dtype, const uint8_t* row, const ColdQ8* x, int cols);
-// expert_cpu_order=gpu (cold_q8.cpp): GGUF NVFP4 and Q8_0 in the GPU's q8 rounds' order, on the GPU's 8-bit groups
-// (prepare_cold_q8): lane u % 32 adds unit u's exact integer sums (NVFP4: its two 16-value groups', low first) as
-// fmaf(float(sum), input d * weight factor, lane), then the warp's xor tree; the GPU's bits for the same inputs (the q8
-// rounds, moe_nvfp4_rounds=q8; Q8_0's rounds always).  The scalar function defines them; AVX2, AVX-512 BW and AVX-512
-// VNNI tiles of up to eight input rows give them too.  Null for another type, or a row that is not whole blocks.
-// vnni = false keeps AVX-512 CPUs with VNNI on the BW kernels (tests).
-QuantDot cold_gpu_q8_kernel(int dtype, int cols, CpuIsa limit, ExpertKernel* shared = nullptr, bool vnni = true);
-float cold_gpu_q8_dot_scalar(int dtype, const uint8_t* row, const ColdQ8* x, int cols);
-// Plane-reading GPU-order kernels (expert_cpu_planes=1, cold_q8.cpp): identical bits to cold_gpu_q8_kernel, reading
-// directly from the bank planes (NVFP4: cols/2 packed nibble bytes in value order + cols/16 sanitized e4m3 scale bytes;
-// Q8_0: cols int8 bytes + (cols/32) binary16 scales).  vnni = false keeps AVX-512 VNNI on BW and AVX-VNNI on plain
-// AVX2 (tests).
-PlaneQuantDot cold_gpu_q8_plane_kernel(int dtype, int cols, CpuIsa limit, PlaneExpertKernel* shared = nullptr,
-                                       bool vnni = true);
-float cold_gpu_q8_plane_dot_scalar(int dtype, const uint8_t* payload, const uint8_t* scales, const ColdQ8* x,
-                                   int cols);
-// The CPU path's gate|up activation of n columns as situ_exact.h computes it (moe_situ=exact: the GPU's bits for the
-// same gate and up values); built where nothing fuses its roundings (cold_q8.cpp).
+// One hybrid worker's dot (cold_dot.cpp): the row's split planes (payload codes, then their scales) interleaved into
+// file blocks in `scratch` (at least cold_fast_scratch_bytes(cols)), then dotted against float `input` in float32, in
+// a fixed ascending K order. Only cold_fast_dot_type dtypes (whole 32/64-value blocks); 0.f otherwise (the pool
+// refuses such visits, so the GPU computes them). `limit` caps the SIMD used (the pool's expert_simd).
+// The hybrid workers' fast integer split-plane kernels (cold_q8.cpp): read Q8_0 and mapped GGML_NVFP4 split planes
+// directly with zero per-column copy or float32 dequantize, tiled across up to 8 ColdQ8 input rows at a time.
+bool cold_split_q8_project(int dtype, const uint8_t* payload, size_t payload_stride, const uint8_t* scales,
+                           size_t scale_stride, int c0, int c1, int cols, const ColdQ8* const* in, const int* out_rows,
+                           int n_rows, float gain, float* out, size_t ld_out, CpuIsa limit = CpuIsa::avx512);
+float cold_split_q8_dot(int dtype, const uint8_t* codes, const uint8_t* scales, const ColdQ8* x, int cols,
+                        CpuIsa limit = CpuIsa::avx512);
+// The hybrid workers' fast split-plane kernels for the remaining hybrid dtypes (cold_dot.cpp): Q4_K (zero-copy),
+// IQ1_S/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS (ColdQ8 SIMD or scalar), and FLYX_DT_NVFP4 (float32 vector SIMD).
+bool cold_split_fast_project(int dtype, const uint8_t* payload, size_t payload_stride, const uint8_t* scales,
+                             size_t scale_stride, int c0, int c1, int cols, const ColdQ8* const* q8_in,
+                             const float* const* f32_in, const int* out_rows, int n_rows, float gain, float* out,
+                             size_t ld_out, uint8_t* scratch, CpuIsa limit = CpuIsa::avx512);
+// One hybrid worker's float-input split-plane dot (cold_dot.cpp): supports all 9 cold_fast_dot_type dtypes over mapped
+// split planes (payload codes, then scales) in ascending K order; returns 0.f on unsupported dtype or unaligned cols.
+float cold_fast_dot(int dtype, const uint8_t* codes, const uint8_t* scales, const float* input, int cols,
+                    uint8_t* scratch, CpuIsa limit = CpuIsa::avx512);
+inline size_t cold_fast_scratch_bytes(int cols) { return size_t((cols + 31) / 32) * 34 + 32; }
+// The CPU path's gate|up activation of n columns as situ_exact.h computes it (moe_situ=exact: within 8 ulp of float64);
+// built where nothing fuses its roundings (cold_q8.cpp).
 void cold_situ_exact(const float* gate, const float* up, int n, float beta, float linear_beta, float* out);
 
-// Whether a cold expert weight computes directly from its bank planes (dropping ColdMatrix::data and ColdMatrix::scales).
-// Shared by offload_plan.cpp and WeightLoader::expert_mat so host-memory estimates stay exact.
-inline bool cold_uses_planes(const flyx_weight& w, const ExpertLayout& layout, bool planes, bool keep_archive,
-                             bool cpu_kernels, bool gpu_order) {
-  if (!planes || !keep_archive || !cpu_kernels || !gpu_order) return false;
-  const int dt = w.t->dtype, cols = int(w.t->shape[2]);
-  if (layout.format == ExpertLayout::nvfp4) return dt == FLYX_DT_GGML_NVFP4 && cols % 64 == 0;
-  if (layout.format == ExpertLayout::ggml_blocks && w.activations == FLYX_ACT_Q8)
-    return dt == FLYX_DT_GGML_Q8_0 && cols % 32 == 0;
-  return false;
-}
-
-// Pageable, model-owned copy (omitted when uses_planes computes directly from the bank planes). The ABI caller may
+// Pageable, model-owned copy of the cold experts' file blocks and per-expert scales. The ABI caller may
 // unmap the source immediately after open.
 struct ColdMatrix {
   int first, cold_count, rows, cols, dtype;
@@ -145,18 +211,16 @@ struct ColdMatrix {
   QuantDot quant_dot = nullptr;
   FloatDot float_dot = nullptr;
   ExpertKernel kernel = nullptr, shared_kernel = nullptr;
-  PlaneQuantDot plane_quant_dot = nullptr;
-  PlaneExpertKernel plane_shared_kernel = nullptr;
   // ggml: GGUF NVFP4, and Q8_0 on 8-bit inputs, in llama.cpp's CPU arithmetic (cold_ggml_kernel), the default with
   // expert_cpu_kernels; the inputs then go through quantize_ggml_q8_0 rather than prepare.
   bool ggml = false;
-  // gpu_order: those types in the GPU's q8 order instead (cold_gpu_q8_kernel / cold_gpu_q8_plane_kernel;
-  // expert_cpu_order=gpu), on the GPU's 8-bit groups; exact_situ: the gate|up activation as situ_exact.h computes it
-  // (moe_situ=exact); uses_planes: reads directly from archive_data() with data/scales empty.
-  bool gpu_order = false, exact_situ = false, uses_planes = false;
-  bool uses_quant() const { return quant_dot != nullptr || plane_quant_dot != nullptr; }
-  // fast: expert_cpu_kernels; gpu: expert_cpu_order=gpu; exact: moe_situ=exact; planes: expert_cpu_planes.
-  void resolve(int simd, bool integer, bool fast = false, bool gpu = false, bool exact = false, bool planes = false);
+  // exact_situ: the gate|up activation as situ_exact.h computes it (moe_situ=exact, within 8 ulp of float64).
+  bool exact_situ = false;
+  bool uses_quant() const { return quant_dot != nullptr; }
+  // fast: expert_cpu_kernels; exact: moe_situ=exact. (expert_cpu_order=gpu and expert_cpu_planes were removed with
+  // the GPU-bits reproduction kernels in Gate 4: the options still parse as deprecated no-ops, the CPU path always
+  // uses its own arithmetic now.)
+  void resolve(int simd, bool integer, bool fast = false, bool exact = false);
   std::vector<uint8_t> data;
   std::vector<float> scales;
   ExpertBankLayout bank{};
@@ -177,7 +241,7 @@ struct ColdMatrix {
   ColdMatrix(const flyx_weight& w, int hot, const ExpertLayout& layout, bool keep_data = true);
   size_t bytes() const { return data.size() + scales.size() * sizeof(float) + archive.size(); }
   void prepare(float* input, bool vector_nvfp4) const;
-  // The 8-bit inputs of quant_dot / plane_quant_dot: ggml's Q8_0 blocks (ggml) or the GPU's q8 groups (prepare_cold_q8).
+  // The 8-bit inputs of quant_dot: ggml's Q8_0 blocks (ggml) or the GPU's q8 groups (prepare_cold_q8).
   void quantize(const float* input, ColdQ8* out) const;
   struct Groups {
     const int* ids;      // physical expert for each routed slot

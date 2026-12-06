@@ -105,32 +105,10 @@ void project_rows(const uint8_t* weights, size_t stride, int begin, int end, con
 }
 }  // namespace
 
-void ColdMatrix::resolve(int simd, bool integer, bool fast, bool gpu, bool exact, bool planes) {
+void ColdMatrix::resolve(int simd, bool integer, bool fast, bool exact) {
   max_isa = cpu_isa_limit(simd);
   shared_kernel = nullptr;
-  plane_quant_dot = nullptr;
-  plane_shared_kernel = nullptr;
-  uses_planes = false;
   exact_situ = exact;
-  // The GPU's q8 order directly from the bank planes (expert_cpu_planes=1): drops ColdMatrix::data.
-  if (planes && gpu && (nvfp4 || q8) &&
-      (plane_quant_dot = cold_gpu_q8_plane_kernel(dtype, cols, max_isa, &plane_shared_kernel))) {
-    uses_planes = true;
-    gpu_order = true;
-    ggml = false;
-    quant_dot = nullptr;
-    float_dot = nullptr;
-    kernel = nullptr;
-    return;
-  }
-  // The GPU's q8 order (expert_cpu_order=gpu): GGUF NVFP4, and Q8_0 on 8-bit inputs, on the GPU's 8-bit groups.
-  gpu_order = gpu && (nvfp4 || q8) && (quant_dot = cold_gpu_q8_kernel(dtype, cols, max_isa, &shared_kernel));
-  if (gpu_order) {
-    ggml = false;
-    float_dot = nullptr;
-    kernel = project_rows<Inputs::quant>;
-    return;
-  }
   // llama.cpp's CPU arithmetic for GGUF NVFP4, and for Q8_0 where the GPU too takes 8-bit inputs (not under
   // --activations exact): Basalt's, the CPU path's own contract (placement-dependent output).
   ggml = fast && (nvfp4 || q8) && (quant_dot = cold_ggml_kernel(dtype, cols, max_isa, &shared_kernel));
@@ -147,21 +125,6 @@ void ColdMatrix::resolve(int simd, bool integer, bool fast, bool gpu, bool exact
 }
 void ColdMatrix::project_tile(int expert, int r0, int r1, const int* slots, int count, int divisor,
                               const float* values, const ColdQ8* quant, float* out, size_t ld_out) const {
-  if (uses_planes) {
-    const size_t bank_group = size_t(expert) / bank.count;
-    const size_t lane = size_t(expert) % bank.count;
-    const size_t n = std::min(bank.count, size_t(cold_count) - bank_group * bank.count);
-    const uint8_t* image = archive_data() + bank_group * bank.bytes(bank.count);
-    const uint8_t* payload = image + lane * bank.payload;
-    const uint8_t* scale = image + bank.scale_offset(n) + lane * bank.scale;
-    float gain = 1.f;
-    if (bank.gains) std::memcpy(&gain, image + bank.gain_offset(n) + lane * sizeof(float), sizeof(float));
-    const size_t p_stride = bank.payload / size_t(rows);
-    const size_t s_stride = bank.scale / size_t(rows);
-    ActRows x{slots, count, divisor, cols, dtype, values, quant, gain, nullptr, nullptr};
-    plane_shared_kernel(payload, p_stride, scale, s_stride, r0, r1, x, out, ld_out);
-    return;
-  }
   const auto* w = data.data() + size_t(expert) * rows * stride;
   ActRows x{slots, count, divisor, cols, dtype, values, quant, scales.empty() ? 1.f : scales[expert], float_dot,
             quant_dot};

@@ -1,13 +1,15 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The CPU side of the hybrid cold experts (weight-offload.md).  Worker threads watch the sequences' mailboxes while
 // rounds run: a visit's jobs split into column chunks that the workers take in turn, each computing its columns' raw
-// gate|up with the GPU's bits (cpu_gate_up.h) from the experts' host pages, and the worker finishing the last chunk
-// answers with the visit's generation.  The GPU rings a mailbox only once its last generation is answered, so a
+// gate|up (and, whole-expert mode, down) with the fast whole-expert CPU dots (cold_dot.cpp float dots on dequantized
+// inputs, float32 sums in a fixed ascending order: Gate 4, not the GPU's bits), and the worker finishing the last
+// chunk answers with the visit's generation.  The GPU rings a mailbox only once its last generation is answered, so a
 // mailbox never changes under the workers, and it waits a bounded time for each answer before computing the same
 // pairs itself: the workers' speed, their absence or a refusal changes no value, only how much crosses the link.
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -19,7 +21,7 @@
 #include <vector>
 
 #include "backends/cuda/kernels/hybrid_mailbox.h"
-#include "backends/cuda/runtime/offload/cpu_gate_up.h"
+#include "backends/cuda/runtime/offload/expert_store.h"
 
 namespace flyx::cuda {
 
@@ -96,11 +98,15 @@ class HybridTuner {
   bool round(int64_t round_ns, int tokens = 1, int rounds = 1);  // rounds: how many launches the length spans
   // The share a slot's next visit takes, and the cap the round starting takes.
   int share(int slot) const {
-    return slot >= 0 && slot < kHybridSlots ? std::min(tune_[arm_mode()][slot].share, cap()) : 0;
+    return slot >= 0 && slot < kHybridSlots
+               ? std::min({tune_[arm_mode()][slot].share, cap(), int(slot_ceiling_[slot])})
+               : 0;
   }
   // A plan's prior (plan_apply): every slot no visit has measured yet takes `share`, at least kStep (so the take still
   // measures it) and at most the ceiling; a measured slot keeps what it learned.
   void seed(int share);
+  // Seed one tuning slot (2 * layer + wide) and optionally pin its per-slot ceiling (ColdExpertExecutor::set_layer_policy).
+  void seed_slot(int slot, int share, bool pin_ceiling = false);
   // The modes this load hands visits in: `both`, the tuner chooses between them, starting from `whole`; else the mode
   // stays `whole`.
   void set_modes(bool both, bool whole);
@@ -146,6 +152,7 @@ class HybridTuner {
   bool over_budget() const { return double(explore_ns_) > kExploreBudget * double(elapsed_ns_); }
   double per_token_effect(int n, double* variance) const;
   Tune tune_[2][kHybridSlots];  // a slot's take in each mode (gate|up, whole pairs)
+  uint8_t slot_ceiling_[kHybridSlots];
   Stats stats_;
   Trial trial_;
   Trial::Pair spin_pairs_[kTrialPairs]{};
@@ -168,13 +175,12 @@ class HybridTuner {
 };
 
 // Pageable host bytes held by HybridPool's two Visit slots for whole-expert scratch at max intermediate width `max_I`
-// (gu_scratch: 2*max_I floats, act_q8: max_I int8s, act_dx: max_I/32 floats, for kHybridMaxPairs pairs per slot).
+// (gu_scratch: 2*max_I floats, act_float: max_I floats, act_q8: max_I/32 ColdQ8 groups, per kHybridMaxPairs pairs).
 inline size_t hybrid_whole_scratch_bytes(int max_I) {
   if (max_I <= 0) return 0;
   const size_t pairs = size_t(kHybridMaxPairs);
   const size_t I = size_t(max_I);
-  const size_t per_slot =
-      pairs * (2 * I * sizeof(float) + I * sizeof(int8_t) + (I / 32) * sizeof(float));
+  const size_t per_slot = pairs * (2 * I * sizeof(float) + I * sizeof(float) + size_t(I / 32) * sizeof(ColdQ8));
   return 2 * per_slot;
 }
 
@@ -258,6 +264,9 @@ class HybridPool {
   // The same as a prior (HybridTuner::seed, both row classes): what the take learned stays.  False without an online
   // take.
   bool seed(int share);
+  // Seed and optionally pin a layer's two tuning slots (2*layer + wide) from its ColdLayerPolicy::cpu_share.
+  void set_layer_share(int layer_index, uint8_t share, bool pin_ceiling = true);
+  int layer_share(int layer_index, int rows) const;
   bool tuned() const { return share_ != nullptr; }
   int ceiling() const { return load_ceiling_; }
 
@@ -296,10 +305,14 @@ class HybridPool {
     // Set after its ticket is written: only then does the leader start another visit, so no slot is reused while a
     // worker still reads it.
     std::atomic<bool> answered{false};
-    // Whole-expert scratch (resized in start() under lead_mu_, reused across visits).
+    // Whole-expert scratch + staged inputs (resized in start() under lead_mu_, reused across visits): gate|up float
+    // outputs, SiTU/SwiGLU float outputs, quantized q8 inputs/activations (for Q8_0 / GGML_NVFP4 / IQ*), and float
+    // inputs (for FLYX_DT_NVFP4 vec rounds and Q4_K).
     std::vector<float> gu_scratch;
-    std::vector<int8_t> act_q8;
-    std::vector<float> act_dx;
+    std::vector<float> act_float;
+    std::vector<ColdQ8> act_q8;
+    std::vector<float> in_float;
+    std::vector<ColdQ8> in_q8;
   };
   bool take_chunk();
   bool lead();
@@ -360,6 +373,9 @@ class HybridPool {
   mutable std::mutex stats_mu_;
   HybridTuner::Stats stats_, wide_stats_;  // snapshots for tune_stats
   int64_t next_probe_ns_ = 0;
+  void apply_slot_shares();  // under lead_mu_
+  std::array<std::atomic<int16_t>, kHybridSlots> slot_shares_{};
+  std::array<bool, kHybridSlots> slot_pinned_{};
 };
 
 }  // namespace flyx::cuda

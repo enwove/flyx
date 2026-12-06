@@ -3,7 +3,7 @@
 // layer hands some of its host-resident experts' gate|up to the CPU's workers (runtime/offload/hybrid_pool.h).  The
 // GPU writes the jobs and the round's inputs (8-bit, or float32 for NVFP4), then `doorbell` with the visit's
 // generation; the CPU writes the
-// jobs' raw gate|up (the GPU kernel's bits: cpu_gate_up.h) into `out`, then `ticket` with the same generation (with
+// jobs' raw gate|up (the fast whole-expert dots: cold_dot.cpp float32 sums, Gate 4) into `out`, then `ticket` (with
 // kHybridRefused set where it will not compute them).  Plain data for both compilers.
 #pragma once
 
@@ -50,6 +50,7 @@ struct HybridMailbox {
   alignas(64) int32_t dtype, K, N, jobs;   // the visit's block type, inputs, gate|up columns and jobs
   int32_t up_dtype;                        // 0: stacked gate|up; else separately stored up block type (N/2 rows each)
   int32_t slot;                            // its layer's tuning slot (HybridPublish::slot)
+  int32_t work_kind;                       // 0: cold_expert (CpuWorkKind); anything else is refused
   int32_t down_dtype, down_N, I;           // down_dtype == 0: gate|up only; else whole-expert -> down in `out`
   float situ_beta, situ_linear_beta;
   // The GPU's, once it has waited for a visit: its generation and how long it waited for the CPU's answer
@@ -59,7 +60,7 @@ struct HybridMailbox {
   // mailbox is made for the widest layer it serves.
   uint32_t x_at, dx_at, ds_at, out_at, ld_out, rows, K_max, N_max;
   HybridJob job[kHybridMaxJobs];
-  // [rows][K] 8-bit inputs, or float32 ones for a type that takes them (cpu_gate_up_f32)
+  // [rows][K] staged 8-bit inputs, or [rows][K] float32 inputs under moe_nvfp4_rounds=vec
   FLYX_HYBRID_HD int8_t* x() const { return const_cast<int8_t*>(reinterpret_cast<const int8_t*>(this)) + x_at; }
   FLYX_HYBRID_HD float* dx() const { return reinterpret_cast<float*>(x() - x_at + dx_at); }    // [rows][K / 32]
   FLYX_HYBRID_HD float* ds() const { return reinterpret_cast<float*>(x() - x_at + ds_at); }    // [rows][K / 16]
@@ -80,6 +81,14 @@ struct HybridTake {
 FLYX_HYBRID_HD inline int hybrid_take(int n, const HybridTake& t) {
   const int k = t.k[n < 0 ? 0 : n < kHybridTakeEntries ? n : kHybridTakeEntries - 1];
   return k < kHybridMaxJobs ? k : kHybridMaxJobs;
+}
+FLYX_HYBRID_HD inline int hybrid_effective_take(int candidates, const HybridTake& t, uint8_t share) {
+  if (candidates <= 0 || share == 0) return 0;
+  const int table_take = hybrid_take(candidates, t);
+  if (table_take <= 0) return 0;
+  const int part = (candidates * int(share) + 128) >> 8;
+  const int take = part < table_take ? part : table_take;
+  return take <= 0 ? 0 : take < candidates ? (take < kHybridMaxJobs ? take : kHybridMaxJobs) : candidates;
 }
 // share_milli thousandths of n, rounded.
 inline HybridTake hybrid_share_take(int share_milli) {

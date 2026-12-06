@@ -14,9 +14,10 @@
 #include <string_view>
 #include <vector>
 
-#include "backends/cuda/runtime/offload/cpu_gate_up.h"
 #include "backends/cuda/runtime/offload/expert_order.h"
 #include "backends/cuda/runtime/offload/expert_profile.h"
+#include "backends/cuda/runtime/offload/expert_store.h"
+#include "backends/cuda/runtime/offload/expert_store.h"
 
 namespace flyx::cuda {
 namespace {
@@ -160,19 +161,19 @@ std::string expert_choice_options(const ExpertChoice& c) {
   return s;
 }
 
-bool expert_choice_placement_invariant(const ExpertChoice& c) {
-  return c.path != ExpertPath::cpu || (c.cpu_gpu_order && c.rounds == 2 && c.exact_situ);
-}
+bool expert_choice_placement_invariant(const ExpertChoice& c) { return c.path == ExpertPath::mapped; }
 
 std::string expert_choice_caveat(const ExpertChoice& c) {
   std::string s;
   auto add = [&](const char* text) { s += (s.empty() ? "" : "; ") + std::string(text); };
-  if (c.path == ExpertPath::hybrid && c.rounds == 0)
-    add("the hybrid hands no NVFP4 gate|up to the CPU under the tensor-core rounds (mma)");
-  if (c.cpu_gpu_order && c.path != ExpertPath::cpu) add("expert_cpu_order acts on the CPU path only");
+  if (c.path == ExpertPath::hybrid && c.rounds != 2)
+    add("the hybrid hands no NVFP4 gate|up to the CPU outside the q8 rounds (its workers take q8 visits only)");
+  if (c.cpu_gpu_order) add("expert_cpu_order=gpu is a deprecated no-op (the GPU-order kernels were removed)");
   if (c.exact_situ && c.rounds != 2) add("moe_situ=exact acts on 8-bit rounds only (GGML blocks, NVFP4 under q8)");
-  if (c.path == ExpertPath::cpu && c.cpu_gpu_order && !(c.rounds == 2 && c.exact_situ))
-    add("the GPU order equals the mapped path only under moe_nvfp4_rounds=q8 and moe_situ=exact");
+  if (c.path == ExpertPath::cpu)
+    add("the CPU path uses its own arithmetic: the output depends on the placement (Gate 4: KL close, not bits)");
+  if (c.path == ExpertPath::hybrid)
+    add("the hybrid's answer depends on worker timing (Gate 4: KL close, not bits)");
   return s;
 }
 
@@ -284,16 +285,17 @@ double nvfp4_expert_gu_share(const flyx_model_desc& d, int gpu_experts, bool pac
     for (size_t i = 0; i < group.size(); ++i) cold_by_layer[first_weight(*group[i])] = split[i];
   }
 
-  // Mirror mapped_experts.cpp:1697-1710 hybrid gate|up eligibility predicates.
+  // Mirror mapped_experts.cpp start_hybrid eligibility: all 9 hybrid block types in whole blocks.
   auto mat_dtype = [&](int w) -> int {
     if (w < 0 || w >= d.n_weights || !d.weights[w].t) return 0;
     const flyx_weight& wt = d.weights[w];
     const flyx_tensor_view& t = *wt.t;
     if (t.dtype == FLYX_DT_GGML_NVFP4 || (t.dtype == FLYX_DT_NVFP4 && wt.scale)) {
-      if (rounds == 0) return 0;
-      return rounds == 2 ? FLYX_DT_GGML_NVFP4 : FLYX_DT_NVFP4;
+      if (rounds == 2) return FLYX_DT_GGML_NVFP4;
+      if (rounds == 1) return FLYX_DT_NVFP4;
+      return 0;
     }
-    if (packed_blocks && wt.activations == FLYX_ACT_Q8 && cpu_gate_up_type(t.dtype)) return t.dtype;
+    if (packed_blocks && wt.activations == FLYX_ACT_Q8 && cold_fast_dot_type(t.dtype)) return t.dtype;
     return 0;
   };
   auto hybrid_gu_eligible = [&](const flyx_moe_block& f) -> bool {
@@ -301,14 +303,19 @@ double nvfp4_expert_gu_share(const flyx_model_desc& d, int gpu_experts, bool pac
     if (gw < 0 || gw >= d.n_weights || !d.weights[gw].t) return false;
     const flyx_tensor_view& gt = *d.weights[gw].t;
     const int hidden = f.hidden > 0 ? f.hidden : (gt.ndim == 3 ? int(gt.shape[2]) : 0);
-    if (hidden <= 0 || (hidden % 256) != 0 || hidden > kCpuGateUpMaxK) return false;
     const int g_dt = mat_dtype(gw);
-    if (!cpu_gate_up_type(g_dt)) return false;
+    const int g_align = cold_fast_block_align(g_dt);
+    if (!cold_fast_dot_type(g_dt) || g_align <= 0 || hidden <= 0 || (hidden % g_align) != 0 ||
+        hidden > kColdFastMaxK)
+      return false;
     if (f.separate_gate_up) {
       if (f.up < 0 || f.up >= d.n_weights || !d.weights[f.up].t) return false;
       const flyx_tensor_view& ut = *d.weights[f.up].t;
       const int u_dt = mat_dtype(f.up);
-      if (!cpu_gate_up_type(u_dt) || cpu_gate_up_f32(u_dt) != cpu_gate_up_f32(g_dt)) return false;
+      const int u_align = cold_fast_block_align(u_dt);
+      if (!cold_fast_dot_type(u_dt) || u_align <= 0 || (hidden % u_align) != 0 ||
+          cold_fast_f32_input(u_dt) != cold_fast_f32_input(g_dt))
+        return false;
       if (gt.ndim == 3 && ut.ndim == 3 && (ut.shape[1] != gt.shape[1] || ut.shape[2] != gt.shape[2])) return false;
     }
     return true;
@@ -341,7 +348,7 @@ bool nvfp4_expert_file(const flyx_model_desc& d, std::optional<bool> packed_bloc
   for (int i = 0; i < d.n_blocks; ++i) {
     if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
     const auto& f = d.blocks[i].moe;
-    // q8x (the q8 rounds, the exact SiTU and the CPU path in the GPU's order) is SwiGLU's and SiTU's with no expert
+    // The q8exact bundle (the q8 rounds and the exact SiTU) is SwiGLU's and SiTU's with no expert
     // bias: the CPU path computes no other activation nor biases, and the exact SiTU has no form of another.
     if ((f.act != FLYX_MOE_SWIGLU && f.act != FLYX_MOE_SITU) || f.gate_b >= 0 || f.up_b >= 0 || f.down_b >= 0)
       return false;
@@ -364,7 +371,10 @@ Nvfp4Decode nvfp4_decode_for(bool nvfp4_file, int rounds_given, int situ_exact_g
   Nvfp4Decode c;
   c.rounds = rounds_given >= 0 ? rounds_given : nvfp4_file ? kQ8 : kMma;
   c.exact_situ = situ_exact_given >= 0 ? situ_exact_given != 0 : nvfp4_file && c.rounds == kQ8;
-  c.cpu_gpu_order = gpu_order_given >= 0 ? gpu_order_given != 0 : nvfp4_file && c.rounds == kQ8 && c.exact_situ;
+  // expert_cpu_order=gpu was removed with the GPU-order kernels in Gate 4 (deprecated no-op): the CPU path always
+  // uses its own arithmetic. Kept parsed (and the flag stored) so existing option callers keep loading.
+  (void)gpu_order_given;
+  c.cpu_gpu_order = false;
   return c;
 }
 

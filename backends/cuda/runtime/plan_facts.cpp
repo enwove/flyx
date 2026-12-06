@@ -31,7 +31,9 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
     out->hybrid_mode_wide = out->path == 2 ? hybrid_mode_of(o->hybrid(), kHybridTakeWideRows) : 0;
     out->choice = 1;
     out->rounds = nvfp4_rounds_of(m->opt.kernels);
-    out->cpu_gpu_order = m->opt.cpu_uses_gpu_order();
+    // The GPU-order CPU arithmetic was removed in Gate 4 (expert_cpu_order is a deprecated no-op): the load never
+    // uses it. exact_situ stays live (the GPU's exact SiTU): set honestly. The ABI struct layout is unchanged.
+    out->cpu_gpu_order = false;
     out->exact_situ = m->opt.kernels.moe_situ == kSituExact;
     PathRates r{};
     uint64_t machine = 0;

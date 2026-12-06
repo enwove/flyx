@@ -2743,7 +2743,7 @@ struct HybridPublish {
   const int8_t* q8_a = nullptr;     // the round's staged 8-bit inputs and their groups' scales (MoeScratch)
   const float* q8_d = nullptr;
   const float* q8_s = nullptr;      // [rows][K / 16] sub-block sums, saved into box->ds() for late whole-expert Q4_K
-  const float* xf = nullptr;        // NVFP4 (cpu_gate_up_f32): the round's float32 inputs [rows][K] instead
+  const float* xf = nullptr;        // NVFP4 vector rounds: the round's float32 inputs [rows][K] instead
   int K = 0, N = 0, dtype = 0;      // inputs, gate|up columns (2 I), block type (FLYX_DT_NVFP4: 3D NVFP4 experts)
   // The gate|up (or gate) weights (ExpertMat::blk.data and .scales; NVFP4: ::q and ::s) and an expert's bytes of each.
   const uint8_t* payload = nullptr;
@@ -2794,7 +2794,7 @@ struct HybridFinish {
   int ld_out = 0;
   bf16* act_bf16 = nullptr;
 };
-// pairs: a bound on the visit's CPU pairs (its grid's).  Only the types the CPU computes (cpu_gate_up_type); NVFP4
+// pairs: a bound on the visit's CPU pairs (its grid's).  Only the types the pool takes (cold_fast_dot_type); NVFP4
 // takes the vector kernel's products (k_moe_nvfp4_vec), whose rounds the CPU reproduces.
 void hybrid_finish(const HybridFinish& a, int dtype, bool fuse_act, int pairs, cudaStream_t st);
 // Whole-expert mode late fallback: stage moe_act[visit->pair[q]] into sc.q8_a/q8_d (and q8_s when mins) only when
