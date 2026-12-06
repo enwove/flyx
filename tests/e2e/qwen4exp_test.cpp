@@ -1298,7 +1298,8 @@ void test_mapped_separate(const std::string& dir, bool fused) {
       Engine e;
       load_nv(e, opt);
       const auto est = est_nv(e, opt);
-      check(est.experts_per_layer == 64 && est.cpu_experts, "qwen4exp_nvfp4 split leaves cold pairs (" + opt + ")");
+      check(est.experts_per_layer == 64 && !est.cpu_experts,
+            "qwen4exp_nvfp4 mapped/hybrid split stays off CPU path (" + opt + ")");
       if (smaller) check(weights(e) < nv_full_weights, "qwen4exp_nvfp4 cold experts leave device (" + opt + ")");
       check(fresh_generate(e, greedy) == nv_want, "qwen4exp_nvfp4 bit-exact greedy == full residency (" + opt + ")");
       check(fresh_generate(e, sampled) == nv_want_sampled,

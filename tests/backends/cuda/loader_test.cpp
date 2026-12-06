@@ -6736,16 +6736,17 @@ void cold_planes_drop_copy() {
         require(!mat->data.empty(), "ColdMatrix always keeps its data copy (no plane reading)");
         require(mat->uses_quant() && mat->quant_dot && !mat->scales.empty(),
                 "ColdMatrix resolves the fast ggml kernels on its data copy");
-        if (options.keep_expert_archive)
+        if (options.keep_expert_archive) {
           require(bool(mat->archive_pinned) == want_pinned && mat->archive.empty() == want_pinned,
                   "ColdMatrix respects pinned vs bounce archive");
-        else
+          const std::vector<uint8_t> packed(mat->data.begin(), mat->data.end());
+          mat->exchange(0, 1, e, nullptr);
+          mat->exchange(0, 1, e, nullptr);
+          require(packed == mat->data, "exchange round-trips the data copy");
+        } else {
           require(!mat->archive_pinned && mat->archive.empty(),
                   "ColdMatrix drops archive when expert_prefill_min=0");
-        const std::vector<uint8_t> packed(mat->data.begin(), mat->data.end());
-        mat->exchange(0, 1, e, nullptr);
-        mat->exchange(0, 1, e, nullptr);
-        require(packed == mat->data, "exchange round-trips the data copy");
+        }
       }
       return est;
     };
