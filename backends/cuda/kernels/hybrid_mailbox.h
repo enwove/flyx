@@ -10,6 +10,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "flyx/backend_abi.h"
+
 #if defined(__CUDACC__)
 #define FLYX_HYBRID_HD __host__ __device__
 #else
@@ -47,7 +49,7 @@ struct HybridJob {
 struct HybridMailbox {
   alignas(64) volatile uint32_t doorbell;  // the GPU's: the generation it asks for
   alignas(64) volatile uint32_t ticket;    // the CPU's: the generation it answered
-  alignas(64) int32_t dtype, K, N, jobs;   // the visit's block type, inputs, gate|up columns and jobs
+  alignas(64) int32_t dtype, K, N, jobs, active_rows;  // the visit's block type, inputs, gate|up columns, jobs and active rows
   int32_t up_dtype;                        // 0: stacked gate|up; else separately stored up block type (N/2 rows each)
   int32_t slot;                            // its layer's tuning slot (HybridPublish::slot)
   int32_t work_kind;                       // 0: cold_expert (CpuWorkKind); anything else is refused
@@ -106,6 +108,74 @@ inline bool hybrid_takes_any(const HybridTake& t, int n) {
   return n >= kHybridTakeEntries && t.k[kHybridTakeEntries - 1];
 }
 
+// The hybrid workers' fast whole-expert CPU dots (cold_q8.cpp / cold_dot.cpp, Gate 4): block types read from the
+// mapped pages' split planes (payload codes, then their scales) in a fixed ascending K order (Gate 4: KL stays close
+// across placements and paths; no GPU-bits claim). Every other block type stays on the GPU (refusal path). The byte
+// counts below are layout facts used for mailbox sizing, admission, and bounds checks.
+constexpr int kColdFastMaxK = 32768;  // a wider visit exceeds the in-graph mailbox the pool was sized for
+FLYX_HYBRID_HD inline bool cold_fast_dot_type(int dtype) {
+  switch (dtype) {
+    case FLYX_DT_GGML_IQ1_S:
+    case FLYX_DT_GGML_IQ2_XXS:
+    case FLYX_DT_GGML_IQ2_XS:
+    case FLYX_DT_GGML_IQ2_S:
+    case FLYX_DT_GGML_IQ3_XXS:
+    case FLYX_DT_GGML_Q4_K:
+    case FLYX_DT_GGML_Q8_0:
+    case FLYX_DT_NVFP4:
+    case FLYX_DT_GGML_NVFP4: return true;
+    default: return false;
+  }
+}
+FLYX_HYBRID_HD inline int cold_fast_block_align(int dtype) {
+  switch (dtype) {
+    case FLYX_DT_GGML_Q8_0: return 32;
+    case FLYX_DT_NVFP4:
+    case FLYX_DT_GGML_NVFP4: return 64;
+    case FLYX_DT_GGML_Q4_K:
+    case FLYX_DT_GGML_IQ1_S:
+    case FLYX_DT_GGML_IQ2_XXS:
+    case FLYX_DT_GGML_IQ2_XS:
+    case FLYX_DT_GGML_IQ2_S:
+    case FLYX_DT_GGML_IQ3_XXS: return 256;
+    default: return 0;
+  }
+}
+FLYX_HYBRID_HD inline bool cold_hybrid_down_type(int dtype) {
+  return dtype == FLYX_DT_GGML_NVFP4 || dtype == FLYX_DT_GGML_Q8_0 || dtype == FLYX_DT_GGML_Q4_K ||
+         dtype == FLYX_DT_GGML_IQ3_XXS;
+}
+// Whether the type's mailbox rows are float32 (3D NVFP4 vector rounds) rather than staged 8-bit rows.
+FLYX_HYBRID_HD inline bool cold_fast_f32_input(int dtype) { return dtype == FLYX_DT_NVFP4; }
+FLYX_HYBRID_HD inline size_t cold_row_payload_bytes(int dtype, int K) {
+  switch (dtype) {
+    case FLYX_DT_GGML_IQ1_S: return size_t(K / 256) * 48;
+    case FLYX_DT_GGML_IQ2_XXS: return size_t(K / 256) * 64;
+    case FLYX_DT_GGML_IQ2_XS: return size_t(K / 256) * 72;
+    case FLYX_DT_GGML_IQ2_S: return size_t(K / 256) * 80;
+    case FLYX_DT_GGML_IQ3_XXS: return size_t(K / 256) * 96;
+    case FLYX_DT_GGML_Q4_K: return size_t(K / 256) * 144;
+    case FLYX_DT_GGML_Q8_0: return size_t(K);
+    case FLYX_DT_NVFP4:
+    case FLYX_DT_GGML_NVFP4: return size_t(K) / 2;
+    default: return 0;
+  }
+}
+FLYX_HYBRID_HD inline size_t cold_row_scale_bytes(int dtype, int K) {
+  switch (dtype) {
+    case FLYX_DT_GGML_IQ1_S:
+    case FLYX_DT_GGML_IQ2_XXS:
+    case FLYX_DT_GGML_IQ2_XS:
+    case FLYX_DT_GGML_IQ2_S:
+    case FLYX_DT_GGML_IQ3_XXS: return size_t(K / 256) * 2;
+    case FLYX_DT_GGML_Q4_K: return size_t(K / 256) * 4;
+    case FLYX_DT_GGML_Q8_0: return size_t(K / 32) * 2;
+    case FLYX_DT_NVFP4:
+    case FLYX_DT_GGML_NVFP4: return size_t(K) / 16;
+    default: return 0;
+  }
+}
+
 // The bytes of a mailbox for layers of up to K inputs and N gate|up columns, and its layout: room for float32 inputs.
 inline size_t hybrid_mailbox_layout(int K, int N, HybridMailbox* layout) {
   auto align = [](size_t b) { return (b + 63) / 64 * 64; };
@@ -114,7 +184,8 @@ inline size_t hybrid_mailbox_layout(int K, int N, HybridMailbox* layout) {
   const size_t out = align(ds + size_t(kHybridMaxRows) * (K / 16) * sizeof(float));
   layout->x_at = uint32_t(x), layout->dx_at = uint32_t(dx), layout->ds_at = uint32_t(ds),
   layout->out_at = uint32_t(out);
-  layout->ld_out = uint32_t(N), layout->rows = kHybridMaxRows, layout->K_max = uint32_t(K), layout->N_max = uint32_t(N);
+  layout->ld_out = uint32_t(N), layout->rows = kHybridMaxRows, layout->active_rows = 0;
+  layout->K_max = uint32_t(K), layout->N_max = uint32_t(N);
   return align(out + size_t(kHybridMaxPairs) * N * sizeof(float));
 }
 

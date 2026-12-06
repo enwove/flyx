@@ -3799,12 +3799,18 @@ void test_inkling2_moe() {
           // The down GEMM reads the GPU's activation staged in 8 bits, as the CPU path stages its own.
           std::vector<float> a_gpu(g_act.begin() + ptrdiff_t(p * I), g_act.begin() + ptrdiff_t((p + 1) * I));
           prepare_cold_q8(a_gpu.data(), aq.data(), I);
+          double row_s2 = 0;
+          for (int c = 0; c < H; ++c) row_s2 += double(pair_rows[p * H + c]) * double(pair_rows[p * H + c]);
+          const double dn_row_rms = std::sqrt(row_s2 / std::max(1, H));
           for (int c = 0; c < H; ++c) {
             const uint8_t* codes = dn_q.data() + (size_t(e) * H + c) * (I / 2);
             const uint8_t* sc = dn_s.data() + (size_t(e) * H + c) * (I / 16);
             const float fast = dn_rs[size_t(e)] * cold_split_q8_dot(FLYX_DT_GGML_NVFP4, codes, sc, aq.data(), I);
             const float g = pair_rows[p * H + c];
-            same_dn = same_dn && std::fabs(double(fast) - g) <= dn_bound * (std::fabs(fast) + std::fabs(g)) * 0.5 + 1e-5;
+            same_dn = same_dn && std::fabs(double(fast) - g) <=
+                                     dn_bound * (0.5 * (std::fabs(fast) + std::fabs(g)) +
+                                                 std::sqrt(double(I)) * dn_row_rms) +
+                                         1e-5;
           }
         }
         expect_bits("nvfp4 q8 rounds, exact SiTU: fused == situ_rows", g_act, g_act_u);

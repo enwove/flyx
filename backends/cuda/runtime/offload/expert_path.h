@@ -28,16 +28,17 @@ const char* expert_path_name(ExpertPath path);
 // Wide round row count measured by the visit-level CPU path probe (plain 1-row vs 4-row verify rounds).
 constexpr int kPathProbeWideRows = 4;
 
-// A machine's rates, GB/s of expert bytes (0: not measured), every choice's from one probe. The v4 file format is
-// unchanged (old caches still decode); new probes leave the removed GPU-order CPU fields at 0.
+// A machine's rates, GB/s of expert bytes (0: not measured), every choice's from one probe. v5 measures the active
+// CPU path (ggml order) and both hybrid NVFP4 paths (q8 and vec); the removed GPU-order CPU fields stay 0 and old
+// v4 records are rejected.
 struct PathRates {
   double link = 0;   // pinned host memory to the device
   double cpu = 0;    // the CPU path's NVFP4 dots (its kernels, one input row) on cpu_threads over host memory, in the
                      // active order (select_active_rates: always ggml's now)
   double exact = 0;  // the hybrid's fast NVFP4 gate|up (one row) on hybrid_threads, for the options' rounds
-                     // (exact_q8; 0 under the vector and tensor-core rounds, which take no CPU visits)
+                     // (exact_q8 or exact_vec; 0 under mma tensor-core rounds, which take no CPU visits)
   double cpu_ggml = 0, cpu_gpu = 0;    // the CPU path's NVFP4 dot in ggml's order (cpu_gpu: removed GPU order, 0)
-  double exact_vec = 0, exact_q8 = 0;  // the hybrid's NVFP4 gate|up under the vector (0: refused) and the q8 rounds
+  double exact_vec = 0, exact_q8 = 0;  // the hybrid's fast NVFP4 gate|up under the vector and the q8 rounds
   // Visit-level CPU path rates (GB/s) at 1 and kPathProbeWideRows round rows, including the GPU<->Host ticket handoff
   // and ColdPool dispatch over cold DRAM. Active selection (cpu_r1, cpu_r4) follows cpu_gpu vs cpu_ggml.
   double cpu_r1 = 0, cpu_r4 = 0;
@@ -71,8 +72,8 @@ std::string expert_choice_options(const ExpertChoice& c);
 // every expert the same way). The CPU path uses its own arithmetic (Gate 4), and the hybrid's answer depends on
 // worker timing, so neither is placement-invariant anymore.
 bool expert_choice_placement_invariant(const ExpertChoice& c);
-// What c leaves out ("" if nothing): the hybrid hands no NVFP4 gate|up to the CPU under the tensor-core or vector
-// rounds (its workers take q8 visits only); expert_cpu_order=gpu is a deprecated no-op; the exact SiTU acts only on
+// What c leaves out ("" if nothing): the hybrid hands no NVFP4 gate|up to the CPU under tensor-core mma rounds
+// (its workers take q8 and vec visits only); expert_cpu_order=gpu is a deprecated no-op; the exact SiTU acts only on
 // 8-bit rounds (GGML blocks, NVFP4 under q8); the CPU path's output depends on the placement.
 std::string expert_choice_caveat(const ExpertChoice& c);
 // The predicted seconds per GB of a round's cold experts under c, from the rates (expert_path_times with c's own

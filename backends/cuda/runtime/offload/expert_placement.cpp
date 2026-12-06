@@ -163,8 +163,9 @@ void OffloadRuntime::init_cold_executor(flyx_bmodel* m) {
   HybridPool* pool = hybrid();
   cold_executor_.bind_hybrid_pool(pool);
   const int opt_share = m->opt.expert_hybrid_share;
+  const bool auto_hybrid = opt_share < 0;
   const uint8_t hybrid_share =
-      opt_share >= 0 ? uint8_t(std::clamp((opt_share * 255 + 50) / 100, 0, 255)) : uint8_t(255);
+      auto_hybrid ? uint8_t(255) : uint8_t(std::clamp((opt_share * 255 + 50) / 100, 0, 255));
   for (auto& blk : m->blocks) {
     auto* f = std::get_if<MoeBlock>(&blk);
     if (!f) continue;
@@ -172,7 +173,10 @@ void OffloadRuntime::init_cold_executor(flyx_bmodel* m) {
       cold_executor_.set_layer_policy(f, {ColdExpertPath::cpu, 255});
     } else if (f->mapped && f->mapped->cpu_ok && pool) {
       if (f->mapped->hybrid_index >= 0) cold_executor_.bind_layer_hybrid_index(f, f->mapped->hybrid_index);
-      cold_executor_.set_layer_policy(f, {ColdExpertPath::gpu_and_cpu, hybrid_share});
+      if (auto_hybrid)
+        cold_executor_.init_layer_policy(f, {ColdExpertPath::gpu_and_cpu, hybrid_share});
+      else
+        cold_executor_.set_layer_policy(f, {ColdExpertPath::gpu_and_cpu, hybrid_share});
     } else {
       if (f->mapped && f->mapped->hybrid_index >= 0) cold_executor_.bind_layer_hybrid_index(f, f->mapped->hybrid_index);
       cold_executor_.set_layer_policy(f, {ColdExpertPath::gpu_reads_ram, 0});

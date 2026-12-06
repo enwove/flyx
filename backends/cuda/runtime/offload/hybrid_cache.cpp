@@ -14,8 +14,9 @@
 namespace flyx::cuda {
 namespace {
 // The calibration's method as well as the file's: 2 measures takes up to kHybridMaxJobs (1 up to 4) and keeps what
-// each saves and the kernels' idle cost; 3 distinguishes separate and stacked gate/up.
-constexpr unsigned kVersion = 3;
+// each saves and the kernels' idle cost; 3 distinguishes separate and stacked gate/up; 4 versions the restored 9-type
+// fast integer/float worker kernels under ColdExpertExecutor.
+constexpr unsigned kVersion = 4;
 constexpr const char* kMagic = "flyx hybrid takes";
 
 std::string hex_take(const HybridTake& t) {

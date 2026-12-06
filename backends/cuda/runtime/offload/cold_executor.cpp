@@ -18,9 +18,14 @@ void ColdExpertExecutor::bind_layer_hybrid_index(const void* layer_key, int hybr
   sync_layer(layer_key);
 }
 
+void ColdExpertExecutor::init_layer_policy(const void* layer_key, ColdLayerPolicy policy) {
+  if (!layer_key) return;
+  layers_[layer_key] = LayerEntry{policy, false};
+}
+
 void ColdExpertExecutor::set_layer_policy(const void* layer_key, ColdLayerPolicy policy) {
   if (!layer_key) return;
-  layers_[layer_key] = policy;
+  layers_[layer_key] = LayerEntry{policy, true};
   sync_layer(layer_key);
 }
 
@@ -28,9 +33,10 @@ void ColdExpertExecutor::sync_layer(const void* layer_key) const {
   if (!pool_ || !layer_key) return;
   const auto p_it = layers_.find(layer_key);
   const auto i_it = hybrid_indices_.find(layer_key);
-  if (p_it == layers_.end() || i_it == hybrid_indices_.end() || i_it->second < 0) return;
-  const uint8_t share = p_it->second.path == ColdExpertPath::gpu_and_cpu ? p_it->second.cpu_share : uint8_t(0);
-  const bool pin_ceiling = p_it->second.path != ColdExpertPath::gpu_and_cpu || p_it->second.cpu_share < 255;
+  if (p_it == layers_.end() || !p_it->second.sync_pool || i_it == hybrid_indices_.end() || i_it->second < 0) return;
+  const ColdLayerPolicy& policy = p_it->second.policy;
+  const uint8_t share = policy.path == ColdExpertPath::gpu_and_cpu ? policy.cpu_share : uint8_t(0);
+  const bool pin_ceiling = policy.path != ColdExpertPath::gpu_and_cpu || policy.cpu_share < 255;
   pool_->set_layer_share(i_it->second, share, pin_ceiling);
 }
 
@@ -40,17 +46,14 @@ ColdVisitPlan ColdExpertExecutor::plan_work(const ColdWorkItem& item) const {
   if (item.layer_key) {
     const auto it = layers_.find(item.layer_key);
     if (it != layers_.end()) {
-      plan.read_mapped_pages = it->second.path != ColdExpertPath::cpu;
-      plan.run_cpu_path = it->second.path == ColdExpertPath::cpu;
-      if (it->second.path == ColdExpertPath::gpu_and_cpu) {
-        uint8_t share = it->second.cpu_share;
-        const auto i_it = hybrid_indices_.find(item.layer_key);
-        if (pool_ && i_it != hybrid_indices_.end() && i_it->second >= 0) {
-          const int live = pool_->layer_share(i_it->second, std::max(1, item.rows));
-          if (live >= 0) share = uint8_t(std::clamp(live, 0, int(it->second.cpu_share)));
-        }
-        plan.cpu_share = share;
-        plan.hand_to_hybrid = share > 0;
+      const ColdLayerPolicy& policy = it->second.policy;
+      plan.read_mapped_pages = policy.path != ColdExpertPath::cpu;
+      plan.run_cpu_path = policy.path == ColdExpertPath::cpu;
+      if (policy.path == ColdExpertPath::gpu_and_cpu) {
+        // Static CUDA-graph capture eligibility only: k_hybrid_publish inside the graph reads live
+        // a.share[a.slot], so 0 -> >0 live share transitions work on graph replay without recapture.
+        plan.cpu_share = policy.cpu_share;
+        plan.hand_to_hybrid = policy.cpu_share > 0;
       }
       return plan;
     }

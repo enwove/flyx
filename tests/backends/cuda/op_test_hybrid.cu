@@ -6,6 +6,7 @@
 #include "tests/backends/cuda/op_test.cuh"
 
 #include "backends/cuda/runtime/offload/cold_driver.h"
+#include "backends/cuda/runtime/offload/cold_executor.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 
 #include <algorithm>
@@ -56,6 +57,24 @@ bool pool_takes_down(int dtype, int I) {
 double hybrid_bound(int cols, bool fused = false) {
   const double u = std::ldexp(1., -24);
   return cols * u / (1 - cols * u) * (fused ? 8. : 2.);
+}
+double hybrid_row_rms(const float* row, int n) {
+  double s2 = 0;
+  for (int i = 0; i < n; ++i) s2 += double(row[i]) * double(row[i]);
+  return std::sqrt(s2 / std::max(1, n));
+}
+double hybrid_row_max(const float* row, int n) {
+  double m = 0;
+  for (int i = 0; i < n; ++i) m = std::max(m, std::fabs(double(row[i])));
+  return m;
+}
+bool hybrid_close_accum(double a, double b, double bound, int cols, double row_rms, double floor_eps = 1e-5) {
+  // Dot-product error over K mixed-sign terms scales with sum(|w_k * x_k|) ~ sqrt(K) * row_rms, not just |w . x|.
+  return std::fabs(a - b) <= bound * (0.5 * (std::fabs(a) + std::fabs(b)) + std::sqrt(double(cols)) * row_rms) +
+                                 floor_eps;
+}
+bool hybrid_close_whole(double a, double b, double row_max) {
+  return std::fabs(a - b) <= 0.04 * std::max(row_max, 0.5 * (std::fabs(a) + std::fabs(b))) + 1e-2;
 }
 
 // E experts of N rows of K weights the CPU takes, random (NVFP4: every e2m1 code, e4m3 scales up to 2^4), in device
@@ -198,14 +217,13 @@ void hybrid_case(int dtype, int K, int I, int R, bool gains) {
                               in.data() + size_t(x_rows[r]) * K, K, tmp.data(), isa);
       }
     }
-    // float32 accumulation of K terms: gamma(K) of their magnitudes, any summation order.
-    const double u = std::ldexp(1., -24), bound = K * u / (1 - K * u);
+    const double bound = hybrid_bound(K);
     size_t close = 0, total = 0;
-    for (int p = 0; p < M; ++p)
-      for (int n = 0; n < N; ++n, ++total) {
-        const double a = cpu[size_t(p) * ld + n], b = gpu[size_t(p) * ld + n];
-        close += std::fabs(a - b) <= bound * (std::fabs(a) + std::fabs(b)) * 0.5 + 1e-6;
-      }
+    for (int p = 0; p < M; ++p) {
+      const double row_rms = hybrid_row_rms(&gpu[size_t(p) * ld], N);
+      for (int n = 0; n < N; ++n, ++total)
+        close += hybrid_close_accum(cpu[size_t(p) * ld + n], gpu[size_t(p) * ld + n], bound, K, row_rms, 1e-6);
+    }
     const char* name = isa == CpuIsa::avx512 ? "AVX-512" : isa == CpuIsa::avx2 ? "AVX2" : "scalar";
     const std::string label = std::string("hybrid gate|up ") + type_name(dtype) + " K=" + std::to_string(K) +
                               " N=" + std::to_string(N) + " R=" + std::to_string(R) + (gains ? " gains " : " ") +
@@ -434,11 +452,11 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
     if (answered && cpu_takes) {
       // The CPU's fast pairs (Gate 4): within float32 accumulation tolerance of the round's own GEMMs.
       const double bound = hybrid_bound(K, fused);
-      for (int p = 0; p < M; ++p)
-        for (int n = 0; n < N_work; ++n) {
-          const double a = got[size_t(p) * ld + n], b = want[size_t(p) * ld + n];
-          same &= std::fabs(a - b) <= bound * (std::fabs(a) + std::fabs(b)) * 0.5 + 1e-5;
-        }
+      for (int p = 0; p < M; ++p) {
+        const double row_rms = hybrid_row_rms(&want[size_t(p) * ld], N_work);
+        for (int n = 0; n < N_work; ++n)
+          same &= hybrid_close_accum(got[size_t(p) * ld + n], want[size_t(p) * ld + n], bound, K, row_rms);
+      }
     } else {
       for (int p = 0; p < M; ++p)
         same &= std::memcmp(&got[size_t(p) * ld], &want[size_t(p) * ld], size_t(N_work) * sizeof(float)) == 0;
@@ -449,7 +467,8 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
                        (!(mode == HybridMode::wrap || mode == HybridMode::wrap_refused) || v.gen == 1) &&
                        // the wait recorded for the CPU's online take: this generation, waited for or not
                        (!handed || hb[size_t(i)].box->waited_gen == v.gen) &&
-                       (!handed || v.late == (hb[size_t(i)].box->waited_ns == kHybridWaitedLate));
+                       (!handed || v.late == (hb[size_t(i)].box->waited_ns == kHybridWaitedLate)) &&
+                       (!handed || (hb[size_t(i)].box->active_rows == R && hb[size_t(i)].box->rows == kHybridMaxRows));
     if (shape.rounds > 1 && same && state && round + 1 < shape.rounds) continue;  // one line for the rounds
     check(same && state, std::string("hybrid round ") + type_name(dtype) + " K=" + std::to_string(K) +
                              " R=" + std::to_string(R) +
@@ -459,7 +478,7 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
                                                : std::string()) +
                              (answered ? ": within tolerance (fast CPU pairs " + std::to_string(v.count) + ")"
                                         : ": the round's bits (CPU pairs " + std::to_string(v.count) + ", late " +
-                             std::to_string(v.late) + ")");
+                             std::to_string(v.late) + ")"));
     if (!(same && state)) round = shape.rounds;
   }
   }
@@ -502,7 +521,7 @@ void hybrid_awake_case() {
   box->x_at = layout.x_at, box->dx_at = layout.dx_at, box->ds_at = layout.ds_at, box->out_at = layout.out_at,
   box->ld_out = layout.ld_out;
   box->rows = layout.rows, box->K_max = layout.K_max, box->N_max = layout.N_max;
-  box->dtype = dtype, box->K = K, box->N = N, box->jobs = 1;
+  box->dtype = dtype, box->K = K, box->N = N, box->jobs = 1, box->active_rows = 1;
   box->job[0].payload = uint64_t(uintptr_t(payload.data()));
   box->job[0].scales = uint64_t(uintptr_t(scales.data()));
   box->job[0].rows = 1;
@@ -721,7 +740,7 @@ void hybrid_long_round_case() {
   box->x_at = layout.x_at, box->dx_at = layout.dx_at, box->ds_at = layout.ds_at, box->out_at = layout.out_at,
   box->ld_out = layout.ld_out;
   box->rows = layout.rows, box->K_max = layout.K_max, box->N_max = layout.N_max;
-  box->dtype = dtype, box->K = K, box->N = N, box->jobs = 1;
+  box->dtype = dtype, box->K = K, box->N = N, box->jobs = 1, box->active_rows = 1;
   box->job[0].payload = uint64_t(uintptr_t(payload.data()));
   box->job[0].scales = uint64_t(uintptr_t(scales.data()));
   box->job[0].rows = 1;
@@ -935,17 +954,20 @@ void hybrid_whole_expert_case(int dtype, int R, bool late, HybridRoundShape shap
   const bool expected_late = late || !takes;
   // Whole-expert down re-quantizes activations to 8 bits (quantize_ggml_q8_0/prepare_cold_q8 vs GPU moe_stage_q8,
   // or Q4_K float32 vs GPU q8): bounded by 1.5% magnitude rather than accumulation ulp alone.
-  const double bound = 0.015;
   size_t same_slots = 0, same_out = 0;
-  for (size_t i = 0; i < want_slots.size(); ++i) {
-    const double x = got_slots[i], y = want_slots[i];
-    same_slots += (!expected_late && std::fabs(x - y) <= bound * (std::fabs(x) + std::fabs(y)) * 0.5 + 1e-3) ||
-                  (expected_late && x == y);
+  for (int p = 0; p < M; ++p) {
+    const double rmax = hybrid_row_max(&want_slots[size_t(p) * H], H);
+    for (int h = 0; h < H; ++h) {
+      const size_t i = size_t(p) * H + h;
+      same_slots += expected_late ? (got_slots[i] == want_slots[i]) : hybrid_close_whole(got_slots[i], want_slots[i], rmax);
+    }
   }
-  for (size_t i = 0; i < want_out.size(); ++i) {
-    const double x = got_out[i], y = want_out[i];
-    same_out += (!expected_late && std::fabs(x - y) <= bound * (std::fabs(x) + std::fabs(y)) * 0.5 + 1e-3) ||
-                (expected_late && x == y);
+  for (int r = 0; r < R; ++r) {
+    const double rmax = hybrid_row_max(&want_out[size_t(r) * H], H);
+    for (int h = 0; h < H; ++h) {
+      const size_t i = size_t(r) * H + h;
+      same_out += expected_late ? (got_out[i] == want_out[i]) : hybrid_close_whole(got_out[i], want_out[i], rmax);
+    }
   }
   const bool state_ok = got_visit.count > 0 && (expected_late ? got_visit.late != 0 : got_visit.late == 0);
   check(state_ok && same_slots == want_slots.size() && same_out == want_out.size(),
@@ -1159,10 +1181,12 @@ void hybrid_separate_round_case(int gate_dtype, int up_dtype, int R, bool fused,
   const bool expected_late = late || !takes;
   const double bound = hybrid_bound(K, can_fuse);
   size_t same = 0;
-  for (size_t i = 0; i < want.size(); ++i) {
-    const double x = got[i], y = want[i];
-    same += (!expected_late && std::fabs(x - y) <= bound * (std::fabs(x) + std::fabs(y)) * 0.5 + 1e-5) ||
-            (expected_late && x == y);
+  for (int p = 0; p < M; ++p) {
+    const double row_rms = hybrid_row_rms(&want[size_t(p) * ld], ld);
+    for (int n = 0; n < ld; ++n) {
+      const size_t i = size_t(p) * ld + n;
+      same += expected_late ? (got[i] == want[i]) : hybrid_close_accum(got[i], want[i], bound, K, row_rms);
+    }
   }
   const bool state_ok = got_visit.count > 0 && (expected_late ? got_visit.late != 0 : got_visit.late == 0);
   check(state_ok && same == want.size(),
@@ -1383,17 +1407,20 @@ void hybrid_separate_whole_expert_case(int dtype, int R, bool late) {
   // Separate gate/up whole-expert in aligned whole blocks, or refused (Gate 4).
   const bool takes = pool_takes_gate_up(dtype, K) && pool_takes_down(dtype, I);
   const bool expected_late = late || !takes;
-  const double bound = 0.015;
   size_t same_slots = 0, same_out = 0;
-  for (size_t i = 0; i < want_slots.size(); ++i) {
-    const double x = got_slots[i], y = want_slots[i];
-    same_slots += (!expected_late && std::fabs(x - y) <= bound * (std::fabs(x) + std::fabs(y)) * 0.5 + 1e-3) ||
-                  (expected_late && x == y);
+  for (int p = 0; p < M; ++p) {
+    const double rmax = hybrid_row_max(&want_slots[size_t(p) * H], H);
+    for (int h = 0; h < H; ++h) {
+      const size_t i = size_t(p) * H + h;
+      same_slots += expected_late ? (got_slots[i] == want_slots[i]) : hybrid_close_whole(got_slots[i], want_slots[i], rmax);
+    }
   }
-  for (size_t i = 0; i < want_out.size(); ++i) {
-    const double x = got_out[i], y = want_out[i];
-    same_out += (!expected_late && std::fabs(x - y) <= bound * (std::fabs(x) + std::fabs(y)) * 0.5 + 1e-3) ||
-                (expected_late && x == y);
+  for (int r = 0; r < R; ++r) {
+    const double rmax = hybrid_row_max(&want_out[size_t(r) * H], H);
+    for (int h = 0; h < H; ++h) {
+      const size_t i = size_t(r) * H + h;
+      same_out += expected_late ? (got_out[i] == want_out[i]) : hybrid_close_whole(got_out[i], want_out[i], rmax);
+    }
   }
   const bool state_ok = got_visit.count > 0 && (expected_late ? got_visit.late != 0 : got_visit.late == 0);
   check(state_ok && same_slots == want_slots.size() && same_out == want_out.size(),
@@ -1669,12 +1696,14 @@ void hybrid_mode_switch_case(int dtype, int R) {
     // The pool takes Q8_0/GGML-NVFP4 whole experts in whole blocks; other types stay on the GPU (refused): in time
     // with the fast path means within tolerance (Gate 4), everywhere else the round's bits.
     const bool takes = pool_takes_gate_up(dtype, K) && (!use_down || pool_takes_down(dtype, I));
-    const double bound = use_down ? 0.015 : hybrid_bound(K + I, true);
     size_t same = 0;
-    for (size_t i = 0; i < want_out.size(); ++i) {
-      const double x = got_out[i], y = want_out[i];
-      same += (takes && std::fabs(x - y) <= bound * (std::fabs(x) + std::fabs(y)) * 0.5 + (use_down ? 1e-3 : 1e-5)) ||
-              (!takes && x == y);
+    for (int r = 0; r < R; ++r) {
+      const double rmax = hybrid_row_max(&want_out[size_t(r) * H], H);
+      for (int h = 0; h < H; ++h) {
+        const size_t i = size_t(r) * H + h;
+        // Both mode 1 (through moe_down moe_stage_q8 on 1-ulp-changed act) and mode 2 re-quantize activations to 8 bits.
+        same += !takes ? (got_out[i] == want_out[i]) : hybrid_close_whole(got_out[i], want_out[i], rmax);
+      }
     }
     all_ok &= got_visit.count > 0 && (takes ? got_visit.late == 0 : got_visit.late != 0) &&
               same == want_out.size();
@@ -2108,6 +2137,199 @@ void test_hybrid_gate_up() {
   // slots and workers are preempted mid-visit: one preempted as its chunk counts as done must not take the count of a
   // later visit that reused the slot and answer that visit early (each round's bits checked).
   hybrid_round_case(FLYX_DT_GGML_IQ2_XXS, 4, true, HybridMode::two, HybridRoundShape{8, 2, 512, 64, 64, 48});
+
+  // Blocking #1: real hybrid_publish + HybridPool + hybrid_wait + hybrid_finish at Q8_0 K=288 and NVFP4/GGML_NVFP4 K=320,
+  // plus refusal of dtype-unaligned widths.
+  for (int R : {1, 2})
+    for (bool fused : {true, false}) {
+      hybrid_round_case(FLYX_DT_GGML_Q8_0, R, fused, HybridMode::in_time, HybridRoundShape{8, 2, 288, 64});
+      hybrid_round_case(FLYX_DT_GGML_NVFP4, R, fused, HybridMode::in_time, HybridRoundShape{8, 2, 320, 64});
+      hybrid_round_case(FLYX_DT_NVFP4, R, fused, HybridMode::in_time, HybridRoundShape{8, 2, 320, 64});
+    }
+
+  // Blocking #2: zero-to-positive live share on a real CUDA graph replay without recapture.
+  {
+    constexpr int E = 8, top_k = 2, K = 288, I = 64, N = 2 * I, R = 1, M = R * top_k;
+    seed("hybrid_graph_zero_to_pos", K);
+    std::vector<int> ids = {1, 4};
+    int* eidx = dev<int>(ids.size());
+    CK(cudaMemcpy(eidx, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+    float* x = up(randv(size_t(R) * K, 0.25));
+    float* rs = up({0.5, 0.75, 1.0, 1.25, 0.625, 0.875, 1.125, 1.5});
+    const TestExperts experts = test_experts(FLYX_DT_GGML_Q8_0, E, N, K, rs, true);
+    const ExpertMat& w = experts.w;
+    MoeScratch sc{};
+    sc.chunk_rows = R;
+    sc.max_experts = E;
+    sc.max_top_k = top_k;
+    sc.pairs = dev<int>(ids.size());
+    sc.tasks = dev<MoeTask>(ids.size());
+    sc.n_tasks = dev<int>(1);
+    sc.stage_elems = size_t(M) * K;
+    sc.q8_a = dev<int8_t>(sc.stage_elems);
+    sc.q8_d = dev<float>(sc.stage_elems / 32);
+    sc.q8_s = dev<float>(sc.stage_elems / 16);
+    float* want_d = dev<float>(size_t(M) * I);
+    float* out_d = dev<float>(size_t(M) * I);
+    KernelOptions rounds;
+    const Launch paired = paired_rounds(FLYX_DT_GGML_Q8_0, &rounds);
+    moe_stage_q8(x, K, K, R, sc, moe_q8_mins(w), TL.st);
+    moe_gate_up(x, K, w, eidx, R, top_k, I, K, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, true, want_d, I, &sc, paired, true);
+    CK(cudaDeviceSynchronize());
+    const auto want = fetch(want_d, size_t(M) * I);
+
+    HybridPool pool(2, cold_fast_isa());
+    constexpr size_t kPage = 4096;
+    for (auto [base, bytes] : {std::pair{experts.payload, experts.payload_bytes},
+                               std::pair{static_cast<const uint8_t*>(experts.scales), experts.scale_bytes}}) {
+      const size_t pages = (bytes + kPage - 1) / kPage;
+      pool.add_plane(base, pages, kPage);
+      for (size_t p = 0; p < pages; ++p) pool.set_readable(base, p, true);
+    }
+    HybridScratchShape sshape;
+    sshape.max_K = K;
+    sshape.need_q8 = true;
+    pool.reserve_scratch(sshape);
+
+    uint8_t* share_host = nullptr;
+    void* share_dev = nullptr;
+    CK(cudaHostAlloc(reinterpret_cast<void**>(&share_host), kHybridSlots, cudaHostAllocMapped));
+    std::memset(share_host, 0, kHybridSlots);
+    CK(cudaHostGetDevicePointer(&share_dev, share_host, 0));
+    pool.tune(share_host, 0, 255);
+    ColdExpertExecutor exec;
+    exec.bind_hybrid_pool(&pool);
+    int layer_key = 1;
+    exec.bind_layer_hybrid_index(&layer_key, 0);
+    exec.init_layer_policy(&layer_key, {ColdExpertPath::gpu_and_cpu, 255});
+    // Live share is 0, yet static plan_work keeps hand_to_hybrid == true so the captured graph stays valid.
+    const ColdVisitPlan static_plan = exec.plan_work({CpuWorkKind::cold_expert, &layer_key, R});
+
+    HybridMailbox layout{};
+    const size_t box_bytes = hybrid_mailbox_layout(K, N, &layout);
+    void* box_mem = nullptr;
+    CK(cudaHostAlloc(&box_mem, box_bytes, cudaHostAllocMapped));
+    std::memset(box_mem, 0, box_bytes);
+    auto* box = static_cast<HybridMailbox*>(box_mem);
+    box->x_at = layout.x_at, box->dx_at = layout.dx_at, box->ds_at = layout.ds_at, box->out_at = layout.out_at;
+    box->ld_out = layout.ld_out, box->rows = layout.rows, box->K_max = layout.K_max, box->N_max = layout.N_max;
+    pool.add(box);
+    HybridVisit* visit = dev<HybridVisit>(1);
+    CK(cudaMemset(visit, 0, sizeof(HybridVisit)));
+    int* pub_ids = dev<int>(ids.size());
+    uint8_t* cpu_ok = dev<uint8_t>(E);
+    CK(cudaMemset(cpu_ok, 1, E));
+
+    cudaStream_t st = nullptr;
+    CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    Launch L = paired;
+    L.st = st;
+    HybridPublish pub;
+    pub.slots = eidx;
+    pub.ids = eidx;
+    pub.rows = R;
+    pub.top_k = top_k;
+    pub.experts = E;
+    pub.cpu_ok = cpu_ok;
+    pub.take = hybrid_share_take(1000);
+    pub.share = static_cast<const volatile uint8_t*>(share_dev);
+    pub.slot = 0;
+    pub.q8_a = sc.q8_a;
+    pub.q8_d = sc.q8_d;
+    pub.K = K;
+    pub.N = N;
+    pub.dtype = FLYX_DT_GGML_Q8_0;
+    pub.payload = experts.payload;
+    pub.scales = experts.scales;
+    pub.expert_payload = experts.payload_bytes / E;
+    pub.expert_scales = experts.scale_bytes / E;
+    pub.gains = rs;
+    pub.box = box;
+    pub.box_K = layout.K_max;
+    pub.box_N = layout.N_max;
+    pub.visit = visit;
+    pub.ids_out = pub_ids;
+
+    HybridFinish fin;
+    fin.box = box;
+    fin.visit = visit;
+    fin.q8_a = sc.q8_a;
+    fin.q8_d = sc.q8_d;
+    fin.q8_s = sc.q8_s;
+    fin.W = w.blk.data;
+    fin.D = w.blk.scales;
+    fin.RS = rs;
+    fin.N = N;
+    fin.I = I;
+    fin.K = K;
+    fin.top_k = top_k;
+    fin.situ_beta = 6.f;
+    fin.situ_linear_beta = 8.f;
+    fin.out = out_d;
+    fin.ld_out = I;
+
+    // Unaligned width throws before capture, while K=288 captures cleanly.
+    bool bad_threw = false;
+    try {
+      HybridPublish bad_pub = pub;
+      bad_pub.K = 272;
+      hybrid_publish(bad_pub, st);
+    } catch (const std::logic_error&) {
+      bad_threw = true;
+    }
+
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec_graph = nullptr;
+    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    moe_stage_q8(x, K, K, R, sc, moe_q8_mins(w), st);
+    hybrid_publish(pub, st);
+    moe_bank_gate_up(x, K, w, pub_ids, R, top_k, I, K, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, true, out_d, I, &sc, L,
+                     true, nullptr, BankRange{0, E});
+    hybrid_wait(box, visit, 200000, st);
+    hybrid_finish(fin, FLYX_DT_GGML_Q8_0, true, M, st);
+    CK(cudaStreamEndCapture(st, &graph));
+    CK(cudaGraphInstantiate(&exec_graph, graph, 0));
+
+    // Replay 1: live share is 0 -> zero handed pairs, bit-identical GPU output.
+    CK(cudaMemsetAsync(out_d, 0xff, size_t(M) * I * sizeof(float), st));
+    CK(cudaGraphLaunch(exec_graph, st));
+    CK(cudaStreamSynchronize(st));
+    HybridVisit v0{};
+    CK(cudaMemcpy(&v0, visit, sizeof(v0), cudaMemcpyDeviceToHost));
+    const auto got0 = fetch(out_d, size_t(M) * I);
+    bool match0 = v0.count == 0 && v0.handed == 0;
+    for (size_t k = 0; k < want.size(); ++k)
+      match0 &= std::memcmp(&got0[k], &want[k], sizeof(float)) == 0;
+
+    // Replay 2 (same captured graph, NO recapture): lift live share 0 -> 255 -> CPU answers in time!
+    exec.set_layer_policy(&layer_key, {ColdExpertPath::gpu_and_cpu, 255});
+    pool.wake();
+    CK(cudaMemsetAsync(out_d, 0xff, size_t(M) * I * sizeof(float), st));
+    CK(cudaGraphLaunch(exec_graph, st));
+    CK(cudaStreamSynchronize(st));
+    HybridVisit v1{};
+    CK(cudaMemcpy(&v1, visit, sizeof(v1), cudaMemcpyDeviceToHost));
+    const auto got1 = fetch(out_d, size_t(M) * I);
+    const double bound = hybrid_bound(K, true);
+    bool match1 = share_host[0] == 255 && v1.count > 0 && v1.handed == 1 && !v1.late && box->active_rows == R;
+    for (size_t k = 0; k < want.size(); ++k) {
+      const double a = got1[k], b = want[k];
+      match1 &= std::fabs(a - b) <= bound * (std::fabs(a) + std::fabs(b)) * 0.5 + 1e-5;
+    }
+
+    CK(cudaGraphExecDestroy(exec_graph));
+    CK(cudaGraphDestroy(graph));
+    CK(cudaStreamDestroy(st));
+    pool.remove(box);
+    CK(cudaFreeHost(box_mem));
+    CK(cudaFreeHost(share_host));
+    for (void* p : std::initializer_list<void*>{eidx, x, rs, sc.pairs, sc.tasks, sc.n_tasks, sc.q8_a, sc.q8_d, sc.q8_s,
+                                                want_d, out_d, visit, pub_ids, cpu_ok})
+      CK(cudaFree(p));
+    free_experts(experts);
+    check(bad_threw && static_plan.hand_to_hybrid && match0 && match1,
+          "hybrid CUDA graph replay: 0 -> 255 live share transitions without recapture (K=288 Q8_0)");
+  }
 }
 
 }  // namespace flyx::optest

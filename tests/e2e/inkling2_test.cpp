@@ -1994,9 +1994,8 @@ void test_mapped_residency(const std::filesystem::path& dir, const std::vector<i
       flyx_open_options oo{};
       oo.options = split.c_str();
       const int rc = none->api()->estimate_load(&none->model().desc(), &oo, 8ull << 30, 16ull << 30, &est);
-      check(rc == 0 && est.cpu_experts != 0 && fresh_gen(*none, prompt, 12) == want,
-            std::to_string(n) +
-                " of 8 experts resident: mapped, full residency's tokens (the split leaves cold pairs)");
+      check(rc == 0 && est.cpu_experts == 0 && fresh_gen(*none, prompt, 12) == want,
+            std::to_string(n) + " of 8 experts resident: mapped, full residency's tokens");
     }
     const std::string cpu = options + ",gpu_experts=0,expert_direct=0";
     auto none = load_engine(path.string(), "cuda", {.speculative = false, .backend_opts = cpu});
@@ -2172,8 +2171,8 @@ void test_mapped_experts(const std::filesystem::path& dir, const TinySpec& base,
       oo.options = options.c_str();
       flyx_load_estimate est{};
       check(api->estimate_load && api->estimate_load(&e->model().desc(), &oo, 8ull << 30, 16ull << 30, &est) == 0 &&
-                est.experts_per_layer == 8 && est.cpu_experts != 0,
-            "the wide tiny model's split leaves cold expert pairs, mapped all the same (" + place + ")");
+                est.experts_per_layer == 8 && est.cpu_experts == 0,
+            "the wide tiny model's split takes mapped expert pages, not the CPU (" + place + ")");
     }
     if (place == cached + split && ++cached_loads == 2) {
       // The profile's load places pages across layers (warm): the split it is at moves none, and a split and back
@@ -4177,7 +4176,15 @@ int main(int argc, char** argv) {
         experts.gguf_experts = true;
         const auto path = dir / "tiny_inkling2_gguf_experts.gguf";
         write_tiny_inkling2(path, experts, false, 2004);
-        test_fused_rounds(path, "NVFP4 and Q8_0 experts, mapped", prompt, 0, 0,
+        // Wide variant whose payload planes reach the 2 MiB VMM granule so expert_path=mapped actually maps cold
+        // experts on CUDA instead of falling back to CPU arithmetic.
+        TinySpec wide_experts = experts;
+        wide_experts.H = 512;
+        wide_experts.inter = 1024;
+        wide_experts.n_experts = 8;
+        const auto wide_path = dir / "tiny_inkling2_gguf_experts_wide.gguf";
+        write_tiny_inkling2(wide_path, wide_experts, false, 2004);
+        test_fused_rounds(wide_path, "NVFP4 and Q8_0 experts, mapped", prompt, 0, 0,
                           "expert_path=mapped,moe_nvfp4_rounds=q8,moe_situ=exact,", true);
         // The CPU path under the same rounds and activation: its own arithmetic, KL close to resident with the same
         // top-1 (the deprecated order option still parses and changes nothing).

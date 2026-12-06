@@ -1795,7 +1795,7 @@ std::string hybrid_machine(int threads, CpuIsa isa, int wait_us, const std::stri
                 unsigned(p.pciDeviceID), driver);
   s += part;
   s += brand;
-  std::snprintf(part, sizeof(part), "|%d|%d|%d", threads, int(isa), wait_us);
+  std::snprintf(part, sizeof(part), "|%d|%d|%d|cold_fast_v1", threads, int(isa), wait_us);
   return s + part;
 }
 }  // namespace
@@ -1816,7 +1816,8 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
     return;
   }
   const MappedExpertPair* widest_layer = nullptr;
-  int max_down_I = 0;
+  HybridScratchShape scratch_shape;
+  int down_worker_K = 0;
   {
     std::unique_lock pages(pages_mu_);
     std::lock_guard lock(mutex_);
@@ -1885,6 +1886,19 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
       };
       if (!grant_mat(g, &layer.cpu_scales) || (layer.separate && !grant_mat(layer.up.mat, &layer.up_cpu_scales)))
         continue;
+      auto track_gu_scratch = [&](int dt) {
+        if (cold_fast_f32_input(dt)) {
+          scratch_shape.need_f32 = true;
+        } else {
+          scratch_shape.need_q8 = true;
+          if (dt == FLYX_DT_GGML_Q4_K) scratch_shape.need_f32 = true;
+        }
+        if (dt != FLYX_DT_GGML_Q8_0 && dt != FLYX_DT_GGML_NVFP4)
+          scratch_shape.worker_K = std::max(scratch_shape.worker_K, layer.hidden);
+      };
+      scratch_shape.max_K = std::max(scratch_shape.max_K, layer.hidden);
+      track_gu_scratch(dtype);
+      if (layer.separate) track_gu_scratch(up_dtype);
       // Whole pairs (gate|up + SiTU/SwiGLU + down): CPU's down supports cold_hybrid_down_type (GGML_NVFP4, Q8_0,
       // Q4_K, IQ3_XXS) whenever gate|up takes 8-bit inputs (regardless of moe_situ mode).
       if (o.expert_hybrid >= 1 && !cold_fast_f32_input(dtype) && (!layer.separate || up_dtype == dtype)) {
@@ -1897,7 +1911,9 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
             (layer.separate || g.N == 2 * I) && I > 0 && down_align > 0 && I % down_align == 0 &&
             I <= kColdFastMaxK && grant_mat(d, &layer.down_cpu_scales)) {
           layer.hybrid_down = true;
-          max_down_I = std::max(max_down_I, I);
+          scratch_shape.max_down_I = std::max(scratch_shape.max_down_I, I);
+          if (down_dtype != FLYX_DT_GGML_Q8_0 && down_dtype != FLYX_DT_GGML_NVFP4)
+            down_worker_K = std::max(down_worker_K, I);
         }
       }
       auto& h = histograms_.at(layer.weights);
@@ -1917,26 +1933,37 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
     hybrid_.reset();
     return;
   }
-  if (max_down_I > 0) {
-    if (hybrid_->reserve_whole(max_down_I)) {
-      hybrid_down_ = true;
-      model->host_bytes = size_add(model->host_bytes, hybrid_whole_scratch_bytes(max_down_I));
-      std::unique_lock pages(pages_mu_);
-      std::lock_guard lock(mutex_);
-      for (auto& layer : pairs_) {
-        if (!layer.hybrid_down) continue;
-        auto& h = histograms_.at(layer.weights);
-        if (!h.cpu_ok_down) h.cpu_ok_down = model->alloc<uint8_t>(h.order.slot.size());
-        layer.cpu_ok_down = h.cpu_ok_down;
-        publish_residency(layer.weights, h);
-        hybrid_N_ = std::max(hybrid_N_, layer.down.mat.N);
-      }
-    } else {
-      for (auto& layer : pairs_) layer.hybrid_down = false;
-      if (verbose_)
-        std::fprintf(stderr, "flyx-cuda: whole-expert hybrid scratch unavailable; keeping gate|up hand-off\n");
+  const int gu_worker_K = scratch_shape.worker_K;
+  scratch_shape.worker_K = std::max(gu_worker_K, down_worker_K);
+  bool scratch_ok = hybrid_->reserve_scratch(scratch_shape);
+  if (!scratch_ok && scratch_shape.max_down_I > 0) {
+    for (auto& layer : pairs_) layer.hybrid_down = false;
+    scratch_shape.max_down_I = 0;
+    scratch_shape.worker_K = gu_worker_K;
+    if (verbose_)
+      std::fprintf(stderr, "flyx-cuda: whole-expert hybrid scratch unavailable; keeping gate|up hand-off\n");
+    scratch_ok = hybrid_->reserve_scratch(scratch_shape);
+  }
+  if (!scratch_ok) {
+    if (verbose_) std::fprintf(stderr, "flyx-cuda: hybrid scratch unavailable; keeping cold experts on GPU\n");
+    for (auto& layer : pairs_) layer.cpu_ok = nullptr, layer.cpu_ok_down = nullptr, layer.hybrid_down = false;
+    hybrid_.reset();
+    return;
+  }
+  if (scratch_shape.max_down_I > 0) {
+    hybrid_down_ = true;
+    std::unique_lock pages(pages_mu_);
+    std::lock_guard lock(mutex_);
+    for (auto& layer : pairs_) {
+      if (!layer.hybrid_down) continue;
+      auto& h = histograms_.at(layer.weights);
+      if (!h.cpu_ok_down) h.cpu_ok_down = model->alloc<uint8_t>(h.order.slot.size());
+      layer.cpu_ok_down = h.cpu_ok_down;
+      publish_residency(layer.weights, h);
+      hybrid_N_ = std::max(hybrid_N_, layer.down.mat.N);
     }
   }
+  model->host_bytes = size_add(model->host_bytes, hybrid_->scratch_bytes());
   const char* isa_name = isa == CpuIsa::avx512 ? "AVX-512" : isa == CpuIsa::avx2 ? "AVX2" : "scalar";
   // The table a visit's take stays within, and the online share's start (of 255): by default every candidate within
   // reach and half of them at first; a share asked for, that share and all of it; the measured tables, all of them.

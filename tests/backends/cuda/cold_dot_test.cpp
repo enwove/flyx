@@ -109,7 +109,7 @@ int main() {
                     !cuda::decode_path_rates(broken, key, &untouched) && untouched.link == 0 &&
                     cuda::expert_path_file("f", key) != cuda::expert_path_file("f", key + 1) &&
                     cuda::expert_path_folder("0").empty(),
-                "expert path rates: the v4 file round-trips; another key or a broken checksum is not read");
+                "expert path rates: the v5 file round-trips; another key or a broken checksum is not read");
     // The hash every key and checksum file of the offload caches is named by: FNV-1a over the bytes' little-endian
     // 8-byte words, the last one zero-padded, from any address; one value pinned so files written before still match.
     {
@@ -138,11 +138,11 @@ int main() {
       const uint64_t want_v3 = cuda::fingerprint_bytes(cuda::kFingerprintSeed ^ 3u, id.data(), id.size());
       const uint64_t got_v3 = cuda::expert_path_machine_id_from_string(id);
       test::check(got_v3 == want_v3 && got_v3 != key && cuda::expert_path_machine_id_from_string("") == 0,
-                  "M7: machine ID hash stays pinned to v3 seed (decoupled from v4 rates key) and maps empty to 0");
+                  "M7: machine ID hash stays pinned to v3 seed (decoupled from v5 rates key) and maps empty to 0");
     }
-    // L1: v4 decoder rejects trailing junk, extra fields, invalid versions/threads, and implausible extreme rates
-    // (even with a matching checksum), without mutating *out; encoder rejects invalid/out-of-range inputs; arithmetic
-    // degrades cleanly on extreme finite values.
+    // L1: v5 decoder rejects trailing junk, extra fields, invalid versions/threads, old v4 files, and implausible
+    // extreme rates (even with a matching checksum), without mutating *out; encoder rejects invalid/out-of-range
+    // inputs; arithmetic degrades cleanly on extreme finite values.
     {
       auto with_sum = [](const std::string& body) {
         char sum[40];
@@ -159,7 +159,7 @@ int main() {
                choices + "\nvisits " + visits + "\nhybrid " + hybrid + "\n";
       };
       const std::string valid_body =
-          make_body("4", "27.25 58.5 41.125 7 6", "58.5 52.75 41.125 47.5", "42.5 55.25 38.0 49.5",
+          make_body("5", "27.25 58.5 41.125 7 6", "58.5 52.75 41.125 47.5", "42.5 55.25 38.0 49.5",
                     "26.5 21.0 31.5 22.5 35.0");
       PathRates sentinel;
       sentinel.link = 123.5;
@@ -170,24 +170,26 @@ int main() {
       test::check(rejected(text + "trailing\n") &&
                       rejected(text.substr(0, text.size() - 1) + " junk\n") &&
                       rejected(with_sum(valid_body + "extra 1\n")) &&
-                      rejected(with_sum(make_body("4", "27.25 58.5 41.125 7 6", "58.5 52.75 41.125 47.5",
+                      rejected(with_sum(make_body("5", "27.25 58.5 41.125 7 6", "58.5 52.75 41.125 47.5",
                                                   "42.5 55.25 38.0 49.5", "26.5 21.0 31.5 22.5 35.0 99.0"))),
-                  "L1: v4 decoder rejects trailing data after checksum or inside body without mutating *out");
-      test::check(rejected(with_sum(make_body("4", "1e300 58.5 41.125 7 6", "58.5 52.75 41.125 47.5",
+                  "L1: v5 decoder rejects trailing data after checksum or inside body without mutating *out");
+      test::check(rejected(with_sum(make_body("4", "27.25 58.5 41.125 7 6", "58.5 52.75 41.125 47.5",
                                               "42.5 55.25 38.0 49.5", "26.5 21.0 31.5 22.5 35.0"))) &&
-                      rejected(with_sum(make_body("4", "1e9 58.5 41.125 7 6", "58.5 52.75 41.125 47.5",
+                      rejected(with_sum(make_body("5", "1e300 58.5 41.125 7 6", "58.5 52.75 41.125 47.5",
                                                   "42.5 55.25 38.0 49.5", "26.5 21.0 31.5 22.5 35.0"))) &&
-                      rejected(with_sum(make_body("4", "-1.0 58.5 41.125 7 6", "58.5 52.75 41.125 47.5",
+                      rejected(with_sum(make_body("5", "1e9 58.5 41.125 7 6", "58.5 52.75 41.125 47.5",
                                                   "42.5 55.25 38.0 49.5", "26.5 21.0 31.5 22.5 35.0"))) &&
-                      rejected(with_sum(make_body("4", "27.25 58.5 41.125 0 6", "58.5 52.75 41.125 47.5",
+                      rejected(with_sum(make_body("5", "-1.0 58.5 41.125 7 6", "58.5 52.75 41.125 47.5",
                                                   "42.5 55.25 38.0 49.5", "26.5 21.0 31.5 22.5 35.0"))) &&
-                      rejected(with_sum(make_body("4", "27.25 58.5 41.125 7 99999", "58.5 52.75 41.125 47.5",
+                      rejected(with_sum(make_body("5", "27.25 58.5 41.125 0 6", "58.5 52.75 41.125 47.5",
                                                   "42.5 55.25 38.0 49.5", "26.5 21.0 31.5 22.5 35.0"))) &&
-                      rejected(with_sum(make_body("40", "27.25 58.5 41.125 7 6", "58.5 52.75 41.125 47.5",
+                      rejected(with_sum(make_body("5", "27.25 58.5 41.125 7 99999", "58.5 52.75 41.125 47.5",
                                                   "42.5 55.25 38.0 49.5", "26.5 21.0 31.5 22.5 35.0"))) &&
-                      rejected(with_sum(make_body("4junk", "27.25 58.5 41.125 7 6", "58.5 52.75 41.125 47.5",
+                      rejected(with_sum(make_body("50", "27.25 58.5 41.125 7 6", "58.5 52.75 41.125 47.5",
+                                                  "42.5 55.25 38.0 49.5", "26.5 21.0 31.5 22.5 35.0"))) &&
+                      rejected(with_sum(make_body("5junk", "27.25 58.5 41.125 7 6", "58.5 52.75 41.125 47.5",
                                                   "42.5 55.25 38.0 49.5", "26.5 21.0 31.5 22.5 35.0"))),
-                  "L1: v4 decoder rejects implausible rates, invalid thread counts, and bad versions even with valid sum");
+                  "L1: v5 decoder rejects old v4, implausible rates, invalid thread counts, and bad versions");
       PathRates bad_enc = r;
       bad_enc.link = 1e9;
       PathRates bad_thr = r;
@@ -603,28 +605,34 @@ int main() {
     using cuda::ExpertChoice;
     const ExpertChoice mapped{}, cpu_ggml{ExpertPath::cpu, 0, false, false},
         cpu_gpu{ExpertPath::cpu, 2, true, true}, cpu_half{ExpertPath::cpu, 2, true, false},
-        hyb_mma{ExpertPath::hybrid, 0, false, false}, hyb_q8{ExpertPath::hybrid, 2, false, false};
+        hyb_mma{ExpertPath::hybrid, 0, false, false}, hyb_vec{ExpertPath::hybrid, 1, false, false},
+        hyb_q8{ExpertPath::hybrid, 2, false, false};
     test::check(cuda::expert_choice_options(cpu_gpu) ==
                         "expert_path=cpu,moe_nvfp4_rounds=q8,expert_cpu_order=gpu,moe_situ=exact" &&
                     cuda::expert_choice_options(mapped) ==
                         "expert_path=mapped,moe_nvfp4_rounds=mma,expert_cpu_order=ggml,moe_situ=fast",
                 "expert choice: the options that pin it (expert_cpu_order still prints; it is a deprecated no-op)");
     test::check(cuda::expert_choice_placement_invariant(mapped) && !cuda::expert_choice_placement_invariant(hyb_q8) &&
+                    !cuda::expert_choice_placement_invariant(hyb_vec) &&
                     !cuda::expert_choice_placement_invariant(cpu_gpu) &&
                     !cuda::expert_choice_placement_invariant(cpu_ggml) &&
                     !cuda::expert_choice_placement_invariant(cpu_half),
                 "expert choice: Gate 4 leaves only the mapped path placement-invariant (the CPU path uses its own "
                 "arithmetic, the hybrid's answer depends on worker timing)");
     test::check(cuda::expert_choice_caveat(mapped).empty() && !cuda::expert_choice_caveat(cpu_gpu).empty() &&
-                    !cuda::expert_choice_caveat(hyb_mma).empty() && !cuda::expert_choice_caveat(hyb_q8).empty() &&
+                    !cuda::expert_choice_caveat(hyb_mma).empty() &&
+                    cuda::expert_choice_caveat(hyb_vec) == cuda::expert_choice_caveat(hyb_q8) &&
+                    !cuda::expert_choice_caveat(hyb_q8).empty() &&
                     !cuda::expert_choice_caveat(cpu_half).empty(),
                 "expert choice: what a choice leaves out (GPU order deprecated, hybrid timing, CPU placement)");
-    // Independent analytical hybrid formula: (2/3)/(hybrid_link_q8 + hybrid_exact_q8) + (1/3)/link_mapped.
+    // Independent analytical hybrid formula: (2/3)/(hybrid_link + hybrid_exact) + (1/3)/link_mapped.
     const double want_hyb_q8 = (2.0 / 3.0) / (r.hybrid_link_q8 + r.hybrid_exact_q8) + (1.0 / 3.0) / r.link_mapped;
+    const double want_hyb_vec = (2.0 / 3.0) / (r.hybrid_link_vec + r.hybrid_exact_vec) + (1.0 / 3.0) / r.link_mapped;
     test::check(std::abs(cuda::expert_choice_seconds_per_gb(r, cpu_gpu, 1) - 1 / r.cpu_gpu_r1) < 1e-12 &&
                     std::abs(cuda::expert_choice_seconds_per_gb(r, cpu_gpu, 4) - 1 / r.cpu_gpu_r4) < 1e-12 &&
                     std::abs(cuda::expert_choice_seconds_per_gb(r, cpu_ggml, 1) - 1 / r.cpu_ggml_r1) < 1e-12 &&
                     std::abs(cuda::expert_choice_seconds_per_gb(r, hyb_q8, 1) - want_hyb_q8) < 1e-12 &&
+                    std::abs(cuda::expert_choice_seconds_per_gb(r, hyb_vec, 1) - want_hyb_vec) < 1e-12 &&
                     std::abs(cuda::expert_choice_seconds_per_gb(r, mapped, 1) - 1 / r.link_mapped) < 1e-12 &&
                     std::abs(cuda::expert_choice_seconds_per_gb(r, hyb_mma, 1) - 1 / r.link_mapped) < 1e-12,
                 "expert choice: predicted cold time (s/GB) matches independent analytical formulas per choice and row "
@@ -1992,6 +2000,7 @@ int main() {
           box->K = K;
           box->N = N;
           box->jobs = 1;
+          box->active_rows = R;
           box->work_kind = 0;
           box->down_dtype = 0;
           box->down_N = 0;
@@ -2027,6 +2036,7 @@ int main() {
           box->K = K;
           box->N = N;
           box->jobs = 1;
+          box->active_rows = R;
           box->work_kind = 0;
           box->down_dtype = 0;
           box->down_N = 0;
@@ -2068,6 +2078,7 @@ int main() {
           box->K = K;
           box->N = N;
           box->jobs = 1;
+          box->active_rows = R;
           box->work_kind = 0;
           box->down_dtype = dt;
           box->down_N = down_N;
@@ -2184,6 +2195,7 @@ int main() {
         box->K = K;
         box->N = N;
         box->jobs = 1;
+        box->active_rows = R;
         box->work_kind = 0;
         box->down_dtype = 0;
         box->down_N = 0;
@@ -2221,6 +2233,7 @@ int main() {
         box->K = K;
         box->N = N;
         box->jobs = 1;
+        box->active_rows = R;
         box->work_kind = 0;
         box->down_dtype = dn_dt;
         box->down_N = down_N;
@@ -2249,6 +2262,7 @@ int main() {
         box->K = K;
         box->N = N;
         box->jobs = 1;
+        box->active_rows = R;
         box->work_kind = 0;
         box->down_dtype = 0;
         box->down_N = 0;
@@ -2278,6 +2292,7 @@ int main() {
         box->K = K;
         box->N = 64;
         box->jobs = 1;
+        box->active_rows = 1;
         box->work_kind = 1;
         box->down_dtype = 0;
         box->down_N = 0;
@@ -2306,6 +2321,7 @@ int main() {
         box->K = K;
         box->N = N;
         box->jobs = 1;
+        box->active_rows = 1;
         box->down_dtype = down_dt;
         box->down_N = 16;
         box->I = bad_I;
@@ -2396,6 +2412,7 @@ int main() {
         box->K = K;
         box->N = 512;
         box->jobs = 1;
+        box->active_rows = 1;
         box->down_dtype = FLYX_DT_GGML_Q8_0;
         box->down_N = 16;
         box->I = 256;
@@ -2448,6 +2465,179 @@ int main() {
         cuda::HybridPool::fail_scratch_for_test.store(false, std::memory_order_relaxed);
         test::check(both_slots_ok, "pre-sized HybridPool dispatches both Visit slots with zero worker allocations");
         fresh.remove(box);
+      }
+
+      // Blocking #1: HybridPool real execution at dtype-aligned widths Q8_0 K=288 and NVFP4/GGML_NVFP4 K=320.
+      for (const auto& [dt, k_w] :
+           {std::pair{FLYX_DT_GGML_Q8_0, 288}, std::pair{FLYX_DT_GGML_NVFP4, 320}, std::pair{FLYX_DT_NVFP4, 320}}) {
+        constexpr int N = 32, rows = 2;
+        const auto [p, s] = make_weights(dt, N, k_w);
+        cuda::HybridMailbox l{};
+        const size_t bytes = cuda::hybrid_mailbox_layout(k_w, N, &l);
+        std::vector<uint8_t> raw(bytes + 64, 0);
+        auto* b = reinterpret_cast<cuda::HybridMailbox*>((reinterpret_cast<uintptr_t>(raw.data()) + 63u) & ~uintptr_t(63u));
+        *b = l;
+        pool.add(b);
+        pool.wake();
+        std::vector<float> xf_in(size_t(rows) * k_w, 0.f);
+        std::vector<cuda::ColdQ8> q8_in(size_t(rows) * (k_w / 32));
+        if (dt == FLYX_DT_NVFP4) {
+          float* dst = reinterpret_cast<float*>(b->x());
+          for (int r = 0; r < rows; ++r)
+            for (int k = 0; k < k_w; ++k) dst[size_t(r) * k_w + k] = xf_in[size_t(r) * k_w + k] = 0.125f * float(((k + r) % 13) - 6);
+        } else {
+          for (int r = 0; r < rows; ++r) {
+            for (int k = 0; k < k_w; ++k) b->x()[size_t(r) * k_w + k] = int8_t(((k + r) % 41) - 20);
+            for (int u = 0; u < k_w / 32; ++u) b->dx()[size_t(r) * (k_w / 32) + u] = 0.0625f * float(1 + (u % 5));
+            for (int u = 0; u < k_w / 32; ++u) {
+              q8_in[size_t(r) * (k_w / 32) + u].d = b->dx()[size_t(r) * (k_w / 32) + u];
+              std::memcpy(q8_in[size_t(r) * (k_w / 32) + u].q, b->x() + size_t(r) * k_w + size_t(u) * 32, 32);
+            }
+          }
+        }
+        b->dtype = dt;
+        b->up_dtype = 0;
+        b->K = k_w;
+        b->N = N;
+        b->jobs = 1;
+        b->active_rows = rows;
+        b->work_kind = 0;
+        b->down_dtype = 0;
+        cuda::HybridJob& hj = b->job[0];
+        hj = {};
+        hj.payload = reinterpret_cast<uintptr_t>(p);
+        hj.scales = reinterpret_cast<uintptr_t>(s);
+        hj.gain = 0.75f;
+        hj.rows = rows;
+        for (int r = 0; r < rows; ++r) hj.x_rows[r] = hj.out_rows[r] = r;
+        gen = cuda::hybrid_next_gen(gen);
+        const uint32_t ticket = run_visit(b, gen);
+        bool match = ticket == gen;
+        std::vector<uint8_t> tmp(cuda::cold_fast_scratch_bytes(k_w));
+        const size_t p_row = cuda::cold_row_payload_bytes(dt, k_w), s_row = cuda::cold_row_scale_bytes(dt, k_w);
+        for (int r = 0; r < rows && match; ++r)
+          for (int c = 0; c < N && match; ++c) {
+            const float want = dt == FLYX_DT_NVFP4
+                                   ? 0.75f * cuda::cold_fast_dot(dt, p + size_t(c) * p_row, s + size_t(c) * s_row,
+                                                                 xf_in.data() + size_t(r) * k_w, k_w, tmp.data(), isa)
+                                   : 0.75f * cuda::cold_split_q8_dot(dt, p + size_t(c) * p_row, s + size_t(c) * s_row,
+                                                                     q8_in.data() + size_t(r) * (k_w / 32), k_w, isa);
+            match = b->out()[size_t(r) * b->ld_out + c] == want;
+          }
+        pool.remove(b);
+        test::check(match, "HybridPool executes dtype-aligned K=" + std::to_string(k_w) + " (dtype " +
+                               std::to_string(dt) + ")");
+      }
+
+      // Blocking #2: static graph eligibility decoupled from live share, startup seed 128 preserved, ceiling 128->255 lift.
+      {
+        cuda::HybridPool p2(1, CpuIsa::scalar);
+        uint8_t shares[cuda::kHybridSlots]{};
+        p2.tune(shares, 128, 255);
+        cuda::ColdExpertExecutor ex;
+        ex.bind_hybrid_pool(&p2);
+        int layer = 0;
+        ex.bind_layer_hybrid_index(&layer, 0);
+        ex.init_layer_policy(&layer, {cuda::ColdExpertPath::gpu_and_cpu, 255});
+        const bool preserved_128 = shares[0] == 128 && shares[1] == 128 && p2.layer_share(0, 1) == 128;
+
+        // Live share 0 keeps plan_work hand_to_hybrid == true (static policy), so 0->positive works without recapture.
+        p2.set_layer_share(0, 0, false);
+        const auto static_zero = ex.plan_work({cuda::CpuWorkKind::cold_expert, &layer, 1});
+        const bool zero_decoupled = shares[0] == 0 && static_zero.hand_to_hybrid && static_zero.cpu_share == 255;
+
+        // Pin ceiling at 128, verify seed(255) stays <= 128, then lift policy to 255 and verify ceiling clears to 255.
+        ex.set_layer_policy(&layer, {cuda::ColdExpertPath::gpu_and_cpu, 128});
+        p2.seed(255);
+        const bool pinned_128 = shares[0] == 128 && shares[1] == 128;
+        ex.set_layer_policy(&layer, {cuda::ColdExpertPath::gpu_and_cpu, 255});
+        p2.seed(255);
+        const bool lifted_255 = shares[0] == 255 && shares[1] == 255;
+        test::check(preserved_128 && zero_decoupled && pinned_128 && lifted_255,
+                    "ColdExpertExecutor: preserves 128 startup seed, decouples plan_work from live share 0, and "
+                    "lifts pinned 128 ceiling to 255");
+      }
+
+      // Blocking #3: active_rows prepares only 1 row, rejects stale x_rows >= active_rows, and pre-sizes input + worker scratch.
+      {
+        constexpr int kW = 256, N = 32;
+        const auto [p, s] = make_weights(FLYX_DT_GGML_Q4_K, N, kW);
+        cuda::HybridPool p3(2, isa);
+        auto reg_on = [&](cuda::HybridPool& dst, const void* ptr, size_t bytes) {
+          const auto* base = static_cast<const uint8_t*>(ptr);
+          const size_t pages = std::max<size_t>(1, (bytes + kPage - 1) / kPage);
+          dst.add_plane(base, pages, kPage);
+          for (size_t pg = 0; pg < pages; ++pg) dst.set_readable(base, pg, true);
+        };
+        reg_on(p3, p, size_t(N) * cuda::cold_row_payload_bytes(FLYX_DT_GGML_Q4_K, kW));
+        reg_on(p3, s, size_t(N) * cuda::cold_row_scale_bytes(FLYX_DT_GGML_Q4_K, kW));
+        cuda::HybridScratchShape shape;
+        shape.max_K = kW;
+        shape.need_q8 = true;
+        shape.need_f32 = true;
+        shape.max_down_I = 0;
+        shape.worker_K = kW;
+        const bool reserved = p3.reserve_scratch(shape);
+        const size_t want_bytes = cuda::hybrid_scratch_bytes(shape, p3.threads());
+        const bool bytes_ok = p3.scratch_bytes() == want_bytes;
+
+        cuda::HybridMailbox l{};
+        const size_t bytes = cuda::hybrid_mailbox_layout(kW, N, &l);
+        std::vector<uint8_t> raw(bytes + 64, 0);
+        auto* b = reinterpret_cast<cuda::HybridMailbox*>((reinterpret_cast<uintptr_t>(raw.data()) + 63u) & ~uintptr_t(63u));
+        *b = l;
+        p3.add(b);
+        p3.wake();
+        // Put non-zero valid data in row 0, and NaN scales in rows 1..15 to catch any read past active_rows.
+        for (int k = 0; k < kW; ++k) b->x()[k] = int8_t((k % 31) - 15);
+        for (int u = 0; u < kW / 32; ++u) b->dx()[u] = 0.0625f;
+        for (int r = 1; r < cuda::kHybridMaxRows; ++r)
+          for (int u = 0; u < kW / 32; ++u)
+            b->dx()[size_t(r) * (kW / 32) + u] = std::numeric_limits<float>::quiet_NaN();
+
+        b->dtype = FLYX_DT_GGML_Q4_K;
+        b->up_dtype = 0;
+        b->K = kW;
+        b->N = N;
+        b->jobs = 1;
+        b->active_rows = 1;
+        b->work_kind = 0;
+        b->down_dtype = 0;
+        cuda::HybridJob& hj = b->job[0];
+        hj = {};
+        hj.payload = reinterpret_cast<uintptr_t>(p);
+        hj.scales = reinterpret_cast<uintptr_t>(s);
+        hj.gain = 1.f;
+        hj.rows = 1;
+        hj.x_rows[0] = 0;
+        hj.out_rows[0] = 0;
+
+        // Pre-sized pool must dispatch both Visit slots and Q4_K worker scratch with zero allocations.
+        cuda::HybridPool::fail_scratch_for_test.store(true, std::memory_order_relaxed);
+        bool one_row_ok = true;
+        for (int step = 0; step < 3; ++step) {
+          gen = cuda::hybrid_next_gen(gen);
+          p3.wake();
+          one_row_ok = one_row_ok && run_visit(b, gen) == gen;
+        }
+        // Stale x_rows >= active_rows must be refused cleanly.
+        hj.x_rows[0] = 1;
+        gen = cuda::hybrid_next_gen(gen);
+        const uint32_t stale_gen = gen;
+        p3.wake();
+        const uint32_t stale_ticket = run_visit(b, stale_gen);
+        // active_rows = 0 must be refused cleanly.
+        hj.x_rows[0] = 0;
+        b->active_rows = 0;
+        gen = cuda::hybrid_next_gen(gen);
+        p3.wake();
+        const uint32_t zero_rows_ticket = run_visit(b, gen);
+        cuda::HybridPool::fail_scratch_for_test.store(false, std::memory_order_relaxed);
+        p3.remove(b);
+        test::check(reserved && bytes_ok && one_row_ok && stale_ticket == (stale_gen | cuda::kHybridRefused) &&
+                        zero_rows_ticket == (gen | cuda::kHybridRefused),
+                    "HybridPool active_rows: prepares only active rows, rejects stale x_rows and 0 active_rows, "
+                    "and pre-sizes input + worker scratch");
       }
     }
   }

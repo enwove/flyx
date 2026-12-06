@@ -587,7 +587,7 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
     }
     std::set<std::pair<int, int>> pairs;
     if (o.expert_adapt) plan.workspace_bytes = size_add(plan.workspace_bytes, vmm_granularity());
-    int max_hybrid_down_I = 0;
+    HybridScratchShape hybrid_scratch;
     const int rounds = nvfp4_rounds_of(o.kernels);
     const size_t granule = vmm_granularity();
     auto mapped_hybrid_dtype = [&](int w, size_t hot) -> int {
@@ -610,24 +610,49 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
           plan.pageable_bytes =
               size_add(plan.pageable_bytes, n * (3 * sizeof(uint32_t) + 2 * sizeof(int) + 3 * sizeof(uint64_t)));
         }
-        // Whole-expert hybrid scratch for cold_hybrid_down_type whenever gate|up takes 8-bit inputs.
+        // Hybrid input, per-worker row, and whole-expert scratch matching start_hybrid / HybridPool::reserve_scratch.
+        const bool base_act = f.act == FLYX_MOE_SITU || f.act == FLYX_MOE_SWIGLU;
+        const bool biased = f.gate_b >= 0 || f.up_b >= 0 || f.down_b >= 0;
         const int dtype = mapped_hybrid_dtype(first(f), hot);
+        const int up_dtype = f.gate_up < 0 ? mapped_hybrid_dtype(f.up, hot) : dtype;
         const int align = cold_fast_block_align(dtype);
-        if (o.expert_hybrid >= 1 && !cold_fast_f32_input(dtype) && align > 0 && f.hidden % align == 0 &&
-            f.hidden <= kColdFastMaxK) {
-          const int up_dtype = f.gate_up < 0 ? mapped_hybrid_dtype(f.up, hot) : dtype;
-          if (cold_fast_dot_type(dtype) && (f.gate_up >= 0 || up_dtype == dtype)) {
+        const int up_align = cold_fast_block_align(up_dtype);
+        if (o.expert_hybrid >= 1 && base_act && !biased && cold_fast_dot_type(dtype) && align > 0 &&
+            f.hidden > 0 && f.hidden % align == 0 && f.hidden <= kColdFastMaxK &&
+            (f.gate_up >= 0 || (cold_fast_dot_type(up_dtype) && up_align > 0 && f.hidden % up_align == 0 &&
+                                cold_fast_f32_input(up_dtype) == cold_fast_f32_input(dtype)))) {
+          auto track_gu = [&](int dt) {
+            if (cold_fast_f32_input(dt)) {
+              hybrid_scratch.need_f32 = true;
+            } else {
+              hybrid_scratch.need_q8 = true;
+              if (dt == FLYX_DT_GGML_Q4_K) hybrid_scratch.need_f32 = true;
+            }
+            if (dt != FLYX_DT_GGML_Q8_0 && dt != FLYX_DT_GGML_NVFP4)
+              hybrid_scratch.worker_K = std::max(hybrid_scratch.worker_K, f.hidden);
+          };
+          hybrid_scratch.max_K = std::max(hybrid_scratch.max_K, f.hidden);
+          track_gu(dtype);
+          if (f.gate_up < 0) track_gu(up_dtype);
+          if (!cold_fast_f32_input(dtype) && (f.gate_up >= 0 || up_dtype == dtype)) {
             const int down_dtype = mapped_hybrid_dtype(f.down, hot);
             const int down_align = cold_fast_block_align(down_dtype);
             if (cold_hybrid_down_type(down_dtype) && f.inter > 0 && down_align > 0 && f.inter % down_align == 0 &&
-                f.inter <= kColdFastMaxK)
-              max_hybrid_down_I = std::max(max_hybrid_down_I, f.inter);
+                f.inter <= kColdFastMaxK) {
+              hybrid_scratch.max_down_I = std::max(hybrid_scratch.max_down_I, f.inter);
+              if (down_dtype != FLYX_DT_GGML_Q8_0 && down_dtype != FLYX_DT_GGML_NVFP4)
+                hybrid_scratch.worker_K = std::max(hybrid_scratch.worker_K, f.inter);
+            }
           }
         }
       }
     }
-    if (max_hybrid_down_I > 0)
-      plan.pageable_bytes = size_add(plan.pageable_bytes, hybrid_whole_scratch_bytes(max_hybrid_down_I));
+    if (hybrid_scratch.max_K > 0) {
+      const int hybrid_threads =
+          o.expert_hybrid_threads > 0 ? std::min(o.expert_hybrid_threads, 64) : hybrid_pool_threads(o);
+      plan.pageable_bytes =
+          size_add(plan.pageable_bytes, hybrid_scratch_bytes(hybrid_scratch, hybrid_threads));
+    }
   }
   std::set<int> placed;
   for (int i = 0; i < d.n_blocks; ++i) {

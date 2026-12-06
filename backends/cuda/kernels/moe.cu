@@ -1605,8 +1605,8 @@ __global__ void __launch_bounds__(32 * kVecWarps)
 }
 
 // The hybrid cold experts' NVFP4 pairs (hybrid.cu, weight-offload.md): a block a pair and kVecWarps warps of columns,
-// as k_moe_nvfp4_vec takes them.  The pool takes no vector-round visits (its fast dots read staged 8-bit rows only),
-// so the GPU computes every pair, in time and late: the round's bits.
+// as k_moe_nvfp4_vec takes them.  In time, copies the CPU workers' float32 vector-SIMD sums; late or refused,
+// computes the round's bits on the GPU.
 template <bool FUSE_ACT>
 __global__ void __launch_bounds__(32 * kVecWarps) k_hybrid_finish_nvfp4(HybridFinish a) {
   const HybridVisit& v = *a.visit;

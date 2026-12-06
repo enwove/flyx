@@ -6565,6 +6565,7 @@ void separate_gate_up_cold_visit() {
           require(out_v_sep == ref_visit, ("separate cold_visit ISA-invariant: " + tag).c_str());
         }
       }
+    }
   }
 
   for (int up_dtype : {FLYX_DT_GGML_Q4_0, FLYX_DT_GGML_IQ3_XXS}) {
@@ -6735,8 +6736,12 @@ void cold_planes_drop_copy() {
         require(!mat->data.empty(), "ColdMatrix always keeps its data copy (no plane reading)");
         require(mat->uses_quant() && mat->quant_dot && !mat->scales.empty(),
                 "ColdMatrix resolves the fast ggml kernels on its data copy");
-        require(bool(mat->archive_pinned) == want_pinned && mat->archive.empty() == want_pinned,
-                "ColdMatrix respects pinned vs bounce archive");
+        if (options.keep_expert_archive)
+          require(bool(mat->archive_pinned) == want_pinned && mat->archive.empty() == want_pinned,
+                  "ColdMatrix respects pinned vs bounce archive");
+        else
+          require(!mat->archive_pinned && mat->archive.empty(),
+                  "ColdMatrix drops archive when expert_prefill_min=0");
         const std::vector<uint8_t> packed(mat->data.begin(), mat->data.end());
         mat->exchange(0, 1, e, nullptr);
         mat->exchange(0, 1, e, nullptr);
@@ -7357,8 +7362,8 @@ void probe_worker_exception_handling() {
     const PathRates r = expert_path_rates(o, &src);
     const double retry_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     require(src && std::string(src) == "measured", "retry after failed worker probes re-measures");
-    require(r.cpu_ggml > 0.0 && r.cpu_gpu > 0.0 && r.cpu_ggml_r1 > 0.0 && r.cpu_gpu_r1 > 0.0,
-            "retry produces positive CPU and visit rates");
+    require(r.cpu_ggml > 0.0 && r.cpu_ggml_r1 > 0.0 && r.cpu_ggml_r4 > 0.0 && r.exact_vec > 0.0 && r.exact_q8 > 0.0,
+            "retry produces positive CPU, visit, and exact rates");
     if (prop.canMapHostMemory) {
       require(r.hybrid_link_vec > 0.0 && r.hybrid_exact_vec > 0.0, "retry produces positive hybrid rates");
       require(stage2_s < retry_s + 3.5, "stage 2 driver exception cancels GPU handoff without waiting for 5s deadline");
@@ -7937,13 +7942,14 @@ void probe_capability_failure_and_incomplete_disk_record() {
 
   const char* src2 = "";
   const PathRates r2 = expert_path_rates(o_cap, &src2);
-  require(std::string(src2) == "measured" && r2.link > 0 && r2.cpu_gpu_r1 > 0 && std::filesystem::exists(file_cap),
-          "R2-M4: retry after capability error remeasures (not kept) and persists complete record");
+  require(std::string(src2) == "measured" && r2.link > 0 && r2.cpu_ggml_r1 > 0 && r2.exact_vec > 0 &&
+              r2.exact_q8 > 0 && std::filesystem::exists(file_cap),
+          "R2-M4: retry after capability error remeasures (not kept) and persists complete v5 record");
   const char* src3 = "";
   (void)expert_path_rates(o_cap, &src3);
   require(std::string(src3) == "kept", "R2-M4: complete measurement is kept in process cache");
 
-  // (2) Syntactically valid checksummed v4 disk record with zero required endpoints must be rejected and overwritten.
+  // (2) Syntactically valid checksummed v5 disk record with zero required endpoints must be rejected and overwritten.
   BackendOptions o_inc{};
   o_inc.expert_path_cache = dir.string();
   o_inc.cpu_brand = "r2_m4_incomplete_disk_unique";
@@ -7956,18 +7962,18 @@ void probe_capability_failure_and_incomplete_disk_record() {
   partial.cpu_threads = 4;
   partial.hybrid_threads = 2;
   partial.cpu_ggml = 22.0;
-  partial.cpu_gpu = 20.0;
-  partial.exact_vec = 12.0;
+  partial.cpu_gpu = 0.0;
+  partial.exact_vec = 0.0;  // missing required vec endpoint
   partial.exact_q8 = 12.0;
-  partial.cpu_ggml_r1 = 15.0;
-  partial.cpu_ggml_r4 = 18.0;
-  partial.cpu_gpu_r1 = 0.0;   // missing required visit endpoint
-  partial.cpu_gpu_r4 = 0.0;   // missing required visit endpoint
+  partial.cpu_ggml_r1 = 0.0;  // missing required visit endpoint
+  partial.cpu_ggml_r4 = 0.0;  // missing required visit endpoint
+  partial.cpu_gpu_r1 = 0.0;
+  partial.cpu_gpu_r4 = 0.0;
   partial.link_mapped = 0.0;  // missing mapped endpoint
   const std::string encoded = encode_path_rates(k_inc, partial);
   PathRates check_dec{};
-  require(!encoded.empty() && decode_path_rates(encoded, k_inc, &check_dec) && check_dec.cpu_gpu_r1 == 0.0,
-          "R2-M4: fixture writes a syntactically valid checksummed incomplete v4 record");
+  require(!encoded.empty() && decode_path_rates(encoded, k_inc, &check_dec) && check_dec.cpu_ggml_r1 == 0.0,
+          "R2-M4: fixture writes a syntactically valid checksummed incomplete v5 record");
   {
     std::ofstream out(file_inc, std::ios::binary | std::ios::trunc);
     out.write(encoded.data(), std::streamsize(encoded.size()));
@@ -7975,13 +7981,94 @@ void probe_capability_failure_and_incomplete_disk_record() {
   }
   const char* src_inc = "";
   const PathRates r_inc = expert_path_rates(o_inc, &src_inc);
-  require(std::string(src_inc) == "measured" && r_inc.cpu_gpu_r1 > 0 && r_inc.cpu_gpu_r4 > 0,
+  require(std::string(src_inc) == "measured" && r_inc.cpu_ggml_r1 > 0 && r_inc.cpu_ggml_r4 > 0 &&
+              r_inc.exact_vec > 0 && r_inc.exact_q8 > 0,
           "R2-M4: incomplete disk record is rejected and remeasured");
   const auto rewritten = interfaces::read_small_file(file_inc, 64u << 10);
   PathRates after{};
-  require(rewritten.has_value() && decode_path_rates(*rewritten, k_inc, &after) && after.cpu_gpu_r1 > 0 &&
-              after.cpu_gpu_r4 > 0,
-          "R2-M4: remeasured complete record overwrites the incomplete disk file");
+  require(rewritten.has_value() && decode_path_rates(*rewritten, k_inc, &after) && after.cpu_ggml_r1 > 0 &&
+              after.cpu_ggml_r4 > 0 && after.exact_vec > 0,
+          "R2-M4: remeasured complete v5 record overwrites the incomplete disk file");
+
+  // (3) Blocking #4: old v4 disk record is rejected by v5 decoder, and cold vs warmed v5 cache agrees on vec eligibility.
+  {
+    const auto v4_file = dir / ("v4-" + file_inc.filename().string().substr(3));
+    std::string v4_body = "flyx expert path rates 4\n";
+    const auto nl = encoded.find('\n');
+    v4_body += encoded.substr(nl + 1, encoded.rfind("sum ") - (nl + 1));
+    char sum[32];
+    std::snprintf(sum, sizeof(sum), "sum %016llx\n",
+                  static_cast<unsigned long long>(fingerprint_bytes(kFingerprintSeed, v4_body.data(), v4_body.size())));
+    std::ofstream v4_out(v4_file, std::ios::binary | std::ios::trunc);
+    v4_out << v4_body << sum;
+    v4_out.close();
+    PathRates old_dec{};
+    require(!decode_path_rates(v4_body + sum, k_inc, &old_dec), "Blocking #4: v5 decoder rejects valid v4 rates file");
+  }
+  {
+    // Cold vs warmed v5 cache produces identical vec rates and resolve_expert_path choice.
+    BackendOptions o_vec{};
+    o_vec.expert_path_cache = dir.string();
+    o_vec.cpu_brand = "pr3_vec_consistency_unique";
+    o_vec.kernels.moe_nvfp4_rounds = kNvfp4RoundsVec;
+    o_vec.nvfp4_rounds_given = true;
+    const char* s_cold = "";
+    const PathRates cold_vec = expert_path_rates(o_vec, &s_cold);
+    const char* s_warm = "";
+    const PathRates warm_vec = expert_path_rates(o_vec, &s_warm);
+    require(std::string(s_cold) == "measured" && std::string(s_warm) == "kept" &&
+                cold_vec.exact_vec > 0 && cold_vec.exact == cold_vec.exact_vec &&
+                warm_vec.exact == cold_vec.exact_vec && warm_vec.hybrid_exact == cold_vec.hybrid_exact_vec &&
+                warm_vec.hybrid_link == cold_vec.hybrid_link_vec,
+            "Blocking #4: cold and warmed v5 rates cache agree on vec rates and active selection");
+  }
+}
+
+void hybrid_plan_scratch_bill_matches_pool() {
+  // Blocking #3: offload_plan.cpp pageable_bytes delta for expert_hybrid=1 matches hybrid_scratch_bytes exactly.
+  constexpr int E = 8, K = 288, I = 128, top_k = 2;
+  std::vector<uint8_t> dummy(16, 0);
+  flyx_tensor_view views[2] = {};
+  views[0] = {"gu", FLYX_DT_GGML_Q8_0, 3, {E, 2 * I, K}, dummy.data(), size_t(E) * 2 * I * (K / 32) * 34};
+  views[1] = {"dn", FLYX_DT_GGML_Q8_0, 3, {E, K, I}, dummy.data(), size_t(E) * K * (I / 32) * 34};
+  flyx_weight weights[2] = {};
+  weights[0].t = &views[0];
+  weights[0].activations = FLYX_ACT_Q8;
+  weights[1].t = &views[1];
+  weights[1].activations = FLYX_ACT_Q8;
+  flyx_block blk{};
+  blk.kind = FLYX_BLOCK_MOE;
+  blk.moe.n_experts = E;
+  blk.moe.top_k = top_k;
+  blk.moe.hidden = K;
+  blk.moe.inter = I;
+  blk.moe.gate_up = 0;
+  blk.moe.down = 1;
+  blk.moe.gate = blk.moe.up = blk.moe.gate_b = blk.moe.up_b = blk.moe.down_b = blk.moe.router_logit_b = -1;
+  blk.moe.act = FLYX_MOE_SITU;
+  flyx_model_desc d{};
+  d.n_weights = 2;
+  d.weights = weights;
+  d.n_blocks = 1;
+  d.blocks = &blk;
+  BackendOptions base{};
+  base.gpu_experts = 0;
+  base.expert_direct = true;
+  base.expert_hybrid = 0;
+  base.expert_hybrid_threads = 2;
+  BackendOptions hyb = base;
+  hyb.expert_hybrid = 2;
+  const OffloadPlan p0 = plan_offload(d, base, 0, 1ull << 30);
+  const OffloadPlan p1 = plan_offload(d, hyb, 0, 1ull << 30);
+  HybridScratchShape s;
+  s.max_K = K;
+  s.need_q8 = true;
+  s.max_down_I = I;
+  const size_t expected = hybrid_scratch_bytes(s, 2);
+  HybridPool pool(2, CpuIsa::scalar);
+  const bool ok_res = pool.reserve_scratch(s);
+  require(ok_res && p1.pageable_bytes - p0.pageable_bytes == expected && pool.scratch_bytes() == expected,
+          "Blocking #3: offload_plan pageable_bytes hybrid scratch matches HybridPool::scratch_bytes");
 }
 }  // namespace
 
@@ -8186,6 +8273,7 @@ int main(int argc, char** argv) {
     estimate_cold_path_and_fallback_routes();
     ticket_handoff_probe_eligibility();
     probe_capability_failure_and_incomplete_disk_record();
+    hybrid_plan_scratch_bill_matches_pool();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());
     return 1;

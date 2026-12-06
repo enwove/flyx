@@ -184,6 +184,29 @@ inline size_t hybrid_whole_scratch_bytes(int max_I) {
   return 2 * per_slot;
 }
 
+// Shape of all pageable host scratch held by HybridPool (both Visit slots' input/whole buffers + per-worker row
+// scratch) so load-time pre-sizing and offload_plan.cpp share the exact same sizing formula.
+struct HybridScratchShape {
+  int max_K = 0;          // widest hybrid gate|up hidden width (0: none)
+  bool need_f32 = false;  // any eligible gate|up takes float32 inputs (FLYX_DT_NVFP4 or Q4_K)
+  bool need_q8 = false;   // any eligible gate|up takes 8-bit mailbox inputs
+  int max_down_I = 0;     // widest whole-expert down intermediate width (0: none)
+  int worker_K = 0;       // widest cols passed to cold_split_fast_project (0: Q8_0 / GGML_NVFP4 only)
+};
+
+inline size_t hybrid_scratch_bytes(const HybridScratchShape& s, int threads) {
+  size_t total = hybrid_whole_scratch_bytes(s.max_down_I);
+  if (s.max_K > 0) {
+    const size_t rows = size_t(kHybridMaxRows);
+    const size_t K = size_t(s.max_K);
+    const size_t per_slot =
+        (s.need_f32 ? rows * K * sizeof(float) : 0) + (s.need_q8 ? rows * size_t(K / 32) * sizeof(ColdQ8) : 0);
+    total += 2 * per_slot;
+  }
+  if (s.worker_K > 0 && threads > 0) total += size_t(threads) * cold_fast_scratch_bytes(s.worker_K);
+  return total;
+}
+
 class HybridPool {
  public:
   // threads: workers (0: pool_threads of this process's cpu_budget, at most kDefaultMaxThreads; the engine passes its
@@ -199,9 +222,11 @@ class HybridPool {
   HybridPool(const HybridPool&) = delete;
   HybridPool& operator=(const HybridPool&) = delete;
 
-  // Pre-size both visit slots' whole-expert scratch for intermediate width up to `max_I` before dispatch, so worker
-  // threads do not allocate on the hot path and allocation failure is handled cleanly at load time.
+  // Pre-size both visit slots' input + whole-expert scratch and all per-worker row scratch up front before dispatch,
+  // so workers do not allocate on the hot path and allocation failure is handled cleanly at load time.
+  bool reserve_scratch(const HybridScratchShape& s) noexcept;
   bool reserve_whole(int max_I) noexcept;
+  size_t scratch_bytes() const;
 
   // A plane of expert pages the CPU may read once marked readable: `pages` pages of `granule` bytes from `base`.
   // Pages change between readable and not only while quiesced.
@@ -314,15 +339,16 @@ class HybridPool {
     std::vector<float> in_float;
     std::vector<ColdQ8> in_q8;
   };
-  bool take_chunk();
+  bool take_chunk(int worker_index);
   bool lead();
   bool start(Box& box, uint32_t bell);  // under lead_mu_
-  void run_chunk(Visit& v, int chunk);
-  void run_down_chunk(Visit& v, int chunk);
+  void run_chunk(Visit& v, int chunk, int worker_index);
+  void run_down_chunk(Visit& v, int chunk, int worker_index);
   bool current_done() const;            // under lead_mu_
   void wait_current();                  // under lead_mu_
 
   CpuIsa isa_;
+  std::vector<std::vector<uint8_t>> worker_scratch_;
   std::vector<std::thread> workers_;
   std::mutex planes_mu_;
   std::vector<Plane> planes_;

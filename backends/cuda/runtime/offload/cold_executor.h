@@ -83,6 +83,8 @@ class ColdExpertExecutor {
   // path).
   void set_default_policy(ColdLayerPolicy policy) { default_ = policy; }
   ColdLayerPolicy default_policy() const { return default_; }
+  // Record an automatic load-time policy without overwriting HybridPool's startup seed (e.g. 128 on auto).
+  void init_layer_policy(const void* layer_key, ColdLayerPolicy policy);
   void set_layer_policy(const void* layer_key, ColdLayerPolicy policy);
   bool has_layer_policy(const void* layer_key) const {
     return layer_key && layers_.find(layer_key) != layers_.end();
@@ -90,7 +92,7 @@ class ColdExpertExecutor {
   ColdLayerPolicy layer_policy(const void* layer_key) const {
     if (layer_key) {
       const auto it = layers_.find(layer_key);
-      if (it != layers_.end()) return it->second;
+      if (it != layers_.end()) return it->second.policy;
     }
     return default_;
   }
@@ -133,11 +135,15 @@ class ColdExpertExecutor {
   }
 
  private:
+  struct LayerEntry {
+    ColdLayerPolicy policy;
+    bool sync_pool = true;
+  };
   void sync_layer(const void* layer_key) const;
 
   ColdLayerPolicy default_ = {};
   HybridPool* pool_ = nullptr;
-  std::map<const void*, ColdLayerPolicy> layers_;
+  std::map<const void*, LayerEntry> layers_;
   std::map<const void*, int> hybrid_indices_;
 };
 

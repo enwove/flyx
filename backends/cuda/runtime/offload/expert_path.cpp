@@ -24,7 +24,8 @@ namespace {
 // 1: the rates' method (64 MiB of pinned copies; 256 MiB of NVFP4 rows on the CPU path's and the hybrid's threads).
 // 2: the CPU path's NVFP4 dot in ggml's arithmetic.  3: every choice's CPU-side rates (ggml and GPU order; vec and q8).
 // 4: visit-level CPU rates at 1 and 4 round rows (with GPU<->Host ticket handoff) and concurrent GPU+CPU hybrid rates.
-constexpr unsigned kVersion = 4;
+// 5: fast cold_dot/cold_q8 split-plane kernels (removed GPU-order CPU rates stay 0) with both q8 and vec hybrid rates.
+constexpr unsigned kVersion = 5;
 constexpr const char* kMagic = "flyx expert path rates";
 // Upper bound for plausible GB/s rates (1 PB/s): orders of magnitude above hardware, well below binary64 overflow.
 constexpr double kMaxPlausibleRateGBs = 1e6;
@@ -166,8 +167,8 @@ bool expert_choice_placement_invariant(const ExpertChoice& c) { return c.path ==
 std::string expert_choice_caveat(const ExpertChoice& c) {
   std::string s;
   auto add = [&](const char* text) { s += (s.empty() ? "" : "; ") + std::string(text); };
-  if (c.path == ExpertPath::hybrid && c.rounds != 2)
-    add("the hybrid hands no NVFP4 gate|up to the CPU outside the q8 rounds (its workers take q8 visits only)");
+  if (c.path == ExpertPath::hybrid && c.rounds == 0)
+    add("the hybrid hands no NVFP4 gate|up to the CPU under the mma rounds (its workers take q8 and vec visits only)");
   if (c.cpu_gpu_order) add("expert_cpu_order=gpu is a deprecated no-op (the GPU-order kernels were removed)");
   if (c.exact_situ && c.rounds != 2) add("moe_situ=exact acts on 8-bit rounds only (GGML blocks, NVFP4 under q8)");
   if (c.path == ExpertPath::cpu)

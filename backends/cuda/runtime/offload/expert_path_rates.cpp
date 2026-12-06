@@ -573,8 +573,7 @@ void measure_hybrid_concurrent(const uint8_t* plane, int threads, CpuIsa isa, do
         for (int i = 0; i < 3 && r.fatal == cudaSuccess; ++i) *link_mapped = std::max(*link_mapped, gpu_scan(2));
       }
 
-      // Concurrent GPU mapped read + hybrid CPU gate|up over shared host DDR (q8 rounds only: the vector rounds'
-      // float32 visits stay on the GPU, so their concurrent rate is not measured).
+      // Concurrent GPU mapped read + hybrid CPU gate|up over shared host DDR for both vec and q8 rounds.
       const size_t p_row = kHidden / 2, s_row = kHidden / 16, row = p_row + s_row, rows = kPlaneBytes / row;
       const std::vector<float> x(kHidden, 1.f);
       struct alignas(64) Progress {
@@ -764,7 +763,7 @@ std::string path_machine_v3(const BackendOptions& o) {
   return s + part;
 }
 
-// What the v4 rates cache depends on: hardware/driver prefix, thread counts, ISA limits, and execution-mode flags
+// What the v5 rates cache depends on: hardware/driver prefix, thread counts, ISA limits, and execution-mode flags
 // that change visit throughput.
 std::string path_rates_machine(const BackendOptions& o) {
   std::string s = path_machine_prefix(o);
@@ -805,10 +804,12 @@ bool rates_complete_for(const PathRates& r, std::optional<bool> can_map, bool us
   if (!can_map.has_value()) return false;
   const bool visit_expected = !use_ticket_handoff || *can_map;
   const bool hybrid_expected = *can_map;
-  // The removed GPU-order CPU rates (cpu_gpu*, exact_vec) and the vector hybrid rates stay 0 and are not required;
-  // the v4 file format is unchanged, so older caches still decode.
-  return r.link > 0 && r.cpu_ggml > 0 && r.exact_q8 > 0 && (!visit_expected || (r.cpu_ggml_r1 > 0 && r.cpu_ggml_r4 > 0)) &&
-         (!hybrid_expected || (r.link_mapped > 0 && r.hybrid_link_q8 > 0 && r.hybrid_exact_q8 > 0));
+  // The removed GPU-order CPU rates (cpu_gpu*) stay 0 and are not required; both q8 and vec hybrid rates are measured
+  // and required so auto prices either round mode consistently.
+  return r.link > 0 && r.cpu_ggml > 0 && r.exact_vec > 0 && r.exact_q8 > 0 &&
+         (!visit_expected || (r.cpu_ggml_r1 > 0 && r.cpu_ggml_r4 > 0)) &&
+         (!hybrid_expected || (r.link_mapped > 0 && r.hybrid_link_vec > 0 && r.hybrid_exact_vec > 0 &&
+                               r.hybrid_link_q8 > 0 && r.hybrid_exact_q8 > 0));
 }
 
 PathRates measure_rates(const BackendOptions& o, bool* complete, std::optional<bool> known_can_map = std::nullopt) {
@@ -832,8 +833,8 @@ PathRates measure_rates(const BackendOptions& o, bool* complete, std::optional<b
     std::memcpy(plane.data() + i, &v, 8);
   }
   // Every choice's CPU-side rate (a chooser compares them from one probe); cpu and exact: the options' own.
-  // The GPU-order CPU rates were removed with the GPU-bits kernels (Gate 4): new probes leave them at 0, and the
-  // removed vector-round hybrid rates too (their float32 visits stay on the GPU).
+  // The GPU-order CPU rates were removed with the GPU-bits kernels (Gate 4): new probes leave them at 0, while
+  // both q8 and vec hybrid rates are measured.
   const CpuIsa isa = cpu_isa_limit(o.expert_simd);
   auto safe_probe = [](auto&& fn) {
     try {
@@ -849,7 +850,7 @@ PathRates measure_rates(const BackendOptions& o, bool* complete, std::optional<b
     r.cpu_gpu = r.cpu_gpu_r1 = r.cpu_gpu_r4 = 0;
   });
   safe_probe([&] {
-    r.exact_vec = 0;
+    r.exact_vec = measure_exact(plane.data(), r.hybrid_threads, hybrid_isa(o), FLYX_DT_NVFP4);
     r.exact_q8 = measure_exact(plane.data(), r.hybrid_threads, hybrid_isa(o), FLYX_DT_GGML_NVFP4);
   });
   safe_probe([&] {
