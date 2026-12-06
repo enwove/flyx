@@ -7,7 +7,7 @@
 #include "core/plan/memory_table.h"
 #include "tests/common/check.h"
 #include "tests/common/l3_quote_test_helpers.h"
-#include "tests/common/loan_fixture.h"
+#include "tests/common/borrow_test_helpers.h"
 
 using namespace flyx;
 using flyx::test::check;
@@ -251,11 +251,11 @@ plan::ApplyBackend ok_backend(const plan::ChosenCandidate& before, const plan::C
 
 int main() {
   flyx::test::print_passes = true;
-  (void)sizeof(flyx::test::elastic_fake::g_free_vram);
+  (void)sizeof(flyx::test::fake_backend::g_free_vram);
   {
-    flyx::test::elastic_fake::ScopedFakeClock clock;
+    flyx::test::fake_backend::ScopedFakeClock clock;
     (void)clock;
-    check(true, "loan_fixture links: shared fake-backend fault hooks available");
+    check(true, "borrow_test_helpers links: shared fake-backend fault hooks available");
   }
 
   {  // Applied publishes backend-confirmed candidate, epoch, and budgets together.
@@ -955,7 +955,7 @@ int main() {
   }
 
   {  // Track D: L2-issued borrow quotes execute through L4 (the PR 2 refusal
-    // is deleted). A borrow lend with a verified old placement and headroom
+    // is deleted). A borrow with a verified old placement and headroom
     // applies and publishes the borrowed split; the settle restores it.
     const auto cur = candidate("L8/E4/D2048/H0/S1024/R1024", 12ull << 30);
     const auto want = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);

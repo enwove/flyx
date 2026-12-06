@@ -267,11 +267,11 @@ bool apply_recommended(const nlohmann::json& h, EngineOptions* o, std::vector<st
 
 Engine::~Engine() {
   if (api_) {
-    if (loan_.wide_plan) {
-      api_->plan_free(loan_.wide_plan);
-      loan_.wide_plan = nullptr;
+    if (borrow_.wide_plan) {
+      api_->plan_free(borrow_.wide_plan);
+      borrow_.wide_plan = nullptr;
     }
-    loan_.workspace_lease.release();
+    borrow_.workspace_lease.release();
     plans_.free(api_);
     if (bm_) {
       invalidate_new_planner_wall_quotes(); api_->close(bm_);
@@ -1544,7 +1544,7 @@ bool Engine::load_with_expert_fit(const std::string& path, const EngineOptions& 
     return true;
   };
   if (load_impl(path, opt, err, session_limit, /*warn_deprecated=*/true, plain_load, expert_fit)) return opened();
-  if (loan_isolated()) return false;
+  if (borrow_isolated()) return false;
   if (plain_load.cached) {
     // A load that took plain decoding's answer from an earlier load's record and failed: the record goes, and the
     // load runs again as without it, the target alone first.
@@ -1555,7 +1555,7 @@ bool Engine::load_with_expert_fit(const std::string& path, const EngineOptions& 
     plain_load.no_cache = true;
     if (load_impl(path, opt, err, session_limit, /*warn_deprecated=*/false, plain_load, expert_fit)) return opened();
   }
-  if (loan_isolated() || !joint_lowered_) return false;
+  if (borrow_isolated() || !joint_lowered_) return false;
   // The joint fit's split did not load (a host or device short of what the session needs beside the experts it moved
   // off the GPU): the load as without the joint fit, once.
   const std::string first = err ? *err : std::string();
@@ -1768,9 +1768,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     host_pageable_budget_ = 0;
   };
   if (api_) close_attempt();
-  loan_.tainted = false;
-  loan_.isolated_reason.clear();
-  loan_.isolated.store(false, std::memory_order_release);
+  borrow_.tainted = false;
+  borrow_.isolated_reason.clear();
+  borrow_.isolated.store(false, std::memory_order_release);
   opt_ = opt;
   joint_lowered_ = false;
   link_bytes_per_ms_ = 0;
@@ -4784,7 +4784,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     uint64_t probe_prefill_delta = 0;
     // Measure each candidate pass width's compute time C(rows) once per model/device/options when not yet cached,
     // subtracting the link model's transfer time at the measured pinned rate. A partial expert split must be able to
-    // lend residency on the actual open: a placement-invariant CPU path can still refuse to move any expert.
+    // borrow residency on the actual open: a placement-invariant CPU path can still refuse to move any expert.
     if (ok && api_->link_rate && !pass_compute_measured && probe == Probe::none && opt_.elastic_load &&
         compute_least > 0 && compute_wide > compute_least && !has_all_widths(pass_compute, compute_least, compute_wide)) {
       pass_compute_measured = true;
@@ -4811,7 +4811,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         int temp_experts = active_experts;
         bool moved_experts = false;
         bool residency_failed = false;
-        auto lend_expert = [&] {
+        auto borrow_expert = [&] {
           if (!fit_experts || temp_experts <= 0 || !api_->set_expert_residency) return false;
           flyx_residency_cost cost{};
           const int rc = api_->set_expert_residency(bm_, temp_experts - 1, &cost);
@@ -4843,7 +4843,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           } else {
             grew_workspace = true;
             int rc = plan::lower_prefill(api_, bm_, *model_, r, &temp_plan);
-            while (rc != 0 && lend_expert())
+            while (rc != 0 && borrow_expert())
               rc = plan::lower_prefill(api_, bm_, *model_, r, &temp_plan);
             if (rc != 0 || !temp_plan) {
               probe_failed = true;
@@ -4867,7 +4867,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               api_->seq_free(seq);
               seq = nullptr;
             }
-            if (!lend_expert()) break;
+            if (!borrow_expert()) break;
           }
           if (!seq) {
             if (temp_plan) api_->plan_free(temp_plan);
@@ -4979,7 +4979,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             // Where wall = max(compute, link), wall minus estimated link can
             // report 0 with compute still running (defect 13.1). Record
             // best_ms as a real scoped wall quote with its timed identity
-            // captured before seq_free (temp_experts while lent, timed device
+            // captured before seq_free (temp_experts while borrowed, timed device
             // positions, hosted copies, and switch); unquoted passes are
             // refused instead of fabricated. Default path below is unchanged.
             // (timed_seq, timed_path, timed_cold_known captured before free.)
@@ -6127,7 +6127,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   loaded_open_.options = nullptr;
   setup_request_plans(loaded_tiers, resident_experts, fit_experts, plan_switch, make_open_options(*model_),
                       opened_options, session_limit);
-  if (std::string why; loan_isolated(&why)) {
+  if (std::string why; borrow_isolated(&why)) {
     if (err) {
       *err = "startup residency isolation: " + why;
       if (std::string lost; device_failed(&lost)) *err = "the GPU failed during the load: " + lost + " (" + *err + ")";
@@ -6660,7 +6660,7 @@ bool Engine::reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* h
   // (the old ws_lease hold, now a quote-bound refusal). Spending it would
   // strand the return with no provable peak.
   if (borrow_return_due()) {
-    const uint64_t fence = loan_.return_fence_bytes.load(std::memory_order_acquire);
+    const uint64_t fence = borrow_.return_fence_bytes.load(std::memory_order_acquire);
     const uint64_t avail = ledger_.available();
     if (fence > 0 && plan.size.device > avail - std::min(fence, avail)) {
       if (err) *err = "not enough GPU memory for another session: return space fenced for a due borrow return";

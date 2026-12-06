@@ -90,7 +90,7 @@ struct PlanRecord {
   // shadow beside the old chooser.
   PlannerComparison planner_comparison;
   // The prompt's other execution orders, priced (not candidates: nothing runs them yet): passes of other rows on each
-  // path, static (the load's workspace grown) or lent (scratch from the unwritten reservation for the prompt), and
+  // path, static (the load's workspace grown) or borrowed (scratch from the unwritten reservation for the prompt), and
   // layer-major MoE (attention in passes, each layer's MoE once over the whole prompt: its cold banks read once).
   struct PromptPlan {
     int path = 0, rows = 0;
@@ -108,7 +108,7 @@ struct PlanRecord {
 
 // Pass timing bound to the placement that actually ran (telemetry only).
 // candidate_id is the actual running placement (including borrow_target when
-// a prefill loan is active), pass_pos/rows/ms are the timed pass, generation
+// a prefill borrow is active), pass_pos/rows/ms are the timed pass, generation
 // is the snapshot generation at timing time. Never relabeled post-request.
 struct ShadowPassTiming {
   std::string candidate_id;
@@ -242,7 +242,7 @@ class PlanShadow {
   // path never calls it and shadow stays inactive.
   void set_shadow_snapshot(ShadowSnapshot snap);
   uint64_t shadow_version() const;
-  // Bumps the shadow generation (loan lend/return, residency change, live
+  // Bumps the shadow generation (borrow/return, residency change, live
   // apply, retry/reopen): stale wall timings never bind to a new placement.
   // Only invalidates the snapshot when placement must be re-resolved.
   void advance_shadow_version(bool invalidate_placement = false);
@@ -259,7 +259,7 @@ class PlanShadow {
     int choice_at_start = -1;
     std::string applied, live_why;  // apply_live's
     uint64_t shadow_version = 0;
-    bool prefill_loaned = false;
+    bool prefill_borrowed = false;
     std::vector<ShadowPassTiming> pass_timings;
   };
   Begin begin(const flyx_backend_api* api, flyx_bmodel* bm, int prompt_start, int prompt_rows, int outputs,
@@ -280,10 +280,10 @@ class PlanShadow {
   plan::Layout priced_layout(const flyx_seq_layout& layout, const flyx_seq_size& size, int64_t room_delta = 0) const;
   std::vector<plan::Layout> session_layouts(const flyx_backend_api* api, flyx_bmodel* bm,
                                             const plan::SessionPlan* session) const;
-  // The layouts for one request: a lent wider pass fits only where its request leaves the scratch unwritten.
+  // The layouts for one request: a borrowed wider pass fits only where its request leaves the scratch unwritten.
   std::vector<plan::Layout> request_layouts(const std::vector<plan::Layout>& layouts, int prompt_start, int prompt_rows,
                                            int outputs) const;
-  double lendable(const plan::Layout& l, int reach) const;
+  double borrowable(const plan::Layout& l, int reach) const;
   uint64_t workspace_ = 0;
   int chunk_ = 1024;
   double moe_row_bytes_ = 0;  // a prompt row's MoE buffers (layer-major's scratch)

@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-#include "core/plan/prefill_loan.h"
+#include "core/plan/prefill_borrow.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -20,7 +20,7 @@ double lower_median(std::vector<double> v) {
 // The passes of [from, to) in `chunk` rows at split `p`, each priced by `pass(rows, extra_ms)` (extra_ms: its K/V
 // reads in host memory at the link's rate).  nullopt where a pass is not priced.
 template <class Pass>
-std::optional<double> prefill_time_ms(const LoanRequest& req, int from, int to, int chunk, const PlanPoint& p,
+std::optional<double> prefill_time_ms(const BorrowRequest& req, int from, int to, int chunk, const PlanPoint& p,
                                       double link_rate, Pass pass) {
   const int c = std::max(1, chunk);
   double ms = 0;
@@ -95,13 +95,13 @@ std::optional<double> PassPrice::upper(int rows, int experts, double extra_ms) c
   return std::max(link, upper_at(*hi, experts, extra_ms));
 }
 
-std::optional<LendFit> lend_to_fit(int base, uint64_t need,
+std::optional<BorrowFit> borrow_to_fit(int base, uint64_t need,
                                    const std::function<std::optional<std::pair<uint64_t, uint64_t>>(int)>& weights_at) {
   if (base <= 0) return std::nullopt;
   const auto base_w = weights_at(base), zero_w = weights_at(0);
   if (!base_w || !zero_w || base_w->first <= zero_w->first || base_w->first - zero_w->first < need) return std::nullopt;
   // The largest count in [0, base - 1] that frees at least need.
-  LendFit fit{0, base_w->first - zero_w->first, zero_w->second > base_w->second ? zero_w->second - base_w->second : 0};
+  BorrowFit fit{0, base_w->first - zero_w->first, zero_w->second > base_w->second ? zero_w->second - base_w->second : 0};
   int lo = 0, hi = base - 1;
   while (lo <= hi) {
     const int mid = lo + (hi - lo) / 2;
@@ -146,19 +146,19 @@ CostLine fit_cost_line(const std::vector<std::pair<double, double>>& points) {
   return line;
 }
 
-double loan_lend_ms(uint64_t bytes, const LinkModel& link) {
+double borrow_ms(uint64_t bytes, const LinkModel& link) {
   return bytes ? pages_ms(bytes, link, PageWay::shrink) * std::max(1.0, link.switch_scale) : 0.0;
 }
 
-double loan_return_ms(uint64_t bytes, const LinkModel& link) {
+double return_ms(uint64_t bytes, const LinkModel& link) {
   return bytes ? pages_ms(bytes, link, PageWay::grow) * std::max(1.0, link.switch_scale) : 0.0;
 }
 
-double loan_request_ms(const LoanRequest& req, const LoanChoice& choice, const RequestSpan& span) {
-  return choice.loan_ms + request_cost(req.shape, req.base_point, span, req.link).decode_ms;
+double borrow_request_ms(const BorrowRequest& req, const BorrowChoice& choice, const RequestSpan& span) {
+  return choice.borrow_ms + request_cost(req.shape, req.base_point, span, req.link).decode_ms;
 }
 
-std::optional<RequestCost> measured_request_cost(const LoanRequest& req, const PlanPoint& point, const RequestSpan& span) {
+std::optional<RequestCost> measured_request_cost(const BorrowRequest& req, const PlanPoint& point, const RequestSpan& span) {
   if (!req.pass_times || req.pass_times->empty()) return std::nullopt;
   const double rate = link_rate_of(req.link);
   const PassPrice price(*req.pass_times, [&](int rows, int experts) {
@@ -173,7 +173,7 @@ std::optional<RequestCost> measured_request_cost(const LoanRequest& req, const P
   return RequestCost{*prompt, request_cost(req.shape, point, span, req.link).decode_ms};
 }
 
-std::vector<int> loan_widths(int rem, int base_chunk, int align, int max_rows) {
+std::vector<int> borrow_widths(int rem, int base_chunk, int align, int max_rows) {
   std::vector<int> widths;
   if (rem <= 0 || base_chunk <= 0 || max_rows <= base_chunk) return widths;
   const int64_t step = std::lcm<int64_t>(base_chunk, std::max(1, align));
@@ -183,8 +183,8 @@ std::vector<int> loan_widths(int rem, int base_chunk, int align, int max_rows) {
   return widths;
 }
 
-LoanChoice plan_prefill_loan(const LoanRequest& req) {
-  LoanChoice out;
+BorrowChoice plan_prefill_borrow(const BorrowRequest& req) {
+  BorrowChoice out;
   const int rem = req.to - req.from;
   if (rem <= 0 || req.base_chunk <= 0) {
     out.why = "nothing to prefill";
@@ -222,7 +222,7 @@ LoanChoice plan_prefill_loan(const LoanRequest& req) {
                                    return std::optional<double>(price.lower(rows, base_experts, extra));
                                  });
 
-  const std::vector<int> widths = loan_widths(rem, req.base_chunk, req.align, std::min(req.max_rows, price.widest()));
+  const std::vector<int> widths = borrow_widths(rem, req.base_chunk, req.align, std::min(req.max_rows, price.widest()));
   if (widths.empty()) {
     out.why = price.widest() <= req.base_chunk ? "no pass wider than the base was timed"
                                                 : "no wider aligned pass width fits within the pass cap";
@@ -242,7 +242,7 @@ LoanChoice plan_prefill_loan(const LoanRequest& req) {
     return out;
   }
 
-  std::vector<LoanCandidate> feasible;
+  std::vector<BorrowCandidate> feasible;
   feasible.reserve(widths.size());
   bool saw_vram_short = false;
   bool saw_host_short = false;
@@ -252,21 +252,21 @@ LoanChoice plan_prefill_loan(const LoanRequest& req) {
     if (ws_bytes == 0) continue;
     const uint64_t need_vram = ws_bytes > req.free_vram ? ws_bytes - req.free_vram : 0;
 
-    int loan_experts = base_experts;
-    uint64_t lend_bytes = 0;
+    int borrow_experts = base_experts;
+    uint64_t borrow_bytes = 0;
     uint64_t host_bytes = 0;
     if (need_vram > 0) {
       if (base_experts == 0) {
         saw_vram_short = true;
         continue;
       }
-      const auto fit = lend_to_fit(base_experts, need_vram, weights_at);
+      const auto fit = borrow_to_fit(base_experts, need_vram, weights_at);
       if (!fit) {
         saw_vram_short = true;
         continue;
       }
-      loan_experts = fit->experts;
-      lend_bytes = fit->lend_bytes;
+      borrow_experts = fit->experts;
+      borrow_bytes = fit->borrow_bytes;
       host_bytes = fit->host_bytes;
       if (host_bytes > req.host_free) {
         saw_host_short = true;
@@ -274,24 +274,24 @@ LoanChoice plan_prefill_loan(const LoanRequest& req) {
       }
     }
 
-    PlanPoint loan_point = req.base_point;
-    loan_point.experts = loan_experts;
+    PlanPoint borrow_point = req.base_point;
+    borrow_point.experts = borrow_experts;
 
-    LoanCandidate c;
+    BorrowCandidate c;
     c.rows = w;
-    c.experts = loan_experts;
-    c.lend_bytes = lend_bytes;
+    c.experts = borrow_experts;
+    c.borrow_bytes = borrow_bytes;
     c.host_bytes = host_bytes;
     c.ws_bytes = ws_bytes;
     const std::optional<double> wide =
-        prefill_time_ms(req, req.from, req.to, w, loan_point, link_rate,
-                        [&](int rows, double extra) { return price.upper(rows, loan_experts, extra); });
+        prefill_time_ms(req, req.from, req.to, w, borrow_point, link_rate,
+                        [&](int rows, double extra) { return price.upper(rows, borrow_experts, extra); });
     if (!wide) continue;
     c.prefill_ms = *wide;
-    c.lend_ms = loan_lend_ms(lend_bytes, req.link);
-    c.return_ms = loan_return_ms(lend_bytes, req.link);
+    c.borrow_ms = borrow_ms(borrow_bytes, req.link);
+    c.return_ms = return_ms(borrow_bytes, req.link);
     c.alloc_free_ms = req.workspace.ms(ws_bytes);
-    c.total_ms = c.prefill_ms + c.lend_ms + c.return_ms + c.alloc_free_ms;
+    c.total_ms = c.prefill_ms + c.borrow_ms + c.return_ms + c.alloc_free_ms;
     feasible.push_back(c);
   }
 
@@ -301,7 +301,7 @@ LoanChoice plan_prefill_loan(const LoanRequest& req) {
     else if (saw_vram_short && saw_host_short)
       out.why = "no wider pass fits in device VRAM and host memory headroom";
     else
-      out.why = "no wider pass fits in available device memory even with all experts lent";
+      out.why = "no wider pass fits in available device memory even with all experts borrowed";
     return out;
   }
 
@@ -311,16 +311,16 @@ LoanChoice plan_prefill_loan(const LoanRequest& req) {
   const double threshold = out.base_ms * (1.0 - kJointTie);
   if (best_ms >= threshold) {
     char buf[200];
-    std::snprintf(buf, sizeof buf, "best loan %.1f ms does not beat base %.1f ms by %.1f%%", best_ms, out.base_ms,
+    std::snprintf(buf, sizeof buf, "best borrow %.1f ms does not beat base %.1f ms by %.1f%%", best_ms, out.base_ms,
                   kJointTie * 100.0);
     out.why = buf;
     return out;
   }
 
-  // Within kJointTie of the cheapest candidate, prefer keeping the most resident experts (lending fewest pages),
+  // Within kJointTie of the cheapest candidate, prefer keeping the most resident experts (borrowing fewest pages),
   // then smallest temporary workspace, then narrowest width.
   const double tie_cap = best_ms * (1.0 + kJointTie);
-  const LoanCandidate* winner = nullptr;
+  const BorrowCandidate* winner = nullptr;
   for (const auto& c : feasible) {
     if (c.total_ms >= threshold || c.total_ms > tie_cap) continue;
     if (!winner || c.experts > winner->experts ||
@@ -335,19 +335,19 @@ LoanChoice plan_prefill_loan(const LoanRequest& req) {
   out.go = true;
   out.rows = winner->rows;
   out.experts = winner->experts;
-  out.lend_bytes = winner->lend_bytes;
+  out.borrow_bytes = winner->borrow_bytes;
   out.ws_bytes = winner->ws_bytes;
-  out.loan_ms = winner->total_ms;
+  out.borrow_ms = winner->total_ms;
   out.gain_ms = out.base_ms - winner->total_ms;
 
   // Populate OOM backoff list: chosen winner first, then strictly smaller-workspace beneficial candidates sorted by
   // total_ms ascending (tie-breaking by most experts, smallest workspace).
   out.candidates.push_back(*winner);
-  std::vector<LoanCandidate> backoff;
+  std::vector<BorrowCandidate> backoff;
   for (const auto& c : feasible) {
     if (c.total_ms < threshold && c.ws_bytes < winner->ws_bytes) backoff.push_back(c);
   }
-  std::sort(backoff.begin(), backoff.end(), [](const LoanCandidate& a, const LoanCandidate& b) {
+  std::sort(backoff.begin(), backoff.end(), [](const BorrowCandidate& a, const BorrowCandidate& b) {
     if (a.total_ms != b.total_ms) return a.total_ms < b.total_ms;
     if (a.experts != b.experts) return a.experts > b.experts;
     return a.ws_bytes < b.ws_bytes;
@@ -356,10 +356,10 @@ LoanChoice plan_prefill_loan(const LoanRequest& req) {
 
   char buf[256];
   std::snprintf(buf, sizeof buf,
-                "widen %d -> %d rows, lend %d -> %d experts (%.2f GB ws, %.2f GB lent): %.0f ms -> %.0f ms "
-                "(prefill %.0f + lend %.0f + return %.0f + alloc/free %.0f, saves %.0f ms)",
+                "widen %d -> %d rows, borrow %d -> %d experts (%.2f GB ws, %.2f GB borrowed): %.0f ms -> %.0f ms "
+                "(prefill %.0f + borrow %.0f + return %.0f + alloc/free %.0f, saves %.0f ms)",
                 req.base_chunk, winner->rows, base_experts, winner->experts, double(winner->ws_bytes) / 1e9,
-                double(winner->lend_bytes) / 1e9, out.base_ms, winner->total_ms, winner->prefill_ms, winner->lend_ms,
+                double(winner->borrow_bytes) / 1e9, out.base_ms, winner->total_ms, winner->prefill_ms, winner->borrow_ms,
                 winner->return_ms, winner->alloc_free_ms, out.gain_ms);
   out.why = buf;
   return out;

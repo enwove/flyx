@@ -544,7 +544,7 @@ exact (`AGENTS.md:24-29`).
 
 ### 5.2 CPU CI: executable acceptance
 
-CPU CI verifies three things executably: the lend/return state machine,
+CPU CI verifies three things executably: the borrow/return state machine,
 the fixed arithmetic, and the fault injection. `cpu_ref` (whose offload entries are null:
 `backends/cpu_ref/cpu_ref.cpp:3253-3274`) runs fixed arithmetic with
 same-order replay, comparing logits, snapshots, sequence positions, and
@@ -613,7 +613,7 @@ equality (`elastic_load_test.cpp:1453,1571,2173-2178`;
 `inkling2_test.cpp:1711,1885-1891`); plain-vs-drafted, checkpoint,
 multi-session, post-borrow equality (`inkling2_test.cpp:4566,4625-4633,
 1259-1295,2467-2478,3542`; `golden_test.cpp:894,1323,5161-5366,4120-5130`).
-Kept exact and re-homed: lend/return states, session and reserve
+Kept exact and re-homed: borrow/return states, session and reserve
 guarantees, OOM taxonomy, drafter ladder, fast-fail discipline, and the
 anti-jitter tests except "same input gives the same split", which relaxes
 to "the same KL-equivalent split". `cpu_gate_up_test.cpp` is deleted with
@@ -634,7 +634,7 @@ closes.
 |---|---|---|---|
 | applied | new candidate wholly moved, leases re-based, budget published together | new-candidate work | serve on the new candidate |
 | rejected | nothing moved, reason named, old candidate and MemoryTable verified | work fitting the unchanged candidate | take the next candidate; transient refusals deduped per round |
-| return_later | borrowed pages still out at the recorded split (`loan_.current_experts`, while `dyn_.experts` tracks what the device holds until the return is made: `request_plans.cpp:2097-2111`) | all work, including new admissions after the yield, fits the recorded borrowed split and keeps the return reservation intact; decode needing the restored residency waits | two distinct returns: at the sole-request barrier the borrow returns in place (`request_boundary(s, 2)`), otherwise the return stays due with `ws_lease` retained and settles only after the last request closes (`settle_loan_return`: `request_plans.cpp:2134-2147`); the lease releases only after the physical return and the MemoryTable update |
+| return_later | borrowed pages still out at the recorded split (`borrow_.current_experts`, while `dyn_.experts` tracks what the device holds until the return is made: `request_plans.cpp:2097-2111`) | all work, including new admissions after the yield, fits the recorded borrowed split and keeps the return reservation intact; decode needing the restored residency waits | two distinct returns: at the sole-request barrier the borrow returns in place (`request_boundary(s, 2)`), otherwise the return stays due with `ws_lease` retained and settles only after the last request closes (`settle_borrow_return`: `request_plans.cpp:2134-2147`); the lease releases only after the physical return and the MemoryTable update |
 | isolated | possibly partially moved, unverifiable (device loss is one example; any negative ABI return may leave moved pages standing) | nothing to apply | fail the load cleanly; reset or discard the partial sequence |
 
 Rules, all verified in current code and preserved before the old fallback
@@ -645,8 +645,8 @@ stay borrowed while another request is open (`:2097-2111`); waiting requests
 are admitted only after the yield at the next pass boundary
 (`generation.cpp:333-339`; `scheduler.cpp:699-700`); return-page memory
 is retained (`KeepLentPages` at `:2083`, `ws_lease` at `:2106-2110`); lock
-order is borrow-then-session (today `loan-then-session`: `open_request` at `:2053-2069`,
-`end_prefill_loan` at `:2072-2074`, `settle_loan_return` at `:2134-2147`
+order is borrow-then-session: `open_request` at `:2053-2069`,
+`end_prefill_borrow` at `:2072-2074`, `settle_borrow_return` at `:2134-2147`
 settles at the last request's close); admission never spends return space
 (`ledger_.reserve` for workspace and restore at `:1912-1929`);
 split-unknown and torn moves land in the old `split_known=false` /
@@ -768,12 +768,12 @@ after. No line counts, no totals.
 
 | File | Guarantees today | New owner |
 |---|---|---|
-| `core/exec/request_plans.cpp` | per-request moves, borrow orchestration (today loan), measured price bounds | planner + L4 entry; bounds stay in `PassPrice` |
+| `core/exec/request_plans.cpp` | per-request moves, borrow orchestration, measured price bounds | planner + L4 entry; bounds stay in `PassPrice` |
 | `core/exec/engine.cpp` + `engine.h` | probe fits, width ladder, cost/joint fits, reopen loop, pass-compute probe | rank-ordered selector, sections 4/8, L4 entry; `unmerged_chunk_` restore kept per item 13 |
 | `core/plan/chooser.h` + `chooser.cpp` | shadow selection, hybrid seeding, calibration I/O | selector; hybrid seeding moves to section 6 load logic |
 | `core/exec/plan_shadow.h` + `plan_shadow.cpp` | old-vs-new per-request comparison | nothing (tooling); deleted last |
 | `tools/plan_calibrate.py` | offline 19-parameter fit | nothing; replaced by L1 probes |
-| `core/plan/prefill_loan.h` + `prefill_loan.cpp` | borrow candidate grid + measured bounds (today loan) | selector `borrowed` branch (today `lent`); bounds kept |
+| `core/plan/prefill_borrow.h` + `prefill_borrow.cpp` | borrow candidate grid + measured bounds | selector `borrowed` branch; bounds kept |
 | `core/plan/request_plan.h` + `request_plan.cpp` | per-request cost, EWMA/dwell/guards | section 4 objective (constraints only; old policy math runs in shadow) |
 | `core/plan/joint_fit.h` + `joint_fit.cpp` | decode-steady-state split | section 4 floor + margins |
 | `core/plan/load_fit.h` + `load_fit.cpp` | load-time chat/long blend | section 4 prior (same blend, one caller) |
@@ -815,7 +815,7 @@ deleted. `mapped_experts.*` shrinks to the VMM cell mapper behind the L4
 entry. `tiers.cpp` keeps KV tiering, prefill slab, and strata pools; loses
 expert-page policy to the planner.
 
-### Track D: lend/return atomicity
+### Track D: borrow/return atomicity
 
 Section 7 states; verified before the old fallback branches are deleted.
 No line target: deletion is measured by unreachable-branch removal,
@@ -823,7 +823,7 @@ verified by the re-homed fault tests.
 
 ### Track E: tests (migrate by invariant, 5.5)
 
-Whole-file deletes: the four fit/width/plan test files, the borrow (today loan), chooser,
+Whole-file deletes: the four fit/width/plan test files, the borrow, chooser,
 calibration, hybrid-cache, `cpu_gate_up`, and hybrid op-test files (the
 hybrid op test replaced by a small single-executor test;
 `op_test.cu:63,288` updated in the same PR). The elastic, loader,
@@ -953,7 +953,7 @@ token/media prefix and head/checkpoint checks
 restore checks the layout hash
 (`backends/cuda/runtime/runner.cpp:3189-3192`) — this is implementation
 work; (b) the concurrency proof for the four restore paths under
-concurrent requests (settler: `borrow_test_helpers.h` (today `loan_fixture`) combination faults, e.g.
+concurrent requests (settler: `borrow_test_helpers.h` combination faults, e.g.
 partial return during deferral, plus a targeted concurrency test — the
 fixture verifies transaction semantics); the in-flight `rank_candidates`
 path/order/borrowed axes and the real apply/refuse protocol (settler: read
@@ -961,7 +961,7 @@ the landing PR — align on landing). Closed in stage 0c by reading:
 recheck-attributed test line ranges, `expert_order` fitter internals,
 cache writer sites, `tunables`/probe bodies, `tests/CMakeLists.txt`
 entries, per-point estimate cost (corrected below), and the fixture
-contents (`tests/common/loan_fixture.h` on `pmzzs/2d-loan-fixture`,
+contents (`tests/common/borrow_test_helpers.h` on `pmzzs/2d-borrow-fixture`,
 `97c3af01`). A cap memory_needed can call `estimate_load` once at the caller,
 but the CUDA estimate is neither generally CPU-only nor linear: it calls
 `plan_offload` (`backends/cuda/loader/bind.cpp:2633-2635`), which sorts

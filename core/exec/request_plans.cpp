@@ -50,13 +50,13 @@ constexpr double kObserved = 0.3;       // a request's weight in the EWMAs of it
 constexpr size_t kRefusedMoves = 8;     // the undone or refused moves remembered (plan_refused)
 constexpr size_t kRecentMoves = 8;      // the moves' measurements a move's price follows (their lower median)
 
-// The load's pass probe's measurements (Engine::time_loan_passes), kept between loads of a configuration in the strata
+// The load's pass probe's measurements (Engine::time_borrow_passes), kept between loads of a configuration in the strata
 // profile cache's directory as the pass compute probe's are: a file a configuration, named by its key's hash, holding
 // the key, then a line a timed pass ("pass rows experts ms") and one a temporary plan ("ws rows bytes alloc_ms
 // free_ms"), the measured device weights at the splits it visited, the available headroom if the next width ran
 // out of room, and an end marker.
 // An invalid record is probed again. A valid prefix is extended when another device piece fits.
-struct LoanProbeRecord {
+struct BorrowProbeRecord {
   struct Workspace {
     int rows = 0;
     uint64_t bytes = 0;
@@ -67,10 +67,10 @@ struct LoanProbeRecord {
   std::map<int, uint64_t> weights;
   std::optional<uint64_t> oom_headroom;
 };
-constexpr size_t kMaxLoanProbeLines = 64;  // a ladder doubles from the load's pass: tens of widths at most
-constexpr size_t kMaxLoanProbeFileBytes = 64u << 10;
-constexpr int kMaxLoanProbeRows = 1 << 20;
-constexpr double kMaxLoanProbeMs = 600000.0;
+constexpr size_t kMaxBorrowProbeLines = 64;  // a ladder doubles from the load's pass: tens of widths at most
+constexpr size_t kMaxBorrowProbeFileBytes = 64u << 10;
+constexpr int kMaxBorrowProbeRows = 1 << 20;
+constexpr double kMaxBorrowProbeMs = 600000.0;
 
 std::string key_field(std::string s) {
   for (char& c : s)
@@ -86,24 +86,24 @@ std::string plan_cache_path(const std::string& dir, const char* kind, const std:
   return dir + name;
 }
 
-bool loan_probe_ms(double ms) { return std::isfinite(ms) && ms >= 0 && ms <= kMaxLoanProbeMs; }
+bool borrow_probe_ms(double ms) { return std::isfinite(ms) && ms >= 0 && ms <= kMaxBorrowProbeMs; }
 
-bool loan_probe_workspace(uint64_t bytes, uint64_t device_bytes) {
+bool borrow_probe_workspace(uint64_t bytes, uint64_t device_bytes) {
   return bytes <= (device_bytes ? device_bytes : uint64_t(INT64_MAX));
 }
 
-std::optional<LoanProbeRecord> read_loan_probe(const std::string& dir, const std::string& key, int base, int widest,
+std::optional<BorrowProbeRecord> read_borrow_probe(const std::string& dir, const std::string& key, int base, int widest,
                                               int load_experts, uint64_t max_workspace, uint64_t device_bytes) {
   if (dir.empty() || key.empty()) return std::nullopt;
   const auto text = interfaces::read_small_file(os::to_path(plan_cache_path(dir, "loan-passes", key)),
-                                                kMaxLoanProbeFileBytes);
+                                                kMaxBorrowProbeFileBytes);
   if (!text) return std::nullopt;
   std::istringstream in(*text);
   std::string line;
   if (!std::getline(in, line)) return std::nullopt;
   if (!line.empty() && line.back() == '\r') line.pop_back();
   if (line != key) return std::nullopt;
-  LoanProbeRecord out;
+  BorrowProbeRecord out;
   size_t lines = 0;
   bool complete = false;
   while (std::getline(in, line)) {
@@ -113,7 +113,7 @@ std::optional<LoanProbeRecord> read_loan_probe(const std::string& dir, const std
       break;
     }
     if (line.empty()) continue;
-    if (++lines > kMaxLoanProbeLines) return std::nullopt;
+    if (++lines > kMaxBorrowProbeLines) return std::nullopt;
     std::istringstream ls(line);
     std::string kind, extra;
     if (!(ls >> kind)) return std::nullopt;
@@ -122,27 +122,27 @@ std::optional<LoanProbeRecord> read_loan_probe(const std::string& dir, const std
       if (!(ls >> p.rows >> p.experts >> p.ms) || (ls >> extra)) return std::nullopt;
       const int rows = out.passes.empty() ? base : 2 * out.passes.back().rows;
       const int experts = out.passes.empty() ? load_experts : out.passes.back().experts;
-      if (p.rows != rows || p.rows > widest || p.rows > kMaxLoanProbeRows || p.experts < 0 ||
-          p.experts > experts || (p.rows == base && p.experts != experts) || !loan_probe_ms(p.ms) || !(p.ms > 0))
+      if (p.rows != rows || p.rows > widest || p.rows > kMaxBorrowProbeRows || p.experts < 0 ||
+          p.experts > experts || (p.rows == base && p.experts != experts) || !borrow_probe_ms(p.ms) || !(p.ms > 0))
         return std::nullopt;
       out.passes.push_back(p);
     } else if (kind == "ws") {
-      LoanProbeRecord::Workspace w;
+      BorrowProbeRecord::Workspace w;
       if (!(ls >> w.rows >> w.bytes >> w.alloc_ms >> w.free_ms) || (ls >> extra)) return std::nullopt;
       const size_t pass = out.workspaces.size() + 1;
       if (pass >= out.passes.size() || w.rows != out.passes[pass].rows || w.bytes > max_workspace ||
-          !loan_probe_ms(w.alloc_ms) || !loan_probe_ms(w.free_ms))
+          !borrow_probe_ms(w.alloc_ms) || !borrow_probe_ms(w.free_ms))
         return std::nullopt;
       out.workspaces.push_back(w);
     } else if (kind == "weights") {
       int experts = 0;
       uint64_t bytes = 0;
       if (!(ls >> experts >> bytes) || (ls >> extra) || experts < 0 || experts >= load_experts || bytes == 0 ||
-          !loan_probe_workspace(bytes, device_bytes) || !out.weights.emplace(experts, bytes).second)
+          !borrow_probe_workspace(bytes, device_bytes) || !out.weights.emplace(experts, bytes).second)
         return std::nullopt;
     } else if (kind == "oom") {
       uint64_t bytes = 0;
-      if (out.oom_headroom || !(ls >> bytes) || (ls >> extra) || !loan_probe_workspace(bytes, device_bytes))
+      if (out.oom_headroom || !(ls >> bytes) || (ls >> extra) || !borrow_probe_workspace(bytes, device_bytes))
         return std::nullopt;
       out.oom_headroom = bytes;
     } else {
@@ -155,31 +155,31 @@ std::optional<LoanProbeRecord> read_loan_probe(const std::string& dir, const std
   return out;
 }
 
-void write_loan_probe(const std::string& dir, const std::string& key, const LoanProbeRecord& r,
+void write_borrow_probe(const std::string& dir, const std::string& key, const BorrowProbeRecord& r,
                       uint64_t device_bytes) {
   if (dir.empty() || key.empty() || r.passes.empty() ||
-      r.passes.size() + r.workspaces.size() + r.weights.size() + r.oom_headroom.has_value() > kMaxLoanProbeLines)
+      r.passes.size() + r.workspaces.size() + r.weights.size() + r.oom_headroom.has_value() > kMaxBorrowProbeLines)
     return;
   std::string body = key + "\n";
   char buf[160];
   for (const auto& p : r.passes) {
-    if (p.rows <= 0 || p.rows > kMaxLoanProbeRows || p.experts < 0 || !loan_probe_ms(p.ms)) return;
+    if (p.rows <= 0 || p.rows > kMaxBorrowProbeRows || p.experts < 0 || !borrow_probe_ms(p.ms)) return;
     std::snprintf(buf, sizeof(buf), "pass %d %d %.17g\n", p.rows, p.experts, p.ms);
     body += buf;
   }
   for (const auto& w : r.workspaces) {
-    if (w.rows <= 0 || w.rows > kMaxLoanProbeRows || !loan_probe_workspace(w.bytes, device_bytes) ||
-        !loan_probe_ms(w.alloc_ms) || !loan_probe_ms(w.free_ms)) return;
+    if (w.rows <= 0 || w.rows > kMaxBorrowProbeRows || !borrow_probe_workspace(w.bytes, device_bytes) ||
+        !borrow_probe_ms(w.alloc_ms) || !borrow_probe_ms(w.free_ms)) return;
     std::snprintf(buf, sizeof(buf), "ws %d %llu %.17g %.17g\n", w.rows, static_cast<unsigned long long>(w.bytes),
                   w.alloc_ms, w.free_ms);
     body += buf;
   }
   for (const auto& [experts, bytes] : r.weights) {
-    if (!loan_probe_workspace(bytes, device_bytes)) return;
+    if (!borrow_probe_workspace(bytes, device_bytes)) return;
     body += "weights " + std::to_string(experts) + " " + std::to_string(bytes) + "\n";
   }
   if (r.oom_headroom) {
-    if (!loan_probe_workspace(*r.oom_headroom, device_bytes)) return;
+    if (!borrow_probe_workspace(*r.oom_headroom, device_bytes)) return;
     body += "oom " + std::to_string(*r.oom_headroom) + "\n";
   }
   body += "end\n";
@@ -195,11 +195,11 @@ struct ResidencySizes {
 };
 
 bool valid_page_rate(const plan::PageRate& r) {
-  return std::isfinite(r.bytes_per_ms) && r.bytes_per_ms > 0 && loan_probe_ms(r.fixed_ms);
+  return std::isfinite(r.bytes_per_ms) && r.bytes_per_ms > 0 && borrow_probe_ms(r.fixed_ms);
 }
 
 std::optional<ResidencyRates> read_residency_rates(const std::string& path, const std::string& key) {
-  const auto text = interfaces::read_small_file(os::to_path(path), kMaxLoanProbeFileBytes);
+  const auto text = interfaces::read_small_file(os::to_path(path), kMaxBorrowProbeFileBytes);
   if (!text) return std::nullopt;
   std::istringstream in(*text);
   std::string header, end, extra;
@@ -221,7 +221,7 @@ void write_residency_rates(const std::string& path, const std::string& key, cons
 
 std::optional<ResidencySizes> read_residency_sizes(const std::string& path, const std::string& key, uint64_t home_bytes,
                                                    uint64_t device_bytes) {
-  const auto text = interfaces::read_small_file(os::to_path(path), kMaxLoanProbeFileBytes);
+  const auto text = interfaces::read_small_file(os::to_path(path), kMaxBorrowProbeFileBytes);
   if (!text) return std::nullopt;
   std::istringstream in(*text);
   std::string header, end, extra;
@@ -274,7 +274,7 @@ std::string layout_text(int experts, const plan::PlanPoint& p) {
 }
 
 // Track D deleted KeepLentPages (the scope-guard retention of return-page
-// device memory) and PrefillLoan::ws_lease: return-page memory stays reserved
+// device memory) and PrefillBorrow::ws_lease: return-page memory stays reserved
 // through the L2 return fence (MemoryTable::return_bytes) plus L4 return_later
 // / settle_return, enforced as a quote-bound refusal. Admission never spends
 // return space because the fence is part of every move peak, never narrowed
@@ -385,13 +385,13 @@ bool Engine::plan_verify_residency_weights(int experts, uint64_t observed, int a
 
 void Engine::isolate_plan_residency(std::string reason) {
   // The caller holds the residency lock or is still loading the engine.
-  loan_.tainted = true;
-  loan_.isolated_reason = std::move(reason);
+  borrow_.tainted = true;
+  borrow_.isolated_reason = std::move(reason);
   {
     std::lock_guard<std::mutex> lock(plan_mu_);
     dyn_.experts = -1;
   }
-  loan_.isolated.store(true, std::memory_order_release);
+  borrow_.isolated.store(true, std::memory_order_release);
 }
 
 uint64_t Engine::shrink_bytes(int from, int to, uint64_t estimate) const {
@@ -767,25 +767,25 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
   // Fewer experts past one whose session hosts no copy, reads every position below the switch on the GPU and has the
   // widest passes only read more cold experts.
   plan::PassTimes pass_times;
-  plan::LoanRequest loan_request;
-  plan::LoanChoice loan;
-  if (q.loan_max_rows > q.loan_base_rows && q.loan_base_rows > FLYX_MAX_ROWS) {
-    loan_request = prefill_loan_request(session, span.reused, span.begin, q.loan_base_rows, q.loan_max_rows,
+  plan::BorrowRequest borrow_request;
+  plan::BorrowChoice borrow;
+  if (q.borrow_max_rows > q.borrow_base_rows && q.borrow_base_rows > FLYX_MAX_ROWS) {
+    borrow_request = prefill_borrow_request(session, span.reused, span.begin, q.borrow_base_rows, q.borrow_max_rows,
                                        &pass_times);
-    loan = plan::plan_prefill_loan(loan_request);
+    borrow = plan::plan_prefill_borrow(borrow_request);
   }
-  // Every plan's prompt from the passes the load timed (time_loan_passes, then the recent requests'), at the bound a
-  // loan's is (measured_request_cost), where they price it: the plan as it is, each permanent one, a loan and the
+  // Every plan's prompt from the passes the load timed (time_borrow_passes, then the recent requests'), at the bound a
+  // borrow's is (measured_request_cost), where they price it: the plan as it is, each permanent one, a borrow and the
   // requests after this one on the same passes.  The link model's prompt (a pass's cold reads and fixed time) gave
   // 4,096-row passes on Inkling-2-Mini at 4K a second of a 1.4 s request where the timed passes save 0.4 s: the plan
   // moved for it (0.6 s), and its decode ran 28% slower after.  Without timed passes, the link model's.
-  bool timed = loan_request.pass_times && !loan_request.pass_times->empty();
+  bool timed = borrow_request.pass_times && !borrow_request.pass_times->empty();
   auto price = [&](const plan::PlanPoint& p, const plan::RequestSpan& s) -> std::optional<plan::RequestCost> {
-    if (timed) return plan::measured_request_cost(loan_request, p, s);
+    if (timed) return plan::measured_request_cost(borrow_request, p, s);
     return plan::request_cost(shape, p, s, link);
   };
   const auto stay = price(now, span);
-  if (!stay) timed = false, loan = {};  // its own passes not timed: none is (a loan's are wider)
+  if (!stay) timed = false, borrow = {};  // its own passes not timed: none is (a borrow's are wider)
   e.current_cost = e.candidate_cost = stay ? *stay : plan::request_cost(shape, now, span, link);
   if (opt_.verbose)
     log::info("flyx: request plan for a %d-token prompt (%d reused), its reply priced at %d tokens (%s), %zu requests "
@@ -798,15 +798,15 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
   plan::PlanPoint best_point = now;
   plan::SessionPlan best_session = session;
   uint64_t best_room = 0;
-  double best_score = loan.go ? plan::loan_request_ms(loan_request, loan, span) : best_ms;
-  if (loan.go) {
-    e.current_cost.prefill_ms = loan.loan_ms;
+  double best_score = borrow.go ? plan::borrow_request_ms(borrow_request, borrow, span) : best_ms;
+  if (borrow.go) {
+    e.current_cost.prefill_ms = borrow.borrow_ms;
     if (opt_.verbose)
-      log::info("flyx: request plan loan at %d rows, restoring %d experts: %.1f ms (prefill and return %.1f, decode "
+      log::info("flyx: request plan borrow at %d rows, restoring %d experts: %.1f ms (prefill and return %.1f, decode "
                 "%.1f; a move placed anew remakes the sequence in %.1f ms)",
-                loan.rows, experts, best_score, loan.loan_ms, e.current_cost.decode_ms, link.relayout_ms);
+                borrow.rows, experts, best_score, borrow.borrow_ms, e.current_cost.decode_ms, link.relayout_ms);
   }
-  bool keep_loan = loan.go;
+  bool keep_borrow = borrow.go;
   const auto from = plan_weights_at(experts);
   const std::vector<int> widths = plan_widths();
   std::vector<char> priced(size_t(std::max(0, dyn_.high)) + 1, 0);
@@ -861,8 +861,8 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
         const plan::RequestCost candidate_cost = *priced;
         const double ms = candidate_cost.total();
         double score = ms;
-        if (loan.go) {
-          // The loan is the executable baseline at this placement. Compare both alternatives with the same
+        if (borrow.go) {
+          // The borrow is the executable baseline at this placement. Compare both alternatives with the same
           // overlap bound, including the host reads after the first timed pass.
           if (!moves) continue;
           const auto to = plan_weights_at(n);
@@ -872,9 +872,9 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
           const uint64_t state = in_place ? 0 : uint64_t(span.reused) * shape.kv_bytes;
           const auto move_link = priced_move(link, rows != prefill_chunk_, in_place);
           const double move = plan::switch_ms(pages, move_link, plan::page_way(experts, n), state);
-          // The loan's price returns its experts before the reply. A plan holding fewer leaves them away after the
+          // The borrow's price returns its experts before the reply. A plan holding fewer leaves them away after the
           // request, for the next one to bring back or to decode without: priced at its way back, so both end at the
-          // load's split (Inkling-2-Mini at 128K kept 80 of 99 experts for 4,096-row passes, saving the loan's return
+          // load's split (Inkling-2-Mini at 128K kept 80 of 99 experts for 4,096-row passes, saving the borrow's return
           // and costing every later round 20% of its decode).
           const double back = n < experts ? plan::switch_ms(pages, move_link, plan::page_way(n, experts), state) : 0;
           score = candidate_cost.total() + move + back;
@@ -884,11 +884,11 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
                     keep ? ", in place" : "", score, best_score);
         const bool tie = score <= best_score * (1.0 + plan::kJointTie);
         if (score < best_score * (1.0 - plan::kJointTie) ||
-            (!keep_loan && tie && (n > best || (n == best && rows == prefill_chunk_ && best_rows != prefill_chunk_)))) {
+            (!keep_borrow && tie && (n > best || (n == best && rows == prefill_chunk_ && best_rows != prefill_chunk_)))) {
           best_score = std::min(best_score, score);
-          best_ms = loan.go ? ms : std::min(best_ms, ms);
+          best_ms = borrow.go ? ms : std::min(best_ms, ms);
           e.candidate_cost = candidate_cost;
-          keep_loan = false;
+          keep_borrow = false;
           best = n;
           best_rows = rows;
           best_point = p;
@@ -922,9 +922,9 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
   e.span = span;
   e.reply_unbounded = unbounded;
   e.request_ms = best_ms;
-  if (keep_loan) {
-    e.loan_rows = loan.rows;
-    e.loan_experts = loan.experts;
+  if (keep_borrow) {
+    e.borrow_rows = borrow.rows;
+    e.borrow_experts = borrow.experts;
     e.request_ms = best_score;
     return e;
   }
@@ -999,7 +999,7 @@ uint64_t Engine::plan_record(PlanChange change) {
 
 void Engine::plan_refresh_routes() {
   if (!api_->expert_cold_routes || dyn_.shape.experts <= 0) return;
-  // Sample decode rounds through the largest pass a loan can take.
+  // Sample decode rounds through the largest pass a borrow can take.
   const int cap = std::max(1, std::min(opt_.max_ctx, backend_max_prefill_rows()));
   std::vector<int> rows;
   std::vector<std::vector<double>> touched;
@@ -1172,10 +1172,10 @@ bool Engine::plan_seed_link(int seed_step, uint64_t granularity, const flyx_open
       if (flyx_plan* p = nullptr; plan::lower_prefill(api_, bm_, *model_, prefill_chunk_, &p) == 0) api_->plan_free(p);
     dyn_.link.width_ms = os::now_ms() - w0;
   }
-  // A prefill loan's passes and temporary plans, timed as a loan runs them (PassTimes, WorkspaceCost); none where no
-  // loan widens the passes (dyn_.widths: begin_prefill_loan).
-  if (dyn_.widths && !time_loan_passes(opened)) {
-    if (err) *err = "the prefill loans' pass probe did not come back to the load's split";
+  // A prefill borrow's passes and temporary plans, timed as a borrow runs them (PassTimes, WorkspaceCost); none where no
+  // borrow widens the passes (dyn_.widths: begin_prefill_borrow).
+  if (dyn_.widths && !time_borrow_passes(opened)) {
+    if (err) *err = "the prefill borrows' pass probe did not come back to the load's split";
     return false;
   }
   if (opt_.verbose)
@@ -1192,7 +1192,7 @@ bool Engine::plan_seed_link(int seed_step, uint64_t granularity, const flyx_open
 
 bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, std::string* note) {
   note->clear();
-  if (std::string iso_why; loan_isolated(&iso_why)) {
+  if (std::string iso_why; borrow_isolated(&iso_why)) {
     *note = iso_why;
     return false;
   }
@@ -1356,13 +1356,13 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
   q.reused = reused;
   q.session_rows = s.seq_rows();
   if (opt_.prefill_chunk <= 0 && dyn_.widths && prefill_base() > FLYX_MAX_ROWS) {
-    std::lock_guard<std::mutex> lock(loan_mu_);
-    // A due borrow return settles first (open_request): no loan is priced on
+    std::lock_guard<std::mutex> lock(borrow_mu_);
+    // A due borrow return settles first (open_request): no borrow is priced on
     // top of pages still out.
-    if (!borrow_return_due() && !loan_.active.load(std::memory_order_acquire) &&
-        !loan_.owner.load(std::memory_order_acquire)) {
-      q.loan_base_rows = s.pass_rows();
-      q.loan_max_rows = std::min({opt_.max_ctx, backend_max_prefill_rows(), pass_limits(s).max_rows});
+    if (!borrow_return_due() && !borrow_.active.load(std::memory_order_acquire) &&
+        !borrow_.owner.load(std::memory_order_acquire)) {
+      q.borrow_base_rows = s.pass_rows();
+      q.borrow_max_rows = std::min({opt_.max_ctx, backend_max_prefill_rows(), pass_limits(s).max_rows});
     }
   }
   if (req.max_new_tokens > 0) q.expected_length = q.prompt + req.max_new_tokens;
@@ -1372,9 +1372,9 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
   const double estimate_ms = os::now_ms() - decided;
   if (opt_.verbose) log::info("flyx: request plan estimated in %.1f ms", estimate_ms);
   if (!est.ok) return *note = "kept: " + est.why, false;
-  if (est.loan_rows > 0)
-    return *note = "kept: temporary " + std::to_string(est.loan_rows) + "-row prefill at " +
-                   std::to_string(est.loan_experts) + " experts has the lowest request cost", false;
+  if (est.borrow_rows > 0)
+    return *note = "kept: temporary " + std::to_string(est.borrow_rows) + "-row prefill at " +
+                   std::to_string(est.borrow_experts) + " experts has the lowest request cost", false;
   if (est.experts == dyn_.experts && est.rows == prefill_chunk_ && est.device_positions == now.device_positions &&
       est.copies_host == now.hosted)
     return *note = "kept: " + plan_text(now) + " is the fastest", false;
@@ -1433,14 +1433,14 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
 bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector<int32_t>& next,
                        const std::string& why, PlanChange* out) {
   *out = {};
-  if (std::string iso_why; loan_isolated(&iso_why)) return out->why = iso_why, false;
+  if (std::string iso_why; borrow_isolated(&iso_why)) return out->why = iso_why, false;
   // A new generation must see either the old plan or the replacement from its first read onward.
   std::lock_guard generation_lock(generations_mu_);
   if (generations() > 1) return out->why = "other generations run", false;
   auto residency_locks = acquire_borrow_session_locks(true);
-  if (loan_.isolated.load(std::memory_order_acquire)) return out->why = loan_.isolated_reason, false;
-  if (loan_.active.load(std::memory_order_acquire) || loan_return_due())
-    return out->why = "a prefill loan still holds the residency", false;
+  if (borrow_.isolated.load(std::memory_order_acquire)) return out->why = borrow_.isolated_reason, false;
+  if (borrow_.active.load(std::memory_order_acquire) || borrow_return_due())
+    return out->why = "a prefill borrow still holds the residency", false;
   if (session_allocations_ > 0) return out->why = "a session allocation is in progress", false;
   if (!dyn_.on || !s.seq()) return out->why = dyn_.on ? "the session has no sequence" : dyn_.off_why, false;
   const plan::PlanPoint now = plan_point(s.plan(), dyn_.experts);
@@ -1550,9 +1550,9 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
   std::string residency_note;
   auto isolate = [&] {
     isolate_plan_residency("request plan isolated: the way back did not verify its residency split" + residency_note);
-    s.discard_after_isolation(loan_.isolated_reason);
-    log::error("flyx: %s", loan_.isolated_reason.c_str());
-    out->why = loan_.isolated_reason;
+    s.discard_after_isolation(borrow_.isolated_reason);
+    log::error("flyx: %s", borrow_.isolated_reason.c_str());
+    out->why = borrow_.isolated_reason;
     return false;
   };
   bool residency_ok = true;
@@ -1991,16 +1991,16 @@ void Engine::plan_observe(const PlanFacts& ran, int reused, int prompt, int outp
   dyn_.link.other_cost = fit.other;
 }
 
-uint64_t Engine::loan_workspace_at(int rows) const {
+uint64_t Engine::borrow_workspace_at(int rows) const {
   // A temporary plan's own buffers, in the order widen_prefill takes a width's workspace in: as a temporary plan of
-  // these rows took them (the load's pass probe, a loan's lowering), else on the line through the widths that were
+  // these rows took them (the load's pass probe, a borrow's lowering), else on the line through the widths that were
   // measured, else the load estimate's line, else the load's shared workspace scaled to the rows.
   if (rows <= 0) return 0;
   std::vector<std::pair<double, double>> measured;
   {
     std::lock_guard<std::mutex> lock(plan_mu_);
-    if (const auto it = dyn_.loan_ws_at.find(rows); it != dyn_.loan_ws_at.end()) return it->second;
-    for (const auto& [r, b] : dyn_.loan_ws_at) measured.emplace_back(double(r), double(b));
+    if (const auto it = dyn_.borrow_ws_at.find(rows); it != dyn_.borrow_ws_at.end()) return it->second;
+    for (const auto& [r, b] : dyn_.borrow_ws_at) measured.emplace_back(double(r), double(b));
   }
   if (!measured.empty()) {
     const plan::CostLine line = plan::fit_cost_line(measured);
@@ -2016,20 +2016,20 @@ uint64_t Engine::loan_workspace_at(int rows) const {
 }
 
 flyx_plan* Engine::active_prefill_plan(const Session& s) const {
-  if (!owns_prefill_loan(s)) return plans_.prefill;
-  std::lock_guard<std::mutex> lock(loan_mu_);
-  return loan_.wide_plan ? loan_.wide_plan : plans_.prefill;
+  if (!owns_prefill_borrow(s)) return plans_.prefill;
+  std::lock_guard<std::mutex> lock(borrow_mu_);
+  return borrow_.wide_plan ? borrow_.wide_plan : plans_.prefill;
 }
 
 int Engine::active_prefill_chunk(const Session& s) const {
   const int own = s.pass_rows();  // the engine's passes, no wider than the session's sequence was made for
-  if (!owns_prefill_loan(s)) return own;
-  std::lock_guard<std::mutex> lock(loan_mu_);
-  return loan_.wide_chunk > own ? loan_.wide_chunk : own;
+  if (!owns_prefill_borrow(s)) return own;
+  std::lock_guard<std::mutex> lock(borrow_mu_);
+  return borrow_.wide_chunk > own ? borrow_.wide_chunk : own;
 }
 
 std::optional<ShadowPassStart> Engine::begin_shadow_pass_timing(const Session& s, int pass_pos, int rows,
-                                                                     bool loaned, uint64_t expected_generation) const {
+                                                                     bool borrowed, uint64_t expected_generation) const {
   if (!plan::use_new_planner()) return std::nullopt;
   bool sole = false;
   uint64_t submit_epoch = 0;
@@ -2040,7 +2040,7 @@ std::optional<ShadowPassStart> Engine::begin_shadow_pass_timing(const Session& s
   if (!sole) return std::nullopt;
   const uint64_t gen_before = shadow_version_.load();
   if (gen_before != expected_generation) return std::nullopt;
-  int resolved_layers = -1, non_loaned_experts = -1;
+  int resolved_layers = -1, non_borrowed_experts = -1;
   interfaces::PrefillOrder resolved_order = interfaces::PrefillOrder::pass_by_pass;
   interfaces::ColdExpertPath resolved_path = interfaces::ColdExpertPath::gpu_reads_ram;
   {
@@ -2049,13 +2049,13 @@ std::optional<ShadowPassStart> Engine::begin_shadow_pass_timing(const Session& s
       resolved_layers = shadow_snapshot_.gpu_layers;
       resolved_order = shadow_snapshot_.order;
       resolved_path = shadow_snapshot_.cold_path;
-      non_loaned_experts = dyn_.experts >= 0 ? dyn_.experts : shadow_snapshot_.gpu_experts_per_layer;
+      non_borrowed_experts = dyn_.experts >= 0 ? dyn_.experts : shadow_snapshot_.gpu_experts_per_layer;
     }
   }
-  int active_experts = non_loaned_experts;
-  if (loaned) {
-    std::lock_guard<std::mutex> lock(loan_mu_);
-    active_experts = loan_.current_experts;
+  int active_experts = non_borrowed_experts;
+  if (borrowed) {
+    std::lock_guard<std::mutex> lock(borrow_mu_);
+    active_experts = borrow_.current_experts;
   }
   if (resolved_layers < 0 || active_experts < 0) return std::nullopt;
   const int active_chunk = active_prefill_chunk(s);
@@ -2068,7 +2068,7 @@ std::optional<ShadowPassStart> Engine::begin_shadow_pass_timing(const Session& s
   if (kv_rows < 0) return std::nullopt;
   const std::string cid = plan::format_candidate_id(
       resolved_layers, active_experts, live_seq.device_positions, live_seq.copies, kv_rows, resolved_order,
-      resolved_path, loaned ? std::optional<std::string>("prefill_loan") : std::nullopt, active_chunk);
+      resolved_path, borrowed ? std::optional<std::string>("prefill_borrow") : std::nullopt, active_chunk);
   bool still_stable = false;
   while_sole_generation([&] {
     still_stable = (generation_epoch() == submit_epoch) && (shadow_version_.load() == gen_before);
@@ -2142,15 +2142,15 @@ flyx_seq_limits Engine::pass_limits(Session& s) const {
   return lim;
 }
 
-uint64_t Engine::prefill_loan_host_room() const {
+uint64_t Engine::prefill_borrow_host_room() const {
   const uint64_t os_room =
       plan::ResidencyFitter::host_room(os::host_memory(), opt_.host_reserved, opt_.ram_reserve, host_keep_profile());
   return std::min(host_ledger_.available(), os_room);
 }
 
-plan::LoanRequest Engine::prefill_loan_request(const plan::SessionPlan& session, int from, int to, int base_rows,
+plan::BorrowRequest Engine::prefill_borrow_request(const plan::SessionPlan& session, int from, int to, int base_rows,
                                                int max_rows, plan::PassTimes* pass_times) const {
-  plan::LoanRequest req;
+  plan::BorrowRequest req;
   int base_experts;
   {
     std::lock_guard<std::mutex> lock(plan_mu_);
@@ -2168,15 +2168,15 @@ plan::LoanRequest Engine::prefill_loan_request(const plan::SessionPlan& session,
   req.align = prefill_align_;
   req.max_rows = max_rows;
   req.free_vram = ledger_.available();
-  req.host_free = prefill_loan_host_room();
-  req.weights_at = loan_weights_fn(base_experts);
-  req.workspace_at = [this](int r) { return loan_workspace_at(r); };
+  req.host_free = prefill_borrow_host_room();
+  req.weights_at = borrow_weights_fn(base_experts);
+  req.workspace_at = [this](int r) { return borrow_workspace_at(r); };
   req.pass_times = pass_times;
   return req;
 }
 
 // Borrow-then-session lock acquisition shared by open_request,
-// end_prefill_loan, and settle_loan_return (rule 5). Order is recorded into
+// end_prefill_borrow, and settle_borrow_return (rule 5). Order is recorded into
 // bounded thread-local storage for the deterministic lock-order test.
 thread_local const char* Engine::lock_order_log_[Engine::kLockOrderDepth] = {};
 thread_local int Engine::lock_order_count_ = 0;
@@ -2188,13 +2188,13 @@ Engine::BorrowSessionLocks Engine::acquire_borrow_session_locks(bool wait) {
     if (lock_order_count_ < kLockOrderDepth) lock_order_log_[lock_order_count_++] = name;
   };
   if (wait) {
-    out.borrow = std::unique_lock<std::mutex>(loan_mu_);
+    out.borrow = std::unique_lock<std::mutex>(borrow_mu_);
     record("borrow");
     out.session = std::unique_lock<std::recursive_mutex>(session_mu_);
     record("session");
     return out;
   }
-  out.borrow = std::unique_lock<std::mutex>(loan_mu_, std::try_to_lock);
+  out.borrow = std::unique_lock<std::mutex>(borrow_mu_, std::try_to_lock);
   if (!out.borrow.owns_lock()) return out;
   record("borrow");
   out.session = std::unique_lock<std::recursive_mutex>(session_mu_, std::try_to_lock);
@@ -2208,7 +2208,7 @@ std::vector<std::string> Engine::recorded_lock_order_for_test() {
   return out;
 }
 
-std::function<std::optional<std::pair<uint64_t, uint64_t>>(int)> Engine::loan_weights_fn(int base_experts) const {
+std::function<std::optional<std::pair<uint64_t, uint64_t>>(int)> Engine::borrow_weights_fn(int base_experts) const {
   const auto base = plan_weights_at(base_experts);
   return [this, base, base_experts](int e) {
     auto w = plan_weights_at(e);
@@ -2218,31 +2218,31 @@ std::function<std::optional<std::pair<uint64_t, uint64_t>>(int)> Engine::loan_we
   };
 }
 
-int Engine::loan_weight_layers() const {
+int Engine::borrow_weight_layers() const {
   if (!model_) return -1;
   return model_->desc().n_blocks;
 }
 
-std::string Engine::loan_base_id(int layers, int experts, const flyx_seq_layout& layout, int rows) const {
+std::string Engine::base_split_id(int layers, int experts, const flyx_seq_layout& layout, int rows) const {
   // Identity only (D/H/S from the layout, no copies field there): the table
   // bills the real D/H/S from live seq_size; the engine binds this exact
-  // string as the lend's prior and the settle's comparison.
+  // string as the borrow's prior and the settle's comparison.
   return plan::format_candidate_id(layers, experts, layout.device_positions, 0, layout.strata_from,
                                    interfaces::PrefillOrder::pass_by_pass,
                                    interfaces::ColdExpertPath::gpu_reads_ram, std::nullopt, rows);
 }
 
-std::string Engine::loan_loaned_id(int layers, int experts, const flyx_seq_layout& layout, int rows) const {
-  // The lent placement: identical except the borrow target, so the ledger and
+std::string Engine::borrowed_split_id(int layers, int experts, const flyx_seq_layout& layout, int rows) const {
+  // The borrowed placement: identical except the borrow target, so the ledger and
   // telemetry tell the borrowed split from the recorded split it returns to.
-  // The value names the borrow ("lend"); L4 treats any present borrow_target
+  // The value names the borrow ("borrow"); L4 treats any present borrow_target
   // as a borrow quote.
   return plan::format_candidate_id(layers, experts, layout.device_positions, 0, layout.strata_from,
                                    interfaces::PrefillOrder::pass_by_pass,
-                                   interfaces::ColdExpertPath::gpu_reads_ram, std::optional<std::string>("lend"), rows);
+                                   interfaces::ColdExpertPath::gpu_reads_ram, std::optional<std::string>("borrow"), rows);
 }
 
-std::optional<plan::MemoryTable::AvailableMemory> Engine::loan_live_room() const {
+std::optional<plan::MemoryTable::AvailableMemory> Engine::borrow_live_room() const {
   if (!api_ || !bm_) return std::nullopt;
   flyx_memory_info m{};
   if (api_->memory(bm_, &m) != 0) return std::nullopt;
@@ -2289,7 +2289,7 @@ std::optional<plan::MemoryTable::AvailableMemory> Engine::loan_live_room() const
   return s;
 }
 
-std::optional<plan::MemoryTable> Engine::make_loan_table(const flyx_seq_layout& layout, int anchor_experts,
+std::optional<plan::MemoryTable> Engine::make_borrow_table(const flyx_seq_layout& layout, int anchor_experts,
                                                          bool zero_workspace, std::string* err) {
   auto refuse = [&](const std::string& reason) -> std::optional<plan::MemoryTable> {
     if (err) *err = reason;
@@ -2324,7 +2324,7 @@ std::optional<plan::MemoryTable> Engine::make_loan_table(const flyx_seq_layout& 
     }
   }
   plan::MemoryTable::Backend be;
-  be.resource_snapshot = [this]() -> std::optional<plan::MemoryTable::AvailableMemory> { return loan_live_room(); };
+  be.resource_snapshot = [this]() -> std::optional<plan::MemoryTable::AvailableMemory> { return borrow_live_room(); };
   be.seq_size = [this](const plan::QuoteRequest& rq) -> std::optional<flyx_seq_size> {
     if (!api_ || !api_->seq_size || !bm_) return std::nullopt;
     flyx_seq_size s{};
@@ -2356,7 +2356,7 @@ std::optional<plan::MemoryTable> Engine::make_loan_table(const flyx_seq_layout& 
     // total weights) refuses.
     if (e.draft_weights_bytes > e.weights_bytes) return std::nullopt;
     // Honest cold-expert bytes for this candidate's residency from the model
-    // description (per-expert bytes x lent experts x MoE layers, clamped
+    // description (per-expert bytes x borrowed experts x MoE layers, clamped
     // to the quoted offload total). The remainder is general (non-expert)
     // host weight bytes. Every byte stays backend-quoted (estimate + file).
     uint64_t cold = 0;
@@ -2396,9 +2396,9 @@ std::optional<plan::MemoryTable> Engine::make_loan_table(const flyx_seq_layout& 
                                     : e.offload_pinned_bytes + e.offload_pageable_bytes;
     const uint64_t general = host_total > cold ? host_total - cold : 0;
     if (general > 0) {
-      // L3-only pricing input for the loan bill: estimate-labeled terms
+      // L3-only pricing input for the borrow bill: estimate-labeled terms
       // over the general host bytes (L4 admission never reads them; it uses
-      // byte bills). PR 4 Step B prices loans through the L3 lent
+      // byte bills). PR 4 Step B prices borrows through the L3 borrowed
       // branch with measured traffic; until then the label stays estimate.
       using TP = plan::MemoryNeeded::CandidateQuote::Phase;
       using TU = plan::MemoryNeeded::CandidateQuote::BytesPer;
@@ -2415,13 +2415,13 @@ std::optional<plan::MemoryTable> Engine::make_loan_table(const flyx_seq_layout& 
   // the wide plan is already freed, so they quote zero honestly.
   be.workspace_quote = [this, zero_workspace](const plan::QuoteRequest& rq) -> std::optional<uint64_t> {
     if (zero_workspace) return uint64_t{0};
-    const uint64_t ws = loan_workspace_at(rq.rows_per_pass);
+    const uint64_t ws = borrow_workspace_at(rq.rows_per_pass);
     if (ws == 0) return std::nullopt;
     return ws;
   };
-  auto weights_at = loan_weights_fn(anchor_experts);
+  auto weights_at = borrow_weights_fn(anchor_experts);
   // Directional move bytes from backend-estimate-derived weights (the same
-  // source the loan prices): shrink frees device (download), grow restores
+  // source the borrow prices): shrink frees device (download), grow restores
   // it (upload). Unknown where either split has no estimate: the quote
   // refuses instead of guessing.
   be.move_bytes = [weights_at, anchor_experts](
@@ -2444,73 +2444,73 @@ std::optional<plan::MemoryTable> Engine::make_loan_table(const flyx_seq_layout& 
   return plan::MemoryTable(std::move(be), std::move(entries));
 }
 
-bool Engine::loan_isolated(std::string* reason) const {
-  if (!loan_.isolated.load(std::memory_order_acquire)) return false;
+bool Engine::borrow_isolated(std::string* reason) const {
+  if (!borrow_.isolated.load(std::memory_order_acquire)) return false;
   if (reason) {
-    std::lock_guard<std::mutex> lock(loan_mu_);
-    *reason = loan_.isolated_reason.empty() ? "prefill loan isolated: torn residency split"
-                                             : loan_.isolated_reason;
+    std::lock_guard<std::mutex> lock(borrow_mu_);
+    *reason = borrow_.isolated_reason.empty() ? "prefill borrow isolated: torn residency split"
+                                             : borrow_.isolated_reason;
   }
   return true;
 }
 
-Engine::LoanAttempt Engine::begin_prefill_loan_locked(Session& s, int from, int to, std::string* note) {
-  // Callers hold loan_mu_ then session_mu_ (acquire_borrow_session_locks).
-  if (loan_.isolated.load(std::memory_order_acquire)) {
-    if (note) *note = loan_.isolated_reason;
-    return LoanAttempt::kIsolated;
+Engine::BorrowAttempt Engine::begin_prefill_borrow_locked(Session& s, int from, int to, std::string* note) {
+  // Callers hold borrow_mu_ then session_mu_ (acquire_borrow_session_locks).
+  if (borrow_.isolated.load(std::memory_order_acquire)) {
+    if (note) *note = borrow_.isolated_reason;
+    return BorrowAttempt::kIsolated;
   }
-  if (!dyn_.on || !api_ || !api_->set_expert_residency || !s.seq()) return LoanAttempt::kNotApplied;
-  if (loan_.tainted) return LoanAttempt::kNotApplied;  // a torn move stood the loan machinery down
+  if (!dyn_.on || !api_ || !api_->set_expert_residency || !s.seq()) return BorrowAttempt::kNotApplied;
+  if (borrow_.tainted) return BorrowAttempt::kNotApplied;  // a torn move stood the borrow machinery down
   // A due return settles first in open_request, where no request is open.
-  if (loan_return_due()) return LoanAttempt::kNotApplied;
+  if (borrow_return_due()) return BorrowAttempt::kNotApplied;
   // Where request plans change the passes' width (dyn_.widths): no --prefill-chunk, and no layer-major passes that
-  // already widen them in the same memory (a loan's temporary plan runs its passes as one).
-  if (opt_.prefill_chunk > 0 || !dyn_.widths) return LoanAttempt::kNotApplied;
-  if (prefill_base() <= FLYX_MAX_ROWS) return LoanAttempt::kNotApplied;  // Class K: never merge <= FLYX_MAX_ROWS passes into > FLYX_MAX_ROWS
-  if (generations() != 1) return LoanAttempt::kNotApplied;            // sole active generation only
-  if (loan_.active.load(std::memory_order_acquire) || loan_.owner.load(std::memory_order_acquire))
-    return LoanAttempt::kNotApplied;
+  // already widen them in the same memory (a borrow's temporary plan runs its passes as one).
+  if (opt_.prefill_chunk > 0 || !dyn_.widths) return BorrowAttempt::kNotApplied;
+  if (prefill_base() <= FLYX_MAX_ROWS) return BorrowAttempt::kNotApplied;  // Class K: never merge <= FLYX_MAX_ROWS passes into > FLYX_MAX_ROWS
+  if (generations() != 1) return BorrowAttempt::kNotApplied;            // sole active generation only
+  if (borrow_.active.load(std::memory_order_acquire) || borrow_.owner.load(std::memory_order_acquire))
+    return BorrowAttempt::kNotApplied;
   // The session's own passes (Session::pass_rows: a sequence made before a plan widened them keeps its rows).
   const int base_rows = s.pass_rows();
-  if (to - from <= base_rows) return LoanAttempt::kNotApplied;
+  if (to - from <= base_rows) return BorrowAttempt::kNotApplied;
 
   // The device's pass cap and the session's own (CUDA: a pageable K/V layer's ring of slots holds a pass's rows
   // beside its recent window, some 2K at default options, where the device's is 16,384).
   const int max_rows = std::min({opt_.max_ctx, backend_max_prefill_rows(), pass_limits(s).max_rows});
-  if (max_rows <= base_rows) return LoanAttempt::kNotApplied;
+  if (max_rows <= base_rows) return BorrowAttempt::kNotApplied;
 
   // Probe residency availability before planning. A stopped backend is a
   // per-decision refusal (the request runs on the base plan), never a global
   // kill: dyn_ stays on.
   flyx_residency_cost probe{};
-  if (const int rc = api_->set_expert_residency(bm_, -1, &probe); rc != 0) return LoanAttempt::kNotApplied;
+  if (const int rc = api_->set_expert_residency(bm_, -1, &probe); rc != 0) return BorrowAttempt::kNotApplied;
 
   plan::PassTimes pass_times;
-  const auto req = prefill_loan_request(s.plan(), from, to, base_rows, max_rows, &pass_times);
+  const auto req = prefill_borrow_request(s.plan(), from, to, base_rows, max_rows, &pass_times);
   const int base_experts = req.base_point.experts;
-  if (base_experts < 0) return LoanAttempt::kNotApplied;
+  if (base_experts < 0) return BorrowAttempt::kNotApplied;
 
-  const plan::LoanChoice choice = plan::plan_prefill_loan(req);
+  const plan::BorrowChoice choice = plan::plan_prefill_borrow(req);
   if (!choice.go || choice.candidates.empty()) {
-    if (opt_.verbose && !choice.why.empty()) log::info("flyx: prefill loan skipped: %s", choice.why.c_str());
-    return LoanAttempt::kNotApplied;
+    if (opt_.verbose && !choice.why.empty()) log::info("flyx: prefill borrow skipped: %s", choice.why.c_str());
+    return BorrowAttempt::kNotApplied;
   }
 
   const flyx_seq_layout layout = s.plan().layout;
-  const int layers = loan_weight_layers();
-  if (layers <= 0) return LoanAttempt::kNotApplied;
+  const int layers = borrow_weight_layers();
+  if (layers <= 0) return BorrowAttempt::kNotApplied;
   // The recorded source split: the table bills the real bytes from live
-  // backend quotes; the engine binds this exact string as the lend's prior
+  // backend quotes; the engine binds this exact string as the borrow's prior
   // (and the settle compares against the recorded borrowed split).
-  const std::string base_id = loan_base_id(layers, base_experts, layout, base_rows);
+  const std::string base_id = base_split_id(layers, base_experts, layout, base_rows);
   flyx_memory_info base_mi{};
-  if (api_->memory(bm_, &base_mi) != 0) return LoanAttempt::kNotApplied;
+  if (api_->memory(bm_, &base_mi) != 0) return BorrowAttempt::kNotApplied;
   const uint64_t weights_before = base_mi.weights;
   const auto est_base = plan_weights_at(base_experts);
-  // Sole-request barrier: open_request holds loan_mu_ and session_mu_, so a
+  // Sole-request barrier: open_request holds borrow_mu_ and session_mu_, so a
   // Generation constructed concurrently on another thread cannot open a
-  // request or move residency while this lend runs (generations() counts
+  // request or move residency while this borrow runs (generations() counts
   // constructed Generation objects, not open backend requests). Check the
   // backend's authoritative request barrier (rc == 0 quiescent, rc == 2
   // stopped without an open request; rc == 1 means another request opened).
@@ -2520,19 +2520,19 @@ Engine::LoanAttempt Engine::begin_prefill_loan_locked(Session& s, int from, int 
     return rc == 0 || rc == 2;
   };
 
-  // L4 single path: every lend is a quoted, barrier-checked, fully re-validated
+  // L4 single path: every borrow is a quoted, barrier-checked, fully re-validated
   // apply_candidate ending in exactly one of the four states (rule 1: submitted
   // prefill work drains before a move). OOM takes the next (narrower)
   // candidate; any other refusal runs the request on the base plan; a torn
   // move isolates the split and fails the generation.
   for (const auto& cand : choice.candidates) {
-    const uint64_t quoted_ws = loan_workspace_at(cand.rows);
+    const uint64_t quoted_ws = borrow_workspace_at(cand.rows);
     if (quoted_ws == 0) continue;  // unmeasured width: never guessed
     std::string table_err;
-    auto table = make_loan_table(layout, base_experts, /*zero_workspace=*/false, &table_err);
+    auto table = make_borrow_table(layout, base_experts, /*zero_workspace=*/false, &table_err);
     if (!table) {
-      if (opt_.verbose) log::info("flyx: prefill loan skipped: %s", table_err.c_str());
-      return LoanAttempt::kNotApplied;
+      if (opt_.verbose) log::info("flyx: prefill borrow skipped: %s", table_err.c_str());
+      return BorrowAttempt::kNotApplied;
     }
     plan::QuoteRequest qr;
     qr.layout = layout;
@@ -2544,13 +2544,13 @@ Engine::LoanAttempt Engine::begin_prefill_loan_locked(Session& s, int from, int 
     qr.order = interfaces::PrefillOrder::pass_by_pass;
     qr.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
     qr.committed_sessions = 1;
-    qr.borrow_target = std::string("lend");
+    qr.borrow_target = std::string("borrow");
     qr.current_candidate_id = base_id;
-    qr.return_bytes = cand.lend_bytes;
+    qr.return_bytes = cand.borrow_bytes;
     std::string quote_err;
     auto quoted = table->memory_needed(qr, &quote_err);
     if (opt_.verbose && (!quoted || quoted->candidates.empty()))
-      log::info("flyx: prefill loan %d rows unquotable: %s", cand.rows, quote_err.c_str());
+      log::info("flyx: prefill borrow %d rows unquotable: %s", cand.rows, quote_err.c_str());
     if (!quoted || quoted->candidates.empty()) continue;  // backend cannot bill this width: try narrower
     const plan::MemoryNeeded::CandidateQuote& q = quoted->candidates.front();
 
@@ -2560,20 +2560,20 @@ Engine::LoanAttempt Engine::begin_prefill_loan_locked(Session& s, int from, int 
     }
     std::string check_err;
     if (!table->check_plan(q.quote_version, q.quote_id, barrier, &check_err)) {
-      if (opt_.verbose) log::info("flyx: prefill loan %d rows pre-check refused: %s", cand.rows, check_err.c_str());
+      if (opt_.verbose) log::info("flyx: prefill borrow %d rows pre-check refused: %s", cand.rows, check_err.c_str());
       continue;  // try narrower
     }
 
-    // The workspace admission is staged in the ledger AFTER the lend frees
+    // The workspace admission is staged in the ledger AFTER the borrow frees
     // its room: reserving pre-move could never succeed, since the room the
-    // workspace needs is what the lend frees. Every non-applied outcome
+    // workspace needs is what the borrow frees. Every non-applied outcome
     // releases it below. Both locks stay held from validation through the
     // move, so no other admission can spend the room in between.
     Lease staged_lease;
 
     flyx_plan* wide = nullptr;
     uint64_t actual_ws = 0;
-    uint64_t lent_weights = weights_before;
+    uint64_t borrowed_weights = weights_before;
     bool verified_move = false;
     int move_rc = 0;
     bool move_oom = false;
@@ -2625,11 +2625,11 @@ Engine::LoanAttempt Engine::begin_prefill_loan_locked(Session& s, int from, int 
         return true;
       }
       if (want_experts > base_experts) {
-        if (why) *why = "loan target residency exceeds base residency";
+        if (why) *why = "borrow target residency exceeds base residency";
         return false;
       }
       if (m.weights > weights_before) {
-        if (why) *why = "device weights increased on loan shrink";
+        if (why) *why = "device weights increased on borrow shrink";
         return false;
       }
       const uint64_t freed = weights_before - m.weights;
@@ -2671,7 +2671,7 @@ Engine::LoanAttempt Engine::begin_prefill_loan_locked(Session& s, int from, int 
       }
       return rrc;
     };
-    // Backend mechanics for the L4 move: loan, verify independent placement,
+    // Backend mechanics for the L4 move: borrow, verify independent placement,
     // lower temporary wide plan, and fit staged lease.
     // Returns 0 moved, 1 clean retryable refusal (old placement verified intact),
     // 2 stopped, other torn (L4 isolates).
@@ -2695,7 +2695,7 @@ Engine::LoanAttempt Engine::begin_prefill_loan_locked(Session& s, int from, int 
         return rc;
       }
       if (cand.experts != base_experts && expected_drop > 0 && cost.pages == 0) {
-        log::warn("flyx: prefill loan reported zero moved pages for %d -> %d experts (quoted drop %llu bytes): rolling back",
+        log::warn("flyx: prefill borrow reported zero moved pages for %d -> %d experts (quoted drop %llu bytes): rolling back",
                   base_experts, cand.experts, static_cast<unsigned long long>(expected_drop));
         if (restore_base() != 0) {
           move_rc = -1;
@@ -2708,7 +2708,7 @@ Engine::LoanAttempt Engine::begin_prefill_loan_locked(Session& s, int from, int 
       uint64_t obs_weights = 0;
       std::string obs_why;
       if (!observe_split(cand.experts, &obs_weights, &obs_why)) {
-        log::warn("flyx: prefill loan independent residency verification failed (%s): rolling back",
+        log::warn("flyx: prefill borrow independent residency verification failed (%s): rolling back",
                   obs_why.c_str());
         if (restore_base() != 0) {
           move_rc = -1;
@@ -2721,7 +2721,7 @@ Engine::LoanAttempt Engine::begin_prefill_loan_locked(Session& s, int from, int 
       if (obs_weights != weights_before) {
         std::string why;
         if (!plan_follow_weights(obs_weights, &why)) {
-          log::warn("flyx: the weights' lease after a loan: %s", why.c_str());
+          log::warn("flyx: the weights' lease after a borrow: %s", why.c_str());
           if (restore_base() != 0) {
             move_rc = -1;
             return -1;
@@ -2731,7 +2731,7 @@ Engine::LoanAttempt Engine::begin_prefill_loan_locked(Session& s, int from, int 
         }
       }
       move_ms = cost.ms;
-      lent_weights = obs_weights;
+      borrowed_weights = obs_weights;
       verified_move = true;
 
       flyx_memory_info wbefore{};
@@ -2754,7 +2754,7 @@ Engine::LoanAttempt Engine::begin_prefill_loan_locked(Session& s, int from, int 
       if (lrc != 0 || !w) {
         if (w) api_->plan_free(w);
         move_oom = (lrc == FLYX_ERR_OOM);
-        // Lowering failed: restore the base split where the lend moved, then
+        // Lowering failed: restore the base split where the borrow moved, then
         // refuse cleanly (narrower), unless the restore itself tore.
         if (cand.experts != base_experts && restore_base() != 0) {
           move_rc = -1;
@@ -2769,7 +2769,7 @@ Engine::LoanAttempt Engine::begin_prefill_loan_locked(Session& s, int from, int 
       note_workspace(double(actual), wall_alloc, -1);
       if (actual > 0) {
         std::lock_guard<std::mutex> lock(plan_mu_);
-        dyn_.loan_ws_at[cand.rows] = actual;
+        dyn_.borrow_ws_at[cand.rows] = actual;
       }
       if (actual > quoted_ws) {
         // Over the quoted workspace: refuse cleanly (restore + narrower),
@@ -2781,18 +2781,18 @@ Engine::LoanAttempt Engine::begin_prefill_loan_locked(Session& s, int from, int 
         }
         verified_move = false;
         if (opt_.verbose)
-          log::info("flyx: prefill loan %d rows over quote (%.2f GB actual, %.2f GB quoted); trying narrower",
+          log::info("flyx: prefill borrow %d rows over quote (%.2f GB actual, %.2f GB quoted); trying narrower",
                     cand.rows, double(actual) / 1e9, double(quoted_ws) / 1e9);
         move_rc = 1;
         move_retry = true;
         return 1;
       }
-      const uint64_t lent_actual = weights_before > lent_weights ? weights_before - lent_weights : 0;
-      // Admit the workspace in the ledger now that the lend freed its room.
+      const uint64_t lent_actual = weights_before > borrowed_weights ? weights_before - borrowed_weights : 0;
+      // Admit the workspace in the ledger now that the borrow freed its room.
       {
         std::string reserve_err;
         Lease admitted =
-            ledger_.reserve("workspace", "prefill_loan", std::max(actual, lent_actual), &reserve_err);
+            ledger_.reserve("workspace", "prefill_borrow", std::max(actual, lent_actual), &reserve_err);
         if (!admitted) {
           const double tf0 = os::now_ms();
           api_->plan_free(std::exchange(w, nullptr));
@@ -2803,7 +2803,7 @@ Engine::LoanAttempt Engine::begin_prefill_loan_locked(Session& s, int from, int 
           }
           verified_move = false;
           if (opt_.verbose)
-            log::info("flyx: prefill loan %d rows exceeded the memory budget; trying narrower candidate", cand.rows);
+            log::info("flyx: prefill borrow %d rows exceeded the memory budget; trying narrower candidate", cand.rows);
           move_rc = 1;
           move_retry = true;
           return 1;
@@ -2852,7 +2852,7 @@ Engine::LoanAttempt Engine::begin_prefill_loan_locked(Session& s, int from, int 
     };
     backend.verify_new = [&]() -> bool {
       uint64_t obs_w = 0;
-      return verified_move && observe_split(cand.experts, &obs_w, nullptr) && obs_w == lent_weights;
+      return verified_move && observe_split(cand.experts, &obs_w, nullptr) && obs_w == borrowed_weights;
     };
     backend.barrier_held = barrier;
     backend.move = [&]() -> int {
@@ -2861,7 +2861,7 @@ Engine::LoanAttempt Engine::begin_prefill_loan_locked(Session& s, int from, int 
       return rc;
     };
     backend.snapshot = [&]() -> std::optional<plan::ApplyBackend::Snapshot> {
-      const auto room = loan_live_room();
+      const auto room = borrow_live_room();
       if (!room) return std::nullopt;
       plan::ApplyBackend::Snapshot snap;
       const bool moved = *moved_flag;
@@ -2877,7 +2877,7 @@ Engine::LoanAttempt Engine::begin_prefill_loan_locked(Session& s, int from, int 
           snap.candidate.device_bytes = obs_w;
         }
       } else {
-        if (!verified_move || !observe_split(cand.experts, &obs_w, nullptr) || obs_w != lent_weights) {
+        if (!verified_move || !observe_split(cand.experts, &obs_w, nullptr) || obs_w != borrowed_weights) {
           snap.candidate.present = false;
         } else {
           snap.quote_version = q.quote_version + 1;
@@ -2897,46 +2897,46 @@ Engine::LoanAttempt Engine::begin_prefill_loan_locked(Session& s, int from, int 
     const plan::ApplyResult res = plan::apply_candidate(areq, backend);
     if (res.status == plan::ApplyStatus::applied) {
       note_weight_bytes(base_experts, weights_before);
-      note_weight_bytes(cand.experts, lent_weights);
+      note_weight_bytes(cand.experts, borrowed_weights);
       note_page_price(base_experts, cand.experts, move_ms);
       {
         std::lock_guard<std::mutex> lock(plan_mu_);
         dyn_.experts = cand.experts;
       }
-      const uint64_t lent_actual = weights_before > lent_weights ? weights_before - lent_weights : 0;
-      loan_.wide_plan = std::exchange(wide, nullptr);
-      loan_.wide_chunk = cand.rows;
-      loan_.base_experts = base_experts;
-      loan_.current_experts = cand.experts;
-      loan_.base_weights = weights_before;
-      loan_.lent_weights = lent_weights;
-      loan_.lend_bytes = lent_actual;
-      loan_.ws_bytes = actual_ws;
-      loan_.workspace_lease = std::move(staged_lease);
-      loan_.applied_borrow = q;
-      loan_.applied_source_layout = layout;
-      loan_.applied_base_rows = base_rows;
-      loan_.return_fence_bytes.store(0, std::memory_order_release);
-      loan_.yield_requested.store(false, std::memory_order_release);
-      loan_.tainted = false;
-      loan_.owner.store(&s, std::memory_order_release);
-      loan_.active.store(true, std::memory_order_release);
+      const uint64_t lent_actual = weights_before > borrowed_weights ? weights_before - borrowed_weights : 0;
+      borrow_.wide_plan = std::exchange(wide, nullptr);
+      borrow_.wide_chunk = cand.rows;
+      borrow_.base_experts = base_experts;
+      borrow_.current_experts = cand.experts;
+      borrow_.base_weights = weights_before;
+      borrow_.borrowed_weights = borrowed_weights;
+      borrow_.borrow_bytes = lent_actual;
+      borrow_.ws_bytes = actual_ws;
+      borrow_.workspace_lease = std::move(staged_lease);
+      borrow_.applied_borrow = q;
+      borrow_.applied_source_layout = layout;
+      borrow_.applied_base_rows = base_rows;
+      borrow_.return_fence_bytes.store(0, std::memory_order_release);
+      borrow_.yield_requested.store(false, std::memory_order_release);
+      borrow_.tainted = false;
+      borrow_.owner.store(&s, std::memory_order_release);
+      borrow_.active.store(true, std::memory_order_release);
       if (opt_.verbose)
-        log::info("flyx: prefill loan: %d -> %d rows, %d -> %d experts (%.2f GB ws, %.2f GB lent; est %.0f -> %.0f ms)",
+        log::info("flyx: prefill borrow: %d -> %d rows, %d -> %d experts (%.2f GB ws, %.2f GB borrowed; est %.0f -> %.0f ms)",
                   base_rows, cand.rows, base_experts, cand.experts, double(actual_ws) / 1e9,
-                  double(loan_.lend_bytes) / 1e9, choice.base_ms, cand.total_ms);
+                  double(borrow_.borrow_bytes) / 1e9, choice.base_ms, cand.total_ms);
       if (note) {
         char buf[192];
-        std::snprintf(buf, sizeof buf, "prefill loan: %d -> %d rows, %d -> %d experts (%.2f GB ws, %.2f GB lent)",
+        std::snprintf(buf, sizeof buf, "prefill borrow: %d -> %d rows, %d -> %d experts (%.2f GB ws, %.2f GB borrowed)",
                       base_rows, cand.rows, base_experts, cand.experts, double(actual_ws) / 1e9,
-                      double(loan_.lend_bytes) / 1e9);
+                      double(borrow_.borrow_bytes) / 1e9);
         *note = buf;
       }
       if (plan::use_new_planner()) {
         ++shadow_version_;
         if (plan_shadow_) plan_shadow_->advance_shadow_version();
       }
-      return LoanAttempt::kApplied;
+      return BorrowAttempt::kApplied;
     }
     if (wide) {
       const double tf0 = os::now_ms();
@@ -2945,117 +2945,117 @@ Engine::LoanAttempt Engine::begin_prefill_loan_locked(Session& s, int from, int 
     }
     // staged_lease releases here on every non-applied outcome.
     if (res.status == plan::ApplyStatus::isolated) {
-      isolate_plan_residency("prefill loan isolated: " + res.reason);
-      loan_.return_fence_bytes.store(0, std::memory_order_release);
-      loan_.active.store(false, std::memory_order_release);
-      loan_.owner.store(nullptr, std::memory_order_release);
-      loan_.yield_requested.store(false, std::memory_order_release);
-      loan_.applied_borrow.reset();
-      loan_.applied_source_layout.reset();
-      loan_.applied_base_rows = 0;
-      loan_.base_experts = -1;
-      loan_.current_experts = -1;
-      loan_.base_weights = 0;
-      loan_.lent_weights = 0;
-      loan_.lend_bytes = 0;
-      loan_.ws_bytes = 0;
-      log::error("flyx: %s", loan_.isolated_reason.c_str());
-      if (note) *note = loan_.isolated_reason;
-      return LoanAttempt::kIsolated;
+      isolate_plan_residency("prefill borrow isolated: " + res.reason);
+      borrow_.return_fence_bytes.store(0, std::memory_order_release);
+      borrow_.active.store(false, std::memory_order_release);
+      borrow_.owner.store(nullptr, std::memory_order_release);
+      borrow_.yield_requested.store(false, std::memory_order_release);
+      borrow_.applied_borrow.reset();
+      borrow_.applied_source_layout.reset();
+      borrow_.applied_base_rows = 0;
+      borrow_.base_experts = -1;
+      borrow_.current_experts = -1;
+      borrow_.base_weights = 0;
+      borrow_.borrowed_weights = 0;
+      borrow_.borrow_bytes = 0;
+      borrow_.ws_bytes = 0;
+      log::error("flyx: %s", borrow_.isolated_reason.c_str());
+      if (note) *note = borrow_.isolated_reason;
+      return BorrowAttempt::kIsolated;
     }
     if (move_oom || move_retry) {
       if (move_oom && opt_.verbose) {
         const char* why = api_->last_error ? api_->last_error() : nullptr;
-        log::info("flyx: prefill loan %d rows OOM (%.2f GB workspace estimated, %.2f GB lent estimated): %s; "
+        log::info("flyx: prefill borrow %d rows OOM (%.2f GB workspace estimated, %.2f GB borrowed estimated): %s; "
                   "trying narrower candidate",
-                  cand.rows, double(cand.ws_bytes) / 1e9, double(cand.lend_bytes) / 1e9,
+                  cand.rows, double(cand.ws_bytes) / 1e9, double(cand.borrow_bytes) / 1e9,
                   why && *why ? why : "no reason given");
       }
       continue;  // OOM or ledger room: take the next candidate
     }
     if (opt_.verbose && !res.reason.empty())
-      log::info("flyx: prefill loan %d rows refused (%s)", cand.rows, res.reason.c_str());
-    return LoanAttempt::kNotApplied;  // rejected (or unexpected return_later): the request runs on the base plan
+      log::info("flyx: prefill borrow %d rows refused (%s)", cand.rows, res.reason.c_str());
+    return BorrowAttempt::kNotApplied;  // rejected (or unexpected return_later): the request runs on the base plan
   }
-  return LoanAttempt::kNotApplied;
+  return BorrowAttempt::kNotApplied;
 }
 
-std::optional<int> Engine::open_request(Session& s, int from, int to, bool wait, bool* loaned, std::string* note) {
-  // Hold the lock through both the potential settle, the potential lend, and
-  // the boundary, borrow-then-session (rule 5). Another thread can be lending
+std::optional<int> Engine::open_request(Session& s, int from, int to, bool wait, bool* borrowed, std::string* note) {
+  // Hold the lock through both the potential settle, the potential borrow, and
+  // the boundary, borrow-then-session (rule 5). Another thread can be borrowing
   // or returning pages before this request reaches admission, even when the
   // scheduler's earlier owner check passed.
   BorrowSessionLocks locks = acquire_borrow_session_locks(wait);
   if (!locks.session.owns_lock()) return std::nullopt;
-  *loaned = false;
-  if (loan_.isolated.load(std::memory_order_acquire)) {
-    if (note) *note = loan_.isolated_reason;
-    s.discard_after_isolation(loan_.isolated_reason);
+  *borrowed = false;
+  if (borrow_.isolated.load(std::memory_order_acquire)) {
+    if (note) *note = borrow_.isolated_reason;
+    s.discard_after_isolation(borrow_.isolated_reason);
     return FLYX_ERR_DEVICE;
   }
-  if (loan_held_elsewhere(s)) {
-    request_loan_yield();
+  if (borrow_held_elsewhere(s)) {
+    request_borrow_yield();
     return std::nullopt;
   }
   if (borrow_return_due()) {
     // A return the last close could not make comes first (no request is open here).
     std::string settle_note;
-    const SettleAttempt settle = settle_loan_via_l4_locked(false, prefill_chunk_, &settle_note);
+    const SettleAttempt settle = settle_borrow_via_l4_locked(false, prefill_chunk_, &settle_note);
     if (settle == SettleAttempt::kIsolated) {
-      if (note) *note = loan_.isolated_reason;
-      s.discard_after_isolation(loan_.isolated_reason);
+      if (note) *note = borrow_.isolated_reason;
+      s.discard_after_isolation(borrow_.isolated_reason);
       return FLYX_ERR_DEVICE;
     }
     if (settle != SettleAttempt::kApplied) return std::nullopt;
   }
   if (from < to) {
-    const LoanAttempt attempt = begin_prefill_loan_locked(s, from, to, note);
-    if (attempt == LoanAttempt::kIsolated) {
-      s.discard_after_isolation(loan_.isolated_reason);
+    const BorrowAttempt attempt = begin_prefill_borrow_locked(s, from, to, note);
+    if (attempt == BorrowAttempt::kIsolated) {
+      s.discard_after_isolation(borrow_.isolated_reason);
       return FLYX_ERR_DEVICE;
     }
-    *loaned = (attempt == LoanAttempt::kApplied);
+    *borrowed = (attempt == BorrowAttempt::kApplied);
   }
   // Null-safe for tests driving admission on an unloaded engine; loaded
   // engines always have api_ here (identical behavior when loaded).
   return api_ && api_->request_boundary ? api_->request_boundary(s.seq(), 1) : 0;
 }
 
-// Settles a due loan return through L4 settle_return (rule 2: the
+// Settles a due borrow return through L4 settle_return (rule 2: the
 // sole-request barrier lets the request's own return through; pages stay
-// lent while another request is open, recorded as return_later). Callers hold
-// loan_mu_ then session_mu_.
-Engine::SettleAttempt Engine::settle_loan_via_l4_locked(bool another_request_open, int rows, std::string* note) {
-  if (loan_.isolated.load(std::memory_order_acquire)) {
-    if (note) *note = loan_.isolated_reason;
+// borrowed while another request is open, recorded as return_later). Callers hold
+// borrow_mu_ then session_mu_.
+Engine::SettleAttempt Engine::settle_borrow_via_l4_locked(bool another_request_open, int rows, std::string* note) {
+  if (borrow_.isolated.load(std::memory_order_acquire)) {
+    if (note) *note = borrow_.isolated_reason;
     return SettleAttempt::kIsolated;
   }
-  // Called only when pages are out (end_prefill_loan with a lent split) or
-  // when a return is due (open_request/settle_loan_return after a deferral).
-  // Both the recorded split/fence and the loaner's exact source layout come
-  // from the applied loan, never from an incoming session or budget layout.
-  const int base = loan_.base_experts;
-  const std::string loaned_id =
-      loan_.applied_borrow ? loan_.applied_borrow->candidate_id : std::string();
-  const uint64_t fence = loan_.applied_borrow && loan_.applied_borrow->return_bytes
-                             ? *loan_.applied_borrow->return_bytes
+  // Called only when pages are out (end_prefill_borrow with a borrowed split) or
+  // when a return is due (open_request/settle_borrow_return after a deferral).
+  // Both the recorded split/fence and the borrower's exact source layout come
+  // from the applied borrow, never from an incoming session or budget layout.
+  const int base = borrow_.base_experts;
+  const std::string borrowed_id =
+      borrow_.applied_borrow ? borrow_.applied_borrow->candidate_id : std::string();
+  const uint64_t fence = borrow_.applied_borrow && borrow_.applied_borrow->return_bytes
+                             ? *borrow_.applied_borrow->return_bytes
                              : 0;
-  if (base < 0 || loaned_id.empty() || fence == 0 || !loan_.applied_source_layout.has_value()) {
-    if (note) *note = "loan return inconsistent: no recorded split or source layout to settle";
+  if (base < 0 || borrowed_id.empty() || fence == 0 || !borrow_.applied_source_layout.has_value()) {
+    if (note) *note = "borrow return inconsistent: no recorded split or source layout to settle";
     return SettleAttempt::kDeferred;  // cannot settle blind: retry at the next boundary
   }
-  const flyx_seq_layout layout = *loan_.applied_source_layout;
-  const int settle_rows = loan_.applied_base_rows > 0 ? loan_.applied_base_rows : rows;
-  const int layers = loan_weight_layers();
+  const flyx_seq_layout layout = *borrow_.applied_source_layout;
+  const int settle_rows = borrow_.applied_base_rows > 0 ? borrow_.applied_base_rows : rows;
+  const int layers = borrow_weight_layers();
   if (layers <= 0) return SettleAttempt::kDeferred;
   std::string table_err;
   // A settle needs no new pass buffers (the wide plan is already freed), so
   // the workspace quotes zero honestly instead of billing the shared buffers.
-  auto table = make_loan_table(layout, loan_.current_experts, /*zero_workspace=*/true, &table_err);
+  auto table = make_borrow_table(layout, borrow_.current_experts, /*zero_workspace=*/true, &table_err);
   if (!table) return SettleAttempt::kDeferred;
   plan::QuoteRequest qr;
   qr.layout = layout;
-  qr.source_layout = layout;  // loaner's recorded source layout, never incoming session's
+  qr.source_layout = layout;  // borrower's recorded source layout, never incoming session's
   qr.gpu_layers = layers;
   qr.gpu_experts_per_layer = base;
   qr.rows_per_pass = settle_rows > 0 ? settle_rows : 1;
@@ -3064,7 +3064,7 @@ Engine::SettleAttempt Engine::settle_loan_via_l4_locked(bool another_request_ope
   qr.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
   qr.committed_sessions = 1;
   qr.borrow_target = std::nullopt;
-  qr.current_candidate_id = loaned_id;
+  qr.current_candidate_id = borrowed_id;
   qr.return_bytes = fence;
   std::string quote_err;
   auto quoted = table->memory_needed(qr, &quote_err);
@@ -3096,7 +3096,7 @@ Engine::SettleAttempt Engine::settle_loan_via_l4_locked(bool another_request_ope
       if (api_->plan_facts(bm_, &pf) != 0) return false;
       if (!plan_facts_matches_experts(pf, want_experts, nullptr, &pf_observed)) return false;
     }
-    if (want_experts == base && base > loan_.current_experts && m.weights <= loan_.lent_weights && !pf_observed) {
+    if (want_experts == base && base > borrow_.current_experts && m.weights <= borrow_.borrowed_weights && !pf_observed) {
       return false;
     }
     if (out_weights) *out_weights = m.weights;
@@ -3105,8 +3105,8 @@ Engine::SettleAttempt Engine::settle_loan_via_l4_locked(bool another_request_ope
 
   plan::ApplyRequest areq;
   areq.current.present = true;
-  areq.current.candidate_id = loaned_id;
-  areq.current.device_bytes = loan_.lent_weights;
+  areq.current.candidate_id = borrowed_id;
+  areq.current.device_bytes = borrow_.borrowed_weights;
   areq.desired.present = true;
   areq.desired.candidate_id = q.candidate_id;
   areq.desired.device_bytes = q.device_bytes;
@@ -3120,10 +3120,10 @@ Engine::SettleAttempt Engine::settle_loan_via_l4_locked(bool another_request_ope
   plan::ApplyBackend backend;
   backend.memory_table = &table.value();
   backend.verify_old = [&]() -> bool {
-    return verify_split(loan_.current_experts, loan_.lent_weights, nullptr);
+    return verify_split(borrow_.current_experts, borrow_.borrowed_weights, nullptr);
   };
   backend.verify_new = [&]() -> bool {
-    return *moved_flag && verify_split(base, loan_.base_weights, nullptr);
+    return *moved_flag && verify_split(base, borrow_.base_weights, nullptr);
   };
   // Sole open request's own return goes through even where idle Generation
   // objects exist (E constructs B before A's end to prove it waits): what
@@ -3140,25 +3140,25 @@ Engine::SettleAttempt Engine::settle_loan_via_l4_locked(bool another_request_ope
       // OOM moved nothing: same, still due. Other negatives with pages out
       // tear (L4 isolates); without moved pages the return is still due.
       if (rc != 1 && rc != 2 && rc != FLYX_ERR_OOM) {
-        if (!verify_split(loan_.current_experts, loan_.lent_weights, nullptr)) return rc;
+        if (!verify_split(borrow_.current_experts, borrow_.borrowed_weights, nullptr)) return rc;
         return 1;
       }
       return rc == FLYX_ERR_OOM ? 1 : rc;
     }
-    if (base != loan_.current_experts && loan_.base_weights != loan_.lent_weights && cost.pages == 0) {
-      log::warn("flyx: prefill loan return reported zero moved pages for %d -> %d experts", loan_.current_experts,
+    if (base != borrow_.current_experts && borrow_.base_weights != borrow_.borrowed_weights && cost.pages == 0) {
+      log::warn("flyx: prefill borrow return reported zero moved pages for %d -> %d experts", borrow_.current_experts,
                 base);
       return -1;
     }
     uint64_t after_weights = 0;
-    if (!verify_split(base, loan_.base_weights, &after_weights)) {
-      log::warn("flyx: prefill loan return contradicted expected base split %d experts / %llu bytes", base,
-                static_cast<unsigned long long>(loan_.base_weights));
+    if (!verify_split(base, borrow_.base_weights, &after_weights)) {
+      log::warn("flyx: prefill borrow return contradicted expected base split %d experts / %llu bytes", base,
+                static_cast<unsigned long long>(borrow_.base_weights));
       return -1;
     }
     std::string why;
-    if (after_weights != loan_.lent_weights && !plan_follow_weights(after_weights, &why)) {
-      log::warn("flyx: the weights' lease after a loan return: %s", why.c_str());
+    if (after_weights != borrow_.borrowed_weights && !plan_follow_weights(after_weights, &why)) {
+      log::warn("flyx: the weights' lease after a borrow return: %s", why.c_str());
       return -1;  // torn: L4 isolates
     }
     move_ms = cost.ms;
@@ -3166,23 +3166,23 @@ Engine::SettleAttempt Engine::settle_loan_via_l4_locked(bool another_request_ope
     return 0;
   };
   backend.snapshot = [&]() -> std::optional<plan::ApplyBackend::Snapshot> {
-    const auto room = loan_live_room();
+    const auto room = borrow_live_room();
     if (!room) return std::nullopt;
     plan::ApplyBackend::Snapshot snap;
     const bool moved = *moved_flag;
     uint64_t obs_w = 0;
     if (!moved) {
-      if (!verify_split(loan_.current_experts, loan_.lent_weights, &obs_w)) {
+      if (!verify_split(borrow_.current_experts, borrow_.borrowed_weights, &obs_w)) {
         snap.candidate.present = false;
       } else {
         snap.quote_version = q.quote_version;
         snap.quote_id = q.quote_id;
         snap.candidate.present = true;
-        snap.candidate.candidate_id = loaned_id;
+        snap.candidate.candidate_id = borrowed_id;
         snap.candidate.device_bytes = obs_w;
       }
     } else {
-      if (!verify_split(base, loan_.base_weights, &obs_w)) {
+      if (!verify_split(base, borrow_.base_weights, &obs_w)) {
         snap.candidate.present = false;
       } else {
         snap.quote_version = q.quote_version + 1;
@@ -3201,20 +3201,20 @@ Engine::SettleAttempt Engine::settle_loan_via_l4_locked(bool another_request_ope
 
   const plan::ApplyResult res = plan::settle_return(areq, backend);
   if (res.status == plan::ApplyStatus::applied) {
-    note_page_price(loan_.current_experts, base, move_ms);
+    note_page_price(borrow_.current_experts, base, move_ms);
     {
       std::lock_guard<std::mutex> lock(plan_mu_);
       dyn_.experts = base;
     }
-    loan_.base_experts = -1;
-    loan_.current_experts = -1;
-    loan_.base_weights = 0;
-    loan_.lent_weights = 0;
-    loan_.lend_bytes = 0;
-    loan_.return_fence_bytes.store(0, std::memory_order_release);
-    loan_.applied_borrow.reset();
-    loan_.applied_source_layout.reset();
-    loan_.applied_base_rows = 0;
+    borrow_.base_experts = -1;
+    borrow_.current_experts = -1;
+    borrow_.base_weights = 0;
+    borrow_.borrowed_weights = 0;
+    borrow_.borrow_bytes = 0;
+    borrow_.return_fence_bytes.store(0, std::memory_order_release);
+    borrow_.applied_borrow.reset();
+    borrow_.applied_source_layout.reset();
+    borrow_.applied_base_rows = 0;
     if (opt_.verbose)
       log::info("flyx: prefill borrow return settled: restored %d experts", base);
     if (note) {
@@ -3229,25 +3229,25 @@ Engine::SettleAttempt Engine::settle_loan_via_l4_locked(bool another_request_ope
     return SettleAttempt::kApplied;
   }
   if (res.status == plan::ApplyStatus::isolated) {
-    isolate_plan_residency("prefill loan return isolated: " + res.reason);
-    loan_.return_fence_bytes.store(0, std::memory_order_release);
-    loan_.active.store(false, std::memory_order_release);
-    loan_.owner.store(nullptr, std::memory_order_release);
-    loan_.yield_requested.store(false, std::memory_order_release);
-    loan_.applied_borrow.reset();
-    loan_.applied_source_layout.reset();
-    loan_.applied_base_rows = 0;
-    loan_.base_experts = -1;
-    loan_.current_experts = -1;
-    loan_.base_weights = 0;
-    loan_.lent_weights = 0;
-    loan_.lend_bytes = 0;
-    loan_.ws_bytes = 0;
-    log::error("flyx: %s", loan_.isolated_reason.c_str());
-    if (note) *note = loan_.isolated_reason;
+    isolate_plan_residency("prefill borrow return isolated: " + res.reason);
+    borrow_.return_fence_bytes.store(0, std::memory_order_release);
+    borrow_.active.store(false, std::memory_order_release);
+    borrow_.owner.store(nullptr, std::memory_order_release);
+    borrow_.yield_requested.store(false, std::memory_order_release);
+    borrow_.applied_borrow.reset();
+    borrow_.applied_source_layout.reset();
+    borrow_.applied_base_rows = 0;
+    borrow_.base_experts = -1;
+    borrow_.current_experts = -1;
+    borrow_.base_weights = 0;
+    borrow_.borrowed_weights = 0;
+    borrow_.borrow_bytes = 0;
+    borrow_.ws_bytes = 0;
+    log::error("flyx: %s", borrow_.isolated_reason.c_str());
+    if (note) *note = borrow_.isolated_reason;
     return SettleAttempt::kIsolated;
   }
-  // return_later (pages stay lent, fence intact) or rejected (peak does not
+  // return_later (pages stay borrowed, fence intact) or rejected (peak does not
   // fit yet): the return stays due, retried at the next boundary or close.
   if (opt_.verbose)
     log::info("flyx: prefill borrow return deferred (%s)", res.reason.c_str());
@@ -3255,8 +3255,8 @@ Engine::SettleAttempt Engine::settle_loan_via_l4_locked(bool another_request_ope
   return SettleAttempt::kDeferred;
 }
 
-bool Engine::end_prefill_loan(Session& s, bool inside_request) {
-  if (!owns_prefill_loan(s)) return !loan_.isolated.load(std::memory_order_acquire);
+bool Engine::end_prefill_borrow(Session& s, bool inside_request) {
+  if (!owns_prefill_borrow(s)) return !borrow_.isolated.load(std::memory_order_acquire);
   BorrowSessionLocks locks = acquire_borrow_session_locks(true);
 
   // Rule 1: drain submitted prefill work before the move.
@@ -3268,61 +3268,61 @@ bool Engine::end_prefill_loan(Session& s, bool inside_request) {
   // workspace is not needed past prefill, while the return space stays fenced
   // (never a scope-guard lease).
   double wall_free = 0;
-  if (loan_.wide_plan) {
+  if (borrow_.wide_plan) {
     const double tf0 = os::now_ms();
-    api_->plan_free(loan_.wide_plan);
+    api_->plan_free(borrow_.wide_plan);
     wall_free = os::now_ms() - tf0;
-    loan_.wide_plan = nullptr;
-    note_workspace(double(loan_.ws_bytes), -1, wall_free);
+    borrow_.wide_plan = nullptr;
+    note_workspace(double(borrow_.ws_bytes), -1, wall_free);
   }
-  loan_.workspace_lease.release();
-  const int base_experts = loan_.base_experts;
-  const int from_experts = loan_.current_experts;
-  const bool had_lent = base_experts >= 0 && from_experts != base_experts;
+  borrow_.workspace_lease.release();
+  const int base_experts = borrow_.base_experts;
+  const int from_experts = borrow_.current_experts;
+  const bool had_borrowed = base_experts >= 0 && from_experts != base_experts;
 
-  loan_.wide_chunk = 0;
-  loan_.lend_bytes = 0;
-  loan_.ws_bytes = 0;
+  borrow_.wide_chunk = 0;
+  borrow_.borrow_bytes = 0;
+  borrow_.ws_bytes = 0;
 
   SettleAttempt settle = SettleAttempt::kApplied;
-  if (had_lent) {
+  if (had_borrowed) {
     // The barrier lets the sole open request's own return through; with
-    // another request open the L4 barrier refuses and the pages stay lent
+    // another request open the L4 barrier refuses and the pages stay borrowed
     // until the last open request closes (return_later).
     const bool another = inside_request && api_ && api_->request_boundary && s.seq() &&
                          api_->request_boundary(s.seq(), 2) != 0;
     std::string settle_note;
-    settle = settle_loan_via_l4_locked(another, prefill_chunk_, &settle_note);
+    settle = settle_borrow_via_l4_locked(another, prefill_chunk_, &settle_note);
     if (settle == SettleAttempt::kDeferred) {
       // The return stays due with the L2-quoted fence intact (never a
       // scope-guard lease): admission cannot spend it, and the close that
       // frees the last request settles it.
-      if (loan_.applied_borrow && loan_.applied_borrow->return_bytes) {
-        loan_.return_fence_bytes.store(*loan_.applied_borrow->return_bytes, std::memory_order_release);
+      if (borrow_.applied_borrow && borrow_.applied_borrow->return_bytes) {
+        borrow_.return_fence_bytes.store(*borrow_.applied_borrow->return_bytes, std::memory_order_release);
       }
       std::lock_guard<std::mutex> lock(plan_mu_);
       dyn_.experts = from_experts;  // what the device holds until the return is made
     }
   } else {
-    loan_.return_fence_bytes.store(0, std::memory_order_release);
-    loan_.applied_borrow.reset();
-    loan_.applied_source_layout.reset();
-    loan_.applied_base_rows = 0;
-    loan_.base_experts = -1;
-    loan_.current_experts = -1;
-    loan_.base_weights = 0;
-    loan_.lent_weights = 0;
+    borrow_.return_fence_bytes.store(0, std::memory_order_release);
+    borrow_.applied_borrow.reset();
+    borrow_.applied_source_layout.reset();
+    borrow_.applied_base_rows = 0;
+    borrow_.base_experts = -1;
+    borrow_.current_experts = -1;
+    borrow_.base_weights = 0;
+    borrow_.borrowed_weights = 0;
   }
 
   if (opt_.verbose && settle != SettleAttempt::kIsolated)
-    log::info("flyx: prefill loan ended: %s %d -> %d experts",
+    log::info("flyx: prefill borrow ended: %s %d -> %d experts",
               settle == SettleAttempt::kApplied ? "returned" : "return deferred (another request open)",
               from_experts, base_experts);
 
   // Publish the end after the barrier and grow, so advance() can keep waiting without blocking the scheduler.
-  loan_.yield_requested.store(false, std::memory_order_release);
-  loan_.active.store(false, std::memory_order_release);
-  loan_.owner.store(nullptr, std::memory_order_release);
+  borrow_.yield_requested.store(false, std::memory_order_release);
+  borrow_.active.store(false, std::memory_order_release);
+  borrow_.owner.store(nullptr, std::memory_order_release);
   if (plan::use_new_planner()) {
     ++shadow_version_;
     if (plan_shadow_) plan_shadow_->advance_shadow_version();
@@ -3330,12 +3330,12 @@ bool Engine::end_prefill_loan(Session& s, bool inside_request) {
   return settle != SettleAttempt::kIsolated;
 }
 
-bool Engine::settle_loan_return() {
+bool Engine::settle_borrow_return() {
   BorrowSessionLocks locks = acquire_borrow_session_locks(true);
-  if (loan_.isolated.load(std::memory_order_acquire)) return false;
-  if (!loan_return_due()) return true;
+  if (borrow_.isolated.load(std::memory_order_acquire)) return false;
+  if (!borrow_return_due()) return true;
   std::string note;
-  return settle_loan_via_l4_locked(false, prefill_chunk_, &note) != SettleAttempt::kIsolated;
+  return settle_borrow_via_l4_locked(false, prefill_chunk_, &note) != SettleAttempt::kIsolated;
 }
 
 void Engine::note_page_price(int from, int to, double ms) {
@@ -3364,11 +3364,11 @@ void Engine::note_sequence_made(double ms) {
   if (!(ms >= 0)) return;
   std::lock_guard<std::mutex> lock(plan_mu_);
   // Before a move is measured its relayout was priced at nothing: an Inkling-2-Mini 128K session's sequence takes
-  // 0.37 s to make, and a permanent plan priced 0.56 s for a 1.04 s move won over the loan by its underpriced switch.
+  // 0.37 s to make, and a permanent plan priced 0.56 s for a 1.04 s move won over the borrow by its underpriced switch.
   if (dyn_.first_relayout_ms < 0) dyn_.link.relayout_ms = ms;
 }
 
-bool Engine::can_time_loan_pass(const Session& s, int rows) const {
+bool Engine::can_time_borrow_pass(const Session& s, int rows) const {
   // PassPrice adds the host K/V reads separately. The load's samples come from position zero with device K/V.
   if (rows <= FLYX_MAX_ROWS || prefill_base() <= FLYX_MAX_ROWS || rows > s.plan().layout.device_positions) return false;
   std::lock_guard<std::mutex> lock(plan_mu_);
@@ -3393,34 +3393,34 @@ void Engine::note_workspace(double bytes, double alloc_ms, double free_ms) {
   dyn_.workspace.measured = !dyn_.ws_alloc_load.empty() || !dyn_.ws_alloc_recent.empty();
 }
 
-bool Engine::time_loan_passes(const flyx_open_options& opened) {
-  // Prompt passes timed from position 0 as a loan runs them, now, before any session.  One sequence first, as a
-  // request's session is there before its loan: for the widest pass the probe may take (the backend's cap and the
+bool Engine::time_borrow_passes(const flyx_open_options& opened) {
+  // Prompt passes timed from position 0 as a borrow runs them, now, before any session.  One sequence first, as a
+  // request's session is there before its borrow: for the widest pass the probe may take (the backend's cap and the
   // context), else half as many rows while that stays above the load's pass.  Then the load's pass on its own plan, and
-  // twice as wide on a temporary plan each (flyx_program::temporary), lowered after lending what the estimate says its
-  // workspace needs beside the room the sequence leaves (plan::lend_to_fit, a loan's own rule), and freed after; one pass each, timed from its submission until the device finished it (a
-  // loan's first pass runs on a plan as freshly lowered).  Their times price a loan's passes and its base's
+  // twice as wide on a temporary plan each (flyx_program::temporary), lowered after borrowing what the estimate says its
+  // workspace needs beside the room the sequence leaves (plan::borrow_to_fit, a borrow's own rule), and freed after; one pass each, timed from its submission until the device finished it (a
+  // borrow's first pass runs on a plan as freshly lowered).  Their times price a borrow's passes and its base's
   // (plan::PassTimes); their lowerings and frees are the workspace's first cost points (WorkspaceCost).  Every width a
   // request plan takes (plan_widths: a request's base passes) is timed, then wider ones while a row costs less than at
-  // the width before: a loan gains only where its rows cost less than the base's, and past the width where a row
+  // the width before: a borrow gains only where its rows cost less than the base's, and past the width where a row
   // stopped getting cheaper its fixed work's share shrinks no more than its own attention grows (a wider pass also
-  // needs more lent, so more cold experts copied); plan_prefill_loan prices no width past the widest timed.  The
+  // needs more borrowed, so more cold experts copied); plan_prefill_borrow prices no width past the widest timed.  The
   // pages come back last taken first (set_expert_residency's grow), as the seed's: false where they did not.  A
   // completed ladder needs no new timings. A workspace refusal leaves a prefix that can be extended when more
   // device room becomes available.
   if (!api_->ready || !api_->seq_new || !api_->rewind || !api_->set_expert_residency) return true;
   const int base = prefill_chunk_;
-  if (base <= FLYX_MAX_ROWS) return true;  // loans take passes past a round's rows only (begin_prefill_loan)
+  if (base <= FLYX_MAX_ROWS) return true;  // borrows take passes past a round's rows only (begin_prefill_borrow)
   const int widest_base = plan_widths().back();
   const int probe_rows = std::min(opt_.max_ctx, backend_max_prefill_rows());
   const int load_experts = dyn_.experts;
   auto describe_workspace = [this](const char* what) {
     std::lock_guard<std::mutex> lock(plan_mu_);
-    log::info("flyx: a prefill loan's passes: %s; its workspace lowered in %.2f ms + %.3f ms/MB, freed in %.2f ms + "
+    log::info("flyx: a prefill borrow's passes: %s; its workspace lowered in %.2f ms + %.3f ms/MB, freed in %.2f ms + "
               "%.3f ms/MB%s",
               what, dyn_.workspace.alloc.fixed_ms, dyn_.workspace.alloc.ms_per_byte * 1e6,
               dyn_.workspace.free.fixed_ms, dyn_.workspace.free.ms_per_byte * 1e6,
-              dyn_.workspace.measured && dyn_.pass_times.widths().size() > 1 ? "" : " (no loan is priced)");
+              dyn_.workspace.measured && dyn_.pass_times.widths().size() > 1 ? "" : " (no borrow is priced)");
   };
   // Scratch passes start at position zero with the backend's all-device, exact sequence (seq_new). They do not
   // read the loaded session's K/V placement or its AUTO switch. The ladder's bounds and the weights still matter.
@@ -3439,17 +3439,17 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
       std::to_string(base) + " " + std::to_string(widest_base) + " " + std::to_string(probe_rows) + "|opts " +
       key_field(interfaces::backend_opt_strip_switch(opened_text));
   // The scratch sequence has no lease here yet. Even before charging for it, the workspace cannot use more than
-  // the ledger's remaining room and every expert page the model could lend.
-  uint64_t lendable = budget_.weights.bytes();
+  // the ledger's remaining room and every expert page the model could borrow.
+  uint64_t borrowable = budget_.weights.bytes();
   const auto loaded = plan_weights_at(load_experts), cold = plan_weights_at(0);
-  if (loaded && cold) lendable = std::min(lendable, loaded->first - std::min(loaded->first, cold->first));
-  const uint64_t max_workspace = ledger_.available() + lendable;
+  if (loaded && cold) borrowable = std::min(borrowable, loaded->first - std::min(loaded->first, cold->first));
+  const uint64_t max_workspace = ledger_.available() + borrowable;
   flyx_memory_info before_seq{};
   if (api_->memory(bm_, &before_seq) != 0) return true;  // no verified baseline for the scratch probe
   const uint64_t headroom = before_seq.free;
   std::string timed;
-  LoanProbeRecord record;
-  if (auto cached = read_loan_probe(cache_dir, cache_key, base, probe_rows, load_experts, max_workspace,
+  BorrowProbeRecord record;
+  if (auto cached = read_borrow_probe(cache_dir, cache_key, base, probe_rows, load_experts, max_workspace,
                                     device_.mem_total);
       cached && std::all_of(cached->weights.begin(), cached->weights.end(), [&](const auto& weight) {
         return plan_verify_residency_weights(weight.first, weight.second, load_experts, before_seq.weights,
@@ -3468,7 +3468,7 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
       for (const auto& w : cached->workspaces) {
         dyn_.ws_alloc_load.emplace_back(double(w.bytes), w.alloc_ms);
         dyn_.ws_free_load.emplace_back(double(w.bytes), w.free_ms);
-        if (w.bytes > 0) dyn_.loan_ws_at[w.rows] = w.bytes;
+        if (w.bytes > 0) dyn_.borrow_ws_at[w.rows] = w.bytes;
       }
     }
     note_workspace(0, -1, -1);  // fit
@@ -3527,7 +3527,7 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
       seq = nullptr;
     }
     if (!seq) stopped = why("no sequence for the load's pass");
-    // The sequence's own pass cap (seq_limits: a pageable or host-stored K/V layer's ring), as a loan's width is.
+    // The sequence's own pass cap (seq_limits: a pageable or host-stored K/V layer's ring), as a borrow's width is.
     if (flyx_seq_limits lim{INT32_MAX, INT32_MAX}; seq && api_->seq_limits) {
       if (api_->seq_limits(seq, &lim) != 0) {
         complete = false;
@@ -3539,23 +3539,23 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
     api_->memory(bm_, &after_seq);
     const uint64_t seq_bytes = before_seq.free > after_seq.free ? before_seq.free - after_seq.free : 0;
     const uint64_t room = ledger_.available() > seq_bytes ? ledger_.available() - seq_bytes : 0;
-    // Each fit is relative to load_experts. Compare the cumulative lend with the room before any pages moved.
-    const uint64_t host_room = prefill_loan_host_room();
+    // Each fit is relative to load_experts. Compare the cumulative borrow with the room before any pages moved.
+    const uint64_t host_room = prefill_borrow_host_room();
     std::vector<int32_t> tokens;
     const int first = cached_passes ? 2 * record.passes.back().rows : base;
     double last_row_ms = cached_passes ? record.passes.back().ms / record.passes.back().rows : 0;
     for (int rows = first; seq && rows <= widest; rows *= 2) {
       int want = record.passes.empty() ? experts : std::min(experts, record.passes.back().experts);
       if (rows > base) {
-        const uint64_t ws = loan_workspace_at(rows);
+        const uint64_t ws = borrow_workspace_at(rows);
         if (ws > room) {
-          const auto fit = plan::lend_to_fit(load_experts, ws - room, weights_at);
+          const auto fit = plan::borrow_to_fit(load_experts, ws - room, weights_at);
           if (!fit) {
             stopped = std::to_string(rows) + " rows: no split leaves room for their workspace";
             break;
           }
           if (fit->host_bytes > host_room) {
-            stopped = std::to_string(rows) + " rows: the lend exceeds host headroom";
+            stopped = std::to_string(rows) + " rows: the borrow exceeds host headroom";
             break;
           }
           want = std::min(want, fit->experts);
@@ -3577,7 +3577,7 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
                 !plan_verify_residency(previous, after, previous, before);
         const bool lease_fits = observed && plan_follow_weights(after.weights, nullptr);
         if (rc != 0 || !lease_fits) {
-          stopped = std::to_string(rows) + " rows: " + why("the lend or its lease was refused");
+          stopped = std::to_string(rows) + " rows: " + why("the borrow or its lease was refused");
           break;
         }
         if (!plan_verify_residency(want, after, load_experts, before_seq)) {
@@ -3628,7 +3628,7 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
         std::lock_guard<std::mutex> lock(plan_mu_);
         dyn_.ws_alloc_load.emplace_back(double(ws_bytes), alloc_ms);
         dyn_.ws_free_load.emplace_back(double(ws_bytes), free_ms);
-        if (ws_bytes > 0) dyn_.loan_ws_at[rows] = ws_bytes;
+        if (ws_bytes > 0) dyn_.borrow_ws_at[rows] = ws_bytes;
         record.workspaces.push_back({rows, ws_bytes, alloc_ms, free_ms});
       }
       if (!(ms > 0)) break;
@@ -3650,7 +3650,7 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
   }
   if (!restored) {
     isolate_plan_residency("prefill pass probe isolated: the way back did not verify the load's split");
-    log::warn("flyx: the prefill loans' pass probe did not come back to %d experts a layer: %s", load_experts,
+    log::warn("flyx: the prefill borrows' pass probe did not come back to %d experts a layer: %s", load_experts,
               api_->last_error() ? api_->last_error() : "refused");
     return false;
   }
@@ -3661,7 +3661,7 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
   const bool finished = measured_stop || (stopped.empty() && record.passes.size() > cached_passes);
   if (complete && (finished || (workspace_oom && record.passes.size() > 1))) {
     record.oom_headroom = workspace_oom ? std::optional<uint64_t>(headroom) : std::nullopt;
-    write_loan_probe(cache_dir, cache_key, record, device_.mem_total);
+    write_borrow_probe(cache_dir, cache_key, record, device_.mem_total);
   }
   if (opt_.verbose) {
     char took[64];

@@ -613,12 +613,12 @@ void Scheduler::loop() {
     if (!stop_ && (admit_due_ || os::now_ms() - admitted_at_ > 1000)) admit(lock);
     if (running_.empty()) continue;
 
-    const bool loan_was_active = engine_ && engine_->prefill_loan_active();
+    const bool borrow_was_active = engine_ && engine_->prefill_borrow_active();
     lock.unlock();
     advance_all();
     lock.lock();
-    // A loan just ended: a job that waited for its memory is admitted now, not at the next second's look.
-    if (loan_was_active && engine_ && !engine_->prefill_loan_active() && !queue_.empty()) admit_due_ = true;
+    // A borrow just ended: a job that waited for its memory is admitted now, not at the next second's look.
+    if (borrow_was_active && engine_ && !engine_->prefill_borrow_active() && !queue_.empty()) admit_due_ = true;
     std::vector<std::unique_ptr<Running>> over;
     for (size_t i = 0; i < running_.size();) {
       if (running_[i]->gen->done()) {
@@ -693,10 +693,10 @@ void Scheduler::admit(std::unique_lock<std::mutex>& lock) {
     std::unique_ptr<Running> r;
     const Start how = start(job, &r);
     lock.lock();
-    // A generation's prefill loan holds expert pages and a wide workspace: a job that can run, or one that waits for
-    // memory, asks it to end the loan at its next pass boundary (a job that waits for a busy session does not).
-    if ((how == Start::kRunning || how == Start::kPressure) && engine_ && engine_->prefill_loan_active())
-      engine_->request_loan_yield();
+    // A generation's prefill borrow holds expert pages and a wide workspace: a job that can run, or one that waits for
+    // memory, asks it to end the borrow at its next pass boundary (a job that waits for a busy session does not).
+    if ((how == Start::kRunning || how == Start::kPressure) && engine_ && engine_->prefill_borrow_active())
+      engine_->request_borrow_yield();
     if (how == Start::kPressure && running_.empty()) {
       // No request runs, so none will free memory: the sessions at rest were counted as its room
       // (PrefixCache::acquire) and still the device or host memory is short.  Refused now, not left to its time

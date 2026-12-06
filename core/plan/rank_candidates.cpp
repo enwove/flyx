@@ -2687,7 +2687,7 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
     // TTFT is the first-token event per core/exec/generation.cpp:256-287 and
     // :644-663: current_to_prefill + prefill (or replay_head / tail
     // recomputation for cached replies) + any pre-delivery prefill_to_decode
-    // transition (e.g. returning the prefill loan before deliver(r), even
+    // transition (e.g. returning the prefill borrow before deliver(r), even
     // for a first-token-only reply with no steady decode rounds after it).
     // Post-delivery transitions and steady decode rounds stay excluded.
     const double pre_delivery_prefill_to_decode_ms = pre_delivery_prefill_to_decode ? prefill_to_decode_ms : 0.0;

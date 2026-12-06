@@ -273,7 +273,7 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
             (!is_settle && !req.move_requested && req.another_request_open)) {
           if (!is_settle && !validate_deferred_return_source(q, *before, refuse_reason)) return false;
           out.status = ApplyStatus::return_later;
-          out.reason = "lent pages stay at recorded split: another request open, return due after last close";
+          out.reason = "borrowed pages stay at recorded split: another request open, return due after last close";
           out.return_reserved = true;
           handled = true;
           return true;
@@ -341,7 +341,7 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
           }
           if (is_settle) {
             out.status = ApplyStatus::return_later;
-            out.reason = "return still due: backend holds lent pages (rc=" + std::to_string(rc) + ")";
+            out.reason = "return still due: backend holds borrowed pages (rc=" + std::to_string(rc) + ")";
             out.return_reserved = true;
             handled = true;
             return true;

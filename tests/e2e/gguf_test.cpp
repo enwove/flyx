@@ -457,7 +457,7 @@ void gpt_oss(const std::string& dir, const std::string& backend) {
   }
   if (backend != "cpu_ref") {
     // seq_limits: attention writes a pass's rows into a sliding window's ring before it attends, so a session takes
-    // a pass (a temporary plan's, a prefill loan's) only as wide as the ring holds past the window.  Here the ring is
+    // a pass (a temporary plan's, a prefill borrow's) only as wide as the ring holds past the window.  Here the ring is
     // 128 slots (round64(8 + max(3 * 16 + wide_rows, 16)): the window of 8 beside the rounds' rows or the session's
     // 16-row passes, wide_rows 16 or 64 alike), so 120 rows: a wider pass is refused, and one of 120 rows from
     // position 16 gives its last row the logits of an engine whose ring holds more (passes of 128 rows: 192 slots)

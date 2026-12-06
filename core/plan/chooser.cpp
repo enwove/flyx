@@ -227,7 +227,7 @@ std::string candidate_name(const Candidate& c) {
   if (c.decode_path == kCpuPath || c.prefill_path == kCpuPath) s += c.gpu_order ? "-gpu" : "-ggml";
   else if (c.decode_path == kHybrid && c.gpu_order) s += "-whole";
   s += std::string(" ") + rounds[std::clamp(c.rounds, 0, 2)] + " " + std::to_string(c.pass_rows) +
-       (c.lent_scratch ? "L" : "") + (c.drafter ? " w" : c.drafter_freed ? " P" : " p");
+       (c.borrowed_scratch ? "L" : "") + (c.drafter ? " w" : c.drafter_freed ? " P" : " p");
   return s;
 }
 
@@ -586,7 +586,7 @@ int choose(std::vector<Forecast>* forecasts, int incumbent, double slack, double
   for (size_t i = 0; i < fs.size(); ++i) {
     Forecast& f = fs[i];
     if (!f.feasible) continue;
-    if (f.plan.lent_scratch) {
+    if (f.plan.borrowed_scratch) {
       f.why = "hypothetical reuse of unwritten KV capacity";
       continue;
     }
@@ -658,7 +658,7 @@ LiveAction live_action(const ChooserInputs& in, const Candidate& c) {
   else if (!same_plan_live(same, loaded))
     a.why = c.decode_path == kCpuPath || c.prefill_path == kCpuPath ? "the CPU path's own archive (another representation)"
             : c.rounds != loaded.rounds                             ? "another rounds kernel (another load)"
-            : c.pass_rows != loaded.pass_rows || c.lent_scratch != loaded.lent_scratch ? "other prompt passes (workspace)"
+            : c.pass_rows != loaded.pass_rows || c.borrowed_scratch != loaded.borrowed_scratch ? "other prompt passes (workspace)"
             : c.drafter_freed                                                        ? "the drafter's memory freed (a reload)"
             : c.drafter != loaded.drafter ? "the speculation chooser's width 0 drafts nothing a round at a time"
             : c.gpu_order != loaded.gpu_order ? "the hybrid's other mode, which this load does not take"

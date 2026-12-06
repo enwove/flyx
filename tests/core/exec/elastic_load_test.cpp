@@ -39,7 +39,7 @@
 #include "core/session/prefix_cache.h"
 #include "core/session/session.h"
 #include "tests/common/check.h"
-#include "tests/common/loan_fixture.h"
+#include "tests/common/borrow_test_helpers.h"
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -60,8 +60,8 @@ void set_profile_dir(const std::string& dir);
 
 namespace {
 
-using namespace flyx::test::elastic_fake;
-using namespace flyx::test::loan_mock;
+using namespace flyx::test::fake_backend;
+using namespace flyx::test::fake_borrow;
 
 std::vector<int32_t> tokens(Engine& e, int prompt_length = 0, bool sampled = false) {
   Session s(&e);
@@ -3208,7 +3208,7 @@ void request_plans_recovery(const std::string& model, flyx_backend_api* delegate
   }
   {  // Before any move was measured, a move placed anew is priced its sequence made again at the time the session's
      // own sequence took (Session::init): priced at nothing, an Inkling-2-Mini 128K session's 0.37 s let a permanent
-     // plan beat a loan by the switch it underpriced.  A move's own measurement replaces it.
+     // plan beat a borrow by the switch it underpriced.  A move's own measurement replaces it.
     setup();
     g_residency_ms = 40.0;
     Engine sp;
@@ -3216,7 +3216,7 @@ void request_plans_recovery(const std::string& model, flyx_backend_api* delegate
       check(false, "request plans: sequence prior: load: " + err);
       return;
     }
-    const double unmade = sp.loan_link().relayout_ms;
+    const double unmade = sp.borrow_link().relayout_ms;
     g_seq_ms = 120.0;
     Session ss(&sp);
     const bool made = ss.init(&err);
@@ -3225,9 +3225,9 @@ void request_plans_recovery(const std::string& model, flyx_backend_api* delegate
       check(false, "request plans: sequence prior: session: " + err);
       return;
     }
-    check(unmade == 0 && std::abs(sp.loan_link().relayout_ms - 120.0) < 1e-6,
+    check(unmade == 0 && std::abs(sp.borrow_link().relayout_ms - 120.0) < 1e-6,
           "a move's relayout priced at the session's sequence time before any move (" +
-              std::to_string(sp.loan_link().relayout_ms) + " ms)");
+              std::to_string(sp.borrow_link().relayout_ms) + " ms)");
     Engine::PlanQuery sq;
     sq.prompt = 3500;
     sq.expected_length = 3532;
@@ -3239,8 +3239,8 @@ void request_plans_recovery(const std::string& model, flyx_backend_api* delegate
     Engine::PlanChange pc;
     const bool moved = sp.plan_move(ss, placement, long_prompt, "test: a measured relayout", &pc);
     g_seq_ms = 0.0;
-    check(priced >= 120.0 && moved && pc.epoch > 0 && std::abs(sp.loan_link().relayout_ms - 30.0) < 1e-6,
-          "the move's own relayout replaces the sequence's prior (" + std::to_string(sp.loan_link().relayout_ms) +
+    check(priced >= 120.0 && moved && pc.epoch > 0 && std::abs(sp.borrow_link().relayout_ms - 30.0) < 1e-6,
+          "the move's own relayout replaces the sequence's prior (" + std::to_string(sp.borrow_link().relayout_ms) +
               " ms; " + pc.why + ")");
   }
   {  // Only what is known: a fresh engine's estimate counts no later request (the rule's EWMA is the recorded
@@ -4307,7 +4307,7 @@ void request_session_bills(const std::string& model, flyx_backend_api* delegated
   }
 }
 
-void request_loan_admission(const std::string& model, flyx_backend_api* delegated) {
+void request_borrow_admission(const std::string& model, flyx_backend_api* delegated) {
   auto setup = [] {
     reset_hooks();
     g_expert_caps = g_mapped_experts = g_split_memory = true;
@@ -4354,12 +4354,12 @@ void request_loan_admission(const std::string& model, flyx_backend_api* delegate
     Engine e;
     const bool loaded = e.load(model, measured_opts, &err, 2);
     delegated->estimate_load = estimate_before;
-    if (!loaded) return check(false, "measured lend fixture: " + err);
+    if (!loaded) return check(false, "measured borrow fixture: " + err);
     check(!e.measured_weight_bytes(3), "the mapped page plateau leaves the seed's three-expert measurement unset");
     Session owner(&e);
-    if (!owner.init(&err)) return check(false, "measured lend session: " + err);
+    if (!owner.init(&err)) return check(false, "measured borrow session: " + err);
     const int base = e.plan_facts(owner.plan()).experts;
-    check(base == 4 && e.prefill_chunk() == 512, "measured lend starts at four experts and 512 rows");
+    check(base == 4 && e.prefill_chunk() == 512, "measured borrow starts at four experts and 512 rows");
     Engine::PlanQuery q;
     q.prompt = 4096;
     q.expected_length = 4097;
@@ -4374,22 +4374,22 @@ void request_loan_admission(const std::string& model, flyx_backend_api* delegate
       Engine::PlanChange change;
       check(e.plan_move(owner, split, {}, "test: measure the split", &change) &&
                 e.plan_facts(owner.plan()).experts == experts,
-            "measured lend records residency at " + std::to_string(experts) + " experts (" + change.why + ")");
+            "measured borrow records residency at " + std::to_string(experts) + " experts (" + change.why + ")");
     }
     constexpr uint64_t headroom = 120ull << 20;
     const uint64_t free = e.ledger().available();
-    if (free <= headroom) return check(false, "measured lend fixture needs VRAM slack");
+    if (free <= headroom) return check(false, "measured borrow fixture needs VRAM slack");
     auto fill = e.ledger().reserve("test", "other allocations", free - headroom, &err);
-    if (!fill) return check(false, "measured lend fixture reserve: " + err);
+    if (!fill) return check(false, "measured borrow fixture reserve: " + err);
     e.generation_began();
-    bool loaned = false;
-    const auto rc = e.open_request(owner, 0, 4096, true, &loaned, &err);
-    check(rc == 0 && loaned && g_used_experts == 3,
-          "a page plateau preserves the known fitting loan at two experts (" + err + ")");
-    e.end_prefill_loan(owner, false);
+    bool borrowed = false;
+    const auto rc = e.open_request(owner, 0, 4096, true, &borrowed, &err);
+    check(rc == 0 && borrowed && g_used_experts == 3,
+          "a page plateau preserves the known fitting borrow at two experts (" + err + ")");
+    e.end_prefill_borrow(owner, false);
     e.generation_ended();
   }
-  // A prompt whose timed passes make 1,024 rows far cheaper than 512 (a long context's: Inkling-2-Mini at 128K), a loan
+  // A prompt whose timed passes make 1,024 rows far cheaper than 512 (a long context's: Inkling-2-Mini at 128K), a borrow
   // too slow to take: a 1-token reply moves for good to fewer experts and the wider passes.  The same request with no
   // max tokens on a fresh engine (an OpenAI chat request without max_tokens) has a reply of unknown length: unbounded,
   // no plan whose rounds run slower.  Priced at its first token alone, it gave its experts up as the 1-token one does.
@@ -4460,14 +4460,14 @@ void request_loan_admission(const std::string& model, flyx_backend_api* delegate
           "passes timed no faster a row when wider: the plan stays (" + note + ")");
   }
   {
-    const auto dir = std::filesystem::temp_directory_path() / ("flyx-loan-cache-" + std::to_string(os::process_id()));
+    const auto dir = std::filesystem::temp_directory_path() / ("flyx-borrow-cache-" + std::to_string(os::process_id()));
     std::filesystem::create_directories(dir);
     const std::string old_dir = os::getenv_str(env::kStrataProfileDir);
     set_profile_dir(dir.string());
     setup();
     {
       Engine cold;
-      check(cold.load(model, eo, &err), "prime the loan pass cache: " + err);
+      check(cold.load(model, eo, &err), "prime the borrow pass cache: " + err);
     }
     bool edited = false;
     for (const auto& f : std::filesystem::directory_iterator(dir)) {
@@ -4500,38 +4500,38 @@ void request_loan_admission(const std::string& model, flyx_backend_api* delegate
     const auto old_rate = delegated->link_rate;
     delegated->link_rate = hook_link_rate;
     std::pair<int, int> fresh_plan;
-    auto measured_loan = [&](bool warm) {
+    auto measured_borrow = [&](bool warm) {
       setup();
       g_max_prefill_rows = 2048;
       g_temp_row_bytes = 384ull << 10;
       g_first_shrink_plateau = g_expert_bytes;
       g_link_rate_bytes_per_ms = 16e6;
       Engine engine;
-      if (!engine.load(model, eo, &err, 2)) return check(false, "cached loan split: " + err);
+      if (!engine.load(model, eo, &err, 2)) return check(false, "cached borrow split: " + err);
       const bool timed = std::find(g_pass_rows.begin(), g_pass_rows.end(), 2048) != g_pass_rows.end();
       check(timed != warm, "only the fresh load times the wider temporary pass");
       Session owner(&engine);
-      if (!owner.init(&err)) return check(false, "cached loan split session: " + err);
+      if (!owner.init(&err)) return check(false, "cached borrow split session: " + err);
       constexpr uint64_t headroom = 120ull << 20;
       const uint64_t free = engine.ledger().available();
-      if (free <= headroom) return check(false, "cached loan split needs VRAM slack");
+      if (free <= headroom) return check(false, "cached borrow split needs VRAM slack");
       auto fill = engine.ledger().reserve("test", "other allocations", free - headroom, &err);
-      if (!fill) return check(false, "cached loan split reserve: " + err);
+      if (!fill) return check(false, "cached borrow split reserve: " + err);
       engine.generation_began();
-      bool loaned = false;
-      const auto rc = engine.open_request(owner, 0, 4096, true, &loaned, &err);
+      bool borrowed = false;
+      const auto rc = engine.open_request(owner, 0, 4096, true, &borrowed, &err);
       const auto chosen = std::pair{engine.active_prefill_chunk(owner), int(g_used_experts) - 1};
-      check(rc == 0 && loaned && chosen.first >= 1024 && chosen.second < 3,
-            "the measured deeper split fits a loan (" + err + ")");
+      check(rc == 0 && borrowed && chosen.first >= 1024 && chosen.second < 3,
+            "the measured deeper split fits a borrow (" + err + ")");
       if (warm)
-        check(chosen == fresh_plan, "replaying the ladder preserves the fresh loan's split and width");
+        check(chosen == fresh_plan, "replaying the ladder preserves the fresh borrow's split and width");
       else
         fresh_plan = chosen;
-      engine.end_prefill_loan(owner, false);
+      engine.end_prefill_borrow(owner, false);
       engine.generation_ended();
     };
-    measured_loan(false);
-    measured_loan(true);
+    measured_borrow(false);
+    measured_borrow(true);
     delegated->link_rate = old_rate;
     set_profile_dir(old_dir);
     std::error_code ec;
@@ -4542,17 +4542,17 @@ void request_loan_admission(const std::string& model, flyx_backend_api* delegate
   delegated->expert_cold_routes = hook_cold_routes;
   Engine e;
   if (!e.load(model, eo, &err, 2) || !e.plan_dynamic())
-    return check(false, "loan admission setup: " + err + " " + e.plan_dynamic_off());
+    return check(false, "borrow admission setup: " + err + " " + e.plan_dynamic_off());
   check(g_widest_routes == 8192, "cold-route sampling reaches a supported 8192-row pass");
   delegated->expert_cold_routes = nullptr;
 
   Session owner(&e);
-  if (!owner.init(&err)) return check(false, "loan admission session: " + err);
+  if (!owner.init(&err)) return check(false, "borrow admission session: " + err);
   const int experts_at_load = e.plan_facts(owner.plan()).experts;
   const uint64_t room_at_load = e.budget().sessions_room;
   const uint64_t ws_at_load = e.budget().workspace.bytes();
   if (e.prefill_chunk() != 512 || experts_at_load < 3)
-    return check(false, "loan admission fixture requires 512-row passes with room to lend");
+    return check(false, "borrow admission fixture requires 512-row passes with room to borrow");
   Engine::PlanQuery q;
   q.prompt = 4096;
   q.expected_length = 4097;
@@ -4565,27 +4565,27 @@ void request_loan_admission(const std::string& model, flyx_backend_api* delegate
   wide.in_place = false;
   wide.request_ms = 1e300;
   Engine::PlanChange changed;
-  if (!e.plan_move(owner, wide, {}, "test: widen before loan", &changed) || e.prefill_chunk() != 1024)
-    return check(false, "loan admission fixture failed to widen: " + changed.why);
+  if (!e.plan_move(owner, wide, {}, "test: widen before borrow", &changed) || e.prefill_chunk() != 1024)
+    return check(false, "borrow admission fixture failed to widen: " + changed.why);
   const uint64_t room_wide = room_at_load + 2 * g_expert_bytes - (e.budget().workspace.bytes() - ws_at_load);
   check(e.budget().sessions_room == room_wide && room_wide >= 2 * e.full_session().size.device,
         "the permanent width leaves two full-context session bills");
 
-  constexpr uint64_t free_before_loan = 120ull << 20;
-  if (e.ledger().available() <= free_before_loan) return check(false, "loan fixture needs additional VRAM slack");
-  auto fill = e.ledger().reserve("test", "other allocations", e.ledger().available() - free_before_loan, &err);
-  if (!fill) return check(false, "loan fixture reserve: " + err);
+  constexpr uint64_t free_before_borrow = 120ull << 20;
+  if (e.ledger().available() <= free_before_borrow) return check(false, "borrow fixture needs additional VRAM slack");
+  auto fill = e.ledger().reserve("test", "other allocations", e.ledger().available() - free_before_borrow, &err);
+  if (!fill) return check(false, "borrow fixture reserve: " + err);
   e.generation_began();
   auto open = [&](int expected_rows) {
-    bool loaned = false;
-    const auto rc = e.open_request(owner, 0, 4096, true, &loaned, &err);
-    check(rc == 0 && loaned && e.active_prefill_chunk(owner) == expected_rows,
-          "loan takes " + std::to_string(expected_rows) + " rows (" + err + ")");
+    bool borrowed = false;
+    const auto rc = e.open_request(owner, 0, 4096, true, &borrowed, &err);
+    check(rc == 0 && borrowed && e.active_prefill_chunk(owner) == expected_rows,
+          "borrow takes " + std::to_string(expected_rows) + " rows (" + err + ")");
   };
 
-  // Once the lend has freed the weight lease, session admission must wait for the workspace and return reserve.
+  // Once the borrow has freed the weight lease, session admission must wait for the workspace and return reserve.
   auto bill = e.full_session();
-  bill.size.device = free_before_loan + 1;
+  bill.size.device = free_before_borrow + 1;
   std::future<bool> admission;
   g_on_lower_prefill = [&] {
     std::promise<void> attempting;
@@ -4602,23 +4602,23 @@ void request_loan_admission(const std::string& model, flyx_backend_api* delegate
     admission.wait_for(std::chrono::milliseconds(250));
   };
   open(4096);
-  check(admission.valid() && !admission.get(), "admission during a lend cannot spend the pages needed for return");
-  check(e.ledger().available() == free_before_loan, "a loan holds the difference between lent pages and workspace");
-  e.end_prefill_loan(owner, false);
-  check(e.budget().sessions_room == room_wide, "a lend and return preserve the permanent workspace adjustment");
+  check(admission.valid() && !admission.get(), "admission during a borrow cannot spend the pages needed for return");
+  check(e.ledger().available() == free_before_borrow, "a borrow holds the difference between borrowed pages and workspace");
+  e.end_prefill_borrow(owner, false);
+  check(e.budget().sessions_room == room_wide, "a borrow and return preserve the permanent workspace adjustment");
 
   const auto base_pages = g_layer_experts;
   g_partial_shrink = true;
   open(2048);
   check(!g_partial_shrink && g_layer_experts == base_pages,
         "a narrower candidate at the base count reconciles pages from the partial OOM");
-  e.end_prefill_loan(owner, false);
+  e.end_prefill_borrow(owner, false);
   check(g_layer_experts == base_pages, "the original physical expert placement is present after backoff and return");
 
   g_temp_extra_bytes = 512ull << 20;
   open(2048);
   check(e.ledger().used() <= e.ledger().budget(), "an oversized actual workspace is refused and retried");
-  e.end_prefill_loan(owner, false);
+  e.end_prefill_borrow(owner, false);
   g_temp_extra_bytes = 0;
   fill.release();
 
@@ -7813,7 +7813,7 @@ int main(int argc, char** argv) {
     request_cached_shrink(model, &delegated);
     request_admission(model, &delegated);
     request_session_bills(model, &delegated);
-    request_loan_admission(model, &delegated);
+    request_borrow_admission(model, &delegated);
     request_live_reserve(model);
     return flyx::test::finish("elastic_load_test --plans");
   }

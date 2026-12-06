@@ -83,7 +83,7 @@ struct MemoryEntry {
   // matmuls, runs at prefill when an image is present).
   enum class Kind { moe_expert, whole_layer, mtp_layer, drafter_part, kv_part, ple_part, vision_part };
   Kind kind = Kind::moe_expert;
-  bool borrowable = true;   // prefill may temporarily lend resident experts; KV never
+  bool borrowable = true;   // prefill may temporarily borrow resident experts; KV never
   int layer_group = 0;      // (n_experts, top_k) group from the backend plan
   int drafter_id = -1;      // -1: target matrix, >= 0: external drafter sub-matrix
   bool demotable = false;   // external drafters may be refused/demoted; target never

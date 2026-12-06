@@ -57,7 +57,7 @@ struct RequestSpan {
 };
 
 // Which way a residency change moves expert pages: the device gives them to host memory (shrink: fewer experts
-// resident, a prefill loan's lend) or takes them back (grow: more, a loan's return).  The two are timed apart: the
+// resident, a prefill borrow's borrow) or takes them back (grow: more, a borrow's return).  The two are timed apart: the
 // device's allocation and remap work differs by direction (on Windows, WDDM places a grown piece by its size).
 enum class PageWay { shrink, grow };
 inline PageWay page_way(int from_experts, int to_experts) {
@@ -75,7 +75,7 @@ struct PageRate {
 struct LinkModel {
   double bytes_per_ms = 0;  // measured host-to-device pinned staging rate (flyx_backend_api::link_rate)
   // A residency change's pages each way: the load's seed (a step down and back past one device piece in every expert
-  // plane: Engine::setup_request_plans) times each leg apart.  Request plans' moves and prefill loans price by them.
+  // plane: Engine::setup_request_plans) times each leg apart.  Request plans' moves and prefill borrows price by them.
   PageRate shrink, grow;
   const PageRate& pages(PageWay way) const { return way == PageWay::grow ? grow : shrink; }
   // A prompt pass's unstaged QSA fetch from host memory, as the backend measured it (flyx_backend_api::qsa_fetch_rate;

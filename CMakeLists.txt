@@ -198,7 +198,7 @@ add_library(flyx_core STATIC
   core/plan/rank_candidates.cpp
   core/plan/speed_table.cpp
   core/plan/memory_table.cpp
-  core/plan/prefill_loan.cpp
+  core/plan/prefill_borrow.cpp
   core/plan/request_plan.cpp
   core/plan/load_fit.cpp
   core/plan/file_fit.cpp

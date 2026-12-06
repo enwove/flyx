@@ -2642,10 +2642,10 @@ int main(int argc, char** argv) {
       check(ranked.empty() && refused_with(refused, "cached prompt"),
             "cached reply with no replay or tail recomputation refuses instead of ranking at 0 ms");
     }
-    // (4) Pre-delivery prefill loan return (generation.cpp:648-663) IS priced
+    // (4) Pre-delivery prefill borrow return (generation.cpp:648-663) IS priced
     // into TTFT, while post-delivery prefill_to_decode transitions stay excluded.
     {
-      auto run_loan_return = [&](bool before_first_token) {
+      auto run_borrow_return = [&](bool before_first_token) {
         plan::RankInputs in;
         in.speed = test_speed();
         in.request_work.prompt_rows = 64;
@@ -2657,7 +2657,7 @@ int main(int argc, char** argv) {
         plan::Placement dec = pre;
         dec.gpu_layers = 1;
         plan::CandidateQuote q =
-            make_quote("loan", pre, dec, llama_passes(1, 64, 64, 0, false), single_interval(1, 64, 8, 1, 1.0), 1, "ql");
+            make_quote("borrow", pre, dec, llama_passes(1, 64, 64, 0, false), single_interval(1, 64, 8, 1, 1.0), 1, "ql");
         plan::PlacementChangeQuote e = zero_edge(pre, dec);
         e.return_bytes = 64ULL << 20;
         e.measured_elapsed_ms = 7.0;
@@ -2667,12 +2667,12 @@ int main(int argc, char** argv) {
         in.candidates.push_back(std::move(q));
         return plan::rank_candidates(in);
       };
-      const auto pre_del = run_loan_return(true);
-      const auto post_del = run_loan_return(false);
-      check(pre_del.size() == 1 && post_del.size() == 1, "both pre-delivery and post-delivery loan transitions rank");
+      const auto pre_del = run_borrow_return(true);
+      const auto post_del = run_borrow_return(false);
+      check(pre_del.size() == 1 && post_del.size() == 1, "both pre-delivery and post-delivery borrow transitions rank");
       if (pre_del.size() == 1 && post_del.size() == 1) {
         check(near(pre_del[0].ttft_ms, *pre_del[0].prefill_ms + 7.0, 1e-9),
-              "pre-delivery prefill loan return (generation.cpp:648-663) is priced into TTFT");
+              "pre-delivery prefill borrow return (generation.cpp:648-663) is priced into TTFT");
         check(near(post_del[0].ttft_ms, *post_del[0].prefill_ms, 1e-9),
               "post-delivery prefill_to_decode transition stays excluded from TTFT");
         check(near(pre_del[0].whole_ms.value_or(0), post_del[0].whole_ms.value_or(-1), 1e-9),

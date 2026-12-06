@@ -74,7 +74,7 @@ inline const std::vector<int>& draft_tree_widths() {
   return w;
 }
 
-// A prefill plan of `rows` rows; `temporary`: with row buffers of its own (flyx_program::temporary, a prefill loan's),
+// A prefill plan of `rows` rows; `temporary`: with row buffers of its own (flyx_program::temporary, a prefill borrow's),
 // the load's shared ones and width left as they are.
 int lower_prefill(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model& model, int rows,
                   flyx_plan** out, bool temporary = false);

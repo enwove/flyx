@@ -83,7 +83,7 @@ struct PlacementChangeQuote {
   bool needs_graph_capture = false;
   bool capacity_known = false;  // false: unknown, the edge is refused
   // Whether this transition executes before the first token is delivered
-  // (e.g., end_prefill_loan at core/exec/generation.cpp:648-663). False for
+  // (e.g., end_prefill_borrow at core/exec/generation.cpp:648-663). False for
   // post-delivery transitions so TTFT prices only pre-delivery work.
   bool runs_before_first_token = false;
   // Separate execution proof for the edge: an explicit measured elapsed time

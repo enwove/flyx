@@ -29,12 +29,12 @@ Generation::Generation(Session* s, const GenerateRequest& req, TextSink sink)
 
 Generation::~Generation() {
   clear_pending_shadow_pass();
-  const bool clean_end = e_->end_prefill_loan(*s_, request_started_);
+  const bool clean_end = e_->end_prefill_borrow(*s_, request_started_);
   if (request_started_ && s_->seq()) api_->request_boundary(s_->seq(), 0);
-  const bool clean_settle = e_->settle_loan_return();  // a loan's return the backend refused while this request was open
+  const bool clean_settle = e_->settle_borrow_return();  // a borrow's return the backend refused while this request was open
   if (!clean_end || !clean_settle) {
     std::string iso_why;
-    if (e_->loan_isolated(&iso_why)) s_->discard_after_isolation(iso_why);
+    if (e_->borrow_isolated(&iso_why)) s_->discard_after_isolation(iso_why);
   }
   shadow_end();
   e_->generation_ended();
@@ -47,7 +47,7 @@ void Generation::shadow_begin(int reused) {
   shadow_ = sh->begin(api_, e_->bmodel(), reused, n_ - reused, req_.ignore_eos ? max_new_ : 0, &s_->plan());
   shadowed_ = shadow_.ok;
   if (plan::use_new_planner()) {
-    shadow_.prefill_loaned = prefill_loaned_;
+    shadow_.prefill_borrowed = prefill_borrowed_;
   }
   // A live plan only while this request has the model to itself (no other generation's rounds in flight, and none
   // begins on another thread while the plan is applied).
@@ -92,10 +92,10 @@ Generation::Progress Generation::advance(bool wait) {
   switch (phase_) {
     case Phase::kStart:
       // Another session's generation holds a prefill borrow: it ends the
-      // loan at its next pass boundary (its wide workspace freed, its experts
+      // borrow at its next pass boundary (its wide workspace freed, its experts
       // returned at the sole request's barrier), and this request starts after that.
-      if (e_->loan_held_elsewhere(*s_)) {
-        e_->request_loan_yield();
+      if (e_->borrow_held_elsewhere(*s_)) {
+        e_->request_borrow_yield();
         if (wait) os::sleep_us(1000);
         busy = true;
         break;
@@ -147,10 +147,10 @@ std::string prompt_too_long(size_t tokens, int max_ctx) {
 
 bool Generation::fail(std::string msg, bool reset) {
   clear_pending_shadow_pass();
-  const bool clean_end = e_->end_prefill_loan(*s_, request_started_);
+  const bool clean_end = e_->end_prefill_borrow(*s_, request_started_);
   error_ = std::move(msg);
   failed_ = true;
-  if (!clean_end || e_->loan_isolated()) {
+  if (!clean_end || e_->borrow_isolated()) {
     if (request_started_ && s_->seq()) {
       api_->request_boundary(s_->seq(), 0);
       request_started_ = false;
@@ -182,7 +182,7 @@ bool prompt_runs(const Engine& e, const std::vector<int32_t>& prompt, std::strin
 
 bool Generation::start() {
   s_->clear_cancel();
-  if (std::string iso_why; e_->loan_isolated(&iso_why)) {
+  if (std::string iso_why; e_->borrow_isolated(&iso_why)) {
     s_->discard_after_isolation(iso_why);
     return fail(iso_why, false);
   }
@@ -252,7 +252,7 @@ bool Generation::start() {
   // The request's plan (Engine::plan_boundary), its prefix reuse known: before its request boundary opens, as the
   // backend moves expert residency at quiescence alone.  Its time counts in the request's, the first token's too.
   const bool moved = e_->plan_boundary(*s_, req_, reused, &result_.plan_note);
-  if (std::string iso_why; e_->loan_isolated(&iso_why)) {
+  if (std::string iso_why; e_->borrow_isolated(&iso_why)) {
     s_->discard_after_isolation(iso_why);
     return fail(iso_why, false);
   }
@@ -268,24 +268,24 @@ bool Generation::start() {
 }
 
 bool Generation::admit(bool wait) {
-  std::string loan_note;
-  const auto opened = e_->open_request(*s_, pos_, n_, wait, &prefill_loaned_, &loan_note);
+  std::string borrow_note;
+  const auto opened = e_->open_request(*s_, pos_, n_, wait, &prefill_borrowed_, &borrow_note);
   if (!opened) {
     if (wait) os::sleep_us(1000);
     return false;
   }
   if (*opened != 0) {
-    if (std::string iso_why; e_->loan_isolated(&iso_why)) {
+    if (std::string iso_why; e_->borrow_isolated(&iso_why)) {
       s_->discard_after_isolation(iso_why);
       return fail(iso_why, false);
     }
     const char* detail = api_->last_error();
-    return fail(!loan_note.empty() ? loan_note : (detail && *detail ? detail : "open_request failed"), false);
+    return fail(!borrow_note.empty() ? borrow_note : (detail && *detail ? detail : "open_request failed"), false);
   }
   request_started_ = api_->request_boundary != nullptr;
-  if (!loan_note.empty()) {
+  if (!borrow_note.empty()) {
     if (!result_.plan_note.empty()) result_.plan_note += "; ";
-    result_.plan_note += loan_note;
+    result_.plan_note += borrow_note;
   }
   int reused = pos_;
   const auto& prompt = req_.prompt;
@@ -371,7 +371,7 @@ FreshPasses Generation::fresh_passes() const {
 }
 
 bool Generation::prefill(bool wait) {
-  if (std::string iso_why; e_->loan_isolated(&iso_why)) {
+  if (std::string iso_why; e_->borrow_isolated(&iso_why)) {
     if (request_started_ && s_->seq()) {
       api_->request_boundary(s_->seq(), 0);
       request_started_ = false;
@@ -383,10 +383,10 @@ bool Generation::prefill(bool wait) {
   const auto* media = req_.media_spans.empty() ? nullptr : &req_.media_spans;
   if (cancelled()) {  // between passes: only expose live state if it does not split a MediaSpan
     clear_pending_shadow_pass();
-    const bool clean = e_->end_prefill_loan(*s_, request_started_);
+    const bool clean = e_->end_prefill_borrow(*s_, request_started_);
     if (!clean) {
       std::string iso_why;
-      (void)e_->loan_isolated(&iso_why);
+      (void)e_->borrow_isolated(&iso_why);
       if (request_started_ && s_->seq()) {
         api_->request_boundary(s_->seq(), 0);
         request_started_ = false;
@@ -410,13 +410,13 @@ bool Generation::prefill(bool wait) {
     return false;
   }
   complete_pending_shadow_pass();
-  // Between-pass preemption return: when another request arrived while a prefill loan is active,
-  // free the temporary wide workspace, return loaned experts at the sole barrier, and yield
+  // Between-pass preemption return: when another request arrived while a prefill borrow is active,
+  // free the temporary wide workspace, return borrowed experts at the sole barrier, and yield
   // so waiting requests are admitted immediately before remaining passes continue on the base plan.
-  if (e_->loan_yield_due(*s_)) {
-    if (!e_->end_prefill_loan(*s_, request_started_)) {
+  if (e_->borrow_yield_due(*s_)) {
+    if (!e_->end_prefill_borrow(*s_, request_started_)) {
       std::string iso_why;
-      (void)e_->loan_isolated(&iso_why);
+      (void)e_->borrow_isolated(&iso_why);
       if (request_started_ && s_->seq()) {
         api_->request_boundary(s_->seq(), 0);
         request_started_ = false;
@@ -436,7 +436,7 @@ bool Generation::prefill(bool wait) {
   // boundary fell 37 tokens before its end, 261 ms against 217.  A second cut in the same pass still ends it at the
   // first (one kept state a pass).
   // The backend keeps a crossed cut's state only as far back from the pass end as the session's rings hold its window
-  // (seq_limits' max_snap_lag; a wide prefill loan's pass may run further): a cut further back ends the pass there.
+  // (seq_limits' max_snap_lag; a wide prefill borrow's pass may run further): a cut further back ends the pass there.
   int crossed = -1;
   if (cut_ < cuts_.size() && cuts_[cut_] < end) {
     const int c = cuts_[cut_];
@@ -520,13 +520,13 @@ bool Generation::prefill(bool wait) {
   std::optional<uint64_t> epoch;
   if (wait && pos_ == 0 && !multimodal && api_->ready && end == e_->active_prefill_chunk(*s_)) {
     e_->while_sole_generation([&] {
-      if (e_->can_time_loan_pass(*s_, end)) epoch = e_->generation_epoch();
+      if (e_->can_time_borrow_pass(*s_, end)) epoch = e_->generation_epoch();
     });
   }
   std::optional<ShadowPassStart> shadow_sub;
   if (plan::use_new_planner() && shadowed_ && !multimodal && end > pos_) {
     shadow_sub =
-        e_->begin_shadow_pass_timing(*s_, pos_, end - pos_, prefill_loaned_, shadow_.shadow_version);
+        e_->begin_shadow_pass_timing(*s_, pos_, end - pos_, prefill_borrowed_, shadow_.shadow_version);
   }
   const double submitted = (epoch || shadow_sub) ? os::now_ms() : 0;
   if (!multimodal) {
@@ -743,9 +743,9 @@ bool Generation::finish_prefill() {
   if (req_.prefill_only) {
     // No ring entry was requested. Capturing the end checkpoint waits for the last prefill pass.
     if (!checkpoint_prompt_end()) return fail("could not checkpoint the prefilled prompt", true);
-    if (!e_->end_prefill_loan(*s_, request_started_)) {
+    if (!e_->end_prefill_borrow(*s_, request_started_)) {
       std::string iso_why;
-      (void)e_->loan_isolated(&iso_why);
+      (void)e_->borrow_isolated(&iso_why);
       if (request_started_ && s_->seq()) {
         api_->request_boundary(s_->seq(), 0);
         request_started_ = false;
@@ -765,12 +765,12 @@ bool Generation::finish_prefill() {
   if (api_->read(s_->seq(), &r) != 0) return fail(std::string("read: ") + api_->last_error(), true);
   s_->record(r, -2);
   if (rejected(r, false) >= 0) return fail("the first token does not fit the reply's grammar", true);
-  // Free the temporary wide workspace and restore lent expert pages before decode begins so decode runs at full
+  // Free the temporary wide workspace and restore borrowed expert pages before decode begins so decode runs at full
   // base residency; include the return time honestly in prefill_ms rather than decode_ms.
-  if (e_->owns_prefill_loan(*s_)) {
-    if (!e_->end_prefill_loan(*s_, request_started_)) {
+  if (e_->owns_prefill_borrow(*s_)) {
+    if (!e_->end_prefill_borrow(*s_, request_started_)) {
       std::string iso_why;
-      (void)e_->loan_isolated(&iso_why);
+      (void)e_->borrow_isolated(&iso_why);
       if (request_started_ && s_->seq()) {
         api_->request_boundary(s_->seq(), 0);
         request_started_ = false;
@@ -782,7 +782,7 @@ bool Generation::finish_prefill() {
   }
   result_.usage.prefill_ms = os::now_ms() - started_ms_;
   const bool multimodal = !req_.media_spans.empty() || !req_.prompt_embed_rows.empty() || req_.has_mrope;
-  if (!multimodal && !prefill_loaned_ && result_.usage.reused_tokens == 0 && !replayed_first_ && tail_start_ < 0 &&
+  if (!multimodal && !prefill_borrowed_ && result_.usage.reused_tokens == 0 && !replayed_first_ && tail_start_ < 0 &&
       n_ <= s_->plan().layout.device_positions) {
     e_->observe_prefill_compute(n_, result_.usage.prefill_ms);
   }
@@ -934,7 +934,7 @@ void Generation::commit_round(const RoundChoice& choice, NextRound* out) {
 }
 
 bool Generation::round(bool wait, bool* busy) {
-  if (std::string iso_why; e_->loan_isolated(&iso_why)) {
+  if (std::string iso_why; e_->borrow_isolated(&iso_why)) {
     if (request_started_ && s_->seq()) {
       api_->request_boundary(s_->seq(), 0);
       request_started_ = false;

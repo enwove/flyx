@@ -129,7 +129,7 @@ nlohmann::ordered_json forecast_json(const plan::Forecast& f) {
                            {"candidate",
                             {{"prefill", c.prefill_path}, {"decode", c.decode_path}, {"rounds", c.rounds},
                              {"gpu_order", c.gpu_order}, {"pass_rows", c.pass_rows}, {"drafter", c.drafter},
-                             {"drafter_freed", c.drafter_freed}, {"lent_scratch", c.lent_scratch}}},
+                             {"drafter_freed", c.drafter_freed}, {"lent_scratch", c.borrowed_scratch}}},
                            {"feasible", f.feasible}};
   if (!f.why.empty()) j["why"] = f.why;
   j["layout"] = {{"fits", f.layout.fits},       {"capacity", f.layout.ctx},
@@ -141,7 +141,7 @@ nlohmann::ordered_json forecast_json(const plan::Forecast& f) {
   j["layout"]["qsa_sink"] = f.layout.qsa_sink;
   if (f.layout.exact_host_row_bytes) j["layout"]["exact_host_row_bytes"] = *f.layout.exact_host_row_bytes;
   if (f.layout.hosted_copy_row_bytes) j["layout"]["hosted_copy_row_bytes"] = *f.layout.hosted_copy_row_bytes;
-  if (c.lent_scratch) j["hypothetical"] = true;
+  if (c.borrowed_scratch) j["hypothetical"] = true;
   if (f.layout.refused) j["layout"]["refused"] = true;
   if (!f.feasible) return j;
   j["round_ms"] = f.round_ms;
@@ -362,8 +362,8 @@ bool PlanShadow::init(const LoadState& s) {
   for (const auto& d : decodes)
     for (const auto& [drafter, freed] : drafter_modes)
       for (int r : pass_rows)
-        for (bool lent : {false, true}) {
-          if (lent && r <= s.prefill_chunk) continue;
+        for (bool borrowed : {false, true}) {
+          if (borrowed && r <= s.prefill_chunk) continue;
           for (int prefill : {d.path, int(plan::kMapped), int(plan::kCpuPath)}) {
             plan::Candidate c;
             c.prefill_path = prefill == plan::kHybrid ? plan::kMapped : prefill;
@@ -373,7 +373,7 @@ bool PlanShadow::init(const LoadState& s) {
             c.pass_rows = r;
             c.drafter = drafter;
             c.drafter_freed = freed;
-            c.lent_scratch = lent;
+            c.borrowed_scratch = borrowed;
             add(c);
           }
         }
@@ -464,7 +464,7 @@ bool PlanShadow::init(const LoadState& s) {
   for (size_t i = 1; i < candidates_.size(); ++i) {
     const plan::Candidate& c = candidates_[i];
     const auto [sl, l] = layout_of({placement_path(c.prefill_path), c.drafter_freed,
-                                   c.lent_scratch ? s.prefill_chunk : c.pass_rows});
+                                   c.borrowed_scratch ? s.prefill_chunk : c.pass_rows});
     placements_.push_back(sl);
     layouts_.push_back(l);
     layouts_.back().refused =
@@ -1005,7 +1005,7 @@ std::string PlanShadow::layouts_text() const {
   std::vector<std::string> seen;
   for (size_t i = 0; i < candidates_.size(); ++i) {
     const plan::Candidate& c = candidates_[i];
-    if (c.prefill_path != c.decode_path || c.lent_scratch || c.rounds != in_.loaded_rounds || c.gpu_order) continue;
+    if (c.prefill_path != c.decode_path || c.borrowed_scratch || c.rounds != in_.loaded_rounds || c.gpu_order) continue;
     const plan::Layout& l = layouts_[i];
     char buf[200];
     std::snprintf(buf, sizeof(buf), "%s %d%s: %s", plan::cold_path_name(c.decode_path), c.pass_rows,
@@ -1034,7 +1034,7 @@ plan::RequestShape PlanShadow::shape_of(int prompt_start, int prompt_rows, int o
   return r;
 }
 
-double PlanShadow::lendable(const plan::Layout& l, int reach) const {
+double PlanShadow::borrowable(const plan::Layout& l, int reach) const {
   // The device bytes this request leaves unwritten: exact positions on the device past its reach, and the device's
   // low-bit copies past it.
   const plan::Shape& sh = in_.shape;
@@ -1053,7 +1053,7 @@ std::vector<plan::Layout> PlanShadow::session_layouts(const flyx_backend_api* ap
   for (size_t i = 0; i < candidates_.size(); ++i) {
     const plan::Candidate& c = candidates_[i];
     if (int(i) == current_ || (c.prefill_path == loaded && !c.drafter_freed &&
-                                 (c.pass_rows == chunk_ || c.lent_scratch))) {
+                                 (c.pass_rows == chunk_ || c.borrowed_scratch))) {
       const bool refused = ls[i].refused;
       ls[i] = actual;
       ls[i].refused = refused;
@@ -1088,9 +1088,9 @@ std::vector<plan::Layout> PlanShadow::request_layouts(const std::vector<plan::La
   const int reach = prompt_start + prompt_rows + std::max(0, outputs);
   for (size_t i = 0; i < candidates_.size(); ++i) {
     const plan::Candidate& c = candidates_[i];
-    if (!c.lent_scratch || !ls[i].fits) continue;
+    if (!c.borrowed_scratch || !ls[i].fits) continue;
     const double need = double(workspace_) * (double(c.pass_rows) / std::max(1, chunk_) - 1.0);
-    if (lendable(ls[i], reach) < need) ls[i].fits = false;
+    if (borrowable(ls[i], reach) < need) ls[i].fits = false;
   }
   return ls;
 }
@@ -1104,7 +1104,7 @@ PlanShadow::Begin PlanShadow::begin(const flyx_backend_api* api, flyx_bmodel* bm
   b.layouts = session_layouts(api, bm, session);
   std::lock_guard lock(mu_);
   b.shadow_version = shadow_version_;
-  b.prefill_loaned = false;
+  b.prefill_borrowed = false;
   b.pass_timings.clear();
   if (basis_.round_ms > 0) {
     // The forecast this request starts with: the last request's basis, this request's prompt and outputs (the
@@ -1240,7 +1240,7 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
         r.prompt_plans.push_back(p);
         if (rows > chunk_) {
           p.order = "hypothetical_lent";
-          p.fits = lendable(basis_layout_, reach) >= p.memory_bytes;
+          p.fits = borrowable(basis_layout_, reach) >= p.memory_bytes;
           r.prompt_plans.push_back(p);
         }
       }
@@ -1255,7 +1255,7 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
       p.prompt_ms = std::max(0.0, plan::prompt_ms(in_, o, path, chunk_, prompt_start, prompt_rows) -
                                       std::max(0, passes_now - 1) * per_pass);
       p.memory_bytes = moe_row_bytes_ * prompt_rows;
-      p.fits = lendable(basis_layout_, reach) + double(workspace_) >= p.memory_bytes;
+      p.fits = borrowable(basis_layout_, reach) + double(workspace_) >= p.memory_bytes;
       r.prompt_plans.push_back(p);
     }
     r.choice = plan::choose(&r.matched, current_);
@@ -1266,7 +1266,7 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
     for (const plan::Forecast& fc : r.matched)
       if (!fc.plan.drafter) {
         if (fc.plan.decode_path == in_.loaded_path && fc.plan.prefill_path == in_.loaded_path &&
-            fc.plan.pass_rows == in_.loaded_pass_rows && !fc.plan.drafter_freed && !fc.plan.lent_scratch &&
+            fc.plan.pass_rows == in_.loaded_pass_rows && !fc.plan.drafter_freed && !fc.plan.borrowed_scratch &&
             fc.plan.rounds == in_.loaded_rounds)
           plain_current = int(plain.size());
         plain.push_back(fc);
@@ -1293,7 +1293,7 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
     const uint64_t snap_workspace = workspace_;
     const int snap_current = current_;
     const std::vector<flyx_seq_layout> snap_placements = placements_;
-    const bool gen_match_before = !b.prefill_loaned && snap_base.valid && (shadow_version_ == bound_gen);
+    const bool gen_match_before = !b.prefill_borrowed && snap_base.valid && (shadow_version_ == bound_gen);
     const std::function<void()> before_publish = before_publish_hook_;
     lock.unlock();
 
@@ -1307,7 +1307,7 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
           snap_base, api, bm, snap_seq_layout, snap_base.gpu_experts_per_layer, snap_base.rows_per_pass,
           snap_workspace, &f, std::nullopt, [this]() { return shadow_version(); });
     }
-    const bool snap_ok = gen_match_before && have_layout_idx && live_snap.valid && !b.prefill_loaned &&
+    const bool snap_ok = gen_match_before && have_layout_idx && live_snap.valid && !b.prefill_borrowed &&
                          live_snap.generation == bound_gen && snap_chunk > 0 && live_snap.seq_layout.has_value();
 
     std::vector<plan::OffloadCandidate> shadow_top;
@@ -1486,8 +1486,8 @@ std::optional<bool> compare_placements(const plan::Forecast& old_choice, int old
     default:
       return std::nullopt;
   }
-  // PR 2 never lends: a lent old plan can never equal an unborrowed quote.
-  if (old_choice.plan.lent_scratch) return false;
+  // PR 2 never borrows: a borrowed old plan can never equal an unborrowed quote.
+  if (old_choice.plan.borrowed_scratch) return false;
   if (new_quote.borrow_target.has_value()) return false;
   return old_gpu_layers == new_quote.gpu_layers &&
          old_gpu_experts == new_quote.gpu_experts_per_layer &&
@@ -1516,7 +1516,7 @@ std::string plan_record_text(const PlanRecord& r) {
   for (int path : {int(plan::kMapped), int(plan::kHybrid), int(plan::kCpuPath)}) {
     const plan::Forecast* best = nullptr;
     for (const plan::Forecast& f : r.matched)
-      if (f.feasible && !f.plan.lent_scratch && f.plan.decode_path == path && (!best || f.whole_ms < best->whole_ms))
+      if (f.feasible && !f.plan.borrowed_scratch && f.plan.decode_path == path && (!best || f.whole_ms < best->whole_ms))
         best = &f;
     if (best) row(*best);
   }
@@ -1669,7 +1669,7 @@ std::string plan_record_json(const PlanRecord& r, bool compact) {
     for (int path : {int(plan::kMapped), int(plan::kHybrid), int(plan::kCpuPath)}) {
       int best = -1;
       for (size_t i = 0; i < r.matched.size(); ++i)
-        if (r.matched[i].feasible && !r.matched[i].plan.lent_scratch && r.matched[i].plan.decode_path == path &&
+        if (r.matched[i].feasible && !r.matched[i].plan.borrowed_scratch && r.matched[i].plan.decode_path == path &&
             (best < 0 || r.matched[i].whole_ms < r.matched[size_t(best)].whole_ms))
           best = int(i);
       add(best);

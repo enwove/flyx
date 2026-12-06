@@ -1084,7 +1084,7 @@ void mid_pass_checkpoint(const std::string& model, const std::string& backend, c
 
 // A snapshot a pass keeps lies no further back from the pass end than the session's rings hold its window
 // (seq_limits' max_snap_lag: here the MTP layer's ring, past 8 of mtp_window's windows).  One asked for further back,
-// in a pass wider than the session was built for (a prefill loan's), is refused, not dropped (its checkpoint would hold
+// in a pass wider than the session was built for (a prefill borrow's), is refused, not dropped (its checkpoint would hold
 // the pass end's state); one within it is kept.
 void snapshot_lag(const std::string& model, const std::string& backend, const std::vector<int32_t>& base) {
   auto e = make(model, backend, true, "mtp", false, "mtp_window=16", false, 512, 0, false, -1, "exact", -1, 64);

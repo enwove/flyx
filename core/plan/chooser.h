@@ -41,12 +41,12 @@ struct Candidate {
   // released at a boundary): its layout can keep a copy the drafter's footprint hosts.
   bool drafter_freed = false;
   // The prompt's wider passes take their scratch from the session's unwritten reservation for the prompt only
-  // (lending, RFC 4.3), not from the load's room: the layout stays the narrow pass's.
-  bool lent_scratch = false;
+  // (borrowing, RFC 4.3), not from the load's room: the layout stays the narrow pass's.
+  bool borrowed_scratch = false;
   bool operator==(const Candidate&) const = default;
 };
 // "mapped>cpu-ggml mma 1024 w" (prefill>decode where they differ; "w" drafting, "p" plain, "P" plain on the
-// drafter-free layout; "L" a lent wide pass).
+// drafter-free layout; "L" a borrowed wide pass).
 std::string candidate_name(const Candidate& c);
 
 // Where a candidate's load would place one session at the load's context (account()'s placement on its room).

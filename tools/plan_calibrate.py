@@ -371,7 +371,7 @@ def choose(fs, incumbent, slack=0.05, min_gain=0.02):
 
 
 def replay(run, calib):
-    """Every candidate of a run forecast under `calib`, and the choice; per-phase and lent plans included."""
+    """Every candidate of a run forecast under `calib`, and the choice; per-phase and borrowed plans included."""
     rl = ran_layout(run)
     cands = run["plan"]["matched"]
     fs, inc = [], -1

@@ -195,7 +195,7 @@ int main() {
               plan::host_room_after_switch(serving, held, 0, -1, {}),
           "a cgroup's limit still bounds it");
   }
-  // Windows lends page-locked memory for half the RAM (DXGI's non-local budget, 15.92 GB on this 31.2 GB PC with its
+  // Windows borrows page-locked memory for half the RAM (DXGI's non-local budget, 15.92 GB on this 31.2 GB PC with its
   // RTX 5070 Ti, driver 610.88), less the backend's reserve.  The cold experts' pages go there; past it the load falls
   // back to the CPU path, whose second copy of them its host guard refuses at 32 GB, and fails (#173: UD-Q6_K and up
   // on 16 + 32 GB).  As the owner's desktop holds 2.5 GiB of the card (2 to 3.5 GB while in use), UD-Q5_K_XL's

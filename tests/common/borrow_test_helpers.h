@@ -1,15 +1,15 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Shared fake-backend fixture for borrow/return (prefill loan) fault coverage on CPU CI.
+// Shared fake-backend fixture for borrow/return (prefill borrow) fault coverage on CPU CI.
 //
 // Why it exists (2D offload prep): the offload decision, ledger, cold path and borrow/return
 // paths are about to be rewritten and many existing tests will be edited or deleted. On CPU CI
 // the only coverage of "borrowed VRAM is returned, and what happens when the return fails" was
-// two hand-written fake backends: elastic_load_test's hook table and inkling2_test's LoanMock.
+// two hand-written fake backends: elastic_load_test's hook table and inkling2_test's FakeBorrow.
 // This header concentrates that coverage in one place under tests/, so later test edits cannot
 // silently drop it. Product code is untouched.
 //
 // Contents (union of both fakes; behavior identical to the originals):
-//   flyx::test::elastic_fake -- elastic_load_test.cpp's fake backend (former lines 61-1367).
+//   flyx::test::fake_backend -- elastic_load_test.cpp's fake backend (former lines 61-1367).
 //     Entries: probe, device_stats, host_pinned, estimate_load, draft_weights, open, close,
 //       lower, plan_free, memory, trim, seq_size, seq_new_in, prefill_align, seq_new, seq_free,
 //       prefill, read, launch, last_error, snapshot_save/bytes/load, link_rate, cold_routes,
@@ -21,35 +21,35 @@
 //       after moves, scratch/session accounting, snapshot refusals, trim/speed memory, pin caps.
 //     Counters: open calls/now/most, closes, exact-path opens, est calls, residency calls,
 //       resident experts per layer, pass rows, seq layouts, snapshot bytes, etc.
-//   flyx::test::loan_mock -- inkling2_test.cpp's LoanMock (former lines 2972-3406).
+//   flyx::test::fake_borrow -- inkling2_test.cpp's FakeBorrow (former lines 2972-3406).
 //     Entries: probe, device_stats, link_rate, estimate_load, open, memory, seq_size, seq_new,
 //       seq_new_in, seq_free, lower, plan_free, request_boundary, set_expert_residency,
 //       expert_cold_routes, replay_head, seq_limits, prefill, launch, launch_batch,
 //       keep_lent_pages, ready, last_error.
-//     Faults: max_prefill_rows, OOM above rows for loan plans, temporary-plan lower OOM,
+//     Faults: max_prefill_rows, OOM above rows for borrow plans, temporary-plan lower OOM,
 //       host-allocation throw after temporary lower/probe shrink, refused seq rows/limits,
-//       residency refusal when requests open (quiescence contract), before_loan_shrink /
+//       residency refusal when requests open (quiescence contract), before_borrow_shrink /
 //       on_prefill / on_ready / on_check_replay / before_prefill_barrier injections.
 //     Counters/trace: requests, boundary2 calls, refused residency calls, residency history,
-//       prefill calls (rows/experts/is_loan), decode experts, route queries, live sessions and
-//       session bytes, loan workspace/base workspace, loan plans live, moves string
-//       (s shrink, g grow, l temporary lowered, x refused, f freed, p loan pass; '+' kept).
+//       prefill calls (rows/experts/is_borrow), decode experts, route queries, live sessions and
+//       session bytes, borrow workspace/base workspace, borrow plans live, moves string
+//       (s shrink, g grow, l temporary lowered, x refused, f freed, p borrow pass; '+' kept).
 //
 // Known semantic differences (kept as two variants, not force-merged):
-//   - set_expert_residency: elastic_fake tracks per-layer experts, pages of 2 MiB, fake-clock
+//   - set_expert_residency: fake_backend tracks per-layer experts, pages of 2 MiB, fake-clock
 //     timing, WDDM remap refusals, partial moves and context loss; it returns 2 when the open
-//     kept every expert (nothing mapped). loan_mock enforces the request_boundary quiescence
+//     kept every expert (nothing mapped). fake_borrow enforces the request_boundary quiescence
 //     contract (returns 1 when requests are open), records residency_history/moves, and uses
-//     asymmetric shrink/grow timing. Tests needing the CUDA contract use loan_mock's.
-//   - memory/lower accounting: elastic_fake models weights+workspace+scratch vs free VRAM with
-//     reserve floors and speed/trimmable bytes; loan_mock models base_weights + resident
-//     experts + base_ws + loan_ws + live sessions vs free VRAM with granularity. Same loan
+//     asymmetric shrink/grow timing. Tests needing the CUDA contract use fake_borrow's.
+//   - memory/lower accounting: fake_backend models weights+workspace+scratch vs free VRAM with
+//     reserve floors and speed/trimmable bytes; fake_borrow models base_weights + resident
+//     experts + base_ws + borrow_ws + live sessions vs free VRAM with granularity. Same borrow
 //     shape, different ledger details; both preserved.
-//   - session tracking: elastic_fake sizes sessions via seq_size hooks (per-ctx bytes, pin caps,
-//     strata/QSA); loan_mock tracks live sessions/bytes in seq_new/seq_new_in/seq_free with a
+//   - session tracking: fake_backend sizes sessions via seq_size hooks (per-ctx bytes, pin caps,
+//     strata/QSA); fake_borrow tracks live sessions/bytes in seq_new/seq_new_in/seq_free with a
 //     fixed session_bytes model. Both preserved.
-// New tests should prefer loan_mock for borrow/return state machines (request_boundary,
-// keep_lent_pages, temporary plans) and elastic_fake for open/OOM-ladder and residency fault
+// New tests should prefer fake_borrow for borrow/return state machines (request_boundary,
+// keep_lent_pages, temporary plans) and fake_backend for open/OOM-ladder and residency fault
 // injection; both namespaces are available from this header.
 #pragma once
 
@@ -91,7 +91,7 @@
 #include "core/session/prefix_cache.h"
 #include "core/session/session.h"
 #include "flyx/backend_abi.h"
-namespace flyx::test::elastic_fake {
+namespace flyx::test::fake_backend {
 inline const flyx_backend_api* g_backend = nullptr;
 inline std::string g_err;
 inline uint64_t g_total_vram = 0;
@@ -219,7 +219,7 @@ inline std::multiset<int> g_session_prefill_rows;
 std::function<void()> g_on_lower_prefill;
 inline uint64_t g_temp_row_bytes = 0, g_temp_extra_bytes = 0, g_temp_live_bytes = 0;
 inline flyx_plan* g_temp_plan = nullptr;
-inline uint64_t g_partial_lent_bytes = 0;
+inline uint64_t g_partial_borrowed_bytes = 0;
 inline bool g_partial_shrink = false;
 inline int g_partial_shrink_after = 0;  // shrinks that move whole before g_partial_shrink stops one part way
 inline bool g_probe_remap_failure = false;
@@ -239,7 +239,7 @@ inline uint64_t g_seq_alloc_on_prefill = 0, g_seq_alloc_live = 0;
 inline int g_prefill_fail_rows = 0;
 std::function<int(int, int)> g_pass_ms_fn;
 inline int g_pass_call_idx = 0;
-// Passes of more rows than this (0: none) are the load's prefill loan probe's (Engine::time_loan_passes) in tests
+// Passes of more rows than this (0: none) are the load's prefill borrow probe's (Engine::time_borrow_passes) in tests
 // whose prompts are all narrower: counted, their compute skipped, timed at a constant cost a row.
 inline int g_probe_rows = 0;
 inline bool g_fault_under_reserve = false, g_faulted = false;
@@ -938,7 +938,7 @@ inline int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
     *out = {};
     out->total = g_total_vram;
     out->free = g_free_vram;
-    out->weights = g_target_bytes + uint64_t(kept) * g_expert_bytes + g_weights_extra - g_partial_lent_bytes +
+    out->weights = g_target_bytes + uint64_t(kept) * g_expert_bytes + g_weights_extra - g_partial_borrowed_bytes +
                    uint64_t(std::max(0, g_allocator_experts - kept)) * g_shrink_shortfall_per_expert +
                    (kept == g_allocator_experts - 1 ? g_first_shrink_plateau : 0);
     const int ws_rows = g_layer_major_base ? std::min(g_layer_major_base, g_ws_rows) : g_ws_rows;
@@ -1028,7 +1028,7 @@ inline int hook_set_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost
   } else if (to < now && std::exchange(g_partial_shrink, false)) {
     --g_layer_experts.front();
     out->pages = 1;
-    out->bytes = g_partial_lent_bytes = 2ull << 20;
+    out->bytes = g_partial_borrowed_bytes = 2ull << 20;
     g_err = "set_expert_residency: out of host memory after the first page (the test's)";
     return FLYX_ERR_OOM;
   }
@@ -1057,9 +1057,9 @@ inline int hook_set_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost
   }
   out->bytes = uint64_t(std::abs(to - now)) * g_expert_bytes;
   out->pages = uint32_t(out->bytes >> 21);
-  if (g_partial_lent_bytes) {
+  if (g_partial_borrowed_bytes) {
     ++g_layer_experts.front();
-    out->bytes += std::exchange(g_partial_lent_bytes, 0);
+    out->bytes += std::exchange(g_partial_borrowed_bytes, 0);
     ++out->pages;
   }
   // The call's whole time, as the CUDA backend reports it: when g_fake_clock is active, advance the virtual clock by
@@ -1331,7 +1331,7 @@ inline void reset_hooks() {
   g_session_prefill_plans.clear();
   g_session_prefill_rows.clear();
   g_on_lower_prefill = {};
-  g_temp_row_bytes = g_temp_extra_bytes = g_temp_live_bytes = g_partial_lent_bytes = 0;
+  g_temp_row_bytes = g_temp_extra_bytes = g_temp_live_bytes = g_partial_borrowed_bytes = 0;
   g_temp_plan = nullptr;
   g_partial_shrink = false;
   g_partial_shrink_after = 0;
@@ -1409,10 +1409,10 @@ inline void set_vram(uint64_t total, uint64_t free, uint64_t reserve_floor = 0) 
   g_free_vram = free;
   g_reserve_floor = reserve_floor;
 }
-}  // namespace flyx::test::elastic_fake
+}  // namespace flyx::test::fake_backend
 
-namespace flyx::test::loan_mock {
-struct LoanMockState {
+namespace flyx::test::fake_borrow {
+struct FakeBorrowState {
   const flyx_backend_api* cpu = nullptr;
   std::mutex mu;
   uint64_t total_vram = 16ull << 30;
@@ -1438,34 +1438,34 @@ struct LoanMockState {
   double temporary_lower_ms = 0;     // a temporary plan's lowering takes this long (its allocation, timed at load)
   int base_prefill_rows = 0;
   uint64_t base_ws = 0;
-  uint64_t loan_ws = 0;
+  uint64_t borrow_ws = 0;
   uint64_t live_session_bytes = 0;
   std::unordered_map<flyx_seq*, uint64_t> seq_bytes_map;
   int live_sessions = 0;
-  int loan_plans_live = 0;
+  int borrow_plans_live = 0;
   int requests = 0;
   bool prefill_quiesced = false;
   int oom_above_rows = 0;
   int boundary2_calls = 0;
   int refused_residency_calls = 0;
-  std::unordered_map<flyx_plan*, std::pair<int, bool>> plans;  // plan -> {max_rows, is_loan}
+  std::unordered_map<flyx_plan*, std::pair<int, bool>> plans;  // plan -> {max_rows, is_borrow}
   std::vector<int> residency_history;
   struct PrefillCall {
     int rows = 0;
     int experts = 0;
-    bool is_loan = false;
+    bool is_borrow = false;
   };
   std::vector<PrefillCall> prefill_calls;
   std::vector<int> decode_experts;
   std::atomic<int> route_queries{0};
-  std::function<void(int rows, bool is_loan, int call_idx)> on_prefill;
+  std::function<void(int rows, bool is_borrow, int call_idx)> on_prefill;
   std::function<int()> on_ready;
-  std::function<void()> before_loan_shrink;
+  std::function<void()> before_borrow_shrink;
   std::function<void(flyx_seq*)> on_check_replay;
   std::function<void()> before_prefill_barrier;
   std::string last_err;
-  // keep_lent_pages' state, and the loan's moves in order, each with it: s shrink, g grow, l a temporary plan lowered,
-  // x one refused, f one freed, p a loan pass; '+' kept, '-' not (loan_moves()).
+  // keep_lent_pages' state, and the borrow's moves in order, each with it: s shrink, g grow, l a temporary plan lowered,
+  // x one refused, f one freed, p a borrow pass; '+' kept, '-' not (borrow_moves()).
   bool keeping = false;
   std::string moves;
 
@@ -1495,11 +1495,11 @@ struct LoanMockState {
     temporary_lower_ms = 0;
     base_prefill_rows = 0;
     base_ws = 0;
-    loan_ws = 0;
+    borrow_ws = 0;
     live_session_bytes = 0;
     seq_bytes_map.clear();
     live_sessions = 0;
-    loan_plans_live = 0;
+    borrow_plans_live = 0;
     requests = 0;
     prefill_quiesced = false;
     oom_above_rows = 0;
@@ -1512,7 +1512,7 @@ struct LoanMockState {
     route_queries = 0;
     on_prefill = nullptr;
     on_ready = nullptr;
-    before_loan_shrink = nullptr;
+    before_borrow_shrink = nullptr;
     on_check_replay = nullptr;
     before_prefill_barrier = nullptr;
     last_err.clear();
@@ -1525,330 +1525,330 @@ struct LoanMockState {
   }
 };
 
-inline LoanMockState g_loan_mock;
-inline flyx_backend_api g_loan_mock_api{};
+inline FakeBorrowState g_fake_borrow;
+inline flyx_backend_api g_fake_borrow_api{};
 
-inline const char* loan_mock_last_error() {
-  if (!g_loan_mock.last_err.empty()) return g_loan_mock.last_err.c_str();
-  return g_loan_mock.cpu->last_error();
+inline const char* fake_borrow_last_error() {
+  if (!g_fake_borrow.last_err.empty()) return g_fake_borrow.last_err.c_str();
+  return g_fake_borrow.cpu->last_error();
 }
 
-inline int loan_mock_probe(flyx_device_info* out) {
+inline int fake_borrow_probe(flyx_device_info* out) {
   std::memset(out, 0, sizeof(*out));
-  std::snprintf(out->name, sizeof(out->name), "mock-loan-gpu-4e");
-  out->mem_total = g_loan_mock.total_vram;
-  out->mem_free = g_loan_mock.free_vram;
-  out->max_prefill_rows = g_loan_mock.max_prefill_rows;
+  std::snprintf(out->name, sizeof(out->name), "mock-borrow-gpu-4e");
+  out->mem_total = g_fake_borrow.total_vram;
+  out->mem_free = g_fake_borrow.free_vram;
+  out->max_prefill_rows = g_fake_borrow.max_prefill_rows;
   return 0;
 }
 
-inline int loan_mock_device_stats(flyx_device_stats* out) {
+inline int fake_borrow_device_stats(flyx_device_stats* out) {
   std::memset(out, 0, sizeof(*out));
-  std::lock_guard<std::mutex> lock(g_loan_mock.mu);
-  out->mem_total = g_loan_mock.total_vram;
-  const uint64_t used = g_loan_mock.base_weights + uint64_t(g_loan_mock.current_experts) * g_loan_mock.expert_bytes +
-                        g_loan_mock.base_ws + g_loan_mock.loan_ws + g_loan_mock.live_session_bytes;
+  std::lock_guard<std::mutex> lock(g_fake_borrow.mu);
+  out->mem_total = g_fake_borrow.total_vram;
+  const uint64_t used = g_fake_borrow.base_weights + uint64_t(g_fake_borrow.current_experts) * g_fake_borrow.expert_bytes +
+                        g_fake_borrow.base_ws + g_fake_borrow.borrow_ws + g_fake_borrow.live_session_bytes;
   out->mem_used = used;
   out->pcie_gen = 5;
-  out->pcie_width = g_loan_mock.pcie_width;
+  out->pcie_width = g_fake_borrow.pcie_width;
   return 0;
 }
 
-inline int loan_mock_link_rate(double* out) {
-  // Tiny test model experts are a few KiB; scale link rate proportionally so cold expert transfer dominates lend/return.
+inline int fake_borrow_link_rate(double* out) {
+  // Tiny test model experts are a few KiB; scale link rate proportionally so cold expert transfer dominates borrow/return.
   *out = 100.0;
   return 0;
 }
 
-inline int loan_mock_estimate_load(const flyx_model_desc*, const flyx_open_options* opts, uint64_t, uint64_t,
+inline int fake_borrow_estimate_load(const flyx_model_desc*, const flyx_open_options* opts, uint64_t, uint64_t,
                             flyx_load_estimate* out) {
   std::memset(out, 0, sizeof(*out));
   const int cap = opts ? flyx_decode_cap(opts->gpu_experts_plus_one) : -1;
-  const int e = cap >= 0 ? std::min(cap, g_loan_mock.total_experts) : 2;
+  const int e = cap >= 0 ? std::min(cap, g_fake_borrow.total_experts) : 2;
   out->experts_per_layer = e;
   out->dense_layers = 0;
-  out->weights_bytes = g_loan_mock.base_weights + uint64_t(e) * g_loan_mock.expert_bytes;
-  out->offload_pinned_bytes = uint64_t(g_loan_mock.total_experts - e) * g_loan_mock.expert_bytes;
+  out->weights_bytes = g_fake_borrow.base_weights + uint64_t(e) * g_fake_borrow.expert_bytes;
+  out->offload_pinned_bytes = uint64_t(g_fake_borrow.total_experts - e) * g_fake_borrow.expert_bytes;
   out->min_runtime_bytes = 0;
-  out->session_bytes = g_loan_mock.session_bytes;
-  out->prefill_fixed_bytes = g_loan_mock.ws_fixed;
-  out->prefill_row_bytes = g_loan_mock.ws_per_row;
+  out->session_bytes = g_fake_borrow.session_bytes;
+  out->prefill_fixed_bytes = g_fake_borrow.ws_fixed;
+  out->prefill_row_bytes = g_fake_borrow.ws_per_row;
   out->cpu_experts = 0;
   return 0;
 }
 
-inline int loan_mock_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out) {
+inline int fake_borrow_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out) {
   flyx_open_options cpu_opts = opts ? *opts : flyx_open_options{};
   cpu_opts.options = nullptr;
-  const int rc = g_loan_mock.cpu->open(desc, &cpu_opts, out);
+  const int rc = g_fake_borrow.cpu->open(desc, &cpu_opts, out);
   if (rc != 0) return rc;
-  std::lock_guard<std::mutex> lock(g_loan_mock.mu);
+  std::lock_guard<std::mutex> lock(g_fake_borrow.mu);
   const int cap = opts ? flyx_decode_cap(opts->gpu_experts_plus_one) : -1;
-  g_loan_mock.current_experts = cap >= 0 ? std::min(cap, g_loan_mock.total_experts) : 2;
-  g_loan_mock.opened_dense_layers = opts ? flyx_decode_cap(opts->gpu_layers_plus_one) : -1;
-  g_loan_mock.base_prefill_rows = 0;
-  g_loan_mock.base_ws = 0;
-  g_loan_mock.loan_ws = 0;
-  g_loan_mock.live_session_bytes = 0;
-  g_loan_mock.seq_bytes_map.clear();
-  g_loan_mock.live_sessions = 0;
-  g_loan_mock.loan_plans_live = 0;
-  g_loan_mock.requests = 0;
-  g_loan_mock.prefill_quiesced = false;
-  g_loan_mock.plans.clear();
+  g_fake_borrow.current_experts = cap >= 0 ? std::min(cap, g_fake_borrow.total_experts) : 2;
+  g_fake_borrow.opened_dense_layers = opts ? flyx_decode_cap(opts->gpu_layers_plus_one) : -1;
+  g_fake_borrow.base_prefill_rows = 0;
+  g_fake_borrow.base_ws = 0;
+  g_fake_borrow.borrow_ws = 0;
+  g_fake_borrow.live_session_bytes = 0;
+  g_fake_borrow.seq_bytes_map.clear();
+  g_fake_borrow.live_sessions = 0;
+  g_fake_borrow.borrow_plans_live = 0;
+  g_fake_borrow.requests = 0;
+  g_fake_borrow.prefill_quiesced = false;
+  g_fake_borrow.plans.clear();
   return 0;
 }
 
-inline int loan_mock_memory(flyx_bmodel*, flyx_memory_info* out) {
+inline int fake_borrow_memory(flyx_bmodel*, flyx_memory_info* out) {
   std::memset(out, 0, sizeof(*out));
-  std::lock_guard<std::mutex> lock(g_loan_mock.mu);
-  if (g_loan_mock.fail_after_temporary_lower && g_loan_mock.loan_plans_live > 0) {
-    g_loan_mock.fail_after_temporary_lower = false;
+  std::lock_guard<std::mutex> lock(g_fake_borrow.mu);
+  if (g_fake_borrow.fail_after_temporary_lower && g_fake_borrow.borrow_plans_live > 0) {
+    g_fake_borrow.fail_after_temporary_lower = false;
     throw std::bad_alloc();  // simulate a host allocation failure in the probe after lowering the temporary plan
   }
-  if (g_loan_mock.fail_after_probe_shrink && g_loan_mock.live_sessions > 0 &&
-      g_loan_mock.current_experts < 2) {
-    g_loan_mock.fail_after_probe_shrink = false;
-    throw std::bad_alloc();  // probe shrink happened inside time_loan_passes (scratch sequence is live)
+  if (g_fake_borrow.fail_after_probe_shrink && g_fake_borrow.live_sessions > 0 &&
+      g_fake_borrow.current_experts < 2) {
+    g_fake_borrow.fail_after_probe_shrink = false;
+    throw std::bad_alloc();  // probe shrink happened inside time_borrow_passes (scratch sequence is live)
   }
-  out->total = g_loan_mock.total_vram;
-  out->weights = g_loan_mock.base_weights + uint64_t(g_loan_mock.current_experts) * g_loan_mock.expert_bytes;
-  if (g_loan_mock.current_experts == 1) out->weights -= g_loan_mock.extra_growth;
-  out->workspace = g_loan_mock.base_ws + g_loan_mock.loan_ws;
-  out->granularity = g_loan_mock.granularity;
-  const uint64_t used = out->weights + out->workspace + g_loan_mock.live_session_bytes;
-  out->free = g_loan_mock.free_vram > used ? g_loan_mock.free_vram - used : 0;
+  out->total = g_fake_borrow.total_vram;
+  out->weights = g_fake_borrow.base_weights + uint64_t(g_fake_borrow.current_experts) * g_fake_borrow.expert_bytes;
+  if (g_fake_borrow.current_experts == 1) out->weights -= g_fake_borrow.extra_growth;
+  out->workspace = g_fake_borrow.base_ws + g_fake_borrow.borrow_ws;
+  out->granularity = g_fake_borrow.granularity;
+  const uint64_t used = out->weights + out->workspace + g_fake_borrow.live_session_bytes;
+  out->free = g_fake_borrow.free_vram > used ? g_fake_borrow.free_vram - used : 0;
   return 0;
 }
 
-inline int loan_mock_seq_size(flyx_bmodel*, const flyx_seq_layout* l, flyx_seq_size* out) {
+inline int fake_borrow_seq_size(flyx_bmodel*, const flyx_seq_layout* l, flyx_seq_size* out) {
   std::memset(out, 0, sizeof(*out));
   const int ctx = l && l->max_ctx > 0 ? l->max_ctx : 2048;
-  out->device = g_loan_mock.seq_bytes_for(ctx);
+  out->device = g_fake_borrow.seq_bytes_for(ctx);
   out->device_positions = ctx;
   out->host = 0;
-  out->strata_from = l && l->method == FLYX_KV_AUTO ? g_loan_mock.session_switch : INT32_MAX;
+  out->strata_from = l && l->method == FLYX_KV_AUTO ? g_fake_borrow.session_switch : INT32_MAX;
   return 0;
 }
 
-inline int loan_mock_seq_new(flyx_bmodel* m, int32_t max_ctx, flyx_seq** out) {
-  if (max_ctx == g_loan_mock.refuse_seq_rows) return FLYX_ERR_OOM;
-  const int rc = g_loan_mock.cpu->seq_new(m, max_ctx, out);
+inline int fake_borrow_seq_new(flyx_bmodel* m, int32_t max_ctx, flyx_seq** out) {
+  if (max_ctx == g_fake_borrow.refuse_seq_rows) return FLYX_ERR_OOM;
+  const int rc = g_fake_borrow.cpu->seq_new(m, max_ctx, out);
   if (rc == 0) {
-    std::lock_guard<std::mutex> lock(g_loan_mock.mu);
-    const uint64_t b = g_loan_mock.seq_bytes_for(max_ctx);
-    g_loan_mock.seq_bytes_map[*out] = b;
-    g_loan_mock.live_session_bytes += b;
-    ++g_loan_mock.live_sessions;
+    std::lock_guard<std::mutex> lock(g_fake_borrow.mu);
+    const uint64_t b = g_fake_borrow.seq_bytes_for(max_ctx);
+    g_fake_borrow.seq_bytes_map[*out] = b;
+    g_fake_borrow.live_session_bytes += b;
+    ++g_fake_borrow.live_sessions;
   }
   return rc;
 }
 
-inline int loan_mock_seq_new_in(flyx_bmodel* m, const flyx_seq_layout* l, flyx_seq** out) {
+inline int fake_borrow_seq_new_in(flyx_bmodel* m, const flyx_seq_layout* l, flyx_seq** out) {
   const int ctx = l && l->max_ctx > 0 ? l->max_ctx : 2048;
-  const int rc = g_loan_mock.cpu->seq_new(m, ctx, out);
+  const int rc = g_fake_borrow.cpu->seq_new(m, ctx, out);
   if (rc == 0) {
-    std::lock_guard<std::mutex> lock(g_loan_mock.mu);
-    const uint64_t b = g_loan_mock.seq_bytes_for(ctx);
-    g_loan_mock.seq_bytes_map[*out] = b;
-    g_loan_mock.live_session_bytes += b;
-    ++g_loan_mock.live_sessions;
+    std::lock_guard<std::mutex> lock(g_fake_borrow.mu);
+    const uint64_t b = g_fake_borrow.seq_bytes_for(ctx);
+    g_fake_borrow.seq_bytes_map[*out] = b;
+    g_fake_borrow.live_session_bytes += b;
+    ++g_fake_borrow.live_sessions;
   }
   return rc;
 }
 
-inline void loan_mock_seq_free(flyx_seq* s) {
+inline void fake_borrow_seq_free(flyx_seq* s) {
   if (s) {
-    std::lock_guard<std::mutex> lock(g_loan_mock.mu);
-    if (const auto it = g_loan_mock.seq_bytes_map.find(s); it != g_loan_mock.seq_bytes_map.end()) {
-      g_loan_mock.live_session_bytes -= std::min(g_loan_mock.live_session_bytes, it->second);
-      g_loan_mock.seq_bytes_map.erase(it);
+    std::lock_guard<std::mutex> lock(g_fake_borrow.mu);
+    if (const auto it = g_fake_borrow.seq_bytes_map.find(s); it != g_fake_borrow.seq_bytes_map.end()) {
+      g_fake_borrow.live_session_bytes -= std::min(g_fake_borrow.live_session_bytes, it->second);
+      g_fake_borrow.seq_bytes_map.erase(it);
     }
-    if (g_loan_mock.live_sessions > 0) --g_loan_mock.live_sessions;
+    if (g_fake_borrow.live_sessions > 0) --g_fake_borrow.live_sessions;
   }
-  g_loan_mock.cpu->seq_free(s);
+  g_fake_borrow.cpu->seq_free(s);
 }
 
-inline int loan_mock_lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
+inline int fake_borrow_lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
   {
-    std::lock_guard<std::mutex> lock(g_loan_mock.mu);
+    std::lock_guard<std::mutex> lock(g_fake_borrow.mu);
     if (prog->phase == FLYX_PHASE_PREFILL) {
-      if (prog->max_rows > g_loan_mock.max_prefill_rows) {
-        g_loan_mock.last_err = "mock: prefill rows exceed max_prefill_rows";
+      if (prog->max_rows > g_fake_borrow.max_prefill_rows) {
+        g_fake_borrow.last_err = "mock: prefill rows exceed max_prefill_rows";
         return -1;
       }
-      if (g_loan_mock.oom_above_rows > 0 && prog->max_rows > g_loan_mock.oom_above_rows) {
-        g_loan_mock.last_err = "mock: injected OOM for wide loan plan";
-        if (prog->temporary) g_loan_mock.note_move('x');
+      if (g_fake_borrow.oom_above_rows > 0 && prog->max_rows > g_fake_borrow.oom_above_rows) {
+        g_fake_borrow.last_err = "mock: injected OOM for wide borrow plan";
+        if (prog->temporary) g_fake_borrow.note_move('x');
         return FLYX_ERR_OOM;
       }
-      const bool is_loan = prog->temporary != 0;
-      const uint64_t ws = g_loan_mock.ws_for(prog->max_rows);
+      const bool is_borrow = prog->temporary != 0;
+      const uint64_t ws = g_fake_borrow.ws_for(prog->max_rows);
       const uint64_t weights =
-          g_loan_mock.base_weights + uint64_t(g_loan_mock.current_experts) * g_loan_mock.expert_bytes;
-      const uint64_t sess = g_loan_mock.live_session_bytes;
-      const uint64_t reserve = plan::device_reserve(g_loan_mock.total_vram, os::gpu_memory_paged());
-      const uint64_t next_ws = is_loan ? g_loan_mock.base_ws + g_loan_mock.loan_ws + ws : ws;
-      if (weights + next_ws + sess + reserve > g_loan_mock.free_vram) {
-        g_loan_mock.last_err = "mock: OOM lowering prefill plan";
+          g_fake_borrow.base_weights + uint64_t(g_fake_borrow.current_experts) * g_fake_borrow.expert_bytes;
+      const uint64_t sess = g_fake_borrow.live_session_bytes;
+      const uint64_t reserve = plan::device_reserve(g_fake_borrow.total_vram, os::gpu_memory_paged());
+      const uint64_t next_ws = is_borrow ? g_fake_borrow.base_ws + g_fake_borrow.borrow_ws + ws : ws;
+      if (weights + next_ws + sess + reserve > g_fake_borrow.free_vram) {
+        g_fake_borrow.last_err = "mock: OOM lowering prefill plan";
         return FLYX_ERR_OOM;
       }
     }
   }
-  if (prog->phase == FLYX_PHASE_PREFILL && prog->temporary && g_loan_mock.temporary_lower_ms > 0)
-    os::sleep_us(int64_t(g_loan_mock.temporary_lower_ms * 1000));
-  const int rc = g_loan_mock.cpu->lower(m, prog, out);
+  if (prog->phase == FLYX_PHASE_PREFILL && prog->temporary && g_fake_borrow.temporary_lower_ms > 0)
+    os::sleep_us(int64_t(g_fake_borrow.temporary_lower_ms * 1000));
+  const int rc = g_fake_borrow.cpu->lower(m, prog, out);
   if (rc != 0) return rc;
-  std::lock_guard<std::mutex> lock(g_loan_mock.mu);
+  std::lock_guard<std::mutex> lock(g_fake_borrow.mu);
   if (prog->phase == FLYX_PHASE_PREFILL) {
-    const bool is_loan = prog->temporary != 0;
-    if (is_loan) {
-      g_loan_mock.loan_ws += g_loan_mock.ws_for(prog->max_rows);
-      ++g_loan_mock.loan_plans_live;
-      g_loan_mock.note_move('l');
-    } else if (prog->max_rows > g_loan_mock.base_prefill_rows) {
-      g_loan_mock.base_prefill_rows = prog->max_rows;
-      g_loan_mock.base_ws = g_loan_mock.ws_for(prog->max_rows);
+    const bool is_borrow = prog->temporary != 0;
+    if (is_borrow) {
+      g_fake_borrow.borrow_ws += g_fake_borrow.ws_for(prog->max_rows);
+      ++g_fake_borrow.borrow_plans_live;
+      g_fake_borrow.note_move('l');
+    } else if (prog->max_rows > g_fake_borrow.base_prefill_rows) {
+      g_fake_borrow.base_prefill_rows = prog->max_rows;
+      g_fake_borrow.base_ws = g_fake_borrow.ws_for(prog->max_rows);
     }
-    g_loan_mock.plans[*out] = {prog->max_rows, is_loan};
+    g_fake_borrow.plans[*out] = {prog->max_rows, is_borrow};
   }
   return 0;
 }
 
-inline void loan_mock_plan_free(flyx_plan* p) {
+inline void fake_borrow_plan_free(flyx_plan* p) {
   {
-    std::lock_guard<std::mutex> lock(g_loan_mock.mu);
-    if (const auto it = g_loan_mock.plans.find(p); it != g_loan_mock.plans.end()) {
+    std::lock_guard<std::mutex> lock(g_fake_borrow.mu);
+    if (const auto it = g_fake_borrow.plans.find(p); it != g_fake_borrow.plans.end()) {
       if (it->second.second) {
-        const uint64_t ws = g_loan_mock.ws_for(it->second.first);
-        g_loan_mock.loan_ws -= std::min(g_loan_mock.loan_ws, ws);
-        if (g_loan_mock.loan_plans_live > 0) --g_loan_mock.loan_plans_live;
-        g_loan_mock.note_move('f');
+        const uint64_t ws = g_fake_borrow.ws_for(it->second.first);
+        g_fake_borrow.borrow_ws -= std::min(g_fake_borrow.borrow_ws, ws);
+        if (g_fake_borrow.borrow_plans_live > 0) --g_fake_borrow.borrow_plans_live;
+        g_fake_borrow.note_move('f');
       }
-      g_loan_mock.plans.erase(it);
+      g_fake_borrow.plans.erase(it);
     }
   }
-  g_loan_mock.cpu->plan_free(p);
+  g_fake_borrow.cpu->plan_free(p);
 }
 
-inline int loan_mock_request_boundary(flyx_seq*, int32_t begin) {
-  if (begin == 2 && g_loan_mock.before_prefill_barrier) g_loan_mock.before_prefill_barrier();
-  std::lock_guard<std::mutex> lock(g_loan_mock.mu);
+inline int fake_borrow_request_boundary(flyx_seq*, int32_t begin) {
+  if (begin == 2 && g_fake_borrow.before_prefill_barrier) g_fake_borrow.before_prefill_barrier();
+  std::lock_guard<std::mutex> lock(g_fake_borrow.mu);
   if (begin == 1) {
-    ++g_loan_mock.requests;
-    g_loan_mock.prefill_quiesced = false;
+    ++g_fake_borrow.requests;
+    g_fake_borrow.prefill_quiesced = false;
   } else if (begin == 2) {
-    if (g_loan_mock.requests != 1) return 1;  // not set: another request is open (the CUDA backend's contract)
-    g_loan_mock.prefill_quiesced = true;
-    ++g_loan_mock.boundary2_calls;
+    if (g_fake_borrow.requests != 1) return 1;  // not set: another request is open (the CUDA backend's contract)
+    g_fake_borrow.prefill_quiesced = true;
+    ++g_fake_borrow.boundary2_calls;
   } else {
-    if (g_loan_mock.requests > 0) --g_loan_mock.requests;
-    g_loan_mock.prefill_quiesced = false;
+    if (g_fake_borrow.requests > 0) --g_fake_borrow.requests;
+    g_fake_borrow.prefill_quiesced = false;
   }
   return 0;
 }
 
-inline int loan_mock_set_expert_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost* out) {
+inline int fake_borrow_set_expert_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost* out) {
   // Track D deleted the KeepLentPages scope guard, so nothing sets keeping
   // anymore: fire the shrink hook on every shrink (the test needs a hook
-  // inside the lend while the engine holds the loan lock).
-  if (g_loan_mock.before_loan_shrink && experts >= 0 && experts < g_loan_mock.current_experts)
-    g_loan_mock.before_loan_shrink();
+  // inside the borrow while the engine holds the borrow lock).
+  if (g_fake_borrow.before_borrow_shrink && experts >= 0 && experts < g_fake_borrow.current_experts)
+    g_fake_borrow.before_borrow_shrink();
   if (out) std::memset(out, 0, sizeof(*out));
-  std::lock_guard<std::mutex> lock(g_loan_mock.mu);
+  std::lock_guard<std::mutex> lock(g_fake_borrow.mu);
   // Enforce the exact CUDA ABI contract: residency moves only at quiescence or request_boundary(2) sole barrier.
-  if (g_loan_mock.requests > 0 && !(g_loan_mock.requests == 1 && g_loan_mock.prefill_quiesced)) {
-    ++g_loan_mock.refused_residency_calls;
+  if (g_fake_borrow.requests > 0 && !(g_fake_borrow.requests == 1 && g_fake_borrow.prefill_quiesced)) {
+    ++g_fake_borrow.refused_residency_calls;
     return 1;
   }
   if (experts == -1) return 0;
-  if (experts < 0 || experts > g_loan_mock.total_experts) return -1;
-  const int diff = std::abs(experts - g_loan_mock.current_experts);
-  const uint64_t bytes = uint64_t(diff) * g_loan_mock.expert_bytes;
-  const bool shrink = experts < g_loan_mock.current_experts;
-  if (diff > 0) g_loan_mock.note_move(shrink ? 's' : 'g');
-  g_loan_mock.current_experts = experts;
-  g_loan_mock.residency_history.push_back(experts);
+  if (experts < 0 || experts > g_fake_borrow.total_experts) return -1;
+  const int diff = std::abs(experts - g_fake_borrow.current_experts);
+  const uint64_t bytes = uint64_t(diff) * g_fake_borrow.expert_bytes;
+  const bool shrink = experts < g_fake_borrow.current_experts;
+  if (diff > 0) g_fake_borrow.note_move(shrink ? 's' : 'g');
+  g_fake_borrow.current_experts = experts;
+  g_fake_borrow.residency_history.push_back(experts);
   if (out) {
     out->pages = uint32_t(bytes / (2ull << 20));
     out->bytes = bytes;
-    // Asymmetric: shrink (lend) faster than grow (return).
+    // Asymmetric: shrink (borrow) faster than grow (return).
     out->ms = diff > 0 ? (shrink ? 2.0 * diff : 8.0 * diff) : 0.0;
   }
   return 0;
 }
 
-inline int loan_mock_ready(flyx_seq* seq) {
-  return g_loan_mock.on_ready ? g_loan_mock.on_ready() : g_loan_mock.cpu->ready(seq);
+inline int fake_borrow_ready(flyx_seq* seq) {
+  return g_fake_borrow.on_ready ? g_fake_borrow.on_ready() : g_fake_borrow.cpu->ready(seq);
 }
 
-inline int32_t loan_mock_expert_cold_routes(flyx_bmodel*, int32_t, double*, int32_t) {
-  ++g_loan_mock.route_queries;
+inline int32_t fake_borrow_expert_cold_routes(flyx_bmodel*, int32_t, double*, int32_t) {
+  ++g_fake_borrow.route_queries;
   return 0;  // keep the uniform route estimate
 }
 
-inline int loan_mock_replay_head(flyx_plan* plan, flyx_seq* seq, const flyx_gen_params* gen) {
-  if (!gen && g_loan_mock.on_check_replay) g_loan_mock.on_check_replay(seq);
-  return g_loan_mock.cpu->replay_head(plan, seq, gen);
+inline int fake_borrow_replay_head(flyx_plan* plan, flyx_seq* seq, const flyx_gen_params* gen) {
+  if (!gen && g_fake_borrow.on_check_replay) g_fake_borrow.on_check_replay(seq);
+  return g_fake_borrow.cpu->replay_head(plan, seq, gen);
 }
 
-inline int loan_mock_seq_limits(flyx_seq*, flyx_seq_limits* out) {
-  std::lock_guard<std::mutex> lock(g_loan_mock.mu);
-  if (g_loan_mock.refuse_seq_limits) return -1;
-  out->max_rows = g_loan_mock.seq_max_rows > 0 ? g_loan_mock.seq_max_rows : INT32_MAX;
+inline int fake_borrow_seq_limits(flyx_seq*, flyx_seq_limits* out) {
+  std::lock_guard<std::mutex> lock(g_fake_borrow.mu);
+  if (g_fake_borrow.refuse_seq_limits) return -1;
+  out->max_rows = g_fake_borrow.seq_max_rows > 0 ? g_fake_borrow.seq_max_rows : INT32_MAX;
   out->max_snap_lag = INT32_MAX;
   return 0;
 }
 
-inline int loan_mock_prefill(flyx_plan* plan, flyx_seq* seq, const int32_t* tokens, int32_t n, const flyx_gen_params* gen) {
-  bool is_loan = false;
+inline int fake_borrow_prefill(flyx_plan* plan, flyx_seq* seq, const int32_t* tokens, int32_t n, const flyx_gen_params* gen) {
+  bool is_borrow = false;
   int call_idx = 0;
   std::function<void(int, bool, int)> cb;
   {
-    std::lock_guard<std::mutex> lock(g_loan_mock.mu);
-    if (g_loan_mock.seq_max_rows > 0 && n > g_loan_mock.seq_max_rows) {
-      g_loan_mock.last_err = "prefill chunk size out of range";
+    std::lock_guard<std::mutex> lock(g_fake_borrow.mu);
+    if (g_fake_borrow.seq_max_rows > 0 && n > g_fake_borrow.seq_max_rows) {
+      g_fake_borrow.last_err = "prefill chunk size out of range";
       return -1;
     }
-    g_loan_mock.prefill_quiesced = false;
-    if (const auto it = g_loan_mock.plans.find(plan); it != g_loan_mock.plans.end()) is_loan = it->second.second;
-    call_idx = int(g_loan_mock.prefill_calls.size());
-    g_loan_mock.prefill_calls.push_back({n, g_loan_mock.current_experts, is_loan});
-    if (is_loan) g_loan_mock.note_move('p');
-    cb = g_loan_mock.on_prefill;
+    g_fake_borrow.prefill_quiesced = false;
+    if (const auto it = g_fake_borrow.plans.find(plan); it != g_fake_borrow.plans.end()) is_borrow = it->second.second;
+    call_idx = int(g_fake_borrow.prefill_calls.size());
+    g_fake_borrow.prefill_calls.push_back({n, g_fake_borrow.current_experts, is_borrow});
+    if (is_borrow) g_fake_borrow.note_move('p');
+    cb = g_fake_borrow.on_prefill;
   }
-  if (cb) cb(n, is_loan, call_idx);
-  return g_loan_mock.cpu->prefill(plan, seq, tokens, n, gen);
+  if (cb) cb(n, is_borrow, call_idx);
+  return g_fake_borrow.cpu->prefill(plan, seq, tokens, n, gen);
 }
 
-inline int loan_mock_launch(flyx_plan* plan, flyx_seq* seq, const flyx_gen_params* gen) {
+inline int fake_borrow_launch(flyx_plan* plan, flyx_seq* seq, const flyx_gen_params* gen) {
   {
-    std::lock_guard<std::mutex> lock(g_loan_mock.mu);
-    g_loan_mock.prefill_quiesced = false;
-    g_loan_mock.decode_experts.push_back(g_loan_mock.current_experts);
+    std::lock_guard<std::mutex> lock(g_fake_borrow.mu);
+    g_fake_borrow.prefill_quiesced = false;
+    g_fake_borrow.decode_experts.push_back(g_fake_borrow.current_experts);
   }
-  return g_loan_mock.cpu->launch(plan, seq, gen);
+  return g_fake_borrow.cpu->launch(plan, seq, gen);
 }
 
-inline int loan_mock_launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens,
+inline int fake_borrow_launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens,
                            int32_t n) {
   {
-    std::lock_guard<std::mutex> lock(g_loan_mock.mu);
-    g_loan_mock.prefill_quiesced = false;
-    g_loan_mock.decode_experts.push_back(g_loan_mock.current_experts);
+    std::lock_guard<std::mutex> lock(g_fake_borrow.mu);
+    g_fake_borrow.prefill_quiesced = false;
+    g_fake_borrow.decode_experts.push_back(g_fake_borrow.current_experts);
   }
-  if (g_loan_mock.cpu->launch_batch) return g_loan_mock.cpu->launch_batch(plans, seqs, gens, n);
+  if (g_fake_borrow.cpu->launch_batch) return g_fake_borrow.cpu->launch_batch(plans, seqs, gens, n);
   for (int32_t i = 0; i < n; ++i)
-    if (const int rc = g_loan_mock.cpu->launch(plans[i], seqs[i], gens[i]); rc != 0) return rc;
+    if (const int rc = g_fake_borrow.cpu->launch(plans[i], seqs[i], gens[i]); rc != 0) return rc;
   return 0;
 }
 
-inline int loan_mock_keep_lent_pages(flyx_bmodel*, int32_t on) {
-  std::lock_guard<std::mutex> lock(g_loan_mock.mu);
-  g_loan_mock.keeping = on != 0;
+inline int fake_borrow_keep_lent_pages(flyx_bmodel*, int32_t on) {
+  std::lock_guard<std::mutex> lock(g_fake_borrow.mu);
+  g_fake_borrow.keeping = on != 0;
   return 0;
 }
 
-const flyx_backend_api* loan_mock_entry() { return &g_loan_mock_api; }
+const flyx_backend_api* fake_borrow_entry() { return &g_fake_borrow_api; }
 
-}  // namespace flyx::test::loan_mock
+}  // namespace flyx::test::fake_borrow

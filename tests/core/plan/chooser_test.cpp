@@ -227,7 +227,7 @@ void shadow_storage_and_reload() {
         "the compact hosted HD256 3-bit copy prices 800 bytes per position");
   bool cpu_reload = false, cpu_decode = false;
   for (const auto& f : exact.matched) {
-    if (!f.feasible || f.plan.decode_path != plan::kCpuPath || f.plan.lent_scratch) continue;
+    if (!f.feasible || f.plan.decode_path != plan::kCpuPath || f.plan.borrowed_scratch) continue;
     if (f.plan.prefill_path == plan::kCpuPath)
       cpu_reload |= f.layout.strata_from == 3072 && f.scan_ms > 0 && near(f.exact_ms, 0);
     if (f.plan.prefill_path == plan::kMapped)
@@ -241,9 +241,9 @@ void hypothetical_lending() {
   forecasts[0].feasible = forecasts[1].feasible = true;
   forecasts[0].whole_ms = 100;
   forecasts[1].whole_ms = 50;
-  forecasts[1].plan.lent_scratch = true;
+  forecasts[1].plan.borrowed_scratch = true;
   check(plan::choose(&forecasts, 0) == 0 && forecasts[1].feasible,
-        "unwritten KV capacity still has a forecast, but cannot win the recommendation as a prefill loan");
+        "unwritten KV capacity still has a forecast, but cannot win the recommendation as a prefill borrow");
 }
 
 plan::ChooserInputs inkling_like() {
