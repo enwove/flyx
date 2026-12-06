@@ -54,10 +54,10 @@ struct PlanRecord {
   // budget/decode filters), so a future shadow writer can carry what the
   // selector would not rank. Empty with top_candidates.
   std::vector<plan::RejectedCandidate> rejected_candidates;
-  // rank_candidates' width anomalies and formula-vs-measurement gaps: diagnosis
-  // flags only, never ranking inputs. Empty with top_candidates. Empty arrays
-  // stay out of default JSON so default telemetry is unchanged.
-  std::vector<plan::WiderIsSlower> wider_is_slower;
+  // rank_candidates' measured-vs-baseline diagnostics (formula gaps and
+  // wider-slower-per-row anomalies): diagnosis flags only, never ranking inputs.
+  // Empty with top_candidates. Empty arrays stay out of default JSON so default
+  // telemetry is unchanged.
   std::vector<plan::MeasuredTimeDiff> measured_time_diff;
   // The prompt's other execution orders, priced (not candidates: nothing runs them yet): passes of other rows on each
   // path, static (the load's workspace grown) or lent (scratch from the unwritten reservation for the prompt), and

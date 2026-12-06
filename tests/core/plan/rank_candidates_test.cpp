@@ -986,9 +986,8 @@ int main(int argc, char** argv) {
       supply_stage_kernels(passes[0].layers);
       in.candidates.push_back(make_quote("m", p, p, std::move(passes), {}));
       std::vector<plan::RejectedCandidate> refused;
-      std::vector<plan::WiderIsSlower> anomalies;
-      auto ranked = plan::rank_candidates(in, &refused, &anomalies);
-      return std::tuple(ranked, refused, anomalies);
+      auto ranked = plan::rank_candidates(in, &refused);
+      return std::pair(ranked, refused);
     };
     const std::string pkey = plan::make_placement_id(
         make_placement(256, interfaces::PrefillOrder::pass_by_pass, interfaces::ColdExpertPath::gpu_reads_ram));
@@ -999,8 +998,8 @@ int main(int argc, char** argv) {
                                                  plan::WorkPhase::prefill, 0, 256, 256, 256, 10.0);
       short_sample.measured_stage_ms.push_back(s);
     }
-    const auto [short_ranked, short_refused, short_anomalies] = run_with_samples(short_sample);
-    const auto [bare_ranked, bare_refused, bare_anomalies] = run_with_samples(test_speed());
+    const auto [short_ranked, short_refused] = run_with_samples(short_sample);
+    const auto [bare_ranked, bare_refused] = run_with_samples(test_speed());
     check(short_ranked.size() == 1 && bare_ranked.size() == 1, "both price the long-context pass");
     if (short_ranked.size() == 1 && bare_ranked.size() == 1)
       check(near(*short_ranked[0].prefill_ms, *bare_ranked[0].prefill_ms, 1e-9),
@@ -1023,7 +1022,7 @@ int main(int argc, char** argv) {
         m.layer_index = 3;
       }
       s.measured_stage_ms.push_back(m);
-      const auto [r, f, a] = run_with_samples(s);
+      const auto [r, f] = run_with_samples(s);
       check(r.size() == 1 && near(*r[0].prefill_ms, *bare_ranked[0].prefill_ms, 1e-9),
             std::string("(b) a ") + name + " sample never matches");
     }
@@ -1043,10 +1042,9 @@ int main(int argc, char** argv) {
       auto passes = llama_passes(1, 256, 256, 5000, false);
       supply_stage_kernels(passes[0].layers);
       in.candidates.push_back(make_quote("m", p, p, std::move(passes), {}));
-      std::vector<plan::WiderIsSlower> wider;
-      std::vector<plan::MeasuredTimeDiff> gaps;
-      auto ranked = plan::rank_candidates(in, nullptr, &wider, &gaps);
-      return std::tuple(ranked, wider, gaps);
+      std::vector<plan::MeasuredTimeDiff> diffs;
+      auto ranked = plan::rank_candidates(in, nullptr, &diffs);
+      return std::pair(ranked, diffs);
     };
     const std::string pkey = plan::make_placement_id(
         make_placement(256, interfaces::PrefillOrder::pass_by_pass, interfaces::ColdExpertPath::gpu_reads_ram));
@@ -1056,8 +1054,8 @@ int main(int argc, char** argv) {
     whole_sample.measured_stage_ms.push_back(whole_layer_sample(
         "layer_body", 0, pkey, plan::WorkPhase::prefill, 5000, 5256, 256, 256, 10.0,
         {"attn_qkv", "attn_gpu", "attn_o", "kv_writeback", "ffn"}));
-    const auto [whole_ranked, whole_wider, whole_gaps] = run_with_samples(whole_sample);
-    const auto [bare_ranked, bare_wider, bare_gaps] = run_with_samples(test_speed());
+    const auto [whole_ranked, whole_diffs] = run_with_samples(whole_sample);
+    const auto [bare_ranked, bare_diffs] = run_with_samples(test_speed());
     check(whole_ranked.size() == 1, "whole-layer sample still ranks");
     if (whole_ranked.size() == 1 && bare_ranked.size() == 1) {
       check(near(*whole_ranked[0].prefill_ms, 10.0, 1e-9),
@@ -1150,10 +1148,10 @@ int main(int argc, char** argv) {
     plan::SpeedTable gap_sample = test_speed();
     gap_sample.measured_stage_ms.push_back(stage_sample(interfaces::WorkStage::Device::gpu, "attn_gpu", 0, pkey,
                                                         plan::WorkPhase::prefill, 5000, 5256, 256, 256, 10.0));
-    const auto [gap_ranked, gap_wider, gap_gaps] = run_with_samples(gap_sample);
-    check(gap_ranked.size() == 1 && !gap_gaps.empty(), "(d) a formula gap records a diagnostic");
-    if (!gap_gaps.empty())
-      check(gap_gaps[0].has_verdict && gap_gaps[0].stage_id == "attn_gpu",
+    const auto [gap_ranked, gap_diffs] = run_with_samples(gap_sample);
+    check(gap_ranked.size() == 1 && !gap_diffs.empty(), "(d) a formula gap records a diagnostic");
+    if (!gap_diffs.empty())
+      check(gap_diffs[0].has_enough_samples && gap_diffs[0].stage_id == "attn_gpu",
             "(d) the diagnostic names the mismatching stage");
     if (gap_ranked.size() == 1 && bare_ranked.size() == 1)
       check(*gap_ranked[0].prefill_ms > *bare_ranked[0].prefill_ms,
@@ -1190,11 +1188,10 @@ int main(int argc, char** argv) {
       pass.rows = 256;
       pass.layers = std::move(layers);
       in.candidates.push_back(make_quote("g", p, p, {std::move(pass)}, {}));
-      std::vector<plan::WiderIsSlower> wider;
-      std::vector<plan::MeasuredTimeDiff> gaps;
-      const auto ranked = plan::rank_candidates(in, nullptr, &wider, &gaps);
+      std::vector<plan::MeasuredTimeDiff> diffs;
+      const auto ranked = plan::rank_candidates(in, nullptr, &diffs);
       check(ranked.size() == 1, "(e) a matching sample prices even where the formula cannot");
-      check(wider.empty() && gaps.empty(), "(e) the unpriceable formula gap is skipped, never a refusal");
+      check(diffs.empty(), "(e) the unpriceable formula gap is skipped, never a refusal");
     }
   }
 
@@ -3165,7 +3162,7 @@ int main(int argc, char** argv) {
     check(!table.valid, "mismatched threads invalidate the table (no relabeling)");
   }
 
-  {  // Finding 9 + WiderIsSlower producer: spread-based diagnostic (no 25%, no retreat).
+  {  // Finding 9 + MeasuredTimeDiff producer: spread-based diagnostic (no 25%, no retreat).
     auto run_gap = [&](int count, double spread, double measured) {
       plan::RankInputs in;
       in.speed = test_speed();
@@ -3200,28 +3197,28 @@ int main(int argc, char** argv) {
       pass.rows = 64;
       pass.layers = {w};
       in.candidates.push_back(make_quote("gap", pp, pp, {std::move(pass)}, {}, 1, "qgap"));
-      std::vector<plan::MeasuredTimeDiff> gaps;
-      const auto ranked = plan::rank_candidates(in, nullptr, nullptr, &gaps);
-      return std::pair(ranked, gaps);
+      std::vector<plan::MeasuredTimeDiff> diffs;
+      const auto ranked = plan::rank_candidates(in, nullptr, &diffs);
+      return std::pair(ranked, diffs);
     };
     {
-      const auto [ranked, gaps] = run_gap(4, 0.1, 10.0);
-      check(ranked.size() == 1 && !gaps.empty() && gaps[0].has_verdict && ranked[0].timing_looks_wrong,
+      const auto [ranked, diffs] = run_gap(4, 0.1, 10.0);
+      check(ranked.size() == 1 && !diffs.empty() && diffs[0].has_enough_samples && ranked[0].timing_looks_wrong,
             ">=2 samples outside spread emits a verdict and sets timing_looks_wrong");
       if (ranked.size() == 1) check(near(*ranked[0].prefill_ms, 10.0, 1e-9), "rank order unchanged (uses measurement)");
     }
     {
-      const auto [ranked, gaps] = run_gap(4, 5.0, 1.05);
-      check(ranked.size() == 1 && gaps.empty() && !ranked[0].timing_looks_wrong,
+      const auto [ranked, diffs] = run_gap(4, 5.0, 1.05);
+      check(ranked.size() == 1 && diffs.empty() && !ranked[0].timing_looks_wrong,
             ">=2 samples inside spread emits no verdict");
     }
     {
-      const auto [ranked, gaps] = run_gap(1, 0.0, 2.0);
-      check(ranked.size() == 1 && gaps.size() == 1 && !gaps[0].has_verdict && !ranked[0].timing_looks_wrong,
+      const auto [ranked, diffs] = run_gap(1, 0.0, 2.0);
+      check(ranked.size() == 1 && diffs.size() == 1 && !diffs[0].has_enough_samples && !ranked[0].timing_looks_wrong,
             "<2 samples reports the ratio with no verdict");
-      if (!gaps.empty()) check(near(gaps[0].ratio, 2.0, 1e-9), "ratio is measured/formula");
+      if (!diffs.empty()) check(near(diffs[0].ratio, 2.0, 1e-9), "ratio is measured/formula");
     }
-    // WiderIsSlower real producer: same stage & layer at 32 rows vs 64 rows.
+    // MeasuredTimeDiff(compared_with=narrower_pass) real producer: same stage & layer at 32 rows vs 64 rows.
     auto run_wider_pair = [&](double narrow_ms, int narrow_cnt, double narrow_spread, double wide_ms, int wide_cnt,
                               double wide_spread) {
       plan::RankInputs in;
@@ -3271,8 +3268,12 @@ int main(int argc, char** argv) {
       pass2.rows = 64;
       pass2.layers = {w2};
       in.candidates.push_back(make_quote("w-slow", pp, pp, {pass2}, {}, 1, "qws"));
-      std::vector<plan::WiderIsSlower> wider;
-      const auto ranked = plan::rank_candidates(in, nullptr, &wider, nullptr);
+      std::vector<plan::MeasuredTimeDiff> wider;
+      const auto ranked = plan::rank_candidates(in, nullptr, &wider);
+      wider.erase(std::remove_if(wider.begin(), wider.end(), [](const plan::MeasuredTimeDiff& d) {
+                    return d.compared_with != plan::MeasuredTimeDiff::ComparedWith::narrower_pass;
+                  }),
+                  wider.end());
       return std::pair(ranked, wider);
     };
     {
@@ -3280,27 +3281,28 @@ int main(int argc, char** argv) {
       const auto [ranked, wider] = run_wider_pair(3.2, 4, 0.32, 12.8, 4, 0.64);
       check(ranked.size() == 2 && ranked[0].candidate_id == "w-fast" && ranked[0].rows_per_pass == 64 &&
                 !wider.empty() && ranked[0].timing_looks_wrong,
-            "wider-slower-beyond-spread emits WiderIsSlower and sets timing_looks_wrong without altering order/width");
+            "wider-slower-beyond-spread emits MeasuredTimeDiff(narrower_pass) and sets timing_looks_wrong without altering order/width");
       if (!wider.empty()) {
-        check(wider[0].narrower_rows == 32 && wider[0].wider_rows == 64 &&
+        check(wider[0].compared_with == plan::MeasuredTimeDiff::ComparedWith::narrower_pass &&
+                  wider[0].has_enough_samples && wider[0].narrower_rows == 32 && wider[0].wider_rows == 64 &&
                   near(wider[0].narrower_ms_per_row, 0.1, 1e-9) && near(wider[0].wider_ms_per_row, 0.2, 1e-9),
-              "WiderIsSlower records narrower/wider rows and per-row times");
+              "MeasuredTimeDiff(narrower_pass) records narrower/wider rows and per-row times");
       }
     }
     {
       // Difference within combined per-row spread (0.01 + 0.01 = 0.02 ms/row >= 0.01 ms/row).
       const auto [ranked, wider] = run_wider_pair(3.2, 4, 0.32, 7.04, 4, 0.64);
-      check(ranked.size() == 2 && wider.empty(), "difference within measured spread does not emit WiderIsSlower");
+      check(ranked.size() == 2 && wider.empty(), "difference within measured spread does not emit narrower_pass diff");
     }
     {
       // Insufficient samples (< 2 on one side) cannot judge spread -> no emission.
       const auto [ranked, wider] = run_wider_pair(3.2, 1, 0.0, 12.8, 4, 0.1);
-      check(ranked.size() == 2 && wider.empty(), "insufficient samples (< 2) does not emit WiderIsSlower");
+      check(ranked.size() == 2 && wider.empty(), "insufficient samples (< 2) does not emit narrower_pass diff");
     }
     {
       // Normal faster-or-equal wider pass (64 rows @ 5.12 ms = 0.08 ms/row <= 0.1 ms/row).
       const auto [ranked, wider] = run_wider_pair(3.2, 4, 0.1, 5.12, 4, 0.1);
-      check(ranked.size() == 2 && wider.empty(), "normal faster-or-equal wider pass does not emit WiderIsSlower");
+      check(ranked.size() == 2 && wider.empty(), "normal faster-or-equal wider pass does not emit narrower_pass diff");
     }
   }
 

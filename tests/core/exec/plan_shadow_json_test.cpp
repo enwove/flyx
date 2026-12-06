@@ -1,9 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // plan_record_json omits the selector's empty candidate fields
-// (top_candidates, rejected_candidates, wider_is_slower,
-// measured_time_diff) so the default telemetry payload is
-// unchanged while the load path has not wired the selector, and emits each
-// key once populated.
+// (top_candidates, rejected_candidates, measured_time_diff) so the default
+// telemetry payload is unchanged while the load path has not wired the
+// selector, and emits each key once populated.
 #include <string>
 
 #include "core/exec/plan_shadow.h"
@@ -21,13 +20,11 @@ int main() {
     const std::string full = plan_record_json(r, false);
     check(full.find("top_candidates") == std::string::npos, "empty top_candidates emits no key (full)");
     check(full.find("rejected_candidates") == std::string::npos, "empty rejected_candidates emits no key (full)");
-    check(full.find("wider_is_slower") == std::string::npos, "empty wider_is_slower emits no key (full)");
     check(full.find("measured_time_diff") == std::string::npos,
           "empty measured_time_diff emits no key (full)");
     const std::string compact = plan_record_json(r, true);
     check(compact.find("top_candidates") == std::string::npos, "empty top_candidates emits no key (compact)");
     check(compact.find("rejected_candidates") == std::string::npos, "empty rejected_candidates emits no key (compact)");
-    check(compact.find("wider_is_slower") == std::string::npos, "empty wider_is_slower emits no key (compact)");
     check(compact.find("measured_time_diff") == std::string::npos,
           "empty measured_time_diff emits no key (compact)");
   }
@@ -49,16 +46,23 @@ int main() {
     f.candidate_id = "L0/E0/R1024";
     f.reason = "incomplete estimate: sync_ms unknown";
     r.rejected_candidates.push_back(f);
-    plan::WiderIsSlower a;
-    a.scope = "prefill";
-    a.candidate_id = "L0/E0/R1024";
-    a.pass_pos = 0;
-    a.narrower_rows = 256;
-    a.wider_rows = 512;
-    a.narrower_ms_per_row = 0.05;
-    a.wider_ms_per_row = 0.06;
-    r.wider_is_slower.push_back(a);
+    plan::MeasuredTimeDiff n;
+    n.compared_with = plan::MeasuredTimeDiff::ComparedWith::narrower_pass;
+    n.scope = "prefill";
+    n.candidate_id = "L0/E0/R1024";
+    n.pass_pos = 0;
+    n.stage_id = "attn_gpu";
+    n.measured_ms = 30.72;
+    n.ratio = 1.2;
+    n.sample_count = 4;
+    n.has_enough_samples = true;
+    n.narrower_rows = 256;
+    n.wider_rows = 512;
+    n.narrower_ms_per_row = 0.05;
+    n.wider_ms_per_row = 0.06;
+    r.measured_time_diff.push_back(n);
     plan::MeasuredTimeDiff d;
+    d.compared_with = plan::MeasuredTimeDiff::ComparedWith::formula;
     d.scope = "prefill";
     d.candidate_id = "L0/E0/R1024";
     d.pass_pos = 0;
@@ -68,7 +72,7 @@ int main() {
     d.ratio = 1.4;
     d.spread_ms = 0.5;
     d.sample_count = 4;
-    d.has_verdict = true;
+    d.has_enough_samples = true;
     r.measured_time_diff.push_back(d);
     for (const bool compact : {false, true}) {
       const std::string j = plan_record_json(r, compact);
@@ -80,11 +84,11 @@ int main() {
       check(j.find("\"rejected_candidates\"") != std::string::npos &&
                 j.find("incomplete estimate") != std::string::npos,
             "populated rejected_candidates is emitted with its reason");
-      check(j.find("\"wider_is_slower\"") != std::string::npos,
-            "populated wider_is_slower is emitted");
       check(j.find("\"measured_time_diff\"") != std::string::npos &&
-                j.find("attn_gpu") != std::string::npos && j.find("has_verdict") != std::string::npos,
-            "populated measured_time_diff is emitted with its stage and verdict");
+                j.find("\"narrower_pass\"") != std::string::npos &&
+                j.find("\"formula\"") != std::string::npos &&
+                j.find("attn_gpu") != std::string::npos && j.find("has_enough_samples") != std::string::npos,
+            "populated measured_time_diff is emitted with compared_with, stage, and has_enough_samples");
     }
   }
 

@@ -279,40 +279,32 @@ struct RejectedCandidate {
   std::string reason;
 };
 
-// One timing anomaly: a wider width slower per row than a narrower one in the
-// same scope (unphysical: less amortization must not cost more a row).
-// Diagnosis flag only, never changes the order. Formula-vs-measurement gaps
-// are a separate diagnostic below.
-struct WiderIsSlower {
-  std::string scope;
-  std::string candidate_id;  // the placement or candidate compared
-  std::optional<int> pass_pos;
-  std::string stage_id;
-  int narrower_rows = 0;
-  int wider_rows = 0;
-  double narrower_ms_per_row = 0;
-  double wider_ms_per_row = 0;
-  double spread_ms = 0;
-  int sample_count = 0;
-  bool operator==(const WiderIsSlower&) const = default;
-};
-
-// MeasuredTimeDiff: the measured time and the formula estimate at the same
-// width differ by more than the measured spread; it is a diagnosis only and
-// never changes the order. The ranking uses the measurement; the gap is
-// recorded with the measured spread as the bound to locate the slow step.
-// With < 2 samples there is no verdict: only the ratio is reported.
+// MeasuredTimeDiff: diagnosis record when a measured elapsed time differs from
+// its baseline beyond the measured spread:
+// - compared_with == formula: measured stage/layer/pass vs formula at same width.
+// - compared_with == narrower_pass: wider pass slower per row than a narrower
+//   pass of the same stage and layer in the same scope.
+// Diagnosis only — never changes candidate order, excludes, or narrows.
+// With < 2 samples there is no verdict: has_enough_samples is false and only the
+// ratio is reported.
 struct MeasuredTimeDiff {
+  enum class ComparedWith { formula = 0, narrower_pass = 1 };
+
+  ComparedWith compared_with = ComparedWith::formula;
   std::string scope;
   std::string candidate_id;
   std::optional<int> pass_pos;
   std::string stage_id;  // the mismatching stage (or "layer:N" / "pass")
   double formula_ms = 0;
   double measured_ms = 0;
-  double ratio = 0;  // measured_ms / formula_ms
+  double ratio = 0;  // measured_ms / baseline (or wider_ms_per_row / narrower_ms_per_row)
   double spread_ms = 0;
   int sample_count = 0;
-  bool has_verdict = false;  // true only where >= 2 samples and outside spread
+  bool has_enough_samples = false;  // true only where >= 2 samples so spread can judge
+  int narrower_rows = 0;
+  int wider_rows = 0;
+  double narrower_ms_per_row = 0;
+  double wider_ms_per_row = 0;
   bool operator==(const MeasuredTimeDiff&) const = default;
 };
 
@@ -339,7 +331,6 @@ struct RankInputs {
 // priced pass and never split into per-layer GPU time.
 std::vector<OffloadCandidate> rank_candidates(const RankInputs& in,
                                               std::vector<RejectedCandidate>* refused = nullptr,
-                                              std::vector<WiderIsSlower>* wider = nullptr,
                                               std::vector<MeasuredTimeDiff>* measured_time_diffs = nullptr);
 
 // "Next stretch" anti-flap: switch only where the conservative net saving is
