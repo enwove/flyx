@@ -5981,9 +5981,10 @@ void resolve_expert_path_guards() {
                      std::to_string(rr) + " (facts=" + std::to_string(facts.path) +
                      ", est=" + std::to_string(est.cold_path) + ")")
                         .c_str());
-            require(arc == 0 && actual.path == est.cold_path &&
-                        actual.expert_arithmetic == FLYX_EXPERT_ARITHMETIC_SPLIT_DEPENDENT,
-                    "the CPU path always reports split-dependent arithmetic (Gate 4)");
+            const int expect_arith = expect_path == 3 ? FLYX_EXPERT_ARITHMETIC_SPLIT_DEPENDENT
+                                                      : FLYX_EXPERT_ARITHMETIC_PLACEMENT_INVARIANT;
+            require(arc == 0 && actual.path == est.cold_path && actual.expert_arithmetic == expect_arith,
+                    "CPU path reports split-dependent arithmetic and hybrid path reports placement-invariant (Gate 4)");
           }
         }
       }
