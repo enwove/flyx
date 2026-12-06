@@ -1299,10 +1299,12 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
         // ONE L2-issued L3 quote per authoritative bill, priced by the real
         // model work: layer work comes from the snapshot's model through the
         // source callback (core never includes models/).
+        // Real steady-decode count excludes the prefill-chosen first token (new_tokens - 1).
+        const int steady_decode_tokens = std::max(0, new_tokens - 1);
         plan::MemoryTable::RankQuoteGeometry geo;
         geo.prompt_rows = prompt_rows;
         geo.reused_prefix = prompt_start;
-        geo.remaining_decode_tokens = new_tokens;
+        geo.remaining_decode_tokens = steady_decode_tokens;
         geo.cpu_threads = 1;  // the real CPU pool width lands with PR 3 measurement
         // Real measured decode geometry: plain single-row single-token rounds
         // on this request's own rows and yield; unknown stays unknown and the
@@ -1350,7 +1352,7 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
         rank_in.candidates = std::move(l3_quotes);
         rank_in.request_work.prompt_rows = prompt_rows;
         rank_in.request_work.reused_prefix = prompt_start;
-        rank_in.request_work.remaining_decode_tokens = new_tokens;
+        rank_in.request_work.remaining_decode_tokens = steady_decode_tokens;
         rank_in.request_work.decode_rows = geo.decode_rows;
         rank_in.request_work.tokens_per_round = geo.tokens_per_round;
         rank_in.current_placement = current_placement;

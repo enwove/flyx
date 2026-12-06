@@ -1612,6 +1612,23 @@ int main() {
                 nf_json.find("\"has_full_width_sample\":false") != std::string::npos &&
                 nf_text.find("no full-width sample") != std::string::npos,
             "Finding 4: PlanShadow publishes has_full_width_sample=false in JSON and text without Engine accessors");
+
+      // #11: Post-first-token steady decode count excludes prefill's first token in quote & RankInputs.
+      // 1-token reply (new_tokens=1, rounds=0): 0 steady decode tokens -> decode_ms=0, remaining_decode_tokens=0.
+      ps.set_shadow_snapshot(obs_snap);
+      auto b_tok1 = ps.begin(&api, fake_bm, 0, 16, 1, nullptr);
+      auto rec_tok1 = ps.end(&api, fake_bm, b_tok1, 0, 16, 1, 1.0, 0, 1, 0, 0.0);
+      check(!rec_tok1.top_candidates.empty() &&
+                rec_tok1.top_candidates[0].request_work.remaining_decode_tokens == 0 &&
+                rec_tok1.top_candidates[0].decode_ms == 0.0,
+            "#11: 1-token reply excludes prefill-chosen first token -> remaining_decode_tokens=0 (no spurious decode)");
+
+      // 5-token reply with 4 decode rounds: steady decode count is 5 - 1 = 4 (NOT 5).
+      auto b_tok5 = ps.begin(&api, fake_bm, 0, 16, 5, nullptr);
+      auto rec_tok5 = ps.end(&api, fake_bm, b_tok5, 0, 16, 1, 1.0, 4, 5, 4, 16.0);
+      check(!rec_tok5.top_candidates.empty() &&
+                rec_tok5.top_candidates[0].request_work.remaining_decode_tokens == 4,
+            "#11: 5-token reply with 4 rounds prices remaining_decode_tokens=4 in both quote and RankInputs");
     }
   }
 
