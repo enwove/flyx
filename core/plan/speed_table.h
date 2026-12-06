@@ -19,12 +19,12 @@
 
 namespace flyx::plan {
 
-// How a TimedValue was established: measured on this machine, estimated from
+// How a SpeedTableValue was established: measured on this machine, estimated from
 // device physics, or unknown (never guessed: a candidate needing an unknown
 // required input is refused as an incomplete estimate, never ranked).
 enum class TimeCountedBy { measurement = 0, physics_estimate = 1, unknown = 2 };
 
-struct TimedValue {
+struct SpeedTableValue {
   double value = 0;
   TimeCountedBy counted_by = TimeCountedBy::unknown;
   int sample_count = 0;
@@ -42,7 +42,7 @@ enum class WorkPhase { prefill = 0, decode = 1 };
 struct MeasuredStageSample {
   WorkPhase phase = WorkPhase::prefill;
   flyx_dtype precision = FLYX_DT_BF16;
-  std::string placement_key;  // the placement id this measurement applies to
+  std::string make_placement_id;  // the placement id this measurement applies to
   interfaces::WorkStage::Device device = interfaces::WorkStage::Device::gpu;
   std::string kernel;
   int min_context_pos = 0;
@@ -69,7 +69,7 @@ struct MeasuredStageSample {
 struct PcieRates {
   struct Point {
     double bytes = 0;
-    TimedValue rate;
+    SpeedTableValue rate;
   };
   std::vector<Point> h2d_pinned;
   std::vector<Point> h2d_pageable;
@@ -77,12 +77,12 @@ struct PcieRates {
   std::vector<Point> d2h_pageable;
   // Rate for a copy of `bytes` bytes. *interpolated reports interpolation.
   // Unknown (no points, or non-positive bytes with no zero point): unknown.
-  TimedValue at(bool h2d, bool pinned, double bytes, bool* interpolated = nullptr) const;
+  SpeedTableValue at(bool h2d, bool pinned, double bytes, bool* interpolated = nullptr) const;
 };
 
 // Nominal hardware for SpeedTable::nominal_estimate: device physics the table
 // is estimated from before boot measurement replaces it.
-struct NominalHardware {
+struct HardwareSpecs {
   double vram_bytes_per_ms = 0;
   double ram_bytes_per_ms = 0;
   double gpu_flops_per_ms = 0;  // at weight_dtype_precision below
@@ -102,32 +102,32 @@ struct NominalHardware {
 
 struct SpeedTable {
   uint64_t version = 0;
-  TimedValue vram_bytes_per_ms;
+  SpeedTableValue vram_bytes_per_ms;
   // GPU compute by weight/compute dtype.
-  std::map<int32_t, TimedValue> gpu_flops_per_ms;
-  TimedValue ram_bytes_per_ms;
+  std::map<int32_t, SpeedTableValue> gpu_flops_per_ms;
+  SpeedTableValue ram_bytes_per_ms;
   // CPU compute by (dtype, threads).
-  std::map<std::pair<int32_t, int>, TimedValue> cpu_flops_per_ms;
+  std::map<std::pair<int32_t, int>, SpeedTableValue> cpu_flops_per_ms;
   PcieRates pcie_bytes_per_ms;
-  TimedValue disk_read_bytes_per_ms;
+  SpeedTableValue disk_read_bytes_per_ms;
   // Fixed costs: unknown until boot measurement (PR3) unless given.
-  TimedValue copy_start_ms;
-  TimedValue sync_ms;
-  TimedValue graph_capture_ms;
+  SpeedTableValue copy_start_ms;
+  SpeedTableValue sync_ms;
+  SpeedTableValue graph_capture_ms;
   // Staged samples collected while running (empty in PR1, filled in PR3).
   std::vector<MeasuredStageSample> measured_stage_ms;
   // Concurrent host-RAM bandwidth (shared by CPU compute, PCIe copies, host
   // staging). Unknown by default: L3 then serializes all host-RAM users on
   // one timeline.
-  TimedValue concurrent_ram_bytes_per_ms;
+  SpeedTableValue shared_ram_bytes_per_ms;
 
   // Physics-estimate table from device nominals. Rates are labeled
   // physics_estimate; copy_start_ms, sync_ms, graph_capture_ms stay unknown
-  // unless NominalHardware gives them explicitly.
-  static SpeedTable nominal_estimate(const NominalHardware& hw);
+  // unless HardwareSpecs gives them explicitly.
+  static SpeedTable nominal_estimate(const HardwareSpecs& hw);
 
-  TimedValue gpu_flops(int32_t dtype) const;
-  TimedValue cpu_flops(int32_t dtype, int threads) const;
+  SpeedTableValue gpu_flops(int32_t dtype) const;
+  SpeedTableValue cpu_flops(int32_t dtype, int threads) const;
 };
 
 // Logical bytes of one element of a dtype (weights and activations).

@@ -7,8 +7,8 @@
 namespace flyx::plan {
 namespace {
 
-TimedValue physics(double value, const char* scope) {
-  TimedValue t;
+SpeedTableValue physics(double value, const char* scope) {
+  SpeedTableValue t;
   t.value = value;
   t.counted_by = TimeCountedBy::physics_estimate;
   t.sample_count = 0;
@@ -17,7 +17,7 @@ TimedValue physics(double value, const char* scope) {
   return t;
 }
 
-TimedValue unknown() { return TimedValue{}; }
+SpeedTableValue unknown() { return SpeedTableValue{}; }
 
 bool finite_positive(double v) { return std::isfinite(v) && v > 0; }
 
@@ -58,7 +58,7 @@ double dtype_bytes(int32_t dtype) {
   return 2.0;
 }
 
-TimedValue PcieRates::at(bool h2d, bool pinned, double bytes, bool* interpolated) const {
+SpeedTableValue PcieRates::at(bool h2d, bool pinned, double bytes, bool* interpolated) const {
   if (interpolated) *interpolated = false;
   const std::vector<Point>* lane = nullptr;
   if (h2d) {
@@ -70,7 +70,7 @@ TimedValue PcieRates::at(bool h2d, bool pinned, double bytes, bool* interpolated
   // Exact point first (zero-byte copies match a zero point only).
   for (const auto& p : *lane) {
     if (p.bytes == bytes && finite_positive(p.rate.value)) {
-      TimedValue t = p.rate;
+      SpeedTableValue t = p.rate;
       t.interpolated = false;
       return t;
     }
@@ -85,7 +85,7 @@ TimedValue PcieRates::at(bool h2d, bool pinned, double bytes, bool* interpolated
   }
   if (finite.empty()) return unknown();
   if (finite.size() == 1) {
-    TimedValue t = finite[0]->rate;
+    SpeedTableValue t = finite[0]->rate;
     t.interpolated = (bytes != finite[0]->bytes);
     if (interpolated) *interpolated = t.interpolated;
     return t;
@@ -99,7 +99,7 @@ TimedValue PcieRates::at(bool h2d, bool pinned, double bytes, bool* interpolated
   }
   if (lo && hi && hi->bytes > lo->bytes) {
     const double slope = (hi->rate.value - lo->rate.value) / (hi->bytes - lo->bytes);
-    TimedValue t;
+    SpeedTableValue t;
     t.value = lo->rate.value + slope * (bytes - lo->bytes);
     if (!finite_positive(t.value)) return unknown();
     t.counted_by = lo->rate.counted_by == TimeCountedBy::measurement &&
@@ -115,7 +115,7 @@ TimedValue PcieRates::at(bool h2d, bool pinned, double bytes, bool* interpolated
   return unknown();
 }
 
-SpeedTable SpeedTable::nominal_estimate(const NominalHardware& hw) {
+SpeedTable SpeedTable::nominal_estimate(const HardwareSpecs& hw) {
   SpeedTable s;
   s.version = 1;
   s.vram_bytes_per_ms = physics(hw.vram_bytes_per_ms, "device-nominal");
@@ -123,7 +123,7 @@ SpeedTable SpeedTable::nominal_estimate(const NominalHardware& hw) {
   if (finite_positive(hw.gpu_flops_per_ms))
     s.gpu_flops_per_ms[hw.gpu_flops_dtype] = physics(hw.gpu_flops_per_ms, "device-nominal");
   if (finite_positive(hw.cpu_flops_per_ms) && hw.cpu_threads > 0) {
-    // NominalHardware carries the per-thread rate: the single-thread entry
+    // HardwareSpecs carries the per-thread rate: the single-thread entry
     // prices one expert's item, the scaled entry the whole pool.
     s.cpu_flops_per_ms[{hw.cpu_flops_dtype, 1}] = physics(hw.cpu_flops_per_ms, "device-nominal");
     if (hw.cpu_threads != 1)
@@ -158,13 +158,13 @@ SpeedTable SpeedTable::nominal_estimate(const NominalHardware& hw) {
   return s;
 }
 
-TimedValue SpeedTable::gpu_flops(int32_t dtype) const {
+SpeedTableValue SpeedTable::gpu_flops(int32_t dtype) const {
   const auto it = gpu_flops_per_ms.find(dtype);
   if (it != gpu_flops_per_ms.end()) return it->second;
   return unknown();
 }
 
-TimedValue SpeedTable::cpu_flops(int32_t dtype, int threads) const {
+SpeedTableValue SpeedTable::cpu_flops(int32_t dtype, int threads) const {
   const auto it = cpu_flops_per_ms.find({dtype, threads});
   if (it != cpu_flops_per_ms.end()) return it->second;
   // Fall back to the single-thread rate scaled linearly only where the table

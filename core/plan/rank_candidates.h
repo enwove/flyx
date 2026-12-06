@@ -10,7 +10,7 @@
 // will actually execute: current -> prefill, prefill, prefill -> decode,
 // decode. L3 never rewrites an old quote: after prefill, changed resources
 // or source placement get a NEW (epoch, quote_id) via
-// requote_decode_after_prefill.
+// quote_decode_again_after_prefill.
 //
 // L3 NEVER branches on layer kind: every formula lives in the layer's model
 // code (core/interfaces/layer_work.h) and arrives here as LayerWork stages.
@@ -50,7 +50,7 @@ struct Placement {
   int kv_full_precision_rows = 0;
   bool operator==(const Placement&) const = default;
 };
-std::string placement_key(const Placement& p);
+std::string make_placement_id(const Placement& p);
 
 // One directed switch, proven feasible by L2. Unknown capacity, peak, move,
 // return, or KV bytes REFUSE the candidate: estimates never fill them. Move
@@ -59,7 +59,7 @@ std::string placement_key(const Placement& p);
 // that moves is never confused with KV that stays: where it does not stay in
 // place, the download (GPU->host), upload (host->GPU), and staging (host RAM
 // copy) sizes must all be engaged.
-struct SwitchEdgeQuote {
+struct PlacementChangeQuote {
   bool feasible = false;
   Placement from_placement;
   Placement to_placement;
@@ -129,10 +129,10 @@ struct CandidateQuote {
   std::string candidate_id;
   interfaces::BytesCountedBy bytes_counted_by = interfaces::BytesCountedBy::backend_formula;
   // Present whenever current_placement != prefill.placement.
-  std::optional<SwitchEdgeQuote> current_to_prefill;
+  std::optional<PlacementChangeQuote> current_to_prefill;
   PhaseQuote prefill;
   // Present whenever prefill.placement != decode.placement.
-  std::optional<SwitchEdgeQuote> prefill_to_decode;
+  std::optional<PlacementChangeQuote> prefill_to_decode;
   PhaseQuote decode;
 };
 
@@ -142,32 +142,32 @@ struct CandidateQuote {
 // re-checks the gates on the new quote before executing it. An invalid
 // reissue (stale or empty new epoch/quote_id, or a reused quote_id) returns
 // nullopt and leaves the old quote untouched.
-std::optional<CandidateQuote> requote_decode_after_prefill(const CandidateQuote& old, PhaseQuote new_decode,
-                                                           std::optional<SwitchEdgeQuote> new_edge, uint64_t new_epoch,
+std::optional<CandidateQuote> quote_decode_again_after_prefill(const CandidateQuote& old, PhaseQuote new_decode,
+                                                           std::optional<PlacementChangeQuote> new_edge, uint64_t new_epoch,
                                                            std::string new_quote_id);
 
 // The workload a ranking prices: prompt rows from the reused prefix, plus the
-// remaining decode tokens. remaining_decode is the shortest justified
+// remaining decode tokens. remaining_decode_tokens is the shortest justified
 // remainder (what is planned from this switch point to the next reselection
 // boundary or request end), NEVER the output cap.
-struct RankWorkload {
+struct RequestWork {
   int prompt_rows = 0;
   int reused_prefix = 0;
-  int remaining_decode = 0;
+  int remaining_decode_tokens = 0;
   int decode_rows = 1;          // decode rows a round (1 + drafts)
   double tokens_per_round = 0;  // measured yield a round (0: decode geometry comes from the intervals)
-  bool operator==(const RankWorkload&) const = default;
+  bool operator==(const RequestWork&) const = default;
 };
 
 // The three execution gates: the decode floor plus the two relative bars
 // against the same chat baseline. All three are keyed into
 // BestCandidateTable, so a table built for a lower floor is never reused for
 // a higher one.
-struct RankGates {
+struct SpeedLimits {
   double min_tokens_per_second = 0;          // 0: no decode floor
   double chat_decode_ms_per_token = 0;       // baseline; 0: bar inactive
   double chat_ttft_ms = 0;                   // baseline; 0: bar inactive
-  bool operator==(const RankGates&) const = default;
+  bool operator==(const SpeedLimits&) const = default;
 };
 
 // One ranked offload candidate: the prefill and decode placements it was
@@ -192,7 +192,7 @@ struct OffloadCandidate {
   bool has_estimates = false;         // any formula estimate in the price
   bool authorized_for_execution = false;  // proven by measurement or a provable conservative bound
   bool timing_looks_wrong = false;    // a formula-vs-measurement gap (diagnosis only)
-  bool covered = false;  // every stage priced by measurement or proven bound
+  bool all_stage_times_measured = false;  // every stage priced by measurement or proven bound
   bool operator==(const OffloadCandidate&) const = default;
 };
 std::string offload_candidate_name(const OffloadCandidate& p);
@@ -228,8 +228,8 @@ struct WiderIsSlower {
 struct RankInputs {
   SpeedTable speed;
   std::vector<CandidateQuote> candidates;  // L2 fake quotes in PR1
-  RankWorkload workload;
-  RankGates gates;
+  RequestWork workload;
+  SpeedLimits gates;
   Placement current_placement;
   bool has_current = false;
   int cpu_threads = 1;  // CPU pool sharing parallel expert items
@@ -252,7 +252,7 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in,
 // non-positive remaining_tokens) invalidates the evaluation: valid = false,
 // should_switch = false. In particular a negative estimate_error_ms never
 // makes a losing switch pass.
-struct SwitchEval {
+struct SwitchSaving {
   bool valid = false;
   bool should_switch = false;
   double conservative_net_saving = 0;
@@ -263,7 +263,7 @@ struct SwitchEval {
   double incremental_return_ms = 0;
   double estimate_error_ms = 0;
 };
-SwitchEval evaluate_switch(int remaining_tokens, double stay_ms, double switch_plan_ms, double switch_ms,
+SwitchSaving evaluate_switch(int remaining_tokens, double stay_ms, double switch_plan_ms, double switch_ms,
                            double incremental_return_ms, double estimate_error_ms);
 
 // One proven linear cost piece of a candidate over an exact prompt interval:
@@ -297,8 +297,8 @@ struct BestCandidateTable {
   uint64_t quote_epoch = 0;
   Placement current_placement;
   bool has_current = false;
-  RankWorkload workload;  // the build workload (remainder and geometry anchor)
-  RankGates gates;
+  RequestWork workload;  // the build workload (remainder and geometry anchor)
+  SpeedLimits gates;
   int cpu_threads = 1;
   int min_prompt_rows = 0;
   int max_prompt_rows = 0;
@@ -361,8 +361,8 @@ BestCandidateTable build_best_candidate_table_pieces(const std::vector<Candidate
                                                      int max_prompt_rows);
 
 struct PickQuery {
-  RankWorkload workload;
-  RankGates gates;
+  RequestWork workload;
+  SpeedLimits gates;
   Placement current_placement;
   bool has_current = false;
   int cpu_threads = 1;
@@ -388,6 +388,6 @@ struct PickResult {
 // winner with ITS epoch and quote_id. Zero heap allocations, no full scan,
 // and never an extrapolation past max_prompt_rows.
 PickResult pick_candidate(const BestCandidateTable& table, const PickQuery& q) noexcept;
-const BestCandidateTable::Entry* pick_entry(const BestCandidateTable& table, const PickResult& r) noexcept;
+const BestCandidateTable::Entry* picked_candidate(const BestCandidateTable& table, const PickResult& r) noexcept;
 
 }  // namespace flyx::plan

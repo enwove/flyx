@@ -42,7 +42,7 @@ bool placement_equal(const Placement& a, const Placement& b) { return a == b; }
 
 }  // namespace
 
-std::string placement_key(const Placement& p) {
+std::string make_placement_id(const Placement& p) {
   char buf[256];
   std::snprintf(buf, sizeof(buf), "L%d/E%d/R%d/%s/%s/K%d/C%d/D%d/H%d/F%d", p.gpu_layers, p.gpu_experts_per_layer,
                 p.rows_per_pass, order_name(p.order).c_str(), cold_name(p.cold_path).c_str(), p.gpu_kv_positions,
@@ -52,8 +52,8 @@ std::string placement_key(const Placement& p) {
 
 std::string offload_candidate_name(const OffloadCandidate& p) { return p.candidate_id; }
 
-std::optional<CandidateQuote> requote_decode_after_prefill(const CandidateQuote& old, PhaseQuote new_decode,
-                                                            std::optional<SwitchEdgeQuote> new_edge,
+std::optional<CandidateQuote> quote_decode_again_after_prefill(const CandidateQuote& old, PhaseQuote new_decode,
+                                                            std::optional<PlacementChangeQuote> new_edge,
                                                             uint64_t new_epoch, std::string new_quote_id) {
   if (!(new_epoch > old.epoch) || new_quote_id.empty() || new_quote_id == old.quote_id) return std::nullopt;
   CandidateQuote out = old;
@@ -87,7 +87,7 @@ const MeasuredStageSample* find_sample(const SpeedTable& speed, const interfaces
     if (s.device != stage.device) continue;
     if (s.precision != stage.precision) continue;
     if (s.kernel != stage.kernel) continue;
-    if (s.placement_key != pkey) continue;
+    if (s.make_placement_id != pkey) continue;
     if (s.timing_boundary.empty()) continue;  // never matches: refused
     if (s.timing_boundary != stage.stage_id) continue;
     if (!(s.min_context_pos <= ctx_lo && ctx_hi <= s.max_context_pos)) continue;
@@ -111,7 +111,7 @@ StagePrice price_stage_formula(const interfaces::WorkStage& stage, const SpeedTa
   out.ok = true;
   const double bytes = stage.bytes;
   const double flops = stage.flops;
-  auto need_rate = [&](const TimedValue& t, const char* what) -> const TimedValue* {
+  auto need_rate = [&](const SpeedTableValue& t, const char* what) -> const SpeedTableValue* {
     if (t.counted_by == TimeCountedBy::unknown || !finite_positive(t.value)) {
       out.ok = false;
       out.fail = std::string("incomplete estimate: ") + what + " unknown";
@@ -123,7 +123,7 @@ StagePrice price_stage_formula(const interfaces::WorkStage& stage, const SpeedTa
     case Device::gpu: {
       double t = 0;
       if (bytes > 0) {
-        const TimedValue* r = need_rate(speed.vram_bytes_per_ms, "vram_bytes_per_ms");
+        const SpeedTableValue* r = need_rate(speed.vram_bytes_per_ms, "vram_bytes_per_ms");
         if (!r) return out;
         t = std::max(t, bytes / r->value);
       } else if (bytes < 0 || !std::isfinite(bytes)) {
@@ -132,8 +132,8 @@ StagePrice price_stage_formula(const interfaces::WorkStage& stage, const SpeedTa
         return out;
       }
       if (flops > 0) {
-        const TimedValue f = speed.gpu_flops(stage.precision);
-        const TimedValue* r = need_rate(f, "gpu_flops_per_ms");
+        const SpeedTableValue f = speed.gpu_flops(stage.precision);
+        const SpeedTableValue* r = need_rate(f, "gpu_flops_per_ms");
         if (!r) return out;
         t = std::max(t, flops / r->value);
       } else if (flops < 0 || !std::isfinite(flops)) {
@@ -153,13 +153,13 @@ StagePrice price_stage_formula(const interfaces::WorkStage& stage, const SpeedTa
         for (const auto& item : stage.cpu_items) {
           double item_ms = 0;
           if (item.bytes > 0) {
-            const TimedValue* r = need_rate(speed.ram_bytes_per_ms, "ram_bytes_per_ms");
+            const SpeedTableValue* r = need_rate(speed.ram_bytes_per_ms, "ram_bytes_per_ms");
             if (!r) return out;
             item_ms = std::max(item_ms, item.bytes / r->value);
           }
           if (item.flops > 0) {
-            const TimedValue f = speed.cpu_flops(item.precision, 1);
-            const TimedValue* r = need_rate(f, "cpu_flops_per_ms");
+            const SpeedTableValue f = speed.cpu_flops(item.precision, 1);
+            const SpeedTableValue* r = need_rate(f, "cpu_flops_per_ms");
             if (!r) return out;
             item_ms = std::max(item_ms, item.flops / r->value);
           }
@@ -175,14 +175,14 @@ StagePrice price_stage_formula(const interfaces::WorkStage& stage, const SpeedTa
       } else {
         double t = 0;
         if (bytes > 0) {
-          const TimedValue* r = need_rate(speed.ram_bytes_per_ms, "ram_bytes_per_ms");
+          const SpeedTableValue* r = need_rate(speed.ram_bytes_per_ms, "ram_bytes_per_ms");
           if (!r) return out;
           t = std::max(t, bytes / r->value);
         }
         if (flops > 0) {
           // Whole-stage CPU work (e.g. attn_cpu) scales with the pool.
-          const TimedValue f = speed.cpu_flops(stage.precision, std::max(1, cpu_threads));
-          const TimedValue* r = need_rate(f, "cpu_flops_per_ms");
+          const SpeedTableValue f = speed.cpu_flops(stage.precision, std::max(1, cpu_threads));
+          const SpeedTableValue* r = need_rate(f, "cpu_flops_per_ms");
           if (!r) return out;
           t = std::max(t, flops / r->value);
         }
@@ -202,7 +202,7 @@ StagePrice price_stage_formula(const interfaces::WorkStage& stage, const SpeedTa
         break;
       }
       bool interp = false;
-      const TimedValue r = speed.pcie_bytes_per_ms.at(stage.device == Device::pcie_h2d, stage.pinned_host, bytes,
+      const SpeedTableValue r = speed.pcie_bytes_per_ms.at(stage.device == Device::pcie_h2d, stage.pinned_host, bytes,
                                                       &interp);
       if (r.counted_by == TimeCountedBy::unknown || !finite_positive(r.value)) {
         out.ok = false;
@@ -211,7 +211,7 @@ StagePrice price_stage_formula(const interfaces::WorkStage& stage, const SpeedTa
       }
       out.ms = bytes / r.value;
       if (stage.needs_copy_start) {
-        const TimedValue* c = need_rate(speed.copy_start_ms, "copy_start_ms");
+        const SpeedTableValue* c = need_rate(speed.copy_start_ms, "copy_start_ms");
         if (!c) return out;
         out.ms += c->value;
       }
@@ -227,7 +227,7 @@ StagePrice price_stage_formula(const interfaces::WorkStage& stage, const SpeedTa
         out.ms = 0;
         break;
       }
-      const TimedValue* r = need_rate(speed.disk_read_bytes_per_ms, "disk_read_bytes_per_ms");
+      const SpeedTableValue* r = need_rate(speed.disk_read_bytes_per_ms, "disk_read_bytes_per_ms");
       if (!r) return out;
       out.ms = bytes / r->value;
       break;
@@ -242,7 +242,7 @@ StagePrice price_stage_formula(const interfaces::WorkStage& stage, const SpeedTa
         out.ms = 0;
         break;
       }
-      const TimedValue* r = need_rate(speed.ram_bytes_per_ms, "ram_bytes_per_ms");
+      const SpeedTableValue* r = need_rate(speed.ram_bytes_per_ms, "ram_bytes_per_ms");
       if (!r) return out;
       out.ms = bytes / r->value;
       break;
@@ -423,7 +423,7 @@ struct Scheduler {
   // share of what is left. Monotone decreasing in B_conc; full overlap where
   // B_conc covers the combined demand; serialized where it is saturated or
   // unknown. Concurrent stages NEVER beat the physical bus limit
-  // (total_ram_bytes / concurrent_ram_bytes_per_ms).
+  // (total_ram_bytes / shared_ram_bytes_per_ms).
   double ram_commit(double t0, double ram_bytes, double dur_nominal) {
     if (ram_bytes <= 0) return t0;
     if (!(dur_nominal > 0)) {
@@ -806,7 +806,7 @@ const MeasuredStageSample* match_whole_layer(const SpeedTable& speed, WorkPhase 
                                              std::vector<int>* matched_out) {
   for (const auto& s : speed.measured_stage_ms) {
     if (s.phase != phase) continue;
-    if (s.placement_key != pkey) continue;
+    if (s.make_placement_id != pkey) continue;
     if (s.timing_boundary.empty()) continue;  // whole-layer samples carry an explicit boundary
     if (s.covered_stages.size() < 2) continue;
     if (s.layer_index != layer) continue;
@@ -1055,7 +1055,7 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const Placement& p
     out.reason = "no layer work quoted for this phase";
     return out;
   }
-  const std::string pkey = placement_key(placement);
+  const std::string pkey = make_placement_id(placement);
   const bool vertical = placement.order == interfaces::PrefillOrder::layer_by_layer;
   // L2-quoted buffer pool: any weight-buffer wait without an engaged
   // buffer_count >= 1 refuses; the count is never invented.
@@ -1081,8 +1081,8 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const Placement& p
   sch.anomalies = anomalies;
   sch.vertical = vertical;
   sch.last_chunk = chunks.back().chunk;
-  sch.ram_shared = speed.concurrent_ram_bytes_per_ms.counted_by == TimeCountedBy::unknown;
-  sch.ram_bandwidth = sch.ram_shared ? 0 : speed.concurrent_ram_bytes_per_ms.value;
+  sch.ram_shared = speed.shared_ram_bytes_per_ms.counted_by == TimeCountedBy::unknown;
+  sch.ram_bandwidth = sch.ram_shared ? 0 : speed.shared_ram_bytes_per_ms.value;
   if (!sch.ram_shared && !finite_positive(sch.ram_bandwidth)) sch.ram_shared = true;
   sch.total_rows = 0;
   for (const auto& c : chunks) sch.total_rows += c.rows;
@@ -1137,7 +1137,7 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const Placement& p
   // Multi-layer whole-pass samples only cross-check the priced finish: they
   // never replaced a stage, and a large gap is recorded for diagnosis.
   for (const auto& s : speed.measured_stage_ms) {
-    if (s.placement_key != pkey || !finite_positive(s.ms)) continue;
+    if (s.make_placement_id != pkey || !finite_positive(s.ms)) continue;
     if (s.phase != phase) continue;
     if (s.timing_boundary.empty() && s.covered_stages.size() >= 2) {
       bool used = false;
@@ -1183,7 +1183,7 @@ struct SwitchPrice {
   bool proven = false;  // measured elapsed time, proven bound, or explicit zero move
 };
 
-SwitchPrice price_switch(const SwitchEdgeQuote& e, const SpeedTable& speed) {
+SwitchPrice price_switch(const PlacementChangeQuote& e, const SpeedTable& speed) {
   SwitchPrice out;
   if (!e.feasible) {
     out.reason = "switch not feasible: L2 proved no legal move";
@@ -1249,7 +1249,7 @@ SwitchPrice price_switch(const SwitchEdgeQuote& e, const SpeedTable& speed) {
   for (const auto& d : dirs) {
     if (d.bytes == 0) continue;
     bool interp = false;
-    const TimedValue r = speed.pcie_bytes_per_ms.at(d.h2d, true, double(d.bytes), &interp);
+    const SpeedTableValue r = speed.pcie_bytes_per_ms.at(d.h2d, true, double(d.bytes), &interp);
     if (r.counted_by == TimeCountedBy::unknown || !finite_positive(r.value)) {
       out.reason = std::string("incomplete estimate: pcie_bytes_per_ms unknown for the switch ") + d.what;
       return out;
@@ -1274,7 +1274,7 @@ SwitchPrice price_switch(const SwitchEdgeQuote& e, const SpeedTable& speed) {
     for (const auto& d : kdirs) {
       if (d.bytes == 0) continue;
       bool interp = false;
-      const TimedValue r = speed.pcie_bytes_per_ms.at(d.h2d, true, double(d.bytes), &interp);
+      const SpeedTableValue r = speed.pcie_bytes_per_ms.at(d.h2d, true, double(d.bytes), &interp);
       if (r.counted_by == TimeCountedBy::unknown || !finite_positive(r.value)) {
         out.reason = std::string("incomplete estimate: pcie_bytes_per_ms unknown for the switch ") + d.what;
         return out;
@@ -1438,10 +1438,10 @@ PhasePrice price_prefill(const PhaseQuote& phase, const SpeedTable& speed, const
 // [base, base + remaining) with zero gaps and overlaps, then prices each
 // interval's round directly from its own layers.
 DecodePrice price_decode(const PhaseQuote& phase, const SpeedTable& speed, const std::string& candidate_id,
-                         int remaining_decode, int decode_base, int cpu_threads,
+                         int remaining_decode_tokens, int decode_base, int cpu_threads,
                          std::vector<WiderIsSlower>* anomalies) {
   DecodePrice out;
-  if (remaining_decode <= 0) {
+  if (remaining_decode_tokens <= 0) {
     out.ok = true;
     return out;
   }
@@ -1508,9 +1508,9 @@ DecodePrice price_decode(const PhaseQuote& phase, const SpeedTable& speed, const
       }
     }
   }
-  if (expect != decode_base + remaining_decode) {
+  if (expect != decode_base + remaining_decode_tokens) {
     out.reason = "incomplete decode span: intervals cover " + std::to_string(expect - decode_base) + " of " +
-                 std::to_string(remaining_decode) + " tokens";
+                 std::to_string(remaining_decode_tokens) + " tokens";
     return out;
   }
   double total = 0, worst = 0;
@@ -1539,7 +1539,7 @@ DecodePrice price_decode(const PhaseQuote& phase, const SpeedTable& speed, const
   out.ok = true;
   out.total_ms = total;
   out.worst_ms_per_token = worst;
-  out.avg_ms_per_token = total / double(remaining_decode);
+  out.avg_ms_per_token = total / double(remaining_decode_tokens);
   out.has_estimates = has_estimates;
   out.all_proven = all_proven;
   return out;
@@ -1547,9 +1547,9 @@ DecodePrice price_decode(const PhaseQuote& phase, const SpeedTable& speed, const
 
 }  // namespace
 
-SwitchEval evaluate_switch(int remaining_tokens, double stay_ms, double switch_plan_ms, double switch_ms,
+SwitchSaving evaluate_switch(int remaining_tokens, double stay_ms, double switch_plan_ms, double switch_ms,
                            double incremental_return_ms, double estimate_error_ms) {
-  SwitchEval out;
+  SwitchSaving out;
   out.remaining_tokens = remaining_tokens;
   out.stay_ms = stay_ms;
   out.switch_plan_ms = switch_plan_ms;
@@ -1583,8 +1583,8 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
     refuse("", "no candidates to rank");
     return {};
   }
-  if (in.workload.prompt_rows < 0 || in.workload.remaining_decode < 0) {
-    refuse("", "negative prompt_rows or remaining_decode");
+  if (in.workload.prompt_rows < 0 || in.workload.remaining_decode_tokens < 0) {
+    refuse("", "negative prompt_rows or remaining_decode_tokens");
     return {};
   }
   if (in.cpu_threads < 1) {
@@ -1606,7 +1606,7 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
       refuse(id, "missing candidate_id");
       continue;
     }
-    const bool decode_runs = in.workload.remaining_decode > 0;
+    const bool decode_runs = in.workload.remaining_decode_tokens > 0;
     // Edge presence: a switch edge is quoted whenever the placements differ.
     // A supplied current_to_prefill edge always needs the verified current
     // placement and must run exactly current -> prefill.
@@ -1693,7 +1693,7 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
     }
     DecodePrice dec;
     if (decode_runs) {
-      dec = price_decode(q.decode, in.speed, q.candidate_id, in.workload.remaining_decode,
+      dec = price_decode(q.decode, in.speed, q.candidate_id, in.workload.remaining_decode_tokens,
                          in.workload.reused_prefix + in.workload.prompt_rows, in.cpu_threads, anomalies);
       if (!dec.ok) {
         refuse(id, dec.reason);
@@ -1772,7 +1772,7 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
     c.ms_per_token = decode_runs ? dec.avg_ms_per_token : 0;
     c.has_estimates = has_estimates;
     const bool quote_ok = q.epoch > 0 && !q.quote_id.empty();
-    c.covered = all_proven && !has_estimates;
+    c.all_stage_times_measured = all_proven && !has_estimates;
     c.authorized_for_execution = quote_ok && routing_ok && all_proven && !has_estimates;
     // Any formula gap priced for this candidate marks it for diagnosis.
     // Marking never alters the order.
@@ -2240,7 +2240,7 @@ PickResult pick_candidate(const BestCandidateTable& table, const PickQuery& q) n
   }
   out.steps_taken++;
   if (!(q.workload.reused_prefix == table.workload.reused_prefix &&
-        q.workload.remaining_decode == table.workload.remaining_decode &&
+        q.workload.remaining_decode_tokens == table.workload.remaining_decode_tokens &&
         q.workload.decode_rows == table.workload.decode_rows &&
         q.workload.tokens_per_round == table.workload.tokens_per_round)) {
     out.reason = "workload changed";
@@ -2310,7 +2310,7 @@ PickResult pick_candidate(const BestCandidateTable& table, const PickQuery& q) n
   return out;
 }
 
-const BestCandidateTable::Entry* pick_entry(const BestCandidateTable& table, const PickResult& r) noexcept {
+const BestCandidateTable::Entry* picked_candidate(const BestCandidateTable& table, const PickResult& r) noexcept {
   if (!r.valid || r.bucket < 0 || r.entry < 0) return nullptr;
   if (size_t(r.bucket) >= table.buckets.size()) return nullptr;
   const auto& bucket = table.buckets[size_t(r.bucket)];

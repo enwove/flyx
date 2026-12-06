@@ -118,7 +118,7 @@ the exact decode span; L3 prices each interval's round directly from its own
 layers and sums `(round_ms / tokens_per_round)` over the span, never
 extrapolating one decode round.
 
-A `SwitchEdgeQuote` proves feasibility directionally: coexistence peak, the
+A `PlacementChangeQuote` proves feasibility directionally: coexistence peak, the
 download (GPU to host) and upload (host to GPU) weight moves, the return
 reservation, and — where KV does not stay in place — the KV download, KV
 upload, and KV staging sizes (unknown KV is never confused with 0 KV).
@@ -130,7 +130,7 @@ a missing or zero count refuses where any stage waits for a buffer.
 Post-prefill change re-quotes: if resources or the source placement move
 after prefill, L2 issues a NEW `(epoch, quote_id)` re-pricing remaining
 decode, the switch peak, and the return reservation, and re-checking the
-gates. The old quote is never rewritten in place (`requote_decode_after_prefill`).
+gates. The old quote is never rewritten in place (`quote_decode_again_after_prefill`).
 
 ---
 
@@ -166,10 +166,10 @@ Rules the scheduler enforces, never a second lower bound:
 - Same-direction copies queue on one timeline.
 - CPU compute, PCIe copies, disk, and host staging all touch host RAM: while
   the concurrent rate is `unknown` they serialize on one shared host-RAM
-  timeline; where `concurrent_ram_bytes_per_ms` is numerically known, RAM
+  timeline; where `shared_ram_bytes_per_ms` is numerically known, RAM
   users reserve available bandwidth (full overlap where the combined demand
   fits, smooth contention slowdown below it, and never beating the physical
-  bus limit `total_ram_bytes / concurrent_ram_bytes_per_ms`).
+  bus limit `total_ram_bytes / shared_ram_bytes_per_ms`).
 - Cross-pass KV visibility: pass `k > 0` attention waits for pass `k - 1`
   `kv_writeback` of the same layer (where present).
 - Vertical streaming (`layer_by_layer`): across `K` prompt passes, a layer
@@ -269,7 +269,7 @@ and all gates passing.
 
 ## 5. Switching and the lookup table
 
-A `SwitchEdgeQuote` proves feasibility directionally: coexistence peak,
+A `PlacementChangeQuote` proves feasibility directionally: coexistence peak,
 download/upload bytes, return bytes, drain/rebuild/graph-capture needs, and
 — where KV does not stay in place — the KV download, KV upload, and KV
 staging sizes; unknown capacity, peak, move, return, or KV refuses. Switch
@@ -278,7 +278,7 @@ capture, or the edge's measured elapsed time where L2 measured it.
 Whole-session time is `prefill + switch + decode + future requests`, with the
 return priced beside the plan that incurs it.
 
-Anti-flap (`evaluate_switch`, returning `SwitchEval`): "next stretch" is the explicit remaining
+Anti-flap (`evaluate_switch`, returning `SwitchSaving`): "next stretch" is the explicit remaining
 stretch (`remaining_tokens > 0`) from this legal switch point to the next
 reselection boundary or request end; with no workload distribution, the
 shortest justified remaining work, never the output cap. Switch only where
@@ -292,7 +292,7 @@ mid-request bucket crossings switch once, no switch back afterwards.
 `BestCandidateTable` is the immutable background table keyed by the full
 key: `speed_table_version`, `quote_epoch` (uniform across every entry,
 `> 0`), `cpu_threads`, `current_placement`, workload (`prompt_rows`,
-`reused_prefix`, `remaining_decode`) inside the exact range
+`reused_prefix`, `remaining_decode_tokens`) inside the exact range
 `[min_prompt_rows, max_prompt_rows]`, and ALL THREE gates
 (`min_tokens_per_second` plus both relative bars): a lower floor never serves
 a higher one, and out-of-range prompts never clamp. It holds exact
@@ -338,8 +338,8 @@ Types are `CamelCase`; fields, functions, and files are `snake_case`. No
 |---|---|
 | `SpeedTable` | Uniform hardware rates and fixed costs; replaces `StartupMeasurements` |
 | `TimeCountedBy` (`measurement` / `physics_estimate` / `unknown`) | How a value was established |
-| `TimedValue` | One labeled hardware rate or fixed cost |
-| `NominalHardware` | Device nominals a physics-estimate table is built from |
+| `SpeedTableValue` | One labeled hardware rate or fixed cost |
+| `HardwareSpecs` | Device nominals a physics-estimate table is built from |
 | `BytesCountedBy` (`backend_formula` / `measurement` / `estimate`) | How bytes, routing, or access counts were established |
 | `WorkPhase` (`prefill` / `decode`) | Which phase a sample or quote prices |
 | `ColdExpertPath` (`gpu_reads_ram` / `gpu_and_cpu` / `cpu`) | Which device computes an offloaded expert's work |
@@ -347,11 +347,11 @@ Types are `CamelCase`; fields, functions, and files are `snake_case`. No
 | `Placement` | One phase's placement (`prefill` / `decode` per candidate) |
 | `PassWorkQuote` | One prefill pass's own scoped layers, rows, and context |
 | `DecodeIntervalQuote` | One decode interval's own scoped layers, span, width, and yield |
-| `SwitchEdgeQuote` | One directed, proven-feasible placement change |
+| `PlacementChangeQuote` | One directed, proven-feasible placement change |
 | `CandidateQuote` | ONE candidate's minimal pricing input under one `(epoch, quote_id)` |
-| `RankWorkload` | The workload a ranking prices (prompt rows, reused prefix, decode tokens) |
-| `RankGates` | The three execution gates (decode floor plus two chat bars) |
-| `SwitchEval` | The validated next-stretch anti-flap evaluation |
+| `RequestWork` | The workload a ranking prices (prompt rows, reused prefix, decode tokens) |
+| `SpeedLimits` | The three execution gates (decode floor plus two chat bars) |
+| `SwitchSaving` | The validated next-stretch anti-flap evaluation |
 | `CandidateCostPiece` | One proven exact linear cost interval of one candidate |
 | `BestCandidateTable` | Immutable background lookup table of exact envelope intervals |
 | `RankedRun` | One offline evaluation point (prompt length plus its ranking) |
@@ -363,12 +363,12 @@ Types are `CamelCase`; fields, functions, and files are `snake_case`. No
 |---|---|
 | `layer_work` | Each layer kind's formula in its model code (shared per-block-kind formulas in `models/layer_work.h`) |
 | `build_layer_work` | The shared full-layer assembly from one `LayerDims` |
-| `concurrent_ram_bytes_per_ms` | Concurrent host-RAM bandwidth for event-driven sharing |
-| `placement_key` | The placement id string for a `Placement` |
-| `requote_decode_after_prefill` | Re-prices remaining decode under a NEW `(epoch, quote_id)` |
-| `pick_entry` | The winning table entry for a `PickResult` |
-| `covered` | Every executed stage priced by measurement or proven bound |
-| `remaining_decode` | The shortest justified remaining decode remainder |
+| `shared_ram_bytes_per_ms` | Concurrent host-RAM bandwidth for event-driven sharing |
+| `make_placement_id` | The placement id string for a `Placement` |
+| `quote_decode_again_after_prefill` | Re-prices remaining decode under a NEW `(epoch, quote_id)` |
+| `picked_candidate` | The winning table entry for a `PickResult` |
+| `all_stage_times_measured` | Every executed stage priced by measurement or proven bound |
+| `remaining_decode_tokens` | The shortest justified remaining decode remainder |
 | `vram_bytes_per_ms` | Device memory bandwidth |
 | `gpu_flops_per_ms` | GPU compute by dtype |
 | `ram_bytes_per_ms` | Host memory bandwidth |

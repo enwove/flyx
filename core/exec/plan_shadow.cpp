@@ -113,8 +113,8 @@ nlohmann::ordered_json offload_candidate_json(const plan::OffloadCandidate& p) {
                            {"rows_per_pass", p.rows_per_pass},
                            {"quote_epoch", p.quote_epoch},
                            {"quote_id", p.quote_id},
-                           {"prefill", plan::placement_key(p.prefill)},
-                           {"decode", plan::placement_key(p.decode)}};
+                           {"prefill", plan::make_placement_id(p.prefill)},
+                           {"decode", plan::make_placement_id(p.decode)}};
   // Totals are absent (null, never 0) where a pass lacked evidence; ranked
   // output never holds them that way.
   j["whole_ms"] = p.whole_ms ? nlohmann::ordered_json(*p.whole_ms) : nlohmann::ordered_json(nullptr);
@@ -125,7 +125,7 @@ nlohmann::ordered_json offload_candidate_json(const plan::OffloadCandidate& p) {
   j["ms_per_token"] = p.ms_per_token;
   j["has_estimates"] = p.has_estimates;
   j["authorized_for_execution"] = p.authorized_for_execution;
-  j["covered"] = p.covered;
+  j["all_stage_times_measured"] = p.all_stage_times_measured;
   j["timing_looks_wrong"] = p.timing_looks_wrong;
   return j;
 }
@@ -714,7 +714,7 @@ std::string plan_record_text(const PlanRecord& r) {
     if (p.whole_ms) {
       std::snprintf(buf, sizeof(buf), " | candidate %s: whole %.0f ms (prefill %.0f, decode %.0f, switch %.0f)%s%s%s%s",
                     p.candidate_id.c_str(), *p.whole_ms, p.prefill_ms ? *p.prefill_ms : 0.0, p.decode_ms, p.switch_ms,
-                    p.has_estimates ? " estimated" : "", p.covered ? "" : " exposed-or-unknown",
+                    p.has_estimates ? " estimated" : "", p.all_stage_times_measured ? "" : " exposed-or-unknown",
                     p.authorized_for_execution ? " authorized" : "",
                     p.timing_looks_wrong ? " timing-looks-wrong" : "");
     } else {
