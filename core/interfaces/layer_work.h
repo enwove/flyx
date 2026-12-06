@@ -31,21 +31,23 @@ enum class PrefillOrder { pass_by_pass = 0, layer_by_layer = 1 };
 // How L2 counted a quote's bytes (or a routing / access-pattern estimate):
 // its own formula, a measurement, or a guess. Estimates rank labeled; only
 // measurements (or proven conservative bounds) authorize execution.
-enum class BytesCountedBy { backend_formula = 0, measurement = 1, estimate = 2 };
+enum class BytesCountedBy { backend_formula = 0, measurement = 1, estimate = 2,
+                              // A proven conservative upper bound (the section-6 physical expert/QSA
+                              // bound or a two-rule series bound): prices AND authorizes execution.
+                              bound = 3 };
 
 // Routing statistics: the rows each expert of each layer serves in one pass.
 // Separate from SpeedTable (it is not a time): sampled from router output,
-// estimated uniformly before any sample exists. L2 uses it to size cold
-// traffic; layer_work uses it to size per-expert CPU work.
+// or the section-6 physical upper bound (bound_rows_per_expert in
+// core/plan/expert_touch.h: D distinct non-resident experts share T routed
+// rows) where no sample exists yet. A proven physical or two-rule bound tags
+// bound and prices AND authorizes execution; only a guess tags estimate.
 struct ExpertRowCounts {
   // rows_per_expert[layer][expert]: the rows that expert serves in one pass.
   std::vector<std::vector<double>> rows_per_expert;
-  // How the counts were established: uniform_estimate() tags estimate;
+  // How the counts were established: a proven bound tags bound;
   // router-measured counts tag measurement.
   BytesCountedBy counted_by = BytesCountedBy::estimate;
-  // Uniform routing prior: every expert of every layer serves rows * top_k /
-  // n_experts rows. Declared here, defined in core/plan/speed_table.cpp.
-  static ExpertRowCounts uniform_estimate(int layers, int n_experts, double rows, int top_k);
 };
 
 // One layer's geometry for the shared per-block-kind work formulas in
@@ -233,10 +235,11 @@ struct LayerWork {
   std::string error;
   // How the routing counts (expert_rows) and each physical host/CPU KV access
   // partition were established: a uniform prior or a modeled access pattern
-  // tags estimate and never authorizes execution; a partition tags
-  // measurement ONLY when that partition itself was observed. Modeled pair
-  // splits (and any whole-pattern summary containing an estimated partition)
-  // stay estimates.
+  // tags estimate and never authorizes execution; a proven physical or
+  // two-rule bound tags bound and authorizes like a measurement; a partition
+  // tags measurement ONLY when that partition itself was observed. Modeled
+  // pair splits (and any whole-pattern summary containing an estimated
+  // partition) stay estimates.
   BytesCountedBy routing_counted_by = BytesCountedBy::backend_formula;
   BytesCountedBy access_pattern_counted_by = BytesCountedBy::backend_formula;
   BytesCountedBy gpu_pcie_kv_counted_by = BytesCountedBy::backend_formula;

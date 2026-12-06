@@ -6,6 +6,7 @@
 // capacity bytes come from backend ABI quotes; core never sums raw weight
 // bytes.
 #include "core/plan/memory_table.h"
+#include "core/plan/expert_touch.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1924,20 +1925,22 @@ std::optional<CandidateQuote> MemoryTable::issue_rank_quote(
                           std::string* why) -> std::optional<std::vector<interfaces::LayerWork>> {
     std::vector<interfaces::LayerWork> out;
     out.reserve(size_t(layers));
-    // Uniform routing prior for the pass width, labeled estimate (router-
-    // measured counts arrive with the PR 3 router sampler).
+    // Section-6 physical bound for the pass width: D distinct non-resident
+    // experts share T routed rows, tagged bound (prices AND authorizes like
+    // any other upper bound). No uniform-router estimate anywhere.
+    // Router-measured points tighten the bound from Step 4's fill-as-run.
     interfaces::ExpertRowCounts routing;
-    routing.counted_by = interfaces::BytesCountedBy::estimate;
+    routing.counted_by = interfaces::BytesCountedBy::bound;
     routing.rows_per_expert.assign(size_t(layers), {});
+    ExpertTouchSource touch;
+    const int top_k = shape_.topk > 0 ? shape_.topk : 1;
+    std::vector<int> moe_width(size_t(std::max(0, layers)), 0);
     for (int l = 0; l < layers; ++l) {
-      int width = 0;
       for (const auto& e : entries_) {
         if (e.layer == l && e.drafter_id < 0 && e.kind == MemoryEntry::Kind::moe_expert)
-          width = std::max(width, e.expert + 1);
+          moe_width[size_t(l)] = std::max(moe_width[size_t(l)], e.expert + 1);
       }
-      if (width <= 0) continue;
-      const int top_k = shape_.topk > 0 ? shape_.topk : 1;
-      routing.rows_per_expert[size_t(l)].assign(size_t(width), double(rows) * double(top_k) / double(width));
+      if (moe_width[size_t(l)] > 0) touch.set_layer(l, moe_width[size_t(l)], top_k);
     }
     for (int l = 0; l < layers; ++l) {
       std::string layer_why;
@@ -1945,6 +1948,14 @@ std::optional<CandidateQuote> MemoryTable::issue_rank_quote(
       if (!in) {
         if (why) *why = layer_why;
         return std::nullopt;
+      }
+      if (moe_width[size_t(l)] > 0) {
+        // Canonical worst-case-consistent assignment of the bound: the first D
+        // cold experts share T rows. Resident experts serve none here; their
+        // traffic needs no host bytes.
+        const int resident = int(in->placement.gpu_experts.size());
+        routing.rows_per_expert[size_t(l)] = bound_rows_per_expert(
+            moe_width[size_t(l)], in->placement.cold_expert_indices, touch.expert_touch(l, resident, rows));
       }
       in->expert_rows = &routing;
       auto lw = work(*in);

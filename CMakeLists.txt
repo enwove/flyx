@@ -196,6 +196,7 @@ add_library(flyx_core STATIC
   core/plan/memory_size_calculator.cpp
   core/plan/pass_width.cpp
   core/plan/rank_candidates.cpp
+  core/plan/expert_touch.cpp
   core/plan/series_bound.cpp
   core/plan/stage_schedule.cpp
   core/plan/best_candidate_table.cpp

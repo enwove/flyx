@@ -916,7 +916,8 @@ int main(int argc, char** argv) {
     in.request_work.decode_rows = 1;
     in.request_work.tokens_per_round = 1;
     in.cpu_threads = 8;
-    interfaces::ExpertRowCounts routing = interfaces::ExpertRowCounts::uniform_estimate(2, 8, 1.0, 2);
+    interfaces::ExpertRowCounts routing;
+    routing.rows_per_expert = {std::vector<double>(8, 0.25), std::vector<double>(8, 0.25)};
     routing.counted_by = interfaces::BytesCountedBy::measurement;  // router-measured counts
     auto decode_layers = [&](bool streamed) {
       std::vector<interfaces::LayerWork> out;
@@ -1673,18 +1674,20 @@ int main(int argc, char** argv) {
       check(ranked.size() == 1 && ranked[0].has_estimates && !ranked[0].authorized_for_execution,
             "an estimated byte quote never authorizes execution");
     }
-    {  // Estimated routing (uniform prior) clears authorization on a MoE layer.
+    {  // Estimated routing clears authorization on a MoE layer.
       plan::RankInputs in;
       in.speed = measured_speed();
       in.request_work.prompt_rows = 0;
       in.request_work.remaining_decode_tokens = 8;
       in.request_work.decode_rows = 1;
       in.cpu_threads = 8;
-      interfaces::ExpertRowCounts uniform = interfaces::ExpertRowCounts::uniform_estimate(1, 8, 1.0, 2);
+      interfaces::ExpertRowCounts estimated;
+      estimated.rows_per_expert = {std::vector<double>(8, 0.25)};
+      estimated.counted_by = interfaces::BytesCountedBy::estimate;
       const plan::Placement p = make_placement(1, interfaces::PrefillOrder::pass_by_pass,
                                                interfaces::ColdExpertPath::gpu_reads_ram);
       const std::string pkey = plan::make_placement_id(p);
-      auto li = layer_input(0, 1, 0, 1, false, &uniform);
+      auto li = layer_input(0, 1, 0, 1, false, &estimated);
       li.placement.gpu_experts = {0, 1, 2, 3, 4, 5, 6, 7};
       li.placement.cold_expert_indices = {};
       std::vector<interfaces::LayerWork> layers{models::build_layer_work(li, moe_dims())};
@@ -2426,7 +2429,8 @@ int main(int argc, char** argv) {
     new_decode.fits = true;
     new_decode.buffer_count = 1;
     {
-      interfaces::ExpertRowCounts routing = interfaces::ExpertRowCounts::uniform_estimate(2, 8, 1.0, 2);
+      interfaces::ExpertRowCounts routing;
+      routing.rows_per_expert = {std::vector<double>(8, 0.25), std::vector<double>(8, 0.25)};
       routing.counted_by = interfaces::BytesCountedBy::measurement;
       for (int l = 0; l < 2; ++l) {
         auto li = layer_input(l, 1, 1024, 1, true, &routing);

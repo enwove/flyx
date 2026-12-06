@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "core/interfaces/layer_work.h"
+#include "core/plan/expert_touch.h"
 #include "core/modelfile/modelfile.h"
 #include "models/layer_work.h"
 #include "models/llama/llama.h"
@@ -500,7 +501,7 @@ int main() {
     }
   }
 
-  {  // 8g. MoE rows_per_expert: explicit routing, uniform prior, CPU items.
+  {  // 8g. MoE rows_per_expert: explicit routing, the section-6 bound, CPU items.
     interfaces::LayerDims d;
     d.hidden = 512;
     d.n_heads = 8;
@@ -510,7 +511,13 @@ int main() {
     d.n_experts = 8;
     d.top_k = 2;
     d.expert_inter = 256;
-    interfaces::ExpertRowCounts uniform = interfaces::ExpertRowCounts::uniform_estimate(2, 8, 256.0, 2);
+    // No uniform prior: the physical bound (4 cold experts, 256 rows:
+    // D = 4, T = 512) shared over the cold experts, tagged bound.
+    plan::ExpertTouchSource touch;
+    touch.set_layer(1, 8, 2);
+    interfaces::ExpertRowCounts bounded;
+    bounded.rows_per_expert = {{}, plan::bound_rows_per_expert(8, {4, 5, 6, 7}, touch.expert_touch(1, 4, 256))};
+    bounded.counted_by = interfaces::BytesCountedBy::bound;
     interfaces::LayerWorkInput in;
     in.layer_index = 1;
     in.shape.rows = 256;
@@ -518,15 +525,16 @@ int main() {
     in.placement.cold_path = interfaces::ColdExpertPath::cpu;
     in.placement.gpu_experts = {0, 1, 2, 3};
     in.placement.cold_expert_indices = {4, 5, 6, 7};
-    in.expert_rows = &uniform;
+    in.expert_rows = &bounded;
     const auto w = models::build_layer_work(in, d);
     check(w.valid, "MoE work with routing valid");
-    check(w.routing_counted_by == interfaces::BytesCountedBy::estimate, "the uniform prior tags estimate");
+    check(w.routing_counted_by == interfaces::BytesCountedBy::bound, "the bound tags bound, not estimate");
     check(w.rows_per_expert.size() == 8, "rows_per_expert carried for inspection");
     double sum = 0;
-    for (double r : w.rows_per_expert) {
+    for (size_t i = 0; i < w.rows_per_expert.size(); ++i) {
+      const double r = w.rows_per_expert[i];
       sum += r;
-      check(near(r, 64.0), "uniform routing splits r*top_k evenly");
+      check(near(r, i < 4 ? 0.0 : 128.0), "the bound shares T over the D cold experts only");
     }
     check(near(sum, 512.0), "rows sum to r * top_k");
     const interfaces::WorkStage* cpu = find_stage(w, "moe_cpu");
@@ -546,7 +554,7 @@ int main() {
     in.layer_index = 0;
     in.expert_rows = &routed;
     const auto w2 = models::build_layer_work(in, d);
-    check(near(w2.rows_per_expert[0], 512.0), "explicit routing overrides the uniform prior");
+    check(near(w2.rows_per_expert[0], 512.0), "explicit routing overrides the bound fill");
     check(w2.routing_counted_by == interfaces::BytesCountedBy::measurement,
           "router-measured counts tag measurement");
     // Missing routing refuses.
