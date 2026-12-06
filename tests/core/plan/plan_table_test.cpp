@@ -305,14 +305,23 @@ void unmeasured_refuses_naming_scope() {
 void fused_isolation_and_no_table() {
   Fixture f;
   plan::TimeSource fused_time(f.speed, plan::BatchKind::fused_decode);
-  plan::PassPricer fused_pricer(f.baked, f.speed, plan::BatchKind::fused_decode,
-                                plan::LayerWorkIntoFn(fake_moe_into), 1);
+  plan::PassPricer fused_pricer_no_sess(f.baked, f.speed, plan::BatchKind::fused_decode,
+                                        plan::LayerWorkIntoFn(fake_moe_into), 1);
   plan::MoveCost fused_moves(fused_time);
   plan::PlanDomain domain;
   domain.kind = plan::BatchKind::fused_decode;
   domain.rows_max = 16;
   domain.ctx_max = 64;
   std::string missing;
+  auto no_sess =
+      plan::PlanTable::build(domain, {plan(8, 8)}, fused_pricer_no_sess, fused_moves, plan::choose, &missing, "t");
+  check(!no_sess.has_value() && missing.find("session_kv_layouts") != std::string::npos,
+        "fused build refuses without per-session KV layouts");
+
+  f.baked.session_kv_layouts = {{0}};
+  plan::PassPricer fused_pricer(f.baked, f.speed, plan::BatchKind::fused_decode,
+                                plan::LayerWorkIntoFn(fake_moe_into), 1);
+  missing.clear();
   auto refused = plan::PlanTable::build(domain, {plan(8, 8)}, fused_pricer, fused_moves, plan::choose, &missing, "t");
   check(!refused.has_value() && missing.find("unmeasured scope") != std::string::npos,
         "fused build refuses without fused_decode measurements");
@@ -487,14 +496,18 @@ void fused_real_geometry_no_table_and_move_bound() {
     b.residency = {plan::LayerResidency{true, 8, 2}};  // host KV starts at position 2!
     b.session_kv_layouts = {{2}, {100}};               // session 0: dev_pos=2, session 1: dev_pos=100
     cache_fused_graphs(b);
-    plan::OffloadPlan p_ram = plan(8, 64);
+    plan::OffloadPlan p_ram = plan(8, 4);
     p_ram.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
-    plan::OffloadPlan p_hyb = plan(8, 64);
+    plan::OffloadPlan p_hyb = plan(8, 4);
     p_hyb.cold_path = interfaces::ColdExpertPath::gpu_and_cpu;
-    plan::OffloadPlan p_cpu = plan(8, 64);
+    plan::OffloadPlan p_cpu = plan(8, 4);
     p_cpu.cold_path = interfaces::ColdExpertPath::cpu;
-    plan::OffloadPlan p_move = plan(0, 64);
+    plan::OffloadPlan p_move = plan(0, 4);
     p_move.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+    plan::OffloadPlan p_ram2 = plan(8, 2);
+    p_ram2.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+    plan::OffloadPlan p_ram64 = plan(8, 64);
+    p_ram64.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
 
     plan::PassPricer pricer(b, s, plan::BatchKind::fused_decode, plan::LayerWorkIntoFn(fused_work_into), 1);
     plan::MoveCost moves(time);
@@ -507,29 +520,41 @@ void fused_real_geometry_no_table_and_move_bound() {
     check(x13.ok && y22.ok && !near(x13.ms, y22.ms) && x13.ms > y22.ms,
           "1+3 vs 2+2 rows at the same context price differently from real geometry");
 
+    // Unknown session in RequestShape refuses explicitly (never falls back to base residency).
+    const std::array<plan::RequestShape, 2> r_bad_sess = {plan::RequestShape{0, 1, 0}, plan::RequestShape{4, 1, 99}};
+    const plan::PricedTime bad_p = plan::price_fused(b, p_ram2, r_bad_sess, pricer, moves, b.split_rules);
+    check(!bad_p.ok && bad_p.missing.find("unknown session") != std::string::npos,
+          "price_fused refuses unknown session ID instead of falling back to base residency");
+
     // [0, 4] vs [2, 2] on session 0 (host KV starts at position 2):
     // [0, 4] has host reads max(0, 1-2)+max(0, 5-2) = 0 + 3 = 3 positions (1.5 ms)
     // [2, 2] has host reads max(0, 3-2)+max(0, 3-2) = 1 + 1 = 2 positions (1.0 ms)
     const std::array<plan::RequestShape, 2> r04_s0 = {plan::RequestShape{0, 1, 0}, plan::RequestShape{4, 1, 0}};
     const std::array<plan::RequestShape, 2> r22_s0 = {plan::RequestShape{2, 1, 0}, plan::RequestShape{2, 1, 0}};
-    const plan::PricedTime p04 = plan::price_fused(b, p_ram, r04_s0, pricer, moves, b.split_rules);
-    const plan::PricedTime p22 = plan::price_fused(b, p_ram, r22_s0, pricer, moves, b.split_rules);
+    const plan::PricedTime p04 = plan::price_fused(b, p_ram2, r04_s0, pricer, moves, b.split_rules);
+    const plan::PricedTime p22 = plan::price_fused(b, p_ram2, r22_s0, pricer, moves, b.split_rules);
     check(p04.ok && p22.ok && near(p04.ms - p22.ms, 0.5, 1e-4),
           "[0,4] vs [2,2] with host KV starting at position 2 price differently (3 vs 2 host reads)");
 
     // Session 1 has dev_pos=100 -> 0 host reads for [0,4] -> cheaper than session 0!
     const std::array<plan::RequestShape, 2> r04_s1 = {plan::RequestShape{0, 1, 1}, plan::RequestShape{4, 1, 1}};
-    const plan::PricedTime p04_s1 = plan::price_fused(b, p_ram, r04_s1, pricer, moves, b.split_rules);
+    const plan::PricedTime p04_s1 = plan::price_fused(b, p_ram2, r04_s1, pricer, moves, b.split_rules);
     check(p04_s1.ok && p04.ms > p04_s1.ms + 1.0,
           "per-session KV split from RequestShape::session drives host KV read price");
 
-    // Build tableless fused pricer handle: NO nodes, NO cells!
+    // ONLY width-64 quoted never rewrites to width 4 (explicit refusal).
     plan::PlanDomain domain;
     domain.kind = plan::BatchKind::fused_decode;
     domain.rows_max = FLYX_MAX_ROWS;
     domain.ctx_max = 200;
     std::string missing;
-    auto fused_tbl = plan::PlanTable::build(domain, {p_ram, p_hyb, p_cpu, p_move}, pricer, moves, plan::choose,
+    auto wide_only = plan::PlanTable::build(domain, {p_ram64}, pricer, moves, plan::choose, &missing, "wide-only");
+    check(!wide_only.has_value(),
+          "fused build with ONLY width-64 quoted refuses instead of rewriting width-64 to 1..FLYX_MAX_ROWS");
+
+    // Build tableless fused pricer handle with exact launch-width candidates: NO nodes, NO cells!
+    missing.clear();
+    auto fused_tbl = plan::PlanTable::build(domain, {p_ram, p_hyb, p_cpu, p_move, p_ram2}, pricer, moves, plan::choose,
                                             &missing, "fused-no-table");
     check(fused_tbl.has_value() && fused_tbl->valid, "fused handle builds (" + missing + ")");
     if (!fused_tbl) return;
@@ -551,6 +576,11 @@ void fused_real_geometry_no_table_and_move_bound() {
     check(scratch.fused_moves_pruned_by_bound == 1,
           "expensive move candidate (200 ms >= best_stay) pruned by physical bound");
 
+    // Unknown session in fused lookup refuses explicitly.
+    check(plan::pick_offload_plan(*fused_tbl, plan::make_work_key(r_bad_sess), scratch) ==
+              plan::PickedPlan{nullptr, plan::NoPlanReason::no_table},
+          "fused lookup refuses unknown session ID (never falls back to base residency)");
+
     g_allocs = 0;
     for (int i = 0; i < 200; ++i) {
       const auto p = plan::pick_offload_plan(*fused_tbl, k13, scratch);
@@ -565,18 +595,19 @@ void fused_real_geometry_no_table_and_move_bound() {
               plan::PickedPlan{nullptr, plan::NoPlanReason::launch_too_wide},
           "fused launch wider than FLYX_MAX_ROWS returns NoPlanReason::launch_too_wide");
 
-    // Narrower candidate (width=2) is NEVER a candidate for R=4 (never split)!
-    auto narrow_tbl = plan::PlanTable::build(domain, {plan(8, 2)}, pricer, moves, plan::choose, &missing, "narrow");
-    check(narrow_tbl.has_value(), "narrow fused handle builds for R<=2");
+    // Narrower (width=2) + wider (width=64) candidates NEVER serve R=4 (neither split nor rewrite)!
+    auto narrow_tbl =
+        plan::PlanTable::build(domain, {plan(8, 2), p_ram64}, pricer, moves, plan::choose, &missing, "narrow");
+    check(narrow_tbl.has_value(), "narrow+wide64 fused handle builds for exact R=2");
     if (narrow_tbl) {
       plan::PickScratch nsc;
       narrow_tbl->init_scratch(nsc);
       const std::array<plan::RequestShape, 2> r2 = {plan::RequestShape{0, 1, 0}, plan::RequestShape{0, 1, 0}};
       check(plan::pick_offload_plan(*narrow_tbl, plan::make_work_key(r2), nsc).plan != nullptr,
-            "width=2 candidate serves R=2");
+            "width=2 candidate serves exact R=2");
       check(plan::pick_offload_plan(*narrow_tbl, k13, nsc) ==
                 plan::PickedPlan{nullptr, plan::NoPlanReason::launch_too_wide},
-            "width=2 candidate is excluded for R=4 (returns launch_too_wide, never splits)");
+            "R=4 with only width=2 and width=64 quoted returns launch_too_wide (never splits or rewrites width-64)");
     }
   }
 
@@ -586,9 +617,10 @@ void fused_real_geometry_no_table_and_move_bound() {
     plan::SpeedTable s = build_fused_speed(0, 0.005, 0.005);  // round-trip = 0.01 ms << stay (~0.5 ms)
     plan::TimeSource time(s, plan::BatchKind::fused_decode);
     plan::BakedState b = scene_baked();
+    b.session_kv_layouts = {{0}};
     cache_fused_graphs(b);
-    plan::OffloadPlan p_stay = plan(8, 64);
-    plan::OffloadPlan p_move = plan(0, 64);  // saves 0.05 ms on pass vs 0.01 ms move -> wins!
+    plan::OffloadPlan p_stay = plan(8, 4);
+    plan::OffloadPlan p_move = plan(0, 4);  // saves 0.05 ms on pass vs 0.01 ms move -> wins!
     plan::PassPricer pricer(b, s, plan::BatchKind::fused_decode, plan::LayerWorkIntoFn(fused_work_into), 1);
     plan::MoveCost moves(time);
     plan::PlanDomain domain;
@@ -616,14 +648,15 @@ void fused_real_geometry_no_table_and_move_bound() {
     plan::TimeSource time(s, plan::BatchKind::fused_decode);
     plan::BakedState b = scene_baked();
     b.residency = {plan::LayerResidency{true, 8, 100}};
+    b.session_kv_layouts = {{100}};
     b.layer_static = {plan::LayerStatic{8, 2, 128.0, /*sliding_window=*/4}};
     cache_fused_graphs(b);
     plan::PassPricer pricer(b, s, plan::BatchKind::fused_decode, plan::LayerWorkIntoFn(fused_work_into), 1);
     plan::MoveCost moves(time);
     const std::array<plan::RequestShape, 2> r08 = {plan::RequestShape{0, 1, 0}, plan::RequestShape{8, 1, 0}};
     const std::array<plan::RequestShape, 2> r44 = {plan::RequestShape{4, 1, 0}, plan::RequestShape{4, 1, 0}};
-    const plan::PricedTime p08 = plan::price_fused(b, plan(8, 64), r08, pricer, moves, b.split_rules);
-    const plan::PricedTime p44 = plan::price_fused(b, plan(8, 64), r44, pricer, moves, b.split_rules);
+    const plan::PricedTime p08 = plan::price_fused(b, plan(8, 2), r08, pricer, moves, b.split_rules);
+    const plan::PricedTime p44 = plan::price_fused(b, plan(8, 2), r44, pricer, moves, b.split_rules);
     check(p08.ok && p44.ok && p44.ms > p08.ms,
           "sliding_window=4 fused [4,4] (8 pairs) prices higher than [0,8] (5 pairs)");
   }
@@ -1269,6 +1302,356 @@ void start_and_end_residency_inputs() {
         "distinct end_residency drives move_back_ms");
 }
 
+void non_monotone_context_series_splits_cell() {
+  // Non-monotone context series counterexample: constant kernel scopes + healthy row
+  // series at every context c in {0, 1, 2}:
+  //   c=0: A = 1 ms,   B = 2 ms
+  //   c=1: A = 100 ms, B = 2 ms   (non-monotone spike at c=1, drops back at c=2!)
+  //   c=2: A = 1 ms,   B = 2 ms
+  // TimeSource MUST break its monotone context interval at the non-monotone
+  // drop (1 -> 2), so PlanTable NEVER eliminates B across [0..2] and returns:
+  //   c=0 -> A, c=1 -> B, c=2 -> A!
+  plan::SpeedTable s;
+  s.version = 1;
+  std::string diag;
+  const double a_at_ctx[3] = {1.0, 100.0, 1.0};
+  for (int ctx = 0; ctx <= 2; ++ctx) {
+    plan::MeasurementSeries sa;
+    sa.varies = plan::MeasurementSeries::Varies::rows;
+    sa.precision = FLYX_DT_BF16;
+    sa.device = interfaces::WorkStage::Device::gpu;
+    sa.kernel = "kA";
+    sa.dims = dims();
+    sa.cpu_threads = 1;
+    sa.fixed_context_pos = ctx;
+    for (int r : {1, 2}) {
+      sa.points.push_back(
+          plan::MeasurementSeries::Point{r, ctx, ctx, double(r) * 10.0, a_at_ctx[ctx] * r, a_at_ctx[ctx] * r, 4, 0});
+    }
+    check(plan::insert_measurement_series(s, sa, &diag), "non-mono kA series inserts");
+
+    plan::MeasurementSeries sb;
+    sb.varies = plan::MeasurementSeries::Varies::rows;
+    sb.precision = FLYX_DT_BF16;
+    sb.device = interfaces::WorkStage::Device::gpu;
+    sb.kernel = "kB";
+    sb.dims = dims();
+    sb.cpu_threads = 1;
+    sb.fixed_context_pos = ctx;
+    for (int r : {1, 2}) {
+      sb.points.push_back(
+          plan::MeasurementSeries::Point{r, ctx, ctx, double(r) * 10.0, 2.0 * r, 2.0 * r, 4, 0});
+    }
+    check(plan::insert_measurement_series(s, sb, &diag), "non-mono kB series inserts");
+  }
+  s.graph_capture_ms = {0.5, plan::TimeCountedBy::measurement, 4, "graph_capture", false};
+
+  plan::BakedState b;
+  b.residency = {plan::LayerResidency{true, 0, 0}};
+  b.layer_static = {plan::LayerStatic{0, 0, 0.0}};
+  b.cpu_threads = 1;
+  plan::OffloadPlan pA = plan(0, 2);
+  pA.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+  plan::OffloadPlan pB = plan(0, 2);
+  pB.cold_path = interfaces::ColdExpertPath::cpu;
+  b.cached_graph_plans = {pA, pB};
+
+  auto layer_fn = [](int, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+    interfaces::LayerWork w;
+    w.rows = in.shape.rows;
+    w.context_pos = in.shape.context_pos;
+    interfaces::WorkStage g;
+    g.stage_id = "g";
+    g.device = interfaces::WorkStage::Device::gpu;
+    g.precision = FLYX_DT_BF16;
+    g.kernel = (in.placement.cold_path == interfaces::ColdExpertPath::gpu_reads_ram) ? "kA" : "kB";
+    g.flops = double(in.shape.rows) * 10.0;
+    g.dims = dims();
+    w.stages.push_back(g);
+    return w;
+  };
+  plan::TimeSource ts(s, plan::BatchKind::single);
+  const plan::KernelScope ksA{"kA", dims(), interfaces::WorkStage::Device::gpu, FLYX_DT_BF16, 1};
+  check(!ts.has_continuous_stage_coverage(ksA, 0, 2, 1, 2),
+        "TimeSource refuses continuous monotone coverage across non-monotone context series [0..2]");
+  check(ts.has_continuous_stage_coverage(ksA, 0, 1, 1, 2),
+        "TimeSource still proves monotone sub-interval [0..1]");
+
+  plan::PassPricer pricer(b, s, plan::BatchKind::single, layer_fn, 1);
+  plan::MoveCost moves(ts);
+  plan::PlanDomain dom;
+  dom.kind = plan::BatchKind::single;
+  dom.rows_max = 2;
+  dom.ctx_max = 3;  // covers c in {0, 1, 2} at r = 1 and c in {0, 1} at r = 2
+  std::string err;
+  auto tbl = plan::PlanTable::build(dom, {pA, pB}, pricer, moves, plan::choose, &err, "non-mono-ctx");
+  check(tbl.has_value() && tbl->valid, "non-monotone context counterexample table builds (" + err + ")");
+  if (!tbl) return;
+  plan::PickScratch sc;
+  tbl->init_scratch(sc);
+  const auto pick0 = plan::pick_offload_plan(*tbl, plan::make_single_key(1, 0), sc);
+  const auto pick1 = plan::pick_offload_plan(*tbl, plan::make_single_key(1, 1), sc);
+  const auto pick2 = plan::pick_offload_plan(*tbl, plan::make_single_key(1, 2), sc);
+  check(pick0.plan && *pick0.plan == pA, "non-monotone counterexample picks A at c=0 (1 ms vs 2 ms)");
+  check(pick1.plan && *pick1.plan == pB,
+        "non-monotone counterexample picks B at c=1 (2 ms vs 100 ms; B never eliminated across [0..2])");
+  check(pick2.plan && *pick2.plan == pA, "non-monotone counterexample picks A at c=2 (1 ms vs 2 ms)");
+}
+
+void large_32k_40layer_256expert_bounded_scratch() {
+  // Large-scale bounded scratch test: 32K rows (rows_max=32768), 40 layers, 256 experts (top_k=8),
+  // including a width=1 candidate alongside wide candidates (w=512, w=2048).
+  // Previously PassPricerScratch::reserve requested ~127 GiB upfront before pricing
+  // could even refuse missing evidence!
+  constexpr int kLayers = 40;
+  constexpr int kExperts = 256;
+  constexpr int kTopK = 8;
+  constexpr int kMaxRows = 32768;
+  constexpr size_t kScratchBudgetBytes = 64ull << 20;  // 64 MiB hard ceiling
+
+  interfaces::LayerDims ld = dims();
+  ld.n_experts = kExperts;
+  ld.top_k = kTopK;
+
+  plan::BakedState b;
+  b.residency.assign(size_t(kLayers), plan::LayerResidency{true, 64, 0});
+  b.layer_static.assign(size_t(kLayers), plan::LayerStatic{kExperts, kTopK, 0.0});
+  b.session_kv_layouts = {std::vector<int>(size_t(kLayers), 32768)};
+  b.cpu_threads = 4;
+  b.shared_row_buffers = 512;
+  b.move_bytes = {plan::MoveByteQuote{64, 0, 16 << 20, 0, false}, plan::MoveByteQuote{0, 64, 0, 16 << 20, false}};
+
+  plan::OffloadPlan p_w1 = plan(64, 1);
+  plan::OffloadPlan p_w512 = plan(64, 512);
+  plan::OffloadPlan p_w2048 = plan(0, 2048);
+  plan::OffloadPlan p_w2048_cpu = plan(0, 2048);
+  p_w2048_cpu.cold_path = interfaces::ColdExpertPath::cpu;
+  b.cached_graph_plans = {p_w1, p_w512, p_w2048, p_w2048_cpu, plan(64, 4), plan(0, 4)};
+  b.return_graph_plan = p_w1;
+
+  auto large_layer_into = [ld](int layer, const interfaces::LayerWorkInput& in, interfaces::LayerWork& out,
+                               std::vector<interfaces::WorkStage>* stage_pool) -> bool {
+    if (stage_pool) {
+      for (auto& st : out.stages) stage_pool->push_back(std::move(st));
+    }
+    out.stages.clear();
+    out.rows_per_expert.clear();
+    out.valid = true;
+    out.error.clear();
+    out.layer_index = layer;
+    out.rows = in.shape.rows;
+    out.context_pos = in.shape.context_pos;
+
+    auto push_stage = [&](const char* id, const char* kern, interfaces::WorkStage::Device dev, double bytes,
+                          double flops) {
+      if (stage_pool && !stage_pool->empty()) {
+        size_t pick = stage_pool->size() - 1;
+        const bool want_cpu = (dev == interfaces::WorkStage::Device::cpu);
+        if (((*stage_pool)[pick].cpu_items.capacity() > 0) != want_cpu) {
+          for (size_t i = stage_pool->size(); i-- > 0;) {
+            if (((*stage_pool)[i].cpu_items.capacity() > 0) == want_cpu) {
+              pick = i;
+              break;
+            }
+          }
+          if (pick != stage_pool->size() - 1) std::swap((*stage_pool)[pick], stage_pool->back());
+        }
+        out.stages.push_back(std::move(stage_pool->back()));
+        stage_pool->pop_back();
+      } else {
+        out.stages.emplace_back();
+      }
+      auto& s = out.stages.back();
+      s.stage_id.assign(id);
+      s.kernel.assign(kern);
+      s.device = dev;
+      s.precision = FLYX_DT_BF16;
+      s.bytes = bytes;
+      s.flops = flops;
+      s.pinned_host = true;
+      s.needs_copy_start = false;
+      s.needs_sync = false;
+      s.waits_for_weight_buffer = false;
+      s.releases_weight_buffer = false;
+      s.waits_for_prev_layer_gpu = false;
+      s.is_weight_upload_group = false;
+      s.reads_prior_pass_kv = false;
+      s.writes_kv_for_next_pass = false;
+      s.depends_on.clear();
+      s.cpu_items.clear();
+      s.dims = ld;
+      return int(out.stages.size()) - 1;
+    };
+
+    const int g = push_stage("g", "k_large_gpu", interfaces::WorkStage::Device::gpu, 0.0,
+                             double(in.shape.context_pos) + 1.0);
+    if (!in.placement.cold_expert_indices.empty()) {
+      if (in.placement.cold_path == interfaces::ColdExpertPath::cpu) {
+        const int c = push_stage("c", "k_large_cpu", interfaces::WorkStage::Device::cpu, 0.0,
+                                 double(in.shape.context_pos) + 1.0);
+        auto& cs = out.stages[size_t(c)];
+        cs.depends_on.push_back(g);
+        for (size_t ei = 0; ei < in.placement.cold_expert_indices.size(); ++ei) {
+          cs.cpu_items.push_back(interfaces::WorkStage::CpuWorkItem{0.0, double(in.shape.rows), FLYX_DT_BF16});
+        }
+      } else {
+        const int h = push_stage("h", "", interfaces::WorkStage::Device::pcie_h2d,
+                                 double(in.placement.cold_expert_indices.size()) * 1024.0, 0.0);
+        out.stages[size_t(h)].depends_on.push_back(g);
+      }
+    }
+    return true;
+  };
+
+  // Part 1: Missing evidence on 32K/40L/256E with width=1 MUST refuse cleanly without OOM!
+  {
+    plan::SpeedTable empty_speed;
+    empty_speed.version = 1;
+    plan::TimeSource ts_empty(empty_speed, plan::BatchKind::single);
+    plan::PassPricer pricer_empty(b, empty_speed, plan::BatchKind::single, plan::LayerWorkIntoFn(large_layer_into), 1);
+    plan::MoveCost moves_empty(ts_empty);
+    plan::PlanDomain dom;
+    dom.kind = plan::BatchKind::single;
+    dom.rows_max = kMaxRows;
+    dom.ctx_max = kMaxRows;
+    std::string err;
+    auto refused = plan::PlanTable::build(dom, {p_w1, p_w512, p_w2048}, pricer_empty, moves_empty, plan::choose, &err,
+                                          "32k-missing");
+    check(!refused.has_value() && err.find("unmeasured") != std::string::npos,
+          "32K/40L/256E with width=1 refuses missing evidence cleanly without OOM");
+  }
+
+  // Part 2: Valid 32K/40L/256E build with width=1, w=512, w=2048 (+ cpu cold path):
+  // bounded scratch <= 64 MiB and STRICTLY 0 allocs across alternating 1-survivor,
+  // multi-survivor, and fused lookups!
+  plan::SpeedTable sp;
+  sp.version = 1;
+  std::string diag;
+  auto add_large_series = [&](plan::BatchKind kind) {
+    const int max_r = (kind == plan::BatchKind::fused_decode) ? 4 : 2048;
+    for (int r = 1; r <= max_r; ++r) {
+      const double g_base = 2.0 + 0.005 * r;
+      const double c_base = 0.1 + 0.001 * r;
+      plan::MeasurementSeries sg;
+      sg.batch = kind;
+      sg.varies = plan::MeasurementSeries::Varies::context_length;
+      sg.precision = FLYX_DT_BF16;
+      sg.device = interfaces::WorkStage::Device::gpu;
+      sg.kernel = "k_large_gpu";
+      sg.dims = ld;
+      sg.cpu_threads = 4;
+      sg.fixed_rows = r;
+      sg.points.push_back(plan::MeasurementSeries::Point{r, 0, 0, 1.0, g_base, g_base, 4, 0});
+      sg.points.push_back(plan::MeasurementSeries::Point{
+          r, kMaxRows, kMaxRows, double(kMaxRows) + 1.0, g_base * 2.0, g_base * 2.0, 4, 0});
+      check(plan::insert_measurement_series(sp, sg, &diag), "32k gpu ctx series inserts");
+
+      plan::MeasurementSeries sc;
+      sc.batch = kind;
+      sc.varies = plan::MeasurementSeries::Varies::context_length;
+      sc.precision = FLYX_DT_BF16;
+      sc.device = interfaces::WorkStage::Device::cpu;
+      sc.kernel = "k_large_cpu";
+      sc.dims = ld;
+      sc.cpu_threads = 4;
+      sc.fixed_rows = r;
+      sc.points.push_back(plan::MeasurementSeries::Point{r, 0, 0, 1.0, c_base, c_base, 4, 0});
+      sc.points.push_back(plan::MeasurementSeries::Point{
+          r, kMaxRows, kMaxRows, double(kMaxRows) + 1.0, c_base * 2.0, c_base * 2.0, 4, 0});
+      check(plan::insert_measurement_series(sp, sc, &diag), "32k cpu ctx series inserts");
+    }
+  };
+  add_large_series(plan::BatchKind::single);
+  add_large_series(plan::BatchKind::fused_decode);
+  for (auto kind : {plan::BatchKind::single, plan::BatchKind::fused_decode}) {
+    plan::MeasurementSeries h2d;
+    h2d.batch = kind;
+    h2d.varies = plan::MeasurementSeries::Varies::bytes;
+    h2d.device = interfaces::WorkStage::Device::pcie_h2d;
+    h2d.host_memory_class = plan::HostMemoryClass::pinned;
+    h2d.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, double(1 << 20), 0.1, 0.1, 4, 1 << 20});
+    check(plan::insert_measurement_series(sp, h2d, &diag), "32k h2d bytes series inserts");
+  }
+  sp.copy_start_ms = {0.0, plan::TimeCountedBy::measurement, 4, "copy", false};
+  sp.sync_ms = {0.0, plan::TimeCountedBy::measurement, 4, "sync", false};
+  sp.graph_capture_ms = {0.5, plan::TimeCountedBy::measurement, 4, "gc", false};
+  check(plan::record_residency_point(sp, plan::ResidencySeries::Direction::shrink, 16 << 20, 5.0, 5.0, 4, &diag),
+        "32k shrink 1 inserts");
+  check(plan::record_residency_point(sp, plan::ResidencySeries::Direction::shrink, 64 << 20, 20.0, 20.0, 4, &diag),
+        "32k shrink 2 inserts");
+  check(plan::record_residency_point(sp, plan::ResidencySeries::Direction::grow, 16 << 20, 5.0, 5.0, 4, &diag),
+        "32k grow 1 inserts");
+  check(plan::record_residency_point(sp, plan::ResidencySeries::Direction::grow, 64 << 20, 20.0, 20.0, 4, &diag),
+        "32k grow 2 inserts");
+
+  plan::TimeSource ts_single(sp, plan::BatchKind::single);
+  plan::PassPricer pricer_single(b, sp, plan::BatchKind::single, plan::LayerWorkIntoFn(large_layer_into), 1);
+  plan::MoveCost moves_single(ts_single);
+  plan::PlanDomain dom_single;
+  dom_single.kind = plan::BatchKind::single;
+  dom_single.rows_max = kMaxRows;
+  dom_single.ctx_max = kMaxRows;
+  dom_single.t_price_ms = 0.2;  // allows K >= 2 so multi-survivor cells exist alongside 1-survivor cells
+  std::string err;
+  auto tbl_single = plan::PlanTable::build(dom_single, {p_w1, p_w512, p_w2048, p_w2048_cpu}, pricer_single,
+                                           moves_single, plan::choose, &err, "32k-single");
+  check(tbl_single.has_value() && tbl_single->valid, "32K/40L/256E single table builds (" + err + ")");
+  if (!tbl_single) return;
+
+  plan::TimeSource ts_fused(sp, plan::BatchKind::fused_decode);
+  plan::PassPricer pricer_fused(b, sp, plan::BatchKind::fused_decode, plan::LayerWorkIntoFn(large_layer_into), 1);
+  plan::MoveCost moves_fused(ts_fused);
+  plan::PlanDomain dom_fused;
+  dom_fused.kind = plan::BatchKind::fused_decode;
+  dom_fused.rows_max = 4;
+  dom_fused.ctx_max = kMaxRows;
+  plan::OffloadPlan f_stay = plan(64, 4);
+  plan::OffloadPlan f_move = plan(0, 4);
+  auto tbl_fused = plan::PlanTable::build(dom_fused, {f_stay, f_move}, pricer_fused, moves_fused, plan::choose, &err,
+                                          "32k-fused");
+  check(tbl_fused.has_value() && tbl_fused->valid, "32K/40L/256E fused handle builds (" + err + ")");
+  if (!tbl_fused) return;
+
+  plan::PickScratch scratch;
+  tbl_single->init_scratch(scratch);
+  tbl_fused->init_scratch(scratch);
+  const size_t scratch_bytes = scratch.allocated_bytes();
+  std::printf("32K/40L/256E scratch_bytes=%llu (%.2f MiB) | cells=%llu | K=%d | work_passes=%llu\n",
+              (unsigned long long)scratch_bytes, double(scratch_bytes) / double(1ull << 20),
+              (unsigned long long)tbl_single->leaf_count, tbl_single->k_survivors,
+              (unsigned long long)tbl_single->scratch_max_work_passes);
+  check(scratch_bytes <= kScratchBudgetBytes, "32K/40L/256E PickScratch stays <= 64 MiB ceiling");
+
+  // Locate a 1-survivor key and a multi-survivor key (if any exist) and alternate
+  // with fused_decode lookups under strictly 0 heap allocations!
+  plan::WorkKey k_one = plan::make_single_key(kMaxRows, 0);
+  plan::WorkKey k_multi = plan::make_single_key(1, 0);
+  for (const auto& n : tbl_single->nodes) {
+    if (!n.leaf || n.cell.unreachable) continue;
+    if (n.cell.survivors.size() == 1 && int64_t(n.cell.rows_lo) + n.cell.ctx_lo <= kMaxRows) {
+      k_one = plan::make_single_key(n.cell.rows_lo, int(n.cell.ctx_lo));
+    } else if (n.cell.survivors.size() > 1 && int64_t(n.cell.rows_lo) + n.cell.ctx_lo <= kMaxRows) {
+      k_multi = plan::make_single_key(n.cell.rows_lo, int(n.cell.ctx_lo));
+    }
+  }
+  const std::array<plan::RequestShape, 2> fused_reqs = {plan::RequestShape{100, 2, 0}, plan::RequestShape{500, 2, 0}};
+  const plan::WorkKey k_fused = plan::make_work_key(fused_reqs);
+  // Warmup
+  check(plan::pick_offload_plan(*tbl_single, k_one, scratch).plan != nullptr, "32k warm 1-survivor succeeds");
+  check(plan::pick_offload_plan(*tbl_single, k_multi, scratch).plan != nullptr, "32k warm multi-survivor succeeds");
+  check(plan::pick_offload_plan(*tbl_fused, k_fused, scratch).plan != nullptr, "32k warm fused succeeds");
+
+  g_allocs = 0;
+  for (int i = 0; i < 20; ++i) {
+    check(plan::pick_offload_plan(*tbl_single, k_one, scratch).plan != nullptr, "32k steady 1-survivor succeeds");
+    check(plan::pick_offload_plan(*tbl_single, k_multi, scratch).plan != nullptr, "32k steady multi-survivor succeeds");
+    check(plan::pick_offload_plan(*tbl_fused, k_fused, scratch).plan != nullptr, "32k steady fused succeeds");
+  }
+  check(g_allocs == 0, "32K/40L/256E alternating 1-survivor / multi-survivor / fused lookups allocate strictly ZERO bytes");
+  check(scratch.allocated_bytes() <= kScratchBudgetBytes,
+        "32K/40L/256E PickScratch stays <= 64 MiB after steady-state lookups");
+}
+
 }  // namespace
 
 int main() {
@@ -1279,6 +1662,7 @@ int main() {
   fused_isolation_and_no_table();
   fused_real_geometry_no_table_and_move_bound();
   interior_unmeasured_scope_and_branch_points();
+  non_monotone_context_series_splits_cell();
   class_k_first_long_pass_boundaries();
   monotonicity_property_test();
   section5_counterexample_k_closure();
@@ -1286,6 +1670,7 @@ int main() {
   graph_capture_paid_once_and_single_sample_refuses();
   custom_chooser_name_recorded();
   start_and_end_residency_inputs();
+  large_32k_40layer_256expert_bounded_scratch();
   real_scale_timing();
   return flyx::test::finish("plan_table_test");
 }

@@ -127,6 +127,32 @@ struct ScheduleScratch {
     held.reserve(max_items);
     node_block.reserve(max_items);
   }
+
+  size_t allocated_bytes() const {
+    size_t bytes = 0;
+    bytes += items.capacity() * sizeof(Item);
+    bytes += raw_edges.capacity() * sizeof(std::pair<int, int>);
+    bytes += pred_offsets.capacity() * sizeof(int);
+    bytes += pred_edges.capacity() * sizeof(int);
+    bytes += succ_offsets.capacity() * sizeof(int);
+    bytes += succ_edges.capacity() * sizeof(int);
+    bytes += topo.capacity() * sizeof(int);
+    bytes += indeg.capacity() * sizeof(int);
+    bytes += ready_heap.capacity() * sizeof(int);
+    bytes += kv_writeback_node.capacity() * sizeof(int);
+    bytes += prev_layer_gpu_offsets.capacity() * sizeof(int);
+    bytes += prev_layer_gpu_nodes.capacity() * sizeof(int);
+    bytes += slot_free.capacity() * sizeof(double);
+    bytes += ram_used.capacity() * sizeof(RamInterval);
+    bytes += ends.capacity() * sizeof(double);
+    bytes += done.capacity() * sizeof(char);
+    bytes += layer_chunk_gpu.capacity() * sizeof(std::pair<ItemKey, double>);
+    bytes += held.capacity() * sizeof(std::tuple<int, int, int>);
+    bytes += node_block.capacity() * sizeof(int);
+    bytes += blocks.capacity() * sizeof(WholeMatch);
+    for (const auto& b : blocks) bytes += b.nodes.capacity() * sizeof(int);
+    return bytes;
+  }
 };
 
 bool validate_stages(const std::vector<interfaces::WorkStage>& stages, std::string* why);

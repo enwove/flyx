@@ -35,14 +35,27 @@ struct LayerTrafficOverlay {
   bool operator==(const LayerTrafficOverlay&) const = default;
 };
 
+// Live L2 quote reference for one residency transition edge (outward or return),
+// carried through PlanTable and exposed on PickedPlan so L4 apply_plan binds
+// directly to the exact quoted bills without re-deriving identities.
+struct QuoteRef {
+  std::string candidate_id;
+  std::string quote_id;
+  uint64_t quote_version = 0;  // L2 quote epoch
+  bool valid() const { return !candidate_id.empty() && !quote_id.empty() && quote_version > 0; }
+  bool operator==(const QuoteRef&) const = default;
+};
+
 // One quoted candidate: the plan plus ALL L2 request-bound facts threaded
 // straight into PlanTable::build, price, lookup, and plan_shadow with zero
 // discarded fields.
 struct QuotedCandidate {
   OffloadPlan plan;
-  std::string candidate_id;        // L2-issued candidate identity
-  std::string quote_id;            // L2-issued quote identity
-  uint64_t quote_version = 0;      // L2 quote epoch
+  std::string candidate_id;        // L2-issued candidate identity (matches outward_quote.candidate_id)
+  std::string quote_id;            // L2-issued quote identity (matches outward_quote.quote_id)
+  uint64_t quote_version = 0;      // L2 quote epoch (matches outward_quote.quote_version)
+  QuoteRef outward_quote;          // exact L2 quote for baked.start_candidate_id -> candidate
+  QuoteRef return_quote;           // exact L2 quote for candidate -> baked.effective_end_candidate_id()
   bool fits = false;               // L2 shared admission (cold open vs loaded stay vs incremental peak + fence)
   uint64_t workspace_bytes = 0;    // workspace_bytes(w)
   uint64_t return_fence_bytes = 0; // round-trip return fence

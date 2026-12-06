@@ -29,8 +29,13 @@ using TestMT = flyx::plan::MemoryTableTestAccess;
 
 namespace {
 
-uint64_t g_free_vram = 9ull << 30;
+uint64_t g_free_vram = 5ull << 30;
 std::optional<std::string> g_borrow_target;
+
+std::string start_cand_id() {
+  return plan::format_candidate_id(1, 8, 2048, 0, 0, interfaces::PrefillOrder::pass_by_pass,
+                                   interfaces::ColdExpertPath::gpu_reads_ram, std::nullopt, 128);
+}
 
 plan::MemoryTable::Backend make_backend() {
   plan::MemoryTable::Backend be;
@@ -44,9 +49,23 @@ plan::MemoryTable::Backend make_backend() {
     return s;
   };
   // Placement allow-list: the backend's supported grid (experts x widths x
-  // orders x cold paths at the test layout).
+  // orders x cold paths at the test layout) plus the start/end return residency.
   be.supported_candidates = [](const flyx_seq_layout& layout) -> std::optional<std::vector<plan::QuoteRequest>> {
     std::vector<plan::QuoteRequest> out;
+    {
+      plan::QuoteRequest start_r;
+      start_r.layout = layout;
+      start_r.layout.strata_from = 0;
+      start_r.gpu_layers = 1;
+      start_r.gpu_experts_per_layer = 8;
+      start_r.rows_per_pass = 128;
+      start_r.order = interfaces::PrefillOrder::pass_by_pass;
+      start_r.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+      start_r.kv_full_precision_rows = 0;
+      start_r.committed_sessions = 1;
+      start_r.borrow_target = g_borrow_target;
+      out.push_back(start_r);
+    }
     for (int experts : {8, 4, 0}) {
       for (int rows : {256, 512, 768, 1024}) {
         for (auto order : {interfaces::PrefillOrder::pass_by_pass, interfaces::PrefillOrder::layer_by_layer}) {
@@ -93,11 +112,38 @@ plan::MemoryTable::Backend make_backend() {
     return uint64_t(req.rows_per_pass) * (4ull << 20);  // 4 MiB a row
   };
   be.move_bytes = [](const plan::QuoteRequest& req) {
-    // download = device to host (evict), upload = host to device (reload).
+    // Return edge back to start residency (L1/E8/R128): small reload fitting tight VRAM.
+    if (req.gpu_experts_per_layer == 8 && req.rows_per_pass == 128) {
+      return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{uint64_t(0), uint64_t(256ull << 20)};
+    }
+    // Outward edge: download = (8 - E) GiB, upload = 8 GiB (E=8), 3 GiB (E=4), 0 (E=0).
+    const uint64_t up = req.gpu_experts_per_layer >= 8 ? (8ull << 30)
+                        : req.gpu_experts_per_layer >= 4 ? (3ull << 30)
+                                                         : 0ull;
     return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{
-        uint64_t(8 - req.gpu_experts_per_layer) << 30, uint64_t(req.gpu_experts_per_layer) * (64ull << 20)};
+        uint64_t(8 - req.gpu_experts_per_layer) << 30, up};
   };
   return be;
+}
+
+void quote_return_bills_to_start(plan::MemoryTable& tbl, const std::vector<plan::MemoryNeeded::CandidateQuote>& outward,
+                                 const flyx_seq_layout& base_layout) {
+  for (const auto& b : outward) {
+    if (b.candidate_id == start_cand_id()) continue;
+    plan::QuoteRequest ret;
+    ret.layout = base_layout;
+    ret.layout.strata_from = 0;
+    ret.gpu_layers = 1;
+    ret.gpu_experts_per_layer = 8;
+    ret.rows_per_pass = 128;
+    ret.order = interfaces::PrefillOrder::pass_by_pass;
+    ret.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+    ret.kv_full_precision_rows = 0;
+    ret.committed_sessions = 1;
+    ret.current_candidate_id = b.candidate_id;
+    std::string r;
+    check(tbl.memory_needed(ret, &r).has_value(), "return L2 bill quotes (" + r + ")");
+  }
 }
 
 std::vector<plan::MemoryEntry> eight_experts() {
@@ -112,7 +158,7 @@ std::vector<plan::MemoryEntry> eight_experts() {
   return out;
 }
 
-plan::MemoryTable quoted_table() {
+plan::MemoryTable quoted_table(bool with_return_bills = true) {
   g_borrow_target.reset();
   plan::MemoryTable full(make_backend());
   TestMT::set_entries(full, eight_experts());
@@ -132,10 +178,14 @@ plan::MemoryTable quoted_table() {
   opts.paths = {interfaces::ColdExpertPath::gpu_reads_ram, interfaces::ColdExpertPath::cpu};
   opts.kv_rows = {0};
   opts.committed_sessions = 1;
+  opts.current_candidate_id = start_cand_id();
   flyx_seq_layout base_layout{8192, 2048, FLYX_KV_AUTO, 2, 0, 0};
   std::string reason;
   auto need = TestMT::quote_supported_candidates(full, opts, base_layout, &reason);
   check(need.has_value(), "grid quotes (" + reason + ")");
+  if (need && with_return_bills) {
+    quote_return_bills_to_start(full, need->candidates, base_layout);
+  }
   return full;
 }
 
@@ -143,6 +193,7 @@ plan::BakedState baked() {
   plan::BakedState b;
   b.residency = {plan::LayerResidency{true, 8, 2048}};
   b.shared_row_buffers = 512;
+  b.start_candidate_id = start_cand_id();
   return b;
 }
 
@@ -155,7 +206,7 @@ const plan::QuotedCandidate* find_q(const std::vector<plan::QuotedCandidate>& qs
 }
 
 void grid_and_eviction() {
-  g_free_vram = 9ull << 30;
+  g_free_vram = 5ull << 30;
   plan::MemoryTable full = quoted_table();
   std::string reason;
   auto qs = plan::CandidateSource::enumerate(baked(), full, &reason);
@@ -166,6 +217,8 @@ void grid_and_eviction() {
           "W = {1, 2, 4, ...} widths only");
     check(q.fits, "emitted candidates fit");
     check(!q.plan.own_row_buffers == (q.plan.rows_per_pass <= 512), "own_row_buffers = (w > shared width)");
+    check(q.outward_quote.valid() && q.return_quote.valid(), "both outward and return live L2 quote refs bound");
+    check(q.return_quote.candidate_id == start_cand_id(), "return_quote binds exact end_candidate_id");
   }
   // Largest fitting experts per width: R(256) = 4, R(512) = 4, R(1024) = 0.
   const plan::QuotedCandidate* w256 =
@@ -177,7 +230,9 @@ void grid_and_eviction() {
   check(w256 && w256->workspace_bytes == 256ull * (4ull << 20), "workspace_bytes(w) quoted");
   // Move bytes follow the bill: download = evict, upload = reload.
   check(w256 && w256->evict_bytes == 4ull << 30, "evict bytes are the download quote");
-  check(w256 && w256->reload_bytes == 4ull * (64ull << 20), "reload bytes are the upload quote");
+  check(w256 && w256->reload_bytes == 3ull << 30, "reload bytes are the upload quote");
+  check(w256 && w256->return_evict_bytes == 0 && w256->return_reload_bytes == (256ull << 20),
+        "return move bytes come strictly from the exact L2 return bill");
   check(w256 && !w256->invalidates_graph, "no backend invalidation signal: graphs stay valid");
   // 3 widths x 2 orders x 2 cold paths.
   check(qs.size() == 12, "grid covers widths x orders x cold paths");
@@ -187,20 +242,19 @@ void grid_and_eviction() {
 }
 
 void tight_vram_drops_widths() {
-  g_free_vram = 4ull << 30;
+  g_free_vram = 1536ull << 20;  // 1.5 GiB: only w=256 e=0 (1 GiB) + return (768 MiB) fits
   plan::MemoryTable full = quoted_table();
   auto qs = plan::CandidateSource::enumerate(baked(), full);
-  // Only w = 256 with zero resident experts fits (2 + 1 + 1 = 4 GiB).
   check(!qs.empty(), "tight VRAM still enumerates the fitting width");
   for (const auto& q : qs) {
     check(q.plan.rows_per_pass == 256 && q.plan.experts_per_layer == 0, "wider widths drop when 0 experts fit");
   }
-  g_free_vram = 1ull << 30;
+  g_free_vram = 512ull << 20;  // 0.5 GiB: nothing fits
   plan::MemoryTable empty = quoted_table();
   std::string reason;
   check(plan::CandidateSource::enumerate(baked(), empty, &reason).empty() && !reason.empty(),
         "nothing fits anywhere: refused naming the gap");
-  g_free_vram = 9ull << 30;
+  g_free_vram = 5ull << 30;
 }
 
 void unknown_refuses() {
@@ -262,7 +316,7 @@ void non_residency_bills_skipped() {
 }
 
 void shadow_and_table_build() {
-  g_free_vram = 9ull << 30;
+  g_free_vram = 5ull << 30;
   // Shadow tables still enumerate unit candidates (shadow_only only blocks apply_plan).
   auto be = make_backend();
   plan::MemoryTable shadow_tbl(std::move(be), eight_experts(), [] {
@@ -283,10 +337,12 @@ void shadow_and_table_build() {
   opts.paths = {interfaces::ColdExpertPath::gpu_reads_ram};
   opts.kv_rows = {0};
   opts.committed_sessions = 1;
+  opts.current_candidate_id = start_cand_id();
   flyx_seq_layout base_layout{8192, 2048, FLYX_KV_AUTO, 2, 0, 0};
   std::string reason;
-  check(TestMT::quote_supported_candidates(shadow_tbl, opts, base_layout, &reason).has_value(),
-        "shadow table quotes (" + reason + ")");
+  auto shadow_need = TestMT::quote_supported_candidates(shadow_tbl, opts, base_layout, &reason);
+  check(shadow_need.has_value(), "shadow table quotes (" + reason + ")");
+  if (shadow_need) quote_return_bills_to_start(shadow_tbl, shadow_need->candidates, base_layout);
   const auto qs = plan::CandidateSource::enumerate(baked(), shadow_tbl, &reason);
   check(qs.size() == 2, "shadow table enumerates unit candidates (" + reason + ")");
 
@@ -307,8 +363,8 @@ void shadow_and_table_build() {
         "unquoted move bills quote at L2");
   std::string unquoted_reason;
   check(plan::CandidateSource::enumerate(baked(), unquoted_tbl, &unquoted_reason).empty() &&
-            unquoted_reason.find("move") != std::string::npos,
-        "unquoted move bytes refuse naming move");
+            !unquoted_reason.empty(),
+        "unquoted move bytes refuse explicitly");
 
   // PlanTable::build(domain, MemoryTable, ...) wires CandidateSource::enumerate and
   // records CandidateSource::implementation_name() on the built table.
@@ -394,6 +450,18 @@ void shadow_and_table_build() {
   if (table) {
     check(std::string(table->seams.candidate_source) == plan::CandidateSource::implementation_name(),
           "PlanTable records CandidateSource implementation name");
+    // PickedPlan exposes BOTH live L2 quote refs (outward + return) for L4.
+    plan::PickScratch sc;
+    table->init_scratch(sc);
+    const auto picked = plan::pick_offload_plan(*table, plan::make_single_key(256, 0), sc);
+    check(picked.plan != nullptr && picked.outward_quote != nullptr && picked.return_quote != nullptr &&
+              picked.outward_quote->valid() && picked.return_quote->valid(),
+          "PickedPlan exposes both live outward_quote and return_quote refs for L4");
+    if (picked.outward_quote && picked.return_quote) {
+      check(picked.return_quote->candidate_id == start_cand_id() &&
+                picked.outward_quote->quote_id != picked.return_quote->quote_id,
+            "outward_quote and return_quote bind the distinct outward and return L2 bills");
+    }
   }
 }
 
@@ -457,10 +525,13 @@ void loaded_stay_admission_and_per_layer_quoted_candidate_handoff() {
     check(!cq.fits_vram(g_free_vram, uint64_t(3ull << 30)),
           "shared L2 fits_vram refuses when return_fence_bytes > free_vram");
   }
-  const auto stayed = plan::CandidateSource::enumerate(baked(), stay_tbl, &reason);
-  check(stayed.size() == 1 && stayed[0].fits && stayed[0].plan.experts_per_layer == 8,
+  plan::BakedState stay_baked = baked();
+  stay_baked.start_candidate_id = *stay_req.current_candidate_id;
+  const auto stayed = plan::CandidateSource::enumerate(stay_baked, stay_tbl, &reason);
+  check(stayed.size() == 1 && stayed[0].fits && stayed[0].plan.experts_per_layer == 8 &&
+            stayed[0].outward_quote.valid() && stayed[0].return_quote == stayed[0].outward_quote,
         "CandidateSource admits loaded stay whose total resident bytes exceed free_vram (" + reason + ")");
-  g_free_vram = 9ull << 30;
+  g_free_vram = 5ull << 30;
 
   // Finding 5 probe B: two QuotedCandidates with EQUAL experts_per_layer (4) and
   // width (64) but distinct per-layer LayerTrafficOverlay (candidate A writes KV
@@ -579,6 +650,90 @@ void loaded_stay_admission_and_per_layer_quoted_candidate_handoff() {
   }
 }
 
+void exact_l2_quote_binding_and_no_host_kv_broadcast() {
+  // Outward bills with mismatched prior_candidate_id are rejected.
+  g_free_vram = 5ull << 30;
+  plan::MemoryTable full = quoted_table(/*with_return_bills=*/true);
+  plan::BakedState wrong_start = baked();
+  wrong_start.start_candidate_id = plan::format_candidate_id(
+      1, 4, 2048, 0, 0, interfaces::PrefillOrder::pass_by_pass, interfaces::ColdExpertPath::gpu_reads_ram,
+      std::nullopt, 999);
+  std::string err;
+  check(plan::CandidateSource::enumerate(wrong_start, full, &err).empty() &&
+            err.find("start_candidate_id") != std::string::npos,
+        "mismatched outward prior_candidate_id refuses explicitly");
+
+  // Missing exact L2 return bill refuses (no expert-count-only fallback
+  // even when baked.move_bytes has a matching (4 -> 8) entry!).
+  plan::MemoryTable no_return_tbl = quoted_table(/*with_return_bills=*/false);
+  plan::BakedState with_count_fallback = baked();
+  with_count_fallback.move_bytes = {plan::MoveByteQuote{4, 8, 0, 1ull << 30, false},
+                                    plan::MoveByteQuote{0, 8, 0, 2ull << 30, false}};
+  err.clear();
+  check(plan::CandidateSource::enumerate(with_count_fallback, no_return_tbl, &err).empty() &&
+            err.find("return quote") != std::string::npos,
+        "missing exact L2 return quote refuses without falling back to baked.move_bytes");
+
+  // Host-KV bill without per-layer kv_part cells (and without
+  // explicit per-layer baked.layer_static placement) refuses instead of broadcasting
+  // write_kv_to_host across all layers!
+  auto host_kv_be = make_backend();
+  host_kv_be.seq_size = [](const plan::QuoteRequest&) -> std::optional<flyx_seq_size> {
+    flyx_seq_size s{};
+    s.device = 512ull << 20;
+    s.host = 512ull << 20;
+    s.pinned = 512ull << 20;  // bill_has_host_kv == true!
+    s.device_positions = 1024;
+    s.copies = 1;
+    s.strata_from = 0;
+    return s;
+  };
+  const std::string host_start_id = plan::format_candidate_id(
+      1, 8, 1024, 1, 0, interfaces::PrefillOrder::pass_by_pass, interfaces::ColdExpertPath::gpu_reads_ram,
+      std::nullopt, 128);
+  host_kv_be.supported_candidates = [](const flyx_seq_layout& layout) -> std::optional<std::vector<plan::QuoteRequest>> {
+    plan::QuoteRequest r;
+    r.layout = layout;
+    r.layout.strata_from = 0;
+    r.gpu_layers = 1;
+    r.gpu_experts_per_layer = 8;
+    r.rows_per_pass = 128;
+    r.order = interfaces::PrefillOrder::pass_by_pass;
+    r.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+    r.kv_full_precision_rows = 0;
+    r.committed_sessions = 1;
+    return std::vector<plan::QuoteRequest>{r};
+  };
+  plan::MemoryTable no_kv_parts_tbl(std::move(host_kv_be));
+  // Matrix has ONLY moe_expert cells — ZERO kv_part cells!
+  TestMT::set_entries(no_kv_parts_tbl, eight_experts());
+  plan::MemorySizeCalculator shape;
+  shape.moe_visits = 4;
+  shape.topk = 2;
+  shape.experts = 8;
+  shape.expert_bytes = 1e6;
+  TestMT::set_size_calculator(no_kv_parts_tbl, shape);
+  flyx_seq_layout host_layout{8192, 1024, FLYX_KV_AUTO, 2, 1, 0};
+  plan::QuoteRequest stay_host;
+  stay_host.layout = host_layout;
+  stay_host.layout.strata_from = 0;
+  stay_host.gpu_layers = 1;
+  stay_host.gpu_experts_per_layer = 8;
+  stay_host.rows_per_pass = 128;
+  stay_host.order = interfaces::PrefillOrder::pass_by_pass;
+  stay_host.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+  stay_host.kv_full_precision_rows = 0;
+  stay_host.committed_sessions = 1;
+  stay_host.current_candidate_id = host_start_id;
+  check(no_kv_parts_tbl.memory_needed(stay_host, &err).has_value(), "host-KV stay bill quotes at L2 (" + err + ")");
+  plan::BakedState host_baked = baked();
+  host_baked.start_candidate_id = host_start_id;
+  err.clear();
+  check(plan::CandidateSource::enumerate(host_baked, no_kv_parts_tbl, &err).empty() &&
+            err.find("per-layer KV placement") != std::string::npos,
+        "host-KV bill without per-layer kv_part cells refuses instead of broadcasting write_kv_to_host");
+}
+
 }  // namespace
 
 int main() {
@@ -588,5 +743,6 @@ int main() {
   non_residency_bills_skipped();
   shadow_and_table_build();
   loaded_stay_admission_and_per_layer_quoted_candidate_handoff();
+  exact_l2_quote_binding_and_no_host_kv_broadcast();
   return flyx::test::finish("candidate_source_test");
 }

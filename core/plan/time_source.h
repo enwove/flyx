@@ -106,14 +106,15 @@ class TimeSource {
   // Measured CUDA graph capture fixed cost (TimeCountedBy::measurement checked).
   TransferBound graph_capture_ms(bool collect_basis = true) const;
 
-  // Coverage proof queries for PlanTable::build (O(log N) over precomputed
-  // contiguous healthy-series intervals): proves whether EVERY integer
-  // coordinate in [ctx_lo, ctx_hi] (or [rows_lo, rows_hi]) is covered by a
-  // healthy (sample_count >= 2) series in `scope`.
+  // Coverage + monotonicity proof queries for PlanTable::build (O(log N) over
+  // precomputed contiguous healthy & non-decreasing series intervals): proves
+  // whether EVERY integer coordinate in [ctx_lo, ctx_hi] (or [rows_lo, rows_hi])
+  // is covered by a healthy (sample_count >= 2) series AND every adjacent step
+  // is provably non-decreasing for all work values w > 0.
   bool has_continuous_stage_coverage(const KernelScope& scope, int ctx_lo, int ctx_hi, int rows_lo,
                                      int rows_hi) const;
   bool has_transfer_coverage(interfaces::WorkStage::Device direction, HostMemoryClass memory_class) const;
-  // Sorted contiguous healthy-coverage intervals across all kernel series
+  // Sorted contiguous healthy & monotone intervals across all kernel series
   // (used by PlanTable::build to place initial grid and shifted-pass edges).
   std::vector<std::pair<int, int>> coverage_ctx_intervals() const;
   std::vector<std::pair<int, int>> coverage_row_intervals() const;

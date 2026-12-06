@@ -1159,6 +1159,8 @@ plan::BakedState shadow_baked_state(const ShadowSnapshot& snap, const std::vecto
   }
   b.cpu_threads = 1;  // the real CPU pool width lands with Step 4 measurement
   b.shared_row_buffers = std::max(1, snap.rows_per_pass);
+  const int fallback_strata = snap.seq_layout ? snap.seq_layout->strata_from : 0;
+  b.start_candidate_id = make_shadow_quote_request(snap, fallback_strata).current_candidate_id;
   return b;
 }
 

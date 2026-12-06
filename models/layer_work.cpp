@@ -61,6 +61,23 @@ int add_stage(interfaces::LayerWork& out, const interfaces::LayerWorkInput& in, 
               double bytes, double flops, flyx_dtype prec, std::vector<WorkStage>* stage_pool = nullptr) {
   const int idx = int(out.stages.size());
   if (stage_pool && !stage_pool->empty()) {
+    // Match CPU stages with cpu_items-reserved pool entries and keep non-CPU
+    // stages from consuming those slots, so PassPricerScratch only needs
+    // cpu_items capacity on O(passes * layers) stages instead of every stage.
+    size_t pick = stage_pool->size() - 1;
+    const bool want_cpu = (dev == WorkStage::Device::cpu);
+    const bool back_has_cpu = (*stage_pool)[pick].cpu_items.capacity() > 0;
+    if (want_cpu != back_has_cpu) {
+      for (size_t i = stage_pool->size(); i-- > 0;) {
+        if (((*stage_pool)[i].cpu_items.capacity() > 0) == want_cpu) {
+          pick = i;
+          break;
+        }
+      }
+      if (pick != stage_pool->size() - 1) {
+        std::swap((*stage_pool)[pick], stage_pool->back());
+      }
+    }
     out.stages.push_back(std::move(stage_pool->back()));
     stage_pool->pop_back();
     WorkStage& s = out.stages.back();
@@ -362,6 +379,69 @@ double overlap_len(int a_lo, int a_hi, int b_lo, int b_hi) {
   return double(std::max(0, std::min(a_hi, b_hi) - std::max(a_lo, b_lo)));
 }
 
+double overlap_len64(int64_t a_lo, int64_t a_hi, int64_t b_lo, int64_t b_hi) {
+  return double(std::max<int64_t>(0, std::min(a_hi, b_hi) - std::max(a_lo, b_lo)));
+}
+
+void emit_kv_writeback(WorkContext& ctx, int mixer_done, double kv_row) {
+  interfaces::LayerWork& out = *ctx.out;
+  const interfaces::LayerWorkInput& in = *ctx.in;
+  const int r = in.shape.rows;
+  const double kv_new_bytes = double(r) * kv_row;
+  out.kv_writeback_bytes = kv_new_bytes;
+
+  if (in.shape.fused_request_count > 0) {
+    double gpu_wb_rows = 0.0;
+    double host_wb_rows = 0.0;
+    if (in.placement.write_kv_to_host) {
+      host_wb_rows = double(r);
+    } else {
+      for (int k = 0; k < in.shape.fused_request_count; ++k) {
+        const auto& req = in.shape.fused_requests[size_t(k)];
+        if (req.rows <= 0 || req.context_pos < 0) continue;
+        const int64_t pk = req.context_pos;
+        const int64_t endk = pk + int64_t(req.rows);
+        const int64_t dev_pos = int64_t(std::max(0, req.gpu_kv_positions));
+        const int64_t split = std::clamp(dev_pos, pk, endk);
+        gpu_wb_rows += double(split - pk);
+        host_wb_rows += double(endk - split);
+      }
+    }
+    const double gpu_wb_bytes = gpu_wb_rows * kv_row;
+    const double host_wb_bytes = host_wb_rows * kv_row;
+    out.kv_writeback_host_bytes = host_wb_bytes;
+    if (host_wb_bytes > 0 && gpu_wb_bytes <= 0) {
+      int wback = add_stage(ctx, "kv_writeback", WorkStage::Device::pcie_d2h, host_wb_bytes, 0, in.shape.kv_dtype);
+      out.stages[size_t(wback)].writes_kv_for_next_pass = true;
+      out.stages[size_t(wback)].needs_copy_start = true;
+      out.stages[size_t(wback)].depends_on.push_back(mixer_done);
+    } else if (host_wb_bytes > 0) {
+      int wback_gpu = add_stage(ctx, "kv_writeback", WorkStage::Device::gpu, gpu_wb_bytes, 0, in.shape.kv_dtype);
+      out.stages[size_t(wback_gpu)].writes_kv_for_next_pass = true;
+      out.stages[size_t(wback_gpu)].depends_on.push_back(mixer_done);
+      int wback_host =
+          add_stage(ctx, "kv_writeback_host", WorkStage::Device::pcie_d2h, host_wb_bytes, 0, in.shape.kv_dtype);
+      out.stages[size_t(wback_host)].writes_kv_for_next_pass = true;
+      out.stages[size_t(wback_host)].needs_copy_start = true;
+      out.stages[size_t(wback_host)].depends_on.push_back(mixer_done);
+    } else {
+      int wback = add_stage(ctx, "kv_writeback", WorkStage::Device::gpu, kv_new_bytes, 0, in.shape.kv_dtype);
+      out.stages[size_t(wback)].writes_kv_for_next_pass = true;
+      out.stages[size_t(wback)].depends_on.push_back(mixer_done);
+    }
+    return;
+  }
+
+  out.kv_writeback_host_bytes = in.placement.write_kv_to_host ? kv_new_bytes : 0.0;
+  int wback = add_stage(ctx, "kv_writeback", WorkStage::Device::gpu, kv_new_bytes, 0, in.shape.kv_dtype);
+  out.stages[size_t(wback)].writes_kv_for_next_pass = true;
+  if (in.placement.write_kv_to_host) {
+    out.stages[size_t(wback)].device = WorkStage::Device::pcie_d2h;
+    out.stages[size_t(wback)].needs_copy_start = kv_new_bytes > 0;
+  }
+  out.stages[size_t(wback)].depends_on.push_back(mixer_done);
+}
+
 }  // namespace
 
 int work_gqa_attention(WorkContext& ctx, int dep) {
@@ -432,16 +512,7 @@ int work_gqa_attention(WorkContext& ctx, int dep) {
     out.stages[size_t(attn_o)].depends_on.push_back(front);
   }
   const int mixer_done = attn_o;
-
-  const double kv_new_bytes = double(r) * kv_row;
-  out.kv_writeback_bytes = kv_new_bytes;
-  int wback = add_stage(ctx, "kv_writeback", WorkStage::Device::gpu, kv_new_bytes, 0, in.shape.kv_dtype);
-  out.stages[size_t(wback)].writes_kv_for_next_pass = true;
-  if (in.placement.write_kv_to_host) {
-    out.stages[size_t(wback)].device = WorkStage::Device::pcie_d2h;
-    out.stages[size_t(wback)].needs_copy_start = kv_new_bytes > 0;
-  }
-  out.stages[size_t(wback)].depends_on.push_back(mixer_done);
+  emit_kv_writeback(ctx, mixer_done, kv_row);
   return mixer_done;
 }
 
@@ -467,24 +538,37 @@ int work_qsa_attention(WorkContext& ctx, int dep) {
   const int sink = std::max(0, dims.qsa_sink);
   const int keep = std::max(0, dims.qsa_keep);
   const int group = std::max(0, dims.qsa_group);
-  for (int i = 0; i < r; ++i) {
-    const int pos = p + i;
-    const int win_lo = dims.sliding_window > 0 ? std::max(0, pos + 1 - dims.sliding_window) : 0;
-    int span = pos + 1 - win_lo;
-    if (sparse_cap > 0) span = std::min(span, sparse_cap);
-    const int sink_take = std::min(sink, pos + 1 - win_lo);
-    const int nonsink = (pos + 1 - win_lo) - sink_take;
-    const int sel_nonsink = std::min(nonsink, keep * group);
+  const bool fused = in.shape.fused_request_count > 0;
+  bool modeled_pair_split = false;
+
+  auto accum_qsa_row = [&](int64_t pos) {
+    const int64_t win_lo = dims.sliding_window > 0 ? std::max<int64_t>(0, pos + 1 - int64_t(dims.sliding_window)) : 0;
+    const int64_t avail_span = pos + 1 - win_lo;
+    const int64_t sink_take = std::min<int64_t>(int64_t(sink), avail_span);
+    const int64_t nonsink = avail_span - sink_take;
+    const int64_t sel_nonsink = std::min<int64_t>(nonsink, int64_t(keep) * int64_t(group));
     const double pairs_row = double(sink_take + sel_nonsink);
-    const double cpu_sink = double(std::max(0, std::min(sink_take, ce_seg) - std::max(0, cb_seg)));
+    const double cpu_sink = overlap_len64(win_lo, win_lo + sink_take, int64_t(cb_seg), int64_t(ce_seg));
     double cpu_n = cpu_sink;
     if (nonsink > 0) {
-      cpu_n += double(std::max(0, std::min(pos + 1, ce_seg) - std::max(sink_take, cb_seg))) * double(sel_nonsink) /
-               double(nonsink);
+      const double cpu_ns = overlap_len64(win_lo + sink_take, pos + 1, int64_t(cb_seg), int64_t(ce_seg));
+      cpu_n += cpu_ns * double(sel_nonsink) / double(nonsink);
+      if (group > 0 && keep > 0 && cpu_ns > 0) modeled_pair_split = true;
     }
     cpu_pairs += cpu_n;
     gpu_pairs += pairs_row - cpu_n;
+  };
+
+  if (fused) {
+    for (int k = 0; k < in.shape.fused_request_count; ++k) {
+      const auto& req = in.shape.fused_requests[size_t(k)];
+      if (req.rows <= 0 || req.context_pos < 0) continue;
+      for (int i = 0; i < req.rows; ++i) accum_qsa_row(req.context_pos + int64_t(i));
+    }
+  } else {
+    for (int i = 0; i < r; ++i) accum_qsa_row(int64_t(p) + int64_t(i));
   }
+  (void)sparse_cap;
   out.gpu_attention_pairs = gpu_pairs;
   out.cpu_attention_pairs = cpu_pairs;
 
@@ -496,39 +580,61 @@ int work_qsa_attention(WorkContext& ctx, int dep) {
   // VRAM read traffic is deleted; only real host/PCIe and CPU work remain.
   double host_read = 0, cpu_read_pos = 0;
   double union_host = 0, union_cpu = 0;
+  double fallback_host = 0, fallback_cpu = 0;
   bool union_ran = false;
-  if (group > 0) {
-    const int q_tile = in.shape.attention_q_tile_rows > 0 ? in.shape.attention_q_tile_rows : r;
-    for (int t = 0; t < r; t += q_tile) {
-      const int c = p + t;
-      const int qn = std::min(q_tile, r - t);
-      const int avail = c + qn;
-      const int snt = std::min(sink, avail);
-      const int nonsink_len = avail - snt;
-      const int total_groups = (nonsink_len + group - 1) / group;
-      // Sink [0, snt) partitioned directly across CPU and host-PCIe.
-      const double cpu_sink_t = overlap_len(0, snt, cb_seg, ce_seg);
-      const double host_sink_t = double(std::max(0, snt - std::max(0, gpu_kv))) -
-                                 overlap_len(std::max(0, gpu_kv), snt, cb_seg, ce_seg);
-      double e_nonsink = 0;
-      if (total_groups > 0 && keep > 0 && nonsink_len > 0) {
-        const double keep_eff = double(std::min(keep, total_groups));
-        e_nonsink = std::min(double(nonsink_len),
-                             double(total_groups) * (1.0 - std::pow(1.0 - keep_eff / double(total_groups), double(qn))) *
-                                 double(group));
+
+  auto accum_qsa_span = [&](int64_t span_p, int span_r, int64_t dev_pos) {
+    const int64_t dev_clamped = std::max<int64_t>(0, dev_pos);
+    const int q_tile = in.shape.attention_q_tile_rows > 0 ? in.shape.attention_q_tile_rows : span_r;
+    if (group > 0) {
+      for (int t = 0; t < span_r; t += q_tile) {
+        const int64_t c = span_p + int64_t(t);
+        const int qn = std::min(q_tile, span_r - t);
+        const int64_t avail = c + int64_t(qn);
+        const int64_t snt = std::min<int64_t>(int64_t(sink), avail);
+        const int64_t nonsink_len = avail - snt;
+        const int64_t total_groups = (nonsink_len + int64_t(group) - 1) / int64_t(group);
+        // Sink [0, snt) partitioned directly across CPU and host-PCIe.
+        const double cpu_sink_t = overlap_len64(0, snt, int64_t(cb_seg), int64_t(ce_seg));
+        const double host_sink_t = double(std::max<int64_t>(0, snt - dev_clamped)) -
+                                   overlap_len64(dev_clamped, snt, int64_t(cb_seg), int64_t(ce_seg));
+        double e_nonsink = 0;
+        if (total_groups > 0 && keep > 0 && nonsink_len > 0) {
+          const double keep_eff = double(std::min<int64_t>(int64_t(keep), total_groups));
+          e_nonsink = std::min(double(nonsink_len),
+                               double(total_groups) *
+                                   (1.0 - std::pow(1.0 - keep_eff / double(total_groups), double(qn))) * double(group));
+        }
+        double cpu_frac = 0, host_frac = 0;
+        if (nonsink_len > 0) {
+          cpu_frac = overlap_len64(snt, avail, int64_t(cb_seg), int64_t(ce_seg)) / double(nonsink_len);
+          const int64_t host_lo = std::max(snt, dev_clamped);
+          const double host_non_cpu =
+              std::max(0.0, double(std::max<int64_t>(0, avail - host_lo)) -
+                                overlap_len64(host_lo, avail, int64_t(cb_seg), int64_t(ce_seg)));
+          host_frac = std::max(0.0, host_non_cpu / double(nonsink_len));
+        }
+        union_cpu += cpu_sink_t + e_nonsink * cpu_frac;
+        union_host += std::max(0.0, host_sink_t) + e_nonsink * host_frac;
       }
-      double cpu_frac = 0, host_frac = 0;
-      if (nonsink_len > 0) {
-        cpu_frac = overlap_len(snt, avail, cb_seg, ce_seg) / double(nonsink_len);
-        const int host_lo = std::max(snt, gpu_kv);
-        const double host_non_cpu =
-            std::max(0.0, double(std::max(0, avail - host_lo)) - overlap_len(host_lo, avail, cb_seg, ce_seg));
-        host_frac = std::max(0.0, host_non_cpu / double(nonsink_len));
-      }
-      union_cpu += cpu_sink_t + e_nonsink * cpu_frac;
-      union_host += std::max(0.0, host_sink_t) + e_nonsink * host_frac;
+      union_ran = true;
+    } else {
+      const int64_t s = std::min<int64_t>(int64_t(sink), span_p + int64_t(span_r));
+      const double tiles = double((span_r + q_tile - 1) / q_tile);
+      fallback_host += tiles * double(std::max<int64_t>(0, s - dev_clamped));
+      fallback_cpu += overlap_len64(span_p, span_p + int64_t(span_r), int64_t(cb_seg), int64_t(ce_seg)) +
+                      overlap_len64(0, s, int64_t(cb_seg), int64_t(ce_seg));
     }
-    union_ran = true;
+  };
+
+  if (fused) {
+    for (int k = 0; k < in.shape.fused_request_count; ++k) {
+      const auto& req = in.shape.fused_requests[size_t(k)];
+      if (req.rows <= 0 || req.context_pos < 0) continue;
+      accum_qsa_span(req.context_pos, req.rows, int64_t(req.gpu_kv_positions));
+    }
+  } else {
+    accum_qsa_span(int64_t(p), r, int64_t(gpu_kv));
   }
   const bool gpu_host_observed =
       (in.placement.measured_gpu_pcie_kv_positions && *in.placement.measured_gpu_pcie_kv_positions >= 0);
@@ -541,10 +647,7 @@ int work_qsa_attention(WorkContext& ctx, int dep) {
   } else if (union_ran) {
     host_read = union_host;
   } else {
-    const int s = std::min(sink, p + r);
-    const int q_tile = in.shape.attention_q_tile_rows > 0 ? in.shape.attention_q_tile_rows : r;
-    const double tiles = double((r + q_tile - 1) / q_tile);
-    host_read = tiles * double(std::max(0, s - std::max(0, gpu_kv)));
+    host_read = fallback_host;
   }
   // CPU-read/computed partition: observed ONLY via measured_cpu_positions.
   if (cpu_observed) {
@@ -552,8 +655,7 @@ int work_qsa_attention(WorkContext& ctx, int dep) {
   } else if (union_ran) {
     cpu_read_pos = union_cpu;
   } else {
-    // No union estimate ran: model the CPU share from the pass span overlap.
-    cpu_read_pos = overlap_len(p, p + r, cb_seg, ce_seg) + overlap_len(0, std::min(sink, p + r), cb_seg, ce_seg);
+    cpu_read_pos = fallback_cpu;
   }
   // Both host-PCIe and CPU physical partitions carry their own independent tag:
   // measurement ONLY when that partition itself was observed.
@@ -570,22 +672,6 @@ int work_qsa_attention(WorkContext& ctx, int dep) {
     out.cpu_ram_kv_counted_by = interfaces::BytesCountedBy::estimate;
   } else {
     out.cpu_ram_kv_counted_by = interfaces::BytesCountedBy::backend_formula;
-  }
-  // Modeled pair splits (CPU segment overlapping non-sink QSA positions where
-  // uniform selection models cpu_pairs) stay estimates even if read traffic
-  // partitions are observed.
-  bool modeled_pair_split = false;
-  if (group > 0 && keep > 0 && ce_seg > cb_seg) {
-    for (int i = 0; i < r; ++i) {
-      const int pos = p + i;
-      const int win_lo = dims.sliding_window > 0 ? std::max(0, pos + 1 - dims.sliding_window) : 0;
-      const int sink_take = std::min(sink, pos + 1 - win_lo);
-      const int nonsink = (pos + 1 - win_lo) - sink_take;
-      if (nonsink > 0 && std::min(pos + 1, ce_seg) > std::max(sink_take, cb_seg)) {
-        modeled_pair_split = true;
-        break;
-      }
-    }
   }
   if (modeled_pair_split ||
       out.gpu_pcie_kv_counted_by == interfaces::BytesCountedBy::estimate ||
@@ -649,16 +735,7 @@ int work_qsa_attention(WorkContext& ctx, int dep) {
     out.stages[size_t(attn_o)].depends_on.push_back(front);
   }
   const int mixer_done = attn_o;
-
-  const double kv_new_bytes = double(r) * kv_row;
-  out.kv_writeback_bytes = kv_new_bytes;
-  int wback = add_stage(ctx, "kv_writeback", WorkStage::Device::gpu, kv_new_bytes, 0, in.shape.kv_dtype);
-  out.stages[size_t(wback)].writes_kv_for_next_pass = true;
-  if (in.placement.write_kv_to_host) {
-    out.stages[size_t(wback)].device = WorkStage::Device::pcie_d2h;
-    out.stages[size_t(wback)].needs_copy_start = kv_new_bytes > 0;
-  }
-  out.stages[size_t(wback)].depends_on.push_back(mixer_done);
+  emit_kv_writeback(ctx, mixer_done, kv_row);
   return mixer_done;
 }
 
@@ -863,6 +940,7 @@ void build_layer_work_into(const interfaces::LayerWorkInput& in, const interface
   out.gpu_attention_pairs = 0;
   out.cpu_attention_pairs = 0;
   out.kv_writeback_bytes = 0;
+  out.kv_writeback_host_bytes = 0;
   out.gpu_pcie_kv_bytes = 0;
   out.cpu_ram_kv_bytes = 0;
   out.valid = true;

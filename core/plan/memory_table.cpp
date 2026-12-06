@@ -1702,7 +1702,11 @@ std::optional<MemoryNeeded> MemoryTable::quote_supported_candidates(const Candid
     with_opts.pre_open = opts.pre_open;
     with_opts.return_bytes = opts.return_bytes;
     with_opts.borrow_target = opts.borrow_target;
-    if (match && match->current_candidate_id) with_opts.current_candidate_id = match->current_candidate_id;
+    if (opts.current_candidate_id.has_value()) {
+      with_opts.current_candidate_id = opts.current_candidate_id;
+    } else if (match && match->current_candidate_id) {
+      with_opts.current_candidate_id = match->current_candidate_id;
+    }
     filtered.push_back(with_opts);
   }
   if (filtered.empty())

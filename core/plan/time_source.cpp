@@ -27,21 +27,99 @@ std::string transfer_text(const char* what, interfaces::WorkStage::Device device
 
 bool work_near(double a, double b) { return std::fabs(a - b) <= 1e-12 * std::max(1.0, b); }
 
-std::vector<std::pair<int, int>> merge_int_intervals(std::vector<int> vals) {
+// Proves whether `hi_ls(w) >= lo_ls(w)` for ALL real work values w > 0 under
+// two-rule bounds. Since each series' two-rule upper bound is piecewise linear
+// with kinks only at its healthy measured points and rule-(a)/(b) intersections,
+// checking 0+, +inf ray slope, and every critical point is necessary and sufficient.
+bool series_dominates(const LogicalMeasurementSeries& lo_ls, const LogicalMeasurementSeries& hi_ls) {
+  if (lo_ls.healthy_indices.empty() || hi_ls.healthy_indices.empty()) return false;
+  // Fast path: identical healthy (work, max_ms) points (e.g. context-independent GEMM).
+  if (lo_ls.healthy_indices.size() == hi_ls.healthy_indices.size()) {
+    bool identical = true;
+    for (size_t i = 0; i < lo_ls.healthy_indices.size(); ++i) {
+      const auto& a = lo_ls.raw[lo_ls.healthy_indices[i]];
+      const auto& b = hi_ls.raw[hi_ls.healthy_indices[i]];
+      if (!work_near(a.work, b.work) || std::fabs(a.max_ms - b.max_ms) > 1e-12 * std::max(1.0, a.max_ms)) {
+        identical = false;
+        break;
+      }
+    }
+    if (identical) return true;
+  }
+
+  const auto& lo_first = lo_ls.raw[lo_ls.healthy_indices.front()];
+  const auto& hi_first = hi_ls.raw[hi_ls.healthy_indices.front()];
+  const auto& lo_last = lo_ls.raw[lo_ls.healthy_indices.back()];
+  const auto& hi_last = hi_ls.raw[hi_ls.healthy_indices.back()];
+  // Left tail (w -> 0+): rule (a) cap.
+  if (hi_first.max_ms + 1e-12 * std::max(1.0, lo_first.max_ms) < lo_first.max_ms) return false;
+  // Right tail (w -> +inf): rule (b) asymptotic ray slope.
+  const double lo_slope = lo_last.work > 0 ? (lo_last.max_ms / lo_last.work) : 0.0;
+  const double hi_slope = hi_last.work > 0 ? (hi_last.max_ms / hi_last.work) : 0.0;
+  if (hi_slope + 1e-12 * std::max(1.0, lo_slope) < lo_slope) return false;
+
+  auto check_at = [&](double w) -> bool {
+    if (!(w > 0) || !std::isfinite(w)) return true;
+    const TwoRuleSeriesBound a = evaluate_two_rule_series_bound(lo_ls, w, false);
+    const TwoRuleSeriesBound b = evaluate_two_rule_series_bound(hi_ls, w, false);
+    if (!a.ok || !b.ok) return false;
+    return b.bound_ms + 1e-12 * std::max(1.0, a.bound_ms) >= a.bound_ms;
+  };
+  auto check_series_kinks = [&](const LogicalMeasurementSeries& ls) -> bool {
+    for (size_t i = 0; i < ls.healthy_indices.size(); ++i) {
+      const auto& p = ls.raw[ls.healthy_indices[i]];
+      if (!check_at(p.work)) return false;
+      if (i + 1 < ls.healthy_indices.size()) {
+        const auto& q = ls.raw[ls.healthy_indices[i + 1]];
+        if (p.max_ms > 0 && p.work > 0) {
+          const double w_kink = q.max_ms * p.work / p.max_ms;
+          if (w_kink > p.work && w_kink < q.work && !check_at(w_kink)) return false;
+        }
+      }
+    }
+    return true;
+  };
+  return check_series_kinks(lo_ls) && check_series_kinks(hi_ls);
+}
+
+// Merges contiguous healthy fixed-axis entries into inclusive [lo, hi] intervals
+// inside which EVERY adjacent step (coord -> coord + 1) is provably non-decreasing
+// for all work values w > 0. Any non-monotone drop breaks the interval so
+// PlanTable::build places an edge and never eliminates a competitor across a spike.
+std::vector<std::pair<int, int>> build_monotone_intervals(const std::vector<std::pair<int, size_t>>& entries,
+                                                          const std::vector<LogicalMeasurementSeries>& index) {
   std::vector<std::pair<int, int>> out;
-  if (vals.empty()) return out;
-  std::sort(vals.begin(), vals.end());
-  vals.erase(std::unique(vals.begin(), vals.end()), vals.end());
-  int lo = vals[0], hi = vals[0];
-  for (size_t i = 1; i < vals.size(); ++i) {
-    if (vals[i] == hi + 1) {
-      hi = vals[i];
+  // Filter to unique coordinates with a single healthy series; duplicate coords
+  // break intervals conservatively so corners are checked directly.
+  struct HealthyCoord {
+    int coord = 0;
+    size_t idx = 0;
+    bool unique = true;
+  };
+  std::vector<HealthyCoord> healthy;
+  for (const auto& [coord, idx] : entries) {
+    if (index[idx].healthy_indices.empty()) continue;
+    if (!healthy.empty() && healthy.back().coord == coord) {
+      healthy.back().unique = false;
     } else {
-      out.emplace_back(lo, hi);
-      lo = hi = vals[i];
+      healthy.push_back(HealthyCoord{coord, idx, true});
     }
   }
-  out.emplace_back(lo, hi);
+  if (healthy.empty()) return out;
+  int iv_lo = healthy[0].coord;
+  int iv_hi = healthy[0].coord;
+  for (size_t i = 1; i < healthy.size(); ++i) {
+    const bool adjacent = (healthy[i].coord == iv_hi + 1);
+    const bool mono = adjacent && healthy[i - 1].unique && healthy[i].unique &&
+                      series_dominates(index[healthy[i - 1].idx], index[healthy[i].idx]);
+    if (mono) {
+      iv_hi = healthy[i].coord;
+    } else {
+      out.emplace_back(iv_lo, iv_hi);
+      iv_lo = iv_hi = healthy[i].coord;
+    }
+  }
+  out.emplace_back(iv_lo, iv_hi);
   return out;
 }
 
@@ -107,16 +185,8 @@ void TimeSource::build_fast_index() {
   for (auto& b : scope_buckets_) {
     std::sort(b.rows_by_ctx.begin(), b.rows_by_ctx.end());
     std::sort(b.ctx_by_rows.begin(), b.ctx_by_rows.end());
-    std::vector<int> healthy_ctxs;
-    for (const auto& [ctx, idx] : b.rows_by_ctx) {
-      if (!index_[idx].healthy_indices.empty()) healthy_ctxs.push_back(ctx);
-    }
-    b.healthy_ctx_intervals = merge_int_intervals(std::move(healthy_ctxs));
-    std::vector<int> healthy_rows;
-    for (const auto& [rows, idx] : b.ctx_by_rows) {
-      if (!index_[idx].healthy_indices.empty()) healthy_rows.push_back(rows);
-    }
-    b.healthy_row_intervals = merge_int_intervals(std::move(healthy_rows));
+    b.healthy_ctx_intervals = build_monotone_intervals(b.rows_by_ctx, index_);
+    b.healthy_row_intervals = build_monotone_intervals(b.ctx_by_rows, index_);
   }
 }
 

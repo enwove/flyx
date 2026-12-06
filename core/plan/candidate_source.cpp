@@ -12,22 +12,6 @@ namespace flyx::plan {
 
 namespace {
 
-int uniform_residency_experts(const std::vector<LayerResidency>& res) {
-  int experts = -1;
-  for (const auto& r : res) {
-    if (experts < 0) experts = r.resident_experts;
-    else if (experts != r.resident_experts) return -1;
-  }
-  return experts;
-}
-
-const MoveByteQuote* find_baked_move(const BakedState& baked, int from_e, int to_e) {
-  for (const auto& m : baked.move_bytes) {
-    if (m.from_experts == from_e && m.to_experts == to_e) return &m;
-  }
-  return nullptr;
-}
-
 }  // namespace
 
 const char* CandidateSource::implementation_name() { return "width_grid_x_expert_eviction_x_cold_path_x_order"; }
@@ -39,58 +23,76 @@ std::vector<QuotedCandidate> CandidateSource::enumerate(const BakedState& baked,
     return std::vector<QuotedCandidate>{};
   };
   if (baked.shared_row_buffers <= 0) return refuse("unknown shared buffer width: shared_row_buffers not baked");
+  if (!baked.start_candidate_id.has_value() || baked.start_candidate_id->empty()) {
+    return refuse("missing start_candidate_id: outward L2 quotes require exact start residency identity");
+  }
+  const std::string& start_id = *baked.start_candidate_id;
+  const std::optional<std::string>& end_id_opt = baked.effective_end_candidate_id();
+  if (!end_id_opt.has_value() || end_id_opt->empty()) {
+    return refuse("missing end_candidate_id: return L2 quotes require exact end residency identity");
+  }
+  const std::string& end_id = *end_id_opt;
+
   const std::optional<MemoryTable::AvailableMemory> snap = table.cached_resources();
   if (!snap.has_value()) return refuse("unknown free VRAM: no resource snapshot cached");
   const uint64_t free_vram = snap->free_vram;
+
   // Steady-state residencies only: borrow targets are transient loans and
   // pre-open quotes are admission variants. Shadow tables mark bills
   // shadow_only (which only bars apply_plan/settle, never enumeration).
-  std::vector<MemoryNeeded::CandidateQuote> bills;
+  std::vector<MemoryNeeded::CandidateQuote> all_bills;
+  std::vector<MemoryNeeded::CandidateQuote> outward_bills;
   for (const auto& b : table.issued_bills()) {
     if (b.borrow_target.has_value() || b.pre_open) continue;
-    bills.push_back(b);
+    all_bills.push_back(b);
+    // Exact outward edge binding: prior_candidate_id MUST match start_id.
+    if (b.prior_candidate_id.has_value() && *b.prior_candidate_id == start_id) {
+      outward_bills.push_back(b);
+    }
   }
-  if (bills.empty()) return refuse("no authoritative steady-state bills issued");
+  if (all_bills.empty()) return refuse("no authoritative steady-state bills issued");
+  if (outward_bills.empty()) {
+    return refuse("no outward L2 bills bound to start_candidate_id (" + start_id + ")");
+  }
 
   // Use L2's shared admission rule: cold opens check device_admission + return_fence;
   // loaded stays check incremental delta (0) + return_fence; post-open transitions
   // check incremental upload + new workspace + session growth + return_fence.
   auto fits = [&](const MemoryNeeded::CandidateQuote& b) { return b.fits_vram(free_vram); };
-  auto is_stay_bill = [](const MemoryNeeded::CandidateQuote& b) {
-    return b.prior_candidate_id.has_value() && *b.prior_candidate_id == b.candidate_id;
+  auto is_stay_bill = [&](const MemoryNeeded::CandidateQuote& b) {
+    return b.prior_candidate_id.has_value() && *b.prior_candidate_id == start_id && b.candidate_id == start_id;
   };
 
   // w_max: the largest width whose row buffers fit with every routed expert
-  // evicted (or over all fitting bills when no 0-expert bill fits, e.g. a
-  // loaded stay whose incremental VRAM delta is 0 while cold/evicted transitions
-  // need fresh workspace).
+  // evicted (or over all fitting outward bills when no 0-expert bill fits, e.g.
+  // a loaded stay whose incremental VRAM delta is 0).
   bool has_zero_expert_bill = false;
-  for (const auto& b : bills) {
+  for (const auto& b : outward_bills) {
     if (b.gpu_experts_per_layer == 0) {
       has_zero_expert_bill = true;
       break;
     }
   }
   int w_max = 0;
-  for (const auto& b : bills) {
+  for (const auto& b : outward_bills) {
     if (!b.workspace_quoted || !fits(b)) continue;
     if (!has_zero_expert_bill || b.gpu_experts_per_layer == 0 || is_stay_bill(b)) {
       w_max = std::max(w_max, b.rows_per_pass);
     }
   }
   if (w_max <= 0) {
-    for (const auto& b : bills) {
+    for (const auto& b : outward_bills) {
       if (b.workspace_quoted && fits(b)) w_max = std::max(w_max, b.rows_per_pass);
     }
   }
   if (w_max <= 0) return refuse("no evicted or stay width fits: workspace plus reserved state exceed free VRAM");
 
-  // Width grid W = {1, 2, 4, ..., w_max} over quoted widths, plus any fitting
-  // loaded-stay width so an already-loaded non-power-of-two stay is never lost.
+  // Width grid W = {1, 2, 4, ..., w_max} over quoted outward widths, plus any
+  // fitting loaded-stay width so an already-loaded non-power-of-two stay is never lost.
   std::vector<int> widths;
   for (int w = 1; w <= w_max; w *= 2) widths.push_back(w);
   if (widths.empty() || widths.back() != w_max) widths.push_back(w_max);
-  for (const auto& b : bills) {
+  for (const auto& b : outward_bills) {
     if (b.workspace_quoted && is_stay_bill(b) && fits(b)) {
       if (std::find(widths.begin(), widths.end(), b.rows_per_pass) == widths.end()) {
         widths.push_back(b.rows_per_pass);
@@ -100,9 +102,6 @@ std::vector<QuotedCandidate> CandidateSource::enumerate(const BakedState& baked,
   std::sort(widths.begin(), widths.end());
   widths.erase(std::unique(widths.begin(), widths.end()), widths.end());
 
-  const int r_start = uniform_residency_experts(baked.residency);
-  const int r_end = uniform_residency_experts(baked.effective_end_residency());
-
   // Determine whether the matrix carries explicit per-layer kv_part entries.
   bool has_kv_part_entries = false;
   int max_layer = int(std::max(baked.residency.size(), baked.layer_static.size())) - 1;
@@ -111,34 +110,18 @@ std::vector<QuotedCandidate> CandidateSource::enumerate(const BakedState& baked,
     if (e.kind == MemoryEntry::Kind::kv_part) has_kv_part_entries = true;
   }
 
-  // Locate a stay/end_residency bill for default return_plan identity when
-  // BakedState::return_graph_plan is not explicitly set.
-  std::optional<OffloadPlan> default_return_plan = baked.return_graph_plan;
-  if (!default_return_plan.has_value()) {
-    for (const auto& b : bills) {
-      if (is_stay_bill(b) && (r_end < 0 || b.gpu_experts_per_layer == r_end)) {
-        OffloadPlan rp;
-        rp.experts_per_layer = b.gpu_experts_per_layer;
-        rp.rows_per_pass = b.rows_per_pass;
-        rp.cold_path = b.cold_path;
-        rp.order = b.order;
-        rp.own_row_buffers = b.rows_per_pass > baked.shared_row_buffers;
-        default_return_plan = rp;
-        break;
-      }
-    }
-  }
-
   std::vector<QuotedCandidate> out;
   bool any_unquoted_move = false;
+  bool any_missing_return_quote = false;
+  bool any_missing_per_layer_kv = false;
   for (int w : widths) {
-    // Per (order, cold path): the largest fitting experts_per_layer.
+    // Per (order, cold path): the largest fitting experts_per_layer from exact outward bills.
     struct Axis {
       interfaces::PrefillOrder order;
       interfaces::ColdExpertPath cold_path;
     };
     std::vector<Axis> axes;
-    for (const auto& b : bills) {
+    for (const auto& b : outward_bills) {
       if (b.rows_per_pass != w || !b.workspace_quoted) continue;
       Axis a{b.order, b.cold_path};
       if (std::find_if(axes.begin(), axes.end(), [&](const Axis& x) {
@@ -148,7 +131,7 @@ std::vector<QuotedCandidate> CandidateSource::enumerate(const BakedState& baked,
     }
     for (const auto& axis : axes) {
       const MemoryNeeded::CandidateQuote* best = nullptr;
-      for (const auto& b : bills) {
+      for (const auto& b : outward_bills) {
         if (b.rows_per_pass != w || b.order != axis.order || b.cold_path != axis.cold_path) continue;
         if (!b.workspace_quoted) continue;
         if (!fits(b)) continue;
@@ -157,8 +140,9 @@ std::vector<QuotedCandidate> CandidateSource::enumerate(const BakedState& baked,
       if (!best) continue;  // even zero resident experts do not fit: w dropped on this axis
       if (!best->download_bytes.has_value() || !best->upload_bytes.has_value()) {
         any_unquoted_move = true;
-        continue;  // unquoted move: refuse
+        continue;  // unquoted outward move: refuse
       }
+
       QuotedCandidate q;
       q.plan.experts_per_layer = best->gpu_experts_per_layer;
       q.plan.rows_per_pass = w;
@@ -168,11 +152,13 @@ std::vector<QuotedCandidate> CandidateSource::enumerate(const BakedState& baked,
       q.candidate_id = best->candidate_id;
       q.quote_id = best->quote_id;
       q.quote_version = best->quote_version;
+      q.outward_quote = QuoteRef{best->candidate_id, best->quote_id, best->quote_version};
       q.fits = true;
       q.workspace_bytes = best->workspace_bytes;
       q.return_fence_bytes = best->return_bytes.value_or(0);
-      // Outward move: baked start_residency -> plan.
-      if (r_start >= 0 && q.plan.experts_per_layer == r_start) {
+
+      // Outward move: exact L2 bill bound to start_id -> best->candidate_id.
+      if (best->candidate_id == start_id) {
         q.evict_bytes = 0;
         q.reload_bytes = 0;
       } else {
@@ -181,27 +167,35 @@ std::vector<QuotedCandidate> CandidateSource::enumerate(const BakedState& baked,
       }
       q.invalidates_graph = false;
 
-      // Return move: plan -> baked end_residency.
-      if (r_end >= 0 && q.plan.experts_per_layer == r_end) {
+      // Return move: exact L2 bill bound to best->candidate_id -> end_id.
+      // Never falls back to expert-count-only baked.move_bytes!
+      if (best->candidate_id == end_id) {
+        q.return_quote = q.outward_quote;
         q.return_evict_bytes = 0;
         q.return_reload_bytes = 0;
         q.return_invalidates_graph = false;
-      } else if (r_end >= 0) {
-        // Check for an explicit return bill in L2 first (prior_candidate_id == best->candidate_id),
-        // then fall back to baked.move_bytes for (plan.experts -> r_end). Never invent bytes.
+        q.return_plan = baked.return_graph_plan.has_value() ? baked.return_graph_plan : std::optional<OffloadPlan>(q.plan);
+      } else {
         const MemoryNeeded::CandidateQuote* ret_bill = nullptr;
-        for (const auto& rb : bills) {
-          if (rb.gpu_experts_per_layer == r_end && rb.prior_candidate_id.has_value() &&
+        for (const auto& rb : all_bills) {
+          if (rb.candidate_id == end_id && rb.prior_candidate_id.has_value() &&
               *rb.prior_candidate_id == best->candidate_id && rb.download_bytes.has_value() &&
-              rb.upload_bytes.has_value()) {
+              rb.upload_bytes.has_value() && rb.fits_vram(free_vram)) {
             ret_bill = &rb;
             break;
           }
         }
-        if (ret_bill) {
-          q.return_evict_bytes = *ret_bill->download_bytes;
-          q.return_reload_bytes = *ret_bill->upload_bytes;
-          q.return_invalidates_graph = false;
+        if (!ret_bill) {
+          any_missing_return_quote = true;
+          continue;  // missing exact L2 return quote: refuse candidate
+        }
+        q.return_quote = QuoteRef{ret_bill->candidate_id, ret_bill->quote_id, ret_bill->quote_version};
+        q.return_evict_bytes = *ret_bill->download_bytes;
+        q.return_reload_bytes = *ret_bill->upload_bytes;
+        q.return_invalidates_graph = false;
+        if (baked.return_graph_plan.has_value()) {
+          q.return_plan = baked.return_graph_plan;
+        } else {
           OffloadPlan rp;
           rp.experts_per_layer = ret_bill->gpu_experts_per_layer;
           rp.rows_per_pass = ret_bill->rows_per_pass;
@@ -209,16 +203,28 @@ std::vector<QuotedCandidate> CandidateSource::enumerate(const BakedState& baked,
           rp.order = ret_bill->order;
           rp.own_row_buffers = ret_bill->rows_per_pass > baked.shared_row_buffers;
           q.return_plan = rp;
-        } else if (const MoveByteQuote* bm = find_baked_move(baked, q.plan.experts_per_layer, r_end)) {
-          q.return_evict_bytes = bm->evict_bytes;
-          q.return_reload_bytes = bm->reload_bytes;
-          q.return_invalidates_graph = bm->invalidates_graph;
         }
       }
-      if (!q.return_plan.has_value()) q.return_plan = default_return_plan;
 
       const bool bill_has_host_kv = best->hosted_copies > 0 || best->session.pinned_ram_bytes > 0 ||
                                     best->session.pageable_ram_bytes > 0;
+      bool baked_has_explicit_per_layer_host_kv = false;
+      if (max_layer >= 0 && int(baked.layer_static.size()) > max_layer) {
+        for (int l = 0; l <= max_layer; ++l) {
+          if (baked.layer_static[size_t(l)].write_kv_to_host) {
+            baked_has_explicit_per_layer_host_kv = true;
+            break;
+          }
+        }
+      }
+      // Never broadcast a candidate-level host-KV flag across all layers:
+      // require real per-layer kv_part cells in L2 (or explicit per-layer
+      // baked.layer_static placement) whenever the bill reports host KV.
+      if (bill_has_host_kv && !has_kv_part_entries && !baked_has_explicit_per_layer_host_kv) {
+        any_missing_per_layer_kv = true;
+        continue;
+      }
+
       bool any_layer_host_kv = false;
       // Populate per-layer L2 streaming bytes, memory classes, and per-layer KV
       // write-back strictly bound to THIS candidate (never merged by expert count).
@@ -243,9 +249,9 @@ std::vector<QuotedCandidate> CandidateSource::enumerate(const BakedState& baked,
             }
           }
         }
-        // Only fall back to this bill's session-level host KV flag when the
-        // matrix carries no per-layer kv_part cells (never blanket from other bills).
-        if (!has_kv_part_entries && bill_has_host_kv) layer_kv_to_host = true;
+        if (!has_kv_part_entries && size_t(l) < baked.layer_static.size()) {
+          layer_kv_to_host = baked.layer_static[size_t(l)].write_kv_to_host;
+        }
         if (layer_kv_to_host) any_layer_host_kv = true;
         const double whole_off = whole_pinned + whole_pageable + whole_disk;
         if (whole_off > 0 || (n_exp > 0 && best->gpu_experts_per_layer < n_exp) || layer_kv_to_host) {
@@ -267,6 +273,12 @@ std::vector<QuotedCandidate> CandidateSource::enumerate(const BakedState& baked,
     }
   }
   if (out.empty()) {
+    if (any_missing_per_layer_kv) {
+      return refuse("missing per-layer KV placement: host KV bill without per-layer kv_part entries");
+    }
+    if (any_missing_return_quote) {
+      return refuse("missing exact L2 return quote to end_candidate_id (" + end_id + ")");
+    }
     return refuse(any_unquoted_move ? "unquoted move bytes: download_bytes or upload_bytes missing"
                                     : "no width fits any resident count");
   }

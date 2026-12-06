@@ -57,10 +57,13 @@ enum class NoPlanReason {
 const char* no_plan_reason_name(NoPlanReason reason) noexcept;
 
 // Lookup result returned by pick_offload_plan. plan == nullptr iff
-// no_plan != NoPlanReason::none.
+// no_plan != NoPlanReason::none. When built from L2 QuotedCandidates, BOTH
+// live edge quotes (outward_quote and return_quote) are exposed directly for L4.
 struct PickedPlan {
   const OffloadPlan* plan = nullptr;
   NoPlanReason no_plan = NoPlanReason::none;
+  const QuoteRef* outward_quote = nullptr;
+  const QuoteRef* return_quote = nullptr;
   bool operator==(const PickedPlan&) const = default;
 };
 
@@ -72,6 +75,7 @@ struct PickedPlan {
 struct PickScratch {
   struct EvaluatedSurvivor {
     const OffloadPlan* plan = nullptr;
+    int candidate_index = -1;
     double total_ms = 0;
     double move_out_ms = 0;
     double pass_ms = 0;
@@ -93,11 +97,18 @@ struct PickScratch {
   double picked_move_back_ms = 0;
 
   void reserve(size_t max_survivors, size_t max_passes = 16, size_t n_layers = 1, size_t max_experts = 0,
-               size_t max_stages_per_layer = 16, size_t max_slots = 1) {
+               size_t max_stages_per_layer = 16, size_t max_slots = 1, size_t max_work_passes = 1,
+               size_t max_cpu_stages = 0) {
     evaluated.reserve(max_survivors);
     priced_candidates.reserve(max_survivors);
-    passes.passes.reserve(max_passes);
-    pricing.reserve(max_passes, n_layers, max_experts, max_stages_per_layer, max_slots);
+    passes.passes.reserve(std::max<size_t>(1, max_passes));
+    pricing.reserve(max_work_passes, n_layers, max_experts, max_stages_per_layer, max_slots, max_cpu_stages);
+  }
+
+  size_t allocated_bytes() const {
+    return evaluated.capacity() * sizeof(EvaluatedSurvivor) +
+           priced_candidates.capacity() * sizeof(PricedCandidate) +
+           passes.passes.capacity() * sizeof(PassShape) + pricing.allocated_bytes();
   }
 };
 
@@ -245,7 +256,8 @@ struct PlanTable {
 
   void init_scratch(PickScratch& scratch) const {
     scratch.reserve(max_cell_survivors, scratch_max_passes, scratch_n_layers, scratch_max_experts,
-                    scratch_max_stages_per_layer, scratch_max_slots);
+                    scratch_max_stages_per_layer, scratch_max_slots, scratch_max_work_passes,
+                    scratch_max_cpu_stages);
   }
 
   bool valid = false;
@@ -258,12 +270,15 @@ struct PlanTable {
   double budget_ms = 0;
   size_t max_cell_survivors = 0;
   size_t leaf_count = 0;
-  // Sizing hints computed at build time for zero-alloc PickScratch::reserve.
-  size_t scratch_max_passes = 16;
+  // Sizing hints computed at build time strictly from reachable multi-survivor
+  // cells (or 1 pass for fused_decode) for bounded zero-alloc PickScratch::reserve.
+  size_t scratch_max_passes = 1;
+  size_t scratch_max_work_passes = 1;
   size_t scratch_n_layers = 1;
   size_t scratch_max_experts = 0;
   size_t scratch_max_stages_per_layer = 16;
   size_t scratch_max_slots = 1;
+  size_t scratch_max_cpu_stages = 0;
   std::vector<int> row_edges;             // sorted unique domain breakpoints (single)
   std::vector<int64_t> ctx_edges;         // sorted unique context_length breakpoints (single)
   std::vector<SeriesTrace> series;        // populated when domain.collect_trace

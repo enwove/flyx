@@ -491,6 +491,7 @@ class MemoryTable {
     bool pre_open = false;
     std::optional<uint64_t> return_bytes;
     std::optional<std::string> borrow_target;
+    std::optional<std::string> current_candidate_id;  // prior placement ID for exact outward move quotes
     std::vector<int> demoted_drafters;  // external drafters to skip (demoted under pressure)
     bool operator==(const CandidatesToQuote&) const = default;
   };

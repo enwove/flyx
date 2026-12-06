@@ -1119,19 +1119,51 @@ bool build_graph(const std::vector<ChunkView>& chunks, bool vertical, std::strin
     }
   }
   const size_t n_items = s.items.size();
+  // O(1) lookup by (chunk_slot, layer): reuse prev_layer_gpu_offsets / kv_writeback_node
+  // in ScheduleScratch so build_graph stays O(n_items * stages_per_layer) with 0 allocs.
+  const size_t n_layers = chunks.front().layers->size();
+  const size_t n_chunks = chunks.size();
+  // Slots: 0..n_chunks-1 for chunks[0..n_chunks-1], slot n_chunks for vertical chunk == -1.
+  const size_t n_slots = n_chunks + (vertical ? 1 : 0);
+  const size_t grid_cells = n_slots * n_layers;
+  s.prev_layer_gpu_offsets.assign(grid_cells + 1, -1);
+  s.prev_layer_gpu_nodes.assign(grid_cells + 1, -1);
+  s.kv_writeback_node.assign(grid_cells, -1);
+  auto slot_of_chunk = [&](int chunk) -> int {
+    if (vertical && chunk == -1) return int(n_chunks);
+    if (chunk >= 0 && size_t(chunk) < n_chunks && chunks[size_t(chunk)].chunk == chunk) return chunk;
+    for (size_t ci = 0; ci < n_chunks; ++ci) {
+      if (chunks[ci].chunk == chunk) return int(ci);
+    }
+    return -1;
+  };
+  for (size_t i = 0; i < n_items; ++i) {
+    const Item& it = s.items[i];
+    const int sl = slot_of_chunk(it.chunk);
+    if (sl < 0 || it.layer < 0 || size_t(it.layer) >= n_layers) continue;
+    const size_t cell = size_t(sl) * n_layers + size_t(it.layer);
+    if (s.prev_layer_gpu_offsets[cell] < 0) s.prev_layer_gpu_offsets[cell] = int(i);
+    s.prev_layer_gpu_nodes[cell] = int(i) + 1;
+    if (it.stage->writes_kv_for_next_pass && s.kv_writeback_node[cell] < 0) {
+      s.kv_writeback_node[cell] = int(i);
+    }
+  }
   auto find_node = [&](int layer, int chunk, int stage_idx) -> int {
-    for (size_t i = 0; i < n_items; ++i) {
-      const Item& it = s.items[i];
-      if (it.layer == layer && it.chunk == chunk && it.stage_idx == stage_idx) return int(i);
+    const int sl = slot_of_chunk(chunk);
+    if (sl < 0 || layer < 0 || size_t(layer) >= n_layers) return -1;
+    const size_t cell = size_t(sl) * n_layers + size_t(layer);
+    const int lo = s.prev_layer_gpu_offsets[cell];
+    const int hi = s.prev_layer_gpu_nodes[cell];
+    if (lo < 0) return -1;
+    for (int i = lo; i < hi; ++i) {
+      if (s.items[size_t(i)].stage_idx == stage_idx) return i;
     }
     return -1;
   };
   auto kv_writeback_of = [&](int layer, int chunk) -> int {
-    for (size_t i = 0; i < n_items; ++i) {
-      const Item& it = s.items[i];
-      if (it.layer == layer && it.chunk == chunk && it.stage->writes_kv_for_next_pass) return int(i);
-    }
-    return -1;
+    const int sl = slot_of_chunk(chunk);
+    if (sl < 0 || layer < 0 || size_t(layer) >= n_layers) return -1;
+    return s.kv_writeback_node[size_t(sl) * n_layers + size_t(layer)];
   };
   auto add_edge = [&](int from, int to) {
     if (from < 0 || to < 0 || from == to) return;
@@ -1143,12 +1175,8 @@ bool build_graph(const std::vector<ChunkView>& chunks, bool vertical, std::strin
     if (vertical && it.chunk == -1) {
       stages = chunks.front().layers;
     } else {
-      for (const auto& c : chunks) {
-        if (c.chunk == it.chunk) {
-          stages = c.layers;
-          break;
-        }
-      }
+      const int sl = slot_of_chunk(it.chunk);
+      if (sl >= 0 && size_t(sl) < n_chunks) stages = chunks[size_t(sl)].layers;
     }
     if (!stages || size_t(it.layer) >= stages->size() ||
         size_t(it.stage_idx) >= (*stages)[size_t(it.layer)].stages.size()) {
@@ -1173,11 +1201,17 @@ bool build_graph(const std::vector<ChunkView>& chunks, bool vertical, std::strin
       if (w >= 0) add_edge(w, int(i));
     }
     if (it.stage->waits_for_prev_layer_gpu && it.layer > 0) {
-      for (size_t j = 0; j < n_items; ++j) {
-        const Item& o = s.items[j];
-        if (o.layer == it.layer - 1 && o.chunk == it.chunk &&
-            o.stage->device == interfaces::WorkStage::Device::gpu) {
-          add_edge(int(j), int(i));
+      const int sl = slot_of_chunk(it.chunk);
+      if (sl >= 0) {
+        const size_t prev_cell = size_t(sl) * n_layers + size_t(it.layer - 1);
+        const int lo = s.prev_layer_gpu_offsets[prev_cell];
+        const int hi = s.prev_layer_gpu_nodes[prev_cell];
+        if (lo >= 0) {
+          for (int j = lo; j < hi; ++j) {
+            if (s.items[size_t(j)].stage->device == interfaces::WorkStage::Device::gpu) {
+              add_edge(j, int(i));
+            }
+          }
         }
       }
     }

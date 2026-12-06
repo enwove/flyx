@@ -96,22 +96,33 @@ struct BakedState {
   // Exact destination graph plan at end_residency for return graph-capture checks
   // (when unset, return checks the departing plan's shape at end_residency).
   std::optional<OffloadPlan> return_graph_plan;
+  // Exact L2 candidate_id of the baked start_residency and end_residency
+  // (used by CandidateSource::enumerate to enforce exact source/destination
+  // edge identity on both outward and return L2 quotes).
+  std::optional<std::string> start_candidate_id;
+  std::optional<std::string> end_candidate_id;
 
   const std::vector<LayerResidency>& effective_end_residency() const {
     return end_residency.empty() ? residency : end_residency;
   }
 
-  // Per-layer KV device-position boundary for `session` (falls back to the
-  // baked residency's boundary when no per-session layout overrides it).
-  int session_kv_device_positions(uint64_t session, int layer) const {
+  const std::optional<std::string>& effective_end_candidate_id() const {
+    return end_candidate_id.has_value() ? end_candidate_id : start_candidate_id;
+  }
+
+  // Exact per-layer KV device-position boundary for `session`. Returns nullopt
+  // when `session` or `layer` is missing/unknown (NEVER silently falls back to
+  // the base residency KV split).
+  std::optional<int> session_kv_device_positions(uint64_t session, int layer) const {
     if (session < session_kv_layouts.size() && layer >= 0 &&
         size_t(layer) < session_kv_layouts[size_t(session)].size()) {
       return std::max(0, session_kv_layouts[size_t(session)][size_t(layer)]);
     }
-    if (layer >= 0 && size_t(layer) < residency.size()) {
-      return std::max(0, residency[size_t(layer)].kv_device_positions);
-    }
-    return 0;
+    return std::nullopt;
+  }
+
+  bool has_session_kv_layout(uint64_t session) const {
+    return session < session_kv_layouts.size() && session_kv_layouts[size_t(session)].size() >= residency.size();
   }
 
   bool operator==(const BakedState&) const = default;

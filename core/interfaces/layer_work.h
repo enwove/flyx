@@ -243,8 +243,9 @@ struct LayerWork {
   // Strictly disjoint attention pair counts summing to the exact total.
   double gpu_attention_pairs = 0;
   double cpu_attention_pairs = 0;
-  // Newly produced KV write-back, counted ONCE.
+  // Newly produced KV write-back, counted ONCE (plus the host/PCIe D2H share).
   double kv_writeback_bytes = 0;
+  double kv_writeback_host_bytes = 0;
   // Two independent physical host/CPU KV read partitions (bytes):
   //   1. gpu_pcie_kv_bytes: KV the GPU reads from host RAM over PCIe;
   //   2. cpu_ram_kv_bytes: KV the CPU reads and computes on.

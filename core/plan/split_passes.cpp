@@ -114,10 +114,14 @@ SplitPassBranchPoints split_passes_branch_points(int rows_max, int64_t ctx_max, 
     add_row(rules.max_rows + 1);
   }
 
-  // Pass-count boundaries at k*w + 1 (and w itself).
-  for (int64_t k = 1; k * int64_t(w) <= int64_t(rows_max) && k <= 2048; ++k) {
-    const int kw = int(k * int64_t(w));
-    add_row(kw + 1);
+  // Pass-count boundaries at k*w + 1 (where a short tail pass starts for w > 1).
+  // For w == 1 every pass has exact width 1 so appending passes never introduces
+  // a new pass width or breaks pass-wise monotonicity.
+  if (w > 1) {
+    for (int64_t k = 1; k * int64_t(w) <= int64_t(rows_max) && k <= 2048; ++k) {
+      const int kw = int(k * int64_t(w));
+      add_row(kw + 1);
+    }
   }
 
   // Class-K base_chunk short-tail preservation: when a tail grows past

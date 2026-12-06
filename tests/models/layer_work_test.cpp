@@ -990,6 +990,53 @@ int main() {
               near(w_sw44.gpu_attention_pairs, 8.0),
           "sliding_window=4 fused [0,8] has 5 pairs while [4,4] has 8 pairs");
 
+    // Real fused QSA per-request geometry + per-request KV write-back.
+    // QSA with qsa_sink=2, qsa_keep=1, qsa_group=4:
+    // - two 1-row requests at (0, 0) -> 1 + 1 = 2 attention pairs;
+    // - two 1-row requests at (100, 100) -> (2+4) + (2+4) = 12 attention pairs.
+    interfaces::LayerDims qsa_d = llama_dims();
+    qsa_d.qsa_sink = 2;
+    qsa_d.qsa_keep = 1;
+    qsa_d.qsa_group = 4;
+    interfaces::LayerWorkInput qsa00 = llama_input(2, 0);
+    qsa00.shape.fused_request_count = 2;
+    qsa00.shape.fused_requests[0] = {0, 1, 10};
+    qsa00.shape.fused_requests[1] = {0, 1, 10};
+    interfaces::LayerWorkInput qsa100 = llama_input(2, 0);
+    qsa100.shape.fused_request_count = 2;
+    qsa100.shape.fused_requests[0] = {100, 1, 10};
+    qsa100.shape.fused_requests[1] = {100, 1, 10};
+    const auto w_qsa00 = models::build_layer_work(qsa00, qsa_d);
+    const auto w_qsa100 = models::build_layer_work(qsa100, qsa_d);
+    check(w_qsa00.valid && w_qsa100.valid && near(w_qsa00.gpu_attention_pairs, 2.0) &&
+              near(w_qsa100.gpu_attention_pairs, 12.0),
+          "fused QSA (sink=2,keep=1,group=4): (0,0) -> 2 pairs and (100,100) -> 12 pairs");
+    check(w_qsa100.gpu_pcie_kv_bytes > 0.0 && near(w_qsa00.gpu_pcie_kv_bytes, 0.0),
+          "fused QSA reads host KV per request according to each request's context and gpu_kv_positions");
+
+    // Per-request KV write-back accounting (GQA & QSA): req 0 fits on GPU (dev_pos=10, ctx=0, r=1),
+    // req 1 spills to host (dev_pos=10, ctx=20, r=2) -> 1 GPU row + 2 host D2H rows!
+    interfaces::LayerWorkInput wb_in = llama_input(3, 0);
+    wb_in.shape.fused_request_count = 2;
+    wb_in.shape.fused_requests[0] = {0, 1, 10};
+    wb_in.shape.fused_requests[1] = {20, 2, 10};
+    const auto w_wb_gqa = models::build_layer_work(wb_in, d);
+    const auto w_wb_qsa = models::build_layer_work(wb_in, qsa_d);
+    const interfaces::WorkStage* gqa_wb_gpu = find_stage(w_wb_gqa, "kv_writeback");
+    const interfaces::WorkStage* gqa_wb_host = find_stage(w_wb_gqa, "kv_writeback_host");
+    check(w_wb_gqa.valid && near(w_wb_gqa.kv_writeback_bytes, 3.0 * kv_row) &&
+              near(w_wb_gqa.kv_writeback_host_bytes, 2.0 * kv_row) && gqa_wb_gpu != nullptr &&
+              gqa_wb_gpu->device == interfaces::WorkStage::Device::gpu && near(gqa_wb_gpu->bytes, 1.0 * kv_row) &&
+              gqa_wb_host != nullptr && gqa_wb_host->device == interfaces::WorkStage::Device::pcie_d2h &&
+              near(gqa_wb_host->bytes, 2.0 * kv_row),
+          "fused GQA splits per-request KV write-back between GPU (1 row) and host D2H (2 rows)");
+    const interfaces::WorkStage* qsa_wb_host = find_stage(w_wb_qsa, "kv_writeback_host");
+    check(w_wb_qsa.valid && near(w_wb_qsa.kv_writeback_bytes, 3.0 * kv_row) &&
+              near(w_wb_qsa.kv_writeback_host_bytes, 2.0 * kv_row) && qsa_wb_host != nullptr &&
+              qsa_wb_host->device == interfaces::WorkStage::Device::pcie_d2h &&
+              near(qsa_wb_host->bytes, 2.0 * kv_row),
+          "fused QSA splits per-request KV write-back between GPU (1 row) and host D2H (2 rows)");
+
     // layer_work_branch_points reports KV boundary, sliding window, and FLYX_MAX_ROWS:
     interfaces::LayerPlacementInput bp_pl;
     bp_pl.gpu_kv_positions = 64;

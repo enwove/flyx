@@ -81,7 +81,11 @@ using LayerWorkBranchPointsFn = std::function<interfaces::LayerWorkBranchPoints(
 
 // Reusable caller-owned scratch for zero-allocation PassPricer::passes_time
 // (embedded in PickScratch and pre-reserved by PlanTable::init_scratch).
+// Multi-pass launches wider than kMaxWindowPasses stream through 1 pass buffer
+// so build and lookup scratch stay O(n_layers) regardless of rows_max / width.
 struct PassPricerScratch {
+  static constexpr size_t kMaxWindowPasses = 16;
+
   std::vector<std::vector<interfaces::LayerWork>> per_pass_work;
   std::vector<interfaces::WorkStage> stage_pool;
   std::vector<ChunkView> chunks;
@@ -89,11 +93,11 @@ struct PassPricerScratch {
   interfaces::LayerWorkInput work_input;
   ScheduleScratch schedule;
 
-  void reserve(size_t max_passes, size_t n_layers, size_t max_experts, size_t max_stages_per_layer,
-               size_t max_slots) {
-    const size_t mp = std::max<size_t>(1, max_passes);
+  void reserve(size_t max_work_passes, size_t n_layers, size_t max_experts, size_t max_stages_per_layer,
+               size_t max_slots, size_t max_cpu_stages = 0) {
+    const size_t mp = std::max<size_t>(1, std::min(max_work_passes, kMaxWindowPasses));
     const size_t nl = std::max<size_t>(1, n_layers);
-    const size_t ms = std::max<size_t>(1, max_stages_per_layer);
+    const size_t ms = std::max<size_t>(4, max_stages_per_layer);
     per_pass_work.resize(std::max(per_pass_work.size(), mp));
     for (auto& pass_vec : per_pass_work) {
       pass_vec.resize(std::max(pass_vec.size(), nl));
@@ -103,12 +107,38 @@ struct PassPricerScratch {
       }
     }
     const size_t total_stages = mp * nl * ms;
+    const size_t want_cpu = (max_experts > 0) ? std::min(total_stages, max_cpu_stages) : 0;
+    size_t have_cpu = 0;
+    for (const auto& ws : stage_pool) {
+      if (ws.cpu_items.capacity() >= max_experts && max_experts > 0) ++have_cpu;
+    }
+    for (const auto& pv : per_pass_work) {
+      for (const auto& lw : pv) {
+        for (const auto& ws : lw.stages) {
+          if (ws.cpu_items.capacity() >= max_experts && max_experts > 0) ++have_cpu;
+        }
+      }
+    }
     stage_pool.reserve(total_stages);
     while (stage_pool.size() < total_stages) {
       interfaces::WorkStage ws;
+      ws.stage_id.reserve(31);
+      ws.kernel.reserve(31);
       ws.depends_on.reserve(4);
-      ws.cpu_items.reserve(max_experts);
+      if (have_cpu < want_cpu) {
+        ws.cpu_items.reserve(max_experts);
+        ++have_cpu;
+      }
       stage_pool.push_back(std::move(ws));
+    }
+    if (have_cpu < want_cpu) {
+      for (auto& ws : stage_pool) {
+        if (have_cpu >= want_cpu) break;
+        if (ws.cpu_items.capacity() < max_experts) {
+          ws.cpu_items.reserve(max_experts);
+          ++have_cpu;
+        }
+      }
     }
     chunks.reserve(mp);
     routing.rows_per_expert.resize(std::max(routing.rows_per_expert.size(), nl));
@@ -116,6 +146,32 @@ struct PassPricerScratch {
     work_input.placement.gpu_experts.reserve(max_experts);
     work_input.placement.cold_expert_indices.reserve(max_experts);
     schedule.reserve(total_stages, total_stages * 4, std::max<size_t>(1, max_slots));
+  }
+
+  size_t allocated_bytes() const {
+    auto stage_bytes = [](const interfaces::WorkStage& ws) -> size_t {
+      return ws.stage_id.capacity() + ws.kernel.capacity() + ws.depends_on.capacity() * sizeof(int) +
+             ws.cpu_items.capacity() * sizeof(interfaces::WorkStage::CpuWorkItem);
+    };
+    size_t bytes = 0;
+    bytes += per_pass_work.capacity() * sizeof(std::vector<interfaces::LayerWork>);
+    for (const auto& pv : per_pass_work) {
+      bytes += pv.capacity() * sizeof(interfaces::LayerWork);
+      for (const auto& lw : pv) {
+        bytes += lw.stages.capacity() * sizeof(interfaces::WorkStage);
+        for (const auto& ws : lw.stages) bytes += stage_bytes(ws);
+        bytes += lw.rows_per_expert.capacity() * sizeof(double);
+      }
+    }
+    bytes += stage_pool.capacity() * sizeof(interfaces::WorkStage);
+    for (const auto& ws : stage_pool) bytes += stage_bytes(ws);
+    bytes += chunks.capacity() * sizeof(ChunkView);
+    bytes += routing.rows_per_expert.capacity() * sizeof(std::vector<double>);
+    for (const auto& rv : routing.rows_per_expert) bytes += rv.capacity() * sizeof(double);
+    bytes += work_input.placement.gpu_experts.capacity() * sizeof(int);
+    bytes += work_input.placement.cold_expert_indices.capacity() * sizeof(int);
+    bytes += schedule.allocated_bytes();
+    return bytes;
   }
 };
 
@@ -161,6 +217,10 @@ class PassPricer {
                              std::vector<int>& row_edges, std::vector<int64_t>& ctx_edges) const;
 
   // Builds per-pass LayerWork for inspection by PlanTable::build's coverage proof.
+  bool build_single_pass_work(const OffloadPlan& plan, const PassShape& shape, const QuotedCandidate* quote,
+                              std::vector<interfaces::LayerWork>& out_layers,
+                              std::vector<interfaces::WorkStage>* stage_pool = nullptr,
+                              std::string* err = nullptr) const;
   bool build_passes_work(const OffloadPlan& plan, std::span<const PassShape> passes, const QuotedCandidate* quote,
                          std::vector<std::vector<interfaces::LayerWork>>& out, std::string* err = nullptr) const;
 
