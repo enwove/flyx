@@ -4533,12 +4533,80 @@ void test_prefill_borrows_exec(const std::string& model_path) {
     check(e.api()->request_boundary(sb.seq(), 0) == 0, "blocking 3b: sb closes request");
     check(e.settle_borrow_return() && !e.borrow_return_due() && g_fake_borrow.current_experts == 2,
           "blocking 3b: deferred settle succeeded");
-    check(!settle_copy_host.empty(), "blocking 3b: deferred settle sized the borrower layout");
+    check(settle_copy_host.size() >= 3,
+          "blocking 3b / Blocking 4: deferred settle re-sizes borrower layout under barrier (" +
+              std::to_string(settle_copy_host.size()) + " seq_size reads)");
     bool all_borrower_layout = true;
     for (int ch : settle_copy_host)
       if (ch != 1) all_borrower_layout = false;
     check(all_borrower_layout,
           "blocking 3b: deferred settle used borrower's exact recorded source layout (copy_host=1, not 2 or 0)");
+  }
+
+  // Blocking 4: move-time fresh backend sizing under the barrier on Track D default path
+  // must re-read seq_size inside apply_candidate/settle_return and reject (!= 0 / FLYX_ERR_DEVICE)
+  // BEFORE calling set_expert_residency, keeping borrow_return_due() == true until sizing recovers.
+  {
+    FakeApiRestorer restore_api;
+    g_fake_borrow.reset(512);
+    Engine e;
+    std::string err;
+    check(e.load(model_path, make_opts("auto"), &err), "blocking 4 load: " + err);
+    fund_loan_device();
+    price_lifecycle_borrow(e);
+    plan::SessionPlan plan_borrower = e.full_session();
+    plan_borrower.layout.copy_host = 1;
+    plan_borrower.sizing_epoch = 0;
+    plan::SessionPlan plan_other = e.full_session();
+    plan_other.layout.copy_host = 2;
+    plan_other.sizing_epoch = 0;
+    Session sa(&e), sb(&e);
+    check(sa.init(plan_borrower, &err) && sb.init(plan_other, &err), "blocking 4 Session::init: " + err);
+    GenerateRequest rq;
+    rq.prompt = prompt_1024;
+    rq.max_new_tokens = 4;
+    rq.ignore_eos = true;
+    g_fake_borrow.prefill_calls.clear();
+    {
+      Generation ga(&sa, rq, [](std::string_view, const int32_t*, int) { return true; });
+      while (!ga.done() && g_fake_borrow.prefill_calls.empty()) ga.advance(true);
+      check(e.owns_prefill_borrow(sa), "blocking 4: sa acquired borrow");
+      check(e.api()->request_boundary(sb.seq(), 1) == 0, "blocking 4: sb opens to defer return");
+      while (!ga.done()) ga.advance(true);
+    }
+    check(e.borrow_return_due() && g_fake_borrow.current_experts < 2, "blocking 4: return deferred");
+    check(e.api()->request_boundary(sb.seq(), 0) == 0, "blocking 4: sb closes request");
+
+    static int seq_size_calls_b4 = 0;
+    seq_size_calls_b4 = 0;
+    static int residency_calls_b4 = 0;
+    residency_calls_b4 = 0;
+    static auto saved_seq_size_b4 = restore_api.saved.seq_size;
+    saved_seq_size_b4 = restore_api.saved.seq_size;
+    static auto saved_res_b4 = restore_api.saved.set_expert_residency;
+    saved_res_b4 = restore_api.saved.set_expert_residency;
+    g_fake_borrow_api.seq_size = [](flyx_bmodel* bm, const flyx_seq_layout* l, flyx_seq_size* out) -> int {
+      ++seq_size_calls_b4;
+      // Fail move-time fresh sizing under the barrier (calls >= 3 after the 2 initial quote reads).
+      if (seq_size_calls_b4 >= 3) return FLYX_ERR_DEVICE;
+      return saved_seq_size_b4(bm, l, out);
+    };
+    g_fake_borrow_api.set_expert_residency = [](flyx_bmodel* bm, int32_t experts, flyx_residency_cost* c) -> int {
+      ++residency_calls_b4;
+      return saved_res_b4(bm, experts, c);
+    };
+    check(e.settle_borrow_return() && !e.borrow_isolated(nullptr) && e.borrow_return_due() &&
+              g_fake_borrow.current_experts < 2,
+          "blocking 4: settle_borrow_return refuses FLYX_ERR_DEVICE during move-time re-sizing without isolating "
+          "and keeps fence");
+    check(seq_size_calls_b4 >= 3 && residency_calls_b4 == 0,
+          "blocking 4: move-time sizing ran after the 2 quote reads and refused BEFORE calling set_expert_residency");
+
+    // Once seq_size recovers, settle_borrow_return succeeds cleanly.
+    g_fake_borrow_api.seq_size = saved_seq_size_b4;
+    check(e.settle_borrow_return() && !e.borrow_return_due() && g_fake_borrow.current_experts == 2 &&
+              residency_calls_b4 == 1,
+          "blocking 4: settle_borrow_return settles cleanly after seq_size recovery");
   }
 
   // Blocking 6: ABI 89 free_pinned_ram_bytes returning -1 must still quote/apply borrows that need 0 new pinned bytes,

@@ -3492,44 +3492,14 @@ std::optional<plan::MemoryTable::AvailableMemory> Engine::borrow_live_room() con
   return s;
 }
 
-std::optional<plan::MemoryTable> Engine::make_borrow_table(const plan::QuoteRequest& qr, int anchor_experts,
-                                                         bool zero_workspace, std::string* err) {
-  auto refuse = [&](const std::string& reason) -> std::optional<plan::MemoryTable> {
-    if (err) *err = reason;
-    return std::nullopt;
-  };
-  if (!model_) return refuse("no model for borrow quote");
-  const flyx_model_desc& desc = model_->desc();
-  if (desc.n_blocks <= 0) return refuse("no weight layers for borrow quote");
-  // Target weight matrix only (borrows never move KV, MTP, drafters, PLE, or
-  // vision parts): every block a cell, MoE blocks one cell per expert.
-  std::vector<plan::MemoryEntry> entries;
-  for (int i = 0; i < desc.n_blocks; ++i) {
-    const flyx_block& b = desc.blocks[i];
-    if (b.kind == FLYX_BLOCK_MOE && b.moe.n_experts > 0) {
-      for (int e = 0; e < b.moe.n_experts; ++e) {
-        plan::MemoryEntry me;
-        me.layer = i;
-        me.expert = e;
-        me.kind = plan::MemoryEntry::Kind::moe_expert;
-        me.location = plan::MemoryLocation::gpu;
-        me.bytes = 1;  // identity only: bills come from the backend observations below
-        entries.push_back(me);
-      }
-    } else {
-      plan::MemoryEntry me;
-      me.layer = i;
-      me.expert = -1;
-      me.kind = plan::MemoryEntry::Kind::whole_layer;
-      me.location = plan::MemoryLocation::gpu;
-      me.bytes = 1;
-      entries.push_back(me);
-    }
-  }
+plan::MemoryTable::ObservedCandidateSizing Engine::observe_borrow_candidate_sizing(
+    const plan::QuoteRequest& qr, int anchor_experts, bool zero_workspace) const {
   auto obs_seq_size = [this](const plan::QuoteRequest& rq) -> std::optional<flyx_seq_size> {
     if (!api_ || !api_->seq_size || !bm_) return std::nullopt;
+    flyx_seq_layout layout = rq.layout;
+    rebind_p7_layout_ptrs(&layout, rq.device_positions_per_cache, rq.copy_host_per_cache);
     flyx_seq_size s{};
-    if (api_->seq_size(bm_, &rq.layout, &s) != 0) return std::nullopt;
+    if (api_->seq_size(bm_, &layout, &s) != 0) return std::nullopt;
     return s;
   };
   auto obs_main_memory = [this](const plan::QuoteRequest& rq) -> std::optional<plan::MemoryTable::MainModelMemory> {
@@ -3618,8 +3588,45 @@ std::optional<plan::MemoryTable> Engine::make_borrow_table(const plan::QuoteRequ
     obs.prior_seq_size = obs_seq_size(prior_rq);
     obs.prior_main_model_memory = obs_main_memory(prior_rq);
   }
+  return obs;
+}
+
+std::optional<plan::MemoryTable> Engine::make_borrow_table(const plan::QuoteRequest& qr, int anchor_experts,
+                                                         bool zero_workspace, std::string* err) {
+  auto refuse = [&](const std::string& reason) -> std::optional<plan::MemoryTable> {
+    if (err) *err = reason;
+    return std::nullopt;
+  };
+  if (!model_) return refuse("no model for borrow quote");
+  const flyx_model_desc& desc = model_->desc();
+  if (desc.n_blocks <= 0) return refuse("no weight layers for borrow quote");
+  // Target weight matrix only (borrows never move KV, MTP, drafters, PLE, or
+  // vision parts): every block a cell, MoE blocks one cell per expert.
+  std::vector<plan::MemoryEntry> entries;
+  for (int i = 0; i < desc.n_blocks; ++i) {
+    const flyx_block& b = desc.blocks[i];
+    if (b.kind == FLYX_BLOCK_MOE && b.moe.n_experts > 0) {
+      for (int e = 0; e < b.moe.n_experts; ++e) {
+        plan::MemoryEntry me;
+        me.layer = i;
+        me.expert = e;
+        me.kind = plan::MemoryEntry::Kind::moe_expert;
+        me.location = plan::MemoryLocation::gpu;
+        me.bytes = 1;  // identity only: bills come from the backend observations below
+        entries.push_back(me);
+      }
+    } else {
+      plan::MemoryEntry me;
+      me.layer = i;
+      me.expert = -1;
+      me.kind = plan::MemoryEntry::Kind::whole_layer;
+      me.location = plan::MemoryLocation::gpu;
+      me.bytes = 1;
+      entries.push_back(me);
+    }
+  }
   plan::MemoryTable::ObservedSizing observed;
-  observed.candidates.push_back(std::move(obs));
+  observed.candidates.push_back(observe_borrow_candidate_sizing(qr, anchor_experts, zero_workspace));
   return plan::MemoryTable(std::move(observed), std::move(entries));
 }
 
@@ -4032,6 +4039,10 @@ Engine::BorrowAttempt Engine::begin_prefill_borrow_locked(Session& s, int from, 
 
     plan::ApplyBackend backend;
     backend.memory_table = &table.value();
+    backend.observe_sizing = [this, base_experts](const plan::QuoteRequest& rq,
+                                                  const plan::MemoryTable::SizingInputs&) {
+      return observe_borrow_candidate_sizing(rq, base_experts, /*zero_workspace=*/false);
+    };
     backend.verify_old = [&]() -> bool {
       return observe_split(base_experts, nullptr, nullptr);
     };
@@ -4307,6 +4318,11 @@ Engine::SettleAttempt Engine::settle_borrow_via_l4_locked(bool another_request_o
 
   plan::ApplyBackend backend;
   backend.memory_table = &table.value();
+  const int cur_borrow_experts = borrow_.current_experts;
+  backend.observe_sizing = [this, cur_borrow_experts](const plan::QuoteRequest& rq,
+                                                      const plan::MemoryTable::SizingInputs&) {
+    return observe_borrow_candidate_sizing(rq, cur_borrow_experts, /*zero_workspace=*/true);
+  };
   backend.verify_old = [&]() -> bool {
     return verify_split(borrow_.current_experts, borrow_.borrowed_weights, nullptr);
   };
