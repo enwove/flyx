@@ -1,11 +1,11 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The hybrid cold experts' CPU gate|up (backends/cuda/runtime/offload/cpu_gate_up.cpp) against the rounds' GPU
-// kernel: the same bits, for every block type it takes, every instruction set this CPU has, and shapes at the
-// lanes' edges (fewer groups than the warp's 32 lanes, a last round of them partly filled, odd columns).
+// The hybrid cold experts' fast whole-expert CPU path (the pool's float dots on dequantized inputs, Gate 4)
+// against the rounds' GPU kernels: within accumulation-order tolerance where the CPU takes Q8_0/NVFP4 visits, the
+// GPU's own bits where visits stay on it (other block types, refused, late, busy or held); the mailbox's
+// slot-reuse, timeout and preemption-safety behavior unchanged.
 #include "tests/backends/cuda/op_test.cuh"
 
 #include "backends/cuda/runtime/offload/cold_driver.h"
-#include "backends/cuda/runtime/offload/cpu_gate_up.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 
 #include <algorithm>
@@ -41,15 +41,33 @@ const char* type_name(int dtype) {
   return dtype == FLYX_DT_NVFP4 ? "NVFP4" : dtype == FLYX_DT_GGML_NVFP4 ? "NVFP4 q8" : block_type(dtype).name;
 }
 
+// Whether the pool takes this visit's gate|up (mirroring HybridPool::start): all 9 hybrid block types in aligned
+// whole blocks within the mailbox bound; every other visit stays on the GPU (refused).
+bool pool_takes_gate_up(int dtype, int K) {
+  const int align = cold_fast_block_align(dtype);
+  return align > 0 && K > 0 && K % align == 0 && K <= kColdFastMaxK;
+}
+bool pool_takes_down(int dtype, int I) {
+  const int align = cold_fast_block_align(dtype);
+  return !cold_fast_f32_input(dtype) && cold_hybrid_down_type(dtype) && align > 0 && I > 0 && I % align == 0 &&
+         I <= kColdFastMaxK;
+}
+// float32 accumulation tolerance for a dot over `cols` terms (plus headroom for a fused activation).
+double hybrid_bound(int cols, bool fused = false) {
+  const double u = std::ldexp(1., -24);
+  return cols * u / (1 - cols * u) * (fused ? 8. : 2.);
+}
+
 // E experts of N rows of K weights the CPU takes, random (NVFP4: every e2m1 code, e4m3 scales up to 2^4), in device
 // memory or mapped host pages (the device's pointers are the host's then), gains rs; the payload and scale planes
-// and their bytes.
+// (split layout, as the pool's workers read them) and their bytes.
 struct TestExperts {
   ExpertMat w{};
   const uint8_t* payload = nullptr;
   const void* scales = nullptr;
   size_t payload_bytes = 0, scale_bytes = 0;
   bool host = false;
+  int dtype = 0, K = 0;
 };
 TestExperts test_experts(int dtype, int E, int N, int K, float* rs, bool host) {
   TestExperts t;
@@ -84,8 +102,10 @@ TestExperts test_experts(int dtype, int E, int N, int K, float* rs, bool host) {
     t.payload = t.w.blk.data;
     t.scales = t.w.blk.scales;
   }
-  t.payload_bytes = size_t(E) * N * size_t(K) * cpu_gate_up_stride(dtype) / 256;
-  t.scale_bytes = size_t(E) * N * size_t(K) * cpu_gate_up_scale_bytes(dtype) / 256;
+  t.payload_bytes = size_t(E) * N * cold_row_payload_bytes(dtype, K);
+  t.scale_bytes = size_t(E) * N * cold_row_scale_bytes(dtype, K);
+  t.dtype = dtype;
+  t.K = K;
   return t;
 }
 void free_experts(const TestExperts& t) {
@@ -108,9 +128,12 @@ Launch paired_rounds(int dtype, KernelOptions* storage) {
 }
 
 void hybrid_case(int dtype, int K, int I, int R, bool gains) {
+  // The workers' fast dots (cold_fast_dot over split planes) against the rounds' q8 GPU kernels: within
+  // accumulation-order tolerance (Gate 4), for the q8-input hybrid block types in aligned whole blocks.
+  const int align = cold_fast_block_align(dtype);
+  if (!cold_fast_dot_type(dtype) || cold_fast_f32_input(dtype) || align <= 0 || K % align != 0) return;
   constexpr int E = 5, top_k = 2;
   const int N = 2 * I, ldx = K + 7, ld = N + 3, M = R * top_k, units = K / 32;
-  const bool f32 = cpu_gate_up_f32(dtype);
   seed("hybrid_gate_up", dtype * 131 + K + 7 * I + R);
   std::vector<int> ids(static_cast<size_t>(M), 0);
   for (int p = 0; p < M; ++p) ids[size_t(p)] = int(rng() % E);
@@ -118,12 +141,6 @@ void hybrid_case(int dtype, int K, int I, int R, bool gains) {
   CK(cudaMemcpy(eidx, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
   Vec xs = randv(size_t(R) * ldx, 0.25);
   for (int i = 0; i < 32 && i < K; ++i) xs[size_t(i)] = 0.0;  // a group of zeros: its scale is 0
-  if (K >= 96) {
-    // Subnormal m / 127: 128 * 2^-149 / (128 * 2^-149 / 127.f) == 128.f before q8_of clamps to [-127, 127].
-    const double sub = double(std::ldexp(128.f, -149));
-    for (int i = 32; i < 64; ++i) xs[size_t(i)] = (i == 32) ? sub : 0.0;
-    for (int i = 64; i < 96; ++i) xs[size_t(i)] = (i == 64) ? -sub : 0.0;
-  }
   float* x = up(xs);
   float* rs = gains ? up({0.75, 1.125, 0.5, 1.5, 0.625}) : nullptr;
   const TestExperts experts = test_experts(dtype, E, N, K, rs, false);
@@ -149,50 +166,51 @@ void hybrid_case(int dtype, int K, int I, int R, bool gains) {
   const auto gpu = fetch(out, size_t(M) * ld);
   const auto q8 = fetch(sc.q8_a, size_t(R) * K);
   const auto q8d = fetch(sc.q8_d, size_t(R) * units);
-  std::vector<float> xf(size_t(R) * K);  // NVFP4's float32 rows, [R][K] as the mailbox holds them
+  // Dequantized staged inputs, as the pool's workers read them.
+  std::vector<float> in(size_t(R) * K);
   for (int r = 0; r < R; ++r)
-    for (int i = 0; i < K; ++i) xf[size_t(r) * K + i] = float(xs[size_t(r) * ldx + i]);
+    for (int i = 0; i < K; ++i) in[size_t(r) * K + i] = float(q8[size_t(r) * K + i]) * q8d[size_t(r) * units + i / 32];
+  const size_t p_row = cold_row_payload_bytes(dtype, K), s_row = cold_row_scale_bytes(dtype, K);
   const size_t expert_payload = experts.payload_bytes / E, expert_scales = experts.scale_bytes / E;
   const auto payload = fetch(experts.payload, experts.payload_bytes);
   const auto scales = fetch(static_cast<const uint8_t*>(experts.scales), experts.scale_bytes);
   const std::vector<float> gain = gains ? fetch(rs, E) : std::vector<float>(E, 1.f);
 
   for (CpuIsa isa : {CpuIsa::scalar, CpuIsa::avx2, CpuIsa::avx512}) {
-    if (isa > cpu_gate_up_isa()) continue;
+    if (isa > cold_fast_isa()) continue;
     std::vector<float> cpu(size_t(M) * ld, -1.f);
+    std::vector<uint8_t> tmp(cold_fast_scratch_bytes(K));
     for (int e = 0; e < E; ++e) {
       // An expert's pairs as one job (its rows' inputs and outputs by index), the way a round's are.
       std::vector<int> x_rows, out_rows;
       for (int p = 0; p < M; ++p)
         if (ids[size_t(p)] == e) x_rows.push_back(p / top_k), out_rows.push_back(p);
       if (x_rows.empty()) continue;
-      CpuGateUpJob job;
-      job.dtype = dtype;
-      job.K = K;
-      job.payload = payload.data() + size_t(e) * expert_payload;
-      job.scales = scales.data() + size_t(e) * expert_scales;
-      job.gain = gain[size_t(e)];
-      job.x = q8.data();
-      job.dx = q8d.data();
-      if (f32) job.xf = xf.data();
-      job.rows = int(x_rows.size());
-      job.x_rows = x_rows.data();
-      job.out_rows = out_rows.data();
-      job.out = cpu.data();
-      job.ld_out = size_t(ld);
       // Two column ranges, as two workers take them.
-      cpu_gate_up(job, 0, N / 3, isa);
-      cpu_gate_up(job, N / 3, N, isa);
+      for (int half = 0; half < 2; ++half) {
+        const int c0 = half ? N / 3 : 0, c1 = half ? N : N / 3;
+        for (size_t r = 0; r < x_rows.size(); ++r)
+          for (int c = c0; c < c1; ++c)
+            cpu[size_t(out_rows[r]) * ld + c] =
+                gain[size_t(e)] *
+                cold_fast_dot(dtype, payload.data() + size_t(e) * expert_payload + size_t(c) * p_row,
+                              scales.data() + size_t(e) * expert_scales + size_t(c) * s_row,
+                              in.data() + size_t(x_rows[r]) * K, K, tmp.data(), isa);
+      }
     }
-    size_t same = 0, total = 0;
+    // float32 accumulation of K terms: gamma(K) of their magnitudes, any summation order.
+    const double u = std::ldexp(1., -24), bound = K * u / (1 - K * u);
+    size_t close = 0, total = 0;
     for (int p = 0; p < M; ++p)
-      for (int n = 0; n < N; ++n, ++total)
-        same += std::memcmp(&cpu[size_t(p) * ld + n], &gpu[size_t(p) * ld + n], sizeof(float)) == 0;
+      for (int n = 0; n < N; ++n, ++total) {
+        const double a = cpu[size_t(p) * ld + n], b = gpu[size_t(p) * ld + n];
+        close += std::fabs(a - b) <= bound * (std::fabs(a) + std::fabs(b)) * 0.5 + 1e-6;
+      }
     const char* name = isa == CpuIsa::avx512 ? "AVX-512" : isa == CpuIsa::avx2 ? "AVX2" : "scalar";
     const std::string label = std::string("hybrid gate|up ") + type_name(dtype) + " K=" + std::to_string(K) +
                               " N=" + std::to_string(N) + " R=" + std::to_string(R) + (gains ? " gains " : " ") +
-                              name + ": the GPU's bits";
-    check(same == total, label + " (" + std::to_string(same) + " / " + std::to_string(total) + ")");
+                              name + ": within accumulation tolerance of the GPU";
+    check(close == total, label + " (" + std::to_string(close) + " / " + std::to_string(total) + ")");
   }
   for (void* p : std::initializer_list<void*>{eidx, x, rs, sc.pairs, sc.tasks, sc.n_tasks, sc.q8_a, sc.q8_d, sc.q8_s,
                                               out})
@@ -229,7 +247,10 @@ struct HybridRoundShape {
 void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoundShape shape = {}) {
   const int E = shape.E, top_k = shape.top_k, K = shape.K, I = shape.I, N = 2 * I;
   const int M = R * top_k, ldx = K, ld = fused ? I : N, N_work = fused ? I : N;
-  const bool f32 = cpu_gate_up_f32(dtype);
+  const bool f32 = cold_fast_f32_input(dtype);
+  // Whether the pool takes this visit (mirroring HybridPool::start): Q8_0/GGML-NVFP4 gate|up in whole blocks only;
+  // every other visit stays on the GPU (refused), so those rounds give the round's own bits in every mode.
+  const bool cpu_takes = pool_takes_gate_up(dtype, K);
   seed("hybrid_round", dtype, R, int(fused), int(mode), K);
   std::vector<int> ids(static_cast<size_t>(M), 0);
   for (int r = 0; r < R; ++r) {  // top_k distinct experts a row
@@ -269,7 +290,7 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
   const auto want = fetch(want_d, size_t(M) * ld);
 
   const size_t payload_bytes = experts.payload_bytes, scale_bytes = experts.scale_bytes;
-  HybridPool pool(shape.threads, cpu_gate_up_isa());
+  HybridPool pool(shape.threads, cold_fast_isa());
   uint8_t* held_host = nullptr;  // held: the online share, in mapped host memory as the pool keeps it
   const volatile uint8_t* held_share = nullptr;
   if (mode == HybridMode::held) {
@@ -406,11 +427,22 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
     const auto got = fetch(hb[size_t(i)].out, size_t(M) * ld);
     HybridVisit v{};
     CK(cudaMemcpy(&v, hb[size_t(i)].visit, sizeof(v), cudaMemcpyDeviceToHost));
-    bool same = true;
-    for (int p = 0; p < M; ++p)
-      same &= std::memcmp(&got[size_t(p) * ld], &want[size_t(p) * ld], size_t(N_work) * sizeof(float)) == 0;
     const bool handed = v.count > 0;
-    const bool answered = mode == HybridMode::in_time || mode == HybridMode::two || mode == HybridMode::wrap;
+    const bool answered =
+        (mode == HybridMode::in_time || mode == HybridMode::two || mode == HybridMode::wrap) && cpu_takes;
+    bool same = true;
+    if (answered && cpu_takes) {
+      // The CPU's fast pairs (Gate 4): within float32 accumulation tolerance of the round's own GEMMs.
+      const double bound = hybrid_bound(K, fused);
+      for (int p = 0; p < M; ++p)
+        for (int n = 0; n < N_work; ++n) {
+          const double a = got[size_t(p) * ld + n], b = want[size_t(p) * ld + n];
+          same &= std::fabs(a - b) <= bound * (std::fabs(a) + std::fabs(b)) * 0.5 + 1e-5;
+        }
+    } else {
+      for (int p = 0; p < M; ++p)
+        same &= std::memcmp(&got[size_t(p) * ld], &want[size_t(p) * ld], size_t(N_work) * sizeof(float)) == 0;
+    }
     const bool state = (mode == HybridMode::busy || mode == HybridMode::held ? !handed
                         : answered                                         ? handed && !v.late
                                                                            : handed && v.late) &&
@@ -425,7 +457,8 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
                              (shape.rounds > 1 ? ", " + std::to_string(shape.threads) + " workers, round " +
                                                      std::to_string(round + 1) + " of " + std::to_string(shape.rounds)
                                                : std::string()) +
-                             ": the round's bits (CPU pairs " + std::to_string(v.count) + ", late " +
+                             (answered ? ": within tolerance (fast CPU pairs " + std::to_string(v.count) + ")"
+                                        : ": the round's bits (CPU pairs " + std::to_string(v.count) + ", late " +
                              std::to_string(v.late) + ")");
     if (!(same && state)) round = shape.rounds;
   }
@@ -450,11 +483,11 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
 // the window from the launch alone the workers slept from 50 ms on, and a visit then waited for the workers' next
 // look (200 ms) while the GPU gave up on it (a session's last visits of every round, late).
 void hybrid_awake_case() {
-  constexpr int K = 256, N = 64, dtype = FLYX_DT_GGML_IQ2_XXS;
-  const int stride = cpu_gate_up_stride(dtype);
-  std::vector<uint8_t> payload(size_t(N) * (K / 256) * stride, 0x11);
-  std::vector<uint16_t> scales(size_t(N) * (K / 256), 0);
-  HybridPool pool(2, cpu_gate_up_isa());
+  // A Q8_0 visit the fast workers take (the wake policy is dtype-independent).
+  constexpr int K = 256, N = 64, dtype = FLYX_DT_GGML_Q8_0;
+  std::vector<uint8_t> payload(size_t(N) * size_t(K), 0x11);
+  std::vector<uint16_t> scales(size_t(N) * (K / 32), 0);
+  HybridPool pool(2, cold_fast_isa());
   for (auto [base, size] : {std::pair{static_cast<const uint8_t*>(payload.data()), payload.size()},
                             std::pair{reinterpret_cast<const uint8_t*>(scales.data()), scales.size() * 2}}) {
     const size_t pages = (size + 4095) / 4096;
@@ -506,11 +539,11 @@ void hybrid_awake_case() {
 void hybrid_restart_case() {
   bool ok = true;
   {
-    HybridPool idle(1, cpu_gate_up_isa());
+    HybridPool idle(1, cold_fast_isa());
     ok &= !idle.tuned() && !idle.restart(0, -1);
   }
   for (bool per_token : {false, true}) {
-    HybridPool pool(1, cpu_gate_up_isa());
+    HybridPool pool(1, cold_fast_isa());
     std::vector<uint8_t> shares(kHybridSlots, 0);
     pool.tune(shares.data(), 128, 160, per_token, false);
     auto all = [&](int v) { return std::all_of(shares.begin(), shares.end(), [&](uint8_t s) { return s == v; }); };
@@ -533,7 +566,7 @@ void hybrid_restart_case() {
     ok &= t.share(0) == learned && t.share(2) == HybridTuner::kStep;
     t.seed(255);
     ok &= t.share(0) == learned && t.share(2) == 160;
-    HybridPool pool(1, cpu_gate_up_isa());
+    HybridPool pool(1, cold_fast_isa());
     std::vector<uint8_t> shares(kHybridSlots, 0);
     ok &= !pool.seed(64);
     pool.tune(shares.data(), 128, 160, false, false);
@@ -542,7 +575,7 @@ void hybrid_restart_case() {
   }
   // Dual-mode live restart: restart(..., mode) overrides a previously settled mode_decided_ and rejects invalid modes.
   {
-    HybridPool pool(1, cpu_gate_up_isa());
+    HybridPool pool(1, cold_fast_isa());
     std::vector<uint8_t> shares(kHybridSlots, 0);
     pool.tune(shares.data(), 128, 160, true, false, false, true);
     ok &= pool.modes() == ((1 << 1) | (1 << 2)) && !pool.down_mode(1) && !pool.down_mode(kHybridTakeWideRows);
@@ -557,7 +590,7 @@ void hybrid_restart_case() {
     ok &= pool.restart(64, 100, 1) && !pool.down_mode(1) && !pool.down_mode(kHybridTakeWideRows);
     ok &= pool.restart(64, 100, 2) && pool.down_mode(1) && pool.down_mode(kHybridTakeWideRows);
     // Single-mode pool rejects the unsupported mode on restart.
-    HybridPool single(1, cpu_gate_up_isa());
+    HybridPool single(1, cold_fast_isa());
     single.tune(shares.data(), 128, 160, false, false, false, false);
     ok &= single.modes() == (1 << 1) && !single.restart(64, 100, 2) && single.restart(64, 100, 1);
   }
@@ -669,11 +702,11 @@ void hybrid_mode_tuner_case() {
 }
 
 void hybrid_long_round_case() {
-  constexpr int K = 256, N = 64, dtype = FLYX_DT_GGML_IQ2_XXS;
-  const int stride = cpu_gate_up_stride(dtype);
-  std::vector<uint8_t> payload(size_t(N) * (K / 256) * stride, 0x11);
-  std::vector<uint16_t> scales(size_t(N) * (K / 256), 0);
-  HybridPool pool(2, cpu_gate_up_isa());
+  // A Q8_0 visit the fast workers take (the wake policy is dtype-independent).
+  constexpr int K = 256, N = 64, dtype = FLYX_DT_GGML_Q8_0;
+  std::vector<uint8_t> payload(size_t(N) * size_t(K), 0x11);
+  std::vector<uint16_t> scales(size_t(N) * (K / 32), 0);
+  HybridPool pool(2, cold_fast_isa());
   for (auto [base, size] : {std::pair{static_cast<const uint8_t*>(payload.data()), payload.size()},
                             std::pair{reinterpret_cast<const uint8_t*>(scales.data()), scales.size() * 2}}) {
     const size_t pages = (size + 4095) / 4096;
@@ -773,7 +806,7 @@ void hybrid_whole_expert_case(int dtype, int R, bool late, HybridRoundShape shap
   const auto want_out = fetch(want_out_d, size_t(R) * H);
 
   // Whole-expert hybrid run.
-  HybridPool pool(4, cpu_gate_up_isa());
+  HybridPool pool(4, cold_fast_isa());
   constexpr size_t kPage = 4096;
   for (auto [base, bytes] : {std::pair{gate.payload, gate.payload_bytes},
                              std::pair{static_cast<const uint8_t*>(gate.scales), gate.scale_bytes},
@@ -898,16 +931,27 @@ void hybrid_whole_expert_case(int dtype, int R, bool late, HybridRoundShape shap
   const auto got_visit = fetch(visit, 1)[0];
   if (!late) pool.remove(box);
 
+  const bool takes = pool_takes_gate_up(dtype, K) && pool_takes_down(dtype, I);
+  const bool expected_late = late || !takes;
+  // Whole-expert down re-quantizes activations to 8 bits (quantize_ggml_q8_0/prepare_cold_q8 vs GPU moe_stage_q8,
+  // or Q4_K float32 vs GPU q8): bounded by 1.5% magnitude rather than accumulation ulp alone.
+  const double bound = 0.015;
   size_t same_slots = 0, same_out = 0;
-  for (size_t i = 0; i < want_slots.size(); ++i)
-    same_slots += std::memcmp(&want_slots[i], &got_slots[i], sizeof(float)) == 0;
-  for (size_t i = 0; i < want_out.size(); ++i)
-    same_out += std::memcmp(&want_out[i], &got_out[i], sizeof(float)) == 0;
-  const bool state_ok = got_visit.count > 0 && (late ? got_visit.late != 0 : got_visit.late == 0);
+  for (size_t i = 0; i < want_slots.size(); ++i) {
+    const double x = got_slots[i], y = want_slots[i];
+    same_slots += (!expected_late && std::fabs(x - y) <= bound * (std::fabs(x) + std::fabs(y)) * 0.5 + 1e-3) ||
+                  (expected_late && x == y);
+  }
+  for (size_t i = 0; i < want_out.size(); ++i) {
+    const double x = got_out[i], y = want_out[i];
+    same_out += (!expected_late && std::fabs(x - y) <= bound * (std::fabs(x) + std::fabs(y)) * 0.5 + 1e-3) ||
+                (expected_late && x == y);
+  }
+  const bool state_ok = got_visit.count > 0 && (expected_late ? got_visit.late != 0 : got_visit.late == 0);
   check(state_ok && same_slots == want_slots.size() && same_out == want_out.size(),
         std::string("hybrid whole-expert ") + type_name(dtype) + " R=" + std::to_string(R) +
-            (late ? " late" : " in time") + " count=" + std::to_string(got_visit.count) + " slots " +
-            std::to_string(same_slots) + "/" + std::to_string(want_slots.size()) + " out " +
+            (expected_late ? " late/refused" : " in time") + " count=" + std::to_string(got_visit.count) +
+            " slots " + std::to_string(same_slots) + "/" + std::to_string(want_slots.size()) + " out " +
             std::to_string(same_out) + "/" + std::to_string(want_out.size()));
 
   CK(cudaFreeHost(raw_box));
@@ -976,7 +1020,7 @@ void hybrid_separate_round_case(int gate_dtype, int up_dtype, int R, bool fused,
   CK(cudaDeviceSynchronize());
   const auto want = fetch(want_d, size_t(M) * ld);
 
-  HybridPool pool(4, cpu_gate_up_isa());
+  HybridPool pool(4, cold_fast_isa());
   constexpr size_t kPage = 4096;
   for (auto [base, bytes] : {std::pair{gate.payload, gate.payload_bytes},
                              std::pair{static_cast<const uint8_t*>(gate.scales), gate.scale_bytes},
@@ -1109,14 +1153,23 @@ void hybrid_separate_round_case(int gate_dtype, int up_dtype, int R, bool fused,
   const auto got = fetch(got_d, size_t(M) * ld);
   const auto got_visit = fetch(visit, 1)[0];
   if (!late) pool.remove(box);
+  // Both halves aligned in whole blocks and matching input kind (q8 vs f32); else refused.
+  const bool takes = pool_takes_gate_up(gate_dtype, K) && pool_takes_gate_up(up_dtype, K) &&
+                     cold_fast_f32_input(gate_dtype) == cold_fast_f32_input(up_dtype);
+  const bool expected_late = late || !takes;
+  const double bound = hybrid_bound(K, can_fuse);
   size_t same = 0;
-  for (size_t i = 0; i < want.size(); ++i) same += std::memcmp(&want[i], &got[i], sizeof(float)) == 0;
-  const bool state_ok = got_visit.count > 0 && (late ? got_visit.late != 0 : got_visit.late == 0);
+  for (size_t i = 0; i < want.size(); ++i) {
+    const double x = got[i], y = want[i];
+    same += (!expected_late && std::fabs(x - y) <= bound * (std::fabs(x) + std::fabs(y)) * 0.5 + 1e-5) ||
+            (expected_late && x == y);
+  }
+  const bool state_ok = got_visit.count > 0 && (expected_late ? got_visit.late != 0 : got_visit.late == 0);
   check(state_ok && same == want.size(),
         std::string("hybrid separate gate/up ") + type_name(gate_dtype) + "+" + type_name(up_dtype) +
-            " R=" + std::to_string(R) + (can_fuse ? " fused" : " unfused") + (late ? " late" : " in time") +
-            " count=" + std::to_string(got_visit.count) + " " + std::to_string(same) + "/" +
-            std::to_string(want.size()));
+            " R=" + std::to_string(R) + (can_fuse ? " fused" : " unfused") +
+            (expected_late ? " late/refused" : " in time") + " count=" + std::to_string(got_visit.count) + " " +
+            std::to_string(same) + "/" + std::to_string(want.size()));
 
   CK(cudaFreeHost(raw_box));
   for (void* p : std::initializer_list<void*>{eidx, x, rs_g, rs_u, sc.pairs, sc.tasks, sc.n_tasks, sc.q8_a, sc.q8_d,
@@ -1191,7 +1244,7 @@ void hybrid_separate_whole_expert_case(int dtype, int R, bool late) {
   const auto want_out = fetch(want_out_d, size_t(R) * H);
 
   // Separate whole-expert hybrid run.
-  HybridPool pool(4, cpu_gate_up_isa());
+  HybridPool pool(4, cold_fast_isa());
   constexpr size_t kPage = 4096;
   for (auto [base, bytes] : {std::pair{gate.payload, gate.payload_bytes},
                              std::pair{static_cast<const uint8_t*>(gate.scales), gate.scale_bytes},
@@ -1327,16 +1380,26 @@ void hybrid_separate_whole_expert_case(int dtype, int R, bool late) {
   const auto got_visit = fetch(visit, 1)[0];
   if (!late) pool.remove(box);
 
+  // Separate gate/up whole-expert in aligned whole blocks, or refused (Gate 4).
+  const bool takes = pool_takes_gate_up(dtype, K) && pool_takes_down(dtype, I);
+  const bool expected_late = late || !takes;
+  const double bound = 0.015;
   size_t same_slots = 0, same_out = 0;
-  for (size_t i = 0; i < want_slots.size(); ++i)
-    same_slots += std::memcmp(&want_slots[i], &got_slots[i], sizeof(float)) == 0;
-  for (size_t i = 0; i < want_out.size(); ++i)
-    same_out += std::memcmp(&want_out[i], &got_out[i], sizeof(float)) == 0;
-  const bool state_ok = got_visit.count > 0 && (late ? got_visit.late != 0 : got_visit.late == 0);
+  for (size_t i = 0; i < want_slots.size(); ++i) {
+    const double x = got_slots[i], y = want_slots[i];
+    same_slots += (!expected_late && std::fabs(x - y) <= bound * (std::fabs(x) + std::fabs(y)) * 0.5 + 1e-3) ||
+                  (expected_late && x == y);
+  }
+  for (size_t i = 0; i < want_out.size(); ++i) {
+    const double x = got_out[i], y = want_out[i];
+    same_out += (!expected_late && std::fabs(x - y) <= bound * (std::fabs(x) + std::fabs(y)) * 0.5 + 1e-3) ||
+                (expected_late && x == y);
+  }
+  const bool state_ok = got_visit.count > 0 && (expected_late ? got_visit.late != 0 : got_visit.late == 0);
   check(state_ok && same_slots == want_slots.size() && same_out == want_out.size(),
         std::string("hybrid separate whole-expert ") + type_name(dtype) + " R=" + std::to_string(R) +
-            (late ? " late" : " in time") + " count=" + std::to_string(got_visit.count) + " slots " +
-            std::to_string(same_slots) + "/" + std::to_string(want_slots.size()) + " out " +
+            (expected_late ? " late/refused" : " in time") + " count=" + std::to_string(got_visit.count) +
+            " slots " + std::to_string(same_slots) + "/" + std::to_string(want_slots.size()) + " out " +
             std::to_string(same_out) + "/" + std::to_string(want_out.size()));
 
   CK(cudaFreeHost(raw_box));
@@ -1351,7 +1414,7 @@ void hybrid_separate_whole_expert_case(int dtype, int R, bool late) {
 
 void hybrid_pool_mode_case() {
   volatile uint8_t shares[kHybridSlots]{};
-  HybridPool pool(2, cpu_gate_up_isa());
+  HybridPool pool(2, cold_fast_isa());
   // Initially mode 1 on both row classes, plain_arm false before tune.
   bool ok = !pool.down_mode(1) && !pool.down_mode(kHybridTakeWideRows) && !HybridPool::plain_arm(pool.revision(1));
   // tune() with per_token + spin_first sets plain_arm=true and whole_pair=false on both row classes.
@@ -1438,7 +1501,7 @@ void hybrid_mode_switch_case(int dtype, int R) {
   CK(cudaDeviceSynchronize());
   const auto want_out = fetch(want_out_d, size_t(R) * H);
 
-  HybridPool pool(4, cpu_gate_up_isa());
+  HybridPool pool(4, cold_fast_isa());
   constexpr size_t kPage = 4096;
   // Gate|up: every slot readable. Down: only slots [0..3] readable; [4..7] mimic hot granule-boundary slots.
   for (auto [base, bytes] : {std::pair{gate.payload, gate.payload_bytes},
@@ -1603,9 +1666,18 @@ void hybrid_mode_switch_case(int dtype, int R) {
     const auto got_out = fetch(got_out_d, size_t(R) * H);
     const auto got_visit = fetch(visit, 1)[0];
     const auto got_ids = fetch(ids_out, ids.size());
+    // The pool takes Q8_0/GGML-NVFP4 whole experts in whole blocks; other types stay on the GPU (refused): in time
+    // with the fast path means within tolerance (Gate 4), everywhere else the round's bits.
+    const bool takes = pool_takes_gate_up(dtype, K) && (!use_down || pool_takes_down(dtype, I));
+    const double bound = use_down ? 0.015 : hybrid_bound(K + I, true);
     size_t same = 0;
-    for (size_t i = 0; i < want_out.size(); ++i) same += std::memcmp(&want_out[i], &got_out[i], sizeof(float)) == 0;
-    all_ok &= got_visit.count > 0 && got_visit.late == 0 && same == want_out.size();
+    for (size_t i = 0; i < want_out.size(); ++i) {
+      const double x = got_out[i], y = want_out[i];
+      same += (takes && std::fabs(x - y) <= bound * (std::fabs(x) + std::fabs(y)) * 0.5 + (use_down ? 1e-3 : 1e-5)) ||
+              (!takes && x == y);
+    }
+    all_ok &= got_visit.count > 0 && (takes ? got_visit.late == 0 : got_visit.late != 0) &&
+              same == want_out.size();
     for (size_t p = 0; p < ids.size(); ++p) {
       if (ids[p] >= 4) {
         if (!use_down && got_ids[p] < 0) saw_boundary_in_m1 = true;
@@ -1969,10 +2041,11 @@ void test_hybrid_gate_up() {
               !hybrid_takes_any(none, 128) && hybrid_takes_any(half, 1),
           "hybrid_take: a measured table, and whether a round can hand over any");
   }
-  for (int dtype : {FLYX_DT_GGML_IQ1_S, FLYX_DT_GGML_IQ2_XXS, FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_IQ2_S,
-                    FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_Q8_0, FLYX_DT_NVFP4, FLYX_DT_GGML_NVFP4}) {
-    // K=256: 8 groups, 24 lanes idle; 2304: 72 groups (a last round of 8); 4352: 136 (two rounds and 8).  NVFP4's
-    // 16-value groups: 16, 144 (a last round of 16) and 272.
+  // The fast path takes Q8_0 and NVFP4 gate|up in whole blocks (K=256: 8 groups; 2304: 72 groups, a last round
+  // of 8; 4352: 136; NVFP4's 16-value groups: 16, 144 and 272). Other block types stay on the GPU (covered by the
+  // refusal tests in cold_dot_test and the refused modes below).
+  // All fast whole-expert gate|up q8 types over aligned blocks (K=256..4352).
+  for (int dtype : {FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_IQ3_XXS}) {
     hybrid_case(dtype, 256, 5, 1, true);
     hybrid_case(dtype, 512, 17, 2, false);
     hybrid_case(dtype, 2304, 35, 4, true);
@@ -2023,12 +2096,12 @@ void test_hybrid_gate_up() {
     HybridPool::fail_worker_for_test = 3;
     bool thrown = false;
     try {
-      HybridPool pool(8, cpu_gate_up_isa());
+      HybridPool pool(8, cold_fast_isa());
     } catch (const std::system_error&) {
       thrown = true;
     }
     HybridPool::fail_worker_for_test = -1;
-    HybridPool again(8, cpu_gate_up_isa());
+    HybridPool again(8, cold_fast_isa());
     check(thrown && again.threads() == 8, "a hybrid worker refused its thread: the pool throws, the process lives");
   }
   // 64 workers, more than the machine's CPUs, and 48 rounds of two mailboxes one after the other, so visits alternate

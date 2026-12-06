@@ -271,23 +271,19 @@ set_tests_properties(qwen4exp_cpu_ref PROPERTIES FIXTURES_REQUIRED qwen4exp_mode
 flyx_add_unit_test(cold_dot_test backends/cuda/cold_dot_test.cpp)
 target_sources(cold_dot_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_dot.cpp
                                      ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_q8.cpp
-                                     ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_gate_up.cpp
                                      ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_pool.cpp
+                                     ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_executor.cpp
                                      ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/hybrid_pool.cpp
                                      ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/expert_path.cpp
                                      ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/expert_profile.cpp)
 if(NOT MSVC)
   set_source_files_properties(${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_q8.cpp
-                              ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_gate_up.cpp
                               PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 endif()
 flyx_register_test(cold_expert_dot cold_dot_test)
-flyx_add_unit_test(cpu_gate_up_test backends/cuda/cpu_gate_up_test.cpp)
-target_sources(cpu_gate_up_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_gate_up.cpp)
-if(NOT MSVC)
-  target_compile_options(cpu_gate_up_test PRIVATE -ffp-contract=off)
-endif()
-flyx_register_test(cpu_gate_up_bits cpu_gate_up_test)
+# cpu_gate_up_test was removed with the GPU-bits reproduction kernels in Gate 4 (its still-valid
+# assertions - the subnormal q8 truncation regression and float64 accuracy checks - moved into
+# cold_dot_test).
 flyx_add_unit_test(cpu_budget_test core/resources/cpu_budget_test.cpp)
 flyx_register_test(cpu_budget cpu_budget_test)
 flyx_add_unit_test(prefill_resources_test backends/cuda/prefill_resources_test.cpp Threads::Threads)
@@ -934,8 +930,8 @@ if(TARGET flyx-cuda)
                  backends/cuda/op_test_dv.cu backends/cuda/op_test_vision.cu
                  backends/cuda/op_test_inkling2.cu backends/cuda/op_test_dspine.cu backends/cuda/op_test_separate.cu
                  backends/cuda/op_test_hybrid.cu backends/cuda/op_test_gpt_oss.cu
-                 ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_gate_up.cpp
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/hybrid_pool.cpp
+                 ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_executor.cpp
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_pool.cpp
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_driver.cpp
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_dot.cpp
@@ -944,9 +940,8 @@ if(TARGET flyx-cuda)
     # The MSVC INFINITY macro triggers nvcc's overflow warning at every use, as in flyx_cuda_kernels.
     target_compile_options(cuda_op_test PRIVATE --diag-suppress=221)
   else()
-    # As in backends/cuda: the CPU gate|up's and the CPU path's 8-bit dots' roundings as written.
-    set_source_files_properties(${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_gate_up.cpp
-                                ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_q8.cpp
+    # As in backends/cuda: the CPU path's 8-bit dots' roundings as written.
+    set_source_files_properties(${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_q8.cpp
                                 PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
   endif()
   target_link_libraries(cuda_op_test PRIVATE flyx_cuda_kernels)

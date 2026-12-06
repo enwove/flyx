@@ -3,6 +3,7 @@
 // relative-position-bias attention, sparse MoE) and DSpark drafter kernels against float64 refs.
 #include <cstdlib>
 #include <cstring>
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <tuple>
@@ -3704,9 +3705,10 @@ void test_inkling2_moe() {
                   kinds ? "ok" : "FAIL");
       if (!kinds) ++g_fail;
 
-      // The CPU path in the GPU's order (expert_cpu_order=gpu) on the same rows: its quantizer gives the staged rows,
-      // its dots over the file's blocks (the planes repacked as GGUF NVFP4) times the gains the raw gate|up and each
-      // pair's down rows, and with moe_situ=exact its activation the fused kernel's and situ_rows', all bit for bit.
+      // The CPU path's fast dots (Gate 4) on the same rows: its quantizer gives the staged rows; its dots over
+      // the planes times the gains approximate the raw gate|up and each pair's down rows within accumulation-order
+      // tolerance (not bits); with moe_situ=exact its activation is still the fused kernel's and situ_rows' bit for
+      // bit.
       {
         KernelOptions exact_opts = q8_opts;
         exact_opts.moe_situ = kSituExact;
@@ -3733,7 +3735,16 @@ void test_inkling2_moe() {
         };
         const auto [gu_file, gu_rs] = file_rows(w_gu, 2 * I, H);
         const auto [dn_file, dn_rs] = file_rows(nvfp4_down, H, I);
-        const size_t gu_row = size_t(H / 64) * 36, dn_row = size_t(I / 64) * 36, M = size_t(R) * top_k;
+        (void)gu_file;
+        (void)dn_file;
+        const size_t M = size_t(R) * top_k;
+        // The mapped planes on the host, as the pool's workers read them (split codes, then scales).
+        std::vector<uint8_t> gu_q(size_t(E) * 2 * I * (H / 2)), gu_s(size_t(E) * 2 * I * (H / 16));
+        std::vector<uint8_t> dn_q(size_t(E) * H * (I / 2)), dn_s(size_t(E) * H * (I / 16));
+        CK(cudaMemcpy(gu_q.data(), w_gu.q, gu_q.size(), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(gu_s.data(), w_gu.s, gu_s.size(), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(dn_q.data(), nvfp4_down.q, dn_q.size(), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(dn_s.data(), nvfp4_down.s, dn_s.size(), cudaMemcpyDeviceToHost));
         // The quantizer: the GPU's staged rows of x.
         moe_stage_q8(d_x, H, H, R, msc, false, 0);
         CK(cudaDeviceSynchronize());
@@ -3766,33 +3777,42 @@ void test_inkling2_moe() {
         bool same_gu = true, same_act = true, same_dn = true;
         std::vector<float> lo(I), hi(I), a_cpu(I);
         std::vector<ColdQ8> aq(I / 32);
+        const double u = std::ldexp(1., -24);
+        const double gu_bound = H * u / (1 - H * u), dn_bound = I * u / (1 - I * u);
         for (size_t p = 0; p < M; ++p) {
           const int e = eidx[p], r = int(p / top_k);
           for (int n = 0; n < 2 * I; ++n) {
-            const float dot = gu_rs[size_t(e)] *
-                              cold_gpu_q8_dot_scalar(FLYX_DT_GGML_NVFP4,
-                                                     gu_file.data() + (size_t(e) * 2 * I + n) * gu_row,
-                                                     xq.data() + size_t(r) * (H / 32), H);
-            same_gu = same_gu && float(g_raw[p * 2 * I + n]) == dot;
-            (n < I ? lo[n] : hi[n - I]) = dot;
+            // Fast integer split-plane dot over the expert's split planes (codes, then scales) for output column n.
+            const uint8_t* codes = gu_q.data() + (size_t(e) * 2 * I + n) * (H / 2);
+            const uint8_t* sc = gu_s.data() + (size_t(e) * 2 * I + n) * (H / 16);
+            const float fast =
+                gu_rs[size_t(e)] * cold_split_q8_dot(FLYX_DT_GGML_NVFP4, codes, sc, xq.data() + size_t(r) * (H / 32), H);
+            const float g = float(g_raw[p * 2 * I + n]);
+            same_gu = same_gu && std::fabs(double(fast) - g) <= gu_bound * (std::fabs(fast) + std::fabs(g)) * 0.5 + 1e-5;
+          }
+          for (int i = 0; i < I; ++i) {
+            lo[size_t(i)] = float(g_raw[p * 2 * I + i]);
+            hi[size_t(i)] = float(g_raw[p * 2 * I + I + i]);
           }
           cold_situ_exact(lo.data(), hi.data(), I, beta, lb, a_cpu.data());
           for (int i = 0; i < I; ++i) same_act = same_act && float(g_act[p * I + i]) == a_cpu[i];
           // The down GEMM reads the GPU's activation staged in 8 bits, as the CPU path stages its own.
           std::vector<float> a_gpu(g_act.begin() + ptrdiff_t(p * I), g_act.begin() + ptrdiff_t((p + 1) * I));
           prepare_cold_q8(a_gpu.data(), aq.data(), I);
-          for (int c = 0; c < H; ++c)
-            same_dn = same_dn && pair_rows[p * H + c] ==
-                                     dn_rs[size_t(e)] * cold_gpu_q8_dot_scalar(FLYX_DT_GGML_NVFP4,
-                                                                               dn_file.data() + (size_t(e) * H + c) * dn_row,
-                                                                               aq.data(), I);
+          for (int c = 0; c < H; ++c) {
+            const uint8_t* codes = dn_q.data() + (size_t(e) * H + c) * (I / 2);
+            const uint8_t* sc = dn_s.data() + (size_t(e) * H + c) * (I / 16);
+            const float fast = dn_rs[size_t(e)] * cold_split_q8_dot(FLYX_DT_GGML_NVFP4, codes, sc, aq.data(), I);
+            const float g = pair_rows[p * H + c];
+            same_dn = same_dn && std::fabs(double(fast) - g) <= dn_bound * (std::fabs(fast) + std::fabs(g)) * 0.5 + 1e-5;
+          }
         }
         expect_bits("nvfp4 q8 rounds, exact SiTU: fused == situ_rows", g_act, g_act_u);
-        std::printf("  %-4s nvfp4 q8 rounds: the CPU path's GPU order gives the raw gate|up bit for bit\n",
+        std::printf("  %-4s nvfp4 q8 rounds: the CPU path's fast dots approximate the raw gate|up (tolerance)\n",
                     same_gu ? "ok" : "FAIL");
         std::printf("  %-4s nvfp4 q8 rounds: the CPU path's exact SiTU gives the kernel's activation bit for bit\n",
                     same_act ? "ok" : "FAIL");
-        std::printf("  %-4s nvfp4 q8 rounds: the CPU path's GPU order gives each pair's down rows bit for bit\n",
+        std::printf("  %-4s nvfp4 q8 rounds: the CPU path's fast dots approximate each pair's down rows (tolerance)\n",
                     same_dn ? "ok" : "FAIL");
         g_fail += !same_gu + !same_act + !same_dn;
         for (void* q : {(void*)raw, (void*)act, (void*)act_u, (void*)y}) cudaFree(q);
