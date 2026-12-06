@@ -69,8 +69,12 @@ extern "C" {
  *         NULL = backend does not report pinned room, unknown).
  * ABI 90: optional flyx_backend_api::layer_ready (per-layer residency/staging readiness on an open model:
  *         1 = target layer `layer` is resident or staged and ready to execute, 0 = out of range or not ready,
- *         < 0 = unknown/error; NULL = backend does not report per-layer readiness, unknown). */
-#define FLYX_BACKEND_ABI_VERSION 90u
+ *         < 0 = unknown/error; NULL = backend does not report per-layer readiness, unknown).
+ * ABI 91: optional flyx_backend_api::opened_placement (authoritative post-open placement observation on an open
+ *         model: actual device-resident target layers, actual device-resident routed experts per layer, actual
+ *         prefill pass order, actual cold-expert path, actual device weight bytes, and a backend-owned monotonic
+ *         placement epoch > 0; returns 0 on success, non-zero on error/unknown; NULL = unknown). */
+#define FLYX_BACKEND_ABI_VERSION 91u
 #define FLYX_BACKEND_ABI_VERSION_MIN 88u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
@@ -1415,6 +1419,27 @@ typedef struct {
   int32_t max_snap_lag;
 } flyx_seq_limits;
 
+/* ABI 91: authoritative post-open placement observed from an open model handle (opened_placement). */
+typedef enum {
+  FLYX_OBSERVED_ORDER_PASS_BY_PASS = 0,
+  FLYX_OBSERVED_ORDER_LAYER_BY_LAYER = 1
+} flyx_observed_prefill_order;
+
+typedef enum {
+  FLYX_OBSERVED_COLD_GPU_READS_RAM = 0,
+  FLYX_OBSERVED_COLD_GPU_AND_CPU = 1,
+  FLYX_OBSERVED_COLD_CPU = 2
+} flyx_observed_cold_path;
+
+typedef struct {
+  int32_t gpu_layers;            /* actual target layers resident on device (0 for host-only / all-offloaded) */
+  int32_t gpu_experts_per_layer; /* actual routed experts per layer resident on device (0 for dense / all-cold) */
+  int32_t prefill_order;         /* flyx_observed_prefill_order */
+  int32_t cold_path;             /* flyx_observed_cold_path */
+  uint64_t device_weight_bytes;  /* actual model weight bytes resident on device (matches memory().weights) */
+  uint64_t placement_epoch;      /* backend-owned monotonic placement epoch (> 0 on valid open) */
+} flyx_opened_placement;
+
 /* Device memory as the backend sees it (0 = unknown, e.g. a CPU backend). */
 typedef struct {
   uint64_t weights;     /* taken by the model (weights, norms, tables) */
@@ -1908,11 +1933,17 @@ typedef struct flyx_backend_api {
    * is out of range, not resident, or not staged; returns < 0 when unknown or on error.  NULL = backend does not
    * report per-layer readiness (unknown). */
   int (*layer_ready)(flyx_bmodel* m, int32_t layer);
+  /* ABI 91: optional.  Authoritative post-open placement observation on an open model (flyx_opened_placement):
+   * actual device-resident target layers, actual device-resident routed experts per layer, actual prefill pass
+   * order, actual cold-expert path, actual device weight bytes, and backend-owned placement epoch (> 0).
+   * Returns 0 with *out filled on success; non-zero when unknown or on error.  NULL = backend does not report
+   * observed placement (unknown). */
+  int (*opened_placement)(flyx_bmodel* m, flyx_opened_placement* out);
 } flyx_backend_api;
 
-/* ABI compatibility: ABI 88 and ABI 89 backends keep working cleanly via size-checked optional hooks.
+/* ABI compatibility: ABI 88, 89, and 90 backends keep working cleanly via size-checked optional hooks.
  * An ABI 88 table ends at warm_prefill_rows; an ABI 89 table ends at free_pinned_ram_bytes;
- * an ABI 90 table ends at layer_ready. */
+ * an ABI 90 table ends at layer_ready; an ABI 91 table ends at opened_placement. */
 static inline int flyx_backend_abi_compatible(const flyx_backend_api* api) {
   if (!api) return 0;
   if (api->abi_version == FLYX_BACKEND_ABI_VERSION_MIN) {
@@ -1922,6 +1953,10 @@ static inline int flyx_backend_abi_compatible(const flyx_backend_api* api) {
   if (api->abi_version == 89u) {
     return api->struct_size >=
            (uint32_t)(offsetof(flyx_backend_api, free_pinned_ram_bytes) + sizeof(api->free_pinned_ram_bytes));
+  }
+  if (api->abi_version == 90u) {
+    return api->struct_size >=
+           (uint32_t)(offsetof(flyx_backend_api, layer_ready) + sizeof(api->layer_ready));
   }
   if (api->abi_version == FLYX_BACKEND_ABI_VERSION) {
     return api->struct_size >= (uint32_t)sizeof(flyx_backend_api);
@@ -1946,6 +1981,15 @@ static inline int flyx_backend_has_layer_ready(const flyx_backend_api* api) {
   if (api->struct_size < (uint32_t)(offsetof(flyx_backend_api, layer_ready) + sizeof(api->layer_ready)))
     return 0;
   return api->layer_ready != 0;
+}
+/* True only where the ABI 91 post-open placement observation hook is present and non-NULL. */
+static inline int flyx_backend_has_opened_placement(const flyx_backend_api* api) {
+  if (!api) return 0;
+  if (api->abi_version < 91u) return 0;
+  if (api->struct_size <
+      (uint32_t)(offsetof(flyx_backend_api, opened_placement) + sizeof(api->opened_placement)))
+    return 0;
+  return api->opened_placement != 0;
 }
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);

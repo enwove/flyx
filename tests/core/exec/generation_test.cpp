@@ -1958,6 +1958,26 @@ int shadow_hook_memory(flyx_bmodel*, flyx_memory_info* out) {
   return 0;
 }
 
+int shadow_hook_device_stats(flyx_device_stats* out) {
+  *out = flyx_device_stats{};
+  out->mem_total = 32ULL << 30;
+  out->mem_used = 16ULL << 30;
+  return 0;
+}
+
+int shadow_hook_opened_placement(flyx_bmodel* m, flyx_opened_placement* out) {
+  static uint64_t s_epoch = 0;
+  (void)m;
+  *out = flyx_opened_placement{};
+  out->gpu_layers = 1;
+  out->gpu_experts_per_layer = 0;
+  out->prefill_order = FLYX_OBSERVED_ORDER_PASS_BY_PASS;
+  out->cold_path = FLYX_OBSERVED_COLD_GPU_READS_RAM;
+  out->device_weight_bytes = 1ULL << 30;
+  out->placement_epoch = ++s_epoch;
+  return 0;
+}
+
 int shadow_hook_plan_facts(flyx_bmodel*, flyx_plan_facts* out) {
   *out = flyx_plan_facts{};
   out->choice = 1;
@@ -2204,7 +2224,9 @@ void test_shadow_pass_capture_end_to_end(const char* /*model*/, const flyx_backe
   auto delegated = *cpu;
   delegated.name = "test_gpu";
   delegated.probe = shadow_hook_probe;
+  delegated.device_stats = shadow_hook_device_stats;
   delegated.memory = shadow_hook_memory;
+  delegated.opened_placement = shadow_hook_opened_placement;
   delegated.plan_facts = shadow_hook_plan_facts;
   delegated.estimate_load = shadow_hook_estimate_load;
   delegated.host_pinned = shadow_hook_host_pinned;
@@ -2328,7 +2350,9 @@ void test_shadow_advance_no_wait_pending_passes(const char* /*model*/, const fly
   auto delegated = *cpu;
   delegated.name = "test_gpu";
   delegated.probe = shadow_hook_probe;
+  delegated.device_stats = shadow_hook_device_stats;
   delegated.memory = shadow_hook_memory;
+  delegated.opened_placement = shadow_hook_opened_placement;
   delegated.plan_facts = shadow_hook_plan_facts;
   delegated.estimate_load = shadow_hook_estimate_load;
   delegated.host_pinned = shadow_hook_host_pinned;

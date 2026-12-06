@@ -278,7 +278,7 @@ uint64_t sat_add_u64_local(uint64_t a, uint64_t b) {
 
 bool ordered_device_peak_fits(const MemoryNeeded::CandidateQuote& q,
                               const MemoryNeeded::CandidateQuote::MemoryToReserve& need,
-                              uint64_t vram_free, uint64_t fence, bool is_settle,
+                              std::optional<uint64_t> vram_free, uint64_t fence, bool is_settle,
                               bool include_fence, std::string* refuse_reason) {
   auto refuse = [&](const std::string& msg) {
     if (refuse_reason) *refuse_reason = msg;
@@ -287,14 +287,27 @@ bool ordered_device_peak_fits(const MemoryNeeded::CandidateQuote& q,
   if (q.pre_open) {
     if (is_settle) return refuse("pre-open reservation cannot call settle_return");
     const uint64_t total = include_fence ? sat_add_u64_local(need.device_admission, fence) : need.device_admission;
-    if (total > vram_free) {
+    if (!vram_free.has_value()) {
+      if (include_fence || need.device_total > 0 || q.pre_open) {
+        return refuse(include_fence ? "unknown_room: live device headroom unknown for pre-open admission"
+                                    : "unknown_room: live VRAM unknown for cold open admission, nothing moved");
+      }
+      return true;
+    }
+    if (total > *vram_free) {
       return refuse(include_fence ? "pre-open device headroom short: admission plus return exceeds backend"
                                   : "insufficient live VRAM: stored admission exceeds live free_vram, nothing moved");
     }
     return true;
   }
   if (!include_fence && !q.prior_candidate_id.has_value()) {
-    if (need.device_admission > vram_free) {
+    if (!vram_free.has_value()) {
+      if (need.device_total > 0 || q.pre_open) {
+        return refuse("unknown_room: live VRAM unknown for cold open admission, nothing moved");
+      }
+      return true;
+    }
+    if (need.device_admission > *vram_free) {
       return refuse("insufficient live VRAM: stored admission exceeds live free_vram, nothing moved");
     }
     return true;
@@ -305,7 +318,13 @@ bool ordered_device_peak_fits(const MemoryNeeded::CandidateQuote& q,
     }
     const uint64_t settle_peak =
         sat_add_u64_local(sat_add_u64_local(*q.upload_bytes, need.new_workspace_bytes), need.session_growth_bytes);
-    if (settle_peak > vram_free) {
+    if (!vram_free.has_value()) {
+      if (settle_peak > 0) {
+        return refuse("unknown_room: live device headroom unknown for settle");
+      }
+      return true;
+    }
+    if (settle_peak > *vram_free) {
       return refuse("settle device headroom short: upload, workspace, and session growth exceed backend");
     }
     return true;
@@ -315,10 +334,18 @@ bool ordered_device_peak_fits(const MemoryNeeded::CandidateQuote& q,
   }
   const uint64_t upload = q.upload_bytes.value_or(0);
   const uint64_t pre_shrink_peak = sat_add_u64_local(upload, need.session_growth_bytes);
-  const uint64_t post_shrink_avail =
-      q.borrow_target.has_value() ? sat_add_u64_local(vram_free, q.download_bytes.value_or(0)) : vram_free;
   const uint64_t no_fence_peak = sat_add_u64_local(pre_shrink_peak, need.new_workspace_bytes);
-  if (pre_shrink_peak > vram_free || no_fence_peak > post_shrink_avail) {
+  if (!vram_free.has_value()) {
+    const uint64_t req = include_fence ? sat_add_u64_local(no_fence_peak, fence) : no_fence_peak;
+    if (req > 0) {
+      return refuse(include_fence ? "unknown_room: live device headroom unknown for move"
+                                  : "unknown_room: live VRAM unknown for incremental move, nothing moved");
+    }
+    return true;
+  }
+  const uint64_t post_shrink_avail =
+      q.borrow_target.has_value() ? sat_add_u64_local(*vram_free, q.download_bytes.value_or(0)) : *vram_free;
+  if (pre_shrink_peak > *vram_free || no_fence_peak > post_shrink_avail) {
     return refuse(include_fence ? "device headroom short: upload, workspace, session growth, and return exceed backend"
                                 : "insufficient live VRAM: incremental peak exceeds live free_vram, nothing moved");
   }
@@ -873,8 +900,10 @@ std::optional<MemoryNeeded::CandidateQuote> MemoryTable::read_issued_quote_check
     std::string adm_reason;
     const auto need = stored.memory_to_reserve(&adm_reason);
     if (!need) return refuse(adm_reason);
+    const std::optional<uint64_t> snap_vram =
+        snap_after->free_vram_known ? std::optional<uint64_t>(snap_after->free_vram) : std::nullopt;
     std::string peak_err;
-    if (!ordered_device_peak_fits(stored, *need, snap_after->free_vram, 0, /*is_settle=*/false,
+    if (!ordered_device_peak_fits(stored, *need, snap_vram, 0, /*is_settle=*/false,
                                   /*include_fence=*/false, &peak_err)) {
       return refuse(peak_err);
     }
@@ -964,8 +993,12 @@ std::optional<MemoryNeeded::CandidateQuote> MemoryTable::validated_plan_for_appl
     return refuse_quote("insufficient return reservation: below quote return_bytes");
   }
 
-  const uint64_t vram_free = live_device_free.has_value() ? std::min(*live_device_free, snap_after.free_vram)
-                                                           : snap_after.free_vram;
+  const std::optional<uint64_t> vram_free =
+      !snap_after.free_vram_known
+          ? std::nullopt
+          : (live_device_free.has_value()
+                 ? std::optional<uint64_t>(std::min(*live_device_free, snap_after.free_vram))
+                 : std::optional<uint64_t>(snap_after.free_vram));
   const uint64_t fence = return_fence_override.has_value() ? std::max(*return_fence_override, need->return_fence)
                                                             : need->return_fence;
   auto min_host_room = [](std::optional<uint64_t> snap_room, std::optional<uint64_t> caller_room)
@@ -1014,6 +1047,7 @@ bool MemoryTable::is_current(const MemoryNeeded& quote) const {
   if (quote.candidates.empty()) return false;
   if (!last_active_drafters_ || quote.active_drafters != *last_active_drafters_) return false;
   if (!last_snapshot_ || quote.free_vram != last_snapshot_->free_vram ||
+      quote.free_vram_known != last_snapshot_->free_vram_known ||
       quote.pinned_host_budget != last_snapshot_->pinned_host_budget ||
       quote.pageable_host_budget != last_snapshot_->pageable_host_budget ||
       quote.total_host_budget != last_snapshot_->total_host_budget)
@@ -1420,6 +1454,7 @@ std::optional<MemoryNeeded> MemoryTable::quote_one(const QuoteRequest& req,
   out.quote_version = epoch_;
   out.active_drafters = active_drafters;
   out.free_vram = snapshot.free_vram;
+  out.free_vram_known = snapshot.free_vram_known;
   out.pinned_host_budget = snapshot.pinned_host_budget;
   out.pageable_host_budget = snapshot.pageable_host_budget;
   out.total_host_budget = snapshot.total_host_budget;
@@ -1742,6 +1777,7 @@ std::optional<MemoryNeeded> MemoryTable::quote_batch(const std::vector<QuoteRequ
   merged.active_drafters = active_drafters;
   merged.shape = shape_;
   merged.free_vram = snapshot_before->free_vram;
+  merged.free_vram_known = snapshot_before->free_vram_known;
   merged.pinned_host_budget = snapshot_before->pinned_host_budget;
   merged.pageable_host_budget = snapshot_before->pageable_host_budget;
   merged.total_host_budget = snapshot_before->total_host_budget;
@@ -2167,13 +2203,15 @@ std::optional<CandidateQuote> MemoryTable::issue_rank_quote(
   placement.hosted_copies = bills.hosted_copies;
   placement.kv_full_precision_rows = bills.kv_full_precision_rows;
 
-  const bool capacity_known = last_snapshot_.has_value();
+  const bool needs_device_vram =
+      bills.pre_open || bills.device_bytes > 0 || bills.session.device_bytes > 0 || bills.workspace_bytes > 0;
+  const bool capacity_known = last_snapshot_.has_value() && (last_snapshot_->free_vram_known || !needs_device_vram);
   bool fits = false;
   if (capacity_known) {
     const AvailableMemory& snap = *last_snapshot_;
     uint64_t admission = 0;
     if (checked_add3_u64(bills.device_bytes, bills.session.device_bytes, bills.workspace_bytes, &admission) &&
-        admission <= snap.free_vram) {
+        (admission == 0 || (snap.free_vram_known && admission <= snap.free_vram))) {
       fits = true;
       const auto rank_need = bills.memory_to_reserve(nullptr);
       const uint64_t pinned_need =

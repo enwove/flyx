@@ -1108,7 +1108,8 @@ std::string build_tiny_llama_flyx(int n_layers = 1) {
 
 plan::SpeedTable build_real_model_speed_table(const std::string& model_path, int n_layers, int rows_per_pass,
                                               int max_ctx,
-                                              const std::vector<std::pair<std::string, std::string>>& stage_kernels) {
+                                              const std::vector<std::pair<std::string, std::string>>& stage_kernels,
+                                              int gpu_layers = 0) {
   plan::SpeedTable speed = flyx::test::l3_speed_with_rates(1);
   ModelFile mf;
   std::string merr;
@@ -1120,7 +1121,7 @@ plan::SpeedTable build_real_model_speed_table(const std::string& model_path, int
   check(m != nullptr, "helper: open Model (" + merr + ")");
   if (!m) return speed;
   plan::Placement p;
-  p.gpu_layers = n_layers;
+  p.gpu_layers = gpu_layers;
   p.gpu_experts_per_layer = 0;
   p.rows_per_pass = rows_per_pass;
   p.order = interfaces::PrefillOrder::pass_by_pass;
@@ -1260,7 +1261,7 @@ void real_engine_load_cpu_ref_end_to_end() {
     check(m != nullptr, "E2E: open Model for stage measurement (" + merr + ")");
     if (m) {
       plan::Placement p;
-      p.gpu_layers = 1;
+      p.gpu_layers = 0;
       p.gpu_experts_per_layer = 0;
       p.rows_per_pass = 64;
       p.order = interfaces::PrefillOrder::pass_by_pass;
@@ -1376,12 +1377,23 @@ struct DelegatedBackendState {
   int device_stats_calls = 0;
   int drop_vram_after_calls = 0;  // if > 0, external VRAM jumps once device_stats_calls > this
   uint64_t dropped_mem_used = 0;
+  int fail_device_stats_after_calls = 0;  // if > 0, device_stats fails once device_stats_calls > this
   uint64_t est_weights = 0;
+  uint64_t est_offload_pageable = 0;
   uint64_t est_session = 0;
   uint64_t est_ws_fixed = 0;
   uint64_t post_open_weights = 0;
   uint64_t post_open_workspace = 0;
   uint64_t post_open_seq_device = 0;
+  uint64_t post_open_seq_host = 0;
+  bool override_cpu_weights = false;  // if true in CPU mode, report post_open_weights in memory() & opened_placement()
+  int force_open_gpu_layers = -1;     // if >= 0, open() clamps/overrides gpu_layers to this cap
+  int32_t observed_gpu_layers = 0;
+  int32_t observed_gpu_experts = 0;
+  int32_t observed_order = FLYX_OBSERVED_ORDER_PASS_BY_PASS;
+  int32_t observed_cold_path = FLYX_OBSERVED_COLD_GPU_READS_RAM;
+  uint64_t observed_epoch = 0;
+  bool expose_opened_placement = true;
   int32_t align = 1;
   int unready_layer = -1;
   bool expose_layer_ready = true;
@@ -1409,7 +1421,24 @@ void reset_delegated(const flyx_backend_api* base) {
   };
   g_del.api.open = [](const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out) -> int {
     ++g_del.open_calls;
-    return g_del.base->open(desc, opts, out);
+    flyx_open_options effective = opts ? *opts : flyx_open_options{};
+    if (g_del.force_open_gpu_layers >= 0) {
+      effective.gpu_layers_plus_one = flyx_encode_cap(g_del.force_open_gpu_layers);
+    }
+    const int rc = g_del.base->open(desc, &effective, out);
+    if (rc == 0) {
+      if (g_del.gpu_mode) {
+        const int cap_l = flyx_decode_cap(effective.gpu_layers_plus_one);
+        const int cap_e = flyx_decode_cap(effective.gpu_experts_plus_one);
+        g_del.observed_gpu_layers = cap_l >= 0 ? cap_l : 0;
+        g_del.observed_gpu_experts = cap_e >= 0 ? cap_e : 0;
+      } else {
+        g_del.observed_gpu_layers = 0;
+        g_del.observed_gpu_experts = 0;
+      }
+      ++g_del.observed_epoch;
+    }
+    return rc;
   };
   g_del.api.close = [](flyx_bmodel* m) {
     ++g_del.close_calls;
@@ -1419,6 +1448,10 @@ void reset_delegated(const flyx_backend_api* base) {
   g_del.api.device_stats = [](flyx_device_stats* out) -> int {
     if (!g_del.gpu_mode) return -1;
     ++g_del.device_stats_calls;
+    if (g_del.fail_device_stats_after_calls > 0 &&
+        g_del.device_stats_calls > g_del.fail_device_stats_after_calls) {
+      return -1;
+    }
     if (g_del.drop_vram_after_calls > 0 && g_del.device_stats_calls > g_del.drop_vram_after_calls) {
       g_del.mem_used = g_del.dropped_mem_used;
     }
@@ -1432,13 +1465,18 @@ void reset_delegated(const flyx_backend_api* base) {
     if (!g_del.gpu_mode) return -1;
     *out = {};
     out->weights_bytes = g_del.est_weights;
+    out->offload_pageable_bytes = g_del.est_offload_pageable;
     out->session_bytes = g_del.est_session;
     out->prefill_fixed_bytes = g_del.est_ws_fixed;
     out->prefill_row_bytes = 0;
     return 0;
   };
   g_del.api.memory = [](flyx_bmodel* m, flyx_memory_info* out) -> int {
-    if (!g_del.gpu_mode) return g_del.base->memory(m, out);
+    if (!g_del.gpu_mode) {
+      const int rc = g_del.base->memory(m, out);
+      if (rc == 0 && g_del.override_cpu_weights) out->weights = g_del.post_open_weights;
+      return rc;
+    }
     *out = {};
     out->total = g_del.mem_total;
     out->weights = g_del.post_open_weights;
@@ -1450,6 +1488,10 @@ void reset_delegated(const flyx_backend_api* base) {
   g_del.api.seq_size = [](flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out) -> int {
     const int rc = g_del.base->seq_size(m, layout, out);
     if (rc != 0) return rc;
+    if (g_del.post_open_seq_host > 0) {
+      out->host = g_del.post_open_seq_host;
+      out->pinned = 0;
+    }
     if (g_del.gpu_mode && m != nullptr) {
       out->device = g_del.post_open_seq_device;
     }
@@ -1459,6 +1501,21 @@ void reset_delegated(const flyx_backend_api* base) {
     g_del.ready_layers_queried.push_back(layer);
     if (g_del.unready_layer >= 0 && layer == g_del.unready_layer) return 0;
     return g_del.base->layer_ready ? g_del.base->layer_ready(m, layer) : 1;
+  };
+  g_del.api.opened_placement = [](flyx_bmodel* m, flyx_opened_placement* out) -> int {
+    if (!g_del.gpu_mode) {
+      const int rc = g_del.base->opened_placement ? g_del.base->opened_placement(m, out) : -1;
+      if (rc == 0 && g_del.override_cpu_weights) out->device_weight_bytes = g_del.post_open_weights;
+      return rc;
+    }
+    *out = {};
+    out->gpu_layers = g_del.observed_gpu_layers;
+    out->gpu_experts_per_layer = g_del.observed_gpu_experts;
+    out->prefill_order = g_del.observed_order;
+    out->cold_path = g_del.observed_cold_path;
+    out->device_weight_bytes = g_del.post_open_weights;
+    out->placement_epoch = g_del.observed_epoch;
+    return 0;
   };
   g_del.api.free_pinned_ram_bytes = [](uint64_t* out_room) -> int {
     if (!g_del.gpu_mode) return -1;
@@ -1470,6 +1527,7 @@ void reset_delegated(const flyx_backend_api* base) {
 const flyx_backend_api* delegated_entry() {
   if (!g_del.gpu_mode) g_del.api.estimate_load = nullptr;
   if (!g_del.expose_layer_ready) g_del.api.layer_ready = nullptr;
+  if (!g_del.expose_opened_placement) g_del.api.opened_placement = nullptr;
   return &g_del.api;
 }
 
@@ -1674,7 +1732,7 @@ void blocking1_round2_live_headroom_and_opened_bill() {
       {"attn_qkv", "cpu_ref"}, {"attn_gpu", "cpu_ref"}, {"attn_o", "cpu_ref"},
       {"kv_writeback", "cpu_ref"}, {"ffn", "cpu_ref"},
   };
-  const plan::SpeedTable speed = build_real_model_speed_table(model_path, 1, 64, 128, stage_kernels);
+  const plan::SpeedTable speed = build_real_model_speed_table(model_path, 1, 64, 128, stage_kernels, /*gpu_layers=*/1);
 
   // Production E2E probe 1: external VRAM drop between quote and L4 admission -> 0 opens!
   {
@@ -2284,6 +2342,431 @@ void blocking4_round2_alignment_mismatch_and_legal_width_e2e() {
   }
 }
 
+void round3_blocking1_observed_placement_verification() {
+  // Exact reviewer probe (Blocking 1):
+  // Delegated backend wrapping cpu_ref is quoted for gpu_layers = 1 (nonzero
+  // GPU weights), opens at cap 0, and reports 0 GPU weight bytes -> Engine::load
+  // MUST refuse and tear down (close_calls == 1), never publish!
+  const std::filesystem::path tmp_dir =
+      std::filesystem::temp_directory_path() / "flyx-new-planner-r3-b1";
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+  std::filesystem::create_directories(tmp_dir, ec);
+  struct Cleanup {
+    std::filesystem::path dir;
+    ~Cleanup() {
+      std::error_code e;
+      std::filesystem::remove_all(dir, e);
+    }
+  } cleanup{tmp_dir};
+
+  const std::string model_path = (tmp_dir / "tiny_r3_b1.flyx").string();
+  check(flyx::testing::write_file(model_path, build_tiny_llama_flyx(1)), "R3 B1: write tiny .flyx");
+
+  EngineOptions probe_eo;
+  probe_eo.backend = "cpu_ref";
+  std::unique_ptr<os::DynLib> lib;
+  const flyx_backend_api* cpu_api = nullptr;
+  flyx_device_info dinfo{};
+  std::string perr;
+  check(open_backend(probe_eo, &lib, &cpu_api, &dinfo, &perr) && cpu_api != nullptr,
+        "R3 B1: open cpu_ref delegate (" + perr + ")");
+  if (!cpu_api) return;
+  register_builtin_backend("test-pr4-delegate", delegated_entry);
+
+  const std::vector<std::pair<std::string, std::string>> stage_kernels = {
+      {"attn_qkv", "cpu_ref"}, {"attn_gpu", "cpu_ref"}, {"attn_o", "cpu_ref"},
+      {"kv_writeback", "cpu_ref"}, {"ffn", "cpu_ref"},
+  };
+  const plan::SpeedTable speed_gpu1 =
+      build_real_model_speed_table(model_path, 1, 64, 128, stage_kernels, /*gpu_layers=*/1);
+  const plan::SpeedTable speed_cpu0 =
+      build_real_model_speed_table(model_path, 1, 64, 128, stage_kernels, /*gpu_layers=*/0);
+
+  os::HostMemory fixed_hm{};
+  fixed_hm.total = fixed_hm.host_total = 32ull << 30;
+  fixed_hm.available = fixed_hm.host_available = 16ull << 30;
+
+  // Probe 1a (exact reviewer probe): asked for gpu_layers=1 (512 MiB weights),
+  // opens at cap 0, reports 0 GPU weight bytes -> MUST refuse and tear down!
+  {
+    ScopedEnv on_guard(env::kUseNewPlanner, "1");
+    os::ScopedHostMemoryForTest hm_guard([fixed_hm]() { return fixed_hm; });
+    reset_delegated(cpu_api);
+    g_del.gpu_mode = true;
+    g_del.mem_total = 4ull << 30;
+    g_del.mem_used = 0;
+    g_del.est_weights = 512ull << 20;
+    g_del.est_session = 64ull << 20;
+    g_del.est_ws_fixed = 16ull << 20;
+    g_del.force_open_gpu_layers = 0;  // opened at cap 0!
+    g_del.post_open_weights = 0;      // reported 0 GPU weight bytes!
+    g_del.post_open_workspace = 16ull << 20;
+    g_del.post_open_seq_device = 64ull << 20;
+
+    EngineOptions eo;
+    eo.backend = "test-pr4-delegate";
+    eo.max_ctx = 128;
+    eo.ctx_given = true;
+    eo.prefill_chunk = 64;
+    eo.speculative = false;
+    eo.vram_reserve = 0;
+
+    Engine e;
+    e.set_speed_table_for_test(speed_gpu1, stage_kernels);
+    std::string err;
+    const bool ok = e.load(model_path, eo, &err);
+    check(!ok, "R3 B1a (exact reviewer probe): cap-0 open with 0 GPU weights refuses");
+    check(g_del.open_calls == 1 && g_del.close_calls == 1,
+          "R3 B1a: opened once and closed on teardown (opens=" + std::to_string(g_del.open_calls) +
+              ", closes=" + std::to_string(g_del.close_calls) + ", err=" + err + ")");
+  }
+
+  // Probe 1b: asked for gpu_layers=1, opens at cap 0 even with nonzero weights ->
+  // observed gpu_layers=0 != quoted gpu_layers=1 -> MUST refuse and tear down!
+  {
+    ScopedEnv on_guard(env::kUseNewPlanner, "1");
+    os::ScopedHostMemoryForTest hm_guard([fixed_hm]() { return fixed_hm; });
+    reset_delegated(cpu_api);
+    g_del.gpu_mode = true;
+    g_del.mem_total = 4ull << 30;
+    g_del.mem_used = 0;
+    g_del.est_weights = 512ull << 20;
+    g_del.est_session = 64ull << 20;
+    g_del.est_ws_fixed = 16ull << 20;
+    g_del.force_open_gpu_layers = 0;
+    g_del.post_open_weights = 512ull << 20;
+    g_del.post_open_workspace = 16ull << 20;
+    g_del.post_open_seq_device = 64ull << 20;
+
+    EngineOptions eo;
+    eo.backend = "test-pr4-delegate";
+    eo.max_ctx = 128;
+    eo.ctx_given = true;
+    eo.prefill_chunk = 64;
+    eo.speculative = false;
+    eo.vram_reserve = 0;
+
+    Engine e;
+    e.set_speed_table_for_test(speed_gpu1, stage_kernels);
+    std::string err;
+    const bool ok = e.load(model_path, eo, &err);
+    check(!ok && g_del.open_calls == 1 && g_del.close_calls == 1,
+          "R3 B1b: observed gpu_layers=0 != quoted gpu_layers=1 refuses & tears down (" + err + ")");
+  }
+
+  // Probe 1c: backend omits opened_placement ABI hook -> cannot observe placement ->
+  // MUST refuse and tear down (never fabricate from quote)!
+  {
+    ScopedEnv on_guard(env::kUseNewPlanner, "1");
+    os::ScopedHostMemoryForTest hm_guard([fixed_hm]() { return fixed_hm; });
+    reset_delegated(cpu_api);
+    g_del.gpu_mode = true;
+    g_del.mem_total = 4ull << 30;
+    g_del.mem_used = 0;
+    g_del.est_weights = 512ull << 20;
+    g_del.est_session = 64ull << 20;
+    g_del.est_ws_fixed = 16ull << 20;
+    g_del.post_open_weights = 512ull << 20;
+    g_del.post_open_workspace = 16ull << 20;
+    g_del.post_open_seq_device = 64ull << 20;
+    g_del.expose_opened_placement = false;
+
+    EngineOptions eo;
+    eo.backend = "test-pr4-delegate";
+    eo.max_ctx = 128;
+    eo.ctx_given = true;
+    eo.prefill_chunk = 64;
+    eo.speculative = false;
+    eo.vram_reserve = 0;
+
+    Engine e;
+    e.set_speed_table_for_test(speed_gpu1, stage_kernels);
+    std::string err;
+    const bool ok = e.load(model_path, eo, &err);
+    check(!ok && g_del.open_calls == 1 && g_del.close_calls == 1,
+          "R3 B1c: absent opened_placement hook refuses & tears down (" + err + ")");
+  }
+
+  // Probe 1d (reverse case): host-only quote (gpu_layers=0, 0 GPU weights) where
+  // opened backend reports nonzero GPU weights -> MUST refuse and tear down!
+  {
+    ScopedEnv on_guard(env::kUseNewPlanner, "1");
+    os::ScopedHostMemoryForTest hm_guard([fixed_hm]() { return fixed_hm; });
+    reset_delegated(cpu_api);
+    g_del.gpu_mode = false;
+    g_del.override_cpu_weights = true;
+    g_del.post_open_weights = 64ull << 20;
+
+    EngineOptions eo;
+    eo.backend = "test-pr4-delegate";
+    eo.max_ctx = 128;
+    eo.ctx_given = true;
+    eo.prefill_chunk = 64;
+    eo.speculative = false;
+
+    Engine e;
+    e.set_speed_table_for_test(speed_cpu0, stage_kernels);
+    std::string err;
+    const bool ok = e.load(model_path, eo, &err);
+    check(!ok && g_del.open_calls == 1 && g_del.close_calls == 1,
+          "R3 B1d (reverse): host-only quote with nonzero GPU weights refuses & tears down (" + err + ")");
+  }
+
+  // Probe 1e (positive control): observed placement matches quoted gpu_layers=1
+  // and 512 MiB device weights -> Engine::load succeeds cleanly!
+  {
+    ScopedEnv on_guard(env::kUseNewPlanner, "1");
+    os::ScopedHostMemoryForTest hm_guard([fixed_hm]() { return fixed_hm; });
+    reset_delegated(cpu_api);
+    g_del.gpu_mode = true;
+    g_del.mem_total = 4ull << 30;
+    g_del.mem_used = 0;
+    g_del.est_weights = 512ull << 20;
+    g_del.est_session = 64ull << 20;
+    g_del.est_ws_fixed = 16ull << 20;
+    g_del.post_open_weights = 512ull << 20;
+    g_del.post_open_workspace = 16ull << 20;
+    g_del.post_open_seq_device = 64ull << 20;
+
+    EngineOptions eo;
+    eo.backend = "test-pr4-delegate";
+    eo.max_ctx = 128;
+    eo.ctx_given = true;
+    eo.prefill_chunk = 64;
+    eo.speculative = false;
+    eo.vram_reserve = 0;
+
+    Engine e;
+    e.set_speed_table_for_test(speed_gpu1, stage_kernels);
+    std::string err;
+    const bool ok = e.load(model_path, eo, &err);
+    check(ok, "R3 B1e (positive control): matching observed placement loads cleanly (" + err + ")");
+    check(g_del.open_calls == 1 && g_del.close_calls == 0,
+          "R3 B1e (positive control): opened once and stays live");
+  }
+}
+
+void round3_blocking2_failed_live_vram_refuses_pre_open() {
+  // Exact reviewer probe (Blocking 2):
+  // Delegated backend reports live VRAM during initial quoting, then
+  // device_stats stops reporting (returns -1) when L4 revalidates before open ->
+  // Engine::load MUST carry unknown VRAM to L4 and refuse BEFORE api_->open (0 opens!).
+  const std::filesystem::path tmp_dir =
+      std::filesystem::temp_directory_path() / "flyx-new-planner-r3-b2";
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+  std::filesystem::create_directories(tmp_dir, ec);
+  struct Cleanup {
+    std::filesystem::path dir;
+    ~Cleanup() {
+      std::error_code e;
+      std::filesystem::remove_all(dir, e);
+    }
+  } cleanup{tmp_dir};
+
+  const std::string model_path = (tmp_dir / "tiny_r3_b2.flyx").string();
+  check(flyx::testing::write_file(model_path, build_tiny_llama_flyx(1)), "R3 B2: write tiny .flyx");
+
+  EngineOptions probe_eo;
+  probe_eo.backend = "cpu_ref";
+  std::unique_ptr<os::DynLib> lib;
+  const flyx_backend_api* cpu_api = nullptr;
+  flyx_device_info dinfo{};
+  std::string perr;
+  check(open_backend(probe_eo, &lib, &cpu_api, &dinfo, &perr) && cpu_api != nullptr,
+        "R3 B2: open cpu_ref delegate (" + perr + ")");
+  if (!cpu_api) return;
+  register_builtin_backend("test-pr4-delegate", delegated_entry);
+
+  const std::vector<std::pair<std::string, std::string>> stage_kernels = {
+      {"attn_qkv", "cpu_ref"}, {"attn_gpu", "cpu_ref"}, {"attn_o", "cpu_ref"},
+      {"kv_writeback", "cpu_ref"}, {"ffn", "cpu_ref"},
+  };
+  const plan::SpeedTable speed_gpu1 =
+      build_real_model_speed_table(model_path, 1, 64, 128, stage_kernels, /*gpu_layers=*/1);
+
+  {
+    ScopedEnv on_guard(env::kUseNewPlanner, "1");
+    os::HostMemory fixed_hm{};
+    fixed_hm.total = fixed_hm.host_total = 32ull << 30;
+    fixed_hm.available = fixed_hm.host_available = 16ull << 30;
+    os::ScopedHostMemoryForTest hm_guard([fixed_hm]() { return fixed_hm; });
+
+    reset_delegated(cpu_api);
+    g_del.gpu_mode = true;
+    g_del.mem_total = 4ull << 30;
+    g_del.mem_used = 0;
+    g_del.est_weights = 512ull << 20;
+    g_del.est_session = 64ull << 20;
+    g_del.est_ws_fixed = 16ull << 20;
+    g_del.post_open_weights = 512ull << 20;
+    g_del.post_open_workspace = 16ull << 20;
+    g_del.post_open_seq_device = 64ull << 20;
+    // quote_batch uses 5 device_stats calls (snapshot_before + 3 quote_one calls + snapshot_after);
+    // stopping after call 5 fails live VRAM right when L4 revalidates before open!
+    g_del.fail_device_stats_after_calls = 5;
+
+    EngineOptions eo;
+    eo.backend = "test-pr4-delegate";
+    eo.max_ctx = 128;
+    eo.ctx_given = true;
+    eo.prefill_chunk = 64;
+    eo.speculative = false;
+    eo.vram_reserve = 0;
+
+    Engine e;
+    e.set_speed_table_for_test(speed_gpu1, stage_kernels);
+    std::string err;
+    const bool ok = e.load(model_path, eo, &err);
+    check(!ok, "R3 B2a (exact reviewer probe): failed live VRAM after quote refuses");
+    check(g_del.open_calls == 0,
+          "R3 B2a: refused BEFORE api_->open with 0 opens (open_calls=" + std::to_string(g_del.open_calls) +
+              ", err=" + err + ")");
+    check(err.find("unknown_room:") == 0,
+          "R3 B2a: refusal names unknown_room: " + err);
+  }
+
+  // Unit check: MemoryTable::apply_plan directly refuses unknown VRAM when the
+  // bill requires VRAM, and succeeds when the bill requires 0 VRAM.
+  {
+    FakeRooms r;
+    r.free_vram = 8ull << 30;
+    bool vram_known = true;
+    auto be = fake_backend(r);
+    be.resource_snapshot = [&]() -> std::optional<plan::MemoryTable::AvailableMemory> {
+      plan::MemoryTable::AvailableMemory s;
+      s.free_vram = vram_known ? r.free_vram : 0;
+      s.free_vram_known = vram_known;
+      s.pinned_host_budget = r.pinned;
+      s.pageable_host_budget = r.pageable;
+      s.total_host_budget = r.total;
+      s.resource_version = 1;
+      return s;
+    };
+    plan::MemoryTable tbl(be, dense_entries(4));
+    TestMT::set_shape(tbl, plan::MemorySizeCalculator{});
+    auto opts = load_opts(1, true);
+    opts.gpu_layers = {4};
+    opts.base_rows = 256;
+    opts.max_rows = 256;
+    std::string qr;
+    auto quoted = tbl.quote_for_load(opts, base_layout(8192), &qr);
+    check(quoted.has_value(), "R3 B2b unit: quotes cleanly");
+    if (quoted) {
+      vram_known = false;
+      bool moved = false;
+      std::string aerr;
+      const bool ok = tbl.apply_plan(
+          quoted->candidates[0].quote_version, quoted->candidates[0].quote_id, [] { return true; },
+          [&](const auto&, std::string*) {
+            moved = true;
+            return true;
+          },
+          &aerr);
+      check(!ok && !moved, "R3 B2b unit: unknown VRAM refuses apply_plan before move (" + aerr + ")");
+    }
+  }
+}
+
+void round3_backlog_exact_byte_host_snapshot() {
+  // Exact-byte host snapshot check (no 64 MiB flooring):
+  // A 96 MiB live host budget admits an 80 MiB host bill cleanly (previously
+  // floored to 64 MiB and falsely refused!), while a 79 MiB live host budget
+  // refuses the 80 MiB bill before open (0 opens).
+  const std::filesystem::path tmp_dir =
+      std::filesystem::temp_directory_path() / "flyx-new-planner-r3-host-bytes";
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+  std::filesystem::create_directories(tmp_dir, ec);
+  struct Cleanup {
+    std::filesystem::path dir;
+    ~Cleanup() {
+      std::error_code e;
+      std::filesystem::remove_all(dir, e);
+    }
+  } cleanup{tmp_dir};
+
+  const std::string model_path = (tmp_dir / "tiny_r3_host.flyx").string();
+  check(flyx::testing::write_file(model_path, build_tiny_llama_flyx(1)), "R3 host: write tiny .flyx");
+
+  EngineOptions probe_eo;
+  probe_eo.backend = "cpu_ref";
+  std::unique_ptr<os::DynLib> lib;
+  const flyx_backend_api* cpu_api = nullptr;
+  flyx_device_info dinfo{};
+  std::string perr;
+  check(open_backend(probe_eo, &lib, &cpu_api, &dinfo, &perr) && cpu_api != nullptr,
+        "R3 host: open cpu_ref delegate (" + perr + ")");
+  if (!cpu_api) return;
+  register_builtin_backend("test-pr4-delegate", delegated_entry);
+
+  const std::vector<std::pair<std::string, std::string>> stage_kernels = {
+      {"attn_qkv", "cpu_ref"}, {"attn_gpu", "cpu_ref"}, {"attn_o", "cpu_ref"},
+      {"kv_writeback", "cpu_ref"}, {"ffn", "cpu_ref"},
+  };
+  const plan::SpeedTable speed_cpu0 =
+      build_real_model_speed_table(model_path, 1, 64, 128, stage_kernels, /*gpu_layers=*/0);
+
+  // 96 MiB live host budget with an 80 MiB host session bill -> MUST admit and open once!
+  {
+    ScopedEnv on_guard(env::kUseNewPlanner, "1");
+    os::HostMemory hm96{};
+    hm96.total = hm96.host_total = 96ull << 20;
+    hm96.available = hm96.host_available = 96ull << 20;
+    os::ScopedHostMemoryForTest hm_guard([hm96]() { return hm96; });
+
+    reset_delegated(cpu_api);
+    g_del.gpu_mode = false;
+    g_del.post_open_seq_host = 80ull << 20;
+
+    EngineOptions eo;
+    eo.backend = "test-pr4-delegate";
+    eo.max_ctx = 128;
+    eo.ctx_given = true;
+    eo.prefill_chunk = 64;
+    eo.speculative = false;
+    eo.ram_reserve = 0;
+
+    Engine e;
+    e.set_speed_table_for_test(speed_cpu0, stage_kernels);
+    std::string err;
+    const bool ok = e.load(model_path, eo, &err);
+    check(ok, "R3 host exact bytes: 96 MiB live budget admits 80 MiB host bill (" + err + ")");
+    check(g_del.open_calls == 1 && g_del.close_calls == 0,
+          "R3 host exact bytes: 96 MiB budget opens once cleanly");
+  }
+
+  // 79 MiB live host budget with the same 80 MiB host bill -> MUST refuse pre-open (0 opens)!
+  {
+    ScopedEnv on_guard(env::kUseNewPlanner, "1");
+    os::HostMemory hm79{};
+    hm79.total = hm79.host_total = 79ull << 20;
+    hm79.available = hm79.host_available = 79ull << 20;
+    os::ScopedHostMemoryForTest hm_guard([hm79]() { return hm79; });
+
+    reset_delegated(cpu_api);
+    g_del.gpu_mode = false;
+    g_del.post_open_seq_host = 80ull << 20;
+
+    EngineOptions eo;
+    eo.backend = "test-pr4-delegate";
+    eo.max_ctx = 128;
+    eo.ctx_given = true;
+    eo.prefill_chunk = 64;
+    eo.speculative = false;
+    eo.ram_reserve = 0;
+
+    Engine e;
+    e.set_speed_table_for_test(speed_cpu0, stage_kernels);
+    std::string err;
+    const bool ok = e.load(model_path, eo, &err);
+    check(!ok && g_del.open_calls == 0,
+          "R3 host exact bytes: 79 MiB live budget refuses 80 MiB bill pre-open (opens=" +
+              std::to_string(g_del.open_calls) + ", err=" + err + ")");
+  }
+}
+
 void default_off_parity() {
   // Default behavior (FLYX_USE_NEW_PLANNER off) stays identical: the flag
   // defaults off and the default path never calls the new straight-line flow.
@@ -2312,6 +2795,9 @@ int main() {
   blocking2_round2_drafter_loop_no_reopen_and_fatal_errors();
   blocking3_round2_disk_probe_per_layer_and_required_teardown();
   blocking4_round2_alignment_mismatch_and_legal_width_e2e();
+  round3_blocking1_observed_placement_verification();
+  round3_blocking2_failed_live_vram_refuses_pre_open();
+  round3_backlog_exact_byte_host_snapshot();
   default_off_parity();
   return flyx::test::finish("new_planner_load_test");
 }

@@ -285,6 +285,7 @@ struct MemoryNeeded {
   std::vector<int> active_drafters;
   MemorySizeCalculator shape;
   uint64_t free_vram = 0;  // device room for weights + session + workspace
+  bool free_vram_known = true;
   std::optional<uint64_t> pinned_host_budget;    // nullopt unknown, UINT64_MAX uncapped
   std::optional<uint64_t> pageable_host_budget;  // nullopt unknown, UINT64_MAX uncapped
   std::optional<uint64_t> total_host_budget;     // OS combined ceiling, nullopt where unreported
@@ -380,6 +381,7 @@ class MemoryTable {
   // counts as zero room.
   struct AvailableMemory {
     uint64_t free_vram = 0;
+    bool free_vram_known = true;
     std::optional<uint64_t> pinned_host_budget;
     std::optional<uint64_t> pageable_host_budget;
     std::optional<uint64_t> total_host_budget;

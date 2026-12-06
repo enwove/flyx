@@ -9,6 +9,7 @@
 // round, so rollback inside the window is a fold.  Slow by design; used for
 // tests and as the ground truth for kernels.
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -80,6 +81,7 @@ struct RefModel {
   // backend names them for a model whose kernels load on their first launch; none without it, there being nothing to
   // load here.
   std::vector<int32_t> warm_prefill;
+  uint64_t placement_epoch = 0;  // ABI 91: backend-owned monotonic epoch assigned at open_model
   mutable std::unordered_map<std::string, double> profile_ms;
   mutable std::mutex mu;  // cache and profile_ms: sessions may run on several threads
 
@@ -1996,8 +1998,10 @@ inline RefSeq* as_s(flyx_seq* p) { return reinterpret_cast<RefSeq*>(p); }
 inline const RefSeq* as_s(const flyx_seq* p) { return reinterpret_cast<const RefSeq*>(p); }
 
 int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out) {
+  static std::atomic<uint64_t> g_placement_epoch{0};
   auto m = std::make_unique<RefModel>();
   if (!read_options(opts ? opts->options : nullptr, m.get())) return -1;
+  m->placement_epoch = g_placement_epoch.fetch_add(1, std::memory_order_relaxed) + 1;
   m->hidden = desc->hidden;
   m->vocab = desc->vocab;
   m->blocks.assign(desc->blocks, desc->blocks + desc->n_blocks);
@@ -3392,6 +3396,21 @@ int layer_ready(flyx_bmodel* bm, int32_t layer) {
   return 1;
 }
 
+// Authoritative post-open placement observation (ABI 91): cpu_ref is host-only
+// (0 device-resident layers/experts, 0 device weight bytes, pass-by-pass order).
+int opened_placement(flyx_bmodel* bm, flyx_opened_placement* out) {
+  if (!bm || !out) return fail("opened_placement: null model or output");
+  const RefModel* m = as_m(bm);
+  *out = {};
+  out->gpu_layers = 0;
+  out->gpu_experts_per_layer = 0;
+  out->prefill_order = FLYX_OBSERVED_ORDER_PASS_BY_PASS;
+  out->cold_path = FLYX_OBSERVED_COLD_GPU_READS_RAM;
+  out->device_weight_bytes = 0;
+  out->placement_epoch = m->placement_epoch;
+  return 0;
+}
+
 const flyx_backend_api kApi = {
     FLYX_BACKEND_ABI_VERSION, sizeof(flyx_backend_api), "cpu_ref",
     probe, open_model, close_model, lower, plan_free, seq_new, seq_free,
@@ -3424,6 +3443,7 @@ const flyx_backend_api kApi = {
     warm_prefill_rows,
     nullptr,  // free_pinned_ram_bytes: CPU reference reports no pinned room (unknown)
     layer_ready,
+    opened_placement,
 };
 
 }  // namespace

@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -7284,6 +7285,19 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
 
   std::set<std::string> tried_drafter_fingerprints;
   std::set<std::string> tried_quote_ids;
+  // Exact-byte OS host-memory readings (GlobalMemoryStatusEx / /proc/meminfo)
+  // can tick by a few pages while quoting/ranking faults scratch heap pages.
+  // Re-quote up to a small bound strictly BEFORE any backend open (open_calls
+  // == 0) when L2/L4 detects transient live-snapshot drift, never opening on
+  // stale headroom and never reopening.
+  constexpr int kMaxPreOpenRequotes = 16;
+  int pre_open_requotes = 0;
+  auto is_pre_open_snapshot_drift = [](const std::string& reason) {
+    return reason.find("resource snapshot changed") != std::string::npos ||
+           reason.find("stale quote epoch") != std::string::npos ||
+           reason.find("live resource state changed") != std::string::npos ||
+           reason.find("live headroom changed before move") != std::string::npos;
+  };
 
   for (;;) {
     if (!cur.table || !cur.work || !cur.open_once || !cur.teardown_open || !cur.observe_opened) {
@@ -7294,6 +7308,12 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
     std::string quote_reason;
     const auto quoted = cur.table->quote_for_load(cur.candidates, cur.base_layout, &quote_reason);
     if (!quoted) {
+      if (out.open_calls == 0 && pre_open_requotes < kMaxPreOpenRequotes &&
+          is_pre_open_snapshot_drift(quote_reason)) {
+        ++pre_open_requotes;
+        if (pre_open_requotes > 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        continue;
+      }
       return fail(preserve_refusal_reason(
           quote_reason.empty() ? "feasible set has no quotable candidate" : quote_reason, "unknown_room"));
     }
@@ -7519,7 +7539,13 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
       s.quote_version = cur.table->current_quote_version();
       s.quote_id.clear();
       s.candidate = plan::ChosenCandidate{};
-      s.device_free = live->free_vram;
+      if (live->free_vram_known) {
+        s.device_free = live->free_vram;
+      } else if (need->device_total == 0 && !bills->pre_open) {
+        s.device_free = 0;
+      } else {
+        s.device_free = std::nullopt;
+      }
       if (live->pinned_host_budget.has_value()) {
         s.host_pinned_free = *live->pinned_host_budget;
       } else if (need->pinned == 0) {
@@ -7582,8 +7608,31 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
         teardown_once();
         return false;
       }
+      const bool quoted_gpu_residency =
+          (bills->gpu_layers > 0 || bills->gpu_experts_per_layer > 0 || bills->device_bytes > 0);
+      if (quoted_gpu_residency && obs->model_device_weights == 0) {
+        verify_failed = true;
+        verify_reason = fit_refusal_reason(
+            "unknown_room",
+            "opened backend reported 0 device weight bytes for quote requiring GPU residency (gpu_layers=" +
+                std::to_string(bills->gpu_layers) + ", gpu_experts=" +
+                std::to_string(bills->gpu_experts_per_layer) + ", quoted_device_bytes=" +
+                std::to_string(bills->device_bytes) + ")");
+        teardown_once();
+        return false;
+      }
+      if (!quoted_gpu_residency && obs->model_device_weights > 0) {
+        verify_failed = true;
+        verify_reason = fit_refusal_reason(
+            "unknown_room",
+            "opened backend reported " + std::to_string(obs->model_device_weights) +
+                " device weight bytes for host-only quote (gpu_layers=0, gpu_experts=0, quoted_device_bytes=0)");
+        teardown_once();
+        return false;
+      }
       if (!obs->active_candidate.has_value() || !obs->active_candidate->present ||
-          obs->active_candidate->candidate_id != ar.desired.candidate_id) {
+          obs->active_candidate->candidate_id != ar.desired.candidate_id ||
+          !(obs->active_candidate->placement == ar.desired.placement)) {
         verify_failed = true;
         verify_reason = fit_refusal_reason(
             "unknown_room",
@@ -7627,6 +7676,12 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
     }
     if (apply_res.status != plan::ApplyStatus::applied) {
       if (open_succeeded) teardown_once();
+      if (!open_succeeded && out.open_calls == 0 && pre_open_requotes < kMaxPreOpenRequotes &&
+          is_pre_open_snapshot_drift(apply_res.reason)) {
+        ++pre_open_requotes;
+        if (pre_open_requotes > 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        continue;
+      }
       return fail(preserve_refusal_reason(
           apply_res.reason.empty() ? "L4 admission refused winning quote" : apply_res.reason, "unknown_room"));
     }
@@ -7773,48 +7828,48 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     return oo;
   };
 
-  auto query_device_room = [&](uint64_t* free_out, uint64_t* total_out) {
-    uint64_t free_vram = device_.mem_free, total_vram = device_.mem_total;
+  // Live device VRAM query: reads only live device_stats or an open handle's
+  // memory() report. Never falls back to cached probe figures (device_.mem_free)
+  // when live VRAM cannot be read.
+  auto query_live_device_room = [&](uint64_t* free_out, uint64_t* total_out) -> bool {
     flyx_device_stats ds{};
     if (device_stats(&ds) && ds.mem_total > 0) {
-      total_vram = ds.mem_total;
-      free_vram = ds.mem_total > ds.mem_used ? ds.mem_total - ds.mem_used : 0;
-    } else if (bm_ && api_->memory) {
+      *total_out = ds.mem_total;
+      *free_out = ds.mem_total > ds.mem_used ? ds.mem_total - ds.mem_used : 0;
+      return true;
+    }
+    if (bm_ && api_->memory) {
       flyx_memory_info mi{};
       if (api_->memory(bm_, &mi) == 0 && mi.total > 0) {
-        total_vram = mi.total;
-        free_vram = mi.free;
+        *total_out = mi.total;
+        *free_out = mi.free;
+        return true;
       }
     }
-    *free_out = free_vram;
-    *total_out = total_vram;
+    *free_out = 0;
+    *total_out = 0;
+    return false;
   };
 
-  auto query_live_available = [this, has_device_budget, query_device_room]()
+  auto query_live_available = [this, has_device_budget, query_live_device_room]()
       -> std::optional<plan::MemoryTable::AvailableMemory> {
     const os::HostMemory hm = os::host_memory();
-    const plan::ResidencyFitter::HostRoom raw_rooms =
+    const plan::ResidencyFitter::HostRoom rooms =
         plan::ResidencyFitter::host_rooms(hm, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
-    // Floor abundant OS host-memory readings down to a conservative 64 MiB
-    // granule (exact bytes below 64 MiB) so single-page heap faults inside
-    // quote_batch / L4 do not spuriously flip equality while never overstating
-    // available RAM and still catching any real external host-memory pressure.
-    auto floor_host_room = [](uint64_t bytes) -> uint64_t {
-      constexpr uint64_t kGranule = uint64_t{64} << 20;
-      if (bytes == UINT64_MAX || bytes < kGranule) return bytes;
-      return bytes & ~(kGranule - 1);
-    };
-    const plan::ResidencyFitter::HostRoom rooms{floor_host_room(raw_rooms.pinned),
-                                                floor_host_room(raw_rooms.pageable)};
     plan::MemoryTable::AvailableMemory snap;
     if (rooms.pageable != UINT64_MAX) snap.pageable_host_budget = rooms.pageable;
     if (rooms.pinned != UINT64_MAX) snap.total_host_budget = rooms.pinned;
     if (has_device_budget) {
       uint64_t free_vram = 0, total_vram = 0;
-      query_device_room(&free_vram, &total_vram);
-      const uint64_t reserve = plan::effective_device_reserve(
-          total_vram, os::gpu_memory_paged(), opt_.vram_reserve, device_.reserve_floor);
-      snap.free_vram = free_vram > reserve ? free_vram - reserve : 0;
+      if (query_live_device_room(&free_vram, &total_vram)) {
+        const uint64_t reserve = plan::effective_device_reserve(
+            total_vram, os::gpu_memory_paged(), opt_.vram_reserve, device_.reserve_floor);
+        snap.free_vram = free_vram > reserve ? free_vram - reserve : 0;
+        snap.free_vram_known = true;
+      } else {
+        snap.free_vram = 0;
+        snap.free_vram_known = false;
+      }
       if (flyx_backend_has_free_pinned_mem(api_)) {
         uint64_t room = 0;
         if (api_->free_pinned_ram_bytes(&room) == 0) {
@@ -7830,10 +7885,11 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       }
     } else {
       snap.free_vram = 0;
+      snap.free_vram_known = true;
       snap.pinned_host_budget = std::nullopt;
       if (!snap.pageable_host_budget.has_value()) {
-        snap.pageable_host_budget = floor_host_room(
-            hm.available > 0 ? hm.available : (hm.host_total > 0 ? hm.host_total : UINT64_MAX));
+        snap.pageable_host_budget =
+            hm.available > 0 ? hm.available : (hm.host_total > 0 ? hm.host_total : UINT64_MAX);
       }
       if (!snap.total_host_budget.has_value()) {
         snap.total_host_budget = snap.pageable_host_budget;
@@ -7846,7 +7902,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   std::unique_ptr<plan::MemoryTable> table;
   int n_layers = 0;
   int max_experts = 0;
-  uint64_t opened_state_epoch = 0;
+  uint64_t last_observed_backend_epoch = 0;
   auto rebuild_for_current_model = [&](NewPlannerLoadRequest* target_req, std::string* why) -> bool {
     std::vector<plan::MemoryEntry> entries =
         build_target_entries_for_load(*model_, plan::MemoryLocation::gpu, &n_layers, &max_experts);
@@ -7859,12 +7915,12 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     be.resource_snapshot = query_live_available;
 
     const uint64_t cpu_weight_bytes = total_model_weight_bytes(model_->desc());
-    be.main_model_memory = [this, build_open_opts, query_device_room, cpu_weight_bytes](
+    be.main_model_memory = [this, build_open_opts, query_live_device_room, cpu_weight_bytes](
                                const plan::QuoteRequest& q) -> std::optional<plan::MemoryTable::MainModelMemory> {
       plan::MemoryTable::MainModelMemory m;
       if (api_->estimate_load) {
         uint64_t free_vram = 0, total_vram = 0;
-        query_device_room(&free_vram, &total_vram);
+        if (!query_live_device_room(&free_vram, &total_vram)) return std::nullopt;
         flyx_open_options oo = build_open_opts(q.gpu_layers, q.gpu_experts_per_layer, q.layout.max_ctx);
         flyx_load_estimate est{};
         if (api_->estimate_load(&model_->desc(), &oo, free_vram, total_vram, &est) != 0) return std::nullopt;
@@ -7886,7 +7942,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       return m;
     };
 
-    be.seq_size = [this, build_open_opts, query_device_room](
+    be.seq_size = [this, build_open_opts, query_live_device_room](
                       const plan::QuoteRequest& q) -> std::optional<flyx_seq_size> {
       if (bm_ && api_->seq_size) {
         flyx_seq_size sz{};
@@ -7895,7 +7951,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       }
       if (api_->estimate_load) {
         uint64_t free_vram = 0, total_vram = 0;
-        query_device_room(&free_vram, &total_vram);
+        if (!query_live_device_room(&free_vram, &total_vram)) return std::nullopt;
         flyx_open_options oo = build_open_opts(q.gpu_layers, q.gpu_experts_per_layer, q.layout.max_ctx);
         flyx_load_estimate est{};
         if (api_->estimate_load(&model_->desc(), &oo, free_vram, total_vram, &est) != 0) return std::nullopt;
@@ -7921,11 +7977,11 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       return std::nullopt;
     };
 
-    be.workspace_quote = [this, build_open_opts, query_device_room](
+    be.workspace_quote = [this, build_open_opts, query_live_device_room](
                              const plan::QuoteRequest& q) -> std::optional<uint64_t> {
       if (api_->estimate_load) {
         uint64_t free_vram = 0, total_vram = 0;
-        query_device_room(&free_vram, &total_vram);
+        if (!query_live_device_room(&free_vram, &total_vram)) return std::nullopt;
         flyx_open_options oo = build_open_opts(q.gpu_layers, q.gpu_experts_per_layer, q.layout.max_ctx);
         flyx_load_estimate est{};
         if (api_->estimate_load(&model_->desc(), &oo, free_vram, total_vram, &est) != 0) return std::nullopt;
@@ -7980,8 +8036,12 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     table = std::make_unique<plan::MemoryTable>(std::move(be), std::move(entries));
 
     plan::MemoryTable::CandidatesToQuote opts;
-    opts.gpu_layers = {opt_.gpu_layers >= 0 ? std::min(opt_.gpu_layers, n_layers) : n_layers};
-    opts.gpu_experts = {opt_.gpu_experts >= 0 ? std::min(opt_.gpu_experts, max_experts) : max_experts};
+    opts.gpu_layers = {has_device_budget
+                           ? (opt_.gpu_layers >= 0 ? std::min(opt_.gpu_layers, n_layers) : n_layers)
+                           : 0};
+    opts.gpu_experts = {has_device_budget
+                            ? (opt_.gpu_experts >= 0 ? std::min(opt_.gpu_experts, max_experts) : max_experts)
+                            : 0};
     const int backend_max = backend_max_prefill_rows();
     const int cap_rows = backend_max > 0 ? std::min(target_ctx, backend_max)
                                          : std::min(target_ctx, kAutoMaxPrefillRows);
@@ -8055,8 +8115,6 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     if (rc != 0) {
       bm_ = nullptr;
       last_open_error = api_->last_error() ? api_->last_error() : "backend open failed";
-    } else {
-      opened_state_epoch = std::max(opened_state_epoch, winner.quote_version) + 1;
     }
     return rc;
   };
@@ -8075,7 +8133,49 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       return std::nullopt;
     };
     if (!bm_) return fail_obs("backend model handle is null after open");
+    if (!flyx_backend_has_opened_placement(api_)) {
+      return fail_obs("backend does not provide observed placement (opened_placement ABI hook absent)");
+    }
+    flyx_opened_placement op{};
+    if (api_->opened_placement(bm_, &op) != 0) {
+      const char* le = api_->last_error ? api_->last_error() : nullptr;
+      return fail_obs((le && *le) ? std::string(le) : "opened_placement() failed after open");
+    }
+    if (op.gpu_layers < 0 || op.gpu_experts_per_layer < 0) {
+      return fail_obs("opened_placement() reported negative layer or expert count");
+    }
+    interfaces::PrefillOrder observed_order = interfaces::PrefillOrder::pass_by_pass;
+    if (op.prefill_order == FLYX_OBSERVED_ORDER_PASS_BY_PASS) {
+      observed_order = interfaces::PrefillOrder::pass_by_pass;
+    } else if (op.prefill_order == FLYX_OBSERVED_ORDER_LAYER_BY_LAYER) {
+      observed_order = interfaces::PrefillOrder::layer_by_layer;
+    } else {
+      return fail_obs("opened_placement() reported unrecognized prefill_order=" +
+                      std::to_string(op.prefill_order));
+    }
+    interfaces::ColdExpertPath observed_cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+    if (op.cold_path == FLYX_OBSERVED_COLD_GPU_READS_RAM) {
+      observed_cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+    } else if (op.cold_path == FLYX_OBSERVED_COLD_GPU_AND_CPU) {
+      observed_cold_path = interfaces::ColdExpertPath::gpu_and_cpu;
+    } else if (op.cold_path == FLYX_OBSERVED_COLD_CPU) {
+      observed_cold_path = interfaces::ColdExpertPath::cpu;
+    } else {
+      return fail_obs("opened_placement() reported unrecognized cold_path=" + std::to_string(op.cold_path));
+    }
+    if (op.placement_epoch == 0 || op.placement_epoch <= last_observed_backend_epoch) {
+      return fail_obs("opened backend placement_epoch did not advance (epoch=" +
+                      std::to_string(op.placement_epoch) + ", previous=" +
+                      std::to_string(last_observed_backend_epoch) + ")");
+    }
     const int actual_align = std::max(1, int(api_->prefill_align(bm_)));
+    if (winner.rows_per_pass < actual_align || (winner.rows_per_pass % actual_align) != 0) {
+      return fail_obs(fit_refusal_reason(
+          "unmeasured_scope",
+          "opened backend requires prefill_align=" + std::to_string(actual_align) +
+              ", which makes quoted rows_per_pass=" + std::to_string(winner.rows_per_pass) +
+              " illegal (refusing to execute unquoted width)"));
+    }
     flyx_seq_layout opened_layout{};
     opened_layout.max_ctx = winner.max_ctx;
     opened_layout.device_positions = winner.device_positions;
@@ -8097,43 +8197,62 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       }
       have_mi = true;
     }
+    if (have_mi && op.device_weight_bytes != mi.weights) {
+      return fail_obs("opened_placement() device_weight_bytes (" + std::to_string(op.device_weight_bytes) +
+                      ") disagrees with memory().weights (" + std::to_string(mi.weights) + ")");
+    }
+    if (api_->plan_facts) {
+      flyx_plan_facts pf{};
+      if (api_->plan_facts(bm_, &pf) == 0 && pf.choice != 0) {
+        interfaces::ColdExpertPath facts_path = interfaces::ColdExpertPath::gpu_reads_ram;
+        if (pf.path == 1) {
+          facts_path = interfaces::ColdExpertPath::gpu_reads_ram;
+        } else if (pf.path == 2) {
+          facts_path = interfaces::ColdExpertPath::gpu_and_cpu;
+        } else if (pf.path == 3) {
+          facts_path = interfaces::ColdExpertPath::cpu;
+        } else {
+          return fail_obs("plan_facts() reported unrecognized cold path=" + std::to_string(pf.path));
+        }
+        if (facts_path != observed_cold_path) {
+          return fail_obs("opened_placement() cold_path disagrees with plan_facts().path");
+        }
+      }
+    }
     const auto live_snap = query_live_available();
     if (!live_snap) return fail_obs("live resource snapshot unavailable after open");
 
     NewPlannerOpenedState obs;
     obs.session = real_seq;
-    obs.model_device_weights = have_mi ? mi.weights : 0;
+    obs.model_device_weights = have_mi ? mi.weights : op.device_weight_bytes;
     obs.model_device_workspace = have_mi ? mi.workspace : 0;
     obs.prefill_align = actual_align;
     obs.host_pinned_free = live_snap->pinned_host_budget;
     obs.host_pageable_free = live_snap->pageable_host_budget;
     obs.host_total_free = live_snap->total_host_budget;
     if (has_device_budget) {
-      uint64_t dev_free = live_snap->free_vram;
+      std::optional<uint64_t> dev_free =
+          live_snap->free_vram_known ? std::optional<uint64_t>(live_snap->free_vram) : std::nullopt;
       if (have_mi && mi.total > 0) {
         const uint64_t reserve = plan::effective_device_reserve(
             mi.total, os::gpu_memory_paged(), opt_.vram_reserve, device_.reserve_floor);
         const uint64_t total_room = mi.total > reserve ? mi.total - reserve : 0;
         const uint64_t mi_free = mi.free > reserve ? mi.free - reserve : 0;
         obs.device_total_room = total_room;
-        dev_free = std::min(dev_free, mi_free);
+        dev_free = dev_free.has_value() ? std::min(*dev_free, mi_free) : mi_free;
       }
       obs.device_free = dev_free;
     } else {
-      obs.device_free = live_snap->free_vram;
+      obs.device_free = live_snap->free_vram_known ? std::optional<uint64_t>(live_snap->free_vram) : std::nullopt;
     }
 
-    const int effective_rows =
-        (winner.rows_per_pass >= actual_align && (winner.rows_per_pass % actual_align) == 0)
-            ? winner.rows_per_pass
-            : std::max(actual_align, winner.rows_per_pass / actual_align * actual_align);
     plan::ChosenCandidate active;
     active.present = true;
-    active.placement.gpu_layers = winner.gpu_layers;
-    active.placement.gpu_experts_per_layer = winner.gpu_experts_per_layer;
-    active.placement.rows_per_pass = effective_rows;
-    active.placement.order = winner.order;
-    active.placement.cold_path = winner.cold_path;
+    active.placement.gpu_layers = op.gpu_layers;
+    active.placement.gpu_experts_per_layer = op.gpu_experts_per_layer;
+    active.placement.rows_per_pass = winner.rows_per_pass;
+    active.placement.order = observed_order;
+    active.placement.cold_path = observed_cold_path;
     active.placement.gpu_kv_positions = real_seq.device_positions;
     active.placement.cpu_attention_positions = real_seq.copies;
     active.placement.device_positions = real_seq.device_positions;
@@ -8142,11 +8261,15 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     active.candidate_id = plan::format_candidate_id(
         active.placement.gpu_layers, active.placement.gpu_experts_per_layer, active.placement.device_positions,
         active.placement.hosted_copies, active.placement.kv_full_precision_rows, active.placement.order,
-        active.placement.cold_path, winner.borrow_target, active.placement.rows_per_pass);
-    active.device_bytes = has_device_budget ? obs.model_device_weights : winner.device_bytes;
+        active.placement.cold_path, std::nullopt, active.placement.rows_per_pass);
+    active.device_bytes = obs.model_device_weights;
     obs.active_candidate = std::move(active);
-    obs.applied_quote_id = winner.quote_id;
-    obs.applied_epoch = opened_state_epoch;
+    plan::MemoryNeeded::CandidateQuote obs_quote_key = winner;
+    obs_quote_key.candidate_id = obs.active_candidate->candidate_id;
+    obs.applied_quote_id = obs_quote_key.make_quote_id();
+    const uint64_t epoch_delta = op.placement_epoch - last_observed_backend_epoch;
+    last_observed_backend_epoch = op.placement_epoch;
+    obs.applied_epoch = winner.quote_version + epoch_delta;
     return obs;
   };
 
@@ -8275,10 +8398,12 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     final_obs.host_total_free = post_lower_live->total_host_budget;
     if (has_device_budget) {
       uint64_t free_vram = 0, total_vram = 0;
-      query_device_room(&free_vram, &total_vram);
-      final_device_reserve = plan::effective_device_reserve(
-          total_vram, os::gpu_memory_paged(), opt_.vram_reserve, device_.reserve_floor);
-      uint64_t dev_free = post_lower_live->free_vram;
+      if (query_live_device_room(&free_vram, &total_vram)) {
+        final_device_reserve = plan::effective_device_reserve(
+            total_vram, os::gpu_memory_paged(), opt_.vram_reserve, device_.reserve_floor);
+      }
+      std::optional<uint64_t> dev_free =
+          post_lower_live->free_vram_known ? std::optional<uint64_t>(post_lower_live->free_vram) : std::nullopt;
       if (have_post_lower_mi && post_lower_mi.total > 0) {
         final_device_reserve = plan::effective_device_reserve(
             post_lower_mi.total, os::gpu_memory_paged(), opt_.vram_reserve, device_.reserve_floor);
@@ -8288,11 +8413,13 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         const uint64_t used_by_model = new_planner_sat_add(post_lower_mi.weights, post_lower_mi.workspace);
         const uint64_t room_after_model = final_total_room > used_by_model ? final_total_room - used_by_model : 0;
         final_obs.device_total_room = final_total_room;
-        dev_free = std::min({dev_free, mi_free, room_after_model});
+        const uint64_t mi_bound = std::min(mi_free, room_after_model);
+        dev_free = dev_free.has_value() ? std::min(*dev_free, mi_bound) : mi_bound;
       }
       final_obs.device_free = dev_free;
     } else {
-      final_obs.device_free = post_lower_live->free_vram;
+      final_obs.device_free =
+          post_lower_live->free_vram_known ? std::optional<uint64_t>(post_lower_live->free_vram) : std::nullopt;
     }
     std::string post_lower_err;
     if (!verify_opened_bill_fits(out.winner, *final_need, final_obs, &post_lower_err)) {

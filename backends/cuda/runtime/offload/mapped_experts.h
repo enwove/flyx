@@ -188,6 +188,8 @@ public:
   // The widest hybrid layer's inputs and gate|up columns (a sequence's mailbox takes them).
   int hybrid_K() const { return hybrid_K_; }
   int hybrid_N() const { return hybrid_N_; }
+  // Current mapped resident expert split (count_ once set_resident ran, else initial fallback).
+  int resident_count(int fallback) const { return count_ >= 0 ? count_ : fallback; }
 
 private:
   struct Plane {
