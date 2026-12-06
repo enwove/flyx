@@ -318,6 +318,38 @@ TwoRuleSeriesBound evaluate_two_rule_series_bound(const LogicalMeasurementSeries
   }
   if (h.empty()) return out;
   const std::string axis = (ls.varies == MeasurementSeries::Varies::bytes) ? "bytes=" : "w=";
+  // Exact-work query against a healthy point whose shape (rows/context) the
+  // caller did not match exactly: observations merged across shapes keep one
+  // representative point per work coordinate, so a multi-point series still
+  // holds a same-work measurement. Serve its conservative max_ms as a rule
+  // (a) bound instead of refusing a work coordinate the store measured. A
+  // lone point never stretches across shapes (a single 1-row observation must
+  // not authorize 2/64 rows at equal work: no bound basis), so this needs a
+  // calibrated multi-point axis.
+  if (ls.points.size() >= 2) {
+    double eq_ms = -1.0;
+    int eq_count = 0;
+    double eq_min = 0;
+    double eq_max = 0;
+    for (size_t i : h) {
+      if (work_near(ls.points[i].work, w) && ls.points[i].max_ms > eq_ms) {
+        eq_ms = ls.points[i].max_ms;
+        eq_count = ls.points[i].sample_count;
+        eq_min = ls.points[i].min_ms;
+        eq_max = ls.points[i].max_ms;
+      }
+    }
+    if (eq_ms >= 0.0) {
+      out.ok = true;
+      out.bound_ms = eq_ms;
+      out.linear_interp_ms = 0.0;
+      out.sample_count = eq_count;
+      out.min_ms = eq_min;
+      out.max_ms = eq_max;
+      out.basis = "rule(a) from series point " + axis + fmt_series_num(w) + " (" + fmt_series_num(eq_ms) + " ms)";
+      return out;
+    }
+  }
   auto is_dropped = [&](size_t a, size_t b) {
     // Rule (b) ray dropped only where the healthy interval exactly matches a
     // b-broken original adjacent pair.

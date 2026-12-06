@@ -13,6 +13,7 @@
 
 #include "core/plan/memory_table.h"
 #include "core/plan/rank_candidates.h"
+#include "core/plan/series_bound.h"
 #include "models/layer_work.h"
 
 namespace flyx::test {
@@ -99,40 +100,48 @@ inline plan::MemoryTable::RankQuoteGeometry l3_stay_geo(const plan::MemoryNeeded
 }
 
 // Per-stage fake compute samples for one issued L3 quote: every GPU/CPU stage
-// of every prefill pass and decode interval gets an exact-scope sample at
-// ms_for(rows). Transfer stages are left unmeasured on purpose.
+// of every prefill pass and decode interval gets an exact one-point series
+// sample at ms_for(rows) (Fix 5: the flat single-stage store is gone; one
+// exact point is a one-point MeasurementSeries in the ONE canonical store).
+// Zero-work stages carry no point: stage_schedule prices them at zero.
+// Transfer stages are left unmeasured on purpose.
 inline void l3_add_fake_compute_samples(plan::SpeedTable& speed, const plan::CandidateQuote& q,
                                         const std::function<double(int)>& ms_for, int cpu_threads = 1) {
   const std::string pre_key = plan::make_placement_id(q.prefill.placement);
   const std::string dec_key = plan::make_placement_id(q.decode.placement);
   auto add_for = [&](const std::vector<interfaces::LayerWork>& layers, const std::string& pkey,
                      plan::WorkPhase phase, int ctx_lo, int ctx_hi, int rows) {
+    (void)ctx_hi;
     for (const auto& lw : layers) {
       for (const auto& st : lw.stages) {
         if (st.device != interfaces::WorkStage::Device::gpu &&
             st.device != interfaces::WorkStage::Device::cpu)
           continue;
         if (st.kernel.empty()) continue;
-        plan::MeasuredStageSample s;
-        s.phase = phase;
-        s.precision = st.precision;
-        s.device = st.device;
-        s.kernel = st.kernel;
-        s.placement_id = pkey;
-        s.timing_boundary = st.stage_id;
-        s.min_context_pos = ctx_lo;
-        s.max_context_pos = ctx_hi;
-        s.min_rows = rows;
-        s.max_rows = rows;
-        s.layer_index = lw.layer_index;
-        s.covered_stages = {st.stage_id};
-        s.covered_devices = {st.device};
-        s.covered_kernels = {st.kernel};
-        s.cpu_threads = cpu_threads;
-        s.ms = ms_for(rows);
-        s.sample_count = 4;
-        s.spread_ms = 0.0005;
-        speed.measured_stage_ms.push_back(std::move(s));
+        const double work = plan::stage_work(st);
+        if (!(work > 0)) continue;
+        plan::MeasurementSeries ms;
+        ms.varies = plan::MeasurementSeries::Varies::rows;
+        ms.phase = phase;
+        ms.precision = st.precision;
+        ms.placement_id = pkey;
+        ms.device = st.device;
+        ms.kernel = st.kernel;
+        ms.timing_boundary = st.stage_id;
+        ms.layer_index = lw.layer_index;
+        ms.cpu_threads = cpu_threads;
+        ms.dims = st.dims;
+        ms.fixed_context_pos = ctx_lo;
+        plan::MeasurementSeries::Point pt;
+        pt.rows = rows;
+        pt.context_pos = ctx_lo;
+        pt.work = work;
+        pt.min_ms = ms_for(rows);
+        pt.max_ms = pt.min_ms;
+        pt.sample_count = 4;
+        ms.points.push_back(pt);
+        std::string diag;
+        plan::insert_measurement_series(speed, ms, &diag);
       }
     }
   };
@@ -159,11 +168,26 @@ inline plan::SpeedTable l3_speed_with_fixed_costs(uint64_t version = 1) {
 // compute stages still need their own samples.
 inline plan::SpeedTable l3_speed_with_rates(uint64_t version = 1) {
   plan::SpeedTable s = l3_speed_with_fixed_costs(version);
-  const plan::SpeedTableValue rate{1.6e7, plan::TimeCountedBy::measurement, 4, "pcie", false};
-  s.pcie.h2d_pinned.push_back({1.0 * (1 << 20), rate});
-  s.pcie.h2d_pageable.push_back({1.0 * (1 << 20), rate});
-  s.pcie.d2h_pinned.push_back({1.0 * (1 << 20), rate});
-  s.pcie.d2h_pageable.push_back({1.0 * (1 << 20), rate});
+  // Fix 5: transfer points live in the ONE canonical series store (no
+  // PcieRates). One 1 MB point per PCIe lane at 1.6e7 bytes/ms (measured, 4
+  // samples).
+  for (const auto dev : {interfaces::WorkStage::Device::pcie_h2d, interfaces::WorkStage::Device::pcie_d2h}) {
+    for (const auto mem : {plan::HostMemoryClass::pinned, plan::HostMemoryClass::pageable}) {
+      plan::MeasurementSeries lane;
+      lane.varies = plan::MeasurementSeries::Varies::bytes;
+      lane.device = dev;
+      lane.host_memory_class = mem;
+      plan::MeasurementSeries::Point pt;
+      pt.bytes = 1.0 * (1 << 20);
+      pt.work = pt.bytes;
+      pt.min_ms = pt.bytes / 1.6e7;
+      pt.max_ms = pt.min_ms;
+      pt.sample_count = 4;
+      lane.points.push_back(pt);
+      std::string diag;
+      plan::insert_measurement_series(s, lane, &diag);
+    }
+  }
   s.disk_read_bytes_per_ms = {3e6, plan::TimeCountedBy::measurement, 4, "disk", false};
   s.shared_ram_bytes_per_ms = {3e7, plan::TimeCountedBy::measurement, 4, "ram", false};
   return s;
