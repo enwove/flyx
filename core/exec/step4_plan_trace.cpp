@@ -115,8 +115,17 @@ std::string format_unit_trace(const UnitTraceRecord& rec) {
      << ",\"rows\":" << rec.rows
      << ",\"context_length\":" << rec.context_length
      << ",\"draft_tokens\":" << rec.draft_tokens
-     << ",\"attention_work\":" << rec.attention_work
-     << ",\"hit\":" << (rec.hit ? "true" : "false")
+     << ",\"attention_work\":" << rec.attention_work;
+  if (!rec.requests.empty()) {
+    os << ",\"requests\":[";
+    for (size_t i = 0; i < rec.requests.size(); ++i) {
+      if (i > 0) os << ',';
+      os << "{\"context_length\":" << rec.requests[i].context_length << ",\"rows\":" << rec.requests[i].rows
+         << ",\"session\":" << rec.requests[i].session << '}';
+    }
+    os << ']';
+  }
+  os << ",\"hit\":" << (rec.hit ? "true" : "false")
      << ",\"no_plan_reason\":";
   append_json_escaped(os, rec.no_plan_reason.empty() ? "none" : rec.no_plan_reason);
   os << ",\"lookup_ns\":" << rec.lookup_ns

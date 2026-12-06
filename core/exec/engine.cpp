@@ -7031,6 +7031,18 @@ exec::PlanTableManager::PickUnitResult Engine::pick_step4_unit_plan(const plan::
   }
   const auto res = step4_table_mgr_->lookup_unit(key, scratch);
   const bool trace_on = step4_plan_trace_ && step4_plan_trace_->enabled();
+  auto compute_attention_work = [](const plan::WorkKey& k) -> double {
+    if (!k.requests.empty()) {
+      double aw = 0.0;
+      for (const auto& rq : k.requests) {
+        aw += double(rq.rows) * double(std::max<int64_t>(0, rq.context_length)) +
+              double(rq.rows) * double(rq.rows + 1) / 2.0;
+      }
+      return aw;
+    }
+    return double(k.rows) * double(std::max<int64_t>(0, k.context_length)) +
+           double(k.rows) * double(k.rows + 1) / 2.0;
+  };
   if (res.picked.no_plan != plan::NoPlanReason::none) {
     const char* why = plan::no_plan_reason_name(res.picked.no_plan);
     log::error("flyx: Step 4 unit %llu lookup refused: %s (rows=%d ctx=%lld)",
@@ -7043,7 +7055,8 @@ exec::PlanTableManager::PickUnitResult Engine::pick_step4_unit_plan(const plan::
       rec.rows = key.rows;
       rec.context_length = static_cast<int>(key.context_length);
       rec.draft_tokens = draft_tokens;
-      rec.attention_work = key.attention_work;
+      rec.attention_work = compute_attention_work(key);
+      rec.requests.assign(key.requests.begin(), key.requests.end());
       rec.hit = false;
       rec.no_plan_reason = why;
       rec.lookup_ns = res.lookup_ns;
@@ -7053,39 +7066,60 @@ exec::PlanTableManager::PickUnitResult Engine::pick_step4_unit_plan(const plan::
     }
     return res;
   }
-  if (trace_on && res.table && scratch.cell) {
-    step4_plan_trace_->write_lookup(*res.table, key.kind, static_cast<int>(key.context_length), key.rows, key,
-                                    *scratch.cell, res.lookup_ns / 1000.0, &scratch);
+  if (trace_on && res.table) {
+    if (scratch.cell) {
+      step4_plan_trace_->write_lookup(*res.table, key.kind, static_cast<int>(key.context_length), key.rows, key,
+                                      *scratch.cell, res.lookup_ns / 1000.0, &scratch);
+    }
     exec::UnitTraceRecord rec;
     rec.unit_id = unit_id;
     rec.batch = key.kind;
     rec.rows = key.rows;
     rec.context_length = static_cast<int>(key.context_length);
     rec.draft_tokens = draft_tokens;
-    rec.attention_work = key.attention_work;
+    rec.attention_work = compute_attention_work(key);
+    rec.requests.assign(key.requests.begin(), key.requests.end());
     rec.hit = true;
     rec.no_plan_reason = "none";
     rec.lookup_ns = res.lookup_ns;
-    rec.cell_rows_lo = scratch.cell->rows_lo;
-    rec.cell_rows_hi = scratch.cell->rows_hi;
-    rec.cell_ctx_lo = scratch.cell->ctx_lo;
-    rec.cell_ctx_hi = scratch.cell->ctx_hi;
+    if (scratch.cell) {
+      rec.cell_rows_lo = scratch.cell->rows_lo;
+      rec.cell_rows_hi = scratch.cell->rows_hi;
+      rec.cell_ctx_lo = scratch.cell->ctx_lo;
+      rec.cell_ctx_hi = scratch.cell->ctx_hi;
+      rec.runner_up_hi = scratch.cell->runner_up_hi;
+      rec.runner_up_lo = scratch.cell->runner_up_lo;
+      if (scratch.cell->survivors.size() > 1) {
+        const int ru_idx = (scratch.picked_survivor_index == 0) ? 1 : 0;
+        rec.runner_up_plan = scratch.cell->survivors[size_t(ru_idx)].plan;
+        rec.runner_up_reason = "evaluated higher total ms in K-survivor cell";
+      } else if (!scratch.cell->dropped.empty()) {
+        rec.runner_up_plan = scratch.cell->dropped[0].plan;
+        rec.runner_up_reason = scratch.cell->dropped[0].reason.empty() ? "dominated at both corners (price_lo > best_hi)"
+                                                                       : scratch.cell->dropped[0].reason;
+      }
+    } else {
+      rec.cell_rows_lo = key.rows;
+      rec.cell_rows_hi = key.rows;
+      int best_other = -1;
+      for (size_t i = 0; i < scratch.evaluated.size(); ++i) {
+        if (int(i) == scratch.picked_survivor_index || !scratch.evaluated[i].ok) continue;
+        if (best_other < 0 || scratch.evaluated[i].total_ms < scratch.evaluated[size_t(best_other)].total_ms) {
+          best_other = int(i);
+        }
+      }
+      if (best_other >= 0 && scratch.evaluated[size_t(best_other)].plan) {
+        rec.runner_up_plan = *scratch.evaluated[size_t(best_other)].plan;
+        rec.runner_up_lo = scratch.evaluated[size_t(best_other)].total_ms;
+        rec.runner_up_hi = scratch.evaluated[size_t(best_other)].total_ms;
+        rec.runner_up_reason = "evaluated higher total ms from exact fused RequestShape geometry";
+      }
+    }
     rec.chosen_plan = *res.picked.plan;
     rec.priced_move_out_ms = scratch.picked_move_out_ms;
     rec.priced_pass_ms = scratch.picked_pass_ms;
     rec.priced_move_back_ms = scratch.picked_move_back_ms;
     rec.priced_total_ms = scratch.picked_total_ms;
-    rec.runner_up_hi = scratch.cell->runner_up_hi;
-    rec.runner_up_lo = scratch.cell->runner_up_lo;
-    if (scratch.cell->survivors.size() > 1) {
-      const int ru_idx = (scratch.picked_survivor_index == 0) ? 1 : 0;
-      rec.runner_up_plan = scratch.cell->survivors[size_t(ru_idx)].plan;
-      rec.runner_up_reason = "evaluated higher total ms in K-survivor cell";
-    } else if (!scratch.cell->dropped.empty()) {
-      rec.runner_up_plan = scratch.cell->dropped[0].plan;
-      rec.runner_up_reason = scratch.cell->dropped[0].reason.empty() ? "dominated at both corners (price_lo > best_hi)"
-                                                                     : scratch.cell->dropped[0].reason;
-    }
     step4_plan_trace_->write_unit(rec);
   }
   return res;

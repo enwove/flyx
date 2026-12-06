@@ -109,16 +109,21 @@ double BatchCostModel::fused_batch_ms(std::span<const RoundCandidate* const> ite
     if (refusal_out) *refusal_out = plan::NoPlanReason::none;
     return batch_ms(total_rows, static_cast<int>(items.size()), draft_ms);
   }
-  plan::WorkKey key;
-  key.kind = plan::BatchKind::fused_decode;
-  key.context_length = 0;
+  std::array<plan::RequestShape, FLYX_MAX_ROWS> reqs{};
+  size_t n_reqs = 0;
+  int total_rows = 0;
   for (const RoundCandidate* c : items) {
     if (!c) continue;
     const int r = c->choice.width + 1;
     if (r <= 0) continue;
-    key.rows += r;
-    key.attention_work += double(r) * double(std::max(0, c->context_length)) + double(r) * double(r + 1) / 2.0;
+    if (n_reqs >= FLYX_MAX_ROWS || total_rows + r > FLYX_MAX_ROWS) {
+      if (refusal_out) *refusal_out = plan::NoPlanReason::launch_too_wide;
+      return -1.0;
+    }
+    reqs[n_reqs++] = plan::RequestShape{std::max(0, c->context_length), r, c->session};
+    total_rows += r;
   }
+  const plan::WorkKey key = plan::make_work_key(std::span<const plan::RequestShape>(reqs.data(), n_reqs));
   const plan::PickedPlan picked = plan::pick_offload_plan(*fused_table_, key, scratch);
   if (picked.no_plan != plan::NoPlanReason::none) {
     if (refusal_out) *refusal_out = picked.no_plan;

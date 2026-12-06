@@ -906,6 +906,20 @@ bool Scheduler::launch_rounds() {
     r->gen->set_batched(true);
     if (!r->gen->done() && r->gen->in_rounds() && !r->gen->round_ready()) return false;
   }
+  std::shared_ptr<const plan::PlanTable> fused_tbl;
+  if (plan::use_new_planner() && engine_ && engine_->plan_table_manager()) {
+    fused_tbl = engine_->plan_table_manager()->current_table(plan::BatchKind::fused_decode);
+  }
+  if (fused_tbl) {
+    batch_cost_.attach_fused_plan_table(fused_tbl);
+    if (fused_tbl.get() != last_fused_table_ptr_) {
+      fused_tbl->init_scratch(batch_pick_scratch_);
+      last_fused_table_ptr_ = fused_tbl.get();
+    }
+  } else {
+    batch_cost_.clear_fused_plan_table();
+    last_fused_table_ptr_ = nullptr;
+  }
   batch_ready_.clear();
   size_t idx = 0;
   for (auto& r : running_) {
@@ -914,20 +928,17 @@ bool Scheduler::launch_rounds() {
     batch_cands_[idx].clear();
     if (r->gen->round_candidates(&batch_cands_[idx])) {
       const int ctx_pos = r->gen->session() ? static_cast<int>(r->gen->session()->resident_tokens()) : 0;
-      for (auto& cand : batch_cands_[idx]) cand.context_length = ctx_pos;
+      const uint64_t sess_idx = (fused_tbl && fused_tbl->baked.has_session_kv_layout(idx)) ? uint64_t(idx) : 0ull;
+      for (auto& cand : batch_cands_[idx]) {
+        cand.context_length = ctx_pos;
+        cand.session = sess_idx;
+      }
       batch_ready_.push_back(r->gen.get());
       ++idx;
     }
   }
   if (idx == 0) return false;
   batch_cands_.resize(idx);
-  if (plan::use_new_planner() && engine_ && engine_->plan_table_manager() &&
-      engine_->plan_table_manager()->current_table(plan::BatchKind::fused_decode)) {
-    batch_cost_.attach_fused_plan_table(
-        engine_->plan_table_manager()->current_table(plan::BatchKind::fused_decode));
-  } else {
-    batch_cost_.clear_fused_plan_table();
-  }
   plan::NoPlanReason batch_refusal = plan::NoPlanReason::none;
   const auto batches = plan_batches(batch_cost_, batch_cands_, &batch_pick_scratch_, &batch_refusal);
   if (batch_refusal != plan::NoPlanReason::none) {
