@@ -815,7 +815,7 @@ class Engine {
   // next candidate on OOM. Holds the borrow and session admission locks.
   // The quote a borrow attempt bills (fresh table, explicit source layout),
   // and the L4 backend wiring a borrow or return move runs on.
-  std::optional<plan::MemoryTable> make_borrow_table(const flyx_seq_layout& layout, int anchor_experts,
+  std::optional<plan::MemoryTable> make_borrow_table(const plan::QuoteRequest& qr, int anchor_experts,
                                                    bool zero_workspace, std::string* err);
   SettleAttempt settle_borrow_via_l4_locked(bool another_request_open, int rows, std::string* note);
   // L2 identity helpers for borrow quotes (identity only: the table computes

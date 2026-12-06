@@ -165,7 +165,6 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
   const bool perform_move = is_settle ? !req.another_request_open : req.move_requested;
   const std::function<bool()> barrier_cb =
       applying_path ? backend.barrier_held : std::function<bool()>([] { return true; });
-  if (!barrier_cb()) return rejected("sole-request barrier lost during apply: nothing moved");
 
   std::string apply_err;
   bool handled = false;
@@ -417,6 +416,8 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
           }
           std::optional<MemoryNeeded::CandidateQuote::MemoryToReserve> confirm_need;
           uint64_t peak_device_need = 0;
+          uint64_t pre_shrink_need = 0;
+          uint64_t post_shrink_avail = *confirm->device_free;
           if (!is_settle && req.reservation.pre_open) {
             if (confirm->committed_sessions < 1) {
               if (refuse_reason) *refuse_reason = "pre-open confirmed snapshot missing committed load session";
@@ -459,6 +460,7 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
             const uint64_t fence = std::max(req.reservation.return_bytes, confirm_need->return_fence);
             const uint64_t dev_adm = std::max(req.reservation.device_bytes, confirm_need->device_admission);
             peak_device_need = sat_add(dev_adm, fence);
+            pre_shrink_need = peak_device_need;
           } else {
             if (!q.upload_bytes.has_value()) {
               if (refuse_reason) {
@@ -469,13 +471,18 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
             }
             confirm_need = q.memory_to_reserve(refuse_reason);
             if (!confirm_need) return false;
-            const uint64_t inc =
-                sat_add(*q.upload_bytes, sat_add(confirm_need->new_workspace_bytes, confirm_need->session_growth_bytes));
+            pre_shrink_need = sat_add(*q.upload_bytes, confirm_need->session_growth_bytes);
+            const uint64_t inc = sat_add(pre_shrink_need, confirm_need->new_workspace_bytes);
             const uint64_t fence =
                 is_settle ? 0 : std::max(req.reservation.return_bytes, confirm_need->return_fence);
+            if (is_settle) pre_shrink_need = inc;
             peak_device_need = sat_add(inc, fence);
+            if (!is_settle && q.borrow_target.has_value() && *confirm->device_free != UINT64_MAX) {
+              post_shrink_avail = sat_add(*confirm->device_free, q.download_bytes.value_or(0));
+            }
           }
-          if (*confirm->device_free != UINT64_MAX && peak_device_need > *confirm->device_free) {
+          if (*confirm->device_free != UINT64_MAX &&
+              (pre_shrink_need > *confirm->device_free || peak_device_need > post_shrink_avail)) {
             if (refuse_reason) {
               *refuse_reason = is_settle ? "settle confirmed incremental peak device headroom short"
                                          : (req.reservation.pre_open

@@ -133,23 +133,24 @@ inline plan::MemoryTable::ObservedCandidateSizing observe_candidate(
   if (has_ple && prov.ple_quote) obs.ple_quote = prov.ple_quote(req);
   if (has_vision && prov.vision_quote) obs.vision_quote = prov.vision_quote(req);
 
-  if (!req.pre_open && req.current_candidate_id.has_value() && !req.current_candidate_id->empty()) {
+  if (!req.pre_open && req.source_layout.has_value() && req.current_candidate_id.has_value() &&
+      !req.current_candidate_id->empty()) {
     int pl = 0, pe = 0, pd = 0, ph = 0, ps = 0, pr = 0;
     interfaces::PrefillOrder po = interfaces::PrefillOrder::pass_by_pass;
     interfaces::ColdExpertPath pc = interfaces::ColdExpertPath::gpu_reads_ram;
     std::optional<std::string> pb;
     if (detail::parse_prior_candidate_id(*req.current_candidate_id, &pl, &pe, &pd, &ph, &ps, &po, &pc, &pb, &pr)) {
       plan::QuoteRequest prior_req = req;
+      prior_req.layout = *req.source_layout;
       prior_req.gpu_layers = pl;
       prior_req.gpu_experts_per_layer = pe;
-      prior_req.layout.device_positions = pd;
       prior_req.kv_full_precision_rows = ps;
-      prior_req.layout.strata_from = ps;
       prior_req.order = po;
       prior_req.cold_path = pc;
       prior_req.borrow_target = pb;
       prior_req.rows_per_pass = pr;
       prior_req.current_candidate_id = std::nullopt;
+      prior_req.source_layout = std::nullopt;
       if (prov.main_model_memory) obs.prior_main_model_memory = prov.main_model_memory(prior_req);
       if (prov.seq_size) obs.prior_seq_size = prov.seq_size(prior_req);
       if (has_mtp && prov.mtp_quote) obs.prior_mtp_quote = prov.mtp_quote(prior_req);

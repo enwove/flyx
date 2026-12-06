@@ -1927,7 +1927,8 @@ int main() {
         const auto r = is_move ? plan::apply_candidate(build_req(q_right_src, true), b)
                                : plan::settle_return(build_req(q_right_src, false), b);
         check(r.status == plan::ApplyStatus::rejected && !*moved &&
-                  r.reason.find("headroom short") != std::string::npos,
+                  (r.reason.find("headroom short") != std::string::npos ||
+                   r.reason.find("insufficient live VRAM") != std::string::npos),
               is_move ? "Round 6 correct-source apply_candidate refuses headroom 100+20 > 50"
                       : "Round 6 correct-source settle_return refuses headroom 100 > 50");
       }
@@ -3281,8 +3282,20 @@ int main() {
         s.pageable_host_budget = 16ull << 30;
         return s;
       };
+      const std::string cur_id = "L1/E0/D2048/H0/S0/R512";
+      plan::QuoteRequest qr;
+      qr.layout = {8192, 2048, FLYX_KV_AUTO, 2, 0, 0};
+      qr.source_layout = qr.layout;
+      qr.gpu_layers = 1;
+      qr.gpu_experts_per_layer = 0;
+      qr.rows_per_pass = 1024;
+      qr.kv_full_precision_rows = 0;
+      qr.committed_sessions = 1;
+      qr.current_candidate_id = cur_id;
+      qr.return_bytes = 50;
+
       auto make_b6_table = [&]() {
-        plan::MemoryTable::Backend be;
+        test::FakeSizingProvider be;
         be.main_model_memory = [](const plan::QuoteRequest&) -> std::optional<plan::MemoryTable::MainModelMemory> {
           plan::MemoryTable::MainModelMemory m;
           m.device_bytes = 200;
@@ -3306,20 +3319,9 @@ int main() {
         w.layer = 0;
         w.expert = -1;
         w.kind = plan::MemoryEntry::Kind::whole_layer;
-        return plan::MemoryTable(std::move(be), {w});
+        std::vector<plan::MemoryEntry> entries{w};
+        return plan::MemoryTable(test::observe_for_requests(be, {qr}, entries), std::move(entries));
       };
-
-      const std::string cur_id = "L1/E0/D2048/H0/S0/R512";
-      plan::QuoteRequest qr;
-      qr.layout = {8192, 2048, FLYX_KV_AUTO, 2, 0, 0};
-      qr.source_layout = qr.layout;
-      qr.gpu_layers = 1;
-      qr.gpu_experts_per_layer = 0;
-      qr.rows_per_pass = 1024;
-      qr.kv_full_precision_rows = 0;
-      qr.committed_sessions = 1;
-      qr.current_candidate_id = cur_id;
-      qr.return_bytes = 50;
 
       // Direct quote-time L2 check under tc.free_pinned.
       plan::MemoryTable tbl_direct = make_b6_table();
@@ -3548,6 +3550,7 @@ int main() {
     r_post.rows_per_pass = 1024;
     r_post.committed_sessions = 1;
     r_post.current_candidate_id = cur_id;
+    r_post.source_layout = r_post.layout;
     r_post.return_bytes = fence_512;
     r_post.layout.max_ctx = 8192;
     r_post.layout.device_positions = 2048;
@@ -3771,6 +3774,7 @@ int main() {
       qr_pin.rows_per_pass = 1024;
       qr_pin.committed_sessions = 1;
       qr_pin.current_candidate_id = prior_pin_id;
+      qr_pin.source_layout = qr_pin.layout;
       qr_pin.return_bytes = 20;
       qr_pin.layout.max_ctx = 8192;
       qr_pin.layout.device_positions = 2048;

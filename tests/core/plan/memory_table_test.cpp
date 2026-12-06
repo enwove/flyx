@@ -97,6 +97,23 @@ struct SnapTable {
   std::function<std::optional<flyx::plan::MemoryTable::AvailableMemory>()> snap_fn;
   std::vector<int> demoted_ids;
   flyx::plan::MemoryTable mt;
+  mutable flyx::plan::MemoryTable::ObservedSizing cached_obs;
+  mutable std::vector<std::pair<std::string, flyx::plan::QuoteRequest>> observed_sources;
+  const flyx::plan::QuoteRequest* find_observed_source(const std::string& cid) const {
+    for (const auto& kv : observed_sources) {
+      if (kv.first == cid) return &kv.second;
+    }
+    return nullptr;
+  }
+  void record_observed_source(const std::string& cid, const flyx::plan::QuoteRequest& req) const {
+    for (auto& kv : observed_sources) {
+      if (kv.first == cid) {
+        kv.second = req;
+        return;
+      }
+    }
+    observed_sources.emplace_back(cid, req);
+  }
   SnapTable(SnapBackend be, std::vector<flyx::plan::MemoryEntry> entries = {},
             flyx::plan::MemorySizeCalculator shape = {}, std::vector<int> demoted = {},
             bool shadow_only = false)
@@ -118,19 +135,64 @@ struct SnapTable {
     for (int id : extra_demoted) {
       if (std::find(dm.begin(), dm.end(), id) == dm.end()) dm.push_back(id);
     }
-    mt.set_observed_sizing(flyx::test::observe_for_requests(prov, reqs, mt.entries(), dm, support_layout));
+    std::vector<flyx::plan::QuoteRequest> expanded = reqs;
+    for (const auto& r : reqs) {
+      if (!r.pre_open && !r.source_layout.has_value() && r.current_candidate_id.has_value()) {
+        if (const auto* src = find_observed_source(*r.current_candidate_id)) expanded.push_back(*src);
+      }
+    }
+    auto batch = flyx::test::observe_for_requests(prov, expanded, mt.entries(), dm, support_layout);
+    cached_obs.weight_buffer_slots = batch.weight_buffer_slots;
+    if (batch.has_supported_candidates) {
+      cached_obs.has_supported_candidates = true;
+      cached_obs.supported_candidates = std::move(batch.supported_candidates);
+    }
+    auto same_layout = [](const flyx_seq_layout& x, const flyx_seq_layout& y) {
+      return x.max_ctx == y.max_ctx && x.device_positions == y.device_positions && x.method == y.method &&
+             x.method_arg == y.method_arg && x.copy_host == y.copy_host && x.strata_from == y.strata_from;
+    };
+    for (auto& cand : batch.candidates) {
+      bool replaced = false;
+      for (auto& prev : cached_obs.candidates) {
+        const auto& a = prev.request;
+        const auto& b = cand.request;
+        const bool same_src =
+            a.source_layout.has_value() == b.source_layout.has_value() &&
+            (!a.source_layout.has_value() || same_layout(*a.source_layout, *b.source_layout));
+        if (a.gpu_layers == b.gpu_layers && a.gpu_experts_per_layer == b.gpu_experts_per_layer &&
+            a.rows_per_pass == b.rows_per_pass && a.kv_full_precision_rows == b.kv_full_precision_rows &&
+            a.order == b.order && a.cold_path == b.cold_path && a.borrow_target == b.borrow_target &&
+            a.committed_sessions == b.committed_sessions && a.pre_open == b.pre_open &&
+            a.current_candidate_id == b.current_candidate_id && same_src &&
+            same_layout(a.layout, b.layout)) {
+          prev = cand;
+          replaced = true;
+          break;
+        }
+      }
+      if (!replaced) cached_obs.candidates.push_back(std::move(cand));
+    }
+    mt.set_observed_sizing(cached_obs);
   }
   std::optional<flyx::plan::MemoryTable::ObservedCandidateSizing> observe_issued(const std::string& qid) const {
     const auto req = mt.issued_request_for(qid);
     if (!req) return std::nullopt;
-    return flyx::test::observe_candidate(prov, *req, mt.entries(), demoted_ids);
+    flyx::plan::QuoteRequest r = *req;
+    if (!r.pre_open && !r.source_layout.has_value() && r.current_candidate_id.has_value()) {
+      if (const auto* src = find_observed_source(*r.current_candidate_id)) r.source_layout = src->layout;
+    }
+    return flyx::test::observe_candidate(prov, r, mt.entries(), demoted_ids);
   }
   std::optional<flyx::plan::MemoryNeeded> memory_needed(const flyx::plan::QuoteRequest& req, std::string* r) const {
     auto s1 = snap();
     if (!s1) return mt.memory_needed(req, s1, r);
     observe_reqs({req}, {}, req.layout);
     auto s2 = snap();
-    return mt.memory_needed(req, s1, r, &s2);
+    auto out = mt.memory_needed(req, s1, r, &s2);
+    if (out) {
+      for (const auto& c : out->candidates) record_observed_source(c.candidate_id, req);
+    }
+    return out;
   }
   template <class... Args>
   auto issue_rank_quote(Args&&... args) const {
@@ -142,7 +204,9 @@ struct SnapTable {
       std::optional<uint64_t> ldf = std::nullopt, std::optional<uint64_t> lpf = std::nullopt,
       std::optional<uint64_t> lpgf = std::nullopt, std::optional<int> ov = std::nullopt) const {
     const auto before = snap();
-    const auto sizing = before ? observe_issued(qid) : std::nullopt;
+    const auto observed = before ? observe_issued(qid) : std::nullopt;
+    std::optional<flyx::plan::MemoryTable::BoundSizing> sizing;
+    if (observed) sizing = flyx::plan::MemoryTable::BoundSizing{before->sizing_inputs(), *observed};
     const auto after = snap();
     return mt.check_plan(qv, qid, bar, before, err, is_settle, fence, ldf, lpf, lpgf, ov,
                          after ? &after : nullptr, sizing ? &*sizing : nullptr);
@@ -154,7 +218,9 @@ struct SnapTable {
       std::optional<uint64_t> ldf = std::nullopt, std::optional<uint64_t> lpf = std::nullopt,
       std::optional<uint64_t> lpgf = std::nullopt, std::optional<int> ov = std::nullopt) const {
     const auto before = snap();
-    const auto sizing = before ? observe_issued(qid) : std::nullopt;
+    const auto observed = before ? observe_issued(qid) : std::nullopt;
+    std::optional<flyx::plan::MemoryTable::BoundSizing> sizing;
+    if (observed) sizing = flyx::plan::MemoryTable::BoundSizing{before->sizing_inputs(), *observed};
     const auto after = snap();
     return mt.apply_plan(qv, qid, bar, fn, before, err, is_settle, fence, ldf, lpf, lpgf, ov,
                          after ? &after : nullptr, sizing ? &*sizing : nullptr);
@@ -4235,7 +4301,8 @@ int main() {
       req_c2.current_candidate_id = "L1/E0/D2048/H0/S0/R512";
       req_c2.source_layout = req_c2.layout;
       req_c2.return_bytes = 100;
-      const auto qc2 = tbl_c2.memory_needed(req_c2, &err);
+      std::string qerr_c2;
+      const auto qc2 = tbl_c2.memory_needed(req_c2, &qerr_c2);
       check(qc2.has_value(), "Backlog #2: 200 free, 100 upload, 20 workspace, 100 return fence quotes");
       if (qc2) {
         const auto& cand = qc2->candidates[0];
@@ -4258,7 +4325,7 @@ int main() {
               "Backlog #2: apply_plan refuses 220 > 200 before the move callback (" + apply_err + ")");
         // At 220 free both entries admit, and apply_plan runs the callback exactly once.
         dyn_free = 220;
-        const auto qc2_ok = tbl_c2.memory_needed(req_c2, &err);
+        const auto qc2_ok = tbl_c2.memory_needed(req_c2, &qerr_c2);
         check(qc2_ok.has_value(), "Backlog #2: quotes cleanly at 220 free");
         if (qc2_ok) {
           const auto& ok_cand = qc2_ok->candidates[0];
@@ -4373,8 +4440,9 @@ int main() {
       src_req.layout.copy_host = 1;
       src_req.return_bytes = 0;
       std::string same_id = "L1/E0/D2048/H0/S0/R1024";
+      std::string serr_b3;
       if (quote_source_first) {
-        const auto sq = tbl_b3.memory_needed(src_req, &derr);
+        const auto sq = tbl_b3.memory_needed(src_req, &serr_b3);
         check(sq.has_value(), "Blocking 3: source layout quotes");
         if (sq) same_id = sq->candidates[0].candidate_id;
       }

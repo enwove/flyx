@@ -2292,7 +2292,7 @@ std::optional<plan::MemoryTable::AvailableMemory> Engine::borrow_live_room() con
   return s;
 }
 
-std::optional<plan::MemoryTable> Engine::make_borrow_table(const flyx_seq_layout& layout, int anchor_experts,
+std::optional<plan::MemoryTable> Engine::make_borrow_table(const plan::QuoteRequest& qr, int anchor_experts,
                                                          bool zero_workspace, std::string* err) {
   auto refuse = [&](const std::string& reason) -> std::optional<plan::MemoryTable> {
     if (err) *err = reason;
@@ -2313,7 +2313,7 @@ std::optional<plan::MemoryTable> Engine::make_borrow_table(const flyx_seq_layout
         me.expert = e;
         me.kind = plan::MemoryEntry::Kind::moe_expert;
         me.location = plan::MemoryLocation::gpu;
-        me.bytes = 1;  // identity only: bills come from the backend hooks below
+        me.bytes = 1;  // identity only: bills come from the backend observations below
         entries.push_back(me);
       }
     } else {
@@ -2326,15 +2326,13 @@ std::optional<plan::MemoryTable> Engine::make_borrow_table(const flyx_seq_layout
       entries.push_back(me);
     }
   }
-  plan::MemoryTable::Backend be;
-  be.resource_snapshot = [this]() -> std::optional<plan::MemoryTable::AvailableMemory> { return borrow_live_room(); };
-  be.seq_size = [this](const plan::QuoteRequest& rq) -> std::optional<flyx_seq_size> {
+  auto obs_seq_size = [this](const plan::QuoteRequest& rq) -> std::optional<flyx_seq_size> {
     if (!api_ || !api_->seq_size || !bm_) return std::nullopt;
     flyx_seq_size s{};
     if (api_->seq_size(bm_, &rq.layout, &s) != 0) return std::nullopt;
     return s;
   };
-  be.main_model_memory = [this](const plan::QuoteRequest& rq) -> std::optional<plan::MemoryTable::MainModelMemory> {
+  auto obs_main_memory = [this](const plan::QuoteRequest& rq) -> std::optional<plan::MemoryTable::MainModelMemory> {
     if (!api_ || !api_->estimate_load || !model_) return std::nullopt;
     flyx_open_options o;
     std::string opts_text;
@@ -2358,10 +2356,6 @@ std::optional<plan::MemoryTable> Engine::make_borrow_table(const flyx_seq_layout
     // did not quote. The one inconsistent aggregate (draft bytes exceeding
     // total weights) refuses.
     if (e.draft_weights_bytes > e.weights_bytes) return std::nullopt;
-    // Honest cold-expert bytes for this candidate's residency from the model
-    // description (per-expert bytes x borrowed experts x MoE layers, clamped
-    // to the quoted offload total). The remainder is general (non-expert)
-    // host weight bytes. Every byte stays backend-quoted (estimate + file).
     uint64_t cold = 0;
     {
       const flyx_model_desc& d = model_->desc();
@@ -2399,10 +2393,6 @@ std::optional<plan::MemoryTable> Engine::make_borrow_table(const flyx_seq_layout
                                     : e.offload_pinned_bytes + e.offload_pageable_bytes;
     const uint64_t general = host_total > cold ? host_total - cold : 0;
     if (general > 0) {
-      // L3-only pricing input for the borrow bill: estimate-labeled terms
-      // over the general host bytes (L4 admission never reads them; it uses
-      // byte bills). PR 4 Step B prices borrows through the L3 borrowed
-      // branch with measured traffic; until then the label stays estimate.
       using TP = plan::MemoryNeeded::CandidateQuote::Phase;
       using TU = plan::MemoryNeeded::CandidateQuote::BytesPer;
       using TS = plan::MemoryNeeded::CandidateQuote::BytesCountedBy;
@@ -2413,38 +2403,50 @@ std::optional<plan::MemoryTable> Engine::make_borrow_table(const flyx_seq_layout
     }
     return out;
   };
-  // The temporary wide plan's pass buffers (measured at that width by the
-  // load probe and prior lowerings). Settle moves need no new pass buffers:
-  // the wide plan is already freed, so they quote zero honestly.
-  be.workspace_quote = [this, zero_workspace](const plan::QuoteRequest& rq) -> std::optional<uint64_t> {
-    if (zero_workspace) return uint64_t{0};
-    const uint64_t ws = borrow_workspace_at(rq.rows_per_pass);
-    if (ws == 0) return std::nullopt;
-    return ws;
-  };
   auto weights_at = borrow_weights_fn(anchor_experts);
-  // Directional move bytes from backend-estimate-derived weights (the same
-  // source the borrow prices): shrink frees device (download), grow restores
-  // it (upload). Unknown where either split has no estimate: the quote
-  // refuses instead of guessing.
-  be.move_bytes = [weights_at, anchor_experts](
-                      const plan::QuoteRequest& rq)
-      -> std::optional<std::pair<std::optional<uint64_t>, std::optional<uint64_t>>> {
+  plan::MemoryTable::ObservedCandidateSizing obs;
+  obs.request = qr;
+  obs.seq_size = obs_seq_size(qr);
+  obs.main_model_memory = obs_main_memory(qr);
+  if (zero_workspace) {
+    obs.workspace_quote = uint64_t{0};
+  } else {
+    const uint64_t ws = borrow_workspace_at(qr.rows_per_pass);
+    if (ws > 0) obs.workspace_quote = ws;
+  }
+  {
     using Out = std::pair<std::optional<uint64_t>, std::optional<uint64_t>>;
-    const int ne = rq.gpu_experts_per_layer;
-    if (anchor_experts < 0 || ne < 0) return std::nullopt;
-    if (ne == anchor_experts) return Out{uint64_t{0}, uint64_t{0}};
-    const auto old_w = weights_at(anchor_experts);
-    const auto new_w = weights_at(ne);
-    if (!old_w || !new_w) return std::nullopt;
-    if (ne < anchor_experts) {
-      const uint64_t freed = old_w->first > new_w->first ? old_w->first - new_w->first : 0;
-      return Out{freed, uint64_t{0}};
+    const int ne = qr.gpu_experts_per_layer;
+    if (anchor_experts >= 0 && ne >= 0) {
+      if (ne == anchor_experts) {
+        obs.move_bytes = Out{uint64_t{0}, uint64_t{0}};
+      } else {
+        const auto old_w = weights_at(anchor_experts);
+        const auto new_w = weights_at(ne);
+        if (old_w && new_w) {
+          if (ne < anchor_experts) {
+            const uint64_t freed = old_w->first > new_w->first ? old_w->first - new_w->first : 0;
+            obs.move_bytes = Out{freed, uint64_t{0}};
+          } else {
+            const uint64_t back = new_w->first > old_w->first ? new_w->first - old_w->first : 0;
+            obs.move_bytes = Out{uint64_t{0}, back};
+          }
+        }
+      }
     }
-    const uint64_t back = new_w->first > old_w->first ? new_w->first - old_w->first : 0;
-    return Out{uint64_t{0}, back};
-  };
-  return plan::MemoryTable(std::move(be), std::move(entries));
+  }
+  if (!qr.pre_open && qr.current_candidate_id.has_value() && anchor_experts >= 0) {
+    plan::QuoteRequest prior_rq = qr;
+    if (qr.source_layout.has_value()) prior_rq.layout = *qr.source_layout;
+    prior_rq.gpu_experts_per_layer = anchor_experts;
+    prior_rq.current_candidate_id = std::nullopt;
+    prior_rq.source_layout = std::nullopt;
+    obs.prior_seq_size = obs_seq_size(prior_rq);
+    obs.prior_main_model_memory = obs_main_memory(prior_rq);
+  }
+  plan::MemoryTable::ObservedSizing observed;
+  observed.candidates.push_back(std::move(obs));
+  return plan::MemoryTable(std::move(observed), std::move(entries));
 }
 
 bool Engine::borrow_isolated(std::string* reason) const {
@@ -2531,12 +2533,6 @@ Engine::BorrowAttempt Engine::begin_prefill_borrow_locked(Session& s, int from, 
   for (const auto& cand : choice.candidates) {
     const uint64_t quoted_ws = borrow_workspace_at(cand.rows);
     if (quoted_ws == 0) continue;  // unmeasured width: never guessed
-    std::string table_err;
-    auto table = make_borrow_table(layout, base_experts, /*zero_workspace=*/false, &table_err);
-    if (!table) {
-      if (opt_.verbose) log::info("flyx: prefill borrow skipped: %s", table_err.c_str());
-      return BorrowAttempt::kNotApplied;
-    }
     plan::QuoteRequest qr;
     qr.layout = layout;
     qr.source_layout = layout;  // layouts never change across a borrow: the prior binds this source, never the dest
@@ -2550,8 +2546,16 @@ Engine::BorrowAttempt Engine::begin_prefill_borrow_locked(Session& s, int from, 
     qr.borrow_target = std::string("borrow");
     qr.current_candidate_id = base_id;
     qr.return_bytes = cand.borrow_bytes;
+    std::string table_err;
+    auto table = make_borrow_table(qr, base_experts, /*zero_workspace=*/false, &table_err);
+    if (!table) {
+      if (opt_.verbose) log::info("flyx: prefill borrow skipped: %s", table_err.c_str());
+      return BorrowAttempt::kNotApplied;
+    }
     std::string quote_err;
-    auto quoted = table->memory_needed(qr, &quote_err);
+    const auto snap_before = borrow_live_room();
+    const auto snap_after = borrow_live_room();
+    auto quoted = table->memory_needed(qr, snap_before, &quote_err, snap_after ? &snap_after : nullptr);
     if (opt_.verbose && (!quoted || quoted->candidates.empty()))
       log::info("flyx: prefill borrow %d rows unquotable: %s", cand.rows, quote_err.c_str());
     if (!quoted || quoted->candidates.empty()) continue;  // backend cannot bill this width: try narrower
@@ -2562,7 +2566,11 @@ Engine::BorrowAttempt Engine::begin_prefill_borrow_locked(Session& s, int from, 
       while (api_->ready(s.seq()) == 0) os::sleep_us(50);
     }
     std::string check_err;
-    if (!table->check_plan(q.quote_version, q.quote_id, barrier, &check_err)) {
+    const auto chk_before = borrow_live_room();
+    const auto chk_after = borrow_live_room();
+    if (!table->check_plan(q.quote_version, q.quote_id, barrier, chk_before, &check_err, false, std::nullopt,
+                           std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+                           chk_after ? &chk_after : nullptr)) {
       if (opt_.verbose) log::info("flyx: prefill borrow %d rows pre-check refused: %s", cand.rows, check_err.c_str());
       continue;  // try narrower
     }
@@ -2893,6 +2901,7 @@ Engine::BorrowAttempt Engine::begin_prefill_borrow_locked(Session& s, int from, 
       snap.device_free = room->free_vram;
       snap.host_pinned_free = room->pinned_host_budget;
       snap.host_pageable_free = room->pageable_host_budget;
+      snap.host_total_free = room->total_host_budget;
       snap.committed_sessions = 1;
       return snap;
     };
@@ -3051,11 +3060,6 @@ Engine::SettleAttempt Engine::settle_borrow_via_l4_locked(bool another_request_o
   const int settle_rows = borrow_.applied_base_rows > 0 ? borrow_.applied_base_rows : rows;
   const int layers = borrow_weight_layers();
   if (layers <= 0) return SettleAttempt::kDeferred;
-  std::string table_err;
-  // A settle needs no new pass buffers (the wide plan is already freed), so
-  // the workspace quotes zero honestly instead of billing the shared buffers.
-  auto table = make_borrow_table(layout, borrow_.current_experts, /*zero_workspace=*/true, &table_err);
-  if (!table) return SettleAttempt::kDeferred;
   plan::QuoteRequest qr;
   qr.layout = layout;
   qr.source_layout = layout;  // borrower's recorded source layout, never incoming session's
@@ -3069,8 +3073,15 @@ Engine::SettleAttempt Engine::settle_borrow_via_l4_locked(bool another_request_o
   qr.borrow_target = std::nullopt;
   qr.current_candidate_id = borrowed_id;
   qr.return_bytes = fence;
+  std::string table_err;
+  // A settle needs no new pass buffers (the wide plan is already freed), so
+  // the workspace quotes zero honestly instead of billing the shared buffers.
+  auto table = make_borrow_table(qr, borrow_.current_experts, /*zero_workspace=*/true, &table_err);
+  if (!table) return SettleAttempt::kDeferred;
   std::string quote_err;
-  auto quoted = table->memory_needed(qr, &quote_err);
+  const auto snap_before = borrow_live_room();
+  const auto snap_after = borrow_live_room();
+  auto quoted = table->memory_needed(qr, snap_before, &quote_err, snap_after ? &snap_after : nullptr);
   if (!quoted || quoted->candidates.empty()) return SettleAttempt::kDeferred;
   const plan::MemoryNeeded::CandidateQuote& q = quoted->candidates.front();
 
@@ -3198,6 +3209,7 @@ Engine::SettleAttempt Engine::settle_borrow_via_l4_locked(bool another_request_o
     snap.device_free = room->free_vram;
     snap.host_pinned_free = room->pinned_host_budget;
     snap.host_pageable_free = room->pageable_host_budget;
+    snap.host_total_free = room->total_host_budget;
     snap.committed_sessions = 1;
     return snap;
   };
