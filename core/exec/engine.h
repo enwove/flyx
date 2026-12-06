@@ -704,8 +704,12 @@ class Engine {
   bool new_planner_active() const { return new_planner_.initialized; }
   const plan::ChosenCandidate& new_planner_active_candidate() const { return new_planner_.active; }
   uint64_t new_planner_epoch() const { return new_planner_.epoch; }
-  const std::optional<plan::MemoryReservation>& new_planner_deferred_return() const {
-    return new_planner_.deferred_return_fence;
+  std::optional<plan::MemoryReservation> new_planner_deferred_return() const {
+    return new_planner_.deferred_return ? std::optional<plan::MemoryReservation>(new_planner_.deferred_return->fence)
+                                        : std::nullopt;
+  }
+  uint64_t new_planner_deferred_return_fence_bytes() const {
+    return deferred_return_fence_bytes_.load(std::memory_order_acquire);
   }
 
   bool plan_move(Session& s, const PlanEstimate& target, const std::vector<int32_t>& next, const std::string& why,
@@ -1228,12 +1232,29 @@ class Engine {
     int vquant_abi = 0;
     int dw_abi = 0;
     std::string open_opts_text;
-    std::optional<plan::MemoryReservation> deferred_return_fence;
-    std::optional<plan::MemoryNeeded::CandidateQuote> deferred_return_quote;
-    std::optional<flyx_seq_layout> deferred_source_layout;
+    struct DeferredReturn {
+      plan::MemoryReservation fence;
+      plan::MemoryNeeded::CandidateQuote source_quote;
+      plan::MemoryNeeded::CandidateQuote target_quote;
+      plan::ChosenCandidate source_active;
+      plan::ChosenCandidate target_active;
+      flyx_seq_layout source_layout{};
+      flyx_seq_layout target_layout{};
+      std::vector<int32_t> source_kv_dev_pos;
+      std::vector<int32_t> source_kv_copy_host;
+      std::vector<int32_t> target_kv_dev_pos;
+      std::vector<int32_t> target_kv_copy_host;
+      std::vector<plan::LayerResidency> source_layer_residency;
+      std::vector<plan::LayerResidency> target_layer_residency;
+      int source_rows_per_pass = 0;
+      int target_rows_per_pass = 0;
+      std::vector<int32_t> target_next_tokens;
+    };
+    std::optional<DeferredReturn> deferred_return;
     std::optional<flyx_memory_info> last_verified_memory;
   };
   NewPlannerState new_planner_;
+  std::atomic<uint64_t> deferred_return_fence_bytes_{0};
   std::optional<plan::MemoryTable::AvailableMemory> new_planner_live_available(bool has_device_budget) const;
   std::vector<int32_t> new_planner_layer_experts(int cap, const std::vector<plan::LayerResidency>& layers,
                                                    int max_experts, const std::vector<NewPlannerLayerMeta>& meta) const;

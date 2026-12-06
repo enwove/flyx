@@ -6673,13 +6673,16 @@ bool Engine::reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* h
     return false;
   }
   // Track D rule 4 (admission never spends return space): while a borrow
-  // return is due, the L2-quoted return fence stays out of session admission
-  // (the old ws_lease hold, now a quote-bound refusal). Spending it would
-  // strand the return with no provable peak.
-  if (borrow_return_due()) {
-    const uint64_t fence = borrow_.return_fence_bytes.load(std::memory_order_acquire);
+  // or deferred replacement return is due, the L2-quoted return fence stays
+  // out of session admission. Spending it would strand the return with no
+  // provable peak.
+  const uint64_t borrow_fence = borrow_return_due() ? borrow_.return_fence_bytes.load(std::memory_order_acquire) : 0;
+  const uint64_t p7_fence =
+      new_planner_.initialized ? deferred_return_fence_bytes_.load(std::memory_order_acquire) : 0;
+  const uint64_t fence = std::max(borrow_fence, p7_fence);
+  if (fence > 0) {
     const uint64_t avail = ledger_.available();
-    if (fence > 0 && plan.size.device > avail - std::min(fence, avail)) {
+    if (plan.size.device > avail - std::min(fence, avail)) {
       if (err) *err = "not enough GPU memory for another session: return space fenced for a due borrow return";
       return false;
     }
@@ -8390,6 +8393,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   // zero in-place stepping. Missing measurements refuse cleanly with
   // unmeasured_scope (never falling back to the legacy reopen path).
   new_planner_ = {};
+  deferred_return_fence_bytes_.store(0, std::memory_order_release);
   auto emit_trace_refusal = [&](const std::string& reason) {
     if (!opt_.plan_trace_path.empty()) {
       trace_append_line(opt_.plan_trace_path,
@@ -9632,6 +9636,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   }
 
   new_planner_ = NewPlannerState{};
+  deferred_return_fence_bytes_.store(0, std::memory_order_release);
   new_planner_.initialized = table != nullptr;
   new_planner_.table = std::move(table);
   if (out.observed_after_open && out.observed_after_open->active_candidate) {

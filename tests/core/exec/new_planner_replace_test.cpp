@@ -235,6 +235,12 @@ struct ReplaceDelegateState {
   bool fail_rollback = false;
   bool contradict_post_move = false;
   bool refuse_open_request = false;
+  bool refuse_residency_retryable = false;
+  bool ignore_residency_moves = false;
+  std::optional<int> opened_gpu_layers_override;
+  std::optional<int> opened_order_override;
+  std::optional<int> opened_cold_path_override;
+  std::optional<int> opened_experts_override;
 } g_rep;
 
 const flyx_backend_api* replace_delegate_entry() { return &g_rep.api; }
@@ -322,10 +328,10 @@ void reset_replace_delegate(const flyx_backend_api* base) {
   };
   g_rep.api.opened_placement = [](flyx_bmodel*, flyx_opened_placement* out) -> int {
     *out = {};
-    out->gpu_layers = g_rep.gpu_layers;
-    out->gpu_experts_per_layer = g_rep.gpu_experts;
-    out->prefill_order = FLYX_OBSERVED_ORDER_PASS_BY_PASS;
-    out->cold_path = FLYX_OBSERVED_COLD_GPU_READS_RAM;
+    out->gpu_layers = g_rep.opened_gpu_layers_override.value_or(g_rep.gpu_layers);
+    out->gpu_experts_per_layer = g_rep.opened_experts_override.value_or(g_rep.gpu_experts);
+    out->prefill_order = g_rep.opened_order_override.value_or(FLYX_OBSERVED_ORDER_PASS_BY_PASS);
+    out->cold_path = g_rep.opened_cold_path_override.value_or(FLYX_OBSERVED_COLD_GPU_READS_RAM);
     out->device_weight_bytes = weights_for_cap(g_rep.gpu_experts);
     out->placement_epoch = g_rep.epoch;
     return 0;
@@ -356,6 +362,12 @@ void reset_replace_delegate(const flyx_backend_api* base) {
     }
     ++g_rep.move_calls;
     if (experts != g_rep.gpu_experts) {
+      if (std::exchange(g_rep.refuse_residency_retryable, false)) {
+        return 1;
+      }
+      if (g_rep.ignore_residency_moves) {
+        return 0;
+      }
       if (std::exchange(g_rep.fail_forward_with_oom, false)) {
         return FLYX_ERR_OOM;
       }
@@ -516,12 +528,18 @@ int main() {
         check(rel_ok && s.seq() != nullptr, "P7 Session::relayout stays intact (" + rel_err + ")");
 
         const auto events = read_trace_events(trace_path);
-        bool saw_move = false, saw_refusal = false;
+        bool saw_move = false, saw_refusal = false, saw_distinct_move = false;
         for (const auto& ev : events) {
-          if (ev.value("type", "") == "plan_move") saw_move = true;
+          if (ev.value("type", "") == "plan_move") {
+            saw_move = true;
+            const std::string from_s = ev.value("from", "");
+            const std::string to_s = ev.value("to", "");
+            if (!from_s.empty() && !to_s.empty() && from_s != to_s) saw_distinct_move = true;
+          }
           if (ev.value("type", "") == "plan_refusal") saw_refusal = true;
         }
-        check(saw_move && saw_refusal, "P7 --plan-trace records plan_move and plan_refusal JSONL entries");
+        check(saw_move && saw_distinct_move && saw_refusal,
+              "P7 --plan-trace records plan_move with distinct from/to and plan_refusal JSONL entries");
       }
     }
   }
@@ -697,6 +715,260 @@ int main() {
     const bool loaded = e.load(model_path, eo, &err);
     check(loaded, "P7 default-off load succeeds (" + err + ")");
     check(!e.new_planner_active(), "P7 default-off leaves new_planner_active() false");
+  }
+
+  // (7) Blocking 1 regressions:
+  //   - unsupported axis changes (gpu_layers, order, cold_path, dense_on_device, scalar/per-cache KV diffs under
+  //     in_place) refuse cleanly with 0 set_expert_residency calls;
+  //   - post-move snapshot builds strictly from backend readback (opened_placement / memory) and refuses if any axis
+  //     did not land instead of copying desired.
+  {
+    ScopedEnv on(env::kUseNewPlanner, "1");
+    reset_replace_delegate(cpu_api);
+    Engine e;
+    e.set_speed_table_for_test(build_moe_speed_table(model_path, 2, 64, 128, kernels, 2, {8, 8}), kernels);
+    err.clear();
+    const bool loaded = e.load(model_path, make_opts(tmp_dir / "trace_b1.jsonl"), &err);
+    check(loaded, "Blocking 1: load succeeds (" + err + ")");
+    if (loaded) {
+      Session s(&e);
+      check(s.init(&err), "Blocking 1: session init (" + err + ")");
+      if (s.seq()) {
+        const int exp0 = e.new_planner_active_candidate().placement.gpu_experts_per_layer;
+        const int moves0 = g_rep.move_calls;
+
+        // 1a. gpu_layers=1 refuses before move.
+        {
+          Engine::NewPlannerReplaceRequest req;
+          req.gpu_layers = 1;
+          req.gpu_experts_per_layer = std::max(1, exp0 - 2);
+          req.in_place = false;
+          req.move_requested = true;
+          const auto r = e.plan_replace(s, req);
+          check(r.status == plan::ApplyStatus::rejected && g_rep.move_calls == moves0,
+                "Blocking 1: gpu_layers=1 refuses before calling set_expert_residency (" + r.reason + ")");
+        }
+        // 1b. order=layer_by_layer refuses before move.
+        {
+          Engine::NewPlannerReplaceRequest req;
+          req.order = interfaces::PrefillOrder::layer_by_layer;
+          req.has_order = true;
+          req.gpu_experts_per_layer = std::max(1, exp0 - 2);
+          req.move_requested = true;
+          const auto r = e.plan_replace(s, req);
+          check(r.status == plan::ApplyStatus::rejected && g_rep.move_calls == moves0,
+                "Blocking 1: order=layer_by_layer refuses before calling set_expert_residency (" + r.reason + ")");
+        }
+        // 1c. cold_path=cpu refuses before move.
+        {
+          Engine::NewPlannerReplaceRequest req;
+          req.cold_path = interfaces::ColdExpertPath::cpu;
+          req.has_cold_path = true;
+          req.gpu_experts_per_layer = std::max(1, exp0 - 2);
+          req.move_requested = true;
+          const auto r = e.plan_replace(s, req);
+          check(r.status == plan::ApplyStatus::rejected && g_rep.move_calls == moves0,
+                "Blocking 1: cold_path=cpu refuses before calling set_expert_residency (" + r.reason + ")");
+        }
+        // 1d. per-layer dense_on_device change refuses before move.
+        {
+          Engine::NewPlannerReplaceRequest req;
+          req.gpu_experts_per_layer = std::max(1, exp0 - 2);
+          req.layer_residency = e.loaded_layer_residency();
+          req.layer_residency[1].dense_on_device = !req.layer_residency[1].dense_on_device;
+          req.move_requested = true;
+          const auto r = e.plan_replace(s, req);
+          check(r.status == plan::ApplyStatus::rejected && g_rep.move_calls == moves0,
+                "Blocking 1: dense_on_device change refuses before calling set_expert_residency (" + r.reason + ")");
+        }
+        // 1e. scalar KV change under in_place=true refuses before move (no silent relayout).
+        {
+          Engine::NewPlannerReplaceRequest req;
+          req.gpu_experts_per_layer = exp0;
+          req.layout = s.plan().layout;
+          req.layout.device_positions = std::max(32, s.plan().layout.device_positions / 2);
+          req.has_layout = true;
+          req.in_place = true;
+          req.move_requested = true;
+          const auto r = e.plan_replace(s, req);
+          check(r.status == plan::ApplyStatus::rejected && g_rep.move_calls == moves0,
+                "Blocking 1: scalar KV diff under in_place=true refuses before moving (" + r.reason + ")");
+        }
+        // 1f. per-cache KV array change (device_positions_per_cache & copy_host_per_cache) under in_place=true refuses.
+        {
+          std::vector<int32_t> dev_arr = {64, 128};
+          std::vector<int32_t> ch_arr = {1, 0};
+          Engine::NewPlannerReplaceRequest req;
+          req.gpu_experts_per_layer = exp0;
+          req.layout = s.plan().layout;
+          req.layout.device_positions_per_cache = dev_arr.data();
+          req.layout.n_device_positions = int32_t(dev_arr.size());
+          req.layout.copy_host_per_cache = ch_arr.data();
+          req.layout.n_copy_host = int32_t(ch_arr.size());
+          req.has_layout = true;
+          req.in_place = true;
+          req.move_requested = true;
+          const auto r = e.plan_replace(s, req);
+          check(r.status == plan::ApplyStatus::rejected && g_rep.move_calls == moves0,
+                "Blocking 1: per-cache KV array diff under in_place=true refuses before moving (" + r.reason + ")");
+        }
+
+        // 1g. Post-move readback mismatch (opened_placement contradicts desired) never publishes desired.
+        g_rep.opened_gpu_layers_override = 1;
+        Engine::NewPlannerReplaceRequest mismatch_req;
+        mismatch_req.gpu_experts_per_layer = std::max(1, exp0 - 2);
+        mismatch_req.in_place = true;
+        mismatch_req.move_requested = true;
+        const auto bad = e.plan_replace(s, mismatch_req);
+        check(bad.status != plan::ApplyStatus::applied &&
+                  e.new_planner_active_candidate().placement.gpu_layers == 2 &&
+                  e.new_planner_active_candidate().placement.gpu_experts_per_layer != mismatch_req.gpu_experts_per_layer,
+              "Blocking 1: post-move snapshot builds from backend readback and refuses contradicting axis (" +
+                  bad.reason + ")");
+      }
+    }
+  }
+
+  // (8) Blocking 2 + Backlog 6 regressions:
+  //   - 8 -> 6 -> defer(8) -> s2 blocked by P7 return fence -> retryable settle refusal holds fence
+  //     -> settle(8) moves backend 6 -> 8, verifies 8 landed, emits plan_settle with from != to, releases fence
+  //     -> s2 now admits cleanly;
+  //   - second run: settle(8) when backend silently stays at 6 refuses/isolates and keeps fence held.
+  {
+    ScopedEnv on(env::kUseNewPlanner, "1");
+    reset_replace_delegate(cpu_api);
+    // Use 192 MiB total / 160 MiB free -> ~180 MiB ledger (~83 MiB free after s1 at 8, ~99 MiB at 6).
+    // With return_bytes = 48 MiB, unfenced room at 6 is ~51 MiB, so 64 MiB s2 is fenced out before settle,
+    // and fits comfortably inside ~83 MiB once settle(8) completes and releases the fence.
+    g_rep.mem_total = 192ull << 20;
+    g_rep.mem_free = 160ull << 20;
+    g_rep.seq_device_bytes = 1ull << 20;
+    const fs::path trace_path = tmp_dir / "trace_b2.jsonl";
+    Engine e;
+    e.set_speed_table_for_test(build_moe_speed_table(model_path, 2, 64, 128, kernels, 2, {8, 8}), kernels);
+    err.clear();
+    const bool loaded = e.load(model_path, make_opts(trace_path), &err);
+    check(loaded, "Blocking 2: load succeeds (" + err + ")");
+    if (loaded) {
+      Session s(&e);
+      check(s.init(&err), "Blocking 2: session s1 init (" + err + ")");
+      if (s.seq()) {
+        // Step 1: move 8 -> 6.
+        Engine::NewPlannerReplaceRequest shrink_req;
+        shrink_req.gpu_experts_per_layer = 6;
+        shrink_req.in_place = true;
+        shrink_req.move_requested = true;
+        const auto shrunk = e.plan_replace(s, shrink_req);
+        check(shrunk.status == plan::ApplyStatus::applied && shrunk.moved && g_rep.gpu_experts == 6 &&
+                  e.new_planner_active_candidate().placement.gpu_experts_per_layer == 6,
+              "Blocking 2: 8 -> 6 applies cleanly (" + shrunk.reason + ")");
+
+        // Step 2: defer move to 8 with 64 MiB return fence.
+        Engine::NewPlannerReplaceRequest defer_to_8;
+        defer_to_8.gpu_experts_per_layer = 8;
+        defer_to_8.in_place = true;
+        defer_to_8.move_requested = false;
+        defer_to_8.another_request_open = true;
+        defer_to_8.return_bytes = 64ull << 20;
+        const auto deferred = e.plan_replace(s, defer_to_8);
+        check(deferred.status == plan::ApplyStatus::return_later && deferred.return_reserved &&
+                  e.new_planner_deferred_return().has_value() &&
+                  e.new_planner_deferred_return_fence_bytes() == (64ull << 20),
+              "Blocking 2: defer(8) stores owned DeferredReturn & 64 MiB fence (" + deferred.reason + ")");
+
+        // Step 3: Session s2 requiring 64 MiB fits raw ~101 MiB ledger at 6, but exceeds ~37 MiB unfenced room
+        // (101 MiB - 64 MiB fence), so reserve_session MUST refuse s2 while fence is held.
+        g_rep.seq_device_bytes = 64ull << 20;
+        plan::SessionPlan s2_plan;
+        check(e.session_plan(s.plan().layout, &s2_plan, &err), "Blocking 2: price s2 64 MiB session_plan (" + err + ")");
+        {
+          Session s2_blocked(&e);
+          std::string s2_err;
+          const bool s2_ok = s2_blocked.init(s2_plan, &s2_err);
+          check(!s2_ok && s2_err.find("return space fenced") != std::string::npos,
+                "Blocking 2: reserve_session refuses s2 while P7 return fence is held (" + s2_err + ")");
+        }
+
+        // Step 4: retryable backend refusal during settle keeps fence held and backend at 6.
+        g_rep.seq_device_bytes = 1ull << 20;
+        g_rep.refuse_residency_retryable = true;
+        const auto retry_settle = e.settle_replace_return(/*another_request_open=*/false);
+        check(retry_settle.status == plan::ApplyStatus::return_later && !retry_settle.moved &&
+                  g_rep.gpu_experts == 6 && e.new_planner_deferred_return().has_value() &&
+                  e.new_planner_deferred_return_fence_bytes() == (64ull << 20),
+              "Blocking 2: failed/refused settle(8) keeps backend at 6 and holds fence (" + retry_settle.reason + ")");
+
+        // Step 5: quiescent settle(8) succeeds -> moves backend 6 -> 8 and releases fence.
+        const auto settled = e.settle_replace_return(/*another_request_open=*/false);
+        check(settled.status == plan::ApplyStatus::applied && settled.moved && g_rep.gpu_experts == 8 &&
+                  g_rep.bound_experts == std::vector<int32_t>{8, 8} &&
+                  e.new_planner_active_candidate().placement.gpu_experts_per_layer == 8 &&
+                  !e.new_planner_deferred_return().has_value() &&
+                  e.new_planner_deferred_return_fence_bytes() == 0,
+              "Blocking 2: settle_replace_return moves backend 6 -> 8, verifies 8, and releases fence (" +
+                  settled.reason + ")");
+
+        // Step 6: after settle(8) releases the 64 MiB fence (~85 MiB ledger free at 8), 64 MiB s2 now admits!
+        g_rep.seq_device_bytes = 64ull << 20;
+        {
+          Session s2_ok_sess(&e);
+          std::string s2_err;
+          check(s2_ok_sess.init(s2_plan, &s2_err) && s2_ok_sess.seq() != nullptr,
+                "Blocking 2: reserve_session admits s2 after settle released P7 fence (" + s2_err + ")");
+        }
+
+        const auto events = read_trace_events(trace_path);
+        bool saw_settle_distinct = false;
+        for (const auto& ev : events) {
+          if (ev.value("type", "") == "plan_settle") {
+            const std::string from_s = ev.value("from", "");
+            const std::string to_s = ev.value("to", "");
+            if (from_s.find("/E6/") != std::string::npos && to_s.find("/E8/") != std::string::npos && from_s != to_s) {
+              saw_settle_distinct = true;
+            }
+          }
+        }
+        check(saw_settle_distinct,
+              "Backlog 6: --plan-trace emits plan_settle with distinct from=/E6/ and to=/E8/");
+      }
+    }
+  }
+
+  // Blocking 2 negative probe: backend stays at 6 silently -> settle(8) refuses/isolates and holds fence.
+  {
+    ScopedEnv on(env::kUseNewPlanner, "1");
+    reset_replace_delegate(cpu_api);
+    Engine e;
+    e.set_speed_table_for_test(build_moe_speed_table(model_path, 2, 64, 128, kernels, 2, {8, 8}), kernels);
+    err.clear();
+    const bool loaded = e.load(model_path, make_opts(tmp_dir / "trace_b2_stuck.jsonl"), &err);
+    check(loaded, "Blocking 2 stuck: load succeeds (" + err + ")");
+    if (loaded) {
+      Session s(&e);
+      check(s.init(&err), "Blocking 2 stuck: session init (" + err + ")");
+      if (s.seq()) {
+        Engine::NewPlannerReplaceRequest shrink_req;
+        shrink_req.gpu_experts_per_layer = 6;
+        shrink_req.in_place = true;
+        shrink_req.move_requested = true;
+        check(e.plan_replace(s, shrink_req).status == plan::ApplyStatus::applied, "Blocking 2 stuck: 8 -> 6");
+
+        Engine::NewPlannerReplaceRequest defer_to_8;
+        defer_to_8.gpu_experts_per_layer = 8;
+        defer_to_8.in_place = true;
+        defer_to_8.move_requested = false;
+        defer_to_8.another_request_open = true;
+        defer_to_8.return_bytes = 8ull << 20;
+        check(e.plan_replace(s, defer_to_8).status == plan::ApplyStatus::return_later, "Blocking 2 stuck: defer(8)");
+
+        g_rep.ignore_residency_moves = true;
+        const auto bad_settle = e.settle_replace_return(/*another_request_open=*/false);
+        check(bad_settle.status != plan::ApplyStatus::applied && !bad_settle.moved && g_rep.gpu_experts == 6 &&
+                  e.new_planner_deferred_return().has_value() && e.new_planner_deferred_return_fence_bytes() > 0,
+              "Blocking 2 stuck: settle(8) staying at 6 refuses/isolates without releasing fence (" +
+                  bad_settle.reason + ")");
+      }
+    }
   }
 
   return flyx::test::finish("new_planner_replace_test");
