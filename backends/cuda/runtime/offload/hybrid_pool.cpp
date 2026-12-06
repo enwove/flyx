@@ -278,19 +278,18 @@ bool HybridPool::take_chunk(int worker_index) {
       run_chunk(v, next, worker_index);
       if (v.job_done[j].fetch_add(1, std::memory_order_acq_rel) + 1 == per_job) {
         if (!v.failed.load(std::memory_order_relaxed)) {
-          // Fast activation (ops::situ / ops::silu), then 8-bit quantization where down takes integer SIMD.
+          // Exact IEEE-754 float32 SiTU (matching GPU moe_situ) or SwiGLU, then full float32-scaled 8-bit
+          // quantization (prepare_cold_q8, matching GPU k_moe_stage_q8) where down takes integer SIMD.
           const HybridJob& hj = v.job[j];
           for (int r = 0; r < hj.rows; ++r) {
             const size_t q = size_t(hj.out_rows[r]);
             const float* gu = v.gu_scratch.data() + q * v.N;
             float* act = v.act_float.data() + q * size_t(v.I);
-            for (int i = 0; i < v.I; ++i) {
-              const float a = gu[i], b = gu[v.I + i];
-              act[i] = v.situ_beta > 0 ? ops::situ(a, b, v.situ_beta, v.situ_linear_beta) : ops::silu(a) * b;
-            }
-            if (v.down_dtype == FLYX_DT_GGML_Q8_0 || v.down_dtype == FLYX_DT_GGML_NVFP4)
-              quantize_ggml_q8_0(act, v.act_q8.data() + q * size_t(v.I / 32), v.I, isa_);
-            else if (v.down_dtype != FLYX_DT_GGML_Q4_K)
+            if (v.situ_beta > 0)
+              cold_situ_exact(gu, gu + v.I, v.I, v.situ_beta, v.situ_linear_beta, act);
+            else
+              for (int i = 0; i < v.I; ++i) act[i] = ops::silu(gu[i]) * gu[v.I + i];
+            if (v.down_dtype != FLYX_DT_GGML_Q4_K)
               prepare_cold_q8(act, v.act_q8.data() + q * size_t(v.I / 32), v.I, isa_);
           }
         }

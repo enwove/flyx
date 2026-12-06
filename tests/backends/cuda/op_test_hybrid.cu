@@ -952,7 +952,7 @@ void hybrid_whole_expert_case(int dtype, int R, bool late, HybridRoundShape shap
 
   const bool takes = pool_takes_gate_up(dtype, K) && pool_takes_down(dtype, I);
   const bool expected_late = late || !takes;
-  // Whole-expert down re-quantizes activations to 8 bits (quantize_ggml_q8_0/prepare_cold_q8 vs GPU moe_stage_q8,
+  // Whole-expert down re-quantizes activations to 8 bits (prepare_cold_q8 vs GPU moe_stage_q8,
   // or Q4_K float32 vs GPU q8): bounded by 1.5% magnitude rather than accumulation ulp alone.
   size_t same_slots = 0, same_out = 0;
   for (int p = 0; p < M; ++p) {

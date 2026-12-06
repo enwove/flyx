@@ -2107,11 +2107,12 @@ int main() {
           std::vector<cuda::ColdQ8> act_q8(size_t(R) * size_t(I / 32));
           for (int r = 0; r < R; ++r) {
             std::vector<float> act(I, 0.f);
-            for (int i = 0; i < I; ++i) {
-              const float a = gu_ref[size_t(r) * N + i], b = up_ref[size_t(r) * I + i];
-              act[size_t(i)] = beta > 0 ? ops::situ(a, b, beta, lb) : ops::silu(a) * b;
-            }
-            cuda::quantize_ggml_q8_0(act.data(), act_q8.data() + size_t(r) * size_t(I / 32), I, isa);
+            if (beta > 0)
+              cuda::cold_situ_exact(&gu_ref[size_t(r) * N], &up_ref[size_t(r) * I], I, beta, lb, act.data());
+            else
+              for (int i = 0; i < I; ++i)
+                act[size_t(i)] = ops::silu(gu_ref[size_t(r) * N + i]) * up_ref[size_t(r) * I + i];
+            cuda::prepare_cold_q8(act.data(), act_q8.data() + size_t(r) * size_t(I / 32), I, isa);
           }
           std::vector<float> want(size_t(R) * down_N, 0.f);
           ref_q8_dots(dt, I, dp, ds, hj.down_gain, act_q8, 0, down_N, want.data(), down_N);
@@ -2638,6 +2639,96 @@ int main() {
                         zero_rows_ticket == (gen | cuda::kHybridRefused),
                     "HybridPool active_rows: prepares only active rows, rejects stale x_rows and 0 active_rows, "
                     "and pre-sizes input + worker scratch");
+      }
+
+      // Regression (Gate 5): whole-expert down uses cold_situ_exact + float32-scaled prepare_cold_q8 (not fp16
+      // quantize_ggml_q8_0) for FLYX_DT_GGML_NVFP4 and FLYX_DT_GGML_Q8_0, including small activations (~1e-4).
+      {
+        constexpr int kW = 256, R = 1;
+        cuda::HybridPool p4(2, isa);
+        auto reg_on = [&](const void* ptr, size_t bytes) {
+          const auto* base = static_cast<const uint8_t*>(ptr);
+          const size_t pages = std::max<size_t>(1, (bytes + kPage - 1) / kPage);
+          p4.add_plane(base, pages, kPage);
+          for (size_t pg = 0; pg < pages; ++pg) p4.set_readable(base, pg, true);
+        };
+        cuda::HybridMailbox l{};
+        const size_t bytes = cuda::hybrid_mailbox_layout(kW, 128, &l);
+        std::vector<uint8_t> raw(bytes + 64, 0);
+        auto* b = reinterpret_cast<cuda::HybridMailbox*>((reinterpret_cast<uintptr_t>(raw.data()) + 63u) & ~uintptr_t(63u));
+        *b = l;
+        p4.add(b);
+        p4.wake();
+        for (int k = 0; k < kW; ++k) b->x()[k] = int8_t(((k * 7) % 41) - 20);
+        // Tiny scale puts intermediate SiTU activations around ~1e-4 (subnormal in float16, exact in float32).
+        for (int u = 0; u < kW / 32; ++u) b->dx()[u] = 1e-4f * float(1 + (u % 3));
+        std::vector<cuda::ColdQ8> q_in(size_t(kW / 32));
+        for (int u = 0; u < kW / 32; ++u) {
+          q_in[size_t(u)].d = b->dx()[u];
+          std::memcpy(q_in[size_t(u)].q, b->x() + size_t(u) * 32, 32);
+        }
+        bool ok_small = true;
+        for (int dt : {FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_Q8_0}) {
+          const int I = 64, N = 2 * I, down_N = 16;
+          const auto [gp, gs] = make_weights(dt, N, kW);
+          const auto [dp, ds] = make_weights(dt, down_N, I);
+          reg_on(gp, size_t(N) * cuda::cold_row_payload_bytes(dt, kW));
+          reg_on(gs, size_t(N) * cuda::cold_row_scale_bytes(dt, kW));
+          reg_on(dp, size_t(down_N) * cuda::cold_row_payload_bytes(dt, I));
+          reg_on(ds, size_t(down_N) * cuda::cold_row_scale_bytes(dt, I));
+          b->dtype = dt;
+          b->up_dtype = 0;
+          b->K = kW;
+          b->N = N;
+          b->jobs = 1;
+          b->active_rows = R;
+          b->work_kind = 0;
+          b->down_dtype = dt;
+          b->down_N = down_N;
+          b->I = I;
+          b->situ_beta = 6.f;
+          b->situ_linear_beta = 8.f;
+          cuda::HybridJob& hj = b->job[0];
+          hj = {};
+          hj.payload = reinterpret_cast<uintptr_t>(gp);
+          hj.scales = reinterpret_cast<uintptr_t>(gs);
+          hj.down_payload = reinterpret_cast<uintptr_t>(dp);
+          hj.down_scales = reinterpret_cast<uintptr_t>(ds);
+          hj.gain = 0.0625f;
+          hj.down_gain = 1.f;
+          hj.rows = R;
+          hj.x_rows[0] = hj.out_rows[0] = 0;
+          gen = cuda::hybrid_next_gen(gen);
+          p4.wake();
+          const bool ok_v = run_visit(b, gen) == gen;
+
+          std::vector<float> gu_ref(size_t(N), 0.f), act_ref(size_t(I), 0.f), want(size_t(down_N), 0.f),
+              fp16_q_out(size_t(down_N), 0.f);
+          for (int c = 0; c < N; ++c)
+            gu_ref[size_t(c)] =
+                hj.gain * cuda::cold_split_q8_dot(dt, gp + size_t(c) * cuda::cold_row_payload_bytes(dt, kW),
+                                                  gs + size_t(c) * cuda::cold_row_scale_bytes(dt, kW), q_in.data(),
+                                                  kW, isa);
+          cuda::cold_situ_exact(gu_ref.data(), gu_ref.data() + I, I, b->situ_beta, b->situ_linear_beta, act_ref.data());
+          std::vector<cuda::ColdQ8> act_f32(size_t(I / 32)), act_f16(size_t(I / 32));
+          cuda::prepare_cold_q8(act_ref.data(), act_f32.data(), I, isa);
+          cuda::quantize_ggml_q8_0(act_ref.data(), act_f16.data(), I, isa);
+          for (int c = 0; c < down_N; ++c) {
+            const uint8_t* p_col = dp + size_t(c) * cuda::cold_row_payload_bytes(dt, I);
+            const uint8_t* s_col = ds + size_t(c) * cuda::cold_row_scale_bytes(dt, I);
+            want[size_t(c)] = cuda::cold_split_q8_dot(dt, p_col, s_col, act_f32.data(), I, isa);
+            fp16_q_out[size_t(c)] = cuda::cold_split_q8_dot(dt, p_col, s_col, act_f16.data(), I, isa);
+          }
+          bool same_want = ok_v, same_fp16 = true;
+          for (int c = 0; c < down_N; ++c) {
+            same_want = same_want && b->out()[c] == want[size_t(c)];
+            same_fp16 = same_fp16 && b->out()[c] == fp16_q_out[size_t(c)];
+          }
+          ok_small = ok_small && same_want && !same_fp16;
+        }
+        p4.remove(b);
+        test::check(ok_small, "HybridPool whole-expert small activations match float32 prepare_cold_q8 bit-for-bit "
+                              "(and avoid fp16 quantize_ggml_q8_0 bias)");
       }
     }
   }
