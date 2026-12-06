@@ -40,13 +40,16 @@ enum class HostMemoryClass { pinned = 0, pageable = 1 };
 // sample never crosses phases: a prefill sample never prices a decode round.
 enum class WorkPhase { prefill = 0, decode = 1 };
 
-// One staged sample for measured_stage_ms: the measured time of the step(s)
-// it declares, matched only where phase, device, precision, kernel,
-// placement, exact observed context/rows point, timing boundary, execution
-// shape (rows, threads, dtype, kernel), covered devices/kernels, and layer
-// all agree. An empty kernel never matches anything. Beyond an exact observed
-// point, ONLY a typed StageTimeBound derived from a MeasurementSeries can
-// authorize.
+// One multi-stage block measurement: the measured time of the declared stage
+// set it replaces ONCE collectively (never double-counted, never split into
+// per-stage times). ONLY multi-stage measurements live here: whole-layer
+// blocks (all stages of one layer, with per-stage devices/kernels verified)
+// and whole-pass walls (the exact full pass interval with the complete stage
+// signature). Single kernel/transfer points are NOT stored here: a single
+// exact point is a one-point MeasurementSeries in the ONE canonical series
+// store below. Multi-stage blocks and walls cannot be series points (they span
+// several stages with different work axes), so this list survives alongside
+// the series store with that justification.
 struct MeasuredStageSample {
   WorkPhase phase = WorkPhase::prefill;
   flyx_dtype precision = FLYX_DT_BF16;
@@ -131,22 +134,9 @@ struct MeasurementSeries {
   std::vector<Point> points;
 };
 
-// PCIe rates by direction, host pinning, and copy size. Each lane holds
-// measured points; between two points the rate interpolates monotonically and
-// the answer is labeled interpolated = true.
-struct PcieRates {
-  struct Point {
-    double bytes = 0;
-    SpeedTableValue rate;
-  };
-  std::vector<Point> h2d_pinned;
-  std::vector<Point> h2d_pageable;
-  std::vector<Point> d2h_pinned;
-  std::vector<Point> d2h_pageable;
-  // Rate for a copy of `bytes` bytes. *interpolated reports interpolation.
-  // Unknown (no points, or non-positive bytes with no zero point): unknown.
-  SpeedTableValue at(bool h2d, bool pinned, double bytes, bool* interpolated = nullptr) const;
-};
+// PCIe rates are gone (Fix 5): transfer points live as MeasurementSeries
+// (Varies::bytes) points in the ONE canonical series store, priced by the
+// two-rule bound. No compat shim, no second store.
 
 // Rejects physically impossible transfer samples: positive bytes measured at
 // zero or negative time contradict physics (Fix 8). Returns true where the
@@ -155,21 +145,31 @@ bool is_valid_transfer_point(double bytes, double ms, std::string* diagnostic);
 
 struct SpeedTable {
   uint64_t version = 0;
-  // Staged samples collected while running: scoped measured stage times only.
-  // Compute and VRAM-bound kernel stages take time ONLY from these samples
-  // (exact match, whole-layer/whole-pass match, or typed MeasurementSeries
-  // two-rule work-axis bound).
-  std::vector<MeasuredStageSample> measured_stage_ms;
+  // Multi-stage block measurements collected while running: whole-layer blocks
+  // and whole-pass walls ONLY (see MeasuredStageSample). Single kernel and
+  // transfer points live in measurement_series below, never here.
+  std::vector<MeasuredStageSample> measured_block_ms;
+  // The ONE canonical store for kernel and transfer points: a single exact
+  // point is a one-point series. All points enter through
+  // insert_measurement_series.
   std::vector<MeasurementSeries> measurement_series;
   // Measured transfer rates and fixed costs (TimeCountedBy::measurement
   // required for pricing transfer stages and switch edges).
-  PcieRates pcie;
   SpeedTableValue disk_read_bytes_per_ms;
   SpeedTableValue shared_ram_bytes_per_ms;
   SpeedTableValue copy_start_ms;
   SpeedTableValue sync_ms;
   SpeedTableValue graph_capture_ms;
 };
+
+// Inserts one MeasurementSeries entry's points into the ONE canonical series
+// store (Fix 5). The single validated insert entry for ALL kernel and transfer
+// points: every point passes through here, where Fix 8's bytes > 0 && ms <= 0
+// rejection runs once (no second check at lookup). Valid points merge into the
+// entry with the identical scope key (or start a new entry); rejected points
+// are skipped with a diagnostic and can never authorize or infer a bound.
+// Returns true where at least one point was stored.
+bool insert_measurement_series(SpeedTable& speed, const MeasurementSeries& entry, std::string* diagnostic);
 
 // Rule (a)/(b) contradiction pair recorded while validating one logical series.
 struct SeriesContradiction {
@@ -179,9 +179,8 @@ struct SeriesContradiction {
 };
 
 // One canonical logical measurement series per unique scope key (merging all
-// MeasurementSeries entries sharing that scope key, plus matching PcieRates
-// measurement points for PCIe transfer scopes) and validated together under
-// physical rules (a) and (b).
+// MeasurementSeries entries sharing that scope key) and validated together
+// under physical rules (a) and (b).
 struct LogicalMeasurementSeries {
   MeasurementSeries::Varies varies = MeasurementSeries::Varies::rows;
   WorkPhase phase = WorkPhase::prefill;
@@ -201,9 +200,9 @@ struct LogicalMeasurementSeries {
   std::vector<SeriesContradiction> contradictions;
 };
 
-// Merges all SpeedTable measurement_series (and PcieRates measurement points)
-// into exactly ONE logical series per unique scope key and validates rules (a)
-// and (b) across all points in each scope.
+// Merges all SpeedTable measurement_series into exactly ONE logical series
+// per unique scope key and validates rules (a) and (b) across all points in
+// each scope.
 std::vector<LogicalMeasurementSeries> build_measurement_series_index(const SpeedTable& speed);
 
 struct TwoRuleSeriesBound {

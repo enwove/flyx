@@ -403,11 +403,12 @@ struct DiagnosticPeakRates {
 // strictly as an evidence sanity check, NEVER for pricing.
 double physical_min_transfer_ms(double bytes, const DiagnosticPeakRates& peaks);
 
-// Everything one rank_candidates call prices. SpeedTable carries ALL measured
-// stage times, measured transfer rates (PcieRates, disk, shared RAM), and
-// measured fixed costs. diagnostic_peaks is strictly optional and
-// diagnostic-only (roofline comparison only; zero effect on ranking, gates,
-// or authorization).
+// Everything one rank_candidates call prices. SpeedTable carries the ONE
+// canonical series store for kernel/transfer points, multi-stage block/wall
+// measurements, measured disk/shared-RAM rates, and measured fixed costs.
+// diagnostic_peaks is strictly optional and diagnostic-only (roofline
+// comparison and the transfer physics floor only; zero effect on ranking,
+// gates, or authorization).
 struct RankInputs {
   SpeedTable speed;
   std::optional<DiagnosticPeakRates> diagnostic_peaks;

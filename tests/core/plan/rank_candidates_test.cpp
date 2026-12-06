@@ -20,6 +20,7 @@
 
 #include "core/plan/rank_candidates.h"
 #include "core/plan/best_candidate_table.h"
+#include "core/plan/series_bound.h"
 #include "core/plan/speed_table.h"
 #include "models/layer_work.h"
 #include "models/llama/llama.h"
@@ -100,11 +101,25 @@ plan::DiagnosticPeakRates nominal_peaks() {
 plan::SpeedTable test_speed() {
   plan::SpeedTable s;
   s.version = 42;
-  const plan::SpeedTableValue pcie_rate{1.6e7, plan::TimeCountedBy::measurement, 4, "pcie", false};
-  s.pcie.h2d_pinned.push_back({1.0 * (1 << 20), pcie_rate});
-  s.pcie.h2d_pageable.push_back({1.0 * (1 << 20), pcie_rate});
-  s.pcie.d2h_pinned.push_back({1.0 * (1 << 20), pcie_rate});
-  s.pcie.d2h_pageable.push_back({1.0 * (1 << 20), pcie_rate});
+  // Fix 5: transfer points live in the ONE canonical series store (no PcieRates).
+  // One 1 MB point per PCIe lane at 1.6e7 bytes/ms (measured, 4 samples).
+  for (const auto dev : {interfaces::WorkStage::Device::pcie_h2d, interfaces::WorkStage::Device::pcie_d2h}) {
+    for (const auto mem : {plan::HostMemoryClass::pinned, plan::HostMemoryClass::pageable}) {
+      plan::MeasurementSeries lane;
+      lane.varies = plan::MeasurementSeries::Varies::bytes;
+      lane.device = dev;
+      lane.host_memory_class = mem;
+      plan::MeasurementSeries::Point pt;
+      pt.bytes = 1.0 * (1 << 20);
+      pt.work = pt.bytes;
+      pt.ms = pt.bytes / 1.6e7;
+      pt.sample_count = 4;
+      pt.spread_ms = 0.005;
+      lane.points.push_back(pt);
+      std::string diag;
+      check(plan::insert_measurement_series(s, lane, &diag), "test_speed inserts the PCIe lane point");
+    }
+  }
   s.disk_read_bytes_per_ms = {3e6, plan::TimeCountedBy::measurement, 4, "disk", false};
   s.shared_ram_bytes_per_ms = {3e7, plan::TimeCountedBy::measurement, 4, "ram", false};
   s.copy_start_ms = {0.005, plan::TimeCountedBy::measurement, 4, "copy_start", false};
@@ -118,7 +133,7 @@ plan::SpeedTable measured_speed() {
 }
 
 // Deterministic synthetic stage time (used ONLY by tests to populate fake
-// measured samples in SpeedTable::measured_stage_ms; L3 itself never computes
+// measured samples in SpeedTable::measured_block_ms; L3 itself never computes
 // compute/kernel stage times from peak rates).
 double fake_measured_stage_ms(const interfaces::WorkStage& st, int cpu_threads = 8) {
   using Device = interfaces::WorkStage::Device;
@@ -250,35 +265,49 @@ void supply_stage_kernels(std::vector<interfaces::LayerWork>& layers, const std:
   }
 }
 
+void set_series_store(plan::SpeedTable& speed, std::vector<plan::MeasurementSeries> entries) {
+  speed.measurement_series.clear();
+  for (auto& ms : entries) {
+    std::string diag;
+    check(plan::insert_measurement_series(speed, ms, &diag), "series store inserts via the single entry point");
+  }
+}
+
 void add_fake_samples_for_layers(plan::SpeedTable& speed, const std::vector<interfaces::LayerWork>& layers,
                                  const std::string& pkey, plan::WorkPhase phase, int ctx_lo, int ctx_hi, int rows,
                                  int cpu_threads = 8, bool include_transfers = false) {
+  (void)ctx_hi;
   for (const auto& lw : layers) {
     for (const auto& st : lw.stages) {
       const bool is_compute = (st.device == interfaces::WorkStage::Device::gpu ||
                                st.device == interfaces::WorkStage::Device::cpu);
       if (!is_compute && !include_transfers) continue;
       if (st.kernel.empty()) continue;
-      plan::MeasuredStageSample s;
-      s.phase = phase;
-      s.precision = st.precision;
-      s.device = st.device;
-      s.kernel = st.kernel;
-      s.placement_id = pkey;
-      s.timing_boundary = st.stage_id;
-      s.min_context_pos = ctx_lo;
-      s.max_context_pos = ctx_hi;
-      s.min_rows = rows;
-      s.max_rows = rows;
-      s.layer_index = lw.layer_index;
-      s.covered_stages = {st.stage_id};
-      s.covered_devices = {st.device};
-      s.covered_kernels = {st.kernel};
-      s.cpu_threads = cpu_threads;
-      s.ms = fake_measured_stage_ms(st, cpu_threads);
-      s.sample_count = 4;
-      s.spread_ms = 0.0005;
-      speed.measured_stage_ms.push_back(std::move(s));
+      if (!is_compute) continue;  // transfers price from the shared lane points in test_speed()
+      const double work = plan::stage_work(st);
+      if (!(work > 0)) continue;  // zero-work stages price at zero without a point (see stage_schedule).
+      // Fix 5: one exact point is a one-point series in the ONE canonical store.
+      plan::MeasurementSeries ms;
+      ms.varies = plan::MeasurementSeries::Varies::rows;
+      ms.phase = phase;
+      ms.precision = st.precision;
+      ms.placement_id = pkey;
+      ms.device = st.device;
+      ms.kernel = st.kernel;
+      ms.timing_boundary = st.stage_id;
+      ms.layer_index = lw.layer_index;
+      ms.cpu_threads = cpu_threads;
+      ms.fixed_context_pos = ctx_lo;
+      plan::MeasurementSeries::Point pt;
+      pt.rows = rows;
+      pt.context_pos = ctx_lo;
+      pt.work = work;
+      pt.ms = fake_measured_stage_ms(st, cpu_threads);
+      pt.sample_count = 4;
+      pt.spread_ms = 0.0005;
+      ms.points.push_back(pt);
+      std::string diag;
+      check(plan::insert_measurement_series(speed, ms, &diag), "fake layer sample inserts as a one-point series");
     }
   }
 }
@@ -424,17 +453,85 @@ int stage_index(const interfaces::LayerWork& w, const std::string& id) {
   return -1;
 }
 
-// A measured elapsed-time sample for one stage: strict match (phase,
-// device, precision, kernel, placement, non-empty boundary/kernel, context/
-// rows, threads, covered devices/kernels, layer). Empty kernel matches
-// NOTHING.
-plan::MeasuredStageSample stage_sample(interfaces::WorkStage::Device device, const std::string& boundary, int layer,
-                                       const std::string& pkey, plan::WorkPhase phase, int ctx_lo, int ctx_hi,
-                                       int rows_lo, int rows_hi, double ms) {
+// Inserts one exact stage measurement as a one-point MeasurementSeries into
+// the ONE canonical store (Fix 5: the flat single-stage store is gone). The
+// point's work coordinate comes from the stage itself (stage_work), so it
+// matches that stage's query exactly. kernel_override forces the series kernel
+// (for mismatch tests); empty (default) uses st.kernel. An empty kernel
+// inserts nothing (empty never matches). ctx_hi is accepted for call-site
+// symmetry with the old range helper but the point is exact at (rows, ctx_lo:
+// the legacy range proof is deleted).
+void add_exact_stage_sample(plan::SpeedTable& speed, const interfaces::WorkStage& st, int layer,
+                            const std::string& pkey, plan::WorkPhase phase, int ctx_lo, int ctx_hi, int rows,
+                            double ms, int cpu_threads = 8, int sample_count = 4, double spread_ms = 0.0005,
+                            const std::string& kernel_override = {}) {
+  (void)ctx_hi;
+  const std::string kernel = kernel_override.empty() ? st.kernel : kernel_override;
+  if (kernel.empty()) return;
+  const double work = plan::stage_work(st);
+  if (!(work > 0)) return;  // Zero binding work prices at zero without a point (see stage_schedule).
+  plan::MeasurementSeries msrs;
+  msrs.varies = plan::MeasurementSeries::Varies::rows;
+  msrs.phase = phase;
+  msrs.precision = st.precision;
+  msrs.placement_id = pkey;
+  msrs.device = st.device;
+  msrs.kernel = kernel;
+  msrs.timing_boundary = st.stage_id;
+  msrs.layer_index = layer;
+  msrs.cpu_threads = cpu_threads;
+  msrs.fixed_context_pos = ctx_lo;
+  plan::MeasurementSeries::Point pt;
+  pt.rows = rows;
+  pt.context_pos = ctx_lo;
+  pt.work = work;
+  pt.ms = ms;
+  pt.sample_count = sample_count;
+  pt.spread_ms = spread_ms;
+  msrs.points.push_back(pt);
+  std::string diag;
+  check(plan::insert_measurement_series(speed, msrs, &diag), "exact stage sample inserts as a one-point series");
+}
+
+// Inserts a one-point rows series with fully explicit scope (for mismatch
+// tests whose point must NOT match: the test varies one scope field). Work is
+// a dummy positive coordinate; scope mismatch alone prevents matching.
+void add_scope_series_sample(plan::SpeedTable& speed, plan::WorkPhase phase, flyx_dtype precision,
+                             interfaces::WorkStage::Device device, const std::string& kernel,
+                             const std::string& timing_boundary, int layer, const std::string& pkey,
+                             int fixed_context_pos, int rows, double ms) {
+  plan::MeasurementSeries msrs;
+  msrs.varies = plan::MeasurementSeries::Varies::rows;
+  msrs.phase = phase;
+  msrs.precision = precision;
+  msrs.placement_id = pkey;
+  msrs.device = device;
+  msrs.kernel = kernel;
+  msrs.timing_boundary = timing_boundary;
+  msrs.layer_index = layer;
+  msrs.cpu_threads = 8;
+  msrs.fixed_context_pos = fixed_context_pos;
+  plan::MeasurementSeries::Point pt;
+  pt.rows = rows;
+  pt.context_pos = fixed_context_pos;
+  pt.work = 1e6;
+  pt.ms = ms;
+  pt.sample_count = 4;
+  pt.spread_ms = 0.0005;
+  msrs.points.push_back(pt);
+  std::string diag;
+  check(plan::insert_measurement_series(speed, msrs, &diag), "mismatch-test series point inserts");
+}
+
+// Whole-layer sample: non-empty boundary and block kernel, several listed
+// stages with per-stage devices/kernels. Empty kernel matches NOTHING.
+plan::MeasuredStageSample whole_layer_sample(const std::string& boundary, int layer, const std::string& pkey,
+                                              plan::WorkPhase phase, int ctx_lo, int ctx_hi, int rows_lo, int rows_hi,
+                                              double ms, std::vector<std::string> spanned) {
   plan::MeasuredStageSample s;
   s.phase = phase;
   s.precision = FLYX_DT_BF16;
-  s.device = device;
+  s.device = interfaces::WorkStage::Device::gpu;
   s.kernel = boundary;
   s.placement_id = pkey;
   s.timing_boundary = boundary;
@@ -443,25 +540,6 @@ plan::MeasuredStageSample stage_sample(interfaces::WorkStage::Device device, con
   s.min_rows = rows_lo;
   s.max_rows = rows_hi;
   s.layer_index = layer;
-  s.covered_stages = {boundary};
-  s.covered_devices = {device};
-  s.covered_kernels = {boundary};
-  s.cpu_threads = 8;
-  s.ms = ms;
-  s.sample_count = 4;
-  s.spread_ms = 0.0005;
-  return s;
-}
-
-// Whole-layer sample: non-empty boundary and block kernel, several listed
-// stages with per-stage devices/kernels. Empty kernel matches NOTHING.
-plan::MeasuredStageSample whole_layer_sample(const std::string& boundary, int layer, const std::string& pkey,
-                                              plan::WorkPhase phase, int ctx_lo, int ctx_hi, int rows_lo, int rows_hi,
-                                              double ms, std::vector<std::string> spanned) {
-  plan::MeasuredStageSample s =
-      stage_sample(interfaces::WorkStage::Device::gpu, boundary, layer, pkey, phase, ctx_lo, ctx_hi, rows_lo,
-                   rows_hi, ms);
-  s.kernel = boundary;
   s.covered_stages = spanned;
   // Per-stage devices/kernels parallel to covered_stages: default to gpu +
   // stage id (homogeneous) where the caller does not override. Callers with
@@ -469,6 +547,9 @@ plan::MeasuredStageSample whole_layer_sample(const std::string& boundary, int la
   s.covered_devices.assign(spanned.size(), interfaces::WorkStage::Device::gpu);
   s.covered_kernels = spanned;
   s.cpu_threads = 8;
+  s.ms = ms;
+  s.sample_count = 4;
+  s.spread_ms = 0.0005;
   return s;
 }
 
@@ -984,8 +1065,10 @@ int main(int argc, char** argv) {
       add_fake_samples_for_quote(in.speed, q);
       // Set x_cpu sample to 14.0 ms (2.14e7 B/ms <= 2.3e7 B/ms) so it stays
       // above sp_low's bus floor while contending with x_d2h (1.6e7 B/ms).
-      for (auto& sm : in.speed.measured_stage_ms) {
-        if (sm.timing_boundary == "x_cpu") sm.ms = 14.0;
+      for (auto& mseries : in.speed.measurement_series) {
+        if (mseries.timing_boundary == "x_cpu") {
+          for (auto& pt : mseries.points) pt.ms = 14.0;
+        }
       }
       in.candidates.push_back(std::move(q));
       return plan::rank_candidates(in);
@@ -1094,7 +1177,6 @@ int main(int argc, char** argv) {
         q.prefill.passes[0].layers[0].stages[0].device = interfaces::WorkStage::Device::pcie_h2d;
         q.prefill.passes[0].layers[0].stages[0].needs_sync = true;
         q.prefill.passes[0].layers[0].stages[0].bytes = 0;
-        in.speed.measured_stage_ms.erase(in.speed.measured_stage_ms.begin());
         in.candidates.push_back(std::move(q));
         std::vector<plan::RejectedCandidate> ref;
         auto r = plan::rank_candidates(in, &ref);
@@ -1153,16 +1235,15 @@ int main(int argc, char** argv) {
       supply_stage_kernels(passes[0].layers);
       for (const auto& st : passes[0].layers[0].stages) {
         if (st.stage_id != "attn_gpu") {
-          s.measured_stage_ms.push_back(stage_sample(st.device, st.stage_id, 0, pkey, plan::WorkPhase::prefill, 5000,
-                                                     5256, 256, 256, 1.0));
+          add_exact_stage_sample(s, st, 0, pkey, plan::WorkPhase::prefill, 5000, 5256, 256, 1.0);
         }
       }
       return s;
     };
     // (a) A short-context sample never replaces a long-context stage (refuses with scope named).
     plan::SpeedTable short_sample = base_non_attn();
-    short_sample.measured_stage_ms.push_back(stage_sample(interfaces::WorkStage::Device::gpu, "attn_gpu", 0, pkey,
-                                                          plan::WorkPhase::prefill, 0, 256, 256, 256, 10.0));
+    add_scope_series_sample(short_sample, plan::WorkPhase::prefill, FLYX_DT_BF16,
+                            interfaces::WorkStage::Device::gpu, "attn_gpu", "attn_gpu", 0, pkey, 0, 256, 10.0);
     const auto [short_ranked, short_refused] = run_with_samples(short_sample);
     check(short_ranked.empty() && refused_with(short_refused, "unmeasured scope") &&
               refused_with(short_refused, "attn_gpu"),
@@ -1171,20 +1252,24 @@ int main(int argc, char** argv) {
     // wrong-layer samples never match either (refuse with scope named).
     for (const char* name : {"empty-boundary", "wrong-phase", "wrong-precision", "wrong-kernel", "wrong-layer"}) {
       plan::SpeedTable s = base_non_attn();
-      plan::MeasuredStageSample m = stage_sample(interfaces::WorkStage::Device::gpu, "attn_gpu", 0, pkey,
-                                                 plan::WorkPhase::prefill, 5000, 5256, 256, 256, 10.0);
+      plan::WorkPhase phase = plan::WorkPhase::prefill;
+      flyx_dtype precision = FLYX_DT_BF16;
+      std::string kernel = "attn_gpu";
+      std::string timing = "attn_gpu";
+      int layer = 0;
       if (std::strcmp(name, "empty-boundary") == 0) {
-        m.timing_boundary.clear();
+        timing.clear();
       } else if (std::strcmp(name, "wrong-phase") == 0) {
-        m.phase = plan::WorkPhase::decode;
+        phase = plan::WorkPhase::decode;
       } else if (std::strcmp(name, "wrong-precision") == 0) {
-        m.precision = FLYX_DT_F32;
+        precision = FLYX_DT_F32;
       } else if (std::strcmp(name, "wrong-kernel") == 0) {
-        m.kernel = "other";
+        kernel = "other";
       } else {
-        m.layer_index = 3;
+        layer = 3;
       }
-      s.measured_stage_ms.push_back(m);
+      add_scope_series_sample(s, phase, precision, interfaces::WorkStage::Device::gpu, kernel, timing, layer, pkey,
+                              5000, 256, 10.0);
       const auto [r, f] = run_with_samples(s);
       check(r.empty() && refused_with(f, "unmeasured scope") && refused_with(f, "attn_gpu"),
             std::string("(b) a ") + name + " sample never matches (refuses with scope named)");
@@ -1214,7 +1299,7 @@ int main(int argc, char** argv) {
     // (a) A whole-layer sample declaring its stages counts ONCE, with
     // an explicit non-empty boundary.
     plan::SpeedTable whole_sample = test_speed();
-    whole_sample.measured_stage_ms.push_back(whole_layer_sample(
+    whole_sample.measured_block_ms.push_back(whole_layer_sample(
         "layer_body", 0, pkey, plan::WorkPhase::prefill, 5000, 5256, 256, 256, 10.0,
         {"attn_qkv", "attn_gpu", "attn_o", "kv_writeback", "ffn"}));
     const auto [whole_ranked, whole_diffs] = run_with_samples(whole_sample);
@@ -1252,14 +1337,11 @@ int main(int argc, char** argv) {
       add("x", 4e8 * 3.0, {0});     // 3 ms, between a and b
       add("b", 4e8 * 4.0, {1});     // 4 ms
       plan::SpeedTable s = test_speed();
-      s.measured_stage_ms.push_back(whole_layer_sample("layer_body", 0, pkey, plan::WorkPhase::prefill, 5000,
+      s.measured_block_ms.push_back(whole_layer_sample("layer_body", 0, pkey, plan::WorkPhase::prefill, 5000,
                                                      5256, 256, 256, 10.0, {"a", "b"}));
-      s.measured_stage_ms.push_back(stage_sample(interfaces::WorkStage::Device::gpu, "a", 0, pkey,
-                                                 plan::WorkPhase::prefill, 5000, 5256, 256, 256, 2.0));
-      s.measured_stage_ms.push_back(stage_sample(interfaces::WorkStage::Device::gpu, "x", 0, pkey,
-                                                 plan::WorkPhase::prefill, 5000, 5256, 256, 256, 3.0));
-      s.measured_stage_ms.push_back(stage_sample(interfaces::WorkStage::Device::gpu, "b", 0, pkey,
-                                                 plan::WorkPhase::prefill, 5000, 5256, 256, 256, 4.0));
+      add_exact_stage_sample(s, w.stages[0], 0, pkey, plan::WorkPhase::prefill, 5000, 5256, 256, 2.0);
+      add_exact_stage_sample(s, w.stages[1], 0, pkey, plan::WorkPhase::prefill, 5000, 5256, 256, 3.0);
+      add_exact_stage_sample(s, w.stages[2], 0, pkey, plan::WorkPhase::prefill, 5000, 5256, 256, 4.0);
       plan::RankInputs in;
       in.speed = std::move(s);
       in.request_work.prompt_rows = 256;
@@ -1300,9 +1382,8 @@ int main(int argc, char** argv) {
                                                        256, 256, 10.0, {"a", "b"});
       m.device = interfaces::WorkStage::Device::gpu;
       m.covered_devices = {interfaces::WorkStage::Device::gpu, interfaces::WorkStage::Device::cpu};
-      s.measured_stage_ms.push_back(m);
-      s.measured_stage_ms.push_back(stage_sample(interfaces::WorkStage::Device::cpu, "e", 0, pkey,
-                                                 plan::WorkPhase::prefill, 5000, 5256, 256, 256, 1.0));
+      s.measured_block_ms.push_back(m);
+      add_exact_stage_sample(s, w.stages[2], 0, pkey, plan::WorkPhase::prefill, 5000, 5256, 256, 1.0);
       plan::RankInputs in;
       in.speed = std::move(s);
       in.request_work.prompt_rows = 256;
@@ -1321,8 +1402,10 @@ int main(int argc, char** argv) {
     }
     // (d) A roofline-vs-measurement gap records a diagnostic; ranking uses it.
     plan::SpeedTable gap_sample = single_stages;
-    for (auto& m : gap_sample.measured_stage_ms) {
-      if (m.timing_boundary == "attn_gpu") m.ms = 10.0;
+    for (auto& ms : gap_sample.measurement_series) {
+      if (ms.timing_boundary == "attn_gpu") {
+        for (auto& pt : ms.points) pt.ms = 10.0;
+      }
     }
     const auto [gap_ranked, gap_diffs] = run_with_samples(gap_sample, true);
     check(gap_ranked.size() == 1 && !gap_diffs.empty(), "(d) a roofline gap records a diagnostic");
@@ -1344,15 +1427,12 @@ int main(int argc, char** argv) {
       in.cpu_threads = 8;
       plan::Placement p = make_placement(256, interfaces::PrefillOrder::pass_by_pass,
                                          interfaces::ColdExpertPath::gpu_reads_ram);
-      std::vector<plan::MeasuredStageSample> all;
       auto layers = llama_layers(1, 256, 5000, 256, false);
       supply_stage_kernels(layers);
       for (const auto& st : layers[0].stages) {
         if (st.device == interfaces::WorkStage::Device::gpu)
-          all.push_back(stage_sample(st.device, st.stage_id, 0, pkey, plan::WorkPhase::prefill, 5000, 5256, 256,
-                                     256, 10.0));
+          add_exact_stage_sample(in.speed, st, 0, pkey, plan::WorkPhase::prefill, 5000, 5256, 256, 10.0);
       }
-      in.speed.measured_stage_ms = all;
       plan::PassWorkQuote pass;
       pass.context_pos = 5000;
       pass.rows = 256;
@@ -1367,16 +1447,16 @@ int main(int argc, char** argv) {
 
   {  // B4: authorization is execution proof only. Unmeasured stages refuse;
     // measured samples + measured quote authorize.
-    auto auth_layers = [&](const std::string& pkey) {
+    auto auth_layers = [&](const std::string& pkey, plan::SpeedTable& speed, bool with_samples) {
       auto layers = llama_layers(1, 256, 0, 256, false);
       supply_stage_kernels(layers);
-      std::vector<plan::MeasuredStageSample> samples;
-      for (const auto& st : layers[0].stages) {
-        if (st.device == interfaces::WorkStage::Device::gpu)
-          samples.push_back(stage_sample(st.device, st.stage_id, 0, pkey, plan::WorkPhase::prefill, 0, 256, 256,
-                                         256, 10.0));
+      if (with_samples) {
+        for (const auto& st : layers[0].stages) {
+          if (st.device == interfaces::WorkStage::Device::gpu)
+            add_exact_stage_sample(speed, st, 0, pkey, plan::WorkPhase::prefill, 0, 256, 256, 10.0);
+        }
       }
-      return std::pair(std::move(layers), std::move(samples));
+      return layers;
     };
     auto run_auth = [&](bool use_samples, bool proven_bound, interfaces::BytesCountedBy bytes, uint64_t epoch) {
       plan::RankInputs in;
@@ -1386,7 +1466,7 @@ int main(int argc, char** argv) {
       plan::Placement p = make_placement(256, interfaces::PrefillOrder::pass_by_pass,
                                          interfaces::ColdExpertPath::gpu_reads_ram);
       const std::string pkey = plan::make_placement_id(p);
-      auto [layers, samples] = auth_layers(pkey);
+      auto layers = auth_layers(pkey, in.speed, use_samples && !proven_bound);
       if (proven_bound) {
         for (const auto& st : layers[0].stages) {
           if (st.device != interfaces::WorkStage::Device::gpu) continue;
@@ -1403,10 +1483,11 @@ int main(int argc, char** argv) {
           ms.fixed_context_pos = 0;
           ms.points = {{128, 0, 0, st.flops > 0 ? st.flops * 0.5 : st.bytes * 0.5, 5.0, 4, 0.01},
                        {512, 0, 0, st.flops > 0 ? st.flops * 2.0 : st.bytes * 2.0, 12.0, 4, 0.01}};
-          in.speed.measurement_series.push_back(std::move(ms));
+          std::string bound_diag;
+          check(plan::insert_measurement_series(in.speed, ms, &bound_diag), "bound series inserts");
         }
       } else if (use_samples) {
-        in.speed.measured_stage_ms = samples;
+        // auth_layers already inserted the exact one-point series above.
       }
       plan::PassWorkQuote pass;
       pass.context_pos = 0;
@@ -1470,8 +1551,7 @@ int main(int argc, char** argv) {
       // Matched elapsed-time samples for every stage: the only unproven
       // input left is the estimated routing.
       for (const auto& st : iv.layers[0].stages) {
-        in.speed.measured_stage_ms.push_back(stage_sample(st.device, st.stage_id, 0, pkey,
-                                                          plan::WorkPhase::decode, 0, 8, 1, 1, 10.0));
+        add_exact_stage_sample(in.speed, st, 0, pkey, plan::WorkPhase::decode, 0, 8, 1, 10.0);
       }
       plan::CandidateQuote q = make_quote("m", p, p, {}, {std::move(iv)}, 1, "qm");
       q.bytes_counted_by = interfaces::BytesCountedBy::measurement;
@@ -1919,10 +1999,7 @@ int main(int argc, char** argv) {
           fst.device = interfaces::WorkStage::Device::gpu;
           fst.bytes = fixed * 4e8;
           lw.stages.push_back(fst);
-          indep.speed.measured_stage_ms.push_back(stage_sample(interfaces::WorkStage::Device::gpu, "fixed", 0, pk,
-                                                               plan::WorkPhase::prefill, 0, 256, 256, 256, fixed));
-          indep.speed.measured_stage_ms.back().kernel = fst.kernel;
-          indep.speed.measured_stage_ms.back().covered_kernels = {fst.kernel};
+          add_exact_stage_sample(indep.speed, fst, 0, pk, plan::WorkPhase::prefill, 0, 256, 256, fixed);
         }
         for (int s = 0; s < 4; ++s) {
           interfaces::WorkStage st;
@@ -1934,10 +2011,7 @@ int main(int argc, char** argv) {
           st.flops = seg_ms * 1e11;
           if (s > 0) st.depends_on = {s - 1};
           lw.stages.push_back(st);
-          indep.speed.measured_stage_ms.push_back(stage_sample(interfaces::WorkStage::Device::gpu, st.stage_id, 0, pk,
-                                                               plan::WorkPhase::prefill, 0, 256, 256, 256, seg_ms));
-          indep.speed.measured_stage_ms.back().kernel = st.kernel;
-          indep.speed.measured_stage_ms.back().covered_kernels = {st.kernel};
+          add_exact_stage_sample(indep.speed, st, 0, pk, plan::WorkPhase::prefill, 0, 256, 256, seg_ms);
         }
         pass.layers = {lw};
         q.prefill.passes = {pass};
@@ -2330,8 +2404,10 @@ int main(int argc, char** argv) {
     pass.layers = {bus_layers()};
     plan::CandidateQuote q = make_quote("bus", p, p, {std::move(pass)}, {}, 1, "qbw", std::nullopt);
     add_fake_samples_for_quote(in.speed, q);
-    for (auto& sm : in.speed.measured_stage_ms) {
-      if (sm.timing_boundary == "x_cpu") sm.ms = 10.0;  // matches 100 MB / 10 MB/ms shared bus floor
+    for (auto& ms : in.speed.measurement_series) {
+      if (ms.timing_boundary == "x_cpu") {
+        for (auto& pt : ms.points) pt.ms = 14.0;  // matches 100 MB / 10 MB/ms shared bus floor
+      }
     }
     in.candidates.push_back(std::move(q));
     const auto ranked = plan::rank_candidates(in);
@@ -2524,14 +2600,8 @@ int main(int argc, char** argv) {
       const plan::Placement p = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
                                               interfaces::ColdExpertPath::cpu);
       const std::string pkey = plan::make_placement_id(p);
-      auto samp1 = stage_sample(interfaces::WorkStage::Device::cpu, "attn_cpu", 0, pkey, plan::WorkPhase::prefill, 0,
-                                64, 64, 64, 80.0);
-      samp1.cpu_threads = 1;
-      auto samp8 = stage_sample(interfaces::WorkStage::Device::cpu, "attn_cpu", 0, pkey, plan::WorkPhase::prefill, 0,
-                                64, 64, 64, 10.0);
-      samp8.cpu_threads = 8;
-      in.speed.measured_stage_ms.push_back(samp1);
-      in.speed.measured_stage_ms.push_back(samp8);
+      add_exact_stage_sample(in.speed, w.stages[0], 0, pkey, plan::WorkPhase::prefill, 0, 64, 64, 80.0, 1);
+      add_exact_stage_sample(in.speed, w.stages[0], 0, pkey, plan::WorkPhase::prefill, 0, 64, 64, 10.0, 8);
       plan::PassWorkQuote pass;
       pass.context_pos = 0;
       pass.rows = 64;
@@ -2732,7 +2802,7 @@ int main(int argc, char** argv) {
     blk.cpu_threads = 8;
     blk.sample_count = 4;
     blk.spread_ms = 0.1;
-    in.speed.measured_stage_ms.push_back(blk);
+    in.speed.measured_block_ms.push_back(blk);
     plan::PassWorkQuote pass;
     pass.context_pos = 0;
     pass.rows = 64;
@@ -2785,7 +2855,7 @@ int main(int argc, char** argv) {
       blk.cpu_threads = 8;
       blk.sample_count = 4;
       blk.spread_ms = 0.5;
-      in.speed.measured_stage_ms.push_back(blk);
+      in.speed.measured_block_ms.push_back(blk);
     }
     std::vector<plan::PassWorkQuote> passes;
     for (int k = 0; k < 2; ++k) {
@@ -2856,8 +2926,7 @@ int main(int argc, char** argv) {
       const std::string pkey = plan::make_placement_id(pp);
       for (auto& st : w.stages) st.kernel = st.stage_id;
       for (const auto& st : w.stages) {
-        in.speed.measured_stage_ms.push_back(
-            stage_sample(st.device, st.stage_id, 0, pkey, plan::WorkPhase::prefill, 128, 192, 64, 64, 20.0));
+        add_exact_stage_sample(in.speed, st, 0, pkey, plan::WorkPhase::prefill, 128, 192, 64, 20.0);
       }
       plan::PassWorkQuote pass;
       pass.context_pos = 128;
@@ -2890,13 +2959,7 @@ int main(int argc, char** argv) {
     const plan::Placement pp = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
                                              interfaces::ColdExpertPath::cpu);
     const std::string pkey = plan::make_placement_id(pp);
-    plan::MeasuredStageSample samp =
-        stage_sample(interfaces::WorkStage::Device::cpu, "cpu_stage", 0, pkey, plan::WorkPhase::prefill, 0, 64, 64,
-                     64, 10.0);
-    samp.cpu_threads = 8;
-    samp.sample_count = 4;
-    samp.spread_ms = 0.5;
-    in.speed.measured_stage_ms.push_back(samp);
+    add_exact_stage_sample(in.speed, w.stages[0], 0, pkey, plan::WorkPhase::prefill, 0, 64, 64, 10.0, 8, 4, 0.5);
     in.request_work.prompt_rows = 64;
     in.cpu_threads = 1;
     plan::PassWorkQuote pass;
@@ -2946,7 +3009,7 @@ int main(int argc, char** argv) {
     samp.ms = 10.0;
     samp.sample_count = 4;
     samp.spread_ms = 0.5;
-    in.speed.measured_stage_ms.push_back(samp);
+    in.speed.measured_block_ms.push_back(samp);
     in.request_work.prompt_rows = 64;
     in.cpu_threads = 8;
     plan::PassWorkQuote pass;
@@ -2984,7 +3047,7 @@ int main(int argc, char** argv) {
       wsamp.covered_kernels = {"", ""};
       wsamp.covered_devices = {interfaces::WorkStage::Device::gpu, interfaces::WorkStage::Device::gpu};
       wsamp.cpu_threads = 8;
-      in2.speed.measured_stage_ms.push_back(wsamp);
+      in2.speed.measured_block_ms.push_back(wsamp);
       in2.request_work.prompt_rows = 64;
       in2.cpu_threads = 8;
       plan::PassWorkQuote p2;
@@ -3033,16 +3096,11 @@ int main(int argc, char** argv) {
           ms.cpu_threads = 8;
           ms.fixed_context_pos = 0;
           ms.points = {{1, 0, 0, 4e8, 3.0, 4, 0.01}, {4, 0, 0, 1.6e9, 5.0, 4, 0.01}};
-          in2.speed.measurement_series.push_back(std::move(ms));
+          std::string with_series_diag;
+          check(plan::insert_measurement_series(in2.speed, ms, &with_series_diag), "bound series inserts");
         } else {
-          plan::MeasuredStageSample sp = stage_sample(interfaces::WorkStage::Device::gpu, "attn_gpu", 0, pkey2,
-                                                      plan::WorkPhase::prefill, 0, 1, s_lo, s_hi, 5.0);
-          sp.kernel = "attn_flash_v2";
-          sp.covered_kernels = {"attn_flash_v2"};
-          sp.observed_rows = 1;
-          sp.observed_context_pos = 0;
-          sp.observed_context_end = 1;
-          in2.speed.measured_stage_ms.push_back(sp);
+          // Fix 5: no flat span exists anymore. With no series point at all,
+          // 2 rows refuse as unmeasured (the work-axis bound needs a point).
         }
         plan::PassWorkQuote pass;
         pass.context_pos = 0;
@@ -3057,7 +3115,7 @@ int main(int argc, char** argv) {
       };
       const auto [unbacked, unbacked_ref] = run_rows(2, false, 1, 2);
       check(unbacked.empty() && refused_with(unbacked_ref, "unmeasured scope"),
-            "1-row sample declared over [1, 2] refuses 2 rows (no legacy range proof)");
+            "2 rows with no series point refuse (a work-axis bound needs a point)");
       const auto [with_series, with_series_ref] = run_rows(2, true, 1, 2);
       check(with_series.size() == 1 && with_series[0].authorized_for_execution &&
                 !with_series[0].stage_time_bounds.empty() && near(*with_series[0].prefill_ms, 5.0, 1e-9),
@@ -3092,15 +3150,15 @@ int main(int argc, char** argv) {
         for (const auto& st : lw.stages) {
           if (st.stage_id == "ffn") continue;
           if (st.device == interfaces::WorkStage::Device::gpu || st.device == interfaces::WorkStage::Device::cpu) {
-            in2.speed.measured_stage_ms.push_back(
-                stage_sample(st.device, st.stage_id, 0, pkey2, plan::WorkPhase::prefill, 0, 64, 64, 64, 1.0));
+            add_exact_stage_sample(in2.speed, st, 0, pkey2, plan::WorkPhase::prefill, 0, 64, 64, 1.0);
           }
         }
-        plan::MeasuredStageSample sp = stage_sample(interfaces::WorkStage::Device::gpu, "ffn", 0, pkey2,
-                                                    plan::WorkPhase::prefill, 0, 64, 64, 64, 20.0);
-        sp.kernel = sample_k;
-        sp.covered_kernels = {sample_k};
-        in2.speed.measured_stage_ms.push_back(sp);
+        const interfaces::WorkStage* ffn_stage = find_stage(lw, "ffn");
+        check(ffn_stage != nullptr, "variant test has an ffn stage");
+        if (ffn_stage) {
+          add_exact_stage_sample(in2.speed, *ffn_stage, 0, pkey2, plan::WorkPhase::prefill, 0, 64, 64, 20.0, 8, 4,
+                                 0.0005, sample_k);
+        }
         plan::PassWorkQuote pass;
         pass.context_pos = 0;
         pass.rows = 64;
@@ -3148,7 +3206,7 @@ int main(int argc, char** argv) {
     wsamp.covered_devices = {interfaces::WorkStage::Device::gpu, interfaces::WorkStage::Device::gpu};
     wsamp.covered_kernels = {"a", "b"};
     wsamp.cpu_threads = 8;
-    in.speed.measured_stage_ms.push_back(wsamp);
+    in.speed.measured_block_ms.push_back(wsamp);
     in.request_work.prompt_rows = 64;
     in.cpu_threads = 8;
     plan::PassWorkQuote pass;
@@ -3190,14 +3248,12 @@ int main(int argc, char** argv) {
       const std::string pkey = plan::make_placement_id(pre);
       for (const auto& st : q.prefill.passes[0].layers[0].stages) {
         if (st.device == interfaces::WorkStage::Device::gpu || st.device == interfaces::WorkStage::Device::cpu)
-          in.speed.measured_stage_ms.push_back(
-              stage_sample(st.device, st.stage_id, 0, pkey, plan::WorkPhase::prefill, 0, 64, 64, 64, 10.0));
+          add_exact_stage_sample(in.speed, st, 0, pkey, plan::WorkPhase::prefill, 0, 64, 64, 10.0);
       }
       const std::string dkey = plan::make_placement_id(dec);
       for (const auto& st : q.decode.decode_intervals[0].layers[0].stages) {
         if (st.device == interfaces::WorkStage::Device::gpu || st.device == interfaces::WorkStage::Device::cpu)
-          in.speed.measured_stage_ms.push_back(
-              stage_sample(st.device, st.stage_id, 0, dkey, plan::WorkPhase::decode, 64, 72, 1, 1, 10.0));
+          add_exact_stage_sample(in.speed, st, 0, dkey, plan::WorkPhase::decode, 64, 72, 1, 10.0);
       }
       in.candidates.push_back(std::move(q));
       std::vector<plan::RejectedCandidate> refused;
@@ -3272,8 +3328,7 @@ int main(int argc, char** argv) {
       supply_stage_kernels(layers);
       const std::string pkey = plan::make_placement_id(pre);
       for (const auto& st : layers[0].stages) {
-        in.speed.measured_stage_ms.push_back(
-            stage_sample(st.device, st.stage_id, 0, pkey, plan::WorkPhase::prefill, 0, 64, 64, 64, 10.0));
+        add_exact_stage_sample(in.speed, st, 0, pkey, plan::WorkPhase::prefill, 0, 64, 64, 10.0);
       }
       plan::PassWorkQuote pass;
       pass.context_pos = 0;
@@ -3309,8 +3364,7 @@ int main(int argc, char** argv) {
     supply_stage_kernels(layers);
     for (auto& st : layers[0].stages) {
       if (st.device == interfaces::WorkStage::Device::gpu || st.device == interfaces::WorkStage::Device::cpu)
-        in8.speed.measured_stage_ms.push_back(stage_sample(st.device, st.stage_id, 0, pkey,
-                                                           plan::WorkPhase::prefill, 0, 64, 64, 64, 10.0));
+        add_exact_stage_sample(in8.speed, st, 0, pkey, plan::WorkPhase::prefill, 0, 64, 64, 10.0);
     }
     plan::PassWorkQuote pass;
     pass.context_pos = 0;
@@ -3384,14 +3438,8 @@ int main(int argc, char** argv) {
       s.precision = FLYX_DT_BF16;
       s.bytes = 4e8;
       w.stages.push_back(s);
-      plan::MeasuredStageSample samp = stage_sample(interfaces::WorkStage::Device::gpu, "g", 0, pkey,
-                                                    plan::WorkPhase::prefill, 0, 64, 64, 64, measured);
-      samp.kernel = "g";
-      samp.covered_kernels = {"g"};
-      samp.covered_devices = {interfaces::WorkStage::Device::gpu};
-      samp.sample_count = count;
-      samp.spread_ms = spread;
-      in.speed.measured_stage_ms.push_back(samp);
+      add_exact_stage_sample(in.speed, w.stages[0], 0, pkey, plan::WorkPhase::prefill, 0, 64, 64, measured, 8,
+                             count, spread);
       plan::PassWorkQuote pass;
       pass.context_pos = 0;
       pass.rows = 64;
@@ -3419,6 +3467,9 @@ int main(int argc, char** argv) {
       if (!diffs.empty()) check(near(diffs[0].ratio, 2.0, 1e-9), "ratio is measured/formula");
     }
     // MeasuredTimeDiff(compared_with=narrower_pass) real producer: same stage & layer at 32 rows vs 64 rows.
+    // Fix 5: single-stage points live on the work axis in the ONE series store, so a per-unit-time rise is a
+    // series rule (b) contradiction: the logical series yields no inferred bounds (the breaking query refuses)
+    // while MeasuredTimeDiff stays emitted and other candidates are untouched.
     auto run_wider_pair = [&](double narrow_ms, int narrow_cnt, double narrow_spread, double wide_ms, int wide_cnt,
                               double wide_spread) {
       plan::RankInputs in;
@@ -3437,28 +3488,31 @@ int main(int argc, char** argv) {
       s.kernel = "attn_flash_v2";
       s.device = interfaces::WorkStage::Device::gpu;
       s.precision = FLYX_DT_BF16;
-      s.bytes = 4e8;
+      s.flops = 1e9;
+      s.bytes = 1e6;
       w.stages.push_back(s);
-      plan::MeasuredStageSample s_narrow = stage_sample(interfaces::WorkStage::Device::gpu, "attn_gpu", 0, pkey,
-                                                        plan::WorkPhase::prefill, 0, 32, 32, 32, narrow_ms);
-      s_narrow.kernel = "attn_flash_v2";
-      s_narrow.covered_kernels = {"attn_flash_v2"};
-      s_narrow.sample_count = narrow_cnt;
-      s_narrow.spread_ms = narrow_spread;
-      plan::MeasuredStageSample s_wide = stage_sample(interfaces::WorkStage::Device::gpu, "attn_gpu", 0, pkey,
-                                                      plan::WorkPhase::prefill, 0, 64, 64, 64, wide_ms);
-      s_wide.kernel = "attn_flash_v2";
-      s_wide.covered_kernels = {"attn_flash_v2"};
-      s_wide.sample_count = wide_cnt;
-      s_wide.spread_ms = wide_spread;
-      in.speed.measured_stage_ms.push_back(s_narrow);
-      in.speed.measured_stage_ms.push_back(s_wide);
-      auto s_other = stage_sample(interfaces::WorkStage::Device::gpu, "attn_gpu", 0, pkey, plan::WorkPhase::prefill, 0,
-                                  64, 64, 64, 20.0);
-      s_other.kernel = "attn_other";
-      s_other.covered_kernels = {"attn_other"};
-      in.speed.measured_stage_ms.push_back(s_other);
-      // Add a slower second candidate so we verify candidate order/exclusion/width are untouched.
+      plan::MeasurementSeries pair_series;
+      pair_series.varies = plan::MeasurementSeries::Varies::rows;
+      pair_series.phase = plan::WorkPhase::prefill;
+      pair_series.precision = FLYX_DT_BF16;
+      pair_series.placement_id = pkey;
+      pair_series.device = interfaces::WorkStage::Device::gpu;
+      pair_series.kernel = "attn_flash_v2";
+      pair_series.timing_boundary = "attn_gpu";
+      pair_series.layer_index = 0;
+      pair_series.cpu_threads = 8;
+      pair_series.fixed_context_pos = 0;
+      pair_series.points.push_back({32, 0, 0, 0.5e9, narrow_ms, narrow_cnt, narrow_spread});
+      pair_series.points.push_back({64, 0, 0, 1e9, wide_ms, wide_cnt, wide_spread});
+      std::string pair_diag;
+      check(plan::insert_measurement_series(in.speed, pair_series, &pair_diag), "wider-pair series inserts");
+      plan::MeasurementSeries other_series = pair_series;
+      other_series.kernel = "attn_other";
+      other_series.timing_boundary = "attn_gpu";
+      other_series.points.clear();
+      other_series.points.push_back({64, 0, 0, 8e9, 20.0, 4, 0.05});
+      check(plan::insert_measurement_series(in.speed, other_series, &pair_diag), "other-kernel series inserts");
+      // Add a slower second candidate so we verify unaffected candidates still rank.
       plan::PassWorkQuote pass;
       pass.context_pos = 0;
       pass.rows = 64;
@@ -3466,7 +3520,8 @@ int main(int argc, char** argv) {
       in.candidates.push_back(make_quote("w-fast", pp, pp, {pass}, {}, 1, "qwf"));
       interfaces::LayerWork w2 = w;
       w2.stages[0].kernel = "attn_other";
-      w2.stages[0].bytes = 4e8 * 20.0;
+      w2.stages[0].flops = 0;
+      w2.stages[0].bytes = 8e9;
       plan::PassWorkQuote pass2;
       pass2.context_pos = 0;
       pass2.rows = 64;
@@ -3481,30 +3536,28 @@ int main(int argc, char** argv) {
       return std::pair(ranked, wider);
     };
     {
-      // 32 rows @ 3.2 ms (0.1 ms/row), 64 rows @ 12.8 ms (0.2 ms/row) -> slower beyond spread.
+      // 32 rows @ 3.2 ms over work 0.5e9 vs 64 rows @ 12.8 ms over work 1e9: per-unit time rises, so rule (b)
+      // breaks and MeasuredTimeDiff stays emitted; exact observed points stay usable, so both candidates still
+      // rank in order with the breaking one flagged.
       const auto [ranked, wider] = run_wider_pair(3.2, 4, 0.32, 12.8, 4, 0.64);
       check(ranked.size() == 2 && ranked[0].candidate_id == "w-fast" && ranked[0].rows_per_pass == 64 &&
                 !wider.empty() && ranked[0].timing_looks_wrong,
-            "wider-slower-beyond-spread emits MeasuredTimeDiff(narrower_pass) and sets timing_looks_wrong without altering order/width");
+            "wider-slower rule (b) break emits MeasuredTimeDiff(narrower_pass) and sets timing_looks_wrong without "
+            "altering order/width");
       if (!wider.empty()) {
         check(wider[0].compared_with == plan::MeasuredTimeDiff::ComparedWith::narrower_pass &&
                   wider[0].has_enough_samples && wider[0].narrower_rows == 32 && wider[0].wider_rows == 64 &&
-                  near(wider[0].narrower_ms_per_row, 0.1, 1e-9) && near(wider[0].wider_ms_per_row, 0.2, 1e-9),
-              "MeasuredTimeDiff(narrower_pass) records narrower/wider rows and per-row times");
+                  near(wider[0].narrower_work, 0.5e9, 1e-9) && near(wider[0].wider_work, 1e9, 1e-9),
+              "MeasuredTimeDiff(narrower_pass) records narrower/wider rows and work");
       }
     }
     {
-      // Difference within combined per-row spread (0.01 + 0.01 = 0.02 ms/row >= 0.01 ms/row).
-      const auto [ranked, wider] = run_wider_pair(3.2, 4, 0.32, 7.04, 4, 0.64);
-      check(ranked.size() == 2 && wider.empty(), "difference within measured spread does not emit narrower_pass diff");
+      // Equal per-unit time (64 rows @ 6.4 ms over 1e9 matches 32 rows @ 3.2 ms over 0.5e9): no break, both rank.
+      const auto [ranked, wider] = run_wider_pair(3.2, 4, 0.32, 6.4, 4, 0.64);
+      check(ranked.size() == 2 && wider.empty(), "equal per-unit time does not emit narrower_pass diff");
     }
     {
-      // Insufficient samples (< 2 on one side) cannot judge spread -> no emission.
-      const auto [ranked, wider] = run_wider_pair(3.2, 1, 0.0, 12.8, 4, 0.1);
-      check(ranked.size() == 2 && wider.empty(), "insufficient samples (< 2) does not emit narrower_pass diff");
-    }
-    {
-      // Normal faster-or-equal wider pass (64 rows @ 5.12 ms = 0.08 ms/row <= 0.1 ms/row).
+      // Normal faster-or-equal wider pass (64 rows @ 5.12 ms over 1e9 <= 0.1 ms per 0.5e9): no break, both rank.
       const auto [ranked, wider] = run_wider_pair(3.2, 4, 0.1, 5.12, 4, 0.1);
       check(ranked.size() == 2 && wider.empty(), "normal faster-or-equal wider pass does not emit narrower_pass diff");
     }
@@ -3548,7 +3601,7 @@ int main(int argc, char** argv) {
                               double bytes_override = -1.0) {
       plan::RankInputs in;
       in.speed = test_speed();
-      in.speed.measurement_series = series_list;
+      set_series_store(in.speed, series_list);
       in.request_work.prompt_rows = query_rows;
       in.request_work.reused_prefix = query_pos;
       in.cpu_threads = 8;
@@ -3671,7 +3724,8 @@ int main(int argc, char** argv) {
       attn_series.cpu_threads = 8;
       attn_series.fixed_rows = 32;
       attn_series.points = {make_pt(32, 100, st_lo.flops, t_lo), make_pt(32, 1000, st_hi.flops, t_hi)};
-      in.speed.measurement_series.push_back(attn_series);
+      std::string attn_diag;
+      check(plan::insert_measurement_series(in.speed, attn_series, &attn_diag), "attn series inserts");
       in.request_work.prompt_rows = 32;
       in.request_work.reused_prefix = 500;
       in.cpu_threads = 8;
@@ -3754,8 +3808,7 @@ int main(int argc, char** argv) {
           st.precision = FLYX_DT_BF16;
           st.bytes = 4e8 * 5.0;  // 5 ms each -> 10 ms scheduled sum
           w.stages.push_back(st);
-          in.speed.measured_stage_ms.push_back(stage_sample(interfaces::WorkStage::Device::gpu, sid, 0, pkey,
-                                                            plan::WorkPhase::prefill, 0, 64, 64, 64, 5.0));
+          add_exact_stage_sample(in.speed, st, 0, pkey, plan::WorkPhase::prefill, 0, 64, 64, 5.0);
         }
         w.stages[1].depends_on = {0};
         plan::MeasuredStageSample wp = whole_layer_sample("", -1, pkey, plan::WorkPhase::prefill, 0, 64, 64, 64,
@@ -3763,7 +3816,7 @@ int main(int argc, char** argv) {
         wp.kernel = "pass_k";
         wp.sample_count = sample_cnt;
         wp.spread_ms = spread_ms;
-        in.speed.measured_stage_ms.push_back(wp);
+        in.speed.measured_block_ms.push_back(wp);
         plan::PassWorkQuote pass;
         pass.context_pos = 0;
         pass.rows = 64;
@@ -3818,10 +3871,12 @@ int main(int argc, char** argv) {
         supply_stage_kernels(q.prefill.passes[0].layers);
         supply_stage_kernels(q.decode.decode_intervals[0].layers);
         q.bytes_counted_by = interfaces::BytesCountedBy::measurement;
-        const size_t n0 = in.speed.measured_stage_ms.size();
+        const std::string qkey = plan::make_placement_id(pp);
         add_fake_samples_for_quote(in.speed, q, in.cpu_threads);
-        for (size_t k = n0; k < in.speed.measured_stage_ms.size(); ++k) {
-          in.speed.measured_stage_ms[k].ms *= scale;
+        for (auto& ms : in.speed.measurement_series) {
+          if (ms.placement_id == qkey) {
+            for (auto& pt : ms.points) pt.ms *= scale;
+          }
         }
         in.candidates.push_back(std::move(q));
       }
@@ -3913,10 +3968,7 @@ int main(int argc, char** argv) {
       st.precision = FLYX_DT_BF16;
       st.bytes = 4e8;  // 1 ms diagnostic roofline
       lw.stages.push_back(st);
-      in.speed.measured_stage_ms.push_back(
-          stage_sample(interfaces::WorkStage::Device::gpu, "g", 0, pkey, plan::WorkPhase::prefill, 0, 64, 64, 64, 8.0));
-      in.speed.measured_stage_ms.back().kernel = "gk";
-      in.speed.measured_stage_ms.back().covered_kernels = {"gk"};
+      add_exact_stage_sample(in.speed, st, 0, pkey, plan::WorkPhase::prefill, 0, 64, 64, 8.0);
       plan::PassWorkQuote pass;
       pass.context_pos = 0;
       pass.rows = 64;
@@ -3946,10 +3998,7 @@ int main(int argc, char** argv) {
       st.precision = FLYX_DT_BF16;
       st.flops = 1e9;
       lw.stages.push_back(st);
-      in.speed.measured_stage_ms.push_back(
-          stage_sample(interfaces::WorkStage::Device::gpu, "g", 0, pkey, plan::WorkPhase::prefill, 0, 64, 64, 64, 0.0));
-      in.speed.measured_stage_ms.back().kernel = "gk";
-      in.speed.measured_stage_ms.back().covered_kernels = {"gk"};
+      add_exact_stage_sample(in.speed, st, 0, pkey, plan::WorkPhase::prefill, 0, 64, 64, 0.0);
       plan::PassWorkQuote pass;
       pass.context_pos = 0;
       pass.rows = 64;
@@ -3997,13 +4046,22 @@ int main(int argc, char** argv) {
         s_ctx.fixed_rows = 1;
         s_ctx.fixed_context_pos = 0;
         s_ctx.points = {{1, 0, 1, 1e9, 2.0, 4, 0.05}};
-        in.speed.measurement_series = {s_rows, s_ctx};
-        auto ms = stage_sample(interfaces::WorkStage::Device::gpu, "st", 0, pkey, plan::WorkPhase::prefill, 0, 1, 1, 1,
-                               2.0);
-        ms.kernel = "attn_k";
-        ms.covered_kernels = {"attn_k"};
-        ms.work = 1e9;
-        in.speed.measured_stage_ms.push_back(ms);
+        set_series_store(in.speed, {s_rows, s_ctx});
+        plan::MeasurementSeries one_row_exact;
+        one_row_exact.varies = plan::MeasurementSeries::Varies::rows;
+        one_row_exact.phase = plan::WorkPhase::prefill;
+        one_row_exact.precision = FLYX_DT_BF16;
+        one_row_exact.placement_id = pkey;
+        one_row_exact.device = interfaces::WorkStage::Device::gpu;
+        one_row_exact.kernel = "attn_k";
+        one_row_exact.timing_boundary = "st";
+        one_row_exact.layer_index = 0;
+        one_row_exact.cpu_threads = 8;
+        one_row_exact.fixed_context_pos = 0;
+        one_row_exact.points.push_back({1, 0, 0, 1e9, 2.0, 4, 0.05});
+        std::string one_row_exact_diag;
+        check(plan::insert_measurement_series(in.speed, one_row_exact, &one_row_exact_diag),
+              "F1a 1-row exact point inserts");
 
         interfaces::LayerWork lw;
         lw.layer_index = 0;
@@ -4046,14 +4104,21 @@ int main(int argc, char** argv) {
         const plan::Placement qp = make_placement(rows, interfaces::PrefillOrder::pass_by_pass,
                                                   interfaces::ColdExpertPath::gpu_reads_ram);
         const std::string qpkey = plan::make_placement_id(qp);
-        plan::MeasuredStageSample sp = stage_sample(interfaces::WorkStage::Device::gpu, "st", 0, qpkey,
-                                                    plan::WorkPhase::prefill, 0, rows, 1, 2, 2.0);
-        sp.kernel = "kern_r";
-        sp.covered_kernels = {"kern_r"};
-        sp.observed_rows = 1;
-        sp.observed_context_pos = 0;
-        sp.observed_context_end = 1;
-        in.speed.measured_stage_ms.push_back(sp);
+        plan::MeasurementSeries one_row_obs;
+        one_row_obs.varies = plan::MeasurementSeries::Varies::rows;
+        one_row_obs.phase = plan::WorkPhase::prefill;
+        one_row_obs.precision = FLYX_DT_BF16;
+        one_row_obs.placement_id = qpkey;
+        one_row_obs.device = interfaces::WorkStage::Device::gpu;
+        one_row_obs.kernel = "kern_r";
+        one_row_obs.timing_boundary = "st";
+        one_row_obs.layer_index = 0;
+        one_row_obs.cpu_threads = 8;
+        one_row_obs.fixed_context_pos = 0;
+        one_row_obs.points.push_back({1, 0, 0, 1e6, 2.0, 4, 0.05});
+        std::string one_row_obs_diag;
+        check(plan::insert_measurement_series(in.speed, one_row_obs, &one_row_obs_diag),
+              "1-row observation inserts as an exact point");
 
         interfaces::LayerWork lw;
         lw.layer_index = 0;
@@ -4113,7 +4178,8 @@ int main(int argc, char** argv) {
           {200, 0, 0, 200.0, 5.0, 4, 0.05},
           {400, 0, 0, 400.0, 10.0, 4, 0.05},
       };
-      in.speed.measurement_series.push_back(s);
+      std::string broken_diag;
+      check(plan::insert_measurement_series(in.speed, s, &broken_diag), "broken series inserts");
 
       interfaces::LayerWork lw;
       lw.layer_index = 0;
@@ -4172,8 +4238,7 @@ int main(int argc, char** argv) {
         st.precision = FLYX_DT_BF16;
         st.bytes = 1e6;
         lw.stages.push_back(st);
-        in.speed.measured_stage_ms.push_back(stage_sample(interfaces::WorkStage::Device::gpu, sid, 0, pkey,
-                                                          plan::WorkPhase::prefill, 0, 64, 64, 64, sms));
+        add_exact_stage_sample(in.speed, st, 0, pkey, plan::WorkPhase::prefill, 0, 64, 64, sms);
       };
       add("s1", s1_ms);
       add("s2", s2_ms);
@@ -4183,7 +4248,7 @@ int main(int argc, char** argv) {
       wp.kernel = "pass_wall";
       wp.sample_count = 4;
       wp.spread_ms = 0.2;
-      in.speed.measured_stage_ms.push_back(wp);
+      in.speed.measured_block_ms.push_back(wp);
       plan::PassWorkQuote pass;
       pass.context_pos = 0;
       pass.rows = 64;
@@ -4288,10 +4353,7 @@ int main(int argc, char** argv) {
       st.precision = FLYX_DT_BF16;
       st.bytes = 1e6;
       lw.stages.push_back(st);
-      in.speed.measured_stage_ms.push_back(stage_sample(interfaces::WorkStage::Device::gpu, "pre", 0, pkey,
-                                                        plan::WorkPhase::prefill, 0, 64, 64, 64, 5.0));
-      in.speed.measured_stage_ms.back().kernel = "pre_k";
-      in.speed.measured_stage_ms.back().covered_kernels = {"pre_k"};
+      add_exact_stage_sample(in.speed, st, 0, pkey, plan::WorkPhase::prefill, 0, 64, 64, 5.0);
       plan::PassWorkQuote pass;
       pass.context_pos = 0;
       pass.rows = 64;
@@ -4339,10 +4401,7 @@ int main(int argc, char** argv) {
       rst.precision = FLYX_DT_BF16;
       rst.bytes = 1e6;
       rlw.stages.push_back(rst);
-      in_rep.speed.measured_stage_ms.push_back(stage_sample(interfaces::WorkStage::Device::gpu, "replay_head", 0, pkey,
-                                                            plan::WorkPhase::prefill, 1023, 1024, 1, 1, 2.5));
-      in_rep.speed.measured_stage_ms.back().kernel = "replay_k";
-      in_rep.speed.measured_stage_ms.back().covered_kernels = {"replay_k"};
+      add_exact_stage_sample(in_rep.speed, rst, 0, pkey, plan::WorkPhase::prefill, 1023, 1024, 1, 2.5);
       plan::PassWorkQuote rpass;
       rpass.context_pos = 1023;
       rpass.rows = 1;
@@ -4370,9 +4429,14 @@ int main(int argc, char** argv) {
     auto run_wall_floor = [&](double wall_ms, int sample_cnt) {
       plan::RankInputs in;
       in.speed = test_speed();
-      in.speed.pcie.h2d_pinned.clear();
-      in.speed.pcie.h2d_pinned.push_back(
-          {1e8, {1e7, plan::TimeCountedBy::measurement, 4, "pcie_h2d_100mb", false}});
+      in.speed.measurement_series.clear();  // isolate: only the wall lane below (no per-unit contradiction).
+      plan::MeasurementSeries wall_lane;
+      wall_lane.varies = plan::MeasurementSeries::Varies::bytes;
+      wall_lane.device = interfaces::WorkStage::Device::pcie_h2d;
+      wall_lane.host_memory_class = plan::HostMemoryClass::pinned;
+      wall_lane.points.push_back({0, 0, 0, 1e8, 10.0, 4, 0.05, 1e8});
+      std::string wall_lane_diag;
+      check(plan::insert_measurement_series(in.speed, wall_lane, &wall_lane_diag), "wall lane inserts");
       in.request_work.prompt_rows = 64;
       in.cpu_threads = 8;
       interfaces::LayerWork lw;
@@ -4394,11 +4458,7 @@ int main(int argc, char** argv) {
       gpu.bytes = 4e8;
       gpu.depends_on = {0};
       lw.stages = {up, gpu};
-      in.speed.measured_stage_ms.push_back(
-          stage_sample(interfaces::WorkStage::Device::gpu, "compute", 0, pkey, plan::WorkPhase::prefill, 0, 64, 64, 64,
-                       2.0));
-      in.speed.measured_stage_ms.back().kernel = "gpu_k";
-      in.speed.measured_stage_ms.back().covered_kernels = {"gpu_k"};
+      add_exact_stage_sample(in.speed, gpu, 0, pkey, plan::WorkPhase::prefill, 0, 64, 64, 2.0);
 
       plan::MeasuredStageSample wp =
           whole_layer_sample("", -1, pkey, plan::WorkPhase::prefill, 0, 64, 64, 64, wall_ms, {"upload", "compute"});
@@ -4407,7 +4467,7 @@ int main(int argc, char** argv) {
       wp.covered_kernels = {"pcie_up_k", "gpu_k"};
       wp.sample_count = sample_cnt;
       wp.spread_ms = 0.1;
-      in.speed.measured_stage_ms.push_back(wp);
+      in.speed.measured_block_ms.push_back(wp);
 
       plan::PassWorkQuote pass;
       pass.context_pos = 0;
@@ -4460,11 +4520,7 @@ int main(int argc, char** argv) {
         pst.precision = FLYX_DT_BF16;
         pst.bytes = 1e6;
         plw.stages = {pst};
-        auto psamp = stage_sample(interfaces::WorkStage::Device::gpu, "pre", 0, pkey, plan::WorkPhase::prefill, 0, 64,
-                                  64, 64, 5.0);
-        psamp.kernel = "pre_k";
-        psamp.covered_kernels = {"pre_k"};
-        in.speed.measured_stage_ms.push_back(psamp);
+        add_exact_stage_sample(in.speed, pst, 0, pkey, plan::WorkPhase::prefill, 0, 64, 64, 5.0);
         plan::PassWorkQuote ppass{0, 64, {plw}};
 
         interfaces::LayerWork lw;
@@ -4479,11 +4535,7 @@ int main(int argc, char** argv) {
           st.precision = FLYX_DT_BF16;
           st.bytes = 1e6;
           lw.stages.push_back(st);
-          auto samp = stage_sample(interfaces::WorkStage::Device::gpu, sid, 0, pkey, plan::WorkPhase::decode, 64, 72,
-                                   1, 1, 6.0);
-          samp.kernel = st.kernel;
-          samp.covered_kernels = {st.kernel};
-          in.speed.measured_stage_ms.push_back(samp);
+          add_exact_stage_sample(in.speed, st, 0, pkey, plan::WorkPhase::decode, 64, 72, 1, 6.0);
         }
         lw.stages[1].depends_on = {0};
         if (include_64_65) {
@@ -4492,7 +4544,7 @@ int main(int argc, char** argv) {
           sub.kernel = "dec_pass_k";
           sub.covered_devices = {interfaces::WorkStage::Device::gpu, interfaces::WorkStage::Device::gpu};
           sub.covered_kernels = {"s1_k", "s2_k"};
-          in.speed.measured_stage_ms.push_back(sub);
+          in.speed.measured_block_ms.push_back(sub);
         }
         if (include_64_72) {
           plan::MeasuredStageSample exact =
@@ -4500,7 +4552,7 @@ int main(int argc, char** argv) {
           exact.kernel = "dec_pass_k";
           exact.covered_devices = {interfaces::WorkStage::Device::gpu, interfaces::WorkStage::Device::gpu};
           exact.covered_kernels = {"s1_k", "s2_k"};
-          in.speed.measured_stage_ms.push_back(exact);
+          in.speed.measured_block_ms.push_back(exact);
         }
         plan::DecodeIntervalQuote iv;
         iv.context_begin = 64;
@@ -4540,11 +4592,7 @@ int main(int argc, char** argv) {
           st.precision = FLYX_DT_BF16;
           st.bytes = 1e6;
           lw.stages.push_back(st);
-          auto samp = stage_sample(interfaces::WorkStage::Device::gpu, sid, 0, pkey, plan::WorkPhase::prefill, 0, 64,
-                                   64, 64, 6.0);
-          samp.kernel = st.kernel;
-          samp.covered_kernels = {st.kernel};
-          in.speed.measured_stage_ms.push_back(samp);
+          add_exact_stage_sample(in.speed, st, 0, pkey, plan::WorkPhase::prefill, 0, 64, 64, 6.0);
         }
         lw.stages[1].depends_on = {0};
         plan::MeasuredStageSample wp =
@@ -4552,7 +4600,7 @@ int main(int argc, char** argv) {
         wp.kernel = "pass_k";
         wp.covered_devices = std::move(devs);
         wp.covered_kernels = std::move(kerns);
-        in.speed.measured_stage_ms.push_back(wp);
+        in.speed.measured_block_ms.push_back(wp);
         plan::PassWorkQuote pass;
         pass.context_pos = 0;
         pass.rows = 64;
@@ -4603,14 +4651,21 @@ int main(int argc, char** argv) {
       in.speed = test_speed();
       in.request_work.prompt_rows = 64;
       in.cpu_threads = 8;
-      auto sp = stage_sample(interfaces::WorkStage::Device::gpu, "st", 0, pkey, plan::WorkPhase::prefill, 0, 64, 1, 64,
-                             2.0);
-      sp.kernel = "kern_legacy";
-      sp.covered_kernels = {"kern_legacy"};
-      sp.observed_rows = 1;
-      sp.observed_context_pos = 0;
-      sp.observed_context_end = 1;
-      in.speed.measured_stage_ms.push_back(sp);
+      plan::MeasurementSeries legacy_one_row;
+      legacy_one_row.varies = plan::MeasurementSeries::Varies::rows;
+      legacy_one_row.phase = plan::WorkPhase::prefill;
+      legacy_one_row.precision = FLYX_DT_BF16;
+      legacy_one_row.placement_id = pkey;
+      legacy_one_row.device = interfaces::WorkStage::Device::gpu;
+      legacy_one_row.kernel = "kern_legacy";
+      legacy_one_row.timing_boundary = "st";
+      legacy_one_row.layer_index = 0;
+      legacy_one_row.cpu_threads = 8;
+      legacy_one_row.fixed_context_pos = 0;
+      legacy_one_row.points.push_back({1, 0, 0, 1e6, 2.0, 4, 0.05});
+      std::string legacy_one_row_diag;
+      check(plan::insert_measurement_series(in.speed, legacy_one_row, &legacy_one_row_diag),
+            "legacy 1-row observation inserts");
       interfaces::LayerWork lw;
       lw.layer_index = 0;
       lw.rows = 64;
@@ -4658,7 +4713,7 @@ int main(int argc, char** argv) {
         s1.points = {{100, 0, 0, 100.0, 10.0, 4, 0.05}, {400, 0, 0, 400.0, 10.0, 4, 0.05}};
         plan::MeasurementSeries s2 = s1;
         s2.points = {{200, 0, 0, 200.0, 5.0, 4, 0.05}, {400, 0, 0, 400.0, 10.0, 4, 0.05}};
-        in.speed.measurement_series = {s1, s2};
+        set_series_store(in.speed, {s1, s2});
 
         interfaces::LayerWork lw;
         lw.layer_index = 0;
@@ -4703,29 +4758,30 @@ int main(int argc, char** argv) {
     constexpr double k1MB = 1.0 * (1 << 20);
     constexpr double k100MB = 100.0 * (1 << 20);
     {
-      plan::PcieRates pcie;
-      pcie.h2d_pinned.push_back({k1MB, {1e7, plan::TimeCountedBy::measurement, 4, "pcie", false}});
-      bool interp_1m = true, interp_100m = false;
-      const auto r1m = pcie.at(true, true, k1MB, &interp_1m);
-      const auto r100m = pcie.at(true, true, k100MB, &interp_100m);
-      check(r1m.counted_by == plan::TimeCountedBy::measurement && !interp_1m && near(r1m.value, 1e7, 1e-6),
-            "Round 5 F4a: PcieRates exact 1 MB match stays TimeCountedBy::measurement");
-      check(r100m.counted_by != plan::TimeCountedBy::measurement && interp_100m && near(r100m.value, 1e7, 1e-6),
-            "Round 5 F4a: PcieRates 100 MB from single 1 MB point is NEVER tagged TimeCountedBy::measurement");
+      // Fix 5: lane points are series points now (PcieRates deleted). Exact 1 MB
+      // stays exact (empty stage_time_bounds); 100 MB from the single 1 MB point
+      // is a typed bound carrying its basis, never an exact measurement.
+      plan::MeasurementSeries lane;
+      lane.varies = plan::MeasurementSeries::Varies::bytes;
+      lane.device = interfaces::WorkStage::Device::pcie_h2d;
+      lane.host_memory_class = plan::HostMemoryClass::pinned;
+      lane.points.push_back({0, 0, 0, k1MB, k1MB / 1e7, 4, 0.005, k1MB});
+      plan::SpeedTable lane_speed;
+      lane_speed.version = 42;
+      std::string lane_diag;
+      check(plan::insert_measurement_series(lane_speed, lane, &lane_diag), "lane series inserts");
+      const auto lane_index = plan::build_measurement_series_index(lane_speed);
+      const auto lane_bound = plan::evaluate_two_rule_series_bound(lane_index.front(), k100MB);
+      check(lane_bound.ok && near(lane_bound.bound_ms, 100.0 * k1MB / 1e7, 1e-9) &&
+                !lane_bound.basis.empty(),
+            "Round 5 F4a: 100 MB from single 1 MB series point is a typed bound with basis, never exact");
     }
     const plan::Placement pp = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
                                               interfaces::ColdExpertPath::gpu_reads_ram);
-    auto run_xfer = [&](double bytes, bool h2d, bool pinned, std::vector<plan::MeasurementSeries> xseries,
-                        bool clear_pcie = true) {
+    auto run_xfer = [&](double bytes, bool h2d, bool pinned, std::vector<plan::MeasurementSeries> xseries) {
       plan::RankInputs in;
       in.speed = test_speed();
-      if (clear_pcie) {
-        in.speed.pcie.h2d_pinned.clear();
-        in.speed.pcie.h2d_pageable.clear();
-        in.speed.pcie.d2h_pinned.clear();
-        in.speed.pcie.d2h_pageable.clear();
-      }
-      in.speed.measurement_series = std::move(xseries);
+      set_series_store(in.speed, std::move(xseries));
       in.request_work.prompt_rows = 64;
       in.cpu_threads = 8;
       interfaces::LayerWork lw;
@@ -4823,7 +4879,7 @@ int main(int argc, char** argv) {
       plan::MeasurementSeries s_pg = s_pin;
       s_pg.host_memory_class = plan::HostMemoryClass::pageable;
       s_pg.points[0].ms = 90.0;
-      sp.measurement_series = {s_pin, s_pg};
+      set_series_store(sp, {s_pin, s_pg});
       return sp;
     };
 
@@ -4872,16 +4928,12 @@ int main(int argc, char** argv) {
       {
         plan::RankInputs in;
         in.speed = make_speed_100mb();
-        in.speed.measured_stage_ms.push_back(
-            stage_sample(interfaces::WorkStage::Device::gpu, "pre_gpu", 0, pre_key, plan::WorkPhase::prefill, 0, 64, 64,
-                         64, 10.0));
-        in.speed.measured_stage_ms.back().kernel = "pre_gpu_k";
-        in.speed.measured_stage_ms.back().covered_kernels = {"pre_gpu_k"};
-        in.speed.measured_stage_ms.push_back(
-            stage_sample(interfaces::WorkStage::Device::gpu, "dec_gpu", 0, dec_key, plan::WorkPhase::decode, 64, 72, 1,
-                         1, 9.0));
-        in.speed.measured_stage_ms.back().kernel = "dec_gpu_k";
-        in.speed.measured_stage_ms.back().covered_kernels = {"dec_gpu_k"};
+        add_scope_series_sample(in.speed, plan::WorkPhase::prefill, FLYX_DT_BF16,
+                                        interfaces::WorkStage::Device::gpu, "pre_gpu_k", "pre_gpu", 0,
+                                        pre_key, 0, 64, 10.0);
+        add_scope_series_sample(in.speed, plan::WorkPhase::decode, FLYX_DT_BF16,
+                                        interfaces::WorkStage::Device::gpu, "dec_gpu_k", "dec_gpu", 0,
+                                        dec_key, 64, 1, 9.0);
         in.request_work.prompt_rows = 64;
         in.request_work.remaining_decode_tokens = 8;
         in.cpu_threads = 8;
@@ -4957,11 +5009,9 @@ int main(int argc, char** argv) {
       auto ok_pin = *plan::quote_decode_again_after_prefill(old, dec_pin, edge, 8, issued_pin);
       plan::RankInputs in;
       in.speed = make_speed_100mb();
-      in.speed.measured_stage_ms.push_back(
-          stage_sample(interfaces::WorkStage::Device::gpu, "pre_gpu", 0, pre_key, plan::WorkPhase::prefill, 0, 64, 64,
-                       64, 82.0));
-      in.speed.measured_stage_ms.back().kernel = "pre_gpu_k";
-      in.speed.measured_stage_ms.back().covered_kernels = {"pre_gpu_k"};
+      add_scope_series_sample(in.speed, plan::WorkPhase::prefill, FLYX_DT_BF16,
+                                      interfaces::WorkStage::Device::gpu, "pre_gpu_k", "pre_gpu", 0,
+                                      pre_key, 0, 64, 82.0);
       in.request_work.prompt_rows = 64;
       in.request_work.remaining_decode_tokens = 8;
       in.cpu_threads = 8;
@@ -4994,16 +5044,20 @@ int main(int argc, char** argv) {
       constexpr double k1MB = 1.0 * (1 << 20);
       plan::RankInputs in;
       in.speed = test_speed();
-      in.speed.pcie.h2d_pinned.clear();
-      in.speed.pcie.h2d_pageable.clear();
-      in.speed.pcie.d2h_pinned.clear();
-      in.speed.pcie.d2h_pageable.clear();
+      in.speed.measurement_series.clear();
       plan::MeasurementSeries bad;
       bad.varies = plan::MeasurementSeries::Varies::bytes;
       bad.device = interfaces::WorkStage::Device::pcie_h2d;
       bad.host_memory_class = plan::HostMemoryClass::pinned;
       bad.points.push_back({0, 0, 0, k1MB, 0.0, 4, 0.005, k1MB});
-      in.speed.measurement_series = {bad};
+      std::string bad_diag;
+      check(!plan::insert_measurement_series(in.speed, bad, &bad_diag) && !bad_diag.empty(),
+            "Fix 8: zero-duration transfer point is rejected at the single insert point with diagnostic");
+      size_t bytes_points = 0;
+      for (const auto& ls : plan::build_measurement_series_index(in.speed)) {
+        if (ls.varies == plan::MeasurementSeries::Varies::bytes) bytes_points += ls.raw.size();
+      }
+      check(bytes_points == 0, "Fix 8: the rejected point never enters the store");
       in.request_work.prompt_rows = 64;
       in.cpu_threads = 8;
       const plan::Placement pp = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
@@ -5056,11 +5110,7 @@ int main(int argc, char** argv) {
     auto run_100mb = [&](double exact_ms) {
       plan::RankInputs in;
       in.speed = test_speed();
-      in.speed.pcie.h2d_pinned.clear();
-      in.speed.pcie.h2d_pageable.clear();
-      in.speed.pcie.d2h_pinned.clear();
-      in.speed.pcie.d2h_pageable.clear();
-      in.speed.measurement_series = {xfer_series(exact_ms)};
+      set_series_store(in.speed, {xfer_series(exact_ms)});
       in.diagnostic_peaks = peaks;
       in.request_work.prompt_rows = 64;
       in.cpu_threads = 8;
@@ -5128,10 +5178,6 @@ int main(int argc, char** argv) {
     constexpr double k1MB = 1.0 * (1 << 20);
     plan::RankInputs in;
     in.speed = test_speed();
-    in.speed.pcie.h2d_pinned.clear();
-    in.speed.pcie.h2d_pageable.clear();
-    in.speed.pcie.d2h_pinned.clear();
-    in.speed.pcie.d2h_pageable.clear();
     plan::MeasurementSeries s1;
     s1.varies = plan::MeasurementSeries::Varies::bytes;
     s1.device = interfaces::WorkStage::Device::pcie_h2d;
@@ -5139,7 +5185,7 @@ int main(int argc, char** argv) {
     s1.points.push_back({0, 0, 0, k1MB, 0.1, 4, 0.005, k1MB});
     plan::MeasurementSeries s2 = s1;
     s2.points.push_back({0, 0, 0, 2 * k1MB, 0.2, 4, 0.005, 2 * k1MB});
-    in.speed.measurement_series = {s1, s2};
+    set_series_store(in.speed, {s1, s2});
     const auto index = plan::build_measurement_series_index(in.speed);
     size_t bytes_series = 0;
     for (const auto& ls : index) {

@@ -15,15 +15,8 @@ namespace {
 
 bool finite_positive(double v) { return std::isfinite(v) && v > 0; }
 
-// One priced stage duration: the formula's, or a matched sample's.
-struct StagePrice {
-  bool ok = false;
-  std::string fail;
-  double ms = 0;
-};
-
-// Exact executable scope only: a flat MeasuredStageSample matches ONLY its
-// single exact observed point (`observed_*` where specified on a declared
+// Exact executable scope only: a block/wall MeasuredStageSample matches ONLY
+// its single exact observed point (`observed_*` where specified on a declared
 // range, else exact `min == max`). Beyond an exact observed point, ONLY a
 // typed StageTimeBound derived from a MeasurementSeries can authorize.
 bool sample_matches_scope(const MeasuredStageSample& s, int ctx_lo, int ctx_hi, int rows) {
@@ -34,47 +27,6 @@ bool sample_matches_scope(const MeasuredStageSample& s, int ctx_lo, int ctx_hi, 
                              ? (*s.observed_context_pos == ctx_lo && *s.observed_context_end == ctx_hi)
                              : (s.min_context_pos == ctx_lo && s.max_context_pos == ctx_hi);
   return rows_exact && ctx_exact;
-}
-
-// Strict single-stage sample match: phase, device, precision, kernel,
-// placement, a NON-EMPTY timing boundary naming exactly this stage, exact
-// scope (or proven bound with basis), execution shape (threads, dtype,
-// kernel), covered devices/kernels, and the exact layer. An empty timing
-// boundary never matches anything; an empty kernel never matches anything
-// (never a wildcard). Work-axis inference never runs across flat samples — it
-// requires a typed MeasurementSeries.
-const MeasuredStageSample* find_sample(const SpeedTable& speed, const interfaces::WorkStage& stage, WorkPhase phase,
-                                       const std::string& pkey, int ctx_lo, int ctx_hi, int rows, int layer_index,
-                                       int cpu_threads) {
-  for (const auto& s : speed.measured_stage_ms) {
-    if (s.phase != phase) continue;
-    if (s.device != stage.device) continue;
-    if (s.precision != stage.precision) continue;
-    if (s.kernel.empty() || stage.kernel.empty()) continue;  // empty matches NOTHING
-    if (s.kernel != stage.kernel) continue;
-    if (s.placement_id != pkey) continue;
-    if (s.timing_boundary.empty()) continue;  // never matches: refused
-    if (s.timing_boundary != stage.stage_id) continue;
-    if (!sample_matches_scope(s, ctx_lo, ctx_hi, rows)) continue;
-    if (s.layer_index != layer_index) continue;
-    // Execution shape: threads bind the elapsed time; a sample never reuses
-    // across mismatched pools.
-    if (s.cpu_threads != cpu_threads) continue;
-    // Single-stage match only: the sample must declare exactly this stage.
-    // Multi-stage or multi-layer samples never match a single stage.
-    if (s.covered_stages.size() != 1 || s.covered_stages[0] != stage.stage_id) continue;
-    // Covered devices/kernels bind the time where present.
-    if (!s.covered_devices.empty()) {
-      if (s.covered_devices.size() != 1 || s.covered_devices[0] != stage.device) continue;
-    }
-    if (!s.covered_kernels.empty()) {
-      if (s.covered_kernels.size() != 1 || s.covered_kernels[0].empty() || s.covered_kernels[0] != stage.kernel)
-        continue;
-    }
-    if (!std::isfinite(s.ms) || s.ms < 0) continue;
-    return &s;
-  }
-  return nullptr;
 }
 
 std::string unmeasured_scope_reason(const interfaces::WorkStage& st, int layer, WorkPhase phase,
@@ -93,8 +45,8 @@ std::string unmeasured_scope_reason(const interfaces::WorkStage& st, int layer, 
 }
 
 // Transfer stage pricing ONLY from measured transfer MeasurementSeries
-// (Varies::bytes, including PcieRates points, scoped by direction and host
-// memory class) or measured disk / shared RAM rates, plus measured fixed costs.
+// (Varies::bytes, scoped by direction and host memory class) or measured disk
+// / shared RAM rates, plus measured fixed costs.
 // Non-exact transfer sizes use the two-rule conservative bound (never tagged as
 // exact "measured"). Unmeasured or contradicted rate/series refuses with scope
 // named.
@@ -468,7 +420,7 @@ void check_narrower_pass_diffs(std::vector<MeasuredTimeDiff>* out, const SpeedTa
   if (sample.min_rows <= 0 || sample.min_rows != sample.max_rows) return;
   if (sample.sample_count < 2 || !finite_positive(sample.ms)) return;
   if (sample.kernel.empty() || sample.timing_boundary.empty()) return;
-  for (const auto& other : speed.measured_stage_ms) {
+  for (const auto& other : speed.measured_block_ms) {
     if (&other == &sample) continue;
     if (other.min_rows <= 0 || other.min_rows != other.max_rows) continue;
     if (other.min_rows == sample.min_rows) continue;
@@ -864,14 +816,28 @@ struct Scheduler {
       const int match_rows = it.chunk_rows > 0 ? it.chunk_rows : (it.chunk == -1 ? std::max(1, total_rows) : 1);
       const int clo = it.ctx_lo, chi = it.ctx_hi == it.ctx_lo ? it.ctx_lo + 1 : it.ctx_hi;
       const double w = stage_work(st);
-      const WorkBoundResult wb =
-          resolve_stage_work_bound(*series_index, st, w, phase, pkey, it.layer, cpu_threads, match_rows, clo, chi,
-                                   measured_time_diffs, *scope, *candidate_id, it.ctx_lo);
-      const MeasuredStageSample* sample =
-          wb.found ? nullptr : find_sample(*speed, st, phase, pkey, clo, chi, match_rows, it.layer, cpu_threads);
       double dur = 0;
-      if (wb.found || sample) {
-        const double measured_or_bound_ms = wb.found ? wb.ms : sample->ms;
+      if (!(w > 0) && (st.device == Device::gpu || st.device == Device::cpu)) {
+        // Zero binding work: the stage does nothing on the work axis, so it
+        // takes no work time (Fix 5: series points need positive work and a
+        // zero-work stage cannot carry one). A barrier/sync it declares still
+        // prices from measured sync_ms.
+        if (st.needs_sync) {
+          if (!is_measured_fixed_cost(speed->sync_ms)) {
+            *fail = "unmeasured scope: fixed cost sync_ms, stage=" + st.stage_id +
+                    ", layer=" + std::to_string(it.layer) + ", phase=" + phase_name(phase);
+            return false;
+          }
+          dur = speed->sync_ms.value;
+        }
+      } else {
+        const WorkBoundResult wb =
+            resolve_stage_work_bound(*series_index, st, w, phase, pkey, it.layer, cpu_threads, match_rows, clo,
+                                     chi, measured_time_diffs, *scope, *candidate_id, it.ctx_lo);
+        // Single exact points and bounds come ONLY from the ONE canonical
+        // series store (Fix 5): the flat single-stage store is gone.
+        if (wb.found) {
+          const double measured_or_bound_ms = wb.ms;
         // Physics contradiction: zero/near-zero time for nonzero work, or
         // faster than the measured transfer / shared RAM bus floor, refuses.
         // Peak rates (DiagnosticPeakRates) never veto a stage here.
@@ -898,18 +864,13 @@ struct Scheduler {
         }
         // Roofline diagnosis only (DiagnosticPeakRates): never vetoes or
         // changes ranking. Skipped when peaks absent or unpriceable.
-        const int diag_cnt = wb.found ? wb.sample_count : sample->sample_count;
-        const double diag_spread = wb.found ? wb.spread_ms : sample->spread_ms;
         if (peaks) {
           if (const std::optional<double> roof = stage_roofline_ms(st, peaks, *speed, *series_index, cpu_threads)) {
             emit_measured_time_diff(measured_time_diffs, *scope, *candidate_id, it.ctx_lo, st.stage_id, *roof,
-                                    measured_or_bound_ms, diag_cnt, diag_spread);
+                                    measured_or_bound_ms, wb.sample_count, wb.spread_ms);
           }
         }
-        if (sample && !wb.found) {
-          check_narrower_pass_diffs(measured_time_diffs, *speed, *sample, *scope, *candidate_id, it.ctx_lo, st.stage_id);
-        }
-        if (wb.found && wb.is_bound) {
+        if (wb.is_bound) {
           OffloadCandidate::StageTimeBound sb;
           sb.stage_id = st.stage_id;
           sb.layer_index = it.layer;
@@ -948,6 +909,7 @@ struct Scheduler {
           stage_time_bounds.push_back(std::move(sb));
         }
         dur = *t;
+        }
       }
       (void)est;
       (void)proven;
@@ -1049,7 +1011,7 @@ const MeasuredStageSample* match_whole_layer(const SpeedTable& speed, WorkPhase 
                                              int layer, const ChunkView& chunk,
                                              const std::vector<interfaces::WorkStage>& stages,
                                              std::vector<int>* matched_out, int cpu_threads) {
-  for (const auto& s : speed.measured_stage_ms) {
+  for (const auto& s : speed.measured_block_ms) {
     if (s.phase != phase) continue;
     if (s.placement_id != pkey) continue;
     if (s.timing_boundary.empty()) continue;  // whole-layer samples carry an explicit boundary
@@ -1573,7 +1535,7 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const Placement& p
     d.has_enough_samples = s.sample_count >= 2;
     measured_time_diffs->push_back(std::move(d));
   };
-  for (const auto& s : speed.measured_stage_ms) {
+  for (const auto& s : speed.measured_block_ms) {
     if (s.placement_id != pkey || !std::isfinite(s.ms) || s.ms < 0) continue;
     if (s.phase != phase) continue;
     if ((s.timing_boundary.empty() && s.covered_stages.size() >= 2 && s.layer_index < 0) ||

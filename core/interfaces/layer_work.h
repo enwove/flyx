@@ -164,7 +164,7 @@ struct LayerWorkInput {
   ExecutionShape shape;
   const ExpertRowCounts* expert_rows = nullptr;
   // Optional (stage_id, kernel) variants supplied by the model or backend.
-  // Unlisted stages keep kernel empty and never match measured_stage_ms.
+  // Unlisted stages keep kernel empty and never match a series point.
   std::vector<std::pair<std::string, std::string>> stage_kernels;
 };
 
@@ -178,7 +178,7 @@ struct WorkStage {
   std::string stage_id;  // unique within the layer (e.g. "weight_upload")
   Device device = Device::gpu;
   flyx_dtype precision = FLYX_DT_BF16;
-  std::string kernel;  // kernel identity for measured_stage_ms matching (never empty for matching)
+  std::string kernel;  // kernel identity for series-point matching (never empty for matching)
   double bytes = 0;    // VRAM bytes (gpu), RAM bytes (cpu/host_ram_stage), move bytes (pcie_*/disk)
   double flops = 0;
   bool pinned_host = true;  // PCIe H2D/D2H rate selection
