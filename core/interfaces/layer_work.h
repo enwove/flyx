@@ -102,6 +102,7 @@ struct LayerDims {
   double gdn_out_bytes = -1;   // out projection (+ output norm)
   double hc_mix_bytes = -1;    // one MIX block's down+up+inject (+ norm)
   double ple_bytes = -1;       // table + key + value + conv weights
+  bool operator==(const LayerDims&) const = default;  // exact struct equality for KernelScope (Fix 1)
 };
 
 // L2-given placement for one layer: where its KV and experts live and how its
@@ -203,6 +204,9 @@ struct WorkStage {
   std::vector<CpuWorkItem> cpu_items;
   // Indices into LayerWork::stages that finish before this stage starts.
   std::vector<int> depends_on;
+  // The layer's shared geometry (set by build_layer_work from its LayerDims):
+  // L3 compares it by exact struct equality for KernelScope matching (Fix 1).
+  LayerDims dims;
 };
 
 // One layer's work for r rows from position p: an ordered list of dependent

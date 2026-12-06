@@ -917,11 +917,13 @@ interfaces::LayerWork build_layer_work(const interfaces::LayerWorkInput& in, con
       for (auto& s : out.stages) s.releases_weight_buffer = false;
       out.stages[size_t(scatter)].releases_weight_buffer = true;
     }
+    for (auto& s : out.stages) s.dims = dims;  // Fix 1: KernelScope compares LayerDims by struct equality
     return out;
   }
   if (in.placement.stream_weights && !moe && ffn_done >= 0) {
     out.stages[size_t(ffn_done)].releases_weight_buffer = true;
   }
+  for (auto& s : out.stages) s.dims = dims;  // Fix 1: KernelScope compares LayerDims by struct equality
   return out;
 }
 

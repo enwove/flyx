@@ -297,6 +297,7 @@ void add_fake_samples_for_layers(plan::SpeedTable& speed, const std::vector<inte
       ms.timing_boundary = st.stage_id;
       ms.layer_index = lw.layer_index;
       ms.cpu_threads = cpu_threads;
+      ms.dims = st.dims;
       ms.fixed_context_pos = ctx_lo;
       plan::MeasurementSeries::Point pt;
       pt.rows = rows;
@@ -480,6 +481,7 @@ void add_exact_stage_sample(plan::SpeedTable& speed, const interfaces::WorkStage
   msrs.timing_boundary = st.stage_id;
   msrs.layer_index = layer;
   msrs.cpu_threads = cpu_threads;
+  msrs.dims = st.dims;
   msrs.fixed_context_pos = ctx_lo;
   plan::MeasurementSeries::Point pt;
   pt.rows = rows;
@@ -499,7 +501,8 @@ void add_exact_stage_sample(plan::SpeedTable& speed, const interfaces::WorkStage
 void add_scope_series_sample(plan::SpeedTable& speed, plan::WorkPhase phase, flyx_dtype precision,
                              interfaces::WorkStage::Device device, const std::string& kernel,
                              const std::string& timing_boundary, int layer, const std::string& pkey,
-                             int fixed_context_pos, int rows, double ms) {
+                             int fixed_context_pos, int rows, double ms,
+                             const interfaces::LayerDims& dims = interfaces::LayerDims{}) {
   plan::MeasurementSeries msrs;
   msrs.varies = plan::MeasurementSeries::Varies::rows;
   msrs.phase = phase;
@@ -510,6 +513,7 @@ void add_scope_series_sample(plan::SpeedTable& speed, plan::WorkPhase phase, fly
   msrs.timing_boundary = timing_boundary;
   msrs.layer_index = layer;
   msrs.cpu_threads = 8;
+  msrs.dims = dims;
   msrs.fixed_context_pos = fixed_context_pos;
   plan::MeasurementSeries::Point pt;
   pt.rows = rows;
@@ -1243,36 +1247,157 @@ int main(int argc, char** argv) {
     // (a) A short-context sample never replaces a long-context stage (refuses with scope named).
     plan::SpeedTable short_sample = base_non_attn();
     add_scope_series_sample(short_sample, plan::WorkPhase::prefill, FLYX_DT_BF16,
-                            interfaces::WorkStage::Device::gpu, "attn_gpu", "attn_gpu", 0, pkey, 0, 256, 10.0);
+                            interfaces::WorkStage::Device::gpu, "attn_gpu", "attn_gpu", 0, pkey, 0, 256, 10.0,
+                            llama_dims());
     const auto [short_ranked, short_refused] = run_with_samples(short_sample);
     check(short_ranked.empty() && refused_with(short_refused, "unmeasured scope") &&
               refused_with(short_refused, "attn_gpu"),
           "(a) a short-context sample does NOT replace a long-context stage (refuses with scope named)");
-    // (b) Empty-boundary, wrong-phase, wrong-precision, wrong-kernel, and
-    // wrong-layer samples never match either (refuse with scope named).
-    for (const char* name : {"empty-boundary", "wrong-phase", "wrong-precision", "wrong-kernel", "wrong-layer"}) {
+    // (b) Wrong-phase, wrong-precision, and wrong-kernel samples never match
+    // either (refuse with scope named). Layer and timing boundary do NOT
+    // isolate (Fix 1: KernelScope ignores layer_index and timing_boundary).
+    for (const char* name : {"wrong-phase", "wrong-precision", "wrong-kernel"}) {
       plan::SpeedTable s = base_non_attn();
       plan::WorkPhase phase = plan::WorkPhase::prefill;
       flyx_dtype precision = FLYX_DT_BF16;
       std::string kernel = "attn_gpu";
       std::string timing = "attn_gpu";
       int layer = 0;
-      if (std::strcmp(name, "empty-boundary") == 0) {
-        timing.clear();
-      } else if (std::strcmp(name, "wrong-phase") == 0) {
+      if (std::strcmp(name, "wrong-phase") == 0) {
         phase = plan::WorkPhase::decode;
       } else if (std::strcmp(name, "wrong-precision") == 0) {
         precision = FLYX_DT_F32;
-      } else if (std::strcmp(name, "wrong-kernel") == 0) {
-        kernel = "other";
       } else {
-        layer = 3;
+        kernel = "other";
       }
       add_scope_series_sample(s, phase, precision, interfaces::WorkStage::Device::gpu, kernel, timing, layer, pkey,
-                              5000, 256, 10.0);
+                              5000, 256, 10.0, llama_dims());
       const auto [r, f] = run_with_samples(s);
       check(r.empty() && refused_with(f, "unmeasured scope") && refused_with(f, "attn_gpu"),
             std::string("(b) a ") + name + " sample never matches (refuses with scope named)");
+    }
+  }
+
+  {  // PR3 Fix 1: KernelScope matches by kernel + LayerDims (exact struct
+    // equality) + device + dtype + phase + cpu_threads. layer_index,
+    // placement_id, and timing_boundary/stage_id NEVER isolate: a point
+    // measured on layer 5 serves identical-dims layer 6, and a point
+    // measured under candidate A serves candidate B.
+    auto run_scope_case = [&](interfaces::LayerDims series_dims, const std::string& series_kernel,
+                              interfaces::WorkStage::Device series_dev, flyx_dtype series_prec,
+                              plan::WorkPhase series_phase, int series_threads, int series_layer,
+                              const std::string& series_pkey, interfaces::LayerDims query_dims,
+                              const std::string& query_kernel, interfaces::WorkStage::Device query_dev,
+                              flyx_dtype query_prec, int /*query_layer*/) {
+      plan::RankInputs in;
+      in.speed = test_speed();
+      in.request_work.prompt_rows = 64;
+      in.cpu_threads = 8;
+      plan::MeasurementSeries ms;
+      ms.varies = plan::MeasurementSeries::Varies::rows;
+      ms.phase = series_phase;
+      ms.precision = series_prec;
+      ms.placement_id = series_pkey;
+      ms.device = series_dev;
+      ms.kernel = series_kernel;
+      ms.timing_boundary = "sg";
+      ms.layer_index = series_layer;
+      ms.cpu_threads = series_threads;
+      ms.dims = series_dims;
+      ms.fixed_context_pos = 0;
+      ms.points.push_back({64, 0, 0, 1e9, 5.0, 4, 0.05});
+      std::string scope_diag;
+      check(plan::insert_measurement_series(in.speed, ms, &scope_diag), "scope series inserts");
+      const plan::Placement qp = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
+                                                interfaces::ColdExpertPath::gpu_reads_ram);
+      interfaces::LayerWork lw;
+      lw.layer_index = 0;  // must equal its position in the pass (validation, not scope)
+      lw.rows = 64;
+      lw.context_pos = 0;
+      interfaces::WorkStage st;
+      st.stage_id = "sg";
+      st.kernel = query_kernel;
+      st.device = query_dev;
+      st.precision = query_prec;
+      st.flops = 1e9;
+      st.dims = query_dims;
+      lw.stages.push_back(st);
+      plan::PassWorkQuote pass;
+      pass.context_pos = 0;
+      pass.rows = 64;
+      pass.layers = {lw};
+      plan::CandidateQuote q = make_quote("scope", qp, qp, {std::move(pass)}, {}, 1, "qscope");
+      q.bytes_counted_by = interfaces::BytesCountedBy::measurement;
+      in.candidates.push_back(std::move(q));
+      std::vector<plan::RejectedCandidate> refused;
+      const auto ranked = plan::rank_candidates(in, &refused);
+      return std::pair(ranked, refused);
+    };
+    const plan::Placement pa = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
+                                              interfaces::ColdExpertPath::gpu_reads_ram);
+    const std::string pkey_a = plan::make_placement_id(pa);
+    plan::Placement pb = pa;
+    pb.gpu_layers = 1;
+    const std::string pkey_b = plan::make_placement_id(pb);
+    const interfaces::LayerDims dims_a = llama_dims();
+    interfaces::LayerDims dims_b = llama_dims();
+    dims_b.hidden = 256;
+    using Device = interfaces::WorkStage::Device;
+    {
+      const auto [ranked, refused] = run_scope_case(dims_a, "kern", Device::gpu, FLYX_DT_BF16,
+                                                    plan::WorkPhase::prefill, 8, 5, pkey_a, dims_a, "kern",
+                                                    Device::gpu, FLYX_DT_BF16, 0);
+      check(ranked.size() == 1 && ranked[0].authorized_for_execution,
+            "Fix 1: point on layer 5 serves identical-dims layer 0 (layer never isolates)");
+    }
+    {
+      const auto [ranked, refused] = run_scope_case(dims_a, "kern", Device::gpu, FLYX_DT_BF16,
+                                                    plan::WorkPhase::prefill, 8, 0, pkey_b, dims_a, "kern",
+                                                    Device::gpu, FLYX_DT_BF16, 0);
+      check(ranked.size() == 1 && ranked[0].authorized_for_execution,
+            "Fix 1: point under candidate A serves candidate B (placement never isolates)");
+    }
+    {
+      const auto [ranked, refused] = run_scope_case(dims_a, "kern", Device::gpu, FLYX_DT_BF16,
+                                                    plan::WorkPhase::prefill, 8, 0, pkey_a, dims_b, "kern",
+                                                    Device::gpu, FLYX_DT_BF16, 0);
+      check(ranked.empty() && refused_with(refused, "unmeasured scope"),
+            "Fix 1: differing LayerDims never cross-match");
+    }
+    {
+      const auto [ranked, refused] = run_scope_case(dims_a, "kern", Device::gpu, FLYX_DT_BF16,
+                                                    plan::WorkPhase::prefill, 8, 0, pkey_a, dims_a, "other",
+                                                    Device::gpu, FLYX_DT_BF16, 0);
+      check(ranked.empty() && refused_with(refused, "unmeasured scope"),
+            "Fix 1: differing kernel never cross-matches");
+    }
+    {
+      const auto [ranked, refused] = run_scope_case(dims_a, "kern", Device::gpu, FLYX_DT_BF16,
+                                                    plan::WorkPhase::prefill, 8, 0, pkey_a, dims_a, "kern",
+                                                    Device::cpu, FLYX_DT_BF16, 0);
+      check(ranked.empty() && refused_with(refused, "unmeasured scope"),
+            "Fix 1: differing device never cross-matches");
+    }
+    {
+      const auto [ranked, refused] = run_scope_case(dims_a, "kern", Device::gpu, FLYX_DT_BF16,
+                                                    plan::WorkPhase::prefill, 8, 0, pkey_a, dims_a, "kern",
+                                                    Device::gpu, FLYX_DT_F32, 0);
+      check(ranked.empty() && refused_with(refused, "unmeasured scope"),
+            "Fix 1: differing dtype never cross-matches");
+    }
+    {
+      const auto [ranked, refused] = run_scope_case(dims_a, "kern", Device::gpu, FLYX_DT_BF16,
+                                                    plan::WorkPhase::decode, 8, 0, pkey_a, dims_a, "kern",
+                                                    Device::gpu, FLYX_DT_BF16, 0);
+      check(ranked.empty() && refused_with(refused, "unmeasured scope"),
+            "Fix 1: differing phase never cross-matches");
+    }
+    {
+      const auto [ranked, refused] = run_scope_case(dims_a, "kern", Device::gpu, FLYX_DT_BF16,
+                                                    plan::WorkPhase::prefill, 1, 0, pkey_a, dims_a, "kern",
+                                                    Device::gpu, FLYX_DT_BF16, 0);
+      check(ranked.empty() && refused_with(refused, "unmeasured scope"),
+            "Fix 1: differing cpu_threads never cross-match");
     }
   }
 
@@ -1480,6 +1605,7 @@ int main(int argc, char** argv) {
           ms.timing_boundary = st.stage_id;
           ms.layer_index = 0;
           ms.cpu_threads = 8;
+          ms.dims = st.dims;
           ms.fixed_context_pos = 0;
           ms.points = {{128, 0, 0, st.flops > 0 ? st.flops * 0.5 : st.bytes * 0.5, 5.0, 4, 0.01},
                        {512, 0, 0, st.flops > 0 ? st.flops * 2.0 : st.bytes * 2.0, 12.0, 4, 0.01}};
@@ -3722,6 +3848,7 @@ int main(int argc, char** argv) {
       attn_series.timing_boundary = "attn_gpu";
       attn_series.layer_index = 0;
       attn_series.cpu_threads = 8;
+      attn_series.dims = st_mid.dims;
       attn_series.fixed_rows = 32;
       attn_series.points = {make_pt(32, 100, st_lo.flops, t_lo), make_pt(32, 1000, st_hi.flops, t_hi)};
       std::string attn_diag;
@@ -3870,6 +3997,17 @@ int main(int argc, char** argv) {
                                             single_interval(1, 64, 8, 1, 1.0), 1, qid);
         supply_stage_kernels(q.prefill.passes[0].layers);
         supply_stage_kernels(q.decode.decode_intervals[0].layers);
+        if (cand_id == "peak-slow") {
+          // Fix 1: KernelScope ignores placement, so the slow candidate needs a
+          // distinct kernel variant to keep its scaled series from merging with
+          // the fast candidate's (identical work at 3x time would contradict).
+          for (auto& pass : q.prefill.passes)
+            for (auto& lw : pass.layers)
+              for (auto& st : lw.stages) st.kernel += "_slow";
+          for (auto& iv : q.decode.decode_intervals)
+            for (auto& lw : iv.layers)
+              for (auto& st : lw.stages) st.kernel += "_slow";
+        }
         q.bytes_counted_by = interfaces::BytesCountedBy::measurement;
         const std::string qkey = plan::make_placement_id(pp);
         add_fake_samples_for_quote(in.speed, q, in.cpu_threads);

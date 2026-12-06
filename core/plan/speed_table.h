@@ -40,6 +40,31 @@ enum class HostMemoryClass { pinned = 0, pageable = 1 };
 // sample never crosses phases: a prefill sample never prices a decode round.
 enum class WorkPhase { prefill = 0, decode = 1 };
 
+// KernelScope: the exact execution scope for a compute/kernel series point
+// (Fix 1). Compared by EXACT struct equality (LayerDims included by value):
+// the varying axis (rows or context_length) is NOT part of the scope key, and
+// placement_id, layer_index, and timing_boundary/stage_id strings are NEVER
+// part of it. A point measured on layer 5 serves identical-dims layer 6; a
+// point measured under candidate A serves candidate B.
+struct KernelScope {
+  std::string kernel;  // non-empty kernel variant (empty never matches)
+  interfaces::LayerDims dims;  // shared LayerDims, exact struct equality
+  interfaces::WorkStage::Device device = interfaces::WorkStage::Device::gpu;
+  flyx_dtype precision = FLYX_DT_BF16;
+  WorkPhase phase = WorkPhase::prefill;
+  int cpu_threads = 1;
+  bool operator==(const KernelScope&) const = default;
+};
+
+// TransferScope: the exact scope for a transfer series point (Fix 1).
+// direction (device / transfer kind) + HostMemoryClass. The varying axis is
+// bytes; one PCIe link per GPU, so no link key.
+struct TransferScope {
+  interfaces::WorkStage::Device device = interfaces::WorkStage::Device::pcie_h2d;
+  HostMemoryClass memory_class = HostMemoryClass::pinned;
+  bool operator==(const TransferScope&) const = default;
+};
+
 // One multi-stage block measurement: the measured time of the declared stage
 // set it replaces ONCE collectively (never double-counted, never split into
 // per-stage times). ONLY multi-stage measurements live here: whole-layer
@@ -122,12 +147,13 @@ struct MeasurementSeries {
   Varies varies = Varies::rows;
   WorkPhase phase = WorkPhase::prefill;
   flyx_dtype precision = FLYX_DT_BF16;
-  std::string placement_id;
+  std::string placement_id;  // NOT part of the scope key (diagnostic only): KernelScope ignores placement
   interfaces::WorkStage::Device device = interfaces::WorkStage::Device::gpu;
   std::string kernel;           // non-empty exact kernel variant (compute series)
-  std::string timing_boundary;  // non-empty stage_id (compute series)
-  int layer_index = -1;
+  std::string timing_boundary;  // NOT part of the scope key (diagnostic only): KernelScope ignores stage_id
+  int layer_index = -1;         // NOT part of the scope key (diagnostic only): KernelScope ignores layer_index
   int cpu_threads = 1;
+  interfaces::LayerDims dims;  // compute series LayerDims (Fix 1): exact struct equality in KernelScope
   int fixed_rows = 0;         // required exact row count when varies == context_length
   int fixed_context_pos = 0;  // required exact context_pos when varies == rows
   HostMemoryClass host_memory_class = HostMemoryClass::pinned;  // transfer series memory class
@@ -185,12 +211,13 @@ struct LogicalMeasurementSeries {
   MeasurementSeries::Varies varies = MeasurementSeries::Varies::rows;
   WorkPhase phase = WorkPhase::prefill;
   flyx_dtype precision = FLYX_DT_BF16;
-  std::string placement_id;
+  std::string placement_id;  // diagnostic only, never part of the scope key
   interfaces::WorkStage::Device device = interfaces::WorkStage::Device::gpu;
   std::string kernel;
-  std::string timing_boundary;
-  int layer_index = -1;
+  std::string timing_boundary;  // diagnostic only, never part of the scope key
+  int layer_index = -1;         // diagnostic only, never part of the scope key
   int cpu_threads = 1;
+  interfaces::LayerDims dims;  // KernelScope LayerDims (compute series)
   int fixed_rows = 0;
   int fixed_context_pos = 0;
   HostMemoryClass host_memory_class = HostMemoryClass::pinned;

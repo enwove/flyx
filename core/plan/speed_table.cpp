@@ -24,15 +24,22 @@ std::string fmt_series_num(double v) {
 bool same_series_scope_key(const LogicalMeasurementSeries& a, const LogicalMeasurementSeries& b) {
   if (a.varies != b.varies) return false;
   if (a.varies == MeasurementSeries::Varies::bytes) {
-    if (a.device != b.device) return false;
-    if (a.device != interfaces::WorkStage::Device::disk && a.host_memory_class != b.host_memory_class) return false;
-    return true;
+    // TransferScope: direction + host memory class (one PCIe link per GPU).
+    const TransferScope sa{a.device, (a.device == interfaces::WorkStage::Device::disk)
+                                          ? HostMemoryClass::pinned
+                                          : a.host_memory_class};
+    const TransferScope sb{b.device, (b.device == interfaces::WorkStage::Device::disk)
+                                          ? HostMemoryClass::pinned
+                                          : b.host_memory_class};
+    return sa == sb;
   }
-  if (a.phase != b.phase || a.precision != b.precision || a.placement_id != b.placement_id ||
-      a.device != b.device || a.kernel != b.kernel || a.timing_boundary != b.timing_boundary ||
-      a.layer_index != b.layer_index || a.cpu_threads != b.cpu_threads) {
-    return false;
-  }
+  // KernelScope (Fix 1): kernel + LayerDims (exact struct equality) + device +
+  // dtype/precision + phase + cpu_threads. The varying axis is not keyed;
+  // placement_id, layer_index, and timing_boundary/stage_id are NEVER keyed.
+  // (Empty kernels never match at lookup; scope keys compare structurally.)
+  const KernelScope ka{a.kernel, a.dims, a.device, a.precision, a.phase, a.cpu_threads};
+  const KernelScope kb{b.kernel, b.dims, b.device, b.precision, b.phase, b.cpu_threads};
+  if (!(ka == kb)) return false;
   return a.varies == MeasurementSeries::Varies::rows ? (a.fixed_context_pos == b.fixed_context_pos)
                                                      : (a.fixed_rows == b.fixed_rows);
 }
@@ -121,13 +128,27 @@ bool insert_measurement_series(SpeedTable& speed, const MeasurementSeries& entry
     MeasurementSeries* target = nullptr;
     for (auto& existing : speed.measurement_series) {
       if (existing.varies != entry.varies) continue;
-      if (existing.phase != entry.phase || existing.precision != entry.precision ||
-          existing.placement_id != entry.placement_id || existing.device != entry.device ||
-          existing.kernel != entry.kernel || existing.timing_boundary != entry.timing_boundary ||
-          existing.layer_index != entry.layer_index || existing.cpu_threads != entry.cpu_threads ||
-          existing.fixed_rows != entry.fixed_rows || existing.fixed_context_pos != entry.fixed_context_pos ||
-          existing.host_memory_class != entry.host_memory_class) {
-        continue;
+      if (existing.varies == MeasurementSeries::Varies::bytes) {
+        // TransferScope: direction + host memory class.
+        const TransferScope ta{entry.device, (entry.device == interfaces::WorkStage::Device::disk)
+                                                 ? HostMemoryClass::pinned
+                                                 : entry.host_memory_class};
+        const TransferScope tb{existing.device, (existing.device == interfaces::WorkStage::Device::disk)
+                                                    ? HostMemoryClass::pinned
+                                                    : existing.host_memory_class};
+        if (!(ta == tb)) continue;
+      } else {
+        // KernelScope (Fix 1): kernel + LayerDims + device + precision + phase
+        // + cpu_threads. placement_id, layer_index, timing_boundary never keyed.
+        // (Empty kernels never match at lookup; scope keys compare structurally.)
+        const KernelScope ka{entry.kernel, entry.dims, entry.device, entry.precision, entry.phase,
+                             entry.cpu_threads};
+        const KernelScope kb{existing.kernel, existing.dims, existing.device, existing.precision, existing.phase,
+                             existing.cpu_threads};
+        if (!(ka == kb)) continue;
+        if (existing.fixed_rows != entry.fixed_rows || existing.fixed_context_pos != entry.fixed_context_pos) {
+          continue;
+        }
       }
       target = &existing;
       break;
@@ -210,6 +231,7 @@ std::vector<LogicalMeasurementSeries> build_measurement_series_index(const Speed
     key.timing_boundary = ms.timing_boundary;
     key.layer_index = ms.layer_index;
     key.cpu_threads = ms.cpu_threads;
+    key.dims = ms.dims;
     key.fixed_rows = ms.fixed_rows;
     key.fixed_context_pos = ms.fixed_context_pos;
     key.host_memory_class = (ms.device == interfaces::WorkStage::Device::disk) ? HostMemoryClass::pinned
