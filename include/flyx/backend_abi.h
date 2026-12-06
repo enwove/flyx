@@ -66,8 +66,11 @@ extern "C" {
  *         flyx_backend_api::warm_prefill_rows.
  * ABI 89: optional flyx_backend_api::free_pinned_ram_bytes (exact remaining page-locked host bytes: 0 = finite
  *         exhausted zero, finite > 0 = remaining bytes, UINT64_MAX = uncapped; returns < 0 when unknown;
- *         NULL = backend does not report pinned room, unknown). */
-#define FLYX_BACKEND_ABI_VERSION 89u
+ *         NULL = backend does not report pinned room, unknown).
+ * ABI 90: optional flyx_backend_api::layer_ready (per-layer residency/staging readiness on an open model:
+ *         1 = target layer `layer` is resident or staged and ready to execute, 0 = out of range or not ready,
+ *         < 0 = unknown/error; NULL = backend does not report per-layer readiness, unknown). */
+#define FLYX_BACKEND_ABI_VERSION 90u
 #define FLYX_BACKEND_ABI_VERSION_MIN 88u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
@@ -1900,16 +1903,25 @@ typedef struct flyx_backend_api {
    * apart from uncapped at the source; callers carry the result explicitly as known or unknown and never guess
    * uncapped from usage == 0. */
   int (*free_pinned_ram_bytes)(uint64_t* out_room);
+  /* ABI 90: optional.  Per-layer residency/staging observation on an open model: returns 1 if target layer `layer`
+   * (0-based target attention/GDN/MLP/MoE layer) is resident or staged and ready to run on `m`; returns 0 if `layer`
+   * is out of range, not resident, or not staged; returns < 0 when unknown or on error.  NULL = backend does not
+   * report per-layer readiness (unknown). */
+  int (*layer_ready)(flyx_bmodel* m, int32_t layer);
 } flyx_backend_api;
 
-/* ABI compatibility: ABI 88 backends keep working cleanly when the planner
- * is off (or on) via a size-checked optional hook. An ABI 88 table ends at
- * warm_prefill_rows; an ABI 89 table ends at free_pinned_ram_bytes. */
+/* ABI compatibility: ABI 88 and ABI 89 backends keep working cleanly via size-checked optional hooks.
+ * An ABI 88 table ends at warm_prefill_rows; an ABI 89 table ends at free_pinned_ram_bytes;
+ * an ABI 90 table ends at layer_ready. */
 static inline int flyx_backend_abi_compatible(const flyx_backend_api* api) {
   if (!api) return 0;
   if (api->abi_version == FLYX_BACKEND_ABI_VERSION_MIN) {
     return api->struct_size >=
            (uint32_t)(offsetof(flyx_backend_api, warm_prefill_rows) + sizeof(api->warm_prefill_rows));
+  }
+  if (api->abi_version == 89u) {
+    return api->struct_size >=
+           (uint32_t)(offsetof(flyx_backend_api, free_pinned_ram_bytes) + sizeof(api->free_pinned_ram_bytes));
   }
   if (api->abi_version == FLYX_BACKEND_ABI_VERSION) {
     return api->struct_size >= (uint32_t)sizeof(flyx_backend_api);
@@ -1917,15 +1929,23 @@ static inline int flyx_backend_abi_compatible(const flyx_backend_api* api) {
   return 0;
 }
 /* True only where the ABI 89 free pinned memory hook is present and non-NULL.
- * ABI 88 tables (or an ABI 89 table without the hook) fall back to the
+ * ABI 88 tables (or an ABI 89+ table without the hook) fall back to the
  * legacy host_pinned pair. */
 static inline int flyx_backend_has_free_pinned_mem(const flyx_backend_api* api) {
   if (!api) return 0;
-  if (api->abi_version < FLYX_BACKEND_ABI_VERSION) return 0;
+  if (api->abi_version < 89u) return 0;
   if (api->struct_size <
       (uint32_t)(offsetof(flyx_backend_api, free_pinned_ram_bytes) + sizeof(api->free_pinned_ram_bytes)))
     return 0;
   return api->free_pinned_ram_bytes != 0;
+}
+/* True only where the ABI 90 per-layer readiness hook is present and non-NULL. */
+static inline int flyx_backend_has_layer_ready(const flyx_backend_api* api) {
+  if (!api) return 0;
+  if (api->abi_version < 90u) return 0;
+  if (api->struct_size < (uint32_t)(offsetof(flyx_backend_api, layer_ready) + sizeof(api->layer_ready)))
+    return 0;
+  return api->layer_ready != 0;
 }
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);

@@ -1916,10 +1916,17 @@ std::optional<MemoryNeeded> MemoryTable::quote_for_load(const CandidatesToQuote&
   return quote_batch(reqs, merge_demoted_drafters(demoted_, opts.demoted_drafters), refuse_reason);
 }
 
+std::optional<MemoryTable::AvailableMemory> MemoryTable::live_resource_snapshot() const {
+  if (!backend_.resource_snapshot) return std::nullopt;
+  return backend_.resource_snapshot();
+}
+
 // Step A readiness second: every layer the first request touches must be
-// resident or staged in the opened backend/staging state. Never infers from
-// row counts or cell presence alone: disk-only layers require both a real
-// disk staging budget and a staging buffer hook (weight_buffer_slots > 0).
+// resident or staged in the opened backend/staging state, backed by an explicit
+// backend per-layer readiness observation (backend_.layer_ready). Never infers
+// readiness from row counts or cell presence alone: disk-only layers require
+// both a real disk staging budget covering the staged layer bytes and a
+// staging buffer hook (weight_buffer_slots > 0).
 bool MemoryTable::check_layer_ready(const MemoryNeeded::CandidateQuote& winner,
                                     std::string* refuse_reason) const {
   auto refuse = [&](const std::string& reason) {
@@ -1934,6 +1941,9 @@ bool MemoryTable::check_layer_ready(const MemoryNeeded::CandidateQuote& winner,
   if (!winner.workspace_quoted) return refuse("not ready: pass buffers not quoted for winning candidate");
   if (winner.rows_per_pass <= 0) return refuse("not ready: winning quote has no legal rows_per_pass");
   if (winner.max_ctx <= 0) return refuse("not ready: winning quote has no context");
+  if (!backend_.layer_ready) {
+    return refuse("not ready: missing backend per-layer readiness observation hook");
+  }
 
   std::optional<AvailableMemory> snap;
   if (backend_.resource_snapshot) {
@@ -1942,7 +1952,7 @@ bool MemoryTable::check_layer_ready(const MemoryNeeded::CandidateQuote& winner,
   }
   bool checked_staging = false;
   std::optional<int> buffer_slots;
-  auto check_disk_staging_ready = [&](const std::string& what) -> bool {
+  auto check_disk_staging_ready = [&](const std::string& what, uint64_t required_bytes) -> bool {
     if (!snap || !snap->disk_staging_budget || *snap->disk_staging_budget == 0) {
       return refuse("not ready: " + what + " is disk-only with no disk staging budget");
     }
@@ -1952,6 +1962,10 @@ bool MemoryTable::check_layer_ready(const MemoryNeeded::CandidateQuote& winner,
     }
     if (!backend_.weight_buffer_slots || !buffer_slots || *buffer_slots <= 0) {
       return refuse("not ready: " + what + " is disk-only with no staging buffer hook");
+    }
+    if (required_bytes == 0 || *snap->disk_staging_budget < required_bytes) {
+      return refuse("not ready: " + what + " disk staging budget (" + std::to_string(*snap->disk_staging_budget) +
+                    " bytes) smaller than required staging bytes (" + std::to_string(required_bytes) + " bytes)");
     }
     return true;
   };
@@ -1965,30 +1979,49 @@ bool MemoryTable::check_layer_ready(const MemoryNeeded::CandidateQuote& winner,
     top_layer = std::max(top_layer, e.layer);
   }
   if (top_layer < 0) return refuse("not ready: no target layer in the memory table");
+  std::vector<uint64_t> disk_layer_bytes;
   for (int l = 0; l <= top_layer; ++l) {
     bool has_cell = false;
     bool has_disk = false;
+    uint64_t layer_disk_bytes = 0;
     for (const auto& e : entries_) {
       if (e.layer != l || e.drafter_id >= 0) continue;
       if (e.kind == MemoryEntry::Kind::moe_expert || e.kind == MemoryEntry::Kind::whole_layer ||
           e.kind == MemoryEntry::Kind::mtp_layer) {
         has_cell = true;
-        if (e.location == MemoryLocation::disk) has_disk = true;
+        if (e.location == MemoryLocation::disk) {
+          has_disk = true;
+          layer_disk_bytes = sat_add_u64(layer_disk_bytes, e.bytes);
+        }
       }
     }
     if (!has_cell) return refuse("not ready: layer " + std::to_string(l) + " neither resident nor staged");
-    if (has_disk && !check_disk_staging_ready("layer " + std::to_string(l))) return false;
-    if (backend_.layer_ready) {
-      std::string layer_why;
-      if (!backend_.layer_ready(l, &layer_why)) {
-        return refuse("not ready: layer " + std::to_string(l) +
-                      (layer_why.empty() ? " not resident or staged on opened backend" : ": " + layer_why));
-      }
+    if (has_disk) {
+      if (!check_disk_staging_ready("layer " + std::to_string(l), layer_disk_bytes)) return false;
+      disk_layer_bytes.push_back(layer_disk_bytes);
+    }
+    std::string layer_why;
+    if (!backend_.layer_ready(l, &layer_why)) {
+      return refuse("not ready: layer " + std::to_string(l) +
+                    (layer_why.empty() ? " not resident or staged on opened backend" : ": " + layer_why));
+    }
+  }
+  if (!disk_layer_bytes.empty()) {
+    std::sort(disk_layer_bytes.begin(), disk_layer_bytes.end(), std::greater<uint64_t>());
+    const size_t active_slots = std::min<size_t>(disk_layer_bytes.size(), size_t(*buffer_slots));
+    uint64_t concurrent_need = 0;
+    for (size_t i = 0; i < active_slots; ++i) {
+      concurrent_need = sat_add_u64(concurrent_need, disk_layer_bytes[i]);
+    }
+    if (*snap->disk_staging_budget < concurrent_need) {
+      return refuse("not ready: disk staging budget (" + std::to_string(*snap->disk_staging_budget) +
+                    " bytes) insufficient for " + std::to_string(active_slots) + " concurrent staging slot(s) (" +
+                    std::to_string(concurrent_need) + " bytes required)");
     }
   }
   for (const auto& e : entries_) {
     if (e.kind == MemoryEntry::Kind::ple_part && e.location == MemoryLocation::disk) {
-      if (!check_disk_staging_ready("PLE table " + std::to_string(e.table))) return false;
+      if (!check_disk_staging_ready("PLE table " + std::to_string(e.table), e.bytes)) return false;
     }
   }
   return true;

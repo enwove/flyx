@@ -3322,6 +3322,76 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
 void* host_alloc(uint64_t) { return nullptr; }
 void host_free(void*) {}
 
+// Per-layer residency observation (ABI 90): maps 0-based target layer index to its target blocks
+// (excluding MTP sub-blocks, PLE, vision, and drafter blocks) and verifies every weight tensor of
+// that exact layer is loaded in RefModel::W.
+int layer_ready(flyx_bmodel* bm, int32_t layer) {
+  if (!bm || layer < 0) return 0;
+  const RefModel* m = as_m(bm);
+  std::unordered_set<int> draft_blocks;
+  for (const flyx_block& b : m->blocks) {
+    if (b.kind == FLYX_BLOCK_MTP) {
+      if (b.mtp.attn >= 0) draft_blocks.insert(b.mtp.attn);
+      if (b.mtp.mlp >= 0) draft_blocks.insert(b.mtp.mlp);
+    }
+  }
+  std::vector<std::vector<int>> target_layers;
+  bool expecting_ffn = false;
+  for (int i = 0; i < int(m->blocks.size()); ++i) {
+    if (draft_blocks.count(i)) continue;
+    const flyx_block& b = m->blocks[size_t(i)];
+    if (b.kind == FLYX_BLOCK_ATTN || b.kind == FLYX_BLOCK_GDN || b.kind == FLYX_BLOCK_REL_ATTN) {
+      target_layers.push_back({i});
+      expecting_ffn = true;
+    } else if (b.kind == FLYX_BLOCK_MLP || b.kind == FLYX_BLOCK_MOE) {
+      if (expecting_ffn && !target_layers.empty()) {
+        target_layers.back().push_back(i);
+        expecting_ffn = false;
+      } else {
+        target_layers.push_back({i});
+      }
+    }
+  }
+  if (layer >= int(target_layers.size())) return 0;
+  auto weight_present = [&](int idx) -> bool {
+    if (idx < 0 || idx >= int(m->W.size())) return false;
+    const flyx_tensor_view* tv = m->W[size_t(idx)];
+    return tv != nullptr && tv->data != nullptr;
+  };
+  auto opt_weight_ok = [&](int idx) -> bool { return idx < 0 || weight_present(idx); };
+  for (int bi : target_layers[size_t(layer)]) {
+    const flyx_block& b = m->blocks[size_t(bi)];
+    if (b.kind == FLYX_BLOCK_ATTN) {
+      if (!weight_present(b.attn.q) || !weight_present(b.attn.k) || !weight_present(b.attn.v) ||
+          !weight_present(b.attn.o) || !opt_weight_ok(b.attn.norm.w) || !opt_weight_ok(b.attn.q_norm.w) ||
+          !opt_weight_ok(b.attn.k_norm.w))
+        return 0;
+    } else if (b.kind == FLYX_BLOCK_GDN) {
+      if (!weight_present(b.gdn.qkv) || !weight_present(b.gdn.z) || !weight_present(b.gdn.b) ||
+          !weight_present(b.gdn.a) || !weight_present(b.gdn.out) || !weight_present(b.gdn.conv_w) ||
+          !weight_present(b.gdn.A_log) || !opt_weight_ok(b.gdn.dt_bias) || !opt_weight_ok(b.gdn.norm.w) ||
+          !opt_weight_ok(b.gdn.out_norm.w))
+        return 0;
+    } else if (b.kind == FLYX_BLOCK_REL_ATTN) {
+      if (!weight_present(b.rel_attn.q) || !weight_present(b.rel_attn.k) || !weight_present(b.rel_attn.v) ||
+          !weight_present(b.rel_attn.o))
+        return 0;
+    } else if (b.kind == FLYX_BLOCK_MLP) {
+      if (!weight_present(b.mlp.gate) || !weight_present(b.mlp.up) || !weight_present(b.mlp.down) ||
+          !opt_weight_ok(b.mlp.norm.w))
+        return 0;
+    } else if (b.kind == FLYX_BLOCK_MOE) {
+      if (!weight_present(b.moe.router) || !weight_present(b.moe.down) || !opt_weight_ok(b.moe.norm.w)) return 0;
+      if (b.moe.gate_up >= 0) {
+        if (!weight_present(b.moe.gate_up)) return 0;
+      } else {
+        if (!weight_present(b.moe.gate) || !weight_present(b.moe.up)) return 0;
+      }
+    }
+  }
+  return 1;
+}
+
 const flyx_backend_api kApi = {
     FLYX_BACKEND_ABI_VERSION, sizeof(flyx_backend_api), "cpu_ref",
     probe, open_model, close_model, lower, plan_free, seq_new, seq_free,
@@ -3353,6 +3423,7 @@ const flyx_backend_api kApi = {
     nullptr,  // host_pinned: it pins no memory for a device
     warm_prefill_rows,
     nullptr,  // free_pinned_ram_bytes: CPU reference reports no pinned room (unknown)
+    layer_ready,
 };
 
 }  // namespace

@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "core/exec/apply_candidate.h"
 #include "core/exec/plan_shadow.h"
 #include "core/exec/telemetry.h"
 #include "core/exec/thinking_budget.h"
@@ -1194,6 +1195,25 @@ bool open_from_quote(const plan::MemoryNeeded::CandidateQuote& winner,
 // readiness second (MemoryTable::check_layer_ready). Never retries a narrower
 // placement with the same drafter set; only advances in the drafter ladder
 // when advancing to a genuinely different drafter choice. Reads no old disk cache.
+// Real post-open state observed from the opened backend (never fabricated from
+// open_succeeded): actual prefill alignment, actual per-session bill from
+// seq_size, actual device model memory, live post-open headroom, and actual
+// opened placement identity and state epoch.
+struct NewPlannerOpenedState {
+  flyx_seq_size session{};
+  uint64_t model_device_weights = 0;
+  uint64_t model_device_workspace = 0;
+  std::optional<uint64_t> device_total_room;
+  std::optional<uint64_t> device_free;
+  std::optional<uint64_t> host_pinned_free;
+  std::optional<uint64_t> host_pageable_free;
+  std::optional<uint64_t> host_total_free;
+  int prefill_align = 1;
+  std::optional<plan::ChosenCandidate> active_candidate;
+  std::string applied_quote_id;
+  uint64_t applied_epoch = 0;
+};
+
 struct NewPlannerLoadRequest {
   const plan::MemoryTable* table = nullptr;
   plan::MemoryTable::CandidatesToQuote candidates;
@@ -1201,16 +1221,26 @@ struct NewPlannerLoadRequest {
   plan::SpeedTable speed;
   plan::MemoryTable::LayerWorkSource work;
   plan::MemoryTable::RankQuoteGeometry geometry;
+  // Canonical identifier of the active model-level drafter choice (e.g.
+  // "dflash2", "mtp", "none"). Combined with MemoryTable active/demoted
+  // drafters to require a demonstrably different drafter choice on OOM.
+  std::string drafter_choice;
   // One open attempt for the winning admission; called exactly once per
   // drafter choice tried (never retries a narrower placement on the same
-  // drafter set).
+  // drafter set, and never retries terminal non-OOM backend errors).
   std::function<int(const plan::MemoryNeeded::CandidateQuote&)> open_once;
-  // Optional teardown invoked when post-open readiness fails after open_once
-  // returned success.
+  // Required teardown invoked whenever post-open readiness, alignment, or
+  // real opened bill verification fails after open_once returned success.
+  // Must be set before open_once is called (0 opens if missing).
   std::function<void()> teardown_open;
-  // Optional model-level drafter-ladder advancement when open_once fails on
-  // the current drafter and a genuinely different drafter choice (e.g., next
-  // recommended drafter or plain) is available.
+  // Required post-open observation hook: queries the real opened backend for
+  // its alignment, session bill, device memory, live post-open room, and
+  // active placement/epoch (never fabricated from open_succeeded).
+  std::function<std::optional<NewPlannerOpenedState>(const plan::MemoryNeeded::CandidateQuote& winner,
+                                                     std::string* reason)>
+      observe_opened;
+  // Optional model-level drafter-ladder advancement on genuine OOM only, when
+  // moving to a demonstrably different drafter choice and distinct quote.
   std::function<bool(NewPlannerLoadRequest* next, std::string* refused_label)> advance_drafter;
   // Borrow targets for Step B: validated against the current borrow_target
   // encoding only; a present borrow_target refuses here until Track D lands

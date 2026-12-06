@@ -15,6 +15,7 @@
 #include "backends/cuda/runtime/host_link.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
+#include "backends/cuda/runtime/offload/layer_ring.h"
 #include "backends/cuda/regions/layers.h"
 #include "core/interfaces/memory_policy.h"
 
@@ -26,6 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <unordered_set>
 #include <vector>
 
 namespace flyx::cuda {
@@ -1876,6 +1878,63 @@ int measure_qsa_fetch(int k_row_bytes, int v_row_bytes, int lane_bytes, int grou
   return status ? *status : fail("qsa_fetch_rate: could not select the CUDA device");
 }
 
+// Per-layer residency/staging observation (ABI 90): checks that target layer `layer`
+// is bound with resident device weights or staged offload backing on the open model.
+int layer_ready(flyx_bmodel* m, int32_t layer) {
+  if (!m || layer < 0) return 0;
+  if (device_lost()) return fail_device_lost();
+  std::unordered_set<int> draft_blocks;
+  for (const Block& blk : m->blocks) {
+    if (const auto* mtp = std::get_if<MtpBlock>(&blk)) {
+      if (mtp->attn >= 0) draft_blocks.insert(mtp->attn);
+      if (mtp->mlp >= 0) draft_blocks.insert(mtp->mlp);
+    }
+  }
+  std::vector<std::vector<int>> target_layers;
+  bool expecting_ffn = false;
+  for (int i = 0; i < int(m->blocks.size()); ++i) {
+    if (draft_blocks.count(i)) continue;
+    const Block& blk = m->blocks[size_t(i)];
+    if (std::holds_alternative<AttnBlock>(blk) || std::holds_alternative<GdnBlock>(blk) ||
+        std::holds_alternative<RelAttnBlock>(blk)) {
+      target_layers.push_back({i});
+      expecting_ffn = true;
+    } else if (std::holds_alternative<MlpBlock>(blk) || std::holds_alternative<MoeBlock>(blk)) {
+      if (expecting_ffn && !target_layers.empty()) {
+        target_layers.back().push_back(i);
+        expecting_ffn = false;
+      } else {
+        target_layers.push_back({i});
+      }
+    }
+  }
+  if (layer >= int(target_layers.size())) return 0;
+  auto lin_ready = [](const Lin& l) { return l.w != nullptr || l.q != nullptr || l.packed(); };
+  auto exp_ready = [](const ExpertMat& e) { return e.w != nullptr || e.q != nullptr || e.packed(); };
+  auto offloaded_node_ready = [&](int bi) {
+    return m->offload && m->offload->layers() && m->offload->layers()->wraps_node(size_t(bi));
+  };
+  for (int bi : target_layers[size_t(layer)]) {
+    if (offloaded_node_ready(bi)) continue;
+    const Block& blk = m->blocks[size_t(bi)];
+    if (const auto* a = std::get_if<AttnBlock>(&blk)) {
+      if (!lin_ready(a->w_in) || !lin_ready(a->w_out)) return 0;
+    } else if (const auto* g = std::get_if<GdnBlock>(&blk)) {
+      if (!lin_ready(g->w_in) || !lin_ready(g->w_out)) return 0;
+    } else if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
+      const bool q_ok = r->stacked_qgr ? lin_ready(r->w_qgr) : lin_ready(r->w_q);
+      if (!q_ok || !lin_ready(r->w_k) || !lin_ready(r->w_v) || !lin_ready(r->w_o)) return 0;
+    } else if (const auto* mlp = std::get_if<MlpBlock>(&blk)) {
+      if (!lin_ready(mlp->w_gu) || !lin_ready(mlp->w_down)) return 0;
+    } else if (const auto* moe = std::get_if<MoeBlock>(&blk)) {
+      const bool gu_ok = exp_ready(moe->gate_up) || moe->mapped != nullptr || moe->cold_gu != nullptr;
+      const bool dn_ok = exp_ready(moe->down) || moe->mapped != nullptr || moe->cold_down != nullptr;
+      if (!lin_ready(moe->router) || !gu_ok || !dn_ok) return 0;
+    }
+  }
+  return 1;
+}
+
 const flyx_backend_api kApi = {
     FLYX_BACKEND_ABI_VERSION, sizeof(flyx_backend_api), "cuda",
     probe, open_model, close_model, lower, plan_free, seq_new, seq_free,
@@ -1887,6 +1946,7 @@ const flyx_backend_api kApi = {
     expert_cold_routes, host_copy_rate, estimate_cold_routes, measure_attention, qsa_fetch_rate, seq_limits,
     keep_lent_pages, vision_room, host_pinned, warm_prefill_rows,
     free_pinned_ram_bytes,
+    layer_ready,
 };
 
 }  // namespace flyx::cuda

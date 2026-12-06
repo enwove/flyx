@@ -549,11 +549,17 @@ class MemoryTable {
                                              const flyx_seq_layout& base_layout,
                                              std::string* refuse_reason) const;
   // Step A readiness second (FLYX_USE_NEW_PLANNER=1 only): verifies each layer
-  // the first request touches is resident or staged in the table's entries;
-  // never infers readiness from row counts. Runs after open_from_quote admits
-  // and opens the winning quote once. Any post-load residency change belongs
-  // to Step B (check_plan / apply_plan / L4), never to in-place stepping here.
+  // the first request touches is resident or staged in the table's entries and
+  // backed by an explicit per-layer backend readiness observation; never infers
+  // readiness from row counts or cell presence alone. Runs after open_from_quote
+  // admits and opens the winning quote once. Any post-load residency change
+  // belongs to Step B (check_plan / apply_plan / L4), never to in-place stepping here.
   bool check_layer_ready(const MemoryNeeded::CandidateQuote& winner, std::string* refuse_reason) const;
+  // Live resource readback directly from backend_.resource_snapshot (never
+  // replays a cached pre-quote snapshot). Returns nullopt when unset or failed.
+  std::optional<AvailableMemory> live_resource_snapshot() const;
+  // Current quote ledger epoch on this table (live, never cached by callers).
+  uint64_t current_quote_version() const { return epoch_; }
   // Validate + move: re-validates fully at move time (never trusts the
   // pass-boundary check_plan result), then runs apply_fn exactly once. The
   // move callback runs the backend mechanics; validation never moves.
