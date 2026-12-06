@@ -135,33 +135,90 @@ RefVal dot_ref_f64(const double* w, const double* w_abs, const double* x, int K,
   return {gain * sum, 4.0 * f32_gamma(K) * std::fabs(gain) * abs_sum + 1e-6};
 }
 
-// Exact float64 SiTU (beta > 0) or SwiGLU (beta <= 0) activation with analytical partial-derivative error propagation.
+// Exact float64 SiTU (beta > 0) or SwiGLU (beta <= 0) activation with exact interval arithmetic over
+// [g.val - g.tol, g.val + g.tol] x [u.val - u.tol, u.val + u.tol]:
+// - lin(u) = (beta > 0 && lb > 0 ? lb * tanh(u / lb) : u) is strictly monotonically increasing on (-inf, +inf).
+// - act_g(g) = (beta > 0 ? beta * tanh(g / beta) * sigmoid(g) : g * sigmoid(g)) is smooth and unimodal on
+//   (-inf, +inf) with a unique global minimum g* < 0 (the unique root of d_act_g(g) / sigmoid(g) == 0).
 RefVal act_ref_f64(RefVal g, RefVal u, double beta, double lb) {
   const double eps_u = std::ldexp(1.0, -24);
-  if (beta > 0.0) {
-    const double th_g = std::tanh(g.val / beta);
-    const double sg = ops::sigmoid(g.val);
-    const double act_g = beta * th_g * sg;
-    const double d_act_g = (1.0 - th_g * th_g) * sg + act_g * (1.0 - sg);
-    const double th_u = lb > 0.0 ? std::tanh(u.val / lb) : 0.0;
-    const double lin = lb > 0.0 ? lb * th_u : u.val;
-    const double d_lin = lb > 0.0 ? (1.0 - th_u * th_u) : 1.0;
-    const double val = act_g * lin;
-    const double dg = g.tol, du = u.tol;
-    const double tol = std::fabs(d_act_g * lin) * dg + std::fabs(act_g * d_lin) * du +
-                       0.5 * (std::fabs(lin) + du) * dg * dg + 1.5 * dg * du +
-                       16.0 * eps_u * std::fabs(val) + 1e-6;
-    return {val, tol};
+  auto act_g = [&](double gv) {
+    return beta > 0.0 ? beta * std::tanh(gv / beta) * ops::sigmoid(gv) : gv * ops::sigmoid(gv);
+  };
+  // Sign of d(act_g)/dg with positive factor sigmoid(g) factored out so large negative g never underflows to 0.
+  auto d_sign = [&](double gv) {
+    const double sg = ops::sigmoid(gv);
+    if (beta > 0.0) {
+      const double th = std::tanh(gv / beta);
+      return (1.0 - th * th) + beta * th * (1.0 - sg);
+    }
+    return 1.0 + gv * (1.0 - sg);
+  };
+  auto lin = [&](double uv) { return (beta > 0.0 && lb > 0.0) ? lb * std::tanh(uv / lb) : uv; };
+
+  const double dg = std::max(0.0, g.tol), du = std::max(0.0, u.tol);
+  const double g_lo = g.val - dg, g_hi = g.val + dg;
+  const double u_lo = u.val - du, u_hi = u.val + du;
+
+  const double ag_lo_end = act_g(g_lo), ag_hi_end = act_g(g_hi);
+  double act_lo = std::min(ag_lo_end, ag_hi_end);
+  double act_hi = std::max(ag_lo_end, ag_hi_end);
+  if (g_lo < 0.0) {
+    double a = g_lo, b = std::min(g_hi, 0.0);
+    if (a < -10.0 && d_sign(-10.0) < 0.0) a = -10.0;
+    if (d_sign(a) < 0.0 && d_sign(b) > 0.0) {
+      for (int iter = 0; iter < 64; ++iter) {
+        const double mid = 0.5 * (a + b);
+        if (d_sign(mid) < 0.0) a = mid;
+        else b = mid;
+      }
+      const double ag_min = act_g(0.5 * (a + b));
+      act_lo = std::min(act_lo, ag_min);
+      act_hi = std::max(act_hi, ag_min);
+    }
   }
-  const double sg = ops::sigmoid(g.val);
-  const double act_g = g.val * sg;
-  const double d_act_g = sg * (1.0 + g.val * (1.0 - sg));
-  const double val = act_g * u.val;
-  const double dg = g.tol, du = u.tol;
-  const double tol = std::fabs(d_act_g * u.val) * dg + std::fabs(act_g) * du +
-                     0.5 * (std::fabs(u.val) + du) * dg * dg + 1.1 * dg * du +
-                     16.0 * eps_u * std::fabs(val) + 1e-6;
+  const double lin_lo = lin(u_lo), lin_hi = lin(u_hi);
+  const double p0 = act_lo * lin_lo, p1 = act_lo * lin_hi, p2 = act_hi * lin_lo, p3 = act_hi * lin_hi;
+  const double val_lo = std::min({p0, p1, p2, p3});
+  const double val_hi = std::max({p0, p1, p2, p3});
+  const double val = act_g(g.val) * lin(u.val);
+  const double tol =
+      std::max(val - val_lo, val_hi - val) + 16.0 * eps_u * std::max(std::fabs(val_lo), std::fabs(val_hi)) + 1e-6;
   return {val, tol};
+}
+
+void hybrid_act_interval_case() {
+  bool ok = true;
+  // Asymmetric curvature endpoint: gate = 1 +/- 1e-6, up = 8 +/- 1, beta = 6, lb = 8.
+  {
+    const RefVal ref = act_ref_f64({1.0, 1e-6}, {8.0, 1.0}, 6.0, 8.0);
+    const double d_lo = std::fabs(ops::situ(1.0, 7.0, 6.0, 8.0) - ref.val);
+    const double d_hi = std::fabs(ops::situ(1.0, 9.0, 6.0, 8.0) - ref.val);
+    ok &= d_lo > 0.334 && ref.tol >= d_lo && ref.tol >= d_hi && ref.tol < 0.35;
+    for (double gv : {1.0 - 1e-6, 1.0, 1.0 + 1e-6})
+      for (double uv : {7.0, 8.0, 9.0}) ok &= std::fabs(ops::situ(gv, uv, 6.0, 8.0) - ref.val) <= ref.tol;
+  }
+  // Critical-point-spanning negative gate intervals for both SiTU and SwiGLU (positive, zero-crossing, negative up).
+  for (bool is_situ : {true, false}) {
+    const double beta = is_situ ? 6.0 : 0.0, lb = is_situ ? 8.0 : 0.0;
+    for (double u_mid : {2.0, 0.1, -2.0}) {
+      const RefVal g{-1.2, 0.8}, u{u_mid, 0.5};
+      const RefVal ref = act_ref_f64(g, u, beta, lb);
+      double max_dev = 0.0;
+      for (int ig = 0; ig <= 40; ++ig) {
+        const double gv = (g.val - g.tol) + (2.0 * g.tol) * double(ig) / 40.0;
+        for (int iu = 0; iu <= 20; ++iu) {
+          const double uv = (u.val - u.tol) + (2.0 * u.tol) * double(iu) / 20.0;
+          const double exact = is_situ ? ops::situ(gv, uv, beta, lb) : ops::silu(gv) * uv;
+          const double dev = std::fabs(exact - ref.val);
+          max_dev = std::max(max_dev, dev);
+          ok &= dev <= ref.tol;
+        }
+      }
+      ok &= ref.tol <= max_dev + 0.01;
+    }
+  }
+  check(ok, "act_ref_f64 exact interval bounds: SiTU asymmetric endpoint and critical-point-spanning SiTU/SwiGLU");
 }
 
 // Staged Q8 inputs reconstructed in exact float64: double(q8_a[r, k]) * double(q8_d[r, k/32]).
@@ -2426,6 +2483,7 @@ void test_hybrid_gate_up() {
               hybrid_next_gen(0x7fffffffu) == 1,
           "hybrid_next_gen: 31-bit generations from 1, past 0x7fffffff back to 1, never their own refusal");
   }
+  hybrid_act_interval_case();
   hybrid_awake_case();
   hybrid_restart_case();
   hybrid_mode_tuner_case();
