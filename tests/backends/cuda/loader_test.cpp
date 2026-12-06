@@ -6096,8 +6096,8 @@ void resolve_expert_path_guards() {
               "mixed NVFP4+BF16 fixture passes nvfp4_expert_offload but not nvfp4_expert_file");
       const auto m1 = pick(mdesc, "gpu_experts=0", 1);
       const auto m4 = pick(mdesc, "gpu_experts=0", 4);
-      require(m1.expert_direct && m1.expert_hybrid > 0 && !m4.expert_direct && !m4.expert_hybrid,
-              "mixed NVFP4+BF16 file crosses hybrid (1r) -> cpu (4r)");
+      require(m1.expert_direct && !m1.expert_hybrid && !m4.expert_direct && !m4.expert_hybrid,
+              "mixed NVFP4+BF16 file (mma rounds) crosses mapped (1r) -> cpu (4r)");
       // 6) R2-B1: NVFP4 gate_up (2*inter*hidden, ~51% bytes) + Q8_0 down (hidden*inter, ~49% bytes) passes both
       //    nvfp4_expert_offload and nvfp4_expert_file.
       {
