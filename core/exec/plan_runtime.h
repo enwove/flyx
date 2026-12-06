@@ -159,6 +159,13 @@ class PlanTableManager {
     double lookup_ns = 0.0;
   };
 
+  struct PickUnitResult {
+    std::shared_ptr<const Snapshot> snapshot;
+    const plan::PlanTable* table = nullptr;
+    plan::PickedPlan picked;
+    double lookup_ns = 0.0;
+  };
+
   PlanTableManager() = default;
   ~PlanTableManager();
 
@@ -182,10 +189,22 @@ class PlanTableManager {
   std::shared_ptr<const Snapshot> snapshot() const;
   std::shared_ptr<const plan::PlanTable> current_table(plan::BatchKind kind) const;
 
+  // Zero-alloc lookup on current immutable table via pick_offload_plan(table, key, scratch),
+  // holding snapshot alive and returning explicit NoPlanReason on refusal (zero clamping, zero fallback).
+  PickUnitResult lookup_unit(const plan::WorkKey& key, plan::PickScratch& scratch) const noexcept;
   // Zero-alloc lookup on current immutable table, recording lookup_ns and holding snapshot alive.
   LookupResult lookup_snapshot(plan::BatchKind kind, const plan::WorkKey& key) const noexcept;
   const plan::PlanCell* lookup_cell(plan::BatchKind kind, const plan::WorkKey& key,
                                     double* lookup_ns_out = nullptr) const noexcept;
+
+  // Shared helper building both single and fused_decode PlanTables via CandidateSource + PlanTable::build
+  // with explicit start_residency = end_residency = r0_residency.
+  static BuildResult build_tables_from_memory(const plan::BakedState& baked, const plan::MemoryTable& memory_table,
+                                              const plan::PassPricer& pricer, const plan::MoveCost& moves,
+                                              const plan::PlanDomain& single_domain,
+                                              const plan::PlanDomain& fused_domain,
+                                              std::span<const plan::LayerResidency> r0_residency,
+                                              const std::string& reason);
 
   Metrics metrics() const;
 

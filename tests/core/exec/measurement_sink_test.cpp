@@ -179,7 +179,7 @@ void test_sink_isolation_router_qsa_relayout() {
 
   // After only 1 unit, ExpertTouch stays at full physical bound (min(6, 4*2)=6 distinct, 8.0 touched).
   const plan::ExpertTouch et1 = touch.expert_touch(0, 2, 4);
-  check(et1.distinct == 6 && near(et1.touched_rows, 8.0),
+  check(near(et1.distinct, 6.0) && near(et1.touched_rows, 8.0),
         "single unit router sample does not activate measured point before >= 2 units");
 
   // Push 2nd unit router sample (with D=2, T=3.0) + outlier clamped by physical cap:
@@ -192,7 +192,7 @@ void test_sink_isolation_router_qsa_relayout() {
   }
   sink.flush_into(speed, &touch, &qsa_tracker, &round_dist, &diags);
   const plan::ExpertTouch et2 = touch.expert_touch(0, 2, 4);
-  check(et2.distinct == 3 && near(et2.touched_rows, 4.0),
+  check(near(et2.distinct, 3.0) && near(et2.touched_rows, 4.0),
         ">= 2 units activate mean E[D] and E[T] router counts");
 
   // Rebuilding fresh ExpertTouchSource via populate_expert_touch clips any out-of-range sample at physical cap.
@@ -205,7 +205,7 @@ void test_sink_isolation_router_qsa_relayout() {
     plan::ExpertTouchSource rebuilt;
     acc.populate_expert_touch(rebuilt);
     const plan::ExpertTouch et_rebuilt = rebuilt.expert_touch(0, 2, 4);
-    check(et_rebuilt.distinct == 4 && near(et_rebuilt.touched_rows, 5.5),
+    check(near(et_rebuilt.distinct, 4.0) && near(et_rebuilt.touched_rows, 5.5),
           "clipped mean E[D]=(2+6)/2=4 and E[T]=(3+8)/2=5.5 applied cleanly");
   }
 

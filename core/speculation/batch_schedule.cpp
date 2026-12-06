@@ -99,6 +99,35 @@ double BatchCostModel::batch_ms(int rows, int n_sessions, double draft_ms) const
   return std::max(kMinMs, target_ms(rows) + extra_sessions + draft_ms);
 }
 
+double BatchCostModel::fused_batch_ms(std::span<const RoundCandidate* const> items, double draft_ms,
+                                      plan::PickScratch& scratch, plan::NoPlanReason* refusal_out) const {
+  if (!has_fused_plan_table()) {
+    int total_rows = 0;
+    for (const RoundCandidate* c : items) {
+      if (c) total_rows += c->choice.width + 1;
+    }
+    if (refusal_out) *refusal_out = plan::NoPlanReason::none;
+    return batch_ms(total_rows, static_cast<int>(items.size()), draft_ms);
+  }
+  plan::WorkKey key;
+  key.kind = plan::BatchKind::fused_decode;
+  key.context_length = 0;
+  for (const RoundCandidate* c : items) {
+    if (!c) continue;
+    const int r = c->choice.width + 1;
+    if (r <= 0) continue;
+    key.rows += r;
+    key.attention_work += double(r) * double(std::max(0, c->context_length)) + double(r) * double(r + 1) / 2.0;
+  }
+  const plan::PickedPlan picked = plan::pick_offload_plan(*fused_table_, key, scratch);
+  if (picked.no_plan != plan::NoPlanReason::none) {
+    if (refusal_out) *refusal_out = picked.no_plan;
+    return -1.0;
+  }
+  if (refusal_out) *refusal_out = plan::NoPlanReason::none;
+  return std::max(kMinMs, scratch.picked_total_ms + draft_ms);
+}
+
 double BatchCostModel::draft_ms(const RoundCandidate& c) const {
   if (c.choice.lookup || c.choice.drafter < 0) return 0.0;
   return std::max(0.0, c.solo_ms - target_ms(c.choice.width + 1));
@@ -139,7 +168,13 @@ double BatchCostModel::shared_draft_ms(const std::vector<const RoundCandidate*>&
 }
 
 std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
-                                         const std::vector<std::vector<RoundCandidate>>& sessions) {
+                                         const std::vector<std::vector<RoundCandidate>>& sessions,
+                                         plan::PickScratch* scratch,
+                                         plan::NoPlanReason* refusal_out) {
+  if (refusal_out) *refusal_out = plan::NoPlanReason::none;
+  plan::PickScratch local_scratch;
+  plan::PickScratch& scratch_ref = scratch ? *scratch : local_scratch;
+  if (cost.has_fused_plan_table()) cost.fused_plan_table()->init_scratch(scratch_ref);
   std::vector<ScheduledBatch> result;
   std::vector<size_t> batchable;
   batchable.reserve(sessions.size());
@@ -211,8 +246,21 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
     bins[placed].cands.push_back(item.cand);
     bins[placed].rows += item.rows;
   }
+  plan::NoPlanReason plan_a_refusal = plan::NoPlanReason::none;
   for (auto& bin : bins) {
-    ms_a += cost.batch_ms(bin.rows, static_cast<int>(bin.items.size()), cost.shared_draft_ms(bin.cands));
+    const double draft = cost.shared_draft_ms(bin.cands);
+    double bm = 0.0;
+    if (cost.has_fused_plan_table()) {
+      plan::NoPlanReason r_err = plan::NoPlanReason::none;
+      bm = cost.fused_batch_ms(bin.cands, draft, scratch_ref, &r_err);
+      if (r_err != plan::NoPlanReason::none) {
+        if (plan_a_refusal == plan::NoPlanReason::none) plan_a_refusal = r_err;
+        bm = kMinMs;
+      }
+    } else {
+      bm = cost.batch_ms(bin.rows, static_cast<int>(bin.items.size()), draft);
+    }
+    ms_a += bm;
     plan_a.push_back({std::move(bin.items)});
   }
   const double score_a = inv_m * log_e_a - std::log(std::max(kMinMs, ms_a));
@@ -320,7 +368,14 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
       }
       if (!feasible || min_rows_sum > FLYX_MAX_ROWS) continue;
 
-      double t_ref = cost.batch_ms(min_rows_sum, static_cast<int>(m), cost.shared_draft_ms(picked_ptrs));
+      plan::NoPlanReason t_ref_err = plan::NoPlanReason::none;
+      double t_ref = cost.has_fused_plan_table()
+                         ? cost.fused_batch_ms(picked_ptrs, cost.shared_draft_ms(picked_ptrs), scratch_ref, &t_ref_err)
+                         : cost.batch_ms(min_rows_sum, static_cast<int>(m), cost.shared_draft_ms(picked_ptrs));
+      if (t_ref_err != plan::NoPlanReason::none) {
+        if (plan_a_refusal == plan::NoPlanReason::none) plan_a_refusal = t_ref_err;
+        continue;
+      }
       const double init_u = inv_m * init_log_e - std::log(t_ref);
       if (!have_b || init_u > score_b) {
         have_b = true;
@@ -369,7 +424,12 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
             sum_log_e += std::log(std::max(1.0, c.expected_tokens));
             r -= c.choice.width + 1;
           }
-          const double t = cost.batch_ms(R, static_cast<int>(m), cost.shared_draft_ms(picked_ptrs));
+          const double draft = cost.shared_draft_ms(picked_ptrs);
+          plan::NoPlanReason t_err = plan::NoPlanReason::none;
+          const double t = cost.has_fused_plan_table()
+                               ? cost.fused_batch_ms(picked_ptrs, draft, scratch_ref, &t_err)
+                               : cost.batch_ms(R, static_cast<int>(m), draft);
+          if (t_err != plan::NoPlanReason::none) continue;
           const double u = inv_m * sum_log_e - std::log(t);
           if (u > iter_best) {
             iter_best = u;
@@ -390,7 +450,11 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
   // drafter context are batched in lockstep inside the CUDA backend, so trimming widths that already
   // fit in one weight read reduces tokens/round more than it saves in round time.  When Plan A would
   // spill into 2+ batches (multiple target weight reads), compare against 1-batch packing (Plan B).
-  if (plan_a.size() > 1 && have_b && score_b > score_a + 1e-6) {
+  if (cost.has_fused_plan_table() && plan_a_refusal != plan::NoPlanReason::none && !have_b) {
+    if (refusal_out) *refusal_out = plan_a_refusal;
+    return {};
+  }
+  if ((plan_a_refusal != plan::NoPlanReason::none || (plan_a.size() > 1 && score_b > score_a + 1e-6)) && have_b) {
     ScheduledBatch one;
     one.items.reserve(m);
     for (size_t i = 0; i < m; ++i) {

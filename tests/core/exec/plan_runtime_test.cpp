@@ -126,6 +126,10 @@ void test_background_rebuild_and_atomic_swap() {
                                        interfaces::ColdExpertPath::gpu_reads_ram,
                                        interfaces::PrefillOrder::pass_by_pass, false};
     leaf.cell.price = 10.0;
+    leaf.cell.survivors.push_back(plan::CellSurvivor{leaf.cell.plan, 0, 10.0, 1.0, 8.0, 1.0, 10.0, 1.0, 8.0, 1.0});
+    t->leaf_count = 1;
+    t->k_survivors = 1;
+    t->max_cell_survivors = 1;
     t->nodes.push_back(leaf);
     return t;
   };
@@ -151,9 +155,19 @@ void test_background_rebuild_and_atomic_swap() {
   plan::SpeedTable speed;
 
   check(mgr.rebuild_now(b1, speed, "initial"), "initial synchronous rebuild succeeds");
-  const auto res1 = mgr.lookup_snapshot(plan::BatchKind::single, plan::make_single_key(1, 0));
-  check(res1.cell != nullptr && res1.cell->plan.experts_per_layer == 8, "lookup returns R0=8 plan");
-  mgr.lookup_snapshot(plan::BatchKind::single, plan::make_single_key(1, 0));
+  plan::PickScratch scratch;
+  const auto u1 = mgr.lookup_unit(plan::make_single_key(1, 0), scratch);
+  check(u1.picked.no_plan == plan::NoPlanReason::none && u1.picked.plan != nullptr &&
+            u1.picked.plan->experts_per_layer == 8,
+        "lookup_unit returns R0=8 plan via PickScratch");
+
+  // Explicit NoPlanReason refusals (zero clamping, zero fallback):
+  const auto u_rows = mgr.lookup_unit(plan::make_single_key(512, 0), scratch);
+  check(u_rows.picked.plan == nullptr && u_rows.picked.no_plan == plan::NoPlanReason::rows_out_of_range,
+        "out-of-range rows returns explicit NoPlanReason::rows_out_of_range");
+  const auto u_ctx = mgr.lookup_unit(plan::make_single_key(1, 512), scratch);
+  check(u_ctx.picked.plan == nullptr && u_ctx.picked.no_plan == plan::NoPlanReason::context_out_of_range,
+        "out-of-range context returns explicit NoPlanReason::context_out_of_range");
 
   // Burst 3 rapid changes: debounce should coalesce and swap atomically without blocking lookups.
   for (int v = 2; v <= 4; ++v) {

@@ -232,12 +232,12 @@ class RouterTouchAccumulator {
     bool pushed_to_source = false;
 
     bool active() const { return unit_count >= 2; }
-    int mean_distinct() const;
+    double mean_distinct() const;
     double mean_touched() const;
   };
 
   // Records one unit sample; returns true iff the bucket is active (>= 2 units).
-  bool record(const RouterRowCounts& rc, int* active_distinct = nullptr, double* active_touched = nullptr);
+  bool record(const RouterRowCounts& rc, double* active_distinct = nullptr, double* active_touched = nullptr);
 
   // Writes every active (>= 2 units) mean point into `out` (clean for PlanTable rebuild).
   size_t populate_expert_touch(plan::ExpertTouchSource& out) const;

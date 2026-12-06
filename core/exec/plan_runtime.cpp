@@ -216,27 +216,26 @@ void PlanTableManager::record_build_metrics_locked(const BuildResult& res, doubl
   metrics_.last_build_ms = elapsed_ms;
   metrics_.t_price_ms = res.t_price_ms;
   size_t cells = 0;
-  auto count_leaves = [](const std::shared_ptr<const plan::PlanTable>& t) -> size_t {
-    if (!t) return 0;
-    size_t c = 0;
+  size_t max_surv = 0;
+  std::vector<size_t> hist;
+  auto accum = [&](const std::shared_ptr<const plan::PlanTable>& t) {
+    if (!t) return;
     for (const auto& n : t->nodes) {
-      if (n.leaf) ++c;
+      if (!n.leaf || n.cell.unreachable) continue;
+      ++cells;
+      const size_t s = std::max<size_t>(1, n.cell.survivors.size());
+      if (s > max_surv) max_surv = s;
+      if (s >= hist.size()) hist.resize(s + 1, 0);
+      ++hist[s];
     }
-    return c;
   };
-  cells += count_leaves(res.single);
-  cells += count_leaves(res.fused);
+  accum(res.single);
+  accum(res.fused);
   metrics_.cell_count = cells;
-  metrics_.max_survivors_k = res.max_survivors_k > 0 ? res.max_survivors_k : (cells > 0 ? 1 : 0);
-  if (!res.survivor_histogram.empty()) {
-    metrics_.survivor_histogram = res.survivor_histogram;
-  } else {
-    metrics_.survivor_histogram.clear();
-    if (cells > 0) {
-      metrics_.survivor_histogram.assign(2, 0);
-      metrics_.survivor_histogram[1] = cells;
-    }
-  }
+  const int k_tables = std::max(res.single ? res.single->k_survivors : 0, res.fused ? res.fused->k_survivors : 0);
+  metrics_.max_survivors_k = res.max_survivors_k > 0 ? res.max_survivors_k
+                                                     : (k_tables > 0 ? k_tables : static_cast<int>(max_surv));
+  metrics_.survivor_histogram = !res.survivor_histogram.empty() ? res.survivor_histogram : std::move(hist);
 }
 
 void PlanTableManager::record_lookup_sample(double ns) const noexcept {
@@ -331,6 +330,25 @@ std::shared_ptr<const plan::PlanTable> PlanTableManager::current_table(plan::Bat
   return (kind == plan::BatchKind::single) ? snap->single : snap->fused;
 }
 
+PlanTableManager::PickUnitResult PlanTableManager::lookup_unit(const plan::WorkKey& key,
+                                                                 plan::PickScratch& scratch) const noexcept {
+  const auto t0 = std::chrono::steady_clock::now();
+  PickUnitResult out;
+  out.snapshot = snapshot_.load(std::memory_order_acquire);
+  out.table = out.snapshot
+                  ? ((key.kind == plan::BatchKind::single) ? out.snapshot->single.get() : out.snapshot->fused.get())
+                  : nullptr;
+  if (!out.table || !out.table->valid) {
+    out.picked = plan::PickedPlan{nullptr, plan::NoPlanReason::no_table};
+  } else {
+    out.picked = plan::pick_offload_plan(*out.table, key, scratch);
+  }
+  const auto t1 = std::chrono::steady_clock::now();
+  out.lookup_ns = std::chrono::duration<double, std::nano>(t1 - t0).count();
+  record_lookup_sample(out.lookup_ns);
+  return out;
+}
+
 PlanTableManager::LookupResult PlanTableManager::lookup_snapshot(plan::BatchKind kind,
                                                                    const plan::WorkKey& key) const noexcept {
   const auto t0 = std::chrono::steady_clock::now();
@@ -374,6 +392,40 @@ PlanTableManager::Metrics PlanTableManager::metrics() const {
     m.lookup_p99_ns = vals[std::min(n - 1, (n * 99) / 100)];
   }
   return m;
+}
+
+PlanTableManager::BuildResult PlanTableManager::build_tables_from_memory(
+    const plan::BakedState& baked, const plan::MemoryTable& memory_table, const plan::PassPricer& pricer,
+    const plan::MoveCost& moves, const plan::PlanDomain& single_domain, const plan::PlanDomain& fused_domain,
+    std::span<const plan::LayerResidency> r0_residency, const std::string& reason) {
+  (void)baked;
+  BuildResult out;
+  const double t0 = os::now_ms();
+  std::string missing_single;
+  auto single_opt = plan::PlanTable::build(single_domain, memory_table, pricer, moves, plan::choose, &missing_single,
+                                           reason, nullptr, r0_residency, r0_residency);
+  if (!single_opt) {
+    out.ok = false;
+    out.refusal_reason = missing_single.empty() ? "single PlanTable::build refused" : missing_single;
+    out.build_ms = std::max(0.0, os::now_ms() - t0);
+    return out;
+  }
+  std::string missing_fused;
+  auto fused_opt = plan::PlanTable::build(fused_domain, memory_table, pricer, moves, plan::choose, &missing_fused,
+                                          reason, nullptr, r0_residency, r0_residency);
+  if (!fused_opt) {
+    out.ok = false;
+    out.refusal_reason = missing_fused.empty() ? "fused PlanTable::build refused" : missing_fused;
+    out.build_ms = std::max(0.0, os::now_ms() - t0);
+    return out;
+  }
+  out.single = std::make_shared<const plan::PlanTable>(std::move(*single_opt));
+  out.fused = std::make_shared<const plan::PlanTable>(std::move(*fused_opt));
+  out.build_ms = std::max(0.0, os::now_ms() - t0);
+  out.t_price_ms = std::max(out.single->domain.t_price_ms, out.fused->domain.t_price_ms);
+  out.max_survivors_k = std::max(out.single->k_survivors, out.fused->k_survivors);
+  out.ok = true;
+  return out;
 }
 
 ExecutorUnitResult DefaultPlanExecutor::run(const ExecutorUnitRequest& req, LoweredPlanCache& plan_cache,
