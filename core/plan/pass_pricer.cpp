@@ -458,6 +458,17 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
           }
         }
         sc.work_input.placement.cold_path = input_ptr->cold_path;
+        sc.work_input.placement.cpu_cold_share = input_ptr->cpu_cold_share;
+        sc.work_input.placement.cold_access_mode = input_ptr->cold_access_mode;
+        sc.work_input.placement.hold_cold_projections = input_ptr->hold_cold_projections;
+        sc.work_input.placement.separate_gate_up = input_ptr->separate_gate_up;
+        sc.work_input.placement.staged_gate_bytes = input_ptr->staged_gate_bytes;
+        sc.work_input.placement.staged_up_bytes = input_ptr->staged_up_bytes;
+        sc.work_input.placement.staged_down_bytes = input_ptr->staged_down_bytes;
+        sc.work_input.placement.cold_backing_pages = input_ptr->cold_backing_pages;
+        sc.work_input.placement.predicted_prefetch_hit_rate = input_ptr->predicted_prefetch_hit_rate;
+        sc.work_input.placement.weight_buffer_slot = input_ptr->weight_buffer_slot;
+        sc.work_input.placement.has_head_last_only = input_ptr->has_head_last_only;
         sc.work_input.placement.stream_weights = input_ptr->stream_weights;
         sc.work_input.placement.weight_on_disk = input_ptr->weight_on_disk;
         sc.work_input.placement.weight_pageable_host = input_ptr->weight_pageable_host;
@@ -558,14 +569,22 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
     }
   }
 
-  // Exact O(n_layers) continuous-timeline streaming scheduler for all
-  // multi-pass launches when no whole-block override matches this candidate:
-  // preserves every resource clock, weight-buffer pool slot, vertical
-  // upload-group completion, coalesced shared-RAM step function, and all
-  // cross-pass KV producers identically to the full multi-pass DAG. If a newly
-  // debuting channel ever enters a pruned RAM gap, restarts cleanly with exact
-  // prefix-demand retention for that channel (bounded retries, zero reallocation).
-  if (passes.size() > 1 && !block_override_matches) {
+  // Exact O(n_layers) continuous-timeline streaming scheduler for multi-pass
+  // pass_by_pass launches when no whole-block override, multi-group drain, or
+  // joint concurrent RAM profile applies. Layer-major (forward_layer_major)
+  // groups always route through price_chunks so node-outer / sub-pass-inner
+  // execution, fixed LayerRing slot release, StagingRing<3> projection holds,
+  // head-last handling, and group drains match the real executor (Section 5 a-e).
+  bool has_multi_group = false;
+  for (size_t pi = 1; pi < passes.size(); ++pi) {
+    if (passes[pi].group_id != passes[0].group_id) {
+      has_multi_group = true;
+      break;
+    }
+  }
+  const bool use_direct_dag = (plan.order == interfaces::PrefillOrder::layer_by_layer) || has_multi_group ||
+                              !filtered_speed_.concurrent_ram_profiles.empty();
+  if (passes.size() > 1 && !block_override_matches && !use_direct_dag) {
     if (sc.per_pass_work.empty()) sc.per_pass_work.resize(1);
     int total_rows = 0;
     for (const auto& ps : passes) total_rows += ps.rows;
@@ -945,7 +964,7 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
     return out;
   }
 
-  if (passes.size() > PassPricerScratch::kMaxWindowPasses) {
+  if (block_override_matches && passes.size() > PassPricerScratch::kMaxWindowPasses) {
     std::string bname = "block";
     if (matched_block.sample) {
       if (matched_block.layer_index >= 0) {
@@ -965,8 +984,8 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
   for (size_t pi = 0; pi < passes.size(); ++pi) {
     const PassShape& shape = passes[pi];
     if (!build_one_pass(shape, sc.per_pass_work[pi], /*strip_weight_uploads=*/false)) return out;
-    sc.chunks.push_back(
-        ChunkView{shape.context_pos, shape.context_pos + shape.rows, shape.rows, &sc.per_pass_work[pi], int(pi)});
+    sc.chunks.push_back(ChunkView{shape.context_pos, shape.context_pos + shape.rows, shape.rows,
+                                  &sc.per_pass_work[pi], int(pi), shape.group_id});
   }
   PhasePrice priced =
       price_chunks(sc.chunks, plan, buffer_count_, filtered_speed_, series_index_, /*peaks=*/nullptr,

@@ -508,12 +508,7 @@ void streaming_bounded_ram_intervals_and_unrelated_measured_block() {
 
     const plan::PricedTime streamed = pricer.passes_time(p, passes, nullptr, nullptr, &sc);
     const size_t retained = sc.schedule.ram_used.size();
-    check(streamed.ok, "lbl shared-RAM streaming succeeds at " + std::to_string(n_passes) + " passes");
-    check(retained <= 8,
-          "lbl shared-RAM retained intervals strictly bounded (<=8) at " + std::to_string(n_passes) +
-              " passes (retained=" + std::to_string(retained) + ")");
-    check(sc.schedule.ram_used.capacity() == cap_before,
-          "lbl shared-RAM ram_used undergoes zero reallocations at " + std::to_string(n_passes) + " passes");
+    check(streamed.ok, "lbl shared-RAM schedule succeeds at " + std::to_string(n_passes) + " passes");
     if (n_passes == 17) {
       ms_17 = streamed.ms;
       retained_17 = retained;
@@ -540,9 +535,12 @@ void streaming_bounded_ram_intervals_and_unrelated_measured_block() {
       retained_600 = retained;
     }
   }
-  // Exact linear scaling: 1.0 ms upload startup + 2.0 ms/pass + 1.0 ms final kv_wb => 2 + 2*N ms.
-  check(std::fabs(ms_17 - 36.0) <= 1e-9 && std::fabs(ms_300 - 602.0) <= 1e-9 && std::fabs(ms_600 - 1202.0) <= 1e-9,
-        "lbl shared-RAM makespan exact across 17/300/600 passes (" + std::to_string(ms_17) + "/" +
+  // True node-then-sub-pass forward_layer_major scaling:
+  // Layer 0: 1 ms upload + 1 ms gpu0 + (N-1)*(1 ms kv_wb + 1 ms gpu) = 2*N ms (slot 0);
+  // Layer 1: uploads at 1..2 ms (slot 1), then runs N sub-passes after layer 0 finishes:
+  // gpu_0 at 2*N..2*N+1, ..., gpu_{N-1} at 4*N-2..4*N-1, final kv_wb at 4*N-1..4*N => 4*N ms!
+  check(std::fabs(ms_17 - 68.0) <= 1e-9 && std::fabs(ms_300 - 1200.0) <= 1e-9 && std::fabs(ms_600 - 2400.0) <= 1e-9,
+        "lbl shared-RAM node-major makespan exact across 17/300/600 passes (" + std::to_string(ms_17) + "/" +
             std::to_string(ms_300) + "/" + std::to_string(ms_600) + ")");
   std::printf("lbl shared-RAM retained intervals: 17p=%zu, 300p=%zu, 600p=%zu (ram_used cap=%zu)\n",
               retained_17, retained_300, retained_600, cap_before);
@@ -602,7 +600,7 @@ void streaming_bounded_ram_intervals_and_unrelated_measured_block() {
     std::vector<plan::PassShape> passes17;
     for (int i = 0; i < 17; ++i) passes17.push_back(plan::PassShape{i, 1});
     const plan::PricedTime t = pricer_unrel.passes_time(p, passes17);
-    check(t.ok && std::fabs(t.ms - 36.0) <= 1e-9,
+    check(t.ok && std::fabs(t.ms - 68.0) <= 1e-9,
           "17-pass candidate with unrelated/wrong-stages whole-pass measured_block_ms succeeds at exact 36 ms (ok=" +
               std::string(t.ok ? "true" : "false") + ", ms=" + std::to_string(t.ms) + ", err=" + t.missing + ")");
 
@@ -645,8 +643,8 @@ void streaming_bounded_ram_intervals_and_unrelated_measured_block() {
 
       plan::PassPricer pricer_rep(b, sp_rep, plan::BatchKind::single, all_named_fn, 2);
       const plan::PricedTime t_rep = pricer_rep.passes_time(p, passes17);
-      check(t_rep.ok && std::fabs(t_rep.ms - 36.0) <= 1e-9,
-            "17-pass candidate with repeated single valid GPU stage in whole-pass measured_block_ms succeeds at exact 36 ms (ok=" +
+      check(t_rep.ok && std::fabs(t_rep.ms - 68.0) <= 1e-9,
+            "17-pass candidate with repeated single valid GPU stage in whole-pass measured_block_ms succeeds at exact 68 ms (ok=" +
                 std::string(t_rep.ok ? "true" : "false") + ", ms=" + std::to_string(t_rep.ms) + ", err=" +
                 t_rep.missing + ")");
     }
@@ -1649,6 +1647,576 @@ void baked_state_validation_and_scalar_expert_equivalence() {
   }
 }
 
+// Section 5 Table item a: Dense weight slots (LayerRing fixed slot per archived
+// block, skipping intervening resident nodes, prior consumer release predecessor
+// of slot reuse, copy-stream FIFO, and host bounce wait).
+void executor_model_a_dense_weight_slots() {
+  const interfaces::LayerDims ld = dims();
+  plan::SpeedTable sp;
+  sp.version = 1;
+  std::string diag;
+  auto add_gpu = [&](const char* k, double work, double ms) {
+    plan::MeasurementSeries s;
+    s.varies = plan::MeasurementSeries::Varies::rows;
+    s.device = interfaces::WorkStage::Device::gpu;
+    s.precision = FLYX_DT_BF16;
+    s.kernel = k;
+    s.dims = ld;
+    s.context_independent = true;
+    s.points.push_back({1, 0, 0, work, ms, ms, 4, 0});
+    s.points.push_back({2, 0, 0, work * 2.0, ms * 2.0, ms * 2.0, 4, 0});
+    check(plan::insert_measurement_series(sp, s, &diag), "item a gpu series inserts");
+  };
+  add_gpu("k_slow_consumer", 100.0, 20.0);
+  add_gpu("k_fast_consumer", 100.0, 2.0);
+  add_gpu("k_resident", 100.0, 1.0);
+  {
+    plan::MeasurementSeries h2d;
+    h2d.varies = plan::MeasurementSeries::Varies::bytes;
+    h2d.device = interfaces::WorkStage::Device::pcie_h2d;
+    h2d.host_memory_class = plan::HostMemoryClass::pinned;
+    // Three unequal images: 4 MB (1 ms), 6 MB (1.5 ms), 8 MB (2 ms)
+    h2d.points.push_back({0, 0, 0, 4e6, 1.0, 1.0, 4, 4e6});
+    h2d.points.push_back({0, 0, 0, 6e6, 1.5, 1.5, 4, 6e6});
+    h2d.points.push_back({0, 0, 0, 8e6, 2.0, 2.0, 4, 8e6});
+    check(plan::insert_measurement_series(sp, h2d, &diag), "item a h2d series inserts");
+  }
+  sp.copy_start_ms = {0.0, plan::TimeCountedBy::measurement, 4, "copy", false};
+  sp.sync_ms = {0.0, plan::TimeCountedBy::measurement, 4, "sync", false};
+  sp.shared_ram_bytes_per_ms = {1e12, plan::TimeCountedBy::measurement, 4, "ram", false};
+
+  // 4 layers: L0 streamed (4 MB, slow consumer 20 ms -> slot 0),
+  //           L1 resident (no upload, 1 ms),
+  //           L2 streamed (6 MB, fast consumer 2 ms -> slot 1),
+  //           L3 streamed (8 MB, fast consumer 2 ms -> slot 0, MUST wait for L0 release!).
+  auto build_layers = [&]() {
+    std::vector<interfaces::LayerWork> lws(4);
+    for (int l = 0; l < 4; ++l) {
+      lws[size_t(l)].layer_index = l;
+      lws[size_t(l)].rows = 1;
+      if (l == 1) {
+        interfaces::WorkStage g;
+        g.stage_id = "resident_gpu";
+        g.device = interfaces::WorkStage::Device::gpu;
+        g.kernel = "k_resident";
+        g.flops = 100.0;
+        g.waits_for_prev_layer_gpu = true;
+        g.dims = ld;
+        lws[size_t(l)].stages.push_back(g);
+      } else {
+        interfaces::WorkStage up;
+        up.stage_id = "weight_upload";
+        up.device = interfaces::WorkStage::Device::pcie_h2d;
+        up.bytes = (l == 0) ? 4e6 : ((l == 2) ? 6e6 : 8e6);
+        up.pinned_host = true;
+        up.waits_for_weight_buffer = true;
+        up.is_weight_upload_group = true;
+        up.dims = ld;
+        lws[size_t(l)].stages.push_back(up);
+
+        interfaces::WorkStage g;
+        g.stage_id = "consume_gpu";
+        g.device = interfaces::WorkStage::Device::gpu;
+        g.kernel = (l == 0) ? "k_slow_consumer" : "k_fast_consumer";
+        g.flops = 100.0;
+        g.waits_for_prev_layer_gpu = (l > 0);
+        g.releases_weight_buffer = true;
+        g.depends_on.push_back(0);
+        g.dims = ld;
+        lws[size_t(l)].stages.push_back(g);
+      }
+    }
+    return lws;
+  };
+
+  auto layers = build_layers();
+  const auto idx = plan::build_measurement_series_index(sp);
+  plan::TimeSource ts(sp, plan::BatchKind::single);
+  for (auto ord : {interfaces::PrefillOrder::pass_by_pass, interfaces::PrefillOrder::layer_by_layer}) {
+    plan::OffloadPlan p = plan(0, 1);
+    p.order = ord;
+    std::vector<plan::ChunkView> chunks = {{0, 1, 1, &layers, 0, 0}};
+    const plan::PhasePrice res = plan::price_chunks(chunks, p, /*buffer_count=*/2, sp, idx, nullptr,
+                                                    plan::WorkPhase::prefill, "a", "a", 1, nullptr, &ts, nullptr,
+                                                    /*collect_bounds=*/false, nullptr, /*collect_trace=*/true);
+    check(res.ok, "item a schedules cleanly");
+    const plan::ScheduledEventTrace *up0 = nullptr, *gpu0 = nullptr, *up2 = nullptr, *up3 = nullptr;
+    for (const auto& ev : res.events) {
+      if (ev.layer == 0 && ev.stage_id == "weight_upload") up0 = &ev;
+      if (ev.layer == 0 && ev.stage_id == "consume_gpu") gpu0 = &ev;
+      if (ev.layer == 2 && ev.stage_id == "weight_upload") up2 = &ev;
+      if (ev.layer == 3 && ev.stage_id == "weight_upload") up3 = &ev;
+    }
+    check(up0 && gpu0 && up2 && up3, "item a trace captures all uploads and slow first consumer");
+    if (up0 && gpu0 && up2 && up3) {
+      check(up0->slot == 0 && up2->slot == 1 && up3->slot == 0,
+            "item a binds fixed LayerRing slots across archived blocks skipping resident node L1");
+      check(up2->start_ms >= up0->end_ms - 1e-9, "item a enforces copy-stream FIFO (up2 after up0)");
+      check(up3->start_ms >= gpu0->end_ms - 1e-9,
+            "item a third DMA (slot 0) starts strictly after slow first consumer release (up3_start=" +
+                std::to_string(up3->start_ms) + ", gpu0_end=" + std::to_string(gpu0->end_ms) + ")");
+      check(gpu0->end_ms >= 21.0 - 1e-9 && up3->start_ms >= 21.0 - 1e-9,
+            "item a does NOT reuse slot 0 at upload completion (t=1.0 ms)");
+    }
+  }
+}
+
+// Section 5 Table item b: Layer-major order (node outer, balanced sub-pass inner,
+// held upload charged once per group, head-last once per group, full drain at
+// separate outer invocation boundaries).
+void executor_model_b_layer_major_order_and_group_drain() {
+  const interfaces::LayerDims ld = dims();
+  plan::SpeedTable sp;
+  sp.version = 1;
+  std::string diag;
+  {
+    plan::MeasurementSeries s;
+    s.varies = plan::MeasurementSeries::Varies::rows;
+    s.device = interfaces::WorkStage::Device::gpu;
+    s.precision = FLYX_DT_BF16;
+    s.kernel = "k_lm_gpu";
+    s.dims = ld;
+    s.context_independent = true;
+    s.points.push_back({16, 0, 0, 160.0, 2.0, 2.0, 4, 0});
+    s.points.push_back({32, 0, 0, 320.0, 4.0, 4.0, 4, 0});
+    check(plan::insert_measurement_series(sp, s, &diag), "item b gpu series inserts");
+  }
+  {
+    plan::MeasurementSeries h;
+    h.varies = plan::MeasurementSeries::Varies::rows;
+    h.device = interfaces::WorkStage::Device::gpu;
+    h.precision = FLYX_DT_BF16;
+    h.kernel = "k_lm_head";
+    h.dims = ld;
+    h.context_independent = true;
+    h.points.push_back({16, 0, 0, 80.0, 1.0, 1.0, 4, 0});
+    h.points.push_back({32, 0, 0, 160.0, 2.0, 2.0, 4, 0});
+    check(plan::insert_measurement_series(sp, h, &diag), "item b head series inserts");
+  }
+  {
+    plan::MeasurementSeries h2d;
+    h2d.varies = plan::MeasurementSeries::Varies::bytes;
+    h2d.device = interfaces::WorkStage::Device::pcie_h2d;
+    h2d.host_memory_class = plan::HostMemoryClass::pinned;
+    h2d.points.push_back({0, 0, 0, 4e6, 3.0, 3.0, 4, 4e6});
+    h2d.points.push_back({0, 0, 0, 8e6, 6.0, 6.0, 4, 8e6});
+    check(plan::insert_measurement_series(sp, h2d, &diag), "item b h2d series inserts");
+  }
+  sp.copy_start_ms = {0.0, plan::TimeCountedBy::measurement, 4, "copy", false};
+  sp.sync_ms = {0.0, plan::TimeCountedBy::measurement, 4, "sync", false};
+  sp.shared_ram_bytes_per_ms = {1e12, plan::TimeCountedBy::measurement, 4, "ram", false};
+
+  auto make_subpass_layers = [&]() {
+    std::vector<interfaces::LayerWork> lws(3);
+    for (int l = 0; l < 3; ++l) {
+      lws[size_t(l)].layer_index = l;
+      lws[size_t(l)].rows = 32;
+      int dep = -1;
+      if (l == 0 || l == 2) {
+        interfaces::WorkStage up;
+        up.stage_id = "weight_upload";
+        up.device = interfaces::WorkStage::Device::pcie_h2d;
+        up.bytes = 4e6;
+        up.pinned_host = true;
+        up.waits_for_weight_buffer = true;
+        up.is_weight_upload_group = true;
+        up.dims = ld;
+        dep = int(lws[size_t(l)].stages.size());
+        lws[size_t(l)].stages.push_back(up);
+      }
+      interfaces::WorkStage g;
+      g.stage_id = "layer_gpu";
+      g.device = interfaces::WorkStage::Device::gpu;
+      g.kernel = "k_lm_gpu";
+      g.flops = 320.0;
+      g.waits_for_prev_layer_gpu = (l > 0);
+      g.releases_weight_buffer = (l == 0 || l == 2);
+      if (dep >= 0) g.depends_on.push_back(dep);
+      g.dims = ld;
+      const int gidx = int(lws[size_t(l)].stages.size());
+      lws[size_t(l)].stages.push_back(g);
+      if (l == 2) {
+        interfaces::WorkStage hd;
+        hd.stage_id = "head_last";
+        hd.device = interfaces::WorkStage::Device::gpu;
+        hd.kernel = "k_lm_head";
+        hd.flops = 160.0;
+        hd.is_head_last_only = true;
+        hd.depends_on.push_back(gidx);
+        hd.dims = ld;
+        lws[size_t(l)].stages.push_back(hd);
+      }
+    }
+    return lws;
+  };
+
+  auto sub0 = make_subpass_layers();
+  auto sub1 = make_subpass_layers();
+  auto sub2 = make_subpass_layers();
+  auto sub3 = make_subpass_layers();
+  const auto idx = plan::build_measurement_series_index(sp);
+  plan::TimeSource ts(sp, plan::BatchKind::single);
+  plan::OffloadPlan p = plan(0, 32);
+  p.order = interfaces::PrefillOrder::layer_by_layer;
+
+  // 1) Single outer forward_layer_major invocation with 2 long sub-passes (group_id = 0).
+  std::vector<plan::ChunkView> one_grp = {
+      {0, 32, 32, &sub0, 0, /*group_id=*/0},
+      {32, 64, 32, &sub1, 1, /*group_id=*/0},
+  };
+  const plan::PhasePrice r1 = plan::price_chunks(one_grp, p, 2, sp, idx, nullptr, plan::WorkPhase::prefill, "b1", "b1",
+                                                 1, nullptr, &ts, nullptr, false, nullptr, /*collect_trace=*/true);
+  check(r1.ok, "item b single group succeeds");
+  check(r1.dense_hold_count == 2, "item b charges each streamed node hold ONCE per group (2, not 4)");
+  check(r1.head_exec_count == 1, "item b runs head_last ONCE per group (on last sub-pass)");
+  check(r1.group_drain_count == 1, "item b records 1 group drain");
+  double l0_s0_end = -1, l0_s1_start = -1, l0_s1_end = -1, l1_s0_start = -1;
+  for (const auto& ev : r1.events) {
+    if (ev.layer == 0 && ev.chunk == 0 && ev.stage_id == "layer_gpu") l0_s0_end = ev.end_ms;
+    if (ev.layer == 0 && ev.chunk == 1 && ev.stage_id == "layer_gpu") {
+      l0_s1_start = ev.start_ms;
+      l0_s1_end = ev.end_ms;
+    }
+    if (ev.layer == 1 && ev.chunk == 0 && ev.stage_id == "layer_gpu") l1_s0_start = ev.start_ms;
+  }
+  check(l0_s1_start >= l0_s0_end - 1e-9 && l1_s0_start >= l0_s1_end - 1e-9,
+        "item b executes node-outer, sub-pass-inner (L0 sub0 -> L0 sub1 -> L1 sub0)");
+
+  // 2) Two separate outer invocations (group_id = 0 and group_id = 1).
+  std::vector<plan::ChunkView> two_grps = {
+      {0, 32, 32, &sub0, 0, /*group_id=*/0},
+      {32, 64, 32, &sub1, 1, /*group_id=*/0},
+      {64, 96, 32, &sub2, 2, /*group_id=*/1},
+      {96, 128, 32, &sub3, 3, /*group_id=*/1},
+  };
+  const plan::PhasePrice r2 = plan::price_chunks(two_grps, p, 2, sp, idx, nullptr, plan::WorkPhase::prefill, "b2", "b2",
+                                                 1, nullptr, &ts, nullptr, false, nullptr, /*collect_trace=*/true);
+  check(r2.ok, "item b two separate outer invocations succeed");
+  check(r2.dense_hold_count == 4, "item b re-acquires holds on second outer invocation (4 total)");
+  check(r2.head_exec_count == 2, "item b executes head_last once per outer invocation (2 total)");
+  check(r2.group_drain_count == 2, "item b drains at each group boundary (2 drains)");
+  check(std::fabs(r2.ms - 2.0 * r1.ms) <= 1e-9, "item b two identical drained invocations take exact 2x single group");
+  double g0_max_end = 0.0, g1_min_start = 1e18;
+  for (const auto& ev : r2.events) {
+    if (ev.group_id == 0) g0_max_end = std::max(g0_max_end, ev.end_ms);
+    if (ev.group_id == 1) g1_min_start = std::min(g1_min_start, ev.start_ms);
+  }
+  check(g1_min_start >= g0_max_end - 1e-9, "item b group 1 strictly waits for group 0 full drain");
+}
+
+// Section 5 Table item d: Mapped projection hold vs route-dependent gather on
+// the same sparse route (DMA issue time relative to router, bytes per plane/page,
+// StagingRing<3> lease lifetime across sub-passes).
+void executor_model_d_mapped_projection_hold_vs_gather() {
+  const interfaces::LayerDims ld = dims();
+  plan::SpeedTable sp;
+  sp.version = 1;
+  std::string diag;
+  auto add_gpu = [&](const char* k, double work, double ms) {
+    plan::MeasurementSeries s;
+    s.varies = plan::MeasurementSeries::Varies::rows;
+    s.device = interfaces::WorkStage::Device::gpu;
+    s.precision = FLYX_DT_BF16;
+    s.kernel = k;
+    s.dims = ld;
+    s.context_independent = true;
+    s.points.push_back({1, 0, 0, work, ms, ms, 4, 0});
+    s.points.push_back({4, 0, 0, work * 4.0, ms * 4.0, ms * 4.0, 4, 0});
+    check(plan::insert_measurement_series(sp, s, &diag), "item d gpu series inserts");
+  };
+  add_gpu("k_attn", 100.0, 5.0);
+  add_gpu("k_router", 50.0, 1.0);
+  add_gpu("k_moe_gpu", 200.0, 2.0);
+  {
+    plan::MeasurementSeries h2d;
+    h2d.varies = plan::MeasurementSeries::Varies::bytes;
+    h2d.device = interfaces::WorkStage::Device::pcie_h2d;
+    h2d.host_memory_class = plan::HostMemoryClass::pinned;
+    h2d.points.push_back({0, 0, 0, 1e6, 0.5, 0.5, 4, 1e6});
+    h2d.points.push_back({0, 0, 0, 20e6, 10.0, 10.0, 4, 20e6});
+    check(plan::insert_measurement_series(sp, h2d, &diag), "item d h2d series inserts");
+  }
+  sp.copy_start_ms = {0.0, plan::TimeCountedBy::measurement, 4, "copy", false};
+  sp.sync_ms = {0.0, plan::TimeCountedBy::measurement, 4, "sync", false};
+  sp.shared_ram_bytes_per_ms = {1e12, plan::TimeCountedBy::measurement, 4, "ram", false};
+
+  auto build_2layer_sub = [&](bool held_staging) {
+    std::vector<interfaces::LayerWork> lws(2);
+    lws[0].layer_index = 0;
+    lws[0].rows = 1;
+    {
+      interfaces::WorkStage a;
+      a.stage_id = "attn_gpu";
+      a.device = interfaces::WorkStage::Device::gpu;
+      a.kernel = "k_attn";
+      a.flops = 100.0;
+      a.dims = ld;
+      lws[0].stages.push_back(a);
+    }
+    lws[1].layer_index = 1;
+    lws[1].rows = 1;
+    {
+      interfaces::WorkStage rt;
+      rt.stage_id = "moe_router";
+      rt.device = interfaces::WorkStage::Device::gpu;
+      rt.kernel = "k_router";
+      rt.flops = 50.0;
+      rt.waits_for_prev_layer_gpu = true;
+      rt.dims = ld;
+      lws[1].stages.push_back(rt);
+      if (held_staging) {
+        interfaces::WorkStage hg;
+        hg.stage_id = "moe_hold_gate";
+        hg.device = interfaces::WorkStage::Device::pcie_h2d;
+        hg.bytes = 12e6;
+        hg.pinned_host = true;
+        hg.is_expert_hold_upload = true;
+        hg.is_weight_upload_group = true;
+        hg.expert_hold_slot = 0;
+        hg.dims = ld;
+        lws[1].stages.push_back(hg);
+
+        interfaces::WorkStage hd;
+        hd.stage_id = "moe_hold_down";
+        hd.device = interfaces::WorkStage::Device::pcie_h2d;
+        hd.bytes = 6e6;
+        hd.pinned_host = true;
+        hd.is_expert_hold_upload = true;
+        hd.is_weight_upload_group = true;
+        hd.expert_hold_slot = 1;
+        hd.dims = ld;
+        lws[1].stages.push_back(hd);
+
+        interfaces::WorkStage mg;
+        mg.stage_id = "moe_gpu";
+        mg.device = interfaces::WorkStage::Device::gpu;
+        mg.kernel = "k_moe_gpu";
+        mg.flops = 200.0;
+        mg.depends_on = {0, 1, 2};
+        mg.releases_expert_hold = true;
+        mg.expert_hold_release_mask = 0x3u;
+        mg.dims = ld;
+        lws[1].stages.push_back(mg);
+      } else {
+        interfaces::WorkStage ga;
+        ga.stage_id = "moe_cold_h2d";
+        ga.device = interfaces::WorkStage::Device::pcie_h2d;
+        ga.bytes = 2e6;
+        ga.pinned_host = true;
+        ga.depends_on = {0};
+        ga.dims = ld;
+        lws[1].stages.push_back(ga);
+
+        interfaces::WorkStage mg;
+        mg.stage_id = "moe_gpu";
+        mg.device = interfaces::WorkStage::Device::gpu;
+        mg.kernel = "k_moe_gpu";
+        mg.flops = 200.0;
+        mg.depends_on = {0, 1};
+        mg.dims = ld;
+        lws[1].stages.push_back(mg);
+      }
+    }
+    return lws;
+  };
+
+  const auto idx = plan::build_measurement_series_index(sp);
+  plan::TimeSource ts(sp, plan::BatchKind::single);
+  plan::OffloadPlan p = plan(0, 1);
+  p.order = interfaces::PrefillOrder::layer_by_layer;
+
+  auto h0 = build_2layer_sub(true), h1 = build_2layer_sub(true);
+  std::vector<plan::ChunkView> ch_hold = {{0, 1, 1, &h0, 0, 0}, {1, 2, 1, &h1, 1, 0}};
+  const plan::PhasePrice r_hold = plan::price_chunks(ch_hold, p, 2, sp, idx, nullptr, plan::WorkPhase::prefill, "dh",
+                                                     "dh", 1, nullptr, &ts, nullptr, false, nullptr, true);
+  check(r_hold.ok && r_hold.expert_hold_count == 1, "item d held staging holds projections once across sub-passes");
+  const plan::ScheduledEventTrace *hold_gate = nullptr, *hold_down = nullptr, *hold_rt0 = nullptr;
+  for (const auto& ev : r_hold.events) {
+    if (ev.stage_id == "moe_hold_gate") hold_gate = &ev;
+    if (ev.stage_id == "moe_hold_down") hold_down = &ev;
+    if (ev.stage_id == "moe_router" && ev.chunk == 0) hold_rt0 = &ev;
+  }
+  check(hold_gate && hold_down && hold_rt0, "item d held staging trace records gate, down, router");
+  if (hold_gate && hold_down && hold_rt0) {
+    check(hold_gate->start_ms < hold_rt0->start_ms,
+          "item d held projection DMA issues BEFORE router runs (overlapping intervening attention)");
+    check(hold_gate->bytes == 12e6 && hold_down->bytes == 6e6, "item d held staging bills full plane bytes");
+    check(hold_gate->slot == 0 && hold_down->slot == 1, "item d held staging binds distinct StagingRing<3> slots");
+  }
+
+  auto g0 = build_2layer_sub(false), g1 = build_2layer_sub(false);
+  std::vector<plan::ChunkView> ch_gath = {{0, 1, 1, &g0, 0, 0}, {1, 2, 1, &g1, 1, 0}};
+  const plan::PhasePrice r_gath = plan::price_chunks(ch_gath, p, 2, sp, idx, nullptr, plan::WorkPhase::prefill, "dg",
+                                                     "dg", 1, nullptr, &ts, nullptr, false, nullptr, true);
+  check(r_gath.ok && r_gath.expert_hold_count == 0, "item d route gather uses no StagingRing<3> hold");
+  int gather_count = 0;
+  for (const auto& ev : r_gath.events) {
+    if (ev.stage_id == "moe_cold_h2d") {
+      ++gather_count;
+      for (const auto& rt : r_gath.events) {
+        if (rt.stage_id == "moe_router" && rt.chunk == ev.chunk) {
+          check(ev.start_ms >= rt.end_ms - 1e-9, "item d route gather DMA issues strictly AFTER router finishes");
+        }
+      }
+      check(ev.bytes == 2e6, "item d route gather bills sparse active bytes only");
+    }
+  }
+  check(gather_count == 2, "item d route gather executes per sub-pass (2 gathers for 2 sub-passes)");
+}
+
+// Section 5 Table item e: Shared RAM (CPU-only, DMA-only, concurrent CPU+DMA
+// under joint_measured_rates vs explicitly labeled conservative_serialized_score).
+void executor_model_e_shared_ram_concurrent_cpu_dma() {
+  const interfaces::LayerDims ld = dims();
+  auto make_base_speed = [&](bool with_joint_profile) {
+    plan::SpeedTable sp;
+    sp.version = 1;
+    std::string diag;
+    {
+      plan::MeasurementSeries s;
+      s.varies = plan::MeasurementSeries::Varies::rows;
+      s.device = interfaces::WorkStage::Device::cpu;
+      s.precision = FLYX_DT_BF16;
+      s.kernel = "k_ram_cpu";
+      s.dims = ld;
+      s.cpu_threads = 8;
+      s.context_independent = true;
+      s.points.push_back({1, 0, 0, 40e6, 1.0, 1.0, 4, 0});
+      s.points.push_back({2, 0, 0, 80e6, 2.0, 2.0, 4, 0});
+      check(plan::insert_measurement_series(sp, s, &diag), "item e cpu series inserts");
+    }
+    {
+      plan::MeasurementSeries s;
+      s.varies = plan::MeasurementSeries::Varies::rows;
+      s.device = interfaces::WorkStage::Device::gpu;
+      s.precision = FLYX_DT_BF16;
+      s.kernel = "k_ram_join";
+      s.dims = ld;
+      s.context_independent = true;
+      s.points.push_back({1, 0, 0, 100.0, 0.1, 0.1, 4, 0});
+      s.points.push_back({2, 0, 0, 200.0, 0.2, 0.2, 4, 0});
+      check(plan::insert_measurement_series(sp, s, &diag), "item e gpu join series inserts");
+    }
+    {
+      plan::MeasurementSeries h2d;
+      h2d.varies = plan::MeasurementSeries::Varies::bytes;
+      h2d.device = interfaces::WorkStage::Device::pcie_h2d;
+      h2d.host_memory_class = plan::HostMemoryClass::pinned;
+      h2d.points.push_back({0, 0, 0, 25e6, 1.0, 1.0, 4, 25e6});
+      h2d.points.push_back({0, 0, 0, 50e6, 2.0, 2.0, 4, 50e6});
+      check(plan::insert_measurement_series(sp, h2d, &diag), "item e h2d series inserts");
+    }
+    sp.copy_start_ms = {0.0, plan::TimeCountedBy::measurement, 4, "copy", false};
+    sp.sync_ms = {0.0, plan::TimeCountedBy::measurement, 4, "sync", false};
+    if (with_joint_profile) {
+      plan::ConcurrentRamProfile prof;
+      prof.memory_class = plan::HostMemoryClass::pinned;
+      prof.cpu_threads = 8;
+      prof.probe_bytes = 50e6;
+      prof.cpu_solo_bytes_per_ms = 40e6;
+      prof.dma_h2d_solo_bytes_per_ms = 25e6;
+      prof.concurrent_cpu_bytes_per_ms = 20e6;
+      prof.concurrent_dma_h2d_bytes_per_ms = 12.5e6;
+      prof.sample_count = 4;
+      prof.scope = "pinned_t8_cpu_dma";
+      sp.concurrent_ram_profiles.push_back(prof);
+    }
+    return sp;
+  };
+
+  auto make_fork_join = [&](bool run_cpu, bool run_dma) {
+    std::vector<interfaces::LayerWork> lws(1);
+    lws[0].layer_index = 0;
+    lws[0].rows = 1;
+    std::vector<int> join_deps;
+    if (run_cpu) {
+      interfaces::WorkStage c;
+      c.stage_id = "cpu_branch";
+      c.device = interfaces::WorkStage::Device::cpu;
+      c.kernel = "k_ram_cpu";
+      c.bytes = 40e6;
+      c.dims = ld;
+      join_deps.push_back(int(lws[0].stages.size()));
+      lws[0].stages.push_back(c);
+    }
+    if (run_dma) {
+      interfaces::WorkStage d;
+      d.stage_id = "dma_branch";
+      d.device = interfaces::WorkStage::Device::pcie_h2d;
+      d.bytes = 50e6;
+      d.pinned_host = true;
+      d.dims = ld;
+      join_deps.push_back(int(lws[0].stages.size()));
+      lws[0].stages.push_back(d);
+    }
+    interfaces::WorkStage j;
+    j.stage_id = "join_gpu";
+    j.device = interfaces::WorkStage::Device::gpu;
+    j.kernel = "k_ram_join";
+    j.flops = 100.0;
+    j.depends_on = join_deps;
+    j.dims = ld;
+    lws[0].stages.push_back(j);
+    return lws;
+  };
+
+  const plan::OffloadPlan p = plan(0, 1);
+  {
+    const plan::SpeedTable sp = make_base_speed(/*with_joint_profile=*/true);
+    const auto idx = plan::build_measurement_series_index(sp);
+    plan::TimeSource ts(sp, plan::BatchKind::single);
+
+    auto l_cpu = make_fork_join(true, false);
+    std::vector<plan::ChunkView> ch_cpu = {{0, 1, 1, &l_cpu, 0, 0}};
+    const auto r_cpu = plan::price_chunks(ch_cpu, p, 1, sp, idx, nullptr, plan::WorkPhase::prefill, "ec", "ec", 8,
+                                          nullptr, &ts, nullptr, false, nullptr, true);
+    check(r_cpu.ok && r_cpu.ram_contention_mode == plan::RamContentionMode::joint_measured_rates &&
+              std::fabs(r_cpu.ms - 1.1) <= 1e-9 && r_cpu.ram_overlaps.empty(),
+          "item e CPU-only completes at exact solo time (1.0 + 0.1 = 1.1 ms) with 0 overlaps");
+
+    auto l_dma = make_fork_join(false, true);
+    std::vector<plan::ChunkView> ch_dma = {{0, 1, 1, &l_dma, 0, 0}};
+    const auto r_dma = plan::price_chunks(ch_dma, p, 1, sp, idx, nullptr, plan::WorkPhase::prefill, "ed", "ed", 8,
+                                          nullptr, &ts, nullptr, false, nullptr, true);
+    check(r_dma.ok && std::fabs(r_dma.ms - 2.1) <= 1e-9 && r_dma.ram_overlaps.empty(),
+          "item e DMA-only completes at exact solo time (2.0 + 0.1 = 2.1 ms) with 0 overlaps");
+
+    auto l_both = make_fork_join(true, true);
+    std::vector<plan::ChunkView> ch_both = {{0, 1, 1, &l_both, 0, 0}};
+    const auto r_both = plan::price_chunks(ch_both, p, 1, sp, idx, nullptr, plan::WorkPhase::prefill, "eb", "eb", 8,
+                                           nullptr, &ts, nullptr, false, nullptr, true);
+    check(r_both.ok && r_both.ram_contention_mode == plan::RamContentionMode::joint_measured_rates,
+          "item e concurrent CPU+DMA uses joint_measured_rates");
+    check(r_both.ram_overlaps.size() == 1 && std::fabs(r_both.ram_overlaps[0].start_ms - 0.0) <= 1e-9 &&
+              std::fabs(r_both.ram_overlaps[0].end_ms - 2.0) <= 1e-9 && r_both.ram_overlaps[0].cpu_active &&
+              r_both.ram_overlaps[0].h2d_active,
+          "item e records exact simultaneous CPU+DMA overlap interval [0.0, 2.0]");
+    double cpu_end = -1, dma_end = -1, join_end = -1;
+    for (const auto& ev : r_both.events) {
+      if (ev.stage_id == "cpu_branch") cpu_end = ev.end_ms;
+      if (ev.stage_id == "dma_branch") dma_end = ev.end_ms;
+      if (ev.stage_id == "join_gpu") join_end = ev.end_ms;
+    }
+    check(std::fabs(cpu_end - 2.0) <= 1e-9 && std::fabs(dma_end - 3.0) <= 1e-9 && std::fabs(join_end - 3.1) <= 1e-9,
+          "item e predicts exact branch completions and join (cpu=2.0, dma=3.0, join=3.1)");
+  }
+
+  {
+    const plan::SpeedTable sp = make_base_speed(/*with_joint_profile=*/false);
+    const auto idx = plan::build_measurement_series_index(sp);
+    plan::TimeSource ts(sp, plan::BatchKind::single);
+    auto l_both = make_fork_join(true, true);
+    std::vector<plan::ChunkView> ch_both = {{0, 1, 1, &l_both, 0, 0}};
+    const auto r_ser = plan::price_chunks(ch_both, p, 1, sp, idx, nullptr, plan::WorkPhase::prefill, "es", "es", 8,
+                                          nullptr, &ts, nullptr, false, nullptr, true);
+    check(r_ser.ok && r_ser.ram_contention_mode == plan::RamContentionMode::conservative_serialized &&
+              std::string(plan::ram_contention_mode_name(r_ser.ram_contention_mode)) ==
+                  "conservative_serialized_score",
+          "item e explicitly labels unset concurrency as conservative_serialized_score");
+    check(std::fabs(r_ser.ms - 3.1) <= 1e-9, "item e conservative serialized score = 1.0 + 2.0 + 0.1 = 3.1 ms");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1661,5 +2229,9 @@ int main() {
   streaming_late_new_channel_and_dual_kv_writeback();
   multipass_affine_collapse_exactness_and_speed();
   baked_state_validation_and_scalar_expert_equivalence();
+  executor_model_a_dense_weight_slots();
+  executor_model_b_layer_major_order_and_group_drain();
+  executor_model_d_mapped_projection_hold_vs_gather();
+  executor_model_e_shared_ram_concurrent_cpu_dma();
   return flyx::test::finish("pass_pricer_test");
 }

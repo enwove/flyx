@@ -42,6 +42,17 @@ struct LayerStatic {
   std::optional<double> disk_read_bytes;     // L2-quoted disk read bytes (when weight_on_disk)
   bool has_host_kv_copy = false;             // separate hosted KV copy alongside primary KV
   double host_kv_copy_bytes_per_pos = 0;     // byte width per position of hosted KV copy (required > 0 when enabled)
+  // Section 5 items a-d per-layer static metadata exported by load/model:
+  int weight_buffer_slot = -1;               // fixed LayerRing slot (>=0: explicit; <0: archived-block parity)
+  std::optional<double> measured_cpu_cold_share;  // per-layer conditional CPU share for gpu_and_cpu
+  interfaces::ColdExpertAccessMode cold_access_mode = interfaces::ColdExpertAccessMode::route_gather;
+  bool separate_gate_up = false;
+  double staged_gate_bytes = -1.0;
+  double staged_up_bytes = -1.0;
+  double staged_down_bytes = -1.0;
+  int cold_backing_pages = 0;
+  int stage_min_rows = 0;                    // >0: rows threshold switching mapped path to staged_projection_hold
+  bool has_head_last_only = false;
   bool operator==(const LayerStatic&) const = default;
 };
 

@@ -227,6 +227,29 @@ struct ResidencySeries {
 bool record_residency_point(SpeedTable& speed, ResidencySeries::Direction direction, double bytes, double min_ms,
                             double max_ms, int sample_count, std::string* diagnostic);
 
+// Section 5 item e: joint class-specific service evidence for concurrent host
+// RAM users (CPU cold experts + PCIe H2D/D2H DMA, and concurrent H2D + D2H)
+// measured at matched sizes, thread count, and host memory class.
+struct ConcurrentRamProfile {
+  HostMemoryClass memory_class = HostMemoryClass::pinned;
+  int cpu_threads = 1;
+  double probe_bytes = 0;
+  // Solo baseline rates (bytes/ms):
+  double cpu_solo_bytes_per_ms = 0;
+  double dma_h2d_solo_bytes_per_ms = 0;
+  double dma_d2h_solo_bytes_per_ms = 0;
+  // Measured concurrent class-specific service rates (bytes/ms) during CPU+DMA overlap:
+  double concurrent_cpu_bytes_per_ms = 0;
+  double concurrent_dma_h2d_bytes_per_ms = 0;
+  double concurrent_dma_d2h_bytes_per_ms = 0;
+  // Measured concurrent H2D+D2H bidirectional service rates (bytes/ms):
+  double concurrent_h2d_with_d2h_bytes_per_ms = 0;
+  double concurrent_d2h_with_h2d_bytes_per_ms = 0;
+  int sample_count = 0;
+  std::string scope;
+  bool operator==(const ConcurrentRamProfile&) const = default;
+};
+
 struct SpeedTable {
   uint64_t version = 0;
   // Multi-stage block measurements collected while running: whole-layer blocks
@@ -250,6 +273,8 @@ struct SpeedTable {
   // never rises). The move is kind-free: one series per direction for both
   // batch kinds. All points enter through record_residency_point.
   std::vector<ResidencySeries> residency_series;
+  // Section 5 item e: joint class-specific concurrent CPU+DMA & H2D+D2H profiles.
+  std::vector<ConcurrentRamProfile> concurrent_ram_profiles;
 };
 
 // Inserts one MeasurementSeries entry's points into the ONE canonical series

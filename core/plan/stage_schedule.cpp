@@ -11,7 +11,31 @@
 #include <utility>
 
 namespace flyx::plan {
+const char* ram_contention_mode_name(RamContentionMode mode) noexcept {
+  switch (mode) {
+    case RamContentionMode::joint_measured_rates: return "joint_measured_rates";
+    case RamContentionMode::aggregate_bandwidth_cap: return "aggregate_bandwidth_cap";
+    case RamContentionMode::conservative_serialized: return "conservative_serialized_score";
+  }
+  return "conservative_serialized_score";
+}
+
 namespace {
+
+const ConcurrentRamProfile* find_concurrent_ram_profile(const SpeedTable& speed, int cpu_threads,
+                                                        HostMemoryClass mem_class) {
+  const ConcurrentRamProfile* fallback = nullptr;
+  for (const auto& p : speed.concurrent_ram_profiles) {
+    if (p.sample_count < 2) continue;
+    const bool has_any_rate = (p.concurrent_cpu_bytes_per_ms > 0 &&
+                               (p.concurrent_dma_h2d_bytes_per_ms > 0 || p.concurrent_dma_d2h_bytes_per_ms > 0)) ||
+                              (p.concurrent_h2d_with_d2h_bytes_per_ms > 0 && p.concurrent_d2h_with_h2d_bytes_per_ms > 0);
+    if (!has_any_rate) continue;
+    if (p.cpu_threads == cpu_threads && p.memory_class == mem_class) return &p;
+    if (!fallback && p.memory_class == mem_class) fallback = &p;
+  }
+  return fallback;
+}
 
 bool finite_positive(double v) { return std::isfinite(v) && v > 0; }
 
@@ -438,9 +462,14 @@ struct Scheduler {
   bool vertical = false;
   int last_chunk = 0;
   bool collect_bounds = false;
+  bool collect_trace = false;
+  int group_id = 0;
   std::vector<MeasuredTimeDiff>* measured_time_diffs = nullptr;
   bool ram_shared = true;
+  RamContentionMode ram_mode = RamContentionMode::conservative_serialized;
+  const ConcurrentRamProfile* ram_profile = nullptr;
   double ram_bandwidth = 0;
+  int archived_slot_cursor = 0;
   bool has_pruned_gap = false;
   double pruned_gap_lo = 0.0;
   double pruned_gap_hi = 0.0;
@@ -454,6 +483,8 @@ struct Scheduler {
   size_t max_ram_intervals = 0;
   ScheduleScratch* s = nullptr;
   std::vector<StageTimeBound> stage_time_bounds;
+  std::vector<ScheduledEventTrace> event_trace;
+  std::vector<RamOverlapInterval> ram_overlaps;
   // Optional affine-probe recording (zero-alloc into ScheduleScratch::affine_a/b).
   std::vector<ScheduleScratch::StageSeg>* record_affine = nullptr;
   uint64_t argmax_hash = 14695981039346656037ull;
@@ -656,17 +687,27 @@ struct Scheduler {
     const auto& pred_edges = s->pred_edges;
     const auto& topo = s->topo;
     auto& slot_free = s->slot_free;
+    auto& slot_uploaded = s->slot_uploaded;
+    if (slot_uploaded.size() < slot_free.size()) slot_uploaded.assign(slot_free.size(), 0.0);
+    auto& starts = s->starts;
     auto& ends = s->ends;
+    auto& crit_pred = s->crit_pred;
     auto& done = s->done;
     auto& layer_chunk_gpu = s->layer_chunk_gpu;
     auto& held = s->held;
     auto& blocks = s->blocks;
     const auto& node_block = s->node_block;
 
+    starts.assign(items.size(), 0.0);
     ends.assign(items.size(), 0.0);
+    crit_pred.assign(items.size(), -1);
     done.assign(items.size(), 0);
     layer_chunk_gpu.clear();
     if (clear_held) held.clear();
+    if (collect_trace) {
+      event_trace.clear();
+      ram_overlaps.clear();
+    }
 
     auto layer_chunk_end = [&](int layer, int chunk) -> double {
       const ItemKey k{layer, chunk, -1};
@@ -756,12 +797,16 @@ struct Scheduler {
       const int bkey = buffer_key(rep.chunk);
       if (need_buf) {
         size_t slot = 0;
-        for (size_t i = 1; i < slot_free.size(); ++i) {
-          if (slot_free[i] < slot_free[slot]) slot = i;
+        if (rep.assigned_slot >= 0) {
+          slot = size_t(rep.assigned_slot) % slot_free.size();
+        } else if (rep.stage->weight_buffer_slot >= 0) {
+          slot = size_t(rep.stage->weight_buffer_slot) % slot_free.size();
+        } else {
+          slot = size_t(archived_slot_cursor++) % slot_free.size();
         }
         start = std::max(start, slot_free[slot]);
         held_set(rep.layer, bkey, int(slot));
-        slot_free[slot] = start + sample->max_ms;
+        slot_uploaded[slot] = std::max(slot_uploaded[slot], start + sample->max_ms);
       }
       {
         bool any_work = false;
@@ -980,9 +1025,11 @@ struct Scheduler {
       (void)proven;
       total_noise_ms += st_noise;
       double start = resource_now(st.device);
+      int best_pred_node = -1;
       uint64_t win_src = 1u + uint64_t(static_cast<int>(st.device));
       if (size_t(n) < s->item_min_start.size() && s->item_min_start[size_t(n)] > start) {
         start = s->item_min_start[size_t(n)];
+        best_pred_node = -1;
         win_src = 100u;
       }
       const int pb = pred_offsets[size_t(n)];
@@ -991,6 +1038,7 @@ struct Scheduler {
         const int pred_idx = pred_edges[size_t(k)];
         if (ends[size_t(pred_idx)] > start) {
           start = ends[size_t(pred_idx)];
+          best_pred_node = pred_idx;
           win_src = 1000u + uint64_t(pred_idx);
         }
       }
@@ -998,23 +1046,54 @@ struct Scheduler {
         const double pl_end = layer_chunk_end(it.layer - 1, it.chunk);
         if (pl_end > start) {
           start = pl_end;
+          best_pred_node = -1;
           win_src = 2000000u + uint64_t(it.layer);
         }
       }
       int held_slot = -1;
+      if (st.needs_host_bounce && st.device == Device::host_ram_stage && !slot_uploaded.empty()) {
+        const size_t bslot = (it.assigned_slot >= 0)
+                                 ? (size_t(it.assigned_slot) % slot_uploaded.size())
+                                 : (st.weight_buffer_slot >= 0 ? (size_t(st.weight_buffer_slot) % slot_uploaded.size())
+                                                               : 0u);
+        if (slot_uploaded[bslot] > start) {
+          start = slot_uploaded[bslot];
+          best_pred_node = -1;
+          win_src = 2500000u + uint64_t(bslot);
+        }
+      }
       if (st.waits_for_weight_buffer) {
         if (st.bytes > 0.0 || st.needs_copy_start || !st.depends_on.empty()) any_waited_buf = true;
         const int bkey = buffer_key(it.chunk);
         size_t slot = 0;
-        for (size_t i = 1; i < slot_free.size(); ++i) {
-          if (slot_free[i] < slot_free[slot]) slot = i;
+        if (it.assigned_slot >= 0) {
+          slot = size_t(it.assigned_slot) % slot_free.size();
+        } else if (st.weight_buffer_slot >= 0) {
+          slot = size_t(st.weight_buffer_slot) % slot_free.size();
+        } else {
+          slot = size_t(archived_slot_cursor++) % slot_free.size();
         }
         if (slot_free[slot] > start) {
           start = slot_free[slot];
+          best_pred_node = -1;
           win_src = 3000000u + uint64_t(slot);
+        }
+        if (st.needs_host_bounce && slot < slot_uploaded.size() && slot_uploaded[slot] > start) {
+          start = slot_uploaded[slot];
+          best_pred_node = -1;
+          win_src = 3500000u + uint64_t(slot);
         }
         held_set(it.layer, bkey, int(slot));
         held_slot = int(slot);
+      }
+      if (st.is_expert_hold_upload && st.expert_hold_slot >= 0 && st.expert_hold_slot < 3) {
+        const double ef = s->expert_slot_free[st.expert_hold_slot];
+        if (ef > start) {
+          start = ef;
+          best_pred_node = -1;
+          win_src = 4000000u + uint64_t(st.expert_hold_slot);
+        }
+        held_slot = st.expert_hold_slot;
       }
       if (record_affine != nullptr) {
         if (start < -1e-9) all_started_ge_0 = false;
@@ -1025,7 +1104,7 @@ struct Scheduler {
         for (unsigned char ch : st.kernel) hash_mix(uint64_t(ch) + 131u);
       }
       double end = start + dur;
-      if (!ram_shared && stage_uses_ram(st.device)) {
+      if (!ram_shared && ram_mode == RamContentionMode::aggregate_bandwidth_cap && stage_uses_ram(st.device)) {
         const double rb = stage_ram_bytes(st);
         end = std::max(end, ram_commit(start, rb, dur));
         if (has_pruned_gap && pruned_gap_hi > pruned_gap_lo + 1e-9 &&
@@ -1042,8 +1121,14 @@ struct Scheduler {
           }
         }
       }
+      starts[size_t(n)] = start;
+      crit_pred[size_t(n)] = best_pred_node;
       if (st.waits_for_weight_buffer) {
-        slot_free[size_t(held_slot)] = end;
+        // Section 5 item a: record slot_uploaded at DMA completion; DO NOT mark
+        // slot_free (slot.consumed) free until the consumer releases it!
+        if (size_t(held_slot) < slot_uploaded.size()) {
+          slot_uploaded[size_t(held_slot)] = std::max(slot_uploaded[size_t(held_slot)], end);
+        }
         resource_advance(st.device, end);
         ends[size_t(n)] = end;
         done[size_t(n)] = 1;
@@ -1051,16 +1136,301 @@ struct Scheduler {
       }
       resource_advance(st.device, end);
       if (st.device == Device::gpu) layer_chunk_set(it.layer, it.chunk, end);
-      if (st.releases_weight_buffer && (!vertical || it.chunk == last_chunk)) {
+      if (st.releases_weight_buffer && it.is_last_subpass_in_group && (!vertical || it.chunk == last_chunk)) {
         const int h = held_find(it.layer, buffer_key(it.chunk));
-        if (h >= 0) slot_free[size_t(h)] = std::max(slot_free[size_t(h)], end);
+        if (h >= 0 && size_t(h) < slot_free.size()) {
+          slot_free[size_t(h)] = std::max(slot_free[size_t(h)], end);
+        }
+      }
+      if (st.releases_expert_hold && it.is_last_subpass_in_group && (!vertical || it.chunk == last_chunk)) {
+        for (int b = 0; b < 3; ++b) {
+          if (st.expert_hold_release_mask & (1u << b)) {
+            s->expert_slot_free[b] = std::max(s->expert_slot_free[b], end);
+          }
+        }
       }
       ends[size_t(n)] = end;
       done[size_t(n)] = 1;
       return true;
     };
 
-    if (blocks.empty()) {
+    if (blocks.empty() && ram_mode == RamContentionMode::joint_measured_rates && ram_profile != nullptr) {
+      // Section 5 item e: symmetric discrete-event active-set simulation using
+      // measured class-specific concurrent CPU+DMA / H2D+D2H service rates.
+      const size_t N = items.size();
+      std::vector<double> nom_dur(N, 0.0);
+      std::vector<double> nom_bytes(N, 0.0);
+      std::vector<double> rem_work(N, 0.0);
+      std::vector<double> solo_rate(N, 1.0);
+      std::vector<int> rem_indeg(N, 0);
+      for (size_t i = 0; i < N; ++i) {
+        const Item& it = items[i];
+        const auto& st = *it.stage;
+        const int match_rows = it.chunk_rows > 0 ? it.chunk_rows : (it.chunk == -1 ? std::max(1, total_rows) : 1);
+        const int clo = it.ctx_lo, chi = it.ctx_hi == it.ctx_lo ? it.ctx_lo + 1 : it.ctx_hi;
+        const double w = stage_work(st);
+        double dur = 0.0;
+        double st_noise = 0.0;
+        if (!(w > 0) && (st.device == Device::gpu || st.device == Device::cpu)) {
+          if (st.needs_sync) {
+            if (!is_measured_fixed_cost(speed->sync_ms)) {
+              res.fail = "unmeasured scope: fixed cost sync_ms, stage=" + st.stage_id +
+                         ", layer=" + std::to_string(it.layer) + ", phase=" + phase_name(phase);
+              return res;
+            }
+            dur = speed->sync_ms.value;
+            st_noise = std::max(0.0, speed->sync_ms.spread_ms);
+          }
+        } else if (st.device == Device::gpu || st.device == Device::cpu) {
+          bool wb_found = false;
+          double wb_ms = 0, wb_noise_ms = 0;
+          int wb_sample_count = 0;
+          if (time_source != nullptr) {
+            const StageBound sb = time_source->stage_ms(st, w, cpu_threads, match_rows, clo, chi, collect_bounds,
+                                                        measured_time_diffs, scope, candidate_id, it.ctx_lo);
+            wb_found = sb.ok;
+            wb_ms = sb.ms;
+            wb_noise_ms = sb.noise_ms;
+            wb_sample_count = sb.sample_count;
+          } else {
+            const WorkBoundResult wb =
+                resolve_stage_work_bound(*series_index, st, w, phase, *pkey, it.layer, cpu_threads, match_rows, clo,
+                                         chi, measured_time_diffs, *scope, *candidate_id, it.ctx_lo, collect_bounds);
+            wb_found = wb.found;
+            wb_ms = wb.ms;
+            wb_noise_ms = wb.noise_ms;
+            wb_sample_count = wb.sample_count;
+          }
+          if (wb_found) {
+            if ((st.bytes > 0 || st.flops > 0 || !st.cpu_items.empty()) && !(wb_ms > 0)) {
+              res.fail = "physics contradiction: measured stage reports zero time for nonzero work (stage " +
+                         st.stage_id + ", layer " + std::to_string(it.layer) + ")";
+              return res;
+            }
+            if (wb_sample_count < 2) *has_estimates = true;
+            dur = wb_ms;
+            st_noise = wb_noise_ms;
+          } else if (st.device == Device::gpu && st.stage_id == "kv_writeback" && st.kernel.empty() &&
+                     !(st.flops > 0)) {
+            dur = 0.0;
+          } else {
+            res.fail = unmeasured_scope_reason(st, it.layer, phase, *pkey, cpu_threads, nullptr);
+            return res;
+          }
+        } else {
+          TransferLookupResult tb;
+          std::string tfail;
+          const std::optional<double> t =
+              price_transfer_stage(st, *speed, *series_index, time_source, it.layer, phase, &tfail, collect_bounds,
+                                   &tb, measured_time_diffs, scope, candidate_id, it.ctx_lo, peaks);
+          if (!t) {
+            res.fail = std::move(tfail);
+            return res;
+          }
+          if (tb.has_series && tb.sample_count < 2) *has_estimates = true;
+          dur = *t;
+          st_noise = tb.noise_ms;
+        }
+        total_noise_ms += st_noise;
+        nom_dur[i] = dur;
+        const double rb = stage_uses_ram(st.device) ? stage_ram_bytes(st) : 0.0;
+        nom_bytes[i] = rb;
+        if (stage_uses_ram(st.device) && rb > 0.0 && dur > 0.0) {
+          rem_work[i] = rb;
+          solo_rate[i] = rb / dur;
+        } else {
+          rem_work[i] = dur;
+          solo_rate[i] = 1.0;
+        }
+        rem_indeg[i] = pred_offsets[i + 1] - pred_offsets[i];
+      }
+
+      std::array<std::vector<int>, 6> ready_q;
+      std::array<int, 6> active{-1, -1, -1, -1, -1, -1};
+      double dev_ready_t[6] = {t_gpu, t_cpu, t_h2d, t_d2h, t_disk, t_host};
+      double t = std::min({t_gpu, t_cpu, t_h2d, t_d2h, t_disk, t_host});
+      if (!std::isfinite(t) || t < 0.0) t = 0.0;
+      auto push_ready = [&](int idx) {
+        const int d = static_cast<int>(items[size_t(idx)].stage->device);
+        ready_q[size_t(d)].push_back(idx);
+      };
+      for (size_t i = 0; i < N; ++i) {
+        if (rem_indeg[i] == 0) push_ready(int(i));
+      }
+      auto node_release_t = [&](int idx) -> double {
+        const Item& it = items[size_t(idx)];
+        const auto& st = *it.stage;
+        const int d = static_cast<int>(st.device);
+        double r = dev_ready_t[d];
+        if (size_t(idx) < s->item_min_start.size()) r = std::max(r, s->item_min_start[size_t(idx)]);
+        for (int k = pred_offsets[size_t(idx)]; k < pred_offsets[size_t(idx) + 1]; ++k) {
+          r = std::max(r, ends[size_t(pred_edges[size_t(k)])]);
+        }
+        if (st.waits_for_weight_buffer && !slot_free.empty()) {
+          const size_t sl = (it.assigned_slot >= 0) ? (size_t(it.assigned_slot) % slot_free.size()) : 0u;
+          r = std::max(r, slot_free[sl]);
+          if (st.needs_host_bounce && sl < slot_uploaded.size()) r = std::max(r, slot_uploaded[sl]);
+        }
+        if (st.is_expert_hold_upload && st.expert_hold_slot >= 0 && st.expert_hold_slot < 3) {
+          r = std::max(r, s->expert_slot_free[st.expert_hold_slot]);
+        }
+        return r;
+      };
+      auto complete_node = [&](int idx, double end_t) {
+        const Item& it = items[size_t(idx)];
+        const auto& st = *it.stage;
+        const int d = static_cast<int>(st.device);
+        ends[size_t(idx)] = end_t;
+        done[size_t(idx)] = 1;
+        dev_ready_t[d] = std::max(dev_ready_t[d], end_t);
+        if (st.waits_for_weight_buffer && !slot_uploaded.empty()) {
+          const size_t sl = (it.assigned_slot >= 0) ? (size_t(it.assigned_slot) % slot_uploaded.size()) : 0u;
+          slot_uploaded[sl] = std::max(slot_uploaded[sl], end_t);
+        }
+        if (st.releases_weight_buffer && it.is_last_subpass_in_group && (!vertical || it.chunk == last_chunk) &&
+            !slot_free.empty()) {
+          const size_t sl = (it.assigned_slot >= 0) ? (size_t(it.assigned_slot) % slot_free.size()) : 0u;
+          slot_free[sl] = std::max(slot_free[sl], end_t);
+        }
+        if (st.releases_expert_hold && it.is_last_subpass_in_group && (!vertical || it.chunk == last_chunk)) {
+          for (int b = 0; b < 3; ++b) {
+            if (st.expert_hold_release_mask & (1u << b)) {
+              s->expert_slot_free[b] = std::max(s->expert_slot_free[b], end_t);
+            }
+          }
+        }
+        for (int k = s->succ_offsets[size_t(idx)]; k < s->succ_offsets[size_t(idx) + 1]; ++k) {
+          const int v = s->succ_edges[size_t(k)];
+          if (--rem_indeg[size_t(v)] == 0) push_ready(v);
+        }
+      };
+
+      size_t completed = 0;
+      const auto& prof = *ram_profile;
+      while (completed < N) {
+        double next_rel = std::numeric_limits<double>::infinity();
+        bool started_any_zero = true;
+        while (started_any_zero) {
+          started_any_zero = false;
+          next_rel = std::numeric_limits<double>::infinity();
+          for (int d = 0; d < 6; ++d) {
+            if (active[size_t(d)] >= 0 || ready_q[size_t(d)].empty()) continue;
+            // Pick earliest ready node on device d (tie-break by seq).
+            size_t best_pos = 0;
+            double best_r = node_release_t(ready_q[size_t(d)][0]);
+            int best_seq = items[size_t(ready_q[size_t(d)][0])].seq;
+            for (size_t q = 1; q < ready_q[size_t(d)].size(); ++q) {
+              const int cand = ready_q[size_t(d)][q];
+              const double cr = node_release_t(cand);
+              const int cseq = items[size_t(cand)].seq;
+              if (cr < best_r - 1e-12 || (std::fabs(cr - best_r) <= 1e-12 && cseq < best_seq)) {
+                best_pos = q;
+                best_r = cr;
+                best_seq = cseq;
+              }
+            }
+            if (best_r <= t + 1e-12) {
+              const int u = ready_q[size_t(d)][best_pos];
+              ready_q[size_t(d)].erase(ready_q[size_t(d)].begin() + ptrdiff_t(best_pos));
+              starts[size_t(u)] = t;
+              if (rem_work[size_t(u)] <= 1e-12) {
+                complete_node(u, t);
+                ++completed;
+                started_any_zero = true;
+              } else {
+                active[size_t(d)] = u;
+              }
+            } else {
+              next_rel = std::min(next_rel, best_r);
+            }
+          }
+        }
+        if (completed >= N) break;
+        const bool cpu_on = (active[static_cast<int>(Device::cpu)] >= 0);
+        const bool h2d_on = (active[static_cast<int>(Device::pcie_h2d)] >= 0);
+        const bool d2h_on = (active[static_cast<int>(Device::pcie_d2h)] >= 0);
+        bool any_active = false;
+        double eff_rate[6] = {1, 1, 1, 1, 1, 1};
+        double min_dt = std::isfinite(next_rel) ? std::max(0.0, next_rel - t) : std::numeric_limits<double>::infinity();
+        for (int d = 0; d < 6; ++d) {
+          const int u = active[size_t(d)];
+          if (u < 0) continue;
+          any_active = true;
+          double rate = solo_rate[size_t(u)];
+          const bool has_bytes = nom_bytes[size_t(u)] > 0.0 && nom_dur[size_t(u)] > 0.0;
+          if (d == static_cast<int>(Device::cpu) && (h2d_on || d2h_on)) {
+            if (has_bytes && prof.concurrent_cpu_bytes_per_ms > 0.0) {
+              rate = std::min(rate, prof.concurrent_cpu_bytes_per_ms);
+            } else if (!has_bytes && prof.cpu_solo_bytes_per_ms > 0.0 && prof.concurrent_cpu_bytes_per_ms > 0.0) {
+              rate = std::min(1.0, prof.concurrent_cpu_bytes_per_ms / prof.cpu_solo_bytes_per_ms);
+            }
+          } else if (d == static_cast<int>(Device::pcie_h2d)) {
+            if (cpu_on && prof.concurrent_dma_h2d_bytes_per_ms > 0.0) {
+              rate = has_bytes ? std::min(rate, prof.concurrent_dma_h2d_bytes_per_ms)
+                               : (prof.dma_h2d_solo_bytes_per_ms > 0.0
+                                      ? std::min(rate, prof.concurrent_dma_h2d_bytes_per_ms / prof.dma_h2d_solo_bytes_per_ms)
+                                      : rate);
+            }
+            if (d2h_on && prof.concurrent_h2d_with_d2h_bytes_per_ms > 0.0) {
+              rate = has_bytes ? std::min(rate, prof.concurrent_h2d_with_d2h_bytes_per_ms)
+                               : (prof.dma_h2d_solo_bytes_per_ms > 0.0
+                                      ? std::min(rate, prof.concurrent_h2d_with_d2h_bytes_per_ms / prof.dma_h2d_solo_bytes_per_ms)
+                                      : rate);
+            }
+          } else if (d == static_cast<int>(Device::pcie_d2h)) {
+            if (cpu_on && prof.concurrent_dma_d2h_bytes_per_ms > 0.0) {
+              rate = has_bytes ? std::min(rate, prof.concurrent_dma_d2h_bytes_per_ms)
+                               : (prof.dma_d2h_solo_bytes_per_ms > 0.0
+                                      ? std::min(rate, prof.concurrent_dma_d2h_bytes_per_ms / prof.dma_d2h_solo_bytes_per_ms)
+                                      : rate);
+            }
+            if (h2d_on && prof.concurrent_d2h_with_h2d_bytes_per_ms > 0.0) {
+              rate = has_bytes ? std::min(rate, prof.concurrent_d2h_with_h2d_bytes_per_ms)
+                               : (prof.dma_d2h_solo_bytes_per_ms > 0.0
+                                      ? std::min(rate, prof.concurrent_d2h_with_h2d_bytes_per_ms / prof.dma_d2h_solo_bytes_per_ms)
+                                      : rate);
+            }
+          }
+          if (!(rate > 0.0)) rate = solo_rate[size_t(u)];
+          eff_rate[d] = rate;
+          min_dt = std::min(min_dt, rem_work[size_t(u)] / rate);
+        }
+        if (!any_active) {
+          if (!std::isfinite(next_rel)) {
+            res.fail = "invalid stage graph: deadlock in concurrent RAM schedule";
+            return res;
+          }
+          t = next_rel;
+          continue;
+        }
+        if (collect_trace && min_dt > 1e-12 && (int(cpu_on) + int(h2d_on) + int(d2h_on) >= 2)) {
+          if (!ram_overlaps.empty() && std::fabs(ram_overlaps.back().end_ms - t) <= 1e-9 &&
+              ram_overlaps.back().cpu_active == cpu_on && ram_overlaps.back().h2d_active == h2d_on &&
+              ram_overlaps.back().d2h_active == d2h_on) {
+            ram_overlaps.back().end_ms = t + min_dt;
+          } else {
+            ram_overlaps.push_back(RamOverlapInterval{t, t + min_dt, cpu_on, h2d_on, d2h_on});
+          }
+        }
+        t += min_dt;
+        for (int d = 0; d < 6; ++d) {
+          const int u = active[size_t(d)];
+          if (u < 0) continue;
+          rem_work[size_t(u)] -= eff_rate[d] * min_dt;
+          if (rem_work[size_t(u)] <= 1e-9 * std::max(1.0, nom_bytes[size_t(u)] > 0 ? nom_bytes[size_t(u)] : nom_dur[size_t(u)])) {
+            active[size_t(d)] = -1;
+            complete_node(u, t);
+            ++completed;
+          }
+        }
+      }
+      t_gpu = std::max(t_gpu, dev_ready_t[static_cast<int>(Device::gpu)]);
+      t_cpu = std::max(t_cpu, dev_ready_t[static_cast<int>(Device::cpu)]);
+      t_h2d = std::max(t_h2d, dev_ready_t[static_cast<int>(Device::pcie_h2d)]);
+      t_d2h = std::max(t_d2h, dev_ready_t[static_cast<int>(Device::pcie_d2h)]);
+      t_disk = std::max(t_disk, dev_ready_t[static_cast<int>(Device::disk)]);
+      t_host = std::max(t_host, dev_ready_t[static_cast<int>(Device::host_ram_stage)]);
+    } else if (blocks.empty()) {
       // Fast single-pass topological schedule (O(N), zero heap allocations).
       for (int n : topo) {
         std::string fail;
@@ -1120,6 +1490,52 @@ struct Scheduler {
     }
     if (record_affine != nullptr) {
       hash_mix(uint64_t(finish_idx + 1));
+    }
+    if (collect_trace) {
+      std::vector<char> on_crit(items.size(), 0);
+      if (!items.empty()) {
+        int cur = int(finish_idx);
+        for (size_t guard = 0; guard < items.size() && cur >= 0; ++guard) {
+          on_crit[size_t(cur)] = 1;
+          int next_p = crit_pred[size_t(cur)];
+          if (next_p < 0) {
+            // Reconstruct tight predecessor (within 1e-9) for trace under joint_measured_rates too.
+            const double st_cur = starts[size_t(cur)];
+            const int pb = pred_offsets[size_t(cur)];
+            const int pe = pred_offsets[size_t(cur) + 1];
+            for (int k = pb; k < pe; ++k) {
+              const int p = pred_edges[size_t(k)];
+              if (std::fabs(ends[size_t(p)] - st_cur) <= 1e-7) {
+                next_p = p;
+                break;
+              }
+            }
+          }
+          cur = next_p;
+        }
+      }
+      event_trace.reserve(items.size());
+      for (size_t i = 0; i < items.size(); ++i) {
+        const Item& it = items[i];
+        const auto& st = *it.stage;
+        const bool is_xfer = (st.device == Device::pcie_h2d || st.device == Device::pcie_d2h ||
+                              st.device == Device::disk || st.device == Device::host_ram_stage);
+        ScheduledEventTrace ev;
+        ev.layer = it.layer;
+        ev.chunk = it.chunk;
+        ev.group_id = group_id;
+        ev.stage_idx = it.stage_idx;
+        ev.stage_id = st.stage_id;
+        ev.device = st.device;
+        ev.slot = it.assigned_slot;
+        ev.start_ms = starts[i];
+        ev.end_ms = ends[i];
+        ev.bytes = st.bytes;
+        ev.is_weight_upload = st.waits_for_weight_buffer;
+        ev.is_expert_hold = st.is_expert_hold_upload;
+        ev.is_exposed_transfer = is_xfer && (on_crit[i] != 0);
+        event_trace.push_back(std::move(ev));
+      }
     }
     res.ok = true;
     res.ms = finish;
@@ -1305,57 +1721,132 @@ bool convex_block(const std::vector<int>& succ_offsets, const std::vector<int>& 
 
 bool finalize_csr_and_topo(ScheduleScratch& s, std::string* why);
 
+struct GraphBuildStats {
+  int dense_hold_count = 0;
+  int expert_hold_count = 0;
+  int head_exec_count = 0;
+};
+
 // Builds the explicit cross-layer/cross-pass DAG into flat CSR arrays inside
 // ScheduleScratch and runs O(N log N) deterministic Kahn's topological sort
 // with zero heap allocations once `s` is pre-reserved.
-bool build_graph(const std::vector<ChunkView>& chunks, bool vertical, std::string* why, ScheduleScratch& s) {
+// Section 5 items a, b, d:
+// - Binds fixed LayerRing slots across archived blocks (skipping resident nodes),
+//   with explicit prior-consumer-release -> next-upload reuse edges and bounce waits.
+// - In vertical (layer_by_layer) order, iterates node-outer, balanced-sub-pass-inner
+//   matching forward_layer_major, running is_head_last_only only on the last sub-pass.
+// - Binds StagingRing<3> held projection slots (0/1/2) across MoE layers with
+//   explicit prior-MoE-release -> next-hold-upload edges (pre-router overlap).
+bool build_graph(std::span<const ChunkView> chunks, bool vertical, size_t n_weight_slots, std::string* why,
+                 ScheduleScratch& s, GraphBuildStats* stats_out = nullptr) {
   s.items.clear();
   s.raw_edges.clear();
   s.topo.clear();
+  if (stats_out) *stats_out = {};
+  if (chunks.empty() || !chunks.front().layers) return true;
   int seq = 0;
-  auto find_upload_idx = [&](size_t layer, size_t stage) -> bool {
-    for (const auto& c : chunks) {
-      if (c.chunk != 0 || layer >= c.layers->size()) continue;
-      const auto& stages = (*c.layers)[layer].stages;
-      if (stage < stages.size() && is_upload_group_stage(stages[stage])) return true;
-    }
-    return false;
+  const size_t n_layers = chunks.front().layers->size();
+  const size_t n_chunks = chunks.size();
+  const size_t wslots = std::max<size_t>(1, n_weight_slots);
+
+  auto is_group_upload = [](const interfaces::WorkStage& st) {
+    return is_upload_group_stage(st) || st.is_expert_hold_upload;
   };
-  if (vertical) {
-    for (size_t l = 0; l < chunks.front().layers->size(); ++l) {
-      for (size_t si = 0; si < (*chunks.front().layers)[l].stages.size(); ++si) {
-        const auto& st = (*chunks.front().layers)[l].stages[si];
-        if (!is_upload_group_stage(st)) continue;
-        s.items.push_back({int(l), -1, int(si), &st, 0, 0, 0, seq++});
+  auto find_upload_idx = [&](size_t layer, size_t stage) -> bool {
+    if (layer >= chunks.front().layers->size()) return false;
+    const auto& stages = (*chunks.front().layers)[layer].stages;
+    return stage < stages.size() && is_group_upload(stages[stage]);
+  };
+
+  // Fixed LayerRing slot assignment per archived block (skipping resident layers).
+  std::vector<int> layer_weight_slot(n_layers, -1);
+  int archived_seq = 0;
+  for (size_t l = 0; l < n_layers; ++l) {
+    for (const auto& st : (*chunks.front().layers)[l].stages) {
+      if (st.waits_for_weight_buffer) {
+        layer_weight_slot[l] = (st.weight_buffer_slot >= 0) ? (st.weight_buffer_slot % int(wslots))
+                                                            : (archived_seq++ % int(wslots));
+        break;
       }
     }
-    for (const auto& c : chunks) {
-      for (size_t l = 0; l < c.layers->size(); ++l) {
-        for (size_t si = 0; si < (*c.layers)[l].stages.size(); ++si) {
-          const auto& st = (*c.layers)[l].stages[si];
-          if (is_upload_group_stage(st)) continue;
-          s.items.push_back({int(l), c.chunk, int(si), &st, c.ctx_lo, c.ctx_hi, c.rows, seq++});
+  }
+
+  if (vertical) {
+    // True forward_layer_major order: outer loop node (layer), inner loop sub-pass.
+    for (size_t l = 0; l < n_layers; ++l) {
+      const auto& up_stages = (*chunks.front().layers)[l].stages;
+      bool counted_dense = false;
+      bool counted_expert = false;
+      for (size_t si = 0; si < up_stages.size(); ++si) {
+        const auto& st = up_stages[si];
+        if (!is_group_upload(st)) continue;
+        const int aslot = st.is_expert_hold_upload
+                              ? st.expert_hold_slot
+                              : ((st.waits_for_weight_buffer || st.needs_host_bounce) ? layer_weight_slot[l] : -1);
+        s.items.push_back({int(l), -1, int(si), &st, 0, 0, 0, seq++, aslot, true});
+        if (st.waits_for_weight_buffer && !counted_dense) {
+          if (stats_out) ++stats_out->dense_hold_count;
+          counted_dense = true;
+        }
+        if (st.is_expert_hold_upload && !counted_expert) {
+          if (stats_out) ++stats_out->expert_hold_count;
+          counted_expert = true;
+        }
+      }
+      for (size_t ci = 0; ci < n_chunks; ++ci) {
+        const auto& c = chunks[ci];
+        const bool is_last_sub = (ci + 1 == n_chunks);
+        const auto& stages = (*c.layers)[l].stages;
+        for (size_t si = 0; si < stages.size(); ++si) {
+          const auto& st = stages[si];
+          if (is_group_upload(st)) continue;
+          if (st.is_head_last_only && !is_last_sub) continue;
+          if (st.is_head_last_only && stats_out) ++stats_out->head_exec_count;
+          const int aslot = st.releases_weight_buffer ? layer_weight_slot[l] : -1;
+          s.items.push_back({int(l), c.chunk, int(si), &st, c.ctx_lo, c.ctx_hi, c.rows, seq++, aslot, is_last_sub});
         }
       }
     }
   } else {
-    for (const auto& c : chunks) {
+    // Pass-major order: outer loop pass, inner loop layer.
+    int p_archived = 0;
+    for (size_t ci = 0; ci < n_chunks; ++ci) {
+      const auto& c = chunks[ci];
       for (size_t l = 0; l < c.layers->size(); ++l) {
+        int pass_layer_slot = -1;
+        for (const auto& st : (*c.layers)[l].stages) {
+          if (st.waits_for_weight_buffer) {
+            pass_layer_slot = (st.weight_buffer_slot >= 0) ? (st.weight_buffer_slot % int(wslots))
+                                                           : (p_archived++ % int(wslots));
+            break;
+          }
+        }
+        bool counted_dense = false;
+        bool counted_expert = false;
         for (size_t si = 0; si < (*c.layers)[l].stages.size(); ++si) {
           const auto& st = (*c.layers)[l].stages[si];
-          s.items.push_back({int(l), c.chunk, int(si), &st, c.ctx_lo, c.ctx_hi, c.rows, seq++});
+          if (st.is_head_last_only && stats_out) ++stats_out->head_exec_count;
+          if (st.waits_for_weight_buffer && !counted_dense) {
+            if (stats_out) ++stats_out->dense_hold_count;
+            counted_dense = true;
+          }
+          if (st.is_expert_hold_upload && !counted_expert) {
+            if (stats_out) ++stats_out->expert_hold_count;
+            counted_expert = true;
+          }
+          const int aslot = st.is_expert_hold_upload
+                                ? st.expert_hold_slot
+                                : ((st.waits_for_weight_buffer || st.releases_weight_buffer || st.needs_host_bounce)
+                                       ? pass_layer_slot
+                                       : -1);
+          s.items.push_back({int(l), c.chunk, int(si), &st, c.ctx_lo, c.ctx_hi, c.rows, seq++, aslot, true});
         }
       }
     }
   }
   const size_t n_items = s.items.size();
-  // O(1) lookup by (chunk_slot, layer): reuse prev_layer_gpu_offsets / kv_writeback_node
-  // in ScheduleScratch so build_graph stays O(n_items * stages_per_layer) with 0 allocs.
-  const size_t n_layers = chunks.front().layers->size();
-  const size_t n_chunks = chunks.size();
-  // Slots: 0..n_chunks-1 for chunks[0..n_chunks-1], slot n_chunks for vertical chunk == -1.
-  const size_t n_slots = n_chunks + (vertical ? 1 : 0);
-  const size_t grid_cells = n_slots * n_layers;
+  const size_t n_slots_grid = n_chunks + (vertical ? 1 : 0);
+  const size_t grid_cells = n_slots_grid * n_layers;
   s.prev_layer_gpu_offsets.assign(grid_cells + 1, -1);
   s.prev_layer_gpu_nodes.assign(grid_cells + 1, -1);
   s.kv_writeback_node.assign(grid_cells, -1);
@@ -1390,11 +1881,6 @@ bool build_graph(const std::vector<ChunkView>& chunks, bool vertical, std::strin
     }
     return -1;
   };
-  auto kv_writeback_of = [&](int layer, int chunk) -> int {
-    const int sl = slot_of_chunk(chunk);
-    if (sl < 0 || layer < 0 || size_t(layer) >= n_layers) return -1;
-    return s.kv_writeback_node[size_t(sl) * n_layers + size_t(layer)];
-  };
   auto add_edge = [&](int from, int to) {
     if (from < 0 || to < 0 || from == to) return;
     s.raw_edges.emplace_back(from, to);
@@ -1426,9 +1912,10 @@ bool build_graph(const std::vector<ChunkView>& chunks, bool vertical, std::strin
       }
       add_edge(target, int(i));
     }
-    if (it.chunk > 0 && is_kv_visible_attn(*it.stage)) {
-      const int prev_sl = slot_of_chunk(it.chunk - 1);
-      if (prev_sl >= 0 && it.layer >= 0 && size_t(it.layer) < n_layers) {
+    const int cur_ci = slot_of_chunk(it.chunk);
+    if (cur_ci > 0 && cur_ci < int(n_chunks) && is_kv_visible_attn(*it.stage)) {
+      const int prev_sl = cur_ci - 1;
+      if (it.layer >= 0 && size_t(it.layer) < n_layers) {
         const size_t prev_cell = size_t(prev_sl) * n_layers + size_t(it.layer);
         const int lo = s.prev_layer_gpu_offsets[prev_cell];
         const int hi = s.prev_layer_gpu_nodes[prev_cell];
@@ -1443,7 +1930,7 @@ bool build_graph(const std::vector<ChunkView>& chunks, bool vertical, std::strin
     }
     if (it.stage->waits_for_prev_layer_gpu && it.layer > 0) {
       const int sl = slot_of_chunk(it.chunk);
-      if (sl >= 0) {
+      if (sl >= 0 && sl < int(n_chunks)) {
         const size_t prev_cell = size_t(sl) * n_layers + size_t(it.layer - 1);
         const int lo = s.prev_layer_gpu_offsets[prev_cell];
         const int hi = s.prev_layer_gpu_nodes[prev_cell];
@@ -1455,6 +1942,85 @@ bool build_graph(const std::vector<ChunkView>& chunks, bool vertical, std::strin
           }
         }
       }
+    }
+  }
+
+  // Section 5 item b: in layer_by_layer order, sub-pass j of layer l runs after
+  // sub-pass j-1 of layer l on the compute stream (forward_layer_major's run_subs).
+  if (vertical && n_chunks > 1) {
+    for (size_t l = 0; l < n_layers; ++l) {
+      for (size_t ci = 1; ci < n_chunks; ++ci) {
+        const size_t prev_cell = (ci - 1) * n_layers + l;
+        const size_t cur_cell = ci * n_layers + l;
+        const int plo = s.prev_layer_gpu_offsets[prev_cell];
+        const int phi = s.prev_layer_gpu_nodes[prev_cell];
+        const int clo = s.prev_layer_gpu_offsets[cur_cell];
+        const int chi = s.prev_layer_gpu_nodes[cur_cell];
+        if (plo < 0 || clo < 0) continue;
+        int prev_last_gpu = -1;
+        for (int j = plo; j < phi; ++j) {
+          if (s.items[size_t(j)].stage->device == interfaces::WorkStage::Device::gpu) prev_last_gpu = j;
+        }
+        int cur_first_gpu = -1;
+        for (int j = clo; j < chi; ++j) {
+          if (s.items[size_t(j)].stage->device == interfaces::WorkStage::Device::gpu) {
+            cur_first_gpu = j;
+            break;
+          }
+        }
+        if (prev_last_gpu >= 0 && cur_first_gpu >= 0) add_edge(prev_last_gpu, cur_first_gpu);
+      }
+    }
+  }
+
+  // Section 5 items a & d: explicit fixed-slot release -> reuse edges and copy-stream FIFO!
+  // Dense LayerRing slots (size wslots): third DMA on slot s MUST wait for first consumer's release of slot s.
+  std::vector<int> last_slot_upload(wslots, -1);
+  std::vector<std::vector<int>> last_slot_releases(wslots);
+  int last_dense_copy_node = -1;
+  // StagingRing<3> held projection slots (0=gate, 1=down, 2=up): next MoE hold waits on prior MoE release.
+  std::array<std::vector<int>, 3> last_expert_releases;
+  auto collect_layer_releases = [&](int layer, int chunk_slot_filter, bool expert_hold) {
+    std::vector<int> rels;
+    for (size_t k = 0; k < n_items; ++k) {
+      const Item& it = s.items[k];
+      if (it.layer != layer) continue;
+      if (!it.is_last_subpass_in_group) continue;
+      if (chunk_slot_filter >= 0 && slot_of_chunk(it.chunk) != chunk_slot_filter) continue;
+      if (!expert_hold && it.stage->releases_weight_buffer) rels.push_back(int(k));
+      if (expert_hold && it.stage->releases_expert_hold) rels.push_back(int(k));
+    }
+    return rels;
+  };
+  for (size_t i = 0; i < n_items; ++i) {
+    const Item& it = s.items[i];
+    const auto& st = *it.stage;
+    if (st.needs_host_bounce && st.device == interfaces::WorkStage::Device::host_ram_stage && it.assigned_slot >= 0) {
+      const size_t sl = size_t(it.assigned_slot) % wslots;
+      if (last_slot_upload[sl] >= 0) add_edge(last_slot_upload[sl], int(i));
+    }
+    if (st.waits_for_weight_buffer && it.assigned_slot >= 0) {
+      const size_t sl = size_t(it.assigned_slot) % wslots;
+      if (last_dense_copy_node >= 0) add_edge(last_dense_copy_node, int(i));
+      if (!last_slot_releases[sl].empty()) {
+        for (int rnode : last_slot_releases[sl]) add_edge(rnode, int(i));
+      } else if (last_slot_upload[sl] >= 0) {
+        add_edge(last_slot_upload[sl], int(i));
+      }
+      last_slot_upload[sl] = int(i);
+      last_dense_copy_node = int(i);
+      const int cfilter = vertical ? -1 : slot_of_chunk(it.chunk);
+      last_slot_releases[sl] = collect_layer_releases(it.layer, cfilter, /*expert_hold=*/false);
+    }
+    if (st.is_expert_hold_upload && st.expert_hold_slot >= 0 && st.expert_hold_slot < 3) {
+      const size_t es = size_t(st.expert_hold_slot);
+      for (int rnode : last_expert_releases[es]) add_edge(rnode, int(i));
+      const int cfilter = vertical ? -1 : slot_of_chunk(it.chunk);
+      std::vector<int> next_rels;
+      for (int rnode : collect_layer_releases(it.layer, cfilter, /*expert_hold=*/true)) {
+        if (s.items[size_t(rnode)].stage->expert_hold_release_mask & (1u << es)) next_rels.push_back(rnode);
+      }
+      last_expert_releases[es] = std::move(next_rels);
     }
   }
 
@@ -1524,24 +2090,40 @@ bool finalize_csr_and_topo(ScheduleScratch& s, std::string* why) {
 // one pass's compute/transfer stages) while binding cross-pass KV finish times
 // and vertical upload finish times into `s.item_min_start`.
 bool build_streaming_step_graph(const ChunkView& chunk, bool vertical, bool uploads_only, bool is_first_chunk,
-                                std::string* why, ScheduleScratch& s) {
+                                size_t n_weight_slots, int& archived_slot_cursor, std::string* why,
+                                ScheduleScratch& s) {
   s.items.clear();
   s.raw_edges.clear();
   s.topo.clear();
   s.item_min_start.clear();
   int seq = 0;
   const size_t n_layers = chunk.layers ? chunk.layers->size() : 0;
+  const size_t wslots = std::max<size_t>(1, n_weight_slots);
   for (size_t l = 0; l < n_layers; ++l) {
     const auto& stages = (*chunk.layers)[l].stages;
+    int layer_slot = -1;
+    for (const auto& st : stages) {
+      if (st.waits_for_weight_buffer) {
+        layer_slot = (st.weight_buffer_slot >= 0) ? (st.weight_buffer_slot % int(wslots))
+                                                  : (archived_slot_cursor++ % int(wslots));
+        break;
+      }
+    }
     for (size_t si = 0; si < stages.size(); ++si) {
       const auto& st = stages[si];
-      const bool is_up = is_upload_group_stage(st);
+      const bool is_up = is_upload_group_stage(st) || st.is_expert_hold_upload;
+      const int aslot = st.is_expert_hold_upload
+                            ? st.expert_hold_slot
+                            : ((st.waits_for_weight_buffer || st.releases_weight_buffer || st.needs_host_bounce)
+                                   ? layer_slot
+                                   : -1);
       if (uploads_only) {
         if (!is_up) continue;
-        s.items.push_back({int(l), -1, int(si), &st, 0, 0, 0, seq++});
+        s.items.push_back({int(l), -1, int(si), &st, 0, 0, 0, seq++, aslot, true});
       } else {
         if (vertical && is_up) continue;
-        s.items.push_back({int(l), chunk.chunk, int(si), &st, chunk.ctx_lo, chunk.ctx_hi, chunk.rows, seq++});
+        s.items.push_back({int(l), chunk.chunk, int(si), &st, chunk.ctx_lo, chunk.ctx_hi, chunk.rows, seq++, aslot,
+                           true});
       }
     }
   }
@@ -1607,6 +2189,55 @@ bool build_streaming_step_graph(const ChunkView& chunk, bool vertical, bool uplo
       }
     }
   }
+  // Intra-pass fixed-slot release -> reuse edges (Section 5 item a) and StagingRing<3> edges (item d).
+  if (!uploads_only) {
+    std::vector<int> last_slot_upload(wslots, -1);
+    std::vector<std::vector<int>> last_slot_releases(wslots);
+    int last_dense_copy_node = -1;
+    std::array<std::vector<int>, 3> last_expert_releases;
+    for (size_t i = 0; i < n_items; ++i) {
+      const Item& it = s.items[i];
+      const auto& st = *it.stage;
+      if (st.needs_host_bounce && st.device == interfaces::WorkStage::Device::host_ram_stage && it.assigned_slot >= 0) {
+        const size_t sl = size_t(it.assigned_slot) % wslots;
+        if (last_slot_upload[sl] >= 0) add_edge(last_slot_upload[sl], int(i));
+      }
+      if (st.waits_for_weight_buffer && it.assigned_slot >= 0) {
+        const size_t sl = size_t(it.assigned_slot) % wslots;
+        if (last_dense_copy_node >= 0) add_edge(last_dense_copy_node, int(i));
+        if (!last_slot_releases[sl].empty()) {
+          for (int rnode : last_slot_releases[sl]) add_edge(rnode, int(i));
+        } else if (last_slot_upload[sl] >= 0) {
+          add_edge(last_slot_upload[sl], int(i));
+        }
+        last_slot_upload[sl] = int(i);
+        last_dense_copy_node = int(i);
+        last_slot_releases[sl].clear();
+        const int lo = s.prev_layer_gpu_offsets[size_t(it.layer)];
+        const int hi = s.prev_layer_gpu_nodes[size_t(it.layer)];
+        if (lo >= 0) {
+          for (int j = lo; j < hi; ++j) {
+            if (s.items[size_t(j)].stage->releases_weight_buffer) last_slot_releases[sl].push_back(j);
+          }
+        }
+      }
+      if (st.is_expert_hold_upload && st.expert_hold_slot >= 0 && st.expert_hold_slot < 3) {
+        const size_t es = size_t(st.expert_hold_slot);
+        for (int rnode : last_expert_releases[es]) add_edge(rnode, int(i));
+        last_expert_releases[es].clear();
+        const int lo = s.prev_layer_gpu_offsets[size_t(it.layer)];
+        const int hi = s.prev_layer_gpu_nodes[size_t(it.layer)];
+        if (lo >= 0) {
+          for (int j = lo; j < hi; ++j) {
+            if (s.items[size_t(j)].stage->releases_expert_hold &&
+                (s.items[size_t(j)].stage->expert_hold_release_mask & (1u << es))) {
+              last_expert_releases[es].push_back(j);
+            }
+          }
+        }
+      }
+    }
+  }
   return finalize_csr_and_topo(s, why);
 }
 
@@ -1662,7 +2293,8 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const OffloadPlan&
                         const std::vector<LogicalMeasurementSeries>& series_index, const DiagnosticPeakRates* peaks,
                         WorkPhase phase, const std::string& candidate_id, const std::string& scope, int cpu_threads,
                         std::vector<MeasuredTimeDiff>* measured_time_diffs, const TimeSource* time_source,
-                        ScheduleScratch* scratch, bool collect_bounds, const std::string* precomputed_pkey) {
+                        ScheduleScratch* scratch, bool collect_bounds, const std::string* precomputed_pkey,
+                        bool collect_trace) {
   PhasePrice out;
   if (chunks.empty()) {
     out.reason = "no layer work quoted for this phase";
@@ -1676,10 +2308,12 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const OffloadPlan&
   }
   const bool vertical = placement.order == interfaces::PrefillOrder::layer_by_layer;
   bool needs_buffer = false;
+  bool any_pageable = false;
   for (const auto& c : chunks) {
     for (const auto& lw : *c.layers) {
       for (const auto& st : lw.stages) {
         if (st.waits_for_weight_buffer) needs_buffer = true;
+        if (stage_uses_ram(st.device) && !st.pinned_host) any_pageable = true;
       }
     }
   }
@@ -1688,8 +2322,103 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const OffloadPlan&
     return out;
   }
 
+  const size_t n_slots = size_t(std::max(1, buffer_count.value_or(1)));
+  const HostMemoryClass ram_mem_class = any_pageable ? HostMemoryClass::pageable : HostMemoryClass::pinned;
+  const ConcurrentRamProfile* ram_prof = find_concurrent_ram_profile(speed, cpu_threads, ram_mem_class);
+  const bool has_shared_ram = is_measured_transfer_rate(speed.shared_ram_bytes_per_ms);
+  const RamContentionMode ram_mode = ram_prof != nullptr
+                                         ? RamContentionMode::joint_measured_rates
+                                         : (has_shared_ram ? RamContentionMode::aggregate_bandwidth_cap
+                                                           : RamContentionMode::conservative_serialized);
+  out.ram_contention_mode = ram_mode;
+
+  // Partition chunks into contiguous outer invocations / groups by group_id.
+  // Separate invocations drain completely at each group boundary (Section 5 item b).
+  std::vector<std::pair<size_t, size_t>> groups;
+  for (size_t gi = 0; gi < chunks.size();) {
+    size_t gj = gi + 1;
+    while (gj < chunks.size() && chunks[gj].group_id == chunks[gi].group_id) ++gj;
+    groups.emplace_back(gi, gj);
+    gi = gj;
+  }
+
   ScheduleScratch local_scratch;
   ScheduleScratch& sc = scratch ? *scratch : local_scratch;
+
+  if (groups.size() > 1) {
+    double cur_t = 0.0;
+    double total_noise = 0.0;
+    bool has_estimates = false;
+    bool all_proven = true;
+    for (const auto& [gi, gj] : groups) {
+      std::span<const ChunkView> grp(chunks.data() + gi, gj - gi);
+      sc.ram_used.clear();
+      sc.blocks.clear();
+      sc.item_min_start.clear();
+      sc.slot_free.assign(n_slots, cur_t);
+      sc.slot_uploaded.assign(n_slots, cur_t);
+      sc.expert_slot_free[0] = sc.expert_slot_free[1] = sc.expert_slot_free[2] = cur_t;
+
+      GraphBuildStats gstats;
+      std::string why;
+      if (!build_graph(grp, vertical, n_slots, &why, sc, &gstats)) {
+        out.reason = std::move(why);
+        return out;
+      }
+      sc.node_block.assign(sc.items.size(), -1);
+      Scheduler sch;
+      sch.speed = &speed;
+      sch.series_index = &series_index;
+      sch.time_source = time_source;
+      sch.peaks = peaks;
+      sch.candidate_id = &candidate_id;
+      sch.scope = &scope;
+      sch.pkey = pkey_ptr;
+      sch.phase = phase;
+      sch.cpu_threads = cpu_threads;
+      sch.collect_bounds = collect_bounds;
+      sch.collect_trace = collect_trace;
+      sch.group_id = grp.front().group_id;
+      sch.measured_time_diffs = measured_time_diffs;
+      sch.vertical = vertical;
+      sch.last_chunk = grp.back().chunk;
+      sch.s = &sc;
+      sch.ram_mode = ram_mode;
+      sch.ram_profile = ram_prof;
+      sch.ram_shared = (ram_mode == RamContentionMode::conservative_serialized);
+      sch.ram_bandwidth = has_shared_ram ? speed.shared_ram_bytes_per_ms.value : 0.0;
+      sch.total_rows = 0;
+      for (const auto& c : grp) sch.total_rows += c.rows;
+      sch.phase_ctx = grp.front().ctx_lo;
+      sch.t_gpu = sch.t_h2d = sch.t_d2h = sch.t_disk = sch.t_host = sch.t_cpu = sch.t_ram = cur_t;
+
+      ScheduleResult sched = sch.schedule(&has_estimates, &all_proven, /*clear_held=*/true);
+      if (!sched.ok) {
+        out.reason = std::move(sched.fail);
+        return out;
+      }
+      cur_t = std::max(cur_t, sched.ms);
+      total_noise += sched.noise_ms;
+      out.dense_hold_count += gstats.dense_hold_count;
+      out.expert_hold_count += gstats.expert_hold_count;
+      out.head_exec_count += gstats.head_exec_count;
+      ++out.group_drain_count;
+      if (collect_bounds) {
+        for (auto& b : sch.stage_time_bounds) out.stage_time_bounds.push_back(std::move(b));
+      }
+      if (collect_trace) {
+        for (auto& ev : sch.event_trace) out.events.push_back(std::move(ev));
+        for (auto& ov : sch.ram_overlaps) out.ram_overlaps.push_back(ov);
+      }
+    }
+    out.ok = true;
+    out.ms = cur_t;
+    out.noise_ms = total_noise;
+    out.has_estimates = has_estimates;
+    out.all_proven = all_proven;
+    return out;
+  }
+
   sc.ram_used.clear();
   sc.blocks.clear();
   sc.item_min_start.clear();
@@ -1705,23 +2434,33 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const OffloadPlan&
   sch.phase = phase;
   sch.cpu_threads = cpu_threads;
   sch.collect_bounds = collect_bounds;
+  sch.collect_trace = collect_trace;
+  sch.group_id = chunks.front().group_id;
   sch.measured_time_diffs = measured_time_diffs;
   sch.vertical = vertical;
   sch.last_chunk = chunks.back().chunk;
   sch.s = &sc;
-  const bool has_shared_ram = is_measured_transfer_rate(speed.shared_ram_bytes_per_ms);
-  sch.ram_shared = !has_shared_ram;
+  sch.ram_mode = ram_mode;
+  sch.ram_profile = ram_prof;
+  sch.ram_shared = (ram_mode == RamContentionMode::conservative_serialized);
   sch.ram_bandwidth = has_shared_ram ? speed.shared_ram_bytes_per_ms.value : 0.0;
   sch.total_rows = 0;
   for (const auto& c : chunks) sch.total_rows += c.rows;
   sch.phase_ctx = chunks.front().ctx_lo;
-  sc.slot_free.assign(size_t(std::max(1, buffer_count.value_or(1))), 0.0);
+  sc.slot_free.assign(n_slots, 0.0);
+  sc.slot_uploaded.assign(n_slots, 0.0);
+  sc.expert_slot_free[0] = sc.expert_slot_free[1] = sc.expert_slot_free[2] = 0.0;
 
+  GraphBuildStats gstats;
   std::string why;
-  if (!build_graph(chunks, vertical, &why, sc)) {
+  if (!build_graph(chunks, vertical, n_slots, &why, sc, &gstats)) {
     out.reason = std::move(why);
     return out;
   }
+  out.dense_hold_count = gstats.dense_hold_count;
+  out.expert_hold_count = gstats.expert_hold_count;
+  out.head_exec_count = gstats.head_exec_count;
+  out.group_drain_count = 1;
 
   sc.node_block.assign(sc.items.size(), -1);
   if (!speed.measured_block_ms.empty()) {
@@ -1912,6 +2651,10 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const OffloadPlan&
     scratch->last_one_time_upload_ram_stages = one_time_upload_ram;
   }
   if (collect_bounds) out.stage_time_bounds = std::move(sch.stage_time_bounds);
+  if (collect_trace) {
+    out.events = std::move(sch.event_trace);
+    out.ram_overlaps = std::move(sch.ram_overlaps);
+  }
   return out;
 }
 
@@ -1923,9 +2666,14 @@ void streaming_schedule_begin(StreamingSchedule& state, ScheduleScratch& scratch
                               const double* forced_prefix_need_bytes) {
   state = StreamingSchedule{};
   state.vertical = (placement.order == interfaces::PrefillOrder::layer_by_layer);
+  const ConcurrentRamProfile* prof = find_concurrent_ram_profile(speed, cpu_threads, HostMemoryClass::pinned);
   const bool has_shared_ram = is_measured_transfer_rate(speed.shared_ram_bytes_per_ms);
-  state.ram_shared = !has_shared_ram;
+  state.ram_mode = prof != nullptr ? RamContentionMode::joint_measured_rates
+                                   : (has_shared_ram ? RamContentionMode::aggregate_bandwidth_cap
+                                                     : RamContentionMode::conservative_serialized);
+  state.ram_shared = (state.ram_mode == RamContentionMode::conservative_serialized);
   state.ram_bandwidth = has_shared_ram ? speed.shared_ram_bytes_per_ms.value : 0.0;
+  state.archived_slot_cursor = 0;
   state.total_rows = total_rows;
   state.phase_ctx = phase_ctx;
   state.cpu_threads = cpu_threads;
@@ -1939,7 +2687,10 @@ void streaming_schedule_begin(StreamingSchedule& state, ScheduleScratch& scratch
   scratch.ram_used.clear();
   scratch.blocks.clear();
   scratch.held.clear();
-  scratch.slot_free.assign(size_t(std::max(1, buffer_count.value_or(1))), 0.0);
+  const size_t n_slots = size_t(std::max(1, buffer_count.value_or(1)));
+  scratch.slot_free.assign(n_slots, 0.0);
+  scratch.slot_uploaded.assign(n_slots, 0.0);
+  scratch.expert_slot_free[0] = scratch.expert_slot_free[1] = scratch.expert_slot_free[2] = 0.0;
   scratch.prev_pass_kv_end.assign(size_t(state.n_layers), -1.0);
   scratch.upload_stage_end.clear();
   scratch.upload_stage_stride = 0;
@@ -1995,8 +2746,13 @@ bool streaming_schedule_step(StreamingSchedule& state, ScheduleScratch& scratch,
     sch.measured_time_diffs = measured_time_diffs;
     sch.vertical = state.vertical;
     sch.last_chunk = is_last_chunk ? chunk.chunk : (chunk.chunk + 1);
+    sch.ram_mode = state.ram_mode;
+    sch.ram_profile = (state.ram_mode == RamContentionMode::joint_measured_rates)
+                          ? find_concurrent_ram_profile(speed, state.cpu_threads, HostMemoryClass::pinned)
+                          : nullptr;
     sch.ram_shared = state.ram_shared;
     sch.ram_bandwidth = state.ram_bandwidth;
+    sch.archived_slot_cursor = state.archived_slot_cursor;
     sch.has_pruned_gap = state.has_pruned_gap;
     sch.pruned_gap_lo = state.pruned_gap_lo;
     sch.pruned_gap_hi = state.pruned_gap_hi;
@@ -2024,6 +2780,7 @@ bool streaming_schedule_step(StreamingSchedule& state, ScheduleScratch& scratch,
     state.t_host = sch.t_host;
     state.t_cpu = sch.t_cpu;
     state.t_ram = sch.t_ram;
+    state.archived_slot_cursor = sch.archived_slot_cursor;
     state.max_ram_intervals = std::max(state.max_ram_intervals, sch.max_ram_intervals);
     scratch.last_max_ram_intervals = std::max(scratch.last_max_ram_intervals, state.max_ram_intervals);
     state.noise_ms += sch.total_noise_ms;
@@ -2041,8 +2798,9 @@ bool streaming_schedule_step(StreamingSchedule& state, ScheduleScratch& scratch,
     scratch.upload_stage_stride = max_s;
     scratch.upload_stage_end.assign(size_t(state.n_layers) * max_s, -1.0);
     std::string why;
-    if (!build_streaming_step_graph(chunk, /*vertical=*/true, /*uploads_only=*/true, /*is_first_chunk=*/true, &why,
-                                    scratch)) {
+    int dummy_cursor = state.archived_slot_cursor;
+    if (!build_streaming_step_graph(chunk, /*vertical=*/true, /*uploads_only=*/true, /*is_first_chunk=*/true,
+                                    scratch.slot_free.size(), dummy_cursor, &why, scratch)) {
       state.failed = true;
       state.fail_reason = std::move(why);
       return false;
@@ -2074,7 +2832,8 @@ bool streaming_schedule_step(StreamingSchedule& state, ScheduleScratch& scratch,
 
   // Main pass stages (all stages for pass_by_pass; non-upload stages for layer_by_layer).
   std::string why;
-  if (!build_streaming_step_graph(chunk, state.vertical, /*uploads_only=*/false, is_first_chunk, &why, scratch)) {
+  if (!build_streaming_step_graph(chunk, state.vertical, /*uploads_only=*/false, is_first_chunk,
+                                  scratch.slot_free.size(), state.archived_slot_cursor, &why, scratch)) {
     state.failed = true;
     state.fail_reason = std::move(why);
     return false;
@@ -2368,7 +3127,9 @@ IsolatedPassProbe streaming_schedule_probe_isolated_pass(
   scratch.prev_pass_kv_end.swap(scratch.probe_kv_end);
 
   std::string why;
-  if (!build_streaming_step_graph(chunk, state.vertical, /*uploads_only=*/false, is_first_chunk, &why, scratch)) {
+  int probe_cursor = state.archived_slot_cursor;
+  if (!build_streaming_step_graph(chunk, state.vertical, /*uploads_only=*/false, is_first_chunk,
+                                  scratch.slot_free.size(), probe_cursor, &why, scratch)) {
     scratch.prev_pass_kv_end.swap(scratch.probe_kv_end);
     out.fail_reason = std::move(why);
     return out;
@@ -2425,6 +3186,7 @@ IsolatedPassProbe streaming_schedule_probe_isolated_pass(
   sch.collect_bounds = false;
   sch.vertical = state.vertical;
   sch.last_chunk = is_last_chunk ? chunk.chunk : (chunk.chunk + 1);
+  sch.ram_mode = state.ram_mode;
   sch.ram_shared = state.ram_shared;
   sch.ram_bandwidth = state.ram_bandwidth;
   sch.total_rows = state.total_rows;
@@ -2569,6 +3331,7 @@ PhasePrice streaming_schedule_finish(StreamingSchedule& state) {
   out.noise_ms = state.noise_ms;
   out.has_estimates = state.has_estimates;
   out.all_proven = state.all_proven;
+  out.ram_contention_mode = state.ram_mode;
   out.stage_time_bounds = std::move(state.stage_time_bounds);
   return out;
 }

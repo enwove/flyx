@@ -118,6 +118,14 @@ int add_stage(interfaces::LayerWork& out, const interfaces::LayerWorkInput& in, 
     s.waits_for_weight_buffer = false;
     s.releases_weight_buffer = false;
     s.waits_for_prev_layer_gpu = false;
+    s.weight_buffer_slot = -1;
+    s.needs_host_bounce = false;
+    s.is_head_last_only = false;
+    s.is_expert_hold_upload = false;
+    s.expert_hold_slot = -1;
+    s.releases_expert_hold = false;
+    s.expert_hold_release_mask = 0;
+    s.stable_merge_order = false;
     s.is_weight_upload_group = false;
     s.reads_prior_pass_kv = false;
     s.writes_kv_for_next_pass = false;
@@ -180,14 +188,29 @@ int work_weight_upload(WorkContext& ctx) {
     out.stages[size_t(upload_idx)].pinned_host = !in.placement.weight_pageable_host;
     out.stages[size_t(upload_idx)].needs_copy_start = up_bytes > 0;
     out.stages[size_t(upload_idx)].waits_for_weight_buffer = true;
+    out.stages[size_t(upload_idx)].weight_buffer_slot = in.placement.weight_buffer_slot;
+    out.stages[size_t(upload_idx)].needs_host_bounce = in.placement.weight_pageable_host;
     out.stages[size_t(upload_idx)].depends_on.push_back(staging);
   } else {
+    int bounce_idx = -1;
+    if (in.placement.weight_pageable_host && in.placement.host_staging_bytes.has_value() &&
+        *in.placement.host_staging_bytes > 0.0) {
+      bounce_idx = add_stage(ctx, "weight_host_bounce", WorkStage::Device::host_ram_stage,
+                             *in.placement.host_staging_bytes, 0, in.shape.weight_dtype);
+      out.stages[size_t(bounce_idx)].is_weight_upload_group = true;
+      out.stages[size_t(bounce_idx)].pinned_host = false;
+      out.stages[size_t(bounce_idx)].weight_buffer_slot = in.placement.weight_buffer_slot;
+      out.stages[size_t(bounce_idx)].needs_host_bounce = true;
+    }
     const double up_bytes = *in.placement.weight_upload_bytes;
     upload_idx = add_stage(ctx, "weight_upload", WorkStage::Device::pcie_h2d, up_bytes, 0, in.shape.weight_dtype);
     out.stages[size_t(upload_idx)].is_weight_upload_group = true;
     out.stages[size_t(upload_idx)].pinned_host = !in.placement.weight_pageable_host;
     out.stages[size_t(upload_idx)].needs_copy_start = up_bytes > 0;
     out.stages[size_t(upload_idx)].waits_for_weight_buffer = true;
+    out.stages[size_t(upload_idx)].weight_buffer_slot = in.placement.weight_buffer_slot;
+    out.stages[size_t(upload_idx)].needs_host_bounce = in.placement.weight_pageable_host;
+    if (bounce_idx >= 0) out.stages[size_t(upload_idx)].depends_on.push_back(bounce_idx);
   }
   return upload_idx;
 }
@@ -1041,108 +1064,224 @@ int work_moe_ffn(WorkContext& ctx, int dep) {
                          2.0 * double(r) * router_params, in.shape.compute_dtype);
   chain_after(out, router, dep);
 
+  double hot_rows = 0;
   double cold_rows = 0;
   double hot_bytes = 0;
   double hot_flops = 0;
   double cold_active_bytes = 0;
   double cold_active_flops = 0;
+  int n_cold_total = 0;
   const bool use_scalar = in.scalar_experts.has_value();
 
-  int moe_d2h = -1, moe_cpu = -1, moe_h2d = -1, moe_merge = -1, moe_gpu = -1, moe_cold_h2d = -1;
+  double cpu_frac = 0.0;
+  if (in.placement.cold_path == interfaces::ColdExpertPath::cpu) {
+    cpu_frac = 1.0;
+  } else if (in.placement.cold_path == interfaces::ColdExpertPath::gpu_and_cpu) {
+    cpu_frac = std::clamp(in.placement.cpu_cold_share.value_or(0.5), 0.0, 1.0);
+  }
+
+  std::array<char, 512> is_hot_stack{};
+  std::vector<char> is_hot_heap;
+  char* is_hot = is_hot_stack.data();
   if (use_scalar) {
     const auto& se = *in.scalar_experts;
+    hot_rows = std::max(0.0, se.hot_rows);
     cold_rows = std::max(0.0, se.cold_rows);
     hot_bytes = std::max(0.0, se.hot_distinct) * expert_w_one;
-    hot_flops = EI > 0 ? 6.0 * std::max(0.0, se.hot_rows) * double(H) * double(EI) : 0.0;
+    hot_flops = EI > 0 ? 6.0 * hot_rows * double(H) * double(EI) : 0.0;
     cold_active_bytes = std::max(0.0, se.cold_distinct) * expert_w_one;
     cold_active_flops = EI > 0 ? 6.0 * cold_rows * double(H) * double(EI) : 0.0;
-    const bool cold_on_cpu = cold_rows > 0 && in.placement.cold_path != interfaces::ColdExpertPath::gpu_reads_ram;
-    if (cold_on_cpu) {
-      moe_d2h = add_stage(ctx, "moe_d2h", WorkStage::Device::pcie_d2h, cold_rows * double(H) * ctx.cb, 0,
-                          in.shape.compute_dtype);
-      out.stages[size_t(moe_d2h)].needs_copy_start = cold_rows > 0;
-      out.stages[size_t(moe_d2h)].depends_on.push_back(router);
-      moe_cpu = add_stage(ctx, "moe_cpu", WorkStage::Device::cpu, cold_active_bytes, cold_active_flops,
-                          in.shape.compute_dtype);
-      out.stages[size_t(moe_cpu)].needs_sync = true;
-      out.stages[size_t(moe_cpu)].depends_on.push_back(moe_d2h);
-      moe_h2d = add_stage(ctx, "moe_h2d", WorkStage::Device::pcie_h2d, cold_rows * double(H) * ctx.cb, 0,
-                          in.shape.compute_dtype);
-      out.stages[size_t(moe_h2d)].needs_copy_start = cold_rows > 0;
-      out.stages[size_t(moe_h2d)].depends_on.push_back(moe_cpu);
-    }
+    n_cold_total = std::max(0, E - se.resident_count);
   } else {
     const auto& got = in.expert_rows->rows_per_expert[size_t(in.layer_index)];
     out.rows_per_expert.assign(got.begin(), got.end());
     const auto& rows_e = out.rows_per_expert;
-    std::array<char, 512> is_hot_stack{};
-    std::vector<char> is_hot_heap;
-    char* is_hot = is_hot_stack.data();
     if (E > int(is_hot_stack.size())) {
       is_hot_heap.assign(size_t(E), 0);
       is_hot = is_hot_heap.data();
     }
     for (int g : in.placement.gpu_experts) is_hot[size_t(g)] = 1;  // validated disjoint and complete above
-    auto expert_hot = [&](int e) { return bool(is_hot[size_t(e)]); };
+    n_cold_total = int(in.placement.cold_expert_indices.size());
     for (int e = 0; e < E; ++e) {
-      if (!expert_hot(e)) cold_rows += rows_e[size_t(e)];
+      if (is_hot[size_t(e)]) {
+        hot_rows += rows_e[size_t(e)];
+        if (rows_e[size_t(e)] > 0) {
+          hot_bytes += expert_w_one;
+          hot_flops += EI > 0 ? 6.0 * rows_e[size_t(e)] * double(H) * double(EI) : 0.0;
+        }
+      } else {
+        cold_rows += rows_e[size_t(e)];
+        if (rows_e[size_t(e)] > 0) {
+          cold_active_bytes += expert_w_one;
+          cold_active_flops += EI > 0 ? 6.0 * rows_e[size_t(e)] * double(H) * double(EI) : 0.0;
+        }
+      }
     }
-    const bool cold_on_cpu = cold_rows > 0 && in.placement.cold_path != interfaces::ColdExpertPath::gpu_reads_ram;
-    if (cold_on_cpu) {
-      moe_d2h = add_stage(ctx, "moe_d2h", WorkStage::Device::pcie_d2h, cold_rows * double(H) * ctx.cb, 0,
+  }
+
+  // Section 5 item c: exact pair, byte, and FLOP conservation between hot GPU,
+  // cold GPU (mapped/staged), and cold CPU branches. On an all-hot route
+  // (cold_rows == 0) both cold branches are empty.
+  const double cpu_cold_rows = (cold_rows > 0) ? (cold_rows * cpu_frac) : 0.0;
+  const double gpu_cold_rows = (cold_rows > 0) ? std::max(0.0, cold_rows - cpu_cold_rows) : 0.0;
+  const double cpu_cold_bytes = (cold_rows > 0) ? (cold_active_bytes * cpu_frac) : 0.0;
+  const double gpu_cold_bytes = (cold_rows > 0) ? std::max(0.0, cold_active_bytes - cpu_cold_bytes) : 0.0;
+  const double cpu_cold_flops = (cold_rows > 0) ? (cold_active_flops * cpu_frac) : 0.0;
+  const double gpu_cold_flops = (cold_rows > 0) ? std::max(0.0, cold_active_flops - cpu_cold_flops) : 0.0;
+
+  out.moe_hot_pairs = hot_rows;
+  out.moe_gpu_cold_pairs = gpu_cold_rows;
+  out.moe_cpu_cold_pairs = cpu_cold_rows;
+  out.moe_gpu_cold_bytes = gpu_cold_bytes;
+  out.moe_cpu_cold_bytes = cpu_cold_bytes;
+  out.cold_access_mode = in.placement.cold_access_mode;
+  out.moe_cold_backing_pages = in.placement.cold_backing_pages;
+
+  int moe_d2h = -1, moe_cpu = -1, moe_h2d = -1, moe_merge = -1, moe_gpu = -1;
+  const bool has_cpu_branch = cpu_cold_rows > 0.0;
+  if (has_cpu_branch) {
+    const double mailbox_bytes = (in.placement.cold_path == interfaces::ColdExpertPath::gpu_and_cpu)
+                                     ? (64.0 + cpu_cold_rows * double(sizeof(int32_t)))
+                                     : 0.0;
+    out.moe_mailbox_bytes = mailbox_bytes;
+    moe_d2h = add_stage(ctx, "moe_d2h", WorkStage::Device::pcie_d2h,
+                        cpu_cold_rows * double(H) * ctx.cb + mailbox_bytes, 0, in.shape.compute_dtype);
+    out.stages[size_t(moe_d2h)].needs_copy_start = true;
+    out.stages[size_t(moe_d2h)].depends_on.push_back(router);
+    if (use_scalar) {
+      moe_cpu = add_stage(ctx, "moe_cpu", WorkStage::Device::cpu, cpu_cold_bytes, cpu_cold_flops,
                           in.shape.compute_dtype);
-      out.stages[size_t(moe_d2h)].needs_copy_start = cold_rows > 0;
-      out.stages[size_t(moe_d2h)].depends_on.push_back(router);
+    } else {
       moe_cpu = add_stage(ctx, "moe_cpu", WorkStage::Device::cpu, 0, 0, in.shape.compute_dtype);
-      out.stages[size_t(moe_cpu)].needs_sync = true;
-      out.stages[size_t(moe_cpu)].depends_on.push_back(moe_d2h);
-      // One CPU item per cold expert: CPU compute ONLY (transfers and the
-      // merge are the stages around it, never added here). Cold expert
-      // weights live in host RAM and bill there, never on the device.
+      const auto& rows_e = out.rows_per_expert;
       for (int e = 0; e < E; ++e) {
-        if (expert_hot(e) || rows_e[size_t(e)] <= 0) continue;
+        if (is_hot[size_t(e)] || rows_e[size_t(e)] <= 0) continue;
         WorkStage::CpuWorkItem item;
-        item.bytes = EI > 0 ? expert_w_one : 0;
-        item.flops = EI > 0 ? 6.0 * rows_e[size_t(e)] * double(H) * double(EI) : 0;
+        item.bytes = EI > 0 ? expert_w_one * cpu_frac : 0.0;
+        item.flops = EI > 0 ? 6.0 * rows_e[size_t(e)] * cpu_frac * double(H) * double(EI) : 0.0;
         item.precision = in.shape.compute_dtype;
         out.stages[size_t(moe_cpu)].cpu_items.push_back(item);
         out.stages[size_t(moe_cpu)].bytes += item.bytes;
         out.stages[size_t(moe_cpu)].flops += item.flops;
       }
-      moe_h2d = add_stage(ctx, "moe_h2d", WorkStage::Device::pcie_h2d, cold_rows * double(H) * ctx.cb, 0,
-                          in.shape.compute_dtype);
-      out.stages[size_t(moe_h2d)].needs_copy_start = cold_rows > 0;
-      out.stages[size_t(moe_h2d)].depends_on.push_back(moe_cpu);
     }
-    for (int e = 0; e < E; ++e) {
-      if (!expert_hot(e) || rows_e[size_t(e)] <= 0) continue;
-      hot_bytes += expert_w_one;
-      hot_flops += EI > 0 ? 6.0 * rows_e[size_t(e)] * double(H) * double(EI) : 0;
-    }
-    if (in.placement.cold_path == interfaces::ColdExpertPath::gpu_reads_ram) {
-      for (int e = 0; e < E; ++e) {
-        if (is_hot[size_t(e)] || rows_e[size_t(e)] <= 0) continue;
-        cold_active_bytes += expert_w_one;
-        cold_active_flops += EI > 0 ? 6.0 * rows_e[size_t(e)] * double(H) * double(EI) : 0;
+    out.stages[size_t(moe_cpu)].needs_sync = true;
+    out.stages[size_t(moe_cpu)].depends_on.push_back(moe_d2h);
+    moe_h2d = add_stage(ctx, "moe_h2d", WorkStage::Device::pcie_h2d, cpu_cold_rows * double(H) * ctx.cb, 0,
+                        in.shape.compute_dtype);
+    out.stages[size_t(moe_h2d)].needs_copy_start = true;
+    out.stages[size_t(moe_h2d)].depends_on.push_back(moe_cpu);
+  }
+
+  // Section 5 item d: distinguish route-dependent gathers, direct mapped loads,
+  // full staged projections (StagingRing<3> held across sub-passes before router),
+  // and predicted prefetch.
+  int moe_cold_h2d = -1;
+  int moe_prefetch_h2d = -1;
+  int moe_hold_gate = -1, moe_hold_up = -1, moe_hold_down = -1;
+  const bool has_gpu_cold = (gpu_cold_rows > 0.0) &&
+                            (gpu_cold_bytes > 0.0 ||
+                             in.placement.cold_access_mode == interfaces::ColdExpertAccessMode::staged_projection_hold);
+  if (has_gpu_cold) {
+    switch (in.placement.cold_access_mode) {
+      case interfaces::ColdExpertAccessMode::staged_projection_hold: {
+        const double total_cold_w = double(std::max(0, n_cold_total)) * expert_w_one;
+        const double gate_b = (in.placement.staged_gate_bytes >= 0.0)
+                                  ? in.placement.staged_gate_bytes
+                                  : (in.placement.separate_gate_up ? (total_cold_w / 3.0) : (total_cold_w * 2.0 / 3.0));
+        const double up_b = in.placement.separate_gate_up
+                                ? ((in.placement.staged_up_bytes >= 0.0) ? in.placement.staged_up_bytes
+                                                                         : (total_cold_w / 3.0))
+                                : 0.0;
+        const double down_b = (in.placement.staged_down_bytes >= 0.0) ? in.placement.staged_down_bytes
+                                                                      : (total_cold_w / 3.0);
+        out.moe_staged_gate_bytes = gate_b;
+        out.moe_staged_up_bytes = up_b;
+        out.moe_staged_down_bytes = down_b;
+        const bool held = in.placement.hold_cold_projections;
+        if (gate_b > 0.0) {
+          moe_hold_gate = add_stage(ctx, "moe_hold_gate", WorkStage::Device::pcie_h2d, gate_b, 0,
+                                    in.shape.weight_dtype);
+          out.stages[size_t(moe_hold_gate)].pinned_host = true;
+          out.stages[size_t(moe_hold_gate)].needs_copy_start = true;
+          out.stages[size_t(moe_hold_gate)].is_expert_hold_upload = held;
+          out.stages[size_t(moe_hold_gate)].is_weight_upload_group = held;
+          out.stages[size_t(moe_hold_gate)].expert_hold_slot = 0;
+          if (!held) out.stages[size_t(moe_hold_gate)].depends_on.push_back(router);
+        }
+        if (in.placement.separate_gate_up && up_b > 0.0) {
+          moe_hold_up = add_stage(ctx, "moe_hold_up", WorkStage::Device::pcie_h2d, up_b, 0, in.shape.weight_dtype);
+          out.stages[size_t(moe_hold_up)].pinned_host = true;
+          out.stages[size_t(moe_hold_up)].needs_copy_start = true;
+          out.stages[size_t(moe_hold_up)].is_expert_hold_upload = held;
+          out.stages[size_t(moe_hold_up)].is_weight_upload_group = held;
+          out.stages[size_t(moe_hold_up)].expert_hold_slot = 2;
+          if (!held) out.stages[size_t(moe_hold_up)].depends_on.push_back(router);
+        }
+        if (down_b > 0.0) {
+          moe_hold_down = add_stage(ctx, "moe_hold_down", WorkStage::Device::pcie_h2d, down_b, 0,
+                                    in.shape.weight_dtype);
+          out.stages[size_t(moe_hold_down)].pinned_host = true;
+          out.stages[size_t(moe_hold_down)].needs_copy_start = true;
+          out.stages[size_t(moe_hold_down)].is_expert_hold_upload = held;
+          out.stages[size_t(moe_hold_down)].is_weight_upload_group = held;
+          out.stages[size_t(moe_hold_down)].expert_hold_slot = 1;
+          if (!held) out.stages[size_t(moe_hold_down)].depends_on.push_back(router);
+        }
+        break;
+      }
+      case interfaces::ColdExpertAccessMode::direct_mapped: {
+        moe_cold_h2d = add_stage(ctx, "moe_direct_mapped", WorkStage::Device::pcie_h2d, gpu_cold_bytes, 0,
+                                 in.shape.weight_dtype);
+        out.stages[size_t(moe_cold_h2d)].pinned_host = true;
+        out.stages[size_t(moe_cold_h2d)].needs_copy_start = false;
+        out.stages[size_t(moe_cold_h2d)].depends_on.push_back(router);
+        break;
+      }
+      case interfaces::ColdExpertAccessMode::predicted_prefetch: {
+        const double hit = std::clamp(in.placement.predicted_prefetch_hit_rate, 0.0, 1.0);
+        const double pref_bytes = gpu_cold_bytes * hit;
+        const double miss_bytes = std::max(0.0, gpu_cold_bytes - pref_bytes);
+        if (pref_bytes > 0.0) {
+          moe_prefetch_h2d = add_stage(ctx, "moe_prefetch_h2d", WorkStage::Device::pcie_h2d, pref_bytes, 0,
+                                       in.shape.weight_dtype);
+          out.stages[size_t(moe_prefetch_h2d)].pinned_host = true;
+          out.stages[size_t(moe_prefetch_h2d)].needs_copy_start = true;
+          // Pre-router side-stream predicted prefetch: no dependency on router.
+        }
+        if (miss_bytes > 0.0) {
+          moe_cold_h2d = add_stage(ctx, "moe_cold_h2d", WorkStage::Device::pcie_h2d, miss_bytes, 0,
+                                   in.shape.weight_dtype);
+          out.stages[size_t(moe_cold_h2d)].pinned_host = true;
+          out.stages[size_t(moe_cold_h2d)].needs_copy_start = true;
+          out.stages[size_t(moe_cold_h2d)].depends_on.push_back(router);
+        }
+        break;
+      }
+      case interfaces::ColdExpertAccessMode::route_gather:
+      default: {
+        moe_cold_h2d = add_stage(ctx, "moe_cold_h2d", WorkStage::Device::pcie_h2d, gpu_cold_bytes, 0,
+                                 in.shape.weight_dtype);
+        out.stages[size_t(moe_cold_h2d)].pinned_host = true;
+        out.stages[size_t(moe_cold_h2d)].needs_copy_start = true;
+        out.stages[size_t(moe_cold_h2d)].depends_on.push_back(router);
+        break;
       }
     }
-  }
-  const bool cold_on_cpu = cold_rows > 0 && in.placement.cold_path != interfaces::ColdExpertPath::gpu_reads_ram;
-  // Hot experts on the GPU. Mapped cold experts (gpu_reads_ram): only active
-  // experts (rows_e > 0) are read at all; their weights transfer over PCIe
-  // H2D in moe_cold_h2d, and their FLOPs join moe_gpu without double-counting
-  // the cold weight bytes as VRAM reads.
-  if (in.placement.cold_path == interfaces::ColdExpertPath::gpu_reads_ram && cold_active_bytes > 0) {
-    moe_cold_h2d = add_stage(ctx, "moe_cold_h2d", WorkStage::Device::pcie_h2d, cold_active_bytes, 0,
-                             in.shape.weight_dtype);
-    out.stages[size_t(moe_cold_h2d)].pinned_host = true;
-    out.stages[size_t(moe_cold_h2d)].needs_copy_start = true;
-    out.stages[size_t(moe_cold_h2d)].depends_on.push_back(router);
     moe_gpu = add_stage(ctx, "moe_gpu", WorkStage::Device::gpu,
-                        hot_bytes + 2.0 * double(r) * double(H) * ctx.cb, hot_flops + cold_active_flops,
+                        hot_bytes + 2.0 * double(r) * double(H) * ctx.cb, hot_flops + gpu_cold_flops,
                         in.shape.compute_dtype);
     out.stages[size_t(moe_gpu)].depends_on.push_back(router);
-    out.stages[size_t(moe_gpu)].depends_on.push_back(moe_cold_h2d);
+    if (moe_cold_h2d >= 0) out.stages[size_t(moe_gpu)].depends_on.push_back(moe_cold_h2d);
+    if (moe_prefetch_h2d >= 0) out.stages[size_t(moe_gpu)].depends_on.push_back(moe_prefetch_h2d);
+    if (moe_hold_gate >= 0) out.stages[size_t(moe_gpu)].depends_on.push_back(moe_hold_gate);
+    if (moe_hold_up >= 0) out.stages[size_t(moe_gpu)].depends_on.push_back(moe_hold_up);
+    if (moe_hold_down >= 0) out.stages[size_t(moe_gpu)].depends_on.push_back(moe_hold_down);
+    if (in.placement.cold_access_mode == interfaces::ColdExpertAccessMode::staged_projection_hold &&
+        in.placement.hold_cold_projections) {
+      out.stages[size_t(moe_gpu)].releases_expert_hold = true;
+      out.stages[size_t(moe_gpu)].expert_hold_release_mask = in.placement.separate_gate_up ? 0x7u : 0x3u;
+    }
   } else {
     moe_gpu = add_stage(ctx, "moe_gpu", WorkStage::Device::gpu,
                         hot_bytes + 2.0 * double(r) * double(H) * ctx.cb, hot_flops, in.shape.compute_dtype);
@@ -1156,10 +1295,11 @@ int work_moe_ffn(WorkContext& ctx, int dep) {
                            6.0 * double(r) * double(H) * double(dims.shared_inter), in.shape.compute_dtype);
     out.stages[size_t(moe_shared)].depends_on.push_back(router);
   }
-  if (cold_on_cpu) {
-    moe_merge = add_stage(ctx, "moe_merge", WorkStage::Device::gpu, 2.0 * cold_rows * double(H) * ctx.cb,
-                          2.0 * cold_rows * double(H), in.shape.compute_dtype);
+  if (has_cpu_branch) {
+    moe_merge = add_stage(ctx, "moe_merge", WorkStage::Device::gpu, 2.0 * cpu_cold_rows * double(H) * ctx.cb,
+                          2.0 * cpu_cold_rows * double(H), in.shape.compute_dtype);
     out.stages[size_t(moe_merge)].needs_sync = true;
+    out.stages[size_t(moe_merge)].stable_merge_order = true;
     if (moe_h2d >= 0) out.stages[size_t(moe_merge)].depends_on.push_back(moe_h2d);
     if (moe_gpu >= 0) out.stages[size_t(moe_merge)].depends_on.push_back(moe_gpu);
     if (moe_shared >= 0) out.stages[size_t(moe_merge)].depends_on.push_back(moe_shared);
@@ -1189,6 +1329,17 @@ void build_layer_work_into(const interfaces::LayerWorkInput& in, const interface
   out.kv_writeback_host_bytes = 0;
   out.gpu_pcie_kv_bytes = 0;
   out.cpu_ram_kv_bytes = 0;
+  out.moe_hot_pairs = 0;
+  out.moe_gpu_cold_pairs = 0;
+  out.moe_cpu_cold_pairs = 0;
+  out.moe_gpu_cold_bytes = 0;
+  out.moe_cpu_cold_bytes = 0;
+  out.moe_mailbox_bytes = 0;
+  out.cold_access_mode = interfaces::ColdExpertAccessMode::route_gather;
+  out.moe_staged_gate_bytes = 0;
+  out.moe_staged_up_bytes = 0;
+  out.moe_staged_down_bytes = 0;
+  out.moe_cold_backing_pages = 0;
   out.valid = true;
   out.error.clear();
   out.routing_counted_by = interfaces::BytesCountedBy::backend_formula;
@@ -1365,6 +1516,7 @@ void build_layer_work_into(const interfaces::LayerWorkInput& in, const interface
     ffn_done = work_dense_ffn(ctx, after_mixer);
   }
 
+  int tail_stage = ffn_done;
   if (dims.hc) {
     const int scatter = work_hc_scatter(ctx, ffn_done, "hc_ffn_scatter");
     if (in.placement.stream_weights && scatter >= 0) {
@@ -1373,11 +1525,16 @@ void build_layer_work_into(const interfaces::LayerWorkInput& in, const interface
       for (auto& s : out.stages) s.releases_weight_buffer = false;
       out.stages[size_t(scatter)].releases_weight_buffer = true;
     }
-    for (auto& s : out.stages) s.dims = dims;  // Fix 1: KernelScope compares LayerDims by struct equality
-    return;
-  }
-  if (in.placement.stream_weights && !moe && ffn_done >= 0) {
+    if (scatter >= 0) tail_stage = scatter;
+  } else if (in.placement.stream_weights && !moe && ffn_done >= 0) {
     out.stages[size_t(ffn_done)].releases_weight_buffer = true;
+  }
+  if (in.placement.has_head_last_only) {
+    const int head = add_stage(ctx, "head_last", WorkStage::Device::gpu,
+                               2.0 * double(r) * double(dims.hidden) * ctx.cb,
+                               2.0 * double(r) * double(dims.hidden) * double(dims.hidden), in.shape.compute_dtype);
+    out.stages[size_t(head)].is_head_last_only = true;
+    chain_after(out, head, tail_stage);
   }
   for (auto& s : out.stages) s.dims = dims;  // Fix 1: KernelScope compares LayerDims by struct equality
 }

@@ -24,6 +24,33 @@ interfaces::LayerPlacementInput layer_inputs_for(const OffloadPlan& plan, const 
     }
   }
   in.cold_path = plan.cold_path;
+  in.cpu_cold_share = st.measured_cpu_cold_share;
+  in.cold_access_mode = st.cold_access_mode;
+  if (st.stage_min_rows > 0 && plan.rows_per_pass >= st.stage_min_rows &&
+      (plan.cold_path == interfaces::ColdExpertPath::gpu_reads_ram ||
+       plan.cold_path == interfaces::ColdExpertPath::gpu_and_cpu)) {
+    in.cold_access_mode = interfaces::ColdExpertAccessMode::staged_projection_hold;
+  }
+  in.hold_cold_projections = (plan.order == interfaces::PrefillOrder::layer_by_layer) &&
+                             (in.cold_access_mode == interfaces::ColdExpertAccessMode::staged_projection_hold);
+  in.separate_gate_up = st.separate_gate_up;
+  in.staged_gate_bytes = st.staged_gate_bytes;
+  in.staged_up_bytes = st.staged_up_bytes;
+  in.staged_down_bytes = st.staged_down_bytes;
+  in.cold_backing_pages = st.cold_backing_pages;
+  in.has_head_last_only = st.has_head_last_only;
+  // Section 5 item a: bind fixed LayerRing slot per archived block skipping resident layers.
+  if (st.weight_buffer_slot >= 0) {
+    in.weight_buffer_slot = st.weight_buffer_slot;
+  } else if (!res.dense_on_device) {
+    int archived_idx = 0;
+    for (int l = 0; l < layer && l < n_layers; ++l) {
+      if (!baked.residency[size_t(l)].dense_on_device) ++archived_idx;
+    }
+    in.weight_buffer_slot = archived_idx;
+  } else {
+    in.weight_buffer_slot = -1;
+  }
   // KV boundary and host write-back from that layer's residency/static record.
   in.gpu_kv_positions = std::max(0, res.kv_device_positions);
   in.cpu_kv_begin = 0;

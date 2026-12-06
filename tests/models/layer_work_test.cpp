@@ -1612,6 +1612,131 @@ int main() {
     interfaces::LayerWork bad_lw;
     models::build_layer_work_into(bad_in, moe_d, bad_lw);
     check(!bad_lw.valid, "scalar_experts with resident_count > n_experts refuses cleanly");
+
+    // Section 5 Table item c: gpu_and_cpu cold accounting (zero, intermediate,
+    // full CPU share on the same nonempty route, plus all-hot route).
+    {
+      auto run_share = [&](double share, bool all_hot) {
+        interfaces::LayerWorkInput in;
+        in.layer_index = 0;
+        in.shape.rows = 2;
+        in.shape.context_pos = 64;
+        in.placement.gpu_kv_positions = 4096;
+        in.placement.cold_path = interfaces::ColdExpertPath::gpu_and_cpu;
+        in.placement.cpu_cold_share = share;
+        for (int e = 0; e < moe_d.n_experts; ++e) {
+          if (e < 32) in.placement.gpu_experts.push_back(e);
+          else in.placement.cold_expert_indices.push_back(e);
+        }
+        interfaces::ExpertRowCounts rc;
+        rc.rows_per_expert.assign(1, std::vector<double>(size_t(moe_d.n_experts), 0.0));
+        if (all_hot) {
+          for (int e = 0; e < 8; ++e) rc.rows_per_expert[0][size_t(e)] = 2.0;  // 16 hot pairs, 0 cold
+        } else {
+          for (int e = 0; e < 4; ++e) rc.rows_per_expert[0][size_t(e)] = 1.5;       // 6 hot pairs
+          for (int e = 32; e < 37; ++e) rc.rows_per_expert[0][size_t(e)] = 2.0;     // 10 cold pairs
+        }
+        rc.counted_by = interfaces::BytesCountedBy::measurement;
+        in.expert_rows = &rc;
+        return models::build_layer_work(in, moe_d);
+      };
+
+      const auto w0 = run_share(0.0, false);
+      check(w0.valid && std::fabs(w0.moe_hot_pairs - 6.0) <= 1e-9 &&
+                std::fabs(w0.moe_gpu_cold_pairs - 10.0) <= 1e-9 && std::fabs(w0.moe_cpu_cold_pairs) <= 1e-9,
+            "item c share=0.0: exact pair conservation (6 hot, 10 gpu_cold, 0 cpu_cold)");
+      check(find_stage(w0, "moe_cold_h2d") != nullptr && find_stage(w0, "moe_cpu") == nullptr &&
+                find_stage(w0, "moe_merge") == nullptr,
+            "item c share=0.0: routes all cold pairs to GPU mapped path without CPU/merge stages");
+
+      const auto wmid = run_share(0.4, false);
+      check(wmid.valid && std::fabs(wmid.moe_hot_pairs - 6.0) <= 1e-9 &&
+                std::fabs(wmid.moe_gpu_cold_pairs - 6.0) <= 1e-9 &&
+                std::fabs(wmid.moe_cpu_cold_pairs - 4.0) <= 1e-9 &&
+                std::fabs(wmid.moe_gpu_cold_bytes + wmid.moe_cpu_cold_bytes - 5.0 * moe_d.moe_expert_one_bytes) <= 1e-6,
+            "item c share=0.4: exact pair and byte conservation across GPU and CPU branches");
+      const auto* mid_d2h = find_stage(wmid, "moe_d2h");
+      const auto* mid_cpu = find_stage(wmid, "moe_cpu");
+      const auto* mid_h2d = find_stage(wmid, "moe_h2d");
+      const auto* mid_cold = find_stage(wmid, "moe_cold_h2d");
+      const auto* mid_merge = find_stage(wmid, "moe_merge");
+      check(mid_d2h && mid_cpu && mid_h2d && mid_cold && mid_merge && mid_merge->stable_merge_order &&
+                wmid.moe_mailbox_bytes > 0.0,
+            "item c share=0.4: emits both GPU cold and CPU mailbox/compute/return branches joining at stable merge");
+
+      const auto wfull = run_share(1.0, false);
+      check(wfull.valid && std::fabs(wfull.moe_gpu_cold_pairs) <= 1e-9 &&
+                std::fabs(wfull.moe_cpu_cold_pairs - 10.0) <= 1e-9 &&
+                find_stage(wfull, "moe_cold_h2d") == nullptr && find_stage(wfull, "moe_cpu") != nullptr &&
+                find_stage(wfull, "moe_merge") != nullptr,
+            "item c share=1.0: routes all cold pairs to CPU + merge without GPU cold transfer");
+
+      const auto whot = run_share(0.5, true);
+      check(whot.valid && std::fabs(whot.moe_hot_pairs - 16.0) <= 1e-9 &&
+                std::fabs(whot.moe_gpu_cold_pairs) <= 1e-9 && std::fabs(whot.moe_cpu_cold_pairs) <= 1e-9 &&
+                find_stage(whot, "moe_cold_h2d") == nullptr && find_stage(whot, "moe_cpu") == nullptr &&
+                find_stage(whot, "moe_merge") == nullptr,
+            "item c all-hot route: emits zero cold stages on both GPU and CPU");
+    }
+
+    // Section 5 Table item d: staged_projection_hold vs route_gather vs direct_mapped vs predicted_prefetch.
+    {
+      auto run_mode = [&](interfaces::ColdExpertAccessMode mode, bool hold) {
+        interfaces::LayerWorkInput in;
+        in.layer_index = 0;
+        in.shape.rows = 2;
+        in.shape.context_pos = 64;
+        in.placement.gpu_kv_positions = 4096;
+        in.placement.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+        in.placement.cold_access_mode = mode;
+        in.placement.hold_cold_projections = hold;
+        in.placement.separate_gate_up = true;
+        in.placement.staged_gate_bytes = 8e6;
+        in.placement.staged_up_bytes = 8e6;
+        in.placement.staged_down_bytes = 8e6;
+        in.placement.cold_backing_pages = 12;
+        in.placement.predicted_prefetch_hit_rate = 0.75;
+        for (int e = 0; e < moe_d.n_experts; ++e) {
+          if (e < 32) in.placement.gpu_experts.push_back(e);
+          else in.placement.cold_expert_indices.push_back(e);
+        }
+        interfaces::ExpertRowCounts rc;
+        rc.rows_per_expert.assign(1, std::vector<double>(size_t(moe_d.n_experts), 0.0));
+        rc.rows_per_expert[0][32] = 1.0;
+        rc.rows_per_expert[0][33] = 1.0;  // sparse: only 2 cold experts active out of 32!
+        rc.counted_by = interfaces::BytesCountedBy::measurement;
+        in.expert_rows = &rc;
+        return models::build_layer_work(in, moe_d);
+      };
+
+      const auto w_hold = run_mode(interfaces::ColdExpertAccessMode::staged_projection_hold, true);
+      const auto* hg = find_stage(w_hold, "moe_hold_gate");
+      const auto* hu = find_stage(w_hold, "moe_hold_up");
+      const auto* hd = find_stage(w_hold, "moe_hold_down");
+      const auto* mg = find_stage(w_hold, "moe_gpu");
+      check(w_hold.valid && hg && hu && hd && mg && hg->is_expert_hold_upload && hg->depends_on.empty() &&
+                hg->expert_hold_slot == 0 && hu->expert_hold_slot == 2 && hd->expert_hold_slot == 1 &&
+                hg->bytes == 8e6 && w_hold.moe_cold_backing_pages == 12 && mg->releases_expert_hold &&
+                mg->expert_hold_release_mask == 0x7u,
+            "item d held staging: pre-router full-plane DMA on StagingRing<3> slots 0/2/1 with release mask 0x7");
+
+      const auto w_gath = run_mode(interfaces::ColdExpertAccessMode::route_gather, false);
+      const auto* ga = find_stage(w_gath, "moe_cold_h2d");
+      check(w_gath.valid && ga && !ga->depends_on.empty() && !ga->is_expert_hold_upload &&
+                std::fabs(ga->bytes - 2.0 * moe_d.moe_expert_one_bytes) <= 1e-6,
+            "item d route_gather: post-router sparse active bytes only");
+
+      const auto w_dir = run_mode(interfaces::ColdExpertAccessMode::direct_mapped, false);
+      const auto* dm = find_stage(w_dir, "moe_direct_mapped");
+      check(w_dir.valid && dm && !dm->needs_copy_start && !dm->depends_on.empty(),
+            "item d direct_mapped: post-router mapped read without copy_start");
+
+      const auto w_pref = run_mode(interfaces::ColdExpertAccessMode::predicted_prefetch, false);
+      const auto* pf = find_stage(w_pref, "moe_prefetch_h2d");
+      const auto* pm = find_stage(w_pref, "moe_cold_h2d");
+      check(w_pref.valid && pf && pm && pf->depends_on.empty() && !pm->depends_on.empty(),
+            "item d predicted_prefetch: pre-router prefetch + post-router residual miss gather");
+    }
   }
 
   return flyx::test::finish("layer_work_test");

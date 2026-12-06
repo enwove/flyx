@@ -29,6 +29,16 @@ enum class ColdExpertPath { gpu_reads_ram = 0, gpu_and_cpu = 1, cpu = 2 };
 // PrefillOrder (never PassOrder, zero aliases).
 enum class PrefillOrder { pass_by_pass = 0, layer_by_layer = 1 };
 
+// How non-resident expert weights are accessed by the GPU path (Section 5 item d):
+// kept strictly distinct because DMA timing relative to the router, byte counts
+// per plane/page, and StagingRing<3> lease lifetime differ across modes.
+enum class ColdExpertAccessMode {
+  route_gather = 0,            // post-router gather of active cold experts only
+  direct_mapped = 1,           // post-router direct GPU loads over mapped host RAM (no staging copy)
+  staged_projection_hold = 2,  // full cold-backing-page upload per plane on StagingRing<3> (pre-router when held)
+  predicted_prefetch = 3,      // pre-router side-stream predicted prefetch + post-router miss gather
+};
+
 // How L2 counted a quote's bytes (or a routing / access-pattern estimate):
 // its own formula, a measurement, or a guess. Estimates rank labeled; only
 // measurements (or proven conservative bounds) authorize execution.
@@ -132,6 +142,25 @@ struct LayerPlacementInput {
   std::vector<int> gpu_experts;
   std::vector<int> cold_expert_indices;
   ColdExpertPath cold_path = ColdExpertPath::gpu_reads_ram;
+  // Section 5 item c (gpu_and_cpu): per-layer CPU share in [0.0, 1.0] of cold
+  // routed pairs (from measured conditional share or explicit policy). When
+  // nullopt under gpu_and_cpu, defaults to 0.5 (or the pricer's balance law).
+  std::optional<double> cpu_cold_share;
+  // Section 5 item d (mapped projection hold): distinguishes route-dependent
+  // gathers, direct mapped loads, full staged projections, and predicted prefetch.
+  ColdExpertAccessMode cold_access_mode = ColdExpertAccessMode::route_gather;
+  bool hold_cold_projections = false;  // true in layer_by_layer hold_prefill: upload before router, hold across sub-passes
+  bool separate_gate_up = false;       // true when gate and up are separate planes (3 StagingRing slots: 0=gate, 2=up, 1=down)
+  double staged_gate_bytes = -1.0;     // cold backing page bytes for gate (or gate|up) plane (<0: derive from all cold experts)
+  double staged_up_bytes = -1.0;       // cold backing page bytes for separate up plane (<0: derive when separate_gate_up)
+  double staged_down_bytes = -1.0;     // cold backing page bytes for down plane (<0: derive from all cold experts)
+  int cold_backing_pages = 0;          // VMM cold backing page count (for accounting and trace)
+  double predicted_prefetch_hit_rate = 0.0;  // fraction [0, 1] of active cold experts hit by predicted prefetch
+  // Section 5 item a: explicit fixed LayerRing slot per archived block (>=0:
+  // bound to slot % n_slots; <0: assigned by archived-block parity skipping resident nodes).
+  int weight_buffer_slot = -1;
+  // Section 5 item b: layer carries a last-only head stage (runs once on last sub-pass of a layer-major group).
+  bool has_head_last_only = false;
   // Weight residence: streamed per use (with a buffer pool), read from disk,
   // staged through pageable host memory, and the L2-quoted move sizes. The
   // quoted sizes are optional: an engaged quote carries the bytes; a missing
@@ -240,6 +269,19 @@ struct WorkStage {
   bool waits_for_weight_buffer = false;   // weight streaming: waits for a free buffer slot
   bool releases_weight_buffer = false;    // weight streaming: releases the slot when GPU use ends
   bool waits_for_prev_layer_gpu = false;  // chains to the previous layer's GPU completion
+  // Section 5 item a: fixed LayerRing slot binding (>=0: bound slot; <0: archived-block parity)
+  // and pageable host-bounce synchronization (waits on prior slot.uploaded before bounce copy).
+  int weight_buffer_slot = -1;
+  bool needs_host_bounce = false;
+  // Section 5 item b: last-only head stage executes only on the final sub-pass of a layer-major group.
+  bool is_head_last_only = false;
+  // Section 5 item d: StagingRing<3> held projection upload and release (distinct from LayerRing).
+  bool is_expert_hold_upload = false;
+  int expert_hold_slot = -1;          // 0=gate(/gate|up), 1=down, 2=separate up
+  bool releases_expert_hold = false;
+  uint8_t expert_hold_release_mask = 0;  // bitmask of StagingRing<3> slots released (1<<0, 1<<1, 1<<2)
+  // Section 5 item c: merge stage preserves stable router-slot order.
+  bool stable_merge_order = false;
   // Explicit cross-pass / grouping identity (L3 uses ONLY these, never
   // stage_id strings): weight-upload groups stream once, attention segments
   // read the previous pass's KV, and kv_writeback provides it for the next.
@@ -280,6 +322,18 @@ struct LayerWork {
   double cpu_ram_kv_bytes = 0;
   // Per-expert rows carried for inspection and tests.
   std::vector<double> rows_per_expert;
+  // Section 5 items c & d: inspectable MoE pair conservation and projection bytes.
+  double moe_hot_pairs = 0;
+  double moe_gpu_cold_pairs = 0;
+  double moe_cpu_cold_pairs = 0;
+  double moe_gpu_cold_bytes = 0;
+  double moe_cpu_cold_bytes = 0;
+  double moe_mailbox_bytes = 0;
+  ColdExpertAccessMode cold_access_mode = ColdExpertAccessMode::route_gather;
+  double moe_staged_gate_bytes = 0;
+  double moe_staged_up_bytes = 0;
+  double moe_staged_down_bytes = 0;
+  int moe_cold_backing_pages = 0;
   // Validity: model inputs that are incomplete or out of range refuse cleanly
   // here (valid = false with an explicit error) so L3 never prices them.
   bool valid = true;

@@ -45,11 +45,12 @@ struct PassShape {
   int context_pos = 0;  // first row's context position (single); 0 (fused_decode)
   int rows = 0;         // rows this pass computes
   WorkPhase phase = WorkPhase::prefill;
+  int group_id = 0;     // outer invocation / forward_layer_major group boundary (drains when group_id changes)
   std::span<const RequestShape> requests{};  // non-empty only on fused_decode
 
   bool operator==(const PassShape& o) const {
     if (context_pos != o.context_pos || rows != o.rows || phase != o.phase ||
-        requests.size() != o.requests.size()) {
+        group_id != o.group_id || requests.size() != o.requests.size()) {
       return false;
     }
     for (size_t i = 0; i < requests.size(); ++i) {

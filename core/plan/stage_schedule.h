@@ -43,6 +43,44 @@ struct ChunkView {
   int rows = 0;
   const std::vector<interfaces::LayerWork>* layers = nullptr;  // per-layer work for THIS chunk
   int chunk = 0;
+  int group_id = 0;  // outer invocation / forward_layer_major group boundary
+};
+
+// Section 5 item e: explicit labeling of how concurrent host RAM users are modeled.
+enum class RamContentionMode {
+  joint_measured_rates = 0,     // class-specific concurrent CPU+DMA / H2D+D2H measured rates
+  aggregate_bandwidth_cap = 1,  // single aggregate shared_ram_bytes_per_ms capacity cap
+  conservative_serialized = 2,  // conservative serialized score when concurrency is unmeasured
+};
+
+const char* ram_contention_mode_name(RamContentionMode mode) noexcept;
+
+// Optional per-stage scheduled timeline record (populated only when trace is requested).
+struct ScheduledEventTrace {
+  int layer = -1;
+  int chunk = -1;
+  int group_id = 0;
+  int stage_idx = -1;
+  std::string stage_id;
+  interfaces::WorkStage::Device device = interfaces::WorkStage::Device::gpu;
+  int slot = -1;
+  double start_ms = 0;
+  double end_ms = 0;
+  double bytes = 0;
+  bool is_weight_upload = false;
+  bool is_expert_hold = false;
+  bool is_exposed_transfer = false;
+  bool operator==(const ScheduledEventTrace&) const = default;
+};
+
+// Recorded simultaneous RAM overlap interval under joint_measured_rates.
+struct RamOverlapInterval {
+  double start_ms = 0;
+  double end_ms = 0;
+  bool cpu_active = false;
+  bool h2d_active = false;
+  bool d2h_active = false;
+  bool operator==(const RamOverlapInterval&) const = default;
 };
 
 struct PhasePrice {
@@ -52,7 +90,14 @@ struct PhasePrice {
   double noise_ms = 0;  // sum over priced stages of min-max spread of the measured points read
   bool has_estimates = false;
   bool all_proven = true;  // every stage priced by a matched sample or a proven bound
+  RamContentionMode ram_contention_mode = RamContentionMode::conservative_serialized;
+  int dense_hold_count = 0;
+  int expert_hold_count = 0;
+  int head_exec_count = 0;
+  int group_drain_count = 0;
   std::vector<StageTimeBound> stage_time_bounds;
+  std::vector<ScheduledEventTrace> events;
+  std::vector<RamOverlapInterval> ram_overlaps;
 };
 
 // Reusable caller-owned scratch for zero-allocation stage scheduling.
@@ -72,6 +117,8 @@ struct ScheduleScratch {
     int ctx_hi = 0;
     int chunk_rows = 0;
     int seq = 0;
+    int assigned_slot = -1;  // fixed LayerRing or StagingRing<3> slot (-1 if none)
+    bool is_last_subpass_in_group = true;
   };
   struct ItemKey {
     int layer = 0;
@@ -112,8 +159,12 @@ struct ScheduleScratch {
   std::vector<int> prev_layer_gpu_nodes;
   // Scheduler working arrays.
   std::vector<double> slot_free;
+  std::vector<double> slot_uploaded;
+  double expert_slot_free[3] = {0, 0, 0};
   std::vector<RamInterval> ram_used;
+  std::vector<double> starts;
   std::vector<double> ends;
+  std::vector<int> crit_pred;
   std::vector<char> done;
   std::vector<std::pair<ItemKey, double>> layer_chunk_gpu;
   std::vector<std::tuple<int, int, int>> held;
@@ -157,8 +208,11 @@ struct ScheduleScratch {
     prev_layer_gpu_offsets.reserve(max_items + 1);
     prev_layer_gpu_nodes.reserve(max_items);
     slot_free.reserve(max_slots);
+    slot_uploaded.reserve(max_slots);
     ram_used.reserve(std::max(max_items * 2, min_ram_intervals));
+    starts.reserve(max_items);
     ends.reserve(max_items);
+    crit_pred.reserve(max_items);
     done.reserve(max_items);
     layer_chunk_gpu.reserve(max_items);
     held.reserve(max_items);
@@ -246,7 +300,9 @@ struct StreamingSchedule {
   double noise_ms = 0;
   bool vertical = false;
   bool ram_shared = true;
+  RamContentionMode ram_mode = RamContentionMode::conservative_serialized;
   double ram_bandwidth = 0;
+  int archived_slot_cursor = 0;
   int total_rows = 0;
   int phase_ctx = 0;
   int cpu_threads = 1;
@@ -332,6 +388,7 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const OffloadPlan&
                         const TimeSource* time_source = nullptr,
                         ScheduleScratch* scratch = nullptr,
                         bool collect_bounds = false,
-                        const std::string* precomputed_pkey = nullptr);
+                        const std::string* precomputed_pkey = nullptr,
+                        bool collect_trace = false);
 
 }  // namespace flyx::plan
