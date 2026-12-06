@@ -205,10 +205,9 @@ struct RejectedCandidate {
 };
 
 // One timing anomaly: a wider width slower per row than a narrower one in the
-// same scope (unphysical: less amortization must not cost more a row), or a
-// formula-vs-measurement gap on a matching sample (the ranking uses the
-// measurement; the gap is recorded to locate the slow step). Either is a
-// diagnosis flag only and never changes the order.
+// same scope (unphysical: less amortization must not cost more a row).
+// Diagnosis flag only, never changes the order. Formula-vs-measurement gaps
+// are a separate diagnostic below.
 struct WiderIsSlower {
   std::string scope;
   std::string candidate_id;  // the placement or candidate compared
@@ -217,15 +216,33 @@ struct WiderIsSlower {
   int wider_rows = 0;
   double narrower_ms_per_row = 0;
   double wider_ms_per_row = 0;
-  std::string stage_id;  // formula-gap anomalies: the mismatching stage
-  double formula_ms = 0;
-  double measured_ms = 0;
-  bool is_formula_gap = false;
   bool operator==(const WiderIsSlower&) const = default;
 };
 
-// Everything one rank_candidates call prices.
+// Measured vs formula gap at the same width: the ranking uses the
+// measurement; the gap is recorded with the measured spread as the bound to
+// locate the slow step. Diagnosis only, never changes the order. With
+// < 2 samples there is no verdict: only the ratio is reported.
+struct MeasuredTimeDiffersFromFormula {
+  std::string scope;
+  std::string candidate_id;
+  std::optional<int> pass_pos;
+  std::string stage_id;  // the mismatching stage (or "layer:N" / "pass")
+  double formula_ms = 0;
+  double measured_ms = 0;
+  double ratio = 0;  // measured_ms / formula_ms
+  double spread_ms = 0;
+  int sample_count = 0;
+  bool has_verdict = false;  // true only where >= 2 samples and outside spread
+  bool operator==(const MeasuredTimeDiffersFromFormula&) const = default;
+};
+
+// Everything one rank_candidates call prices. HardwareSpecs (uniform
+// hardware rates, measured uniformly for every model) and SpeedTable (scoped
+// measured stage times only) are separate inputs: formulas in
+// models/layer_work.* produce work, L3 divides work / speed in order.
 struct RankInputs {
+  HardwareSpecs hardware;
   SpeedTable speed;
   std::vector<CandidateQuote> candidates;  // L2 fake quotes in PR1
   RequestWork workload;
@@ -243,7 +260,8 @@ struct RankInputs {
 // priced pass and never split into per-layer GPU time.
 std::vector<OffloadCandidate> rank_candidates(const RankInputs& in,
                                               std::vector<RejectedCandidate>* refused = nullptr,
-                                              std::vector<WiderIsSlower>* anomalies = nullptr);
+                                              std::vector<WiderIsSlower>* wider = nullptr,
+                                              std::vector<MeasuredTimeDiffersFromFormula>* formula_gaps = nullptr);
 
 // "Next stretch" anti-flap: switch only where the conservative net saving is
 // positive. incremental_return_ms excludes any return cost already inside
@@ -269,7 +287,9 @@ SwitchSaving evaluate_switch(int remaining_tokens, double stay_ms, double switch
 // One proven linear cost piece of a candidate over an exact prompt interval:
 // the offline-built lower-envelope segment [prompt_lo, prompt_hi] with THAT
 // interval's own proven cost model and authorization. Authorization never
-// bleeds across intervals: each piece carries its own flag.
+// bleeds across intervals: each piece carries its own flag. Each piece is
+// bound to its originating input key (cpu_threads, hardware, gates,
+// workload remainder, current placement) and quote authority at ranking time.
 struct CandidateCostPiece {
   std::string candidate_id;
   uint64_t quote_epoch = 0;
@@ -283,17 +303,29 @@ struct CandidateCostPiece {
   double per_row_ms = 0;  // prefill per prompt row at build
   bool has_estimates = false;
   bool authorized_for_execution = false;
+  // Originating key (bound at ranking time, verified at build).
+  int cpu_threads = 0;
+  uint64_t speed_table_version = 0;
+  HardwareSpecs hardware;
+  SpeedLimits gates;
+  RequestWork workload;  // remainder anchor (prompt_rows ignored: piece covers a range)
+  Placement current_placement;
+  bool has_current = false;
 };
 
 // The L3 lookup table: an immutable, bucketed set of exact lower-envelope
 // intervals built offline from exact rank_candidates evaluations. Built for
-// ONE speed-table version, ONE live ledger epoch, and the exact prompt range
-// [min_prompt_rows, max_prompt_rows]: a 101-row table refuses prompt_rows
-// 102 and 199. Every entry entering the table must share the EXACT same
-// quote_epoch > 0 (and a non-empty quote_id): mixed epochs or epoch == 0
-// make the table invalid.
+// ONE speed-table version, ONE hardware (uniform rates), ONE live ledger
+// epoch, and the exact prompt range [min_prompt_rows, max_prompt_rows]: a
+// 101-row table refuses prompt_rows 102 and 199. Every entry entering the
+// table must share the EXACT same quote_epoch > 0 (and a non-empty
+// quote_id): mixed epochs or epoch == 0 make the table invalid. The table
+// also binds the originating input key (cpu_threads, hardware, gates,
+// workload remainder, current placement): a lookup with a different key
+// never reuses it.
 struct BestCandidateTable {
   uint64_t speed_table_version = 0;
+  HardwareSpecs hardware;
   uint64_t quote_epoch = 0;
   Placement current_placement;
   bool has_current = false;
@@ -330,10 +362,19 @@ inline constexpr int kPickMaxSteps = 32;  // fixed lookup bound (never a full sc
 // One offline evaluation point: the prompt length a rank_candidates run was
 // priced at, and its ranked output. The table keeps each run's own exact
 // whole_ms, quote_id, authorization, and estimates: nothing interpolates
-// between runs.
+// between runs. Each run is bound to its originating input key (cpu_threads,
+// hardware, gates, workload remainder, current placement) and quote authority
+// at ranking time; building verifies the key rather than relabeling it.
 struct RankedRun {
   int prompt_rows = 0;
   std::vector<OffloadCandidate> ranked;
+  int cpu_threads = 0;
+  uint64_t speed_table_version = 0;
+  HardwareSpecs hardware;
+  SpeedLimits gates;
+  RequestWork workload;
+  Placement current_placement;
+  bool has_current = false;
 };
 
 // Builds the table from one exact offline evaluation: an exact table ONLY
@@ -367,6 +408,7 @@ struct PickQuery {
   bool has_current = false;
   int cpu_threads = 1;
   uint64_t speed_table_version = 0;
+  HardwareSpecs hardware;
   uint64_t quote_epoch = 0;
 };
 

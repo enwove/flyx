@@ -135,13 +135,23 @@ nlohmann::ordered_json timing_anomaly_json(const plan::WiderIsSlower& a) {
                            {"narrower_rows", a.narrower_rows},
                            {"wider_rows", a.wider_rows},
                            {"narrower_ms_per_row", a.narrower_ms_per_row},
-                           {"wider_ms_per_row", a.wider_ms_per_row},
-                           {"stage_id", a.stage_id},
-                           {"formula_ms", a.formula_ms},
-                           {"measured_ms", a.measured_ms},
-                           {"is_formula_gap", a.is_formula_gap}};
+                           {"wider_ms_per_row", a.wider_ms_per_row}};
   j["candidate_id"] = a.candidate_id;
   j["pass_pos"] = a.pass_pos ? nlohmann::ordered_json(*a.pass_pos) : nlohmann::ordered_json(nullptr);
+  return j;
+}
+
+nlohmann::ordered_json formula_gap_json(const plan::MeasuredTimeDiffersFromFormula& d) {
+  nlohmann::ordered_json j{{"scope", d.scope},
+                           {"stage_id", d.stage_id},
+                           {"formula_ms", d.formula_ms},
+                           {"measured_ms", d.measured_ms},
+                           {"ratio", d.ratio},
+                           {"spread_ms", d.spread_ms},
+                           {"sample_count", d.sample_count},
+                           {"has_verdict", d.has_verdict}};
+  j["candidate_id"] = d.candidate_id;
+  j["pass_pos"] = d.pass_pos ? nlohmann::ordered_json(*d.pass_pos) : nlohmann::ordered_json(nullptr);
   return j;
 }
 
@@ -732,6 +742,11 @@ std::string plan_record_text(const PlanRecord& r) {
                   static_cast<unsigned long long>(r.wider_is_slower.size()));
     s += buf;
   }
+  if (!r.measured_time_differs_from_formula.empty()) {
+    std::snprintf(buf, sizeof(buf), " | candidate formula gaps %llu",
+                  static_cast<unsigned long long>(r.measured_time_differs_from_formula.size()));
+    s += buf;
+  }
   return s;
 }
 
@@ -795,8 +810,8 @@ std::string plan_record_json(const PlanRecord& r, bool compact) {
                   {"prompt_ms", p.prompt_ms}, {"memory_bytes", p.memory_bytes}, {"fits", p.fits}});
   j["prompt_plans"] = pp;
   // The selector's fields stay out of the default record until they carry
-  // data: an empty top_candidates/rejected_candidates/wider_is_slower emits no key, so the default
-  // telemetry payload is unchanged while the load path has not wired the selector.
+  // data: empty top_candidates/rejected_candidates/wider_is_slower/measured_time_differs_from_formula
+  // emit no key, so the default telemetry payload is unchanged while the load path has not wired the selector.
   if (!r.top_candidates.empty()) {
     nlohmann::ordered_json candidates = nlohmann::ordered_json::array();
     for (const auto& p : r.top_candidates) candidates.push_back(offload_candidate_json(p));
@@ -812,6 +827,11 @@ std::string plan_record_json(const PlanRecord& r, bool compact) {
     nlohmann::ordered_json anomalies = nlohmann::ordered_json::array();
     for (const auto& a : r.wider_is_slower) anomalies.push_back(timing_anomaly_json(a));
     j["wider_is_slower"] = anomalies;
+  }
+  if (!r.measured_time_differs_from_formula.empty()) {
+    nlohmann::ordered_json gaps = nlohmann::ordered_json::array();
+    for (const auto& d : r.measured_time_differs_from_formula) gaps.push_back(formula_gap_json(d));
+    j["measured_time_differs_from_formula"] = gaps;
   }
   if (compact) {
     // The current placement, the pick, and each decode path's fastest feasible candidate.

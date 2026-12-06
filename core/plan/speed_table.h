@@ -38,13 +38,15 @@ enum class WorkPhase { prefill = 0, decode = 1 };
 
 // One staged sample for measured_stage_ms: the measured time of the step(s)
 // it declares, matched only where phase, device, precision, kernel,
-// placement, context range, rows range, timing boundary, and layer all agree.
+// placement, context range, rows range, timing boundary, execution shape
+// (rows, threads, dtype, kernel), covered devices/kernels, and layer all
+// agree. An empty kernel never matches anything.
 struct MeasuredStageSample {
   WorkPhase phase = WorkPhase::prefill;
   flyx_dtype precision = FLYX_DT_BF16;
   std::string make_placement_id;  // the placement id this measurement applies to
   interfaces::WorkStage::Device device = interfaces::WorkStage::Device::gpu;
-  std::string kernel;
+  std::string kernel;  // block kernel identity (non-empty; empty matches nothing)
   int min_context_pos = 0;
   int max_context_pos = 0;  // the context range: a short-context sample never matches a long stage
   int min_rows = 0;
@@ -54,8 +56,20 @@ struct MeasuredStageSample {
   // 1 entry for a single-stage sample; several for a whole-layer sample whose
   // declared stages are replaced ONCE collectively (never double-counted).
   std::vector<std::string> covered_stages;
+  // Covered devices/kernels parallel to covered_stages: every covered stage's
+  // device and kernel must match the corresponding entry (empty matches
+  // nothing). Binds the elapsed time to its covered devices and kernels.
+  std::vector<interfaces::WorkStage::Device> covered_devices;
+  std::vector<std::string> covered_kernels;
+  // Execution shape the sample was measured at: rows (via min/max_rows),
+  // threads, dtype (via precision), kernel (above). A sample never reuses
+  // across mismatched threads/dtype/kernel/device.
+  int cpu_threads = 1;
   double ms = 0;
   int sample_count = 0;
+  // Measured spread of repeated samples for this entry: the comparison bound
+  // for formula-vs-measurement diagnosis. With < 2 samples there is no bound.
+  double spread_ms = 0;
   std::string scope;
   // Proven conservative bound: an explicit proof that the stage (or block)
   // completes within ms. Like a measured sample, it authorizes execution;
@@ -80,11 +94,16 @@ struct PcieRates {
   SpeedTableValue at(bool h2d, bool pinned, double bytes, bool* interpolated = nullptr) const;
 };
 
-// Nominal hardware for SpeedTable::nominal_estimate: device physics the table
-// is estimated from before boot measurement replaces it.
+// Nominal hardware for uniform rates: device physics measured uniformly for
+// every model, separate from scoped stage timings. L3 takes both as separate
+// inputs (HardwareSpecs for uniform rates, SpeedTable for scoped samples)
+// and computes work / speed in execution order.
 struct HardwareSpecs {
   double vram_bytes_per_ms = 0;
   double ram_bytes_per_ms = 0;
+  // Concurrent host-RAM bandwidth (shared by CPU compute, PCIe copies, host
+  // staging). 0/unknown: L3 serializes all host-RAM users on one timeline.
+  double shared_ram_bytes_per_ms = 0;
   double gpu_flops_per_ms = 0;  // at weight_dtype_precision below
   int gpu_flops_dtype = FLYX_DT_BF16;
   double cpu_flops_per_ms = 0;  // per thread, at cpu_flops_dtype
@@ -98,36 +117,19 @@ struct HardwareSpecs {
   double copy_start_ms = -1;    // < 0: unknown
   double sync_ms = -1;          // < 0: unknown
   double graph_capture_ms = -1;  // < 0: unknown
+  bool operator==(const HardwareSpecs&) const = default;
 };
 
 struct SpeedTable {
   uint64_t version = 0;
-  SpeedTableValue vram_bytes_per_ms;
-  // GPU compute by weight/compute dtype.
-  std::map<int32_t, SpeedTableValue> gpu_flops_per_ms;
-  SpeedTableValue ram_bytes_per_ms;
-  // CPU compute by (dtype, threads).
-  std::map<std::pair<int32_t, int>, SpeedTableValue> cpu_flops_per_ms;
-  PcieRates pcie_bytes_per_ms;
-  SpeedTableValue disk_read_bytes_per_ms;
-  // Fixed costs: unknown until boot measurement (PR3) unless given.
-  SpeedTableValue copy_start_ms;
-  SpeedTableValue sync_ms;
-  SpeedTableValue graph_capture_ms;
-  // Staged samples collected while running (empty in PR1, filled in PR3).
+  // Staged samples collected while running (empty in PR1, filled in PR3):
+  // scoped measured stage times only. Uniform hardware rates live solely in
+  // HardwareSpecs (separate input); L3 computes work / speed in order.
   std::vector<MeasuredStageSample> measured_stage_ms;
-  // Concurrent host-RAM bandwidth (shared by CPU compute, PCIe copies, host
-  // staging). Unknown by default: L3 then serializes all host-RAM users on
-  // one timeline.
-  SpeedTableValue shared_ram_bytes_per_ms;
 
-  // Physics-estimate table from device nominals. Rates are labeled
-  // physics_estimate; copy_start_ms, sync_ms, graph_capture_ms stay unknown
-  // unless HardwareSpecs gives them explicitly.
+  // Physics-estimate table version: uniform rates come from HardwareSpecs
+  // directly, so this only stamps the version. Kept for RankInputs keying.
   static SpeedTable nominal_estimate(const HardwareSpecs& hw);
-
-  SpeedTableValue gpu_flops(int32_t dtype) const;
-  SpeedTableValue cpu_flops(int32_t dtype, int threads) const;
 };
 
 // Logical bytes of one element of a dtype (weights and activations).

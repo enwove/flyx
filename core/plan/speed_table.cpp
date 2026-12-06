@@ -116,61 +116,12 @@ SpeedTableValue PcieRates::at(bool h2d, bool pinned, double bytes, bool* interpo
 }
 
 SpeedTable SpeedTable::nominal_estimate(const HardwareSpecs& hw) {
+  (void)hw;
+  // Uniform rates live in HardwareSpecs directly; the scoped table carries
+  // only version + samples. Nominal construction only stamps the version.
   SpeedTable s;
   s.version = 1;
-  s.vram_bytes_per_ms = physics(hw.vram_bytes_per_ms, "device-nominal");
-  s.ram_bytes_per_ms = physics(hw.ram_bytes_per_ms, "device-nominal");
-  if (finite_positive(hw.gpu_flops_per_ms))
-    s.gpu_flops_per_ms[hw.gpu_flops_dtype] = physics(hw.gpu_flops_per_ms, "device-nominal");
-  if (finite_positive(hw.cpu_flops_per_ms) && hw.cpu_threads > 0) {
-    // HardwareSpecs carries the per-thread rate: the single-thread entry
-    // prices one expert's item, the scaled entry the whole pool.
-    s.cpu_flops_per_ms[{hw.cpu_flops_dtype, 1}] = physics(hw.cpu_flops_per_ms, "device-nominal");
-    if (hw.cpu_threads != 1)
-      s.cpu_flops_per_ms[{hw.cpu_flops_dtype, hw.cpu_threads}] =
-          physics(hw.cpu_flops_per_ms * double(hw.cpu_threads), "device-nominal");
-  }
-  // A nominal single rate serves every size on its lane; sized copies are
-  // labeled interpolated where they differ from the anchor.
-  if (finite_positive(hw.pcie_h2d_bytes_per_ms)) {
-    PcieRates::Point anchor{1 << 20, physics(hw.pcie_h2d_bytes_per_ms, "device-nominal")};
-    if (hw.pcie_pinned) {
-      s.pcie_bytes_per_ms.h2d_pinned.push_back(anchor);
-    } else {
-      s.pcie_bytes_per_ms.h2d_pageable.push_back(anchor);
-    }
-  }
-  if (finite_positive(hw.pcie_d2h_bytes_per_ms)) {
-    PcieRates::Point anchor{1 << 20, physics(hw.pcie_d2h_bytes_per_ms, "device-nominal")};
-    if (hw.pcie_pinned) {
-      s.pcie_bytes_per_ms.d2h_pinned.push_back(anchor);
-    } else {
-      s.pcie_bytes_per_ms.d2h_pageable.push_back(anchor);
-    }
-  }
-  s.disk_read_bytes_per_ms = physics(hw.disk_read_bytes_per_ms, "device-nominal");
-  if (hw.copy_start_ms >= 0) {
-    s.copy_start_ms = physics(hw.copy_start_ms, "given");
-    s.copy_start_ms.counted_by = TimeCountedBy::physics_estimate;
-  }
-  if (hw.sync_ms >= 0) s.sync_ms = physics(hw.sync_ms, "given");
-  if (hw.graph_capture_ms >= 0) s.graph_capture_ms = physics(hw.graph_capture_ms, "given");
   return s;
-}
-
-SpeedTableValue SpeedTable::gpu_flops(int32_t dtype) const {
-  const auto it = gpu_flops_per_ms.find(dtype);
-  if (it != gpu_flops_per_ms.end()) return it->second;
-  return unknown();
-}
-
-SpeedTableValue SpeedTable::cpu_flops(int32_t dtype, int threads) const {
-  const auto it = cpu_flops_per_ms.find({dtype, threads});
-  if (it != cpu_flops_per_ms.end()) return it->second;
-  // Fall back to the single-thread rate scaled linearly only where the table
-  // measured it: PR1 tables hold the exact (dtype, threads) entry, so any
-  // other key is unknown rather than scaled.
-  return unknown();
 }
 
 }  // namespace flyx::plan

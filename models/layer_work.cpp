@@ -52,6 +52,7 @@ int add_stage(interfaces::LayerWork& out, const char* id, WorkStage::Device dev,
               flyx_dtype prec) {
   WorkStage s;
   s.stage_id = id;
+  s.kernel = id;  // kernel identity is explicit and never empty: matching requires equality
   s.device = dev;
   s.precision = prec;
   s.bytes = bytes;
@@ -85,12 +86,15 @@ int work_weight_upload(WorkContext& ctx) {
   if (in.placement.weight_on_disk) {
     const double disk_bytes = *in.placement.disk_read_bytes;
     const int disk = add_stage(out, "weight_disk", WorkStage::Device::disk, disk_bytes, 0, in.shape.weight_dtype);
+    out.stages[size_t(disk)].is_weight_upload_group = true;
     const double staging_bytes = *in.placement.host_staging_bytes;
     const int staging =
         add_stage(out, "weight_host_stage", WorkStage::Device::host_ram_stage, staging_bytes, 0, in.shape.weight_dtype);
+    out.stages[size_t(staging)].is_weight_upload_group = true;
     out.stages[size_t(staging)].depends_on.push_back(disk);
     const double up_bytes = *in.placement.weight_upload_bytes;
     upload_idx = add_stage(out, "weight_upload", WorkStage::Device::pcie_h2d, up_bytes, 0, in.shape.weight_dtype);
+    out.stages[size_t(upload_idx)].is_weight_upload_group = true;
     out.stages[size_t(upload_idx)].pinned_host = !in.placement.weight_pageable_host;
     out.stages[size_t(upload_idx)].needs_copy_start = up_bytes > 0;
     out.stages[size_t(upload_idx)].waits_for_weight_buffer = true;
@@ -98,6 +102,7 @@ int work_weight_upload(WorkContext& ctx) {
   } else {
     const double up_bytes = *in.placement.weight_upload_bytes;
     upload_idx = add_stage(out, "weight_upload", WorkStage::Device::pcie_h2d, up_bytes, 0, in.shape.weight_dtype);
+    out.stages[size_t(upload_idx)].is_weight_upload_group = true;
     out.stages[size_t(upload_idx)].pinned_host = !in.placement.weight_pageable_host;
     out.stages[size_t(upload_idx)].needs_copy_start = up_bytes > 0;
     out.stages[size_t(upload_idx)].waits_for_weight_buffer = true;
@@ -176,14 +181,22 @@ AttnTraffic gqa_traffic(const interfaces::LayerWorkInput& in, const interfaces::
   const int host_n = distinct - dev_n;
   const int cpu_in_dev = std::max(0, std::min(dev_hi, ce_seg) - std::max(t.read_lo, cb_seg));
   const int cpu_in_host = std::max(0, std::min(t.read_hi, ce_seg) - std::max(dev_hi, cb_seg));
+  // Device and host partitions are computed independently: a device-only
+  // observation never skips or zeroes the host computation (and vice versa).
+  // The tiled formulas below are the host estimate independent of any device
+  // observation.
+  const int q_tile = in.shape.attention_q_tile_rows > 0 ? in.shape.attention_q_tile_rows : r;
+  const double tiles = double((r + q_tile - 1) / q_tile);
+  const double device_formula = tiles * double(dev_n - cpu_in_dev);
+  const double host_formula = tiles * double(host_n - cpu_in_host);
   if (in.placement.measured_tile_positions && *in.placement.measured_tile_positions >= 0) {
     t.device_read = *in.placement.measured_tile_positions;
   } else {
-    const int q_tile = in.shape.attention_q_tile_rows > 0 ? in.shape.attention_q_tile_rows : r;
-    const double tiles = double((r + q_tile - 1) / q_tile);
-    t.device_read = tiles * double(dev_n - cpu_in_dev);
-    t.host_read = tiles * double(host_n - cpu_in_host);
+    t.device_read = device_formula;
   }
+  // Host-mapped traffic is always computed from geometry, never zeroed by a
+  // device-only observation.
+  t.host_read = host_formula;
   if (in.placement.measured_cpu_positions && *in.placement.measured_cpu_positions >= 0) {
     t.cpu_read_pos = *in.placement.measured_cpu_positions;
   } else {
@@ -225,6 +238,7 @@ int emit_attention_tail(WorkContext& ctx, int front, int index, const AttnTraffi
     cpu = add_stage(out, "attn_cpu", WorkStage::Device::cpu, double(cpu_pos) * kv_row,
                     4.0 * cpu_pairs * double(nh) * double(hd), in.shape.compute_dtype);
     out.stages[size_t(cpu)].needs_sync = true;
+    out.stages[size_t(cpu)].reads_prior_pass_kv = true;
     if (d2h >= 0) out.stages[size_t(cpu)].depends_on.push_back(d2h);
   }
   // Host-mapped KV the GPU reads over PCIe H2D.
@@ -239,6 +253,7 @@ int emit_attention_tail(WorkContext& ctx, int front, int index, const AttnTraffi
   if (gpu_pairs > 0 || cpu_pairs == 0) {
     gpu = add_stage(out, "attn_gpu", WorkStage::Device::gpu, tiled_gpu_kv + 2.0 * double(r) * double(H) * ctx.cb,
                     4.0 * gpu_pairs * double(nh) * double(hd), in.shape.compute_dtype);
+    out.stages[size_t(gpu)].reads_prior_pass_kv = true;
     out.stages[size_t(gpu)].depends_on.push_back(front);
     if (index >= 0) out.stages[size_t(gpu)].depends_on.push_back(index);
     if (kv_host >= 0) out.stages[size_t(gpu)].depends_on.push_back(kv_host);
@@ -277,9 +292,22 @@ int work_gqa_attention(WorkContext& ctx, int dep) {
   const AttnTraffic t = gqa_traffic(in, dims);
   out.gpu_attention_pairs = t.gpu_pairs;
   out.cpu_attention_pairs = t.cpu_pairs;
-  if ((in.placement.measured_tile_positions && *in.placement.measured_tile_positions >= 0) ||
-      (in.placement.measured_cpu_positions && *in.placement.measured_cpu_positions >= 0)) {
+  // Partitioned counts: device observes only its own side, host only its
+  // own. A device-only observation never tags the host measured (and vice
+  // versa). The combined pattern is measured only where both are measured.
+  const bool dev_measured =
+      (in.placement.measured_tile_positions && *in.placement.measured_tile_positions >= 0);
+  const bool host_measured =
+      (in.placement.measured_cpu_positions && *in.placement.measured_cpu_positions >= 0);
+  out.device_access_counted_by =
+      dev_measured ? interfaces::BytesCountedBy::measurement : interfaces::BytesCountedBy::backend_formula;
+  out.host_access_counted_by =
+      host_measured ? interfaces::BytesCountedBy::measurement : interfaces::BytesCountedBy::backend_formula;
+  if (out.device_access_counted_by == interfaces::BytesCountedBy::measurement &&
+      out.host_access_counted_by == interfaces::BytesCountedBy::measurement) {
     out.access_pattern_counted_by = interfaces::BytesCountedBy::measurement;
+  } else {
+    out.access_pattern_counted_by = interfaces::BytesCountedBy::backend_formula;
   }
 
   // Projection weights: the gate doubles q's rows where the block carries one.
@@ -293,6 +321,7 @@ int work_gqa_attention(WorkContext& ctx, int dep) {
   int front = add_stage(out, "attn_qkv", WorkStage::Device::gpu, qkv_bytes + 2.0 * double(r) * double(H) * ctx.cb,
                         2.0 * double(r) * qkv_params, in.shape.compute_dtype);
   out.stages[size_t(front)].waits_for_prev_layer_gpu = true;
+  out.stages[size_t(front)].reads_prior_pass_kv = true;
   chain_after(out, front, dep);
 
   emit_attention_tail(ctx, front, -1, t, kv_row);
@@ -316,6 +345,7 @@ int work_gqa_attention(WorkContext& ctx, int dep) {
   const double kv_new_bytes = double(r) * kv_row;
   out.kv_writeback_bytes = kv_new_bytes;
   int wback = add_stage(out, "kv_writeback", WorkStage::Device::gpu, kv_new_bytes, 0, in.shape.kv_dtype);
+  out.stages[size_t(wback)].writes_kv_for_next_pass = true;
   if (in.placement.write_kv_to_host) {
     out.stages[size_t(wback)].device = WorkStage::Device::pcie_d2h;
     out.stages[size_t(wback)].needs_copy_start = kv_new_bytes > 0;
@@ -370,13 +400,18 @@ int work_qsa_attention(WorkContext& ctx, int dep) {
   // Per-tile distinct QSA read traffic. The sink range [0, sink_take) is
   // partitioned directly; E_nonsink (the union-of-groups estimate) is
   // partitioned across [sink_take, avail) by exact CPU / GPU-device /
-  // GPU-host fractions. Tagged estimate unless explicit measured positions
-  // are supplied. Never subtracts untiled CPU counts from tiled reads.
+  // GPU-host fractions. Device and host partitions are computed
+  // independently: a device-only observation never skips or zeroes the host
+  // computation (and vice versa). Device tags measurement only where its own
+  // observation supplied it; host tags measurement only where its own
+  // observation supplied it. The combined pattern is measurement only where
+  // BOTH are measured.
   double device_read = 0, host_read = 0, cpu_read_pos = 0;
-  if (in.placement.measured_tile_positions && *in.placement.measured_tile_positions >= 0) {
-    device_read = *in.placement.measured_tile_positions;
-    out.access_pattern_counted_by = interfaces::BytesCountedBy::measurement;
-  } else if (group > 0) {
+  // Union estimates computed independently of any observation (host side
+  // never zeroed by a device-only observation).
+  double union_device = 0, union_host = 0, union_cpu = 0;
+  bool union_ran = false;
+  if (group > 0) {
     const int q_tile = in.shape.attention_q_tile_rows > 0 ? in.shape.attention_q_tile_rows : r;
     for (int t = 0; t < r; t += q_tile) {
       const int c = p + t;
@@ -406,31 +441,69 @@ int work_qsa_attention(WorkContext& ctx, int dep) {
                    double(nonsink_len);
       }
       const double host_frac = std::max(0.0, 1.0 - cpu_frac - dev_frac);
-      cpu_read_pos += cpu_sink_t + e_nonsink * cpu_frac;
-      device_read += std::max(0.0, dev_sink_t) + e_nonsink * dev_frac;
-      host_read += std::max(0.0, host_sink_t) + e_nonsink * host_frac;
+      union_cpu += cpu_sink_t + e_nonsink * cpu_frac;
+      union_device += std::max(0.0, dev_sink_t) + e_nonsink * dev_frac;
+      union_host += std::max(0.0, host_sink_t) + e_nonsink * host_frac;
     }
-    out.access_pattern_counted_by = interfaces::BytesCountedBy::estimate;
+    union_ran = true;
+  }
+  const bool dev_observed =
+      (in.placement.measured_tile_positions && *in.placement.measured_tile_positions >= 0);
+  const bool host_observed =
+      (in.placement.measured_cpu_positions && *in.placement.measured_cpu_positions >= 0);
+  if (dev_observed) {
+    device_read = *in.placement.measured_tile_positions;
+  } else if (union_ran) {
+    device_read = union_device;
   } else {
     // Degenerate QSA (group <= 0): reads are the sink prefix only, tiled.
     const int s = std::min(sink, p + r);
     const int q_tile = in.shape.attention_q_tile_rows > 0 ? in.shape.attention_q_tile_rows : r;
     const double tiles = double((r + q_tile - 1) / q_tile);
     device_read = tiles * overlap_len(0, s, 0, gpu_kv);
+  }
+  // Host partition computed independently, never zeroed by a device-only
+  // observation.
+  if (union_ran) {
+    host_read = union_host;
+  } else {
+    const int s = std::min(sink, p + r);
+    const int q_tile = in.shape.attention_q_tile_rows > 0 ? in.shape.attention_q_tile_rows : r;
+    const double tiles = double((r + q_tile - 1) / q_tile);
     host_read = tiles * double(std::max(0, s - std::max(0, gpu_kv)));
   }
-  if (in.placement.measured_cpu_positions && *in.placement.measured_cpu_positions >= 0) {
+  if (host_observed) {
     cpu_read_pos = *in.placement.measured_cpu_positions;
-    out.access_pattern_counted_by = interfaces::BytesCountedBy::measurement;
-  } else if (!(group > 0 && !(in.placement.measured_tile_positions &&
-                              *in.placement.measured_tile_positions >= 0))) {
-    // No union estimate ran: model the CPU share from the pass span overlap
-    // (where the union ran, cpu_read_pos already carries the partitioned
-    // estimate). Never clobber an explicit measurement tag.
+  } else if (union_ran) {
+    cpu_read_pos = union_cpu;
+  } else {
+    // No union estimate ran: model the CPU share from the pass span overlap.
     cpu_read_pos = overlap_len(p, p + r, cb_seg, ce_seg) + overlap_len(0, std::min(sink, p + r), cb_seg, ce_seg);
-    if (out.access_pattern_counted_by != interfaces::BytesCountedBy::measurement) {
-      out.access_pattern_counted_by = interfaces::BytesCountedBy::estimate;
-    }
+  }
+  // Partitioned counts: device observes only its side, host only its own.
+  if (dev_observed) {
+    out.device_access_counted_by = interfaces::BytesCountedBy::measurement;
+  } else if (union_ran) {
+    out.device_access_counted_by = interfaces::BytesCountedBy::estimate;
+  } else {
+    out.device_access_counted_by = interfaces::BytesCountedBy::backend_formula;
+  }
+  if (host_observed) {
+    out.host_access_counted_by = interfaces::BytesCountedBy::measurement;
+  } else if (union_ran) {
+    out.host_access_counted_by = interfaces::BytesCountedBy::estimate;
+  } else {
+    // Degenerate sink-prefix reads are deterministic geometry.
+    out.host_access_counted_by = interfaces::BytesCountedBy::backend_formula;
+  }
+  if (out.device_access_counted_by == interfaces::BytesCountedBy::estimate ||
+      out.host_access_counted_by == interfaces::BytesCountedBy::estimate) {
+    out.access_pattern_counted_by = interfaces::BytesCountedBy::estimate;
+  } else if (out.device_access_counted_by == interfaces::BytesCountedBy::measurement &&
+             out.host_access_counted_by == interfaces::BytesCountedBy::measurement) {
+    out.access_pattern_counted_by = interfaces::BytesCountedBy::measurement;
+  } else {
+    out.access_pattern_counted_by = interfaces::BytesCountedBy::backend_formula;
   }
   AttnTraffic t;
   t.gpu_pairs = gpu_pairs;
@@ -455,6 +528,7 @@ int work_qsa_attention(WorkContext& ctx, int dep) {
   int front = add_stage(out, "attn_qkv", WorkStage::Device::gpu, qkv_bytes + 2.0 * double(r) * double(H) * ctx.cb,
                         2.0 * double(r) * qkv_params, in.shape.compute_dtype);
   out.stages[size_t(front)].waits_for_prev_layer_gpu = true;
+  out.stages[size_t(front)].reads_prior_pass_kv = true;
   chain_after(out, front, dep);
 
   // Indexer scoring from the layer's own per-layer compress ratio / indexer
@@ -488,6 +562,7 @@ int work_qsa_attention(WorkContext& ctx, int dep) {
   const double kv_new_bytes = double(r) * kv_row;
   out.kv_writeback_bytes = kv_new_bytes;
   int wback = add_stage(out, "kv_writeback", WorkStage::Device::gpu, kv_new_bytes, 0, in.shape.kv_dtype);
+  out.stages[size_t(wback)].writes_kv_for_next_pass = true;
   if (in.placement.write_kv_to_host) {
     out.stages[size_t(wback)].device = WorkStage::Device::pcie_d2h;
     out.stages[size_t(wback)].needs_copy_start = kv_new_bytes > 0;

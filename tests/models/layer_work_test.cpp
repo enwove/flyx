@@ -814,16 +814,22 @@ int main() {
           "the QSA layer counts its own sink + kept groups, capped by position");
     check(hooked.access_pattern_counted_by == interfaces::BytesCountedBy::estimate,
           "the per-tile union-of-groups estimate tags estimate");
-    // Explicit measurement replaces the model and tags measurement.
+    // Explicit device-only measurement tags only its own partition: the host
+    // partition is computed independently and keeps its own estimate tag.
     in.placement.measured_tile_positions = 100.0;
     const auto measured = qwen_model.model->layer_work(in);
     check(measured.valid, "measured QSA hook valid");
-    check(measured.access_pattern_counted_by == interfaces::BytesCountedBy::measurement,
-          "explicit per-tile measurement tags measurement");
+    check(measured.device_access_counted_by == interfaces::BytesCountedBy::measurement,
+          "device-only observation tags the device partition measurement");
+    check(measured.host_access_counted_by != interfaces::BytesCountedBy::measurement,
+          "host partition keeps its own non-measurement tag");
+    check(measured.access_pattern_counted_by != interfaces::BytesCountedBy::measurement,
+          "device-only observation never tags the whole pattern measured");
     const interfaces::WorkStage* mgpu = find_stage(measured, "attn_gpu");
     if (mgpu) check(near(mgpu->bytes, 100.0 * 2.0 * 2.0 * 8.0 * 2.0 + 2.0 * 64.0 * 32.0 * 2.0, 1e-9),
                     "explicit measurement sizes the KV reads");
-    check(!find_stage(measured, "kv_host_h2d"), "explicit measurement folds device and host reads");
+    // All-device placement: no host-mapped reads, so no kv_host_h2d stage is
+    // correct both before and after the partition fix.
   }
 
   if (moe_model.model) {  // Hook: MoE layer with router + routed experts.

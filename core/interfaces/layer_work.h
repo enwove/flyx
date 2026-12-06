@@ -165,13 +165,15 @@ struct LayerWorkInput {
 
 // One stage in LayerWork::stages: a unit of work on one hardware timeline.
 // No layer-kind tag: L3 schedules stages by device and depends_on only.
+// Cross-pass KV visibility and weight-upload grouping are explicit typed
+// flags below: L3 never interprets stage_id strings to discover them.
 struct WorkStage {
   enum class Device { gpu = 0, cpu = 1, pcie_h2d = 2, pcie_d2h = 3, disk = 4, host_ram_stage = 5 };
 
   std::string stage_id;  // unique within the layer (e.g. "weight_upload")
   Device device = Device::gpu;
   flyx_dtype precision = FLYX_DT_BF16;
-  std::string kernel;  // optional kernel tag for measured_stage_ms matching
+  std::string kernel;  // kernel identity for measured_stage_ms matching (never empty for matching)
   double bytes = 0;    // VRAM bytes (gpu), RAM bytes (cpu/host_ram_stage), move bytes (pcie_*/disk)
   double flops = 0;
   bool pinned_host = true;  // PCIe H2D/D2H rate selection
@@ -180,6 +182,12 @@ struct WorkStage {
   bool waits_for_weight_buffer = false;   // weight streaming: waits for a free buffer slot
   bool releases_weight_buffer = false;    // weight streaming: releases the slot when GPU use ends
   bool waits_for_prev_layer_gpu = false;  // chains to the previous layer's GPU completion
+  // Explicit cross-pass / grouping identity (L3 uses ONLY these, never
+  // stage_id strings): weight-upload groups stream once, attention segments
+  // read the previous pass's KV, and kv_writeback provides it for the next.
+  bool is_weight_upload_group = false;
+  bool reads_prior_pass_kv = false;
+  bool writes_kv_for_next_pass = false;
   // Optional per-expert CPU parallel work: CPU compute ONLY (transfers and
   // the merge are separate stages and are never added here).
   struct CpuWorkItem {
@@ -212,8 +220,15 @@ struct LayerWork {
   // How the routing counts (expert_rows) and the KV access pattern were
   // established: a uniform prior or a modeled access pattern tags estimate
   // and never authorizes execution; router-measured counts tag measurement.
+  // The access pattern is partitioned: device (VRAM reads) and host (host-RAM
+  // reads) carry independent counts. A device-only observation never tags the
+  // whole pattern measured: the combined access_pattern_counted_by is
+  // measurement only where BOTH partitions are measured, estimate where
+  // either is estimate, else backend_formula.
   BytesCountedBy routing_counted_by = BytesCountedBy::backend_formula;
   BytesCountedBy access_pattern_counted_by = BytesCountedBy::backend_formula;
+  BytesCountedBy device_access_counted_by = BytesCountedBy::backend_formula;
+  BytesCountedBy host_access_counted_by = BytesCountedBy::backend_formula;
   // The execution shape this work prices: rows and first context position.
   int rows = 0;
   int context_pos = 0;

@@ -56,6 +56,18 @@ std::optional<CandidateQuote> quote_decode_again_after_prefill(const CandidateQu
                                                             std::optional<PlacementChangeQuote> new_edge,
                                                             uint64_t new_epoch, std::string new_quote_id) {
   if (!(new_epoch > old.epoch) || new_quote_id.empty() || new_quote_id == old.quote_id) return std::nullopt;
+  // Post-prefill replacement needs an actual L2-issued quote reference bound
+  // to the new edge (prefill -> new decode placement) and the decode scope:
+  // missing, unbound, wrong epoch, or mismatched edge/scope refuses.
+  if (!new_decode.capacity_known || !new_decode.fits) return std::nullopt;
+  const bool need_edge = !(new_decode.placement == old.prefill.placement);
+  if (need_edge && !new_edge) return std::nullopt;
+  if (!need_edge && new_edge) return std::nullopt;
+  if (new_edge) {
+    if (!new_edge->feasible || !new_edge->capacity_known) return std::nullopt;
+    if (!(new_edge->from_placement == old.prefill.placement)) return std::nullopt;
+    if (!(new_edge->to_placement == new_decode.placement)) return std::nullopt;
+  }
   CandidateQuote out = old;
   out.epoch = new_epoch;
   out.quote_id = std::move(new_quote_id);
@@ -77,15 +89,20 @@ struct StagePrice {
 
 // Strict single-stage sample match: phase, device, precision, kernel,
 // placement, a NON-EMPTY timing boundary naming exactly this stage, context
-// and rows ranges covering the execution, and the exact layer. An empty
-// timing boundary never matches anything.
-const MeasuredStageSample* find_sample(const SpeedTable& speed, const interfaces::WorkStage& stage,
-                                       WorkPhase phase, const std::string& pkey, int ctx_lo, int ctx_hi, int rows,
-                                       int layer_index) {
+// and rows ranges covering the execution, execution shape (threads, dtype,
+// kernel), covered devices/kernels, and the exact layer. An empty timing
+// boundary never matches anything; an empty kernel never matches anything
+// (never a wildcard).
+const MeasuredStageSample* find_sample(const SpeedTable& speed, const HardwareSpecs& hw,
+                                       const interfaces::WorkStage& stage, WorkPhase phase,
+                                       const std::string& pkey, int ctx_lo, int ctx_hi, int rows, int layer_index,
+                                       int cpu_threads) {
+  (void)hw;
   for (const auto& s : speed.measured_stage_ms) {
     if (s.phase != phase) continue;
     if (s.device != stage.device) continue;
     if (s.precision != stage.precision) continue;
+    if (s.kernel.empty() || stage.kernel.empty()) continue;  // empty matches NOTHING
     if (s.kernel != stage.kernel) continue;
     if (s.make_placement_id != pkey) continue;
     if (s.timing_boundary.empty()) continue;  // never matches: refused
@@ -93,10 +110,23 @@ const MeasuredStageSample* find_sample(const SpeedTable& speed, const interfaces
     if (!(s.min_context_pos <= ctx_lo && ctx_hi <= s.max_context_pos)) continue;
     if (!(s.min_rows <= rows && rows <= s.max_rows)) continue;
     if (s.layer_index != layer_index) continue;
+    // Execution shape: threads bind the elapsed time; a sample never reuses
+    // across mismatched pools.
+    if (s.cpu_threads != cpu_threads) continue;
     // Single-stage match only: the sample must declare exactly this stage.
     // Multi-stage or multi-layer samples never match a single stage.
     if (s.covered_stages.size() != 1 || s.covered_stages[0] != stage.stage_id) continue;
+    // Covered devices/kernels bind the time where present.
+    if (!s.covered_devices.empty()) {
+      if (s.covered_devices.size() != 1 || s.covered_devices[0] != stage.device) continue;
+    }
+    if (!s.covered_kernels.empty()) {
+      if (s.covered_kernels.size() != 1 || s.covered_kernels[0].empty() || s.covered_kernels[0] != stage.kernel)
+        continue;
+    }
     if (!finite_positive(s.ms)) continue;
+    // Zero time for physical work is a physics contradiction, never a match.
+    if ((stage.bytes > 0 || stage.flops > 0) && !(s.ms > 0)) continue;
     return &s;
   }
   return nullptr;
@@ -105,63 +135,57 @@ const MeasuredStageSample* find_sample(const SpeedTable& speed, const interfaces
 // Formula duration of one stage (no measurement). Fails where a required
 // rate or fixed cost is unknown: the candidate is then an incomplete
 // estimate, never ranked.
-StagePrice price_stage_formula(const interfaces::WorkStage& stage, const SpeedTable& speed, int cpu_threads) {
+StagePrice price_stage_formula(const interfaces::WorkStage& stage, const HardwareSpecs& hw, int cpu_threads) {
   using Device = interfaces::WorkStage::Device;
   StagePrice out;
   out.ok = true;
   const double bytes = stage.bytes;
   const double flops = stage.flops;
-  auto need_rate = [&](const SpeedTableValue& t, const char* what) -> const SpeedTableValue* {
-    if (t.counted_by == TimeCountedBy::unknown || !finite_positive(t.value)) {
+  auto need_positive = [&](double v, const char* what) -> bool {
+    if (!finite_positive(v)) {
       out.ok = false;
       out.fail = std::string("incomplete estimate: ") + what + " unknown";
-      return nullptr;
+      return false;
     }
-    return &t;
+    return true;
   };
   switch (stage.device) {
     case Device::gpu: {
-      double t = 0;
+      double tt = 0;
       if (bytes > 0) {
-        const SpeedTableValue* r = need_rate(speed.vram_bytes_per_ms, "vram_bytes_per_ms");
-        if (!r) return out;
-        t = std::max(t, bytes / r->value);
+        if (!need_positive(hw.vram_bytes_per_ms, "vram_bytes_per_ms")) return out;
+        tt = std::max(tt, bytes / hw.vram_bytes_per_ms);
       } else if (bytes < 0 || !std::isfinite(bytes)) {
         out.ok = false;
         out.fail = "incomplete estimate: gpu stage has non-finite bytes";
         return out;
       }
       if (flops > 0) {
-        const SpeedTableValue f = speed.gpu_flops(stage.precision);
-        const SpeedTableValue* r = need_rate(f, "gpu_flops_per_ms");
-        if (!r) return out;
-        t = std::max(t, flops / r->value);
+        if (stage.precision != hw.gpu_flops_dtype || !need_positive(hw.gpu_flops_per_ms, "gpu_flops_per_ms"))
+          return out;
+        tt = std::max(tt, flops / hw.gpu_flops_per_ms);
       } else if (flops < 0 || !std::isfinite(flops)) {
         out.ok = false;
         out.fail = "incomplete estimate: gpu stage has non-finite flops";
         return out;
       }
-      out.ms = t;
+      out.ms = tt;
       break;
     }
     case Device::cpu: {
       if (!stage.cpu_items.empty()) {
-        // One item per cold expert, scheduled across cpu_threads: CPU
-        // compute ONLY (transfers and the merge are separate stages).
         const int threads = std::max(1, cpu_threads);
         double sum = 0, worst = 0;
         for (const auto& item : stage.cpu_items) {
           double item_ms = 0;
           if (item.bytes > 0) {
-            const SpeedTableValue* r = need_rate(speed.ram_bytes_per_ms, "ram_bytes_per_ms");
-            if (!r) return out;
-            item_ms = std::max(item_ms, item.bytes / r->value);
+            if (!need_positive(hw.ram_bytes_per_ms, "ram_bytes_per_ms")) return out;
+            item_ms = std::max(item_ms, item.bytes / hw.ram_bytes_per_ms);
           }
           if (item.flops > 0) {
-            const SpeedTableValue f = speed.cpu_flops(item.precision, 1);
-            const SpeedTableValue* r = need_rate(f, "cpu_flops_per_ms");
-            if (!r) return out;
-            item_ms = std::max(item_ms, item.flops / r->value);
+            if (item.precision != hw.cpu_flops_dtype || !need_positive(hw.cpu_flops_per_ms, "cpu_flops_per_ms"))
+              return out;
+            item_ms = std::max(item_ms, item.flops / hw.cpu_flops_per_ms);
           }
           if (!(item.bytes >= 0) || !(item.flops >= 0)) {
             out.ok = false;
@@ -173,20 +197,17 @@ StagePrice price_stage_formula(const interfaces::WorkStage& stage, const SpeedTa
         }
         out.ms = std::max(worst, sum / double(threads));
       } else {
-        double t = 0;
+        double tt = 0;
         if (bytes > 0) {
-          const SpeedTableValue* r = need_rate(speed.ram_bytes_per_ms, "ram_bytes_per_ms");
-          if (!r) return out;
-          t = std::max(t, bytes / r->value);
+          if (!need_positive(hw.ram_bytes_per_ms, "ram_bytes_per_ms")) return out;
+          tt = std::max(tt, bytes / hw.ram_bytes_per_ms);
         }
         if (flops > 0) {
-          // Whole-stage CPU work (e.g. attn_cpu) scales with the pool.
-          const SpeedTableValue f = speed.cpu_flops(stage.precision, std::max(1, cpu_threads));
-          const SpeedTableValue* r = need_rate(f, "cpu_flops_per_ms");
-          if (!r) return out;
-          t = std::max(t, flops / r->value);
+          if (stage.precision != hw.cpu_flops_dtype || !need_positive(hw.cpu_flops_per_ms, "cpu_flops_per_ms"))
+            return out;
+          tt = std::max(tt, flops / (hw.cpu_flops_per_ms * double(std::max(1, cpu_threads))));
         }
-        out.ms = t;
+        out.ms = tt;
       }
       break;
     }
@@ -201,19 +222,17 @@ StagePrice price_stage_formula(const interfaces::WorkStage& stage, const SpeedTa
         out.ms = 0;
         break;
       }
-      bool interp = false;
-      const SpeedTableValue r = speed.pcie_bytes_per_ms.at(stage.device == Device::pcie_h2d, stage.pinned_host, bytes,
-                                                      &interp);
-      if (r.counted_by == TimeCountedBy::unknown || !finite_positive(r.value)) {
-        out.ok = false;
-        out.fail = "incomplete estimate: pcie_bytes_per_ms unknown for this copy";
-        return out;
-      }
-      out.ms = bytes / r.value;
+      const bool h2d = (stage.device == Device::pcie_h2d);
+      const double rate = h2d ? hw.pcie_h2d_bytes_per_ms : hw.pcie_d2h_bytes_per_ms;
+      if (stage.pinned_host != hw.pcie_pinned || !need_positive(rate, "pcie_bytes_per_ms")) return out;
+      out.ms = bytes / rate;
       if (stage.needs_copy_start) {
-        const SpeedTableValue* c = need_rate(speed.copy_start_ms, "copy_start_ms");
-        if (!c) return out;
-        out.ms += c->value;
+        if (!std::isfinite(hw.copy_start_ms) || hw.copy_start_ms < 0) {
+          out.ok = false;
+          out.fail = "incomplete estimate: copy_start_ms unknown";
+          return out;
+        }
+        out.ms += hw.copy_start_ms;
       }
       break;
     }
@@ -227,9 +246,8 @@ StagePrice price_stage_formula(const interfaces::WorkStage& stage, const SpeedTa
         out.ms = 0;
         break;
       }
-      const SpeedTableValue* r = need_rate(speed.disk_read_bytes_per_ms, "disk_read_bytes_per_ms");
-      if (!r) return out;
-      out.ms = bytes / r->value;
+      if (!need_positive(hw.disk_read_bytes_per_ms, "disk_read_bytes_per_ms")) return out;
+      out.ms = bytes / hw.disk_read_bytes_per_ms;
       break;
     }
     case Device::host_ram_stage: {
@@ -242,20 +260,18 @@ StagePrice price_stage_formula(const interfaces::WorkStage& stage, const SpeedTa
         out.ms = 0;
         break;
       }
-      const SpeedTableValue* r = need_rate(speed.ram_bytes_per_ms, "ram_bytes_per_ms");
-      if (!r) return out;
-      out.ms = bytes / r->value;
+      if (!need_positive(hw.ram_bytes_per_ms, "ram_bytes_per_ms")) return out;
+      out.ms = bytes / hw.ram_bytes_per_ms;
       break;
     }
   }
   if (stage.needs_sync) {
-    if (speed.sync_ms.counted_by == TimeCountedBy::unknown || !std::isfinite(speed.sync_ms.value) ||
-        speed.sync_ms.value < 0) {
+    if (!std::isfinite(hw.sync_ms) || hw.sync_ms < 0) {
       out.ok = false;
       out.fail = "incomplete estimate: sync_ms unknown";
       return out;
     }
-    out.ms += speed.sync_ms.value;
+    out.ms += hw.sync_ms;
   }
   if (!std::isfinite(out.ms) || out.ms < 0) {
     out.ok = false;
@@ -294,11 +310,11 @@ struct ItemKey {
 };
 
 bool is_upload_group_stage(const interfaces::WorkStage& s) {
-  return s.stage_id == "weight_upload" || s.stage_id == "weight_disk" || s.stage_id == "weight_host_stage";
+  return s.is_weight_upload_group;
 }
 
 bool is_kv_visible_attn(const interfaces::WorkStage& s) {
-  return s.stage_id == "attn_qkv" || s.stage_id == "attn_gpu" || s.stage_id == "attn_cpu";
+  return s.reads_prior_pass_kv;
 }
 
 // Every physical resource a stage's device actually uses. GPU compute uses
@@ -325,6 +341,56 @@ struct RamInterval {
   double rate = 0;  // bytes/ms demanded over [start, end)
 };
 
+// Physical floor for one stage: work / speed minimal where rates known, -1
+// where any required rate is unknown (cannot prove a contradiction).
+double stage_floor_ms(const interfaces::WorkStage& st, const HardwareSpecs& hw, int cpu_threads) {
+  StagePrice f = price_stage_formula(st, hw, cpu_threads);
+  if (!f.ok) return -1;
+  return f.ms;
+}
+
+// Emits a formula-vs-measurement diagnostic with the measured spread as the
+// bound. With < 2 samples there is no bound: only the ratio is reported.
+// With >= 2 samples outside the spread a verdict is emitted; inside the
+// spread nothing is emitted. Never changes ranking.
+void emit_formula_gap(std::vector<MeasuredTimeDiffersFromFormula>* out, const std::string& scope,
+                      const std::string& cid, std::optional<int> pos, const std::string& stage,
+                      double formula_ms, double measured_ms, int sample_count, double spread_ms) {
+  if (!out) return;
+  if (!(formula_ms > 0) || !(measured_ms > 0)) return;
+  const double ratio = measured_ms / formula_ms;
+  if (sample_count < 2) {
+    MeasuredTimeDiffersFromFormula d;
+    d.scope = scope;
+    d.candidate_id = cid;
+    d.pass_pos = pos;
+    d.stage_id = stage;
+    d.formula_ms = formula_ms;
+    d.measured_ms = measured_ms;
+    d.ratio = ratio;
+    d.spread_ms = spread_ms;
+    d.sample_count = sample_count;
+    d.has_verdict = false;
+    out->push_back(std::move(d));
+    return;
+  }
+  const double spread = spread_ms > 0 ? spread_ms : 0;
+  if (std::fabs(measured_ms - formula_ms) > spread) {
+    MeasuredTimeDiffersFromFormula d;
+    d.scope = scope;
+    d.candidate_id = cid;
+    d.pass_pos = pos;
+    d.stage_id = stage;
+    d.formula_ms = formula_ms;
+    d.measured_ms = measured_ms;
+    d.ratio = ratio;
+    d.spread_ms = spread_ms;
+    d.sample_count = sample_count;
+    d.has_verdict = true;
+    out->push_back(std::move(d));
+  }
+}
+
 struct ScheduleResult {
   bool ok = false;
   std::string fail;
@@ -333,6 +399,7 @@ struct ScheduleResult {
 
 struct Scheduler {
   const SpeedTable* speed = nullptr;
+  const HardwareSpecs* hw = nullptr;
   const std::string* candidate_id = nullptr;
   const std::string* scope = nullptr;
   WorkPhase phase = WorkPhase::prefill;
@@ -342,7 +409,8 @@ struct Scheduler {
   int phase_ctx = 0;   // whole-phase first context position
   bool vertical = false;
   int last_chunk = 0;
-  std::vector<WiderIsSlower>* anomalies = nullptr;
+  std::vector<WiderIsSlower>* wider = nullptr;
+  std::vector<MeasuredTimeDiffersFromFormula>* formula_gaps = nullptr;
   bool ram_shared = true;  // unknown concurrent rate: one shared host-RAM timeline
   double ram_bandwidth = 0;  // numeric B_conc > 0 where known
 
@@ -530,7 +598,7 @@ struct Scheduler {
       }
       return true;
     };
-    auto schedule_block = [&](int b, bool* est, bool* proven) {
+    auto schedule_block = [&](int b, bool* est, bool* proven, std::string* fail) -> bool {
       WholeMatch& wm = blocks[size_t(b)];
       const MeasuredStageSample* sample = wm.sample;
       const Item& rep = items[size_t(wm.nodes.front())];
@@ -540,10 +608,14 @@ struct Scheduler {
       // ALL of those resources and all external inputs are ready.
       bool footprint_ram = false;
       bool footprint_extra[6] = {false, false, false, false, false, false};
+      double total_ram_bytes = 0;
       for (int n : wm.nodes) {
         const auto dev = items[size_t(n)].stage->device;
         footprint_extra[static_cast<int>(dev)] = true;
-        if (stage_uses_ram(dev)) footprint_ram = true;
+        if (stage_uses_ram(dev)) {
+          footprint_ram = true;
+          total_ram_bytes += stage_ram_bytes(*items[size_t(n)].stage);
+        }
       }
       for (int d = 0; d < 6; ++d) {
         if (footprint_extra[d] && static_cast<int>(sample->device) != d)
@@ -573,7 +645,40 @@ struct Scheduler {
         held_set(rep.layer, bkey, int(slot));
         slot_free[slot] = start + sample->ms;
       }
-      const double end = start + sample->ms;
+      // Physics contradiction on the measured-block path: a measured time
+      // faster than the physical bus allows contradicts physics and is wrong.
+      // Zero time for nonzero work is always a contradiction.
+      {
+        bool any_work = false;
+        double max_floor = -1;
+        for (int n : wm.nodes) {
+          const auto& st = *items[size_t(n)].stage;
+          if (st.bytes > 0 || st.flops > 0) any_work = true;
+          const double f = stage_floor_ms(st, *hw, cpu_threads);
+          if (f >= 0) max_floor = std::max(max_floor, f);
+        }
+        if (any_work && !(sample->ms > 0)) {
+          if (fail) *fail = "physics contradiction: measured block reports zero time for nonzero work";
+          return false;
+        }
+        if (max_floor >= 0 && sample->ms < max_floor - 1e-9) {
+          if (fail) *fail = "physics contradiction: measured block faster than work/speed floor";
+          return false;
+        }
+        if (total_ram_bytes > 0) {
+          double bus = -1;
+          if (hw->shared_ram_bytes_per_ms > 0) bus = hw->shared_ram_bytes_per_ms;
+          else if (hw->ram_bytes_per_ms > 0) bus = hw->ram_bytes_per_ms;
+          if (bus > 0) {
+            const double floor_ram = total_ram_bytes / bus;
+            if (sample->ms < floor_ram - 1e-9) {
+              if (fail) *fail = "physics contradiction: measured block faster than RAM bus floor";
+              return false;
+            }
+          }
+        }
+      }
+      double end = start + sample->ms;
       // Advance EVERY resource the block touches, so later stages on any of
       // them wait for the full block.
       resource_advance(sample->device, end);
@@ -582,9 +687,14 @@ struct Scheduler {
           resource_advance(static_cast<interfaces::WorkStage::Device>(d), end);
       }
       if (!ram_shared && footprint_ram) {
-        for (int n : wm.nodes) {
-          const auto& st = *items[size_t(n)].stage;
-          if (stage_uses_ram(st.device)) ram_commit(start, st.bytes, sample->ms);
+        // Honor the reservation's finish time on the measured-block path.
+        const double ram_end = ram_commit(start, total_ram_bytes, sample->ms);
+        end = std::max(end, ram_end);
+        // Re-advance RAM-touching timelines to the honored finish.
+        for (int d = 0; d < 6; ++d) {
+          if (!footprint_extra[d]) continue;
+          const auto dev = static_cast<interfaces::WorkStage::Device>(d);
+          if (stage_uses_ram(dev)) resource_advance(dev, end);
         }
       }
       if (sample->device == Device::gpu) layer_chunk_set(rep.layer, rep.chunk, end);
@@ -600,61 +710,53 @@ struct Scheduler {
       (void)est;
       (void)proven;
       // Formula-vs-measurement gap on the member set: rank with the
-      // measurement, record the gap to locate the slow step. Diagnostic
-      // only: the formula's inputs never taint has_estimates here.
+      // measurement, record the gap with the measured spread as the bound.
+      // Diagnostic only: the formula's inputs never taint has_estimates here.
       double formula_sum = 0;
       bool formula_ok = true;
       for (int n : wm.nodes) {
-        StagePrice f = price_stage_formula(*items[size_t(n)].stage, *speed, cpu_threads);
+        StagePrice f = price_stage_formula(*items[size_t(n)].stage, *hw, cpu_threads);
         if (!f.ok) {
           formula_ok = false;
           break;
         }
         formula_sum += f.ms;
       }
-      if (formula_ok && sample->ms > 0 && std::fabs(formula_sum - sample->ms) / sample->ms > 0.25 && anomalies) {
-        WiderIsSlower a;
-        a.scope = *scope;
-        a.candidate_id = *candidate_id;
-        a.pass_pos = rep.ctx_lo;
-        a.narrower_rows = rep.chunk_rows;
-        a.wider_rows = a.narrower_rows;
-        a.narrower_ms_per_row = formula_sum / double(std::max(1, a.narrower_rows));
-        a.wider_ms_per_row = sample->ms / double(std::max(1, a.narrower_rows));
-        a.stage_id = "layer:" + std::to_string(rep.layer);
-        a.formula_ms = formula_sum;
-        a.measured_ms = sample->ms;
-        a.is_formula_gap = true;
-        anomalies->push_back(a);
+      if (formula_ok) {
+        emit_formula_gap(formula_gaps, *scope, *candidate_id, rep.ctx_lo, "layer:" + std::to_string(rep.layer),
+                         formula_sum, sample->ms, sample->sample_count, sample->spread_ms);
       }
+      return true;
     };
     auto price_single = [&](int n, bool* est, bool* proven, std::string* fail) -> bool {
       const Item& it = items[size_t(n)];
       const auto& st = *it.stage;
       const int match_rows = it.chunk_rows > 0 ? it.chunk_rows : (it.chunk == -1 ? std::max(1, total_rows) : 1);
       const int clo = it.ctx_lo, chi = it.ctx_hi == it.ctx_lo ? it.ctx_lo + 1 : it.ctx_hi;
-      const MeasuredStageSample* sample = find_sample(*speed, st, phase, pkey, clo, chi, match_rows, it.layer);
-      StagePrice formula = price_stage_formula(st, *speed, cpu_threads);
+      const MeasuredStageSample* sample = find_sample(*speed, *hw, st, phase, pkey, clo, chi, match_rows, it.layer, cpu_threads);
+      StagePrice formula = price_stage_formula(st, *hw, cpu_threads);
       double dur = 0;
       if (sample) {
+        // Physics contradiction: zero/near-zero time for nonzero work, or
+        // faster than the physical floor (work/speed), is wrong. Refuse,
+        // never authorize from it.
+        if ((st.bytes > 0 || st.flops > 0) && !(sample->ms > 0)) {
+          *fail = "physics contradiction: measured stage reports zero time for nonzero work (stage " + st.stage_id +
+                  ", layer " + std::to_string(it.layer) + ")";
+          return false;
+        }
+        if (formula.ok && sample->ms < formula.ms - 1e-9) {
+          *fail = "physics contradiction: measured stage faster than work/speed floor (stage " + st.stage_id +
+                  ", layer " + std::to_string(it.layer) + ")";
+          return false;
+        }
         // A matching sample prices the stage directly; the formula still
-        // runs beside it for gap comparison only. If the formula cannot be
-        // priced (an unrelated rate unknown), the gap is skipped, never a
-        // refusal.
-        if (formula.ok && std::fabs(formula.ms - sample->ms) / std::max(1e-9, sample->ms) > 0.25 && anomalies) {
-          WiderIsSlower a;
-          a.scope = *scope;
-          a.candidate_id = *candidate_id;
-          a.pass_pos = it.ctx_lo;
-          a.narrower_rows = match_rows;
-          a.wider_rows = match_rows;
-          a.narrower_ms_per_row = formula.ms / double(std::max(1, match_rows));
-          a.wider_ms_per_row = sample->ms / double(std::max(1, match_rows));
-          a.stage_id = st.stage_id;
-          a.formula_ms = formula.ms;
-          a.measured_ms = sample->ms;
-          a.is_formula_gap = true;
-          anomalies->push_back(a);
+        // runs beside it for gap comparison with the measured spread.
+        // If the formula cannot be priced (an unrelated rate unknown), the
+        // gap is skipped, never a refusal.
+        if (formula.ok) {
+          emit_formula_gap(formula_gaps, *scope, *candidate_id, it.ctx_lo, st.stage_id, formula.ms, sample->ms,
+                           sample->sample_count, sample->spread_ms);
         }
         dur = sample->ms;
       } else {
@@ -717,7 +819,11 @@ struct Scheduler {
       for (size_t b = 0; b < blocks.size(); ++b) {
         if (blocks[b].scheduled) continue;
         if (!preds_done(blocks[b].nodes)) continue;
-        schedule_block(int(b), has_estimates, all_proven);
+        std::string bfail;
+        if (!schedule_block(int(b), has_estimates, all_proven, &bfail)) {
+          res.fail = bfail;
+          return res;
+        }
         progress = true;
       }
       for (int n : topo) {
@@ -752,9 +858,14 @@ struct Scheduler {
   }
 };
 
-// Validates one layer's stage list: non-empty unique stage_ids, in-range
-// non-self dependencies, finite non-negative bytes and flops.
+// Validates one layer's stage list: complete nonempty stage work, unique
+// stage_ids, in-range non-self dependencies, finite non-negative bytes and
+// flops. An empty stage list is missing work: refused, never ranked at 0 ms.
 bool validate_stages(const std::vector<interfaces::WorkStage>& stages, std::string* why) {
+  if (stages.empty()) {
+    *why = "has no stages: a pass covering this layer quotes no stage work";
+    return false;
+  }
   for (size_t i = 0; i < stages.size(); ++i) {
     const auto& s = stages[i];
     if (s.stage_id.empty()) {
@@ -796,26 +907,40 @@ bool validate_stages(const std::vector<interfaces::WorkStage>& stages, std::stri
 }
 
 // Whole-layer sample match for one (layer, chunk): strict agreement (phase,
-// device, precision, placement, non-empty timing boundary, context and rows
-// ranges, exact layer), every listed stage present exactly once in that
-// single layer, no duplicates, no upload-group stages, and a convex,
-// dependency-safe subgraph.
-const MeasuredStageSample* match_whole_layer(const SpeedTable& speed, WorkPhase phase, const std::string& pkey,
-                                             int layer, const ChunkView& chunk,
+// precision, placement, non-empty timing boundary and non-empty kernels,
+// context and rows ranges, execution shape, exact layer), every listed stage
+// present exactly once in that single layer, no duplicates, no upload-group
+// stages, every covered stage's device/kernel/dtype/threads/rows verified,
+// and a convex, dependency-safe subgraph. An empty kernel matches NOTHING.
+const MeasuredStageSample* match_whole_layer(const SpeedTable& speed, const HardwareSpecs& hw, WorkPhase phase,
+                                             const std::string& pkey, int layer, const ChunkView& chunk,
                                              const std::vector<interfaces::WorkStage>& stages,
-                                             std::vector<int>* matched_out) {
+                                             std::vector<int>* matched_out, int cpu_threads) {
+  (void)hw;
   for (const auto& s : speed.measured_stage_ms) {
     if (s.phase != phase) continue;
     if (s.make_placement_id != pkey) continue;
     if (s.timing_boundary.empty()) continue;  // whole-layer samples carry an explicit boundary
+    if (s.kernel.empty()) continue;  // empty block kernel matches NOTHING
     if (s.covered_stages.size() < 2) continue;
     if (s.layer_index != layer) continue;
     if (!(s.min_context_pos <= chunk.ctx_lo && chunk.ctx_hi <= s.max_context_pos)) continue;
     if (!(s.min_rows <= chunk.rows && chunk.rows <= s.max_rows)) continue;
+    if (s.cpu_threads != cpu_threads) continue;  // threads bind the time
     if (!finite_positive(s.ms)) continue;
+    // Zero time for physical work is a contradiction, never a match.
+    bool any_work = false;
+    for (const auto& st : stages) {
+      if (st.bytes > 0 || st.flops > 0) {
+        any_work = true;
+        break;
+      }
+    }
+    if (any_work && !(s.ms > 0)) continue;
     std::vector<int> matched;
     bool all_here = true;
-    for (const auto& c : s.covered_stages) {
+    for (size_t ci = 0; ci < s.covered_stages.size(); ++ci) {
+      const auto& c = s.covered_stages[ci];
       int si = -1;
       for (size_t i = 0; i < stages.size(); ++i) {
         if (stages[i].stage_id == c) {
@@ -831,22 +956,58 @@ const MeasuredStageSample* match_whole_layer(const SpeedTable& speed, WorkPhase 
         all_here = false;  // duplicate: not a set
         break;
       }
+      // Every covered stage's device/kernel/dtype verified where declared.
+      // An empty kernel on either side matches NOTHING.
+      if (!s.covered_devices.empty()) {
+        if (s.covered_devices.size() != s.covered_stages.size()) {
+          all_here = false;
+          break;
+        }
+        if (s.covered_devices[ci] != stages[size_t(si)].device) {
+          all_here = false;
+          break;
+        }
+      } else if (s.device != stages[size_t(si)].device) {
+        // Single-device sample must agree where no per-stage list declares it.
+        all_here = false;
+        break;
+      }
+      if (!s.covered_kernels.empty()) {
+        if (s.covered_kernels.size() != s.covered_stages.size()) {
+          all_here = false;
+          break;
+        }
+        const std::string& ek = s.covered_kernels[ci];
+        const std::string& ak = stages[size_t(si)].kernel;
+        if (ek.empty() || ak.empty() || ek != ak) {
+          all_here = false;
+          break;
+        }
+      } else {
+        const std::string& ak = stages[size_t(si)].kernel;
+        if (s.kernel.empty() || ak.empty()) {
+          all_here = false;
+          break;
+        }
+        // Heterogeneous kernels require an explicit per-stage list: a single
+        // block kernel alone never authorizes a heterogeneous match.
+        // For homogeneous layers the block kernel equals each stage kernel;
+        // enforce equality here.
+        if (ak != s.kernel) {
+          // Allow the block boundary name (e.g. "layer_body") to differ from
+          // stage kernels only where per-stage kernels are declared above.
+          // Without them, require equality to bind the kernel.
+          all_here = false;
+          break;
+        }
+      }
+      if (stages[size_t(si)].precision != s.precision) {
+        all_here = false;
+        break;
+      }
       matched.push_back(si);
     }
     if (!all_here) continue;
-    // Every listed stage's precision and kernel must agree with the sample.
-    bool prec_ok = true;
-    for (int si : matched) {
-      if (stages[size_t(si)].precision != s.precision) {
-        prec_ok = false;
-        break;
-      }
-      if (!s.kernel.empty() && stages[size_t(si)].kernel != s.kernel) {
-        prec_ok = false;
-        break;
-      }
-    }
-    if (!prec_ok) continue;
     *matched_out = std::move(matched);
     return &s;
   }
@@ -962,7 +1123,7 @@ bool build_graph(const std::vector<ChunkView>& chunks, bool vertical, std::strin
   auto kv_writeback_of = [&](int layer, int chunk) -> int {
     for (size_t i = 0; i < g.items.size(); ++i) {
       const Item& it = g.items[i];
-      if (it.layer == layer && it.chunk == chunk && it.stage->stage_id == "kv_writeback") return int(i);
+      if (it.layer == layer && it.chunk == chunk && it.stage->writes_kv_for_next_pass) return int(i);
     }
     return -1;
   };
@@ -1047,9 +1208,10 @@ bool build_graph(const std::vector<ChunkView>& chunks, bool vertical, std::strin
 }
 
 PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const Placement& placement,
-                        const std::optional<int>& buffer_count, const SpeedTable& speed, WorkPhase phase,
-                        const std::string& candidate_id, const std::string& scope, int cpu_threads,
-                        std::vector<WiderIsSlower>* anomalies) {
+                        const std::optional<int>& buffer_count, const HardwareSpecs& hw,
+                        const SpeedTable& speed, WorkPhase phase, const std::string& candidate_id,
+                        const std::string& scope, int cpu_threads, std::vector<WiderIsSlower>* wider,
+                        std::vector<MeasuredTimeDiffersFromFormula>* formula_gaps) {
   PhasePrice out;
   if (chunks.empty()) {
     out.reason = "no layer work quoted for this phase";
@@ -1073,16 +1235,18 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const Placement& p
   }
   Scheduler sch;
   sch.speed = &speed;
+  sch.hw = &hw;
   sch.candidate_id = &candidate_id;
   sch.scope = &scope;
   sch.phase = phase;
   sch.pkey = pkey;
   sch.cpu_threads = cpu_threads;
-  sch.anomalies = anomalies;
+  sch.wider = wider;
+  sch.formula_gaps = formula_gaps;
   sch.vertical = vertical;
   sch.last_chunk = chunks.back().chunk;
-  sch.ram_shared = speed.shared_ram_bytes_per_ms.counted_by == TimeCountedBy::unknown;
-  sch.ram_bandwidth = sch.ram_shared ? 0 : speed.shared_ram_bytes_per_ms.value;
+  sch.ram_shared = !(hw.shared_ram_bytes_per_ms > 0);
+  sch.ram_bandwidth = sch.ram_shared ? 0 : hw.shared_ram_bytes_per_ms;
   if (!sch.ram_shared && !finite_positive(sch.ram_bandwidth)) sch.ram_shared = true;
   sch.total_rows = 0;
   for (const auto& c : chunks) sch.total_rows += c.rows;
@@ -1103,7 +1267,7 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const Placement& p
       const auto& stages = (*c.layers)[l].stages;
       std::vector<int> covered_stages;
       const MeasuredStageSample* sample =
-          match_whole_layer(speed, phase, pkey, int(l), c, stages, &covered_stages);
+          match_whole_layer(speed, hw, phase, pkey, int(l), c, stages, &covered_stages, cpu_threads);
       if (!sample) continue;
       // Member item nodes in this (layer, chunk).
       std::vector<int> nodes;
@@ -1151,20 +1315,39 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const Placement& p
       if (!(s.min_context_pos <= sch.phase_ctx && sch.phase_ctx + sch.total_rows <= s.max_context_pos)) continue;
       const int width = chunks.front().rows;
       if (!(s.min_rows <= width && width <= s.max_rows)) continue;
-      if (std::fabs(sched.ms - s.ms) / s.ms > 0.25 && anomalies) {
-        WiderIsSlower a;
-        a.scope = scope;
-        a.candidate_id = candidate_id;
-        a.pass_pos = sch.phase_ctx;
-        a.narrower_rows = sch.total_rows;
-        a.wider_rows = sch.total_rows;
-        a.narrower_ms_per_row = sched.ms / double(std::max(1, sch.total_rows));
-        a.wider_ms_per_row = s.ms / double(std::max(1, sch.total_rows));
-        a.stage_id = "pass";
-        a.formula_ms = sched.ms;
-        a.measured_ms = s.ms;
-        a.is_formula_gap = true;
-        anomalies->push_back(a);
+      if (s.cpu_threads != cpu_threads) continue;
+      if (s.kernel.empty()) continue;
+      // Whole-pass cross-check uses the measured spread, never a fixed 25%.
+      if (s.sample_count < 2) {
+        if (formula_gaps && sched.ms > 0 && s.ms > 0) {
+          MeasuredTimeDiffersFromFormula d;
+          d.scope = scope;
+          d.candidate_id = candidate_id;
+          d.pass_pos = sch.phase_ctx;
+          d.stage_id = "pass";
+          d.formula_ms = sched.ms;
+          d.measured_ms = s.ms;
+          d.ratio = s.ms / sched.ms;
+          d.spread_ms = s.spread_ms;
+          d.sample_count = s.sample_count;
+          d.has_verdict = false;
+          formula_gaps->push_back(std::move(d));
+        }
+      } else if (std::fabs(sched.ms - s.ms) > (s.spread_ms > 0 ? s.spread_ms : 0)) {
+        if (formula_gaps) {
+          MeasuredTimeDiffersFromFormula d;
+          d.scope = scope;
+          d.candidate_id = candidate_id;
+          d.pass_pos = sch.phase_ctx;
+          d.stage_id = "pass";
+          d.formula_ms = sched.ms;
+          d.measured_ms = s.ms;
+          d.ratio = s.ms / sched.ms;
+          d.spread_ms = s.spread_ms;
+          d.sample_count = s.sample_count;
+          d.has_verdict = true;
+          formula_gaps->push_back(std::move(d));
+        }
       }
     }
   }
@@ -1183,7 +1366,7 @@ struct SwitchPrice {
   bool proven = false;  // measured elapsed time, proven bound, or explicit zero move
 };
 
-SwitchPrice price_switch(const PlacementChangeQuote& e, const SpeedTable& speed) {
+SwitchPrice price_switch(const PlacementChangeQuote& e, const HardwareSpecs& hw) {
   SwitchPrice out;
   if (!e.feasible) {
     out.reason = "switch not feasible: L2 proved no legal move";
@@ -1231,12 +1414,67 @@ SwitchPrice price_switch(const PlacementChangeQuote& e, const SpeedTable& speed)
   // A proven conservative bound certifies an explicit measured elapsed time
   // (just like a sample's bound certifies its ms), NEVER an unmeasured
   // formula: only a measured edge or an explicit zero move proves execution.
+  // Zero or near-zero time for nonzero bytes is a physics contradiction:
+  // the floor is bytes/bus_rate (and flops/peak where known). Anything below
+  // is refused, never authorized.
   if (e.measured_elapsed_ms) {
     if (!std::isfinite(*e.measured_elapsed_ms) || *e.measured_elapsed_ms < 0) {
       out.reason = "invalid switch quote: measured_elapsed_ms is non-finite or negative";
       return out;
     }
-    out.ms = *e.measured_elapsed_ms;
+    const double m = *e.measured_elapsed_ms;
+    // Physical floor for the quoted moves where rates are known.
+    double floor = 0;
+    bool floor_known = false;
+    auto add_floor = [&](uint64_t bytes, double rate, const char* what, bool need_copy) -> bool {
+      if (bytes == 0) return true;
+      if (!(rate > 0)) return true;  // unknown rate: cannot prove contradiction here
+      floor += double(bytes) / rate;
+      floor_known = true;
+      if (need_copy) {
+        if (!(hw.copy_start_ms >= 0)) return true;
+        floor += hw.copy_start_ms;
+      }
+      return true;
+    };
+    const bool pin = hw.pcie_pinned;
+    // NOTE: pinning binds the rate: stages pinned differently have no known
+    // rate. Switch edges are pinned (true) in PR1; a non-pinned edge with a
+    // pinned-only hardware table has unknown floor and cannot contradict.
+    add_floor(*e.download_bytes, hw.pcie_d2h_bytes_per_ms, "download", true);
+    add_floor(*e.upload_bytes, hw.pcie_h2d_bytes_per_ms, "upload", true);
+    if (!e.kv_stays_in_place) {
+      add_floor(*e.kv_download_bytes, hw.pcie_d2h_bytes_per_ms, "kv_download", true);
+      add_floor(*e.kv_upload_bytes, hw.pcie_h2d_bytes_per_ms, "kv_upload", true);
+      if (*e.kv_staging_bytes > 0 && hw.ram_bytes_per_ms > 0) {
+        floor += double(*e.kv_staging_bytes) / hw.ram_bytes_per_ms;
+        floor_known = true;
+      }
+    }
+    if (e.needs_drain || e.needs_rebuild) {
+      if (hw.sync_ms >= 0) {
+        floor += hw.sync_ms;
+        floor_known = true;
+      }
+    }
+    if (e.needs_graph_capture && hw.graph_capture_ms >= 0) {
+      floor += hw.graph_capture_ms;
+      floor_known = true;
+    }
+    const bool any_bytes = *e.download_bytes > 0 || *e.upload_bytes > 0 ||
+                           (!e.kv_stays_in_place &&
+                            (*e.kv_download_bytes > 0 || *e.kv_upload_bytes > 0 || *e.kv_staging_bytes > 0));
+    const bool any_work = any_bytes || e.needs_drain || e.needs_rebuild || e.needs_graph_capture;
+    if (any_work && !(m > 0)) {
+      out.reason = "physics contradiction: measured switch reports zero time for nonzero move";
+      return out;
+    }
+    if (floor_known && m < floor - 1e-9) {
+      out.reason = "physics contradiction: measured switch faster than bus floor";
+      return out;
+    }
+    (void)pin;
+    out.ms = m;
     out.ok = true;
     out.proven = true;
     return out;
@@ -1248,20 +1486,18 @@ SwitchPrice price_switch(const PlacementChangeQuote& e, const SpeedTable& speed)
   } dirs[] = {{*e.download_bytes, false, "download"}, {*e.upload_bytes, true, "upload"}};
   for (const auto& d : dirs) {
     if (d.bytes == 0) continue;
-    bool interp = false;
-    const SpeedTableValue r = speed.pcie_bytes_per_ms.at(d.h2d, true, double(d.bytes), &interp);
-    if (r.counted_by == TimeCountedBy::unknown || !finite_positive(r.value)) {
+    const double rate = d.h2d ? hw.pcie_h2d_bytes_per_ms : hw.pcie_d2h_bytes_per_ms;
+    if (!(rate > 0)) {
       out.reason = std::string("incomplete estimate: pcie_bytes_per_ms unknown for the switch ") + d.what;
       return out;
     }
     out.has_estimates = true;  // formula, even fed with measured rates
-    out.ms += double(d.bytes) / r.value;
-    if (speed.copy_start_ms.counted_by == TimeCountedBy::unknown || !std::isfinite(speed.copy_start_ms.value) ||
-        speed.copy_start_ms.value < 0) {
+    out.ms += double(d.bytes) / rate;
+    if (!(hw.copy_start_ms >= 0)) {
       out.reason = "incomplete estimate: copy_start_ms unknown";
       return out;
     }
-    out.ms += speed.copy_start_ms.value;
+    out.ms += hw.copy_start_ms;
   }
   // KV that stays in place moves nothing; KV that moves prices directionally:
   // download on D2H, upload on H2D, staging on host RAM.
@@ -1273,48 +1509,43 @@ SwitchPrice price_switch(const PlacementChangeQuote& e, const SpeedTable& speed)
     } kdirs[] = {{*e.kv_download_bytes, false, "kv_download"}, {*e.kv_upload_bytes, true, "kv_upload"}};
     for (const auto& d : kdirs) {
       if (d.bytes == 0) continue;
-      bool interp = false;
-      const SpeedTableValue r = speed.pcie_bytes_per_ms.at(d.h2d, true, double(d.bytes), &interp);
-      if (r.counted_by == TimeCountedBy::unknown || !finite_positive(r.value)) {
+      const double rate = d.h2d ? hw.pcie_h2d_bytes_per_ms : hw.pcie_d2h_bytes_per_ms;
+      if (!(rate > 0)) {
         out.reason = std::string("incomplete estimate: pcie_bytes_per_ms unknown for the switch ") + d.what;
         return out;
       }
       out.has_estimates = true;
-      out.ms += double(d.bytes) / r.value;
-      if (speed.copy_start_ms.counted_by == TimeCountedBy::unknown || !std::isfinite(speed.copy_start_ms.value) ||
-          speed.copy_start_ms.value < 0) {
+      out.ms += double(d.bytes) / rate;
+      if (!(hw.copy_start_ms >= 0)) {
         out.reason = "incomplete estimate: copy_start_ms unknown";
         return out;
       }
-      out.ms += speed.copy_start_ms.value;
+      out.ms += hw.copy_start_ms;
     }
     if (*e.kv_staging_bytes > 0) {
-      if (speed.ram_bytes_per_ms.counted_by == TimeCountedBy::unknown ||
-          !finite_positive(speed.ram_bytes_per_ms.value)) {
+      if (!(hw.ram_bytes_per_ms > 0)) {
         out.reason = "incomplete estimate: ram_bytes_per_ms unknown for the switch KV staging";
         return out;
       }
       out.has_estimates = true;
-      out.ms += double(*e.kv_staging_bytes) / speed.ram_bytes_per_ms.value;
+      out.ms += double(*e.kv_staging_bytes) / hw.ram_bytes_per_ms;
     }
   }
   if (e.needs_drain || e.needs_rebuild) {
-    if (speed.sync_ms.counted_by == TimeCountedBy::unknown || !std::isfinite(speed.sync_ms.value) ||
-        speed.sync_ms.value < 0) {
+    if (!(hw.sync_ms >= 0)) {
       out.reason = "incomplete estimate: sync_ms unknown";
       return out;
     }
     out.has_estimates = true;
-    out.ms += speed.sync_ms.value;
+    out.ms += hw.sync_ms;
   }
   if (e.needs_graph_capture) {
-    if (speed.graph_capture_ms.counted_by == TimeCountedBy::unknown || !std::isfinite(speed.graph_capture_ms.value) ||
-        speed.graph_capture_ms.value < 0) {
+    if (!(hw.graph_capture_ms >= 0)) {
       out.reason = "incomplete estimate: graph_capture_ms unknown";
       return out;
     }
     out.has_estimates = true;
-    out.ms += speed.graph_capture_ms.value;
+    out.ms += hw.graph_capture_ms;
   }
   if (!std::isfinite(out.ms) || out.ms < 0) {
     out.reason = "incomplete estimate: switch price is non-finite";
@@ -1345,8 +1576,10 @@ struct DecodePrice {
 // Validates that passes cover the EXACT prompt span [base, base + rows) with
 // zero gaps, zero overlaps, and positive widths, then prices each pass's OWN
 // layers.
-PhasePrice price_prefill(const PhaseQuote& phase, const SpeedTable& speed, const std::string& candidate_id,
-                         int prompt_rows, int reused_prefix, int cpu_threads, std::vector<WiderIsSlower>* anomalies) {
+PhasePrice price_prefill(const PhaseQuote& phase, const HardwareSpecs& hw, const SpeedTable& speed,
+                          const std::string& candidate_id, int prompt_rows, int reused_prefix, int cpu_threads,
+                          std::vector<WiderIsSlower>* wider,
+                          std::vector<MeasuredTimeDiffersFromFormula>* formula_gaps) {
   PhasePrice out;
   if (!phase.capacity_known) {
     out.reason = "unknown capacity: L2 quoted no fit for this phase";
@@ -1430,16 +1663,17 @@ PhasePrice price_prefill(const PhaseQuote& phase, const SpeedTable& speed, const
     const PassWorkQuote& pass = phase.passes[k];
     chunks.push_back({pass.context_pos, pass.context_pos + pass.rows, pass.rows, &pass.layers, int(k)});
   }
-  return price_chunks(chunks, phase.placement, phase.buffer_count, speed, WorkPhase::prefill, candidate_id, "prefill",
-                      cpu_threads, anomalies);
+  return price_chunks(chunks, phase.placement, phase.buffer_count, hw, speed, WorkPhase::prefill, candidate_id,
+                      "prefill", cpu_threads, wider, formula_gaps);
 }
 
 // Validates that decode intervals cover the EXACT decode span
 // [base, base + remaining) with zero gaps and overlaps, then prices each
 // interval's round directly from its own layers.
-DecodePrice price_decode(const PhaseQuote& phase, const SpeedTable& speed, const std::string& candidate_id,
-                         int remaining_decode_tokens, int decode_base, int cpu_threads,
-                         std::vector<WiderIsSlower>* anomalies) {
+DecodePrice price_decode(const PhaseQuote& phase, const HardwareSpecs& hw, const SpeedTable& speed,
+                          const std::string& candidate_id, int remaining_decode_tokens, int decode_base,
+                          int cpu_threads, std::vector<WiderIsSlower>* wider,
+                          std::vector<MeasuredTimeDiffersFromFormula>* formula_gaps) {
   DecodePrice out;
   if (remaining_decode_tokens <= 0) {
     out.ok = true;
@@ -1519,8 +1753,8 @@ DecodePrice price_decode(const PhaseQuote& phase, const SpeedTable& speed, const
   for (size_t j = 0; j < phase.decode_intervals.size(); ++j) {
     const DecodeIntervalQuote& iv = phase.decode_intervals[j];
     const ChunkView chunk{iv.context_begin, iv.context_end, iv.decode_rows, &iv.layers, int(j)};
-    PhasePrice round = price_chunks({chunk}, phase.placement, phase.buffer_count, speed, WorkPhase::decode,
-                                    candidate_id, "decode", cpu_threads, anomalies);
+    PhasePrice round = price_chunks({chunk}, phase.placement, phase.buffer_count, hw, speed, WorkPhase::decode,
+                                    candidate_id, "decode", cpu_threads, wider, formula_gaps);
     if (!round.ok) {
       out.reason = round.reason;
       return out;
@@ -1575,7 +1809,8 @@ SwitchSaving evaluate_switch(int remaining_tokens, double stay_ms, double switch
 }
 
 std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<RejectedCandidate>* refused,
-                                              std::vector<WiderIsSlower>* anomalies) {
+                                              std::vector<WiderIsSlower>* wider,
+                                              std::vector<MeasuredTimeDiffersFromFormula>* formula_gaps) {
   auto refuse = [&](const std::string& id, const std::string& reason) {
     if (refused) refused->push_back({id, reason});
   };
@@ -1641,10 +1876,14 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
     bool all_proven = (q.bytes_counted_by != interfaces::BytesCountedBy::estimate);
     // Routing and access-pattern proof: every executed LayerWork must carry
     // measured or formula-counted routing and access patterns, never guesses.
+    // Device and host partitions carry independent counts: either estimated
+    // blocks authorization.
     auto check_layer_tags = [&](const std::vector<interfaces::LayerWork>& layers) -> bool {
       for (const auto& lw : layers) {
         if (lw.routing_counted_by == interfaces::BytesCountedBy::estimate ||
-            lw.access_pattern_counted_by == interfaces::BytesCountedBy::estimate) {
+            lw.access_pattern_counted_by == interfaces::BytesCountedBy::estimate ||
+            lw.device_access_counted_by == interfaces::BytesCountedBy::estimate ||
+            lw.host_access_counted_by == interfaces::BytesCountedBy::estimate) {
           return false;
         }
       }
@@ -1662,7 +1901,7 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
     if (!routing_ok) has_estimates = true;
     double current_to_prefill_ms = 0;
     if (q.current_to_prefill) {
-      SwitchPrice s = price_switch(*q.current_to_prefill, in.speed);
+      SwitchPrice s = price_switch(*q.current_to_prefill, in.hardware);
       if (!s.ok) {
         refuse(id, s.reason);
         continue;
@@ -1671,9 +1910,9 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
       has_estimates = has_estimates || s.has_estimates;
       all_proven = all_proven && s.proven;
     }
-    const size_t anomalies_before_prefill = anomalies ? anomalies->size() : 0;
-    PhasePrice pre = price_prefill(q.prefill, in.speed, q.candidate_id, in.workload.prompt_rows,
-                                   in.workload.reused_prefix, in.cpu_threads, anomalies);
+    const size_t gaps_before_prefill = formula_gaps ? formula_gaps->size() : 0;
+    PhasePrice pre = price_prefill(q.prefill, in.hardware, in.speed, q.candidate_id, in.workload.prompt_rows,
+                                   in.workload.reused_prefix, in.cpu_threads, wider, formula_gaps);
     if (!pre.ok) {
       refuse(id, pre.reason);
       continue;
@@ -1682,7 +1921,7 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
     all_proven = all_proven && pre.all_proven;
     double prefill_to_decode_ms = 0;
     if (decode_runs && q.prefill_to_decode) {
-      SwitchPrice s2 = price_switch(*q.prefill_to_decode, in.speed);
+      SwitchPrice s2 = price_switch(*q.prefill_to_decode, in.hardware);
       if (!s2.ok) {
         refuse(id, s2.reason);
         continue;
@@ -1693,8 +1932,9 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
     }
     DecodePrice dec;
     if (decode_runs) {
-      dec = price_decode(q.decode, in.speed, q.candidate_id, in.workload.remaining_decode_tokens,
-                         in.workload.reused_prefix + in.workload.prompt_rows, in.cpu_threads, anomalies);
+      dec = price_decode(q.decode, in.hardware, in.speed, q.candidate_id, in.workload.remaining_decode_tokens,
+                         in.workload.reused_prefix + in.workload.prompt_rows, in.cpu_threads, wider,
+                         formula_gaps);
       if (!dec.ok) {
         refuse(id, dec.reason);
         continue;
@@ -1706,11 +1946,13 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
     }
     const double prefill_ms = pre.ms;
     const double switch_ms = current_to_prefill_ms + prefill_to_decode_ms;
-    // TTFT is bound to actual first-token emission: the current switch, the
-    // prefill, the decode switch, and the first decode interval's round where
-    // decode runs (0 for prefill-only).
-    const double ttft_ms =
-        current_to_prefill_ms + prefill_ms + prefill_to_decode_ms + (decode_runs ? dec.first_round_ms : 0);
+    // TTFT is the first-token event per core/exec/generation.cpp:247,256,644:
+    // the transition into prefill (current switch, if any) plus the uncached
+    // prompt passes including the tail pass that emits token 1 (and the exact
+    // replay step for a fully cached prompt where prefill_ms == 0). It never
+    // adds the first steady decode round or the prefill->decode switch, which
+    // run after the first token.
+    const double ttft_ms = current_to_prefill_ms + prefill_ms;
     const double whole = prefill_ms + switch_ms + (decode_runs ? dec.total_ms : 0);
 
     // Execution authorization gates: the decode floor and the two relative
@@ -1776,10 +2018,10 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
     c.authorized_for_execution = quote_ok && routing_ok && all_proven && !has_estimates;
     // Any formula gap priced for this candidate marks it for diagnosis.
     // Marking never alters the order.
-    if (anomalies) {
-      for (size_t i = anomalies_before_prefill; i < anomalies->size(); ++i) {
-        const auto& a = (*anomalies)[i];
-        if (a.is_formula_gap && a.candidate_id == q.candidate_id) {
+    if (formula_gaps) {
+      for (size_t i = gaps_before_prefill; i < formula_gaps->size(); ++i) {
+        const auto& a = (*formula_gaps)[i];
+        if (a.candidate_id == q.candidate_id) {
           c.timing_looks_wrong = true;
           break;
         }
@@ -1980,6 +2222,7 @@ BestCandidateTable assemble_table(const std::vector<ExactModel>& models, const s
                                   uint64_t epoch) {
   BestCandidateTable t;
   t.speed_table_version = in.speed.version;
+  t.hardware = in.hardware;
   t.has_current = in.has_current;
   t.current_placement = in.current_placement;
   t.workload = in.workload;
@@ -2043,12 +2286,28 @@ BestCandidateTable build_best_candidate_table_runs(const std::vector<RankedRun>&
   // entry entering the table must share the EXACT same quote_epoch > 0, and
   // every quote_id must be non-empty (distinct per-run quote_ids are kept
   // per evaluation): mixed epochs or epoch == 0 invalidate the table.
+  // Each run is bound to its originating input key (cpu_threads, hardware,
+  // speed version, gates, workload remainder, current placement) and quote
+  // authority at ranking time: mismatched runs are refused rather than
+  // relabeled with the builder's key.
   uint64_t epoch = 0;
   bool first = true;
   int min_prompt_rows = 0, max_prompt_rows = 0;
   bool have_rows = false;
   for (const auto& run : runs) {
     if (run.prompt_rows < 0) {
+      t.valid = false;
+      return t;
+    }
+    // Verify the run's originating key against the builder's inputs (except
+    // prompt_rows, which is per-run). A mismatch invalidates the table.
+    if (run.cpu_threads != in.cpu_threads || run.speed_table_version != in.speed.version ||
+        !(run.hardware == in.hardware) || !(run.gates == in.gates) || run.has_current != in.has_current ||
+        (run.has_current && !(run.current_placement == in.current_placement)) ||
+        !(run.workload.reused_prefix == in.workload.reused_prefix &&
+          run.workload.remaining_decode_tokens == in.workload.remaining_decode_tokens &&
+          run.workload.decode_rows == in.workload.decode_rows &&
+          run.workload.tokens_per_round == in.workload.tokens_per_round)) {
       t.valid = false;
       return t;
     }
@@ -2137,8 +2396,18 @@ BestCandidateTable build_best_candidate_table(const std::vector<OffloadCandidate
                                               int bucket_rows) {
   // A single run builds an exact table ONLY for its own evaluated prompt
   // length: zero line-fitting, zero extrapolation, and zero authorization
-  // carry-over to any other prompt_rows.
-  return build_best_candidate_table_runs({RankedRun{in.workload.prompt_rows, ranked}}, in, bucket_rows);
+  // carry-over to any other prompt_rows. The run carries its originating key.
+  RankedRun run;
+  run.prompt_rows = in.workload.prompt_rows;
+  run.ranked = ranked;
+  run.cpu_threads = in.cpu_threads;
+  run.speed_table_version = in.speed.version;
+  run.hardware = in.hardware;
+  run.gates = in.gates;
+  run.workload = in.workload;
+  run.current_placement = in.current_placement;
+  run.has_current = in.has_current;
+  return build_best_candidate_table_runs({run}, in, bucket_rows);
 }
 
 BestCandidateTable build_best_candidate_table_pieces(const std::vector<CandidateCostPiece>& pieces,
@@ -2149,11 +2418,23 @@ BestCandidateTable build_best_candidate_table_pieces(const std::vector<Candidate
     t.valid = false;
     return t;
   }
-  // Uniform epoch across every piece; every quote_id non-empty.
+  // Uniform epoch across every piece; every quote_id non-empty. Each piece is
+  // bound to its originating input key at ranking time: mismatched pieces are
+  // refused rather than relabeled.
   uint64_t epoch = 0;
   bool first = true;
   for (const auto& pc : pieces) {
     if (pc.quote_epoch == 0 || pc.quote_id.empty() || pc.prompt_hi < pc.prompt_lo) {
+      t.valid = false;
+      return t;
+    }
+    if (pc.cpu_threads != in.cpu_threads || pc.speed_table_version != in.speed.version ||
+        !(pc.hardware == in.hardware) || !(pc.gates == in.gates) || pc.has_current != in.has_current ||
+        (pc.has_current && !(pc.current_placement == in.current_placement)) ||
+        !(pc.workload.reused_prefix == in.workload.reused_prefix &&
+          pc.workload.remaining_decode_tokens == in.workload.remaining_decode_tokens &&
+          pc.workload.decode_rows == in.workload.decode_rows &&
+          pc.workload.tokens_per_round == in.workload.tokens_per_round)) {
       t.valid = false;
       return t;
     }
@@ -2211,11 +2492,17 @@ PickResult pick_candidate(const BestCandidateTable& table, const PickQuery& q) n
     out.reason = "empty table";
     return out;
   }
-  // The full key: version, epoch, cpu_threads, placement, workload
-  // remainder, ALL THREE gates, and the exact prompt range. A lower floor,
-  // a different pool, or an out-of-range prompt never reuses the table.
+  // The full key: speed version, hardware (uniform rates), epoch,
+  // cpu_threads, placement, workload remainder, ALL THREE gates, and the
+  // exact prompt range. A lower floor, a different pool/hardware, or an
+  // out-of-range prompt never reuses the table. Fixed steps, no allocation.
   if (q.speed_table_version != table.speed_table_version) {
     out.reason = "stale speed table version";
+    return out;
+  }
+  out.steps_taken++;
+  if (!(q.hardware == table.hardware)) {
+    out.reason = "hardware changed";
     return out;
   }
   out.steps_taken++;
