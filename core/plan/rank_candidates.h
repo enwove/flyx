@@ -382,8 +382,9 @@ struct MeasuredTimeDiff {
 
 // Strictly diagnostic-only peak hardware limits (used ONLY for
 // MeasuredTimeDiff with compared_with = formula to show how far a measured
-// kernel is from the hardware roofline). NEVER a time source or veto for
-// ranking, gates, execution authorization, or lookup tables.
+// kernel is from the hardware roofline, and for the transfer physics floor
+// below). NEVER a time source or veto for ranking, gates, execution
+// authorization, or lookup tables.
 struct DiagnosticPeakRates {
   double vram_bytes_per_ms = 0;
   double ram_bytes_per_ms = 0;
@@ -391,8 +392,16 @@ struct DiagnosticPeakRates {
   int gpu_flops_dtype = FLYX_DT_BF16;
   double cpu_flops_per_ms = 0;  // per thread
   int cpu_flops_dtype = FLYX_DT_BF16;
+  double pcie_bytes_per_ms = 0;  // peak PCIe bus rate (0: unknown, no physics floor)
   bool operator==(const DiagnosticPeakRates&) const = default;
 };
+
+// The ONLY valid lower bound on a transfer is physics: bytes / peak_bus_rate
+// from DiagnosticPeakRates (Fix 7). A measured point is NOT a lower bound and
+// an extrapolated upper bound is NOT a lower bound either. Returns 0 where the
+// peak rate is unknown (no floor can be judged). Peak rates are allowed here
+// strictly as an evidence sanity check, NEVER for pricing.
+double physical_min_transfer_ms(double bytes, const DiagnosticPeakRates& peaks);
 
 // Everything one rank_candidates call prices. SpeedTable carries ALL measured
 // stage times, measured transfer rates (PcieRates, disk, shared RAM), and

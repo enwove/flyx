@@ -5032,6 +5032,95 @@ int main(int argc, char** argv) {
     }
   }
 
+  {  // PR3 Fix 7: physical_min_transfer_ms (bytes / peak_bus_rate) is the ONLY
+    // valid transfer lower bound. A 1 MB / 0.1 ms point (10 ms upper bound at
+    // 100 MB), a 4 ms exact measurement and a 5 ms wall sample all survive
+    // above the floor (peak PCIe 50 MB/ms -> 2 ms at 100 MB); a 1 ms sample
+    // below it is refused with MeasuredTimeDiff(compared_with = formula).
+    constexpr double k1MB = 1.0 * (1 << 20);
+    constexpr double k100MB = 100.0 * (1 << 20);
+    plan::DiagnosticPeakRates peaks = nominal_peaks();
+    peaks.pcie_bytes_per_ms = 50.0 * (1 << 20) / 1.0;  // 50 MB/ms
+    check(near(plan::physical_min_transfer_ms(k100MB, peaks), 2.0, 1e-9),
+          "Fix 7: physical_min_transfer_ms is bytes / peak_bus_rate (100 MB @ 50 MB/ms = 2 ms)");
+    auto xfer_series = [&](double exact_ms) {
+      plan::MeasurementSeries s;
+      s.varies = plan::MeasurementSeries::Varies::bytes;
+      s.device = interfaces::WorkStage::Device::pcie_h2d;
+      s.host_memory_class = plan::HostMemoryClass::pinned;
+      s.points.push_back({0, 0, 0, k1MB, 0.1, 4, 0.005, k1MB});
+      if (exact_ms >= 0) s.points.push_back({0, 0, 0, k100MB, exact_ms, 4, 0.005, k100MB});
+      return s;
+    };
+    auto run_100mb = [&](double exact_ms) {
+      plan::RankInputs in;
+      in.speed = test_speed();
+      in.speed.pcie.h2d_pinned.clear();
+      in.speed.pcie.h2d_pageable.clear();
+      in.speed.pcie.d2h_pinned.clear();
+      in.speed.pcie.d2h_pageable.clear();
+      in.speed.measurement_series = {xfer_series(exact_ms)};
+      in.diagnostic_peaks = peaks;
+      in.request_work.prompt_rows = 64;
+      in.cpu_threads = 8;
+      const plan::Placement pp = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
+                                               interfaces::ColdExpertPath::gpu_reads_ram);
+      interfaces::LayerWork lw;
+      lw.layer_index = 0;
+      lw.rows = 64;
+      lw.context_pos = 0;
+      interfaces::WorkStage st;
+      st.stage_id = "xfer";
+      st.device = interfaces::WorkStage::Device::pcie_h2d;
+      st.precision = FLYX_DT_BF16;
+      st.bytes = k100MB;
+      st.pinned_host = true;
+      lw.stages.push_back(st);
+      plan::PassWorkQuote pass;
+      pass.context_pos = 0;
+      pass.rows = 64;
+      pass.layers = {lw};
+      plan::CandidateQuote q = make_quote("fix7", pp, pp, {std::move(pass)}, {}, 1, "qfix7");
+      q.bytes_counted_by = interfaces::BytesCountedBy::measurement;
+      in.candidates.push_back(std::move(q));
+      std::vector<plan::RejectedCandidate> refused;
+      std::vector<plan::MeasuredTimeDiff> diffs;
+      const auto ranked = plan::rank_candidates(in, &refused, &diffs);
+      return std::tuple(ranked, refused, diffs);
+    };
+    {
+      // No exact point: 100 MB from the single 1 MB point bounds at 10 ms, above the 2 ms floor.
+      const auto [ranked, refused, diffs] = run_100mb(-1.0);
+      check(ranked.size() == 1 && near(*ranked[0].prefill_ms, 10.0, 1e-9),
+            "Fix 7: 100 MB from a 1 MB / 0.1 ms point bounds at 10 ms above the 2 ms physics floor");
+    }
+    {
+      // Exact 4 ms at 100 MB survives above the 2 ms floor.
+      const auto [ranked, refused, diffs] = run_100mb(4.0);
+      bool has_formula = false;
+      for (const auto& d : diffs) {
+        if (d.compared_with == plan::MeasuredTimeDiff::ComparedWith::formula && d.stage_id == "xfer") {
+          has_formula = true;
+        }
+      }
+      check(ranked.size() == 1 && near(*ranked[0].prefill_ms, 4.0, 1e-9) && !has_formula,
+            "Fix 7: exact 4 ms transfer measurement survives above physical_min_transfer_ms");
+    }
+    {
+      // Exact 1 ms at 100 MB is below the 2 ms floor: refused with MeasuredTimeDiff(formula).
+      const auto [ranked, refused, diffs] = run_100mb(1.0);
+      bool has_formula = false;
+      for (const auto& d : diffs) {
+        if (d.compared_with == plan::MeasuredTimeDiff::ComparedWith::formula && d.stage_id == "xfer" &&
+            near(d.formula_ms, 2.0, 1e-9) && near(d.measured_ms, 1.0, 1e-9)) {
+          has_formula = true;
+        }
+      }
+      check(ranked.empty() && refused_with(refused, "physics contradiction") && has_formula,
+            "Fix 7: 1 ms sample below physical_min_transfer_ms is refused with MeasuredTimeDiff(formula)");
+    }
+  }
+
   if (bench) {
     // Local-only lookup latency benchmark (optimized Release build, NOT a CI
     // gate). Batched timing (200 batches x 1000 varied lookups = 200,000

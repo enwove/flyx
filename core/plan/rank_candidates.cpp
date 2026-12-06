@@ -50,6 +50,13 @@ std::string make_placement_id(const Placement& p) {
 
 std::string offload_candidate_name(const OffloadCandidate& p) { return p.candidate_id; }
 
+double physical_min_transfer_ms(double bytes, const DiagnosticPeakRates& peaks) {
+  if (!(bytes > 0) || !std::isfinite(bytes)) return 0.0;
+  if (!finite_positive(peaks.pcie_bytes_per_ms)) return 0.0;
+  const double floor = bytes / peaks.pcie_bytes_per_ms;
+  return (std::isfinite(floor) && floor >= 0) ? floor : 0.0;
+}
+
 IssuedQuote::BoundPhaseBills IssuedQuote::summarize_decode(const PhaseQuote& decode) {
   BoundPhaseBills bills;
   bills.capacity_known = decode.capacity_known;
@@ -382,24 +389,61 @@ struct TransferLookupResult {
   double ms = 0;
   double linear_interp_ms = 0;
   std::string bound_from_samples;
+  bool physical_violation = false;  // priced/bound time below physical_min_transfer_ms
 };
 
 void emit_work_contradiction(std::vector<MeasuredTimeDiff>* out, const std::string& scope, const std::string& cid,
                              std::optional<int> pass_pos, const std::string& stage_id,
                              const MeasurementSeries::Point& lo, const MeasurementSeries::Point& hi, double ratio);
 
+// Emits a physics-floor diagnostic (compared_with = formula) for a transfer
+// time below physical_min_transfer_ms. Diagnosis only; the caller refuses.
+void emit_physical_min_diff(std::vector<MeasuredTimeDiff>* out, const std::string& scope, const std::string& cid,
+                            std::optional<int> pass_pos, const std::string& stage_id, double floor_ms,
+                            double measured_ms, int sample_count) {
+  if (!out || !(floor_ms > 0) || !std::isfinite(measured_ms)) return;
+  MeasuredTimeDiff d;
+  d.compared_with = MeasuredTimeDiff::ComparedWith::formula;
+  d.scope = scope;
+  d.candidate_id = cid;
+  d.pass_pos = pass_pos;
+  d.stage_id = stage_id;
+  d.formula_ms = floor_ms;
+  d.measured_ms = measured_ms;
+  d.ratio = floor_ms > 0 ? measured_ms / floor_ms : 0.0;
+  d.sample_count = sample_count;
+  d.has_enough_samples = sample_count >= 2;
+  out->push_back(std::move(d));
+}
+
 // Resolves a transfer stage's exact observed size or two-rule monotonic
 // upper bound from the ONE merged LogicalMeasurementSeries matching
 // (device = transfer direction, host_memory_class = pinned/pageable, link_id).
+// Where DiagnosticPeakRates carries a peak PCIe rate, any priced time below
+// physical_min_transfer_ms is a broken measurement: it is refused
+// (physical_violation = true) with a MeasuredTimeDiff(compared_with = formula).
 TransferLookupResult resolve_transfer_work_bound(const std::vector<LogicalMeasurementSeries>& series_index,
                                                  interfaces::WorkStage::Device dev, HostMemoryClass mem_class,
                                                  double bytes, std::vector<MeasuredTimeDiff>* diffs_out,
                                                  const std::string& scope, const std::string& cid,
-                                                 std::optional<int> pass_pos, const std::string& stage_id) {
+                                                 std::optional<int> pass_pos, const std::string& stage_id,
+                                                 const DiagnosticPeakRates* peaks = nullptr,
+                                                 bool* physical_violation_out = nullptr) {
   TransferLookupResult out;
+  if (physical_violation_out) *physical_violation_out = false;
   if (!(bytes > 0) || !std::isfinite(bytes)) return out;
   auto work_near = [](double a, double b) {
     return std::fabs(a - b) <= 1e-12 * std::max(1.0, b);
+  };
+  const double phys_floor = peaks ? physical_min_transfer_ms(bytes, *peaks) : 0.0;
+  auto check_physical = [&](double ms, int sample_count) -> bool {
+    if (phys_floor > 0 && ms < phys_floor - 1e-9) {
+      emit_physical_min_diff(diffs_out, scope, cid, pass_pos, stage_id, phys_floor, ms, sample_count);
+      out.physical_violation = true;
+      if (physical_violation_out) *physical_violation_out = true;
+      return false;
+    }
+    return true;
   };
   for (const auto& ls : series_index) {
     if (ls.varies != MeasurementSeries::Varies::bytes) continue;
@@ -413,10 +457,15 @@ TransferLookupResult resolve_transfer_work_bound(const std::vector<LogicalMeasur
       emit_work_contradiction(diffs_out, scope, cid, pass_pos, stage_id, c.lo, c.hi, c.ratio);
     }
     double exact_ms = -1.0;
+    int exact_count = 0;
     for (const auto& p : ls.raw) {
-      if (work_near(p.bytes, bytes) && p.ms > exact_ms) exact_ms = p.ms;
+      if (work_near(p.bytes, bytes) && p.ms > exact_ms) {
+        exact_ms = p.ms;
+        exact_count = p.sample_count;
+      }
     }
     if (exact_ms >= 0.0) {
+      if (!check_physical(exact_ms, exact_count)) return out;
       out.found = true;
       out.is_bound = false;
       out.ms = exact_ms;
@@ -425,6 +474,7 @@ TransferLookupResult resolve_transfer_work_bound(const std::vector<LogicalMeasur
     if (ls.broken) return out;  // whole broken transfer series gives NO inferred bounds
     const TwoRuleSeriesBound b = evaluate_two_rule_series_bound(ls, bytes);
     if (b.ok) {
+      if (!check_physical(b.bound_ms, b.sample_count)) return out;
       out.found = true;
       out.is_bound = true;
       out.ms = b.bound_ms;
@@ -448,7 +498,8 @@ std::optional<double> price_transfer_stage(const interfaces::WorkStage& stage, c
                                            TransferLookupResult* transfer_bound_out = nullptr,
                                            std::vector<MeasuredTimeDiff>* diffs_out = nullptr,
                                            const std::string* scope = nullptr, const std::string* cid = nullptr,
-                                           std::optional<int> pass_pos = std::nullopt) {
+                                           std::optional<int> pass_pos = std::nullopt,
+                                           const DiagnosticPeakRates* peaks = nullptr) {
   using Device = interfaces::WorkStage::Device;
   const double bytes = stage.bytes;
   if (transfer_bound_out) *transfer_bound_out = {};
@@ -468,9 +519,17 @@ std::optional<double> price_transfer_stage(const interfaces::WorkStage& stage, c
     case Device::pcie_d2h: {
       if (bytes > 0) {
         const bool h2d = (stage.device == Device::pcie_h2d);
+        bool phys_violation = false;
         const TransferLookupResult tb =
             resolve_transfer_work_bound(series_index, stage.device, mem_class, bytes, diffs_out, diff_scope, diff_cid,
-                                        pass_pos, stage.stage_id);
+                                        pass_pos, stage.stage_id, peaks, &phys_violation);
+        if (phys_violation) {
+          if (fail) {
+            *fail = "physics contradiction: measured transfer faster than physical minimum (stage " +
+                    stage.stage_id + ", layer " + std::to_string(layer) + ")";
+          }
+          return std::nullopt;
+        }
         if (!tb.found) {
           if (fail) {
             *fail = std::string("unmeasured scope: transfer ") + (h2d ? "pcie_h2d" : "pcie_d2h") + " (" +
@@ -1405,7 +1464,8 @@ struct Scheduler {
         // measured fixed costs.
         TransferLookupResult tb;
         const std::optional<double> t = price_transfer_stage(st, *speed, *series_index, it.layer, phase, fail, &tb,
-                                                             measured_time_diffs, scope, candidate_id, it.ctx_lo);
+                                                             measured_time_diffs, scope, candidate_id, it.ctx_lo,
+                                                             peaks);
         if (!t) return false;
         if (tb.is_bound) {
           OffloadCandidate::StageTimeBound sb;
@@ -2012,6 +2072,18 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const Placement& p
           ? (pass_ram_bytes / speed.shared_ram_bytes_per_ms.value)
           : 0.0;
   const double pass_transfer_floor = std::max({floor_h2d, floor_d2h, floor_disk, floor_host, floor_ram});
+  // Fix 7: physics floor for the pass from peak PCIe rates (bytes / peak_bus_rate).
+  double pass_physical_floor = 0;
+  if (peaks) {
+    double phys_h2d = 0, phys_d2h = 0;
+    for (const auto& it : g.items) {
+      if (it.stage->device == Device::pcie_h2d && it.stage->bytes > 0)
+        phys_h2d += physical_min_transfer_ms(it.stage->bytes, *peaks);
+      else if (it.stage->device == Device::pcie_d2h && it.stage->bytes > 0)
+        phys_d2h += physical_min_transfer_ms(it.stage->bytes, *peaks);
+    }
+    pass_physical_floor = std::max(phys_h2d, phys_d2h);
+  }
   auto emit_pass_diff = [&](const MeasuredStageSample& s) {
     if (!measured_time_diffs) return;
     MeasuredTimeDiff d;
@@ -2061,6 +2133,13 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const Placement& p
                          : "physics contradiction: measured whole pass faster than transfer bus floor";
         return out;
       }
+      if (pass_physical_floor > 0 && s.ms < pass_physical_floor - 1e-9) {
+        emit_physical_min_diff(measured_time_diffs, scope, candidate_id, sch.phase_ctx, "pass",
+                               pass_physical_floor, s.ms, s.sample_count);
+        emit_pass_diff(s);
+        out.reason = "physics contradiction: measured whole pass faster than physical minimum";
+        return out;
+      }
       const double spread = s.spread_ms > 0 ? s.spread_ms : 0.0;
       if (s.sample_count >= 2 && std::fabs(sched.ms - s.ms) > spread) {
         emit_pass_diff(s);
@@ -2086,7 +2165,8 @@ struct SwitchPrice {
 
 SwitchPrice price_switch(const PlacementChangeQuote& e, const SpeedTable& speed,
                          const std::vector<LogicalMeasurementSeries>& series_index,
-                         std::vector<MeasuredTimeDiff>* diffs_out, const std::string& candidate_id) {
+                         std::vector<MeasuredTimeDiff>* diffs_out, const std::string& candidate_id,
+                         const DiagnosticPeakRates* peaks = nullptr) {
   SwitchPrice out;
   if (!e.feasible) {
     out.reason = "switch not feasible: L2 proved no legal move";
@@ -2139,6 +2219,7 @@ SwitchPrice price_switch(const PlacementChangeQuote& e, const SpeedTable& speed,
     const double m = *e.measured_elapsed_ms;
     double floor = 0;
     bool floor_known = false;
+    double phys_floor = 0;
     auto add_pcie_floor = [&](uint64_t bytes, bool h2d, HostMemoryClass mem_class) {
       if (bytes == 0) return;
       const auto dev = h2d ? interfaces::WorkStage::Device::pcie_h2d : interfaces::WorkStage::Device::pcie_d2h;
@@ -2149,6 +2230,7 @@ SwitchPrice price_switch(const PlacementChangeQuote& e, const SpeedTable& speed,
       floor += tb.ms;
       floor_known = true;
       if (is_measured_fixed_cost(speed.copy_start_ms)) floor += speed.copy_start_ms.value;
+      if (peaks) phys_floor += physical_min_transfer_ms(double(bytes), *peaks);
     };
     add_pcie_floor(*e.download_bytes, false, e.download_memory_class);
     add_pcie_floor(*e.upload_bytes, true, e.upload_memory_class);
@@ -2180,6 +2262,11 @@ SwitchPrice price_switch(const PlacementChangeQuote& e, const SpeedTable& speed,
       out.reason = "physics contradiction: measured switch faster than bus floor";
       return out;
     }
+    if (phys_floor > 0 && m < phys_floor - 1e-9) {
+      emit_physical_min_diff(diffs_out, "switch", candidate_id, std::nullopt, "switch", phys_floor, m, 2);
+      out.reason = "physics contradiction: measured switch faster than physical minimum";
+      return out;
+    }
     out.ms = m;
     out.ok = true;
     out.proven = true;
@@ -2195,8 +2282,15 @@ SwitchPrice price_switch(const PlacementChangeQuote& e, const SpeedTable& speed,
   for (const auto& d : dirs) {
     if (d.bytes == 0) continue;
     const auto dev = d.h2d ? interfaces::WorkStage::Device::pcie_h2d : interfaces::WorkStage::Device::pcie_d2h;
+    bool phys_violation = false;
     const TransferLookupResult tb = resolve_transfer_work_bound(series_index, dev, d.mem_class, double(d.bytes),
-                                                                diffs_out, "switch", candidate_id, std::nullopt, d.what);
+                                                                diffs_out, "switch", candidate_id, std::nullopt, d.what,
+                                                                peaks, &phys_violation);
+    if (phys_violation) {
+      out.reason = std::string("physics contradiction: measured switch transfer faster than physical minimum for ") +
+                   d.what;
+      return out;
+    }
     if (!tb.found) {
       out.reason = std::string("unmeasured scope: switch ") + (d.h2d ? "pcie_h2d" : "pcie_d2h") + " (" +
                    (d.mem_class == HostMemoryClass::pinned ? "pinned" : "pageable") +
@@ -2223,9 +2317,15 @@ SwitchPrice price_switch(const PlacementChangeQuote& e, const SpeedTable& speed,
     for (const auto& d : kdirs) {
       if (d.bytes == 0) continue;
       const auto dev = d.h2d ? interfaces::WorkStage::Device::pcie_h2d : interfaces::WorkStage::Device::pcie_d2h;
+      bool phys_violation = false;
       const TransferLookupResult tb = resolve_transfer_work_bound(series_index, dev, d.mem_class, double(d.bytes),
                                                                   diffs_out, "switch", candidate_id, std::nullopt,
-                                                                  d.what);
+                                                                  d.what, peaks, &phys_violation);
+      if (phys_violation) {
+        out.reason = std::string("physics contradiction: measured switch transfer faster than physical minimum for ") +
+                     d.what;
+        return out;
+      }
       if (!tb.found) {
         out.reason = std::string("unmeasured scope: switch ") + (d.h2d ? "pcie_h2d" : "pcie_d2h") + " (" +
                      (d.mem_class == HostMemoryClass::pinned ? "pinned" : "pageable") +
@@ -2639,7 +2739,8 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
     const size_t diffs_before_prefill = diffs_sink->size();
     double current_to_prefill_ms = 0;
     if (q.current_to_prefill) {
-      SwitchPrice s = price_switch(*q.current_to_prefill, in.speed, series_index, diffs_sink, q.candidate_id);
+      SwitchPrice s =
+          price_switch(*q.current_to_prefill, in.speed, series_index, diffs_sink, q.candidate_id, diag_peaks);
       if (!s.ok) {
         refuse(id, s.reason);
         continue;
@@ -2659,7 +2760,8 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
     all_proven = all_proven && pre.all_proven;
     double prefill_to_decode_ms = 0;
     if (run_prefill_to_decode && q.prefill_to_decode) {
-      SwitchPrice s2 = price_switch(*q.prefill_to_decode, in.speed, series_index, diffs_sink, q.candidate_id);
+      SwitchPrice s2 =
+          price_switch(*q.prefill_to_decode, in.speed, series_index, diffs_sink, q.candidate_id, diag_peaks);
       if (!s2.ok) {
         refuse(id, s2.reason);
         continue;
