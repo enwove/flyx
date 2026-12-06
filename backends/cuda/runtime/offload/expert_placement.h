@@ -17,7 +17,7 @@ struct ExpertResidency {
   int top_k = 0, visits = 1;  // a token's visits of the layer: a program can visit one layer's weights twice
   int* slots = nullptr;
   uint32_t* counts = nullptr;
-  std::vector<uint64_t> total_hits;
+  RouterHitUnitTracker router_unit;
 };
 
 struct ColdWorkspace {

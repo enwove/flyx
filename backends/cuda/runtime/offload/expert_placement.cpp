@@ -212,8 +212,13 @@ void OffloadRuntime::place_from_profile(flyx_bmodel* m, const LoadLayout& plan) 
             p.down->exchange(hot, cold, total, ws.staging.bounce(0));
           },
           true);
-      if (changed)
+      if (changed) {
         CK(cudaMemcpy(p.slots, p.order.slot.data(), p.order.slot.size() * sizeof(int), cudaMemcpyHostToDevice));
+        std::vector<uint8_t> logical_resident(size_t(total), 0);
+        for (int e = 0; e < total; ++e)
+          logical_resident[size_t(e)] = p.order.slot[size_t(e)] < p.gate_up->first ? 1 : 0;
+        p.router_unit.on_residency_published(logical_resident);
+      }
       swaps += changed;
       ++layers;
     }
@@ -302,7 +307,13 @@ ExpertResidency::ExpertResidency(const MoeBlock& f)
       down(f.cold_down),
       order(f.n_experts),
       top_k(f.top_k),
-      total_hits(size_t(std::max(0, f.n_experts)), 0) {}
+      router_unit(size_t(std::max(0, f.n_experts))) {
+  if (f.n_experts > 0 && gate_up) {
+    std::vector<uint8_t> logical_resident(size_t(f.n_experts), 0);
+    for (int e = 0; e < f.n_experts; ++e) logical_resident[size_t(e)] = order.slot[size_t(e)] < gate_up->first ? 1 : 0;
+    router_unit.on_residency_published(logical_resident);
+  }
+}
 
 int OffloadRuntime::cold_expert_host_copy(const MoeBlock& moe, int expert) const {
   if (!cold_ || !moe.cold_gu || !moe.cold_down || expert < 0 || expert >= moe.n_experts) return -1;
@@ -334,20 +345,10 @@ int OffloadRuntime::cold_router_hits(const MoeBlock& moe, uint64_t* out_distinct
   const int n = moe.n_experts;
   std::vector<uint32_t> live(size_t(n), 0);
   if (cudaMemcpy(live.data(), p.counts, size_t(n) * sizeof(uint32_t), cudaMemcpyDeviceToHost) != cudaSuccess) return -1;
-  uint64_t distinct = 0, cold_rows = 0;
   const int first = p.gate_up ? p.gate_up->first : 0;
-  for (int e = 0; e < n; ++e) {
-    const uint64_t hits_e = p.total_hits[size_t(e)] + uint64_t(live[size_t(e)]);
-    if (per_expert && e < n_per_expert) per_expert[e] = hits_e;
-    const int slot = p.order.slot[size_t(e)];
-    if (slot >= first && hits_e > 0) {
-      ++distinct;
-      cold_rows += hits_e;
-    }
-  }
-  if (out_distinct) *out_distinct = distinct;
-  if (out_rows) *out_rows = cold_rows;
-  return 0;
+  return p.router_unit.summarize(
+      p.order.slot, live.data(), nullptr, [first](size_t slot) { return int(slot) < first; }, out_distinct, out_rows,
+      per_expert, n_per_expert);
 }
 
 std::shared_lock<std::shared_mutex> OffloadRuntime::expert_reads() {
@@ -394,7 +395,7 @@ void OffloadRuntime::maintain_locked(flyx_bmodel* m, ColdWorkspace& ws) {
     for (auto& [_, p] : ws.placements) {
       auto& o = p.order;
       CK(cudaMemcpy(o.counts.data(), p.counts, o.counts.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-      for (size_t i = 0; i < o.counts.size() && i < p.total_hits.size(); ++i) p.total_hits[i] += o.counts[i];
+      for (size_t i = 0; i < o.counts.size(); ++i) p.router_unit.record_drained(i, o.counts[i]);
       CK(cudaMemset(p.counts, 0, o.counts.size() * sizeof(uint32_t)));
       o.observe();
     }
@@ -405,8 +406,13 @@ void OffloadRuntime::maintain_locked(flyx_bmodel* m, ColdWorkspace& ws) {
         if (p.up) p.up->exchange(hot, cold, total, ws.staging.bounce(0));
         p.down->exchange(hot, cold, total, ws.staging.bounce(0));
       });
-      if (changed)
+      if (changed) {
         CK(cudaMemcpy(p.slots, p.order.slot.data(), p.order.slot.size() * sizeof(int), cudaMemcpyHostToDevice));
+        std::vector<uint8_t> logical_resident(size_t(total), 0);
+        for (int e = 0; e < total; ++e)
+          logical_resident[size_t(e)] = p.order.slot[size_t(e)] < p.gate_up->first ? 1 : 0;
+        p.router_unit.on_residency_published(logical_resident);
+      }
       swaps += changed;
     }
     CK(cudaEventRecord(ws.ready, nullptr));  // Publish the exchanged planes, slot maps and count resets.

@@ -239,12 +239,13 @@ private:
   // refuses copies while the machine's memory is short): the next change publishes them, moving pages or not.
   bool unpublished_ = false;
   struct Histogram {
-    explicit Histogram(size_t n) : order(n), decode(n), recorded(n), heat(n), unsaved(n), total_hits(n) {}
+    explicit Histogram(size_t n) : order(n), decode(n), recorded(n), heat(n), unsaved(n), router_unit(n) {}
     ExpertOrder order;
     uint32_t* device = nullptr;
     int* slots = nullptr;
     std::vector<uint32_t> decode, recorded;
-    std::vector<uint64_t> heat, unsaved, total_hits;  // lifetime counts and increments awaiting cache merge
+    std::vector<uint64_t> heat, unsaved;  // lifetime counts and increments awaiting cache merge
+    RouterHitUnitTracker router_unit;     // active residency/epoch unit (D, T) & per-expert hits
     std::vector<uint16_t> prior;
     int planned = 0;  // the plan's resident experts of the layer (what the CPU path would keep: decode_counts)
     bool lifetime_scores = false;

@@ -63,5 +63,65 @@ int main() {
     refused = true;
   }
   check(refused, "an out-of-range per-layer expert count refuses");
+
+  // Unit-scoped (D, T) router_hits: counts MUST stay scoped to the active residency unit
+  // and never leak or get reclassified across residency changes.
+  {
+    flyx::cuda::RouterHitUnitTracker tracker(4);
+    const std::vector<int> slots = {0, 1, 2, 3};
+    std::vector<uint8_t> res1 = {1, 1, 0, 0};  // experts 0,1 resident; 2,3 cold
+    check(!tracker.on_residency_published(res1), "initial residency publish starts unit epoch cleanly");
+    check(!tracker.on_residency_published(res1), "publishing identical residency preserves active unit");
+
+    const uint32_t live1_a[4] = {10, 20, 3, 0};
+    const uint32_t live1_b[4] = {90, 0, 4, 0};
+    uint64_t d = 99, t = 99;
+    std::array<uint64_t, 4> per{};
+    check(tracker.summarize(
+              slots, live1_a, live1_b, [&](size_t s) { return res1[s] != 0; }, &d, &t, per.data(), 4) == 0,
+          "router_hits summarize succeeds for epoch 1");
+    check(d == 1 && t == 7 && per[0] == 100 && per[2] == 7 && per[3] == 0,
+          "epoch 1 reports only active-unit cold distinct/rows (D=1, T=7)");
+
+    // Drain counts into unit_hits and add more cold hits in the same unit.
+    for (size_t e = 0; e < 4; ++e) tracker.record_drained(e, uint64_t(live1_a[e]) + live1_b[e]);
+    const uint32_t live1_more[4] = {0, 0, 0, 5};
+    check(tracker.summarize(
+              slots, live1_more, nullptr, [&](size_t s) { return res1[s] != 0; }, &d, &t, per.data(), 4) == 0,
+          "router_hits summarize succeeds after drain in same unit");
+    check(d == 2 && t == 12 && per[0] == 100 && per[2] == 7 && per[3] == 5,
+          "drained + live in same unit yields D=2, T=12");
+
+    // Residency changes: evict expert 0 to cold, promote expert 2 to resident.
+    // Even if resident count stays identical, expert 0's previous 100 hits MUST NOT be
+    // reclassified as cold under the new residency.
+    std::vector<uint8_t> res2 = {0, 1, 1, 0};
+    check(tracker.on_residency_published(res2), "residency change resets unit counters");
+    check(tracker.summarize(
+              slots, nullptr, nullptr, [&](size_t s) { return res2[s] != 0; }, &d, &t, per.data(), 4) == 0,
+          "router_hits summarize succeeds immediately after residency reset");
+    check(d == 0 && t == 0 && per == std::array<uint64_t, 4>{0, 0, 0, 0},
+          "residency change zeros (D, T) and per_expert without leaking or reclassifying prior hits");
+
+    // New hits in epoch 2 accumulate only within epoch 2.
+    const uint32_t live2[4] = {6, 4, 2, 0};
+    check(tracker.summarize(
+              slots, live2, nullptr, [&](size_t s) { return res2[s] != 0; }, &d, &t, per.data(), 4) == 0,
+          "router_hits summarize succeeds in epoch 2");
+    check(d == 1 && t == 6 && per == std::array<uint64_t, 4>{6, 4, 2, 0},
+          "epoch 2 (D, T) counts only new hits on newly cold expert 0");
+
+    // Also verify baseline subtraction when device counters were not zeroed at transition.
+    std::vector<uint8_t> res3 = {1, 0, 1, 0};
+    std::vector<uint64_t> unzeroed_live = {6, 4, 2, 0};
+    check(tracker.on_residency_published(res3, &unzeroed_live), "baseline snapshot recorded on transition");
+    const uint32_t live3[4] = {6, 9, 2, 3};  // deltas: {0, 5, 0, 3}; both cold (1 and 3)
+    check(tracker.summarize(
+              slots, live3, nullptr, [&](size_t s) { return res3[s] != 0; }, &d, &t, per.data(), 4) == 0,
+          "router_hits summarize succeeds with baseline delta");
+    check(d == 2 && t == 8 && per == std::array<uint64_t, 4>{0, 5, 0, 3},
+          "baseline subtraction isolates epoch 3 delta (D=2, T=8)");
+  }
+
   return flyx::test::finish("exact_expert_split_host");
 }
