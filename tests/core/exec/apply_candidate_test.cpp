@@ -2848,6 +2848,7 @@ int main() {
     stay_qr.rows_per_pass = 1024;
     stay_qr.committed_sessions = 1;
     stay_qr.current_candidate_id = stay_id;
+    stay_qr.source_layout = stay_qr.layout;
     auto stay_q = tbl.memory_needed(stay_qr, nullptr);
     check(stay_q.has_value(), "Round 3 Item 1 apply stay quote issues");
     if (stay_q) {
@@ -3306,6 +3307,152 @@ int main() {
         check(r.status == plan::ApplyStatus::rejected && !moved && r.reason.find("incremental peak") != std::string::npos,
               is_settle ? "Finding 1: session growth peak refuses before move in settle_return"
                         : "Finding 1: session growth peak refuses before move in apply_candidate");
+      }
+    }
+  }
+
+  {  // Blocking 6 (L2 == L4 agreement on incremental pinned bill for an existing
+     // 100-byte pinned session with 0 pinned weights, where
+     // new_pinned_weight_bytes is nullopt):
+     //   (1) 0 new pins + unknown free room -> BOTH L2 and L4 PASS
+     //   (2) 0 new pins + 50 known free (< 100 held) -> BOTH L2 and L4 PASS
+     //   (3) 60 new pins + unknown free room -> BOTH L2 and L4 REFUSE
+     //   (4) 60 new pins + 50 known free -> BOTH L2 and L4 REFUSE
+    struct B6Case {
+      const char* name;
+      uint64_t new_pins;
+      std::optional<uint64_t> free_pinned;
+      bool expect_pass;
+    };
+    const B6Case cases[] = {
+        {"0 new pins, unknown room", 0, std::nullopt, true},
+        {"0 new pins, 50 free < 100 held", 0, uint64_t{50}, true},
+        {"60 new pins, unknown room", 60, std::nullopt, false},
+        {"60 new pins, 50 free", 60, uint64_t{50}, false},
+    };
+    for (const auto& tc : cases) {
+      // To exercise BOTH quote-time L2 AND apply-time L2/L4 even for the
+      // refusing cases, first verify L2 quote_one under tc.free_pinned, and
+      // when tc.expect_pass is false also quote under generous room then
+      // tighten live host_pinned_free to tc.free_pinned so L2 check_plan and
+      // L4 apply_candidate are both directly exercised!
+      auto make_b6_table = [&](std::optional<uint64_t> snap_pinned_room) {
+        plan::MemoryTable::Backend be;
+        be.resource_snapshot = [snap_pinned_room]() -> std::optional<plan::MemoryTable::AvailableMemory> {
+          plan::MemoryTable::AvailableMemory s;
+          s.free_vram = 1000;
+          s.pinned_host_budget = snap_pinned_room;
+          s.pageable_host_budget = 16ull << 30;
+          return s;
+        };
+        be.main_model_memory = [](const plan::QuoteRequest&) -> std::optional<plan::MemoryTable::MainModelMemory> {
+          plan::MemoryTable::MainModelMemory m;
+          m.device_bytes = 200;
+          m.pinned_ram_bytes = 0;  // 0 pinned weights -> new_pinned_weight_bytes stays nullopt
+          return m;
+        };
+        be.seq_size = [tc](const plan::QuoteRequest& req) -> std::optional<flyx_seq_size> {
+          flyx_seq_size s{};
+          s.device = 100;
+          const uint64_t pinned = req.rows_per_pass == 1024 ? (100 + tc.new_pins) : 100;
+          s.host = pinned;
+          s.pinned = pinned;
+          s.device_positions = req.layout.device_positions;
+          return s;
+        };
+        be.workspace_quote = [](const plan::QuoteRequest&) -> std::optional<uint64_t> { return 50; };
+        be.move_bytes = [](const plan::QuoteRequest&) {
+          return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0ull, 0ull};
+        };
+        plan::MemoryEntry w;
+        w.layer = 0;
+        w.expert = -1;
+        w.kind = plan::MemoryEntry::Kind::whole_layer;
+        return plan::MemoryTable(std::move(be), {w});
+      };
+
+      const std::string cur_id = "L1/E0/D2048/H0/S0/R512";
+      plan::QuoteRequest qr;
+      qr.layout = {8192, 2048, FLYX_KV_AUTO, 2, 0, 0};
+      qr.source_layout = qr.layout;
+      qr.gpu_layers = 1;
+      qr.gpu_experts_per_layer = 0;
+      qr.rows_per_pass = 1024;
+      qr.kv_full_precision_rows = 0;
+      qr.committed_sessions = 1;
+      qr.current_candidate_id = cur_id;
+      qr.return_bytes = 50;
+
+      // Direct quote-time L2 check under tc.free_pinned.
+      plan::MemoryTable tbl_direct = make_b6_table(tc.free_pinned);
+      std::string qerr;
+      const auto q_direct = tbl_direct.memory_needed(qr, &qerr);
+      check(q_direct.has_value() == tc.expect_pass,
+            std::string("Blocking 6 L2 quote (") + tc.name + "): " +
+                (tc.expect_pass ? "passes" : "refuses") + " (" + qerr + ")");
+
+      // Apply-time L2 check_plan + L4 apply_candidate under tc.free_pinned.
+      plan::MemoryTable tbl_apply = make_b6_table(tc.expect_pass ? tc.free_pinned : std::optional<uint64_t>(200));
+      const auto q_apply = tbl_apply.memory_needed(qr, &qerr);
+      check(q_apply.has_value(), std::string("Blocking 6 setup quote (") + tc.name + "): " + qerr);
+      if (q_apply) {
+        const auto& qc = q_apply->candidates[0];
+        const auto need = qc.memory_to_reserve(nullptr);
+        check(need.has_value() && !qc.new_pinned_weight_bytes.has_value() &&
+                  need->pinned == (100 + tc.new_pins) && need->new_pinned == tc.new_pins,
+              std::string("Blocking 6 (") + tc.name + "): incremental new_pinned matches delta");
+
+        std::string cerr;
+        const bool l2_check_ok = tbl_apply.check_plan(
+            qc.quote_version, qc.quote_id, [] { return true; }, &cerr, /*is_settle=*/false,
+            /*return_fence_override=*/std::optional<uint64_t>(50), /*live_device_free=*/std::optional<uint64_t>(1000),
+            /*live_pinned_free=*/tc.free_pinned, /*live_pageable_free=*/std::optional<uint64_t>(16ull << 30));
+        if (tc.expect_pass || tc.free_pinned.has_value()) {
+          check(l2_check_ok == tc.expect_pass,
+                std::string("Blocking 6 L2 check_plan (") + tc.name + "): " +
+                    (tc.expect_pass ? "passes" : "refuses") + " (" + cerr + ")");
+        }
+
+        bool moved = false;
+        plan::ApplyBackend b;
+        b.memory_table = &tbl_apply;
+        b.verify_old = [] { return true; };
+        b.verify_new = [] { return true; };
+        b.barrier_held = [] { return true; };
+        b.move = [&moved] {
+          moved = true;
+          return 0;
+        };
+        b.snapshot = [&]() -> std::optional<plan::ApplyBackend::Snapshot> {
+          plan::ApplyBackend::Snapshot s;
+          s.quote_version = moved ? qc.quote_version + 1 : qc.quote_version;
+          s.quote_id = qc.quote_id;
+          s.candidate = candidate(moved ? qc.candidate_id : cur_id, 200);
+          s.device_free = 1000;
+          s.host_pinned_free = tc.free_pinned;
+          s.host_pageable_free = 16ull << 30;
+          s.committed_sessions = 1;
+          return s;
+        };
+        plan::ApplyRequest req;
+        req.current = candidate(cur_id, 200);
+        req.desired = candidate(qc.candidate_id, 200);
+        req.reservation.candidate_id = qc.candidate_id;
+        req.reservation.quote_id = qc.quote_id;
+        req.reservation.quote_version = qc.quote_version;
+        req.reservation.device_bytes = need->device_admission;
+        req.reservation.pinned_ram_bytes = need->pinned;
+        req.reservation.pageable_ram_bytes = need->pageable;
+        req.reservation.return_bytes = need->return_fence;
+        req.reservation.committed_sessions = 1;
+        req.reservation.valid = true;
+        req.quote = qc;
+        req.move_requested = true;
+        req.quiescent = true;
+        const plan::ApplyResult r = plan::apply_candidate(req, b);
+        check((r.status == plan::ApplyStatus::applied) == tc.expect_pass && moved == tc.expect_pass,
+              std::string("Blocking 6 L4 apply_candidate (") + tc.name + "): " +
+                  (tc.expect_pass ? "applied" : "refused") + " (" + r.reason + ")");
       }
     }
   }

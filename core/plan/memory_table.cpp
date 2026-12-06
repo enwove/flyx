@@ -1133,7 +1133,7 @@ std::optional<MemoryNeeded> MemoryTable::quote_one(const QuoteRequest& req,
   std::optional<std::string> prior_borrow;
   flyx_seq_layout resolved_source_layout{};
   bool have_source_layout = false;
-  bool same_layout_as_prior = true;
+  bool same_layout_as_prior = !req.current_candidate_id.has_value() || req.pre_open;
   const MemoryNeeded::CandidateQuote* observed_prior = nullptr;
   if (!req.pre_open && req.current_candidate_id.has_value()) {
     if (!parse_candidate_id(*req.current_candidate_id, &prior_l, &prior_e, &prior_d, &prior_h, &prior_s,
@@ -1179,7 +1179,7 @@ std::optional<MemoryNeeded> MemoryTable::quote_one(const QuoteRequest& req,
     }
   }
   const bool id_matches = req.current_candidate_id.has_value() && *req.current_candidate_id == new_id;
-  const bool identical = !req.pre_open && id_matches && (!have_source_layout || same_layout_as_prior);
+  const bool identical = !req.pre_open && id_matches && have_source_layout && same_layout_as_prior;
   std::optional<uint64_t> download_bytes;
   std::optional<uint64_t> upload_bytes;
   if (identical) {
@@ -1571,12 +1571,11 @@ std::optional<MemoryNeeded> MemoryTable::quote_one(const QuoteRequest& req,
     return refuse("no host budget quote: pinned host room unknown, never unbounded");
   if ((qc.pageable_ram_bytes > 0 || qc.session.pageable_ram_bytes > 0) && !snapshot.pageable_host_budget)
     return refuse("no pageable host budget quote: pageable room unknown, never unbounded");
-  // Complete host totals (weights + session, already folding target, MTP,
-  // drafters, PLE, vision, and sessions) against their own rooms.
+  // Incremental pinned bill (weights + session delta; full footprint on cold/pre-open)
+  // and complete pageable bill against their own rooms.
   {
-    const uint64_t all_pinned_need = sat_add_u64(qc.pinned_ram_bytes, sess_pinned_total);
     if (snapshot.pinned_host_budget && *snapshot.pinned_host_budget != UINT64_MAX &&
-        all_pinned_need > *snapshot.pinned_host_budget)
+        qneed->new_pinned > *snapshot.pinned_host_budget)
       return refuse("over pinned host budget: weights, session, PLE and vision exceed pinned room");
     const uint64_t all_pageable_need = sat_add_u64(qc.pageable_ram_bytes, sess_pageable_total);
     if (snapshot.pageable_host_budget && *snapshot.pageable_host_budget != UINT64_MAX &&
@@ -1592,9 +1591,8 @@ std::optional<MemoryNeeded> MemoryTable::quote_one(const QuoteRequest& req,
       if (!snapshot.pageable_host_budget)
         return refuse("no pageable host budget quote: pageable room unknown, never unbounded");
     }
-    const uint64_t all_pinned_need = sat_add_u64(qc.pinned_ram_bytes, sess_pinned_total);
     const uint64_t all_pageable_need = sat_add_u64(qc.pageable_ram_bytes, sess_pageable_total);
-    const uint64_t total_pinned_need = sat_add_u64(all_pinned_need, ple_pageable);
+    const uint64_t total_pinned_need = sat_add_u64(qneed->new_pinned, ple_pageable);
     if (snapshot.pinned_host_budget && *snapshot.pinned_host_budget != UINT64_MAX &&
         total_pinned_need > *snapshot.pinned_host_budget)
       return refuse("PLE table over pinned host budget: non-pageable table bounded by pinned ceiling");
@@ -2028,7 +2026,9 @@ std::optional<CandidateQuote> MemoryTable::issue_rank_quote(
     if (checked_add3_u64(bills.device_bytes, bills.session.device_bytes, bills.workspace_bytes, &admission) &&
         admission <= snap.free_vram) {
       fits = true;
-      const uint64_t pinned_need = sat_add_u64(bills.pinned_ram_bytes, bills.session.pinned_ram_bytes);
+      const auto rank_need = bills.memory_to_reserve(nullptr);
+      const uint64_t pinned_need =
+          rank_need ? rank_need->new_pinned : sat_add_u64(bills.pinned_ram_bytes, bills.session.pinned_ram_bytes);
       const uint64_t pageable_need = sat_add_u64(bills.pageable_ram_bytes, bills.session.pageable_ram_bytes);
       if (snap.pinned_host_budget && *snap.pinned_host_budget != UINT64_MAX &&
           pinned_need > *snap.pinned_host_budget)

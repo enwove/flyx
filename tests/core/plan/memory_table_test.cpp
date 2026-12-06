@@ -3635,6 +3635,7 @@ int main() {
       stay_req.kv_full_precision_rows = 0;
       stay_req.layout.strata_from = 0;
       stay_req.current_candidate_id = "L1/E0/D2048/H0/S0/R1024";
+      stay_req.source_layout = stay_req.layout;
       std::string qerr;
       auto stay_q = tbl.memory_needed(stay_req, &qerr);
       check(stay_q.has_value(), "Round 3 Item 1 stay quote (900 resident, 200 free, 0 upload) issues");
@@ -4261,6 +4262,57 @@ int main() {
       }
     }
 
+    // Blocking 3 (unknown source layout on equal candidate_id): removing
+    // source_layout without quoting the source first MUST NOT take the stay
+    // shortcut (0 billed growth, 0 source sizing calls); it MUST refuse
+    // "unknown prior layout" instead of letting a 100-byte growth slip through
+    // with 60 bytes free.
+    {
+      int seq_calls_unknown = 0;
+      plan::MemoryTable::Backend be_b3u;
+      be_b3u.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
+        plan::MemoryTable::AvailableMemory s;
+        s.free_vram = 60;
+        s.pinned_host_budget = 16ull << 30;
+        s.pageable_host_budget = 16ull << 30;
+        return s;
+      };
+      be_b3u.main_model_memory = [](const plan::QuoteRequest&) -> std::optional<plan::MemoryTable::MainModelMemory> {
+        plan::MemoryTable::MainModelMemory m;
+        m.device_bytes = 600;
+        return m;
+      };
+      be_b3u.seq_size = [&seq_calls_unknown](const plan::QuoteRequest& req) -> std::optional<flyx_seq_size> {
+        ++seq_calls_unknown;
+        flyx_seq_size s{};
+        s.device = req.layout.copy_host == 1 ? 200 : 300;
+        s.device_positions = req.layout.device_positions;
+        s.copies = 0;
+        return s;
+      };
+      be_b3u.workspace_quote = [](const plan::QuoteRequest&) -> std::optional<uint64_t> { return 0; };
+      be_b3u.move_bytes = [](const plan::QuoteRequest&) {
+        return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0ull, 0ull};
+      };
+      plan::MemoryTable tbl_b3u(std::move(be_b3u), {w});
+
+      auto dst_req = canned_request();
+      dst_req.gpu_layers = 1;
+      dst_req.gpu_experts_per_layer = 0;
+      dst_req.rows_per_pass = 1024;
+      dst_req.kv_full_precision_rows = 0;
+      dst_req.layout.strata_from = 0;
+      dst_req.layout.copy_host = 2;
+      dst_req.return_bytes = 0;
+      dst_req.current_candidate_id = "L1/E0/D2048/H0/S0/R1024";
+      dst_req.source_layout = std::nullopt;  // source never observed and omitted
+      std::string uerr;
+      const auto uq = tbl_b3u.memory_needed(dst_req, &uerr);
+      check(!uq.has_value() && uerr.find("unknown prior layout") != std::string::npos,
+            "Blocking 3 (unknown source): equal-ID move with omitted source_layout refuses instead of taking stay shortcut (" +
+                uerr + ")");
+    }
+
     // Blocking 4: Ordered shrink credit in BOTH check_plan and apply_plan.
     // Pass: 60 free + 100 shrink = 160 >= 80 workspace + 60 return fence = 140.
     // Fail: 60 free + 100 shrink = 160 < 120 workspace + 60 return fence = 180.
@@ -4382,6 +4434,91 @@ int main() {
       } else {
         check(!q6.has_value() && err6.find("pinned host room unknown") != std::string::npos,
               "Blocking 6 L2: >0 new pinned bytes refuses with unknown pinned room (" + err6 + ")");
+      }
+    }
+
+    // Blocking 6 (L2 incremental pinned bill across all 4 cases for an existing
+    // 100-byte pinned session with 0 pinned weights, so new_pinned_weight_bytes
+    // is nullopt):
+    //   (1) 0 new pins + unknown free room -> PASS
+    //   (2) 0 new pins + 50 known free (< 100 already held) -> PASS
+    //   (3) 60 new pins + unknown free room -> REFUSE
+    //   (4) 60 new pins + 50 known free -> REFUSE
+    struct B6Case {
+      const char* name;
+      uint64_t new_pins;
+      std::optional<uint64_t> free_pinned;
+      bool expect_pass;
+    };
+    const B6Case b6_cases[] = {
+        {"0 new pins, unknown room", 0, std::nullopt, true},
+        {"0 new pins, 50 free < 100 held", 0, uint64_t{50}, true},
+        {"60 new pins, unknown room", 60, std::nullopt, false},
+        {"60 new pins, 50 free", 60, uint64_t{50}, false},
+    };
+    for (const auto& tc : b6_cases) {
+      plan::MemoryTable::Backend be_inc;
+      be_inc.resource_snapshot = [tc]() -> std::optional<plan::MemoryTable::AvailableMemory> {
+        plan::MemoryTable::AvailableMemory s;
+        s.free_vram = 1000;
+        s.pinned_host_budget = tc.free_pinned;
+        s.pageable_host_budget = 16ull << 30;
+        return s;
+      };
+      be_inc.main_model_memory = [](const plan::QuoteRequest&) -> std::optional<plan::MemoryTable::MainModelMemory> {
+        plan::MemoryTable::MainModelMemory m;
+        m.device_bytes = 200;
+        m.pinned_ram_bytes = 0;  // weights have 0 pinned bytes -> new_pinned_weight_bytes stays nullopt
+        return m;
+      };
+      be_inc.seq_size = [tc](const plan::QuoteRequest& req) -> std::optional<flyx_seq_size> {
+        flyx_seq_size s{};
+        s.device = 100;
+        // Prior (R512) holds 100 pinned session bytes; destination (R1024) holds 100 + new_pins.
+        const uint64_t pinned = req.rows_per_pass == 1024 ? (100 + tc.new_pins) : 100;
+        s.host = pinned;
+        s.pinned = pinned;
+        s.device_positions = req.layout.device_positions;
+        return s;
+      };
+      be_inc.workspace_quote = [](const plan::QuoteRequest&) -> std::optional<uint64_t> { return 50; };
+      be_inc.move_bytes = [](const plan::QuoteRequest&) {
+        return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0ull, 0ull};
+      };
+      plan::MemoryTable tbl_inc(std::move(be_inc), {w});
+      auto req_inc = canned_request();
+      req_inc.gpu_layers = 1;
+      req_inc.gpu_experts_per_layer = 0;
+      req_inc.rows_per_pass = 1024;
+      req_inc.kv_full_precision_rows = 0;
+      req_inc.layout.strata_from = 0;
+      req_inc.current_candidate_id = "L1/E0/D2048/H0/S0/R512";
+      req_inc.source_layout = req_inc.layout;
+      req_inc.return_bytes = 50;
+      std::string err_inc;
+      const auto qi = tbl_inc.memory_needed(req_inc, &err_inc);
+      if (tc.expect_pass) {
+        check(qi.has_value(), std::string("Blocking 6 L2 (") + tc.name + "): quotes cleanly (" + err_inc + ")");
+        if (qi) {
+          const auto& c = qi->candidates[0];
+          check(!c.new_pinned_weight_bytes.has_value() && c.memory_to_reserve()->pinned == 100 &&
+                    c.memory_to_reserve()->new_pinned == 0,
+                std::string("Blocking 6 L2 (") + tc.name + "): held=100, new_pinned=0");
+          std::string cerr, aerr;
+          check(tbl_inc.check_plan(c.quote_version, c.quote_id, [] { return true; }, &cerr),
+                std::string("Blocking 6 L2 (") + tc.name + "): check_plan passes (" + cerr + ")");
+          bool moved = false;
+          check(tbl_inc.apply_plan(c.quote_version, c.quote_id, [] { return true; },
+                                   [&](const auto&, std::string*) {
+                                     moved = true;
+                                     return true;
+                                   },
+                                   &aerr) &&
+                    moved,
+                std::string("Blocking 6 L2 (") + tc.name + "): apply_plan passes (" + aerr + ")");
+        }
+      } else {
+        check(!qi.has_value(), std::string("Blocking 6 L2 (") + tc.name + "): quote refuses (" + err_inc + ")");
       }
     }
   }

@@ -3972,14 +3972,54 @@ void test_prefill_loans_exec(const std::string& model_path) {
           "blocking 1b: isolated state blocks subsequent work");
   }
 
-  // Blocking 2 (512-row 1->0 probe): ask for 1 resident expert, delegate lands at 0 and returns 0.
-  // Engine must verify independent placement via memory() / plan_facts() and never run wide prefill at 0 while recording 1.
-  for (bool with_plan_facts : {false, true}) {
+  // Blocking 2a (valid mapped/hybrid plan_facts residency probe): CUDA's
+  // OffloadRuntime::decode_counts leaves plan_facts.resident == 0 on mapped
+  // (path == 1) and hybrid (path == 2) paths even with 2 experts resident.
+  // Valid moves MUST succeed and run 1 wide loaned pass (NOT 4 base passes).
+  for (const int pf_mode : {1, 2, 10}) {
+    LoanMockApiRestorer restore_api;
+    g_loan_mock.reset(2048);
+    static int active_pf_mode_2a = 1;
+    active_pf_mode_2a = pf_mode;
+    g_loan_mock_api.plan_facts = [](flyx_bmodel*, flyx_plan_facts* out) -> int {
+      if (!out) return -1;
+      *out = {};
+      out->choice = 1;
+      out->path = (active_pf_mode_2a == 2) ? 2 : 1;
+      // Real CUDA mapped/hybrid shape leaves resident == 0; mode 10 reports exact count.
+      out->resident = (active_pf_mode_2a == 10) ? double(g_loan_mock.current_experts) : 0.0;
+      return 0;
+    };
+    Engine e;
+    std::string err;
+    auto opts = make_opts("auto");
+    opts.backend_options = "strata_profile=nocache";
+    check(e.load(model_path, opts, &err), "blocking 2a load: " + err);
+    fund_loan_device();
+    price_lifecycle_loan(e);
+    g_loan_mock.prefill_calls.clear();
+    GenerateResult r{};
+    const auto got = run_gen(e, prompt_1024, 12, &r);
+    check(same_tokens(got, want_1024),
+          "blocking 2a (mode=" + std::to_string(pf_mode) + "): Gate 4 bit-identical tokens");
+    check(g_loan_mock.prefill_calls.size() == 1 && g_loan_mock.prefill_calls[0].rows == 1024 &&
+              g_loan_mock.prefill_calls[0].is_loan && g_loan_mock.prefill_calls[0].experts < 2,
+          "blocking 2a (mode=" + std::to_string(pf_mode) +
+              "): valid mapped residency ran 1 wide loaned pass (not 4 base passes; calls=" +
+              std::to_string(g_loan_mock.prefill_calls.size()) + ")");
+    check(g_loan_mock.current_experts == 2 && !e.loan_isolated(),
+          "blocking 2a (mode=" + std::to_string(pf_mode) + "): settled cleanly back to 2 resident experts");
+  }
+
+  // Blocking 2b (512-row 1->0 wrong-split probe): ask for 1 resident expert, delegate lands at 0 and returns 0.
+  // Engine must verify independent placement via memory() / plan_facts() and never run wide prefill at 0 while recording 1,
+  // including when plan_facts reports the real CUDA mapped-path shape (choice=1, path=1, resident=0).
+  for (const int pf_mode : {0, 1, 3}) {
     LoanMockApiRestorer restore_api;
     g_loan_mock.reset(512);
     Engine e;
     std::string err;
-    check(e.load(model_path, make_opts("auto"), &err), "blocking 2 load: " + err);
+    check(e.load(model_path, make_opts("auto"), &err), "blocking 2b load: " + err);
     fund_loan_device();
     price_lifecycle_loan(e);
     g_loan_mock.prefill_calls.clear();
@@ -3997,16 +4037,20 @@ void test_prefill_loans_exec(const std::string& model_path) {
       }
       return saved_residency_2(nullptr, experts, out);
     };
-    if (with_plan_facts) {
+    if (pf_mode != 0) {
+      static int active_pf_mode_2b = 1;
+      active_pf_mode_2b = pf_mode;
       g_loan_mock_api.plan_facts = [](flyx_bmodel*, flyx_plan_facts* out) -> int {
         if (!out) return -1;
         *out = {};
-        out->resident = float(g_loan_mock.current_experts) / float(g_loan_mock.total_experts);
+        out->choice = 1;
+        out->path = active_pf_mode_2b;
+        out->resident = (active_pf_mode_2b == 3) ? double(g_loan_mock.current_experts) : 0.0;
         return 0;
       };
     }
     Session s(&e);
-    check(s.init(&err), "blocking 2 session init: " + err);
+    check(s.init(&err), "blocking 2b session init: " + err);
     GenerateRequest rq;
     rq.prompt = prompt_1024;
     rq.max_new_tokens = 12;
@@ -4021,13 +4065,14 @@ void test_prefill_loans_exec(const std::string& model_path) {
         },
         &gr, &err);
     check(rc == 0 && same_tokens(out, want_1024),
-          "blocking 2: rolled back to verified base and produced identical tokens");
+          "blocking 2b (mode=" + std::to_string(pf_mode) + "): rolled back to verified base and produced identical tokens");
     bool ran_wide_at_zero = false;
     for (const auto& c : g_loan_mock.prefill_calls) {
       if (c.is_loan || c.experts == 0) ran_wide_at_zero = true;
     }
     check(!ran_wide_at_zero && g_loan_mock.current_experts == 2 && !e.loan_isolated(),
-          "blocking 2: refused contradicted 1->0 split (never ran wide prefill at 0 experts)");
+          "blocking 2b (mode=" + std::to_string(pf_mode) +
+              "): refused contradicted 1->0 split (never ran wide prefill at 0 experts)");
   }
 
   // Blocking 3b: deferred settle must use loaner's exact recorded source layout, never incoming session or budget layout.

@@ -236,9 +236,7 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
         const uint64_t extra_pinned_res =
             req.reservation.pinned_ram_bytes > need->pinned ? req.reservation.pinned_ram_bytes - need->pinned : 0;
         const uint64_t check_pinned =
-            q.new_pinned_weight_bytes.has_value()
-                ? std::max(need->new_pinned, extra_pinned_res)
-                : req.reservation.pinned_ram_bytes;
+            need->new_pinned > UINT64_MAX - extra_pinned_res ? UINT64_MAX : need->new_pinned + extra_pinned_res;
         if (check_pinned > 0) {
           if (!before->host_pinned_free) {
             if (refuse_reason) {

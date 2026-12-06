@@ -995,6 +995,7 @@ plan::QuoteRequest make_shadow_quote_request(const ShadowSnapshot& snap, int kv_
     req.current_candidate_id = plan::format_candidate_id(
         req.gpu_layers, req.gpu_experts_per_layer, snap.seq_size->device_positions, snap.seq_size->copies,
         req.kv_full_precision_rows, req.order, req.cold_path, std::nullopt, req.rows_per_pass);
+    if (snap.seq_layout.has_value()) req.source_layout = *snap.seq_layout;
   }
   return req;
 }

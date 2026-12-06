@@ -280,6 +280,29 @@ std::string layout_text(int experts, const plan::PlanPoint& p) {
 // return space because the fence is part of every move peak, never narrowed
 // away: spending it would strand the return with no provable peak.
 
+// Independent plan_facts residency check: CUDA's OffloadRuntime::decode_counts
+// leaves plan_facts.resident at 0 on the mapped (path == 1) and hybrid
+// (path == 2) paths whenever mapped experts are active. Only require
+// pf.resident == want_experts when plan_facts actually populates a resident
+// count (pf.resident > 0, or the CPU cold path path == 3); on mapped/hybrid
+// paths with pf.resident == 0, placement is verified by independent memory().
+bool plan_facts_matches_experts(const flyx_plan_facts& pf, int want_experts, std::string* why) {
+  if (pf.choice == 0 && pf.path == 0) return true;
+  if (!std::isfinite(pf.resident) || pf.resident < 0.0) {
+    if (why) *why = "plan_facts resident experts is invalid";
+    return false;
+  }
+  const bool mapped_resident_unreported = (pf.path == 1 || pf.path == 2) && pf.resident == 0.0;
+  if (!mapped_resident_unreported && std::abs(pf.resident - double(want_experts)) > 1e-3) {
+    if (why) {
+      *why = "plan_facts resident experts " + std::to_string(pf.resident) + " != expected " +
+             std::to_string(want_experts);
+    }
+    return false;
+  }
+  return true;
+}
+
 template <class F>
 struct ScopeExit {
   F run;
@@ -2504,14 +2527,7 @@ Engine::LoanAttempt Engine::begin_prefill_loan_locked(Session& s, int from, int 
           if (why) *why = "independent plan_facts() query failed";
           return false;
         }
-        if ((pf.choice != 0 || pf.path != 0) &&
-            (!std::isfinite(pf.resident) || std::abs(pf.resident - double(want_experts)) > 1e-3)) {
-          if (why) {
-            *why = "plan_facts resident experts " + std::to_string(pf.resident) + " != expected " +
-                   std::to_string(want_experts);
-          }
-          return false;
-        }
+        if (!plan_facts_matches_experts(pf, want_experts, why)) return false;
       }
       if (want_experts == base_experts) {
         if (m.weights != weights_before) {
@@ -2975,10 +2991,7 @@ Engine::SettleAttempt Engine::settle_loan_via_l4_locked(bool another_request_ope
     if (api_->plan_facts) {
       flyx_plan_facts pf{};
       if (api_->plan_facts(bm_, &pf) != 0) return false;
-      if ((pf.choice != 0 || pf.path != 0) &&
-          (!std::isfinite(pf.resident) || std::abs(pf.resident - double(want_experts)) > 1e-3)) {
-        return false;
-      }
+      if (!plan_facts_matches_experts(pf, want_experts, nullptr)) return false;
     }
     if (out_weights) *out_weights = m.weights;
     return true;
