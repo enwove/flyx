@@ -451,6 +451,11 @@ class Engine {
     std::lock_guard<std::mutex> lock(plan_mu_);
     return dyn_.pass_times;
   }
+  std::optional<uint64_t> measured_weight_bytes(int experts) const {
+    std::lock_guard<std::mutex> lock(plan_mu_);
+    if (const auto it = dyn_.measured_weights.find(experts); it != dyn_.measured_weights.end()) return it->second;
+    return std::nullopt;
+  }
   // A request's first prompt pass from position 0, `rows` rows the whole width its plan takes, timed from its
   // submission until the device finished it (`ms`): a sample of that width's pass time at the split the device holds
   // now (plan::PassTimes; the loans' price follows the recent ones beside the load's, their lower median).

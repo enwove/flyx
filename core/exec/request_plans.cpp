@@ -282,25 +282,40 @@ std::string layout_text(int experts, const plan::PlanPoint& p) {
 
 // Independent plan_facts residency check: CUDA's OffloadRuntime::decode_counts
 // leaves plan_facts.resident at 0 on the mapped (path == 1) and hybrid
-// (path == 2) paths whenever mapped experts are active. Only require
-// pf.resident == want_experts when plan_facts actually populates a resident
-// count (pf.resident > 0, or the CPU cold path path == 3); on mapped/hybrid
-// paths with pf.resident == 0, placement is verified by independent memory().
-bool plan_facts_matches_experts(const flyx_plan_facts& pf, int want_experts, std::string* why) {
+// (path == 2) paths whenever mapped experts are active. Only treat
+// pf.resident as an independent residency observation when plan_facts actually
+// populates a resident count (pf.resident > 0, or the CPU cold path path == 3);
+// on mapped/hybrid paths with pf.resident == 0, placement must be independently
+// distinguished by memory().weights.
+bool plan_facts_matches_experts(const flyx_plan_facts& pf, int want_experts, std::string* why,
+                                bool* observed_resident = nullptr) {
+  if (observed_resident) *observed_resident = false;
   if (pf.choice == 0 && pf.path == 0) return true;
   if (!std::isfinite(pf.resident) || pf.resident < 0.0) {
     if (why) *why = "plan_facts resident experts is invalid";
     return false;
   }
   const bool mapped_resident_unreported = (pf.path == 1 || pf.path == 2) && pf.resident == 0.0;
-  if (!mapped_resident_unreported && std::abs(pf.resident - double(want_experts)) > 1e-3) {
-    if (why) {
-      *why = "plan_facts resident experts " + std::to_string(pf.resident) + " != expected " +
-             std::to_string(want_experts);
+  if (!mapped_resident_unreported) {
+    if (std::abs(pf.resident - double(want_experts)) > 1e-3) {
+      if (why) {
+        *why = "plan_facts resident experts " + std::to_string(pf.resident) + " != expected " +
+               std::to_string(want_experts);
+      }
+      return false;
     }
-    return false;
+    if (observed_resident) *observed_resident = true;
   }
   return true;
+}
+
+// Maximum shortfall from expected_delta that still distinguishes the target
+// split from both the prior split and the adjacent split toward prior: never
+// overlaps prior_bytes or the adjacent split even when granularity >= delta.
+uint64_t split_distinguishing_shortfall(uint64_t expected_delta, uint64_t adj_delta, uint64_t granularity) {
+  const uint64_t sep = adj_delta > 0 ? std::min(expected_delta, adj_delta) : expected_delta;
+  const uint64_t strict_half = sep > 1 ? (sep - 1) / 2 : 0;
+  return std::min(granularity, strict_half);
 }
 
 template <class F>
@@ -1495,17 +1510,57 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
     }
     if (rc == 0) {
       flyx_memory_info m{};
-      api_->memory(bm_, &m);
-      note_weight_bytes(target.experts, m.weights);
-      const auto from = plan_weights_at(before_experts), to = plan_weights_at(target.experts);
-      if (from && to && m.weights > weights_before && to->first > from->first) {
-        const uint64_t took = m.weights - weights_before, est = to->first - from->first;
-        std::lock_guard<std::mutex> lock(plan_mu_);
-        dyn_.overshoot = std::max<uint64_t>(dyn_.overshoot, took - std::min(took, est));
+      const bool mem_ok = api_->memory(bm_, &m) == 0;
+      bool pf_ok = true;
+      bool pf_observed = false;
+      std::string pf_why;
+      if (api_->plan_facts) {
+        flyx_plan_facts pf{};
+        pf_ok = api_->plan_facts(bm_, &pf) == 0 &&
+                plan_facts_matches_experts(pf, target.experts, &pf_why, &pf_observed);
       }
-      if (opt_.verbose)
-        log::info("flyx: request plan move: the weights %.3f GB on the device at %d experts (%+.3f GB)",
-                  m.weights / 1e9, target.experts, (double(m.weights) - double(weights_before)) / 1e9);
+      const auto from = plan_weights_at(before_experts), to = plan_weights_at(target.experts);
+      const bool shrink = target.experts < before_experts;
+      const uint64_t expected_delta =
+          (from && to) ? (shrink ? (from->first > to->first ? from->first - to->first : 0)
+                                 : (to->first > from->first ? to->first - from->first : 0))
+                       : 0;
+      const auto adj = plan_weights_at(shrink ? target.experts + 1 : target.experts - 1);
+      const uint64_t adj_delta =
+          (adj && to) ? (shrink ? (adj->first > to->first ? adj->first - to->first : 0)
+                                : (to->first > adj->first ? to->first - adj->first : 0))
+                      : 0;
+      bool distinguished = mem_ok && pf_ok;
+      if (distinguished && expected_delta > 0) {
+        const bool moved_dir = shrink ? (m.weights < weights_before) : (m.weights > weights_before);
+        if (cost.pages == 0 || !moved_dir) {
+          distinguished = false;
+        } else {
+          const uint64_t moved_bytes = shrink ? (weights_before - m.weights) : (m.weights - weights_before);
+          const uint64_t gran = std::max<uint64_t>(m.granularity, held.granularity);
+          const uint64_t max_shortfall = split_distinguishing_shortfall(expected_delta, adj_delta, gran);
+          if (expected_delta > moved_bytes && (expected_delta - moved_bytes) > max_shortfall) {
+            distinguished = false;
+          }
+        }
+      } else if (distinguished && !pf_observed) {
+        distinguished = false;
+      }
+      if (!distinguished) {
+        residency_ok = false;
+        moved_to = (mem_ok && m.weights != weights_before) ? target.experts : before_experts;
+        residency_note = "; residency placement not independently distinguished" + (pf_why.empty() ? "" : ": " + pf_why);
+      } else {
+        note_weight_bytes(target.experts, m.weights);
+        if (from && to && m.weights > weights_before && to->first > from->first) {
+          const uint64_t took = m.weights - weights_before, est = to->first - from->first;
+          std::lock_guard<std::mutex> lock(plan_mu_);
+          dyn_.overshoot = std::max<uint64_t>(dyn_.overshoot, took - std::min(took, est));
+        }
+        if (opt_.verbose)
+          log::info("flyx: request plan move: the weights %.3f GB on the device at %d experts (%+.3f GB)",
+                    m.weights / 1e9, target.experts, (double(m.weights) - double(weights_before)) / 1e9);
+      }
     }
     if (residency_ok) {
       moved_to = target.experts;
@@ -2505,6 +2560,10 @@ Engine::LoanAttempt Engine::begin_prefill_loan_locked(Session& s, int from, int 
     const uint64_t est_drop =
         (est_base && est_cand && est_base->first > est_cand->first) ? est_base->first - est_cand->first : 0;
     const uint64_t quoted_drop = q.download_bytes.value_or(est_drop);
+    const uint64_t expected_drop = quoted_drop > 0 ? quoted_drop : est_drop;
+    const auto est_above = (cand.experts < base_experts) ? plan_weights_at(cand.experts + 1) : std::nullopt;
+    const uint64_t adj_above_drop =
+        (est_above && est_cand && est_above->first > est_cand->first) ? est_above->first - est_cand->first : 0;
     std::optional<uint64_t> measured_cand_weights;
     {
       std::lock_guard<std::mutex> lock(plan_mu_);
@@ -2521,13 +2580,14 @@ Engine::LoanAttempt Engine::begin_prefill_loan_locked(Session& s, int from, int 
         if (why) *why = "independent memory() query failed";
         return false;
       }
+      bool pf_observed = false;
       if (api_->plan_facts) {
         flyx_plan_facts pf{};
         if (api_->plan_facts(bm_, &pf) != 0) {
           if (why) *why = "independent plan_facts() query failed";
           return false;
         }
-        if (!plan_facts_matches_experts(pf, want_experts, why)) return false;
+        if (!plan_facts_matches_experts(pf, want_experts, why, &pf_observed)) return false;
       }
       if (want_experts == base_experts) {
         if (m.weights != weights_before) {
@@ -2536,6 +2596,10 @@ Engine::LoanAttempt Engine::begin_prefill_loan_locked(Session& s, int from, int 
         }
         if (out_weights) *out_weights = m.weights;
         return true;
+      }
+      if (want_experts > base_experts) {
+        if (why) *why = "loan target residency exceeds base residency";
+        return false;
       }
       if (m.weights > weights_before) {
         if (why) *why = "device weights increased on loan shrink";
@@ -2546,21 +2610,25 @@ Engine::LoanAttempt Engine::begin_prefill_loan_locked(Session& s, int from, int 
         if (why) *why = "backend freed more weight bytes than requested residency permits (over-shrink)";
         return false;
       }
+      if (expected_drop > 0 && m.weights >= weights_before) {
+        if (why) *why = "backend freed zero device weight bytes for non-zero quoted shrink";
+        return false;
+      }
       if (measured_cand_weights.has_value()) {
         if (m.weights != *measured_cand_weights) {
           if (why) *why = "observed device weights differ from measured split weights";
           return false;
         }
-      } else {
+      } else if (expected_drop > 0) {
         const uint64_t gran = std::max<uint64_t>(m.granularity, base_mi.granularity);
-        if (quoted_drop > gran && m.weights == weights_before) {
-          if (why) *why = "backend freed zero device weight bytes for non-zero quoted shrink";
+        const uint64_t max_shortfall = split_distinguishing_shortfall(expected_drop, adj_above_drop, gran);
+        if (expected_drop > freed && (expected_drop - freed) > max_shortfall) {
+          if (why) *why = "observed device weights do not distinguish target split from prior/adjacent split";
           return false;
         }
-        if (quoted_drop > freed && (quoted_drop - freed) > gran) {
-          if (why) *why = "backend freed fewer weight bytes than quoted shrink";
-          return false;
-        }
+      } else if (!pf_observed) {
+        if (why) *why = "no independent observation distinguishes target split from prior split";
+        return false;
       }
       if (out_weights) *out_weights = m.weights;
       return true;
@@ -2602,6 +2670,17 @@ Engine::LoanAttempt Engine::begin_prefill_loan_locked(Session& s, int from, int 
           return 1;
         }
         return rc;
+      }
+      if (cand.experts != base_experts && expected_drop > 0 && cost.pages == 0) {
+        log::warn("flyx: prefill loan reported zero moved pages for %d -> %d experts (quoted drop %llu bytes): rolling back",
+                  base_experts, cand.experts, static_cast<unsigned long long>(expected_drop));
+        if (restore_base() != 0) {
+          move_rc = -1;
+          return -1;
+        }
+        move_rc = 1;
+        move_retry = false;
+        return 1;
       }
       uint64_t obs_weights = 0;
       std::string obs_why;
@@ -2988,10 +3067,14 @@ Engine::SettleAttempt Engine::settle_loan_via_l4_locked(bool another_request_ope
   auto verify_split = [&](int want_experts, uint64_t want_weights, uint64_t* out_weights) -> bool {
     flyx_memory_info m{};
     if (api_->memory(bm_, &m) != 0 || m.weights != want_weights) return false;
+    bool pf_observed = false;
     if (api_->plan_facts) {
       flyx_plan_facts pf{};
       if (api_->plan_facts(bm_, &pf) != 0) return false;
-      if (!plan_facts_matches_experts(pf, want_experts, nullptr)) return false;
+      if (!plan_facts_matches_experts(pf, want_experts, nullptr, &pf_observed)) return false;
+    }
+    if (want_experts == base && base > loan_.current_experts && m.weights <= loan_.lent_weights && !pf_observed) {
+      return false;
     }
     if (out_weights) *out_weights = m.weights;
     return true;
@@ -3039,6 +3122,11 @@ Engine::SettleAttempt Engine::settle_loan_via_l4_locked(bool another_request_ope
         return 1;
       }
       return rc == FLYX_ERR_OOM ? 1 : rc;
+    }
+    if (base != loan_.current_experts && loan_.base_weights != loan_.lent_weights && cost.pages == 0) {
+      log::warn("flyx: prefill loan return reported zero moved pages for %d -> %d experts", loan_.current_experts,
+                base);
+      return -1;
     }
     uint64_t after_weights = 0;
     if (!verify_split(base, loan_.base_weights, &after_weights)) {

@@ -4075,6 +4075,237 @@ void test_prefill_loans_exec(const std::string& model_path) {
               "): refused contradicted 1->0 split (never ran wide prefill at 0 experts)");
   }
 
+  // Blocking 2c (mapped shrink one allocation piece short): mapped backend starts at 2 experts (3 GiB),
+  // quoted drop for 2->1 is 1 allocation piece (512 MiB == granularity), and there is NO prior measured
+  // weight for 1 expert. When set_expert_residency(1) returns 0 with 0 moved pages (or indistinguishable
+  // weight delta) while staying at 3 GiB, the engine must reject the placement check, keep residency at 2,
+  // leave measured_weight_bytes(1) unrecorded (never publishing 3 GiB at 1 expert), and allow a subsequent
+  // healthy 2->1 mapped shrink (2.5 GiB) to run wide passes cleanly.
+  for (const int fault_mode : {0, 1, 2}) {
+    LoanMockApiRestorer restore_api;
+    g_loan_mock.reset(512);
+    g_loan_mock.free_vram += 480ull << 20;             // lets load probe time 512 rows at 2 experts without measuring 1
+    g_loan_mock.granularity = g_loan_mock.expert_bytes;  // 512 MiB: 1 allocation piece == quoted drop
+    static auto saved_lower_2c = restore_api.saved.lower;
+    saved_lower_2c = restore_api.saved.lower;
+    g_loan_mock_api.lower = [](flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) -> int {
+      if (prog && prog->phase == FLYX_PHASE_PREFILL && !prog->temporary && prog->max_rows > 256) {
+        return FLYX_ERR_OOM;  // keep permanent base prefill at 256 while temporary loan passes reach 512
+      }
+      return saved_lower_2c(m, prog, out);
+    };
+    g_loan_mock_api.plan_facts = [](flyx_bmodel*, flyx_plan_facts* out) -> int {
+      if (!out) return -1;
+      *out = {};
+      out->choice = 1;
+      out->path = 1;        // CUDA mapped path
+      out->resident = 0.0;  // CUDA OffloadRuntime::decode_counts leaves resident == 0 on mapped path
+      return 0;
+    };
+    Engine e;
+    std::string err;
+    auto opts = make_opts("auto");
+    opts.backend_options = "strata_profile=nocache";
+    check(e.load(model_path, opts, &err), "blocking 2c load (mode=" + std::to_string(fault_mode) + "): " + err);
+    g_loan_mock_api.lower = saved_lower_2c;
+    check(e.prefill_chunk() == 256 && !e.measured_weight_bytes(1).has_value(),
+          "blocking 2c (mode=" + std::to_string(fault_mode) +
+              "): starts at 256-row base with no prior measured weight for 1 expert");
+    const uint64_t avail_2c = e.ledger().available();
+    const uint64_t keep_2c = 200ull << 20;
+    Lease pressure_2c = avail_2c > keep_2c
+                            ? e.ledger().reserve("test", "blocking 2c pressure", avail_2c - keep_2c, &err)
+                            : Lease{};
+    fund_loan_device();
+    price_lifecycle_loan(e);
+    Session s1(&e), s2(&e);
+    check(s1.init(&err) && s2.init(&err), "blocking 2c session init: " + err);
+
+    static int active_fault_2c = 0;
+    static uint64_t partial_drop_2c = 0;
+    static auto saved_residency_2c = restore_api.saved.set_expert_residency;
+    static auto saved_memory_2c = restore_api.saved.memory;
+    active_fault_2c = fault_mode;
+    partial_drop_2c = 0;
+    saved_residency_2c = restore_api.saved.set_expert_residency;
+    saved_memory_2c = restore_api.saved.memory;
+    g_loan_mock_api.set_expert_residency = [](flyx_bmodel*, int32_t experts, flyx_residency_cost* out) -> int {
+      if (experts == 1) {
+        if (out) *out = {};
+        if (active_fault_2c == 0) {
+          // Exact reviewer probe: returns 0 with 0 pages moved while still holding 2 experts (3 GiB).
+          return 0;
+        }
+        if (active_fault_2c == 1) {
+          // Lying pages count while memory() still reports 3 GiB (2 experts).
+          if (out) {
+            out->bytes = g_loan_mock.expert_bytes;
+            out->pages = uint32_t(g_loan_mock.expert_bytes >> 21);
+            out->ms = 2.0;
+          }
+          return 0;
+        }
+        // Indistinguishable 2 MiB partial drop (closer to 3 GiB prior than 2.5 GiB target).
+        partial_drop_2c = 2ull << 20;
+        if (out) {
+          out->bytes = partial_drop_2c;
+          out->pages = 1;
+          out->ms = 2.0;
+        }
+        return 0;
+      }
+      if (experts == 2) partial_drop_2c = 0;
+      return saved_residency_2c(nullptr, experts, out);
+    };
+    g_loan_mock_api.memory = [](flyx_bmodel* bm, flyx_memory_info* out) -> int {
+      const int rc = saved_memory_2c(bm, out);
+      if (rc == 0 && out && partial_drop_2c > 0 && out->weights > partial_drop_2c) {
+        out->weights -= partial_drop_2c;
+      }
+      return rc;
+    };
+
+    g_loan_mock.prefill_calls.clear();
+    GenerateRequest rq;
+    rq.prompt = prompt_1024;
+    rq.max_new_tokens = 12;
+    rq.ignore_eos = true;
+    std::vector<int32_t> out;
+    GenerateResult gr{};
+    const int rc = generate(
+        s1, rq,
+        [&](std::string_view, const int32_t* t, int k) {
+          out.insert(out.end(), t, t + k);
+          return true;
+        },
+        &gr, &err);
+    check(rc == 0 && same_tokens(out, want_1024),
+          "blocking 2c (mode=" + std::to_string(fault_mode) + "): rejected false split and produced identical tokens");
+    bool ran_loan = false;
+    for (const auto& c : g_loan_mock.prefill_calls) ran_loan |= c.is_loan;
+    check(!ran_loan && g_loan_mock.prefill_calls.size() == 4 && g_loan_mock.current_experts == 2 &&
+              e.plan_facts(s1.plan()).experts == 2 && !e.loan_isolated(),
+          "blocking 2c (mode=" + std::to_string(fault_mode) +
+              "): kept request on base passes without publishing residency as 1 expert");
+    check(!e.measured_weight_bytes(1).has_value(),
+          "blocking 2c (mode=" + std::to_string(fault_mode) +
+              "): did NOT publish false 3 GiB weight measurement for 1 expert");
+
+    // Restore healthy mapped residency on the same engine: uncorrupted table must allow a true 2->1 (2.5 GiB) loan.
+    partial_drop_2c = 0;
+    g_loan_mock_api.set_expert_residency = saved_residency_2c;
+    g_loan_mock_api.memory = saved_memory_2c;
+    g_loan_mock.prefill_calls.clear();
+    out.clear();
+    GenerateResult gr2{};
+    const int rc2 = generate(
+        s2, rq,
+        [&](std::string_view, const int32_t* t, int k) {
+          out.insert(out.end(), t, t + k);
+          return true;
+        },
+        &gr2, &err);
+    const uint64_t true_one_expert_bytes = g_loan_mock.base_weights + g_loan_mock.expert_bytes;
+    check(rc2 == 0 && same_tokens(out, want_1024) && g_loan_mock.prefill_calls.size() == 2 &&
+              g_loan_mock.prefill_calls[0].rows == 512 && g_loan_mock.prefill_calls[0].is_loan &&
+              g_loan_mock.prefill_calls[0].experts == 1 && g_loan_mock.current_experts == 2 && !e.loan_isolated() &&
+              e.measured_weight_bytes(1) == true_one_expert_bytes,
+          "blocking 2c (mode=" + std::to_string(fault_mode) +
+              "): follow-up healthy mapped 2->1 loan succeeded and recorded true 2.5 GiB measurement");
+  }
+
+  // Blocking 2d (symmetric mapped grow 1->2 with 0 moved pages staying at 2.5 GiB):
+  // Neither loan return (end_prefill_loan) nor plan_move may certify 2 experts or overwrite 2-expert weight with 2.5 GiB.
+  {
+    LoanMockApiRestorer restore_api;
+    g_loan_mock.reset(512);
+    g_loan_mock.granularity = g_loan_mock.expert_bytes;
+    g_loan_mock_api.plan_facts = [](flyx_bmodel*, flyx_plan_facts* out) -> int {
+      if (!out) return -1;
+      *out = {};
+      out->choice = 1;
+      out->path = 1;
+      out->resident = 0.0;
+      return 0;
+    };
+    Engine e;
+    std::string err;
+    auto opts = make_opts("auto");
+    opts.backend_options = "strata_profile=nocache";
+    check(e.load(model_path, opts, &err), "blocking 2d return load: " + err);
+    fund_loan_device();
+    price_lifecycle_loan(e);
+    const uint64_t true_two_expert_bytes = g_loan_mock.base_weights + 2 * g_loan_mock.expert_bytes;
+    static auto saved_residency_2d = restore_api.saved.set_expert_residency;
+    saved_residency_2d = restore_api.saved.set_expert_residency;
+    g_loan_mock_api.set_expert_residency = [](flyx_bmodel*, int32_t experts, flyx_residency_cost* out) -> int {
+      if (experts == 2 && g_loan_mock.current_experts == 1) {
+        if (out) *out = {};
+        return 0;  // claims success with 0 pages moved while still holding 1 expert (2.5 GiB)
+      }
+      return saved_residency_2d(nullptr, experts, out);
+    };
+    Session s(&e);
+    check(s.init(&err), "blocking 2d return session init: " + err);
+    GenerateRequest rq;
+    rq.prompt = prompt_1024;
+    rq.max_new_tokens = 4;
+    rq.ignore_eos = true;
+    GenerateResult gr{};
+    (void)generate(s, rq, [&](std::string_view, const int32_t*, int) { return true; }, &gr, &err);
+    check(e.loan_isolated() && g_loan_mock.current_experts == 1 && e.plan_facts(s.plan()).experts != 2 &&
+              e.measured_weight_bytes(2) == true_two_expert_bytes,
+          "blocking 2d return: zero-page grow 1->2 staying at 2.5 GiB isolated instead of certifying 2 experts");
+  }
+  {
+    LoanMockApiRestorer restore_api;
+    g_loan_mock.reset(512);
+    g_loan_mock.granularity = g_loan_mock.expert_bytes;
+    g_loan_mock_api.plan_facts = [](flyx_bmodel*, flyx_plan_facts* out) -> int {
+      if (!out) return -1;
+      *out = {};
+      out->choice = 1;
+      out->path = 1;
+      out->resident = 0.0;
+      return 0;
+    };
+    Engine e;
+    std::string err;
+    auto opts = make_opts("auto");
+    opts.backend_options = "strata_profile=nocache";
+    check(e.load(model_path, opts, &err), "blocking 2d plan_move load: " + err);
+    const uint64_t true_two_expert_bytes = g_loan_mock.base_weights + 2 * g_loan_mock.expert_bytes;
+    Session s(&e);
+    check(s.init(&err), "blocking 2d plan_move session init: " + err);
+    Engine::PlanEstimate move{};
+    move.ok = true;
+    move.experts = 1;
+    move.rows = e.prefill_chunk();
+    move.device_positions = s.plan().layout.device_positions;
+    move.copies_host = s.plan().layout.copy_host;
+    move.in_place = true;
+    move.request_ms = 1e300;
+    Engine::PlanChange down_change{};
+    check(e.plan_move(s, move, {}, "test: shrink 2->1", &down_change) && e.plan_facts(s.plan()).experts == 1 &&
+              g_loan_mock.current_experts == 1,
+          "blocking 2d plan_move: valid shrink 2->1 succeeded");
+    static auto saved_residency_2d_pm = restore_api.saved.set_expert_residency;
+    saved_residency_2d_pm = restore_api.saved.set_expert_residency;
+    g_loan_mock_api.set_expert_residency = [](flyx_bmodel*, int32_t experts, flyx_residency_cost* out) -> int {
+      if (experts == 2 && g_loan_mock.current_experts == 1) {
+        if (out) *out = {};
+        return 0;  // claims success with 0 pages moved while staying at 1 expert (2.5 GiB)
+      }
+      return saved_residency_2d_pm(nullptr, experts, out);
+    };
+    move.experts = 2;
+    Engine::PlanChange up_change{};
+    (void)e.plan_move(s, move, {}, "test: zero-page grow 1->2", &up_change);
+    check(up_change.epoch == 0 && e.plan_facts(s.plan()).experts == 1 && g_loan_mock.current_experts == 1 &&
+              e.measured_weight_bytes(2) == true_two_expert_bytes,
+          "blocking 2d plan_move: zero-page grow 1->2 rejected without certifying 2 experts or corrupting 2-expert weight");
+  }
+
   // Blocking 3b: deferred settle must use loaner's exact recorded source layout, never incoming session or budget layout.
   {
     LoanMockApiRestorer restore_api;
