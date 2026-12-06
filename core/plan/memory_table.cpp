@@ -2739,7 +2739,7 @@ std::optional<CandidateQuote> MemoryTable::issue_rank_quote(
 }
 
 void MemoryTable::record_completed_prefill(const CandidateQuote& quote, uint64_t request_id) const {
-  if (shadow_only_ || quote.shadow_only || quote.epoch == 0 || quote.quote_id.empty()) return;
+  if (request_id == 0 || shadow_only_ || quote.shadow_only || quote.epoch == 0 || quote.quote_id.empty()) return;
   if (!quote.issued_quote.valid() || quote.issued_quote.epoch() != quote.epoch ||
       quote.issued_quote.quote_id() != quote.quote_id) {
     return;
@@ -2752,18 +2752,20 @@ void MemoryTable::record_completed_prefill(const CandidateQuote& quote, uint64_t
 }
 
 void MemoryTable::expire_completed_prefill(uint64_t epoch, const std::string& quote_id, uint64_t request_id) const {
-  if (epoch == 0 || quote_id.empty()) return;
+  if (request_id == 0 || epoch == 0 || quote_id.empty()) return;
   issued_rank_history_.erase(CompletedPrefillKey{epoch, quote_id, request_id});
 }
 
 std::optional<CandidateQuote> MemoryTable::issue_rank_replacement_quote(
     const CandidateQuote& old, const MemoryNeeded::CandidateQuote& new_bills, const RankQuoteGeometry& geo,
-    std::optional<PlacementChangeQuote> new_edge, const LayerWorkSource& work,
-    std::string* refuse_reason, uint64_t request_id) const {
+    std::optional<PlacementChangeQuote> new_edge, const LayerWorkSource& work, uint64_t request_id,
+    std::string* refuse_reason) const {
   auto refuse = [&](const std::string& reason) -> std::optional<CandidateQuote> {
     if (refuse_reason) *refuse_reason = reason;
     return std::nullopt;
   };
+  if (request_id == 0)
+    return refuse("post-prefill replacement requires an explicit non-zero request_id");
   if (geo.remaining_decode_tokens <= 0)
     return refuse("replacement needs a positive remaining decode span");
   // Authenticate the completed-prefill reference across epoch changes against

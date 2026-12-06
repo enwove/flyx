@@ -4994,20 +4994,33 @@ int main() {
             edge.return_bytes = 0;
             edge.measured_elapsed_ms = 0.0;
 
+            constexpr uint64_t kBaseReq = 100;
+
+            // Round 3 Backlog 2: request_id == 0 is explicitly rejected (no implicit shared default key).
+            real_tbl.record_completed_prefill(*old_l3, 0);
+            check(real_tbl.completed_prefill_history_size() == 0,
+                  "Round 3 Backlog 2: record_completed_prefill ignores request_id==0");
+            std::string zero_req_err;
+            check(!real_tbl.issue_rank_replacement_quote(
+                      *old_l3, q2->candidates[0], rep_geo, edge, flyx::test::l3_test_work_source(), 0, &zero_req_err)
+                       .has_value(),
+                  "Round 3 Backlog 2: issue_rank_replacement_quote rejects request_id==0 (" + zero_req_err + ")");
+
             std::string unrecorded_err;
             check(!real_tbl.issue_rank_replacement_quote(
-                      *old_l3, q2->candidates[0], rep_geo, edge, flyx::test::l3_test_work_source(), &unrecorded_err)
+                      *old_l3, q2->candidates[0], rep_geo, edge, flyx::test::l3_test_work_source(), kBaseReq,
+                      &unrecorded_err)
                        .has_value(),
                   "Backlog 7: uncompleted speculative L3 quote cannot mint replacement (" + unrecorded_err + ")");
 
             // Mark prefill completed explicitly.
-            real_tbl.record_completed_prefill(*old_l3);
+            real_tbl.record_completed_prefill(*old_l3, kBaseReq);
             check(real_tbl.completed_prefill_history_size() == 1,
                   "Backlog 7: record_completed_prefill registers exactly 1 completed prefill entry");
 
             std::string rep_err;
             auto rep = real_tbl.issue_rank_replacement_quote(
-                *old_l3, q2->candidates[0], rep_geo, edge, flyx::test::l3_test_work_source(), &rep_err);
+                *old_l3, q2->candidates[0], rep_geo, edge, flyx::test::l3_test_work_source(), kBaseReq, &rep_err);
             check(rep.has_value() && rep->epoch > old_l3->epoch &&
                       rep->completed_prefill_quote.has_value() &&
                       rep->completed_prefill_quote->epoch() == old_l3->epoch &&
@@ -5023,20 +5036,22 @@ int main() {
             forged_old.issued_quote = plan::IssuedQuote{};
             std::string forge_err;
             check(!real_tbl.issue_rank_replacement_quote(
-                      forged_old, q2->candidates[0], rep_geo, edge, flyx::test::l3_test_work_source(), &forge_err)
+                      forged_old, q2->candidates[0], rep_geo, edge, flyx::test::l3_test_work_source(), kBaseReq,
+                      &forge_err)
                        .has_value(),
                   "#10: forged old quote without authenticated IssuedQuote refuses (" + forge_err + ")");
 
             // Expire active completed-prefill entry cleanly when request finishes.
             if (rep) {
-              real_tbl.expire_completed_prefill(rep->epoch, rep->quote_id);
+              real_tbl.expire_completed_prefill(rep->epoch, rep->quote_id, kBaseReq);
               check(real_tbl.completed_prefill_history_size() == 0,
                     "Backlog 7: expire_completed_prefill clears entry cleanly (size=0)");
               real_tbl.advance_quote_version();
               auto q3 = real_tbl.memory_needed(r_e2, avail);
               if (q3) {
                 auto expired_rep = real_tbl.issue_rank_replacement_quote(
-                    *rep, q3->candidates[0], rep_geo, std::nullopt, flyx::test::l3_test_work_source(), &rep_err);
+                    *rep, q3->candidates[0], rep_geo, std::nullopt, flyx::test::l3_test_work_source(), kBaseReq,
+                    &rep_err);
                 check(!expired_rep.has_value(),
                       "Backlog 7: expired entry can no longer be replaced (" + rep_err + ")");
               }
@@ -5059,7 +5074,7 @@ int main() {
               if (q_shared) {
                 std::string r1_err;
                 auto rep1 = real_tbl.issue_rank_replacement_quote(
-                    *old_l3, q_shared->candidates[0], rep_geo, edge, flyx::test::l3_test_work_source(), &r1_err, kReq1);
+                    *old_l3, q_shared->candidates[0], rep_geo, edge, flyx::test::l3_test_work_source(), kReq1, &r1_err);
                 check(rep1.has_value() && real_tbl.completed_prefill_history_size() == 2,
                       "Backlog 4: replacing request 1 keeps request 2's completed-prefill entry intact (" + r1_err + ")");
 
@@ -5072,15 +5087,15 @@ int main() {
                 // Request 1 can no longer replace using old_l3.
                 std::string r1_again_err;
                 auto rep1_again = real_tbl.issue_rank_replacement_quote(
-                    *old_l3, q_shared->candidates[0], rep_geo, edge, flyx::test::l3_test_work_source(), &r1_again_err,
-                    kReq1);
+                    *old_l3, q_shared->candidates[0], rep_geo, edge, flyx::test::l3_test_work_source(), kReq1,
+                    &r1_again_err);
                 check(!rep1_again.has_value(),
                       "Backlog 4: expired request 1 cannot reuse old_l3 (" + r1_again_err + ")");
 
                 // Request 2 STILL succeeds replacing from the same shared old_l3.
                 std::string r2_err;
                 auto rep2 = real_tbl.issue_rank_replacement_quote(
-                    *old_l3, q_shared->candidates[0], rep_geo, edge, flyx::test::l3_test_work_source(), &r2_err, kReq2);
+                    *old_l3, q_shared->candidates[0], rep_geo, edge, flyx::test::l3_test_work_source(), kReq2, &r2_err);
                 check(rep2.has_value() && rep2->completed_prefill_quote.has_value() &&
                           rep2->completed_prefill_quote->epoch() == old_l3->epoch &&
                           rep2->completed_prefill_quote->quote_id() == old_l3->quote_id &&

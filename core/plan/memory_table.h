@@ -823,17 +823,18 @@ class MemoryTable {
   // mutated; a stale, unissued, or mismatched reissue refuses.
   // Post-prefill lifecycle for authenticated rank replacement quotes: only a
   // quote whose prefill actually completed is recorded, keyed per live request
-  // (epoch, quote_id, request_id) so concurrent requests sharing one issued
-  // quote have independent lifecycles, and finished/replaced entries are
-  // explicitly expired so history does not accumulate across epochs.
-  void record_completed_prefill(const CandidateQuote& quote, uint64_t request_id = 0) const;
-  void expire_completed_prefill(uint64_t epoch, const std::string& quote_id, uint64_t request_id = 0) const;
+  // (epoch, quote_id, request_id) with an explicit non-zero request_id so
+  // concurrent requests sharing one issued quote never collide on a default key,
+  // and finished/replaced entries are explicitly expired so history does not
+  // accumulate across epochs.
+  void record_completed_prefill(const CandidateQuote& quote, uint64_t request_id) const;
+  void expire_completed_prefill(uint64_t epoch, const std::string& quote_id, uint64_t request_id) const;
   size_t completed_prefill_history_size() const { return issued_rank_history_.size(); }
 
   std::optional<CandidateQuote> issue_rank_replacement_quote(
       const CandidateQuote& old, const MemoryNeeded::CandidateQuote& new_bills,
       const RankQuoteGeometry& geo, std::optional<PlacementChangeQuote> new_edge,
-      const LayerWorkSource& work, std::string* refuse_reason = nullptr, uint64_t request_id = 0) const;
+      const LayerWorkSource& work, uint64_t request_id, std::string* refuse_reason = nullptr) const;
 
  private:
   mutable uint64_t epoch_ = 1;  // epochs start at 1: epoch 0 is never issued (matches IssuedQuote)

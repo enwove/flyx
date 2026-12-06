@@ -705,6 +705,7 @@ class Engine {
   const plan::ChosenCandidate& new_planner_active_candidate() const { return new_planner_.active; }
   uint64_t new_planner_epoch() const { return new_planner_.epoch; }
   std::optional<plan::MemoryReservation> new_planner_deferred_return() const {
+    std::lock_guard<std::mutex> lock(borrow_mu_);
     return new_planner_.deferred_return ? std::optional<plan::MemoryReservation>(new_planner_.deferred_return->fence)
                                         : std::nullopt;
   }

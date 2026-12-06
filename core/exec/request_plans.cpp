@@ -1350,7 +1350,8 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
       log::info("flyx: request-boundary new planner shadow: unavailable (unresolved load placement)");
     }
   }
-  if (plan::use_new_planner() && new_planner_.initialized && new_planner_.deferred_return.has_value()) {
+  if (plan::use_new_planner() && new_planner_.initialized &&
+      deferred_return_fence_bytes_.load(std::memory_order_acquire) > 0) {
     const auto settled = settle_replace_return(generations() > 1);
     if (settled.status == plan::ApplyStatus::isolated) {
       s.discard_after_isolation(settled.reason);
@@ -2113,8 +2114,21 @@ plan::MemoryTable::ObservedCandidateSizing Engine::new_planner_observe_post_open
     prior_rq.current_candidate_id = std::nullopt;
     prior_rq.source_layout = std::nullopt;
     prior_rq.layer_residency = new_planner_.layer_residency;
-    prior_rq.device_positions_per_cache = new_planner_.kv_dev_pos;
-    prior_rq.copy_host_per_cache = new_planner_.kv_copy_host;
+    if (q.source_layout.has_value() && q.source_layout->n_device_positions > 0 &&
+        q.source_layout->device_positions_per_cache) {
+      prior_rq.device_positions_per_cache.assign(
+          q.source_layout->device_positions_per_cache,
+          q.source_layout->device_positions_per_cache + q.source_layout->n_device_positions);
+    } else {
+      prior_rq.device_positions_per_cache = new_planner_.kv_dev_pos;
+    }
+    if (q.source_layout.has_value() && q.source_layout->n_copy_host > 0 && q.source_layout->copy_host_per_cache) {
+      prior_rq.copy_host_per_cache.assign(
+          q.source_layout->copy_host_per_cache,
+          q.source_layout->copy_host_per_cache + q.source_layout->n_copy_host);
+    } else {
+      prior_rq.copy_host_per_cache = new_planner_.kv_copy_host;
+    }
     observe_single(prior_rq, &src_main, &src_seq, &src_ws);
     obs_c.prior_main_model_memory = src_main;
     obs_c.prior_seq_size = src_seq;
@@ -2301,8 +2315,7 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
       borrow_.return_fence_bytes.load(std::memory_order_acquire) > 0) {
     return reject("a prefill borrow still holds the residency");
   }
-  if (new_planner_.deferred_return.has_value() ||
-      deferred_return_fence_bytes_.load(std::memory_order_acquire) > 0) {
+  if (deferred_return_fence_bytes_.load(std::memory_order_acquire) > 0) {
     return reject("a deferred replacement return is already pending; settle it before replacing");
   }
 
@@ -2311,22 +2324,40 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
   const int cur_rows = prefill_chunk_ > 0 ? prefill_chunk_ : new_planner_.active.placement.rows_per_pass;
   const uint64_t cur_ws = workspace_at_.count(cur_rows) ? workspace_at_.at(cur_rows) : budget_.workspace.bytes();
 
-  flyx_seq_layout dest_layout = target.has_layout ? target.layout : new_planner_.current_layout;
+  // Bind the requesting session's live KV layout (scalar + per-cache arrays) so in-place and deferred
+  // requests are validated against the actual live sequence, never only against the engine's cached layout.
+  flyx_seq_layout live_session_layout = s.plan().layout;
+  if (live_session_layout.max_ctx <= 0) live_session_layout.max_ctx = opt_.max_ctx;
+  std::vector<int32_t> live_session_dev_pos;
+  std::vector<int32_t> live_session_copy_host;
+  if (live_session_layout.n_device_positions > 0 && live_session_layout.device_positions_per_cache) {
+    live_session_dev_pos.assign(live_session_layout.device_positions_per_cache,
+                                live_session_layout.device_positions_per_cache +
+                                    live_session_layout.n_device_positions);
+  }
+  if (live_session_layout.n_copy_host > 0 && live_session_layout.copy_host_per_cache) {
+    live_session_copy_host.assign(live_session_layout.copy_host_per_cache,
+                                  live_session_layout.copy_host_per_cache + live_session_layout.n_copy_host);
+  }
+  rebind_p7_layout_ptrs(&live_session_layout, live_session_dev_pos, live_session_copy_host);
+
+  flyx_seq_layout dest_layout = target.has_layout ? target.layout : live_session_layout;
   std::vector<int32_t> dest_dev_pos;
   std::vector<int32_t> dest_copy_host;
   if (target.has_layout && dest_layout.n_device_positions > 0 && dest_layout.device_positions_per_cache) {
     dest_dev_pos.assign(dest_layout.device_positions_per_cache,
                         dest_layout.device_positions_per_cache + dest_layout.n_device_positions);
   } else if (!target.has_layout) {
-    dest_dev_pos = new_planner_.kv_dev_pos;
+    dest_dev_pos = live_session_dev_pos;
   }
   if (target.has_layout && dest_layout.n_copy_host > 0 && dest_layout.copy_host_per_cache) {
     dest_copy_host.assign(dest_layout.copy_host_per_cache,
                           dest_layout.copy_host_per_cache + dest_layout.n_copy_host);
   } else if (!target.has_layout) {
-    dest_copy_host = new_planner_.kv_copy_host;
+    dest_copy_host = live_session_copy_host;
   }
   if (dest_layout.max_ctx <= 0) dest_layout.max_ctx = opt_.max_ctx;
+  rebind_p7_layout_ptrs(&dest_layout, dest_dev_pos, dest_copy_host);
 
   const int tgt_layers = target.gpu_layers >= 0 ? target.gpu_layers : cur_layers;
   const int tgt_experts = target.gpu_experts_per_layer >= 0 ? target.gpu_experts_per_layer : cur_experts;
@@ -2367,6 +2398,10 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
     }
   }
   auto same_kv_with_per_layer = [&]() -> bool {
+    if (!same_p7_kv_layout(dest_layout, dest_dev_pos, dest_copy_host, live_session_layout, live_session_dev_pos,
+                           live_session_copy_host)) {
+      return false;
+    }
     if (!same_p7_kv_layout(dest_layout, dest_dev_pos, dest_copy_host, new_planner_.current_layout,
                            new_planner_.kv_dev_pos, new_planner_.kv_copy_host)) {
       return false;
@@ -2401,8 +2436,8 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
   plan::QuoteRequest qr;
   qr.layout = dest_layout;
   rebind_p7_layout_ptrs(&qr.layout, dest_dev_pos, dest_copy_host);
-  qr.source_layout = new_planner_.current_layout;
-  rebind_p7_layout_ptrs(&*qr.source_layout, new_planner_.kv_dev_pos, new_planner_.kv_copy_host);
+  qr.source_layout = live_session_layout;
+  rebind_p7_layout_ptrs(&*qr.source_layout, live_session_dev_pos, live_session_copy_host);
   qr.current_candidate_id = new_planner_.active.candidate_id;
   qr.gpu_layers = tgt_layers;
   qr.gpu_experts_per_layer = tgt_experts;
@@ -2437,7 +2472,6 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
   auto backend_barrier_ok = [&]() -> bool {
     if (borrow_.isolated.load(std::memory_order_acquire) || borrow_.active.load(std::memory_order_acquire) ||
         borrow_return_due() || borrow_.return_fence_bytes.load(std::memory_order_acquire) > 0 ||
-        new_planner_.deferred_return.has_value() ||
         deferred_return_fence_bytes_.load(std::memory_order_acquire) > 0)
       return false;
     if (generations() > 1) return false;
@@ -2448,7 +2482,6 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
       deferred_return_only ? (!borrow_.isolated.load(std::memory_order_acquire) &&
                               !borrow_.active.load(std::memory_order_acquire) && !borrow_return_due() &&
                               borrow_.return_fence_bytes.load(std::memory_order_acquire) == 0 &&
-                              !new_planner_.deferred_return.has_value() &&
                               deferred_return_fence_bytes_.load(std::memory_order_acquire) == 0)
                            : (!target.another_request_open && backend_barrier_ok());
 
@@ -2630,8 +2663,11 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
   };
   backend.move_with_sizing = [&](const plan::MemoryTable::SizingInputs&) -> int {
     const int seq_rows_before = s.seq_rows();
-    const bool same_place = same_p7_kv_layout(dest_layout, dest_dev_pos, dest_copy_host, new_planner_.current_layout,
-                                              new_planner_.kv_dev_pos, new_planner_.kv_copy_host);
+    const bool same_place =
+        same_p7_kv_layout(dest_layout, dest_dev_pos, dest_copy_host, live_session_layout, live_session_dev_pos,
+                          live_session_copy_host) &&
+        same_p7_kv_layout(dest_layout, dest_dev_pos, dest_copy_host, new_planner_.current_layout,
+                          new_planner_.kv_dev_pos, new_planner_.kv_copy_host);
     const bool effective_in_place = target.in_place && same_place && (tgt_rows <= 0 || tgt_rows <= seq_rows_before);
     const bool release_first = !effective_in_place && (tgt_experts > cur_experts || tgt_rows < cur_rows);
     Session::Parked parked;
@@ -2905,7 +2941,8 @@ Engine::NewPlannerReplaceResult Engine::settle_replace_return(bool another_reque
     trace_status("plan_isolated", new_planner_.active.candidate_id, iso_why, "", "", new_planner_.epoch);
     return out;
   }
-  if (!new_planner_.initialized || !new_planner_.table || !api_ || !bm_ || !new_planner_.deferred_return) {
+  if (!new_planner_.initialized || !new_planner_.table || !api_ || !bm_ ||
+      deferred_return_fence_bytes_.load(std::memory_order_acquire) == 0) {
     out.status = plan::ApplyStatus::rejected;
     out.reason = "no deferred replacement return fence to settle";
     return out;
@@ -2913,6 +2950,21 @@ Engine::NewPlannerReplaceResult Engine::settle_replace_return(bool another_reque
 
   std::lock_guard<std::mutex> generation_lock(generations_mu_);
   BorrowSessionLocks residency_locks = acquire_borrow_session_locks(true);
+  out.active = new_planner_.active;
+  out.published_epoch = new_planner_.epoch;
+  out.published_quote_id = new_planner_.quote_id;
+  if (std::string iso_why; borrow_isolated(&iso_why)) {
+    out.status = plan::ApplyStatus::isolated;
+    out.reason = iso_why;
+    out.active = plan::ChosenCandidate{};
+    trace_status("plan_isolated", new_planner_.active.candidate_id, iso_why, "", "", new_planner_.epoch);
+    return out;
+  }
+  if (!new_planner_.deferred_return.has_value()) {
+    out.status = plan::ApplyStatus::rejected;
+    out.reason = "no deferred replacement return fence to settle";
+    return out;
+  }
 
   const NewPlannerState::DeferredReturn def = *new_planner_.deferred_return;
   const plan::MemoryReservation& fence = def.fence;

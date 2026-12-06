@@ -1121,5 +1121,107 @@ int main() {
     }
   }
 
+  // (11) Round 3 Sole Blocker regression (alternate_session_probe_diff.txt):
+  //   - Load engine at 128 KV device positions, shrink 8 -> 6;
+  //   - Open valid alternate Session `active` with device_positions = 64 (scalar + per-cache array);
+  //   - Request in-place deferred return to 8 with layout = 128 (e.full_session().layout) -> MUST be rejected at
+  //     defer time with fence == 0, 0 backend moves, active.plan().layout.device_positions == 64, active.seq() intact,
+  //     and settle_replace_return() must NOT publish 128;
+  //   - Also verify immediate (move_requested = true) in-place replace on `active` (64 vs 128) is refused with 0 moves,
+  //     and deferred replace with has_layout = false on `active` (64 vs engine 128) is also refused without publishing 128.
+  {
+    ScopedEnv on(env::kUseNewPlanner, "1");
+    reset_replace_delegate(cpu_api);
+    Engine e;
+    e.set_speed_table_for_test(build_moe_speed_table(model_path, 2, 64, 128, kernels, 2, {8, 8}), kernels);
+    err.clear();
+    const bool loaded = e.load(model_path, make_opts(tmp_dir / "trace_r3_alt_session.jsonl"), &err);
+    check(loaded, "Round 3 Sole Blocker: load succeeds (" + err + ")");
+    if (loaded) {
+      Session s0(&e);
+      check(s0.init(&err), "Round 3 Sole Blocker: baseline session init (" + err + ")");
+      if (s0.seq()) {
+        Engine::NewPlannerReplaceRequest shrink_req;
+        shrink_req.gpu_experts_per_layer = 6;
+        shrink_req.in_place = true;
+        shrink_req.move_requested = true;
+        check(e.plan_replace(s0, shrink_req).status == plan::ApplyStatus::applied && g_rep.gpu_experts == 6,
+              "Round 3 Sole Blocker: shrink 8 -> 6 succeeds");
+
+        std::vector<int32_t> alt_dev_pos = {64, 64};
+        flyx_seq_layout alt_layout = e.full_session().layout;
+        alt_layout.device_positions = 64;
+        alt_layout.device_positions_per_cache = alt_dev_pos.data();
+        alt_layout.n_device_positions = int32_t(alt_dev_pos.size());
+        plan::SessionPlan alt_plan;
+        check(e.session_plan(alt_layout, &alt_plan, &err),
+              "Round 3 Sole Blocker: session_plan(64) succeeds (" + err + ")");
+        Session active(&e);
+        check(active.init(alt_plan, &err) && active.seq() != nullptr,
+              "Round 3 Sole Blocker: alternate session(64) init succeeds (" + err + ")");
+        if (active.seq()) {
+          const flyx_seq* const active_seq_before = active.seq();
+          const int moves_before = g_rep.move_calls;
+          check(active.plan().layout.device_positions == 64 &&
+                    e.full_session().layout.device_positions == 128,
+                "Round 3 Sole Blocker: alternate session holds 64 while engine full_session holds 128");
+
+          // (a) In-place deferred return to 8 with layout = 128 on alternate session holding 64 -> rejected, fence == 0.
+          Engine::NewPlannerReplaceRequest defer;
+          defer.gpu_experts_per_layer = 8;
+          defer.in_place = true;
+          defer.move_requested = false;
+          defer.another_request_open = true;
+          defer.return_bytes = 1ull << 20;
+          defer.has_layout = true;
+          defer.layout = e.full_session().layout;
+          const auto deferred = e.plan_replace(active, defer);
+          check(deferred.status == plan::ApplyStatus::rejected && !deferred.moved &&
+                    g_rep.move_calls == moves_before && !e.new_planner_deferred_return().has_value() &&
+                    e.new_planner_deferred_return_fence_bytes() == 0 &&
+                    active.plan().layout.device_positions == 64 && active.seq() == active_seq_before &&
+                    g_rep.gpu_experts == 6,
+                "Round 3 Sole Blocker: deferred in-place return to 128 on live 64 session refused with fence==0 (" +
+                    deferred.reason + ")");
+
+          const auto settle_try = e.settle_replace_return(/*another_request_open=*/false);
+          check(settle_try.status == plan::ApplyStatus::rejected && !settle_try.moved &&
+                    g_rep.gpu_experts == 6 && active.plan().layout.device_positions == 64 &&
+                    active.seq() == active_seq_before,
+                "Round 3 Sole Blocker: settle_replace_return does not move or publish 128 over live 64 session (" +
+                    settle_try.reason + ")");
+
+          // (b) Immediate in-place replace (move_requested = true) to 8 with layout = 128 on live 64 session -> 0 moves.
+          Engine::NewPlannerReplaceRequest immediate_128 = defer;
+          immediate_128.move_requested = true;
+          immediate_128.another_request_open = false;
+          immediate_128.return_bytes = 0;
+          const auto imm_res = e.plan_replace(active, immediate_128);
+          check(imm_res.status == plan::ApplyStatus::rejected && !imm_res.moved &&
+                    g_rep.move_calls == moves_before && g_rep.gpu_experts == 6 &&
+                    active.plan().layout.device_positions == 64 && active.seq() == active_seq_before,
+                "Round 3 Sole Blocker: immediate in-place replace(128) on live 64 session refused with 0 moves (" +
+                    imm_res.reason + ")");
+
+          // (c) Deferred in-place replace with has_layout = false on live 64 session -> never publishes 128 over 64.
+          Engine::NewPlannerReplaceRequest defer_no_layout;
+          defer_no_layout.gpu_experts_per_layer = 8;
+          defer_no_layout.in_place = true;
+          defer_no_layout.move_requested = false;
+          defer_no_layout.another_request_open = true;
+          defer_no_layout.return_bytes = 1ull << 20;
+          defer_no_layout.has_layout = false;
+          const auto no_layout_res = e.plan_replace(active, defer_no_layout);
+          check(no_layout_res.status == plan::ApplyStatus::rejected && !no_layout_res.moved &&
+                    g_rep.move_calls == moves_before && !e.new_planner_deferred_return().has_value() &&
+                    e.new_planner_deferred_return_fence_bytes() == 0 &&
+                    active.plan().layout.device_positions == 64 && active.seq() == active_seq_before,
+                "Round 3 Sole Blocker: has_layout=false deferred replace on live 64 session refused with fence==0 (" +
+                    no_layout_res.reason + ")");
+        }
+      }
+    }
+  }
+
   return flyx::test::finish("new_planner_replace_test");
 }
