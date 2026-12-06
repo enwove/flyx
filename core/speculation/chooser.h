@@ -68,7 +68,8 @@ struct RoundCandidate {
   double solo_ms = 1.0;          // measured solo cost in ms
   bool batchable = true;         // false for rounds that must run alone (trees, relaxed acceptance)
   bool preferred = false;        // the solo unconstrained choice
-  int context_length = 0;        // KV positions already present for fused (R, A) WorkKey
+  int context_length = 0;        // KV positions already present for fused RequestShape
+  uint64_t session = 0;          // session index into BakedState::session_kv_layouts for fused RequestShape
 };
 
 class RoundChooser {

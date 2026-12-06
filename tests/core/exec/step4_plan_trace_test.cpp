@@ -165,6 +165,7 @@ void test_enabled_trace_end_to_end_fake_data() {
     u.router_observations = {
         exec::RouterTraceEntry{0, 4, 16, 7, 22.0, 12, 32.0},
     };
+    u.requests = {plan::RequestShape{512, 16, 0}};
     writer.write_unit(u);
   }
 
@@ -214,6 +215,8 @@ void test_enabled_trace_end_to_end_fake_data() {
   assert_contains(lines[5], "\"type\":\"lookup\"", "line 5 is lookup");
   assert_contains(lines[6], "\"type\":\"unit\"", "line 6 is hit unit trace");
   assert_contains(lines[6], "\"draft_tokens\":4", "line 6 carries draft_tokens");
+  assert_contains(lines[6], "\"requests\":[{\"context_length\":512,\"rows\":16,\"session\":0}]",
+                  "line 6 carries RequestShape geometry");
   assert_contains(lines[6], "\"runner_up\":{", "line 6 carries runner_up");
   assert_contains(lines[6], "\"why_lost\":\"higher move+pass price", "line 6 carries runner_up why_lost");
   assert_contains(lines[6], "\"residency_calls\":[", "line 6 carries residency_calls");

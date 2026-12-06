@@ -65,10 +65,11 @@ struct UnitTraceRecord {
   int context_length = 0;
   int draft_tokens = 0;
   double attention_work = 0.0;
+  std::vector<plan::RequestShape> requests;
 
   bool hit = false;
   std::string no_plan_reason = "none";  // none | no_table | wrong_batch_kind | rows_out_of_range |
-                                        // context_out_of_range | attention_work_out_of_range
+                                        // context_out_of_range | launch_too_wide
   double lookup_ns = 0.0;
   int cell_rows_lo = 0;
   int cell_rows_hi = 0;
