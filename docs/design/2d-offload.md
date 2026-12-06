@@ -30,11 +30,16 @@ dependent stages. A background hardware table (`SpeedTable`, L1) records only
 uniformly measured rates and fixed costs, each labeled how it was established
 (`TimeCountedBy`: `measurement`, `physics_estimate`, `unknown`). L2 quotes
 bytes, fit, and switch feasibility per candidate (fake in PR 1; PR 2 owns
-`MemoryTable` and `CandidateQuote`). L3 combines work with rates through dependency-ordered stage
+`MemoryTable`, which will issue `CandidateQuote`). L3 combines work with rates through dependency-ordered stage
 scheduling, ranks, and serves microsecond lookups from an immutable
 `BestCandidateTable` via `pick_candidate`. L4 applies the winning quote.
 Estimates rank labeled; only measurements (or provable conservative bounds)
 authorize execution.
+
+Every executed pass used to need its own complete scoped timing; now
+complete model inputs (`Model::layer_work` + scoped pass/interval quotes +
+`SpeedTable`) plus separate execution proof (measured elapsed time or
+proven conservative bound + issued quote reference) guarantee it.
 
 Standing rule (owner): reason from first principles. A measurement that
 contradicts the physical model is a defect to root-cause and fix, never a
@@ -48,7 +53,7 @@ reason to fall back. `WiderIsSlower` pairs are that defect signal.
 |---|---|---|
 | Per-layer work `layer_work` (model code, `models/`) | Given L2 placement, rows `r`, context position `p`, and per-expert rows: the ordered dependent stages, each with device, precision, bytes, and flops | Hardware rates; placement decisions |
 | L1 `SpeedTable` (`core/plan/speed_table.h`) | Uniform hardware rates and fixed costs, each labeled `measurement` / `physics_estimate` / `unknown`; staged samples `measured_stage_ms` | Fit; choices |
-| L2 MemoryTable (PR 2 owns it and `CandidateQuote`) | Bytes, fit, and switch feasibility per candidate; one immutable `(epoch, quote_id)` binding every executed edge (PR 1's minimal pricing input `RankCandidateQuote`) | Speed |
+| L2 MemoryTable (PR 2 owns it; PR 1 defines `CandidateQuote`) | Bytes, fit, and switch feasibility per candidate; one immutable `(epoch, quote_id)` binding every executed edge (PR 1's minimal pricing input `CandidateQuote`) | Speed |
 | L3 ranking (`core/plan/rank_candidates.h`) | Dependency-ordered pricing, ordering, anti-flap, `BestCandidateTable` / `pick_candidate` | Layer-kind branches (zero `if kind` in L3); device access |
 | L4 `apply_candidate` | Applies the chosen candidate under its quote | Re-ranking |
 
@@ -81,8 +86,8 @@ by `SpeedTable` and is gone.
 
 `OffloadCandidate` names the execution identity and carries BOTH priced
 placements (`prefill` and `decode`, kept distinct) plus the priced totals.
-PR 2 owns `CandidateQuote` and `MemoryTable`. PR 1 defines the minimal
-pricing input `RankCandidateQuote`: its one immutable `(epoch, quote_id)`
+PR 2 owns `MemoryTable`, which will issue `CandidateQuote`. PR 1 defines the
+minimal pricing input `CandidateQuote`: its one immutable `(epoch, quote_id)`
 (string `quote_id`) binding every edge that will actually execute:
 
 1. `current_to_prefill` (present whenever the current placement differs from
@@ -96,10 +101,31 @@ Zero rate fields live on the workload, the phase quotes, the switch edges,
 or the quote: all rates live solely in `SpeedTable`.
 
 A `Placement` fixes `gpu_layers`, `gpu_experts_per_layer`, `rows_per_pass`,
-`order` (`pass_by_pass` / `layer_by_layer`), `cold_path`
-(`gpu_reads_ram` / `gpu_and_cpu` / `cpu`), `gpu_kv_positions`,
-`cpu_attention_positions`, `device_positions`, `hosted_copies`, and
-`kv_full_precision_rows`.
+`order` (`PrefillOrder`: `pass_by_pass` / `layer_by_layer`), `cold_path`
+(`ColdExpertPath`: `gpu_reads_ram` / `gpu_and_cpu` / `cpu`),
+`gpu_kv_positions`, `cpu_attention_positions`, `device_positions`,
+`hosted_copies`, and `kv_full_precision_rows`.
+
+A prefill phase carries one scoped `PassWorkQuote` per pass: its rows,
+context position, and that pass's OWN layers with their true rows and
+context positions. The passes must cover the exact prompt span
+`[reused_prefix, reused_prefix + prompt_rows)` with zero gaps and zero
+overlaps; L3 prices each pass's own work, never replays pass 0's work for a
+tail chunk. A decode phase carries one scoped `DecodeIntervalQuote` per
+interval: its context span, round width, speculative yield
+`tokens_per_round`, and that interval's OWN layers. The intervals must cover
+the exact decode span; L3 prices each interval's round directly from its own
+layers and sums `(round_ms / tokens_per_round)` over the span, never
+extrapolating one decode round.
+
+A `SwitchEdgeQuote` proves feasibility directionally: coexistence peak, the
+download (GPU to host) and upload (host to GPU) weight moves, the return
+reservation, and — where KV does not stay in place — the KV download, KV
+upload, and KV staging sizes (unknown KV is never confused with 0 KV).
+Measured elapsed time prices the edge directly; otherwise the moves price on
+their directional PCIe queues plus copy starts and the staging on host RAM.
+Weight streaming waits on an L2-quoted `buffer_count` (`std::optional<int>`):
+a missing or zero count refuses where any stage waits for a buffer.
 
 Post-prefill change re-quotes: if resources or the source placement move
 after prefill, L2 issues a NEW `(epoch, quote_id)` re-pricing remaining
@@ -112,16 +138,23 @@ gates. The old quote is never rewritten in place (`requote_decode_after_prefill`
 
 One pass runs `r` rows from context position `p`. Each layer emits its
 `LayerWork.stages` in order; every stage waits for its `depends_on` and its
-hardware timeline:
+hardware timeline. L3 validates every stage (non-empty unique `stage_id`,
+in-range non-self dependencies, finite non-negative bytes and flops), builds
+the explicit cross-layer/cross-pass DAG, and runs Kahn's topological sort: a
+cycle refuses the candidate, and an unfinished dependency is never priced as
+`t = 0`. Cross-pass KV visibility is an explicit edge: in pass `k > 0`,
+attention stages wait for pass `k - 1`'s `kv_writeback` of the same layer.
 
 | Stage | Waits for |
 |---|---|
 | Weight upload (host to device) | A free weight-buffer slot (`buffer_count` from L2) |
-| GPU front (attention QKV, router: produces the query/activations for CPU) | Weights arrived, previous layer's GPU work |
+| GPU front (attention QKV, GDN projections, router: produces the query/activations for CPU) | Weights arrived, previous layer's GPU work |
+| QSA indexer scoring (sparse select) | GPU front |
 | D2H (query/activations to host) | GPU front |
 | CPU compute (cold experts, CPU attention segment) | D2H |
-| GPU independent (GPU attention segment, hot experts) | GPU front; runs beside CPU compute |
-| H2D (partial results to device) | CPU compute |
+| GPU independent (GPU attention segment, GDN state update, hot experts) | GPU front; runs beside CPU compute |
+| H2D (partial results to device, with merge state) | CPU compute |
+| H2D (host-mapped KV the GPU reads) | GPU front |
 | GPU merge (attention segments, cold results) | H2D plus the GPU-independent part |
 | GPU rest (FFN/MoE tail, output) | Merge |
 | KV write-back (new rows, counted ONCE) | This layer's new KV |
@@ -131,37 +164,54 @@ Rules the scheduler enforces, never a second lower bound:
 - Layer 0's upload and GPU compute never overlap (compute depends on the
   upload); later uploads prefetch beside compute where a buffer slot is free.
 - Same-direction copies queue on one timeline.
-- CPU compute, PCIe copies, and host staging share one host-RAM timeline
-  while the concurrent rate is `unknown` (serialized); separate timelines
-  once it is measured.
-- Vertical streaming (`layer_by_layer`): across `K` prompt chunks of width
-  `r`, a layer uploads weights ONCE, runs all `K` chunks (chunk KV
-  reads/writes included), then releases its buffer. `pass_by_pass` uploads
-  per pass.
+- CPU compute, PCIe copies, disk, and host staging all touch host RAM: while
+  the concurrent rate is `unknown` they serialize on one shared host-RAM
+  timeline; where `concurrent_ram_bytes_per_ms` is numerically known, RAM
+  users reserve available bandwidth (full overlap where the combined demand
+  fits, smooth contention slowdown below it, and never beating the physical
+  bus limit `total_ram_bytes / concurrent_ram_bytes_per_ms`).
+- Cross-pass KV visibility: pass `k > 0` attention waits for pass `k - 1`
+  `kv_writeback` of the same layer (where present).
+- Vertical streaming (`layer_by_layer`): across `K` prompt passes, a layer
+  uploads weights ONCE (from pass 0's quote), runs all `K` passes' own
+  compute (each pass's own chunk KV reads/writes included), then releases its
+  buffer. `pass_by_pass` uploads per pass.
 - Attention split late: the CPU segment's stage holds CPU compute ONLY
-  (bytes, flops); delivery, return, and merge are separate stages, never
-  added twice.
+  (bytes, flops); delivery, partial return (with logsumexp/max merge state),
+  host-mapped KV reads, and merge are separate stages, never added twice.
 - Tiled VRAM estimate: attention pairs (`r*p + r*(r+1)/2` full causal, window
   or sparse range where they apply) set FLOPs only. VRAM traffic comes from
-  the kernel's tiled reads (`ceil(r / q_tile)` over the reused KV positions)
-  plus Q/O reads/writes and projection weights, never pairs times a logical
-  pair size.
+  the kernel's tiled reads (`ceil(r / q_tile)` over the reused KV positions;
+  QSA's per-tile union-of-groups estimate, tagged `estimate`) plus Q/O
+  reads/writes and projection weights, never pairs times a logical pair size.
 - Disk-backed weights hop disk to host to device, each hop priced and spaced
-  on its own timeline.
+  on its own timeline. Transfer sizes are L2's and never synthesized; missing
+  quotes refuse.
 
-Pass time is the last stage's finish. Decode is priced per round by actual
-executed rows divided by `tokens_per_round`. TTFT follows the real path
-(current switch, prefill, prefill-to-decode switch where before first token).
+Pass time is the finish of the last scheduled stage. Decode is priced per
+interval from its own round: `(round_ms / tokens_per_round)` times the
+interval length, summed. TTFT follows the real path to first-token emission
+(current switch + prefill + prefill-to-decode switch + the first decode
+interval's round where decode runs).
 
 ### Stage duration
 
-A stage first checks `measured_stage_ms` for an exact match (device, kernel,
-placement key, context range covering `[p, p + r]`, rows range, timing
-boundary, covered stages). A matching single- or whole-layer sample replaces
-its declared stages ONCE collectively (never double-counted); the formula
-still runs beside it, and a large gap is recorded as a `WiderIsSlower`
-formula-gap anomaly while the ranking uses the measurement. Otherwise the
-formula applies:
+A stage first checks `measured_stage_ms` for an exact match: `phase`
+(prefill sample never prices a decode round), device, precision, kernel,
+placement key, context range covering `[p, p + r]`, rows range, a NON-EMPTY
+timing boundary naming exactly the stage, the declared stage list, and
+the exact layer. An empty timing boundary never matches anything. A matching
+single-stage sample prices the stage directly; a matching whole-layer sample
+(non-empty boundary, at least two stages all present in one layer with no
+duplicates, convex dependency-safe subgraph) replaces its declared stages
+ONCE collectively, scheduled only when ALL of the unioned footprint
+resources and all external inputs are ready (never double-counted); the
+formula still runs beside either, and a large gap is recorded as a
+`WiderIsSlower` formula-gap anomaly while the ranking uses the measurement.
+A matching sample with an unpriceable formula still prices: the gap is
+skipped, never a refusal. Otherwise the formula applies (and the stage is a
+formula estimate, even fed with measured rates — measured bandwidth through
+a formula is never measured elapsed time):
 
 - GPU: `max(bytes / vram_bytes_per_ms, flops / gpu_flops_per_ms)`.
 - CPU: each `cpu_items` entry takes
@@ -192,52 +242,72 @@ nominals, leaving fixed costs `unknown` unless explicitly given.
 `ExpertRowCounts::uniform_estimate` (outside the table) spreads
 `rows * top_k / experts` per expert until router samples arrive.
 
-`measured_stage_ms` matching: same device, kernel, placement key, context
-range covering the stage, rows range, and timing boundary; a short-context
-sample never replaces a long-context stage; a whole-layer sample declares
-every stage it covers and counts them once; a multi-layer whole-pass sample
-only cross-checks the formula. Formula-vs-measurement gaps are anomalies to
-locate, never a reason to edit the arithmetic.
+`measured_stage_ms` matching: same phase, device, precision, kernel,
+placement key, context range covering the stage, rows range, non-empty
+timing boundary, and exact layer; a short-context sample never replaces a
+long-context stage; a whole-layer sample declares every stage it covers and
+counts them once; a multi-layer whole-pass sample only cross-checks the
+formula. Formula-vs-measurement gaps are anomalies to locate, never a reason
+to edit the arithmetic.
 
-Estimates rank labeled `has_estimates = true`. Capacity, move, and return
+Estimates rank labeled `has_estimates = true`. Capacity, move, return, and KV
 bytes are L2's: estimates never fill them, and unknown capacity/move/return
 refuses. Unknown required launch/sync/capture cost refuses as an incomplete
 estimate. Execution gates (`min_tokens_per_second`, chat decode at most 1%
 slower, chat TTFT at most 5% slower against the same chat baseline) filter
-and key the lookup; `authorized_for_execution` holds only where measurement
-(or a provable conservative bound) proves them.
+and key the lookup; every gate input is validated (negative or non-finite
+refuses everything), and the TTFT bar binds even with a cached (empty)
+prompt. `authorized_for_execution` holds only where ALL of these prove it:
+an issued quote reference (`epoch > 0`, non-empty `quote_id`),
+non-estimated bytes/routing/access patterns (estimated routing or access
+sets `has_estimates`, never authorization), every executed stage and switch
+edge priced by matched elapsed-time samples or an explicit zero move (a
+proven conservative bound certifies a measured time, never a formula),
+and all gates passing.
 
 ---
 
 ## 5. Switching and the lookup table
 
-A `SwitchEdgeQuote` proves feasibility directionally: coexistence peak, KV
-stay/move bytes plus staging, download/upload bytes, return bytes, and
-drain/rebuild/graph-capture needs; unknown capacity, peak, move, or return
-refuses. Switch time is move bytes over their directional PCIe rates plus
-drain/rebuild/capture. Whole-session time is
-`prefill + switch + decode + future requests`, with the return priced beside
-the plan that incurs it.
+A `SwitchEdgeQuote` proves feasibility directionally: coexistence peak,
+download/upload bytes, return bytes, drain/rebuild/graph-capture needs, and
+— where KV does not stay in place — the KV download, KV upload, and KV
+staging sizes; unknown capacity, peak, move, return, or KV refuses. Switch
+time is move bytes over their directional PCIe rates plus drain/rebuild
+capture, or the edge's measured elapsed time where L2 measured it.
+Whole-session time is `prefill + switch + decode + future requests`, with the
+return priced beside the plan that incurs it.
 
-Anti-flap (`evaluate_switch`): "next stretch" is the planned work from this
-legal switch point to the next reselection boundary or request end; with no
-workload distribution, the shortest justified remaining work, never the
-output cap. Switch only where
+Anti-flap (`evaluate_switch`, returning `SwitchEval`): "next stretch" is the explicit remaining
+stretch (`remaining_tokens > 0`) from this legal switch point to the next
+reselection boundary or request end; with no workload distribution, the
+shortest justified remaining work, never the output cap. Switch only where
 `conservative_net_saving = (stay - switch_plan) - switch - incremental_return - estimate_error > 0`,
 where `incremental_return` excludes any return already inside `switch_ms`
-(zero double deduction). Nailed by three cases: short requests never switch,
+(zero double deduction). Every numeric input is validated: any negative or
+non-finite input (in particular a negative `estimate_error_ms`) invalidates
+instead of passing. Nailed by three cases: short requests never switch,
 mid-request bucket crossings switch once, no switch back afterwards.
 
-`BestCandidateTable` is the immutable background table keyed by
-`speed_table_version`, `quote_epoch`, `current_placement`, workload
-(`prompt_rows`, `reused_prefix`, `remaining_decode`), and ALL THREE gates
+`BestCandidateTable` is the immutable background table keyed by the full
+key: `speed_table_version`, `quote_epoch` (uniform across every entry,
+`> 0`), `cpu_threads`, `current_placement`, workload (`prompt_rows`,
+`reused_prefix`, `remaining_decode`) inside the exact range
+`[min_prompt_rows, max_prompt_rows]`, and ALL THREE gates
 (`min_tokens_per_second` plus both relative bars): a lower floor never serves
-a higher one. A bucketed grid holds bounded short lists (at most 4
-candidates per bucket) with fixed/per-row cost models, evaluated inline at
-lookup where rankings cross inside a bucket. `pick_candidate` returns the
-winner with its `(epoch, quote_id)`, a valid flag or invalidation reason,
-and a bounded `steps_taken` (`<= kPickMaxSteps`): full-key invalidation, no
-full scan, zero heap allocations.
+a higher one, and out-of-range prompts never clamp. It holds exact
+evaluations only: a single run builds `[prompt_rows, prompt_rows]` exactly;
+offline runs keep each run's own exact costs with no interpolation between
+evaluated lengths (unevaluated lengths refuse); offline-proven linear pieces
+(`CandidateCostPiece` intervals `[prompt_lo, prompt_hi]`) form the EXACT
+geometric lower envelope at every integer prompt length. Every candidate
+that is strictly cheapest anywhere — including interior winners — survives,
+in buckets of at most 4 exact segments (subdivided where needed), with each
+segment's own proven authorization (never carried across intervals).
+`pick_candidate` jumps to the bucket, returns the exact interval winner with
+its `(epoch, quote_id)`, a valid flag or invalidation reason, and a bounded
+`steps_taken` (`<= kPickMaxSteps`): full-key invalidation, no full scan, no
+line fitting, zero heap allocations.
 
 ---
 
@@ -249,8 +319,8 @@ full scan, zero heap allocations.
   pricing; `BestCandidateTable` / `pick_candidate`; anti-flap; fake-quote
   CPU tests; the local lookup benchmark. CPU-only, zero runtime behavior
   change.
-- **PR 2:** `CandidateQuote` from one target-bound quote to the split
-  prefill/switch/decode quote under one `(epoch, quote_id)`; the disk read
+- **PR 2:** `MemoryTable` issuing `CandidateQuote` (bytes, fit, and switch
+  feasibility per candidate from the target-bound matrix); the disk read
   rate moves into `SpeedTable`; estimates rank labeled while capacity,
   return, and execution gates keep their rules.
 - **PR 3:** boot measurement, fill-while-running (`measured_stage_ms`,
@@ -268,14 +338,37 @@ Types are `CamelCase`; fields, functions, and files are `snake_case`. No
 |---|---|
 | `SpeedTable` | Uniform hardware rates and fixed costs; replaces `StartupMeasurements` |
 | `TimeCountedBy` (`measurement` / `physics_estimate` / `unknown`) | How a value was established |
+| `TimedValue` | One labeled hardware rate or fixed cost |
+| `NominalHardware` | Device nominals a physics-estimate table is built from |
+| `BytesCountedBy` (`backend_formula` / `measurement` / `estimate`) | How bytes, routing, or access counts were established |
+| `WorkPhase` (`prefill` / `decode`) | Which phase a sample or quote prices |
+| `ColdExpertPath` (`gpu_reads_ram` / `gpu_and_cpu` / `cpu`) | Which device computes an offloaded expert's work |
+| `PrefillOrder` (`pass_by_pass` / `layer_by_layer`) | Which order a candidate's prefill passes run in |
 | `Placement` | One phase's placement (`prefill` / `decode` per candidate) |
-| `BestCandidateTable` | Immutable background lookup table |
+| `PassWorkQuote` | One prefill pass's own scoped layers, rows, and context |
+| `DecodeIntervalQuote` | One decode interval's own scoped layers, span, width, and yield |
+| `SwitchEdgeQuote` | One directed, proven-feasible placement change |
+| `CandidateQuote` | ONE candidate's minimal pricing input under one `(epoch, quote_id)` |
+| `RankWorkload` | The workload a ranking prices (prompt rows, reused prefix, decode tokens) |
+| `RankGates` | The three execution gates (decode floor plus two chat bars) |
+| `SwitchEval` | The validated next-stretch anti-flap evaluation |
+| `CandidateCostPiece` | One proven exact linear cost interval of one candidate |
+| `BestCandidateTable` | Immutable background lookup table of exact envelope intervals |
+| `RankedRun` | One offline evaluation point (prompt length plus its ranking) |
 | `ExpertRowCounts` | Routing: rows per expert per layer |
 | `LayerWork` | One layer's ordered dependent stages plus inspectable accounting |
+| `LayerDims` | One layer's shared geometry for the per-block-kind formulas |
 
 | Field / function (snake_case) | Meaning |
 |---|---|
-| `layer_work` | Each layer kind's formula in its model code |
+| `layer_work` | Each layer kind's formula in its model code (shared per-block-kind formulas in `models/layer_work.h`) |
+| `build_layer_work` | The shared full-layer assembly from one `LayerDims` |
+| `concurrent_ram_bytes_per_ms` | Concurrent host-RAM bandwidth for event-driven sharing |
+| `placement_key` | The placement id string for a `Placement` |
+| `requote_decode_after_prefill` | Re-prices remaining decode under a NEW `(epoch, quote_id)` |
+| `pick_entry` | The winning table entry for a `PickResult` |
+| `covered` | Every executed stage priced by measurement or proven bound |
+| `remaining_decode` | The shortest justified remaining decode remainder |
 | `vram_bytes_per_ms` | Device memory bandwidth |
 | `gpu_flops_per_ms` | GPU compute by dtype |
 | `ram_bytes_per_ms` | Host memory bandwidth |
@@ -286,7 +379,477 @@ Types are `CamelCase`; fields, functions, and files are `snake_case`. No
 | `pick_candidate` | Microsecond winning-candidate lookup |
 
 Kept: `pcie_bytes_per_ms`, `disk_read_bytes_per_ms`, `BytesCountedBy`
-(`backend_formula` / `measurement` / `estimate`), `RankCandidateQuote`
-(PR 1's minimal pricing input; PR 2 owns `CandidateQuote`),
+(`backend_formula` / `measurement` / `estimate`), `CandidateQuote`
+(PR 1's minimal pricing input; PR 2's `MemoryTable` will issue it and add
+the bill fields on rebase — one type, one name, zero copy/view type),
 `min_tokens_per_second`, `OffloadCandidate` (carrying `prefill` and `decode`
 placements), `RejectedCandidate`, `WiderIsSlower`.
+
+---
+
+## Restored pre-speed-table sections (PR 2 / L4 / migration)
+
+The sections below are restored verbatim from `274cfd79b` (the revision
+before the speed-table rewrite) so nothing required by PR 2, L4, or
+migration was lost. Only their top-level numbers moved to fit this
+document (old -> new: 5 -> 8, 7 -> 9, 8 -> 10, 9 -> 11, 10 -> 12,
+11 -> 13, 13 -> 14); inner subsection numbers and cross-references keep
+their original numbers.
+
+
+## 8. Acceptance: token contract and KL
+
+### 5.1 What is no longer guaranteed; what still holds
+
+No longer guaranteed: bit-identical tokens across paths, splits, drafters,
+batch mates, or cache hits; prompt-pass vs round identity where the
+contract already excludes it. Still holds: every kernel within its float64
+row (gate 1); fused == generic (gate 2); determinism on identical inputs at
+one placement, from fixed orders and no float atomics; no rounding coarser
+than `llama.cpp` without measured justification (gate 5); reproducible
+sampling per placement. Gate 4's speculation rule is replaced by the KL
+gate below; gates 1-3 and 5 and the fixed-arithmetic regressions stay
+exact (`AGENTS.md:24-29`).
+
+### 5.2 CPU CI: executable acceptance
+
+CPU CI verifies three things executably: the lend/return state machine,
+the fixed arithmetic, and the fault injection. `cpu_ref` (whose offload entries are null:
+`backends/cpu_ref/cpu_ref.cpp:3253-3274`) runs fixed arithmetic with
+same-order replay, comparing logits, snapshots, sequence positions, and
+accepted tokens. The fake-backend fixture injects, per stage: cancels,
+partial moves, return refusals, late results, and device loss — asserting
+exact page IDs and ownership, lease balances, apply counts, slot
+generation, and the next request's result. Different sentinel pages or
+session data per test single-step wrong-page reads and double applies, the
+small-KL bugs a threshold cannot see. CUDA same-path equivalence and
+mailbox race tests migrate too; the CPU fixture does not cover the GPU.
+There is no automated hosted GPU check, so the KL gate never runs as one:
+manual or nightly GPU runs are the prerequisite for enabling any arithmetic
+change and for exiting any old test.
+
+### 5.3 GPU KL gate
+
+Same model, same token history, same positions, full-vocabulary logits;
+fixed reference version, corpus, and layered statistics. Each group covers
+drafter on/off, both switch sides, cache hit/miss, batch composition, and
+CPU/GPU completion plus fallback, reporting mean, p99, and anomaly
+positions per group. Each group records the execution path it actually
+took: a draft-on group confirms draft verification really happened, a
+fallback group confirms a real timeout or refusal — groups that all
+silently ran plain prove nothing. The `kld` tool stays the probability comparator
+(teacher-forced single-row plain rounds, per-position full-vocab
+log-probs, mean/p90/p99/top-1/perplexity:
+`bench/quality/kld.cpp:21-28`); its execution driver is extended to the
+groups above. top-2 gap is a diagnostic, not the gate. Existing
+cross-placement KL tests (`inkling2_test.cpp:1584-1678`, resident-vs-CPU
+`kl_limit`/`cpu_kl_limit`) become the template. Threshold, corpus, and
+pre-enable acceptance: D2. The gate runs on GPU only (manual or nightly;
+no hosted CI runner has a GPU: `.github/workflows/cuda-compile.yml:4`) —
+no automated hosted GPU check exists, so PR CI runs the section 5.2 exact
+tests instead.
+
+### 5.4 External promise changes
+
+`README.md:56` ("same tokens on every path") becomes same-values-on-one-
+placement, KL-bounded across placements; localized READMEs mirror it.
+`check_real_model.py`: drafted-vs-plain identity (`:246-251`) and penalties
+identity (`:257-262`) become KL/top-1 checks; plain-vs-transformers stays
+exact with its top-2-gap diagnostic (`:228-245`); the template segment
+(`:138-174`) is untouched. `bench/tiers`: `mismatches.txt must be empty`
+(`bench/tiers/README.md:68`) becomes the KL gate; the drafted-match rules
+(`tiers_table.py:157,176,788`), the load-sentence regexes (`:231-247`),
+and the run script's mismatch-is-a-bug rule (`run_tiers.sh:37`) move with
+it, as does the publicity copy (`bench/tiers/texts/en.txt:50,83`).
+`docs/server.md`: the live-share ("never changes a value", `:166`),
+`expert_cpu_driver` ("same results", `:213`), and the q8x bit account
+(`:241`) are rewritten to the KL contract. `AGENTS.md` gate 4
+("Speculation never changes output", `AGENTS.md:27`) and gate 3's
+"confirms all drafters reproduce plain decoding" (`AGENTS.md:26`) are
+rewritten the same way at merge (by the reviewer; this spec touches no
+other file).
+
+### 5.5 Invariant verdicts (A1-A4)
+
+Exact-equality assertions that fail move to the KL pair tests (5.3);
+state-machine and memory-safety coverage in the same files stays, with
+mixed-in token assertions cut out. Failing: split guards
+(`elastic_load_test.cpp:8821-8935,9243-9660,2564-2665,2773-2830`;
+`loader_test.cpp:5146-5341`; `inkling2_test.cpp:4540-4673`);
+CPU/GPU-bit tests (`op_test_hybrid.cu` bit-identity ranges;
+`cpu_gate_up_test.cpp`; `cold_dot_test.cpp:1368-1760`); width/chunk
+equality (`elastic_load_test.cpp:1453,1571,2173-2178`;
+`inkling2_test.cpp:1711,1885-1891`); plain-vs-drafted, checkpoint,
+multi-session, post-borrow equality (`inkling2_test.cpp:4566,4625-4633,
+1259-1295,2467-2478,3542`; `golden_test.cpp:894,1323,5161-5366,4120-5130`).
+Kept exact and re-homed: lend/return states, session and reserve
+guarantees, OOM taxonomy, drafter ladder, fast-fail discipline, and the
+anti-jitter tests except "same input gives the same split", which relaxes
+to "the same KL-equivalent split". `cpu_gate_up_test.cpp` is deleted with
+its code (ISA coverage for the kept fastest kernel moves to
+`cold_dot_test.cpp`); `prefill_resources_test.cpp` stays;
+`strata_profile_test.cpp` is re-homed to the new decision point.
+
+---
+
+
+## 9. Execution (L4): borrow/return as verifiable states
+
+Four states, no others. No mid-way preemption (owner-decided): admission waits for the
+pass/batch boundary, and a cancelled borrow settles when the last request
+closes.
+
+| State (`ApplyStatus`) | Physical candidate | What may run | Next action |
+|---|---|---|---|
+| applied | new candidate wholly moved, leases re-based, budget published together | new-candidate work | serve on the new candidate |
+| rejected | nothing moved, reason named, old candidate and MemoryTable verified | work fitting the unchanged candidate | take the next candidate; transient refusals deduped per round |
+| return_later | borrowed pages still out at the recorded split (`loan_.current_experts`, while `dyn_.experts` tracks what the device holds until the return is made: `request_plans.cpp:2097-2111`) | all work, including new admissions after the yield, fits the recorded borrowed split and keeps the return reservation intact; decode needing the restored residency waits | two distinct returns: at the sole-request barrier the borrow returns in place (`request_boundary(s, 2)`), otherwise the return stays due with `ws_lease` retained and settles only after the last request closes (`settle_loan_return`: `request_plans.cpp:2134-2147`); the lease releases only after the physical return and the MemoryTable update |
+| isolated | possibly partially moved, unverifiable (device loss is one example; any negative ABI return may leave moved pages standing) | nothing to apply | fail the load cleanly; reset or discard the partial sequence |
+
+Rules, all verified in current code and preserved before the old fallback
+branches are deleted: drain submitted prefill work first
+(`request_plans.cpp:2076-2080`); the sole-request barrier lets one
+request's own return through (`request_boundary(s, 2)` at `:2100`), pages
+stay borrowed while another request is open (`:2097-2111`); waiting requests
+are admitted only after the yield at the next pass boundary
+(`generation.cpp:333-339`; `scheduler.cpp:699-700`); return-page memory
+is retained (`KeepLentPages` at `:2083`, `ws_lease` at `:2106-2110`); lock
+order is borrow-then-session (today `loan-then-session`: `open_request` at `:2053-2069`,
+`end_prefill_loan` at `:2072-2074`, `settle_loan_return` at `:2134-2147`
+settles at the last request's close); admission never spends return space
+(`ledger_.reserve` for workspace and restore at `:1912-1929`);
+split-unknown and torn moves land in the old `split_known=false` /
+`plans_off` paths (`:2041-2049`) and must become unreachable before those
+branches are deleted; refused copies stop the move with pages as the tables
+say (`tiers.cpp:494-506`). The next candidate is tried only after the old
+candidate and the MemoryTable verify. Transient refusals are deduped per round.
+Address preservation covers existing expert VMM moves only; width, order,
+or graph-capacity changes re-verify or rebuild graphs.
+
+---
+
+
+## 10. Load: memory_needed first, readiness second (decided)
+
+The load publishes the decode-steady-state context cap and defers only
+weight upload. Before publishing it quotes as memory_needed and reserves the full context,
+the committed session count, and the return space
+(`engine.cpp:5556,6114-6116`; the workspace-plus-restore reservation
+pattern at `request_plans.cpp:1912-1929`). The first request waits for the
+layers and weights it actually accesses — readiness is per accessed layer,
+never inferred from row counts. Where the first request may take a new
+switch, the initial memory_needed covers the allowed layouts. Three timestamps are
+new telemetry fields, recorded separately: load-complete, weights-ready,
+first-request TTFT. Tier tooling keeps parsing the existing fit logs
+(`tiers_table.py:398-420` reads context, GPU positions, dropped flags, and
+layers per load) — related but distinct; the new fields need their own
+stable names before any consumer reads them. Deferred upload is billed to
+the cold-start latency it causes; it is
+not free.
+
+Typed outcomes (what the ranked-candidate list absorbs): the feasible set
+is quoted up front — the ranked candidate plus single-axis and optional-drafter
+candidates wherever genuinely resource-feasible. Changed resources get a
+new epoch and a requote: estimate-miss before open, pass floor + split
+step-down, context-for-VRAM trades, and the default-off joint fit go to
+the next candidate; a VRAM/host shortfall (including PLE moves off device,
+`engine.cpp:5746-5757`) requotes under the new epoch where the backend can
+migrate within the existing layout, else refuses cleanly with the feasible
+alternative — never a silent target change. An unchanged-epoch violation
+(a reserved, valid memory_needed refused at the same allocator epoch) reports the
+defect and keeps safe state: same-resource retries after `session_extra`
+(`engine.cpp:2498`), `widen_prefill` refusal (`engine.cpp:1041`), or
+PLE/open failures are removed, not retried. Estimate-passed-but-open-OOM,
+dense session-over-estimate, the drafter ladder, and device failure stay
+opens or clean failures; pass-compute repricing disappears with L1 probes;
+cost switches, plain probes, CPU-arithmetic binds, and split guards are
+deleted with their guarantees (G1/G2); the host-RAM cap is already in
+place; the reserve change is two mechanisms (`budget.cpp:459-464` replay,
+`engine.cpp:1332-1335` retry).
+
+---
+
+
+## 11. Cannot-delete list
+
+Each entry: what it guarantees, and who guarantees it after.
+
+1. **GDN checkpoint grid.** Passes start at alignment multiples; the
+   layer-major path refuses GDN models (`offload_plan.cpp:326-328`).
+2. **Short-tail rule, in two kept parts.** (a) Tails of 16 rows or fewer
+   compute as rounds (`FLYX_MAX_ROWS`, `backend_abi.h:70`). (b) Real
+   checkpoint geometry: passes start at alignment multiples, snapshot
+   positions clamp to what the session rings keep (`max_snap_lag`,
+   `generation.cpp:423-424`), and `max_rows` / `max_snap_lag` are
+   session-safety caps (`backend_abi.h:1360-1369`): prefill past them fails
+   instead of corrupting state. Class K tail parity moves to item 13.
+3. **Switch identity and compatible reuse.** The snapshot hash mixes in
+   the exact-row count at the saved position (`snapshot_exact_rows`,
+   `strata_snapshot.h:12-19`): different switch values may
+   reuse a snapshot only where their exact-row counts agree at its saved
+   position, else the restore fails cleanly, never silently (section 3.3).
+4. **MemoryTable invariants.** Leases before allocation, never shrunk silently
+   (`ledger.h:6-8`); recompute-from-load-values (`engine.h:617`); host
+   pinned/pageable ceilings; the process-kill ceiling.
+5. **`host_keep` OS facts.** CMA, cgroup v2, WDDM commit, driver-pool
+   accounting, read-only and decoupled from planning loops.
+6. **WDDM placement floors and refused-remap recovery.** Probed per load,
+   never a startup-only check.
+7. **Session guarantees and full-context room.** Caps (`engine.h:55-60`),
+   never-without-sequence, plans never consuming session room, admission in
+   the MemoryTable.
+8. **Elastic drafter ladder.** `refused_drafter` with reasons
+   (`plans.h:35-38`); named drafters never silently dropped; non-OOM errors never retried as OOM.
+9. **OOM taxonomy.** Host-vs-device wording, feasible-context reporting,
+   zero/retry open discipline.
+10. **Fake-backend fault hooks.** Re-homed to `apply_candidate`; the fixture
+    from section 12 lands before track D.
+11. **QSA staging as a backend option.** Chosen by options, never toggled
+    per request.
+12. **Round-buffer and graph room.** Per-session graph budgets, batch-graph
+    shares, pooled-copy mechanics.
+13. **`unmerged_chunk_` / `prefill_base`, per consumer only.** Kept where a
+    specific consumer needs whole-prompt reassembly. The Class K tail
+    parity — the join preserving each original short tail
+    (`engine.cpp:1205-1210`) and the round-tail machinery
+    (`generation.cpp:340-404`) forcing old chunking for same-token — goes
+    to deletable evaluation: keep it only where a consumer proves it needs
+    that parity, otherwise delete.
+14. **Layer-major full refusal.** GDN, special drafters, HC/PLE/indexer,
+    and adapters refused whole (`offload_plan.cpp:326-339`); PLE failure
+    drain and CPU host-commit guard stay with it.
+15. **Split-round path.** Stays usable until the in-graph mailbox proves
+    coverage of the original dtypes, topologies, low row counts, and
+    late/refused paths (`hybrid_moe.cpp:360,548-551`; `hybrid.cu:172-200`;
+    mailbox race ranges in `op_test_hybrid.cu`); ticket/generation, timeout
+    GPU self-compute, and same-slot reuse protection stay, and late
+    double-compute: commit one result per visit (ticket/generation).
+
+---
+
+
+## 12. Deletable scope
+
+For each code to change: what it guarantees today, and who guarantees it
+after. No line counts, no totals.
+
+### Track A: planning convergence (`plan_shadow` deleted last)
+
+| File | Guarantees today | New owner |
+|---|---|---|
+| `core/exec/request_plans.cpp` | per-request moves, borrow orchestration (today loan), measured price bounds | planner + L4 entry; bounds stay in `PassPrice` |
+| `core/exec/engine.cpp` + `engine.h` | probe fits, width ladder, cost/joint fits, reopen loop, pass-compute probe | rank-ordered selector, sections 4/8, L4 entry; `unmerged_chunk_` restore kept per item 13 |
+| `core/plan/chooser.h` + `chooser.cpp` | shadow selection, hybrid seeding, calibration I/O | selector; hybrid seeding moves to section 6 load logic |
+| `core/exec/plan_shadow.h` + `plan_shadow.cpp` | old-vs-new per-request comparison | nothing (tooling); deleted last |
+| `tools/plan_calibrate.py` | offline 19-parameter fit | nothing; replaced by L1 probes |
+| `core/plan/prefill_loan.h` + `prefill_loan.cpp` | borrow candidate grid + measured bounds (today loan) | selector `borrowed` branch (today `lent`); bounds kept |
+| `core/plan/request_plan.h` + `request_plan.cpp` | per-request cost, EWMA/dwell/guards | section 4 objective (constraints only; old policy math runs in shadow) |
+| `core/plan/joint_fit.h` + `joint_fit.cpp` | decode-steady-state split | section 4 floor + margins |
+| `core/plan/load_fit.h` + `load_fit.cpp` | load-time chat/long blend | section 4 prior (same blend, one caller) |
+| `core/plan/pass_width.h` + `pass_width.cpp` | width candidates | section 4 grid |
+| `core/plan/residency_fitter.h` | host-room trial fits | track B: MemoryTable + byte truth |
+| `core/plan/budget.h` + `budget.cpp` | fit orchestration | selector; freeze deleted, clean failure kept (section 9 item 3) |
+| `core/plan/host_keep.h` + `host_keep.cpp` | keep (item 5) | facts interface |
+| `core/plan/plans.h` + `plans.cpp` | keep | program lowering container |
+
+### Track C: cold-path encapsulation (Gate G1; G3 rows below)
+
+| File | Guarantees today | New owner |
+|---|---|---|
+| `offload/cpu_gate_up.h` + `cpu_gate_up.cpp` | bit-exact CPU whole-expert | deleted; fastest whole-expert SIMD kernel kept per block type. Dependency first: hybrid CPU side converges to that kernel (`hybrid_pool.cpp:250,305,329` call it today) |
+| `offload/cold_q8.cpp` (q8x portion) | GPU-order 8-bit rounds under q8x | deleted under q8x default; `cold_dot.cpp` float32 dots kept |
+| `offload/expert_path.h` + `expert_path.cpp` + `expert_path_rates.cpp` | path resolution + rate probes | small probe + per-layer share table (section 6) |
+| `offload/hybrid_pool.h` + `hybrid_pool.cpp` | slot controller, teams, pools, online tuner | tuner keeps measuring; per-round publish path deleted (section 6) |
+| `offload/hybrid_cache.h` + `hybrid_cache.cpp` | takes calibration | deleted; rates come from L1 probes |
+| `kernels/hybrid_mailbox.h` + `kernels/hybrid.cu` | in-graph handoff | kept and simplified as the single handoff; fallback kernels delete only after the coverage premise in section 9 item 15 |
+| `offload/expert_order.h` | routing heat order | slimmed to ranking only |
+| `runtime/plan_facts.cpp` | chooser/shadow/hybrid facts | deleted with its consumers; `plan_facts` ABI entry kept |
+| `runtime/strata_probe.h` + `strata_probe.cpp` + `strata_profile.h` + `strata_profile.cpp` | switch probing + `.strata` cache | folded into L1 probes + versioned record |
+
+Third Gate layer (G3): the freeze (`budget.cpp:926-1070` region,
+`engine.cpp:1321,1327`), hybrid seeding/restart/mode-prior
+(`hybrid_pool.h` tuner comments, seeding and `plan_apply` call sites),
+split-guard call sites, and KV/width guard relaxations — deleted or
+relaxed per sections 3.3, 6, and 9; the tuner body, the graph machinery,
+and `FLYX_MAX_ROWS` as a kernel-feasibility shape are not Gate 4
+deletions.
+
+Kept as is: `expert_store.*`, `cold_dot.*`, `offload_runtime.*`,
+`graphs.*`, `bus_bill.*`, `copy_calendar.*`, `draft_ring.*`,
+`window_ring.*`, `row_pool.*`, `ple_io.*`, `commit_room.*`,
+`working_set.*`, `device_stats.*`, `packed_rows.*`, `vision_disk.*`,
+`ddr_envelope.*`, `ddr_scan.*`, `layer_ring.*`, `staging_ring.*`,
+`cold_pool.*`, `expert_profile.*`. `offload_plan.cpp` rewritten, not
+deleted. `mapped_experts.*` shrinks to the VMM cell mapper behind the L4
+entry. `tiers.cpp` keeps KV tiering, prefill slab, and strata pools; loses
+expert-page policy to the planner.
+
+### Track D: lend/return atomicity
+
+Section 7 states; verified before the old fallback branches are deleted.
+No line target: deletion is measured by unreachable-branch removal,
+verified by the re-homed fault tests.
+
+### Track E: tests (migrate by invariant, 5.5)
+
+Whole-file deletes: the four fit/width/plan test files, the borrow (today loan), chooser,
+calibration, hybrid-cache, `cpu_gate_up`, and hybrid op-test files (the
+hybrid op test replaced by a small single-executor test;
+`op_test.cu:63,288` updated in the same PR). The elastic, loader,
+inkling2, and golden suites shrink by invariant migration. Kept:
+`budget_test`, `packed_rows_test`, `cold_dot_test` (plus the kept
+kernel's ISA coverage), `prefill_resources_test`. `strata_profile_test`
+re-homed. `qwen4exp_test` and `file_fit_test` migrate with their includes;
+`tests/CMakeLists.txt` entries move in the same PRs.
+
+---
+
+
+## 13. External migration
+
+### 11.1 Options (D5)
+
+Only explicitly listed old keys are translated or deprecated. Each row
+states the old hard semantics first, then the new handling. Misspelled
+kernel keys still fail the load.
+
+| Old key | Old hard semantics | New handling |
+|---|---|---|
+| `gpu_layers` / `gpu_experts` | pin resident layers / experts per layer | selector hint (upper bound), never a placement |
+| `prefill_layer_major` | pass order mode | selector order input, subject to the refusal rules |
+| `expert_path`, `expert_hybrid*` | compute-path mode | path shortlist for the selector; online share publishing deleted (section 6) |
+| `strata_from` | pinned AUTO switch | `kv_full_precision_rows` quote-time switch per new sequence (old `strata_from` user option keeps working per this row); existing sequences keep theirs (section 3.3) |
+| `qsa_host` / `qsa_stage`, `pageable_kv` | KV tiering | MemoryTable tier inputs |
+| `draft_weights` / `draft_experts` | drafter arithmetic | drafter matrix inputs |
+| `wide` | verification width | round-shape input to path pricing |
+| `expert_cpu_order`, `moe_situ`, `expert_path_cache`, `expert_hybrid_cache`, `expert_profile`, `strata_profile` | bit-exact CPU alignment, cached rates/switches | deleted with their code; rates come from L1 probes, switches from memory_needed |
+
+### 11.2 Caches (D6)
+
+Only retired prefixes and versions of flyx-managed files are cleaned —
+identified by name and version, never by age or size. Still in use means:
+a prefix or version another supported release still writes, a lock file
+with a live holder, or a custom directory the user configured. Everything
+unidentifiable is left alone. The profile path is user-specifiable and
+guarded by the existing cross-process lock
+(`expert_profile.cpp:37-53,143-159`). Rate sources after deletion: L1
+probes (replacing the path/takes tables) and the L4 MemoryTable (replacing the
+move-time records). `drafter_speeds.json` and `serve.json` are untouched
+except for the key migration in 11.1.
+
+### 11.3 Telemetry, dashboard, i18n (D7)
+
+Machine-readable fields stabilize first (`plan`/`plan_chooser` epoch,
+`bus_bill`, load adjustments, degraded vocabulary). The log-sentence
+regexes live with their consumers — `bench/tiers` and the dashboard's
+model view rendering load, degraded, and drafter fields — which migrate on
+a schedule; display sentences and the six locales move last, with the
+producer-change-fails-the-test rule.
+
+### 11.4 Artifacts (D8)
+
+Three separate items, confirmed separately: (a) tier recommendations
+regenerate after the planner lands, format kept; (b) `.flyx` pack metadata
+re-emitted on repack, never rewritten in place; (c) built-in routing priors
+are statistics, not constants — removal is decided by a cold-boot
+comparison where both groups run with no local profile and only the
+built-in prior is toggled (`bench/expert_profiles/generate.py:115-138`;
+`weight-offload.md:130` records the prior then in force).
+
+---
+
+
+## 14. Defects and measurement backlog
+
+Five anomaly entries. Each states what physics predicts, what was
+observed, where to look, and how to confirm once GPU measurement resumes.
+Until an entry is confirmed and fixed, the affected performance memory_needed is
+withheld from production (section 4); the raw evidence stays for shadow.
+
+1. **Compute-probe bias (~3x gap).** Subtraction cannot separate compute
+   out of an overlapped pass: where `wall = max(compute, link)`,
+   `wall - estimated link` can report zero with compute still running.
+   Observed: the old probe (`engine.cpp:4815-4819`) against samples taken
+   near position 0 while the bench mixes deeper attention, estimated
+   transfers, and possibly another split (`measure_method_267.md:7-17,
+   36-38`) — ~186 vs 62-67 µs/row unexplained, with no basis yet to blame
+   a kernel. Confirm: pair actual-token intervals on the same build, model,
+   placement, and depth; time compute-only; instrument the DMA/compute
+   timeline; reconcile bench wall time phase by phase; exclude incompatible
+   cache records.
+2. **512→1024 scaling.** Physics (section 4): the per-row average must not
+   worsen on comparable compute. Observed: 60-62 vs 62-67 µs/row bands
+   (~0-12% worse at 1024); the 256-row 90-104 band is slower than both, so
+   it does not show the owner's 256→1024 failure. Treat 512→1024 as a
+   suspected performance defect. Look: equal token intervals and causal
+   work per row, fixed routing/precision, workspace, clock/thermal state,
+   transfer-free execution; attention vs MoE, dispatch/tile changes,
+   workspace spills, occupancy, sync. Confirm with paired warmed repeats;
+   the historic 4096→8192 regression (`weight-offload.md:96`) gets the same
+   controlled check.
+3. **Selector timing proxies.** Overlap credit needs both rates and
+   schedule support; serial phases sum. Observed: max-overlap credited
+   universally with link-only partial totals, and net device bytes priced
+   as moved pages — yet a same-size page exchange still moves data.
+   (`rank_candidates.cpp:203-242`, `:223-229` on branch `pmzzs/2d-p0-rank-
+   shapes`.) Look: scope-tagged predictions against event traces and
+   directional transfer counters, including unknown tails, contended
+   copies, and zero-net-byte swaps. Fix the memory_needed fields and the pricing,
+   not the width grid.
+4. **memory_needed/apply_candidate mismatch.** A reserved, valid memory_needed at an unchanged
+   allocator epoch must cover peak allocation. Observed: same-resource
+   retries after `session_extra`, widen refusal, and PLE/open failures.
+   Look: graph capture, scratch/temporary plans, page rounding, driver
+   reserves, concurrent use. Confirm: rerun memory_needed→reserve→apply_candidate at
+   identical and deliberately changed headroom; require a match or a typed,
+   explained resource transition. Retries that conceal underbilling are
+   removed (section 8).
+5. **Recurring hybrid misses.** A share quoted to finish before the
+   consumer reads it finishes within its measured envelope. Observed:
+   repeated lateness in the supported envelope, or a permanently slow
+   handoff path. Look: record refused, unavailable, and late separately;
+   replay fixed routing at controlled CPU/DDR load; check queue wait,
+   mailbox publication, kernel handoff, and GPU recompute time. Keep
+   single-result safety while fixing lateness; never recover normal
+   throughput by retuning timeouts or shares.
+
+**UNVERIFIED** (still open; no GPU needed to close): (a) the missing
+arithmetic-identity check on the restore paths that lack it — a common
+compatibility check across all four restore paths is a design
+requirement, not what the code has today: the live and rewind paths use
+token/media prefix and head/checkpoint checks
+(`core/session/session.cpp:736-783`), while only the CUDA snapshot
+restore checks the layout hash
+(`backends/cuda/runtime/runner.cpp:3189-3192`) — this is implementation
+work; (b) the concurrency proof for the four restore paths under
+concurrent requests (settler: `borrow_test_helpers.h` (today `loan_fixture`) combination faults, e.g.
+partial return during deferral, plus a targeted concurrency test — the
+fixture verifies transaction semantics); the in-flight `rank_candidates`
+path/order/borrowed axes and the real apply/refuse protocol (settler: read
+the landing PR — align on landing). Closed in stage 0c by reading:
+recheck-attributed test line ranges, `expert_order` fitter internals,
+cache writer sites, `tunables`/probe bodies, `tests/CMakeLists.txt`
+entries, per-point estimate cost (corrected below), and the fixture
+contents (`tests/common/loan_fixture.h` on `pmzzs/2d-loan-fixture`,
+`97c3af01`). A cap memory_needed can call `estimate_load` once at the caller,
+but the CUDA estimate is neither generally CPU-only nor linear: it calls
+`plan_offload` (`backends/cuda/loader/bind.cpp:2633-2635`), which sorts
+expert groups (`backends/cuda/runtime/offload/offload_plan.cpp:420-447`)
+and can probe the CUDA driver (`offload_plan.cpp:381-386`;
+`backends/cuda/runtime/tiers.cpp:803-812`). Record the warmed-cache cost
+and the cold-probe cost separately.
+
+**TO-BE-MEASURED** (GPU-deferred remainder): the KL threshold validation
+(D2), and GPU coverage of the four divergence paths with real device
+timing. (Compute-only `t_row` / link-rate measurement now lives in defect
+entries 1-3 above.) Until then: given samples for P0/shadow,
+end-to-end ranking only, every transfer priced serial.
+
+---
+
+## Appendix: merge-time notes
+
+This spec touches no other file. At merge, the reviewer adds the `llms.txt`
+index link (`tools/check_docs.py:190-203` requires it; the check runs in CI
+at `.github/workflows/ci.yml:64-68`). `tools/check_docs.py` is static-only
+and was run against this file: the sole failure is that missing link.

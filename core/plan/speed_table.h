@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "core/interfaces/layer_work.h"
+#include "flyx/backend_abi.h"
 
 namespace flyx::plan {
 
@@ -31,11 +32,17 @@ struct TimedValue {
   bool interpolated = false;
 };
 
+// Which phase a staged sample prices: prefill passes or decode rounds. A
+// sample never crosses phases: a prefill sample never prices a decode round.
+enum class WorkPhase { prefill = 0, decode = 1 };
+
 // One staged sample for measured_stage_ms: the measured time of the step(s)
-// it declares, matched only where device, kernel, placement, context range,
-// rows range, and timing boundary all agree.
+// it declares, matched only where phase, device, precision, kernel,
+// placement, context range, rows range, timing boundary, and layer all agree.
 struct MeasuredStageSample {
-  std::string placement_key;  // the placement this measurement applies to
+  WorkPhase phase = WorkPhase::prefill;
+  flyx_dtype precision = FLYX_DT_BF16;
+  std::string placement_key;  // the placement id this measurement applies to
   interfaces::WorkStage::Device device = interfaces::WorkStage::Device::gpu;
   std::string kernel;
   int min_context_pos = 0;
@@ -50,6 +57,10 @@ struct MeasuredStageSample {
   double ms = 0;
   int sample_count = 0;
   std::string scope;
+  // Proven conservative bound: an explicit proof that the stage (or block)
+  // completes within ms. Like a measured sample, it authorizes execution;
+  // unlike a formula, it is never an estimate.
+  bool is_proven_conservative_bound = false;
 };
 
 // PCIe rates by direction, host pinning, and copy size. Each lane holds

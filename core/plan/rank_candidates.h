@@ -4,18 +4,24 @@
 // L1 SpeedTable (core/plan/speed_table.h) and PR 1's minimal pricing input
 // below are the two parallel inputs; L3 only divides work by rates and
 // schedules stages by their dependencies, then orders candidates by
-// whole-session time. PR 2 owns CandidateQuote and MemoryTable: PR 1 defines
-// RankCandidateQuote, the minimal executed-edges input (current_to_prefill,
-// prefill, prefill_to_decode, decode, bytes, and quote reference) that PR 2's
-// CandidateQuote fills directly after rebase. A candidate carries ONE
-// immutable (epoch, quote_id) binding every edge that will actually execute:
-// current -> prefill, prefill, prefill -> decode, decode. L3 never rewrites an
-// old quote: after prefill, changed resources or source placement get a NEW
-// (epoch, quote_id) via requote_decode_after_prefill.
+// whole-session time. PR 2's MemoryTable will issue CandidateQuote and add
+// the bill fields on rebase: ONE type, ONE name, zero copy/view type. A
+// candidate carries ONE immutable (epoch, quote_id) binding every edge that
+// will actually execute: current -> prefill, prefill, prefill -> decode,
+// decode. L3 never rewrites an old quote: after prefill, changed resources
+// or source placement get a NEW (epoch, quote_id) via
+// requote_decode_after_prefill.
 //
 // L3 NEVER branches on layer kind: every formula lives in the layer's model
 // code (core/interfaces/layer_work.h) and arrives here as LayerWork stages.
 // Pass time is the finish of the last stage, never max(GPU, PCIe, CPU).
+//
+// Correctness over latency, always: every executed pass and decode interval
+// is priced from its OWN scoped quote (its own layers with their true rows
+// and context positions), never by replaying another pass's work or by
+// extrapolating one decode round. Execution needs separate proof: measured
+// elapsed time (or a proven conservative bound) plus an issued quote
+// reference. A formula fed with measured rates is still a formula estimate.
 #pragma once
 
 #include <cstdint>
@@ -29,17 +35,14 @@
 
 namespace flyx::plan {
 
-// How L2 counted a quote's bytes: its own formula, a measurement, or a guess.
-enum class BytesCountedBy { backend_formula = 0, measurement = 1, estimate = 2 };
-
 // One phase's placement: which layers stay resident with which experts, the
 // pass width and order, the cold-expert path, and the KV layout.
 struct Placement {
   int gpu_layers = 0;
   int gpu_experts_per_layer = 0;
   int rows_per_pass = 0;
-  interfaces::PassOrder order = interfaces::PassOrder::pass_by_pass;
-  interfaces::ColdPath cold_path = interfaces::ColdPath::gpu_reads_ram;
+  interfaces::PrefillOrder order = interfaces::PrefillOrder::pass_by_pass;
+  interfaces::ColdExpertPath cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
   int gpu_kv_positions = 0;
   int cpu_attention_positions = 0;  // KV positions computed on the CPU
   int device_positions = 0;
@@ -50,28 +53,60 @@ struct Placement {
 std::string placement_key(const Placement& p);
 
 // One directed switch, proven feasible by L2. Unknown capacity, peak, move,
-// or return bytes REFUSES the candidate: estimates never fill them. Move and
-// return sizes are optional: an explicit 0 means zero move/return, while a
-// missing quote (nullopt) is unknown and never silently reads as 0.
+// return, or KV bytes REFUSE the candidate: estimates never fill them. Move
+// and return sizes are optional: an explicit 0 means zero move/return, while
+// a missing quote (nullopt) is unknown and never silently reads as 0. KV
+// that moves is never confused with KV that stays: where it does not stay in
+// place, the download (GPU->host), upload (host->GPU), and staging (host RAM
+// copy) sizes must all be engaged.
 struct SwitchEdgeQuote {
   bool feasible = false;
   Placement from_placement;
   Placement to_placement;
   std::optional<uint64_t> coexistence_peak_bytes;  // nullopt: unknown peak
+  std::optional<uint64_t> download_bytes;          // weights D2H; nullopt: unknown move
+  std::optional<uint64_t> upload_bytes;            // weights H2D; nullopt: unknown move
+  std::optional<uint64_t> return_bytes;            // VRAM to hand back; nullopt: unknown
   bool kv_stays_in_place = false;
-  uint64_t kv_move_bytes = 0;
-  uint64_t kv_staging_bytes = 0;
-  std::optional<uint64_t> download_bytes;  // nullopt: unknown move
-  std::optional<uint64_t> upload_bytes;    // nullopt: unknown move
-  std::optional<uint64_t> return_bytes;    // VRAM to hand back; nullopt: unknown
+  std::optional<uint64_t> kv_download_bytes;  // KV GPU->host; nullopt: unknown
+  std::optional<uint64_t> kv_upload_bytes;    // KV host->GPU; nullopt: unknown
+  std::optional<uint64_t> kv_staging_bytes;   // KV host RAM staging copy; nullopt: unknown
   bool needs_drain = false;
   bool needs_rebuild = false;
   bool needs_graph_capture = false;
   bool capacity_known = false;  // false: unknown, the edge is refused
+  // Separate execution proof for the edge: an explicit measured elapsed time
+  // (which a proven conservative bound may certify, never an unmeasured
+  // formula), or an explicit zero move with zero drain/rebuild/capture.
+  // A formula fed with measured rates is still an estimate, never proof.
+  std::optional<double> measured_elapsed_ms;
 };
 
-// One phase's quote: the placement, its fit, its bytes, the weight-streaming
-// buffer pool, and the per-pass (prefill) or per-round (decode) layer work.
+// One prefill pass's own scoped quote: its rows, context, and layers. Every
+// pass carries its OWN layers with their true rows and context_pos: L3
+// prices each pass's own work, never replays pass 0's work for a tail chunk.
+struct PassWorkQuote {
+  int context_pos = 0;  // first row's context position
+  int rows = 0;         // rows this pass computes
+  std::vector<interfaces::LayerWork> layers;  // one LayerWork per layer, with matching rows & context_pos
+};
+
+// One decode interval's own scoped quote: its context span, round width,
+// speculative yield, and layers. Every interval carries its OWN layers with
+// the interval's growing context: L3 prices each interval's round directly,
+// never extrapolates one decode round.
+struct DecodeIntervalQuote {
+  int context_begin = 0;  // first context position of the interval
+  int context_end = 0;    // one past the last context position
+  int decode_rows = 0;    // rows a round (1 + drafts)
+  double tokens_per_round = 0;  // measured yield a round
+  std::vector<interfaces::LayerWork> layers;  // one LayerWork per layer for this interval's round
+};
+
+// One phase's quote: the placement, its fit, its bytes, the L2-quoted
+// weight-streaming buffer pool, and the scoped execution quotes. buffer_count
+// is optional: where any stage waits for a weight buffer, a missing (nullopt)
+// or zero quote refuses the candidate; it is never invented.
 struct PhaseQuote {
   Placement placement;
   bool capacity_known = false;
@@ -80,20 +115,19 @@ struct PhaseQuote {
   uint64_t host_pinned_bytes = 0;
   uint64_t host_pageable_bytes = 0;
   uint64_t workspace_bytes = 0;
-  int buffer_count = 0;  // weight-streaming buffer pool slots
-  std::vector<interfaces::LayerWork> layers;  // one LayerWork per layer
-  int rows = 0;          // rows this phase prices (prefill prompt / decode round width)
-  int context_pos = 0;   // first row's context position
+  std::optional<int> buffer_count;  // weight-streaming buffer pool slots; nullopt: unknown
+  std::vector<PassWorkQuote> passes;                // prefill: exact cover of the prompt span
+  std::vector<DecodeIntervalQuote> decode_intervals;  // decode: exact cover of the decode span
 };
 
-// ONE candidate's minimal pricing input (PR 1): ONE immutable
-// (epoch, quote_id) binding every edge that will actually execute. Zero rate
-// fields live here: all rates live solely in SpeedTable.
-struct RankCandidateQuote {
+// ONE candidate's minimal pricing input (PR 1): ONE immutable (epoch,
+// quote_id) binding every edge that will actually execute. Zero rate fields
+// live here: all rates live solely in SpeedTable.
+struct CandidateQuote {
   uint64_t epoch = 0;
   std::string quote_id;
   std::string candidate_id;
-  BytesCountedBy bytes_counted_by = BytesCountedBy::backend_formula;
+  interfaces::BytesCountedBy bytes_counted_by = interfaces::BytesCountedBy::backend_formula;
   // Present whenever current_placement != prefill.placement.
   std::optional<SwitchEdgeQuote> current_to_prefill;
   PhaseQuote prefill;
@@ -105,10 +139,12 @@ struct RankCandidateQuote {
 // After prefill, changed resources or source placement re-price the remaining
 // decode, the switch peak, and the return reservation under a NEW
 // (epoch, quote_id). The OLD quote is never mutated in place; the caller
-// re-checks the gates on the new quote before executing it.
-RankCandidateQuote requote_decode_after_prefill(const RankCandidateQuote& old, PhaseQuote new_decode,
-                                                std::optional<SwitchEdgeQuote> new_edge, uint64_t new_epoch,
-                                                std::string new_quote_id);
+// re-checks the gates on the new quote before executing it. An invalid
+// reissue (stale or empty new epoch/quote_id, or a reused quote_id) returns
+// nullopt and leaves the old quote untouched.
+std::optional<CandidateQuote> requote_decode_after_prefill(const CandidateQuote& old, PhaseQuote new_decode,
+                                                           std::optional<SwitchEdgeQuote> new_edge, uint64_t new_epoch,
+                                                           std::string new_quote_id);
 
 // The workload a ranking prices: prompt rows from the reused prefix, plus the
 // remaining decode tokens. remaining_decode is the shortest justified
@@ -119,7 +155,7 @@ struct RankWorkload {
   int reused_prefix = 0;
   int remaining_decode = 0;
   int decode_rows = 1;          // decode rows a round (1 + drafts)
-  double tokens_per_round = 1;  // measured yield a round
+  double tokens_per_round = 0;  // measured yield a round (0: decode geometry comes from the intervals)
   bool operator==(const RankWorkload&) const = default;
 };
 
@@ -152,11 +188,11 @@ struct OffloadCandidate {
   double decode_ms = 0;
   double switch_ms = 0;
   double ttft_ms = 0;       // real path to the first token
-  double ms_per_token = 0;  // priced decode round divided by tokens_per_round
-  bool has_estimates = false;         // any physics_estimate in the price
+  double ms_per_token = 0;  // priced decode divided by its yield (average over the decode span)
+  bool has_estimates = false;         // any formula estimate in the price
   bool authorized_for_execution = false;  // proven by measurement or a provable conservative bound
   bool timing_looks_wrong = false;    // a formula-vs-measurement gap (diagnosis only)
-  bool covered = false;               // every stage priced by measurement
+  bool covered = false;  // every stage priced by measurement or proven bound
   bool operator==(const OffloadCandidate&) const = default;
 };
 std::string offload_candidate_name(const OffloadCandidate& p);
@@ -191,7 +227,7 @@ struct WiderIsSlower {
 // Everything one rank_candidates call prices.
 struct RankInputs {
   SpeedTable speed;
-  std::vector<RankCandidateQuote> candidates;  // L2 fake quotes in PR1
+  std::vector<CandidateQuote> candidates;  // L2 fake quotes in PR1
   RankWorkload workload;
   RankGates gates;
   Placement current_placement;
@@ -200,41 +236,73 @@ struct RankInputs {
 };
 
 // All feasible, fully quoted candidates, cheapest first (strict whole_ms
-// order, exact ties by stable candidate_id). Estimates (physics_estimate) ARE
-// ranked, labeled has_estimates = true. A candidate needing an unknown
+// order, exact ties by stable candidate_id). Estimates (formula estimates)
+// ARE ranked, labeled has_estimates = true. A candidate needing an unknown
 // required rate or fixed cost is reported in refused as an incomplete
 // estimate, never ranked. Whole-pass measurements only cross-check the
-// formula and never split into per-layer GPU time.
+// priced pass and never split into per-layer GPU time.
 std::vector<OffloadCandidate> rank_candidates(const RankInputs& in,
                                               std::vector<RejectedCandidate>* refused = nullptr,
                                               std::vector<WiderIsSlower>* anomalies = nullptr);
 
 // "Next stretch" anti-flap: switch only where the conservative net saving is
 // positive. incremental_return_ms excludes any return cost already inside
-// switch_ms (zero double deduction).
+// switch_ms (zero double deduction). remaining_tokens is the explicit stretch
+// the switch is planned over. Any negative or non-finite numeric input (or
+// non-positive remaining_tokens) invalidates the evaluation: valid = false,
+// should_switch = false. In particular a negative estimate_error_ms never
+// makes a losing switch pass.
 struct SwitchEval {
+  bool valid = false;
   bool should_switch = false;
   double conservative_net_saving = 0;
+  int remaining_tokens = 0;
   double stay_ms = 0;
   double switch_plan_ms = 0;
   double switch_ms = 0;
   double incremental_return_ms = 0;
   double estimate_error_ms = 0;
 };
-SwitchEval evaluate_switch(double stay_ms, double switch_plan_ms, double switch_ms, double incremental_return_ms,
-                           double estimate_error_ms);
+SwitchEval evaluate_switch(int remaining_tokens, double stay_ms, double switch_plan_ms, double switch_ms,
+                           double incremental_return_ms, double estimate_error_ms);
 
-// The L3 lookup table: an immutable, bucketed short list built in the
-// background. Keyed by speed-table version, quote epoch, current placement,
-// workload, and ALL THREE gates.
+// One proven linear cost piece of a candidate over an exact prompt interval:
+// the offline-built lower-envelope segment [prompt_lo, prompt_hi] with THAT
+// interval's own proven cost model and authorization. Authorization never
+// bleeds across intervals: each piece carries its own flag.
+struct CandidateCostPiece {
+  std::string candidate_id;
+  uint64_t quote_epoch = 0;
+  std::string quote_id;
+  Placement prefill;  // the priced prefill placement
+  Placement decode;   // the priced decode placement
+  int rows_per_pass = 0;
+  int prompt_lo = 0;
+  int prompt_hi = 0;  // inclusive: prompt_lo <= r <= prompt_hi
+  double base_ms = 0;    // switch + decode at build (prompt-independent)
+  double per_row_ms = 0;  // prefill per prompt row at build
+  bool has_estimates = false;
+  bool authorized_for_execution = false;
+};
+
+// The L3 lookup table: an immutable, bucketed set of exact lower-envelope
+// intervals built offline from exact rank_candidates evaluations. Built for
+// ONE speed-table version, ONE live ledger epoch, and the exact prompt range
+// [min_prompt_rows, max_prompt_rows]: a 101-row table refuses prompt_rows
+// 102 and 199. Every entry entering the table must share the EXACT same
+// quote_epoch > 0 (and a non-empty quote_id): mixed epochs or epoch == 0
+// make the table invalid.
 struct BestCandidateTable {
   uint64_t speed_table_version = 0;
   uint64_t quote_epoch = 0;
   Placement current_placement;
   bool has_current = false;
-  RankWorkload workload;  // the build workload (bucket grid anchor)
+  RankWorkload workload;  // the build workload (remainder and geometry anchor)
   RankGates gates;
-  int bucket_rows = 1024;  // prompt_rows per bucket
+  int cpu_threads = 1;
+  int min_prompt_rows = 0;
+  int max_prompt_rows = 0;
+  int bucket_rows = 1024;  // bucket grid width (subdivided where a bucket holds > 4 pieces)
   struct Entry {
     std::string candidate_id;
     uint64_t quote_epoch = 0;
@@ -242,32 +310,62 @@ struct BestCandidateTable {
     Placement prefill;  // the priced prefill placement
     Placement decode;   // the priced decode placement
     int rows_per_pass = 0;
+    int prompt_lo = 0;
+    int prompt_hi = 0;  // inclusive: prompt_lo <= r <= prompt_hi
     double fixed_ms = 0;    // switch + decode at build (prompt-independent)
     double per_row_ms = 0;  // prefill per prompt row at build
     bool has_estimates = false;
     bool authorized_for_execution = false;
   };
   struct Bucket {
-    int prompt_lo = 0;  // [prompt_lo, prompt_hi)
+    int prompt_lo = 0;  // [prompt_lo, prompt_hi], inclusive
     int prompt_hi = 0;
-    std::vector<Entry> entries;  // bounded short list (<= 4)
+    std::vector<Entry> entries;  // bounded exact envelope pieces (<= 4)
   };
   std::vector<Bucket> buckets;
   bool valid = false;
 };
-inline constexpr int kPickMaxSteps = 24;  // fixed lookup bound (never a full scan)
+inline constexpr int kPickMaxSteps = 32;  // fixed lookup bound (never a full scan)
 
-// Builds the table from a ranking: each bucket keeps its own top-4 by the
-// fixed/per-row cost models evaluated at that bucket's endpoints, for inline
-// evaluation at lookup.
+// One offline evaluation point: the prompt length a rank_candidates run was
+// priced at, and its ranked output. The table keeps each run's own exact
+// whole_ms, quote_id, authorization, and estimates: nothing interpolates
+// between runs.
+struct RankedRun {
+  int prompt_rows = 0;
+  std::vector<OffloadCandidate> ranked;
+};
+
+// Builds the table from one exact offline evaluation: an exact table ONLY
+// for [in.workload.prompt_rows, in.workload.prompt_rows]. Zero
+// line-fitting, zero extrapolation, zero authorization carry-over to any
+// other prompt_rows.
 BestCandidateTable build_best_candidate_table(const std::vector<OffloadCandidate>& ranked, const RankInputs& in,
-                                              int bucket_rows = 1024, int max_prompt_rows = 8192);
+                                              int bucket_rows = 1024);
+// Builds the table from exact offline rank_candidates runs: exact entries
+// ONLY for the exact run.prompt_rows actually evaluated, preserving each
+// run's own exact whole_ms, quote_id, authorization, and estimates. The
+// table range is [min run.prompt_rows, max run.prompt_rows]; any unevaluated
+// prompt length returns valid = false from pick (no unverified
+// interpolation across nonlinear/gated points, no authorization bleed).
+BestCandidateTable build_best_candidate_table_runs(const std::vector<RankedRun>& runs, const RankInputs& in,
+                                                   int bucket_rows = 1024);
+// Builds the table from offline-proven linear pieces (each covering its own
+// [prompt_lo, prompt_hi] with its own quote, cost, authorization, and
+// estimates): the EXACT geometric lower envelope at every integer
+// r in [min_prompt_rows, max_prompt_rows] across all pieces covering r
+// (NEVER extrapolating outside a piece, NEVER dropping interior winners,
+// NEVER bleeding authorization across pieces).
+BestCandidateTable build_best_candidate_table_pieces(const std::vector<CandidateCostPiece>& pieces,
+                                                     const RankInputs& in, int bucket_rows, int min_prompt_rows,
+                                                     int max_prompt_rows);
 
 struct PickQuery {
   RankWorkload workload;
   RankGates gates;
   Placement current_placement;
   bool has_current = false;
+  int cpu_threads = 1;
   uint64_t speed_table_version = 0;
   uint64_t quote_epoch = 0;
 };
@@ -284,9 +382,11 @@ struct PickResult {
   int steps_taken = 0;  // bounded: steps_taken <= kPickMaxSteps, no full scan
 };
 
-// Microsecond lookup: validates the full key (a lower min_tokens_per_second
-// or different relative gates never reuse the table), lands in one bucket,
-// and evaluates its short list inline. Zero heap allocations.
+// Microsecond lookup: validates the full key (version, epoch, cpu_threads,
+// current placement, workload remainder, ALL THREE gates, and the exact
+// prompt range), jumps directly to the bucket, and returns the exact interval
+// winner with ITS epoch and quote_id. Zero heap allocations, no full scan,
+// and never an extrapolation past max_prompt_rows.
 PickResult pick_candidate(const BestCandidateTable& table, const PickQuery& q) noexcept;
 const BestCandidateTable::Entry* pick_entry(const BestCandidateTable& table, const PickResult& r) noexcept;
 

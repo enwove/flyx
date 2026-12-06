@@ -11,6 +11,7 @@
 
 #include "models/drafters/registry.h"
 #include "models/gguf.h"
+#include "models/layer_work.h"
 #include "models/vision/qwen3vl.h"
 
 namespace flyx::models::qwen4exp {
@@ -97,24 +98,7 @@ class Decoder final : public Model {
     return dense_only_ ? "qwen4exp GGUF attention.compress_ratios are all zero. Using full dense attention (sparse QSA disabled)." : nullptr;
   }
   void build(const ModelFile& file, const ModelOptions& options);
-  interfaces::LayerWork layer_work(const interfaces::LayerWorkInput& in) const override {
-    Qwen4ExpLayerDims dims;
-    dims.hidden = h_;
-    dims.inter = meta_.count_or("feed_forward_length", 0, 0);
-    dims.n_heads = meta_.count_or("attention.head_count", 0, 0);
-    dims.n_kv = meta_.count_or("attention.head_count_kv", 0, 0);
-    dims.head_dim = meta_.count_or("attention.key_length", 0, 0);
-    dims.n_experts = meta_.count_or("expert_count", 0, 0);
-    dims.top_k = meta_.count_or("expert_used_count", 0, 0);
-    dims.expert_inter = meta_.count_or("expert_feed_forward_length", 0, 0);
-    const int sink = meta_.count_or("attention.sink_size", 0, 0);
-    const int budget = meta_.count_or("attention.indexer.top_k", 0, 0);
-    const int group = meta_.count_or("attention.indexer.group_size", 0, 0);
-    dims.qsa_sink = sink;
-    dims.qsa_keep = group > 0 ? budget / group : 0;
-    dims.qsa_group = group;
-    return qwen4exp_layer_work(in, dims);
-  }
+  interfaces::LayerWork layer_work(const interfaces::LayerWorkInput& in) const override;
   std::vector<flyx_node> prefill_program() const override {
     auto p = trunk_;
     drafters_reg_.emit_contexts(&p);
@@ -154,8 +138,10 @@ class Decoder final : public Model {
   int moe_block(const std::string& prefix, const GgufMeta& m, double eps);
   int ple_block(const std::string& prefix);
   GgufMeta meta_;
+  int sink_size_ = 0;  // attention.sink_size cached at build: the file need not outlive the model for layer_work
   int h_ = 0, streams_ = 0, rank_ = 0, wide_ = 0, vocab_ = 0;
   int embed_ = -1, head_ = -1;
+  std::vector<LayerBlocks> layer_blocks_;  // per-layer resolved blocks for layer_work
   bool hc_ = false;  // hyper-connections: streams_ residual streams; else one, a plain pre-norm residual
   bool dense_only_ = false;
   int out_gate_act_ = 1;  // flyx_gdn_block::out_gate_act
@@ -516,6 +502,7 @@ int Decoder::ple_block(const std::string& prefix) {
 void Decoder::build(const ModelFile& file, const ModelOptions& options) {
   const auto& m = meta_;
   h_ = m.count("embedding_length");
+  sink_size_ = m.count_or("attention.sink_size", 0, 0);
   // Hyper-connections (Qwen4's, every released size: 4 streams of a low rank) where the file has more than one
   // stream; else one residual stream, each mixer and FFN normed and added.
   streams_ = m.count_or("hyper_connection.count", 1, 1);
@@ -765,345 +752,174 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
   }
 
   finish(h_, vocab_);
+  layer_blocks_ = std::move(layers);
 }
 
 }  // namespace
-
-// QSA attention + MoE experts work.
-//
-// QSA pairs (FLOPs): only the sparse range actually read (sink + kept
-// groups, capped by the causal position p+i+1), never the full causal count.
-// VRAM reads are tiled over those read positions only. MoE: the router runs
-// first; each expert computes its actual rows_per_expert[e] (from routing
-// data, else uniform). Cold experts on CPU run as parallel CPU items holding
-// CPU compute ONLY (activations down, results up, and the merge are separate
-// dependent stages); cold experts on GPU-mapped memory add a host read plus
-// GPU compute. A combined layer emits attention through attn_merge FIRST,
-// with moe_router depending on attention completion.
-interfaces::LayerWork qwen4exp_layer_work(const interfaces::LayerWorkInput& in, const Qwen4ExpLayerDims& dims) {
-  using interfaces::WorkStage;
+// The layer's work from its ACTUAL built blocks and real tensor weights: the
+// entry point inspects only the real per-layer flyx_blocks and tensor views
+// for in.layer_index, fills the shared LayerDims, and calls the shared
+// per-block-kind formulas. No per-model dims, no per-model formula copies.
+interfaces::LayerWork Decoder::layer_work(const interfaces::LayerWorkInput& in) const {
   interfaces::LayerWork out;
   out.layer_index = in.layer_index;
-  const int r = in.shape.rows;
-  const int p = in.shape.context_pos;
-  if (r <= 0 || p < 0 || dims.hidden <= 0 || dims.n_heads <= 0 || dims.n_kv <= 0 || dims.head_dim <= 0 ||
-      dims.n_heads % dims.n_kv != 0) {
+  out.rows = in.shape.rows;
+  out.context_pos = in.shape.context_pos;
+  if (in.layer_index < 0 || size_t(in.layer_index) >= layer_blocks_.size()) {
+    out.valid = false;
+    out.error = "layer " + std::to_string(in.layer_index) + " out of range (0.." +
+                std::to_string(int(layer_blocks_.size()) - 1) + ")";
     return out;
   }
-  auto elem_bytes = [](flyx_dtype dtype) -> double {
-    // Block-quantized dtypes bill their logical per-element bytes from the
-    // block geometry (include/flyx/backend_abi.h), matching SpeedTable::
-    // dtype_bytes; dense dtypes use their element width.
-    const int32_t values = flyx_block_values(int32_t(dtype));
-    const int32_t bytes = flyx_block_bytes(int32_t(dtype));
-    if (values > 0 && bytes > 0) return double(bytes) / double(values);
-    switch (dtype) {
-      case FLYX_DT_BF16:
-      case FLYX_DT_F16:
-        return 2.0;
-      case FLYX_DT_F32:
-      case FLYX_DT_I32:
-      case FLYX_DT_U32:
-        return 4.0;
-      case FLYX_DT_F64:
-      case FLYX_DT_I64:
-        return 8.0;
-      case FLYX_DT_U8:
-      case FLYX_DT_F8E4M3:
-        return 1.0;
-      case FLYX_DT_NVFP4:
-      case FLYX_DT_GGML_MXFP4:
-        return 0.5625;  // 4.5 bits: value bits plus amortized scales
-      default:
-        break;
-    }
-    return 2.0;
+  const LayerBlocks& lb = layer_blocks_[size_t(in.layer_index)];
+  const flyx_block& mixer = desc().blocks[lb.mixer];
+  const flyx_block& ffn = desc().blocks[lb.ffn];
+  auto weight_bytes = [&](int w) -> double {
+    if (w < 0 || w >= desc().n_weights || !desc().weights[w].t) return -1;
+    return double(desc().weights[w].t->nbytes);
   };
-  const double wb = elem_bytes(in.shape.weight_dtype);
-  const double cb = elem_bytes(in.shape.compute_dtype);
-  const double kb = elem_bytes(in.shape.kv_dtype);
-  const int H = dims.hidden, nh = dims.n_heads, nkv = dims.n_kv, hd = dims.head_dim;
-  const int cb_seg = std::max(0, in.placement.cpu_kv_begin);
-  const int ce_seg = std::max(cb_seg, in.placement.cpu_kv_end);
-  const bool qsa = dims.qsa_sink > 0 || dims.qsa_keep > 0;
-  const int sparse_cap = dims.qsa_sink + dims.qsa_keep * std::max(0, dims.qsa_group);
-
-  // Per-row pairs actually read (QSA: sparse cap; dense: causal), split by
-  // the CPU segment so the shares are disjoint and sum to the total.
-  double total_pairs = 0, gpu_pairs = 0, cpu_pairs = 0;
-  int read_lo = p + r, read_hi = p;
-  for (int i = 0; i < r; ++i) {
-    const int pos = p + i;
-    int span = pos + 1;
-    if (dims.sliding_window > 0) span = std::min(span, dims.sliding_window);
-    if (qsa && sparse_cap > 0) span = std::min(span, sparse_cap);
-    total_pairs += double(span);
-    const int win_lo = dims.sliding_window > 0 ? std::max(0, pos + 1 - dims.sliding_window) : 0;
-    const int lo = qsa && sparse_cap > 0 ? std::max(win_lo, pos + 1 - span) : win_lo;
-    const int hi = pos + 1;
-    read_lo = std::min(read_lo, lo);
-    read_hi = std::max(read_hi, hi);
-    const int cpu_n = std::max(0, std::min(hi, ce_seg) - std::max(lo, cb_seg));
-    cpu_pairs += double(cpu_n);
-    gpu_pairs += double(span - cpu_n);
-  }
-  if (r == 0) {
-    read_lo = p;
-    read_hi = p;
-  }
-  out.gpu_attention_pairs = gpu_pairs;
-  out.cpu_attention_pairs = cpu_pairs;
-  const double kv_row = in.placement.kv_bytes_per_pos > 0
-                            ? in.placement.kv_bytes_per_pos
-                            : 2.0 * double(nkv) * double(hd) * kb;
-  const int distinct = std::max(0, read_hi - read_lo);
-  const int cpu_pos = std::max(0, std::min(read_hi, ce_seg) - std::max(read_lo, cb_seg));
-  const int gpu_pos = distinct - cpu_pos;
-  const int q_tile = in.shape.attention_q_tile_rows > 0 ? in.shape.attention_q_tile_rows : r;
-  const double tiles = double((r + q_tile - 1) / q_tile);
-  const double tiled_gpu_kv = tiles * double(gpu_pos) * kv_row;
-
-  const double qkv_params = double(H) * double(hd) * double(nh + 2 * nkv);
-  const double o_params = double(H) * double(nh) * double(hd);
-  const double attn_w_bytes = (qkv_params + o_params) * wb;
-
-  auto add_stage = [&](const char* id, WorkStage::Device dev, double bytes, double flops, flyx_dtype prec) -> int {
-    WorkStage s;
-    s.stage_id = id;
-    s.device = dev;
-    s.precision = prec;
-    s.bytes = bytes;
-    s.flops = flops;
-    const int idx = int(out.stages.size());
-    out.stages.push_back(std::move(s));
-    return idx;
+  auto sum = [&](std::initializer_list<int> ws) {
+    double t = 0;
+    for (int w : ws) {
+      const double b = weight_bytes(w);
+      if (b < 0) return -1.0;
+      t += b;
+    }
+    return t;
   };
-
-  // MoE sizing first (router weight + expert weights for the upload hop).
-  const int E = dims.n_experts;
-  const int topk = dims.top_k;
-  const bool moe = E > 0 && topk > 0;
-  const int EI = dims.expert_inter > 0 ? dims.expert_inter : dims.inter;
-  std::vector<double> rows_e;
-  if (moe) {
-    rows_e.assign(size_t(E), 0.0);
-    bool have_routing = false;
-    if (in.expert_rows && in.layer_index >= 0 &&
-        size_t(in.layer_index) < in.expert_rows->rows_per_expert.size()) {
-      const auto& got = in.expert_rows->rows_per_expert[size_t(in.layer_index)];
-      if (got.size() == size_t(E)) {
-        rows_e.assign(got.begin(), got.end());
-        have_routing = true;
-      }
+  interfaces::LayerDims dims;
+  dims.hidden = h_;
+  bool bad_kind = false;
+  if (mixer.kind == FLYX_BLOCK_GDN) {
+    const flyx_gdn_block& g = mixer.gdn;
+    dims.recurrent = true;
+    dims.n_heads = 1;
+    dims.n_kv = 1;
+    dims.head_dim = g.dv;
+    dims.gdn_nk = g.nk;
+    dims.gdn_nv = g.nv;
+    dims.gdn_dk = g.dk;
+    dims.gdn_dv = g.dv;
+    dims.gdn_conv = g.conv;
+    dims.gdn_proj_bytes = sum({g.qkv, g.z, g.b, g.a, g.norm.w});
+    dims.gdn_conv_bytes = sum({g.conv_w});
+    dims.gdn_out_bytes = sum({g.out, g.out_norm.w});
+  } else if (mixer.kind == FLYX_BLOCK_ATTN) {
+    const flyx_attn_block& a = mixer.attn;
+    dims.recurrent = false;
+    dims.hidden = a.hidden;
+    dims.n_heads = a.n_heads;
+    dims.n_kv = a.n_kv;
+    dims.head_dim = a.head_dim;
+    dims.sliding_window = a.window;
+    dims.attn_gate = a.gate;
+    // That layer's OWN per-layer compress ratio / indexer fields, never one
+    // global metadata group.
+    if (a.has_indexer && a.group_size > 0) {
+      dims.qsa_sink = sink_size_;
+      dims.qsa_keep = a.group_size > 0 ? a.token_budget / a.group_size : 0;
+      dims.qsa_group = a.group_size;
+      dims.qsa_index_heads = a.index_heads;
+      dims.qsa_index_dim = a.index_dim;
     }
-    if (!have_routing) {
-      const double per = double(r) * double(topk) / double(E);
-      std::fill(rows_e.begin(), rows_e.end(), per);
-    }
-  }
-  out.rows_per_expert = rows_e;
-  const double router_params = moe ? double(H) * double(E) : 0;
-  const double expert_w_one = moe && EI > 0 ? 3.0 * double(H) * double(EI) * wb : 0;
-  const double moe_w_bytes = moe ? (router_params * wb + expert_w_one * double(E)) : 0;
-  const double layer_w_bytes = attn_w_bytes + (moe ? moe_w_bytes : 3.0 * double(H) * double(dims.inter) * wb);
-  const double kv_new_bytes = double(r) * kv_row;
-  out.kv_writeback_bytes = kv_new_bytes;
-
-  int upload_idx = -1;
-  if (in.placement.stream_weights) {
-    if (in.placement.weight_on_disk) {
-      const double disk_bytes = in.placement.disk_read_bytes > 0 ? in.placement.disk_read_bytes : layer_w_bytes;
-      const int disk = add_stage("weight_disk", WorkStage::Device::disk, disk_bytes, 0, in.shape.weight_dtype);
-      const double staging_bytes =
-          in.placement.host_staging_bytes > 0 ? in.placement.host_staging_bytes : layer_w_bytes;
-      const int staging =
-          add_stage("weight_host_stage", WorkStage::Device::host_ram_stage, staging_bytes, 0, in.shape.weight_dtype);
-      out.stages[size_t(staging)].depends_on.push_back(disk);
-      const double up_bytes = in.placement.weight_upload_bytes > 0 ? in.placement.weight_upload_bytes : layer_w_bytes;
-      upload_idx = add_stage("weight_upload", WorkStage::Device::pcie_h2d, up_bytes, 0, in.shape.weight_dtype);
-      out.stages[size_t(upload_idx)].pinned_host = !in.placement.weight_pageable_host;
-      out.stages[size_t(upload_idx)].needs_copy_start = up_bytes > 0;
-      out.stages[size_t(upload_idx)].waits_for_weight_buffer = true;
-      out.stages[size_t(upload_idx)].depends_on.push_back(staging);
-    } else {
-      const double up_bytes = in.placement.weight_upload_bytes > 0 ? in.placement.weight_upload_bytes : layer_w_bytes;
-      upload_idx = add_stage("weight_upload", WorkStage::Device::pcie_h2d, up_bytes, 0, in.shape.weight_dtype);
-      out.stages[size_t(upload_idx)].pinned_host = !in.placement.weight_pageable_host;
-      out.stages[size_t(upload_idx)].needs_copy_start = up_bytes > 0;
-      out.stages[size_t(upload_idx)].waits_for_weight_buffer = true;
-    }
-  }
-
-  int front = add_stage("attn_qkv", WorkStage::Device::gpu, qkv_params * wb + 2.0 * double(r) * double(H) * cb,
-                        2.0 * double(r) * qkv_params, in.shape.compute_dtype);
-  out.stages[size_t(front)].waits_for_prev_layer_gpu = true;
-  if (upload_idx >= 0) out.stages[size_t(front)].depends_on.push_back(upload_idx);
-
-  int d2h = -1;
-  if (cpu_pairs > 0) {
-    d2h = add_stage("attn_d2h", WorkStage::Device::pcie_d2h, double(r) * double(H) * cb, 0,
-                    in.shape.compute_dtype);
-    out.stages[size_t(d2h)].needs_copy_start = true;
-    out.stages[size_t(d2h)].depends_on.push_back(front);
-  }
-  int cpu = -1;
-  if (cpu_pairs > 0) {
-    cpu = add_stage("attn_cpu", WorkStage::Device::cpu, double(cpu_pos) * kv_row,
-                    4.0 * cpu_pairs * double(nh) * double(hd), in.shape.compute_dtype);
-    out.stages[size_t(cpu)].needs_sync = true;
-    if (d2h >= 0) out.stages[size_t(cpu)].depends_on.push_back(d2h);
-  }
-  int gpu = -1;
-  if (gpu_pairs > 0 || cpu_pairs == 0) {
-    gpu = add_stage("attn_gpu", WorkStage::Device::gpu, tiled_gpu_kv + 2.0 * double(r) * double(H) * cb,
-                    4.0 * gpu_pairs * double(nh) * double(hd), in.shape.compute_dtype);
-    out.stages[size_t(gpu)].depends_on.push_back(front);
-  }
-  int h2d = -1, merge = -1;
-  if (cpu_pairs > 0) {
-    h2d = add_stage("attn_h2d", WorkStage::Device::pcie_h2d, double(r) * double(H) * cb, 0,
-                    in.shape.compute_dtype);
-    out.stages[size_t(h2d)].needs_copy_start = true;
-    if (cpu >= 0) out.stages[size_t(h2d)].depends_on.push_back(cpu);
-    merge = add_stage("attn_merge", WorkStage::Device::gpu, 2.0 * double(r) * double(H) * cb,
-                      8.0 * double(r) * double(nh), in.shape.compute_dtype);
-    out.stages[size_t(merge)].needs_sync = true;
-    if (h2d >= 0) out.stages[size_t(merge)].depends_on.push_back(h2d);
-    if (gpu >= 0) out.stages[size_t(merge)].depends_on.push_back(gpu);
-  }
-  // Output projection after the merge (or directly after the GPU segment):
-  // the GPU follow-up that the attention merge feeds.
-  int attn_o = add_stage("attn_o", WorkStage::Device::gpu, o_params * wb + 2.0 * double(r) * double(H) * cb,
-                         2.0 * double(r) * o_params, in.shape.compute_dtype);
-  if (merge >= 0) {
-    out.stages[size_t(attn_o)].depends_on.push_back(merge);
-  } else if (gpu >= 0) {
-    out.stages[size_t(attn_o)].depends_on.push_back(gpu);
+    dims.attn_qkv_bytes = sum({a.q, a.k, a.v});
+    dims.attn_o_bytes = sum({a.o});
+    dims.attn_index_bytes = a.has_indexer ? sum({a.index_q, a.index_k, a.index_q_norm.w, a.index_k_norm.w}) : 0;
   } else {
-    out.stages[size_t(attn_o)].depends_on.push_back(front);
+    bad_kind = true;
   }
-  const int attn_done = attn_o;
-
-  int wback = add_stage("kv_writeback", WorkStage::Device::gpu, kv_new_bytes, 0, in.shape.kv_dtype);
-  if (in.placement.write_kv_to_host) {
-    out.stages[size_t(wback)].device = WorkStage::Device::pcie_d2h;
-    out.stages[size_t(wback)].needs_copy_start = kv_new_bytes > 0;
-  }
-  out.stages[size_t(wback)].depends_on.push_back(attn_done);
-
-  if (!moe) {
-    const double ffn_w = 3.0 * double(H) * double(dims.inter) * wb;
-    int ffn = add_stage("ffn", WorkStage::Device::gpu,
-                        ffn_w + 2.0 * double(r) * double(H) * cb + double(r) * double(dims.inter) * cb,
-                        6.0 * double(r) * double(H) * double(dims.inter), in.shape.compute_dtype);
-    out.stages[size_t(ffn)].depends_on.push_back(attn_done);
-    if (in.placement.stream_weights) out.stages[size_t(ffn)].releases_weight_buffer = true;
-    return out;
-  }
-
-  // MoE: router first (depends on attention completion), then experts.
-  int router = add_stage("moe_router", WorkStage::Device::gpu, router_params * wb + 2.0 * double(r) * double(H) * cb,
-                         2.0 * double(r) * router_params, in.shape.compute_dtype);
-  out.stages[size_t(router)].depends_on.push_back(attn_done);
-
-  std::vector<char> is_hot(size_t(E), 0);
-  for (int g : in.placement.gpu_experts) {
-    if (g >= 0 && g < E) is_hot[size_t(g)] = 1;
-  }
-  for (int c : in.placement.cold_expert_indices) {
-    if (c >= 0 && c < E) is_hot[size_t(c)] = 0;
-  }
-  const bool has_gpu_list = !in.placement.gpu_experts.empty() || !in.placement.cold_expert_indices.empty();
-  auto expert_hot = [&](int e) {
-    if (has_gpu_list) return bool(is_hot[size_t(e)]);
-    if (in.placement.cold_path == interfaces::ColdPath::gpu_reads_ram) return true;
-    if (in.placement.cold_path == interfaces::ColdPath::gpu_and_cpu) return (e % 2 == 0);
-    return false;
-  };
-  double cold_rows = 0;
-  for (int e = 0; e < E; ++e) {
-    if (!expert_hot(e)) cold_rows += rows_e[size_t(e)];
-  }
-  const bool cold_on_cpu = cold_rows > 0 && in.placement.cold_path != interfaces::ColdPath::gpu_reads_ram;
-
-  int moe_d2h = -1, moe_cpu = -1, moe_h2d = -1, moe_merge = -1, moe_gpu = -1, moe_cold_h2d = -1;
-  if (cold_on_cpu) {
-    moe_d2h = add_stage("moe_d2h", WorkStage::Device::pcie_d2h, cold_rows * double(H) * cb, 0,
-                        in.shape.compute_dtype);
-    out.stages[size_t(moe_d2h)].needs_copy_start = cold_rows > 0;
-    out.stages[size_t(moe_d2h)].depends_on.push_back(router);
-    moe_cpu = add_stage("moe_cpu", WorkStage::Device::cpu, 0, 0, in.shape.compute_dtype);
-    out.stages[size_t(moe_cpu)].needs_sync = true;
-    out.stages[size_t(moe_cpu)].depends_on.push_back(moe_d2h);
-    // One CPU item per cold expert: CPU compute ONLY (transfers and the
-    // merge are the stages around it, never added here).
-    for (int e = 0; e < E; ++e) {
-      if (expert_hot(e) || rows_e[size_t(e)] <= 0) continue;
-      WorkStage::CpuWorkItem item;
-      item.bytes = EI > 0 ? 3.0 * double(H) * double(EI) * wb : 0;
-      item.flops = EI > 0 ? 6.0 * rows_e[size_t(e)] * double(H) * double(EI) : 0;
-      item.precision = in.shape.compute_dtype;
-      out.stages[size_t(moe_cpu)].cpu_items.push_back(item);
-      out.stages[size_t(moe_cpu)].bytes += item.bytes;
-      out.stages[size_t(moe_cpu)].flops += item.flops;
-    }
-    moe_h2d = add_stage("moe_h2d", WorkStage::Device::pcie_h2d, cold_rows * double(H) * cb, 0,
-                        in.shape.compute_dtype);
-    out.stages[size_t(moe_h2d)].needs_copy_start = cold_rows > 0;
-    out.stages[size_t(moe_h2d)].depends_on.push_back(moe_cpu);
-  }
-  // Hot experts on the GPU. Mapped cold experts (gpu_reads_ram): only active
-  // experts (rows_e > 0) are read at all; their weights transfer over PCIe
-  // H2D in moe_cold_h2d, and their FLOPs join moe_gpu without double-counting
-  // the cold weight bytes as VRAM reads.
-  {
-    double hot_bytes = 0;
-    double hot_flops = 0;
-    for (int e = 0; e < E; ++e) {
-      if (!expert_hot(e) || rows_e[size_t(e)] <= 0) continue;
-      hot_bytes += expert_w_one;
-      hot_flops += EI > 0 ? 6.0 * rows_e[size_t(e)] * double(H) * double(EI) : 0;
-    }
-    if (in.placement.cold_path == interfaces::ColdPath::gpu_reads_ram && has_gpu_list) {
-      double cold_active_bytes = 0;
-      double cold_active_flops = 0;
-      for (int e = 0; e < E; ++e) {
-        if (is_hot[size_t(e)] || rows_e[size_t(e)] <= 0) continue;
-        cold_active_bytes += EI > 0 ? 3.0 * double(H) * double(EI) * wb : 0;
-        cold_active_flops += EI > 0 ? 6.0 * rows_e[size_t(e)] * double(H) * double(EI) : 0;
-      }
-      if (cold_active_bytes > 0) {
-        moe_cold_h2d = add_stage("moe_cold_h2d", WorkStage::Device::pcie_h2d, cold_active_bytes, 0,
-                                 in.shape.weight_dtype);
-        out.stages[size_t(moe_cold_h2d)].pinned_host = true;
-        out.stages[size_t(moe_cold_h2d)].needs_copy_start = true;
-        out.stages[size_t(moe_cold_h2d)].depends_on.push_back(router);
-        moe_gpu = add_stage("moe_gpu", WorkStage::Device::gpu,
-                            hot_bytes + 2.0 * double(r) * double(H) * cb, hot_flops + cold_active_flops,
-                            in.shape.compute_dtype);
-        out.stages[size_t(moe_gpu)].depends_on.push_back(router);
-        out.stages[size_t(moe_gpu)].depends_on.push_back(moe_cold_h2d);
+  if (ffn.kind == FLYX_BLOCK_MLP) {
+    const flyx_mlp_block& f = ffn.mlp;
+    dims.inter = f.inter;
+    dims.n_experts = 0;
+    dims.dense_ffn_bytes = sum({f.gate, f.up, f.down});
+  } else if (ffn.kind == FLYX_BLOCK_MOE) {
+    const flyx_moe_block& f = ffn.moe;
+    dims.inter = 0;
+    dims.n_experts = f.n_experts;
+    dims.top_k = f.top_k;
+    dims.expert_inter = f.inter;
+    dims.shared_inter = f.has_shared ? f.shared_inter : 0;
+    dims.moe_router_bytes = sum({f.router});
+    if (f.separate_gate_up) {
+      // Per-expert exact bytes are not separable from stacked 3D weights
+      // without slicing: bill one expert's logical share of the stack.
+      const double gate = weight_bytes(f.gate), up = weight_bytes(f.up), down = weight_bytes(f.down);
+      if (gate < 0 || up < 0 || down < 0 || f.n_experts <= 0) {
+        bad_kind = true;
       } else {
-        moe_gpu = add_stage("moe_gpu", WorkStage::Device::gpu,
-                            hot_bytes + 2.0 * double(r) * double(H) * cb, hot_flops, in.shape.compute_dtype);
-        out.stages[size_t(moe_gpu)].depends_on.push_back(router);
+        dims.moe_expert_one_bytes = (gate + up + down) / double(f.n_experts);
       }
     } else {
-      moe_gpu = add_stage("moe_gpu", WorkStage::Device::gpu,
-                          hot_bytes + 2.0 * double(r) * double(H) * cb, hot_flops, in.shape.compute_dtype);
-      out.stages[size_t(moe_gpu)].depends_on.push_back(router);
+      const double gate_up = weight_bytes(f.gate_up), down = weight_bytes(f.down);
+      if (gate_up < 0 || down < 0 || f.n_experts <= 0) {
+        bad_kind = true;
+      } else {
+        dims.moe_expert_one_bytes = (gate_up + down) / double(f.n_experts);
+      }
+    }
+    if (f.has_shared) {
+      dims.moe_shared_bytes = sum({f.shared_gate, f.shared_up, f.shared_down});
+    } else {
+      dims.moe_shared_bytes = 0;
+    }
+  } else {
+    bad_kind = true;
+  }
+  // Hyper-connections and PLE where the layer has them.
+  if (lb.hc_attn_mix >= 0 || lb.hc_ffn_mix >= 0) {
+    const int hc_idx = lb.hc_attn_mix >= 0 ? lb.hc_attn_mix : lb.hc_ffn_mix;
+    const flyx_block& hc = desc().blocks[hc_idx];
+    if (hc.kind != FLYX_BLOCK_HC || hc.hc.phase != FLYX_HC_MIX) {
+      bad_kind = true;
+    } else {
+      dims.hc = true;
+      dims.hc_streams = hc.hc.streams;
+      dims.hc_rank = hc.hc.rank;
+      dims.hc_wide = hc.hc.hidden * hc.hc.streams;
+      dims.hc_mix_bytes = sum({hc.hc.down, hc.hc.up, hc.hc.inject, hc.hc.norm.w});
     }
   }
-  if (cold_on_cpu) {
-    moe_merge = add_stage("moe_merge", WorkStage::Device::gpu, 2.0 * cold_rows * double(H) * cb,
-                          2.0 * cold_rows * double(H), in.shape.compute_dtype);
-    out.stages[size_t(moe_merge)].needs_sync = true;
-    if (moe_h2d >= 0) out.stages[size_t(moe_merge)].depends_on.push_back(moe_h2d);
-    if (moe_gpu >= 0) out.stages[size_t(moe_merge)].depends_on.push_back(moe_gpu);
+  if (lb.ple >= 0) {
+    const flyx_block& pl = desc().blocks[lb.ple];
+    if (pl.kind != FLYX_BLOCK_PLE) {
+      bad_kind = true;
+    } else {
+      dims.has_ple = true;
+      dims.ple_embed = pl.ple.row_width * pl.ple.heads_per_order * (pl.ple.ngram - 1);
+      dims.ple_bytes = sum({pl.ple.key, pl.ple.value, pl.ple.conv_w});
+      // One table row: r rows are billed, never the whole vocabulary table.
+      const double table = weight_bytes(pl.ple.table);
+      const flyx_tensor_view* tt = table >= 0 ? desc().weights[size_t(pl.ple.table)].t : nullptr;
+      if (table < 0 || !tt || tt->ndim < 1 || tt->shape[0] <= 0) {
+        bad_kind = true;
+      } else {
+        dims.ple_table_row_bytes = table / double(tt->shape[0]);
+      }
+    }
   }
-  const int moe_done = moe_merge >= 0 ? moe_merge : moe_gpu;
-  if (in.placement.stream_weights && moe_done >= 0) out.stages[size_t(moe_done)].releases_weight_buffer = true;
-  return out;
+  // Required weights must resolve: a missing weight fails the layer instead
+  // of letting -1 fall back to dims-derived bytes.
+  const bool need_attn = mixer.kind == FLYX_BLOCK_ATTN;
+  const bool need_gdn = mixer.kind == FLYX_BLOCK_GDN;
+  const bool need_index = need_attn && mixer.attn.has_indexer;
+  const bool need_mlp = ffn.kind == FLYX_BLOCK_MLP;
+  const bool need_moe = ffn.kind == FLYX_BLOCK_MOE;
+  if ((need_attn && (dims.attn_qkv_bytes < 0 || dims.attn_o_bytes < 0)) ||
+      (need_index && dims.attn_index_bytes < 0) ||
+      (need_gdn && (dims.gdn_proj_bytes < 0 || dims.gdn_conv_bytes < 0 || dims.gdn_out_bytes < 0)) ||
+      (need_mlp && dims.dense_ffn_bytes < 0) ||
+      (need_moe && (dims.moe_router_bytes < 0 || dims.moe_expert_one_bytes < 0 ||
+                    (dims.shared_inter > 0 && dims.moe_shared_bytes < 0))) ||
+      (dims.hc && dims.hc_mix_bytes < 0)) {
+    bad_kind = true;
+  }
+  if (bad_kind) {
+    out.valid = false;
+    out.error = "layer " + std::to_string(in.layer_index) + " has an unsupported block kind";
+    return out;
+  }
+  return build_layer_work(in, dims);
 }
 
 std::unique_ptr<Model> open(const ModelFile& file, const ModelOptions& options, std::string*) {

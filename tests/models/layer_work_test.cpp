@@ -1,17 +1,29 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Per-layer layer_work tests (CPU-only): GQA vs QSA attention pair counts,
-// tiled VRAM reads, sliding windows, disjoint GPU/CPU splits, single KV
-// write-back, dense FFN + MoE rows_per_expert, combined stage order, and
-// placement sensitivity (same r/p, different placement -> different work).
-// The formulas live in models/llama (GQA) and models/qwen4exp (QSA + MoE);
-// L3 only schedules the stages they emit.
+// Per-layer layer_work tests (CPU-only): the REAL Model::layer_work hooks on
+// tiny self-contained Llama and Qwen4Exp models (written as minimal .flyx
+// files, opened through the real loader) across GQA+MLP, GDN recurrent,
+// dense attention, per-layer QSA, and MoE layers, each checked stage by
+// stage against independently calculated reference values; plus the
+// dims-based formulas (GQA vs QSA pair counts, tiled VRAM reads, sliding
+// windows, disjoint GPU/CPU splits, single KV write-back, dense FFN + MoE
+// rows_per_expert, combined stage order, placement sensitivity), refusal on
+// missing quotes/residency/routing, and estimate tagging.
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
 #include "core/interfaces/layer_work.h"
+#include "core/modelfile/modelfile.h"
+#include "models/layer_work.h"
 #include "models/llama/llama.h"
+#include "models/model.h"
 #include "models/qwen4exp/qwen4exp.h"
+#include "nlohmann/json.hpp"
 #include "tests/common/check.h"
 
 using namespace flyx;
@@ -23,8 +35,9 @@ bool near(double a, double b, double eps = 1e-9) {
   return std::fabs(a - b) <= eps * std::max(1.0, std::fabs(b));
 }
 
-models::llama::LlamaLayerDims llama_dims() {
-  models::llama::LlamaLayerDims d;
+// Shared LayerDims for the plain-GQA dense layer (gate NONE, like Llama).
+interfaces::LayerDims llama_dims() {
+  interfaces::LayerDims d;
   d.hidden = 512;
   d.inter = 1024;
   d.n_heads = 8;
@@ -60,20 +73,284 @@ int stage_index(const interfaces::LayerWork& w, const std::string& id) {
   return -1;
 }
 
+void check_stages_equal(const interfaces::LayerWork& a, const interfaces::LayerWork& b, const std::string& what) {
+  check(a.valid && b.valid, what + ": both valid");
+  check(a.stages.size() == b.stages.size(), what + ": same stage count");
+  if (a.stages.size() != b.stages.size()) return;
+  for (size_t i = 0; i < a.stages.size(); ++i) {
+    const auto& x = a.stages[i];
+    const auto& y = b.stages[i];
+    check(x.stage_id == y.stage_id, what + " stage " + std::to_string(i) + ": same id");
+    check(x.device == y.device, what + " " + x.stage_id + ": same device");
+    check(x.precision == y.precision, what + " " + x.stage_id + ": same precision");
+    check(near(x.bytes, y.bytes), what + " " + x.stage_id + ": same bytes");
+    check(near(x.flops, y.flops), what + " " + x.stage_id + ": same flops");
+    check(x.depends_on == y.depends_on && x.waits_for_prev_layer_gpu == y.waits_for_prev_layer_gpu &&
+              x.waits_for_weight_buffer == y.waits_for_weight_buffer &&
+              x.releases_weight_buffer == y.releases_weight_buffer,
+          what + " " + x.stage_id + ": same dependencies");
+  }
+  check(near(a.gpu_attention_pairs, b.gpu_attention_pairs) &&
+            near(a.cpu_attention_pairs, b.cpu_attention_pairs) && near(a.kv_writeback_bytes, b.kv_writeback_bytes),
+        what + ": same accounting");
+}
+
+// --- Tiny self-contained .flyx model writer --------------------------------
+
+struct TinyTensor {
+  std::string name;
+  std::vector<int64_t> shape;
+};
+
+std::string write_tiny_flyx(const std::string& name, const std::string& arch, const nlohmann::json& extra,
+                             const std::vector<TinyTensor>& tensors) {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / "flyx_layer_work_test";
+  fs::create_directories(dir);
+  const std::string path = (dir / name).string();
+  nlohmann::json header;
+  header["arch"] = arch;
+  header.update(extra);
+  nlohmann::json tj = nlohmann::json::object();
+  uint64_t off = 0;
+  for (const auto& t : tensors) {
+    uint64_t n = 1;
+    for (int64_t d : t.shape) n *= uint64_t(d);
+    const uint64_t nbytes = n * 2;  // bf16 zeros
+    tj[t.name] = {{"dtype", "bf16"}, {"shape", t.shape}, {"offset", off}, {"nbytes", nbytes}};
+    off += nbytes;
+  }
+  header["tensors"] = tj;
+  const std::string hs = header.dump();
+  const uint64_t hlen = hs.size();
+  const size_t data_start = (24 + size_t(hlen) + 4096 - 1) / 4096 * 4096;
+  std::ofstream f(path, std::ios::binary | std::ios::trunc);
+  const char magic[8] = {'F', 'L', 'Y', 'X', '\0', '\0', '\0', '\0'};
+  const uint32_t ver = 1;
+  f.write(magic, 8);
+  f.write(reinterpret_cast<const char*>(&ver), 4);
+  f.write("00000000", 8);  // placeholder, overwritten below
+  f.seekp(16);
+  f.write(reinterpret_cast<const char*>(&hlen), 8);
+  f.seekp(24);
+  f.write(hs.data(), std::streamsize(hlen));
+  const size_t pad = data_start - (24 + size_t(hlen));
+  std::vector<char> zeros(pad + size_t(off), 0);  // alignment pad + zeroed bf16 weights
+  f.write(zeros.data(), std::streamsize(pad + size_t(off)));
+  return path;
+}
+
+struct TinyModel {
+  ModelFile file;  // first: mapped weight memory outlives the model
+  std::unique_ptr<models::Model> model;
+};
+
+TinyModel open_tiny(const std::string& path, const std::string& what) {
+  TinyModel t;
+  std::string err;
+  if (!t.file.open(path, &err)) {
+    check(false, what + ": open .flyx: " + err);
+    return t;
+  }
+  interfaces::ModelOptions o;
+  t.model = models::open(t.file, o, &err);
+  check(t.model != nullptr, what + ": models::open: " + err);
+  return t;
+}
+
+std::string tiny_llama_path() {
+  // H=32 V=64 L=2 I=64 nh=4 nkv=2 hd=8, bf16.
+  nlohmann::json extra;
+  extra["config"] = {{"hidden", 32},
+                     {"layers", 2},
+                     {"vocab", 64},
+                     {"inter", 64},
+                     {"n_heads", 4},
+                     {"n_kv", 2},
+                     {"head_dim", 8},
+                     {"rope_theta", 10000.0},
+                     {"eps", 1e-5}};
+  std::vector<TinyTensor> ts{{"target.embed", {64, 32}}, {"target.norm", {32}}};
+  for (int i = 0; i < 2; ++i) {
+    const std::string p = "target.L" + std::to_string(i) + ".";
+    ts.push_back({p + "in_norm", {32}});
+    ts.push_back({p + "attn.q", {32, 32}});
+    ts.push_back({p + "attn.k", {16, 32}});
+    ts.push_back({p + "attn.v", {16, 32}});
+    ts.push_back({p + "attn.o", {32, 32}});
+    ts.push_back({p + "post_norm", {32}});
+    ts.push_back({p + "mlp.gate", {64, 32}});
+    ts.push_back({p + "mlp.up", {64, 32}});
+    ts.push_back({p + "mlp.down", {32, 64}});
+  }
+  return write_tiny_flyx("tiny_llama.flyx", "llama", extra, ts);
+}
+
+nlohmann::json qwen_gguf_meta(int blocks, bool moe, bool recurrent_first, int qsa_ratio_layer2) {
+  nlohmann::json g;
+  g["qwen4exp.embedding_length"] = 32;
+  g["qwen4exp.block_count"] = blocks;
+  g["qwen4exp.context_length"] = 128;
+  g["qwen4exp.attention.head_count"] = 4;
+  g["qwen4exp.attention.head_count_kv"] = 2;
+  g["qwen4exp.attention.key_length"] = 8;
+  g["qwen4exp.attention.value_length"] = 8;
+  g["qwen4exp.rope.dimension_count"] = 8;
+  g["qwen4exp.rope.dimension_sections"] = {2, 1, 1, 0};
+  g["qwen4exp.attention.layer_norm_rms_epsilon"] = 1e-6;
+  g["qwen4exp.feed_forward_length"] = 64;
+  g["qwen4exp.attention.sink_size"] = 2;
+  g["qwen4exp.attention.indexer.head_count"] = 2;
+  g["qwen4exp.attention.indexer.key_length"] = 8;
+  g["qwen4exp.attention.indexer.top_k"] = 4;
+  std::vector<bool> rec(size_t(blocks), false);
+  if (recurrent_first && blocks > 0) rec[0] = true;
+  g["qwen4exp.attention.recurrent_layers"] = rec;
+  std::vector<int> ratios(size_t(blocks), 0);
+  if (qsa_ratio_layer2 >= 0 && blocks > 2) ratios[2] = qsa_ratio_layer2;
+  g["qwen4exp.attention.compress_ratios"] = ratios;
+  g["qwen4exp.ssm.group_count"] = 1;
+  g["qwen4exp.ssm.time_step_rank"] = 1;
+  g["qwen4exp.ssm.state_size"] = 8;
+  g["qwen4exp.ssm.conv_kernel"] = 2;
+  g["qwen4exp.ssm.inner_size"] = 8;
+  if (moe) {
+    g["qwen4exp.expert_count"] = 4;
+    g["qwen4exp.expert_used_count"] = 2;
+    g["qwen4exp.expert_feed_forward_length"] = 16;
+  }
+  return g;
+}
+
+std::vector<TinyTensor> qwen_attn_tensors(const std::string& p, bool qsa) {
+  std::vector<TinyTensor> ts{{p + "attn_norm.weight", {32}},
+                             {p + "attn_q.weight", {64, 32}},
+                             {p + "attn_k.weight", {16, 32}},
+                             {p + "attn_v.weight", {16, 32}},
+                             {p + "attn_output.weight", {32, 32}},
+                             {p + "attn_q_norm.weight", {8}},
+                             {p + "attn_k_norm.weight", {8}}};
+  if (qsa) {
+    ts.push_back({p + "indexer.q_proj.weight", {16, 32}});
+    ts.push_back({p + "indexer.k_proj.weight", {8, 32}});
+    ts.push_back({p + "indexer.q_norm.weight", {8}});
+    ts.push_back({p + "indexer.k_norm.weight", {8}});
+  }
+  return ts;
+}
+
+std::vector<TinyTensor> qwen_mlp_tensors(const std::string& p) {
+  return {{p + "post_attention_norm.weight", {32}},
+          {p + "ffn_gate.weight", {64, 32}},
+          {p + "ffn_up.weight", {64, 32}},
+          {p + "ffn_down.weight", {32, 64}}};
+}
+
+std::string tiny_qwen_dense_path() {
+  // 3 layers: L0 GDN recurrent, L1 dense attention, L2 QSA attention; dense MLP.
+  nlohmann::json extra;
+  extra["gguf"] = qwen_gguf_meta(3, false, true, 2);
+  std::vector<TinyTensor> ts{{"token_embd.weight", {64, 32}}, {"output_norm.weight", {32}}};
+  // L0 GDN (nk=1 nv=1 dk=8 dv=8 conv=2: channels=24, v=8).
+  const std::string p0 = "blk.0.";
+  auto gdn = std::vector<TinyTensor>{{p0 + "attn_norm.weight", {32}},
+                                     {p0 + "attn_qkv_gate.weight", {32, 32}},
+                                     {p0 + "ssm_beta_alpha.weight", {2, 32}},
+                                     {p0 + "ssm_out.weight", {32, 8}},
+                                     {p0 + "ssm_conv1d.weight", {24, 2}},
+                                     {p0 + "ssm_a", {1}},
+                                     {p0 + "ssm_dt.bias", {1}},
+                                     {p0 + "ssm_norm.weight", {8}}};
+  ts.insert(ts.end(), gdn.begin(), gdn.end());
+  auto mlp0 = qwen_mlp_tensors(p0);
+  ts.insert(ts.end(), mlp0.begin(), mlp0.end());
+  const std::string p1 = "blk.1.";
+  auto a1 = qwen_attn_tensors(p1, false);
+  ts.insert(ts.end(), a1.begin(), a1.end());
+  auto m1 = qwen_mlp_tensors(p1);
+  ts.insert(ts.end(), m1.begin(), m1.end());
+  const std::string p2 = "blk.2.";
+  auto a2 = qwen_attn_tensors(p2, true);
+  ts.insert(ts.end(), a2.begin(), a2.end());
+  auto m2 = qwen_mlp_tensors(p2);
+  ts.insert(ts.end(), m2.begin(), m2.end());
+  return write_tiny_flyx("tiny_qwen4exp.flyx", "qwen4exp", extra, ts);
+}
+
+std::string tiny_qwen_moe_path() {
+  // 1 layer: dense attention + MoE (E=4, top_k=2, EI=16).
+  nlohmann::json extra;
+  extra["gguf"] = qwen_gguf_meta(1, true, false, -1);
+  std::vector<TinyTensor> ts{{"token_embd.weight", {64, 32}}, {"output_norm.weight", {32}}};
+  const std::string p = "blk.0.";
+  auto a = qwen_attn_tensors(p, false);
+  ts.insert(ts.end(), a.begin(), a.end());
+  auto moe = std::vector<TinyTensor>{{p + "post_attention_norm.weight", {32}},
+                                    {p + "ffn_gate_inp.weight", {4, 32}},
+                                    {p + "ffn_gate_exps.weight", {4, 16, 32}},
+                                    {p + "ffn_up_exps.weight", {4, 16, 32}},
+                                    {p + "ffn_down_exps.weight", {4, 32, 16}}};
+  ts.insert(ts.end(), moe.begin(), moe.end());
+  return write_tiny_flyx("tiny_qwen4exp_moe.flyx", "qwen4exp", extra, ts);
+}
+
+interfaces::LayerDims tiny_qwen_dims_dense_attn() {
+  interfaces::LayerDims d;
+  d.hidden = 32;
+  d.inter = 64;
+  d.n_heads = 4;
+  d.n_kv = 2;
+  d.head_dim = 8;
+  d.attn_gate = FLYX_GATE_PER_HEAD;  // the block's per-head output gate doubles q's rows
+  return d;
+}
+
+interfaces::LayerDims tiny_qwen_dims_qsa() {
+  auto d = tiny_qwen_dims_dense_attn();
+  d.qsa_sink = 2;
+  d.qsa_keep = 2;  // top_k 4 / group 2
+  d.qsa_group = 2;
+  d.qsa_index_heads = 2;
+  d.qsa_index_dim = 8;
+  return d;
+}
+
+interfaces::LayerDims tiny_qwen_dims_moe() {
+  auto d = tiny_qwen_dims_dense_attn();
+  d.inter = 0;
+  d.n_experts = 4;
+  d.top_k = 2;
+  d.expert_inter = 16;
+  return d;
+}
+
+interfaces::LayerWorkInput tiny_input(int layer, int rows, int pos) {
+  interfaces::LayerWorkInput in;
+  in.layer_index = layer;
+  in.shape.rows = rows;
+  in.shape.context_pos = pos;
+  in.shape.rows_per_pass = rows;
+  in.shape.attention_q_tile_rows = 64;
+  in.shape.cpu_threads = 8;
+  in.placement.gpu_kv_positions = 1 << 20;
+  return in;
+}
+
 }  // namespace
 
 int main() {
   flyx::test::print_passes = true;
 
   {  // 8a. Exact full-causal pairs for FLOPs: r*p + r*(r+1)/2.
-    const auto w = models::llama::llama_layer_work(llama_input(256, 4096), llama_dims());
+    const auto w = models::build_layer_work(llama_input(256, 4096), llama_dims());
+    check(w.valid, "GQA work valid");
     const double exact = 256.0 * 4096.0 + 256.0 * 257.0 / 2.0;
     check(near(w.gpu_attention_pairs, exact), "GQA counts exact full-causal pairs r*p + r*(r+1)/2");
     check(w.cpu_attention_pairs == 0, "no CPU segment: all pairs on GPU");
   }
 
   {  // 8b. Tiled VRAM reads stay strictly under pairs * kv_row_bytes.
-    const auto w = models::llama::llama_layer_work(llama_input(256, 4096), llama_dims());
+    const auto w = models::build_layer_work(llama_input(256, 4096), llama_dims());
     const double kv_row = 2.0 * 2.0 * 64.0 * 2.0;  // 2 KV heads * head_dim * bf16, K and V
     const double logical = (256.0 * 4096.0 + 256.0 * 257.0 / 2.0) * kv_row;
     const interfaces::WorkStage* gpu = find_stage(w, "attn_gpu");
@@ -84,7 +361,7 @@ int main() {
   {  // 8c. Sliding-window attention counts only pairs inside the window.
     auto dims = llama_dims();
     dims.sliding_window = 128;
-    const auto w = models::llama::llama_layer_work(llama_input(256, 4096), dims);
+    const auto w = models::build_layer_work(llama_input(256, 4096), dims);
     check(near(w.gpu_attention_pairs + w.cpu_attention_pairs, 256.0 * 128.0),
           "sliding window counts only pairs inside the window");
   }
@@ -93,7 +370,7 @@ int main() {
     auto in = llama_input(256, 4096);
     in.placement.cpu_kv_begin = 4096;
     in.placement.cpu_kv_end = 4224;
-    const auto w = models::llama::llama_layer_work(in, llama_dims());
+    const auto w = models::build_layer_work(in, llama_dims());
     const double exact = 256.0 * 4096.0 + 256.0 * 257.0 / 2.0;
     check(near(w.gpu_attention_pairs + w.cpu_attention_pairs, exact),
           "gpu_attention_pairs + cpu_attention_pairs == exact total");
@@ -103,6 +380,10 @@ int main() {
     check(cpu && cpu->cpu_items.empty(), "CPU attention stage holds CPU compute, no transfers");
     check(find_stage(w, "attn_d2h") && find_stage(w, "attn_h2d") && find_stage(w, "attn_merge"),
           "query delivery, partial return, and merge are separate dependent stages");
+    const interfaces::WorkStage* h2d = find_stage(w, "attn_h2d");
+    if (h2d)
+      check(near(h2d->bytes, 256.0 * 512.0 * 2.0 + 2.0 * 256.0 * 8.0 * double(sizeof(float)), 1e-9),
+            "attn_h2d carries the partial output plus logsumexp/max merge state");
     if (cpu) {
       bool merge_dep = false;
       const interfaces::WorkStage* merge = find_stage(w, "attn_merge");
@@ -116,14 +397,17 @@ int main() {
   }
 
   {  // 8e. QSA counts only the sparse range actually read.
-    models::qwen4exp::Qwen4ExpLayerDims d;
+    interfaces::LayerDims d;
     d.hidden = 512;
     d.n_heads = 8;
     d.n_kv = 2;
     d.head_dim = 64;
+    d.attn_gate = FLYX_GATE_PER_HEAD;
     d.qsa_sink = 64;
     d.qsa_keep = 4;
     d.qsa_group = 16;  // sparse cap 128
+    d.qsa_index_heads = 8;
+    d.qsa_index_dim = 64;
     interfaces::LayerWorkInput in;
     in.layer_index = 0;
     in.shape.rows = 256;
@@ -131,16 +415,63 @@ int main() {
     in.shape.rows_per_pass = 256;
     in.shape.attention_q_tile_rows = 64;
     in.placement.gpu_kv_positions = 1 << 20;
-    const auto qsa = models::qwen4exp::qwen4exp_layer_work(in, d);
-    const auto gqa = models::llama::llama_layer_work(llama_input(256, 100000), llama_dims());
+    const auto qsa = models::build_layer_work(in, d);
+    const auto gqa = models::build_layer_work(llama_input(256, 100000), llama_dims());
+    check(qsa.valid, "QSA work valid");
     check(near(qsa.gpu_attention_pairs + qsa.cpu_attention_pairs, 256.0 * 128.0),
           "QSA counts only the sparse range actually read");
     check(qsa.gpu_attention_pairs + qsa.cpu_attention_pairs < (gqa.gpu_attention_pairs) / 100.0,
           "sparse QSA range is far below GQA at large context");
+    check(qsa.access_pattern_counted_by == interfaces::BytesCountedBy::estimate,
+          "the modeled QSA access pattern tags estimate");
+  }
+
+  {  // QSA with a CPU KV segment: the sparse set is NOT a recent window, so a
+    // CPU segment at [0, 500) still serves pairs at pos = 1000. Sink
+    // positions [0, sink) are always read; the uniform select spreads the
+    // rest. pos = 1000, sparse_cap = 100, 8 rows.
+    interfaces::LayerDims d;
+    d.hidden = 512;
+    d.n_heads = 8;
+    d.n_kv = 2;
+    d.head_dim = 64;
+    d.attn_gate = FLYX_GATE_PER_HEAD;
+    d.qsa_sink = 64;
+    d.qsa_keep = 4;
+    d.qsa_group = 9;  // sparse cap 64 + 36 = 100
+    d.qsa_index_heads = 8;
+    d.qsa_index_dim = 64;
+    interfaces::LayerWorkInput in;
+    in.layer_index = 0;
+    in.shape.rows = 8;
+    in.shape.context_pos = 1000;
+    in.shape.rows_per_pass = 8;
+    in.shape.attention_q_tile_rows = 64;
+    in.placement.gpu_kv_positions = 1 << 20;
+    in.placement.cpu_kv_begin = 0;
+    in.placement.cpu_kv_end = 500;
+    const auto qsa = models::build_layer_work(in, d);
+    check(qsa.valid, "QSA+CPU work valid");
+    // Per row: sink_take 64, nonsink 937 + i, sel 36, pairs 100; CPU 64 (sink)
+    // + 436 * 36 / nonsink (uniform select over [64, pos + 1)).
+    double expect_cpu = 0;
+    for (int i = 0; i < 8; ++i) {
+      const int nonsink = (1000 + i + 1) - 64;
+      expect_cpu += 64.0 + 436.0 * 36.0 / double(nonsink);
+    }
+    check(near(qsa.gpu_attention_pairs + qsa.cpu_attention_pairs, 8.0 * 100.0, 1e-9),
+          "QSA pairs follow the per-layer sink + kept groups");
+    check(near(qsa.cpu_attention_pairs, expect_cpu, 1e-9),
+          "a CPU segment far from a recent window still serves QSA pairs (sink + uniform select)");
+    check(qsa.cpu_attention_pairs > 8.0 * 64.0, "the uniform select contributes CPU pairs past the sink");
+    check(qsa.cpu_attention_pairs < qsa.gpu_attention_pairs + qsa.cpu_attention_pairs,
+          "the GPU still serves most of the sparse range");
+    check(qsa.access_pattern_counted_by == interfaces::BytesCountedBy::estimate,
+          "the QSA+CPU access pattern tags estimate");
   }
 
   {  // 8f. KV write-back counted ONCE; FFN weight + row GEMMs exact by precision.
-    const auto w = models::llama::llama_layer_work(llama_input(256, 4096), llama_dims());
+    const auto w = models::build_layer_work(llama_input(256, 4096), llama_dims());
     int writebacks = 0;
     for (const auto& s : w.stages) {
       if (s.stage_id == "kv_writeback") ++writebacks;
@@ -156,12 +487,13 @@ int main() {
     }
   }
 
-  {  // 8g. MoE rows_per_expert: uniform prior, explicit routing, CPU items.
-    models::qwen4exp::Qwen4ExpLayerDims d;
+  {  // 8g. MoE rows_per_expert: explicit routing, uniform prior, CPU items.
+    interfaces::LayerDims d;
     d.hidden = 512;
     d.n_heads = 8;
     d.n_kv = 2;
     d.head_dim = 64;
+    d.attn_gate = FLYX_GATE_PER_HEAD;
     d.n_experts = 8;
     d.top_k = 2;
     d.expert_inter = 256;
@@ -170,11 +502,13 @@ int main() {
     in.layer_index = 1;
     in.shape.rows = 256;
     in.shape.attention_q_tile_rows = 64;
-    in.placement.cold_path = interfaces::ColdPath::cpu;
+    in.placement.cold_path = interfaces::ColdExpertPath::cpu;
     in.placement.gpu_experts = {0, 1, 2, 3};
     in.placement.cold_expert_indices = {4, 5, 6, 7};
     in.expert_rows = &uniform;
-    const auto w = models::qwen4exp::qwen4exp_layer_work(in, d);
+    const auto w = models::build_layer_work(in, d);
+    check(w.valid, "MoE work with routing valid");
+    check(w.routing_counted_by == interfaces::BytesCountedBy::estimate, "the uniform prior tags estimate");
     check(w.rows_per_expert.size() == 8, "rows_per_expert carried for inspection");
     double sum = 0;
     for (double r : w.rows_per_expert) {
@@ -195,27 +529,48 @@ int main() {
     // Explicit routing: expert 0 serves every routed row.
     interfaces::ExpertRowCounts routed;
     routed.rows_per_expert = {{512.0, 0, 0, 0, 0, 0, 0, 0}, {64.0, 64.0, 64.0, 64.0, 64.0, 64.0, 64.0, 64.0}};
+    routed.counted_by = interfaces::BytesCountedBy::measurement;
     in.layer_index = 0;
     in.expert_rows = &routed;
-    const auto w2 = models::qwen4exp::qwen4exp_layer_work(in, d);
+    const auto w2 = models::build_layer_work(in, d);
     check(near(w2.rows_per_expert[0], 512.0), "explicit routing overrides the uniform prior");
+    check(w2.routing_counted_by == interfaces::BytesCountedBy::measurement,
+          "router-measured counts tag measurement");
+    // Missing routing refuses.
+    in.expert_rows = nullptr;
+    const auto w3 = models::build_layer_work(in, d);
+    check(!w3.valid, "a MoE layer without routing refuses");
+    // Missing expert residency refuses.
+    in.expert_rows = &routed;
+    in.placement.cold_expert_indices.clear();
+    const auto w4 = models::build_layer_work(in, d);
+    check(!w4.valid, "a MoE layer without complete expert residency refuses");
+    in.placement.cold_expert_indices = {4, 5, 6, 7};
   }
 
   {  // 8h. Combined attention + MoE stage order: attention through attn_merge
     // first, router after, experts after the router.
-    models::qwen4exp::Qwen4ExpLayerDims d;
+    interfaces::LayerDims d;
     d.hidden = 512;
     d.n_heads = 8;
     d.n_kv = 2;
     d.head_dim = 64;
+    d.attn_gate = FLYX_GATE_PER_HEAD;
     d.n_experts = 8;
     d.top_k = 2;
     d.expert_inter = 256;
+    interfaces::ExpertRowCounts routed;
+    routed.rows_per_expert = {{64.0, 64.0, 64.0, 64.0, 64.0, 64.0, 64.0, 64.0}};
+    routed.counted_by = interfaces::BytesCountedBy::measurement;
     interfaces::LayerWorkInput in;
     in.shape.rows = 64;
     in.shape.attention_q_tile_rows = 64;
-    in.placement.cold_path = interfaces::ColdPath::cpu;
-    const auto w = models::qwen4exp::qwen4exp_layer_work(in, d);
+    in.placement.cold_path = interfaces::ColdExpertPath::cpu;
+    in.placement.gpu_experts = {0, 1, 2, 3};
+    in.placement.cold_expert_indices = {4, 5, 6, 7};
+    in.expert_rows = &routed;
+    const auto w = models::build_layer_work(in, d);
+    check(w.valid, "combined MoE work valid");
     const int merge = stage_index(w, "attn_merge");
     const int router = stage_index(w, "moe_router");
     const int cpu = stage_index(w, "moe_cpu");
@@ -240,18 +595,22 @@ int main() {
 
   {  // 10. Same r/p, different placements -> different LayerWork.
     const auto base = llama_input(256, 4096);
-    const auto resident = models::llama::llama_layer_work(base, llama_dims());
+    const auto resident = models::build_layer_work(base, llama_dims());
     auto moved = base;
     moved.placement.stream_weights = true;
     moved.placement.weight_on_disk = true;
+    moved.placement.weight_upload_bytes = 1 << 20;
+    moved.placement.disk_read_bytes = 1 << 20;
+    moved.placement.host_staging_bytes = 1 << 20;
     moved.placement.cpu_kv_begin = 4096;
     moved.placement.cpu_kv_end = 4224;
     moved.placement.write_kv_to_host = true;
-    const auto streamed = models::llama::llama_layer_work(moved, llama_dims());
+    const auto streamed = models::build_layer_work(moved, llama_dims());
+    check(streamed.valid, "streamed + disk + CPU-split LayerWork valid with quoted bytes");
     check(streamed.stages.size() != resident.stages.size(), "different placements list different stages");
     check(find_stage(streamed, "weight_upload") && find_stage(streamed, "weight_disk") &&
-              find_stage(streamed, "attn_cpu") && !find_stage(resident, "weight_upload") &&
-              !find_stage(resident, "attn_cpu"),
+                find_stage(streamed, "attn_cpu") && !find_stage(resident, "weight_upload") &&
+                !find_stage(resident, "attn_cpu"),
           "streamed + disk + CPU-split layers carry the extra hops");
     check(near(streamed.gpu_attention_pairs + streamed.cpu_attention_pairs,
                resident.gpu_attention_pairs + resident.cpu_attention_pairs),
@@ -261,13 +620,18 @@ int main() {
     for (const auto& s : resident.stages) resident_bytes += s.bytes;
     for (const auto& s : streamed.stages) streamed_bytes += s.bytes;
     check(streamed_bytes != resident_bytes, "byte totals differ across placements");
+    // Missing transfer bytes refuse instead of synthesizing from dimensions.
+    auto missing = moved;
+    missing.placement.weight_upload_bytes.reset();
+    const auto refused = models::build_layer_work(missing, llama_dims());
+    check(!refused.valid, "streaming without quoted transfer bytes refuses");
   }
 
   {  // 100% CPU attention still emits attn_o after attn_merge.
     auto in = llama_input(64, 4096);
     in.placement.cpu_kv_begin = 0;
     in.placement.cpu_kv_end = 1 << 20;  // every pair on the CPU
-    const auto w = models::llama::llama_layer_work(in, llama_dims());
+    const auto w = models::build_layer_work(in, llama_dims());
     check(w.gpu_attention_pairs == 0 && w.cpu_attention_pairs > 0, "100% CPU attention serves no GPU pairs");
     check(!find_stage(w, "attn_gpu"), "no GPU segment emits no attn_gpu stage");
     const interfaces::WorkStage* o = find_stage(w, "attn_o");
@@ -283,26 +647,29 @@ int main() {
 
   {  // Mapped cold experts (gpu_reads_ram): PCIe H2D transfer plus cold
     // FLOPs in moe_gpu, zero-row experts unread.
-    models::qwen4exp::Qwen4ExpLayerDims d;
+    interfaces::LayerDims d;
     d.hidden = 512;
     d.n_heads = 8;
     d.n_kv = 2;
     d.head_dim = 64;
+    d.attn_gate = FLYX_GATE_PER_HEAD;
     d.n_experts = 8;
     d.top_k = 2;
     d.expert_inter = 256;
     interfaces::ExpertRowCounts routed;
     // Expert 7 serves zero rows: never read.
     routed.rows_per_expert = {{64.0, 64.0, 64.0, 64.0, 64.0, 64.0, 64.0, 0.0}};
+    routed.counted_by = interfaces::BytesCountedBy::measurement;
     interfaces::LayerWorkInput in;
     in.layer_index = 0;
     in.shape.rows = 256;
     in.shape.attention_q_tile_rows = 64;
-    in.placement.cold_path = interfaces::ColdPath::gpu_reads_ram;
+    in.placement.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
     in.placement.gpu_experts = {0, 1, 2, 3};
     in.placement.cold_expert_indices = {4, 5, 6, 7};
     in.expert_rows = &routed;
-    const auto w = models::qwen4exp::qwen4exp_layer_work(in, d);
+    const auto w = models::build_layer_work(in, d);
+    check(w.valid, "mapped-cold MoE work valid");
     const interfaces::WorkStage* h2d = find_stage(w, "moe_cold_h2d");
     check(h2d && h2d->device == interfaces::WorkStage::Device::pcie_h2d,
           "mapped cold experts emit moe_cold_h2d over PCIe H2D");
@@ -332,9 +699,9 @@ int main() {
 
   {  // Quantized GGML dtypes bill sub-2-byte weights (block geometry, not 2.0).
     auto in = llama_input(64, 1024);
-    const auto bf16 = models::llama::llama_layer_work(in, llama_dims());
+    const auto bf16 = models::build_layer_work(in, llama_dims());
     in.shape.weight_dtype = FLYX_DT_GGML_Q4_K;
-    const auto q4k = models::llama::llama_layer_work(in, llama_dims());
+    const auto q4k = models::build_layer_work(in, llama_dims());
     const interfaces::WorkStage* f16 = find_stage(bf16, "ffn");
     const interfaces::WorkStage* f4 = find_stage(q4k, "ffn");
     check(f16 && f4, "FFN stages exist under both dtypes");
@@ -345,6 +712,147 @@ int main() {
             "GGML Q4_K weights bill block bytes (0.5625/B), not a flat 2.0");
       check(near(f4->flops, f16->flops, 1e-9), "quantized weights change bytes, never FLOPs");
     }
+  }
+
+  // --- REAL Model::layer_work hooks on tiny self-contained models ---------
+  const std::string llama_path = tiny_llama_path();
+  TinyModel llama_model = open_tiny(llama_path, "tiny llama");
+  const std::string qwen_path = tiny_qwen_dense_path();
+  TinyModel qwen_model = open_tiny(qwen_path, "tiny qwen4exp");
+  const std::string moe_path = tiny_qwen_moe_path();
+  TinyModel moe_model = open_tiny(moe_path, "tiny qwen4exp MoE");
+
+  if (llama_model.model) {  // Hook: Llama GQA + sliding-window-free MLP, exact bytes.
+    interfaces::LayerDims dims;
+    dims.hidden = 32;
+    dims.inter = 64;
+    dims.n_heads = 4;
+    dims.n_kv = 2;
+    dims.head_dim = 8;
+    for (int l = 0; l < 2; ++l) {
+      auto in = tiny_input(l, 64, 128);
+      const auto hooked = llama_model.model->layer_work(in);
+      const auto free = models::build_layer_work(in, dims);
+      check(hooked.valid, "tiny llama hook layer " + std::to_string(l) + " valid");
+      check(hooked.rows == 64 && hooked.context_pos == 128, "hook carries rows and context_pos");
+      check_stages_equal(hooked, free, "tiny llama hook matches the dims formula at bf16");
+      check(near(hooked.kv_writeback_bytes, 64.0 * 2.0 * 2.0 * 8.0 * 2.0),
+            "tiny llama write-back matches r * kv_row");
+    }
+    interfaces::LayerWorkInput bad = tiny_input(7, 64, 128);
+    const auto refused = llama_model.model->layer_work(bad);
+    check(!refused.valid, "an out-of-range layer_index refuses with an explicit error");
+    interfaces::LayerWorkInput neg = tiny_input(-1, 64, 128);
+    check(!llama_model.model->layer_work(neg).valid, "a negative layer_index refuses");
+  }
+
+  if (qwen_model.model) {  // Hook: GDN recurrent layer 0.
+    auto in = tiny_input(0, 32, 64);
+    const auto w = qwen_model.model->layer_work(in);
+    check(w.valid, "tiny qwen4exp GDN hook valid");
+    check(w.rows == 32 && w.context_pos == 64, "GDN hook carries rows and context_pos");
+    check(find_stage(w, "gdn_qkv") && find_stage(w, "gdn_conv") && find_stage(w, "gdn_recur") &&
+                find_stage(w, "gdn_o"),
+          "the GDN mixer emits QKV+gate+beta+alpha, conv1d, recurrent state, and output stages");
+    check(!find_stage(w, "kv_writeback") && w.kv_writeback_bytes == 0,
+          "the recurrent mixer writes no KV and emits no write-back");
+    check(!find_stage(w, "attn_qkv") && !find_stage(w, "attn_gpu"), "the GDN layer emits no attention stages");
+    // Exact bytes from the description's real weights (bf16 zeros, real sizes).
+    const auto& desc = qwen_model.model->desc();
+    auto nbytes = [&](int b) { return double(desc.weights[size_t(b)].t->nbytes); };
+    int gdn = -1;
+    for (int i = 0; i < desc.n_blocks; ++i) {
+      if (desc.blocks[i].kind == FLYX_BLOCK_GDN) {
+        gdn = i;
+        break;
+      }
+    }
+    check(gdn >= 0, "the tiny model really built a GDN block");
+    if (gdn >= 0) {
+      const auto& g = desc.blocks[gdn].gdn;
+      // nk=1 nv=1 dk=8 dv=8 conv=2: channels=24, v=8.
+      check(g.nk == 1 && g.nv == 1 && g.dk == 8 && g.dv == 8 && g.conv == 2, "the GDN block has the file's geometry");
+      const double proj = nbytes(g.qkv) + nbytes(g.z) + nbytes(g.b) + nbytes(g.a) + nbytes(g.norm.w);
+      const double conv = nbytes(g.conv_w);
+      const double outb = nbytes(g.out) + nbytes(g.out_norm.w);
+      const interfaces::WorkStage* qkv = find_stage(w, "gdn_qkv");
+      const interfaces::WorkStage* gconv = find_stage(w, "gdn_conv");
+      const interfaces::WorkStage* gout = find_stage(w, "gdn_o");
+      if (qkv) check(near(qkv->bytes, proj + 2.0 * 32.0 * 32.0 * 2.0), "gdn_qkv bills the real projection bytes");
+      if (gconv) check(near(gconv->bytes, conv + 2.0 * 32.0 * 24.0 * 2.0 * 2.0), "gdn_conv bills the real conv bytes");
+      if (gout) check(near(gout->bytes, outb + 2.0 * 32.0 * (8.0 + 32.0) * 2.0), "gdn_o bills the real output bytes");
+      const interfaces::WorkStage* grec = find_stage(w, "gdn_recur");
+      if (grec) {
+        check(near(grec->bytes, 2.0 * 32.0 * 64.0 * 4.0), "gdn_recur reads and writes the fp32 recurrent state");
+        check(near(grec->flops, 6.0 * 32.0 * 64.0), "gdn_recur flops follow the state size");
+      }
+      check(stage_index(w, "gdn_qkv") < stage_index(w, "gdn_conv") &&
+                stage_index(w, "gdn_conv") < stage_index(w, "gdn_recur") &&
+                stage_index(w, "gdn_recur") < stage_index(w, "gdn_o"),
+            "GDN stages run projection, conv, state update, output in order");
+    }
+  }
+
+  if (qwen_model.model) {  // Hook: dense attention layer 1 matches the dims formula.
+    auto in = tiny_input(1, 48, 256);
+    const auto hooked = qwen_model.model->layer_work(in);
+    const auto free = models::build_layer_work(in, tiny_qwen_dims_dense_attn());
+    check(hooked.valid && free.valid, "dense attention hook and formula valid");
+    check_stages_equal(hooked, free, "dense attention hook matches the dims formula at bf16");
+    check(!find_stage(hooked, "qsa_index"), "dense attention emits no indexer stage");
+  }
+
+  if (qwen_model.model) {  // Hook: QSA layer 2 uses its own per-layer ratio + indexer.
+    auto in = tiny_input(2, 64, 100000);
+    in.shape.attention_q_tile_rows = 16;
+    const auto hooked = qwen_model.model->layer_work(in);
+    check(hooked.valid, "QSA hook valid");
+    const interfaces::WorkStage* index = find_stage(hooked, "qsa_index");
+    check(index, "the QSA layer emits indexer scoring work from its own indexer fields");
+    // Per-row sparse pairs: sink 2 + keep 2 groups of 2 = 6 positions.
+    check(near(hooked.gpu_attention_pairs + hooked.cpu_attention_pairs, 64.0 * 6.0),
+          "the QSA layer counts its own sink + kept groups, capped by position");
+    check(hooked.access_pattern_counted_by == interfaces::BytesCountedBy::estimate,
+          "the per-tile union-of-groups estimate tags estimate");
+    // Explicit measurement replaces the model and tags measurement.
+    in.placement.measured_tile_positions = 100.0;
+    const auto measured = qwen_model.model->layer_work(in);
+    check(measured.valid, "measured QSA hook valid");
+    check(measured.access_pattern_counted_by == interfaces::BytesCountedBy::measurement,
+          "explicit per-tile measurement tags measurement");
+    const interfaces::WorkStage* mgpu = find_stage(measured, "attn_gpu");
+    if (mgpu) check(near(mgpu->bytes, 100.0 * 2.0 * 2.0 * 8.0 * 2.0 + 2.0 * 64.0 * 32.0 * 2.0, 1e-9),
+                    "explicit measurement sizes the KV reads");
+    check(!find_stage(measured, "kv_host_h2d"), "explicit measurement folds device and host reads");
+  }
+
+  if (moe_model.model) {  // Hook: MoE layer with router + routed experts.
+    interfaces::ExpertRowCounts routing;
+    routing.rows_per_expert = {{32.0, 0.0, 16.0, 16.0}};
+    routing.counted_by = interfaces::BytesCountedBy::measurement;
+    auto in = tiny_input(0, 32, 512);
+    in.placement.gpu_experts = {0, 1};
+    in.placement.cold_expert_indices = {2, 3};
+    in.expert_rows = &routing;
+    const auto hooked = moe_model.model->layer_work(in);
+    const auto free = models::build_layer_work(in, tiny_qwen_dims_moe());
+    check(hooked.valid && free.valid, "MoE hook and formula valid");
+    check_stages_equal(hooked, free, "MoE hook matches the dims formula at bf16");
+    check(hooked.routing_counted_by == interfaces::BytesCountedBy::measurement,
+          "router-measured routing tags measurement");
+    check(find_stage(hooked, "moe_router") && find_stage(hooked, "moe_gpu") && !find_stage(hooked, "ffn"),
+          "the MoE layer emits router and experts, no dense FFN");
+    // Missing routing, residency, or layer refuses.
+    auto noroute = in;
+    noroute.expert_rows = nullptr;
+    check(!moe_model.model->layer_work(noroute).valid, "MoE without routing refuses");
+    auto nores = in;
+    nores.placement.cold_expert_indices = {2};
+    check(!moe_model.model->layer_work(nores).valid, "MoE without complete residency refuses");
+    auto nores2 = in;
+    nores2.placement.gpu_experts = {0, 1, 2};
+    nores2.placement.cold_expert_indices = {2, 3};
+    check(!moe_model.model->layer_work(nores2).valid, "MoE with overlapping residency refuses");
   }
 
   return flyx::test::finish("layer_work_test");

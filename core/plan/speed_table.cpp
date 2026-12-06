@@ -182,6 +182,7 @@ ExpertRowCounts ExpertRowCounts::uniform_estimate(int layers, int n_experts, dou
   out.rows_per_expert.assign(size_t(std::max(0, layers)),
                              std::vector<double>(size_t(std::max(0, n_experts)), 0.0));
   if (layers <= 0 || n_experts <= 0 || !(rows > 0) || top_k <= 0) return out;
+  out.counted_by = interfaces::BytesCountedBy::estimate;
   const double per_expert = rows * double(top_k) / double(n_experts);
   for (auto& layer : out.rows_per_expert) std::fill(layer.begin(), layer.end(), per_expert);
   return out;

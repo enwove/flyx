@@ -10,6 +10,7 @@
 // qwen4exp for QSA attention + MoE experts).
 #pragma once
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -17,11 +18,18 @@
 
 namespace flyx::interfaces {
 
-// Which device computes an offloaded expert's work.
-enum class ColdPath { gpu_reads_ram = 0, gpu_and_cpu = 1, cpu = 2 };
+// Which device computes an offloaded expert's work. Owner-confirmed name:
+// ColdExpertPath (never ColdPath, zero aliases).
+enum class ColdExpertPath { gpu_reads_ram = 0, gpu_and_cpu = 1, cpu = 2 };
 
-// Which order a candidate's prefill passes run in.
-enum class PassOrder { pass_by_pass = 0, layer_by_layer = 1 };
+// Which order a candidate's prefill passes run in. Owner-confirmed name:
+// PrefillOrder (never PassOrder, zero aliases).
+enum class PrefillOrder { pass_by_pass = 0, layer_by_layer = 1 };
+
+// How L2 counted a quote's bytes (or a routing / access-pattern estimate):
+// its own formula, a measurement, or a guess. Estimates rank labeled; only
+// measurements (or proven conservative bounds) authorize execution.
+enum class BytesCountedBy { backend_formula = 0, measurement = 1, estimate = 2 };
 
 // Routing statistics: the rows each expert of each layer serves in one pass.
 // Separate from SpeedTable (it is not a time): sampled from router output,
@@ -30,9 +38,68 @@ enum class PassOrder { pass_by_pass = 0, layer_by_layer = 1 };
 struct ExpertRowCounts {
   // rows_per_expert[layer][expert]: the rows that expert serves in one pass.
   std::vector<std::vector<double>> rows_per_expert;
+  // How the counts were established: uniform_estimate() tags estimate;
+  // router-measured counts tag measurement.
+  BytesCountedBy counted_by = BytesCountedBy::estimate;
   // Uniform routing prior: every expert of every layer serves rows * top_k /
   // n_experts rows. Declared here, defined in core/plan/speed_table.cpp.
   static ExpertRowCounts uniform_estimate(int layers, int n_experts, double rows, int top_k);
+};
+
+// One layer's geometry for the shared per-block-kind work formulas in
+// models/layer_work.h: EVERY model fills the SAME struct from its real
+// per-layer descriptor (no per-model dims structs, no per-model formula
+// copies). Pure struct, zero implementation.
+struct LayerDims {
+  int hidden = 0;
+  int inter = 0;  // dense FFN intermediate (0 where the layer is MoE)
+  int n_heads = 0;
+  int n_kv = 0;
+  int head_dim = 0;
+  int sliding_window = 0;  // 0: full causal context
+  int attn_gate = FLYX_GATE_NONE;  // q row layout (gate doubles q's rows)
+  // Sparse QSA attention (all zero: dense): this layer's OWN per-layer
+  // compress ratio / indexer fields, never one global metadata group.
+  int qsa_sink = 0;        // kept prefix positions (0: dense attention)
+  int qsa_keep = 0;        // kept groups per row
+  int qsa_group = 0;       // positions per QSA group
+  int qsa_index_heads = 0;  // indexer heads (0: no indexer on this layer)
+  int qsa_index_dim = 0;   // indexer key width
+  // Recurrent mixer (false: attention).
+  bool recurrent = false;
+  int gdn_nk = 0;
+  int gdn_nv = 0;
+  int gdn_dk = 0;
+  int gdn_dv = 0;
+  int gdn_conv = 0;
+  // MoE FFN (n_experts == 0: dense).
+  int n_experts = 0;
+  int top_k = 0;
+  int expert_inter = 0;  // one expert's intermediate width
+  int shared_inter = 0;  // shared expert's intermediate width (0: none)
+  // Hyper-connections and PLE where the layer has them.
+  bool hc = false;
+  int hc_streams = 0;
+  int hc_rank = 0;
+  int hc_wide = 0;
+  bool has_ple = false;
+  int ple_embed = 0;
+  double ple_table_row_bytes = -1;  // one table row (r rows are billed, never the whole table)
+  // Real byte sizes (>= 0) or -1 to derive the same set from dimensions: the
+  // hook fills them from its real tensor weights, other callers leave them
+  // derived.
+  double attn_qkv_bytes = -1;
+  double attn_o_bytes = -1;
+  double attn_index_bytes = -1;
+  double dense_ffn_bytes = -1;
+  double moe_router_bytes = -1;
+  double moe_expert_one_bytes = -1;  // one routed expert's gate+up+down
+  double moe_shared_bytes = -1;
+  double gdn_proj_bytes = -1;  // QKV+gate+beta+alpha projections (+ input norm)
+  double gdn_conv_bytes = -1;  // conv1d weight
+  double gdn_out_bytes = -1;   // out projection (+ output norm)
+  double hc_mix_bytes = -1;    // one MIX block's down+up+inject (+ norm)
+  double ple_bytes = -1;       // table + key + value + conv weights
 };
 
 // L2-given placement for one layer: where its KV and experts live and how its
@@ -48,18 +115,31 @@ struct LayerPlacementInput {
   bool write_kv_to_host = false;
   double kv_bytes_per_pos = 0;
   // Expert placement: resident experts of this layer, the cold experts, and
-  // how the cold ones compute.
+  // how the cold ones compute. On a MoE layer both lists must be explicit,
+  // disjoint, and cover 0..n_experts-1 together: residency is never invented
+  // (no even/odd default, no assumed path).
   std::vector<int> gpu_experts;
   std::vector<int> cold_expert_indices;
-  ColdPath cold_path = ColdPath::gpu_reads_ram;
+  ColdExpertPath cold_path = ColdExpertPath::gpu_reads_ram;
   // Weight residence: streamed per use (with a buffer pool), read from disk,
-  // staged through pageable host memory, and the L2-quoted move sizes.
+  // staged through pageable host memory, and the L2-quoted move sizes. The
+  // quoted sizes are optional: an engaged quote carries the bytes; a missing
+  // quote (nullopt) is unknown and never silently reads as 0. Where
+  // stream_weights is true, L2 must quote weight_upload_bytes (and
+  // disk_read_bytes + host_staging_bytes where weight_on_disk): nothing is
+  // ever synthesized from dimensions.
   bool stream_weights = false;
   bool weight_on_disk = false;
   bool weight_pageable_host = false;
-  double weight_upload_bytes = 0;
-  double host_staging_bytes = 0;
-  double disk_read_bytes = 0;
+  std::optional<double> weight_upload_bytes;
+  std::optional<double> host_staging_bytes;
+  std::optional<double> disk_read_bytes;
+  // Explicitly measured QSA traffic, where L2 measured it: the distinct KV
+  // positions one Q-tile reads (device side), and the CPU-host KV positions
+  // this pass reads. Absent: the access pattern is estimated from the
+  // union-of-groups model and tagged estimate.
+  std::optional<double> measured_tile_positions;
+  std::optional<double> measured_cpu_positions;
 };
 
 // The execution shape of one pass: r rows starting at context position p.
@@ -100,8 +180,8 @@ struct WorkStage {
   bool waits_for_weight_buffer = false;   // weight streaming: waits for a free buffer slot
   bool releases_weight_buffer = false;    // weight streaming: releases the slot when GPU use ends
   bool waits_for_prev_layer_gpu = false;  // chains to the previous layer's GPU completion
-  // Optional per-expert CPU parallel work: CPU compute ONLY. Transfers and
-  // the merge are separate stages and are never added here.
+  // Optional per-expert CPU parallel work: CPU compute ONLY (transfers and
+  // the merge are separate stages and are never added here).
   struct CpuWorkItem {
     double bytes = 0;
     double flops = 0;
@@ -125,6 +205,18 @@ struct LayerWork {
   double kv_writeback_bytes = 0;
   // Per-expert rows carried for inspection and tests.
   std::vector<double> rows_per_expert;
+  // Validity: model inputs that are incomplete or out of range refuse cleanly
+  // here (valid = false with an explicit error) so L3 never prices them.
+  bool valid = true;
+  std::string error;
+  // How the routing counts (expert_rows) and the KV access pattern were
+  // established: a uniform prior or a modeled access pattern tags estimate
+  // and never authorizes execution; router-measured counts tag measurement.
+  BytesCountedBy routing_counted_by = BytesCountedBy::backend_formula;
+  BytesCountedBy access_pattern_counted_by = BytesCountedBy::backend_formula;
+  // The execution shape this work prices: rows and first context position.
+  int rows = 0;
+  int context_pos = 0;
 };
 
 }  // namespace flyx::interfaces

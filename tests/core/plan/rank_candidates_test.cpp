@@ -1,12 +1,16 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// L3 speed-table ranking tests (CPU-only): dependency-ordered pricing of
-// LayerWork stages by SpeedTable rates, L2 fake CandidateQuotes, anti-flap,
-// BestCandidateTable/pick_candidate, and the lookup benchmark (--bench, local
+// L3 speed-table ranking tests (CPU-only): scoped pass/interval pricing,
+// dependency-ordered scheduling with topological sort, cross-pass KV
+// visibility, quoted buffer pools, numeric RAM sharing, strict measurement
+// matching, execution authorization, exact lower-envelope tables,
+// pick_candidate, and the local batched lookup benchmark (--bench, local
 // only, never a CI gate).
+#include <algorithm>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -15,6 +19,7 @@
 
 #include "core/plan/rank_candidates.h"
 #include "core/plan/speed_table.h"
+#include "models/layer_work.h"
 #include "models/llama/llama.h"
 #include "models/qwen4exp/qwen4exp.h"
 #include "tests/common/check.h"
@@ -74,8 +79,9 @@ plan::SpeedTable test_speed() {
   return s;
 }
 
-// The same table with every needed input labeled measurement: prices from it
-// are authorized for execution.
+// The same table with every needed input labeled measurement: formula prices
+// from it are still estimates (a measured bandwidth fed through a formula is
+// no measured elapsed time).
 plan::SpeedTable measured_speed() {
   plan::SpeedTable s = test_speed();
   s.vram_bytes_per_ms.counted_by = plan::TimeCountedBy::measurement;
@@ -93,7 +99,7 @@ plan::SpeedTable measured_speed() {
   return s;
 }
 
-plan::Placement make_placement(int rows, interfaces::PassOrder order, interfaces::ColdPath cold) {
+plan::Placement make_placement(int rows, interfaces::PrefillOrder order, interfaces::ColdExpertPath cold) {
   plan::Placement p;
   p.gpu_layers = 2;
   p.gpu_experts_per_layer = 8;
@@ -105,8 +111,55 @@ plan::Placement make_placement(int rows, interfaces::PassOrder order, interfaces
   return p;
 }
 
+// Shared LayerDims for the plain-GQA dense layer (gate NONE, like Llama).
+interfaces::LayerDims llama_dims() {
+  interfaces::LayerDims d;
+  d.hidden = 512;
+  d.inter = 1024;
+  d.n_heads = 8;
+  d.n_kv = 2;
+  d.head_dim = 64;
+  d.sliding_window = 0;
+  return d;
+}
+
+// Exact L2 fake-quote upload bytes for the llama dims above (bf16): the same
+// projection set the hook bills from real weights.
+double llama_upload_bytes() {
+  return (double((8 + 2 * 2) * 64 * 512 + 8 * 64 * 512 + 3 * 512 * 1024)) * 2.0;
+}
+
+// Shared LayerDims for the MoE layer (per-head attention gate, like Qwen4Exp).
+interfaces::LayerDims moe_dims() {
+  interfaces::LayerDims d;
+  d.attn_gate = FLYX_GATE_PER_HEAD;
+  d.hidden = 512;
+  d.inter = 0;
+  d.n_heads = 8;
+  d.n_kv = 2;
+  d.head_dim = 64;
+  d.qsa_sink = 0;
+  d.qsa_keep = 0;
+  d.qsa_group = 0;
+  d.n_experts = 8;
+  d.top_k = 2;
+  d.expert_inter = 256;
+  d.shared_inter = 0;
+  return d;
+}
+
+// Exact L2 fake-quote upload bytes for moe_dims (bf16, per-head gate doubles
+// q): qkv + o + router + all routed experts.
+double moe_upload_bytes() {
+  const double qkv = double((2 * 8 + 2 * 2) * 64 * 512);
+  const double o = double(8 * 64 * 512);
+  const double router = double(512 * 8);
+  const double experts = double(8 * 3 * 512 * 256);
+  return (qkv + o + router + experts) * 2.0;
+}
+
 interfaces::LayerWorkInput layer_input(int layer, int rows, int pos, int rows_per_pass, bool streamed,
-                                       const interfaces::ExpertRowCounts* expert_rows = nullptr) {
+                                        const interfaces::ExpertRowCounts* expert_rows = nullptr) {
   interfaces::LayerWorkInput in;
   in.layer_index = layer;
   in.shape.rows = rows;
@@ -120,76 +173,100 @@ interfaces::LayerWorkInput layer_input(int layer, int rows, int pos, int rows_pe
   in.placement.gpu_kv_positions = 1 << 20;
   in.placement.kv_bytes_per_pos = 0;  // computed from dims
   in.placement.stream_weights = streamed;
+  in.placement.weight_upload_bytes = streamed ? std::optional<double>(llama_upload_bytes()) : std::nullopt;
   in.expert_rows = expert_rows;
   return in;
 }
 
-models::llama::LlamaLayerDims llama_dims() {
-  models::llama::LlamaLayerDims d;
-  d.hidden = 512;
-  d.inter = 1024;
-  d.n_heads = 8;
-  d.n_kv = 2;
-  d.head_dim = 64;
-  d.sliding_window = 0;
-  return d;
+std::vector<interfaces::LayerWork> llama_layers(int n, int rows, int pos, int width, bool streamed) {
+  std::vector<interfaces::LayerWork> out;
+  for (int l = 0; l < n; ++l)
+    out.push_back(models::build_layer_work(layer_input(l, rows, pos, width, streamed), llama_dims()));
+  return out;
 }
 
-models::qwen4exp::Qwen4ExpLayerDims moe_dims() {
-  models::qwen4exp::Qwen4ExpLayerDims d;
-  d.hidden = 512;
-  d.inter = 0;
-  d.n_heads = 8;
-  d.n_kv = 2;
-  d.head_dim = 64;
-  d.qsa_sink = 0;
-  d.qsa_keep = 0;
-  d.qsa_group = 0;
-  d.n_experts = 8;
-  d.top_k = 2;
-  d.expert_inter = 256;
-  return d;
+// One prefill pass quote per rows_per_pass chunk: each pass carries its OWN
+// layers with their true rows and context positions.
+std::vector<plan::PassWorkQuote> llama_passes(int n_layers, int prompt_rows, int rows_per_pass, int reused,
+                                              bool streamed) {
+  std::vector<plan::PassWorkQuote> passes;
+  int pos = reused;
+  int left = prompt_rows;
+  int k = 0;
+  while (left > 0) {
+    const int take = std::min(left, rows_per_pass);
+    plan::PassWorkQuote pass;
+    pass.context_pos = pos;
+    pass.rows = take;
+    pass.layers = llama_layers(n_layers, take, pos, rows_per_pass, streamed);
+    passes.push_back(std::move(pass));
+    pos += take;
+    left -= take;
+    ++k;
+  }
+  return passes;
 }
 
-plan::RankCandidateQuote make_quote(const std::string& id, const plan::Placement& pre, const plan::Placement& dec,
-                                    std::vector<interfaces::LayerWork> pre_layers,
-                                    std::vector<interfaces::LayerWork> dec_layers, uint64_t epoch = 1,
-                                    const std::string& qid = "q1") {
-  plan::RankCandidateQuote q;
+// One decode interval quote: its own layers for the interval's round.
+std::vector<plan::DecodeIntervalQuote> llama_intervals(int n_layers, int decode_base, int remaining, int decode_rows,
+                                                       double tpr, const std::vector<std::pair<int, double>>& spans) {
+  std::vector<plan::DecodeIntervalQuote> ivs;
+  int pos = decode_base;
+  for (const auto& [len, t] : spans) {
+    plan::DecodeIntervalQuote iv;
+    iv.context_begin = pos;
+    iv.context_end = pos + len;
+    iv.decode_rows = decode_rows;
+    iv.tokens_per_round = t;
+    iv.layers = llama_layers(n_layers, decode_rows, pos, decode_rows, false);
+    ivs.push_back(std::move(iv));
+    pos += len;
+  }
+  (void)remaining;
+  return ivs;
+}
+
+std::vector<plan::DecodeIntervalQuote> single_interval(int n_layers, int decode_base, int remaining, int decode_rows,
+                                                       double tpr) {
+  return llama_intervals(n_layers, decode_base, remaining, decode_rows, tpr, {{remaining, tpr}});
+}
+
+plan::SwitchEdgeQuote zero_edge(const plan::Placement& from, const plan::Placement& to) {
+  plan::SwitchEdgeQuote e;
+  e.feasible = true;
+  e.from_placement = from;
+  e.to_placement = to;
+  e.capacity_known = true;
+  e.coexistence_peak_bytes = 0ULL;
+  e.download_bytes = 0ULL;
+  e.upload_bytes = 0ULL;
+  e.return_bytes = 0ULL;
+  e.kv_stays_in_place = true;
+  return e;
+}
+
+plan::CandidateQuote make_quote(const std::string& id, const plan::Placement& pre, const plan::Placement& dec,
+                                std::vector<plan::PassWorkQuote> passes,
+                                std::vector<plan::DecodeIntervalQuote> intervals, uint64_t epoch = 1,
+                                const std::string& qid = "q1",
+                                std::optional<int> buffer_count = std::optional<int>(2)) {
+  plan::CandidateQuote q;
   q.epoch = epoch;
   q.quote_id = qid;
   q.candidate_id = id;
-  q.bytes_counted_by = plan::BytesCountedBy::backend_formula;
+  q.bytes_counted_by = interfaces::BytesCountedBy::backend_formula;
   q.prefill.placement = pre;
   q.prefill.capacity_known = true;
   q.prefill.fits = true;
-  q.prefill.buffer_count = 2;
-  q.prefill.layers = std::move(pre_layers);
+  q.prefill.buffer_count = buffer_count;
+  q.prefill.passes = std::move(passes);
   q.decode.placement = dec;
   q.decode.capacity_known = true;
   q.decode.fits = true;
-  q.decode.buffer_count = 2;
-  q.decode.layers = std::move(dec_layers);
-  if (!(pre == dec)) {
-    plan::SwitchEdgeQuote e;
-    e.feasible = true;
-    e.from_placement = pre;
-    e.to_placement = dec;
-    e.capacity_known = true;
-    e.coexistence_peak_bytes = 0ULL;
-    e.download_bytes = 0ULL;
-    e.upload_bytes = 0ULL;
-    e.return_bytes = 0ULL;
-    q.prefill_to_decode = e;
-  }
+  q.decode.buffer_count = buffer_count;
+  q.decode.decode_intervals = std::move(intervals);
+  if (!(pre == dec)) q.prefill_to_decode = zero_edge(pre, dec);
   return q;
-}
-
-std::vector<interfaces::LayerWork> llama_layers(int n, int rows, int pos, int width, bool streamed) {
-  std::vector<interfaces::LayerWork> out;
-  for (int l = 0; l < n; ++l) out.push_back(models::llama::llama_layer_work(layer_input(l, rows, pos, width, streamed),
-                                                                           llama_dims()));
-  return out;
 }
 
 const plan::OffloadCandidate* find_id(const std::vector<plan::OffloadCandidate>& v, const std::string& id) {
@@ -213,11 +290,346 @@ const interfaces::WorkStage* find_stage(const interfaces::LayerWork& w, const st
   return nullptr;
 }
 
+int stage_index(const interfaces::LayerWork& w, const std::string& id) {
+  for (size_t i = 0; i < w.stages.size(); ++i) {
+    if (w.stages[i].stage_id == id) return int(i);
+  }
+  return -1;
+}
+
+// A measured elapsed-time sample for one stage: strict match (phase,
+// device, precision, placement, non-empty boundary, context/rows, layer).
+plan::MeasuredStageSample stage_sample(interfaces::WorkStage::Device device, const std::string& boundary, int layer,
+                                       const std::string& pkey, plan::WorkPhase phase, int ctx_lo, int ctx_hi,
+                                       int rows_lo, int rows_hi, double ms, bool proven = false) {
+  plan::MeasuredStageSample s;
+  s.phase = phase;
+  s.precision = FLYX_DT_BF16;
+  s.device = device;
+  s.kernel = "";
+  s.placement_key = pkey;
+  s.timing_boundary = boundary;
+  s.min_context_pos = ctx_lo;
+  s.max_context_pos = ctx_hi;
+  s.min_rows = rows_lo;
+  s.max_rows = rows_hi;
+  s.layer_index = layer;
+  s.covered_stages = {boundary};
+  s.ms = ms;
+  s.sample_count = 4;
+  s.is_proven_conservative_bound = proven;
+  return s;
+}
+
+// Whole-layer sample: non-empty boundary, several listed stages.
+plan::MeasuredStageSample whole_layer_sample(const std::string& boundary, int layer, const std::string& pkey,
+                                              plan::WorkPhase phase, int ctx_lo, int ctx_hi, int rows_lo, int rows_hi,
+                                              double ms, std::vector<std::string> spanned, bool proven = false) {
+  plan::MeasuredStageSample s =
+      stage_sample(interfaces::WorkStage::Device::gpu, boundary, layer, pkey, phase, ctx_lo, ctx_hi, rows_lo,
+                   rows_hi, ms, proven);
+  s.covered_stages = std::move(spanned);
+  return s;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   const bool bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
+
+  {  // B1: each pass prices its OWN work: a 65-row prompt with pass 1 = 1 row
+    // prices pass 1 at 1-row work, strictly far cheaper than 2x 64-row work.
+    auto unit_layers = [](int rows, int pos, double unit) {
+      interfaces::LayerWork w;
+      w.layer_index = 0;
+      w.rows = rows;
+      w.context_pos = pos;
+      interfaces::WorkStage s;
+      s.stage_id = "compute";
+      s.device = interfaces::WorkStage::Device::gpu;
+      s.bytes = unit * double(rows);
+      w.stages = {s};
+      return w;
+    };
+    plan::RankInputs in;
+    in.speed = test_speed();
+    in.workload.prompt_rows = 65;
+    in.cpu_threads = 8;
+    const plan::Placement p = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
+                                            interfaces::ColdExpertPath::gpu_reads_ram);
+    std::vector<plan::PassWorkQuote> passes;
+    for (const auto [pos, rows] : {std::pair{0, 64}, {64, 1}}) {
+      plan::PassWorkQuote pass;
+      pass.context_pos = pos;
+      pass.rows = rows;
+      pass.layers = {unit_layers(rows, pos, 1.0)};
+      passes.push_back(std::move(pass));
+    }
+    in.candidates.push_back(make_quote("split", p, p, std::move(passes), {}, 1, "q65", std::nullopt));
+    const auto ranked = plan::rank_candidates(in);
+    check(ranked.size() == 1, "65-row two-pass prefill ranks");
+    if (ranked.size() == 1) {
+      // Pass 1 priced its own 1-row work: 65 units total, far below a replay
+      // of pass 0's 64-row work (128 units).
+      check(near(*ranked[0].prefill_ms, 65.0 / 4e8, 1e-12),
+            "pass 1 is priced at 1-row work, never a replay of pass 0");
+    }
+  }
+
+  {  // B1: incomplete, gapped, or overlapping prefill spans refuse.
+    auto run_passes = [&](std::vector<plan::PassWorkQuote> passes, int prompt_rows) {
+      plan::RankInputs in;
+      in.speed = test_speed();
+      in.workload.prompt_rows = prompt_rows;
+      in.cpu_threads = 8;
+      const plan::Placement p = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
+                                              interfaces::ColdExpertPath::gpu_reads_ram);
+      in.candidates.push_back(make_quote("g", p, p, std::move(passes), {}));
+      std::vector<plan::RejectedCandidate> refused;
+      const auto ranked = plan::rank_candidates(in, &refused);
+      return std::pair(ranked, refused);
+    };
+    {  // Only 64 of 65 rows quoted.
+      const auto [ranked, refused] = run_passes(llama_passes(2, 64, 64, 0, false), 65);
+      check(ranked.empty() && refused_with(refused, "incomplete prefill span"),
+            "an incomplete prefill span (64 of 65 rows) refuses");
+    }
+    {  // Gap: second pass starts at 65 instead of 64.
+      auto passes = llama_passes(2, 66, 64, 0, false);
+      passes[1].context_pos = 65;
+      passes[1].rows = 1;
+      for (auto& lw : passes[1].layers) {
+        lw.context_pos = 65;
+        lw.rows = 1;
+      }
+      const auto [ranked, refused] = run_passes(std::move(passes), 66);
+      check(ranked.empty() && refused_with(refused, "gapped"), "a gapped prefill span refuses");
+    }
+    {  // Overlap: second pass starts at 63.
+      auto passes = llama_passes(2, 65, 64, 0, false);
+      passes[1].context_pos = 63;
+      for (auto& lw : passes[1].layers) lw.context_pos = 63;
+      const auto [ranked, refused] = run_passes(std::move(passes), 65);
+      check(ranked.empty() && refused_with(refused, "overlapping"), "an overlapping prefill span refuses");
+    }
+  }
+
+  {  // B1: multi-interval decode prices each interval's growing cost and
+    // enforces the floor on every interval (worst as well as average).
+    auto run_decode = [&](double floor, const std::vector<std::pair<int, double>>& spans) {
+      plan::RankInputs in;
+      in.speed = test_speed();
+      in.workload.prompt_rows = 0;
+      int total = 0;
+      for (const auto& [len, t] : spans) total += len;
+      in.workload.remaining_decode = total;
+      in.workload.decode_rows = 1;
+      in.workload.tokens_per_round = 1;
+      in.cpu_threads = 8;
+      in.gates.min_tokens_per_second = floor;
+      const plan::Placement p = make_placement(1, interfaces::PrefillOrder::pass_by_pass,
+                                              interfaces::ColdExpertPath::gpu_reads_ram);
+      const int base = 0;  // decode_base is reused_prefix + prompt_rows
+      in.candidates.push_back(make_quote("d", p, p, {}, llama_intervals(1, base, total, 1, 1.0, spans)));
+      std::vector<plan::RejectedCandidate> refused;
+      const auto ranked = plan::rank_candidates(in, &refused);
+      return std::pair(ranked, refused);
+    };
+    // Interval 2 yields half a token per round at larger context: its
+    // ms/token is far above the average.
+    const std::vector<std::pair<int, double>> spans{{100, 1.0}, {100, 0.25}};
+    const auto [ranked, refused] = run_decode(0, spans);
+    check(ranked.size() == 1, "two-interval decode ranks without a floor");
+    if (ranked.size() == 1) {
+      // Independent check: price each interval's round alone and combine.
+      auto price_one = [&](int ctx, double tpr) {
+        plan::RankInputs in;
+        in.speed = test_speed();
+        in.workload.prompt_rows = 0;
+        in.workload.remaining_decode = 1;
+        in.workload.reused_prefix = ctx;  // the single interval starts at ctx
+        in.workload.decode_rows = 1;
+        in.cpu_threads = 8;
+        const plan::Placement p0 = make_placement(1, interfaces::PrefillOrder::pass_by_pass,
+                                                 interfaces::ColdExpertPath::gpu_reads_ram);
+        in.candidates.push_back(make_quote("o", p0, p0, {}, llama_intervals(1, ctx, 1, 1, tpr, {{1, tpr}})));
+        const auto r = plan::rank_candidates(in);
+        return r.empty() ? -1.0 : r[0].ms_per_token;
+      };
+      const double m0 = price_one(0, 1.0);
+      const double m1 = price_one(100, 0.25);
+      check(m0 > 0 && m1 > 0, "single-interval rounds price");
+      if (m0 > 0 && m1 > 0) {
+        check(near(ranked[0].decode_ms, m0 * 100 + m1 * 100, 1e-6),
+              "decode total sums each interval's own round cost");
+        check(m1 > m0, "the later interval costs more per token (growing context, lower yield)");
+        const double floor_between = 0.5 * (1000.0 / ((m0 * 100 + m1 * 100) / 200) + 1000.0 / m1);
+        const auto [ranked2, refused2] = run_decode(floor_between, spans);
+        check(ranked2.empty() && refused_with(refused2, "decode floor"),
+              "the floor binds the slowest interval, not just the average");
+      }
+    }
+    {  // Gapped decode intervals refuse.
+      plan::RankInputs in;
+      in.speed = test_speed();
+      in.workload.prompt_rows = 0;
+      in.workload.remaining_decode = 200;
+      in.workload.decode_rows = 1;
+      in.cpu_threads = 8;
+      const plan::Placement p = make_placement(1, interfaces::PrefillOrder::pass_by_pass,
+                                              interfaces::ColdExpertPath::gpu_reads_ram);
+      auto ivs = llama_intervals(1, 0, 200, 1, 1.0, {{100, 1.0}, {100, 1.0}});
+      ivs[1].context_begin = 101;
+      ivs[1].context_end = 201;
+      for (auto& lw : ivs[1].layers) lw.context_pos = 101;
+      in.candidates.push_back(make_quote("g", p, p, {}, std::move(ivs)));
+      std::vector<plan::RejectedCandidate> refused;
+      check(plan::rank_candidates(in, &refused).empty() && refused_with(refused, "gapped"),
+            "a gapped decode span refuses");
+    }
+  }
+
+  {  // B2: a reverse-listed dependency still finishes producer-first: 20 ms
+    // CPU producer after a 10 ms GPU consumer prices exactly 30 ms.
+    auto hand_layers = [] {
+      interfaces::LayerWork w;
+      w.layer_index = 0;
+      w.rows = 64;
+      w.context_pos = 0;
+      interfaces::WorkStage consumer;
+      consumer.stage_id = "gpu_consumer";
+      consumer.device = interfaces::WorkStage::Device::gpu;
+      consumer.bytes = 4e8 * 10.0;  // 10 ms on the test VRAM rate
+      consumer.depends_on = {1};     // listed first, produced second
+      interfaces::WorkStage producer;
+      producer.stage_id = "cpu_producer";
+      producer.device = interfaces::WorkStage::Device::cpu;
+      producer.bytes = 3e7 * 20.0;  // 20 ms on the test RAM rate
+      w.stages = {consumer, producer};
+      return w;
+    };
+    plan::RankInputs in;
+    in.speed = test_speed();
+    in.workload.prompt_rows = 64;
+    in.cpu_threads = 8;
+    plan::Placement p = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
+                                       interfaces::ColdExpertPath::gpu_reads_ram);
+    plan::PassWorkQuote pass;
+    pass.context_pos = 0;
+    pass.rows = 64;
+    pass.layers = {hand_layers()};
+    in.candidates.push_back(make_quote("rev", p, p, {std::move(pass)}, {}, 1, "qr", std::nullopt));
+    const auto ranked = plan::rank_candidates(in);
+    check(ranked.size() == 1, "reverse-listed dependency ranks");
+    if (ranked.size() == 1)
+      check(near(*ranked[0].prefill_ms, 30.0, 1e-9),
+            "a 20 ms CPU producer listed after a 10 ms GPU consumer finishes at exactly 30 ms");
+  }
+
+  {  // B2: a cyclic stage graph refuses.
+    interfaces::LayerWork w;
+    w.layer_index = 0;
+    w.rows = 64;
+    w.context_pos = 0;
+    interfaces::WorkStage a, b;
+    a.stage_id = "a";
+    a.device = interfaces::WorkStage::Device::gpu;
+    a.bytes = 1e6;
+    a.depends_on = {1};
+    b.stage_id = "b";
+    b.device = interfaces::WorkStage::Device::gpu;
+    b.bytes = 1e6;
+    b.depends_on = {0};
+    w.stages = {a, b};
+    plan::RankInputs in;
+    in.speed = test_speed();
+    in.workload.prompt_rows = 64;
+    in.cpu_threads = 8;
+    const plan::Placement p = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
+                                            interfaces::ColdExpertPath::gpu_reads_ram);
+    plan::PassWorkQuote pass;
+    pass.context_pos = 0;
+    pass.rows = 64;
+    pass.layers = {w};
+    in.candidates.push_back(make_quote("cyc", p, p, {std::move(pass)}, {}, 1, "qc", std::nullopt));
+    std::vector<plan::RejectedCandidate> refused;
+    check(plan::rank_candidates(in, &refused).empty() && refused_with(refused, "cycle detected"),
+          "a cyclic stage graph refuses");
+  }
+
+  {  // B2: cross-pass KV visibility: pass 1 attention waits for pass 0's
+    // kv_writeback, never reading KV before pass 0 writes it.
+    auto pass_layers = [&](int pass, bool slow_writeback) {
+      interfaces::LayerWork w;
+      w.layer_index = 0;
+      w.rows = 64;
+      w.context_pos = pass * 64;
+      if (pass == 0) {
+        interfaces::WorkStage kv;
+        kv.stage_id = "kv_writeback";
+        kv.device = interfaces::WorkStage::Device::pcie_d2h;
+        kv.bytes = slow_writeback ? 1.6e9 : 1e3;  // ~100 ms vs ~0 ms
+        kv.needs_copy_start = true;
+        w.stages = {kv};
+      } else {
+        interfaces::WorkStage qkv, cpu;
+        qkv.stage_id = "attn_qkv";
+        qkv.device = interfaces::WorkStage::Device::gpu;
+        qkv.bytes = 1e3;
+        cpu.stage_id = "attn_cpu";
+        cpu.device = interfaces::WorkStage::Device::cpu;
+        cpu.bytes = 3e7 * 50.0;  // 50 ms on the CPU timeline
+        w.stages = {qkv, cpu};
+      }
+      return w;
+    };
+    auto run_two_pass = [&](bool slow) {
+      plan::RankInputs in;
+      in.speed = test_speed();
+      in.workload.prompt_rows = 128;
+      in.cpu_threads = 8;
+      std::vector<plan::PassWorkQuote> passes;
+      for (int k = 0; k < 2; ++k) {
+        plan::PassWorkQuote pass;
+        pass.context_pos = k * 64;
+        pass.rows = 64;
+        pass.layers = {pass_layers(k, slow)};
+        passes.push_back(std::move(pass));
+      }
+      plan::Placement pc = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
+                                          interfaces::ColdExpertPath::gpu_reads_ram);
+      in.candidates.push_back(make_quote("kv", pc, pc, std::move(passes), {}, 1, "qk", std::nullopt));
+      return plan::rank_candidates(in);
+    };
+    const auto fast = run_two_pass(false);
+    const auto slow = run_two_pass(true);
+    check(fast.size() == 1 && slow.size() == 1, "two-pass KV quotes rank");
+    if (fast.size() == 1 && slow.size() == 1)
+      check(*slow[0].prefill_ms > *fast[0].prefill_ms + 90.0,
+            "pass 1 attention waits for pass 0 kv_writeback");
+  }
+
+  {  // B2: streamed weights with unknown or zero buffer_count refuse.
+    auto run_buf = [&](std::optional<int> buf) {
+      plan::RankInputs in;
+      in.speed = test_speed();
+      in.workload.prompt_rows = 64;
+      in.cpu_threads = 8;
+      const plan::Placement p = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
+                                              interfaces::ColdExpertPath::gpu_reads_ram);
+      in.candidates.push_back(make_quote("s", p, p, llama_passes(1, 64, 64, 0, true), {}, 1, "qb", buf));
+      std::vector<plan::RejectedCandidate> refused;
+      const auto ranked = plan::rank_candidates(in, &refused);
+      return std::pair(ranked, refused);
+    };
+    const auto [r0, f0] = run_buf(std::nullopt);
+    check(r0.empty() && refused_with(f0, "buffer_count"), "nullopt buffer_count refuses streamed weights");
+    const auto [r1, f1] = run_buf(0);
+    check(r1.empty() && refused_with(f1, "buffer_count"), "zero buffer_count refuses streamed weights");
+    const auto [r2, f2] = run_buf(2);
+    check(r2.size() == 1, "an engaged buffer_count ranks");
+  }
 
   {  // 1. Wide prefill picks layer_by_layer vertical streaming.
     plan::RankInputs in;
@@ -225,12 +637,12 @@ int main(int argc, char** argv) {
     in.workload.prompt_rows = 4096;
     in.workload.remaining_decode = 0;
     in.cpu_threads = 8;
-    const plan::Placement pbp = make_placement(1024, interfaces::PassOrder::pass_by_pass,
-                                               interfaces::ColdPath::gpu_reads_ram);
-    const plan::Placement lbl = make_placement(1024, interfaces::PassOrder::layer_by_layer,
-                                               interfaces::ColdPath::gpu_reads_ram);
-    in.candidates.push_back(make_quote("pbp", pbp, pbp, llama_layers(2, 1024, 0, 1024, true), {}));
-    in.candidates.push_back(make_quote("lbl", lbl, lbl, llama_layers(2, 1024, 0, 1024, true), {}));
+    const plan::Placement pbp = make_placement(1024, interfaces::PrefillOrder::pass_by_pass,
+                                               interfaces::ColdExpertPath::gpu_reads_ram);
+    const plan::Placement lbl = make_placement(1024, interfaces::PrefillOrder::layer_by_layer,
+                                               interfaces::ColdExpertPath::gpu_reads_ram);
+    in.candidates.push_back(make_quote("pbp", pbp, pbp, llama_passes(2, 4096, 1024, 0, true), {}));
+    in.candidates.push_back(make_quote("lbl", lbl, lbl, llama_passes(2, 4096, 1024, 0, true), {}));
     const auto ranked = plan::rank_candidates(in);
     check(ranked.size() == 2, "wide streamed prefill ranks both orders");
     if (ranked.size() == 2) {
@@ -251,23 +663,37 @@ int main(int argc, char** argv) {
     in.workload.tokens_per_round = 1;
     in.cpu_threads = 8;
     interfaces::ExpertRowCounts routing = interfaces::ExpertRowCounts::uniform_estimate(2, 8, 1.0, 2);
+    routing.counted_by = interfaces::BytesCountedBy::measurement;  // router-measured counts
     auto decode_layers = [&](bool streamed) {
       std::vector<interfaces::LayerWork> out;
       for (int l = 0; l < 2; ++l) {
-        auto li = layer_input(l, 1, 1024, 1, streamed, &routing);
-        li.placement.cold_path = interfaces::ColdPath::cpu;
+        auto li = layer_input(l, 1, 0, 1, streamed, &routing);
+        li.placement.cold_path = interfaces::ColdExpertPath::cpu;
         li.placement.gpu_experts = {0, 1, 2, 3};
         li.placement.cold_expert_indices = {4, 5, 6, 7};
-        out.push_back(models::qwen4exp::qwen4exp_layer_work(li, moe_dims()));
+        li.placement.weight_upload_bytes = streamed ? std::optional<double>(moe_upload_bytes()) : std::nullopt;
+        interfaces::LayerWork w = models::build_layer_work(li, moe_dims());
+        // Decode interval layers carry the interval's context position.
+        w.context_pos = 0;
+        w.rows = 1;
+        out.push_back(std::move(w));
       }
       return out;
     };
-    const plan::Placement res = make_placement(1, interfaces::PassOrder::pass_by_pass,
-                                               interfaces::ColdPath::cpu);
-    const plan::Placement off = make_placement(1, interfaces::PassOrder::pass_by_pass,
-                                               interfaces::ColdPath::cpu);
-    plan::RankCandidateQuote a = make_quote("resident-cpu", res, res, {}, decode_layers(false), 1, "q1");
-    plan::RankCandidateQuote b = make_quote("streamed-cpu", off, off, {}, decode_layers(true), 1, "q2");
+    const plan::Placement res = make_placement(1, interfaces::PrefillOrder::pass_by_pass,
+                                               interfaces::ColdExpertPath::cpu);
+    const plan::Placement off = make_placement(1, interfaces::PrefillOrder::pass_by_pass,
+                                               interfaces::ColdExpertPath::cpu);
+    plan::DecodeIntervalQuote res_iv, off_iv;
+    res_iv.context_begin = 0;
+    res_iv.context_end = 512;
+    res_iv.decode_rows = 1;
+    res_iv.tokens_per_round = 1;
+    res_iv.layers = decode_layers(false);
+    off_iv = res_iv;
+    off_iv.layers = decode_layers(true);
+    plan::CandidateQuote a = make_quote("resident-cpu", res, res, {}, {res_iv}, 1, "q1");
+    plan::CandidateQuote b = make_quote("streamed-cpu", off, off, {}, {off_iv}, 1, "q2");
     in.candidates.push_back(a);
     in.candidates.push_back(b);
     const auto ranked = plan::rank_candidates(in);
@@ -277,7 +703,7 @@ int main(int argc, char** argv) {
     const auto* winner = find_id(ranked, "resident-cpu");
     check(winner && winner->ms_per_token > 0, "decode prices a positive ms_per_token");
     bool has_cpu_stage = false;
-    for (const auto& lw : a.decode.layers) {
+    for (const auto& lw : a.decode.decode_intervals[0].layers) {
       if (find_stage(lw, "moe_cpu")) has_cpu_stage = true;
     }
     check(has_cpu_stage, "resident-cpu prices its CPU experts (moe_cpu stage)");
@@ -290,12 +716,12 @@ int main(int argc, char** argv) {
       in.speed = test_speed();
       in.workload.prompt_rows = prompt_rows;
       in.cpu_threads = 8;
-      const plan::Placement res = make_placement(1024, interfaces::PassOrder::pass_by_pass,
-                                                 interfaces::ColdPath::gpu_reads_ram);
-      const plan::Placement off = make_placement(1024, interfaces::PassOrder::pass_by_pass,
-                                                 interfaces::ColdPath::cpu);
-      plan::RankCandidateQuote r = make_quote("resident", res, res, llama_layers(2, 1024, 0, 1024, false), {});
-      plan::RankCandidateQuote o = make_quote("offloaded", off, off, llama_layers(2, 1024, 0, 1024, true), {});
+      const plan::Placement res = make_placement(1024, interfaces::PrefillOrder::pass_by_pass,
+                                                 interfaces::ColdExpertPath::gpu_reads_ram);
+      const plan::Placement off = make_placement(1024, interfaces::PrefillOrder::pass_by_pass,
+                                                 interfaces::ColdExpertPath::cpu);
+      plan::CandidateQuote r = make_quote("resident", res, res, llama_passes(2, prompt_rows, 1024, 0, false), {});
+      plan::CandidateQuote o = make_quote("offloaded", off, off, llama_passes(2, prompt_rows, 1024, 0, true), {});
       r.prefill.fits = resident_fits;
       in.candidates.push_back(r);
       in.candidates.push_back(o);
@@ -314,13 +740,19 @@ int main(int argc, char** argv) {
     in.speed = test_speed();
     in.workload.prompt_rows = 1024;
     in.cpu_threads = 8;
-    const plan::Placement p = make_placement(1024, interfaces::PassOrder::pass_by_pass,
-                                             interfaces::ColdPath::gpu_reads_ram);
+    const plan::Placement p = make_placement(1024, interfaces::PrefillOrder::pass_by_pass,
+                                             interfaces::ColdExpertPath::gpu_reads_ram);
     auto layers = llama_layers(1, 1024, 0, 1024, true);
     const interfaces::WorkStage* up = find_stage(layers[0], "weight_upload");
     const interfaces::WorkStage* front = find_stage(layers[0], "attn_qkv");
     check(up && front, "streamed layer has an upload and a front stage");
-    in.candidates.push_back(make_quote("streamed", p, p, std::move(layers), {}));
+    in.candidates.push_back(make_quote("streamed", p, p, [&] {
+      plan::PassWorkQuote pass;
+      pass.context_pos = 0;
+      pass.rows = 1024;
+      pass.layers = std::move(layers);
+      return std::vector<plan::PassWorkQuote>{std::move(pass)};
+    }(), {}));
     const auto ranked = plan::rank_candidates(in);
     check(ranked.size() == 1, "single streamed layer ranks");
     if (ranked.size() == 1 && up && front) {
@@ -331,11 +763,12 @@ int main(int argc, char** argv) {
     }
   }
 
-  {  // 5. Host memory contention: CPU compute, PCIe copies, and host staging
-    // share one host-RAM timeline while the concurrent rate is unknown.
+  {  // 5. Host memory contention: unknown serializes; numeric B_conc shares.
     auto contended_layers = [] {
       interfaces::LayerWork w;
       w.layer_index = 0;
+      w.rows = 256;
+      w.context_pos = 0;
       auto add = [&](const char* id, interfaces::WorkStage::Device dev, double bytes, double flops) {
         interfaces::WorkStage s;
         s.stage_id = id;
@@ -347,8 +780,8 @@ int main(int argc, char** argv) {
         return int(w.stages.size()) - 1;
       };
       const int front = add("front", interfaces::WorkStage::Device::gpu, 1e3, 1e6);
-      const int a = add("x_d2h", interfaces::WorkStage::Device::pcie_d2h, 1.6e8, 0);
-      const int b = add("x_cpu", interfaces::WorkStage::Device::cpu, 0, 4e9);
+      const int a = add("x_d2h", interfaces::WorkStage::Device::pcie_d2h, 3e8, 0);
+      const int b = add("x_cpu", interfaces::WorkStage::Device::cpu, 3e8, 4e9);
       const int m = add("x_merge", interfaces::WorkStage::Device::gpu, 0, 0);
       w.stages[size_t(a)].depends_on.push_back(front);
       w.stages[size_t(b)].depends_on.push_back(front);
@@ -362,40 +795,57 @@ int main(int argc, char** argv) {
       in.speed = std::move(speed);
       in.workload.prompt_rows = 256;
       in.cpu_threads = 8;
-      plan::Placement p = make_placement(256, interfaces::PassOrder::pass_by_pass,
-                                         interfaces::ColdPath::gpu_reads_ram);
-      std::vector<interfaces::LayerWork> layers{contended_layers()};
-      in.candidates.push_back(make_quote("contended", p, p, std::move(layers), {}));
+      plan::Placement p = make_placement(256, interfaces::PrefillOrder::pass_by_pass,
+                                         interfaces::ColdExpertPath::gpu_reads_ram);
+      plan::PassWorkQuote pass;
+      pass.context_pos = 0;
+      pass.rows = 256;
+      pass.layers = {contended_layers()};
+      in.candidates.push_back(make_quote("contended", p, p, {std::move(pass)}, {}, 1, "qx", std::nullopt));
       return plan::rank_candidates(in);
     };
     const auto shared = run_with(test_speed());
-    plan::SpeedTable known = test_speed();
-    known.concurrent_ram_bytes_per_ms.value = 3e7;
-    known.concurrent_ram_bytes_per_ms.counted_by = plan::TimeCountedBy::measurement;
-    const auto separate = run_with(known);
-    check(shared.size() == 1 && separate.size() == 1, "contention fixture ranks under both tables");
-    if (shared.size() == 1 && separate.size() == 1) {
-      // Shared: 10.001 (copy) + 10 (cpu) serial; separate: max of the two.
-      check(*shared[0].prefill_ms >= 20.0, "unknown concurrent rate serializes host-RAM users strictly");
-      check(*separate[0].prefill_ms <= 11.0, "known concurrent rate lets CPU compute overlap the copy");
-      check(*shared[0].prefill_ms > *separate[0].prefill_ms + 5.0, "contention is modeled, not assumed away");
+    plan::SpeedTable low = test_speed();
+    low.concurrent_ram_bytes_per_ms.value = 2.3e7;
+    low.concurrent_ram_bytes_per_ms.counted_by = plan::TimeCountedBy::measurement;
+    const auto slowed = run_with(low);
+    plan::SpeedTable high = test_speed();
+    high.concurrent_ram_bytes_per_ms.value = 4.6e7;
+    high.concurrent_ram_bytes_per_ms.counted_by = plan::TimeCountedBy::measurement;
+    const auto overlapped = run_with(high);
+    check(shared.size() == 1 && slowed.size() == 1 && overlapped.size() == 1,
+          "contention fixture ranks under all three tables");
+    if (shared.size() == 1 && slowed.size() == 1 && overlapped.size() == 1) {
+      check(*shared[0].prefill_ms >= 28.0, "unknown concurrent rate serializes host-RAM users strictly");
+      check(*slowed[0].prefill_ms < *shared[0].prefill_ms - 1.0, "low numeric B_conc slows contention");
+      check(*overlapped[0].prefill_ms < *slowed[0].prefill_ms - 0.5,
+            "high numeric B_conc overlaps where the low one contends");
+      check(*overlapped[0].prefill_ms <= 19.5, "high numeric B_conc covers the combined demand");
     }
   }
 
-  {  // 6. Anti-flap: (a) short requests never switch, (b) a mid-request
-    // bucket crossing switches once, (c) no switch back afterwards, with no
-    // double-deducted return cost.
-    const plan::SwitchEval short_req = plan::evaluate_switch(10.0, 9.0, 5.0, 0.0, 1.0);
-    check(!short_req.should_switch && short_req.conservative_net_saving < 0, "(a) a short request does not switch");
-    const plan::SwitchEval crossing = plan::evaluate_switch(100.0, 60.0, 5.0, 2.0, 3.0);
-    check(crossing.should_switch && near(crossing.conservative_net_saving, 30.0),
+  {  // 6. Anti-flap with an explicit remaining stretch and validated inputs.
+    const plan::SwitchEval short_req = plan::evaluate_switch(10, 10.0, 9.0, 5.0, 0.0, 1.0);
+    check(short_req.valid && !short_req.should_switch && short_req.conservative_net_saving < 0,
+          "(a) a short request does not switch");
+    const plan::SwitchEval crossing = plan::evaluate_switch(100, 100.0, 60.0, 5.0, 2.0, 3.0);
+    check(crossing.valid && crossing.should_switch && near(crossing.conservative_net_saving, 30.0),
           "(b) a mid-request bucket crossing switches once");
-    // The switch already hands VRAM back inside switch_ms: incremental is zero.
-    const plan::SwitchEval no_double = plan::evaluate_switch(100.0, 60.0, 5.0, 0.0, 3.0);
-    check(no_double.should_switch && near(no_double.conservative_net_saving, 32.0),
+    const plan::SwitchEval no_double = plan::evaluate_switch(100, 100.0, 60.0, 5.0, 0.0, 3.0);
+    check(no_double.valid && no_double.should_switch && near(no_double.conservative_net_saving, 32.0),
           "(c) the return inside switch_ms is never deducted twice");
-    const plan::SwitchEval back = plan::evaluate_switch(60.0, 100.0, 5.0, 2.0, 3.0);
-    check(!back.should_switch, "(c) no switch back afterwards");
+    const plan::SwitchEval back = plan::evaluate_switch(100, 60.0, 100.0, 5.0, 2.0, 3.0);
+    check(back.valid && !back.should_switch, "(c) no switch back afterwards");
+    // A negative estimate_error_ms never makes a losing switch pass.
+    const plan::SwitchEval neg_err = plan::evaluate_switch(100, 10.0, 9.0, 5.0, 0.0, -10.0);
+    check(!neg_err.valid && !neg_err.should_switch, "a negative estimate_error_ms invalidates, never passes");
+    const plan::SwitchEval neg_stay = plan::evaluate_switch(100, -1.0, 9.0, 5.0, 0.0, 1.0);
+    check(!neg_stay.valid && !neg_stay.should_switch, "a negative stay_ms invalidates");
+    const plan::SwitchEval no_stretch = plan::evaluate_switch(0, 100.0, 60.0, 5.0, 2.0, 3.0);
+    check(!no_stretch.valid && !no_stretch.should_switch, "a non-positive remaining_tokens invalidates");
+    const plan::SwitchEval nan_in = plan::evaluate_switch(100, 100.0, 60.0, 5.0, 2.0,
+                                                          std::numeric_limits<double>::quiet_NaN());
+    check(!nan_in.valid && !nan_in.should_switch, "a non-finite input invalidates");
   }
 
   {  // 7. Unknown required costs refuse as incomplete estimates, never ranked.
@@ -404,24 +854,21 @@ int main(int argc, char** argv) {
       in.speed = std::move(speed);
       in.workload.prompt_rows = 1024;
       in.cpu_threads = 8;
-      plan::Placement p = make_placement(1024, interfaces::PassOrder::pass_by_pass,
-                                         interfaces::ColdPath::gpu_reads_ram);
-      // A CPU attention segment, so the merge/sync path is priced too.
+      plan::Placement p = make_placement(1024, interfaces::PrefillOrder::pass_by_pass,
+                                         interfaces::ColdExpertPath::gpu_reads_ram);
       auto li = layer_input(0, 1024, 0, 1024, true);
       li.placement.cpu_kv_begin = 0;
       li.placement.cpu_kv_end = 512;
-      std::vector<interfaces::LayerWork> layers{models::llama::llama_layer_work(li, llama_dims())};
-      plan::RankCandidateQuote q = make_quote("needs-cost", p, p, std::move(layers), {});
+      std::vector<interfaces::LayerWork> layers{models::build_layer_work(li, llama_dims())};
+      plan::CandidateQuote q = make_quote("needs-cost", p, p, [&] {
+        plan::PassWorkQuote pass;
+        pass.context_pos = 0;
+        pass.rows = 1024;
+        pass.layers = std::move(layers);
+        return std::vector<plan::PassWorkQuote>{std::move(pass)};
+      }(), {});
       if (graph_switch) {
-        plan::SwitchEdgeQuote e;
-        e.feasible = true;
-        e.from_placement = p;
-        e.to_placement = p;
-        e.capacity_known = true;
-        e.coexistence_peak_bytes = 0ULL;
-        e.download_bytes = 0ULL;
-        e.upload_bytes = 0ULL;
-        e.return_bytes = 0ULL;
+        plan::SwitchEdgeQuote e = zero_edge(p, p);
         e.needs_graph_capture = true;
         q.current_to_prefill = e;
         in.has_current = true;
@@ -455,117 +902,30 @@ int main(int argc, char** argv) {
     }
   }
 
-  {  // 9. BestCandidateTable / pick_candidate: lookup, invalidation, steps,
-    // zero heap allocations, and no full scan.
-    auto scored = [](const std::string& id, int rows, double sw, double dec, double pre) {
-      plan::OffloadCandidate c;
-      c.candidate_id = id;
-      c.quote_epoch = 7;
-      c.quote_id = id;
-      c.rows_per_pass = rows;
-      c.switch_ms = sw;
-      c.decode_ms = dec;
-      c.prefill_ms = pre;
-      c.whole_ms = sw + dec + pre;
-      return c;
-    };
-    // A: fixed 10, per-row 0.05. B: fixed 30, per-row 0.01 (build rows 1024).
-    std::vector<plan::OffloadCandidate> ranked{scored("B", 1024, 10.0, 20.0, 10.24),
-                                               scored("A", 256, 4.0, 6.0, 51.2)};
-    for (int i = 0; i < 100; ++i) ranked.push_back(scored("F" + std::to_string(i), 256, 500.0, 500.0, 500.0));
-    plan::RankInputs in;
-    in.speed = test_speed();
-    in.workload.prompt_rows = 1024;
-    in.workload.remaining_decode = 128;
-    in.gates.min_tokens_per_second = 50;
-    in.cpu_threads = 8;
-    plan::BestCandidateTable table = plan::build_best_candidate_table(ranked, in, 1024, 8192);
-    check(table.valid, "table builds from a ranking");
-    const uint64_t table_ver = test_speed().version;
-    auto query = [&](int prompt, double min_tok_s) {
-      plan::PickQuery q;
-      q.workload = in.workload;
-      q.workload.prompt_rows = prompt;
-      q.gates = in.gates;
-      q.gates.min_tokens_per_second = min_tok_s;
-      q.has_current = in.has_current;
-      q.current_placement = in.current_placement;
-      q.speed_table_version = table_ver;
-      q.quote_epoch = 7;
-      return q;
-    };
-    {
-      const plan::PickResult r = plan::pick_candidate(table, query(1024, 50));
-      check(r.valid, "lookup at the build workload is valid");
-      const auto* e = plan::pick_entry(table, r);
-      check(e && e->candidate_id == "B", "lookup at build rows picks the cheapest (B)");
-      check(r.steps_taken <= plan::kPickMaxSteps, "fixed bounded step count");
-      check(r.quote_epoch == 7, "pick returns the winning epoch");
-      check(r.quote_id == "B", "pick returns a non-empty string_view quote_id into the winning entry");
-    }
-    {  // Crossing buckets: cheap-fixed A wins short, cheap-scaling B wins long.
-      const plan::PickResult short_r = plan::pick_candidate(table, query(256, 50));
-      const plan::PickResult long_r = plan::pick_candidate(table, query(2048, 50));
-      const auto* se = plan::pick_entry(table, short_r);
-      const auto* le = plan::pick_entry(table, long_r);
-      check(short_r.valid && se && se->candidate_id == "A", "short prompt crosses to A inside its bucket");
-      check(long_r.valid && le && le->candidate_id == "B", "long prompt crosses to B inside its bucket");
-    }
-    {
-      plan::PickQuery q = query(1024, 50);
-      q.speed_table_version = 43;
-      check(!plan::pick_candidate(table, q).valid, "a new speed-table version invalidates the table");
-      q = query(1024, 50);
-      q.quote_epoch = 8;
-      check(!plan::pick_candidate(table, q).valid, "a new quote epoch invalidates the table");
-      q = query(1024, 50);
-      q.has_current = true;
-      check(!plan::pick_candidate(table, q).valid, "a changed current placement invalidates the table");
-      q = query(1024, 50);
-      q.workload.remaining_decode = 64;
-      check(!plan::pick_candidate(table, q).valid, "a changed workload remainder invalidates the table");
-    }
-    {
-      g_count_allocs = true;
-      g_alloc_count = 0;
-      const plan::PickResult r = plan::pick_candidate(table, query(1024, 50));
-      const int allocs = g_alloc_count;
-      g_count_allocs = false;
-      check(r.valid && allocs == 0, "pick_candidate performs zero heap allocations");
-      check(r.steps_taken <= plan::kPickMaxSteps, "no full scan: 102 ranked entries, bounded steps");
-    }
-  }
-
-  {  // 11. measured_stage_ms: context matching, whole-layer counting, gaps.
+  {  // B4: strict sample matching: phase, precision, kernel, boundary,
+    // placement, ranges, and layer must ALL agree; an empty timing_boundary
+    // never matches.
     auto run_with_samples = [&](plan::SpeedTable speed) {
       plan::RankInputs in;
       in.speed = std::move(speed);
       in.workload.prompt_rows = 256;
       in.workload.reused_prefix = 5000;
       in.cpu_threads = 8;
-      plan::Placement p = make_placement(256, interfaces::PassOrder::pass_by_pass,
-                                         interfaces::ColdPath::gpu_reads_ram);
-      in.candidates.push_back(make_quote("m", p, p, llama_layers(1, 256, 5000, 256, false), {}));
+      plan::Placement p = make_placement(256, interfaces::PrefillOrder::pass_by_pass,
+                                         interfaces::ColdExpertPath::gpu_reads_ram);
+      in.candidates.push_back(make_quote("m", p, p, llama_passes(1, 256, 256, 5000, false), {}));
       std::vector<plan::RejectedCandidate> refused;
       std::vector<plan::WiderIsSlower> anomalies;
       auto ranked = plan::rank_candidates(in, &refused, &anomalies);
       return std::tuple(ranked, refused, anomalies);
     };
     const std::string pkey = plan::placement_key(
-        make_placement(256, interfaces::PassOrder::pass_by_pass, interfaces::ColdPath::gpu_reads_ram));
+        make_placement(256, interfaces::PrefillOrder::pass_by_pass, interfaces::ColdExpertPath::gpu_reads_ram));
     // (a) A short-context sample never replaces a long-context stage.
     plan::SpeedTable short_sample = test_speed();
     {
-      plan::MeasuredStageSample s;
-      s.placement_key = pkey;
-      s.device = interfaces::WorkStage::Device::gpu;
-      s.min_context_pos = 0;
-      s.max_context_pos = 1000;
-      s.min_rows = 1;
-      s.max_rows = 4096;
-      s.covered_stages = {"attn_gpu"};
-      s.ms = 0.001;
-      s.sample_count = 4;
+      plan::MeasuredStageSample s = stage_sample(interfaces::WorkStage::Device::gpu, "attn_gpu", 0, pkey,
+                                                 plan::WorkPhase::prefill, 0, 1000, 1, 4096, 0.001);
       short_sample.measured_stage_ms.push_back(s);
     }
     const auto [short_ranked, short_refused, short_anomalies] = run_with_samples(short_sample);
@@ -574,185 +934,431 @@ int main(int argc, char** argv) {
     if (short_ranked.size() == 1 && bare_ranked.size() == 1)
       check(near(*short_ranked[0].prefill_ms, *bare_ranked[0].prefill_ms, 1e-9),
             "(a) a short-context sample does NOT replace a long-context stage");
-    // (b) A whole-layer sample declaring its covered stages counts ONCE.
-    plan::SpeedTable whole_sample = test_speed();
-    {
-      plan::MeasuredStageSample s;
-      s.placement_key = pkey;
-      s.device = interfaces::WorkStage::Device::gpu;
-      s.min_context_pos = 4000;
-      s.max_context_pos = 6000;
-      s.min_rows = 1;
-      s.max_rows = 4096;
-      s.layer_index = 0;
-      s.covered_stages = {"attn_qkv", "attn_gpu", "attn_o", "kv_writeback", "ffn"};
-      s.ms = 0.01;
-      s.sample_count = 8;
-      whole_sample.measured_stage_ms.push_back(s);
+    // (b) Empty-boundary, wrong-phase, wrong-precision, wrong-kernel, and
+    // wrong-layer samples never match either.
+    for (const char* name : {"empty-boundary", "wrong-phase", "wrong-precision", "wrong-kernel", "wrong-layer"}) {
+      plan::SpeedTable s = test_speed();
+      plan::MeasuredStageSample m = stage_sample(interfaces::WorkStage::Device::gpu, "attn_gpu", 0, pkey,
+                                                 plan::WorkPhase::prefill, 4000, 6000, 1, 4096, 0.001);
+      if (std::strcmp(name, "empty-boundary") == 0) {
+        m.timing_boundary.clear();
+      } else if (std::strcmp(name, "wrong-phase") == 0) {
+        m.phase = plan::WorkPhase::decode;
+      } else if (std::strcmp(name, "wrong-precision") == 0) {
+        m.precision = FLYX_DT_F32;
+      } else if (std::strcmp(name, "wrong-kernel") == 0) {
+        m.kernel = "other";
+      } else {
+        m.layer_index = 3;
+      }
+      s.measured_stage_ms.push_back(m);
+      const auto [r, f, a] = run_with_samples(s);
+      check(r.size() == 1 && near(*r[0].prefill_ms, *bare_ranked[0].prefill_ms, 1e-9),
+            std::string("(b) a ") + name + " sample never matches");
     }
-    const auto [whole_ranked, whole_refused, whole_anomalies] = run_with_samples(whole_sample);
+  }
+
+  {  // B4: whole-layer replacement is strict, convex, and footprint-real; a
+    // formula-vs-measurement gap records an anomaly while ranking the sample.
+    auto run_with_samples = [&](plan::SpeedTable speed) {
+      plan::RankInputs in;
+      in.speed = std::move(speed);
+      in.workload.prompt_rows = 256;
+      in.workload.reused_prefix = 5000;
+      in.cpu_threads = 8;
+      plan::Placement p = make_placement(256, interfaces::PrefillOrder::pass_by_pass,
+                                         interfaces::ColdExpertPath::gpu_reads_ram);
+      in.candidates.push_back(make_quote("m", p, p, llama_passes(1, 256, 256, 5000, false), {}));
+      std::vector<plan::WiderIsSlower> anomalies;
+      auto ranked = plan::rank_candidates(in, nullptr, &anomalies);
+      return std::pair(ranked, anomalies);
+    };
+    const std::string pkey = plan::placement_key(
+        make_placement(256, interfaces::PrefillOrder::pass_by_pass, interfaces::ColdExpertPath::gpu_reads_ram));
+    // (a) A whole-layer sample declaring its stages counts ONCE, with
+    // an explicit non-empty boundary.
+    plan::SpeedTable whole_sample = test_speed();
+    whole_sample.measured_stage_ms.push_back(whole_layer_sample(
+        "layer_body", 0, pkey, plan::WorkPhase::prefill, 4000, 6000, 1, 4096, 0.01,
+        {"attn_qkv", "attn_gpu", "attn_o", "kv_writeback", "ffn"}));
+    const auto [whole_ranked, whole_anomalies] = run_with_samples(whole_sample);
+    const auto [bare_ranked, bare_anomalies] = run_with_samples(test_speed());
     check(whole_ranked.size() == 1, "whole-layer sample still ranks");
     if (whole_ranked.size() == 1 && bare_ranked.size() == 1) {
       check(near(*whole_ranked[0].prefill_ms, 0.01, 1e-9),
-            "(b) a whole-layer sample is counted ONCE, never added on top of covered stages");
+            "(a) a whole-layer sample is counted ONCE, never added on top of its stages");
       check(*whole_ranked[0].prefill_ms < *bare_ranked[0].prefill_ms,
-            "(b) the measurement replaces the covered formula sum");
+            "(a) the measurement replaces the formula sum over the listed stages");
     }
-    // (c) A formula-vs-measurement gap records an anomaly; ranking uses it.
-    plan::SpeedTable gap_sample = test_speed();
+    // (b) A non-convex listed set ignores the replacement: formula stands.
     {
-      plan::MeasuredStageSample s;
-      s.placement_key = pkey;
-      s.device = interfaces::WorkStage::Device::gpu;
-      s.min_context_pos = 4000;
-      s.max_context_pos = 6000;
-      s.min_rows = 1;
-      s.max_rows = 4096;
-      s.layer_index = 0;
-      s.covered_stages = {"attn_gpu"};
-      s.ms = 0.001;
-      s.sample_count = 8;
-      gap_sample.measured_stage_ms.push_back(s);
+      interfaces::LayerWork w;
+      w.layer_index = 0;
+      w.rows = 256;
+      w.context_pos = 5000;
+      auto add = [&](const char* id, double bytes, std::vector<int> deps = {}) {
+        interfaces::WorkStage s;
+        s.stage_id = id;
+        s.device = interfaces::WorkStage::Device::gpu;
+        s.precision = FLYX_DT_BF16;
+        s.bytes = bytes;
+        s.depends_on = std::move(deps);
+        w.stages.push_back(s);
+      };
+      add("a", 4e8 * 2.0);          // 2 ms
+      add("x", 4e8 * 3.0, {0});     // 3 ms, between a and b
+      add("b", 4e8 * 4.0, {1});     // 4 ms
+      plan::SpeedTable s = test_speed();
+      s.measured_stage_ms.push_back(whole_layer_sample("layer_body", 0, pkey, plan::WorkPhase::prefill, 4000,
+                                                     6000, 1, 4096, 0.001, {"a", "b"}));
+      plan::RankInputs in;
+      in.speed = std::move(s);
+      in.workload.prompt_rows = 256;
+      in.workload.reused_prefix = 5000;
+      in.cpu_threads = 8;
+      plan::Placement p = make_placement(256, interfaces::PrefillOrder::pass_by_pass,
+                                         interfaces::ColdExpertPath::gpu_reads_ram);
+      plan::PassWorkQuote pass;
+      pass.context_pos = 5000;
+      pass.rows = 256;
+      pass.layers = {w};
+      in.candidates.push_back(make_quote("nc", p, p, {std::move(pass)}, {}));
+      const auto ranked = plan::rank_candidates(in);
+      check(ranked.size() == 1 && near(*ranked[0].prefill_ms, 9.0, 1e-9),
+            "(b) a non-convex listed set ignores the replacement");
     }
-    const auto [gap_ranked, gap_refused, gap_anomalies] = run_with_samples(gap_sample);
-    check(gap_ranked.size() == 1 && !gap_anomalies.empty(), "(c) a formula gap records an anomaly");
+    // (c) The real resource footprint: a whole-layer block covering a CPU
+    // stage advances the CPU timeline too.
+    {
+      interfaces::LayerWork w;
+      w.layer_index = 0;
+      w.rows = 256;
+      w.context_pos = 5000;
+      auto add = [&](const char* id, interfaces::WorkStage::Device dev, double bytes) {
+        interfaces::WorkStage s;
+        s.stage_id = id;
+        s.device = dev;
+        s.precision = FLYX_DT_BF16;
+        s.bytes = bytes;
+        w.stages.push_back(s);
+      };
+      add("a", interfaces::WorkStage::Device::gpu, 4e8 * 1.0);
+      add("b", interfaces::WorkStage::Device::cpu, 3e7 * 50.0);
+      add("e", interfaces::WorkStage::Device::cpu, 3e7 * 1.0);  // no deps: only the footprint holds it
+      plan::SpeedTable s = test_speed();
+      plan::MeasuredStageSample m = whole_layer_sample("layer_body", 0, pkey, plan::WorkPhase::prefill, 4000, 6000,
+                                                       1, 4096, 10.0, {"a", "b"});
+      m.device = interfaces::WorkStage::Device::gpu;
+      s.measured_stage_ms.push_back(m);
+      plan::RankInputs in;
+      in.speed = std::move(s);
+      in.workload.prompt_rows = 256;
+      in.workload.reused_prefix = 5000;
+      in.cpu_threads = 8;
+      plan::Placement p = make_placement(256, interfaces::PrefillOrder::pass_by_pass,
+                                         interfaces::ColdExpertPath::gpu_reads_ram);
+      plan::PassWorkQuote pass;
+      pass.context_pos = 5000;
+      pass.rows = 256;
+      pass.layers = {w};
+      in.candidates.push_back(make_quote("fp", p, p, {std::move(pass)}, {}));
+      const auto ranked = plan::rank_candidates(in);
+      check(ranked.size() == 1 && *ranked[0].prefill_ms >= 10.99,
+            "(c) the whole-layer block advances every resource it touches");
+    }
+    // (d) A formula-vs-measurement gap records an anomaly; ranking uses it.
+    plan::SpeedTable gap_sample = test_speed();
+    gap_sample.measured_stage_ms.push_back(stage_sample(interfaces::WorkStage::Device::gpu, "attn_gpu", 0, pkey,
+                                                        plan::WorkPhase::prefill, 4000, 6000, 1, 4096, 0.001));
+    const auto [gap_ranked, gap_anomalies] = run_with_samples(gap_sample);
+    check(gap_ranked.size() == 1 && !gap_anomalies.empty(), "(d) a formula gap records an anomaly");
     if (!gap_anomalies.empty())
       check(gap_anomalies[0].is_formula_gap && gap_anomalies[0].stage_id == "attn_gpu",
-            "(c) the anomaly names the mismatching stage");
+            "(d) the anomaly names the mismatching stage");
     if (gap_ranked.size() == 1 && bare_ranked.size() == 1)
       check(*gap_ranked[0].prefill_ms < *bare_ranked[0].prefill_ms,
-            "(c) ranking uses the measurement, not the slower formula");
-  }
-
-  {  // 12. Changed source/resources after prefill issue a NEW (epoch,
-    // quote_id): remaining decode, switch peak, and return re-priced, gates
-    // re-checked, while the OLD quote stays completely unchanged.
-    plan::RankInputs in;
-    in.speed = test_speed();
-    in.workload.prompt_rows = 1024;
-    in.workload.remaining_decode = 256;
-    in.workload.decode_rows = 1;
-    in.workload.tokens_per_round = 1;
-    in.cpu_threads = 8;
-    in.gates.min_tokens_per_second = 10;  // both old decodes pass; the requote below fails it
-    const plan::Placement pre = make_placement(1024, interfaces::PassOrder::pass_by_pass,
-                                               interfaces::ColdPath::gpu_reads_ram);
-    const plan::Placement fast = make_placement(1, interfaces::PassOrder::pass_by_pass,
-                                                interfaces::ColdPath::gpu_reads_ram);
-    const plan::Placement slow = make_placement(1, interfaces::PassOrder::pass_by_pass,
-                                                interfaces::ColdPath::cpu);
-    plan::RankCandidateQuote old = make_quote("c", pre, fast, llama_layers(2, 1024, 0, 1024, false),
-                                          llama_layers(2, 1, 1024, 1, false), 1, "q1");
-    in.candidates.push_back(old);
-    const auto old_ranked = plan::rank_candidates(in);
-    check(old_ranked.size() == 1, "old quote ranks under the floor");
-    // Post-prefill: streamed, CPU-heavy decode under a new epoch.
-    plan::PhaseQuote new_decode;
-    new_decode.placement = slow;
-    new_decode.capacity_known = true;
-    new_decode.fits = true;
-    new_decode.buffer_count = 1;
+            "(d) ranking uses the measurement, not the slower formula");
+    // (e) A matching sample with an unpriceable formula still prices: the
+    // formula gap is skipped, never a refusal.
     {
-      interfaces::ExpertRowCounts routing = interfaces::ExpertRowCounts::uniform_estimate(2, 8, 1.0, 2);
-      for (int l = 0; l < 2; ++l) {
-        auto li = layer_input(l, 1, 2048, 1, true, &routing);
-        li.placement.cold_path = interfaces::ColdPath::cpu;
-        new_decode.layers.push_back(models::qwen4exp::qwen4exp_layer_work(li, moe_dims()));
+      plan::SpeedTable s = test_speed();
+      s.vram_bytes_per_ms.counted_by = plan::TimeCountedBy::unknown;  // the formula needs it, the samples do not
+      s.measured_stage_ms.push_back(stage_sample(interfaces::WorkStage::Device::gpu, "attn_gpu", 0, pkey,
+                                                 plan::WorkPhase::prefill, 4000, 6000, 1, 4096, 0.001));
+      plan::RankInputs in;
+      in.speed = std::move(s);
+      in.workload.prompt_rows = 256;
+      in.workload.reused_prefix = 5000;  // the pass covers [5000, 5256)
+      in.cpu_threads = 8;
+      plan::Placement p = make_placement(256, interfaces::PrefillOrder::pass_by_pass,
+                                         interfaces::ColdExpertPath::gpu_reads_ram);
+      // Every stage matches a sample (all of them GPU here), so the unknown
+      // VRAM rate poisons only the formula beside them: ranking uses the
+      // measurements and records no gap.
+      std::vector<plan::MeasuredStageSample> all;
+      auto layers = llama_layers(1, 256, 5000, 256, false);
+      for (const auto& st : layers[0].stages) {
+        if (st.device == interfaces::WorkStage::Device::gpu)
+          all.push_back(stage_sample(st.device, st.stage_id, 0, pkey, plan::WorkPhase::prefill, 4000, 6000, 1,
+                                     4096, 0.001));
       }
-    }
-    plan::SwitchEdgeQuote edge;
-    edge.feasible = true;
-    edge.from_placement = pre;
-    edge.to_placement = slow;
-    edge.capacity_known = true;
-    edge.coexistence_peak_bytes = 0ULL;
-    edge.download_bytes = 1ULL << 30;
-    edge.upload_bytes = 1ULL << 30;
-    edge.return_bytes = 1ULL << 30;
-    const plan::RankCandidateQuote fresh =
-        plan::requote_decode_after_prefill(old, std::move(new_decode), edge, 2, "q5");
-    check(old.epoch == 1 && old.quote_id == "q1", "the OLD (epoch, quote_id) is never mutated in place");
-    check(fresh.epoch == 2 && fresh.quote_id == "q5", "the requote carries a NEW (epoch, quote_id)");
-    check(fresh.decode.layers.size() == 2 && old.decode.layers.size() == 2, "decode re-priced under the new quote");
-    check(fresh.prefill_to_decode && fresh.prefill_to_decode->return_bytes &&
-              *fresh.prefill_to_decode->return_bytes == (1ULL << 30),
-          "switch peak and return re-quoted on the new quote");
-    {
-      plan::RankInputs in2 = in;
-      in2.candidates = {fresh};
-      in2.gates.min_tokens_per_second = 1e9;  // nothing this slow passes
-      std::vector<plan::RejectedCandidate> refused;
-      const auto ranked = plan::rank_candidates(in2, &refused);
-      check(ranked.empty() && refused_with(refused, "decode floor"),
-            "gates are re-checked on the new quote");
+      in.speed.measured_stage_ms = all;
+      plan::PassWorkQuote pass;
+      pass.context_pos = 5000;
+      pass.rows = 256;
+      pass.layers = std::move(layers);
+      in.candidates.push_back(make_quote("g", p, p, {std::move(pass)}, {}));
+      std::vector<plan::WiderIsSlower> anomalies;
+      const auto ranked = plan::rank_candidates(in, nullptr, &anomalies);
+      check(ranked.size() == 1, "(e) a matching sample prices even where the formula cannot");
+      check(anomalies.empty(), "(e) the unpriceable formula gap is skipped, never a refusal");
     }
   }
 
-  {  // 13. Amendment 4: a table built for a lower min_tokens_per_second (or
-    // different relative gates) is NEVER reused for a higher/stricter one.
-    plan::RankInputs in;
-    in.speed = test_speed();
-    in.workload.prompt_rows = 1024;
-    in.workload.remaining_decode = 64;
-    in.gates.min_tokens_per_second = 100;
-    in.cpu_threads = 8;
-    plan::OffloadCandidate c;
-    c.candidate_id = "g";
-    c.quote_epoch = 9;
-    c.quote_id = "g";
-    c.whole_ms = 12.0;
-    c.prefill_ms = 8.0;
-    c.decode_ms = 3.0;
-    c.switch_ms = 1.0;
-    plan::BestCandidateTable table = plan::build_best_candidate_table({c}, in, 1024, 8192);
-    auto q_with = [&](double min_tok_s, double dec_bar, double ttft_bar) {
-      plan::PickQuery q;
-      q.workload = in.workload;
-      q.gates.min_tokens_per_second = min_tok_s;
-      q.gates.chat_decode_ms_per_token = dec_bar;
-      q.gates.chat_ttft_ms = ttft_bar;
-      q.speed_table_version = test_speed().version;
-      q.quote_epoch = 9;
-      return q;
+  {  // B4: authorization is execution proof only. A measured bandwidth fed
+    // through a formula is still an estimate, never measured elapsed time.
+    auto auth_layers = [&](const std::string& pkey) {
+      auto layers = llama_layers(1, 256, 0, 256, false);
+      std::vector<plan::MeasuredStageSample> samples;
+      for (const auto& st : layers[0].stages) {
+        if (st.device == interfaces::WorkStage::Device::gpu)
+          samples.push_back(stage_sample(st.device, st.stage_id, 0, pkey, plan::WorkPhase::prefill, 0, 4096, 1,
+                                         4096, 0.001));
+      }
+      return std::pair(std::move(layers), std::move(samples));
     };
-    check(plan::pick_candidate(table, q_with(100, 0, 0)).valid, "the exact gate set hits");
-    check(!plan::pick_candidate(table, q_with(200, 0, 0)).valid,
-          "a higher min_tokens_per_second never reuses the lower table");
+    auto run_auth = [&](bool use_samples, bool proven_bound, interfaces::BytesCountedBy bytes, uint64_t epoch) {
+      plan::RankInputs in;
+      in.speed = measured_speed();
+      in.workload.prompt_rows = 256;
+      in.cpu_threads = 8;
+      plan::Placement p = make_placement(256, interfaces::PrefillOrder::pass_by_pass,
+                                         interfaces::ColdExpertPath::gpu_reads_ram);
+      const std::string pkey = plan::placement_key(p);
+      auto [layers, samples] = auth_layers(pkey);
+      if (proven_bound) {
+        for (auto& s : samples) s.is_proven_conservative_bound = true;
+      }
+      if (use_samples) in.speed.measured_stage_ms = samples;
+      plan::PassWorkQuote pass;
+      pass.context_pos = 0;
+      pass.rows = 256;
+      pass.layers = std::move(layers);
+      plan::CandidateQuote q = make_quote("a", p, p, {std::move(pass)}, {}, epoch, "qa");
+      q.bytes_counted_by = bytes;
+      in.candidates.push_back(std::move(q));
+      return plan::rank_candidates(in);
+    };
     {
-      plan::RankInputs in2 = in;
-      in2.gates.chat_decode_ms_per_token = 0.5;
-      plan::BestCandidateTable t2 = plan::build_best_candidate_table({c}, in2, 1024, 8192);
-      plan::PickQuery q;
-      q.workload = in2.workload;
-      q.gates.chat_decode_ms_per_token = 0.6;  // stricter bar
-      q.speed_table_version = test_speed().version;
-      q.quote_epoch = 9;
-      check(!plan::pick_candidate(t2, q).valid, "a stricter relative gate never reuses the table");
+      const auto ranked = run_auth(false, false, interfaces::BytesCountedBy::backend_formula, 1);
+      check(ranked.size() == 1 && ranked[0].has_estimates && !ranked[0].authorized_for_execution,
+            "formula pricing (even with measured rates) is an estimate and never authorizes");
+    }
+    {
+      const auto ranked = run_auth(true, false, interfaces::BytesCountedBy::measurement, 1);
+      check(ranked.size() == 1 && !ranked[0].has_estimates && ranked[0].authorized_for_execution,
+            "elapsed-time samples plus a measured quote authorize execution");
+    }
+    {
+      const auto ranked = run_auth(true, true, interfaces::BytesCountedBy::measurement, 1);
+      check(ranked.size() == 1 && ranked[0].authorized_for_execution,
+            "a proven conservative bound authorizes execution");
+    }
+    {
+      const auto ranked = run_auth(true, false, interfaces::BytesCountedBy::measurement, 0);
+      check(ranked.size() == 1 && !ranked[0].authorized_for_execution,
+            "epoch 0 never authorizes execution");
+    }
+    {
+      const auto ranked = run_auth(true, false, interfaces::BytesCountedBy::estimate, 1);
+      check(ranked.size() == 1 && ranked[0].has_estimates && !ranked[0].authorized_for_execution,
+            "an estimated byte quote never authorizes execution");
+    }
+    {  // Estimated routing (uniform prior) clears authorization on a MoE layer.
+      plan::RankInputs in;
+      in.speed = measured_speed();
+      in.workload.prompt_rows = 0;
+      in.workload.remaining_decode = 8;
+      in.workload.decode_rows = 1;
+      in.cpu_threads = 8;
+      interfaces::ExpertRowCounts uniform = interfaces::ExpertRowCounts::uniform_estimate(1, 8, 1.0, 2);
+      const plan::Placement p = make_placement(1, interfaces::PrefillOrder::pass_by_pass,
+                                               interfaces::ColdExpertPath::gpu_reads_ram);
+      const std::string pkey = plan::placement_key(p);
+      auto li = layer_input(0, 1, 0, 1, false, &uniform);
+      li.placement.gpu_experts = {0, 1, 2, 3, 4, 5, 6, 7};
+      li.placement.cold_expert_indices = {};
+      std::vector<interfaces::LayerWork> layers{models::build_layer_work(li, moe_dims())};
+      layers[0].routing_counted_by = interfaces::BytesCountedBy::estimate;
+      plan::DecodeIntervalQuote iv;
+      iv.context_begin = 0;
+      iv.context_end = 8;
+      iv.decode_rows = 1;
+      iv.tokens_per_round = 1;
+      iv.layers = std::move(layers);
+      // Matched elapsed-time samples for every stage: the only unproven
+      // input left is the estimated routing.
+      for (const auto& st : iv.layers[0].stages) {
+        in.speed.measured_stage_ms.push_back(stage_sample(st.device, st.stage_id, 0, pkey,
+                                                          plan::WorkPhase::decode, 0, 8, 1, 1, 0.001));
+      }
+      plan::CandidateQuote q = make_quote("m", p, p, {}, {std::move(iv)}, 1, "qm");
+      q.bytes_counted_by = interfaces::BytesCountedBy::measurement;
+      in.candidates.push_back(std::move(q));
+      const auto ranked = plan::rank_candidates(in);
+      check(ranked.size() == 1 && ranked[0].has_estimates && !ranked[0].authorized_for_execution,
+            "estimated routing forces has_estimates and never authorizes execution");
     }
   }
 
-  {  // Estimates rank labeled; measurement authorizes execution.
-    plan::RankInputs in;
-    in.speed = test_speed();
-    in.workload.prompt_rows = 256;
-    in.cpu_threads = 8;
-    const plan::Placement p = make_placement(256, interfaces::PassOrder::pass_by_pass,
-                                             interfaces::ColdPath::gpu_reads_ram);
-    in.candidates.push_back(make_quote("e", p, p, llama_layers(1, 256, 0, 256, false), {}));
-    const auto ranked = plan::rank_candidates(in);
-    check(ranked.size() == 1 && ranked[0].has_estimates && !ranked[0].authorized_for_execution,
-          "physics estimates rank labeled, never authorized");
-    plan::RankInputs in2 = in;
-    in2.speed = measured_speed();
-    in2.candidates[0].bytes_counted_by = plan::BytesCountedBy::measurement;
-    const auto ranked2 = plan::rank_candidates(in2);
-    check(ranked2.size() == 1 && !ranked2[0].has_estimates && ranked2[0].authorized_for_execution,
-          "measurement-backed prices authorize execution");
+  {  // B5: strict current_to_prefill endpoints: supplied without a verified
+    // current placement, or running another change, refuses.
+    auto run_edge = [&](bool has_current, const plan::Placement& cur, const plan::Placement& from,
+                        const plan::Placement& to) {
+      plan::RankInputs in;
+      in.speed = test_speed();
+      in.workload.prompt_rows = 64;
+      in.cpu_threads = 8;
+      const plan::Placement pre = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
+                                                 interfaces::ColdExpertPath::gpu_reads_ram);
+      plan::CandidateQuote q = make_quote("e", pre, pre, llama_passes(1, 64, 64, 0, false), {});
+      plan::SwitchEdgeQuote e = zero_edge(from, to);
+      q.current_to_prefill = e;
+      in.has_current = has_current;
+      in.current_placement = cur;
+      in.candidates.push_back(std::move(q));
+      std::vector<plan::RejectedCandidate> refused;
+      const auto ranked = plan::rank_candidates(in, &refused);
+      return std::pair(ranked, refused);
+    };
+    const plan::Placement pre = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
+                                               interfaces::ColdExpertPath::gpu_reads_ram);
+    plan::Placement other = pre;
+    other.gpu_layers = 1;
+    {
+      const auto [ranked, refused] = run_edge(false, pre, pre, pre);
+      check(ranked.empty() && refused_with(refused, "without verified current_placement"),
+            "a current_to_prefill edge without has_current refuses");
+    }
+    {
+      const auto [ranked, refused] = run_edge(true, pre, other, pre);
+      check(ranked.empty() && refused_with(refused, "edge mismatch"),
+            "a current_to_prefill edge running another change refuses");
+    }
+    {
+      const auto [ranked, refused] = run_edge(true, other, other, pre);
+      check(ranked.size() == 1, "a matching current_to_prefill edge ranks");
+    }
   }
 
-  {  // ttft_ms with BOTH switch edges: never double-counts prefill_to_decode.
-    // Remaining == 0 skips prefill_to_decode entirely.
-    auto both_edges_inputs = [&](int remaining) {
+  {  // B5: directional KV switch moves price on their own queues; unknown KV
+    // is never confused with 0 KV.
+    auto run_kv = [&](bool stays, std::optional<uint64_t> down, std::optional<uint64_t> up,
+                      std::optional<uint64_t> staging) {
+      plan::RankInputs in;
+      in.speed = test_speed();
+      in.workload.prompt_rows = 64;
+      in.workload.remaining_decode = 8;
+      in.workload.decode_rows = 1;
+      in.cpu_threads = 8;
+      const plan::Placement pre = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
+                                                 interfaces::ColdExpertPath::gpu_reads_ram);
+      plan::Placement dec = pre;
+      dec.gpu_layers = 1;
+      plan::CandidateQuote q =
+          make_quote("sw", pre, dec, llama_passes(1, 64, 64, 0, false), single_interval(1, 64, 8, 1, 1.0));
+      auto& e = *q.prefill_to_decode;
+      e.kv_stays_in_place = stays;
+      e.kv_download_bytes = down;
+      e.kv_upload_bytes = up;
+      e.kv_staging_bytes = staging;
+      in.candidates.push_back(std::move(q));
+      std::vector<plan::RejectedCandidate> refused;
+      return std::pair(plan::rank_candidates(in, &refused), refused);
+    };
+    {
+      const auto [ranked, refused] = run_kv(false, std::nullopt, 0ULL, 0ULL);
+      check(ranked.empty() && refused_with(refused, "kv_download_bytes"),
+            "a missing KV download quote refuses instead of reading as 0");
+    }
+    {
+      // download 1.6e8 on D2H (10 s? no: 10 ms) + start, upload same on H2D,
+      // staging 3e7 on host RAM (1 ms).
+      const auto [ranked, refused] =
+          run_kv(false, std::optional<uint64_t>(160000000ULL), std::optional<uint64_t>(160000000ULL),
+                 std::optional<uint64_t>(30000000ULL));
+      check(ranked.size() == 1, "a fully quoted KV move ranks");
+      if (ranked.size() == 1)
+        check(near(ranked[0].switch_ms, 2.0 * (160000000.0 / 1.6e7 + 0.005) + 30000000.0 / 3e7, 1e-9),
+              "KV download/upload price on their PCIe queues plus copy starts, staging on host RAM");
+    }
+  }
+
+  {  // B4 gates: invalid inputs refuse everything; the TTFT bar always binds,
+    // even with a cached (empty) prompt.
+    auto run_gated = [&](plan::RankGates gates, int prompt_rows) {
+      plan::RankInputs in;
+      in.speed = test_speed();
+      in.workload.prompt_rows = prompt_rows;
+      in.workload.remaining_decode = 8;
+      in.workload.decode_rows = 1;
+      in.workload.tokens_per_round = 1;
+      in.cpu_threads = 8;
+      in.gates = gates;
+      const plan::Placement p = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
+                                              interfaces::ColdExpertPath::gpu_reads_ram);
+      plan::CandidateQuote q =
+          make_quote("g", p, p, prompt_rows > 0 ? llama_passes(1, prompt_rows, 64, 0, false)
+                                                : std::vector<plan::PassWorkQuote>{},
+                     single_interval(1, prompt_rows, 8, 1, 1.0), 1, "qg");
+      q.prefill_to_decode.reset();  // same placement: no edge needed
+      in.candidates.push_back(std::move(q));
+      std::vector<plan::RejectedCandidate> refused;
+      return std::pair(plan::rank_candidates(in, &refused), refused);
+    };
+    {
+      plan::RankGates g;
+      g.min_tokens_per_second = -1;
+      const auto [ranked, refused] = run_gated(g, 64);
+      check(ranked.empty() && refused_with(refused, "invalid gate"), "a negative gate refuses everything");
+    }
+    {
+      plan::RankGates g;
+      g.chat_decode_ms_per_token = std::numeric_limits<double>::quiet_NaN();
+      const auto [ranked, refused] = run_gated(g, 64);
+      check(ranked.empty() && refused_with(refused, "invalid gate"), "a non-finite gate refuses everything");
+    }
+    {
+      plan::RankGates g;
+      g.chat_ttft_ms = 1.0;  // 1 ms baseline: a 50 ms current switch refuses, even cached
+      plan::RankInputs in;
+      in.speed = test_speed();
+      in.workload.prompt_rows = 0;
+      in.workload.remaining_decode = 8;
+      in.workload.decode_rows = 1;
+      in.cpu_threads = 8;
+      in.gates = g;
+      in.has_current = true;
+      const plan::Placement cur = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
+                                                interfaces::ColdExpertPath::cpu);
+      const plan::Placement p = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
+                                              interfaces::ColdExpertPath::gpu_reads_ram);
+      in.current_placement = cur;
+      plan::CandidateQuote q =
+          make_quote("g", p, p, {}, single_interval(1, 0, 8, 1, 1.0), 1, "qg");
+      plan::SwitchEdgeQuote e = zero_edge(cur, p);
+      e.measured_elapsed_ms = 50.0;  // a 50 ms TTFT against a 1 ms baseline
+      q.current_to_prefill = e;
+      in.candidates.push_back(std::move(q));
+      std::vector<plan::RejectedCandidate> refused;
+      check(plan::rank_candidates(in, &refused).empty() && refused_with(refused, "TTFT"),
+            "the TTFT bar binds even a cached prompt");
+    }
+  }
+
+  {  // TTFT follows the real path: current + prefill + decode switch + the
+    // FIRST decode interval's round (never double-counted, never skipped).
+    auto both_edges_inputs = [&](int remaining, double tpr0) {
       plan::RankInputs in;
       in.speed = test_speed();
       in.workload.prompt_rows = 1024;
@@ -760,59 +1366,62 @@ int main(int argc, char** argv) {
       in.workload.decode_rows = 1;
       in.workload.tokens_per_round = 1;
       in.cpu_threads = 8;
-      const plan::Placement cur = make_placement(256, interfaces::PassOrder::pass_by_pass,
-                                                 interfaces::ColdPath::gpu_reads_ram);
-      const plan::Placement pre = make_placement(1024, interfaces::PassOrder::pass_by_pass,
-                                                 interfaces::ColdPath::gpu_reads_ram);
-      const plan::Placement dec = make_placement(1, interfaces::PassOrder::pass_by_pass,
-                                                 interfaces::ColdPath::gpu_reads_ram);
-      plan::RankCandidateQuote q = make_quote("both", pre, dec, llama_layers(1, 1024, 0, 1024, true),
-                                              llama_layers(1, 1, 1024, 1, true), 1, "qb");
+      const plan::Placement cur = make_placement(256, interfaces::PrefillOrder::pass_by_pass,
+                                                 interfaces::ColdExpertPath::gpu_reads_ram);
+      const plan::Placement pre = make_placement(1024, interfaces::PrefillOrder::pass_by_pass,
+                                                 interfaces::ColdExpertPath::gpu_reads_ram);
+      const plan::Placement dec = make_placement(1, interfaces::PrefillOrder::pass_by_pass,
+                                                 interfaces::ColdExpertPath::gpu_reads_ram);
+      plan::CandidateQuote q = make_quote("both", pre, dec, llama_passes(1, 1024, 1024, 0, false),
+                                          remaining > 0 ? llama_intervals(1, 1024, remaining, 1, 1.0,
+                                                                           {{remaining / 2, tpr0},
+                                                                            {remaining - remaining / 2, 1.0}})
+                                                        : std::vector<plan::DecodeIntervalQuote>{});
       auto edge = [&](const plan::Placement& from, const plan::Placement& to) {
-        plan::SwitchEdgeQuote e;
-        e.feasible = true;
-        e.from_placement = from;
-        e.to_placement = to;
-        e.capacity_known = true;
-        e.coexistence_peak_bytes = 0ULL;
-        e.download_bytes = 100ULL << 20;
-        e.upload_bytes = 100ULL << 20;
-        e.return_bytes = 0ULL;
+        plan::SwitchEdgeQuote e = zero_edge(from, to);
+        e.measured_elapsed_ms = 3.0;  // measured: prices directly and proves
         return e;
       };
       q.current_to_prefill = edge(cur, pre);
-      // prefill_to_decode is already present from make_quote with zero bytes;
-      // give it real bytes to make any double count visible.
-      q.prefill_to_decode = edge(pre, dec);
+      if (remaining > 0) q.prefill_to_decode = edge(pre, dec);
       in.has_current = true;
       in.current_placement = cur;
       in.candidates.push_back(std::move(q));
       return in;
     };
     {
-      plan::RankInputs in = both_edges_inputs(64);
-      std::vector<plan::RejectedCandidate> refused;
-      const auto ranked = plan::rank_candidates(in, &refused);
+      plan::RankInputs in = both_edges_inputs(64, 2.0);
+      const auto ranked = plan::rank_candidates(in);
       check(ranked.size() == 1, "both-edges candidate ranks");
       if (ranked.size() == 1) {
-        const double edge_ms = 2.0 * (100.0 * (1 << 20) / 1.6e7 + 0.005);
-        check(near(ranked[0].switch_ms, 2.0 * edge_ms, 1e-9), "switch_ms prices each edge once");
-        check(near(ranked[0].ttft_ms, ranked[0].switch_ms + *ranked[0].prefill_ms, 1e-9),
-              "ttft_ms never counts prefill_to_decode twice");
-        check(near(ranked[0].ttft_ms, 2.0 * edge_ms + *ranked[0].prefill_ms, 1e-9),
-              "ttft_ms follows the real path: current switch + prefill + decode switch");
+        // First interval: 32 tokens at 2/round over a 1-row round.
+        plan::RankInputs one;
+        one.speed = test_speed();
+        one.workload.remaining_decode = 1;
+        one.workload.reused_prefix = 1024;  // decode_base is reused_prefix + prompt_rows
+        one.cpu_threads = 8;
+        const plan::Placement dec = make_placement(1, interfaces::PrefillOrder::pass_by_pass,
+                                                   interfaces::ColdExpertPath::gpu_reads_ram);
+        one.candidates.push_back(make_quote("o", dec, dec, {},
+                                            llama_intervals(1, 1024, 1, 1, 2.0, {{1, 2.0}}), 1, "qo"));
+        const auto r1 = plan::rank_candidates(one);
+        check(r1.size() == 1, "first-interval round prices");
+        if (r1.size() == 1) {
+          const double first_round = r1[0].decode_ms * 2.0;  // 1 token at tpr 2
+          check(near(ranked[0].ttft_ms, 3.0 + *ranked[0].prefill_ms + 3.0 + first_round, 1e-6),
+                "ttft binds first-token emission: switches + prefill + first decode round");
+          check(near(ranked[0].switch_ms, 6.0, 1e-9), "measured switch edges price directly");
+        }
       }
     }
     {
-      plan::RankInputs in = both_edges_inputs(0);
-      std::vector<plan::RejectedCandidate> refused;
-      const auto ranked = plan::rank_candidates(in, &refused);
+      plan::RankInputs in = both_edges_inputs(0, 1.0);
+      const auto ranked = plan::rank_candidates(in);
       check(ranked.size() == 1, "remaining == 0 ranks without decode");
       if (ranked.size() == 1) {
-        const double c2p = 100.0 * (1 << 20) / 1.6e7 + 0.005 + 100.0 * (1 << 20) / 1.6e7 + 0.005;
-        check(near(ranked[0].switch_ms, c2p, 1e-9), "remaining == 0 skips prefill_to_decode");
+        check(near(ranked[0].switch_ms, 3.0, 1e-9), "remaining == 0 skips prefill_to_decode");
         check(near(ranked[0].ttft_ms, ranked[0].switch_ms + *ranked[0].prefill_ms, 1e-9),
-              "ttft_ms without decode is the current switch plus prefill");
+              "ttft without decode is the current switch plus prefill");
       }
     }
   }
@@ -825,13 +1434,13 @@ int main(int argc, char** argv) {
     in.workload.decode_rows = 1;
     in.workload.tokens_per_round = 1;
     in.cpu_threads = 8;
-    const plan::Placement pre = make_placement(1024, interfaces::PassOrder::pass_by_pass,
-                                               interfaces::ColdPath::gpu_reads_ram);
+    const plan::Placement pre = make_placement(1024, interfaces::PrefillOrder::pass_by_pass,
+                                              interfaces::ColdExpertPath::gpu_reads_ram);
     plan::Placement dec = pre;
     dec.rows_per_pass = 1;
-    dec.cold_path = interfaces::ColdPath::cpu;
-    in.candidates.push_back(make_quote("split", pre, dec, llama_layers(2, 1024, 0, 1024, false),
-                                       llama_layers(2, 1, 1024, 1, false), 3, "qs"));
+    dec.cold_path = interfaces::ColdExpertPath::cpu;
+    in.candidates.push_back(make_quote("split", pre, dec, llama_passes(2, 1024, 1024, 0, false),
+                                       single_interval(2, 1024, 64, 1, 1.0), 3, "qs"));
     const auto ranked = plan::rank_candidates(in);
     check(ranked.size() == 1, "split-placement candidate ranks");
     if (ranked.size() == 1) {
@@ -846,28 +1455,26 @@ int main(int argc, char** argv) {
 
   {  // Weight-streaming buffer pool: buffer_count 1 serializes uploads where
     // 2 overlaps them; vertical streaming holds one upload for all chunks.
-    auto streamed_inputs = [&](interfaces::PassOrder order, int buffer_count, int layers) {
+    auto streamed_inputs = [&](interfaces::PrefillOrder order, int buffer_count, int layers) {
       plan::RankInputs in;
       in.speed = test_speed();
       in.workload.prompt_rows = 2048;
       in.cpu_threads = 8;
-      plan::Placement p = make_placement(1024, order, interfaces::ColdPath::gpu_reads_ram);
+      plan::Placement p = make_placement(1024, order, interfaces::ColdExpertPath::gpu_reads_ram);
       p.gpu_layers = layers;
-      plan::RankCandidateQuote q =
-          make_quote("s", p, p, llama_layers(layers, 1024, 0, 1024, true), {}, 1, "qbuf");
-      q.prefill.buffer_count = buffer_count;
+      plan::CandidateQuote q =
+          make_quote("s", p, p, llama_passes(layers, 2048, 1024, 0, true), {}, 1, "qbuf", buffer_count);
       in.candidates.push_back(std::move(q));
       return in;
     };
-    const auto ranked1 = plan::rank_candidates(streamed_inputs(interfaces::PassOrder::pass_by_pass, 1, 2));
-    const auto ranked2 = plan::rank_candidates(streamed_inputs(interfaces::PassOrder::pass_by_pass, 2, 2));
+    const auto ranked1 = plan::rank_candidates(streamed_inputs(interfaces::PrefillOrder::pass_by_pass, 1, 2));
+    const auto ranked2 = plan::rank_candidates(streamed_inputs(interfaces::PrefillOrder::pass_by_pass, 2, 2));
     check(ranked1.size() == 1 && ranked2.size() == 1, "streamed buffers rank under both pool sizes");
     if (ranked1.size() == 1 && ranked2.size() == 1)
       check(*ranked1[0].prefill_ms > *ranked2[0].prefill_ms,
             "buffer_count 1 serializes uploads where 2 pipelines them");
     {
-      // Vertical: layer 0's compute waits for layer 0's upload.
-      plan::RankInputs in = streamed_inputs(interfaces::PassOrder::layer_by_layer, 1, 1);
+      plan::RankInputs in = streamed_inputs(interfaces::PrefillOrder::layer_by_layer, 1, 1);
       const auto ranked = plan::rank_candidates(in);
       check(ranked.size() == 1, "single-layer vertical ranks");
       if (ranked.size() == 1) {
@@ -878,66 +1485,617 @@ int main(int argc, char** argv) {
     }
   }
 
-  {  // Whole-layer samples propagate completion downstream: 2 chunks of a
-    // vertical layer each count the sample once; a multi-layer whole-pass
-    // sample never replaces a single stage.
-    const std::string pkey = plan::placement_key(
-        make_placement(256, interfaces::PassOrder::layer_by_layer, interfaces::ColdPath::gpu_reads_ram));
-    auto run_samples = [&](const std::vector<plan::MeasuredStageSample>& samples) {
-      plan::RankInputs in;
-      in.speed = test_speed();
-      in.speed.measured_stage_ms = samples;
-      in.workload.prompt_rows = 512;
-      in.workload.reused_prefix = 4000;
-      in.cpu_threads = 8;
-      const plan::Placement p = make_placement(256, interfaces::PassOrder::layer_by_layer,
-                                               interfaces::ColdPath::gpu_reads_ram);
-      in.candidates.push_back(make_quote("w", p, p, llama_layers(1, 256, 4000, 256, true), {}));
-      std::vector<plan::RejectedCandidate> refused;
-      std::vector<plan::WiderIsSlower> anomalies;
-      auto ranked = plan::rank_candidates(in, &refused, &anomalies);
-      return std::tuple(ranked, refused, anomalies);
+  {  // B6: a single run builds an exact table ONLY for its own evaluated
+    // prompt length: a hit at 64, refusals at 65 and 128. Zero line-fitting,
+    // zero extrapolation, zero authorization carry-over.
+    plan::OffloadCandidate c;
+    c.candidate_id = "only";
+    c.quote_epoch = 7;
+    c.quote_id = "only";
+    c.switch_ms = 4.0;
+    c.decode_ms = 6.0;
+    c.prefill_ms = 51.2;
+    c.whole_ms = 61.2;
+    c.authorized_for_execution = true;
+    plan::RankInputs in;
+    in.speed = test_speed();
+    in.workload.prompt_rows = 64;
+    in.workload.remaining_decode = 64;
+    in.cpu_threads = 8;
+    plan::BestCandidateTable table = plan::build_best_candidate_table({c}, in, 32);
+    check(table.valid, "single-run table builds");
+    check(table.min_prompt_rows == 64 && table.max_prompt_rows == 64, "the table covers exactly [64, 64]");
+    auto q_at = [&](int prompt) {
+      plan::PickQuery q;
+      q.workload = in.workload;
+      q.workload.prompt_rows = prompt;
+      q.gates = in.gates;
+      q.cpu_threads = 8;
+      q.speed_table_version = test_speed().version;
+      q.quote_epoch = 7;
+      return q;
     };
-    plan::MeasuredStageSample whole;
-    whole.placement_key = pkey;
-    whole.device = interfaces::WorkStage::Device::gpu;
-    whole.min_context_pos = 3000;
-    whole.max_context_pos = 6000;
-    whole.min_rows = 1;
-    whole.max_rows = 4096;
-    whole.layer_index = 0;
-    whole.covered_stages = {"attn_qkv", "attn_gpu", "attn_o", "kv_writeback", "ffn"};
-    whole.ms = 2.0;
-    whole.sample_count = 4;
-    const auto [ranked, refused, anomalies] = run_samples({whole});
-    check(ranked.size() == 1, "whole-layer sample ranks");
-    if (ranked.size() == 1) {
-      auto layers = llama_layers(1, 256, 4000, 256, true);
-      const double up = find_stage(layers[0], "weight_upload")->bytes / 1.6e7 + 0.005;
-      // Two chunks of width 256: each counts the 2.0 ms sample once, and the
-      // upload streams once for the layer (never t = 0 anywhere).
-      check(*ranked[0].prefill_ms >= 2.0 * 2.0 + up - 1e-6,
-            "each vertical chunk counts its whole-layer sample once on top of the upload");
+    {
+      const plan::PickResult r = plan::pick_candidate(table, q_at(64));
+      const auto* e = plan::pick_entry(table, r);
+      check(r.valid && e && e->candidate_id == "only" && e->authorized_for_execution,
+            "a single run hits exactly at its evaluated prompt length");
     }
-    // A multi-layer whole-pass sample (covered stages no single layer holds
-    // together) never replaces a single stage; it only cross-checks the pass.
-    plan::MeasuredStageSample multi = whole;
-    multi.min_context_pos = 0;
-    multi.max_context_pos = 100000;
-    multi.covered_stages = {"attn_qkv", "no_such_stage"};
-    multi.ms = 5000.0;
-    const auto [ranked2, refused2, anomalies2] = run_samples({multi});
-    const auto [bare, bare_refused, bare_anomalies] = run_samples({});
-    check(ranked2.size() == 1 && bare.size() == 1, "multi-layer sample still ranks by formula");
-    if (ranked2.size() == 1 && bare.size() == 1)
-      check(near(*ranked2[0].prefill_ms, *bare[0].prefill_ms, 1e-9),
-            "a multi-layer whole-pass sample never replaces a single stage");
-    check(!anomalies2.empty(), "the cross-check records the pass-level gap");
+    check(!plan::pick_candidate(table, q_at(65)).valid, "a single run refuses 65 (no extrapolation)");
+    check(!plan::pick_candidate(table, q_at(128)).valid, "a single run refuses 128 (no extrapolation)");
   }
 
-  {  // Switch edge quotes: nullopt move/return bytes refuse; estimates clear
-    // authorization; backend_formula + all-measured authorizes; KV moves price.
-    auto edge_quote = [&](bool kv_stays, uint64_t kv_move, bool null_download) {
+  {  // B6: exact envelopes keep every interior winner; tables are exact in
+    // [min_prompt_rows, max_prompt_rows] and refuse everything outside.
+    auto scored = [&](const std::string& id, int rows, double sw, double dec, double pre, bool auth = false) {
+      plan::OffloadCandidate c;
+      c.candidate_id = id;
+      c.quote_epoch = 7;
+      c.quote_id = id;
+      c.rows_per_pass = rows;
+      c.switch_ms = sw;
+      c.decode_ms = dec;
+      c.prefill_ms = pre;
+      c.whole_ms = sw + dec + pre;
+      c.authorized_for_execution = auth;
+      return c;
+    };
+    // B 40.24 at 1024 (10+30+10.24), A 61.2 (4+6+51.2), X 70.24, Y 80.24,
+    // E5 42.72 (6+6+30.72): E5 wins strictly in the interior (19.68 at 256)
+    // while A wins short (13.2 at 64) and B long (70.96 at 4096).
+    const std::vector<plan::OffloadCandidate> ranked{scored("B", 1024, 10.0, 20.0, 10.24),
+                                                     scored("A", 256, 4.0, 6.0, 51.2),
+                                                     scored("X", 1024, 50.0, 10.0, 10.24),
+                                                     scored("Y", 1024, 60.0, 10.0, 10.24),
+                                                     scored("E5", 1024, 6.0, 6.0, 30.72)};
+    plan::RankInputs in;
+    in.speed = test_speed();
+    in.workload.prompt_rows = 1024;
+    in.workload.remaining_decode = 64;
+    in.gates.chat_ttft_ms = 500;
+    in.cpu_threads = 8;
+    // Proven pieces, one per candidate over [0, 8191]: the exact lower
+    // envelope keeps every interior winner (E5 at 256).
+    auto piece_of = [&](const plan::OffloadCandidate& c) {
+      plan::CandidateCostPiece p;
+      p.candidate_id = c.candidate_id;
+      p.quote_epoch = c.quote_epoch;
+      p.quote_id = c.quote_id;
+      p.prefill = c.prefill;
+      p.decode = c.decode;
+      p.rows_per_pass = c.rows_per_pass;
+      p.prompt_lo = 0;
+      p.prompt_hi = 8191;
+      p.base_ms = c.switch_ms + c.decode_ms;
+      p.per_row_ms = (c.prefill_ms ? *c.prefill_ms : 0) / 1024.0;
+      p.has_estimates = c.has_estimates;
+      p.authorized_for_execution = c.authorized_for_execution;
+      return p;
+    };
+    std::vector<plan::CandidateCostPiece> pieces;
+    for (const auto& c : ranked) pieces.push_back(piece_of(c));
+    plan::BestCandidateTable table = plan::build_best_candidate_table_pieces(pieces, in, 1024, 0, 8191);
+    check(table.valid, "piece-envelope table builds");
+    check(table.min_prompt_rows == 0 && table.max_prompt_rows == 8191, "the table covers its exact range");
+    auto q_at = [&](int prompt) {
+      plan::PickQuery q;
+      q.workload = in.workload;
+      q.workload.prompt_rows = prompt;
+      q.gates = in.gates;
+      q.cpu_threads = 8;
+      q.speed_table_version = test_speed().version;
+      q.quote_epoch = 7;
+      return q;
+    };
+    {
+      const plan::PickResult r = plan::pick_candidate(table, q_at(256));
+      const auto* e = plan::pick_entry(table, r);
+      check(r.valid && e && e->candidate_id == "E5",
+            "candidate #5 outside the build top-4 enters Bucket 0 and wins at prompt_rows 256");
+      check(r.valid && !r.quote_id.empty() && r.quote_id == "E5",
+            "pick returns the winning quote_id as a non-empty string_view");
+      // Independent rank_candidates at the interior point agrees.
+      plan::RankInputs indep = in;
+      indep.workload.prompt_rows = 256;
+      indep.workload.remaining_decode = 0;  // prefill-only probes
+      indep.candidates.clear();
+      for (const auto& c : ranked) {
+        plan::CandidateQuote q;
+        q.epoch = 7;
+        q.quote_id = c.candidate_id;
+        q.candidate_id = c.candidate_id;
+        q.prefill.placement = c.prefill;
+        q.decode.placement = c.decode;
+        q.prefill.capacity_known = q.prefill.fits = true;
+        q.decode.capacity_known = q.decode.fits = true;
+        q.prefill.buffer_count = q.decode.buffer_count = 2;
+        plan::PassWorkQuote pass;
+        pass.context_pos = 0;
+        pass.rows = 256;
+        interfaces::LayerWork lw;
+        lw.layer_index = 0;
+        lw.rows = 256;
+        // Distinct stage ids; sized to the 256-row point (a quarter of the
+        // 1024-row build evaluations) plus the prompt-independent fixed cost,
+        // so the independent run agrees with the envelope.
+        const double fixed = c.switch_ms + c.decode_ms;
+        {
+          interfaces::WorkStage fst;
+          fst.stage_id = "fixed";
+          fst.device = interfaces::WorkStage::Device::gpu;
+          fst.bytes = fixed * 4e8;
+          lw.stages.push_back(fst);
+        }
+        for (int s = 0; s < 4; ++s) {
+          interfaces::WorkStage st;
+          st.stage_id = "probe" + std::to_string(s);
+          st.device = interfaces::WorkStage::Device::gpu;
+          st.bytes = (c.prefill_ms ? *c.prefill_ms : 0) * 4e8 / 4.0 * 0.25;
+          st.flops = (c.prefill_ms ? *c.prefill_ms : 0) * 1e11 / 4.0 * 0.25;
+          if (s > 0) st.depends_on = {s - 1};
+          lw.stages.push_back(st);
+        }
+        pass.layers = {lw};
+        q.prefill.passes = {pass};
+        indep.candidates.push_back(std::move(q));
+      }
+      const auto ir = plan::rank_candidates(indep);
+      check(!ir.empty() && ir[0].candidate_id == "E5", "independent rank_candidates agrees at the interior point");
+    }
+    {
+      // Every bucket holds at most 4 exact envelope segments.
+      for (const auto& b : table.buckets) check(b.entries.size() <= 4, "every bucket holds at most 4 pieces");
+      // Crossings: cheap-fixed A wins short, cheap-scaling B wins long.
+      const plan::PickResult short_r = plan::pick_candidate(table, q_at(64));
+      const plan::PickResult long_r = plan::pick_candidate(table, q_at(4096));
+      const auto* se = plan::pick_entry(table, short_r);
+      const auto* le = plan::pick_entry(table, long_r);
+      check(short_r.valid && se && se->candidate_id == "A", "short prompt crosses to A inside its bucket");
+      check(long_r.valid && le && le->candidate_id == "B", "long prompt crosses to B inside its bucket");
+    }
+  }
+
+  {  // B6: pieces keep authorization strictly scoped to their own interval.
+    // Same candidate, two adjacent pieces: [0, 100] measured (authorized),
+    // [101, 200] estimated (not authorized). No bleed either way.
+    auto piece = [&](int lo, int hi, bool auth, const std::string& qid) {
+      plan::CandidateCostPiece p;
+      p.candidate_id = "K";
+      p.quote_epoch = 7;
+      p.quote_id = qid;
+      p.rows_per_pass = 1;
+      p.prompt_lo = lo;
+      p.prompt_hi = hi;
+      p.base_ms = 12.0;
+      p.per_row_ms = 0.03;
+      p.has_estimates = !auth;
+      p.authorized_for_execution = auth;
+      return p;
+    };
+    plan::RankInputs in;
+    in.speed = test_speed();
+    in.workload.prompt_rows = 100;
+    in.workload.remaining_decode = 64;
+    in.cpu_threads = 8;
+    plan::BestCandidateTable table =
+        plan::build_best_candidate_table_pieces({piece(0, 100, true, "qA"), piece(101, 200, false, "qB")}, in, 32,
+                                               0, 200);
+    check(table.valid, "two-piece table builds");
+    auto q_at = [&](int prompt) {
+      plan::PickQuery q;
+      q.workload = in.workload;
+      q.workload.prompt_rows = prompt;
+      q.gates = in.gates;
+      q.cpu_threads = 8;
+      q.speed_table_version = test_speed().version;
+      q.quote_epoch = 7;
+      return q;
+    };
+    {
+      const plan::PickResult r50 = plan::pick_candidate(table, q_at(50));
+      const auto* e50 = plan::pick_entry(table, r50);
+      check(r50.valid && e50 && e50->authorized_for_execution && r50.quote_id == "qA",
+            "the measured piece stays authorized under its own quote");
+      const plan::PickResult r150 = plan::pick_candidate(table, q_at(150));
+      const auto* e150 = plan::pick_entry(table, r150);
+      check(r150.valid && e150 && !e150->authorized_for_execution && r150.quote_id == "qB",
+            "authorization stays scoped to its own piece (no bleed)");
+    }
+  }
+
+  {  // B6: exact bounds, epochs, pools, and no authorization bleed.
+    auto scored = [](const std::string& id, double sw, double dec, double pre, bool auth) {
+      plan::OffloadCandidate c;
+      c.candidate_id = id;
+      c.quote_epoch = 7;
+      c.quote_id = id;
+      c.switch_ms = sw;
+      c.decode_ms = dec;
+      c.prefill_ms = pre;
+      c.whole_ms = sw + dec + pre;
+      c.authorized_for_execution = auth;
+      return c;
+    };
+    plan::RankInputs in;
+    in.speed = test_speed();
+    in.workload.prompt_rows = 100;
+    in.workload.remaining_decode = 64;
+    in.gates.min_tokens_per_second = 50;
+    in.cpu_threads = 8;
+    // Two offline runs: at 100 rows the candidate is measured (authorized,
+    // quote q100), at 200 rows the same candidate is estimated (not
+    // authorized, quote q200). Nothing interpolates between runs.
+    std::vector<plan::RankedRun> runs;
+    {
+      auto k100 = scored("K", 10.0, 20.0, 5.0, true);
+      k100.quote_id = "q100";
+      runs.push_back({100, {k100}});
+    }
+    {
+      auto k200 = scored("K", 10.0, 20.0, 10.0, false);
+      k200.quote_id = "q200";
+      runs.push_back({200, {k200}});
+    }
+    plan::BestCandidateTable table = plan::build_best_candidate_table_runs(runs, in, 32);
+    check(table.valid, "two-run table builds");
+    check(table.min_prompt_rows == 100 && table.max_prompt_rows == 200, "the range comes from the runs");
+    auto q_at = [&](int prompt, int threads = 8, uint64_t epoch = 7) {
+      plan::PickQuery q;
+      q.workload = in.workload;
+      q.workload.prompt_rows = prompt;
+      q.gates = in.gates;
+      q.cpu_threads = threads;
+      q.speed_table_version = test_speed().version;
+      q.quote_epoch = epoch;
+      return q;
+    };
+    {
+      const auto r100 = plan::pick_candidate(table, q_at(100));
+      const auto* e100 = plan::pick_entry(table, r100);
+      check(r100.valid && e100 && e100->authorized_for_execution && r100.quote_id == "q100",
+            "the measured run stays authorized under its own quote_id");
+      check(!plan::pick_candidate(table, q_at(150)).valid,
+            "an unevaluated length between runs refuses (no interpolation)");
+      const auto r200 = plan::pick_candidate(table, q_at(200));
+      const auto* e200 = plan::pick_entry(table, r200);
+      check(r200.valid && e200 && !e200->authorized_for_execution && r200.quote_id == "q200",
+            "the estimated run is not authorized under its own quote_id");
+    }
+    {
+      check(!plan::pick_candidate(table, q_at(99)).valid, "prompt_rows 99 below a 100-row table invalidates");
+      check(!plan::pick_candidate(table, q_at(201)).valid, "prompt_rows 201 above a 200-row table invalidates");
+    }
+    {
+      plan::PickQuery q = q_at(100);
+      q.cpu_threads = 4;
+      check(!plan::pick_candidate(table, q).valid, "a changed cpu_threads invalidates the lookup");
+      q = q_at(100, 8, 8);
+      check(!plan::pick_candidate(table, q).valid, "a changed quote_epoch invalidates the lookup");
+    }
+    {  // Mixed epochs (or epoch 0) never build a valid table.
+      std::vector<plan::OffloadCandidate> mixed{scored("K", 10.0, 20.0, 5.0, true)};
+      mixed[0].quote_epoch = 8;
+      mixed.push_back(scored("J", 1.0, 2.0, 3.0, true));
+      check(!plan::build_best_candidate_table(mixed, in, 32).valid,
+            "mixed quote_epoch across entries refuses to build a valid table");
+      std::vector<plan::OffloadCandidate> zero{scored("K", 10.0, 20.0, 5.0, true)};
+      zero[0].quote_epoch = 0;
+      check(!plan::build_best_candidate_table(zero, in, 32).valid,
+            "quote_epoch 0 refuses to build a valid table");
+    }
+    {  // Bounded steps and zero heap allocations.
+      plan::PickQuery qq = q_at(100);
+      g_count_allocs = true;
+      g_alloc_count = 0;
+      const plan::PickResult r = plan::pick_candidate(table, qq);
+      const int allocs = g_alloc_count;
+      g_alloc_count = false;
+      check(r.valid && allocs == 0, "pick_candidate performs zero heap allocations");
+      check(r.steps_taken <= plan::kPickMaxSteps, "no full scan: bounded steps");
+    }
+  }
+
+  {  // 101-row proven pieces refuse 102 and 199.
+    plan::CandidateCostPiece piece;
+    piece.candidate_id = "g";
+    piece.quote_epoch = 9;
+    piece.quote_id = "g";
+    piece.rows_per_pass = 1;
+    piece.prompt_lo = 0;
+    piece.prompt_hi = 101;
+    piece.base_ms = 4.0;  // switch + decode
+    piece.per_row_ms = 8.0 / 101.0;
+    plan::RankInputs in;
+    in.speed = test_speed();
+    in.workload.prompt_rows = 101;
+    in.workload.remaining_decode = 64;
+    in.gates.min_tokens_per_second = 100;
+    in.cpu_threads = 8;
+    plan::BestCandidateTable table = plan::build_best_candidate_table_pieces({piece}, in, 32, 0, 101);
+    check(table.valid, "101-row piece table builds");
+    auto q_with = [&](int prompt) {
+      plan::PickQuery q;
+      q.workload = in.workload;
+      q.workload.prompt_rows = prompt;
+      q.gates = in.gates;
+      q.cpu_threads = 8;
+      q.speed_table_version = test_speed().version;
+      q.quote_epoch = 9;
+      return q;
+    };
+    check(plan::pick_candidate(table, q_with(101)).valid, "prompt_rows 101 hits");
+    check(!plan::pick_candidate(table, q_with(102)).valid, "prompt_rows 102 never reuses the 101-row table");
+    check(!plan::pick_candidate(table, q_with(199)).valid, "prompt_rows 199 never reuses the 101-row table");
+  }
+
+  {  // 12. Changed source/resources after prefill issue a NEW (epoch,
+    // quote_id): remaining decode, switch peak, and return re-priced, gates
+    // re-checked, while the OLD quote stays completely unchanged. Invalid
+    // reissues return nullopt.
+    plan::RankInputs in;
+    in.speed = test_speed();
+    in.workload.prompt_rows = 1024;
+    in.workload.remaining_decode = 256;
+    in.workload.decode_rows = 1;
+    in.workload.tokens_per_round = 1;
+    in.cpu_threads = 8;
+    in.gates.min_tokens_per_second = 10;  // both old decodes pass; the requote below fails it
+    const plan::Placement pre = make_placement(1024, interfaces::PrefillOrder::pass_by_pass,
+                                              interfaces::ColdExpertPath::gpu_reads_ram);
+    const plan::Placement fast = make_placement(1, interfaces::PrefillOrder::pass_by_pass,
+                                                interfaces::ColdExpertPath::gpu_reads_ram);
+    const plan::Placement slow = make_placement(1, interfaces::PrefillOrder::pass_by_pass,
+                                                interfaces::ColdExpertPath::cpu);
+    plan::CandidateQuote old =
+        make_quote("c", pre, fast, llama_passes(2, 1024, 1024, 0, false), single_interval(2, 1024, 256, 1, 1.0));
+    in.candidates.push_back(old);
+    const auto old_ranked = plan::rank_candidates(in);
+    check(old_ranked.size() == 1, "old quote ranks under the floor");
+    // Post-prefill: CPU-heavy decode under a new epoch. The remaining decode
+    // starts right after the prompt: [reused_prefix + prompt_rows, ...).
+    plan::PhaseQuote new_decode;
+    new_decode.placement = slow;
+    new_decode.capacity_known = true;
+    new_decode.fits = true;
+    new_decode.buffer_count = 1;
+    {
+      interfaces::ExpertRowCounts routing = interfaces::ExpertRowCounts::uniform_estimate(2, 8, 1.0, 2);
+      routing.counted_by = interfaces::BytesCountedBy::measurement;
+      for (int l = 0; l < 2; ++l) {
+        auto li = layer_input(l, 1, 1024, 1, true, &routing);
+        li.placement.cold_path = interfaces::ColdExpertPath::cpu;
+        li.placement.gpu_experts = {0, 1, 2, 3};
+        li.placement.cold_expert_indices = {4, 5, 6, 7};
+        li.placement.weight_upload_bytes = moe_upload_bytes();
+        auto w = models::build_layer_work(li, moe_dims());
+        w.context_pos = 1024;
+        new_decode.decode_intervals.push_back({1024, 1280, 1, 1.0, {std::move(w), std::move(w)}});
+        break;  // one interval built below instead; keep the loop shape simple
+      }
+      new_decode.decode_intervals.clear();
+      for (int l = 0; l < 2; ++l) {
+        auto li = layer_input(l, 1, 1024, 1, true, &routing);
+        li.placement.cold_path = interfaces::ColdExpertPath::cpu;
+        li.placement.gpu_experts = {0, 1, 2, 3};
+        li.placement.cold_expert_indices = {4, 5, 6, 7};
+        li.placement.weight_upload_bytes = moe_upload_bytes();
+        auto w = models::build_layer_work(li, moe_dims());
+        w.context_pos = 1024;
+        if (l == 0) {
+          plan::DecodeIntervalQuote iv;
+          iv.context_begin = 1024;
+          iv.context_end = 1280;
+          iv.decode_rows = 1;
+          iv.tokens_per_round = 1.0;
+          iv.layers.push_back(std::move(w));
+          new_decode.decode_intervals.push_back(std::move(iv));
+        } else {
+          new_decode.decode_intervals[0].layers.push_back(std::move(w));
+        }
+      }
+    }
+    plan::SwitchEdgeQuote edge = zero_edge(pre, slow);
+    edge.download_bytes = 1ULL << 30;
+    edge.upload_bytes = 1ULL << 30;
+    edge.return_bytes = 1ULL << 30;
+    const auto fresh_opt = plan::requote_decode_after_prefill(old, std::move(new_decode), edge, 2, "q5");
+    check(fresh_opt.has_value(), "a valid reissue returns the new quote");
+    check(!plan::requote_decode_after_prefill(old, old.decode, std::nullopt, 1, "q6").has_value(),
+          "a stale epoch refuses the reissue");
+    check(!plan::requote_decode_after_prefill(old, old.decode, std::nullopt, 2, "").has_value(),
+          "an empty quote_id refuses the reissue");
+    check(!plan::requote_decode_after_prefill(old, old.decode, std::nullopt, 2, "q1").has_value(),
+          "a reused quote_id refuses the reissue");
+    if (fresh_opt) {
+      const plan::CandidateQuote fresh = *fresh_opt;
+      check(old.epoch == 1 && old.quote_id == "q1", "the OLD (epoch, quote_id) is never mutated in place");
+      check(fresh.epoch == 2 && fresh.quote_id == "q5", "the requote carries a NEW (epoch, quote_id)");
+      check(fresh.decode.decode_intervals.size() == 1 && old.decode.decode_intervals.size() == 1,
+            "decode re-priced under the new quote");
+      check(fresh.prefill_to_decode && fresh.prefill_to_decode->return_bytes &&
+                *fresh.prefill_to_decode->return_bytes == (1ULL << 30),
+            "switch peak and return re-quoted on the new quote");
+      {
+        plan::RankInputs in2 = in;
+        in2.candidates = {fresh};
+        in2.gates.min_tokens_per_second = 1e9;  // nothing this slow passes
+        std::vector<plan::RejectedCandidate> refused;
+        const auto ranked = plan::rank_candidates(in2, &refused);
+        check(ranked.empty() && refused_with(refused, "decode floor"), "gates are re-checked on the new quote");
+      }
+    }
+  }
+
+  {  // Estimates rank labeled; elapsed-time samples authorize execution.
+    plan::RankInputs in;
+    in.speed = test_speed();
+    in.workload.prompt_rows = 256;
+    in.cpu_threads = 8;
+    const plan::Placement p = make_placement(256, interfaces::PrefillOrder::pass_by_pass,
+                                             interfaces::ColdExpertPath::gpu_reads_ram);
+    in.candidates.push_back(make_quote("e", p, p, llama_passes(1, 256, 256, 0, false), {}));
+    const auto ranked = plan::rank_candidates(in);
+    check(ranked.size() == 1 && ranked[0].has_estimates && !ranked[0].authorized_for_execution,
+          "physics estimates rank labeled, never authorized");
+  }
+
+  {  // Physical bus limit: 100 MB of CPU reads + 10 MB of PCIe on a
+    // 10 MB/ms shared bus finishes at >= 11 ms, never beating
+    // total_ram_bytes / concurrent_ram_bytes_per_ms.
+    auto bus_layers = [] {
+      interfaces::LayerWork w;
+      w.layer_index = 0;
+      w.rows = 64;
+      w.context_pos = 0;
+      auto add = [&](const char* id, interfaces::WorkStage::Device dev, double bytes) {
+        interfaces::WorkStage s;
+        s.stage_id = id;
+        s.device = dev;
+        s.precision = FLYX_DT_BF16;
+        s.bytes = bytes;
+        w.stages.push_back(s);
+        return int(w.stages.size()) - 1;
+      };
+      const int front = add("front", interfaces::WorkStage::Device::gpu, 1e3);
+      const int a = add("x_cpu", interfaces::WorkStage::Device::cpu, 1e8);
+      const int b = add("x_d2h", interfaces::WorkStage::Device::pcie_d2h, 1e7);
+      const int m = add("x_merge", interfaces::WorkStage::Device::gpu, 1e3);
+      w.stages[size_t(a)].depends_on.push_back(front);
+      w.stages[size_t(b)].depends_on.push_back(front);
+      w.stages[size_t(m)].depends_on.push_back(a);
+      w.stages[size_t(m)].depends_on.push_back(b);
+      return w;
+    };
+    plan::SpeedTable speed = test_speed();
+    speed.concurrent_ram_bytes_per_ms.value = 1e7;
+    speed.concurrent_ram_bytes_per_ms.counted_by = plan::TimeCountedBy::measurement;
+    plan::RankInputs in;
+    in.speed = std::move(speed);
+    in.workload.prompt_rows = 64;
+    in.cpu_threads = 8;
+    plan::Placement p = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
+                                       interfaces::ColdExpertPath::gpu_reads_ram);
+    plan::PassWorkQuote pass;
+    pass.context_pos = 0;
+    pass.rows = 64;
+    pass.layers = {bus_layers()};
+    in.candidates.push_back(make_quote("bus", p, p, {std::move(pass)}, {}, 1, "qbw", std::nullopt));
+    const auto ranked = plan::rank_candidates(in);
+    check(ranked.size() == 1, "bus-limit fixture ranks");
+    if (ranked.size() == 1)
+      check(*ranked[0].prefill_ms >= 11.0,
+            "concurrent RAM stages never beat total_ram_bytes / concurrent_ram_bytes_per_ms");
+  }
+
+  {  // HC layers emit unique stage ids (dense and MoE) and rank.
+    auto hc_work = [&](bool moe) {
+      interfaces::LayerWorkInput in;
+      in.layer_index = 0;
+      in.shape.rows = 64;
+      in.shape.context_pos = 0;
+      in.shape.rows_per_pass = 64;
+      in.shape.cpu_threads = 8;
+      interfaces::LayerDims d;
+      d.hidden = 32;
+      d.n_heads = 4;
+      d.n_kv = 2;
+      d.head_dim = 8;
+      d.attn_gate = FLYX_GATE_PER_HEAD;
+      d.hc = true;
+      d.hc_streams = 2;
+      d.hc_rank = 2;
+      d.hc_wide = 64;
+      interfaces::ExpertRowCounts routing;
+      if (moe) {
+        d.n_experts = 2;
+        d.top_k = 1;
+        d.expert_inter = 16;
+        routing.rows_per_expert = {{64.0, 0.0}};  // one layer, two experts
+        routing.counted_by = interfaces::BytesCountedBy::measurement;
+        in.expert_rows = &routing;
+        in.placement.gpu_experts = {0};
+        in.placement.cold_expert_indices = {1};
+        in.placement.cold_path = interfaces::ColdExpertPath::cpu;
+      } else {
+        d.inter = 64;
+      }
+      interfaces::LayerWork w = models::build_layer_work(in, d);
+      // Unique stage ids: the mixer and FFN mixes/scatters never collide.
+      std::vector<std::string> ids;
+      for (const auto& s : w.stages) ids.push_back(s.stage_id);
+      std::sort(ids.begin(), ids.end());
+      return std::pair(w, ids == std::vector<std::string>(ids.begin(), std::unique(ids.begin(), ids.end())));
+    };
+    for (bool moe : {false, true}) {
+      const auto [w, unique] = hc_work(moe);
+      check(w.valid && unique, moe ? "HC+MoE layer emits unique stage ids" : "dense HC layer emits unique stage ids");
+      if (w.valid) {
+        check(stage_index(w, "hc_attn_mix") >= 0 && stage_index(w, "hc_attn_scatter") >= 0 &&
+                  stage_index(w, "hc_ffn_mix") >= 0 && stage_index(w, "hc_ffn_scatter") >= 0,
+              "HC mix/scatter stages surround the mixer and the FFN");
+        if (moe) {
+          const int router = stage_index(w, "moe_router");
+          const int ffm = stage_index(w, "hc_ffn_mix");
+          bool after = false;
+          if (router >= 0) {
+            for (int dep : w.stages[size_t(router)].depends_on) {
+              if (w.stages[size_t(dep)].stage_id == "hc_ffn_mix") after = true;
+            }
+          }
+          check(router >= 0 && ffm >= 0 && ffm < router && after,
+                "moe_router runs after hc_ffn_mix on HC+MoE layers");
+        }
+      }
+      plan::RankInputs in;
+      in.speed = test_speed();
+      in.workload.prompt_rows = 64;
+      in.cpu_threads = 8;
+      plan::Placement p = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
+                                         interfaces::ColdExpertPath::gpu_reads_ram);
+      plan::PassWorkQuote pass;
+      pass.context_pos = 0;
+      pass.rows = 64;
+      pass.layers = {w};
+      in.candidates.push_back(make_quote(moe ? "hc-moe" : "hc-dense", p, p, {std::move(pass)}, {}));
+      const auto ranked = plan::rank_candidates(in);
+      check(ranked.size() == 1, moe ? "HC+MoE layer ranks" : "dense HC layer ranks");
+    }
+  }
+
+  {  // Weight-streaming buffer pool, vertical hold, and vertical skip of
+    // tail-pass uploads: each layer uploads ONCE for all chunks.
+    plan::RankInputs in;
+    in.speed = test_speed();
+    in.workload.prompt_rows = 512;
+    in.cpu_threads = 8;
+    const plan::Placement p = make_placement(256, interfaces::PrefillOrder::layer_by_layer,
+                                            interfaces::ColdExpertPath::gpu_reads_ram);
+    auto passes = llama_passes(1, 512, 256, 0, true);
+    in.candidates.push_back(make_quote("v", p, p, std::move(passes), {}));
+    const auto ranked = plan::rank_candidates(in);
+    check(ranked.size() == 1, "two-chunk vertical ranks");
+    if (ranked.size() == 1) {
+      auto layers = llama_layers(1, 256, 0, 256, true);
+      const double up = find_stage(layers[0], "weight_upload")->bytes / 1.6e7 + 0.005;
+      // Two chunks of compute plus ONE upload: strictly less than two full
+      // uploaded passes (pass_by_pass uploads twice).
+      plan::RankInputs in2;
+      in2.speed = test_speed();
+      in2.workload.prompt_rows = 512;
+      in2.cpu_threads = 8;
+      const plan::Placement pbp = make_placement(256, interfaces::PrefillOrder::pass_by_pass,
+                                                 interfaces::ColdExpertPath::gpu_reads_ram);
+      in2.candidates.push_back(make_quote("h", pbp, pbp, llama_passes(1, 512, 256, 0, true), {}));
+      const auto ranked2 = plan::rank_candidates(in2);
+      check(ranked2.size() == 1, "two-pass horizontal ranks");
+      if (ranked2.size() == 1)
+        check(*ranked[0].prefill_ms < *ranked2[0].prefill_ms - up / 2,
+              "vertical uploads once for all chunks, never per pass");
+    }
+  }
+
+  {  // Switch edge quotes: nullopt move/return bytes refuse; KV moves price.
+    auto edge_quote = [&](bool kv_stays, std::optional<uint64_t> kv_expected, bool null_download) {
       plan::RankInputs in;
       in.speed = test_speed();
       in.workload.prompt_rows = 256;
@@ -945,15 +2103,19 @@ int main(int argc, char** argv) {
       in.workload.decode_rows = 1;
       in.workload.tokens_per_round = 1;
       in.cpu_threads = 8;
-      const plan::Placement pre = make_placement(256, interfaces::PassOrder::pass_by_pass,
-                                                 interfaces::ColdPath::gpu_reads_ram);
+      const plan::Placement pre = make_placement(256, interfaces::PrefillOrder::pass_by_pass,
+                                                 interfaces::ColdExpertPath::gpu_reads_ram);
       plan::Placement dec = pre;
       dec.gpu_layers = 1;
-      plan::RankCandidateQuote q = make_quote("sw", pre, dec, llama_layers(1, 256, 0, 256, false),
-                                              llama_layers(1, 1, 256, 1, false), 1, "qsw");
+      plan::CandidateQuote q = make_quote("sw", pre, dec, llama_passes(1, 256, 256, 0, false),
+                                          single_interval(1, 256, 64, 1, 1.0), 1, "qsw");
       auto& e = *q.prefill_to_decode;
       e.kv_stays_in_place = kv_stays;
-      e.kv_move_bytes = kv_move;
+      if (!kv_stays) {
+        e.kv_download_bytes = kv_expected;
+        e.kv_upload_bytes = 0ULL;
+        e.kv_staging_bytes = 0ULL;
+      }
       if (null_download) e.download_bytes.reset();  // unknown move: never silently 0
       in.candidates.push_back(std::move(q));
       std::vector<plan::RejectedCandidate> refused;
@@ -961,42 +2123,21 @@ int main(int argc, char** argv) {
       return std::pair(ranked, refused);
     };
     {
-      const auto [ranked, refused] = edge_quote(false, 0, true);
+      const auto [ranked, refused] = edge_quote(false, std::nullopt, false);
+      check(ranked.empty() && refused_with(refused, "kv_download_bytes"),
+            "unknown KV quotes refuse instead of reading as 0");
+    }
+    {
+      const auto [ranked, refused] = edge_quote(false, 0ULL, true);
       check(ranked.empty() && refused_with(refused, "was never quoted"),
             "nullopt move/return bytes refuse instead of reading as 0");
     }
     {
-      plan::RankInputs in;
-      in.speed = test_speed();
-      in.workload.prompt_rows = 256;
-      in.cpu_threads = 8;
-      const plan::Placement p = make_placement(256, interfaces::PassOrder::pass_by_pass,
-                                               interfaces::ColdPath::gpu_reads_ram);
-      plan::RankCandidateQuote q = make_quote("est", p, p, llama_layers(1, 256, 0, 256, false), {}, 1, "qe");
-      q.bytes_counted_by = plan::BytesCountedBy::estimate;
-      in.candidates.push_back(std::move(q));
-      const auto ranked = plan::rank_candidates(in);
-      check(ranked.size() == 1 && ranked[0].has_estimates && !ranked[0].authorized_for_execution,
-            "a bytes estimate clears authorized_for_execution");
-    }
-    {
-      plan::RankInputs in;
-      in.speed = measured_speed();
-      in.workload.prompt_rows = 256;
-      in.cpu_threads = 8;
-      const plan::Placement p = make_placement(256, interfaces::PassOrder::pass_by_pass,
-                                               interfaces::ColdPath::gpu_reads_ram);
-      in.candidates.push_back(make_quote("auth", p, p, llama_layers(1, 256, 0, 256, false), {}, 1, "qa"));
-      const auto ranked = plan::rank_candidates(in);
-      check(ranked.size() == 1 && ranked[0].authorized_for_execution,
-            "backend_formula + all-measured SpeedTable sets authorized_for_execution");
-    }
-    {
       const auto [ranked, refused] = edge_quote(false, 100ULL << 20, false);
-      check(ranked.size() == 1, "non-zero kv_move_bytes with !kv_stays_in_place ranks");
+      check(ranked.size() == 1, "explicit zero-move KV bytes with moves quoted rank");
       if (ranked.size() == 1)
         check(ranked[0].switch_ms >= 100.0 * (1 << 20) / 1.6e7 - 1e-9,
-              "the KV move is priced as a transfer");
+              "the KV download is priced as a transfer");
     }
   }
 
@@ -1004,6 +2145,8 @@ int main(int argc, char** argv) {
     auto cpu_only_price = [&](int threads) {
       interfaces::LayerWork w;
       w.layer_index = 0;
+      w.rows = 64;
+      w.context_pos = 0;
       interfaces::WorkStage s;
       s.stage_id = "attn_cpu";
       s.device = interfaces::WorkStage::Device::cpu;
@@ -1016,9 +2159,13 @@ int main(int argc, char** argv) {
       in.speed = test_speed();
       in.workload.prompt_rows = 64;
       in.cpu_threads = threads;
-      const plan::Placement p = make_placement(64, interfaces::PassOrder::pass_by_pass,
-                                               interfaces::ColdPath::cpu);
-      in.candidates.push_back(make_quote("cpu", p, p, {w}, {}, 1, "qc"));
+      const plan::Placement p = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
+                                              interfaces::ColdExpertPath::cpu);
+      plan::PassWorkQuote pass;
+      pass.context_pos = 0;
+      pass.rows = 64;
+      pass.layers = {w};
+      in.candidates.push_back(make_quote("cpu", p, p, {std::move(pass)}, {}, 1, "qc", std::nullopt));
       return plan::rank_candidates(in);
     };
     const auto one = cpu_only_price(1);
@@ -1029,66 +2176,13 @@ int main(int argc, char** argv) {
             "attn_cpu scales with cpu_threads (8 threads run 8x faster than 1)");
   }
 
-  {  // BestCandidateTable: candidate #5 outside the build top-4 still wins
-    // Bucket 0 at short prompts; out-of-range and ttft-gate mismatches
-    // invalidate; the winning quote_id is a non-empty string_view.
-    auto scored = [](const std::string& id, double sw, double dec, double pre) {
-      plan::OffloadCandidate c;
-      c.candidate_id = id;
-      c.quote_epoch = 7;
-      c.quote_id = id;
-      c.switch_ms = sw;
-      c.decode_ms = dec;
-      c.prefill_ms = pre;
-      c.whole_ms = sw + dec + pre;
-      return c;
-    };
-    // Build rows 1024: B 40.24, A 61.2, X 70.24, Y 80.24, E5 61.44 (5th).
-    // Prompt 256: E5 15.36 wins over A 22.8 and B 32.56.
-    const std::vector<plan::OffloadCandidate> ranked{scored("B", 10.0, 20.0, 10.24), scored("A", 4.0, 6.0, 51.2),
-                                                     scored("X", 50.0, 10.0, 10.24), scored("Y", 60.0, 10.0, 10.24),
-                                                     scored("E5", 0.0, 0.0, 61.44)};
-    plan::RankInputs in;
-    in.speed = test_speed();
-    in.workload.prompt_rows = 1024;
-    in.workload.remaining_decode = 64;
-    in.gates.chat_ttft_ms = 500;
-    plan::BestCandidateTable table = plan::build_best_candidate_table(ranked, in, 1024, 8192);
-    check(table.valid, "bucket-local table builds");
-    auto q_at = [&](int prompt) {
-      plan::PickQuery q;
-      q.workload = in.workload;
-      q.workload.prompt_rows = prompt;
-      q.gates = in.gates;
-      q.speed_table_version = test_speed().version;
-      q.quote_epoch = 7;
-      return q;
-    };
-    {
-      const plan::PickResult r = plan::pick_candidate(table, q_at(256));
-      const auto* e = plan::pick_entry(table, r);
-      check(r.valid && e && e->candidate_id == "E5",
-            "candidate #5 outside the build top-4 enters Bucket 0 and wins at prompt_rows 256");
-      check(r.valid && !r.quote_id.empty() && r.quote_id == "E5",
-            "pick returns the winning quote_id as a non-empty string_view");
-    }
-    {
-      plan::PickQuery q = q_at(9000);
-      const plan::PickResult r = plan::pick_candidate(table, q);
-      check(!r.valid, "out-of-range prompt_rows invalidates instead of clamping");
-    }
-    {
-      plan::PickQuery q = q_at(256);
-      q.gates.chat_ttft_ms = 400;  // stricter bar
-      check(!plan::pick_candidate(table, q).valid, "a stricter ttft gate never reuses the table");
-    }
-  }
-
   if (bench) {
     // Local-only lookup latency benchmark (optimized Release build, NOT a CI
-    // gate). Times BestCandidateTable build, L2 fake-quote creation,
-    // pick_candidate lookups (p50/p95 over >= 10,000), and a mock L4
-    // quote-reference check/apply. Command: bin\rank_candidates_test.exe --bench
+    // gate). Batched timing (200 batches x 1000 varied lookups = 200,000
+    // lookups, per-batch elapsed nanoseconds divided by 1000, with a
+    // non-optimizable accumulator sink) so p50 and p95 report real positive
+    // ns/lookup, never a coarse-timer 0. Command:
+    // bin\rank_candidates_test.exe --bench
     const plan::SpeedTable speed = test_speed();
     auto build_inputs = [&] {
       plan::RankInputs in;
@@ -1100,13 +2194,14 @@ int main(int argc, char** argv) {
       in.cpu_threads = 8;
       for (int i = 0; i < 64; ++i) {
         plan::Placement p = make_placement(i % 2 ? 512 : 1024,
-                                           i % 3 ? interfaces::PassOrder::pass_by_pass
-                                                 : interfaces::PassOrder::layer_by_layer,
-                                           interfaces::ColdPath::gpu_reads_ram);
+                                           i % 3 ? interfaces::PrefillOrder::pass_by_pass
+                                                 : interfaces::PrefillOrder::layer_by_layer,
+                                           interfaces::ColdExpertPath::gpu_reads_ram);
         const bool streamed = i % 2 != 0;
-        in.candidates.push_back(make_quote("bench-" + std::to_string(i), p, p,
-                                           llama_layers(2, 512, 0, 512, streamed),
-                                           llama_layers(2, 1, 2048, 1, streamed)));
+        plan::CandidateQuote q =
+            make_quote("bench-" + std::to_string(i), p, p, llama_passes(2, 2048, p.rows_per_pass, 0, streamed),
+                       single_interval(2, 2048, 128, 1, 1.0), 7, "qb" + std::to_string(i));
+        in.candidates.push_back(std::move(q));
       }
       return in;
     };
@@ -1115,46 +2210,78 @@ int main(int argc, char** argv) {
     const auto t1 = std::chrono::steady_clock::now();
     const auto ranked = plan::rank_candidates(in);
     const auto t2 = std::chrono::steady_clock::now();
-    plan::BestCandidateTable table = plan::build_best_candidate_table(ranked, in, 512, 8192);
+    // Proven pieces spanning the lookup range, one per ranked candidate.
+    std::vector<plan::CandidateCostPiece> bench_pieces;
+    for (const auto& c : ranked) {
+      plan::CandidateCostPiece pc;
+      pc.candidate_id = c.candidate_id;
+      pc.quote_epoch = c.quote_epoch;
+      pc.quote_id = c.quote_id;
+      pc.prefill = c.prefill;
+      pc.decode = c.decode;
+      pc.rows_per_pass = c.rows_per_pass;
+      pc.prompt_lo = 0;
+      pc.prompt_hi = 8191;
+      pc.base_ms = c.switch_ms + c.decode_ms;
+      pc.per_row_ms = (c.prefill_ms ? *c.prefill_ms : 0) / 2048.0;
+      pc.has_estimates = c.has_estimates;
+      pc.authorized_for_execution = c.authorized_for_execution;
+      bench_pieces.push_back(pc);
+    }
+    plan::BestCandidateTable table = plan::build_best_candidate_table_pieces(bench_pieces, in, 512, 0, 8191);
     const auto t3 = std::chrono::steady_clock::now();
     plan::PickQuery q;
     q.workload = in.workload;
     q.gates = in.gates;
+    q.cpu_threads = in.cpu_threads;
     q.speed_table_version = speed.version;
     q.quote_epoch = ranked.empty() ? 0 : ranked[0].quote_epoch;
-    constexpr int kLookups = 20000;
-    std::vector<double> us;
-    us.reserve(kLookups);
-    for (int i = 0; i < kLookups; ++i) {
-      q.workload.prompt_rows = 256 + (i % 16) * 256;
+    constexpr int kBatches = 200;
+    constexpr int kPerBatch = 1000;
+    std::vector<double> ns_per_lookup;
+    ns_per_lookup.reserve(kBatches);
+    volatile std::uint64_t sink = 0;  // non-optimizable accumulator
+    for (int b = 0; b < kBatches; ++b) {
       const auto s = std::chrono::steady_clock::now();
-      volatile plan::PickResult r = plan::pick_candidate(table, q);
+      for (int i = 0; i < kPerBatch; ++i) {
+        q.workload.prompt_rows = 256 + ((b * kPerBatch + i) % 16) * 256;
+        const plan::PickResult r = plan::pick_candidate(table, q);
+        sink += std::uint64_t(r.valid ? r.bucket + r.entry + 1 : 0);
+      }
       const auto e = std::chrono::steady_clock::now();
-      (void)r;
-      us.push_back(std::chrono::duration<double, std::micro>(e - s).count());
+      ns_per_lookup.push_back(std::chrono::duration<double, std::nano>(e - s).count() / double(kPerBatch));
     }
     const auto t4 = std::chrono::steady_clock::now();
-    // Mock L4: quote-reference check + apply (epoch/quote match, capacity).
+    // Mock L4: quote-reference check/apply (epoch/quote match, capacity).
     int applies = 0;
     const auto t5 = std::chrono::steady_clock::now();
-    for (int i = 0; i < kLookups; ++i) {
-      q.workload.prompt_rows = 256 + (i % 16) * 256;
-      const plan::PickResult r = plan::pick_candidate(table, q);
-      const auto* e = plan::pick_entry(table, r);
-      if (e && e->quote_epoch == q.quote_epoch) ++applies;
+    for (int b = 0; b < kBatches; ++b) {
+      for (int i = 0; i < kPerBatch; ++i) {
+        q.workload.prompt_rows = 256 + ((b * kPerBatch + i) % 16) * 256;
+        const plan::PickResult r = plan::pick_candidate(table, q);
+        const auto* e = plan::pick_entry(table, r);
+        if (e && e->quote_epoch == q.quote_epoch) {
+          ++applies;
+          sink += e->quote_id.size();
+        }
+      }
     }
     const auto t6 = std::chrono::steady_clock::now();
-    std::sort(us.begin(), us.end());
-    const double p50 = us[us.size() / 2];
-    const double p95 = us[us.size() * 95 / 100];
+    (void)sink;
+    std::sort(ns_per_lookup.begin(), ns_per_lookup.end());
+    const double p50 = ns_per_lookup[ns_per_lookup.size() / 2];
+    const double p95 = ns_per_lookup[ns_per_lookup.size() * 95 / 100];
     auto ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
       return std::chrono::duration<double, std::milli>(b - a).count();
     };
     std::printf("bench: L2 fake-quote creation %.3f ms\n", ms(t0, t1));
     std::printf("bench: rank_candidates %.3f ms\n", ms(t1, t2));
     std::printf("bench: BestCandidateTable build %.3f ms\n", ms(t2, t3));
-    std::printf("bench: pick_candidate p50 %.3f us, p95 %.3f us over %d lookups\n", p50, p95, kLookups);
-    std::printf("bench: mock L4 quote check/apply %.3f ms for %d (%d applied)\n", ms(t5, t6), kLookups, applies);
+    std::printf("bench: pick_candidate p50 %.1f ns/lookup (%.3f us), p95 %.1f ns/lookup over %d lookups\n", p50,
+                p50 / 1000.0, p95, kBatches * kPerBatch);
+    std::printf("bench: mock L4 quote check/apply %.3f ms for %d (%d applied)\n", ms(t5, t6), kBatches * kPerBatch,
+                applies);
+    (void)t4;
   }
 
   return flyx::test::finish("rank_candidates_test");

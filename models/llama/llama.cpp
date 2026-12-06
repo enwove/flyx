@@ -22,6 +22,7 @@
 #include "models/drafters/registry.h"
 #include "models/dv.h"
 #include "models/gguf.h"
+#include "models/layer_work.h"
 
 namespace flyx::models::llama {
 namespace {
@@ -123,14 +124,11 @@ class Llama final : public Model {
   bool build(const ModelFile& file, const ModelOptions& o, std::string* err);
   std::vector<flyx_node> prefill_program() const override;
   std::vector<flyx_node> round_program(int width, int d, bool given) const override;
-  interfaces::LayerWork layer_work(const interfaces::LayerWorkInput& in) const override {
-    return llama_layer_work(in, work_dims_);
-  }
+  interfaces::LayerWork layer_work(const interfaces::LayerWorkInput& in) const override;
 
  private:
   void add_layers(std::vector<flyx_node>* p) const;
 
-  LlamaLayerDims work_dims_;
   int embed_ = -1, head_ = -1;
   std::vector<int> layers_;  // per layer: attention block, MLP block
   int dv_block_ = -1;        // DV, when it drafts
@@ -153,12 +151,6 @@ bool Llama::build(const ModelFile& file, const ModelOptions& o, std::string* err
                   "checkpoint with python/convert",
            false;
   const Config c = GgufMeta::is(file) ? read_gguf_config(file) : read_config(file.header().at("config"));
-  work_dims_.hidden = c.hidden;
-  work_dims_.inter = c.inter;
-  work_dims_.n_heads = c.n_heads;
-  work_dims_.n_kv = c.n_kv;
-  work_dims_.head_dim = c.head_dim;
-  work_dims_.sliding_window = 0;  // Llama/Qwen3: full causal context
   const Lora lora = GgufMeta::is(file) ? Lora{} : read_lora(file);
   // A PEFT adapter given beside the model (--lora): Hugging Face's rows, which are this family's in either format.
   const CompanionLora peft = find_lora(
@@ -269,6 +261,16 @@ bool Llama::build(const ModelFile& file, const ModelOptions& o, std::string* err
     }
   }
   finish(H, V);
+  // A Llama layer is attention + MLP: anything else is a bad file, refused
+  // at open rather than priced wrong per layer. The hook re-checks kinds and
+  // reads exact weight bytes from the description per call.
+  for (size_t i = 0; i < layers_.size(); i += 2) {
+    const flyx_block& ab = desc().blocks[layers_[i]];
+    const flyx_block& mb = desc().blocks[layers_[i + 1]];
+    if (ab.kind != FLYX_BLOCK_ATTN) return *err = "layer " + std::to_string(i / 2) + ": not an attention block", false;
+    if (mb.kind != FLYX_BLOCK_MLP)
+      return *err = "layer " + std::to_string(i / 2) + ": not an MLP block", false;
+  }
   return true;
 }
 
@@ -320,218 +322,68 @@ std::unique_ptr<Model> open(const ModelFile& file, const ModelOptions& o, std::s
   return m->build(file, o, err) ? std::move(m) : nullptr;
 }
 
-// Plain GQA (+ optional sliding window) attention + dense FFN work.
-//
-// Attention pairs (FLOPs): full causal r*p + r*(r+1)/2, or, with a window,
-// the pairs inside the window only. Split by the CPU segment [cpu_kv_begin,
-// cpu_kv_end): gpu_attention_pairs and cpu_attention_pairs are disjoint and
-// sum to the exact total. VRAM traffic is NOT pairs times a logical pair
-// size: it is the kernel's tiled reads (ceil(r / q_tile) tiles over the
-// distinct KV positions the tile reuses) plus Q/O reads/writes plus the
-// projection weights. The CPU stage holds CPU compute only; query delivery,
-// partial-result return, and the merge are separate dependent stages.
-// Newly produced KV (r rows) is emitted ONCE as kv_writeback.
-interfaces::LayerWork llama_layer_work(const interfaces::LayerWorkInput& in, const LlamaLayerDims& dims) {
-  using interfaces::WorkStage;
+// The layer's work from its ACTUAL built blocks and exact weight bytes: the
+// entry point inspects only the real per-layer flyx_blocks and tensor views
+// for in.layer_index, fills the shared LayerDims, and calls the shared
+// per-block-kind formulas. No per-model dims, no per-model formula copies.
+interfaces::LayerWork Llama::layer_work(const interfaces::LayerWorkInput& in) const {
   interfaces::LayerWork out;
   out.layer_index = in.layer_index;
-  const int r = in.shape.rows;
-  const int p = in.shape.context_pos;
-  if (r <= 0 || p < 0 || dims.hidden <= 0 || dims.inter <= 0 || dims.n_heads <= 0 || dims.n_kv <= 0 ||
-      dims.head_dim <= 0 || dims.n_heads % dims.n_kv != 0) {
+  out.rows = in.shape.rows;
+  out.context_pos = in.shape.context_pos;
+  const int n = int(layers_.size()) / 2;
+  if (in.layer_index < 0 || in.layer_index >= n) {
+    out.valid = false;
+    out.error =
+        "layer " + std::to_string(in.layer_index) + " out of range (0.." + std::to_string(n - 1) + ")";
     return out;
   }
-  auto elem_bytes = [](flyx_dtype dtype) -> double {
-    // Block-quantized dtypes bill their logical per-element bytes from the
-    // block geometry (include/flyx/backend_abi.h), matching SpeedTable::
-    // dtype_bytes; dense dtypes use their element width.
-    const int32_t values = flyx_block_values(int32_t(dtype));
-    const int32_t bytes = flyx_block_bytes(int32_t(dtype));
-    if (values > 0 && bytes > 0) return double(bytes) / double(values);
-    switch (dtype) {
-      case FLYX_DT_BF16:
-      case FLYX_DT_F16:
-        return 2.0;
-      case FLYX_DT_F32:
-      case FLYX_DT_I32:
-      case FLYX_DT_U32:
-        return 4.0;
-      case FLYX_DT_F64:
-      case FLYX_DT_I64:
-        return 8.0;
-      case FLYX_DT_U8:
-      case FLYX_DT_F8E4M3:
-        return 1.0;
-      case FLYX_DT_NVFP4:
-      case FLYX_DT_GGML_MXFP4:
-        return 0.5625;  // 4.5 bits: value bits plus amortized scales
-      default:
-        break;
-    }
-    return 2.0;
+  const flyx_block& ab = desc().blocks[layers_[size_t(2 * in.layer_index)]];
+  const flyx_block& mb = desc().blocks[layers_[size_t(2 * in.layer_index + 1)]];
+  if (ab.kind != FLYX_BLOCK_ATTN || mb.kind != FLYX_BLOCK_MLP) {
+    out.valid = false;
+    out.error = "layer " + std::to_string(in.layer_index) + ": not an attention + MLP layer";
+    return out;
+  }
+  auto weight_bytes = [&](int w) -> double {
+    if (w < 0 || w >= desc().n_weights || !desc().weights[w].t) return -1;
+    return double(desc().weights[w].t->nbytes);
   };
-  const double wb = elem_bytes(in.shape.weight_dtype);
-  const double cb = elem_bytes(in.shape.compute_dtype);
-  const double kb = elem_bytes(in.shape.kv_dtype);
-  const int H = dims.hidden, I = dims.inter, nh = dims.n_heads, nkv = dims.n_kv, hd = dims.head_dim;
-  const int window = dims.sliding_window;
-  const int cb_seg = std::max(0, in.placement.cpu_kv_begin);
-  const int ce_seg = std::max(cb_seg, in.placement.cpu_kv_end);
-
-  // Exact pair counts, split per row so GPU/CPU shares are disjoint.
-  double total_pairs = 0, gpu_pairs = 0, cpu_pairs = 0;
-  for (int i = 0; i < r; ++i) {
-    const int pos = p + i;
-    int span = pos + 1;  // causal positions read by this row
-    if (window > 0) span = std::min(span, window);
-    total_pairs += double(span);
-    const int lo = window > 0 ? std::max(0, pos + 1 - window) : 0;
-    const int hi = pos + 1;
-    const int cpu_lo = std::max(lo, cb_seg);
-    const int cpu_hi = std::min(hi, ce_seg);
-    const int cpu_n = std::max(0, cpu_hi - cpu_lo);
-    cpu_pairs += double(cpu_n);
-    gpu_pairs += double(span - cpu_n);
-  }
-  out.gpu_attention_pairs = gpu_pairs;
-  out.cpu_attention_pairs = cpu_pairs;
-
-  const double kv_row = in.placement.kv_bytes_per_pos > 0
-                            ? in.placement.kv_bytes_per_pos
-                            : 2.0 * double(nkv) * double(hd) * kb;
-  // Distinct KV positions this pass reads: [max(0, p+1-span0), p+r).
-  const int first_span = window > 0 ? std::min(p + 1, window) : p + 1;
-  const int read_lo = window > 0 ? std::max(0, p + 1 - window) : 0;
-  const int read_hi = p + r;
-  const int distinct = std::max(0, read_hi - read_lo);
-  const int cpu_pos = std::max(0, std::min(read_hi, ce_seg) - std::max(read_lo, cb_seg));
-  const int gpu_pos = distinct - cpu_pos;
-  (void)first_span;
-  const int q_tile = in.shape.attention_q_tile_rows > 0 ? in.shape.attention_q_tile_rows : r;
-  const double tiles = double((r + q_tile - 1) / q_tile);
-  const double tiled_gpu_kv = tiles * double(gpu_pos) * kv_row;
-
-  const double qkv_params = double(H) * double(hd) * double(nh + 2 * nkv);
-  const double o_params = double(H) * double(nh) * double(hd);
-  const double ffn_params = 3.0 * double(H) * double(I);
-  const double attn_w_bytes = (qkv_params + o_params) * wb;
-  const double ffn_w_bytes = ffn_params * wb;
-  const double layer_w_bytes = attn_w_bytes + ffn_w_bytes;
-  const double kv_new_bytes = double(r) * kv_row;
-  out.kv_writeback_bytes = kv_new_bytes;
-
-  auto add_stage = [&](const char* id, WorkStage::Device dev, double bytes, double flops, flyx_dtype prec) -> int {
-    WorkStage s;
-    s.stage_id = id;
-    s.device = dev;
-    s.precision = prec;
-    s.bytes = bytes;
-    s.flops = flops;
-    const int idx = int(out.stages.size());
-    out.stages.push_back(std::move(s));
-    return idx;
-  };
-
-  // Disk -> pageable host -> upload hops for disk-resident weights.
-  int upload_idx = -1;
-  if (in.placement.stream_weights) {
-    if (in.placement.weight_on_disk) {
-      const double disk_bytes =
-          in.placement.disk_read_bytes > 0 ? in.placement.disk_read_bytes : layer_w_bytes;
-      const int disk = add_stage("weight_disk", WorkStage::Device::disk, disk_bytes, 0, in.shape.weight_dtype);
-      const double staging_bytes =
-          in.placement.host_staging_bytes > 0 ? in.placement.host_staging_bytes : layer_w_bytes;
-      const int staging =
-          add_stage("weight_host_stage", WorkStage::Device::host_ram_stage, staging_bytes, 0, in.shape.weight_dtype);
-      out.stages[size_t(staging)].depends_on.push_back(disk);
-      const double up_bytes =
-          in.placement.weight_upload_bytes > 0 ? in.placement.weight_upload_bytes : layer_w_bytes;
-      upload_idx = add_stage("weight_upload", WorkStage::Device::pcie_h2d, up_bytes, 0, in.shape.weight_dtype);
-      out.stages[size_t(upload_idx)].pinned_host = !in.placement.weight_pageable_host;
-      out.stages[size_t(upload_idx)].needs_copy_start = up_bytes > 0;
-      out.stages[size_t(upload_idx)].waits_for_weight_buffer = true;
-      out.stages[size_t(upload_idx)].depends_on.push_back(staging);
-    } else {
-      const double up_bytes =
-          in.placement.weight_upload_bytes > 0 ? in.placement.weight_upload_bytes : layer_w_bytes;
-      upload_idx = add_stage("weight_upload", WorkStage::Device::pcie_h2d, up_bytes, 0, in.shape.weight_dtype);
-      out.stages[size_t(upload_idx)].pinned_host = !in.placement.weight_pageable_host;
-      out.stages[size_t(upload_idx)].needs_copy_start = up_bytes > 0;
-      out.stages[size_t(upload_idx)].waits_for_weight_buffer = true;
+  interfaces::LayerDims dims;
+  dims.hidden = ab.attn.hidden;
+  dims.inter = mb.mlp.inter;
+  dims.n_heads = ab.attn.n_heads;
+  dims.n_kv = ab.attn.n_kv;
+  dims.head_dim = ab.attn.head_dim;
+  dims.sliding_window = ab.attn.window;
+  dims.attn_gate = ab.attn.gate;
+  dims.attn_qkv_bytes = 0;
+  for (int w : {ab.attn.q, ab.attn.k, ab.attn.v}) {
+    const double b = weight_bytes(w);
+    if (b < 0) {
+      out.valid = false;
+      out.error = "layer " + std::to_string(in.layer_index) + ": unreadable attention weight";
+      return out;
     }
+    dims.attn_qkv_bytes += b;
   }
-
-  // Attention front: QKV projections on the GPU.
-  int front = add_stage("attn_qkv", WorkStage::Device::gpu, qkv_params * wb + 2.0 * double(r) * double(H) * cb,
-                        2.0 * double(r) * qkv_params, in.shape.compute_dtype);
-  out.stages[size_t(front)].waits_for_prev_layer_gpu = true;
-  if (upload_idx >= 0) out.stages[size_t(front)].depends_on.push_back(upload_idx);
-
-  // Query delivery to the CPU segment.
-  int d2h = -1;
-  if (cpu_pairs > 0) {
-    d2h = add_stage("attn_d2h", WorkStage::Device::pcie_d2h, double(r) * double(H) * cb, 0,
-                    in.shape.compute_dtype);
-    out.stages[size_t(d2h)].needs_copy_start = true;
-    out.stages[size_t(d2h)].depends_on.push_back(front);
+  dims.attn_o_bytes = weight_bytes(ab.attn.o);
+  if (dims.attn_o_bytes < 0) {
+    out.valid = false;
+    out.error = "layer " + std::to_string(in.layer_index) + ": unreadable attention weight";
+    return out;
   }
-  // CPU attention segment: CPU compute ONLY (no transfers, no merge here).
-  int cpu = -1;
-  if (cpu_pairs > 0) {
-    cpu = add_stage("attn_cpu", WorkStage::Device::cpu, double(cpu_pos) * kv_row,
-                    4.0 * cpu_pairs * double(nh) * double(hd), in.shape.compute_dtype);
-    out.stages[size_t(cpu)].needs_sync = true;
-    if (d2h >= 0) out.stages[size_t(cpu)].depends_on.push_back(d2h);
+  dims.dense_ffn_bytes = 0;
+  for (int w : {mb.mlp.gate, mb.mlp.up, mb.mlp.down}) {
+    const double b = weight_bytes(w);
+    if (b < 0) {
+      out.valid = false;
+      out.error = "layer " + std::to_string(in.layer_index) + ": unreadable MLP weight";
+      return out;
+    }
+    dims.dense_ffn_bytes += b;
   }
-  // GPU attention segment over the tiled KV (scores and context; the output
-  // projection is its own stage below so 100% CPU attention never drops it).
-  int gpu = -1;
-  if (gpu_pairs > 0 || cpu_pairs == 0) {
-    gpu = add_stage("attn_gpu", WorkStage::Device::gpu, tiled_gpu_kv + 2.0 * double(r) * double(H) * cb,
-                    4.0 * gpu_pairs * double(nh) * double(hd), in.shape.compute_dtype);
-    out.stages[size_t(gpu)].depends_on.push_back(front);
-  }
-  // Partial-result return and GPU merge of the two segments.
-  int h2d = -1, merge = -1;
-  if (cpu_pairs > 0) {
-    h2d = add_stage("attn_h2d", WorkStage::Device::pcie_h2d, double(r) * double(H) * cb, 0,
-                    in.shape.compute_dtype);
-    out.stages[size_t(h2d)].needs_copy_start = true;
-    if (cpu >= 0) out.stages[size_t(h2d)].depends_on.push_back(cpu);
-    merge = add_stage("attn_merge", WorkStage::Device::gpu, 2.0 * double(r) * double(H) * cb,
-                      8.0 * double(r) * double(nh), in.shape.compute_dtype);
-    out.stages[size_t(merge)].needs_sync = true;
-    if (h2d >= 0) out.stages[size_t(merge)].depends_on.push_back(h2d);
-    if (gpu >= 0) out.stages[size_t(merge)].depends_on.push_back(gpu);
-  }
-  // Output projection after the merge (or directly after the GPU segment):
-  // the GPU follow-up that the attention merge feeds.
-  int attn_o = add_stage("attn_o", WorkStage::Device::gpu, o_params * wb + 2.0 * double(r) * double(H) * cb,
-                         2.0 * double(r) * o_params, in.shape.compute_dtype);
-  if (merge >= 0) {
-    out.stages[size_t(attn_o)].depends_on.push_back(merge);
-  } else if (gpu >= 0) {
-    out.stages[size_t(attn_o)].depends_on.push_back(gpu);
-  } else {
-    out.stages[size_t(attn_o)].depends_on.push_back(front);
-  }
-  const int attn_done = attn_o;
-
-  // Newly produced KV write-back, emitted ONCE.
-  int wback = add_stage("kv_writeback", WorkStage::Device::gpu, kv_new_bytes, 0, in.shape.kv_dtype);
-  if (in.placement.write_kv_to_host) {
-    out.stages[size_t(wback)].device = WorkStage::Device::pcie_d2h;
-    out.stages[size_t(wback)].needs_copy_start = kv_new_bytes > 0;
-  }
-  out.stages[size_t(wback)].depends_on.push_back(attn_done);
-
-  // Dense FFN: weights plus the r rows' GEMMs.
-  int ffn = add_stage("ffn", WorkStage::Device::gpu, ffn_w_bytes + 2.0 * double(r) * double(H) * cb +
-                                                        double(r) * double(I) * cb,
-                      6.0 * double(r) * double(H) * double(I), in.shape.compute_dtype);
-  out.stages[size_t(ffn)].depends_on.push_back(attn_done);
-  if (in.placement.stream_weights) out.stages[size_t(ffn)].releases_weight_buffer = true;
-  return out;
+  return build_layer_work(in, dims);
 }
 
 }  // namespace flyx::models::llama
