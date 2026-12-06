@@ -53,6 +53,16 @@ void test_enabled_trace_end_to_end_fake_data() {
   check(writer.open(trace_path, &err), "open trace file succeeds");
   check(writer.enabled(), "opened trace writer is enabled");
 
+  // 0. Startup measurement summary record.
+  {
+    exec::StartupTraceRecord st;
+    st.startup_measurement_ms = 1234.5;
+    st.cache_hit = false;
+    st.cache_key = "RTX5070Ti|591.44|build";
+    st.scopes_measured = 14;
+    writer.write_startup(st);
+  }
+
   // 1. SpeedTable series points + two_rule_bound / exact_point info.
   {
     exec::SpeedSeriesTraceRecord s1;
@@ -130,6 +140,11 @@ void test_enabled_trace_end_to_end_fake_data() {
     u.cell_ctx_lo = 0;
     u.cell_ctx_hi = 2048;
     u.chosen_plan = cell.plan;
+    u.runner_up_hi = 15.0;
+    u.runner_up_lo = 13.5;
+    u.runner_up_plan = plan::OffloadPlan{8, 16, interfaces::ColdExpertPath::cpu,
+                                         interfaces::PrefillOrder::layer_by_layer, false};
+    u.runner_up_reason = "higher move+pass price across cell corners";
     u.priced_move_out_ms = 2.0;
     u.priced_pass_ms = 8.5;
     u.priced_move_back_ms = 2.0;
@@ -172,7 +187,7 @@ void test_enabled_trace_end_to_end_fake_data() {
   }
 
   writer.close();
-  check(writer.lines_written() == 8, "expected 8 JSONL trace lines written");
+  check(writer.lines_written() == 9, "expected 9 JSONL trace lines written");
 
   // Parse and inspect every emitted line from disk.
   std::ifstream in(trace_path);
@@ -181,27 +196,31 @@ void test_enabled_trace_end_to_end_fake_data() {
   buf << in.rdbuf();
   in.close();
   const auto lines = split_lines(buf.str());
-  check(lines.size() == 8, "read back 8 non-empty JSONL lines");
+  check(lines.size() == 9, "read back 9 non-empty JSONL lines");
 
-  assert_contains(lines[0], "\"type\":\"speed_series\"", "line 0 is speed_series");
-  assert_contains(lines[0], "\"bound_mode\":\"exact_point\"", "line 0 has bound_mode");
-  assert_contains(lines[1], "\"bound_mode\":\"two_rule_bound\"", "line 1 has two_rule_bound");
-  assert_contains(lines[2], "\"type\":\"table_telemetry\"", "line 2 is table_telemetry");
-  assert_contains(lines[2], "\"cell_count\":48", "line 2 has cell_count");
-  assert_contains(lines[2], "\"max_survivors_k\":3", "line 2 has K");
-  assert_contains(lines[2], "\"survivor_histogram\":[0,30,12,6]", "line 2 has survivor_histogram");
-  assert_contains(lines[2], "\"t_price_ms\":2.45", "line 2 has t_price_ms");
-  assert_contains(lines[2], "\"lookup_p50_ns\":85", "line 2 has lookup_p50_ns");
-  assert_contains(lines[2], "\"lookup_p99_ns\":190", "line 2 has lookup_p99_ns");
-  assert_contains(lines[3], "\"type\":\"table_built\"", "line 3 is table_built");
-  assert_contains(lines[4], "\"type\":\"lookup\"", "line 4 is lookup");
-  assert_contains(lines[5], "\"type\":\"unit\"", "line 5 is hit unit trace");
-  assert_contains(lines[5], "\"draft_tokens\":4", "line 5 carries draft_tokens");
-  assert_contains(lines[5], "\"residency_calls\":[", "line 5 carries residency_calls");
-  assert_contains(lines[5], "\"router\":[", "line 5 carries router counts vs bound");
-  assert_contains(lines[5], "\"lookup_ns\":92", "line 5 carries lookup_ns");
-  assert_contains(lines[6], "\"no_plan_reason\":\"rows_out_of_range\"", "line 6 records explicit NoPlanReason");
-  assert_contains(lines[7], "\"type\":\"refusal\"", "line 7 records refusal");
+  assert_contains(lines[0], "\"type\":\"startup_measurement\"", "line 0 is startup_measurement");
+  assert_contains(lines[0], "\"startup_measurement_ms\":1234.5", "line 0 has startup_measurement_ms");
+  assert_contains(lines[1], "\"type\":\"speed_series\"", "line 1 is speed_series");
+  assert_contains(lines[1], "\"bound_mode\":\"exact_point\"", "line 1 has bound_mode");
+  assert_contains(lines[2], "\"bound_mode\":\"two_rule_bound\"", "line 2 has two_rule_bound");
+  assert_contains(lines[3], "\"type\":\"table_telemetry\"", "line 3 is table_telemetry");
+  assert_contains(lines[3], "\"cell_count\":48", "line 3 has cell_count");
+  assert_contains(lines[3], "\"max_survivors_k\":3", "line 3 has K");
+  assert_contains(lines[3], "\"survivor_histogram\":[0,30,12,6]", "line 3 has survivor_histogram");
+  assert_contains(lines[3], "\"t_price_ms\":2.45", "line 3 has t_price_ms");
+  assert_contains(lines[3], "\"lookup_p50_ns\":85", "line 3 has lookup_p50_ns");
+  assert_contains(lines[3], "\"lookup_p99_ns\":190", "line 3 has lookup_p99_ns");
+  assert_contains(lines[4], "\"type\":\"table_built\"", "line 4 is table_built");
+  assert_contains(lines[5], "\"type\":\"lookup\"", "line 5 is lookup");
+  assert_contains(lines[6], "\"type\":\"unit\"", "line 6 is hit unit trace");
+  assert_contains(lines[6], "\"draft_tokens\":4", "line 6 carries draft_tokens");
+  assert_contains(lines[6], "\"runner_up\":{", "line 6 carries runner_up");
+  assert_contains(lines[6], "\"why_lost\":\"higher move+pass price", "line 6 carries runner_up why_lost");
+  assert_contains(lines[6], "\"residency_calls\":[", "line 6 carries residency_calls");
+  assert_contains(lines[6], "\"router\":[", "line 6 carries router counts vs bound");
+  assert_contains(lines[6], "\"lookup_ns\":92", "line 6 carries lookup_ns");
+  assert_contains(lines[7], "\"no_plan_reason\":\"rows_out_of_range\"", "line 7 records explicit NoPlanReason");
+  assert_contains(lines[8], "\"type\":\"refusal\"", "line 8 records refusal");
 
   std::remove(trace_path.c_str());
 }
