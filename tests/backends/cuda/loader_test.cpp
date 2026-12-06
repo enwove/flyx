@@ -6734,7 +6734,7 @@ void cold_planes_drop_copy() {
       const auto& f0 = std::get<MoeBlock>(m.blocks.front());
       for (const auto& mat : {f0.cold_gu, f0.cold_down}) {
         require(!mat->data.empty(), "ColdMatrix always keeps its data copy (no plane reading)");
-        require(mat->uses_quant() && mat->quant_dot && !mat->scales.empty(),
+        require(mat->uses_quant() && mat->quant_dot && mat->scales.empty() == !c.scale,
                 "ColdMatrix resolves the fast ggml kernels on its data copy");
         if (options.keep_expert_archive) {
           require(bool(mat->archive_pinned) == want_pinned && mat->archive.empty() == want_pinned,
