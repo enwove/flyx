@@ -1995,15 +1995,44 @@ int opened_placement(flyx_bmodel* m, flyx_opened_placement* out) {
   }
   out->gpu_layers = resident_layers;
   const OffloadRuntime* o = m->offload.get();
+  // Bound per-layer residency facts: a single scalar describes the placement only where every MoE target layer
+  // carries the same expert count. Differing layers report unknown (-1, never a requested cap or rounded mean).
+  bool uniform_moe = true;
+  int first_moe_experts = -1;
+  int moe_layers = 0;
+  for (const auto& layer_blocks : target_layers) {
+    int layer_experts = 0;
+    bool is_moe = false;
+    for (int bi : layer_blocks) {
+      const Block& blk = m->blocks[size_t(bi)];
+      if (const auto* moe = std::get_if<MoeBlock>(&blk)) {
+        is_moe = true;
+        layer_experts = std::max(layer_experts, std::max(0, moe->n_experts));
+      }
+    }
+    if (is_moe) {
+      ++moe_layers;
+      if (first_moe_experts < 0) first_moe_experts = layer_experts;
+      if (layer_experts != first_moe_experts) uniform_moe = false;
+    }
+  }
   if (o && o->maps_experts()) {
-    const int init_cap = std::max(0, std::min(m->opt.gpu_experts, max_experts));
-    out->gpu_experts_per_layer = std::max(0, std::min(m->offload->mapped_experts().resident_count(init_cap), max_experts));
+    if (!uniform_moe) {
+      out->gpu_experts_per_layer = -1;
+    } else {
+      const int init_cap = std::max(0, std::min(m->opt.gpu_experts, max_experts));
+      out->gpu_experts_per_layer = std::max(0, std::min(m->offload->mapped_experts().resident_count(init_cap), max_experts));
+    }
     out->cold_path = o->hybrid() ? FLYX_OBSERVED_COLD_GPU_AND_CPU : FLYX_OBSERVED_COLD_GPU_READS_RAM;
   } else if (o && o->experts()) {
-    uint64_t pairs = 0, cold = 0, bytes = 0, cpu_path_cold = 0;
-    double seconds = 0, resident = 0;
-    o->decode_counts(&pairs, &cold, &bytes, &seconds, &resident, &cpu_path_cold);
-    out->gpu_experts_per_layer = std::max(0, std::min(int(std::lround(resident)), max_experts));
+    if (moe_layers != 1) {
+      out->gpu_experts_per_layer = -1;
+    } else {
+      uint64_t pairs = 0, cold = 0, bytes = 0, cpu_path_cold = 0;
+      double seconds = 0, resident = 0;
+      o->decode_counts(&pairs, &cold, &bytes, &seconds, &resident, &cpu_path_cold);
+      out->gpu_experts_per_layer = std::max(0, std::min(int(std::lround(resident)), max_experts));
+    }
     out->cold_path = FLYX_OBSERVED_COLD_CPU;
   } else {
     out->gpu_experts_per_layer = max_experts;

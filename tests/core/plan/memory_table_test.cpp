@@ -839,7 +839,7 @@ int main() {
         check(!TestMT::is_current(full, old_epoch), "old epoch is stale after the drop");
       }
     }
-    // Mid-batch drop refuses the batch; re-quote succeeds coherently.
+    // Mid-batch headroom tick with unchanged bills proceeds (tolerant: invalidate only on bill/placement change).
     {
       auto calls = std::make_shared<int>(0);
       plan::MemoryTable::Backend be;
@@ -886,14 +886,15 @@ int main() {
       ra.layout.max_ctx = 8192;
       auto rb = ra;
       std::string r0;
-      auto refused = TestMT::memory_needed_many(full, {ra, rb}, &r0);
-      check(!refused.has_value(), "mid-batch drop refuses the batch");
-      check(r0.find("mid-batch") != std::string::npos, "mid-batch refusal names the epoch advance");
-      const uint64_t after_refuse = TestMT::quote_version(full);
+      auto quoted = TestMT::memory_needed_many(full, {ra, rb}, &r0);
+      check(quoted.has_value(), "mid-batch headroom tick with unchanged bills proceeds (" + r0 + ")");
+      if (quoted) check(quoted->free_vram == 50 || quoted->free_vram == 100,
+                        "tolerant batch carries a coherent snapshot");
+      const uint64_t after_quote = TestMT::quote_version(full);
       std::string r1;
       auto q50 = TestMT::memory_needed_many(full, {ra, rb}, &r1);
       check(q50.has_value() && q50->free_vram == 50, "re-quote succeeds coherently with 50 free");
-      if (q50) check(q50->quote_version == after_refuse, "re-quote carries the new epoch");
+      if (q50) check(q50->quote_version == after_quote, "tolerant re-quote keeps the epoch (no bill change)");
     }
   }
 
@@ -3485,9 +3486,9 @@ int main() {
       std::string err;
       auto re = TestMT::read_issued_quote(tbl, quoted->quote_version, qc.quote_id, &err);
       check(!re.has_value(), "P1#1b mid-quote free_vram 200->0 with unchanged bill refuses");
-      check(err.find("mid-revalidation") != std::string::npos ||
-                err.find("live resource") != std::string::npos,
-            "P1#1b refusal names live resource change (mid-revalidation)");
+      check(err.find("mid-revalidation") != std::string::npos || err.find("live resource") != std::string::npos ||
+                err.find("insufficient live VRAM") != std::string::npos,
+            "P1#1b refusal names live resource change or shortfall (mid-revalidation/fits)");
       // Stored admission (device 1MB + session) no longer fits live 0 VRAM:
       // even without version bump, admission check refuses.
       *free_vram = 0;

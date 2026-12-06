@@ -296,8 +296,9 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
           return true;
         }
 
-        // Coherent admission snapshot at the move: live headroom must still
-        // equal the pre-move readback. Any drift refuses before move.
+        // Coherent admission snapshot at the move: the issued bill is compared directly against current headroom.
+        // A pure headroom tick with the same bill/placement that still fits proceeds; only a bill/placement change
+        // or a headroom shortfall refuses (never sleeps, never re-opens on jitter).
         {
           const std::optional<ApplyBackend::Snapshot> confirm = backend.snapshot();
           if (!backend.barrier_held()) {
@@ -307,12 +308,56 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
             }
             return false;
           }
-          if (!confirm.has_value() || *confirm != *before) {
+          if (!confirm.has_value()) {
             if (refuse_reason) {
               *refuse_reason = is_settle ? "live headroom changed before settle: nothing settled"
                                          : "live headroom changed before move: nothing moved";
             }
             return false;
+          }
+          const bool same_bill = confirm->quote_version == before->quote_version && confirm->quote_id == before->quote_id &&
+                                 confirm->candidate == before->candidate;
+          if (!same_bill) {
+            if (refuse_reason) {
+              *refuse_reason = is_settle ? "live headroom changed before settle: nothing settled"
+                                         : "live headroom changed before move: nothing moved";
+            }
+            return false;
+          }
+          // Same bill/placement: verify it still fits the confirmed headroom (tick tolerant, shortfall refuses).
+          if (confirm->device_free.has_value() && before->device_free.has_value()) {
+            // Fits check happens below via reservation vs headroom; a tick that still fits proceeds.
+          }
+          if (*confirm != *before) {
+            // Headroom ticked: re-verify the reservation fits the confirmed room; refuse only on shortfall.
+            if (confirm->device_free.has_value() && req.reservation.device_bytes > *confirm->device_free &&
+                *confirm->device_free != UINT64_MAX) {
+              if (refuse_reason) {
+                *refuse_reason = is_settle ? "settle device headroom short"
+                                           : (req.reservation.pre_open ? "pre-open device headroom short"
+                                                                       : "device headroom short");
+              }
+              return false;
+            }
+            if (confirm->host_pinned_free.has_value() && *confirm->host_pinned_free != UINT64_MAX &&
+                req.reservation.pinned_ram_bytes > *confirm->host_pinned_free) {
+              if (refuse_reason) {
+                *refuse_reason = is_settle ? "settle pinned headroom short"
+                                           : (req.reservation.pre_open ? "pre-open pinned headroom short"
+                                                                       : "pinned headroom short");
+              }
+              return false;
+            }
+            if (confirm->host_pageable_free.has_value() && *confirm->host_pageable_free != UINT64_MAX &&
+                req.reservation.pageable_ram_bytes > *confirm->host_pageable_free) {
+              if (refuse_reason) {
+                *refuse_reason = is_settle ? "settle pageable headroom short"
+                                           : (req.reservation.pre_open ? "pre-open pageable headroom short"
+                                                                       : "pageable headroom short");
+              }
+              return false;
+            }
+            // Fits: proceed on the confirmed snapshot (tick tolerated, no sleep, no reopen).
           }
         }
         if (!backend.move) {

@@ -552,13 +552,23 @@ class MemoryTable {
                                              std::string* refuse_reason) const;
   // Step A readiness second (FLYX_USE_NEW_PLANNER=1 only): verifies each layer
   // the first request touches is resident or staged in the table's entries and
-  // backed by an explicit per-layer backend readiness observation; never infers
-  // readiness from row counts or cell presence alone. Runs after open_from_quote
-  // admits and opens the winning quote once. Any post-load residency change
-  // belongs to Step B (check_plan / apply_plan / L4), never to in-place stepping here.
+  // backed by explicit per-layer readiness facts observed in core/exec (never infers
+  // readiness from row counts or cell presence alone, never calls the backend here).
+  // layer_ready[l] true where target layer l is resident/staged and ready; snap carries the
+  // disk-staging budget; buffer_slots the weight-streaming buffer pool slots (nullopt unknown).
+  // Runs after open_from_quote admits and opens the winning quote once.
+  bool check_layer_ready(const MemoryNeeded::CandidateQuote& winner,
+                         const std::optional<AvailableMemory>& snap,
+                         const std::vector<bool>& layer_ready,
+                         const std::optional<int>& buffer_slots,
+                         std::string* refuse_reason) const;
+  // Legacy/test-only forwarding overload (calls backend_.layer_ready/resource_snapshot inside core/plan; impure).
+  // Production (engine) uses the plain-facts overload above; tests migrate to it. Removed in Part 2 with PlanExecutor.
   bool check_layer_ready(const MemoryNeeded::CandidateQuote& winner, std::string* refuse_reason) const;
-  // Live resource readback directly from backend_.resource_snapshot (never
-  // replays a cached pre-quote snapshot). Returns nullopt when unset or failed.
+  // Pure layer count for core/exec readiness queries (no backend calls): the number of target layers (top+1).
+  int target_layer_count() const;
+  // Legacy/test-only live snapshot forwarding (calls backend_ inside core/plan; impure). Production uses
+  // NewPlannerLoadRequest::live_snapshot (core/exec). Removed in Part 2.
   std::optional<AvailableMemory> live_resource_snapshot() const;
   // Current quote ledger epoch on this table (live, never cached by callers).
   uint64_t current_quote_version() const { return epoch_; }

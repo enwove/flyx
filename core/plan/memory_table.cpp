@@ -814,14 +814,16 @@ std::optional<MemoryNeeded::CandidateQuote> MemoryTable::read_issued_quote_check
     }
     return refuse("no resource snapshot quote: machine room unknown, never unbounded");
   }
-  if (last_snapshot_ && *last_snapshot_ != *snap_before) {
+  // Headroom ticks do not invalidate issued bills here; the re-quote below compares bills byte-for-byte and the
+  // admission checks the bill against live headroom. A resource_version bump (machine change) still invalidates;
+  // only a bill/placement change advances the epoch otherwise (below).
+  if (last_snapshot_ && snap_before && last_snapshot_->resource_version != snap_before->resource_version) {
     advance_epoch();
     last_snapshot_ = snap_before;
     sync_issued_quotes_epoch();
     return refuse("stale quote epoch: live resource state changed before revalidation (headroom changed), nothing moved");
-  } else if (!last_snapshot_) {
-    last_snapshot_ = snap_before;
   }
+  last_snapshot_ = snap_before;
   sync_issued_quotes_epoch();
   if (quote_version != epoch_) {
     return refuse("stale quote epoch: quote at " + std::to_string(quote_version) + ", table at " +
@@ -858,12 +860,12 @@ std::optional<MemoryNeeded::CandidateQuote> MemoryTable::read_issued_quote_check
   }
   std::string recompute_reason;
   auto fresh = quote_one(rit->second, *snap_before, quote_demoted, &recompute_reason);
-  // AFTER quote_one, re-read live resources AND active drafters. A free-VRAM
-  // drop (200 to 0) or resource_version advance mid-quote with an unchanged
-  // bill still refuses: nothing moved on stale headroom.
+  // AFTER quote_one, re-read live resources AND active drafters. A genuine bill/placement change (drafter set,
+  // weight/session/workspace/traffic/move bytes, or headroom short of the bill) invalidates; a pure headroom tick
+  // with the same bill that still fits proceeds (compare the issued bill directly against current headroom).
   auto snap_after = backend_.resource_snapshot();
   const std::vector<int> active_after = compute_active_drafters(entries_, quote_demoted);
-  if (!snap_after || *snap_after != *snap_before || active_after != active_before ||
+  if (active_after != active_before ||
       (last_active_drafters_ && *last_active_drafters_ != active_after)) {
     advance_epoch();
     issued_quotes_.clear();
@@ -871,6 +873,32 @@ std::optional<MemoryNeeded::CandidateQuote> MemoryTable::read_issued_quote_check
     issued_demoted_.clear();
     issued_quotes_epoch_ = epoch_;
     last_snapshot_ = snap_after ? snap_after : snap_before;
+    return refuse("live resource state changed mid-revalidation: nothing moved");
+  }
+  if (snap_after && *snap_after != *snap_before) {
+    // Headroom ticked: re-quote against the new snapshot; proceed where the bill is unchanged (placement same).
+    std::string tick_reason;
+    auto ticked = quote_one(rit->second, *snap_after, quote_demoted, &tick_reason);
+    if (ticked && !ticked->candidates.empty() && ticked->candidates.front() == stored) {
+      last_snapshot_ = snap_after;
+      snap_before = snap_after;
+      fresh = std::move(ticked);
+    } else {
+      advance_epoch();
+      issued_quotes_.clear();
+      issued_requests_.clear();
+      issued_demoted_.clear();
+      issued_quotes_epoch_ = epoch_;
+      last_snapshot_ = snap_after;
+      return refuse("live resource state changed mid-revalidation: nothing moved");
+    }
+  } else if (!snap_after) {
+    advance_epoch();
+    issued_quotes_.clear();
+    issued_requests_.clear();
+    issued_demoted_.clear();
+    issued_quotes_epoch_ = epoch_;
+    last_snapshot_ = snap_before;
     return refuse("live resource state changed mid-revalidation: nothing moved");
   }
   if (!fresh || fresh->candidates.empty()) {
@@ -1247,8 +1275,6 @@ std::optional<MemoryNeeded> MemoryTable::quote_one(const QuoteRequest& req,
     download_bytes = std::nullopt;
     upload_bytes = std::nullopt;
   }
-  if (backend_.plan_facts) (void)backend_.plan_facts();
-  if (backend_.expert_cold_routes && req.rows_per_pass > 0) (void)backend_.expert_cold_routes(req.rows_per_pass);
   // Per-candidate MTP, drafter, KV, PLE, and vision bills feed every quote.
   bool has_mtp = false, has_kv = false, has_table = false, has_ram_offgpu_table = false, has_disk_table = false;
   bool has_vision = false;
@@ -1830,23 +1856,12 @@ std::optional<MemoryNeeded> MemoryTable::quote_batch(const std::vector<QuoteRequ
     }
   }
   if (!any) {
-    auto snapshot_after = backend_.resource_snapshot();
-    if (!snapshot_after || *snapshot_after != *snapshot_before) {
-      advance_epoch();
-      last_snapshot_ = snapshot_after;
-      sync_issued_quotes_epoch();
-      return refuse("resource snapshot changed during quote: epoch advanced, re-quote required");
-    }
     if (refuse_reason) *refuse_reason = last_reason.empty() ? "no quotable candidate" : last_reason;
     return std::nullopt;
   }
-  auto snapshot_after = backend_.resource_snapshot();
-  if (!snapshot_after || *snapshot_after != *snapshot_before) {
-    advance_epoch();
-    last_snapshot_ = snapshot_after;
-    sync_issued_quotes_epoch();
-    return refuse("resource snapshot changed mid-batch: epoch advanced, re-quote required");
-  }
+  // Bills are backend quotes (not headroom); a headroom tick during the batch does not invalidate them.
+  // Refresh the snapshot marker without advancing the epoch; admission checks the bill against live headroom.
+  if (auto snapshot_after = backend_.resource_snapshot()) last_snapshot_ = snapshot_after;
   for (const auto& c : merged.candidates) {
     issued_quotes_[c.quote_id] = c;
   }
@@ -1952,18 +1967,62 @@ std::optional<MemoryNeeded> MemoryTable::quote_for_load(const CandidatesToQuote&
   return quote_batch(reqs, merge_demoted_drafters(demoted_, opts.demoted_drafters), refuse_reason);
 }
 
+int MemoryTable::target_layer_count() const {
+  int top_layer = -1;
+  for (const auto& e : entries_) {
+    if (e.drafter_id >= 0) continue;
+    if (e.kind != MemoryEntry::Kind::moe_expert && e.kind != MemoryEntry::Kind::whole_layer &&
+        e.kind != MemoryEntry::Kind::mtp_layer)
+      continue;
+    top_layer = std::max(top_layer, e.layer);
+  }
+  return top_layer + 1;
+}
+
+// Legacy/test-only forwarding overload (impure: calls backend_ inside core/plan). Production uses the plain-facts
+// overload; removed in Part 2 with PlanExecutor.
+bool MemoryTable::check_layer_ready(const MemoryNeeded::CandidateQuote& winner, std::string* refuse_reason) const {
+  auto refuse = [&](const std::string& reason) {
+    if (refuse_reason) *refuse_reason = reason;
+    return false;
+  };
+  if (!backend_.layer_ready) {
+    return refuse("not ready: missing backend per-layer readiness observation hook");
+  }
+  std::optional<AvailableMemory> snap;
+  if (backend_.resource_snapshot) {
+    snap = backend_.resource_snapshot();
+    if (!snap) {
+      return refuse("not ready: no resource snapshot from opened backend");
+    }
+  }
+  // Preserve the backend's per-layer reason (so disk/staging failures keep their resource classification).
+  const int n = target_layer_count();
+  for (int l = 0; l < n; ++l) {
+    std::string layer_why;
+    if (!backend_.layer_ready(l, &layer_why)) {
+      return refuse("not ready: layer " + std::to_string(l) +
+                    (layer_why.empty() ? " not resident or staged on opened backend" : ": " + layer_why));
+    }
+  }
+  std::vector<bool> facts(size_t(std::max(0, n)), true);
+  std::optional<int> slots;
+  if (backend_.weight_buffer_slots) slots = backend_.weight_buffer_slots();
+  return check_layer_ready(winner, snap, facts, slots, refuse_reason);
+}
+
 std::optional<MemoryTable::AvailableMemory> MemoryTable::live_resource_snapshot() const {
   if (!backend_.resource_snapshot) return std::nullopt;
   return backend_.resource_snapshot();
 }
 
 // Step A readiness second: every layer the first request touches must be
-// resident or staged in the opened backend/staging state, backed by an explicit
-// backend per-layer readiness observation (backend_.layer_ready). Never infers
-// readiness from row counts or cell presence alone: disk-only layers require
-// both a real disk staging budget covering the staged layer bytes and a
-// staging buffer hook (weight_buffer_slots > 0).
+// resident or staged in the table's entries and backed by explicit per-layer readiness facts observed in
+// core/exec (never infers readiness from row counts or cell presence alone, never calls the backend here).
 bool MemoryTable::check_layer_ready(const MemoryNeeded::CandidateQuote& winner,
+                                    const std::optional<AvailableMemory>& snap,
+                                    const std::vector<bool>& layer_ready,
+                                    const std::optional<int>& buffer_slots,
                                     std::string* refuse_reason) const {
   auto refuse = [&](const std::string& reason) {
     if (refuse_reason) *refuse_reason = reason;
@@ -1977,26 +2036,12 @@ bool MemoryTable::check_layer_ready(const MemoryNeeded::CandidateQuote& winner,
   if (!winner.workspace_quoted) return refuse("not ready: pass buffers not quoted for winning candidate");
   if (winner.rows_per_pass <= 0) return refuse("not ready: winning quote has no legal rows_per_pass");
   if (winner.max_ctx <= 0) return refuse("not ready: winning quote has no context");
-  if (!backend_.layer_ready) {
-    return refuse("not ready: missing backend per-layer readiness observation hook");
-  }
 
-  std::optional<AvailableMemory> snap;
-  if (backend_.resource_snapshot) {
-    snap = backend_.resource_snapshot();
-    if (!snap) return refuse("not ready: no resource snapshot from opened backend");
-  }
-  bool checked_staging = false;
-  std::optional<int> buffer_slots;
   auto check_disk_staging_ready = [&](const std::string& what, uint64_t required_bytes) -> bool {
     if (!snap || !snap->disk_staging_budget || *snap->disk_staging_budget == 0) {
       return refuse("not ready: " + what + " is disk-only with no disk staging budget");
     }
-    if (!checked_staging) {
-      checked_staging = true;
-      if (backend_.weight_buffer_slots) buffer_slots = backend_.weight_buffer_slots();
-    }
-    if (!backend_.weight_buffer_slots || !buffer_slots || *buffer_slots <= 0) {
+    if (!buffer_slots || *buffer_slots <= 0) {
       return refuse("not ready: " + what + " is disk-only with no staging buffer hook");
     }
     if (required_bytes == 0 || *snap->disk_staging_budget < required_bytes) {
@@ -2036,10 +2081,8 @@ bool MemoryTable::check_layer_ready(const MemoryNeeded::CandidateQuote& winner,
       if (!check_disk_staging_ready("layer " + std::to_string(l), layer_disk_bytes)) return false;
       disk_layer_bytes.push_back(layer_disk_bytes);
     }
-    std::string layer_why;
-    if (!backend_.layer_ready(l, &layer_why)) {
-      return refuse("not ready: layer " + std::to_string(l) +
-                    (layer_why.empty() ? " not resident or staged on opened backend" : ": " + layer_why));
+    if (l < 0 || size_t(l) >= layer_ready.size() || !layer_ready[size_t(l)]) {
+      return refuse("not ready: layer " + std::to_string(l) + " not resident or staged on opened backend");
     }
   }
   if (!disk_layer_bytes.empty()) {

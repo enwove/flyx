@@ -415,6 +415,7 @@ int main() {
       PlanShadow* ps = nullptr;
       bool bump_in_memory = false;
       bool bump_in_cold_routes = false;
+      bool bump_in_seq_size = false;  // purity: MemoryTable no longer probes expert_cold_routes; bump here instead
       int host_copy_rate_calls = 0;
     };
     static FakeBackendState g_fake;
@@ -431,6 +432,10 @@ int main() {
       return 0;
     };
     auto fake_seq_size = [](flyx_bmodel*, const flyx_seq_layout*, flyx_seq_size* out) -> int {
+      if (g_fake.bump_in_seq_size && g_fake.ps) {
+        g_fake.ps->advance_shadow_version();
+        g_fake.bump_in_seq_size = false;
+      }
       *out = {};
       out->device = 64ULL << 20;
       out->pinned = 0;
@@ -612,7 +617,8 @@ int main() {
       check(g_fake.host_copy_rate_calls <= 1, "PlanShadow::end calls host_copy_rate at most once");
     }
 
-    // (e) Generation changes DURING L2 quote (inside api.expert_cold_routes) -> unavailable, empty top.
+    // (e) Generation changes DURING L2 quote (inside api.seq_size; expert_cold_routes is no longer probed
+    // after Section 13 purity) -> unavailable, empty top.
     {
       g_fake = {};
       PlanShadow ps;
@@ -622,12 +628,12 @@ int main() {
       b.prefill_borrowed = false;
       b.pass_timings = {{normal_id, 0, 256, 10.0, 7}};
       g_fake.ps = &ps;
-      g_fake.bump_in_cold_routes = true;
+      g_fake.bump_in_seq_size = true;
       const PlanRecord r = ps.end(&api, fake_bm, b, 0, 256, 1, 10.0, 1, 2, 1, 5.0);
       check(r.present && r.top_candidates.empty() && r.rejected_candidates.empty() &&
                 r.planner_comparison.active && r.planner_comparison.new_choice.empty() &&
                 !r.planner_comparison.agrees.has_value() && r.planner_comparison.status == "unavailable",
-            "real PlanShadow::end rejects generation bump during L2 expert_cold_routes as unavailable");
+            "real PlanShadow::end rejects generation bump during L2 seq_size as unavailable");
     }
 
     // (f) Generation changes BETWEEN ranking and publication (via run_before_saving_for_test) -> unavailable, empty top.

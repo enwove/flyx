@@ -1239,6 +1239,12 @@ struct NewPlannerLoadRequest {
   std::function<std::optional<NewPlannerOpenedState>(const plan::MemoryNeeded::CandidateQuote& winner,
                                                      std::string* reason)>
       observe_opened;
+  // Live resource snapshot queried directly in core/exec (never via core/plan forwarding): free VRAM, split host
+  // budgets, disk staging budget, and resource version. Set by the engine to query_live_available; tests supply fake.
+  std::function<std::optional<plan::MemoryTable::AvailableMemory>()> live_snapshot;
+  // Per-layer readiness facts queried directly in core/exec via api_->layer_ready (never via core/plan forwarding):
+  // returns true where layer is resident/staged and ready. Set by the engine; tests supply fake.
+  std::function<bool(int layer, std::string* reason)> check_layer;
   // Optional model-level drafter-ladder advancement on genuine OOM only, when
   // moving to a demonstrably different drafter choice and distinct quote.
   std::function<bool(NewPlannerLoadRequest* next, std::string* refused_label)> advance_drafter;

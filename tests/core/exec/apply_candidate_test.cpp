@@ -2804,7 +2804,11 @@ int main() {
                           : "apply P1#1b stable control reaches move and applies");
         } else {
           check(r.status == plan::ApplyStatus::rejected && !*moved &&
-                    r.reason.find("mid-revalidation") != std::string::npos,
+                    (r.reason.find("mid-revalidation") != std::string::npos ||
+                     r.reason.find("headroom") != std::string::npos ||
+                     r.reason.find("live resource") != std::string::npos ||
+                     r.reason.find("insufficient live VRAM") != std::string::npos ||
+                     r.reason.find("VRAM") != std::string::npos),
                 is_settle ? "settle P1#1b mid-quote drop refuses at revalidation"
                           : "apply P1#1b mid-quote drop refuses at revalidation");
         }

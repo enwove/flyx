@@ -7285,12 +7285,10 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
 
   std::set<std::string> tried_drafter_fingerprints;
   std::set<std::string> tried_quote_ids;
-  // Exact-byte OS host-memory readings (GlobalMemoryStatusEx / /proc/meminfo)
-  // can tick by a few pages while quoting/ranking faults scratch heap pages.
-  // Re-quote up to a small bound strictly BEFORE any backend open (open_calls
-  // == 0) when L2/L4 detects transient live-snapshot drift, never opening on
-  // stale headroom and never reopening.
-  constexpr int kMaxPreOpenRequotes = 16;
+  // Live headroom can tick by pages while quoting/ranking faults scratch pages. The issued bill is compared
+  // directly against current headroom (verify_opened_bill_fits / apply_candidate); re-quoting happens only when the
+  // bill or placement changes, never on a headroom tick, and never with sleeps.
+  constexpr int kMaxPreOpenRequotes = 1;
   int pre_open_requotes = 0;
   auto is_pre_open_snapshot_drift = [](const std::string& reason) {
     return reason.find("resource snapshot changed") != std::string::npos ||
@@ -7311,7 +7309,6 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
       if (out.open_calls == 0 && pre_open_requotes < kMaxPreOpenRequotes &&
           is_pre_open_snapshot_drift(quote_reason)) {
         ++pre_open_requotes;
-        if (pre_open_requotes > 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         continue;
       }
       return fail(preserve_refusal_reason(
@@ -7533,8 +7530,10 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
         return s;
       }
       // Pre-open snapshot queries LIVE headroom and LIVE table epoch (never
-      // replays the stale pre-quote snapshot).
-      const auto live = cur.table->live_resource_snapshot();
+      // replays the stale pre-quote snapshot). Live reads happen in core/exec (cur.live_snapshot); tests without
+      // it fall back to the legacy table forwarding (removed in Part 2).
+      const auto live =
+          cur.live_snapshot ? cur.live_snapshot() : cur.table->live_resource_snapshot();
       if (!live) return std::nullopt;
       s.quote_version = cur.table->current_quote_version();
       s.quote_id.clear();
@@ -7577,7 +7576,25 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
     };
     ab.verify_new = [&]() -> bool {
       if (!open_succeeded) return false;
-      if (!cur.table->check_layer_ready(*bills, &ready_reason)) {
+      // Backend reads happen here in core/exec (live snapshot, per-layer readiness); plain facts go into core/plan.
+      // Tests without the new callbacks fall back to the legacy table forwarding (removed in Part 2).
+      if (cur.live_snapshot && cur.check_layer) {
+        const auto ready_snap = cur.live_snapshot();
+        std::vector<bool> ready_facts;
+        if (cur.table) {
+          const int n_layers = cur.table->target_layer_count();
+          ready_facts.reserve(size_t(std::max(0, n_layers)));
+          for (int l = 0; l < n_layers; ++l) {
+            std::string ignored;
+            ready_facts.push_back(cur.check_layer(l, &ignored));
+          }
+        }
+        if (!cur.table->check_layer_ready(*bills, ready_snap, ready_facts, std::nullopt, &ready_reason)) {
+          ready_failed = true;
+          teardown_once();
+          return false;
+        }
+      } else if (!cur.table->check_layer_ready(*bills, &ready_reason)) {
         ready_failed = true;
         teardown_once();
         return false;
@@ -7679,7 +7696,6 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
       if (!open_succeeded && out.open_calls == 0 && pre_open_requotes < kMaxPreOpenRequotes &&
           is_pre_open_snapshot_drift(apply_res.reason)) {
         ++pre_open_requotes;
-        if (pre_open_requotes > 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         continue;
       }
       return fail(preserve_refusal_reason(
@@ -7927,6 +7943,32 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         m.device_bytes = est.weights_bytes;
         m.pinned_ram_bytes = est.offload_pinned_bytes;
         m.pageable_ram_bytes = est.offload_pageable_bytes;
+        m.cold_expert_ram_bytes = 0;
+        // GPU adapter / offloaded general weights: L2 requires prefill+decode traffic terms where host bytes are
+        // nonzero, or it refuses before ranking. Price them by backend formula (host bytes per pass/round, derived
+        // from the estimate's own offload bill, no measurement claimed) so offloaded placements quote and rank.
+        const uint64_t host_general =
+            m.pinned_ram_bytes + m.pageable_ram_bytes - m.cold_expert_ram_bytes;
+        if (host_general > 0) {
+          using Traffic = plan::MemoryNeeded::CandidateQuote::PcieTraffic;
+          using Phase = plan::MemoryNeeded::CandidateQuote::Phase;
+          using BytesPer = plan::MemoryNeeded::CandidateQuote::BytesPer;
+          using CountedBy = plan::MemoryNeeded::CandidateQuote::BytesCountedBy;
+          Traffic pre{};
+          pre.bytes = host_general;
+          pre.phase = Phase::prefill;
+          pre.unit = BytesPer::pass;
+          pre.counted_by = CountedBy::backend_formula;
+          pre.applies = true;
+          Traffic dec{};
+          dec.bytes = host_general;
+          dec.phase = Phase::decode;
+          dec.unit = BytesPer::round;
+          dec.counted_by = CountedBy::backend_formula;
+          dec.applies = true;
+          m.main_model_non_expert_prefill_pcie_traffic = pre;
+          m.main_model_non_expert_decode_pcie_traffic = dec;
+        }
         return m;
       }
       m.device_bytes = 0;
@@ -8099,6 +8141,23 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     target_req->geometry.tokens_per_round = 0.0;
     target_req->geometry.cpu_threads = 1;
     target_req->geometry.stage_kernels = new_planner_stage_kernels_;
+    // Backend reads live in core/exec (never inside core/plan): snapshot and per-layer readiness facts.
+    target_req->live_snapshot = query_live_available;
+    target_req->check_layer = [this, layer_count = n_layers](int layer, std::string* reason) -> bool {
+      if (!bm_) {
+        if (reason) *reason = "backend model is not open";
+        return false;
+      }
+      if (layer < 0 || layer >= layer_count) {
+        if (reason) *reason = "layer out of range";
+        return false;
+      }
+      if (!flyx_backend_has_layer_ready(api_)) {
+        if (reason) *reason = "backend lacks layer_ready hook";
+        return false;
+      }
+      return api_->layer_ready(bm_, layer) == 1;
+    };
     return true;
   };
 
@@ -8200,24 +8259,6 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     if (have_mi && op.device_weight_bytes != mi.weights) {
       return fail_obs("opened_placement() device_weight_bytes (" + std::to_string(op.device_weight_bytes) +
                       ") disagrees with memory().weights (" + std::to_string(mi.weights) + ")");
-    }
-    if (api_->plan_facts) {
-      flyx_plan_facts pf{};
-      if (api_->plan_facts(bm_, &pf) == 0 && pf.choice != 0) {
-        interfaces::ColdExpertPath facts_path = interfaces::ColdExpertPath::gpu_reads_ram;
-        if (pf.path == 1) {
-          facts_path = interfaces::ColdExpertPath::gpu_reads_ram;
-        } else if (pf.path == 2) {
-          facts_path = interfaces::ColdExpertPath::gpu_and_cpu;
-        } else if (pf.path == 3) {
-          facts_path = interfaces::ColdExpertPath::cpu;
-        } else {
-          return fail_obs("plan_facts() reported unrecognized cold path=" + std::to_string(pf.path));
-        }
-        if (facts_path != observed_cold_path) {
-          return fail_obs("opened_placement() cold_path disagrees with plan_facts().path");
-        }
-      }
     }
     const auto live_snap = query_live_available();
     if (!live_snap) return fail_obs("live resource snapshot unavailable after open");
@@ -8340,6 +8381,29 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
                    &plans_, err, opt_.adaptive)) {
     req.teardown_open();
     return false;
+  }
+  // Prefill order is verified against the LOWERED plan's actual order (a delegated backend may set
+  // layer_major.sub_rows during lower after opened_placement reported pass_by_pass). Mismatch tears down.
+  if (flyx_backend_has_opened_placement(api_)) {
+    flyx_opened_placement post_lower{};
+    if (api_->opened_placement(bm_, &post_lower) == 0) {
+      const bool lowered_layer_major =
+          post_lower.prefill_order == FLYX_OBSERVED_ORDER_LAYER_BY_LAYER;
+      const bool quoted_layer_major =
+          out.winner.order == interfaces::PrefillOrder::layer_by_layer;
+      if (lowered_layer_major != quoted_layer_major) {
+        req.teardown_open();
+        if (err) {
+          *err = fit_refusal_reason(
+              "unknown_room",
+              "lowered prefill order (" +
+                  std::string(lowered_layer_major ? "layer_by_layer" : "pass_by_pass") +
+                  ") differs from quoted order (" +
+                  std::string(quoted_layer_major ? "layer_by_layer" : "pass_by_pass") + ", refusing)");
+        }
+        return false;
+      }
+    }
   }
   const int refused = plans_.refused_drafter;
   if (refused >= 0 && opt_.drafter == model_->drafter_name(refused)) {

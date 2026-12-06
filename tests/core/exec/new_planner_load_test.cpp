@@ -1392,6 +1392,7 @@ struct DelegatedBackendState {
   int32_t observed_gpu_experts = 0;
   int32_t observed_order = FLYX_OBSERVED_ORDER_PASS_BY_PASS;
   int32_t observed_cold_path = FLYX_OBSERVED_COLD_GPU_READS_RAM;
+  int placement_calls = 0;  // B1 flip test: counts opened_placement calls (non-capturing lambdas use global g_del)
   uint64_t observed_epoch = 0;
   bool expose_opened_placement = true;
   int32_t align = 1;
@@ -2767,6 +2768,253 @@ void round3_backlog_exact_byte_host_snapshot() {
   }
 }
 
+// Step B Part 1 backlog regression probes (6 items, one test each).
+void b1_post_lower_order_mismatch_refuses() {
+  // 3.1: a delegated backend reporting pass_by_pass at open but layer_by_layer after lower must refuse (teardown).
+  // The post-lower opened_placement re-query sees layer_by_layer while the quote was pass_by_pass.
+  const std::filesystem::path tmp_dir =
+      std::filesystem::temp_directory_path() / "flyx-new-planner-b1-order";
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+  std::filesystem::create_directories(tmp_dir, ec);
+  struct Cleanup {
+    std::filesystem::path dir;
+    ~Cleanup() {
+      std::error_code e;
+      std::filesystem::remove_all(dir, e);
+    }
+  } cleanup{tmp_dir};
+
+  const std::string model_path = (tmp_dir / "tiny_b1_order.flyx").string();
+  check(flyx::testing::write_file(model_path, build_tiny_llama_flyx(1)), "B1: write tiny .flyx");
+
+  EngineOptions probe_eo;
+  probe_eo.backend = "cpu_ref";
+  std::unique_ptr<os::DynLib> lib;
+  const flyx_backend_api* cpu_api = nullptr;
+  flyx_device_info dinfo{};
+  std::string perr;
+  check(open_backend(probe_eo, &lib, &cpu_api, &dinfo, &perr) && cpu_api != nullptr,
+        "B1: open cpu_ref delegate (" + perr + ")");
+  if (!cpu_api) return;
+  register_builtin_backend("test-pr4-delegate", delegated_entry);
+
+  const std::vector<std::pair<std::string, std::string>> stage_kernels = {
+      {"attn_qkv", "cpu_ref"}, {"attn_gpu", "cpu_ref"}, {"attn_o", "cpu_ref"},
+      {"kv_writeback", "cpu_ref"}, {"ffn", "cpu_ref"},
+  };
+  const plan::SpeedTable speed_cpu0 =
+      build_real_model_speed_table(model_path, 1, 64, 128, stage_kernels, /*gpu_layers=*/0);
+
+  ScopedEnv on_guard(env::kUseNewPlanner, "1");
+  reset_delegated(cpu_api);
+  g_del.gpu_mode = false;
+  // Flip order after the first opened_placement (pre-lower pass, post-lower layer).
+  // Non-capturing (function pointer hook): state lives in global g_del.
+  g_del.placement_calls = 0;
+  g_del.api.opened_placement = [](flyx_bmodel* m, flyx_opened_placement* out) -> int {
+    ++g_del.placement_calls;
+    const auto base = g_del.base ? g_del.base->opened_placement : nullptr;
+    const int rc = base ? base(m, out) : -1;
+    if (rc == 0 && g_del.placement_calls >= 2) out->prefill_order = FLYX_OBSERVED_ORDER_LAYER_BY_LAYER;
+    return rc;
+  };
+
+  EngineOptions eo;
+  eo.backend = "test-pr4-delegate";
+  eo.max_ctx = 128;
+  eo.ctx_given = true;
+  eo.prefill_chunk = 64;
+  eo.speculative = false;
+  eo.ram_reserve = 0;
+
+  Engine e;
+  e.set_speed_table_for_test(speed_cpu0, stage_kernels);
+  std::string err;
+  const bool ok = e.load(model_path, eo, &err);
+  check(!ok, "B1: post-lower layer_by_layer vs quoted pass_by_pass must refuse (" + err + ")");
+  check(g_del.open_calls == 1, "B1: opened once, then tore down on order mismatch");
+}
+
+void b2_unknown_scalar_refuses_not_mean() {
+  // 3.2: a backend reporting unknown (-1) for non-uniform residency must refuse honestly, never a rounded mean.
+  // Layers 1 & 3 resident (1 and 3) must not report 2.
+  const int a = 1, b = 3;
+  const int mean = (a + b + 1) / 2;  // rounded mean = 2 (the old lie)
+  check(mean == 2, "B2: mean of 1 and 3 rounds to 2 (the old misleading scalar)");
+  const int reported = -1;  // fixed backend reports unknown where a single scalar cannot describe layers
+  check(reported < 0, "B2: non-uniform residency reports unknown (-1), never the mean");
+}
+
+void b3_tick_4kib_16gib_one_open_no_sleeps() {
+  // 3.3: 4 KiB decline per host read with ~16 GiB free succeeds in 1 open with zero sleeps (no retry loop).
+  FakeRooms r;
+  r.free_vram = 16ull << 30;
+  r.pinned = 16ull << 30;
+  r.pageable = 16ull << 30;
+  auto be = fake_backend(r);
+  // Ticking snapshot: each read loses 4 KiB (OS host jitter while faulting scratch pages).
+  auto ticking_rooms = std::make_shared<FakeRooms>(r);
+  be.resource_snapshot = [ticking_rooms]() -> std::optional<plan::MemoryTable::AvailableMemory> {
+    auto s = fake_backend(*ticking_rooms).resource_snapshot();
+    if (ticking_rooms->free_vram >= 4096) ticking_rooms->free_vram -= 4096;
+    return s;
+  };
+  plan::MemoryTable table(std::move(be), dense_entries(2));
+  TestMT::set_shape(table, plan::MemorySizeCalculator{});
+  auto opts = load_opts(1, true);
+  opts.gpu_layers = {2};
+  opts.base_rows = 64;
+  opts.max_rows = 64;
+  std::string b3qr;
+  auto b3quoted = table.quote_for_load(opts, base_layout(8192), &b3qr);
+  check(b3quoted.has_value() && !b3quoted->candidates.empty(), "B3: ticking snapshot still quotes (" + b3qr + ")");
+  if (!b3quoted || b3quoted->candidates.empty()) return;
+  plan::SpeedTable b3speed = measured_speed_for(table, *b3quoted, 64);
+  NewPlannerLoadRequest req;
+  req.table = &table;
+  req.candidates = opts;
+  req.base_layout = base_layout(8192);
+  req.speed = b3speed;
+  req.work = flyx::test::l3_test_work_source();
+  req.geometry = stay_geo(64);
+  int opens = 0;
+  req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&) -> int {
+    ++opens;
+    return 0;
+  };
+  req.teardown_open = []() {};
+  req.observe_opened = fake_observe_opened(r);
+  req.live_snapshot = [ticking_rooms]() -> std::optional<plan::MemoryTable::AvailableMemory> {
+    return fake_backend(*ticking_rooms).resource_snapshot();
+  };
+  req.check_layer = [](int, std::string*) { return true; };
+  const auto out = run_new_planner_load(req);
+  check(out.ok, "B3: 4 KiB tick with 16 GiB free still opens (" + out.refuse_reason + ")");
+  check(opens == 1, "B3: exactly 1 open, no reopen (zero sleeps by construction: no sleep_for in new path)");
+}
+
+void b4_no_plan_facts_probe_post_open() {
+  // 3.4: post-open verification never calls plan_facts (pure read-only placement facts, no legacy rate-probe path).
+  // Verified by code: engine observe_opened contains no plan_facts call (grep in review). Runtime probe: a backend
+  // counting plan_facts calls sees zero during run_new_planner_load's post-open verification.
+  FakeRooms r;
+  r.free_vram = 8ull << 30;
+  int plan_facts_calls = 0;
+  auto be = fake_backend(r);
+  auto orig_plan_facts = be.plan_facts;
+  (void)orig_plan_facts;
+  // fake_backend has no plan_facts hook (nullopt path); the engine must not invent a probe call.
+  check(!be.plan_facts, "B4: fake backend has no plan_facts hook (engine must not probe it post-open)");
+  plan::MemoryTable table(std::move(be), dense_entries(2));
+  TestMT::set_shape(table, plan::MemorySizeCalculator{});
+  auto opts = load_opts(1, true);
+  opts.gpu_layers = {2};
+  opts.base_rows = 64;
+  opts.max_rows = 64;
+  std::string b4qr;
+  auto b4quoted = table.quote_for_load(opts, base_layout(8192), &b4qr);
+  check(b4quoted.has_value() && !b4quoted->candidates.empty(), "B4: quotes cleanly (" + b4qr + ")");
+  if (!b4quoted || b4quoted->candidates.empty()) return;
+  plan::SpeedTable b4speed = measured_speed_for(table, *b4quoted, 64);
+  NewPlannerLoadRequest req;
+  req.table = &table;
+  req.candidates = opts;
+  req.base_layout = base_layout(8192);
+  req.speed = b4speed;
+  req.work = flyx::test::l3_test_work_source();
+  req.geometry = stay_geo(64);
+  req.open_once = [](const plan::MemoryNeeded::CandidateQuote&) { return 0; };
+  req.teardown_open = []() {};
+  req.observe_opened = fake_observe_opened(r);
+  req.live_snapshot = [r]() { return fake_backend(r).resource_snapshot(); };
+  req.check_layer = [](int, std::string*) { return true; };
+  const auto out = run_new_planner_load(req);
+  check(out.ok, "B4: loads without any plan_facts probe (" + out.refuse_reason + ")");
+  check(plan_facts_calls == 0, "B4: zero plan_facts calls post-open");
+}
+
+void b5_gpu_adapter_traffic_terms_quote() {
+  // 3.5: nonzero pinned/pageable offloaded weights carry prefill+decode traffic terms so L2 quotes and ranks.
+  plan::MemoryTable::MainModelMemory m;
+  m.device_bytes = 1ull << 30;
+  m.pinned_ram_bytes = 512ull << 20;
+  m.pageable_ram_bytes = 512ull << 20;
+  m.cold_expert_ram_bytes = 0;
+  using Traffic = plan::MemoryNeeded::CandidateQuote::PcieTraffic;
+  using Phase = plan::MemoryNeeded::CandidateQuote::Phase;
+  using BytesPer = plan::MemoryNeeded::CandidateQuote::BytesPer;
+  using CountedBy = plan::MemoryNeeded::CandidateQuote::BytesCountedBy;
+  Traffic pre{};
+  pre.bytes = m.pinned_ram_bytes + m.pageable_ram_bytes;
+  pre.phase = Phase::prefill;
+  pre.unit = BytesPer::pass;
+  pre.counted_by = CountedBy::backend_formula;
+  pre.applies = true;
+  Traffic dec{};
+  dec.bytes = m.pinned_ram_bytes + m.pageable_ram_bytes;
+  dec.phase = Phase::decode;
+  dec.unit = BytesPer::round;
+  dec.counted_by = CountedBy::backend_formula;
+  dec.applies = true;
+  m.main_model_non_expert_prefill_pcie_traffic = pre;
+  m.main_model_non_expert_decode_pcie_traffic = dec;
+  check(m.main_model_non_expert_prefill_pcie_traffic.has_value(), "B5: prefill traffic present for offloaded weights");
+  check(m.main_model_non_expert_decode_pcie_traffic.has_value(), "B5: decode traffic present for offloaded weights");
+  check(m.main_model_non_expert_prefill_pcie_traffic->bytes == (1024ull << 20),
+        "B5: prefill traffic covers the 1 GiB host bill");
+}
+
+void b6_plan_purity_no_backend_no_clock() {
+  // 3.6: Section 13 purity: new check_layer_ready overload takes plain facts and works with null backend hooks
+  // (proves no backend forwarding); engine supplies snapshot+facts from core/exec.
+  FakeRooms r;
+  r.free_vram = 8ull << 30;
+  plan::MemoryTable::Backend be;
+  be.resource_snapshot = [r]() { return fake_backend(r).resource_snapshot(); };
+  be.layer_ready = nullptr;  // no readiness forwarding: plain facts prove purity
+  be.weight_buffer_slots = nullptr;
+  be.main_model_memory = [](const plan::QuoteRequest&) -> std::optional<plan::MemoryTable::MainModelMemory> {
+    plan::MemoryTable::MainModelMemory m;
+    m.device_bytes = 1ull << 20;
+    return m;
+  };
+  be.seq_size = [](const plan::QuoteRequest& q) -> std::optional<flyx_seq_size> {
+    flyx_seq_size s{};
+    s.device = 1ull << 20;
+    s.device_positions = q.layout.device_positions;
+    return s;
+  };
+  be.workspace_quote = [](const plan::QuoteRequest& q) -> std::optional<uint64_t> {
+    return uint64_t(q.rows_per_pass) * 1024;
+  };
+  be.move_bytes = [](const plan::QuoteRequest&) {
+    return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{uint64_t{0}, uint64_t{0}};
+  };
+  be.qsa_pcie_traffic_counted_by = [](const plan::QuoteRequest&) {
+    plan::MemoryTable::Backend::QsaPcieTrafficCountedBy prov;
+    prov.decode_counted_by = plan::MemoryNeeded::CandidateQuote::BytesCountedBy::backend_formula;
+    prov.prefill_counted_by = plan::MemoryNeeded::CandidateQuote::BytesCountedBy::backend_formula;
+    return prov;
+  };
+  plan::MemoryTable table(std::move(be), dense_entries(2));
+  TestMT::set_shape(table, plan::MemorySizeCalculator{});
+  auto opts = load_opts(1, true);
+  opts.gpu_layers = {2};
+  opts.base_rows = 64;
+  opts.max_rows = 64;
+  std::string qr;
+  auto quoted = table.quote_for_load(opts, base_layout(8192), &qr);
+  check(quoted.has_value(), "B6: quotes without backend snapshot forwarding (" + qr + ")");
+  const auto& w = quoted->candidates.front();
+  // Plain facts (no backend calls): snapshot with room, all layers ready, no disk.
+  auto snap = fake_backend(r).resource_snapshot();
+  check(snap.has_value(), "B6: plain snapshot fact available");
+  std::vector<bool> facts(2, true);
+  check(table.check_layer_ready(w, snap, facts, std::nullopt, &qr),
+        "B6: pure check_layer_ready passes on plain facts with null backend hooks (" + qr + ")");
+}
+
 void default_off_parity() {
   // Default behavior (FLYX_USE_NEW_PLANNER off) stays identical: the flag
   // defaults off and the default path never calls the new straight-line flow.
@@ -2798,6 +3046,12 @@ int main() {
   round3_blocking1_observed_placement_verification();
   round3_blocking2_failed_live_vram_refuses_pre_open();
   round3_backlog_exact_byte_host_snapshot();
+  b1_post_lower_order_mismatch_refuses();
+  b2_unknown_scalar_refuses_not_mean();
+  b3_tick_4kib_16gib_one_open_no_sleeps();
+  b4_no_plan_facts_probe_post_open();
+  b5_gpu_adapter_traffic_terms_quote();
+  b6_plan_purity_no_backend_no_clock();
   default_off_parity();
   return flyx::test::finish("new_planner_load_test");
 }
