@@ -854,6 +854,8 @@ class Engine {
     // never a re-derived one or an incoming session's layout.
     std::optional<plan::MemoryNeeded::CandidateQuote> applied_borrow;
     std::optional<flyx_seq_layout> applied_source_layout;
+    std::vector<int32_t> applied_source_kv_dev_pos;
+    std::vector<int32_t> applied_source_kv_copy_host;
     int applied_base_rows = 0;
     std::atomic<bool> yield_requested{false};
     // A torn (unverifiable) move quarantined the residency split: no further

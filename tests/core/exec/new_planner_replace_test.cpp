@@ -971,5 +971,155 @@ int main() {
     }
   }
 
+  // (9) Round 2 Blocking 1 regression (return_probe_diff.txt change_kv = false):
+  //   - Apply 8 -> 6, defer return to 8 (1 MiB fence);
+  //   - Competing replacement to 7 MUST be rejected with 0 backend moves, keeping bound residency at 6,
+  //     original deferred target 8, and original 1 MiB fence intact;
+  //   - Second deferral targeting 7 MUST also be rejected without overwriting original target 8 or fence;
+  //   - Quiescent settle_replace_return() restores and verifies 8 and clears fence to 0.
+  {
+    ScopedEnv on(env::kUseNewPlanner, "1");
+    reset_replace_delegate(cpu_api);
+    Engine e;
+    e.set_speed_table_for_test(build_moe_speed_table(model_path, 2, 64, 128, kernels, 2, {8, 8}), kernels);
+    err.clear();
+    const bool loaded = e.load(model_path, make_opts(tmp_dir / "trace_r2_b1.jsonl"), &err);
+    check(loaded, "Round 2 Blocking 1: load succeeds (" + err + ")");
+    if (loaded) {
+      Session s(&e);
+      check(s.init(&err), "Round 2 Blocking 1: session init (" + err + ")");
+      if (s.seq()) {
+        // Apply 8 -> 6.
+        Engine::NewPlannerReplaceRequest shrink_req;
+        shrink_req.gpu_experts_per_layer = 6;
+        shrink_req.in_place = true;
+        shrink_req.move_requested = true;
+        const auto shrunk = e.plan_replace(s, shrink_req);
+        check(shrunk.status == plan::ApplyStatus::applied && shrunk.moved && g_rep.gpu_experts == 6 &&
+                  e.new_planner_active_candidate().placement.gpu_experts_per_layer == 6,
+              "Round 2 Blocking 1: 8 -> 6 applies cleanly (" + shrunk.reason + ")");
+
+        // Defer return to 8 with 1 MiB fence.
+        Engine::NewPlannerReplaceRequest defer_8;
+        defer_8.gpu_experts_per_layer = 8;
+        defer_8.in_place = true;
+        defer_8.move_requested = false;
+        defer_8.another_request_open = true;
+        defer_8.return_bytes = 1ull << 20;
+        const auto def_res = e.plan_replace(s, defer_8);
+        check(def_res.status == plan::ApplyStatus::return_later && def_res.return_reserved &&
+                  e.new_planner_deferred_return().has_value() &&
+                  e.new_planner_deferred_return()->candidate_id.find("/E8/") != std::string::npos &&
+                  e.new_planner_deferred_return_fence_bytes() == (1ull << 20),
+              "Round 2 Blocking 1: defer(8) records E8 target and 1 MiB fence (" + def_res.reason + ")");
+
+        // Competing replacement requesting 7 must be refused with 0 backend moves, leaving 6 bound and E8 fence held.
+        const int moves_before_compete = g_rep.move_calls;
+        Engine::NewPlannerReplaceRequest compete_7;
+        compete_7.gpu_experts_per_layer = 7;
+        compete_7.in_place = true;
+        compete_7.move_requested = true;
+        const auto comp_res = e.plan_replace(s, compete_7);
+        check(comp_res.status == plan::ApplyStatus::rejected && !comp_res.moved &&
+                  g_rep.move_calls == moves_before_compete && g_rep.gpu_experts == 6 &&
+                  e.new_planner_active_candidate().placement.gpu_experts_per_layer == 6 &&
+                  e.new_planner_deferred_return().has_value() &&
+                  e.new_planner_deferred_return()->candidate_id.find("/E8/") != std::string::npos &&
+                  e.new_planner_deferred_return_fence_bytes() == (1ull << 20),
+              "Round 2 Blocking 1: competing replace(7) refused with 0 moves, keeping 6 bound and E8/1MiB fence (" +
+                  comp_res.reason + ")");
+
+        // Second deferral targeting 7 must also be refused without overwriting E8 target or 1 MiB fence.
+        Engine::NewPlannerReplaceRequest second_defer_7;
+        second_defer_7.gpu_experts_per_layer = 7;
+        second_defer_7.in_place = true;
+        second_defer_7.move_requested = false;
+        second_defer_7.another_request_open = true;
+        second_defer_7.return_bytes = 2ull << 20;
+        const auto second_res = e.plan_replace(s, second_defer_7);
+        check(second_res.status == plan::ApplyStatus::rejected && !second_res.moved &&
+                  g_rep.move_calls == moves_before_compete && g_rep.gpu_experts == 6 &&
+                  e.new_planner_deferred_return().has_value() &&
+                  e.new_planner_deferred_return()->candidate_id.find("/E8/") != std::string::npos &&
+                  e.new_planner_deferred_return_fence_bytes() == (1ull << 20),
+              "Round 2 Blocking 1: second defer(7) refused without overwriting E8 target or 1 MiB fence (" +
+                  second_res.reason + ")");
+
+        // Once quiescent, settle_replace_return restores and verifies 8 and clears fence to 0.
+        const auto settled = e.settle_replace_return(/*another_request_open=*/false);
+        check(settled.status == plan::ApplyStatus::applied && settled.moved && g_rep.gpu_experts == 8 &&
+                  g_rep.bound_experts == std::vector<int32_t>{8, 8} &&
+                  e.new_planner_active_candidate().placement.gpu_experts_per_layer == 8 &&
+                  !e.new_planner_deferred_return().has_value() &&
+                  e.new_planner_deferred_return_fence_bytes() == 0,
+              "Round 2 Blocking 1: settle_replace_return restores 8 and clears fence to 0 (" + settled.reason + ")");
+      }
+    }
+  }
+
+  // (10) Round 2 Blocking 2 regression (return_probe_diff.txt change_kv = true):
+  //   - Apply 8 -> 6, then request deferred return to 8 with in_place = false and KV device_positions = 64
+  //     (half of live 128) + per-cache dev_pos array -> MUST be rejected at defer time (fence == 0, 0 moves,
+  //     active KV remains 128, live sequence still holds 128, settle_replace_return does NOT publish 64).
+  {
+    ScopedEnv on(env::kUseNewPlanner, "1");
+    reset_replace_delegate(cpu_api);
+    Engine e;
+    e.set_speed_table_for_test(build_moe_speed_table(model_path, 2, 64, 128, kernels, 2, {8, 8}), kernels);
+    err.clear();
+    const bool loaded = e.load(model_path, make_opts(tmp_dir / "trace_r2_b2.jsonl"), &err);
+    check(loaded, "Round 2 Blocking 2: load succeeds (" + err + ")");
+    if (loaded) {
+      Session s(&e);
+      check(s.init(&err), "Round 2 Blocking 2: session init (" + err + ")");
+      if (s.seq()) {
+        Engine::NewPlannerReplaceRequest shrink_req;
+        shrink_req.gpu_experts_per_layer = 6;
+        shrink_req.in_place = true;
+        shrink_req.move_requested = true;
+        check(e.plan_replace(s, shrink_req).status == plan::ApplyStatus::applied, "Round 2 Blocking 2: 8 -> 6");
+        const int moves_before = g_rep.move_calls;
+        const int live_kv = s.plan().layout.device_positions;
+        check(live_kv == 128 && e.new_planner_active_candidate().placement.device_positions == 128,
+              "Round 2 Blocking 2: live sequence and active candidate hold 128 KV device positions");
+
+        std::vector<int32_t> dev_pos_64 = {64, 64};
+        Engine::NewPlannerReplaceRequest defer_kv_non_in_place;
+        defer_kv_non_in_place.gpu_experts_per_layer = 8;
+        defer_kv_non_in_place.in_place = false;
+        defer_kv_non_in_place.move_requested = false;
+        defer_kv_non_in_place.another_request_open = true;
+        defer_kv_non_in_place.return_bytes = 1ull << 20;
+        defer_kv_non_in_place.layout = s.plan().layout;
+        defer_kv_non_in_place.layout.device_positions = 64;
+        defer_kv_non_in_place.layout.device_positions_per_cache = dev_pos_64.data();
+        defer_kv_non_in_place.layout.n_device_positions = int32_t(dev_pos_64.size());
+        defer_kv_non_in_place.has_layout = true;
+        const auto later = e.plan_replace(s, defer_kv_non_in_place);
+        check(later.status == plan::ApplyStatus::rejected && !later.moved && g_rep.move_calls == moves_before &&
+                  !e.new_planner_deferred_return().has_value() && e.new_planner_deferred_return_fence_bytes() == 0 &&
+                  e.new_planner_active_candidate().placement.device_positions == 128 &&
+                  s.plan().layout.device_positions == 128,
+              "Round 2 Blocking 2: non-in-place KV change (128 -> 64) refused at defer time with fence==0 (" +
+                  later.reason + ")");
+
+        // Also verify in_place=true deferred KV change (scalar or per-cache) is refused at defer time.
+        Engine::NewPlannerReplaceRequest defer_kv_in_place = defer_kv_non_in_place;
+        defer_kv_in_place.in_place = true;
+        const auto later_ip = e.plan_replace(s, defer_kv_in_place);
+        check(later_ip.status == plan::ApplyStatus::rejected && !later_ip.moved && g_rep.move_calls == moves_before &&
+                  !e.new_planner_deferred_return().has_value() && e.new_planner_deferred_return_fence_bytes() == 0,
+              "Round 2 Blocking 2: in_place KV change refused at defer time with fence==0 (" + later_ip.reason + ")");
+
+        // Calling settle_replace_return must NOT publish 64.
+        const auto settle_none = e.settle_replace_return(/*another_request_open=*/false);
+        check(settle_none.status == plan::ApplyStatus::rejected &&
+                  e.new_planner_active_candidate().placement.device_positions == 128 &&
+                  s.plan().layout.device_positions == 128,
+              "Round 2 Blocking 2: settle_replace_return does not publish 64 (" + settle_none.reason + ")");
+      }
+    }
+  }
+
   return flyx::test::finish("new_planner_replace_test");
 }
