@@ -478,6 +478,10 @@ class MemoryTable {
     std::function<std::optional<VisionQuote>(const QuoteRequest&)> vision_quote;
     std::function<std::optional<flyx_plan_facts>()> plan_facts;
     std::function<std::optional<std::vector<double>>(int)> expert_cold_routes;
+    // Post-open per-layer residency/staging verification hook (Step A): returns
+    // true if `layer` is resident or staged on the opened backend, false with
+    // *reason set otherwise.
+    std::function<bool(int layer, std::string* reason)> layer_ready;
   };
   // What the table enumerates: layer-group and expert choices, the
   // legal lcm(base, align) width grid, pass order and cold path axes, and
@@ -587,6 +591,7 @@ class MemoryTable {
     last_active_drafters_.reset();
     issued_quotes_.clear();
     issued_requests_.clear();
+    issued_demoted_.clear();
     issued_quotes_epoch_ = epoch_;
   }
   void set_size_calculator(MemorySizeCalculator shape) {
@@ -596,6 +601,7 @@ class MemoryTable {
     last_active_drafters_.reset();
     issued_quotes_.clear();
     issued_requests_.clear();
+    issued_demoted_.clear();
     issued_quotes_epoch_ = epoch_;
   }
   void set_demoted_drafters(std::vector<int> ids) {
@@ -605,6 +611,7 @@ class MemoryTable {
     last_active_drafters_.reset();
     issued_quotes_.clear();
     issued_requests_.clear();
+    issued_demoted_.clear();
     issued_quotes_epoch_ = epoch_;
   }
   const MemorySizeCalculator& size_calculator() const { return shape_; }
@@ -692,6 +699,7 @@ class MemoryTable {
     double tokens_per_round = 0;  // measured yield a round
     int cpu_threads = 1;        // CPU pool sharing parallel expert items
     std::optional<Placement> current_placement;  // L3 Placement; nullopt: unknown
+    std::vector<std::pair<std::string, std::string>> stage_kernels;  // (stage_id, kernel) from backend/model
   };
   // One layer's work for an execution shape + L2 placement. Production passes
   // interfaces::Model::layer_work (the model's real per-layer descriptor);
@@ -739,6 +747,7 @@ class MemoryTable {
   mutable uint64_t issued_quotes_epoch_ = UINT64_MAX;
   mutable std::map<std::string, MemoryNeeded::CandidateQuote> issued_quotes_;
   mutable std::map<std::string, QuoteRequest> issued_requests_;
+  mutable std::map<std::string, std::vector<int>> issued_demoted_;
 };
 
 int new_planner_max_prefill_rows(int backend_max_rows, int fit_ctx, int base_rows, int align_rows);

@@ -256,10 +256,12 @@ namespace {
 
 void sync_ledger_epoch(uint64_t current_epoch, uint64_t* ledger_epoch,
                        std::map<std::string, MemoryNeeded::CandidateQuote>* ledger,
-                       std::map<std::string, QuoteRequest>* requests) {
+                       std::map<std::string, QuoteRequest>* requests,
+                       std::map<std::string, std::vector<int>>* demoted = nullptr) {
   if (*ledger_epoch != current_epoch) {
     ledger->clear();
     if (requests) requests->clear();
+    if (demoted) demoted->clear();
     *ledger_epoch = current_epoch;
   }
 }
@@ -327,6 +329,14 @@ bool ordered_device_peak_fits(const MemoryNeeded::CandidateQuote& q,
     }
   }
   return true;
+}
+
+std::vector<int> merge_demoted_drafters(const std::vector<int>& base, const std::vector<int>& extra) {
+  std::vector<int> merged = base;
+  for (int id : extra) {
+    if (std::find(merged.begin(), merged.end(), id) == merged.end()) merged.push_back(id);
+  }
+  return merged;
 }
 
 }  // namespace
@@ -743,7 +753,7 @@ uint64_t MemoryTable::next_memory_table_id() {
 void MemoryTable::advance_quote_version() { ++epoch_; }
 
 void MemoryTable::sync_issued_quotes_epoch() const {
-  sync_ledger_epoch(epoch_, &issued_quotes_epoch_, &issued_quotes_, &issued_requests_);
+  sync_ledger_epoch(epoch_, &issued_quotes_epoch_, &issued_quotes_, &issued_requests_, &issued_demoted_);
 }
 
 std::optional<MemoryNeeded::CandidateQuote> MemoryTable::read_issued_quote(
@@ -808,26 +818,30 @@ std::optional<MemoryNeeded::CandidateQuote> MemoryTable::read_issued_quote_check
   // Live revalidation under the apply barrier: re-query the live backend and
   // verify byte-for-byte equality. Any live bill change advances the epoch,
   // clears the ledger, and refuses naming the live change.
-  const std::vector<int> active_before = compute_active_drafters(entries_, demoted_);
+  const auto dit = issued_demoted_.find(quote_id);
+  const std::vector<int>& quote_demoted = dit != issued_demoted_.end() ? dit->second : demoted_;
+  const std::vector<int> active_before = compute_active_drafters(entries_, quote_demoted);
   if (last_active_drafters_ && *last_active_drafters_ != active_before) {
     advance_epoch();
     issued_quotes_.clear();
     issued_requests_.clear();
+    issued_demoted_.clear();
     issued_quotes_epoch_ = epoch_;
     return refuse("live bill state changed: active drafter set changed under held barrier");
   }
   std::string recompute_reason;
-  auto fresh = quote_one(rit->second, *snap_before, demoted_, &recompute_reason);
+  auto fresh = quote_one(rit->second, *snap_before, quote_demoted, &recompute_reason);
   // AFTER quote_one, re-read live resources AND active drafters. A free-VRAM
   // drop (200 to 0) or resource_version advance mid-quote with an unchanged
   // bill still refuses: nothing moved on stale headroom.
   auto snap_after = backend_.resource_snapshot();
-  const std::vector<int> active_after = compute_active_drafters(entries_, demoted_);
+  const std::vector<int> active_after = compute_active_drafters(entries_, quote_demoted);
   if (!snap_after || *snap_after != *snap_before || active_after != active_before ||
       (last_active_drafters_ && *last_active_drafters_ != active_after)) {
     advance_epoch();
     issued_quotes_.clear();
     issued_requests_.clear();
+    issued_demoted_.clear();
     issued_quotes_epoch_ = epoch_;
     last_snapshot_ = snap_after ? snap_after : snap_before;
     return refuse("live resource state changed mid-revalidation: nothing moved");
@@ -836,6 +850,7 @@ std::optional<MemoryNeeded::CandidateQuote> MemoryTable::read_issued_quote_check
     advance_epoch();
     issued_quotes_.clear();
     issued_requests_.clear();
+    issued_demoted_.clear();
     issued_quotes_epoch_ = epoch_;
     last_snapshot_ = snap_after;
     return refuse(std::string("live bill state changed: live backend re-quote refused (") +
@@ -846,6 +861,7 @@ std::optional<MemoryNeeded::CandidateQuote> MemoryTable::read_issued_quote_check
     advance_epoch();
     issued_quotes_.clear();
     issued_requests_.clear();
+    issued_demoted_.clear();
     issued_quotes_epoch_ = epoch_;
     last_snapshot_ = snap_after;
     return refuse("live bill state changed: weight, session, workspace, traffic, or move bytes changed");
@@ -1677,6 +1693,7 @@ std::optional<MemoryNeeded> MemoryTable::memory_needed(const QuoteRequest& req,
   }
   issued_quotes_[qc.quote_id] = qc;
   issued_requests_[qc.quote_id] = req;
+  issued_demoted_[qc.quote_id] = demoted_;
   return quoted;
 }
 
@@ -1799,6 +1816,7 @@ std::optional<MemoryNeeded> MemoryTable::quote_batch(const std::vector<QuoteRequ
   }
   for (const auto& [qid, req] : batch_requests) {
     issued_requests_[qid] = req;
+    issued_demoted_[qid] = demoted;
   }
   return merged;
 }
@@ -1853,12 +1871,7 @@ std::optional<MemoryNeeded> MemoryTable::quote_supported_candidates(const Candid
   }
   if (filtered.empty())
     return refuse("no supported candidates quote: enumerated placements unsupported by the backend");
-  std::vector<int> merged_demoted = demoted_;
-  for (int id : opts.demoted_drafters) {
-    if (std::find(merged_demoted.begin(), merged_demoted.end(), id) == merged_demoted.end())
-      merged_demoted.push_back(id);
-  }
-  return quote_batch(filtered, merged_demoted, refuse_reason);
+  return quote_batch(filtered, merge_demoted_drafters(demoted_, opts.demoted_drafters), refuse_reason);
 }
 
 std::optional<MemoryNeeded> MemoryTable::quote_supported_candidates(const flyx_seq_layout& base_layout,
@@ -1881,11 +1894,12 @@ std::optional<MemoryNeeded> MemoryTable::quote_supported_candidates(const flyx_s
 // Step A straight-line load entry: single up-front feasible-set quote at load
 // scope. Generates the whole legal width grid (lcm(base, align) via
 // legal_widths), single-axis degradations, and optional-drafter candidates via
-// make_quote_requests, then quotes them all once via memory_needed_many.
-// No post-placement widening and zero old disk-cache reads. Unlike
-// quote_supported_candidates, it does not require the backend to pre-list
-// supported placements: each generated request is validated per-quote by the
-// backend hooks (unknown quotes refuse with their missing resource named).
+// make_quote_requests, then quotes them all once via quote_batch (honoring
+// opts.demoted_drafters merged with demoted_). No post-placement widening and
+// zero old disk-cache reads. Unlike quote_supported_candidates, it does not
+// require the backend to pre-list supported placements: each generated request
+// is validated per-quote by the backend hooks (unknown quotes refuse with
+// their missing resource named).
 std::optional<MemoryNeeded> MemoryTable::quote_for_load(const CandidatesToQuote& opts,
                                                         const flyx_seq_layout& base_layout,
                                                         std::string* refuse_reason) const {
@@ -1899,12 +1913,13 @@ std::optional<MemoryNeeded> MemoryTable::quote_for_load(const CandidatesToQuote&
   const std::vector<QuoteRequest> reqs = make_quote_requests(opts, base_layout);
   if (reqs.empty())
     return refuse("no legal candidates for straight-line load: empty options or no lcm(base, align) width in range");
-  return memory_needed_many(reqs, refuse_reason);
+  return quote_batch(reqs, merge_demoted_drafters(demoted_, opts.demoted_drafters), refuse_reason);
 }
 
 // Step A readiness second: every layer the first request touches must be
-// resident or staged in the table's entries. Never infers from row counts:
-// checks the matrix cells plus the winner's quoted workspace/rows/context.
+// resident or staged in the opened backend/staging state. Never infers from
+// row counts or cell presence alone: disk-only layers require both a real
+// disk staging budget and a staging buffer hook (weight_buffer_slots > 0).
 bool MemoryTable::check_layer_ready(const MemoryNeeded::CandidateQuote& winner,
                                     std::string* refuse_reason) const {
   auto refuse = [&](const std::string& reason) {
@@ -1919,12 +1934,28 @@ bool MemoryTable::check_layer_ready(const MemoryNeeded::CandidateQuote& winner,
   if (!winner.workspace_quoted) return refuse("not ready: pass buffers not quoted for winning candidate");
   if (winner.rows_per_pass <= 0) return refuse("not ready: winning quote has no legal rows_per_pass");
   if (winner.max_ctx <= 0) return refuse("not ready: winning quote has no context");
-  // Residency per accessed layer: at least one cell of every target layer in
-  // [0, gpu_layers) that the first request touches must be present and either
-  // resident (gpu) or staged (pinned/pageable/disk host cell the staged path
-  // serves). Dense layers need their whole_layer cell; MoE layers need at
-  // least one moe_expert cell. Absent layers refuse by layer index, never by
-  // row-count inference.
+
+  std::optional<AvailableMemory> snap;
+  if (backend_.resource_snapshot) {
+    snap = backend_.resource_snapshot();
+    if (!snap) return refuse("not ready: no resource snapshot from opened backend");
+  }
+  bool checked_staging = false;
+  std::optional<int> buffer_slots;
+  auto check_disk_staging_ready = [&](const std::string& what) -> bool {
+    if (!snap || !snap->disk_staging_budget || *snap->disk_staging_budget == 0) {
+      return refuse("not ready: " + what + " is disk-only with no disk staging budget");
+    }
+    if (!checked_staging) {
+      checked_staging = true;
+      if (backend_.weight_buffer_slots) buffer_slots = backend_.weight_buffer_slots();
+    }
+    if (!backend_.weight_buffer_slots || !buffer_slots || *buffer_slots <= 0) {
+      return refuse("not ready: " + what + " is disk-only with no staging buffer hook");
+    }
+    return true;
+  };
+
   int top_layer = -1;
   for (const auto& e : entries_) {
     if (e.drafter_id >= 0) continue;
@@ -1936,15 +1967,29 @@ bool MemoryTable::check_layer_ready(const MemoryNeeded::CandidateQuote& winner,
   if (top_layer < 0) return refuse("not ready: no target layer in the memory table");
   for (int l = 0; l <= top_layer; ++l) {
     bool has_cell = false;
+    bool has_disk = false;
     for (const auto& e : entries_) {
       if (e.layer != l || e.drafter_id >= 0) continue;
       if (e.kind == MemoryEntry::Kind::moe_expert || e.kind == MemoryEntry::Kind::whole_layer ||
           e.kind == MemoryEntry::Kind::mtp_layer) {
         has_cell = true;
-        break;
+        if (e.location == MemoryLocation::disk) has_disk = true;
       }
     }
     if (!has_cell) return refuse("not ready: layer " + std::to_string(l) + " neither resident nor staged");
+    if (has_disk && !check_disk_staging_ready("layer " + std::to_string(l))) return false;
+    if (backend_.layer_ready) {
+      std::string layer_why;
+      if (!backend_.layer_ready(l, &layer_why)) {
+        return refuse("not ready: layer " + std::to_string(l) +
+                      (layer_why.empty() ? " not resident or staged on opened backend" : ": " + layer_why));
+      }
+    }
+  }
+  for (const auto& e : entries_) {
+    if (e.kind == MemoryEntry::Kind::ple_part && e.location == MemoryLocation::disk) {
+      if (!check_disk_staging_ready("PLE table " + std::to_string(e.table))) return false;
+    }
   }
   return true;
 }
@@ -2131,6 +2176,7 @@ std::optional<CandidateQuote> MemoryTable::issue_rank_quote(
     in.shape.weight_dtype = FLYX_DT_BF16;
     in.shape.compute_dtype = FLYX_DT_BF16;
     in.shape.kv_dtype = FLYX_DT_BF16;
+    in.stage_kernels = geo.stage_kernels;
     in.placement.gpu_kv_positions = bills.device_positions;
     in.placement.cpu_kv_begin = 0;
     in.placement.cpu_kv_end = bills.hosted_copies;

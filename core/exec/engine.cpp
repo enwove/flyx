@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/exec/apply_candidate.h"
 #include "core/exec/generation.h"
 #include "core/interfaces/atomic_file.h"
 #include "core/interfaces/options.h"
@@ -1938,15 +1939,14 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   model_max_new_ = file_.max_new_tokens();
 
   // Step A straight-line new-planner load behind FLYX_USE_NEW_PLANNER
-  // (default OFF). Taken only with a measured SpeedTable supplied (injected
-  // in CPU tests, PR 3 boot measurement on GPU); otherwise falls back to the
-  // old path so existing flag-on shadow tests stay green until PR 3 lands.
-  // The new path never reads the old disk caches, never reopens, and never
+  // (default OFF). Taken unconditionally when the flag is on (never falls
+  // back to the legacy reopen loop; missing measurements refuse cleanly with
+  // unmeasured_scope). Never reads old disk caches, never reopens, and never
   // steps residency in place. Default-off behavior is unchanged.
-  if (plan::use_new_planner() && (!new_planner_speed_.measured_stage_ms.empty() ||
-                                  !new_planner_speed_.measurement_series.empty())) {
-    if (load_with_new_planner(err)) return true;
-    return false;
+  if (plan::use_new_planner()) {
+    return load_with_new_planner(tiers, mo, later_drafters, clean_backend_opts,
+                                 to_abi_vision_device(vdev), to_abi_vision_quant(vquant),
+                                 to_abi_draft_weights(cur_dw), session_limit, requested_trees, err);
   }
 
   const bool orig_has_vision = model_->vision() != nullptr;
@@ -7073,19 +7073,43 @@ std::string fit_refusal_reason(const std::string& resource, const std::string& d
 
 namespace {
 std::string classify_refusal_resource(const std::string& l2_reason) {
-  const std::string r = l2_reason;
+  const std::string& r = l2_reason;
+  for (const char* prefix : {"vram:", "pinned_host:", "pageable_host:", "combined_host:",
+                             "disk_staging:", "unmeasured_scope:", "unknown_room:"}) {
+    if (r.rfind(prefix, 0) == 0) {
+      const std::string_view p(prefix);
+      return std::string(p.substr(0, p.size() - 1));
+    }
+  }
   auto contains = [&](const char* s) { return r.find(s) != std::string::npos; };
   if (contains("unmeasured") || contains("no measured") || contains("scope") || contains("measurement") ||
-      contains("staged sample") || contains("transfer rate") || contains("fixed cost"))
+      contains("staged sample") || contains("transfer rate") || contains("fixed cost") ||
+      contains("authorized_for_execution") || contains("has_estimates") || contains("not authorized"))
     return "unmeasured_scope";
   if (contains("pinned")) return "pinned_host";
   if (contains("pageable")) return "pageable_host";
   if (contains("combined") || contains("host")) return "combined_host";
   if (contains("disk") || contains("staging") || contains("PLE")) return "disk_staging";
-  if (contains("snapshot") || contains("unknown") || contains("epoch") || contains("supported") ||
-      contains("matrix") || contains("placement list"))
+  if (contains("main_model_memory") || contains("seq_size") || contains("workspace") ||
+      contains("quote entry") || contains("empty memory table") || contains("not ready") ||
+      contains("snapshot") || contains("unknown") || contains("epoch") || contains("supported") ||
+      contains("matrix") || contains("placement list") || contains("borrow_target") ||
+      contains("no MTP quote") || contains("no drafter quote") || contains("no PLE quote") ||
+      contains("no vision quote"))
     return "unknown_room";
-  return "vram";
+  if (contains("vram") || contains("VRAM") || contains("device") || contains("OOM") ||
+      contains("return exceed") || contains("headroom"))
+    return "vram";
+  return "unknown_room";
+}
+
+std::string preserve_refusal_reason(const std::string& reason, const char* fallback_resource) {
+  for (const char* prefix : {"vram:", "pinned_host:", "pageable_host:", "combined_host:",
+                             "disk_staging:", "unmeasured_scope:", "unknown_room:"}) {
+    if (reason.rfind(prefix, 0) == 0) return reason;
+  }
+  const std::string res = reason.empty() ? std::string(fallback_resource) : classify_refusal_resource(reason);
+  return fit_refusal_reason(res, reason);
 }
 }  // namespace
 
@@ -7119,152 +7143,340 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
     out.refuse_reason = reason;
     return out;
   };
-  if (!req.table) return fail(fit_refusal_reason("unknown_room", "no MemoryTable for straight-line load"));
-  if (!req.work) return fail(fit_refusal_reason("unmeasured_scope", "no layer work source for rank time"));
-  if (!req.open_once)
+  NewPlannerLoadRequest cur = req;
+  if (!cur.table) return fail(fit_refusal_reason("unknown_room", "no MemoryTable for straight-line load"));
+  if (!cur.work) return fail(fit_refusal_reason("unmeasured_scope", "no layer work source for rank time"));
+  if (!cur.open_once)
     return fail(fit_refusal_reason("unknown_room", "no backend open entry for straight-line load"));
-  // P4-Q4 Step B boundary: build against the current borrow_target encoding;
-  // a present borrow_target refuses here until Track D lands. Validates the
-  // encoding round-trip without duplicating Track D's state machine.
-  const std::optional<std::string>& bt =
-      req.borrow_target.has_value() ? req.borrow_target : req.candidates.borrow_target;
-  if (bt.has_value()) {
-    const std::string encoded = plan::borrow_target_to_id_text(*bt);
-    const auto decoded = plan::borrow_target_from_id_text(encoded);
-    if (!decoded.has_value() || *decoded != *bt)
-      return fail(fit_refusal_reason("unknown_room", "borrow_target encoding not round-trip clean"));
-    return fail(fit_refusal_reason(
-        "unknown_room",
-        "borrowing is not supported in PR 4 Step A (deferred to Step B / Track D): candidate carries borrow_target"));
-  }
-  // 1. Single up-front feasible-set quote (whole legal width grid, once).
-  std::string quote_reason;
-  const auto quoted = req.table->quote_for_load(req.candidates, req.base_layout, &quote_reason);
-  if (!quoted)
-    return fail(fit_refusal_reason(classify_refusal_resource(quote_reason),
-                                   quote_reason.empty() ? "feasible set has no quotable candidate" : quote_reason));
-  if (quoted->candidates.empty())
-    return fail(fit_refusal_reason("unknown_room", "feasible set quoted zero candidates"));
-  // 2. Measurement-only ranking via L3 (time comes only from the supplied
-  // SpeedTable; unmeasured scopes refuse cleanly). Pre-open load has no prior
-  // placement: each bill issues against its own stay placement so no
-  // current->prefill switch is assumed free.
-  std::vector<plan::CandidateQuote> l3_all;
-  std::vector<plan::RejectedCandidate> issue_refused;
-  for (const auto& bills : quoted->candidates) {
-    plan::MemoryTable::RankQuoteGeometry geo = req.geometry;
-    if (!geo.current_placement.has_value()) {
-      plan::Placement stay;
-      stay.gpu_layers = bills.gpu_layers;
-      stay.gpu_experts_per_layer = bills.gpu_experts_per_layer;
-      stay.rows_per_pass = bills.rows_per_pass;
-      stay.order = bills.order;
-      stay.cold_path = bills.cold_path;
-      stay.gpu_kv_positions = bills.device_positions;
-      stay.cpu_attention_positions = bills.hosted_copies;
-      stay.device_positions = bills.device_positions;
-      stay.hosted_copies = bills.hosted_copies;
-      stay.kv_full_precision_rows = bills.kv_full_precision_rows;
-      geo.current_placement = stay;
+  // P4-Q4 Step B boundary: route directly through the shared Step A/B helper.
+  {
+    const std::optional<std::string>& bt =
+        cur.borrow_target.has_value() ? cur.borrow_target : cur.candidates.borrow_target;
+    std::string borrow_err;
+    if (!plan::check_borrow_target_for_step_b(bt, &borrow_err)) {
+      return fail(fit_refusal_reason("unknown_room", borrow_err));
     }
-    std::string issue_reason;
-    auto l3 = req.table->issue_rank_quote(bills, geo, req.work, &issue_reason);
-    if (!l3) {
-      issue_refused.push_back({bills.candidate_id, issue_reason});
-      continue;
+  }
+
+  for (;;) {
+    if (!cur.table || !cur.work || !cur.open_once) {
+      return fail(fit_refusal_reason("unknown_room", "straight-line load lost table, work, or open entry"));
     }
-    l3_all.push_back(std::move(*l3));
-  }
-  if (l3_all.empty()) {
-    std::string detail = "no candidate issued an L3 quote";
-    if (!issue_refused.empty()) detail += ": " + issue_refused.front().reason;
-    return fail(fit_refusal_reason("unmeasured_scope", detail));
-  }
-  plan::RankInputs rank_in;
-  rank_in.speed = req.speed;
-  rank_in.candidates = l3_all;
-  rank_in.request_work.prompt_rows = req.geometry.prompt_rows;
-  rank_in.request_work.reused_prefix = req.geometry.reused_prefix;
-  rank_in.request_work.remaining_decode_tokens = req.geometry.remaining_decode_tokens;
-  rank_in.request_work.decode_rows =
-      req.geometry.decode_rows > 0 ? req.geometry.decode_rows : 1;
-  rank_in.request_work.tokens_per_round =
-      req.geometry.tokens_per_round > 0 ? req.geometry.tokens_per_round : 1.0;
-  if (req.geometry.current_placement.has_value()) {
-    rank_in.current_placement = *req.geometry.current_placement;
-    rank_in.has_current_placement = true;
-  }
-  rank_in.cpu_threads = req.geometry.cpu_threads > 0 ? req.geometry.cpu_threads : 1;
-  std::vector<plan::RejectedCandidate> rank_refused;
-  const std::vector<plan::OffloadCandidate> ranked = plan::rank_candidates(rank_in, &rank_refused, nullptr);
-  if (ranked.empty()) {
-    std::string detail = "rank_candidates refused every quoted candidate";
-    if (!rank_refused.empty()) detail += ": " + rank_refused.front().reason;
-    return fail(fit_refusal_reason(classify_refusal_resource(detail), detail));
-  }
-  auto find_bill = [&](const std::string& id) -> const plan::MemoryNeeded::CandidateQuote* {
-    for (const auto& b : quoted->candidates)
-      if (b.candidate_id == id) return &b;
-    return nullptr;
-  };
-  // 3. Single open & readiness second: cheapest first, drafter ladder intact
-  // (next ranked candidate on refusal is not a placement reopen).
-  for (const auto& pick : ranked) {
-    const auto* bills = find_bill(pick.candidate_id);
-    if (!bills) {
-      out.refused_drafters.emplace_back(pick.candidate_id, "ranked candidate has no L2 bill");
-      continue;
+    // 1. Single up-front feasible-set quote (whole legal width grid, once).
+    std::string quote_reason;
+    const auto quoted = cur.table->quote_for_load(cur.candidates, cur.base_layout, &quote_reason);
+    if (!quoted) {
+      return fail(preserve_refusal_reason(
+          quote_reason.empty() ? "feasible set has no quotable candidate" : quote_reason, "unknown_room"));
     }
-    if (bills->borrow_target.has_value()) {
-      out.refused_drafters.emplace_back(bills->candidate_id,
-                                        "candidate carries borrow_target (Step B / Track D only)");
-      continue;
+    if (quoted->candidates.empty()) {
+      return fail(fit_refusal_reason("unknown_room", "feasible set quoted zero candidates"));
     }
+    // 2. Measurement-only ranking via L3 (time comes only from the supplied
+    // SpeedTable; unmeasured scopes refuse cleanly). Pre-open load has no prior
+    // placement: each bill issues against its own stay placement so no
+    // current->prefill switch is assumed free.
+    std::vector<plan::CandidateQuote> l3_all;
+    std::vector<plan::RejectedCandidate> issue_refused;
+    for (const auto& bills : quoted->candidates) {
+      plan::MemoryTable::RankQuoteGeometry geo = cur.geometry;
+      if (!geo.current_placement.has_value()) {
+        plan::Placement stay;
+        stay.gpu_layers = bills.gpu_layers;
+        stay.gpu_experts_per_layer = bills.gpu_experts_per_layer;
+        stay.rows_per_pass = bills.rows_per_pass;
+        stay.order = bills.order;
+        stay.cold_path = bills.cold_path;
+        stay.gpu_kv_positions = bills.device_positions;
+        stay.cpu_attention_positions = bills.hosted_copies;
+        stay.device_positions = bills.device_positions;
+        stay.hosted_copies = bills.hosted_copies;
+        stay.kv_full_precision_rows = bills.kv_full_precision_rows;
+        geo.current_placement = stay;
+      }
+      std::string issue_reason;
+      auto l3 = cur.table->issue_rank_quote(bills, geo, cur.work, &issue_reason);
+      if (!l3) {
+        issue_refused.push_back({bills.candidate_id, issue_reason});
+        continue;
+      }
+      l3_all.push_back(std::move(*l3));
+    }
+    if (l3_all.empty()) {
+      std::string detail = "no candidate issued an L3 quote";
+      if (!issue_refused.empty()) detail += ": " + issue_refused.front().reason;
+      return fail(fit_refusal_reason("unmeasured_scope", detail));
+    }
+    plan::RankInputs rank_in;
+    rank_in.speed = cur.speed;
+    rank_in.candidates = std::move(l3_all);
+    rank_in.request_work.prompt_rows = cur.geometry.prompt_rows;
+    rank_in.request_work.reused_prefix = cur.geometry.reused_prefix;
+    rank_in.request_work.remaining_decode_tokens = cur.geometry.remaining_decode_tokens;
+    rank_in.request_work.decode_rows =
+        cur.geometry.decode_rows > 0 ? cur.geometry.decode_rows : 1;
+    rank_in.request_work.tokens_per_round =
+        cur.geometry.tokens_per_round > 0 ? cur.geometry.tokens_per_round : 1.0;
+    if (cur.geometry.current_placement.has_value()) {
+      rank_in.current_placement = *cur.geometry.current_placement;
+      rank_in.has_current_placement = true;
+    }
+    rank_in.cpu_threads = cur.geometry.cpu_threads > 0 ? cur.geometry.cpu_threads : 1;
+    std::vector<plan::RejectedCandidate> rank_refused;
+    const std::vector<plan::OffloadCandidate> ranked = plan::rank_candidates(rank_in, &rank_refused, nullptr);
+    if (ranked.empty()) {
+      std::string detail = "rank_candidates refused every quoted candidate";
+      if (!rank_refused.empty()) detail += ": " + rank_refused.front().reason;
+      return fail(preserve_refusal_reason(detail, "unmeasured_scope"));
+    }
+    auto find_bill = [&](const std::string& id) -> const plan::MemoryNeeded::CandidateQuote* {
+      for (const auto& b : quoted->candidates)
+        if (b.candidate_id == id) return &b;
+      return nullptr;
+    };
+    // Drafter ladder advancement: only advance to a genuinely different drafter
+    // choice (never retry a narrower placement or width with the same drafter set).
+    auto try_advance_drafter = [&](const std::string& label, const std::string& reason) -> bool {
+      if (!quoted->active_drafters.empty()) {
+        const int demote_id = quoted->active_drafters.back();
+        if (std::find(cur.candidates.demoted_drafters.begin(), cur.candidates.demoted_drafters.end(), demote_id) ==
+            cur.candidates.demoted_drafters.end()) {
+          cur.candidates.demoted_drafters.push_back(demote_id);
+          out.refused_drafters.emplace_back(label + " [drafter_id=" + std::to_string(demote_id) + "]", reason);
+          return true;
+        }
+      }
+      if (cur.advance_drafter) {
+        std::string adv_label;
+        if (cur.advance_drafter(&cur, &adv_label)) {
+          out.refused_drafters.emplace_back(adv_label.empty() ? label : adv_label, reason);
+          return true;
+        }
+      }
+      return false;
+    };
+
+    // 3. Require authorized_for_execution == true before admitting any winner.
+    const plan::OffloadCandidate* winning_pick = nullptr;
+    const plan::MemoryNeeded::CandidateQuote* bills = nullptr;
+    for (const auto& pick : ranked) {
+      if (!pick.authorized_for_execution) continue;
+      const auto* b = find_bill(pick.candidate_id);
+      if (!b) continue;
+      winning_pick = &pick;
+      bills = b;
+      break;
+    }
+    if (!winning_pick || !bills) {
+      const std::string auth_reason = fit_refusal_reason(
+          "unmeasured_scope",
+          "winning candidate is not authorized_for_execution (estimate-labeled or unmeasured)");
+      if (try_advance_drafter(ranked.front().candidate_id, auth_reason)) continue;
+      return fail(auth_reason);
+    }
+    {
+      std::string borrow_err;
+      if (!plan::check_borrow_target_for_step_b(bills->borrow_target, &borrow_err)) {
+        return fail(fit_refusal_reason("unknown_room", borrow_err));
+      }
+    }
+
+    // 4. Enforce full memory_to_reserve admission bill through L4
+    // (apply_candidate -> MemoryTable::apply_plan) BEFORE calling open_once,
+    // then open ONCE, then check_layer_ready AFTER open and BEFORE publish.
     std::string admit_reason;
     const auto need = bills->memory_to_reserve(&admit_reason);
     if (!need) {
-      const std::string r = fit_refusal_reason(classify_refusal_resource(admit_reason),
-                                               admit_reason.empty() ? "admission refused winning quote" : admit_reason);
-      out.refused_drafters.emplace_back(bills->candidate_id, r);
-      continue;
+      return fail(preserve_refusal_reason(
+          admit_reason.empty() ? "admission refused winning quote" : admit_reason, "unknown_room"));
     }
-    std::string ready_reason;
-    if (!req.table->check_layer_ready(*bills, &ready_reason)) {
-      const std::string r = fit_refusal_reason(
-          classify_refusal_resource(ready_reason),
-          ready_reason.empty() ? "readiness refused winning quote" : ready_reason);
-      out.refused_drafters.emplace_back(bills->candidate_id, r);
-      continue;
-    }
-    // Single open for this winner (exactly one backend open call).
+
+    plan::ApplyRequest ar;
+    ar.current = plan::ChosenCandidate{};
+    ar.desired.present = true;
+    ar.desired.candidate_id = bills->candidate_id;
+    ar.desired.placement = winning_pick->prefill;
+    ar.desired.device_bytes = bills->device_bytes;
+    ar.reservation.candidate_id = bills->candidate_id;
+    ar.reservation.quote_id = bills->quote_id;
+    ar.reservation.quote_version = bills->quote_version;
+    ar.reservation.device_bytes = need->device_admission;
+    ar.reservation.pinned_ram_bytes = need->pinned;
+    ar.reservation.pageable_ram_bytes = need->pageable;
+    ar.reservation.return_bytes = need->return_fence;
+    ar.reservation.committed_sessions = bills->committed_sessions;
+    ar.reservation.full_context_tokens = bills->max_ctx;
+    ar.reservation.full_context_bytes = need->quoted_context_bytes;
+    ar.reservation.pre_open = bills->pre_open;
+    ar.reservation.valid = true;
+    ar.quote = *bills;
+    ar.current_epoch = bills->quote_version;
+    ar.move_requested = true;
+    ar.quiescent = true;
+    ar.another_request_open = false;
+
+    bool open_succeeded = false;
+    bool open_failed = false;
+    bool ready_failed = false;
     std::string open_reason;
-    const plan::MemoryNeeded::CandidateQuote bill_copy = *bills;
-    const std::function<int()> once = [&] { return req.open_once(bill_copy); };
-    ++out.open_calls;
-    if (!open_from_quote(*bills, once, &open_reason)) {
-      out.refused_drafters.emplace_back(bills->candidate_id, open_reason);
-      continue;
+    std::string ready_reason;
+
+    plan::ApplyBackend ab;
+    ab.memory_table = cur.table;
+    ab.barrier_held = [] { return true; };
+    ab.verify_old = [] { return true; };
+    ab.snapshot = [&]() -> std::optional<plan::ApplyBackend::Snapshot> {
+      plan::ApplyBackend::Snapshot s;
+      s.committed_sessions = bills->committed_sessions;
+      s.device_free = quoted->free_vram;
+      if (quoted->pinned_host_budget.has_value()) {
+        s.host_pinned_free = *quoted->pinned_host_budget;
+      } else if (need->pinned == 0) {
+        s.host_pinned_free = UINT64_MAX;
+      }
+      if (quoted->pageable_host_budget.has_value()) {
+        s.host_pageable_free = *quoted->pageable_host_budget;
+      } else if (need->pageable == 0) {
+        s.host_pageable_free = UINT64_MAX;
+      }
+      if (open_succeeded) {
+        s.quote_version = bills->quote_version + 1;
+        s.quote_id = bills->quote_id;
+        s.candidate = ar.desired;
+      } else {
+        s.quote_version = bills->quote_version;
+        s.quote_id.clear();
+        s.candidate = plan::ChosenCandidate{};
+      }
+      return s;
+    };
+    ab.move = [&]() -> int {
+      ++out.open_calls;
+      const plan::MemoryNeeded::CandidateQuote bill_copy = *bills;
+      if (!open_from_quote(*bills, [&] { return cur.open_once(bill_copy); }, &open_reason)) {
+        open_failed = true;
+        return 1;
+      }
+      open_succeeded = true;
+      return 0;
+    };
+    ab.verify_new = [&]() -> bool {
+      if (!open_succeeded) return false;
+      if (!cur.table->check_layer_ready(*bills, &ready_reason)) {
+        ready_failed = true;
+        if (cur.teardown_open) cur.teardown_open();
+        return false;
+      }
+      return true;
+    };
+
+    const plan::ApplyResult apply_res = plan::apply_candidate(ar, ab);
+    if (open_failed) {
+      if (try_advance_drafter(bills->candidate_id, open_reason)) continue;
+      return fail(preserve_refusal_reason(open_reason, "unknown_room"));
     }
+    if (ready_failed) {
+      return fail(preserve_refusal_reason(
+          ready_reason.empty() ? "readiness refused winning quote" : ready_reason, "unknown_room"));
+    }
+    if (apply_res.status != plan::ApplyStatus::applied) {
+      if (open_succeeded && cur.teardown_open) cur.teardown_open();
+      return fail(preserve_refusal_reason(
+          apply_res.reason.empty() ? "L4 admission refused winning quote" : apply_res.reason, "unknown_room"));
+    }
+
     out.ok = true;
     out.quote_id = bills->quote_id;
     out.candidate_id = bills->candidate_id;
+    out.winner = *bills;
     out.refuse_reason.clear();
     return out;
   }
-  std::string detail = "every ranked candidate refused at admit/open/readiness";
-  if (!out.refused_drafters.empty()) detail += ": " + out.refused_drafters.front().second;
-  return fail(fit_refusal_reason("vram", detail));
 }
 
-bool Engine::load_with_new_planner(std::string* err) {
-  // Step A production attempt: straight-line load with zero old-cache reads,
-  // zero reopen loop, and zero in-place stepping. Live GPU A/B fills
-  // new_planner_speed_ from PR 3's boot measurement; until then an empty
-  // table refuses cleanly with an unmeasured_scope reason (no fallback here:
-  // the caller falls back to the old path only when no measured table was
-  // supplied at all, preserving existing flag-on shadow tests).
-  if (!model_) {
-    if (err) *err = fit_refusal_reason("unknown_room", "straight-line load has no model to place");
+namespace {
+std::vector<plan::MemoryEntry> build_target_entries_for_load(const interfaces::Model& model,
+                                                             plan::MemoryLocation default_loc,
+                                                             int* out_layers, int* out_max_experts) {
+  const flyx_model_desc& d = model.desc();
+  std::vector<int> layer_experts;
+  bool expecting_ffn = false;
+  for (int i = 0; i < d.n_blocks; ++i) {
+    const flyx_block& b = d.blocks[i];
+    if (b.kind == FLYX_BLOCK_MTP || b.kind == FLYX_BLOCK_PLE || b.kind == FLYX_BLOCK_VISION_STEM ||
+        b.kind == FLYX_BLOCK_VIT_ATTN || b.kind == FLYX_BLOCK_VIT_MLP || b.kind == FLYX_BLOCK_VISION_MERGE) {
+      continue;
+    }
+    if (b.kind == FLYX_BLOCK_ATTN || b.kind == FLYX_BLOCK_GDN) {
+      layer_experts.push_back(0);
+      expecting_ffn = true;
+    } else if (b.kind == FLYX_BLOCK_MLP) {
+      if (expecting_ffn) {
+        expecting_ffn = false;
+      } else {
+        layer_experts.push_back(0);
+      }
+    } else if (b.kind == FLYX_BLOCK_MOE) {
+      const int ne = std::max(0, b.moe.n_experts);
+      if (expecting_ffn && !layer_experts.empty()) {
+        layer_experts.back() = ne;
+        expecting_ffn = false;
+      } else {
+        layer_experts.push_back(ne);
+      }
+    }
+  }
+  std::vector<plan::MemoryEntry> entries;
+  int max_exp = 0;
+  for (int l = 0; l < int(layer_experts.size()); ++l) {
+    const int ne = layer_experts[size_t(l)];
+    if (ne > 0) {
+      max_exp = std::max(max_exp, ne);
+      for (int e = 0; e < ne; ++e) {
+        plan::MemoryEntry en;
+        en.layer = l;
+        en.expert = e;
+        en.kind = plan::MemoryEntry::Kind::moe_expert;
+        en.location = default_loc;
+        en.bytes = 1;
+        entries.push_back(en);
+      }
+    } else {
+      plan::MemoryEntry en;
+      en.layer = l;
+      en.expert = -1;
+      en.kind = plan::MemoryEntry::Kind::whole_layer;
+      en.location = default_loc;
+      en.bytes = 1;
+      entries.push_back(en);
+    }
+  }
+  if (out_layers) *out_layers = int(layer_experts.size());
+  if (out_max_experts) *out_max_experts = max_exp;
+  return entries;
+}
+
+uint64_t total_model_weight_bytes(const flyx_model_desc& d) {
+  std::unordered_set<const void*> seen;
+  uint64_t total = 0;
+  for (int i = 0; i < d.n_weights; ++i) {
+    const flyx_tensor_view* t = d.weights[i].t;
+    if (!t || !t->data) continue;
+    if (seen.insert(t->data).second) total += t->nbytes;
+  }
+  return total;
+}
+}  // namespace
+
+bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces::ModelOptions& base_mo,
+                                   const std::vector<std::string>& later_drafters,
+                                   const std::string& clean_backend_opts, int vdev_abi, int vquant_abi,
+                                   int dw_abi, int session_limit, bool requested_trees, std::string* err) {
+  // Step A straight-line load: zero old-cache reads, zero reopen loop, and
+  // zero in-place stepping. Missing measurements refuse cleanly with
+  // unmeasured_scope (never falling back to the legacy reopen path).
+  if (!model_ || !api_) {
+    if (err) *err = fit_refusal_reason("unknown_room", "straight-line load has no model or backend");
     return false;
   }
   if (new_planner_speed_.measured_stage_ms.empty() &&
@@ -7275,89 +7487,494 @@ bool Engine::load_with_new_planner(std::string* err) {
           "straight-line load has no measured SpeedTable yet (PR 3 boot measurement pending, no fallback)");
     return false;
   }
-  // Minimal live entries from the model descriptor (target layers only; MTP /
-  // PLE / vision / drafters without observed entries refuse rather than guess).
-  std::vector<plan::MemoryEntry> entries;
-  {
-    const flyx_model_desc& d = model_->desc();
-    for (int i = 0; i < d.n_blocks; ++i) {
-      const flyx_block& b = d.blocks[i];
-      if (b.kind == FLYX_BLOCK_MTP || b.kind == FLYX_BLOCK_PLE || b.kind == FLYX_BLOCK_VISION_STEM ||
-          b.kind == FLYX_BLOCK_VIT_ATTN || b.kind == FLYX_BLOCK_VIT_MLP || b.kind == FLYX_BLOCK_VISION_MERGE)
-        continue;
-      if (b.kind == FLYX_BLOCK_MOE && b.moe.n_experts > 0) {
-        for (int e = 0; e < b.moe.n_experts; ++e) {
-          plan::MemoryEntry en;
-          en.layer = i;
-          en.expert = e;
-          en.kind = plan::MemoryEntry::Kind::moe_expert;
-          en.location = plan::MemoryLocation::gpu;
-          en.bytes = 1;
-          entries.push_back(en);
-        }
-      } else {
-        plan::MemoryEntry en;
-        en.layer = i;
-        en.expert = -1;
-        en.kind = plan::MemoryEntry::Kind::whole_layer;
-        en.location = plan::MemoryLocation::gpu;
-        en.bytes = 1;
-        entries.push_back(en);
-      }
-    }
-  }
-  if (entries.empty()) {
-    if (err) *err = fit_refusal_reason("unknown_room", "straight-line load found no target layer to place");
+
+  const bool has_device_budget = (device_.mem_total > 0) || (api_->estimate_load != nullptr);
+  const int target_ctx =
+      opt_.ctx_max ? (model_->trained_ctx() > 0 ? model_->trained_ctx() : kCtxMaxUnnamed) : opt_.max_ctx;
+  if (target_ctx <= 0) {
+    if (err) *err = fit_refusal_reason("unknown_room", "straight-line load has non-positive max_ctx");
     return false;
   }
-  // Live machine room only; every other hook refuses (never guesses) until
-  // PR 3's pre-open quoting lands. This keeps the Step A production attempt a
-  // clean named refusal with zero old-cache reads and zero opens.
-  plan::MemoryTable::Backend be;
-  be.resource_snapshot = [this]() -> std::optional<plan::MemoryTable::AvailableMemory> {
+  const auto* ple = interfaces::ple_table(file_);
+
+  auto build_open_opts = [&](int gpu_layers, int gpu_experts, int ctx) {
+    flyx_open_options oo{};
+    oo.gpu_layers_plus_one = flyx_encode_cap(gpu_layers);
+    oo.gpu_experts_plus_one = flyx_encode_cap(gpu_experts);
+    oo.max_ctx = ctx;
+    oo.verbose = opt_.verbose;
+    oo.ple_placement = opt_.ple_placement;
+    oo.ple_hot_bytes = opt_.ple_hot_bytes;
+    const auto mem = os::host_memory();
+    oo.ple_host_room =
+        plan::ResidencyFitter::ple_host_room(mem, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
+    oo.lock_auto_from = tiers.method == FLYX_KV_AUTO;
+    oo.auto_from = opt_.kv_gpu >= 0 && opt_.kv_ram != 0 ? opt_.kv_gpu : INT32_MAX;
+    oo.kv_fp8 = opt_.kv == FLYX_KV_FP8 ? 1 : 0;
+    oo.options = clean_backend_opts.c_str();
+    oo.vision_device = vdev_abi;
+    oo.vision_quant = vquant_abi;
+    oo.draft_weights = dw_abi;
+    oo.round_rows = plan::expected_round_rows(*model_, opt_.speculative, opt_.width, opt_.adaptive);
+    return oo;
+  };
+
+  auto query_device_room = [&](uint64_t* free_out, uint64_t* total_out) {
     uint64_t free_vram = device_.mem_free, total_vram = device_.mem_total;
     flyx_device_stats ds{};
     if (device_stats(&ds) && ds.mem_total > 0) {
       total_vram = ds.mem_total;
       free_vram = ds.mem_total > ds.mem_used ? ds.mem_total - ds.mem_used : 0;
     }
-    plan::MemoryTable::AvailableMemory s;
-    s.free_vram = free_vram;
-    s.resource_version = 1;
-    return s;
+    *free_out = free_vram;
+    *total_out = total_vram;
   };
-  plan::MemoryTable table(std::move(be), std::move(entries));
-  plan::MemoryTable::CandidatesToQuote opts;
-  opts.gpu_layers = {0};
-  opts.gpu_experts = {0};
-  opts.base_rows = 256;
-  opts.align_rows = 16;
-  opts.max_rows = 256;
-  opts.orders = {interfaces::PrefillOrder::pass_by_pass};
-  opts.paths = {interfaces::ColdExpertPath::gpu_reads_ram};
-  opts.kv_rows = {0};
-  opts.committed_sessions = 1;
-  opts.pre_open = true;
-  flyx_seq_layout layout{};
-  layout.max_ctx = opt_.max_ctx;
-  layout.device_positions = opt_.max_ctx;
+
+  std::unique_ptr<plan::MemoryTable> table;
+  int n_layers = 0;
+  int max_experts = 0;
+  auto rebuild_for_current_model = [&](NewPlannerLoadRequest* target_req, std::string* why) -> bool {
+    std::vector<plan::MemoryEntry> entries =
+        build_target_entries_for_load(*model_, plan::MemoryLocation::gpu, &n_layers, &max_experts);
+    if (entries.empty()) {
+      if (why) *why = fit_refusal_reason("unknown_room", "straight-line load found no target layer to place");
+      return false;
+    }
+
+    const os::HostMemory load_hm = os::host_memory();
+    const plan::ResidencyFitter::HostRoom load_rooms =
+        plan::ResidencyFitter::host_rooms(load_hm, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
+    plan::MemoryTable::AvailableMemory load_snapshot;
+    if (load_rooms.pageable != UINT64_MAX) load_snapshot.pageable_host_budget = load_rooms.pageable;
+    if (load_rooms.pinned != UINT64_MAX) load_snapshot.total_host_budget = load_rooms.pinned;
+    if (has_device_budget) {
+      uint64_t free_vram = 0, total_vram = 0;
+      query_device_room(&free_vram, &total_vram);
+      const uint64_t reserve = plan::effective_device_reserve(
+          total_vram, os::gpu_memory_paged(), opt_.vram_reserve, device_.reserve_floor);
+      load_snapshot.free_vram = free_vram > reserve ? free_vram - reserve : 0;
+      if (flyx_backend_has_free_pinned_mem(api_)) {
+        uint64_t room = 0;
+        if (api_->free_pinned_ram_bytes(&room) == 0) {
+          load_snapshot.pinned_host_budget =
+              room == UINT64_MAX ? load_rooms.pinned : std::min(room, load_rooms.pinned);
+        }
+      } else if (api_->host_pinned) {
+        uint64_t usage = 0, cap = 0;
+        if (api_->host_pinned(&usage, &cap) == 0 && cap > 0) {
+          const uint64_t rem = cap > usage ? cap - usage : 0;
+          load_snapshot.pinned_host_budget = std::min(rem, load_rooms.pinned);
+        }
+      }
+    } else {
+      load_snapshot.free_vram = 0;
+      load_snapshot.pinned_host_budget = std::nullopt;
+      if (!load_snapshot.pageable_host_budget.has_value()) {
+        load_snapshot.pageable_host_budget =
+            load_hm.available > 0 ? load_hm.available
+                                  : (load_hm.host_total > 0 ? load_hm.host_total : UINT64_MAX);
+      }
+      if (!load_snapshot.total_host_budget.has_value()) {
+        load_snapshot.total_host_budget = load_snapshot.pageable_host_budget;
+      }
+    }
+    load_snapshot.resource_version = 1;
+
+    plan::MemoryTable::Backend be;
+    be.resource_snapshot = [load_snapshot]() -> std::optional<plan::MemoryTable::AvailableMemory> {
+      return load_snapshot;
+    };
+
+    const uint64_t cpu_weight_bytes = total_model_weight_bytes(model_->desc());
+    be.main_model_memory = [this, build_open_opts, query_device_room, cpu_weight_bytes](
+                               const plan::QuoteRequest& q) -> std::optional<plan::MemoryTable::MainModelMemory> {
+      plan::MemoryTable::MainModelMemory m;
+      if (api_->estimate_load) {
+        uint64_t free_vram = 0, total_vram = 0;
+        query_device_room(&free_vram, &total_vram);
+        flyx_open_options oo = build_open_opts(q.gpu_layers, q.gpu_experts_per_layer, q.layout.max_ctx);
+        flyx_load_estimate est{};
+        if (api_->estimate_load(&model_->desc(), &oo, free_vram, total_vram, &est) != 0) return std::nullopt;
+        m.device_bytes = est.weights_bytes;
+        m.pinned_ram_bytes = est.offload_pinned_bytes;
+        m.pageable_ram_bytes = est.offload_pageable_bytes;
+        return m;
+      }
+      m.device_bytes = 0;
+      m.pinned_ram_bytes = 0;
+      m.pageable_ram_bytes = cpu_weight_bytes;
+      m.cold_expert_ram_bytes = 0;
+      m.main_model_non_expert_prefill_pcie_traffic =
+          plan::MemoryNeeded::CandidateQuote::PcieTraffic::not_applicable(
+              plan::MemoryNeeded::CandidateQuote::Phase::prefill);
+      m.main_model_non_expert_decode_pcie_traffic =
+          plan::MemoryNeeded::CandidateQuote::PcieTraffic::not_applicable(
+              plan::MemoryNeeded::CandidateQuote::Phase::decode);
+      return m;
+    };
+
+    be.seq_size = [this, build_open_opts, query_device_room](
+                      const plan::QuoteRequest& q) -> std::optional<flyx_seq_size> {
+      if (bm_ && api_->seq_size) {
+        flyx_seq_size sz{};
+        if (api_->seq_size(bm_, &q.layout, &sz) == 0) return sz;
+        return std::nullopt;
+      }
+      if (api_->estimate_load) {
+        uint64_t free_vram = 0, total_vram = 0;
+        query_device_room(&free_vram, &total_vram);
+        flyx_open_options oo = build_open_opts(q.gpu_layers, q.gpu_experts_per_layer, q.layout.max_ctx);
+        flyx_load_estimate est{};
+        if (api_->estimate_load(&model_->desc(), &oo, free_vram, total_vram, &est) != 0) return std::nullopt;
+        flyx_seq_size sz{};
+        const bool wide_rounds = opt_.speculative && (opt_.lookup || model_->drafters() > 0);
+        const int64_t gather = int64_t(wide_rounds ? FLYX_MAX_ROWS : 1) * int64_t(est.gather_row_bytes);
+        const int64_t sess =
+            est.session_bytes
+                ? std::max<int64_t>(
+                      0, int64_t(est.session_bytes) + int64_t(q.rows_per_pass - 256) * int64_t(est.session_row_bytes)) +
+                      gather
+                : 0;
+        sz.device = uint64_t(std::max<int64_t>(0, sess));
+        sz.device_positions = q.layout.device_positions;
+        sz.strata_from = q.kv_full_precision_rows > 0 ? std::min(q.kv_full_precision_rows, q.layout.max_ctx)
+                                                       : q.layout.max_ctx;
+        return sz;
+      }
+      if (api_->seq_size) {
+        flyx_seq_size sz{};
+        if (api_->seq_size(nullptr, &q.layout, &sz) == 0) return sz;
+      }
+      return std::nullopt;
+    };
+
+    be.workspace_quote = [this, build_open_opts, query_device_room](
+                             const plan::QuoteRequest& q) -> std::optional<uint64_t> {
+      if (api_->estimate_load) {
+        uint64_t free_vram = 0, total_vram = 0;
+        query_device_room(&free_vram, &total_vram);
+        flyx_open_options oo = build_open_opts(q.gpu_layers, q.gpu_experts_per_layer, q.layout.max_ctx);
+        flyx_load_estimate est{};
+        if (api_->estimate_load(&model_->desc(), &oo, free_vram, total_vram, &est) != 0) return std::nullopt;
+        if (!est.session_bytes) return est.min_runtime_bytes;
+        return est.prefill_fixed_bytes + uint64_t(std::max(0, q.rows_per_pass)) * est.prefill_row_bytes;
+      }
+      return uint64_t{0};
+    };
+
+    be.qsa_pcie_traffic_counted_by = [](const plan::QuoteRequest&) {
+      plan::MemoryTable::Backend::QsaPcieTrafficCountedBy prov;
+      prov.decode_counted_by = plan::MemoryNeeded::CandidateQuote::BytesCountedBy::backend_formula;
+      prov.prefill_counted_by = plan::MemoryNeeded::CandidateQuote::BytesCountedBy::backend_formula;
+      return prov;
+    };
+
+    be.move_bytes = [](const plan::QuoteRequest&) {
+      return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{uint64_t{0}, uint64_t{0}};
+    };
+
+    be.layer_ready = [this](int /*layer*/, std::string* reason) -> bool {
+      if (!bm_) {
+        if (reason) *reason = "backend model is not open";
+        return false;
+      }
+      if (api_->memory) {
+        flyx_memory_info mi{};
+        if (api_->memory(bm_, &mi) != 0) {
+          if (reason) *reason = api_->last_error() ? api_->last_error() : "backend memory check failed";
+          return false;
+        }
+      }
+      return true;
+    };
+
+    table = std::make_unique<plan::MemoryTable>(std::move(be), std::move(entries));
+
+    plan::MemoryTable::CandidatesToQuote opts;
+    opts.gpu_layers = {opt_.gpu_layers >= 0 ? std::min(opt_.gpu_layers, n_layers) : n_layers};
+    opts.gpu_experts = {opt_.gpu_experts >= 0 ? std::min(opt_.gpu_experts, max_experts) : max_experts};
+    const int backend_max = backend_max_prefill_rows();
+    const int cap_rows = backend_max > 0 ? std::min(target_ctx, backend_max)
+                                         : std::min(target_ctx, kAutoMaxPrefillRows);
+    if (opt_.prefill_chunk > 0) {
+      opts.base_rows = opt_.prefill_chunk;
+      opts.align_rows = 1;
+      opts.max_rows = opt_.prefill_chunk;
+    } else {
+      opts.align_rows = has_device_budget ? 16 : 1;
+      const int raw_base = std::min(256, std::max(1, cap_rows));
+      opts.base_rows = has_device_budget && raw_base >= opts.align_rows
+                           ? (raw_base / opts.align_rows * opts.align_rows)
+                           : raw_base;
+      opts.max_rows = std::max(opts.base_rows, cap_rows);
+    }
+    opts.orders = {interfaces::PrefillOrder::pass_by_pass};
+    opts.paths = {interfaces::ColdExpertPath::gpu_reads_ram};
+    opts.kv_rows = {tiers.method == FLYX_KV_READ_ALL ? target_ctx : 0};
+    opts.committed_sessions = session_limit > 0 ? session_limit : 1;
+    opts.pre_open = has_device_budget;
+    if (has_device_budget) opts.return_bytes = uint64_t{1} << 20;
+
+    flyx_seq_layout layout{};
+    layout.max_ctx = target_ctx;
+    layout.device_positions = opt_.kv_gpu >= 0 ? std::min(target_ctx, opt_.kv_gpu) : target_ctx;
+    layout.method = tiers.method;
+    layout.method_arg = tiers.method_arg;
+    layout.copy_host = opt_.kv_copy_gpu >= 0 ? opt_.kv_copy_gpu : 0;
+    layout.strata_from = tiers.method == FLYX_KV_READ_ALL ? target_ctx : 0;
+
+    target_req->table = table.get();
+    target_req->candidates = opts;
+    target_req->base_layout = layout;
+    target_req->speed = new_planner_speed_;
+    target_req->work = [m = model_.get()](const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+      if (!m) return std::nullopt;
+      interfaces::LayerWork lw = m->layer_work(in);
+      if (!lw.valid) return std::nullopt;
+      return lw;
+    };
+    target_req->geometry.prompt_rows =
+        opt_.prefill_chunk > 0 ? opt_.prefill_chunk : std::max(1, opts.base_rows);
+    target_req->geometry.reused_prefix = 0;
+    target_req->geometry.remaining_decode_tokens = 0;
+    target_req->geometry.decode_rows = 0;
+    target_req->geometry.tokens_per_round = 0.0;
+    target_req->geometry.cpu_threads = 1;
+    target_req->geometry.stage_kernels = new_planner_stage_kernels_;
+    return true;
+  };
+
   NewPlannerLoadRequest req;
-  req.table = &table;
-  req.candidates = opts;
-  req.base_layout = layout;
-  req.speed = new_planner_speed_;
-  req.work = [m = model_.get()](const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
-    if (!m) return std::nullopt;
-    interfaces::LayerWork lw = m->layer_work(in);
-    if (!lw.valid) return std::nullopt;
-    return lw;
+  if (!rebuild_for_current_model(&req, err)) return false;
+
+  std::string last_open_error;
+  req.open_once = [&](const plan::MemoryNeeded::CandidateQuote& winner) -> int {
+    flyx_open_options open_oo =
+        build_open_opts(winner.gpu_layers, winner.gpu_experts_per_layer, winner.max_ctx);
+    if (ple && open_oo.ple_placement == FLYX_PLE_AUTO) open_oo.ple_placement = FLYX_PLE_HOST;
+    invalidate_new_planner_wall_quotes();
+    const int rc = api_->open(&model_->desc(), &open_oo, &bm_);
+    if (rc != 0) {
+      bm_ = nullptr;
+      last_open_error = api_->last_error() ? api_->last_error() : "backend open failed";
+    }
+    return rc;
   };
-  req.geometry.prompt_rows = 0;
-  req.geometry.cpu_threads = 1;
-  req.open_once = [](const plan::MemoryNeeded::CandidateQuote&) -> int { return FLYX_ERR_OOM; };
+  req.teardown_open = [&]() {
+    plans_.free(api_);
+    if (bm_) {
+      invalidate_new_planner_wall_quotes();
+      api_->close(bm_);
+      bm_ = nullptr;
+    }
+  };
+
+  size_t next_drafter_idx = 0;
+  bool tried_none = model_->drafters() == 0;
+  req.advance_drafter = [&](NewPlannerLoadRequest* next, std::string* refused_label) -> bool {
+    if (refused_label) *refused_label = model_drafters_str(*model_);
+    while (next_drafter_idx < later_drafters.size()) {
+      interfaces::ModelOptions next_mo = base_mo;
+      next_mo.drafter = later_drafters[next_drafter_idx++];
+      std::string why;
+      if (auto cand = interfaces::open_model(file_, next_mo, &why)) {
+        model_ = std::move(cand);
+        opt_.drafter = next_mo.drafter;
+        std::string rebuild_why;
+        return rebuild_for_current_model(next, &rebuild_why);
+      }
+    }
+    if (!tried_none && model_->drafters() > 0) {
+      tried_none = true;
+      interfaces::ModelOptions none_mo = base_mo;
+      none_mo.drafter = "none";
+      std::string why;
+      if (auto plain = interfaces::open_model(file_, none_mo, &why)) {
+        model_ = std::move(plain);
+        opt_.drafter = "none";
+        std::string rebuild_why;
+        return rebuild_for_current_model(next, &rebuild_why);
+      }
+    }
+    return false;
+  };
+
   const NewPlannerLoadResult out = run_new_planner_load(req);
-  if (err) *err = out.refuse_reason.empty() ? fit_refusal_reason("unknown_room", "straight-line load refused") : out.refuse_reason;
-  return false;
+  if (!out.ok) {
+    if (bm_) req.teardown_open();
+    if (err) {
+      *err = out.refuse_reason.empty() ? fit_refusal_reason("unknown_room", "straight-line load refused")
+                                       : out.refuse_reason;
+      if (!last_open_error.empty() && err->find(last_open_error) == std::string::npos) {
+        *err += " (" + last_open_error + ")";
+      }
+    }
+    return false;
+  }
+
+  // Single open + post-open readiness passed: finish lowering plans and
+  // initializing Engine state from the winning quote (no reopen, no caches).
+  opt_.max_ctx = out.winner.max_ctx;
+  prefill_align_ = std::max(1, int(api_->prefill_align(bm_)));
+  prefill_chunk_ = std::max(prefill_align_, out.winner.rows_per_pass / prefill_align_ * prefill_align_);
+  opt_.draft_trees = requested_trees || (!opt_.draft_trees_given && opt_.speculative &&
+                                         model_->draft_trees_by_default() && tiers.method != FLYX_KV_STRATA);
+  if (!plan::build(api_, bm_, *model_, prefill_chunk_, opt_.width, opt_.lookup && opt_.speculative, opt_.draft_trees,
+                   &plans_, err, opt_.adaptive)) {
+    req.teardown_open();
+    return false;
+  }
+  const int refused = plans_.refused_drafter;
+  if (refused >= 0 && opt_.drafter == model_->drafter_name(refused)) {
+    if (err) *err = "--drafter " + opt_.drafter + ": the backend does not run its rounds (" + plans_.refused + ")";
+    req.teardown_open();
+    return false;
+  }
+  drafter_.clear();
+  for (int d = 0; d < model_->drafters(); ++d) {
+    if (d != refused) drafter_ += (drafter_.empty() ? "" : "+") + std::string(model_->drafter_name(d));
+  }
+  if (drafter_.empty()) drafter_ = "none";
+  round_ms_.assign(plans_.widths.size(), 1.0);
+  round_timed_.assign(plans_.widths.size(), false);
+  round_ms_per_token_.assign(plans_.widths.size(), 0.0);
+  round_tokens_.resize(plans_.widths.size());
+  round_ms_at_ = round_ms_again_at_ = 0;
+  round_trunks_.assign(plans_.widths.size(), 0);
+  for (size_t i = 0; i < plans_.widths.size(); ++i) {
+    if (plans_.drafter_trees[i]) {
+      const int chain = model_->block_drafts(plans_.drafters[i]);
+      round_trunks_[i] = model_->drafts_trees(plans_.drafters[i])
+                             ? -1
+                             : std::min(plans_.widths[i], chain > 0 ? chain : plans_.widths[i]);
+    }
+  }
+  costs_chosen_ = false;
+  has_full_width_sample_ = true;
+  if (drafter_ != "none" && api_->draft_weights) {
+    if (const char* dw = api_->draft_weights(bm_); dw && *dw) active_draft_weights_ = dw;
+  }
+
+  flyx_seq_layout loaded_layout{};
+  loaded_layout.max_ctx = opt_.max_ctx;
+  loaded_layout.device_positions = out.winner.device_positions;
+  loaded_layout.method = tiers.method;
+  loaded_layout.method_arg = tiers.method_arg;
+  loaded_layout.copy_host = out.winner.hosted_copies;
+  loaded_layout.strata_from = out.winner.kv_full_precision_rows;
+  full_session_.layout = loaded_layout;
+  full_session_.sizing_epoch = ++session_bill_epoch_;
+  if (api_->seq_size(bm_, &full_session_.layout, &full_session_.size) != 0) {
+    if (err) *err = api_->last_error() ? api_->last_error() : "seq_size failed after open";
+    req.teardown_open();
+    return false;
+  }
+  budget_ = plan::Budget{};
+  budget_.layout = loaded_layout;
+  budget_.session_bytes = full_session_.size.device;
+  budget_.session_host_bytes = full_session_.size.host;
+  budget_.session_host_mapped = full_session_.size.host_mapped;
+  if (has_device_budget) {
+    uint64_t free_vram = 0, total_vram = 0;
+    query_device_room(&free_vram, &total_vram);
+    const uint64_t reserve = plan::effective_device_reserve(
+        total_vram, os::gpu_memory_paged(), opt_.vram_reserve, device_.reserve_floor);
+    budget_.device_reserve = reserve;
+    flyx_memory_info mi{};
+    if (api_->memory && api_->memory(bm_, &mi) == 0 && mi.total > 0) {
+      const uint64_t total_room = mi.total > reserve ? mi.total - reserve : 0;
+      ledger_.set_budget(total_room);
+      std::string lease_why;
+      budget_.weights = ledger_.reserve("weights", "engine", mi.weights, &lease_why);
+      budget_.workspace = ledger_.reserve("workspace", "engine", mi.workspace, &lease_why);
+      budget_.sessions_room = ledger_.available();
+    }
+  } else {
+    ledger_.set_budget(0);
+  }
+  plan::KvTiers host = tiers;
+  host.ram = opt_.kv_ram == 0 ? -1 : opt_.kv_ram;
+  host.reserved = opt_.host_reserved;
+  host.ram_reserve = opt_.ram_reserve;
+  host.host_keep_profile = host_keep_profile_;
+  if (opt_.kv_ram == 0 || !has_device_budget) host.pageable_host = true;
+  const os::HostMemory host_now = os::host_memory();
+  host_ledger_.set_budget(plan::host_budget(host, host_now));
+  host_pageable_budget_ = std::min(host_ledger_.budget(), plan::host_pageable_budget(host, host_now));
+  budget_.host_budget = host_ledger_.budget();
+  budget_.host_pageable_budget = host_pageable_budget_;
+  wanted_ctx_ = opt_.max_ctx;
+  loaded_open_ = build_open_opts(out.winner.gpu_layers, out.winner.gpu_experts_per_layer, opt_.max_ctx);
+  loaded_open_text_ = clean_backend_opts;
+  loaded_open_.options = nullptr;
+
+  if (opt_.plan_shadow && api_->plan_facts && api_->estimate_load) {
+    PlanShadow::LoadState ps;
+    ps.api = api_;
+    ps.bm = bm_;
+    ps.model = model_.get();
+    ps.tiers = tiers;
+    ps.budget = &budget_;
+    ps.prefill_chunk = prefill_chunk_;
+    ps.prefill_align = prefill_align_;
+    ps.max_ctx = opt_.max_ctx;
+    ps.resident_experts = out.winner.gpu_experts_per_layer;
+    ps.has_drafter = model_->drafters() > 0 && opt_.speculative;
+    ps.kv_fp8 = opt_.kv == FLYX_KV_FP8;
+    ps.cuda_storage = backend_name_ == "cuda";
+    ps.live = opt_.plan_live;
+    ps.calibration_file = opt_.plan_calibration;
+    ps.verbose = opt_.verbose;
+    ps.estimate = [&](const std::string& extra, bool /*plain*/, flyx_load_estimate* est_out) {
+      flyx_open_options oo = loaded_open_;
+      const std::string opts_str = clean_backend_opts.empty() ? extra : clean_backend_opts + "," + extra;
+      oo.options = opts_str.c_str();
+      *est_out = {};
+      return api_->estimate_load(&model_->desc(), &oo, device_.mem_free, device_.mem_total, est_out) == 0;
+    };
+    plan_shadow_ = std::make_unique<PlanShadow>();
+    if (!plan_shadow_->init(ps)) {
+      plan_shadow_.reset();
+    } else {
+      ShadowSnapshot snap;
+      snap.generation = shadow_version_.load();
+      snap.gpu_layers = out.winner.gpu_layers;
+      snap.gpu_experts_per_layer = out.winner.gpu_experts_per_layer;
+      snap.rows_per_pass = prefill_chunk_;
+      snap.has_full_width_sample = has_full_width_sample_;
+      snap.order = out.winner.order;
+      snap.cold_path = out.winner.cold_path;
+      snap.open_options = loaded_open_;
+      snap.open_options_text = clean_backend_opts;
+      snap.host_reserved = opt_.host_reserved;
+      snap.ram_reserve = opt_.ram_reserve;
+      snap.host_keep_profile = host_keep_profile_;
+      snap.model = model_.get();
+      flyx_memory_info live_mem{};
+      const bool have_mem = api_->memory && api_->memory(bm_, &live_mem) == 0;
+      if (have_mem) snap.memory = live_mem;
+      snap.host_ram = host_now;
+      flyx_plan_facts live_facts{};
+      const bool have_facts = api_->plan_facts && api_->plan_facts(bm_, &live_facts) == 0;
+      if (have_facts) snap.plan_facts = live_facts;
+      snap.seq_size = full_session_.size;
+      snap.seq_layout = loaded_layout;
+      flyx_load_estimate live_est{};
+      bool have_est = false;
+      if (api_->estimate_load && have_mem) {
+        if (api_->estimate_load(&model_->desc(), &loaded_open_, live_mem.free, live_mem.total, &live_est) == 0) {
+          have_est = true;
+          snap.load_estimate = live_est;
+          snap.placement_source = ShadowSnapshot::PlacementSource::estimated;
+        }
+      }
+      snap.valid = have_mem && have_facts && have_est;
+      shadow_snapshot_ = snap;
+      plan_shadow_->set_shadow_snapshot(snap);
+    }
+  }
+
+  return true;
 }
 
 }  // namespace flyx

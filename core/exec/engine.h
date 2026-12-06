@@ -283,7 +283,11 @@ class Engine {
   // fake measured samples via set_speed_table_for_test so the entire
   // straight-line load path is proven end-to-end on CPU. Default path never
   // reads it, so default behavior stays identical.
-  void set_speed_table_for_test(const plan::SpeedTable& speed) { new_planner_speed_ = speed; }
+  void set_speed_table_for_test(const plan::SpeedTable& speed,
+                                std::vector<std::pair<std::string, std::string>> stage_kernels = {}) {
+    new_planner_speed_ = speed;
+    new_planner_stage_kernels_ = std::move(stage_kernels);
+  }
   const plan::SpeedTable& new_planner_speed_table() const { return new_planner_speed_; }
   const ModelFile& model_file() const { return file_; }
   const flyx_backend_api* api() const { return api_; }
@@ -949,16 +953,16 @@ class Engine {
   bool load_impl(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit,
                  bool warn_deprecated, PlainLoad& plain_load, std::optional<ExpertArithmetic>* expert_fit);
   // Step A straight-line production attempt behind FLYX_USE_NEW_PLANNER.
-  // Called from load_impl when the flag is on and a measured SpeedTable was
-  // supplied (injected in CPU tests, PR 3 boot measurement on GPU). Quotes the
-  // whole feasible set once, ranks measurement-only, admits, opens once, and
-  // checks readiness second; fails cleanly with fit_refusal_reason on any
-  // miss with zero reopen, zero old-cache reads, and zero in-place stepping.
-  // Returns true on the single open, false with *err set. When no measured
-  // SpeedTable was supplied, load_impl falls back to the old path so existing
-  // flag-on shadow tests stay green until PR 3 lands; Step C removes the
-  // fallback with the flag flip.
-  bool load_with_new_planner(std::string* err);
+  // Called unconditionally from load_impl when the flag is on (never falls back
+  // to the legacy reopen loop). Quotes the whole feasible set once, ranks
+  // measurement-only, enforces L4 admission, opens once, and checks readiness
+  // second; fails cleanly with fit_refusal_reason on any miss (including empty
+  // SpeedTable) with zero reopen, zero old-cache reads, and zero in-place
+  // stepping.
+  bool load_with_new_planner(const plan::KvTiers& tiers, const interfaces::ModelOptions& base_mo,
+                             const std::vector<std::string>& later_drafters,
+                             const std::string& clean_backend_opts, int vdev_abi, int vquant_abi,
+                             int dw_abi, int session_limit, bool requested_trees, std::string* err);
   // What the calibration's scratch sequence timed at its end (a state through host memory and back): the request
   // plans' seed of a move's state (setup_request_plans).
   spec::ScratchTimes calib_times_;
@@ -1137,6 +1141,7 @@ class Engine {
   LoadReads::Record load_reads_;    // load_reads()
   std::unique_ptr<PlanShadow> plan_shadow_;
   plan::SpeedTable new_planner_speed_;
+  std::vector<std::pair<std::string, std::string>> new_planner_stage_kernels_;
   mutable std::mutex host_keep_mu_;
   plan::HostKeepProfile host_keep_profile_;
   std::string host_keep_dir_, host_keep_key_;
@@ -1184,12 +1189,11 @@ bool open_from_quote(const plan::MemoryNeeded::CandidateQuote& winner,
 // Straight-line load driver behind FLYX_USE_NEW_PLANNER (default OFF).
 // Quotes the whole feasible set once (MemoryTable::quote_for_load), ranks by
 // measurement only (rank_candidates over the caller's SpeedTable; unmeasured
-// scopes refuse cleanly), admits the winner (memory_to_reserve /
-// apply_candidate), opens once (open_from_quote), then checks readiness
-// second (MemoryTable::check_layer_ready). Keeps the drafter-list ladder:
-// trying the next recommended drafter on refusal is not a placement reopen.
-// Returns the winning quote_id on success, or nullopt with a
-// fit_refusal_reason on any miss. Reads no old disk cache.
+// scopes refuse cleanly), enforces authorized_for_execution + L4 admission
+// (apply_candidate / apply_plan), opens once (open_from_quote), then checks
+// readiness second (MemoryTable::check_layer_ready). Never retries a narrower
+// placement with the same drafter set; only advances in the drafter ladder
+// when advancing to a genuinely different drafter choice. Reads no old disk cache.
 struct NewPlannerLoadRequest {
   const plan::MemoryTable* table = nullptr;
   plan::MemoryTable::CandidatesToQuote candidates;
@@ -1198,9 +1202,16 @@ struct NewPlannerLoadRequest {
   plan::MemoryTable::LayerWorkSource work;
   plan::MemoryTable::RankQuoteGeometry geometry;
   // One open attempt for the winning admission; called exactly once per
-  // winning candidate tried (drafter ladder may try the next candidate once
-  // each, never re-placing the same candidate).
+  // drafter choice tried (never retries a narrower placement on the same
+  // drafter set).
   std::function<int(const plan::MemoryNeeded::CandidateQuote&)> open_once;
+  // Optional teardown invoked when post-open readiness fails after open_once
+  // returned success.
+  std::function<void()> teardown_open;
+  // Optional model-level drafter-ladder advancement when open_once fails on
+  // the current drafter and a genuinely different drafter choice (e.g., next
+  // recommended drafter or plain) is available.
+  std::function<bool(NewPlannerLoadRequest* next, std::string* refused_label)> advance_drafter;
   // Borrow targets for Step B: validated against the current borrow_target
   // encoding only; a present borrow_target refuses here until Track D lands
   // (P4-Q4: build against the current encoding, rebase when Track D lands).
@@ -1211,6 +1222,7 @@ struct NewPlannerLoadResult {
   std::string quote_id;
   std::string candidate_id;
   std::string refuse_reason;
+  plan::MemoryNeeded::CandidateQuote winner;
   // Drafter ladder record: refused drafters with their named reasons.
   std::vector<std::pair<std::string, std::string>> refused_drafters;
   int open_calls = 0;
