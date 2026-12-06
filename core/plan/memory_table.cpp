@@ -2738,7 +2738,7 @@ std::optional<CandidateQuote> MemoryTable::issue_rank_quote(
   return out;
 }
 
-void MemoryTable::record_completed_prefill(const CandidateQuote& quote) const {
+void MemoryTable::record_completed_prefill(const CandidateQuote& quote, uint64_t request_id) const {
   if (shadow_only_ || quote.shadow_only || quote.epoch == 0 || quote.quote_id.empty()) return;
   if (!quote.issued_quote.valid() || quote.issued_quote.epoch() != quote.epoch ||
       quote.issued_quote.quote_id() != quote.quote_id) {
@@ -2747,19 +2747,19 @@ void MemoryTable::record_completed_prefill(const CandidateQuote& quote) const {
   const IssuedQuote& root_prefill =
       quote.completed_prefill_quote ? *quote.completed_prefill_quote : quote.issued_quote;
   if (!root_prefill.valid() || root_prefill.is_replacement()) return;
-  issued_rank_history_[{quote.epoch, quote.quote_id}] = {
+  issued_rank_history_[CompletedPrefillKey{quote.epoch, quote.quote_id, request_id}] = {
       make_placement_id(quote.prefill.placement), root_prefill.epoch(), root_prefill.quote_id()};
 }
 
-void MemoryTable::expire_completed_prefill(uint64_t epoch, const std::string& quote_id) const {
+void MemoryTable::expire_completed_prefill(uint64_t epoch, const std::string& quote_id, uint64_t request_id) const {
   if (epoch == 0 || quote_id.empty()) return;
-  issued_rank_history_.erase({epoch, quote_id});
+  issued_rank_history_.erase(CompletedPrefillKey{epoch, quote_id, request_id});
 }
 
 std::optional<CandidateQuote> MemoryTable::issue_rank_replacement_quote(
     const CandidateQuote& old, const MemoryNeeded::CandidateQuote& new_bills, const RankQuoteGeometry& geo,
     std::optional<PlacementChangeQuote> new_edge, const LayerWorkSource& work,
-    std::string* refuse_reason) const {
+    std::string* refuse_reason, uint64_t request_id) const {
   auto refuse = [&](const std::string& reason) -> std::optional<CandidateQuote> {
     if (refuse_reason) *refuse_reason = reason;
     return std::nullopt;
@@ -2775,7 +2775,7 @@ std::optional<CandidateQuote> MemoryTable::issue_rank_replacement_quote(
   if (old.shadow_only) return refuse("shadow quote cannot authorize post-prefill replacement");
   if (!(old.epoch < epoch_))
     return refuse("post-prefill replacement requires a newer table epoch than old quote");
-  const auto hist_it = issued_rank_history_.find({old.epoch, old.quote_id});
+  const auto hist_it = issued_rank_history_.find(CompletedPrefillKey{old.epoch, old.quote_id, request_id});
   if (hist_it == issued_rank_history_.end())
     return refuse("old quote no longer authoritative: not found in table history");
   const std::string old_prefill_id = make_placement_id(old.prefill.placement);
@@ -2814,7 +2814,7 @@ std::optional<CandidateQuote> MemoryTable::issue_rank_replacement_quote(
   if (new_bills.shadow_only || shadow_only_) requoted->shadow_only = true;
   if (!requoted->shadow_only && requoted->completed_prefill_quote) {
     issued_rank_history_.erase(hist_it);
-    issued_rank_history_[{requoted->epoch, requoted->quote_id}] = {
+    issued_rank_history_[CompletedPrefillKey{requoted->epoch, requoted->quote_id, request_id}] = {
         old_prefill_id, requoted->completed_prefill_quote->epoch(),
         requoted->completed_prefill_quote->quote_id()};
   }

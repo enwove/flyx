@@ -5041,6 +5041,60 @@ int main() {
                       "Backlog 7: expired entry can no longer be replaced (" + rep_err + ")");
               }
             }
+
+            // Round 2 Backlog 4: concurrent live requests sharing one issued quote have independent
+            // completed-prefill entries keyed by request_id — replacing or expiring request 1 MUST NOT
+            // remove request 2's completed-prefill reference.
+            {
+              constexpr uint64_t kReq1 = 1;
+              constexpr uint64_t kReq2 = 2;
+              real_tbl.record_completed_prefill(*old_l3, kReq1);
+              real_tbl.record_completed_prefill(*old_l3, kReq2);
+              check(real_tbl.completed_prefill_history_size() == 2,
+                    "Backlog 4: two live requests sharing old_l3 register 2 independent history entries");
+
+              real_tbl.advance_quote_version();
+              auto q_shared = real_tbl.memory_needed(r_e2, avail);
+              check(q_shared.has_value(), "Backlog 4: fresh bills quoted for concurrent replacement");
+              if (q_shared) {
+                std::string r1_err;
+                auto rep1 = real_tbl.issue_rank_replacement_quote(
+                    *old_l3, q_shared->candidates[0], rep_geo, edge, flyx::test::l3_test_work_source(), &r1_err, kReq1);
+                check(rep1.has_value() && real_tbl.completed_prefill_history_size() == 2,
+                      "Backlog 4: replacing request 1 keeps request 2's completed-prefill entry intact (" + r1_err + ")");
+
+                if (rep1) {
+                  real_tbl.expire_completed_prefill(rep1->epoch, rep1->quote_id, kReq1);
+                  check(real_tbl.completed_prefill_history_size() == 1,
+                        "Backlog 4: expiring request 1 leaves request 2's entry intact (size=1)");
+                }
+
+                // Request 1 can no longer replace using old_l3.
+                std::string r1_again_err;
+                auto rep1_again = real_tbl.issue_rank_replacement_quote(
+                    *old_l3, q_shared->candidates[0], rep_geo, edge, flyx::test::l3_test_work_source(), &r1_again_err,
+                    kReq1);
+                check(!rep1_again.has_value(),
+                      "Backlog 4: expired request 1 cannot reuse old_l3 (" + r1_again_err + ")");
+
+                // Request 2 STILL succeeds replacing from the same shared old_l3.
+                std::string r2_err;
+                auto rep2 = real_tbl.issue_rank_replacement_quote(
+                    *old_l3, q_shared->candidates[0], rep_geo, edge, flyx::test::l3_test_work_source(), &r2_err, kReq2);
+                check(rep2.has_value() && rep2->completed_prefill_quote.has_value() &&
+                          rep2->completed_prefill_quote->epoch() == old_l3->epoch &&
+                          rep2->completed_prefill_quote->quote_id() == old_l3->quote_id &&
+                          real_tbl.completed_prefill_history_size() == 1,
+                      "Backlog 4: request 2 still replaces cleanly after request 1 replaced and expired (" + r2_err +
+                          ")");
+
+                if (rep2) {
+                  real_tbl.expire_completed_prefill(rep2->epoch, rep2->quote_id, kReq2);
+                  check(real_tbl.completed_prefill_history_size() == 0,
+                        "Backlog 4: expiring request 2 clears remaining entry cleanly (size=0)");
+                }
+              }
+            }
           }
         }
       }

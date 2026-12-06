@@ -822,16 +822,18 @@ class MemoryTable {
   // bills, and returns the updated CandidateQuote. The old quote is never
   // mutated; a stale, unissued, or mismatched reissue refuses.
   // Post-prefill lifecycle for authenticated rank replacement quotes: only a
-  // quote whose prefill actually completed is recorded, and finished/replaced
-  // entries are explicitly expired so history does not accumulate across epochs.
-  void record_completed_prefill(const CandidateQuote& quote) const;
-  void expire_completed_prefill(uint64_t epoch, const std::string& quote_id) const;
+  // quote whose prefill actually completed is recorded, keyed per live request
+  // (epoch, quote_id, request_id) so concurrent requests sharing one issued
+  // quote have independent lifecycles, and finished/replaced entries are
+  // explicitly expired so history does not accumulate across epochs.
+  void record_completed_prefill(const CandidateQuote& quote, uint64_t request_id = 0) const;
+  void expire_completed_prefill(uint64_t epoch, const std::string& quote_id, uint64_t request_id = 0) const;
   size_t completed_prefill_history_size() const { return issued_rank_history_.size(); }
 
   std::optional<CandidateQuote> issue_rank_replacement_quote(
       const CandidateQuote& old, const MemoryNeeded::CandidateQuote& new_bills,
       const RankQuoteGeometry& geo, std::optional<PlacementChangeQuote> new_edge,
-      const LayerWorkSource& work, std::string* refuse_reason = nullptr) const;
+      const LayerWorkSource& work, std::string* refuse_reason = nullptr, uint64_t request_id = 0) const;
 
  private:
   mutable uint64_t epoch_ = 1;  // epochs start at 1: epoch 0 is never issued (matches IssuedQuote)
@@ -848,12 +850,22 @@ class MemoryTable {
   mutable std::map<std::string, MemoryNeeded::CandidateQuote> issued_quotes_;
   mutable std::map<std::string, QuoteRequest> issued_requests_;
   mutable std::map<std::string, std::vector<int>> issued_demoted_;
+  struct CompletedPrefillKey {
+    uint64_t epoch = 0;
+    std::string quote_id;
+    uint64_t request_id = 0;
+    bool operator<(const CompletedPrefillKey& o) const {
+      if (epoch != o.epoch) return epoch < o.epoch;
+      if (quote_id != o.quote_id) return quote_id < o.quote_id;
+      return request_id < o.request_id;
+    }
+  };
   struct IssuedRankRecord {
     std::string prefill_placement_id;
     uint64_t completed_prefill_epoch = 0;
     std::string completed_prefill_quote_id;
   };
-  mutable std::map<std::pair<uint64_t, std::string>, IssuedRankRecord> issued_rank_history_;
+  mutable std::map<CompletedPrefillKey, IssuedRankRecord> issued_rank_history_;
 };
 
 int new_planner_max_prefill_rows(int backend_max_rows, int fit_ctx, int base_rows, int align_rows);
