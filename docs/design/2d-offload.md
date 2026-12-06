@@ -64,18 +64,27 @@ conservative upper bound for authorization, gates, and ranking: rule (a)
 `w1 < w2 => t(w1) <= t(w2)` (so `w < w_min => t(w) <= t(w_min)` and
 `t(w) <= t(w_hi)`), and rule (b) `w1 < w2 => t(w2)/w2 <= t(w1)/w1` (so
 `t(w) <= t(w_lo) * w / w_lo` and `w > w_max => t(w) <= t(w_max) * w / w_max`).
-Equal FLOPs never transfer across different shapes/scopes/series, and a record
-declaring a range without a proven bound basis (`is_proven_conservative_bound`
-and non-empty `bound_from_samples`) authorizes ONLY its exact observed point. If
-ANY pair in a `MeasurementSeries` violates rule (a) or rule (b), the whole
-series produces NO inferred bounds (exact observed points in that series remain
-usable, and `MeasuredTimeDiff` stays emitted); unknown or differing `kernel`
-variants never match or cross-bound.
+Equal FLOPs never transfer across different shapes/scopes/series, and a flat
+`MeasuredStageSample` authorizes ONLY its exact observed point (the legacy
+`is_proven_conservative_bound` path is deleted); beyond an exact observed point,
+ONLY a typed `StageTimeBound` derived from a `MeasurementSeries` can authorize.
+All `MeasurementSeries` entries sharing identical scope keys merge into ONE
+logical series and are validated together (both during table indexing and during
+ranking/lookup): if ANY pair across the logical series violates rule (a) or
+rule (b), the whole series produces NO inferred bounds (exact observed points in
+that series remain usable, and `MeasuredTimeDiff` stays emitted); unknown or
+differing `kernel` variants never match or cross-bound.
 
-Wait-less wall truth: a matching whole-pass wall measurement covering the full
-execution of a pass replaces that pass's scheduled steps once (whether slower or
-faster than the step sum — measured truth wins), while still recording the
-`combined_steps` `MeasuredTimeDiff` diagnostic when beyond spread.
+Wait-less wall truth: a matching whole-pass wall measurement covering the exact
+pass interval (exact context span and rows — never a sub-interval repricing a
+wider interval) and the complete stage signature (every stage's device and
+non-empty kernel declared and matching; incomplete signatures match nothing)
+replaces that pass's scheduled steps once (whether slower or faster than the
+step sum — measured truth wins), unless it is shorter than the pass's measured
+transfer-bus floor (`bytes / measured_rate` on PCIe H2D/D2H, disk, shared RAM,
+which rejects the wall sample, records `MeasuredTimeDiff`, and refuses as a
+physics contradiction), while still recording the `combined_steps`
+`MeasuredTimeDiff` diagnostic when beyond spread.
 
 ---
 
@@ -113,8 +122,10 @@ replaced by `SpeedTable` and is gone.
   schedule: independent stages share a timeline only where the resources are
   really shared, and host-RAM users serialize strictly while the concurrent
   rate is unknown.
-- Old wall samples could price whole passes. Now whole-pass measurements
-  only cross-check the formula and never split into per-layer GPU time;
+- Old wall samples could price whole passes. Now whole-pass measurements never
+  split into per-layer GPU time; a matching whole-pass wall sample covering
+  the exact interval and complete stage signature replaces its scheduled steps
+  once unless rejected by the pass's measured transfer-bus floor, and
   `measured_stage_ms` replaces exactly its declared stages, counted once.
 
 ---
@@ -251,26 +262,32 @@ steady decode rounds stay excluded from TTFT.
 
 A compute stage (`gpu` / `cpu`) takes its duration **only from measurement**:
 either via `measured_stage_ms` matching `phase` (prefill sample never prices a
-decode round), device, precision, kernel, placement key, exact scope (or proven
-conservative bound with non-empty `bound_from_samples` — an unbacked range
-matches ONLY its single exact observed point), execution shape (`rows`,
-`cpu_threads`, dtype, kernel), covered devices and kernels, a NON-EMPTY timing
-boundary naming exactly the stage, and the exact layer; OR via a typed
-`MeasurementSeries` whose fixed inputs and non-varying size axis match the
-query (`varies = rows` fixes `fixed_context_pos`; `varies = context_length` fixes
-`fixed_rows`). Empty timing boundaries and empty kernels never match anything. A
-matching single-stage sample or series point prices directly; a matching
-whole-layer sample (non-empty boundary and block kernel, at least two stages all
-present in one layer with no duplicates, every covered stage's device/kernel/
-dtype/threads/rows verified, convex dependency-safe subgraph) replaces its
-declared stages ONCE collectively, scheduled only when ALL of the unioned
-footprint resources and all external inputs are ready (never double-counted,
-honoring the reservation finish on the measured-block path). A matching
-whole-pass wall sample covering the full execution of that pass replaces the
-pass's scheduled steps once (both when slower and when faster than the step
-sum). Inside a `MeasurementSeries`, if any pair breaks rule (a) or rule (b), the
-whole series gives NO inferred bounds (`StageTimeBound` is refused, exact points
-still work, and `MeasuredTimeDiff` is emitted).
+decode round), device, precision, kernel, placement key, exact observed point
+(`observed_*` where specified, else `min == max` on both context and rows — no
+range proof flag), execution shape (`rows`, `cpu_threads`, dtype, kernel),
+covered devices and kernels, a NON-EMPTY timing boundary naming exactly the
+stage, and the exact layer; OR via a typed `MeasurementSeries` whose fixed inputs
+and non-varying size axis match the query (`varies = rows` fixes
+`fixed_context_pos`; `varies = context_length` fixes `fixed_rows`). Empty
+timing boundaries and empty kernels never match anything. A matching
+single-stage sample or series point prices directly; a matching whole-layer
+sample (non-empty boundary and block kernel, at least two stages all present in
+one layer with no duplicates, every covered stage's device/kernel/dtype/threads/
+rows verified, convex dependency-safe subgraph) replaces its declared stages
+ONCE collectively, scheduled only when ALL of the unioned footprint resources
+and all external inputs are ready (never double-counted, honoring the
+reservation finish on the measured-block path). A matching whole-pass wall
+sample covering the exact pass interval (exact context span and rows — never a
+sub-interval repricing a wider interval) and the complete stage signature (every
+covered stage's device and non-empty kernel declared and matching; incomplete
+signatures match nothing) replaces the pass's scheduled steps once (both when
+slower and when faster than the step sum), unless it is shorter than the pass's
+measured transfer-bus floor (which rejects the sample, records
+`MeasuredTimeDiff`, and refuses as a physics contradiction). All
+`MeasurementSeries` entries sharing identical scope keys merge into ONE logical
+series: if any pair breaks rule (a) or rule (b), the whole logical series gives
+NO inferred bounds (`StageTimeBound` is refused, exact points still work, and
+`MeasuredTimeDiff` is emitted).
 
 If a compute stage (`gpu` / `cpu`) has NO matching measurement or proven bound,
 the candidate **refuses** as `"unmeasured scope"` naming `stage`, `layer`,
@@ -289,11 +306,27 @@ tables; removing or scaling `diagnostic_peaks` leaves candidate times, order,
 gates, and authorization strictly unchanged.
 
 Transfer and barrier stages (`pcie_h2d`, `pcie_d2h`, `disk_read`, `host_ram`
-sync) may take an explicit `measured_stage_ms` sample or price from `SpeedTable`
-measured transfer rates and fixed costs (`pcie`, `disk_read_bytes_per_ms`,
-`shared_ram_bytes_per_ms`, `copy_start_ms`, `sync_ms` — each requiring
-`TimeCountedBy::measurement`; missing/non-measurement refuses as an
-`incomplete estimate`).
+sync) use the **same `MeasurementSeries` machinery** (`varies = bytes`), scoped
+by transfer direction (`device`: `pcie_h2d`, `pcie_d2h`, `disk`,
+`host_ram_stage`), `host_memory_class` (`pinned` or `pageable`), and optional
+`link_id` (plus `PcieRates` measurement points merged into the corresponding
+logical transfer series, and measured fallback `disk_read_bytes_per_ms` /
+`shared_ram_bytes_per_ms`, plus measured fixed costs `copy_start_ms` /
+`sync_ms` — each requiring `TimeCountedBy::measurement`; missing or
+non-measurement refuses as an `unmeasured scope`). Copy time = `latency +
+bytes / bandwidth`, so the exact same two physical rules apply on `bytes`:
+rule (a) `b1 < b2 => t(b1) <= t(b2)`, rule (b) `b1 < b2 => t(b2)/b2 <= t(b1)/b1`,
+yielding `t(b) <= min(t(b_hi), t(b_lo) * b / b_lo)` between measured neighbours,
+`t(b) <= t(b_max) * b / b_max` above `b_max`, and `t(b) <= t(b_min)` below
+`b_min`. A transfer size reached only by bounding or extrapolation (e.g.,
+`100 MB` from a `1 MB` point) is a **typed bound** carrying its
+`StageTimeBound` + `bound_from_samples`, **NEVER** tagged or reported as
+`"measured"` (`TimeCountedBy::measurement` applies to exact observed sizes
+only). Contradictions violating rule (a) or rule (b) anywhere across a logical
+transfer series (including split entries with identical scope keys) disable
+inferred bounds for the whole transfer series and emit `MeasuredTimeDiff`.
+**PR 3 requirement:** the boot probe must measure transfers at the real sizes
+used (one expert, one layer, the largest batch copy).
 
 Zero time for nonzero work, or measured time faster than a measured physical bus
 floor (`measured_ms < bytes / measured_bus_rate`), refuses as a `"physics
@@ -315,15 +348,18 @@ nominal `vram_bytes_per_ms`, `gpu_flops_per_ms` (at `gpu_flops_dtype`),
 both) spreads `rows * top_k / experts` per expert until router samples arrive.
 
 `measured_stage_ms` matching: same phase, device, precision, kernel, placement
-key, context range covering the stage, rows range, execution shape
-(`cpu_threads`, dtype, kernel), covered devices and kernels, non-empty timing
-boundary and block kernel, and exact layer; empty boundary or empty kernel never
-matches; a short-context sample never replaces a long-context stage; a
-whole-layer sample declares every stage it covers with per-stage
-devices/kernels and counts them once; a multi-layer whole-pass sample only
-cross-checks with the measured spread (no fixed percentage). Gaps are
-diagnostics to locate, never a reason to edit the arithmetic, never veto valid
-measurements, and never drive retreat or fallback.
+key, exact observed context/rows point, execution shape (`cpu_threads`, dtype,
+kernel), covered devices and kernels, non-empty timing boundary and block
+kernel, and exact layer; empty boundary or empty kernel never matches; a
+short-context sample never replaces a long-context stage; a whole-layer sample
+declares every stage it covers with per-stage devices/kernels and counts them
+once; a matching whole-pass wall sample (exact interval and complete stage
+signature with every covered stage's device and non-empty kernel) replaces its
+scheduled steps once unless rejected by the pass's measured transfer-bus floor
+(recording `combined_steps` `MeasuredTimeDiff` when beyond the measured spread
+or contradicting the floor). Gaps are diagnostics to locate, never a reason to
+edit the arithmetic, never veto valid measurements, and never drive retreat or
+fallback.
 
 Estimates rank labeled `has_estimates = true`. Capacity, move, return, and KV
 bytes are L2's: estimates never fill them, and unknown capacity/move/return
@@ -357,7 +393,12 @@ as a physics contradiction). Whole-session time is `prefill + switch + decode +
 future requests`, with the return priced beside the plan that incurs it.
 Post-prefill requote needs a bound L2-issued `(quote_id, epoch)` for the new
 edge (`prefill -> new decode`) and decode scope: missing, unbound, wrong
-epoch, or mismatched refuses.
+epoch, or mismatched refuses. `IssuedQuote` binds the `HostMemoryClass`
+(`pinned` or `pageable`) of EVERY transfer — both in `prefill_to_decode`
+(`download_memory_class`, `upload_memory_class`, `kv_download_memory_class`,
+`kv_upload_memory_class`) and in every decode stage (`BoundStageBill::host_memory_class`)
+— so any pinned <-> pageable change invalidates the quote and refuses the
+replacement.
 
 Anti-flap (`evaluate_switch`, returning `SwitchSaving`): "next stretch" is the explicit remaining
 stretch (`remaining_tokens > 0`) from this legal switch point to the next
@@ -406,9 +447,10 @@ invalidation, no full scan, no line fitting, zero heap allocations, `noexcept`.
   feasibility per candidate from the target-bound matrix); the disk read
   rate moves into `SpeedTable`; estimates rank labeled while capacity,
   return, and execution gates keep their rules.
-- **PR 3:** boot measurement, fill-while-running (`measured_stage_ms`,
-  router counts), cold experts on CPU, borrow/return between prefill and
-  decode, then CPU attention.
+- **PR 3:** boot measurement (measuring transfers at the real sizes used: one
+  expert, one layer, the largest batch copy), fill-while-running
+  (`measured_stage_ms`, router counts), cold experts on CPU, borrow/return
+  between prefill and decode, then CPU attention.
 
 ---
 
@@ -420,8 +462,10 @@ Types are `CamelCase`; fields, functions, and files are `snake_case`. No
 | Type (CamelCase) | Meaning |
 |---|---|
 | `SpeedTable` | Scoped measured stage times (`measured_stage_ms`), typed 1D `measurement_series` (`MeasurementSeries`), plus measured transfer rates and fixed costs (`pcie`, `disk_read_bytes_per_ms`, `shared_ram_bytes_per_ms`, `copy_start_ms`, `sync_ms`, `graph_capture_ms`); replaces `StartupMeasurements` |
-| `MeasurementSeries` | Typed 1D series fixing every timing input except one size axis (`varies`: `rows` or `context_length`); invalidates all inferred bounds across the whole series if any pair violates rule (a) or (b) |
-| `QuoteIssuer` / `QuoteIssuerTestAccess` | Sealed (`final`, private ctor/methods) L2 quote authority reachable only by PR 2 `MemoryTable` or PR 1 test-access friend helper; replacement quotes bind exact edge, `decode_intervals`, `decode_rows`, and `PhaseQuote`/stage bills |
+| `MeasurementSeries` | Typed 1D series fixing every timing input except one size axis (`varies`: `rows`, `context_length`, or `bytes`); entries with identical scope keys merge into one logical series and invalidate all inferred bounds if any pair violates rule (a) or (b) |
+| `LogicalMeasurementSeries` / `SeriesContradiction` / `TwoRuleSeriesBound` | Merged per-scope-key series index (`build_measurement_series_index`) and shared two-rule bound evaluator (`evaluate_two_rule_series_bound`) |
+| `HostMemoryClass` (`pinned` / `pageable`) | Host memory class scoping transfer series (`MeasurementSeries::host_memory_class`), switch moves (`PlacementChangeQuote`), and replacement stage bills (`BoundStageBill`) |
+| `QuoteIssuer` / `QuoteIssuerTestAccess` | Sealed (`final`, private ctor/methods) L2 quote authority reachable only by PR 2 `MemoryTable` or PR 1 test-access friend helper; replacement quotes bind exact edge (including transfer memory classes), `decode_intervals`, `decode_rows`, and `PhaseQuote`/stage bills (including `host_memory_class`) |
 | `DiagnosticPeakRates` | Optional nominal peak rates (`diagnostic_peaks` on `RankInputs`) for `MeasuredTimeDiff(formula)` diagnosis only; never used in timing, ranking, gates, authorization, or lookup keys |
 | `TimeCountedBy` (`measurement` / `physics_estimate` / `unknown`) | How a scoped value was established (kept for compatibility) |
 | `SpeedTableValue` | One labeled scoped value (kept for compatibility) |
@@ -457,7 +501,10 @@ Types are `CamelCase`; fields, functions, and files are `snake_case`. No
 | `vram_bytes_per_ms` / `gpu_flops_per_ms` / `ram_bytes_per_ms` / `cpu_flops_per_ms` | Optional diagnostic peak rates on `DiagnosticPeakRates` only (never price candidates) |
 | `copy_start_ms` / `sync_ms` / `graph_capture_ms` | Launch / join / graph-recapture fixed costs |
 | `measured_stage_ms` / `measurement_series` | Staged exact/block samples and typed 1D measurement series collected while running |
-| `observed_rows` / `observed_context_pos` / `observed_context_end` | Exact observed point coordinates when an unbacked `MeasuredStageSample` declares a range without `bound_from_samples` |
+| `observed_rows` / `observed_context_pos` / `observed_context_end` | Exact observed point coordinates when a `MeasuredStageSample` declares a wider span (legacy `is_proven_conservative_bound` deleted) |
+| `host_memory_class` / `link_id` / `bytes` | Transfer-series scope (`pinned`/`pageable`, optional link id) and point size on `MeasurementSeries` (`varies = bytes`) |
+| `download_memory_class` / `upload_memory_class` / `kv_download_memory_class` / `kv_upload_memory_class` | Per-transfer `HostMemoryClass` on `PlacementChangeQuote` (bound into `IssuedQuote`) |
+| `build_measurement_series_index` / `evaluate_two_rule_series_bound` | Merges identically-keyed `MeasurementSeries` + `PcieRates` points and computes conservative two-rule bounds |
 | `rows_per_expert` | Rows each expert serves in one pass |
 | `pick_candidate` | Microsecond winning-candidate lookup |
 | `measured_time_diff` | Measured versus baseline (`formula`, `narrower_pass`, or `combined_steps`) with spread bound (no retreat or fallback) |

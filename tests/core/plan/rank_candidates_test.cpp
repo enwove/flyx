@@ -429,7 +429,7 @@ int stage_index(const interfaces::LayerWork& w, const std::string& id) {
 // NOTHING.
 plan::MeasuredStageSample stage_sample(interfaces::WorkStage::Device device, const std::string& boundary, int layer,
                                        const std::string& pkey, plan::WorkPhase phase, int ctx_lo, int ctx_hi,
-                                       int rows_lo, int rows_hi, double ms, bool proven = false) {
+                                       int rows_lo, int rows_hi, double ms) {
   plan::MeasuredStageSample s;
   s.phase = phase;
   s.precision = FLYX_DT_BF16;
@@ -449,8 +449,6 @@ plan::MeasuredStageSample stage_sample(interfaces::WorkStage::Device device, con
   s.ms = ms;
   s.sample_count = 4;
   s.spread_ms = 0.0005;
-  s.is_proven_conservative_bound = proven;
-  if (proven) s.bound_from_samples = "proven conservative bound over range";
   return s;
 }
 
@@ -458,10 +456,10 @@ plan::MeasuredStageSample stage_sample(interfaces::WorkStage::Device device, con
 // stages with per-stage devices/kernels. Empty kernel matches NOTHING.
 plan::MeasuredStageSample whole_layer_sample(const std::string& boundary, int layer, const std::string& pkey,
                                               plan::WorkPhase phase, int ctx_lo, int ctx_hi, int rows_lo, int rows_hi,
-                                              double ms, std::vector<std::string> spanned, bool proven = false) {
+                                              double ms, std::vector<std::string> spanned) {
   plan::MeasuredStageSample s =
       stage_sample(interfaces::WorkStage::Device::gpu, boundary, layer, pkey, phase, ctx_lo, ctx_hi, rows_lo,
-                   rows_hi, ms, proven);
+                   rows_hi, ms);
   s.kernel = boundary;
   s.covered_stages = spanned;
   // Per-stage devices/kernels parallel to covered_stages: default to gpu +
@@ -1389,16 +1387,26 @@ int main(int argc, char** argv) {
       const std::string pkey = plan::make_placement_id(p);
       auto [layers, samples] = auth_layers(pkey);
       if (proven_bound) {
-        for (auto& s : samples) {
-          s.is_proven_conservative_bound = true;
-          s.bound_from_samples = "monotonic upper bound over [0, 4096] x [1, 4096]";
-          s.min_context_pos = 0;
-          s.max_context_pos = 4096;
-          s.min_rows = 1;
-          s.max_rows = 4096;
+        for (const auto& st : layers[0].stages) {
+          if (st.device != interfaces::WorkStage::Device::gpu) continue;
+          plan::MeasurementSeries ms;
+          ms.varies = plan::MeasurementSeries::Varies::rows;
+          ms.phase = plan::WorkPhase::prefill;
+          ms.precision = st.precision;
+          ms.placement_id = pkey;
+          ms.device = st.device;
+          ms.kernel = st.kernel;
+          ms.timing_boundary = st.stage_id;
+          ms.layer_index = 0;
+          ms.cpu_threads = 8;
+          ms.fixed_context_pos = 0;
+          ms.points = {{128, 0, 0, st.flops > 0 ? st.flops * 0.5 : st.bytes * 0.5, 5.0, 4, 0.01},
+                       {512, 0, 0, st.flops > 0 ? st.flops * 2.0 : st.bytes * 2.0, 12.0, 4, 0.01}};
+          in.speed.measurement_series.push_back(std::move(ms));
         }
+      } else if (use_samples) {
+        in.speed.measured_stage_ms = samples;
       }
-      if (use_samples) in.speed.measured_stage_ms = samples;
       plan::PassWorkQuote pass;
       pass.context_pos = 0;
       pass.rows = 256;
@@ -1422,8 +1430,8 @@ int main(int argc, char** argv) {
     }
     {
       const auto [ranked, refused] = run_auth(true, true, interfaces::BytesCountedBy::measurement, 1);
-      check(ranked.size() == 1 && ranked[0].authorized_for_execution,
-            "a proven conservative bound authorizes execution");
+      check(ranked.size() == 1 && ranked[0].authorized_for_execution && !ranked[0].stage_time_bounds.empty(),
+            "a typed StageTimeBound from MeasurementSeries authorizes execution");
     }
     {
       const auto [ranked, refused] = run_auth(true, false, interfaces::BytesCountedBy::measurement, 0);
@@ -2988,11 +2996,11 @@ int main(int argc, char** argv) {
       check(r2.empty() && refused_with(ref2, "unmeasured scope"),
             "empty kernel matches NOTHING and refuses (whole-layer)");
     }
-    // Finding 4a: 1-row sample declared over [1, 2] without a proven bound +
-    // basis does NOT authorize 2 rows; proven bound without basis does NOT;
-    // proven bound WITH basis DOES authorize.
+    // Finding 4a: 1-row sample declared over [1, 2] does NOT authorize 2 rows
+    // (legacy range proof deleted); beyond exact observed points, ONLY a typed
+    // StageTimeBound from a MeasurementSeries authorizes.
     {
-      auto run_rows = [&](int rows, bool proven, const std::string& basis, int s_lo, int s_hi) {
+      auto run_rows = [&](int rows, bool with_series, int s_lo, int s_hi) {
         interfaces::LayerWork lw;
         lw.layer_index = 0;
         lw.rows = rows;
@@ -3002,7 +3010,7 @@ int main(int argc, char** argv) {
         st.kernel = "attn_flash_v2";
         st.device = interfaces::WorkStage::Device::gpu;
         st.precision = FLYX_DT_BF16;
-        st.bytes = 4e8;
+        st.bytes = 4e8 * double(rows);
         lw.stages.push_back(st);
         plan::RankInputs in2;
         in2.speed = test_speed();
@@ -3011,14 +3019,30 @@ int main(int argc, char** argv) {
         const plan::Placement pp2 = make_placement(rows, interfaces::PrefillOrder::pass_by_pass,
                                                    interfaces::ColdExpertPath::gpu_reads_ram);
         const std::string pkey2 = plan::make_placement_id(pp2);
-        plan::MeasuredStageSample sp = stage_sample(interfaces::WorkStage::Device::gpu, "attn_gpu", 0, pkey2,
-                                                    plan::WorkPhase::prefill, 0, rows, s_lo, s_hi, 5.0, false);
-        sp.kernel = "attn_flash_v2";
-        sp.covered_kernels = {"attn_flash_v2"};
-        sp.is_proven_conservative_bound = proven;
-        sp.bound_from_samples = basis;
-        if (proven) sp.max_context_pos = 16;
-        in2.speed.measured_stage_ms.push_back(sp);
+        if (with_series) {
+          plan::MeasurementSeries ms;
+          ms.varies = plan::MeasurementSeries::Varies::rows;
+          ms.phase = plan::WorkPhase::prefill;
+          ms.precision = FLYX_DT_BF16;
+          ms.placement_id = pkey2;
+          ms.device = interfaces::WorkStage::Device::gpu;
+          ms.kernel = "attn_flash_v2";
+          ms.timing_boundary = "attn_gpu";
+          ms.layer_index = 0;
+          ms.cpu_threads = 8;
+          ms.fixed_context_pos = 0;
+          ms.points = {{1, 0, 0, 4e8, 3.0, 4, 0.01}, {4, 0, 0, 1.6e9, 5.0, 4, 0.01}};
+          in2.speed.measurement_series.push_back(std::move(ms));
+        } else {
+          plan::MeasuredStageSample sp = stage_sample(interfaces::WorkStage::Device::gpu, "attn_gpu", 0, pkey2,
+                                                      plan::WorkPhase::prefill, 0, 1, s_lo, s_hi, 5.0);
+          sp.kernel = "attn_flash_v2";
+          sp.covered_kernels = {"attn_flash_v2"};
+          sp.observed_rows = 1;
+          sp.observed_context_pos = 0;
+          sp.observed_context_end = 1;
+          in2.speed.measured_stage_ms.push_back(sp);
+        }
         plan::PassWorkQuote pass;
         pass.context_pos = 0;
         pass.rows = rows;
@@ -3030,16 +3054,13 @@ int main(int argc, char** argv) {
         const auto r2 = plan::rank_candidates(in2, &ref2);
         return std::pair(r2, ref2);
       };
-      const auto [unbacked, unbacked_ref] = run_rows(2, false, "", 1, 2);
+      const auto [unbacked, unbacked_ref] = run_rows(2, false, 1, 2);
       check(unbacked.empty() && refused_with(unbacked_ref, "unmeasured scope"),
-            "1-row sample declared over [1, 2] without proven bound + basis refuses 2 rows");
-      const auto [no_basis, no_basis_ref] = run_rows(2, true, "", 1, 2);
-      check(no_basis.empty() && refused_with(no_basis_ref, "unmeasured scope"),
-            "range sample with is_proven_conservative_bound=true but empty bound_from_samples refuses");
-      const auto [with_basis, with_basis_ref] = run_rows(2, true, "monotonic upper bound measured at rows=2", 1, 2);
-      check(with_basis.size() == 1 && with_basis[0].authorized_for_execution &&
-                near(*with_basis[0].prefill_ms, 5.0, 1e-9),
-            "range sample with explicit proven bound + basis DOES authorize");
+            "1-row sample declared over [1, 2] refuses 2 rows (no legacy range proof)");
+      const auto [with_series, with_series_ref] = run_rows(2, true, 1, 2);
+      check(with_series.size() == 1 && with_series[0].authorized_for_execution &&
+                !with_series[0].stage_time_bounds.empty() && near(*with_series[0].prefill_ms, 5.0, 1e-9),
+            "typed StageTimeBound from MeasurementSeries authorizes 2 rows");
     }
     // Finding 4b (model/backend kernel variant): build_layer_work without
     // stage_kernels leaves kernel empty and refuses as unmeasured; two distinct
@@ -4025,11 +4046,9 @@ int main(int argc, char** argv) {
                                                   interfaces::ColdExpertPath::gpu_reads_ram);
         const std::string qpkey = plan::make_placement_id(qp);
         plan::MeasuredStageSample sp = stage_sample(interfaces::WorkStage::Device::gpu, "st", 0, qpkey,
-                                                    plan::WorkPhase::prefill, 0, rows, 1, 2, 2.0, false);
+                                                    plan::WorkPhase::prefill, 0, rows, 1, 2, 2.0);
         sp.kernel = "kern_r";
         sp.covered_kernels = {"kern_r"};
-        sp.is_proven_conservative_bound = false;
-        sp.bound_from_samples = "";
         sp.observed_rows = 1;
         sp.observed_context_pos = 0;
         sp.observed_context_end = 1;
@@ -4338,6 +4357,624 @@ int main(int argc, char** argv) {
       check(ranked.size() == 1 && near(*ranked[0].prefill_ms, 2.5, 1e-9) &&
                 near(ranked[0].ttft_ms, 27.5, 1e-9) && near(*ranked[0].whole_ms, 27.5, 1e-9),
             "Round 4 F5b: cached 1-token reply prices replay_head (2.5ms) + pre-delivery return (25ms) = 27.5ms");
+    }
+  }
+
+  {  // Round 5 Regression 1: Whole-pass wall override cannot beat a measured PCIe/transfer floor.
+    // Exact repro: 100 MB upload at 10 MB/ms + 2 ms GPU stage schedules at 12 ms;
+    // a 5 ms wall record MUST be rejected, record MeasuredTimeDiff, and NEVER authorize.
+    const plan::Placement pp = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
+                                              interfaces::ColdExpertPath::gpu_reads_ram);
+    const std::string pkey = plan::make_placement_id(pp);
+    auto run_wall_floor = [&](double wall_ms, int sample_cnt) {
+      plan::RankInputs in;
+      in.speed = test_speed();
+      in.speed.pcie.h2d_pinned.clear();
+      in.speed.pcie.h2d_pinned.push_back(
+          {1e8, {1e7, plan::TimeCountedBy::measurement, 4, "pcie_h2d_100mb", false}});
+      in.request_work.prompt_rows = 64;
+      in.cpu_threads = 8;
+      interfaces::LayerWork lw;
+      lw.layer_index = 0;
+      lw.rows = 64;
+      lw.context_pos = 0;
+      interfaces::WorkStage up;
+      up.stage_id = "upload";
+      up.kernel = "pcie_up_k";
+      up.device = interfaces::WorkStage::Device::pcie_h2d;
+      up.precision = FLYX_DT_BF16;
+      up.bytes = 1e8;  // 100 MB @ 10 MB/ms = 10 ms transfer floor
+      up.pinned_host = true;
+      interfaces::WorkStage gpu;
+      gpu.stage_id = "compute";
+      gpu.kernel = "gpu_k";
+      gpu.device = interfaces::WorkStage::Device::gpu;
+      gpu.precision = FLYX_DT_BF16;
+      gpu.bytes = 4e8;
+      gpu.depends_on = {0};
+      lw.stages = {up, gpu};
+      in.speed.measured_stage_ms.push_back(
+          stage_sample(interfaces::WorkStage::Device::gpu, "compute", 0, pkey, plan::WorkPhase::prefill, 0, 64, 64, 64,
+                       2.0));
+      in.speed.measured_stage_ms.back().kernel = "gpu_k";
+      in.speed.measured_stage_ms.back().covered_kernels = {"gpu_k"};
+
+      plan::MeasuredStageSample wp =
+          whole_layer_sample("", -1, pkey, plan::WorkPhase::prefill, 0, 64, 64, 64, wall_ms, {"upload", "compute"});
+      wp.kernel = "pass_wall_floor";
+      wp.covered_devices = {interfaces::WorkStage::Device::pcie_h2d, interfaces::WorkStage::Device::gpu};
+      wp.covered_kernels = {"pcie_up_k", "gpu_k"};
+      wp.sample_count = sample_cnt;
+      wp.spread_ms = 0.1;
+      in.speed.measured_stage_ms.push_back(wp);
+
+      plan::PassWorkQuote pass;
+      pass.context_pos = 0;
+      pass.rows = 64;
+      pass.layers = {lw};
+      plan::CandidateQuote q = make_quote("wall-floor", pp, pp, {std::move(pass)}, {}, 1, "qwf");
+      q.bytes_counted_by = interfaces::BytesCountedBy::measurement;
+      in.candidates.push_back(std::move(q));
+      std::vector<plan::RejectedCandidate> refused;
+      std::vector<plan::MeasuredTimeDiff> diffs;
+      const auto ranked = plan::rank_candidates(in, &refused, &diffs);
+      return std::tuple(ranked, refused, diffs);
+    };
+    for (int sc : {1, 4}) {
+      const auto [ranked, refused, diffs] = run_wall_floor(5.0, sc);
+      check(ranked.empty() && refused_with(refused, "physics contradiction") && !diffs.empty() &&
+                diffs[0].compared_with == plan::MeasuredTimeDiff::ComparedWith::combined_steps &&
+                near(diffs[0].formula_ms, 12.0, 1e-9) && near(diffs[0].measured_ms, 5.0, 1e-9),
+            "Round 5 F1: 5 ms wall record against 100 MB @ 10 MB/ms + 2 ms GPU (12 ms) is rejected, emits "
+            "MeasuredTimeDiff, and never authorizes");
+    }
+    const auto [ok_ranked, ok_ref, ok_diffs] = run_wall_floor(13.0, 4);
+    check(ok_ranked.size() == 1 && ok_ranked[0].authorized_for_execution && near(*ok_ranked[0].prefill_ms, 13.0, 1e-9),
+          "Round 5 F1: valid 13 ms wall record above 10 ms transfer floor authorizes cleanly");
+  }
+
+  {  // Round 5 Regression 2: Wall record matches ONLY exact interval AND complete stage signature.
+    const plan::Placement pp = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
+                                              interfaces::ColdExpertPath::gpu_reads_ram);
+    const std::string pkey = plan::make_placement_id(pp);
+    // Repro 2a: Decode interval [64, 72) @ 1 row/round with 12 ms step schedule:
+    // 1 ms record for [64, 65) MUST NOT reprice [64, 72); correctly scoped [64, 72) IS used.
+    {
+      auto run_decode_wall = [&](bool include_64_65, bool include_64_72) {
+        plan::RankInputs in;
+        in.speed = test_speed();
+        in.request_work.prompt_rows = 64;
+        in.request_work.reused_prefix = 0;
+        in.request_work.remaining_decode_tokens = 8;
+        in.request_work.decode_rows = 1;
+        in.cpu_threads = 8;
+        interfaces::LayerWork plw;
+        plw.layer_index = 0;
+        plw.rows = 64;
+        plw.context_pos = 0;
+        interfaces::WorkStage pst;
+        pst.stage_id = "pre";
+        pst.kernel = "pre_k";
+        pst.device = interfaces::WorkStage::Device::gpu;
+        pst.precision = FLYX_DT_BF16;
+        pst.bytes = 1e6;
+        plw.stages = {pst};
+        auto psamp = stage_sample(interfaces::WorkStage::Device::gpu, "pre", 0, pkey, plan::WorkPhase::prefill, 0, 64,
+                                  64, 64, 5.0);
+        psamp.kernel = "pre_k";
+        psamp.covered_kernels = {"pre_k"};
+        in.speed.measured_stage_ms.push_back(psamp);
+        plan::PassWorkQuote ppass{0, 64, {plw}};
+
+        interfaces::LayerWork lw;
+        lw.layer_index = 0;
+        lw.rows = 1;
+        lw.context_pos = 64;
+        for (const char* sid : {"s1", "s2"}) {
+          interfaces::WorkStage st;
+          st.stage_id = sid;
+          st.kernel = std::string(sid) + "_k";
+          st.device = interfaces::WorkStage::Device::gpu;
+          st.precision = FLYX_DT_BF16;
+          st.bytes = 1e6;
+          lw.stages.push_back(st);
+          auto samp = stage_sample(interfaces::WorkStage::Device::gpu, sid, 0, pkey, plan::WorkPhase::decode, 64, 72,
+                                   1, 1, 6.0);
+          samp.kernel = st.kernel;
+          samp.covered_kernels = {st.kernel};
+          in.speed.measured_stage_ms.push_back(samp);
+        }
+        lw.stages[1].depends_on = {0};
+        if (include_64_65) {
+          plan::MeasuredStageSample sub =
+              whole_layer_sample("pass", -1, pkey, plan::WorkPhase::decode, 64, 65, 1, 1, 1.0, {"s1", "s2"});
+          sub.kernel = "dec_pass_k";
+          sub.covered_devices = {interfaces::WorkStage::Device::gpu, interfaces::WorkStage::Device::gpu};
+          sub.covered_kernels = {"s1_k", "s2_k"};
+          in.speed.measured_stage_ms.push_back(sub);
+        }
+        if (include_64_72) {
+          plan::MeasuredStageSample exact =
+              whole_layer_sample("pass", -1, pkey, plan::WorkPhase::decode, 64, 72, 1, 1, 9.0, {"s1", "s2"});
+          exact.kernel = "dec_pass_k";
+          exact.covered_devices = {interfaces::WorkStage::Device::gpu, interfaces::WorkStage::Device::gpu};
+          exact.covered_kernels = {"s1_k", "s2_k"};
+          in.speed.measured_stage_ms.push_back(exact);
+        }
+        plan::DecodeIntervalQuote iv;
+        iv.context_begin = 64;
+        iv.context_end = 72;
+        iv.decode_rows = 1;
+        iv.tokens_per_round = 1.0;
+        iv.layers = {lw};
+        plan::CandidateQuote q = make_quote("dw", pp, pp, {std::move(ppass)}, {std::move(iv)}, 1, "qdw");
+        q.bytes_counted_by = interfaces::BytesCountedBy::measurement;
+        in.candidates.push_back(std::move(q));
+        return plan::rank_candidates(in);
+      };
+      const auto sub_only = run_decode_wall(true, false);
+      check(sub_only.size() == 1 && near(sub_only[0].ms_per_token, 12.0, 1e-9),
+            "Round 5 F2a: 1 ms wall record for [64, 65) does NOT reprice [64, 72) (keeps 12 ms/tok)");
+      const auto both = run_decode_wall(true, true);
+      check(both.size() == 1 && near(both[0].ms_per_token, 9.0, 1e-9),
+            "Round 5 F2a: exact [64, 72) wall record IS used (9 ms/tok), ignoring [64, 65)");
+    }
+    // Repro 2b: Omitted covered_devices, omitted/empty covered_kernels, or mismatched
+    // device/kernel variant matches nothing and does NOT replace a 12 ms schedule.
+    {
+      auto run_sig = [&](std::vector<interfaces::WorkStage::Device> devs, std::vector<std::string> kerns) {
+        plan::RankInputs in;
+        in.speed = test_speed();
+        in.request_work.prompt_rows = 64;
+        in.cpu_threads = 8;
+        interfaces::LayerWork lw;
+        lw.layer_index = 0;
+        lw.rows = 64;
+        lw.context_pos = 0;
+        for (const char* sid : {"s1", "s2"}) {
+          interfaces::WorkStage st;
+          st.stage_id = sid;
+          st.kernel = std::string(sid) + "_v2";
+          st.device = interfaces::WorkStage::Device::gpu;
+          st.precision = FLYX_DT_BF16;
+          st.bytes = 1e6;
+          lw.stages.push_back(st);
+          auto samp = stage_sample(interfaces::WorkStage::Device::gpu, sid, 0, pkey, plan::WorkPhase::prefill, 0, 64,
+                                   64, 64, 6.0);
+          samp.kernel = st.kernel;
+          samp.covered_kernels = {st.kernel};
+          in.speed.measured_stage_ms.push_back(samp);
+        }
+        lw.stages[1].depends_on = {0};
+        plan::MeasuredStageSample wp =
+            whole_layer_sample("pass", -1, pkey, plan::WorkPhase::prefill, 0, 64, 64, 64, 1.0, {"s1", "s2"});
+        wp.kernel = "pass_k";
+        wp.covered_devices = std::move(devs);
+        wp.covered_kernels = std::move(kerns);
+        in.speed.measured_stage_ms.push_back(wp);
+        plan::PassWorkQuote pass;
+        pass.context_pos = 0;
+        pass.rows = 64;
+        pass.layers = {lw};
+        plan::CandidateQuote q = make_quote("sig", pp, pp, {std::move(pass)}, {}, 1, "qsig");
+        q.bytes_counted_by = interfaces::BytesCountedBy::measurement;
+        in.candidates.push_back(std::move(q));
+        return plan::rank_candidates(in);
+      };
+      check(near(*run_sig({}, {"s1_v2", "s2_v2"})[0].prefill_ms, 12.0, 1e-9),
+            "Round 5 F2b: omitted covered_devices matches nothing (keeps 12 ms)");
+      check(near(*run_sig({interfaces::WorkStage::Device::gpu, interfaces::WorkStage::Device::gpu}, {})[0].prefill_ms,
+                 12.0, 1e-9),
+            "Round 5 F2b: omitted covered_kernels matches nothing (keeps 12 ms)");
+      check(near(*run_sig({interfaces::WorkStage::Device::gpu, interfaces::WorkStage::Device::gpu}, {"s1_v2", ""})[0]
+                      .prefill_ms,
+                 12.0, 1e-9),
+            "Round 5 F2b: empty covered_kernels element matches nothing (keeps 12 ms)");
+      check(near(*run_sig({interfaces::WorkStage::Device::gpu, interfaces::WorkStage::Device::cpu}, {"s1_v2", "s2_v2"})[0]
+                      .prefill_ms,
+                 12.0, 1e-9),
+            "Round 5 F2b: mismatched covered_devices matches nothing (keeps 12 ms)");
+      check(near(*run_sig({interfaces::WorkStage::Device::gpu, interfaces::WorkStage::Device::gpu},
+                          {"s1_v1", "s2_v2"})[0]
+                      .prefill_ms,
+                 12.0, 1e-9),
+            "Round 5 F2b: mismatched covered_kernels variant matches nothing (keeps 12 ms)");
+      check(near(*run_sig({interfaces::WorkStage::Device::gpu, interfaces::WorkStage::Device::gpu},
+                          {"s1_v2", "s2_v2"})[0]
+                      .prefill_ms,
+                 1.0, 1e-9),
+            "Round 5 F2b: complete exact device+kernel signature matches and replaces once");
+    }
+  }
+
+  {  // Round 5 Regression 3: Legacy is_proven_conservative_bound deleted + split MeasurementSeries merged by scope key.
+    // Compile-time proof that MeasuredStageSample::is_proven_conservative_bound is gone.
+    auto has_legacy_flag = [](auto&& x) -> decltype(x.is_proven_conservative_bound, std::true_type{}) { return {}; };
+    (void)has_legacy_flag;
+    static_assert(!std::is_invocable_v<decltype(has_legacy_flag), const plan::MeasuredStageSample&>,
+                  "MeasuredStageSample::is_proven_conservative_bound must be deleted");
+    // 1-row observation declaring [1, 64] cannot authorize 64 rows.
+    {
+      const plan::Placement pp = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
+                                                interfaces::ColdExpertPath::gpu_reads_ram);
+      const std::string pkey = plan::make_placement_id(pp);
+      plan::RankInputs in;
+      in.speed = test_speed();
+      in.request_work.prompt_rows = 64;
+      in.cpu_threads = 8;
+      auto sp = stage_sample(interfaces::WorkStage::Device::gpu, "st", 0, pkey, plan::WorkPhase::prefill, 0, 64, 1, 64,
+                             2.0);
+      sp.kernel = "kern_legacy";
+      sp.covered_kernels = {"kern_legacy"};
+      sp.observed_rows = 1;
+      sp.observed_context_pos = 0;
+      sp.observed_context_end = 1;
+      in.speed.measured_stage_ms.push_back(sp);
+      interfaces::LayerWork lw;
+      lw.layer_index = 0;
+      lw.rows = 64;
+      lw.context_pos = 0;
+      interfaces::WorkStage st;
+      st.stage_id = "st";
+      st.kernel = "kern_legacy";
+      st.device = interfaces::WorkStage::Device::gpu;
+      st.precision = FLYX_DT_BF16;
+      st.bytes = 1e6;
+      lw.stages.push_back(st);
+      plan::PassWorkQuote pass;
+      pass.context_pos = 0;
+      pass.rows = 64;
+      pass.layers = {lw};
+      in.candidates.push_back(make_quote("leg", pp, pp, {std::move(pass)}, {}, 1, "qleg"));
+      std::vector<plan::RejectedCandidate> refused;
+      const auto ranked = plan::rank_candidates(in, &refused);
+      check(ranked.empty() && refused_with(refused, "unmeasured scope"),
+            "Round 5 F3a: 1-row observation declaring [1, 64] cannot authorize 64 rows");
+    }
+    // Exact repro: splitting (100, 10ms), (200, 5ms), (400, 10ms) across TWO
+    // MeasurementSeries entries with identical scope keys MUST disable inferred
+    // bounds at 300 (refuse, NO 7.5 ms) and emit MeasuredTimeDiff.
+    {
+      auto query_split = [&](int rows) {
+        const plan::Placement pp = make_placement(1024, interfaces::PrefillOrder::pass_by_pass,
+                                                  interfaces::ColdExpertPath::gpu_reads_ram);
+        const std::string pkey = plan::make_placement_id(pp);
+        plan::RankInputs in;
+        in.speed = test_speed();
+        in.request_work.prompt_rows = rows;
+        in.cpu_threads = 8;
+        plan::MeasurementSeries s1;
+        s1.varies = plan::MeasurementSeries::Varies::rows;
+        s1.phase = plan::WorkPhase::prefill;
+        s1.precision = FLYX_DT_BF16;
+        s1.placement_id = pkey;
+        s1.device = interfaces::WorkStage::Device::gpu;
+        s1.kernel = "gemm_split";
+        s1.timing_boundary = "st";
+        s1.layer_index = 0;
+        s1.cpu_threads = 8;
+        s1.fixed_context_pos = 0;
+        s1.points = {{100, 0, 0, 100.0, 10.0, 4, 0.05}, {400, 0, 0, 400.0, 10.0, 4, 0.05}};
+        plan::MeasurementSeries s2 = s1;
+        s2.points = {{200, 0, 0, 200.0, 5.0, 4, 0.05}, {400, 0, 0, 400.0, 10.0, 4, 0.05}};
+        in.speed.measurement_series = {s1, s2};
+
+        interfaces::LayerWork lw;
+        lw.layer_index = 0;
+        lw.rows = rows;
+        lw.context_pos = 0;
+        interfaces::WorkStage st;
+        st.stage_id = "st";
+        st.kernel = "gemm_split";
+        st.device = interfaces::WorkStage::Device::gpu;
+        st.precision = FLYX_DT_BF16;
+        st.flops = double(rows);
+        st.bytes = 1e6;
+        lw.stages.push_back(st);
+        plan::PassWorkQuote pass;
+        pass.context_pos = 0;
+        pass.rows = rows;
+        pass.layers = {lw};
+        plan::CandidateQuote q = make_quote("splt", pp, pp, {std::move(pass)}, {}, 1, "qsplt");
+        q.bytes_counted_by = interfaces::BytesCountedBy::measurement;
+        in.candidates.push_back(std::move(q));
+        std::vector<plan::MeasuredTimeDiff> diffs;
+        std::vector<plan::RejectedCandidate> refused;
+        const auto ranked = plan::rank_candidates(in, &refused, &diffs);
+        return std::tuple(ranked, refused, diffs);
+      };
+      const auto [r300, ref300, d300] = query_split(300);
+      check(r300.empty() && refused_with(ref300, "unmeasured scope") && !d300.empty() &&
+                d300[0].compared_with == plan::MeasuredTimeDiff::ComparedWith::narrower_pass,
+            "Round 5 F3b: split contradictory points across two MeasurementSeries refuse bound at 300 (no 7.5 ms) "
+            "and emit MeasuredTimeDiff");
+      const auto [r200, ref200, d200] = query_split(200);
+      check(r200.size() == 1 && r200[0].authorized_for_execution && near(*r200[0].prefill_ms, 5.0, 1e-9) &&
+                !d200.empty(),
+            "Round 5 F3b: exact point 200 inside split broken logical series remains usable while MeasuredTimeDiff "
+            "stays emitted");
+    }
+  }
+
+  {  // Round 5 Regression 4: Transfers on MeasurementSeries (Varies::bytes).
+    // Repro 4a: Single 1 MB PCIe point + 100 MB transfer -> typed StageTimeBound
+    // (t(1 MB) * 100 with basis recording 1 MB sample), NEVER tagged "measured".
+    constexpr double k1MB = 1.0 * (1 << 20);
+    constexpr double k100MB = 100.0 * (1 << 20);
+    {
+      plan::PcieRates pcie;
+      pcie.h2d_pinned.push_back({k1MB, {1e7, plan::TimeCountedBy::measurement, 4, "pcie", false}});
+      bool interp_1m = true, interp_100m = false;
+      const auto r1m = pcie.at(true, true, k1MB, &interp_1m);
+      const auto r100m = pcie.at(true, true, k100MB, &interp_100m);
+      check(r1m.counted_by == plan::TimeCountedBy::measurement && !interp_1m && near(r1m.value, 1e7, 1e-6),
+            "Round 5 F4a: PcieRates exact 1 MB match stays TimeCountedBy::measurement");
+      check(r100m.counted_by != plan::TimeCountedBy::measurement && interp_100m && near(r100m.value, 1e7, 1e-6),
+            "Round 5 F4a: PcieRates 100 MB from single 1 MB point is NEVER tagged TimeCountedBy::measurement");
+    }
+    const plan::Placement pp = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
+                                              interfaces::ColdExpertPath::gpu_reads_ram);
+    auto run_xfer = [&](double bytes, bool h2d, bool pinned, std::vector<plan::MeasurementSeries> xseries,
+                        bool clear_pcie = true) {
+      plan::RankInputs in;
+      in.speed = test_speed();
+      if (clear_pcie) {
+        in.speed.pcie.h2d_pinned.clear();
+        in.speed.pcie.h2d_pageable.clear();
+        in.speed.pcie.d2h_pinned.clear();
+        in.speed.pcie.d2h_pageable.clear();
+      }
+      in.speed.measurement_series = std::move(xseries);
+      in.request_work.prompt_rows = 64;
+      in.cpu_threads = 8;
+      interfaces::LayerWork lw;
+      lw.layer_index = 0;
+      lw.rows = 64;
+      lw.context_pos = 0;
+      interfaces::WorkStage st;
+      st.stage_id = "xfer";
+      st.device = h2d ? interfaces::WorkStage::Device::pcie_h2d : interfaces::WorkStage::Device::pcie_d2h;
+      st.precision = FLYX_DT_BF16;
+      st.bytes = bytes;
+      st.pinned_host = pinned;
+      lw.stages.push_back(st);
+      plan::PassWorkQuote pass;
+      pass.context_pos = 0;
+      pass.rows = 64;
+      pass.layers = {lw};
+      plan::CandidateQuote q = make_quote("xf", pp, pp, {std::move(pass)}, {}, 1, "qxf");
+      q.bytes_counted_by = interfaces::BytesCountedBy::measurement;
+      in.candidates.push_back(std::move(q));
+      std::vector<plan::RejectedCandidate> refused;
+      std::vector<plan::MeasuredTimeDiff> diffs;
+      const auto ranked = plan::rank_candidates(in, &refused, &diffs);
+      return std::tuple(ranked, refused, diffs);
+    };
+    plan::MeasurementSeries s_1mb;
+    s_1mb.varies = plan::MeasurementSeries::Varies::bytes;
+    s_1mb.device = interfaces::WorkStage::Device::pcie_h2d;
+    s_1mb.host_memory_class = plan::HostMemoryClass::pinned;
+    s_1mb.points.push_back({0, 0, 0, k1MB, 0.1, 4, 0.005, k1MB});  // 0.1 ms @ 1 MB -> t(100 MB) <= 10.0 ms
+    {
+      const auto [r_exact, ref_e, d_e] = run_xfer(k1MB, true, true, {s_1mb});
+      check(r_exact.size() == 1 && r_exact[0].stage_time_bounds.empty() && near(*r_exact[0].prefill_ms, 0.1, 1e-9),
+            "Round 5 F4a: exact 1 MB transfer match has empty stage_time_bounds (measured directly)");
+      const auto [r_bound, ref_b, d_b] = run_xfer(k100MB, true, true, {s_1mb});
+      check(r_bound.size() == 1 && r_bound[0].stage_time_bounds.size() == 1 &&
+                r_bound[0].stage_time_bounds[0].stage_id == "xfer" &&
+                near(r_bound[0].stage_time_bounds[0].bound_ms, 10.0, 1e-9) &&
+                !r_bound[0].stage_time_bounds[0].bound_from_samples.empty() &&
+                near(*r_bound[0].prefill_ms, 10.0, 1e-9),
+            "Round 5 F4a: 100 MB transfer from single 1 MB point produces typed StageTimeBound (100 * t(1 MB)) with "
+            "basis");
+    }
+    // Pinned vs pageable and H2D vs D2H do NOT cross-match.
+    {
+      const auto [r_pg, ref_pg, d_pg] = run_xfer(k1MB, true, false, {s_1mb});
+      check(r_pg.empty() && refused_with(ref_pg, "pageable"),
+            "Round 5 F4b: pinned transfer series does NOT match pageable transfer");
+      const auto [r_d2h, ref_d2h, d_d2h] = run_xfer(k1MB, false, true, {s_1mb});
+      check(r_d2h.empty() && refused_with(ref_d2h, "pcie_d2h"),
+            "Round 5 F4b: H2D transfer series does NOT match D2H transfer");
+    }
+    // Contradictory transfer points (including split across two series entries)
+    // disable inferred bounds and emit MeasuredTimeDiff.
+    {
+      plan::MeasurementSeries sx1 = s_1mb;
+      sx1.points = {{0, 0, 0, 100.0, 10.0, 4, 0.05, 100.0}, {0, 0, 0, 400.0, 10.0, 4, 0.05, 400.0}};
+      plan::MeasurementSeries sx2 = s_1mb;
+      sx2.points = {{0, 0, 0, 200.0, 5.0, 4, 0.05, 200.0}, {0, 0, 0, 400.0, 10.0, 4, 0.05, 400.0}};
+      const auto [r_brk, ref_brk, d_brk] = run_xfer(300.0, true, true, {sx1, sx2});
+      check(r_brk.empty() && refused_with(ref_brk, "unmeasured scope") && !d_brk.empty() &&
+                d_brk[0].compared_with == plan::MeasuredTimeDiff::ComparedWith::narrower_pass,
+            "Round 5 F4c: split rule (a) contradiction in transfer series disables inferred bounds and emits "
+            "MeasuredTimeDiff");
+      plan::MeasurementSeries s_bad_b = s_1mb;
+      s_bad_b.points = {{0, 0, 0, 100.0, 2.0, 4, 0.05, 100.0}, {0, 0, 0, 400.0, 16.0, 4, 0.05, 400.0}};
+      const auto [r_bb, ref_bb, d_bb] = run_xfer(200.0, true, true, {s_bad_b});
+      check(r_bb.empty() && refused_with(ref_bb, "unmeasured scope") && !d_bb.empty() &&
+                d_bb[0].compared_with == plan::MeasuredTimeDiff::ComparedWith::narrower_pass,
+            "Round 5 F4c: rule (b) contradiction in transfer series disables inferred bounds and emits "
+            "MeasuredTimeDiff");
+    }
+  }
+
+  {  // Round 5 Regression 5: Replacement quotes bind host memory class (pinned vs pageable)
+    // on BOTH prefill_to_decode transition edges AND decode stage transfers.
+    // Exact repro: 100 MB copy pinned (~92 ms) -> pageable (~172 ms) MUST refuse replacement.
+    constexpr uint64_t k100MB_u64 = 100ULL * 1000ULL * 1000ULL;
+    const plan::Placement pre = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
+                                               interfaces::ColdExpertPath::gpu_reads_ram);
+    plan::Placement dec = pre;
+    dec.gpu_layers = 1;
+    const std::string pre_key = plan::make_placement_id(pre);
+    const std::string dec_key = plan::make_placement_id(dec);
+
+    auto make_speed_100mb = [&]() {
+      plan::SpeedTable sp = test_speed();
+      sp.copy_start_ms = {0.0, plan::TimeCountedBy::measurement, 4, "copy_start", false};
+      // Pinned: 100 MB @ 10 MB/ms = 10 ms; Pageable: 100 MB @ 1.111111... MB/ms = 90 ms (+80 ms delta: 92 -> 172 ms).
+      plan::MeasurementSeries s_pin;
+      s_pin.varies = plan::MeasurementSeries::Varies::bytes;
+      s_pin.device = interfaces::WorkStage::Device::pcie_h2d;
+      s_pin.host_memory_class = plan::HostMemoryClass::pinned;
+      s_pin.points.push_back({0, 0, 0, double(k100MB_u64), 10.0, 4, 0.05, double(k100MB_u64)});
+      plan::MeasurementSeries s_pg = s_pin;
+      s_pg.host_memory_class = plan::HostMemoryClass::pageable;
+      s_pg.points[0].ms = 90.0;
+      sp.measurement_series = {s_pin, s_pg};
+      return sp;
+    };
+
+    // Case 5a: Transition edge (prefill_to_decode) 100 MB copy pinned (92 ms) -> pageable (172 ms).
+    {
+      plan::PhaseQuote dec_q;
+      dec_q.placement = dec;
+      dec_q.capacity_known = true;
+      dec_q.fits = true;
+      dec_q.buffer_count = 2;
+      interfaces::LayerWork dlw;
+      dlw.layer_index = 0;
+      dlw.rows = 1;
+      dlw.context_pos = 64;
+      interfaces::WorkStage dst;
+      dst.stage_id = "dec_gpu";
+      dst.kernel = "dec_gpu_k";
+      dst.device = interfaces::WorkStage::Device::gpu;
+      dst.precision = FLYX_DT_BF16;
+      dst.bytes = 1e6;
+      dlw.stages = {dst};
+      plan::DecodeIntervalQuote iv{64, 72, 1, 1.0, {dlw}};  // 8 tokens * 9 ms = 72 ms decode
+      dec_q.decode_intervals = {iv};
+
+      interfaces::LayerWork plw;
+      plw.layer_index = 0;
+      plw.rows = 64;
+      plw.context_pos = 0;
+      interfaces::WorkStage pst = dst;
+      pst.stage_id = "pre_gpu";
+      pst.kernel = "pre_gpu_k";
+      plw.stages = {pst};
+      plan::PassWorkQuote ppass{0, 64, {plw}};  // 10 ms prefill
+
+      plan::CandidateQuote old = make_quote("rep5a", pre, dec, {ppass}, {iv}, 1, "qold5a");
+      old.bytes_counted_by = interfaces::BytesCountedBy::measurement;
+      plan::PlacementChangeQuote edge_pin = zero_edge(pre, dec);
+      edge_pin.upload_bytes = k100MB_u64;
+      edge_pin.upload_memory_class = plan::HostMemoryClass::pinned;
+      edge_pin.measured_elapsed_ms = 10.0;
+      const auto issued_pin = FakeQuoteIssuer::mint_replacement(2, "qr5a", pre, dec_q, edge_pin, 8);
+      check(issued_pin.valid(), "Round 5 F5a: replacement quote mints for pinned 100 MB transition edge");
+
+      const auto ok_pin = plan::quote_decode_again_after_prefill(old, dec_q, edge_pin, 8, issued_pin);
+      check(ok_pin.has_value(), "Round 5 F5a: pinned replacement edge succeeds");
+      {
+        plan::RankInputs in;
+        in.speed = make_speed_100mb();
+        in.speed.measured_stage_ms.push_back(
+            stage_sample(interfaces::WorkStage::Device::gpu, "pre_gpu", 0, pre_key, plan::WorkPhase::prefill, 0, 64, 64,
+                         64, 10.0));
+        in.speed.measured_stage_ms.back().kernel = "pre_gpu_k";
+        in.speed.measured_stage_ms.back().covered_kernels = {"pre_gpu_k"};
+        in.speed.measured_stage_ms.push_back(
+            stage_sample(interfaces::WorkStage::Device::gpu, "dec_gpu", 0, dec_key, plan::WorkPhase::decode, 64, 72, 1,
+                         1, 9.0));
+        in.speed.measured_stage_ms.back().kernel = "dec_gpu_k";
+        in.speed.measured_stage_ms.back().covered_kernels = {"dec_gpu_k"};
+        in.request_work.prompt_rows = 64;
+        in.request_work.remaining_decode_tokens = 8;
+        in.cpu_threads = 8;
+        in.candidates = {*ok_pin};
+        const auto ranked = plan::rank_candidates(in);
+        check(ranked.size() == 1 && ranked[0].authorized_for_execution && near(*ranked[0].whole_ms, 92.0, 1e-9),
+              "Round 5 F5a: pinned replacement prices at 92 ms (10+10+72) and authorizes");
+
+        // Mutate transition copy to pageable (moves request to 172 ms): MUST refuse authorization!
+        auto mutated = *ok_pin;
+        mutated.prefill_to_decode->upload_memory_class = plan::HostMemoryClass::pageable;
+        mutated.prefill_to_decode->measured_elapsed_ms = 90.0;
+        in.candidates = {mutated};
+        const auto ranked_mut = plan::rank_candidates(in);
+        check(ranked_mut.size() == 1 && !ranked_mut[0].authorized_for_execution &&
+                  near(*ranked_mut[0].whole_ms, 172.0, 1e-9),
+              "Round 5 F5a: mutated pageable transition edge moves request to 172 ms and refuses authorization");
+      }
+
+      plan::PlacementChangeQuote edge_pg = edge_pin;
+      edge_pg.upload_memory_class = plan::HostMemoryClass::pageable;
+      edge_pg.measured_elapsed_ms = 90.0;
+      check(!plan::quote_decode_again_after_prefill(old, dec_q, edge_pg, 8, issued_pin).has_value(),
+            "Round 5 F5a: quote_decode_again_after_prefill refuses pinned -> pageable change on transition edge");
+    }
+
+    // Case 5b: Decode stage transfer 100 MB copy pinned (92 ms) -> pageable (172 ms).
+    {
+      plan::PhaseQuote dec_pin;
+      dec_pin.placement = dec;
+      dec_pin.capacity_known = true;
+      dec_pin.fits = true;
+      dec_pin.buffer_count = 2;
+      interfaces::LayerWork dlw;
+      dlw.layer_index = 0;
+      dlw.rows = 1;
+      dlw.context_pos = 64;
+      interfaces::WorkStage xfer_st;
+      xfer_st.stage_id = "dec_xfer";
+      xfer_st.kernel = "dec_xfer_k";
+      xfer_st.device = interfaces::WorkStage::Device::pcie_h2d;
+      xfer_st.precision = FLYX_DT_BF16;
+      xfer_st.bytes = double(k100MB_u64);
+      xfer_st.pinned_host = true;
+      dlw.stages = {xfer_st};  // 1 round (8 tokens, tpr=8) -> 10 ms pinned vs 90 ms pageable
+      plan::DecodeIntervalQuote iv{64, 72, 1, 8.0, {dlw}};
+      dec_pin.decode_intervals = {iv};
+
+      interfaces::LayerWork plw;
+      plw.layer_index = 0;
+      plw.rows = 64;
+      plw.context_pos = 0;
+      interfaces::WorkStage pst;
+      pst.stage_id = "pre_gpu";
+      pst.kernel = "pre_gpu_k";
+      pst.device = interfaces::WorkStage::Device::gpu;
+      pst.precision = FLYX_DT_BF16;
+      pst.bytes = 1e6;
+      plw.stages = {pst};
+      plan::PassWorkQuote ppass{0, 64, {plw}};  // 82 ms prefill -> 82 + 10 = 92 ms pinned, 82 + 90 = 172 ms pageable
+
+      plan::CandidateQuote old = make_quote("rep5b", pre, dec, {ppass}, {iv}, 1, "qold5b");
+      old.bytes_counted_by = interfaces::BytesCountedBy::measurement;
+      const plan::PlacementChangeQuote edge = zero_edge(pre, dec);
+      const auto issued_pin = FakeQuoteIssuer::mint_replacement(2, "qr5b", pre, dec_pin, edge, 8);
+      check(issued_pin.valid(), "Round 5 F5b: replacement quote mints for pinned decode stage transfer");
+
+      plan::PhaseQuote dec_pg = dec_pin;
+      dec_pg.decode_intervals[0].layers[0].stages[0].pinned_host = false;
+      check(!plan::quote_decode_again_after_prefill(old, dec_pg, edge, 8, issued_pin).has_value(),
+            "Round 5 F5b: quote_decode_again_after_prefill refuses pinned -> pageable change on decode stage transfer");
+
+      auto ok_pin = *plan::quote_decode_again_after_prefill(old, dec_pin, edge, 8, issued_pin);
+      plan::RankInputs in;
+      in.speed = make_speed_100mb();
+      in.speed.measured_stage_ms.push_back(
+          stage_sample(interfaces::WorkStage::Device::gpu, "pre_gpu", 0, pre_key, plan::WorkPhase::prefill, 0, 64, 64,
+                       64, 82.0));
+      in.speed.measured_stage_ms.back().kernel = "pre_gpu_k";
+      in.speed.measured_stage_ms.back().covered_kernels = {"pre_gpu_k"};
+      in.request_work.prompt_rows = 64;
+      in.request_work.remaining_decode_tokens = 8;
+      in.cpu_threads = 8;
+      in.candidates = {ok_pin};
+      const auto ranked_ok = plan::rank_candidates(in);
+      check(ranked_ok.size() == 1 && ranked_ok[0].authorized_for_execution && near(*ranked_ok[0].whole_ms, 92.0, 1e-9),
+            "Round 5 F5b: pinned decode stage replacement prices at 92 ms and authorizes");
+
+      ok_pin.decode.decode_intervals[0].layers[0].stages[0].pinned_host = false;
+      in.candidates = {ok_pin};
+      const auto ranked_mut = plan::rank_candidates(in);
+      check(ranked_mut.size() == 1 && !ranked_mut[0].authorized_for_execution &&
+                near(*ranked_mut[0].whole_ms, 172.0, 1e-9),
+            "Round 5 F5b: mutated pageable decode stage moves request to 172 ms and refuses authorization");
     }
   }
 

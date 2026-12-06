@@ -70,10 +70,14 @@ struct PlacementChangeQuote {
   std::optional<uint64_t> download_bytes;          // weights D2H; nullopt: unknown move
   std::optional<uint64_t> upload_bytes;            // weights H2D; nullopt: unknown move
   std::optional<uint64_t> return_bytes;            // VRAM to hand back; nullopt: unknown
+  HostMemoryClass download_memory_class = HostMemoryClass::pinned;
+  HostMemoryClass upload_memory_class = HostMemoryClass::pinned;
   bool kv_stays_in_place = false;
   std::optional<uint64_t> kv_download_bytes;  // KV GPU->host; nullopt: unknown
   std::optional<uint64_t> kv_upload_bytes;    // KV host->GPU; nullopt: unknown
   std::optional<uint64_t> kv_staging_bytes;   // KV host RAM staging copy; nullopt: unknown
+  HostMemoryClass kv_download_memory_class = HostMemoryClass::pinned;
+  HostMemoryClass kv_upload_memory_class = HostMemoryClass::pinned;
   bool needs_drain = false;
   bool needs_rebuild = false;
   bool needs_graph_capture = false;
@@ -157,6 +161,7 @@ class IssuedQuote {
     int layer_index = 0;
     interfaces::WorkStage::Device device = interfaces::WorkStage::Device::gpu;
     flyx_dtype precision = FLYX_DT_BF16;
+    HostMemoryClass host_memory_class = HostMemoryClass::pinned;
     double bytes = 0;
     double flops = 0;
     bool operator==(const BoundStageBill&) const = default;
@@ -408,9 +413,10 @@ struct RankInputs {
 // All feasible, fully quoted, fully measured candidates, cheapest first
 // (strict whole_ms order, exact ties by stable candidate_id). A stage with no
 // measured point or bound in its exact scope (or an unmeasured transfer rate /
-// fixed cost) is refused with its unmeasured scope named. Whole-pass
-// measurements only cross-check the priced pass and never split into
-// per-layer GPU time.
+// fixed cost) is refused with its unmeasured scope named. Whole-pass wall
+// measurements matching exact interval and complete stage signature replace the
+// pass's scheduled steps once unless shorter than the pass's measured transfer
+// bus floor (physics contradiction), and never split into per-layer GPU time.
 std::vector<OffloadCandidate> rank_candidates(const RankInputs& in,
                                               std::vector<RejectedCandidate>* refused = nullptr,
                                               std::vector<MeasuredTimeDiff>* measured_time_diffs = nullptr);

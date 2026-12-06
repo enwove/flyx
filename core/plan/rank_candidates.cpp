@@ -78,7 +78,9 @@ IssuedQuote::BoundPhaseBills IssuedQuote::summarize_decode(const PhaseQuote& dec
           st_bytes += ci.bytes;
           st_flops += ci.flops;
         }
-        bi.stages.push_back({lw.layer_index, st.device, st.precision, st_bytes, st_flops});
+        bi.stages.push_back({lw.layer_index, st.device, st.precision,
+                             st.pinned_host ? HostMemoryClass::pinned : HostMemoryClass::pageable, st_bytes,
+                             st_flops});
       }
     }
     bills.intervals.push_back(std::move(bi));
@@ -188,15 +190,11 @@ struct StagePrice {
   double ms = 0;
 };
 
-// Exact executable scope vs proven conservative bound + basis:
-// An unbacked record (even one declaring a range) matches ONLY its exact
-// observed point (`observed_*` where specified on a declared range, else exact
-// `min == max`). A range is accepted ONLY when `is_proven_conservative_bound`
-// is true AND `bound_from_samples` is non-empty.
+// Exact executable scope only: a flat MeasuredStageSample matches ONLY its
+// single exact observed point (`observed_*` where specified on a declared
+// range, else exact `min == max`). Beyond an exact observed point, ONLY a
+// typed StageTimeBound derived from a MeasurementSeries can authorize.
 bool sample_matches_scope(const MeasuredStageSample& s, int ctx_lo, int ctx_hi, int rows) {
-  if (s.is_proven_conservative_bound && !s.bound_from_samples.empty()) {
-    return s.min_context_pos <= ctx_lo && ctx_hi <= s.max_context_pos && s.min_rows <= rows && rows <= s.max_rows;
-  }
   const bool rows_exact = s.observed_rows.has_value()
                               ? (*s.observed_rows == rows)
                               : (s.min_rows == rows && s.max_rows == rows);
@@ -265,18 +263,19 @@ double stage_work(const interfaces::WorkStage& stage) {
   return stage.bytes > 0 ? stage.bytes : 0.0;
 }
 
-bool series_matches_scope(const MeasurementSeries& ms, const interfaces::WorkStage& stage, WorkPhase phase,
+bool series_matches_scope(const LogicalMeasurementSeries& ls, const interfaces::WorkStage& stage, WorkPhase phase,
                           const std::string& pkey, int layer_index, int cpu_threads, int query_rows,
                           int query_ctx_lo) {
-  if (ms.phase != phase || ms.device != stage.device || ms.precision != stage.precision) return false;
-  if (ms.kernel.empty() || stage.kernel.empty() || ms.kernel != stage.kernel) return false;
-  if (ms.placement_id != pkey) return false;
-  if (ms.timing_boundary.empty() || ms.timing_boundary != stage.stage_id) return false;
-  if (ms.layer_index != layer_index || ms.cpu_threads != cpu_threads) return false;
-  if (ms.varies == MeasurementSeries::Varies::rows) {
-    if (ms.fixed_context_pos < 0 || ms.fixed_context_pos != query_ctx_lo) return false;
+  if (ls.varies == MeasurementSeries::Varies::bytes) return false;
+  if (ls.phase != phase || ls.device != stage.device || ls.precision != stage.precision) return false;
+  if (ls.kernel.empty() || stage.kernel.empty() || ls.kernel != stage.kernel) return false;
+  if (ls.placement_id != pkey) return false;
+  if (ls.timing_boundary.empty() || ls.timing_boundary != stage.stage_id) return false;
+  if (ls.layer_index != layer_index || ls.cpu_threads != cpu_threads) return false;
+  if (ls.varies == MeasurementSeries::Varies::rows) {
+    if (ls.fixed_context_pos < 0 || ls.fixed_context_pos != query_ctx_lo) return false;
   } else {
-    if (ms.fixed_rows <= 0 || ms.fixed_rows != query_rows) return false;
+    if (ls.fixed_rows <= 0 || ls.fixed_rows != query_rows) return false;
   }
   return true;
 }
@@ -375,14 +374,84 @@ std::string unmeasured_scope_reason(const interfaces::WorkStage& st, int layer, 
   return msg;
 }
 
-// Transfer stage pricing ONLY from measured SpeedTable transfer rates
-// (PcieRates by direction/pinned/size, measured disk rate, measured shared
-// RAM bandwidth) and measured fixed costs. Unmeasured rate/cost refuses with
-// scope named.
-std::optional<double> price_transfer_stage(const interfaces::WorkStage& stage, const SpeedTable& speed, int layer,
-                                           WorkPhase phase, std::string* fail) {
+struct TransferLookupResult {
+  bool has_series = false;
+  bool series_broken = false;
+  bool found = false;
+  bool is_bound = false;
+  double ms = 0;
+  double linear_interp_ms = 0;
+  std::string bound_from_samples;
+};
+
+void emit_work_contradiction(std::vector<MeasuredTimeDiff>* out, const std::string& scope, const std::string& cid,
+                             std::optional<int> pass_pos, const std::string& stage_id,
+                             const MeasurementSeries::Point& lo, const MeasurementSeries::Point& hi, double ratio);
+
+// Resolves a transfer stage's exact observed size or two-rule monotonic
+// upper bound from the ONE merged LogicalMeasurementSeries matching
+// (device = transfer direction, host_memory_class = pinned/pageable, link_id).
+TransferLookupResult resolve_transfer_work_bound(const std::vector<LogicalMeasurementSeries>& series_index,
+                                                 interfaces::WorkStage::Device dev, HostMemoryClass mem_class,
+                                                 double bytes, std::vector<MeasuredTimeDiff>* diffs_out,
+                                                 const std::string& scope, const std::string& cid,
+                                                 std::optional<int> pass_pos, const std::string& stage_id) {
+  TransferLookupResult out;
+  if (!(bytes > 0) || !std::isfinite(bytes)) return out;
+  auto work_near = [](double a, double b) {
+    return std::fabs(a - b) <= 1e-12 * std::max(1.0, b);
+  };
+  for (const auto& ls : series_index) {
+    if (ls.varies != MeasurementSeries::Varies::bytes) continue;
+    if (ls.device != dev) continue;
+    if (!ls.link_id.empty()) continue;
+    if (dev != interfaces::WorkStage::Device::disk && ls.host_memory_class != mem_class) continue;
+    if (ls.raw.empty()) continue;
+    out.has_series = true;
+    if (ls.broken) out.series_broken = true;
+    for (const auto& c : ls.contradictions) {
+      emit_work_contradiction(diffs_out, scope, cid, pass_pos, stage_id, c.lo, c.hi, c.ratio);
+    }
+    double exact_ms = -1.0;
+    for (const auto& p : ls.raw) {
+      if (work_near(p.bytes, bytes) && p.ms > exact_ms) exact_ms = p.ms;
+    }
+    if (exact_ms >= 0.0) {
+      out.found = true;
+      out.is_bound = false;
+      out.ms = exact_ms;
+      return out;
+    }
+    if (ls.broken) return out;  // whole broken transfer series gives NO inferred bounds
+    const TwoRuleSeriesBound b = evaluate_two_rule_series_bound(ls, bytes);
+    if (b.ok) {
+      out.found = true;
+      out.is_bound = true;
+      out.ms = b.bound_ms;
+      out.linear_interp_ms = b.linear_interp_ms;
+      out.bound_from_samples = b.basis;
+      return out;
+    }
+  }
+  return out;
+}
+
+// Transfer stage pricing ONLY from measured transfer MeasurementSeries
+// (Varies::bytes, including PcieRates points, scoped by direction and host
+// memory class) or measured disk / shared RAM rates, plus measured fixed costs.
+// Non-exact transfer sizes use the two-rule conservative bound (never tagged as
+// exact "measured"). Unmeasured or contradicted rate/series refuses with scope
+// named.
+std::optional<double> price_transfer_stage(const interfaces::WorkStage& stage, const SpeedTable& speed,
+                                           const std::vector<LogicalMeasurementSeries>& series_index, int layer,
+                                           WorkPhase phase, std::string* fail,
+                                           TransferLookupResult* transfer_bound_out = nullptr,
+                                           std::vector<MeasuredTimeDiff>* diffs_out = nullptr,
+                                           const std::string* scope = nullptr, const std::string* cid = nullptr,
+                                           std::optional<int> pass_pos = std::nullopt) {
   using Device = interfaces::WorkStage::Device;
   const double bytes = stage.bytes;
+  if (transfer_bound_out) *transfer_bound_out = {};
   if (bytes < 0 || !std::isfinite(bytes)) {
     if (fail) {
       *fail = "unmeasured scope: transfer stage has non-finite bytes (stage=" + stage.stage_id +
@@ -391,22 +460,29 @@ std::optional<double> price_transfer_stage(const interfaces::WorkStage& stage, c
     return std::nullopt;
   }
   double ms = 0;
+  const std::string diff_scope = scope ? *scope : phase_name(phase);
+  const std::string diff_cid = cid ? *cid : "";
+  const HostMemoryClass mem_class = stage.pinned_host ? HostMemoryClass::pinned : HostMemoryClass::pageable;
   switch (stage.device) {
     case Device::pcie_h2d:
     case Device::pcie_d2h: {
       if (bytes > 0) {
         const bool h2d = (stage.device == Device::pcie_h2d);
-        const SpeedTableValue rate = speed.pcie.at(h2d, stage.pinned_host, bytes);
-        if (!is_measured_transfer_rate(rate)) {
+        const TransferLookupResult tb =
+            resolve_transfer_work_bound(series_index, stage.device, mem_class, bytes, diffs_out, diff_scope, diff_cid,
+                                        pass_pos, stage.stage_id);
+        if (!tb.found) {
           if (fail) {
             *fail = std::string("unmeasured scope: transfer ") + (h2d ? "pcie_h2d" : "pcie_d2h") + " (" +
                     (stage.pinned_host ? "pinned" : "pageable") + ", bytes=" + fmt_scope_num(bytes) +
                     "), stage=" + stage.stage_id + ", layer=" + std::to_string(layer) +
-                    ", phase=" + phase_name(phase);
+                    ", phase=" + phase_name(phase) +
+                    (tb.series_broken ? " (MeasurementSeries invalidated by rule (a)/(b) contradiction)" : "");
           }
           return std::nullopt;
         }
-        ms += bytes / rate.value;
+        if (transfer_bound_out) *transfer_bound_out = tb;
+        ms += tb.ms;
         if (stage.needs_copy_start) {
           if (!is_measured_fixed_cost(speed.copy_start_ms)) {
             if (fail) {
@@ -422,27 +498,57 @@ std::optional<double> price_transfer_stage(const interfaces::WorkStage& stage, c
     }
     case Device::disk: {
       if (bytes > 0) {
-        if (!is_measured_transfer_rate(speed.disk_read_bytes_per_ms)) {
+        const TransferLookupResult tb =
+            resolve_transfer_work_bound(series_index, Device::disk, HostMemoryClass::pinned, bytes, diffs_out,
+                                        diff_scope, diff_cid, pass_pos, stage.stage_id);
+        if (tb.found) {
+          if (transfer_bound_out) *transfer_bound_out = tb;
+          ms += tb.ms;
+        } else if (tb.series_broken) {
+          if (fail) {
+            *fail = "unmeasured scope: transfer disk (bytes=" + fmt_scope_num(bytes) + "), stage=" + stage.stage_id +
+                    ", layer=" + std::to_string(layer) + ", phase=" + phase_name(phase) +
+                    " (MeasurementSeries invalidated by rule (a)/(b) contradiction)";
+          }
+          return std::nullopt;
+        } else if (is_measured_transfer_rate(speed.disk_read_bytes_per_ms)) {
+          ms += bytes / speed.disk_read_bytes_per_ms.value;
+        } else {
           if (fail) {
             *fail = "unmeasured scope: transfer disk (disk_read_bytes_per_ms), stage=" + stage.stage_id +
                     ", layer=" + std::to_string(layer) + ", phase=" + phase_name(phase);
           }
           return std::nullopt;
         }
-        ms += bytes / speed.disk_read_bytes_per_ms.value;
       }
       break;
     }
     case Device::host_ram_stage: {
       if (bytes > 0) {
-        if (!is_measured_transfer_rate(speed.shared_ram_bytes_per_ms)) {
+        const TransferLookupResult tb =
+            resolve_transfer_work_bound(series_index, Device::host_ram_stage, mem_class, bytes, diffs_out,
+                                        diff_scope, diff_cid, pass_pos, stage.stage_id);
+        if (tb.found) {
+          if (transfer_bound_out) *transfer_bound_out = tb;
+          ms += tb.ms;
+        } else if (tb.series_broken) {
+          if (fail) {
+            *fail = "unmeasured scope: transfer host_ram_stage (" +
+                    std::string(stage.pinned_host ? "pinned" : "pageable") + ", bytes=" + fmt_scope_num(bytes) +
+                    "), stage=" + stage.stage_id + ", layer=" + std::to_string(layer) +
+                    ", phase=" + phase_name(phase) +
+                    " (MeasurementSeries invalidated by rule (a)/(b) contradiction)";
+          }
+          return std::nullopt;
+        } else if (is_measured_transfer_rate(speed.shared_ram_bytes_per_ms)) {
+          ms += bytes / speed.shared_ram_bytes_per_ms.value;
+        } else {
           if (fail) {
             *fail = "unmeasured scope: transfer host_ram_stage (shared_ram_bytes_per_ms), stage=" + stage.stage_id +
                     ", layer=" + std::to_string(layer) + ", phase=" + phase_name(phase);
           }
           return std::nullopt;
         }
-        ms += bytes / speed.shared_ram_bytes_per_ms.value;
       }
       break;
     }
@@ -467,11 +573,74 @@ std::optional<double> price_transfer_stage(const interfaces::WorkStage& stage, c
   return ms;
 }
 
+// Measured transfer bus floor for a single transfer stage (without failing when
+// fixed copy_start_ms or sync_ms are unmeasured).
+double transfer_bus_floor_ms(const interfaces::WorkStage& stage, const SpeedTable& speed,
+                             const std::vector<LogicalMeasurementSeries>& series_index) {
+  using Device = interfaces::WorkStage::Device;
+  const double bytes = stage.bytes;
+  if (!(bytes >= 0) || !std::isfinite(bytes)) return 0.0;
+  double floor = 0.0;
+  const HostMemoryClass mem_class = stage.pinned_host ? HostMemoryClass::pinned : HostMemoryClass::pageable;
+  switch (stage.device) {
+    case Device::pcie_h2d:
+    case Device::pcie_d2h: {
+      if (bytes > 0) {
+        const TransferLookupResult tb =
+            resolve_transfer_work_bound(series_index, stage.device, mem_class, bytes, nullptr, "", "", std::nullopt,
+                                        stage.stage_id);
+        if (!tb.found) return 0.0;
+        floor += tb.ms;
+        if (stage.needs_copy_start && is_measured_fixed_cost(speed.copy_start_ms)) {
+          floor += speed.copy_start_ms.value;
+        }
+      }
+      break;
+    }
+    case Device::disk: {
+      if (bytes > 0) {
+        const TransferLookupResult tb =
+            resolve_transfer_work_bound(series_index, Device::disk, HostMemoryClass::pinned, bytes, nullptr, "", "",
+                                        std::nullopt, stage.stage_id);
+        if (tb.found) {
+          floor += tb.ms;
+        } else if (is_measured_transfer_rate(speed.disk_read_bytes_per_ms)) {
+          floor += bytes / speed.disk_read_bytes_per_ms.value;
+        } else {
+          return 0.0;
+        }
+      }
+      break;
+    }
+    case Device::host_ram_stage: {
+      if (bytes > 0) {
+        const TransferLookupResult tb =
+            resolve_transfer_work_bound(series_index, Device::host_ram_stage, mem_class, bytes, nullptr, "", "",
+                                        std::nullopt, stage.stage_id);
+        if (tb.found) {
+          floor += tb.ms;
+        } else if (is_measured_transfer_rate(speed.shared_ram_bytes_per_ms)) {
+          floor += bytes / speed.shared_ram_bytes_per_ms.value;
+        } else {
+          return 0.0;
+        }
+      }
+      break;
+    }
+    case Device::gpu:
+    case Device::cpu:
+      return 0.0;
+  }
+  if (stage.needs_sync && is_measured_fixed_cost(speed.sync_ms)) floor += speed.sync_ms.value;
+  return (std::isfinite(floor) && floor >= 0) ? floor : 0.0;
+}
+
 // Strictly diagnostic-only hardware roofline time for MeasuredTimeDiff
 // (compared_with = formula). NEVER used for ranking, gates, authorization, or
 // vetoing a stage.
 std::optional<double> stage_roofline_ms(const interfaces::WorkStage& stage, const DiagnosticPeakRates* peaks,
-                                        const SpeedTable& speed, int cpu_threads) {
+                                        const SpeedTable& speed,
+                                        const std::vector<LogicalMeasurementSeries>& series_index, int cpu_threads) {
   using Device = interfaces::WorkStage::Device;
   const double bytes = stage.bytes;
   const double flops = stage.flops;
@@ -542,7 +711,7 @@ std::optional<double> stage_roofline_ms(const interfaces::WorkStage& stage, cons
     case Device::pcie_d2h:
     case Device::disk:
     case Device::host_ram_stage:
-      return price_transfer_stage(stage, speed, -1, WorkPhase::prefill, nullptr);
+      return price_transfer_stage(stage, speed, series_index, -1, WorkPhase::prefill, nullptr);
   }
   return std::nullopt;
 }
@@ -649,13 +818,11 @@ void check_narrower_pass_diffs(std::vector<MeasuredTimeDiff>* out, const SpeedTa
                            const MeasuredStageSample& sample, const std::string& scope,
                            const std::string& cid, std::optional<int> pass_pos, const std::string& stage_label) {
   if (!out) return;
-  if (sample.is_proven_conservative_bound) return;
   if (sample.min_rows <= 0 || sample.min_rows != sample.max_rows) return;
   if (sample.sample_count < 2 || !finite_positive(sample.ms)) return;
   if (sample.kernel.empty() || sample.timing_boundary.empty()) return;
   for (const auto& other : speed.measured_stage_ms) {
     if (&other == &sample) continue;
-    if (other.is_proven_conservative_bound) continue;
     if (other.min_rows <= 0 || other.min_rows != other.max_rows) continue;
     if (other.min_rows == sample.min_rows) continue;
     if (other.sample_count < 2 || !finite_positive(other.ms)) continue;
@@ -737,23 +904,18 @@ void emit_work_contradiction(std::vector<MeasuredTimeDiff>* out, const std::stri
   out->push_back(std::move(d));
 }
 
-std::string fmt_work_num(double v) {
-  char buf[48];
-  std::snprintf(buf, sizeof(buf), "%.6g", v);
-  return buf;
-}
-
 // Resolves a stage's measured point or two-rule monotonic upper bound ONLY
-// within a typed MeasurementSeries whose fixed inputs (phase, device,
-// precision, kernel, placement, timing_boundary, layer, cpu_threads, and fixed
-// row count or fixed context_pos) match the stage and pass exactly.
-// If ANY pair inside a MeasurementSeries breaks rule (a) or rule (b), the
-// whole series' domain assumption is broken so it yields NO inferred bounds
-// (while exact observed points inside that series remain valid for exact
-// execution, and MeasuredTimeDiff stays emitted).
-WorkBoundResult resolve_stage_work_bound(const SpeedTable& speed, const interfaces::WorkStage& stage, double w,
-                                         WorkPhase phase, const std::string& pkey, int layer_index, int cpu_threads,
-                                         int query_rows, int query_ctx_lo, int query_ctx_hi,
+// within the single merged LogicalMeasurementSeries whose fixed inputs
+// (phase, device, precision, kernel, placement, timing_boundary, layer,
+// cpu_threads, and fixed row count or fixed context_pos) match the stage and
+// pass exactly. If ANY pair across identically-keyed MeasurementSeries entries
+// breaks rule (a) or rule (b), the whole logical series yields NO inferred
+// bounds (while exact observed points remain valid for exact execution, and
+// MeasuredTimeDiff stays emitted).
+WorkBoundResult resolve_stage_work_bound(const std::vector<LogicalMeasurementSeries>& series_index,
+                                         const interfaces::WorkStage& stage, double w, WorkPhase phase,
+                                         const std::string& pkey, int layer_index, int cpu_threads, int query_rows,
+                                         int query_ctx_lo, int query_ctx_hi,
                                          std::vector<MeasuredTimeDiff>* diffs_out, const std::string& scope,
                                          const std::string& cid, std::optional<int> pass_pos) {
   WorkBoundResult exact_res;
@@ -764,124 +926,53 @@ WorkBoundResult resolve_stage_work_bound(const SpeedTable& speed, const interfac
   auto work_near = [](double a, double b) {
     return std::fabs(a - b) <= 1e-12 * std::max(1.0, b);
   };
-  for (const auto& ms : speed.measurement_series) {
-    if (!series_matches_scope(ms, stage, phase, pkey, layer_index, cpu_threads, query_rows, query_ctx_lo)) {
+  for (const auto& ls : series_index) {
+    if (!series_matches_scope(ls, stage, phase, pkey, layer_index, cpu_threads, query_rows, query_ctx_lo)) {
       continue;
     }
-    std::vector<const MeasurementSeries::Point*> raw;
-    for (const auto& pt : ms.points) {
-      if (!(pt.work > 0) || !std::isfinite(pt.ms) || pt.ms < 0) continue;
-      if (ms.varies == MeasurementSeries::Varies::rows) {
-        if (pt.rows <= 0 || pt.context_pos != ms.fixed_context_pos) continue;
-      } else {
-        if (pt.rows != ms.fixed_rows || pt.context_pos < 0 || pt.context_length < 0) continue;
-      }
-      raw.push_back(&pt);
-    }
-    if (raw.empty()) continue;
+    if (ls.raw.empty()) continue;
     any_series = true;
-    std::sort(raw.begin(), raw.end(), [](const MeasurementSeries::Point* a, const MeasurementSeries::Point* b) {
-      if (a->work != b->work) return a->work < b->work;
-      return a->ms > b->ms;
-    });
-    std::vector<const MeasurementSeries::Point*> pts;
-    bool series_broken = false;
-    for (const auto* p : raw) {
-      if (!pts.empty() && work_near(p->work, pts.back()->work)) {
-        if (std::fabs(p->ms - pts.back()->ms) > 1e-12) {
-          series_broken = true;
-          emit_work_contradiction(diffs_out, scope, cid, pass_pos, stage.stage_id, *p, *pts.back(),
-                                  pts.back()->ms > 0 ? (p->ms / pts.back()->ms) : 0.0);
-        }
-        continue;
-      }
-      pts.push_back(p);
+    if (ls.broken) any_broken = true;
+    for (const auto& c : ls.contradictions) {
+      emit_work_contradiction(diffs_out, scope, cid, pass_pos, stage.stage_id, c.lo, c.hi, c.ratio);
     }
-    const size_t m = pts.size();
-    for (size_t i = 0; i < m; ++i) {
-      for (size_t j = i + 1; j < m; ++j) {
-        const auto& lo = *pts[i];
-        const auto& hi = *pts[j];
-        const double rate_lo = lo.ms / lo.work;
-        const double rate_hi = hi.ms / hi.work;
-        const bool breaks_a = hi.ms < lo.ms - 1e-12;
-        const bool breaks_b = rate_hi > rate_lo * (1.0 + 1e-12);
-        if (breaks_a || breaks_b) {
-          series_broken = true;
-          const double ratio =
-              breaks_a ? (lo.ms > 0 ? hi.ms / lo.ms : 0.0) : (rate_lo > 0 ? rate_hi / rate_lo : 0.0);
-          emit_work_contradiction(diffs_out, scope, cid, pass_pos, stage.stage_id, lo, hi, ratio);
-        }
-      }
-    }
-    if (series_broken) any_broken = true;
     // Exact observed point in this series stays usable for its exact execution
     // even when other points in the series break monotonicity/amortization.
-    for (const auto* p : raw) {
-      const bool shape_exact = (ms.varies == MeasurementSeries::Varies::rows)
-                                   ? (p->rows == query_rows && p->context_pos == query_ctx_lo)
-                                   : (p->rows == query_rows && p->context_pos == query_ctx_lo &&
-                                      (p->context_length <= 0 || p->context_length == query_ctx_lo ||
-                                       p->context_length == query_ctx_hi));
-      if (shape_exact && work_near(p->work, w)) {
-        if (!exact_res.found || p->ms > exact_res.ms) {
+    for (const auto& p : ls.raw) {
+      const bool shape_exact = (ls.varies == MeasurementSeries::Varies::rows)
+                                   ? (p.rows == query_rows && p.context_pos == query_ctx_lo)
+                                   : (p.rows == query_rows && p.context_pos == query_ctx_lo &&
+                                      (p.context_length <= 0 || p.context_length == query_ctx_lo ||
+                                       p.context_length == query_ctx_hi));
+      if (shape_exact && work_near(p.work, w)) {
+        if (!exact_res.found || p.ms > exact_res.ms) {
           exact_res.has_series = true;
-          exact_res.series_broken = series_broken;
+          exact_res.series_broken = ls.broken;
           exact_res.found = true;
           exact_res.is_bound = false;
-          exact_res.ms = p->ms;
-          exact_res.work = p->work;
-          exact_res.sample_count = p->sample_count;
-          exact_res.spread_ms = p->spread_ms;
+          exact_res.ms = p.ms;
+          exact_res.work = p.work;
+          exact_res.sample_count = p.sample_count;
+          exact_res.spread_ms = p.spread_ms;
         }
       }
     }
-    if (series_broken) continue;  // whole broken series gives NO inferred bounds
-    WorkBoundResult cand;
-    cand.has_series = true;
-    if (w < pts.front()->work) {
+    if (ls.broken) continue;  // whole broken series gives NO inferred bounds
+    const TwoRuleSeriesBound b = evaluate_two_rule_series_bound(ls, w);
+    if (b.ok) {
+      WorkBoundResult cand;
+      cand.has_series = true;
       cand.found = true;
       cand.is_bound = true;
-      cand.ms = pts.front()->ms;
-      cand.work = pts.front()->work;
-      cand.linear_interp_ms = 0.0;
-      cand.bound_from_samples = "rule(a) from series point w=" + fmt_work_num(pts.front()->work) + " (" +
-                                fmt_work_num(pts.front()->ms) + " ms)";
-      cand.sample_count = pts.front()->sample_count;
-      cand.spread_ms = pts.front()->spread_ms;
-    } else if (w > pts.back()->work) {
-      cand.found = true;
-      cand.is_bound = true;
-      cand.ms = pts.back()->ms * (w / pts.back()->work);
-      cand.work = pts.back()->work;
-      cand.linear_interp_ms = 0.0;
-      cand.bound_from_samples = "rule(b) from series point w=" + fmt_work_num(pts.back()->work) + " (" +
-                                fmt_work_num(pts.back()->ms) + " ms)";
-      cand.sample_count = pts.back()->sample_count;
-      cand.spread_ms = pts.back()->spread_ms;
-    } else {
-      for (size_t k = 0; k + 1 < m; ++k) {
-        if (pts[k]->work < w && w < pts[k + 1]->work) {
-          const auto& lo = *pts[k];
-          const auto& hi = *pts[k + 1];
-          const double bound_a = hi.ms;
-          const double bound_b = lo.ms * (w / lo.work);
-          cand.found = true;
-          cand.is_bound = true;
-          cand.ms = std::min(bound_a, bound_b);
-          cand.work = (bound_b < bound_a) ? lo.work : hi.work;
-          cand.linear_interp_ms = lo.ms + (hi.ms - lo.ms) * ((w - lo.work) / (hi.work - lo.work));
-          cand.bound_from_samples = std::string(bound_b < bound_a ? "rule(b)" : "rule(a)") + " over [" +
-                                    fmt_work_num(lo.work) + " (" + fmt_work_num(lo.ms) + " ms), " +
-                                    fmt_work_num(hi.work) + " (" + fmt_work_num(hi.ms) + " ms)]";
-          cand.sample_count = (bound_b < bound_a) ? lo.sample_count : hi.sample_count;
-          cand.spread_ms = (bound_b < bound_a) ? lo.spread_ms : hi.spread_ms;
-          break;
-        }
+      cand.ms = b.bound_ms;
+      cand.work = w;
+      cand.linear_interp_ms = b.linear_interp_ms;
+      cand.bound_from_samples = b.basis;
+      cand.sample_count = b.sample_count;
+      cand.spread_ms = b.spread_ms;
+      if (!bound_res.found || cand.ms < bound_res.ms) {
+        bound_res = std::move(cand);
       }
-    }
-    if (cand.found && (!bound_res.found || cand.ms < bound_res.ms)) {
-      bound_res = std::move(cand);
     }
   }
   if (exact_res.found) {
@@ -908,6 +999,7 @@ struct ScheduleResult {
 
 struct Scheduler {
   const SpeedTable* speed = nullptr;
+  const std::vector<LogicalMeasurementSeries>* series_index = nullptr;
   const DiagnosticPeakRates* peaks = nullptr;
   const std::string* candidate_id = nullptr;
   const std::string* scope = nullptr;
@@ -1163,8 +1255,8 @@ struct Scheduler {
           const auto& st = *items[size_t(n)].stage;
           if (st.bytes > 0 || st.flops > 0 || !st.cpu_items.empty()) any_work = true;
           if (st.device != Device::gpu && st.device != Device::cpu) {
-            const std::optional<double> tfloor = price_transfer_stage(st, *speed, rep.layer, phase, nullptr);
-            if (tfloor && sample->ms < *tfloor - 1e-9) {
+            const double tfloor = transfer_bus_floor_ms(st, *speed, *series_index);
+            if (tfloor > 0 && sample->ms < tfloor - 1e-9) {
               if (fail) *fail = "physics contradiction: measured block faster than transfer bus floor";
               return false;
             }
@@ -1220,7 +1312,8 @@ struct Scheduler {
         double formula_sum = 0;
         bool formula_ok = true;
         for (int n : wm.nodes) {
-          const std::optional<double> f = stage_roofline_ms(*items[size_t(n)].stage, peaks, *speed, cpu_threads);
+          const std::optional<double> f =
+              stage_roofline_ms(*items[size_t(n)].stage, peaks, *speed, *series_index, cpu_threads);
           if (!f) {
             formula_ok = false;
             break;
@@ -1244,7 +1337,7 @@ struct Scheduler {
       const int clo = it.ctx_lo, chi = it.ctx_hi == it.ctx_lo ? it.ctx_lo + 1 : it.ctx_hi;
       const double w = stage_work(st);
       const WorkBoundResult wb =
-          resolve_stage_work_bound(*speed, st, w, phase, pkey, it.layer, cpu_threads, match_rows, clo, chi,
+          resolve_stage_work_bound(*series_index, st, w, phase, pkey, it.layer, cpu_threads, match_rows, clo, chi,
                                    measured_time_diffs, *scope, *candidate_id, it.ctx_lo);
       const MeasuredStageSample* sample =
           wb.found ? nullptr : find_sample(*speed, st, phase, pkey, clo, chi, match_rows, it.layer, cpu_threads);
@@ -1260,8 +1353,8 @@ struct Scheduler {
           return false;
         }
         if (st.device != Device::gpu && st.device != Device::cpu) {
-          const std::optional<double> tfloor = price_transfer_stage(st, *speed, it.layer, phase, nullptr);
-          if (tfloor && measured_or_bound_ms < *tfloor - 1e-9) {
+          const double tfloor = transfer_bus_floor_ms(st, *speed, *series_index);
+          if (tfloor > 0 && measured_or_bound_ms < tfloor - 1e-9) {
             *fail = "physics contradiction: measured transfer faster than bus floor (stage " + st.stage_id +
                     ", layer " + std::to_string(it.layer) + ")";
             return false;
@@ -1280,7 +1373,7 @@ struct Scheduler {
         const int diag_cnt = wb.found ? wb.sample_count : sample->sample_count;
         const double diag_spread = wb.found ? wb.spread_ms : sample->spread_ms;
         if (peaks) {
-          if (const std::optional<double> roof = stage_roofline_ms(st, peaks, *speed, cpu_threads)) {
+          if (const std::optional<double> roof = stage_roofline_ms(st, peaks, *speed, *series_index, cpu_threads)) {
             emit_measured_time_diff(measured_time_diffs, *scope, *candidate_id, it.ctx_lo, st.stage_id, *roof,
                                     measured_or_bound_ms, diag_cnt, diag_spread);
           }
@@ -1308,9 +1401,23 @@ struct Scheduler {
             wb.series_broken ? "MeasurementSeries invalidated by rule (a)/(b) contradiction" : nullptr);
         return false;
       } else {
-        // Transfer stages take bytes / measured_transfer_rate + measured fixed costs.
-        const std::optional<double> t = price_transfer_stage(st, *speed, it.layer, phase, fail);
+        // Transfer stages take exact measurement or two-rule transfer bound +
+        // measured fixed costs.
+        TransferLookupResult tb;
+        const std::optional<double> t = price_transfer_stage(st, *speed, *series_index, it.layer, phase, fail, &tb,
+                                                             measured_time_diffs, scope, candidate_id, it.ctx_lo);
         if (!t) return false;
+        if (tb.is_bound) {
+          OffloadCandidate::StageTimeBound sb;
+          sb.stage_id = st.stage_id;
+          sb.layer_index = it.layer;
+          sb.kernel = st.kernel;
+          sb.work = st.bytes;
+          sb.bound_ms = tb.ms;
+          sb.linear_interp_ms = tb.linear_interp_ms;
+          sb.bound_from_samples = tb.bound_from_samples;
+          stage_time_bounds.push_back(std::move(sb));
+        }
         dur = *t;
       }
       (void)est;
@@ -1752,8 +1859,8 @@ bool build_graph(const std::vector<ChunkView>& chunks, bool vertical, std::strin
 
 PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const Placement& placement,
                         const std::optional<int>& buffer_count, const SpeedTable& speed,
-                        const DiagnosticPeakRates* peaks, WorkPhase phase, const std::string& candidate_id,
-                        const std::string& scope, int cpu_threads,
+                        const std::vector<LogicalMeasurementSeries>& series_index, const DiagnosticPeakRates* peaks,
+                        WorkPhase phase, const std::string& candidate_id, const std::string& scope, int cpu_threads,
                         std::vector<MeasuredTimeDiff>* measured_time_diffs) {
   PhasePrice out;
   if (chunks.empty()) {
@@ -1778,6 +1885,7 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const Placement& p
   }
   Scheduler sch;
   sch.speed = &speed;
+  sch.series_index = &series_index;
   sch.peaks = peaks;
   sch.candidate_id = &candidate_id;
   sch.scope = &scope;
@@ -1840,16 +1948,18 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const Placement& p
     out.reason = sched.fail;
     return out;
   }
-  // Whole-pass wall measurement matching the FULL execution of this pass
-  // replaces the pass's scheduled steps ONCE (measured truth wins — whether the
-  // wall measurement is slower or faster than the step sum). The
-  // combined_steps MeasuredTimeDiff diagnostic is still recorded whenever
-  // sample_count >= 2 and |sched.ms - s.ms| > spread.
+  // Whole-pass wall measurement matching the EXACT interval and COMPLETE stage
+  // signature of this pass replaces the pass's scheduled steps ONCE (measured
+  // truth wins — whether slower or faster than the step sum), unless it is
+  // shorter than the pass's measured transfer-bus floor (physics contradiction:
+  // rejected, MeasuredTimeDiff recorded, never authorized). The combined_steps
+  // MeasuredTimeDiff diagnostic is recorded whenever sample_count >= 2 and
+  // |sched.ms - s.ms| > spread (and unconditionally on physics contradiction).
   std::optional<double> wall_ms;
   auto pass_covers_all_items = [&](const MeasuredStageSample& s) {
     if (s.covered_stages.size() != g.items.size() || s.covered_stages.empty()) return false;
-    if (!s.covered_devices.empty() && s.covered_devices.size() != s.covered_stages.size()) return false;
-    if (!s.covered_kernels.empty() && s.covered_kernels.size() != s.covered_stages.size()) return false;
+    if (s.covered_devices.size() != s.covered_stages.size()) return false;
+    if (s.covered_kernels.size() != s.covered_stages.size()) return false;
     struct StageSig {
       std::string id;
       interfaces::WorkStage::Device dev;
@@ -1858,18 +1968,18 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const Placement& p
     std::vector<StageSig> need;
     need.reserve(g.items.size());
     for (const auto& it : g.items) {
+      if (it.stage->stage_id.empty() || it.stage->kernel.empty()) return false;
       need.push_back({it.stage->stage_id, it.stage->device, it.stage->kernel});
     }
     std::vector<char> matched(need.size(), 0);
     for (size_t i = 0; i < s.covered_stages.size(); ++i) {
+      if (s.covered_stages[i].empty() || s.covered_kernels[i].empty()) return false;
       bool ok = false;
       for (size_t j = 0; j < need.size(); ++j) {
         if (matched[j]) continue;
         if (need[j].id != s.covered_stages[i]) continue;
-        if (!s.covered_devices.empty() && need[j].dev != s.covered_devices[i]) continue;
-        if (!s.covered_kernels.empty()) {
-          if (s.covered_kernels[i].empty() || need[j].kern != s.covered_kernels[i]) continue;
-        }
+        if (need[j].dev != s.covered_devices[i]) continue;
+        if (need[j].kern != s.covered_kernels[i]) continue;
         matched[j] = 1;
         ok = true;
         break;
@@ -1880,6 +1990,7 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const Placement& p
   };
   bool any_pass_work = false;
   double pass_ram_bytes = 0;
+  double floor_h2d = 0, floor_d2h = 0, floor_disk = 0, floor_host = 0;
   for (const auto& it : g.items) {
     if (it.stage->bytes > 0 || it.stage->flops > 0 || !it.stage->cpu_items.empty()) any_pass_work = true;
     if (stage_uses_ram(it.stage->device)) {
@@ -1889,7 +2000,34 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const Placement& p
         pass_ram_bytes += it.stage->bytes;
       }
     }
+    using Device = interfaces::WorkStage::Device;
+    const double st_floor = transfer_bus_floor_ms(*it.stage, speed, series_index);
+    if (it.stage->device == Device::pcie_h2d) floor_h2d += st_floor;
+    else if (it.stage->device == Device::pcie_d2h) floor_d2h += st_floor;
+    else if (it.stage->device == Device::disk) floor_disk += st_floor;
+    else if (it.stage->device == Device::host_ram_stage) floor_host += st_floor;
   }
+  const double floor_ram =
+      (pass_ram_bytes > 0 && is_measured_transfer_rate(speed.shared_ram_bytes_per_ms))
+          ? (pass_ram_bytes / speed.shared_ram_bytes_per_ms.value)
+          : 0.0;
+  const double pass_transfer_floor = std::max({floor_h2d, floor_d2h, floor_disk, floor_host, floor_ram});
+  auto emit_pass_diff = [&](const MeasuredStageSample& s) {
+    if (!measured_time_diffs) return;
+    MeasuredTimeDiff d;
+    d.compared_with = MeasuredTimeDiff::ComparedWith::combined_steps;
+    d.scope = scope;
+    d.candidate_id = candidate_id;
+    d.pass_pos = sch.phase_ctx;
+    d.stage_id = "pass";
+    d.formula_ms = sched.ms;
+    d.measured_ms = s.ms;
+    d.ratio = sched.ms > 0 ? s.ms / sched.ms : 0.0;
+    d.spread_ms = s.spread_ms;
+    d.sample_count = s.sample_count;
+    d.has_enough_samples = s.sample_count >= 2;
+    measured_time_diffs->push_back(std::move(d));
+  };
   for (const auto& s : speed.measured_stage_ms) {
     if (s.placement_id != pkey || !std::isfinite(s.ms) || s.ms < 0) continue;
     if (s.phase != phase) continue;
@@ -1903,39 +2041,29 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const Placement& p
         }
       }
       if (used) continue;
-      const int width = chunks.front().rows;
-      if (!sample_matches_scope(s, sch.phase_ctx, sch.phase_ctx + sch.total_rows, width)) continue;
+      const int match_rows = (chunks.size() == 1) ? chunks.front().rows : sch.total_rows;
+      const int ctx_lo = chunks.front().ctx_lo;
+      const int ctx_hi = chunks.back().ctx_hi;
+      if (!sample_matches_scope(s, ctx_lo, ctx_hi, match_rows)) continue;
       if (s.cpu_threads != cpu_threads) continue;
       if (s.kernel.empty()) continue;
       if (!pass_covers_all_items(s)) continue;
       if (any_pass_work && !(s.ms > 0)) {
+        emit_pass_diff(s);
         out.reason = "physics contradiction: measured whole pass reports zero time for nonzero work";
         return out;
       }
-      if (pass_ram_bytes > 0 && is_measured_transfer_rate(speed.shared_ram_bytes_per_ms)) {
-        const double floor_ram = pass_ram_bytes / speed.shared_ram_bytes_per_ms.value;
-        if (s.ms < floor_ram - 1e-9) {
-          out.reason = "physics contradiction: measured whole pass faster than RAM bus floor";
-          return out;
-        }
+      if (pass_transfer_floor > 0 && s.ms < pass_transfer_floor - 1e-9) {
+        emit_pass_diff(s);
+        out.reason = (floor_ram >= pass_transfer_floor - 1e-12 && floor_ram > 0 &&
+                      std::max({floor_h2d, floor_d2h, floor_disk, floor_host}) < floor_ram - 1e-12)
+                         ? "physics contradiction: measured whole pass faster than RAM bus floor"
+                         : "physics contradiction: measured whole pass faster than transfer bus floor";
+        return out;
       }
       const double spread = s.spread_ms > 0 ? s.spread_ms : 0.0;
       if (s.sample_count >= 2 && std::fabs(sched.ms - s.ms) > spread) {
-        if (measured_time_diffs) {
-          MeasuredTimeDiff d;
-          d.compared_with = MeasuredTimeDiff::ComparedWith::combined_steps;
-          d.scope = scope;
-          d.candidate_id = candidate_id;
-          d.pass_pos = sch.phase_ctx;
-          d.stage_id = "pass";
-          d.formula_ms = sched.ms;
-          d.measured_ms = s.ms;
-          d.ratio = sched.ms > 0 ? s.ms / sched.ms : 0.0;
-          d.spread_ms = s.spread_ms;
-          d.sample_count = s.sample_count;
-          d.has_enough_samples = true;
-          measured_time_diffs->push_back(std::move(d));
-        }
+        emit_pass_diff(s);
       }
       wall_ms = wall_ms ? std::max(*wall_ms, s.ms) : s.ms;
     }
@@ -1956,7 +2084,9 @@ struct SwitchPrice {
   bool proven = false;  // measured elapsed time, proven bound, or explicit zero move
 };
 
-SwitchPrice price_switch(const PlacementChangeQuote& e, const SpeedTable& speed) {
+SwitchPrice price_switch(const PlacementChangeQuote& e, const SpeedTable& speed,
+                         const std::vector<LogicalMeasurementSeries>& series_index,
+                         std::vector<MeasuredTimeDiff>* diffs_out, const std::string& candidate_id) {
   SwitchPrice out;
   if (!e.feasible) {
     out.reason = "switch not feasible: L2 proved no legal move";
@@ -2009,19 +2139,22 @@ SwitchPrice price_switch(const PlacementChangeQuote& e, const SpeedTable& speed)
     const double m = *e.measured_elapsed_ms;
     double floor = 0;
     bool floor_known = false;
-    auto add_pcie_floor = [&](uint64_t bytes, bool h2d) {
+    auto add_pcie_floor = [&](uint64_t bytes, bool h2d, HostMemoryClass mem_class) {
       if (bytes == 0) return;
-      const SpeedTableValue rate = speed.pcie.at(h2d, true, double(bytes));
-      if (!is_measured_transfer_rate(rate)) return;
-      floor += double(bytes) / rate.value;
+      const auto dev = h2d ? interfaces::WorkStage::Device::pcie_h2d : interfaces::WorkStage::Device::pcie_d2h;
+      const TransferLookupResult tb =
+          resolve_transfer_work_bound(series_index, dev, mem_class, double(bytes), nullptr, "switch", candidate_id,
+                                      std::nullopt, h2d ? "switch_h2d" : "switch_d2h");
+      if (!tb.found) return;
+      floor += tb.ms;
       floor_known = true;
       if (is_measured_fixed_cost(speed.copy_start_ms)) floor += speed.copy_start_ms.value;
     };
-    add_pcie_floor(*e.download_bytes, false);
-    add_pcie_floor(*e.upload_bytes, true);
+    add_pcie_floor(*e.download_bytes, false, e.download_memory_class);
+    add_pcie_floor(*e.upload_bytes, true, e.upload_memory_class);
     if (!e.kv_stays_in_place) {
-      add_pcie_floor(*e.kv_download_bytes, false);
-      add_pcie_floor(*e.kv_upload_bytes, true);
+      add_pcie_floor(*e.kv_download_bytes, false, e.kv_download_memory_class);
+      add_pcie_floor(*e.kv_upload_bytes, true, e.kv_upload_memory_class);
       if (*e.kv_staging_bytes > 0 && is_measured_transfer_rate(speed.shared_ram_bytes_per_ms)) {
         floor += double(*e.kv_staging_bytes) / speed.shared_ram_bytes_per_ms.value;
         floor_known = true;
@@ -2055,18 +2188,24 @@ SwitchPrice price_switch(const PlacementChangeQuote& e, const SpeedTable& speed)
   const struct Dir {
     uint64_t bytes;
     bool h2d;
+    HostMemoryClass mem_class;
     const char* what;
-  } dirs[] = {{*e.download_bytes, false, "download"}, {*e.upload_bytes, true, "upload"}};
+  } dirs[] = {{*e.download_bytes, false, e.download_memory_class, "download"},
+              {*e.upload_bytes, true, e.upload_memory_class, "upload"}};
   for (const auto& d : dirs) {
     if (d.bytes == 0) continue;
-    const SpeedTableValue rate = speed.pcie.at(d.h2d, true, double(d.bytes));
-    if (!is_measured_transfer_rate(rate)) {
-      out.reason = std::string("unmeasured scope: switch ") + (d.h2d ? "pcie_h2d" : "pcie_d2h") +
-                   " (pinned, bytes=" + fmt_scope_num(double(d.bytes)) + ") for " + d.what;
+    const auto dev = d.h2d ? interfaces::WorkStage::Device::pcie_h2d : interfaces::WorkStage::Device::pcie_d2h;
+    const TransferLookupResult tb = resolve_transfer_work_bound(series_index, dev, d.mem_class, double(d.bytes),
+                                                                diffs_out, "switch", candidate_id, std::nullopt, d.what);
+    if (!tb.found) {
+      out.reason = std::string("unmeasured scope: switch ") + (d.h2d ? "pcie_h2d" : "pcie_d2h") + " (" +
+                   (d.mem_class == HostMemoryClass::pinned ? "pinned" : "pageable") +
+                   ", bytes=" + fmt_scope_num(double(d.bytes)) + ") for " + d.what +
+                   (tb.series_broken ? " (MeasurementSeries invalidated by rule (a)/(b) contradiction)" : "");
       return out;
     }
     out.has_estimates = true;
-    out.ms += double(d.bytes) / rate.value;
+    out.ms += tb.ms;
     if (!is_measured_fixed_cost(speed.copy_start_ms)) {
       out.reason = "unmeasured scope: switch fixed cost copy_start_ms";
       return out;
@@ -2077,18 +2216,25 @@ SwitchPrice price_switch(const PlacementChangeQuote& e, const SpeedTable& speed)
     const struct KDir {
       uint64_t bytes;
       bool h2d;
+      HostMemoryClass mem_class;
       const char* what;
-    } kdirs[] = {{*e.kv_download_bytes, false, "kv_download"}, {*e.kv_upload_bytes, true, "kv_upload"}};
+    } kdirs[] = {{*e.kv_download_bytes, false, e.kv_download_memory_class, "kv_download"},
+                 {*e.kv_upload_bytes, true, e.kv_upload_memory_class, "kv_upload"}};
     for (const auto& d : kdirs) {
       if (d.bytes == 0) continue;
-      const SpeedTableValue rate = speed.pcie.at(d.h2d, true, double(d.bytes));
-      if (!is_measured_transfer_rate(rate)) {
-        out.reason = std::string("unmeasured scope: switch ") + (d.h2d ? "pcie_h2d" : "pcie_d2h") +
-                     " (pinned, bytes=" + fmt_scope_num(double(d.bytes)) + ") for " + d.what;
+      const auto dev = d.h2d ? interfaces::WorkStage::Device::pcie_h2d : interfaces::WorkStage::Device::pcie_d2h;
+      const TransferLookupResult tb = resolve_transfer_work_bound(series_index, dev, d.mem_class, double(d.bytes),
+                                                                  diffs_out, "switch", candidate_id, std::nullopt,
+                                                                  d.what);
+      if (!tb.found) {
+        out.reason = std::string("unmeasured scope: switch ") + (d.h2d ? "pcie_h2d" : "pcie_d2h") + " (" +
+                     (d.mem_class == HostMemoryClass::pinned ? "pinned" : "pageable") +
+                     ", bytes=" + fmt_scope_num(double(d.bytes)) + ") for " + d.what +
+                     (tb.series_broken ? " (MeasurementSeries invalidated by rule (a)/(b) contradiction)" : "");
         return out;
       }
       out.has_estimates = true;
-      out.ms += double(d.bytes) / rate.value;
+      out.ms += tb.ms;
       if (!is_measured_fixed_cost(speed.copy_start_ms)) {
         out.reason = "unmeasured scope: switch fixed cost copy_start_ms";
         return out;
@@ -2147,7 +2293,8 @@ struct DecodePrice {
 // Validates that passes cover the EXACT prompt span [base, base + rows) with
 // zero gaps, zero overlaps, and positive widths, then prices each pass's OWN
 // layers.
-PhasePrice price_prefill(const PhaseQuote& phase, const SpeedTable& speed, const DiagnosticPeakRates* peaks,
+PhasePrice price_prefill(const PhaseQuote& phase, const SpeedTable& speed,
+                         const std::vector<LogicalMeasurementSeries>& series_index, const DiagnosticPeakRates* peaks,
                          const std::string& candidate_id, int prompt_rows, int reused_prefix, bool decode_runs,
                          int cpu_threads, std::vector<MeasuredTimeDiff>* measured_time_diffs) {
   PhasePrice out;
@@ -2243,14 +2390,15 @@ PhasePrice price_prefill(const PhaseQuote& phase, const SpeedTable& speed, const
     const PassWorkQuote& pass = phase.passes[k];
     chunks.push_back({pass.context_pos, pass.context_pos + pass.rows, pass.rows, &pass.layers, int(k)});
   }
-  return price_chunks(chunks, phase.placement, phase.buffer_count, speed, peaks, WorkPhase::prefill, candidate_id,
-                      "prefill", cpu_threads, measured_time_diffs);
+  return price_chunks(chunks, phase.placement, phase.buffer_count, speed, series_index, peaks, WorkPhase::prefill,
+                      candidate_id, "prefill", cpu_threads, measured_time_diffs);
 }
 
 // Validates that decode intervals cover the EXACT decode span
 // [base, base + remaining) with zero gaps and overlaps, then prices each
 // interval's round directly from its own layers.
-DecodePrice price_decode(const PhaseQuote& phase, const SpeedTable& speed, const DiagnosticPeakRates* peaks,
+DecodePrice price_decode(const PhaseQuote& phase, const SpeedTable& speed,
+                          const std::vector<LogicalMeasurementSeries>& series_index, const DiagnosticPeakRates* peaks,
                           const std::string& candidate_id, int remaining_decode_tokens, int decode_base,
                           int cpu_threads, std::vector<MeasuredTimeDiff>* measured_time_diffs) {
   DecodePrice out;
@@ -2332,8 +2480,8 @@ DecodePrice price_decode(const PhaseQuote& phase, const SpeedTable& speed, const
   for (size_t j = 0; j < phase.decode_intervals.size(); ++j) {
     const DecodeIntervalQuote& iv = phase.decode_intervals[j];
     const ChunkView chunk{iv.context_begin, iv.context_end, iv.decode_rows, &iv.layers, int(j)};
-    PhasePrice round = price_chunks({chunk}, phase.placement, phase.buffer_count, speed, peaks, WorkPhase::decode,
-                                    candidate_id, "decode", cpu_threads, measured_time_diffs);
+    PhasePrice round = price_chunks({chunk}, phase.placement, phase.buffer_count, speed, series_index, peaks,
+                                    WorkPhase::decode, candidate_id, "decode", cpu_threads, measured_time_diffs);
     if (!round.ok) {
       out.reason = round.reason;
       return out;
@@ -2413,6 +2561,7 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
     return {};
   }
 
+  const std::vector<LogicalMeasurementSeries> series_index = build_measurement_series_index(in.speed);
   std::vector<OffloadCandidate> priced;
   for (const CandidateQuote& q : in.candidates) {
     const std::string& id = q.candidate_id.empty() ? std::string("<unnamed>") : q.candidate_id;
@@ -2485,9 +2634,12 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
     // execution authorization just like any other formula estimate.
     if (!routing_ok) has_estimates = true;
     const DiagnosticPeakRates* diag_peaks = in.diagnostic_peaks ? &*in.diagnostic_peaks : nullptr;
+    std::vector<MeasuredTimeDiff> local_diffs;
+    std::vector<MeasuredTimeDiff>* diffs_sink = measured_time_diffs ? measured_time_diffs : &local_diffs;
+    const size_t diffs_before_prefill = diffs_sink->size();
     double current_to_prefill_ms = 0;
     if (q.current_to_prefill) {
-      SwitchPrice s = price_switch(*q.current_to_prefill, in.speed);
+      SwitchPrice s = price_switch(*q.current_to_prefill, in.speed, series_index, diffs_sink, q.candidate_id);
       if (!s.ok) {
         refuse(id, s.reason);
         continue;
@@ -2496,11 +2648,9 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
       has_estimates = has_estimates || s.has_estimates;
       all_proven = all_proven && s.proven;
     }
-    std::vector<MeasuredTimeDiff> local_diffs;
-    std::vector<MeasuredTimeDiff>* diffs_sink = measured_time_diffs ? measured_time_diffs : &local_diffs;
-    const size_t diffs_before_prefill = diffs_sink->size();
-    PhasePrice pre = price_prefill(q.prefill, in.speed, diag_peaks, q.candidate_id, in.request_work.prompt_rows,
-                                   in.request_work.reused_prefix, decode_runs, in.cpu_threads, diffs_sink);
+    PhasePrice pre = price_prefill(q.prefill, in.speed, series_index, diag_peaks, q.candidate_id,
+                                   in.request_work.prompt_rows, in.request_work.reused_prefix, decode_runs,
+                                   in.cpu_threads, diffs_sink);
     if (!pre.ok) {
       refuse(id, pre.reason);
       continue;
@@ -2509,7 +2659,7 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
     all_proven = all_proven && pre.all_proven;
     double prefill_to_decode_ms = 0;
     if (run_prefill_to_decode && q.prefill_to_decode) {
-      SwitchPrice s2 = price_switch(*q.prefill_to_decode, in.speed);
+      SwitchPrice s2 = price_switch(*q.prefill_to_decode, in.speed, series_index, diffs_sink, q.candidate_id);
       if (!s2.ok) {
         refuse(id, s2.reason);
         continue;
@@ -2520,7 +2670,8 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
     }
     DecodePrice dec;
     if (decode_runs) {
-      dec = price_decode(q.decode, in.speed, diag_peaks, q.candidate_id, in.request_work.remaining_decode_tokens,
+      dec = price_decode(q.decode, in.speed, series_index, diag_peaks, q.candidate_id,
+                         in.request_work.remaining_decode_tokens,
                          in.request_work.reused_prefix + in.request_work.prompt_rows, in.cpu_threads, diffs_sink);
       if (!dec.ok) {
         refuse(id, dec.reason);

@@ -33,15 +33,20 @@ struct SpeedTableValue {
   bool interpolated = false;
 };
 
+// Host memory class for PCIe and host staging transfers: pinned vs pageable.
+enum class HostMemoryClass { pinned = 0, pageable = 1 };
+
 // Which phase a staged sample prices: prefill passes or decode rounds. A
 // sample never crosses phases: a prefill sample never prices a decode round.
 enum class WorkPhase { prefill = 0, decode = 1 };
 
 // One staged sample for measured_stage_ms: the measured time of the step(s)
 // it declares, matched only where phase, device, precision, kernel,
-// placement, context range, rows range, timing boundary, execution shape
-// (rows, threads, dtype, kernel), covered devices/kernels, and layer all
-// agree. An empty kernel never matches anything.
+// placement, exact observed context/rows point, timing boundary, execution
+// shape (rows, threads, dtype, kernel), covered devices/kernels, and layer
+// all agree. An empty kernel never matches anything. Beyond an exact observed
+// point, ONLY a typed StageTimeBound derived from a MeasurementSeries can
+// authorize.
 struct MeasuredStageSample {
   WorkPhase phase = WorkPhase::prefill;
   flyx_dtype precision = FLYX_DT_BF16;
@@ -76,30 +81,28 @@ struct MeasuredStageSample {
   // for formula-vs-measurement diagnosis. With < 2 samples there is no bound.
   double spread_ms = 0;
   std::string scope;
-  // Proven conservative bound: an explicit proof that the stage (or block)
-  // completes within ms over [min_context_pos, max_context_pos] x
-  // [min_rows, max_rows], paired with a non-empty bound_from_samples stating the
-  // basis for the bound. Unbounded samples (or records missing
-  // is_proven_conservative_bound / bound_from_samples) never authorize a range:
-  // they match ONLY their single exact observed point (observed_* when set on
-  // a declared range, else when min == max on both context and rows).
-  bool is_proven_conservative_bound = false;
-  std::string bound_from_samples;
+  // Exact observed point coordinates when a sample declares a wider span: a
+  // flat MeasuredStageSample always matches ONLY its single exact observed
+  // point (observed_* when set, else when min == max on both context & rows).
   std::optional<int> observed_rows;
   std::optional<int> observed_context_pos;
   std::optional<int> observed_context_end;
 };
 
-// Typed 1D measurement series fixing EVERY timing input (phase, precision,
-// placement_id, device, kernel variant, timing_boundary, layer_index,
-// cpu_threads, and one of rows or context_pos) while letting exactly one size
-// variable vary (`varies = rows` or `context_length`). The two-rule bound
-// applies ONLY between points within the same compatible MeasurementSeries;
-// if ANY pair inside the series breaks rule (a) or rule (b), the whole series
-// yields NO inferred bounds (exact observed points remain valid for exact
-// execution, and MeasuredTimeDiff is still emitted).
+// Typed 1D measurement series fixing EVERY timing input while letting
+// exactly one size variable vary (`varies = rows`, `context_length`, or
+// `bytes`). For compute stages (`rows` / `context_length`), scope fixes phase,
+// precision, placement_id, device, kernel variant, timing_boundary,
+// layer_index, cpu_threads, and fixed_rows / fixed_context_pos. For transfer
+// stages (`bytes`), scope fixes transfer direction (`device`: pcie_h2d,
+// pcie_d2h, disk, host_ram_stage), `host_memory_class` (pinned vs pageable),
+// and optional `link_id`. All entries sharing identical scope keys merge into
+// ONE logical series and are validated together: if ANY pair violates rule (a)
+// or rule (b), the whole logical series yields NO inferred bounds (exact
+// observed points remain valid for exact execution, and MeasuredTimeDiff is
+// still emitted).
 struct MeasurementSeries {
-  enum class Varies { rows = 0, context_length = 1 };
+  enum class Varies { rows = 0, context_length = 1, bytes = 2 };
 
   struct Point {
     int rows = 0;            // exact row count observed
@@ -109,6 +112,7 @@ struct MeasurementSeries {
     double ms = 0;
     int sample_count = 0;
     double spread_ms = 0;
+    double bytes = 0;        // exact byte count observed (when varies == bytes)
   };
 
   Varies varies = Varies::rows;
@@ -116,12 +120,14 @@ struct MeasurementSeries {
   flyx_dtype precision = FLYX_DT_BF16;
   std::string placement_id;
   interfaces::WorkStage::Device device = interfaces::WorkStage::Device::gpu;
-  std::string kernel;           // non-empty exact kernel variant
-  std::string timing_boundary;  // non-empty stage_id
+  std::string kernel;           // non-empty exact kernel variant (compute series)
+  std::string timing_boundary;  // non-empty stage_id (compute series)
   int layer_index = -1;
   int cpu_threads = 1;
   int fixed_rows = 0;         // required exact row count when varies == context_length
   int fixed_context_pos = 0;  // required exact context_pos when varies == rows
+  HostMemoryClass host_memory_class = HostMemoryClass::pinned;  // transfer series memory class
+  std::string link_id;        // optional transfer device/link identity
   std::vector<Point> points;
 };
 
@@ -159,6 +165,56 @@ struct SpeedTable {
   SpeedTableValue sync_ms;
   SpeedTableValue graph_capture_ms;
 };
+
+// Rule (a)/(b) contradiction pair recorded while validating one logical series.
+struct SeriesContradiction {
+  MeasurementSeries::Point lo;
+  MeasurementSeries::Point hi;
+  double ratio = 0;
+};
+
+// One canonical logical measurement series per unique scope key (merging all
+// MeasurementSeries entries sharing that scope key, plus matching PcieRates
+// measurement points for PCIe transfer scopes) and validated together under
+// physical rules (a) and (b).
+struct LogicalMeasurementSeries {
+  MeasurementSeries::Varies varies = MeasurementSeries::Varies::rows;
+  WorkPhase phase = WorkPhase::prefill;
+  flyx_dtype precision = FLYX_DT_BF16;
+  std::string placement_id;
+  interfaces::WorkStage::Device device = interfaces::WorkStage::Device::gpu;
+  std::string kernel;
+  std::string timing_boundary;
+  int layer_index = -1;
+  int cpu_threads = 1;
+  int fixed_rows = 0;
+  int fixed_context_pos = 0;
+  HostMemoryClass host_memory_class = HostMemoryClass::pinned;
+  std::string link_id;
+  std::vector<MeasurementSeries::Point> raw;
+  std::vector<MeasurementSeries::Point> points;  // sorted by work ascending, deduplicated
+  bool broken = false;
+  std::vector<SeriesContradiction> contradictions;
+};
+
+// Merges all SpeedTable measurement_series (and PcieRates measurement points)
+// into exactly ONE logical series per unique scope key and validates rules (a)
+// and (b) across all points in each scope.
+std::vector<LogicalMeasurementSeries> build_measurement_series_index(const SpeedTable& speed);
+
+struct TwoRuleSeriesBound {
+  bool ok = false;
+  double bound_ms = 0;
+  double linear_interp_ms = 0;
+  int sample_count = 0;
+  double spread_ms = 0;
+  std::string basis;
+};
+
+// Evaluates the conservative two-rule upper bound on a validated, non-broken
+// LogicalMeasurementSeries for work coordinate `w` (FLOPs or bytes). Returns
+// ok = false if `ls.broken` or `ls.points.empty()` or `w <= 0`.
+TwoRuleSeriesBound evaluate_two_rule_series_bound(const LogicalMeasurementSeries& ls, double w);
 
 // Logical bytes of one element of a dtype (weights and activations).
 double dtype_bytes(int32_t dtype);
