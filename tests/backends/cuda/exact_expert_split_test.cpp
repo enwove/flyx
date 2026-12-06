@@ -121,6 +121,40 @@ int main() {
           "router_hits summarize succeeds with baseline delta");
     check(d == 2 && t == 8 && per == std::array<uint64_t, 4>{0, 5, 0, 3},
           "baseline subtraction isolates epoch 3 delta (D=2, T=8)");
+    // Regression (Blocking 3): keep legacy monotonic device/recorded counters intact across
+    // residency transitions (12 pre-move + 3 post-move => decode reads 15, delta = 3, no uint32 wrap)
+    // while RouterHitUnitTracker isolates only the post-move +3 in (D, T) via baseline subtraction.
+    {
+      flyx::cuda::RouterHitUnitTracker tracker2(4);
+      std::vector<uint8_t> init_res = {1, 1, 0, 0};
+      check(!tracker2.on_residency_published(init_res), "initial baseline tracker publish starts epoch");
+      std::array<uint32_t, 4> legacy_recorded = {0, 0, 12, 0};
+      std::array<uint32_t, 4> device_decode = {0, 0, 12, 0};
+
+      // Residency transition happens while h.device is NOT zeroed.
+      std::vector<uint8_t> moved_res = {1, 0, 0, 1};
+      check(tracker2.needs_residency_reset(moved_res), "residency change triggers baseline snapshot");
+      std::vector<uint64_t> baseline_snapshot(4, 0);
+      for (size_t e = 0; e < 4; ++e) baseline_snapshot[e] = device_decode[e];
+      check(tracker2.on_residency_published(moved_res, &baseline_snapshot),
+            "on_residency_published captures monotonic baseline without zeroing device counters");
+
+      // Post-move decode adds 3 hits to expert 2 (resident=0) and 2 hits to expert 1 (now cold).
+      device_decode[2] += 3;
+      device_decode[1] += 2;
+      const uint32_t delta2 = device_decode[2] - legacy_recorded[2];
+      check(delta2 == 3u, "legacy record_decode delta stays exact (15 - 12 == 3, no uint32 underflow)");
+      legacy_recorded = device_decode;
+
+      uint64_t d2 = 99, t2 = 99;
+      std::array<uint64_t, 4> per2{};
+      check(tracker2.summarize(
+                slots, nullptr, device_decode.data(), [&](size_t s) { return moved_res[s] != 0; }, &d2, &t2, per2.data(),
+                4) == 0,
+            "router_hits summarize succeeds with unzeroed monotonic device counters");
+      check(d2 == 2 && t2 == 5 && per2 == std::array<uint64_t, 4>{0, 2, 3, 0},
+            "unit-scoped (D, T) counts only post-move (+2, +3) hits");
+    }
   }
 
   return flyx::test::finish("exact_expert_split_host");

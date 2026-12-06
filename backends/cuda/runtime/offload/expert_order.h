@@ -335,11 +335,17 @@ struct RouterHitUnitTracker {
     baseline_live[expert] = 0;
   }
 
+  bool needs_residency_reset(const std::vector<uint8_t>& logical_resident) const {
+    return logical_resident.size() != unit_hits.size() ||
+           (residency_initialized && logical_resident != last_logical_resident);
+  }
+
   bool on_residency_published(const std::vector<uint8_t>& logical_resident,
                               const std::vector<uint64_t>* live_total = nullptr) {
     if (logical_resident.size() != unit_hits.size()) {
       unit_hits.assign(logical_resident.size(), 0);
       baseline_live.assign(logical_resident.size(), 0);
+      if (live_total && live_total->size() == baseline_live.size()) baseline_live = *live_total;
       last_logical_resident = logical_resident;
       residency_initialized = true;
       ++unit_epoch;

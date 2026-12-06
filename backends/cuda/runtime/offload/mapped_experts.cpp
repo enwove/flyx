@@ -407,8 +407,19 @@ void ExpertAddressSpace::publish_residency(std::pair<int, int> pair, Histogram& 
     const int slot = h.order.slot[e];
     if (slot >= 0 && size_t(slot) < resident.size()) logical_resident[e] = resident[size_t(slot)];
   }
-  if (h.router_unit.on_residency_published(logical_resident) && h.device) {
-    CK(cudaMemset(h.device, 0, 2 * h.order.slot.size() * sizeof(uint32_t)));
+  // Snapshot any live device counters as the new unit's baseline rather than zeroing h.device:
+  // planner-OFF record_decode() tracks monotonic h.decode[i] - h.recorded[i] deltas and would
+  // wrap unsigned subtraction if publish_residency cleared h.device behind its back.
+  if (h.router_unit.needs_residency_reset(logical_resident) && h.device && !resident.empty()) {
+    std::vector<uint32_t> live(resident.size() * 2, 0);
+    CK(cudaMemcpy(live.data(), h.device, live.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    std::vector<uint64_t> live_total(resident.size(), 0);
+    for (size_t e = 0; e < resident.size(); ++e) {
+      live_total[e] = uint64_t(live[e]) + uint64_t(live[resident.size() + e]);
+    }
+    h.router_unit.on_residency_published(logical_resident, &live_total);
+  } else {
+    h.router_unit.on_residency_published(logical_resident);
   }
   CK(cudaMemcpy(h.resident, resident.data(), resident.size(), cudaMemcpyHostToDevice));
   if (!h.cpu_ok) return;
