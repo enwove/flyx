@@ -606,13 +606,14 @@ void hybrid_share_accounting() {
       open_with("head_cert=0,blocks=packed,expert_profile=0,expert_hybrid=1,expert_hybrid_share=50,expert_hybrid_threads=1");
   const size_t pinned_on = on->pinned_bytes, host_on = on->host_bytes;
   const bool active = on->offload && on->offload->maps_experts() && on->offload->mapped_experts().hybrid() != nullptr;
+  const size_t scratch_on = active ? on->offload->mapped_experts().hybrid()->scratch_bytes() : 0;
   api->close(on);
   if (!active) {
     std::printf("  skip hybrid_share_accounting: host reads on expert pages not supported\n");
     return;
   }
-  require(pinned_on == pinned_off + kHybridSlots && host_on == host_off + kHybridSlots,
-          "start_hybrid accounts the kHybridSlots share table in pinned_bytes and host_bytes");
+  require(pinned_on == pinned_off + kHybridSlots && host_on == host_off + kHybridSlots + scratch_on && scratch_on > 0,
+          "start_hybrid accounts the kHybridSlots share table and hybrid scratch in pinned_bytes and host_bytes");
 }
 
 // flyx_moe_block::expert_prior (ABI 66): the backend reads a model-supplied per-expert routing count prior generically
