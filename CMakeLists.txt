@@ -228,6 +228,7 @@ add_library(flyx_core STATIC
   core/exec/telemetry.cpp
   core/exec/plan_shadow.cpp
   core/exec/apply_candidate.cpp
+  core/exec/measurement_sink.cpp
   core/resources/ledger.cpp
   core/resources/cpu_budget.cpp
   core/resources/core_ledger.cpp
