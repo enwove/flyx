@@ -1235,7 +1235,7 @@ struct NewPlannerLoadRequest {
   // One open attempt for the winning admission; called exactly once per
   // drafter choice tried (never retries a narrower placement on the same
   // drafter set, and never retries terminal non-OOM backend errors).
-  std::function<int(const plan::MemoryNeeded::CandidateQuote&)> open_once;
+  std::function<int(const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t> pinned_room)> open_once;
   // Required teardown invoked whenever post-open readiness, alignment, or
   // real opened bill verification fails after open_once returned success.
   // Must be set before open_once is called (0 opens if missing).

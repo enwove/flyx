@@ -7605,6 +7605,7 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
       s.device_free_before_reserve = live->device_free_before_reserve;
       s.device_total = live->device_total;
       s.disk_staging_budget = live->disk_staging_budget;
+      s.free_pinned_ram_bytes = live->free_pinned_ram_bytes;
       s.quote_id.clear();
       s.candidate = plan::ChosenCandidate{};
       if (live->free_vram_known) {
@@ -7627,14 +7628,14 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
       s.host_total_free = live->total_host_budget;
       return s;
     };
-    ab.move = [&]() -> int {
+    ab.move_with_sizing = [&](const plan::MemoryTable::SizingInputs& inputs) -> int {
       ++out.open_calls;
       const plan::MemoryNeeded::CandidateQuote bill_copy = *bills;
       open_rc = 0;
       if (!open_from_quote(
               *bills,
               [&] {
-                open_rc = cur.open_once(bill_copy);
+                open_rc = cur.open_once(bill_copy, inputs.free_pinned_ram_bytes);
                 return open_rc;
               },
               &open_reason)) {
@@ -8351,6 +8352,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       if (flyx_backend_has_free_pinned_mem(api_)) {
         uint64_t room = 0;
         if (api_->free_pinned_ram_bytes(&room) == 0) {
+          snap.free_pinned_ram_bytes = room;
           snap.pinned_host_budget =
               room == UINT64_MAX ? rooms.pinned : std::min(room, rooms.pinned);
         }
@@ -8385,6 +8387,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   plan::ResidencyResult last_residency_result;
   std::vector<LoadLayerMeta> last_layer_meta;
   const bool exact_load = flyx_backend_has_exact_load(api_);
+  const bool pinned_load = flyx_backend_has_pinned_load(api_);
   const auto layer_experts = [&](int cap, const std::vector<plan::LayerResidency>& layers) {
     std::vector<int32_t> counts;
     if (max_experts == 0) return counts;
@@ -8399,7 +8402,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     std::optional<flyx_dense_stream_estimate> dense;
   };
   using LoadEstimates = std::map<std::tuple<int, int, std::vector<int32_t>>, std::optional<LoadSizing>>;
-  auto estimate_at = [&](const plan::QuoteRequest& q, uint64_t free_vram, uint64_t total_vram,
+  auto estimate_at = [&](const plan::QuoteRequest& q, const plan::MemoryTable::SizingInputs& inputs,
                          LoadEstimates& estimates)
       -> const std::optional<LoadSizing>& {
     const auto counts = layer_experts(q.gpu_experts_per_layer, q.layer_residency);
@@ -8412,11 +8415,18 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
                                 &opts_buf, uint64_t{0});
       if (ple && oo.ple_placement == FLYX_PLE_AUTO) oo.ple_placement = FLYX_PLE_HOST;
       LoadSizing sizing;
+      const uint64_t free_vram = inputs.device_free.value_or(0);
+      const uint64_t total_vram = inputs.device_total.value_or(0);
       if (exact_load) {
         const flyx_open_layout_options exact{oo, counts.data(), uint32_t(counts.size())};
         sizing.dense.emplace();
-        if (api_->estimate_load_layout(&model_->desc(), &exact, free_vram, total_vram, &sizing.bill,
-                                       &*sizing.dense) == 0) it->second = sizing;
+        const int rc = pinned_load && inputs.free_pinned_ram_bytes
+                           ? api_->estimate_load_layout_with_pinned_room(
+                                 &model_->desc(), &exact, free_vram, total_vram, *inputs.free_pinned_ram_bytes,
+                                 &sizing.bill, &*sizing.dense)
+                           : api_->estimate_load_layout(&model_->desc(), &exact, free_vram, total_vram, &sizing.bill,
+                                                        &*sizing.dense);
+        if (rc == 0) it->second = sizing;
       } else if (q.gpu_experts_per_layer == max_experts &&
                  api_->estimate_load(&model_->desc(), &oo, free_vram, total_vram, &sizing.bill) == 0) {
         it->second = sizing;
@@ -8427,11 +8437,11 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
 
   // Adjacent prefixes isolate one layer's streamed payload. CUDA reports its
   // weight images separately from the shared ring and bills both in host RAM.
-  auto dense_host_cells = [&](plan::QuoteRequest q, int n_layers, uint64_t free_vram, uint64_t total_vram,
+  auto dense_host_cells = [&](plan::QuoteRequest q, int n_layers, const plan::MemoryTable::SizingInputs& inputs,
                               LoadEstimates& estimates)
       -> std::optional<std::vector<plan::MemoryEntry>> {
     std::vector<plan::MemoryEntry> cells;
-    const auto* current = &estimate_at(q, free_vram, total_vram, estimates);
+    const auto* current = &estimate_at(q, inputs, estimates);
     if (!*current) return std::nullopt;
     const auto storage = (**current).dense;
     auto dense_bytes = [](const flyx_dense_stream_estimate& d) {
@@ -8439,7 +8449,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     };
     for (int layer = q.gpu_layers; layer < n_layers; ++layer) {
       ++q.gpu_layers;
-      const auto& next = estimate_at(q, free_vram, total_vram, estimates);
+      const auto& next = estimate_at(q, inputs, estimates);
       if (!next) return std::nullopt;
       const auto& now = **current;
       uint64_t pinned = 0, pageable = 0;
@@ -8490,17 +8500,18 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   };
 
   auto observe_sizing = [&](const plan::QuoteRequest& q, const std::vector<plan::MemoryEntry>& entries, int n_layers,
-                            uint64_t free_vram, uint64_t total_vram, bool have_room, LoadEstimates& estimates) {
+                            const plan::MemoryTable::SizingInputs& inputs, LoadEstimates& estimates) {
     plan::MemoryTable::ObservedCandidateSizing obs_c;
     obs_c.request = q;
     // Pre-open device sizing comes from estimate_load, including its workspace and session formulas.
     flyx_load_estimate est{};
     bool have_est = false;
-    if (api_->estimate_load && have_room) {
-      if (const auto& quote = estimate_at(q, free_vram, total_vram, estimates)) {
+    if (api_->estimate_load && inputs.device_total) {
+      if (const auto& quote = estimate_at(q, inputs, estimates)) {
         est = quote->bill;
-        obs_c.dense_host_cells = dense_host_cells(q, n_layers, free_vram, total_vram, estimates);
+        obs_c.dense_host_cells = dense_host_cells(q, n_layers, inputs, estimates);
         if (!obs_c.dense_host_cells) return obs_c;
+        if (quote->dense) obs_c.dense_pinned_staging_bytes = quote->dense->pinned_staging_bytes;
         have_est = true;
         plan::MemoryTable::MainModelMemory m;
         m.device_bytes = est.weights_bytes;
@@ -8613,10 +8624,8 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       return false;
     }
 
-    // Read live device room ONCE in core/exec (never inside core/plan).
-    uint64_t init_free_vram = 0, init_total_vram = 0;
-    const bool have_init_device_room = has_device_budget && query_live_device_room(&init_free_vram, &init_total_vram);
     const auto init_live = query_live_available();
+    const auto init_inputs = init_live ? init_live->sizing_inputs() : plan::MemoryTable::SizingInputs{};
     const uint64_t eff_sessions = uint64_t(session_limit > 0 ? session_limit : 1);
 
     LoadEstimates estimates;
@@ -8627,14 +8636,14 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     flyx_load_estimate r0_est{};
     bool have_r0_est = false;
     std::optional<std::vector<plan::MemoryEntry>> source_cells;
-    if (api_->estimate_load && have_init_device_room) {
-      if (const auto& est = estimate_at(full, init_free_vram, init_total_vram, estimates)) {
+    if (api_->estimate_load && init_inputs.device_total) {
+      if (const auto& est = estimate_at(full, init_inputs, estimates)) {
         r0_est = est->bill;
         have_r0_est = true;
         auto host = full;
         host.gpu_layers = 0;
         if (opt_.gpu_experts >= 0) host.gpu_experts_per_layer = std::min(opt_.gpu_experts, max_experts);
-        source_cells = dense_host_cells(host, n_layers, init_free_vram, init_total_vram, estimates);
+        source_cells = dense_host_cells(host, n_layers, init_inputs, estimates);
       }
     }
 
@@ -8899,8 +8908,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     observed.candidates.reserve(reqs.size());
     for (const auto& q : reqs) {
       observed.candidates.push_back(
-          observe_sizing(candidate_request(q), entries, n_layers, init_free_vram, init_total_vram,
-                         have_init_device_room, estimates));
+          observe_sizing(candidate_request(q), entries, n_layers, init_inputs, estimates));
     }
 
     plan::MemorySizeCalculator shape_calc;
@@ -8936,8 +8944,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     target_req->observe_sizing = [&, candidate_request](const plan::QuoteRequest& q,
                                                         const plan::MemoryTable::SizingInputs& inputs) {
       LoadEstimates fresh;
-      return observe_sizing(candidate_request(q), table->entries(), n_layers, inputs.device_free.value_or(0),
-                            inputs.device_total.value_or(0), inputs.device_total.has_value(), fresh);
+      return observe_sizing(candidate_request(q), table->entries(), n_layers, inputs, fresh);
     };
     target_req->check_layer = [this, layer_count = n_layers](int layer, std::string* reason) -> bool {
       if (!bm_) {
@@ -8962,7 +8969,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
 
   std::string last_open_error;
   std::string active_open_opts;
-  req.open_once = [&](const plan::MemoryNeeded::CandidateQuote& winner) -> int {
+  req.open_once = [&](const plan::MemoryNeeded::CandidateQuote& winner, std::optional<uint64_t> pinned_room) -> int {
     flyx_open_options open_oo =
         build_open_opts(winner.gpu_layers, winner.gpu_experts_per_layer, winner.max_ctx, winner.cold_path, winner.order,
                         &active_open_opts);
@@ -8970,8 +8977,10 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     invalidate_new_planner_wall_quotes();
     const auto counts = layer_experts(winner.gpu_experts_per_layer, winner.layer_residency);
     const flyx_open_layout_options exact{open_oo, counts.data(), uint32_t(counts.size())};
-    const int rc = exact_load ? api_->open_layout(&model_->desc(), &exact, &bm_)
-                              : api_->open(&model_->desc(), &open_oo, &bm_);
+    const int rc = pinned_load && pinned_room
+                       ? api_->open_layout_with_pinned_room(&model_->desc(), &exact, *pinned_room, &bm_)
+                       : exact_load ? api_->open_layout(&model_->desc(), &exact, &bm_)
+                                    : api_->open(&model_->desc(), &open_oo, &bm_);
     if (rc != 0) {
       bm_ = nullptr;
       last_open_error = api_->last_error() ? api_->last_error() : "backend open failed";

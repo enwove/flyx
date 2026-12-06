@@ -1737,6 +1737,7 @@ std::optional<MemoryNeeded> MemoryTable::quote_one(const QuoteRequest& req,
   qc.prior_pageable_ram_bytes = prior_weights_pageable;
   qc.prior_session_pageable_ram_bytes = prior_sess_pageable;
   qc.dense_host_cells = obs->dense_host_cells;
+  qc.dense_pinned_staging_bytes = obs->dense_pinned_staging_bytes;
   qc.layer_residency = !obs->request.layer_residency.empty() ? obs->request.layer_residency : req.layer_residency;
   qc.device_positions_per_cache = !obs->request.device_positions_per_cache.empty()
                                       ? obs->request.device_positions_per_cache

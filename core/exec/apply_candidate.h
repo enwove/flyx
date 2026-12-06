@@ -68,9 +68,11 @@ struct ApplyBackend {
     std::optional<uint64_t> device_free_before_reserve;
     std::optional<uint64_t> device_total;
     std::optional<uint64_t> disk_staging_budget;
+    std::optional<uint64_t> free_pinned_ram_bytes;
     bool operator==(const Snapshot&) const = default;
   };
   std::function<int()> move;
+  std::function<int(const MemoryTable::SizingInputs&)> move_with_sizing;
   std::function<bool()> verify_old;
   std::function<bool()> verify_new;
   std::function<std::optional<Snapshot>()> snapshot;

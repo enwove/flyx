@@ -1385,7 +1385,8 @@ void settle_rows(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint64_
 }
 
 static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out,
-                           const flyx_open_layout_options* exact) {
+                           const flyx_open_layout_options* exact,
+                           std::optional<uint64_t> free_pinned_ram_bytes = std::nullopt) {
   struct ForgetOnFail {
     bool armed = true;
     ~ForgetOnFail() {
@@ -1486,8 +1487,11 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
           }
           flyx_load_estimate estimate{};
           flyx_dense_stream_estimate dense{};
-          const int rc = exact ? estimate_load_layout(desc, exact, free_b, total_b, &estimate, &dense)
-                               : estimate_load(desc, opts, free_b, total_b, &estimate);
+          const int rc = exact && free_pinned_ram_bytes
+                             ? estimate_load_layout_with_pinned_room(desc, exact, free_b, total_b,
+                                                                     *free_pinned_ram_bytes, &estimate, &dense)
+                             : exact ? estimate_load_layout(desc, exact, free_b, total_b, &estimate, &dense)
+                                     : estimate_load(desc, opts, free_b, total_b, &estimate);
           if (rc != 0) return rc;
           ple_placement = estimate.ple_placement;
         }
@@ -1559,7 +1563,7 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
         ~Reads() { m->file_reads = nullptr; }
       } reads{m.get()};
       m->file_reads = opts ? opts->file_reads : nullptr;
-      bind(m.get(), *desc, &load_times);
+      bind(m.get(), *desc, &load_times, free_pinned_ram_bytes);
     }
     t[2] = load_clock();
     if (m->verbose)  // the bf16 residual (residual16): a stack of W4A4 residual adds and no adapters
@@ -1672,6 +1676,12 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
 int open_layout(const flyx_model_desc* desc, const flyx_open_layout_options* opts, flyx_bmodel** out) {
   if (!opts) return fail("open_layout: missing options");
   return open_model_impl(desc, &opts->open, out, opts);
+}
+
+int open_layout_with_pinned_room(const flyx_model_desc* desc, const flyx_open_layout_options* opts,
+                                 uint64_t free_pinned_ram_bytes, flyx_bmodel** out) {
+  if (!opts) return fail("open_layout_with_pinned_room: missing options");
+  return open_model_impl(desc, &opts->open, out, opts, free_pinned_ram_bytes);
 }
 
 void close_model(flyx_bmodel* m) {
@@ -2132,6 +2142,8 @@ const flyx_backend_api kApi = {
     estimate_load_layout,
     open_layout,
     opened_expert_split,
+    estimate_load_layout_with_pinned_room,
+    open_layout_with_pinned_room,
 };
 
 }  // namespace flyx::cuda

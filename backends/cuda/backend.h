@@ -2143,13 +2143,17 @@ struct Pass {
 };
 
 // loader/bind.cpp: blocks and the state table from the description's tables; uploads the weights.
-void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times = nullptr);
+void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times = nullptr,
+          std::optional<uint64_t> free_pinned_ram_bytes = std::nullopt);
 // Resolve placement from the representation the loader uploads. Optionally report resident bytes and vision weights.
 int resolve_vision_device(const flyx_model_desc& desc, const BackendOptions& opt, uint64_t free_vram,
                           uint64_t* resident_bytes, std::vector<char>* vision_weights = nullptr);
 // Pre-flight device memory estimate (ABI 48: flyx_backend_api::estimate_load).
 int estimate_load_layout(const flyx_model_desc* desc, const flyx_open_layout_options* opts, uint64_t free_vram,
                          uint64_t total_vram, flyx_load_estimate* out, flyx_dense_stream_estimate* dense);
+int estimate_load_layout_with_pinned_room(const flyx_model_desc* desc, const flyx_open_layout_options* opts,
+                                         uint64_t free_vram, uint64_t total_vram, uint64_t free_pinned_ram_bytes,
+                                         flyx_load_estimate* out, flyx_dense_stream_estimate* dense);
 int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, uint64_t free_vram,
                   uint64_t total_vram, flyx_load_estimate* out);
 // The estimate's memo of which float matrices keep a float32 copy (lin_f32), emptied when a model closes.

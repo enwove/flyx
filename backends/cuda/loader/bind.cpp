@@ -2065,7 +2065,7 @@ DraftQuant resolve_hc_quant(const flyx_model_desc& d, const std::vector<char>& d
                                        : TargetQuant::kFloat);
 }
 
-void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
+void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optional<uint64_t> free_pinned_ram_bytes) {
   m->hidden = d.hidden;
   m->vocab = d.vocab;
   WeightLoader L(m, d);
@@ -2117,7 +2117,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
   const TargetQuant tq = target_quant(d, is_draft, m->opt.packed_blocks);
   const DraftQuant hc_dq = resolve_hc_quant(m->opt, tq);
 
-  auto offload = plan_offload(d, m->opt);
+  auto offload = plan_offload(d, m->opt, 0, 0, free_pinned_ram_bytes);
   m->layer_major_model_refusal = offload.layer_major_refusal;
   m->cpu_expert_arithmetic = offload.cold.pairs && cpu_path_moves_tokens(d, m->opt, offload);
   if (m->cpu_expert_arithmetic) say_cpu_path(offload.cpu_why);
@@ -2702,8 +2702,9 @@ static int estimate_options(const flyx_model_desc& desc, const flyx_open_options
 }
 
 static int estimate_load_impl(const flyx_model_desc* desc, const flyx_open_options* opts, uint64_t free_vram,
-                  uint64_t total_vram, flyx_load_estimate* out, const flyx_open_layout_options* exact,
-                              flyx_dense_stream_estimate* dense) try {
+                              uint64_t total_vram, flyx_load_estimate* out, const flyx_open_layout_options* exact,
+                              flyx_dense_stream_estimate* dense,
+                              std::optional<uint64_t> free_pinned_ram_bytes = std::nullopt) try {
   if (!desc || !out) return -1;
   *out = {};
   if (dense) *dense = {};
@@ -2766,7 +2767,7 @@ static int estimate_load_impl(const flyx_model_desc* desc, const flyx_open_optio
 
   // The open this estimates follows the close of the models open now (an engine's next split): their expert pages' pins
   // back in the budget, which Windows counts them against while they are open.
-  auto offload = plan_offload(*desc, bo, open_models_pinned(), free_vram);
+  auto offload = plan_offload(*desc, bo, open_models_pinned(), free_vram, free_pinned_ram_bytes);
   const auto& streamed = offload.stream;
   if (dense) {
     if (offload.bounce_layers) {
@@ -3255,6 +3256,13 @@ int estimate_load_layout(const flyx_model_desc* desc, const flyx_open_layout_opt
                          uint64_t total_vram, flyx_load_estimate* out, flyx_dense_stream_estimate* dense) {
   if (!opts || !dense) return fail("estimate_load_layout: missing options or dense stream output");
   return estimate_load_impl(desc, &opts->open, free_vram, total_vram, out, opts, dense);
+}
+
+int estimate_load_layout_with_pinned_room(const flyx_model_desc* desc, const flyx_open_layout_options* opts,
+                                         uint64_t free_vram, uint64_t total_vram, uint64_t free_pinned_ram_bytes,
+                                         flyx_load_estimate* out, flyx_dense_stream_estimate* dense) {
+  if (!opts || !dense) return fail("estimate_load_layout_with_pinned_room: missing options or dense stream output");
+  return estimate_load_impl(desc, &opts->open, free_vram, total_vram, out, opts, dense, free_pinned_ram_bytes);
 }
 
 int qsa_fetch_rate(const flyx_model_desc* desc, const flyx_open_options* opts, double* bytes_per_ms) try {

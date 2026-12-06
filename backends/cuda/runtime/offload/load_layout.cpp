@@ -716,7 +716,7 @@ static LoadLayout make_plan(const flyx_model_desc& d, const BackendOptions& o) {
   return plan;
 }
 LoadLayout plan_offload(const flyx_model_desc& desc, const BackendOptions& options, uint64_t held_pinned,
-                         uint64_t device_vram) {
+                        uint64_t device_vram, std::optional<uint64_t> free_pinned_ram_bytes) {
   auto plan = make_plan(desc, options);
   // Cold experts on the CPU, or layers the CPU path does not compute kept whole: expert_path=cpu (or auto's choice
   // from the machine's rates) or expert_direct=0 asks for it, else what keeps them off mapped pages (said at load).
@@ -736,8 +736,10 @@ LoadLayout plan_offload(const flyx_model_desc& desc, const BackendOptions& optio
   }
   // A budget the options fix (pinned_host_mb) is this model's alone: the pins other models hold neither take from it
   // nor come back to it when they close.  The live one is what is left of the process's, so theirs return to it.
-  const uint64_t live = query_pinned_budget(options);
-  const uint64_t budget = options.pinned_host_mb >= 0 || live == UINT64_MAX
+  const bool bound = free_pinned_ram_bytes.has_value() && options.pinned_host_mb < 0;
+  const uint64_t live = bound ? *free_pinned_ram_bytes : query_pinned_budget(options);
+  // An admitted observation already accounts for other models that remain open.
+  const uint64_t budget = bound || options.pinned_host_mb >= 0 || live == UINT64_MAX
                               ? live
                               : live + std::min(held_pinned, UINT64_MAX - live);
   // No expert resident (gpu_experts=0) stays mapped: every page in host memory, read by the GPU's kernels, the same

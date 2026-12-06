@@ -304,7 +304,7 @@ void t1_context_for_vram_single_refusal() {
   req.speed = flyx::test::l3_speed_with_rates(1);
   req.work = flyx::test::l3_test_work_source();
   req.geometry = stay_geo(512);
-  req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&) -> int {
+  req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
     ++opens;
     return 0;
   };
@@ -339,7 +339,7 @@ void t1_context_for_vram_single_refusal() {
   req2.speed = speed;
   req2.work = flyx::test::l3_test_work_source();
   req2.geometry = stay_geo(512);
-  req2.open_once = [&](const plan::MemoryNeeded::CandidateQuote&) -> int {
+  req2.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
     ++opens2;
     return 0;
   };
@@ -380,7 +380,7 @@ void t2_joint_fit_per_candidate_bills() {
   req.speed = speed;
   req.work = flyx::test::l3_test_work_source();
   req.geometry = stay_geo(512);
-  req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&) -> int {
+  req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
     ++opens;
     return 0;
   };
@@ -413,7 +413,7 @@ void t3_t4_cost_rank_no_rollback() {
     req.speed = speed;
     req.work = flyx::test::l3_test_work_source();
     req.geometry = stay_geo(512);
-    req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&) -> int {
+    req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
       ++opens;
       return 0;
     };
@@ -473,7 +473,7 @@ void t5_t6_drafter_handoff_ladder_intact() {
   req.speed = speed;
   req.work = flyx::test::l3_test_work_source();
   req.geometry = stay_geo(512);
-  req.open_once = [&](const plan::MemoryNeeded::CandidateQuote& q) -> int {
+  req.open_once = [&](const plan::MemoryNeeded::CandidateQuote& q, std::optional<uint64_t>) -> int {
     ++calls;
     tried_quotes.push_back(q.quote_id);
     return 0;
@@ -509,7 +509,7 @@ void t5_t6_drafter_handoff_ladder_intact() {
   ladder_req.speed = t_speed;
   ladder_req.work = flyx::test::l3_test_work_source();
   ladder_req.geometry = stay_geo(512);
-  ladder_req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&) -> int {
+  ladder_req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
     ++ladder_calls;
     ladder_modes.push_back(current_mode);
     if (current_mode == "dflash2") return FLYX_ERR_OOM;
@@ -571,7 +571,7 @@ void t7_width_grid_up_front() {
   req.speed = speed;
   req.work = flyx::test::l3_test_work_source();
   req.geometry = stay_geo(512);
-  req.open_once = [&](const plan::MemoryNeeded::CandidateQuote& q) -> int {
+  req.open_once = [&](const plan::MemoryNeeded::CandidateQuote& q, std::optional<uint64_t>) -> int {
     ++opens;
     opened_rows = q.rows_per_pass;
     return 0;
@@ -606,7 +606,7 @@ void zero_old_cache_reads() {
     req.speed = speed;
     req.work = flyx::test::l3_test_work_source();
     req.geometry = stay_geo(512);
-    req.open_once = [](const plan::MemoryNeeded::CandidateQuote&) -> int { return 0; };
+    req.open_once = [](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int { return 0; };
     req.teardown_open = []() {};
     req.observe_opened = fake_observe_opened(r);
     req.live_snapshot = [r]() { return fake_snapshot(r); };
@@ -651,7 +651,7 @@ void named_refusals_no_hidden_retry() {
   req.speed = flyx::test::l3_empty_speed();
   req.work = flyx::test::l3_test_work_source();
   req.geometry = stay_geo(512);
-  req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&) -> int {
+  req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
     ++opens;
     return 0;
   };
@@ -722,7 +722,7 @@ void blocking2_admission_2192_vs_2048_and_authorization() {
   req.speed = speed;
   req.work = flyx::test::l3_test_work_source();
   req.geometry = stay_geo(256);
-  req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&) -> int {
+  req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
     ++opens;
     return 0;
   };
@@ -749,7 +749,7 @@ void blocking2_admission_2192_vs_2048_and_authorization() {
     NewPlannerLoadRequest req_ok = req;
     req_ok.table = &table_ok;
     req_ok.speed = speed_ok;
-    req_ok.open_once = [&](const plan::MemoryNeeded::CandidateQuote&) -> int {
+    req_ok.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
       ++opens_ok;
       return 0;
     };
@@ -775,7 +775,7 @@ void blocking2_admission_2192_vs_2048_and_authorization() {
     NewPlannerLoadRequest req_est = req;
     req_est.table = &table_est;
     req_est.speed = measured_speed_for(table_est, *q_est, 256);
-    req_est.open_once = [&](const plan::MemoryNeeded::CandidateQuote&) -> int {
+    req_est.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
       ++opens_est;
       return 0;
     };
@@ -819,7 +819,7 @@ void blocking3_no_hidden_retry_and_demoted_drafters() {
   req.speed = speed;
   req.work = work;
   req.geometry = stay_geo(1024);
-  req.open_once = [&](const plan::MemoryNeeded::CandidateQuote& q) -> int {
+  req.open_once = [&](const plan::MemoryNeeded::CandidateQuote& q, std::optional<uint64_t>) -> int {
     opened_widths.push_back(q.rows_per_pass);
     return FLYX_ERR_OOM;
   };
@@ -910,7 +910,7 @@ void blocking4_post_open_readiness_and_disk_only() {
   req.speed = measured_speed_for(table, *quoted, 256);
   req.work = flyx::test::l3_test_work_source();
   req.geometry = stay_geo(256);
-  req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&) -> int {
+  req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
     events.push_back("open");
     return 0;
   };
@@ -928,7 +928,7 @@ void blocking4_post_open_readiness_and_disk_only() {
 
   // Failed open never triggers check_layer_ready.
   events.clear();
-  req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&) -> int {
+  req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
     events.push_back("open");
     return FLYX_ERR_OOM;
   };
@@ -1000,7 +1000,7 @@ void blocking4_post_open_readiness_and_disk_only() {
       td_req.speed = measured_speed_for(tbl_td, *q_td, 256);
       td_req.work = flyx::test::l3_test_work_source();
       td_req.geometry = stay_geo(256);
-      td_req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&) -> int {
+      td_req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
         ++td_opens;
         return 0;
       };
@@ -1036,7 +1036,7 @@ void backlog5_and_6_originating_reason_and_borrow_helper() {
   req.speed = flyx::test::l3_speed_with_rates(1);
   req.work = flyx::test::l3_test_work_source();
   req.geometry = stay_geo(256);
-  req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&) -> int {
+  req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
     ++opens;
     return 0;
   };
@@ -1527,6 +1527,12 @@ struct DelegatedBackendState {
   std::vector<uint64_t> dense_pageable_bytes;
   uint64_t bounce_ring_bytes = 0;
   uint64_t pinned_room = UINT64_MAX;
+  enum class PinnedRise { none, after_initial_sizing, at_confirmation, after_confirmation_sizing };
+  PinnedRise pinned_rise = PinnedRise::none;
+  int pinned_layout_quotes = 0;
+  int pinned_room_reads = 0;
+  std::optional<uint64_t> last_pinned_estimate_room;
+  std::optional<uint64_t> opened_with_pinned_room;
   bool change_workspace_before_open = false;
   bool drift_after_sizing = false;
   bool drift_after_resizing = false;
@@ -1730,7 +1736,7 @@ void blocking1_round2_live_headroom_and_opened_bill() {
       return lw;
     };
     req.geometry = stay_geo(256);
-    req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&) -> int {
+    req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
       ++opens;
       return 0;
     };
@@ -1785,7 +1791,7 @@ void blocking1_round2_live_headroom_and_opened_bill() {
       return lw;
     };
     req.geometry = stay_geo(256);
-    req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&) -> int {
+    req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
       ++opens;
       return 0;
     };
@@ -1826,7 +1832,7 @@ void blocking1_round2_live_headroom_and_opened_bill() {
     req.speed = speed;
     req.work = flyx::test::l3_test_work_source();
     req.geometry = stay_geo(256);
-    req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&) -> int {
+    req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
       ++opens;
       return 0;
     };
@@ -1989,7 +1995,7 @@ void blocking2_round2_drafter_loop_no_reopen_and_fatal_errors() {
     req.speed = speed;
     req.work = flyx::test::l3_test_work_source();
     req.geometry = stay_geo(256);
-    req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&) -> int {
+    req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
       ++opens;
       return opens == 1 ? FLYX_ERR_OOM : 0;
     };
@@ -2028,7 +2034,7 @@ void blocking2_round2_drafter_loop_no_reopen_and_fatal_errors() {
     req.speed = speed;
     req.work = flyx::test::l3_test_work_source();
     req.geometry = stay_geo(256);
-    req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&) -> int {
+    req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
       ++opens;
       return opens == 1 ? FLYX_ERR_DEVICE : 0;
     };
@@ -2066,7 +2072,7 @@ void blocking2_round2_drafter_loop_no_reopen_and_fatal_errors() {
     req.speed = sd;
     req.work = flyx::test::l3_test_work_source();
     req.geometry = stay_geo(256);
-    req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&) -> int {
+    req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
       ++opens;
       return opens == 1 ? FLYX_ERR_DEVICE : 0;
     };
@@ -2108,7 +2114,7 @@ void blocking2_round2_drafter_loop_no_reopen_and_fatal_errors() {
     req.speed = s1;
     req.work = flyx::test::l3_test_work_source();
     req.geometry = stay_geo(256);
-    req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&) -> int {
+    req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
       ++opens;
       return FLYX_ERR_OOM;
     };
@@ -2234,7 +2240,7 @@ void blocking3_round2_disk_probe_per_layer_and_required_teardown() {
     req.speed = measured_speed_for(tbl, *quoted, 256);
     req.work = flyx::test::l3_test_work_source();
     req.geometry = stay_geo(256);
-    req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&) -> int {
+    req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
       ++opens;
       return 0;
     };
@@ -2276,7 +2282,7 @@ void blocking3_round2_disk_probe_per_layer_and_required_teardown() {
     req.speed = measured_speed_for(tbl, *quoted, 256);
     req.work = flyx::test::l3_test_work_source();
     req.geometry = stay_geo(256);
-    req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&) -> int {
+    req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
       ++opens;
       return 0;
     };
@@ -3175,7 +3181,7 @@ void b3_tick_4kib_16gib_one_open_no_sleeps() {
   req.work = flyx::test::l3_test_work_source();
   req.geometry = stay_geo(64);
   int opens = 0;
-  req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&) -> int {
+  req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
     ++opens;
     return 0;
   };
@@ -3211,7 +3217,7 @@ void b4_no_plan_facts_probe_post_open() {
   req.speed = b4speed;
   req.work = flyx::test::l3_test_work_source();
   req.geometry = stay_geo(64);
-  req.open_once = [](const plan::MemoryNeeded::CandidateQuote&) { return 0; };
+  req.open_once = [](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) { return 0; };
   req.teardown_open = []() {};
   req.observe_opened = fake_observe_opened(r);
   req.live_snapshot = [r]() { return fake_snapshot(r); };
@@ -3319,6 +3325,20 @@ void b5_real_host_offload_quotes_and_ranks() {
             g_del.drop_vram_after_calls = g_del.device_stats_calls + 1;
           }
           g_del.dropped_mem_used = g_del.mem_total - (704ull << 20);
+        }
+      }
+      using PinnedRise = DelegatedBackendState::PinnedRise;
+      if (g_del.pinned_rise != PinnedRise::none) {
+        if (on_dev == 0 && g_del.initial_sizing_snapshot == 0)
+          g_del.initial_sizing_snapshot = g_del.device_stats_calls;
+        const int step = g_del.device_stats_calls - g_del.initial_sizing_snapshot;
+        if (on_dev == 1 && out->offload_pageable_bytes == 0) ++g_del.pinned_layout_quotes;
+        if (on_dev == 2 && ((step == 2 && g_del.pinned_rise == PinnedRise::after_initial_sizing) ||
+                            (step == 3 && g_del.pinned_rise == PinnedRise::after_confirmation_sizing))) {
+          g_del.pinned_room = 768ull << 20;
+          g_del.dense_pageable_per_layer = 0;
+        } else if (on_dev == 2 && step == 2 && g_del.pinned_rise == PinnedRise::after_confirmation_sizing) {
+          g_del.pinned_room += 4096;
         }
       }
       return 0;
@@ -3463,6 +3483,94 @@ void b5_real_host_offload_quotes_and_ranks() {
                 (mixed ? "256 MiB pinned + 256 MiB pageable + 256 MiB ring" : "512 MiB pageable + 512 MiB ring") +
                 " (" + err + ")");
     }
+  }
+
+  using PinnedRise = DelegatedBackendState::PinnedRise;
+  for (const auto rise : {PinnedRise::none, PinnedRise::after_initial_sizing, PinnedRise::at_confirmation,
+                          PinnedRise::after_confirmation_sizing}) {
+    ScopedEnv on_guard(env::kUseNewPlanner, "1");
+    os::ScopedHostMemoryForTest hm_guard([fixed_hm] { return fixed_hm; });
+    configure_offload_delegate();
+    auto opts = eo;
+    opts.gpu_layers = 1;
+    g_del.pinned_rise = rise;
+    g_del.pinned_room = (rise == PinnedRise::none ? 768ull : 256ull) << 20;
+    g_del.dense_pageable_per_layer = rise == PinnedRise::none ? 0 : (512ull << 20);
+    g_del.bounce_ring_bytes = 128ull << 20;
+    g_del.api.free_pinned_ram_bytes = [](uint64_t* out) {
+      if (g_del.pinned_rise == PinnedRise::at_confirmation && g_del.initial_sizing_snapshot &&
+          g_del.device_stats_calls == g_del.initial_sizing_snapshot + 3) {
+        g_del.pinned_room = 768ull << 20;
+        g_del.dense_pageable_per_layer = 0;
+      }
+      *out = g_del.pinned_room;
+      return 0;
+    };
+    plan::SpeedTable speed = speed_gpu1_base;
+    speed.pcie.h2d_pinned.clear();
+    speed.pcie.h2d_pageable = {{512.0 * (1 << 20), rate}};
+    Engine e;
+    e.set_speed_table_for_test(speed, stage_kernels);
+    std::string err;
+    const bool ok = e.load(model_path, opts, &err);
+    const char* expected = rise == PinnedRise::none ? "pinned, bytes=5.36871e+08" : "live bill state changed";
+    check(!ok && g_del.open_calls == 0 && err.find(expected) != std::string::npos &&
+              (rise == PinnedRise::none || (g_del.pinned_room == (768ull << 20) && g_del.pinned_layout_quotes > 0)),
+          "B6: refuse unmeasured pinned uploads before open with pinned-room probe " +
+              std::to_string(int(rise)) + " (" + err + ")");
+  }
+
+  {
+    ScopedEnv on_guard(env::kUseNewPlanner, "1");
+    os::ScopedHostMemoryForTest hm_guard([fixed_hm] { return fixed_hm; });
+    configure_offload_delegate();
+    auto opts = eo;
+    opts.gpu_layers = 1;
+    g_del.pinned_room = 8ull << 30;
+    g_del.api.free_pinned_ram_bytes = [](uint64_t* out) {
+      ++g_del.pinned_room_reads;
+      g_del.pinned_room -= 4096;
+      *out = g_del.pinned_room;
+      return 0;
+    };
+    g_del.api.estimate_load_layout = [](const flyx_model_desc* desc, const flyx_open_layout_options* layout,
+                                       uint64_t free_vram, uint64_t total_vram, flyx_load_estimate* out,
+                                       flyx_dense_stream_estimate* dense) {
+      const int rc = g_del.api.estimate_load(desc, &layout->open, free_vram, total_vram, out);
+      *dense = {out->offload_pinned_bytes, 0, 0};
+      return rc;
+    };
+    g_del.api.open_layout = [](const flyx_model_desc* desc, const flyx_open_layout_options* layout, flyx_bmodel** out) {
+      return g_del.api.open(desc, &layout->open, out);
+    };
+    g_del.api.opened_expert_split = [](flyx_bmodel*, int32_t*, uint32_t) { return 0; };
+    g_del.api.estimate_load_layout_with_pinned_room = [](
+        const flyx_model_desc* desc, const flyx_open_layout_options* layout, uint64_t free_vram, uint64_t total_vram,
+        uint64_t room, flyx_load_estimate* out, flyx_dense_stream_estimate* dense) {
+      g_del.last_pinned_estimate_room = room;
+      return g_del.api.estimate_load_layout(desc, layout, free_vram, total_vram, out, dense);
+    };
+    g_del.api.open_layout_with_pinned_room = [](const flyx_model_desc* desc, const flyx_open_layout_options* layout,
+                                                uint64_t room, flyx_bmodel** out) {
+      g_del.pinned_room += 512ull << 20;
+      g_del.opened_with_pinned_room = room;
+      return g_del.api.open_layout(desc, layout, out);
+    };
+    auto earlier_api = g_del.api;
+    earlier_api.struct_size = uint32_t(offsetof(flyx_backend_api, opened_expert_split) + sizeof(earlier_api.opened_expert_split));
+    check(flyx_backend_has_exact_load(&earlier_api) && !flyx_backend_has_pinned_load(&earlier_api),
+          "B6: the pinned-room hooks are optional for earlier ABI 90 backends");
+    plan::SpeedTable speed = speed_gpu1_base;
+    speed.pcie.h2d_pinned = {{512.0 * (1 << 20), rate}};
+    Engine e;
+    e.set_speed_table_for_test(speed, stage_kernels);
+    std::string err;
+    const bool ok = e.load(model_path, opts, &err);
+    check(ok && g_del.open_calls == 1 && g_del.pinned_room_reads >= 5,
+          "B6: unchanged staging bill survives 4 KiB pinned-room jitter (" + err + ")");
+    check(g_del.last_pinned_estimate_room && g_del.opened_with_pinned_room == g_del.last_pinned_estimate_room &&
+              g_del.pinned_room > *g_del.last_pinned_estimate_room,
+          "B6: open receives the confirmed sizing budget even when live pinned room rises inside open");
   }
 
   for (int drift : {0, 1, 2}) {

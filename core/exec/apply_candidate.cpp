@@ -180,6 +180,7 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
     room.device_free_before_reserve = snap.device_free_before_reserve;
     room.device_total = snap.device_total;
     room.disk_staging_budget = snap.disk_staging_budget;
+    room.free_pinned_ram_bytes = snap.free_pinned_ram_bytes;
     return room;
   };
   std::optional<QuoteRequest> sizing_request;
@@ -317,7 +318,6 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
             return false;
           }
         }
-
         if (!is_settle && req.another_request_open && !req.move_requested && req.reservation.return_bytes == 0) {
           if (refuse_reason) *refuse_reason = "no return space fenced: admission never spends return space";
           return false;
@@ -385,12 +385,22 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
           }
           if (sizing && available(*confirm).sizing_inputs() != sizing->inputs) {
             size_at(*confirm);
-            confirm = backend.snapshot();
-            if (!backend.barrier_held() || !confirm || !same_source(*confirm) ||
-                available(*confirm).sizing_inputs() != sizing->inputs) {
+            auto after_sizing = backend.snapshot();
+            if (!backend.barrier_held() || !after_sizing || !same_source(*after_sizing) ||
+                !available(*after_sizing).sizing_inputs().same_device_room(sizing->inputs)) {
               if (refuse_reason) *refuse_reason = "live headroom changed during final sizing: nothing moved";
               return false;
             }
+            if (available(*after_sizing).sizing_inputs() != sizing->inputs) {
+              if (!admit(*confirm)) {
+                if (refuse_reason) *refuse_reason = apply_err;
+                return false;
+              }
+              // Take one more sizing read for the latest pinned room. The move uses this
+              // very budget, so its staging layout stays fixed through another room tick.
+              size_at(*after_sizing);
+            }
+            confirm = std::move(after_sizing);
           }
           if (!confirm->device_free.has_value() || !confirm->host_pageable_free.has_value() ||
               (before->host_pinned_free.has_value() && !confirm->host_pinned_free.has_value()) ||
@@ -525,7 +535,7 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
           }
           // Final sizing re-check handled before confirm_need above when sizing != headroom.
         }
-        if (!backend.move) {
+        if (!backend.move && !backend.move_with_sizing) {
           if (refuse_reason) {
             *refuse_reason =
                 is_settle ? "no backend move entry: nothing settled" : "no backend move entry: nothing moved";
@@ -540,7 +550,9 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
           return false;
         }
 
-        const int rc = backend.move();
+        const int rc = backend.move_with_sizing
+                           ? backend.move_with_sizing(sizing ? sizing->inputs : MemoryTable::SizingInputs{})
+                           : backend.move();
         if (rc == 1 || rc == 2) {
           const bool intact = backend.verify_old();
           if (!intact || !backend.barrier_held()) {

@@ -1998,6 +1998,14 @@ typedef struct flyx_backend_api {
   int (*open_layout)(const flyx_model_desc* desc, const flyx_open_layout_options* opts, flyx_bmodel** out);
   /* Read exact bound target-layer counts, one entry per layer. */
   int (*opened_expert_split)(flyx_bmodel* m, int32_t* out, uint32_t count);
+  /* ABI 90 optional tail. Size and bind offload staging against the same
+   * free pinned room observed before allocation, in bytes. Zero is a known
+   * exhausted budget. A backend's explicit pinned budget option still applies. */
+  int (*estimate_load_layout_with_pinned_room)(const flyx_model_desc* desc, const flyx_open_layout_options* opts,
+                                             uint64_t free_vram, uint64_t total_vram, uint64_t free_pinned_ram_bytes,
+                                             flyx_load_estimate* out, flyx_dense_stream_estimate* dense);
+  int (*open_layout_with_pinned_room)(const flyx_model_desc* desc, const flyx_open_layout_options* opts,
+                                    uint64_t free_pinned_ram_bytes, flyx_bmodel** out);
 } flyx_backend_api;
 
 /* ABI compatibility: ABI 88 and 89 backends keep working cleanly via size-checked optional hooks.
@@ -2069,6 +2077,13 @@ static inline int flyx_backend_has_exact_load(const flyx_backend_api* api) {
   return api && api->abi_version >= 90u &&
          api->struct_size >= (uint32_t)(offsetof(flyx_backend_api, opened_expert_split) + sizeof(api->opened_expert_split)) &&
          api->estimate_load_layout && api->open_layout && api->opened_expert_split;
+}
+
+static inline int flyx_backend_has_pinned_load(const flyx_backend_api* api) {
+  return flyx_backend_has_exact_load(api) &&
+         api->struct_size >= (uint32_t)(offsetof(flyx_backend_api, open_layout_with_pinned_room) +
+                                       sizeof(api->open_layout_with_pinned_room)) &&
+         api->estimate_load_layout_with_pinned_room && api->open_layout_with_pinned_room;
 }
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);

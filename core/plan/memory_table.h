@@ -276,6 +276,7 @@ struct MemoryNeeded {
     std::vector<LayerResidency> layer_residency;    // per-layer R0 residency (dense, experts, KV positions)
     // Streamed dense weights, one matrix cell per layer and observed host class.
     std::optional<std::vector<MemoryEntry>> dense_host_cells;
+    std::optional<uint64_t> dense_pinned_staging_bytes;
     std::vector<int32_t> device_positions_per_cache;  // ABI 90 per-KV-cache device positions (empty: scalar broadcast)
     std::vector<int32_t> copy_host_per_cache;         // ABI 90 per-KV-cache host copy flags (empty: scalar broadcast)
     bool shadow_only = false;  // frozen shadow quote: never authorizes apply or settle
@@ -400,10 +401,14 @@ class MemoryTable {
     bool operator==(const PleMemoryUse&) const = default;
   };
   // Live arguments supplied to the device estimator, before planner reserves.
-  // CPU sizing uses the model and layout alone, so both arguments are absent.
+  // CPU sizing uses the model and layout alone, so these arguments are absent.
   struct SizingInputs {
     std::optional<uint64_t> device_free;
     std::optional<uint64_t> device_total;
+    std::optional<uint64_t> free_pinned_ram_bytes;
+    bool same_device_room(const SizingInputs& other) const {
+      return device_free == other.device_free && device_total == other.device_total;
+    }
     bool operator==(const SizingInputs&) const = default;
   };
   // Coherent machine room snapshot per epoch: free VRAM, split host budgets,
@@ -420,7 +425,8 @@ class MemoryTable {
     uint64_t resource_version = 0;
     std::optional<uint64_t> device_free_before_reserve;
     std::optional<uint64_t> device_total;
-    SizingInputs sizing_inputs() const { return {device_free_before_reserve, device_total}; }
+    std::optional<uint64_t> free_pinned_ram_bytes;
+    SizingInputs sizing_inputs() const { return {device_free_before_reserve, device_total, free_pinned_ram_bytes}; }
     bool operator==(const AvailableMemory&) const = default;
   };
   // Disjoint target-only capacity (excludes MTP, external drafters, PLE lookup tables, vision parts).
@@ -496,6 +502,7 @@ class MemoryTable {
     QuoteRequest request;
     std::optional<MainModelMemory> main_model_memory;
     std::optional<std::vector<MemoryEntry>> dense_host_cells;
+    std::optional<uint64_t> dense_pinned_staging_bytes;
     std::optional<flyx_seq_size> seq_size;
     bool has_qsa_pcie_traffic_counted_by = false;
     std::optional<QsaPcieTrafficCountedBy> qsa_pcie_traffic_counted_by;
