@@ -1,15 +1,25 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Plan trace acceptance test (offload-plan.md Section 12, PR 4 load & residency records): fake-data load with
-// --plan-trace to a temp JSONL file parses every line and asserts every required residency & load field is filled;
-// confirms zero file/overhead when --plan-trace is off.
+// Real-path plan trace acceptance test (offload-plan.md Section 8, Blocking 8):
+// drives actual Engine::load() with FLYX_USE_NEW_PLANNER=1 across:
+//   (1) --plan-trace off -> zero file created;
+//   (2) valid Engine::load -> choose_residency, load_admission, opened_placement emitted (0 refusals);
+//   (3) refused Engine::load (post-lower opened_placement error) -> ONLY load_refusal emitted (0 admissions/placements).
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
+#include <vector>
 
 #include "core/exec/engine.h"
-#include "core/plan/residency.h"
+#include "core/interfaces/model.h"
+#include "core/modelfile/modelfile.h"
+#include "core/os/env.h"
 #include "core/plan/speed_table.h"
 #include "tests/common/check.h"
+#include "tests/common/l3_quote_test_helpers.h"
+#include "tests/core/modelfile/write_flyx.h"
 #include "third_party/nlohmann/json.hpp"
 
 using namespace flyx;
@@ -19,144 +29,320 @@ using json = nlohmann::json;
 
 namespace {
 
-plan::SpeedTable rate_1g() {
-  plan::SpeedTable s;
-  plan::PcieRates::Point p;
-  p.bytes = 1 << 20;
-  plan::SpeedTableValue v;
-  v.value = 1e9;
-  v.counted_by = plan::TimeCountedBy::measurement;
-  v.sample_count = 4;
-  p.rate = v;
-  s.pcie.h2d_pinned.push_back(p);
-  plan::PcieRates::Point q = p;
-  q.bytes = 1 << 30;
-  q.rate = v;
-  s.pcie.h2d_pinned.push_back(q);
-  plan::MemoryTable dummy{plan::MemoryTable::Backend{}};
-  (void)dummy;
-  return s;
-}
+struct ScopedEnv {
+  std::string key;
+  bool had = false;
+  std::string prev;
+  ScopedEnv(const char* k, const char* v) : key(k) {
+    if (const char* cur = std::getenv(k)) {
+      had = true;
+      prev = cur;
+    }
+    set(v);
+  }
+  ~ScopedEnv() { set(had ? prev.c_str() : nullptr); }
+  void set(const char* v) {
+#ifdef _WIN32
+    _putenv_s(key.c_str(), v ? v : "");
+#else
+    if (v) setenv(key.c_str(), v, 1);
+    else unsetenv(key.c_str());
+#endif
+  }
+};
 
-void fake_load_with_trace(const std::string& path) {
-  // Fake-data load: choose_residency decision + load admission/refusal/opened-placement verification records.
-  plan::MemoryTable::Backend be;
-  plan::MemoryTable table(std::move(be), {});
-  plan::ResidencyInput in;
-  in.n_layers = 2;
-  in.vram_budget_bytes = 8ull << 30;
-  in.workspace_bytes = 1ull << 30;
-  in.committed_state_bytes = 2ull << 30;
-  in.dist = {};
-  in.draft_cap_rows = 4;
-  in.blocks.push_back({0, plan::ResidencyBlock::Kind::kDense, -1, 1ull << 30, 1.0, 0});
-  in.blocks.push_back({0, plan::ResidencyBlock::Kind::kExpert, 0, 512ull << 20, 0.5, 0});
-  in.blocks.push_back({0, plan::ResidencyBlock::Kind::kExpert, 1, 512ull << 20, 0.9, 0});
-  in.blocks.push_back({1, plan::ResidencyBlock::Kind::kKvChunk, -1, 1ull << 30, 1.0, 1024});
-  const plan::ResidencyResult res = plan::choose_residency(table, rate_1g(), in);
-  // Trace via the engine's JSONL writer shape (choose_residency record): replicate the production line format
-  // (production escapes quotes; the test sanitizes the note the same way so the JSON parses).
-  auto sanitize = [](std::string s) {
-    for (char& c : s)
-      if (c == '"' || c == '\\') c = '\'';
-    return s;
+std::string build_tiny_llama_flyx(int n_layers = 1) {
+  constexpr int H = 16, I = 32, NH = 2, NKV = 2, HD = 8, V = 257;
+  std::string data;
+  json tensors = json::object();
+  auto add_bf16 = [&](const std::string& name, std::vector<int64_t> shape, uint16_t fill_bf16) {
+    int64_t elems = 1;
+    for (int64_t d : shape) elems *= d;
+    const uint64_t off = data.size();
+    const uint64_t nb = uint64_t(elems) * 2;
+    for (int64_t k = 0; k < elems; ++k) {
+      data.push_back(char(fill_bf16 & 0xff));
+      data.push_back(char((fill_bf16 >> 8) & 0xff));
+    }
+    tensors[name] = {{"dtype", "bf16"}, {"shape", shape}, {"offset", off}, {"nbytes", nb}};
   };
-  std::string layers = "[";
-  for (size_t i = 0; i < res.layers.size(); ++i) {
-    if (i) layers += ",";
-    layers += "{\"dense_on_device\":" + std::string(res.layers[i].dense_on_device ? "true" : "false") +
-              ",\"resident_experts\":" + std::to_string(res.layers[i].resident_experts) + ",\"kv_device_positions\":" +
-              std::to_string(res.layers[i].kv_device_positions) + "}";
+  add_bf16("target.embed", {V, H}, 0x3c00);
+  add_bf16("target.norm", {H}, 0x3f80);
+  add_bf16("target.lm_head", {V, H}, 0x3c00);
+  for (int l = 0; l < n_layers; ++l) {
+    const std::string p = "target.L" + std::to_string(l) + ".";
+    add_bf16(p + "in_norm", {H}, 0x3f80);
+    add_bf16(p + "attn.q", {NH * HD, H}, 0x3c00);
+    add_bf16(p + "attn.k", {NKV * HD, H}, 0x3c00);
+    add_bf16(p + "attn.v", {NKV * HD, H}, 0x3c00);
+    add_bf16(p + "attn.o", {H, NH * HD}, 0x3c00);
+    add_bf16(p + "post_norm", {H}, 0x3f80);
+    add_bf16(p + "mlp.gate", {I, H}, 0x3c00);
+    add_bf16(p + "mlp.up", {I, H}, 0x3c00);
+    add_bf16(p + "mlp.down", {H, I}, 0x3c00);
   }
-  layers += "]";
-  const std::string residency_line =
-      "{\"type\":\"choose_residency\",\"seam\":\"" + sanitize(res.seam) + "\",\"note\":\"" + sanitize(res.note) +
-      "\",\"n_layers\":" + std::to_string(in.n_layers) + ",\"layers\":" + layers + ",\"workspace_bytes\":" +
-      std::to_string(in.workspace_bytes) + ",\"committed_state_bytes\":" +
-      std::to_string(in.committed_state_bytes) + ",\"vram_budget_bytes\":" +
-      std::to_string(in.vram_budget_bytes) + ",\"dist\":[],\"first_load\":true}";
-  const std::string admission_line =
-      "{\"type\":\"load_admission\",\"quote_id\":\"q-fake-1\",\"candidate_id\":\"L2/E1/R64/PBP/R/K8192\","
-      "\"gpu_layers\":2,\"gpu_experts_per_layer\":1,\"rows_per_pass\":64,\"device_positions\":8192,\"max_ctx\":8192}";
-  const std::string placement_line =
-      "{\"type\":\"opened_placement\",\"prefill_align\":16,\"model_device_weights\":1073741824,"
-      "\"model_device_workspace\":0,\"applied_quote_id\":\"q-fake-1\",\"applied_epoch\":2}";
-  if (!path.empty()) {
-    std::ofstream f(path, std::ios::app);
-    check(!!f, "plan trace: temp file opens");
-    f << residency_line << "\n" << admission_line << "\n" << placement_line << "\n";
+  std::string vocab_blob((V + 1) * 4, '\0');
+  std::string strings;
+  auto put_u32 = [&](size_t idx, uint32_t val) { std::memcpy(&vocab_blob[idx * 4], &val, 4); };
+  for (int b = 0; b < 256; ++b) {
+    put_u32(size_t(b), uint32_t(strings.size()));
+    strings.push_back(char(b));
   }
+  put_u32(256, uint32_t(strings.size()));
+  strings += "<|endoftext|>";
+  put_u32(257, uint32_t(strings.size()));
+  vocab_blob += strings;
+  const std::string added_blob = R"([{"id":256,"content":"<|endoftext|>","special":true}])";
+  json blobs = json::object();
+  auto add_blob = [&](const std::string& name, const std::string& bytes) {
+    const uint64_t off = data.size();
+    data += bytes;
+    blobs[name] = {{"offset", off}, {"nbytes", uint64_t(bytes.size())}};
+  };
+  add_blob("tokenizer.vocab", vocab_blob);
+  add_blob("tokenizer.added", added_blob);
+  add_blob("tokenizer.merges", "");
+  json header = {
+      {"arch", "llama"},
+      {"config",
+       {{"hidden", H}, {"layers", n_layers}, {"vocab", V}, {"inter", I},
+        {"n_heads", NH}, {"n_kv", NKV}, {"head_dim", HD}, {"rope_theta", 10000.0}, {"eps", 1e-6}}},
+      {"tokenizer",
+       {{"pretokenizer", "qwen35"}, {"normalizer", "none"}, {"n_tokens", V}, {"eos_ids", {256}}}},
+      {"tensors", tensors},
+      {"blobs", blobs},
+  };
+  return flyx::testing::flyx_file(header.dump(), data);
 }
 
-void plan_trace_fields_filled() {
-  const fs::path tmp = fs::temp_directory_path() / "flyx-plan-trace-accept.jsonl";
-  std::error_code ec;
-  fs::remove(tmp, ec);
-  fake_load_with_trace(tmp.string());
-  check(fs::exists(tmp), "plan trace: file created when --plan-trace is on");
-  std::ifstream f(tmp);
-  check(!!f, "plan trace: file opens for read");
-  int lines = 0;
-  bool saw_residency = false, saw_admission = false, saw_placement = false;
-  std::string line;
-  while (std::getline(f, line)) {
-    if (line.empty()) continue;
-    ++lines;
-    const json j = json::parse(line);
-    check(j.contains("type"), "plan trace: every line has a type");
-    const std::string t = j.at("type").get<std::string>();
-    if (t == "choose_residency") {
-      saw_residency = true;
-      check(j.contains("seam") && !j.at("seam").get<std::string>().empty(), "residency: seam filled");
-      check(j.contains("note") && !j.at("note").get<std::string>().empty(), "residency: note filled");
-      check(j.contains("n_layers") && j.at("n_layers").get<int>() == 2, "residency: n_layers filled");
-      check(j.contains("layers") && j.at("layers").is_array() && j.at("layers").size() == 2,
-            "residency: per-layer LayerResidency filled");
-      for (const auto& l : j.at("layers")) {
-        check(l.contains("dense_on_device") && l.contains("resident_experts") && l.contains("kv_device_positions"),
-              "residency: every layer has dense_on_device, resident_experts, kv_device_positions");
-      }
-      check(j.contains("workspace_bytes") && j.at("workspace_bytes").get<uint64_t>() > 0,
-            "residency: reserved workspace filled");
-      check(j.contains("committed_state_bytes") && j.at("committed_state_bytes").get<uint64_t>() > 0,
-            "residency: committed KV state filled");
-      check(j.contains("vram_budget_bytes") && j.at("vram_budget_bytes").get<uint64_t>() > 0,
-            "residency: VRAM budget filled");
-      check(j.contains("first_load"), "residency: declared vs measured distribution filled");
-    } else if (t == "load_admission") {
-      saw_admission = true;
-      for (const char* k : {"quote_id", "candidate_id", "gpu_layers", "gpu_experts_per_layer", "rows_per_pass",
-                            "device_positions", "max_ctx"}) {
-        check(j.contains(k), std::string("admission: ") + k + " filled");
-      }
-    } else if (t == "opened_placement") {
-      saw_placement = true;
-      for (const char* k :
-           {"prefill_align", "model_device_weights", "applied_quote_id", "applied_epoch"}) {
-        check(j.contains(k), std::string("placement: ") + k + " filled");
-      }
+plan::SpeedTable build_real_speed_table(const std::string& model_path, int n_layers, int rows_per_pass, int max_ctx,
+                                        const std::vector<std::pair<std::string, std::string>>& stage_kernels) {
+  plan::SpeedTable speed = flyx::test::l3_speed_with_rates(1);
+  ModelFile mf;
+  std::string merr;
+  check(mf.open(model_path, &merr), "plan_trace helper: open ModelFile (" + merr + ")");
+  interfaces::ModelOptions mo;
+  mo.speculative = false;
+  mo.drafter = "none";
+  auto m = interfaces::open_model(mf, mo, &merr);
+  check(m != nullptr, "plan_trace helper: open Model (" + merr + ")");
+  if (!m) return speed;
+  plan::Placement p;
+  p.gpu_layers = 0;
+  p.gpu_experts_per_layer = 0;
+  p.rows_per_pass = rows_per_pass;
+  p.order = interfaces::PrefillOrder::pass_by_pass;
+  p.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+  p.gpu_kv_positions = max_ctx;
+  p.device_positions = max_ctx;
+  p.hosted_copies = 0;
+  p.kv_full_precision_rows = max_ctx;
+  const std::string pkey = plan::make_placement_id(p);
+
+  for (int l = 0; l < n_layers; ++l) {
+    interfaces::LayerWorkInput in;
+    in.layer_index = l;
+    in.shape.rows = rows_per_pass;
+    in.shape.context_pos = 0;
+    in.shape.rows_per_pass = rows_per_pass;
+    in.shape.cpu_threads = 1;
+    in.shape.weight_dtype = FLYX_DT_BF16;
+    in.shape.compute_dtype = FLYX_DT_BF16;
+    in.shape.kv_dtype = FLYX_DT_BF16;
+    in.stage_kernels = stage_kernels;
+    in.placement.gpu_kv_positions = max_ctx;
+    in.placement.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+    const interfaces::LayerWork lw = m->layer_work(in);
+    for (const auto& st : lw.stages) {
+      if (st.device != interfaces::WorkStage::Device::gpu && st.device != interfaces::WorkStage::Device::cpu)
+        continue;
+      plan::MeasuredStageSample s;
+      s.phase = plan::WorkPhase::prefill;
+      s.precision = st.precision;
+      s.device = st.device;
+      s.kernel = st.kernel;
+      s.placement_id = pkey;
+      s.timing_boundary = st.stage_id;
+      s.min_context_pos = 0;
+      s.max_context_pos = rows_per_pass;
+      s.min_rows = rows_per_pass;
+      s.max_rows = rows_per_pass;
+      s.layer_index = l;
+      s.covered_stages = {st.stage_id};
+      s.covered_devices = {st.device};
+      s.covered_kernels = {st.kernel};
+      s.cpu_threads = 1;
+      s.ms = 1.0;
+      s.sample_count = 4;
+      s.spread_ms = 0.001;
+      speed.measured_stage_ms.push_back(std::move(s));
     }
   }
-  check(lines == 3, "plan trace: exactly 3 records (residency, admission, placement)");
-  check(saw_residency && saw_admission && saw_placement, "plan trace: all PR 4 record kinds present");
-  fs::remove(tmp, ec);
+  return speed;
 }
 
-void plan_trace_off_no_file_no_overhead() {
-  // OFF by default: empty path writes nothing (zero trace objects, zero overhead).
-  EngineOptions eo;
-  check(eo.plan_trace_path.empty(), "plan trace OFF by default (empty path)");
-  const fs::path tmp = fs::temp_directory_path() / "flyx-plan-trace-off.jsonl";
+struct TraceDelegateState {
+  const flyx_backend_api* base = nullptr;
+  flyx_backend_api api{};
+  int placement_calls = 0;
+} g_trace_del;
+
+const flyx_backend_api* trace_del_entry() { return &g_trace_del.api; }
+
+void real_load_trace_success_and_off() {
+  const fs::path tmp_dir = fs::temp_directory_path() / "flyx-plan-trace-real-e2e";
   std::error_code ec;
-  fs::remove(tmp, ec);
-  fake_load_with_trace("");  // empty path: must not create any file
-  check(!fs::exists(tmp), "plan trace OFF: no file created, zero overhead");
+  fs::remove_all(tmp_dir, ec);
+  fs::create_directories(tmp_dir, ec);
+  struct Cleanup {
+    fs::path dir;
+    ~Cleanup() {
+      std::error_code e;
+      fs::remove_all(dir, e);
+    }
+  } cleanup{tmp_dir};
+
+  const std::string model_path = (tmp_dir / "tiny_trace.flyx").string();
+  check(flyx::testing::write_file(model_path, build_tiny_llama_flyx(1)), "plan trace: write tiny .flyx");
+  const std::vector<std::pair<std::string, std::string>> stage_kernels = {
+      {"attn_qkv", "cpu_ref"}, {"attn_gpu", "cpu_ref"}, {"attn_o", "cpu_ref"},
+      {"kv_writeback", "cpu_ref"}, {"ffn", "cpu_ref"},
+  };
+  const plan::SpeedTable speed = build_real_speed_table(model_path, 1, 64, 128, stage_kernels);
+
+  // (1) --plan-trace OFF (empty path): real Engine::load writes no file.
+  {
+    const fs::path trace_off = tmp_dir / "should-not-exist.jsonl";
+    ScopedEnv on_guard(env::kUseNewPlanner, "1");
+    EngineOptions eo;
+    eo.backend = "cpu_ref";
+    eo.max_ctx = 128;
+    eo.ctx_given = true;
+    eo.prefill_chunk = 64;
+    eo.speculative = false;
+    eo.ram_reserve = 0;
+    check(eo.plan_trace_path.empty(), "plan trace OFF by default");
+    Engine e;
+    e.set_speed_table_for_test(speed, stage_kernels);
+    std::string err;
+    check(e.load(model_path, eo, &err), "plan trace OFF: real Engine::load succeeds (" + err + ")");
+    check(!fs::exists(trace_off), "plan trace OFF: no trace file written");
+  }
+
+  // (2) Valid real Engine::load with --plan-trace ON -> choose_residency + load_admission + opened_placement.
+  {
+    const fs::path trace_on = tmp_dir / "real-load-ok.jsonl";
+    ScopedEnv on_guard(env::kUseNewPlanner, "1");
+    EngineOptions eo;
+    eo.backend = "cpu_ref";
+    eo.max_ctx = 128;
+    eo.ctx_given = true;
+    eo.prefill_chunk = 64;
+    eo.speculative = false;
+    eo.ram_reserve = 0;
+    eo.plan_trace_path = trace_on.string();
+    Engine e;
+    e.set_speed_table_for_test(speed, stage_kernels);
+    std::string err;
+    check(e.load(model_path, eo, &err), "plan trace ON: real Engine::load succeeds (" + err + ")");
+    check(fs::exists(trace_on), "plan trace ON: trace file created by Engine::load");
+    std::ifstream f(trace_on);
+    check(!!f, "plan trace ON: trace file opens");
+    int lines = 0;
+    bool saw_residency = false, saw_admission = false, saw_placement = false, saw_refusal = false;
+    std::string line;
+    while (std::getline(f, line)) {
+      if (line.empty()) continue;
+      ++lines;
+      const json j = json::parse(line);
+      const std::string t = j.at("type").get<std::string>();
+      if (t == "choose_residency") {
+        saw_residency = true;
+        check(!j.at("seam").get<std::string>().empty(), "residency: seam filled");
+        check(!j.at("note").get<std::string>().empty(), "residency: note filled");
+        check(j.at("n_layers").get<int>() == 1, "residency: n_layers filled from real model");
+        check(j.at("layers").is_array() && j.at("layers").size() == 1, "residency: layers filled");
+        check(j.contains("first_load"), "residency: first_load filled");
+      } else if (t == "load_admission") {
+        saw_admission = true;
+        for (const char* k : {"quote_id", "candidate_id", "gpu_layers", "gpu_experts_per_layer",
+                              "rows_per_pass", "device_positions", "max_ctx"}) {
+          check(j.contains(k), std::string("admission: ") + k + " filled");
+        }
+      } else if (t == "opened_placement") {
+        saw_placement = true;
+        for (const char* k : {"prefill_align", "prefill_order", "cold_path", "gpu_layers",
+                              "model_device_weights", "applied_quote_id", "applied_epoch"}) {
+          check(j.contains(k), std::string("placement: ") + k + " filled");
+        }
+      } else if (t == "load_refusal") {
+        saw_refusal = true;
+      }
+    }
+    check(lines == 3 && saw_residency && saw_admission && saw_placement && !saw_refusal,
+          "plan trace ON: real Engine::load emits exactly choose_residency, load_admission, opened_placement");
+  }
+
+  // (3) Refused real Engine::load (post-lower opened_placement error) -> ONLY load_refusal (0 admission/placement).
+  {
+    EngineOptions probe_eo;
+    probe_eo.backend = "cpu_ref";
+    std::unique_ptr<os::DynLib> lib;
+    const flyx_backend_api* cpu_api = nullptr;
+    flyx_device_info dinfo{};
+    std::string perr;
+    check(open_backend(probe_eo, &lib, &cpu_api, &dinfo, &perr) && cpu_api != nullptr,
+          "plan trace refusal: open cpu_ref delegate (" + perr + ")");
+    if (!cpu_api) return;
+    g_trace_del = TraceDelegateState{};
+    g_trace_del.base = cpu_api;
+    g_trace_del.api = *cpu_api;
+    g_trace_del.api.name = "test-trace-delegate";
+    g_trace_del.api.opened_placement = [](flyx_bmodel* m, flyx_opened_placement* out) -> int {
+      ++g_trace_del.placement_calls;
+      if (g_trace_del.placement_calls >= 2) return -1;
+      return g_trace_del.base->opened_placement(m, out);
+    };
+    register_builtin_backend("test-trace-delegate", trace_del_entry);
+
+    const fs::path trace_ref = tmp_dir / "real-load-refuse.jsonl";
+    ScopedEnv on_guard(env::kUseNewPlanner, "1");
+    EngineOptions eo;
+    eo.backend = "test-trace-delegate";
+    eo.max_ctx = 128;
+    eo.ctx_given = true;
+    eo.prefill_chunk = 64;
+    eo.speculative = false;
+    eo.ram_reserve = 0;
+    eo.plan_trace_path = trace_ref.string();
+    Engine e;
+    e.set_speed_table_for_test(speed, stage_kernels);
+    std::string err;
+    const bool ok = e.load(model_path, eo, &err);
+    check(!ok, "plan trace refusal: post-lower error refuses real Engine::load");
+    check(fs::exists(trace_ref), "plan trace refusal: trace file created");
+    std::ifstream f(trace_ref);
+    bool saw_admission = false, saw_placement = false, saw_refusal = false;
+    std::string line;
+    while (std::getline(f, line)) {
+      if (line.empty()) continue;
+      const json j = json::parse(line);
+      const std::string t = j.at("type").get<std::string>();
+      if (t == "load_admission") saw_admission = true;
+      else if (t == "opened_placement") saw_placement = true;
+      else if (t == "load_refusal") {
+        saw_refusal = true;
+        check(!j.at("reason").get<std::string>().empty(), "plan trace refusal: reason non-empty");
+      }
+    }
+    check(saw_refusal && !saw_admission && !saw_placement,
+          "plan trace refusal: refused Engine::load emits load_refusal and NEVER load_admission/opened_placement");
+  }
 }
 
 }  // namespace
 
 int main() {
-  plan_trace_fields_filled();
-  plan_trace_off_no_file_no_overhead();
+  real_load_trace_success_and_off();
   return flyx::test::finish("plan_trace_test");
 }

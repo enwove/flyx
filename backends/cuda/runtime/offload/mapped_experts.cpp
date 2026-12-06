@@ -459,6 +459,74 @@ bool ExpertAddressSpace::resident(std::pair<int, int> pair, size_t slot) const {
   return true;
 }
 
+int ExpertAddressSpace::layer_resident_experts(const MappedExpertPair& layer) const {
+  std::shared_lock<std::shared_mutex> pages(pages_mu_);
+  const auto it = histograms_.find(layer.weights);
+  const int n = layer.gate.mat.n_experts;
+  if (it == histograms_.end() || n <= 0 || it->second.order.slot.size() != size_t(n)) return -1;
+  int hot = 0;
+  for (int e = 0; e < n; ++e) {
+    const int slot = it->second.order.slot[size_t(e)];
+    if (slot < 0 || slot >= n) return -1;
+    if (resident(layer.weights, size_t(slot))) ++hot;
+  }
+  return hot;
+}
+
+int ExpertAddressSpace::layer_expert_host_copy(const MappedExpertPair& layer, int expert) const {
+  std::shared_lock<std::shared_mutex> pages(pages_mu_);
+  const int n = layer.gate.mat.n_experts;
+  const auto it = histograms_.find(layer.weights);
+  if (it == histograms_.end() || expert < 0 || expert >= n || it->second.order.slot.size() != size_t(n)) return -1;
+  const int slot = it->second.order.slot[size_t(expert)];
+  if (slot < 0 || slot >= n) return -1;
+  bool any_paged = false;
+  bool any_device = false;
+  for (const auto& plane : planes_) {
+    if (!holds(layer.weights, plane.weight)) continue;
+    if (plane.hot.empty()) continue;  // wholly device-resident small plane (no host copy)
+    any_paged = true;
+    const size_t first = size_t(slot) * plane.stride / granule_;
+    const size_t last = (size_t(slot + 1) * plane.stride - 1) / granule_;
+    for (size_t p = first; p <= last; ++p) {
+      if (plane.hot[p]) {
+        any_device = true;
+        break;
+      }
+    }
+    if (any_device) break;
+  }
+  if (!any_paged) return 0;
+  // Evicting a resident mapped page relocates its physical handle between device and host (relocate_expert_page),
+  // so only mapped experts whose pages are all backed in host RAM have a host copy (0 eviction copies).
+  return any_device ? 0 : 1;
+}
+
+int ExpertAddressSpace::layer_router_hits(const MappedExpertPair& layer, uint64_t* out_distinct, uint64_t* out_rows,
+                                          uint64_t* per_expert, int32_t n_per_expert) const {
+  std::shared_lock<std::shared_mutex> pages(pages_mu_);
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto it = histograms_.find(layer.weights);
+  const int n = layer.gate.mat.n_experts;
+  if (it == histograms_.end() || n <= 0 || !it->second.device || it->second.order.slot.size() != size_t(n)) return -1;
+  const Histogram& h = it->second;
+  std::vector<uint32_t> live(size_t(n) * 2, 0);
+  if (cudaMemcpy(live.data(), h.device, live.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost) != cudaSuccess) return -1;
+  uint64_t distinct = 0, cold_rows = 0;
+  for (int e = 0; e < n; ++e) {
+    const uint64_t hits_e = h.total_hits[size_t(e)] + uint64_t(live[size_t(e)]) + uint64_t(live[size_t(n + e)]);
+    if (per_expert && e < n_per_expert) per_expert[e] = hits_e;
+    const int slot = h.order.slot[size_t(e)];
+    if (slot >= 0 && slot < n && !resident(layer.weights, size_t(slot)) && hits_e > 0) {
+      ++distinct;
+      cold_rows += hits_e;
+    }
+  }
+  if (out_distinct) *out_distinct = distinct;
+  if (out_rows) *out_rows = cold_rows;
+  return 0;
+}
+
 void ExpertAddressSpace::select_gather(bool r1_only) {
   int kept = 0, classes = 0;
   bool changed = false;
@@ -583,6 +651,7 @@ void ExpertAddressSpace::observe(bool between_requests) {
     const size_t n = h.order.scores.size();
     CK(cudaMemcpy(h.order.counts.data(), h.device, n * sizeof(uint32_t), cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(h.decode.data(), h.device + n, n * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    for (size_t i = 0; i < n; ++i) h.total_hits[i] += uint64_t(h.order.counts[i]) + uint64_t(h.decode[i]);
     CK(cudaMemset(h.device, 0, 2 * n * sizeof(uint32_t)));
     if (user_started_) record_decode(pair, h);
     std::fill(h.recorded.begin(), h.recorded.end(), 0);

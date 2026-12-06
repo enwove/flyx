@@ -167,6 +167,13 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
 
   bool handled = false;
   std::string apply_err;
+  plan::MemoryTable::AvailableMemory avail_before;
+  avail_before.free_vram_known = before->device_free.has_value();
+  avail_before.free_vram = before->device_free.value_or(0);
+  avail_before.pinned_host_budget = before->host_pinned_free;
+  avail_before.pageable_host_budget = before->host_pageable_free;
+  avail_before.total_host_budget = before->host_pinned_free;
+  avail_before.resource_version = before->resource_version;
   const bool applied_ok = backend.memory_table->apply_plan(
       req.reservation.quote_version, req.reservation.quote_id, barrier_cb,
       [&](const MemoryNeeded::CandidateQuote& q, std::string* refuse_reason) -> bool {
@@ -296,10 +303,14 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
           return true;
         }
 
-        // Coherent admission snapshot at the move: the issued bill is compared directly against current headroom.
-        // A pure headroom tick with the same bill/placement that still fits proceeds; only a bill/placement change
-        // or a headroom shortfall refuses (never sleeps, never re-opens on jitter).
+        // Coherent admission snapshot at the move: enforce the EXACT same quote-derived peak, fence, and session
+        // checks against the final confirmed snapshot (pre-open: admission + return fence & committed_sessions;
+        // post-open move: incremental bill upload + new_workspace + session_growth + fence; settle: incremental
+        // without fence). Any unknown budget, session escalation, or peak shortfall refuses BEFORE moving.
         {
+          auto sat_add = [](uint64_t a, uint64_t b) -> uint64_t {
+            return a > UINT64_MAX - b ? UINT64_MAX : a + b;
+          };
           const std::optional<ApplyBackend::Snapshot> confirm = backend.snapshot();
           if (!backend.barrier_held()) {
             if (refuse_reason) {
@@ -316,7 +327,8 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
             return false;
           }
           const bool same_bill = confirm->quote_version == before->quote_version && confirm->quote_id == before->quote_id &&
-                                 confirm->candidate == before->candidate;
+                                 confirm->candidate == before->candidate &&
+                                 confirm->resource_version == before->resource_version;
           if (!same_bill) {
             if (refuse_reason) {
               *refuse_reason = is_settle ? "live headroom changed before settle: nothing settled"
@@ -324,40 +336,100 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
             }
             return false;
           }
-          // Same bill/placement: verify it still fits the confirmed headroom (tick tolerant, shortfall refuses).
-          if (confirm->device_free.has_value() && before->device_free.has_value()) {
-            // Fits check happens below via reservation vs headroom; a tick that still fits proceeds.
+          if (!confirm->device_free.has_value() || !confirm->host_pinned_free.has_value() ||
+              !confirm->host_pageable_free.has_value()) {
+            if (refuse_reason) {
+              *refuse_reason = is_settle ? "confirmed pre-settle budgets became unknown: nothing settled"
+                                         : "confirmed pre-move budgets became unknown: nothing moved";
+            }
+            return false;
           }
-          if (*confirm != *before) {
-            // Headroom ticked: re-verify the reservation fits the confirmed room; refuse only on shortfall.
-            if (confirm->device_free.has_value() && req.reservation.device_bytes > *confirm->device_free &&
-                *confirm->device_free != UINT64_MAX) {
+          std::optional<MemoryNeeded::CandidateQuote::MemoryToReserve> confirm_need;
+          uint64_t peak_device_need = 0;
+          if (!is_settle && req.reservation.pre_open) {
+            if (confirm->committed_sessions < 1) {
+              if (refuse_reason) *refuse_reason = "pre-open confirmed snapshot missing committed load session";
+              return false;
+            }
+            if (q.committed_sessions < confirm->committed_sessions) {
               if (refuse_reason) {
-                *refuse_reason = is_settle ? "settle device headroom short"
-                                           : (req.reservation.pre_open ? "pre-open device headroom short"
-                                                                       : "device headroom short");
+                *refuse_reason = "quote committed_sessions below confirmed committed load requirement";
               }
               return false;
             }
-            if (confirm->host_pinned_free.has_value() && *confirm->host_pinned_free != UINT64_MAX &&
-                req.reservation.pinned_ram_bytes > *confirm->host_pinned_free) {
+            if (req.reservation.committed_sessions < confirm->committed_sessions) {
               if (refuse_reason) {
-                *refuse_reason = is_settle ? "settle pinned headroom short"
-                                           : (req.reservation.pre_open ? "pre-open pinned headroom short"
-                                                                       : "pinned headroom short");
+                *refuse_reason = "reservation committed_sessions below confirmed committed load requirement";
               }
               return false;
             }
-            if (confirm->host_pageable_free.has_value() && *confirm->host_pageable_free != UINT64_MAX &&
-                req.reservation.pageable_ram_bytes > *confirm->host_pageable_free) {
+            confirm_need =
+                q.memory_to_reserve(refuse_reason, std::max(confirm->committed_sessions, q.committed_sessions));
+            if (!confirm_need) return false;
+            if (req.reservation.full_context_bytes < confirm_need->quoted_context_bytes) {
               if (refuse_reason) {
-                *refuse_reason = is_settle ? "settle pageable headroom short"
-                                           : (req.reservation.pre_open ? "pre-open pageable headroom short"
-                                                                       : "pageable headroom short");
+                *refuse_reason = "under-reserved confirmed pre-open: full_context_bytes below quoted context";
               }
               return false;
             }
-            // Fits: proceed on the confirmed snapshot (tick tolerated, no sleep, no reopen).
+            if (req.reservation.return_bytes < confirm_need->return_fence) {
+              if (refuse_reason) *refuse_reason = "under-reserved confirmed pre-open: return_bytes below quote";
+              return false;
+            }
+            if (req.reservation.device_bytes < confirm_need->device_admission) {
+              if (refuse_reason) *refuse_reason = "insufficient confirmed device reservation: below quote need";
+              return false;
+            }
+            if (req.reservation.pinned_ram_bytes < confirm_need->pinned ||
+                req.reservation.pageable_ram_bytes < confirm_need->pageable) {
+              if (refuse_reason) *refuse_reason = "insufficient confirmed host reservation: below quote need";
+              return false;
+            }
+            const uint64_t fence = std::max(req.reservation.return_bytes, confirm_need->return_fence);
+            const uint64_t dev_adm = std::max(req.reservation.device_bytes, confirm_need->device_admission);
+            peak_device_need = sat_add(dev_adm, fence);
+          } else {
+            if (!q.upload_bytes.has_value()) {
+              if (refuse_reason) {
+                *refuse_reason = is_settle ? "unknown upload_bytes at confirm: nothing settled"
+                                           : "unknown upload_bytes at confirm: nothing moved";
+              }
+              return false;
+            }
+            confirm_need = q.memory_to_reserve(refuse_reason);
+            if (!confirm_need) return false;
+            const uint64_t inc =
+                sat_add(*q.upload_bytes, sat_add(confirm_need->new_workspace_bytes, confirm_need->session_growth_bytes));
+            const uint64_t fence =
+                is_settle ? 0 : std::max(req.reservation.return_bytes, confirm_need->return_fence);
+            peak_device_need = sat_add(inc, fence);
+          }
+          if (*confirm->device_free != UINT64_MAX && peak_device_need > *confirm->device_free) {
+            if (refuse_reason) {
+              *refuse_reason = is_settle ? "settle confirmed incremental peak device headroom short"
+                                         : (req.reservation.pre_open
+                                                ? "pre-open confirmed device headroom short for peak + return fence"
+                                                : "confirmed incremental peak device headroom short");
+            }
+            return false;
+          }
+          const uint64_t need_pinned = std::max(req.reservation.pinned_ram_bytes, confirm_need->pinned);
+          const uint64_t need_pageable = std::max(req.reservation.pageable_ram_bytes, confirm_need->pageable);
+          if (*confirm->host_pinned_free != UINT64_MAX && need_pinned > *confirm->host_pinned_free) {
+            if (refuse_reason) {
+              *refuse_reason = is_settle ? "settle pinned headroom short"
+                                         : (req.reservation.pre_open ? "pre-open pinned headroom short"
+                                                                     : "pinned headroom short");
+            }
+            return false;
+          }
+          if (*confirm->host_pageable_free != UINT64_MAX && need_pageable > *confirm->host_pageable_free) {
+            if (refuse_reason) {
+              *refuse_reason = is_settle ? "settle pageable headroom short"
+                                         : (req.reservation.pre_open ? "pre-open pageable headroom short"
+                                                                     : "pageable headroom short");
+            }
+            return false;
           }
         }
         if (!backend.move) {
@@ -453,6 +525,7 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
         handled = true;
         return true;
       },
+      avail_before,
       &apply_err,
       is_settle,
       req.reservation.return_bytes,

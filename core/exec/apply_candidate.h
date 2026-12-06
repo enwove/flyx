@@ -63,6 +63,7 @@ struct ApplyBackend {
     std::optional<uint64_t> host_pinned_free;
     std::optional<uint64_t> host_pageable_free;
     int committed_sessions = 0;  // authoritative load requirement for pre-open
+    uint64_t resource_version = 0;
     bool operator==(const Snapshot&) const = default;
   };
   std::function<int()> move;

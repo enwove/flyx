@@ -1080,6 +1080,7 @@ struct flyx_bmodel : ModelAllocations {
   flyx::cuda::RowBufs prefill_bufs;  // shared by every session's prefill
   // The prefill buffers' layer-major layout (option prefill_layer_major): sub_rows 0 where passes run as one.
   flyx::cuda::LayerMajor layer_major;
+  bool prefill_lm_active = false;  // true when shared prefill_bufs currently hold layer-major banks
   const char* layer_major_model_refusal = nullptr;  // the offload planner's descriptor check
   std::vector<void*> prefill_allocs;
   std::shared_ptr<flyx::cuda::VmmSlab> prefill_slab;  // VMM backing when available (shared with strata pools)
@@ -1700,6 +1701,9 @@ struct flyx_seq {
   // device part is shorter than the context are address ranges mapped from both (tiered_alloc), each with a view
   // whose rest is a device staging the caches of its role share (an attention reads one layer's at a time).
   int device_positions = INT32_MAX;
+  // ABI 90: optional per-cache boundaries overriding the scalar `device_positions` / `copy_host` when non-empty.
+  std::vector<int> device_positions_per_cache;
+  std::vector<int> copy_host_per_cache;
   // How a round's attention reads the K/V (flyx_seq_layout::method): FLYX_KV_STRATA keeps a low-bit copy of every
   // position of the caches in tiers, `kv_bits` a value, and reads it with strata attention.
   int kv_method = FLYX_KV_READ_ALL, kv_bits = 0;
@@ -1809,7 +1813,7 @@ struct flyx_seq {
     float* scales = nullptr;  // its staging's scales (scale_floats a position: FP8's KV heads; 0: none)
   };
   Tiered tiered_alloc(size_t positions, size_t row, int role, int parity, int scale_floats, bool pageable = false,
-                      int ring_tail = 0, bool even_dev = false);
+                      int ring_tail = 0, bool even_dev = false, int cache_dev_pos = -1);
   // Hybrid WDDM pinned + pageable host K/V overflow (runtime/tiers.cpp, runtime/state.cpp).
   uint64_t pinned_budget = UINT64_MAX;  // sampled once per seq_size / seq_new_in so dry-run & real build agree
   size_t page_spill_vram = 0;           // extra VRAM headroom reserved in seq_size() for WDDM spill
@@ -2202,7 +2206,8 @@ int max_drafts(const Block& drafter);  // most drafts a round of this drafter ca
 // Grown where they hold fewer; with VMM also shrunk where no plan alive is wider (their memory then the device's again,
 // beyond what a session's strata pool still maps of the old slab).  Lowering and freeing happen at quiescence: no pass
 // runs on the buffers then.
-int ensure_prefill_rows(flyx_bmodel* m, int rows);
+int ensure_prefill_rows(flyx_bmodel* m, int rows, std::optional<bool> force_layer_major = std::nullopt);
+bool layer_major_model_takes(flyx_bmodel* m, std::string* why = nullptr);
 // Whether the model's prefill passes may run layer-major (option prefill_layer_major, LayerMajor): no, with why, where
 // a pass stages nothing (every weight resident), for a prefill alignment above 1 (GDN's intra-pass snapshots), a bf16
 // residual, or blocks whose row buffers carried from node to node it does not lay out (hyper-connections, PLE, MTP,

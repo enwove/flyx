@@ -115,6 +115,54 @@ void resplit_v1_noop() {
   check(next == cur, "resplit v1 is a clean no-op");
 }
 
+void two_rule_interpolation_and_stop_on_unfit() {
+  // Blocking 7 probes:
+  // 1) Interpolated size (2 MiB between 1 MiB and 4 MiB measured points) uses two-rule bound cleanly.
+  // 2) Greedy fill stops at the first highest-ratio block that does not fit (never skips to smaller blocks).
+  // 3) Block byte sizes and host storage class are read from MemoryTable when blocks omit bytes.
+  plan::SpeedTable speed;
+  speed.pcie.h2d_pinned.push_back(
+      {1ull << 20, {1e7, plan::TimeCountedBy::measurement, 4, "pcie", false}});
+  speed.pcie.h2d_pinned.push_back(
+      {4ull << 20, {2e7, plan::TimeCountedBy::measurement, 4, "pcie", false}});
+
+  plan::MemoryEntry e0;
+  e0.layer = 0;
+  e0.kind = plan::MemoryEntry::Kind::whole_layer;
+  e0.location = plan::MemoryLocation::pinned_ram;
+  e0.bytes = 2ull << 20;  // 2 MiB strictly between 1 MiB and 4 MiB points
+  plan::MemoryEntry e1;
+  e1.layer = 1;
+  e1.kind = plan::MemoryEntry::Kind::whole_layer;
+  e1.location = plan::MemoryLocation::pinned_ram;
+  e1.bytes = 1ull << 20;
+  plan::MemoryTable tbl(plan::MemoryTable::Backend{}, {e0, e1});
+
+  // Fits 2 MiB dense block priced via two-rule interpolation (0 bytes supplied in ResidencyBlock -> reads table).
+  {
+    plan::ResidencyInput in;
+    in.n_layers = 2;
+    in.vram_budget_bytes = 2ull << 20;
+    in.blocks.push_back({0, plan::ResidencyBlock::Kind::kDense, -1, 0, 1.0, 0});
+    const auto out = plan::choose_residency(tbl, speed, in);
+    check(out.layers.size() == 2 && out.layers[0].dense_on_device,
+          "Blocking 7: 2 MiB interpolated block between 1 MiB and 4 MiB points places cleanly from table");
+  }
+
+  // Stop on first unfittable block: highest-ratio 2 MiB block fails 1.5 MiB budget -> lower-ratio 1 MiB
+  // block MUST NOT be placed afterwards.
+  {
+    plan::ResidencyInput in;
+    in.n_layers = 2;
+    in.vram_budget_bytes = (1ull << 20) + (512ull << 10);  // 1.5 MiB
+    in.blocks.push_back({0, plan::ResidencyBlock::Kind::kDense, -1, 2ull << 20, 1.0, 0});
+    in.blocks.push_back({1, plan::ResidencyBlock::Kind::kDense, -1, 1ull << 20, 0.25, 0});
+    const auto out = plan::choose_residency(tbl, speed, in);
+    check(out.layers.size() == 2 && !out.layers[0].dense_on_device && !out.layers[1].dense_on_device,
+          "Blocking 7: stops on first unfittable block (does not skip to smaller lower-ratio block)");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -123,5 +171,6 @@ int main() {
   first_load_declared_scenario();
   measured_dist_drives_ordering();
   resplit_v1_noop();
+  two_rule_interpolation_and_stop_on_unfit();
   return flyx::test::finish("residency_test");
 }

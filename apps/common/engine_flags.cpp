@@ -295,7 +295,7 @@ std::string engine_flags_help(int ctx) {
          "                       experts: as vLLM, as SGLang (sm_120), or SGLang's prefill with llama.cpp's rounds),\n"
          "                       nvfp4/bf16 or nvfp4 (NVFP4 weights' NVFP4 prefill whatever the file says),\n"
          "                       exact (every format's own rounding everywhere); default: as the file has it\n"
-         "  --chat-template F    a Jinja chat template file instead of the model's\n";
+         "  --chat-template F    a Jinja chat template file instead of the model's\n"
           "  --plan-trace F       JSONL plan trace file for load-time decisions (choose_residency, admission,\n"
           "                       opened-placement verification); off by default (no file, zero overhead)\n";
 }

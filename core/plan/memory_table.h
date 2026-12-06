@@ -460,7 +460,6 @@ class MemoryTable {
       std::string prefill_scope;
       bool operator==(const QsaPcieTrafficCountedBy&) const = default;
     };
-    std::function<std::optional<AvailableMemory>()> resource_snapshot;
     std::function<std::optional<std::vector<QuoteRequest>>(const flyx_seq_layout&)> supported_candidates;
     std::function<std::optional<MainModelMemory>(const QuoteRequest&)> main_model_memory;
     // Target-only session KV (disjoint from MtpQuote::session and DrafterQuote::session).
@@ -520,24 +519,30 @@ class MemoryTable {
   MemoryTable& operator=(const MemoryTable&) = delete;
   MemoryTable(MemoryTable&&) = default;
   MemoryTable& operator=(MemoryTable&&) = default;
-  std::optional<MemoryNeeded> memory_needed(const QuoteRequest& req, std::string* refuse_reason) const;
-  // Validate ONLY: barrier, issued-quote binding with live re-verification,
-  // and the full admission peak (upload + new workspace + session growth +
-  // return fence) against live budgets, plus host headroom. Takes NO move
-  // callback and NO backend move handle, so by its C++ type signature it
-  // CANNOT move anything: the pass-boundary pre-check entry. The actual move
-  // goes through apply_plan, which re-validates fully at move time (state
-  // may have changed since this pre-check).
+  std::optional<MemoryNeeded> memory_needed(
+      const QuoteRequest& req,
+      const std::optional<AvailableMemory>& live_snapshot,
+      std::string* refuse_reason = nullptr,
+      const std::optional<AvailableMemory>* post_quote_snapshot = nullptr) const;
+  // Validate ONLY: barrier, issued-quote binding with caller-supplied live
+  // re-verification, and the full admission peak (upload + new workspace +
+  // session growth + return fence) against live budgets, plus host headroom.
+  // Takes NO move callback and NO backend move handle, so by its C++ type
+  // signature it CANNOT move anything: the pass-boundary pre-check entry.
+  // The actual move goes through apply_plan, which re-validates fully at
+  // move time (state may have changed since this pre-check).
   bool check_plan(
       uint64_t quote_version, const std::string& quote_id,
       const std::function<bool()>& barrier_held,
+      const std::optional<AvailableMemory>& snap_before,
       std::string* refuse_reason = nullptr,
       bool is_settle = false,
       std::optional<uint64_t> return_fence_override = std::nullopt,
       std::optional<uint64_t> live_device_free = std::nullopt,
       std::optional<uint64_t> live_pinned_free = std::nullopt,
       std::optional<uint64_t> live_pageable_free = std::nullopt,
-      std::optional<int> override_sessions = std::nullopt) const;
+      std::optional<int> override_sessions = std::nullopt,
+      const std::optional<AvailableMemory>* snap_after = nullptr) const;
   // Step A straight-line load entry (FLYX_USE_NEW_PLANNER=1 only): quotes the
   // entire feasible candidate set up front, once, at load scope — the ranked
   // candidate plus single-axis degradations, optional-drafter candidates, and
@@ -547,9 +552,12 @@ class MemoryTable {
   // pass-compute-*, plain-probe-*); those stay with the default-off old path
   // until Step C. Thin wrapper over quote_supported_candidates(opts,
   // base_layout): the only new load-scope surface on L2.
-  std::optional<MemoryNeeded> quote_for_load(const CandidatesToQuote& opts,
-                                             const flyx_seq_layout& base_layout,
-                                             std::string* refuse_reason) const;
+  std::optional<MemoryNeeded> quote_for_load(
+      const CandidatesToQuote& opts,
+      const flyx_seq_layout& base_layout,
+      const std::optional<AvailableMemory>& live_snapshot,
+      std::string* refuse_reason = nullptr,
+      const std::optional<AvailableMemory>* post_quote_snapshot = nullptr) const;
   // Step A readiness second (FLYX_USE_NEW_PLANNER=1 only): verifies each layer
   // the first request touches is resident or staged in the table's entries and
   // backed by explicit per-layer readiness facts observed in core/exec (never infers
@@ -562,14 +570,9 @@ class MemoryTable {
                          const std::vector<bool>& layer_ready,
                          const std::optional<int>& buffer_slots,
                          std::string* refuse_reason) const;
-  // Legacy/test-only forwarding overload (calls backend_.layer_ready/resource_snapshot inside core/plan; impure).
-  // Production (engine) uses the plain-facts overload above; tests migrate to it. Removed in Part 2 with PlanExecutor.
-  bool check_layer_ready(const MemoryNeeded::CandidateQuote& winner, std::string* refuse_reason) const;
-  // Pure layer count for core/exec readiness queries (no backend calls): the number of target layers (top+1).
+  // Pure matrix inspection for L1/core/exec (no backend calls).
+  const std::vector<MemoryEntry>& entries() const { return entries_; }
   int target_layer_count() const;
-  // Legacy/test-only live snapshot forwarding (calls backend_ inside core/plan; impure). Production uses
-  // NewPlannerLoadRequest::live_snapshot (core/exec). Removed in Part 2.
-  std::optional<AvailableMemory> live_resource_snapshot() const;
   // Current quote ledger epoch on this table (live, never cached by callers).
   uint64_t current_quote_version() const { return epoch_; }
   // Validate + move: re-validates fully at move time (never trusts the
@@ -579,13 +582,15 @@ class MemoryTable {
       uint64_t quote_version, const std::string& quote_id,
       const std::function<bool()>& barrier_held,
       const std::function<bool(const MemoryNeeded::CandidateQuote&, std::string* refuse_reason)>& apply_fn,
+      const std::optional<AvailableMemory>& snap_before,
       std::string* refuse_reason = nullptr,
       bool is_settle = false,
       std::optional<uint64_t> return_fence_override = std::nullopt,
       std::optional<uint64_t> live_device_free = std::nullopt,
       std::optional<uint64_t> live_pinned_free = std::nullopt,
       std::optional<uint64_t> live_pageable_free = std::nullopt,
-      std::optional<int> override_sessions = std::nullopt) const;
+      std::optional<int> override_sessions = std::nullopt,
+      const std::optional<AvailableMemory>* snap_after = nullptr) const;
 
  private:
   friend struct MemoryTableTestAccess;
@@ -599,9 +604,11 @@ class MemoryTable {
   uint64_t quote_version() const { return epoch_; }
   uint64_t table_id() const { return memory_table_id_; }
   void advance_quote_version();
-  std::optional<MemoryNeeded> memory_needed_many(const std::vector<QuoteRequest>& reqs,
-                                                 std::string* refuse_reason) const;
-  std::vector<MemoryEntry> entries() const { return entries_; }
+  std::optional<MemoryNeeded> memory_needed_many(
+      const std::vector<QuoteRequest>& reqs,
+      const std::optional<AvailableMemory>& live_snapshot,
+      std::string* refuse_reason = nullptr,
+      const std::optional<AvailableMemory>* post_quote_snapshot = nullptr) const;
   void set_entries(std::vector<MemoryEntry> entries) {
     entries_ = std::move(entries);
     advance_epoch();
@@ -636,21 +643,29 @@ class MemoryTable {
   std::optional<std::string> check_saved_entries() const { return check_entries(entries_); }
 
   std::optional<MemoryNeeded::CandidateQuote> read_issued_quote_checked(
-      uint64_t quote_version, const std::string& quote_id, AvailableMemory* snap_after_out,
+      uint64_t quote_version, const std::string& quote_id,
+      const std::optional<AvailableMemory>& snap_before,
+      const std::optional<AvailableMemory>* snap_after_in,
+      AvailableMemory* snap_after_out,
       std::string* refuse_reason = nullptr) const;
   // Full move-time validation shared by check_plan (pass-boundary pre-check)
-  // and apply_plan (move): barrier, live quote re-verification, full
-  // admission peaks, and host headroom. Returns the validated quote for
-  // apply_plan's move callback.
+  // and apply_plan (move): barrier, quote re-verification against caller
+  // snapshots, full admission peaks, and host headroom. Returns the validated
+  // quote for apply_plan's move callback.
   std::optional<MemoryNeeded::CandidateQuote> validated_plan_for_apply(
       uint64_t quote_version, const std::string& quote_id,
-      const std::function<bool()>& barrier_held, bool is_settle,
+      const std::function<bool()>& barrier_held,
+      const std::optional<AvailableMemory>& snap_before,
+      const std::optional<AvailableMemory>* snap_after_in,
+      bool is_settle,
       std::optional<uint64_t> return_fence_override, std::optional<uint64_t> live_device_free,
       std::optional<uint64_t> live_pinned_free, std::optional<uint64_t> live_pageable_free,
       std::optional<int> override_sessions, std::string* refuse_reason) const;
-  // Apply lookup: verify an issued quote against live backend state.
+  // Apply lookup: verify an issued quote against caller-supplied live snapshot state.
   std::optional<MemoryNeeded::CandidateQuote> read_issued_quote(
-      uint64_t quote_version, const std::string& quote_id, std::string* refuse_reason = nullptr) const;
+      uint64_t quote_version, const std::string& quote_id,
+      const std::optional<AvailableMemory>& snap_before,
+      std::string* refuse_reason = nullptr) const;
   // Reconcile an aggregate load estimate into disjoint target-only capacity by
   // subtracting the MTP, active-drafter, PLE, and vision components. Every byte
   // is counted once: components beyond the aggregate refuse.
@@ -675,33 +690,44 @@ class MemoryTable {
   static bool ple_fits(uint64_t bytes, bool pageable, std::optional<uint64_t> pinned_room,
                        std::optional<uint64_t> pageable_room, std::optional<uint64_t> total_room,
                        std::string* reason = nullptr);
-  bool check_for_memory_changes(std::string* refuse_reason = nullptr) const;
-  bool is_current(uint64_t quote_version) const { return check_for_memory_changes() && quote_version == epoch_; }
-  bool is_current(const MemoryNeeded::CandidateQuote& presented) const {
-    const auto authoritative = read_issued_quote(presented.quote_version, presented.quote_id);
+  bool check_for_memory_changes(const std::optional<AvailableMemory>& snap,
+                                std::string* refuse_reason = nullptr) const;
+  bool is_current(uint64_t quote_version, const std::optional<AvailableMemory>& snap) const {
+    return check_for_memory_changes(snap) && quote_version == epoch_;
+  }
+  bool is_current(const MemoryNeeded::CandidateQuote& presented, const std::optional<AvailableMemory>& snap) const {
+    const auto authoritative = read_issued_quote(presented.quote_version, presented.quote_id, snap);
     return authoritative.has_value() && *authoritative == presented;
   }
-  bool is_current(const MemoryNeeded& quote) const;
-  std::optional<MemoryNeeded> quote_again_if_outdated(uint64_t quote_version, const QuoteRequest& req,
-                                                      std::string* refuse_reason) const;
-  std::optional<MemoryNeeded> quote_all_again_if_outdated(uint64_t quote_version,
-                                                          const std::vector<QuoteRequest>& reqs,
-                                                          std::string* refuse_reason) const;
+  bool is_current(const MemoryNeeded& quote, const std::optional<AvailableMemory>& snap) const;
+  std::optional<MemoryNeeded> quote_again_if_outdated(
+      uint64_t quote_version, const QuoteRequest& req,
+      const std::optional<AvailableMemory>& live_snapshot, std::string* refuse_reason = nullptr,
+      const std::optional<AvailableMemory>* post_quote_snapshot = nullptr) const;
+  std::optional<MemoryNeeded> quote_all_again_if_outdated(
+      uint64_t quote_version, const std::vector<QuoteRequest>& reqs,
+      const std::optional<AvailableMemory>& live_snapshot, std::string* refuse_reason = nullptr,
+      const std::optional<AvailableMemory>* post_quote_snapshot = nullptr) const;
   static std::vector<int> legal_widths(int base_rows, int align_rows, int max_rows);
   std::vector<QuoteRequest> make_quote_requests(const CandidatesToQuote& opts,
                                                 const flyx_seq_layout& base_layout) const;
-  std::optional<MemoryNeeded> quote_supported_candidates(const CandidatesToQuote& opts,
-                                                         const flyx_seq_layout& base_layout,
-                                                         std::string* refuse_reason) const;
-  std::optional<MemoryNeeded> quote_supported_candidates(const flyx_seq_layout& base_layout,
-                                                         std::string* refuse_reason) const;
+  std::optional<MemoryNeeded> quote_supported_candidates(
+      const CandidatesToQuote& opts, const flyx_seq_layout& base_layout,
+      const std::optional<AvailableMemory>& live_snapshot, std::string* refuse_reason = nullptr,
+      const std::optional<AvailableMemory>* post_quote_snapshot = nullptr) const;
+  std::optional<MemoryNeeded> quote_supported_candidates(
+      const flyx_seq_layout& base_layout, const std::optional<AvailableMemory>& live_snapshot,
+      std::string* refuse_reason = nullptr,
+      const std::optional<AvailableMemory>* post_quote_snapshot = nullptr) const;
   static uint64_t next_memory_table_id();
   void sync_issued_quotes_epoch() const;
   bool default_model_set_matches() const;
   std::optional<MemoryNeeded> quote_one(const QuoteRequest& req, const AvailableMemory& snapshot,
                                         const std::vector<int>& demoted, std::string* refuse_reason) const;
-  std::optional<MemoryNeeded> quote_batch(const std::vector<QuoteRequest>& reqs,
-                                          const std::vector<int>& demoted, std::string* refuse_reason) const;
+  std::optional<MemoryNeeded> quote_batch(
+      const std::vector<QuoteRequest>& reqs, const std::vector<int>& demoted,
+      const std::optional<AvailableMemory>& live_snapshot,
+      const std::optional<AvailableMemory>* post_quote_snapshot, std::string* refuse_reason) const;
 
  public:
   // Rank-time geometry for building ONE L3 CandidateQuote from L2 bills: the

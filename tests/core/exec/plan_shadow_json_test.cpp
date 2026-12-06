@@ -696,28 +696,24 @@ int main() {
       snap.host_pinned = std::pair<uint64_t, uint64_t>{0, 0};
       // Finite zero with no usage and no shortfall still publishes 0 (never uncapped).
       snap.free_pinned_ram_bytes = uint64_t{0};
-      auto be_zero = make_shadow_memory_table_backend(snap, nullptr, nullptr);
-      const auto zero_room = be_zero.resource_snapshot();
+      const auto zero_room = make_shadow_available_memory(snap);
       check(zero_room.has_value() && zero_room->pinned_host_budget.has_value() &&
                 *zero_room->pinned_host_budget == 0,
             "finite zero room publishes pinned room 0, never uncapped");
       // Uncapped publishes OS room (or UINT64_MAX where OS uncapped).
       snap.free_pinned_ram_bytes = UINT64_MAX;
-      auto be_uncapped = make_shadow_memory_table_backend(snap, nullptr, nullptr);
-      const auto uncapped_room = be_uncapped.resource_snapshot();
+      const auto uncapped_room = make_shadow_available_memory(snap);
       check(uncapped_room.has_value() && uncapped_room->pinned_host_budget.has_value(),
             "uncapped room publishes known budget (OS-capped or UINT64_MAX)");
       // Unknown (nullopt) stays unknown, never guessed uncapped.
       snap.free_pinned_ram_bytes = std::nullopt;
-      auto be_unknown = make_shadow_memory_table_backend(snap, nullptr, nullptr);
-      const auto unknown_room = be_unknown.resource_snapshot();
+      const auto unknown_room = make_shadow_available_memory(snap);
       check(unknown_room.has_value() && !unknown_room->pinned_host_budget.has_value(),
             "unknown room publishes nullopt (unknown, never uncapped)");
       // Legacy cap == 0 without room also stays unknown.
       snap.host_pinned = std::pair<uint64_t, uint64_t>{1ULL << 30, 0};
       snap.free_pinned_ram_bytes = std::nullopt;
-      auto be_legacy = make_shadow_memory_table_backend(snap, nullptr, nullptr);
-      const auto legacy_room = be_legacy.resource_snapshot();
+      const auto legacy_room = make_shadow_available_memory(snap);
       check(legacy_room.has_value() && !legacy_room->pinned_host_budget.has_value(),
             "legacy cap==0 without room stays unknown, never guessed");
     }
@@ -902,7 +898,7 @@ int main() {
       // No vision_quote in the shadow backend, so a vision_part quote refuses naming vision.
       plan::MemoryTable t(be_v, entries, shadow_memory_size_calculator(snap_v));
       std::string vre;
-      auto vq = t.memory_needed(req_v, &vre);
+      auto vq = t.memory_needed(req_v, make_shadow_available_memory(snap_v), &vre);
       check(!vq.has_value() && (vre.find("vision") != std::string::npos ||
                                              vre.find("Vision") != std::string::npos ||
                                              vre.find("main_model") != std::string::npos),
@@ -1279,7 +1275,8 @@ int main() {
       plan::MemoryTable tbl(make_shadow_memory_table_backend(captured, &api_cpu, bm_cpu), entries,
                             shadow_memory_size_calculator(captured));
       std::string refuse_why;
-      auto q = tbl.memory_needed(make_shadow_quote_request(captured, 0), &refuse_why);
+      auto q = tbl.memory_needed(make_shadow_quote_request(captured, 0),
+                                 make_shadow_available_memory(captured), &refuse_why);
       check(!q.has_value() && refuse_why.find("empty memory table") != std::string::npos,
             "Item 4 CPU-path all-cold MoE without observed_entries refuses quote");
 

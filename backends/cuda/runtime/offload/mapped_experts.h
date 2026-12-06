@@ -188,8 +188,11 @@ public:
   // The widest hybrid layer's inputs and gate|up columns (a sequence's mailbox takes them).
   int hybrid_K() const { return hybrid_K_; }
   int hybrid_N() const { return hybrid_N_; }
-  // Current mapped resident expert split (count_ once set_resident ran, else initial fallback).
-  int resident_count(int fallback) const { return count_ >= 0 ? count_ : fallback; }
+  // Authoritative read-only per-layer observation helpers (ABI 90): read strictly from bound per-layer pages.
+  int layer_resident_experts(const MappedExpertPair& layer) const;
+  int layer_expert_host_copy(const MappedExpertPair& layer, int expert) const;
+  int layer_router_hits(const MappedExpertPair& layer, uint64_t* out_distinct, uint64_t* out_rows,
+                        uint64_t* per_expert, int32_t n_per_expert) const;
 
 private:
   struct Plane {
@@ -235,12 +238,12 @@ private:
   // refuses copies while the machine's memory is short): the next change publishes them, moving pages or not.
   bool unpublished_ = false;
   struct Histogram {
-    explicit Histogram(size_t n) : order(n), decode(n), recorded(n), heat(n), unsaved(n) {}
+    explicit Histogram(size_t n) : order(n), decode(n), recorded(n), heat(n), unsaved(n), total_hits(n) {}
     ExpertOrder order;
     uint32_t* device = nullptr;
     int* slots = nullptr;
     std::vector<uint32_t> decode, recorded;
-    std::vector<uint64_t> heat, unsaved;  // lifetime decode counts and the increments awaiting a cache merge
+    std::vector<uint64_t> heat, unsaved, total_hits;  // lifetime counts and increments awaiting cache merge
     std::vector<uint16_t> prior;
     int planned = 0;  // the plan's resident experts of the layer (what the CPU path would keep: decode_counts)
     bool lifetime_scores = false;
@@ -339,8 +342,8 @@ private:
   std::atomic<bool> prefill_barrier_{false};
   bool profiles_enabled_ = false, learned_cache_ = false, has_prior_ = false, warm_start_ = false,
        user_started_ = false;
-  std::shared_mutex pages_mu_;  // shared across submission, exclusive across sync, remap and map publication
-  std::mutex mutex_;
+  mutable std::shared_mutex pages_mu_;  // shared across submission, exclusive across sync, remap and map publication
+  mutable std::mutex mutex_;
   std::mutex save_mu_;  // one profile merge at a time (save_profile); taken before mutex_, never while holding it
   std::atomic<int> max_rows_{0};
   std::unique_ptr<HybridPool> hybrid_;

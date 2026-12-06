@@ -1265,6 +1265,7 @@ struct NewPlannerLoadResult {
   std::string candidate_id;
   std::string refuse_reason;
   plan::MemoryNeeded::CandidateQuote winner;
+  std::optional<NewPlannerOpenedState> observed_after_open;
   // Drafter ladder record: refused drafters with their named reasons.
   std::vector<std::pair<std::string, std::string>> refused_drafters;
   int open_calls = 0;

@@ -1883,9 +1883,7 @@ int measure_qsa_fetch(int k_row_bytes, int v_row_bytes, int lane_bytes, int grou
 
 // Per-layer residency/staging observation (ABI 90): checks that target layer `layer`
 // is bound with resident device weights or staged offload backing on the open model.
-int layer_ready(flyx_bmodel* m, int32_t layer) {
-  if (!m || layer < 0) return 0;
-  if (device_lost()) return fail_device_lost();
+std::vector<std::vector<int>> collect_target_layers(const flyx_bmodel* m) {
   std::unordered_set<int> draft_blocks;
   for (const Block& blk : m->blocks) {
     if (const auto* mtp = std::get_if<MtpBlock>(&blk)) {
@@ -1911,6 +1909,13 @@ int layer_ready(flyx_bmodel* m, int32_t layer) {
       }
     }
   }
+  return target_layers;
+}
+
+int layer_ready(flyx_bmodel* m, int32_t layer) {
+  if (!m || layer < 0) return 0;
+  if (device_lost()) return fail_device_lost();
+  const std::vector<std::vector<int>> target_layers = collect_target_layers(m);
   if (layer >= int(target_layers.size())) return 0;
   auto lin_ready = [](const Lin& l) { return l.w != nullptr || l.q != nullptr || l.packed(); };
   auto exp_ready = [](const ExpertMat& e) { return e.w != nullptr || e.q != nullptr || e.packed(); };
@@ -1939,50 +1944,24 @@ int layer_ready(flyx_bmodel* m, int32_t layer) {
 }
 
 // Authoritative post-open placement observation (ABI 90): inspects the open
-// model's live blocks, offload runtime, layer-major layout, device weight bytes,
-// and backend-owned epoch (never echoes engine quote fields).
+// model's live blocks, per-layer bound residency pages/matrices, layer-major
+// layout, device weight bytes, and backend-owned epoch (never falls back to
+// requested options or averages).
 int opened_placement(flyx_bmodel* m, flyx_opened_placement* out) {
   if (!m || !out) return fail("opened_placement: null model or output");
   if (device_lost()) return fail_device_lost();
   *out = {};
-  std::unordered_set<int> draft_blocks;
-  for (const Block& blk : m->blocks) {
-    if (const auto* mtp = std::get_if<MtpBlock>(&blk)) {
-      if (mtp->attn >= 0) draft_blocks.insert(mtp->attn);
-      if (mtp->mlp >= 0) draft_blocks.insert(mtp->mlp);
-    }
-  }
-  std::vector<std::vector<int>> target_layers;
-  int max_experts = 0;
-  bool expecting_ffn = false;
-  for (int i = 0; i < int(m->blocks.size()); ++i) {
-    if (draft_blocks.count(i)) continue;
-    const Block& blk = m->blocks[size_t(i)];
-    if (std::holds_alternative<AttnBlock>(blk) || std::holds_alternative<GdnBlock>(blk) ||
-        std::holds_alternative<RelAttnBlock>(blk)) {
-      target_layers.push_back({i});
-      expecting_ffn = true;
-    } else if (std::holds_alternative<MlpBlock>(blk)) {
-      if (expecting_ffn && !target_layers.empty()) {
-        target_layers.back().push_back(i);
-        expecting_ffn = false;
-      } else {
-        target_layers.push_back({i});
-      }
-    } else if (const auto* moe = std::get_if<MoeBlock>(&blk)) {
-      max_experts = std::max(max_experts, std::max(0, moe->n_experts));
-      if (expecting_ffn && !target_layers.empty()) {
-        target_layers.back().push_back(i);
-        expecting_ffn = false;
-      } else {
-        target_layers.push_back({i});
-      }
-    }
-  }
+  const std::vector<std::vector<int>> target_layers = collect_target_layers(m);
   auto offloaded_node = [&](int bi) {
     return m->offload && m->offload->layers() && m->offload->layers()->wraps_node(size_t(bi));
   };
+  OffloadRuntime* o = m->offload.get();
+  auto exp_ready = [](const ExpertMat& e) { return e.w != nullptr || e.q != nullptr || e.packed(); };
   int resident_layers = 0;
+  int moe_layers = 0;
+  int first_resident = -1;
+  bool uniform_resident = true;
+  bool any_unknown = false;
   for (const auto& layer_blocks : target_layers) {
     bool any_offloaded = false;
     for (int bi : layer_blocks) {
@@ -1992,50 +1971,47 @@ int opened_placement(flyx_bmodel* m, flyx_opened_placement* out) {
       }
     }
     if (!any_offloaded) ++resident_layers;
-  }
-  out->gpu_layers = resident_layers;
-  const OffloadRuntime* o = m->offload.get();
-  // Bound per-layer residency facts: a single scalar describes the placement only where every MoE target layer
-  // carries the same expert count. Differing layers report unknown (-1, never a requested cap or rounded mean).
-  bool uniform_moe = true;
-  int first_moe_experts = -1;
-  int moe_layers = 0;
-  for (const auto& layer_blocks : target_layers) {
-    int layer_experts = 0;
-    bool is_moe = false;
     for (int bi : layer_blocks) {
       const Block& blk = m->blocks[size_t(bi)];
-      if (const auto* moe = std::get_if<MoeBlock>(&blk)) {
-        is_moe = true;
-        layer_experts = std::max(layer_experts, std::max(0, moe->n_experts));
+      const auto* moe = std::get_if<MoeBlock>(&blk);
+      if (!moe) continue;
+      ++moe_layers;
+      int layer_res = -1;
+      if (offloaded_node(bi)) {
+        layer_res = 0;
+      } else if (moe->mapped != nullptr) {
+        if (o && o->maps_experts()) layer_res = o->mapped_experts().layer_resident_experts(*moe->mapped);
+      } else if (moe->cold_gu != nullptr) {
+        if (moe->cold_down) {
+          const int f = moe->cold_gu->first;
+          const bool up_ok = !moe->separate_gate_up || (moe->cold_up && moe->cold_up->first == f);
+          if (up_ok && moe->cold_down->first == f) layer_res = std::clamp(f, 0, moe->n_experts);
+        }
+      } else if (exp_ready(moe->gate_up) && exp_ready(moe->down)) {
+        layer_res = std::max(0, moe->n_experts);
+      }
+      if (layer_res < 0) {
+        any_unknown = true;
+      } else if (first_resident < 0) {
+        first_resident = layer_res;
+      } else if (layer_res != first_resident) {
+        uniform_resident = false;
       }
     }
-    if (is_moe) {
-      ++moe_layers;
-      if (first_moe_experts < 0) first_moe_experts = layer_experts;
-      if (layer_experts != first_moe_experts) uniform_moe = false;
-    }
+  }
+  out->gpu_layers = resident_layers;
+  if (moe_layers == 0) {
+    out->gpu_experts_per_layer = 0;
+  } else if (any_unknown || !uniform_resident || first_resident < 0) {
+    out->gpu_experts_per_layer = -1;
+  } else {
+    out->gpu_experts_per_layer = first_resident;
   }
   if (o && o->maps_experts()) {
-    if (!uniform_moe) {
-      out->gpu_experts_per_layer = -1;
-    } else {
-      const int init_cap = std::max(0, std::min(m->opt.gpu_experts, max_experts));
-      out->gpu_experts_per_layer = std::max(0, std::min(m->offload->mapped_experts().resident_count(init_cap), max_experts));
-    }
     out->cold_path = o->hybrid() ? FLYX_OBSERVED_COLD_GPU_AND_CPU : FLYX_OBSERVED_COLD_GPU_READS_RAM;
   } else if (o && o->experts()) {
-    if (moe_layers != 1) {
-      out->gpu_experts_per_layer = -1;
-    } else {
-      uint64_t pairs = 0, cold = 0, bytes = 0, cpu_path_cold = 0;
-      double seconds = 0, resident = 0;
-      o->decode_counts(&pairs, &cold, &bytes, &seconds, &resident, &cpu_path_cold);
-      out->gpu_experts_per_layer = std::max(0, std::min(int(std::lround(resident)), max_experts));
-    }
     out->cold_path = FLYX_OBSERVED_COLD_CPU;
   } else {
-    out->gpu_experts_per_layer = max_experts;
     out->cold_path = FLYX_OBSERVED_COLD_GPU_READS_RAM;
   }
   out->prefill_order = (m->layer_major.sub_rows > 0) ? FLYX_OBSERVED_ORDER_LAYER_BY_LAYER
@@ -2045,20 +2021,61 @@ int opened_placement(flyx_bmodel* m, flyx_opened_placement* out) {
   return 0;
 }
 
-// ABI 90 (PR 4) read-only observation hooks: zero decisions, zero defaults. expert_host_copy reports whether a
-// host copy exists (mapped pages are host-backed: 1; otherwise unknown, never assumed). router_hits reports
-// unknown until per-layer counters land with fill-as-run (Step 4); callers keep the physical bound meanwhile.
+// ABI 90 (PR 4) read-only observation hooks: inspect actual per-layer/per-expert backing and router hit counters.
 int expert_host_copy(flyx_bmodel* m, int32_t layer, int32_t expert) {
   if (!m || layer < 0 || expert < 0) return -1;
   if (device_lost()) return -1;
-  const OffloadRuntime* o = m->offload.get();
-  if (!o) return -1;
-  if (o->maps_experts()) return 1;
-  if (o->experts()) return 1;
+  const std::vector<std::vector<int>> target_layers = collect_target_layers(m);
+  if (layer >= int(target_layers.size())) return -1;
+  const MoeBlock* moe = nullptr;
+  int moe_bi = -1;
+  for (int bi : target_layers[size_t(layer)]) {
+    if (const auto* blk = std::get_if<MoeBlock>(&m->blocks[size_t(bi)])) {
+      moe = blk;
+      moe_bi = bi;
+      break;
+    }
+  }
+  if (!moe || expert >= moe->n_experts) return -1;
+  OffloadRuntime* o = m->offload.get();
+  if (o && o->layers() && o->layers()->wraps_node(size_t(moe_bi))) return 1;
+  if (moe->mapped != nullptr) {
+    if (!o || !o->maps_experts()) return -1;
+    return o->mapped_experts().layer_expert_host_copy(*moe->mapped, expert);
+  }
+  if (moe->cold_gu != nullptr) {
+    if (!o) return -1;
+    return o->cold_expert_host_copy(*moe, expert);
+  }
+  auto exp_ready = [](const ExpertMat& e) { return e.w != nullptr || e.q != nullptr || e.packed(); };
+  if (exp_ready(moe->gate_up) && exp_ready(moe->down)) return 0;
   return -1;
 }
 
-int router_hits(flyx_bmodel*, int32_t, uint64_t*, uint64_t*, uint64_t*, int32_t) { return -1; }
+int router_hits(flyx_bmodel* m, int32_t layer, uint64_t* out_distinct, uint64_t* out_rows, uint64_t* per_expert,
+                int32_t n_per_expert) {
+  if (!m || layer < 0) return -1;
+  if (n_per_expert < 0 || (n_per_expert > 0 && !per_expert)) return -1;
+  if (device_lost()) return -1;
+  const std::vector<std::vector<int>> target_layers = collect_target_layers(m);
+  if (layer >= int(target_layers.size())) return -1;
+  const MoeBlock* moe = nullptr;
+  for (int bi : target_layers[size_t(layer)]) {
+    if (const auto* blk = std::get_if<MoeBlock>(&m->blocks[size_t(bi)])) {
+      moe = blk;
+      break;
+    }
+  }
+  if (!moe || moe->n_experts <= 0) return -1;
+  OffloadRuntime* o = m->offload.get();
+  if (moe->mapped != nullptr && o && o->maps_experts()) {
+    return o->mapped_experts().layer_router_hits(*moe->mapped, out_distinct, out_rows, per_expert, n_per_expert);
+  }
+  if (moe->cold_gu != nullptr && o && o->experts()) {
+    return o->cold_router_hits(*moe, out_distinct, out_rows, per_expert, n_per_expert);
+  }
+  return -1;
+}
 
 const flyx_backend_api kApi = {
     FLYX_BACKEND_ABI_VERSION, sizeof(flyx_backend_api), "cuda",

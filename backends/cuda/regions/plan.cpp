@@ -1026,7 +1026,7 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
   if (prog->order < FLYX_PROGRAM_ORDER_AUTO || prog->order > FLYX_PROGRAM_ORDER_LAYER_BY_LAYER)
     return fail("lower: no such order");
   if (prog->phase == FLYX_PHASE_PREFILL && !prog->temporary) {
-    if (prog->order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER && !layer_major_takes(m, nullptr))
+    if (prog->order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER && !layer_major_model_takes(m, nullptr))
       return fail("lower: layer_by_layer order on a model whose passes run as one");
   }
   if (prog->cold_path != FLYX_PROGRAM_COLD_AUTO && m->offload) {
@@ -1080,7 +1080,8 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
   const bool layer_major = prog->phase == FLYX_PHASE_PREFILL && !prog->temporary &&
                            (prog->order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER ||
                             (prog->order == FLYX_PROGRAM_ORDER_AUTO && layer_major_auto));
-  const bool layered = layer_major && layer_major_sub_rows(m) > 0;
+  const bool layered =
+      layer_major && (prog->order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER || layer_major_sub_rows(m) > 0);
   if (prog->phase == FLYX_PHASE_PREFILL && !layered && prog->max_rows > kMaxPrefillRows)
     return fail("prefill passes of " + std::to_string(prog->max_rows) + " rows: the CUDA backend's passes take " +
                 std::to_string(kMaxPrefillRows) + " at most (--prefill-chunk 1 to " + std::to_string(kMaxPrefillRows) +
@@ -1228,7 +1229,11 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
         if (!layer_major_takes(m, &why))
           std::fprintf(stderr, "flyx-cuda: prefill passes run as one, not layer-major: %s\n", why.c_str());
       }
-      if (const int rc = ensure_prefill_rows(m, prog->max_rows); rc != 0) return rc;
+      const std::optional<bool> force_lm =
+          prog->order == FLYX_PROGRAM_ORDER_AUTO
+              ? std::nullopt
+              : std::optional<bool>(prog->order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER);
+      if (const int rc = ensure_prefill_rows(m, prog->max_rows, force_lm); rc != 0) return rc;
       if (m->verbose && m->layer_major.sub_rows)
         std::fprintf(stderr,
                      "flyx-cuda: prefill passes of up to %d rows layer-major in sub-passes of %d rows (banks %d/%d/%d)\n",

@@ -197,6 +197,9 @@ ShadowSnapshot capture_live_shadow_snapshot(
 // where present (candidate-width-parameterized, not snapshot-frozen).
 plan::MemoryTable::Backend make_shadow_memory_table_backend(const ShadowSnapshot& snap,
                                                              const flyx_backend_api* api, flyx_bmodel* bm);
+// Pure machine-room AvailableMemory derived from one frozen ShadowSnapshot
+// (no callback into backend from core/plan).
+std::optional<plan::MemoryTable::AvailableMemory> make_shadow_available_memory(const ShadowSnapshot& snap);
 // Strict binding of a QuoteRequest to the exact captured placement and layout.
 // All shadow backend callbacks refuse (nullopt) on ANY mismatch.
 bool request_matches_shadow_snapshot(const ShadowSnapshot& snap, const plan::QuoteRequest& req);

@@ -1250,7 +1250,8 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
                                      shadow_memory_size_calculator(live_snap), {},
                                      /*shadow_only=*/true);
       std::string shadow_reason;
-      const auto shadow_needed = shadow_table.memory_needed(normal_req, &shadow_reason);
+      const auto shadow_needed =
+          shadow_table.memory_needed(normal_req, make_shadow_available_memory(live_snap), &shadow_reason);
       if (shadow_version_.load() != bound_gen) {
         if (opt_.verbose)
           log::info("flyx: request-boundary new planner shadow: unavailable (generation changed during quote)");

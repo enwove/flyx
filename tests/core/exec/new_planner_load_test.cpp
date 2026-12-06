@@ -76,18 +76,29 @@ struct FakeRooms {
   int n_layers = 4;
 };
 
+plan::MemoryTable::AvailableMemory fake_snapshot(const FakeRooms& r) {
+  plan::MemoryTable::AvailableMemory s;
+  s.free_vram = r.free_vram;
+  s.pinned_host_budget = r.pinned;
+  s.pageable_host_budget = r.pageable;
+  s.total_host_budget = r.total;
+  s.disk_staging_budget = std::nullopt;
+  s.resource_version = 1;
+  return s;
+}
+
+std::function<bool(int, std::string*)> all_layers_ready_cb(int n_layers) {
+  return [n_layers](int layer, std::string* reason) -> bool {
+    if (layer < 0 || layer >= n_layers) {
+      if (reason) *reason = "layer out of range";
+      return false;
+    }
+    return true;
+  };
+}
+
 plan::MemoryTable::Backend fake_backend(const FakeRooms& r) {
   plan::MemoryTable::Backend be;
-  be.resource_snapshot = [r]() -> std::optional<plan::MemoryTable::AvailableMemory> {
-    plan::MemoryTable::AvailableMemory s;
-    s.free_vram = r.free_vram;
-    s.pinned_host_budget = r.pinned;
-    s.pageable_host_budget = r.pageable;
-    s.total_host_budget = r.total;
-    s.disk_staging_budget = std::nullopt;
-    s.resource_version = 1;
-    return s;
-  };
   be.main_model_memory = [r](const plan::QuoteRequest&) -> std::optional<plan::MemoryTable::MainModelMemory> {
     plan::MemoryTable::MainModelMemory m;
     m.device_bytes = r.device_weights;
@@ -119,13 +130,6 @@ plan::MemoryTable::Backend fake_backend(const FakeRooms& r) {
     return prov;
   };
   be.weight_buffer_slots = []() -> std::optional<int> { return 4; };
-  be.layer_ready = [n_layers = r.n_layers](int layer, std::string* reason) -> bool {
-    if (layer < 0 || layer >= n_layers) {
-      if (reason) *reason = "layer out of range";
-      return false;
-    }
-    return true;
-  };
   be.drafter_quote = [](int id, const plan::QuoteRequest&) -> std::optional<plan::MemoryTable::DrafterQuote> {
     plan::MemoryTable::DrafterQuote dq;
     dq.device_bytes = 0;
@@ -266,6 +270,8 @@ void t1_context_for_vram_single_refusal() {
   };
   req.teardown_open = []() {};
   req.observe_opened = fake_observe_opened(r);
+  req.live_snapshot = [r]() { return fake_snapshot(r); };
+  req.check_layer = all_layers_ready_cb(r.n_layers);
   const auto out = run_new_planner_load(req);
   check(!out.ok, "T1: over-room context refuses cleanly");
   check(opens == 0, "T1: refused pre-open, backend open-call count == 0");
@@ -282,7 +288,7 @@ void t1_context_for_vram_single_refusal() {
   TestMT::set_shape(table2, plan::MemorySizeCalculator{});
   // Inject fake measured samples so the feasible set ranks.
   std::string qr;
-  auto quoted = table2.quote_for_load(load_opts(1, true), base_layout(8192), &qr);
+  auto quoted = table2.quote_for_load(load_opts(1, true), base_layout(8192), fake_snapshot(ok), &qr);
   check(quoted.has_value(), "T1: feasible set quotes once (" + qr + ")");
   plan::SpeedTable speed = measured_speed_for(table2, *quoted, 512);
   int opens2 = 0;
@@ -299,6 +305,8 @@ void t1_context_for_vram_single_refusal() {
   };
   req2.teardown_open = []() {};
   req2.observe_opened = fake_observe_opened(ok);
+  req2.live_snapshot = [ok]() { return fake_snapshot(ok); };
+  req2.check_layer = all_layers_ready_cb(ok.n_layers);
   const auto out2 = run_new_planner_load(req2);
   check(out2.ok, "T1: feasible context opens (" + out2.refuse_reason + ")");
   check(opens2 == 1, "T1: feasible fit opens exactly once, never a second attempt");
@@ -312,7 +320,7 @@ void t2_joint_fit_per_candidate_bills() {
   plan::MemoryTable table(fake_backend(r), dense_entries(4));
   TestMT::set_shape(table, plan::MemorySizeCalculator{});
   std::string reason;
-  auto quoted = table.quote_for_load(load_opts(1, true), base_layout(8192), &reason);
+  auto quoted = table.quote_for_load(load_opts(1, true), base_layout(8192), fake_snapshot(r), &reason);
   check(quoted.has_value(), "T2: feasible set quotes up front (" + reason + ")");
   if (!quoted) return;
   check(quoted->candidates.size() >= 4, "T2: width grid quoted up front (single-axis set present)");
@@ -338,6 +346,8 @@ void t2_joint_fit_per_candidate_bills() {
   };
   req.teardown_open = []() {};
   req.observe_opened = fake_observe_opened(r);
+  req.live_snapshot = [r]() { return fake_snapshot(r); };
+  req.check_layer = all_layers_ready_cb(r.n_layers);
   const auto out = run_new_planner_load(req);
   check(out.ok, "T2: quoted bills rank and open once (" + out.refuse_reason + ")");
   check(opens == 1, "T2: chosen once, zero joint reopen");
@@ -350,7 +360,7 @@ void t3_t4_cost_rank_no_rollback() {
   plan::MemoryTable table(fake_backend(r), dense_entries(4));
   TestMT::set_shape(table, plan::MemorySizeCalculator{});
   std::string reason;
-  auto quoted = table.quote_for_load(load_opts(1, true), base_layout(8192), &reason);
+  auto quoted = table.quote_for_load(load_opts(1, true), base_layout(8192), fake_snapshot(r), &reason);
   check(quoted.has_value(), "T3: feasible set quotes (" + reason + ")");
   if (!quoted) return;
   plan::SpeedTable speed = measured_speed_for(table, *quoted, 512);
@@ -368,6 +378,9 @@ void t3_t4_cost_rank_no_rollback() {
       return 0;
     };
     req.teardown_open = []() {};
+    req.observe_opened = fake_observe_opened(r);
+    req.live_snapshot = [r]() { return fake_snapshot(r); };
+    req.check_layer = all_layers_ready_cb(r.n_layers);
     req.observe_opened = fake_observe_opened(r);
     auto out = run_new_planner_load(req);
     return std::pair(out, opens);
@@ -403,7 +416,7 @@ void t5_t6_drafter_handoff_ladder_intact() {
   auto opts = load_opts(1, true);
   opts.kv_rows = {0, 128};
   std::string reason;
-  auto quoted = table.quote_for_load(opts, base_layout(8192), &reason);
+  auto quoted = table.quote_for_load(opts, base_layout(8192), fake_snapshot(r), &reason);
   check(quoted.has_value(), "T5: target+drafter candidates quoted independently (" + reason + ")");
   if (!quoted) return;
   bool saw_switch_axis = false;
@@ -411,11 +424,6 @@ void t5_t6_drafter_handoff_ladder_intact() {
     if (c.kv_full_precision_rows == 128) saw_switch_axis = true;
   check(saw_switch_axis, "T5: explicit switch axis (kv_full_precision_rows) quoted per candidate");
   plan::SpeedTable speed = measured_speed_for(table, *quoted, 512);
-  // External drafter in MemoryTable: drafter_id=0 carries unmodeled non-target
-  // work (authorized_for_execution=false), so the straight-line driver refuses
-  // to open it, demotes drafter_id=0 into opts.demoted_drafters, re-quotes
-  // via quote_for_load (honoring demoted_drafters), and opens the authorized
-  // plain candidate ONCE.
   int calls = 0;
   std::vector<std::string> tried_quotes;
   NewPlannerLoadRequest req;
@@ -432,6 +440,8 @@ void t5_t6_drafter_handoff_ladder_intact() {
   };
   req.teardown_open = []() {};
   req.observe_opened = fake_observe_opened(r);
+  req.live_snapshot = [r]() { return fake_snapshot(r); };
+  req.check_layer = all_layers_ready_cb(r.n_layers);
   const auto out = run_new_planner_load(req);
   check(out.ok, "T6: external drafter demotes cleanly to plain (" + out.refuse_reason + ")");
   check(calls == 1, "T6: unauthorized drafter never opened; plain opens once (calls=" + std::to_string(calls) + ")");
@@ -439,15 +449,12 @@ void t5_t6_drafter_handoff_ladder_intact() {
         "T6: demoted drafter excluded from winning quote_id: " + out.quote_id);
   check(!out.refused_drafters.empty(), "T6: refused drafter recorded with its named reason");
 
-  // Model-level drafter ladder via advance_drafter: when a drafter's open
-  // returns FLYX_ERR_OOM, advance_drafter advances to a demonstrably different
-  // drafter choice (dflash2 -> none) with a distinct table/quote.
   plan::MemoryTable draft_table(fake_backend(r), dense_entries(4));
   TestMT::set_shape(draft_table, plan::MemorySizeCalculator{});
   plan::MemoryTable plain_table(fake_backend(r), dense_entries(4));
   TestMT::set_shape(plain_table, plan::MemorySizeCalculator{});
-  auto t_quoted = draft_table.quote_for_load(opts, base_layout(8192), &reason);
-  auto p_quoted = plain_table.quote_for_load(opts, base_layout(8192), &reason);
+  auto t_quoted = draft_table.quote_for_load(opts, base_layout(8192), fake_snapshot(r), &reason);
+  auto p_quoted = plain_table.quote_for_load(opts, base_layout(8192), fake_snapshot(r), &reason);
   check(t_quoted.has_value() && p_quoted.has_value(), "T6 ladder: draft and plain tables quote cleanly");
   plan::SpeedTable t_speed = measured_speed_for(draft_table, *t_quoted, 512);
   plan::SpeedTable p_speed = measured_speed_for(plain_table, *p_quoted, 512);
@@ -468,6 +475,10 @@ void t5_t6_drafter_handoff_ladder_intact() {
     if (current_mode == "dflash2") return FLYX_ERR_OOM;
     return 0;
   };
+  ladder_req.teardown_open = []() {};
+  ladder_req.observe_opened = fake_observe_opened(r);
+  ladder_req.live_snapshot = [r]() { return fake_snapshot(r); };
+  ladder_req.check_layer = all_layers_ready_cb(r.n_layers);
   ladder_req.teardown_open = []() {};
   ladder_req.observe_opened = fake_observe_opened(r);
   ladder_req.advance_drafter = [&](NewPlannerLoadRequest* next, std::string* refused_label) -> bool {
@@ -502,7 +513,7 @@ void t7_width_grid_up_front() {
   plan::MemoryTable table(fake_backend(r), dense_entries(4));
   TestMT::set_shape(table, plan::MemorySizeCalculator{});
   std::string reason;
-  auto quoted = table.quote_for_load(load_opts(1, true), base_layout(8192), &reason);
+  auto quoted = table.quote_for_load(load_opts(1, true), base_layout(8192), fake_snapshot(r), &reason);
   check(quoted.has_value(), "T7: width grid quotes up front (" + reason + ")");
   if (!quoted) return;
   std::vector<int> widths;
@@ -527,6 +538,8 @@ void t7_width_grid_up_front() {
   };
   req.teardown_open = []() {};
   req.observe_opened = fake_observe_opened(r);
+  req.live_snapshot = [r]() { return fake_snapshot(r); };
+  req.check_layer = all_layers_ready_cb(r.n_layers);
   const auto out = run_new_planner_load(req);
   check(out.ok, "T7: winning width opens (" + out.refuse_reason + ")");
   check(opens == 1, "T7: winning width opens once, zero widen_prefill retry");
@@ -542,7 +555,7 @@ void zero_old_cache_reads() {
   plan::MemoryTable table(fake_backend(r), dense_entries(4));
   TestMT::set_shape(table, plan::MemorySizeCalculator{});
   std::string qr;
-  auto quoted = table.quote_for_load(load_opts(1, true), base_layout(8192), &qr);
+  auto quoted = table.quote_for_load(load_opts(1, true), base_layout(8192), fake_snapshot(r), &qr);
   check(quoted.has_value(), "P4-Q1: quotes without any cache input (" + qr + ")");
   plan::SpeedTable speed = measured_speed_for(table, *quoted, 512);
   auto run = [&]() {
@@ -556,6 +569,8 @@ void zero_old_cache_reads() {
     req.open_once = [](const plan::MemoryNeeded::CandidateQuote&) -> int { return 0; };
     req.teardown_open = []() {};
     req.observe_opened = fake_observe_opened(r);
+    req.live_snapshot = [r]() { return fake_snapshot(r); };
+    req.check_layer = all_layers_ready_cb(r.n_layers);
     return run_new_planner_load(req);
   };
   const auto a = run();
@@ -602,6 +617,8 @@ void named_refusals_no_hidden_retry() {
   };
   req.teardown_open = []() {};
   req.observe_opened = fake_observe_opened(r);
+  req.live_snapshot = [r]() { return fake_snapshot(r); };
+  req.check_layer = all_layers_ready_cb(r.n_layers);
   const auto out = run_new_planner_load(req);
   check(!out.ok, "unmeasured scope refuses cleanly (measurement-only ranking)");
   check(out.refuse_reason.find("unmeasured_scope") != std::string::npos,
@@ -623,10 +640,12 @@ void named_refusals_no_hidden_retry() {
   // check_layer_ready verifies residency, never row counts.
   plan::MemoryTable empty_table(fake_backend(r));
   std::string rref;
-  check(!empty_table.check_layer_ready(w, &rref), "check_layer_ready refuses with no resident layer");
+  check(!empty_table.check_layer_ready(w, fake_snapshot(r), {}, std::nullopt, &rref),
+        "check_layer_ready refuses with no resident layer");
   check(!rref.empty() && rref.find("not ready") != std::string::npos,
         "readiness refusal is explicit: " + rref);
-  check(table.check_layer_ready(w, &rref) || !rref.empty(),
+  check(table.check_layer_ready(w, fake_snapshot(r), std::vector<bool>(size_t(r.n_layers), true), std::nullopt, &rref) ||
+            !rref.empty(),
         "check_layer_ready verdict carries a reason");
 }
 
@@ -648,7 +667,7 @@ void blocking2_admission_2192_vs_2048_and_authorization() {
   opts.max_rows = 256;
   opts.return_bytes = 176ull << 20;  // 1000 + 1000 + 16 + 176 = 2192 MiB
   std::string qr;
-  auto quoted = table.quote_for_load(opts, base_layout(8192), &qr);
+  auto quoted = table.quote_for_load(opts, base_layout(8192), fake_snapshot(r), &qr);
   check(quoted.has_value(), "Blocking 2: 2-session quote builds (" + qr + ")");
   if (!quoted) return;
   const auto need = quoted->candidates[0].memory_to_reserve();
@@ -669,6 +688,8 @@ void blocking2_admission_2192_vs_2048_and_authorization() {
   };
   req.teardown_open = []() {};
   req.observe_opened = fake_observe_opened(r);
+  req.live_snapshot = [r]() { return fake_snapshot(r); };
+  req.check_layer = all_layers_ready_cb(r.n_layers);
   const auto out = run_new_planner_load(req);
   check(!out.ok, "Blocking 2: 2192 MiB vs 2048 MiB free refuses cleanly");
   check(opens == 0, "Blocking 2: L4 admission rejects BEFORE calling backend open (opens=" + std::to_string(opens) + ")");
@@ -680,7 +701,7 @@ void blocking2_admission_2192_vs_2048_and_authorization() {
   r_ok.free_vram = 2192ull << 20;
   plan::MemoryTable table_ok(fake_backend(r_ok), dense_entries(4));
   TestMT::set_shape(table_ok, plan::MemorySizeCalculator{});
-  auto quoted_ok = table_ok.quote_for_load(opts, base_layout(8192), &qr);
+  auto quoted_ok = table_ok.quote_for_load(opts, base_layout(8192), fake_snapshot(r_ok), &qr);
   check(quoted_ok.has_value(), "Blocking 2 control: quotes at 2192 MiB");
   if (quoted_ok) {
     plan::SpeedTable speed_ok = measured_speed_for(table_ok, *quoted_ok, 256);
@@ -693,6 +714,8 @@ void blocking2_admission_2192_vs_2048_and_authorization() {
       return 0;
     };
     req_ok.observe_opened = fake_observe_opened(r_ok);
+    req_ok.live_snapshot = [r_ok]() { return fake_snapshot(r_ok); };
+    req_ok.check_layer = all_layers_ready_cb(r_ok.n_layers);
     const auto out_ok = run_new_planner_load(req_ok);
     check(out_ok.ok && opens_ok == 1, "Blocking 2 control: 2192 MiB fits 2192 MiB free and opens once");
   }
@@ -705,7 +728,7 @@ void blocking2_admission_2192_vs_2048_and_authorization() {
   };
   plan::MemoryTable table_est(be_est, dense_entries(4));
   TestMT::set_shape(table_est, plan::MemorySizeCalculator{});
-  auto q_est = table_est.quote_for_load(opts, base_layout(8192), &qr);
+  auto q_est = table_est.quote_for_load(opts, base_layout(8192), fake_snapshot(r_ok), &qr);
   check(q_est.has_value(), "Blocking 2b: estimate-labeled candidate quotes");
   if (q_est) {
     int opens_est = 0;
@@ -716,6 +739,8 @@ void blocking2_admission_2192_vs_2048_and_authorization() {
       ++opens_est;
       return 0;
     };
+    req_est.live_snapshot = [r_ok]() { return fake_snapshot(r_ok); };
+    req_est.check_layer = all_layers_ready_cb(r_ok.n_layers);
     const auto out_est = run_new_planner_load(req_est);
     check(!out_est.ok && opens_est == 0,
           "Blocking 2b: unauthorized candidate refused pre-open (opens=" + std::to_string(opens_est) + ")");
@@ -733,7 +758,7 @@ void blocking3_no_hidden_retry_and_demoted_drafters() {
   auto opts = load_opts(1, true);
   opts.gpu_layers = {4};
   std::string qr;
-  auto quoted = table.quote_for_load(opts, base_layout(8192), &qr);
+  auto quoted = table.quote_for_load(opts, base_layout(8192), fake_snapshot(r), &qr);
   check(quoted.has_value(), "Blocking 3a: grid quotes (" + qr + ")");
   if (!quoted) return;
   // Make 1024-row pass strictly fastest so rank_candidates picks R1024 first.
@@ -760,6 +785,8 @@ void blocking3_no_hidden_retry_and_demoted_drafters() {
   };
   req.teardown_open = []() {};
   req.observe_opened = fake_observe_opened(r);
+  req.live_snapshot = [r]() { return fake_snapshot(r); };
+  req.check_layer = all_layers_ready_cb(r.n_layers);
   const auto out = run_new_planner_load(req);
   check(!out.ok, "Blocking 3a: OOM with no drafter refuses cleanly");
   check(out.open_calls == 1 && opened_widths == std::vector<int>{1024},
@@ -803,8 +830,8 @@ void blocking3_no_hidden_retry_and_demoted_drafters() {
   opts_with.max_rows = 256;
   auto opts_dem = opts_with;
   opts_dem.demoted_drafters = {0};
-  const auto q_with = d_table.quote_for_load(opts_with, base_layout(8192), &qr);
-  const auto q_dem = d_table.quote_for_load(opts_dem, base_layout(8192), &qr);
+  const auto q_with = d_table.quote_for_load(opts_with, base_layout(8192), fake_snapshot(r), &qr);
+  const auto q_dem = d_table.quote_for_load(opts_dem, base_layout(8192), fake_snapshot(r), &qr);
   check(q_with.has_value() && q_dem.has_value(), "Blocking 3b: both active and demoted quote_for_load succeed");
   if (q_with && q_dem) {
     check(q_with->active_drafters == std::vector<int>{0} &&
@@ -821,7 +848,7 @@ void blocking3_no_hidden_retry_and_demoted_drafters() {
                                applied = true;
                                return true;
                              },
-                             &aerr) &&
+                             fake_snapshot(r), &aerr) &&
               applied,
           "Blocking 3b: L4 apply_plan accepts demoted quote (" + aerr + ")");
   }
@@ -832,10 +859,6 @@ void blocking4_post_open_readiness_and_disk_only() {
   FakeRooms r;
   std::vector<std::string> events;
   auto be = fake_backend(r);
-  be.layer_ready = [&](int layer, std::string*) -> bool {
-    if (layer == 0) events.push_back("check_layer_ready");
-    return true;
-  };
   plan::MemoryTable table(be, dense_entries(4));
   TestMT::set_shape(table, plan::MemorySizeCalculator{});
   auto opts = load_opts(1, true);
@@ -843,7 +866,7 @@ void blocking4_post_open_readiness_and_disk_only() {
   opts.base_rows = 256;
   opts.max_rows = 256;
   std::string qr;
-  auto quoted = table.quote_for_load(opts, base_layout(8192), &qr);
+  auto quoted = table.quote_for_load(opts, base_layout(8192), fake_snapshot(r), &qr);
   check(quoted.has_value(), "Blocking 4a: quotes cleanly");
   if (!quoted) return;
   events.clear();
@@ -860,6 +883,11 @@ void blocking4_post_open_readiness_and_disk_only() {
   };
   req.teardown_open = []() {};
   req.observe_opened = fake_observe_opened(r);
+  req.live_snapshot = [r]() { return fake_snapshot(r); };
+  req.check_layer = [&](int layer, std::string*) -> bool {
+    if (layer == 0) events.push_back("check_layer_ready");
+    return true;
+  };
   const auto out = run_new_planner_load(req);
   check(out.ok, "Blocking 4a: straight-line load succeeds (" + out.refuse_reason + ")");
   check(events == std::vector<std::string>({"open", "check_layer_ready"}),
@@ -885,62 +913,50 @@ void blocking4_post_open_readiness_and_disk_only() {
   w.rows_per_pass = 256;
   w.max_ctx = 8192;
   w.quote_id = w.make_quote_id();
+  const std::vector<bool> facts4(4, true);
 
   {
     auto be_no_budget = fake_backend(r);  // disk_staging_budget == nullopt
     plan::MemoryTable tbl(be_no_budget, disk_entries);
     std::string why;
-    check(!tbl.check_layer_ready(w, &why) && why.find("disk staging budget") != std::string::npos,
+    check(!tbl.check_layer_ready(w, fake_snapshot(r), facts4, 4, &why) &&
+              why.find("disk staging budget") != std::string::npos,
           "Blocking 4b: disk-only layer without staging budget fails readiness: " + why);
   }
   {
     auto be_zero_budget = fake_backend(r);
-    be_zero_budget.resource_snapshot = [r]() -> std::optional<plan::MemoryTable::AvailableMemory> {
-      auto s = fake_backend(r).resource_snapshot();
-      s->disk_staging_budget = 0;
-      return s;
-    };
+    auto snap0 = fake_snapshot(r);
+    snap0.disk_staging_budget = 0;
     plan::MemoryTable tbl(be_zero_budget, disk_entries);
     std::string why;
-    check(!tbl.check_layer_ready(w, &why) && why.find("disk staging budget") != std::string::npos,
+    check(!tbl.check_layer_ready(w, snap0, facts4, 4, &why) && why.find("disk staging budget") != std::string::npos,
           "Blocking 4b: disk-only layer with 0 staging budget fails readiness: " + why);
   }
   {
     auto be_no_hook = fake_backend(r);
-    be_no_hook.resource_snapshot = [r]() -> std::optional<plan::MemoryTable::AvailableMemory> {
-      auto s = fake_backend(r).resource_snapshot();
-      s->disk_staging_budget = 64ull << 20;
-      return s;
-    };
+    auto snap_ok = fake_snapshot(r);
+    snap_ok.disk_staging_budget = 64ull << 20;
     be_no_hook.weight_buffer_slots = nullptr;
     plan::MemoryTable tbl(be_no_hook, disk_entries);
     std::string why;
-    check(!tbl.check_layer_ready(w, &why) && why.find("staging buffer hook") != std::string::npos,
+    check(!tbl.check_layer_ready(w, snap_ok, facts4, std::nullopt, &why) &&
+              why.find("staging buffer hook") != std::string::npos,
           "Blocking 4b: disk-only layer without staging buffer hook fails readiness: " + why);
   }
   {
-    // Both real staging budget AND staging buffer hook -> ready, and post-open
-    // check_layer_ready failure tears down cleanly in run_new_planner_load.
     auto be_ok = fake_backend(r);
-    be_ok.resource_snapshot = [r]() -> std::optional<plan::MemoryTable::AvailableMemory> {
-      auto s = fake_backend(r).resource_snapshot();
-      s->disk_staging_budget = 64ull << 20;
-      return s;
-    };
+    auto snap_ok = fake_snapshot(r);
+    snap_ok.disk_staging_budget = 64ull << 20;
     be_ok.weight_buffer_slots = []() -> std::optional<int> { return 2; };
     plan::MemoryTable tbl_ok(be_ok, disk_entries);
     std::string why;
-    check(tbl_ok.check_layer_ready(w, &why), "Blocking 4b: disk-only layer with budget + buffer hook is ready");
+    check(tbl_ok.check_layer_ready(w, snap_ok, facts4, 2, &why),
+          "Blocking 4b: disk-only layer with budget + buffer hook is ready");
 
-    // In run_new_planner_load: post-open readiness failure triggers teardown_open.
     auto be_td = fake_backend(r);
-    be_td.layer_ready = [](int, std::string* reason) {
-      if (reason) *reason = "layer weights not staged on disk";
-      return false;
-    };
     plan::MemoryTable tbl_td(be_td, dense_entries(4));
     TestMT::set_shape(tbl_td, plan::MemorySizeCalculator{});
-    auto q_td = tbl_td.quote_for_load(opts, base_layout(8192), &qr);
+    auto q_td = tbl_td.quote_for_load(opts, base_layout(8192), fake_snapshot(r), &qr);
     check(q_td.has_value(), "Blocking 4b teardown: quotes cleanly");
     if (q_td) {
       int td_opens = 0, td_closes = 0;
@@ -957,6 +973,11 @@ void blocking4_post_open_readiness_and_disk_only() {
       };
       td_req.teardown_open = [&]() { ++td_closes; };
       td_req.observe_opened = fake_observe_opened(r);
+      td_req.live_snapshot = [r]() { return fake_snapshot(r); };
+      td_req.check_layer = [](int, std::string* reason) {
+        if (reason) *reason = "layer weights not staged on disk";
+        return false;
+      };
       const auto td_out = run_new_planner_load(td_req);
       check(!td_out.ok && td_opens == 1 && td_closes == 1,
             "Blocking 4b: post-open readiness failure tears down opened backend cleanly");
@@ -988,6 +1009,8 @@ void backlog5_and_6_originating_reason_and_borrow_helper() {
   };
   req.teardown_open = []() {};
   req.observe_opened = fake_observe_opened(r);
+  req.live_snapshot = [r]() { return fake_snapshot(r); };
+  req.check_layer = all_layers_ready_cb(r.n_layers);
   const auto out = run_new_planner_load(req);
   check(!out.ok && opens == 0, "Backlog 5: missing main_model_memory refuses pre-open");
   check(out.refuse_reason.find("unknown_room:") == 0 &&
@@ -1540,15 +1563,9 @@ void blocking1_round2_live_headroom_and_opened_bill() {
     r.free_vram = 8ull << 30;
     auto be = fake_backend(r);
     uint64_t live_vram = r.free_vram;
-    int snap_calls = 0;
-    be.resource_snapshot = [&]() -> std::optional<plan::MemoryTable::AvailableMemory> {
-      ++snap_calls;
-      plan::MemoryTable::AvailableMemory s;
+    auto get_live = [&]() -> std::optional<plan::MemoryTable::AvailableMemory> {
+      auto s = fake_snapshot(r);
       s.free_vram = live_vram;
-      s.pinned_host_budget = r.pinned;
-      s.pageable_host_budget = r.pageable;
-      s.total_host_budget = r.total;
-      s.resource_version = 1;
       return s;
     };
     plan::MemoryTable table(be, dense_entries(4));
@@ -1558,12 +1575,10 @@ void blocking1_round2_live_headroom_and_opened_bill() {
     opts.base_rows = 256;
     opts.max_rows = 256;
     std::string qr;
-    auto quoted = table.quote_for_load(opts, base_layout(8192), &qr);
+    auto quoted = table.quote_for_load(opts, base_layout(8192), get_live(), &qr);
     check(quoted.has_value(), "B1 unit VRAM drop: initial quote succeeds (" + qr + ")");
     plan::SpeedTable speed = measured_speed_for(table, *quoted, 256);
 
-    // Trigger external VRAM drop during work issuance (after quote_for_load,
-    // before L4 admission apply_candidate).
     int opens = 0;
     int teardowns = 0;
     bool dropped = false;
@@ -1588,6 +1603,8 @@ void blocking1_round2_live_headroom_and_opened_bill() {
     };
     req.teardown_open = [&]() { ++teardowns; };
     req.observe_opened = fake_observe_opened(r);
+    req.live_snapshot = get_live;
+    req.check_layer = all_layers_ready_cb(r.n_layers);
     const auto out = run_new_planner_load(req);
     check(!out.ok, "B1 unit VRAM drop: external VRAM drop before L4 admission refuses");
     check(opens == 0, "B1 unit VRAM drop: refused before open (opens=" + std::to_string(opens) + ")");
@@ -1602,13 +1619,9 @@ void blocking1_round2_live_headroom_and_opened_bill() {
     r.sess_pageable = 256ull << 20;
     auto be = fake_backend(r);
     uint64_t live_pageable = *r.pageable;
-    be.resource_snapshot = [&]() -> std::optional<plan::MemoryTable::AvailableMemory> {
-      plan::MemoryTable::AvailableMemory s;
-      s.free_vram = r.free_vram;
-      s.pinned_host_budget = r.pinned;
+    auto get_live = [&]() -> std::optional<plan::MemoryTable::AvailableMemory> {
+      auto s = fake_snapshot(r);
       s.pageable_host_budget = live_pageable;
-      s.total_host_budget = r.total;
-      s.resource_version = 1;
       return s;
     };
     plan::MemoryTable table(be, dense_entries(4));
@@ -1618,7 +1631,7 @@ void blocking1_round2_live_headroom_and_opened_bill() {
     opts.base_rows = 256;
     opts.max_rows = 256;
     std::string qr;
-    auto quoted = table.quote_for_load(opts, base_layout(8192), &qr);
+    auto quoted = table.quote_for_load(opts, base_layout(8192), get_live(), &qr);
     check(quoted.has_value(), "B1 unit host drop: initial quote succeeds (" + qr + ")");
     plan::SpeedTable speed = measured_speed_for(table, *quoted, 256);
 
@@ -1645,6 +1658,8 @@ void blocking1_round2_live_headroom_and_opened_bill() {
     };
     req.teardown_open = []() {};
     req.observe_opened = fake_observe_opened(r);
+    req.live_snapshot = get_live;
+    req.check_layer = all_layers_ready_cb(r.n_layers);
     const auto out = run_new_planner_load(req);
     check(!out.ok && opens == 0,
           "B1 unit host drop: external host drop before L4 admission refuses with 0 opens");
@@ -1656,8 +1671,8 @@ void blocking1_round2_live_headroom_and_opened_bill() {
     FakeRooms r;
     r.free_vram = 2200ull << 20;
     r.device_weights = 1000ull << 20;
-    r.sess_device = 500ull << 20;  // pre-open quote: 1000 + 2*500 + 16 + 176 = 2192 <= 2200 MiB
-    r.ws_per_row = 64ull << 10;    // 256 rows -> 16 MiB
+    r.sess_device = 500ull << 20;
+    r.ws_per_row = 64ull << 10;
     plan::MemoryTable table(fake_backend(r), dense_entries(4));
     TestMT::set_shape(table, plan::MemorySizeCalculator{});
     auto opts = load_opts(/*sessions=*/2, /*pre_open=*/true);
@@ -1666,7 +1681,7 @@ void blocking1_round2_live_headroom_and_opened_bill() {
     opts.max_rows = 256;
     opts.return_bytes = 176ull << 20;
     std::string qr;
-    auto quoted = table.quote_for_load(opts, base_layout(8192), &qr);
+    auto quoted = table.quote_for_load(opts, base_layout(8192), fake_snapshot(r), &qr);
     check(quoted.has_value(), "B1 post-open bill: pre-open quotes cleanly (" + qr + ")");
     plan::SpeedTable speed = measured_speed_for(table, *quoted, 256);
 
@@ -1683,13 +1698,14 @@ void blocking1_round2_live_headroom_and_opened_bill() {
       return 0;
     };
     req.teardown_open = [&]() { ++teardowns; };
-    // Real opened session is 650 MiB instead of 500 MiB -> 2*650 + 16 + 176 = 1492 MiB > 1200 MiB remaining!
     req.observe_opened = [&](const plan::MemoryNeeded::CandidateQuote& winner,
                              std::string* reason) -> std::optional<NewPlannerOpenedState> {
       auto obs = fake_observe_opened(r)(winner, reason);
       obs->session.device = 650ull << 20;
       return obs;
     };
+    req.live_snapshot = [r]() { return fake_snapshot(r); };
+    req.check_layer = all_layers_ready_cb(r.n_layers);
     const auto out = run_new_planner_load(req);
     check(!out.ok, "B1 post-open bill: real session bill exceeding committed sessions + return fence refuses");
     check(opens == 1 && teardowns == 1,
@@ -1825,7 +1841,7 @@ void blocking2_round2_drafter_loop_no_reopen_and_fatal_errors() {
     plan::MemoryTable table(fake_backend(r), dense_entries(4));
     TestMT::set_shape(table, plan::MemorySizeCalculator{});
     std::string qr;
-    auto quoted = table.quote_for_load(opts, base_layout(8192), &qr);
+    auto quoted = table.quote_for_load(opts, base_layout(8192), fake_snapshot(r), &qr);
     check(quoted.has_value(), "B2a: quotes cleanly");
     plan::SpeedTable speed = measured_speed_for(table, *quoted, 256);
 
@@ -1841,15 +1857,17 @@ void blocking2_round2_drafter_loop_no_reopen_and_fatal_errors() {
     req.geometry = stay_geo(256);
     req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&) -> int {
       ++opens;
-      return opens == 1 ? FLYX_ERR_OOM : 0;  // would succeed if reopened!
+      return opens == 1 ? FLYX_ERR_OOM : 0;
     };
     req.teardown_open = []() {};
     req.observe_opened = fake_observe_opened(r);
+    req.live_snapshot = [r]() { return fake_snapshot(r); };
+    req.check_layer = all_layers_ready_cb(r.n_layers);
     req.advance_drafter = [&](NewPlannerLoadRequest* /*next*/, std::string* refused_label) -> bool {
       if (!returned_true_once) {
         returned_true_once = true;
         if (refused_label) *refused_label = "dflash2";
-        return true;  // leaves request & drafter_choice unchanged!
+        return true;
       }
       return false;
     };
@@ -1859,13 +1877,11 @@ void blocking2_round2_drafter_loop_no_reopen_and_fatal_errors() {
           "B2a: MUST stop after 1 open and never reopen identical quote (opens=" + std::to_string(opens) + ")");
   }
 
-  // Probe 2b (exact reviewer probe): FLYX_ERR_DEVICE with advance_drafter
-  // returning true once and leaving request unchanged -> MUST stop after 1 open!
   {
     plan::MemoryTable table(fake_backend(r), dense_entries(4));
     TestMT::set_shape(table, plan::MemorySizeCalculator{});
     std::string qr;
-    auto quoted = table.quote_for_load(opts, base_layout(8192), &qr);
+    auto quoted = table.quote_for_load(opts, base_layout(8192), fake_snapshot(r), &qr);
     plan::SpeedTable speed = measured_speed_for(table, *quoted, 256);
 
     int opens = 0;
@@ -1884,6 +1900,8 @@ void blocking2_round2_drafter_loop_no_reopen_and_fatal_errors() {
     };
     req.teardown_open = []() {};
     req.observe_opened = fake_observe_opened(r);
+    req.live_snapshot = [r]() { return fake_snapshot(r); };
+    req.check_layer = all_layers_ready_cb(r.n_layers);
     req.advance_drafter = [&](NewPlannerLoadRequest*, std::string*) -> bool {
       ++adv_calls;
       return adv_calls == 1;
@@ -1893,16 +1911,14 @@ void blocking2_round2_drafter_loop_no_reopen_and_fatal_errors() {
           "B2b: FLYX_ERR_DEVICE stops after 1 open and never invokes advance_drafter");
   }
 
-  // Probe 2c (exact reviewer probe): FLYX_ERR_DEVICE with advance_drafter
-  // genuinely demoting dflash2 -> none -> MUST STILL stop after 1 open!
   {
     plan::MemoryTable draft_table(fake_backend(r), dense_entries(4));
     TestMT::set_shape(draft_table, plan::MemorySizeCalculator{});
     plan::MemoryTable plain_table(fake_backend(r), dense_entries(4));
     TestMT::set_shape(plain_table, plan::MemorySizeCalculator{});
     std::string qr;
-    auto qd = draft_table.quote_for_load(opts, base_layout(8192), &qr);
-    auto qp = plain_table.quote_for_load(opts, base_layout(8192), &qr);
+    auto qd = draft_table.quote_for_load(opts, base_layout(8192), fake_snapshot(r), &qr);
+    auto qp = plain_table.quote_for_load(opts, base_layout(8192), fake_snapshot(r), &qr);
     plan::SpeedTable sd = measured_speed_for(draft_table, *qd, 256);
     plan::SpeedTable sp = measured_speed_for(plain_table, *qp, 256);
 
@@ -1922,6 +1938,8 @@ void blocking2_round2_drafter_loop_no_reopen_and_fatal_errors() {
     };
     req.teardown_open = []() {};
     req.observe_opened = fake_observe_opened(r);
+    req.live_snapshot = [r]() { return fake_snapshot(r); };
+    req.check_layer = all_layers_ready_cb(r.n_layers);
     req.advance_drafter = [&](NewPlannerLoadRequest* next, std::string* refused_label) -> bool {
       ++adv_calls;
       if (refused_label) *refused_label = "dflash2";
@@ -1935,16 +1953,14 @@ void blocking2_round2_drafter_loop_no_reopen_and_fatal_errors() {
           "B2c: FLYX_ERR_DEVICE never retries even when advance_drafter can genuinely demote");
   }
 
-  // Probe 2d: FLYX_ERR_OOM where advance_drafter cycles back to an already-tried
-  // drafter choice -> stops without reopening the repeated drafter.
   {
     plan::MemoryTable t1(fake_backend(r), dense_entries(4));
     TestMT::set_shape(t1, plan::MemorySizeCalculator{});
     plan::MemoryTable t2(fake_backend(r), dense_entries(4));
     TestMT::set_shape(t2, plan::MemorySizeCalculator{});
     std::string qr;
-    auto q1 = t1.quote_for_load(opts, base_layout(8192), &qr);
-    auto q2 = t2.quote_for_load(opts, base_layout(8192), &qr);
+    auto q1 = t1.quote_for_load(opts, base_layout(8192), fake_snapshot(r), &qr);
+    auto q2 = t2.quote_for_load(opts, base_layout(8192), fake_snapshot(r), &qr);
     plan::SpeedTable s1 = measured_speed_for(t1, *q1, 256);
     plan::SpeedTable s2 = measured_speed_for(t2, *q2, 256);
 
@@ -1964,6 +1980,8 @@ void blocking2_round2_drafter_loop_no_reopen_and_fatal_errors() {
     };
     req.teardown_open = []() {};
     req.observe_opened = fake_observe_opened(r);
+    req.live_snapshot = [r]() { return fake_snapshot(r); };
+    req.check_layer = all_layers_ready_cb(r.n_layers);
     req.advance_drafter = [&](NewPlannerLoadRequest* next, std::string* refused_label) -> bool {
       ++step;
       if (step == 1) {
@@ -2010,89 +2028,61 @@ void blocking3_round2_disk_probe_per_layer_and_required_teardown() {
     four_64m_disk.push_back(e);
   }
 
-  // Probe 3a: four 64 MiB layers + 1-byte staging budget + 1 slot + NO readiness callback -> MUST refuse!
+  // Probe 3a: four 64 MiB layers + 1-byte staging budget + 1 slot + NO readiness observation -> MUST refuse!
   {
     auto be = fake_backend(r);
-    be.resource_snapshot = [r]() -> std::optional<plan::MemoryTable::AvailableMemory> {
-      auto s = fake_backend(r).resource_snapshot();
-      s->disk_staging_budget = 1;  // 1 byte!
-      return s;
-    };
+    auto snap = fake_snapshot(r);
+    snap.disk_staging_budget = 1;  // 1 byte!
     be.weight_buffer_slots = []() -> std::optional<int> { return 1; };
-    be.layer_ready = nullptr;  // no readiness callback!
     plan::MemoryTable tbl(be, four_64m_disk);
     std::string why;
-    check(!tbl.check_layer_ready(w, &why),
+    check(!tbl.check_layer_ready(w, snap, {}, 1, &why),
           "B3a: four 64 MiB disk layers with 1-byte budget, 1 slot, no callback refuses (" + why + ")");
   }
 
-  // Probe 3b: four 64 MiB layers + 1-byte staging budget + 1 slot + WITH readiness callback -> MUST refuse on staging budget!
+  // Probe 3b: four 64 MiB layers + 1-byte staging budget + 1 slot + WITH ready facts -> MUST refuse on staging budget!
   {
     auto be = fake_backend(r);
-    be.resource_snapshot = [r]() -> std::optional<plan::MemoryTable::AvailableMemory> {
-      auto s = fake_backend(r).resource_snapshot();
-      s->disk_staging_budget = 1;  // 1 byte < 64 MiB!
-      return s;
-    };
+    auto snap = fake_snapshot(r);
+    snap.disk_staging_budget = 1;  // 1 byte < 64 MiB!
     be.weight_buffer_slots = []() -> std::optional<int> { return 1; };
-    be.layer_ready = [](int, std::string*) { return true; };
     plan::MemoryTable tbl(be, four_64m_disk);
     std::string why;
-    check(!tbl.check_layer_ready(w, &why) && why.find("disk staging budget") != std::string::npos,
-          "B3b: four 64 MiB disk layers with 1-byte budget refuses even with readiness callback (" + why + ")");
+    check(!tbl.check_layer_ready(w, snap, std::vector<bool>(4, true), 1, &why) &&
+              why.find("disk staging budget") != std::string::npos,
+          "B3b: four 64 MiB disk layers with 1-byte budget refuses even with readiness facts (" + why + ")");
   }
 
-  // Probe 3c: four 64 MiB layers + real 64 MiB staging budget + 1 slot + NO readiness callback -> MUST refuse!
+  // Probe 3c: four 64 MiB layers + real 64 MiB staging budget + 1 slot + empty readiness facts -> MUST refuse!
   {
     auto be = fake_backend(r);
-    be.resource_snapshot = [r]() -> std::optional<plan::MemoryTable::AvailableMemory> {
-      auto s = fake_backend(r).resource_snapshot();
-      s->disk_staging_budget = 64ull << 20;
-      return s;
-    };
+    auto snap = fake_snapshot(r);
+    snap.disk_staging_budget = 64ull << 20;
     be.weight_buffer_slots = []() -> std::optional<int> { return 1; };
-    be.layer_ready = nullptr;
     plan::MemoryTable tbl(be, four_64m_disk);
     std::string why;
-    check(!tbl.check_layer_ready(w, &why),
-          "B3c: missing readiness callback refuses even with sufficient disk budget (" + why + ")");
+    check(!tbl.check_layer_ready(w, snap, {}, 1, &why),
+          "B3c: missing readiness facts refuses even with sufficient disk budget (" + why + ")");
     check(why.find("per-layer readiness") != std::string::npos,
           "B3c: refusal names missing per-layer readiness observation: " + why);
   }
 
-  // Probe 3d: positive control — four 64 MiB layers + 64 MiB staging budget + 1 slot + explicit per-layer callback -> passes!
+  // Probe 3d: positive control — four 64 MiB layers + 64 MiB staging budget + 1 slot + explicit per-layer facts -> passes!
   {
     auto be = fake_backend(r);
-    be.resource_snapshot = [r]() -> std::optional<plan::MemoryTable::AvailableMemory> {
-      auto s = fake_backend(r).resource_snapshot();
-      s->disk_staging_budget = 64ull << 20;
-      return s;
-    };
+    auto snap = fake_snapshot(r);
+    snap.disk_staging_budget = 64ull << 20;
     be.weight_buffer_slots = []() -> std::optional<int> { return 1; };
-    std::vector<int> checked_layers;
-    be.layer_ready = [&](int layer, std::string*) {
-      checked_layers.push_back(layer);
-      return layer >= 0 && layer < 4;
-    };
     plan::MemoryTable tbl(be, four_64m_disk);
     std::string why;
-    check(tbl.check_layer_ready(w, &why), "B3d: four 64 MiB layers with 64 MiB budget + 1 slot + callback passes");
-    check(checked_layers == std::vector<int>({0, 1, 2, 3}),
-          "B3d: every accessed layer 0..3 individually verified");
+    check(tbl.check_layer_ready(w, snap, std::vector<bool>(4, true), 1, &why),
+          "B3d: four 64 MiB layers with 64 MiB budget + 1 slot + facts passes");
   }
 
   // Probe 3e: per-layer probe in run_new_planner_load — layers 0..2 ready, layer 3 NOT ready -> refuses & calls teardown_open!
   {
     auto be = fake_backend(r);
     std::vector<int> checked;
-    be.layer_ready = [&](int layer, std::string* reason) {
-      checked.push_back(layer);
-      if (layer == 3) {
-        if (reason) *reason = "layer 3 weights missing";
-        return false;
-      }
-      return true;
-    };
     plan::MemoryTable tbl(be, dense_entries(4));
     TestMT::set_shape(tbl, plan::MemorySizeCalculator{});
     auto opts = load_opts(1, true);
@@ -2100,7 +2090,7 @@ void blocking3_round2_disk_probe_per_layer_and_required_teardown() {
     opts.base_rows = 256;
     opts.max_rows = 256;
     std::string qr;
-    auto quoted = tbl.quote_for_load(opts, base_layout(8192), &qr);
+    auto quoted = tbl.quote_for_load(opts, base_layout(8192), fake_snapshot(r), &qr);
     check(quoted.has_value(), "B3e: quotes cleanly");
     int opens = 0, teardowns = 0;
     NewPlannerLoadRequest req;
@@ -2116,6 +2106,15 @@ void blocking3_round2_disk_probe_per_layer_and_required_teardown() {
     };
     req.teardown_open = [&]() { ++teardowns; };
     req.observe_opened = fake_observe_opened(r);
+    req.live_snapshot = [r]() { return fake_snapshot(r); };
+    req.check_layer = [&](int layer, std::string* reason) {
+      checked.push_back(layer);
+      if (layer == 3) {
+        if (reason) *reason = "layer 3 weights missing";
+        return false;
+      }
+      return true;
+    };
     const auto out = run_new_planner_load(req);
     check(!out.ok && opens == 1 && teardowns == 1,
           "B3e: layer 3 not ready refuses and invokes teardown_open");
@@ -2134,7 +2133,7 @@ void blocking3_round2_disk_probe_per_layer_and_required_teardown() {
     opts.base_rows = 256;
     opts.max_rows = 256;
     std::string qr;
-    auto quoted = tbl.quote_for_load(opts, base_layout(8192), &qr);
+    auto quoted = tbl.quote_for_load(opts, base_layout(8192), fake_snapshot(r), &qr);
     int opens = 0;
     NewPlannerLoadRequest req;
     req.table = &tbl;
@@ -2149,6 +2148,8 @@ void blocking3_round2_disk_probe_per_layer_and_required_teardown() {
     };
     req.teardown_open = nullptr;  // omitted!
     req.observe_opened = fake_observe_opened(r);
+    req.live_snapshot = [r]() { return fake_snapshot(r); };
+    req.check_layer = all_layers_ready_cb(r.n_layers);
     const auto out = run_new_planner_load(req);
     check(!out.ok && opens == 0,
           "B3f: missing teardown_open refuses BEFORE open_once (opens=" + std::to_string(opens) + ")");
@@ -2635,14 +2636,10 @@ void round3_blocking2_failed_live_vram_refuses_pre_open() {
     r.free_vram = 8ull << 30;
     bool vram_known = true;
     auto be = fake_backend(r);
-    be.resource_snapshot = [&]() -> std::optional<plan::MemoryTable::AvailableMemory> {
-      plan::MemoryTable::AvailableMemory s;
+    auto snap_getter = [&]() {
+      auto s = fake_snapshot(r);
       s.free_vram = vram_known ? r.free_vram : 0;
       s.free_vram_known = vram_known;
-      s.pinned_host_budget = r.pinned;
-      s.pageable_host_budget = r.pageable;
-      s.total_host_budget = r.total;
-      s.resource_version = 1;
       return s;
     };
     plan::MemoryTable tbl(be, dense_entries(4));
@@ -2652,19 +2649,20 @@ void round3_blocking2_failed_live_vram_refuses_pre_open() {
     opts.base_rows = 256;
     opts.max_rows = 256;
     std::string qr;
-    auto quoted = tbl.quote_for_load(opts, base_layout(8192), &qr);
+    auto quoted = tbl.quote_for_load(opts, base_layout(8192), snap_getter(), &qr);
     check(quoted.has_value(), "R3 B2b unit: quotes cleanly");
     if (quoted) {
       vram_known = false;
       bool moved = false;
       std::string aerr;
+      const auto unk_snap = snap_getter();
       const bool ok = tbl.apply_plan(
           quoted->candidates[0].quote_version, quoted->candidates[0].quote_id, [] { return true; },
           [&](const auto&, std::string*) {
             moved = true;
             return true;
           },
-          &aerr);
+          unk_snap, &aerr);
       check(!ok && !moved, "R3 B2b unit: unknown VRAM refuses apply_plan before move (" + aerr + ")");
     }
   }
@@ -2836,14 +2834,185 @@ void b1_post_lower_order_mismatch_refuses() {
   check(g_del.open_calls == 1, "B1: opened once, then tore down on order mismatch");
 }
 
-void b2_unknown_scalar_refuses_not_mean() {
-  // 3.2: a backend reporting unknown (-1) for non-uniform residency must refuse honestly, never a rounded mean.
-  // Layers 1 & 3 resident (1 and 3) must not report 2.
-  const int a = 1, b = 3;
-  const int mean = (a + b + 1) / 2;  // rounded mean = 2 (the old lie)
-  check(mean == 2, "B2: mean of 1 and 3 rounds to 2 (the old misleading scalar)");
-  const int reported = -1;  // fixed backend reports unknown where a single scalar cannot describe layers
-  check(reported < 0, "B2: non-uniform residency reports unknown (-1), never the mean");
+void b2_post_lower_observation_error_and_unrecognized_order_refuse() {
+  // Blocking 2: valid opened_placement after open + error (-1) or unrecognized prefill_order (99) on
+  // the second post-lower opened_placement MUST refuse and call close (never fail open).
+  const std::filesystem::path tmp_dir =
+      std::filesystem::temp_directory_path() / "flyx-new-planner-b2-obs-err";
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+  std::filesystem::create_directories(tmp_dir, ec);
+  struct Cleanup {
+    std::filesystem::path dir;
+    ~Cleanup() {
+      std::error_code e;
+      std::filesystem::remove_all(dir, e);
+    }
+  } cleanup{tmp_dir};
+
+  const std::string model_path = (tmp_dir / "tiny_b2_obs.flyx").string();
+  check(flyx::testing::write_file(model_path, build_tiny_llama_flyx(1)), "B2 obs: write tiny .flyx");
+
+  EngineOptions probe_eo;
+  probe_eo.backend = "cpu_ref";
+  std::unique_ptr<os::DynLib> lib;
+  const flyx_backend_api* cpu_api = nullptr;
+  flyx_device_info dinfo{};
+  std::string perr;
+  if (!open_backend(probe_eo, &lib, &cpu_api, &dinfo, &perr) || !cpu_api) {
+    check(false, "B2 obs: open cpu_ref delegate (" + perr + ")");
+    return;
+  }
+  register_builtin_backend("test-pr4-delegate", delegated_entry);
+  const std::vector<std::pair<std::string, std::string>> stage_kernels = {
+      {"attn_qkv", "cpu_ref"}, {"attn_gpu", "cpu_ref"}, {"attn_o", "cpu_ref"},
+      {"kv_writeback", "cpu_ref"}, {"ffn", "cpu_ref"},
+  };
+  const plan::SpeedTable speed_cpu0 =
+      build_real_model_speed_table(model_path, 1, 64, 128, stage_kernels, /*gpu_layers=*/0);
+
+  // Case A: valid after open, error (-1) on second observation after lower.
+  {
+    ScopedEnv on_guard(env::kUseNewPlanner, "1");
+    reset_delegated(cpu_api);
+    g_del.gpu_mode = false;
+    g_del.placement_calls = 0;
+    g_del.api.opened_placement = [](flyx_bmodel* m, flyx_opened_placement* out) -> int {
+      ++g_del.placement_calls;
+      if (g_del.placement_calls >= 2) return -1;
+      return g_del.base ? g_del.base->opened_placement(m, out) : -1;
+    };
+    EngineOptions eo;
+    eo.backend = "test-pr4-delegate";
+    eo.max_ctx = 128;
+    eo.ctx_given = true;
+    eo.prefill_chunk = 64;
+    eo.speculative = false;
+    eo.ram_reserve = 0;
+    Engine e;
+    e.set_speed_table_for_test(speed_cpu0, stage_kernels);
+    std::string err;
+    const bool ok = e.load(model_path, eo, &err);
+    check(!ok && g_del.open_calls == 1 && g_del.close_calls == 1 && g_del.placement_calls >= 2,
+          "Blocking 2: post-lower opened_placement error refuses & closes handle (err=" + err + ")");
+  }
+
+  // Case B: valid after open, unrecognized prefill_order (99) after lower.
+  {
+    ScopedEnv on_guard(env::kUseNewPlanner, "1");
+    reset_delegated(cpu_api);
+    g_del.gpu_mode = false;
+    g_del.placement_calls = 0;
+    g_del.api.opened_placement = [](flyx_bmodel* m, flyx_opened_placement* out) -> int {
+      ++g_del.placement_calls;
+      const int rc = g_del.base ? g_del.base->opened_placement(m, out) : -1;
+      if (rc == 0 && g_del.placement_calls >= 2) out->prefill_order = 99;
+      return rc;
+    };
+    EngineOptions eo;
+    eo.backend = "test-pr4-delegate";
+    eo.max_ctx = 128;
+    eo.ctx_given = true;
+    eo.prefill_chunk = 64;
+    eo.speculative = false;
+    eo.ram_reserve = 0;
+    Engine e;
+    e.set_speed_table_for_test(speed_cpu0, stage_kernels);
+    std::string err;
+    const bool ok = e.load(model_path, eo, &err);
+    check(!ok && g_del.open_calls == 1 && g_del.close_calls == 1,
+          "Blocking 2: unrecognized post-lower prefill_order refuses & closes handle (err=" + err + ")");
+  }
+
+  // Case C: backend reporting -1 (unknown) for non-uniform gpu_experts_per_layer refuses & closes.
+  {
+    ScopedEnv on_guard(env::kUseNewPlanner, "1");
+    reset_delegated(cpu_api);
+    g_del.gpu_mode = false;
+    g_del.api.opened_placement = [](flyx_bmodel* m, flyx_opened_placement* out) -> int {
+      const int rc = g_del.base ? g_del.base->opened_placement(m, out) : -1;
+      if (rc == 0) out->gpu_experts_per_layer = -1;
+      return rc;
+    };
+    EngineOptions eo;
+    eo.backend = "test-pr4-delegate";
+    eo.max_ctx = 128;
+    eo.ctx_given = true;
+    eo.prefill_chunk = 64;
+    eo.speculative = false;
+    eo.ram_reserve = 0;
+    Engine e;
+    e.set_speed_table_for_test(speed_cpu0, stage_kernels);
+    std::string err;
+    const bool ok = e.load(model_path, eo, &err);
+    check(!ok && g_del.open_calls == 1 && g_del.close_calls == 1,
+          "Blocking 2/4: unknown gpu_experts_per_layer (-1) refuses & closes (err=" + err + ")");
+  }
+}
+
+static std::vector<std::pair<int32_t, int32_t>> g_observed_lower_paths;
+
+void b3_explicit_lowering_never_auto() {
+  // Blocking 3: verify new-planner lowering passes explicit non-AUTO cold_path and order
+  // on every lowered flyx_program via Engine::load + delegate.
+  const std::filesystem::path tmp_dir =
+      std::filesystem::temp_directory_path() / "flyx-new-planner-b3-lower";
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+  std::filesystem::create_directories(tmp_dir, ec);
+  struct Cleanup {
+    std::filesystem::path dir;
+    ~Cleanup() {
+      std::error_code e;
+      std::filesystem::remove_all(dir, e);
+    }
+  } cleanup{tmp_dir};
+  const std::string model_path = (tmp_dir / "tiny_b3_lower.flyx").string();
+  check(flyx::testing::write_file(model_path, build_tiny_llama_flyx(1)), "B3 lower: write tiny .flyx");
+
+  EngineOptions probe_eo;
+  probe_eo.backend = "cpu_ref";
+  std::unique_ptr<os::DynLib> lib;
+  const flyx_backend_api* cpu_api = nullptr;
+  flyx_device_info dinfo{};
+  std::string perr;
+  if (!open_backend(probe_eo, &lib, &cpu_api, &dinfo, &perr) || !cpu_api) return;
+  register_builtin_backend("test-pr4-delegate", delegated_entry);
+  const std::vector<std::pair<std::string, std::string>> stage_kernels = {
+      {"attn_qkv", "cpu_ref"}, {"attn_gpu", "cpu_ref"}, {"attn_o", "cpu_ref"},
+      {"kv_writeback", "cpu_ref"}, {"ffn", "cpu_ref"},
+  };
+  const plan::SpeedTable speed_cpu0 =
+      build_real_model_speed_table(model_path, 1, 64, 128, stage_kernels, /*gpu_layers=*/0);
+
+  ScopedEnv on_guard(env::kUseNewPlanner, "1");
+  reset_delegated(cpu_api);
+  g_del.gpu_mode = false;
+  g_observed_lower_paths.clear();
+  g_del.api.lower = [](flyx_bmodel* m, const flyx_program* p, flyx_plan** out) -> int {
+    if (p) g_observed_lower_paths.emplace_back(p->cold_path, p->order);
+    return g_del.base ? g_del.base->lower(m, p, out) : -1;
+  };
+  EngineOptions eo;
+  eo.backend = "test-pr4-delegate";
+  eo.max_ctx = 128;
+  eo.ctx_given = true;
+  eo.prefill_chunk = 64;
+  eo.speculative = false;
+  eo.ram_reserve = 0;
+  Engine e;
+  e.set_speed_table_for_test(speed_cpu0, stage_kernels);
+  std::string err;
+  const bool ok = e.load(model_path, eo, &err);
+  check(ok && !g_observed_lower_paths.empty(),
+        "Blocking 3: Engine::load succeeds and lowers programs (count=" +
+            std::to_string(g_observed_lower_paths.size()) + ", err=" + err + ")");
+  for (size_t i = 0; i < g_observed_lower_paths.size(); ++i) {
+    check(g_observed_lower_paths[i].first != FLYX_PROGRAM_COLD_AUTO,
+          "Blocking 3: lowered program #" + std::to_string(i) + " cold_path != AUTO");
+    check(g_observed_lower_paths[i].second != FLYX_PROGRAM_ORDER_AUTO,
+          "Blocking 3: lowered program #" + std::to_string(i) + " order != AUTO");
+  }
 }
 
 void b3_tick_4kib_16gib_one_open_no_sleeps() {
@@ -2853,10 +3022,9 @@ void b3_tick_4kib_16gib_one_open_no_sleeps() {
   r.pinned = 16ull << 30;
   r.pageable = 16ull << 30;
   auto be = fake_backend(r);
-  // Ticking snapshot: each read loses 4 KiB (OS host jitter while faulting scratch pages).
   auto ticking_rooms = std::make_shared<FakeRooms>(r);
-  be.resource_snapshot = [ticking_rooms]() -> std::optional<plan::MemoryTable::AvailableMemory> {
-    auto s = fake_backend(*ticking_rooms).resource_snapshot();
+  auto get_tick = [ticking_rooms]() -> std::optional<plan::MemoryTable::AvailableMemory> {
+    auto s = fake_snapshot(*ticking_rooms);
     if (ticking_rooms->free_vram >= 4096) ticking_rooms->free_vram -= 4096;
     return s;
   };
@@ -2867,7 +3035,7 @@ void b3_tick_4kib_16gib_one_open_no_sleeps() {
   opts.base_rows = 64;
   opts.max_rows = 64;
   std::string b3qr;
-  auto b3quoted = table.quote_for_load(opts, base_layout(8192), &b3qr);
+  auto b3quoted = table.quote_for_load(opts, base_layout(8192), get_tick(), &b3qr);
   check(b3quoted.has_value() && !b3quoted->candidates.empty(), "B3: ticking snapshot still quotes (" + b3qr + ")");
   if (!b3quoted || b3quoted->candidates.empty()) return;
   plan::SpeedTable b3speed = measured_speed_for(table, *b3quoted, 64);
@@ -2885,9 +3053,7 @@ void b3_tick_4kib_16gib_one_open_no_sleeps() {
   };
   req.teardown_open = []() {};
   req.observe_opened = fake_observe_opened(r);
-  req.live_snapshot = [ticking_rooms]() -> std::optional<plan::MemoryTable::AvailableMemory> {
-    return fake_backend(*ticking_rooms).resource_snapshot();
-  };
+  req.live_snapshot = get_tick;
   req.check_layer = [](int, std::string*) { return true; };
   const auto out = run_new_planner_load(req);
   check(out.ok, "B3: 4 KiB tick with 16 GiB free still opens (" + out.refuse_reason + ")");
@@ -2895,17 +3061,10 @@ void b3_tick_4kib_16gib_one_open_no_sleeps() {
 }
 
 void b4_no_plan_facts_probe_post_open() {
-  // 3.4: post-open verification never calls plan_facts (pure read-only placement facts, no legacy rate-probe path).
-  // Verified by code: engine observe_opened contains no plan_facts call (grep in review). Runtime probe: a backend
-  // counting plan_facts calls sees zero during run_new_planner_load's post-open verification.
   FakeRooms r;
   r.free_vram = 8ull << 30;
   int plan_facts_calls = 0;
   auto be = fake_backend(r);
-  auto orig_plan_facts = be.plan_facts;
-  (void)orig_plan_facts;
-  // fake_backend has no plan_facts hook (nullopt path); the engine must not invent a probe call.
-  check(!be.plan_facts, "B4: fake backend has no plan_facts hook (engine must not probe it post-open)");
   plan::MemoryTable table(std::move(be), dense_entries(2));
   TestMT::set_shape(table, plan::MemorySizeCalculator{});
   auto opts = load_opts(1, true);
@@ -2913,7 +3072,7 @@ void b4_no_plan_facts_probe_post_open() {
   opts.base_rows = 64;
   opts.max_rows = 64;
   std::string b4qr;
-  auto b4quoted = table.quote_for_load(opts, base_layout(8192), &b4qr);
+  auto b4quoted = table.quote_for_load(opts, base_layout(8192), fake_snapshot(r), &b4qr);
   check(b4quoted.has_value() && !b4quoted->candidates.empty(), "B4: quotes cleanly (" + b4qr + ")");
   if (!b4quoted || b4quoted->candidates.empty()) return;
   plan::SpeedTable b4speed = measured_speed_for(table, *b4quoted, 64);
@@ -2927,52 +3086,119 @@ void b4_no_plan_facts_probe_post_open() {
   req.open_once = [](const plan::MemoryNeeded::CandidateQuote&) { return 0; };
   req.teardown_open = []() {};
   req.observe_opened = fake_observe_opened(r);
-  req.live_snapshot = [r]() { return fake_backend(r).resource_snapshot(); };
+  req.live_snapshot = [r]() { return fake_snapshot(r); };
   req.check_layer = [](int, std::string*) { return true; };
   const auto out = run_new_planner_load(req);
   check(out.ok, "B4: loads without any plan_facts probe (" + out.refuse_reason + ")");
   check(plan_facts_calls == 0, "B4: zero plan_facts calls post-open");
 }
 
-void b5_gpu_adapter_traffic_terms_quote() {
-  // 3.5: nonzero pinned/pageable offloaded weights carry prefill+decode traffic terms so L2 quotes and ranks.
-  plan::MemoryTable::MainModelMemory m;
-  m.device_bytes = 1ull << 30;
-  m.pinned_ram_bytes = 512ull << 20;
-  m.pageable_ram_bytes = 512ull << 20;
-  m.cold_expert_ram_bytes = 0;
-  using Traffic = plan::MemoryNeeded::CandidateQuote::PcieTraffic;
-  using Phase = plan::MemoryNeeded::CandidateQuote::Phase;
-  using BytesPer = plan::MemoryNeeded::CandidateQuote::BytesPer;
-  using CountedBy = plan::MemoryNeeded::CandidateQuote::BytesCountedBy;
-  Traffic pre{};
-  pre.bytes = m.pinned_ram_bytes + m.pageable_ram_bytes;
-  pre.phase = Phase::prefill;
-  pre.unit = BytesPer::pass;
-  pre.counted_by = CountedBy::backend_formula;
-  pre.applies = true;
-  Traffic dec{};
-  dec.bytes = m.pinned_ram_bytes + m.pageable_ram_bytes;
-  dec.phase = Phase::decode;
-  dec.unit = BytesPer::round;
-  dec.counted_by = CountedBy::backend_formula;
-  dec.applies = true;
-  m.main_model_non_expert_prefill_pcie_traffic = pre;
-  m.main_model_non_expert_decode_pcie_traffic = dec;
-  check(m.main_model_non_expert_prefill_pcie_traffic.has_value(), "B5: prefill traffic present for offloaded weights");
-  check(m.main_model_non_expert_decode_pcie_traffic.has_value(), "B5: decode traffic present for offloaded weights");
-  check(m.main_model_non_expert_prefill_pcie_traffic->bytes == (1024ull << 20),
-        "B5: prefill traffic covers the 1 GiB host bill");
+void b5_real_host_offload_quotes_and_ranks() {
+  // Blocking 5: real host-offloaded candidates (offloaded dense layer with pinned_ram_bytes +
+  // offloaded MoE experts with cold_expert_ram_bytes) go through real MemoryTable::quote_for_load
+  // -> MemoryTable::issue_rank_quote -> plan::rank_candidates and authorize execution cleanly!
+  FakeRooms r;
+  r.free_vram = 4ull << 30;
+  r.device_weights = 512ull << 20;
+  r.pinned_weights = 512ull << 20;  // 512 MiB host offload!
+  std::vector<plan::MemoryEntry> entries;
+  for (int l = 0; l < 2; ++l) {
+    plan::MemoryEntry d;
+    d.layer = l;
+    d.expert = -1;
+    d.kind = plan::MemoryEntry::Kind::whole_layer;
+    d.location = l == 0 ? plan::MemoryLocation::gpu : plan::MemoryLocation::pinned_ram;
+    d.bytes = 512ull << 20;
+    entries.push_back(d);
+  }
+  auto be = fake_backend(r);
+  be.main_model_memory = [r](const plan::QuoteRequest& q) -> std::optional<plan::MemoryTable::MainModelMemory> {
+    plan::MemoryTable::MainModelMemory m;
+    m.device_bytes = (q.gpu_layers >= 2) ? (1024ull << 20) : (512ull << 20);
+    m.pinned_ram_bytes = (q.gpu_layers >= 2) ? 0 : (512ull << 20);
+    if (m.pinned_ram_bytes > 0) {
+      using Traffic = plan::MemoryNeeded::CandidateQuote::PcieTraffic;
+      using Phase = plan::MemoryNeeded::CandidateQuote::Phase;
+      using BytesPer = plan::MemoryNeeded::CandidateQuote::BytesPer;
+      using CountedBy = plan::MemoryNeeded::CandidateQuote::BytesCountedBy;
+      Traffic pre{};
+      pre.bytes = m.pinned_ram_bytes;
+      pre.phase = Phase::prefill;
+      pre.unit = BytesPer::pass;
+      pre.counted_by = CountedBy::backend_formula;
+      pre.applies = true;
+      Traffic dec{};
+      dec.bytes = m.pinned_ram_bytes;
+      dec.phase = Phase::decode;
+      dec.unit = BytesPer::round;
+      dec.counted_by = CountedBy::backend_formula;
+      dec.applies = true;
+      m.main_model_non_expert_prefill_pcie_traffic = pre;
+      m.main_model_non_expert_decode_pcie_traffic = dec;
+    }
+    return m;
+  };
+  plan::MemoryTable table(std::move(be), entries);
+  TestMT::set_shape(table, plan::MemorySizeCalculator{});
+  auto opts = load_opts(1, true);
+  opts.gpu_layers = {1};
+  opts.base_rows = 64;
+  opts.max_rows = 64;
+  std::string qr;
+  auto quoted = table.quote_for_load(opts, base_layout(8192), fake_snapshot(r), &qr);
+  check(quoted.has_value() && !quoted->candidates.empty(),
+        "Blocking 5: host-offloaded candidate quotes through real MemoryTable (" + qr + ")");
+  if (!quoted || quoted->candidates.empty()) return;
+  const auto& c = quoted->candidates[0];
+  check(c.main_model_non_expert_prefill_pcie_traffic.has_value() &&
+            c.main_model_non_expert_prefill_pcie_traffic->applies &&
+            c.main_model_non_expert_prefill_pcie_traffic->bytes == (512ull << 20),
+        "Blocking 5: quoted host-offloaded candidate attaches exact non-expert PCIe traffic");
+  plan::MemoryTable::RankQuoteGeometry geo = stay_geo(64);
+  plan::Placement stay{};
+  stay.gpu_layers = c.gpu_layers;
+  stay.gpu_experts_per_layer = c.gpu_experts_per_layer;
+  stay.device_positions = c.device_positions;
+  stay.hosted_copies = c.hosted_copies;
+  stay.kv_full_precision_rows = c.kv_full_precision_rows;
+  stay.order = c.order;
+  stay.cold_path = c.cold_path;
+  stay.gpu_kv_positions = c.device_positions;
+  stay.cpu_attention_positions = c.hosted_copies;
+  stay.rows_per_pass = c.rows_per_pass;
+  geo.current_placement = stay;
+  std::string l3err;
+  auto l3 = table.issue_rank_quote(c, geo, flyx::test::l3_test_work_source(), &l3err);
+  check(l3.has_value(), "Blocking 5: issue_rank_quote succeeds for host-offloaded candidate (" + l3err + ")");
+  if (l3) {
+    bool saw_upload = false;
+    for (const auto& pass : l3->prefill.passes)
+      for (const auto& lw : pass.layers)
+        for (const auto& st : lw.stages)
+          if (st.stage_id == "weight_upload" && st.bytes > 0) saw_upload = true;
+    check(saw_upload, "Blocking 5: offloaded candidate carries non-zero weight_upload stream traffic in L3");
+    plan::SpeedTable speed = measured_speed_for(table, *quoted, 64);
+    const plan::SpeedTableValue h2d_rate{1.6e7, plan::TimeCountedBy::measurement, 4, "pcie", false};
+    speed.pcie.h2d_pinned.push_back({1024.0 * (1 << 20), h2d_rate});
+    plan::RankInputs rin;
+    rin.speed = speed;
+    rin.candidates = {*l3};
+    rin.request_work = {64, 0, 0, 0, 0.0};
+    rin.current_placement = *geo.current_placement;
+    rin.has_current_placement = true;
+    std::vector<plan::RejectedCandidate> rej;
+    const auto ranked = plan::rank_candidates(rin, &rej, nullptr);
+    check(!ranked.empty() && ranked.front().authorized_for_execution,
+          "Blocking 5: host-offloaded candidate ranks and authorizes cleanly" +
+              (rej.empty() ? std::string{} : " (" + rej.front().reason + ")"));
+  }
 }
 
 void b6_plan_purity_no_backend_no_clock() {
-  // 3.6: Section 13 purity: new check_layer_ready overload takes plain facts and works with null backend hooks
-  // (proves no backend forwarding); engine supplies snapshot+facts from core/exec.
+  // 3.6: Section 13 purity: check_layer_ready takes plain facts and works with empty backend hooks
   FakeRooms r;
   r.free_vram = 8ull << 30;
   plan::MemoryTable::Backend be;
-  be.resource_snapshot = [r]() { return fake_backend(r).resource_snapshot(); };
-  be.layer_ready = nullptr;  // no readiness forwarding: plain facts prove purity
   be.weight_buffer_slots = nullptr;
   be.main_model_memory = [](const plan::QuoteRequest&) -> std::optional<plan::MemoryTable::MainModelMemory> {
     plan::MemoryTable::MainModelMemory m;
@@ -3004,22 +3230,17 @@ void b6_plan_purity_no_backend_no_clock() {
   opts.base_rows = 64;
   opts.max_rows = 64;
   std::string qr;
-  auto quoted = table.quote_for_load(opts, base_layout(8192), &qr);
+  const auto snap = fake_snapshot(r);
+  auto quoted = table.quote_for_load(opts, base_layout(8192), snap, &qr);
   check(quoted.has_value(), "B6: quotes without backend snapshot forwarding (" + qr + ")");
   const auto& w = quoted->candidates.front();
-  // Plain facts (no backend calls): snapshot with room, all layers ready, no disk.
-  auto snap = fake_backend(r).resource_snapshot();
-  check(snap.has_value(), "B6: plain snapshot fact available");
   std::vector<bool> facts(2, true);
   check(table.check_layer_ready(w, snap, facts, std::nullopt, &qr),
         "B6: pure check_layer_ready passes on plain facts with null backend hooks (" + qr + ")");
 }
 
 void default_off_parity() {
-  // Default behavior (FLYX_USE_NEW_PLANNER off) stays identical: the flag
-  // defaults off and the default path never calls the new straight-line flow.
   check(!plan::use_new_planner(), "default-off: FLYX_USE_NEW_PLANNER defaults OFF");
-  // The new SpeedTable injection defaults empty and is only read behind the flag.
   Engine e;
   check(e.new_planner_speed_table().measured_stage_ms.empty(), "default-off: no injected speed table");
 }
@@ -3047,10 +3268,11 @@ int main() {
   round3_blocking2_failed_live_vram_refuses_pre_open();
   round3_backlog_exact_byte_host_snapshot();
   b1_post_lower_order_mismatch_refuses();
-  b2_unknown_scalar_refuses_not_mean();
+  b2_post_lower_observation_error_and_unrecognized_order_refuse();
+  b3_explicit_lowering_never_auto();
   b3_tick_4kib_16gib_one_open_no_sleeps();
   b4_no_plan_facts_probe_post_open();
-  b5_gpu_adapter_traffic_terms_quote();
+  b5_real_host_offload_quotes_and_ranks();
   b6_plan_purity_no_backend_no_clock();
   default_off_parity();
   return flyx::test::finish("new_planner_load_test");

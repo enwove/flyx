@@ -712,38 +712,36 @@ plan::MemorySizeCalculator shadow_memory_size_calculator(const ShadowSnapshot& s
 // identical current placement still quotes an explicit {0,0} move in
 // quote_one), and only expert_cold_routes queries the live backend (it is
 // candidate-width-parameterized, not a snapshot-frozen fact).
+std::optional<plan::MemoryTable::AvailableMemory> make_shadow_available_memory(const ShadowSnapshot& snap) {
+  std::optional<plan::MemoryTable::AvailableMemory> none;
+  if (!snap.memory.has_value() || !snap.host_ram.has_value() || snap.host_ram->total == 0) return none;
+  plan::MemoryTable::AvailableMemory out;
+  out.free_vram = snap.memory->free;
+  const plan::ResidencyFitter::HostRoom rooms = plan::ResidencyFitter::host_rooms(
+      *snap.host_ram, snap.host_reserved, snap.ram_reserve, snap.host_keep_profile);
+  const std::optional<uint64_t> os_room =
+      rooms.pinned == UINT64_MAX ? std::nullopt : std::optional<uint64_t>(rooms.pinned);
+  // Producer tells finite zero apart from uncapped: unknown stays unknown
+  // (nullopt), uncapped is capped by OS room, finite (including 0) is kept.
+  if (!snap.free_pinned_ram_bytes.has_value()) {
+    out.pinned_host_budget = std::nullopt;
+  } else if (*snap.free_pinned_ram_bytes == UINT64_MAX) {
+    out.pinned_host_budget = os_room.has_value() ? *os_room : uint64_t{UINT64_MAX};
+  } else {
+    out.pinned_host_budget =
+        os_room.has_value() ? std::min(*snap.free_pinned_ram_bytes, *os_room) : *snap.free_pinned_ram_bytes;
+  }
+  out.pageable_host_budget =
+      rooms.pageable == UINT64_MAX ? std::nullopt : std::optional<uint64_t>(rooms.pageable);
+  out.total_host_budget = os_room;
+  out.disk_staging_budget = std::nullopt;  // the shadow holds no disk staging quote
+  out.resource_version = snap.generation;
+  return std::optional<plan::MemoryTable::AvailableMemory>(out);
+}
+
 plan::MemoryTable::Backend make_shadow_memory_table_backend(const ShadowSnapshot& snap, const flyx_backend_api* api,
                                                              flyx_bmodel* bm) {
   plan::MemoryTable::Backend b;
-  // Frozen machine room, captured once: free VRAM, split host budgets from the
-  // producer-level pinned room (ABI 89), and the PCIe rate from the snapshot.
-  const std::optional<plan::MemoryTable::AvailableMemory> frozen_room = [&]() {
-    std::optional<plan::MemoryTable::AvailableMemory> none;
-    if (!snap.memory.has_value() || !snap.host_ram.has_value() || snap.host_ram->total == 0) return none;
-    plan::MemoryTable::AvailableMemory out;
-    out.free_vram = snap.memory->free;
-    const plan::ResidencyFitter::HostRoom rooms = plan::ResidencyFitter::host_rooms(
-        *snap.host_ram, snap.host_reserved, snap.ram_reserve, snap.host_keep_profile);
-    const std::optional<uint64_t> os_room =
-        rooms.pinned == UINT64_MAX ? std::nullopt : std::optional<uint64_t>(rooms.pinned);
-    // Producer tells finite zero apart from uncapped: unknown stays unknown
-    // (nullopt), uncapped is capped by OS room, finite (including 0) is kept.
-    if (!snap.free_pinned_ram_bytes.has_value()) {
-      out.pinned_host_budget = std::nullopt;
-    } else if (*snap.free_pinned_ram_bytes == UINT64_MAX) {
-      out.pinned_host_budget = os_room.has_value() ? *os_room : uint64_t{UINT64_MAX};
-    } else {
-      out.pinned_host_budget =
-          os_room.has_value() ? std::min(*snap.free_pinned_ram_bytes, *os_room) : *snap.free_pinned_ram_bytes;
-    }
-    out.pageable_host_budget =
-        rooms.pageable == UINT64_MAX ? std::nullopt : std::optional<uint64_t>(rooms.pageable);
-    out.total_host_budget = os_room;
-    out.disk_staging_budget = std::nullopt;  // the shadow holds no disk staging quote
-    out.resource_version = snap.generation;
-    return std::optional<plan::MemoryTable::AvailableMemory>(out);
-  }();
-  b.resource_snapshot = [frozen_room]() -> std::optional<plan::MemoryTable::AvailableMemory> { return frozen_room; };
   auto seq_layout_equal = [](const flyx_seq_layout& a, const flyx_seq_layout& b) {
     return a.max_ctx == b.max_ctx && a.device_positions == b.device_positions && a.method == b.method &&
            a.method_arg == b.method_arg && a.copy_host == b.copy_host && a.strata_from == b.strata_from;
@@ -1326,7 +1324,8 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
                                      /*shadow_only=*/true);
       const plan::QuoteRequest normal_req =
           make_shadow_quote_request(live_snap, b.layouts[size_t(snap_current)].strata_from);
-      const auto shadow_needed = shadow_table.memory_needed(normal_req, &shadow_reason);
+      const auto shadow_needed =
+          shadow_table.memory_needed(normal_req, make_shadow_available_memory(live_snap), &shadow_reason);
       if (shadow_version() != bound_gen) {
         gen_stale = true;
       } else if (shadow_needed && !shadow_needed->candidates.empty()) {

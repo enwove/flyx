@@ -6416,7 +6416,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                                       /*shadow_only=*/true);
           const plan::QuoteRequest new_req = make_shadow_quote_request(snap, budget_.layout.strata_from);
           std::string new_reason;
-          if (const auto new_quote = new_table.memory_needed(new_req, &new_reason)) {
+          if (const auto new_quote =
+                  new_table.memory_needed(new_req, make_shadow_available_memory(snap), &new_reason)) {
             // L1 SpeedTable: the load-time shadow holds no measured transfer
             // rates or staged samples yet (measured on GPU bring-up in a later
             // step). All-unknown rates refuse transfer stages with their
@@ -7348,13 +7349,14 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
   };
 
   for (;;) {
-    if (!cur.table || !cur.work || !cur.open_once || !cur.teardown_open || !cur.observe_opened) {
+    if (!cur.table || !cur.work || !cur.open_once || !cur.teardown_open || !cur.observe_opened || !cur.live_snapshot) {
       return fail(fit_refusal_reason("unknown_room",
-                                     "straight-line load lost table, work, open, teardown, or observe_opened entry"));
+                                     "straight-line load lost table, work, snapshot, open, teardown, or observe_opened entry"));
     }
     // 1. Single up-front feasible-set quote (whole legal width grid, once).
+    const auto load_snap = cur.live_snapshot();
     std::string quote_reason;
-    const auto quoted = cur.table->quote_for_load(cur.candidates, cur.base_layout, &quote_reason);
+    const auto quoted = cur.table->quote_for_load(cur.candidates, cur.base_layout, load_snap, &quote_reason);
     if (!quoted) {
       if (out.open_calls == 0 && pre_open_requotes < kMaxPreOpenRequotes &&
           is_pre_open_snapshot_drift(quote_reason)) {
@@ -7580,12 +7582,11 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
         return s;
       }
       // Pre-open snapshot queries LIVE headroom and LIVE table epoch (never
-      // replays the stale pre-quote snapshot). Live reads happen in core/exec (cur.live_snapshot); tests without
-      // it fall back to the legacy table forwarding (removed in Part 2).
-      const auto live =
-          cur.live_snapshot ? cur.live_snapshot() : cur.table->live_resource_snapshot();
+      // replays the stale pre-quote snapshot). Live reads happen exclusively in core/exec (cur.live_snapshot).
+      const auto live = cur.live_snapshot();
       if (!live) return std::nullopt;
       s.quote_version = cur.table->current_quote_version();
+      s.resource_version = live->resource_version;
       s.quote_id.clear();
       s.candidate = plan::ChosenCandidate{};
       if (live->free_vram_known) {
@@ -7627,27 +7628,36 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
     ab.verify_new = [&]() -> bool {
       if (!open_succeeded) return false;
       // Backend reads happen here in core/exec (live snapshot, per-layer readiness); plain facts go into core/plan.
-      // Tests without the new callbacks fall back to the legacy table forwarding (removed in Part 2).
-      if (cur.live_snapshot && cur.check_layer) {
+      if (!cur.live_snapshot || !cur.check_layer) {
+        ready_reason = "not ready: missing live_snapshot or per-layer readiness observation callback";
+        ready_failed = true;
+        teardown_once();
+        return false;
+      }
+      {
         const auto ready_snap = cur.live_snapshot();
         std::vector<bool> ready_facts;
+        std::string first_layer_why;
         if (cur.table) {
           const int n_layers = cur.table->target_layer_count();
           ready_facts.reserve(size_t(std::max(0, n_layers)));
           for (int l = 0; l < n_layers; ++l) {
-            std::string ignored;
-            ready_facts.push_back(cur.check_layer(l, &ignored));
+            std::string layer_why;
+            const bool ok_l = cur.check_layer(l, &layer_why);
+            ready_facts.push_back(ok_l);
+            if (!ok_l && first_layer_why.empty() && !layer_why.empty()) {
+              first_layer_why = layer_why;
+            }
           }
         }
         if (!cur.table->check_layer_ready(*bills, ready_snap, ready_facts, std::nullopt, &ready_reason)) {
+          if (!first_layer_why.empty() && ready_reason.find(first_layer_why) == std::string::npos) {
+            ready_reason += ": " + first_layer_why;
+          }
           ready_failed = true;
           teardown_once();
           return false;
         }
-      } else if (!cur.table->check_layer_ready(*bills, &ready_reason)) {
-        ready_failed = true;
-        teardown_once();
-        return false;
       }
       std::string obs_err;
       auto obs = cur.observe_opened(*bills, &obs_err);
@@ -7756,31 +7766,244 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
     out.quote_id = bills->quote_id;
     out.candidate_id = bills->candidate_id;
     out.winner = *bills;
+    out.observed_after_open = std::move(observed_after_open);
     out.refuse_reason.clear();
-    if (!cur.plan_trace_path.empty()) {
-      std::string line = "{\"type\":\"load_admission\",\"quote_id\":\"" + trace_json_escape(bills->quote_id) +
-                         "\",\"candidate_id\":\"" + trace_json_escape(bills->candidate_id) + "\",\"gpu_layers\":" +
-                         std::to_string(bills->gpu_layers) + ",\"gpu_experts_per_layer\":" +
-                         std::to_string(bills->gpu_experts_per_layer) + ",\"rows_per_pass\":" +
-                         std::to_string(bills->rows_per_pass) + ",\"device_positions\":" +
-                         std::to_string(bills->device_positions) + ",\"max_ctx\":" + std::to_string(bills->max_ctx) +
-                         "}";
-      trace_append_line(cur.plan_trace_path, line);
-      if (observed_after_open.has_value()) {
-        const auto& o = *observed_after_open;
-        std::string ol = "{\"type\":\"opened_placement\",\"prefill_align\":" + std::to_string(o.prefill_align) +
-                         ",\"model_device_weights\":" + std::to_string(o.model_device_weights) +
-                         ",\"model_device_workspace\":" + std::to_string(o.model_device_workspace) +
-                         ",\"applied_quote_id\":\"" + trace_json_escape(o.applied_quote_id) + "\",\"applied_epoch\":" +
-                         std::to_string(o.applied_epoch) + "}";
-        trace_append_line(cur.plan_trace_path, ol);
-      }
-    }
     return out;
   }
 }
 
 namespace {
+int32_t to_program_cold_path(interfaces::ColdExpertPath p) {
+  switch (p) {
+    case interfaces::ColdExpertPath::gpu_reads_ram: return FLYX_PROGRAM_COLD_GPU_READS_RAM;
+    case interfaces::ColdExpertPath::gpu_and_cpu: return FLYX_PROGRAM_COLD_GPU_AND_CPU;
+    case interfaces::ColdExpertPath::cpu: return FLYX_PROGRAM_COLD_CPU;
+  }
+  return FLYX_PROGRAM_COLD_GPU_READS_RAM;
+}
+
+int32_t to_program_order(interfaces::PrefillOrder o) {
+  return o == interfaces::PrefillOrder::layer_by_layer ? FLYX_PROGRAM_ORDER_LAYER_BY_LAYER
+                                                       : FLYX_PROGRAM_ORDER_PASS_BY_PASS;
+}
+
+// Explicit ABI 90 plan lowering for FLYX_USE_NEW_PLANNER=1 in core/exec/ (never in core/plan/plans.cpp,
+// and never passes FLYX_PROGRAM_*_AUTO). Mirrors plan::build program/drafter lowering identically.
+bool lower_plans_explicit(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model& model,
+                          int prefill_chunk, int fixed_width, bool given, bool draft_trees,
+                          interfaces::ColdExpertPath cold_path, interfaces::PrefillOrder order,
+                          plan::Plans* out, std::string* err, bool adaptive) {
+  const int32_t explicit_cold = to_program_cold_path(cold_path);
+  const int32_t explicit_prefill_order = to_program_order(order);
+  out->oom = false;
+  {
+    auto pre = model.prefill_program();
+    flyx_program pp{FLYX_PHASE_PREFILL, 0, prefill_chunk, static_cast<int32_t>(pre.size()), pre.data()};
+    pp.cold_path = explicit_cold;
+    pp.order = explicit_prefill_order;
+    if (const int rc = api->lower(bm, &pp, &out->prefill); rc != 0) {
+      out->oom = rc == FLYX_ERR_OOM;
+      *err = std::string("lower prefill: ") + (api->last_error() ? api->last_error() : "");
+      return false;
+    }
+  }
+  if (auto vp = model.vision_program(); !vp.empty()) {
+    constexpr int32_t kMaxVisionPatches = 16384;
+    flyx_program vprog{FLYX_PHASE_VISION, 0, kMaxVisionPatches, static_cast<int32_t>(vp.size()), vp.data()};
+    vprog.cold_path = explicit_cold;
+    vprog.order = FLYX_PROGRAM_ORDER_PASS_BY_PASS;
+    if (const int rc = api->lower(bm, &vprog, &out->vision); rc != 0) {
+      out->oom = rc == FLYX_ERR_OOM;
+      *err = std::string("lower vision: ") + (api->last_error() ? api->last_error() : "");
+      return false;
+    }
+  }
+  auto add = [&](int width, int drafter) {
+    out->widths.push_back(width);
+    out->drafters.push_back(drafter);
+    out->drafter_trees.push_back(false);
+  };
+  auto lower_round = [&](int k, int drafter, bool given_drafts, std::vector<flyx_plan*>* to, bool tree = false,
+                         bool* is_oom = nullptr) {
+    if (is_oom) *is_oom = false;
+    auto rnd = model.round_program(k, drafter, given_drafts);
+    for (auto& n : rnd) {
+      if (tree && n.kind == FLYX_NODE_GIVEN) n.arg1 = FLYX_GIVEN_TREE;
+      if (tree && n.kind == FLYX_NODE_DRAFT) n.arg1 = FLYX_DRAFT_TREE;
+    }
+    flyx_program rp{FLYX_PHASE_ROUND, k, k + 1, static_cast<int32_t>(rnd.size()), rnd.data()};
+    rp.cold_path = explicit_cold;
+    rp.order = FLYX_PROGRAM_ORDER_PASS_BY_PASS;
+    flyx_plan* plan = nullptr;
+    if (const int rc = api->lower(bm, &rp, &plan); rc != 0) {
+      if (is_oom) *is_oom = rc == FLYX_ERR_OOM;
+      else out->oom = rc == FLYX_ERR_OOM;
+      *err = std::string("lower round: ") + (api->last_error() ? api->last_error() : "");
+      return false;
+    }
+    to->push_back(plan);
+    return true;
+  };
+  struct ProbeErr {
+    std::string msg;
+    bool oom = false;
+  };
+  auto probe_round = [&](int k, int drafter, bool given_drafts, std::vector<flyx_plan*>* to,
+                         bool tree) -> std::optional<ProbeErr> {
+    std::string e;
+    bool oom = false;
+    std::swap(e, *err);
+    const bool ok = lower_round(k, drafter, given_drafts, to, tree, &oom);
+    std::swap(e, *err);
+    if (ok) return std::nullopt;
+    return ProbeErr{std::move(e), oom};
+  };
+  auto lower_given_trees = [&]() {
+    for (int k : plan::tree_widths()) {
+      if (auto why = probe_round(k, -1, true, &out->trees, true)) {
+        if (why->oom) return out->oom = true, *err = why->msg, false;
+        break;
+      }
+      out->tree_widths.push_back(k);
+    }
+    return true;
+  };
+  int pinned = -1;
+  auto lower_trees = [&](int d) {
+    const std::vector<int> drafts = model.draft_widths(d);
+    std::vector<int> tries = drafts;
+    if (fixed_width > 0) {
+      tries.clear();
+      for (auto w = drafts.rbegin(); w != drafts.rend(); ++w)
+        if (std::find(tries.begin(), tries.end(), std::min(fixed_width, *w)) == tries.end())
+          tries.push_back(std::min(fixed_width, *w));
+    }
+    std::vector<flyx_plan*> lowered;
+    std::vector<int> widths;
+    auto free_lowered = [&] {
+      for (auto* p : lowered) api->plan_free(p);
+      lowered.clear();
+    };
+    auto refuse = [&](int k, const std::string& e) {
+      out->refused += (out->refused.empty() ? "" : "; ") + std::string(model.drafter_name(d)) + " " +
+                      (k > 0 ? std::to_string(k) : std::string("warm-up")) + ": " + e;
+    };
+    for (int k : tries) {
+      if (auto why = probe_round(k, d, false, &lowered, true)) {
+        if (why->oom) return free_lowered(), out->oom = true, *err = why->msg, false;
+        refuse(k, why->msg);
+        continue;
+      }
+      widths.push_back(k);
+      if (fixed_width > 0) break;
+    }
+    if (!widths.empty() && fixed_width < 0 && model.restarts(d)) {
+      if (auto why = probe_round(0, d, false, &lowered, false)) {
+        if (why->oom) return free_lowered(), out->oom = true, *err = why->msg, false;
+        refuse(0, why->msg);
+        widths.clear();
+      } else {
+        widths.push_back(0);
+      }
+    }
+    if (widths.empty()) {
+      free_lowered();
+      out->refused_drafter = d;
+      return true;
+    }
+    for (size_t j = 0; j < widths.size(); ++j) {
+      add(widths[j], d);
+      out->drafter_trees.back() = widths[j] > 0;
+      out->rounds.push_back(lowered[j]);
+    }
+    if (fixed_width > 0) pinned = d;
+    return true;
+  };
+  auto add_round = [&](int k, int d) {
+    add(k, d);
+    return lower_round(k, d, false, &out->rounds);
+  };
+  if (fixed_width < 0 && !add_round(0, -1)) return false;
+  if (fixed_width != 0)
+    for (int d = 0; d < model.drafters() && pinned < 0; ++d) {
+      const std::vector<int> drafts = model.draft_widths(d);
+      if (drafts.empty()) continue;
+      if (model.drafts_trees(d)) {
+        if (!lower_trees(d)) return false;
+        if (pinned >= 0) {
+          const int width = out->widths.back();
+          out->widths.assign(1, width);
+          out->drafters.assign(1, d);
+          out->drafter_trees.assign(1, true);
+          flyx_plan* keep = out->rounds.back();
+          out->rounds.pop_back();
+          for (auto* p : out->rounds) api->plan_free(p);
+          out->rounds.assign(1, keep);
+        }
+        continue;
+      }
+      if (fixed_width > 0) {
+        if (!add_round(std::min(fixed_width, drafts.back()), d)) return false;
+      } else {
+        for (int k : drafts)
+          if (!add_round(k, d)) return false;
+      }
+    }
+  if (out->widths.empty() && !add_round(0, -1)) return false;
+  if (draft_trees && fixed_width < 0)
+    for (int d = 0; d < model.drafters(); ++d)
+      for (int k : plan::draft_tree_widths()) {
+        if (model.drafts_trees(d)) break;
+        if (model.widest_trees(d) && k != FLYX_MAX_ROWS - 1) continue;
+        if (auto why = probe_round(k, d, false, &out->rounds, true)) {
+          if (why->oom) return out->oom = true, *err = why->msg, false;
+          break;
+        }
+        add(k, d);
+        out->drafter_trees.back() = true;
+      }
+  if (pinned >= 0) return lower_given_trees();
+  if (given) {
+    for (int k : plan::given_widths()) {
+      if (!lower_round(k, -1, true, &out->given)) return false;
+      out->given_widths.push_back(k);
+    }
+    for (int k : plan::wide_given_widths()) {
+      if (auto why = probe_round(k, -1, true, &out->given, false)) {
+        if (why->oom) return out->oom = true, *err = why->msg, false;
+        break;
+      }
+      out->given_widths.push_back(k);
+    }
+  }
+  if (!lower_given_trees()) return false;
+  if (adaptive && fixed_width < 0 && model.drafters() > 0) {
+    out->adaptive.assign(size_t(model.drafters()), nullptr);
+    out->adaptive_checkpoints.resize(size_t(model.drafters()));
+    for (int d = 0; d < model.drafters(); ++d) {
+      const std::vector<int> cps = model.adaptive_checkpoints(d);
+      if (cps.size() < 2 || cps.size() > FLYX_MAX_STOP_BUCKETS) continue;
+      auto rnd = model.round_program(cps.back(), d, false);
+      flyx_program rp{FLYX_PHASE_ROUND, cps.back(), cps.back() + 1, static_cast<int32_t>(rnd.size()), rnd.data(),
+                      static_cast<int32_t>(cps.size()), cps.data(), model.draft_steps_cheap(d) ? 1 : 0};
+      rp.cold_path = explicit_cold;
+      rp.order = FLYX_PROGRAM_ORDER_PASS_BY_PASS;
+      flyx_plan* plan = nullptr;
+      const int rc = api->lower(bm, &rp, &plan);
+      if (rc == FLYX_ERR_OOM) {
+        out->oom = true;
+        *err = std::string("lower adaptive: ") + (api->last_error() ? api->last_error() : "");
+        return false;
+      }
+      if (rc == 0 && plan) {
+        out->adaptive[size_t(d)] = plan;
+        out->adaptive_checkpoints[size_t(d)] = cps;
+      }
+    }
+  }
+  return true;
+}
+
 std::vector<plan::MemoryEntry> build_target_entries_for_load(const interfaces::Model& model,
                                                              plan::MemoryLocation default_loc,
                                                              int* out_layers, int* out_max_experts) {
@@ -7792,7 +8015,94 @@ std::vector<plan::MemoryEntry> build_target_entries_for_load(const interfaces::M
       if (d.blocks[i].mtp.mlp >= 0) draft_blocks.insert(d.blocks[i].mtp.mlp);
     }
   }
-  std::vector<int> layer_experts;
+  auto add_w = [&](int wi, std::unordered_set<int>& seen, uint64_t& sum) {
+    if (wi < 0 || wi >= d.n_weights || !seen.insert(wi).second) return;
+    const flyx_tensor_view* t = d.weights[wi].t;
+    if (t) sum = new_planner_sat_add(sum, t->nbytes);
+    if (d.weights[wi].scale) sum = new_planner_sat_add(sum, d.weights[wi].scale->nbytes);
+    if (d.weights[wi].scale2) sum = new_planner_sat_add(sum, d.weights[wi].scale2->nbytes);
+  };
+  auto layer_dense_bytes = [&](const std::vector<int>& bis) {
+    std::unordered_set<int> seen;
+    uint64_t sum = 0;
+    for (int bi : bis) {
+      const flyx_block& b = d.blocks[bi];
+      if (b.kind == FLYX_BLOCK_ATTN) {
+        add_w(b.attn.norm.w, seen, sum);
+        add_w(b.attn.q_norm.w, seen, sum);
+        add_w(b.attn.k_norm.w, seen, sum);
+        add_w(b.attn.q, seen, sum);
+        add_w(b.attn.k, seen, sum);
+        add_w(b.attn.v, seen, sum);
+        add_w(b.attn.o, seen, sum);
+        add_w(b.attn.q_b, seen, sum);
+        add_w(b.attn.k_b, seen, sum);
+        add_w(b.attn.v_b, seen, sum);
+        add_w(b.attn.o_b, seen, sum);
+        add_w(b.attn.sinks, seen, sum);
+      } else if (b.kind == FLYX_BLOCK_GDN) {
+        add_w(b.gdn.norm.w, seen, sum);
+        add_w(b.gdn.out_norm.w, seen, sum);
+        add_w(b.gdn.qkv, seen, sum);
+        add_w(b.gdn.z, seen, sum);
+        add_w(b.gdn.b, seen, sum);
+        add_w(b.gdn.a, seen, sum);
+        add_w(b.gdn.out, seen, sum);
+        add_w(b.gdn.conv_w, seen, sum);
+        add_w(b.gdn.A_log, seen, sum);
+        add_w(b.gdn.dt_bias, seen, sum);
+      } else if (b.kind == FLYX_BLOCK_REL_ATTN) {
+        add_w(b.rel_attn.q_norm_in.w, seen, sum);
+        add_w(b.rel_attn.k_norm_in.w, seen, sum);
+        add_w(b.rel_attn.v_norm_in.w, seen, sum);
+        add_w(b.rel_attn.q, seen, sum);
+        add_w(b.rel_attn.k, seen, sum);
+        add_w(b.rel_attn.v, seen, sum);
+        add_w(b.rel_attn.o, seen, sum);
+        add_w(b.rel_attn.gate, seen, sum);
+        add_w(b.rel_attn.rel, seen, sum);
+        add_w(b.rel_attn.rel_bias, seen, sum);
+        add_w(b.rel_attn.sink_proj, seen, sum);
+      } else if (b.kind == FLYX_BLOCK_MLP) {
+        add_w(b.mlp.norm.w, seen, sum);
+        add_w(b.mlp.gate, seen, sum);
+        add_w(b.mlp.up, seen, sum);
+        add_w(b.mlp.down, seen, sum);
+      } else if (b.kind == FLYX_BLOCK_MOE) {
+        add_w(b.moe.norm.w, seen, sum);
+        add_w(b.moe.router, seen, sum);
+        add_w(b.moe.router_bias, seen, sum);
+        add_w(b.moe.router_logit_b, seen, sum);
+        add_w(b.moe.shared_gate, seen, sum);
+        add_w(b.moe.shared_up, seen, sum);
+        add_w(b.moe.shared_down, seen, sum);
+        add_w(b.moe.shared_router, seen, sum);
+      }
+    }
+    return sum;
+  };
+  auto layer_expert_bytes = [&](const std::vector<int>& bis) {
+    std::unordered_set<int> seen;
+    uint64_t sum = 0;
+    for (int bi : bis) {
+      const flyx_block& b = d.blocks[bi];
+      if (b.kind != FLYX_BLOCK_MOE) continue;
+      add_w(b.moe.gate_up, seen, sum);
+      add_w(b.moe.gate, seen, sum);
+      add_w(b.moe.up, seen, sum);
+      add_w(b.moe.down, seen, sum);
+      add_w(b.moe.gate_b, seen, sum);
+      add_w(b.moe.up_b, seen, sum);
+      add_w(b.moe.down_b, seen, sum);
+    }
+    return sum;
+  };
+
+  struct LayerGroup {
+    std::vector<int> blocks;
+    int experts = 0;
+  };
+  std::vector<LayerGroup> groups;
   bool expecting_ffn = false;
   for (int i = 0; i < d.n_blocks; ++i) {
     if (draft_blocks.count(i)) continue;
@@ -7802,37 +8112,42 @@ std::vector<plan::MemoryEntry> build_target_entries_for_load(const interfaces::M
       continue;
     }
     if (b.kind == FLYX_BLOCK_ATTN || b.kind == FLYX_BLOCK_GDN || b.kind == FLYX_BLOCK_REL_ATTN) {
-      layer_experts.push_back(0);
+      groups.push_back({{i}, 0});
       expecting_ffn = true;
     } else if (b.kind == FLYX_BLOCK_MLP) {
-      if (expecting_ffn) {
+      if (expecting_ffn && !groups.empty()) {
+        groups.back().blocks.push_back(i);
         expecting_ffn = false;
       } else {
-        layer_experts.push_back(0);
+        groups.push_back({{i}, 0});
       }
     } else if (b.kind == FLYX_BLOCK_MOE) {
       const int ne = std::max(0, b.moe.n_experts);
-      if (expecting_ffn && !layer_experts.empty()) {
-        layer_experts.back() = ne;
+      if (expecting_ffn && !groups.empty()) {
+        groups.back().blocks.push_back(i);
+        groups.back().experts = ne;
         expecting_ffn = false;
       } else {
-        layer_experts.push_back(ne);
+        groups.push_back({{i}, ne});
       }
     }
   }
   std::vector<plan::MemoryEntry> entries;
   int max_exp = 0;
-  for (int l = 0; l < int(layer_experts.size()); ++l) {
-    const int ne = layer_experts[size_t(l)];
+  for (int l = 0; l < int(groups.size()); ++l) {
+    const int ne = groups[size_t(l)].experts;
+    const uint64_t dense_b = layer_dense_bytes(groups[size_t(l)].blocks);
+    const uint64_t exp_total = layer_expert_bytes(groups[size_t(l)].blocks);
     if (ne > 0) {
       max_exp = std::max(max_exp, ne);
+      const uint64_t per_exp = std::max<uint64_t>(1, exp_total / uint64_t(ne));
       for (int e = 0; e < ne; ++e) {
         plan::MemoryEntry en;
         en.layer = l;
         en.expert = e;
         en.kind = plan::MemoryEntry::Kind::moe_expert;
         en.location = default_loc;
-        en.bytes = 1;
+        en.bytes = per_exp;
         entries.push_back(en);
       }
     } else {
@@ -7841,11 +8156,11 @@ std::vector<plan::MemoryEntry> build_target_entries_for_load(const interfaces::M
       en.expert = -1;
       en.kind = plan::MemoryEntry::Kind::whole_layer;
       en.location = default_loc;
-      en.bytes = 1;
+      en.bytes = std::max<uint64_t>(1, dense_b);
       entries.push_back(en);
     }
   }
-  if (out_layers) *out_layers = int(layer_experts.size());
+  if (out_layers) *out_layers = int(groups.size());
   if (out_max_experts) *out_max_experts = max_exp;
   return entries;
 }
@@ -7891,7 +8206,11 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   }
   const auto* ple = interfaces::ple_table(file_);
 
-  auto build_open_opts = [&](int gpu_layers, int gpu_experts, int ctx) {
+  const bool is_cuda_backend = api_->name && std::strcmp(api_->name, "cuda") == 0;
+  auto build_open_opts = [&](int gpu_layers, int gpu_experts, int ctx,
+                             interfaces::ColdExpertPath cold_path = interfaces::ColdExpertPath::gpu_reads_ram,
+                             interfaces::PrefillOrder order = interfaces::PrefillOrder::pass_by_pass,
+                             std::string* opts_storage = nullptr) {
     flyx_open_options oo{};
     oo.gpu_layers_plus_one = flyx_encode_cap(gpu_layers);
     oo.gpu_experts_plus_one = flyx_encode_cap(gpu_experts);
@@ -7905,7 +8224,28 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     oo.lock_auto_from = tiers.method == FLYX_KV_AUTO;
     oo.auto_from = opt_.kv_gpu >= 0 && opt_.kv_ram != 0 ? opt_.kv_gpu : INT32_MAX;
     oo.kv_fp8 = opt_.kv == FLYX_KV_FP8 ? 1 : 0;
-    oo.options = clean_backend_opts.c_str();
+    if (is_cuda_backend && opts_storage) {
+      std::string combined = clean_backend_opts;
+      auto append_opt = [&](const char* kv_opt) {
+        if (!combined.empty()) combined += ',';
+        combined += kv_opt;
+      };
+      if (cold_path == interfaces::ColdExpertPath::cpu) {
+        append_opt("expert_path=cpu");
+      } else if (cold_path == interfaces::ColdExpertPath::gpu_and_cpu) {
+        append_opt("expert_path=mapped");
+        append_opt("expert_hybrid=1");
+      } else {
+        append_opt("expert_path=mapped");
+        append_opt("expert_hybrid=0");
+      }
+      append_opt(order == interfaces::PrefillOrder::layer_by_layer ? "prefill_layer_major=auto"
+                                                                  : "prefill_layer_major=0");
+      *opts_storage = std::move(combined);
+      oo.options = opts_storage->c_str();
+    } else {
+      oo.options = clean_backend_opts.c_str();
+    }
     oo.vision_device = vdev_abi;
     oo.vision_quant = vquant_abi;
     oo.draft_weights = dw_abi;
@@ -7988,6 +8328,8 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   int n_layers = 0;
   int max_experts = 0;
   uint64_t last_observed_backend_epoch = 0;
+  plan::ResidencyInput last_residency_input;
+  plan::ResidencyResult last_residency_result;
   auto rebuild_for_current_model = [&](NewPlannerLoadRequest* target_req, std::string* why) -> bool {
     std::vector<plan::MemoryEntry> entries =
         build_target_entries_for_load(*model_, plan::MemoryLocation::gpu, &n_layers, &max_experts);
@@ -7996,23 +8338,78 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       return false;
     }
 
+    // Wire L3 R0 choose_residency (Blocking 7): compute workspace + live VRAM budget and
+    // run pure choose_residency on real tensor bytes + SpeedTable; record result for tracing.
+    {
+      plan::ResidencyInput res_in;
+      res_in.n_layers = n_layers;
+      res_in.draft_cap_rows = plan::expected_round_rows(*model_, opt_.speculative, opt_.width, opt_.adaptive);
+      const auto init_live = query_live_available();
+      res_in.vram_budget_bytes = (has_device_budget && init_live && init_live->free_vram_known) ? init_live->free_vram : 0;
+      if (api_->estimate_load && has_device_budget) {
+        uint64_t free_v = 0, tot_v = 0;
+        if (query_live_device_room(&free_v, &tot_v)) {
+          std::string est_opts;
+          flyx_open_options r0_oo = build_open_opts(n_layers, max_experts, target_ctx,
+                                                    interfaces::ColdExpertPath::gpu_reads_ram,
+                                                    interfaces::PrefillOrder::pass_by_pass, &est_opts);
+          flyx_load_estimate r0_est{};
+          if (api_->estimate_load(&model_->desc(), &r0_oo, free_v, tot_v, &r0_est) == 0) {
+            const uint64_t ws_pre =
+                new_planner_sat_add(r0_est.prefill_fixed_bytes,
+                                    new_planner_sat_mul(uint64_t(std::max(1, res_in.draft_cap_rows)),
+                                                        r0_est.prefill_row_bytes));
+            res_in.workspace_bytes = std::max(r0_est.min_runtime_bytes, ws_pre);
+            res_in.committed_state_bytes = r0_est.session_bytes;
+          }
+        }
+      }
+      for (const auto& en : entries) {
+        plan::ResidencyBlock blk;
+        blk.layer = en.layer;
+        blk.bytes = en.bytes;
+        if (en.kind == plan::MemoryEntry::Kind::moe_expert) {
+          blk.kind = plan::ResidencyBlock::Kind::kExpert;
+          blk.expert = en.expert;
+          blk.hit_rate = 1.0 / double(std::max(1, max_experts));
+        } else {
+          blk.kind = plan::ResidencyBlock::Kind::kDense;
+          blk.expert = -1;
+          blk.hit_rate = 1.0;
+        }
+        res_in.blocks.push_back(blk);
+      }
+      const plan::MemoryTable tmp_res_table(plan::MemoryTable::Backend{}, entries);
+      last_residency_result = plan::choose_residency(tmp_res_table, new_planner_speed_, res_in);
+      last_residency_input = std::move(res_in);
+    }
+
     plan::MemoryTable::Backend be;
-    be.resource_snapshot = query_live_available;
 
     const uint64_t cpu_weight_bytes = total_model_weight_bytes(model_->desc());
-    be.main_model_memory = [this, build_open_opts, query_live_device_room, cpu_weight_bytes](
+    be.main_model_memory = [this, build_open_opts, query_live_device_room, cpu_weight_bytes, entries](
                                const plan::QuoteRequest& q) -> std::optional<plan::MemoryTable::MainModelMemory> {
       plan::MemoryTable::MainModelMemory m;
       if (api_->estimate_load) {
         uint64_t free_vram = 0, total_vram = 0;
         if (!query_live_device_room(&free_vram, &total_vram)) return std::nullopt;
-        flyx_open_options oo = build_open_opts(q.gpu_layers, q.gpu_experts_per_layer, q.layout.max_ctx);
+        std::string opts_buf;
+        flyx_open_options oo = build_open_opts(q.gpu_layers, q.gpu_experts_per_layer, q.layout.max_ctx, q.cold_path,
+                                               q.order, &opts_buf);
         flyx_load_estimate est{};
         if (api_->estimate_load(&model_->desc(), &oo, free_vram, total_vram, &est) != 0) return std::nullopt;
         m.device_bytes = est.weights_bytes;
         m.pinned_ram_bytes = est.offload_pinned_bytes;
         m.pageable_ram_bytes = est.offload_pageable_bytes;
-        m.cold_expert_ram_bytes = 0;
+        uint64_t cold_exp_bytes = 0;
+        if (m.pinned_ram_bytes + m.pageable_ram_bytes > 0) {
+          for (const auto& en : entries) {
+            if (en.kind == plan::MemoryEntry::Kind::moe_expert && en.expert >= q.gpu_experts_per_layer) {
+              cold_exp_bytes = new_planner_sat_add(cold_exp_bytes, en.bytes);
+            }
+          }
+        }
+        m.cold_expert_ram_bytes = std::min(m.pinned_ram_bytes + m.pageable_ram_bytes, cold_exp_bytes);
         // GPU adapter / offloaded general weights: L2 requires prefill+decode traffic terms where host bytes are
         // nonzero, or it refuses before ranking. Price them by backend formula (host bytes per pass/round, derived
         // from the estimate's own offload bill, no measurement claimed) so offloaded placements quote and rank.
@@ -8147,12 +8544,34 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     table = std::make_unique<plan::MemoryTable>(std::move(be), std::move(entries));
 
     plan::MemoryTable::CandidatesToQuote opts;
-    opts.gpu_layers = {has_device_budget
-                           ? (opt_.gpu_layers >= 0 ? std::min(opt_.gpu_layers, n_layers) : n_layers)
-                           : 0};
-    opts.gpu_experts = {has_device_budget
-                            ? (opt_.gpu_experts >= 0 ? std::min(opt_.gpu_experts, max_experts) : max_experts)
-                            : 0};
+    if (has_device_budget) {
+      int full_layers = opt_.gpu_layers >= 0 ? std::min(opt_.gpu_layers, n_layers) : n_layers;
+      opts.gpu_layers = {full_layers};
+      if (opt_.gpu_layers < 0 && !last_residency_result.layers.empty()) {
+        int res_layers = 0;
+        for (const auto& lr : last_residency_result.layers) {
+          if (!lr.dense_on_device) break;
+          ++res_layers;
+        }
+        if (res_layers >= 0 && res_layers < full_layers) {
+          opts.gpu_layers.push_back(res_layers);
+        }
+      }
+      int full_experts = opt_.gpu_experts >= 0 ? std::min(opt_.gpu_experts, max_experts) : max_experts;
+      opts.gpu_experts = {full_experts};
+      if (opt_.gpu_experts < 0 && max_experts > 0 && !last_residency_result.layers.empty()) {
+        int min_exp = max_experts;
+        for (const auto& lr : last_residency_result.layers) {
+          min_exp = std::min(min_exp, lr.resident_experts);
+        }
+        if (min_exp >= 0 && min_exp < full_experts) {
+          opts.gpu_experts.push_back(min_exp);
+        }
+      }
+    } else {
+      opts.gpu_layers = {0};
+      opts.gpu_experts = {0};
+    }
     const int backend_max = backend_max_prefill_rows();
     const int cap_rows = backend_max > 0 ? std::min(target_ctx, backend_max)
                                          : std::min(target_ctx, kAutoMaxPrefillRows);
@@ -8235,9 +8654,11 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   if (!rebuild_for_current_model(&req, err)) return false;
 
   std::string last_open_error;
+  std::string active_open_opts;
   req.open_once = [&](const plan::MemoryNeeded::CandidateQuote& winner) -> int {
     flyx_open_options open_oo =
-        build_open_opts(winner.gpu_layers, winner.gpu_experts_per_layer, winner.max_ctx);
+        build_open_opts(winner.gpu_layers, winner.gpu_experts_per_layer, winner.max_ctx, winner.cold_path, winner.order,
+                        &active_open_opts);
     if (ple && open_oo.ple_placement == FLYX_PLE_AUTO) open_oo.ple_placement = FLYX_PLE_HOST;
     invalidate_new_planner_wall_quotes();
     const int rc = api_->open(&model_->desc(), &open_oo, &bm_);
@@ -8428,57 +8849,94 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   }
 
   // Single open + post-open readiness + post-open bill verification passed:
-  // finish lowering plans using the EXACT quoted width (never widen or round up
-  // to an unquoted width after open).
+  // finish lowering plans using the EXACT quoted width, cold_path, and order
+  // directly in core/exec (never core/plan/plans.cpp and never AUTO).
+  auto emit_trace_refusal = [&](const std::string& reason) {
+    if (!opt_.plan_trace_path.empty()) {
+      trace_append_line(opt_.plan_trace_path,
+                        "{\"type\":\"load_refusal\",\"reason\":\"" + trace_json_escape(reason) + "\"}");
+    }
+  };
   opt_.max_ctx = out.winner.max_ctx;
   const int actual_align = std::max(1, int(api_->prefill_align(bm_)));
   if (out.winner.rows_per_pass < actual_align || (out.winner.rows_per_pass % actual_align) != 0) {
     req.teardown_open();
-    if (err) {
-      *err = fit_refusal_reason(
-          "unmeasured_scope",
-          "opened backend requires prefill_align=" + std::to_string(actual_align) +
-              ", which makes quoted rows_per_pass=" + std::to_string(out.winner.rows_per_pass) +
-              " illegal (refusing to execute unquoted width)");
-    }
+    const std::string r = fit_refusal_reason(
+        "unmeasured_scope",
+        "opened backend requires prefill_align=" + std::to_string(actual_align) +
+            ", which makes quoted rows_per_pass=" + std::to_string(out.winner.rows_per_pass) +
+            " illegal (refusing to execute unquoted width)");
+    emit_trace_refusal(r);
+    if (err) *err = r;
     return false;
   }
   prefill_align_ = actual_align;
   prefill_chunk_ = out.winner.rows_per_pass;
   opt_.draft_trees = requested_trees || (!opt_.draft_trees_given && opt_.speculative &&
                                          model_->draft_trees_by_default() && tiers.method != FLYX_KV_STRATA);
-  if (!plan::build(api_, bm_, *model_, prefill_chunk_, opt_.width, opt_.lookup && opt_.speculative, opt_.draft_trees,
-                   &plans_, err, opt_.adaptive)) {
+  {
+    std::string lower_err;
+    if (!lower_plans_explicit(api_, bm_, *model_, prefill_chunk_, opt_.width, opt_.lookup && opt_.speculative,
+                              opt_.draft_trees, out.winner.cold_path, out.winner.order, &plans_, &lower_err,
+                              opt_.adaptive)) {
+      req.teardown_open();
+      emit_trace_refusal(lower_err);
+      if (err) *err = lower_err;
+      return false;
+    }
+  }
+  // Fail-closed post-lower verification: require a successful observation returning status == 0 AND
+  // a recognized prefill_order matching the quoted order (errors or unrecognized order MUST teardown and refuse).
+  flyx_opened_placement post_lower{};
+  if (!flyx_backend_has_opened_placement(api_)) {
     req.teardown_open();
+    const std::string r = fit_refusal_reason("unknown_room", "post-lower opened_placement ABI hook absent");
+    emit_trace_refusal(r);
+    if (err) *err = r;
     return false;
   }
-  // Prefill order is verified against the LOWERED plan's actual order (a delegated backend may set
-  // layer_major.sub_rows during lower after opened_placement reported pass_by_pass). Mismatch tears down.
-  if (flyx_backend_has_opened_placement(api_)) {
-    flyx_opened_placement post_lower{};
-    if (api_->opened_placement(bm_, &post_lower) == 0) {
-      const bool lowered_layer_major =
-          post_lower.prefill_order == FLYX_OBSERVED_ORDER_LAYER_BY_LAYER;
-      const bool quoted_layer_major =
-          out.winner.order == interfaces::PrefillOrder::layer_by_layer;
-      if (lowered_layer_major != quoted_layer_major) {
-        req.teardown_open();
-        if (err) {
-          *err = fit_refusal_reason(
-              "unknown_room",
-              "lowered prefill order (" +
-                  std::string(lowered_layer_major ? "layer_by_layer" : "pass_by_pass") +
-                  ") differs from quoted order (" +
-                  std::string(quoted_layer_major ? "layer_by_layer" : "pass_by_pass") + ", refusing)");
-        }
-        return false;
-      }
+  if (api_->opened_placement(bm_, &post_lower) != 0) {
+    const char* le = api_->last_error ? api_->last_error() : nullptr;
+    const std::string r = fit_refusal_reason(
+        "unknown_room",
+        "post-lower opened_placement failed" + ((le && *le) ? std::string(": ") + le : std::string()));
+    req.teardown_open();
+    emit_trace_refusal(r);
+    if (err) *err = r;
+    return false;
+  }
+  if (post_lower.prefill_order != FLYX_OBSERVED_ORDER_PASS_BY_PASS &&
+      post_lower.prefill_order != FLYX_OBSERVED_ORDER_LAYER_BY_LAYER) {
+    const std::string r = fit_refusal_reason(
+        "unknown_room",
+        "post-lower opened_placement reported unrecognized prefill_order=" +
+            std::to_string(post_lower.prefill_order));
+    req.teardown_open();
+    emit_trace_refusal(r);
+    if (err) *err = r;
+    return false;
+  }
+  {
+    const bool lowered_layer_major = post_lower.prefill_order == FLYX_OBSERVED_ORDER_LAYER_BY_LAYER;
+    const bool quoted_layer_major = out.winner.order == interfaces::PrefillOrder::layer_by_layer;
+    if (lowered_layer_major != quoted_layer_major) {
+      const std::string r = fit_refusal_reason(
+          "unknown_room",
+          "lowered prefill order (" + std::string(lowered_layer_major ? "layer_by_layer" : "pass_by_pass") +
+              ") differs from quoted order (" + std::string(quoted_layer_major ? "layer_by_layer" : "pass_by_pass") +
+              ", refusing)");
+      req.teardown_open();
+      emit_trace_refusal(r);
+      if (err) *err = r;
+      return false;
     }
   }
   const int refused = plans_.refused_drafter;
   if (refused >= 0 && opt_.drafter == model_->drafter_name(refused)) {
-    if (err) *err = "--drafter " + opt_.drafter + ": the backend does not run its rounds (" + plans_.refused + ")";
+    const std::string r = "--drafter " + opt_.drafter + ": the backend does not run its rounds (" + plans_.refused + ")";
     req.teardown_open();
+    emit_trace_refusal(r);
+    if (err) *err = r;
     return false;
   }
 
@@ -8494,16 +8952,20 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   loaded_layout.strata_from = out.winner.kv_full_precision_rows;
   flyx_seq_size real_loaded_size{};
   if (api_->seq_size(bm_, &loaded_layout, &real_loaded_size) != 0) {
-    if (err) *err = api_->last_error() ? api_->last_error() : "seq_size failed after open";
+    const std::string r = api_->last_error() ? api_->last_error() : "seq_size failed after open";
     req.teardown_open();
+    emit_trace_refusal(r);
+    if (err) *err = r;
     return false;
   }
   flyx_memory_info post_lower_mi{};
   bool have_post_lower_mi = false;
   if (api_->memory) {
     if (api_->memory(bm_, &post_lower_mi) != 0) {
-      if (err) *err = api_->last_error() ? api_->last_error() : "memory() failed after plan build";
+      const std::string r = api_->last_error() ? api_->last_error() : "memory() failed after plan build";
       req.teardown_open();
+      emit_trace_refusal(r);
+      if (err) *err = r;
       return false;
     }
     have_post_lower_mi = true;
@@ -8513,10 +8975,10 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   const auto final_need = out.winner.memory_to_reserve(&final_need_err);
   if (!final_need || !post_lower_live) {
     req.teardown_open();
-    if (err) {
-      *err = !final_need ? preserve_refusal_reason(final_need_err, "unknown_room")
-                         : fit_refusal_reason("unknown_room", "live headroom unavailable after plan build");
-    }
+    const std::string r = !final_need ? preserve_refusal_reason(final_need_err, "unknown_room")
+                                      : fit_refusal_reason("unknown_room", "live headroom unavailable after plan build");
+    emit_trace_refusal(r);
+    if (err) *err = r;
     return false;
   }
   uint64_t final_device_reserve = 0;
@@ -8558,9 +9020,35 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     std::string post_lower_err;
     if (!verify_opened_bill_fits(out.winner, *final_need, final_obs, &post_lower_err)) {
       req.teardown_open();
+      emit_trace_refusal(post_lower_err);
       if (err) *err = post_lower_err;
       return false;
     }
+  }
+
+  // Post-lower observation and post-lower bill verification both succeeded: emit load trace records once.
+  if (!opt_.plan_trace_path.empty()) {
+    trace_choose_residency(opt_.plan_trace_path, last_residency_result, last_residency_input);
+    const std::string ad_line =
+        "{\"type\":\"load_admission\",\"quote_id\":\"" + trace_json_escape(out.winner.quote_id) +
+        "\",\"candidate_id\":\"" + trace_json_escape(out.winner.candidate_id) + "\",\"gpu_layers\":" +
+        std::to_string(out.winner.gpu_layers) + ",\"gpu_experts_per_layer\":" +
+        std::to_string(out.winner.gpu_experts_per_layer) + ",\"rows_per_pass\":" +
+        std::to_string(out.winner.rows_per_pass) + ",\"device_positions\":" +
+        std::to_string(out.winner.device_positions) + ",\"max_ctx\":" + std::to_string(out.winner.max_ctx) + "}";
+    trace_append_line(opt_.plan_trace_path, ad_line);
+    const auto o = out.observed_after_open.value_or(NewPlannerOpenedState{});
+    const std::string ol =
+        "{\"type\":\"opened_placement\",\"prefill_align\":" + std::to_string(prefill_align_) +
+        ",\"prefill_order\":" + std::to_string(post_lower.prefill_order) +
+        ",\"cold_path\":" + std::to_string(post_lower.cold_path) +
+        ",\"gpu_layers\":" + std::to_string(post_lower.gpu_layers) +
+        ",\"gpu_experts_per_layer\":" + std::to_string(post_lower.gpu_experts_per_layer) +
+        ",\"model_device_weights\":" + std::to_string(o.model_device_weights) +
+        ",\"model_device_workspace\":" + std::to_string(o.model_device_workspace) +
+        ",\"applied_quote_id\":\"" + trace_json_escape(o.applied_quote_id) + "\",\"applied_epoch\":" +
+        std::to_string(post_lower.placement_epoch) + "}";
+    trace_append_line(opt_.plan_trace_path, ol);
   }
 
   drafter_.clear();

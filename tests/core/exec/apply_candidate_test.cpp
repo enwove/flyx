@@ -34,6 +34,19 @@ struct MemoryTableTestAccess {
 
 namespace {
 
+plan::MemoryTable::AvailableMemory avail_snap(uint64_t device_free = 32ull << 30,
+                                                uint64_t pinned_free = 16ull << 30,
+                                                uint64_t pageable_free = 16ull << 30,
+                                                uint64_t resource_version = 0) {
+  plan::MemoryTable::AvailableMemory s;
+  s.free_vram = device_free;
+  s.pinned_host_budget = pinned_free;
+  s.pageable_host_budget = pageable_free;
+  s.total_host_budget = 32ull << 30;
+  s.resource_version = resource_version;
+  return s;
+}
+
 std::shared_ptr<plan::MemoryTable> keep_table(std::shared_ptr<plan::MemoryTable> tbl) {
   static std::vector<std::shared_ptr<plan::MemoryTable>> pool;
   pool.push_back(tbl);
@@ -100,14 +113,6 @@ plan::MemoryNeeded::CandidateQuote quote_for(const std::string& id, uint64_t epo
 const plan::MemoryTable* make_table_for_quote(const plan::MemoryNeeded::CandidateQuote& auth_q,
                                               uint64_t device_free = 32ull << 30) {
   plan::MemoryTable::Backend be;
-  be.resource_snapshot = [device_free]() -> std::optional<plan::MemoryTable::AvailableMemory> {
-    plan::MemoryTable::AvailableMemory s;
-    s.free_vram = device_free;
-    s.pinned_host_budget = 16ull << 30;
-    s.pageable_host_budget = 16ull << 30;
-    s.total_host_budget = 32ull << 30;
-    return s;
-  };
   be.main_model_memory = [auth_q](const plan::QuoteRequest&) -> std::optional<plan::MemoryTable::MainModelMemory> {
     plan::MemoryTable::MainModelMemory m;
     m.device_bytes = auth_q.device_bytes;
@@ -182,7 +187,7 @@ const plan::MemoryTable* make_table_for_quote(const plan::MemoryNeeded::Candidat
   qr.borrow_target = auth_q.borrow_target;
   qr.current_candidate_id = auth_q.prior_candidate_id;
   qr.source_layout = qr.layout;  // Track D Backlog #1: same-layout prior, named explicitly
-  (void)tbl->memory_needed(qr, nullptr);
+  (void)tbl->memory_needed(qr, avail_snap(device_free), nullptr);
   return keep_table(tbl).get();
 }
 
@@ -1534,14 +1539,6 @@ int main() {
   {  // Round 5: L2 MemoryTable -> L4 apply_candidate & settle_return authoritative bill enforcement.
     auto make_l2_table = [](std::shared_ptr<uint64_t> qsa_round_bytes) {
       plan::MemoryTable::Backend be;
-      be.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
-        plan::MemoryTable::AvailableMemory s;
-        s.free_vram = 32ull << 30;
-        s.pinned_host_budget = 16ull << 30;
-        s.pageable_host_budget = 16ull << 30;
-        s.total_host_budget = 32ull << 30;
-        return s;
-      };
       be.main_model_memory = [](const plan::QuoteRequest&)
           -> std::optional<plan::MemoryTable::MainModelMemory> {
         plan::MemoryTable::MainModelMemory tc;
@@ -1590,7 +1587,7 @@ int main() {
     {
       auto qsa = std::make_shared<uint64_t>(4096);
       auto table = make_l2_table(qsa);
-      auto needed = table->memory_needed(make_req(), nullptr);
+      auto needed = table->memory_needed(make_req(), avail_snap(), nullptr);
       check(needed.has_value() && needed->candidates[0].device_bytes == 100 &&
                 needed->candidates[0].session.device_bytes == 10,
             "Round 5 L2->L4 Case A baseline quotes 100 + 10 = 110 bytes");
@@ -1743,12 +1740,12 @@ int main() {
     {
       auto qsa = std::make_shared<uint64_t>(4096);
       auto table = make_l2_table(qsa);
-      auto q1 = table->memory_needed(make_req(), nullptr);
+      auto q1 = table->memory_needed(make_req(), avail_snap(), nullptr);
       check(q1.has_value(), "Case B L2->L4 baseline succeeds");
       if (q1) {
         const auto& auth = q1->candidates[0];
         *qsa = 8192;
-        check(!table->memory_needed(make_req(), nullptr).has_value(), "Case B L2 drift advances epoch");
+        check(!table->memory_needed(make_req(), avail_snap(), nullptr).has_value(), "Case B L2 drift advances epoch");
         const auto cur = candidate("L1/E0/D0/H0/S0/R1024", 50);
         const auto want = candidate(auth.candidate_id, auth.device_bytes);
         bool moved = false;
@@ -1808,14 +1805,6 @@ int main() {
       const auto want = candidate(want_id, 40);
 
       plan::MemoryTable::Backend be;
-      be.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
-        plan::MemoryTable::AvailableMemory s;
-        s.free_vram = 32ull << 30;
-        s.pinned_host_budget = 16ull << 30;
-        s.pageable_host_budget = 16ull << 30;
-        s.total_host_budget = 32ull << 30;
-        return s;
-      };
       be.main_model_memory = [](const plan::QuoteRequest&)
           -> std::optional<plan::MemoryTable::MainModelMemory> {
         plan::MemoryTable::MainModelMemory tc;
@@ -1852,7 +1841,7 @@ int main() {
         r.current_candidate_id = std::move(current_src);
         r.source_layout = r.layout;  // Track D Backlog #1: same-layout prior, named explicitly
         r.return_bytes = 20;
-        return table.memory_needed(r, nullptr)->candidates[0];
+        return table.memory_needed(r, avail_snap(), nullptr)->candidates[0];
       };
 
       const auto q_wrong_src = quote_from(want_id);   // upload=0, source=want_id
@@ -2085,18 +2074,11 @@ int main() {
           int snap_calls = 0;
           auto auth_q = quote_for(want.candidate_id, 7, 10ull << 30, cur.candidate_id);
           plan::MemoryTable::Backend l2_be;
-          l2_be.resource_snapshot = [&held, &snap_calls]() -> std::optional<plan::MemoryTable::AvailableMemory> {
+          l2_be.main_model_memory = [auth_q, &held, &snap_calls](const plan::QuoteRequest&)
+              -> std::optional<plan::MemoryTable::MainModelMemory> {
             ++snap_calls;
-            // Issue uses calls 1-2; apply_plan revalidation calls 3-4. Drop barrier during revalidation.
-            if (snap_calls >= 3) held = false;
-            plan::MemoryTable::AvailableMemory s;
-            s.free_vram = 32ull << 30;
-            s.pinned_host_budget = 16ull << 30;
-            s.pageable_host_budget = 16ull << 30;
-            s.total_host_budget = 32ull << 30;
-            return s;
-          };
-          l2_be.main_model_memory = [auth_q](const plan::QuoteRequest&) -> std::optional<plan::MemoryTable::MainModelMemory> {
+            // Issue uses call 1; apply_plan revalidation uses call 2. Drop barrier during revalidation.
+            if (snap_calls >= 2) held = false;
             plan::MemoryTable::MainModelMemory m;
             m.device_bytes = auth_q.device_bytes;
             return m;
@@ -2135,7 +2117,7 @@ int main() {
           qr.return_bytes = 1ull << 30;
           qr.current_candidate_id = cur.candidate_id;
           qr.source_layout = qr.layout;  // Track D Backlog #1: same-layout prior, named explicitly
-          const auto issued = reval_tbl.memory_needed(qr, nullptr);
+          const auto issued = reval_tbl.memory_needed(qr, avail_snap(), nullptr);
           check(issued.has_value(), "Round 6 2a setup quote issues");
 
           plan::ApplyRequest req;
@@ -2205,14 +2187,6 @@ int main() {
     // 1. End-to-end MemoryTable -> apply_candidate and settle_return with move_bytes={0, nullopt} vs {0, 0}.
     for (bool return_null_quote : {false, true}) {
       plan::MemoryTable::Backend be;
-      be.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
-        plan::MemoryTable::AvailableMemory s;
-        s.free_vram = 32ull << 30;
-        s.pinned_host_budget = 16ull << 30;
-        s.pageable_host_budget = 16ull << 30;
-        s.total_host_budget = 32ull << 30;
-        return s;
-      };
       be.main_model_memory = [](const plan::QuoteRequest&)
           -> std::optional<plan::MemoryTable::MainModelMemory> {
         plan::MemoryTable::MainModelMemory tc;
@@ -2247,7 +2221,7 @@ int main() {
       r.current_candidate_id = cur_id;
       r.source_layout = r.layout;  // Track D Backlog #1: same-layout prior, named explicitly
       r.return_bytes = 20;
-      const auto q = table.memory_needed(r, nullptr)->candidates[0];
+      const auto q = table.memory_needed(r, avail_snap(), nullptr)->candidates[0];
       check(!q.upload_bytes.has_value(), "Round 7 L2 preserves upload_bytes == nullopt");
 
       for (bool is_move : {true, false}) {
@@ -2292,14 +2266,6 @@ int main() {
     // 2. Explicit upload_bytes == 0 applies cleanly in BOTH apply_candidate and settle_return.
     {
       plan::MemoryTable::Backend be;
-      be.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
-        plan::MemoryTable::AvailableMemory s;
-        s.free_vram = 32ull << 30;
-        s.pinned_host_budget = 16ull << 30;
-        s.pageable_host_budget = 16ull << 30;
-        s.total_host_budget = 32ull << 30;
-        return s;
-      };
       be.main_model_memory = [](const plan::QuoteRequest&)
           -> std::optional<plan::MemoryTable::MainModelMemory> {
         plan::MemoryTable::MainModelMemory tc;
@@ -2332,7 +2298,7 @@ int main() {
       r.current_candidate_id = cur_id;
       r.source_layout = r.layout;  // Track D Backlog #1: same-layout prior, named explicitly
       r.return_bytes = 20;
-      const auto q = table.memory_needed(r, nullptr)->candidates[0];
+      const auto q = table.memory_needed(r, avail_snap(), nullptr)->candidates[0];
       check(q.upload_bytes.has_value() && *q.upload_bytes == 0, "Round 7 L2 quotes explicit 0 upload_bytes");
 
       for (bool is_move : {true, false}) {
@@ -2435,14 +2401,6 @@ int main() {
   {  // Integrated MemoryTable -> rank_candidates -> apply_candidate.
     auto make_table = []() {
       plan::MemoryTable::Backend be;
-      be.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
-        plan::MemoryTable::AvailableMemory s;
-        s.free_vram = 32ull << 30;
-        s.pinned_host_budget = 16ull << 30;
-        s.pageable_host_budget = 16ull << 30;
-        s.total_host_budget = 32ull << 30;
-        return s;
-      };
       be.main_model_memory = [](const plan::QuoteRequest&)
           -> std::optional<plan::MemoryTable::MainModelMemory> {
         plan::MemoryTable::MainModelMemory tc;
@@ -2484,11 +2442,11 @@ int main() {
     req.kv_full_precision_rows = 0;
     req.committed_sessions = 1;
     req.return_bytes = 64;
-    const auto first = table.memory_needed(req, nullptr);
+    const auto first = table.memory_needed(req, avail_snap(), nullptr);
     check(first.has_value(), "integrated L2 quotes the live placement");
     const std::string live_id = first->candidates[0].candidate_id;
     req.current_candidate_id = live_id;
-    const auto need = table.memory_needed(req, nullptr);
+    const auto need = table.memory_needed(req, avail_snap(), nullptr);
     check(need.has_value() && need->candidates[0].upload_bytes.has_value() &&
               *need->candidates[0].upload_bytes == 0,
           "integrated L2 quotes explicit zero move on the verified stay");
@@ -2565,7 +2523,7 @@ int main() {
     qreq.current_candidate_id = std::nullopt;
     // (Re-quote without a current placement: move stays unquoted, which the
     // decode-free geometry below never prices.)
-    const auto qneed = qtable.memory_needed(qreq, nullptr);
+    const auto qneed = qtable.memory_needed(qreq, avail_snap(), nullptr);
     check(qneed.has_value(), "integrated estimate-term quote issues");
     if (qneed) {
       // Estimate-counted QSA decode term with nonzero bytes (backend-quoted
@@ -2634,7 +2592,11 @@ int main() {
         req.current = split;
         req.desired = restored;
         req.reservation = reservation_for(restored.candidate_id, 12ull << 30, 7, split.candidate_id);
-        req.quote = quote_for(restored.candidate_id, 7, 12ull << 30, split.candidate_id);
+        auto rq = quote_for(restored.candidate_id, 7, 12ull << 30, split.candidate_id);
+        rq.upload_bytes = 2ull << 30;
+        rq.quote_id = rq.make_quote_id();
+        req.reservation.quote_id = rq.quote_id;
+        req.quote = rq;
         req.another_request_open = false;
       }
       req.move_requested = !is_settle ? true : false;
@@ -2699,14 +2661,6 @@ int main() {
         auto res_ver = std::make_shared<uint64_t>(0);
         auto main_calls = std::make_shared<int>(0);
         plan::MemoryTable::Backend be;
-        be.resource_snapshot = [free_vram, res_ver]() -> std::optional<plan::MemoryTable::AvailableMemory> {
-          plan::MemoryTable::AvailableMemory s;
-          s.free_vram = *free_vram;
-          s.pinned_host_budget = 16ull << 30;
-          s.pageable_host_budget = 16ull << 30;
-          s.resource_version = *res_ver;
-          return s;
-        };
         be.main_model_memory = [main_calls, free_vram, res_ver, inject_drop](const plan::QuoteRequest&)
             -> std::optional<plan::MemoryTable::MainModelMemory> {
           ++*main_calls;
@@ -2750,7 +2704,7 @@ int main() {
         qr.current_candidate_id = prior_id;
         qr.source_layout = qr.layout;  // Track D Backlog #1: same-layout prior, named explicitly
         qr.return_bytes = 64;
-        auto quoted = tbl.memory_needed(qr, nullptr);
+        auto quoted = tbl.memory_needed(qr, avail_snap(*free_vram, 16ull << 30, 16ull << 30, *res_ver), nullptr);
         check(quoted.has_value(), is_settle ? "settle P1#1b baseline quotes" : "apply P1#1b baseline quotes");
         if (!quoted) continue;
         const auto& qc = quoted->candidates[0];
@@ -2760,13 +2714,14 @@ int main() {
         *res_ver = 0;
         auto moved = std::make_shared<bool>(false);
         plan::ApplyBackend b;
-        b.snapshot = [moved, prior_id, qc]() -> std::optional<plan::ApplyBackend::Snapshot> {
+        b.snapshot = [moved, prior_id, qc, free_vram, res_ver]() -> std::optional<plan::ApplyBackend::Snapshot> {
           plan::ApplyBackend::Snapshot s;
           s.quote_version = *moved ? qc.quote_version + 1 : qc.quote_version;
           s.quote_id = qc.quote_id;
           s.candidate.present = true;
           s.candidate.candidate_id = *moved ? qc.candidate_id : prior_id;
-          s.device_free = 200;
+          s.device_free = *free_vram;
+          s.resource_version = *res_ver;
           s.host_pinned_free = 16ull << 30;
           s.host_pageable_free = 16ull << 30;
           s.committed_sessions = 1;
@@ -2818,13 +2773,6 @@ int main() {
 
   {  // Round 3 Item 1: 900 resident, 200 free, 0 upload stay accepted by apply_candidate; cold open 900 > 200 rejected.
     plan::MemoryTable::Backend be;
-    be.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
-      plan::MemoryTable::AvailableMemory s;
-      s.free_vram = 200;
-      s.pinned_host_budget = 16ull << 30;
-      s.pageable_host_budget = 16ull << 30;
-      return s;
-    };
     be.main_model_memory = [](const plan::QuoteRequest&) -> std::optional<plan::MemoryTable::MainModelMemory> {
       plan::MemoryTable::MainModelMemory m;
       m.device_bytes = 600;
@@ -2853,7 +2801,7 @@ int main() {
     stay_qr.committed_sessions = 1;
     stay_qr.current_candidate_id = stay_id;
     stay_qr.source_layout = stay_qr.layout;
-    auto stay_q = tbl.memory_needed(stay_qr, nullptr);
+    auto stay_q = tbl.memory_needed(stay_qr, avail_snap(200), nullptr);
     check(stay_q.has_value(), "Round 3 Item 1 apply stay quote issues");
     if (stay_q) {
       const auto& qc = stay_q->candidates[0];
@@ -2899,7 +2847,7 @@ int main() {
     cold_qr.current_candidate_id = std::nullopt;
     cold_qr.pre_open = true;
     cold_qr.return_bytes = 1;
-    auto cold_q = tbl.memory_needed(cold_qr, nullptr);
+    auto cold_q = tbl.memory_needed(cold_qr, avail_snap(200), nullptr);
     check(cold_q.has_value(), "Round 3 Item 1 apply cold open quote issues");
     if (cold_q) {
       const auto& qc = cold_q->candidates[0];
@@ -3038,13 +2986,6 @@ int main() {
 
   {  // P1 #4c: frozen shadow quotes never authorize apply or settle (zero moves).
     plan::MemoryTable::Backend be;
-    be.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
-      plan::MemoryTable::AvailableMemory s;
-      s.free_vram = 32ull << 30;
-      s.pinned_host_budget = 16ull << 30;
-      s.pageable_host_budget = 16ull << 30;
-      return s;
-    };
     be.main_model_memory = [](const plan::QuoteRequest&) -> std::optional<plan::MemoryTable::MainModelMemory> {
       plan::MemoryTable::MainModelMemory m;
       m.device_bytes = 1ull << 20;
@@ -3074,7 +3015,7 @@ int main() {
     qr.gpu_layers = 1;
     qr.rows_per_pass = 1024;
     qr.committed_sessions = 1;
-    auto sq = shadow.memory_needed(qr, nullptr);
+    auto sq = shadow.memory_needed(qr, avail_snap(), nullptr);
     check(sq.has_value() && sq->candidates[0].shadow_only, "P1#4c shadow quote carries shadow_only");
     if (sq) {
       const auto& qc = sq->candidates[0];
@@ -3128,13 +3069,6 @@ int main() {
     const auto want = candidate(want_id, 700);
     auto make_transition_table = [&](uint64_t new_ws, uint64_t d2048_sess, uint64_t d4096_sess) {
       plan::MemoryTable::Backend be;
-      be.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
-        plan::MemoryTable::AvailableMemory s;
-        s.free_vram = 200;
-        s.pinned_host_budget = 16ull << 30;
-        s.pageable_host_budget = 16ull << 30;
-        return s;
-      };
       be.main_model_memory = [](const plan::QuoteRequest&) {
         plan::MemoryTable::MainModelMemory m;
         m.device_bytes = 600;
@@ -3170,7 +3104,7 @@ int main() {
     qr.return_bytes = 20;
     qr.source_layout = qr.layout;  // Track D Backlog #1: same-layout prior, named explicitly
     qr.current_candidate_id = cur_id;
-    const auto qres = tbl.memory_needed(qr, nullptr);
+    const auto qres = tbl.memory_needed(qr, avail_snap(200), nullptr);
     check(qres.has_value(), "Finding 1: 200 free / 100 upload / 300 new workspace quotes cleanly");
     if (qres) {
       const auto& qc = qres->candidates[0];
@@ -3226,7 +3160,7 @@ int main() {
       qr_ret.return_bytes = 100;
       qr_ret.source_layout = qr_ret.layout;  // Track D Backlog #1: same-layout prior, named explicitly
       qr_ret.current_candidate_id = cur_id;
-      const auto qret = tbl_ret.memory_needed(qr_ret, nullptr);
+      const auto qret = tbl_ret.memory_needed(qr_ret, avail_snap(200), nullptr);
       check(qret.has_value(), "Round 5 Finding 2: 200 free / 100 upload / 20 new workspace / 100 return fence quotes cleanly");
       if (qret) {
         const auto& qc = qret->candidates[0];
@@ -3271,7 +3205,7 @@ int main() {
     plan::QuoteRequest qr_sg = qr;
     qr_sg.layout = {8192, 4096, FLYX_KV_AUTO, 2, 0, 0};
     qr_sg.current_candidate_id = cur_id;
-    const auto qsg = tbl_sg.memory_needed(qr_sg, nullptr);
+    const auto qsg = tbl_sg.memory_needed(qr_sg, avail_snap(200), nullptr);
     check(qsg.has_value() && qsg->candidates[0].session_growth_bytes == 150 &&
               qsg->candidates[0].memory_to_reserve()->session_growth_bytes == 150,
           "Finding 1: transition from D2048(200) to D4096(350) quotes session_growth_bytes == 150");
@@ -3335,20 +3269,15 @@ int main() {
         {"60 new pins, 50 free", 60, uint64_t{50}, false},
     };
     for (const auto& tc : cases) {
-      // To exercise BOTH quote-time L2 AND apply-time L2/L4 even for the
-      // refusing cases, first verify L2 quote_one under tc.free_pinned, and
-      // when tc.expect_pass is false also quote under generous room then
-      // tighten live host_pinned_free to tc.free_pinned so L2 check_plan and
-      // L4 apply_candidate are both directly exercised!
-      auto make_b6_table = [&](std::optional<uint64_t> snap_pinned_room) {
+      auto make_b6_snap = [](std::optional<uint64_t> snap_pinned_room) {
+        plan::MemoryTable::AvailableMemory s;
+        s.free_vram = 1000;
+        s.pinned_host_budget = snap_pinned_room;
+        s.pageable_host_budget = 16ull << 30;
+        return s;
+      };
+      auto make_b6_table = [&]() {
         plan::MemoryTable::Backend be;
-        be.resource_snapshot = [snap_pinned_room]() -> std::optional<plan::MemoryTable::AvailableMemory> {
-          plan::MemoryTable::AvailableMemory s;
-          s.free_vram = 1000;
-          s.pinned_host_budget = snap_pinned_room;
-          s.pageable_host_budget = 16ull << 30;
-          return s;
-        };
         be.main_model_memory = [](const plan::QuoteRequest&) -> std::optional<plan::MemoryTable::MainModelMemory> {
           plan::MemoryTable::MainModelMemory m;
           m.device_bytes = 200;
@@ -3388,16 +3317,17 @@ int main() {
       qr.return_bytes = 50;
 
       // Direct quote-time L2 check under tc.free_pinned.
-      plan::MemoryTable tbl_direct = make_b6_table(tc.free_pinned);
+      plan::MemoryTable tbl_direct = make_b6_table();
       std::string qerr;
-      const auto q_direct = tbl_direct.memory_needed(qr, &qerr);
+      const auto q_direct = tbl_direct.memory_needed(qr, make_b6_snap(tc.free_pinned), &qerr);
       check(q_direct.has_value() == tc.expect_pass,
             std::string("Blocking 6 L2 quote (") + tc.name + "): " +
                 (tc.expect_pass ? "passes" : "refuses") + " (" + qerr + ")");
 
       // Apply-time L2 check_plan + L4 apply_candidate under tc.free_pinned.
-      plan::MemoryTable tbl_apply = make_b6_table(tc.expect_pass ? tc.free_pinned : std::optional<uint64_t>(200));
-      const auto q_apply = tbl_apply.memory_needed(qr, &qerr);
+      plan::MemoryTable tbl_apply = make_b6_table();
+      const auto snap_apply = make_b6_snap(tc.expect_pass ? tc.free_pinned : std::optional<uint64_t>(200));
+      const auto q_apply = tbl_apply.memory_needed(qr, snap_apply, &qerr);
       check(q_apply.has_value(), std::string("Blocking 6 setup quote (") + tc.name + "): " + qerr);
       if (q_apply) {
         const auto& qc = q_apply->candidates[0];
@@ -3408,7 +3338,7 @@ int main() {
 
         std::string cerr;
         const bool l2_check_ok = tbl_apply.check_plan(
-            qc.quote_version, qc.quote_id, [] { return true; }, &cerr, /*is_settle=*/false,
+            qc.quote_version, qc.quote_id, [] { return true; }, snap_apply, &cerr, /*is_settle=*/false,
             /*return_fence_override=*/std::optional<uint64_t>(50), /*live_device_free=*/std::optional<uint64_t>(1000),
             /*live_pinned_free=*/tc.free_pinned, /*live_pageable_free=*/std::optional<uint64_t>(16ull << 30));
         if (tc.expect_pass || tc.free_pinned.has_value()) {
@@ -3458,6 +3388,215 @@ int main() {
               std::string("Blocking 6 L4 apply_candidate (") + tc.name + "): " +
                   (tc.expect_pass ? "applied" : "refused") + " (" + r.reason + ")");
       }
+    }
+  }
+
+  // PR4 Blocking 1 regression probes: final live snapshot (`confirm`) enforces quote-derived peak, fence,
+  // unknown-VRAM, committed_sessions, and post-open incremental bill BEFORE any move callback fires.
+  {
+    const uint64_t gib = 1ull << 30;
+    const uint64_t adm_11g = 11ull * gib;
+    const uint64_t fence_1g = 1ull * gib;
+    auto build_pre_open_table = [&](uint64_t session_dev_bytes) {
+      plan::MemoryTable::Backend be;
+      be.main_model_memory = [adm_11g, session_dev_bytes](const plan::QuoteRequest&) {
+        plan::MemoryTable::MainModelMemory m;
+        m.device_bytes = adm_11g - session_dev_bytes;
+        return m;
+      };
+      be.seq_size = [session_dev_bytes](const plan::QuoteRequest&) {
+        flyx_seq_size s{};
+        s.device = session_dev_bytes;
+        s.device_positions = 2048;
+        return s;
+      };
+      be.workspace_quote = [](const plan::QuoteRequest&) -> std::optional<uint64_t> { return 0; };
+      be.move_bytes = [](const plan::QuoteRequest&) {
+        return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0ull, 0ull};
+      };
+      plan::MemoryEntry w;
+      w.layer = 0;
+      w.kind = plan::MemoryEntry::Kind::whole_layer;
+      w.bytes = 1;
+      return std::make_shared<plan::MemoryTable>(std::move(be), std::vector<plan::MemoryEntry>{w});
+    };
+
+    plan::MemoryTable::AvailableMemory snap16;
+    snap16.free_vram = 16ull * gib;
+    snap16.pinned_host_budget = 16ull * gib;
+    snap16.pageable_host_budget = 16ull * gib;
+    snap16.total_host_budget = 32ull * gib;
+    auto tbl_pre = build_pre_open_table(1ull * gib);
+
+    plan::QuoteRequest r_pre;
+    r_pre.pre_open = true;
+    r_pre.gpu_layers = 1;
+    r_pre.gpu_experts_per_layer = 0;
+    r_pre.rows_per_pass = 1024;
+    r_pre.committed_sessions = 1;
+    r_pre.return_bytes = fence_1g;
+    r_pre.layout.max_ctx = 8192;
+    r_pre.layout.device_positions = 2048;
+    r_pre.layout.strata_from = 0;
+    std::string pre_err;
+    const auto q_pre = tbl_pre->memory_needed(r_pre, snap16, &pre_err);
+    check(q_pre.has_value() && !q_pre->candidates.empty(),
+          "Blocking 1 setup: pre-open 11G+1G quotes cleanly (" + pre_err + ")");
+    if (q_pre && !q_pre->candidates.empty()) {
+      const auto& qc = q_pre->candidates[0];
+      const auto need = qc.memory_to_reserve();
+      check(need.has_value() && need->device_admission == adm_11g && need->return_fence == fence_1g,
+            "Blocking 1 setup: 11 GiB admission + 1 GiB return fence");
+
+      struct ProbeCase {
+        const char* name;
+        std::optional<uint64_t> confirm_free;
+        int confirm_sessions;
+      };
+      const ProbeCase probes[] = {
+          {"confirmed VRAM unknown before move -> 0 moves", std::nullopt, 1},
+          {"confirmed 11.5 GiB for 11 GiB + 1 GiB fence -> 0 moves", 11ull * gib + (512ull << 20), 1},
+          {"confirmed committed_sessions changed 1 -> 4 -> 0 moves", 16ull * gib, 4},
+      };
+      for (const auto& p : probes) {
+        int calls = 0;
+        int move_count = 0;
+        plan::ApplyBackend b;
+        b.verify_old = [] { return true; };
+        b.verify_new = [] { return true; };
+        b.barrier_held = [] { return true; };
+        b.memory_table = tbl_pre.get();
+        b.move = [&move_count] {
+          ++move_count;
+          return 0;
+        };
+        b.snapshot = [&]() -> std::optional<plan::ApplyBackend::Snapshot> {
+          ++calls;
+          plan::ApplyBackend::Snapshot s;
+          s.quote_version = qc.quote_version;
+          s.quote_id = qc.quote_id;
+          s.candidate = plan::ChosenCandidate{};
+          s.device_free = (calls == 1) ? std::optional<uint64_t>(16ull * gib) : p.confirm_free;
+          s.host_pinned_free = 16ull * gib;
+          s.host_pageable_free = 16ull * gib;
+          s.committed_sessions = (calls == 1) ? 1 : p.confirm_sessions;
+          return s;
+        };
+        plan::ApplyRequest req;
+        req.desired = candidate(qc.candidate_id, adm_11g);
+        req.reservation.valid = true;
+        req.reservation.pre_open = true;
+        req.reservation.quote_version = qc.quote_version;
+        req.reservation.quote_id = qc.quote_id;
+        req.reservation.candidate_id = qc.candidate_id;
+        req.reservation.full_context_tokens = qc.max_ctx;
+        req.reservation.full_context_bytes = need->quoted_context_bytes;
+        req.reservation.device_bytes = need->device_admission;
+        req.reservation.return_bytes = fence_1g;
+        req.reservation.committed_sessions = 1;
+        req.quote = qc;
+        req.move_requested = true;
+        req.quiescent = true;
+        const plan::ApplyResult r = plan::apply_candidate(req, b);
+        check(r.status == plan::ApplyStatus::rejected && move_count == 0,
+              std::string("Blocking 1 probe (") + p.name + "): reason=" + r.reason);
+      }
+    }
+
+    // Post-open move: confirm checks incremental bill (upload + new_workspace + session_growth + fence),
+    // never total loaded device_bytes.
+    const uint64_t mib = 1ull << 20;
+    const uint64_t upload_256 = 256ull * mib;
+    const uint64_t ws_256 = 256ull * mib;
+    const uint64_t growth_256 = 256ull * mib;
+    const uint64_t fence_512 = 512ull * mib;  // incremental peak = 1.25 GiB while total device_bytes = 12 GiB
+    plan::MemoryTable::AvailableMemory snap_post;
+    snap_post.free_vram = 2ull * gib;
+    snap_post.pinned_host_budget = 16ull * gib;
+    snap_post.pageable_host_budget = 16ull * gib;
+    snap_post.total_host_budget = 32ull * gib;
+    plan::MemoryTable::Backend be_post;
+    be_post.main_model_memory = [&](const plan::QuoteRequest& qr) {
+      plan::MemoryTable::MainModelMemory m;
+      m.device_bytes = (qr.gpu_layers == 1) ? (12ull * gib - ws_256 - 256ull * mib) : (11ull * gib);
+      return m;
+    };
+    be_post.seq_size = [&](const plan::QuoteRequest& qr) {
+      flyx_seq_size s{};
+      s.device = (qr.gpu_layers == 1) ? growth_256 : 0;
+      s.device_positions = 2048;
+      return s;
+    };
+    be_post.workspace_quote = [&](const plan::QuoteRequest&) -> std::optional<uint64_t> { return ws_256; };
+    be_post.move_bytes = [&](const plan::QuoteRequest&) {
+      return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0ull, upload_256};
+    };
+    plan::MemoryEntry wp;
+    wp.layer = 0;
+    wp.kind = plan::MemoryEntry::Kind::whole_layer;
+    wp.bytes = 1;
+    plan::MemoryTable tbl_post(std::move(be_post), {wp});
+    const std::string cur_id = "L0/E0/D2048/H0/S0/R1024";
+    plan::QuoteRequest r_post;
+    r_post.gpu_layers = 1;
+    r_post.gpu_experts_per_layer = 0;
+    r_post.rows_per_pass = 1024;
+    r_post.committed_sessions = 1;
+    r_post.current_candidate_id = cur_id;
+    r_post.return_bytes = fence_512;
+    r_post.layout.max_ctx = 8192;
+    r_post.layout.device_positions = 2048;
+    r_post.layout.strata_from = 0;
+    std::string post_err;
+    const auto q_post = tbl_post.memory_needed(r_post, snap_post, &post_err);
+    check(q_post.has_value() && !q_post->candidates.empty(),
+          "Blocking 1 post-open setup quotes cleanly (" + post_err + ")");
+    if (q_post && !q_post->candidates.empty()) {
+      const auto& qc = q_post->candidates[0];
+      const auto need = qc.memory_to_reserve();
+      check(need.has_value(), "Blocking 1 post-open memory_to_reserve valid");
+      const auto run_post_probe = [&](uint64_t confirm_free_bytes) {
+        int calls = 0;
+        int move_count = 0;
+        plan::ApplyBackend b;
+        b.verify_old = [] { return true; };
+        b.verify_new = [] { return true; };
+        b.barrier_held = [] { return true; };
+        b.memory_table = &tbl_post;
+        b.move = [&move_count] {
+          ++move_count;
+          return 0;
+        };
+        b.snapshot = [&]() -> std::optional<plan::ApplyBackend::Snapshot> {
+          ++calls;
+          plan::ApplyBackend::Snapshot s;
+          s.quote_version = move_count > 0 ? qc.quote_version + 1 : qc.quote_version;
+          s.quote_id = qc.quote_id;
+          s.candidate = move_count > 0 ? candidate(qc.candidate_id, qc.device_bytes)
+                                       : candidate(cur_id, 11ull * gib);
+          s.device_free = (calls == 1) ? 2ull * gib : confirm_free_bytes;
+          s.host_pinned_free = 16ull * gib;
+          s.host_pageable_free = 16ull * gib;
+          return s;
+        };
+        plan::ApplyRequest req;
+        req.current = candidate(cur_id, 11ull * gib);
+        req.desired = candidate(qc.candidate_id, qc.device_bytes);
+        req.reservation = reservation_for(qc.candidate_id, need->device_admission, qc.quote_version, cur_id);
+        req.reservation.quote_id = qc.quote_id;
+        req.reservation.return_bytes = fence_512;
+        req.quote = qc;
+        req.move_requested = true;
+        req.quiescent = true;
+        return std::pair<plan::ApplyResult, int>(plan::apply_candidate(req, b), move_count);
+      };
+      const auto [res_fail, moves_fail] = run_post_probe(1024ull * mib);  // < 1.25 GiB incremental peak
+      check(res_fail.status == plan::ApplyStatus::rejected && moves_fail == 0,
+            "Blocking 1 post-open confirm 1.0 GiB < 1.25 GiB incremental peak refuses (0 moves)");
+      const auto [res_ok, moves_ok] = run_post_probe(1536ull * mib);  // > 1.25 GiB peak, < 12 GiB total
+      check(res_ok.status == plan::ApplyStatus::applied && moves_ok == 1,
+            "Blocking 1 post-open confirm 1.5 GiB >= 1.25 GiB incremental peak succeeds despite 12 GiB total (" +
+                res_ok.reason + ")");
     }
   }
 

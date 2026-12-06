@@ -578,18 +578,21 @@ std::vector<QuoteRequest> MemoryTable::make_quote_requests(const CandidatesToQuo
   return out;
 }
 
-std::optional<MemoryNeeded> MemoryTable::quote_again_if_outdated(uint64_t quote_version, const QuoteRequest& req,
-                                                           std::string* refuse_reason) const {
+std::optional<MemoryNeeded> MemoryTable::quote_again_if_outdated(
+    uint64_t quote_version, const QuoteRequest& req, const std::optional<AvailableMemory>& live_snapshot,
+    std::string* refuse_reason, const std::optional<AvailableMemory>* post_quote_snapshot) const {
   if (refuse_reason) refuse_reason->clear();
-  if (is_current(quote_version) && default_model_set_matches()) return std::nullopt;
-  return memory_needed(req, refuse_reason);
+  if (is_current(quote_version, live_snapshot) && default_model_set_matches()) return std::nullopt;
+  return memory_needed(req, live_snapshot, refuse_reason, post_quote_snapshot);
 }
 
 std::optional<MemoryNeeded> MemoryTable::quote_all_again_if_outdated(
-    uint64_t quote_version, const std::vector<QuoteRequest>& reqs, std::string* refuse_reason) const {
+    uint64_t quote_version, const std::vector<QuoteRequest>& reqs,
+    const std::optional<AvailableMemory>& live_snapshot, std::string* refuse_reason,
+    const std::optional<AvailableMemory>* post_quote_snapshot) const {
   if (refuse_reason) refuse_reason->clear();
-  if (is_current(quote_version) && default_model_set_matches()) return std::nullopt;
-  return memory_needed_many(reqs, refuse_reason);
+  if (is_current(quote_version, live_snapshot) && default_model_set_matches()) return std::nullopt;
+  return memory_needed_many(reqs, live_snapshot, refuse_reason, post_quote_snapshot);
 }
 
 namespace {
@@ -736,20 +739,12 @@ std::optional<MemoryTable::MainModelMemory> MemoryTable::split_load_estimate(
   return out;
 }
 
-bool MemoryTable::check_for_memory_changes(std::string* refuse_reason) const {
+bool MemoryTable::check_for_memory_changes(const std::optional<AvailableMemory>& snap,
+                                           std::string* refuse_reason) const {
   auto refuse = [&](const std::string& reason) {
     if (refuse_reason) *refuse_reason = reason;
     return false;
   };
-  if (!backend_.resource_snapshot) {
-    if (last_snapshot_) {
-      advance_epoch();
-      last_snapshot_.reset();
-      sync_issued_quotes_epoch();
-    }
-    return refuse("no resource snapshot quote: machine room unknown, never unbounded");
-  }
-  auto snap = backend_.resource_snapshot();
   if (!snap) {
     if (last_snapshot_) {
       advance_epoch();
@@ -784,28 +779,22 @@ void MemoryTable::sync_issued_quotes_epoch() const {
 }
 
 std::optional<MemoryNeeded::CandidateQuote> MemoryTable::read_issued_quote(
-    uint64_t quote_version, const std::string& quote_id, std::string* refuse_reason) const {
-  return read_issued_quote_checked(quote_version, quote_id, nullptr, refuse_reason);
+    uint64_t quote_version, const std::string& quote_id, const std::optional<AvailableMemory>& snap_before,
+    std::string* refuse_reason) const {
+  return read_issued_quote_checked(quote_version, quote_id, snap_before, nullptr, nullptr, refuse_reason);
 }
 
 std::optional<MemoryNeeded::CandidateQuote> MemoryTable::read_issued_quote_checked(
-    uint64_t quote_version, const std::string& quote_id, AvailableMemory* snap_after_out,
+    uint64_t quote_version, const std::string& quote_id, const std::optional<AvailableMemory>& snap_before_in,
+    const std::optional<AvailableMemory>* snap_after_in, AvailableMemory* snap_after_out,
     std::string* refuse_reason) const {
   auto refuse = [&](const std::string& reason) -> std::optional<MemoryNeeded::CandidateQuote> {
     if (refuse_reason) *refuse_reason = reason;
     return std::nullopt;
   };
-  // Bracket with live resource reads (before AND after re-quote): never move
-  // on stale headroom.
-  if (!backend_.resource_snapshot) {
-    if (last_snapshot_) {
-      advance_epoch();
-      last_snapshot_.reset();
-      sync_issued_quotes_epoch();
-    }
-    return refuse("no resource snapshot quote: machine room unknown, never unbounded");
-  }
-  auto snap_before = backend_.resource_snapshot();
+  // Bracket with caller-supplied resource snapshots (before AND after re-quote): never move on stale headroom,
+  // and never call backend_.resource_snapshot inside core/plan.
+  std::optional<AvailableMemory> snap_before = snap_before_in;
   if (!snap_before) {
     if (last_snapshot_) {
       advance_epoch();
@@ -860,10 +849,10 @@ std::optional<MemoryNeeded::CandidateQuote> MemoryTable::read_issued_quote_check
   }
   std::string recompute_reason;
   auto fresh = quote_one(rit->second, *snap_before, quote_demoted, &recompute_reason);
-  // AFTER quote_one, re-read live resources AND active drafters. A genuine bill/placement change (drafter set,
-  // weight/session/workspace/traffic/move bytes, or headroom short of the bill) invalidates; a pure headroom tick
-  // with the same bill that still fits proceeds (compare the issued bill directly against current headroom).
-  auto snap_after = backend_.resource_snapshot();
+  // AFTER quote_one, compare post-quote headroom AND active drafters. A genuine bill/placement change (drafter
+  // set, weight/session/workspace/traffic/move bytes, or headroom short of the bill) invalidates; a pure headroom
+  // tick with the same bill that still fits proceeds (compare the issued bill directly against current headroom).
+  const std::optional<AvailableMemory> snap_after = snap_after_in ? *snap_after_in : snap_before;
   const std::vector<int> active_after = compute_active_drafters(entries_, quote_demoted);
   if (active_after != active_before ||
       (last_active_drafters_ && *last_active_drafters_ != active_after)) {
@@ -943,13 +932,15 @@ std::optional<MemoryNeeded::CandidateQuote> MemoryTable::read_issued_quote_check
 bool MemoryTable::check_plan(
     uint64_t quote_version, const std::string& quote_id,
     const std::function<bool()>& barrier_held,
+    const std::optional<AvailableMemory>& snap_before,
     std::string* refuse_reason,
     bool is_settle,
     std::optional<uint64_t> return_fence_override,
     std::optional<uint64_t> live_device_free,
     std::optional<uint64_t> live_pinned_free,
     std::optional<uint64_t> live_pageable_free,
-    std::optional<int> override_sessions) const {
+    std::optional<int> override_sessions,
+    const std::optional<AvailableMemory>* snap_after_in) const {
   // Validate ONLY: no move callback exists on this entry, so by construction
   // nothing here can move. The eventual move re-validates fully inside
   // apply_plan (state may have changed since this pre-check).
@@ -958,9 +949,9 @@ bool MemoryTable::check_plan(
     if (refuse_reason) *refuse_reason = "frozen shadow quote cannot authorize apply or settle: live authority ledger required";
     return false;
   }
-  return validated_plan_for_apply(quote_version, quote_id, barrier_held, is_settle, return_fence_override,
-                                  live_device_free, live_pinned_free, live_pageable_free, override_sessions,
-                                  refuse_reason)
+  return validated_plan_for_apply(quote_version, quote_id, barrier_held, snap_before, snap_after_in,
+                                  is_settle, return_fence_override, live_device_free, live_pinned_free,
+                                  live_pageable_free, override_sessions, refuse_reason)
       .has_value();
 }
 
@@ -968,13 +959,15 @@ bool MemoryTable::apply_plan(
     uint64_t quote_version, const std::string& quote_id,
     const std::function<bool()>& barrier_held,
     const std::function<bool(const MemoryNeeded::CandidateQuote&, std::string* refuse_reason)>& apply_fn,
+    const std::optional<AvailableMemory>& snap_before,
     std::string* refuse_reason,
     bool is_settle,
     std::optional<uint64_t> return_fence_override,
     std::optional<uint64_t> live_device_free,
     std::optional<uint64_t> live_pinned_free,
     std::optional<uint64_t> live_pageable_free,
-    std::optional<int> override_sessions) const {
+    std::optional<int> override_sessions,
+    const std::optional<AvailableMemory>* snap_after_in) const {
   if (refuse_reason) refuse_reason->clear();
   auto refuse = [&](const std::string& reason) {
     if (refuse_reason) *refuse_reason = reason;
@@ -984,9 +977,10 @@ bool MemoryTable::apply_plan(
   if (!apply_fn) return refuse("missing apply callback");
   // Re-validate fully at move time: state may have changed since the
   // pass-boundary check_plan pre-check (barrier, bills, headroom).
-  auto resolved = validated_plan_for_apply(quote_version, quote_id, barrier_held, is_settle, return_fence_override,
-                                           live_device_free, live_pinned_free, live_pageable_free,
-                                           override_sessions, refuse_reason);
+  auto resolved = validated_plan_for_apply(quote_version, quote_id, barrier_held, snap_before, snap_after_in,
+                                           is_settle, return_fence_override, live_device_free,
+                                           live_pinned_free, live_pageable_free, override_sessions,
+                                           refuse_reason);
   if (!resolved) return false;
   if (!barrier_held()) return refuse("sole-request barrier lost before move: nothing moved");
   return apply_fn(*resolved, refuse_reason);
@@ -994,7 +988,10 @@ bool MemoryTable::apply_plan(
 
 std::optional<MemoryNeeded::CandidateQuote> MemoryTable::validated_plan_for_apply(
     uint64_t quote_version, const std::string& quote_id,
-    const std::function<bool()>& barrier_held, bool is_settle,
+    const std::function<bool()>& barrier_held,
+    const std::optional<AvailableMemory>& snap_before,
+    const std::optional<AvailableMemory>* snap_after_in,
+    bool is_settle,
     std::optional<uint64_t> return_fence_override, std::optional<uint64_t> live_device_free,
     std::optional<uint64_t> live_pinned_free, std::optional<uint64_t> live_pageable_free,
     std::optional<int> override_sessions, std::string* refuse_reason) const {
@@ -1005,7 +1002,8 @@ std::optional<MemoryNeeded::CandidateQuote> MemoryTable::validated_plan_for_appl
   if (!barrier_held || !barrier_held()) return refuse_quote("sole-request barrier lost during apply: nothing moved");
 
   AvailableMemory snap_after;
-  const auto resolved = read_issued_quote_checked(quote_version, quote_id, &snap_after, refuse_reason);
+  const auto resolved =
+      read_issued_quote_checked(quote_version, quote_id, snap_before, snap_after_in, &snap_after, refuse_reason);
   if (!resolved) return std::nullopt;
   if (!barrier_held()) return refuse_quote("sole-request barrier lost during quote re-verification: nothing moved");
   if (resolved->shadow_only)
@@ -1068,8 +1066,8 @@ std::optional<MemoryNeeded::CandidateQuote> MemoryTable::validated_plan_for_appl
   return resolved;
 }
 
-bool MemoryTable::is_current(const MemoryNeeded& quote) const {
-  if (!check_for_memory_changes()) return false;
+bool MemoryTable::is_current(const MemoryNeeded& quote, const std::optional<AvailableMemory>& snap) const {
+  if (!check_for_memory_changes(snap)) return false;
   sync_issued_quotes_epoch();
   if (quote.quote_version != epoch_) return false;
   if (quote.candidates.empty()) return false;
@@ -1688,8 +1686,9 @@ std::optional<MemoryNeeded> MemoryTable::quote_one(const QuoteRequest& req,
   return out;
 }
 
-std::optional<MemoryNeeded> MemoryTable::memory_needed(const QuoteRequest& req,
-                                                             std::string* refuse_reason) const {
+std::optional<MemoryNeeded> MemoryTable::memory_needed(
+    const QuoteRequest& req, const std::optional<AvailableMemory>& live_snapshot, std::string* refuse_reason,
+    const std::optional<AvailableMemory>* post_quote_snapshot) const {
   auto refuse = [&](const std::string& reason) -> std::optional<MemoryNeeded> {
     if (refuse_reason) *refuse_reason = reason;
     return std::nullopt;
@@ -1701,8 +1700,7 @@ std::optional<MemoryNeeded> MemoryTable::memory_needed(const QuoteRequest& req,
   if (entries_.empty()) return refuse("empty memory table: backend matrix not populated");
   if (const auto bad = check_entries(entries_))
     return refuse(std::string("invalid memory matrix: ") + *bad);
-  if (!backend_.resource_snapshot) return refuse("no resource snapshot quote: machine room unknown, never unbounded");
-  auto snapshot_before = backend_.resource_snapshot();
+  const std::optional<AvailableMemory>& snapshot_before = live_snapshot;
   if (!snapshot_before) {
     if (last_snapshot_) {
       advance_epoch();
@@ -1728,23 +1726,18 @@ std::optional<MemoryNeeded> MemoryTable::memory_needed(const QuoteRequest& req,
   sync_issued_quotes_epoch();
   std::string reason;
   auto quoted = quote_one(req, *snapshot_before, demoted_, &reason);
-  if (!quoted) {
-    auto snapshot_after = backend_.resource_snapshot();
+  if (post_quote_snapshot) {
+    const std::optional<AvailableMemory>& snapshot_after = *post_quote_snapshot;
     if (!snapshot_after || *snapshot_after != *snapshot_before) {
       advance_epoch();
       last_snapshot_ = snapshot_after;
       sync_issued_quotes_epoch();
       return refuse("resource snapshot changed during quote: epoch advanced, re-quote required");
     }
+  }
+  if (!quoted) {
     if (refuse_reason) *refuse_reason = reason;
     return std::nullopt;
-  }
-  auto snapshot_after = backend_.resource_snapshot();
-  if (!snapshot_after || *snapshot_after != *snapshot_before) {
-    advance_epoch();
-    last_snapshot_ = snapshot_after;
-    sync_issued_quotes_epoch();
-    return refuse("resource snapshot changed during quote: epoch advanced, re-quote required");
   }
   const auto& qc = quoted->candidates.front();
   if (const auto it = issued_quotes_.find(qc.quote_id); it != issued_quotes_.end() && it->second != qc) {
@@ -1760,6 +1753,8 @@ std::optional<MemoryNeeded> MemoryTable::memory_needed(const QuoteRequest& req,
 
 std::optional<MemoryNeeded> MemoryTable::quote_batch(const std::vector<QuoteRequest>& reqs,
                                                            const std::vector<int>& demoted,
+                                                           const std::optional<AvailableMemory>& live_snapshot,
+                                                           const std::optional<AvailableMemory>* post_quote_snapshot,
                                                            std::string* refuse_reason) const {
   auto refuse = [&](const std::string& reason) -> std::optional<MemoryNeeded> {
     if (refuse_reason) *refuse_reason = reason;
@@ -1773,8 +1768,7 @@ std::optional<MemoryNeeded> MemoryTable::quote_batch(const std::vector<QuoteRequ
   if (const auto bad = check_entries(entries_))
     return refuse(std::string("invalid memory matrix: ") + *bad);
   if (reqs.empty()) return refuse("no candidate requests to quote");
-  if (!backend_.resource_snapshot) return refuse("no resource snapshot quote: machine room unknown, never unbounded");
-  auto snapshot_before = backend_.resource_snapshot();
+  const std::optional<AvailableMemory>& snapshot_before = live_snapshot;
   if (!snapshot_before) {
     if (last_snapshot_) {
       advance_epoch();
@@ -1861,7 +1855,7 @@ std::optional<MemoryNeeded> MemoryTable::quote_batch(const std::vector<QuoteRequ
   }
   // Bills are backend quotes (not headroom); a headroom tick during the batch does not invalidate them.
   // Refresh the snapshot marker without advancing the epoch; admission checks the bill against live headroom.
-  if (auto snapshot_after = backend_.resource_snapshot()) last_snapshot_ = snapshot_after;
+  if (post_quote_snapshot && *post_quote_snapshot) last_snapshot_ = *post_quote_snapshot;
   for (const auto& c : merged.candidates) {
     issued_quotes_[c.quote_id] = c;
   }
@@ -1872,14 +1866,16 @@ std::optional<MemoryNeeded> MemoryTable::quote_batch(const std::vector<QuoteRequ
   return merged;
 }
 
-std::optional<MemoryNeeded> MemoryTable::memory_needed_many(const std::vector<QuoteRequest>& reqs,
-                                                                  std::string* refuse_reason) const {
-  return quote_batch(reqs, demoted_, refuse_reason);
+std::optional<MemoryNeeded> MemoryTable::memory_needed_many(
+    const std::vector<QuoteRequest>& reqs, const std::optional<AvailableMemory>& live_snapshot,
+    std::string* refuse_reason, const std::optional<AvailableMemory>* post_quote_snapshot) const {
+  return quote_batch(reqs, demoted_, live_snapshot, post_quote_snapshot, refuse_reason);
 }
 
-std::optional<MemoryNeeded> MemoryTable::quote_supported_candidates(const CandidatesToQuote& opts,
-                                                         const flyx_seq_layout& base_layout,
-                                                         std::string* refuse_reason) const {
+std::optional<MemoryNeeded> MemoryTable::quote_supported_candidates(
+    const CandidatesToQuote& opts, const flyx_seq_layout& base_layout,
+    const std::optional<AvailableMemory>& live_snapshot, std::string* refuse_reason,
+    const std::optional<AvailableMemory>* post_quote_snapshot) const {
   auto refuse = [&](const std::string& reason) -> std::optional<MemoryNeeded> {
     if (refuse_reason) *refuse_reason = reason;
     return std::nullopt;
@@ -1922,11 +1918,13 @@ std::optional<MemoryNeeded> MemoryTable::quote_supported_candidates(const Candid
   }
   if (filtered.empty())
     return refuse("no supported candidates quote: enumerated placements unsupported by the backend");
-  return quote_batch(filtered, merge_demoted_drafters(demoted_, opts.demoted_drafters), refuse_reason);
+  return quote_batch(filtered, merge_demoted_drafters(demoted_, opts.demoted_drafters), live_snapshot,
+                     post_quote_snapshot, refuse_reason);
 }
 
-std::optional<MemoryNeeded> MemoryTable::quote_supported_candidates(const flyx_seq_layout& base_layout,
-                                                        std::string* refuse_reason) const {
+std::optional<MemoryNeeded> MemoryTable::quote_supported_candidates(
+    const flyx_seq_layout& base_layout, const std::optional<AvailableMemory>& live_snapshot,
+    std::string* refuse_reason, const std::optional<AvailableMemory>* post_quote_snapshot) const {
   auto refuse = [&](const std::string& reason) -> std::optional<MemoryNeeded> {
     if (refuse_reason) *refuse_reason = reason;
     return std::nullopt;
@@ -1939,7 +1937,7 @@ std::optional<MemoryNeeded> MemoryTable::quote_supported_candidates(const flyx_s
   auto supported = backend_.supported_candidates(base_layout);
   if (!supported || supported->empty())
     return refuse("no supported candidates quote: backend placement list unknown, never guessed");
-  return memory_needed_many(*supported, refuse_reason);
+  return memory_needed_many(*supported, live_snapshot, refuse_reason, post_quote_snapshot);
 }
 
 // Step A straight-line load entry: single up-front feasible-set quote at load
@@ -1947,13 +1945,11 @@ std::optional<MemoryNeeded> MemoryTable::quote_supported_candidates(const flyx_s
 // legal_widths), single-axis degradations, and optional-drafter candidates via
 // make_quote_requests, then quotes them all once via quote_batch (honoring
 // opts.demoted_drafters merged with demoted_). No post-placement widening and
-// zero old disk-cache reads. Unlike quote_supported_candidates, it does not
-// require the backend to pre-list supported placements: each generated request
-// is validated per-quote by the backend hooks (unknown quotes refuse with
-// their missing resource named).
-std::optional<MemoryNeeded> MemoryTable::quote_for_load(const CandidatesToQuote& opts,
-                                                        const flyx_seq_layout& base_layout,
-                                                        std::string* refuse_reason) const {
+// zero old disk-cache reads.
+std::optional<MemoryNeeded> MemoryTable::quote_for_load(
+    const CandidatesToQuote& opts, const flyx_seq_layout& base_layout,
+    const std::optional<AvailableMemory>& live_snapshot, std::string* refuse_reason,
+    const std::optional<AvailableMemory>* post_quote_snapshot) const {
   auto refuse = [&](const std::string& reason) -> std::optional<MemoryNeeded> {
     if (refuse_reason) *refuse_reason = reason;
     return std::nullopt;
@@ -1964,7 +1960,8 @@ std::optional<MemoryNeeded> MemoryTable::quote_for_load(const CandidatesToQuote&
   const std::vector<QuoteRequest> reqs = make_quote_requests(opts, base_layout);
   if (reqs.empty())
     return refuse("no legal candidates for straight-line load: empty options or no lcm(base, align) width in range");
-  return quote_batch(reqs, merge_demoted_drafters(demoted_, opts.demoted_drafters), refuse_reason);
+  return quote_batch(reqs, merge_demoted_drafters(demoted_, opts.demoted_drafters), live_snapshot,
+                     post_quote_snapshot, refuse_reason);
 }
 
 int MemoryTable::target_layer_count() const {
@@ -1977,43 +1974,6 @@ int MemoryTable::target_layer_count() const {
     top_layer = std::max(top_layer, e.layer);
   }
   return top_layer + 1;
-}
-
-// Legacy/test-only forwarding overload (impure: calls backend_ inside core/plan). Production uses the plain-facts
-// overload; removed in Part 2 with PlanExecutor.
-bool MemoryTable::check_layer_ready(const MemoryNeeded::CandidateQuote& winner, std::string* refuse_reason) const {
-  auto refuse = [&](const std::string& reason) {
-    if (refuse_reason) *refuse_reason = reason;
-    return false;
-  };
-  if (!backend_.layer_ready) {
-    return refuse("not ready: missing backend per-layer readiness observation hook");
-  }
-  std::optional<AvailableMemory> snap;
-  if (backend_.resource_snapshot) {
-    snap = backend_.resource_snapshot();
-    if (!snap) {
-      return refuse("not ready: no resource snapshot from opened backend");
-    }
-  }
-  // Preserve the backend's per-layer reason (so disk/staging failures keep their resource classification).
-  const int n = target_layer_count();
-  for (int l = 0; l < n; ++l) {
-    std::string layer_why;
-    if (!backend_.layer_ready(l, &layer_why)) {
-      return refuse("not ready: layer " + std::to_string(l) +
-                    (layer_why.empty() ? " not resident or staged on opened backend" : ": " + layer_why));
-    }
-  }
-  std::vector<bool> facts(size_t(std::max(0, n)), true);
-  std::optional<int> slots;
-  if (backend_.weight_buffer_slots) slots = backend_.weight_buffer_slots();
-  return check_layer_ready(winner, snap, facts, slots, refuse_reason);
-}
-
-std::optional<MemoryTable::AvailableMemory> MemoryTable::live_resource_snapshot() const {
-  if (!backend_.resource_snapshot) return std::nullopt;
-  return backend_.resource_snapshot();
 }
 
 // Step A readiness second: every layer the first request touches must be
@@ -2080,6 +2040,9 @@ bool MemoryTable::check_layer_ready(const MemoryNeeded::CandidateQuote& winner,
     if (has_disk) {
       if (!check_disk_staging_ready("layer " + std::to_string(l), layer_disk_bytes)) return false;
       disk_layer_bytes.push_back(layer_disk_bytes);
+    }
+    if (layer_ready.empty()) {
+      return refuse("not ready: layer " + std::to_string(l) + " missing per-layer readiness observation");
     }
     if (l < 0 || size_t(l) >= layer_ready.size() || !layer_ready[size_t(l)]) {
       return refuse("not ready: layer " + std::to_string(l) + " not resident or staged on opened backend");
