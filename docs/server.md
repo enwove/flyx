@@ -62,6 +62,7 @@ All commands that load a model share the parser in `apps/common/engine_flags.cpp
 | `--no-draft-trees` | flag | off | Chains only, even with a DSpark or EAGLE-4 drafter (also `FLYX_DRAFT_TREES=0`). |
 | `--activations` | `PREFILL[/DECODE]`: `q8` \| `bf16` \| `mxfp8` \| `mxfp8/q8` \| `nvfp4/bf16` \| `nvfp4` \| `exact` | as the file has it | The inputs of prefill passes, then of decoding rounds (the same where `/DECODE` is left out): see [models.md, Precision](models.md#precision). `q8`: GGML blocks' 8 bits (their default, llama.cpp's); `bf16`, `mxfp8`, `mxfp8/q8`: gpt-oss's MXFP4 experts as vLLM, as SGLang (sm_120), or SGLang's prefill with llama.cpp's decoding (CUDA refuses them at load on other models' MXFP4 experts, such as a Qwen4-35B-A3B `MXFP4_MOE` file's, which take the GGML blocks' kernels and 8-bit inputs); `nvfp4/bf16`, or `nvfp4` alone: NVFP4 weights' NVFP4 prefill even where the file declares bf16 (sm_120a, `K % 128 == 0`); `exact`: every format's own rounding everywhere. |
 | `--chat-template` | `FILE` | model's template | Override model Jinja chat template from file. |
+| `--plan-trace` | `FILE` | off (no file) | JSONL plan trace for load-time decisions (choose_residency, admission/refusal, opened-placement verification); off by default (zero overhead). |
 | `-v` | flag | off | Verbose logging (memory budget bill, load timings, per-request metrics, each CUDA round graph a session keeps and the size it is counted at, and as a session ends its rounds from a graph and without one). |
 
 ### Sampling & CLI-Specific Flags

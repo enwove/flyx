@@ -4,14 +4,12 @@
 // Layer map: L1 SpeedTable (core/plan/speed_table.h: measured transfer rates,
 // fixed costs, staged kernel/stage samples) -> L2 MemoryTable/MemoryNeeded
 // (this header: the concrete byte-truth table and per-candidate byte bills)
-// -> L3 rank_candidates (pure function) -> L4 apply_candidate (execution). This
-// header defines L2's contract: the unified
+// -> L3 CandidateSource/PassPricer/MoveCost/PlanTable -> L4 apply_candidate
+// (execution). This header defines L2's contract: the unified
 // layer-by-expert representation, MTP tail rows with two-bill accounting,
 // independent external-drafter sub-matrices, KV cells that are never
 // borrowable, PLE lookup tables, vision model parts, and on-demand
-// re-quoting, all from the same backend quotes. Rank-time L3 quote building
-// (issue_rank_quote) reads core/plan/rank_candidates.h; rank_candidates.h
-// itself never includes this header (it only forward-declares MemoryTable).
+// re-quoting, all from the same observed/backend-sourced sizing.
 //
 // What this file guarantees: the table never guesses a missing backend quote,
 // keeps capacity bytes and QSA PCIe traffic in separate books, counts money
@@ -45,9 +43,9 @@ struct PlanShadowTableAccess;
 namespace flyx::plan {
 
 // FLYX_USE_NEW_PLANNER: default OFF. When unset/off the engine runs the old
-// load path unchanged; when 1/true/on the load additionally builds concrete
-// MemoryNeeded quotes, runs rank_candidates in shadow, and exercises the
-// apply_candidate handoff skeleton without changing the chosen placement.
+// load path unchanged; when 1/true/on the load quotes concrete MemoryNeeded
+// candidates, chooses placement via PlanTable/choose_residency, and exercises
+// P7/borrow execution through apply_candidate.
 inline bool use_new_planner() {
   const auto v = os::env_bool(env::kUseNewPlanner);
   return v.value_or(false);
@@ -606,6 +604,7 @@ class MemoryTable {
   std::vector<MemoryNeeded::CandidateQuote> issued_bills() const;
   std::optional<QuoteRequest> issued_request(const std::string& quote_id) const;
   std::optional<AvailableMemory> cached_resources() const;
+  std::optional<int> weight_buffer_slots() const { return observed_.weight_buffer_slots; }
   // Validate ONLY: barrier, issued-quote binding with caller-supplied live
   // re-verification, and the full admission peak (upload + new workspace +
   // session growth + return fence) against live budgets, plus host headroom.

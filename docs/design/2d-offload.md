@@ -653,6 +653,39 @@ or graph-capacity changes re-verify or rebuild graphs.
 
 ## 10. Load: memory_needed first, readiness second (decided)
 
+Step A (behind `FLYX_USE_NEW_PLANNER`, default OFF) implements the
+straight-line load flow; the old reopen loop, old disk caches
+(`session-room-*`, `costfit-*`, `pass-compute-*`, `plain-probe-*`), old fit
+orchestration, and `plan_shadow` stay intact as the default-off GPU A/B
+baseline until Step C. The new path never reads the old caches, never reopens,
+and never steps in-place `set_expert_residency` during load. Live GPU A/B
+fills the `SpeedTable` from PR 3's boot measurement (same-shape
+scratch tensors before placement, no weights needed); Step A CPU tests inject
+fake measured samples so the entire straight-line path is proven end-to-end
+on CPU. Default behavior and default telemetry JSON stay 100% identical with
+the flag off.
+
+The straight-line flow, in order: initial residency R0 from `choose_residency`,
+single up-front feasible-set quote via `MemoryTable::quote_for_load` (the
+entire feasible candidate set including single-axis degradations, optional-drafter
+candidates, and the whole legal width grid up front, once; no post-placement
+`widen_prefill`), measurement-only evaluation via `PlanTable::build` /
+`pick_offload_plan` over the supplied `SpeedTable` (time comes only from
+measurement; unmeasured scopes refuse cleanly), single admission
+(`memory_to_reserve` / `apply_candidate` / `MemoryTable::apply_plan`) and
+single backend open via `open_from_quote` (exactly one open call; zero
+`reopen` / `retry_prefill` / `refit` / `joint_placed` / `cost_placed` /
+`cost_check` / `cost_drafted` / `probe == plain` reopens), then readiness
+second via `MemoryTable::check_layer_ready` (verifies each layer the first
+request touches is resident or staged; never infers from row counts). A miss
+at any stage fails cleanly with a real resource limit and named reason via
+`fit_refusal_reason` (VRAM / host / combined / staging / unmeasured-scope /
+unknown-room); never a retry that hides an estimate miss. The drafter-list
+ladder (`advance()` / `Drafted`) stays intact: trying the next recommended
+drafter on refusal is not a placement reopen; refused drafters are recorded
+with their named reason. Any post-load residency change belongs to Step B
+(`check_plan` / `apply_plan` / L4).
+
 The load publishes the decode-steady-state context cap and defers only
 weight upload. Before publishing it quotes as memory_needed and reserves the full context,
 the committed session count, and the return space
@@ -756,6 +789,14 @@ For each code to change: what it guarantees today, and who guarantees it
 after. No line counts, no totals.
 
 ### Track A: planning convergence (`plan_shadow` deleted last)
+
+Step A status: the straight-line load flow is implemented behind
+`FLYX_USE_NEW_PLANNER` (default OFF) and proven on CPU with fake backends
+and injected fake measured `SpeedTable` samples. The old reopen loop, old
+disk caches, old fit orchestration, and `plan_shadow` stay intact as the
+default-off GPU A/B baseline; they are deleted only in Step C after backlog
+fixes, GPU A/B evidence, and the flag flip. Default behavior and default
+telemetry JSON stay 100% identical with the flag off.
 
 | File | Guarantees today | New owner |
 |---|---|---|
