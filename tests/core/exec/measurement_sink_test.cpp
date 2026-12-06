@@ -123,18 +123,13 @@ void test_sink_isolation_router_qsa_relayout() {
   });
   prod.join();
 
-  // Router hit counts tightening physical bound without loosening.
+  // Router hit counts: 1st unit does NOT activate a measured pricing point yet (physical bound remains);
+  // 2nd unit activates mean E[D], E[T] clipped by physical bound min(n_non_resident, r*top_k) & r*top_k.
   {
-    exec::LiveSample rc;
-    rc.kind = exec::LiveSample::Kind::router_counts;
-    rc.router_row_counts = exec::RouterRowCounts{0, 2, 8, 2, 4, 3, 4.0};
-    exec::record_live_sample(sink, std::move(rc));
-
-    // Attempted loosening point (exceeding physical cap) must be clamped by physical bound.
-    exec::LiveSample bad_rc;
-    bad_rc.kind = exec::LiveSample::Kind::router_counts;
-    bad_rc.router_row_counts = exec::RouterRowCounts{0, 2, 8, 2, 4, 99, 999.0};
-    exec::record_live_sample(sink, std::move(bad_rc));
+    exec::LiveSample rc1;
+    rc1.kind = exec::LiveSample::Kind::router_counts;
+    rc1.router_row_counts = exec::RouterRowCounts{0, 2, 8, 2, 4, 2, 3.0};
+    exec::record_live_sample(sink, std::move(rc1));
   }
 
   // QSA miss counters tightening misses <= selected_groups.
@@ -170,7 +165,7 @@ void test_sink_isolation_router_qsa_relayout() {
   std::vector<std::string> diags;
 
   const size_t ingested = sink.flush_into(speed, &touch, &qsa_tracker, &round_dist, &diags);
-  check(ingested >= 10, "sink flushed all live samples");
+  check(ingested >= 9, "sink flushed all live samples");
 
   // Strict single vs fused_decode separation in TimeSource:
   plan::TimeSource ts_single(speed, plan::BatchKind::single);
@@ -182,9 +177,37 @@ void test_sink_isolation_router_qsa_relayout() {
   check(ts_fused.stage_ms(ks_fused, 4000.0, 4, 0).ok, "fused sample prices fused TimeSource");
   check(!ts_fused.stage_ms(ks_single, 1000.0, 1, 0).ok, "single sample never leaks into fused TimeSource");
 
-  // ExpertTouch tightened: at r=4, physical cap is min(6, 4*2)=6 distinct, 8 touched; tightened to <= 3 distinct, <= 4 touched.
-  const plan::ExpertTouch et = touch.expert_touch(0, 2, 4);
-  check(et.distinct <= 3 && et.touched_rows <= 4.0, "router counts tighten physical expert bound");
+  // After only 1 unit, ExpertTouch stays at full physical bound (min(6, 4*2)=6 distinct, 8.0 touched).
+  const plan::ExpertTouch et1 = touch.expert_touch(0, 2, 4);
+  check(et1.distinct == 6 && near(et1.touched_rows, 8.0),
+        "single unit router sample does not activate measured point before >= 2 units");
+
+  // Push 2nd unit router sample (with D=2, T=3.0) + outlier clamped by physical cap:
+  // Wait - keep clean mean with unit 2 = (D=4, T=5.0) => mean E[D]=(2+4)/2=3, E[T]=(3+5)/2=4.0.
+  {
+    exec::LiveSample rc2;
+    rc2.kind = exec::LiveSample::Kind::router_counts;
+    rc2.router_row_counts = exec::RouterRowCounts{0, 2, 8, 2, 4, 4, 5.0};
+    exec::record_live_sample(sink, std::move(rc2));
+  }
+  sink.flush_into(speed, &touch, &qsa_tracker, &round_dist, &diags);
+  const plan::ExpertTouch et2 = touch.expert_touch(0, 2, 4);
+  check(et2.distinct == 3 && near(et2.touched_rows, 4.0),
+        ">= 2 units activate mean E[D] and E[T] router counts");
+
+  // Rebuilding fresh ExpertTouchSource via populate_expert_touch clips any out-of-range sample at physical cap.
+  {
+    exec::RouterTouchAccumulator acc;
+    acc.record(exec::RouterRowCounts{0, 2, 8, 2, 4, 2, 3.0});
+    check(!acc.buckets().empty() && !acc.buckets()[0].active(), "accumulator inactive at 1 unit");
+    acc.record(exec::RouterRowCounts{0, 2, 8, 2, 4, 99, 999.0});  // clipped to (6, 8.0), mean = (4, 5.5)
+    check(acc.buckets()[0].active(), "accumulator active at 2 units");
+    plan::ExpertTouchSource rebuilt;
+    acc.populate_expert_touch(rebuilt);
+    const plan::ExpertTouch et_rebuilt = rebuilt.expert_touch(0, 2, 4);
+    check(et_rebuilt.distinct == 4 && near(et_rebuilt.touched_rows, 5.5),
+          "clipped mean E[D]=(2+6)/2=4 and E[T]=(3+8)/2=5.5 applied cleanly");
+  }
 
   // QSA miss bound tightened: at selected=16, upper bound <= 4; at selected=32, <= 8; never > selected.
   check(qsa_tracker.upper_bound(0, 16) == 4, "QSA miss bound tightened at observed point");
