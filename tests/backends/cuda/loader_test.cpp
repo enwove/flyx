@@ -8025,50 +8025,202 @@ void probe_capability_failure_and_incomplete_disk_record() {
 }
 
 void hybrid_plan_scratch_bill_matches_pool() {
-  // Blocking #3: offload_plan.cpp pageable_bytes delta for expert_hybrid=1 matches hybrid_scratch_bytes exactly.
-  constexpr int E = 8, K = 288, I = 128, top_k = 2;
+  if (!expert_pages_supported()) return;
+  const size_t granule = vmm_granularity();
+  if (granule < (size_t(256) << 10) || granule > (size_t(64) << 20)) return;
+  constexpr int E = 16, K_q8 = 288, K_mix = 512, top_k = 2, threads = 2;
+  const BlockLayout q8_lo = blocks_layout(FLYX_DT_GGML_Q8_0);
+  const BlockLayout q4k_lo = blocks_layout(FLYX_DT_GGML_Q4_K);
+  const size_t q8_288_row = size_t(K_q8 / q8_lo.values) * size_t(q8_lo.stride);
+  const size_t q8_512_row = size_t(K_mix / q8_lo.values) * size_t(q8_lo.stride);
+  const size_t q4k_512_row = size_t(K_mix / q4k_lo.values) * size_t(q4k_lo.stride);
+  auto round_up = [](size_t n, size_t step) { return int((n + step - 1) / step * step); };
+  const int I_full = std::max(128, round_up((granule + size_t(E) * q8_288_row - 1) / (size_t(E) * q8_288_row), 32));
+  const int I_boundary = std::max(32, int((granule * 3 / 4) / (size_t(E) * q8_288_row) / 32 * 32));
+  const int I_sep_full = std::max(256, round_up((granule + size_t(E) * q4k_512_row - 1) / (size_t(E) * q4k_512_row), 32));
+  const int I_sep_small = std::max(256, round_up((granule + size_t(E) * q8_512_row - 1) / (size_t(E) * q8_512_row), 32));
+  require(size_t(E) * size_t(I_boundary) * q8_288_row < granule &&
+              size_t(E) * size_t(2 * I_boundary) * q8_288_row >= granule,
+          "hybrid_plan_scratch_bill_matches_pool: boundary geometry straddles VMM granule");
+  require(size_t(E) * size_t(I_sep_small) * q8_512_row >= granule &&
+              size_t(E) * size_t(I_sep_small) * q4k_512_row < granule,
+          "hybrid_plan_scratch_bill_matches_pool: separate mixed geometry has sub-granule up");
+
   std::vector<uint8_t> dummy(16, 0);
-  flyx_tensor_view views[2] = {};
-  views[0] = {"gu", FLYX_DT_GGML_Q8_0, 3, {E, 2 * I, K}, dummy.data(), size_t(E) * 2 * I * (K / 32) * 34};
-  views[1] = {"dn", FLYX_DT_GGML_Q8_0, 3, {E, K, I}, dummy.data(), size_t(E) * K * (I / 32) * 34};
-  flyx_weight weights[2] = {};
-  weights[0].t = &views[0];
-  weights[0].activations = FLYX_ACT_Q8;
-  weights[1].t = &views[1];
-  weights[1].activations = FLYX_ACT_Q8;
-  flyx_block blk{};
-  blk.kind = FLYX_BLOCK_MOE;
-  blk.moe.n_experts = E;
-  blk.moe.top_k = top_k;
-  blk.moe.hidden = K;
-  blk.moe.inter = I;
-  blk.moe.gate_up = 0;
-  blk.moe.down = 1;
-  blk.moe.gate = blk.moe.up = blk.moe.gate_b = blk.moe.up_b = blk.moe.down_b = blk.moe.router_logit_b = -1;
-  blk.moe.act = FLYX_MOE_SITU;
-  flyx_model_desc d{};
-  d.n_weights = 2;
-  d.weights = weights;
-  d.n_blocks = 1;
-  d.blocks = &blk;
-  BackendOptions base{};
-  base.gpu_experts = 0;
-  base.expert_direct = true;
-  base.expert_hybrid = 0;
-  base.expert_hybrid_threads = 2;
-  BackendOptions hyb = base;
-  hyb.expert_hybrid = 2;
-  const OffloadPlan p0 = plan_offload(d, base, 0, 1ull << 30);
-  const OffloadPlan p1 = plan_offload(d, hyb, 0, 1ull << 30);
-  HybridScratchShape s;
-  s.max_K = K;
-  s.need_q8 = true;
-  s.max_down_I = I;
-  const size_t expected = hybrid_scratch_bytes(s, 2);
-  HybridPool pool(2, CpuIsa::scalar);
-  const bool ok_res = pool.reserve_scratch(s);
-  require(ok_res && p1.pageable_bytes - p0.pageable_bytes == expected && pool.scratch_bytes() == expected,
-          "Blocking #3: offload_plan pageable_bytes hybrid scratch matches HybridPool::scratch_bytes");
+  auto make_options = [&](int gpu_experts, int hybrid) {
+    BackendOptions o{};
+    o.gpu_experts = gpu_experts;
+    o.expert_direct = true;
+    o.expert_hybrid = hybrid;
+    o.expert_hybrid_threads = threads;
+    o.pinned_host_mb = 512;
+    return o;
+  };
+  auto init_moe_block = [&](int K, int I, int router_idx, int gate_up, int gate, int up, int down, bool separate) {
+    flyx_block blk{};
+    blk.kind = FLYX_BLOCK_MOE;
+    blk.moe.n_experts = E;
+    blk.moe.top_k = top_k;
+    blk.moe.hidden = K;
+    blk.moe.inter = I;
+    blk.moe.router = router_idx;
+    blk.moe.router_bias = -1;
+    blk.moe.gate_up = gate_up;
+    blk.moe.gate = gate;
+    blk.moe.up = up;
+    blk.moe.down = down;
+    blk.moe.separate_gate_up = separate ? 1 : 0;
+    blk.moe.post_conv = blk.moe.res_query = blk.moe.sconv = -1;
+    blk.moe.gate_b = blk.moe.up_b = blk.moe.down_b = blk.moe.router_logit_b = -1;
+    blk.moe.act = FLYX_MOE_SITU;
+    return blk;
+  };
+
+  // (1) Stored gate_up (gate_up >= 0) with K=288 Q8_0 sized past granule: gate_up and down both mapped.
+  {
+    flyx_tensor_view views[3] = {};
+    views[0] = {"gu", FLYX_DT_GGML_Q8_0, 3, {E, 2 * I_full, K_q8}, dummy.data(),
+                size_t(E) * size_t(2 * I_full) * size_t(K_q8 / q8_lo.values) * size_t(q8_lo.bytes)};
+    views[1] = {"dn", FLYX_DT_GGML_Q8_0, 3, {E, K_q8, I_full}, dummy.data(),
+                size_t(E) * size_t(K_q8) * size_t(I_full / q8_lo.values) * size_t(q8_lo.bytes)};
+    views[2] = {"router", FLYX_DT_F32, 2, {E, K_q8}, dummy.data(), size_t(E) * size_t(K_q8) * sizeof(float)};
+    flyx_weight weights[3] = {};
+    weights[0] = {&views[0], nullptr, nullptr, FLYX_ACT_Q8};
+    weights[1] = {&views[1], nullptr, nullptr, FLYX_ACT_Q8};
+    weights[2] = {&views[2], nullptr, nullptr, FLYX_ACT_FORMAT};
+    flyx_block blk = init_moe_block(K_q8, I_full, 2, 0, -1, -1, 1, false);
+    flyx_model_desc d{};
+    d.n_weights = 3;
+    d.weights = weights;
+    d.n_blocks = 1;
+    d.blocks = &blk;
+    const OffloadPlan p0 = plan_offload(d, make_options(0, 0), 0, 1ull << 30);
+    const OffloadPlan p1 = plan_offload(d, make_options(0, 2), 0, 1ull << 30);
+    HybridScratchShape s;
+    s.max_K = K_q8;
+    s.need_q8 = true;
+    s.max_down_I = I_full;
+    const size_t expected = hybrid_scratch_bytes(s, threads);
+    HybridPool pool(threads, CpuIsa::scalar);
+    const bool ok_res = pool.reserve_scratch(s);
+    require(p0.direct && p1.direct && p0.hot[0] < E && ok_res && expected > 0 &&
+                p1.pageable_bytes - p0.pageable_bytes == expected && pool.scratch_bytes() == expected,
+            "hybrid_plan_scratch_bill_matches_pool (1): stored gate_up K=288 matches HybridPool::scratch_bytes");
+  }
+
+  // (2) Stacked-at-load boundary (gate_up = -1, separate_gate_up = false, hot = 1): unstacked gate and up are each
+  // strictly < granule, while their stacked bound gate|up plane is >= granule (mapped) and down < granule (device).
+  {
+    flyx_tensor_view views[4] = {};
+    views[0] = {"gate", FLYX_DT_GGML_Q8_0, 3, {E, I_boundary, K_q8}, dummy.data(),
+                size_t(E) * size_t(I_boundary) * size_t(K_q8 / q8_lo.values) * size_t(q8_lo.bytes)};
+    views[1] = {"up", FLYX_DT_GGML_Q8_0, 3, {E, I_boundary, K_q8}, dummy.data(),
+                size_t(E) * size_t(I_boundary) * size_t(K_q8 / q8_lo.values) * size_t(q8_lo.bytes)};
+    views[2] = {"dn", FLYX_DT_GGML_Q8_0, 3, {E, K_q8, I_boundary}, dummy.data(),
+                size_t(E) * size_t(K_q8) * size_t(I_boundary / q8_lo.values) * size_t(q8_lo.bytes)};
+    views[3] = {"router", FLYX_DT_F32, 2, {E, K_q8}, dummy.data(), size_t(E) * size_t(K_q8) * sizeof(float)};
+    flyx_weight weights[4] = {};
+    weights[0] = {&views[0], nullptr, nullptr, FLYX_ACT_Q8};
+    weights[1] = {&views[1], nullptr, nullptr, FLYX_ACT_Q8};
+    weights[2] = {&views[2], nullptr, nullptr, FLYX_ACT_Q8};
+    weights[3] = {&views[3], nullptr, nullptr, FLYX_ACT_FORMAT};
+    flyx_block blk = init_moe_block(K_q8, I_boundary, 3, -1, 0, 1, 2, false);
+    flyx_model_desc d{};
+    d.n_weights = 4;
+    d.weights = weights;
+    d.n_blocks = 1;
+    d.blocks = &blk;
+    const OffloadPlan p0 = plan_offload(d, make_options(1, 0), 0, 1ull << 30);
+    const OffloadPlan p1 = plan_offload(d, make_options(1, 2), 0, 1ull << 30);
+    HybridScratchShape s;
+    s.max_K = K_q8;
+    s.need_q8 = true;
+    const size_t expected = hybrid_scratch_bytes(s, threads);
+    HybridPool pool(threads, CpuIsa::scalar);
+    const bool ok_res = pool.reserve_scratch(s);
+    require(p0.direct && p1.direct && p0.hot[0] > 0 && p0.hot[0] < E && ok_res && expected > 0 &&
+                p1.pageable_bytes - p0.pageable_bytes == expected && pool.scratch_bytes() == expected,
+            "hybrid_plan_scratch_bill_matches_pool (2): stacked-at-load boundary bills bound gate|up scratch");
+  }
+
+  // (3) Separate matching gate and up (separate_gate_up = true, hot = 1): all three bound planes >= granule.
+  {
+    flyx_tensor_view views[4] = {};
+    views[0] = {"gate", FLYX_DT_GGML_Q8_0, 3, {E, I_full, K_q8}, dummy.data(),
+                size_t(E) * size_t(I_full) * size_t(K_q8 / q8_lo.values) * size_t(q8_lo.bytes)};
+    views[1] = {"up", FLYX_DT_GGML_Q8_0, 3, {E, I_full, K_q8}, dummy.data(),
+                size_t(E) * size_t(I_full) * size_t(K_q8 / q8_lo.values) * size_t(q8_lo.bytes)};
+    views[2] = {"dn", FLYX_DT_GGML_Q8_0, 3, {E, K_q8, I_full}, dummy.data(),
+                size_t(E) * size_t(K_q8) * size_t(I_full / q8_lo.values) * size_t(q8_lo.bytes)};
+    views[3] = {"router", FLYX_DT_F32, 2, {E, K_q8}, dummy.data(), size_t(E) * size_t(K_q8) * sizeof(float)};
+    flyx_weight weights[4] = {};
+    weights[0] = {&views[0], nullptr, nullptr, FLYX_ACT_Q8};
+    weights[1] = {&views[1], nullptr, nullptr, FLYX_ACT_Q8};
+    weights[2] = {&views[2], nullptr, nullptr, FLYX_ACT_Q8};
+    weights[3] = {&views[3], nullptr, nullptr, FLYX_ACT_FORMAT};
+    flyx_block blk = init_moe_block(K_q8, I_full, 3, -1, 0, 1, 2, true);
+    flyx_model_desc d{};
+    d.n_weights = 4;
+    d.weights = weights;
+    d.n_blocks = 1;
+    d.blocks = &blk;
+    const OffloadPlan p0 = plan_offload(d, make_options(1, 0), 0, 1ull << 30);
+    const OffloadPlan p1 = plan_offload(d, make_options(1, 2), 0, 1ull << 30);
+    HybridScratchShape s;
+    s.max_K = K_q8;
+    s.need_q8 = true;
+    s.max_down_I = I_full;
+    const size_t expected = hybrid_scratch_bytes(s, threads);
+    HybridPool pool(threads, CpuIsa::scalar);
+    const bool ok_res = pool.reserve_scratch(s);
+    require(p0.direct && p1.direct && p0.hot[0] > 0 && p0.hot[0] < E && ok_res && expected > 0 &&
+                p1.pageable_bytes - p0.pageable_bytes == expected && pool.scratch_bytes() == expected,
+            "hybrid_plan_scratch_bill_matches_pool (3): separate matching gate/up bills gate/up + down scratch");
+  }
+
+  // (4) Separate mixed gate (Q8_0) + up (Q4_K) at K=512, hot=1:
+  // (4a) up >= granule -> bills q8 + f32 + worker_K=512 (no down because up_dtype != dtype).
+  // (4b) up < granule while gate/down >= granule -> direct plan, 0 hybrid scratch billed because up stays on device.
+  for (bool up_mapped : {true, false}) {
+    const int I = up_mapped ? I_sep_full : I_sep_small;
+    flyx_tensor_view views[4] = {};
+    views[0] = {"gate", FLYX_DT_GGML_Q8_0, 3, {E, I, K_mix}, dummy.data(),
+                size_t(E) * size_t(I) * size_t(K_mix / q8_lo.values) * size_t(q8_lo.bytes)};
+    views[1] = {"up", FLYX_DT_GGML_Q4_K, 3, {E, I, K_mix}, dummy.data(),
+                size_t(E) * size_t(I) * size_t(K_mix / q4k_lo.values) * size_t(q4k_lo.bytes)};
+    views[2] = {"dn", FLYX_DT_GGML_Q8_0, 3, {E, K_mix, I}, dummy.data(),
+                size_t(E) * size_t(K_mix) * size_t(I / q8_lo.values) * size_t(q8_lo.bytes)};
+    views[3] = {"router", FLYX_DT_F32, 2, {E, K_mix}, dummy.data(), size_t(E) * size_t(K_mix) * sizeof(float)};
+    flyx_weight weights[4] = {};
+    weights[0] = {&views[0], nullptr, nullptr, FLYX_ACT_Q8};
+    weights[1] = {&views[1], nullptr, nullptr, FLYX_ACT_Q8};
+    weights[2] = {&views[2], nullptr, nullptr, FLYX_ACT_Q8};
+    weights[3] = {&views[3], nullptr, nullptr, FLYX_ACT_FORMAT};
+    flyx_block blk = init_moe_block(K_mix, I, 3, -1, 0, 1, 2, true);
+    flyx_model_desc d{};
+    d.n_weights = 4;
+    d.weights = weights;
+    d.n_blocks = 1;
+    d.blocks = &blk;
+    const OffloadPlan p0 = plan_offload(d, make_options(1, 0), 0, 1ull << 30);
+    const OffloadPlan p1 = plan_offload(d, make_options(1, 2), 0, 1ull << 30);
+    if (up_mapped) {
+      HybridScratchShape s;
+      s.max_K = K_mix;
+      s.worker_K = K_mix;
+      s.need_q8 = true;
+      s.need_f32 = true;
+      const size_t expected = hybrid_scratch_bytes(s, threads);
+      HybridPool pool(threads, CpuIsa::scalar);
+      const bool ok_res = pool.reserve_scratch(s);
+      require(p0.direct && p1.direct && p0.hot[0] > 0 && p0.hot[0] < E && ok_res && expected > 0 &&
+                  p1.pageable_bytes - p0.pageable_bytes == expected && pool.scratch_bytes() == expected,
+              "hybrid_plan_scratch_bill_matches_pool (4a): separate mixed Q8_0+Q4_K bills q8+f32+worker scratch");
+    } else {
+      require(p0.direct && p1.direct && p0.hot[0] > 0 && p0.hot[0] < E && p1.pageable_bytes == p0.pageable_bytes,
+              "hybrid_plan_scratch_bill_matches_pool (4b): separate sub-granule up bills zero hybrid scratch");
+    }
+  }
 }
 }  // namespace
 

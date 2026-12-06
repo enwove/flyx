@@ -3779,16 +3779,35 @@ void test_inkling2_moe() {
         std::vector<ColdQ8> aq(I / 32);
         const double u = std::ldexp(1., -24);
         const double gu_bound = H * u / (1 - H * u), dn_bound = I * u / (1 - I * u);
+        auto nvfp4_split_f64 = [](const uint8_t* codes, const uint8_t* sc, const ColdQ8* qx, int K) {
+          double dot = 0.0, abs_sum = 0.0;
+          for (int k = 0; k < K; ++k) {
+            const uint8_t byte = codes[k / 2];
+            const uint8_t code = (k & 1) ? (byte >> 4) : (byte & 0xFu);
+            const uint8_t sb = sc[k / 16];
+            const double s = (sb & 0x7Fu) == 0x7Fu ? 0.0 : ops::e4m3_to_double(sb);
+            const double w = ops::e2m1_to_double(code) * s;
+            const double xv = double(qx[k / 32].q[k % 32]) * double(qx[k / 32].d);
+            dot += w * xv;
+            abs_sum += std::fabs(w * xv);
+          }
+          return std::pair{dot, abs_sum};
+        };
         for (size_t p = 0; p < M; ++p) {
           const int e = eidx[p], r = int(p / top_k);
           for (int n = 0; n < 2 * I; ++n) {
             // Fast integer split-plane dot over the expert's split planes (codes, then scales) for output column n.
             const uint8_t* codes = gu_q.data() + (size_t(e) * 2 * I + n) * (H / 2);
             const uint8_t* sc = gu_s.data() + (size_t(e) * 2 * I + n) * (H / 16);
-            const float fast =
-                gu_rs[size_t(e)] * cold_split_q8_dot(FLYX_DT_GGML_NVFP4, codes, sc, xq.data() + size_t(r) * (H / 32), H);
+            const ColdQ8* xr = xq.data() + size_t(r) * (H / 32);
+            const float fast = gu_rs[size_t(e)] * cold_split_q8_dot(FLYX_DT_GGML_NVFP4, codes, sc, xr, H);
             const float g = float(g_raw[p * 2 * I + n]);
-            same_gu = same_gu && std::fabs(double(fast) - g) <= gu_bound * (std::fabs(fast) + std::fabs(g)) * 0.5 + 1e-5;
+            const auto [dot, raw_abs] = nvfp4_split_f64(codes, sc, xr, H);
+            const double ref = double(gu_rs[size_t(e)]) * dot;
+            const double abs_sum = std::fabs(double(gu_rs[size_t(e)])) * raw_abs;
+            const double tol = 4.0 * gu_bound * abs_sum + 1e-6;
+            same_gu = same_gu && std::fabs(double(fast) - ref) <= tol && std::fabs(double(g) - ref) <= tol &&
+                      std::fabs(double(fast) - double(g)) <= tol;
           }
           for (int i = 0; i < I; ++i) {
             lo[size_t(i)] = float(g_raw[p * 2 * I + i]);
@@ -3799,18 +3818,17 @@ void test_inkling2_moe() {
           // The down GEMM reads the GPU's activation staged in 8 bits, as the CPU path stages its own.
           std::vector<float> a_gpu(g_act.begin() + ptrdiff_t(p * I), g_act.begin() + ptrdiff_t((p + 1) * I));
           prepare_cold_q8(a_gpu.data(), aq.data(), I);
-          double row_s2 = 0;
-          for (int c = 0; c < H; ++c) row_s2 += double(pair_rows[p * H + c]) * double(pair_rows[p * H + c]);
-          const double dn_row_rms = std::sqrt(row_s2 / std::max(1, H));
           for (int c = 0; c < H; ++c) {
             const uint8_t* codes = dn_q.data() + (size_t(e) * H + c) * (I / 2);
             const uint8_t* sc = dn_s.data() + (size_t(e) * H + c) * (I / 16);
             const float fast = dn_rs[size_t(e)] * cold_split_q8_dot(FLYX_DT_GGML_NVFP4, codes, sc, aq.data(), I);
             const float g = pair_rows[p * H + c];
-            same_dn = same_dn && std::fabs(double(fast) - g) <=
-                                     dn_bound * (0.5 * (std::fabs(fast) + std::fabs(g)) +
-                                                 std::sqrt(double(I)) * dn_row_rms) +
-                                         1e-5;
+            const auto [dot, raw_abs] = nvfp4_split_f64(codes, sc, aq.data(), I);
+            const double ref = double(dn_rs[size_t(e)]) * dot;
+            const double abs_sum = std::fabs(double(dn_rs[size_t(e)])) * raw_abs;
+            const double tol = 4.0 * dn_bound * abs_sum + 1e-6;
+            same_dn = same_dn && std::fabs(double(fast) - ref) <= tol && std::fabs(double(g) - ref) <= tol &&
+                      std::fabs(double(fast) - double(g)) <= tol;
           }
         }
         expect_bits("nvfp4 q8 rounds, exact SiTU: fused == situ_rows", g_act, g_act_u);

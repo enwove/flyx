@@ -590,13 +590,14 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
     HybridScratchShape hybrid_scratch;
     const int rounds = nvfp4_rounds_of(o.kernels);
     const size_t granule = vmm_granularity();
-    auto mapped_hybrid_dtype = [&](int w, size_t hot) -> int {
-      const auto& src = weight(w);
-      const auto layout = expert_layout(src, o.packed_blocks);
-      if (layout.payload_bytes() < granule && hot) return 0;
-      if (layout.format == ExpertLayout::ggml_blocks) return src.activations == FLYX_ACT_Q8 ? src.t->dtype : 0;
-      if (layout.format == ExpertLayout::nvfp4 && rounds != kNvfp4RoundsMma)
-        return rounds == kNvfp4RoundsQ8 ? FLYX_DT_GGML_NVFP4 : FLYX_DT_NVFP4;
+    auto bound_hybrid_dtype = [&](const BoundExperts& bound, size_t hot) -> int {
+      if (!bound.layout.payload_bytes() || !bound.layout.scale_bytes()) return 0;
+      if (bound.layout.payload_bytes() < granule && hot) return 0;
+      const auto& src = weight(bound.weights.front());
+      if (bound.layout.format == ExpertLayout::ggml_blocks)
+        return (src.activations == FLYX_ACT_Q8 || src.activations == FLYX_ACT_MXFP8_Q8) ? src.t->dtype : 0;
+      if (bound.layout.format == ExpertLayout::nvfp4)
+        return rounds == kNvfp4RoundsQ8 ? FLYX_DT_GGML_NVFP4 : rounds == kNvfp4RoundsVec ? FLYX_DT_NVFP4 : 0;
       return 0;
     };
     for (int i = 0; i < d.n_blocks; ++i) {
@@ -610,17 +611,28 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
           plan.pageable_bytes =
               size_add(plan.pageable_bytes, n * (3 * sizeof(uint32_t) + 2 * sizeof(int) + 3 * sizeof(uint64_t)));
         }
-        // Hybrid input, per-worker row, and whole-expert scratch matching start_hybrid / HybridPool::reserve_scratch.
+        // Hybrid input, per-worker row, and whole-expert scratch matching start_hybrid / HybridPool::reserve_scratch
+        // over the bound expert matrices (bound_experts: stacked gate|up has projection 0 and combined payload bytes).
+        const auto bounds = bound_experts(d, f, o.packed_blocks);
+        const BoundExperts* gate_bound = nullptr;
+        const BoundExperts* up_bound = nullptr;
+        const BoundExperts* down_bound = nullptr;
+        for (const auto& b : bounds) {
+          if (b.projection == 0) gate_bound = &b;
+          else if (b.projection == 1) up_bound = &b;
+          else if (b.projection == 2) down_bound = &b;
+        }
+        const bool separate = f.separate_gate_up != 0;
         const bool base_act = f.act == FLYX_MOE_SITU || f.act == FLYX_MOE_SWIGLU;
         const bool biased = f.gate_b >= 0 || f.up_b >= 0 || f.down_b >= 0;
-        const int dtype = mapped_hybrid_dtype(first(f), hot);
-        const int up_dtype = f.gate_up < 0 ? mapped_hybrid_dtype(f.up, hot) : dtype;
+        const int dtype = gate_bound ? bound_hybrid_dtype(*gate_bound, hot) : 0;
+        const int up_dtype = separate ? (up_bound ? bound_hybrid_dtype(*up_bound, hot) : 0) : dtype;
         const int align = cold_fast_block_align(dtype);
         const int up_align = cold_fast_block_align(up_dtype);
         if (o.expert_hybrid >= 1 && base_act && !biased && cold_fast_dot_type(dtype) && align > 0 &&
             f.hidden > 0 && f.hidden % align == 0 && f.hidden <= kColdFastMaxK &&
-            (f.gate_up >= 0 || (cold_fast_dot_type(up_dtype) && up_align > 0 && f.hidden % up_align == 0 &&
-                                cold_fast_f32_input(up_dtype) == cold_fast_f32_input(dtype)))) {
+            (!separate || (cold_fast_dot_type(up_dtype) && up_align > 0 && f.hidden % up_align == 0 &&
+                           cold_fast_f32_input(up_dtype) == cold_fast_f32_input(dtype)))) {
           auto track_gu = [&](int dt) {
             if (cold_fast_f32_input(dt)) {
               hybrid_scratch.need_f32 = true;
@@ -633,9 +645,9 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
           };
           hybrid_scratch.max_K = std::max(hybrid_scratch.max_K, f.hidden);
           track_gu(dtype);
-          if (f.gate_up < 0) track_gu(up_dtype);
-          if (!cold_fast_f32_input(dtype) && (f.gate_up >= 0 || up_dtype == dtype)) {
-            const int down_dtype = mapped_hybrid_dtype(f.down, hot);
+          if (separate) track_gu(up_dtype);
+          if (!cold_fast_f32_input(dtype) && (!separate || up_dtype == dtype)) {
+            const int down_dtype = down_bound ? bound_hybrid_dtype(*down_bound, hot) : 0;
             const int down_align = cold_fast_block_align(down_dtype);
             if (cold_hybrid_down_type(down_dtype) && f.inter > 0 && down_align > 0 && f.inter % down_align == 0 &&
                 f.inter <= kColdFastMaxK) {
