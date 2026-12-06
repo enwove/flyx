@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // plan_record_json omits the selector's empty candidate fields
 // (top_candidates, rejected_candidates, wider_is_slower,
-// measured_time_differs_from_formula) so the default telemetry payload is
+// measured_time_diff) so the default telemetry payload is
 // unchanged while the load path has not wired the selector, and emits each
 // key once populated.
 #include <string>
@@ -22,14 +22,14 @@ int main() {
     check(full.find("top_candidates") == std::string::npos, "empty top_candidates emits no key (full)");
     check(full.find("rejected_candidates") == std::string::npos, "empty rejected_candidates emits no key (full)");
     check(full.find("wider_is_slower") == std::string::npos, "empty wider_is_slower emits no key (full)");
-    check(full.find("measured_time_differs_from_formula") == std::string::npos,
-          "empty measured_time_differs_from_formula emits no key (full)");
+    check(full.find("measured_time_diff") == std::string::npos,
+          "empty measured_time_diff emits no key (full)");
     const std::string compact = plan_record_json(r, true);
     check(compact.find("top_candidates") == std::string::npos, "empty top_candidates emits no key (compact)");
     check(compact.find("rejected_candidates") == std::string::npos, "empty rejected_candidates emits no key (compact)");
     check(compact.find("wider_is_slower") == std::string::npos, "empty wider_is_slower emits no key (compact)");
-    check(compact.find("measured_time_differs_from_formula") == std::string::npos,
-          "empty measured_time_differs_from_formula emits no key (compact)");
+    check(compact.find("measured_time_diff") == std::string::npos,
+          "empty measured_time_diff emits no key (compact)");
   }
 
   {  // Populated fields are emitted with their entries.
@@ -58,7 +58,7 @@ int main() {
     a.narrower_ms_per_row = 0.05;
     a.wider_ms_per_row = 0.06;
     r.wider_is_slower.push_back(a);
-    plan::MeasuredTimeDiffersFromFormula d;
+    plan::MeasuredTimeDiff d;
     d.scope = "prefill";
     d.candidate_id = "L0/E0/R1024";
     d.pass_pos = 0;
@@ -69,7 +69,7 @@ int main() {
     d.spread_ms = 0.5;
     d.sample_count = 4;
     d.has_verdict = true;
-    r.measured_time_differs_from_formula.push_back(d);
+    r.measured_time_diff.push_back(d);
     for (const bool compact : {false, true}) {
       const std::string j = plan_record_json(r, compact);
       check(j.find("\"top_candidates\"") != std::string::npos &&
@@ -82,9 +82,9 @@ int main() {
             "populated rejected_candidates is emitted with its reason");
       check(j.find("\"wider_is_slower\"") != std::string::npos,
             "populated wider_is_slower is emitted");
-      check(j.find("\"measured_time_differs_from_formula\"") != std::string::npos &&
+      check(j.find("\"measured_time_diff\"") != std::string::npos &&
                 j.find("attn_gpu") != std::string::npos && j.find("has_verdict") != std::string::npos,
-            "populated measured_time_differs_from_formula is emitted with its stage and verdict");
+            "populated measured_time_diff is emitted with its stage and verdict");
     }
   }
 

@@ -104,7 +104,7 @@ const MeasuredStageSample* find_sample(const SpeedTable& speed, const HardwareSp
     if (s.precision != stage.precision) continue;
     if (s.kernel.empty() || stage.kernel.empty()) continue;  // empty matches NOTHING
     if (s.kernel != stage.kernel) continue;
-    if (s.make_placement_id != pkey) continue;
+    if (s.placement_id != pkey) continue;
     if (s.timing_boundary.empty()) continue;  // never matches: refused
     if (s.timing_boundary != stage.stage_id) continue;
     if (!(s.min_context_pos <= ctx_lo && ctx_hi <= s.max_context_pos)) continue;
@@ -353,14 +353,14 @@ double stage_floor_ms(const interfaces::WorkStage& st, const HardwareSpecs& hw, 
 // bound. With < 2 samples there is no bound: only the ratio is reported.
 // With >= 2 samples outside the spread a verdict is emitted; inside the
 // spread nothing is emitted. Never changes ranking.
-void emit_formula_gap(std::vector<MeasuredTimeDiffersFromFormula>* out, const std::string& scope,
+void emit_measured_time_diff(std::vector<MeasuredTimeDiff>* out, const std::string& scope,
                       const std::string& cid, std::optional<int> pos, const std::string& stage,
                       double formula_ms, double measured_ms, int sample_count, double spread_ms) {
   if (!out) return;
   if (!(formula_ms > 0) || !(measured_ms > 0)) return;
   const double ratio = measured_ms / formula_ms;
   if (sample_count < 2) {
-    MeasuredTimeDiffersFromFormula d;
+    MeasuredTimeDiff d;
     d.scope = scope;
     d.candidate_id = cid;
     d.pass_pos = pos;
@@ -376,7 +376,7 @@ void emit_formula_gap(std::vector<MeasuredTimeDiffersFromFormula>* out, const st
   }
   const double spread = spread_ms > 0 ? spread_ms : 0;
   if (std::fabs(measured_ms - formula_ms) > spread) {
-    MeasuredTimeDiffersFromFormula d;
+    MeasuredTimeDiff d;
     d.scope = scope;
     d.candidate_id = cid;
     d.pass_pos = pos;
@@ -410,7 +410,7 @@ struct Scheduler {
   bool vertical = false;
   int last_chunk = 0;
   std::vector<WiderIsSlower>* wider = nullptr;
-  std::vector<MeasuredTimeDiffersFromFormula>* formula_gaps = nullptr;
+  std::vector<MeasuredTimeDiff>* measured_time_diffs = nullptr;
   bool ram_shared = true;  // unknown concurrent rate: one shared host-RAM timeline
   double ram_bandwidth = 0;  // numeric B_conc > 0 where known
 
@@ -723,7 +723,7 @@ struct Scheduler {
         formula_sum += f.ms;
       }
       if (formula_ok) {
-        emit_formula_gap(formula_gaps, *scope, *candidate_id, rep.ctx_lo, "layer:" + std::to_string(rep.layer),
+        emit_measured_time_diff(measured_time_diffs, *scope, *candidate_id, rep.ctx_lo, "layer:" + std::to_string(rep.layer),
                          formula_sum, sample->ms, sample->sample_count, sample->spread_ms);
       }
       return true;
@@ -755,7 +755,7 @@ struct Scheduler {
         // If the formula cannot be priced (an unrelated rate unknown), the
         // gap is skipped, never a refusal.
         if (formula.ok) {
-          emit_formula_gap(formula_gaps, *scope, *candidate_id, it.ctx_lo, st.stage_id, formula.ms, sample->ms,
+          emit_measured_time_diff(measured_time_diffs, *scope, *candidate_id, it.ctx_lo, st.stage_id, formula.ms, sample->ms,
                            sample->sample_count, sample->spread_ms);
         }
         dur = sample->ms;
@@ -919,7 +919,7 @@ const MeasuredStageSample* match_whole_layer(const SpeedTable& speed, const Hard
   (void)hw;
   for (const auto& s : speed.measured_stage_ms) {
     if (s.phase != phase) continue;
-    if (s.make_placement_id != pkey) continue;
+    if (s.placement_id != pkey) continue;
     if (s.timing_boundary.empty()) continue;  // whole-layer samples carry an explicit boundary
     if (s.kernel.empty()) continue;  // empty block kernel matches NOTHING
     if (s.covered_stages.size() < 2) continue;
@@ -1211,7 +1211,7 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const Placement& p
                         const std::optional<int>& buffer_count, const HardwareSpecs& hw,
                         const SpeedTable& speed, WorkPhase phase, const std::string& candidate_id,
                         const std::string& scope, int cpu_threads, std::vector<WiderIsSlower>* wider,
-                        std::vector<MeasuredTimeDiffersFromFormula>* formula_gaps) {
+                        std::vector<MeasuredTimeDiff>* measured_time_diffs) {
   PhasePrice out;
   if (chunks.empty()) {
     out.reason = "no layer work quoted for this phase";
@@ -1242,7 +1242,7 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const Placement& p
   sch.pkey = pkey;
   sch.cpu_threads = cpu_threads;
   sch.wider = wider;
-  sch.formula_gaps = formula_gaps;
+  sch.measured_time_diffs = measured_time_diffs;
   sch.vertical = vertical;
   sch.last_chunk = chunks.back().chunk;
   sch.ram_shared = !(hw.shared_ram_bytes_per_ms > 0);
@@ -1301,7 +1301,7 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const Placement& p
   // Multi-layer whole-pass samples only cross-check the priced finish: they
   // never replaced a stage, and a large gap is recorded for diagnosis.
   for (const auto& s : speed.measured_stage_ms) {
-    if (s.make_placement_id != pkey || !finite_positive(s.ms)) continue;
+    if (s.placement_id != pkey || !finite_positive(s.ms)) continue;
     if (s.phase != phase) continue;
     if (s.timing_boundary.empty() && s.covered_stages.size() >= 2) {
       bool used = false;
@@ -1319,8 +1319,8 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const Placement& p
       if (s.kernel.empty()) continue;
       // Whole-pass cross-check uses the measured spread, never a fixed 25%.
       if (s.sample_count < 2) {
-        if (formula_gaps && sched.ms > 0 && s.ms > 0) {
-          MeasuredTimeDiffersFromFormula d;
+        if (measured_time_diffs && sched.ms > 0 && s.ms > 0) {
+          MeasuredTimeDiff d;
           d.scope = scope;
           d.candidate_id = candidate_id;
           d.pass_pos = sch.phase_ctx;
@@ -1331,11 +1331,11 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const Placement& p
           d.spread_ms = s.spread_ms;
           d.sample_count = s.sample_count;
           d.has_verdict = false;
-          formula_gaps->push_back(std::move(d));
+          measured_time_diffs->push_back(std::move(d));
         }
       } else if (std::fabs(sched.ms - s.ms) > (s.spread_ms > 0 ? s.spread_ms : 0)) {
-        if (formula_gaps) {
-          MeasuredTimeDiffersFromFormula d;
+        if (measured_time_diffs) {
+          MeasuredTimeDiff d;
           d.scope = scope;
           d.candidate_id = candidate_id;
           d.pass_pos = sch.phase_ctx;
@@ -1346,7 +1346,7 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const Placement& p
           d.spread_ms = s.spread_ms;
           d.sample_count = s.sample_count;
           d.has_verdict = true;
-          formula_gaps->push_back(std::move(d));
+          measured_time_diffs->push_back(std::move(d));
         }
       }
     }
@@ -1579,7 +1579,7 @@ struct DecodePrice {
 PhasePrice price_prefill(const PhaseQuote& phase, const HardwareSpecs& hw, const SpeedTable& speed,
                           const std::string& candidate_id, int prompt_rows, int reused_prefix, int cpu_threads,
                           std::vector<WiderIsSlower>* wider,
-                          std::vector<MeasuredTimeDiffersFromFormula>* formula_gaps) {
+                          std::vector<MeasuredTimeDiff>* measured_time_diffs) {
   PhasePrice out;
   if (!phase.capacity_known) {
     out.reason = "unknown capacity: L2 quoted no fit for this phase";
@@ -1664,7 +1664,7 @@ PhasePrice price_prefill(const PhaseQuote& phase, const HardwareSpecs& hw, const
     chunks.push_back({pass.context_pos, pass.context_pos + pass.rows, pass.rows, &pass.layers, int(k)});
   }
   return price_chunks(chunks, phase.placement, phase.buffer_count, hw, speed, WorkPhase::prefill, candidate_id,
-                      "prefill", cpu_threads, wider, formula_gaps);
+                      "prefill", cpu_threads, wider, measured_time_diffs);
 }
 
 // Validates that decode intervals cover the EXACT decode span
@@ -1673,7 +1673,7 @@ PhasePrice price_prefill(const PhaseQuote& phase, const HardwareSpecs& hw, const
 DecodePrice price_decode(const PhaseQuote& phase, const HardwareSpecs& hw, const SpeedTable& speed,
                           const std::string& candidate_id, int remaining_decode_tokens, int decode_base,
                           int cpu_threads, std::vector<WiderIsSlower>* wider,
-                          std::vector<MeasuredTimeDiffersFromFormula>* formula_gaps) {
+                          std::vector<MeasuredTimeDiff>* measured_time_diffs) {
   DecodePrice out;
   if (remaining_decode_tokens <= 0) {
     out.ok = true;
@@ -1754,7 +1754,7 @@ DecodePrice price_decode(const PhaseQuote& phase, const HardwareSpecs& hw, const
     const DecodeIntervalQuote& iv = phase.decode_intervals[j];
     const ChunkView chunk{iv.context_begin, iv.context_end, iv.decode_rows, &iv.layers, int(j)};
     PhasePrice round = price_chunks({chunk}, phase.placement, phase.buffer_count, hw, speed, WorkPhase::decode,
-                                    candidate_id, "decode", cpu_threads, wider, formula_gaps);
+                                    candidate_id, "decode", cpu_threads, wider, measured_time_diffs);
     if (!round.ok) {
       out.reason = round.reason;
       return out;
@@ -1810,7 +1810,7 @@ SwitchSaving evaluate_switch(int remaining_tokens, double stay_ms, double switch
 
 std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<RejectedCandidate>* refused,
                                               std::vector<WiderIsSlower>* wider,
-                                              std::vector<MeasuredTimeDiffersFromFormula>* formula_gaps) {
+                                              std::vector<MeasuredTimeDiff>* measured_time_diffs) {
   auto refuse = [&](const std::string& id, const std::string& reason) {
     if (refused) refused->push_back({id, reason});
   };
@@ -1910,9 +1910,9 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
       has_estimates = has_estimates || s.has_estimates;
       all_proven = all_proven && s.proven;
     }
-    const size_t gaps_before_prefill = formula_gaps ? formula_gaps->size() : 0;
+    const size_t gaps_before_prefill = measured_time_diffs ? measured_time_diffs->size() : 0;
     PhasePrice pre = price_prefill(q.prefill, in.hardware, in.speed, q.candidate_id, in.workload.prompt_rows,
-                                   in.workload.reused_prefix, in.cpu_threads, wider, formula_gaps);
+                                   in.workload.reused_prefix, in.cpu_threads, wider, measured_time_diffs);
     if (!pre.ok) {
       refuse(id, pre.reason);
       continue;
@@ -1934,7 +1934,7 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
     if (decode_runs) {
       dec = price_decode(q.decode, in.hardware, in.speed, q.candidate_id, in.workload.remaining_decode_tokens,
                          in.workload.reused_prefix + in.workload.prompt_rows, in.cpu_threads, wider,
-                         formula_gaps);
+                         measured_time_diffs);
       if (!dec.ok) {
         refuse(id, dec.reason);
         continue;
@@ -2018,9 +2018,9 @@ std::vector<OffloadCandidate> rank_candidates(const RankInputs& in, std::vector<
     c.authorized_for_execution = quote_ok && routing_ok && all_proven && !has_estimates;
     // Any formula gap priced for this candidate marks it for diagnosis.
     // Marking never alters the order.
-    if (formula_gaps) {
-      for (size_t i = gaps_before_prefill; i < formula_gaps->size(); ++i) {
-        const auto& a = (*formula_gaps)[i];
+    if (measured_time_diffs) {
+      for (size_t i = gaps_before_prefill; i < measured_time_diffs->size(); ++i) {
+        const auto& a = (*measured_time_diffs)[i];
         if (a.candidate_id == q.candidate_id) {
           c.timing_looks_wrong = true;
           break;

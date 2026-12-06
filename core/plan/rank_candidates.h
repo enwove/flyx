@@ -219,11 +219,12 @@ struct WiderIsSlower {
   bool operator==(const WiderIsSlower&) const = default;
 };
 
-// Measured vs formula gap at the same width: the ranking uses the
-// measurement; the gap is recorded with the measured spread as the bound to
-// locate the slow step. Diagnosis only, never changes the order. With
-// < 2 samples there is no verdict: only the ratio is reported.
-struct MeasuredTimeDiffersFromFormula {
+// MeasuredTimeDiff: the measured time and the formula estimate at the same
+// width differ by more than the measured spread; it is a diagnosis only and
+// never changes the order. The ranking uses the measurement; the gap is
+// recorded with the measured spread as the bound to locate the slow step.
+// With < 2 samples there is no verdict: only the ratio is reported.
+struct MeasuredTimeDiff {
   std::string scope;
   std::string candidate_id;
   std::optional<int> pass_pos;
@@ -234,7 +235,7 @@ struct MeasuredTimeDiffersFromFormula {
   double spread_ms = 0;
   int sample_count = 0;
   bool has_verdict = false;  // true only where >= 2 samples and outside spread
-  bool operator==(const MeasuredTimeDiffersFromFormula&) const = default;
+  bool operator==(const MeasuredTimeDiff&) const = default;
 };
 
 // Everything one rank_candidates call prices. HardwareSpecs (uniform
@@ -261,7 +262,7 @@ struct RankInputs {
 std::vector<OffloadCandidate> rank_candidates(const RankInputs& in,
                                               std::vector<RejectedCandidate>* refused = nullptr,
                                               std::vector<WiderIsSlower>* wider = nullptr,
-                                              std::vector<MeasuredTimeDiffersFromFormula>* formula_gaps = nullptr);
+                                              std::vector<MeasuredTimeDiff>* measured_time_diffs = nullptr);
 
 // "Next stretch" anti-flap: switch only where the conservative net saving is
 // positive. incremental_return_ms excludes any return cost already inside

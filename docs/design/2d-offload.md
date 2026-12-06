@@ -47,7 +47,7 @@ covered by a pass with missing or empty stages refuses, never ranks at 0 ms.
 Standing rule (owner): reason from first principles. A measurement that
 contradicts the physical model is a defect to root-cause and fix, never a
 reason to fall back. `WiderIsSlower` (wider measured slower per row) and
-`MeasuredTimeDiffersFromFormula` (measured versus formula at the same width,
+`MeasuredTimeDiff` (measured versus formula at the same width,
 pending owner confirmation) are those defect signals. A measured time faster
 than the physical bus allows (`measured_ms < bytes / bus_rate`, or zero time
 for nonzero work) contradicts physics: the candidate refuses, never authorizes.
@@ -413,7 +413,7 @@ Types are `CamelCase`; fields, functions, and files are `snake_case`. No
 | `rows_per_expert` | Rows each expert serves in one pass |
 | `pick_candidate` | Microsecond winning-candidate lookup |
 | `wider_is_slower` | The wider pass measured slower per row (never formula gaps) |
-| `measured_time_differs_from_formula` (pending owner confirmation) | Measured versus formula at the same width with spread bound (no retreat or fallback) |
+| `measured_time_diff` | Measured versus formula at the same width with spread bound (no retreat or fallback) |
 
 Kept: `pcie_bytes_per_ms`, `disk_read_bytes_per_ms`, `BytesCountedBy`
 (`backend_formula` / `measurement` / `estimate`), `CandidateQuote`

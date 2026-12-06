@@ -44,7 +44,7 @@ enum class WorkPhase { prefill = 0, decode = 1 };
 struct MeasuredStageSample {
   WorkPhase phase = WorkPhase::prefill;
   flyx_dtype precision = FLYX_DT_BF16;
-  std::string make_placement_id;  // the placement id this measurement applies to
+  std::string placement_id;  // the placement id this measurement applies to
   interfaces::WorkStage::Device device = interfaces::WorkStage::Device::gpu;
   std::string kernel;  // block kernel identity (non-empty; empty matches nothing)
   int min_context_pos = 0;

@@ -297,7 +297,7 @@ plan::MeasuredStageSample stage_sample(interfaces::WorkStage::Device device, con
   s.precision = FLYX_DT_BF16;
   s.device = device;
   s.kernel = boundary;
-  s.make_placement_id = pkey;
+  s.placement_id = pkey;
   s.timing_boundary = boundary;
   s.min_context_pos = ctx_lo;
   s.max_context_pos = ctx_hi;
@@ -996,7 +996,7 @@ int main(int argc, char** argv) {
                                          interfaces::ColdExpertPath::gpu_reads_ram);
       in.candidates.push_back(make_quote("m", p, p, llama_passes(1, 256, 256, 5000, false), {}));
       std::vector<plan::WiderIsSlower> wider;
-      std::vector<plan::MeasuredTimeDiffersFromFormula> gaps;
+      std::vector<plan::MeasuredTimeDiff> gaps;
       auto ranked = plan::rank_candidates(in, nullptr, &wider, &gaps);
       return std::tuple(ranked, wider, gaps);
     };
@@ -1139,7 +1139,7 @@ int main(int argc, char** argv) {
       pass.layers = std::move(layers);
       in.candidates.push_back(make_quote("g", p, p, {std::move(pass)}, {}));
       std::vector<plan::WiderIsSlower> wider;
-      std::vector<plan::MeasuredTimeDiffersFromFormula> gaps;
+      std::vector<plan::MeasuredTimeDiff> gaps;
       const auto ranked = plan::rank_candidates(in, nullptr, &wider, &gaps);
       check(ranked.size() == 1, "(e) a matching sample prices even where the formula cannot");
       check(wider.empty() && gaps.empty(), "(e) the unpriceable formula gap is skipped, never a refusal");
@@ -2548,7 +2548,7 @@ int main(int argc, char** argv) {
     samp.precision = FLYX_DT_BF16;
     samp.device = interfaces::WorkStage::Device::gpu;
     samp.kernel = "";
-    samp.make_placement_id = pkey;
+    samp.placement_id = pkey;
     samp.timing_boundary = "x";
     samp.min_context_pos = 0;
     samp.max_context_pos = 4096;
@@ -2834,7 +2834,7 @@ int main(int argc, char** argv) {
       pass.rows = 64;
       pass.layers = {w};
       in.candidates.push_back(make_quote("gap", pp, pp, {std::move(pass)}, {}, 1, "qgap"));
-      std::vector<plan::MeasuredTimeDiffersFromFormula> gaps;
+      std::vector<plan::MeasuredTimeDiff> gaps;
       const auto ranked = plan::rank_candidates(in, nullptr, nullptr, &gaps);
       return std::pair(ranked, gaps);
     };

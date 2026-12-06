@@ -141,7 +141,7 @@ nlohmann::ordered_json timing_anomaly_json(const plan::WiderIsSlower& a) {
   return j;
 }
 
-nlohmann::ordered_json formula_gap_json(const plan::MeasuredTimeDiffersFromFormula& d) {
+nlohmann::ordered_json measured_time_diff_json(const plan::MeasuredTimeDiff& d) {
   nlohmann::ordered_json j{{"scope", d.scope},
                            {"stage_id", d.stage_id},
                            {"formula_ms", d.formula_ms},
@@ -742,9 +742,9 @@ std::string plan_record_text(const PlanRecord& r) {
                   static_cast<unsigned long long>(r.wider_is_slower.size()));
     s += buf;
   }
-  if (!r.measured_time_differs_from_formula.empty()) {
+  if (!r.measured_time_diff.empty()) {
     std::snprintf(buf, sizeof(buf), " | candidate formula gaps %llu",
-                  static_cast<unsigned long long>(r.measured_time_differs_from_formula.size()));
+                  static_cast<unsigned long long>(r.measured_time_diff.size()));
     s += buf;
   }
   return s;
@@ -810,7 +810,7 @@ std::string plan_record_json(const PlanRecord& r, bool compact) {
                   {"prompt_ms", p.prompt_ms}, {"memory_bytes", p.memory_bytes}, {"fits", p.fits}});
   j["prompt_plans"] = pp;
   // The selector's fields stay out of the default record until they carry
-  // data: empty top_candidates/rejected_candidates/wider_is_slower/measured_time_differs_from_formula
+  // data: empty top_candidates/rejected_candidates/wider_is_slower/measured_time_diff
   // emit no key, so the default telemetry payload is unchanged while the load path has not wired the selector.
   if (!r.top_candidates.empty()) {
     nlohmann::ordered_json candidates = nlohmann::ordered_json::array();
@@ -828,10 +828,10 @@ std::string plan_record_json(const PlanRecord& r, bool compact) {
     for (const auto& a : r.wider_is_slower) anomalies.push_back(timing_anomaly_json(a));
     j["wider_is_slower"] = anomalies;
   }
-  if (!r.measured_time_differs_from_formula.empty()) {
+  if (!r.measured_time_diff.empty()) {
     nlohmann::ordered_json gaps = nlohmann::ordered_json::array();
-    for (const auto& d : r.measured_time_differs_from_formula) gaps.push_back(formula_gap_json(d));
-    j["measured_time_differs_from_formula"] = gaps;
+    for (const auto& d : r.measured_time_diff) gaps.push_back(measured_time_diff_json(d));
+    j["measured_time_diff"] = gaps;
   }
   if (compact) {
     // The current placement, the pick, and each decode path's fastest feasible candidate.
