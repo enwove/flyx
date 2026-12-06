@@ -19,6 +19,41 @@
 
 namespace flyx::cuda {
 
+struct ExpertProfileLayer {
+  std::span<const uint64_t> scores;
+  size_t bytes_per_expert;
+  size_t resident;
+};
+
+inline std::vector<size_t> rank_profile_residency(std::span<const ExpertProfileLayer> layers, size_t budget,
+                                                  bool exact_layer_counts) {
+  std::vector<size_t> resident(layers.size());
+  if (exact_layer_counts) {
+    std::transform(layers.begin(), layers.end(), resident.begin(), [](const auto& layer) { return layer.resident; });
+    return resident;
+  }
+
+  struct Candidate {
+    size_t layer;
+    size_t bytes;
+    double density;
+  };
+  std::vector<Candidate> candidates;
+  for (size_t i = 0; i < layers.size(); ++i) {
+    const auto& layer = layers[i];
+    if (layer.bytes_per_expert)
+      for (const auto score : layer.scores)
+        candidates.push_back({i, layer.bytes_per_expert, double(score) / layer.bytes_per_expert});
+  }
+  std::stable_sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) { return a.density > b.density; });
+  for (const auto& candidate : candidates) {
+    if (candidate.bytes > budget) continue;
+    ++resident[candidate.layer];
+    budget -= candidate.bytes;
+  }
+  return resident;
+}
+
 template <typename Placements, typename Clear, typename Publish>
 void clear_calibration_routes(Placements& placements, Clear clear, Publish publish) {
   for (auto& [_, p] : placements) clear(p);
@@ -275,6 +310,87 @@ struct ExpertOrder {
       std::swap(slot[size_t(out)], slot[size_t(in)]);
     }
     return swaps;
+  }
+};
+
+// Per-expert router hit counters scoped strictly to the current (D, T) residency unit.
+// Resets accumulated unit counts (and baselines any un-zeroed live counters if supplied) whenever
+// the layer's logical resident expert set changes, so counts from earlier residencies never leak
+// into the new (D, T) unit or get reclassified by current residency.
+struct RouterHitUnitTracker {
+  explicit RouterHitUnitTracker(size_t n = 0)
+      : unit_hits(n, 0), baseline_live(n, 0), last_logical_resident(n, 0) {}
+
+  std::vector<uint64_t> unit_hits;
+  std::vector<uint64_t> baseline_live;
+  std::vector<uint8_t> last_logical_resident;
+  bool residency_initialized = false;
+  uint64_t unit_epoch = 0;
+
+  void record_drained(size_t expert, uint64_t drained_total) {
+    if (expert >= unit_hits.size()) return;
+    const uint64_t base = baseline_live[expert];
+    const uint64_t delta = drained_total > base ? drained_total - base : 0;
+    unit_hits[expert] += delta;
+    baseline_live[expert] = 0;
+  }
+
+  bool needs_residency_reset(const std::vector<uint8_t>& logical_resident) const {
+    return logical_resident.size() != unit_hits.size() ||
+           (residency_initialized && logical_resident != last_logical_resident);
+  }
+
+  bool on_residency_published(const std::vector<uint8_t>& logical_resident,
+                              const std::vector<uint64_t>* live_total = nullptr) {
+    if (logical_resident.size() != unit_hits.size()) {
+      unit_hits.assign(logical_resident.size(), 0);
+      baseline_live.assign(logical_resident.size(), 0);
+      if (live_total && live_total->size() == baseline_live.size()) baseline_live = *live_total;
+      last_logical_resident = logical_resident;
+      residency_initialized = true;
+      ++unit_epoch;
+      return true;
+    }
+    if (!residency_initialized) {
+      last_logical_resident = logical_resident;
+      residency_initialized = true;
+      return false;
+    }
+    if (logical_resident == last_logical_resident) return false;
+    last_logical_resident = logical_resident;
+    std::fill(unit_hits.begin(), unit_hits.end(), 0);
+    if (live_total && live_total->size() == baseline_live.size()) {
+      baseline_live = *live_total;
+    } else {
+      std::fill(baseline_live.begin(), baseline_live.end(), 0);
+    }
+    ++unit_epoch;
+    return true;
+  }
+
+  template <class IsSlotResident>
+  int summarize(const std::vector<int>& slot_of_expert, const uint32_t* live_a, const uint32_t* live_b,
+                IsSlotResident&& is_slot_resident, uint64_t* out_distinct, uint64_t* out_rows,
+                uint64_t* per_expert, int32_t n_per_expert) const {
+    const int n = int(unit_hits.size());
+    if (int(slot_of_expert.size()) != n) return -1;
+    uint64_t distinct = 0, cold_rows = 0;
+    for (int e = 0; e < n; ++e) {
+      const uint64_t raw_live = (live_a ? uint64_t(live_a[size_t(e)]) : 0) +
+                                (live_b ? uint64_t(live_b[size_t(e)]) : 0);
+      const uint64_t base = baseline_live[size_t(e)];
+      const uint64_t live_delta = raw_live > base ? raw_live - base : 0;
+      const uint64_t hits_e = unit_hits[size_t(e)] + live_delta;
+      if (per_expert && e < n_per_expert) per_expert[e] = hits_e;
+      const int slot = slot_of_expert[size_t(e)];
+      if (slot >= 0 && slot < n && !is_slot_resident(size_t(slot)) && hits_e > 0) {
+        ++distinct;
+        cold_rows += hits_e;
+      }
+    }
+    if (out_distinct) *out_distinct = distinct;
+    if (out_rows) *out_rows = cold_rows;
+    return 0;
   }
 };
 

@@ -1205,11 +1205,13 @@ void flyx_seq::release_host_pages() {
 }
 
 flyx_seq::Tiered flyx_seq::tiered_alloc(size_t positions, size_t row, int role, int parity, int scale_floats,
-                                        bool pageable, int ring_tail, bool even_dev) {
+                                        bool pageable, int ring_tail, bool even_dev, int cache_dev_pos) {
   Tiered t;
+  const int dev_pos_req = cache_dev_pos >= 0 ? cache_dev_pos : device_positions;
   const size_t want = positions * row;
-  if (device_positions < 0 || size_t(device_positions) >= positions) {
+  if (dev_pos_req < 0 || size_t(dev_pos_req) >= positions) {
     t.at = alloc<uint8_t>(want);
+    t.device_rows = int(std::min<size_t>(positions, INT32_MAX));
     return t;
   }
   const Vmm& v = vmm();
@@ -1219,14 +1221,11 @@ flyx_seq::Tiered flyx_seq::tiered_alloc(size_t positions, size_t row, int role, 
   // Strata pageable layers require an even device_rows split so no Strata pair straddles device and pageable RAM;
   // enforcing the same even rounding for all page-eligible layers keeps device_positions and staging slots identical
   // across pinned and pageable layers in hybrid auto mode.
-  // alloc_state asks every cache for positions that are whole rows here (tiered_device_positions), so K and V of a
-  // layer, and every layer, get the same device_rows.
-  const size_t dev = tiered_device_bytes(device_positions, row, v.gran, pageable || even_dev);
+  const size_t dev = tiered_device_bytes(dev_pos_req, row, v.gran, pageable || even_dev);
   const size_t host = total - dev;
   t.device_rows = int(dev / row);
-  // The staging the view's rest maps: one for the caches of a role, size and parity, which attentions read in turn,
-  // in the pool (pool_finish).  As large as the host part; with strata attention, stage_window positions and what a
-  // round reading the caches reaches.
+  // The staging the view's rest maps: one for the caches of a role, size, parity, and split boundary, which attentions
+  // read in turn, in the pool (pool_finish).
   size_t stage = host, held = host / row;  // the staging's bytes, and the positions past the device part it holds
   if (stage_window > 0) {
     const long long want_w = std::max<long long>(stage_window, (long long)stage_reach - t.device_rows);
@@ -1236,7 +1235,9 @@ flyx_seq::Tiered flyx_seq::tiered_alloc(size_t positions, size_t row, int role, 
   t.stage_rows = int(std::min<size_t>(held, INT32_MAX));
   int slot = -1;
   for (size_t i = 0; i < staging.size(); ++i)
-    if (staging[i].role == role && staging[i].bytes == stage && staging[i].parity == parity) slot = int(i);
+    if (staging[i].role == role && staging[i].bytes == stage && staging[i].parity == parity &&
+        staging[i].device_rows == t.device_rows)
+      slot = int(i);
   if (slot < 0) {
     slot = int(staging.size());
     staging.push_back({role, parity, stage, staging_bytes, row, t.device_rows});
@@ -1258,7 +1259,7 @@ flyx_seq::Tiered flyx_seq::tiered_alloc(size_t positions, size_t row, int role, 
     t.page = static_cast<uint8_t*>(pageable_alloc_raw(host_want));
     const size_t ring_bytes = size_t(ring_tail) * row;
     const size_t ring_vmm_bytes = size_t(ring_tail + ring_pad) * row;
-    device_positions = std::min(device_positions, t.device_rows);
+    if (cache_dev_pos < 0) device_positions = std::min(device_positions, t.device_rows);
     if (dry) {
       if (dev == 0) {
         t.at = alloc<uint8_t>(ring_bytes);
@@ -1309,7 +1310,7 @@ flyx_seq::Tiered flyx_seq::tiered_alloc(size_t positions, size_t row, int role, 
     return t;
   }
 
-  device_positions = std::min(device_positions, t.device_rows);  // what every cache keeps on the device, at most
+  if (cache_dev_pos < 0) device_positions = std::min(device_positions, t.device_rows);  // what every cache keeps on the device, at most
   if (dry) {
     dry_bytes += dev;
     dry_host_bytes += host;

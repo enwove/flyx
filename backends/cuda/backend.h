@@ -323,6 +323,7 @@ struct BackendOptions {
   bool expert_cpu_refused = false;  // resolve_expert_path refused the CPU path (host/commit guard or pinned budget)
   std::string expert_cpu_refusal;
   bool expert_direct_given = false, expert_hybrid_given = false;
+  std::vector<int32_t> layer_gpu_experts;  // exact-load target layer counts; empty uses the scalar cap
   int gpu_experts = INT_MAX;  // resident expert IDs [0, gpu_experts) at each MoE layer
   bool packed_blocks = true;     // blocks=bf16 clears it
   int hc_quant = 0;              // hc_quant=0 (off, default), 1 (force Q8_0), auto (-1: Q8_0 on quantized models)
@@ -1080,6 +1081,7 @@ struct flyx_bmodel : ModelAllocations {
   flyx::cuda::RowBufs prefill_bufs;  // shared by every session's prefill
   // The prefill buffers' layer-major layout (option prefill_layer_major): sub_rows 0 where passes run as one.
   flyx::cuda::LayerMajor layer_major;
+  bool prefill_lm_active = false;  // true when shared prefill_bufs currently hold layer-major banks
   const char* layer_major_model_refusal = nullptr;  // the offload planner's descriptor check
   std::vector<void*> prefill_allocs;
   std::shared_ptr<flyx::cuda::VmmSlab> prefill_slab;  // VMM backing when available (shared with strata pools)
@@ -1140,6 +1142,7 @@ struct flyx_bmodel : ModelAllocations {
   // Round graphs captured and instantiated, and the seconds they took (plan_facts: a switch's recapture).
   std::atomic<uint64_t> graph_captures{0}, graph_capture_ns{0};
   std::atomic<uint64_t> plan_epoch{0};  // the last plan plan_apply applied (ABI 64)
+  std::atomic<uint64_t> opened_epoch{0};  // ABI 90: backend-owned monotonic epoch assigned on open / residency change
   // Cached machine rates and key for plan_facts(): populated once per model so per-request calls do not re-probe.
   std::mutex plan_rates_mu;
   bool plan_rates_ready = false;
@@ -1699,6 +1702,9 @@ struct flyx_seq {
   // device part is shorter than the context are address ranges mapped from both (tiered_alloc), each with a view
   // whose rest is a device staging the caches of its role share (an attention reads one layer's at a time).
   int device_positions = INT32_MAX;
+  // ABI 90: optional per-cache boundaries overriding the scalar `device_positions` / `copy_host` when non-empty.
+  std::vector<int> device_positions_per_cache;
+  std::vector<int> copy_host_per_cache;
   // How a round's attention reads the K/V (flyx_seq_layout::method): FLYX_KV_STRATA keeps a low-bit copy of every
   // position of the caches in tiers, `kv_bits` a value, and reads it with strata attention.
   int kv_method = FLYX_KV_READ_ALL, kv_bits = 0;
@@ -1808,7 +1814,7 @@ struct flyx_seq {
     float* scales = nullptr;  // its staging's scales (scale_floats a position: FP8's KV heads; 0: none)
   };
   Tiered tiered_alloc(size_t positions, size_t row, int role, int parity, int scale_floats, bool pageable = false,
-                      int ring_tail = 0, bool even_dev = false);
+                      int ring_tail = 0, bool even_dev = false, int cache_dev_pos = -1);
   // Hybrid WDDM pinned + pageable host K/V overflow (runtime/tiers.cpp, runtime/state.cpp).
   uint64_t pinned_budget = UINT64_MAX;  // sampled once per seq_size / seq_new_in so dry-run & real build agree
   size_t page_spill_vram = 0;           // extra VRAM headroom reserved in seq_size() for WDDM spill
@@ -2137,11 +2143,17 @@ struct Pass {
 };
 
 // loader/bind.cpp: blocks and the state table from the description's tables; uploads the weights.
-void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times = nullptr);
+void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times = nullptr,
+          std::optional<uint64_t> free_pinned_ram_bytes = std::nullopt);
 // Resolve placement from the representation the loader uploads. Optionally report resident bytes and vision weights.
 int resolve_vision_device(const flyx_model_desc& desc, const BackendOptions& opt, uint64_t free_vram,
                           uint64_t* resident_bytes, std::vector<char>* vision_weights = nullptr);
 // Pre-flight device memory estimate (ABI 48: flyx_backend_api::estimate_load).
+int estimate_load_layout(const flyx_model_desc* desc, const flyx_open_layout_options* opts, uint64_t free_vram,
+                         uint64_t total_vram, flyx_load_estimate* out, flyx_dense_stream_estimate* dense);
+int estimate_load_layout_with_pinned_room(const flyx_model_desc* desc, const flyx_open_layout_options* opts,
+                                         uint64_t free_vram, uint64_t total_vram, uint64_t free_pinned_ram_bytes,
+                                         flyx_load_estimate* out, flyx_dense_stream_estimate* dense);
 int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, uint64_t free_vram,
                   uint64_t total_vram, flyx_load_estimate* out);
 // The estimate's memo of which float matrices keep a float32 copy (lin_f32), emptied when a model closes.
@@ -2201,7 +2213,8 @@ int max_drafts(const Block& drafter);  // most drafts a round of this drafter ca
 // Grown where they hold fewer; with VMM also shrunk where no plan alive is wider (their memory then the device's again,
 // beyond what a session's strata pool still maps of the old slab).  Lowering and freeing happen at quiescence: no pass
 // runs on the buffers then.
-int ensure_prefill_rows(flyx_bmodel* m, int rows);
+int ensure_prefill_rows(flyx_bmodel* m, int rows, std::optional<bool> force_layer_major = std::nullopt);
+bool layer_major_model_takes(flyx_bmodel* m, std::string* why = nullptr);
 // Whether the model's prefill passes may run layer-major (option prefill_layer_major, LayerMajor): no, with why, where
 // a pass stages nothing (every weight resident), for a prefill alignment above 1 (GDN's intra-pass snapshots), a bf16
 // residual, or blocks whose row buffers carried from node to node it does not lay out (hyper-connections, PLE, MTP,

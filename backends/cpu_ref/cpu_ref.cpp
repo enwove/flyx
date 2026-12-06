@@ -9,6 +9,7 @@
 // round, so rollback inside the window is a fold.  Slow by design; used for
 // tests and as the ground truth for kernels.
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -80,6 +81,7 @@ struct RefModel {
   // backend names them for a model whose kernels load on their first launch; none without it, there being nothing to
   // load here.
   std::vector<int32_t> warm_prefill;
+  uint64_t placement_epoch = 0;  // ABI 90: backend-owned monotonic epoch assigned at open_model
   mutable std::unordered_map<std::string, double> profile_ms;
   mutable std::mutex mu;  // cache and profile_ms: sessions may run on several threads
 
@@ -1996,8 +1998,10 @@ inline RefSeq* as_s(flyx_seq* p) { return reinterpret_cast<RefSeq*>(p); }
 inline const RefSeq* as_s(const flyx_seq* p) { return reinterpret_cast<const RefSeq*>(p); }
 
 int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out) {
+  static std::atomic<uint64_t> g_placement_epoch{0};
   auto m = std::make_unique<RefModel>();
   if (!read_options(opts ? opts->options : nullptr, m.get())) return -1;
+  m->placement_epoch = g_placement_epoch.fetch_add(1, std::memory_order_relaxed) + 1;
   m->hidden = desc->hidden;
   m->vocab = desc->vocab;
   m->blocks.assign(desc->blocks, desc->blocks + desc->n_blocks);
@@ -2410,6 +2414,12 @@ void close_model(flyx_bmodel* m) { delete as_m(m); }
 
 int lower(flyx_bmodel* bm, const flyx_program* prog, flyx_plan** out) {
   if (prog->n_checkpoints > 0) return fail("adaptive rounds: not in this backend");
+  // ABI 90 (PR 4): the program names the exact path; cpu_ref computes the same bits on every path, so it
+  // accepts any in-range value and never auto-chooses (zero decisions). Out-of-range values are refused.
+  if (prog->cold_path < FLYX_PROGRAM_COLD_AUTO || prog->cold_path > FLYX_PROGRAM_COLD_CPU)
+    return fail("lower: no such cold_path");
+  if (prog->order < FLYX_PROGRAM_ORDER_AUTO || prog->order > FLYX_PROGRAM_ORDER_LAYER_BY_LAYER)
+    return fail("lower: no such order");
   RefModel* m = as_m(bm);
   if (prog->phase == FLYX_PHASE_VISION) {
     if (prog->max_rows < 1 || prog->n_nodes < 1 || !prog->nodes) return fail("vision program: empty");
@@ -3089,9 +3099,24 @@ int seq_bytes(flyx_bmodel*, int32_t, uint64_t* out) {
 // Host memory only: a layout places nothing; every position exact, with FLYX_KV_AUTO too (0066).
 // A layout this backend reads: every position exact, so FLYX_KV_AUTO's switch is never reached, whatever the layout's
 // strata_from asks (ABI 60), though one it does not define is refused as the CUDA backend refuses it.
+// ABI 90 per-cache residency: cpu_ref keeps every position the same way, so per-cache arrays are accepted only
+// where every entry equals the scalar (the old planner's single boundary); differing per-cache boundaries are
+// refused rather than guessed.
+bool per_cache_matches_scalar(const int32_t* arr, int32_t n, int32_t scalar) {
+  if (n <= 0 || !arr) return true;  // 0/NULL: scalar broadcast (old path)
+  for (int32_t i = 0; i < n; ++i)
+    if (arr[i] != scalar) return false;
+  return true;
+}
 bool readable(const flyx_seq_layout* layout) {
-  return layout && (layout->method == FLYX_KV_READ_ALL || layout->method == FLYX_KV_AUTO) &&
-         layout->strata_from >= FLYX_STRATA_ADVISE;
+  if (!layout || !((layout->method == FLYX_KV_READ_ALL || layout->method == FLYX_KV_AUTO) &&
+                   layout->strata_from >= FLYX_STRATA_ADVISE))
+    return false;
+  if (!per_cache_matches_scalar(layout->device_positions_per_cache, layout->n_device_positions,
+                                layout->device_positions))
+    return false;
+  if (!per_cache_matches_scalar(layout->copy_host_per_cache, layout->n_copy_host, layout->copy_host)) return false;
+  return true;
 }
 
 int seq_new_in(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** out) {
@@ -3102,6 +3127,11 @@ int seq_new_in(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** out) {
 int seq_size(flyx_bmodel*, const flyx_seq_layout* layout, flyx_seq_size* out) {
   *out = {};
   if (layout && layout->strata_from < FLYX_STRATA_ADVISE) return fail("seq_size: no such FLYX_KV_AUTO switch");
+  if (layout &&
+      (!per_cache_matches_scalar(layout->device_positions_per_cache, layout->n_device_positions,
+                                 layout->device_positions) ||
+       !per_cache_matches_scalar(layout->copy_host_per_cache, layout->n_copy_host, layout->copy_host)))
+    return fail("seq_size: per-cache boundaries this backend does not place");
   out->device_positions = layout ? layout->max_ctx : 0;
   out->strata_from = out->device_positions;
   return 0;
@@ -3322,6 +3352,100 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
 void* host_alloc(uint64_t) { return nullptr; }
 void host_free(void*) {}
 
+// Per-layer residency observation (ABI 90): maps 0-based target layer index to its target blocks
+// (excluding MTP sub-blocks, PLE, vision, and drafter blocks) and verifies every weight tensor of
+// that exact layer is loaded in RefModel::W.
+int layer_ready(flyx_bmodel* bm, int32_t layer) {
+  if (!bm || layer < 0) return 0;
+  const RefModel* m = as_m(bm);
+  std::unordered_set<int> draft_blocks;
+  for (const flyx_block& b : m->blocks) {
+    if (b.kind == FLYX_BLOCK_MTP) {
+      if (b.mtp.attn >= 0) draft_blocks.insert(b.mtp.attn);
+      if (b.mtp.mlp >= 0) draft_blocks.insert(b.mtp.mlp);
+    }
+  }
+  std::vector<std::vector<int>> target_layers;
+  bool expecting_ffn = false;
+  for (int i = 0; i < int(m->blocks.size()); ++i) {
+    if (draft_blocks.count(i)) continue;
+    const flyx_block& b = m->blocks[size_t(i)];
+    if (b.kind == FLYX_BLOCK_ATTN || b.kind == FLYX_BLOCK_GDN || b.kind == FLYX_BLOCK_REL_ATTN) {
+      target_layers.push_back({i});
+      expecting_ffn = true;
+    } else if (b.kind == FLYX_BLOCK_MLP || b.kind == FLYX_BLOCK_MOE) {
+      if (expecting_ffn && !target_layers.empty()) {
+        target_layers.back().push_back(i);
+        expecting_ffn = false;
+      } else {
+        target_layers.push_back({i});
+      }
+    }
+  }
+  if (layer >= int(target_layers.size())) return 0;
+  auto weight_present = [&](int idx) -> bool {
+    if (idx < 0 || idx >= int(m->W.size())) return false;
+    const flyx_tensor_view* tv = m->W[size_t(idx)];
+    return tv != nullptr && tv->data != nullptr;
+  };
+  auto opt_weight_ok = [&](int idx) -> bool { return idx < 0 || weight_present(idx); };
+  for (int bi : target_layers[size_t(layer)]) {
+    const flyx_block& b = m->blocks[size_t(bi)];
+    if (b.kind == FLYX_BLOCK_ATTN) {
+      if (!weight_present(b.attn.q) || !weight_present(b.attn.k) || !weight_present(b.attn.v) ||
+          !weight_present(b.attn.o) || !opt_weight_ok(b.attn.norm.w) || !opt_weight_ok(b.attn.q_norm.w) ||
+          !opt_weight_ok(b.attn.k_norm.w))
+        return 0;
+    } else if (b.kind == FLYX_BLOCK_GDN) {
+      if (!weight_present(b.gdn.qkv) || !weight_present(b.gdn.z) || !weight_present(b.gdn.b) ||
+          !weight_present(b.gdn.a) || !weight_present(b.gdn.out) || !weight_present(b.gdn.conv_w) ||
+          !weight_present(b.gdn.A_log) || !opt_weight_ok(b.gdn.dt_bias) || !opt_weight_ok(b.gdn.norm.w) ||
+          !opt_weight_ok(b.gdn.out_norm.w))
+        return 0;
+    } else if (b.kind == FLYX_BLOCK_REL_ATTN) {
+      if (!weight_present(b.rel_attn.q) || !weight_present(b.rel_attn.k) || !weight_present(b.rel_attn.v) ||
+          !weight_present(b.rel_attn.o))
+        return 0;
+    } else if (b.kind == FLYX_BLOCK_MLP) {
+      if (!weight_present(b.mlp.gate) || !weight_present(b.mlp.up) || !weight_present(b.mlp.down) ||
+          !opt_weight_ok(b.mlp.norm.w))
+        return 0;
+    } else if (b.kind == FLYX_BLOCK_MOE) {
+      if (!weight_present(b.moe.router) || !weight_present(b.moe.down) || !opt_weight_ok(b.moe.norm.w)) return 0;
+      if (b.moe.gate_up >= 0) {
+        if (!weight_present(b.moe.gate_up)) return 0;
+      } else {
+        if (!weight_present(b.moe.gate) || !weight_present(b.moe.up)) return 0;
+      }
+    }
+  }
+  return 1;
+}
+
+// ABI 90 (PR 4) read-only observation hooks: cpu_ref keeps every weight in host RAM, so a host copy always
+// exists (eviction is 0 bytes); it tracks no router hits, so router_hits reports unknown (never guessed).
+int expert_host_copy(flyx_bmodel* bm, int32_t layer, int32_t expert) {
+  if (!bm || layer < 0 || expert < 0) return -1;
+  return 1;
+}
+
+int router_hits(flyx_bmodel*, int32_t, uint64_t*, uint64_t*, uint64_t*, int32_t) { return -1; }
+
+// Authoritative post-open placement observation (ABI 90): cpu_ref is host-only
+// (0 device-resident layers/experts, 0 device weight bytes, pass-by-pass order).
+int opened_placement(flyx_bmodel* bm, flyx_opened_placement* out) {
+  if (!bm || !out) return fail("opened_placement: null model or output");
+  const RefModel* m = as_m(bm);
+  *out = {};
+  out->gpu_layers = 0;
+  out->gpu_experts_per_layer = 0;
+  out->prefill_order = FLYX_OBSERVED_ORDER_PASS_BY_PASS;
+  out->cold_path = FLYX_OBSERVED_COLD_GPU_READS_RAM;
+  out->device_weight_bytes = 0;
+  out->placement_epoch = m->placement_epoch;
+  return 0;
+}
+
 const flyx_backend_api kApi = {
     FLYX_BACKEND_ABI_VERSION, sizeof(flyx_backend_api), "cpu_ref",
     probe, open_model, close_model, lower, plan_free, seq_new, seq_free,
@@ -3353,6 +3477,10 @@ const flyx_backend_api kApi = {
     nullptr,  // host_pinned: it pins no memory for a device
     warm_prefill_rows,
     nullptr,  // free_pinned_ram_bytes: CPU reference reports no pinned room (unknown)
+    layer_ready,
+    opened_placement,
+    expert_host_copy,
+    router_hits,
 };
 
 }  // namespace

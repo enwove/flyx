@@ -15,6 +15,8 @@
 #include "backends/cuda/runtime/host_link.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
+#include "backends/cuda/runtime/offload/layer_ring.h"
+#include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "backends/cuda/regions/layers.h"
 #include "core/interfaces/memory_policy.h"
 
@@ -26,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <unordered_set>
 #include <vector>
 
 namespace flyx::cuda {
@@ -1381,7 +1384,9 @@ void settle_rows(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint64_
                             std::min(FLYX_MAX_WIDE_ROWS, block<DvBlock>(m, m->dv_block).tree_width + 1));
 }
 
-int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out) {
+static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out,
+                           const flyx_open_layout_options* exact,
+                           std::optional<uint64_t> free_pinned_ram_bytes = std::nullopt) {
   struct ForgetOnFail {
     bool armed = true;
     ~ForgetOnFail() {
@@ -1419,6 +1424,10 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     }
     if (!resolve_options(opts ? opts->options : nullptr, &resolved, &err)) return fail("options: " + err);
     if (!apply_weight_caps(opts, &resolved)) return fail("GPU residency cap exceeds INT_MAX");
+    if (exact && exact->n_layer_gpu_experts) {
+      if (!exact->layer_gpu_experts) return fail("missing exact layer expert counts");
+      resolved.layer_gpu_experts.assign(exact->layer_gpu_experts, exact->layer_gpu_experts + exact->n_layer_gpu_experts);
+    }
     // Draft-only experts held in fewer bits: everything below (the estimate, the plan, bind) reads their new views.
     try {
       auto de = std::make_shared<DraftExperts>();
@@ -1477,7 +1486,13 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
             free_b = total_b = 0;
           }
           flyx_load_estimate estimate{};
-          if (const int rc = estimate_load(desc, opts, free_b, total_b, &estimate); rc != 0) return rc;
+          flyx_dense_stream_estimate dense{};
+          const int rc = exact && free_pinned_ram_bytes
+                             ? estimate_load_layout_with_pinned_room(desc, exact, free_b, total_b,
+                                                                     *free_pinned_ram_bytes, &estimate, &dense)
+                             : exact ? estimate_load_layout(desc, exact, free_b, total_b, &estimate, &dense)
+                                     : estimate_load(desc, opts, free_b, total_b, &estimate);
+          if (rc != 0) return rc;
           ple_placement = estimate.ple_placement;
         }
         ple_hot_bytes = opts ? opts->ple_hot_bytes : 0;
@@ -1548,7 +1563,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         ~Reads() { m->file_reads = nullptr; }
       } reads{m.get()};
       m->file_reads = opts ? opts->file_reads : nullptr;
-      bind(m.get(), *desc, &load_times);
+      bind(m.get(), *desc, &load_times, free_pinned_ram_bytes);
     }
     t[2] = load_clock();
     if (m->verbose)  // the bf16 residual (residual16): a stack of W4A4 residual adds and no adapters
@@ -1646,10 +1661,27 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
                  t[5] - t[0], t[1] - t[0], t[2] - t[1], L.file_bytes / 1e9, L.pack_s, L.copy_s, L.read_s, t[3] - t[2],
                  t[4] - t[3], t[5] - t[4]);
   }
+  static std::atomic<uint64_t> g_opened_epoch{0};
+  m->opened_epoch.store(g_opened_epoch.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
   note_open_model(m.get(), true);
   *out = m.release();
   forget_on_fail.armed = false;
   return 0;
+}
+
+int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out) {
+  return open_model_impl(desc, opts, out, nullptr);
+}
+
+int open_layout(const flyx_model_desc* desc, const flyx_open_layout_options* opts, flyx_bmodel** out) {
+  if (!opts) return fail("open_layout: missing options");
+  return open_model_impl(desc, &opts->open, out, opts);
+}
+
+int open_layout_with_pinned_room(const flyx_model_desc* desc, const flyx_open_layout_options* opts,
+                                 uint64_t free_pinned_ram_bytes, flyx_bmodel** out) {
+  if (!opts) return fail("open_layout_with_pinned_room: missing options");
+  return open_model_impl(desc, &opts->open, out, opts, free_pinned_ram_bytes);
 }
 
 void close_model(flyx_bmodel* m) {
@@ -1876,6 +1908,222 @@ int measure_qsa_fetch(int k_row_bytes, int v_row_bytes, int lane_bytes, int grou
   return status ? *status : fail("qsa_fetch_rate: could not select the CUDA device");
 }
 
+// Per-layer residency/staging observation (ABI 90): checks that target layer `layer`
+// is bound with resident device weights or staged offload backing on the open model.
+std::vector<std::vector<int>> collect_target_layers(const flyx_bmodel* m) {
+  std::unordered_set<int> draft_blocks;
+  for (const Block& blk : m->blocks) {
+    if (const auto* mtp = std::get_if<MtpBlock>(&blk)) {
+      if (mtp->attn >= 0) draft_blocks.insert(mtp->attn);
+      if (mtp->mlp >= 0) draft_blocks.insert(mtp->mlp);
+    }
+  }
+  std::vector<std::vector<int>> target_layers;
+  bool expecting_ffn = false;
+  for (int i = 0; i < int(m->blocks.size()); ++i) {
+    if (draft_blocks.count(i)) continue;
+    const Block& blk = m->blocks[size_t(i)];
+    if (std::holds_alternative<AttnBlock>(blk) || std::holds_alternative<GdnBlock>(blk) ||
+        std::holds_alternative<RelAttnBlock>(blk)) {
+      target_layers.push_back({i});
+      expecting_ffn = true;
+    } else if (std::holds_alternative<MlpBlock>(blk) || std::holds_alternative<MoeBlock>(blk)) {
+      if (expecting_ffn && !target_layers.empty()) {
+        target_layers.back().push_back(i);
+        expecting_ffn = false;
+      } else {
+        target_layers.push_back({i});
+      }
+    }
+  }
+  return target_layers;
+}
+
+int layer_ready(flyx_bmodel* m, int32_t layer) {
+  if (!m || layer < 0) return 0;
+  if (device_lost()) return fail_device_lost();
+  const std::vector<std::vector<int>> target_layers = collect_target_layers(m);
+  if (layer >= int(target_layers.size())) return 0;
+  auto lin_ready = [](const Lin& l) { return l.w != nullptr || l.q != nullptr || l.packed(); };
+  auto exp_ready = [](const ExpertMat& e) { return e.w != nullptr || e.q != nullptr || e.packed(); };
+  auto offloaded_node_ready = [&](int bi) {
+    return m->offload && m->offload->layers() && m->offload->layers()->wraps_node(size_t(bi));
+  };
+  for (int bi : target_layers[size_t(layer)]) {
+    if (offloaded_node_ready(bi)) continue;
+    const Block& blk = m->blocks[size_t(bi)];
+    if (const auto* a = std::get_if<AttnBlock>(&blk)) {
+      if (!lin_ready(a->w_in) || !lin_ready(a->w_out)) return 0;
+    } else if (const auto* g = std::get_if<GdnBlock>(&blk)) {
+      if (!lin_ready(g->w_in) || !lin_ready(g->w_out)) return 0;
+    } else if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
+      const bool q_ok = r->stacked_qgr ? lin_ready(r->w_qgr) : lin_ready(r->w_q);
+      if (!q_ok || !lin_ready(r->w_k) || !lin_ready(r->w_v) || !lin_ready(r->w_o)) return 0;
+    } else if (const auto* mlp = std::get_if<MlpBlock>(&blk)) {
+      if (!lin_ready(mlp->w_gu) || !lin_ready(mlp->w_down)) return 0;
+    } else if (const auto* moe = std::get_if<MoeBlock>(&blk)) {
+      const bool gu_ok = exp_ready(moe->gate_up) || moe->mapped != nullptr || moe->cold_gu != nullptr;
+      const bool dn_ok = exp_ready(moe->down) || moe->mapped != nullptr || moe->cold_down != nullptr;
+      if (!lin_ready(moe->router) || !gu_ok || !dn_ok) return 0;
+    }
+  }
+  return 1;
+}
+
+static int observed_moe_experts(flyx_bmodel* m, const MoeBlock& moe, int block) {
+  if (m->offload && m->offload->layers() && m->offload->layers()->wraps_node(size_t(block))) return 0;
+  if (moe.mapped) {
+    return m->offload && m->offload->maps_experts()
+               ? m->offload->mapped_experts().layer_resident_experts(*moe.mapped)
+               : -1;
+  }
+  if (moe.cold_gu) {
+    const int hot = moe.cold_gu->first;
+    if (moe.cold_down && moe.cold_down->first == hot &&
+        (!moe.separate_gate_up || (moe.cold_up && moe.cold_up->first == hot)))
+      return std::clamp(hot, 0, moe.n_experts);
+    return -1;
+  }
+  const auto ready = [](const ExpertMat& e) { return e.w != nullptr || e.q != nullptr || e.packed(); };
+  return ready(moe.gate_up) && ready(moe.down) ? std::max(0, moe.n_experts) : -1;
+}
+
+int opened_expert_split(flyx_bmodel* m, int32_t* out, uint32_t count) {
+  if (!m || !out || device_lost()) return fail("opened_expert_split: unavailable model or output");
+  const auto layers = collect_target_layers(m);
+  if (layers.size() != count) return fail("opened_expert_split: wrong target layer count");
+  for (size_t l = 0; l < layers.size(); ++l) {
+    out[l] = 0;
+    for (int b : layers[l]) {
+      const auto* moe = std::get_if<MoeBlock>(&m->blocks[size_t(b)]);
+      if (!moe) continue;
+      out[l] = observed_moe_experts(m, *moe, b);
+      if (out[l] < 0) return fail("opened_expert_split: unknown layer residency");
+    }
+  }
+  return 0;
+}
+
+// Authoritative post-open placement observation (ABI 90): inspects the open
+// model's live blocks, per-layer bound residency pages/matrices, layer-major
+// layout, device weight bytes, and backend-owned epoch (never falls back to
+// requested options or averages).
+int opened_placement(flyx_bmodel* m, flyx_opened_placement* out) {
+  if (!m || !out) return fail("opened_placement: null model or output");
+  if (device_lost()) return fail_device_lost();
+  *out = {};
+  const std::vector<std::vector<int>> target_layers = collect_target_layers(m);
+  auto offloaded_node = [&](int bi) {
+    return m->offload && m->offload->layers() && m->offload->layers()->wraps_node(size_t(bi));
+  };
+  OffloadRuntime* o = m->offload.get();
+  int resident_layers = 0;
+  int moe_layers = 0;
+  int first_resident = -1;
+  bool uniform_resident = true;
+  bool any_unknown = false;
+  for (const auto& layer_blocks : target_layers) {
+    bool any_offloaded = false;
+    for (int bi : layer_blocks) {
+      if (offloaded_node(bi)) {
+        any_offloaded = true;
+        break;
+      }
+    }
+    if (!any_offloaded) ++resident_layers;
+    for (int bi : layer_blocks) {
+      const Block& blk = m->blocks[size_t(bi)];
+      const auto* moe = std::get_if<MoeBlock>(&blk);
+      if (!moe) continue;
+      ++moe_layers;
+      const int layer_res = observed_moe_experts(m, *moe, bi);
+      if (layer_res < 0) {
+        any_unknown = true;
+      } else if (first_resident < 0) {
+        first_resident = layer_res;
+      } else if (layer_res != first_resident) {
+        uniform_resident = false;
+      }
+    }
+  }
+  out->gpu_layers = resident_layers;
+  if (moe_layers == 0) {
+    out->gpu_experts_per_layer = 0;
+  } else if (any_unknown || !uniform_resident || first_resident < 0) {
+    out->gpu_experts_per_layer = -1;
+  } else {
+    out->gpu_experts_per_layer = first_resident;
+  }
+  if (o && o->maps_experts()) {
+    out->cold_path = o->hybrid() ? FLYX_OBSERVED_COLD_GPU_AND_CPU : FLYX_OBSERVED_COLD_GPU_READS_RAM;
+  } else if (o && o->experts()) {
+    out->cold_path = FLYX_OBSERVED_COLD_CPU;
+  } else {
+    out->cold_path = FLYX_OBSERVED_COLD_GPU_READS_RAM;
+  }
+  out->prefill_order = (m->layer_major.sub_rows > 0) ? FLYX_OBSERVED_ORDER_LAYER_BY_LAYER
+                                                     : FLYX_OBSERVED_ORDER_PASS_BY_PASS;
+  out->device_weight_bytes = m->bytes;
+  out->placement_epoch = m->opened_epoch.load(std::memory_order_relaxed);
+  return 0;
+}
+
+// ABI 90 (PR 4) read-only observation hooks: inspect actual per-layer/per-expert backing and router hit counters.
+int expert_host_copy(flyx_bmodel* m, int32_t layer, int32_t expert) {
+  if (!m || layer < 0 || expert < 0) return -1;
+  if (device_lost()) return -1;
+  const std::vector<std::vector<int>> target_layers = collect_target_layers(m);
+  if (layer >= int(target_layers.size())) return -1;
+  const MoeBlock* moe = nullptr;
+  int moe_bi = -1;
+  for (int bi : target_layers[size_t(layer)]) {
+    if (const auto* blk = std::get_if<MoeBlock>(&m->blocks[size_t(bi)])) {
+      moe = blk;
+      moe_bi = bi;
+      break;
+    }
+  }
+  if (!moe || expert >= moe->n_experts) return -1;
+  OffloadRuntime* o = m->offload.get();
+  if (o && o->layers() && o->layers()->wraps_node(size_t(moe_bi))) return 1;
+  if (moe->mapped != nullptr) {
+    if (!o || !o->maps_experts()) return -1;
+    return o->mapped_experts().layer_expert_host_copy(*moe->mapped, expert);
+  }
+  if (moe->cold_gu != nullptr) {
+    if (!o) return -1;
+    return o->cold_expert_host_copy(*moe, expert);
+  }
+  auto exp_ready = [](const ExpertMat& e) { return e.w != nullptr || e.q != nullptr || e.packed(); };
+  if (exp_ready(moe->gate_up) && exp_ready(moe->down)) return 0;
+  return -1;
+}
+
+int router_hits(flyx_bmodel* m, int32_t layer, uint64_t* out_distinct, uint64_t* out_rows, uint64_t* per_expert,
+                int32_t n_per_expert) {
+  if (!m || layer < 0) return -1;
+  if (n_per_expert < 0 || (n_per_expert > 0 && !per_expert)) return -1;
+  if (device_lost()) return -1;
+  const std::vector<std::vector<int>> target_layers = collect_target_layers(m);
+  if (layer >= int(target_layers.size())) return -1;
+  const MoeBlock* moe = nullptr;
+  for (int bi : target_layers[size_t(layer)]) {
+    if (const auto* blk = std::get_if<MoeBlock>(&m->blocks[size_t(bi)])) {
+      moe = blk;
+      break;
+    }
+  }
+  if (!moe || moe->n_experts <= 0) return -1;
+  OffloadRuntime* o = m->offload.get();
+  if (moe->mapped != nullptr && o && o->maps_experts()) {
+    return o->mapped_experts().layer_router_hits(*moe->mapped, out_distinct, out_rows, per_expert, n_per_expert);
+  }
+  if (moe->cold_gu != nullptr && o && o->experts()) {
+    return o->cold_router_hits(*moe, out_distinct, out_rows, per_expert, n_per_expert);
+  }
+  return -1;
+}
+
 const flyx_backend_api kApi = {
     FLYX_BACKEND_ABI_VERSION, sizeof(flyx_backend_api), "cuda",
     probe, open_model, close_model, lower, plan_free, seq_new, seq_free,
@@ -1887,6 +2135,15 @@ const flyx_backend_api kApi = {
     expert_cold_routes, host_copy_rate, estimate_cold_routes, measure_attention, qsa_fetch_rate, seq_limits,
     keep_lent_pages, vision_room, host_pinned, warm_prefill_rows,
     free_pinned_ram_bytes,
+    layer_ready,
+    opened_placement,
+    expert_host_copy,
+    router_hits,
+    estimate_load_layout,
+    open_layout,
+    opened_expert_split,
+    estimate_load_layout_with_pinned_room,
+    open_layout_with_pinned_room,
 };
 
 }  // namespace flyx::cuda
