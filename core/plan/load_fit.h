@@ -91,7 +91,7 @@ struct LoadFitPriced {
 // The candidate the load takes (index into `cands`; `incumbent` where none gains, -1 where its own does not fit).
 // `ctx` the load's context; `attention` the measured attention (unpriced where empty); *priced (when given) the
 // candidates' prices, one each.
-int choose_load_fit(const JointShape& shape, const LinkModel& link, const std::vector<LoadFitCandidate>& cands,
+int choose_load_fit(const MemorySizeCalculator& shape, const LinkModel& link, const std::vector<LoadFitCandidate>& cands,
                     int incumbent, int ctx, const LoadFitGuard& guard, std::vector<LoadFitPriced>* priced = nullptr,
                     const AttentionCost& attention = {});
 

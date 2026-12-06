@@ -3352,6 +3352,7 @@ const flyx_backend_api kApi = {
     vision_room,
     nullptr,  // host_pinned: it pins no memory for a device
     warm_prefill_rows,
+    nullptr,  // free_pinned_ram_bytes: CPU reference reports no pinned room (unknown)
 };
 
 }  // namespace

@@ -199,6 +199,8 @@ inline void destroy_side(SideStream& s) {
 //                         copy's scan a warp each, not on the CTA-packed kernel (same bits)
 //   strata_from=N         --kv-method auto: read the copy from position N on (outranks the switch the engine
 //                         sets in each layout and the open's)
+//   kv_full_precision_rows=N  new name for strata_from (same semantics and storage; last value wins
+//                         across both spellings; strata_from stays as the compatibility alias)
 //   strata_profile=auto|off|nocache  --kv-method auto: the switch from one layer's attention measured at load
 //                         (prepare_strata_advice, runtime/strata_probe.cpp) and kept in the user's cache for the next
 //                         load of this machine, model and placement (auto); off: the placement's switch alone (Phase
@@ -2217,6 +2219,9 @@ int32_t prefill_rows_like(flyx_bmodel* m, int32_t rows, int32_t given);
 // module on its first launch (lazy_module_loading); none otherwise.
 int32_t warm_prefill_rows(flyx_bmodel* m, int32_t longest, int32_t align, int32_t prefilled, int32_t* out,
                           int32_t n_out);
+// The ABI's free_pinned_ram_bytes (89): exact remaining page-locked host bytes (host_pinned_budget: 0 = finite
+// exhausted zero, UINT64_MAX only when truly uncapped).
+int free_pinned_ram_bytes(uint64_t* out_room);
 // The sub-passes' rows of a layer-major pass: the option's, or auto's choice; 0: none (passes run as one).
 int layer_major_sub_rows(const flyx_bmodel* m);
 // The sub-passes' rows plan p's passes run in: the shared buffers' layer-major layout (LayerMajor::sub_rows), 0 for a

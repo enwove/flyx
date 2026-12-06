@@ -193,9 +193,11 @@ add_library(flyx_core STATIC
   core/plan/chooser.cpp
   core/plan/host_keep.cpp
   core/plan/joint_fit.cpp
+  core/plan/memory_size_calculator.cpp
   core/plan/pass_width.cpp
   core/plan/rank_candidates.cpp
   core/plan/speed_table.cpp
+  core/plan/memory_table.cpp
   core/plan/prefill_loan.cpp
   core/plan/request_plan.cpp
   core/plan/load_fit.cpp
@@ -212,6 +214,7 @@ add_library(flyx_core STATIC
   core/exec/scheduler.cpp
   core/exec/telemetry.cpp
   core/exec/plan_shadow.cpp
+  core/exec/apply_candidate.cpp
   core/resources/ledger.cpp
   core/resources/cpu_budget.cpp
   core/resources/core_ledger.cpp

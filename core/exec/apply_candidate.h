@@ -1,0 +1,92 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// L4 apply_candidate execution entry (2D offload, sections 7 and 8).
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <string>
+
+#include "core/plan/memory_table.h"
+#include "core/plan/rank_candidates.h"
+
+namespace flyx::plan {
+
+// The selected placement now active on the backend (L4's record of what runs):
+// the lossless L2 candidate identity plus the priced L3 placement it was
+// quoted on. present=false: no placement established yet.
+struct ChosenCandidate {
+  bool present = false;
+  std::string candidate_id;
+  Placement placement;
+  uint64_t device_bytes = 0;
+  bool operator==(const ChosenCandidate&) const = default;
+};
+
+struct MemoryReservation {
+  std::string candidate_id;
+  std::string quote_id;
+  uint64_t quote_version = 0;
+  uint64_t device_bytes = 0;
+  uint64_t pinned_ram_bytes = 0;
+  uint64_t pageable_ram_bytes = 0;
+  uint64_t return_bytes = 0;
+  int committed_sessions = 0;
+  int full_context_tokens = 0;
+  uint64_t full_context_bytes = 0;
+  bool pre_open = false;
+  bool valid = false;
+  bool operator==(const MemoryReservation&) const = default;
+};
+
+enum class ApplyStatus { applied, rejected, return_later, isolated };
+
+struct ApplyResult {
+  ApplyStatus status = ApplyStatus::rejected;
+  std::string reason;
+  ChosenCandidate active;
+  std::string published_quote_id;
+  uint64_t published_quote_version = 0;
+  uint64_t published_device_free = 0;
+  std::optional<uint64_t> published_host_free;
+  std::optional<uint64_t> published_host_pinned_free;
+  std::optional<uint64_t> published_host_pageable_free;
+  bool return_reserved = false;
+};
+
+struct ApplyBackend {
+  struct Snapshot {
+    uint64_t quote_version = 0;
+    std::string quote_id;
+    ChosenCandidate candidate;
+    std::optional<uint64_t> device_free;
+    std::optional<uint64_t> host_pinned_free;
+    std::optional<uint64_t> host_pageable_free;
+    int committed_sessions = 0;  // authoritative load requirement for pre-open
+    bool operator==(const Snapshot&) const = default;
+  };
+  std::function<int()> move;
+  std::function<bool()> verify_old;
+  std::function<bool()> verify_new;
+  std::function<std::optional<Snapshot>()> snapshot;
+  std::function<bool()> barrier_held;
+  // Authoritative L2 MemoryTable for quote verification and plan application.
+  // apply_candidate and settle_return route solely through MemoryTable::apply_plan.
+  const MemoryTable* memory_table = nullptr;
+};
+
+struct ApplyRequest {
+  ChosenCandidate current;
+  ChosenCandidate desired;
+  MemoryReservation reservation;
+  std::optional<MemoryNeeded::CandidateQuote> quote;
+  uint64_t current_epoch = 0;
+  bool move_requested = false;
+  bool quiescent = false;
+  bool another_request_open = false;
+};
+
+ApplyResult apply_candidate(const ApplyRequest& req, const ApplyBackend& backend);
+ApplyResult settle_return(const ApplyRequest& req, const ApplyBackend& backend);
+
+}  // namespace flyx::plan

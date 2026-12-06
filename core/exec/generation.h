@@ -277,6 +277,14 @@ class Generation {
   bool shadowed_ = false;
   uint64_t shadow_epoch_ = 0;
   int shadow_passes_ = 0;
+  struct PendingShadowPass {
+    ShadowPassStart sub;
+    double submitted_ms = 0;
+    bool active = false;
+  };
+  PendingShadowPass pending_shadow_pass_;
+  void complete_pending_shadow_pass();
+  void clear_pending_shadow_pass() { pending_shadow_pass_ = {}; }
   void shadow_begin(int reused);
   void shadow_end();
   ReplyText reply_;

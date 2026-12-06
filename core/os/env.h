@@ -32,6 +32,8 @@ inline constexpr const char* kPlanCalibration = "FLYX_PLAN_CALIBRATION";
 inline constexpr const char* kWidePrefill = "FLYX_WIDE_PREFILL";
 inline constexpr const char* kLoadReads = "FLYX_LOAD_READS";
 inline constexpr const char* kWarmPrefill = "FLYX_WARM_PREFILL";
+// 2D offload new planner (L2 MemoryTable + L3 rank_candidates + L4 apply_candidate), default OFF.
+inline constexpr const char* kUseNewPlanner = "FLYX_USE_NEW_PLANNER";
 
 // Server & CLI
 inline constexpr const char* kApiKey = "FLYX_API_KEY";

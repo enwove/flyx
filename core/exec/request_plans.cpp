@@ -33,6 +33,8 @@
 #include "core/os/log.h"
 #include "core/os/os.h"
 #include "core/os/path.h"
+#include "core/plan/memory_table.h"
+#include "core/plan/rank_candidates.h"
 #include "core/plan/residency_fitter.h"
 #include "core/session/session.h"
 
@@ -229,11 +231,12 @@ std::optional<ResidencySizes> read_residency_sizes(const std::string& path, cons
   return sizes;
 }
 
-std::string plan_cache_machine(const flyx_device_info& device, const std::string& backend, const std::string& build) {
+std::string plan_cache_machine(const flyx_device_info& device, const std::string& backend, const std::string& build,
+                               uint32_t abi_version) {
   return "|backend " + key_field(backend) + "|device " + key_field(device.name) + " " +
          std::to_string(device.mem_total) + " sm " + std::to_string(device.sm_major) + "." +
          std::to_string(device.sm_minor) + " sms " + std::to_string(device.sm_count) + "|driver " +
-         key_field(os::gpu_driver_version()) + "|abi " + std::to_string(FLYX_BACKEND_ABI_VERSION) + "|build " +
+         key_field(os::gpu_driver_version()) + "|abi " + std::to_string(abi_version) + "|build " +
          key_field(build);
 }
 
@@ -653,7 +656,7 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
   plan::LinkModel link;
   std::deque<plan::RequestSpan> recent;
   int experts = 0;
-  plan::JointShape shape;
+  plan::MemorySizeCalculator shape;
   const char* reply_from = "";
   bool unbounded = false;
   {
@@ -1003,14 +1006,16 @@ bool Engine::plan_seed_link(int seed_step, uint64_t granularity, const flyx_open
     }
     // 3: a split's bytes are its weights alone (plan_weights_at); rates and growth measured against the deltas with
     // the runtime floor in them are 5% off, and are measured again.
-    key = "flyx residency seed 3" + plan_cache_machine(device_, backend_name_, backend_build_) +
+    key = "flyx residency seed 3" +
+          plan_cache_machine(device_, backend_name_, backend_build_,
+                             api_ ? api_->abi_version : FLYX_BACKEND_ABI_VERSION) +
           "|link " + link + "|pages " + std::to_string(granularity) +
           "|os " + key_field(os::os_release()) + "|paged " + std::to_string(os::gpu_memory_paged());
     path = plan_cache_path(profile_dir, "residency-seed", key);
     cached = read_residency_rates(path, key);
     growth_key = key + "|growth 2 files " + std::to_string(files_id_) + " " + std::to_string(e) + " " +
                  std::to_string(other) + "|dense " + std::to_string(opened.gpu_layers_plus_one) +
-                 "|opts " + key_field(interfaces::backend_opt_strip(opened.options, "strata_from"));
+                 "|opts " + key_field(interfaces::backend_opt_strip_switch(opened.options));
     growth_path = plan_cache_path(profile_dir, "residency-growth", growth_key);
     cached_sizes = read_residency_sizes(growth_path, growth_key, dyn_.weights_at_load, device_.mem_total);
   }
@@ -1114,6 +1119,152 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
     ++dyn_.boundary;
     if (!dyn_.on || !s.seq()) return false;
   }
+  // P6: request-boundary shadow (FLYX_USE_NEW_PLANNER only; default path runs
+  // nothing here). Builds per-request MemoryNeeded quotes through the single
+  // shared concrete MemoryTable with real placement, real max_ctx, real
+  // prompt_start/rows/decode span. Calls the measurement-only L3 selector
+  // with the real L2-issued quotes. Telemetry-only: never alters the plan
+  // decision, never moves pages, never invents rates or defaults, never
+  // copies old_choice.
+  // P6 quotes ONLY the load's normal width (prefill_chunk_), never a borrowed
+  // width. One coherent live snapshot (memory, host, pinned, facts, seq,
+  // estimate) is captured once outside locks and returned from the shadow
+  // backend below.
+  if (plan::use_new_planner() && api_ && bm_ && model_) {
+    const plan::SessionPlan cur_plan_snapshot = s.plan();
+    ShadowSnapshot snap_base;
+    plan::LinkModel shadow_link;
+    int shadow_experts = -1;
+    uint64_t bound_gen = 0;
+    {
+      std::lock_guard<std::mutex> lock(plan_mu_);
+      snap_base = shadow_snapshot_;
+      shadow_link = dyn_.link;
+      shadow_experts = dyn_.experts;
+      bound_gen = shadow_version_.load();
+      if (!dyn_.open_text.empty()) {
+        snap_base.open_options = dyn_.open;
+        snap_base.open_options.options = nullptr;
+        snap_base.open_options_text = dyn_.open_text;
+      }
+    }
+    const ShadowSnapshot live_snap = capture_live_shadow_snapshot(
+        snap_base, api_, bm_, cur_plan_snapshot.layout,
+        shadow_experts >= 0 ? shadow_experts : snap_base.gpu_experts_per_layer, prefill_chunk_,
+        budget_.workspace.bytes(), nullptr,
+        shadow_link.bytes_per_ms > 0 ? std::optional<double>(shadow_link.bytes_per_ms) : std::nullopt,
+        [this]() { return shadow_version_.load(); });
+    // P6 quotes ONLY the normal width (never a borrowed width) through the
+    // single shared concrete MemoryTable L2 boundary (no ad-hoc adapter).
+    if (prefill_chunk_ > 0 && live_snap.valid && live_snap.generation == bound_gen &&
+        live_snap.seq_layout.has_value()) {
+      const plan::QuoteRequest normal_req =
+          make_shadow_quote_request(live_snap, cur_plan_snapshot.layout.strata_from);
+      // Coherent current placement from the live sequence for an explicit
+      // {0,0} stay; unquoted moves stay nullopt and refuse. kv rows above
+      // already match live_snap.seq_size so the id matches new_id.
+      plan::MemoryTable shadow_table(make_shadow_memory_table_backend(live_snap, api_, bm_),
+                                     shadow_memory_entries(live_snap),
+                                     shadow_memory_size_calculator(live_snap), {},
+                                     /*shadow_only=*/true);
+      std::string shadow_reason;
+      const auto shadow_needed = shadow_table.memory_needed(normal_req, &shadow_reason);
+      if (shadow_version_.load() != bound_gen) {
+        if (opt_.verbose)
+          log::info("flyx: request-boundary new planner shadow: unavailable (generation changed during quote)");
+      } else if (shadow_needed && !shadow_needed->candidates.empty()) {
+        // L1 SpeedTable: the shadow holds no measured transfer rates or
+        // staged samples yet (measured on GPU bring-up in a later step), so
+        // every stage refuses with its unmeasured scope named. No peak-rate
+        // fallback: DiagnosticPeakRates stays absent.
+        plan::SpeedTable shadow_speed;
+        shadow_speed.version = live_snap.generation;
+        const int shadow_prompt_rows = std::max(0, static_cast<int>(req.prompt.size()) - reused);
+        // Effective request limit (generation.cpp + remaining context).
+        int shadow_decode_tokens = 0;
+        {
+          const int prompt_len = static_cast<int>(req.prompt.size());
+          const int raw_limit =
+              req.max_new_tokens > 0 ? req.max_new_tokens : default_max_new_tokens();
+          const int remaining_ctx = std::max(0, normal_req.layout.max_ctx - prompt_len);
+          shadow_decode_tokens = raw_limit > 0 ? std::min(raw_limit, remaining_ctx) : remaining_ctx;
+        }
+        // No measured decode yield exists at the boundary in PR 2: a request
+        // with decode work stays unavailable (never a prefill-only winner
+        // misrepresenting it). Decode-free requests rank prefill + switch.
+        if (shadow_decode_tokens == 0) {
+          plan::MemoryTable::RankQuoteGeometry geo;
+          geo.prompt_rows = shadow_prompt_rows;
+          geo.reused_prefix = reused;
+          geo.remaining_decode_tokens = 0;
+          geo.cpu_threads = 1;  // the real CPU pool width lands with PR 3 measurement
+          plan::Placement shadow_current_placement;
+          shadow_current_placement.gpu_layers = live_snap.gpu_layers;
+          shadow_current_placement.gpu_experts_per_layer = live_snap.gpu_experts_per_layer;
+          shadow_current_placement.rows_per_pass = live_snap.rows_per_pass;
+          shadow_current_placement.order = live_snap.order;
+          shadow_current_placement.cold_path = live_snap.cold_path;
+          if (live_snap.seq_size.has_value()) {
+            shadow_current_placement.gpu_kv_positions = live_snap.seq_size->device_positions;
+            shadow_current_placement.cpu_attention_positions = live_snap.seq_size->copies;
+            shadow_current_placement.device_positions = live_snap.seq_size->device_positions;
+            shadow_current_placement.hosted_copies = live_snap.seq_size->copies;
+            shadow_current_placement.kv_full_precision_rows =
+                live_snap.seq_size->strata_from >= 0 ? live_snap.seq_size->strata_from
+                                                    : live_snap.seq_layout->strata_from;
+          }
+          geo.current_placement = shadow_current_placement;
+          const interfaces::Model* shadow_model = model_.get();
+          plan::MemoryTable::LayerWorkSource shadow_work =
+              [shadow_model](const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+            if (!shadow_model) return std::nullopt;
+            interfaces::LayerWork lw = shadow_model->layer_work(in);
+            if (!lw.valid) return std::nullopt;
+            return lw;
+          };
+          std::vector<plan::CandidateQuote> shadow_l3;
+          std::vector<plan::RejectedCandidate> shadow_refused;
+          for (const auto& bills : shadow_needed->candidates) {
+            std::string issue_reason;
+            auto l3 = shadow_table.issue_rank_quote(bills, geo, shadow_work, &issue_reason);
+            if (!l3) {
+              shadow_refused.push_back({bills.candidate_id, issue_reason});
+              continue;
+            }
+            shadow_l3.push_back(std::move(*l3));
+          }
+          plan::RankInputs shadow_rank_in;
+          shadow_rank_in.speed = shadow_speed;
+          shadow_rank_in.candidates = std::move(shadow_l3);
+          shadow_rank_in.request_work.prompt_rows = shadow_prompt_rows;
+          shadow_rank_in.request_work.reused_prefix = reused;
+          shadow_rank_in.request_work.remaining_decode_tokens = 0;
+          shadow_rank_in.current_placement = shadow_current_placement;
+          shadow_rank_in.has_current_placement = true;
+          shadow_rank_in.cpu_threads = geo.cpu_threads;
+          std::vector<plan::MeasuredTimeDiff> shadow_diffs;
+          auto shadow_top = plan::rank_candidates(shadow_rank_in, &shadow_refused, &shadow_diffs);
+          if (shadow_version_.load() != bound_gen) {
+            shadow_top.clear();
+            shadow_refused.clear();
+            shadow_diffs.clear();
+            if (opt_.verbose)
+              log::info("flyx: request-boundary new planner shadow: unavailable (generation changed before publish)");
+          } else if (opt_.verbose) {
+            log::info("flyx: request-boundary new planner shadow (telemetry-only): %llu top, %llu refused",
+                      static_cast<unsigned long long>(shadow_top.size()),
+                      static_cast<unsigned long long>(shadow_refused.size()));
+          }
+        } else if (opt_.verbose) {
+          log::info("flyx: request-boundary new planner shadow: unavailable (no measured decode yield)");
+        }
+      } else if (opt_.verbose) {
+        log::info("flyx: request-boundary new planner shadow: no quote (%s)", shadow_reason.c_str());
+      }
+    } else if (opt_.verbose) {
+      log::info("flyx: request-boundary new planner shadow: unavailable (unresolved load placement)");
+    }
+  }
   // The backend route query can wait for an expert residency move by another generation.
   if (generations() != 1) return *note = "kept: other generations run", false;
   plan_refresh_routes();  // the profile the placement ranks by now: the decode rounds' cold routes at every split
@@ -1177,6 +1328,21 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
   if (!plan_move(s, est, req.prompt, v.why, &c)) return *note = "kept: " + c.why, false;
   // Undone (no change recorded): the plan kept, the state back from host memory to prepare again.
   *note = c.epoch ? "moved: " + c.from + " -> " + c.to : "kept: undone: " + c.why;
+  if (c.epoch != 0 && plan::use_new_planner()) {
+    // Residency actually moved: invalidate bound wall timings and refresh the
+    // snapshot placement for the next boundary and PlanShadow.
+    const uint64_t next_gen = ++shadow_version_;
+    ShadowSnapshot updated;
+    {
+      std::lock_guard<std::mutex> lock(plan_mu_);
+      shadow_snapshot_.generation = next_gen;
+      shadow_snapshot_.gpu_experts_per_layer = dyn_.experts;
+      shadow_snapshot_.rows_per_pass = prefill_chunk_;
+      shadow_snapshot_.wall_timings.clear();
+      updated = shadow_snapshot_;
+    }
+    if (plan_shadow_) plan_shadow_->set_shadow_snapshot(std::move(updated));
+  }
   return true;
 }
 
@@ -1768,6 +1934,97 @@ int Engine::active_prefill_chunk(const Session& s) const {
   return loan_.wide_chunk > own ? loan_.wide_chunk : own;
 }
 
+std::optional<ShadowPassStart> Engine::begin_shadow_pass_timing(const Session& s, int pass_pos, int rows,
+                                                                     bool loaned, uint64_t expected_generation) const {
+  if (!plan::use_new_planner()) return std::nullopt;
+  bool sole = false;
+  uint64_t submit_epoch = 0;
+  while_sole_generation([&] {
+    sole = true;
+    submit_epoch = generation_epoch();
+  });
+  if (!sole) return std::nullopt;
+  const uint64_t gen_before = shadow_version_.load();
+  if (gen_before != expected_generation) return std::nullopt;
+  int resolved_layers = -1, non_loaned_experts = -1;
+  interfaces::PrefillOrder resolved_order = interfaces::PrefillOrder::pass_by_pass;
+  interfaces::ColdExpertPath resolved_path = interfaces::ColdExpertPath::gpu_reads_ram;
+  {
+    std::lock_guard<std::mutex> lock(plan_mu_);
+    if (shadow_snapshot_.valid) {
+      resolved_layers = shadow_snapshot_.gpu_layers;
+      resolved_order = shadow_snapshot_.order;
+      resolved_path = shadow_snapshot_.cold_path;
+      non_loaned_experts = dyn_.experts >= 0 ? dyn_.experts : shadow_snapshot_.gpu_experts_per_layer;
+    }
+  }
+  int active_experts = non_loaned_experts;
+  if (loaned) {
+    std::lock_guard<std::mutex> lock(loan_mu_);
+    active_experts = loan_.current_experts;
+  }
+  if (resolved_layers < 0 || active_experts < 0) return std::nullopt;
+  const int active_chunk = active_prefill_chunk(s);
+  if (active_chunk <= 0 || rows <= 0) return std::nullopt;
+  const flyx_seq_layout cur_layout = s.plan().layout;
+  if (cur_layout.max_ctx <= 0) return std::nullopt;
+  flyx_seq_size live_seq{};
+  if (!api_ || !api_->seq_size || !bm_ || api_->seq_size(bm_, &cur_layout, &live_seq) != 0) return std::nullopt;
+  const int kv_rows = live_seq.strata_from >= 0 ? live_seq.strata_from : cur_layout.strata_from;
+  if (kv_rows < 0) return std::nullopt;
+  const std::string cid = plan::format_candidate_id(
+      resolved_layers, active_experts, live_seq.device_positions, live_seq.copies, kv_rows, resolved_order,
+      resolved_path, loaned ? std::optional<std::string>("prefill_loan") : std::nullopt, active_chunk);
+  bool still_stable = false;
+  while_sole_generation([&] {
+    still_stable = (generation_epoch() == submit_epoch) && (shadow_version_.load() == gen_before);
+  });
+  if (!still_stable) return std::nullopt;
+  ShadowPassStart sub;
+  sub.candidate_id = cid;
+  sub.pass_pos = pass_pos;
+  sub.rows = rows;
+  sub.generation = gen_before;
+  sub.epoch = submit_epoch;
+  return sub;
+}
+
+std::optional<ShadowPassTiming> Engine::finish_shadow_pass_timing(const ShadowPassStart& sub, double ms) const {
+  if (!plan::use_new_planner()) return std::nullopt;
+  if (!std::isfinite(ms) || ms < 0.0 || sub.rows <= 0 || sub.candidate_id.empty()) return std::nullopt;
+  bool ok = false;
+  while_sole_generation([&] {
+    if (generation_epoch() == sub.epoch && shadow_version_.load() == sub.generation) {
+      ok = true;
+    }
+  });
+  if (!ok) return std::nullopt;
+  ShadowPassTiming pt;
+  pt.candidate_id = sub.candidate_id;
+  pt.pass_pos = sub.pass_pos;
+  pt.rows = sub.rows;
+  pt.ms = ms;
+  pt.generation = sub.generation;
+  return pt;
+}
+
+void Engine::advance_shadow_version(bool invalidate_placement) {
+  if (!plan::use_new_planner()) return;
+  ++shadow_version_;
+  if (invalidate_placement) {
+    std::lock_guard<std::mutex> lock(plan_mu_);
+    shadow_snapshot_.valid = false;
+  }
+  if (plan_shadow_) plan_shadow_->advance_shadow_version(invalidate_placement);
+}
+
+void Engine::note_live_plan_applied() {
+  if (!plan::use_new_planner()) return;
+  ++shadow_version_;
+  std::lock_guard<std::mutex> lock(plan_mu_);
+  shadow_snapshot_.valid = false;
+}
+
 int Engine::active_prefill_end(const Session& s, int pos, int tokens, int next_cut) const {
   const int wide = active_prefill_chunk(s);
   if (wide <= s.pass_rows()) return prefill_end(pos, tokens, next_cut, s.pass_rows());
@@ -1960,6 +2217,10 @@ bool Engine::begin_prefill_loan_locked(Session& s, int from, int to, std::string
                       double(loan_.lend_bytes) / 1e9);
         *note = buf;
       }
+      if (plan::use_new_planner()) {
+        ++shadow_version_;
+        if (plan_shadow_) plan_shadow_->advance_shadow_version();
+      }
       return true;
     }
     if (wide) api_->plan_free(wide);
@@ -2129,6 +2390,10 @@ void Engine::end_prefill_loan(Session& s, bool inside_request) {
   loan_.yield_requested.store(false, std::memory_order_release);
   loan_.active.store(false, std::memory_order_release);
   loan_.owner.store(nullptr, std::memory_order_release);
+  if (plan::use_new_planner()) {
+    ++shadow_version_;
+    if (plan_shadow_) plan_shadow_->advance_shadow_version();
+  }
 }
 
 void Engine::settle_loan_return() {
@@ -2145,6 +2410,10 @@ void Engine::settle_loan_return() {
               back.ms);
   loan_.base_experts = -1;
   loan_.current_experts = -1;
+  if (plan::use_new_planner()) {
+    ++shadow_version_;
+    if (plan_shadow_) plan_shadow_->advance_shadow_version();
+  }
 }
 
 void Engine::note_page_price(int from, int to, double ms) {
@@ -2239,14 +2508,15 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
   const std::string cache_dir = interfaces::strata_cache_enabled(profile_dir, opened_text) ? profile_dir : std::string();
   const std::string cache_key =
       "flyx loan passes 6|files " + std::to_string(files_id_) +
-      plan_cache_machine(device_, backend_name_, backend_build_) +
+      plan_cache_machine(device_, backend_name_, backend_build_,
+                         api_ ? api_->abi_version : FLYX_BACKEND_ABI_VERSION) +
       "|kv " + std::to_string(opened.kv_fp8) + "|placement " +
       std::to_string(load_experts) + " " + std::to_string(dyn_.weights_at_load) + " " +
       std::to_string(opened.gpu_layers_plus_one) + " " + std::to_string(opened.ple_placement) + " " +
       std::to_string(opened.ple_hot_bytes) + "|act " + key_field(opt_.activations) + "|drafter " + key_field(opt_.drafter) +
       " " + std::to_string(opened.draft_weights) + " " + key_field(active_draft_weights_) + "|passes " +
       std::to_string(base) + " " + std::to_string(widest_base) + " " + std::to_string(probe_rows) + "|opts " +
-      key_field(interfaces::backend_opt_strip(opened_text, "strata_from"));
+      key_field(interfaces::backend_opt_strip_switch(opened_text));
   // The scratch sequence has no lease here yet. Even before charging for it, the workspace cannot use more than
   // the ledger's remaining room and every expert page the model could lend.
   uint64_t lendable = budget_.weights.bytes();

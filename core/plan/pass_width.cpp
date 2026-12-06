@@ -61,7 +61,7 @@ double PassCompute::at(int rows) const {
   return std::max(0.0, a.ms + slope * double(rows - a.rows));
 }
 
-double reference_cost(const JointShape& shape, const PlanPoint& p, int ctx, int chunk, double pass_bytes,
+double reference_cost(const MemorySizeCalculator& shape, const PlanPoint& p, int ctx, int chunk, double pass_bytes,
                       const LinkModel& link, const PassCompute* compute) {
   RequestSpan spans[3];
   reference_spans(ctx, chunk, spans);
@@ -82,7 +82,7 @@ double reference_cost(const JointShape& shape, const PlanPoint& p, int ctx, int 
   return sum / 3;
 }
 
-double pass_width_cost(const JointShape& shape, const PassWidth& w, int ctx, const LinkModel& link,
+double pass_width_cost(const MemorySizeCalculator& shape, const PassWidth& w, int ctx, const LinkModel& link,
                        const PassCompute* compute) {
   const int all = std::max(2, ctx);
   const double qsa_round = w.qsa_hosted ? qsa_prior_row_bytes(shape, w.qsa_device_positions, all) : 0.0;
@@ -119,7 +119,7 @@ double pass_width_cost(const JointShape& shape, const PassWidth& w, int ctx, con
   return total;
 }
 
-int cheapest_width(const JointShape& shape, const std::vector<PassWidth>& candidates, int ctx,
+int cheapest_width(const MemorySizeCalculator& shape, const std::vector<PassWidth>& candidates, int ctx,
                    std::vector<double>* costs, const LinkModel& link, const PassCompute* compute) {
   std::vector<double> c;
   for (const PassWidth& w : candidates) c.push_back(pass_width_cost(shape, w, ctx, link, compute));

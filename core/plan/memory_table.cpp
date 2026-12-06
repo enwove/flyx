@@ -1,0 +1,2099 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// The single concrete L2 byte-quote builder (see memory_table.h): unified
+// layer-by-expert matrix, MTP tail rows with two-bill accounting, independent
+// external-drafter sub-matrices, KV cells that are never borrowable,
+// PLE lookup tables and vision model parts, and on-demand re-quoting. All
+// capacity bytes come from backend ABI quotes; core never sums raw weight
+// bytes.
+#include "core/plan/memory_table.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <numeric>
+
+namespace flyx::plan {
+
+std::string borrow_target_to_id_text(const std::string& raw) {
+  std::string out;
+  out.reserve(raw.size());
+  char hex[4];
+  for (unsigned char c : raw) {
+    if (c == '%') {
+      out += "%25";
+    } else if (c == '/') {
+      out += "%2F";
+    } else if (c < 0x20 || c >= 0x7F) {
+      std::snprintf(hex, sizeof(hex), "%%%02X", c);
+      out += hex;
+    } else {
+      out += char(c);
+    }
+  }
+  return out;
+}
+
+std::optional<std::string> borrow_target_from_id_text(const std::string& encoded) {
+  std::string out;
+  for (size_t i = 0; i < encoded.size();) {
+    if (encoded[i] == '%') {
+      if (i + 2 >= encoded.size()) return std::nullopt;
+      auto hexval = [](char h) -> int {
+        if (h >= '0' && h <= '9') return h - '0';
+        if (h >= 'A' && h <= 'F') return h - 'A' + 10;
+        if (h >= 'a' && h <= 'f') return h - 'a' + 10;
+        return -1;
+      };
+      const int hi = hexval(encoded[i + 1]), lo = hexval(encoded[i + 2]);
+      if (hi < 0 || lo < 0) return std::nullopt;
+      out += char(hi * 16 + lo);
+      i += 3;
+    } else {
+      out += encoded[i++];
+    }
+  }
+  return out;
+}
+
+std::string format_candidate_id(int gpu_layers, int gpu_experts_per_layer, int device_positions,
+                                int hosted_copies, int kv_full_precision_rows, interfaces::PrefillOrder order,
+                                interfaces::ColdExpertPath cold_path, const std::optional<std::string>& borrow_target,
+                                int rows_per_pass) {
+  char base[160];
+  std::snprintf(base, sizeof(base), "L%d/E%d/D%d/H%d/S%d", gpu_layers, gpu_experts_per_layer, device_positions,
+                hosted_copies, kv_full_precision_rows);
+  std::string out = base;
+  if (order == interfaces::PrefillOrder::layer_by_layer) out += "/Olayer_by_layer";
+  if (cold_path == interfaces::ColdExpertPath::gpu_and_cpu) {
+    out += "/Pgpu_and_cpu";
+  } else if (cold_path == interfaces::ColdExpertPath::cpu) {
+    out += "/Pcpu";
+  }
+  if (borrow_target) out += "/B" + borrow_target_to_id_text(*borrow_target);
+  char suffix[64];
+  std::snprintf(suffix, sizeof(suffix), "/R%d", rows_per_pass);
+  return out + suffix;
+}
+
+namespace {
+
+bool split_seq_host_bytes(const flyx_seq_size& seq, uint64_t* sess_pinned, uint64_t* sess_pageable,
+                          std::string* refuse_reason) {
+  if (seq.pinned > seq.host) {
+    if (refuse_reason) *refuse_reason = "inconsistent backend seq_size: pinned exceeds host";
+    return false;
+  }
+  *sess_pinned = seq.pinned;
+  *sess_pageable = seq.host - seq.pinned;
+  return true;
+}
+
+bool validate_quote_request_common(const QuoteRequest& req, std::string* refuse_reason) {
+  auto fail = [&](const char* msg) {
+    if (refuse_reason) *refuse_reason = msg;
+    return false;
+  };
+  if (req.layout.max_ctx <= 0) return fail("invalid layout max_ctx <= 0: session context must be positive");
+  if (req.committed_sessions < 1)
+    return fail("quote committed_sessions < 1: caller passes the real committed session count explicitly");
+  if (req.current_candidate_id && req.current_candidate_id->empty()) return fail("invalid empty current_candidate_id");
+  return true;
+}
+
+bool seq_layout_equal(const flyx_seq_layout& a, const flyx_seq_layout& b) {
+  return a.max_ctx == b.max_ctx && a.device_positions == b.device_positions && a.method == b.method &&
+         a.method_arg == b.method_arg && a.copy_host == b.copy_host && a.strata_from == b.strata_from;
+}
+
+bool same_placement_for_support(const QuoteRequest& a, const QuoteRequest& b) {
+  return a.gpu_layers == b.gpu_layers && a.gpu_experts_per_layer == b.gpu_experts_per_layer &&
+         a.rows_per_pass == b.rows_per_pass && a.order == b.order && a.cold_path == b.cold_path &&
+         a.kv_full_precision_rows == b.kv_full_precision_rows && a.borrow_target == b.borrow_target &&
+         seq_layout_equal(a.layout, b.layout);
+}
+
+bool parse_candidate_id(const std::string& id, int* gpu_layers, int* gpu_experts, int* dev_pos, int* hosted_copies,
+                        int* kv_full_rows, interfaces::PrefillOrder* order, interfaces::ColdExpertPath* cold_path,
+                        std::optional<std::string>* borrow_target, int* rows_per_pass) {
+  int l = 0, e = 0, d = 0, h = 0, s = 0, n = 0;
+  if (std::sscanf(id.c_str(), "L%d/E%d/D%d/H%d/S%d%n", &l, &e, &d, &h, &s, &n) != 5 || n <= 0) return false;
+  if (l < 0 || e < 0 || d < 0 || h < 0 || s < 0) return false;
+  size_t pos = size_t(n);
+  if (pos >= id.size() || id[pos] != '/') return false;
+  interfaces::PrefillOrder parsed_order = interfaces::PrefillOrder::pass_by_pass;
+  interfaces::ColdExpertPath parsed_cold = interfaces::ColdExpertPath::gpu_reads_ram;
+  std::optional<std::string> parsed_borrow;
+  int parsed_rows = 0;
+  bool got_rows = false;
+  while (pos < id.size()) {
+    if (id[pos] != '/') return false;
+    ++pos;
+    const size_t next = id.find('/', pos);
+    const std::string tok = (next == std::string::npos) ? id.substr(pos) : id.substr(pos, next - pos);
+    if (tok.empty()) return false;
+    if (tok == "Olayer_by_layer") {
+      parsed_order = interfaces::PrefillOrder::layer_by_layer;
+    } else if (tok == "Pgpu_and_cpu") {
+      parsed_cold = interfaces::ColdExpertPath::gpu_and_cpu;
+    } else if (tok == "Pcpu") {
+      parsed_cold = interfaces::ColdExpertPath::cpu;
+    } else if (tok[0] == 'B') {
+      const auto decoded = borrow_target_from_id_text(tok.substr(1));
+      if (!decoded) return false;
+      parsed_borrow = *decoded;
+    } else if (tok[0] == 'R') {
+      int r = 0, rn = 0;
+      if (std::sscanf(tok.c_str(), "R%d%n", &r, &rn) != 1 || size_t(rn) != tok.size() || r <= 0) return false;
+      parsed_rows = r;
+      got_rows = true;
+    } else {
+      return false;
+    }
+    pos = (next == std::string::npos) ? id.size() : next;
+  }
+  if (!got_rows) return false;
+  if (gpu_layers) *gpu_layers = l;
+  if (gpu_experts) *gpu_experts = e;
+  if (dev_pos) *dev_pos = d;
+  if (hosted_copies) *hosted_copies = h;
+  if (kv_full_rows) *kv_full_rows = s;
+  if (order) *order = parsed_order;
+  if (cold_path) *cold_path = parsed_cold;
+  if (borrow_target) *borrow_target = std::move(parsed_borrow);
+  if (rows_per_pass) *rows_per_pass = parsed_rows;
+  return true;
+}
+
+}  // namespace
+
+std::string MemoryNeeded::CandidateQuote::make_quote_id() const {
+  std::vector<int> sorted_drafters;
+  sorted_drafters.reserve(drafter_pcie_traffic.size());
+  for (const auto& d : drafter_pcie_traffic) sorted_drafters.push_back(d.drafter_id);
+  std::sort(sorted_drafters.begin(), sorted_drafters.end());
+  sorted_drafters.erase(std::unique(sorted_drafters.begin(), sorted_drafters.end()), sorted_drafters.end());
+  std::string out = "Q|L" + std::to_string(memory_table_id) + "|C" + std::to_string(max_ctx) + "|KV" +
+                    std::to_string(kv_storage_method) + ":" + std::to_string(kv_storage_method_value) + ":" +
+                    std::to_string(kv_host_copy_mode) + "|N" + std::to_string(committed_sessions) + "|PO" +
+                    (pre_open ? "1" : "0") + "|SH" + (shadow_only ? "1" : "0") + "|RF" +
+                    (return_bytes.has_value() ? std::to_string(*return_bytes) : std::string("none")) + "|M";
+  if (sorted_drafters.empty()) {
+    out += "none";
+  } else {
+    for (size_t i = 0; i < sorted_drafters.size(); ++i) {
+      if (i > 0) out += ',';
+      out += std::to_string(sorted_drafters[i]);
+    }
+  }
+  out += "|PRIOR" + (prior_candidate_id.has_value() ? ("v:" + borrow_target_to_id_text(*prior_candidate_id))
+                                                 : std::string("none"));
+  out += "|ID" + candidate_id;
+  return out;
+}
+
+std::optional<MemoryNeeded::CandidateQuote::MemoryToReserve> MemoryNeeded::CandidateQuote::memory_to_reserve(
+    std::string* refuse_reason, std::optional<int> override_sessions) const {
+  auto refuse = [&](const std::string& msg) -> std::optional<MemoryToReserve> {
+    if (refuse_reason) *refuse_reason = msg;
+    return std::nullopt;
+  };
+  auto sat_add = [](uint64_t a, uint64_t b) -> uint64_t {
+    return a > UINT64_MAX - b ? UINT64_MAX : a + b;
+  };
+  auto sat_mul = [](uint64_t a, uint64_t b) -> uint64_t {
+    if (a == 0 || b == 0) return 0;
+    return a > UINT64_MAX / b ? UINT64_MAX : a * b;
+  };
+  if (committed_sessions < 1) return refuse("quote committed_sessions < 1: caller passes the real count explicitly");
+  if (override_sessions && *override_sessions < 1) return refuse("override committed_sessions < 1");
+  const int effective_sessions = override_sessions.value_or(committed_sessions);
+  MemoryToReserve out;
+  if (pre_open) {
+    if (max_ctx <= 0) return refuse("pre-open quote missing max_ctx");
+    if (!return_bytes.has_value() || *return_bytes == 0)
+      return refuse("pre-open quote missing return_bytes fence");
+    const uint64_t sessions = uint64_t(effective_sessions);
+    out.session_device = sat_mul(session.device_bytes, sessions);
+    out.session_pinned = sat_mul(session.pinned_ram_bytes, sessions);
+    out.session_pageable = sat_mul(session.pageable_ram_bytes, sessions);
+    out.quoted_context_bytes = sat_add(sat_add(out.session_device, out.session_pinned), out.session_pageable);
+    if (out.quoted_context_bytes == 0) return refuse("pre-open quote missing session context bytes");
+    out.return_fence = *return_bytes;
+    out.new_workspace_bytes = workspace_bytes;
+    out.session_growth_bytes = out.session_device;
+  } else {
+    const uint64_t sessions = uint64_t(effective_sessions);
+    out.session_device = sat_mul(session.device_bytes, sessions);
+    out.session_pinned = sat_mul(session.pinned_ram_bytes, sessions);
+    out.session_pageable = sat_mul(session.pageable_ram_bytes, sessions);
+    out.quoted_context_bytes = sat_add(sat_add(out.session_device, out.session_pinned), out.session_pageable);
+    out.return_fence = return_bytes.value_or(0);
+    const bool is_stay = prior_candidate_id.has_value() && *prior_candidate_id == candidate_id;
+    out.new_workspace_bytes = is_stay ? 0 : workspace_bytes;
+    out.session_growth_bytes = is_stay ? 0 : sat_mul(session_growth_bytes, sessions);
+  }
+  out.device_admission = sat_add(sat_add(device_bytes, out.session_device), workspace_bytes);
+  out.device_total = sat_add(out.device_admission, out.return_fence);
+  out.pinned = sat_add(pinned_ram_bytes, out.session_pinned);
+  out.pageable = sat_add(pageable_ram_bytes, out.session_pageable);
+  return out;
+}
+
+namespace {
+
+void sync_ledger_epoch(uint64_t current_epoch, uint64_t* ledger_epoch,
+                       std::map<std::string, MemoryNeeded::CandidateQuote>* ledger,
+                       std::map<std::string, QuoteRequest>* requests) {
+  if (*ledger_epoch != current_epoch) {
+    ledger->clear();
+    if (requests) requests->clear();
+    *ledger_epoch = current_epoch;
+  }
+}
+
+}  // namespace
+
+int new_planner_max_prefill_rows(int backend_max_rows, int fit_ctx, int base_rows, int align_rows) {
+  const int backend_cap = backend_max_rows > 0 ? backend_max_rows : INT32_MAX;
+  if (fit_ctx <= 0) return 0;
+  const int64_t a = std::max(1, align_rows);
+  const int64_t b = base_rows > 0 ? int64_t(base_rows) : a;
+  const int64_t g = std::gcd(a, b);
+  const int64_t step = a / g * b;
+  if (step <= 0 || step > INT32_MAX) return 0;
+  const int64_t cap = std::min<int64_t>(backend_cap, fit_ctx);
+  if (cap < step) return 0;
+  return int(cap / step * step);
+}
+
+// Memory matrix: structural checks, two-bill MTP, drafter independence,
+// dual host ceilings, legal widths, enumeration, and on-demand re-quoting.
+// All bytes are backend-quoted; missing quotes refuse naming the resource.
+
+std::optional<std::string> MemoryTable::check_entry(const MemoryEntry& e) {
+  if (e.kind == MemoryEntry::Kind::kv_part && e.borrowable)
+    return std::string("KV cells are never borrowable: layer ") + std::to_string(e.layer);
+  if (e.kind == MemoryEntry::Kind::drafter_part && e.drafter_id < 0)
+    return std::string("external drafter cell must carry a drafter id");
+  if ((e.kind == MemoryEntry::Kind::moe_expert || e.kind == MemoryEntry::Kind::whole_layer ||
+       e.kind == MemoryEntry::Kind::mtp_layer) &&
+      e.drafter_id >= 0)
+    return std::string("target weight roles never live in a drafter scope");
+  if (e.drafter_id >= 0 && !e.demotable)
+    return std::string("external drafter cell must be marked demotable while target layers never are");
+  if (e.drafter_id < 0 && e.demotable) return std::string("target layers are never demoted or dropped");
+  if (e.kind == MemoryEntry::Kind::whole_layer && e.expert != -1)
+    return std::string("dense layers are single-column rows (expert == -1)");
+  if (e.kind == MemoryEntry::Kind::ple_part && e.table < 0)
+    return std::string("PLE table cell must carry a table id");
+  if (e.kind == MemoryEntry::Kind::mtp_layer && e.drafter_id >= 0)
+    return std::string("MTP tail rows belong to the target matrix, never a drafter");
+  if (e.layer_group < 0) return std::string("negative layer group");
+  if ((e.kind == MemoryEntry::Kind::moe_expert || e.kind == MemoryEntry::Kind::whole_layer ||
+       e.kind == MemoryEntry::Kind::mtp_layer || e.kind == MemoryEntry::Kind::kv_part ||
+       e.kind == MemoryEntry::Kind::drafter_part) &&
+      e.layer < 0)
+    return std::string("layer-indexed cell must carry layer >= 0");
+  if (e.kind == MemoryEntry::Kind::moe_expert && e.expert < 0)
+    return std::string("MoE expert cell must carry expert >= 0");
+  return std::nullopt;
+}
+
+bool MemoryEntry::valid(std::string* reason) const {
+  if (const auto bad = MemoryTable::check_entry(*this)) {
+    if (reason) *reason = *bad;
+    return false;
+  }
+  return true;
+}
+
+std::optional<std::string> MemoryTable::check_entries(const std::vector<MemoryEntry>& entries) {
+  for (const auto& e : entries) {
+    if (const auto bad = check_entry(e)) return bad;
+  }
+  std::string why;
+  if (!drafter_uses_own_entries(entries, &why)) return why;
+  // MTP tail rows are the target matrix last rows: no target non-MTP *weight*
+  // row past the first MTP row. A kv_part on an MTP row is explicitly allowed;
+  // PLE lookup tables and vision parts are not target weight rows.
+  int mtp_first = INT32_MAX;
+  for (const auto& e : entries) {
+    if (e.drafter_id >= 0) continue;
+    if (e.kind == MemoryEntry::Kind::mtp_layer) mtp_first = std::min(mtp_first, e.layer);
+  }
+  if (mtp_first != INT32_MAX) {
+    for (const auto& e : entries) {
+      if (e.drafter_id >= 0) continue;
+      if (e.layer < mtp_first) continue;
+      if (e.kind == MemoryEntry::Kind::mtp_layer) continue;
+      if (e.kind == MemoryEntry::Kind::kv_part) continue;
+      if (e.kind == MemoryEntry::Kind::ple_part) continue;
+      if (e.kind == MemoryEntry::Kind::vision_part) continue;
+      return std::string("MTP tail rows must be the matrix last rows");
+    }
+  }
+  // Duplicate coordinates within one model scope are rejected; distinct
+  // scopes (different drafter_id) may each hold their own (layer, expert).
+  // Multi-tier kv_part entries on distinct locations (device / pinned /
+  // pageable tiers of the same layer) are explicitly allowed.
+  for (size_t i = 0; i < entries.size(); ++i) {
+    for (size_t j = i + 1; j < entries.size(); ++j) {
+      const auto& a = entries[i];
+      const auto& b = entries[j];
+      if (a.drafter_id != b.drafter_id) continue;
+      if (a.kind == b.kind && a.layer == b.layer && a.expert == b.expert && a.table == b.table) {
+        if (a.kind == MemoryEntry::Kind::kv_part && a.location != b.location) continue;
+        return std::string("duplicate matrix cell in one model scope");
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+MemoryTable::MtpBytes MemoryTable::mtp_bytes(uint64_t context_bytes, uint64_t predict_bytes_per_depth,
+                                             int speculative_depth) {
+  MtpBytes out;
+  // Prefill runs MTP context/KV updates after every pass and no draft-predict
+  // steps (no DRAFT nodes in the prefill program): zero predict work.
+  out.prefill_kv_bytes = context_bytes;
+  out.prefill_predict_bytes = 0;
+  // Decode runs both at the speculative depth.
+  out.decode_kv_bytes = context_bytes;
+  const int depth = std::max(0, speculative_depth);
+  out.decode_predict_bytes =
+      depth > 0 && predict_bytes_per_depth > 0
+          ? (predict_bytes_per_depth > UINT64_MAX / uint64_t(depth) ? UINT64_MAX
+                                                                     : predict_bytes_per_depth * uint64_t(depth))
+          : 0;
+  return out;
+}
+
+bool MemoryTable::drafter_uses_own_entries(const std::vector<MemoryEntry>& entries, std::string* reason) {
+  // Model-scoped independence: distinct models (different drafter_id) each
+  // hold their own coordinates. Only scope violations are rejected here:
+  // drafter cells in the target scope and target weights in a drafter scope.
+  (void)reason;
+  for (const auto& e : entries) {
+    if (e.kind == MemoryEntry::Kind::drafter_part && e.drafter_id < 0) return false;
+    if ((e.kind == MemoryEntry::Kind::moe_expert || e.kind == MemoryEntry::Kind::whole_layer ||
+         e.kind == MemoryEntry::Kind::mtp_layer) &&
+        e.drafter_id >= 0)
+      return false;
+  }
+  return true;
+}
+
+bool MemoryTable::ple_fits(uint64_t bytes, bool is_pageable, std::optional<uint64_t> pinned_room,
+                            std::optional<uint64_t> pageable_room, std::optional<uint64_t> total_room,
+                            std::string* reason) {
+  auto refuse = [&](const std::string& msg) {
+    if (reason) *reason = msg;
+    return false;
+  };
+  if (bytes == 0) return true;
+  if (!is_pageable) {
+    // A non-pageable PLE table is bounded by both pinned and pageable
+    // ceilings (ResidencyFitter HostRoom): pageable RAM cannot take back what
+    // a pinned spill needs, and a cgroup reclaim ceiling binds both.
+    if (!pinned_room) return refuse("no host budget quote: pinned host room unknown, never unbounded");
+    if (!pageable_room)
+      return refuse("no pageable host budget quote: pageable room unknown, never unbounded");
+    if (*pinned_room != UINT64_MAX && bytes > *pinned_room)
+      return refuse("PLE table over pinned host budget: non-pageable table bounded by pinned ceiling");
+    if (*pageable_room != UINT64_MAX && bytes > *pageable_room)
+      return refuse("PLE table over pageable host budget: non-pageable table bounded by pageable ceiling");
+    if (total_room && *total_room != UINT64_MAX && bytes > *total_room)
+      return refuse("PLE table over OS combined host budget");
+    return true;
+  }
+  if (!pageable_room) return refuse("no pageable host budget quote: pageable room unknown, never unbounded");
+  if (*pageable_room != UINT64_MAX && bytes > *pageable_room)
+    return refuse("PLE table over pageable host budget");
+  if (total_room && *total_room != UINT64_MAX && bytes > *total_room)
+    return refuse("PLE table over OS combined host budget");
+  return true;
+}
+
+std::vector<int> MemoryTable::legal_widths(int base_rows, int align_rows, int max_rows) {
+  if (base_rows <= 0 || max_rows <= 0) return {};
+  const int64_t a = std::max<int64_t>(1, align_rows);
+  const int64_t b = base_rows;
+  const int64_t g = std::gcd(a, b);
+  const int64_t step = a / g * b;
+  if (step <= 0 || step > INT32_MAX || step > max_rows) return {};
+  std::vector<int> out;
+  for (int64_t r = step; r <= max_rows; r += step) out.push_back(int(r));
+  return out;
+}
+
+std::vector<QuoteRequest> MemoryTable::make_quote_requests(const CandidatesToQuote& opts,
+                                                                 const flyx_seq_layout& base_layout) const {
+  std::vector<QuoteRequest> out;
+  if (opts.gpu_layers.empty() || opts.gpu_experts.empty()) return out;
+  if (opts.orders.empty() || opts.paths.empty() || opts.kv_rows.empty()) return out;
+  const std::vector<int> widths = legal_widths(opts.base_rows, opts.align_rows, opts.max_rows);
+  if (widths.empty()) return out;
+  for (int gl : opts.gpu_layers) {
+    for (int ge : opts.gpu_experts) {
+      for (int rows : widths) {
+        for (interfaces::PrefillOrder order : opts.orders) {
+          for (interfaces::ColdExpertPath path : opts.paths) {
+            for (int kv : opts.kv_rows) {
+              if (gl < 0 || ge < 0 || rows <= 0 || kv < 0) continue;
+              QuoteRequest req;
+              req.layout = base_layout;
+              req.layout.strata_from = kv;
+              req.gpu_layers = gl;
+              req.gpu_experts_per_layer = ge;
+              req.rows_per_pass = rows;
+              req.order = order;
+              req.cold_path = path;
+              req.kv_full_precision_rows = kv;
+              req.committed_sessions = opts.committed_sessions;
+              req.pre_open = opts.pre_open;
+              req.borrow_target = opts.borrow_target;
+              req.return_bytes = opts.return_bytes;
+              out.push_back(req);
+            }
+          }
+        }
+      }
+    }
+  }
+  return out;
+}
+
+std::optional<MemoryNeeded> MemoryTable::quote_again_if_outdated(uint64_t quote_version, const QuoteRequest& req,
+                                                           std::string* refuse_reason) const {
+  if (refuse_reason) refuse_reason->clear();
+  if (is_current(quote_version) && default_model_set_matches()) return std::nullopt;
+  return memory_needed(req, refuse_reason);
+}
+
+std::optional<MemoryNeeded> MemoryTable::quote_all_again_if_outdated(
+    uint64_t quote_version, const std::vector<QuoteRequest>& reqs, std::string* refuse_reason) const {
+  if (refuse_reason) refuse_reason->clear();
+  if (is_current(quote_version) && default_model_set_matches()) return std::nullopt;
+  return memory_needed_many(reqs, refuse_reason);
+}
+
+namespace {
+// Structural bounds from the populated target matrix.
+int target_weight_layers(const std::vector<MemoryEntry>& entries) {
+  int top = -1;
+  for (const auto& e : entries) {
+    if (e.drafter_id >= 0) continue;
+    if (e.kind != MemoryEntry::Kind::moe_expert && e.kind != MemoryEntry::Kind::whole_layer &&
+        e.kind != MemoryEntry::Kind::mtp_layer)
+      continue;
+    top = std::max(top, e.layer);
+  }
+  return top < 0 ? 0 : top + 1;
+}
+int target_max_experts(const std::vector<MemoryEntry>& entries) {
+  int top = 0;
+  for (const auto& e : entries) {
+    if (e.drafter_id >= 0) continue;
+    if (e.kind != MemoryEntry::Kind::moe_expert) continue;
+    top = std::max(top, e.expert + 1);
+  }
+  return top;
+}
+uint64_t sat_add_u64(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
+bool checked_add3_u64(uint64_t a, uint64_t b, uint64_t c, uint64_t* out) {
+  if (a > UINT64_MAX - b) return false;
+  const uint64_t ab = a + b;
+  if (ab > UINT64_MAX - c) return false;
+  *out = ab + c;
+  return true;
+}
+std::vector<int> compute_active_drafters(const std::vector<MemoryEntry>& entries,
+                                         const std::vector<int>& demoted) {
+  std::vector<int> active;
+  for (const auto& e : entries) {
+    if (e.drafter_id < 0) continue;
+    if (std::find(demoted.begin(), demoted.end(), e.drafter_id) != demoted.end()) continue;
+    active.push_back(e.drafter_id);
+  }
+  std::sort(active.begin(), active.end());
+  active.erase(std::unique(active.begin(), active.end()), active.end());
+  return active;
+}
+bool validate_traffic_term(const MemoryNeeded::CandidateQuote::PcieTraffic& term,
+                           MemoryNeeded::CandidateQuote::Phase expected_phase, const char* wrong_phase_msg,
+                           const char* wrong_unit_msg, const char* missing_scope_msg, std::string* refuse_reason) {
+  if (term.phase != expected_phase) {
+    if (refuse_reason) *refuse_reason = wrong_phase_msg;
+    return false;
+  }
+  if (!term.applies) {
+    if (term.bytes != 0) {
+      if (refuse_reason) *refuse_reason = "contradictory traffic term: applies is false with nonzero bytes";
+      return false;
+    }
+    if (term.counted_by == MemoryNeeded::CandidateQuote::BytesCountedBy::measurement && term.scope.empty()) {
+      if (refuse_reason) *refuse_reason = missing_scope_msg;
+      return false;
+    }
+    return true;
+  }
+  if (!MemoryNeeded::CandidateQuote::unit_valid_for_phase(term.unit, term.phase)) {
+    if (refuse_reason) *refuse_reason = wrong_unit_msg;
+    return false;
+  }
+  if (term.counted_by == MemoryNeeded::CandidateQuote::BytesCountedBy::measurement && term.scope.empty()) {
+    if (refuse_reason) *refuse_reason = missing_scope_msg;
+    return false;
+  }
+  return true;
+}
+bool validate_disk_read_term(const MemoryNeeded::CandidateQuote::DiskRead& term,
+                             MemoryNeeded::CandidateQuote::Phase expected_phase, const char* wrong_phase_msg,
+                             const char* wrong_unit_msg, const char* missing_scope_msg, std::string* refuse_reason) {
+  if (term.phase != expected_phase) {
+    if (refuse_reason) *refuse_reason = wrong_phase_msg;
+    return false;
+  }
+  if (!term.applies) {
+    if (term.bytes != 0) {
+      if (refuse_reason) *refuse_reason = "contradictory traffic term: applies is false with nonzero bytes";
+      return false;
+    }
+    if (term.counted_by == MemoryNeeded::CandidateQuote::BytesCountedBy::measurement && term.scope.empty()) {
+      if (refuse_reason) *refuse_reason = missing_scope_msg;
+      return false;
+    }
+    return true;
+  }
+  if (!MemoryNeeded::CandidateQuote::unit_valid_for_phase(term.unit, term.phase)) {
+    if (refuse_reason) *refuse_reason = wrong_unit_msg;
+    return false;
+  }
+  if (term.counted_by == MemoryNeeded::CandidateQuote::BytesCountedBy::measurement && term.scope.empty()) {
+    if (refuse_reason) *refuse_reason = missing_scope_msg;
+    return false;
+  }
+  return true;
+}
+}  // namespace
+
+std::optional<MemoryTable::MainModelMemory> MemoryTable::split_load_estimate(
+    const flyx_load_estimate& est, uint64_t mtp_device, uint64_t mtp_pinned, uint64_t mtp_pageable,
+    uint64_t active_drafter_device, uint64_t active_drafter_pinned, uint64_t active_drafter_pageable,
+    uint64_t ple_device, uint64_t ple_pinned, uint64_t ple_pageable, uint64_t vision_device,
+    uint64_t vision_pinned, uint64_t vision_pageable, std::string* refuse_reason) {
+  auto refuse = [&](const std::string& reason) -> std::optional<MainModelMemory> {
+    if (refuse_reason) *refuse_reason = reason;
+    return std::nullopt;
+  };
+  if (est.draft_weights_bytes > est.weights_bytes)
+    return refuse("inconsistent load estimate: draft_weights_bytes exceeds weights_bytes");
+  if (est.draft_weights_bytes > 0 && active_drafter_device > est.draft_weights_bytes)
+    return refuse("inconsistent load estimate: active_drafter_device exceeds draft_weights_bytes");
+  auto add4 = [](uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t* out) {
+    if (a > UINT64_MAX - b) return false;
+    const uint64_t ab = a + b;
+    if (ab > UINT64_MAX - c) return false;
+    const uint64_t abc = ab + c;
+    if (abc > UINT64_MAX - d) return false;
+    *out = abc + d;
+    return true;
+  };
+  uint64_t non_target_device = 0;
+  if (!add4(mtp_device, active_drafter_device, ple_device, vision_device, &non_target_device))
+    return refuse("inconsistent load estimate: non-target device components overflow uint64_t");
+  if (non_target_device > est.weights_bytes)
+    return refuse("inconsistent load estimate: non-target device components exceed weights_bytes");
+  uint64_t non_target_pinned = 0;
+  if (!add4(mtp_pinned, active_drafter_pinned, ple_pinned, vision_pinned, &non_target_pinned))
+    return refuse("inconsistent load estimate: non-target pinned components overflow uint64_t");
+  if (non_target_pinned > est.offload_pinned_bytes)
+    return refuse("inconsistent load estimate: non-target pinned components exceed offload_pinned_bytes");
+  uint64_t non_target_pageable = 0;
+  if (!add4(mtp_pageable, active_drafter_pageable, ple_pageable, vision_pageable, &non_target_pageable))
+    return refuse("inconsistent load estimate: non-target pageable components overflow uint64_t");
+  if (non_target_pageable > est.offload_pageable_bytes)
+    return refuse("inconsistent load estimate: non-target pageable components exceed offload_pageable_bytes");
+  MainModelMemory out;
+  out.device_bytes = est.weights_bytes - non_target_device;
+  out.pinned_ram_bytes = est.offload_pinned_bytes - non_target_pinned;
+  out.pageable_ram_bytes = est.offload_pageable_bytes - non_target_pageable;
+  return out;
+}
+
+bool MemoryTable::check_for_memory_changes(std::string* refuse_reason) const {
+  auto refuse = [&](const std::string& reason) {
+    if (refuse_reason) *refuse_reason = reason;
+    return false;
+  };
+  if (!backend_.resource_snapshot) {
+    if (last_snapshot_) {
+      advance_epoch();
+      last_snapshot_.reset();
+      sync_issued_quotes_epoch();
+    }
+    return refuse("no resource snapshot quote: machine room unknown, never unbounded");
+  }
+  auto snap = backend_.resource_snapshot();
+  if (!snap) {
+    if (last_snapshot_) {
+      advance_epoch();
+      last_snapshot_.reset();
+      sync_issued_quotes_epoch();
+    }
+    return refuse("no resource snapshot quote: machine room unknown, never unbounded");
+  }
+  if (last_snapshot_ && *last_snapshot_ != *snap) {
+    advance_epoch();
+    last_snapshot_ = snap;
+    sync_issued_quotes_epoch();
+  } else if (!last_snapshot_) {
+    last_snapshot_ = snap;
+  }
+  return true;
+}
+
+bool MemoryTable::default_model_set_matches() const {
+  return !last_active_drafters_ || *last_active_drafters_ == compute_active_drafters(entries_, demoted_);
+}
+
+uint64_t MemoryTable::next_memory_table_id() {
+  static std::atomic<uint64_t> next{1};
+  return next.fetch_add(1, std::memory_order_relaxed);
+}
+
+void MemoryTable::advance_quote_version() { ++epoch_; }
+
+void MemoryTable::sync_issued_quotes_epoch() const {
+  sync_ledger_epoch(epoch_, &issued_quotes_epoch_, &issued_quotes_, &issued_requests_);
+}
+
+std::optional<MemoryNeeded::CandidateQuote> MemoryTable::read_issued_quote(
+    uint64_t quote_version, const std::string& quote_id, std::string* refuse_reason) const {
+  return read_issued_quote_checked(quote_version, quote_id, nullptr, refuse_reason);
+}
+
+std::optional<MemoryNeeded::CandidateQuote> MemoryTable::read_issued_quote_checked(
+    uint64_t quote_version, const std::string& quote_id, AvailableMemory* snap_after_out,
+    std::string* refuse_reason) const {
+  auto refuse = [&](const std::string& reason) -> std::optional<MemoryNeeded::CandidateQuote> {
+    if (refuse_reason) *refuse_reason = reason;
+    return std::nullopt;
+  };
+  // Bracket with live resource reads (before AND after re-quote): never move
+  // on stale headroom.
+  if (!backend_.resource_snapshot) {
+    if (last_snapshot_) {
+      advance_epoch();
+      last_snapshot_.reset();
+      sync_issued_quotes_epoch();
+    }
+    return refuse("no resource snapshot quote: machine room unknown, never unbounded");
+  }
+  auto snap_before = backend_.resource_snapshot();
+  if (!snap_before) {
+    if (last_snapshot_) {
+      advance_epoch();
+      last_snapshot_.reset();
+      sync_issued_quotes_epoch();
+    }
+    return refuse("no resource snapshot quote: machine room unknown, never unbounded");
+  }
+  if (last_snapshot_ && *last_snapshot_ != *snap_before) {
+    advance_epoch();
+    last_snapshot_ = snap_before;
+    sync_issued_quotes_epoch();
+    return refuse("stale quote epoch: live resource state changed before revalidation (headroom changed), nothing moved");
+  } else if (!last_snapshot_) {
+    last_snapshot_ = snap_before;
+  }
+  sync_issued_quotes_epoch();
+  if (quote_version != epoch_) {
+    return refuse("stale quote epoch: quote at " + std::to_string(quote_version) + ", table at " +
+                 std::to_string(epoch_));
+  }
+  if (quote_id.empty()) return refuse("empty quote_id");
+  const auto it = issued_quotes_.find(quote_id);
+  if (it == issued_quotes_.end()) return refuse("unknown quote_id: not issued by L2 at current epoch");
+  const MemoryNeeded::CandidateQuote& stored = it->second;
+  if (stored.memory_table_id != memory_table_id_) {
+    return refuse("quote ledger mismatch: reference issued on another table (ledger " +
+                 std::to_string(stored.memory_table_id) + " != " + std::to_string(memory_table_id_) + ")");
+  }
+  if (stored.quote_id != quote_id || stored.quote_version != quote_version) {
+    return refuse("quote reference mismatch: (quote_version, quote_id) does not match issued bill");
+  }
+  const auto rit = issued_requests_.find(quote_id);
+  if (rit == issued_requests_.end()) {
+    return refuse("unknown quote origin: no issued request for quote_id at current epoch");
+  }
+  // Live revalidation under the apply barrier: re-query the live backend and
+  // verify byte-for-byte equality. Any live bill change advances the epoch,
+  // clears the ledger, and refuses naming the live change.
+  const std::vector<int> active_before = compute_active_drafters(entries_, demoted_);
+  if (last_active_drafters_ && *last_active_drafters_ != active_before) {
+    advance_epoch();
+    issued_quotes_.clear();
+    issued_requests_.clear();
+    issued_quotes_epoch_ = epoch_;
+    return refuse("live bill state changed: active drafter set changed under held barrier");
+  }
+  std::string recompute_reason;
+  auto fresh = quote_one(rit->second, *snap_before, demoted_, &recompute_reason);
+  // AFTER quote_one, re-read live resources AND active drafters. A free-VRAM
+  // drop (200 to 0) or resource_version advance mid-quote with an unchanged
+  // bill still refuses: nothing moved on stale headroom.
+  auto snap_after = backend_.resource_snapshot();
+  const std::vector<int> active_after = compute_active_drafters(entries_, demoted_);
+  if (!snap_after || *snap_after != *snap_before || active_after != active_before ||
+      (last_active_drafters_ && *last_active_drafters_ != active_after)) {
+    advance_epoch();
+    issued_quotes_.clear();
+    issued_requests_.clear();
+    issued_quotes_epoch_ = epoch_;
+    last_snapshot_ = snap_after ? snap_after : snap_before;
+    return refuse("live resource state changed mid-revalidation: nothing moved");
+  }
+  if (!fresh || fresh->candidates.empty()) {
+    advance_epoch();
+    issued_quotes_.clear();
+    issued_requests_.clear();
+    issued_quotes_epoch_ = epoch_;
+    last_snapshot_ = snap_after;
+    return refuse(std::string("live bill state changed: live backend re-quote refused (") +
+                  (recompute_reason.empty() ? "unknown" : recompute_reason) + ")");
+  }
+  const auto& recomputed = fresh->candidates.front();
+  if (recomputed != stored) {
+    advance_epoch();
+    issued_quotes_.clear();
+    issued_requests_.clear();
+    issued_quotes_epoch_ = epoch_;
+    last_snapshot_ = snap_after;
+    return refuse("live bill state changed: weight, session, workspace, traffic, or move bytes changed");
+  }
+  // Cold opens must fit the full resident admission footprint (plus return
+  // fence) in live VRAM; post-open stays check zero incremental allocation, and
+  // post-open transitions check fresh incremental upload + new workspace +
+  // session growth against live free_vram.
+  {
+    std::string adm_reason;
+    const auto need = stored.memory_to_reserve(&adm_reason);
+    if (!need) return refuse(adm_reason);
+    const bool is_cold_open = stored.pre_open || !stored.prior_candidate_id.has_value();
+    if (is_cold_open) {
+      if (need->device_admission > snap_after->free_vram) {
+        return refuse("insufficient live VRAM: stored admission exceeds live free_vram, nothing moved");
+      }
+    } else {
+      const uint64_t inc_known =
+          sat_add_u64(stored.upload_bytes.value_or(0),
+                      sat_add_u64(need->new_workspace_bytes, need->session_growth_bytes));
+      if (inc_known > snap_after->free_vram) {
+        return refuse("insufficient live VRAM: incremental peak exceeds live free_vram, nothing moved");
+      }
+    }
+  }
+  if (snap_after_out) *snap_after_out = *snap_after;
+  return stored;
+}
+
+bool MemoryTable::apply_plan(
+    uint64_t quote_version, const std::string& quote_id,
+    const std::function<bool()>& barrier_held,
+    const std::function<bool(const MemoryNeeded::CandidateQuote&, std::string* refuse_reason)>& apply_fn,
+    std::string* refuse_reason,
+    bool is_settle,
+    std::optional<uint64_t> return_fence_override,
+    std::optional<uint64_t> live_device_free,
+    std::optional<uint64_t> live_pinned_free,
+    std::optional<uint64_t> live_pageable_free,
+    std::optional<int> override_sessions,
+    bool perform_move) const {
+  if (refuse_reason) refuse_reason->clear();
+  auto refuse = [&](const std::string& reason) {
+    if (refuse_reason) *refuse_reason = reason;
+    return false;
+  };
+  if (shadow_only_) return refuse("frozen shadow quote cannot authorize apply or settle: live authority ledger required");
+  if (!barrier_held || !barrier_held()) return refuse("sole-request barrier lost during apply: nothing moved");
+  if (!apply_fn) return refuse("missing apply callback");
+
+  AvailableMemory snap_after;
+  const auto resolved = read_issued_quote_checked(quote_version, quote_id, &snap_after, refuse_reason);
+  if (!resolved) return false;
+  if (!barrier_held()) return refuse("sole-request barrier lost during quote re-verification: nothing moved");
+  if (resolved->shadow_only) return refuse("frozen shadow quote cannot authorize apply or settle: live authority ledger required");
+
+  const std::optional<int> effective_sessions =
+      override_sessions.has_value() ? std::optional<int>(std::max(*override_sessions, resolved->committed_sessions))
+                                    : std::nullopt;
+  const auto need = resolved->memory_to_reserve(refuse_reason, effective_sessions);
+  if (!need) return false;
+  if (return_fence_override.has_value() && resolved->return_bytes.has_value() &&
+      *return_fence_override < need->return_fence) {
+    return refuse("insufficient return reservation: below quote return_bytes");
+  }
+
+  const uint64_t vram_free = live_device_free.has_value() ? std::min(*live_device_free, snap_after.free_vram)
+                                                          : snap_after.free_vram;
+  const uint64_t fence = return_fence_override.has_value() ? std::max(*return_fence_override, need->return_fence)
+                                                           : need->return_fence;
+  auto min_host_room = [](std::optional<uint64_t> snap_room, std::optional<uint64_t> caller_room)
+      -> std::optional<uint64_t> {
+    if (!snap_room.has_value()) return caller_room;
+    if (!caller_room.has_value()) return snap_room;
+    if (*snap_room == UINT64_MAX) return caller_room;
+    if (*caller_room == UINT64_MAX) return snap_room;
+    return std::min(*snap_room, *caller_room);
+  };
+  const auto pinned_room = min_host_room(snap_after.pinned_host_budget, live_pinned_free);
+  const auto pageable_room = min_host_room(snap_after.pageable_host_budget, live_pageable_free);
+
+  if (perform_move) {
+    if (resolved->pre_open) {
+      if (is_settle) return refuse("pre-open reservation cannot call settle_return");
+      if (sat_add_u64(need->device_admission, fence) > vram_free) {
+        return refuse("pre-open device headroom short: admission plus return exceeds backend");
+      }
+    } else if (is_settle) {
+      if (fence == 0) return refuse("no return space fenced: nothing to settle");
+      if (!resolved->upload_bytes.has_value()) {
+        return refuse("unknown upload_bytes: settle_return requires explicit quoted upload_bytes");
+      }
+      const uint64_t settle_peak =
+          sat_add_u64(sat_add_u64(*resolved->upload_bytes, need->new_workspace_bytes), need->session_growth_bytes);
+      if (settle_peak > vram_free) {
+        return refuse("settle device headroom short: upload, workspace, and session growth exceed backend");
+      }
+    } else {
+      if (!resolved->upload_bytes.has_value()) {
+        return refuse("unknown upload_bytes: non-pre-open move requires explicit quoted upload_bytes");
+      }
+      const uint64_t inc_peak =
+          sat_add_u64(sat_add_u64(*resolved->upload_bytes, need->new_workspace_bytes),
+                      sat_add_u64(need->session_growth_bytes, fence));
+      if (inc_peak > vram_free) {
+        return refuse("device headroom short: upload, workspace, session growth, and return exceed backend");
+      }
+    }
+  }
+  if (pinned_room.has_value() && *pinned_room != UINT64_MAX && need->pinned > *pinned_room) {
+    return refuse(is_settle ? "settle pinned headroom short"
+                            : (resolved->pre_open ? "pre-open pinned headroom short" : "pinned headroom short"));
+  }
+  if (pageable_room.has_value() && *pageable_room != UINT64_MAX && need->pageable > *pageable_room) {
+    return refuse(is_settle ? "settle pageable headroom short"
+                            : (resolved->pre_open ? "pre-open pageable headroom short" : "pageable headroom short"));
+  }
+  if (!barrier_held()) return refuse("sole-request barrier lost before move: nothing moved");
+  return apply_fn(*resolved, refuse_reason);
+}
+
+bool MemoryTable::is_current(const MemoryNeeded& quote) const {
+  if (!check_for_memory_changes()) return false;
+  sync_issued_quotes_epoch();
+  if (quote.quote_version != epoch_) return false;
+  if (quote.candidates.empty()) return false;
+  if (!last_active_drafters_ || quote.active_drafters != *last_active_drafters_) return false;
+  if (!last_snapshot_ || quote.free_vram != last_snapshot_->free_vram ||
+      quote.pinned_host_budget != last_snapshot_->pinned_host_budget ||
+      quote.pageable_host_budget != last_snapshot_->pageable_host_budget ||
+      quote.total_host_budget != last_snapshot_->total_host_budget)
+    return false;
+  for (const auto& c : quote.candidates) {
+    const auto it = issued_quotes_.find(c.quote_id);
+    if (it == issued_quotes_.end() || it->second != c) return false;
+  }
+  return true;
+}
+
+std::optional<MemoryNeeded> MemoryTable::quote_one(const QuoteRequest& req,
+                                                         const AvailableMemory& snapshot,
+                                                         const std::vector<int>& demoted,
+                                                         std::string* refuse_reason) const {
+  auto refuse = [&](const std::string& reason) -> std::optional<MemoryNeeded> {
+    if (refuse_reason) *refuse_reason = reason;
+    return std::nullopt;
+  };
+  {
+    std::string shape_err;
+    if (!shape_.valid(&shape_err)) return refuse("invalid memory size calculator: " + shape_err);
+  }
+  if (!validate_quote_request_common(req, refuse_reason)) return std::nullopt;
+  if (req.gpu_layers < 0) return refuse("negative gpu_layers");
+  if (req.gpu_experts_per_layer < 0) return refuse("negative gpu_experts_per_layer");
+  if (backend_.supported_candidates) {
+    auto supported = backend_.supported_candidates(req.layout);
+    if (!supported || supported->empty())
+      return refuse("no supported candidates quote: backend placement list unknown or empty, never guessed");
+    bool known = false;
+    for (const auto& s : *supported) {
+      if (same_placement_for_support(req, s)) {
+        known = true;
+        break;
+      }
+    }
+    if (!known)
+      return refuse("unsupported placement: request not in backend supported_candidates for this layout");
+  }
+  const int layers = target_weight_layers(entries_);
+  const int max_experts = target_max_experts(entries_);
+  if (req.gpu_layers > layers)
+    return refuse("gpu_layers exceeds target matrix weight layers: candidate not in the populated matrix");
+  if (req.gpu_experts_per_layer > max_experts)
+    return refuse("gpu_experts_per_layer exceeds target matrix experts: candidate not in the populated matrix");
+  if (!backend_.main_model_memory) return refuse("no main_model_memory quote entry");
+  auto main_cap = backend_.main_model_memory(req);
+  if (!main_cap) return refuse("no main_model_memory quote for candidate: target bytes unknown, never guessed");
+  if (!backend_.seq_size) return refuse("no seq_size quote entry");
+  auto seq = backend_.seq_size(req);
+  if (!seq) return refuse("no seq_size quote for candidate: session bytes unknown, never guessed");
+  if (seq->strata_from < 0) return refuse("invalid backend seq_size strata_from < 0");
+  const int effective_switch = seq->strata_from;
+  if (!backend_.workspace_quote) return refuse("no workspace quote entry");
+  auto workspace_bytes = backend_.workspace_quote(req);
+  if (!workspace_bytes) return refuse("no workspace quote for candidate: pass buffers unknown, never 0");
+  if (req.rows_per_pass <= 0) return refuse("no legal rows_per_pass enumerated for candidate");
+  using Phase = MemoryNeeded::CandidateQuote::Phase;
+  using BytesPer = MemoryNeeded::CandidateQuote::BytesPer;
+  using BytesCountedBy = MemoryNeeded::CandidateQuote::BytesCountedBy;
+  using PcieTraffic = MemoryNeeded::CandidateQuote::PcieTraffic;
+  using DiskRead = MemoryNeeded::CandidateQuote::DiskRead;
+  const uint64_t cand_device = main_cap->device_bytes;
+  const uint64_t cand_pinned = main_cap->pinned_ram_bytes;
+  const uint64_t cand_pageable = main_cap->pageable_ram_bytes;
+  const uint64_t cand_cold = main_cap->cold_expert_ram_bytes;
+  if (cand_cold > sat_add_u64(cand_pinned, cand_pageable))
+    return refuse("inconsistent target host bill: cold_expert_ram_bytes exceeds host_pinned+host_pageable");
+  const uint64_t target_general_host = sat_add_u64(cand_pinned, cand_pageable) - cand_cold;
+  if (target_general_host > 0) {
+    if (!main_cap->main_model_non_expert_prefill_pcie_traffic || !main_cap->main_model_non_expert_decode_pcie_traffic)
+      return refuse("missing general weight traffic quote: non-zero general target host weights need prefill and decode terms");
+    std::string gw_reason;
+    if (!validate_traffic_term(*main_cap->main_model_non_expert_prefill_pcie_traffic, Phase::prefill,
+                               "main_model_non_expert_prefill_pcie_traffic must have prefill phase",
+                               "main_model_non_expert_prefill_pcie_traffic unit invalid for prefill phase",
+                               "measured general weight traffic missing scope", &gw_reason))
+      return refuse(gw_reason);
+    if (!validate_traffic_term(*main_cap->main_model_non_expert_decode_pcie_traffic, Phase::decode,
+                               "main_model_non_expert_decode_pcie_traffic must have decode phase",
+                               "main_model_non_expert_decode_pcie_traffic unit invalid for decode phase",
+                               "measured general weight traffic missing scope", &gw_reason))
+      return refuse(gw_reason);
+  } else {
+    if (main_cap->main_model_non_expert_prefill_pcie_traffic) {
+      std::string gw_reason;
+      if (!validate_traffic_term(*main_cap->main_model_non_expert_prefill_pcie_traffic, Phase::prefill,
+                                 "main_model_non_expert_prefill_pcie_traffic must have prefill phase",
+                                 "main_model_non_expert_prefill_pcie_traffic unit invalid for prefill phase",
+                                 "measured general weight traffic missing scope", &gw_reason))
+        return refuse(gw_reason);
+    }
+    if (main_cap->main_model_non_expert_decode_pcie_traffic) {
+      std::string gw_reason;
+      if (!validate_traffic_term(*main_cap->main_model_non_expert_decode_pcie_traffic, Phase::decode,
+                                 "main_model_non_expert_decode_pcie_traffic must have decode phase",
+                                 "main_model_non_expert_decode_pcie_traffic unit invalid for decode phase",
+                                 "measured general weight traffic missing scope", &gw_reason))
+        return refuse(gw_reason);
+    }
+  }
+  const uint64_t sess_device = seq->device;
+  uint64_t sess_pinned = 0;
+  uint64_t sess_pageable = 0;
+  if (!split_seq_host_bytes(*seq, &sess_pinned, &sess_pageable, refuse_reason)) return std::nullopt;
+  BytesCountedBy qsa_decode_counted_by = BytesCountedBy::estimate;
+  BytesCountedBy qsa_prefill_counted_by = BytesCountedBy::estimate;
+  std::string qsa_decode_scope;
+  std::string qsa_prefill_scope;
+  if (backend_.qsa_pcie_traffic_counted_by) {
+    auto prov = backend_.qsa_pcie_traffic_counted_by(req);
+    if (!prov)
+      return refuse("no QSA traffic provenance quote: backend qsa_pcie_traffic_counted_by returned nullopt");
+    if (prov->decode_counted_by == BytesCountedBy::measurement && prov->decode_scope.empty())
+      return refuse("measured QSA traffic missing scope");
+    if (prov->prefill_counted_by == BytesCountedBy::measurement && prov->prefill_scope.empty())
+      return refuse("measured QSA traffic missing scope");
+    qsa_decode_counted_by = prov->decode_counted_by;
+    qsa_prefill_counted_by = prov->prefill_counted_by;
+    qsa_decode_scope = prov->decode_scope;
+    qsa_prefill_scope = prov->prefill_scope;
+  }
+  const std::string new_id =
+      format_candidate_id(req.gpu_layers, req.gpu_experts_per_layer, seq->device_positions, seq->copies,
+                          effective_switch, req.order, req.cold_path, req.borrow_target, req.rows_per_pass);
+  std::optional<uint64_t> download_bytes;
+  std::optional<uint64_t> upload_bytes;
+  const bool identical = req.current_candidate_id.has_value() && *req.current_candidate_id == new_id;
+  if (identical) {
+    download_bytes = 0;
+    upload_bytes = 0;
+  } else if (backend_.move_bytes) {
+    if (const auto quoted = backend_.move_bytes(req)) {
+      download_bytes = quoted->first;
+      upload_bytes = quoted->second;
+    } else {
+      download_bytes = std::nullopt;
+      upload_bytes = std::nullopt;
+    }
+  } else {
+    download_bytes = std::nullopt;
+    upload_bytes = std::nullopt;
+  }
+  if (backend_.plan_facts) (void)backend_.plan_facts();
+  if (backend_.expert_cold_routes && req.rows_per_pass > 0) (void)backend_.expert_cold_routes(req.rows_per_pass);
+  // Per-candidate MTP, drafter, KV, PLE, and vision bills feed every quote.
+  bool has_mtp = false, has_kv = false, has_table = false, has_ram_offgpu_table = false, has_disk_table = false;
+  bool has_vision = false;
+  for (const auto& e : entries_) {
+    if (e.kind == MemoryEntry::Kind::mtp_layer && e.drafter_id < 0) has_mtp = true;
+    if (e.kind == MemoryEntry::Kind::kv_part) has_kv = true;
+    if (e.kind == MemoryEntry::Kind::ple_part) {
+      has_table = true;
+      if (e.location == MemoryLocation::pinned_ram || e.location == MemoryLocation::pageable_ram)
+        has_ram_offgpu_table = true;
+      if (e.location == MemoryLocation::disk) has_disk_table = true;
+    }
+    if (e.kind == MemoryEntry::Kind::vision_part) has_vision = true;
+  }
+  const std::vector<int> active_drafters = compute_active_drafters(entries_, demoted);
+  uint64_t extra_device = 0, extra_pinned = 0, extra_pageable = 0;
+  uint64_t mtp_ram_bytes = 0, drafter_ram_bytes = 0;
+  SessionMemoryUse extra_session;
+  std::optional<PcieTraffic> mtp_prefill_context_pcie_traffic;
+  std::optional<PcieTraffic> mtp_decode_context_pcie_traffic;
+  std::optional<PcieTraffic> mtp_decode_predict_pcie_traffic;
+  if (has_mtp) {
+    if (!backend_.mtp_quote) return refuse("no MTP quote: MTP tail rows present, backend mtp_quote missing");
+    auto mtp = backend_.mtp_quote(req);
+    if (!mtp) return refuse("no MTP quote for candidate: MTP bytes unknown, never guessed");
+    if (mtp->bills.prefill_predict_bytes != 0)
+      return refuse("MTP prefill must bill zero draft-predict work");
+    if (!mtp->prefill_context_pcie_traffic || !mtp->decode_context_pcie_traffic || !mtp->decode_predict_pcie_traffic)
+      return refuse("missing MTP traffic quote");
+    std::string term_reason;
+    if (!validate_traffic_term(*mtp->prefill_context_pcie_traffic, Phase::prefill,
+                               "MTP prefill_context_pcie_traffic must have prefill phase",
+                               "MTP prefill_context_pcie_traffic unit invalid for prefill phase",
+                               "measured MTP traffic missing scope", &term_reason) ||
+        !validate_traffic_term(*mtp->decode_context_pcie_traffic, Phase::decode,
+                               "MTP decode_context_pcie_traffic must have decode phase",
+                               "MTP decode_context_pcie_traffic unit invalid for decode phase",
+                               "measured MTP traffic missing scope", &term_reason) ||
+        !validate_traffic_term(*mtp->decode_predict_pcie_traffic, Phase::decode,
+                               "MTP decode_predict_pcie_traffic must have decode phase",
+                               "MTP decode_predict_pcie_traffic unit invalid for decode phase",
+                               "measured MTP traffic missing scope", &term_reason))
+      return refuse(term_reason);
+    auto mtp_term_consistent = [](uint64_t bill_bytes, const PcieTraffic& term) {
+      if (bill_bytes > 0) return term.applies && term.bytes == bill_bytes;
+      return !term.applies || term.bytes == 0;
+    };
+    if (!mtp_term_consistent(mtp->bills.prefill_kv_bytes, *mtp->prefill_context_pcie_traffic))
+      return refuse("inconsistent MTP traffic: prefill_context_pcie_traffic inconsistent with bills.prefill_kv_bytes");
+    if (!mtp_term_consistent(mtp->bills.decode_kv_bytes, *mtp->decode_context_pcie_traffic))
+      return refuse("inconsistent MTP traffic: decode_context_pcie_traffic inconsistent with bills.decode_kv_bytes");
+    if (!mtp_term_consistent(mtp->bills.decode_predict_bytes, *mtp->decode_predict_pcie_traffic))
+      return refuse("inconsistent MTP traffic: decode_predict_pcie_traffic inconsistent with bills.decode_predict_bytes");
+    mtp_prefill_context_pcie_traffic = mtp->prefill_context_pcie_traffic;
+    mtp_decode_context_pcie_traffic = mtp->decode_context_pcie_traffic;
+    mtp_decode_predict_pcie_traffic = mtp->decode_predict_pcie_traffic;
+    mtp_ram_bytes = sat_add_u64(mtp->pinned_ram_bytes, mtp->pageable_ram_bytes);
+    extra_device = sat_add_u64(extra_device, mtp->device_bytes);
+    extra_pinned = sat_add_u64(extra_pinned, mtp->pinned_ram_bytes);
+    extra_pageable = sat_add_u64(extra_pageable, mtp->pageable_ram_bytes);
+    extra_session.device_bytes = sat_add_u64(extra_session.device_bytes, mtp->session.device_bytes);
+    extra_session.pinned_ram_bytes =
+        sat_add_u64(extra_session.pinned_ram_bytes, mtp->session.pinned_ram_bytes);
+    extra_session.pageable_ram_bytes =
+        sat_add_u64(extra_session.pageable_ram_bytes, mtp->session.pageable_ram_bytes);
+  }
+  std::vector<MemoryNeeded::CandidateQuote::DrafterPcieTraffic> drafter_pcie_traffic;
+  for (int id : active_drafters) {
+    if (!backend_.drafter_quote) return refuse("no drafter quote: external drafter present, backend drafter_quote missing");
+    auto dq = backend_.drafter_quote(id, req);
+    if (!dq) return refuse("no drafter quote for candidate: drafter bytes unknown, never guessed");
+    if (!dq->prefill_pcie_traffic || !dq->decode_pcie_traffic)
+      return refuse("missing drafter traffic quote: both prefill and decode phases must be stated explicitly");
+    std::string term_reason;
+    if (!validate_traffic_term(*dq->prefill_pcie_traffic, Phase::prefill,
+                               "drafter prefill_pcie_traffic must have prefill phase",
+                               "drafter prefill_pcie_traffic unit invalid for prefill phase",
+                               "measured drafter traffic missing scope", &term_reason) ||
+        !validate_traffic_term(*dq->decode_pcie_traffic, Phase::decode,
+                               "drafter decode_pcie_traffic must have decode phase",
+                               "drafter decode_pcie_traffic unit invalid for decode phase",
+                               "measured drafter traffic missing scope", &term_reason))
+      return refuse(term_reason);
+    const uint64_t dq_host = sat_add_u64(dq->pinned_ram_bytes, dq->pageable_ram_bytes);
+    drafter_ram_bytes = sat_add_u64(drafter_ram_bytes, dq_host);
+    drafter_pcie_traffic.push_back(
+        MemoryNeeded::CandidateQuote::DrafterPcieTraffic{id, *dq->prefill_pcie_traffic, *dq->decode_pcie_traffic, dq_host});
+    extra_device = sat_add_u64(extra_device, dq->device_bytes);
+    extra_pinned = sat_add_u64(extra_pinned, dq->pinned_ram_bytes);
+    extra_pageable = sat_add_u64(extra_pageable, dq->pageable_ram_bytes);
+    extra_session.device_bytes = sat_add_u64(extra_session.device_bytes, dq->session.device_bytes);
+    extra_session.pinned_ram_bytes =
+        sat_add_u64(extra_session.pinned_ram_bytes, dq->session.pinned_ram_bytes);
+    extra_session.pageable_ram_bytes =
+        sat_add_u64(extra_session.pageable_ram_bytes, dq->session.pageable_ram_bytes);
+  }
+  if (has_kv) {
+    bool target_kv_bytes = false;
+    for (const auto& e : entries_) {
+      if (e.kind == MemoryEntry::Kind::kv_part && e.drafter_id < 0 && e.bytes > 0) {
+        target_kv_bytes = true;
+        break;
+      }
+    }
+    if (target_kv_bytes && seq->device == 0 && seq->host == 0)
+      return refuse("inconsistent KV session bill: KV cells present yet seq_size reports no session bytes");
+  }
+  uint64_t ple_device = 0, ple_pinned = 0, ple_pageable = 0;
+  bool ple_non_pageable = false;
+  std::optional<PcieTraffic> ple_prefill_pcie_traffic;
+  std::optional<PcieTraffic> ple_decode_pcie_traffic;
+  std::optional<DiskRead> ple_prefill_disk_reads;
+  std::optional<DiskRead> ple_decode_disk_reads;
+  if (has_table) {
+    if (!backend_.ple_quote) return refuse("no PLE quote: table cells present, backend ple_quote missing");
+    auto ple = backend_.ple_quote(req);
+    if (!ple) return refuse("no PLE quote for candidate: table bytes unknown, never guessed");
+    const bool needs_ram_link_traffic =
+        has_ram_offgpu_table || ple->pinned_ram_bytes > 0 || ple->pageable_ram_bytes > 0;
+    if (needs_ram_link_traffic && (!ple->prefill_pcie_traffic || !ple->decode_pcie_traffic))
+      return refuse("missing PLE link traffic quote: off-GPU RAM tables need prefill and decode link traffic");
+    if (ple->prefill_pcie_traffic.has_value() != ple->decode_pcie_traffic.has_value())
+      return refuse("incomplete PLE traffic quote: both prefill and decode phases must be stated explicitly");
+    std::string term_reason;
+    if (ple->prefill_pcie_traffic) {
+      if (!validate_traffic_term(*ple->prefill_pcie_traffic, Phase::prefill,
+                                 "PLE prefill_pcie_traffic must have prefill phase",
+                                 "PLE prefill_pcie_traffic unit invalid for prefill phase",
+                                 "measured PLE link traffic missing scope", &term_reason))
+        return refuse(term_reason);
+      ple_prefill_pcie_traffic = ple->prefill_pcie_traffic;
+    }
+    if (ple->decode_pcie_traffic) {
+      if (!validate_traffic_term(*ple->decode_pcie_traffic, Phase::decode,
+                                 "PLE decode_pcie_traffic must have decode phase",
+                                 "PLE decode_pcie_traffic unit invalid for decode phase",
+                                 "measured PLE link traffic missing scope", &term_reason))
+        return refuse(term_reason);
+      ple_decode_pcie_traffic = ple->decode_pcie_traffic;
+    }
+    const bool needs_disk_reads = has_disk_table || ple->disk_bytes > 0 ||
+                                  ple->disk_staging_device_bytes > 0 || ple->disk_staging_pinned_bytes > 0 ||
+                                  ple->disk_staging_pageable_bytes > 0;
+    if (needs_disk_reads) {
+      if (!ple->prefill_disk_reads || !ple->decode_disk_reads)
+        return refuse("missing PLE disk read quote: disk tables need prefill and decode disk reads");
+      if (!snapshot.disk_staging_budget)
+        return refuse("missing disk staging budget: disk tables need staging room, never unbounded");
+      const uint64_t staging = sat_add_u64(
+          sat_add_u64(ple->disk_staging_device_bytes, ple->disk_staging_pinned_bytes),
+          ple->disk_staging_pageable_bytes);
+      if (staging > *snapshot.disk_staging_budget)
+        return refuse("disk staging over budget: PLE disk staging exceeds staging room");
+    }
+    if (ple->prefill_disk_reads.has_value() != ple->decode_disk_reads.has_value())
+      return refuse("incomplete PLE traffic quote: both prefill and decode disk read phases must be stated explicitly");
+    if (ple->prefill_disk_reads) {
+      if (!validate_disk_read_term(*ple->prefill_disk_reads, Phase::prefill,
+                                   "PLE prefill_disk_reads must have prefill phase",
+                                   "PLE prefill_disk_reads unit invalid for prefill phase",
+                                   "measured PLE disk reads missing scope", &term_reason))
+        return refuse(term_reason);
+      ple_prefill_disk_reads = ple->prefill_disk_reads;
+    }
+    if (ple->decode_disk_reads) {
+      if (!validate_disk_read_term(*ple->decode_disk_reads, Phase::decode,
+                                   "PLE decode_disk_reads must have decode phase",
+                                   "PLE decode_disk_reads unit invalid for decode phase",
+                                   "measured PLE disk reads missing scope", &term_reason))
+        return refuse(term_reason);
+      ple_decode_disk_reads = ple->decode_disk_reads;
+    }
+    ple_non_pageable = ple->non_pageable_host;
+    ple_device = sat_add_u64(ple->device_bytes, ple->disk_staging_device_bytes);
+    ple_pinned = sat_add_u64(ple->pinned_ram_bytes, ple->disk_staging_pinned_bytes);
+    ple_pageable = sat_add_u64(ple->pageable_ram_bytes, ple->disk_staging_pageable_bytes);
+  }
+  uint64_t vision_device = 0, vision_pinned = 0, vision_pageable = 0;
+  uint64_t vision_ram_bytes = 0;
+  std::optional<PcieTraffic> vision_prefill_pcie_traffic;
+  if (has_vision) {
+    if (!backend_.vision_quote) return refuse("no vision quote: vision parts present, backend vision_quote missing");
+    auto vis = backend_.vision_quote(req);
+    if (!vis) return refuse("no vision quote for candidate: vision bytes unknown, never guessed");
+    const bool needs_vision_link = vis->pinned_ram_bytes > 0 || vis->pageable_ram_bytes > 0;
+    if (needs_vision_link && !vis->prefill_pcie_traffic)
+      return refuse("missing vision traffic quote: off-GPU vision needs prefill link traffic");
+    if (vis->prefill_pcie_traffic) {
+      std::string term_reason;
+      if (!validate_traffic_term(*vis->prefill_pcie_traffic, Phase::prefill,
+                                 "vision prefill_pcie_traffic must have prefill phase",
+                                 "vision prefill_pcie_traffic unit invalid for prefill phase",
+                                 "measured vision traffic missing scope", &term_reason))
+        return refuse(term_reason);
+      vision_prefill_pcie_traffic = vis->prefill_pcie_traffic;
+    }
+    vision_device = vis->device_bytes;
+    vision_pinned = vis->pinned_ram_bytes;
+    vision_pageable = vis->pageable_ram_bytes;
+    vision_ram_bytes = sat_add_u64(vision_pinned, vision_pageable);
+  }
+  MemoryNeeded out;
+  out.quote_version = epoch_;
+  out.active_drafters = active_drafters;
+  out.free_vram = snapshot.free_vram;
+  out.pinned_host_budget = snapshot.pinned_host_budget;
+  out.pageable_host_budget = snapshot.pageable_host_budget;
+  out.total_host_budget = snapshot.total_host_budget;
+  out.shape = shape_;
+  out.workspace = {{req.rows_per_pass, *workspace_bytes}};
+  MemoryNeeded::CandidateQuote qc;
+  qc.candidate_id = new_id;
+  qc.quote_version = epoch_;
+  qc.memory_table_id = memory_table_id_;
+  qc.rows_per_pass = req.rows_per_pass;
+  qc.workspace_bytes = *workspace_bytes;
+  qc.workspace_quoted = true;
+  qc.device_bytes = sat_add_u64(sat_add_u64(sat_add_u64(cand_device, extra_device), ple_device), vision_device);
+  qc.pinned_ram_bytes = sat_add_u64(sat_add_u64(sat_add_u64(cand_pinned, extra_pinned), ple_pinned), vision_pinned);
+  qc.pageable_ram_bytes =
+      sat_add_u64(sat_add_u64(sat_add_u64(cand_pageable, extra_pageable), ple_pageable), vision_pageable);
+  qc.main_model_non_expert_ram_bytes = target_general_host;
+  qc.main_model_cold_expert_ram_bytes = cand_cold;
+  qc.mtp_ram_bytes = mtp_ram_bytes;
+  qc.drafter_ram_bytes = drafter_ram_bytes;
+  qc.ple_ram_bytes = sat_add_u64(ple_pinned, ple_pageable);
+  qc.vision_ram_bytes = vision_ram_bytes;
+  qc.main_model_non_expert_prefill_pcie_traffic = main_cap->main_model_non_expert_prefill_pcie_traffic;
+  qc.main_model_non_expert_decode_pcie_traffic = main_cap->main_model_non_expert_decode_pcie_traffic;
+  qc.session.device_bytes = sat_add_u64(sess_device, extra_session.device_bytes);
+  qc.session.pinned_ram_bytes = sat_add_u64(sess_pinned, extra_session.pinned_ram_bytes);
+  qc.session.pageable_ram_bytes = sat_add_u64(sess_pageable, extra_session.pageable_ram_bytes);
+  uint64_t per_session_growth_bytes = 0;
+  if (!req.pre_open && req.current_candidate_id.has_value() && !identical) {
+    int prior_l = 0, prior_e = 0, prior_d = 0, prior_h = 0, prior_s = 0, prior_r = 0;
+    interfaces::PrefillOrder prior_order = interfaces::PrefillOrder::pass_by_pass;
+    interfaces::ColdExpertPath prior_cold = interfaces::ColdExpertPath::gpu_reads_ram;
+    std::optional<std::string> prior_borrow;
+    if (!parse_candidate_id(*req.current_candidate_id, &prior_l, &prior_e, &prior_d, &prior_h, &prior_s,
+                            &prior_order, &prior_cold, &prior_borrow, &prior_r)) {
+      return refuse("invalid prior_candidate_id: cannot determine source session allocation");
+    }
+    QuoteRequest prior_req = req;
+    prior_req.gpu_layers = prior_l;
+    prior_req.gpu_experts_per_layer = prior_e;
+    prior_req.layout.device_positions = prior_d;
+    prior_req.kv_full_precision_rows = prior_s;
+    prior_req.layout.strata_from = prior_s;
+    prior_req.order = prior_order;
+    prior_req.cold_path = prior_cold;
+    prior_req.borrow_target = prior_borrow;
+    prior_req.rows_per_pass = prior_r;
+    prior_req.current_candidate_id = std::nullopt;
+    const auto prior_seq = backend_.seq_size(prior_req);
+    if (!prior_seq) {
+      return refuse("no seq_size quote for prior candidate: session growth unknown, never 0");
+    }
+    uint64_t prior_extra_sess = 0;
+    if (has_mtp) {
+      const auto prior_mtp = backend_.mtp_quote(prior_req);
+      if (!prior_mtp) return refuse("no MTP quote for prior candidate: session growth unknown, never 0");
+      prior_extra_sess = sat_add_u64(prior_extra_sess, prior_mtp->session.device_bytes);
+    }
+    for (int id : active_drafters) {
+      const auto prior_dq = backend_.drafter_quote(id, prior_req);
+      if (!prior_dq) return refuse("no drafter quote for prior candidate: session growth unknown, never 0");
+      prior_extra_sess = sat_add_u64(prior_extra_sess, prior_dq->session.device_bytes);
+    }
+    const uint64_t prior_per_sess = sat_add_u64(prior_seq->device, prior_extra_sess);
+    per_session_growth_bytes =
+        qc.session.device_bytes > prior_per_sess ? qc.session.device_bytes - prior_per_sess : 0;
+  }
+  qc.session_growth_bytes = per_session_growth_bytes;
+  qc.qsa_decode_pcie_traffic = PcieTraffic{seq->qsa_round_bytes, Phase::decode, BytesPer::row,
+                                      qsa_decode_counted_by, qsa_decode_scope};
+  qc.qsa_prefill_pcie_traffic = PcieTraffic{seq->qsa_prompt_bytes, Phase::prefill, BytesPer::row,
+                                       qsa_prefill_counted_by, qsa_prefill_scope};
+  qc.mtp_prefill_context_pcie_traffic = mtp_prefill_context_pcie_traffic;
+  qc.mtp_decode_context_pcie_traffic = mtp_decode_context_pcie_traffic;
+  qc.mtp_decode_predict_pcie_traffic = mtp_decode_predict_pcie_traffic;
+  qc.drafter_pcie_traffic = std::move(drafter_pcie_traffic);
+  qc.ple_prefill_pcie_traffic = ple_prefill_pcie_traffic;
+  qc.ple_decode_pcie_traffic = ple_decode_pcie_traffic;
+  qc.ple_prefill_disk_reads = ple_prefill_disk_reads;
+  qc.ple_decode_disk_reads = ple_decode_disk_reads;
+  qc.vision_prefill_pcie_traffic = vision_prefill_pcie_traffic;
+  qc.download_bytes = download_bytes;
+  qc.upload_bytes = upload_bytes;
+  qc.return_bytes = req.return_bytes;
+  qc.max_ctx = req.layout.max_ctx;
+  qc.kv_storage_method = req.layout.method;
+  qc.kv_storage_method_value = req.layout.method_arg;
+  qc.kv_host_copy_mode = req.layout.copy_host;
+  qc.committed_sessions = req.committed_sessions;
+  qc.pre_open = req.pre_open;
+  qc.gpu_layers = req.gpu_layers;
+  qc.gpu_experts_per_layer = req.gpu_experts_per_layer;
+  qc.device_positions = seq->device_positions;
+  qc.hosted_copies = seq->copies;
+  qc.kv_full_precision_rows = effective_switch;
+  qc.order = req.order;
+  qc.cold_path = req.cold_path;
+  qc.borrow_target = req.borrow_target;
+  qc.prior_candidate_id = req.current_candidate_id;
+  qc.shadow_only = shadow_only_;
+  qc.quote_id = qc.make_quote_id();
+  out.candidates = {qc};
+  // Host totals AFTER folding every target, MTP, drafter, PLE, and disk
+  // staging byte (capacity and session). Missing pinned/pageable rooms refuse
+  // where the folded need is nonzero; non-pageable PLE and combined OS room
+  // are checked with the multi-session multiplier. The session multiplier is
+  // the caller's explicit committed_sessions (>= 1, validated above): no
+  // silent "0 bills as 1".
+  const uint64_t sessions = uint64_t(req.committed_sessions);
+  auto sat_mul_u64 = [](uint64_t a, uint64_t b) {
+    if (a == 0 || b == 0) return uint64_t{0};
+    return a > UINT64_MAX / b ? UINT64_MAX : a * b;
+  };
+  const uint64_t sess_pinned_total = sat_mul_u64(qc.session.pinned_ram_bytes, sessions);
+  const uint64_t sess_pageable_total = sat_mul_u64(qc.session.pageable_ram_bytes, sessions);
+  if ((qc.pinned_ram_bytes > 0 || qc.session.pinned_ram_bytes > 0) && !snapshot.pinned_host_budget)
+    return refuse("no host budget quote: pinned host room unknown, never unbounded");
+  if ((qc.pageable_ram_bytes > 0 || qc.session.pageable_ram_bytes > 0) && !snapshot.pageable_host_budget)
+    return refuse("no pageable host budget quote: pageable room unknown, never unbounded");
+  // Complete host totals (weights + session, already folding target, MTP,
+  // drafters, PLE, vision, and sessions) against their own rooms.
+  {
+    const uint64_t all_pinned_need = sat_add_u64(qc.pinned_ram_bytes, sess_pinned_total);
+    if (snapshot.pinned_host_budget && *snapshot.pinned_host_budget != UINT64_MAX &&
+        all_pinned_need > *snapshot.pinned_host_budget)
+      return refuse("over pinned host budget: weights, session, PLE and vision exceed pinned room");
+    const uint64_t all_pageable_need = sat_add_u64(qc.pageable_ram_bytes, sess_pageable_total);
+    if (snapshot.pageable_host_budget && *snapshot.pageable_host_budget != UINT64_MAX &&
+        all_pageable_need > *snapshot.pageable_host_budget)
+      return refuse("over pageable host budget: weights, session, PLE and vision exceed pageable room");
+  }
+  if (ple_non_pageable) {
+    const uint64_t ple_host = sat_add_u64(ple_pinned, ple_pageable);
+    if (ple_host > 0) {
+      if (!snapshot.pinned_host_budget)
+        return refuse("no host budget quote: pinned host room unknown, never unbounded");
+      if (!snapshot.pageable_host_budget)
+        return refuse("no pageable host budget quote: pageable room unknown, never unbounded");
+    }
+    const uint64_t all_pinned_need = sat_add_u64(qc.pinned_ram_bytes, sess_pinned_total);
+    const uint64_t all_pageable_need = sat_add_u64(qc.pageable_ram_bytes, sess_pageable_total);
+    const uint64_t total_pinned_need = sat_add_u64(all_pinned_need, ple_pageable);
+    if (snapshot.pinned_host_budget && *snapshot.pinned_host_budget != UINT64_MAX &&
+        total_pinned_need > *snapshot.pinned_host_budget)
+      return refuse("PLE table over pinned host budget: non-pageable table bounded by pinned ceiling");
+    const uint64_t total_pageable_need = sat_add_u64(all_pageable_need, ple_pinned);
+    if (snapshot.pageable_host_budget && *snapshot.pageable_host_budget != UINT64_MAX &&
+        total_pageable_need > *snapshot.pageable_host_budget)
+      return refuse("PLE table over pageable host budget: non-pageable table bounded by pageable ceiling");
+  }
+  if (snapshot.total_host_budget && *snapshot.total_host_budget != UINT64_MAX) {
+    const uint64_t total_pinned_need = sat_add_u64(qc.pinned_ram_bytes, sess_pinned_total);
+    const uint64_t total_pageable_need = sat_add_u64(qc.pageable_ram_bytes, sess_pageable_total);
+    const uint64_t total_need = sat_add_u64(total_pinned_need, total_pageable_need);
+    if (total_need > *snapshot.total_host_budget)
+      return refuse("over OS combined host budget: weights, session, PLE, vision and staging exceed total room");
+  }
+  return out;
+}
+
+std::optional<MemoryNeeded> MemoryTable::memory_needed(const QuoteRequest& req,
+                                                             std::string* refuse_reason) const {
+  auto refuse = [&](const std::string& reason) -> std::optional<MemoryNeeded> {
+    if (refuse_reason) *refuse_reason = reason;
+    return std::nullopt;
+  };
+  {
+    std::string shape_err;
+    if (!shape_.valid(&shape_err)) return refuse("invalid memory size calculator: " + shape_err);
+  }
+  if (entries_.empty()) return refuse("empty memory table: backend matrix not populated");
+  if (const auto bad = check_entries(entries_))
+    return refuse(std::string("invalid memory matrix: ") + *bad);
+  if (!backend_.resource_snapshot) return refuse("no resource snapshot quote: machine room unknown, never unbounded");
+  auto snapshot_before = backend_.resource_snapshot();
+  if (!snapshot_before) {
+    if (last_snapshot_) {
+      advance_epoch();
+      last_snapshot_.reset();
+    }
+    return refuse("no resource snapshot quote: machine room unknown, never unbounded");
+  }
+  bool epoch_advanced = false;
+  if (last_snapshot_ && *last_snapshot_ != *snapshot_before) {
+    advance_epoch();
+    epoch_advanced = true;
+    last_snapshot_ = snapshot_before;
+  } else if (!last_snapshot_) {
+    last_snapshot_ = snapshot_before;
+  }
+  const std::vector<int> active_drafters = compute_active_drafters(entries_, demoted_);
+  if (last_active_drafters_ && *last_active_drafters_ != active_drafters) {
+    if (!epoch_advanced) advance_epoch();
+    last_active_drafters_ = active_drafters;
+  } else if (!last_active_drafters_) {
+    last_active_drafters_ = active_drafters;
+  }
+  sync_issued_quotes_epoch();
+  std::string reason;
+  auto quoted = quote_one(req, *snapshot_before, demoted_, &reason);
+  if (!quoted) {
+    auto snapshot_after = backend_.resource_snapshot();
+    if (!snapshot_after || *snapshot_after != *snapshot_before) {
+      advance_epoch();
+      last_snapshot_ = snapshot_after;
+      sync_issued_quotes_epoch();
+      return refuse("resource snapshot changed during quote: epoch advanced, re-quote required");
+    }
+    if (refuse_reason) *refuse_reason = reason;
+    return std::nullopt;
+  }
+  auto snapshot_after = backend_.resource_snapshot();
+  if (!snapshot_after || *snapshot_after != *snapshot_before) {
+    advance_epoch();
+    last_snapshot_ = snapshot_after;
+    sync_issued_quotes_epoch();
+    return refuse("resource snapshot changed during quote: epoch advanced, re-quote required");
+  }
+  const auto& qc = quoted->candidates.front();
+  if (const auto it = issued_quotes_.find(qc.quote_id); it != issued_quotes_.end() && it->second != qc) {
+    advance_epoch();
+    sync_issued_quotes_epoch();
+    return refuse("bill content changed for identical quote_id at same epoch: epoch advanced, re-quote required");
+  }
+  issued_quotes_[qc.quote_id] = qc;
+  issued_requests_[qc.quote_id] = req;
+  return quoted;
+}
+
+std::optional<MemoryNeeded> MemoryTable::quote_batch(const std::vector<QuoteRequest>& reqs,
+                                                           const std::vector<int>& demoted,
+                                                           std::string* refuse_reason) const {
+  auto refuse = [&](const std::string& reason) -> std::optional<MemoryNeeded> {
+    if (refuse_reason) *refuse_reason = reason;
+    return std::nullopt;
+  };
+  {
+    std::string shape_err;
+    if (!shape_.valid(&shape_err)) return refuse("invalid memory size calculator: " + shape_err);
+  }
+  if (entries_.empty()) return refuse("empty memory table: backend matrix not populated");
+  if (const auto bad = check_entries(entries_))
+    return refuse(std::string("invalid memory matrix: ") + *bad);
+  if (reqs.empty()) return refuse("no candidate requests to quote");
+  if (!backend_.resource_snapshot) return refuse("no resource snapshot quote: machine room unknown, never unbounded");
+  auto snapshot_before = backend_.resource_snapshot();
+  if (!snapshot_before) {
+    if (last_snapshot_) {
+      advance_epoch();
+      last_snapshot_.reset();
+    }
+    return refuse("no resource snapshot quote: machine room unknown, never unbounded");
+  }
+  bool epoch_advanced = false;
+  if (last_snapshot_ && *last_snapshot_ != *snapshot_before) {
+    advance_epoch();
+    epoch_advanced = true;
+    last_snapshot_ = snapshot_before;
+  } else if (!last_snapshot_) {
+    last_snapshot_ = snapshot_before;
+  }
+  const std::vector<int> active_drafters = compute_active_drafters(entries_, demoted);
+  if (last_active_drafters_ && *last_active_drafters_ != active_drafters) {
+    if (!epoch_advanced) advance_epoch();
+    last_active_drafters_ = active_drafters;
+  } else if (!last_active_drafters_) {
+    last_active_drafters_ = active_drafters;
+  }
+  sync_issued_quotes_epoch();
+  MemoryNeeded merged;
+  merged.quote_version = epoch_;
+  merged.active_drafters = active_drafters;
+  merged.shape = shape_;
+  merged.free_vram = snapshot_before->free_vram;
+  merged.pinned_host_budget = snapshot_before->pinned_host_budget;
+  merged.pageable_host_budget = snapshot_before->pageable_host_budget;
+  merged.total_host_budget = snapshot_before->total_host_budget;
+  std::map<std::string, MemoryNeeded::CandidateQuote> batch_quotes;
+  std::map<std::string, QuoteRequest> batch_requests;
+  std::string last_reason;
+  bool any = false;
+  for (const auto& req : reqs) {
+    std::string reason;
+    auto one = quote_one(req, *snapshot_before, demoted, &reason);
+    if (!one) {
+      last_reason = reason;
+      continue;
+    }
+    const auto& qc = one->candidates.front();
+    if (const auto it = issued_quotes_.find(qc.quote_id); it != issued_quotes_.end() && it->second != qc) {
+      advance_epoch();
+      sync_issued_quotes_epoch();
+      return refuse("bill content changed for identical quote_id at same epoch: epoch advanced, re-quote required");
+    }
+    if (const auto it = batch_quotes.find(qc.quote_id); it != batch_quotes.end() && it->second != qc) {
+      advance_epoch();
+      sync_issued_quotes_epoch();
+      return refuse("bill content changed for identical quote_id at same epoch: epoch advanced, re-quote required");
+    }
+    if (!any) {
+      batch_quotes[qc.quote_id] = qc;
+      batch_requests[qc.quote_id] = req;
+      merged = std::move(*one);
+      merged.quote_version = epoch_;
+      any = true;
+    } else {
+      // Per-candidate workspace: each CandidateQuote carries its own
+      // workspace_bytes (workspace_quoted). Same-width candidates with
+      // different workspaces both stay; the shared table keeps the first
+      // entry per width for compatibility, ranking uses per-candidate bytes.
+      batch_quotes[qc.quote_id] = qc;
+      batch_requests[qc.quote_id] = req;
+      merged.candidates.push_back(qc);
+      for (const auto& w : one->workspace) {
+        bool known = false;
+        for (const auto& v : merged.workspace) {
+          if (v.rows_per_pass == w.rows_per_pass) {
+            known = true;
+            break;
+          }
+        }
+        if (!known) merged.workspace.push_back(w);
+      }
+    }
+  }
+  if (!any) {
+    auto snapshot_after = backend_.resource_snapshot();
+    if (!snapshot_after || *snapshot_after != *snapshot_before) {
+      advance_epoch();
+      last_snapshot_ = snapshot_after;
+      sync_issued_quotes_epoch();
+      return refuse("resource snapshot changed during quote: epoch advanced, re-quote required");
+    }
+    if (refuse_reason) *refuse_reason = last_reason.empty() ? "no quotable candidate" : last_reason;
+    return std::nullopt;
+  }
+  auto snapshot_after = backend_.resource_snapshot();
+  if (!snapshot_after || *snapshot_after != *snapshot_before) {
+    advance_epoch();
+    last_snapshot_ = snapshot_after;
+    sync_issued_quotes_epoch();
+    return refuse("resource snapshot changed mid-batch: epoch advanced, re-quote required");
+  }
+  for (const auto& c : merged.candidates) {
+    issued_quotes_[c.quote_id] = c;
+  }
+  for (const auto& [qid, req] : batch_requests) {
+    issued_requests_[qid] = req;
+  }
+  return merged;
+}
+
+std::optional<MemoryNeeded> MemoryTable::memory_needed_many(const std::vector<QuoteRequest>& reqs,
+                                                                  std::string* refuse_reason) const {
+  return quote_batch(reqs, demoted_, refuse_reason);
+}
+
+std::optional<MemoryNeeded> MemoryTable::quote_supported_candidates(const CandidatesToQuote& opts,
+                                                         const flyx_seq_layout& base_layout,
+                                                         std::string* refuse_reason) const {
+  auto refuse = [&](const std::string& reason) -> std::optional<MemoryNeeded> {
+    if (refuse_reason) *refuse_reason = reason;
+    return std::nullopt;
+  };
+  if (entries_.empty()) return refuse("empty memory table: backend matrix not populated");
+  if (const auto bad = check_entries(entries_))
+    return refuse(std::string("invalid memory matrix: ") + *bad);
+  if (!backend_.supported_candidates)
+    return refuse("no supported candidates quote: backend placement list unknown, never guessed");
+  auto supported = backend_.supported_candidates(base_layout);
+  if (!supported || supported->empty())
+    return refuse("no supported candidates quote: backend placement list unknown, never guessed");
+  const std::vector<QuoteRequest> generated = make_quote_requests(opts, base_layout);
+  if (generated.empty())
+    return refuse("no legal candidates to quote_supported_candidates: empty options or no lcm(base, align) width in range");
+  auto same_placement = [](const QuoteRequest& a, const QuoteRequest& b) {
+    return a.gpu_layers == b.gpu_layers && a.gpu_experts_per_layer == b.gpu_experts_per_layer &&
+           a.rows_per_pass == b.rows_per_pass && a.order == b.order && a.cold_path == b.cold_path &&
+           a.kv_full_precision_rows == b.kv_full_precision_rows && a.borrow_target == b.borrow_target;
+  };
+  std::vector<QuoteRequest> filtered;
+  for (const auto& req : generated) {
+    bool known = false;
+    const QuoteRequest* match = nullptr;
+    for (const auto& s : *supported) {
+      if (same_placement(req, s)) {
+        known = true;
+        match = &s;
+        break;
+      }
+    }
+    if (!known) continue;
+    QuoteRequest with_opts = req;
+    with_opts.committed_sessions = opts.committed_sessions;
+    with_opts.pre_open = opts.pre_open;
+    with_opts.return_bytes = opts.return_bytes;
+    with_opts.borrow_target = opts.borrow_target;
+    if (match && match->current_candidate_id) with_opts.current_candidate_id = match->current_candidate_id;
+    filtered.push_back(with_opts);
+  }
+  if (filtered.empty())
+    return refuse("no supported candidates quote: enumerated placements unsupported by the backend");
+  std::vector<int> merged_demoted = demoted_;
+  for (int id : opts.demoted_drafters) {
+    if (std::find(merged_demoted.begin(), merged_demoted.end(), id) == merged_demoted.end())
+      merged_demoted.push_back(id);
+  }
+  return quote_batch(filtered, merged_demoted, refuse_reason);
+}
+
+std::optional<MemoryNeeded> MemoryTable::quote_supported_candidates(const flyx_seq_layout& base_layout,
+                                                        std::string* refuse_reason) const {
+  auto refuse = [&](const std::string& reason) -> std::optional<MemoryNeeded> {
+    if (refuse_reason) *refuse_reason = reason;
+    return std::nullopt;
+  };
+  if (entries_.empty()) return refuse("empty memory table: backend matrix not populated");
+  if (const auto bad = check_entries(entries_))
+    return refuse(std::string("invalid memory matrix: ") + *bad);
+  if (!backend_.supported_candidates)
+    return refuse("no supported candidates quote: backend placement list unknown, never guessed");
+  auto supported = backend_.supported_candidates(base_layout);
+  if (!supported || supported->empty())
+    return refuse("no supported candidates quote: backend placement list unknown, never guessed");
+  return memory_needed_many(*supported, refuse_reason);
+}
+
+namespace {
+
+// Target-layer LayerWork covers the target matrix only. MTP tail rows,
+// external drafters, PLE lookup tables (RAM or disk), and the vision encoder
+// carry their own bills: where any of them is present its work is not modeled
+// here, so the quote ranks labeled estimate and never authorizes execution.
+bool backend_has_non_target_parts(const MemoryNeeded::CandidateQuote& bills) {
+  if (bills.mtp_ram_bytes > 0 || bills.drafter_ram_bytes > 0 || bills.ple_ram_bytes > 0 ||
+      bills.vision_ram_bytes > 0)
+    return true;
+  if (bills.mtp_prefill_context_pcie_traffic || bills.mtp_decode_context_pcie_traffic ||
+      bills.mtp_decode_predict_pcie_traffic)
+    return true;
+  if (!bills.drafter_pcie_traffic.empty()) return true;
+  if (bills.ple_prefill_pcie_traffic || bills.ple_decode_pcie_traffic || bills.ple_prefill_disk_reads ||
+      bills.ple_decode_disk_reads)
+    return true;
+  if (bills.vision_prefill_pcie_traffic) return true;
+  return false;
+}
+
+// Worst of the L2 bill provenance tags, mapped onto the L3 vocabulary:
+// estimate dominates (anything guessed labels the whole quote estimated and
+// never authorizes execution), then measurement, else backend_formula.
+interfaces::BytesCountedBy worst_l3_counted(
+    const MemoryNeeded::CandidateQuote& bills) {
+  using Nested = MemoryNeeded::CandidateQuote::BytesCountedBy;
+  auto rank = [](Nested c) {
+    switch (c) {
+      case Nested::estimate:
+        return 2;
+      case Nested::measurement:
+        return 1;
+      case Nested::backend_formula:
+        return 0;
+    }
+    return 0;
+  };
+  int worst = 0;
+  auto note = [&](Nested c) { worst = std::max(worst, rank(c)); };
+  auto note_opt = [&](const auto& term) {
+    if (term) note(term->counted_by);
+  };
+  note_opt(bills.qsa_decode_pcie_traffic);
+  note_opt(bills.qsa_prefill_pcie_traffic);
+  note_opt(bills.mtp_prefill_context_pcie_traffic);
+  note_opt(bills.mtp_decode_context_pcie_traffic);
+  note_opt(bills.mtp_decode_predict_pcie_traffic);
+  for (const auto& d : bills.drafter_pcie_traffic) {
+    note(d.prefill_pcie_traffic.counted_by);
+    note(d.decode_pcie_traffic.counted_by);
+  }
+  note_opt(bills.main_model_non_expert_prefill_pcie_traffic);
+  note_opt(bills.main_model_non_expert_decode_pcie_traffic);
+  note_opt(bills.ple_prefill_pcie_traffic);
+  note_opt(bills.ple_decode_pcie_traffic);
+  note_opt(bills.ple_prefill_disk_reads);
+  note_opt(bills.ple_decode_disk_reads);
+  note_opt(bills.vision_prefill_pcie_traffic);
+  if (backend_has_non_target_parts(bills)) worst = std::max(worst, 2);
+  switch (worst) {
+    case 2:
+      return interfaces::BytesCountedBy::estimate;
+    case 1:
+      return interfaces::BytesCountedBy::measurement;
+    default:
+      return interfaces::BytesCountedBy::backend_formula;
+  }
+}
+
+// Canonical first-N residency for a candidate: the first gpu_experts experts
+// of each MoE layer stay resident (expert bytes are uniform within a layer
+// group, so which N is canonical never changes the bill), the first
+// gpu_layers dense layers stay resident.
+void candidate_residency(const std::vector<MemoryEntry>& entries, int layer, int gpu_layers,
+                         int gpu_experts_per_layer, std::vector<int>* gpu_experts,
+                         std::vector<int>* cold_experts, bool* dense_resident) {
+  gpu_experts->clear();
+  cold_experts->clear();
+  *dense_resident = layer < gpu_layers;
+  int width = 0;
+  for (const auto& e : entries) {
+    if (e.layer != layer || e.drafter_id >= 0) continue;
+    if (e.kind != MemoryEntry::Kind::moe_expert) continue;
+    width = std::max(width, e.expert + 1);
+  }
+  for (int e = 0; e < width; ++e) {
+    if (e < gpu_experts_per_layer) {
+      gpu_experts->push_back(e);
+    } else {
+      cold_experts->push_back(e);
+    }
+  }
+}
+
+}  // namespace
+
+std::optional<CandidateQuote> MemoryTable::issue_rank_quote(
+    const MemoryNeeded::CandidateQuote& bills, const RankQuoteGeometry& geo, const LayerWorkSource& work,
+    std::string* refuse_reason) const {
+  auto refuse = [&](const std::string& reason) -> std::optional<CandidateQuote> {
+    if (refuse_reason) *refuse_reason = reason;
+    return std::nullopt;
+  };
+  if (!work) return refuse("no layer work source: L3 LayerWork comes from the model, never invented in L2");
+  if (geo.prompt_rows < 0 || geo.reused_prefix < 0 || geo.remaining_decode_tokens < 0)
+    return refuse("negative prompt or decode span");
+  if (geo.cpu_threads < 1) return refuse("non-positive cpu_threads");
+  const bool needs_decode = geo.remaining_decode_tokens > 0;
+  if (needs_decode) {
+    if (geo.decode_rows <= 0) return refuse("decode span without positive decode_rows");
+    if (!std::isfinite(geo.tokens_per_round) || geo.tokens_per_round <= 0)
+      return refuse("decode span without positive measured tokens_per_round");
+  }
+  if (!bills.workspace_quoted) return refuse("workspace not quoted for candidate: pass buffers unknown, never 0");
+  // Authority: the presented bill must equal the stored issued bill at this epoch.
+  sync_issued_quotes_epoch();
+  if (bills.quote_version != epoch_)
+    return refuse("stale quote epoch: bill at " + std::to_string(bills.quote_version) + ", table at " +
+                  std::to_string(epoch_));
+  const auto stored = issued_quotes_.find(bills.quote_id);
+  if (stored == issued_quotes_.end())
+    return refuse("unknown quote_id: not issued by L2 at current epoch");
+  if (!(stored->second == bills))
+    return refuse("quote reference mismatch: presented bill differs from the L2-issued bill");
+  if (bills.rows_per_pass <= 0 && geo.prompt_rows > 0)
+    return refuse("no legal rows_per_pass enumerated for candidate");
+
+  Placement placement;
+  placement.gpu_layers = bills.gpu_layers;
+  placement.gpu_experts_per_layer = bills.gpu_experts_per_layer;
+  placement.rows_per_pass = bills.rows_per_pass;
+  placement.order = bills.order;
+  placement.cold_path = bills.cold_path;
+  placement.gpu_kv_positions = bills.device_positions;
+  placement.cpu_attention_positions = bills.hosted_copies;
+  placement.device_positions = bills.device_positions;
+  placement.hosted_copies = bills.hosted_copies;
+  placement.kv_full_precision_rows = bills.kv_full_precision_rows;
+
+  const bool capacity_known = last_snapshot_.has_value();
+  bool fits = false;
+  if (capacity_known) {
+    const AvailableMemory& snap = *last_snapshot_;
+    uint64_t admission = 0;
+    if (checked_add3_u64(bills.device_bytes, bills.session.device_bytes, bills.workspace_bytes, &admission) &&
+        admission <= snap.free_vram) {
+      fits = true;
+      const uint64_t pinned_need = sat_add_u64(bills.pinned_ram_bytes, bills.session.pinned_ram_bytes);
+      const uint64_t pageable_need = sat_add_u64(bills.pageable_ram_bytes, bills.session.pageable_ram_bytes);
+      if (snap.pinned_host_budget && *snap.pinned_host_budget != UINT64_MAX &&
+          pinned_need > *snap.pinned_host_budget)
+        fits = false;
+      if (snap.pageable_host_budget && *snap.pageable_host_budget != UINT64_MAX &&
+          pageable_need > *snap.pageable_host_budget)
+        fits = false;
+      if (snap.total_host_budget && *snap.total_host_budget != UINT64_MAX &&
+          sat_add_u64(pinned_need, pageable_need) > *snap.total_host_budget)
+        fits = false;
+    }
+  }
+
+  std::optional<int> buffer_count;
+  if (backend_.weight_buffer_slots) buffer_count = backend_.weight_buffer_slots();
+
+  // Per-layer L2 placement inputs from the candidate bills + matrix cells.
+  const int layers = target_weight_layers(entries_);
+  const uint64_t kv_bytes_per_pos = shape_.kv_bytes_per_token();
+  auto layer_input = [&](int l, int rows, int context_pos,
+                         std::string* why) -> std::optional<interfaces::LayerWorkInput> {
+    interfaces::LayerWorkInput in;
+    in.layer_index = l;
+    in.shape.rows = rows;
+    in.shape.context_pos = context_pos;
+    in.shape.rows_per_pass = bills.rows_per_pass;
+    in.shape.attention_q_tile_rows = 0;  // untiled host-KV fetch; the tiled backend hook lands in PR 3
+    in.shape.cpu_threads = geo.cpu_threads;
+    in.shape.weight_dtype = FLYX_DT_BF16;
+    in.shape.compute_dtype = FLYX_DT_BF16;
+    in.shape.kv_dtype = FLYX_DT_BF16;
+    in.placement.gpu_kv_positions = bills.device_positions;
+    in.placement.cpu_kv_begin = 0;
+    in.placement.cpu_kv_end = bills.hosted_copies;
+    in.placement.write_kv_to_host = bills.hosted_copies > 0;
+    in.placement.kv_bytes_per_pos = double(kv_bytes_per_pos);
+    std::vector<int> gpu_experts, cold_experts;
+    bool dense_resident = true;
+    candidate_residency(entries_, l, bills.gpu_layers, bills.gpu_experts_per_layer, &gpu_experts, &cold_experts,
+                        &dense_resident);
+    in.placement.gpu_experts = gpu_experts;
+    in.placement.cold_expert_indices = cold_experts;
+    in.placement.cold_path = bills.cold_path;
+    // Weight streaming from the matrix cells' locations: host cells stream.
+    // MTP tail rows count as target weight cells here (their predict work is
+    // priced by the provider; the quote stays estimate-labeled regardless).
+    uint64_t upload = 0, staging = 0, disk = 0;
+    bool pageable = false, on_disk = false, streamed = false;
+    bool has_dense = false;
+    auto note_host_cell = [&](const MemoryEntry& e) {
+      streamed = true;
+      upload = sat_add_u64(upload, e.bytes);
+      if (e.location == MemoryLocation::pageable_ram) {
+        pageable = true;
+        staging = sat_add_u64(staging, e.bytes);
+      } else if (e.location == MemoryLocation::disk) {
+        on_disk = true;
+        disk = sat_add_u64(disk, e.bytes);
+      }
+    };
+    for (const auto& e : entries_) {
+      if (e.layer != l || e.drafter_id >= 0) continue;
+      if (e.kind == MemoryEntry::Kind::moe_expert) {
+        if (e.location != MemoryLocation::gpu) note_host_cell(e);
+      } else if (e.kind == MemoryEntry::Kind::whole_layer || e.kind == MemoryEntry::Kind::mtp_layer) {
+        has_dense = true;
+        if (e.location != MemoryLocation::gpu) note_host_cell(e);
+      }
+    }
+    if (!has_dense) {
+      // No dense/MTP cell and no MoE width: the layer is absent from the matrix.
+      bool any_cell = false;
+      for (const auto& e : entries_) {
+        if (e.layer == l && e.drafter_id < 0 &&
+            (e.kind == MemoryEntry::Kind::moe_expert || e.kind == MemoryEntry::Kind::whole_layer ||
+             e.kind == MemoryEntry::Kind::mtp_layer)) {
+          any_cell = true;
+          break;
+        }
+      }
+      if (!any_cell) {
+        if (why) *why = "layer " + std::to_string(l) + " has no target weight cell in the L2 matrix";
+        return std::nullopt;
+      }
+    }
+    in.placement.stream_weights = streamed;
+    in.placement.weight_on_disk = on_disk;
+    in.placement.weight_pageable_host = pageable;
+    in.placement.weight_upload_bytes = streamed ? std::optional<double>(double(upload)) : std::nullopt;
+    in.placement.host_staging_bytes = staging > 0 ? std::optional<double>(double(staging)) : std::nullopt;
+    in.placement.disk_read_bytes = disk > 0 ? std::optional<double>(double(disk)) : std::nullopt;
+    return in;
+  };
+
+  auto build_layers = [&](int rows, int context_pos,
+                          std::string* why) -> std::optional<std::vector<interfaces::LayerWork>> {
+    std::vector<interfaces::LayerWork> out;
+    out.reserve(size_t(layers));
+    // Uniform routing prior for the pass width, labeled estimate (router-
+    // measured counts arrive with the PR 3 router sampler).
+    interfaces::ExpertRowCounts routing;
+    routing.counted_by = interfaces::BytesCountedBy::estimate;
+    routing.rows_per_expert.assign(size_t(layers), {});
+    for (int l = 0; l < layers; ++l) {
+      int width = 0;
+      for (const auto& e : entries_) {
+        if (e.layer == l && e.drafter_id < 0 && e.kind == MemoryEntry::Kind::moe_expert)
+          width = std::max(width, e.expert + 1);
+      }
+      if (width <= 0) continue;
+      const int top_k = shape_.topk > 0 ? shape_.topk : 1;
+      routing.rows_per_expert[size_t(l)].assign(size_t(width), double(rows) * double(top_k) / double(width));
+    }
+    for (int l = 0; l < layers; ++l) {
+      std::string layer_why;
+      auto in = layer_input(l, rows, context_pos, &layer_why);
+      if (!in) {
+        if (why) *why = layer_why;
+        return std::nullopt;
+      }
+      in->expert_rows = &routing;
+      auto lw = work(*in);
+      if (!lw) {
+        if (why) *why = "no layer work for layer " + std::to_string(l) + ": model hook unknown, never invented";
+        return std::nullopt;
+      }
+      if (!lw->valid) {
+        if (why) *why = "invalid layer work for layer " + std::to_string(l) + ": " + lw->error;
+        return std::nullopt;
+      }
+      if (lw->stages.empty()) {
+        if (why) *why = "layer " + std::to_string(l) + " quotes no stage work: refused, never ranked at 0 ms";
+        return std::nullopt;
+      }
+      out.push_back(std::move(*lw));
+    }
+    return out;
+  };
+
+  PhaseQuote prefill;
+  prefill.placement = placement;
+  prefill.capacity_known = capacity_known;
+  prefill.fits = fits;
+  prefill.device_bytes = bills.device_bytes;
+  prefill.host_pinned_bytes = bills.pinned_ram_bytes;
+  prefill.host_pageable_bytes = bills.pageable_ram_bytes;
+  prefill.workspace_bytes = bills.workspace_bytes;
+  prefill.buffer_count = buffer_count;
+  {
+    int pos = geo.reused_prefix;
+    int left = geo.prompt_rows;
+    while (left > 0) {
+      const int take = std::min(left, bills.rows_per_pass);
+      std::string why;
+      auto layers_work = build_layers(take, pos, &why);
+      if (!layers_work) return refuse(why);
+      PassWorkQuote pass;
+      pass.context_pos = pos;
+      pass.rows = take;
+      pass.layers = std::move(*layers_work);
+      prefill.passes.push_back(std::move(pass));
+      pos += take;
+      left -= take;
+    }
+  }
+
+  PhaseQuote decode;
+  decode.placement = placement;
+  decode.capacity_known = capacity_known;
+  decode.fits = fits;
+  decode.device_bytes = bills.device_bytes;
+  decode.host_pinned_bytes = bills.pinned_ram_bytes;
+  decode.host_pageable_bytes = bills.pageable_ram_bytes;
+  decode.workspace_bytes = bills.workspace_bytes;
+  decode.buffer_count = buffer_count;
+  if (needs_decode) {
+    const int begin = geo.reused_prefix + geo.prompt_rows;
+    std::string why;
+    auto layers_work = build_layers(geo.decode_rows, begin, &why);
+    if (!layers_work) return refuse(why);
+    DecodeIntervalQuote iv;
+    iv.context_begin = begin;
+    iv.context_end = begin + geo.remaining_decode_tokens;
+    iv.decode_rows = geo.decode_rows;
+    iv.tokens_per_round = geo.tokens_per_round;
+    iv.layers = std::move(*layers_work);
+    decode.decode_intervals.push_back(std::move(iv));
+  }
+
+  // Current -> prefill edge: present exactly where the current placement is
+  // known and differs. Unknown current with no proven stay refuses: a switch
+  // price is never assumed free.
+  std::optional<PlacementChangeQuote> current_to_prefill;
+  const bool stay = bills.prior_candidate_id.has_value() && *bills.prior_candidate_id == bills.candidate_id;
+  if (!stay) {
+    if (!geo.current_placement)
+      return refuse("unknown current placement: current->prefill switch unpriced, never assumed free");
+    if (!(*geo.current_placement == placement)) {
+      PlacementChangeQuote edge;
+      edge.feasible = true;
+      edge.from_placement = *geo.current_placement;
+      edge.to_placement = placement;
+      edge.coexistence_peak_bytes = std::nullopt;  // unknown peak: L3 refuses the switch, never runs blind
+      edge.download_bytes = bills.download_bytes;
+      edge.upload_bytes = bills.upload_bytes;
+      edge.return_bytes = bills.return_bytes;
+      edge.kv_stays_in_place = false;
+      edge.kv_download_bytes = std::nullopt;
+      edge.kv_upload_bytes = std::nullopt;
+      edge.kv_staging_bytes = std::nullopt;
+      edge.needs_drain = false;
+      edge.needs_rebuild = false;
+      edge.needs_graph_capture = false;
+      edge.capacity_known = capacity_known;
+      edge.runs_before_first_token = true;
+      edge.measured_elapsed_ms = std::nullopt;
+      current_to_prefill = edge;
+    }
+  }
+
+  IssuedQuote issued = QuoteIssuer::issue_quote(epoch_, bills.quote_id);
+  if (!issued.valid()) return refuse("L2 quote issue failed: empty quote_id or zero epoch");
+  CandidateQuote out;
+  out.epoch = epoch_;
+  out.quote_id = bills.quote_id;
+  out.issued_quote = std::move(issued);
+  out.candidate_id = bills.candidate_id;
+  out.bytes_counted_by = worst_l3_counted(bills);
+  out.current_to_prefill = std::move(current_to_prefill);
+  out.prefill = std::move(prefill);
+  out.prefill_to_decode = std::nullopt;  // PR 2: one placement for both phases
+  out.decode = std::move(decode);
+  return out;
+}
+
+std::optional<CandidateQuote> MemoryTable::issue_rank_replacement_quote(
+    const CandidateQuote& old, const MemoryNeeded::CandidateQuote& new_bills, const RankQuoteGeometry& geo,
+    std::optional<PlacementChangeQuote> new_edge, const LayerWorkSource& work,
+    std::string* refuse_reason) const {
+  auto refuse = [&](const std::string& reason) -> std::optional<CandidateQuote> {
+    if (refuse_reason) *refuse_reason = reason;
+    return std::nullopt;
+  };
+  if (geo.remaining_decode_tokens <= 0)
+    return refuse("replacement needs a positive remaining decode span");
+  // The old quote must still be the table's authoritative bill.
+  sync_issued_quotes_epoch();
+  const auto stored_old = issued_quotes_.find(old.quote_id);
+  if (stored_old == issued_quotes_.end() || stored_old->second.quote_id != old.quote_id)
+    return refuse("old quote no longer authoritative: re-quote before replacing");
+  if (old.epoch != stored_old->second.quote_version)
+    return refuse("old quote epoch mismatch: re-quote before replacing");
+  // Build the new decode phase from the new authoritative bills.
+  auto fresh = issue_rank_quote(new_bills, geo, work, refuse_reason);
+  if (!fresh) return std::nullopt;
+  if (!(fresh->prefill.placement == old.prefill.placement) && !new_edge)
+    return refuse("placement changed without a prefill->decode edge");
+  IssuedQuote replacement = QuoteIssuer::issue_replacement_quote(
+      epoch_, new_bills.quote_id, old.prefill.placement, fresh->decode, new_edge, geo.remaining_decode_tokens);
+  if (!replacement.valid()) return refuse("L2 replacement issue failed: edge, span, or bills mismatch");
+  auto requoted =
+      quote_decode_again_after_prefill(old, std::move(fresh->decode), std::move(new_edge),
+                                       geo.remaining_decode_tokens, std::move(replacement));
+  if (!requoted) {
+    if (refuse_reason) *refuse_reason = "replacement quote rejected: edge or span does not bind the new decode";
+    return std::nullopt;
+  }
+  return requoted;
+}
+
+}  // namespace flyx::plan

@@ -858,6 +858,17 @@ const std::vector<OptionSpec>& option_specs() {
        [](const BackendOptions& o, const BackendOptions&) -> std::string {
          return o.kernels.strata_from >= 0 ? "strata_from=" + std::to_string(o.kernels.strata_from) : "";
        }},
+      {"kv_full_precision_rows",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         // New name for the AUTO switch quote-time position (§11.1); same hard
+         // semantics and storage as strata_from, which stays as the
+         // compatibility alias. Last value wins across both spellings via the
+         // option table's in-order application.
+         return parse_whole_val(key, val, &o->kernels.strata_from, err);
+       },
+       [](const BackendOptions&, const BackendOptions&) -> std::string {
+         return "";
+       }},
       kernel_bool_choice_opt("strata_grid", &KernelOptions::strata_grid, "normal", "range"),
       kernel_bool_choice_opt("strata_scan", &KernelOptions::strata_mma, "mma", "cores"),
       kernel_flag_opt("strata_cta2", &KernelOptions::strata_cta2),
@@ -1874,6 +1885,7 @@ const flyx_backend_api kApi = {
     request_boundary, set_expert_residency, measure_link_rate, plan_facts, plan_apply, prefill_rows_like,
     expert_cold_routes, host_copy_rate, estimate_cold_routes, measure_attention, qsa_fetch_rate, seq_limits,
     keep_lent_pages, vision_room, host_pinned, warm_prefill_rows,
+    free_pinned_ram_bytes,
 };
 
 }  // namespace flyx::cuda

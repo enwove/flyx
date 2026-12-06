@@ -18,12 +18,12 @@ namespace {
 // The host arena and checkpoint slabs align each allocation (CUDA's checkpoint_align).
 uint64_t host_aligned(uint64_t bytes) { return (bytes + 255) & ~uint64_t(255); }
 
-JointShape::QsaArena qsa_arena(const flyx_state& kv, const flyx_attn_block& attn, bool fp8, std::string_view store) {
+MemorySizeCalculator::QsaArena qsa_arena(const flyx_state& kv, const flyx_attn_block& attn, bool fp8, std::string_view store) {
   const uint64_t heads = kv.n_kv, dim = kv.head_dim;
   const uint64_t exact_row = kv_storage::row_bytes(kv.n_kv, kv.head_dim, fp8);
   const uint64_t scales = fp8 ? heads * sizeof(float) : 0;
   const int keep = attn.token_budget / attn.group_size;
-  JointShape::QsaArena arena{kv_storage::qsa_sink(attn.group_size, keep), exact_row, exact_row, scales};
+  MemorySizeCalculator::QsaArena arena{kv_storage::qsa_sink(attn.group_size, keep), exact_row, exact_row, scales};
   const bool auto_q4 = (store.empty() || store == "auto") && !fp8 &&
                        dim >= 32 && dim <= 256 && (dim & (dim - 1)) == 0;
   if (auto_q4 || store == "q4_0" || store == "k8v4") {
@@ -42,9 +42,9 @@ JointShape::QsaArena qsa_arena(const flyx_state& kv, const flyx_attn_block& attn
 
 }  // namespace
 
-JointShape joint_cache_shape(const flyx_model_desc& d, const flyx_load_estimate& est, int method, int bits,
+MemorySizeCalculator joint_cache_shape(const flyx_model_desc& d, const flyx_load_estimate& est, int method, int bits,
                              bool kv_fp8, std::string_view options) {
-  JointShape s;
+  MemorySizeCalculator s;
   if (interfaces::backend_opt_get(options, "wide") == "1")
     s.capacity_padding = std::max(s.capacity_padding, FLYX_MAX_WIDE_ROWS);
   std::vector<bool> sparse(size_t(d.n_states), false);
@@ -119,8 +119,8 @@ JointShape joint_cache_shape(const flyx_model_desc& d, const flyx_load_estimate&
   s.qsa_bytes += est.qsa_index_bytes_per_position ? est.qsa_index_bytes_per_position : qsa_index_fallback;
   s.qsa_tile_rows = est.qsa_tile_rows;
   const auto host = interfaces::backend_opt_get(options, "qsa_host");
-  s.qsa_host = host == "1" ? JointShape::QsaHost::on
-                           : host == "0" ? JointShape::QsaHost::off : JointShape::QsaHost::automatic;
+  s.qsa_host = host == "1" ? MemorySizeCalculator::QsaHost::on
+                           : host == "0" ? MemorySizeCalculator::QsaHost::off : MemorySizeCalculator::QsaHost::automatic;
   s.qsa_stage = interfaces::backend_opt_get(options, "qsa_stage") == "1";
   if (s.qsa_states) {
     s.qsa_kv_bytes = (est.qsa_host_bytes_per_position ? est.qsa_host_bytes_per_position : qsa_kv_sum) /
@@ -131,7 +131,7 @@ JointShape joint_cache_shape(const flyx_model_desc& d, const flyx_load_estimate&
   return s;
 }
 
-JointHostBill joint_host_bill(const JointShape& shape, const flyx_load_estimate& est, int ctx,
+JointHostBill joint_host_bill(const MemorySizeCalculator& shape, const flyx_load_estimate& est, int ctx,
                              const JointCandidate& candidate) {
   JointHostBill bill;
   const uint64_t host_positions = uint64_t(ctx - candidate.device_positions);
@@ -168,8 +168,8 @@ JointHostBill joint_host_bill(const JointShape& shape, const flyx_load_estimate&
     bill.ordinary_mapped = pageable ? 0 : bill.ordinary;
     bill.ordinary += scales;
   }
-  if (est.qsa_host_bytes_per_position && shape.qsa_host != JointShape::QsaHost::off &&
-      (shape.qsa_host == JointShape::QsaHost::on || candidate.device_positions < ctx)) {
+  if (est.qsa_host_bytes_per_position && shape.qsa_host != MemorySizeCalculator::QsaHost::off &&
+      (shape.qsa_host == MemorySizeCalculator::QsaHost::on || candidate.device_positions < ctx)) {
     for (const auto& arena : shape.qsa_arenas) {
       if (ctx <= arena.sink) continue;
       bill.qsa += host_aligned(capacity * arena.key_row) + host_aligned(capacity * arena.value_row) +
@@ -194,7 +194,7 @@ void joint_lengths(int ctx, int lengths[3]) {
   lengths[2] = c;
 }
 
-JointCandidate joint_candidate(const JointShape& shape, const JointRequest& req, int experts, const JointWeights& w) {
+JointCandidate joint_candidate(const MemorySizeCalculator& shape, const JointRequest& req, int experts, const JointWeights& w) {
   JointCandidate c;
   c.experts = experts;
   const uint64_t held = w.weights + w.runtime;
@@ -225,7 +225,7 @@ JointCandidate joint_candidate(const JointShape& shape, const JointRequest& req,
   return c;
 }
 
-double qsa_prior_row_bytes(const JointShape& shape, int device_positions, int ctx) {
+double qsa_prior_row_bytes(const MemorySizeCalculator& shape, int device_positions, int ctx) {
   if (shape.qsa_layers <= 0 || !shape.hosts_qsa(device_positions, ctx)) return 0;
   const int groups = std::max(1, ctx / shape.qsa_group);
   // Even the minimum cache, including forced hosting with full ordinary K/V, keeps one row's selection.
@@ -234,7 +234,7 @@ double qsa_prior_row_bytes(const JointShape& shape, int device_positions, int ct
   return shape.qsa_layers * shape.qsa_keep * std::max(0.0, 1.0 - double(cached) / groups) * shape.qsa_group_bytes;
 }
 
-double joint_bytes(const JointShape& shape, const JointRequest& req, int experts, int device_positions, int hosted,
+double joint_bytes(const MemorySizeCalculator& shape, const JointRequest& req, int experts, int device_positions, int hosted,
                    int strata_from, double bytes[3]) {
   int lengths[3];
   joint_lengths(std::max(1, req.ctx), lengths);
@@ -264,7 +264,7 @@ std::optional<JointCandidate> joint_fit(int low, int high,
   return fit.front();
 }
 
-std::optional<JointCandidate> joint_fit(const JointShape& shape, const JointRequest& req, int low, int high,
+std::optional<JointCandidate> joint_fit(const MemorySizeCalculator& shape, const JointRequest& req, int low, int high,
                                         const std::function<std::optional<JointWeights>(int)>& weights_at,
                                         std::vector<JointCandidate>* all) {
   return joint_fit(low, high, [&](int n) -> std::optional<JointCandidate> {

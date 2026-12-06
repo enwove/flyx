@@ -63,8 +63,12 @@ extern "C" {
  * ABI 87: flyx_activations named as PREFILL/DECODE (FLYX_ACT_NVFP4_BF16), and FLYX_ACT_BF16, FLYX_ACT_MXFP8 and
  *         FLYX_ACT_MXFP8_Q8 for MXFP4 weights (--activations).
  * ABI 88: flyx_load_estimate::wide_prefill_rows / wide_prefill_free and optional
- *         flyx_backend_api::warm_prefill_rows. */
-#define FLYX_BACKEND_ABI_VERSION 88u
+ *         flyx_backend_api::warm_prefill_rows.
+ * ABI 89: optional flyx_backend_api::free_pinned_ram_bytes (exact remaining page-locked host bytes: 0 = finite
+ *         exhausted zero, finite > 0 = remaining bytes, UINT64_MAX = uncapped; returns < 0 when unknown;
+ *         NULL = backend does not report pinned room, unknown). */
+#define FLYX_BACKEND_ABI_VERSION 89u
+#define FLYX_BACKEND_ABI_VERSION_MIN 88u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1890,7 +1894,39 @@ typedef struct flyx_backend_api {
    * NULL: none. */
   int32_t (*warm_prefill_rows)(flyx_bmodel* m, int32_t longest, int32_t align, int32_t prefilled, int32_t* out,
                                int32_t n_out);
+  /* ABI 89: optional.  Exact remaining page-locked host bytes the backend may still pin (*out_room): 0 = finite
+   * exhausted zero, finite > 0 = remaining bytes, UINT64_MAX = uncapped.  Returns 0 with *out_room set on success;
+   * returns < 0 when unknown.  NULL = backend does not report pinned room (unknown).  Producers tell finite zero
+   * apart from uncapped at the source; callers carry the result explicitly as known or unknown and never guess
+   * uncapped from usage == 0. */
+  int (*free_pinned_ram_bytes)(uint64_t* out_room);
 } flyx_backend_api;
+
+/* ABI compatibility: ABI 88 backends keep working cleanly when the planner
+ * is off (or on) via a size-checked optional hook. An ABI 88 table ends at
+ * warm_prefill_rows; an ABI 89 table ends at free_pinned_ram_bytes. */
+static inline int flyx_backend_abi_compatible(const flyx_backend_api* api) {
+  if (!api) return 0;
+  if (api->abi_version == FLYX_BACKEND_ABI_VERSION_MIN) {
+    return api->struct_size >=
+           (uint32_t)(offsetof(flyx_backend_api, warm_prefill_rows) + sizeof(api->warm_prefill_rows));
+  }
+  if (api->abi_version == FLYX_BACKEND_ABI_VERSION) {
+    return api->struct_size >= (uint32_t)sizeof(flyx_backend_api);
+  }
+  return 0;
+}
+/* True only where the ABI 89 free pinned memory hook is present and non-NULL.
+ * ABI 88 tables (or an ABI 89 table without the hook) fall back to the
+ * legacy host_pinned pair. */
+static inline int flyx_backend_has_free_pinned_mem(const flyx_backend_api* api) {
+  if (!api) return 0;
+  if (api->abi_version < FLYX_BACKEND_ABI_VERSION) return 0;
+  if (api->struct_size <
+      (uint32_t)(offsetof(flyx_backend_api, free_pinned_ram_bytes) + sizeof(api->free_pinned_ram_bytes)))
+    return 0;
+  return api->free_pinned_ram_bytes != 0;
+}
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);
 

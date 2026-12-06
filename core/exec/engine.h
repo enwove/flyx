@@ -415,6 +415,14 @@ class Engine {
   int active_prefill_end(const Session& s, int pos, int tokens, int next_cut) const;
   // Admit a prepared request, optionally taking a loan. No result means the caller should retry admission.
   std::optional<int> open_request(Session& s, int from, int to, bool wait, bool* loaned, std::string* note);
+  // Captures submission-time pass identity/epoch before prefill runs and
+  // finalizes it on completion only when generation and epoch stayed unchanged
+  // (telemetry only, behind FLYX_USE_NEW_PLANNER).
+  std::optional<ShadowPassStart> begin_shadow_pass_timing(const Session& s, int pass_pos, int rows, bool loaned,
+                                                               uint64_t expected_generation) const;
+  std::optional<ShadowPassTiming> finish_shadow_pass_timing(const ShadowPassStart& sub, double ms) const;
+  void advance_shadow_version(bool invalidate_placement = false);
+  void note_live_plan_applied();
   // Ends `s`'s loan (nothing for any other session's): frees the wide plan and returns the lent experts.  Inside its
   // request that takes the prefill barrier (request_boundary(seq, 2)); where the backend refuses it (another request
   // open), the experts stay lent and settle_loan_return() finishes the return later.
@@ -635,7 +643,7 @@ class Engine {
     bool on = false;
     std::string off_why;       // why they are off (plan_dynamic_off)
     plan::KvTiers tiers;       // the load's
-    plan::JointShape shape;    // the target's
+    plan::MemorySizeCalculator shape;    // the target's
     int experts = -1;          // resident experts a layer now
     int load_experts = -1;     // ... at load
     int high = 0;              // the most a split may take (the estimate's whole fit)
@@ -775,9 +783,6 @@ class Engine {
   bool plan_candidate(const plan::SessionPlan& session, bool own_held, int experts, int rows, plan::PlanPoint* point,
                       plan::SessionPlan* placed, uint64_t* room_left, bool keep = false, bool reallocate = false,
                       int sized_rows = 0) const;
-  // The widths a request's plan prices a prefill pass at: the load's rows and their doublings up to 4,096 and the
-  // context, and the current (just the current where they are given).
-  std::vector<int> plan_widths() const;
   // The shared workspace with prefill passes of `rows` rows: as measured at that width (workspace_at_), else on the
   // line through the two nearest measured ones (through 0 and the one where only one is: the buffers grow with the
   // rows).
@@ -788,6 +793,9 @@ class Engine {
   // they were.
   bool set_pass_rows(int rows, std::string* err);
   std::map<int, uint64_t> workspace_at_;  // the workspace measured with prefill passes of so many rows
+  // The widths a request's plan prices a prefill pass at: the load's rows and their doublings up to 4,096 and the
+  // context, and the current width.
+  std::vector<int> plan_widths() const;
   plan::PlanPoint plan_point(const plan::SessionPlan& session, int experts) const;
   // The backend's cold routes a token at every split (expert_cold_routes, ABI 71) into dyn_.shape, where it reports
   // them: the placement's routing profile moves with the requests.
@@ -885,7 +893,7 @@ class Engine {
   // holds: the model's shape (plan::request_cost), the split's resident experts a layer, the bytes every prefill pass
   // streams over the link whole (the dense layers left in host memory) and the rows the passes had before the cut.
   struct PassPrice {
-    plan::JointShape shape;
+    plan::MemorySizeCalculator shape;
     int experts = 0;
     double streamed_bytes = 0;
     int rows = 0;
@@ -919,6 +927,7 @@ class Engine {
   std::unique_ptr<interfaces::Model> model_;          // the file as blocks, with the drafters in use
   flyx_bmodel* bm_ = nullptr;
   int prefill_align_ = 1, prefill_chunk_ = 1024;
+  bool has_full_width_sample_ = true;
   int unmerged_chunk_ = 0;  // The load's own chunk where wider passes join it (prefill_base()).
   bool layer_major_widened_ = false;  // layer_major_passes widened prefill_chunk_ beyond the plain-pass workspace fit
   int prefill_cap_ = 0;  // the elastic load's cap on prefill passes of an automatic size (0: none)
@@ -959,12 +968,40 @@ class Engine {
   std::string pass_compute_cache_dir_;
   std::string pass_compute_cache_key_;
   plan::PassCompute pass_compute_cached_;
-  plan::JointShape pass_compute_shape_;
+  plan::MemorySizeCalculator pass_compute_shape_;
   int pass_compute_experts_ = 0;
   double pass_compute_streamed_bytes_ = 0;
   double pass_compute_rate_ = 0;
   int pass_compute_stale_streak_ = 0;
   int pass_compute_stale_dir_ = 0;
+  // Opt-in shadow wall samples (FLYX_USE_NEW_PLANNER only): scoped whole-pass
+  // timings recorded in the probe loop with their real timed identity.
+  // Generation-checked via shadow_version_ (bumped on retry/reopen).
+  // Generation-checked via shadow_version_ (bumped on retry/reopen).
+  struct NewPlannerWallSample {
+    uint64_t load_attempt_id = 0;
+    int rows = 0;
+    double ms = 0;
+    std::string candidate_id;
+  };
+  std::vector<NewPlannerWallSample> new_planner_wall_quotes_;
+  uint64_t new_planner_load_attempt_ = 0;
+  void invalidate_new_planner_wall_quotes() {
+    ++new_planner_load_attempt_;
+    ++shadow_version_;
+    new_planner_wall_quotes_.clear();
+    // A retry or reopen must not leak stale load placement state: the next
+    // shadow quote re-resolves and re-records it, else stays unavailable.
+    shadow_snapshot_.valid = false;
+    shadow_snapshot_.gpu_layers = -1;
+    shadow_snapshot_.gpu_experts_per_layer = -1;
+    if (plan::use_new_planner() && plan_shadow_) plan_shadow_->advance_shadow_version(true);
+  }
+  // ONE owned, generation-checked snapshot for shadow (P6). Bumped on retry/
+  // reopen, live apply, prefill-loan lend/return, and request-boundary
+  // residency change. Default path never touches it.
+  ShadowSnapshot shadow_snapshot_;
+  std::atomic<uint64_t> shadow_version_{0};
   double strata_spent_ms_ = 0;  // the load's time measuring AUTO's switch so far (flyx_strata_request::spent_ms)
   double lower_ms_ = 0, timed_ms_ = 0;      // the load's lowering and timing of the plans, over every pass
   uint64_t given_back_ = 0;                 // bytes the backend gave back at load (trim)

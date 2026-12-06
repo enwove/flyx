@@ -130,7 +130,7 @@ struct LoanCandidate {
 
 // Inputs describing a single prefill [from, to) considering a temporary expert loan.
 struct LoanRequest {
-  JointShape shape;
+  MemorySizeCalculator shape;
   PlanPoint base_point;     // current resident experts and session K/V placement
   int from = 0;             // reused prefix length
   int to = 0;               // prompt length

@@ -42,7 +42,7 @@ struct PassCompute {
 // The reference requests' mean time on `p` in passes of `chunk` rows (request_cost), plus `pass_bytes` more a pass
 // (what every pass reads besides: the layers left in host memory, streamed whole) and each pass's measured compute
 // time (where given; nullptr or empty keeps link-only prices).
-double reference_cost(const JointShape& shape, const PlanPoint& p, int ctx, int chunk, double pass_bytes = 0,
+double reference_cost(const MemorySizeCalculator& shape, const PlanPoint& p, int ctx, int chunk, double pass_bytes = 0,
                       const LinkModel& link = {}, const PassCompute* compute = nullptr);
 
 // A split and the prefill passes it holds beside a session.
@@ -56,12 +56,12 @@ struct PassWidth {
 
 // The reference requests' cost on `w` (reference_cost: its passes' cold expert reads, QSA host K/V prefill reads when
 // qsa_hosted is set, compute, and its rounds'), every other position exact on the device.
-double pass_width_cost(const JointShape& shape, const PassWidth& w, int ctx, const LinkModel& link = {},
+double pass_width_cost(const MemorySizeCalculator& shape, const PassWidth& w, int ctx, const LinkModel& link = {},
                        const PassCompute* compute = nullptr);
 
 // Of the candidates (the most experts first), the index of the cheapest by pass_width_cost, the earliest within
 // kJointTie of it (a model's margin: more experts).  Their costs in *costs where given.  -1 where there are none.
-int cheapest_width(const JointShape& shape, const std::vector<PassWidth>& candidates, int ctx,
+int cheapest_width(const MemorySizeCalculator& shape, const std::vector<PassWidth>& candidates, int ctx,
                    std::vector<double>* costs = nullptr, const LinkModel& link = {},
                    const PassCompute* compute = nullptr);
 

@@ -18,8 +18,6 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <dxgi1_4.h>
-#pragma comment(lib, "dxgi.lib")  // CreateDXGIFactory1
 #else
 #include <dlfcn.h>
 #endif
@@ -103,28 +101,6 @@ uint32_t clock_limits(unsigned long long r) {
 
 std::mutex g_nvml_mu;
 std::string g_bus_id;  // of the device probe() chose
-#if defined(_WIN32)
-LUID g_luid{};                       // of that device, as Windows names its adapter
-bool g_has_luid = false;
-IDXGIAdapter3* g_adapter = nullptr;  // that adapter, found once and kept for the process
-bool g_adapter_tried = false;
-
-// The DXGI adapter with g_luid, or null.  g_nvml_mu held.
-IDXGIAdapter3* find_adapter() {
-  IDXGIFactory1* factory = nullptr;
-  if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory)))) return nullptr;
-  IDXGIAdapter3* found = nullptr;
-  IDXGIAdapter1* a = nullptr;
-  for (UINT i = 0; !found && factory->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; ++i) {
-    DXGI_ADAPTER_DESC1 d{};
-    if (SUCCEEDED(a->GetDesc1(&d)) && std::memcmp(&d.AdapterLuid, &g_luid, sizeof(LUID)) == 0)
-      a->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&found));
-    a->Release();
-  }
-  factory->Release();
-  return found;
-}
-#endif
 bool g_tried = false;
 Nvml g_nvml;
 bool g_ready = false;
@@ -189,10 +165,8 @@ void remember_device(int device) {
 #if defined(_WIN32)
   cudaDeviceProp prop{};
   if (cudaGetDeviceProperties(&prop, device) == cudaSuccess) {
-    std::lock_guard<std::mutex> lock(g_nvml_mu);
-    static_assert(sizeof(prop.luid) == sizeof(LUID), "cudaDeviceProp::luid is a LUID's bytes");
-    std::memcpy(&g_luid, prop.luid, sizeof(LUID));
-    g_has_luid = true;
+    static_assert(sizeof(prop.luid) == 8, "cudaDeviceProp::luid is 8 bytes");
+    set_wddm_adapter_luid(reinterpret_cast<const uint8_t*>(prop.luid));
   }
 #endif
 }
@@ -200,18 +174,9 @@ void remember_device(int device) {
 namespace {
 
 // The process's video memory of a segment group on the device, as Windows counts it; 0 elsewhere or unknown.
-size_t process_video_memory([[maybe_unused]] int group) {
-#if defined(_WIN32)
-  std::lock_guard<std::mutex> lock(g_nvml_mu);
-  if (!g_adapter_tried && g_has_luid) {
-    g_adapter_tried = true;
-    g_adapter = find_adapter();
-  }
-  DXGI_QUERY_VIDEO_MEMORY_INFO info{};
-  if (g_adapter && SUCCEEDED(g_adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP(group), &info)))
-    return size_t(info.CurrentUsage);
-#endif
-  return 0;
+size_t process_video_memory(bool non_local) {
+  const WddmPinnedProbe w = query_wddm_video_memory(non_local);
+  return w.ok ? size_t(w.usage) : 0;
 }
 
 // The host memory the process holds page-locked for the device (flyx_device_stats.process_host): Windows' non-local
@@ -220,7 +185,7 @@ size_t process_video_memory([[maybe_unused]] int group) {
 // 1,024 MiB to it and nothing to either of the others.
 size_t process_host_memory() {
 #if defined(_WIN32)
-  return process_video_memory(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL);
+  return process_video_memory(/*non_local=*/true);
 #else
   return 0;
 #endif
@@ -233,7 +198,7 @@ size_t process_host_memory() {
 // and the kernels' workspace are 10,653: the CUDA context and its kernels' modules are the rest.
 size_t gpu_process_memory() {
 #if defined(_WIN32)
-  return process_video_memory(DXGI_MEMORY_SEGMENT_GROUP_LOCAL);
+  return process_video_memory(/*non_local=*/false);
 #else
   return 0;
 #endif
@@ -255,36 +220,19 @@ uint64_t commit_pinned_room() {
 // page-file growth, minus committed bytes) less the same reserve. UINT64_MAX where neither caps it.
 uint64_t host_pinned_budget() {
   uint64_t room = UINT64_MAX;
-#if defined(_WIN32)
-  std::lock_guard<std::mutex> lock(g_nvml_mu);
-  if (!g_adapter_tried && g_has_luid) {
-    g_adapter_tried = true;
-    g_adapter = find_adapter();
-  }
-  DXGI_QUERY_VIDEO_MEMORY_INFO info{};
-  if (g_adapter && SUCCEEDED(g_adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &info)) &&
-      info.Budget > 0)
-    room = pinned_left(uint64_t(info.Budget), uint64_t(info.CurrentUsage));
-#endif
+  const WddmPinnedProbe w = query_wddm_video_memory(/*non_local=*/true);
+  if (w.ok && w.budget > 0) room = pinned_left(w.budget, w.usage);
   return std::min(room, commit_pinned_room());
 }
 
 int host_pinned(uint64_t* usage, uint64_t* cap) {
   if (!usage || !cap) return -1;  // the backend's error string is not touched here (above)
   uint64_t held = 0, most = UINT64_MAX;  // held: what the process pins; most: the most it may (UINT64_MAX: uncapped)
-#if defined(_WIN32)
-  std::lock_guard<std::mutex> lock(g_nvml_mu);
-  if (!g_adapter_tried && g_has_luid) {
-    g_adapter_tried = true;
-    g_adapter = find_adapter();
+  const WddmPinnedProbe w = query_wddm_video_memory(/*non_local=*/true);
+  if (w.ok && w.budget > 0) {
+    held = w.usage;
+    most = pinned_left(w.budget, 0);  // what host_pinned_budget leaves, the usage added back
   }
-  DXGI_QUERY_VIDEO_MEMORY_INFO info{};
-  if (g_adapter && SUCCEEDED(g_adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &info)) &&
-      info.Budget > 0) {
-    held = uint64_t(info.CurrentUsage);
-    most = pinned_left(uint64_t(info.Budget), 0);  // what host_pinned_budget leaves, the usage added back
-  }
-#endif
   // The commit is shared with the rest of the machine: the most this process may still pin is what it holds plus the
   // room the system has left after pinned_left's reserve (host_pinned_budget's figures), so *cap less *usage is that
   // room.
@@ -304,16 +252,8 @@ uint64_t wddm_budget_reserve(uint64_t free, uint64_t budget, uint64_t used, uint
 }
 
 uint64_t wddm_budget_reserve([[maybe_unused]] uint64_t free, uint64_t allocator_floor) {
-#if defined(_WIN32)
-  std::lock_guard<std::mutex> lock(g_nvml_mu);
-  if (!g_adapter_tried && g_has_luid) {
-    g_adapter_tried = true;
-    g_adapter = find_adapter();
-  }
-  DXGI_QUERY_VIDEO_MEMORY_INFO info{};
-  if (g_adapter && SUCCEEDED(g_adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)))
-    return wddm_budget_reserve(free, info.Budget, info.CurrentUsage, allocator_floor);
-#endif
+  const WddmPinnedProbe w = query_wddm_video_memory(/*non_local=*/false);
+  if (w.ok) return wddm_budget_reserve(free, w.budget, w.usage, allocator_floor);
   return allocator_floor;
 }
 

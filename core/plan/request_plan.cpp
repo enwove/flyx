@@ -14,7 +14,7 @@ namespace {
 
 // The distinct cold experts `rows` rows touch in one visit, uniform routing (RFC 3.4's P = 1 - (1 - s)^R), by their
 // bytes over every visit.
-double uniform_cold_bytes(const JointShape& shape, int rows, int experts) {
+double uniform_cold_bytes(const MemorySizeCalculator& shape, int rows, int experts) {
   if (shape.experts <= 0) return 0;
   const double touch = 1.0 - std::pow(1.0 - double(shape.topk) / shape.experts, double(std::max(1, rows)));
   return double(shape.moe_visits) * double(std::max(0, shape.experts - experts)) * touch * shape.expert_bytes;
@@ -26,7 +26,7 @@ double uniform_cold_bytes(const JointShape& shape, int rows, int experts) {
 // fraction of a percent of a token's routes, which uniform routing counts at their number's share (Q2_K_XL on an RTX
 // 5070 Ti, 115 against 105 experts: +0.4 ms a token measured, +4.3 priced uniformly at the link's rate), and a prompt
 // pass of 256 rows reads only some of the coldest.
-double cold_bytes(const JointShape& shape, int rows, int experts) {
+double cold_bytes(const MemorySizeCalculator& shape, int rows, int experts) {
   const double uniform = uniform_cold_bytes(shape, rows, experts);
   const size_t m = std::min(shape.cold_rows.size(), shape.cold_touched.size());
   if (!m) return uniform;
@@ -48,23 +48,23 @@ double cold_bytes(const JointShape& shape, int rows, int experts) {
 
 // The exact positions before `at` past the device's part that a read of [0, at) takes over the link (AUTO: those
 // below the switch alone, past it the copy stands in).
-double exact_host_bytes(const JointShape& shape, const PlanPoint& p, int at, bool through_copy) {
+double exact_host_bytes(const MemorySizeCalculator& shape, const PlanPoint& p, int at, bool through_copy) {
   const int end = through_copy ? std::min(at, p.strata_from) : at;
   const uint64_t exact = shape.kv_bytes - std::min(shape.kv_bytes, shape.qsa_bytes);
   return end > p.device_positions ? double(end - p.device_positions) * double(exact) : 0.0;
 }
 
 // Backend-reported QSA reads start beyond the sink, independently of the ordinary K/V boundary.
-int qsa_start(const JointShape& shape, const PlanPoint& p) {
+int qsa_start(const MemorySizeCalculator& shape, const PlanPoint& p) {
   const int sink = shape.qsa_sink();
   return sink > 0 ? sink : p.device_positions;
 }
 
 }  // namespace
 
-double round_cold_bytes(const JointShape& shape, int rows, int experts) { return cold_bytes(shape, rows, experts); }
+double round_cold_bytes(const MemorySizeCalculator& shape, int rows, int experts) { return cold_bytes(shape, rows, experts); }
 
-bool decode_no_slower(const JointShape& shape, int rows, const PlanPoint& now, const PlanPoint& p, int begin, int end,
+bool decode_no_slower(const MemorySizeCalculator& shape, int rows, const PlanPoint& now, const PlanPoint& p, int begin, int end,
                       double cold_cost, double other_cost) {
   end = std::max(begin, end);
   std::vector<int> at = {begin, end};
@@ -79,7 +79,7 @@ bool decode_no_slower(const JointShape& shape, int rows, const PlanPoint& now, c
   return true;
 }
 
-double round_link_bytes(const JointShape& shape, int rows, const PlanPoint& p, int at, double cold_cost,
+double round_link_bytes(const MemorySizeCalculator& shape, int rows, const PlanPoint& p, int at, double cold_cost,
                         double other_cost) {
   const double scan = at >= p.strata_from ? double(p.hosted) * double(shape.copy_bytes) * double(at) : 0.0;
   return cold_cost * cold_bytes(shape, rows, p.experts) +
@@ -172,7 +172,7 @@ RoundFit fit_rounds(const RoundSample* s, int n) {
   return got;
 }
 
-double prefill_link_bytes(const JointShape& shape, int chunk, const PlanPoint& p, int from, int to) {
+double prefill_link_bytes(const MemorySizeCalculator& shape, int chunk, const PlanPoint& p, int from, int to) {
   if (to <= from) return 0;
   const int c = std::max(1, chunk);
   const int sink = qsa_start(shape, p);
@@ -192,7 +192,7 @@ double prefill_link_bytes(const JointShape& shape, int chunk, const PlanPoint& p
   return bytes;
 }
 
-RequestCost request_cost(const JointShape& shape, const PlanPoint& p, const RequestSpan& span, const LinkModel& link) {
+RequestCost request_cost(const MemorySizeCalculator& shape, const PlanPoint& p, const RequestSpan& span, const LinkModel& link) {
   const double rate = link.bytes_per_ms > 0 ? link.bytes_per_ms : kDefaultLinkBytesPerMs;
   RequestCost c;
   const int rows = std::max(1, p.rows > 0 ? p.rows : span.chunk);
@@ -234,7 +234,7 @@ double switch_ms(uint64_t bytes, const LinkModel& link, PageWay way, uint64_t st
                                               : 2.0 * double(state_bytes) / rate * scale);
 }
 
-double expected_gain(const JointShape& shape, const PlanPoint& now, const PlanPoint& next, const RequestSpan* recent,
+double expected_gain(const MemorySizeCalculator& shape, const PlanPoint& now, const PlanPoint& next, const RequestSpan* recent,
                      int n, const LinkModel& link, double ewma, double back_ms) {
   return expected_gain(recent, n, ewma, back_ms, [&](const RequestSpan& s) {
     return request_cost(shape, now, s, link).total() - request_cost(shape, next, s, link).total();
@@ -251,7 +251,7 @@ double expected_gain(const RequestSpan* recent, int n, double ewma, double back_
   return weights > 0 ? sum / weights : 0.0;
 }
 
-SwitchVerdict judge_switch(const JointShape& shape, const PlanPoint& now, const PlanPoint& next,
+SwitchVerdict judge_switch(const MemorySizeCalculator& shape, const PlanPoint& now, const PlanPoint& next,
                            const RequestSpan& span, uint64_t switch_bytes, double later_ms, const LinkModel& link,
                            const SwitchPolicy& policy, bool reverses, uint64_t state_bytes) {
   return judge_switch(request_cost(shape, now, span, link), request_cost(shape, next, span, link), switch_bytes,

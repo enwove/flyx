@@ -140,18 +140,18 @@ struct SwitchPolicy {
 
 // A round's link bytes at decode position `at` (joint_bytes' terms at one length), its cold experts' by cold_cost and
 // its other reads' by other_cost.
-double round_link_bytes(const JointShape& shape, int rows, const PlanPoint& p, int at, double cold_cost = 1,
+double round_link_bytes(const MemorySizeCalculator& shape, int rows, const PlanPoint& p, int at, double cold_cost = 1,
                         double other_cost = 1);
 // Whether plan `p`'s decode rounds of `rows` rows read no more than `now`'s at every position of [begin, end]: a
 // reply of unknown length's (unbounded: whatever its length, no round of it on `p` slower).  A round's bytes are
 // linear in the position between either plan's switch, device part and QSA start, so the ends and each side of those
 // decide.
-bool decode_no_slower(const JointShape& shape, int rows, const PlanPoint& now, const PlanPoint& p, int begin, int end,
+bool decode_no_slower(const MemorySizeCalculator& shape, int rows, const PlanPoint& now, const PlanPoint& p, int begin, int end,
                       double cold_cost = 1, double other_cost = 1);
 // Of those, the cold experts' alone (the backend's routing profile where it reports one, else uniform routing).
-double round_cold_bytes(const JointShape& shape, int rows, int experts);
+double round_cold_bytes(const MemorySizeCalculator& shape, int rows, int experts);
 // The link bytes of prefilling positions [from, to) in passes of `chunk` rows.
-double prefill_link_bytes(const JointShape& shape, int chunk, const PlanPoint& p, int from, int to);
+double prefill_link_bytes(const MemorySizeCalculator& shape, int chunk, const PlanPoint& p, int from, int to);
 
 struct RequestCost {
   double prefill_ms = 0, decode_ms = 0;
@@ -159,12 +159,12 @@ struct RequestCost {
 };
 // The request's link time on plan `p`: its prefill passes (of p.rows, else span.chunk, rows each) and its decode
 // rounds.
-RequestCost request_cost(const JointShape& shape, const PlanPoint& p, const RequestSpan& span, const LinkModel& link);
+RequestCost request_cost(const MemorySizeCalculator& shape, const PlanPoint& p, const RequestSpan& span, const LinkModel& link);
 
 // What a request like the recent ones gains on `next` against `now`: their gains weighed (1 - ewma)^age, `recent`
 // the newest first, each loss at most `back_ms` (such a request moves back at its own boundary, for a switch's time).
 // 0 where there are none.
-double expected_gain(const JointShape& shape, const PlanPoint& now, const PlanPoint& next, const RequestSpan* recent,
+double expected_gain(const MemorySizeCalculator& shape, const PlanPoint& now, const PlanPoint& next, const RequestSpan* recent,
                      int n, const LinkModel& link, double ewma, double back_ms = 1e300);
 // The same with each request's gain priced by `gain(span)` (the prompt passes timed where they were: plan_estimate).
 double expected_gain(const RequestSpan* recent, int n, double ewma, double back_ms,
@@ -184,7 +184,7 @@ SwitchVerdict judge_switch(RequestCost current, RequestCost candidate, uint64_t 
 // Whether moving from `now` to `next` for this request pays: `switch_bytes` the bytes the move copies (the way from
 // now's experts to next's), `later_ms` what each of the requests after it is expected to gain (expected_gain),
 // `reverses` whether it undoes a switch made within the policy's dwell.
-SwitchVerdict judge_switch(const JointShape& shape, const PlanPoint& now, const PlanPoint& next,
+SwitchVerdict judge_switch(const MemorySizeCalculator& shape, const PlanPoint& now, const PlanPoint& next,
                            const RequestSpan& span, uint64_t switch_bytes, double later_ms, const LinkModel& link,
                            const SwitchPolicy& policy, bool reverses, uint64_t state_bytes = 0);
 

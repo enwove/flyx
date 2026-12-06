@@ -29,7 +29,7 @@ double attention_ms(const AttentionCost& a, const RequestSpan& s, const PlanPoin
 struct Chat {
   double fresh_prefill = 0, turns_prefill = 0, decode = 0, first = 0, last = 0, per_token = 0;
 };
-Chat price_chat(const JointShape& shape, const LinkModel& link, const PlanPoint& pt, const LoadFitGuard& guard,
+Chat price_chat(const MemorySizeCalculator& shape, const LinkModel& link, const PlanPoint& pt, const LoadFitGuard& guard,
                 int outputs, int chat_end, const AttentionCost& attention) {
   Chat c;
   int reused = 0, prompt_end = std::min(guard.chat_prompt, chat_end), turns = 0;
@@ -93,7 +93,7 @@ int AttentionCost::copy_pays_from() const {
   return INT_MAX;
 }
 
-int choose_load_fit(const JointShape& shape, const LinkModel& link, const std::vector<LoadFitCandidate>& cands,
+int choose_load_fit(const MemorySizeCalculator& shape, const LinkModel& link, const std::vector<LoadFitCandidate>& cands,
                     int incumbent, int ctx, const LoadFitGuard& guard, std::vector<LoadFitPriced>* priced,
                     const AttentionCost& attention) {
   const int n = int(cands.size());
@@ -102,7 +102,7 @@ int choose_load_fit(const JointShape& shape, const LinkModel& link, const std::v
   const int full_prompt = std::max(1, ctx - outputs);
   const int chat_end = std::clamp(guard.chat_end, 1, ctx);
   const double w = std::clamp(guard.long_weight, 0.0, 1.0);
-  JointShape uniform = shape;  // the guard's other routes: uniform routing's (request_plan.cpp: cold_bytes)
+  MemorySizeCalculator uniform = shape;  // the guard's other routes: uniform routing's (request_plan.cpp: cold_bytes)
   uniform.cold_rows.clear();
   uniform.cold_touched.clear();
   for (int i = 0; i < n; ++i) {
