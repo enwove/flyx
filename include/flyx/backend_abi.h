@@ -1353,6 +1353,23 @@ typedef struct {
   const flyx_file_reads* file_reads;
 } flyx_open_options;
 
+/* ABI 90 exact-load extension. The original open and estimate hooks keep
+ * their existing argument sizes. Counts follow target layer order, with zero
+ * for layers without routed experts. A zero count of entries uses scalar caps. */
+typedef struct {
+  flyx_open_options open;
+  const int32_t* layer_gpu_experts;
+  uint32_t n_layer_gpu_experts;
+} flyx_open_layout_options;
+
+/* Transfer payload and reusable capacity for the dense layer stream. Both
+ * capacity classes are already included in the estimate's host allocation. */
+typedef struct {
+  uint64_t pinned_weight_bytes;
+  uint64_t pageable_weight_bytes;
+  uint64_t pinned_staging_bytes;
+} flyx_dense_stream_estimate;
+
 /* cold_pad value for estimates whose cold_path describes resolved allocations, including fallback. */
 enum { FLYX_ESTIMATE_COLD_PATH_RESOLVED = 1 };
 
@@ -1974,11 +1991,18 @@ typedef struct flyx_backend_api {
    * layer's experts (hot-expert ranking); returns non-zero when unknown or on error. NULL = unknown. */
   int (*router_hits)(flyx_bmodel* m, int32_t layer, uint64_t* out_distinct, uint64_t* out_rows,
                      uint64_t* per_expert, int32_t n_per_expert);
+  /* ABI 90 optional tail. Success quotes/binds the exact supplied split. */
+  int (*estimate_load_layout)(const flyx_model_desc* desc, const flyx_open_layout_options* opts,
+                              uint64_t free_vram, uint64_t total_vram, flyx_load_estimate* out,
+                              flyx_dense_stream_estimate* dense);
+  int (*open_layout)(const flyx_model_desc* desc, const flyx_open_layout_options* opts, flyx_bmodel** out);
+  /* Read exact bound target-layer counts, one entry per layer. */
+  int (*opened_expert_split)(flyx_bmodel* m, int32_t* out, uint32_t count);
 } flyx_backend_api;
 
 /* ABI compatibility: ABI 88 and 89 backends keep working cleanly via size-checked optional hooks.
  * An ABI 88 table ends at warm_prefill_rows; an ABI 89 table ends at free_pinned_ram_bytes;
- * an ABI 90 table ends at router_hits (covering layer_ready, opened_placement, expert_host_copy, router_hits). */
+ * ABI 90 requires the table through router_hits. The exact-load tail is size-checked separately. */
 static inline int flyx_backend_abi_compatible(const flyx_backend_api* api) {
   if (!api) return 0;
   if (api->abi_version == FLYX_BACKEND_ABI_VERSION_MIN) {
@@ -1990,7 +2014,7 @@ static inline int flyx_backend_abi_compatible(const flyx_backend_api* api) {
            (uint32_t)(offsetof(flyx_backend_api, free_pinned_ram_bytes) + sizeof(api->free_pinned_ram_bytes));
   }
   if (api->abi_version == FLYX_BACKEND_ABI_VERSION) {
-    return api->struct_size >= (uint32_t)sizeof(flyx_backend_api);
+    return api->struct_size >= (uint32_t)(offsetof(flyx_backend_api, router_hits) + sizeof(api->router_hits));
   }
   return 0;
 }
@@ -2039,6 +2063,12 @@ static inline int flyx_backend_has_router_hits(const flyx_backend_api* api) {
       (uint32_t)(offsetof(flyx_backend_api, router_hits) + sizeof(api->router_hits)))
     return 0;
   return api->router_hits != 0;
+}
+
+static inline int flyx_backend_has_exact_load(const flyx_backend_api* api) {
+  return api && api->abi_version >= 90u &&
+         api->struct_size >= (uint32_t)(offsetof(flyx_backend_api, opened_expert_split) + sizeof(api->opened_expert_split)) &&
+         api->estimate_load_layout && api->open_layout && api->opened_expert_split;
 }
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);

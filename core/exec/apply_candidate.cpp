@@ -167,13 +167,6 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
       applying_path ? backend.barrier_held : std::function<bool()>([] { return true; });
   if (!barrier_cb()) return rejected("sole-request barrier lost during apply: nothing moved");
 
-  std::optional<MemoryTable::ObservedCandidateSizing> sizing;
-  if (perform_move && backend.observe_sizing) {
-    const auto issued = backend.memory_table->issued_request_for(req.reservation.quote_id);
-    if (!issued) return rejected("unknown quote_id: not issued by L2 at current epoch");
-    sizing = backend.observe_sizing(*issued);
-  }
-
   std::string apply_err;
   bool handled = false;
   const auto available = [](const ApplyBackend::Snapshot& snap) {
@@ -184,8 +177,23 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
     room.pageable_host_budget = snap.host_pageable_free;
     room.total_host_budget = snap.host_total_free;
     room.resource_version = snap.resource_version;
+    room.device_free_before_reserve = snap.device_free_before_reserve;
+    room.device_total = snap.device_total;
+    room.disk_staging_budget = snap.disk_staging_budget;
     return room;
   };
+  std::optional<QuoteRequest> sizing_request;
+  std::optional<MemoryTable::ObservedSizingAtHeadroom> sizing;
+  const auto size_at = [&](const ApplyBackend::Snapshot& snap) {
+    const auto room = available(snap);
+    sizing = MemoryTable::ObservedSizingAtHeadroom{room, backend.observe_sizing(*sizing_request, room)};
+  };
+  if (perform_move && backend.observe_sizing) {
+    sizing_request = backend.memory_table->issued_request_for(req.reservation.quote_id);
+    if (!sizing_request) return rejected("unknown quote_id: not issued by L2 at current epoch");
+    size_at(*before);
+  }
+
   const auto admit = [&](const ApplyBackend::Snapshot& snap) {
     return backend.memory_table->admit_plan(
         req.reservation.quote_version, req.reservation.quote_id, available(snap), &apply_err,
@@ -309,6 +317,19 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
             return false;
           }
         }
+          if (sizing && available(*confirm) != sizing->headroom) {
+            size_at(*confirm);
+            const auto after_sizing = backend.snapshot();
+            if (!backend.barrier_held() || after_sizing != confirm) {
+              if (refuse_reason) *refuse_reason = "live headroom changed during final sizing: nothing moved";
+              return false;
+            }
+            if (!admit(*after_sizing)) {
+              if (refuse_reason) *refuse_reason = apply_err;
+              return false;
+            }
+          }
+          std::optional<MemoryNeeded::CandidateQuote::MemoryToReserve> confirm_need;
 
         if (!is_settle && req.another_request_open && !req.move_requested && req.reservation.return_bytes == 0) {
           if (refuse_reason) *refuse_reason = "no return space fenced: admission never spends return space";
@@ -501,7 +522,7 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
             }
             return false;
           }
-          if (sizing && available(*confirm) != available(*before) && !admit(*confirm)) return false;
+          // Final sizing re-check handled before confirm_need above when sizing != headroom.
         }
         if (!backend.move) {
           if (refuse_reason) {

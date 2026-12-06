@@ -3834,6 +3834,88 @@ int main() {
     check(!plan::use_new_planner(), "default path: FLYX_USE_NEW_PLANNER off, entry not entered");
   }
 
+  {  // The final headroom read changes after initial fresh sizing.
+    constexpr uint64_t mib = 1ull << 20;
+    test::FakeSizingProvider provider;
+    provider.main_model_memory = [](const plan::QuoteRequest&) {
+      plan::MemoryTable::MainModelMemory m;
+      m.device_bytes = 512 * mib;
+      return m;
+    };
+    provider.seq_size = [](const plan::QuoteRequest& request) {
+      flyx_seq_size s{};
+      s.device = 64 * mib;
+      s.device_positions = request.layout.device_positions;
+      return s;
+    };
+    provider.workspace_quote = [](const plan::QuoteRequest&) { return std::optional<uint64_t>(16 * mib); };
+    provider.move_bytes = [](const plan::QuoteRequest&) {
+      return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0, 0};
+    };
+    plan::MemoryEntry layer;
+    layer.layer = 0;
+    layer.kind = plan::MemoryEntry::Kind::whole_layer;
+    layer.bytes = 512 * mib;
+    auto room = avail_snap(768 * mib);
+    plan::QuoteRequest request;
+    request.gpu_layers = 1;
+    request.rows_per_pass = 64;
+    request.pre_open = true;
+    request.return_bytes = mib;
+    request.committed_sessions = 1;
+    request.layout.max_ctx = 128;
+    request.layout.device_positions = 128;
+    for (bool drift_again : {false, true}) {
+      test::ObservedMemoryTable table(provider, {layer});
+      const auto quoted = table.memory_needed(request, room);
+      check(quoted.has_value(), "B6: issue load quote at 768 MiB free and 16 MiB workspace");
+      if (!quoted) continue;
+      const auto& q = quoted->candidates.front();
+      const auto need = q.memory_to_reserve();
+      plan::ApplyRequest req;
+      req.desired = candidate(q.candidate_id, q.device_bytes);
+      req.quote = q;
+      req.quiescent = req.move_requested = true;
+      auto& reserve = req.reservation;
+      reserve = reservation_for(q.candidate_id, need->device_admission, q.quote_version);
+      reserve.quote_id = q.quote_id;
+      reserve.pre_open = true;
+      reserve.committed_sessions = 1;
+      reserve.full_context_tokens = q.max_ctx;
+      reserve.full_context_bytes = need->quoted_context_bytes;
+      reserve.return_bytes = mib;
+      int snapshots = 0, moves = 0;
+      std::vector<uint64_t> sized_at;
+      plan::ApplyBackend b;
+      b.memory_table = &table;
+      b.barrier_held = b.verify_old = b.verify_new = [] { return true; };
+      b.move = [&] { ++moves; return FLYX_ERR_OOM; };
+      b.snapshot = [&] {
+        ++snapshots;
+        plan::ApplyBackend::Snapshot s;
+        s.quote_version = q.quote_version;
+        s.committed_sessions = 1;
+        s.device_free = (snapshots == 1 ? 768 : (drift_again && snapshots > 2 ? 672 : 704)) * mib;
+        s.host_pinned_free = *room.pinned_host_budget;
+        s.host_pageable_free = *room.pageable_host_budget;
+        s.host_total_free = room.total_host_budget;
+        return s;
+      };
+      b.observe_sizing = [&](const plan::QuoteRequest& qr, const plan::MemoryTable::AvailableMemory& live) {
+        sized_at.push_back(live.free_vram);
+        auto observed = test::observe_candidate(provider, qr, table.entries(), {});
+        if (live.free_vram == 704 * mib) observed.workspace_quote = 640 * mib;
+        return observed;
+      };
+      const auto result = plan::apply_candidate(req, b);
+      check(result.status == plan::ApplyStatus::rejected && moves == 0 && snapshots == 3 &&
+                sized_at == std::vector<uint64_t>{768 * mib, 704 * mib} &&
+                result.reason.find(drift_again ? "changed during final sizing" : "live bill state changed") !=
+                    std::string::npos,
+            "B6: finalize fresh sizing at 704 MiB and refuse before opening (" + result.reason + ")");
+    }
+  }
+
   return flyx::test::finish("apply_candidate_test");
 
 }

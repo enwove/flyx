@@ -12,6 +12,7 @@
 #include <string>
 #include <tuple>
 
+#include "backends/cuda/runtime/offload/exact_expert_split.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_profile.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
@@ -412,10 +413,19 @@ static LoadLayout make_plan(const flyx_model_desc& d, const BackendOptions& o) {
   };
   // The driver's host pages are probed only where a layer has cold experts: a model that keeps every expert on the
   // device (a dense one too) never maps one, and a refused probe must not fail its load.
+  const bool exact = !o.layer_gpu_experts.empty();
+  const auto requested = exact ? exact_expert_hot(d, o.layer_gpu_experts) : std::vector<int>{};
+  const auto requested_hot = [&](const flyx_moe_block& f) {
+    const int w = first(f);
+    if (!exact || w < 0 || w >= d.n_weights) return o.gpu_experts;
+    return requested[size_t(w)] >= 0 ? requested[size_t(w)] : f.n_experts;
+  };
   const bool any_cold = std::any_of(d.blocks, d.blocks + d.n_blocks, [&](const flyx_block& b) {
-    return b.kind == FLYX_BLOCK_MOE && o.gpu_experts < b.moe.n_experts;
+    return b.kind == FLYX_BLOCK_MOE && requested_hot(b.moe) < b.moe.n_experts;
   });
   const bool mapped = any_cold && o.expert_direct && expert_pages_supported();
+  if (exact && any_cold && o.expert_direct && !mapped)
+    throw std::runtime_error("exact expert split requires mapped expert pages");
   for (int i = 0; i < d.n_blocks; ++i) {
     const auto& b = d.blocks[i];
     if (o.gpu_layers != INT_MAX && b.kind == FLYX_BLOCK_MTP) {
@@ -455,6 +465,13 @@ static LoadLayout make_plan(const flyx_model_desc& d, const BackendOptions& o) {
   for (int i = 0; i < d.n_blocks; ++i) {
     if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
     const auto& f = d.blocks[i].moe;
+    if (exact) {
+      const int hot = requested_hot(f);
+      if (hot < f.n_experts && (!own(f) || (!mapped && !cpu_computes_experts(d, f))))
+        throw std::runtime_error("exact expert split is unavailable for this layer");
+      for (int w : projections(f)) plan.hot[w] = hot;
+      continue;
+    }
     if (const std::string refusal = mapped ? std::string() : cpu_refusal(d, f); !refusal.empty()) {
       // Every expert stays on the device: off the mapped path where the CPU path does not compute the layer.
       if (o.gpu_experts < f.n_experts && seen.insert(first(f)).second) {
@@ -499,7 +516,7 @@ static LoadLayout make_plan(const flyx_model_desc& d, const BackendOptions& o) {
       remaining -= n;
     }
   }
-  if (any_cold && !mapped && o.expert_cpu_profile > 0 && o.keep_expert_archive && o.expert_adapt)
+  if (!exact && any_cold && !mapped && o.expert_cpu_profile > 0 && o.keep_expert_archive && o.expert_adapt)
     read_cpu_profile(d, o, partner, plan);
   plan.layer_max_stride.assign(size_t(d.n_weights), 0);
   for (int i = 0; i < d.n_blocks; ++i) {
@@ -518,6 +535,8 @@ static LoadLayout make_plan(const flyx_model_desc& d, const BackendOptions& o) {
       for (const int w : bound.weights)
         plan.layer_max_stride[size_t(w)] = std::max(plan.layer_max_stride[size_t(w)], max_stride);
     if (plan.hot[first(f)] < f.n_experts) {
+      if (exact && mapped && !exact_mapped_expert_count(e, size_t(plan.hot[first(f)]), max_stride, vmm_granularity()))
+        throw std::runtime_error("exact expert split is not aligned to the mapped page granularity");
       if (mapped)
         plan.direct = true;
       else
@@ -736,6 +755,8 @@ LoadLayout plan_offload(const flyx_model_desc& desc, const BackendOptions& optio
       std::snprintf(why, sizeof why,
                     "the experts' planes (the largest %.2f MiB) are smaller than the driver's %.0f MiB mapping granularity",
                     double(plan.largest_plane) / (1 << 20), double(vmm_granularity()) / (1 << 20));
+    if (!options.layer_gpu_experts.empty())
+      throw std::runtime_error(std::string("cannot bind exact mapped expert split: ") + why);
     auto cpu = options;
     cpu.expert_direct = false;
     plan = make_plan(desc, cpu);

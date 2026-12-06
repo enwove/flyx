@@ -65,6 +65,9 @@ struct ApplyBackend {
     std::optional<uint64_t> host_total_free;
     int committed_sessions = 0;  // authoritative load requirement for pre-open
     uint64_t resource_version = 0;
+    std::optional<uint64_t> device_free_before_reserve;
+    std::optional<uint64_t> device_total;
+    std::optional<uint64_t> disk_staging_budget;
     bool operator==(const Snapshot&) const = default;
   };
   std::function<int()> move;
@@ -72,7 +75,8 @@ struct ApplyBackend {
   std::function<bool()> verify_new;
   std::function<std::optional<Snapshot>()> snapshot;
   std::function<bool()> barrier_held;
-  std::function<MemoryTable::ObservedCandidateSizing(const QuoteRequest&)> observe_sizing;
+  std::function<MemoryTable::ObservedCandidateSizing(const QuoteRequest&, const MemoryTable::AvailableMemory&)>
+      observe_sizing;
   // Authoritative L2 MemoryTable for pure admission of the issued bill.
   const MemoryTable* memory_table = nullptr;
 };

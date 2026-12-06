@@ -1250,7 +1250,8 @@ struct NewPlannerLoadRequest {
   // budgets, disk staging budget, and resource version. Set by the engine to query_live_available; tests supply fake.
   std::function<std::optional<plan::MemoryTable::AvailableMemory>()> live_snapshot;
   // Fresh sizing of the issued request, collected under the load admission barrier.
-  std::function<plan::MemoryTable::ObservedCandidateSizing(const plan::QuoteRequest&)> observe_sizing;
+  std::function<plan::MemoryTable::ObservedCandidateSizing(const plan::QuoteRequest&,
+                                                          const plan::MemoryTable::AvailableMemory&)> observe_sizing;
   // Per-layer readiness facts queried directly in core/exec via api_->layer_ready (never via core/plan forwarding):
   // returns true where layer is resident/staged and ready. Set by the engine; tests supply fake.
   std::function<bool(int layer, std::string* reason)> check_layer;

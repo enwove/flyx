@@ -1384,7 +1384,8 @@ void settle_rows(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint64_
                             std::min(FLYX_MAX_WIDE_ROWS, block<DvBlock>(m, m->dv_block).tree_width + 1));
 }
 
-int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out) {
+static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out,
+                           const flyx_open_layout_options* exact) {
   struct ForgetOnFail {
     bool armed = true;
     ~ForgetOnFail() {
@@ -1422,6 +1423,10 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     }
     if (!resolve_options(opts ? opts->options : nullptr, &resolved, &err)) return fail("options: " + err);
     if (!apply_weight_caps(opts, &resolved)) return fail("GPU residency cap exceeds INT_MAX");
+    if (exact && exact->n_layer_gpu_experts) {
+      if (!exact->layer_gpu_experts) return fail("missing exact layer expert counts");
+      resolved.layer_gpu_experts.assign(exact->layer_gpu_experts, exact->layer_gpu_experts + exact->n_layer_gpu_experts);
+    }
     // Draft-only experts held in fewer bits: everything below (the estimate, the plan, bind) reads their new views.
     try {
       auto de = std::make_shared<DraftExperts>();
@@ -1480,7 +1485,10 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
             free_b = total_b = 0;
           }
           flyx_load_estimate estimate{};
-          if (const int rc = estimate_load(desc, opts, free_b, total_b, &estimate); rc != 0) return rc;
+          flyx_dense_stream_estimate dense{};
+          const int rc = exact ? estimate_load_layout(desc, exact, free_b, total_b, &estimate, &dense)
+                               : estimate_load(desc, opts, free_b, total_b, &estimate);
+          if (rc != 0) return rc;
           ple_placement = estimate.ple_placement;
         }
         ple_hot_bytes = opts ? opts->ple_hot_bytes : 0;
@@ -1655,6 +1663,15 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
   *out = m.release();
   forget_on_fail.armed = false;
   return 0;
+}
+
+int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out) {
+  return open_model_impl(desc, opts, out, nullptr);
+}
+
+int open_layout(const flyx_model_desc* desc, const flyx_open_layout_options* opts, flyx_bmodel** out) {
+  if (!opts) return fail("open_layout: missing options");
+  return open_model_impl(desc, &opts->open, out, opts);
 }
 
 void close_model(flyx_bmodel* m) {
@@ -1943,6 +1960,40 @@ int layer_ready(flyx_bmodel* m, int32_t layer) {
   return 1;
 }
 
+static int observed_moe_experts(flyx_bmodel* m, const MoeBlock& moe, int block) {
+  if (m->offload && m->offload->layers() && m->offload->layers()->wraps_node(size_t(block))) return 0;
+  if (moe.mapped) {
+    return m->offload && m->offload->maps_experts()
+               ? m->offload->mapped_experts().layer_resident_experts(*moe.mapped)
+               : -1;
+  }
+  if (moe.cold_gu) {
+    const int hot = moe.cold_gu->first;
+    if (moe.cold_down && moe.cold_down->first == hot &&
+        (!moe.separate_gate_up || (moe.cold_up && moe.cold_up->first == hot)))
+      return std::clamp(hot, 0, moe.n_experts);
+    return -1;
+  }
+  const auto ready = [](const ExpertMat& e) { return e.w != nullptr || e.q != nullptr || e.packed(); };
+  return ready(moe.gate_up) && ready(moe.down) ? std::max(0, moe.n_experts) : -1;
+}
+
+int opened_expert_split(flyx_bmodel* m, int32_t* out, uint32_t count) {
+  if (!m || !out || device_lost()) return fail("opened_expert_split: unavailable model or output");
+  const auto layers = collect_target_layers(m);
+  if (layers.size() != count) return fail("opened_expert_split: wrong target layer count");
+  for (size_t l = 0; l < layers.size(); ++l) {
+    out[l] = 0;
+    for (int b : layers[l]) {
+      const auto* moe = std::get_if<MoeBlock>(&m->blocks[size_t(b)]);
+      if (!moe) continue;
+      out[l] = observed_moe_experts(m, *moe, b);
+      if (out[l] < 0) return fail("opened_expert_split: unknown layer residency");
+    }
+  }
+  return 0;
+}
+
 // Authoritative post-open placement observation (ABI 90): inspects the open
 // model's live blocks, per-layer bound residency pages/matrices, layer-major
 // layout, device weight bytes, and backend-owned epoch (never falls back to
@@ -1956,7 +2007,6 @@ int opened_placement(flyx_bmodel* m, flyx_opened_placement* out) {
     return m->offload && m->offload->layers() && m->offload->layers()->wraps_node(size_t(bi));
   };
   OffloadRuntime* o = m->offload.get();
-  auto exp_ready = [](const ExpertMat& e) { return e.w != nullptr || e.q != nullptr || e.packed(); };
   int resident_layers = 0;
   int moe_layers = 0;
   int first_resident = -1;
@@ -1976,20 +2026,7 @@ int opened_placement(flyx_bmodel* m, flyx_opened_placement* out) {
       const auto* moe = std::get_if<MoeBlock>(&blk);
       if (!moe) continue;
       ++moe_layers;
-      int layer_res = -1;
-      if (offloaded_node(bi)) {
-        layer_res = 0;
-      } else if (moe->mapped != nullptr) {
-        if (o && o->maps_experts()) layer_res = o->mapped_experts().layer_resident_experts(*moe->mapped);
-      } else if (moe->cold_gu != nullptr) {
-        if (moe->cold_down) {
-          const int f = moe->cold_gu->first;
-          const bool up_ok = !moe->separate_gate_up || (moe->cold_up && moe->cold_up->first == f);
-          if (up_ok && moe->cold_down->first == f) layer_res = std::clamp(f, 0, moe->n_experts);
-        }
-      } else if (exp_ready(moe->gate_up) && exp_ready(moe->down)) {
-        layer_res = std::max(0, moe->n_experts);
-      }
+      const int layer_res = observed_moe_experts(m, *moe, bi);
       if (layer_res < 0) {
         any_unknown = true;
       } else if (first_resident < 0) {
@@ -2092,6 +2129,9 @@ const flyx_backend_api kApi = {
     opened_placement,
     expert_host_copy,
     router_hits,
+    estimate_load_layout,
+    open_layout,
+    opened_expert_split,
 };
 
 }  // namespace flyx::cuda

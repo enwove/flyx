@@ -1085,7 +1085,7 @@ struct ScopedEnv {
   }
 };
 
-std::string build_tiny_llama_flyx(int n_layers = 1) {
+std::string build_tiny_decoder_flyx(int n_layers = 1, bool moe = false) {
   using nlohmann::json;
   constexpr int H = 16, I = 32, NH = 2, NKV = 2, HD = 8, V = 257;
   std::string data;
@@ -1101,20 +1101,52 @@ std::string build_tiny_llama_flyx(int n_layers = 1) {
     }
     tensors[name] = {{"dtype", "bf16"}, {"shape", shape}, {"offset", off}, {"nbytes", nb}};
   };
-  add_bf16("target.embed", {V, H}, 0x3c00);
-  add_bf16("target.norm", {H}, 0x3f80);
-  add_bf16("target.lm_head", {V, H}, 0x3c00);
-  for (int l = 0; l < n_layers; ++l) {
-    const std::string p = "target.L" + std::to_string(l) + ".";
-    add_bf16(p + "in_norm", {H}, 0x3f80);
-    add_bf16(p + "attn.q", {NH * HD, H}, 0x3c00);
-    add_bf16(p + "attn.k", {NKV * HD, H}, 0x3c00);
-    add_bf16(p + "attn.v", {NKV * HD, H}, 0x3c00);
-    add_bf16(p + "attn.o", {H, NH * HD}, 0x3c00);
-    add_bf16(p + "post_norm", {H}, 0x3f80);
-    add_bf16(p + "mlp.gate", {I, H}, 0x3c00);
-    add_bf16(p + "mlp.up", {I, H}, 0x3c00);
-    add_bf16(p + "mlp.down", {H, I}, 0x3c00);
+  if (!moe) {
+    add_bf16("target.embed", {V, H}, 0x3c00);
+    add_bf16("target.norm", {H}, 0x3f80);
+    add_bf16("target.lm_head", {V, H}, 0x3c00);
+    for (int l = 0; l < n_layers; ++l) {
+      const std::string p = "target.L" + std::to_string(l) + ".";
+      add_bf16(p + "in_norm", {H}, 0x3f80);
+      add_bf16(p + "attn.q", {NH * HD, H}, 0x3c00);
+      add_bf16(p + "attn.k", {NKV * HD, H}, 0x3c00);
+      add_bf16(p + "attn.v", {NKV * HD, H}, 0x3c00);
+      add_bf16(p + "attn.o", {H, NH * HD}, 0x3c00);
+      add_bf16(p + "post_norm", {H}, 0x3f80);
+      add_bf16(p + "mlp.gate", {I, H}, 0x3c00);
+      add_bf16(p + "mlp.up", {I, H}, 0x3c00);
+      add_bf16(p + "mlp.down", {H, I}, 0x3c00);
+    }
+  } else {
+    add_bf16("token_embd.weight", {V, 32}, 0x3c00);
+    add_bf16("output_norm.weight", {32}, 0x3f80);
+    for (int layer = 0; layer < n_layers; ++layer) {
+      const std::string p = "blk." + std::to_string(layer) + ".";
+      add_bf16(p + "attn_norm.weight", {32}, 0x3f80);
+      add_bf16(p + "attn_q.weight", {64, 32}, 0x3c00);
+      add_bf16(p + "attn_k.weight", {16, 32}, 0x3c00);
+      add_bf16(p + "attn_v.weight", {16, 32}, 0x3c00);
+      add_bf16(p + "attn_output.weight", {32, 32}, 0x3c00);
+      add_bf16(p + "attn_q_norm.weight", {8}, 0x3f80);
+      add_bf16(p + "attn_k_norm.weight", {8}, 0x3f80);
+      add_bf16(p + "post_attention_norm.weight", {32}, 0x3f80);
+      add_bf16(p + "ffn_gate_inp.weight", {8, 32}, 0x3c00);
+      auto expert_tensor = [&](const std::string& name, std::vector<int64_t> shape) {
+        if (layer > 0) {
+          add_bf16(p + name, shape, 0x3c00);
+        } else {
+          // Both layers have identical expert geometry. The wider source
+          // planes in layer zero make each of its experts cost more VRAM.
+          const uint64_t offset = data.size();
+          const uint64_t bytes = 8 * 32 * 16 * sizeof(float);
+          data.resize(data.size() + bytes, 0);
+          tensors[p + name] = {{"dtype", "f32"}, {"shape", shape}, {"offset", offset}, {"nbytes", bytes}};
+        }
+      };
+      expert_tensor("ffn_gate_exps.weight", {8, 16, 32});
+      expert_tensor("ffn_up_exps.weight", {8, 16, 32});
+      expert_tensor("ffn_down_exps.weight", {8, 32, 16});
+    }
   }
 
   std::string vocab_blob;
@@ -1159,13 +1191,35 @@ std::string build_tiny_llama_flyx(int n_layers = 1) {
       {"tensors", tensors},
       {"blobs", blobs},
   };
+  if (moe) {
+    header["arch"] = "qwen4exp";
+    header.erase("config");
+    auto& gguf = header["gguf"];
+    gguf = {{"qwen4exp.embedding_length", 32},
+            {"qwen4exp.block_count", n_layers},
+            {"qwen4exp.context_length", 128},
+            {"qwen4exp.attention.head_count", 4},
+            {"qwen4exp.attention.head_count_kv", 2},
+            {"qwen4exp.attention.key_length", 8},
+            {"qwen4exp.attention.value_length", 8},
+            {"qwen4exp.rope.dimension_count", 8},
+            {"qwen4exp.rope.dimension_sections", {2, 1, 1, 0}},
+            {"qwen4exp.attention.layer_norm_rms_epsilon", 1e-6},
+            {"qwen4exp.attention.recurrent_layers", std::vector<bool>(size_t(n_layers), false)},
+            {"qwen4exp.attention.compress_ratios", std::vector<int>(size_t(n_layers), 0)},
+            {"qwen4exp.feed_forward_length", 64},
+            {"qwen4exp.expert_count", 8},
+            {"qwen4exp.expert_used_count", 2},
+            {"qwen4exp.expert_feed_forward_length", 16}};
+  }
   return flyx::testing::flyx_file(header.dump(), data);
 }
 
 plan::SpeedTable build_real_model_speed_table(const std::string& model_path, int n_layers, int rows_per_pass,
                                               int max_ctx,
                                               const std::vector<std::pair<std::string, std::string>>& stage_kernels,
-                                              int gpu_layers = 0) {
+                                              int gpu_layers = 0,
+                                              const std::vector<int32_t>& layer_experts = {}) {
   plan::SpeedTable speed = flyx::test::l3_speed_with_rates(1);
   ModelFile mf;
   std::string merr;
@@ -1178,7 +1232,7 @@ plan::SpeedTable build_real_model_speed_table(const std::string& model_path, int
   if (!m) return speed;
   plan::Placement p;
   p.gpu_layers = gpu_layers;
-  p.gpu_experts_per_layer = 0;
+  p.gpu_experts_per_layer = layer_experts.empty() ? 0 : *std::max_element(layer_experts.begin(), layer_experts.end());
   p.rows_per_pass = rows_per_pass;
   p.order = interfaces::PrefillOrder::pass_by_pass;
   p.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
@@ -1188,6 +1242,14 @@ plan::SpeedTable build_real_model_speed_table(const std::string& model_path, int
   p.kv_full_precision_rows = max_ctx;
   const std::string pkey = plan::make_placement_id(p);
 
+  interfaces::ExpertRowCounts routes;
+  routes.counted_by = interfaces::BytesCountedBy::backend_formula;
+  routes.rows_per_expert.resize(layer_experts.size(), std::vector<double>(8));
+  for (size_t l = 0; l < layer_experts.size(); ++l) {
+    const int first = layer_experts[l] == 8 ? 0 : layer_experts[l];
+    const int distinct = 8 - first;
+    for (int e = first; e < 8; ++e) routes.rows_per_expert[l][size_t(e)] = double(2 * rows_per_pass) / distinct;
+  }
   for (int l = 0; l < n_layers; ++l) {
     interfaces::LayerWorkInput in;
     in.layer_index = l;
@@ -1201,6 +1263,13 @@ plan::SpeedTable build_real_model_speed_table(const std::string& model_path, int
     in.stage_kernels = stage_kernels;
     in.placement.gpu_kv_positions = max_ctx;
     in.placement.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+    if (!layer_experts.empty()) {
+      in.expert_rows = &routes;
+      for (int e = 0; e < 8; ++e) {
+        auto& experts = e < layer_experts[size_t(l)] ? in.placement.gpu_experts : in.placement.cold_expert_indices;
+        experts.push_back(e);
+      }
+    }
     const interfaces::LayerWork lw = m->layer_work(in);
     check(lw.valid && !lw.stages.empty(), "helper: layer_work valid for layer " + std::to_string(l));
     for (const auto& st : lw.stages) {
@@ -1246,7 +1315,7 @@ void real_engine_load_cpu_ref_end_to_end() {
   } cleanup{tmp_dir};
 
   const std::string model_path = (tmp_dir / "tiny_llama_e2e.flyx").string();
-  check(flyx::testing::write_file(model_path, build_tiny_llama_flyx()),
+  check(flyx::testing::write_file(model_path, build_tiny_decoder_flyx()),
         "E2E: write tiny Llama .flyx file");
 
   // Seed poison legacy caches to prove zero old-cache reads on the new path.
@@ -1438,7 +1507,13 @@ struct DelegatedBackendState {
   uint64_t est_offload_pageable = 0;
   std::vector<uint64_t> dense_layer_bytes;
   uint64_t dense_pageable_per_layer = 0;
+  std::vector<uint64_t> dense_pageable_bytes;
+  uint64_t bounce_ring_bytes = 0;
+  uint64_t pinned_room = UINT64_MAX;
   bool change_workspace_before_open = false;
+  bool drift_after_sizing = false;
+  bool drift_after_resizing = false;
+  int initial_sizing_snapshot = 0;
   int fresh_workspace_quotes = 0;
   uint64_t est_session = 0;
   uint64_t est_ws_fixed = 0;
@@ -1450,6 +1525,9 @@ struct DelegatedBackendState {
   int force_open_gpu_layers = -1;     // if >= 0, open() clamps/overrides gpu_layers to this cap
   int32_t observed_gpu_layers = 0;
   int32_t observed_gpu_experts = 0;
+  std::vector<int32_t> bound_experts;
+  std::vector<int32_t> partial_expert_quote;
+  bool refuse_partial_experts = false;
   int32_t observed_order = FLYX_OBSERVED_ORDER_PASS_BY_PASS;
   int32_t observed_cold_path = FLYX_OBSERVED_COLD_GPU_READS_RAM;
   int placement_calls = 0;  // B1 flip test: counts opened_placement calls (non-capturing lambdas use global g_del)
@@ -1770,7 +1848,7 @@ void blocking1_round2_live_headroom_and_opened_bill() {
   } cleanup{tmp_dir};
 
   const std::string model_path = (tmp_dir / "tiny_b1.flyx").string();
-  check(flyx::testing::write_file(model_path, build_tiny_llama_flyx(1)), "B1 E2E: write tiny .flyx");
+  check(flyx::testing::write_file(model_path, build_tiny_decoder_flyx(1)), "B1 E2E: write tiny .flyx");
 
   EngineOptions probe_eo;
   probe_eo.backend = "cpu_ref";
@@ -2213,7 +2291,7 @@ void blocking3_round2_disk_probe_per_layer_and_required_teardown() {
   } cleanup{tmp_dir};
 
   const std::string model_path = (tmp_dir / "tiny_4layer.flyx").string();
-  check(flyx::testing::write_file(model_path, build_tiny_llama_flyx(4)), "B3 E2E: write 4-layer tiny .flyx");
+  check(flyx::testing::write_file(model_path, build_tiny_decoder_flyx(4)), "B3 E2E: write 4-layer tiny .flyx");
 
   EngineOptions probe_eo;
   probe_eo.backend = "cpu_ref";
@@ -2306,7 +2384,7 @@ void blocking4_round2_alignment_mismatch_and_legal_width_e2e() {
   } cleanup{tmp_dir};
 
   const std::string model_path = (tmp_dir / "tiny_b4.flyx").string();
-  check(flyx::testing::write_file(model_path, build_tiny_llama_flyx(1)), "B4 E2E: write tiny .flyx");
+  check(flyx::testing::write_file(model_path, build_tiny_decoder_flyx(1)), "B4 E2E: write tiny .flyx");
 
   EngineOptions probe_eo;
   probe_eo.backend = "cpu_ref";
@@ -2402,7 +2480,7 @@ void round3_blocking1_observed_placement_verification() {
   } cleanup{tmp_dir};
 
   const std::string model_path = (tmp_dir / "tiny_r3_b1.flyx").string();
-  check(flyx::testing::write_file(model_path, build_tiny_llama_flyx(1)), "R3 B1: write tiny .flyx");
+  check(flyx::testing::write_file(model_path, build_tiny_decoder_flyx(1)), "R3 B1: write tiny .flyx");
 
   EngineOptions probe_eo;
   probe_eo.backend = "cpu_ref";
@@ -2607,7 +2685,7 @@ void round3_blocking2_failed_live_vram_refuses_pre_open() {
   } cleanup{tmp_dir};
 
   const std::string model_path = (tmp_dir / "tiny_r3_b2.flyx").string();
-  check(flyx::testing::write_file(model_path, build_tiny_llama_flyx(1)), "R3 B2: write tiny .flyx");
+  check(flyx::testing::write_file(model_path, build_tiny_decoder_flyx(1)), "R3 B2: write tiny .flyx");
 
   EngineOptions probe_eo;
   probe_eo.backend = "cpu_ref";
@@ -2720,7 +2798,7 @@ void round3_backlog_exact_byte_host_snapshot() {
   } cleanup{tmp_dir};
 
   const std::string model_path = (tmp_dir / "tiny_r3_host.flyx").string();
-  check(flyx::testing::write_file(model_path, build_tiny_llama_flyx(1)), "R3 host: write tiny .flyx");
+  check(flyx::testing::write_file(model_path, build_tiny_decoder_flyx(1)), "R3 host: write tiny .flyx");
 
   EngineOptions probe_eo;
   probe_eo.backend = "cpu_ref";
@@ -2817,7 +2895,7 @@ void b1_post_lower_order_mismatch_refuses() {
   } cleanup{tmp_dir};
 
   const std::string model_path = (tmp_dir / "tiny_b1_order.flyx").string();
-  check(flyx::testing::write_file(model_path, build_tiny_llama_flyx(1)), "B1: write tiny .flyx");
+  check(flyx::testing::write_file(model_path, build_tiny_decoder_flyx(1)), "B1: write tiny .flyx");
 
   EngineOptions probe_eo;
   probe_eo.backend = "cpu_ref";
@@ -2884,7 +2962,7 @@ void b2_post_lower_observation_error_and_unrecognized_order_refuse() {
   } cleanup{tmp_dir};
 
   const std::string model_path = (tmp_dir / "tiny_b2_obs.flyx").string();
-  check(flyx::testing::write_file(model_path, build_tiny_llama_flyx(1)), "B2 obs: write tiny .flyx");
+  check(flyx::testing::write_file(model_path, build_tiny_decoder_flyx(1)), "B2 obs: write tiny .flyx");
 
   EngineOptions probe_eo;
   probe_eo.backend = "cpu_ref";
@@ -3001,7 +3079,7 @@ void b3_explicit_lowering_never_auto() {
     }
   } cleanup{tmp_dir};
   const std::string model_path = (tmp_dir / "tiny_b3_lower.flyx").string();
-  check(flyx::testing::write_file(model_path, build_tiny_llama_flyx(1)), "B3 lower: write tiny .flyx");
+  check(flyx::testing::write_file(model_path, build_tiny_decoder_flyx(1)), "B3 lower: write tiny .flyx");
 
   EngineOptions probe_eo;
   probe_eo.backend = "cpu_ref";
@@ -3151,7 +3229,7 @@ void b5_real_host_offload_quotes_and_ranks() {
   } cleanup{tmp_dir};
 
   const std::string model_path = (tmp_dir / "tiny_2layer_offload.flyx").string();
-  check(flyx::testing::write_file(model_path, build_tiny_llama_flyx(2)), "B5 E2E: write 2-layer tiny .flyx");
+  check(flyx::testing::write_file(model_path, build_tiny_decoder_flyx(2)), "B5 E2E: write 2-layer tiny .flyx");
 
   EngineOptions probe_eo;
   probe_eo.backend = "cpu_ref";
@@ -3194,21 +3272,35 @@ void b5_real_host_offload_quotes_and_ranks() {
         if (l < on_dev) {
           out->weights_bytes += bytes;
         } else {
-          const uint64_t pageable = std::min(bytes, g_del.dense_pageable_per_layer);
+          const uint64_t pageable = g_del.dense_pageable_bytes.empty()
+                                        ? std::min(bytes, g_del.dense_pageable_per_layer)
+                                        : g_del.dense_pageable_bytes[size_t(l)];
           out->offload_pageable_bytes += pageable;
           out->offload_pinned_bytes += bytes - pageable;
         }
       }
+      if (out->offload_pageable_bytes > 0) out->offload_pinned_bytes += g_del.bounce_ring_bytes;
       out->session_bytes = g_del.est_session;
       out->prefill_fixed_bytes = 16ull << 20;
       if (g_del.change_workspace_before_open) {
         if (free_vram == (704ull << 20)) {
           out->prefill_fixed_bytes = 640ull << 20;
           ++g_del.fresh_workspace_quotes;
-        } else if (on_dev == 0 && g_del.drop_vram_after_calls == 0) {
-          // Let the initial quote read 768 MiB. The next snapshot belongs to
-          // admission, where both the live room and the sizing bill change.
-          g_del.drop_vram_after_calls = g_del.device_stats_calls + 1;
+          if (g_del.drift_after_resizing) {
+            g_del.drop_vram_after_calls = g_del.device_stats_calls;
+            g_del.dropped_mem_used = g_del.mem_total - (672ull << 20);
+          }
+        } else if (g_del.drop_vram_after_calls == 0) {
+          if (on_dev == 0 && g_del.initial_sizing_snapshot == 0)
+            g_del.initial_sizing_snapshot = g_del.device_stats_calls;
+          if (g_del.drift_after_sizing) {
+            if (g_del.initial_sizing_snapshot &&
+                g_del.device_stats_calls == g_del.initial_sizing_snapshot + 2) {
+              g_del.drop_vram_after_calls = g_del.device_stats_calls;
+            }
+          } else if (on_dev == 0) {
+            g_del.drop_vram_after_calls = g_del.device_stats_calls + 1;
+          }
           g_del.dropped_mem_used = g_del.mem_total - (704ull << 20);
         }
       }
@@ -3317,20 +3409,62 @@ void b5_real_host_offload_quotes_and_ranks() {
               ")");
   }
 
-  {
+  for (bool mixed : {false, true}) {
+    for (bool full_pin_room : {false, true}) {
+      ScopedEnv on_guard(env::kUseNewPlanner, "1");
+      os::ScopedHostMemoryForTest hm_guard([fixed_hm]() { return fixed_hm; });
+      configure_offload_delegate();
+      auto opts = eo;
+      plan::SpeedTable speed = speed_gpu1_base;
+      speed.pcie.h2d_pinned.clear();
+      uint64_t pageable = 512ull << 20;
+      if (mixed) {
+        pageable = 256ull << 20;
+        g_del.dense_layer_bytes = {pageable, pageable};
+        g_del.dense_pageable_bytes = {0, pageable};
+        g_del.post_open_weights = 0;
+        opts.gpu_layers = 0;
+        speed = build_real_model_speed_table(model_path, 2, 64, 128, stage_kernels, /*gpu_layers=*/0);
+        speed.pcie.h2d_pinned = {{double(pageable), rate}};
+      } else {
+        g_del.dense_pageable_per_layer = pageable;
+        opts.gpu_layers = 1;
+      }
+      g_del.bounce_ring_bytes = pageable;
+      g_del.pinned_room = (512ull << 20) - (full_pin_room ? 0 : 1);
+      g_del.api.free_pinned_ram_bytes = [](uint64_t* out) {
+        *out = g_del.pinned_room;
+        return 0;
+      };
+      speed.pcie.h2d_pageable = {{double(pageable), rate}};
+      Engine e;
+      e.set_speed_table_for_test(speed, stage_kernels);
+      std::string err;
+      const bool ok = e.load(model_path, opts, &err);
+      check(ok == full_pin_room && g_del.open_calls == (full_pin_room ? 1 : 0),
+            std::string("B5: full ring capacity is billed and only payload is timed for ") +
+                (mixed ? "256 MiB pinned + 256 MiB pageable + 256 MiB ring" : "512 MiB pageable + 512 MiB ring") +
+                " (" + err + ")");
+    }
+  }
+
+  for (int drift : {0, 1, 2}) {
     ScopedEnv on_guard(env::kUseNewPlanner, "1");
     os::ScopedHostMemoryForTest hm_guard([fixed_hm]() { return fixed_hm; });
     configure_offload_delegate();
     g_del.change_workspace_before_open = true;
+    g_del.drift_after_sizing = drift >= 1;
+    g_del.drift_after_resizing = drift == 2;
     plan::SpeedTable speed = speed_gpu1_base;
     speed.pcie.h2d_pinned = {{512.0 * (1 << 20), rate}};
     Engine e;
     e.set_speed_table_for_test(speed, stage_kernels);
     std::string err;
     const bool ok = e.load(model_path, eo, &err);
-    check(!ok && g_del.open_calls == 0 && g_del.fresh_workspace_quotes > 0 &&
-              err.find("live bill state changed") != std::string::npos,
-          "B6: admission re-quotes 640 MiB workspace at 704 MiB free and refuses before open (" + err + ")");
+    const char* expected = drift == 2 ? "live headroom changed during final sizing" : "live bill state changed";
+    check(!ok && g_del.open_calls == 0 && g_del.fresh_workspace_quotes > 0 && err.find(expected) != std::string::npos,
+          "B6: re-quote 640 MiB workspace at 704 MiB free, then refuse before open (drift=" +
+              std::to_string(drift) + ", " + err + ")");
   }
 
   {
@@ -3374,6 +3508,139 @@ void b5_real_host_offload_quotes_and_ranks() {
   }
 }
 
+void b7_exact_moe_split_e2e() {
+  const auto dir = std::filesystem::temp_directory_path() / "flyx-new-planner-exact-expert-split";
+  std::error_code ec;
+  std::filesystem::create_directories(dir, ec);
+  struct Cleanup {
+    std::filesystem::path path;
+    ~Cleanup() {
+      std::error_code ignored;
+      std::filesystem::remove_all(path, ignored);
+    }
+  } cleanup{dir};
+  const auto model_path = (dir / "two_moe_layers.flyx").string();
+  check(flyx::testing::write_file(model_path, build_tiny_decoder_flyx(2, /*moe=*/true)),
+        "B7: write two eight-expert MoE layers");
+
+  EngineOptions opts;
+  opts.backend = "cpu_ref";
+  std::unique_ptr<os::DynLib> lib;
+  const flyx_backend_api* cpu_api = nullptr;
+  flyx_device_info device{};
+  std::string err;
+  check(open_backend(opts, &lib, &cpu_api, &device, &err) && cpu_api,
+        "B7: open CPU delegate (" + err + ")");
+  if (!cpu_api) return;
+  register_builtin_backend("test-pr4-delegate", delegated_entry);
+  opts.backend = "test-pr4-delegate";
+  opts.max_ctx = opts.kv_gpu = 128;
+  opts.ctx_given = true;
+  opts.speculative = false;
+  opts.prefill_chunk = 64;
+  opts.ram_reserve = opts.vram_reserve = 0;
+  opts.gpu_layers = 2;
+  const std::vector<std::pair<std::string, std::string>> kernels = {
+      {"attn_qkv", "cpu_ref"}, {"attn_gpu", "cpu_ref"}, {"attn_o", "cpu_ref"},
+      {"kv_writeback", "cpu_ref"}, {"moe_router", "cpu_ref"}, {"moe_gpu", "cpu_ref"},
+  };
+  ScopedEnv on(env::kUseNewPlanner, "1");
+  os::HostMemory host{};
+  host.total = host.host_total = 32ull << 30;
+  host.available = host.host_available = 16ull << 30;
+  os::ScopedHostMemoryForTest host_room([host] { return host; });
+
+  for (int probe : {0, 1, 2, 3}) {
+    const std::vector<int32_t> expected = probe == 1 ? std::vector<int32_t>{6, 8} : std::vector<int32_t>{7, 7};
+    opts.gpu_experts = probe == 1 ? -1 : 7;
+    reset_delegated(cpu_api);
+    g_del.gpu_mode = true;
+    g_del.refuse_partial_experts = probe == 2;
+    constexpr uint64_t mib = 1ull << 20;
+    g_del.mem_total = 256 * mib;
+    g_del.mem_used = g_del.mem_total - (probe == 1 ? 129 : 160) * mib;
+    g_del.post_open_workspace = 16 * mib;
+    g_del.post_open_seq_device = 1 * mib;
+    g_del.api.estimate_load_layout = [](const flyx_model_desc*, const flyx_open_layout_options* layout,
+                                        uint64_t, uint64_t, flyx_load_estimate* out, flyx_dense_stream_estimate* dense) {
+      if (layout->n_layer_gpu_experts != 2) return -1;
+      const int32_t* counts = layout->layer_gpu_experts;
+      if (counts[0] < 8 || counts[1] < 8) {
+        g_del.partial_expert_quote = {counts[0], counts[1]};
+        if (g_del.refuse_partial_experts) return -1;
+      }
+      *out = {};
+      *dense = {};
+      const int prefix = flyx_decode_cap(layout->open.gpu_layers_plus_one);
+      constexpr uint64_t dense_layer = 25312 * 1024ull;  // bound Qwen dense planes and router per layer
+      out->weights_bytes = uint64_t(prefix) * dense_layer + (uint64_t(6 * counts[0] + 3 * counts[1]) << 20);
+      dense->pinned_weight_bytes = uint64_t(2 - prefix) * dense_layer;
+      out->offload_pinned_bytes = dense->pinned_weight_bytes +
+                                  (uint64_t(6 * (8 - counts[0]) + 3 * (8 - counts[1])) << 20);
+      out->session_bytes = 1ull << 20;
+      out->prefill_fixed_bytes = 16ull << 20;
+      return 0;
+    };
+    g_del.api.open_layout = [](const flyx_model_desc* desc, const flyx_open_layout_options* layout, flyx_bmodel** out) {
+      if (layout->n_layer_gpu_experts != 2) return -1;
+      g_del.bound_experts.assign(layout->layer_gpu_experts, layout->layer_gpu_experts + 2);
+      flyx_load_estimate estimate{};
+      flyx_dense_stream_estimate dense{};
+      if (g_del.api.estimate_load_layout(desc, layout, 0, 0, &estimate, &dense) != 0) return -1;
+      g_del.post_open_weights = estimate.weights_bytes;
+      return g_del.api.open(desc, &layout->open, out);
+    };
+    g_del.api.opened_expert_split = [](flyx_bmodel*, int32_t* out, uint32_t count) {
+      if (count != g_del.bound_experts.size()) return -1;
+      std::copy(g_del.bound_experts.begin(), g_del.bound_experts.end(), out);
+      return 0;
+    };
+    if (probe == 3) {
+      g_del.api.opened_expert_split = [](flyx_bmodel*, int32_t* out, uint32_t count) {
+        if (count != 2) return -1;
+        out[0] = 6;
+        out[1] = 8;
+        return 0;
+      };
+    }
+    const auto measured = [](double bytes) {
+      return plan::PcieRates::Point{bytes, {bytes / 0.01, plan::TimeCountedBy::measurement, 4, "pcie", false}};
+    };
+    auto speed = build_real_model_speed_table(model_path, 2, 64, 128, kernels, 2, expected);
+    speed.pcie.h2d_pinned = {measured(1024), measured(64.0 * mib)};
+    opts.plan_trace_path = (dir / ("expert_split_" + std::to_string(probe) + ".jsonl")).string();
+    Engine engine;
+    engine.set_speed_table_for_test(speed, kernels);
+    err.clear();
+    const bool loaded = engine.load(model_path, opts, &err);
+    const auto show = [](const auto& counts) {
+      return counts.size() == 2 ? std::to_string(counts[0]) + "," + std::to_string(counts[1]) : "missing";
+    };
+    if (g_del.refuse_partial_experts) {
+      check(!loaded && g_del.open_calls == 0 && g_del.partial_expert_quote == expected,
+            "B7: unexecutable exact split is refused before open (" + err + ")");
+    } else if (probe == 3) {
+      check(!loaded && g_del.open_calls == 1 && g_del.close_calls == 1 &&
+                err.find("per-layer expert residency differs") != std::string::npos,
+            "B7: legacy-style [6,8] redistribution is detected after a [7,7] quote (" + err + ")");
+    } else {
+      if (!loaded) {
+        std::ifstream trace(opts.plan_trace_path);
+        for (std::string line; std::getline(trace, line);) {
+          const auto event = nlohmann::json::parse(line);
+          if (event.value("type", "") == "choose_residency") err += " (chooser: " + line + ")";
+        }
+      }
+      const auto& layers = engine.loaded_layer_residency();
+      check(loaded && g_del.open_calls == 1 && g_del.partial_expert_quote == expected &&
+                g_del.bound_experts == expected && layers.size() == 2 &&
+                layers[0].resident_experts == expected[0] && layers[1].resident_experts == expected[1],
+            "B7: exact quote, bind and readback [" + show(expected) + "], got [" +
+                show(g_del.partial_expert_quote) + "] (" + err + ")");
+    }
+  }
+}
+
 void b7_residency_per_layer_kv_e2e() {
   // PR4 Fix Round 2 Blocking 4 (Finding 7): End-to-end Engine::load verifies per-layer KV residency
   // flows from choose_residency -> QuoteRequest -> ABI 90 seq_size (n_device_positions / device_positions_per_cache)
@@ -3392,7 +3659,7 @@ void b7_residency_per_layer_kv_e2e() {
   } cleanup{tmp_dir};
 
   const std::string model_path = (tmp_dir / "tiny_2layer_kv.flyx").string();
-  check(flyx::testing::write_file(model_path, build_tiny_llama_flyx(2)), "B7 E2E: write 2-layer tiny .flyx");
+  check(flyx::testing::write_file(model_path, build_tiny_decoder_flyx(2)), "B7 E2E: write 2-layer tiny .flyx");
 
   EngineOptions probe_eo;
   probe_eo.backend = "cpu_ref";
@@ -3518,6 +3785,12 @@ void default_off_parity() {
 }  // namespace
 
 int main() {
+  // These delegated loads need deterministic snapshots for exact headroom
+  // admission. Individual probes can nest their own host pressure.
+  os::HostMemory host{};
+  host.total = host.host_total = 32ull << 30;
+  host.available = host.host_available = 16ull << 30;
+  os::ScopedHostMemoryForTest stable_host([host] { return host; });
   t1_context_for_vram_single_refusal();
   t2_joint_fit_per_candidate_bills();
   t3_t4_cost_rank_no_rollback();
@@ -3544,6 +3817,7 @@ int main() {
   b4_no_plan_facts_probe_post_open();
   b5_real_host_offload_quotes_and_ranks();
   b6_plan_purity_no_backend_no_clock();
+  b7_exact_moe_split_e2e();
   b7_residency_per_layer_kv_e2e();
   default_off_parity();
   return flyx::test::finish("new_planner_load_test");

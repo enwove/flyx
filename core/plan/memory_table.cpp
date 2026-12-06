@@ -189,7 +189,14 @@ std::string MemoryNeeded::CandidateQuote::make_quote_id() const {
   }
   out += "|PRIOR" + (prior_candidate_id.has_value() ? ("v:" + borrow_target_to_id_text(*prior_candidate_id))
                                                  : std::string("none"));
+<<<<<<< HEAD
   if (prior_candidate_id.has_value() && !prior_layout_matches) out += "|PLM0";
+=======
+  if (gpu_experts_per_layer > 0 && !layer_residency.empty()) {
+    out += "|EX";
+    for (const auto& layer : layer_residency) out += std::to_string(layer.resident_experts) + ",";
+  }
+>>>>>>> 273d06516 (Bind new-planner loads to exact payload, room, and expert splits)
   out += "|ID" + candidate_id;
   return out;
 }
@@ -1027,7 +1034,7 @@ std::optional<MemoryNeeded::CandidateQuote> MemoryTable::admit_plan(
     std::optional<int> override_sessions,
     bool /*perform_move*/,
     const std::optional<AvailableMemory>* snap_after_in,
-    const ObservedCandidateSizing* revalidated_sizing) const {
+    const ObservedSizingAtHeadroom* revalidated_sizing) const {
   if (refuse_reason) refuse_reason->clear();
   if (shadow_only_) {
     if (refuse_reason) *refuse_reason = "frozen shadow quote cannot authorize apply or settle: live authority ledger required";
@@ -1086,9 +1093,20 @@ std::optional<MemoryNeeded::CandidateQuote> MemoryTable::validated_plan_for_appl
   };
   if (!barrier_held || !barrier_held()) return refuse_quote("sole-request barrier lost during apply: nothing moved");
 
+  const auto& final_headroom = snap_after_in ? *snap_after_in : snap_before;
+  if (revalidated_sizing) {
+    const auto& sized = revalidated_sizing->headroom;
+    if (!snap_before || !final_headroom || *snap_before != sized || *final_headroom != sized ||
+        (live_device_free && (!sized.free_vram_known || *live_device_free != sized.free_vram)) ||
+        (live_pinned_free && live_pinned_free != sized.pinned_host_budget) ||
+        (live_pageable_free && live_pageable_free != sized.pageable_host_budget))
+      return refuse("fresh sizing headroom differs from admission headroom");
+  }
+
   AvailableMemory snap_after;
   const auto resolved = read_issued_quote_checked(quote_version, quote_id, snap_before, snap_after_in, &snap_after,
-                                                  refuse_reason, revalidated_sizing);
+                                                  refuse_reason,
+                                                  revalidated_sizing ? &revalidated_sizing->sizing : nullptr);
   if (!resolved) return std::nullopt;
   if (!barrier_held()) return refuse_quote("sole-request barrier lost during quote re-verification: nothing moved");
   if (resolved->shadow_only)

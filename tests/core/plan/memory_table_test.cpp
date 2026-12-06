@@ -161,7 +161,9 @@ struct SnapTable {
   }
   auto admit_plan(uint64_t qv, const std::string& qid, std::string* err) const {
     const auto before = snap();
-    const auto sizing = before ? observe_issued(qid) : std::nullopt;
+    const auto observed = before ? observe_issued(qid) : std::nullopt;
+    std::optional<flyx::plan::MemoryTable::ObservedSizingAtHeadroom> sizing;
+    if (observed) sizing = flyx::plan::MemoryTable::ObservedSizingAtHeadroom{*before, *observed};
     const auto after = snap();
     return mt.admit_plan(qv, qid, before, err, false, std::nullopt, std::nullopt, std::nullopt,
                          std::nullopt, std::nullopt, true, &after, sizing ? &*sizing : nullptr);
