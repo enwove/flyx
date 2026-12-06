@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <map>
+#include <string_view>
 
 #include "core/interfaces/atomic_file.h"
 #include "core/os/log.h"
@@ -560,6 +561,8 @@ ShadowSnapshot capture_live_shadow_snapshot(
     flyx_seq_size sz{};
     if (api->seq_size(bm, &layout, &sz) == 0) {
       out.seq_size = sz;
+      out.qsa_host_memory_class =
+          plan::observed_qsa_host_memory_class(api->name && std::string_view(api->name) == "cuda", out.seq_size);
       out.seq_layout = layout;
     }
   }
@@ -759,6 +762,7 @@ plan::MemoryTable::ObservedSizing make_shadow_observed_sizing(const ShadowSnapsh
     }
   }
   c.seq_size = *snap.seq_size;
+  c.qsa_host_memory_class = snap.qsa_host_memory_class;
   {
     const int hosted =
         (req.layout.method == FLYX_KV_READ_ALL) ? 0 : std::max(0, std::min(req.layout.copy_host, snap.seq_size->copies));

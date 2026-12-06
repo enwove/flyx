@@ -172,6 +172,7 @@ struct ShadowSnapshot {
   // from usage == 0.
   std::optional<uint64_t> free_pinned_ram_bytes;
   std::optional<flyx_seq_size> seq_size;
+  std::optional<plan::HostMemoryClass> qsa_host_memory_class;
   std::optional<flyx_seq_layout> seq_layout;
   std::optional<flyx_load_estimate> load_estimate;
   std::optional<flyx_plan_facts> plan_facts;

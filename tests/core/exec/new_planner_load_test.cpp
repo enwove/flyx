@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "core/exec/apply_candidate.h"
+#include "core/exec/budget.h"
 #include "core/exec/engine.h"
 #include "core/exec/generation.h"
 #include "core/interfaces/model.h"
@@ -4193,6 +4194,7 @@ void blocking1_independent_transfer_terms() {
       be.seq_size = [r](const plan::QuoteRequest& q) -> std::optional<flyx_seq_size> {
         flyx_seq_size s{};
         s.device = r.sess_device;
+        s.host = s.pinned = 16384;
         s.device_positions = r.device_positions;
         s.copies = r.hosted_copies;
         s.strata_from = q.kv_full_precision_rows;
@@ -4336,44 +4338,53 @@ void blocking1_independent_transfer_terms() {
           "Round 2 B1 (pageable PLE, pageable H2D): opens in 1 open (" + out_pageable_ok.refuse_reason + ")");
   }
 
-  // Round 2 B1 extra lane coverage: pageable QSA host KV also rejects pinned-only H2D and opens with pageable H2D.
-  {
+  // Session totals establish QSA's lane only when all host memory is of one class.
+  using Lane = plan::HostMemoryClass;
+  using Device = interfaces::WorkStage::Device;
+  struct QsaCase {
+    const char* name;
+    uint64_t pinned;
+    uint64_t pageable;
+    bool cuda_storage;
+    std::optional<Lane> expected_lane;
+  };
+  for (const QsaCase& c : {QsaCase{"pageable QSA delegate", 0, 16384, false, Lane::pageable},
+                           QsaCase{"pinned QSA delegate", 16384, 0, false, Lane::pinned},
+                           QsaCase{"CUDA QSA with unrelated pageable memory", 16384, 16384, true, Lane::pinned},
+                           QsaCase{"mixed QSA delegate with unknown lane", 16384, 16384, false, std::nullopt},
+                           QsaCase{"QSA delegate without host sizing", 0, 0, false, std::nullopt}}) {
     FakeRooms r;
     r.n_layers = 2;
-    r.sess_pinned = 0;
-    r.sess_pageable = 16384;
-    auto entries = dense_entries(2);
+    r.sess_pinned = c.pinned;
+    r.sess_pageable = c.pageable;
     auto be = fake_backend(r);
-    be.seq_size = [r](const plan::QuoteRequest& q) -> std::optional<flyx_seq_size> {
-      flyx_seq_size s{};
-      s.device = r.sess_device;
-      s.host = 16384;
-      s.pinned = 0;
-      s.device_positions = r.device_positions;
-      s.copies = r.hosted_copies;
-      s.strata_from = q.kv_full_precision_rows;
-      s.qsa_prompt_bytes = 8192;
-      s.qsa_round_bytes = 4096;
+    be.seq_size = [size = be.seq_size](const plan::QuoteRequest& q) {
+      auto s = size(q);
+      s->qsa_prompt_bytes = 8192;
+      s->qsa_round_bytes = 4096;
       return s;
     };
-    LocalObservedTable tbl(be, entries);
+    be.qsa_host_memory_class = plan::observed_qsa_host_memory_class(c.cuda_storage, be.seq_size({}));
+    LocalObservedTable tbl(be, dense_entries(2));
     TestMT::set_shape(tbl, plan::MemorySizeCalculator{});
     auto opts = load_opts(1, true);
     opts.gpu_layers = {2};
-    opts.base_rows = 256;
-    opts.max_rows = 256;
+    opts.base_rows = 16;
+    opts.max_rows = 16;
     int opens = 0;
     NewPlannerLoadRequest req;
     req.table = &tbl;
     req.candidates = opts;
-    req.base_layout = base_layout(8192);
-    req.speed = make_unit_speed(8192, 1024);
+    req.base_layout = base_layout(64);
+    req.speed = make_unit_speed(64, 16);
     clear_h2d_series(req.speed);
-    add_transfer_points(req.speed, interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pinned,
-                        {{2048.0, 1e8}, {16384.0, 1e8}});
-    set_test_workload(req, 256, 2);
-    req.open_once = [&](const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t>) -> int {
+    set_test_workload(req, 16, 2);
+    req.open_once = [&](const plan::MemoryNeeded::CandidateQuote& quote, std::optional<uint64_t>) -> int {
       ++opens;
+      check(quote.qsa_prefill_pcie_traffic && quote.qsa_decode_pcie_traffic &&
+                quote.qsa_prefill_pcie_traffic->host_memory_class == c.expected_lane &&
+                quote.qsa_decode_pcie_traffic->host_memory_class == c.expected_lane,
+            std::string(c.name) + " preserves the quoted lane for both phases");
       return 0;
     };
     req.teardown_open = []() {};
@@ -4381,17 +4392,23 @@ void blocking1_independent_transfer_terms() {
     req.live_snapshot = [r]() { return fake_snapshot(r); };
     req.check_layer = all_layers_ready_cb(2);
 
-    const auto out_pinned_only = run_observed_load(req);
-    check(!out_pinned_only.ok && opens == 0,
-          "Round 2 B1 (pageable QSA, pinned-only H2D): refuses pre-open with opens == 0 (" +
-              out_pinned_only.refuse_reason + ")");
+    const Lane wrong_lane = c.expected_lane == Lane::pinned ? Lane::pageable : Lane::pinned;
+    add_transfer_points(req.speed, Device::pcie_h2d, wrong_lane, {{2048, 1e8}, {16384, 1e8}});
+    if (!c.expected_lane) {
+      add_transfer_points(req.speed, Device::pcie_h2d, Lane::pageable, {{2048, 1e8}, {16384, 1e8}});
+    }
+    const auto refused = run_observed_load(req);
+    const char* expected = !c.expected_lane ? "unknown PCIe lane"
+                           : c.expected_lane == Lane::pinned ? "pcie_h2d(pinned)" : "pcie_h2d(pageable)";
+    check(!refused.ok && opens == 0 && refused.refuse_reason.find(expected) != std::string::npos,
+          std::string(c.name) + " refuses before open (" + refused.refuse_reason + ")");
 
-    add_transfer_points(req.speed, interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pageable,
-                        {{2048.0, 1e8}, {16384.0, 1e8}});
-    opens = 0;
-    const auto out_ok = run_observed_load(req);
-    check(out_ok.ok && opens == 1,
-          "Round 2 B1 (pageable QSA, pageable H2D): opens in 1 open (" + out_ok.refuse_reason + ")");
+    if (c.expected_lane) {
+      clear_h2d_series(req.speed);
+      add_transfer_points(req.speed, Device::pcie_h2d, *c.expected_lane, {{2048, 1e8}, {16384, 1e8}});
+      const auto accepted = run_observed_load(req);
+      check(accepted.ok && opens == 1, std::string(c.name) + " opens once (" + accepted.refuse_reason + ")");
+    }
   }
 
   // Round 2 Polish #1 (round1_probe_diff.txt lines 121-145 verbatim):
@@ -4950,6 +4967,85 @@ void backlog1_zero_alloc_persisted_table_lookup() {
   }
 }
 
+// PLE allocations and producer quotes from item:376's explicit_mixed_lanes probe.
+void explicit_mixed_lanes() {
+  using Quote = plan::MemoryNeeded::CandidateQuote;
+  using Lane = plan::HostMemoryClass;
+  using Device = interfaces::WorkStage::Device;
+  FakeRooms rooms;
+  rooms.n_layers = 2;
+  auto entries = dense_entries(2);
+  plan::MemoryEntry ple;
+  ple.layer = 0;
+  ple.table = 0;
+  ple.kind = plan::MemoryEntry::Kind::ple_part;
+  ple.location = plan::MemoryLocation::pinned_ram;
+  ple.bytes = 16384;
+  entries.push_back(ple);
+  ple.table = 1;
+  ple.location = plan::MemoryLocation::pageable_ram;
+  entries.push_back(ple);
+  auto backend = fake_backend(rooms);
+  backend.ple_quote = [](const plan::QuoteRequest&) {
+    plan::MemoryTable::PleQuote q;
+    q.pinned_ram_bytes = 16384;
+    q.pageable_ram_bytes = 16384;
+    q.prefill_pcie_traffic = Quote::PcieTraffic{8192, Quote::Phase::prefill, Quote::BytesPer::pass,
+                                               Quote::BytesCountedBy::measurement, "pinned_ple", true, Lane::pinned};
+    q.decode_pcie_traffic = Quote::PcieTraffic{4096, Quote::Phase::decode, Quote::BytesPer::round,
+                                              Quote::BytesCountedBy::measurement, "pageable_ple", true, Lane::pageable};
+    return q;
+  };
+  LocalObservedTable table(backend, entries);
+  TestMT::set_shape(table, plan::MemorySizeCalculator{});
+  NewPlannerLoadRequest req;
+  req.table = &table;
+  req.candidates = load_opts(1, true);
+  req.candidates.gpu_layers = {2};
+  req.candidates.base_rows = 16;
+  req.candidates.max_rows = 16;
+  req.base_layout = base_layout(64);
+  req.speed = make_unit_speed(64, 16);
+  clear_h2d_series(req.speed);
+  add_transfer_points(req.speed, Device::pcie_h2d, Lane::pageable, {{4096, 1e6}, {8192, 1e6}});
+  set_test_workload(req, 16, 2);
+  int opens = 0;
+  req.open_once = [&](const Quote& q, std::optional<uint64_t>) {
+    ++opens;
+    check(q.ple_prefill_pcie_traffic && q.ple_prefill_pcie_traffic->host_memory_class == Lane::pinned &&
+              q.ple_decode_pcie_traffic && q.ple_decode_pcie_traffic->host_memory_class == Lane::pageable,
+          "mixed PLE preserves the pinned prefill and pageable decode quotes");
+    return 0;
+  };
+  req.teardown_open = []() {};
+  req.observe_opened = fake_observe_opened(rooms);
+  req.live_snapshot = [rooms]() { return fake_snapshot(rooms); };
+  req.check_layer = all_layers_ready_cb(2);
+  auto pageable_only = run_observed_load(req);
+  check(!pageable_only.ok && opens == 0 && pageable_only.refuse_reason.find("pcie_h2d(pinned)") != std::string::npos,
+        "mixed PLE refuses before open with only pageable evidence (" + pageable_only.refuse_reason + ")");
+
+  opens = 0;
+  add_transfer_points(req.speed, Device::pcie_h2d, Lane::pinned, {{4096, 1e6}, {8192, 1e6}});
+  auto both = run_observed_load(req);
+  check(both.ok && opens == 1, "mixed PLE opens once with both lanes measured (" + both.refuse_reason + ")");
+
+  backend.ple_quote = [quote_ple = backend.ple_quote](const plan::QuoteRequest& q) {
+    auto quote = quote_ple(q);
+    quote->decode_pcie_traffic->host_memory_class = std::nullopt;
+    return quote;
+  };
+  LocalObservedTable unknown_lane_table(backend, entries);
+  TestMT::set_shape(unknown_lane_table, plan::MemorySizeCalculator{});
+  req.table = &unknown_lane_table;
+  opens = 0;
+  const auto unknown = run_observed_load(req);
+  check(!unknown.ok && opens == 0 &&
+            unknown.refuse_reason.find("ple_decode_pcie_traffic has unknown PCIe lane") != std::string::npos,
+        "mixed PLE with unknown decode lane refuses before open even with both lanes measured (" +
+            unknown.refuse_reason + ")");
+}
+
 }  // namespace
 
 int main() {
@@ -4982,6 +5078,7 @@ int main() {
   b7_exact_moe_split_e2e();
   b7_residency_per_layer_kv_e2e();
   blocking1_independent_transfer_terms();
+  explicit_mixed_lanes();
   blocking2_exact_key_comparison();
   blocking4_requested_geometry_no_clamping_or_demotion();
   backlog2_kv_cache_indexing_and_split_rules();

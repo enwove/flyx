@@ -11,6 +11,11 @@
 
 namespace flyx::plan {
 
+enum class HostMemoryClass;
+
+std::optional<HostMemoryClass> observed_qsa_host_memory_class(bool cuda_storage,
+                                                           const std::optional<flyx_seq_size>& size);
+
 SessionPlan plan_for_capacity(const flyx_backend_api* api, flyx_bmodel* bm, const SessionPlan& full, int capacity,
                               uint64_t device_room, uint64_t host_room, uint64_t host_pageable_room = UINT64_MAX);
 

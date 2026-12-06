@@ -2136,6 +2136,7 @@ plan::MemoryTable::ObservedCandidateSizing Engine::new_planner_observe_post_open
   observe_single(q, &dst_main, &dst_seq, &dst_ws);
   obs_c.main_model_memory = dst_main;
   obs_c.seq_size = dst_seq;
+  obs_c.qsa_host_memory_class = plan::observed_qsa_host_memory_class(backend_name_ == "cuda", obs_c.seq_size);
   if (dst_ws.has_value()) {
     if (prior_ws == UINT64_MAX) {
       obs_c.workspace_quote = uint64_t{0};
@@ -3654,6 +3655,7 @@ plan::MemoryTable::ObservedCandidateSizing Engine::observe_borrow_candidate_sizi
   plan::MemoryTable::ObservedCandidateSizing obs;
   obs.request = qr;
   obs.seq_size = obs_seq_size(qr);
+  obs.qsa_host_memory_class = plan::observed_qsa_host_memory_class(backend_name_ == "cuda", obs.seq_size);
   obs.main_model_memory = obs_main_memory(qr);
   if (zero_workspace) {
     obs.workspace_quote = uint64_t{0};

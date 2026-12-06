@@ -128,13 +128,16 @@ bool price_independent_transfers(const QuotedCandidate* quote, std::span<const P
     } else {
       if (kind != BatchKind::fused_decode && !include_decode) continue;
     }
+    const Device dev = (t.kind == IndependentTransferTerm::Kind::disk_read) ? Device::disk : Device::pcie_h2d;
+    if (dev == Device::pcie_h2d && !t.host_memory_class) {
+      if (missing) *missing = "unmeasured scope: " + t.name + " has unknown PCIe lane (host memory class)";
+      return false;
+    }
     if (t.counted_by == CountedBy::estimate) {
       if (missing) *missing = "unmeasured scope: " + t.name + " is estimate-labeled";
       return false;
     }
-    const Device dev = (t.kind == IndependentTransferTerm::Kind::disk_read) ? Device::disk : Device::pcie_h2d;
-    const HostMemoryClass mc =
-        (t.kind == IndependentTransferTerm::Kind::disk_read) ? HostMemoryClass::pinned : t.host_memory_class;
+    const HostMemoryClass mc = dev == Device::disk ? HostMemoryClass::pinned : *t.host_memory_class;
     auto eval_bytes = [&](double b) -> bool {
       const TransferBound tb = time.transfer_ms(dev, mc, b, /*collect_basis=*/false);
       if (!tb.ok) {

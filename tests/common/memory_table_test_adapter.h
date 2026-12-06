@@ -21,6 +21,7 @@ struct FakeSizingProvider {
   std::function<std::optional<std::vector<plan::QuoteRequest>>(const flyx_seq_layout&)> supported_candidates;
   std::function<std::optional<plan::MemoryTable::MainModelMemory>(const plan::QuoteRequest&)> main_model_memory;
   std::function<std::optional<flyx_seq_size>(const plan::QuoteRequest&)> seq_size;
+  std::optional<plan::HostMemoryClass> qsa_host_memory_class;
   std::function<std::optional<std::vector<double>>(const plan::QuoteRequest&)> layer_host_kv_copy_bytes_per_pos;
   std::function<std::optional<QsaPcieTrafficCountedBy>(const plan::QuoteRequest&)> qsa_pcie_traffic_counted_by;
   std::function<std::optional<uint64_t>(const plan::QuoteRequest&)> workspace_quote;
@@ -113,6 +114,7 @@ inline plan::MemoryTable::ObservedCandidateSizing observe_candidate(
   obs.request = req;
   if (prov.main_model_memory) obs.main_model_memory = prov.main_model_memory(req);
   if (prov.seq_size) obs.seq_size = prov.seq_size(req);
+  obs.qsa_host_memory_class = prov.qsa_host_memory_class;
   if (prov.layer_host_kv_copy_bytes_per_pos) {
     obs.host_kv_copy_bytes_per_pos = prov.layer_host_kv_copy_bytes_per_pos(req);
   }

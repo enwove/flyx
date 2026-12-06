@@ -15,67 +15,39 @@ namespace {
 void collect_independent_transfers(const MemoryNeeded::CandidateQuote& b, bool dense_covered_by_layers,
                                    std::vector<IndependentTransferTerm>& out) {
   out.clear();
-  const bool has_dense_pinned_staging =
-      b.dense_pinned_staging_bytes.has_value() && *b.dense_pinned_staging_bytes > 0;
-  const HostMemoryClass fallback_session_mc =
-      (b.session.pageable_ram_bytes > 0) ? HostMemoryClass::pageable : HostMemoryClass::pinned;
-  const HostMemoryClass fallback_host_mc =
-      (!has_dense_pinned_staging && b.pageable_ram_bytes > 0 && b.pinned_ram_bytes == 0)
-          ? HostMemoryClass::pageable
-          : HostMemoryClass::pinned;
-  auto push_pcie = [&](const char* name, const std::optional<MemoryNeeded::CandidateQuote::PcieTraffic>& term,
-                       HostMemoryClass fallback_mc, bool from_drafter) {
-    if (!term.has_value() || !term->applies) return;
-    const HostMemoryClass mc =
-        (b.memory_table_id != 0 || term->host_memory_class == HostMemoryClass::pageable)
-            ? term->host_memory_class
-            : fallback_mc;
-    out.push_back(IndependentTransferTerm{name, IndependentTransferTerm::Kind::pcie_h2d, mc, term->bytes, term->phase,
-                                          term->unit, term->counted_by, term->scope, from_drafter, true});
+  using PcieTraffic = MemoryNeeded::CandidateQuote::PcieTraffic;
+  auto push_pcie = [&](const char* name, const PcieTraffic& term, bool from_drafter) {
+    if (!term.applies) return;
+    out.push_back(IndependentTransferTerm{name, IndependentTransferTerm::Kind::pcie_h2d, term.host_memory_class,
+                                          term.bytes, term.phase, term.unit, term.counted_by, term.scope,
+                                          from_drafter, true});
+  };
+  auto push_optional_pcie = [&](const char* name, const std::optional<PcieTraffic>& term) {
+    if (term) push_pcie(name, *term, false);
   };
   auto push_disk = [&](const char* name, const std::optional<MemoryNeeded::CandidateQuote::DiskRead>& term) {
     if (!term.has_value() || !term->applies) return;
-    out.push_back(IndependentTransferTerm{name, IndependentTransferTerm::Kind::disk_read, HostMemoryClass::pinned,
+    out.push_back(IndependentTransferTerm{name, IndependentTransferTerm::Kind::disk_read, std::nullopt,
                                           term->bytes, term->phase, term->unit, term->counted_by, term->scope, false,
                                           true});
   };
-  push_pcie("qsa_prefill_pcie_traffic", b.qsa_prefill_pcie_traffic, fallback_session_mc, false);
-  push_pcie("qsa_decode_pcie_traffic", b.qsa_decode_pcie_traffic, fallback_session_mc, false);
-  push_pcie("mtp_prefill_context_pcie_traffic", b.mtp_prefill_context_pcie_traffic, fallback_host_mc, false);
-  push_pcie("mtp_decode_context_pcie_traffic", b.mtp_decode_context_pcie_traffic, fallback_host_mc, false);
-  push_pcie("mtp_decode_predict_pcie_traffic", b.mtp_decode_predict_pcie_traffic, fallback_host_mc, false);
+  push_optional_pcie("qsa_prefill_pcie_traffic", b.qsa_prefill_pcie_traffic);
+  push_optional_pcie("qsa_decode_pcie_traffic", b.qsa_decode_pcie_traffic);
+  push_optional_pcie("mtp_prefill_context_pcie_traffic", b.mtp_prefill_context_pcie_traffic);
+  push_optional_pcie("mtp_decode_context_pcie_traffic", b.mtp_decode_context_pcie_traffic);
+  push_optional_pcie("mtp_decode_predict_pcie_traffic", b.mtp_decode_predict_pcie_traffic);
   if (!dense_covered_by_layers) {
-    push_pcie("main_model_non_expert_prefill_pcie_traffic", b.main_model_non_expert_prefill_pcie_traffic,
-              fallback_host_mc, false);
-    push_pcie("main_model_non_expert_decode_pcie_traffic", b.main_model_non_expert_decode_pcie_traffic,
-              fallback_host_mc, false);
+    push_optional_pcie("main_model_non_expert_prefill_pcie_traffic", b.main_model_non_expert_prefill_pcie_traffic);
+    push_optional_pcie("main_model_non_expert_decode_pcie_traffic", b.main_model_non_expert_decode_pcie_traffic);
   }
-  push_pcie("ple_prefill_pcie_traffic", b.ple_prefill_pcie_traffic, fallback_host_mc, false);
-  push_pcie("ple_decode_pcie_traffic", b.ple_decode_pcie_traffic, fallback_host_mc, false);
+  push_optional_pcie("ple_prefill_pcie_traffic", b.ple_prefill_pcie_traffic);
+  push_optional_pcie("ple_decode_pcie_traffic", b.ple_decode_pcie_traffic);
   push_disk("ple_prefill_disk_reads", b.ple_prefill_disk_reads);
   push_disk("ple_decode_disk_reads", b.ple_decode_disk_reads);
-  push_pcie("vision_prefill_pcie_traffic", b.vision_prefill_pcie_traffic, fallback_host_mc, false);
+  push_optional_pcie("vision_prefill_pcie_traffic", b.vision_prefill_pcie_traffic);
   for (const auto& d : b.drafter_pcie_traffic) {
-    if (d.prefill_pcie_traffic.applies) {
-      const HostMemoryClass mc =
-          (b.memory_table_id != 0 || d.prefill_pcie_traffic.host_memory_class == HostMemoryClass::pageable)
-              ? d.prefill_pcie_traffic.host_memory_class
-              : fallback_host_mc;
-      out.push_back(IndependentTransferTerm{
-          "drafter_prefill_pcie_traffic", IndependentTransferTerm::Kind::pcie_h2d, mc, d.prefill_pcie_traffic.bytes,
-          d.prefill_pcie_traffic.phase, d.prefill_pcie_traffic.unit, d.prefill_pcie_traffic.counted_by,
-          d.prefill_pcie_traffic.scope, true, true});
-    }
-    if (d.decode_pcie_traffic.applies) {
-      const HostMemoryClass mc =
-          (b.memory_table_id != 0 || d.decode_pcie_traffic.host_memory_class == HostMemoryClass::pageable)
-              ? d.decode_pcie_traffic.host_memory_class
-              : fallback_host_mc;
-      out.push_back(IndependentTransferTerm{
-          "drafter_decode_pcie_traffic", IndependentTransferTerm::Kind::pcie_h2d, mc, d.decode_pcie_traffic.bytes,
-          d.decode_pcie_traffic.phase, d.decode_pcie_traffic.unit, d.decode_pcie_traffic.counted_by,
-          d.decode_pcie_traffic.scope, true, true});
-    }
+    push_pcie("drafter_prefill_pcie_traffic", d.prefill_pcie_traffic, true);
+    push_pcie("drafter_decode_pcie_traffic", d.decode_pcie_traffic, true);
   }
 }
 

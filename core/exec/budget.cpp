@@ -8,8 +8,19 @@
 
 #include "core/interfaces/memory_policy.h"
 #include "core/os/os.h"
+#include "core/plan/speed_table.h"
 
 namespace flyx::plan {
+
+std::optional<HostMemoryClass> observed_qsa_host_memory_class(bool cuda_storage,
+                                                           const std::optional<flyx_seq_size>& size) {
+  // CUDA's QSA source buffers use page-locked host_alloc, even if other session buffers are pageable.
+  if (cuda_storage && size && size->pinned > 0 && (size->qsa_round_bytes > 0 || size->qsa_prompt_bytes > 0)) {
+    return HostMemoryClass::pinned;
+  }
+  return std::nullopt;
+}
+
 namespace {
 
 uint64_t unmapped_host(const flyx_seq_size& s) {

@@ -154,10 +154,8 @@ struct MemoryNeeded {
       BytesCountedBy counted_by = BytesCountedBy::estimate;
       std::string scope;  // measured scope this term came from (required non-empty for measurement)
       bool applies = true;
-      // Actual host transfer lane (pinned vs pageable) carried from L2 placement
-      // quotes; MemoryTable promotes non-zero terms to pageable when the
-      // component lives in pageable host memory without a quoted pinned staging path.
-      HostMemoryClass host_memory_class = HostMemoryClass::pinned;
+      // Producer-supplied lane, or unknown until a single host class is established.
+      std::optional<HostMemoryClass> host_memory_class = std::nullopt;
       static PcieTraffic not_applicable(Phase p) {
         PcieTraffic t;
         t.bytes = 0;
@@ -523,6 +521,7 @@ class MemoryTable {
     std::optional<std::vector<MemoryEntry>> dense_host_cells;
     std::optional<uint64_t> dense_pinned_staging_bytes;
     std::optional<flyx_seq_size> seq_size;
+    std::optional<HostMemoryClass> qsa_host_memory_class;
     // Optional per-layer hosted KV copy byte width per position (> 0 where a
     // separate hosted copy exists, 0 otherwise).
     std::optional<std::vector<double>> host_kv_copy_bytes_per_pos;

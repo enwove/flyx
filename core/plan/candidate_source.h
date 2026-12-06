@@ -49,7 +49,7 @@ struct IndependentTransferTerm {
   enum class Kind { pcie_h2d, disk_read };
   std::string name;
   Kind kind = Kind::pcie_h2d;
-  HostMemoryClass host_memory_class = HostMemoryClass::pinned;
+  std::optional<HostMemoryClass> host_memory_class = std::nullopt;
   uint64_t bytes = 0;
   MemoryNeeded::CandidateQuote::Phase phase = MemoryNeeded::CandidateQuote::Phase::prefill;
   MemoryNeeded::CandidateQuote::BytesPer unit = MemoryNeeded::CandidateQuote::BytesPer::pass;

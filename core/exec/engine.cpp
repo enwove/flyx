@@ -6391,6 +6391,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           if (live_pinned_room.has_value()) snap.free_pinned_ram_bytes = *live_pinned_room;
           if (have_seq) {
             snap.seq_size = live_seq;
+            snap.qsa_host_memory_class = plan::observed_qsa_host_memory_class(ps.cuda_storage, snap.seq_size);
             snap.seq_layout = budget_.layout;
           }
           snap.compact_hosted_copies = interfaces::backend_opt_get(clean_backend_opts, "strata_compact") == "1" &&
@@ -8789,12 +8790,12 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
           pre.unit = BytesPer::pass;
           pre.counted_by = CountedBy::backend_formula;
           pre.applies = streamed_dense > 0;
-          Traffic dec{};
-          dec.bytes = streamed_dense;
+          if (quote->dense && quote->dense->pinned_staging_bytes > 0) {
+            pre.host_memory_class = plan::HostMemoryClass::pinned;
+          }
+          Traffic dec = pre;
           dec.phase = Phase::decode;
           dec.unit = BytesPer::round;
-          dec.counted_by = CountedBy::backend_formula;
-          dec.applies = streamed_dense > 0;
           m.main_model_non_expert_prefill_pcie_traffic = pre;
           m.main_model_non_expert_decode_pcie_traffic = dec;
         }
@@ -8850,6 +8851,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       flyx_seq_size sz{};
       if (api_->seq_size(nullptr, &q_layout, &sz) == 0) obs_c.seq_size = sz;
     }
+    obs_c.qsa_host_memory_class = plan::observed_qsa_host_memory_class(backend_name_ == "cuda", obs_c.seq_size);
     obs_c.has_qsa_pcie_traffic_counted_by = true;
     plan::MemoryTable::QsaPcieTrafficCountedBy prov;
     prov.decode_counted_by = plan::MemoryNeeded::CandidateQuote::BytesCountedBy::backend_formula;
@@ -9929,6 +9931,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       const bool have_facts = api_->plan_facts && api_->plan_facts(bm_, &live_facts) == 0;
       if (have_facts) snap.plan_facts = live_facts;
       snap.seq_size = full_session_.size;
+      snap.qsa_host_memory_class = plan::observed_qsa_host_memory_class(ps.cuda_storage, snap.seq_size);
       snap.seq_layout = loaded_layout;
       snap.compact_hosted_copies = interfaces::backend_opt_get(clean_backend_opts, "strata_compact") == "1" &&
                                    interfaces::backend_opt_get(clean_backend_opts, "strata_scan") != "cores";
