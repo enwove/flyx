@@ -492,6 +492,13 @@ std::shared_ptr<plan::MemoryTable> make_dryrun_memory_table(
   std::vector<int> exp_grid = {0};
   if (max_experts_any > 0) {
     exp_grid = {0, r0_experts / 4, r0_experts / 2, (3 * r0_experts) / 4, r0_experts};
+    // Fine 1-expert steps in [3*r0/4, r0) when only 1 order & 1 cold_path are offered
+    // so wide-width loan thresholds (e.g. 177 -> 149 at w=4096) resolve to the exact max fitting e.
+    if (orders.size() == 1 && cold_paths.size() == 1 && r0_experts > 0) {
+      for (int e = (3 * r0_experts) / 4; e < r0_experts; ++e) {
+        exp_grid.push_back(e);
+      }
+    }
     std::sort(exp_grid.begin(), exp_grid.end());
     exp_grid.erase(std::unique(exp_grid.begin(), exp_grid.end()), exp_grid.end());
   }
@@ -772,7 +779,8 @@ int run_overhead_check(const std::string& model_path, bool enable_planner, uint6
 }
 
 int run_dryrun(const std::string& model_path, const std::string& cache_dir, const std::string& trace_path,
-               const std::string& facts_path, bool speculative = true) {
+               const std::string& facts_path, bool speculative = true,
+               const std::string& backend_opts = "", const std::string& kv_method = "auto") {
   std::filesystem::create_directories(cache_dir);
   if (auto p = std::filesystem::path(trace_path).parent_path(); !p.empty()) std::filesystem::create_directories(p);
   if (auto p = std::filesystem::path(facts_path).parent_path(); !p.empty()) std::filesystem::create_directories(p);
@@ -789,8 +797,11 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
   eo.plan_trace_path = trace_path;
   eo.speculative = speculative;
   if (!speculative) eo.drafter = "none";
+  if (!backend_opts.empty()) eo.backend_options = backend_opts;
+  if (!kv_method.empty()) eo.kv_method = kv_method;
 
-  std::printf("=== Step 4 Dry Run: %s ===\n", model_path.c_str());
+  std::printf("=== Step 4 Dry Run: %s (spec=%s kv_method=%s backend_options='%s') ===\n",
+              model_path.c_str(), speculative ? "on" : "off", eo.kv_method.c_str(), eo.backend_options.c_str());
   std::string err;
   auto engine = std::make_unique<Engine>();
   if (!engine->load(model_path, eo, &err)) {
@@ -1063,14 +1074,24 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
   for (int w : legal_widths) w_max = std::max(w_max, w);
   std::vector<int> legal_fused_widths;
   for (int fw = 1; fw <= FLYX_MAX_ROWS; ++fw) legal_fused_widths.push_back(fw);
-  const std::vector<interfaces::ColdExpertPath> supported_cps =
-      max_experts_any > 0
-          ? std::vector<interfaces::ColdExpertPath>{interfaces::ColdExpertPath::cpu,
-                                                  interfaces::ColdExpertPath::gpu_reads_ram,
-                                                  interfaces::ColdExpertPath::gpu_and_cpu}
-          : std::vector<interfaces::ColdExpertPath>{interfaces::ColdExpertPath::gpu_reads_ram};
-  const std::vector<interfaces::PrefillOrder> supported_orders = {interfaces::PrefillOrder::pass_by_pass,
-                                                                  interfaces::PrefillOrder::layer_by_layer};
+  // Commander ruling (2026-12-06): never enumerate a candidate the loaded backend would refuse to lower.
+  // Orders = {pass_by_pass} only; cold_paths = {opened_cold_path} only.
+  const std::string layer_by_layer_omitted_reason =
+      "load_layout.cpp:361 refuses GDN, state.cpp:526 refuses sliding windows, plan.cpp:1039 refuses loans, "
+      "and split_passes group definition does not match backend layer-major calls";
+  const bool explicit_cold_opt =
+      (backend_opts.find("expert_hybrid=") != std::string::npos || backend_opts.find("expert_path=") != std::string::npos);
+  const std::string opened_cold_path_source =
+      explicit_cold_opt ? ("explicit_option (" + backend_opts + ")") : "load_pick";
+  const std::string opened_cold_path_name =
+      (obs_cold == interfaces::ColdExpertPath::cpu) ? "cpu"
+      : (obs_cold == interfaces::ColdExpertPath::gpu_and_cpu) ? "gpu_and_cpu"
+                                                              : "gpu_reads_ram";
+  std::printf("Capability filter: orders={pass_by_pass} (layer_by_layer omitted: %s); cold_paths={%s} (source=%s)\n",
+              layer_by_layer_omitted_reason.c_str(), opened_cold_path_name.c_str(), opened_cold_path_source.c_str());
+
+  const std::vector<interfaces::ColdExpertPath> supported_cps = {obs_cold};
+  const std::vector<interfaces::PrefillOrder> supported_orders = {interfaces::PrefillOrder::pass_by_pass};
 
   const uint64_t host_ram_budget = 64ull << 30;
   const int buf_count = 2;
@@ -1088,14 +1109,23 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
   const std::vector<plan::QuotedCandidate> quoted_all = plan::CandidateSource::enumerate(baked, *mem_table, &enum_err);
   std::vector<plan::OffloadPlan> candidates;
   nlohmann::json quotes_json = nlohmann::json::array();
+  int ordered_peak_violations = 0;
   for (const auto& qc : quoted_all) {
     if (qc.fits) candidates.push_back(qc.plan);
     nlohmann::json ov_j = nlohmann::json::array();
     for (const auto& ov : qc.layer_overlays) ov_j.push_back(overlay_to_json(ov));
     uint64_t est_vram = 0, est_host = 0;
+    bool is_loan_cand = false;
     if (auto it = issued_by_qid.find(qc.outward_quote.quote_id); it != issued_by_qid.end()) {
       est_vram = it->second.device_bytes + it->second.workspace_bytes + it->second.session.device_bytes;
       est_host = it->second.pinned_ram_bytes + it->second.pageable_ram_bytes;
+      is_loan_cand = it->second.borrow_target.has_value();
+      if (qc.fits) {
+        const bool ok_adm = is_loan_cand
+                                ? plan::MemoryTable::ordered_device_peak_fits(it->second, mem_info.free)
+                                : it->second.fits_vram(mem_info.free);
+        if (!ok_adm) ++ordered_peak_violations;
+      }
     }
     quotes_json.push_back({
         {"plan", {{"experts_per_layer", qc.plan.experts_per_layer}, {"rows_per_pass", qc.plan.rows_per_pass},
@@ -1103,6 +1133,7 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
                   {"own_row_buffers", qc.plan.own_row_buffers}}},
         {"candidate_id", qc.candidate_id},
         {"quote_id", qc.quote_id},
+        {"is_loan", is_loan_cand},
         {"fits", qc.fits},
         {"evict_bytes", qc.evict_bytes},
         {"reload_bytes", qc.reload_bytes},
@@ -1117,6 +1148,13 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
         {"host_ram_bytes", est_host},
     });
   }
+  if (ordered_peak_violations > 0) {
+    std::fprintf(stderr, "ERROR: %d admitted candidates refused by ordered_device_peak_fits/fits_vram\n",
+                 ordered_peak_violations);
+    return 1;
+  }
+  std::printf("ordered_device_peak_fits verified: 0 refused candidates admitted (total_admitted=%zu)\n",
+              candidates.size());
   if (candidates.empty()) {
     std::fprintf(stderr, "CandidateSource::enumerate produced 0 fitting candidates: %s\n", enum_err.c_str());
     const auto dbg_bills = mem_table->issued_bills();
@@ -1214,7 +1252,7 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
     } else {
       req.bypass_cold_cpu = 1;
     }
-    req.probe_max_ctx = ctx_max + std::max(w_max, FLYX_MAX_ROWS) + FLYX_MAX_ROWS;
+    req.probe_max_ctx = std::max(512, req.context_pos + rows + FLYX_MAX_ROWS + 64);
     flyx_startup_stages_result out{};
     if (api->startup_measure_stages(bm, &req, &out) != 0) {
       sample.error = api->last_error ? api->last_error() : "startup_measure_stages failed";
@@ -1278,6 +1316,17 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
   const bool cold_ok = exec::run_startup_measurement(scopes, ops, opts, &cold_speed, &cold_rep);
   if (!cold_ok) {
     std::fprintf(stderr, "Cold startup measurement FAILED: %s\n", cold_rep.refusal_reason.c_str());
+    for (const auto& m : cold_rep.missing_scopes) {
+      std::fprintf(stderr, "  MISSING: %s\n", m.c_str());
+    }
+    for (const auto& c : cold_rep.contradictions) {
+      std::fprintf(stderr, "  CONTRADICTION: rule=%s lo=(r=%d,ctx=%d,w=%.4g,min=%.4f,max=%.4f) hi=(r=%d,ctx=%d,w=%.4g,min=%.4f,max=%.4f) ratio=%.3f\n",
+                   (c.hi.max_ms < c.lo.max_ms) ? "Rule(a)" : "Rule(b)", c.lo.rows, c.lo.context_pos, c.lo.work,
+                   c.lo.min_ms, c.lo.max_ms, c.hi.rows, c.hi.context_pos, c.hi.work, c.hi.min_ms, c.hi.max_ms, c.ratio);
+    }
+    for (const auto& v : cold_rep.scopes_skipped_for_vram) {
+      std::fprintf(stderr, "  VRAM_SKIPPED: %s\n", v.c_str());
+    }
     return 1;
   }
 
@@ -1648,9 +1697,6 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
     for (const auto& ev : scratch.evaluated) {
       if (ev.plan) {
         if (!ev.ok && !ev.pruned && unpriced_reasons.size() < 32) {
-          const auto bd =
-              plan::price_detailed(baked, *ev.plan, key, u_pricer, u_moves, baked.split_rules, false,
-                                   find_quoted_for(*ev.plan));
           std::string vram_reason;
           std::string budget_reason;
           const std::string row_needle = "rows=" + std::to_string(ev.plan->rows_per_pass) + " ";
@@ -1661,7 +1707,7 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
             }
           }
           for (const auto& bs : cold_rep.scopes_skipped_for_budget) {
-            const bool matches_kernel = !bs.scope.kernel.empty() && bd.total.missing.find(bs.scope.kernel) != std::string::npos;
+            const bool matches_kernel = !bs.scope.kernel.empty() && ev.missing.find(bs.scope.kernel) != std::string::npos;
             const bool matches_cpu = (bs.scope.device != interfaces::WorkStage::Device::cpu) ||
                                      (ev.plan->cold_path != interfaces::ColdExpertPath::gpu_reads_ram);
             if ((matches_kernel || matches_cpu) && ev.plan->rows_per_pass >= bs.rows) {
@@ -1675,7 +1721,7 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
               {"rows_per_pass", ev.plan->rows_per_pass},
               {"cold_path", int(ev.plan->cold_path)},
               {"order", int(ev.plan->order)},
-              {"missing", bd.total.missing},
+              {"missing", ev.missing},
               {"vram_skipped_scope", vram_reason},
               {"budget_skipped_scope", budget_reason},
           });
@@ -1704,6 +1750,7 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
           {"cpu", {{"priced", cp_priced[2]}, {"unpriced", cp_unpriced[2]}}}}},
         {"unpriced_reasons", std::move(unpriced_reasons)},
         {"lookup_ns", res.lookup_ns},
+        {"lookup_ms", res.lookup_ns / 1e6},
         {"steps_taken", scratch.steps_taken},
         {"op_count", scratch.op_count},
         {"pruned_count", scratch.pruned_count},
@@ -1927,6 +1974,12 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
       {"legal_fused_widths", legal_fused_widths},
       {"supported_cold_paths", sup_cp_i},
       {"supported_orders", sup_ord_i},
+      {"layer_by_layer_offered", false},
+      {"layer_by_layer_omitted_reason", layer_by_layer_omitted_reason},
+      {"opened_cold_path", int(obs_cold)},
+      {"opened_cold_path_name", opened_cold_path_name},
+      {"opened_cold_path_source", opened_cold_path_source},
+      {"ordered_device_peak_checked", ordered_peak_violations == 0},
       {"hw",
        {{"gpu_name", dev_info.name},
         {"sm_major", dev_info.sm_major},
@@ -1949,8 +2002,8 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
         {"experts_per_layer", gpu_experts},
         {"n_experts", max_experts_any},
         {"top_k", !minfo.layers.empty() ? minfo.layers[0].top_k : 0},
-        {"cold_path", int(snap.cold_path)},
-        {"order", int(snap.order)},
+        {"cold_path", int(obs_cold)},
+        {"order", int(obs_order)},
         {"pass_rows", baked.shared_row_buffers},
         {"kv_layers", kv_layers_count},
         {"layer_types", std::move(layer_facts_json)}}},
@@ -2085,7 +2138,27 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
     return 1;
   }
   ff << facts.dump(2) << "\n";
-  if (auto* tw = engine->plan_trace_writer()) tw->close();
+  if (auto* tw = engine->plan_trace_writer()) {
+    tw->close();
+  } else {
+    // FLYX_USE_NEW_PLANNER=0 during load disables engine->plan_trace_writer(); record dry-run ruling summary to trace_path.
+    std::ofstream tf(trace_path, std::ios::app);
+    if (tf) {
+      tf << nlohmann::json({{"event", "dryrun_capability_filter"},
+                            {"model", std::filesystem::path(model_path).filename().string()},
+                            {"speculative", speculative},
+                            {"kv_method", eo.kv_method},
+                            {"backend_options", eo.backend_options},
+                            {"orders_offered", {"pass_by_pass"}},
+                            {"layer_by_layer_offered", false},
+                            {"layer_by_layer_omitted_reason", layer_by_layer_omitted_reason},
+                            {"opened_cold_path", opened_cold_path_name},
+                            {"opened_cold_path_source", opened_cold_path_source},
+                            {"ordered_device_peak_checked", ordered_peak_violations == 0},
+                            {"n_budget_skipped", cold_rep.scopes_skipped_for_budget.size()}}).dump()
+         << "\n";
+    }
+  }
   std::printf("[DRYRUN DONE] cold=%.2fms warm=%.2fms merged=%zu progs=%zu allocs=(%llu,%llu,%llu) router_hit=%.2f%%\n",
               cold_rep.startup_measurement_ms, warm_rep.startup_measurement_ms,
               single_merged, single_progs, static_cast<unsigned long long>(bench_dec1.allocs),
@@ -2102,20 +2175,30 @@ int main(int argc, char** argv) {
     if (std::getenv("FLYX_SPECULATIVE") && std::string(std::getenv("FLYX_SPECULATIVE")) == "0") {
       speculative = false;
     }
+    std::string backend_opts;
+    std::string kv_method = "auto";
     std::vector<std::string> pos;
     for (int i = 2; i < argc; ++i) {
-      if (std::string(argv[i]) == "--no-spec") {
+      const std::string a = argv[i];
+      if (a == "--no-spec") {
         speculative = false;
+      } else if (a == "--backend-opt" && i + 1 < argc) {
+        if (!backend_opts.empty()) backend_opts += ',';
+        backend_opts += argv[++i];
+      } else if (a == "--kv-method" && i + 1 < argc) {
+        kv_method = argv[++i];
       } else {
-        pos.emplace_back(argv[i]);
+        pos.emplace_back(a);
       }
     }
     if (pos.size() < 4) {
-      std::fprintf(stderr, "usage: %s --dryrun [--no-spec] <model.gguf> <cache_dir> <trace.jsonl> <facts.json>\n",
+      std::fprintf(stderr,
+                   "usage: %s --dryrun [--no-spec] [--backend-opt <opt>] [--kv-method <m>] <model.gguf> <cache_dir> "
+                   "<trace.jsonl> <facts.json>\n",
                    argv[0]);
       return 2;
     }
-    return run_dryrun(pos[0], pos[1], pos[2], pos[3], speculative);
+    return run_dryrun(pos[0], pos[1], pos[2], pos[3], speculative, backend_opts, kv_method);
   }
   if (argc >= 2 && std::string(argv[1]) == "--overhead") {
     if (argc < 4) {
@@ -2338,7 +2421,7 @@ int main(int argc, char** argv) {
     } else {
       req.bypass_cold_cpu = 1;
     }
-    req.probe_max_ctx = ctx_max + std::max(w_max, FLYX_MAX_ROWS) + FLYX_MAX_ROWS;
+    req.probe_max_ctx = std::max(512, req.context_pos + rows + FLYX_MAX_ROWS + 64);
 
     flyx_startup_stages_result out{};
     if (api->startup_measure_stages(bm, &req, &out) != 0) {

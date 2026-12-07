@@ -1216,8 +1216,9 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
   auto res_cache = std::make_shared<SharedResidencySamples>();
   res_cache->tiers.resize(2);
 
-  ops.measure_residency = [api, bm_for_residency, experts_home, res_cache](plan::ResidencySeries::Direction dir,
-                                                                           double bytes, int repeats) -> ProbePointResult {
+  const auto query_free = ops.query_free_vram;
+  ops.measure_residency = [api, bm_for_residency, experts_home, res_cache, query_free](
+                              plan::ResidencySeries::Direction dir, double bytes, int repeats) -> ProbePointResult {
     ProbePointResult r;
     if (!api || !bm_for_residency || !api->set_expert_residency || experts_home <= 0 || !(bytes > 0)) {
       r.error = "residency probe unavailable";
@@ -1232,13 +1233,47 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
         r.error = res_cache->error;
         return r;
       }
-      auto restore_home = [&]() {
+      int actual_home = experts_home;
+      const uint64_t f0 = query_free ? query_free() : 0;
+      if (f0 > 0) {
+        const uint64_t margin = std::min<uint64_t>(f0 / 4, 32ull << 20);
+        auto vram_ok = [&]() -> bool { return query_free() + margin >= f0; };
+        const int away1 = std::max(0, experts_home - 1);
+        flyx_residency_cost c1{};
+        const bool away_ok = (api->set_expert_residency(bm_for_residency, away1, &c1) == 0) && vram_ok();
+        bool rest_ok = false;
+        if (away_ok) {
+          flyx_residency_cost c2{};
+          rest_ok = (api->set_expert_residency(bm_for_residency, experts_home, &c2) == 0) && vram_ok();
+        }
+        if (!away_ok || !rest_ok) {
+          // Opened VMM resident count can exceed backend's initial gpu_experts baseline; calibrate
+          // actual_home to the highest residency that preserves initial free VRAM before probing deltas.
+          int lo = 0;
+          int hi = away_ok ? (experts_home - 1) : std::max(0, away1 - 1);
+          int best_h = 0;
+          while (lo <= hi) {
+            const int mid = lo + (hi - lo) / 2;
+            flyx_residency_cost cm{};
+            if (api->set_expert_residency(bm_for_residency, mid, &cm) == 0 && vram_ok()) {
+              best_h = mid;
+              lo = mid + 1;
+            } else {
+              hi = mid - 1;
+            }
+          }
+          actual_home = std::max(1, best_h);
+          flyx_residency_cost rf{};
+          (void)api->set_expert_residency(bm_for_residency, actual_home, &rf);
+        }
+      }
+      auto restore_home = [&, actual_home]() {
         flyx_residency_cost noop{};
-        return api->set_expert_residency(bm_for_residency, experts_home, &noop) == 0;
+        return api->set_expert_residency(bm_for_residency, actual_home, &noop) == 0;
       };
-      auto run_delta = [&](int delta, SharedResidencySamples::Tier* out_t, int target_samples) -> bool {
-        const int away = std::max(0, experts_home - std::min(experts_home, delta));
-        if (away == experts_home) return false;
+      auto run_delta = [&, actual_home](int delta, SharedResidencySamples::Tier* out_t, int target_samples) -> bool {
+        const int away = std::max(0, actual_home - std::min(actual_home, delta));
+        if (away == actual_home) return false;
         double s_min = std::numeric_limits<double>::infinity();
         double s_max = 0.0;
         double g_min = std::numeric_limits<double>::infinity();
@@ -1252,7 +1287,7 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
             (void)restore_home();
             return false;
           }
-          if (api->set_expert_residency(bm_for_residency, experts_home, &up) != 0) {
+          if (api->set_expert_residency(bm_for_residency, actual_home, &up) != 0) {
             return false;
           }
           if (down.pages <= 0 || up.pages <= 0 || down.bytes == 0 || up.bytes == 0 || !(down.ms > 0) ||
@@ -1293,14 +1328,14 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
 
       // 1. Discover smallest delta that moves >= 1 VMM page in BOTH shrink and grow-back directions.
       int small_d = 0;
-      for (int try_d = 1; try_d <= experts_home; try_d *= 2) {
-        const int away = std::max(0, experts_home - try_d);
+      for (int try_d = 1; try_d <= actual_home; try_d *= 2) {
+        const int away = std::max(0, actual_home - try_d);
         flyx_residency_cost down{}, up{};
         if (api->set_expert_residency(bm_for_residency, away, &down) != 0) {
           (void)restore_home();
           break;
         }
-        const bool restored = (api->set_expert_residency(bm_for_residency, experts_home, &up) == 0);
+        const bool restored = (api->set_expert_residency(bm_for_residency, actual_home, &up) == 0);
         if (!restored) break;
         if (down.pages > 0 && down.bytes > 0 && up.pages > 0 && up.bytes > 0) {
           small_d = try_d;
@@ -1315,17 +1350,17 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
 
       // 2. Discover genuinely distinct large_delta moving strictly more bytes than small_delta.
       // Section 11b Item 9: large residency delta uses 2 timed samples (minimum required) to save first-boot latency.
-      int large_d = std::min(experts_home, std::max(small_d * 4, std::max(small_d + 1, experts_home / 4)));
+      int large_d = std::min(actual_home, std::max(small_d * 4, std::max(small_d + 1, actual_home / 4)));
       bool got_large = false;
-      while (large_d > small_d && large_d <= experts_home) {
+      while (large_d > small_d && large_d <= actual_home) {
         if (run_delta(large_d, &res_cache->tiers[1], 2) &&
             res_cache->tiers[1].shrink_bytes > res_cache->tiers[0].shrink_bytes &&
             res_cache->tiers[1].grow_bytes > res_cache->tiers[0].grow_bytes) {
           got_large = true;
           break;
         }
-        if (large_d == experts_home) break;
-        large_d = std::min(experts_home, large_d * 2);
+        if (large_d == actual_home) break;
+        large_d = std::min(actual_home, large_d * 2);
       }
       if (!got_large) {
         res_cache->error = "residency large_delta probe failed to produce a distinct larger byte size";
@@ -1635,9 +1670,11 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
   for (const plan::BatchKind target_batch : batch_kinds) {
     for (const auto& ts : scopes.transfers) {
       std::vector<plan::MeasurementSeries::Point> new_pts;
+      double last_ok_bytes = 0.0;
       for (double bytes : scopes.transfer_bytes) {
         if (has_transfer_point(index, target_batch, ts.device, ts.memory_class, bytes, repeats)) {
           ++report->scopes_reused_from_cache;
+          last_ok_bytes = std::max(last_ok_bytes, bytes);
           continue;
         }
         if (!budget_ok() || !ops.measure_pcie) {
@@ -1650,6 +1687,34 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
           report->scopes_skipped_for_vram.push_back(label);
           if (!opts.allow_vram_skip_wide) {
             report->missing_scopes.push_back(label + " (VRAM skipped)");
+          } else if (last_ok_bytes > 0.0 && bytes > last_ok_bytes * 1.1) {
+            // Bisect down from a VRAM-skipped transfer ceiling so intermediate fitting byte sizes remain covered.
+            double lo = last_ok_bytes;
+            double hi = bytes;
+            std::optional<ProbePointResult> best_pr;
+            for (int step = 0; step < 7 && (hi - lo) > lo * 0.02 && budget_ok(); ++step) {
+              const double mid = std::floor(0.5 * (lo + hi));
+              if (!(mid > lo) || !(mid < hi)) break;
+              const ProbePointResult mpr = ops.measure_pcie(ts.device, ts.memory_class, mid, repeats);
+              if (mpr.ok && mpr.sample_count >= repeats && mpr.min_ms > 0 && mpr.max_ms >= mpr.min_ms) {
+                best_pr = mpr;
+                if (best_pr->measured_bytes <= 0) best_pr->measured_bytes = mid;
+                lo = mid;
+              } else {
+                hi = mid;
+              }
+            }
+            if (best_pr.has_value()) {
+              plan::MeasurementSeries::Point pt;
+              pt.bytes = best_pr->measured_bytes;
+              pt.work = pt.bytes;
+              pt.min_ms = best_pr->min_ms;
+              pt.max_ms = best_pr->max_ms;
+              pt.sample_count = best_pr->sample_count;
+              new_pts.push_back(pt);
+              last_ok_bytes = std::max(last_ok_bytes, pt.bytes);
+              ++report->scopes_measured;
+            }
           }
           continue;
         }
@@ -1664,6 +1729,7 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
         pt.max_ms = pr.max_ms;
         pt.sample_count = pr.sample_count;
         new_pts.push_back(pt);
+        last_ok_bytes = std::max(last_ok_bytes, pt.bytes);
         ++report->scopes_measured;
       }
       if (!new_pts.empty()) {
