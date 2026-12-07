@@ -2,6 +2,7 @@
 // Kernel tests: GGML block weights, packed: every type and kernel against their float64 values.
 #include "tests/backends/cuda/op_test.cuh"
 
+#include <cstring>
 #include <stdexcept>
 #include <tuple>
 
@@ -665,6 +666,34 @@ void test_blocks() {
         for (int rows : {17, 129})
           expect(tag + std::to_string(rows) + " rows of it, inputs in 8 bits: the bits of 150", pass8(rows),
                  Vec(y8.begin(), y8.begin() + size_t(rows) * N2), 0);
+        {
+          constexpr int full_rows = 640;
+          const Vec x = randv(size_t(full_rows) * K2), initial = randv(size_t(full_rows) * N2);
+          const std::vector<float> residual(initial.begin(), initial.end());
+          float* dx = up(x);
+          float* dy = dev<float>(residual.size());
+          for (bool accumulate : {false, true}) {
+            auto pass = [&](int rows) {
+              CK(cudaMemcpy(dy, residual.data(), residual.size() * sizeof(float), cudaMemcpyHostToDevice));
+              gemm_blocks(dx, K2, W8, K2, dy, N2, rows, accumulate, TL);
+              CK(cudaGetLastError());
+              std::vector<float> out(size_t(rows) * N2);
+              CK(cudaMemcpy(out.data(), dy, out.size() * sizeof(float), cudaMemcpyDeviceToHost));
+              return out;
+            };
+            const auto reference = pass(full_rows);
+            for (int rows : {32, 33, 38, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 513, 640}) {
+              const auto out = pass(rows);
+              const bool same = std::memcmp(out.data(), reference.data(), out.size() * sizeof(float)) == 0;
+              std::printf("  %-4s %sq8 %d rows, %s, compared bitwise with %d: %s\n", same ? "ok" : "FAIL", tag.c_str(),
+                          rows, accumulate ? "residual" : "overwrite", full_rows,
+                          same ? "0.00e+00 drift" : "different bits");
+              g_fail += !same;
+            }
+          }
+          CK(cudaFree(dx));
+          CK(cudaFree(dy));
+        }
         CK(cudaFree(dx3));
         CK(cudaFree(dy3));
       }
