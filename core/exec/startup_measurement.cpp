@@ -132,7 +132,7 @@ std::optional<std::pair<double, double>> find_kernel_point_stats(
       // adds no coverage.
       const auto bound = plan::evaluate_two_rule_series_bound(ls, p.work, false);
       if (bound.ok && bound.bound_ms > 0) {
-        return std::pair<double, double>{w, bound.bound_ms};
+        return std::pair<double, double>{w, p.min_ms > 0.0 ? p.min_ms : bound.bound_ms};
       }
     }
   }

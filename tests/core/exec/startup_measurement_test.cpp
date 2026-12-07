@@ -1256,9 +1256,11 @@ void test_backend_ladder_ignores_serving_boundary() {
   ops.measure_kernel = [measure = ops.measure_kernel](const auto& scope, int rows, int ctx,
                                                        int repeats, uint64_t free) {
     auto result = measure(scope, rows, ctx, repeats, free);
+    result.min_ms *= 0.01;
+    result.max_ms *= 0.01;
     if (rows == 512) {
-      result.min_ms = 2000;
-      result.max_ms = 2001;
+      result.min_ms = 40;
+      result.max_ms = 41;
     }
     return result;
   };
@@ -1275,7 +1277,7 @@ void test_backend_ladder_ignores_serving_boundary() {
         "the contradictory 512-row sample is excluded and priced from its neighbors");
   for (int width : {16224, 16064}) {
     const auto quote = time.stage_ms(cold.kernels.front().scope, width * 1000.0, width, 0);
-    check(quote.ok && quote.is_bound && std::abs(quote.ms - width * 0.11) < 1e-6,
+    check(quote.ok && quote.is_bound && std::abs(quote.ms - width * 0.0011) < 1e-6,
           "the two-rule bound prices the serving tail");
   }
 }
