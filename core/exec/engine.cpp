@@ -11022,6 +11022,92 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       }
     }
 
+    // Measure temporary own_row_buffers lifecycle (plan_lower(temporary=1) alloc and plan_free release)
+    // for every quoted own_row_buffers=true width not already covered by the per-model startup cache.
+    // This prices the real VMM alloc/zero/unmap/release cost as a measured move with zero hardcoded ms.
+    {
+      struct RbProbeTarget {
+        uint64_t workspace_bytes = 0;
+        int rows = 0;
+        plan::OffloadPlan plan;
+      };
+      std::vector<RbProbeTarget> rb_targets;
+      for (const auto& qc : quoted_all) {
+        if (!qc.plan.own_row_buffers || qc.workspace_bytes == 0 || qc.plan.rows_per_pass <= 0) continue;
+        const bool dup = std::any_of(rb_targets.begin(), rb_targets.end(), [&](const RbProbeTarget& t) {
+          return t.workspace_bytes == qc.workspace_bytes;
+        });
+        if (!dup) rb_targets.push_back(RbProbeTarget{qc.workspace_bytes, qc.plan.rows_per_pass, qc.plan});
+      }
+      std::sort(rb_targets.begin(), rb_targets.end(),
+                [](const RbProbeTarget& a, const RbProbeTarget& b) { return a.workspace_bytes < b.workspace_bytes; });
+      if (!rb_targets.empty()) {
+        const plan::TimeSource check_ts(new_planner_speed_, plan::BatchKind::single);
+        bool rb_measured_any = false;
+        constexpr int kRbReps = 3;
+        const double rb_t0 = os::now_ms();
+        for (const auto& tgt : rb_targets) {
+          const double bytes = double(tgt.workspace_bytes);
+          if (check_ts.row_buffer_alloc_ms(bytes, false).ok && check_ts.row_buffer_free_ms(bytes, false).ok) {
+            ++startup_rep.scopes_reused_from_cache;
+            continue;
+          }
+          double alloc_min = std::numeric_limits<double>::infinity();
+          double alloc_max = 0.0;
+          double free_min = std::numeric_limits<double>::infinity();
+          double free_max = 0.0;
+          int done_reps = 0;
+          for (int rep = 0; rep < kRbReps; ++rep) {
+            std::string low_err;
+            const double t_a0 = os::now_ms();
+            flyx_plan* h = step4_get_or_lower_prefill_plan(tgt.plan, tgt.rows, &low_err);
+            const double alloc_ms = std::max(1e-4, os::now_ms() - t_a0);
+            if (!h) {
+              if (opt_.verbose) {
+                log::info("flyx: temporary own_row_buffers probe skipped at %d rows (%.1f MiB): %s", tgt.rows,
+                          bytes / 1048576.0, low_err.c_str());
+              }
+              break;
+            }
+            const double t_f0 = os::now_ms();
+            api_->plan_free(h);
+            const double free_ms = std::max(1e-4, os::now_ms() - t_f0);
+            alloc_min = std::min(alloc_min, alloc_ms);
+            alloc_max = std::max(alloc_max, alloc_ms);
+            free_min = std::min(free_min, free_ms);
+            free_max = std::max(free_max, free_ms);
+            ++done_reps;
+          }
+          if (done_reps == kRbReps) {
+            std::string diag;
+            const bool ok_a = plan::record_row_buffer_point(new_planner_speed_, false, bytes, alloc_min, alloc_max,
+                                                            done_reps, &diag);
+            const bool ok_f = plan::record_row_buffer_point(new_planner_speed_, true, bytes, free_min, free_max,
+                                                            done_reps, &diag);
+            if (ok_a && ok_f) {
+              ++new_planner_speed_.version;
+              rb_measured_any = true;
+              startup_rep.scopes_measured += 2;
+              if (opt_.verbose) {
+                log::info("flyx: measured own_row_buffers(%d rows, %.1f MiB): alloc=[%.2f, %.2f] ms free=[%.2f, %.2f] ms",
+                          tgt.rows, bytes / 1048576.0, alloc_min, alloc_max, free_min, free_max);
+              }
+            }
+          } else {
+            startup_rep.scopes_skipped_for_vram.push_back("own_row_buffers(" + std::to_string(tgt.rows) + ")");
+            break;  // wider temporary buffers require even more VRAM
+          }
+        }
+        if (rb_measured_any) {
+          startup_rep.startup_measurement_ms += std::max(0.0, os::now_ms() - rb_t0);
+          if (!step4_cache_dir_.empty()) {
+            const std::string model_key = exec::model_startup_cache_key(step4_cache_id_);
+            (void)exec::save_model_startup_measurements(step4_cache_dir_, model_key, new_planner_speed_, nullptr);
+          }
+        }
+      }
+    }
+
     if (step4_plan_trace_ && step4_plan_trace_->enabled()) {
       exec::StartupTraceRecord srec;
       srec.startup_measurement_ms = startup_rep.startup_measurement_ms;

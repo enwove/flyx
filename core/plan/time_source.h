@@ -112,6 +112,11 @@ class TimeSource {
   TransferBound residency_change_ms(ResidencySeries::Direction direction, double bytes,
                                     bool collect_basis = true) const;
 
+  // Measured temporary own_row_buffers lifecycle (plan_lower(temporary=1) alloc and
+  // plan_free release), keyed by workspace_bytes.
+  TransferBound row_buffer_alloc_ms(double bytes, bool collect_basis = true) const;
+  TransferBound row_buffer_free_ms(double bytes, bool collect_basis = true) const;
+
   // Measured CUDA graph capture fixed cost (TimeCountedBy::measurement checked).
   TransferBound graph_capture_ms(bool collect_basis = true) const;
 
@@ -184,6 +189,8 @@ class TimeSource {
   // Per-direction residency indexes, precomputed once (Fix-2 validated):
   // the two-rule evaluator runs over these, exactly as for kernel series.
   std::vector<std::pair<ResidencySeries::Direction, LogicalMeasurementSeries>> residency_index_;
+  std::optional<LogicalMeasurementSeries> row_buffer_alloc_index_;
+  std::optional<LogicalMeasurementSeries> row_buffer_free_index_;
 };
 
 }  // namespace flyx::plan

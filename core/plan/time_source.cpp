@@ -436,13 +436,13 @@ TimeSource::TimeSource(const SpeedTable& speed, BatchKind kind) : speed_(&speed)
   // Residency indexes: one single-entry table per direction, so the scope can
   // never collide with a transfer series; Fix-2 validation and the two-rule
   // evaluator then run exactly as for kernel/transfer series.
-  for (const auto& series : speed.residency_series) {
+  auto build_bytes_series = [kind](const std::vector<ResidencySeries::Point>& pts) -> LogicalMeasurementSeries {
     MeasurementSeries entry;
     entry.varies = MeasurementSeries::Varies::bytes;
     entry.batch = kind;
     entry.device = interfaces::WorkStage::Device::host_ram_stage;
     entry.host_memory_class = HostMemoryClass::pinned;
-    for (const auto& p : series.points) {
+    for (const auto& p : pts) {
       MeasurementSeries::Point pt;
       pt.bytes = p.bytes;
       pt.work = p.bytes;
@@ -454,11 +454,16 @@ TimeSource::TimeSource(const SpeedTable& speed, BatchKind kind) : speed_(&speed)
     SpeedTable one;
     one.measurement_series.push_back(std::move(entry));
     std::vector<LogicalMeasurementSeries> idx = build_measurement_series_index(one);
-    if (!idx.empty())
-      residency_index_.emplace_back(series.direction, std::move(idx.front()));
-    else {
-      residency_index_.emplace_back(series.direction, LogicalMeasurementSeries{});
-    }
+    return idx.empty() ? LogicalMeasurementSeries{} : std::move(idx.front());
+  };
+  for (const auto& series : speed.residency_series) {
+    residency_index_.emplace_back(series.direction, build_bytes_series(series.points));
+  }
+  if (!speed.row_buffer_alloc_points.empty()) {
+    row_buffer_alloc_index_ = build_bytes_series(speed.row_buffer_alloc_points);
+  }
+  if (!speed.row_buffer_free_points.empty()) {
+    row_buffer_free_index_ = build_bytes_series(speed.row_buffer_free_points);
   }
 }
 
@@ -825,6 +830,68 @@ TransferBound TimeSource::residency_change_ms(ResidencySeries::Direction directi
   if (!b.ok) {
     out.missing = std::string("unmeasured scope: residency_change_ms ") + name +
                   " series has no boundable point for these bytes (need sample_count >= 2)";
+    return out;
+  }
+  out.ok = true;
+  out.ms = b.bound_ms;
+  out.noise_ms = b.noise_ms;
+  out.sample_count = b.sample_count;
+  out.seg_w_lo = b.seg_w_lo;
+  out.seg_w_hi = b.seg_w_hi;
+  if (collect_basis) out.basis = b.basis;
+  return out;
+}
+
+TransferBound TimeSource::row_buffer_alloc_ms(double bytes, bool collect_basis) const {
+  TransferBound out;
+  if (!(bytes > 0) || !std::isfinite(bytes)) {
+    if (bytes == 0) {
+      out.ok = true;
+      out.ms = 0;
+      return out;
+    }
+    out.missing = "unmeasured scope: non-positive or non-finite row_buffer_alloc bytes";
+    return out;
+  }
+  if (!row_buffer_alloc_index_) {
+    out.missing = "unmeasured scope: row_buffer_alloc_ms has no measured series";
+    return out;
+  }
+  const TwoRuleSeriesBound b = evaluate_two_rule_series_bound(*row_buffer_alloc_index_, bytes, collect_basis);
+  if (!b.ok) {
+    out.missing =
+        "unmeasured scope: row_buffer_alloc_ms series has no boundable point for these bytes (need sample_count >= 2)";
+    return out;
+  }
+  out.ok = true;
+  out.ms = b.bound_ms;
+  out.noise_ms = b.noise_ms;
+  out.sample_count = b.sample_count;
+  out.seg_w_lo = b.seg_w_lo;
+  out.seg_w_hi = b.seg_w_hi;
+  if (collect_basis) out.basis = b.basis;
+  return out;
+}
+
+TransferBound TimeSource::row_buffer_free_ms(double bytes, bool collect_basis) const {
+  TransferBound out;
+  if (!(bytes > 0) || !std::isfinite(bytes)) {
+    if (bytes == 0) {
+      out.ok = true;
+      out.ms = 0;
+      return out;
+    }
+    out.missing = "unmeasured scope: non-positive or non-finite row_buffer_free bytes";
+    return out;
+  }
+  if (!row_buffer_free_index_) {
+    out.missing = "unmeasured scope: row_buffer_free_ms has no measured series";
+    return out;
+  }
+  const TwoRuleSeriesBound b = evaluate_two_rule_series_bound(*row_buffer_free_index_, bytes, collect_basis);
+  if (!b.ok) {
+    out.missing =
+        "unmeasured scope: row_buffer_free_ms series has no boundable point for these bytes (need sample_count >= 2)";
     return out;
   }
   out.ok = true;
