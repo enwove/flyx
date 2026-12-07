@@ -23,6 +23,195 @@ constexpr size_t kMaxAffinePieces = 48;
 constexpr int kMaxResiduePrefixCtx = 8192;
 constexpr int kMaxInlineNonAffineSlice = 64;
 
+double sum_int_range64(int64_t lo, int64_t hi) noexcept {
+  if (hi < lo) return 0.0;
+  const int64_t n = hi - lo + 1;
+  return 0.5 * double(n) * double(lo + hi);
+}
+
+double accum_gqa_pairs_gpu_only(int64_t p, int64_t r, int64_t sw) noexcept {
+  if (r <= 0) return 0.0;
+  const int64_t A = p + 1;
+  const int64_t B = p + r;
+  if (sw <= 0 || B <= sw) return sum_int_range64(A, B);
+  if (A >= sw) return double(r) * double(sw);
+  return sum_int_range64(A, sw - 1) + double(B - sw + 1) * double(sw);
+}
+
+bool eval_fused_fast_profile(const FusedFastProfile& fast, const TimeSource& ts, int cpu_threads,
+                             const WorkKey& key, const BakedState& baked, double& pass_ms_out,
+                             double& noise_ms_out, bool& proven_out) noexcept {
+  if (!fast.valid || key.requests.empty()) return false;
+  for (const auto& req : key.requests) {
+    if (req.rows <= 0 || req.context_length < 0) return false;
+  }
+  double total_ms = fast.fixed_ms;
+  double total_noise = fast.fixed_noise_ms;
+  bool all_proven = fast.all_proven;
+  bool has_est = fast.has_estimates;
+  const int r = key.rows;
+  for (const auto& term : fast.attn_terms) {
+    double gpu_pairs = 0.0;
+    for (const auto& req : key.requests) {
+      if (req.context_length + int64_t(req.rows) > int64_t(term.min_dev_pos)) return false;
+      gpu_pairs += accum_gqa_pairs_gpu_only(req.context_length, req.rows, term.sliding_window);
+    }
+    const double axis = gpu_pairs * term.flops_per_pair;
+    const StageBound sb =
+        ts.stage_ms_by_bucket_index(term.bucket_index, term.template_stage, axis, cpu_threads, r, 0, r, false);
+    if (!sb.ok || !(sb.ms > 0.0)) return false;
+    if (sb.sample_count < 2) has_est = true;
+    for (int i = 0; i < term.layer_count; ++i) {
+      total_ms += sb.ms;
+      total_noise += sb.noise_ms;
+    }
+  }
+  (void)baked;
+  pass_ms_out = total_ms;
+  noise_ms_out = total_noise;
+  proven_out = all_proven && !has_est;
+  return true;
+}
+
+void build_fused_candidate_cache(const BakedState& baked, const PassPricer& bp, const MoveCost& bm,
+                                 const QuotedCandidate* qc,
+                                 std::span<const interfaces::LayerPlacementInput> layer_inputs,
+                                 FusedCandidateEntry& entry, size_t& max_stages_out, bool build_fast_profile) {
+  const int n_layers = int(baked.residency.size());
+  const int r = entry.plan.rows_per_pass;
+  if (n_layers <= 0 || baked.session_kv_layouts.empty() || r < 1 || r > FLYX_MAX_ROWS) return;
+
+  std::vector<int> min_dev_per_layer(size_t(n_layers), std::numeric_limits<int>::max());
+  bool any_mirror = false;
+  for (size_t s = 0; s < baked.session_kv_layouts.size(); ++s) {
+    const auto& kv = baked.session_kv_layouts[s];
+    for (int l = 0; l < n_layers; ++l) {
+      const int dp = (size_t(l) < kv.size()) ? kv[size_t(l)] : 0;
+      min_dev_per_layer[size_t(l)] = std::min(min_dev_per_layer[size_t(l)], dp);
+      if (s < baked.session_kv_mirror_to_host.size() && size_t(l) < baked.session_kv_mirror_to_host[s].size() &&
+          baked.session_kv_mirror_to_host[s][size_t(l)]) {
+        any_mirror = true;
+      }
+    }
+  }
+  int min_pos_dev = std::numeric_limits<int>::max();
+  for (int dp : min_dev_per_layer) {
+    if (dp > 0) min_pos_dev = std::min(min_pos_dev, dp);
+  }
+  if (min_pos_dev == std::numeric_limits<int>::max()) min_pos_dev = 0;
+
+  std::vector<interfaces::LayerWork> lw_0, lw_hi;
+  RequestShape req_0{0, r, 0};
+  PassShape ps_0{0, r, WorkPhase::decode, 0, std::span<const RequestShape>(&req_0, 1)};
+  const int hi_ctx = std::max(0, min_pos_dev - r);
+  RequestShape req_hi{hi_ctx, r, 0};
+  PassShape ps_hi{0, r, WorkPhase::decode, 0, std::span<const RequestShape>(&req_hi, 1)};
+  if (!bp.build_single_pass_work(entry.plan, ps_0, qc, lw_0, nullptr, nullptr)) return;
+  if (!bp.build_single_pass_work(entry.plan, ps_hi, qc, lw_hi, nullptr, nullptr)) return;
+  for (const auto& lw : lw_0) max_stages_out = std::max(max_stages_out, lw.stages.size());
+  for (const auto& lw : lw_hi) max_stages_out = std::max(max_stages_out, lw.stages.size());
+
+  bp.build_cached_program_layout(entry.plan, layer_inputs, entry.placement_id, lw_0, lw_hi, entry.class_cache);
+  if (!build_fast_profile || !entry.class_cache.valid || entry.class_cache.has_any_measured_blocks || any_mirror) {
+    return;
+  }
+  if (qc) {
+    for (const auto& t : qc->independent_transfers) {
+      if (t.applies && t.bytes > 0 && t.phase == MemoryNeeded::CandidateQuote::Phase::decode) return;
+    }
+  }
+  for (const auto& li : layer_inputs) {
+    if (li.write_kv_to_host || li.has_host_kv_copy || li.cpu_kv_begin != li.cpu_kv_end || li.stream_weights) return;
+  }
+
+  FusedFastProfile fp;
+  fp.valid = true;
+  for (size_t c = 0; c < entry.class_cache.classes.size(); ++c) {
+    const auto& cls = entry.class_cache.classes[c];
+    const int rep = cls.representative_layer;
+    const auto& a = lw_0[size_t(rep)];
+    const auto& b = lw_hi[size_t(rep)];
+    if (!a.valid || !b.valid || a.stages.size() != b.stages.size() ||
+        a.routing_counted_by == interfaces::BytesCountedBy::estimate ||
+        b.routing_counted_by == interfaces::BytesCountedBy::estimate ||
+        a.access_pattern_counted_by == interfaces::BytesCountedBy::estimate ||
+        b.access_pattern_counted_by == interfaces::BytesCountedBy::estimate ||
+        a.cpu_attention_pairs != 0.0 || b.cpu_attention_pairs != 0.0) {
+      return;
+    }
+    double c_fixed_ms = 0.0;
+    double c_fixed_noise = 0.0;
+    for (size_t si = 0; si < a.stages.size(); ++si) {
+      const auto& s0 = a.stages[si];
+      const auto& s1 = b.stages[si];
+      if (s0.device != interfaces::WorkStage::Device::gpu || s0.waits_for_weight_buffer ||
+          s0.releases_weight_buffer || s0.is_expert_hold_upload || s0.releases_expert_hold ||
+          s0.needs_host_bounce || s0.needs_sync || s0.dims.qsa_keep > 0) {
+        return;
+      }
+      if (s1.device != s0.device || s1.kernel != s0.kernel || s1.precision != s0.precision || !(s1.dims == s0.dims)) {
+        return;
+      }
+      const double w0 = stage_work(s0);
+      const double w1 = stage_work(s1);
+      int32_t b_idx = cls.find_bucket_index(s0);
+      if (b_idx < 0) b_idx = bp.time_source().resolve_stage_bucket_index(s0, baked.cpu_threads);
+      if (std::fabs(w0 - w1) <= 1e-9 && std::fabs(s0.bytes - s1.bytes) <= 1e-9 &&
+          std::fabs(s0.flops - s1.flops) <= 1e-9) {
+        if (!(w0 > 0.0)) continue;
+        const StageBound sb =
+            bp.time_source().stage_ms_by_bucket_index(b_idx, s0, w0, baked.cpu_threads, r, 0, r, false);
+        if (!sb.ok) {
+          if (s0.stage_id == "kv_writeback" && s0.kernel.empty() && !(s0.flops > 0.0)) continue;
+          return;
+        }
+        if ((s0.bytes > 0 || s0.flops > 0) && !(sb.ms > 0.0)) return;
+        if (sb.sample_count < 2) fp.has_estimates = true;
+        c_fixed_ms += sb.ms;
+        c_fixed_noise += sb.noise_ms;
+      } else if (s0.stage_id == "attn_gpu" && a.gpu_attention_pairs > 0.0 && b.gpu_attention_pairs > 0.0 &&
+                 s0.flops > 0.0 && s1.flops > 0.0 && b_idx >= 0) {
+        const double fpp0 = s0.flops / a.gpu_attention_pairs;
+        const double fpp1 = s1.flops / b.gpu_attention_pairs;
+        if (std::fabs(fpp0 - fpp1) > 1e-6 * std::max(1.0, fpp0)) return;
+        FusedAttnTerm term;
+        term.layer_count = cls.layer_count;
+        term.bucket_index = b_idx;
+        term.sliding_window = s0.dims.sliding_window;
+        term.min_dev_pos = min_dev_per_layer[size_t(rep)];
+        term.flops_per_pair = fpp0;
+        term.template_stage = s0;
+        fp.attn_terms.push_back(std::move(term));
+      } else {
+        return;
+      }
+    }
+    for (int k = 0; k < cls.layer_count; ++k) {
+      fp.fixed_ms += c_fixed_ms;
+      fp.fixed_noise_ms += c_fixed_noise;
+    }
+  }
+
+  // Self-verify exact parity against price_detailed on BOTH boundary points.
+  PassPricerScratch ver_sc;
+  ver_sc.reserve(1, size_t(n_layers), 0, std::max<size_t>(16, max_stages_out), 1);
+  std::vector<PassShape> ver_pbuf;
+  for (int test_ctx : {0, hi_ctx}) {
+    RequestShape rq{test_ctx, r, 0};
+    WorkKey wk = make_work_key(std::span<const RequestShape>(&rq, 1));
+    const UnitPriceBreakdown ref = price_detailed(baked, entry.plan, wk, bp, bm, baked.split_rules, false, qc,
+                                                  &ver_sc, &ver_pbuf, &entry.move, layer_inputs, &entry.placement_id);
+    double f_pass = 0.0, f_noise = 0.0;
+    bool f_prov = false;
+    if (!ref.total.ok || !eval_fused_fast_profile(fp, bp.time_source(), baked.cpu_threads, wk, baked, f_pass, f_noise,
+                                                  f_prov) ||
+        f_prov != ref.total.proven || std::fabs(f_pass - ref.pass_ms) > 1e-9 * std::max(1.0, ref.pass_ms)) {
+      return;
+    }
+  }
+  entry.fast = std::move(fp);
+}
+
 bool has_cached_graph_shape(const BakedState& baked, const OffloadPlan& target) {
   for (const auto& p : baked.cached_graph_plans) {
     if (p.experts_per_layer == target.experts_per_layer && p.rows_per_pass == target.rows_per_pass &&
@@ -120,9 +309,11 @@ bool layer_inputs_equivalent(const interfaces::LayerPlacementInput& a, const int
 std::string build_layer_signature_key(const interfaces::LayerWork& lw, const interfaces::LayerPlacementInput& in,
                                       const LayerStatic& st, std::vector<std::string>* scopes_out) {
   std::string key;
-  key.reserve(256);
+  key.reserve(384);
   key += "exp=" + std::to_string(st.experts) + ";tk=" + std::to_string(st.top_k) +
          ";res=" + std::to_string(in.gpu_experts.size()) +
+         ";gkv=" + std::to_string(in.gpu_kv_positions) +
+         ";ckv=" + std::to_string(in.cpu_kv_begin) + ":" + std::to_string(in.cpu_kv_end) +
          ";cp=" + std::to_string(int(in.cold_path)) + ";cm=" + std::to_string(int(in.cold_access_mode)) +
          ";sw=" + std::to_string(in.stream_weights ? 1 : 0) +
          ";wd=" + std::to_string(in.weight_on_disk ? 1 : 0) +
@@ -132,11 +323,19 @@ std::string build_layer_signature_key(const interfaces::LayerWork& lw, const int
          ";hl=" + std::to_string(in.has_head_last_only ? 1 : 0) + "|";
   if (scopes_out) scopes_out->clear();
   for (const auto& s : lw.stages) {
-    char buf[192];
-    std::snprintf(buf, sizeof(buf), "%s:%s:%d:%d:%d:%d:%d:%d:%d;",
-                  s.stage_id.c_str(), s.kernel.c_str(), int(s.device), int(s.precision),
-                  s.dims.hidden, s.dims.n_heads, s.dims.sliding_window,
-                  s.dims.recurrent ? 1 : 0, s.reads_prior_pass_kv ? 1 : 0);
+    char buf[512];
+    std::snprintf(
+        buf, sizeof(buf),
+        "%s:%s:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%.0f:%.0f:%.0f:%.0f:%.0f:%.0f:%.0f:%.0f:%.0f:%.0f:%.0f:%.0f:%.0f;",
+        s.stage_id.c_str(), s.kernel.c_str(), int(s.device), int(s.precision),
+        s.dims.hidden, s.dims.inter, s.dims.n_heads, s.dims.n_kv, s.dims.head_dim,
+        s.dims.sliding_window, s.dims.recurrent ? 1 : 0, s.dims.gdn_nk, s.dims.gdn_nv,
+        s.dims.gdn_dk, s.dims.gdn_dv, s.dims.gdn_conv, s.dims.n_experts,
+        s.reads_prior_pass_kv ? 1 : 0, s.bytes,
+        s.dims.attn_qkv_bytes, s.dims.attn_o_bytes, s.dims.attn_index_bytes,
+        s.dims.dense_ffn_bytes, s.dims.moe_router_bytes, s.dims.moe_expert_one_bytes,
+        s.dims.moe_shared_bytes, s.dims.gdn_proj_bytes, s.dims.gdn_conv_bytes,
+        s.dims.gdn_out_bytes, s.dims.hc_mix_bytes, s.dims.ple_bytes);
     key += buf;
     if (scopes_out) {
       std::string sc = (s.kernel.empty() ? s.stage_id : s.kernel) + "/" + device_name(s.device) + "/" +
@@ -1023,8 +1222,10 @@ PickedPlan pick_fused_decode_plan(const PlanPrices& prices, const WorkKey& key, 
 
   const BakedState& baked = prices.baked;
   const PassRules& rules = baked.split_rules;
+  const PassPricer& pricer = *prices.lookup_pricer;
   double best_stay_ms = std::numeric_limits<double>::infinity();
   bool any_feasible_unpriced = false;
+  bool any_used_compiled = false;
 
   auto eval_entry = [&](const FusedCandidateEntry& entry, bool is_move) {
     ++scratch.steps_taken;
@@ -1048,6 +1249,29 @@ PickedPlan pick_fused_decode_plan(const PlanPrices& prices, const WorkKey& key, 
       scratch.evaluated.push_back(ev);
       return;
     }
+    double f_pass_ms = 0.0, f_noise_ms = 0.0;
+    bool f_proven = false;
+    if (!prices.domain.plain_mode && entry.fast.valid &&
+        eval_fused_fast_profile(entry.fast, pricer.time_source(), baked.cpu_threads, key, baked, f_pass_ms, f_noise_ms,
+                                f_proven)) {
+      any_used_compiled = true;
+      ev.move_out_ms = entry.move.move_out_ms;
+      ev.pass_ms = f_pass_ms;
+      ev.move_back_ms = entry.move.move_back_ms;
+      ev.total_ms = entry.move.move_out_ms + f_pass_ms + entry.move.move_back_ms;
+      ev.noise_ms = entry.move.move_out_noise_ms + f_noise_ms + entry.move.move_back_noise_ms;
+      ev.ok = f_proven;
+      if (!ev.ok) {
+        ev.feasible_unpriced = true;
+        ev.missing = "unproven compiled fused pass cost";
+        any_feasible_unpriced = true;
+      } else if (!is_move && ev.total_ms < best_stay_ms) {
+        best_stay_ms = ev.total_ms;
+      }
+      scratch.evaluated.push_back(ev);
+      return;
+    }
+
     const QuotedCandidate* qc =
         (prices.has_quoted_candidates && entry.source_candidate_index >= 0 &&
          size_t(entry.source_candidate_index) < prices.candidates.size())
@@ -1059,18 +1283,45 @@ PickedPlan pick_fused_decode_plan(const PlanPrices& prices, const WorkKey& key, 
             ? std::span<const interfaces::LayerPlacementInput>(
                   prices.raw_layer_inputs[size_t(entry.source_candidate_index)])
             : std::span<const interfaces::LayerPlacementInput>{};
-    const UnitPriceBreakdown b = price_detailed(
-        baked, entry.plan, key, *prices.lookup_pricer, *prices.lookup_moves, rules, /*collect_bounds=*/false, qc,
-        &scratch.pricing, &scratch.passes.passes, &entry.move, pre_in, &entry.placement_id);
-    ev.move_out_ms = b.move_out_ms;
-    ev.pass_ms = b.pass_ms;
-    ev.move_back_ms = b.move_back_ms;
-    ev.total_ms = b.total.ms;
-    ev.noise_ms = b.total.noise_ms;
-    ev.ok = b.total.ok && b.total.proven;
+
+    const int eff_w = effective_width(entry.plan.rows_per_pass, rules);
+    if (eff_w < key.rows) {
+      ev.feasible_unpriced = true;
+      ev.missing = "unmeasured scope: split_passes refuses fused_decode candidate with rows_per_pass < R";
+      any_feasible_unpriced = true;
+      scratch.evaluated.push_back(ev);
+      return;
+    }
+    if (scratch.passes.passes.size() != 1) scratch.passes.passes.resize(1);
+    PassShape& fp = scratch.passes.passes[0];
+    fp.context_pos = 0;
+    fp.rows = key.rows;
+    fp.phase = WorkPhase::decode;
+    fp.group_id = 0;
+    fp.requests = key.requests;
+    const std::span<const PassShape> pspan(&fp, 1);
+    const PricedTime pt = pricer.passes_time(entry.plan, pspan, nullptr, qc, &scratch.pricing, pre_in,
+                                             &entry.placement_id, &entry.class_cache);
+    double ind_ms = 0.0;
+    std::string ind_missing;
+    const bool ind_ok =
+        pt.ok && price_independent_transfers(qc, pspan, BatchKind::fused_decode, pricer.time_source(), false, &ind_ms,
+                                             &ind_missing);
+    ev.move_out_ms = entry.move.move_out_ms;
+    ev.pass_ms = pt.ms + ind_ms;
+    ev.move_back_ms = entry.move.move_back_ms;
+    ev.total_ms = entry.move.move_out_ms + ev.pass_ms + entry.move.move_back_ms;
+    ev.noise_ms = entry.move.move_out_noise_ms + pt.noise_ms + entry.move.move_back_noise_ms;
+    ev.ok = pt.ok && pt.proven && ind_ok;
     if (!ev.ok) {
       ev.feasible_unpriced = true;
-      ev.missing = b.total.missing.empty() ? "unproven move or pass cost" : b.total.missing;
+      if (!pt.ok) {
+        ev.missing = pt.missing.empty() ? "unproven pass cost" : pt.missing;
+      } else if (!ind_ok) {
+        ev.missing = ind_missing.empty() ? "unproven transfer cost" : ind_missing;
+      } else {
+        ev.missing = pt.missing.empty() ? "unproven move or pass cost" : pt.missing;
+      }
       any_feasible_unpriced = true;
     } else if (!is_move && ev.total_ms < best_stay_ms) {
       best_stay_ms = ev.total_ms;
@@ -1121,6 +1372,7 @@ PickedPlan pick_fused_decode_plan(const PlanPrices& prices, const WorkKey& key, 
   scratch.picked_pass_ms = win.pass_ms;
   scratch.picked_move_back_ms = win.move_back_ms;
   scratch.picked_noise_ms = win.noise_ms;
+  scratch.picked_compiled = any_used_compiled;
   return make_picked_plan(prices, win.plan, win.candidate_index, opt);
 }
 
@@ -1441,6 +1693,9 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
       entry.placement_id = raw_pkeys[i];
       entry.move = raw_moves[i];
       if (!entry.move.ok && first_missing.empty()) first_missing = raw_move_err[i];
+      const QuotedCandidate* qp = out.has_quoted_candidates ? &out.candidates[i] : nullptr;
+      build_fused_candidate_cache(out.baked, bp, bm, qp, out.raw_layer_inputs[i], entry,
+                                  out.scratch_max_stages_per_layer, /*build_fast_profile=*/!domain.plain_mode);
       if (is_stay) {
         out.fused_stay_by_rows[size_t(r)].push_back(std::move(entry));
       } else {
@@ -1500,6 +1755,7 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
   // residency, graph state, and moves are equal over the whole domain.
   std::vector<std::vector<interfaces::LayerWork>> probe_lw_1(quoted.size());
   std::vector<std::vector<interfaces::LayerWork>> probe_lw_w(quoted.size());
+  std::vector<int> probe_lw_w_rows(quoted.size(), 0);
   std::vector<bool> probe_lw_ok(quoted.size(), false);
   for (size_t i = 0; i < quoted.size(); ++i) {
     const QuotedCandidate* qp = out.has_quoted_candidates ? &out.candidates[i] : nullptr;
@@ -1508,6 +1764,7 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
     PassShape ps1{0, 1, WorkPhase::decode, 0, {}};
     bool ok1 = bp.build_single_pass_work(quoted[i].plan, ps1, qp, probe_lw_1[i], nullptr, nullptr);
     const int w_chk = std::min(eff_w, std::min(domain.rows_max, domain.ctx_max));
+    probe_lw_w_rows[i] = w_chk;
     PassShape psw{0, w_chk, (w_chk <= FLYX_MAX_ROWS ? WorkPhase::decode : WorkPhase::prefill), 0, {}};
     bool okw = (w_chk == 1) ? ok1 : bp.build_single_pass_work(quoted[i].plan, psw, qp, probe_lw_w[i], nullptr, nullptr);
     probe_lw_ok[i] = ok1 && okw;
@@ -1632,26 +1889,24 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
       prog.layer_signature_class.assign(size_t(n_layers), -1);
       if (probe_lw_ok[size_t(mc.canonical_index)]) {
         const auto& lws = probe_lw_1[size_t(mc.canonical_index)];
-        std::unordered_map<std::string, int> sig_map;
-        for (int l = 0; l < n_layers && size_t(l) < lws.size(); ++l) {
-          const LayerStatic st = (size_t(l) < out.baked.layer_static.size()) ? out.baked.layer_static[size_t(l)]
-                                                                             : LayerStatic{};
-          std::vector<std::string> scopes;
-          const std::string skey = build_layer_signature_key(lws[size_t(l)], mc.layer_inputs[size_t(l)], st, &scopes);
-          auto it = sig_map.find(skey);
-          if (it != sig_map.end()) {
-            prog.layer_signature_class[size_t(l)] = it->second;
-            prog.classes[size_t(it->second)].layer_count += 1;
-          } else {
-            const int cid = int(prog.classes.size());
-            sig_map.emplace(skey, cid);
-            prog.layer_signature_class[size_t(l)] = cid;
+        const int w_r = probe_lw_w_rows[size_t(mc.canonical_index)];
+        const auto& lww = (w_r == 1) ? lws : probe_lw_w[size_t(mc.canonical_index)];
+        bp.build_cached_program_layout(mc.plan, mc.layer_inputs, mc.placement_id, lws, lww, prog.class_cache, w_r);
+        if (prog.class_cache.valid && prog.class_cache.layer_to_class.size() == size_t(n_layers)) {
+          prog.layer_signature_class = prog.class_cache.layer_to_class;
+          for (size_t ci = 0; ci < prog.class_cache.classes.size(); ++ci) {
+            const auto& grp = prog.class_cache.classes[ci];
+            const int rep_l = grp.representative_layer;
+            const LayerStatic st_rep =
+                (size_t(rep_l) < out.baked.layer_static.size()) ? out.baked.layer_static[size_t(rep_l)] : LayerStatic{};
             ExecutionSignatureClass cls;
-            cls.class_id = cid;
-            cls.representative_layer = l;
-            cls.layer_count = 1;
-            cls.summary = skey;
-            cls.leaf_scopes = std::move(scopes);
+            cls.class_id = int(ci);
+            cls.representative_layer = rep_l;
+            cls.layer_count = grp.layer_count;
+            if (size_t(rep_l) < lws.size() && size_t(rep_l) < mc.layer_inputs.size()) {
+              cls.summary = build_layer_signature_key(lws[size_t(rep_l)], mc.layer_inputs[size_t(rep_l)], st_rep,
+                                                      &cls.leaf_scopes);
+            }
             prog.classes.push_back(std::move(cls));
           }
         }
@@ -1660,56 +1915,57 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
     }
   }
 
-  // Build Steps 3, 4, 5: In plain_mode ("Run first" seam), skip compiled width profiles,
-  // certificates, and tail coverage tables; lookup replays each pass directly (<=16 1-by-1, >16 sampled).
+  // Build Steps 3, 4, 5: Compile hot_decode_profiles when !plain_mode OR compile_hot_decode,
+  // while skipping wide width_profiles / tail_coverage whenever domain.plain_mode is true.
   const int max_hot_u = std::min({domain.rows_max, domain.ctx_max, FLYX_MAX_ROWS});
   bool any_direct_multi_pass = false;
-  if (!domain.plain_mode) {
-  for (size_t pid = 0; pid < out.programs.size(); ++pid) {
-    auto& prog = out.programs[pid];
-    const auto& rep = out.merged_candidates[size_t(program_rep_merged[pid])];
-    const QuotedCandidate* qp = out.has_quoted_candidates ? &out.candidates[size_t(rep.canonical_index)] : nullptr;
+  const bool compile_decode = (!domain.plain_mode || domain.compile_hot_decode);
+  const bool compile_prefill = !domain.plain_mode;
+  if (compile_decode) {
+    for (size_t pid = 0; pid < out.programs.size(); ++pid) {
+      auto& prog = out.programs[pid];
+      const auto& rep = out.merged_candidates[size_t(program_rep_merged[pid])];
+      const QuotedCandidate* qp = out.has_quoted_candidates ? &out.candidates[size_t(rep.canonical_index)] : nullptr;
 
-    // Collect every full width w used by any merged candidate sharing this program.
-    std::vector<int> full_widths;
-    for (const auto& mc : out.merged_candidates) {
-      if (mc.program_id == int(pid)) {
-        const int w = std::min(mc.effective_w, domain.ctx_max);
-        if (w >= 1) full_widths.push_back(w);
+      std::vector<int> full_widths;
+      for (const auto& mc : out.merged_candidates) {
+        if (mc.program_id == int(pid)) {
+          const int w = std::min(mc.effective_w, domain.ctx_max);
+          if (w >= 1) full_widths.push_back(w);
+        }
+      }
+      std::sort(full_widths.begin(), full_widths.end());
+      full_widths.erase(std::unique(full_widths.begin(), full_widths.end()), full_widths.end());
+
+      // Hot scalar profiles for decode widths u = 1 .. max_hot_u (single-pass units!).
+      for (int u = 1; u <= max_hot_u; ++u) {
+        const bool compile_u = (domain.ctx_max <= 4096) || u == 1 || u == 2 || u == 4 || u == 8 || u == 16 ||
+                               std::find(full_widths.begin(), full_widths.end(), u) != full_widths.end();
+        if (!compile_u) continue;
+        prog.hot_decode_profiles[size_t(u)] = compile_width_profile(
+            rep.plan, qp, rep.layer_inputs, rep.placement_id, bp, out.baked, u, domain.ctx_max,
+            /*allow_multi_pass_scalar=*/false, build_sc);
+      }
+
+      if (compile_prefill) {
+        // Full-width run profiles (multi-pass safe: checks self-containedness and layer_by_layer).
+        for (int w : full_widths) {
+          CompiledWidthProfile wp = compile_width_profile(
+              rep.plan, qp, rep.layer_inputs, rep.placement_id, bp, out.baked, w, domain.ctx_max,
+              /*allow_multi_pass_scalar=*/true, build_sc);
+          if (wp.is_coupled) {
+            prog.is_fenced_scalar = false;
+            any_direct_multi_pass = true;
+          }
+          prog.width_profiles.push_back(std::move(wp));
+        }
+
+        // Step 5: Declare tail coverage per reachable width segment.
+        prog.tail_coverage = compute_tail_coverage(
+            rep.plan, qp, rep.layer_inputs, rep.placement_id, bp, domain.rows_max, domain.ctx_max, build_sc);
       }
     }
-    std::sort(full_widths.begin(), full_widths.end());
-    full_widths.erase(std::unique(full_widths.begin(), full_widths.end()), full_widths.end());
-
-    // Hot scalar profiles for decode widths u = 1 .. max_hot_u (single-pass units!).
-    // On wide real domains (> 4096 ctx), precompile standard decode widths {1,2,4,8,16}
-    // plus any candidate width <= FLYX_MAX_ROWS; other decode widths evaluate 1 pass directly.
-    for (int u = 1; u <= max_hot_u; ++u) {
-      const bool compile_u = (domain.ctx_max <= 4096) || u == 1 || u == 2 || u == 4 || u == 8 || u == 16 ||
-                             std::find(full_widths.begin(), full_widths.end(), u) != full_widths.end();
-      if (!compile_u) continue;
-      prog.hot_decode_profiles[size_t(u)] = compile_width_profile(
-          rep.plan, qp, rep.layer_inputs, rep.placement_id, bp, out.baked, u, domain.ctx_max,
-          /*allow_multi_pass_scalar=*/false, build_sc);
-    }
-
-    // Full-width run profiles (multi-pass safe: checks self-containedness and layer_by_layer).
-    for (int w : full_widths) {
-      CompiledWidthProfile wp = compile_width_profile(
-          rep.plan, qp, rep.layer_inputs, rep.placement_id, bp, out.baked, w, domain.ctx_max,
-          /*allow_multi_pass_scalar=*/true, build_sc);
-      if (wp.is_coupled) {
-        prog.is_fenced_scalar = false;
-        any_direct_multi_pass = true;
-      }
-      prog.width_profiles.push_back(std::move(wp));
-    }
-
-    // Step 5: Declare tail coverage per reachable width segment.
-    prog.tail_coverage = compute_tail_coverage(
-        rep.plan, qp, rep.layer_inputs, rep.placement_id, bp, domain.rows_max, domain.ctx_max, build_sc);
   }
-  }  // if (!domain.plain_mode)
 
   // Size lookup scratch cleanly for zero-alloc steady state.
   size_t max_passes_hint = 16;
@@ -1789,6 +2045,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
   scratch.evaluated.clear();
   scratch.priced_candidates.clear();
   scratch.split_cache_used = 0;
+  scratch.pass_geom_cache_used = 0;
   scratch.winner_split.clear();
   scratch.winner_joins.clear();
   scratch.steps_taken = 0;
@@ -1806,6 +2063,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
   scratch.winner_exposed_transfers = 0;
   scratch.winner_hidden_transfers = 0;
   scratch.picked_sampled = false;
+  scratch.picked_compiled = false;
 
   if (!prices.valid) return PickedPlan{nullptr, NoPlanReason::no_table, OptimalityStatus::none};
   if (key.kind != prices.domain.kind) {
@@ -1829,29 +2087,47 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
   const int c_pos = int(key.context_length);
   const int r_rows = key.rows;
   const bool plain_mode = prices.domain.plain_mode;
+  const bool compile_decode = !plain_mode || prices.domain.compile_hot_decode;
   const bool use_default_chooser = (prices.lookup_chooser == choose);
   const PassPricer& pricer = *prices.lookup_pricer;
 
-  // Fast hot-scalar decode path: when not in plain_mode, no cuts, align == 1, no fresh-pass split,
-  // and r_rows <= FLYX_MAX_ROWS, every candidate with effective_w >= r_rows runs
-  // ONE single pass (c_pos, r_rows), evaluated purely from its compiled HotScalarProfile.
+  // Fast hot-scalar decode path: when hot decode profiles are compiled, no cuts,
+  // no fresh-pass split, and r_rows <= FLYX_MAX_ROWS, every candidate whose
+  // alignment geometry fits ONE single pass (c_pos, r_rows) evaluates directly
+  // from its compiled hot decode profile.
+  const int rule_align = std::max(1, split_input.rules.align);
+  const int align_rem = (rule_align > 1) ? (c_pos % rule_align) : 0;
   const bool simple_single_pass_shape =
-      !plain_mode && split_input.cuts.empty() && r_rows <= FLYX_MAX_ROWS && split_input.rules.align <= 1 &&
+      compile_decode && split_input.cuts.empty() && r_rows <= FLYX_MAX_ROWS &&
       (split_input.rules.base_chunk <= 0 || split_input.rules.base_chunk >= r_rows) &&
       (split_input.rules.fresh_last < 0 ||
        int64_t(c_pos) + int64_t(r_rows) - int64_t(split_input.rules.fresh_last) <= FLYX_MAX_ROWS);
 
-  auto get_cached_split = [&](int plan_width) -> const CompressedSplit& {
+  auto get_cached_split_idx = [&](int plan_width) -> size_t {
     for (size_t i = 0; i < scratch.split_cache_used; ++i) {
-      if (scratch.split_cache[i].plan_width == plan_width) return scratch.split_cache[i].split;
+      if (scratch.split_cache[i].plan_width == plan_width) return i;
     }
     if (scratch.split_cache_used >= scratch.split_cache.size()) {
       scratch.split_cache.emplace_back();
     }
-    auto& slot = scratch.split_cache[scratch.split_cache_used++];
+    const size_t idx = scratch.split_cache_used++;
+    auto& slot = scratch.split_cache[idx];
     slot.plan_width = plan_width;
     split_passes_compressed_into(key, plan_width, split_input, slot.split);
-    return slot.split;
+    return idx;
+  };
+  auto split_runs_equal = [](const CompressedSplit& a, const CompressedSplit& b, bool check_full) {
+    if (a.runs.size() != b.runs.size()) return false;
+    for (size_t i = 0; i < a.runs.size(); ++i) {
+      const auto& x = a.runs[i];
+      const auto& y = b.runs[i];
+      if (x.start_context != y.start_context || x.width != y.width || x.count != y.count ||
+          x.group_id != y.group_id || x.phase != y.phase) {
+        return false;
+      }
+      if (check_full && x.is_full_width != y.is_full_width) return false;
+    }
+    return true;
   };
 
   double best_ms = std::numeric_limits<double>::infinity();
@@ -1890,7 +2166,10 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
     }
 
     // Fast path: 1-pass decode hot scalar profile.
-    if (simple_single_pass_shape && eff_w >= r_rows) {
+    const bool single_pass_fits =
+        simple_single_pass_shape && eff_w >= r_rows &&
+        (rule_align <= 1 || align_rem >= eff_w || align_rem + r_rows <= eff_w);
+    if (single_pass_fits) {
       const CompiledWidthProfile& hp = prog.hot_decode_profiles[size_t(r_rows)];
       const double lb = mc.move_total_ms + (hp.valid ? hp.min_pass_ms : 0.0);
       ev.lower_bound_ms = lb;
@@ -1913,7 +2192,8 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
         const QuotedCandidate* qc =
             prices.has_quoted_candidates ? &prices.candidates[size_t(mc.canonical_index)] : nullptr;
         const PricedTime pt = pricer.passes_time(mc.plan, std::span<const PassShape>(&ps, 1), nullptr, qc,
-                                                 &scratch.pricing, mc.layer_inputs, &mc.placement_id);
+                                                 &scratch.pricing, mc.layer_inputs, &mc.placement_id,
+                                                 &prog.class_cache);
         ++scratch.op_count;
         if (pt.ok && pt.proven) {
           pass_ms = pt.ms;
@@ -1941,7 +2221,8 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
           const QuotedCandidate* qc =
               prices.has_quoted_candidates ? &prices.candidates[size_t(mc.canonical_index)] : nullptr;
           const PricedTime pt = pricer.passes_time(mc.plan, std::span<const PassShape>(&ps, 1), nullptr, qc,
-                                                   &scratch.pricing, mc.layer_inputs, &mc.placement_id);
+                                                   &scratch.pricing, mc.layer_inputs, &mc.placement_id,
+                                                   &prog.class_cache);
           ev.missing = !pt.missing.empty()
                            ? pt.missing
                            : ("unmeasured scope in compiled profile (width=" + std::to_string(r_rows) +
@@ -1955,7 +2236,8 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
     }
 
     // General path: split once per distinct plan_width.
-    const CompressedSplit& split = get_cached_split(mc.plan.rows_per_pass);
+    const size_t split_idx = get_cached_split_idx(mc.plan.rows_per_pass);
+    const CompressedSplit& split = scratch.split_cache[split_idx].split;
     if (!split.valid || split.runs.empty()) {
       ev.feasible_unpriced = true;
       ev.missing = "invalid split";
@@ -2012,12 +2294,35 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
     const bool single_pass_unit = (split.total_passes == 1);
     const bool plain_layer_major = plain_mode && (mc.plan.order == interfaces::PrefillOrder::layer_by_layer);
     if ((plain_mode && !plain_layer_major) || (!plain_mode && prog.is_fenced_scalar) || single_pass_unit) {
+      const bool can_cache_geom =
+          (mc.plan.order == interfaces::PrefillOrder::pass_by_pass) && !prog.class_cache.has_any_measured_blocks &&
+          (full_wp == nullptr || full_wp->form == RunForm::direct_schedule);
+      const bool check_full = (full_wp != nullptr);
+      bool geom_hit = false;
       double total_pass_ms = 0.0;
       double total_pass_noise = 0.0;
       int exp_t = 0;
       int hid_t = 0;
       bool all_ok = true;
-      for (const auto& run : split.runs) {
+      if (can_cache_geom) {
+        for (size_t gi = 0; gi < scratch.pass_geom_cache_used; ++gi) {
+          const auto& cg = scratch.pass_geom_cache[gi];
+          if (cg.program_id != mc.program_id || cg.order != mc.plan.order || cg.cold_path != mc.plan.cold_path ||
+              cg.own_row_buffers != mc.plan.own_row_buffers || cg.check_full_flag != check_full) {
+            continue;
+          }
+          if (!split_runs_equal(split, scratch.split_cache[cg.split_cache_idx].split, check_full)) continue;
+          geom_hit = true;
+          total_pass_ms = cg.pass_ms;
+          total_pass_noise = cg.pass_noise_ms;
+          exp_t = cg.exposed_transfers;
+          hid_t = cg.hidden_transfers;
+          if (cg.sampled) ev.sampled = true;
+          break;
+        }
+      }
+      if (!geom_hit) {
+        for (const auto& run : split.runs) {
         double r_ms = 0.0;
         double r_noise = 0.0;
         int r_exp = 0, r_hid = 0;
@@ -2047,12 +2352,9 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
             add_sk(0);
             add_sk(run.count - 1);
             const int run_end_p = run.start_context + (run.count - 1) * run.width;
-            for (const auto& bp : pricer.breakpoints()) {
-              if (bp.is_rows) continue;
-              for (int c : bp.context_lengths) {
-                if (c >= run.start_context && c <= run_end_p) {
-                  add_sk((c - run.start_context + run.width / 2) / run.width);
-                }
+            for (int c : pricer.context_breakpoints()) {
+              if (c >= run.start_context && c <= run_end_p) {
+                add_sk((c - run.start_context + run.width / 2) / run.width);
               }
             }
             std::sort(sample_ks, sample_ks + n_sk);
@@ -2063,7 +2365,8 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
               const int pk = run.start_context + k * run.width;
               PassShape ps{pk, run.width, run.phase, run.group_id, {}};
               const PricedTime pt = pricer.passes_time(mc.plan, std::span<const PassShape>(&ps, 1), nullptr, qc,
-                                                       &scratch.pricing, mc.layer_inputs, &mc.placement_id);
+                                                       &scratch.pricing, mc.layer_inputs, &mc.placement_id,
+                                                       &prog.class_cache);
               ++scratch.op_count;
               if (!pt.ok || !pt.proven) {
                 ev.missing = pt.missing;
@@ -2117,7 +2420,8 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
               }
               PassShape ps{pk, run.width, run.phase, run.group_id, {}};
               const PricedTime pt = pricer.passes_time(mc.plan, std::span<const PassShape>(&ps, 1), nullptr, qc,
-                                                       &scratch.pricing, mc.layer_inputs, &mc.placement_id);
+                                                       &scratch.pricing, mc.layer_inputs, &mc.placement_id,
+                                                       &prog.class_cache);
               ++scratch.op_count;
               if (!pt.ok || !pt.proven) {
                 ev.missing = pt.missing.empty() ? "unproven pass cost" : pt.missing;
@@ -2165,8 +2469,23 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
         total_pass_noise += r_noise;
         exp_t += r_exp;
         hid_t += r_hid;
+        }
       }
       if (all_ok) {
+        if (!geom_hit && can_cache_geom && scratch.pass_geom_cache_used < scratch.pass_geom_cache.size()) {
+          auto& cg = scratch.pass_geom_cache[scratch.pass_geom_cache_used++];
+          cg.program_id = mc.program_id;
+          cg.order = mc.plan.order;
+          cg.cold_path = mc.plan.cold_path;
+          cg.own_row_buffers = mc.plan.own_row_buffers;
+          cg.check_full_flag = check_full;
+          cg.sampled = ev.sampled;
+          cg.split_cache_idx = split_idx;
+          cg.pass_ms = total_pass_ms;
+          cg.pass_noise_ms = total_pass_noise;
+          cg.exposed_transfers = exp_t;
+          cg.hidden_transfers = hid_t;
+        }
         ev.ok = true;
         ev.pass_ms = total_pass_ms;
         ev.total_ms = mc.move_total_ms + total_pass_ms;
@@ -2235,7 +2554,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
           for (size_t k = 0; k < run_len; ++k) {
             const std::span<const PassShape> grp(all_passes.data() + g0_b + k * m, m);
             const PricedTime pt = pricer.passes_time(mc.plan, grp, nullptr, qc, &scratch.pricing, mc.layer_inputs,
-                                                     &mc.placement_id);
+                                                     &mc.placement_id, &prog.class_cache);
             ++scratch.op_count;
             if (!pt.ok || !pt.proven) {
               ev.missing = pt.missing;
@@ -2260,12 +2579,9 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
           add_sk(r_cnt - 1);
           const int64_t first_c = int64_t(all_passes[g0_b].context_pos);
           const int64_t last_c = int64_t(all_passes[g0_b + size_t(r_cnt - 1) * m].context_pos);
-          for (const auto& bp : pricer.breakpoints()) {
-            if (bp.is_rows) continue;
-            for (int c : bp.context_lengths) {
-              if (int64_t(c) >= first_c && int64_t(c) <= last_c && stride_c > 0) {
-                add_sk(int((int64_t(c) - first_c + stride_c / 2) / stride_c));
-              }
+          for (int c : pricer.context_breakpoints()) {
+            if (int64_t(c) >= first_c && int64_t(c) <= last_c && stride_c > 0) {
+              add_sk(int((int64_t(c) - first_c + stride_c / 2) / stride_c));
             }
           }
           std::sort(sample_ks, sample_ks + n_sk);
@@ -2275,7 +2591,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
             const int k = sample_ks[si];
             const std::span<const PassShape> grp(all_passes.data() + g0_b + size_t(k) * m, m);
             const PricedTime pt = pricer.passes_time(mc.plan, grp, nullptr, qc, &scratch.pricing, mc.layer_inputs,
-                                                     &mc.placement_id);
+                                                     &mc.placement_id, &prog.class_cache);
             ++scratch.op_count;
             if (!pt.ok || !pt.proven) {
               ev.missing = pt.missing;
@@ -2318,7 +2634,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
       // price the complete group sequence once via exact reference scheduler.
       expand_compressed_split_into(split, scratch.passes.passes);
       const PricedTime pt = pricer.passes_time(mc.plan, scratch.passes.passes, nullptr, qc, &scratch.pricing,
-                                               mc.layer_inputs, &mc.placement_id);
+                                               mc.layer_inputs, &mc.placement_id, &prog.class_cache);
       ++scratch.op_count;
       if (pt.ok && pt.proven) {
         ev.ok = true;
@@ -2386,15 +2702,23 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
 
   // Record winner's split for trace inspection (only when not on fast 1-pass scalar decode path,
   // or materialize the 1-pass SplitRun cheaply without allocating!).
-  if (simple_single_pass_shape && effective_width(win.plan->rows_per_pass, split_input.rules) >= r_rows) {
+  const int win_eff_w = effective_width(win.plan->rows_per_pass, split_input.rules);
+  const bool win_single_pass =
+      simple_single_pass_shape && win_eff_w >= r_rows &&
+      (rule_align <= 1 || align_rem >= win_eff_w || align_rem + r_rows <= win_eff_w);
+  if (win_single_pass) {
     scratch.winner_split.runs.push_back(SplitRun{c_pos, r_rows, 1, 0, WorkPhase::decode,
-                                                 (r_rows == effective_width(win.plan->rows_per_pass, split_input.rules)),
-                                                 {}});
+                                                 (r_rows == win_eff_w), {}});
     scratch.winner_split.total_passes = 1;
     scratch.winner_split.total_rows = r_rows;
-    scratch.winner_split.effective_w = effective_width(win.plan->rows_per_pass, split_input.rules);
+    scratch.winner_split.effective_w = win_eff_w;
     scratch.winner_split.valid = true;
+    const auto& win_prog = prices.programs[size_t(prices.merged_candidates[size_t(best_merged_idx)].program_id)];
+    scratch.picked_compiled = !plain_mode || (win_prog.hot_decode_profiles[size_t(r_rows)].valid &&
+                                              win_prog.hot_decode_profiles[size_t(r_rows)].form !=
+                                                  RunForm::direct_schedule);
   } else {
+    scratch.picked_compiled = !plain_mode;
     for (size_t i = 0; i < scratch.split_cache_used; ++i) {
       if (scratch.split_cache[i].plan_width == win.plan->rows_per_pass) {
         scratch.winner_split = scratch.split_cache[i].split;

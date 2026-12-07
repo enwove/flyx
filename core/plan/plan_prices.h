@@ -228,6 +228,8 @@ struct InternedProgram {
   std::vector<int> layer_signature_class;  // per layer, preserving layer order
   std::vector<ExecutionSignatureClass> classes;
   std::vector<SegmentTailCoverage> tail_coverage;
+  // Pre-grouped, pre-bucketed class cache for fast plain-mode / fallback passes_time.
+  CachedProgramLayout class_cache;
   // Hot scalar profiles for u = 1 and each whole-unit decode width <= FLYX_MAX_ROWS.
   std::array<CompiledWidthProfile, FLYX_MAX_ROWS + 1> hot_decode_profiles;
   // Compiled full-width profiles keyed by width w (sorted by width).
@@ -323,11 +325,26 @@ struct PickScratch {
     int plan_width = 0;
     CompressedSplit split;
   };
+  struct CachedPassGeometry {
+    int program_id = -1;
+    interfaces::PrefillOrder order = interfaces::PrefillOrder::pass_by_pass;
+    interfaces::ColdExpertPath cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+    bool own_row_buffers = false;
+    bool check_full_flag = false;
+    bool sampled = false;
+    size_t split_cache_idx = 0;
+    double pass_ms = 0.0;
+    double pass_noise_ms = 0.0;
+    int exposed_transfers = 0;
+    int hidden_transfers = 0;
+  };
 
   std::vector<EvaluatedCandidate> evaluated;
   std::vector<PricedCandidate> priced_candidates;
   std::vector<CachedSplit> split_cache;
   size_t split_cache_used = 0;
+  std::vector<CachedPassGeometry> pass_geom_cache;
+  size_t pass_geom_cache_used = 0;
   CompressedSplit winner_split;
   PassList passes;
   PassPricerScratch pricing;
@@ -348,6 +365,7 @@ struct PickScratch {
   int winner_exposed_transfers = 0;
   int winner_hidden_transfers = 0;
   bool picked_sampled = false;
+  bool picked_compiled = false;
 
   void reserve(size_t max_candidates, size_t max_distinct_widths = 16, size_t max_passes = 32, size_t n_layers = 1,
                size_t max_experts = 0, size_t max_stages_per_layer = 16, size_t max_slots = 1,
@@ -357,6 +375,8 @@ struct PickScratch {
     const size_t n_sc = std::max<size_t>(1, max_distinct_widths);
     if (split_cache.size() < n_sc) split_cache.resize(n_sc);
     for (auto& cs : split_cache) cs.split.runs.reserve(std::max<size_t>(4, max_passes));
+    const size_t n_mc = std::max<size_t>(1, max_candidates);
+    if (pass_geom_cache.size() < n_mc) pass_geom_cache.resize(n_mc);
     winner_split.runs.reserve(std::max<size_t>(4, max_passes));
     passes.passes.reserve(std::max<size_t>(1, max_passes));
     winner_joins.reserve(16);
@@ -368,6 +388,7 @@ struct PickScratch {
     size_t b = evaluated.capacity() * sizeof(EvaluatedCandidate) +
                priced_candidates.capacity() * sizeof(PricedCandidate) +
                split_cache.capacity() * sizeof(CachedSplit) +
+               pass_geom_cache.capacity() * sizeof(CachedPassGeometry) +
                winner_split.runs.capacity() * sizeof(SplitRun) +
                passes.passes.capacity() * sizeof(PassShape) +
                winner_joins.capacity() * sizeof(JoinStats) + pricing.allocated_bytes();
@@ -387,6 +408,7 @@ struct PlanDomain {
   bool collect_trace = false;
   bool fused_stay_only_at_most_3_cold_paths = false;  // explicit eligibility rule (Section 5 Lookup Step 4)
   bool plain_mode = false;  // Section 5 "Run first" Plain seam: replay passes (<=16 1-by-1, >16 sampled), no compilation/pruning
+  bool compile_hot_decode = false;  // When plain_mode is true, still compile hot_decode_profiles (rows <= FLYX_MAX_ROWS) for sub-us decode
   bool operator==(const PlanDomain&) const = default;
 };
 
@@ -427,12 +449,35 @@ struct ValueBasis {
   bool operator==(const ValueBasis&) const = default;
 };
 
+// Compiled closed-form context-varying attention term for zero-alloc sub-us fused_decode lookup.
+struct FusedAttnTerm {
+  int layer_count = 0;
+  int32_t bucket_index = -1;
+  int sliding_window = 0;
+  int cb_seg = 0;
+  int ce_seg = 0;
+  int min_dev_pos = 0;
+  double flops_per_pair = 0.0;
+  interfaces::WorkStage template_stage;
+};
+
+struct FusedFastProfile {
+  bool valid = false;
+  bool all_proven = true;
+  bool has_estimates = false;
+  double fixed_ms = 0.0;
+  double fixed_noise_ms = 0.0;
+  std::vector<FusedAttnTerm> attn_terms;
+};
+
 // Precomputed fused_decode candidate materialized at exact launch width R.
 struct FusedCandidateEntry {
   OffloadPlan plan;
   int source_candidate_index = 0;
   std::string placement_id;
   PrecomputedMove move;
+  CachedProgramLayout class_cache;
+  FusedFastProfile fast;
 };
 
 // Immutable Section 5 R5 build product replacing PlanTable.

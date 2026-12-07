@@ -161,6 +161,136 @@ bool invoke_layer_work(const LayerWorkIntoFn& into_fn, const LayerWorkFn& val_fn
   return true;
 }
 
+bool stage_fields_identical(const interfaces::WorkStage& sa, const interfaces::WorkStage& sb) {
+  return sa.stage_id == sb.stage_id && sa.kernel == sb.kernel && sa.device == sb.device &&
+         sa.precision == sb.precision && sa.pinned_host == sb.pinned_host &&
+         sa.reads_prior_pass_kv == sb.reads_prior_pass_kv &&
+         sa.writes_kv_for_next_pass == sb.writes_kv_for_next_pass &&
+         sa.waits_for_weight_buffer == sb.waits_for_weight_buffer &&
+         sa.releases_weight_buffer == sb.releases_weight_buffer &&
+         sa.waits_for_prev_layer_gpu == sb.waits_for_prev_layer_gpu &&
+         sa.weight_buffer_slot == sb.weight_buffer_slot && sa.needs_host_bounce == sb.needs_host_bounce &&
+         sa.is_head_last_only == sb.is_head_last_only &&
+         sa.is_expert_hold_upload == sb.is_expert_hold_upload && sa.expert_hold_slot == sb.expert_hold_slot &&
+         sa.releases_expert_hold == sb.releases_expert_hold &&
+         sa.expert_hold_release_mask == sb.expert_hold_release_mask &&
+         sa.stable_merge_order == sb.stable_merge_order &&
+         sa.is_weight_upload_group == sb.is_weight_upload_group &&
+         sa.needs_copy_start == sb.needs_copy_start && sa.needs_sync == sb.needs_sync &&
+         sa.depends_on == sb.depends_on && sa.dims == sb.dims && sa.work_axis == sb.work_axis &&
+         std::fabs(sa.bytes - sb.bytes) <= 1e-9 && std::fabs(sa.flops - sb.flops) <= 1e-9;
+}
+
+bool layer_work_identical(const interfaces::LayerWork& a, const interfaces::LayerWork& b) {
+  if (a.valid != b.valid || a.routing_counted_by != b.routing_counted_by ||
+      a.access_pattern_counted_by != b.access_pattern_counted_by ||
+      a.gpu_pcie_kv_counted_by != b.gpu_pcie_kv_counted_by ||
+      a.cpu_ram_kv_counted_by != b.cpu_ram_kv_counted_by ||
+      a.stages.size() != b.stages.size()) {
+    return false;
+  }
+  if (std::fabs(a.gpu_attention_pairs - b.gpu_attention_pairs) > 1e-9 ||
+      std::fabs(a.cpu_attention_pairs - b.cpu_attention_pairs) > 1e-9 ||
+      std::fabs(a.kv_writeback_bytes - b.kv_writeback_bytes) > 1e-9 ||
+      std::fabs(a.kv_writeback_host_bytes - b.kv_writeback_host_bytes) > 1e-9) {
+    return false;
+  }
+  for (size_t i = 0; i < a.stages.size(); ++i) {
+    if (!stage_fields_identical(a.stages[i], b.stages[i])) return false;
+  }
+  return true;
+}
+
+void copy_stage_preserving_pool(const interfaces::WorkStage& src, interfaces::WorkStage& dst) {
+  dst.stage_id.assign(src.stage_id);
+  dst.kernel.assign(src.kernel);
+  dst.device = src.device;
+  dst.precision = src.precision;
+  dst.bytes = src.bytes;
+  dst.flops = src.flops;
+  dst.pinned_host = src.pinned_host;
+  dst.needs_copy_start = src.needs_copy_start;
+  dst.needs_sync = src.needs_sync;
+  dst.waits_for_weight_buffer = src.waits_for_weight_buffer;
+  dst.releases_weight_buffer = src.releases_weight_buffer;
+  dst.waits_for_prev_layer_gpu = src.waits_for_prev_layer_gpu;
+  dst.weight_buffer_slot = src.weight_buffer_slot;
+  dst.needs_host_bounce = src.needs_host_bounce;
+  dst.is_head_last_only = src.is_head_last_only;
+  dst.is_expert_hold_upload = src.is_expert_hold_upload;
+  dst.expert_hold_slot = src.expert_hold_slot;
+  dst.releases_expert_hold = src.releases_expert_hold;
+  dst.expert_hold_release_mask = src.expert_hold_release_mask;
+  dst.stable_merge_order = src.stable_merge_order;
+  dst.is_weight_upload_group = src.is_weight_upload_group;
+  dst.reads_prior_pass_kv = src.reads_prior_pass_kv;
+  dst.writes_kv_for_next_pass = src.writes_kv_for_next_pass;
+  dst.cpu_items.assign(src.cpu_items.begin(), src.cpu_items.end());
+  dst.depends_on.assign(src.depends_on.begin(), src.depends_on.end());
+  dst.dims = src.dims;
+  dst.work_axis = src.work_axis;
+}
+
+void copy_layer_work_into(const interfaces::LayerWork& src, interfaces::LayerWork& dst,
+                          std::vector<interfaces::WorkStage>& stage_pool) {
+  for (auto& st : dst.stages) stage_pool.push_back(std::move(st));
+  dst.stages.clear();
+  dst.routing_counted_by = src.routing_counted_by;
+  dst.access_pattern_counted_by = src.access_pattern_counted_by;
+  dst.gpu_pcie_kv_counted_by = src.gpu_pcie_kv_counted_by;
+  dst.cpu_ram_kv_counted_by = src.cpu_ram_kv_counted_by;
+  dst.gpu_pcie_kv_bytes = src.gpu_pcie_kv_bytes;
+  dst.cpu_ram_kv_bytes = src.cpu_ram_kv_bytes;
+  dst.gpu_attention_pairs = src.gpu_attention_pairs;
+  dst.cpu_attention_pairs = src.cpu_attention_pairs;
+  dst.kv_writeback_bytes = src.kv_writeback_bytes;
+  dst.kv_writeback_host_bytes = src.kv_writeback_host_bytes;
+  dst.rows_per_expert.assign(src.rows_per_expert.begin(), src.rows_per_expert.end());
+  dst.valid = src.valid;
+  dst.error = src.error;
+  for (const auto& st : src.stages) {
+    if (!stage_pool.empty()) {
+      size_t pick = stage_pool.size() - 1;
+      const bool want_cpu = (st.device == interfaces::WorkStage::Device::cpu);
+      if (want_cpu != (stage_pool[pick].cpu_items.capacity() > 0)) {
+        for (size_t i = stage_pool.size(); i-- > 0;) {
+          if ((stage_pool[i].cpu_items.capacity() > 0) == want_cpu) {
+            pick = i;
+            break;
+          }
+        }
+        if (pick != stage_pool.size() - 1) std::swap(stage_pool[pick], stage_pool.back());
+      }
+      dst.stages.push_back(std::move(stage_pool.back()));
+      stage_pool.pop_back();
+    } else {
+      dst.stages.emplace_back();
+    }
+    copy_stage_preserving_pool(st, dst.stages.back());
+  }
+}
+
+bool stage_is_serial_gpu(const interfaces::WorkStage& s) noexcept {
+  return s.device == interfaces::WorkStage::Device::gpu && !s.waits_for_weight_buffer &&
+         !s.releases_weight_buffer && !s.is_expert_hold_upload && !s.releases_expert_hold &&
+         !s.needs_host_bounce && !s.needs_sync;
+}
+
+double sum_int_range64_pp(int64_t lo, int64_t hi) noexcept {
+  if (hi < lo) return 0.0;
+  const int64_t n = hi - lo + 1;
+  return 0.5 * double(n) * double(lo + hi);
+}
+
+double accum_gqa_pairs_gpu_pp(int64_t p, int64_t r, int64_t sw) noexcept {
+  if (r <= 0) return 0.0;
+  const int64_t A = p + 1;
+  const int64_t B = p + r;
+  if (sw <= 0 || B <= sw) return sum_int_range64_pp(A, B);
+  if (A >= sw) return double(r) * double(sw);
+  return sum_int_range64_pp(A, sw - 1) + double(B - sw + 1) * double(sw);
+}
+
 }  // namespace
 
 const char* PassPricer::implementation_name() { return "layer_work_plus_stage_schedule_plus_l1_bounds"; }
@@ -175,6 +305,14 @@ void PassPricer::init_from(const BakedState& baked, const SpeedTable& speed, Bat
   filtered_speed_.measured_block_ms = filter_blocks_for_kind(speed, kind);
   time_ = TimeSource(filtered_speed_, kind);
   series_index_ = build_measurement_series_index(filtered_speed_);
+  context_breakpoints_.clear();
+  for (const auto& ls : series_index_) {
+    if (ls.varies != MeasurementSeries::Varies::context_length) continue;
+    for (const auto& p : ls.points) context_breakpoints_.push_back(p.context_length);
+  }
+  std::sort(context_breakpoints_.begin(), context_breakpoints_.end());
+  context_breakpoints_.erase(std::unique(context_breakpoints_.begin(), context_breakpoints_.end()),
+                             context_breakpoints_.end());
   for (size_t l = 0; l < baked.layer_static.size(); ++l) {
     touch_.set_layer(int(l), baked.layer_static[l].experts, baked.layer_static[l].top_k);
   }
@@ -205,6 +343,7 @@ PassPricer::PassPricer(const PassPricer& o)
       filtered_speed_(o.filtered_speed_),
       time_(filtered_speed_, o.time_.kind()),
       series_index_(o.series_index_),
+      context_breakpoints_(o.context_breakpoints_),
       layer_work_(o.layer_work_),
       layer_work_into_(o.layer_work_into_),
       branch_points_fn_(o.branch_points_fn_),
@@ -221,6 +360,7 @@ PassPricer& PassPricer::operator=(const PassPricer& o) {
   filtered_speed_ = o.filtered_speed_;
   time_ = TimeSource(filtered_speed_, o.time_.kind());
   series_index_ = o.series_index_;
+  context_breakpoints_ = o.context_breakpoints_;
   layer_work_ = o.layer_work_;
   layer_work_into_ = o.layer_work_into_;
   branch_points_fn_ = o.branch_points_fn_;
@@ -238,6 +378,7 @@ PassPricer::PassPricer(PassPricer&& o) noexcept
       filtered_speed_(std::move(o.filtered_speed_)),
       time_(filtered_speed_, o.time_.kind()),
       series_index_(std::move(o.series_index_)),
+      context_breakpoints_(std::move(o.context_breakpoints_)),
       layer_work_(std::move(o.layer_work_)),
       layer_work_into_(std::move(o.layer_work_into_)),
       branch_points_fn_(std::move(o.branch_points_fn_)),
@@ -254,6 +395,7 @@ PassPricer& PassPricer::operator=(PassPricer&& o) noexcept {
   filtered_speed_ = std::move(o.filtered_speed_);
   time_ = TimeSource(filtered_speed_, o.time_.kind());
   series_index_ = std::move(o.series_index_);
+  context_breakpoints_ = std::move(o.context_breakpoints_);
   layer_work_ = std::move(o.layer_work_);
   layer_work_into_ = std::move(o.layer_work_into_);
   branch_points_fn_ = std::move(o.branch_points_fn_);
@@ -373,11 +515,205 @@ bool PassPricer::build_passes_work(const OffloadPlan& plan, std::span<const Pass
   return true;
 }
 
+bool PassPricer::build_cached_program_layout(const OffloadPlan& plan,
+                                             std::span<const interfaces::LayerPlacementInput> inputs,
+                                             const std::string& pkey,
+                                             std::span<const interfaces::LayerWork> probe_lw_1,
+                                             std::span<const interfaces::LayerWork> probe_lw_w,
+                                             CachedProgramLayout& out, int probe_w) const {
+  out = CachedProgramLayout{};
+  if (!baked_ || !residency_valid_) return false;
+  const int layers = int(baked_->residency.size());
+  if (layers <= 0 || inputs.size() != size_t(layers) || probe_lw_1.size() != size_t(layers) ||
+      probe_lw_w.size() != size_t(layers)) {
+    return false;
+  }
+  out.n_layers = layers;
+  out.has_any_measured_blocks = has_measured_blocks_for(pkey);
+  out.layer_to_class.assign(size_t(layers), -1);
+  const std::vector<int> touch_widths = touch_.measured_row_widths();
+  const bool check_sessions = (time_.kind() == BatchKind::fused_decode && !baked_->session_kv_layouts.empty());
+
+  auto layer_static_eq = [](const LayerStatic& a, const LayerStatic& b) {
+    return a.experts == b.experts && a.top_k == b.top_k && a.stream_weight_bytes == b.stream_weight_bytes &&
+           a.host_staging_bytes == b.host_staging_bytes && a.disk_read_bytes == b.disk_read_bytes &&
+           std::fabs(a.host_kv_copy_bytes_per_pos - b.host_kv_copy_bytes_per_pos) <= 1e-12;
+  };
+  auto sessions_eq = [&](int la, int lb) {
+    if (!check_sessions) return true;
+    for (size_t s = 0; s < baked_->session_kv_layouts.size(); ++s) {
+      const auto& kv = baked_->session_kv_layouts[s];
+      const int va = (size_t(la) < kv.size()) ? kv[size_t(la)] : 0;
+      const int vb = (size_t(lb) < kv.size()) ? kv[size_t(lb)] : 0;
+      if (va != vb) return false;
+      if (s < baked_->session_kv_mirror_to_host.size()) {
+        const auto& mv = baked_->session_kv_mirror_to_host[s];
+        const bool ma = (size_t(la) < mv.size()) ? mv[size_t(la)] : false;
+        const bool mb = (size_t(lb) < mv.size()) ? mv[size_t(lb)] : false;
+        if (ma != mb) return false;
+      }
+      if (s < baked_->session_kv_host_copy_bytes_per_pos.size()) {
+        const auto& cv = baked_->session_kv_host_copy_bytes_per_pos[s];
+        const double ca = (size_t(la) < cv.size()) ? cv[size_t(la)] : 0.0;
+        const double cb = (size_t(lb) < cv.size()) ? cv[size_t(lb)] : 0.0;
+        if (std::fabs(ca - cb) > 1e-12) return false;
+      }
+    }
+    return true;
+  };
+
+  for (int l = 0; l < layers; ++l) {
+    if (!probe_lw_1[size_t(l)].valid || !probe_lw_w[size_t(l)].valid) return false;
+    const LayerStatic st_l = (size_t(l) < baked_->layer_static.size()) ? baked_->layer_static[size_t(l)] : LayerStatic{};
+    int matched = -1;
+    for (size_t ci = 0; ci < out.classes.size(); ++ci) {
+      const int rep = out.classes[ci].representative_layer;
+      const LayerStatic st_r =
+          (size_t(rep) < baked_->layer_static.size()) ? baked_->layer_static[size_t(rep)] : LayerStatic{};
+      if (!layer_static_eq(st_l, st_r)) continue;
+      if (!(inputs[size_t(l)] == inputs[size_t(rep)])) continue;
+      if (!layer_work_identical(probe_lw_1[size_t(l)], probe_lw_1[size_t(rep)])) continue;
+      if (!layer_work_identical(probe_lw_w[size_t(l)], probe_lw_w[size_t(rep)])) continue;
+      if (!sessions_eq(l, rep)) continue;
+      if (st_l.experts > 0 && !touch_widths.empty()) {
+        const int res_cnt = int(inputs[size_t(l)].gpu_experts.size());
+        bool touch_eq = true;
+        for (int rw : touch_widths) {
+          if (!(touch_.expert_touch(l, res_cnt, rw) == touch_.expert_touch(rep, res_cnt, rw))) {
+            touch_eq = false;
+            break;
+          }
+        }
+        if (!touch_eq) continue;
+      }
+      matched = int(ci);
+      break;
+    }
+    if (matched >= 0) {
+      out.layer_to_class[size_t(l)] = matched;
+      out.classes[size_t(matched)].layer_count += 1;
+    } else {
+      const int cid = int(out.classes.size());
+      out.layer_to_class[size_t(l)] = cid;
+      LayerClassGroup grp;
+      grp.representative_layer = l;
+      grp.layer_count = 1;
+      grp.experts = std::max(0, st_l.experts);
+      grp.top_k = st_l.top_k;
+      const auto& in_rep = inputs[size_t(l)];
+      bool ctx_inv = (time_.kind() == BatchKind::single) && !in_rep.stream_weights && !in_rep.write_kv_to_host &&
+                     !in_rep.has_host_kv_copy && !in_rep.has_head_last_only &&
+                     (in_rep.cpu_kv_begin == in_rep.cpu_kv_end) &&
+                     !probe_lw_1[size_t(l)].stages.empty() && !probe_lw_w[size_t(l)].stages.empty();
+      auto check_stages_inv = [&](const interfaces::LayerWork& lw) {
+        if (lw.routing_counted_by == interfaces::BytesCountedBy::estimate ||
+            lw.access_pattern_counted_by == interfaces::BytesCountedBy::estimate) {
+          ctx_inv = false;
+          return;
+        }
+        for (const auto& st : lw.stages) {
+          if (!stage_is_serial_gpu(st) || st.reads_prior_pass_kv || st.writes_kv_for_next_pass ||
+              st.is_head_last_only || st.dims.sliding_window > 0 || st.dims.qsa_keep > 0) {
+            ctx_inv = false;
+            return;
+          }
+        }
+      };
+      check_stages_inv(probe_lw_1[size_t(l)]);
+      if (ctx_inv) check_stages_inv(probe_lw_w[size_t(l)]);
+      grp.ctx_invariant = ctx_inv;
+      if (!ctx_inv && probe_w > 0 && time_.kind() == BatchKind::single && in_rep.gpu_kv_positions > probe_w &&
+          !in_rep.stream_weights && !in_rep.write_kv_to_host && !in_rep.has_host_kv_copy &&
+          !in_rep.has_head_last_only && in_rep.cpu_kv_begin == in_rep.cpu_kv_end &&
+          probe_lw_w[size_t(l)].cpu_attention_pairs == 0.0 && probe_lw_w[size_t(l)].gpu_attention_pairs > 0.0 &&
+          probe_lw_w[size_t(l)].routing_counted_by != interfaces::BytesCountedBy::estimate &&
+          probe_lw_w[size_t(l)].access_pattern_counted_by != interfaces::BytesCountedBy::estimate) {
+        const auto& lw0 = probe_lw_w[size_t(l)];
+        bool stages_ok = !lw0.stages.empty();
+        for (const auto& st : lw0.stages) {
+          if (!stage_is_serial_gpu(st) || st.is_head_last_only || st.dims.qsa_keep > 0) {
+            stages_ok = false;
+            break;
+          }
+        }
+        if (stages_ok) {
+          interfaces::LayerWorkInput hi_in;
+          hi_in.layer_index = l;
+          hi_in.placement = in_rep;
+          hi_in.stage_kernels_ref = stage_kernels_.empty() ? nullptr : &stage_kernels_;
+          hi_in.shape.rows = probe_w;
+          hi_in.shape.context_pos = in_rep.gpu_kv_positions - probe_w;
+          hi_in.shape.rows_per_pass = plan.rows_per_pass;
+          hi_in.shape.cpu_threads = baked_->cpu_threads;
+          hi_in.shape.weight_dtype = dtypes_.weight;
+          hi_in.shape.compute_dtype = dtypes_.compute;
+          hi_in.shape.kv_dtype = dtypes_.kv;
+          interfaces::LayerWork lw1;
+          if (invoke_layer_work(layer_work_into_, layer_work_, l, hi_in, lw1, nullptr, nullptr) && lw1.valid &&
+              lw1.stages.size() == lw0.stages.size() && lw1.cpu_attention_pairs == 0.0 &&
+              lw1.gpu_attention_pairs > 0.0 &&
+              lw1.routing_counted_by != interfaces::BytesCountedBy::estimate &&
+              lw1.access_pattern_counted_by != interfaces::BytesCountedBy::estimate) {
+            bool attn_affine = true;
+            int attn_cnt = 0;
+            for (size_t si = 0; si < lw0.stages.size(); ++si) {
+              const auto& sa = lw0.stages[si];
+              const auto& sb = lw1.stages[si];
+              if (stage_fields_identical(sa, sb)) continue;
+              if (sa.stage_id == "attn_gpu" && sb.stage_id == "attn_gpu" &&
+                  sa.device == interfaces::WorkStage::Device::gpu && sb.device == sa.device &&
+                  sa.kernel == sb.kernel && sa.precision == sb.precision && sa.dims == sb.dims &&
+                  sa.depends_on == sb.depends_on &&
+                  sa.work_axis == interfaces::WorkStage::WorkAxis::attention_work &&
+                  sb.work_axis == interfaces::WorkStage::WorkAxis::attention_work &&
+                  std::fabs(sa.bytes - sb.bytes) <= 1e-9 && sa.flops > 0.0 && sb.flops > 0.0) {
+                const double fpp0 = sa.flops / lw0.gpu_attention_pairs;
+                const double fpp1 = sb.flops / lw1.gpu_attention_pairs;
+                if (std::fabs(fpp0 - fpp1) <= 1e-6 * std::max(1.0, fpp0)) {
+                  ++attn_cnt;
+                  continue;
+                }
+              }
+              attn_affine = false;
+              break;
+            }
+            if (attn_affine && attn_cnt == 1) {
+              grp.ctx_attn_affine_only = true;
+              grp.attn_dev_kv_positions = in_rep.gpu_kv_positions;
+            }
+          }
+        }
+      }
+      auto record_buckets = [&](const interfaces::LayerWork& lw) {
+        for (const auto& st : lw.stages) {
+          if (st.kernel.empty() || grp.find_bucket_index(st) >= 0) continue;
+          const int32_t b_idx = time_.resolve_stage_bucket_index(st, baked_->cpu_threads);
+          if (b_idx >= 0) {
+            CachedStageBucket csb;
+            csb.bucket_index = b_idx;
+            csb.device = st.device;
+            csb.precision = st.precision;
+            csb.kernel = st.kernel;
+            csb.dims = st.dims;
+            grp.resolved_buckets.push_back(std::move(csb));
+          }
+        }
+      };
+      record_buckets(probe_lw_1[size_t(l)]);
+      record_buckets(probe_lw_w[size_t(l)]);
+      out.classes.push_back(std::move(grp));
+    }
+  }
+  out.valid = !out.classes.empty();
+  return out.valid;
+}
+
 PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const PassShape> passes,
                                    std::vector<StageTimeBound>* bounds_out, const QuotedCandidate* quote,
                                    PassPricerScratch* scratch,
                                    std::span<const interfaces::LayerPlacementInput> precomputed_inputs,
-                                   const std::string* precomputed_pkey) const {
+                                   const std::string* precomputed_pkey,
+                                   const CachedProgramLayout* cached_layout) const {
   PricedTime out;
   if (passes.empty()) {
     out.missing = "unmeasured scope: no passes to price";
@@ -421,6 +757,127 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
   bool any_estimate_access = false;
   int last_routing_rows = -1;
 
+  auto build_layer_into = [&](const PassShape& shape, int l, interfaces::LayerWork& dst,
+                              bool strip_weight_uploads) -> bool {
+    const interfaces::LayerPlacementInput* input_ptr = &active_inputs[size_t(l)];
+    const LayerStatic st =
+        (l >= 0 && size_t(l) < baked_->layer_static.size()) ? baked_->layer_static[size_t(l)] : LayerStatic{};
+    const int experts = std::max(0, st.experts);
+    const bool reuse_routing = (shape.rows == last_routing_rows);
+    if (experts > 0 && !reuse_routing) {
+      const int resident = int(input_ptr->gpu_experts.size());
+      const ExpertTouch touch = touch_.expert_touch(l, resident, shape.rows);
+      if (touch.distinct < 0) {
+        out.missing = "unmeasured scope: unknown expert dims for layer " + std::to_string(l);
+        return false;
+      }
+      if (use_scalar_experts) {
+        sc.scalar_routing[size_t(l)] = scalar_expert_summary(experts, st.top_k, shape.rows, resident, touch);
+      } else {
+        bound_rows_per_expert_into(experts, st.top_k, shape.rows, input_ptr->gpu_experts,
+                                   input_ptr->cold_expert_indices, touch, sc.routing.rows_per_expert[size_t(l)]);
+        sc.routing.counted_by = (touch.kind == ExpertTouchKind::measured_mean) ? interfaces::BytesCountedBy::measurement
+                                                                               : interfaces::BytesCountedBy::bound;
+      }
+    }
+    // Reuse sc.work_input without copying 256-expert index vectors on the scalar pricing path.
+    sc.work_input.layer_index = l;
+    {
+      sc.work_input.placement.gpu_kv_positions = input_ptr->gpu_kv_positions;
+      sc.work_input.placement.cpu_kv_begin = input_ptr->cpu_kv_begin;
+      sc.work_input.placement.cpu_kv_end = input_ptr->cpu_kv_end;
+      sc.work_input.placement.write_kv_to_host = input_ptr->write_kv_to_host;
+      sc.work_input.placement.kv_bytes_per_pos = input_ptr->kv_bytes_per_pos;
+      sc.work_input.placement.has_host_kv_copy = input_ptr->has_host_kv_copy;
+      sc.work_input.placement.host_kv_copy_bytes_per_pos = input_ptr->host_kv_copy_bytes_per_pos;
+      if (use_scalar_experts) {
+        sc.work_input.placement.gpu_experts.clear();
+        sc.work_input.placement.cold_expert_indices.clear();
+      } else {
+        if (sc.work_input.placement.gpu_experts != input_ptr->gpu_experts) {
+          sc.work_input.placement.gpu_experts.assign(input_ptr->gpu_experts.begin(), input_ptr->gpu_experts.end());
+        }
+        if (sc.work_input.placement.cold_expert_indices != input_ptr->cold_expert_indices) {
+          sc.work_input.placement.cold_expert_indices.assign(input_ptr->cold_expert_indices.begin(),
+                                                             input_ptr->cold_expert_indices.end());
+        }
+      }
+      sc.work_input.placement.cold_path = input_ptr->cold_path;
+      sc.work_input.placement.cpu_cold_share = input_ptr->cpu_cold_share;
+      sc.work_input.placement.cold_access_mode = input_ptr->cold_access_mode;
+      sc.work_input.placement.hold_cold_projections = input_ptr->hold_cold_projections;
+      sc.work_input.placement.separate_gate_up = input_ptr->separate_gate_up;
+      sc.work_input.placement.staged_gate_bytes = input_ptr->staged_gate_bytes;
+      sc.work_input.placement.staged_up_bytes = input_ptr->staged_up_bytes;
+      sc.work_input.placement.staged_down_bytes = input_ptr->staged_down_bytes;
+      sc.work_input.placement.cold_backing_pages = input_ptr->cold_backing_pages;
+      sc.work_input.placement.predicted_prefetch_hit_rate = input_ptr->predicted_prefetch_hit_rate;
+      sc.work_input.placement.weight_buffer_slot = input_ptr->weight_buffer_slot;
+      sc.work_input.placement.has_head_last_only = input_ptr->has_head_last_only;
+      sc.work_input.placement.stream_weights = input_ptr->stream_weights;
+      sc.work_input.placement.weight_on_disk = input_ptr->weight_on_disk;
+      sc.work_input.placement.weight_pageable_host = input_ptr->weight_pageable_host;
+      sc.work_input.placement.weight_upload_bytes = input_ptr->weight_upload_bytes;
+      sc.work_input.placement.weight_upload_pageable_bytes = input_ptr->weight_upload_pageable_bytes;
+      sc.work_input.placement.host_staging_bytes = input_ptr->host_staging_bytes;
+      sc.work_input.placement.disk_read_bytes = input_ptr->disk_read_bytes;
+      sc.work_input.placement.measured_gpu_pcie_kv_positions = input_ptr->measured_gpu_pcie_kv_positions;
+      sc.work_input.placement.measured_cpu_positions = input_ptr->measured_cpu_positions;
+    }
+    sc.work_input.stage_kernels_ref = stage_kernels_.empty() ? nullptr : &stage_kernels_;
+    sc.work_input.shape.rows = shape.rows;
+    sc.work_input.shape.context_pos = shape.context_pos;
+    sc.work_input.shape.rows_per_pass = plan.rows_per_pass;
+    sc.work_input.shape.cpu_threads = baked_->cpu_threads;
+    sc.work_input.shape.weight_dtype = dtypes_.weight;
+    sc.work_input.shape.compute_dtype = dtypes_.compute;
+    sc.work_input.shape.kv_dtype = dtypes_.kv;
+    if (!copy_fused_requests(*baked_, l, shape, sc.work_input.shape,
+                             sc.work_input.placement.host_kv_copy_bytes_per_pos, &out.missing)) {
+      return false;
+    }
+    if (use_scalar_experts && experts > 0) {
+      sc.work_input.expert_rows = nullptr;
+      sc.work_input.scalar_experts = sc.scalar_routing[size_t(l)];
+    } else {
+      sc.work_input.expert_rows = (experts > 0) ? &sc.routing : nullptr;
+      sc.work_input.scalar_experts = std::nullopt;
+    }
+
+    if (!invoke_layer_work(layer_work_into_, layer_work_, l, sc.work_input, dst, &sc.stage_pool, &out.missing)) {
+      return false;
+    }
+    if (dst.access_pattern_counted_by == interfaces::BytesCountedBy::estimate &&
+        !input_ptr->measured_gpu_pcie_kv_positions && !input_ptr->measured_cpu_positions &&
+        sc.work_input.placement.cpu_kv_begin == sc.work_input.placement.cpu_kv_end) {
+      sc.work_input.placement.measured_cpu_positions = 0.0;
+      sc.work_input.placement.measured_gpu_pcie_kv_positions = qsa_physical_host_kv_bound(sc.work_input, dst);
+      for (auto& s : dst.stages) sc.stage_pool.push_back(std::move(s));
+      dst.stages.clear();
+      if (!invoke_layer_work(layer_work_into_, layer_work_, l, sc.work_input, dst, &sc.stage_pool, &out.missing)) {
+        return false;
+      }
+    }
+    if (strip_weight_uploads) {
+      for (auto& stg : dst.stages) {
+        if (stg.is_weight_upload_group) {
+          stg.bytes = 0;
+          stg.flops = 0;
+          stg.needs_copy_start = false;
+          stg.needs_sync = false;
+          stg.waits_for_weight_buffer = false;
+          stg.releases_weight_buffer = false;
+        }
+      }
+    }
+    if (dst.routing_counted_by == interfaces::BytesCountedBy::estimate) any_estimate_routing = true;
+    if (dst.access_pattern_counted_by == interfaces::BytesCountedBy::estimate) any_estimate_access = true;
+    return true;
+  };
+
+  const bool can_use_cached = (cached_layout != nullptr && cached_layout->valid && cached_layout->n_layers == layers &&
+                               !cached_layout->classes.empty() && !cached_layout->has_any_measured_blocks);
+
   auto build_one_pass = [&](const PassShape& shape, std::vector<interfaces::LayerWork>& work,
                             bool strip_weight_uploads) -> bool {
     if (!(shape.rows > 0) || shape.context_pos < 0) {
@@ -428,132 +885,331 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
       return false;
     }
     if (work.size() < size_t(layers)) work.resize(size_t(layers));
-    // Recycle existing stages from prior calls into stage_pool (preserving per-stage
-    // depends_on / cpu_items capacities without destroying or reallocating).
     for (int l = 0; l < layers; ++l) {
       for (auto& st : work[size_t(l)].stages) sc.stage_pool.push_back(std::move(st));
       work[size_t(l)].stages.clear();
     }
-    const bool reuse_routing = (shape.rows == last_routing_rows);
-    for (int l = 0; l < layers; ++l) {
-      const interfaces::LayerPlacementInput* input_ptr = &active_inputs[size_t(l)];
-      const LayerStatic st =
-          (l >= 0 && size_t(l) < baked_->layer_static.size()) ? baked_->layer_static[size_t(l)] : LayerStatic{};
-      const int experts = std::max(0, st.experts);
-      if (experts > 0 && !reuse_routing) {
-        const int resident = int(input_ptr->gpu_experts.size());
-        const ExpertTouch touch = touch_.expert_touch(l, resident, shape.rows);
-        if (touch.distinct < 0) {
-          out.missing = "unmeasured scope: unknown expert dims for layer " + std::to_string(l);
-          return false;
-        }
-        if (use_scalar_experts) {
-          sc.scalar_routing[size_t(l)] = scalar_expert_summary(experts, st.top_k, shape.rows, resident, touch);
-        } else {
-          bound_rows_per_expert_into(experts, st.top_k, shape.rows, input_ptr->gpu_experts,
-                                     input_ptr->cold_expert_indices, touch, sc.routing.rows_per_expert[size_t(l)]);
-          sc.routing.counted_by = (touch.kind == ExpertTouchKind::measured_mean) ? interfaces::BytesCountedBy::measurement
-                                                                                 : interfaces::BytesCountedBy::bound;
-        }
-      }
-      // Reuse sc.work_input without copying 256-expert index vectors on the scalar pricing path.
-      sc.work_input.layer_index = l;
-      {
-        sc.work_input.placement.gpu_kv_positions = input_ptr->gpu_kv_positions;
-        sc.work_input.placement.cpu_kv_begin = input_ptr->cpu_kv_begin;
-        sc.work_input.placement.cpu_kv_end = input_ptr->cpu_kv_end;
-        sc.work_input.placement.write_kv_to_host = input_ptr->write_kv_to_host;
-        sc.work_input.placement.kv_bytes_per_pos = input_ptr->kv_bytes_per_pos;
-        sc.work_input.placement.has_host_kv_copy = input_ptr->has_host_kv_copy;
-        sc.work_input.placement.host_kv_copy_bytes_per_pos = input_ptr->host_kv_copy_bytes_per_pos;
-        if (use_scalar_experts) {
-          sc.work_input.placement.gpu_experts.clear();
-          sc.work_input.placement.cold_expert_indices.clear();
-        } else {
-          if (sc.work_input.placement.gpu_experts != input_ptr->gpu_experts) {
-            sc.work_input.placement.gpu_experts.assign(input_ptr->gpu_experts.begin(), input_ptr->gpu_experts.end());
-          }
-          if (sc.work_input.placement.cold_expert_indices != input_ptr->cold_expert_indices) {
-            sc.work_input.placement.cold_expert_indices.assign(input_ptr->cold_expert_indices.begin(),
-                                                               input_ptr->cold_expert_indices.end());
-          }
-        }
-        sc.work_input.placement.cold_path = input_ptr->cold_path;
-        sc.work_input.placement.cpu_cold_share = input_ptr->cpu_cold_share;
-        sc.work_input.placement.cold_access_mode = input_ptr->cold_access_mode;
-        sc.work_input.placement.hold_cold_projections = input_ptr->hold_cold_projections;
-        sc.work_input.placement.separate_gate_up = input_ptr->separate_gate_up;
-        sc.work_input.placement.staged_gate_bytes = input_ptr->staged_gate_bytes;
-        sc.work_input.placement.staged_up_bytes = input_ptr->staged_up_bytes;
-        sc.work_input.placement.staged_down_bytes = input_ptr->staged_down_bytes;
-        sc.work_input.placement.cold_backing_pages = input_ptr->cold_backing_pages;
-        sc.work_input.placement.predicted_prefetch_hit_rate = input_ptr->predicted_prefetch_hit_rate;
-        sc.work_input.placement.weight_buffer_slot = input_ptr->weight_buffer_slot;
-        sc.work_input.placement.has_head_last_only = input_ptr->has_head_last_only;
-        sc.work_input.placement.stream_weights = input_ptr->stream_weights;
-        sc.work_input.placement.weight_on_disk = input_ptr->weight_on_disk;
-        sc.work_input.placement.weight_pageable_host = input_ptr->weight_pageable_host;
-        sc.work_input.placement.weight_upload_bytes = input_ptr->weight_upload_bytes;
-        sc.work_input.placement.weight_upload_pageable_bytes = input_ptr->weight_upload_pageable_bytes;
-        sc.work_input.placement.host_staging_bytes = input_ptr->host_staging_bytes;
-        sc.work_input.placement.disk_read_bytes = input_ptr->disk_read_bytes;
-        sc.work_input.placement.measured_gpu_pcie_kv_positions = input_ptr->measured_gpu_pcie_kv_positions;
-        sc.work_input.placement.measured_cpu_positions = input_ptr->measured_cpu_positions;
-      }
-      sc.work_input.stage_kernels_ref = stage_kernels_.empty() ? nullptr : &stage_kernels_;
-      sc.work_input.shape.rows = shape.rows;
-      sc.work_input.shape.context_pos = shape.context_pos;
-      sc.work_input.shape.rows_per_pass = plan.rows_per_pass;
-      sc.work_input.shape.cpu_threads = baked_->cpu_threads;
-      sc.work_input.shape.weight_dtype = dtypes_.weight;
-      sc.work_input.shape.compute_dtype = dtypes_.compute;
-      sc.work_input.shape.kv_dtype = dtypes_.kv;
-      if (!copy_fused_requests(*baked_, l, shape, sc.work_input.shape,
-                               sc.work_input.placement.host_kv_copy_bytes_per_pos, &out.missing)) {
-        return false;
-      }
-      if (use_scalar_experts && experts > 0) {
-        sc.work_input.expert_rows = nullptr;
-        sc.work_input.scalar_experts = sc.scalar_routing[size_t(l)];
-      } else {
-        sc.work_input.expert_rows = (experts > 0) ? &sc.routing : nullptr;
-        sc.work_input.scalar_experts = std::nullopt;
-      }
-
-      interfaces::LayerWork& dst = work[size_t(l)];
-      if (!invoke_layer_work(layer_work_into_, layer_work_, l, sc.work_input, dst, &sc.stage_pool, &out.missing)) {
-        return false;
-      }
-      if (dst.access_pattern_counted_by == interfaces::BytesCountedBy::estimate &&
-          !input_ptr->measured_gpu_pcie_kv_positions && !input_ptr->measured_cpu_positions &&
-          sc.work_input.placement.cpu_kv_begin == sc.work_input.placement.cpu_kv_end) {
-        sc.work_input.placement.measured_cpu_positions = 0.0;
-        sc.work_input.placement.measured_gpu_pcie_kv_positions = qsa_physical_host_kv_bound(sc.work_input, dst);
-        for (auto& s : dst.stages) sc.stage_pool.push_back(std::move(s));
-        dst.stages.clear();
-        if (!invoke_layer_work(layer_work_into_, layer_work_, l, sc.work_input, dst, &sc.stage_pool, &out.missing)) {
+    if (can_use_cached) {
+      const size_t n_cls = cached_layout->classes.size();
+      if (sc.class_work_scratch.size() < n_cls) sc.class_work_scratch.resize(n_cls);
+      for (size_t c = 0; c < n_cls; ++c) {
+        for (auto& st : sc.class_work_scratch[c].stages) sc.stage_pool.push_back(std::move(st));
+        sc.class_work_scratch[c].stages.clear();
+        if (!build_layer_into(shape, cached_layout->classes[c].representative_layer, sc.class_work_scratch[c],
+                              strip_weight_uploads)) {
           return false;
         }
       }
-      if (strip_weight_uploads) {
-        for (auto& stg : dst.stages) {
-          if (stg.is_weight_upload_group) {
-            stg.bytes = 0;
-            stg.flops = 0;
-            stg.needs_copy_start = false;
-            stg.needs_sync = false;
-            stg.waits_for_weight_buffer = false;
-            stg.releases_weight_buffer = false;
-          }
-        }
+      for (int l = 0; l < layers; ++l) {
+        const int cid = cached_layout->layer_to_class[size_t(l)];
+        copy_layer_work_into(sc.class_work_scratch[size_t(cid)], work[size_t(l)], sc.stage_pool);
       }
-      if (dst.routing_counted_by == interfaces::BytesCountedBy::estimate) any_estimate_routing = true;
-      if (dst.access_pattern_counted_by == interfaces::BytesCountedBy::estimate) any_estimate_access = true;
+    } else {
+      for (int l = 0; l < layers; ++l) {
+        if (!build_layer_into(shape, l, work[size_t(l)], strip_weight_uploads)) return false;
+      }
     }
     if (work.size() > size_t(layers)) work.resize(size_t(layers));
     last_routing_rows = shape.rows;
     return true;
   };
+
+  // Fast class-cached single-pass evaluation for GPU-serial passes (evaluating each unique
+  // mixed-precision class once, and skipping ctx-invariant classes on subsequent passes of
+  // the same width/phase within PickScratch).
+  if (passes.size() == 1 && bounds_out == nullptr && can_use_cached) {
+    const PassShape& shape = passes[0];
+    if (!(shape.rows > 0) || shape.context_pos < 0) {
+      out.missing = "unmeasured scope: pass needs positive rows and non-negative context";
+      return out;
+    }
+    const size_t n_cls = cached_layout->classes.size();
+    if (sc.class_work_scratch.size() < n_cls) sc.class_work_scratch.resize(n_cls);
+    PassPricerScratch::CtxInvariantSlot* matched_slot = nullptr;
+    if (shape.requests.empty()) {
+      for (auto& sl : sc.inv_slots) {
+        if (sl.valid && sl.layout == cached_layout && sl.pricer == this && sl.rows == shape.rows &&
+            sl.rows_per_pass == plan.rows_per_pass && sl.phase == shape.phase) {
+          matched_slot = &sl;
+          sl.lru_stamp = ++sc.inv_lru_counter;
+          break;
+        }
+      }
+    }
+
+    // Ultra-fast O(n_attn_classes) pure-GPU hit with zero layer_work calls & zero allocations.
+    if (matched_slot && matched_slot->all_classes_cached &&
+        shape.context_pos + shape.rows <= matched_slot->min_attn_dev_kv) {
+      double total_ms = matched_slot->fixed_total_ms;
+      double total_noise = matched_slot->fixed_total_noise;
+      bool any_stage_est = matched_slot->any_est;
+      const int match_rows = shape.rows;
+      const int clo = shape.context_pos;
+      const int chi = shape.context_pos + shape.rows;
+      bool attn_fast_ok = true;
+      for (size_t ti = 0; ti < matched_slot->used_terms; ++ti) {
+        const auto& term = matched_slot->attn_terms[ti];
+        const double pairs = accum_gqa_pairs_gpu_pp(shape.context_pos, shape.rows, term.sliding_window);
+        const double axis = pairs * term.flops_per_pair;
+        if (!(axis > 0.0)) continue;
+        const StageBound sb =
+            time_.stage_ms_by_bucket_index(term.bucket_index, term.tmpl_stage, axis, baked_->cpu_threads,
+                                           match_rows, clo, chi, false);
+        if (!sb.ok || (axis > 0.0 && !(sb.ms > 0.0))) {
+          attn_fast_ok = false;
+          break;
+        }
+        if (sb.sample_count < 2) any_stage_est = true;
+        for (int k = 0; k < term.layer_count; ++k) {
+          total_ms += sb.ms;
+          total_noise += sb.noise_ms;
+        }
+      }
+      if (attn_fast_ok) {
+        if (matched_slot->any_est_routing) any_estimate_routing = true;
+        if (matched_slot->any_est_access) any_estimate_access = true;
+        out.ok = true;
+        out.ms = total_ms;
+        out.noise_ms = total_noise;
+        out.proven = !any_stage_est && !any_estimate_routing && !any_estimate_access;
+        if (!out.proven) {
+          out.missing = std::string("unproven: all_proven=1 has_est=") + (any_stage_est ? "1" : "0") +
+                        " est_routing=" + (any_estimate_routing ? "1" : "0") +
+                        " est_access=" + (any_estimate_access ? "1" : "0");
+        }
+        return out;
+      }
+    }
+
+    const bool use_inv_hit = (matched_slot != nullptr);
+
+    bool all_gpu_serial = true;
+    auto check_cw_gpu_serial = [&](const interfaces::LayerWork& cw) -> bool {
+      if (!cw.valid) return false;
+      for (const auto& st : cw.stages) {
+        if (!stage_is_serial_gpu(st)) return false;
+        for (int dep : st.depends_on) {
+          if (dep < 0 || size_t(dep) >= cw.stages.size()) return false;
+        }
+      }
+      return true;
+    };
+
+    for (size_t c = 0; c < n_cls; ++c) {
+      if (use_inv_hit && cached_layout->classes[c].ctx_invariant) continue;
+      for (auto& st : sc.class_work_scratch[c].stages) sc.stage_pool.push_back(std::move(st));
+      sc.class_work_scratch[c].stages.clear();
+      if (!build_layer_into(shape, cached_layout->classes[c].representative_layer, sc.class_work_scratch[c],
+                            /*strip_weight_uploads=*/false)) {
+        return out;
+      }
+      if (!check_cw_gpu_serial(sc.class_work_scratch[c])) all_gpu_serial = false;
+    }
+    last_routing_rows = shape.rows;
+
+    if (all_gpu_serial) {
+      sc.class_ms_scratch.assign(n_cls, 0.0);
+      sc.class_noise_scratch.assign(n_cls, 0.0);
+      bool any_stage_est = use_inv_hit ? matched_slot->any_est : false;
+      bool slot_fixed_any_est = false;
+      double slot_attn_fixed_ms = 0.0;
+      double slot_attn_fixed_noise = 0.0;
+      bool slot_attn_fixed_est = false;
+      const int match_rows = shape.rows;
+      const int clo = shape.context_pos;
+      const int chi = shape.context_pos + shape.rows;
+      const bool build_slot = !use_inv_hit && shape.requests.empty();
+      PassPricerScratch::CtxInvariantSlot* dst_slot = nullptr;
+      if (build_slot) {
+        dst_slot = &sc.inv_slots[0];
+        for (size_t si = 0; si < PassPricerScratch::kMaxInvSlots; ++si) {
+          if (!sc.inv_slots[si].valid) {
+            dst_slot = &sc.inv_slots[si];
+            break;
+          }
+          if (sc.inv_slots[si].lru_stamp < dst_slot->lru_stamp) dst_slot = &sc.inv_slots[si];
+        }
+        dst_slot->layout = cached_layout;
+        dst_slot->pricer = this;
+        dst_slot->rows = shape.rows;
+        dst_slot->rows_per_pass = plan.rows_per_pass;
+        dst_slot->phase = shape.phase;
+        dst_slot->valid = false;
+        dst_slot->all_classes_cached = true;
+        dst_slot->any_est = false;
+        dst_slot->any_est_routing = any_estimate_routing;
+        dst_slot->any_est_access = any_estimate_access;
+        dst_slot->fixed_total_ms = 0.0;
+        dst_slot->fixed_total_noise = 0.0;
+        dst_slot->min_attn_dev_kv = std::numeric_limits<int>::max();
+        dst_slot->used_terms = 0;
+        dst_slot->lru_stamp = ++sc.inv_lru_counter;
+      }
+
+      for (size_t c = 0; c < n_cls; ++c) {
+        const auto& cls = cached_layout->classes[c];
+        if (use_inv_hit && cls.ctx_invariant) continue;
+        const auto& cw = sc.class_work_scratch[c];
+        double c_ms = 0.0;
+        double c_noise = 0.0;
+        double c_non_attn_ms = 0.0;
+        double c_non_attn_noise = 0.0;
+        bool c_non_attn_est = false;
+        bool c_added_attn_term = false;
+        for (const auto& st : cw.stages) {
+          const double w = stage_work(st);
+          if (!(w > 0)) continue;
+          int32_t b_idx = cls.find_bucket_index(st);
+          if (b_idx < 0) b_idx = time_.resolve_stage_bucket_index(st, baked_->cpu_threads);
+          const StageBound sb =
+              time_.stage_ms_by_bucket_index(b_idx, st, w, baked_->cpu_threads, match_rows, clo, chi, false);
+          if (sb.ok) {
+            if ((st.bytes > 0 || st.flops > 0 || !st.cpu_items.empty()) && !(sb.ms > 0)) {
+              out.missing = "physics contradiction: measured stage reports zero time for nonzero work (stage " +
+                            st.stage_id + ", layer " + std::to_string(cls.representative_layer) + ")";
+              return out;
+            }
+            const bool is_est = (sb.sample_count < 2);
+            if (is_est) any_stage_est = true;
+            c_ms += sb.ms;
+            c_noise += sb.noise_ms;
+            if (dst_slot && cls.ctx_attn_affine_only && st.stage_id == "attn_gpu" && cw.gpu_attention_pairs > 0.0 &&
+                st.flops > 0.0 && b_idx >= 0 && dst_slot->used_terms < dst_slot->attn_terms.size()) {
+              auto& term = dst_slot->attn_terms[dst_slot->used_terms++];
+              term.class_idx = c;
+              term.layer_count = cls.layer_count;
+              term.dev_kv_positions = cls.attn_dev_kv_positions;
+              term.sliding_window = st.dims.sliding_window;
+              term.flops_per_pair = st.flops / cw.gpu_attention_pairs;
+              term.bucket_index = b_idx;
+              term.tmpl_stage.stage_id.assign(st.stage_id);
+              term.tmpl_stage.kernel.assign(st.kernel);
+              term.tmpl_stage.device = st.device;
+              term.tmpl_stage.precision = st.precision;
+              term.tmpl_stage.bytes = st.bytes;
+              term.tmpl_stage.flops = st.flops;
+              term.tmpl_stage.dims = st.dims;
+              term.tmpl_stage.work_axis = st.work_axis;
+              c_added_attn_term = true;
+            } else {
+              c_non_attn_ms += sb.ms;
+              c_non_attn_noise += sb.noise_ms;
+              if (is_est) c_non_attn_est = true;
+            }
+          } else if (st.stage_id == "kv_writeback" && st.kernel.empty() && !(st.flops > 0)) {
+            // GPU KV writeback occurs inline inside the preceding mixer/attention write.
+          } else {
+            out.missing = "unmeasured scope: stage=" + st.stage_id + ", layer=" +
+                          std::to_string(cls.representative_layer) + ", kernel=" +
+                          (st.kernel.empty() ? "<empty>" : st.kernel);
+            return out;
+          }
+        }
+        sc.class_ms_scratch[c] = c_ms;
+        sc.class_noise_scratch[c] = c_noise;
+        if (dst_slot) {
+          if (cls.ctx_invariant) {
+            if (c_non_attn_est) slot_fixed_any_est = true;
+            for (int k = 0; k < cls.layer_count; ++k) {
+              dst_slot->fixed_total_ms += c_ms;
+              dst_slot->fixed_total_noise += c_noise;
+            }
+          } else if (cls.ctx_attn_affine_only && c_added_attn_term &&
+                     shape.context_pos + shape.rows <= cls.attn_dev_kv_positions && cw.cpu_attention_pairs == 0.0) {
+            if (c_non_attn_est) slot_attn_fixed_est = true;
+            dst_slot->min_attn_dev_kv = std::min(dst_slot->min_attn_dev_kv, cls.attn_dev_kv_positions);
+            for (int k = 0; k < cls.layer_count; ++k) {
+              slot_attn_fixed_ms += c_non_attn_ms;
+              slot_attn_fixed_noise += c_non_attn_noise;
+            }
+          } else {
+            dst_slot->all_classes_cached = false;
+          }
+        }
+      }
+
+      if (dst_slot) {
+        if (dst_slot->all_classes_cached) {
+          dst_slot->fixed_total_ms += slot_attn_fixed_ms;
+          dst_slot->fixed_total_noise += slot_attn_fixed_noise;
+          if (slot_attn_fixed_est) slot_fixed_any_est = true;
+        }
+        dst_slot->any_est = slot_fixed_any_est;
+        dst_slot->valid = true;
+      }
+
+      double total_ms = use_inv_hit ? matched_slot->fixed_total_ms : 0.0;
+      double total_noise = use_inv_hit ? matched_slot->fixed_total_noise : 0.0;
+      for (size_t c = 0; c < n_cls; ++c) {
+        const auto& cls = cached_layout->classes[c];
+        if (use_inv_hit && cls.ctx_invariant) continue;
+        for (int k = 0; k < cls.layer_count; ++k) {
+          total_ms += sc.class_ms_scratch[c];
+          total_noise += sc.class_noise_scratch[c];
+        }
+      }
+      if (use_inv_hit) {
+        if (matched_slot->any_est_routing) any_estimate_routing = true;
+        if (matched_slot->any_est_access) any_estimate_access = true;
+      }
+      out.ok = true;
+      out.ms = total_ms;
+      out.noise_ms = total_noise;
+      out.proven = !any_stage_est && !any_estimate_routing && !any_estimate_access;
+      if (!out.proven) {
+        out.missing = std::string("unproven: all_proven=1 has_est=") + (any_stage_est ? "1" : "0") +
+                      " est_routing=" + (any_estimate_routing ? "1" : "0") +
+                      " est_access=" + (any_estimate_access ? "1" : "0");
+      }
+      return out;
+    }
+
+    if (use_inv_hit) {
+      for (size_t c = 0; c < n_cls; ++c) {
+        if (!cached_layout->classes[c].ctx_invariant) continue;
+        for (auto& st : sc.class_work_scratch[c].stages) sc.stage_pool.push_back(std::move(st));
+        sc.class_work_scratch[c].stages.clear();
+        if (!build_layer_into(shape, cached_layout->classes[c].representative_layer, sc.class_work_scratch[c],
+                              /*strip_weight_uploads=*/false)) {
+          return out;
+        }
+      }
+    }
+
+    // Mode B fallback: expand pre-built K class descriptors into per_pass_work[0] (0 extra layer_work calls).
+    if (sc.per_pass_work.empty()) sc.per_pass_work.resize(1);
+    auto& work0 = sc.per_pass_work[0];
+    if (work0.size() < size_t(layers)) work0.resize(size_t(layers));
+    for (int l = 0; l < layers; ++l) {
+      const int cid = cached_layout->layer_to_class[size_t(l)];
+      copy_layer_work_into(sc.class_work_scratch[size_t(cid)], work0[size_t(l)], sc.stage_pool);
+    }
+    if (work0.size() > size_t(layers)) work0.resize(size_t(layers));
+    sc.chunks.clear();
+    sc.chunks.push_back(ChunkView{shape.context_pos, shape.context_pos + shape.rows, shape.rows, &work0, 0,
+                                  shape.group_id});
+    static const std::string kUnitTagB = "unit";
+    const std::string& pkey_b = precomputed_pkey ? *precomputed_pkey : make_placement_id(plan);
+    PhasePrice priced_b =
+        price_chunks(sc.chunks, plan, buffer_count_, filtered_speed_, series_index_, /*peaks=*/nullptr,
+                     shape.phase, kUnitTagB, kUnitTagB, baked_->cpu_threads, /*diffs=*/nullptr, &time_,
+                     &sc.schedule, /*collect_bounds=*/false, &pkey_b);
+    if (!priced_b.ok) {
+      out.missing = priced_b.reason.empty() ? "unmeasured scope: pass has no price" : priced_b.reason;
+      return out;
+    }
+    out.ok = true;
+    out.ms = priced_b.ms;
+    out.noise_ms = priced_b.noise_ms;
+    out.proven = priced_b.all_proven && !priced_b.has_estimates && !any_estimate_routing && !any_estimate_access;
+    if (!out.proven) {
+      out.missing = std::string("unproven: all_proven=") + (priced_b.all_proven ? "1" : "0") +
+                    " has_est=" + (priced_b.has_estimates ? "1" : "0") +
+                    " est_routing=" + (any_estimate_routing ? "1" : "0") +
+                    " est_access=" + (any_estimate_access ? "1" : "0");
+    }
+    return out;
+  }
 
   static const std::string kUnitTag = "unit";
 

@@ -1160,11 +1160,16 @@ struct Scheduler {
       // Section 5 item e: symmetric discrete-event active-set simulation using
       // measured class-specific concurrent CPU+DMA / H2D+D2H service rates.
       const size_t N = items.size();
-      std::vector<double> nom_dur(N, 0.0);
-      std::vector<double> nom_bytes(N, 0.0);
-      std::vector<double> rem_work(N, 0.0);
-      std::vector<double> solo_rate(N, 1.0);
-      std::vector<int> rem_indeg(N, 0);
+      auto& nom_dur = s->joint_nom_dur;
+      auto& nom_bytes = s->joint_nom_bytes;
+      auto& rem_work = s->joint_rem_work;
+      auto& solo_rate = s->joint_solo_rate;
+      auto& rem_indeg = s->joint_rem_indeg;
+      nom_dur.assign(N, 0.0);
+      nom_bytes.assign(N, 0.0);
+      rem_work.assign(N, 0.0);
+      solo_rate.assign(N, 1.0);
+      rem_indeg.assign(N, 0);
       for (size_t i = 0; i < N; ++i) {
         const Item& it = items[i];
         const auto& st = *it.stage;
@@ -1247,7 +1252,8 @@ struct Scheduler {
         rem_indeg[i] = pred_offsets[i + 1] - pred_offsets[i];
       }
 
-      std::array<std::vector<int>, 6> ready_q;
+      auto& ready_q = s->joint_ready_q;
+      for (auto& q : ready_q) q.clear();
       std::array<int, 6> active{-1, -1, -1, -1, -1, -1};
       double dev_ready_t[6] = {t_gpu, t_cpu, t_h2d, t_d2h, t_disk, t_host};
       double t = std::min({t_gpu, t_cpu, t_h2d, t_d2h, t_disk, t_host});
@@ -2480,11 +2486,13 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const OffloadPlan&
     for (const auto& c : chunks) {
       for (size_t l = 0; l < c.layers->size(); ++l) {
         const auto& stages = (*c.layers)[l].stages;
-        std::vector<int> covered_stages;
+        auto& covered_stages = sc.block_covered_stages;
+        covered_stages.clear();
         const MeasuredStageSample* sample =
             match_whole_layer(speed, phase, *pkey_ptr, int(l), c, stages, &covered_stages, cpu_threads);
         if (!sample) continue;
-        std::vector<int> nodes;
+        auto& nodes = sc.block_nodes_scratch;
+        nodes.clear();
         for (int si : covered_stages) {
           for (size_t i = 0; i < sc.items.size(); ++i) {
             const Item& it = sc.items[i];
@@ -3343,14 +3351,6 @@ PassAffineProbe schedule_probe_single_pass_affine(
   const std::string& pkey = precomputed_pkey ? *precomputed_pkey : pkey_local;
   const std::vector<ChunkView> one_chunk{chunk};
 
-  // Detect shared-bandwidth allocation or whole-block overrides up front:
-  // neither may ever yield certified affine pieces (Section 5 Build Step 3).
-  const bool has_concurrent_ram =
-      (find_concurrent_ram_profile(speed, cpu_threads, HostMemoryClass::pinned) != nullptr) ||
-      (find_concurrent_ram_profile(speed, cpu_threads, HostMemoryClass::pageable) != nullptr);
-  const bool has_agg_ram = is_measured_transfer_rate(speed.shared_ram_bytes_per_ms);
-  const bool ram_shared = !has_agg_ram && !has_concurrent_ram;
-
   // Build exact single-pass graph using the canonical build_graph.
   const size_t n_slots = std::max<size_t>(1, size_t(buffer_count.value_or(1)));
   std::string why;
@@ -3359,6 +3359,21 @@ PassAffineProbe schedule_probe_single_pass_affine(
     out.fail_reason = why.empty() ? "invalid stage graph" : why;
     return out;
   }
+
+  // Detect shared-bandwidth allocation or whole-block overrides up front:
+  // shared RAM contention only applies when at least one stage in the pass actually touches RAM/CPU/PCIe.
+  bool any_ram_stage = false;
+  for (const auto& it : scratch.items) {
+    if (it.stage && stage_uses_ram(it.stage->device)) {
+      any_ram_stage = true;
+      break;
+    }
+  }
+  const bool has_concurrent_ram =
+      (find_concurrent_ram_profile(speed, cpu_threads, HostMemoryClass::pinned) != nullptr) ||
+      (find_concurrent_ram_profile(speed, cpu_threads, HostMemoryClass::pageable) != nullptr);
+  const bool has_agg_ram = is_measured_transfer_rate(speed.shared_ram_bytes_per_ms);
+  const bool ram_shared = !any_ram_stage || (!has_agg_ram && !has_concurrent_ram);
 
   // Check if a whole-block override applies to this single pass.
   bool block_override = false;
@@ -3392,8 +3407,8 @@ PassAffineProbe schedule_probe_single_pass_affine(
     out.noise_ms = priced.noise_ms;
     out.has_estimates = priced.has_estimates;
     out.all_proven = priced.all_proven;
-    out.self_contained = (placement.order == interfaces::PrefillOrder::pass_by_pass) && !has_agg_ram &&
-                         !has_concurrent_ram;
+    out.self_contained = (placement.order == interfaces::PrefillOrder::pass_by_pass) &&
+                         (!any_ram_stage || (!has_agg_ram && !has_concurrent_ram));
     out.affine_eligible = false;
     return out;
   }
