@@ -638,7 +638,7 @@ const ArchEntry* find_architecture(std::string_view name) {
 }
 
 // Whether `entry`'s model runs the file's LoRA adapter (--lora), if it was given one.  An architecture whose build
-// never looks for one (Qwen4Exp's, gpt-oss's) would take it for a drafter it does not know.
+// never looks for one (Qwen4Exp's, gpt-oss's, Gemma 4's) would take it for a drafter it does not know.
 bool lora_runs(const ArchEntry& entry, const ModelFile& file, std::string* err) {
   if (entry.lora) return true;
   for (int i = 0; i < file.companions(); ++i) {

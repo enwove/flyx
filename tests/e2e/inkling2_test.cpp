@@ -4773,8 +4773,8 @@ void test_prefill_borrows_exec(const std::string& model_path) {
 
 // An Inkling-2 adapter as Tinker saves one: PEFT's names under language_model. (attn.wq_du, ..., mlp.experts.w1, w3,
 // w2, lm_head), float32, the routed experts' stacks packed as Tinker packs them (gate and up share one lora_A
-// [1, r, H] and have a lora_B an expert [E, I, r]; down has a lora_A an expert [E, r, I] and one lora_B [1, H, r]), on
-// every linear of every layer and on the head.  Its values are bf16's, what the backends run an adapter in.
+// [1, r, H] and have a lora_B per expert [E, I, r]; down has a lora_A per expert [E, r, I] and one lora_B [1, H, r]),
+// on every linear of every layer and on the head.  Its values are bf16's, what the backends run an adapter in.
 struct TinyAdapter {
   struct Tensor {
     std::vector<int64_t> shape;

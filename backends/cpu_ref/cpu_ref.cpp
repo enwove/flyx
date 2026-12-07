@@ -859,7 +859,7 @@ void rel_attn_mixer(RefSeq* s, const flyx_rel_attn_block& B, bool verify) {
   lin(M, B.rel, inputs[0].data(), R, H, nh * dr, rel_q.data(), R);
   lin(M, B.sink_proj, inputs[0].data(), R, H, nh, sink.data(), R);
   lin(M, B.gate, inputs[0].data(), R, H, q_dim, gate.data(), R);
-  // Its adapters (ABI 92) on the rows each linear read: q, rel and gate the q input's, k and v their own.
+  // Its adapters (ABI 92) on the rows each linear reads: q, rel and gate the q input's, k and v their own.
   lora(M, B.lora[FLYX_REL_LIN_Q], inputs[0].data(), R, H, q_dim, q.data());
   lora(M, B.lora[FLYX_REL_LIN_K], inputs[1].data(), R, H, kv_dim, k_raw.data());
   lora(M, B.lora[FLYX_REL_LIN_V], inputs[2].data(), R, H, kv_dim, v_raw.data());

@@ -1285,7 +1285,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
   f.lora = moe_lora(L, b, carve);
   // Its adapters read the gate|up rows the GPU's expert GEMMs write: the CPU computes none of its experts
   expect(!f.lora || !f.cold_gu, "an MoE layer with adapters whose cold experts the CPU computes");
-  // nor with gate and up stacked under gate's scale: up's delta would come out times up's over gate's
+  // nor stacks gate and up under gate's scale (up_over_gate): up's delta would come out times up's over gate's
   expect(!f.lora || up_over_gate.empty(), "an MoE layer with adapters whose gate and up have scales apart");
   return f;
 }

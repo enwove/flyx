@@ -7,7 +7,7 @@
 // ("layout": "hf"): models/<arch> knows how its weights' rows sit against those, and which linears it runs one beside.
 //
 // Only what the engine can run as y = W x + scale b (a x) is read: plain LoRA on the linears of the decoder layers and
-// on the head, and on a sparse MoE's routed experts as an adapter trained on Tinker packs them (moe.gate / moe.up: one
+// on the head, and on a sparse MoE's routed experts as Tinker packs an adapter it trains (moe.gate / moe.up: one
 // lora_A the experts share, a lora_B each; moe.down: a lora_A each, one lora_B they share).  Anything else in the file
 // (DoRA magnitudes, embedding adapters, modules saved whole, a vision tower's adapters, ranks or alphas per module) is
 // refused by name, never left out: a model without it would decode another model.

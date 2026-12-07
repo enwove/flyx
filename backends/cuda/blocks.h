@@ -548,8 +548,8 @@ struct MoeBlock {
   // Its routed experts' adapters (ABI 92): a_in gate's and up's a's, which every expert shares [2 rank, hidden];
   // a_out down's, an expert's own [E, rank, inter]; b gate's and up's an expert's own [E, inter, rank], down's shared
   // [hidden, rank]; experts in their logical order (RowBufs::lora_ids, never a mapped layer's slots).  Its experts run
-  // unfused (its sublayer boundaries fused: moe_layer), on the GPU's (resident or read from their mapped pages): never
-  // the CPU's (load_layout.cpp cpu_refusal).
+  // unfused (its sublayer boundaries fused: moe_layer) and on the GPU (resident or read from their mapped pages), never
+  // on the CPU (load_layout.cpp cpu_refusal).
   Adapters lora;
 };
 
