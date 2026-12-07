@@ -987,6 +987,7 @@ const std::vector<OptionSpec>& option_specs() {
          return o.kernels.moe_pairs_f16 ? "moe_pairs_f16=1" : "moe_pairs_f16=0";
        }},
       kernel_flag_opt("q8_tma", &KernelOptions::q8_tma),
+      kernel_flag_opt("trial_large_row_ffn", &KernelOptions::trial_large_row_ffn),
       {"warm",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!parse_whole_val(key, val, &o->kernels.warm, err)) return false;
@@ -1106,6 +1107,8 @@ const EnvAlias kEnvAliases[] = {
     {"FLYX_SIDE_COMPANION", "side_companion", [](BackendOptions* o, int v) { o->kernels.side_companion = v != 0; }},
     {"FLYX_SIDE_KV", "side_kv", [](BackendOptions* o, int v) { o->kernels.side_kv = v != 0; }},
     {"FLYX_WDDM_BUDGET", "wddm_budget", [](BackendOptions* o, int v) { o->wddm_budget = v != 0; }},
+    {"FLYX_TRIAL_LARGE_ROW_FFN", "trial_large_row_ffn",
+     [](BackendOptions* o, int v) { o->kernels.trial_large_row_ffn = v != 0; }},
 };
 
 }  // namespace

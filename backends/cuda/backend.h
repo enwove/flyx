@@ -575,6 +575,7 @@ struct RowNeeds {
   // (wide=auto)
   bool fp4 = false;
   bool dspark = false;
+  size_t ffn_w_elems = 0;  // largest packed q8 MLP weight count max(2*I*H, H*I) for trial_large_row_ffn scratch
 };
 
 // option head_cert: head_certify's scratch (row norms, bound keys, surviving columns and their count), shared in shape

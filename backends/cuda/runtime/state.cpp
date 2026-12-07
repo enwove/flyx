@@ -85,6 +85,10 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       n.act = std::max(n.act, f->inter);
       if (!f->w_gu.packed() && !f->w_down.packed()) n.glu = true;
       if (f->w_gu.q8_inputs() || f->w_down.q8_inputs()) n.q8 = true;
+      if (!f->body_only && !f->lora && f->w_gu.packed() && f->w_down.packed() && f->w_gu.q8_inputs() &&
+          f->w_down.q8_inputs() && f->hidden % 128 == 0 && f->inter % 128 == 0) {
+        n.ffn_w_elems = std::max(n.ffn_w_elems, size_t(2) * size_t(f->inter) * size_t(f->hidden));
+      }
       n.lora = std::max(n.lora, 2 * f->lora.rank);
       lora_part(2, f->lora.rank, f->hidden, f->inter);
       ks({f->hidden, f->inter, f->lora.rank});
@@ -476,7 +480,15 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
       b->mhn = f(size_t(R) * H);
     }
   }
-  if (prefill) carve_scratch();
+  if (prefill) {
+    carve_scratch();
+    if (m->opt.kernels.trial_large_row_ffn && R >= kTrialLargeRowFfnMinRows && n.ffn_w_elems > 0 &&
+        gemm_q8f_large_supported()) {
+      b->scratch.ffn_w_q8 = static_cast<int8_t*>(alloc(n.ffn_w_elems));
+      b->scratch.ffn_w_scale = static_cast<float*>(alloc((n.ffn_w_elems / 32) * sizeof(float)));
+      b->scratch.ffn_w_elems = n.ffn_w_elems;
+    }
+  }
 }
 
 template <class Alloc>

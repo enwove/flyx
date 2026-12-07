@@ -250,7 +250,10 @@ struct KernelOptions {
                                    // 8-bit rows both GEMMs read, staged once
   bool q8_tma = true;              // Q8_0 weights' prefill GEMM on 8-bit inputs: TMA-fed warp-specialized tiles
                                    // (sm_120a; gemm_q8_0_tma), else the configured k_gemm_blocks_q8
+  bool trial_large_row_ffn = false;  // trial: dequant GGML FFN weights once per large prefill pass + L2-swizzled
+                                     // TMA INT8 Tensor-Core GEMM with fused SwiGLU (FLYX_TRIAL_LARGE_ROW_FFN=1)
 };
+constexpr int kTrialLargeRowFfnMinRows = 1024;
 // Elements from one of the three bf16 planes a 1..16-row GEMM on rows of K values reads to the next, in a session's
 // round set (launch.cu: the rule and what it was measured on).
 size_t plane_gap(int K);
@@ -326,6 +329,10 @@ struct Scratch {
   float* glu_amax = nullptr;
   // Whether the last gemm_glu_staged ran W4A4 (glu_amax holds its rows' maxima; host state of the launches).
   mutable bool glu_w4a4 = false;
+  // Trial large-row FFN dequantized weight scratch (alloc_rows; accounted in prefill workspace budget).
+  int8_t* ffn_w_q8 = nullptr;
+  float* ffn_w_scale = nullptr;
+  size_t ffn_w_elems = 0;
 };
 // Scratch for passes of up to `rows` rows whose GEMMs have K <= k_max: its
 // bytes, and its buffers carved from `bytes` of memory at a 256-byte boundary
@@ -2126,6 +2133,9 @@ void gemm_w4a4(const uint8_t* Aq, const uint8_t* As, const float* Ar, const uint
                const float* RS, int N, int K, float* y, int ldy, int M, bool accumulate, cudaStream_t st,
                int cfg = -1, bf16* glu = nullptr, float* glu_amax = nullptr, bf16* y16 = nullptr);
 
+// Dequantize a packed GGML block matrix W [W.rows, K] into Q8 codes int8 [W.rows][K] and float32 scales
+// [W.rows][K/32] (exact for kSub==32 && kFlatRun==0 types; per-32 float->q8 otherwise).
+void blocks_dequant_q8(const BlockMat& W, int K, int8_t* out_q8, float* out_scale, cudaStream_t st);
 // ---- Q8_0 prefill GEMM on 8-bit inputs with TMA loads (sm_120a; KernelOptions::q8_tma) ----
 // Whether this build has it and the device runs it (compute capability 12.x).
 bool gemm_q8_0_tma_supported();
@@ -2134,6 +2144,13 @@ bool gemm_q8_0_tma_supported();
 // k_gemm_blocks_q8<FQ8_0> in every configuration.  false (nothing launched): the shapes or pointers do not fit it.
 bool gemm_q8_0_tma(const int8_t* A, const float* a_scale, const uint8_t* W, const uint16_t* w_scale, int N, int K,
                    float* y, int ldy, int M, bool accumulate, int runs, cudaStream_t st);
+
+// ---- Large-row INT8 prefill GEMM with float32 per-32 scales & TMA loads (sm_120a; trial_large_row_ffn) ----
+bool gemm_q8f_large_supported();
+bool gemm_q8f_large(const int8_t* A, const float* a_scale, const int8_t* W, const float* w_scale, int N, int K,
+                    float* y, int ldy, int M, bool accumulate, cudaStream_t st);
+bool gemm_q8f_large_glu_q8(const int8_t* A, const float* a_scale, const int8_t* W, const float* w_scale, int I, int K,
+                           int8_t* out_q8, float* out_scale, int M, cudaStream_t st);
 
 // ---- Device-side intra-round confidence stopping (CUDA conditional graphs) ----
 struct DevStopState {

@@ -680,4 +680,8 @@ void dots_blocks(const BlockMat& W, int K, const int* idx, const int* count, flo
   ops_of(W.dtype, "dots with rows of a table").dots(W, K, idx, count, out, ld, cap, x, ldx, rows, st);
 }
 
+void blocks_dequant_q8(const BlockMat& W, int K, int8_t* out_q8, float* out_scale, cudaStream_t st) {
+  ops_of(W.dtype, "dequantize to Q8").dequant_q8(W, K, out_q8, out_scale, st);
+}
+
 }  // namespace flyx::cuda

@@ -2714,6 +2714,117 @@ void bench_pass(int argc, char** argv) {
   for (void* q : {(void*)x, (void*)y, mem}) cudaFree(q);
 }
 
+// Old vs new large-row FFN microbenchmark on Qwen3.8-27B's FFN shape (H=5120, I=17408) across widths 256..32768.
+void bench_ffn_large(int argc, char** argv) {
+  const char* tname = argc > 2 ? argv[2] : "IQ3_XXS";
+  const BlockType* t = nullptr;
+  for (const BlockType& b : kBlockTypes)
+    if (std::string(tname) == b.name) t = &b;
+  if (!t) {
+    std::printf("usage: cuda_bench ffn_large [TYPE]\n");
+    std::exit(2);
+  }
+  header();
+  if (!gemm_q8f_large_supported()) {
+    std::printf("gemm_q8f_large not supported on this device\n");
+    return;
+  }
+  blocks_init();
+  constexpr int H = 5120, I = 17408;
+  constexpr double kFlopsPerRow = 2.0 * 3.0 * double(H) * double(I);  // 0.53477376 GFLOP/row/layer
+  constexpr double kPeakTops = 388.1;                                 // measured RTX 5070 Ti s8->s32 m16n8k32 peak
+  const size_t w_elems = size_t(2) * I * H;
+  const size_t w_scratch_bytes = w_elems + (w_elems / 32) * sizeof(float);
+
+  std::vector<BlockMat> w_gu_v = block_copies(t->dtype, 2 * I, H);
+  std::vector<BlockMat> w_dn_v = block_copies(t->dtype, H, I);
+  for (BlockMat& m : w_gu_v) m.q8 = true;
+  for (BlockMat& m : w_dn_v) m.q8 = true;
+  int8_t* w_q8 = nullptr;
+  float* w_sc = nullptr;
+  float* nw = nullptr;
+  CK(cudaMalloc(&w_q8, w_elems));
+  CK(cudaMalloc(&w_sc, (w_elems / 32) * sizeof(float)));
+  CK(cudaMalloc(&nw, size_t(H) * sizeof(float)));
+  k_fill_f<<<16, 256>>>(nw, H, 11u, 0.5f, 1.5f);
+
+  std::printf("FFN large-row benchmark: type=%s H=%d I=%d (0.534774 GFLOP/row/layer, scratch=%zu B = %.2f MiB)\n",
+              t->name, H, I, w_scratch_bytes, double(w_scratch_bytes) / (1024.0 * 1024.0));
+  std::printf("%6s | %8s %7s %7s | %8s %8s %8s %7s %7s %6s | %7s\n", "width", "old_ms", "old_us", "oldTOPS", "deq_ms",
+              "gemm_ms", "new_ms", "new_us", "newTOPS", "%peak", "speedup");
+
+  const int widths[] = {256, 1024, 2048, 4096, 8192, 16384, 32768};
+  size_t idx = 0;
+  for (int R : widths) {
+    const int reps = R <= 4096 ? 8 : (R <= 8192 ? 5 : 3);
+    void* sc_mem = nullptr;
+    const size_t sc_bytes = scratch_bytes(R, I);
+    CK(cudaMalloc(&sc_mem, sc_bytes));
+    const Scratch sc = scratch_in(sc_mem, sc_bytes, R, I);
+    const Launch L{0, &sc, &g_bench_opts};
+
+    float *x = nullptr, *proj = nullptr;
+    CK(cudaMalloc(&x, size_t(R) * H * sizeof(float)));
+    CK(cudaMalloc(&proj, size_t(R) * 2 * I * sizeof(float)));
+    k_fill_f<<<128, 256>>>(x, size_t(R) * H, 7u, -0.5f, 1.0f);
+
+    int8_t* act_q8 = reinterpret_cast<int8_t*>(proj);
+    const size_t act_q8_bytes = (size_t(R) * I + 255) & ~size_t(255);
+    float* act_sc = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(proj) + act_q8_bytes);
+
+    auto run_old = [&] {
+      const BlockMat& gu = w_gu_v[idx % w_gu_v.size()];
+      const BlockMat& dn = w_dn_v[idx % w_dn_v.size()];
+      ++idx;
+      rmsnorm_split(x, H, nw, 0.f, 1e-6f, R, H, L, true);
+      gemm_blocks_staged(gu, H, proj, 2 * I, R, false, L);
+      swiglu_split(proj, 2 * I, I, R, L, true);
+      gemm_blocks_staged(dn, I, x, H, R, true, L);
+    };
+    auto run_deq = [&] {
+      const BlockMat& gu = w_gu_v[idx % w_gu_v.size()];
+      const BlockMat& dn = w_dn_v[idx % w_dn_v.size()];
+      ++idx;
+      blocks_dequant_q8(gu, H, w_q8, w_sc, 0);
+      blocks_dequant_q8(dn, I, w_q8, w_sc, 0);
+    };
+    auto run_new = [&] {
+      const BlockMat& gu = w_gu_v[idx % w_gu_v.size()];
+      const BlockMat& dn = w_dn_v[idx % w_dn_v.size()];
+      ++idx;
+      rmsnorm_split(x, H, nw, 0.f, 1e-6f, R, H, L, true);
+      blocks_dequant_q8(gu, H, w_q8, w_sc, 0);
+      gemm_q8f_large_glu_q8(sc.q8, sc.q8_scale, w_q8, w_sc, I, H, act_q8, act_sc, R, 0);
+      blocks_dequant_q8(dn, I, w_q8, w_sc, 0);
+      gemm_q8f_large(act_q8, act_sc, w_q8, w_sc, H, I, x, H, R, true, 0);
+    };
+
+    for (int w = 0; w < 2; ++w) run_old();
+    const double old_ms = time_ms(run_old, reps);
+    for (int w = 0; w < 2; ++w) run_deq();
+    const double deq_ms = time_ms(run_deq, reps);
+    for (int w = 0; w < 2; ++w) run_new();
+    const double new_ms = time_ms(run_new, reps);
+    const double gemm_ms = std::max(0.0, new_ms - deq_ms);
+    const double gflop = kFlopsPerRow * R / 1e9;
+    const double old_tops = gflop / (old_ms * 1e-3) / 1e3;
+    const double new_tops = gflop / (new_ms * 1e-3) / 1e3;
+    std::printf("%6d | %8.3f %7.3f %7.1f | %8.3f %8.3f %8.3f %7.3f %7.1f %5.1f%% | %6.2fx\n", R, old_ms,
+                old_ms * 1e3 / R, old_tops, deq_ms, gemm_ms, new_ms, new_ms * 1e3 / R, new_tops,
+                100.0 * new_tops / kPeakTops, old_ms / new_ms);
+    std::fflush(stdout);
+
+    CK(cudaFree(x));
+    CK(cudaFree(proj));
+    CK(cudaFree(sc_mem));
+  }
+  free_copies(w_gu_v);
+  free_copies(w_dn_v);
+  CK(cudaFree(w_q8));
+  CK(cudaFree(w_sc));
+  CK(cudaFree(nw));
+}
+
 // The prefill GEMM with inputs in 8 bits on the layers above (type T, else IQ2_XXS): every configuration with K in
 // 1, 2, 4, 8 and 16 runs, in turn / side by side, at passes of 32, 64, 128 and 512 rows; ms a GEMM.  The numbers behind
 // variants' blocks_q8 and blocks_q8_runs: runs other than the table's give other bits, and are only timed here.
@@ -3501,6 +3612,7 @@ int main(int argc, char** argv) {
   else if (what == "round") bench_round(argc, argv);
   else if (what == "glu") bench_glu(argc, argv);
   else if (what == "pass") bench_pass(argc, argv);
+  else if (what == "ffn_large") bench_ffn_large(argc, argv);
   else if (what == "stack") bench_stack(argc, argv);
   else if (what == "mma") bench_mma();
   else if (what == "host_read") bench_host_read();

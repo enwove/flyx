@@ -1227,4 +1227,158 @@ void test_draft_pick_blocks() {
   }
 }
 
+void test_ffn_large() {
+  std::printf("ffn_large (blocks_dequant_q8 + gemm_q8f_large + gemm_q8f_large_glu_q8)\n");
+  if (!gemm_q8f_large_supported()) {
+    std::printf("  skip: gemm_q8f_large requires sm_120a\n");
+    return;
+  }
+  blocks_init();
+  const int dtypes[] = {FLYX_DT_GGML_Q8_0,    FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_IQ3_S, FLYX_DT_GGML_IQ4_XS,
+                        FLYX_DT_GGML_IQ2_XXS, FLYX_DT_GGML_IQ1_S,   FLYX_DT_GGML_IQ2_S, FLYX_DT_GGML_IQ2_XS,
+                        FLYX_DT_GGML_IQ1_M,   FLYX_DT_GGML_Q2_K,    FLYX_DT_GGML_Q3_K,  FLYX_DT_GGML_Q4_K,
+                        FLYX_DT_GGML_Q6_K};
+  const int K = 512, N = 192, R_big = 257, R_small = 130;
+  const Vec x = randv(size_t(R_big) * K);
+  const Vec y0 = randv(size_t(R_big) * N);
+  float* dx = up(x);
+  float* dy = dev<float>(size_t(R_big) * N);
+  blocks_stage(dx, K, K, R_big, TL, true);
+  // Reference Q8_1 inputs (exact round_q8 of x)
+  std::vector<double> xq(size_t(R_big) * K);
+  {
+    std::vector<int8_t> p(K);
+    std::vector<float> d(K / 32);
+    for (int r = 0; r < R_big; ++r) {
+      ops::round_q8(x.data() + size_t(r) * K, K, p.data(), d.data());
+      for (int k = 0; k < K; ++k) xq[size_t(r) * K + k] = double(d[size_t(k / 32)]) * p[size_t(k)];
+    }
+  }
+  int8_t* w_q8 = dev<int8_t>(size_t(N) * K);
+  float* w_sc = dev<float>(size_t(N) * (K / 32));
+
+  for (int dt : dtypes) {
+    const BlockType& bt = block_type(dt);
+    const std::string tag = std::string(bt.name) + ": ";
+    const auto file = random_blocks(bt, size_t(N) * size_t(K / flyx_block_values(dt)));
+    const BlockMat W = up_blocks(dt, file, N);
+    flyx_tensor_view view{};
+    view.dtype = dt;
+    view.ndim = 2;
+    view.shape[0] = N;
+    view.shape[1] = K;
+    view.data = file.data();
+    view.nbytes = file.size();
+
+    blocks_dequant_q8(W, K, w_q8, w_sc, 0);
+    CK(cudaGetLastError());
+
+    // Build float64 reference using the exact weight representation of blocks_dequant_q8:
+    // for kSub==32 && kFlatRun==0 types this is the exact GGML weight; for kSub==16 / min types
+    // it is the per-32 round_q8 of the decoded GGML weight (Gate 1: identical rounding in reference).
+    const bool exact_sub32 = dt == FLYX_DT_GGML_Q8_0 || dt == FLYX_DT_GGML_IQ3_XXS || dt == FLYX_DT_GGML_IQ3_S ||
+                             dt == FLYX_DT_GGML_IQ4_XS || dt == FLYX_DT_GGML_IQ2_XXS || dt == FLYX_DT_GGML_IQ1_S;
+    std::vector<double> w_ref(size_t(N) * K);
+    std::vector<double> raw_row(K);
+    std::vector<int8_t> wp(K);
+    std::vector<float> wd(K / 32);
+    for (int n = 0; n < N; ++n) {
+      ops::load_run(&view, size_t(n) * K, K, raw_row.data());
+      if (exact_sub32) {
+        std::copy(raw_row.begin(), raw_row.end(), w_ref.begin() + size_t(n) * K);
+      } else {
+        ops::round_q8(raw_row.data(), K, wp.data(), wd.data());
+        for (int k = 0; k < K; ++k) w_ref[size_t(n) * K + k] = double(wd[size_t(k / 32)]) * wp[size_t(k)];
+      }
+    }
+    Vec want(size_t(R_big) * N), want_acc(size_t(R_big) * N);
+    for (int r = 0; r < R_big; ++r) {
+      for (int n = 0; n < N; ++n) {
+        double s = 0.0;
+        for (int k = 0; k < K; ++k) s += xq[size_t(r) * K + k] * w_ref[size_t(n) * K + k];
+        want[size_t(r) * N + n] = s;
+        want_acc[size_t(r) * N + n] = y0[size_t(r) * N + n] + s;
+      }
+    }
+
+    // 1. Plain gemm_q8f_large (accumulate=false and accumulate=true)
+    CK(cudaMemset(dy, 0xFF, want.size() * sizeof(float)));
+    const bool ok0 = gemm_q8f_large(TL.scratch->q8, TL.scratch->q8_scale, w_q8, w_sc, N, K, dy, N, R_big, false, 0);
+    CK(cudaGetLastError());
+    const Vec got_big = down(dy, want.size());
+    expect(tag + "gemm_q8f_large 257x192x512", got_big, want, ok0 ? 2e-5 : 0.0);
+
+    CK(cudaMemcpy(dy, std::vector<float>(y0.begin(), y0.end()).data(), want.size() * sizeof(float),
+                  cudaMemcpyHostToDevice));
+    const bool ok1 = gemm_q8f_large(TL.scratch->q8, TL.scratch->q8_scale, w_q8, w_sc, N, K, dy, N, R_big, true, 0);
+    CK(cudaGetLastError());
+    expect(tag + "gemm_q8f_large accumulate=true", down(dy, want.size()), want_acc, ok1 ? 2e-5 : 0.0);
+
+    // 2. Gate 4: row-count invariance (R_small vs R_big must be bit-identical on shared rows)
+    CK(cudaMemset(dy, 0xFF, size_t(R_small) * N * sizeof(float)));
+    const bool ok_s = gemm_q8f_large(TL.scratch->q8, TL.scratch->q8_scale, w_q8, w_sc, N, K, dy, N, R_small, false, 0);
+    CK(cudaGetLastError());
+    expect(tag + "gemm_q8f_large row-count invariance (130 vs 257)", down(dy, size_t(R_small) * N),
+           Vec(got_big.begin(), got_big.begin() + size_t(R_small) * N), ok_s ? 0.0 : -1.0);
+
+    // 3. Fused SwiGLU -> Q8_1 epilogue (I = N / 2 = 96, multiple of 32, non-multiple of 64 to test partial tile!)
+    const int I = N / 2;
+    int8_t* out_q8 = dev<int8_t>(size_t(R_big) * I);
+    float* out_sc = dev<float>(size_t(R_big) * (I / 32));
+    CK(cudaMemset(out_q8, 0x5A, size_t(R_big) * I));
+    CK(cudaMemset(out_sc, 0x5A, size_t(R_big) * (I / 32) * sizeof(float)));
+    const bool ok_g =
+        gemm_q8f_large_glu_q8(TL.scratch->q8, TL.scratch->q8_scale, w_q8, w_sc, I, K, out_q8, out_sc, R_big, 0);
+    CK(cudaGetLastError());
+    std::vector<int8_t> hq_big(size_t(R_big) * I);
+    std::vector<float> hs_big(size_t(R_big) * (I / 32));
+    CK(cudaMemcpy(hq_big.data(), out_q8, hq_big.size(), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(hs_big.data(), out_sc, hs_big.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    Vec got_glu(size_t(R_big) * I), want_glu(size_t(R_big) * I);
+    for (int r = 0; r < R_big; ++r) {
+      std::vector<double> sw(I);
+      for (int i = 0; i < I; ++i) {
+        const double g = want[size_t(r) * N + i];
+        const double u = want[size_t(r) * N + I + i];
+        sw[i] = (g / (1.0 + std::exp(-g))) * u;
+      }
+      std::vector<int8_t> rp(I);
+      std::vector<float> rd(I / 32);
+      ops::round_q8(sw.data(), I, rp.data(), rd.data());
+      for (int i = 0; i < I; ++i) {
+        want_glu[size_t(r) * I + i] = double(rd[size_t(i / 32)]) * rp[size_t(i)];
+        got_glu[size_t(r) * I + i] = double(hs_big[size_t(r) * (I / 32) + size_t(i / 32)]) * hq_big[size_t(r) * I + i];
+      }
+    }
+    // Tolerance covers +/- 1 int8 rounding boundary on near-halfway values (~1/127 of group max).
+    expect(tag + "gemm_q8f_large_glu_q8 vs float64 swiglu+q8", got_glu, want_glu, ok_g ? 1e-2 : 0.0);
+
+    // Gate 4 row-count invariance on GLU output (bit-identical codes and scales for rows 0..R_small-1)
+    CK(cudaMemset(out_q8, 0x5A, size_t(R_small) * I));
+    CK(cudaMemset(out_sc, 0x5A, size_t(R_small) * (I / 32) * sizeof(float)));
+    const bool ok_gs =
+        gemm_q8f_large_glu_q8(TL.scratch->q8, TL.scratch->q8_scale, w_q8, w_sc, I, K, out_q8, out_sc, R_small, 0);
+    CK(cudaGetLastError());
+    std::vector<int8_t> hq_sm(size_t(R_small) * I);
+    std::vector<float> hs_sm(size_t(R_small) * (I / 32));
+    CK(cudaMemcpy(hq_sm.data(), out_q8, hq_sm.size(), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(hs_sm.data(), out_sc, hs_sm.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    const bool glu_same = ok_gs && std::equal(hq_sm.begin(), hq_sm.end(), hq_big.begin()) &&
+                          std::equal(hs_sm.begin(), hs_sm.end(), hs_big.begin());
+    std::printf("  %-4s %sgem_q8f_large_glu_q8 row-count invariance (130 vs 257)\n", glu_same ? "ok" : "FAIL",
+                tag.c_str());
+    g_fail += !glu_same;
+
+    CK(cudaFree(out_q8));
+    CK(cudaFree(out_sc));
+    CK(cudaFree(const_cast<uint8_t*>(W.data)));
+    CK(cudaFree(const_cast<uint16_t*>(W.scales)));
+  }
+
+  CK(cudaFree(w_q8));
+  CK(cudaFree(w_sc));
+  CK(cudaFree(dx));
+  CK(cudaFree(dy));
+}
+
 }  // namespace flyx::optest

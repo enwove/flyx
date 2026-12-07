@@ -452,8 +452,16 @@ int startup_query_switches(flyx_bmodel* m, flyx_startup_switch_info* out) {
       push_range("moe_gpu_act", "cuda_moe_gpu_act", 1, kInf);
       if (f->shared_inter > 0) push_range("moe_shared", "cuda_moe_shared", 1, kInf);
       push_range("moe_merge", "cuda_moe_merge", 1, kInf);
-    } else if (std::holds_alternative<MlpBlock>(b)) {
-      push_range("ffn", "cuda_ffn", 1, kInf);
+    } else if (const auto* f = std::get_if<MlpBlock>(&b)) {
+      const bool large_ffn = m->opt.kernels.trial_large_row_ffn && !f->body_only && !f->lora && f->w_gu.packed() &&
+                             f->w_down.packed() && f->w_gu.q8_inputs() && f->w_down.q8_inputs() &&
+                             f->hidden % 128 == 0 && f->inter % 128 == 0 && gemm_q8f_large_supported();
+      if (large_ffn) {
+        push_range("ffn", "cuda_ffn", 1, kTrialLargeRowFfnMinRows - 1);
+        push_range("ffn", "cuda_ffn_large", kTrialLargeRowFfnMinRows, kInf);
+      } else {
+        push_range("ffn", "cuda_ffn", 1, kInf);
+      }
     } else if (std::holds_alternative<HcBlock>(b)) {
       push_range("hc_mix", "cuda_hc_mix", 1, kInf);
       push_range("hc_scatter", "cuda_hc_scatter", 1, kInf);
@@ -1012,7 +1020,16 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
       if (sid == "moe_gpu_act") return "cuda_moe_gpu_act";
       if (sid == "moe_shared") return "cuda_moe_shared";
       if (sid == "moe_merge") return "cuda_moe_merge";
-      if (sid == "ffn") return "cuda_ffn";
+      if (sid == "ffn") {
+        if (const auto* f = std::get_if<MlpBlock>(&blk)) {
+          if (m->opt.kernels.trial_large_row_ffn && R >= kTrialLargeRowFfnMinRows && !f->body_only && !f->lora &&
+              f->w_gu.packed() && f->w_down.packed() && f->w_gu.q8_inputs() && f->w_down.q8_inputs() &&
+              f->hidden % 128 == 0 && f->inter % 128 == 0 && gemm_q8f_large_supported()) {
+            return "cuda_ffn_large";
+          }
+        }
+        return "cuda_ffn";
+      }
       if (sid == "hc_mix" || sid == "hc_attn_mix" || sid == "hc_ffn_mix") return "cuda_hc_mix";
       if (sid == "hc_scatter" || sid == "hc_attn_scatter" || sid == "hc_ffn_scatter") return "cuda_hc_scatter";
       if (sid == "ple") return "cuda_ple";

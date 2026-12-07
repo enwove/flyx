@@ -22,6 +22,15 @@ bool gemm_q8_0_tma(const int8_t*, const float*, const uint8_t*, const uint16_t*,
                    cudaStream_t) {
   return false;
 }
+bool gemm_q8f_large_supported() { return false; }
+bool gemm_q8f_large(const int8_t*, const float*, const int8_t*, const float*, int, int, float*, int, int, bool,
+                    cudaStream_t) {
+  return false;
+}
+bool gemm_q8f_large_glu_q8(const int8_t*, const float*, const int8_t*, const float*, int, int, int8_t*, float*, int,
+                           cudaStream_t) {
+  return false;
+}
 size_t moe_a4_bytes(int, int) { return 0; }
 void moe_quant_a4(const float*, int, int, int, uint8_t*, const Launch&) { std::abort(); }
 void moe_w4a4(bool, bool, const uint8_t*, int, const ExpertMat&, int, int, int, const MoeAct&, bool, float*, int,

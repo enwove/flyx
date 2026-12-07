@@ -16,6 +16,7 @@ struct BlockOps {
   void (*embed)(const int* tokens, const BlockMat& W, int H, float* x, int rows, cudaStream_t st);
   void (*dots)(const BlockMat& W, int K, const int* idx, const int* count, float* out, size_t ld, int cap,
                const float* x, int ldx, int rows, cudaStream_t st);
+  void (*dequant_q8)(const BlockMat& W, int K, int8_t* out_q8, float* out_scale, cudaStream_t st);
 };
 
 // A group's types' kernels; nullptr for another type.

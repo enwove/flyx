@@ -64,6 +64,7 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "hybrid_gate_up") == 0) filtered_test = test_hybrid_gate_up;
     if (std::strcmp(argv[2], "qsa") == 0) filtered_test = test_qsa_all;
     if (std::strcmp(argv[2], "blocks") == 0) filtered_test = test_blocks;
+    if (std::strcmp(argv[2], "ffn_large") == 0) filtered_test = test_ffn_large;
     if (std::strcmp(argv[2], "hc") == 0) filtered_test = test_hc;
     if (std::strcmp(argv[2], "gpt_oss") == 0) filtered_test = test_gpt_oss;
   }
@@ -94,8 +95,9 @@ int main(int argc, char** argv) {
      // holds them (test_fused_producers takes the other layout too)
     // the block GEMMs' and the attention's tests stage prompt passes in 8 bits, LoopCtrl's runs a prompt pass's GEMM,
     // gpt_oss's takes the whole of it for its passes
-    const bool small = filtered_test && filtered_test != test_blocks && filtered_test != test_rel_attention &&
-                       filtered_test != test_inkling2_loop_ctrl && filtered_test != test_gpt_oss;
+    const bool small = filtered_test && filtered_test != test_blocks && filtered_test != test_ffn_large &&
+                       filtered_test != test_rel_attention && filtered_test != test_inkling2_loop_ctrl &&
+                       filtered_test != test_gpt_oss;
     const int rows = small ? 16 : 1024, width = small ? 5120 : 16384;
     const size_t bytes = scratch_bytes(rows, width, !small, false, true, true, 0);
     static Scratch sc = scratch_in(dev<unsigned char>(bytes), bytes, rows, width, !small, false, 0);
@@ -133,6 +135,7 @@ int main(int argc, char** argv) {
   test_gemm_tuning_auto();
   test_blocks();
   test_q8_0_pass();
+  test_ffn_large();
   test_blocks_round_stacks();
   test_blocks_round_glu();
   test_blocks_round_side();

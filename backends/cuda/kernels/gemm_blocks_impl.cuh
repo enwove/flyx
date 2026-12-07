@@ -1157,10 +1157,80 @@ void launch_dots(const BlockMat& W, int K, const int* idx, const int* count, flo
                                                                                       K, idx, count, out, ld, x, ldx);
 }
 
+template <class F>
+__global__ void __launch_bounds__(256)
+k_dequant_blocks_q8(Tables T, const uint8_t* __restrict__ W, const uint16_t* __restrict__ D, int N, int K,
+                    int8_t* __restrict__ out_q8, float* __restrict__ out_scale) {
+  constexpr int UNIT = F::kValues, GROUPS = UNIT / 32;
+  __shared__ typename F::Local local;
+  F::tables(T, local);
+  __syncthreads();
+  const int tid = threadIdx.x, lane = tid & 31, t = tid & 3;
+  const int blocks = K / UNIT, units = K / 32;
+  const size_t total = size_t(N) * blocks;
+  const size_t q = size_t(blockIdx.x) * 64 + (tid >> 2);
+  const bool in = q < total;
+  const size_t q_safe = in ? q : 0;
+  const int n = int(q_safe / blocks), b = int(q_safe % blocks);
+  const typename F::Raw raw = block_load<F>(W, D, q_safe, t);
+  const uint32_t ds =
+      F::kScales > 1 ? *reinterpret_cast<const uint32_t*>(D + q_safe * F::kScales) : uint32_t(D[q_safe]);
+  const typename F::Lane ln = F::share(raw, t, lane);
+  const float d0 = scale_bits<F>(ds & 0xFFFFu);
+  const float d1 = F::kScales > 1 ? scale_bits<F>(ds >> 16) : 0.f;
+#pragma unroll
+  for (int G = 0; G < GROUPS; ++G) {
+    uint32_t w[2];
+    F::codes(T, local, ln, G, w);
+    float f, m;
+    F::factors(ln, G, d0, d1, &f, &m);
+    const int g_idx = b * GROUPS + G;
+    if constexpr (F::kSub == 32 && F::kFlatRun == 0) {
+      if (in) {
+        *reinterpret_cast<uint2*>(out_q8 + size_t(n) * K + 32 * g_idx + 8 * t) = make_uint2(w[0], w[1]);
+        if (!t) out_scale[size_t(n) * units + g_idx] = f;
+      }
+    } else {
+      float v[8];
+      float amax = 0.f;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float c0 = float(int8_t((w[0] >> (8 * i)) & 0xFFu));
+        const float c1 = float(int8_t((w[1] >> (8 * i)) & 0xFFu));
+        v[i] = fmaf(f, c0, m);
+        v[4 + i] = fmaf(f, c1, m);
+        amax = fmaxf(amax, fmaxf(fabsf(v[i]), fabsf(v[4 + i])));
+      }
+#pragma unroll
+      for (int o = 2; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+      const float d = amax / 127.f;
+      if (in) {
+        uint32_t o0 = 0u, o1 = 0u;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          o0 |= uint32_t(uint8_t(int8_t(q8_of(v[i], d)))) << (8 * i);
+          o1 |= uint32_t(uint8_t(int8_t(q8_of(v[4 + i], d)))) << (8 * i);
+        }
+        *reinterpret_cast<uint2*>(out_q8 + size_t(n) * K + 32 * g_idx + 8 * t) = make_uint2(o0, o1);
+        if (!t) out_scale[size_t(n) * units + g_idx] = d;
+      }
+    }
+  }
+}
+
+template <class F>
+void launch_dequant_q8(const BlockMat& W, int K, int8_t* out_q8, float* out_scale, cudaStream_t st) {
+  const size_t total = size_t(W.rows) * size_t(K / F::kValues);
+  if (total == 0) return;
+  const dim3 grid(unsigned((total + 63) / 64));
+  k_dequant_blocks_q8<F><<<grid, 256, 0, st>>>(block_tables(), W.data, W.scales, W.rows, K, out_q8, out_scale);
+}
+
 // One type's kernels, as gemm_blocks.cu calls them.
 template <class F>
 const BlockOps* ops_for() {
-  static const BlockOps ops{&launch_cfg<F>, &launch_rows<F>, &launch_q8_cfg<F>, &launch_embed<F>, &launch_dots<F>};
+  static const BlockOps ops{&launch_cfg<F>, &launch_rows<F>, &launch_q8_cfg<F>, &launch_embed<F>, &launch_dots<F>,
+                            &launch_dequant_q8<F>};
   return &ops;
 }
 

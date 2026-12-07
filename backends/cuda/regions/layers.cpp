@@ -147,6 +147,35 @@ void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_
       gemm_presplit(f.w_down, H, I, x, H, R, true, down);
       return;
     }
+    // Trial large-row prefill FFN (FLYX_TRIAL_LARGE_ROW_FFN=1): dequantize packed GGML weights once per pass into
+    // accounted workspace scratch and run L2-swizzled TMA INT8 Tensor-Core GEMMs with fused SwiGLU -> Q8_1 epilogue.
+    if (opts(L).trial_large_row_ffn && R >= kTrialLargeRowFfnMinRows && f.w_gu.packed() && f.w_down.packed() &&
+        f.w_gu.q8_inputs() && f.w_down.q8_inputs() && !f.lora && H % 128 == 0 && I % 128 == 0 && L.scratch &&
+        L.scratch->ffn_w_q8 && size_t(2) * size_t(I) * size_t(H) <= L.scratch->ffn_w_elems &&
+        gemm_q8f_large_supported()) {
+      int row_off = 0;
+      for (const BlockMat& b : f.w_gu.blk) {
+        blocks_dequant_q8(b, H, L.scratch->ffn_w_q8 + size_t(row_off) * H,
+                          L.scratch->ffn_w_scale + size_t(row_off) * (H / 32), L.st);
+        row_off += b.rows;
+      }
+      int8_t* act_q8 = reinterpret_cast<int8_t*>(proj);
+      const size_t act_q8_bytes = (size_t(R) * size_t(I) + 255) & ~size_t(255);
+      float* act_scale = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(proj) + act_q8_bytes);
+      const bool ok_gu = gemm_q8f_large_glu_q8(L.scratch->q8, L.scratch->q8_scale, L.scratch->ffn_w_q8,
+                                               L.scratch->ffn_w_scale, I, H, act_q8, act_scale, R, L.st);
+      if (ok_gu) {
+        row_off = 0;
+        for (const BlockMat& b : f.w_down.blk) {
+          blocks_dequant_q8(b, I, L.scratch->ffn_w_q8 + size_t(row_off) * I,
+                            L.scratch->ffn_w_scale + size_t(row_off) * (I / 32), L.st);
+          row_off += b.rows;
+        }
+        const bool ok_dn = gemm_q8f_large(act_q8, act_scale, L.scratch->ffn_w_q8, L.scratch->ffn_w_scale, H, I, x, H, R,
+                                          true, L.st);
+        if (ok_dn) return;
+      }
+    }
     gemm_presplit(f.w_gu, 2 * I, H, proj, ld_proj, R, false, L);
     swiglu_split(proj, ld_proj, I, R, L, f.w_down.q8_inputs());
     gemm_presplit(f.w_down, H, I, x, H, R, true, L);

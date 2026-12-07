@@ -159,6 +159,7 @@
         "FLYX_SIDE_COMPANION": "",
         "FLYX_SIDE_KV": "",
         "FLYX_WDDM_BUDGET": "",
+        "FLYX_TRIAL_LARGE_ROW_FFN": "",
         "FLYX_LIB": "",
         "PYTHONOPTIMIZE": ""
       },
