@@ -39,6 +39,11 @@
   <br><sub>내장 웹 대시보드: 모델 관리, 채팅, 실시간 처리량 및 메모리 분석, 원클릭 코딩 에이전트 연동.</sub>
 </p>
 
+## 뉴스
+
+- [2026/12] Inkling-2-Mini LoRA 지원: Tinker로 학습한 전체 레이어 어댑터를 병합 없이 실행하며, RTX PRO 6000에서 141 tok/s([PR](https://github.com/enwove/flyx/pull/249)).
+- [2026/12] Qwen4 출시 당일 지원: Qwen4-35B-A3B가 16 GB RTX 5070 Ti에서 코드를 205–210 tok/s로 생성합니다([v0.3.1](https://github.com/enwove/flyx/releases/tag/v0.3.1)).
+
 ## 주요 기능
 
 - **최대 6× 빠른 생성** — 추측 디코딩(MTP, DFlash2, DSpark, 프롬프트 룩업)을 내장했습니다. RTX 5090에서 Qwen3.8-27B는 **565.5 tok/s**, Inkling-2-Mini는 **438.9 tok/s**에 이릅니다([성능](#성능)).

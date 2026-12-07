@@ -39,6 +39,11 @@
   <br><sub>Panel web integrado: gestión de modelos, chat, rendimiento en vivo, desglose de memoria y configuración de agentes en un clic.</sub>
 </p>
 
+## Noticias
+
+- [2026/12] LoRA para Inkling-2-Mini: adaptadores entrenados con Tinker en todas las capas, sin fusionar, a 141 tok/s en una RTX PRO 6000 ([PR](https://github.com/enwove/flyx/pull/249)).
+- [2026/12] Soporte desde el primer día para Qwen4: Qwen4-35B-A3B escribe código a 205–210 tok/s en una RTX 5070 Ti de 16 GB ([v0.3.1](https://github.com/enwove/flyx/releases/tag/v0.3.1)).
+
 ## Características principales
 
 - **Generación hasta 6× más rápida** — Decodificación especulativa integrada (MTP, DFlash2, DSpark y búsqueda en el prompt): **565.5 tok/s** con Qwen3.8-27B y **438.9 tok/s** con Inkling-2-Mini en una RTX 5090 ([Rendimiento](#rendimiento)).
