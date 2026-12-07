@@ -69,6 +69,7 @@ struct BlockTables {
   const uint32_t* iq3xxs_signed_rows;
 };
 const BlockTables& block_tables();
+size_t block_table_device_bytes();
 
 // A round (1..16 rows) on GGML block weights whose inputs are 8 bits (W.q8), on the rows blocks_stage left in the
 // launch's scratch (gemm_blocks_round.cu).

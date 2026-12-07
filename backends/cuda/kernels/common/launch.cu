@@ -326,6 +326,18 @@ int device_sm_count() {
   return sms;
 }
 
+size_t device_l2_cache_bytes() {
+  static const size_t bytes = [] {
+    int dev = 0, capacity = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&capacity, cudaDevAttrL2CacheSize, dev) == cudaSuccess && capacity > 0)
+      return size_t(capacity);
+    cudaGetLastError();
+    return size_t(0);
+  }();
+  return bytes;
+}
+
 size_t device_max_smem_optin() {
   static const size_t limit = [] {
     int dev = 0, bytes = 0;

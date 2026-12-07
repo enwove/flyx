@@ -22,6 +22,9 @@
 #endif
 
 namespace flyx::cuda {
+
+int gemm_blocks_q8_band_tiles(int dtype, int n_tiles, int K, int bm, int bn, int slots, size_t local_per_cta);
+
 namespace {
 
 template <int NT, int NW, int KW>
@@ -1094,16 +1097,39 @@ void launch_q8(const BlockMat& W, int K, float* y, int ldy, int rows, bool accum
                                         runs, L.st))
       return;
   }
-  const int64_t tiles = int64_t(ceil_div(rows, BM)) * ceil_div(W.rows, BN);
+  const int m_tiles = ceil_div(rows, BM), n_tiles = ceil_div(W.rows, BN);
+  const int64_t tiles = int64_t(m_tiles) * n_tiles;
   const bool fits = runs > 1 && tiles <= kQ8Tiles;
   float* parts = size_t(runs) * rows * W.rows <= sc.q8_parts_cap ? sc.q8_parts : nullptr;  // else in order
   static const int slots = resident_blocks(k_gemm_blocks_q8<F, BN, QK, BM>, 4 * BN, sizeof(S));
   const bool side = fits && (spread == 1 || (spread < 0 && side_by_side(tiles, runs, slots)));
-  // a column's weights read once by each of its tiles of rows (and runs of K, side by side)
-  const dim3 grid(ceil_div(rows, BM), ceil_div(W.rows, BN), side ? runs : 1);
-  k_gemm_blocks_q8<F, BN, QK, BM><<<grid, 4 * BN, sizeof(S), L.st>>>(
-      block_tables(), reinterpret_cast<const uint8_t*>(sc.q8), sc.q8_scale, W.data, W.scales, W.rows, K, y, ldy, rows,
-      int(accumulate), runs, parts, sc.q8_count);
+  int bands = 1;
+  if (rows >= 1024 && !side && n_tiles > 1) {
+    static const int64_t local_per_cta = [] {
+      cudaFuncAttributes fa{};
+      if (cudaFuncGetAttributes(&fa, k_gemm_blocks_q8<F, BN, QK, BM>) == cudaSuccess)
+        return int64_t(fa.localSizeBytes) * (4 * BN);
+      cudaGetLastError();
+      return int64_t(-1);
+    }();
+    const int max_band_tiles =
+        local_per_cta < 0 ? 0 : gemm_blocks_q8_band_tiles(F::kDtype, n_tiles, K, BM, BN, slots, size_t(local_per_cta));
+    if (max_band_tiles && max_band_tiles < m_tiles)
+      bands = ceil_div(m_tiles, max_band_tiles);
+  }
+  // Balance the tiles across the bands so a short final band can use more of the GPU. Every band starts
+  // on a tile boundary and uses the same kernel, and only the final tile can be partial.
+  const int tiles_per_band = m_tiles / bands, extra_tiles = m_tiles % bands;
+  const auto tables = block_tables();
+  for (int band = 0, first = 0; first < rows; ++band) {
+    const int band_tiles = tiles_per_band + (band < extra_tiles);
+    const int count = band == bands - 1 ? rows - first : band_tiles * BM;
+    const dim3 grid(band_tiles, n_tiles, side ? runs : 1);
+    k_gemm_blocks_q8<F, BN, QK, BM><<<grid, 4 * BN, sizeof(S), L.st>>>(
+        tables, reinterpret_cast<const uint8_t*>(sc.q8) + size_t(first) * K, sc.q8_scale + size_t(first) * (K / 32),
+        W.data, W.scales, W.rows, K, y + size_t(first) * ldy, ldy, count, int(accumulate), runs, parts, sc.q8_count);
+    first += count;
+  }
 }
 
 template <class F>

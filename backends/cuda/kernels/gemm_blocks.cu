@@ -400,6 +400,28 @@ BlockLayout blocks_layout(int dtype) {
   }
 }
 
+int gemm_blocks_q8_band_tiles(int dtype, int n_tiles, int K, int bm, int bn, int slots, size_t local_per_cta) {
+  const size_t l2 = device_l2_cache_bytes();
+  const size_t activation_tile = bm * (size_t(K) + (K / 32) * sizeof(float));
+  const BlockLayout w = blocks_layout(dtype);
+  const size_t weight_tile = size_t(bn) * (K / w.values) * (w.stride + w.scales * sizeof(uint16_t));
+  // Model a contiguous wave in the M-first raster. Its slots CTAs touch at most 1+ceil((slots-1)/G) packed
+  // weight tiles (payload and scales) because G neighboring M tiles share each N tile. Reserve separate
+  // output tiles for the resident wave and the last wave whose dirty output can still await writeback.
+  // A residual and serial K folds use the same output addresses. Side-by-side K runs with separate fold
+  // buffers bypass banding. Add local memory for the resident wave and the device lookup tables once.
+  const size_t output_tile = size_t(bm) * bn * sizeof(float);
+  const size_t fixed = 2 * size_t(slots) * output_tile + slots * local_per_cta + block_table_device_bytes();
+  // Search powers of two so aligned passes fill their bands. Keep at least a resident wave per band.
+  int cap = 1;
+  while (size_t(cap) <= l2 / activation_tile / 2) cap *= 2;
+  for (; cap && int64_t(cap) * n_tiles >= slots; cap /= 2) {
+    const int weight_tiles = std::min(n_tiles, 1 + ceil_div(slots - 1, cap));
+    if (cap * activation_tile + weight_tiles * weight_tile + fixed <= l2) return cap;
+  }
+  return 0;
+}
+
 bool blocks_supported(int dtype, int K) {
   const BlockLayout l = blocks_layout(dtype);
   return l.values != 0 && K > 0 && K % l.values == 0;
