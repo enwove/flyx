@@ -1,9 +1,13 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/exec/step4_plan_trace.h"
 
+#include <cmath>
 #include <cstdio>
 #include <iomanip>
+#include <limits>
 #include <sstream>
+
+#include "core/plan/split_passes.h"
 
 namespace flyx::exec {
 
@@ -102,7 +106,14 @@ std::string format_prices_telemetry_trace(const PricesTelemetryTraceRecord& rec)
   return os.str();
 }
 
-std::string format_unit_trace(const UnitTraceRecord& rec) {
+void populate_assumed_values(const plan::PlanPrices& prices, UnitTraceRecord& rec) {
+  for (auto& c : rec.candidates) {
+    c.assumed_values = plan::candidate_assumed_values(prices, &c.plan, -1, c.candidate_index);
+    c.uses_assumed_values = !c.assumed_values.empty();
+  }
+}
+
+std::string format_unit_trace(const UnitTraceRecord& rec, const plan::PlanPrices* prices) {
   std::ostringstream os;
   os << std::setprecision(9);
   os << "{\"type\":\"unit\""
@@ -154,10 +165,21 @@ std::string format_unit_trace(const UnitTraceRecord& rec) {
      << ",\"own_row_buffers\":" << (rec.chosen_plan.own_row_buffers ? "true" : "false")
      << ",\"placement_id\":";
   append_json_escaped(os, plan::make_placement_id(rec.chosen_plan));
+  int priced_total = 0;
+  int cp_priced[3] = {0, 0, 0};
+  int cp_unpriced[3] = {0, 0, 0};
+  int cp_pruned[3] = {0, 0, 0};
   os << "},\"candidates\":[";
   for (size_t i = 0; i < rec.candidates.size(); ++i) {
     if (i > 0) os << ',';
     const auto& c = rec.candidates[i];
+    if (c.ok) ++priced_total;
+    const int cpi = int(c.plan.cold_path);
+    if (cpi >= 0 && cpi < 3) {
+      if (c.ok) ++cp_priced[cpi];
+      else if (c.pruned) ++cp_pruned[cpi];
+      else ++cp_unpriced[cpi];
+    }
     os << "{\"candidate_index\":" << c.candidate_index
        << ",\"experts_per_layer\":" << c.plan.experts_per_layer
        << ",\"rows_per_pass\":" << c.plan.rows_per_pass
@@ -167,9 +189,38 @@ std::string format_unit_trace(const UnitTraceRecord& rec) {
        << ",\"pruned\":" << (c.pruned ? "true" : "false")
        << ",\"feasible_unpriced\":" << (c.feasible_unpriced ? "true" : "false")
        << ",\"lower_bound_ms\":" << c.lower_bound_ms
-       << ",\"total_ms\":" << c.total_ms << '}';
+       << ",\"total_ms\":" << c.total_ms;
+    if (!c.missing.empty()) {
+      os << ",\"missing\":";
+      append_json_escaped(os, c.missing);
+    } else if ((!c.ok && !c.pruned) || c.feasible_unpriced) {
+      os << ",\"missing\":\"unmeasured scope\"";
+    }
+    std::vector<std::string> resolved_assumed;
+    const std::vector<std::string>* assumed_ptr = &c.assumed_values;
+    bool uses_assumed = c.uses_assumed_values || !c.assumed_values.empty();
+    if (!uses_assumed && prices != nullptr) {
+      resolved_assumed = plan::candidate_assumed_values(*prices, &c.plan, -1, c.candidate_index);
+      assumed_ptr = &resolved_assumed;
+      uses_assumed = !resolved_assumed.empty();
+    }
+    os << ",\"uses_assumed_values\":" << (uses_assumed ? "true" : "false") << ",\"assumed_values\":[";
+    for (size_t ai = 0; ai < assumed_ptr->size(); ++ai) {
+      if (ai > 0) os << ',';
+      append_json_escaped(os, (*assumed_ptr)[ai]);
+    }
+    os << ']';
+    os << '}';
   }
-  os << "],\"runner_up\":{\"total_ms\":" << rec.runner_up_ms
+  os << "],\"candidates_evaluated\":" << rec.candidates.size()
+     << ",\"candidates_priced\":" << priced_total
+     << ",\"cold_path_counts\":{\"gpu_reads_ram\":{\"priced\":" << cp_priced[0]
+     << ",\"unpriced\":" << cp_unpriced[0] << ",\"pruned\":" << cp_pruned[0]
+     << "},\"gpu_and_cpu\":{\"priced\":" << cp_priced[1]
+     << ",\"unpriced\":" << cp_unpriced[1] << ",\"pruned\":" << cp_pruned[1]
+     << "},\"cpu\":{\"priced\":" << cp_priced[2]
+     << ",\"unpriced\":" << cp_unpriced[2] << ",\"pruned\":" << cp_pruned[2] << "}}"
+     << ",\"runner_up\":{\"total_ms\":" << rec.runner_up_ms
      << ",\"experts_per_layer\":" << rec.runner_up_plan.experts_per_layer
      << ",\"rows_per_pass\":" << rec.runner_up_plan.rows_per_pass
      << ",\"cold_path\":\"" << cold_path_name(rec.runner_up_plan.cold_path) << '"'
@@ -235,15 +286,120 @@ std::string format_unit_trace(const UnitTraceRecord& rec) {
   return os.str();
 }
 
+std::string format_decode_reuse_trace(const DecodeReuseTraceRecord& rec) {
+  std::ostringstream os;
+  os << std::setprecision(9);
+  os << "{\"type\":\"decode_width_reuse\""
+     << ",\"generation_id\":" << rec.generation_id
+     << ",\"first_lookup_unit_id\":" << rec.first_lookup_unit_id
+     << ",\"prices_generation\":" << rec.prices_generation
+     << ",\"rows\":" << rec.rows
+     << ",\"reuse_count\":" << rec.reuse_count
+     << ",\"offload_plan\":{\"experts_per_layer\":" << rec.chosen_plan.experts_per_layer
+     << ",\"rows_per_pass\":" << rec.chosen_plan.rows_per_pass
+     << ",\"cold_path\":\"" << cold_path_name(rec.chosen_plan.cold_path) << '"'
+     << ",\"order\":\"" << order_name(rec.chosen_plan.order) << '"'
+     << ",\"own_row_buffers\":" << (rec.chosen_plan.own_row_buffers ? "true" : "false")
+     << ",\"placement_id\":";
+  append_json_escaped(os, plan::make_placement_id(rec.chosen_plan));
+  os << "},\"priced_total_ms\":" << rec.priced_total_ms
+     << ",\"actual_total_ms_sum\":" << rec.actual_total_ms_sum
+     << ",\"actual_min_ms\":" << rec.actual_min_ms
+     << ",\"actual_max_ms\":" << rec.actual_max_ms << '}';
+  return os.str();
+}
+
+DistinctRunnerUp select_distinct_runner_up(const plan::PlanPrices& prices, const plan::WorkKey& key,
+                                           const plan::SplitInput& split_input, const plan::OffloadPlan& winner_plan,
+                                           double winner_ms, const plan::CompressedSplit& winner_split,
+                                           const std::vector<plan::PickScratch::EvaluatedCandidate>& evaluated) {
+  DistinctRunnerUp out;
+  auto has_streamed_layers = [&](int merged_idx, const plan::OffloadPlan& p) -> bool {
+    if (merged_idx >= 0 && size_t(merged_idx) < prices.merged_candidates.size()) {
+      for (const auto& li : prices.merged_candidates[size_t(merged_idx)].layer_inputs) {
+        if (li.stream_weights) return true;
+      }
+      return false;
+    }
+    for (size_t l = 0; l < prices.baked.residency.size(); ++l) {
+      if (!prices.baked.residency[l].dense_on_device) return true;
+      if (l < prices.baked.layer_static.size() && prices.baked.layer_static[l].experts > 0 &&
+          p.experts_per_layer < prices.baked.layer_static[l].experts) {
+        return true;
+      }
+    }
+    return false;
+  };
+  auto same_runs = [](const plan::CompressedSplit& a, const plan::CompressedSplit& b) -> bool {
+    if (a.total_passes != b.total_passes || a.runs.size() != b.runs.size()) return false;
+    for (size_t i = 0; i < a.runs.size(); ++i) {
+      if (a.runs[i].start_context != b.runs[i].start_context || a.runs[i].width != b.runs[i].width ||
+          a.runs[i].count != b.runs[i].count) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  plan::CompressedSplit effective_win_split = winner_split;
+  if (effective_win_split.runs.empty() && key.kind == plan::BatchKind::single) {
+    plan::split_passes_compressed_into(key, winner_plan.rows_per_pass, split_input, effective_win_split);
+  }
+  const bool multi_pass_win = (effective_win_split.total_passes > 1);
+
+  double best_ru_ms = std::numeric_limits<double>::infinity();
+  for (const auto& ev : evaluated) {
+    if (!ev.ok || ev.pruned || !ev.plan) continue;
+    const plan::OffloadPlan& cp = *ev.plan;
+    if (cp == winner_plan) continue;
+
+    bool identical_passes = (cp.experts_per_layer == winner_plan.experts_per_layer &&
+                             cp.cold_path == winner_plan.cold_path);
+    if (identical_passes && key.kind == plan::BatchKind::single) {
+      plan::CompressedSplit cand_split;
+      plan::split_passes_compressed_into(key, cp.rows_per_pass, split_input, cand_split);
+      if (!same_runs(cand_split, effective_win_split)) {
+        identical_passes = false;
+      }
+    }
+    if (identical_passes && cp.order != winner_plan.order) {
+      // layer_by_layer vs pass_by_pass only produces distinct passes when multiple
+      // passes execute AND at least one layer streams weights.
+      if (multi_pass_win && has_streamed_layers(ev.merged_index, cp)) {
+        identical_passes = false;
+      }
+    }
+    if (identical_passes) continue;
+
+    if (ev.total_ms < best_ru_ms) {
+      best_ru_ms = ev.total_ms;
+      out.found = true;
+      out.plan = cp;
+      out.total_ms = ev.total_ms;
+    }
+  }
+  if (out.found) {
+    if (std::fabs(out.total_ms - winner_ms) <= 1e-9 * std::max(1.0, std::fabs(winner_ms))) {
+      out.reason = "tie decided by canonical order";
+    } else {
+      out.reason = "higher total priced ms";
+    }
+  } else {
+    out.reason = "no distinct priceable runner-up";
+  }
+  return out;
+}
+
 PlanTraceWriter::~PlanTraceWriter() { close(); }
 
-bool PlanTraceWriter::open(const std::string& path, std::string* err) {
+bool PlanTraceWriter::open(const std::string& path, std::string* err, bool append) {
   std::lock_guard<std::mutex> lock(mu_);
   if (out_.is_open()) out_.close();
   enabled_.store(false, std::memory_order_release);
   path_.clear();
   if (path.empty()) return true;
-  out_.open(path, std::ios::out | std::ios::trunc);
+  const std::ios::openmode mode = std::ios::out | (append ? std::ios::app : std::ios::trunc);
+  out_.open(path, mode);
   if (!out_.is_open()) {
     if (err) *err = "failed to open plan trace file: " + path;
     return false;
@@ -256,6 +412,7 @@ bool PlanTraceWriter::open(const std::string& path, std::string* err) {
 void PlanTraceWriter::close() {
   std::lock_guard<std::mutex> lock(mu_);
   enabled_.store(false, std::memory_order_release);
+  cached_assumed_values_.clear();
   if (out_.is_open()) {
     out_.flush();
     out_.close();
@@ -282,6 +439,23 @@ void PlanTraceWriter::write_speed_series(const SpeedSeriesTraceRecord& rec) {
 
 void PlanTraceWriter::write_prices_built(const plan::PlanPrices& prices, double build_ms) {
   if (!enabled()) return;
+  {
+    std::vector<std::pair<plan::OffloadPlan, std::vector<std::string>>> cached;
+    for (size_t i = 0; i < prices.merged_candidates.size(); ++i) {
+      const auto& mc = prices.merged_candidates[i];
+      auto av = plan::candidate_assumed_values(prices, &mc.plan, int(i), mc.canonical_index);
+      if (!av.empty()) cached.emplace_back(mc.plan, std::move(av));
+    }
+    if (cached.empty()) {
+      const size_t n = std::min(prices.candidates.size(), prices.raw_layer_inputs.size());
+      for (size_t i = 0; i < n; ++i) {
+        auto av = plan::candidate_assumed_values(prices, &prices.candidates[i].plan, -1, int(i));
+        if (!av.empty()) cached.emplace_back(prices.candidates[i].plan, std::move(av));
+      }
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    cached_assumed_values_ = std::move(cached);
+  }
   std::string line = plan::format_prices_built_trace(prices, build_ms);
   if (!line.empty() && line.back() == '\n') line.pop_back();
   write_line(line);
@@ -301,9 +475,47 @@ void PlanTraceWriter::write_lookup(const plan::PlanPrices& prices, const plan::W
   write_line(line);
 }
 
-void PlanTraceWriter::write_unit(const UnitTraceRecord& rec) {
+void PlanTraceWriter::write_unit(const UnitTraceRecord& rec, const plan::PlanPrices* prices) {
   if (!enabled()) return;
+  if (prices != nullptr) {
+    write_line(format_unit_trace(rec, prices));
+    return;
+  }
+  std::vector<std::pair<plan::OffloadPlan, std::vector<std::string>>> cached;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    cached = cached_assumed_values_;
+  }
+  if (!cached.empty()) {
+    bool needs_fill = false;
+    for (const auto& c : rec.candidates) {
+      if (!c.uses_assumed_values && c.assumed_values.empty()) {
+        needs_fill = true;
+        break;
+      }
+    }
+    if (needs_fill) {
+      UnitTraceRecord enriched = rec;
+      for (auto& c : enriched.candidates) {
+        if (c.uses_assumed_values || !c.assumed_values.empty()) continue;
+        for (const auto& [pl, av] : cached) {
+          if (pl == c.plan) {
+            c.assumed_values = av;
+            c.uses_assumed_values = !av.empty();
+            break;
+          }
+        }
+      }
+      write_line(format_unit_trace(enriched));
+      return;
+    }
+  }
   write_line(format_unit_trace(rec));
+}
+
+void PlanTraceWriter::write_decode_reuse(const DecodeReuseTraceRecord& rec) {
+  if (!enabled()) return;
+  write_line(format_decode_reuse_trace(rec));
 }
 
 void PlanTraceWriter::write_refusal(const std::string& what, const std::string& missing,
@@ -311,6 +523,13 @@ void PlanTraceWriter::write_refusal(const std::string& what, const std::string& 
   if (!enabled()) return;
   std::string line = plan::format_refusal_trace(what, missing, invalidated);
   if (!line.empty() && line.back() == '\n') line.pop_back();
+  write_line(line);
+}
+
+void PlanTraceWriter::write_raw_line(const std::string& json_line) {
+  if (!enabled()) return;
+  std::string line = json_line;
+  while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
   write_line(line);
 }
 

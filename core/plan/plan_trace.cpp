@@ -48,7 +48,60 @@ std::string plan_json(const OffloadPlan& p) {
   return buf;
 }
 
+std::string string_array_json(const std::vector<std::string>& items) {
+  std::string out = "[";
+  for (size_t i = 0; i < items.size(); ++i) {
+    if (i) out += ",";
+    out += "\"" + json_escape(items[i]) + "\"";
+  }
+  out += "]";
+  return out;
+}
+
 }  // namespace
+
+std::vector<std::string> candidate_assumed_values(const PlanPrices& prices, const OffloadPlan* plan,
+                                                  int merged_index, int candidate_index) {
+  std::span<const interfaces::LayerPlacementInput> inputs;
+  if (merged_index >= 0 && size_t(merged_index) < prices.merged_candidates.size()) {
+    inputs = prices.merged_candidates[size_t(merged_index)].layer_inputs;
+  } else if (candidate_index >= 0 && size_t(candidate_index) < prices.raw_layer_inputs.size()) {
+    inputs = prices.raw_layer_inputs[size_t(candidate_index)];
+  } else if (plan != nullptr) {
+    for (const auto& mc : prices.merged_candidates) {
+      if (mc.plan == *plan) {
+        inputs = mc.layer_inputs;
+        break;
+      }
+    }
+    if (inputs.empty()) {
+      const size_t n = std::min(prices.candidates.size(), prices.raw_layer_inputs.size());
+      for (size_t i = 0; i < n; ++i) {
+        if (prices.candidates[i].plan == *plan) {
+          inputs = prices.raw_layer_inputs[i];
+          break;
+        }
+      }
+    }
+  }
+  bool has_hybrid_share = false;
+  bool has_proj_split = false;
+  for (const auto& li : inputs) {
+    if (li.cold_path == interfaces::ColdExpertPath::gpu_and_cpu && !li.cpu_cold_share.has_value()) {
+      has_hybrid_share = true;
+    }
+    if (li.cold_access_mode == interfaces::ColdExpertAccessMode::staged_projection_hold &&
+        (li.staged_gate_bytes < 0.0 || li.staged_down_bytes < 0.0 ||
+         (li.separate_gate_up && li.staged_up_bytes < 0.0))) {
+      has_proj_split = true;
+    }
+    if (has_hybrid_share && has_proj_split) break;
+  }
+  std::vector<std::string> out;
+  if (has_hybrid_share) out.emplace_back("assumed hybrid share 0.5");
+  if (has_proj_split) out.emplace_back("assumed projection bytes 1/3 split");
+  return out;
+}
 
 std::string format_prices_built_trace(const PlanPrices& prices, double build_ms) {
   std::string j = "{\"type\":\"prices_built\"";
@@ -108,7 +161,9 @@ std::string format_prices_built_trace(const PlanPrices& prices, double build_ms)
       if (k) j += ",";
       j += std::to_string(mc.merged_from_indices[k]);
     }
-    j += "]}";
+    const auto assumed = candidate_assumed_values(prices, &mc.plan, int(i), mc.canonical_index);
+    j += "],\"uses_assumed_values\":" + std::string(assumed.empty() ? "false" : "true") +
+         ",\"assumed_values\":" + string_array_json(assumed) + "}";
   }
   j += "]";
   // Interned programs, execution-signature classes, run forms, certified pieces / prefix, and tail coverage.
@@ -227,18 +282,49 @@ std::string format_lookup_trace(const PlanPrices& prices, const WorkKey& key, co
        ",\"noise_ms\":" + num(scratch.picked_noise_ms);
   j += ",\"critical_path\":{\"exposed_transfers\":" + std::to_string(scratch.winner_exposed_transfers) +
        ",\"hidden_transfers\":" + std::to_string(scratch.winner_hidden_transfers) + "}";
+  int priced_total = 0;
+  int cp_priced[3] = {0, 0, 0};
+  int cp_unpriced[3] = {0, 0, 0};
+  int cp_pruned[3] = {0, 0, 0};
   j += ",\"candidates\":[";
   for (size_t i = 0; i < scratch.evaluated.size(); ++i) {
     if (i) j += ",";
     const auto& ev = scratch.evaluated[i];
+    if (ev.ok) ++priced_total;
+    if (ev.plan) {
+      const int cpi = int(ev.plan->cold_path);
+      if (cpi >= 0 && cpi < 3) {
+        if (ev.ok) ++cp_priced[cpi];
+        else if (ev.pruned) ++cp_pruned[cpi];
+        else ++cp_unpriced[cpi];
+      }
+    }
     j += "{\"candidate_index\":" + std::to_string(ev.candidate_index) +
          ",\"plan\":" + (ev.plan ? plan_json(*ev.plan) : std::string("null")) +
          ",\"ok\":" + std::string(ev.ok ? "true" : "false") +
          ",\"pruned\":" + std::string(ev.pruned ? "true" : "false") +
+         ",\"feasible_unpriced\":" + std::string(ev.feasible_unpriced ? "true" : "false") +
          ",\"lower_bound_ms\":" + num(ev.lower_bound_ms) +
-         ",\"total_ms\":" + num(ev.total_ms) + "}";
+         ",\"total_ms\":" + num(ev.total_ms);
+    if (!ev.missing.empty()) {
+      j += ",\"missing\":\"" + json_escape(ev.missing) + "\"";
+    } else if ((!ev.ok && !ev.pruned) || ev.feasible_unpriced) {
+      j += ",\"missing\":\"unmeasured scope\"";
+    }
+    const auto assumed = candidate_assumed_values(prices, ev.plan, ev.merged_index, ev.candidate_index);
+    j += ",\"uses_assumed_values\":" + std::string(assumed.empty() ? "false" : "true") +
+         ",\"assumed_values\":" + string_array_json(assumed);
+    j += "}";
   }
-  j += "],\"joins\":[";
+  j += "],\"candidates_evaluated\":" + std::to_string(scratch.evaluated.size()) +
+       ",\"candidates_priced\":" + std::to_string(priced_total) +
+       ",\"cold_path_counts\":{\"gpu_reads_ram\":{\"priced\":" + std::to_string(cp_priced[0]) +
+       ",\"unpriced\":" + std::to_string(cp_unpriced[0]) + ",\"pruned\":" + std::to_string(cp_pruned[0]) +
+       "},\"gpu_and_cpu\":{\"priced\":" + std::to_string(cp_priced[1]) + ",\"unpriced\":" +
+       std::to_string(cp_unpriced[1]) + ",\"pruned\":" + std::to_string(cp_pruned[1]) +
+       "},\"cpu\":{\"priced\":" + std::to_string(cp_priced[2]) + ",\"unpriced\":" +
+       std::to_string(cp_unpriced[2]) + ",\"pruned\":" + std::to_string(cp_pruned[2]) + "}}";
+  j += ",\"joins\":[";
   for (size_t i = 0; i < scratch.winner_joins.size(); ++i) {
     if (i) j += ",";
     const auto& jn = scratch.winner_joins[i];

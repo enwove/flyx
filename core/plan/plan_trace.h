@@ -8,10 +8,18 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 #include "core/plan/plan_prices.h"
 
 namespace flyx::plan {
+
+// Assumed unmeasured defaults used by a candidate's layer_inputs:
+// - "assumed hybrid share 0.5": cold_path == gpu_and_cpu && !cpu_cold_share.has_value()
+// - "assumed projection bytes 1/3 split": cold_access_mode == staged_projection_hold &&
+//     (staged_gate_bytes < 0 || staged_down_bytes < 0 || (separate_gate_up && staged_up_bytes < 0))
+std::vector<std::string> candidate_assumed_values(const PlanPrices& prices, const OffloadPlan* plan,
+                                                  int merged_index = -1, int candidate_index = -1);
 
 // Prices-built record (Section 8 R5): why prices were (re)built, the baked
 // state (one LayerResidency per layer, open sessions' per-layer KV layouts,

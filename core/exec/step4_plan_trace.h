@@ -70,7 +70,38 @@ struct CandidateTraceEntry {
   double move_out_ms = 0.0;
   double pass_ms = 0.0;
   double move_back_ms = 0.0;
+  std::string missing;
+  bool uses_assumed_values = false;
+  std::vector<std::string> assumed_values;
 };
+
+struct DecodeReuseTraceRecord {
+  uint64_t generation_id = 0;
+  uint64_t first_lookup_unit_id = 0;
+  uint64_t prices_generation = 0;
+  int rows = 0;
+  uint64_t reuse_count = 0;
+  plan::OffloadPlan chosen_plan;
+  double priced_total_ms = 0.0;
+  double actual_total_ms_sum = 0.0;
+  double actual_min_ms = 0.0;
+  double actual_max_ms = 0.0;
+};
+
+struct DistinctRunnerUp {
+  bool found = false;
+  plan::OffloadPlan plan;
+  double total_ms = 0.0;
+  std::string reason;
+};
+
+// Selects the cheapest priceable (ok && !pruned) candidate whose actual executed passes
+// for this unit differ from the winner's. When tied within tolerance, labels
+// "tie decided by canonical order" (never "higher total priced ms").
+DistinctRunnerUp select_distinct_runner_up(const plan::PlanPrices& prices, const plan::WorkKey& key,
+                                           const plan::SplitInput& split_input, const plan::OffloadPlan& winner_plan,
+                                           double winner_ms, const plan::CompressedSplit& winner_split,
+                                           const std::vector<plan::PickScratch::EvaluatedCandidate>& evaluated);
 
 struct UnitTraceRecord {
   uint64_t unit_id = 0;
@@ -121,10 +152,15 @@ struct UnitTraceRecord {
   std::string refusal_reason;
 };
 
+// Populates uses_assumed_values / assumed_values on every CandidateTraceEntry in rec
+// by inspecting PlanPrices::merged_candidates / raw_layer_inputs.
+void populate_assumed_values(const plan::PlanPrices& prices, UnitTraceRecord& rec);
+
 std::string format_startup_trace(const StartupTraceRecord& rec);
 std::string format_speed_series_trace(const SpeedSeriesTraceRecord& rec);
 std::string format_prices_telemetry_trace(const PricesTelemetryTraceRecord& rec);
-std::string format_unit_trace(const UnitTraceRecord& rec);
+std::string format_unit_trace(const UnitTraceRecord& rec, const plan::PlanPrices* prices = nullptr);
+std::string format_decode_reuse_trace(const DecodeReuseTraceRecord& rec);
 
 class PlanTraceWriter {
  public:
@@ -134,7 +170,7 @@ class PlanTraceWriter {
   PlanTraceWriter(const PlanTraceWriter&) = delete;
   PlanTraceWriter& operator=(const PlanTraceWriter&) = delete;
 
-  bool open(const std::string& path, std::string* err = nullptr);
+  bool open(const std::string& path, std::string* err = nullptr, bool append = false);
   void close();
 
   bool enabled() const noexcept { return enabled_.load(std::memory_order_acquire); }
@@ -147,8 +183,10 @@ class PlanTraceWriter {
   void write_prices_telemetry(const PricesTelemetryTraceRecord& rec);
   void write_lookup(const plan::PlanPrices& prices, const plan::WorkKey& key, const plan::SplitInput& split_input,
                     const plan::PickedPlan& picked, const plan::PickScratch& scratch, double lookup_us);
-  void write_unit(const UnitTraceRecord& rec);
+  void write_unit(const UnitTraceRecord& rec, const plan::PlanPrices* prices = nullptr);
+  void write_decode_reuse(const DecodeReuseTraceRecord& rec);
   void write_refusal(const std::string& what, const std::string& missing, const std::string& invalidated);
+  void write_raw_line(const std::string& json_line);
 
  private:
   void write_line(const std::string& json_line);
@@ -158,6 +196,7 @@ class PlanTraceWriter {
   mutable std::mutex mu_;
   std::string path_;
   std::ofstream out_;
+  std::vector<std::pair<plan::OffloadPlan, std::vector<std::string>>> cached_assumed_values_;
 };
 
 }  // namespace flyx::exec

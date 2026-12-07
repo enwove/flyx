@@ -29,6 +29,7 @@ struct PrecomputedMove {
   double move_back_ms = 0;
   double move_out_noise_ms = 0;
   double move_back_noise_ms = 0;
+  std::string missing;
   bool operator==(const PrecomputedMove&) const = default;
 };
 
