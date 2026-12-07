@@ -98,6 +98,65 @@ void test_gemm() {
     std::printf("  %-4s skinny: a row's result does not depend on the row count or the configuration\n",
                 same ? "ok" : "FAIL");
     g_fail += !same;
+    // Every compiled configuration at every row count, with the driver's shared memory carveout and with the least
+    // that keeps the blocks an SM (option skinny_l1; a GPU's table chooses by rule): the dispatch's bits.  The
+    // carveout, a launch's attribute, changes no instruction.
+    KernelOptions carveout[2];
+    carveout[0].skinny_l1 = 0;
+    carveout[1].skinny_l1 = 1;
+    Launch by[2] = {TL, TL};
+    for (int l1 = 0; l1 < 2; ++l1) by[l1].opt = &carveout[l1];
+    float* dy = dev<float>(size_t(16) * N);
+    int checked = 0, wrong = 0;
+    for (int rows = 1; rows <= 16; ++rows) {
+      gemm_skinny(dx, K, dw, N, K, d16, N, rows, false, TL);
+      const Vec want = down(d16, size_t(rows) * N);
+      for (int cfg = 0; cfg < kSkinnyConfigs; ++cfg) {
+        if (!gemm_skinny_cfg_compiled(cfg, rows, false)) continue;
+        for (const Launch& on : by) {
+          CK(cudaMemset(dy, 0xFF, size_t(rows) * N * 4));
+          gemm_skinny_cfg(cfg, dx, K, dw, N, K, dy, N, rows, false, on);
+          ++checked;
+          wrong += down(dy, size_t(rows) * N) != want;
+        }
+      }
+    }
+    CK(cudaGetLastError());
+    std::printf("  %-4s skinny: every configuration and row count, either carveout (skinny_l1), the same bits "
+                "(%d of %d differ)\n", wrong == 0 && checked > 0 ? "ok" : "FAIL", wrong, checked);
+    g_fail += wrong != 0 || checked == 0;
+    // A round's graph keeps a launch's carveout: the kernel node of a captured launch with the least carveout carries
+    // it, one with the driver's does not (the rows presplit, as a fused producer leaves them: the GEMM's node alone).
+    cudaStream_t st;
+    CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    int kept = 0, nodes = 0;
+    for (int rows : {1, 8, 16}) {
+      const int cfg = gemm_config(opts(TL).tuning, 0, N, K, rows);
+      const int least = gemm_skinny_least_carveout(cfg, rows);
+      for (int l1 = 0; l1 < 2; ++l1) {
+        Launch on = by[l1];
+        on.st = st;
+        cudaGraph_t g;
+        CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+        gemm_skinny_cfg(cfg, nullptr, K, dw, N, K, dy, N, rows, false, on);
+        CK(cudaStreamEndCapture(st, &g));
+        size_t count = 0;
+        CK(cudaGraphGetNodes(g, nullptr, &count));
+        std::vector<cudaGraphNode_t> all(count);
+        CK(cudaGraphGetNodes(g, all.data(), &count));
+        for (cudaGraphNode_t n : all) {
+          cudaKernelNodeAttrValue v{};
+          CK(cudaGraphKernelNodeGetAttribute(n, cudaKernelNodeAttributePreferredSharedMemoryCarveout, &v));
+          ++nodes;
+          kept += least > 0 && (v.sharedMemCarveout == unsigned(least)) == (l1 == 1);
+        }
+        CK(cudaGraphDestroy(g));
+      }
+    }
+    CK(cudaStreamDestroy(st));
+    std::printf("  %-4s skinny: a captured launch's node keeps its carveout (%d of %d)\n",
+                kept == nodes && nodes == 6 ? "ok" : "FAIL", kept, nodes);
+    g_fail += kept != nodes || nodes != 6;
   }
 }
 
@@ -505,6 +564,7 @@ void test_gemm_tables_compiled() {
   std::set<std::pair<int, int>> shapes = {{12345, 4096}, {12345, 4160}, {333, 96}};  // shapes no table lists
   for (int i = 0; i < t::kRuleCount; ++i)
     if (t::kRules[i].sku >= 0) shapes.insert({t::kRules[i].n, t::kRules[i].k});
+  for (const auto& r : t::kBf16Rows) shapes.insert({r.n_min + 1, r.k_min + 1});  // in a box of the rules for the rest
   long checked = 0, missing = 0;
   auto has = [&](unsigned mask, int cfg, const char* what, int tuning, int bucket, std::pair<int, int> s, int rows) {
     ++checked;

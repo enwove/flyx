@@ -688,6 +688,7 @@ const std::vector<OptionSpec>& option_specs() {
        [](const BackendOptions& o, const BackendOptions&) -> std::string {
          return (o.kernels.pdl || o.pdl_given) ? (o.kernels.pdl ? "pdl=1" : "pdl=0") : "";
        }},
+      kernel_int_choice_opt("skinny_l1", &KernelOptions::skinny_l1, {"0", "1"}),
       kernel_flag_opt("head_fp8", &KernelOptions::head_fp8),
       kernel_flag_opt("head_cert", &KernelOptions::head_cert),
       kernel_flag_opt("head_w12", &KernelOptions::head_w12),

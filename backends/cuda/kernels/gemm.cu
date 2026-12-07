@@ -94,20 +94,50 @@ void quantize_q8_0(const bf16* W, int N, int K, uint8_t* payload, uint16_t* scal
 
 namespace {
 
-// The configuration for one GEMM: the table of this GPU (or the one it
-// inherits) for the shape, else the rules for shapes no table lists (this
-// GPU's, else the defaults).  Never depends on anything but the table, the
-// format, the shape and the row count.
 // k_gemm_skinny_mt's formats (17..64 rows, a bf16_mt configuration): a round's in three parts, a drafting pass's in
 // one, its chunks K's (tables::draft_chunks) whatever the table.
 constexpr int kFmtBf16Rows = 3, kFmtBf16Draft = 4;
 
-int pick_config(int sku, int fmt, int N, int K, int rows) {
+// The rule of this GPU's table (or one it inherits) for the shape and row count, or null.
+const tables::Rule* shape_rule(int sku, int fmt, int N, int K, int rows) {
   for (int s = sku; s >= 0; s = tables::kSkus[s].parent)
     for (int i = 0; i < tables::kRuleCount; ++i) {
       const auto& r = tables::kRules[i];
-      if (r.sku == s && r.fmt == fmt && r.n == N && r.k == K && rows >= r.lo && rows <= r.hi) return r.cfg;
+      if (r.sku == s && r.fmt == fmt && r.n == N && r.k == K && rows >= r.lo && rows <= r.hi) return &r;
     }
+  return nullptr;
+}
+
+// The rule for a bf16 (or W12) shape no table lists: the first of the family's that takes its rows and its shape, or
+// null outside 1..16 rows.
+const tables::Bf16Rule* unlisted_bf16_rule(int sku, int N, int K, int rows) {
+  const int s = tables::rules_sku(sku, tables::kFamilyBf16);
+  for (const auto& r : tables::kBf16Rows)
+    if (r.sku == s && rows >= r.lo && rows <= r.hi && N > r.n_min && N <= r.n_max && K > r.k_min && K <= r.k_max)
+      return &r;
+  return nullptr;
+}
+
+// A 1..16-row bf16 GEMM as table `sku` launches it: its rule's configuration, and its carveout, the least that keeps
+// its occupancy (l1) or the driver's, as the rule says (Rule::l1), else as the table's default does.
+struct SkinnyPick {
+  int cfg;
+  bool l1;
+};
+SkinnyPick pick_skinny(int sku, int N, int K, int rows, bool listed = true) {
+  int cfg = 0, l1 = -1;
+  if (const auto* r = listed ? shape_rule(sku, 0, N, K, rows) : nullptr) cfg = r->cfg, l1 = r->l1;
+  else if (const auto* f = unlisted_bf16_rule(sku, N, K, rows)) cfg = f->cfg, l1 = f->l1;
+  return {cfg, l1 >= 0 ? l1 == 1 : gemm_tuning_skinny_l1(sku)};
+}
+
+// The configuration for one GEMM: the table of this GPU (or the one it
+// inherits) for the shape, else the rules for shapes no table lists (this
+// GPU's, else the defaults).  Never depends on anything but the table, the
+// format, the shape and the row count.  listed = false: as a shape no table lists.
+int pick_config(int sku, int fmt, int N, int K, int rows, bool listed = true) {
+  if (fmt == 0) return pick_skinny(sku, N, K, rows, listed).cfg;
+  if (const auto* r = listed ? shape_rule(sku, fmt, N, K, rows) : nullptr) return r->cfg;
   if (fmt == 1) {
     const int s = tables::rules_sku(sku, tables::kFamilyNvfp4);
     for (const auto& r : tables::kNvfp4Rules)
@@ -126,10 +156,8 @@ int pick_config(int sku, int fmt, int N, int K, int rows) {
         return tables::draft_chunks(K) == tables::kDraftChunksLong ? r.cfg_long : r.cfg;
     std::abort();
   }
-  const int s = tables::rules_sku(sku, tables::kFamilyBf16);
-  for (const auto& r : tables::kBf16Rows)
-    if (r.sku == s && rows >= r.lo && rows <= r.hi) return r.cfg;
-  return 0;
+  const auto* r = unlisted_bf16_rule(sku, N, K, rows);
+  return r ? r->cfg : 0;
 }
 
 }  // namespace
@@ -194,6 +222,14 @@ int gemm_tuning_expert_prefill(int tuning) {
   return tuning >= 0 && tuning < tables::kSkuCount ? tables::kExpertPrefillRows[tuning] : -1;
 }
 bool gemm_tuning_pdl(int tuning) { return tuning >= 0 && tuning < tables::kSkuCount && tables::kSkus[tuning].pdl; }
+
+bool gemm_tuning_skinny_l1(int tuning) {
+  return tuning >= 0 && tuning < tables::kSkuCount && tables::kSkus[tuning].skinny_l1;
+}
+
+bool gemm_skinny_l1(int tuning, int N, int K, int rows, bool listed) {
+  return pick_skinny(tuning, N, K, rows, listed).l1;
+}
 
 size_t gemm_tuning_nvfp4_planes_at(int tuning) {
   return tuning >= 0 && tuning < tables::kSkuCount ? size_t(tables::kSkus[tuning].nvfp4_planes_kib) << 10 : 0;
@@ -263,13 +299,26 @@ std::string gemm_tuning_label(int tuning, int arch_cc, int device_cc) {
   return std::string(name) + " (" + whose + ": sm_" + std::to_string(arch_cc) + ")";
 }
 
-int gemm_config(int tuning, int fmt, int N, int K, int rows) { return pick_config(tuning, fmt, N, K, rows); }
+int gemm_config(int tuning, int fmt, int N, int K, int rows, bool listed) {
+  return pick_config(tuning, fmt, N, K, rows, listed);
+}
 
 int gemm_draft_chunks(int K) { return tables::draft_chunks(K); }
 
+namespace {
+// A 1..16-row bf16 GEMM as the launch's table gives it, in the carveout the options say where they say (skinny_l1).
+void skinny_dispatch(const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows,
+                     bool accumulate, const Launch& L) {
+  const KernelOptions& o = opts(L);
+  const SkinnyPick pick = pick_skinny(o.tuning, N, K, rows);
+  gemm_skinny_launch(pick.cfg, o.skinny_l1 >= 0 ? o.skinny_l1 == 1 : pick.l1, x, ldx, W, N, K, y, ldy, rows,
+                     accumulate, L);
+}
+}  // namespace
+
 void gemm_skinny(const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows, bool accumulate,
                  const Launch& L) {
-  gemm_skinny_cfg(pick_config(opts(L).tuning, 0, N, K, rows), x, ldx, W, N, K, y, ldy, rows, accumulate, L);
+  skinny_dispatch(x, ldx, W, N, K, y, ldy, rows, accumulate, L);
 }
 
 // The tile and unroll are the first weight's shape's; the chunks, and so every weight's sums, K's.
@@ -286,7 +335,7 @@ void gemm_presplit(const bf16* W, int N, int K, float* y, int ldy, int rows, boo
   if (rows > 16)
     gemm_tc_staged(W, nullptr, nullptr, nullptr, N, K, y, ldy, rows, accumulate, L);
   else
-    gemm_skinny_cfg(pick_config(opts(L).tuning, 0, N, K, rows), nullptr, K, W, N, K, y, ldy, rows, accumulate, L);
+    skinny_dispatch(nullptr, K, W, N, K, y, ldy, rows, accumulate, L);
 }
 
 namespace {

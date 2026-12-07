@@ -35,18 +35,31 @@ for FP8 attention by the exact head shape, row count and staged key-window lengt
 [[strata_placement]] entries spread the resident low-bit copies across the
 interior layers of a measured host-to-device transfer layout.
 
+The rules for bf16 shapes no table lists (the family ``bf16``) go by the rows
+and, where a rule names a box of shapes (``n_min``, ``n_max``, ``k_min``,
+``k_max``: more than n_min and at most n_max columns, K more than k_min and at
+most k_max), by the shape too: the first rule that takes a GEMM serves it, and
+at every row count one rule without a box, after that row count's boxes, takes
+the rest.
+
 A table may also serve the GPUs of an architecture that have no table of their
 own: ``architectures = ["8.9"]``, compute capabilities, each in one table at most
 . A GPU's own table, matched by its name, comes first.
 
-A table may also say how kernels launch on its GPU: ``pdl = true``, programmatic
-dependent launch unless the backend's options say otherwise (a
-table that inherits takes its parent's unless it says).  It never changes the
-bits: a kernel reads what the one before wrote only after waiting for it.  And
-where the 1..16-row GEMMs' input planes start in a session's round set when
-every projection is NVFP4 (those GEMMs read the high plane alone):
-``nvfp4_planes_kib = 16``, KiB into the round set's scratch, inherited the same
-way, else 0 (lay_out in kernels/common/launch.cu).  Neither changes a bit.
+A table may also say how kernels launch on its GPU, each unless the backend's
+options say otherwise (a table that inherits takes its parent's unless it
+says): ``pdl = true``, programmatic dependent launch; ``skinny_l1 = true``, the
+1..16-row bf16 GEMM's blocks keep of an SM's shared memory only what the
+blocks the SM holds need, the rest of it is L1 (a launch's preferred carveout).
+That one is the default of the GPU's bf16 rules: a bf16 rule, of a shape or of
+the family ``bf16``, may say ``skinny_l1 = true`` or ``false`` itself, which
+then holds on every GPU that takes the rule.  Neither changes the bits: a
+kernel reads what the one before wrote only after waiting for it, and the
+carveout changes no instruction.  And where the 1..16-row GEMMs' input planes
+start in a session's round set when every projection is NVFP4 (those GEMMs read
+the high plane alone): ``nvfp4_planes_kib = 16``, KiB into the round set's
+scratch, inherited the same way, else 0 (lay_out in kernels/common/launch.cu);
+it changes no bit either.
 
 Checked here: every rule names a compiled configuration; the rules of a shape
 cover rows 1..16 once; an NVFP4 shape uses one K partition (span, chunks) for
@@ -121,7 +134,11 @@ import re
 import sys
 import tomllib
 
+INF = 2**31 - 1
 BF16_KEYS = ("nt", "warps", "unroll")
+# A bf16 family rule's box of shapes, with what a bound left out says: more than n_min and at most n_max columns, K
+# more than k_min and at most k_max.
+BF16_BOX = {"n_min": 0, "n_max": INF, "k_min": 0, "k_max": INF}
 MT_KEYS = ("nt", "chunks", "unroll", "parts")
 FP4_KEYS = ("span", "chunks", "nt", "warps", "unroll")
 BLOCKS_KEYS = ("nt", "nw", "kw")
@@ -155,12 +172,14 @@ MOE_DP4A_TYPES = frozenset({"IQ3_XXS", "IQ2_S", "IQ2_XXS", "IQ2_XS", "IQ4_NL", "
 MT_PARTS = {"bf16_rows": 3, "bf16_draft": 1}
 MT_ROWS = (17, 64)
 DRAFT_KEYS = ("nt", "unroll")  # a bf16_draft rule's: its chunks are K's, its parts 1
+# How kernels launch on a table's GPU (KernelOptions of these names): true or false, a table's own, else the nearest
+# inherited table's that says, else off; skinny_l1 where the bf16 rule that serves a GEMM does not say (skinny_l1_of).
+LAUNCH_FLAGS = ("pdl", "skinny_l1")
 # A drafting pass's K partition: 8 chunks, 16 from K = 4096, so that a warp has 8 spans of 32 or more where K has them
 # (at 32 rows MiniCPM5-1B's down GEMM, K = 4608, takes 27% longer in 8 chunks, its GEMMs over K = 1536
 # and 2048 3 to 10% longer in 16).
 DRAFT_LONG_K = 4096
 DRAFT_CHUNKS = (8, 16)  # below DRAFT_LONG_K, from it
-INF = 2**31 - 1
 WIDE_PREFILL_KEYS = ("expert_rows", "rows", "free_gb")
 MAX_PREFILL_ROWS = 16384  # a pass's rows at most (the CUDA backend's kMaxPrefillRows)
 BF16_PASS_KEYS = ("rows", "expert_rows_max", "tasks")
@@ -230,19 +249,41 @@ class Compiled:
                 raise SystemExit(f"{where}: {fam}: {len(items)} candidates exceeds 32-bit reachability mask")
 
 
+def skinny_l1_of(r: dict, where: str) -> int:
+    """A bf16 rule's carveout: 1 the least shared memory that keeps its occupancy, 0 the driver's, -1 (it does not
+    say) the table's default, the GPU's that runs it."""
+    if "skinny_l1" not in r:
+        return -1
+    if not isinstance(r["skinny_l1"], bool):
+        raise SystemExit(f"{where}: skinny_l1 takes true or false, not {r['skinny_l1']!r}: {r}")
+    return int(r["skinny_l1"])
+
+
 def bf16_rules(rules, where, c: Compiled):
-    """Rules by the rows alone, for bf16 (and W12) shapes no table lists: (lo, hi, cfg), rows 1..16 once."""
-    out, covered = [], [0] * 17
+    """The rules for bf16 (and W12) shapes no table lists: by the rows, and where a rule names a box of shapes
+    (BF16_BOX) by the shape too, the first rule that matches; at every row count of 1..16 one rule without a box, after
+    that row count's boxes.  (lo, hi, n_min, n_max, k_min, k_max, cfg, l1)."""
+    out, every = [], [0] * 17  # every[i]: the rules without a box that take i rows
     for r in rules:
+        if set(r) - {"rows", *BF16_KEYS, "skinny_l1", *BF16_BOX}:
+            raise SystemExit(f"{where}: a bf16 rule takes rows, nt, warps, unroll, maybe skinny_l1 and a box of "
+                             f"shapes ({', '.join(BF16_BOX)}): {r}")
         lo, hi = r["rows"]
         k = key(r, BF16_KEYS)
         if not 1 <= lo <= hi <= 16 or k not in c.bf16:
             raise SystemExit(f"{where}: a bf16 rule takes rows within 1..16 and a compiled configuration: {r}")
+        n_min, n_max, k_min, k_max = box = tuple(r.get(b, v) for b, v in BF16_BOX.items())
+        if any(type(v) is not int for v in box) or not (0 <= n_min < n_max <= INF and 0 <= k_min < k_max <= INF):
+            raise SystemExit(f"{where}: a bf16 rule's box takes whole numbers, n_min < n_max and k_min < k_max: {r}")
+        boxed = box != tuple(BF16_BOX.values())
         for i in range(lo, hi + 1):
-            covered[i] += 1
-        out.append((lo, hi, c.bf16.index(k)))
-    if covered[1:] != [1] * 16:
-        raise SystemExit(f"{where}: the bf16 rules cover rows 1..16 once")
+            if boxed and every[i]:
+                raise SystemExit(f"{where}: a bf16 rule with a box of shapes comes before the rule for every shape at "
+                                 f"its rows: {r}")
+            every[i] += not boxed
+        out.append((lo, hi, *box, c.bf16.index(k), skinny_l1_of(r, where)))
+    if every[1:] != [1] * 16:
+        raise SystemExit(f"{where}: the bf16 rules without a box of shapes cover rows 1..16 once")
     return out
 
 
@@ -590,14 +631,15 @@ def family_rules(d: dict, where: str, c: Compiled, every: bool, defaults=None) -
 
 
 def shape_rules(path, t, sid, c: Compiled):
-    """A table's rules per GEMM shape: (sku, fmt, n, k, lo, hi, cfg); the formats bf16_rows and bf16_draft (fmt 3
-    and 4: 17..64 rows, bf16_mt configurations) as their families' rules have them."""
+    """A table's rules per GEMM shape: (sku, fmt, n, k, lo, hi, cfg, l1), l1 a bf16 rule's carveout (skinny_l1_of;
+    -1 in the other formats); the formats bf16_rows and bf16_draft (fmt 3 and 4: 17..64 rows, bf16_mt configurations)
+    as their families' rules have them."""
     rules = []
     for g in t.get("gemm", []):
         fmt = {"bf16": 0, "nvfp4": 1, "w12": 2, "bf16_rows": 3, "bf16_draft": 4}[g["format"]]
+        where = f"{path}: {g['format']} {g['n']}x{g['k']}"
         if fmt >= 3:
-            where = f"{path}: {g['format']} {g['n']}x{g['k']}"
-            rules += [(sid, fmt, g["n"], g["k"], lo, hi, cfg)
+            rules += [(sid, fmt, g["n"], g["k"], lo, hi, cfg, -1)
                       for lo, hi, cfg in mt_rules(g["rules"], where, c, g["format"], g["k"] if fmt == 4 else None)]
             continue
         covered = [0] * 17
@@ -606,6 +648,8 @@ def shape_rules(path, t, sid, c: Compiled):
             lo, hi = r["rows"]
             if not 1 <= lo <= hi <= 16:
                 raise SystemExit(f"{path}: rows {r['rows']} outside 1..16")
+            if "skinny_l1" in r and fmt != 0:  # W12 heads and NVFP4 weights launch their own kernels
+                raise SystemExit(f"{where}: skinny_l1 is a bf16 rule's (k_gemm_skinny's carveout): {r}")
             for i in range(lo, hi + 1):
                 covered[i] += 1
             if fmt != 1:
@@ -619,7 +663,7 @@ def shape_rules(path, t, sid, c: Compiled):
             if cfg < 0:
                 raise SystemExit(f"{path}: {g['format']} {g['n']}x{g['k']} rows {r['rows']}: configuration "
                                  f"{ {k: r[k] for k in (FP4_KEYS if fmt == 1 else BF16_KEYS)} } is not in candidates")
-            rules.append((sid, fmt, g["n"], g["k"], lo, hi, cfg))
+            rules.append((sid, fmt, g["n"], g["k"], lo, hi, cfg, skinny_l1_of(r, where)))
         if covered[1:] != [1] * 16:
             raise SystemExit(f"{path}: {g['format']} {g['n']}x{g['k']}: rules must cover rows 1..16 exactly once")
         if len(parts) > 1:
@@ -723,14 +767,14 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families):
 
     # Per-SKU shape rules; bf16_rows and bf16_draft (fmt 3, 4) name bf16_mt configurations, not a 1..16-row kernel's
     rules_by_sku = {}
-    for sid, fmt, n, k, lo, hi, cfg in rules:
+    for sid, fmt, n, k, lo, hi, cfg, _ in rules:
         rules_by_sku.setdefault(sid, []).append((fmt, lo, hi, cfg))
 
     for bi, bucket in enumerate(ARCH_BUCKETS):
         bskus = skus_for_bucket(bucket)
-        # bf16 / w12 / fp4
+        # bf16 / w12 / fp4 (a bf16 rule with a box of shapes: its configuration too, whatever the shapes)
         for sid in bskus:
-            for lo, hi, cfg in resolve(sid, "bf16"):
+            for lo, hi, *_, cfg, _ in resolve(sid, "bf16"):
                 if lo <= 8:
                     bf16_mask[bi][0] |= 1 << cfg
                     w12_mask[bi][0] |= 1 << cfg
@@ -850,19 +894,22 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out.append("enum : unsigned {")
     out += [f"  kFamily{''.join(w.capitalize() for w in f.split('_'))} = {1 << i}u," for i, f in enumerate(FAMILIES)]
     out.append("};")
-    out.append("// pdl: kernels launch as programmatic dependents on this GPU unless the options say otherwise;")
+    out.append("// How kernels launch on this GPU unless the options say otherwise: pdl, as programmatic dependents;")
+    out.append("// skinny_l1, the 1..16-row bf16 GEMM with the least shared memory carveout that keeps its occupancy")
+    out.append("// where the rule that serves it does not say (Rule::l1, Bf16Rule::l1);")
     out.append("// nvfp4_planes_kib: an NVFP4 stack's round set has its planes that far into its scratch (lay_out)")
     out.append("struct Sku { const char* name; const char* const* devices; int n_devices; int parent; unsigned families; "
-               "bool pdl; int nvfp4_planes_kib; };")
+               + " ".join(f"bool {f};" for f in LAUNCH_FLAGS) + " int nvfp4_planes_kib; };")
     for i, (n, devs, _, _, _) in enumerate(skus):
         lst = ", ".join('"' + x.replace('"', '\\"') + '"' for x in devs) or "nullptr"
         out.append(f"inline const char* const kDevices{i}[] = {{{lst}}};")
     has = {sku: sum(1 << i for i, f in enumerate(FAMILIES) if f in fam) for sku, fam in families}
     out.append("inline const Sku kSkus[] = {")
-    out += [f'    {{"{n}", kDevices{i}, {len(devs)}, {p}, {has.get(i, 0)}u, {"true" if pdl else "false"}, {kib}}},'
-            for i, (n, devs, p, pdl, kib) in enumerate(skus)]
+    out += [f'    {{"{n}", kDevices{i}, {len(devs)}, {p}, {has.get(i, 0)}u, '
+            + ", ".join("true" if v else "false" for v in flags) + f", {kib}}},"
+            for i, (n, devs, p, flags, kib) in enumerate(skus)]
     if not skus:
-        out.append('    {"none", nullptr, 0, -1, 0u, false, 0},')
+        out.append('    {"none", nullptr, 0, -1, 0u, ' + ", ".join("false" for _ in LAUNCH_FLAGS) + ", 0},")
     out.append("};")
     rows_by_sku = expert_prefill or [-1] * max(1, len(skus))
     out.append("inline constexpr int kExpertPrefillRows[] = {" + ", ".join(map(str, rows_by_sku)) + "};")
@@ -882,12 +929,14 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out.append("    if (kSkus[s].families & family) return s;")
     out.append("  return -1;")
     out.append("}")
-    out.append("// fmt: 0 bf16, 1 nvfp4, 2 w12; 3 bf16_rows, 4 bf16_draft (cfg: a bf16_mt configuration)")
-    out.append("struct Rule { int sku, fmt, n, k, lo, hi, cfg; };")
+    out.append("// fmt: 0 bf16, 1 nvfp4, 2 w12; 3 bf16_rows, 4 bf16_draft (cfg: a bf16_mt configuration).  l1, a")
+    out.append("// bf16 rule's carveout (skinny_l1): 1 the least shared memory that keeps its occupancy, 0 the driver's,")
+    out.append("// -1 the table's default (Sku::skinny_l1 of the GPU that runs it).")
+    out.append("struct Rule { int sku, fmt, n, k, lo, hi, cfg, l1; };")
     out.append("inline const Rule kRules[] = {")
     out += [f"    {{{', '.join(str(v) for v in r)}}}," for r in rules]
     if not rules:
-        out.append("    {-1, 0, 0, 0, 0, 0, 0},")
+        out.append("    {-1, 0, 0, 0, 0, 0, 0, -1},")
     out.append("};")
     out.append(f"inline constexpr int kRuleCount = {len(rules)};")
     out.append("struct FlashGqaRule { int sku, nh, nkv, hd, rows, keys, hb; };  // FP8 staged key windows")
@@ -905,12 +954,15 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
 
     def rows_of(family):
         return [(sku, r) for sku, fam in families if family in fam for r in fam[family]]
-    out.append("// bf16 (and W12) shapes no table lists: by the rows")
-    out.append("struct RowsRule { int sku, lo, hi, cfg; };")
-    out.append("inline const RowsRule kBf16Rows[] = {")
-    out += [f"    {{{sku}, {lo}, {hi}, {cfg}}}," for sku, (lo, hi, cfg) in rows_of("bf16")]
+    out.append("// bf16 (and W12) shapes no table lists: by the rows, and the shapes in a box (more than n_min and at")
+    out.append("// most n_max columns, K more than k_min and at most k_max), the first rule that takes a GEMM; l1 as")
+    out.append("// Rule's.")
+    out.append("struct Bf16Rule { int sku, lo, hi, n_min, n_max, k_min, k_max, cfg, l1; };")
+    out.append("inline const Bf16Rule kBf16Rows[] = {")
+    out += [f"    {{{sku}, {', '.join(str(v) for v in r)}}}," for sku, r in rows_of("bf16")]
     out.append("};")
     out.append("// bf16 shapes no table lists, 17..64 rows (bf16_mt configurations): a round's")
+    out.append("struct RowsRule { int sku, lo, hi, cfg; };")
     out.append("inline const RowsRule kBf16RowsRules[] = {")
     out += [f"    {{{sku}, {lo}, {hi}, {cfg}}}," for sku, (lo, hi, cfg) in rows_of("bf16_rows")]
     out.append("};")
@@ -1107,8 +1159,9 @@ def main(argv=None) -> int:
         if t.get("inherit") and t["inherit"] not in names:
             raise SystemExit(f"{path}: inherits unknown sku {t['inherit']!r}")
         parent = names.index(t["inherit"]) if t.get("inherit") else -1
-        if not isinstance(t.get("pdl", False), bool):
-            raise SystemExit(f"{path}: pdl takes true or false, not {t['pdl']!r}")
+        for flag in LAUNCH_FLAGS:
+            if not isinstance(t.get(flag, False), bool):
+                raise SystemExit(f"{path}: {flag} takes true or false, not {t[flag]!r}")
         rows = t.get("expert_prefill_rows", -1)
         if type(rows) is not int or ("expert_prefill_rows" in t and rows < 2):
             raise SystemExit(f"{path}: expert_prefill_rows takes an integer of at least two")
@@ -1116,7 +1169,7 @@ def main(argv=None) -> int:
         kib = t.get("nvfp4_planes_kib")
         if kib is not None and (isinstance(kib, bool) or not isinstance(kib, int) or not 0 <= kib <= 1024):
             raise SystemExit(f"{path}: nvfp4_planes_kib takes KiB from 0 to 1024, not {kib!r}")
-        skus.append((t["sku"], list(t.get("devices", [])), parent, t.get("pdl"), kib))
+        skus.append((t["sku"], list(t.get("devices", [])), parent, tuple(t.get(f) for f in LAUNCH_FLAGS), kib))
         sku_archs.append(table_arch(path, t))
         sid = len(skus) - 1
         for arch in t.get("architectures", []):
@@ -1145,16 +1198,19 @@ def main(argv=None) -> int:
                 raise SystemExit(f"the tables' inherit chain from {skus[sid][0]} goes round")
             seen.add(s)
             s = skus[s][2]
-    # A table's own pdl and nvfp4_planes_kib, else the nearest inherited table's that says, else off (0).
+    # Each launch flag and nvfp4_planes_kib: a table's own, else the nearest inherited table's that says, else off (0).
     resolved = []
-    for name, devs, parent, pdl, kib in skus:
-        s = parent
-        while pdl is None and s >= 0:
-            pdl, s = skus[s][3], skus[s][2]
+    for name, devs, parent, flags, kib in skus:
+        values = []
+        for i, v in enumerate(flags):
+            s = parent
+            while v is None and s >= 0:
+                v, s = skus[s][3][i], skus[s][2]
+            values.append(bool(v))
         s = parent
         while kib is None and s >= 0:
             kib, s = skus[s][4], skus[s][2]
-        resolved.append((name, devs, parent, bool(pdl), kib or 0))
+        resolved.append((name, devs, parent, tuple(values), kib or 0))
     skus = resolved
     families.append((-1, defaults))
 

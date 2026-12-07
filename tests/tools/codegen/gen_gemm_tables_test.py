@@ -22,6 +22,7 @@ gen = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gen)
 CANDIDATES = os.path.join(ROOT, "backends/cuda/variants/candidates.toml")
 INF = 2**31 - 1
+NO_FLAGS = ", ".join("false" for _ in gen.LAUNCH_FLAGS)  # a kSkus entry's launch flags, none set
 
 # A GPU with rules of its own for rounds and for the runs of K, and a second GPU of the same chip that inherits them.
 OWN = """
@@ -71,9 +72,9 @@ check(text is not None, "a table with rules of its own generates", err)
 if text:
     skus = entries(text, "kSkus")
     round_bit, runs_bit = 1 << list(gen.FAMILIES).index("blocks_round"), 1 << list(gen.FAMILIES).index("blocks_q8_runs")
-    check(skus[0] == f'{{"a", kDevices0, 1, -1, {round_bit | runs_bit}u, false, 0}}',
+    check(skus[0] == f'{{"a", kDevices0, 1, -1, {round_bit | runs_bit}u, {NO_FLAGS}, 0}}',
           "the GPU's table says which families it has", skus[0])
-    check(skus[1] == '{"b", kDevices1, 1, 0, 0u, false, 0}',
+    check(skus[1] == f'{{"b", kDevices1, 1, 0, 0u, {NO_FLAGS}, 0}}',
           "the GPU that inherits has none of its own and names its parent", skus[1])
     rounds = entries(text, "kBlocksRound")
     own = [r for r in rounds if r.startswith("{0,")]
@@ -153,14 +154,29 @@ if text:
     rule = [r for r in entries(text, "kBlocksRound") if r.startswith("{0, -1, 9, 16,")]
     check(bool(rule and rule[0].endswith(", -1, 3}")), "its rule runs kernel 3", rule)
 
-# Programmatic dependent launch by GPU: a table's own, else the one it inherits, else off.
+# How kernels launch by GPU (programmatic dependent launch, the 1..16-row GEMM's carveout), each flag on its own: a
+# table's own, else the one it inherits, else off.
+def launch_flags(text):
+    """Each sku's launch flags, in gen.LAUNCH_FLAGS order, from its kSkus entry (they end it, but for the
+    nvfp4_planes_kib after them)."""
+    n = len(gen.LAUNCH_FLAGS)
+    return [tuple(s.rstrip("}").split(", ")[-n - 1:-1]) for s in entries(text, "kSkus")]
+
+
 text, err = generate({"a": 'sku = "a"\npdl = true\n', "b": 'sku = "b"\ninherit = "a"\n',
                       "c": 'sku = "c"\ninherit = "a"\npdl = false\n', "d": 'sku = "d"\n'})
 check(text is not None, "tables that say pdl generate", err)
 if text:
-    pdl = [s.rsplit(", ", 2)[1] for s in entries(text, "kSkus")]
+    pdl = [f[gen.LAUNCH_FLAGS.index("pdl")] for f in launch_flags(text)]
     check(pdl == ["true", "true", "false", "false"],
           "pdl: the table's own, the inherited one, an inheriting table's own, none", pdl)
+text, err = generate({"a": 'sku = "a"\nskinny_l1 = true\n', "b": 'sku = "b"\ninherit = "a"\npdl = true\n',
+                      "c": 'sku = "c"\ninherit = "b"\nskinny_l1 = false\n', "d": 'sku = "d"\npdl = true\n'})
+check(text is not None, "tables that say skinny_l1 generate", err)
+if text:
+    got = [(f[gen.LAUNCH_FLAGS.index("pdl")], f[gen.LAUNCH_FLAGS.index("skinny_l1")]) for f in launch_flags(text)]
+    check(got == [("false", "true"), ("true", "true"), ("true", "false"), ("true", "false")],
+          "skinny_l1 apart from pdl: the table's own, the inherited one, an inheriting table's own, none", got)
 
 # Where an NVFP4 stack's round set has its planes, by GPU: a table's own, else the one it inherits, else none (0).
 text, err = generate({"a": 'sku = "a"\nnvfp4_planes_kib = 16\n', "b": 'sku = "b"\ninherit = "a"\n',
@@ -170,6 +186,58 @@ if text:
     kib = [s.rsplit(", ", 1)[1].rstrip("}") for s in entries(text, "kSkus")]
     check(kib == ["16", "16", "0", "0"],
           "nvfp4_planes_kib: the table's own, the inherited one, an inheriting table's own, none", kib)
+
+# The 1..16-row bf16 GEMM's carveout by rule: a bf16 rule, of a shape or of the rules for shapes no table lists, says
+# skinny_l1 itself (1, 0) or leaves it to the table of the GPU that runs it (-1); a rule of the family may serve a box
+# of shapes alone, before the rule for every shape at its rows, in a configuration of its own too.
+CARVEOUT = """
+sku = "a"
+skinny_l1 = true
+[[gemm]]
+format = "bf16"
+n = 4096
+k = 17408
+rules = [
+  { rows = [1, 4], nt = 1, warps = 16, unroll = 8 },
+  { rows = [5, 8], nt = 1, warps = 16, unroll = 4, skinny_l1 = false },
+  { rows = [9, 16], nt = 2, warps = 16, unroll = 4, skinny_l1 = true },
+]
+[rules]
+bf16 = [
+  { rows = [1, 4], nt = 1, warps = 16, unroll = 8 },
+  { rows = [5, 8], n_min = 4095, k_min = 8191, nt = 1, warps = 16, unroll = 4, skinny_l1 = false },
+  { rows = [5, 8], k_max = 2048, nt = 4, warps = 16, unroll = 4 },
+  { rows = [5, 8], nt = 1, warps = 16, unroll = 4 },
+  { rows = [9, 16], nt = 2, warps = 16, unroll = 4 },
+]
+"""
+NO_BOX_CFG = "  { rows = [5, 8], k_max = 2048, nt = 4, warps = 16, unroll = 4 },\n"
+text, err = generate({"a": CARVEOUT})
+plain_t, _ = generate({"a": CARVEOUT.replace(NO_BOX_CFG, "")})
+check(text is not None and plain_t is not None, "a table whose bf16 rules say their carveout generates", err)
+if text and plain_t:
+    listed = text.split("#define FLYX_BF16_SKINNY(X)")[1].split("#define FLYX_BF16_SKINNY_COUNT")[0]
+    bf16 = {tuple(int(v) for v in m.groups()[1:]): int(m.group(1))
+            for m in re.finditer(r"X\((\d+), (\d+), (\d+), (\d+)\) \\", listed)}
+    rules = entries(text, "kRules")
+    check(rules == [f"{{0, 0, 4096, 17408, 1, 4, {bf16[(1, 16, 8)]}, -1}}",
+                    f"{{0, 0, 4096, 17408, 5, 8, {bf16[(1, 16, 4)]}, 0}}",
+                    f"{{0, 0, 4096, 17408, 9, 16, {bf16[(2, 16, 4)]}, 1}}"],
+          "a shape's rules: the table's carveout, the driver's, the least", rules)
+    family = [r for r in entries(text, "kBf16Rows") if r.startswith("{0,")]
+    check(family == [f"{{0, 1, 4, 0, {INF}, 0, {INF}, {bf16[(1, 16, 8)]}, -1}}",
+                     f"{{0, 5, 8, 4095, {INF}, 8191, {INF}, {bf16[(1, 16, 4)]}, 0}}",
+                     f"{{0, 5, 8, 0, {INF}, 0, 2048, {bf16[(4, 16, 4)]}, -1}}",
+                     f"{{0, 5, 8, 0, {INF}, 0, {INF}, {bf16[(1, 16, 4)]}, -1}}",
+                     f"{{0, 9, 16, 0, {INF}, 0, {INF}, {bf16[(2, 16, 4)]}, -1}}"],
+          "the rules for shapes no table lists: their boxes in order, before the rule for every shape", family)
+
+    def bf16_reach(t):  # kReachBf16Skinny: per architecture bucket, the configurations of 1..8 rows and of 9..16
+        pairs = re.search(r"kReachBf16Skinny\[7\]\[2\] = \{(.*?)\};", t).group(1)
+        return [tuple(int(v.rstrip("u"), 16) for v in p.split(", ")) for p in re.findall(r"\{([^{}]*)\}", pairs)]
+    box_bit = 1 << bf16[(4, 16, 4)]
+    check(all(lo & box_bit for lo, _ in bf16_reach(text)) and not any(lo & box_bit for lo, _ in bf16_reach(plain_t)),
+          "a release build compiles a box's configuration at its rows", [hex(lo) for lo, _ in bf16_reach(text)])
 
 # A table that also serves the GPUs of its architectures without one of their own.
 text, err = generate({"a": 'sku = "a"\narchitectures = ["8.6", "8.0"]\n', "b": 'sku = "b"\narchitectures = ["12.0"]\n',
@@ -233,8 +301,8 @@ if text:
     check(f"kDraftLongK = {gen.DRAFT_LONG_K}, kDraftChunks = 8, kDraftChunksLong = 16" in text,
           "the header says the same")
     rules = entries(text, "kRules")
-    want = [f"{{0, 4, 1536, 4608, 17, 32, {mt[(1, 16, 4, 1)]}}}", f"{{0, 4, 1536, 4608, 33, 64, {mt[(2, 16, 4, 1)]}}}",
-            f"{{0, 4, 2560, 1536, 17, 64, {mt[(2, 8, 4, 1)]}}}"]
+    want = [f"{{0, 4, 1536, 4608, 17, 32, {mt[(1, 16, 4, 1)]}, -1}}",
+            f"{{0, 4, 1536, 4608, 33, 64, {mt[(2, 16, 4, 1)]}, -1}}", f"{{0, 4, 2560, 1536, 17, 64, {mt[(2, 8, 4, 1)]}, -1}}"]
     check(rules == want, "a shape's rules run its K's chunks (K 4608: 16, K 1536: 8)", rules)
     family = [r for r in entries(text, "kBf16DraftRules") if r.startswith("{0,")]
     check(family == [f"{{0, 17, 48, {mt[(1, 8, 4, 1)]}, {mt[(1, 16, 4, 1)]}}}",
@@ -280,7 +348,7 @@ if text and base:
                   f"{{0, FLYX_DT_GGML_IQ2_S, 1, {INF}, {moe[(1, 2)]}}}", f"{{0, -1, 1, {INF}, {original}}}"],
           "the GPU's MoE rules: its type's in order, then the original tiles for every type", own)
     moe_bit = 1 << list(gen.FAMILIES).index("moe_gate_up")
-    check(entries(text, "kSkus")[0] == f'{{"a", kDevices0, 0, -1, {moe_bit}u, false, 0}}',
+    check(entries(text, "kSkus")[0] == f'{{"a", kDevices0, 0, -1, {moe_bit}u, {NO_FLAGS}, 0}}',
           "the GPU's table says it has the family", entries(text, "kSkus")[0])
     check(entries(base, "kMoeGateUp")[-1] == f"{{-1, -1, 1, {INF}, {original}}}",
           "the defaults end with the original tiles for every type", entries(base, "kMoeGateUp")[-1])
@@ -335,8 +403,8 @@ if text and base:
           "the GPU's wide_prefill rules: expert rows, the passes' rows and the memory in bytes (rounded)",
           entries(text, "kWidePrefill"))
     check("kWidePrefillCount = 2;" in text, "two rules counted")
-    check(entries(text, "kSkus")[0] == f'{{"a", kDevices0, 0, -1, {wide_bit}u, false, 0}}' and
-          entries(text, "kSkus")[1] == '{"b", kDevices1, 1, 0, 0u, false, 0}',
+    check(entries(text, "kSkus")[0] == f'{{"a", kDevices0, 0, -1, {wide_bit}u, {NO_FLAGS}, 0}}' and
+          entries(text, "kSkus")[1] == f'{{"b", kDevices1, 1, 0, 0u, {NO_FLAGS}, 0}}',
           "the table says it has the family; the one that inherits has none of its own and names its parent",
           entries(text, "kSkus")[:2])
     check(entries(base, "kWidePrefill") == ["{-2, 0, 0, 0, 0ull}"] and "kWidePrefillCount = 0;" in base,
@@ -380,8 +448,8 @@ if text and base:
     check(own == ["{0, 1024, 4096, 200, 0}", f"{{0, 0, {INF}, 80, 32}}", f"{{0, 0, {INF}, {INF}, 64}}"],
           "the GPU's rules: its passes' rows (any: 0 to INF), the rows an expert averages at most, the tasks (0: the two "
           "classes)", own)
-    check(entries(text, "kSkus")[0] == f'{{"a", kDevices0, 0, -1, {bf16_bit}u, false, 0}}' and
-          entries(text, "kSkus")[1] == '{"b", kDevices1, 1, 0, 0u, false, 0}',
+    check(entries(text, "kSkus")[0] == f'{{"a", kDevices0, 0, -1, {bf16_bit}u, {NO_FLAGS}, 0}}' and
+          entries(text, "kSkus")[1] == f'{{"b", kDevices1, 1, 0, 0u, {NO_FLAGS}, 0}}',
           "the table says it has the family; the one that inherits has none of its own and names its parent",
           entries(text, "kSkus")[:2])
     defaults = ["{-1, 896, %d, 240, 0}" % INF, f"{{-1, 0, {INF}, 112, 32}}", f"{{-1, 0, {INF}, 160, 64}}",
@@ -453,8 +521,8 @@ if text and base:
     q8_bit = 1 << list(gen.FAMILIES).index("q8_0_pass")
     check(entries(text, "kQ8_0Pass") == ["{0, 288}", "{-1, 256}"] and "kQ8_0PassCount = 2;" in text,
           "the GPU's rows, then the defaults' 256", entries(text, "kQ8_0Pass"))
-    check(entries(text, "kSkus")[0] == f'{{"a", kDevices0, 0, -1, {q8_bit}u, false, 0}}' and
-          entries(text, "kSkus")[1] == '{"b", kDevices1, 1, 0, 0u, false, 0}',
+    check(entries(text, "kSkus")[0] == f'{{"a", kDevices0, 0, -1, {q8_bit}u, {NO_FLAGS}, 0}}' and
+          entries(text, "kSkus")[1] == f'{{"b", kDevices1, 1, 0, 0u, {NO_FLAGS}, 0}}',
           "the table says it has the family; the one that inherits has none of its own", entries(text, "kSkus")[:2])
     check(entries(base, "kQ8_0Pass") == ["{-1, 256}"], "the defaults: passes from 256 rows", entries(base, "kQ8_0Pass"))
 q8_0_refusals = {
@@ -585,6 +653,25 @@ refusals = {
     "a grouped attention configuration that is not compiled": (FLASH.replace("hb = 2", "hb = 4"), "not compiled"),
     "two grouped attention winners for one shape": (FLASH + FLASH.replace("hb = 2", "hb = 6"), "duplicate flash_gqa"),
     "pdl that is not true or false": ('pdl = "yes"\n', "pdl takes true or false"),
+    "skinny_l1 that is not true or false": ("skinny_l1 = 1\n", "skinny_l1 takes true or false"),
+    "a bf16 rule's skinny_l1 that is not true or false": (
+        "[rules]\nbf16 = [{ rows = [1, 16], nt = 1, warps = 16, unroll = 8, skinny_l1 = 1 }]\n",
+        "skinny_l1 takes true or false"),
+    "skinny_l1 on a W12 rule": (
+        '[[gemm]]\nformat = "w12"\nn = 1024\nk = 1024\n'
+        "rules = [{ rows = [1, 16], nt = 1, warps = 16, unroll = 8, skinny_l1 = true }]\n", "is a bf16 rule's"),
+    "a bf16 rule with a key it does not take": (
+        "[rules]\nbf16 = [{ rows = [1, 16], nt = 1, warps = 16, unroll = 8, n_mx = 4096 }]\n",
+        "a bf16 rule takes rows"),
+    "a bf16 rule's box of no shapes": (
+        "[rules]\nbf16 = [{ rows = [1, 16], n_min = 4096, n_max = 4096, nt = 1, warps = 16, unroll = 8 }, "
+        "{ rows = [1, 16], nt = 1, warps = 16, unroll = 8 }]\n", "n_min < n_max"),
+    "a bf16 rule's box after the rule for every shape at its rows": (
+        "[rules]\nbf16 = [{ rows = [1, 16], nt = 1, warps = 16, unroll = 8 }, "
+        "{ rows = [5, 8], k_min = 8192, nt = 1, warps = 16, unroll = 4 }]\n", "comes before the rule for every shape"),
+    "bf16 rules that leave rows to boxes alone": (
+        "[rules]\nbf16 = [{ rows = [1, 16], k_max = 8192, nt = 1, warps = 16, unroll = 8 }]\n",
+        "without a box of shapes cover rows 1..16 once"),
     "nvfp4_planes_kib that is not KiB": ('nvfp4_planes_kib = true\n', "nvfp4_planes_kib takes KiB"),
     "nvfp4_planes_kib past a page's half": ('nvfp4_planes_kib = 1025\n', "nvfp4_planes_kib takes KiB"),
     "a drafting rule that names its chunks": (

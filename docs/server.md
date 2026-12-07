@@ -260,6 +260,7 @@ Passed verbatim to the backend (`backends/cuda/backend.cpp`). Unknown keys or in
 | `lora_lanes` | `0` \| `1` \| `2` \| `4` \| `8` | `0` | Measurement: a LoRA adapter's second product with this many lanes an output (`0`: by its rank). Other bits than the default. |
 | `lora_glu` | `0` \| `1` | `1` | The SwiGLU takes gate's and up's LoRA products for ranks of one lane (`0`: in their own launch). |
 | `pdl` | `0` \| `1` | GPU table | Programmatic Dependent Launch (`sm_90+`). Default set by GPU tuning table (on for RTX 5090). |
+| `skinny_l1` | `0` \| `1` | GPU table | Every 1..16-row bf16 GEMM with the least shared memory carveout that keeps its blocks an SM, the rest of the SM's L1 / shared memory as L1, where its blocks find the rows they all re-read (`0`: the driver's carveout), a launch's own attribute. The same bits either way. Default set by GPU tuning table, rule by rule (on for RTX PRO 6000 Blackwell, but at 5..16 rows on the shapes no table lists where it measured slower: a grid just over a wave of blocks, some long K). |
 | `wait` | `auto` \| `spin` \| `poll` | `auto` (Win) / `poll` (Linux) | Host wait mode for device completion (`auto` uses a high-resolution timer sleep followed by a short spin on Windows). |
 | `tuning` | `table` \| `defaults` \| `NAME` | `table` | Kernel tuning table (`defaults` disables GPU table; `NAME` forces a named table e.g. `rtx4090`). |
 | `log_shapes` | `0` \| `1` | `0` | Log each unique GEMM shape once at load/run. |

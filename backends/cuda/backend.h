@@ -145,6 +145,8 @@ inline void destroy_side(SideStream& s) {
 //                         ~1/4 memory; fp16: half memory; fp32: exact)
 //   gemm=rows             every GEMM on the CUDA-core row path
 //   pdl=0|1 programmatic dependent launch off / on (default: the GPU's table)
+//   skinny_l1=0|1         every 1..16-row bf16 GEMM with the driver's shared memory carveout / with the least that
+//                         keeps its blocks an SM, the rest L1 (the same bits; default: the GPU's table, by rule)
 //   head_cert=0 greedy choices read the whole head, not the certified head (a softcapped head is never certified)
 //   wait=spin|poll|auto   wait for the device by spinning (lowest latency, one core busy), by polling with short sleeps
 //                         (the default on Linux), or (auto, the default on Windows) spinning while the last waits for a

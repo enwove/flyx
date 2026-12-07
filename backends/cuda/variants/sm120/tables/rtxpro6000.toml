@@ -1,8 +1,9 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 # Tuning table for NVIDIA RTX PRO 6000 Blackwell Server Edition, written by `cuda_bench tune gemm 6144x4096 4096x4096
 # 24576x4096 4096x12288` (GB/s of weights streamed in brackets): Qwen3-8B's bf16 GEMMs as the engine runs them
-# (q|k|v, attention out, mlp gate|up, mlp down), and, below, a rule of Q8_0 passes of more than 128 rows on more than
-# 2048 columns; every other shape and family the RTX 5090's.
+# (q|k|v, attention out, mlp gate|up, mlp down), and, below, Gemma 4 31B's and Qwen3.8-27B's 5376- and 5120-wide ones,
+# Gemma 4 E2B's and E4B's heads in W12 (`cuda_bench place`) and a rule of Q8_0 passes of more than 128 rows on more
+# than 2048 columns; every other shape and family the RTX 5090's.
 # 2026-11-25, RTX PRO 6000 Blackwell Server Edition 96 GB, 600 W, driver 620.70.06, CUDA 13.4.
 # Verified on Qwen3-8B (BF16) with DSpine at 15 drafts (docs/benchmarks.md section 3, the same answers): GSM8K 617.6 to
 # 642.6 tok/s, HumanEval 490.8 to 505.0 against the RTX 5090's table.
@@ -19,6 +20,18 @@ inherit = "rtx5090"
 # 428.3 from the page's start; at 7 drafts 412.5 and 412.5.  The L40S, H100 and A100 ran these shapes as fast or
 # faster from the page's start as from 2 to 96 KiB on (their tables say none).
 nvfp4_planes_kib = 192
+# The 1..16-row bf16 GEMM with the least shared memory carveout that keeps its blocks an SM, a launch's own: 32 KB of
+# the SM's 128 for 16 warps of nt = 1 (64 under the driver's default), 64 KB at nt = 2 (100), the rest L1, where the
+# blocks find the rows they all read (else a few L2 slices serve them, as the rows' addresses fall).  2026-11-29, driver
+# 620.70.06, CUDA 13.4, a round set's planes first in its arena, plane_gap(K) apart: `cuda_bench place 12288` on Gemma 4
+# E2B's bf16 GEMMs, the worst of 8 placements of the rows: gate|up 12288x1536 at 8 rows 26.9 -> 26.0 us, down 1536x6144
+# 25.9 -> 18.4, at 16 rows 34.1 -> 31.8 and 35.7 -> 29.9; at 1 row the same; none of E2B's or E4B's 31 shapes more than
+# 1% slower at any placement.  E2B BF16 with its assistant (GSM8K, the engine's widths and prompt lookup): 726 -> 754
+# tok/s against option skinny_l1=0, the same tokens.  Most of the down GEMMs' gain is in graphs of programmatic
+# dependent launches (pdl): 1536x6144 at 8 rows 25.6 -> 18.0 us with them, 18.0 -> 17.1 without (medians).  The default
+# of every bf16 rule this GPU takes (this table's shapes and the RTX 5090's: no slower at 1, 4, 8 and 16 rows); the
+# rules for shapes no table lists, below, take the driver's where it measured slower.
+skinny_l1 = true
 
 [[gemm]]  # qwen3-8b attention q|k|v
 format = "bf16"
@@ -60,7 +73,149 @@ rules = [
   { rows = [9, 16], nt = 4, warps = 16, unroll = 4 },  # r16 1008
 ]
 
+# Gemma 4 31B's bf16 GEMMs 5376 wide (attention out, MLP down) and Qwen3.8-27B's and its EAGLE-4 drafter's 5120 wide
+# (the Workstation Edition's table's shapes): `cuda_bench tune gemm 5376x8192 5376x16384 5376x21504 5120x5120 5120x6144
+# 5120x15360 5120x16384 5120x17408`, 2026-11-29, under skinny_l1 (GB/s of weights streamed in brackets; with a round
+# set's planes first in its arena, plane_gap(K) apart, two more runs give them within 1% and pick the same rules, but
+# nt = 2 at 5..8 rows of 5120x15360 in both and of 5120x17408 in one).  The rules for shapes no table lists ran them on
+# nt = 1 at 5..8 rows, slower under skinny_l1 (above).  These under it against those under the driver's carveout (the
+# base), on that layout: `cuda_bench place 21504`, us a launch at the best and the worst of 8 placements, at 8 rows:
+# 5376x21504 161.3-163.0 (182.2-188.0), 5376x16384 117.1-118.1 (130.7-132.6), 5376x8192 59.3-59.9 (64.7-65.6),
+# 5120x17408 124.5-125.5 (139.3-143.5), 5120x16384 111.3-112.7 (128.0-129.7), 5120x15360 109.2-110.5 (125.6-129.0),
+# 5120x6144 45.5-46.1 (49.8-51.4), 5120x5120 37.3-37.7 (42.1-43.2); at 1, 4 and 16 rows 2.5 to 19% faster (medians);
+# every shape and row count's worst placement faster than its old best.  Gemma 4 31B BF16 with its assistant (GSM8K,
+# -n 128) against the base: width 7 112.1 -> 117.6 tok/s, the engine's widths 117.4 -> 126.1, the same tokens.
+[[gemm]]  # gemma-4 31B attention out (sliding)
+format = "bf16"
+n = 5376
+k = 8192
+rules = [
+  { rows = [1, 4], nt = 1, warps = 8, unroll = 8 },  # r1 1458 r4 1451
+  { rows = [5, 16], nt = 4, warps = 16, unroll = 4 },  # r8 1431 r16 1368
+]
+
+[[gemm]]  # gemma-4 31B attention out (global)
+format = "bf16"
+n = 5376
+k = 16384
+rules = [
+  { rows = [1, 4], nt = 1, warps = 8, unroll = 8 },  # r1 1505 r4 1482
+  { rows = [5, 16], nt = 4, warps = 16, unroll = 4 },  # r8 1459 r16 1404
+]
+
+[[gemm]]  # gemma-4 31B mlp down
+format = "bf16"
+n = 5376
+k = 21504
+rules = [
+  { rows = [1, 4], nt = 1, warps = 8, unroll = 8 },  # r1 1495 r4 1446
+  { rows = [5, 16], nt = 4, warps = 16, unroll = 4 },  # r8 1377 r16 1316
+]
+
+[[gemm]]  # qwen3.8-27b bf16 5120x5120
+format = "bf16"
+n = 5120
+k = 5120
+rules = [
+  { rows = [1, 4], nt = 1, warps = 8, unroll = 8 },  # r1 1388 r4 1388
+  { rows = [5, 8], nt = 2, warps = 16, unroll = 8 },  # r8 1330
+  { rows = [9, 16], nt = 2, warps = 16, unroll = 4 },  # r16 1240
+]
+
+[[gemm]]  # qwen3.8-27b bf16 5120x6144
+format = "bf16"
+n = 5120
+k = 6144
+rules = [
+  { rows = [1, 4], nt = 1, warps = 8, unroll = 8 },  # r1 1400 r4 1400
+  { rows = [5, 8], nt = 2, warps = 16, unroll = 8 },  # r8 1305
+  { rows = [9, 16], nt = 4, warps = 16, unroll = 4 },  # r16 1241
+]
+
+[[gemm]]  # qwen3.8-27b bf16 5120x15360
+format = "bf16"
+n = 5120
+k = 15360
+rules = [
+  { rows = [1, 4], nt = 1, warps = 8, unroll = 8 },  # r1 1484 r4 1456
+  { rows = [5, 16], nt = 4, warps = 16, unroll = 4 },  # r8 1378 r16 1316
+]
+
+[[gemm]]  # qwen3.8-27b bf16 5120x16384
+format = "bf16"
+n = 5120
+k = 16384
+rules = [
+  { rows = [1, 4], nt = 1, warps = 8, unroll = 8 },  # r1 1502 r4 1483
+  { rows = [5, 16], nt = 4, warps = 16, unroll = 4 },  # r8 1451 r16 1402
+]
+
+[[gemm]]  # qwen3.8-27b mlp down
+format = "bf16"
+n = 5120
+k = 17408
+rules = [
+  { rows = [1, 1], nt = 1, warps = 8, unroll = 8 },  # r1 1487
+  { rows = [2, 4], nt = 2, warps = 16, unroll = 8 },  # r4 1459
+  { rows = [5, 16], nt = 4, warps = 16, unroll = 4 },  # r8 1380 r16 1316
+]
+
+# Gemma 4 E2B's and E4B's heads in W12 (the same bits as bf16), 2026-11-29, a round set's planes first in its arena,
+# plane_gap(K) apart: `cuda_bench place 12288 w12:262144x1536` and `cuda_bench place 10240 w12:262144x2560`, us a launch
+# at the best and the worst of 8 placements of the rows over four runs, and in brackets the rules for shapes no table
+# lists, which they took before.  Every block of a head reads all of its rows: nt = 4 reads them a quarter as often as
+# nt = 1 does.
+[[gemm]]  # gemma-4 E2B lm head in W12
+format = "w12"
+n = 262144
+k = 1536
+rules = [
+  { rows = [1, 4], nt = 2, warps = 8, unroll = 8 },  # r1 401-406 (419-430) r4 403-411 (431-440)
+  { rows = [5, 16], nt = 4, warps = 16, unroll = 4 },  # r8 416-418 (483-498) r16 419-423 (537-550)
+]
+
+[[gemm]]  # gemma-4 E4B lm head in W12
+format = "w12"
+n = 262144
+k = 2560
+rules = [
+  { rows = [1, 1], nt = 1, warps = 16, unroll = 16 },  # r1 670-680 (the same)
+  { rows = [2, 4], nt = 1, warps = 16, unroll = 8 },  # r4 680-691 (the same; nt = 4 681-689, not faster everywhere)
+  { rows = [5, 16], nt = 4, warps = 16, unroll = 4 },  # r8 691-698 (791-805) r16 697-703 (836-845)
+]
+
 [rules]
+# The rules for bf16 shapes no table lists: the RTX 5090's configurations, the carveout by shape.  2026-11-29, driver
+# 620.70.06, CUDA 13.4, a round set's planes first in its arena, plane_gap(K) apart: `cuda_bench place` (8 placements)
+# on unlisted:NxK in three containers, 395 shapes of N 2048..19456 by K 1536..28672 and Gemma 4's 44 that no table
+# lists (E2B's, E4B's, 12B's, 26B-A4B's, 31B's).  At 1 and 4 rows the least carveout is no slower anywhere (at 4 rows
+# up to 11% faster).  At 8 rows (nt = 1, 3 blocks an SM, 564 on the GPU) it is slower where the grid is just over a
+# wave: N 4353..6143 past K 1536 (62 of its 76 cells: 4608 x 16384 +13%, 5120 x 4096 +6.5%); just over two, N 9216
+# past K 2816 and 9217..10240 past K 1536 (29 of 35: 9728 x 4096 +5.5%; Gemma 4 26B-A4B's 9216 x 2816 1.7% faster);
+# just over three, N 13825..14848 at K 3073..4096 (14336 x 4096 +2.1%).  Past K 7168 from N 6144 on it is slower in
+# 51 of the 135 cells (9024 x 16384 +7.6%, 6144 x 15360 +5%) and faster in 56 (7680 x 18432 -6.6%), no box parting
+# them; and at a long K: N 3841..4352 past K 14336 (9 of 13: 4096 x 28672 +2.8%), K = 16384 from N 3584 on (21 of 24:
+# 3712 x 16384 +2.3%; at K 15872..16896 beside it N 3584 2 to 3% faster).  At 16 rows (nt = 2, 2 an SM, 376) just over
+# a wave: N 5633..8448 at K = 16384 (7 of 9: 7168 x 16384 +11%), N 6145..8191 at K 7169..8192 (4 of 4: 7168 x 8192
+# +6.7%), N 6145..8192 past K 18432 (13 of 19: 7168 x 24576 +6%); elsewhere up to 28% faster (10240 x 15360 -13%).
+# There the driver's carveout; in the other 1478 cells measured no median over 1% above the driver's and no 3
+# placements of 8 over 1% above.
+bf16 = [
+  { rows = [1, 1], nt = 1, warps = 16, unroll = 16 },
+  { rows = [2, 4], nt = 1, warps = 16, unroll = 8 },
+  { rows = [5, 8], n_min = 3583, k_min = 16383, k_max = 16384, nt = 1, warps = 16, unroll = 4, skinny_l1 = false },
+  { rows = [5, 8], n_min = 3840, n_max = 4352, k_min = 14336, nt = 1, warps = 16, unroll = 4, skinny_l1 = false },
+  { rows = [5, 8], n_min = 4352, n_max = 6143, k_min = 1536, nt = 1, warps = 16, unroll = 4, skinny_l1 = false },
+  { rows = [5, 8], n_min = 6143, k_min = 7168, nt = 1, warps = 16, unroll = 4, skinny_l1 = false },
+  { rows = [5, 8], n_min = 9215, n_max = 10240, k_min = 2816, nt = 1, warps = 16, unroll = 4, skinny_l1 = false },
+  { rows = [5, 8], n_min = 9216, n_max = 10240, k_min = 1536, k_max = 2816, nt = 1, warps = 16, unroll = 4, skinny_l1 = false },
+  { rows = [5, 8], n_min = 13824, n_max = 14848, k_min = 3072, k_max = 4096, nt = 1, warps = 16, unroll = 4, skinny_l1 = false },
+  { rows = [5, 8], nt = 1, warps = 16, unroll = 4 },
+  { rows = [9, 16], n_min = 5632, n_max = 8448, k_min = 16383, k_max = 16384, nt = 2, warps = 16, unroll = 4, skinny_l1 = false },
+  { rows = [9, 16], n_min = 6144, n_max = 8191, k_min = 7168, k_max = 8192, nt = 2, warps = 16, unroll = 4, skinny_l1 = false },
+  { rows = [9, 16], n_min = 6144, n_max = 8192, k_min = 18432, nt = 2, warps = 16, unroll = 4, skinny_l1 = false },
+  { rows = [9, 16], nt = 2, warps = 16, unroll = 4 },
+]
 # Passes of more than 16 rows in 8 bits (option q8_tma's kernel takes the Q8_0 ones whose K is whole windows of 256
 # values on sm_120a): the RTX 5090's rules (blocks_q8_of: rtx5090.toml's blocks_q8) with a list of Q8_0's own, the
 # RTX 5090's but for Q8_0's passes of more than 128 rows on more than 2048 columns, which take bn 128, qk 256 and bm 64

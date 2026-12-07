@@ -137,6 +137,11 @@ struct KernelOptions {
   int attention = kAttnAuto;  // kAttnSplit: no tensor-core prefill; kAttnPerHead: no KV-head grouping (and no FP8 K/V)
   bool pdl = false;           // programmatic dependent launch (launch_dependent); the backend: the GPU table's
                               // default (gemm_tuning_pdl) unless option pdl says
+  int skinny_l1 = -1;         // the 1..16-row bf16 GEMM's (k_gemm_skinny's) preferred shared memory carveout, a
+                              // launch's own (the same bits): 1 the least that keeps its blocks an SM, the rest of the
+                              // SM's L1 / shared memory L1; 0 the driver's; -1 the tuning table's, its rule's for the
+                              // shape and the row count (gemm_skinny_l1; an explicit configuration, gemm_skinny_cfg:
+                              // the table's default, gemm_tuning_skinny_l1)
   bool head_cert = true;      // greedy rounds choose with the certified head
   bool gdn_round = true;      // a GDN layer's round in one kernel (up to 4 rows)
   bool stacks = true;         // a stack's run and the next of another block type in one round launch where compiled
@@ -411,14 +416,17 @@ void gemm_skinny(const float* x, int ldx, const bf16* W, int N, int K, float* y,
 // gemm_fp4() for more than 16 rows.  Explicit entry points for tests and
 // benchmarks: cfg picks one of kTcConfigs compiled configurations (all give
 // the same bits), -1 the default.
-constexpr int kTcConfigs = 4;  // block tiles 64 x 128, 128 x 128, 64 x 64, 64 x 32 (gemm_prefill.cu)
+// block tiles 64 x 128, 128 x 128, 64 x 64, 64 x 32; 64 x 128 in 4 stages; 64 x 64, 64 x 32, 64 x 128 in k-tiles of
+// 64 (bf16 weights, K % 64 == 0) (gemm_prefill.cu)
+constexpr int kTcConfigs = 8;
 void gemm_tc(const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int M, bool accumulate,
              const Launch& L, int cfg = -1);
 void gemm_fp4_tc(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, float* y,
                  int ldy, int M, bool accumulate, const Launch& L, int cfg = -1);
 
 // Benchmarks: one of the compiled skinny configurations (tile, warps, unroll),
-// listed in backends/cuda/variants/candidates.toml.
+// listed in backends/cuda/variants/candidates.toml; the carveout the options say (KernelOptions::skinny_l1), where
+// they leave it to the table its default.
 void gemm_skinny_cfg(int cfg, const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows,
                      bool accumulate, const Launch& L);
 struct Bf16Config {
@@ -426,6 +434,9 @@ struct Bf16Config {
 };
 extern const Bf16Config kBf16Configs[];
 extern const int kSkinnyConfigs;
+// The preferred carveout (percent of an SM's shared memory) a launch of configuration cfg at this many rows takes
+// with the least shared memory that keeps its occupancy (skinny_l1), -1 where it cannot be had: the driver's.
+int gemm_skinny_least_carveout(int cfg, int rows);
 // k_gemm_skinny_mt's rows in three parts (a round's, 64 a grid row): what gemm_skinny_mt_cfg takes at most.
 constexpr int kMtMostRows = 64 * 64;
 // 17..64 rows of bf16 weights a launch (backends/cuda/variants/candidates.toml, bf16_mt; parts 3: any rows, 64 a grid
@@ -536,6 +547,12 @@ bool gemm_tuning_bf16_pass_classes(int tuning, int rows);
 // The rows from which Q8_0 linears' prompt passes with 8-bit inputs take gemm_q8_0_pass on the GPU of this table (its
 // q8_0_pass rule, inherited as a family, else the defaults').
 int gemm_tuning_q8_0_pass_rows(int tuning);
+// Whether the 1..16-row bf16 GEMM takes the least carveout that keeps its occupancy (KernelOptions::skinny_l1) on the
+// GPU of this table where the rule that serves it does not say: the table's default.
+bool gemm_tuning_skinny_l1(int tuning);
+// Whether a 1..16-row bf16 GEMM of this shape and row count takes it with this table: its rule's (the shape's, else the
+// rules for shapes no table lists) skinny_l1, else the table's default; listed = false as gemm_config's.
+bool gemm_skinny_l1(int tuning, int N, int K, int rows, bool listed = true);
 // The table a device runs unless the options name one or none (option tuning=table; the engine and cuda_bench alike):
 // the device's own (gemm_tuning_for, by its name, else by its compute capability device_cc), where the loaded code
 // (compute capability code_cc, compiled_arch) has its kernels; else the loaded code's architecture's table, where it
@@ -549,8 +566,9 @@ int gemm_tuning_auto(const char* device_name, int device_cc, int code_cc, int* a
 // code's architecture's: sm_80)" on another.
 std::string gemm_tuning_label(int tuning, int arch_cc, int device_cc);
 // The configuration index a GEMM gets (fmt 0 = bf16, 1 = nvfp4, 2 = w12; 17..64 rows on k_gemm_skinny_mt, a
-// kMtConfigs index: 3 = a round's, 4 = a drafting pass's) with a tuning table.
-int gemm_config(int tuning, int fmt, int N, int K, int rows);
+// kMtConfigs index: 3 = a round's, 4 = a drafting pass's) with a tuning table; listed = false, as a shape no table
+// lists (the rules for the rest, whatever the tables list: cuda_bench place).
+int gemm_config(int tuning, int fmt, int N, int K, int rows, bool listed = true);
 bool gemm_skinny_cfg_compiled(int cfg, int rows, bool w12 = false);
 bool gemm_fp4_cfg_compiled(int cfg, int rows);
 bool gemm_mt_cfg_compiled(int cfg);  // a kMtConfigs index

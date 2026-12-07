@@ -1,12 +1,12 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // cuda_bench tune: this GPU's tuning table, measured (backends/cuda/variants/<arch>/tables/).
 //
-//   cuda_bench tune [FAMILIES] [FILE...] [NxK...] > backends/cuda/variants/sm120/tables/<sku>.toml
+//   cuda_bench tune [FAMILIES] [FILE...] [[w12:]NxK...] > backends/cuda/variants/sm120/tables/<sku>.toml
 //
 // FAMILIES, a comma-separated list (every one without): gemm (Qwen3.5-4B's bf16, NVFP4 and W12 GEMMs shape by shape,
 // and from the same timings the bf16 and nvfp4 rules for shapes no table lists; with NxK arguments, those bf16 GEMMs
 // alone, shape by shape, for a table that inherits the rest: a model's GEMMs as the engine runs them,
-// --backend-opt log_shapes), rows (bf16 GEMMs of 17..64 rows on
+// --backend-opt log_shapes; w12:NxK, an output head in W12), rows (bf16 GEMMs of 17..64 rows on
 // MiniCPM5-1B's layers, DV's adapters and head: bf16_rows, a round's in three parts, and bf16_draft, a drafting pass's
 // in one, shape by shape and as rules), blocks, blocks_q8, blocks_q8_runs, blocks_round (the GGML block kernels'
 // rules: candidates.toml's families of those names), flash_gqa (FP8 grouped-query prefill on a full staged
@@ -1277,18 +1277,20 @@ int tune(int argc, char** argv) {
   }
   std::set<std::string> families;
   std::vector<std::string> files;
-  std::vector<std::string> given;  // NxK: bf16 GEMMs of a model (their comments' text)
+  std::vector<std::string> given;  // [w12:]NxK: bf16 GEMMs of a model, or its head in W12 (their comments' text)
   std::vector<GemmShape> shapes;
   for (int i = 0; i < argc; ++i) {
     std::string a = argv[i];
+    const bool w12 = a.rfind("w12:", 0) == 0;
+    const std::string nk = w12 ? a.substr(4) : a;
     int n = 0, k = 0, used = 0;
-    if (std::sscanf(a.c_str(), "%dx%d%n", &n, &k, &used) == 2 && used == int(a.size()) && n > 0 && k > 0) {
-      if (k % 32) {
-        std::fprintf(stderr, "cuda_bench tune: %s: K must be a multiple of 32\n", a.c_str());
+    if (std::sscanf(nk.c_str(), "%dx%d%n", &n, &k, &used) == 2 && used == int(nk.size()) && n > 0 && k > 0) {
+      if (k % (w12 ? 64 : 32)) {  // W12 lays a row out 64 values at a time (make_head_w12 takes such heads only)
+        std::fprintf(stderr, "cuda_bench tune: %s: K must be a multiple of %d\n", a.c_str(), w12 ? 64 : 32);
         return 2;
       }
-      given.push_back("bf16 " + a);
-      shapes.push_back({0, n, k, nullptr});
+      given.push_back((w12 ? "w12 " : "bf16 ") + nk);
+      shapes.push_back({w12 ? 2 : 0, n, k, nullptr});
       continue;
     }
     bool named = i == 0 && a.find('/') == std::string::npos && a.find('.') == std::string::npos;

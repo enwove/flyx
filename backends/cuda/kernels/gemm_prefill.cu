@@ -6,6 +6,8 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
@@ -202,12 +204,19 @@ constexpr int kTcBK = 32, kTcLd = 32;
 // at chunk c ^ ((r >> 1) & 3), so the 8 rows an ldmatrix phase reads hit 8
 // different bank groups, and three stages fit two blocks per SM.
 __device__ __forceinline__ int tc_swz(int r, int c) { return ((((c >> 3) ^ (r >> 1)) & 3) << 3) | (c & 7); }
+// k-tiles of 64 (bf16 weights): 128-byte rows, the chunk c of row r at chunk c ^ (r & 7).  Each stage reads 128
+// contiguous bytes of a weight row instead of 64; the k16 steps and their order are the same, so are the sums.
+template <int BK>
+__device__ __forceinline__ int tc_swz_k(int r, int c) {
+  if constexpr (BK == 32) return tc_swz(r, c);
+  else return ((((c >> 3) ^ r) & 7) << 3) | (c & 7);
+}
 
 
-template <bool FP4, int BM, int BN, int ST>
+template <bool FP4, int BM, int BN, int ST, int BK = kTcBK>
 struct TcSmem {
-  bf16 a[ST][BM][kTcLd];
-  bf16 b[FP4 ? 1 : ST][FP4 ? 1 : BN][kTcLd];  // bf16 weights per stage (NVFP4: unused)
+  bf16 a[ST][BM][BK];
+  bf16 b[FP4 ? 1 : ST][FP4 ? 1 : BN][BK];  // bf16 weights per stage (NVFP4: unused)
   uint8_t q[FP4 ? ST : 1][FP4 ? BN : 1][16];  // NVFP4: 32 values of a row = 16 bytes
   uint8_t s[FP4 ? ST : 1][FP4 ? BN : 1][2];   // NVFP4, K % 256 != 0: two e4m3 scales of a row
   uint8_t s8[FP4 ? 2 : 1][FP4 ? BN : 1][16];  // NVFP4, K % 256 == 0: the scales of eight k-tiles
@@ -221,24 +230,26 @@ struct TcSmem {
 // registers instead of 122, which would cost the second block per SM.
 // GLU: W is a gate|up weight and the N = 2 I columns follow glu_row (device.cuh);
 // the epilogue writes glu [M][I] = bf16(silu(g) u) instead of y.
-template <bool FP4, int WN, int WM, int ST, bool GLU, int BN>
+template <bool FP4, int WN, int WM, int ST, bool GLU, int BN, int BK = kTcBK>
 __global__ void __launch_bounds__(32 * WM * WN) k_gemm_tc(const bf16* __restrict__ A, int lda, const bf16* __restrict__ W,
                                                     const uint8_t* __restrict__ Q, const uint8_t* __restrict__ S,
                                                     const float* __restrict__ RS, int N, int K, float* __restrict__ y,
                                                     int ldy, int M, int accumulate, bf16* __restrict__ glu) {
   pdl_trigger();
   constexpr int BM = 64 * WM, THREADS = 32 * WM * WN, NI = BN / WN / 8;
-  constexpr int CPA = BM * 4 / THREADS, CPB = BN * 4 / THREADS;  // 16-byte copies per thread (A, bf16 W)
+  constexpr int CH = BK / 8;  // 16-byte chunks of a tile row
+  constexpr int CPA = BM * CH / THREADS, CPB = BN * CH / THREADS;  // 16-byte copies per thread (A, bf16 W)
   // NVFP4: each thread loads at most one row's scale pair per k-tile (store_scales keeps one).
   static_assert(NI >= 1 && CPA >= 1 && CPB >= 1 && BN <= THREADS, "block tile and threads");
+  static_assert(BK == kTcBK || (BK == 64 && !FP4), "k-tiles of 64: bf16 weights");
   extern __shared__ __align__(16) unsigned char smem_raw[];
-  auto& sm = *reinterpret_cast<TcSmem<FP4, BM, BN, ST>*>(smem_raw);
+  auto& sm = *reinterpret_cast<TcSmem<FP4, BM, BN, ST, BK>*>(smem_raw);
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int wm = warp / WN, wn = warp % WN;  // warp tile: rows wm*64.., cols wn*(BN/WN)..
   // Blocks walk down M first: the blocks that share a weight tile run together, so each weight
   // tile comes from DRAM once (the activations, a few MB, stay in L2).
   const int m0 = blockIdx.x * BM, n0 = blockIdx.y * BN;
-  const int ktiles = (K + kTcBK - 1) / kTcBK;
+  const int ktiles = (K + BK - 1) / BK;
 
   // Each thread copies CPA x 16 bytes of A (BM rows x 64 bytes) and, for bf16, CPB x 16 of W.
   // NVFP4 scales: two bytes per row and k-tile.  When K % 256 == 0 the 16
@@ -259,21 +270,21 @@ __global__ void __launch_bounds__(32 * WM * WN) k_gemm_tc(const bf16* __restrict
     }
   };
   auto load_stage = [&](int stage, int kt) {
-    const int k0 = kt * kTcBK;
+    const int k0 = kt * BK;
 #pragma unroll
     for (int i = 0; i < CPA; ++i) {
-      const int idx = tid + i * THREADS, r = idx >> 2, c = (idx & 3) * 8;
+      const int idx = tid + i * THREADS, r = idx / CH, c = (idx % CH) * 8;
       const int gm = m0 + r;
       const bool ok = gm < M && k0 + c < K;
-      cp_async16(&sm.a[stage][r][tc_swz(r, c)], ok ? A + size_t(gm) * lda + k0 + c : A, ok);
+      cp_async16(&sm.a[stage][r][tc_swz_k<BK>(r, c)], ok ? A + size_t(gm) * lda + k0 + c : A, ok);
     }
     if constexpr (!FP4) {
 #pragma unroll
       for (int i = 0; i < CPB; ++i) {
-        const int idx = tid + i * THREADS, r = idx >> 2, c = (idx & 3) * 8;
+        const int idx = tid + i * THREADS, r = idx / CH, c = (idx % CH) * 8;
         const int gn = n0 + r, wr = GLU ? glu_row(gn, N >> 1) : gn;
         const bool ok = gn < N && k0 + c < K;
-        cp_async16(&sm.b[stage][r][tc_swz(r, c)], ok ? W + size_t(wr) * K + k0 + c : W, ok);
+        cp_async16(&sm.b[stage][r][tc_swz_k<BK>(r, c)], ok ? W + size_t(wr) * K + k0 + c : W, ok);
       }
     } else {
       for (int i = tid; i < 2 * BN; i += THREADS) {
@@ -341,12 +352,12 @@ __global__ void __launch_bounds__(32 * WM * WN) k_gemm_tc(const bf16* __restrict
       }
     }
 #pragma unroll
-    for (int ks = 0; ks < kTcBK; ks += 16) {
+    for (int ks = 0; ks < BK; ks += 16) {
       uint32_t af[4][4], bfr[NI][2];
 #pragma unroll
       for (int mi = 0; mi < 4; ++mi) {
         const int r = wm * 64 + mi * 16 + (lane & 15), c = ks + (lane >> 4) * 8;
-        ldmatrix_x4(af[mi], &sm.a[stage][r][tc_swz(r, c)]);
+        ldmatrix_x4(af[mi], &sm.a[stage][r][tc_swz_k<BK>(r, c)]);
       }
 #pragma unroll
       for (int ni = 0; ni < NI; ++ni) {
@@ -355,7 +366,7 @@ __global__ void __launch_bounds__(32 * WM * WN) k_gemm_tc(const bf16* __restrict
           bfr[ni][1] = bq[ni][ks / 8 + 1];
         } else {
           const int r = wn * (BN / WN) + ni * 8 + (lane & 7), c = ks + ((lane >> 3) & 1) * 8;
-          ldmatrix_x2(bfr[ni], &sm.b[stage][r][tc_swz(r, c)]);
+          ldmatrix_x2(bfr[ni], &sm.b[stage][r][tc_swz_k<BK>(r, c)]);
         }
       }
 #pragma unroll
@@ -427,28 +438,137 @@ void gemm_fp4_mma(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, c
 // 2-24% faster than 1 with bf16 weights; with NVFP4 up to 15% faster on the
 // narrow shapes and within 6% on the wide ones.  2: 64 x 64 and 3: 64 x 32
 // (two warps along N), for a short pass whose 64 x 128 tiles leave SMs idle:
-// a 2560-column weight is 20 such tiles per 64 rows.
-template <bool FP4, int WN, int WM, int ST, bool GLU, int BN>
+// a 2560-column weight is 20 such tiles per 64 rows.  0, 2 and 3 are
+// tc_auto_config's rule by 64 x 128 tiles an SM; 1 an explicit cfg's alone.
+// 5: 64 x 64 in 3 stages, 6: 64 x 32 in 4, 7: 64 x 128 in 2, in k-tiles of 64
+// (bf16 weights, K % 64 == 0; else 2's, 3's and 4's tiles): a stage reads 128
+// bytes of a weight row, not 64, so a short pass, whose blocks hold few
+// k-tiles in flight, streams its weights at up to 1.4 TB/s of the RTX PRO
+// 6000's 1.8 (cuda_bench tcg; 12B's MLP down projection, K 15360, at 24 rows:
+// 97 us, against 291 in 3's tiles and 179 in 4's): tc_auto_config's rule for a
+// short pass of bf16 weights.  4: 64 x 128 in 4 stages, what 7 runs as where
+// K % 64 != 0.
+namespace {
+// Those configurations by number (kTcConfigs), each one's kernel: WN x WM warps of 64 x (BN / WN) (a block tile of
+// 64 WM x BN), ST stages, k-tiles of BK.  k32: where k-tiles of 64 cannot be (NVFP4 weights, K % 64 != 0), the
+// configuration in k-tiles of 32 one runs as (its block tile, the same bits).
+struct TcTile {
+  int wn, wm, st, bn, bk, k32;
+};
+constexpr TcTile kTcTiles[kTcConfigs] = {
+    {4, 1, 2, 128, 32, 0}, {4, 2, 3, 128, 32, 1}, {4, 1, 2, 64, 32, 2}, {2, 1, 2, 32, 32, 3},
+    {4, 1, 4, 128, 32, 4}, {4, 1, 3, 64, 64, 2},  {2, 1, 4, 32, 64, 3}, {4, 1, 2, 128, 64, 4}};
+
+// f(std::integral_constant<int, c>{}) for the configuration c that configuration C runs as: C, or its k32 where its
+// k-tiles of 64 cannot be.
+template <int C, bool FP4, class F>
+void tc_run(int K, F& f) {
+  constexpr TcTile t = kTcTiles[C];
+  if constexpr (t.bk == kTcBK) {
+    f(std::integral_constant<int, C>{});
+  } else {
+    if constexpr (!FP4) {
+      if (K % t.bk == 0) return f(std::integral_constant<int, C>{});
+    }
+    f(std::integral_constant<int, t.k32>{});
+  }
+}
+// The same for the configuration numbered cfg (outside kTcConfigs: 0), the one place a number becomes a kernel's
+// template arguments.
+template <bool FP4, class F, int... C>
+void tc_dispatch(int cfg, int K, F& f, std::integer_sequence<int, C...>) {
+  if (!((cfg == C && (tc_run<C, FP4>(K, f), true)) || ...)) tc_run<0, FP4>(K, f);
+}
+template <bool FP4, class F>
+void tc_dispatch(int cfg, int K, F&& f) {
+  tc_dispatch<FP4>(cfg, K, f, std::make_integer_sequence<int, kTcConfigs>{});
+}
+}  // namespace
+
+// Configuration C on bf16 rows a [M][K].
+template <bool FP4, bool GLU, int C>
 void launch_tc_cfg(const bf16* a, const bf16* W, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K,
                    float* y, int ldy, int M, bool accumulate, cudaStream_t st, bf16* glu) {
-  constexpr int BM = 64 * WM;
-  using Smem = TcSmem<FP4, BM, BN, ST>;
-  static const bool attr = set_dynamic_smem(k_gemm_tc<FP4, WN, WM, ST, GLU, BN>, sizeof(Smem), true);
+  constexpr TcTile t = kTcTiles[C];
+  constexpr int BM = 64 * t.wm;
+  using Smem = TcSmem<FP4, BM, t.bn, t.st, t.bk>;
+  auto* const kernel = k_gemm_tc<FP4, t.wn, t.wm, t.st, GLU, t.bn, t.bk>;
+  static const bool attr = set_dynamic_smem(kernel, sizeof(Smem), true);
   (void)attr;
-  const dim3 grid(ceil_div(M, BM), ceil_div(N, BN));
-  k_gemm_tc<FP4, WN, WM, ST, GLU, BN><<<grid, 32 * WM * WN, sizeof(Smem), st>>>(a, K, W, Q, S, RS, N, K, y, ldy, M,
-                                                                                accumulate, glu);
+  const dim3 grid(ceil_div(M, BM), ceil_div(N, t.bn));
+  kernel<<<grid, 32 * t.wm * t.wn, sizeof(Smem), st>>>(a, K, W, Q, S, RS, N, K, y, ldy, M, accumulate, glu);
 }
 
-// The configuration a prefill GEMM gets, by its 64 x 128 tiles per SM (b):
+// The blocks of configuration C an SM holds (its threads, registers and shared memory).
+template <bool FP4, bool GLU, int C>
+int tc_blocks_per_sm() {
+  static const int n = [] {
+    constexpr TcTile t = kTcTiles[C];
+    using Smem = TcSmem<FP4, 64 * t.wm, t.bn, t.st, t.bk>;
+    auto* const kernel = k_gemm_tc<FP4, t.wn, t.wm, t.st, GLU, t.bn, t.bk>;
+    set_dynamic_smem(kernel, sizeof(Smem), true);
+    int b = 0;
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b, kernel, 32 * t.wm * t.wn, sizeof(Smem));
+    return std::max(b, 1);
+  }();
+  return n;
+}
+
+struct TcCand {
+  int cfg, bm, bn, per_sm;
+};
+// Configuration C as a candidate: its block tile and the blocks of it an SM holds.
+template <bool FP4, bool GLU, int C>
+TcCand tc_cand() {
+  return {C, 64 * kTcTiles[C].wm, kTcTiles[C].bn, tc_blocks_per_sm<FP4, GLU, C>()};
+}
+// Of the candidates, the one whose tiles cover the most SMs up to `cover` blocks, then of the fewest waves, then the
+// first.
+int tc_pick(const TcCand* c, int n, int M, int N, int64_t sms, double cover) {
+  int best = 0;
+  double best_reach = -1;
+  int64_t best_waves = 0;
+  for (int i = 0; i < n; ++i) {
+    const int64_t t = int64_t(ceil_div(M, c[i].bm)) * ceil_div(N, c[i].bn), slots = c[i].per_sm * sms;
+    const double reach = std::min(double(t), cover * double(slots));
+    const int64_t waves = (t + slots - 1) / slots;
+    if (reach > best_reach || (reach == best_reach && waves < best_waves)) {
+      best = i;
+      best_reach = reach;
+      best_waves = waves;
+    }
+  }
+  return c[best].cfg;
+}
+
+// The configuration a prefill GEMM gets.  bf16 weights with K % 64 == 0 in a
+// pass of up to 256 rows (a short prompt's), whose weights a wave or two of
+// blocks read once: the k-tiles of 64, of 64 x 128, 64 x 64 and 64 x 32 tiles
+// the one whose blocks reach the most SMs (up to half the slots, one block an
+// SM here), then of the fewest waves, then the widest.  A default on every GPU
+// measured (cuda_bench tcg, Gemma 4's 13 dense shapes at 24-256 rows, driver
+// 620.70.06): in sum 0.55 of the time of the rule below on the RTX PRO 6000,
+// 0.55 on the H100 SXM, 0.62 on the L40S, faster on every shape and row count
+// (0.95 of the time at the most), and 2.0%, 6.1-6.9% and 2.5-2.7% over the
+// best configuration of each; flyx bench of Gemma 4 12B BF16, plain, GSM8K's
+// prompts (56-141 tokens): 0.56, 0.51 and 0.64 of the prefill time, the same
+// tokens; a 2K- and an 8K-token prompt (passes of thousands of rows but the
+// 8K one's last): 0.996-1.005 and 0.976-0.987.
+// Otherwise by its 64 x 128 tiles per SM (b):
 // 64 x 32 below b = 0.5, 64 x 64 below 6 (NVFP4) or 2.5 (bf16 weights), else
 // 64 x 128.  From cuda_bench tc on the RTX 5070 Ti (Qwen3.5-4B shapes, 32-2048
 // rows): within 5% of the
 // best configuration on every shape and row count, and on 2560-column
 // weights up to 1.7x the 64 x 128 tile at 32-64 rows.
-template <bool FP4>
-int tc_auto_config(int M, int N) {
+template <bool FP4, bool GLU>
+int tc_auto_config(int M, int N, int K) {
   const int64_t sms = device_sm_count();
+  if constexpr (!FP4) {
+    if (M <= 256 && K % 64 == 0) {
+      const TcCand cands[] = {tc_cand<FP4, GLU, 7>(), tc_cand<FP4, GLU, 5>(), tc_cand<FP4, GLU, 6>()};
+      return tc_pick(cands, 3, M, N, sms, 0.5);
+    }
+  }
   const int64_t tiles = int64_t(ceil_div(M, 64)) * ceil_div(N, 128);
   if (2 * tiles < sms) return 3;
   if (FP4 ? tiles < 6 * sms : 2 * tiles < 5 * sms) return 2;
@@ -460,12 +580,9 @@ int tc_auto_config(int M, int N) {
 template <bool FP4, bool GLU>
 void launch_tc_glu(int cfg, const bf16* a, const bf16* W, const uint8_t* Q, const uint8_t* S, const float* RS, int N,
                    int K, float* y, int ldy, int M, bool accumulate, cudaStream_t st, bf16* glu) {
-  switch (cfg < 0 ? tc_auto_config<FP4>(M, N) : cfg) {
-    case 1: launch_tc_cfg<FP4, 4, 2, 3, GLU, 128>(a, W, Q, S, RS, N, K, y, ldy, M, accumulate, st, glu); break;
-    case 2: launch_tc_cfg<FP4, 4, 1, 2, GLU, 64>(a, W, Q, S, RS, N, K, y, ldy, M, accumulate, st, glu); break;
-    case 3: launch_tc_cfg<FP4, 2, 1, 2, GLU, 32>(a, W, Q, S, RS, N, K, y, ldy, M, accumulate, st, glu); break;
-    default: launch_tc_cfg<FP4, 4, 1, 2, GLU, 128>(a, W, Q, S, RS, N, K, y, ldy, M, accumulate, st, glu); break;
-  }
+  tc_dispatch<FP4>(cfg < 0 ? tc_auto_config<FP4, GLU>(M, N, K) : cfg, K, [&](auto c) {
+    launch_tc_cfg<FP4, GLU, decltype(c)::value>(a, W, Q, S, RS, N, K, y, ldy, M, accumulate, st, glu);
+  });
 }
 
 template <bool FP4>
