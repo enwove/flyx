@@ -115,15 +115,17 @@ bool has_kernel_point(const std::vector<plan::LogicalMeasurementSeries>& index, 
       if (ls.varies != plan::MeasurementSeries::Varies::rows || ls.fixed_context_pos != 0) continue;
     }
     for (size_t i = 0; i < ls.points.size(); ++i) {
-      if (i < ls.excluded.size() && ls.excluded[i]) continue;
       const auto& p = ls.points[i];
-      if (p.sample_count < min_samples) continue;
+      if (p.sample_count < min_samples || !(p.max_ms > 0)) continue;
       if (expected_work > 0.0 && !near_val(p.work, expected_work)) continue;
-      if (depends_on_context) {
-        if (p.rows == rows && p.context_length == context_pos) return true;
-      } else {
-        if (p.rows == rows && p.context_pos == 0) return true;
-      }
+      if (p.rows != rows || (depends_on_context ? p.context_length != context_pos : p.context_pos != 0))
+        continue;
+      if (i >= ls.excluded.size() || !ls.excluded[i]) return true;
+      // A contradictory sample stays excluded from pricing. If the remaining
+      // points already bound this measured shape, probing it again on reload
+      // adds no coverage.
+      const auto bound = plan::evaluate_two_rule_series_bound(ls, p.work, false);
+      if (bound.ok && bound.bound_ms > 0) return true;
     }
   }
   return false;
@@ -406,34 +408,32 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
                                           int moe_prefill_min_rows, int gdn_round_max_rows, HardwareCacheInfo hw_cache) {
   ScopesToMeasure out;
   out.w_max = std::max(1, w_max);
+  out.backend_ladder_only = hw_cache.backend_ladder_only;
   // Section 11b Rule 4: place BOTH ends of every queryable segment directly from
   // reported branch points, plus the power-of-2 ladder points inside each segment.
   auto add_row_end = [&](int r) {
     if (r >= 1 && r <= out.w_max) out.rows.push_back(r);
   };
-  for (int w = 1; w <= out.w_max; w *= 2) {
-    add_row_end(w);
-    if (w > std::numeric_limits<int>::max() / 2) break;
-  }
   add_row_end(out.w_max);
-  add_row_end(baked.split_rules.align);
-  for (const auto& candidate : candidates) add_row_end(candidate.rows_per_pass);
   // Section 11b Rule 10: incorporate every backend-reported graph width and stage-range endpoint.
   for (int r : hw_cache.reported_rows) add_row_end(r);
-  // Section 5 R5 crossover boundaries: 8/9, 16/17, 31/32 plus backend-reported switches.
-  add_row_end(8);
-  add_row_end(9);
-  if (gdn_round_max_rows > 0) {
-    add_row_end(gdn_round_max_rows);
-    add_row_end(gdn_round_max_rows + 1);
-  }
-  add_row_end(FLYX_MAX_ROWS);
-  add_row_end(FLYX_MAX_ROWS + 1);
-  add_row_end(31);
-  add_row_end(32);
-  if (moe_prefill_min_rows > 1) {
-    add_row_end(moe_prefill_min_rows - 1);
-    add_row_end(moe_prefill_min_rows);
+  // Backends without a measurement ladder use the legacy grid.
+  if (!out.backend_ladder_only) {
+    for (int w = 1; w <= out.w_max; w *= 2) {
+      add_row_end(w);
+      if (w > std::numeric_limits<int>::max() / 2) break;
+    }
+    add_row_end(baked.split_rules.align);
+    for (const auto& candidate : candidates) add_row_end(candidate.rows_per_pass);
+    for (int w : {8, 9, FLYX_MAX_ROWS, FLYX_MAX_ROWS + 1, 31, 32}) add_row_end(w);
+    if (gdn_round_max_rows > 0) {
+      add_row_end(gdn_round_max_rows);
+      add_row_end(gdn_round_max_rows + 1);
+    }
+    if (moe_prefill_min_rows > 1) {
+      add_row_end(moe_prefill_min_rows - 1);
+      add_row_end(moe_prefill_min_rows);
+    }
   }
   std::sort(out.rows.begin(), out.rows.end());
   out.rows.erase(std::unique(out.rows.begin(), out.rows.end()), out.rows.end());
@@ -1032,6 +1032,8 @@ bool load_startup_measurements(const std::string& cache_dir, const std::string& 
   loaded.layout_independent_prefill_widths = speed->layout_independent_prefill_widths;
   loaded.row_buffer_alloc_points = speed->row_buffer_alloc_points;
   loaded.row_buffer_free_points = speed->row_buffer_free_points;
+  loaded.serving_row_buffer_alloc_points = speed->serving_row_buffer_alloc_points;
+  loaded.serving_row_buffer_free_points = speed->serving_row_buffer_free_points;
 
   load_measurement_series_json(j, loaded);
   if (j.contains("concurrent_ram_profiles") && j["concurrent_ram_profiles"].is_array()) {
@@ -1090,6 +1092,8 @@ bool save_model_startup_measurements(const std::string& cache_dir, const std::st
   j["layout_independent_prefill_widths"] = speed.layout_independent_prefill_widths;
   j["row_buffer_alloc_points"] = encode_pts(speed.row_buffer_alloc_points);
   j["row_buffer_free_points"] = encode_pts(speed.row_buffer_free_points);
+  j["serving_row_buffer_alloc_points"] = encode_pts(speed.serving_row_buffer_alloc_points);
+  j["serving_row_buffer_free_points"] = encode_pts(speed.serving_row_buffer_free_points);
   const std::string path = model_startup_cache_path(cache_dir, model_key);
   if (!interfaces::write_file_atomic(os::to_path(path), j.dump())) {
     if (err) *err = "failed to write per-model startup cache: " + path;
@@ -1136,17 +1140,21 @@ bool load_model_startup_measurements(const std::string& cache_dir, const std::st
   }
   speed->row_buffer_alloc_points.clear();
   speed->row_buffer_free_points.clear();
-  auto decode_pts = [&](const char* field, bool is_free) {
+  speed->serving_row_buffer_alloc_points.clear();
+  speed->serving_row_buffer_free_points.clear();
+  auto decode_pts = [&](const char* field, bool is_free, bool serving = false) {
     if (!j.contains(field) || !j[field].is_array()) return;
     for (const auto& jp : j[field]) {
       if (!jp.is_object()) continue;
       std::string diag;
       plan::record_row_buffer_point(*speed, is_free, jp.value("bytes", 0.0), jp.value("min_ms", 0.0),
-                                    jp.value("max_ms", 0.0), jp.value("sample_count", 0), &diag);
+                                    jp.value("max_ms", 0.0), jp.value("sample_count", 0), &diag, serving);
     }
   };
   decode_pts("row_buffer_alloc_points", false);
   decode_pts("row_buffer_free_points", true);
+  decode_pts("serving_row_buffer_alloc_points", false, true);
+  decode_pts("serving_row_buffer_free_points", true, true);
   ++speed->version;
   return true;
 }
@@ -2556,7 +2564,8 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
   // Rule (a) remains the bound wherever (b) drops. During cold measurement
   // (when new series were actually measured, not on a warm cache hit), spend
   // up to one second measuring one real midpoint per wide power-of-2 cliff.
-  if (report->scopes_measured > 0 && !scopes.pass_layers.empty() && ops.measure_block_stages) {
+  if (!scopes.backend_ladder_only && report->scopes_measured > 0 && !scopes.pass_layers.empty() &&
+      ops.measure_block_stages) {
     struct MidpointProbe {
       const plan::LogicalMeasurementSeries* series;
       const ScopesToMeasure::KernelEntry* entry;

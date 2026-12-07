@@ -1226,6 +1226,60 @@ void test_probe_uses_exact_weight_storage_representative() {
         "measured points retain the observed clock");
 }
 
+void test_backend_ladder_ignores_serving_boundary() {
+  auto candidates = make_candidates();
+  candidates.resize(1);
+  const auto baked = make_baked(4);
+  const exec::HardwareCacheInfo hw{0, 0, {1, 8, 16, 32, 256, 512, 8192, 16384}, true};
+  auto collect = [&](int serving_width) {
+    candidates.front().rows_per_pass = serving_width;
+    const auto work = [](int l, const interfaces::LayerWorkInput& in) {
+      auto result = test_layer_work(l, in);
+      result->stages.resize(1);
+      return result;
+    };
+    return exec::collect_scopes_to_measure(baked, candidates, work, 32768, 32784,
+                                          {}, {}, {}, false, 0, 0, hw);
+  };
+  const auto cold = collect(16224);
+  const auto reload = collect(16064);
+  auto expected = hw.reported_rows;
+  expected.push_back(32768);
+  check(cold.rows == expected && reload.rows == expected,
+        "startup anchors are the backend ladder plus the stable maximum across a serving-width change");
+  check(cold.kernels.size() == reload.kernels.size(), "serving-width change adds no kernel scopes");
+  for (size_t i = 0; i < std::min(cold.kernels.size(), reload.kernels.size()); ++i)
+    check(cold.kernels[i].rows == reload.kernels[i].rows, "serving-width change adds no kernel probe widths");
+  int kernel_calls = 0;
+  auto ops = make_healthy_ops(&kernel_calls, nullptr, nullptr, nullptr);
+  ops.now_ms = [now = 0.0]() mutable { return ++now; };
+  ops.measure_kernel = [measure = ops.measure_kernel](const auto& scope, int rows, int ctx,
+                                                       int repeats, uint64_t free) {
+    auto result = measure(scope, rows, ctx, repeats, free);
+    if (rows == 512) {
+      result.min_ms = 2000;
+      result.max_ms = 2001;
+    }
+    return result;
+  };
+  plan::SpeedTable speed;
+  exec::StartupMeasurementReport report;
+  check(exec::run_startup_measurement(cold, ops, {}, &speed, &report) && kernel_calls > 0,
+        "cold startup measures the independent ladder");
+  kernel_calls = 0;
+  check(exec::run_startup_measurement(reload, ops, {}, &speed, &report) &&
+            kernel_calls == 0 && report.scopes_measured == 0,
+        "a changed serving boundary reuses the same measured scopes");
+  const plan::TimeSource time(speed, plan::BatchKind::single);
+  check(time.stage_ms(cold.kernels.front().scope, 512'000, 512, 0).is_bound,
+        "the contradictory 512-row sample is excluded and priced from its neighbors");
+  for (int width : {16224, 16064}) {
+    const auto quote = time.stage_ms(cold.kernels.front().scope, width * 1000.0, width, 0);
+    check(quote.ok && quote.is_bound && std::abs(quote.ms - width * 0.11) < 1e-6,
+          "the two-rule bound prices the serving tail");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1237,5 +1291,6 @@ int main() {
   test_one_stage_one_axis_and_per_model_cache();
   test_non_grid_tail_and_exact_width_shortfall();
   test_probe_uses_exact_weight_storage_representative();
+  test_backend_ladder_ignores_serving_boundary();
   return flyx::test::finish("startup_measurement_test");
 }

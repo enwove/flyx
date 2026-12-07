@@ -310,6 +310,35 @@ void two_rule_non_extrapolation_regression() {
         "residency_change_ms strictly refuses bytes > last_healthy");
 }
 
+void running_attention_needs_positive_measurement() {
+  using Varies = plan::MeasurementSeries::Varies;
+  interfaces::WorkStage attn;
+  attn.stage_id = "attn_gpu";
+  attn.kernel = "cuda_attn_gpu_decode";
+  attn.device = interfaces::WorkStage::Device::gpu;
+  attn.precision = FLYX_DT_F8E4M3;
+  plan::MeasurementSeries series;
+  series.varies = Varies::context_length;
+  series.kernel = attn.kernel;
+  series.device = attn.device;
+  series.precision = attn.precision;
+  series.fixed_rows = 4;
+  series.points = {{4, 0, 0, 100, 0.01, 0.02, 3, 0},
+                   {4, 64, 64, 1000, 0.06, 0.08, 3, 0}};
+  plan::SpeedTable measured;
+  check(plan::insert_measurement_series(measured, series, nullptr), "record context-dependent attention");
+  const plan::TimeSource time(measured, plan::BatchKind::single);
+  const auto running = time.stage_ms(attn, 500, 1, 4, 39, 43);
+  check(attn.measurement_rows == 0 && running.ok && running.ms > 0,
+        "attention without a row override uses the four-row round and prices above zero");
+  check(!time.stage_ms(attn, 500, 1, 0, 39, 43).ok, "a missing round width cannot price a running stage");
+  plan::SpeedTable invalid;
+  for (auto& point : series.points) point.min_ms = point.max_ms = 0;
+  check(plan::insert_measurement_series(invalid, series, nullptr), "retain timer samples for diagnostics");
+  const plan::TimeSource zero_timer(invalid, plan::BatchKind::single);
+  check(!zero_timer.stage_ms(attn, 500, 1, 4, 39, 43).ok, "a running stage with zero timer samples is unpriced");
+}
+
 }  // namespace
 
 int main() {
@@ -320,5 +349,6 @@ int main() {
   filters();
   jump_discontinuity_breaks_monotone_interval();
   two_rule_non_extrapolation_regression();
+  running_attention_needs_positive_measurement();
   return flyx::test::finish("time_source_test");
 }

@@ -4094,6 +4094,14 @@ void backend_abilities_report() {
               api->prefill_workspace(&model, abilities.prefill_launch_rows + 1,
                                      FLYX_PROGRAM_ORDER_PASS_BY_PASS, &room) != 0,
           "workspace query permits a 32768-row pass and refuses a physically unsupported width");
+  model.max_ctx = 4096 + FLYX_MAX_ROWS;
+  flyx_backend_abilities shorter{};
+  require(flyx_backend_query_abilities(api, &model, &shorter) == 0 &&
+              shorter.max_pass_by_pass_rows == 4096 &&
+              shorter.n_prefill_widths == abilities.n_prefill_widths &&
+              std::equal(shorter.prefill_widths, shorter.prefill_widths + shorter.n_prefill_widths,
+                         abilities.prefill_widths),
+          "a lower workspace fit limit leaves the kernel measurement ladder intact");
 }
 
 void prefill_32768(const char* path, int gpu_layers) {
@@ -4171,8 +4179,9 @@ void prefill_32768(const char* path, int gpu_layers) {
               gpu_layers, abilities.prefill_launch_rows, abilities.max_pass_by_pass_rows);
   require(abilities.max_pass_by_pass_rows >= rows, "reported workspace fits 32768 rows");
   require(abilities.n_prefill_widths > 0 &&
-              abilities.prefill_widths[abilities.n_prefill_widths - 1] == abilities.max_pass_by_pass_rows,
-          "measurement widths reach the workspace fit limit");
+              abilities.prefill_widths[abilities.n_prefill_widths - 1] == abilities.prefill_launch_rows &&
+              std::binary_search(abilities.prefill_widths, abilities.prefill_widths + abilities.n_prefill_widths, rows),
+          "the stable measurement ladder includes 32768 and reaches the launch limit");
   flyx_prefill_workspace workspace{};
   checked(api->prefill_workspace(m.get(), rows, FLYX_PROGRAM_ORDER_PASS_BY_PASS, &workspace), "query wide workspace");
   require(workspace.workspace_bytes <= workspace.workspace_budget_bytes, "wide workspace fits the byte ledger");

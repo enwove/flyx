@@ -260,6 +260,36 @@ void dense_returns_are_priced_per_item() {
         "two 2000-byte return transfers are each bounded by the 2000-byte ladder endpoint");
 }
 
+void serving_loan_uses_serving_measurements() {
+  plan::PlanFacts facts;
+  for (bool release : {false, true}) {
+    check(plan::record_row_buffer_point(facts.speed_table, release, 1000, 90, 90, 3, nullptr),
+          "record independent small loan");
+    check(plan::record_row_buffer_point(facts.speed_table, release, 4000, 200, 200, 3, nullptr),
+          "record independent wide loan");
+    const double ms = release ? 3 : 6;
+    check(plan::record_row_buffer_point(facts.speed_table, release, 1000, ms, ms, 3, nullptr, true),
+          "record serving loan at the same bytes");
+  }
+  const plan::TimeSource time(facts.speed_table, plan::BatchKind::single);
+  const plan::MoveCost moves(time);
+  plan::MoveStep alloc;
+  alloc.action = plan::MoveStep::Action::alloc_row_buffers;
+  alloc.bytes = 1000;
+  plan::MoveList before;
+  before.steps.push_back(alloc);
+  auto serving = moves.price_move_list(before, facts, {}, nullptr, false, false);
+  check(serving.ok && near(serving.ms, 6), "executable layout pays serving allocation");
+  plan::MoveStep drop;
+  drop.action = plan::MoveStep::Action::drop_dense_layer;
+  drop.ideal_pcie = true;
+  before.steps.insert(before.steps.begin(), drop);
+  auto hypothetical = moves.price_move_list(before, facts, {}, nullptr, false, true);
+  check(hypothetical.ok && near(hypothetical.ms, 90), "layout that moves weights uses the independent allocation");
+  auto between = time.row_buffer_alloc_ms(2000, false, true);
+  check(between.ok && near(between.ms, 200), "a wider pre-open point supplies the cap when the ray is contradicted");
+}
+
 }  // namespace
 
 int main() {
@@ -268,5 +298,6 @@ int main() {
   return_graph_matches_exact_destination_shape();
   own_row_buffers_measured_alloc_and_free();
   dense_returns_are_priced_per_item();
+  serving_loan_uses_serving_measurements();
   return flyx::test::finish("move_cost_test");
 }

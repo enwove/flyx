@@ -558,13 +558,34 @@ TimeSource::TimeSource(const SpeedTable& speed, BatchKind kind) : speed_(&speed)
   if (!speed.row_buffer_free_points.empty()) {
     row_buffer_free_index_ = build_bytes_series(speed.row_buffer_free_points);
   }
+  auto serving_rows = [&](const auto& serving, const auto& independent) {
+    auto points = serving;
+    // Keep the wide pre-open points as brackets where the serving load cannot
+    // measure the entire ladder. Smaller pre-open points use a different
+    // allocation regime and can contradict the serving measurements.
+    const auto widest = std::max_element(serving.begin(), serving.end(),
+                                         [](const auto& a, const auto& b) { return a.bytes < b.bytes; });
+    for (const auto& p : independent) {
+      if (p.bytes > widest->bytes) points.push_back(p);
+    }
+    return build_bytes_series(points);
+  };
+  if (!speed.serving_row_buffer_alloc_points.empty()) {
+    serving_row_buffer_alloc_index_ = serving_rows(speed.serving_row_buffer_alloc_points,
+                                                  speed.row_buffer_alloc_points);
+  }
+  if (!speed.serving_row_buffer_free_points.empty()) {
+    serving_row_buffer_free_index_ = serving_rows(speed.serving_row_buffer_free_points,
+                                                 speed.row_buffer_free_points);
+  }
 }
 
 StageBound TimeSource::stage_ms(const interfaces::WorkStage& stage, double axis, int cpu_threads, int query_rows,
                                 int query_ctx_lo, int query_ctx_hi, bool collect_basis,
                                 std::vector<MeasuredTimeDiff>* diffs_out, const std::string* scope_name,
                                 const std::string* cid, std::optional<int> pass_pos) const {
-  if (!(axis > 0) || !std::isfinite(axis) || stage.kernel.empty()) {
+  if (stage.measurement_rows > 0) query_rows = stage.measurement_rows;
+  if (!(axis > 0) || !std::isfinite(axis) || query_rows <= 0 || stage.kernel.empty()) {
     return stage_ms_from_bucket(nullptr, stage, axis, cpu_threads, query_rows, query_ctx_lo, query_ctx_hi,
                                 collect_basis, diffs_out, scope_name, cid, pass_pos);
   }
@@ -578,8 +599,9 @@ StageBound TimeSource::stage_ms_by_bucket_index(
     int32_t bucket_index, const interfaces::WorkStage& stage, double axis, int cpu_threads, int query_rows,
     int query_ctx_lo, int query_ctx_hi, bool collect_basis, std::vector<MeasuredTimeDiff>* diffs_out,
     const std::string* scope_name, const std::string* cid, std::optional<int> pass_pos) const {
+  if (stage.measurement_rows > 0) query_rows = stage.measurement_rows;
   const ScopeBucket* bucket = nullptr;
-  if (bucket_index >= 0 && size_t(bucket_index) < scope_buckets_.size()) {
+  if (query_rows > 0 && bucket_index >= 0 && size_t(bucket_index) < scope_buckets_.size()) {
     bucket = &scope_buckets_[size_t(bucket_index)];
     const int cache_idx =
         (stage.device == interfaces::WorkStage::Device::cpu) ? bucket->l3_bucket_idx : bucket->l2_bucket_idx;
@@ -626,7 +648,7 @@ StageBound TimeSource::stage_ms_from_bucket(const ScopeBucket* bucket, const int
                                    : (p.rows == query_rows && p.context_pos == query_ctx_lo &&
                                       (p.context_length <= 0 || p.context_length == query_ctx_lo ||
                                        p.context_length == query_ctx_hi));
-      if (shape_exact && work_near(p.work, axis)) {
+      if (shape_exact && work_near(p.work, axis) && p.max_ms > 0) {
         if (!exact_res.found || p.max_ms > exact_res.ms) {
           exact_res.has_series = true;
           exact_res.found = true;
@@ -644,7 +666,7 @@ StageBound TimeSource::stage_ms_from_bucket(const ScopeBucket* bucket, const int
       }
     }
     const TwoRuleSeriesBound b = evaluate_two_rule_series_bound(ls, axis, collect_basis);
-    if (b.ok) {
+    if (b.ok && b.bound_ms > 0) {
       if (!bound_res.found || b.bound_ms < bound_res.ms) {
         bound_res.has_series = true;
         bound_res.found = true;
@@ -759,7 +781,7 @@ StageBound TimeSource::stage_ms_from_bucket(const ScopeBucket* bucket, const int
           const double rule_b = b_lo.bound_ms * r_scale;
           const bool use_b = (rule_b <= rule_a);
           const double win_ms = use_b ? rule_b : rule_a;
-          if (!bound_res.found || win_ms < bound_res.ms) {
+          if (win_ms > 0 && (!bound_res.found || win_ms < bound_res.ms)) {
             bound_res.has_series = true;
             bound_res.found = true;
             bound_res.is_bound = true;
@@ -962,7 +984,7 @@ TransferBound TimeSource::residency_change_ms(ResidencySeries::Direction directi
   return out;
 }
 
-TransferBound TimeSource::row_buffer_alloc_ms(double bytes, bool collect_basis) const {
+TransferBound TimeSource::row_buffer_alloc_ms(double bytes, bool collect_basis, bool serving) const {
   TransferBound out;
   if (!(bytes > 0) || !std::isfinite(bytes)) {
     if (bytes == 0) {
@@ -973,11 +995,13 @@ TransferBound TimeSource::row_buffer_alloc_ms(double bytes, bool collect_basis) 
     out.missing = "unmeasured scope: non-positive or non-finite row_buffer_alloc bytes";
     return out;
   }
-  if (!row_buffer_alloc_index_) {
+  const auto& index = serving && serving_row_buffer_alloc_index_ ? serving_row_buffer_alloc_index_
+                                                               : row_buffer_alloc_index_;
+  if (!index) {
     out.missing = "unmeasured scope: row_buffer_alloc_ms has no measured series";
     return out;
   }
-  const TwoRuleSeriesBound b = evaluate_two_rule_series_bound(*row_buffer_alloc_index_, bytes, collect_basis);
+  const TwoRuleSeriesBound b = evaluate_two_rule_series_bound(*index, bytes, collect_basis);
   if (!b.ok) {
     out.missing =
         "unmeasured scope: row_buffer_alloc_ms series has no boundable point for these bytes (need sample_count >= 2)";
@@ -993,7 +1017,7 @@ TransferBound TimeSource::row_buffer_alloc_ms(double bytes, bool collect_basis) 
   return out;
 }
 
-TransferBound TimeSource::row_buffer_free_ms(double bytes, bool collect_basis) const {
+TransferBound TimeSource::row_buffer_free_ms(double bytes, bool collect_basis, bool serving) const {
   TransferBound out;
   if (!(bytes > 0) || !std::isfinite(bytes)) {
     if (bytes == 0) {
@@ -1004,11 +1028,13 @@ TransferBound TimeSource::row_buffer_free_ms(double bytes, bool collect_basis) c
     out.missing = "unmeasured scope: non-positive or non-finite row_buffer_free bytes";
     return out;
   }
-  if (!row_buffer_free_index_) {
+  const auto& index = serving && serving_row_buffer_free_index_ ? serving_row_buffer_free_index_
+                                                              : row_buffer_free_index_;
+  if (!index) {
     out.missing = "unmeasured scope: row_buffer_free_ms has no measured series";
     return out;
   }
-  const TwoRuleSeriesBound b = evaluate_two_rule_series_bound(*row_buffer_free_index_, bytes, collect_basis);
+  const TwoRuleSeriesBound b = evaluate_two_rule_series_bound(*index, bytes, collect_basis);
   if (!b.ok) {
     out.missing =
         "unmeasured scope: row_buffer_free_ms series has no boundable point for these bytes (need sample_count >= 2)";

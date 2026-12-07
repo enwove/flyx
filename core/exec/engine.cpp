@@ -7574,7 +7574,7 @@ void Engine::step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult
       for (const auto* layer : {&layers.front(), &layers.back()}) {
         for (const auto& stage : layer->stages) {
           const auto price = pricer.time_source().stage_ms(stage, plan::stage_work(stage), pricer.baked().cpu_threads,
-                                                           stage.measurement_rows, ps.context_pos, ps.context_pos + 1);
+                                                           ps.rows, ps.context_pos, ps.context_pos + ps.rows);
           if (!price.ok) continue;
           rec.priced_boundary_stages.emplace_back(stage.kernel, price.ms);
           rec.priced_layer_body_ms -= price.ms;
@@ -10474,29 +10474,13 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     }
     const int align = opt_.prefill_chunk > 0 || !api_->prefill_align
                           ? 1 : std::max(1, int(api_->prefill_align(probe.get())));
-    const int requested = opt_.prefill_chunk > 0 ? opt_.prefill_chunk : winner.max_ctx;
-    const int w_max = new_planner_legal_max_prefill_rows(abilities->max_live_prefill_rows, requested, align);
+    const int requested = opt_.prefill_chunk > 0 ? opt_.prefill_chunk : opt_.max_ctx;
+    const int w_max = new_planner_legal_max_prefill_rows(abilities->max_prefill_rows, requested, align);
     if (w_max <= FLYX_MAX_ROWS) return;
-    auto add_width = [&](int w) {
-      if (w > FLYX_MAX_ROWS && w <= w_max && w % align == 0) preopen_widths.push_back(w);
-    };
-    add_width(w_max);
-    add_width(winner.rows_per_pass);
-    for (int64_t w = align; w <= w_max; w *= 2) add_width(int(w));
-    for (int w : abilities->kernel_widths) add_width(w);
-    if (available && available->free_vram_known) {
-      const uint64_t fixed = winner.device_bytes - std::min(winner.device_bytes, winner.workspace_bytes);
-      const uint64_t serving_budget = available->free_vram - std::min(available->free_vram, fixed);
-      int lo = 0, hi = w_max / align;
-      while (lo < hi) {
-        const int mid = hi - (hi - lo) / 2;
-        const auto ws = exec::query_prefill_workspace(api_, probe.get(), mid * align,
-                                                       interfaces::PrefillOrder::pass_by_pass);
-        if (ws && ws->workspace_bytes <= serving_budget) lo = mid;
-        else hi = mid - 1;
-      }
-      add_width(lo * align);
+    for (int width : abilities->kernel_widths) {
+      if (width > FLYX_MAX_ROWS && width <= w_max) preopen_widths.push_back(width);
     }
+    preopen_widths.push_back(w_max);
     std::sort(preopen_widths.begin(), preopen_widths.end());
     preopen_widths.erase(std::unique(preopen_widths.begin(), preopen_widths.end()), preopen_widths.end());
 
@@ -10538,8 +10522,8 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       lw.layer_index = l;
       return std::optional<interfaces::LayerWork>(std::move(lw));
     };
-    exec::HardwareCacheInfo hw{sw.gpu_l2_cache_bytes, sw.cpu_l3_cache_bytes, preopen_widths};
-    auto scopes = exec::collect_scopes_to_measure(baked, {shape}, work, w_max, winner.max_ctx, req.dtypes,
+    exec::HardwareCacheInfo hw{sw.gpu_l2_cache_bytes, sw.cpu_l3_cache_bytes, abilities->kernel_widths, true};
+    auto scopes = exec::collect_scopes_to_measure(baked, {shape}, work, w_max, opt_.max_ctx, req.dtypes,
                                                   {}, {}, false, sw.moe_prefill_min_rows,
                                                   sw.gdn_round_max_rows > 0 ? sw.gdn_round_max_rows : -1, hw);
     std::erase_if(scopes.pass_layers, [](const auto& pass) {
@@ -10556,10 +10540,10 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     auto ops = exec::make_backend_startup_probe_ops(
         api_, probe.get(), -1, nullptr, nullptr,
         [&](const plan::KernelScope& scope) { return startup_representative_block(desc, scope); },
-        std::max(winner.max_ctx, w_max) + FLYX_MAX_ROWS);
+        std::max(opt_.max_ctx, w_max) + FLYX_MAX_ROWS);
     exec::StartupMeasurementOptions options;
     options.repeats = 3;
-    options.budget_ms = 240000.0;
+    options.budget_ms = 300000.0;
     options.allow_vram_skip_wide = true;
     options.legal_widths = preopen_widths;
     const bool kernels_covered = exec::run_startup_measurement(scopes, ops, options, &new_planner_speed_,
@@ -10567,6 +10551,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     if (!kernels_covered) preopen_refusal = preopen_prefill.refusal_reason;
 
     for (int width : preopen_widths) {
+      if (width % align != 0) continue;
       const auto ws = exec::query_prefill_workspace(api_, probe.get(), width, interfaces::PrefillOrder::pass_by_pass);
       if (!ws) continue;
       flyx_startup_stage_req request{};
@@ -11345,6 +11330,12 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     QuotedPlanSet qset;
     std::vector<int> legal_probe_widths;
     const auto live_abilities = exec::query_backend_abilities(api_, bm_);
+    const bool backend_ladder_only = live_abilities && !live_abilities->kernel_widths.empty();
+    const int max_backend_rows = live_abilities && live_abilities->max_prefill_rows > 0
+                                     ? live_abilities->max_prefill_rows : backend_max_prefill_rows();
+    const int engine_max_rows = new_planner_legal_max_prefill_rows(
+        max_backend_rows, opt_.prefill_chunk > 0 ? opt_.prefill_chunk : opt_.max_ctx,
+        std::max(1, prefill_align_));
     if (new_planner_.table) {
       exec::PostOpenQuoteGrid qgrid;
       qgrid.gpu_layers = new_planner_.gpu_layers;
@@ -11364,10 +11355,6 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       for (const auto& lm : new_planner_.layer_meta) qgrid.layer_expert_counts.push_back(lm.n_experts);
 
       const int eff_align = std::max(1, prefill_align_);
-      const int max_backend_rows = live_abilities && live_abilities->max_prefill_rows > 0
-                                       ? live_abilities->max_prefill_rows : backend_max_prefill_rows();
-      const int engine_max_rows = new_planner_legal_max_prefill_rows(
-          max_backend_rows, std::max(1, opt_.max_ctx), eff_align);
       if (opt_.prefill_chunk > 0) {
         qgrid.legal_widths = {opt_.prefill_chunk};
       } else {
@@ -11474,6 +11461,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       w_max = std::max(w_max, p.rows_per_pass);
     }
     if (!preopen_widths.empty()) w_max = std::max(w_max, preopen_widths.back());
+    if (backend_ladder_only) w_max = std::max(1, engine_max_rows);
     if (cand_plans.empty()) {
       cand_plans.push_back(plan::make_uniform_plan(n_layers, new_planner_.gpu_layers >= n_layers,
                                                    plan::plan_min_resident_experts(new_planner_.active.placement),
@@ -11577,16 +11565,23 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     }
 
     exec::HardwareCacheInfo hw_cache{sw.gpu_l2_cache_bytes, sw.cpu_l3_cache_bytes, {}};
-    for (int width : legal_probe_widths) {
-      if (width <= w_max) hw_cache.reported_rows.push_back(width);
-    }
-    for (int32_t i = 0; i < sw.n_graph_widths && i < 16; ++i) {
-      if (sw.graph_widths[i] > 0) hw_cache.reported_rows.push_back(sw.graph_widths[i]);
-    }
-    for (int32_t i = 0; i < sw.n_stage_ranges && i < 24; ++i) {
-      if (sw.stage_ranges[i].row_lo > 0) hw_cache.reported_rows.push_back(sw.stage_ranges[i].row_lo);
-      if (sw.stage_ranges[i].row_hi > 0 && sw.stage_ranges[i].row_hi <= w_max) {
-        hw_cache.reported_rows.push_back(sw.stage_ranges[i].row_hi);
+    hw_cache.backend_ladder_only = backend_ladder_only;
+    if (backend_ladder_only) {
+      hw_cache.reported_rows = live_abilities->kernel_widths;
+      hw_cache.reported_rows.insert(hw_cache.reported_rows.end(), live_abilities->graph_widths.begin(),
+                                    live_abilities->graph_widths.end());
+    } else {
+      for (int width : legal_probe_widths) {
+        if (width <= w_max) hw_cache.reported_rows.push_back(width);
+      }
+      for (int32_t i = 0; i < sw.n_graph_widths && i < 16; ++i) {
+        if (sw.graph_widths[i] > 0) hw_cache.reported_rows.push_back(sw.graph_widths[i]);
+      }
+      for (int32_t i = 0; i < sw.n_stage_ranges && i < 24; ++i) {
+        if (sw.stage_ranges[i].row_lo > 0) hw_cache.reported_rows.push_back(sw.stage_ranges[i].row_lo);
+        if (sw.stage_ranges[i].row_hi > 0 && sw.stage_ranges[i].row_hi <= w_max) {
+          hw_cache.reported_rows.push_back(sw.stage_ranges[i].row_hi);
+        }
       }
     }
 
@@ -11638,7 +11633,9 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     probe_opts.measure_fused_decode = true;
     probe_opts.allow_vram_skip_wide = true;
     if (model_layer_offset != 0) {
-      probe_opts.legal_widths = legal_probe_widths;
+      for (int width : scopes.rows) {
+        if (width <= w_max) probe_opts.legal_widths.push_back(width);
+      }
       probe_opts.committed_sequence_device_bytes = real_loaded_size.device * uint64_t(std::max(1, session_limit));
     }
 
@@ -11708,8 +11705,8 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         ++i;
       }
     }
-    // Measure temporary own_row_buffers lifecycle (plan_lower(temporary=1) alloc and plan_free release)
-    // for every quoted own_row_buffers=true width not already covered by the per-model startup cache.
+    // Measure the serving loan lifecycle at ladder points that fit over the
+    // opened weights. A streamed probe has a different allocation cost.
     {
       struct RbProbeTarget {
         uint64_t workspace_bytes = 0;
@@ -11721,6 +11718,8 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         const auto& pl = qset.plans[qi];
         const uint64_t ws_b = qi < qset.overlays.size() ? qset.overlays[qi].workspace_bytes : 0;
         if (!pl.own_row_buffers || ws_b == 0 || pl.rows_per_pass <= 0) continue;
+        if (backend_ladder_only && !std::binary_search(scopes.rows.begin(), scopes.rows.end(), pl.rows_per_pass))
+          continue;
         const bool dup = std::any_of(rb_targets.begin(), rb_targets.end(), [&](const RbProbeTarget& t) {
           return t.workspace_bytes == ws_b;
         });
@@ -11729,13 +11728,18 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       std::sort(rb_targets.begin(), rb_targets.end(),
                 [](const RbProbeTarget& a, const RbProbeTarget& b) { return a.workspace_bytes < b.workspace_bytes; });
       if (!rb_targets.empty()) {
-        const plan::TimeSource check_ts(new_planner_speed_, plan::BatchKind::single);
         bool rb_measured_any = false;
         constexpr int kRbReps = 3;
         const double rb_t0 = os::now_ms();
         for (const auto& tgt : rb_targets) {
           const double bytes = double(tgt.workspace_bytes);
-          if (check_ts.row_buffer_alloc_ms(bytes, false).ok && check_ts.row_buffer_free_ms(bytes, false).ok) {
+          const auto cached = [bytes](const auto& points) {
+            return std::any_of(points.begin(), points.end(), [bytes](const auto& p) {
+              return p.bytes == bytes && p.sample_count >= 2;
+            });
+          };
+          if (cached(new_planner_speed_.serving_row_buffer_alloc_points) &&
+              cached(new_planner_speed_.serving_row_buffer_free_points)) {
             ++startup_rep.scopes_reused_from_cache;
             continue;
           }
@@ -11768,9 +11772,9 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
           if (done_reps == kRbReps) {
             std::string diag;
             const bool ok_a = plan::record_row_buffer_point(new_planner_speed_, false, bytes, alloc_min, alloc_max,
-                                                            done_reps, &diag);
+                                                            done_reps, &diag, true);
             const bool ok_f = plan::record_row_buffer_point(new_planner_speed_, true, bytes, free_min, free_max,
-                                                            done_reps, &diag);
+                                                            done_reps, &diag, true);
             if (ok_a && ok_f) {
               ++new_planner_speed_.version;
               rb_measured_any = true;

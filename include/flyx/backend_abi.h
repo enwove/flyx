@@ -1802,7 +1802,7 @@ typedef struct {
   int32_t n_captured_graph_widths;
   int32_t captured_graph_widths[FLYX_MAX_WIDE_ROWS]; /* widths with a successful graph capture recorded */
   int32_t n_prefill_widths;
-  /* Sorted pass-by-pass measurement widths: admitted kernel-range endpoints, graph widths, and the fit limit. */
+  /* Sorted measurement ladder for the backend's launch widths, independent of workspace fit. */
   int32_t prefill_widths[2 * 24 + FLYX_MAX_WIDE_ROWS + 1];
 } flyx_backend_abilities;
 

@@ -401,21 +401,27 @@ void report_graph_widths(flyx_bmodel* m, flyx_backend_abilities& out) {
 }
 
 void report_measurement_widths(flyx_bmodel* m, flyx_backend_abilities& out) {
-  if (!out.max_pass_by_pass_rows) return;
+  const int limit = out.prefill_launch_rows;
+  if (limit <= 0) return;
   flyx_startup_switch_info switches{};
   report_stage_ranges(m, &switches);
   auto* end = out.prefill_widths;
-  *end++ = out.max_pass_by_pass_rows;
+  auto add = [&](int rows) {
+    if (rows > 0 && rows <= limit && end != std::end(out.prefill_widths) &&
+        std::find(out.prefill_widths, end, rows) == end) *end++ = rows;
+  };
+  add(limit);
+  for (int64_t rows = 1; rows <= limit; rows *= 2) add(int(rows));
+  // Short passes can use a round kernel even if no graph was lowered for that width.
+  for (int rows = 1; rows <= FLYX_MAX_ROWS; ++rows) add(rows);
   for (int i = 0; i < switches.n_stage_ranges; ++i) {
     const auto& range = switches.stage_ranges[i];
-    if (range.row_lo > out.max_pass_by_pass_rows) continue;
-    *end++ = range.row_lo;
-    *end++ = std::min(range.row_hi, out.max_pass_by_pass_rows);
+    add(range.row_lo);
+    add(range.row_hi);
   }
-  for (int i = 0; i < out.n_graph_widths; ++i)
-    if (out.graph_widths[i] <= out.max_pass_by_pass_rows) *end++ = out.graph_widths[i];
+  for (int i = 0; i < out.n_graph_widths; ++i) add(out.graph_widths[i]);
   std::sort(out.prefill_widths, end);
-  out.n_prefill_widths = int32_t(std::unique(out.prefill_widths, end) - out.prefill_widths);
+  out.n_prefill_widths = int32_t(end - out.prefill_widths);
 }
 
 }  // namespace

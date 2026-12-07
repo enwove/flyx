@@ -36,6 +36,7 @@ struct HardwareCacheInfo {
   uint64_t cpu_l3_bytes = 0;
   // Section 11b Rule 10: backend-reported graph widths and stage kernel range endpoints.
   std::vector<int> reported_rows;
+  bool backend_ladder_only = false;
 };
 
 struct BranchPoint {
@@ -51,6 +52,7 @@ struct BranchPoint {
 };
 
 struct ScopesToMeasure {
+  bool backend_ladder_only = false;
   struct KernelEntry {
     struct PointWork {
       int rows = 0;
