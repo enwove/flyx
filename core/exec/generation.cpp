@@ -154,10 +154,11 @@ std::string prompt_too_long(size_t tokens, int max_ctx) {
 
 bool Generation::fail(std::string msg, bool reset) {
   clear_pending_shadow_pass();
+  const bool clean_loan = step4_finish_prefill_return();
   const bool clean_end = e_->end_prefill_borrow(*s_, request_started_);
   error_ = std::move(msg);
   failed_ = true;
-  if (!clean_end || e_->borrow_isolated()) {
+  if (!clean_loan || !clean_end || e_->borrow_isolated()) {
     if (request_started_ && s_->seq()) {
       api_->request_boundary(s_->seq(), 0);
       request_started_ = false;
@@ -390,8 +391,9 @@ bool Generation::prefill(bool wait) {
   const auto* media = req_.media_spans.empty() ? nullptr : &req_.media_spans;
   if (cancelled()) {  // between passes: only expose live state if it does not split a MediaSpan
     clear_pending_shadow_pass();
+    const bool clean_loan = step4_finish_prefill_return();
     const bool clean = e_->end_prefill_borrow(*s_, request_started_);
-    if (!clean) {
+    if (!clean_loan || !clean) {
       std::string iso_why;
       (void)e_->borrow_isolated(&iso_why);
       if (request_started_ && s_->seq()) {
@@ -774,7 +776,7 @@ bool Generation::finish_prefill() {
   if (req_.prefill_only) {
     // No ring entry was requested. Capturing the end checkpoint waits for the last prefill pass.
     if (!checkpoint_prompt_end()) return fail("could not checkpoint the prefilled prompt", true);
-    if (!e_->end_prefill_borrow(*s_, request_started_)) {
+    if (!step4_finish_prefill_return() || !e_->end_prefill_borrow(*s_, request_started_)) {
       std::string iso_why;
       (void)e_->borrow_isolated(&iso_why);
       if (request_started_ && s_->seq()) {
@@ -811,7 +813,17 @@ bool Generation::finish_prefill() {
     }
     result_.plan.experts = e_->plan_facts(s_->plan()).experts;
   }
-  step4_finish_prefill_return();
+  if (!step4_finish_prefill_return()) {
+    std::string iso_why;
+    (void)e_->borrow_isolated(&iso_why);
+    if (request_started_ && s_->seq()) {
+      api_->request_boundary(s_->seq(), 0);
+      request_started_ = false;
+    }
+    s_->discard_after_isolation(iso_why);
+    return fail(iso_why, false);
+  }
+  result_.plan.experts = e_->plan_facts(s_->plan()).experts;
   result_.usage.prefill_ms = os::now_ms() - started_ms_;
   const bool multimodal = !req_.media_spans.empty() || !req_.prompt_embed_rows.empty() || req_.has_mrope;
   if (!multimodal && !prefill_borrowed_ && result_.usage.reused_tokens == 0 && !replayed_first_ && tail_start_ < 0 &&
@@ -956,7 +968,17 @@ bool Generation::step4_prepare_prefill_once(int align, const flyx_seq_limits& li
 
   const auto active_cand = e_->new_planner_active_candidate();
   const int cur_experts = active_cand.placement.experts_per_layer;
+  step4_prefill_handle_ = nullptr;
+  step4_prefill_loan_ = false;
   if (step4_prefill_plan_.experts_per_layer != cur_experts) {
+    // Drain submitted work and enter the sole-request prefill quiescence barrier before moving.
+    if (s_->seq() && api_->ready) {
+      while (api_->ready(s_->seq()) == 0) os::sleep_us(50);
+    }
+    const bool another_open =
+        (e_->generations() > 1) ||
+        (request_started_ && api_->request_boundary && s_->seq() && api_->request_boundary(s_->seq(), 2) != 0);
+    const bool is_loan = step4_prefill_plan_.experts_per_layer < cur_experts;
     step4_prefill_r0_experts_ = cur_experts;
     step4_prefill_r0_rows_ =
         active_cand.placement.rows_per_pass > 0 ? active_cand.placement.rows_per_pass : e_->prefill_base();
@@ -966,41 +988,84 @@ bool Generation::step4_prepare_prefill_once(int align, const flyx_seq_limits& li
     rreq.own_row_buffers = step4_prefill_plan_.own_row_buffers;
     rreq.in_place = true;
     rreq.move_requested = true;
+    rreq.another_request_open = another_open;
     rreq.return_bytes = res.picked.return_fence_bytes;
-    rreq.why = "step4 prefill";
+    if (is_loan) {
+      rreq.borrow_target = std::string("borrow");
+      if (step4_prefill_plan_.own_row_buffers) rreq.loan_exec_plan = step4_prefill_plan_;
+      rreq.why = "step4 prefill loan";
+    } else {
+      rreq.why = "step4 prefill";
+    }
     const auto rres = e_->plan_replace(*s_, rreq);
+    if (rres.status == plan::ApplyStatus::isolated) {
+      if (request_started_ && s_->seq()) {
+        api_->request_boundary(s_->seq(), 0);
+        request_started_ = false;
+      }
+      s_->discard_after_isolation(rres.reason);
+      return fail("new planner prefill replace isolated: " + rres.reason, false);
+    }
     if (rres.status != plan::ApplyStatus::applied) {
       return fail("new planner prefill replace refused: " + rres.reason, false);
     }
     step4_prefill_moved_ = rres.moved;
+    step4_prefill_loan_ = is_loan;
+    if (rres.loan_plan) step4_prefill_handle_ = rres.loan_plan;
   }
-  std::string low_err;
-  step4_prefill_handle_ =
-      e_->step4_get_or_lower_prefill_plan(step4_prefill_plan_, step4_prefill_plan_.rows_per_pass, &low_err);
   if (!step4_prefill_handle_) {
-    if (step4_prefill_moved_) step4_finish_prefill_return();
-    return fail(low_err.empty() ? "new planner prefill lowering failed" : low_err, false);
+    std::string low_err;
+    step4_prefill_handle_ =
+        e_->step4_get_or_lower_prefill_plan(step4_prefill_plan_, step4_prefill_plan_.rows_per_pass, &low_err);
+    if (!step4_prefill_handle_) {
+      if (step4_prefill_moved_ || step4_prefill_loan_) (void)step4_finish_prefill_return();
+      return fail(low_err.empty() ? "new planner prefill lowering failed" : low_err, false);
+    }
   }
   step4_prefill_picked_ = true;
   return true;
 }
 
-void Generation::step4_finish_prefill_return() {
-  if (step4_prefill_moved_) {
+bool Generation::step4_finish_prefill_return() {
+  bool ok = true;
+  if (step4_prefill_loan_) {
+    step4_prefill_loan_ = false;
+    step4_prefill_moved_ = false;
+    step4_prefill_handle_ = nullptr;
+    if (s_ && s_->seq() && api_->ready) {
+      while (api_->ready(s_->seq()) == 0) os::sleep_us(50);
+    }
+    const bool another_open =
+        (e_->generations() > 1) ||
+        (request_started_ && api_->request_boundary && s_ && s_->seq() && api_->request_boundary(s_->seq(), 2) != 0);
+    const auto sres = e_->settle_replace_return(another_open);
+    if (sres.status == plan::ApplyStatus::isolated) ok = false;
+  } else if (step4_prefill_moved_) {
     step4_prefill_moved_ = false;
     if (s_ && s_->seq()) {
+      if (api_->ready) {
+        while (api_->ready(s_->seq()) == 0) os::sleep_us(50);
+      }
+      const bool another_open =
+          (e_->generations() > 1) ||
+          (request_started_ && api_->request_boundary && api_->request_boundary(s_->seq(), 2) != 0);
       Engine::NewPlannerReplaceRequest back_req;
       back_req.gpu_experts_per_layer = step4_prefill_r0_experts_;
       back_req.rows_per_pass = step4_prefill_r0_rows_;
       back_req.in_place = true;
       back_req.move_requested = false;
+      back_req.another_request_open = another_open;
       back_req.why = "step4 prefill return to R0";
       const auto bres = e_->plan_replace(*s_, back_req);
-      if (bres.status == plan::ApplyStatus::return_later && e_->generations() <= 1) {
-        (void)e_->settle_replace_return(false);
+      if (bres.status == plan::ApplyStatus::isolated) {
+        ok = false;
+      } else if (bres.status == plan::ApplyStatus::return_later && !another_open) {
+        const auto sres = e_->settle_replace_return(false);
+        if (sres.status == plan::ApplyStatus::isolated) ok = false;
       }
     } else {
-      (void)e_->settle_replace_return(e_->generations() > 1);
+      const auto sres = e_->settle_replace_return(e_->generations() > 1);
+      if (sres.status == plan::ApplyStatus::isolated) ok = false;
     }
   }
   if (step4_prefill_picked_) {
@@ -1011,6 +1076,7 @@ void Generation::step4_finish_prefill_return() {
     step4_prefill_pass_idx_ = 0;
     step4_prefill_handle_ = nullptr;
   }
+  return ok;
 }
 
 void Generation::step4_flush_decode_cache() {

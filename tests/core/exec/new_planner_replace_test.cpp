@@ -1386,5 +1386,152 @@ int main() {
     }
   }
 
+  // (15) Section 3 loan round-trip (shrink -> temporary wide plan via apply_candidate ->
+  //      defer on another_request_open -> grow-back via settle_return).
+  {
+    ScopedEnv on(env::kUseNewPlanner, "1");
+    reset_replace_delegate(cpu_api);
+    Engine e;
+    e.set_speed_table_for_test(build_moe_speed_table(model_path, 2, 64, 128, kernels, 2, {8, 8}), kernels);
+    err.clear();
+    const bool loaded = e.load(model_path, make_opts(tmp_dir / "trace_section3_loan.jsonl"), &err);
+    check(loaded, "Section 3 loan: load succeeds (" + err + ")");
+    if (loaded) {
+      Session s(&e);
+      check(s.init(&err) && s.seq() != nullptr, "Section 3 loan: session init (" + err + ")");
+      if (s.seq()) {
+        const int moves_before = g_rep.move_calls;
+        // 15a: malformed empty borrow_target refuses before moving.
+        Engine::NewPlannerReplaceRequest bad_loan;
+        bad_loan.gpu_experts_per_layer = 4;
+        bad_loan.rows_per_pass = 128;
+        bad_loan.own_row_buffers = true;
+        bad_loan.borrow_target = std::string("");
+        bad_loan.in_place = true;
+        bad_loan.move_requested = true;
+        const auto bad_res = e.plan_replace(s, bad_loan);
+        check(bad_res.status == plan::ApplyStatus::rejected && !bad_res.moved && g_rep.move_calls == moves_before &&
+                  bad_res.reason.find("borrow_target") != std::string::npos,
+              "Section 3 loan: empty borrow_target refuses with 0 moves (" + bad_res.reason + ")");
+
+        // 15b: valid outward loan (E8 -> E4, R128 > shared_w, own_row_buffers=true) applies via L4
+        // apply_candidate, returns non-null temporary wide plan, and arms deferred_return to R0.
+        Engine::NewPlannerReplaceRequest loan_req;
+        loan_req.gpu_experts_per_layer = 4;
+        loan_req.rows_per_pass = 128;
+        loan_req.own_row_buffers = true;
+        loan_req.borrow_target = std::string("borrow");
+        loan_req.return_bytes = 1ull << 20;
+        loan_req.in_place = true;
+        loan_req.move_requested = true;
+        loan_req.why = "section3 loan test";
+        const auto loan_res = e.plan_replace(s, loan_req);
+        check(loan_res.status == plan::ApplyStatus::applied && loan_res.applied_via_l4 && loan_res.moved &&
+                  loan_res.loan_plan != nullptr && loan_res.return_reserved && g_rep.gpu_experts == 4 &&
+                  g_rep.bound_experts == std::vector<int32_t>{4, 4} &&
+                  e.new_planner_active_candidate().placement.experts_per_layer == 4 &&
+                  e.new_planner_active_candidate().candidate_id.find("/Bborrow/R128") != std::string::npos &&
+                  e.new_planner_deferred_return().has_value() && e.new_planner_deferred_return_fence_bytes() >= (1ull << 20),
+              "Section 3 loan: outward loan shrinks 8 -> 4 via apply_candidate, lowers temp wide plan, arms fence (" +
+                  loan_res.reason + ")");
+
+        // 15c: settle while another request is open returns return_later with fence still armed.
+        const auto busy_settle = e.settle_replace_return(/*another_request_open=*/true);
+        check(busy_settle.status == plan::ApplyStatus::return_later && busy_settle.applied_via_l4 &&
+                  busy_settle.return_reserved && g_rep.gpu_experts == 4 &&
+                  e.new_planner_deferred_return().has_value() && e.new_planner_deferred_return_fence_bytes() > 0,
+              "Section 3 loan: settle while another request is open defers (return_later) (" + busy_settle.reason + ")");
+
+        // 15d: settle at quiescence grows back 4 -> 8 via settle_return and clears deferred_return + fence.
+        const auto done_settle = e.settle_replace_return(/*another_request_open=*/false);
+        check(done_settle.status == plan::ApplyStatus::applied && done_settle.applied_via_l4 && done_settle.moved &&
+                  !done_settle.return_reserved && g_rep.gpu_experts == 8 &&
+                  g_rep.bound_experts == std::vector<int32_t>{8, 8} &&
+                  e.new_planner_active_candidate().placement.experts_per_layer == 8 &&
+                  e.new_planner_active_candidate().candidate_id.find("/Bborrow") == std::string::npos &&
+                  !e.new_planner_deferred_return().has_value() && e.new_planner_deferred_return_fence_bytes() == 0,
+              "Section 3 loan: quiescent settle_return restores R0 (E8) and clears fence to 0 (" + done_settle.reason +
+                  ")");
+      }
+    }
+  }
+
+  // (16) MoE auto gpu_layers + VMM-aligned auto gpu_experts regression (qwen4 / inkling2):
+  //   - Positive PCIe launch overhead (alpha > 0) makes small expert blocks have a higher ms/byte
+  //     ratio than large dense layers; dense layers must STILL stay on GPU (gpu_layers == n_layers,
+  //     never 0) whenever all dense layers fit in live VRAM.
+  //   - When exact_load rejects non-VMM-aligned expert counts (here only multiples of 4 are valid)
+  //     and 8 experts exceed live VRAM, load must pick the largest VMM-valid fitting uniform count (4)
+  //     instead of OOMing or picking gpu_layers=0.
+  {
+    ScopedEnv on(env::kUseNewPlanner, "1");
+    reset_replace_delegate(cpu_api);
+    constexpr uint64_t mib = 1ull << 20;
+    // Live VRAM = 85 MiB: 2 dense layers (2*16 = 32 MiB) + 4 experts/layer (2*4*4 = 32 MiB) +
+    // ws (16 MiB) + sess (1 MiB) + return fence (1 MiB) = 82 MiB <= 85 MiB; 8 experts = 114 MiB > 85 MiB.
+    g_rep.mem_total = 256 * mib;
+    g_rep.mem_free = 85 * mib;
+    g_rep.base_dense_bytes = 32 * mib;
+    g_rep.weights_per_expert = 4 * mib;
+    g_rep.api.estimate_load_layout = [](const flyx_model_desc*, const flyx_open_layout_options* layout, uint64_t,
+                                        uint64_t, flyx_load_estimate* out, flyx_dense_stream_estimate* dense) {
+      if (layout->n_layer_gpu_experts != 2) return -1;
+      const int c0 = layout->layer_gpu_experts[0];
+      const int c1 = layout->layer_gpu_experts[1];
+      // Simulate CUDA VMM granularity alignment: only 0, 4, 8 are VMM-aligned per layer.
+      if ((c0 % 4) != 0 || (c1 % 4) != 0) return -1;
+      *out = {};
+      *dense = {};
+      const int gl = flyx_decode_cap(layout->open.gpu_layers_plus_one);
+      out->weights_bytes = uint64_t(gl) * (16 * mib) + uint64_t(c0 + c1) * (4 * mib);
+      dense->pinned_weight_bytes = uint64_t(2 - gl) * (16 * mib);
+      out->offload_pinned_bytes = dense->pinned_weight_bytes + uint64_t((8 - c0) + (8 - c1)) * (4 * mib);
+      out->session_bytes = 1 * mib;
+      out->prefill_fixed_bytes = 16 * mib;
+      return 0;
+    };
+    g_rep.api.estimate_load_layout_with_pinned_room = [](const flyx_model_desc* desc,
+                                                         const flyx_open_layout_options* layout, uint64_t f, uint64_t t,
+                                                         uint64_t, flyx_load_estimate* out,
+                                                         flyx_dense_stream_estimate* dense) {
+      return g_rep.api.estimate_load_layout(desc, layout, f, t, out, dense);
+    };
+    auto speed = build_moe_speed_table(model_path, 2, 64, 128, kernels, 2, {4, 4});
+    // Replace H2D pinned series with positive alpha (0.05 ms fixed launch overhead + 1 GB/s):
+    // small blocks have strictly larger ms/byte than large dense blocks!
+    speed.measurement_series.erase(
+        std::remove_if(speed.measurement_series.begin(), speed.measurement_series.end(),
+                       [](const plan::MeasurementSeries& ms) {
+                         return ms.varies == plan::MeasurementSeries::Varies::bytes &&
+                                ms.device == interfaces::WorkStage::Device::pcie_h2d &&
+                                ms.host_memory_class == plan::HostMemoryClass::pinned;
+                       }),
+        speed.measurement_series.end());
+    plan::MeasurementSeries h2d_alpha;
+    h2d_alpha.varies = plan::MeasurementSeries::Varies::bytes;
+    h2d_alpha.device = interfaces::WorkStage::Device::pcie_h2d;
+    h2d_alpha.host_memory_class = plan::HostMemoryClass::pinned;
+    h2d_alpha.points = {
+        plan::MeasurementSeries::Point{0, 0, 0, 4096.0, 0.05, 0.05, 4, 4096.0},
+        plan::MeasurementSeries::Point{0, 0, 0, double(64 * mib), 0.05 + 64.0, 0.05 + 64.0, 4, double(64 * mib)},
+    };
+    std::string diag;
+    check(plan::insert_measurement_series(speed, h2d_alpha, &diag), "MoE auto R0: insert alpha H2D series (" + diag + ")");
+    speed.copy_start_ms = {0.01, plan::TimeCountedBy::measurement, 4, "copy_start", false};
+    speed.sync_ms = {0.01, plan::TimeCountedBy::measurement, 4, "sync", false};
+    EngineOptions auto_opts = make_opts(tmp_dir / "trace_moe_auto_r0.jsonl");
+    auto_opts.gpu_layers = -1;
+    auto_opts.gpu_experts = -1;
+    Engine e;
+    e.set_speed_table_for_test(speed, kernels);
+    err.clear();
+    const bool loaded = e.load(model_path, auto_opts, &err);
+    check(loaded && g_rep.gpu_layers == 2 && g_rep.gpu_experts == 4 &&
+              g_rep.bound_experts == std::vector<int32_t>{4, 4} &&
+              e.new_planner_active_candidate().placement.experts_per_layer == 4,
+          "MoE auto R0: keeps all dense layers (gpu_layers=2, never 0) and picks largest VMM-valid fitting experts (4) (" +
+              err + ")");
+  }
+
   return flyx::test::finish("new_planner_replace_test");
 }

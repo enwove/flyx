@@ -353,13 +353,14 @@ class Generation {
     double actual_max_ms = 0.0;
   };
   bool step4_prepare_prefill_once(int align, const flyx_seq_limits& lim);
-  void step4_finish_prefill_return();
+  bool step4_finish_prefill_return();
   void step4_flush_decode_cache();
   bool step4_pick_decode_plan(const RoundChoice& round, plan::OffloadPlan* out_plan);
 
   uint64_t step4_gen_id_ = 0;
   bool step4_prefill_picked_ = false;
   bool step4_prefill_moved_ = false;
+  bool step4_prefill_loan_ = false;
   int step4_prefill_r0_experts_ = 0;
   int step4_prefill_r0_rows_ = 0;
   plan::OffloadPlan step4_prefill_plan_{};
