@@ -1016,8 +1016,11 @@ void LayoutGenerator::layouts_into(const PlanFacts& facts, const PlanState& stat
             account_pass_upload(copy_hosted_sum / passes * double(lm.host_copy_bytes_per_pos),
                                 HostMemoryClass::pinned);
           }
-          if (lm.refine_pairs_per_row > 0.0 && lm.has_kv && lm.kv_bytes_per_pos > 0) {
+          if (lm.refine_pairs_per_row > 0.0 && lm.has_kv && lm.kv_bytes_per_pos > 0 &&
+              kv_hosted_sum > 0.0) {
             // Exact pairs fetch per pass: pairs/row x pass rows x KV row bytes.
+            // Only when hosted positions exist: refinement selects from the
+            // hosted region (matches layer_work's hosted-scan gate).
             double refine_sum = 0.0;
             if (is_fused) {
               for (const auto& req : key.requests) {
@@ -1455,14 +1458,19 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
     const double tie_decay = 1.0 - 1e-12 * double(n_layers + l + 1);
     items.push_back(DecodeItem{DecodeItem::Kind::low_bit_copy, l, 1, b,
                                ((sum_ms / total_tokens) / double(std::max<uint64_t>(1, b))) * tie_decay,
-                               l * 20000});
+                               // After every KV chunk: exact KV read through the
+                               // low-bit scan leaves the device first (only the
+                               // selected pairs cross), so KV chunks of all
+                               // layers outrank every whole copy on ties.
+                               n_layers * 10000 + l});
   }
 
   if (reserved + forced_bytes + forced_kv_bytes + forced_copy_bytes > facts.memory.vram_budget_bytes) {
     return fail("decode_layout: forced resident layers exceed VRAM budget");
   }
 
-  uint64_t avail = facts.memory.vram_budget_bytes - reserved - forced_bytes;
+  uint64_t avail =
+      facts.memory.vram_budget_bytes - reserved - forced_bytes - forced_kv_bytes - forced_copy_bytes;
   const auto higher_rank = [](const DecodeItem& a, const DecodeItem& b) {
     if (a.score_per_byte_per_token != b.score_per_byte_per_token) {
       return a.score_per_byte_per_token > b.score_per_byte_per_token;

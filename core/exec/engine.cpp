@@ -40,6 +40,7 @@
 #include "core/os/log.h"
 #include "core/os/os.h"
 #include "core/os/path.h"
+#include "flyx/kv_storage.h"
 #include "core/plan/baked_state.h"
 #include "core/plan/budget.h"
 #include "core/plan/joint_fit.h"

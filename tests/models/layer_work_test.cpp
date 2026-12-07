@@ -1769,13 +1769,14 @@ int main() {
         check(near(rf->bytes, 8.0 * 1.0 * 64.0) && rf->device == interfaces::WorkStage::Device::pcie_h2d &&
                   rf->needs_copy_start,
               "refine_fetch_h2d fetches pairs_per_row * rows * kv_row bytes");
-        const bool ag_waits_copy =
-            std::find(ag->depends_on.begin(), ag->depends_on.end(), stage_index(w, "copy_stage_h2d")) !=
-            ag->depends_on.end();
         const bool ag_waits_refine =
             std::find(ag->depends_on.begin(), ag->depends_on.end(), stage_index(w, "refine_fetch_h2d")) !=
             ag->depends_on.end();
-        check(ag_waits_copy && ag_waits_refine, "attn_gpu waits for copy staging and refinement fetch");
+        const bool refine_waits_copy =
+            std::find(rf->depends_on.begin(), rf->depends_on.end(), stage_index(w, "copy_stage_h2d")) !=
+            rf->depends_on.end();
+        check(ag_waits_refine && refine_waits_copy,
+              "attn_gpu waits for refinement fetch chained after copy staging (copy->refine->attn_gpu)");
       }
     }
     {
@@ -1799,10 +1800,14 @@ int main() {
       }
       check(chunks_ok, "copy_chunks=4 over 2 ring slots: quartered H2D stages with serial slot edges");
       const interfaces::WorkStage* ag = find_stage(w, "attn_gpu");
+      const interfaces::WorkStage* rf = find_stage(w, "refine_fetch_h2d");
       const bool waits_tail =
-          ag != nullptr && std::find(ag->depends_on.begin(), ag->depends_on.end(),
-                                     stage_index(w, "copy_stage_h2d_3")) != ag->depends_on.end();
-      check(waits_tail, "attn_gpu waits for the last copy chunk");
+          ag != nullptr && rf != nullptr &&
+          std::find(ag->depends_on.begin(), ag->depends_on.end(), stage_index(w, "refine_fetch_h2d")) !=
+              ag->depends_on.end() &&
+          std::find(rf->depends_on.begin(), rf->depends_on.end(), stage_index(w, "copy_stage_h2d_3")) !=
+              rf->depends_on.end();
+      check(waits_tail, "attn_gpu waits for refine chained after the last copy chunk");
     }
     {
       // Fully resident (device past the read end): no copy or refine stages.

@@ -67,7 +67,10 @@ void setup_bus_series(plan::SpeedTable& st) {
     ms.batch = plan::BatchKind::single;
     ms.device = dir;
     ms.host_memory_class = plan::HostMemoryClass::pinned;
-    ms.points = {make_pt(1e5, 0.01 + 1e5 / (50.0 * kMB), 0, 1e5),
+    // Tiny activation point pins the alpha intercept; the ladder then covers
+    // Scenario B transfer sizes (copies, KV, refinement at full context).
+    ms.points = {make_pt(512, 0.01 + 512 / (50.0 * kMB), 0, 512),
+                 make_pt(1e5, 0.01 + 1e5 / (50.0 * kMB), 0, 1e5),
                  make_pt(1e11, 0.01 + 1e11 / (50.0 * kMB), 0, 1e11)};
     check(plan::insert_measurement_series(st, ms, &diag), "insert bus series");
   }
@@ -204,19 +207,26 @@ plan::PlanFacts scen_facts() {
   return facts;
 }
 
-plan::PlanState scen_state(int filled, int dev_pos, bool copy_on_device) {
+struct ScenState {
   plan::PlanState state;
-  state.residency.assign(4, plan::LayerResidency{false, 0, dev_pos, copy_on_device});
-  state.session_kv_layouts = {std::vector<int>(4, dev_pos)};
-  state.session_kv = {plan::SessionKv{0, filled, 0}};
-  return state;
+  std::vector<plan::SessionKv> sessions;
+};
+
+ScenState scen_state(int filled, int dev_pos, bool copy_on_device) {
+  ScenState out;
+  out.state.residency.assign(4, plan::LayerResidency{false, 0, dev_pos, copy_on_device});
+  out.state.session_kv_layouts = {std::vector<int>(4, dev_pos)};
+  out.sessions = {plan::SessionKv{0, filled, 0}};
+  out.state.session_kv.sessions = out.sessions;
+  return out;
 }
 
 // P1: all H2D classes share the one queue in B_bus/T(w).
 void shared_queue_sums_all_classes() {
   auto facts = scen_facts();
   facts.forced_resident_layers = 0;  // stream every dense layer
-  auto state = scen_state(3000, 1000, false);
+  auto scen = scen_state(3000, 1000, false);
+  auto& state = scen.state;
   const plan::WorkKey key = plan::make_single_key(512, 0);
   plan::SplitInput split;
   auto lays = plan::LayoutGenerator::layouts(facts, state, key, split);
@@ -244,7 +254,8 @@ void shared_queue_sums_all_classes() {
             near(*lays2.front().transfer_ms, *lay.transfer_ms),
         "T(w) is per-pass: 4 passes price like 1 pass at the same width");
   // Fresh context holds no pre-existing host KV: nothing to stage.
-  auto fresh_state = scen_state(0, 0, false);
+  auto fresh_scen = scen_state(0, 0, false);
+  auto& fresh_state = fresh_scen.state;
   const plan::WorkKey key3 = plan::make_single_key(512, 0);
   auto lays3 = plan::LayoutGenerator::layouts(facts, fresh_state, key3, split);
   const auto want_w = time.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_h2d,
@@ -253,7 +264,8 @@ void shared_queue_sums_all_classes() {
             near(*lays3.front().transfer_ms, want_w.ms),
         "fresh context stages no KV or copies: T(w) is weights alone");
   // Copies resident on device: no copy staging, same KV.
-  auto dev_state = scen_state(3000, 1000, true);
+  auto dev_scen = scen_state(3000, 1000, true);
+  auto& dev_state = dev_scen.state;
   auto lays4 = plan::LayoutGenerator::layouts(facts, dev_state, key, split);
   const double dev_h2d =
       4.0 * 4 * kMB + 4.0 * 2000.0 * 4096.0 + 4.0 * 8.0 * 512.0 * 4096.0;
@@ -295,9 +307,10 @@ void decode_layout_ranks_low_bit_copies() {
   const auto res_f = plan::decode_layout(facts, &rep);
   check(rep.ok && res_f.size() == 1 && res_f[0].copy_on_device && res_f[0].kv_device_positions == 0,
         "forced copy in keeps the whole copy, KV stays host");
-  // Solo weights-only: everything resident.
+  // Solo weights-only: everything resident (budget fits the KV chunk and the copy).
   facts.forced_copy_on_device.clear();
   facts.decode_solo_mode = plan::PlanFacts::DecodeSoloMode::weights_only;
+  facts.memory.vram_budget_bytes = 1 * kMB + 64 * 1024 + 64 * 1024;
   const auto res_w = plan::decode_layout(facts, &rep);
   check(rep.ok && res_w.size() == 1 && res_w[0].copy_on_device && res_w[0].kv_device_positions == 64,
         "solo weights-only forces copies and KV resident");
@@ -415,6 +428,7 @@ void bus_summary_balances() {
   st.has_host_kv_copy = true;
   st.host_kv_copy_bytes_per_pos = 16.0;
   st.refine_pairs_per_row = 8.0;
+  st.write_kv_to_host = true;  // prefill writes new KV to host: bidirectional pass
   st.stream_weight_bytes = double(1 << 20);
   baked.layer_static = {st};
   auto speed = plan::SpeedTable{};

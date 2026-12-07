@@ -617,6 +617,17 @@ BusPriceSummary summarize_bus_price(const PassPricer& pricer, const OffloadPlan&
   out.ram_mode = priced.ram_contention_mode;
   out.bidirectional_h2d_d2h = priced.bidirectional_h2d_d2h;
   out.assumes_free_bidirectional_overlap = priced.assumes_free_bidirectional_overlap;
+  // Queue vs compute finish from the traced events (mode-independent: under
+  // conservative_serialized all RAM users share one clock, so the direction
+  // clocks do not advance; the event ends are the observable finishes).
+  double ev_h2d_end = 0.0;
+  double ev_gpu_end = 0.0;
+  for (const auto& ev : priced.events) {
+    if (ev.device == Device::pcie_h2d) ev_h2d_end = std::max(ev_h2d_end, ev.end_ms);
+    if (ev.device == Device::gpu) ev_gpu_end = std::max(ev_gpu_end, ev.end_ms);
+  }
+  if (ev_h2d_end > 0.0) out.h2d_finish_ms = ev_h2d_end;
+  if (ev_gpu_end > 0.0) out.gpu_finish_ms = ev_gpu_end;
   out.layer_waits_ms.assign(size_t(std::max(0, n_layers)), 0.0);
   double compute_span_lo = 0.0;
   double compute_span_hi = 0.0;
