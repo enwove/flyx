@@ -563,7 +563,7 @@ void test_blocks() {
       // A prefill pass over several tiles of rows, of columns and of K, against the reference (the weights decoded
       // once for it), and the same bits for the rows of a shorter pass.
       {
-        const int R3 = 150;
+        const int R3 = 223;  // a 95-row tail for BM=128, and 31 for BM=64
         const Vec w2 = ops::to_vec(&view2);
         flyx_tensor_view dense = view2;
         dense.dtype = FLYX_DT_F64, dense.data = w2.data(), dense.nbytes = w2.size() * sizeof(double);
@@ -578,11 +578,11 @@ void test_blocks() {
           CK(cudaGetLastError());
           return down(dy3, size_t(rows) * N2);
         };
-        const Vec y150 = pass(R3);
-        expect(tag + "150 rows of a longer row", y150, want3, 2e-5);
+        const Vec yfull = pass(R3);
+        expect(tag + std::to_string(R3) + " rows of a longer row", yfull, want3, 2e-5);
         for (int rows : {17, 129})
-          expect(tag + std::to_string(rows) + " rows of it: the bits of 150", pass(rows),
-                 Vec(y150.begin(), y150.begin() + size_t(rows) * N2), 0);
+          expect(tag + std::to_string(rows) + " rows of it: the bits of the longer pass", pass(rows),
+                 Vec(yfull.begin(), yfull.begin() + size_t(rows) * N2), 0);
         BlockMat W8 = W2;
         W8.q8 = true;
         ops::linear_a8(x3.data(), R3, K2, &dense, N2, want3.data());
@@ -593,7 +593,7 @@ void test_blocks() {
           return down(dy3, size_t(rows) * N2);
         };
         const Vec y8 = pass8(R3);
-        expect(tag + "150 rows of a longer row, inputs in 8 bits", y8, want3, 2e-5);
+        expect(tag + std::to_string(R3) + " rows of a longer row, inputs in 8 bits", y8, want3, 2e-5);
         // Every compiled configuration, its runs of K in turn or side by side (their sums through the scratch, or with
         // no room there folded onto y in order), onto y or not: one set of bits.  For the table's runs (the bits of the
         // pass above), and for one, two and a run a window (other bits, by the same rules).
@@ -656,15 +656,39 @@ void test_blocks() {
           std::printf("  %-4s %sinputs in 8 bits, %s: the same bits from every configuration, in turn or side by "
                       "side\n", same8 ? "ok" : "FAIL", tag.c_str(), in_runs.c_str());
           g_fail += !same8;
-          if (want_runs) expect(tag + "150 rows, inputs in 8 bits, " + in_runs, base, want3, 2e-5);
-          expect(tag + "150 rows onto y, inputs in 8 bits, " + in_runs, acc8, want_acc, 2e-5);
+          if (want_runs) expect(tag + std::to_string(R3) + " rows, inputs in 8 bits, " + in_runs, base, want3, 2e-5);
+          expect(tag + std::to_string(R3) + " rows onto y, inputs in 8 bits, " + in_runs, acc8, want_acc, 2e-5);
           std::printf("  %-4s %sonto y, %s: the same bits from every configuration and spread\n",
                       same_acc ? "ok" : "FAIL", tag.c_str(), in_runs.c_str());
           g_fail += !same_acc;
         }
         for (int rows : {17, 129})
-          expect(tag + std::to_string(rows) + " rows of it, inputs in 8 bits: the bits of 150", pass8(rows),
+          expect(tag + std::to_string(rows) + " rows of it, inputs in 8 bits: the bits of the longer pass", pass8(rows),
                  Vec(y8.begin(), y8.begin() + size_t(rows) * N2), 0);
+        // At 640 rows every tile is full with either prompt configuration. In particular, row 64 is a
+        // one-row tail at 65, and is in a full tile at 128 and 640.
+        constexpr int aligned = 640;
+        const Vec xt = randv(size_t(aligned) * K2);
+        const Vec yt = randv(size_t(aligned) * N2);
+        float* dxt = up(xt);
+        float* dyt = dev<float>(yt.size());
+        const std::vector<float> residual(yt.begin(), yt.end());
+        for (bool accumulate : {false, true}) {
+          auto prompt = [&](int rows) {
+            CK(cudaMemcpy(dyt, residual.data(), yt.size() * sizeof(float), cudaMemcpyHostToDevice));
+            gemm_blocks(dxt, K2, W8, K2, dyt, N2, rows, accumulate, TL);
+            CK(cudaGetLastError());
+            return down(dyt, size_t(rows) * N2);
+          };
+          const Vec full = prompt(aligned);
+          for (int rows : {32, 33, 38, 64, 65, 96, 127, 128, 129, 150, 256, 257, 512, 513}) {
+            expect(tag + "q8 " + std::to_string(rows) + " rows, " + (accumulate ? "residual" : "overwrite") +
+                       ": the bits of 640",
+                   prompt(rows), Vec(full.begin(), full.begin() + size_t(rows) * N2), 0);
+          }
+        }
+        CK(cudaFree(dxt));
+        CK(cudaFree(dyt));
         CK(cudaFree(dx3));
         CK(cudaFree(dy3));
       }
