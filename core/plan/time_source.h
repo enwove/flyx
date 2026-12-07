@@ -12,7 +12,9 @@
 // the unit), so they carry no batch axis.
 #pragma once
 
+#include <cstdint>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -90,6 +92,18 @@ class TimeSource {
                       int query_ctx_lo, int query_ctx_hi, bool collect_basis = true,
                       std::vector<MeasuredTimeDiff>* diffs_out = nullptr, const std::string* scope_name = nullptr,
                       const std::string* cid = nullptr, std::optional<int> pass_pos = std::nullopt) const;
+
+  // Resolves a stable bucket index into scope_buckets_ for `(stage, cpu_threads)`
+  // once (e.g. at PlanPrices::build time) so subsequent stage_ms_by_bucket_index
+  // lookups skip hashing and dims comparisons completely while preserving L2/L3
+  // row-threshold tier selection across TimeSource copies/moves. Returns -1 if absent.
+  int32_t resolve_stage_bucket_index(const interfaces::WorkStage& stage, int cpu_threads) const noexcept;
+
+  StageBound stage_ms_by_bucket_index(
+      int32_t bucket_index, const interfaces::WorkStage& stage, double axis, int cpu_threads, int query_rows,
+      int query_ctx_lo, int query_ctx_hi, bool collect_basis = true,
+      std::vector<MeasuredTimeDiff>* diffs_out = nullptr, const std::string* scope_name = nullptr,
+      const std::string* cid = nullptr, std::optional<int> pass_pos = std::nullopt) const;
 
   // Raw copies inside a pass: direction (pcie_h2d/pcie_d2h) + host memory class.
   TransferBound pcie_transfer_ms(interfaces::WorkStage::Device direction, HostMemoryClass memory_class,
@@ -169,7 +183,14 @@ class TimeSource {
     HostMemoryClass mem_class = HostMemoryClass::pinned;
     size_t index = 0;
   };
+  struct CompositeBucketKey {
+    uint64_t hash = 0;
+    size_t bucket_idx = 0;
+  };
   void build_fast_index();
+  int32_t find_bucket_index_fields(std::string_view kernel, const interfaces::LayerDims& dims,
+                                   interfaces::WorkStage::Device device, flyx_dtype precision,
+                                   int cpu_threads, std::string_view extra_suffix = {}) const noexcept;
   const ScopeBucket* find_bucket_fields(const std::string& kernel, const interfaces::LayerDims& dims,
                                         interfaces::WorkStage::Device device, flyx_dtype precision,
                                         int cpu_threads) const;
@@ -178,11 +199,18 @@ class TimeSource {
                                        interfaces::WorkStage::Device device, flyx_dtype precision,
                                        int cpu_threads, int rows_hi) const;
   const ScopeBucket* pick_stage_bucket(const KernelScope& scope, int rows_hi) const;
+  StageBound stage_ms_from_bucket(const ScopeBucket* bucket, const interfaces::WorkStage& stage, double axis,
+                                  int cpu_threads, int query_rows, int query_ctx_lo, int query_ctx_hi,
+                                  bool collect_basis, std::vector<MeasuredTimeDiff>* diffs_out,
+                                  const std::string* scope_name, const std::string* cid,
+                                  std::optional<int> pass_pos) const;
 
   const SpeedTable* speed_ = nullptr;
   BatchKind kind_ = BatchKind::single;
   std::vector<LogicalMeasurementSeries> index_;
   std::vector<ScopeBucket> scope_buckets_;
+  // Sorted composite hash index over (kernel, LayerDims, device, precision) -> scope_buckets_ index.
+  std::vector<CompositeBucketKey> composite_sorted_;
   // O(1) lookup by kernel name into indices of scope_buckets_ (typically 1-2 entries per kernel).
   std::unordered_map<std::string, std::vector<size_t>> kernel_bucket_index_;
   std::vector<TransferSlot> transfer_slots_;

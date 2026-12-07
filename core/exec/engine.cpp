@@ -7150,7 +7150,8 @@ void Engine::step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult
   rec.hit = true;
   rec.no_plan_reason = "none";
   rec.optimality = plan::optimality_status_name(res.picked.optimality);
-  rec.implementation = res.prices->domain.plain_mode ? "plain" : "compiled";
+  rec.implementation =
+      scratch.picked_compiled ? "compiled" : (res.prices->domain.plain_mode ? "plain" : "compiled");
   rec.run_price_mode = scratch.picked_sampled ? "sampled" : "exact";
   rec.lookup_ns = res.lookup_ns;
   rec.steps_taken = scratch.steps_taken;
@@ -8306,6 +8307,7 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
       dom.ctx_max = std::max(1, winning_ctx_max);
       dom.collect_trace = !cur.plan_trace_path.empty();
       dom.plain_mode = true;
+      dom.compile_hot_decode = true;
 
       std::string build_missing;
       const auto t_build_start = std::chrono::steady_clock::now();
@@ -11130,13 +11132,14 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     single_dom.ctx_max = std::max(1, ctx_max_probe);
     single_dom.collect_trace = (step4_plan_trace_ && step4_plan_trace_->enabled());
     single_dom.plain_mode = true;
+    single_dom.compile_hot_decode = true;
 
     plan::PlanDomain fused_dom;
     fused_dom.kind = plan::BatchKind::fused_decode;
     fused_dom.rows_max = FLYX_MAX_ROWS;
     fused_dom.ctx_max = std::max(1, ctx_max_probe);
     fused_dom.collect_trace = single_dom.collect_trace;
-    fused_dom.plain_mode = true;
+    fused_dom.plain_mode = false;
 
     const auto buf_slots = new_planner_.table ? new_planner_.table->weight_buffer_slots() : req.buffer_count;
     plan::PassPricer single_pricer(runtime_baked, new_planner_speed_, plan::BatchKind::single, live_lw_into,

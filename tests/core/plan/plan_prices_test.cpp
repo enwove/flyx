@@ -11,11 +11,31 @@
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <new>
 #include <string>
 #include <vector>
 
 #include "core/plan/price.h"
 #include "core/plan/split_passes.h"
+
+namespace {
+
+thread_local bool g_track_heap_allocs = false;
+thread_local size_t g_heap_alloc_count = 0;
+
+}  // namespace
+
+void* operator new(std::size_t sz) {
+  if (g_track_heap_allocs) ++g_heap_alloc_count;
+  void* p = std::malloc(sz ? sz : 1);
+  if (!p) throw std::bad_alloc();
+  return p;
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void* operator new[](std::size_t sz) { return ::operator new(sz); }
+void operator delete[](void* p) noexcept { ::operator delete(p); }
+void operator delete[](void* p, std::size_t) noexcept { ::operator delete(p); }
 
 namespace {
 
@@ -1184,6 +1204,270 @@ void test_fused_refusals_zero_alloc_merge_and_joins() {
   }
 }
 
+// Item 6 regression & acceptance suite:
+// 1. Mixed-precision signature classes never collapse layers with distinct LayerDims byte sizes.
+// 2. compile_hot_decode=true under plain_mode=true matches compile_hot_decode=false bit-for-bit on decode
+//    while keeping prefill plain and reporting picked_compiled cleanly.
+// 3. FusedFastProfile handles GDN (kv_device_positions=0) + ATTN (kv_device_positions>0) + concurrent_ram_profiles.
+// 4. Equivalent split_runs geometry dedup across candidates yields bit-identical totals.
+// 5. pick_offload_plan executes with ZERO heap allocations across prefill, decode, and fused_decode.
+void test_item6_classes_hot_decode_fused_dedup_and_zero_alloc() {
+  SpeedTable st;
+  st.version = 101;
+  add_fixed_costs(st);
+  // Presence of shared RAM contention measurements must NOT disable GPU-serial compiled/class paths!
+  {
+    ConcurrentRamProfile prof;
+    prof.cpu_threads = 1;
+    prof.memory_class = HostMemoryClass::pinned;
+    prof.concurrent_cpu_bytes_per_ms = 1e6;
+    prof.concurrent_dma_h2d_bytes_per_ms = 1e6;
+    prof.concurrent_dma_d2h_bytes_per_ms = 1e6;
+    prof.sample_count = 2;
+    st.concurrent_ram_profiles.push_back(prof);
+  }
+
+  auto make_dims = [](bool is_attn, double extra_bytes) {
+    interfaces::LayerDims d;
+    d.hidden = 128;
+    d.inter = 256;
+    d.n_heads = 4;
+    d.n_kv = 2;
+    d.head_dim = 32;
+    d.recurrent = !is_attn;
+    if (is_attn) {
+      d.attn_qkv_bytes = 1e6 + extra_bytes;
+      d.attn_o_bytes = 5e5 + extra_bytes;
+    } else {
+      d.gdn_nk = 4;
+      d.gdn_nv = 8;
+      d.gdn_dk = 32;
+      d.gdn_dv = 32;
+      d.gdn_conv = 4;
+      d.gdn_proj_bytes = 1e6 + extra_bytes;
+      d.gdn_conv_bytes = 2e5;
+      d.gdn_out_bytes = 5e5;
+    }
+    d.dense_ffn_bytes = 2e6 + extra_bytes * 2.0;
+    return d;
+  };
+
+  // Layers 0 & 3: identical GDN bytes; Layer 1: different GDN bytes (mixed-precision); Layer 2: ATTN.
+  const std::vector<interfaces::LayerDims> ldims = {
+      make_dims(false, 0.0),
+      make_dims(false, 4096.0),
+      make_dims(true, 0.0),
+      make_dims(false, 0.0),
+  };
+
+  for (const auto& d : ldims) {
+    for (BatchKind bk : {BatchKind::single, BatchKind::fused_decode}) {
+      add_linear_gpu_series(st, d.recurrent ? "gdn_op" : "attn_qkv", d, bk, 1e-4, 1.0, 1e12, 0.05);
+      add_linear_gpu_series(st, "ffn_op", d, bk, 1e-4, 1.0, 1e12, 0.05);
+      if (!d.recurrent) {
+        add_linear_gpu_series(st, "attn_gpu_k", d, bk, 5e-4, 1.0, 1e12, 0.02);
+      }
+    }
+  }
+
+  BakedState baked;
+  baked.residency.resize(4);
+  baked.layer_static.resize(4);
+  for (int l = 0; l < 4; ++l) {
+    baked.residency[size_t(l)].dense_on_device = true;
+    baked.residency[size_t(l)].kv_device_positions = (l == 2) ? 256 : 0;
+    baked.layer_static[size_t(l)].kv_bytes_per_pos = (l == 2) ? 1024.0 : 0.0;
+  }
+  baked.session_kv_layouts.push_back({0, 0, 256, 0});
+  baked.shared_row_buffers = 64;
+  baked.split_rules.max_rows = 256;
+  baked.split_rules.align = 32;
+
+  LayerWorkIntoFn lw_into = [ldims](int layer, const interfaces::LayerWorkInput& in, interfaces::LayerWork& out,
+                                    std::vector<interfaces::WorkStage>* pool) -> bool {
+    const auto& d = ldims[size_t(layer)];
+    for (auto& s : out.stages) {
+      if (pool) pool->push_back(std::move(s));
+    }
+    out.stages.clear();
+    out.layer_index = layer;
+    out.valid = true;
+    out.gpu_attention_pairs = 0.0;
+    out.cpu_attention_pairs = 0.0;
+    auto push_st = [&](const char* sid, const char* kern, interfaces::WorkStage::WorkAxis ax, double val) {
+      if (pool && !pool->empty()) {
+        out.stages.push_back(std::move(pool->back()));
+        pool->pop_back();
+      } else {
+        out.stages.emplace_back();
+        out.stages.back().stage_id.reserve(31);
+        out.stages.back().kernel.reserve(31);
+        out.stages.back().depends_on.reserve(4);
+      }
+      auto& ws = out.stages.back();
+      ws.stage_id.assign(sid);
+      ws.kernel.assign(kern);
+      ws.device = interfaces::WorkStage::Device::gpu;
+      ws.precision = FLYX_DT_BF16;
+      ws.dims = d;
+      ws.work_axis = ax;
+      ws.flops = (ax == interfaces::WorkStage::WorkAxis::bytes) ? 0.0 : val;
+      ws.bytes = (ax == interfaces::WorkStage::WorkAxis::bytes) ? val : 1024.0;
+      ws.depends_on.clear();
+      ws.pinned_host = true;
+      ws.needs_copy_start = false;
+      ws.needs_sync = false;
+      ws.waits_for_weight_buffer = false;
+      ws.releases_weight_buffer = false;
+      ws.needs_host_bounce = false;
+      ws.is_head_last_only = false;
+      ws.is_expert_hold_upload = false;
+      ws.releases_expert_hold = false;
+      ws.is_weight_upload_group = false;
+      ws.reads_prior_pass_kv = false;
+      ws.writes_kv_for_next_pass = false;
+    };
+    const int r = in.shape.rows;
+    if (d.recurrent) {
+      push_st("gdn_qkv", "gdn_op", interfaces::WorkStage::WorkAxis::flops, 100.0 * r + d.gdn_proj_bytes * 1e-3);
+      push_st("ffn", "ffn_op", interfaces::WorkStage::WorkAxis::flops, 150.0 * r);
+    } else {
+      double pairs = 0.0;
+      if (in.shape.fused_request_count > 0) {
+        for (int i = 0; i < in.shape.fused_request_count; ++i) {
+          const auto& fr = in.shape.fused_requests[size_t(i)];
+          for (int k = 0; k < fr.rows; ++k) pairs += double(fr.context_pos + k + 1);
+        }
+      } else {
+        for (int k = 0; k < r; ++k) pairs += double(in.shape.context_pos + k + 1);
+      }
+      out.gpu_attention_pairs = pairs;
+      push_st("attn_qkv", "attn_qkv", interfaces::WorkStage::WorkAxis::flops, 100.0 * r);
+      push_st("attn_gpu", "attn_gpu_k", interfaces::WorkStage::WorkAxis::attention_work, pairs * 64.0);
+      push_st("ffn", "ffn_op", interfaces::WorkStage::WorkAxis::flops, 150.0 * r);
+    }
+    return true;
+  };
+
+  PassPricer single_pricer(baked, st, BatchKind::single, lw_into, 1);
+  TimeSource single_ts(st, BatchKind::single);
+  MoveCost single_moves(single_ts);
+
+  std::vector<OffloadPlan> cands = {
+      make_plan(0, 32), make_plan(0, 64), make_plan(0, 128), make_plan(0, 256),
+  };
+
+  PlanDomain dom_item6{BatchKind::single, 256, 256, false};
+  dom_item6.plain_mode = true;
+  dom_item6.compile_hot_decode = true;
+
+  PlanDomain dom_pure_plain = dom_item6;
+  dom_pure_plain.compile_hot_decode = false;
+
+  std::string missing;
+  auto pp_fast = PlanPrices::build(dom_item6, cands, single_pricer, single_moves, choose, &missing, "item6");
+  auto pp_ref = PlanPrices::build(dom_pure_plain, cands, single_pricer, single_moves, choose, &missing, "ref");
+  check(pp_fast.has_value() && pp_fast->valid, "item6 single build succeeds (" + missing + ")");
+  check(pp_ref.has_value() && pp_ref->valid, "pure plain build succeeds");
+  if (!pp_fast || !pp_ref) return;
+
+  // Mixed-precision check: layers {0, 3} merge (count=2), layer 1 (diff bytes) & layer 2 (ATTN) stay separate -> 3 classes!
+  const auto& classes = pp_fast->programs[0].classes;
+  check(classes.size() == 3, "mixed-precision separates differing byte layers (expected 3 classes, got " +
+                                 std::to_string(classes.size()) + ")");
+  const auto& ltc = pp_fast->programs[0].layer_signature_class;
+  check(ltc.size() == 4 && ltc[0] == ltc[3] && ltc[0] != ltc[1] && ltc[0] != ltc[2] && ltc[1] != ltc[2],
+        "layers [0,3] share class while layer 1 (diff bytes) and layer 2 (attn) stay distinct");
+
+  PickScratch sc_f, sc_r;
+  pp_fast->init_scratch(sc_f);
+  pp_ref->init_scratch(sc_r);
+  SplitInput si;
+  si.rules = baked.split_rules;
+
+  // Warmup once so internal scratch pools reach steady capacity.
+  (void)pick_offload_plan(*pp_fast, make_single_key(1, 44), si, sc_f);
+  (void)pick_offload_plan(*pp_fast, make_single_key(18, 0), si, sc_f);
+  (void)pick_offload_plan(*pp_fast, make_single_key(224, 0), si, sc_f);
+
+  // Decode parity + compiled flag + zero-alloc check (align=32!)
+  g_heap_alloc_count = 0;
+  g_track_heap_allocs = true;
+  auto pk_dec_f = pick_offload_plan(*pp_fast, make_single_key(1, 44), si, sc_f);
+  const size_t dec_allocs = g_heap_alloc_count;
+  g_track_heap_allocs = false;
+  auto pk_dec_r = pick_offload_plan(*pp_ref, make_single_key(1, 44), si, sc_r);
+  check(pk_dec_f.plan && pk_dec_r.plan, "decode(1,44) picks valid plan");
+  check(sc_f.picked_compiled, "item6 decode uses compiled hot_decode_profile");
+  check(!sc_r.picked_compiled, "pure plain decode reports plain");
+  check(near(sc_f.picked_total_ms, sc_r.picked_total_ms, 1e-12) &&
+            pk_dec_f.plan->rows_per_pass == pk_dec_r.plan->rows_per_pass,
+        "item6 decode matches pure plain bit-for-bit");
+  check(dec_allocs == 0, "item6 decode performs 0 heap allocations (got " + std::to_string(dec_allocs) + ")");
+
+  // Short prefill (rows=18): all candidates fit in 1 pass (w=32..256), dedup reuses price across candidates, 0 allocs!
+  g_heap_alloc_count = 0;
+  g_track_heap_allocs = true;
+  auto pk_short_f = pick_offload_plan(*pp_fast, make_single_key(18, 0), si, sc_f);
+  const size_t short_allocs = g_heap_alloc_count;
+  g_track_heap_allocs = false;
+  auto pk_short_r = pick_offload_plan(*pp_ref, make_single_key(18, 0), si, sc_r);
+  check(pk_short_f.plan && pk_short_r.plan, "short prefill(18,0) picks valid plan");
+  check(!sc_f.picked_compiled, "item6 prefill(18,0) stays plain (non-decode width)");
+  check(near(sc_f.picked_total_ms, sc_r.picked_total_ms, 1e-12), "short prefill matches pure plain");
+  check(short_allocs == 0, "short prefill performs 0 heap allocations (got " + std::to_string(short_allocs) + ")");
+  for (size_t ei = 0; ei < sc_f.evaluated.size() && ei < sc_r.evaluated.size(); ++ei) {
+    check(near(sc_f.evaluated[ei].pass_ms, sc_r.evaluated[ei].pass_ms, 1e-12),
+          "dedup candidate[" + std::to_string(ei) + "] matches reference pass_ms");
+  }
+
+  // Multi-pass prefill (rows=224): zero heap allocs & parity!
+  g_heap_alloc_count = 0;
+  g_track_heap_allocs = true;
+  auto pk_wide_f = pick_offload_plan(*pp_fast, make_single_key(224, 0), si, sc_f);
+  const size_t wide_allocs = g_heap_alloc_count;
+  g_track_heap_allocs = false;
+  auto pk_wide_r = pick_offload_plan(*pp_ref, make_single_key(224, 0), si, sc_r);
+  check(pk_wide_f.plan && pk_wide_r.plan && near(sc_f.picked_total_ms, sc_r.picked_total_ms, 1e-12),
+        "wide prefill(224,0) matches pure plain");
+  check(wide_allocs == 0, "wide prefill performs 0 heap allocations (got " + std::to_string(wide_allocs) + ")");
+
+  // Fused decode with GDN (kv=0) + ATTN (kv=256) + concurrent_ram_profiles: fast profile active, exact parity, 0 allocs!
+  PassPricer fused_pricer(baked, st, BatchKind::fused_decode, lw_into, 1);
+  TimeSource fused_ts(st, BatchKind::fused_decode);
+  MoveCost fused_moves(fused_ts);
+  std::vector<OffloadPlan> fcands = {make_plan(0, 1), make_plan(0, 2), make_plan(0, 4)};
+  PlanDomain fdom{BatchKind::fused_decode, FLYX_MAX_ROWS, 256, false};
+  fdom.plain_mode = false;
+  PlanDomain fdom_plain = fdom;
+  fdom_plain.plain_mode = true;
+  auto pp_ffast = PlanPrices::build(fdom, fcands, fused_pricer, fused_moves, choose, &missing, "ff");
+  auto pp_fplain = PlanPrices::build(fdom_plain, fcands, fused_pricer, fused_moves, choose, &missing, "fp");
+  check(pp_ffast.has_value() && pp_ffast->valid && pp_fplain.has_value() && pp_fplain->valid,
+        "fused_decode builds cleanly");
+  if (pp_ffast && pp_fplain) {
+    check(!pp_ffast->fused_stay_by_rows[4].empty() && pp_ffast->fused_stay_by_rows[4][0].fast.valid &&
+              pp_ffast->fused_stay_by_rows[4][0].fast.attn_terms.size() == 1,
+          "FusedFastProfile compiles ATTN term despite GDN kv=0 layers and concurrent_ram_profiles");
+    PickScratch fsc_f, fsc_p;
+    pp_ffast->init_scratch(fsc_f);
+    pp_fplain->init_scratch(fsc_p);
+    const RequestShape freq[2] = {{20, 2, 0}, {80, 2, 0}};
+    const WorkKey fwk = make_work_key(std::span<const RequestShape>(freq, 2));
+    (void)pick_offload_plan(*pp_ffast, fwk, fsc_f);
+    g_heap_alloc_count = 0;
+    g_track_heap_allocs = true;
+    auto pk_ff = pick_offload_plan(*pp_ffast, fwk, fsc_f);
+    const size_t fused_allocs = g_heap_alloc_count;
+    g_track_heap_allocs = false;
+    auto pk_fp = pick_offload_plan(*pp_fplain, fwk, fsc_p);
+    check(pk_ff.plan && pk_fp.plan && fsc_f.picked_compiled &&
+              near(fsc_f.picked_total_ms, fsc_p.picked_total_ms, 1e-12),
+          "compiled fused_decode matches plain fused_decode bit-for-bit");
+    check(fused_allocs == 0, "compiled fused_decode performs 0 heap allocations (got " + std::to_string(fused_allocs) + ")");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1196,6 +1480,7 @@ int main() {
   test_missing_non_anchor_tail();
   test_two_rule_non_extrapolation();
   test_fused_refusals_zero_alloc_merge_and_joins();
+  test_item6_classes_hot_decode_fused_dedup_and_zero_alloc();
 
   std::cout << "plan_prices_test: " << g_checks << " checks, " << g_fails << " failures\n";
   return g_fails == 0 ? 0 : 1;

@@ -5,9 +5,74 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 
 namespace flyx::plan {
 namespace {
+
+uint64_t fnv1a_mix(uint64_t h, uint64_t v) noexcept {
+  h ^= v;
+  return h * 1099511628211ull;
+}
+
+uint64_t hash_double_norm(uint64_t h, double d) noexcept {
+  if (d == 0.0) d = 0.0;  // normalize -0.0
+  uint64_t u = 0;
+  std::memcpy(&u, &d, sizeof(u));
+  return fnv1a_mix(h, u);
+}
+
+uint64_t hash_scope_fields(std::string_view kernel, const interfaces::LayerDims& d,
+                           interfaces::WorkStage::Device device, flyx_dtype precision,
+                           std::string_view extra_suffix = {}) noexcept {
+  uint64_t h = 14695981039346656037ull;
+  for (unsigned char c : kernel) h = fnv1a_mix(h, c);
+  for (unsigned char c : extra_suffix) h = fnv1a_mix(h, c);
+  h = fnv1a_mix(h, uint64_t(static_cast<int>(device)));
+  h = fnv1a_mix(h, uint64_t(static_cast<int>(precision)));
+  h = fnv1a_mix(h, uint64_t(d.hidden));
+  h = fnv1a_mix(h, uint64_t(d.inter));
+  h = fnv1a_mix(h, uint64_t(d.n_heads));
+  h = fnv1a_mix(h, uint64_t(d.n_kv));
+  h = fnv1a_mix(h, uint64_t(d.head_dim));
+  h = fnv1a_mix(h, uint64_t(d.sliding_window));
+  h = fnv1a_mix(h, uint64_t(d.attn_gate));
+  h = fnv1a_mix(h, uint64_t(d.qsa_sink));
+  h = fnv1a_mix(h, uint64_t(d.qsa_keep));
+  h = fnv1a_mix(h, uint64_t(d.qsa_group));
+  h = fnv1a_mix(h, uint64_t(d.qsa_index_heads));
+  h = fnv1a_mix(h, uint64_t(d.qsa_index_dim));
+  h = fnv1a_mix(h, uint64_t(d.recurrent ? 1 : 0));
+  h = fnv1a_mix(h, uint64_t(d.gdn_nk));
+  h = fnv1a_mix(h, uint64_t(d.gdn_nv));
+  h = fnv1a_mix(h, uint64_t(d.gdn_dk));
+  h = fnv1a_mix(h, uint64_t(d.gdn_dv));
+  h = fnv1a_mix(h, uint64_t(d.gdn_conv));
+  h = fnv1a_mix(h, uint64_t(d.n_experts));
+  h = fnv1a_mix(h, uint64_t(d.top_k));
+  h = fnv1a_mix(h, uint64_t(d.expert_inter));
+  h = fnv1a_mix(h, uint64_t(d.shared_inter));
+  h = fnv1a_mix(h, uint64_t(d.hc ? 1 : 0));
+  h = fnv1a_mix(h, uint64_t(d.hc_streams));
+  h = fnv1a_mix(h, uint64_t(d.hc_rank));
+  h = fnv1a_mix(h, uint64_t(d.hc_wide));
+  h = fnv1a_mix(h, uint64_t(d.has_ple ? 1 : 0));
+  h = fnv1a_mix(h, uint64_t(d.ple_embed));
+  h = hash_double_norm(h, d.ple_table_row_bytes);
+  h = hash_double_norm(h, d.attn_qkv_bytes);
+  h = hash_double_norm(h, d.attn_o_bytes);
+  h = hash_double_norm(h, d.attn_index_bytes);
+  h = hash_double_norm(h, d.dense_ffn_bytes);
+  h = hash_double_norm(h, d.moe_router_bytes);
+  h = hash_double_norm(h, d.moe_expert_one_bytes);
+  h = hash_double_norm(h, d.moe_shared_bytes);
+  h = hash_double_norm(h, d.gdn_proj_bytes);
+  h = hash_double_norm(h, d.gdn_conv_bytes);
+  h = hash_double_norm(h, d.gdn_out_bytes);
+  h = hash_double_norm(h, d.hc_mix_bytes);
+  h = hash_double_norm(h, d.ple_bytes);
+  return h;
+}
 
 std::string scope_text(const KernelScope& scope, double axis) {
   char buf[256];
@@ -273,6 +338,7 @@ std::vector<MeasuredStageSample> filter_blocks_for_kind(const SpeedTable& speed,
 
 void TimeSource::build_fast_index() {
   scope_buckets_.clear();
+  composite_sorted_.clear();
   kernel_bucket_index_.clear();
   transfer_slots_.clear();
   for (size_t i = 0; i < index_.size(); ++i) {
@@ -374,24 +440,47 @@ void TimeSource::build_fast_index() {
     }
   }
   for (size_t i = 0; i < scope_buckets_.size(); ++i) {
-    kernel_bucket_index_[scope_buckets_[i].scope.kernel].push_back(i);
+    const auto& sc = scope_buckets_[i].scope;
+    kernel_bucket_index_[sc.kernel].push_back(i);
+    composite_sorted_.push_back(CompositeBucketKey{hash_scope_fields(sc.kernel, sc.dims, sc.device, sc.precision), i});
   }
+  std::sort(composite_sorted_.begin(), composite_sorted_.end(),
+            [](const CompositeBucketKey& a, const CompositeBucketKey& b) {
+              return a.hash != b.hash ? a.hash < b.hash : a.bucket_idx < b.bucket_idx;
+            });
+}
+
+int32_t TimeSource::find_bucket_index_fields(std::string_view kernel, const interfaces::LayerDims& dims,
+                                             interfaces::WorkStage::Device device, flyx_dtype precision,
+                                             int cpu_threads, std::string_view extra_suffix) const noexcept {
+  if (composite_sorted_.empty() || kernel.empty()) return -1;
+  const uint64_t h = hash_scope_fields(kernel, dims, device, precision, extra_suffix);
+  auto it = std::lower_bound(composite_sorted_.begin(), composite_sorted_.end(), h,
+                             [](const CompositeBucketKey& e, uint64_t key) { return e.hash < key; });
+  for (; it != composite_sorted_.end() && it->hash == h; ++it) {
+    const auto& b = scope_buckets_[it->bucket_idx];
+    if (b.scope.device != device || b.scope.precision != precision) continue;
+    if (device == interfaces::WorkStage::Device::cpu && b.scope.cpu_threads != cpu_threads) continue;
+    if (extra_suffix.empty()) {
+      if (b.scope.kernel != kernel) continue;
+    } else {
+      if (b.scope.kernel.size() != kernel.size() + extra_suffix.size() ||
+          b.scope.kernel.compare(0, kernel.size(), kernel) != 0 ||
+          b.scope.kernel.compare(kernel.size(), extra_suffix.size(), extra_suffix) != 0) {
+        continue;
+      }
+    }
+    if (b.scope.dims == dims) return int32_t(it->bucket_idx);
+  }
+  return -1;
 }
 
 const TimeSource::ScopeBucket* TimeSource::find_bucket_fields(const std::string& kernel,
                                                               const interfaces::LayerDims& dims,
                                                               interfaces::WorkStage::Device device,
                                                               flyx_dtype precision, int cpu_threads) const {
-  auto it = kernel_bucket_index_.find(kernel);
-  if (it == kernel_bucket_index_.end()) return nullptr;
-  for (size_t idx : it->second) {
-    const auto& b = scope_buckets_[idx];
-    if (b.scope.device == device && b.scope.precision == precision && b.scope.dims == dims &&
-        (device != interfaces::WorkStage::Device::cpu || b.scope.cpu_threads == cpu_threads)) {
-      return &b;
-    }
-  }
-  return nullptr;
+  const int32_t idx = find_bucket_index_fields(kernel, dims, device, precision, cpu_threads);
+  return idx >= 0 ? &scope_buckets_[size_t(idx)] : nullptr;
 }
 
 const TimeSource::ScopeBucket* TimeSource::find_bucket(const KernelScope& scope) const {
@@ -414,20 +503,23 @@ const TimeSource::ScopeBucket* TimeSource::pick_stage_bucket(const std::string& 
     }
     return main_bucket;
   }
-  const char* want_suf = (device == interfaces::WorkStage::Device::cpu) ? "_l3" : "_l2";
-  for (const auto& b : scope_buckets_) {
-    if (b.scope.device == device && b.scope.precision == precision && b.scope.dims == dims &&
-        (device != interfaces::WorkStage::Device::cpu || b.scope.cpu_threads == cpu_threads) &&
-        b.scope.kernel.size() == kernel.size() + 3 && b.scope.kernel.compare(0, kernel.size(), kernel) == 0 &&
-        b.scope.kernel.compare(kernel.size(), 3, want_suf) == 0) {
-      return &b;
-    }
-  }
-  return nullptr;
+  const std::string_view want_suf = (device == interfaces::WorkStage::Device::cpu) ? "_l3" : "_l2";
+  const int32_t fb_idx = find_bucket_index_fields(kernel, dims, device, precision, cpu_threads, want_suf);
+  return fb_idx >= 0 ? &scope_buckets_[size_t(fb_idx)] : nullptr;
 }
 
 const TimeSource::ScopeBucket* TimeSource::pick_stage_bucket(const KernelScope& scope, int rows_hi) const {
   return pick_stage_bucket(scope.kernel, scope.dims, scope.device, scope.precision, scope.cpu_threads, rows_hi);
+}
+
+int32_t TimeSource::resolve_stage_bucket_index(const interfaces::WorkStage& stage, int cpu_threads) const noexcept {
+  if (stage.kernel.empty()) return -1;
+  const int32_t main_idx =
+      find_bucket_index_fields(stage.kernel, stage.dims, stage.device, stage.precision, cpu_threads);
+  if (main_idx >= 0) return main_idx;
+  const std::string_view want_suf =
+      (stage.device == interfaces::WorkStage::Device::cpu) ? std::string_view("_l3") : std::string_view("_l2");
+  return find_bucket_index_fields(stage.kernel, stage.dims, stage.device, stage.precision, cpu_threads, want_suf);
 }
 
 TimeSource::TimeSource(const SpeedTable& speed, BatchKind kind) : speed_(&speed), kind_(kind) {
@@ -471,20 +563,47 @@ StageBound TimeSource::stage_ms(const interfaces::WorkStage& stage, double axis,
                                 int query_ctx_lo, int query_ctx_hi, bool collect_basis,
                                 std::vector<MeasuredTimeDiff>* diffs_out, const std::string* scope_name,
                                 const std::string* cid, std::optional<int> pass_pos) const {
+  if (!(axis > 0) || !std::isfinite(axis) || stage.kernel.empty()) {
+    return stage_ms_from_bucket(nullptr, stage, axis, cpu_threads, query_rows, query_ctx_lo, query_ctx_hi,
+                                collect_basis, diffs_out, scope_name, cid, pass_pos);
+  }
+  const ScopeBucket* bucket =
+      pick_stage_bucket(stage.kernel, stage.dims, stage.device, stage.precision, cpu_threads, query_rows);
+  return stage_ms_from_bucket(bucket, stage, axis, cpu_threads, query_rows, query_ctx_lo, query_ctx_hi,
+                              collect_basis, diffs_out, scope_name, cid, pass_pos);
+}
+
+StageBound TimeSource::stage_ms_by_bucket_index(
+    int32_t bucket_index, const interfaces::WorkStage& stage, double axis, int cpu_threads, int query_rows,
+    int query_ctx_lo, int query_ctx_hi, bool collect_basis, std::vector<MeasuredTimeDiff>* diffs_out,
+    const std::string* scope_name, const std::string* cid, std::optional<int> pass_pos) const {
+  const ScopeBucket* bucket = nullptr;
+  if (bucket_index >= 0 && size_t(bucket_index) < scope_buckets_.size()) {
+    bucket = &scope_buckets_[size_t(bucket_index)];
+    const int cache_idx =
+        (stage.device == interfaces::WorkStage::Device::cpu) ? bucket->l3_bucket_idx : bucket->l2_bucket_idx;
+    const int cache_max =
+        (stage.device == interfaces::WorkStage::Device::cpu) ? bucket->l3_max_rows : bucket->l2_max_rows;
+    if (cache_idx >= 0 && size_t(cache_idx) < scope_buckets_.size() && query_rows <= cache_max) {
+      bucket = &scope_buckets_[size_t(cache_idx)];
+    }
+  }
+  return stage_ms_from_bucket(bucket, stage, axis, cpu_threads, query_rows, query_ctx_lo, query_ctx_hi,
+                              collect_basis, diffs_out, scope_name, cid, pass_pos);
+}
+
+StageBound TimeSource::stage_ms_from_bucket(const ScopeBucket* bucket, const interfaces::WorkStage& stage, double axis,
+                                            int cpu_threads, int query_rows, int query_ctx_lo, int query_ctx_hi,
+                                            bool collect_basis, std::vector<MeasuredTimeDiff>* diffs_out,
+                                            const std::string* scope_name, const std::string* cid,
+                                            std::optional<int> pass_pos) const {
   StageBound out;
   if (!(axis > 0) || !std::isfinite(axis)) {
     const KernelScope ks{stage.kernel, stage.dims, stage.device, stage.precision, cpu_threads};
     out.missing = "unmeasured scope: non-positive or non-finite work axis (" + scope_text(ks, axis) + ")";
     return out;
   }
-  if (stage.kernel.empty()) {
-    const KernelScope ks{stage.kernel, stage.dims, stage.device, stage.precision, cpu_threads};
-    out.missing = "unmeasured scope: stage " + scope_text(ks, axis);
-    return out;
-  }
-  const ScopeBucket* bucket =
-      pick_stage_bucket(stage.kernel, stage.dims, stage.device, stage.precision, cpu_threads, query_rows);
-  if (!bucket) {
+  if (stage.kernel.empty() || !bucket) {
     const KernelScope ks{stage.kernel, stage.dims, stage.device, stage.precision, cpu_threads};
     out.missing = "unmeasured scope: stage " + scope_text(ks, axis);
     return out;

@@ -2220,6 +2220,163 @@ void executor_model_e_shared_ram_concurrent_cpu_dma() {
   }
 }
 
+void cached_layout_mixed_precision_embed_head_and_moe() {
+  // 5 layers: embed(0), GDN(1), ATTN(2), MoE(3) with 2 resident, MoE(4) with 1 resident, head(5).
+  interfaces::LayerDims d_emb = dims();
+  d_emb.hidden = 128;
+  d_emb.inter = 0;
+
+  interfaces::LayerDims d_att = dims();
+  d_att.hidden = 128;
+  d_att.attn_qkv_bytes = 5e5;
+
+  interfaces::LayerDims d_moe = dims();
+  d_moe.hidden = 128;
+  d_moe.n_experts = 4;
+  d_moe.top_k = 1;
+  d_moe.expert_inter = 128;
+
+  interfaces::LayerDims d_head = dims();
+  d_head.hidden = 128;
+  d_head.inter = 256;
+
+  plan::SpeedTable sp;
+  sp.version = 3;
+  std::string diag;
+  auto add_op = [&](const std::string& kern, const interfaces::LayerDims& d, double base_ms, double slope) {
+    plan::MeasurementSeries s;
+    s.varies = plan::MeasurementSeries::Varies::rows;
+    s.device = interfaces::WorkStage::Device::gpu;
+    s.precision = FLYX_DT_BF16;
+    s.kernel = kern;
+    s.dims = d;
+    s.cpu_threads = 4;
+    s.context_independent = true;
+    for (double w : {1.0, 1e9}) {
+      plan::MeasurementSeries::Point pt;
+      pt.rows = (w < 10.0) ? 1 : 256;
+      pt.work = w;
+      pt.min_ms = base_ms + slope * w;
+      pt.max_ms = pt.min_ms;
+      pt.sample_count = 2;
+      s.points.push_back(pt);
+    }
+    check(plan::insert_measurement_series(sp, s, &diag), "insert " + kern + ": " + diag);
+  };
+  add_op("emb_gpu", d_emb, 0.05, 1e-4);
+  add_op("att_gpu", d_att, 0.02, 5e-4);
+  add_op("moe_hot", d_moe, 0.04, 1e-4);
+  add_op("head_gpu", d_head, 0.03, 1e-4);
+
+  plan::BakedState bk;
+  bk.residency.resize(6);
+  bk.layer_static.resize(6);
+  bk.residency[0].dense_on_device = true;  // embed
+  bk.residency[1].dense_on_device = true;  // embed clone (same kind/dims)
+  bk.residency[2].dense_on_device = true;
+  bk.residency[2].kv_device_positions = 128;  // ATTN
+  bk.residency[3].dense_on_device = true;
+  bk.residency[3].resident_experts = 2;     // MoE with 2 experts
+  bk.layer_static[3].experts = 4;
+  bk.layer_static[3].top_k = 1;
+  bk.residency[4].dense_on_device = true;
+  bk.residency[4].resident_experts = 1;     // MoE with 1 expert -> distinct class!
+  bk.layer_static[4].experts = 4;
+  bk.layer_static[4].top_k = 1;
+  bk.residency[5].dense_on_device = true;  // head (0 stages on non-final pass, 1 stage on context_pos >= 16)
+  bk.cpu_threads = 4;
+
+  auto lw_into = [&](int layer, const interfaces::LayerWorkInput& in, interfaces::LayerWork& out,
+                     std::vector<interfaces::WorkStage>* pool) -> bool {
+    for (auto& s : out.stages) {
+      if (pool) pool->push_back(std::move(s));
+    }
+    out.stages.clear();
+    out.layer_index = layer;
+    out.valid = true;
+    out.gpu_attention_pairs = 0.0;
+    out.cpu_attention_pairs = 0.0;
+    auto push_st = [&](const char* sid, const char* kern, const interfaces::LayerDims& d,
+                       interfaces::WorkStage::WorkAxis ax, double val, bool reads_kv = false) {
+      interfaces::WorkStage ws;
+      ws.stage_id = sid;
+      ws.kernel = kern;
+      ws.device = interfaces::WorkStage::Device::gpu;
+      ws.precision = FLYX_DT_BF16;
+      ws.dims = d;
+      ws.work_axis = ax;
+      ws.reads_prior_pass_kv = reads_kv;
+      ws.flops = (ax == interfaces::WorkStage::WorkAxis::bytes) ? 0.0 : val;
+      ws.bytes = (ax == interfaces::WorkStage::WorkAxis::bytes) ? val : 64.0;
+      out.stages.push_back(std::move(ws));
+    };
+    const int r = in.shape.rows;
+    if (layer == 0) {
+      // Embed layer.
+      push_st("embed", "emb_gpu", d_emb, interfaces::WorkStage::WorkAxis::flops, 50.0 * r);
+    } else if (layer == 1) {
+      // Non-final prefill head layer: valid LayerWork with empty stages (runs 0 rows).
+    } else if (layer == 2) {
+      double pairs = 0.0;
+      for (int k = 0; k < r; ++k) pairs += double(in.shape.context_pos + k + 1);
+      out.gpu_attention_pairs = pairs;
+      push_st("attn_gpu", "att_gpu", d_att, interfaces::WorkStage::WorkAxis::attention_work, pairs * 32.0,
+              /*reads_kv=*/true);
+    } else if (layer == 3 || layer == 4) {
+      const double hot = in.scalar_experts ? in.scalar_experts->hot_rows : double(r);
+      push_st("moe_gpu", "moe_hot", d_moe, interfaces::WorkStage::WorkAxis::flops, 40.0 * hot + 1.0);
+    } else if (layer == 5) {
+      push_st("head", "head_gpu", d_head, interfaces::WorkStage::WorkAxis::flops, 100.0);
+    }
+    return true;
+  };
+
+  plan::OffloadPlan p;
+  p.rows_per_pass = 32;
+  p.experts_per_layer = 2;
+  plan::PassPricer pr(bk, sp, plan::BatchKind::single, lw_into, 1);
+
+  std::vector<interfaces::LayerPlacementInput> lins(6);
+  for (int l = 0; l < 6; ++l) lins[size_t(l)] = pr.resolved_layer_input(p, l);
+  // Heterogeneous MoE residency across layers 3 and 4:
+  lins[3].gpu_experts = {0, 1};
+  lins[3].cold_expert_indices = {2, 3};
+  lins[4].gpu_experts = {0};
+  lins[4].cold_expert_indices = {1, 2, 3};
+  std::vector<interfaces::LayerWork> lw1, lww;
+  pr.build_single_pass_work(p, {0, 1, plan::WorkPhase::decode, 0, {}}, nullptr, lw1, nullptr, nullptr);
+  pr.build_single_pass_work(p, {0, 8, plan::WorkPhase::prefill, 0, {}}, nullptr, lww, nullptr, nullptr);
+
+  plan::CachedProgramLayout layout;
+  const std::string pkey = plan::make_placement_id(p);
+  check(pr.build_cached_program_layout(p, lins, pkey, lw1, lww, layout, 8), "cached layout builds");
+  // Embed(0), empty head(1), ATTN(2), MoE(3 with 2 experts), MoE(4 with 1 expert), head(5) => 6 classes!
+  check(layout.classes.size() == 6,
+        "embed/empty-head/ATTN/heterogeneous-MoE/head yield 6 distinct classes (got " +
+            std::to_string(layout.classes.size()) + ")");
+  check(layout.layer_to_class[0] != layout.layer_to_class[1] && layout.layer_to_class[1] != layout.layer_to_class[5],
+        "embed, empty head, and active head stay distinct");
+  check(layout.layer_to_class[3] != layout.layer_to_class[4], "heterogeneous MoE residencies stay distinct");
+  check(layout.classes[size_t(layout.layer_to_class[2])].ctx_attn_affine_only,
+        "ATTN class flagged ctx_attn_affine_only");
+
+  plan::PassPricerScratch sc_cached, sc_full;
+  sc_cached.reserve(1, 6, 4, 8, 1);
+  sc_full.reserve(1, 6, 4, 8, 1);
+  for (int c : {0, 8, 16, 32}) {
+    plan::PassShape ps{c, 8, plan::WorkPhase::prefill, 0, {}};
+    const auto a = pr.passes_time(p, std::span<const plan::PassShape>(&ps, 1), nullptr, nullptr, &sc_cached, lins,
+                                  &pkey, &layout);
+    const auto b =
+        pr.passes_time(p, std::span<const plan::PassShape>(&ps, 1), nullptr, nullptr, &sc_full, lins, &pkey, nullptr);
+    check(a.ok && b.ok && a.proven == b.proven && near(a.ms, b.ms, 1e-12),
+          "class-once matches 6-layer schedule with embed/empty-head/ATTN/MoE/head at ctx=" + std::to_string(c) +
+              " (a.ok=" + std::to_string(a.ok) + " a.ms=" + std::to_string(a.ms) + " b.ok=" + std::to_string(b.ok) +
+              " b.ms=" + std::to_string(b.ms) + " a.prov=" + std::to_string(a.proven) +
+              " b.prov=" + std::to_string(b.proven) + " miss='" + a.missing + "'/'" + b.missing + "')");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2236,5 +2393,6 @@ int main() {
   executor_model_b_layer_major_order_and_group_drain();
   executor_model_d_mapped_projection_hold_vs_gather();
   executor_model_e_shared_ram_concurrent_cpu_dma();
+  cached_layout_mixed_precision_embed_head_and_moe();
   return flyx::test::finish("pass_pricer_test");
 }

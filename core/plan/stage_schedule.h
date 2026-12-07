@@ -193,6 +193,15 @@ struct ScheduleScratch {
   std::vector<RamInterval> block_ram_used;
   std::vector<double> block_kv_end;
   std::vector<double> block_slot_free;
+  // Pre-reserved joint-measured RAM & block-override buffers (zero lookup allocs).
+  std::vector<double> joint_nom_dur;
+  std::vector<double> joint_nom_bytes;
+  std::vector<double> joint_rem_work;
+  std::vector<double> joint_solo_rate;
+  std::vector<int> joint_rem_indeg;
+  std::array<std::vector<int>, 6> joint_ready_q;
+  std::vector<int> block_covered_stages;
+  std::vector<int> block_nodes_scratch;
   // POD run-telemetry populated by streaming_schedule_* and price_chunks (zero allocs).
   size_t last_max_ram_intervals = 0;
   size_t last_max_ram_stages_per_pass = 0;
@@ -244,6 +253,14 @@ struct ScheduleScratch {
     block_ram_used.reserve(std::max(max_items * 2, min_ram_intervals));
     block_kv_end.reserve(max_items);
     block_slot_free.reserve(max_slots);
+    joint_nom_dur.reserve(max_items);
+    joint_nom_bytes.reserve(max_items);
+    joint_rem_work.reserve(max_items);
+    joint_solo_rate.reserve(max_items);
+    joint_rem_indeg.reserve(max_items);
+    for (auto& q : joint_ready_q) q.reserve(max_items);
+    block_covered_stages.reserve(max_items);
+    block_nodes_scratch.reserve(max_items);
   }
 
   size_t allocated_bytes() const {
@@ -282,6 +299,14 @@ struct ScheduleScratch {
     bytes += block_ram_used.capacity() * sizeof(RamInterval);
     bytes += block_kv_end.capacity() * sizeof(double);
     bytes += block_slot_free.capacity() * sizeof(double);
+    bytes += joint_nom_dur.capacity() * sizeof(double);
+    bytes += joint_nom_bytes.capacity() * sizeof(double);
+    bytes += joint_rem_work.capacity() * sizeof(double);
+    bytes += joint_solo_rate.capacity() * sizeof(double);
+    bytes += joint_rem_indeg.capacity() * sizeof(int);
+    for (const auto& q : joint_ready_q) bytes += q.capacity() * sizeof(int);
+    bytes += block_covered_stages.capacity() * sizeof(int);
+    bytes += block_nodes_scratch.capacity() * sizeof(int);
     return bytes;
   }
 };

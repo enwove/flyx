@@ -489,15 +489,16 @@ void real_load_trace_success_and_off() {
       std::ifstream f(trace_e2e);
       int unit_prefill = 0, unit_decode = 0, reuse_records = 0;
       uint64_t total_reuses = 0;
-      bool saw_plain_impl = false;
+      bool saw_expected_impl = false;
       std::string line;
       while (std::getline(f, line)) {
         if (line.empty()) continue;
         const json j = json::parse(line);
         const std::string t = j.at("type").get<std::string>();
         if (t == "unit") {
-          if (j.value("implementation", std::string{}) == "plain") saw_plain_impl = true;
           const int rows = j.value("rows", 0);
+          const std::string impl = j.value("implementation", std::string{});
+          if (rows > FLYX_MAX_ROWS ? (impl == "plain") : (impl == "compiled")) saw_expected_impl = true;
           if (rows > 1) ++unit_prefill;
           else if (rows == 1) ++unit_decode;
         } else if (t == "decode_width_reuse") {
@@ -505,7 +506,7 @@ void real_load_trace_success_and_off() {
           total_reuses += j.value("reuse_count", uint64_t{0});
         }
       }
-      check(saw_plain_impl, "e2e gen ON: runtime unit lookup uses plain implementation");
+      check(saw_expected_impl, "e2e gen ON: runtime unit lookup uses compiled decode / plain wide prefill");
       check(unit_prefill == 1, "e2e gen ON: prefill looked up exactly once (got " + std::to_string(unit_prefill) + ")");
       check(unit_decode == 1 || unit_decode == 2,
             "e2e gen ON: decode looked up width=1 on first seen (plus at most 1 after graph_captured rebuild, got " +
