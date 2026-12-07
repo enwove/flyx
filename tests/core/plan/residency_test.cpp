@@ -116,6 +116,10 @@ void measured_round_mix_and_refusals() {
   facts.decode_round_mix = {{4, 100, 2}};  // wide rounds committing 2 tokens
   facts.memory.layers = {make_tx_layer(0, 0, 1, 1, 1ull << 20, (1ull << 20) / 64, 0)};
   facts.router_profile.layers = {{0, 0.1}};
+  // F4: cold-count source is ExpertTouchSource (touch_points with sample_count>=2),
+  // not RouterLayerProfile.measured_expert_hit_rate (now write-only legacy).
+  // Measured D=0 at width 4 (expert untouched in sampled rounds): pass_prob 0 vs physical 1.0, so full KV outranks it.
+  facts.router_profile.touch_points = {{0, 0, {4, 0.0, 0.0, 2}}};
 
   plan::DecodeLayoutReport rep;
   const auto res = plan::decode_layout(facts, &rep);
