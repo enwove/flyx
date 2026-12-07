@@ -561,7 +561,7 @@ bool eval_fast_stage(const interfaces::WorkStage& st, const TimeSource& ts, cons
     if (bytes > 0) {
       TransferBound tb;
       lookup_tx(st.device, mc, tb);
-      if (!tb.ok) return false;
+      if (!tb.ok || tb.physical_violation) return false;
       if (tb.has_series && tb.sample_count < 2) est_out = true;
       ms += tb.ms;
       noise += tb.noise_ms;
@@ -672,6 +672,7 @@ struct FastSinglePassRunner {
     bool ok = false;
     double dur = 0.0;
     double noise = 0.0;
+    double ram_bytes = 0.0;
     bool est = false;
   };
 
@@ -706,6 +707,7 @@ struct FastSinglePassRunner {
 
   // Scratch vectors sized once for zero-alloc per-p evaluation:
   std::vector<double> nom_dur;
+  std::vector<double> node_ram_bytes;
   std::vector<double> rem_work;
   std::vector<double> solo_rate;
   std::vector<int> rem_indeg;
@@ -777,7 +779,7 @@ struct FastSinglePassRunner {
                 vc.proto.pinned_host == st_a.pinned_host && vc.proto.needs_copy_start == st_a.needs_copy_start &&
                 vc.proto.needs_sync == st_a.needs_sync && vc.proto.dims == st_a.dims &&
                 vc.flops_a == st_a.flops && vc.flops_slope == f_slope && vc.bytes_a == st_a.bytes &&
-                vc.bytes_slope == b_slope) {
+                vc.bytes_slope == b_slope && same_cpu_items_exact(vc.proto.cpu_items, st_a.cpu_items)) {
               found_vc = int(c);
               break;
             }
@@ -937,6 +939,7 @@ struct FastSinglePassRunner {
     has_pcie_dev = (active_dev_mask & (uint8_t(1u << static_cast<int>(Device::pcie_h2d)) |
                                        uint8_t(1u << static_cast<int>(Device::pcie_d2h)))) != 0;
     nom_dur.assign(N, 0.0);
+    node_ram_bytes.assign(N, 0.0);
     rem_work.assign(N, 0.0);
     solo_rate.assign(N, 1.0);
     rem_indeg.assign(N, 0);
@@ -964,6 +967,7 @@ struct FastSinglePassRunner {
     for (auto& vc : var_classes) {
       vc.proto.flops = vc.flops_a + dp * vc.flops_slope;
       vc.proto.bytes = vc.bytes_a + dp * vc.bytes_slope;
+      vc.ram_bytes = fast_stage_uses_ram(vc.proto.device) ? fast_stage_ram_bytes(vc.proto) : 0.0;
       vc.est = false;
       vc.ok = eval_fast_stage(vc.proto, *ts, *speed, cpu_threads, width, p, ram_mode, vc.dur, vc.noise, vc.est);
       if (!vc.ok) return false;
@@ -999,12 +1003,14 @@ struct FastSinglePassRunner {
     for (size_t i = 0; i < N; ++i) {
       const auto& nd = nodes[i];
       const double dur = nd.is_const ? nd.const_dur : var_classes[size_t(nd.var_class)].dur;
+      const double rb = nd.is_const ? nd.ram_bytes : var_classes[size_t(nd.var_class)].ram_bytes;
       if (!nd.is_const) var_noise += var_classes[size_t(nd.var_class)].noise;
       nom_dur[i] = dur;
+      node_ram_bytes[i] = rb;
       if (ram_mode == RamContentionMode::joint_measured_rates) {
-        if (fast_stage_uses_ram(nd.stage.device) && nd.ram_bytes > 0.0 && dur > 0.0) {
-          rem_work[i] = nd.ram_bytes;
-          solo_rate[i] = nd.ram_bytes / dur;
+        if (fast_stage_uses_ram(nd.stage.device) && rb > 0.0 && dur > 0.0) {
+          rem_work[i] = rb;
+          solo_rate[i] = rb / dur;
         } else {
           rem_work[i] = dur;
           solo_rate[i] = 1.0;
@@ -1034,12 +1040,17 @@ struct FastSinglePassRunner {
         if (st.waits_for_prev_layer_gpu && nd.layer > 0) {
           start = std::max(start, layer_gpu_end[size_t(nd.layer - 1)]);
         }
+        auto resolve_slot = [](const Node& node, size_t cap) -> size_t {
+          if (node.assigned_slot >= 0) return size_t(node.assigned_slot) % cap;
+          if (node.stage.weight_buffer_slot >= 0) return size_t(node.stage.weight_buffer_slot) % cap;
+          return 0u;
+        };
         if (st.needs_host_bounce && st.device == Device::host_ram_stage && !slot_uploaded.empty()) {
-          const size_t sl = (nd.assigned_slot >= 0) ? (size_t(nd.assigned_slot) % slot_uploaded.size()) : 0u;
+          const size_t sl = resolve_slot(nd, slot_uploaded.size());
           start = std::max(start, slot_uploaded[sl]);
         }
         if (st.waits_for_weight_buffer && !slot_free.empty()) {
-          const size_t sl = (nd.assigned_slot >= 0) ? (size_t(nd.assigned_slot) % slot_free.size()) : 0u;
+          const size_t sl = resolve_slot(nd, slot_free.size());
           start = std::max(start, slot_free[sl]);
           if (st.needs_host_bounce) start = std::max(start, slot_uploaded[sl]);
         }
@@ -1050,14 +1061,14 @@ struct FastSinglePassRunner {
         ends[size_t(n)] = end;
         finish = std::max(finish, end);
         if (st.waits_for_weight_buffer && !slot_uploaded.empty()) {
-          const size_t sl = (nd.assigned_slot >= 0) ? (size_t(nd.assigned_slot) % slot_uploaded.size()) : 0u;
+          const size_t sl = resolve_slot(nd, slot_uploaded.size());
           slot_uploaded[sl] = std::max(slot_uploaded[sl], end);
         } else {
           if (nd.device == static_cast<int>(Device::gpu) && nd.layer >= 0 && size_t(nd.layer) < layer_gpu_end.size()) {
             layer_gpu_end[size_t(nd.layer)] = std::max(layer_gpu_end[size_t(nd.layer)], end);
           }
           if (st.releases_weight_buffer && nd.is_last_subpass && !slot_free.empty()) {
-            const size_t sl = (nd.assigned_slot >= 0) ? (size_t(nd.assigned_slot) % slot_free.size()) : 0u;
+            const size_t sl = resolve_slot(nd, slot_free.size());
             slot_free[sl] = std::max(slot_free[sl], end);
           }
           if (st.releases_expert_hold && nd.is_last_subpass) {
@@ -1083,12 +1094,17 @@ struct FastSinglePassRunner {
       rem_indeg[i] = pred_offsets[i + 1] - pred_offsets[i];
       if (rem_indeg[i] == 0) ready_q[size_t(nodes[i].device)].push_back(int(i));
     }
+    auto resolve_slot_idx = [](const Node& node, size_t cap) -> size_t {
+      if (node.assigned_slot >= 0) return size_t(node.assigned_slot) % cap;
+      if (node.stage.weight_buffer_slot >= 0) return size_t(node.stage.weight_buffer_slot) % cap;
+      return 0u;
+    };
     auto node_release_t = [&](int idx) -> double {
       const auto& nd = nodes[size_t(idx)];
       const auto& st = nd.stage;
       double r = std::max(dev_ready_t[nd.device], pred_ready[size_t(idx)]);
       if (st.waits_for_weight_buffer && !slot_free.empty()) {
-        const size_t sl = (nd.assigned_slot >= 0) ? (size_t(nd.assigned_slot) % slot_free.size()) : 0u;
+        const size_t sl = resolve_slot_idx(nd, slot_free.size());
         r = std::max(r, slot_free[sl]);
         if (st.needs_host_bounce && sl < slot_uploaded.size()) r = std::max(r, slot_uploaded[sl]);
       }
@@ -1103,11 +1119,11 @@ struct FastSinglePassRunner {
       ends[size_t(idx)] = end_t;
       dev_ready_t[nd.device] = std::max(dev_ready_t[nd.device], end_t);
       if (st.waits_for_weight_buffer && !slot_uploaded.empty()) {
-        const size_t sl = (nd.assigned_slot >= 0) ? (size_t(nd.assigned_slot) % slot_uploaded.size()) : 0u;
+        const size_t sl = resolve_slot_idx(nd, slot_uploaded.size());
         slot_uploaded[sl] = std::max(slot_uploaded[sl], end_t);
       }
       if (st.releases_weight_buffer && nd.is_last_subpass && !slot_free.empty()) {
-        const size_t sl = (nd.assigned_slot >= 0) ? (size_t(nd.assigned_slot) % slot_free.size()) : 0u;
+        const size_t sl = resolve_slot_idx(nd, slot_free.size());
         slot_free[sl] = std::max(slot_free[sl], end_t);
       }
       if (st.releases_expert_hold && nd.is_last_subpass) {
@@ -1178,7 +1194,8 @@ struct FastSinglePassRunner {
         any_active = true;
         double rate = solo_rate[size_t(u)];
         if (has_pcie_dev) {
-          const bool has_bytes = nodes[size_t(u)].ram_bytes > 0.0 && nom_dur[size_t(u)] > 0.0;
+          const double u_rb = node_ram_bytes[size_t(u)];
+          const bool has_bytes = u_rb > 0.0 && nom_dur[size_t(u)] > 0.0;
           if (d == static_cast<int>(Device::cpu) && (h2d_on || d2h_on)) {
             if (has_bytes && prof.concurrent_cpu_bytes_per_ms > 0.0) {
               rate = std::min(rate, prof.concurrent_cpu_bytes_per_ms);
@@ -1230,8 +1247,9 @@ struct FastSinglePassRunner {
         const int u = active[d];
         if (u < 0) continue;
         rem_work[size_t(u)] -= eff_rate[d] * min_dt;
+        const double u_rb = node_ram_bytes[size_t(u)];
         if (rem_work[size_t(u)] <=
-            1e-9 * std::max(1.0, nodes[size_t(u)].ram_bytes > 0 ? nodes[size_t(u)].ram_bytes : nom_dur[size_t(u)])) {
+            1e-9 * std::max(1.0, u_rb > 0.0 ? u_rb : nom_dur[size_t(u)])) {
           active[d] = -1;
           complete_node(u, t);
           ++completed;
@@ -1264,6 +1282,7 @@ void populate_prefix_intervals(
   // Per-point dense workspace [0..max_p] before deciding unpriceable vector allocation:
   const size_t n_pts = size_t(max_p + 1);
   std::vector<uint8_t> pt_ok(n_pts, 0);
+  std::vector<uint8_t> pt_written(n_pts, 0);
   std::vector<double> pt_ms(floor_mode ? 0 : n_pts, 0.0);
   std::vector<double> pt_noise(floor_mode ? 0 : n_pts, 0.0);
   std::array<std::vector<double>, 6> pt_dev;
@@ -1273,19 +1292,44 @@ void populate_prefix_intervals(
   uint8_t used_dev_mask = 0;
 
   std::vector<interfaces::LayerWork> lw_a, lw_q3, lw_mid, lw_b;
-  std::vector<interfaces::WorkStage> lw_pool;
   FastSinglePassRunner runner;
 
   auto copy_per_pass_work = [&](std::vector<interfaces::LayerWork>& dst) {
-    if (!scratch.per_pass_work.empty()) dst = scratch.per_pass_work[0];
-    else dst.clear();
+    if (!scratch.per_pass_work.empty() && scratch.per_pass_work[0].size() == layer_inputs.size()) {
+      for (const auto& lw : scratch.per_pass_work[0]) {
+        if (!lw.valid) {
+          dst.clear();
+          return;
+        }
+      }
+      dst = scratch.per_pass_work[0];
+    } else {
+      dst.clear();
+    }
+  };
+
+  auto resolve_ram_mode = [&](const std::vector<interfaces::LayerWork>& lws) -> RamContentionMode {
+    if (!spd) return RamContentionMode::conservative_serialized;
+    bool any_pageable = false;
+    for (const auto& lw : lws) {
+      for (const auto& st : lw.stages) {
+        if (fast_stage_uses_ram(st.device) && !st.pinned_host) any_pageable = true;
+      }
+    }
+    const HostMemoryClass hmc = any_pageable ? HostMemoryClass::pageable : HostMemoryClass::pinned;
+    if (fast_find_concurrent_ram_profile(*spd, cpu_t, hmc) != nullptr) {
+      return RamContentionMode::joint_measured_rates;
+    }
+    return is_measured_transfer_rate(spd->shared_ram_bytes_per_ms)
+               ? RamContentionMode::aggregate_bandwidth_cap
+               : RamContentionMode::conservative_serialized;
   };
 
   auto eval_ref = [&](int p, double& ms_o, double& ns_o, double* dev_o) -> bool {
     PassShape ps{p, width, wphase, 0, {}};
+    const PricedTime pt =
+        pricer.passes_time(plan, std::span<const PassShape>(&ps, 1), nullptr, quote, &scratch, layer_inputs, &pkey);
     if (!floor_mode) {
-      const PricedTime pt =
-          pricer.passes_time(plan, std::span<const PassShape>(&ps, 1), nullptr, quote, &scratch, layer_inputs, &pkey);
       if (pt.ok && pt.proven) {
         ms_o = pt.ms;
         ns_o = pt.noise_ms;
@@ -1293,20 +1337,22 @@ void populate_prefix_intervals(
       }
       return false;
     }
-    // In floor_mode, sum non-once stage solo durations per device cleanly.
-    if (!pricer.build_single_pass_work(plan, ps, quote, lw_mid, &lw_pool, nullptr)) return false;
+    // In floor_mode, require formal PassPricer replay (same scalar/per-expert workload
+    // representation and measurement domain) to succeed and prove the single pass, then
+    // sum non-once stage solo durations per device cleanly.
+    if (!pt.ok || !pt.proven) return false;
+    if (scratch.per_pass_work.empty() || scratch.per_pass_work[0].size() != layer_inputs.size()) return false;
     bool est = false;
-    for (const auto& lw : lw_mid) {
-      if (lw.routing_counted_by == interfaces::BytesCountedBy::estimate ||
+    for (const auto& lw : scratch.per_pass_work[0]) {
+      if (!lw.valid || lw.routing_counted_by == interfaces::BytesCountedBy::estimate ||
           lw.access_pattern_counted_by == interfaces::BytesCountedBy::estimate) {
         est = true;
       }
     }
+    if (est) return false;
     for (int d = 0; d < 6; ++d) dev_o[d] = 0.0;
-    const RamContentionMode rm = has_healthy_concurrent_ram(spd, cpu_t)
-                                     ? RamContentionMode::joint_measured_rates
-                                     : RamContentionMode::conservative_serialized;
-    for (const auto& lw : lw_mid) {
+    const RamContentionMode rm = resolve_ram_mode(scratch.per_pass_work[0]);
+    for (const auto& lw : scratch.per_pass_work[0]) {
       for (const auto& st : lw.stages) {
         if (st.is_head_last_only || st.is_weight_upload_group || st.is_expert_hold_upload) continue;
         double d_ms = 0.0, d_ns = 0.0;
@@ -1322,6 +1368,7 @@ void populate_prefix_intervals(
   };
 
   auto set_point = [&](int p, bool ok, double ms, double ns, const double* dev_o) {
+    pt_written[size_t(p)] = 1;
     pt_ok[size_t(p)] = ok ? 1 : 0;
     if (!floor_mode) {
       if (ok) {
@@ -1351,40 +1398,26 @@ void populate_prefix_intervals(
       continue;
     }
 
-    if (!floor_mode) {
-      copy_per_pass_work(lw_a);
-    } else {
-      PassShape ps_a{a, width, wphase, 0, {}};
-      (void)pricer.build_single_pass_work(plan, ps_a, quote, lw_a, &lw_pool, nullptr);
-    }
+    copy_per_pass_work(lw_a);
 
-    const int mid = a + (b - a) / 2;
-    const int q3 = (b - a >= 9) ? (a + (b - a) / 3) : mid;
+    const int mid = a + (b - a + 1) / 2;
+    const int q3 = (b - a >= 3) ? (a + (b - a) / 3) : mid;
     double ms_b = 0.0, ns_b = 0.0, dev_b[6] = {0, 0, 0, 0, 0, 0};
     const bool ok_b = eval_ref(b, ms_b, ns_b, dev_b);
-    if (!floor_mode) {
-      copy_per_pass_work(lw_b);
-    } else {
-      PassShape ps_b{b, width, wphase, 0, {}};
-      (void)pricer.build_single_pass_work(plan, ps_b, quote, lw_b, &lw_pool, nullptr);
-    }
+    copy_per_pass_work(lw_b);
 
     double ms_m = 0.0, ns_m = 0.0, dev_m[6] = {0, 0, 0, 0, 0, 0};
     const bool ok_m = eval_ref(mid, ms_m, ns_m, dev_m);
-    if (!floor_mode) {
-      copy_per_pass_work(lw_mid);
-    } else {
-      PassShape ps_m{mid, width, wphase, 0, {}};
-      (void)pricer.build_single_pass_work(plan, ps_m, quote, lw_mid, &lw_pool, nullptr);
-    }
+    copy_per_pass_work(lw_mid);
 
     set_point(mid, ok_m, ms_m, ns_m, dev_m);
     set_point(b, ok_b, ms_b, ns_b, dev_b);
 
     // 1. Exact constant interval fill (e.g. Qwen4 [2049, 32783], unpriceable runs).
+    // Never bypass measured_block_ms overrides that may cover interior points.
     const bool strad = is_straddling(a, b);
-    if (!strad && ok_a == ok_m && ok_a == ok_b && layer_work_stages_equal(lw_a, lw_mid, true) &&
-        layer_work_stages_equal(lw_mid, lw_b, true)) {
+    if (!strad && !has_blk_m && ok_a == ok_m && ok_a == ok_b && !lw_a.empty() &&
+        layer_work_stages_equal(lw_a, lw_mid, true) && layer_work_stages_equal(lw_mid, lw_b, true)) {
       bool values_eq = true;
       if (ok_a) {
         if (!floor_mode) {
@@ -1398,39 +1431,38 @@ void populate_prefix_intervals(
       }
       if (values_eq) {
         for (int p = a + 1; p < b; ++p) {
-          if (p != mid) set_point(p, ok_a, ms_a, ns_a, dev_a);
+          if (!pt_written[size_t(p)]) set_point(p, ok_a, ms_a, ns_a, dev_a);
         }
         continue;
       }
     }
 
     // 2. Constant-stage unpriceable proof across entire interval [a, b].
-    if (!ok_a && !ok_m && !ok_b && spd) {
-      const RamContentionMode rm = has_healthy_concurrent_ram(spd, cpu_t)
-                                       ? RamContentionMode::joint_measured_rates
-                                       : RamContentionMode::conservative_serialized;
+    if (!has_blk_m && !ok_a && !ok_m && !ok_b && spd && lw_a.size() == layer_inputs.size()) {
+      const RamContentionMode rm = resolve_ram_mode(lw_a);
       if (has_unpriceable_constant_stage(lw_a, lw_mid, lw_b, ts, *spd, cpu_t, width, a, rm, floor_mode)) {
-        for (int p = a + 1; p < b; ++p) pt_ok[size_t(p)] = 0;
+        for (int p = a + 1; p < b; ++p) {
+          if (!pt_written[size_t(p)]) {
+            pt_ok[size_t(p)] = 0;
+            pt_written[size_t(p)] = 1;
+          }
+        }
         continue;
       }
     }
 
-    // 3. Fast prebound interval runner whenever graph topology is fixed and all
-    //    varying stage bytes/flops are verified linear at (a, q3, mid, b).
-    bool use_runner = (spd != nullptr) && !has_blk_m &&
+    // 3. Fast prebound interval runner whenever graph topology is fixed, not straddling,
+    //    no block overrides apply, and all varying stage flops/bytes/RAM-bytes are
+    //    verified strictly affine across (a, q3, mid, b).
+    bool use_runner = !strad && (spd != nullptr) && !has_blk_m && !lw_a.empty() &&
                       layer_work_stages_equal(lw_a, lw_mid, false) && layer_work_stages_equal(lw_mid, lw_b, false);
     if (use_runner) {
       if (q3 != mid) {
-        if (!floor_mode) {
-          double ms_q = 0.0, ns_q = 0.0, dev_q[6] = {0, 0, 0, 0, 0, 0};
-          const bool ok_q = eval_ref(q3, ms_q, ns_q, dev_q);
-          set_point(q3, ok_q, ms_q, ns_q, dev_q);
-          copy_per_pass_work(lw_q3);
-        } else {
-          PassShape ps_q3{q3, width, wphase, 0, {}};
-          (void)pricer.build_single_pass_work(plan, ps_q3, quote, lw_q3, &lw_pool, nullptr);
-        }
-        if (!layer_work_stages_equal(lw_a, lw_q3, false)) {
+        double ms_q = 0.0, ns_q = 0.0, dev_q[6] = {0, 0, 0, 0, 0, 0};
+        const bool ok_q = eval_ref(q3, ms_q, ns_q, dev_q);
+        set_point(q3, ok_q, ms_q, ns_q, dev_q);
+        copy_per_pass_work(lw_q3);
+        if (lw_q3.empty() || !layer_work_stages_equal(lw_a, lw_q3, false)) {
           use_runner = false;
         }
       } else {
@@ -1443,9 +1475,11 @@ void populate_prefix_intervals(
       const double f_q = double(q3 - a) / denom;
       for (size_t l = 0; l < lw_a.size() && use_runner; ++l) {
         if (lw_a[l].routing_counted_by == interfaces::BytesCountedBy::estimate ||
+            lw_q3[l].routing_counted_by == interfaces::BytesCountedBy::estimate ||
             lw_mid[l].routing_counted_by == interfaces::BytesCountedBy::estimate ||
             lw_b[l].routing_counted_by == interfaces::BytesCountedBy::estimate ||
             lw_a[l].access_pattern_counted_by == interfaces::BytesCountedBy::estimate ||
+            lw_q3[l].access_pattern_counted_by == interfaces::BytesCountedBy::estimate ||
             lw_mid[l].access_pattern_counted_by == interfaces::BytesCountedBy::estimate ||
             lw_b[l].access_pattern_counted_by == interfaces::BytesCountedBy::estimate) {
           use_runner = false;
@@ -1456,7 +1490,13 @@ void populate_prefix_intervals(
           const auto& sq = lw_q3[l].stages[s];
           const auto& sm = lw_mid[l].stages[s];
           const auto& sb = lw_b[l].stages[s];
-          if (sa.flops == sb.flops && sa.bytes == sb.bytes && same_cpu_items_exact(sa.cpu_items, sb.cpu_items)) {
+          if (!same_cpu_items_exact(sa.cpu_items, sq.cpu_items) ||
+              !same_cpu_items_exact(sa.cpu_items, sm.cpu_items) ||
+              !same_cpu_items_exact(sa.cpu_items, sb.cpu_items)) {
+            use_runner = false;
+            break;
+          }
+          if (sa.flops == sb.flops && sa.bytes == sb.bytes) {
             if (sm.flops != sa.flops || sm.bytes != sa.bytes || sq.flops != sa.flops || sq.bytes != sa.bytes) {
               use_runner = false;
               break;
@@ -1469,8 +1509,16 @@ void populate_prefix_intervals(
           const double ef_q = sa.flops + f_q * (sb.flops - sa.flops);
           const double eb_m = sa.bytes + f_m * (sb.bytes - sa.bytes);
           const double eb_q = sa.bytes + f_q * (sb.bytes - sa.bytes);
+          const double rb_a = fast_stage_uses_ram(sa.device) ? fast_stage_ram_bytes(sa) : 0.0;
+          const double rb_q = fast_stage_uses_ram(sq.device) ? fast_stage_ram_bytes(sq) : 0.0;
+          const double rb_m = fast_stage_uses_ram(sm.device) ? fast_stage_ram_bytes(sm) : 0.0;
+          const double rb_b = fast_stage_uses_ram(sb.device) ? fast_stage_ram_bytes(sb) : 0.0;
+          const double erb_m = rb_a + f_m * (rb_b - rb_a);
+          const double erb_q = rb_a + f_q * (rb_b - rb_a);
+          const double tol_rb = 1e-8 * std::max({1.0, std::fabs(rb_a), std::fabs(rb_b)});
           if (std::fabs(sm.flops - ef_m) > tol_f || std::fabs(sq.flops - ef_q) > tol_f ||
-              std::fabs(sm.bytes - eb_m) > tol_b || std::fabs(sq.bytes - eb_q) > tol_b) {
+              std::fabs(sm.bytes - eb_m) > tol_b || std::fabs(sq.bytes - eb_q) > tol_b ||
+              std::fabs(rb_m - erb_m) > tol_rb || std::fabs(rb_q - erb_q) > tol_rb) {
             use_runner = false;
             break;
           }
@@ -1487,12 +1535,12 @@ void populate_prefix_intervals(
         (void)pricer.passes_time(plan, std::span<const PassShape>(&ps_a, 1), nullptr, quote, &scratch, layer_inputs,
                                  &pkey);
         copy_per_pass_work(lw_a);
-        runner_ok = runner.init(scratch.schedule, lw_a, lw_b, a, b, width, vertical, cpu_t, ts, false);
+        runner_ok = !lw_a.empty() && runner.init(scratch.schedule, lw_a, lw_b, a, b, width, vertical, cpu_t, ts, false);
       }
       if (runner_ok) {
         used_dev_mask |= runner.active_dev_mask;
         for (int p = a + 1; p < b; ++p) {
-          if (p == mid || (!floor_mode && p == q3)) continue;
+          if (pt_written[size_t(p)]) continue;
           double m_p = 0.0, n_p = 0.0, d_p[6] = {0, 0, 0, 0, 0, 0};
           bool est_p = false;
           const bool r_ok = runner.eval_point(p, m_p, n_p, est_p, floor_mode ? d_p : nullptr);
@@ -1504,7 +1552,7 @@ void populate_prefix_intervals(
 
     // 4. Exact point-by-point fallback for straddling or nonlinear intervals.
     for (int p = a + 1; p < b; ++p) {
-      if (p == mid || (!floor_mode && p == q3)) continue;
+      if (pt_written[size_t(p)]) continue;
       double m_p = 0.0, n_p = 0.0, d_p[6] = {0, 0, 0, 0, 0, 0};
       const bool r_ok = eval_ref(p, m_p, n_p, d_p);
       set_point(p, r_ok, m_p, n_p, d_p);
@@ -2222,64 +2270,115 @@ PickedPlan make_picked_plan(const PlanPrices& prices, const OffloadPlan* plan_pt
   return out;
 }
 
-PickedPlan pick_fused_decode_plan(const PlanPrices& prices, const WorkKey& key, PickScratch& scratch) {
-  if (!prices.valid) return PickedPlan{nullptr, NoPlanReason::no_table, OptimalityStatus::none};
-  if (key.kind != BatchKind::fused_decode) {
-    return PickedPlan{nullptr, NoPlanReason::wrong_batch_kind, OptimalityStatus::none};
+void reset_eval_candidate(PickScratch::EvaluatedCandidate& ev, const OffloadPlan* plan, int cand_idx,
+                          int merged_idx, double move_out_ms, double move_back_ms, double lb_ms) noexcept {
+  ev.plan = plan;
+  ev.candidate_index = cand_idx;
+  ev.merged_index = merged_idx;
+  ev.total_ms = 0.0;
+  ev.move_out_ms = move_out_ms;
+  ev.pass_ms = 0.0;
+  ev.move_back_ms = move_back_ms;
+  ev.noise_ms = 0.0;
+  ev.lower_bound_ms = lb_ms;
+  ev.ok = false;
+  ev.pruned = false;
+  ev.feasible_unpriced = false;
+  ev.sampled = false;
+  ev.exposed_transfers = 0;
+  ev.hidden_transfers = 0;
+  ev.missing.clear();
+}
+
+void assign_missing_fallback(std::string& dst, const char* fmt, int a, int b) {
+  char buf[192];
+  const int n = std::snprintf(buf, sizeof(buf), fmt, a, b);
+  if (n > 0) {
+    dst.assign(buf, size_t(std::min<int>(n, int(sizeof(buf) - 1))));
+  } else {
+    dst.assign("unmeasured scope");
   }
+}
+
+PickedPlan pick_fused_decode_plan(const PlanPrices& prices, const WorkKey& key, PickScratch& scratch) {
+  auto early_refuse = [&](NoPlanReason reason) -> PickedPlan {
+    scratch.evaluated.clear();
+    return PickedPlan{nullptr, reason, OptimalityStatus::none};
+  };
+  if (!prices.valid) return early_refuse(NoPlanReason::no_table);
+  if (key.kind != BatchKind::fused_decode) return early_refuse(NoPlanReason::wrong_batch_kind);
   if (key.rows > FLYX_MAX_ROWS || key.requests.size() > size_t(FLYX_MAX_ROWS)) {
-    return PickedPlan{nullptr, NoPlanReason::launch_too_wide, OptimalityStatus::none};
+    return early_refuse(NoPlanReason::launch_too_wide);
   }
   if (key.rows < 1 || key.rows > prices.domain.rows_max || key.requests.empty()) {
-    return PickedPlan{nullptr, NoPlanReason::rows_out_of_range, OptimalityStatus::none};
+    return early_refuse(NoPlanReason::rows_out_of_range);
   }
   int sum_r = 0;
   for (const auto& req : key.requests) {
-    if (req.rows <= 0) return PickedPlan{nullptr, NoPlanReason::rows_out_of_range, OptimalityStatus::none};
+    if (req.rows <= 0) return early_refuse(NoPlanReason::rows_out_of_range);
     if (req.context_length < 0 || req.context_length + int64_t(req.rows) > int64_t(prices.domain.ctx_max)) {
-      return PickedPlan{nullptr, NoPlanReason::context_out_of_range, OptimalityStatus::none};
+      return early_refuse(NoPlanReason::context_out_of_range);
     }
     if (!prices.baked.has_session_kv_layout(req.session)) {
-      return PickedPlan{nullptr, NoPlanReason::no_table, OptimalityStatus::none};
+      return early_refuse(NoPlanReason::no_table);
     }
     sum_r += req.rows;
   }
-  if (sum_r != key.rows) return PickedPlan{nullptr, NoPlanReason::rows_out_of_range, OptimalityStatus::none};
+  if (sum_r != key.rows) return early_refuse(NoPlanReason::rows_out_of_range);
   if (!prices.lookup_pricer.has_value() || !prices.lookup_moves.has_value() || !prices.lookup_chooser) {
-    return PickedPlan{nullptr, NoPlanReason::no_table, OptimalityStatus::none};
+    return early_refuse(NoPlanReason::no_table);
   }
 
   const auto& stays = prices.fused_stay_by_rows[size_t(key.rows)];
   const auto& mv_list = prices.fused_move_by_rows[size_t(key.rows)];
   if (stays.empty() && mv_list.empty()) {
-    return PickedPlan{nullptr, NoPlanReason::launch_too_wide, OptimalityStatus::none};
+    return early_refuse(NoPlanReason::launch_too_wide);
   }
 
-  const BakedState& baked = prices.baked;
-  const PassRules& rules = baked.split_rules;
+  const PassRules& rules = prices.baked.split_rules;
+  const PassPricer& pricer = *prices.lookup_pricer;
   double best_stay_ms = std::numeric_limits<double>::infinity();
   bool any_feasible_unpriced = false;
+
+  // Reuse pre-allocated fused_passes[0] so `requests` capacity persists with zero allocations.
+  if (scratch.fused_passes.empty()) scratch.fused_passes.resize(1);
+  PassShape& fused_ps = scratch.fused_passes[0];
+  fused_ps.context_pos = 0;
+  fused_ps.rows = key.rows;
+  fused_ps.phase = WorkPhase::decode;
+  fused_ps.group_id = 0;
+  fused_ps.requests = key.requests;
+  const std::span<const PassShape> fused_span(scratch.fused_passes.data(), 1);
+
+  const size_t total_eval =
+      stays.size() + (prices.domain.fused_stay_only_at_most_3_cold_paths ? size_t(0) : mv_list.size());
+  scratch.evaluated.resize(total_eval);
+  size_t eval_pos = 0;
 
   auto eval_entry = [&](const FusedCandidateEntry& entry, bool is_move) {
     ++scratch.steps_taken;
     ++scratch.op_count;
-    PickScratch::EvaluatedCandidate ev;
-    ev.plan = &entry.plan;
-    ev.candidate_index = entry.source_candidate_index;
     const double round_trip = entry.move.move_out_ms + entry.move.move_back_ms;
-    ev.lower_bound_ms = round_trip;
+    auto& ev = scratch.evaluated[eval_pos++];
+    reset_eval_candidate(ev, &entry.plan, entry.source_candidate_index, -1, entry.move.move_out_ms,
+                         entry.move.move_back_ms, round_trip);
     if (!entry.move.ok || !entry.move.proven) {
       ev.feasible_unpriced = true;
-      ev.missing = entry.move.missing.empty() ? "unpriced move cost" : entry.move.missing;
+      if (entry.move.missing.empty()) ev.missing.assign("unpriced move cost");
+      else ev.missing.assign(entry.move.missing);
       any_feasible_unpriced = true;
-      scratch.evaluated.push_back(ev);
       return;
     }
     if (is_move && std::isfinite(best_stay_ms) && round_trip >= best_stay_ms) {
       ++scratch.fused_moves_pruned_by_bound;
       ++scratch.pruned_count;
       ev.pruned = true;
-      scratch.evaluated.push_back(ev);
+      return;
+    }
+    if (effective_width(entry.plan.rows_per_pass, rules) < key.rows) {
+      ev.feasible_unpriced = true;
+      ev.missing.assign("unmeasured scope: split_passes refuses fused_decode candidate with rows_per_pass < R");
+      any_feasible_unpriced = true;
       return;
     }
     const QuotedCandidate* qc =
@@ -2293,23 +2392,37 @@ PickedPlan pick_fused_decode_plan(const PlanPrices& prices, const WorkKey& key, 
             ? std::span<const interfaces::LayerPlacementInput>(
                   prices.raw_layer_inputs[size_t(entry.source_candidate_index)])
             : std::span<const interfaces::LayerPlacementInput>{};
-    const UnitPriceBreakdown b = price_detailed(
-        baked, entry.plan, key, *prices.lookup_pricer, *prices.lookup_moves, rules, /*collect_bounds=*/false, qc,
-        &scratch.pricing, &scratch.passes.passes, &entry.move, pre_in, &entry.placement_id);
-    ev.move_out_ms = b.move_out_ms;
-    ev.pass_ms = b.pass_ms;
-    ev.move_back_ms = b.move_back_ms;
-    ev.total_ms = b.total.ms;
-    ev.noise_ms = b.total.noise_ms;
-    ev.ok = b.total.ok && b.total.proven;
+    const PricedTime passes_time =
+        pricer.passes_time(entry.plan, fused_span, nullptr, qc, &scratch.pricing, pre_in, &entry.placement_id);
+    if (!passes_time.ok) {
+      ev.feasible_unpriced = true;
+      if (passes_time.missing.empty()) ev.missing.assign("unproven pass cost");
+      else ev.missing.assign(passes_time.missing);
+      any_feasible_unpriced = true;
+      return;
+    }
+    double ind_ms = 0.0;
+    scratch.tmp_missing.clear();
+    if (!price_independent_transfers(qc, fused_span, BatchKind::fused_decode, pricer.time_source(),
+                                     /*include_decode=*/false, &ind_ms, &scratch.tmp_missing)) {
+      ev.feasible_unpriced = true;
+      if (scratch.tmp_missing.empty()) ev.missing.assign("unpriced independent transfer");
+      else ev.missing.assign(scratch.tmp_missing);
+      any_feasible_unpriced = true;
+      return;
+    }
+    ev.pass_ms = passes_time.ms + ind_ms;
+    ev.total_ms = round_trip + ev.pass_ms;
+    ev.noise_ms = entry.move.move_out_noise_ms + passes_time.noise_ms + entry.move.move_back_noise_ms;
+    ev.ok = passes_time.proven;
     if (!ev.ok) {
       ev.feasible_unpriced = true;
-      ev.missing = b.total.missing.empty() ? "unproven move or pass cost" : b.total.missing;
+      if (passes_time.missing.empty()) ev.missing.assign("unproven move or pass cost");
+      else ev.missing.assign(passes_time.missing);
       any_feasible_unpriced = true;
     } else if (!is_move && ev.total_ms < best_stay_ms) {
       best_stay_ms = ev.total_ms;
     }
-    scratch.evaluated.push_back(ev);
   };
 
   for (const auto& entry : stays) eval_entry(entry, false);
@@ -2696,6 +2809,11 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
           const UnitPriceBreakdown b = price_detailed(
               out.baked, entry.plan, wk, bp, bm, out.baked.split_rules, false, qp, &probe_sc, &pbuf, &entry.move,
               out.raw_layer_inputs[size_t(entry.source_candidate_index)], &entry.placement_id);
+          if (!probe_sc.per_pass_work.empty()) {
+            for (const auto& lw : probe_sc.per_pass_work[0]) {
+              out.scratch_max_stages_per_layer = std::max(out.scratch_max_stages_per_layer, lw.stages.size());
+            }
+          }
           if (b.total.ok && b.total.proven) {
             any_priceable = true;
           } else if (first_missing.empty() && !b.total.missing.empty()) {
@@ -3095,7 +3213,6 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
 
 PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const SplitInput& split_input,
                              PickScratch& scratch) {
-  scratch.evaluated.clear();
   scratch.priced_candidates.clear();
   scratch.split_cache_used = 0;
   scratch.winner_split.clear();
@@ -3116,9 +3233,14 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
   scratch.winner_hidden_transfers = 0;
   scratch.picked_sampled = false;
 
-  if (!prices.valid) return PickedPlan{nullptr, NoPlanReason::no_table, OptimalityStatus::none};
+  auto early_refuse = [&](NoPlanReason reason) -> PickedPlan {
+    scratch.evaluated.clear();
+    return PickedPlan{nullptr, reason, OptimalityStatus::none};
+  };
+
+  if (!prices.valid) return early_refuse(NoPlanReason::no_table);
   if (key.kind != prices.domain.kind) {
-    return PickedPlan{nullptr, NoPlanReason::wrong_batch_kind, OptimalityStatus::none};
+    return early_refuse(NoPlanReason::wrong_batch_kind);
   }
   if (prices.domain.kind == BatchKind::fused_decode) {
     return pick_fused_decode_plan(prices, key, scratch);
@@ -3126,13 +3248,13 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
 
   // Exact single-request domain validation (zero clamping, zero fallback).
   if (key.rows < 1 || key.rows > prices.domain.rows_max) {
-    return PickedPlan{nullptr, NoPlanReason::rows_out_of_range, OptimalityStatus::none};
+    return early_refuse(NoPlanReason::rows_out_of_range);
   }
   if (key.context_length < 0 || key.context_length + int64_t(key.rows) > int64_t(prices.domain.ctx_max)) {
-    return PickedPlan{nullptr, NoPlanReason::context_out_of_range, OptimalityStatus::none};
+    return early_refuse(NoPlanReason::context_out_of_range);
   }
   if (prices.merged_candidates.empty() || !prices.lookup_pricer.has_value() || !prices.lookup_chooser) {
-    return PickedPlan{nullptr, NoPlanReason::no_table, OptimalityStatus::none};
+    return early_refuse(NoPlanReason::no_table);
   }
 
   const int c_pos = int(key.context_length);
@@ -3190,26 +3312,21 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
     }
     ++scratch.steps_taken;
 
-    PickScratch::EvaluatedCandidate ev;
-    ev.plan = &mc.plan;
-    ev.candidate_index = mc.canonical_index;
-    ev.merged_index = int(mi);
-    ev.move_out_ms = mc.move.move_out_ms;
-    ev.move_back_ms = mc.move.move_back_ms;
-    ev.lower_bound_ms = mc.move_total_ms;
+    auto& ev = scratch.evaluated[mi];
+    reset_eval_candidate(ev, &mc.plan, mc.canonical_index, int(mi), mc.move.move_out_ms, mc.move.move_back_ms,
+                         mc.move_total_ms);
 
     if (eff_w <= 0) {
       ev.feasible_unpriced = true;
-      ev.missing = "effective_width <= 0";
+      ev.missing.assign("effective_width <= 0");
       any_feasible_unpriced = true;
-      scratch.evaluated[mi] = std::move(ev);
       continue;
     }
     if (!mc.move.ok || !mc.move.proven) {
       ev.feasible_unpriced = true;
-      ev.missing = mc.move.missing.empty() ? "unpriced move cost" : mc.move.missing;
+      if (mc.move.missing.empty()) ev.missing.assign("unpriced move cost");
+      else ev.missing.assign(mc.move.missing);
       any_feasible_unpriced = true;
-      scratch.evaluated[mi] = std::move(ev);
       continue;
     }
 
@@ -3223,7 +3340,6 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
         ++scratch.pruned_count;
         ev.pruned = true;
         if (hp.has_any_unpriceable) any_feasible_unpriced = true;
-        scratch.evaluated[mi] = std::move(ev);
         continue;
       }
       double pass_ms = 0.0, pass_noise = 0.0;
@@ -3244,7 +3360,8 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
           pass_noise = pt.noise_ms;
           status = 1;
         } else {
-          ev.missing = pt.missing.empty() ? "unproven pass cost" : pt.missing;
+          if (pt.missing.empty()) ev.missing.assign("unproven pass cost");
+          else ev.missing.assign(pt.missing);
           status = -1;
         }
       }
@@ -3263,15 +3380,16 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
               prices.has_quoted_candidates ? &prices.candidates[size_t(mc.canonical_index)] : nullptr;
           const PricedTime pt = pricer.passes_time(mc.plan, std::span<const PassShape>(&ps, 1), nullptr, qc,
                                                    &scratch.pricing, mc.layer_inputs, &mc.placement_id);
-          ev.missing = !pt.missing.empty()
-                           ? pt.missing
-                           : ("unmeasured scope in compiled profile (width=" + std::to_string(r_rows) +
-                              ", start_ctx=" + std::to_string(c_pos) + ")");
+          if (!pt.missing.empty()) {
+            ev.missing.assign(pt.missing);
+          } else {
+            assign_missing_fallback(ev.missing, "unmeasured scope in compiled profile (width=%d, start_ctx=%d)",
+                                    r_rows, c_pos);
+          }
         }
         ev.feasible_unpriced = true;
         any_feasible_unpriced = true;
       }
-      scratch.evaluated[mi] = std::move(ev);
       continue;
     }
 
@@ -3279,9 +3397,8 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
     const CompressedSplit& split = get_cached_split(mc.plan.rows_per_pass);
     if (!split.valid || split.runs.empty()) {
       ev.feasible_unpriced = true;
-      ev.missing = "invalid split";
+      ev.missing.assign("invalid split");
       any_feasible_unpriced = true;
-      scratch.evaluated[mi] = std::move(ev);
       continue;
     }
 
@@ -3294,6 +3411,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
       }
     }
     double lb = mc.move_total_ms;
+    bool floor_unprovable = false;
     if (prog.is_fenced_scalar && full_wp && full_wp->form != RunForm::direct_schedule) {
       int n_full = 0;
       for (const auto& run : split.runs) {
@@ -3303,46 +3421,16 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
     } else if (!plain_mode && !prog.is_fenced_scalar && full_wp && !full_wp->coupled_floor.empty()) {
       double floor_ms = 0.0;
       const int floor_st = eval_coupled_floor_split(full_wp->coupled_floor, split, floor_ms, scratch.op_count);
-      if (floor_st < 0) {
-        if (ev.missing.empty()) {
-          int fail_p = c_pos;
-          const auto& fp = full_wp->coupled_floor;
-          for (const auto& run : split.runs) {
-            if (!run.is_full_width || run.width != fp.width || run.count <= 0) continue;
-            fail_p = run.start_context;
-            if (!fp.all_unpriceable && !fp.prefix_unpriceable.empty()) {
-              for (int k = 0; k < run.count; ++k) {
-                const int pk = run.start_context + k * fp.width;
-                if (pk < 0 || pk > fp.max_p) break;
-                const int prev = pk - fp.width;
-                const int prev_u = prev >= 0 ? fp.prefix_unpriceable[size_t(prev)] : 0;
-                if (fp.prefix_unpriceable[size_t(pk)] > prev_u) {
-                  fail_p = pk;
-                  break;
-                }
-              }
-            }
-            break;
-          }
-          const QuotedCandidate* qp =
-              prices.has_quoted_candidates ? &prices.candidates[size_t(mc.canonical_index)] : nullptr;
-          PassShape ps{fail_p, fp.width, (fp.width <= FLYX_MAX_ROWS ? WorkPhase::decode : WorkPhase::prefill), 0, {}};
-          const PricedTime pt = pricer.passes_time(mc.plan, std::span<const PassShape>(&ps, 1), nullptr, qp,
-                                                   &scratch.pricing, mc.layer_inputs, &mc.placement_id);
-          ev.missing = !pt.missing.empty()
-                           ? pt.missing
-                           : ("unmeasured scope in coupled floor (width=" + std::to_string(fp.width) +
-                              ", ctx=" + std::to_string(fail_p) + ")");
-        }
-        ev.feasible_unpriced = true;
-        any_feasible_unpriced = true;
-        scratch.evaluated[mi] = std::move(ev);
-        continue;
+      if (floor_st > 0) {
+        lb = std::max(lb, mc.move_total_ms + floor_ms);
+      } else {
+        // Unprovable/unknown floor: never refuse here; fall through to whole-group replay
+        // so formal PassPricer produces the exact price or missing reason.
+        floor_unprovable = true;
       }
-      if (floor_st > 0) lb = std::max(lb, mc.move_total_ms + floor_ms);
     }
     ev.lower_bound_ms = lb;
-    if (!plain_mode && use_default_chooser && std::isfinite(best_ms) && lb > best_ms + 1e-12) {
+    if (!plain_mode && use_default_chooser && !floor_unprovable && std::isfinite(best_ms) && lb > best_ms + 1e-12) {
       ++scratch.op_count;
       ++scratch.pruned_count;
       ev.pruned = true;
@@ -3357,7 +3445,6 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
           }
         }
       }
-      scratch.evaluated[mi] = std::move(ev);
       continue;
     }
 
@@ -3436,7 +3523,8 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
                                                        &scratch.pricing, mc.layer_inputs, &mc.placement_id);
               ++scratch.op_count;
               if (!pt.ok || !pt.proven) {
-                ev.missing = pt.missing.empty() ? "unproven pass cost" : pt.missing;
+                if (pt.missing.empty()) ev.missing.assign("unproven pass cost");
+                else ev.missing.assign(pt.missing);
                 all_ok = false;
                 break;
               }
@@ -3479,7 +3567,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
                     PassShape ps{pk, run.width, run.phase, run.group_id, {}};
                     const PricedTime pt = pricer.passes_time(mc.plan, std::span<const PassShape>(&ps, 1), nullptr, qc,
                                                              &scratch.pricing, mc.layer_inputs, &mc.placement_id);
-                    ev.missing = pt.missing;
+                    ev.missing.assign(pt.missing);
                   }
                   all_ok = false;
                   break;
@@ -3490,7 +3578,8 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
                                                        &scratch.pricing, mc.layer_inputs, &mc.placement_id);
               ++scratch.op_count;
               if (!pt.ok || !pt.proven) {
-                ev.missing = pt.missing.empty() ? "unproven pass cost" : pt.missing;
+                if (pt.missing.empty()) ev.missing.assign("unproven pass cost");
+                else ev.missing.assign(pt.missing);
                 all_ok = false;
                 break;
               }
@@ -3523,10 +3612,10 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
             const PricedTime pt = pricer.passes_time(mc.plan, std::span<const PassShape>(&ps, 1), nullptr, qc,
                                                      &scratch.pricing, mc.layer_inputs, &mc.placement_id);
             if (!pt.missing.empty()) {
-              ev.missing = pt.missing;
+              ev.missing.assign(pt.missing);
             } else {
-              ev.missing = "unmeasured scope in compiled profile (width=" + std::to_string(run.width) +
-                           ", start_ctx=" + std::to_string(run.start_context) + ")";
+              assign_missing_fallback(ev.missing, "unmeasured scope in compiled profile (width=%d, start_ctx=%d)",
+                                      run.width, run.start_context);
             }
           }
           all_ok = false;
@@ -3549,7 +3638,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
           update_best(mi, ev.total_ms);
         }
       } else {
-        if (ev.missing.empty()) ev.missing = "unpriced pass cost";
+        if (ev.missing.empty()) ev.missing.assign("unpriced pass cost");
         ev.feasible_unpriced = true;
         any_feasible_unpriced = true;
       }
@@ -3609,7 +3698,8 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
                                                      &mc.placement_id);
             ++scratch.op_count;
             if (!pt.ok || !pt.proven) {
-              ev.missing = pt.missing.empty() ? "unproven group pass cost" : pt.missing;
+              if (pt.missing.empty()) ev.missing.assign("unproven group pass cost");
+              else ev.missing.assign(pt.missing);
               all_ok = false;
               break;
             }
@@ -3649,7 +3739,8 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
                                                      &mc.placement_id);
             ++scratch.op_count;
             if (!pt.ok || !pt.proven) {
-              ev.missing = pt.missing.empty() ? "unproven group pass cost" : pt.missing;
+              if (pt.missing.empty()) ev.missing.assign("unproven group pass cost");
+              else ev.missing.assign(pt.missing);
               all_ok = false;
               break;
             }
@@ -3678,7 +3769,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
         ev.noise_ms = mc.move_noise_ms + total_pass_noise;
         update_best(mi, ev.total_ms);
       } else {
-        if (ev.missing.empty()) ev.missing = "unpriced group pass cost";
+        if (ev.missing.empty()) ev.missing.assign("unpriced group pass cost");
         ev.feasible_unpriced = true;
         any_feasible_unpriced = true;
       }
@@ -3696,13 +3787,13 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
         ev.noise_ms = mc.move_noise_ms + pt.noise_ms;
         update_best(mi, ev.total_ms);
       } else {
-        ev.missing = pt.missing.empty() ? "unproven group pass cost" : pt.missing;
+        if (pt.missing.empty()) ev.missing.assign("unproven group pass cost");
+        else ev.missing.assign(pt.missing);
         ev.feasible_unpriced = true;
         any_feasible_unpriced = true;
       }
     }
     if (ev.sampled) any_sampled = true;
-    scratch.evaluated[mi] = std::move(ev);
   }
   }
 

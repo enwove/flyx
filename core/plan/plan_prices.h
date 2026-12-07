@@ -357,6 +357,8 @@ struct PickScratch {
   size_t split_cache_used = 0;
   CompressedSplit winner_split;
   PassList passes;
+  std::vector<PassShape> fused_passes;
+  std::string tmp_missing;
   PassPricerScratch pricing;
   std::vector<JoinStats> winner_joins;
 
@@ -386,9 +388,38 @@ struct PickScratch {
     for (auto& cs : split_cache) cs.split.runs.reserve(std::max<size_t>(4, max_passes));
     winner_split.runs.reserve(std::max<size_t>(4, max_passes));
     passes.passes.reserve(std::max<size_t>(1, max_passes));
+    if (fused_passes.empty()) fused_passes.resize(1);
+    tmp_missing.reserve(256);
     winner_joins.reserve(16);
     pricing.reserve(max_work_passes, n_layers, max_experts, max_stages_per_layer, max_slots, max_cpu_stages,
                     min_ram_intervals);
+    // PassPricerScratch::reserve caps per_pass_work/schedule at kMaxWindowPasses (16);
+    // extend capacity for direct multi-pass whole-group launches up to max_work_passes.
+    if (max_work_passes > PassPricerScratch::kMaxWindowPasses) {
+      const size_t nl = std::max<size_t>(1, n_layers);
+      const size_t ms = std::max<size_t>(4, max_stages_per_layer);
+      if (pricing.per_pass_work.size() < max_work_passes) {
+        pricing.per_pass_work.resize(max_work_passes);
+      }
+      for (auto& pv : pricing.per_pass_work) {
+        if (pv.size() < nl) pv.resize(nl);
+        for (auto& lw : pv) {
+          lw.stages.reserve(ms);
+          lw.rows_per_expert.reserve(max_experts);
+        }
+      }
+      pricing.chunks.reserve(max_work_passes);
+      const size_t total_stages = max_work_passes * nl * ms;
+      pricing.stage_pool.reserve(total_stages);
+      while (pricing.stage_pool.size() < total_stages) {
+        interfaces::WorkStage ws;
+        ws.stage_id.reserve(31);
+        ws.kernel.reserve(31);
+        ws.depends_on.reserve(4);
+        pricing.stage_pool.push_back(std::move(ws));
+      }
+      pricing.schedule.reserve(total_stages, total_stages * 4, std::max<size_t>(1, max_slots), min_ram_intervals);
+    }
   }
 
   size_t allocated_bytes() const {
@@ -397,7 +428,10 @@ struct PickScratch {
                split_cache.capacity() * sizeof(CachedSplit) +
                winner_split.runs.capacity() * sizeof(SplitRun) +
                passes.passes.capacity() * sizeof(PassShape) +
+               fused_passes.capacity() * sizeof(PassShape) +
+               tmp_missing.capacity() +
                winner_joins.capacity() * sizeof(JoinStats) + pricing.allocated_bytes();
+    for (const auto& ev : evaluated) b += ev.missing.capacity();
     for (const auto& cs : split_cache) b += cs.split.runs.capacity() * sizeof(SplitRun);
     return b;
   }
