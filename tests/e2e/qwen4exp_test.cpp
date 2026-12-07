@@ -716,8 +716,16 @@ void test_drafters(const std::string& dir, const std::string& backend, bool fuse
             check(tr_adapt.tokens == tr15.tokens && tr_adapt.drafts == tr15.drafts,
                   mname + " segmented adaptive HC-MTP drafts == unsegmented w=15 (H1 regression)");
           }
-          check(fresh_generate(e_adapt, make_text_req(prompt, 12, false)) == want_greedy &&
-                    fresh_generate(e_adapt, make_text_req(prompt, 12, true)) == want_sampled,
+          // Against plain decoding with these engines' index keys (index_prec=fp32): the default's FP8 keys score the
+          // groups otherwise and may select others, so its sampled tokens are the same only by chance.
+          auto opt_plain = base_opts(backend, fused);
+          opt_plain.backend_options += ",index_prec=fp32";
+          Engine plain32;
+          load_or_throw(plain32, model_path, opt_plain, mname + " plain, index_prec=fp32");
+          check(fresh_generate(e_adapt, make_text_req(prompt, 12, false)) ==
+                        fresh_generate(plain32, make_text_req(prompt, 12, false)) &&
+                    fresh_generate(e_adapt, make_text_req(prompt, 12, true)) ==
+                        fresh_generate(plain32, make_text_req(prompt, 12, true)),
                 mname + " adaptive HC-MTP online stop_policy greedy+sampled == plain");
 
           // Compare exact CUDA HC-MTP drafts directly against cpu_ref.
