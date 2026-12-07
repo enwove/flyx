@@ -76,8 +76,12 @@ extern "C" {
  *         0/NULL = scalar broadcast); optional flyx_backend_api::expert_host_copy (per routed expert host-copy
  *         existence) and flyx_backend_api::router_hits (per MoE layer D/T plus per-expert counts); plus size-checked
  *         optional exact-load/pinned-load tail and optional startup measurement & concurrent RAM probe tail
- *         (offload-plan.md Section 11b / Section 5 item e; NULL when unimplemented; off unless called). */
-#define FLYX_BACKEND_ABI_VERSION 90u
+ *         (offload-plan.md Section 11b / Section 5 item e; NULL when unimplemented; off unless called).
+ * ABI 91: raise flyx_startup_switch_info::stage_ranges capacity from 24 to FLYX_MAX_STARTUP_STAGE_RANGES (64)
+ *         so decode-once GEMM crossovers across all projection stages report distinct ranges without overflow.
+ *         PR 4 Part 3 also plans an ABI bump (per-cache device_positions); whichever lands second rebases to ABI 92
+ *         so ABI numbers are never reused. */
+#define FLYX_BACKEND_ABI_VERSION 91u
 #define FLYX_BACKEND_ABI_VERSION_MIN 88u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
@@ -1745,6 +1749,8 @@ typedef struct {
   char error[192];
 } flyx_startup_stages_result;
 
+#define FLYX_MAX_STARTUP_STAGE_RANGES 64
+
 typedef struct {
   char stage_id[32];
   char kernel_name[48];
@@ -1762,7 +1768,7 @@ typedef struct {
   int32_t n_graph_widths;
   int32_t graph_widths[16];
   int32_t n_stage_ranges;
-  flyx_startup_stage_range stage_ranges[24];
+  flyx_startup_stage_range stage_ranges[FLYX_MAX_STARTUP_STAGE_RANGES];
 } flyx_startup_switch_info;
 
 /* ABI 91: joint class-specific concurrent host RAM contention measurement (Section 5 item e).
@@ -2202,10 +2208,10 @@ static inline int flyx_backend_has_pinned_load(const flyx_backend_api* api) {
                                        sizeof(api->open_layout_with_pinned_room)) &&
          api->estimate_load_layout_with_pinned_room && api->open_layout_with_pinned_room;
 }
-/* True only where ABI 90 optional startup measurement entry points are present and non-NULL. */
+/* True only where ABI 91 optional startup measurement entry points are present and non-NULL. */
 static inline int flyx_backend_has_startup_probe(const flyx_backend_api* api) {
   if (!api) return 0;
-  if (api->abi_version < 90u) return 0;
+  if (api->abi_version < 91u) return 0;
   if (api->struct_size <
       (uint32_t)(offsetof(flyx_backend_api, startup_measure_graph_capture) +
                  sizeof(api->startup_measure_graph_capture)))

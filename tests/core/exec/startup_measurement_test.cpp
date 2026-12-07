@@ -703,12 +703,18 @@ void test_section_11b_rules() {
 }
 
 void test_section5_r5_measurements_and_non_extrapolation() {
-  // 1. ABI 91 compatibility and concurrent RAM probe hook check.
+  // 1. ABI 91 compatibility (ABI 90 refused due to stage_ranges 24->64 layout change; ABI 89 still compatible)
+  //    and concurrent RAM probe hook check.
+  flyx_backend_api abi89{};
+  abi89.abi_version = 89u;
+  abi89.struct_size = offsetof(flyx_backend_api, free_pinned_ram_bytes) + sizeof(abi89.free_pinned_ram_bytes);
+  check(flyx_backend_abi_compatible(&abi89) != 0, "ABI 89 remains backward compatible");
   flyx_backend_api abi90{};
   abi90.abi_version = 90u;
   abi90.struct_size = offsetof(flyx_backend_api, startup_measure_graph_capture) +
                       sizeof(abi90.startup_measure_graph_capture);
-  check(flyx_backend_abi_compatible(&abi90) != 0, "ABI 90 remains backward compatible");
+  check(flyx_backend_abi_compatible(&abi90) == 0, "ABI 90 refused after ABI 91 stage_ranges layout change");
+  check(!flyx_backend_has_startup_probe(&abi90), "ABI 90 startup probe hook refused under ABI 91");
   check(!flyx_backend_has_concurrent_ram_probe(&abi90), "ABI 90 reports no concurrent RAM probe");
   flyx_backend_api abi91{};
   abi91.abi_version = FLYX_BACKEND_ABI_VERSION;

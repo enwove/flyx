@@ -2383,7 +2383,9 @@ int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const f
                           flyx_strata_report* out);
 int set_oracle(flyx_seq* s, const int32_t* tokens, int32_t n);
 
-// runtime/startup_probe.cpp (ABI 90 startup measurement probes)
+// runtime/startup_probe.cpp (ABI 91 startup measurement probes)
+int push_startup_stage_range(flyx_startup_switch_info* out, const char* sid, const char* kname, int32_t lo, int32_t hi,
+                             std::string* err = nullptr);
 int startup_query_switches(flyx_bmodel* m, flyx_startup_switch_info* out);
 int startup_measure_event_overhead(int32_t repeats, flyx_startup_point_result* out);
 int startup_measure_pcie(int32_t direction, int32_t pinned, uint64_t bytes, int32_t repeats,

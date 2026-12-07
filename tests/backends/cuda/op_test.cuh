@@ -336,6 +336,7 @@ void test_rmsnorm();
 void test_round_rows_bf16();
 void test_blocks();
 void test_q8_0_pass();
+void test_blocks_decode_once();
 void test_blocks_round_stacks();
 void test_blocks_round_glu();
 void test_blocks_round_side();

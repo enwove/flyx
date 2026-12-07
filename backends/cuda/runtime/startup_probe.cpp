@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Section 11b startup measurement probes for the CUDA backend (ABI 90).
+// Section 11b startup measurement probes for the CUDA backend (ABI 91).
 #include "backends/cuda/backend.h"
 #include "backends/cuda/kernels/attention_prefill.h"
 
@@ -371,6 +371,35 @@ std::vector<flyx_node> build_full_round_nodes_from_blocks(const flyx_bmodel* m) 
 
 }  // namespace
 
+int push_startup_stage_range(flyx_startup_switch_info* out, const char* sid, const char* kname, int32_t lo,
+                             int32_t hi, std::string* err) {
+  if (!out || !sid || !kname) {
+    if (err) *err = "push_startup_stage_range: null argument";
+    return -1;
+  }
+  const int32_t n = std::min<int32_t>(out->n_stage_ranges, FLYX_MAX_STARTUP_STAGE_RANGES);
+  for (int32_t i = 0; i < n; ++i) {
+    if (std::strcmp(out->stage_ranges[i].stage_id, sid) == 0 &&
+        std::strcmp(out->stage_ranges[i].kernel_name, kname) == 0 &&
+        out->stage_ranges[i].row_lo == lo && out->stage_ranges[i].row_hi == hi) {
+      return 0;
+    }
+  }
+  if (out->n_stage_ranges >= FLYX_MAX_STARTUP_STAGE_RANGES) {
+    if (err) {
+      *err = std::string("startup_query_switches: stage_ranges overflow adding stage '") + sid + "' (" + kname +
+             ") at capacity " + std::to_string(FLYX_MAX_STARTUP_STAGE_RANGES);
+    }
+    return -1;
+  }
+  auto& sr = out->stage_ranges[out->n_stage_ranges++];
+  std::snprintf(sr.stage_id, sizeof(sr.stage_id), "%s", sid);
+  std::snprintf(sr.kernel_name, sizeof(sr.kernel_name), "%s", kname);
+  sr.row_lo = lo;
+  sr.row_hi = hi;
+  return 0;
+}
+
 int startup_query_switches(flyx_bmodel* m, flyx_startup_switch_info* out) {
   if (!m || !out) return fail("startup_query_switches: null argument");
   *out = {};
@@ -405,42 +434,85 @@ int startup_query_switches(flyx_bmodel* m, flyx_startup_switch_info* out) {
     for (int32_t i = 0; i < out->n_graph_widths; ++i) out->graph_widths[i] = gw[size_t(i)];
   }
 
-  auto push_range = [&](const char* sid, const char* kname, int32_t lo, int32_t hi) {
-    if (out->n_stage_ranges >= 24) return;
-    for (int32_t i = 0; i < out->n_stage_ranges; ++i) {
-      if (std::strcmp(out->stage_ranges[i].stage_id, sid) == 0 &&
-          std::strcmp(out->stage_ranges[i].kernel_name, kname) == 0 &&
-          out->stage_ranges[i].row_lo == lo && out->stage_ranges[i].row_hi == hi) {
-        return;
-      }
-    }
-    auto& sr = out->stage_ranges[out->n_stage_ranges++];
-    std::snprintf(sr.stage_id, sizeof(sr.stage_id), "%s", sid);
-    std::snprintf(sr.kernel_name, sizeof(sr.kernel_name), "%s", kname);
-    sr.row_lo = lo;
-    sr.row_hi = hi;
+  std::string range_err;
+  auto push_range = [&](const char* sid, const char* kname, int32_t lo, int32_t hi) -> bool {
+    return push_startup_stage_range(out, sid, kname, lo, hi, &range_err) == 0;
   };
   const int32_t kInf = std::numeric_limits<int32_t>::max();
+  const int tuning = m->opt.kernels.tuning;
+
+  // Pre-collect distinct decode-once row crossovers across all layers of each projection stage so every real
+  // per-shape / per-dtype switch boundary produces clean, non-overlapping ranges without dropping existing slots.
+  std::vector<int32_t> sw_gdn_qkv, sw_gdn_o, sw_attn_qkv, sw_attn_o, sw_ffn;
+  auto collect_lin = [&](std::vector<int32_t>& dst, const Lin& l, int K) {
+    for (const BlockMat& w : l.blk) {
+      if (!w.q8) continue;
+      const int sw = gemm_blocks_decode_once_min_rows(tuning, w.dtype, w.rows, K);
+      if (sw < INT_MAX && sw > FLYX_MAX_ROWS) dst.push_back(int32_t(sw));
+    }
+  };
+  for (const Block& b : m->blocks) {
+    if (const auto* g = std::get_if<GdnBlock>(&b)) {
+      collect_lin(sw_gdn_qkv, g->w_in, g->hidden);
+      collect_lin(sw_gdn_o, g->w_out, g->v_width());
+    } else if (const auto* a = std::get_if<AttnBlock>(&b)) {
+      collect_lin(sw_attn_qkv, a->w_in, a->hidden);
+      collect_lin(sw_attn_o, a->w_out, a->nh * a->hd);
+    } else if (const auto* f = std::get_if<MlpBlock>(&b)) {
+      collect_lin(sw_ffn, f->w_gu, f->hidden);
+      collect_lin(sw_ffn, f->w_down, f->inter);
+    }
+  }
+  for (auto* v : {&sw_gdn_qkv, &sw_gdn_o, &sw_attn_qkv, &sw_attn_o, &sw_ffn}) {
+    std::sort(v->begin(), v->end());
+    v->erase(std::unique(v->begin(), v->end()), v->end());
+  }
+  auto push_decode_once_bands = [&](const char* sid, const char* base_kernel, int32_t lo,
+                                    const std::vector<int32_t>& switches) -> bool {
+    int32_t cur = lo;
+    bool any = false;
+    for (size_t i = 0; i < switches.size(); ++i) {
+      const int32_t sw = switches[i];
+      if (sw <= cur) continue;
+      if (!any) {
+        if (!push_range(sid, base_kernel, cur, sw - 1)) return false;
+      } else {
+        char kbuf[48];
+        std::snprintf(kbuf, sizeof(kbuf), "%s_do%d", base_kernel, int(cur));
+        if (!push_range(sid, kbuf, cur, sw - 1)) return false;
+      }
+      cur = sw;
+      any = true;
+    }
+    if (!any) return push_range(sid, base_kernel, cur, kInf);
+    char kbuf[48];
+    if (switches.size() == 1) std::snprintf(kbuf, sizeof(kbuf), "%s_do", base_kernel);
+    else std::snprintf(kbuf, sizeof(kbuf), "%s_do%d", base_kernel, int(cur));
+    return push_range(sid, kbuf, cur, kInf);
+  };
+
   for (const Block& b : m->blocks) {
     if (std::holds_alternative<GdnBlock>(b)) {
-      push_range("gdn_qkv", "cuda_gdn_qkv", 1, FLYX_MAX_ROWS);
-      push_range("gdn_qkv", "cuda_gdn_qkv_prefill", FLYX_MAX_ROWS + 1, kInf);
+      if (!push_range("gdn_qkv", "cuda_gdn_qkv", 1, FLYX_MAX_ROWS)) return fail(range_err);
+      if (!push_decode_once_bands("gdn_qkv", "cuda_gdn_qkv_prefill", FLYX_MAX_ROWS + 1, sw_gdn_qkv))
+        return fail(range_err);
       if (out->gdn_round_max_rows > 0) {
-        push_range("gdn_round", "cuda_gdn_round", 1, out->gdn_round_max_rows);
-        push_range("gdn_conv", "cuda_gdn_conv", out->gdn_round_max_rows + 1, kInf);
-        push_range("gdn_recur", "cuda_gdn_recur", out->gdn_round_max_rows + 1, 27);
-        push_range("gdn_recur", "cuda_gdn_recur_step2", 28, kInf);
+        if (!push_range("gdn_round", "cuda_gdn_round", 1, out->gdn_round_max_rows)) return fail(range_err);
+        if (!push_range("gdn_conv", "cuda_gdn_conv", out->gdn_round_max_rows + 1, kInf)) return fail(range_err);
+        if (!push_range("gdn_recur", "cuda_gdn_recur", out->gdn_round_max_rows + 1, 27)) return fail(range_err);
+        if (!push_range("gdn_recur", "cuda_gdn_recur_step2", 28, kInf)) return fail(range_err);
       } else {
-        push_range("gdn_conv", "cuda_gdn_conv", 1, kInf);
-        push_range("gdn_recur", "cuda_gdn_recur", 1, 27);
-        push_range("gdn_recur", "cuda_gdn_recur_step2", 28, kInf);
+        if (!push_range("gdn_conv", "cuda_gdn_conv", 1, kInf)) return fail(range_err);
+        if (!push_range("gdn_recur", "cuda_gdn_recur", 1, 27)) return fail(range_err);
+        if (!push_range("gdn_recur", "cuda_gdn_recur_step2", 28, kInf)) return fail(range_err);
       }
-      push_range("gdn_o", "cuda_gdn_o", 1, 11);
-      push_range("gdn_o", "cuda_gdn_o_step2", 12, kInf);
+      if (!push_range("gdn_o", "cuda_gdn_o", 1, 11)) return fail(range_err);
+      if (!push_decode_once_bands("gdn_o", "cuda_gdn_o_step2", 12, sw_gdn_o)) return fail(range_err);
     } else if (const auto* a = std::get_if<AttnBlock>(&b)) {
-      push_range("attn_qkv", "cuda_attn_qkv", 1, FLYX_MAX_ROWS);
-      push_range("attn_qkv", "cuda_attn_qkv_prefill", FLYX_MAX_ROWS + 1, kInf);
-      auto push_attn_gpu = [&](const char* kdec, const char* kpre) {
+      if (!push_range("attn_qkv", "cuda_attn_qkv", 1, FLYX_MAX_ROWS)) return fail(range_err);
+      if (!push_decode_once_bands("attn_qkv", "cuda_attn_qkv_prefill", FLYX_MAX_ROWS + 1, sw_attn_qkv))
+        return fail(range_err);
+      auto push_attn_gpu = [&](const char* kdec, const char* kpre) -> bool {
         const bool is_fp8 =
             a->kv >= 0 && size_t(a->kv) < m->states.kv.size() && m->states.kv[a->kv].fp8;
         const auto& opt = m->opt.kernels;
@@ -457,7 +529,7 @@ int startup_query_switches(flyx_bmodel* m, flyx_startup_switch_info* out) {
           if (hi < last && cfg.max_warps == next.max_warps && cfg.min_blocks == next.min_blocks) continue;
           const char* kernel = cfg.max_warps == 6 ? "cuda_attn_gpu_decode_w6_2"
                              : cfg.min_blocks == 2 ? "cuda_attn_gpu_decode_lb2" : kdec;
-          push_range("attn_gpu", kernel, lo, hi);
+          if (!push_range("attn_gpu", kernel, lo, hi)) return false;
           lo = hi + 1;
           cfg = next;
         }
@@ -496,54 +568,59 @@ int startup_query_switches(flyx_bmodel* m, flyx_startup_switch_info* out) {
             if (sb.hi < cur) continue;
             if (sb.lo > rhi) break;
             if (cur < sb.lo) {
-              push_range("attn_gpu", kpre, cur, (std::min)(rhi, sb.lo - 1));
+              if (!push_range("attn_gpu", kpre, cur, (std::min)(rhi, sb.lo - 1))) return false;
               cur = sb.lo;
             }
             const int32_t seg_hi = (std::min)(rhi, sb.hi);
             char ksplit[48];
             std::snprintf(ksplit, sizeof(ksplit), "cuda_attn_gpu_prefill_split%d", sb.splits);
-            push_range("attn_gpu", ksplit, cur, seg_hi);
+            if (!push_range("attn_gpu", ksplit, cur, seg_hi)) return false;
             if (seg_hi >= rhi) {
               done = true;
               break;
             }
             cur = seg_hi + 1;
           }
-          if (!done && cur <= rhi) push_range("attn_gpu", kpre, cur, rhi);
+          if (!done && cur <= rhi) {
+            if (!push_range("attn_gpu", kpre, cur, rhi)) return false;
+          }
         }
+        return true;
       };
       if (a->index_state >= 0) {
-        push_range("qsa_index", "cuda_qsa_index", 1, kInf);
-        push_attn_gpu("cuda_attn_gpu_decode", "cuda_attn_gpu_prefill");
-        push_attn_gpu("cuda_qsa_attn_gpu_decode", "cuda_qsa_attn_gpu_prefill");
+        if (!push_range("qsa_index", "cuda_qsa_index", 1, kInf)) return fail(range_err);
+        if (!push_attn_gpu("cuda_attn_gpu_decode", "cuda_attn_gpu_prefill")) return fail(range_err);
+        if (!push_attn_gpu("cuda_qsa_attn_gpu_decode", "cuda_qsa_attn_gpu_prefill")) return fail(range_err);
       } else {
-        push_attn_gpu("cuda_attn_gpu_decode", "cuda_attn_gpu_prefill");
+        if (!push_attn_gpu("cuda_attn_gpu_decode", "cuda_attn_gpu_prefill")) return fail(range_err);
       }
-      push_range("attn_o", "cuda_attn_o", 1, kInf);
+      if (!push_decode_once_bands("attn_o", "cuda_attn_o", 1, sw_attn_o)) return fail(range_err);
     } else if (std::holds_alternative<RelAttnBlock>(b)) {
-      push_range("attn_qkv", "cuda_attn_qkv", 1, kInf);
-      push_range("attn_gpu", "cuda_attn_gpu_decode", 1, out->attn_decode_max_rows);
-      push_range("attn_gpu", "cuda_attn_gpu_prefill", out->attn_decode_max_rows + 1, kInf);
-      push_range("attn_o", "cuda_attn_o", 1, kInf);
+      if (!push_range("attn_qkv", "cuda_attn_qkv", 1, kInf)) return fail(range_err);
+      if (!push_range("attn_gpu", "cuda_attn_gpu_decode", 1, out->attn_decode_max_rows)) return fail(range_err);
+      if (!push_range("attn_gpu", "cuda_attn_gpu_prefill", out->attn_decode_max_rows + 1, kInf)) return fail(range_err);
+      if (!push_range("attn_o", "cuda_attn_o", 1, kInf)) return fail(range_err);
     } else if (const auto* f = std::get_if<MoeBlock>(&b)) {
       const int32_t msw = out->moe_prefill_min_rows > 1 ? out->moe_prefill_min_rows : (FLYX_MAX_ROWS + 1);
-      push_range("moe_router", "cuda_moe_router_decode", 1, msw - 1);
-      push_range("moe_router", "cuda_moe_router_prefill", msw, kInf);
-      push_range("moe_gpu", "cuda_moe_gpu_decode", 1, msw - 1);
-      push_range("moe_gpu", "cuda_moe_gpu_prefill", msw, kInf);
-      push_range("moe_gpu_act", "cuda_moe_gpu_act", 1, kInf);
-      if (f->shared_inter > 0) push_range("moe_shared", "cuda_moe_shared", 1, kInf);
-      push_range("moe_merge", "cuda_moe_merge", 1, kInf);
+      if (!push_range("moe_router", "cuda_moe_router_decode", 1, msw - 1)) return fail(range_err);
+      if (!push_range("moe_router", "cuda_moe_router_prefill", msw, kInf)) return fail(range_err);
+      if (!push_range("moe_gpu", "cuda_moe_gpu_decode", 1, msw - 1)) return fail(range_err);
+      if (!push_range("moe_gpu", "cuda_moe_gpu_prefill", msw, kInf)) return fail(range_err);
+      if (!push_range("moe_gpu_act", "cuda_moe_gpu_act", 1, kInf)) return fail(range_err);
+      if (f->shared_inter > 0) {
+        if (!push_range("moe_shared", "cuda_moe_shared", 1, kInf)) return fail(range_err);
+      }
+      if (!push_range("moe_merge", "cuda_moe_merge", 1, kInf)) return fail(range_err);
     } else if (std::holds_alternative<MlpBlock>(b)) {
-      push_range("ffn", "cuda_ffn_glu", 1, 1);
-      push_range("ffn", "cuda_ffn_round8", 2, 8);
-      push_range("ffn", "cuda_ffn_round16", 9, FLYX_MAX_ROWS);
-      push_range("ffn", "cuda_ffn", FLYX_MAX_ROWS + 1, kInf);
+      if (!push_range("ffn", "cuda_ffn_glu", 1, 1)) return fail(range_err);
+      if (!push_range("ffn", "cuda_ffn_round8", 2, 8)) return fail(range_err);
+      if (!push_range("ffn", "cuda_ffn_round16", 9, FLYX_MAX_ROWS)) return fail(range_err);
+      if (!push_decode_once_bands("ffn", "cuda_ffn", FLYX_MAX_ROWS + 1, sw_ffn)) return fail(range_err);
     } else if (std::holds_alternative<HcBlock>(b)) {
-      push_range("hc_mix", "cuda_hc_mix", 1, kInf);
-      push_range("hc_scatter", "cuda_hc_scatter", 1, kInf);
+      if (!push_range("hc_mix", "cuda_hc_mix", 1, kInf)) return fail(range_err);
+      if (!push_range("hc_scatter", "cuda_hc_scatter", 1, kInf)) return fail(range_err);
     } else if (std::holds_alternative<PleBlock>(b)) {
-      push_range("ple", "cuda_ple", 1, kInf);
+      if (!push_range("ple", "cuda_ple", 1, kInf)) return fail(range_err);
     }
   }
   return 0;

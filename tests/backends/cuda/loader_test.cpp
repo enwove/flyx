@@ -8623,11 +8623,89 @@ cudaError_t test_cuda_host_device_pointer(void** out, void* p) {
   if (e == cudaSuccess && device_pointer_moved) *out = static_cast<unsigned char*>(*out) + (64u << 10);
   return e;
 }
+void startup_stage_ranges_overflow_and_abi() {
+  static_assert(FLYX_BACKEND_ABI_VERSION == 91u, "decode-once branch bumps ABI to 91");
+  static_assert(FLYX_MAX_STARTUP_STAGE_RANGES == 64, "stage_ranges capacity raised to 64");
+  flyx_backend_api abi90{};
+  abi90.abi_version = 90u;
+  abi90.struct_size = sizeof(flyx_backend_api);
+  require(!flyx_backend_abi_compatible(&abi90), "ABI 90 backend refused by ABI 91 engine");
+  require(!flyx_backend_has_startup_probe(&abi90), "ABI 90 startup probe hook refused under ABI 91");
+
+  flyx_backend_api abi91{};
+  abi91.abi_version = FLYX_BACKEND_ABI_VERSION;
+  abi91.struct_size = sizeof(flyx_backend_api);
+  require(flyx_backend_abi_compatible(&abi91), "ABI 91 backend accepted");
+
+  flyx_startup_switch_info sw{};
+  std::string err;
+  for (int i = 0; i < FLYX_MAX_STARTUP_STAGE_RANGES; ++i) {
+    const std::string kname = "k_" + std::to_string(i);
+    require(push_startup_stage_range(&sw, "ffn", kname.c_str(), i + 1, i + 1, &err) == 0,
+            "stage_ranges accepts up to FLYX_MAX_STARTUP_STAGE_RANGES entries");
+  }
+  require(sw.n_stage_ranges == FLYX_MAX_STARTUP_STAGE_RANGES, "stage_ranges filled to exact capacity");
+  require(push_startup_stage_range(&sw, "ffn", "k_0", 1, 1, &err) == 0,
+          "duplicate stage range at capacity deduplicates cleanly");
+  require(sw.n_stage_ranges == FLYX_MAX_STARTUP_STAGE_RANGES, "duplicate leaves count unchanged");
+  err.clear();
+  require(push_startup_stage_range(&sw, "attn_o", "cuda_attn_o_do", 512, INT32_MAX, &err) != 0,
+          "stage_ranges overflow returns non-zero instead of silently dropping");
+  require(err.find("attn_o") != std::string::npos &&
+              err.find(std::to_string(FLYX_MAX_STARTUP_STAGE_RANGES)) != std::string::npos,
+          "stage_ranges overflow error names the stage and capacity");
+}
+
+void decode_once_workspace_conditional() {
+  // Conditional prefill workspace sizing: 0 extra bytes on defaults (-1), decode widths, or narrow prefills
+  // below any tuned crossover; exact staging bytes added only when a tuned decode-once matrix activates.
+  BackendOptions bo;
+  bo.kernels.tuning = -1;  // defaults: no decode-once entries
+  flyx_bmodel m_def(bo);
+  m_def.hidden = 5120;
+  MlpBlock mlp;
+  mlp.hidden = 5120;
+  mlp.inter = 17408;
+  mlp.w_gu.blk.push_back(BlockMat{reinterpret_cast<const uint8_t*>(0x1000), nullptr, FLYX_DT_GGML_IQ3_XXS, 34816, true});
+  mlp.w_down.blk.push_back(BlockMat{reinterpret_cast<const uint8_t*>(0x1000), nullptr, FLYX_DT_GGML_IQ3_XXS, 5120, true});
+  m_def.blocks.emplace_back(mlp);
+  m_def.need = row_needs(&m_def);
+
+  const int sku = gemm_tuning_named("rtx5070ti");
+  if (sku >= 0) {
+    const int min_gu = gemm_blocks_decode_once_min_rows(sku, FLYX_DT_GGML_IQ3_XXS, 34816, 5120);
+    if (min_gu < INT_MAX) {
+      BackendOptions bo_sku = bo;
+      bo_sku.kernels.tuning = sku;
+      flyx_bmodel m_sku(bo_sku);
+      m_sku.hidden = m_def.hidden;
+      m_sku.blocks = m_def.blocks;
+      m_sku.need = row_needs(&m_sku);
+      // Below switch: identical bytes to defaults (0 extra staging bytes).
+      const int below = std::max(17, min_gu - 1);
+      require(prefill_rows_bytes(&m_sku, below) == prefill_rows_bytes(&m_def, below),
+              "prefill workspace adds 0 extra bytes below decode-once crossover");
+      // At switch: grows by the exact decode-once staging buffer (~191.25 MiB rounded to VMM granularity).
+      const size_t expected_stage = gemm_blocks_decode_once_codes_bytes(FLYX_DT_GGML_IQ3_XXS, 34816, 5120) +
+                                    gemm_blocks_decode_once_scales_bytes(FLYX_DT_GGML_IQ3_XXS, 34816, 5120);
+      const size_t diff = prefill_rows_bytes(&m_sku, min_gu) - prefill_rows_bytes(&m_def, min_gu);
+      require(diff >= expected_stage && diff <= expected_stage + 4 * 1024 * 1024,
+              "prefill workspace bills exact decode-once staging buffer once width >= min_rows");
+    }
+  }
+}
+
 }  // namespace flyx::cuda
 
 int main(int argc, char** argv) {
   using namespace flyx::cuda;
   try {
+    if (argc > 1 && std::string(argv[1]) == "stage-ranges") {
+      startup_stage_ranges_overflow_and_abi();
+      decode_once_workspace_conditional();
+      std::printf("cuda_loader_test stage-ranges: ok\n");
+      return 0;
+    }
     if (argc > 1 && std::string(argv[1]) == "sticky") return sticky_main();
     if (argc > 1 && std::string(argv[1]) == "probe-refused") return probe_refused_main();
     if (argc > 1 && std::string(argv[1]) == "probe-retry") return probe_retry_main();
@@ -8713,6 +8791,8 @@ int main(int argc, char** argv) {
     drafter_dimensions();
     staging_width();
     staging_file_ranges();
+    startup_stage_ranges_overflow_and_abi();
+    decode_once_workspace_conditional();
     certified_head_capability();
     trimmable_and_granularity();
     strata_scratch_rows();

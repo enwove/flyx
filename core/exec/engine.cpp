@@ -10635,7 +10635,11 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   // and SpeedTable was not test-injected).
   if (!new_planner_speed_injected_ && flyx_backend_has_startup_probe(api_) && bm_ && model_) {
     flyx_startup_switch_info sw{};
-    if (api_->startup_query_switches) (void)api_->startup_query_switches(bm_, &sw);
+    if (api_->startup_query_switches && api_->startup_query_switches(bm_, &sw) != 0) {
+      const char* be = api_->last_error ? api_->last_error() : nullptr;
+      if (err) *err = std::string("startup_query_switches failed: ") + (be && *be ? be : "unknown error");
+      return false;
+    }
     step4_moe_prefill_min_rows_ = sw.moe_prefill_min_rows;
     step4_gdn_round_max_rows_ = sw.gdn_round_max_rows > 0 ? sw.gdn_round_max_rows : -1;
 
@@ -10886,7 +10890,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     for (int32_t i = 0; i < sw.n_graph_widths && i < 16; ++i) {
       if (sw.graph_widths[i] > 0) hw_cache.reported_rows.push_back(sw.graph_widths[i]);
     }
-    for (int32_t i = 0; i < sw.n_stage_ranges && i < 24; ++i) {
+    for (int32_t i = 0; i < sw.n_stage_ranges && i < FLYX_MAX_STARTUP_STAGE_RANGES; ++i) {
       if (sw.stage_ranges[i].row_lo > 0) hw_cache.reported_rows.push_back(sw.stage_ranges[i].row_lo);
       if (sw.stage_ranges[i].row_hi > 0 && sw.stage_ranges[i].row_hi <= w_max) {
         hw_cache.reported_rows.push_back(sw.stage_ranges[i].row_hi);

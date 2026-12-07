@@ -694,10 +694,45 @@ refusals = {
                                              "compiled configuration"),
     "a K partition per shape broken": ("[rules]\nblocks_q8_runs = [{ runs = 1 }, { n_max = 5120, runs = 2 }]\n",
                                        "rising n_max"),
+    "blocks_decode_once with unsupported MINS=1 type": (
+        '[[blocks_decode_once]]\ntypes = ["Q4_K"]\nn = 5120\nk = 17408\nmin_rows = 512\n', "non-empty subset"),
+    "blocks_decode_once with min_rows below 17": (
+        '[[blocks_decode_once]]\ntypes = ["IQ3_XXS"]\nmin_rows = 16\n', "min_rows must be an int"),
+    "blocks_decode_once with k not divisible by 256": (
+        '[[blocks_decode_once]]\ntypes = ["IQ3_XXS"]\nk = 320\nmin_rows = 512\n', "multiple of 256"),
+    "blocks_decode_once duplicate rule": (
+        '[[blocks_decode_once]]\ntypes = ["IQ3_XXS"]\nn = 5120\nk = 17408\nmin_rows = 512\n'
+        '[[blocks_decode_once]]\ntypes = ["IQ3_XXS"]\nn = 5120\nk = 17408\nmin_rows = 640\n',
+        "duplicate blocks_decode_once"),
 }
 for what, (rules, says) in refusals.items():
     _, err = generate({"a": 'sku = "a"\n' + rules})
     check(err is not None and says in err, "refused: " + what, err)
+
+# Per-GPU [[blocks_decode_once]] crossovers emit cleanly and default to empty for other GPUs.
+DO_TABLE = """
+sku = "a"
+[[blocks_decode_once]]
+types = ["IQ3_XXS", "IQ3_S"]
+n = 34816
+k = 5120
+min_rows = 512
+[[blocks_decode_once]]
+types = ["IQ2_S"]
+min_rows = 640
+"""
+do_text, do_err = generate({"a": DO_TABLE})
+check(do_text is not None, "a table with blocks_decode_once rules generates", do_err)
+if do_text:
+    check(entries(do_text, "kBlocksDecodeOnce") == [
+              "{0, FLYX_DT_GGML_IQ3_XXS, 34816, 5120, 512}",
+              "{0, FLYX_DT_GGML_IQ3_S, 34816, 5120, 512}",
+              "{0, FLYX_DT_GGML_IQ2_S, 0, 0, 640}",
+          ], "blocks_decode_once emits per-type exact/wildcard shape rules", entries(do_text, "kBlocksDecodeOnce"))
+    check("kBlocksDecodeOnceCount = 3;" in do_text, "blocks_decode_once count matches")
+empty_do, _ = generate({"a": 'sku = "a"\n'})
+check(empty_do is not None and "kBlocksDecodeOnceCount = 0;" in empty_do,
+      "table without blocks_decode_once emits 0 rules")
 _, err = generate({"a": 'sku = "a"\ninherit = "b"\n', "b": 'sku = "b"\ninherit = "a"\n'})
 check(err is not None and "goes round" in err, "refused: tables that inherit each other", err)
 _, err = generate({"a": 'sku = "a"\n', "b": 'sku = "a"\n'})
@@ -730,6 +765,13 @@ if text is not None:
               f"{{{sid}, 24, 4, 256, 8192, 17, 736, 2, 7}}",
               f"{{{sid}, 24, 4, 256, 8192, 737, 1048576, 2, 2}}",
           ], "RTX 5070 Ti emits the two measured FP8 split-KV prefill bands")
+    do_all = entries(text, "kBlocksDecodeOnce")
+    do_5070 = [r for r in do_all if r.startswith(f"{{{sid},")]
+    check(len(do_5070) == 50 and len(do_all) == 50,
+          "RTX 5070 Ti alone emits all 50 measured decode-once shape rules", (len(do_5070), len(do_all)))
+    check(f"{{{sid}, FLYX_DT_GGML_IQ3_XXS, 34816, 5120, 385}}" in do_5070 and
+          f"{{{sid}, FLYX_DT_GGML_IQ3_XXS, 5120, 17408, 513}}" in do_5070,
+          "RTX 5070 Ti keeps IQ3_XXS gate|up (385) and down (513) crossovers distinct", do_5070[:6])
     names = {}
     for path in committed:
         t = gen._load_toml(path)

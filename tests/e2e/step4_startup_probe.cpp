@@ -1133,7 +1133,7 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
   for (int32_t i = 0; i < sw.n_graph_widths && i < 16; ++i) {
     if (sw.graph_widths[i] > 0) hw_cache.reported_rows.push_back(sw.graph_widths[i]);
   }
-  for (int32_t i = 0; i < sw.n_stage_ranges && i < 24; ++i) {
+  for (int32_t i = 0; i < sw.n_stage_ranges && i < FLYX_MAX_STARTUP_STAGE_RANGES; ++i) {
     if (sw.stage_ranges[i].row_lo > 0) hw_cache.reported_rows.push_back(sw.stage_ranges[i].row_lo);
     if (sw.stage_ranges[i].row_hi > 0 && sw.stage_ranges[i].row_hi <= w_max) {
       hw_cache.reported_rows.push_back(sw.stage_ranges[i].row_hi);
@@ -1786,7 +1786,7 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
   nlohmann::json gw_j = nlohmann::json::array();
   for (int32_t i = 0; i < sw.n_graph_widths && i < 16; ++i) gw_j.push_back(sw.graph_widths[i]);
   nlohmann::json sr_j = nlohmann::json::array();
-  for (int32_t i = 0; i < sw.n_stage_ranges && i < 24; ++i) {
+  for (int32_t i = 0; i < sw.n_stage_ranges && i < FLYX_MAX_STARTUP_STAGE_RANGES; ++i) {
     sr_j.push_back({{"stage_id", sw.stage_ranges[i].stage_id},
                     {"kernel_name", sw.stage_ranges[i].kernel_name},
                     {"row_lo", sw.stage_ranges[i].row_lo},

@@ -1227,4 +1227,97 @@ void test_draft_pick_blocks() {
   }
 }
 
+void test_blocks_decode_once() {
+  std::printf("Decode-once + block-scaled int8 GEMM (gemm_blocks_decode_once)\n");
+  seed("blocks_decode_once");
+  const int types[] = {FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_IQ3_S, FLYX_DT_GGML_IQ4_XS, FLYX_DT_GGML_IQ2_XXS,
+                       FLYX_DT_GGML_IQ1_S,   FLYX_DT_GGML_IQ2_S, FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_Q3_K,
+                       FLYX_DT_GGML_IQ1_M};
+  // Non-multiple-of-128 M and odd N so both full tiles and edge predicates / scalar epilogue are exercised.
+  const int N = 263, K = 1024, R = 149;
+  const Vec x = randv(size_t(R) * K);
+  const Vec y0 = randv(size_t(R) * N);
+  const Vec bias_v = randv(size_t(N));
+  float* dx = up(x);
+  float* dy = dev<float>(size_t(R) * N);
+  float* dy_ref = dev<float>(size_t(R) * N);
+  float* dbias = up(bias_v);
+  int8_t* w_q8 = dev<int8_t>(size_t(N) * K);
+  float* w_sc = dev<float>(size_t(N) * (K / 16));
+
+  Scratch sc = *TL.scratch;
+  sc.w_stage_q8 = w_q8;
+  sc.w_stage_scale = w_sc;
+  sc.w_stage_q8_cap = size_t(N) * K;
+  sc.w_stage_scale_cap = size_t(N) * (K / 16) * sizeof(float);
+  Launch L = TL;
+  L.scratch = &sc;
+
+  blocks_stage(dx, K, K, R, L, true);
+  CK(cudaGetLastError());
+
+  const bool unsupported_ok =
+      !gemm_blocks_decode_once_supported(FLYX_DT_GGML_Q4_K, K) &&
+      !gemm_blocks_decode_once_supported(FLYX_DT_GGML_IQ3_XXS, 320) &&
+      gemm_blocks_decode_once_min_rows(-1, FLYX_DT_GGML_IQ3_XXS, N, K) == INT_MAX;
+  std::printf("  %-4s unsupported MINS=1 / non-256 K / defaults rejected\n", unsupported_ok ? "ok" : "FAIL");
+  g_fail += !unsupported_ok;
+
+  for (int dt : types) {
+    const BlockType& bt = block_type(dt);
+    const std::string tag = std::string(bt.name) + ": ";
+    const auto file = random_blocks(bt, size_t(N) * (K / 256));
+    flyx_tensor_view view{};
+    view.dtype = bt.dtype;
+    view.ndim = 2;
+    view.shape[0] = N;
+    view.shape[1] = K;
+    view.data = file.data();
+    view.nbytes = file.size();
+    BlockMat W = up_blocks(bt.dtype, file, N);
+    W.q8 = true;
+
+    Vec want(size_t(R) * N);
+    ops::linear_a8(x.data(), R, K, &view, N, want.data());
+
+    for (int runs : {1, 4}) {
+      for (bool acc : {false, true}) {
+        const float* use_bias = (runs == 1 && !acc) ? dbias : nullptr;
+        if (acc) {
+          std::vector<float> y0f(y0.begin(), y0.end());
+          CK(cudaMemcpy(dy, y0f.data(), y0f.size() * sizeof(float), cudaMemcpyHostToDevice));
+          CK(cudaMemcpy(dy_ref, y0f.data(), y0f.size() * sizeof(float), cudaMemcpyHostToDevice));
+        } else {
+          CK(cudaMemset(dy, 0xFF, size_t(R) * N * sizeof(float)));
+          CK(cudaMemset(dy_ref, 0xFF, size_t(R) * N * sizeof(float)));
+        }
+        gemm_blocks_q8_cfg(gemm_blocks_q8_default(L.opt ? L.opt->tuning : -1, W.dtype, N, R), W, K, dy_ref, N, R, acc,
+                           L, 0, runs);
+        if (use_bias) add_bias(dy_ref, N, use_bias, R, N, L.st);
+        gemm_blocks_decode_once(W, K, dy, N, R, acc, L, runs, use_bias);
+        CK(cudaGetLastError());
+        const Vec got = down(dy, size_t(R) * N);
+        const Vec ref = down(dy_ref, size_t(R) * N);
+        const bool exact = (got == ref);
+        const std::string lbl = tag + "runs=" + std::to_string(runs) + (acc ? " acc" : "") + (use_bias ? " bias" : "");
+        std::printf("  %-4s %-40s (0-bit vs blocks_q8)\n", exact ? "ok" : "FAIL", lbl.c_str());
+        g_fail += !exact;
+        if (runs == 1 && !acc && !use_bias) {
+          expect(tag + "vs float64 linear_a8", got, want, 2e-5);
+        }
+      }
+    }
+    // Check runs=1 no-bias against float64 linear_a8 explicitly too.
+    CK(cudaMemset(dy, 0xFF, size_t(R) * N * sizeof(float)));
+    gemm_blocks_decode_once(W, K, dy, N, R, false, L, 1, nullptr);
+    CK(cudaGetLastError());
+    expect(tag + "vs float64 linear_a8", down(dy, size_t(R) * N), want, 2e-5);
+
+    CK(cudaFree(const_cast<uint8_t*>(W.data)));
+    CK(cudaFree(const_cast<uint16_t*>(W.scales)));
+  }
+
+  for (void* p : std::initializer_list<void*>{dx, dy, dy_ref, dbias, w_q8, w_sc}) CK(cudaFree(p));
+}
+
 }  // namespace flyx::optest
