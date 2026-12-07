@@ -227,18 +227,41 @@ std::string format_lookup_trace(const PlanPrices& prices, const WorkKey& key, co
        ",\"noise_ms\":" + num(scratch.picked_noise_ms);
   j += ",\"critical_path\":{\"exposed_transfers\":" + std::to_string(scratch.winner_exposed_transfers) +
        ",\"hidden_transfers\":" + std::to_string(scratch.winner_hidden_transfers) + "}";
+  int priced_total = 0;
+  int cp_priced[3] = {0, 0, 0};
+  int cp_unpriced[3] = {0, 0, 0};
   j += ",\"candidates\":[";
   for (size_t i = 0; i < scratch.evaluated.size(); ++i) {
     if (i) j += ",";
     const auto& ev = scratch.evaluated[i];
+    if (ev.ok) ++priced_total;
+    if (ev.plan) {
+      const int cpi = int(ev.plan->cold_path);
+      if (cpi >= 0 && cpi < 3) {
+        if (ev.ok) ++cp_priced[cpi];
+        else ++cp_unpriced[cpi];
+      }
+    }
     j += "{\"candidate_index\":" + std::to_string(ev.candidate_index) +
          ",\"plan\":" + (ev.plan ? plan_json(*ev.plan) : std::string("null")) +
          ",\"ok\":" + std::string(ev.ok ? "true" : "false") +
          ",\"pruned\":" + std::string(ev.pruned ? "true" : "false") +
+         ",\"feasible_unpriced\":" + std::string(ev.feasible_unpriced ? "true" : "false") +
          ",\"lower_bound_ms\":" + num(ev.lower_bound_ms) +
-         ",\"total_ms\":" + num(ev.total_ms) + "}";
+         ",\"total_ms\":" + num(ev.total_ms);
+    if (!ev.missing.empty()) {
+      j += ",\"missing\":\"" + json_escape(ev.missing) + "\"";
+    }
+    j += "}";
   }
-  j += "],\"joins\":[";
+  j += "],\"candidates_evaluated\":" + std::to_string(scratch.evaluated.size()) +
+       ",\"candidates_priced\":" + std::to_string(priced_total) +
+       ",\"cold_path_counts\":{\"gpu_reads_ram\":{\"priced\":" + std::to_string(cp_priced[0]) +
+       ",\"unpriced\":" + std::to_string(cp_unpriced[0]) + "},\"gpu_and_cpu\":{\"priced\":" +
+       std::to_string(cp_priced[1]) + ",\"unpriced\":" + std::to_string(cp_unpriced[1]) +
+       "},\"cpu\":{\"priced\":" + std::to_string(cp_priced[2]) + ",\"unpriced\":" +
+       std::to_string(cp_unpriced[2]) + "}}";
+  j += ",\"joins\":[";
   for (size_t i = 0; i < scratch.winner_joins.size(); ++i) {
     if (i) j += ",";
     const auto& jn = scratch.winner_joins[i];

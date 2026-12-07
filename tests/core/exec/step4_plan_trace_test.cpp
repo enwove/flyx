@@ -224,10 +224,104 @@ void test_enabled_trace_end_to_end_fake_data() {
   std::remove(trace_path.c_str());
 }
 
+void test_distinct_runner_up_tie_label_and_decode_reuse() {
+  // 1. Distinct-passes runner_up excludes identical-pass widths on a 1-row unit and
+  //    unstreamed layer_by_layer, and labels equal totals "tie decided by canonical order".
+  plan::PlanPrices prices;
+  prices.baked.residency = {plan::LayerResidency{true, 8, 256}};  // fully resident (no streamed layers)
+  prices.baked.layer_static = {plan::LayerStatic{8, 2, 0, 0, false, false, false, std::nullopt, std::nullopt,
+                                                 std::nullopt, 0.0}};
+  prices.baked.split_rules.max_rows = 64;
+  prices.baked.split_rules.align = 1;
+
+  const plan::OffloadPlan p_win{8, 16, interfaces::ColdExpertPath::gpu_reads_ram,
+                                interfaces::PrefillOrder::pass_by_pass, false};
+  const plan::OffloadPlan p_same_width{8, 32, interfaces::ColdExpertPath::gpu_reads_ram,
+                                       interfaces::PrefillOrder::pass_by_pass, false};
+  const plan::OffloadPlan p_same_unstreamed_lbl{8, 16, interfaces::ColdExpertPath::gpu_reads_ram,
+                                                interfaces::PrefillOrder::layer_by_layer, false};
+  const plan::OffloadPlan p_distinct_tie{8, 16, interfaces::ColdExpertPath::cpu,
+                                         interfaces::PrefillOrder::pass_by_pass, false};
+  const plan::OffloadPlan p_unpriced{8, 16, interfaces::ColdExpertPath::gpu_and_cpu,
+                                     interfaces::PrefillOrder::pass_by_pass, false};
+
+  std::vector<plan::PickScratch::EvaluatedCandidate> evals;
+  auto push_ev = [&](const plan::OffloadPlan* pl, int idx, bool ok, double ms, std::string miss = {}) {
+    plan::PickScratch::EvaluatedCandidate ev;
+    ev.plan = pl;
+    ev.candidate_index = idx;
+    ev.merged_index = -1;
+    ev.ok = ok;
+    ev.feasible_unpriced = !ok;
+    ev.total_ms = ms;
+    ev.missing = std::move(miss);
+    evals.push_back(std::move(ev));
+  };
+  push_ev(&p_win, 0, true, 1.5);
+  push_ev(&p_same_width, 1, true, 1.5);          // identical 1-row pass -> NOT distinct!
+  push_ev(&p_same_unstreamed_lbl, 2, true, 1.5); // unstreamed layer_by_layer -> NOT distinct!
+  push_ev(&p_distinct_tie, 3, true, 1.5);        // distinct cold_path, exact tie -> canonical tie label!
+  push_ev(&p_unpriced, 4, false, 0.0, "unmeasured scope: cpu_moe_l3");
+
+  const plan::WorkKey k1 = plan::make_single_key(1, 0);
+  plan::SplitInput si;
+  si.rules = prices.baked.split_rules;
+  plan::CompressedSplit ws;
+  const auto ru_tie = exec::select_distinct_runner_up(prices, k1, si, p_win, 1.5, ws, evals);
+  check(ru_tie.found && ru_tie.plan == p_distinct_tie,
+        "distinct runner_up skips identical-pass width & unstreamed layer_by_layer");
+  check(ru_tie.reason == "tie decided by canonical order",
+        "equal-total runner_up is labeled 'tie decided by canonical order' (got: " + ru_tie.reason + ")");
+
+  // 2. UnitTraceRecord serializes missing scope, counts ONLY ok==true in candidates_priced,
+  //    and reports per-cold-path priced/unpriced counts.
+  exec::UnitTraceRecord rec;
+  rec.unit_id = 42;
+  rec.hit = true;
+  rec.chosen_plan = p_win;
+  rec.runner_up_plan = ru_tie.plan;
+  rec.runner_up_ms = ru_tie.total_ms;
+  rec.runner_up_reason = ru_tie.reason;
+  for (const auto& ev : evals) {
+    exec::CandidateTraceEntry ce;
+    ce.candidate_index = ev.candidate_index;
+    ce.plan = *ev.plan;
+    ce.ok = ev.ok;
+    ce.feasible_unpriced = ev.feasible_unpriced;
+    ce.total_ms = ev.total_ms;
+    ce.missing = ev.missing;
+    rec.candidates.push_back(std::move(ce));
+  }
+  const std::string uj = exec::format_unit_trace(rec);
+  assert_contains(uj, "\"candidates_evaluated\":5", "unit trace reports candidates_evaluated=5");
+  assert_contains(uj, "\"candidates_priced\":4", "unit trace counts ONLY ok==true in candidates_priced=4");
+  assert_contains(uj, "\"missing\":\"unmeasured scope: cpu_moe_l3\"", "unit trace emits exact missing scope");
+  assert_contains(uj, "\"gpu_and_cpu\":{\"priced\":0,\"unpriced\":1}", "unit trace emits per-cold-path counts");
+  assert_contains(uj, "\"why_lost\":\"tie decided by canonical order\"", "unit trace emits canonical tie label");
+
+  // 3. Decode width reuse trace record.
+  exec::DecodeReuseTraceRecord dr;
+  dr.generation_id = 7;
+  dr.first_lookup_unit_id = 42;
+  dr.prices_generation = 1;
+  dr.rows = 1;
+  dr.reuse_count = 19;
+  dr.chosen_plan = p_win;
+  dr.priced_total_ms = 1.5;
+  dr.actual_total_ms_sum = 28.5;
+  dr.actual_min_ms = 1.4;
+  dr.actual_max_ms = 1.6;
+  const std::string dj = exec::format_decode_reuse_trace(dr);
+  assert_contains(dj, "\"type\":\"decode_width_reuse\"", "decode reuse record type");
+  assert_contains(dj, "\"first_lookup_unit_id\":42", "decode reuse records first lookup unit id");
+  assert_contains(dj, "\"reuse_count\":19", "decode reuse records reuse_count");
+}
+
 }  // namespace
 
 int main() {
   test_disabled_trace_does_zero_work();
   test_enabled_trace_end_to_end_fake_data();
+  test_distinct_runner_up_tie_label_and_decode_reuse();
   return flyx::test::finish("step4_plan_trace_test");
 }

@@ -46,11 +46,13 @@ PrecomputedMove precompute_move(const BakedState& baked, const OffloadPlan& plan
   PrecomputedMove pm;
   const PricedTime m_out = moves.ms(baked, plan, quote);
   if (!m_out.ok) {
+    pm.missing = m_out.missing;
     if (missing_out) *missing_out = m_out.missing;
     return pm;
   }
   const PricedTime m_back = moves.ms(plan, baked, quote);
   if (!m_back.ok) {
+    pm.missing = m_back.missing;
     if (missing_out) *missing_out = m_back.missing;
     return pm;
   }
@@ -997,6 +999,7 @@ PickedPlan pick_fused_decode_plan(const PlanPrices& prices, const WorkKey& key, 
     ev.lower_bound_ms = round_trip;
     if (!entry.move.ok || !entry.move.proven) {
       ev.feasible_unpriced = true;
+      ev.missing = entry.move.missing.empty() ? "unpriced move cost" : entry.move.missing;
       any_feasible_unpriced = true;
       scratch.evaluated.push_back(ev);
       return;
@@ -1833,12 +1836,14 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
 
     if (eff_w <= 0) {
       ev.feasible_unpriced = true;
+      ev.missing = "effective_width <= 0";
       any_feasible_unpriced = true;
       scratch.evaluated.push_back(ev);
       continue;
     }
     if (!mc.move.ok || !mc.move.proven) {
       ev.feasible_unpriced = true;
+      ev.missing = mc.move.missing.empty() ? "unpriced move cost" : mc.move.missing;
       any_feasible_unpriced = true;
       scratch.evaluated.push_back(ev);
       continue;
@@ -1901,6 +1906,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
     const CompressedSplit& split = get_cached_split(mc.plan.rows_per_pass);
     if (!split.valid || split.runs.empty()) {
       ev.feasible_unpriced = true;
+      ev.missing = "invalid split";
       any_feasible_unpriced = true;
       scratch.evaluated.push_back(ev);
       continue;
@@ -2064,6 +2070,10 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
           }
         }
         if (status < 0) {
+          if (ev.missing.empty()) {
+            ev.missing = "unmeasured scope in compiled profile (width=" + std::to_string(run.width) +
+                         ", start_ctx=" + std::to_string(run.start_context) + ")";
+          }
           all_ok = false;
           break;
         }
