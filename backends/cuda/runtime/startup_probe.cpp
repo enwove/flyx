@@ -1343,4 +1343,261 @@ int startup_measure_graph_capture(flyx_bmodel* m, int32_t repeats, flyx_startup_
   }
 }
 
+int startup_measure_concurrent_ram(int32_t pinned, uint64_t bytes, int32_t cpu_threads, int32_t repeats,
+                                   flyx_startup_concurrent_ram_result* out) {
+  if (!out) return fail("startup_measure_concurrent_ram: null output");
+  *out = {};
+  if (bytes < 4096 || (pinned != 0 && pinned != 1)) {
+    copy_err(out->error, "startup_measure_concurrent_ram: invalid argument");
+    return fail(out->error);
+  }
+  if (device_lost()) return fail_device_lost();
+  const int n = std::max<int>(3, repeats);
+  const int thr = std::clamp(cpu_threads > 0 ? cpu_threads : 1, 1, 64);
+
+  void* dev_h2d = nullptr;
+  void* dev_d2h = nullptr;
+  void* pin_h2d = nullptr;
+  void* pin_d2h = nullptr;
+  cudaStream_t st_h2d = nullptr;
+  cudaStream_t st_d2h = nullptr;
+  cudaEvent_t ev0 = nullptr;
+  cudaEvent_t ev1 = nullptr;
+  struct Guard {
+    void*& dev_h2d;
+    void*& dev_d2h;
+    void*& pin_h2d;
+    void*& pin_d2h;
+    cudaStream_t& st_h2d;
+    cudaStream_t& st_d2h;
+    cudaEvent_t& ev0;
+    cudaEvent_t& ev1;
+    ~Guard() {
+      if (st_h2d && !device_lost()) (void)cudaStreamSynchronize(st_h2d);
+      if (st_d2h && !device_lost()) (void)cudaStreamSynchronize(st_d2h);
+      if (ev0) cudaEventDestroy(ev0);
+      if (ev1) cudaEventDestroy(ev1);
+      if (st_h2d) cudaStreamDestroy(st_h2d);
+      if (st_d2h) cudaStreamDestroy(st_d2h);
+      if (dev_h2d) cudaFree(dev_h2d);
+      if (dev_d2h) cudaFree(dev_d2h);
+      if (pin_h2d) cudaFreeHost(pin_h2d);
+      if (pin_d2h) cudaFreeHost(pin_d2h);
+    }
+  } guard{dev_h2d, dev_d2h, pin_h2d, pin_d2h, st_h2d, st_d2h, ev0, ev1};
+
+  try {
+    device_room(size_t(bytes) * 2u, device_reserve_floor());
+    dev_h2d = device_malloc(size_t(bytes));
+    dev_d2h = device_malloc(size_t(bytes));
+    CK(create_stream_flags(&st_h2d, cudaStreamNonBlocking));
+    CK(create_stream_flags(&st_d2h, cudaStreamNonBlocking));
+    CK(create_event_flags(&ev0, cudaEventDefault));
+    CK(create_event_flags(&ev1, cudaEventDefault));
+    CK(cudaMemsetAsync(dev_h2d, 0x3c, size_t(bytes), st_h2d));
+    CK(cudaMemsetAsync(dev_d2h, 0x5a, size_t(bytes), st_d2h));
+
+    std::vector<uint8_t> page_h2d;
+    std::vector<uint8_t> page_d2h;
+    void* host_h2d = nullptr;
+    void* host_d2h = nullptr;
+    if (pinned) {
+      CK(cudaHostAlloc(&pin_h2d, size_t(bytes), cudaHostAllocDefault));
+      CK(cudaHostAlloc(&pin_d2h, size_t(bytes), cudaHostAllocDefault));
+      std::memset(pin_h2d, 0x2b, size_t(bytes));
+      std::memset(pin_d2h, 0x4d, size_t(bytes));
+      host_h2d = pin_h2d;
+      host_d2h = pin_d2h;
+    } else {
+      page_h2d.assign(size_t(bytes), 0x2b);
+      page_d2h.assign(size_t(bytes), 0x4d);
+      host_h2d = page_h2d.data();
+      host_d2h = page_d2h.data();
+    }
+    CK(cudaStreamSynchronize(st_h2d));
+    CK(cudaStreamSynchronize(st_d2h));
+
+    // Matched-size host RAM read buffer streamed across `thr` worker threads.
+    const size_t n_u64 = size_t(bytes / sizeof(uint64_t));
+    std::vector<uint64_t> cpu_buf(n_u64, 0x9e3779b97f4a7c15ull);
+    std::atomic<uint64_t> cpu_sink{0};
+
+    // Persistent worker pool for the probe duration so thread-spawn overhead is excluded.
+    std::atomic<int> job_epoch{0};
+    std::atomic<int> done_count{0};
+    std::atomic<bool> pool_stop{false};
+    std::vector<std::thread> workers;
+    workers.reserve(size_t(thr > 1 ? thr - 1 : 0));
+    auto worker_slice = [&](int tid) {
+      const size_t begin = (n_u64 * size_t(tid)) / size_t(thr);
+      const size_t end = (n_u64 * size_t(tid + 1)) / size_t(thr);
+      uint64_t acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
+      size_t i = begin;
+      for (; i + 4 <= end; i += 4) {
+        acc0 += cpu_buf[i];
+        acc1 += cpu_buf[i + 1];
+        acc2 += cpu_buf[i + 2];
+        acc3 += cpu_buf[i + 3];
+      }
+      for (; i < end; ++i) acc0 += cpu_buf[i];
+      cpu_sink.fetch_xor(acc0 ^ acc1 ^ acc2 ^ acc3, std::memory_order_relaxed);
+    };
+    for (int t = 1; t < thr; ++t) {
+      workers.emplace_back([&, t]() {
+        int seen = 0;
+        while (true) {
+          int cur = job_epoch.load(std::memory_order_acquire);
+          while (cur == seen) {
+            if (pool_stop.load(std::memory_order_acquire)) return;
+            std::this_thread::yield();
+            cur = job_epoch.load(std::memory_order_acquire);
+          }
+          seen = cur;
+          worker_slice(t);
+          done_count.fetch_add(1, std::memory_order_release);
+        }
+      });
+    }
+    struct PoolGuard {
+      std::atomic<bool>& stop;
+      std::vector<std::thread>& ws;
+      ~PoolGuard() {
+        stop.store(true, std::memory_order_release);
+        for (auto& w : ws) {
+          if (w.joinable()) w.join();
+        }
+      }
+    } pool_guard{pool_stop, workers};
+
+    auto run_cpu_once = [&]() -> double {
+      const auto t0 = std::chrono::steady_clock::now();
+      done_count.store(0, std::memory_order_relaxed);
+      job_epoch.fetch_add(1, std::memory_order_release);
+      worker_slice(0);
+      while (done_count.load(std::memory_order_acquire) < thr - 1) {
+        std::this_thread::yield();
+      }
+      return std::max(1e-4, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    };
+
+    auto run_dma_once = [&](bool is_d2h) -> double {
+      cudaStream_t st = is_d2h ? st_d2h : st_h2d;
+      void* dst = is_d2h ? host_d2h : dev_h2d;
+      const void* src = is_d2h ? dev_d2h : host_h2d;
+      const cudaMemcpyKind kind = is_d2h ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice;
+      CK(cudaStreamSynchronize(st));
+      CK(cudaEventRecord(ev0, st));
+      CK(cudaMemcpyAsync(dst, src, size_t(bytes), kind, st));
+      CK(cudaEventRecord(ev1, st));
+      CK(cudaEventSynchronize(ev1));
+      float ms = 0.0f;
+      CK(cudaEventElapsedTime(&ms, ev0, ev1));
+      return std::max(1e-4, double(ms));
+    };
+
+    // Warmup each branch once.
+    (void)run_cpu_once();
+    (void)run_dma_once(false);
+    (void)run_dma_once(true);
+
+    auto measure_max = [&](auto&& fn) -> double {
+      double worst = 0.0;
+      for (int i = 0; i < n; ++i) worst = std::max(worst, fn());
+      return worst;
+    };
+
+    // 1. Solo baselines.
+    const double cpu_solo_ms = measure_max([&]() { return run_cpu_once(); });
+    const double dma_h2d_solo_ms = measure_max([&]() { return run_dma_once(false); });
+    const double dma_d2h_solo_ms = measure_max([&]() { return run_dma_once(true); });
+
+    // Helper: run a background contender loop until stop is set, guaranteeing active overlap.
+    auto with_bg = [&](auto&& bg_step, auto&& fg_measure) -> double {
+      std::atomic<bool> bg_started{false};
+      std::atomic<bool> bg_stop{false};
+      std::atomic<bool> bg_failed{false};
+      std::thread bg([&]() {
+        try {
+          bg_step();
+          bg_started.store(true, std::memory_order_release);
+          while (!bg_stop.load(std::memory_order_acquire)) {
+            bg_step();
+          }
+        } catch (...) {
+          bg_failed.store(true, std::memory_order_release);
+          bg_started.store(true, std::memory_order_release);
+        }
+      });
+      while (!bg_started.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      double res = 0.0;
+      try {
+        res = fg_measure();
+      } catch (...) {
+        bg_stop.store(true, std::memory_order_release);
+        bg.join();
+        throw;
+      }
+      bg_stop.store(true, std::memory_order_release);
+      bg.join();
+      if (bg_failed.load(std::memory_order_acquire)) {
+        throw std::runtime_error("background contender failed during concurrent RAM probe");
+      }
+      return res;
+    };
+
+    auto bg_h2d_step = [&]() {
+      CK(cudaMemcpyAsync(dev_h2d, host_h2d, size_t(bytes), cudaMemcpyHostToDevice, st_h2d));
+      CK(cudaStreamSynchronize(st_h2d));
+    };
+    auto bg_d2h_step = [&]() {
+      CK(cudaMemcpyAsync(host_d2h, dev_d2h, size_t(bytes), cudaMemcpyDeviceToHost, st_d2h));
+      CK(cudaStreamSynchronize(st_d2h));
+    };
+
+    // 2. Concurrent CPU + H2D.
+    const double conc_cpu_h2d_cpu = with_bg(bg_h2d_step, [&]() { return measure_max(run_cpu_once); });
+    const double conc_cpu_h2d_dma = with_bg([&]() { (void)run_cpu_once(); }, [&]() {
+      return measure_max([&]() { return run_dma_once(false); });
+    });
+
+    // 3. Concurrent CPU + D2H.
+    const double conc_cpu_d2h_cpu = with_bg(bg_d2h_step, [&]() { return measure_max(run_cpu_once); });
+    const double conc_cpu_d2h_dma = with_bg([&]() { (void)run_cpu_once(); }, [&]() {
+      return measure_max([&]() { return run_dma_once(true); });
+    });
+
+    // 4. Concurrent bidirectional H2D + D2H.
+    const double conc_h2d_d2h_h2d = with_bg(bg_d2h_step, [&]() {
+      return measure_max([&]() { return run_dma_once(false); });
+    });
+    const double conc_h2d_d2h_d2h = with_bg(bg_h2d_step, [&]() {
+      return measure_max([&]() { return run_dma_once(true); });
+    });
+
+    out->ok = 1;
+    out->sample_count = n;
+    out->cpu_threads = thr;
+    out->probe_bytes = bytes;
+    out->cpu_solo_ms = cpu_solo_ms;
+    out->dma_h2d_solo_ms = dma_h2d_solo_ms;
+    out->dma_d2h_solo_ms = dma_d2h_solo_ms;
+    out->concurrent_cpu_h2d_cpu_ms = conc_cpu_h2d_cpu;
+    out->concurrent_cpu_h2d_dma_ms = conc_cpu_h2d_dma;
+    out->concurrent_cpu_d2h_cpu_ms = conc_cpu_d2h_cpu;
+    out->concurrent_cpu_d2h_dma_ms = conc_cpu_d2h_dma;
+    out->concurrent_h2d_d2h_h2d_ms = conc_h2d_d2h_h2d;
+    out->concurrent_h2d_d2h_d2h_ms = conc_h2d_d2h_d2h;
+    return 0;
+  } catch (const OutOfDeviceMemory& e) {
+    out->vram_skipped = 1;
+    copy_err(out->error, e.what());
+    return 0;
+  } catch (const std::exception& e) {
+    copy_err(out->error, e.what());
+    return fail_exception(e, "startup_measure_concurrent_ram: ");
+  }
+}
+
 }  // namespace flyx::cuda

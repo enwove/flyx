@@ -389,12 +389,17 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
     if (w > std::numeric_limits<int>::max() / 2) break;
   }
   add_row_end(out.w_max);
+  // Section 5 R5 crossover boundaries: 8/9, 16/17, 31/32 plus backend-reported switches.
+  add_row_end(8);
+  add_row_end(9);
   if (gdn_round_max_rows > 0) {
     add_row_end(gdn_round_max_rows);
     add_row_end(gdn_round_max_rows + 1);
   }
   add_row_end(FLYX_MAX_ROWS);
   add_row_end(FLYX_MAX_ROWS + 1);
+  add_row_end(31);
+  add_row_end(32);
   if (moe_prefill_min_rows > 1) {
     add_row_end(moe_prefill_min_rows - 1);
     add_row_end(moe_prefill_min_rows);
@@ -483,6 +488,7 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
 
   const int n_layers = static_cast<int>(baked.residency.size());
   const int probe_ctx_hi = std::max(64, clamped_ctx);
+  double min_pcie_stage_bytes = std::numeric_limits<double>::infinity();
   if (layer_work && n_layers > 0) {
     for (const auto& cand : candidates) {
       for (int l = 0; l < n_layers; ++l) {
@@ -568,6 +574,9 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
                          st.device == interfaces::WorkStage::Device::pcie_d2h) {
                 add_transfer(st.device,
                              st.pinned_host ? plan::HostMemoryClass::pinned : plan::HostMemoryClass::pageable);
+                if (st.bytes > 0.0 && std::isfinite(st.bytes)) {
+                  min_pcie_stage_bytes = std::min(min_pcie_stage_bytes, st.bytes);
+                }
               }
             }
           }
@@ -732,9 +741,15 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
     }
     vec.push_back(v);
   };
+  push_unique_pos(out.transfer_bytes, transfer_sizes.tiny_activation_bytes);
   push_unique_pos(out.transfer_bytes, transfer_sizes.single_expert_bytes);
   push_unique_pos(out.transfer_bytes, transfer_sizes.single_layer_bytes);
   push_unique_pos(out.transfer_bytes, transfer_sizes.max_batch_bytes);
+  if (!out.transfer_bytes.empty() && std::isfinite(min_pcie_stage_bytes) && min_pcie_stage_bytes > 0.0) {
+    const double cur_min = *std::min_element(out.transfer_bytes.begin(), out.transfer_bytes.end());
+    const double tiny_floor = std::max(256.0, std::floor(min_pcie_stage_bytes));
+    if (tiny_floor < cur_min) push_unique_pos(out.transfer_bytes, tiny_floor);
+  }
   std::sort(out.transfer_bytes.begin(), out.transfer_bytes.end());
 
   if (!out.transfer_bytes.empty()) {
@@ -742,6 +757,10 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
     add_transfer(interfaces::WorkStage::Device::pcie_d2h, plan::HostMemoryClass::pinned);
     add_transfer(interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pageable);
     add_transfer(interfaces::WorkStage::Device::pcie_d2h, plan::HostMemoryClass::pageable);
+    out.measure_concurrent_ram = true;
+    const double base_probe = std::min(std::max(out.transfer_bytes.back(), double(16ull << 20)), double(64ull << 20));
+    out.concurrent_ram_probe_bytes = static_cast<uint64_t>(base_probe);
+    out.concurrent_ram_cpu_threads = std::max(1, baked.cpu_threads);
   }
 
   push_unique_pos(out.residency_shrink_bytes, residency_sizes.small_shrink_bytes);
@@ -822,6 +841,24 @@ bool save_startup_measurements(const std::string& cache_dir, const std::string& 
   }
   j["residency_series"] = std::move(res);
 
+  nlohmann::json cram = nlohmann::json::array();
+  for (const auto& cp : speed.concurrent_ram_profiles) {
+    cram.push_back({{"memory_class", int(cp.memory_class)},
+                    {"cpu_threads", cp.cpu_threads},
+                    {"probe_bytes", cp.probe_bytes},
+                    {"cpu_solo_bytes_per_ms", cp.cpu_solo_bytes_per_ms},
+                    {"dma_h2d_solo_bytes_per_ms", cp.dma_h2d_solo_bytes_per_ms},
+                    {"dma_d2h_solo_bytes_per_ms", cp.dma_d2h_solo_bytes_per_ms},
+                    {"concurrent_cpu_bytes_per_ms", cp.concurrent_cpu_bytes_per_ms},
+                    {"concurrent_dma_h2d_bytes_per_ms", cp.concurrent_dma_h2d_bytes_per_ms},
+                    {"concurrent_dma_d2h_bytes_per_ms", cp.concurrent_dma_d2h_bytes_per_ms},
+                    {"concurrent_h2d_with_d2h_bytes_per_ms", cp.concurrent_h2d_with_d2h_bytes_per_ms},
+                    {"concurrent_d2h_with_h2d_bytes_per_ms", cp.concurrent_d2h_with_h2d_bytes_per_ms},
+                    {"sample_count", cp.sample_count},
+                    {"scope", cp.scope}});
+  }
+  j["concurrent_ram_profiles"] = std::move(cram);
+
   const std::string path = startup_cache_path(cache_dir, key);
   if (!interfaces::write_file_atomic(os::to_path(path), j.dump())) {
     if (err) *err = "failed to write startup measurement cache: " + path;
@@ -897,6 +934,28 @@ bool load_startup_measurements(const std::string& cache_dir, const std::string& 
           plan::record_residency_point(loaded, dir, jp.value("bytes", 0.0), jp.value("min_ms", 0.0),
                                        jp.value("max_ms", 0.0), jp.value("sample_count", 0), &diag);
         }
+      }
+    }
+  }
+  if (j.contains("concurrent_ram_profiles") && j["concurrent_ram_profiles"].is_array()) {
+    for (const auto& jc : j["concurrent_ram_profiles"]) {
+      if (!jc.is_object()) continue;
+      plan::ConcurrentRamProfile cp;
+      cp.memory_class = static_cast<plan::HostMemoryClass>(jc.value("memory_class", 0));
+      cp.cpu_threads = jc.value("cpu_threads", 1);
+      cp.probe_bytes = jc.value("probe_bytes", 0.0);
+      cp.cpu_solo_bytes_per_ms = jc.value("cpu_solo_bytes_per_ms", 0.0);
+      cp.dma_h2d_solo_bytes_per_ms = jc.value("dma_h2d_solo_bytes_per_ms", 0.0);
+      cp.dma_d2h_solo_bytes_per_ms = jc.value("dma_d2h_solo_bytes_per_ms", 0.0);
+      cp.concurrent_cpu_bytes_per_ms = jc.value("concurrent_cpu_bytes_per_ms", 0.0);
+      cp.concurrent_dma_h2d_bytes_per_ms = jc.value("concurrent_dma_h2d_bytes_per_ms", 0.0);
+      cp.concurrent_dma_d2h_bytes_per_ms = jc.value("concurrent_dma_d2h_bytes_per_ms", 0.0);
+      cp.concurrent_h2d_with_d2h_bytes_per_ms = jc.value("concurrent_h2d_with_d2h_bytes_per_ms", 0.0);
+      cp.concurrent_d2h_with_h2d_bytes_per_ms = jc.value("concurrent_d2h_with_h2d_bytes_per_ms", 0.0);
+      cp.sample_count = jc.value("sample_count", 0);
+      cp.scope = jc.value("scope", std::string{});
+      if (cp.sample_count >= 2 && cp.probe_bytes > 0.0) {
+        loaded.concurrent_ram_profiles.push_back(std::move(cp));
       }
     }
   }
@@ -1058,11 +1117,16 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
       bool measured = false;
       int delta = 0;
       double shrink_bytes = 0;
+      uint32_t shrink_pages = 0;
+      bool shrink_host_mirror = false;
       double shrink_min_ms = 0;
       double shrink_max_ms = 0;
       double grow_bytes = 0;
+      uint32_t grow_pages = 0;
+      bool grow_host_mirror = false;
       double grow_min_ms = 0;
       double grow_max_ms = 0;
+      int graph_invalidations = 0;
       int sample_count = 0;
     };
     std::vector<Tier> tiers;  // [0]=small_delta, [1]=large_delta
@@ -1102,6 +1166,7 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
         double g_min = std::numeric_limits<double>::infinity();
         double g_max = 0.0;
         double s_bytes = 0.0, g_bytes = 0.0;
+        uint32_t s_pages = 0, g_pages = 0;
         int got = 0;
         for (int rep = 0; rep < target_samples; ++rep) {
           flyx_residency_cost down{}, up{};
@@ -1120,6 +1185,8 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
           }
           s_bytes = double(down.bytes);
           g_bytes = double(up.bytes);
+          s_pages = down.pages;
+          g_pages = up.pages;
           s_min = std::min(s_min, down.ms);
           s_max = std::max(s_max, down.ms);
           g_min = std::min(g_min, up.ms);
@@ -1130,11 +1197,17 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
         out_t->measured = true;
         out_t->delta = delta;
         out_t->shrink_bytes = s_bytes;
+        out_t->shrink_pages = s_pages;
+        out_t->shrink_host_mirror = (s_bytes < g_bytes);
         out_t->shrink_min_ms = s_min;
         out_t->shrink_max_ms = s_max;
         out_t->grow_bytes = g_bytes;
+        out_t->grow_pages = g_pages;
+        out_t->grow_host_mirror = false;
         out_t->grow_min_ms = g_min;
         out_t->grow_max_ms = g_max;
+        // Mapped VMM page relocation keeps virtual addresses stable (0 graph invalidations).
+        out_t->graph_invalidations = 0;
         out_t->sample_count = got;
         return true;
       };
@@ -1200,6 +1273,10 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
     const auto& t = res_cache->tiers[ti];
     r.ok = true;
     r.measured_bytes = (dir == plan::ResidencySeries::Direction::shrink) ? t.shrink_bytes : t.grow_bytes;
+    r.measured_pages = (dir == plan::ResidencySeries::Direction::shrink) ? t.shrink_pages : t.grow_pages;
+    r.host_mirror_present =
+        (dir == plan::ResidencySeries::Direction::shrink) ? t.shrink_host_mirror : t.grow_host_mirror;
+    r.graph_invalidations = t.graph_invalidations;
     r.min_ms = (dir == plan::ResidencySeries::Direction::shrink) ? t.shrink_min_ms : t.grow_min_ms;
     r.max_ms = (dir == plan::ResidencySeries::Direction::shrink) ? t.shrink_max_ms : t.grow_max_ms;
     r.sample_count = t.sample_count;
@@ -1275,6 +1352,41 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
     r.sample_count = out.sample_count;
     return r;
   };
+
+  if (flyx_backend_has_concurrent_ram_probe(api)) {
+    ops.measure_concurrent_ram = [api](plan::HostMemoryClass mem_class, uint64_t bytes, int cpu_threads,
+                                       int repeats) -> std::optional<plan::ConcurrentRamProfile> {
+      const int32_t pinned = (mem_class == plan::HostMemoryClass::pinned) ? 1 : 0;
+      flyx_startup_concurrent_ram_result res{};
+      if (api->startup_measure_concurrent_ram(pinned, bytes, std::max(1, cpu_threads), std::max(3, repeats), &res) !=
+              0 ||
+          !res.ok || res.sample_count < 2 || res.probe_bytes == 0) {
+        return std::nullopt;
+      }
+      const double b = double(res.probe_bytes);
+      plan::ConcurrentRamProfile cp;
+      cp.memory_class = mem_class;
+      cp.cpu_threads = res.cpu_threads;
+      cp.probe_bytes = b;
+      cp.cpu_solo_bytes_per_ms = res.cpu_solo_ms > 0.0 ? b / res.cpu_solo_ms : 0.0;
+      cp.dma_h2d_solo_bytes_per_ms = res.dma_h2d_solo_ms > 0.0 ? b / res.dma_h2d_solo_ms : 0.0;
+      cp.dma_d2h_solo_bytes_per_ms = res.dma_d2h_solo_ms > 0.0 ? b / res.dma_d2h_solo_ms : 0.0;
+      const double conc_cpu_ms = std::max(res.concurrent_cpu_h2d_cpu_ms, res.concurrent_cpu_d2h_cpu_ms);
+      cp.concurrent_cpu_bytes_per_ms = conc_cpu_ms > 0.0 ? b / conc_cpu_ms : 0.0;
+      cp.concurrent_dma_h2d_bytes_per_ms =
+          res.concurrent_cpu_h2d_dma_ms > 0.0 ? b / res.concurrent_cpu_h2d_dma_ms : 0.0;
+      cp.concurrent_dma_d2h_bytes_per_ms =
+          res.concurrent_cpu_d2h_dma_ms > 0.0 ? b / res.concurrent_cpu_d2h_dma_ms : 0.0;
+      cp.concurrent_h2d_with_d2h_bytes_per_ms =
+          res.concurrent_h2d_d2h_h2d_ms > 0.0 ? b / res.concurrent_h2d_d2h_h2d_ms : 0.0;
+      cp.concurrent_d2h_with_h2d_bytes_per_ms =
+          res.concurrent_h2d_d2h_d2h_ms > 0.0 ? b / res.concurrent_h2d_d2h_d2h_ms : 0.0;
+      cp.sample_count = res.sample_count;
+      cp.scope = std::string("concurrent_ram_") + (pinned ? "pinned" : "pageable") + "_t" +
+                 std::to_string(res.cpu_threads);
+      return cp;
+    };
+  }
   return ops;
 }
 
@@ -1361,10 +1473,10 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
       else if (sid == "moe_merge") kind = "moe_merge";
       else if (sid.rfind("moe_", 0) == 0) kind = "moe";
       else if (sid == "ffn") kind = "ffn";
-      char buf[256];
-      std::snprintf(buf, sizeof(buf), "%s|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d", kind.c_str(), d.hidden, d.inter,
-                    d.n_heads, d.n_kv, d.head_dim, d.sliding_window, d.n_experts, d.expert_inter, d.hc_streams,
-                    d.ple_embed, int(ke.scope.precision));
+      char buf[320];
+      std::snprintf(buf, sizeof(buf), "%s|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d", kind.c_str(), d.hidden,
+                    d.inter, d.n_heads, d.n_kv, d.head_dim, d.sliding_window, d.qsa_keep, d.qsa_group, d.gdn_nk,
+                    d.gdn_dv, d.n_experts, d.expert_inter, d.hc_streams, d.ple_embed, int(ke.scope.precision));
       return buf;
     };
 
@@ -1400,6 +1512,11 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
     }
 
     for (const auto& [gk, bg] : groups) {
+      if (target_batch == plan::BatchKind::single &&
+          std::find(report->signature_classes.begin(), report->signature_classes.end(), gk) ==
+              report->signature_classes.end()) {
+        report->signature_classes.push_back(gk);
+      }
       const std::vector<int> ctxs = bg.depends_on_context ? scopes.context_points : std::vector<int>{0};
       // Collect per-entry points across (r, ctx) before inserting into SpeedTable.
       std::vector<std::vector<std::vector<plan::MeasurementSeries::Point>>> per_entry_alias_pts(bg.indices.size());
@@ -1823,6 +1940,19 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
       recorded_bytes.push_back(actual_bytes);
       std::string diag;
       plan::record_residency_point(*speed, dir, actual_bytes, pr.min_ms, pr.max_ms, pr.sample_count, &diag);
+      // Estimate remap + publication overhead as total move time minus pinned DMA copy floor.
+      double remap_est = 0.0;
+      const plan::TimeSource ts_dma(*speed, plan::BatchKind::single);
+      const auto dma_dev = (dir == plan::ResidencySeries::Direction::shrink)
+                               ? interfaces::WorkStage::Device::pcie_d2h
+                               : interfaces::WorkStage::Device::pcie_h2d;
+      const auto dma_b = ts_dma.pcie_transfer_ms(dma_dev, plan::HostMemoryClass::pinned, actual_bytes);
+      if (dma_b.ok && dma_b.ms > 0.0) {
+        remap_est = std::max(0.0, pr.max_ms - dma_b.ms);
+      }
+      report->residency_deltas.push_back(ResidencyDeltaRecord{
+          dir, actual_bytes, pr.measured_pages, pr.host_mirror_present, pr.min_ms, pr.max_ms, remap_est,
+          pr.graph_invalidations, pr.sample_count});
       ++speed->version;
       ++report->scopes_measured;
     }
@@ -1849,9 +1979,66 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
     }
   }
 
-  // 5. Validate merged series for physical contradictions (SeriesContradiction / MeasuredTimeDiff).
+  // 4b. Measure concurrent host RAM profiles (CPU+DMA and H2D+D2H) at matched sizes, threads, and host class.
+  if (scopes.measure_concurrent_ram && ops.measure_concurrent_ram && scopes.concurrent_ram_probe_bytes >= 4096) {
+    const int thr = std::max(1, scopes.concurrent_ram_cpu_threads);
+    for (plan::HostMemoryClass mc : {plan::HostMemoryClass::pinned, plan::HostMemoryClass::pageable}) {
+      const plan::ConcurrentRamProfile* cached = nullptr;
+      for (const auto& existing : speed->concurrent_ram_profiles) {
+        if (existing.memory_class == mc && existing.cpu_threads == thr && existing.sample_count >= 2 &&
+            existing.probe_bytes > 0.0) {
+          cached = &existing;
+          break;
+        }
+      }
+      if (cached) {
+        report->concurrent_ram_profiles.push_back(*cached);
+        ++report->scopes_reused_from_cache;
+        continue;
+      }
+      if (!budget_ok()) continue;
+      if (auto measured = ops.measure_concurrent_ram(mc, scopes.concurrent_ram_probe_bytes, thr, repeats)) {
+        speed->concurrent_ram_profiles.push_back(*measured);
+        report->concurrent_ram_profiles.push_back(*measured);
+        ++speed->version;
+        ++report->scopes_measured;
+      }
+    }
+  } else {
+    report->concurrent_ram_profiles = speed->concurrent_ram_profiles;
+  }
+
+  // 5. Validate merged series for physical contradictions (SeriesContradiction / MeasuredTimeDiff)
+  //    and compute 3-size copy linearity checks (Section 5).
   index = plan::build_measurement_series_index(*speed);
   for (const auto& ls : index) {
+    if (ls.batch == plan::BatchKind::single && ls.varies == plan::MeasurementSeries::Varies::bytes) {
+      std::vector<const plan::MeasurementSeries::Point*> healthy;
+      for (size_t pi = 0; pi < ls.points.size(); ++pi) {
+        if (pi < ls.excluded.size() && ls.excluded[pi]) continue;
+        if (ls.points[pi].sample_count >= 2 && ls.points[pi].bytes > 0.0 && ls.points[pi].max_ms > 0.0) {
+          healthy.push_back(&ls.points[pi]);
+        }
+      }
+      if (healthy.size() >= 3) {
+        std::sort(healthy.begin(), healthy.end(),
+                  [](const auto* a, const auto* b) { return a->bytes < b->bytes; });
+        const auto* lo = healthy.front();
+        const auto* mid = healthy[healthy.size() / 2];
+        const auto* hi = healthy.back();
+        const double d_bytes = hi->bytes - lo->bytes;
+        if (d_bytes > 0.0) {
+          const double slope = (hi->max_ms - lo->max_ms) / d_bytes;
+          const double alpha_ms = lo->max_ms - slope * lo->bytes;
+          const double beta_gbps = (slope > 0.0) ? (1.0 / (slope * 1e6)) : 0.0;
+          const double pred_mid = alpha_ms + slope * mid->bytes;
+          const double rel_err = (mid->max_ms > 0.0) ? (std::fabs(pred_mid - mid->max_ms) / mid->max_ms * 100.0) : 0.0;
+          report->copy_linearity_checks.push_back(CopyLinearityCheck{
+              ls.device, ls.host_memory_class, lo->bytes, mid->bytes, hi->bytes, alpha_ms, beta_gbps, mid->max_ms,
+              pred_mid, rel_err});
+        }
+      }
+    }
     for (const auto& c : ls.contradictions) {
       report->contradictions.push_back(c);
       plan::MeasuredTimeDiff diff;

@@ -701,6 +701,117 @@ void test_section_11b_rules() {
   }
 }
 
+void test_section5_r5_measurements_and_non_extrapolation() {
+  // 1. ABI 91 compatibility and concurrent RAM probe hook check.
+  flyx_backend_api abi90{};
+  abi90.abi_version = 90u;
+  abi90.struct_size = offsetof(flyx_backend_api, startup_measure_graph_capture) +
+                      sizeof(abi90.startup_measure_graph_capture);
+  check(flyx_backend_abi_compatible(&abi90) != 0, "ABI 90 remains backward compatible");
+  check(!flyx_backend_has_concurrent_ram_probe(&abi90), "ABI 90 reports no concurrent RAM probe");
+  flyx_backend_api abi91{};
+  abi91.abi_version = FLYX_BACKEND_ABI_VERSION;
+  abi91.struct_size = sizeof(flyx_backend_api);
+  check(flyx_backend_abi_compatible(&abi91) != 0, "ABI 91 compatible");
+  check(!flyx_backend_has_concurrent_ram_probe(&abi91), "ABI 91 null concurrent RAM probe returns false");
+  abi91.startup_measure_concurrent_ram = [](int32_t, uint64_t, int32_t, int32_t,
+                                            flyx_startup_concurrent_ram_result*) { return 0; };
+  check(flyx_backend_has_concurrent_ram_probe(&abi91) != 0, "ABI 91 populated concurrent RAM probe returns true");
+
+  // 2. 3-size copy linearity check + concurrent RAM measurement & cache persistence + non-extrapolation.
+  const auto baked = make_baked(2);
+  const std::vector<plan::OffloadPlan> cands = {
+      {4, 32, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::pass_by_pass, false}};
+  exec::TransferProbeSizes t_sizes;
+  t_sizes.tiny_activation_bytes = 4096.0;
+  t_sizes.single_expert_bytes = 4.0 * 1024.0 * 1024.0;
+  t_sizes.single_layer_bytes = 16.0 * 1024.0 * 1024.0;
+  t_sizes.max_batch_bytes = 64.0 * 1024.0 * 1024.0;
+  const exec::ResidencyProbeSizes r_sizes{256.0 * 1024.0, 4.0 * 1024.0 * 1024.0, 256.0 * 1024.0,
+                                          4.0 * 1024.0 * 1024.0};
+  const auto scopes =
+      exec::collect_scopes_to_measure(baked, cands, test_layer_work, 32, 256, plan::PassDtypes{}, t_sizes, r_sizes, true);
+  check(scopes.measure_concurrent_ram && scopes.concurrent_ram_probe_bytes >= (16ull << 20),
+        "collect_scopes_to_measure schedules concurrent RAM probe");
+  check(scopes.transfer_bytes.size() >= 4 && scopes.transfer_bytes.front() <= 4096.0,
+        "3+ size copy ladder starts at tiny activation message (<= 4 KiB)");
+  auto has_r = [&](int r) { return std::find(scopes.rows.begin(), scopes.rows.end(), r) != scopes.rows.end(); };
+  check(has_r(8) && has_r(9) && has_r(16) && has_r(17) && has_r(31) && has_r(32),
+        "crossover boundaries 8/9, 16/17, 31/32 always placed in row ladder");
+
+  auto ops = make_healthy_ops(nullptr, nullptr, nullptr, nullptr);
+  int cram_calls = 0;
+  ops.measure_concurrent_ram = [&](plan::HostMemoryClass mc, uint64_t bytes, int thr,
+                                   int repeats) -> std::optional<plan::ConcurrentRamProfile> {
+    ++cram_calls;
+    plan::ConcurrentRamProfile cp;
+    cp.memory_class = mc;
+    cp.cpu_threads = thr;
+    cp.probe_bytes = double(bytes);
+    cp.cpu_solo_bytes_per_ms = 40e6;
+    cp.dma_h2d_solo_bytes_per_ms = (mc == plan::HostMemoryClass::pinned) ? 24e6 : 12e6;
+    cp.dma_d2h_solo_bytes_per_ms = (mc == plan::HostMemoryClass::pinned) ? 22e6 : 11e6;
+    cp.concurrent_cpu_bytes_per_ms = 28e6;
+    cp.concurrent_dma_h2d_bytes_per_ms = (mc == plan::HostMemoryClass::pinned) ? 18e6 : 9e6;
+    cp.concurrent_dma_d2h_bytes_per_ms = (mc == plan::HostMemoryClass::pinned) ? 17e6 : 8e6;
+    cp.concurrent_h2d_with_d2h_bytes_per_ms = (mc == plan::HostMemoryClass::pinned) ? 20e6 : 10e6;
+    cp.concurrent_d2h_with_h2d_bytes_per_ms = (mc == plan::HostMemoryClass::pinned) ? 19e6 : 9e6;
+    cp.sample_count = repeats;
+    cp.scope = "mock_cram";
+    return cp;
+  };
+  const std::string cdir =
+      (std::filesystem::temp_directory_path() / "flyx_startup_r5_cache").string();
+  std::error_code ec;
+  std::filesystem::remove_all(os::to_path(cdir), ec);
+
+  exec::StartupMeasurementOptions opts;
+  opts.repeats = 3;
+  opts.cache_dir = cdir;
+  opts.persist_on_success = true;
+  opts.cache_id.gpu_name = "TestGPU";
+  opts.cache_id.driver_version = "drv1";
+  opts.cache_id.backend_name = "cuda";
+  opts.cache_id.backend_build = "r5";
+
+  plan::SpeedTable sp_cold;
+  exec::StartupMeasurementReport rep_cold;
+  check(exec::run_startup_measurement(scopes, ops, opts, &sp_cold, &rep_cold) && rep_cold.ok,
+        "R5 cold startup measurement succeeds: " + rep_cold.refusal_reason);
+  check(cram_calls == 2 && sp_cold.concurrent_ram_profiles.size() == 2 &&
+            rep_cold.concurrent_ram_profiles.size() == 2,
+        "concurrent RAM probe measures both pinned and pageable classes");
+  check(rep_cold.copy_linearity_checks.size() == 4,
+        "3-size copy linearity check runs for all 4 (H2D|D2H) x (pinned|pageable) classes");
+  check(rep_cold.residency_deltas.size() == 4,
+        "2-delta residency probe records all 4 (small/large x shrink/grow) delta records");
+
+  // Reload from cache: concurrent_ram_profiles persist with 0 re-probes!
+  cram_calls = 0;
+  plan::SpeedTable sp_warm;
+  exec::StartupMeasurementReport rep_warm;
+  check(exec::run_startup_measurement(scopes, ops, opts, &sp_warm, &rep_warm) && rep_warm.ok &&
+            rep_warm.loaded_from_cache && cram_calls == 0 && sp_warm.concurrent_ram_profiles.size() == 2,
+        "concurrent_ram_profiles round-trip cleanly through startup cache JSON");
+
+  // Regression: two-rule non-extrapolation refuses strictly below first_healthy and above last_healthy!
+  const plan::TimeSource ts(sp_warm, plan::BatchKind::single);
+  const auto pcie_below = ts.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_h2d,
+                                              plan::HostMemoryClass::pinned, 128.0);
+  const auto pcie_above = ts.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_h2d,
+                                              plan::HostMemoryClass::pinned, 128.0 * 1024.0 * 1024.0);
+  const auto pcie_mid = ts.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_h2d,
+                                            plan::HostMemoryClass::pinned, 8.0 * 1024.0 * 1024.0);
+  check(!pcie_below.ok && !pcie_above.ok && pcie_mid.ok,
+        "two-rule non-extrapolation refuses < first_healthy (128 B) and > last_healthy (128 MiB) while pricing interior");
+  const auto res_below = ts.residency_change_ms(plan::ResidencySeries::Direction::shrink, 1024.0);
+  const auto res_above = ts.residency_change_ms(plan::ResidencySeries::Direction::shrink, 16.0 * 1024.0 * 1024.0);
+  const auto res_mid = ts.residency_change_ms(plan::ResidencySeries::Direction::shrink, 1024.0 * 1024.0);
+  check(!res_below.ok && !res_above.ok && res_mid.ok,
+        "residency series refuses < first_healthy and > last_healthy while pricing interior");
+  std::filesystem::remove_all(os::to_path(cdir), ec);
+}
+
 }  // namespace
 
 int main() {
@@ -708,5 +819,6 @@ int main() {
   test_persistence_and_incremental_reload();
   test_refusals_vram_skip_and_contradiction();
   test_section_11b_rules();
+  test_section5_r5_measurements_and_non_extrapolation();
   return flyx::test::finish("startup_measurement_test");
 }

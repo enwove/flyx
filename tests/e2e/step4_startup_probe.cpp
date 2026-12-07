@@ -235,7 +235,8 @@ int find_rep_block(const interfaces::Model& model, const ExtractedModelInfo& inf
     if ((k.find("attn") != std::string::npos || k.find("qsa") != std::string::npos) && l.mixer_block >= 0) {
       const auto kind = desc.blocks[l.mixer_block].kind;
       if (kind == FLYX_BLOCK_ATTN && desc.blocks[l.mixer_block].attn.n_heads == d.n_heads &&
-          desc.blocks[l.mixer_block].attn.window == d.sliding_window) {
+          desc.blocks[l.mixer_block].attn.window == d.sliding_window &&
+          (desc.blocks[l.mixer_block].attn.has_indexer != 0) == (d.qsa_keep > 0)) {
         return l.mixer_block;
       }
       if (kind == FLYX_BLOCK_REL_ATTN && desc.blocks[l.mixer_block].rel_attn.n_heads == d.n_heads &&
@@ -1102,6 +1103,7 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
   }
 
   exec::TransferProbeSizes t_sizes;
+  t_sizes.tiny_activation_bytes = 4096.0;
   t_sizes.single_expert_bytes = single_expert_bytes > 0 ? single_expert_bytes : (4.0 * 1024.0 * 1024.0);
   t_sizes.single_layer_bytes = single_layer_bytes > 0 ? single_layer_bytes : (32.0 * 1024.0 * 1024.0);
   t_sizes.max_batch_bytes = std::max(t_sizes.single_layer_bytes * 2.0, 64.0 * 1024.0 * 1024.0);
@@ -1215,6 +1217,88 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
   plan::SpeedTable warm_speed;
   exec::StartupMeasurementReport warm_rep;
   const bool warm_ok = exec::run_startup_measurement(scopes, ops, opts, &warm_speed, &warm_rep);
+
+  // Section 5 R5 equal-workload crossover probes at 8/9, 16/17, 31/32 (both sides where legal,
+  // identical workload & deterministic router IDs) plus MoE 31+1 vs 32 discontinuity.
+  nlohmann::json crossover_j = nlohmann::json::array();
+  if (flyx_backend_has_startup_probe(api) && api->startup_measure_stages) {
+    auto probe_block_pair = [&](int blk_idx, const std::string& blk_label, int r_lo, int fr_lo, int r_hi, int fr_hi,
+                                const std::string& pair_label, bool plus_one_lo) {
+      auto call_one = [&](int rows, int force_round) -> flyx_startup_stages_result {
+        flyx_startup_stage_req req{};
+        req.block_index = blk_idx;
+        req.rows = rows;
+        req.context_pos = 0;
+        req.repeats = 3;
+        req.force_round = force_round;
+        req.fused = 1;
+        req.bypass_cold_cpu = 1;
+        req.probe_max_ctx = std::max(512, rows + FLYX_MAX_ROWS + 64);
+        flyx_startup_stages_result out{};
+        (void)api->startup_measure_stages(bm, &req, &out);
+        return out;
+      };
+      const auto lo = call_one(r_lo, fr_lo);
+      const auto hi = call_one(r_hi, fr_hi);
+      flyx_startup_stages_result one{};
+      if (plus_one_lo) one = call_one(1, 1);
+      if (lo.ok && hi.ok && (!plus_one_lo || one.ok)) {
+        const double lo_min = lo.block_min_ms + (plus_one_lo ? one.block_min_ms : 0.0);
+        const double lo_max = lo.block_max_ms + (plus_one_lo ? one.block_max_ms : 0.0);
+        crossover_j.push_back({
+            {"block_index", blk_idx},
+            {"block_label", blk_label},
+            {"pair", pair_label},
+            {"lo_rows", r_lo},
+            {"lo_force_round", fr_lo},
+            {"hi_rows", r_hi},
+            {"hi_force_round", fr_hi},
+            {"plus_one_lo", plus_one_lo},
+            {"lo_min_ms", lo_min},
+            {"lo_max_ms", lo_max},
+            {"hi_min_ms", hi.block_min_ms},
+            {"hi_max_ms", hi.block_max_ms},
+            {"hi_over_lo_ratio", lo_max > 0.0 ? hi.block_max_ms / lo_max : 0.0},
+        });
+      }
+    };
+    const flyx_model_desc& desc = model.desc();
+    std::vector<std::pair<int, std::string>> rep_blocks;
+    auto add_rep = [&](int bi, const std::string& lbl) {
+      if (bi < 0) return;
+      for (const auto& p : rep_blocks) {
+        if (p.first == bi) return;
+      }
+      rep_blocks.emplace_back(bi, lbl);
+    };
+    for (const auto& ld : minfo.layers) {
+      if (ld.mixer_block >= 0) {
+        const auto k = desc.blocks[ld.mixer_block].kind;
+        if (k == FLYX_BLOCK_GDN) add_rep(ld.mixer_block, "gdn");
+        else if (k == FLYX_BLOCK_ATTN && ld.is_qsa) add_rep(ld.mixer_block, "attn_qsa");
+        else if (k == FLYX_BLOCK_ATTN && ld.dims.sliding_window > 0) add_rep(ld.mixer_block, "attn_window");
+        else if (k == FLYX_BLOCK_ATTN) add_rep(ld.mixer_block, "attn_full");
+        else if (k == FLYX_BLOCK_REL_ATTN) add_rep(ld.mixer_block, "rel_attn");
+      }
+      if (ld.ffn_block >= 0) {
+        const auto k = desc.blocks[ld.ffn_block].kind;
+        if (k == FLYX_BLOCK_MOE) add_rep(ld.ffn_block, "moe");
+        else if (k == FLYX_BLOCK_MLP) add_rep(ld.ffn_block, "mlp");
+      }
+    }
+    for (const auto& [bi, lbl] : rep_blocks) {
+      // Equal-workload both-sides probes at r=8 and r=16 (round vs prefill on identical rows).
+      probe_block_pair(bi, lbl, 8, 1, 8, 0, "8_round_vs_8_prefill", false);
+      probe_block_pair(bi, lbl, 8, 1, 9, 0, "8_vs_9", false);
+      probe_block_pair(bi, lbl, 16, 1, 16, 0, "16_round_vs_16_prefill", false);
+      probe_block_pair(bi, lbl, 16, 1, 17, 0, "16_vs_17", false);
+      probe_block_pair(bi, lbl, 31, 0, 32, 0, "31_vs_32", false);
+      if (lbl == "moe") {
+        // Explicit equal-workload 31+1 vs 32 discontinuity for MoE staged projection switch.
+        probe_block_pair(bi, lbl, 31, 0, 32, 0, "31_plus_1_vs_32", true);
+      }
+    }
+  }
 
   const plan::PassPricer pricer_single(baked, cold_speed, plan::BatchKind::single, layer_work_into_fn, buf_count, dtypes);
   const plan::PassPricer pricer_fused(baked, cold_speed, plan::BatchKind::fused_decode, layer_work_into_fn, buf_count,
@@ -1626,6 +1710,47 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
                     {"cap_bytes", bp.capacity_bytes}, {"lo_bytes", bp.lo_bytes}, {"hi_bytes", bp.hi_bytes},
                     {"split", bp.scope_split}});
   }
+  nlohmann::json lin_j = nlohmann::json::array();
+  for (const auto& lc : cold_rep.copy_linearity_checks) {
+    lin_j.push_back({{"direction", plan::device_name(lc.direction)},
+                     {"memory_class", lc.memory_class == plan::HostMemoryClass::pinned ? "pinned" : "pageable"},
+                     {"lo_bytes", lc.lo_bytes},
+                     {"mid_bytes", lc.mid_bytes},
+                     {"hi_bytes", lc.hi_bytes},
+                     {"alpha_ms", lc.alpha_ms},
+                     {"beta_gbps", lc.beta_gbps},
+                     {"mid_measured_ms", lc.mid_measured_ms},
+                     {"mid_predicted_ms", lc.mid_predicted_ms},
+                     {"rel_error_pct", lc.rel_error_pct}});
+  }
+  nlohmann::json rdelta_j = nlohmann::json::array();
+  for (const auto& rd : cold_rep.residency_deltas) {
+    rdelta_j.push_back({{"direction", rd.direction == plan::ResidencySeries::Direction::shrink ? "shrink" : "grow"},
+                        {"bytes", rd.bytes},
+                        {"pages", rd.pages},
+                        {"host_mirror_present", rd.host_mirror_present},
+                        {"min_ms", rd.min_ms},
+                        {"max_ms", rd.max_ms},
+                        {"remap_and_pub_est_ms", rd.remap_and_pub_est_ms},
+                        {"graph_invalidations", rd.graph_invalidations},
+                        {"sample_count", rd.sample_count}});
+  }
+  nlohmann::json cram_j = nlohmann::json::array();
+  for (const auto& cp : cold_rep.concurrent_ram_profiles) {
+    cram_j.push_back({{"memory_class", cp.memory_class == plan::HostMemoryClass::pinned ? "pinned" : "pageable"},
+                      {"cpu_threads", cp.cpu_threads},
+                      {"probe_bytes", cp.probe_bytes},
+                      {"cpu_solo_gbps", cp.cpu_solo_bytes_per_ms / 1e6},
+                      {"dma_h2d_solo_gbps", cp.dma_h2d_solo_bytes_per_ms / 1e6},
+                      {"dma_d2h_solo_gbps", cp.dma_d2h_solo_bytes_per_ms / 1e6},
+                      {"concurrent_cpu_gbps", cp.concurrent_cpu_bytes_per_ms / 1e6},
+                      {"concurrent_dma_h2d_gbps", cp.concurrent_dma_h2d_bytes_per_ms / 1e6},
+                      {"concurrent_dma_d2h_gbps", cp.concurrent_dma_d2h_bytes_per_ms / 1e6},
+                      {"concurrent_h2d_with_d2h_gbps", cp.concurrent_h2d_with_d2h_bytes_per_ms / 1e6},
+                      {"concurrent_d2h_with_h2d_gbps", cp.concurrent_d2h_with_h2d_bytes_per_ms / 1e6},
+                      {"sample_count", cp.sample_count},
+                      {"scope", cp.scope}});
+  }
   std::vector<int> sup_cp_i, sup_ord_i;
   for (const auto cp : supported_cps) sup_cp_i.push_back(int(cp));
   for (const auto ord : supported_orders) sup_ord_i.push_back(int(ord));
@@ -1696,7 +1821,12 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
         {"stage_sum_checks", int(cold_rep.stage_sum_checks.size())},
         {"stage_sum_worst_diff_ms", worst_sum_diff},
         {"pcie_points", std::move(pcie_j)},
+        {"copy_linearity_checks", std::move(lin_j)},
         {"residency_points", std::move(res_j)},
+        {"residency_deltas", std::move(rdelta_j)},
+        {"concurrent_ram_profiles", std::move(cram_j)},
+        {"signature_classes", cold_rep.signature_classes},
+        {"crossover_probes", std::move(crossover_j)},
         {"branch_points", std::move(bp_j)},
         {"router_obs",
          {{"decode_pairs", router_pairs},
@@ -1961,6 +2091,7 @@ int main(int argc, char** argv) {
   };
 
   exec::TransferProbeSizes t_sizes;
+  t_sizes.tiny_activation_bytes = 4096.0;
   t_sizes.single_expert_bytes = single_expert_bytes > 0 ? single_expert_bytes : (4.0 * 1024.0 * 1024.0);
   t_sizes.single_layer_bytes = single_layer_bytes > 0 ? single_layer_bytes : (32.0 * 1024.0 * 1024.0);
   t_sizes.max_batch_bytes = std::max(t_sizes.single_layer_bytes * 2.0, 64.0 * 1024.0 * 1024.0);
@@ -2227,6 +2358,88 @@ int main(int argc, char** argv) {
   plan::SpeedTable warm_speed;
   exec::StartupMeasurementReport warm_rep;
   const bool warm_ok = exec::run_startup_measurement(scopes, ops, opts, &warm_speed, &warm_rep);
+
+  // Section 5 R5 equal-workload crossover probes at 8/9, 16/17, 31/32 (both sides where legal,
+  // identical workload & deterministic router IDs) plus MoE 31+1 vs 32 discontinuity.
+  nlohmann::json crossover_j = nlohmann::json::array();
+  if (flyx_backend_has_startup_probe(api) && api->startup_measure_stages) {
+    auto probe_block_pair = [&](int blk_idx, const std::string& blk_label, int r_lo, int fr_lo, int r_hi, int fr_hi,
+                                const std::string& pair_label, bool plus_one_lo) {
+      auto call_one = [&](int rows, int force_round) -> flyx_startup_stages_result {
+        flyx_startup_stage_req req{};
+        req.block_index = blk_idx;
+        req.rows = rows;
+        req.context_pos = 0;
+        req.repeats = 3;
+        req.force_round = force_round;
+        req.fused = 1;
+        req.bypass_cold_cpu = 1;
+        req.probe_max_ctx = std::max(512, rows + FLYX_MAX_ROWS + 64);
+        flyx_startup_stages_result out{};
+        (void)api->startup_measure_stages(bm, &req, &out);
+        return out;
+      };
+      const auto lo = call_one(r_lo, fr_lo);
+      const auto hi = call_one(r_hi, fr_hi);
+      flyx_startup_stages_result one{};
+      if (plus_one_lo) one = call_one(1, 1);
+      if (lo.ok && hi.ok && (!plus_one_lo || one.ok)) {
+        const double lo_min = lo.block_min_ms + (plus_one_lo ? one.block_min_ms : 0.0);
+        const double lo_max = lo.block_max_ms + (plus_one_lo ? one.block_max_ms : 0.0);
+        crossover_j.push_back({
+            {"block_index", blk_idx},
+            {"block_label", blk_label},
+            {"pair", pair_label},
+            {"lo_rows", r_lo},
+            {"lo_force_round", fr_lo},
+            {"hi_rows", r_hi},
+            {"hi_force_round", fr_hi},
+            {"plus_one_lo", plus_one_lo},
+            {"lo_min_ms", lo_min},
+            {"lo_max_ms", lo_max},
+            {"hi_min_ms", hi.block_min_ms},
+            {"hi_max_ms", hi.block_max_ms},
+            {"hi_over_lo_ratio", lo_max > 0.0 ? hi.block_max_ms / lo_max : 0.0},
+        });
+      }
+    };
+    const flyx_model_desc& desc = model.desc();
+    std::vector<std::pair<int, std::string>> rep_blocks;
+    auto add_rep = [&](int bi, const std::string& lbl) {
+      if (bi < 0) return;
+      for (const auto& p : rep_blocks) {
+        if (p.first == bi) return;
+      }
+      rep_blocks.emplace_back(bi, lbl);
+    };
+    for (const auto& ld : minfo.layers) {
+      if (ld.mixer_block >= 0) {
+        const auto k = desc.blocks[ld.mixer_block].kind;
+        if (k == FLYX_BLOCK_GDN) add_rep(ld.mixer_block, "gdn");
+        else if (k == FLYX_BLOCK_ATTN && ld.is_qsa) add_rep(ld.mixer_block, "attn_qsa");
+        else if (k == FLYX_BLOCK_ATTN && ld.dims.sliding_window > 0) add_rep(ld.mixer_block, "attn_window");
+        else if (k == FLYX_BLOCK_ATTN) add_rep(ld.mixer_block, "attn_full");
+        else if (k == FLYX_BLOCK_REL_ATTN) add_rep(ld.mixer_block, "rel_attn");
+      }
+      if (ld.ffn_block >= 0) {
+        const auto k = desc.blocks[ld.ffn_block].kind;
+        if (k == FLYX_BLOCK_MOE) add_rep(ld.ffn_block, "moe");
+        else if (k == FLYX_BLOCK_MLP) add_rep(ld.ffn_block, "mlp");
+      }
+    }
+    for (const auto& [bi, lbl] : rep_blocks) {
+      // Equal-workload both-sides probes at r=8 and r=16 (round vs prefill on identical rows).
+      probe_block_pair(bi, lbl, 8, 1, 8, 0, "8_round_vs_8_prefill", false);
+      probe_block_pair(bi, lbl, 8, 1, 9, 0, "8_vs_9", false);
+      probe_block_pair(bi, lbl, 16, 1, 16, 0, "16_round_vs_16_prefill", false);
+      probe_block_pair(bi, lbl, 16, 1, 17, 0, "16_vs_17", false);
+      probe_block_pair(bi, lbl, 31, 0, 32, 0, "31_vs_32", false);
+      if (lbl == "moe") {
+        // Explicit equal-workload 31+1 vs 32 discontinuity for MoE staged projection switch.
+        probe_block_pair(bi, lbl, 31, 0, 32, 0, "31_plus_1_vs_32", true);
+      }
+    }
+  }
   std::printf("\n[WARM RELOAD] ok=%s wall_ms=%.3f loaded_from_cache=%s reused=%d measured=%d\n",
               warm_ok ? "true" : "false", warm_rep.startup_measurement_ms,
               warm_rep.loaded_from_cache ? "true" : "false", warm_rep.scopes_reused_from_cache,

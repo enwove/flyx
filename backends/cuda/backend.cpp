@@ -1889,6 +1889,7 @@ const flyx_backend_api kApi = {
     free_pinned_ram_bytes,
     startup_query_switches, startup_measure_event_overhead, startup_measure_pcie,
     startup_measure_stages, startup_measure_cpu_moe, startup_measure_graph_capture,
+    startup_measure_concurrent_ram,
 };
 
 }  // namespace flyx::cuda

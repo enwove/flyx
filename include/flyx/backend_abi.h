@@ -69,8 +69,10 @@ extern "C" {
  *         NULL = backend does not report pinned room, unknown).
  * ABI 90: narrow optional startup measurement entry points (offload-plan.md Section 11b):
  *         startup_query_switches, startup_measure_event_overhead, startup_measure_pcie, startup_measure_stages,
- *         startup_measure_cpu_moe, startup_measure_graph_capture (NULL when not implemented; off unless called). */
-#define FLYX_BACKEND_ABI_VERSION 90u
+ *         startup_measure_cpu_moe, startup_measure_graph_capture (NULL when not implemented; off unless called).
+ * ABI 91: optional startup_measure_concurrent_ram (Section 5 item e): measures solo CPU, solo H2D/D2H DMA,
+ *         concurrent CPU+H2D, concurrent CPU+D2H, and bidirectional H2D+D2H at matched size, threads, and host class. */
+#define FLYX_BACKEND_ABI_VERSION 91u
 #define FLYX_BACKEND_ABI_VERSION_MIN 88u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
@@ -1669,6 +1671,26 @@ typedef struct {
   uint64_t cpu_l3_cache_bytes;  /* real host CPU L3 cache size in bytes (OS cache query; 0 if unknown) */
 } flyx_startup_switch_info;
 
+/* ABI 91: joint class-specific concurrent host RAM contention measurement (Section 5 item e).
+ * Reports conservative (max over repeats) durations in ms at matched bytes, thread count, and host class. */
+typedef struct {
+  int32_t ok;
+  int32_t vram_skipped;
+  int32_t sample_count;
+  int32_t cpu_threads;
+  uint64_t probe_bytes;
+  double cpu_solo_ms;
+  double dma_h2d_solo_ms;
+  double dma_d2h_solo_ms;
+  double concurrent_cpu_h2d_cpu_ms;
+  double concurrent_cpu_h2d_dma_ms;
+  double concurrent_cpu_d2h_cpu_ms;
+  double concurrent_cpu_d2h_dma_ms;
+  double concurrent_h2d_d2h_h2d_ms;
+  double concurrent_h2d_d2h_d2h_ms;
+  char error[192];
+} flyx_startup_concurrent_ram_result;
+
 typedef struct flyx_backend_api {
   uint32_t abi_version;
   uint32_t struct_size;
@@ -1967,10 +1989,14 @@ typedef struct flyx_backend_api {
   int (*startup_measure_cpu_moe)(flyx_bmodel* m, int32_t block_index, int32_t rows, int32_t cpu_threads,
                                  int32_t repeats, flyx_startup_point_result* out);
   int (*startup_measure_graph_capture)(flyx_bmodel* m, int32_t repeats, flyx_startup_point_result* out);
+  /* ABI 91: optional concurrent host RAM contention probe (Section 5 item e). NULL when unimplemented. */
+  int (*startup_measure_concurrent_ram)(int32_t pinned /*1=pinned, 0=pageable*/, uint64_t bytes,
+                                        int32_t cpu_threads, int32_t repeats,
+                                        flyx_startup_concurrent_ram_result* out);
 } flyx_backend_api;
 
 /* ABI compatibility: ABI 88 ends at warm_prefill_rows; ABI 89 ends at free_pinned_ram_bytes;
- * ABI 90 ends at startup_measure_graph_capture. */
+ * ABI 90 ends at startup_measure_graph_capture; ABI 91 ends at startup_measure_concurrent_ram. */
 static inline int flyx_backend_abi_compatible(const flyx_backend_api* api) {
   if (!api) return 0;
   if (api->abi_version == FLYX_BACKEND_ABI_VERSION_MIN) {
@@ -1980,6 +2006,11 @@ static inline int flyx_backend_abi_compatible(const flyx_backend_api* api) {
   if (api->abi_version == 89u) {
     return api->struct_size >=
            (uint32_t)(offsetof(flyx_backend_api, free_pinned_ram_bytes) + sizeof(api->free_pinned_ram_bytes));
+  }
+  if (api->abi_version == 90u) {
+    return api->struct_size >=
+           (uint32_t)(offsetof(flyx_backend_api, startup_measure_graph_capture) +
+                      sizeof(api->startup_measure_graph_capture));
   }
   if (api->abi_version == FLYX_BACKEND_ABI_VERSION) {
     return api->struct_size >= (uint32_t)sizeof(flyx_backend_api);
@@ -2008,6 +2039,16 @@ static inline int flyx_backend_has_startup_probe(const flyx_backend_api* api) {
   return api->startup_measure_event_overhead != 0 && api->startup_measure_pcie != 0 &&
          api->startup_measure_stages != 0 && api->startup_measure_cpu_moe != 0 &&
          api->startup_measure_graph_capture != 0;
+}
+/* True only where ABI 91 concurrent RAM contention probe is present and non-NULL. */
+static inline int flyx_backend_has_concurrent_ram_probe(const flyx_backend_api* api) {
+  if (!api) return 0;
+  if (api->abi_version < 91u) return 0;
+  if (api->struct_size <
+      (uint32_t)(offsetof(flyx_backend_api, startup_measure_concurrent_ram) +
+                 sizeof(api->startup_measure_concurrent_ram)))
+    return 0;
+  return api->startup_measure_concurrent_ram != 0;
 }
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);

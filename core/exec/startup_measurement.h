@@ -95,6 +95,9 @@ struct ScopesToMeasure {
   std::vector<double> residency_grow_bytes;    // two sizes: small and large grow
   bool measure_graph_capture = false;
   bool measure_event_overhead = true;
+  bool measure_concurrent_ram = false;
+  uint64_t concurrent_ram_probe_bytes = 0;
+  int concurrent_ram_cpu_threads = 1;
   int w_max = 1;
   bool operator==(const ScopesToMeasure&) const = default;
 };
@@ -103,6 +106,7 @@ struct TransferProbeSizes {
   double single_expert_bytes = 0;
   double single_layer_bytes = 0;
   double max_batch_bytes = 0;
+  double tiny_activation_bytes = 0;  // tiny activation message (e.g. 4 KiB) for alpha + B/beta intercept
 };
 
 struct ResidencyProbeSizes {
@@ -128,7 +132,10 @@ struct ProbePointResult {
   bool vram_skipped = false;
   double min_ms = 0;
   double max_ms = 0;
-  double measured_bytes = 0;  // actual hardware bytes moved (e.g. from flyx_residency_cost)
+  double measured_bytes = 0;     // actual hardware bytes moved (e.g. from flyx_residency_cost)
+  uint32_t measured_pages = 0;   // actual VMM pages moved (from flyx_residency_cost)
+  bool host_mirror_present = false;
+  int graph_invalidations = 0;
   int sample_count = 0;
   std::string error;
 };
@@ -180,6 +187,11 @@ struct StartupProbeOps {
       measure_residency;
   std::function<ProbePointResult(int repeats)> measure_graph_capture;
   std::function<ProbePointResult(int repeats)> measure_event_overhead;
+  // Optional ABI 91 concurrent host RAM contention probe (Section 5 item e):
+  // measures CPU-only, DMA-only, concurrent CPU+DMA, and concurrent H2D+D2H.
+  std::function<std::optional<plan::ConcurrentRamProfile>(plan::HostMemoryClass memory_class, uint64_t bytes,
+                                                          int cpu_threads, int repeats)>
+      measure_concurrent_ram;
   std::function<uint64_t()> query_free_vram;
   // Optional injected clock in ms (defaults to os::now_ms()).
   std::function<double()> now_ms;
@@ -269,6 +281,31 @@ struct StageSumCheckRecord {
   double allowed_tol_ms = 0.0;
 };
 
+struct CopyLinearityCheck {
+  interfaces::WorkStage::Device direction = interfaces::WorkStage::Device::pcie_h2d;
+  plan::HostMemoryClass memory_class = plan::HostMemoryClass::pinned;
+  double lo_bytes = 0.0;
+  double mid_bytes = 0.0;
+  double hi_bytes = 0.0;
+  double alpha_ms = 0.0;
+  double beta_gbps = 0.0;
+  double mid_measured_ms = 0.0;
+  double mid_predicted_ms = 0.0;
+  double rel_error_pct = 0.0;
+};
+
+struct ResidencyDeltaRecord {
+  plan::ResidencySeries::Direction direction = plan::ResidencySeries::Direction::shrink;
+  double bytes = 0.0;
+  uint32_t pages = 0;
+  bool host_mirror_present = false;
+  double min_ms = 0.0;
+  double max_ms = 0.0;
+  double remap_and_pub_est_ms = 0.0;
+  int graph_invalidations = 0;
+  int sample_count = 0;
+};
+
 struct StartupMeasurementReport {
   bool ok = false;
   std::string refusal_reason;
@@ -278,6 +315,10 @@ struct StartupMeasurementReport {
   std::vector<plan::MeasuredTimeDiff> measured_time_diffs;
   std::vector<StageSumCheckRecord> stage_sum_checks;
   std::vector<BranchPoint> branch_points;
+  std::vector<std::string> signature_classes;
+  std::vector<CopyLinearityCheck> copy_linearity_checks;
+  std::vector<ResidencyDeltaRecord> residency_deltas;
+  std::vector<plan::ConcurrentRamProfile> concurrent_ram_profiles;
   double startup_measurement_ms = 0.0;
   double event_overhead_ms = 0.0;
   int scopes_measured = 0;

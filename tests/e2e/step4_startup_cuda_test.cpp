@@ -122,6 +122,18 @@ int main(int argc, char** argv) {
     flyx_startup_point_result gr{};
     check(api->startup_measure_graph_capture(bm, 3, &gr) == 0 && gr.ok && gr.min_ms > 0.0 && gr.sample_count >= 3,
           "full-model graph_capture_ms measured cleanly across fresh sequences");
+
+    check(flyx_backend_has_concurrent_ram_probe(api) != 0, "CUDA backend exports ABI 91 concurrent RAM probe");
+    if (flyx_backend_has_concurrent_ram_probe(api)) {
+      flyx_startup_concurrent_ram_result cram{};
+      const int rc = api->startup_measure_concurrent_ram(1, 16ull << 20, 4, 3, &cram);
+      check(rc == 0 && cram.ok && cram.sample_count >= 3 && cram.cpu_solo_ms > 0.0 &&
+                cram.dma_h2d_solo_ms > 0.0 && cram.dma_d2h_solo_ms > 0.0 &&
+                cram.concurrent_cpu_h2d_cpu_ms > 0.0 && cram.concurrent_cpu_h2d_dma_ms > 0.0 &&
+                cram.concurrent_cpu_d2h_cpu_ms > 0.0 && cram.concurrent_cpu_d2h_dma_ms > 0.0 &&
+                cram.concurrent_h2d_d2h_h2d_ms > 0.0 && cram.concurrent_h2d_d2h_d2h_ms > 0.0,
+            "ABI 91 concurrent CPU+DMA and H2D+D2H RAM probe measures all solo and concurrent branches cleanly");
+    }
   }
 
   // 2. Test MoE GPU stages + real ColdPool startup_measure_cpu_moe on tiny MoE model.

@@ -3359,6 +3359,7 @@ const flyx_backend_api kApi = {
     nullptr,  // startup_measure_stages
     nullptr,  // startup_measure_cpu_moe
     nullptr,  // startup_measure_graph_capture
+    nullptr,  // startup_measure_concurrent_ram
 };
 
 }  // namespace
