@@ -785,6 +785,13 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
         return 0;
       }
       prefill_lock.lock();
+      if (m->prefill_ev) CK(cudaStreamWaitEvent(s.st, m->prefill_ev, 0));
+      // Resizing the shared VMM prefill slab in place re-carves scratch counters over reused memory (prefill_dirty).
+      // Zero the counter header before launching so split-K kernels never wait on stale non-zero bytes.
+      if (m->prefill_dirty && m->prefill_zero_ptr && m->prefill_zero_bytes > 0) {
+        CK(cudaMemsetAsync(m->prefill_zero_ptr, 0, m->prefill_zero_bytes, s.st));
+        m->prefill_dirty = false;
+      }
       use_bufs = &m->prefill_bufs;
     }
 
@@ -1013,21 +1020,24 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
         scrub_out = s.alloc<int>(size_t(scrub_rows));
       }
     }
-    const int n_warm = (R <= 64) ? 2 : 1;
-    for (int w = 0; w < n_warm; ++w) {
-      if (w + 1 == n_warm) {
-        collector.reset();
-        GateOpen opener{gate.host};
-        *gate.host = 0;
-        strata_probe_gate(gate.dev, s.st);
-        CK(cudaGetLastError());
-        run_block(true);
-        *gate.host = 1;
-        CK(cudaEventSynchronize(block_end));
-        collector.reset();
-      } else {
-        run_block(false);
-      }
+    // Always run an ungated warmup before any gated pass so lazy CUDA module loads and
+    // cudaFuncSetAttribute calls never synchronize while k_probe_gate holds the GPU (2 s timeout).
+    if (R <= 64) {
+      run_block(false);
+      collector.reset();
+      GateOpen opener{gate.host};
+      *gate.host = 0;
+      strata_probe_gate(gate.dev, s.st);
+      CK(cudaGetLastError());
+      run_block(true);
+      *gate.host = 1;
+      CK(cudaEventSynchronize(block_end));
+      collector.reset();
+    } else {
+      collector.reset();
+      run_block(true);
+      CK(cudaEventSynchronize(block_end));
+      collector.reset();
     }
     CK(cudaStreamSynchronize(s.st));
 
