@@ -842,7 +842,6 @@ __global__ void __launch_bounds__(32 * HB) k_flash_gqa(const float* __restrict__
   const int kend = base + last_row + 1;          // keys the block needs: [0, kend)
   const int kwin = History ? win.k_hi : min(kend, win.k_hi);  // this window's keys: [win.k_lo, kwin)
   const int it0 = win.k_lo / KT, ntiles = (kwin + KT - 1) / KT;  // its tiles: [it0, ntiles)
-  const bool full_rows = History || (r0 + QR <= rows);
   auto load = [&](int buf, int k0) {  // past kwin: zeros
     if constexpr (FP8) {
       for (int i = tid; i < 2 * KT * (HD / 16); i += 32 * HB) {
@@ -976,7 +975,7 @@ __global__ void __launch_bounds__(32 * HB) k_flash_gqa(const float* __restrict__
             mma_f16(s[j + 1], qa[kq], b + 2);
           }
       }
-      const bool hist_tile = History || (full_rows && k0 + KT <= min(base + r0, kwin));
+      const bool hist_tile = History || (k0 + KT <= min(base + r0, kwin));
       float tile_vbig = 0.f;
       if constexpr (FP8) {
         if (hist_tile) {
@@ -1181,7 +1180,7 @@ void launch_flash_general(const float* q, KvRef kv, int nh, int nkv, int rows, f
         // 24 KiB SMEM lets HB=2 run 4 blocks/SM (8 warps/SM vs HB=3's 6 warps/SM) once the grid fills the GPU;
         // smaller chunks (<512 rows) keep HB=3 for fewer redundant K/V tile reads per KV head.
         const int hb = rows >= 512 ? 2 : 3;
-        if (win.history && rows % kGqaRows == 0 && win.k_lo % kGqaKeys == 0 && win.k_hi % kGqaKeys == 0 &&
+        if (win.history && win.k_lo % kGqaKeys == 0 && win.k_hi % kGqaKeys == 0 &&
             (win.k_lo >= kv.scale_split || win.k_hi <= kv.scale_split)) {
           kv.ks = kv.kscales(win.k_lo);
           kv.vs = kv.vscales(win.k_lo);
@@ -1229,7 +1228,7 @@ bool attention_flash_gqa_cfg(int hb, const float* q, KvRef kv, int nh, int nkv, 
   if (!kv.fp8() || nh != 24 || nkv != 4 || hd != 256 || win.sinks) return false;  // the grouped kernels take no sinks
   const Out out = out_f ? Out{out_f, nullptr, nullptr} : split_out(L, rows, nh * hd);
   // A complete historical window uses one set of scales and has no partial or causal tile.
-  if ((hb == 2 || hb == 3 || hb == 6) && win.history && rows % kGqaRows == 0 && win.k_lo % kGqaKeys == 0 &&
+  if ((hb == 2 || hb == 3 || hb == 6) && win.history && win.k_lo % kGqaKeys == 0 &&
       win.k_hi % kGqaKeys == 0 && (win.k_lo >= kv.scale_split || win.k_hi <= kv.scale_split)) {
     kv.ks = kv.kscales(win.k_lo);
     kv.vs = kv.vscales(win.k_lo);
@@ -1276,9 +1275,8 @@ bool attention_flash(const float* q, KvRef kv, int nh, int nkv, int hd, int rows
           return attention_flash_gqa_cfg(r.hb, q, kv, nh, nkv, hd, rows, scale, P, gate, ld_gate, out_f, ld_out, L,
                                          pos_add, win);
     }
-    const int want_rows = rows >= 512 ? 1024 : 256;
     for (const auto& r : tables::kFlashGqa)
-      if (r.sku == sku && r.nh == nh && r.nkv == nkv && r.hd == hd && r.rows == want_rows)
+      if (r.sku == sku && r.nh == nh && r.nkv == nkv && r.hd == hd && rows >= r.row_min && rows <= r.row_max)
         return attention_flash_gqa_cfg(r.hb, q, kv, nh, nkv, hd, rows, scale, P, gate, ld_gate, out_f, ld_out, L,
                                        pos_add, win);
   }

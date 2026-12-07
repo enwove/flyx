@@ -976,13 +976,13 @@ struct SplitLayout {
 // the same 8 weights of a group as with the rows there), the rows its second (the round's 8, row g a lane's): no
 // MMA multiplies rows of zeros, and a lane's sums are its own columns', whose factors it decoded itself (no
 // shuffles).  Every sum is a stream's of the same groups in the same order, so the bits are the same.
-template <class F, int R, int NW, bool BIG, bool COLS = false>
+template <class F, int R, int NW, bool BIG, bool COLS = false, int SLOTS_P = 2>
 __global__ void __launch_bounds__(32 * NW, 1)
 k_round_blocks_split(Tables T, const int8_t* A, const float* dA, const float* sA, const uint8_t* __restrict__ W,
                      const uint16_t* __restrict__ D, int N, int K, float* __restrict__ y, int ldy, int rows,
                      int accumulate, float* __restrict__ parts, int* __restrict__ count) {
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
-  if constexpr (!round_tc_active<F, COLS ? 5 : (R == 8 ? 3 : 4)>(__CUDA_ARCH__ / 10)) {
+  if constexpr (!round_tc_active<F, COLS ? 5 : (SLOTS_P == 1 ? (R == 8 ? 8 : 9) : (R == 8 ? 3 : 4))>(__CUDA_ARCH__ / 10)) {
     __trap();
   } else {
 #endif
@@ -995,7 +995,7 @@ k_round_blocks_split(Tables T, const int8_t* A, const float* dA, const float* sA
   // values lost on the RTX 5090: alone some layers' launches were faster (IQ4_XS, IQ3_S), others slower (Q5_K, Q6_K),
   // but rounds were faster with two for every type (tree_bench, 16 rows: UD-IQ3_XXS 15.84 -> 15.23 ms, UD-Q4_K_XL
   // 18.63 -> 17.81).
-  constexpr int SLOTS = 2;
+  constexpr int SLOTS = SLOTS_P;
   using Lay = SplitLayout<F, R, BIG>;
   constexpr bool MINS = Lay::MINS;
   extern __shared__ __align__(16) unsigned char smem_raw[];
@@ -1456,7 +1456,7 @@ k_round_blocks_warps(Tables T, const int8_t* A, const float* dA, const float* sA
                      const uint16_t* __restrict__ D, int N, int K, float* __restrict__ y, int ldy, int rows,
                      int accumulate) {
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
-  if constexpr (!round_tc_active<F, R == 8 ? 6 : 7>(__CUDA_ARCH__ / 10)) {
+  if constexpr (!round_tc_active<F, Q == 8 ? (R == 8 ? 10 : 11) : (R == 8 ? 6 : 7)>(__CUDA_ARCH__ / 10)) {
     __trap();
   } else {
 #endif
@@ -1816,22 +1816,22 @@ void launch_round_warps(const BlockMat& W, int K, float* y, int ldy, int rows, b
 // The streams split among kSplitSets blocks of threads of NW warps (k_round_blocks_split): false, nothing run, where
 // the scratch has no room for partial sums or a block's rows do not fit in its shared memory.  A layer wider than
 // the scratch's partial sums take (an output head) goes a slice of columns a launch.
-template <class F, int R, int NW, bool BIG, bool COLS = false>
+template <class F, int R, int NW, bool BIG, bool COLS = false, int SLOTS_P = 2>
 bool launch_round_split_as(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L) {
   constexpr int E = COLS ? 4 : R / 4, TW = COLS ? 16 : 8;  // a lane's sums a stream; a tile's columns
   const Scratch& sc = scratch(L);
   const int slice = int(std::min(sc.round_parts_cap / (kSplitSets * 32 * E), sc.round_count_cap)) * TW;
   if (!sc.round_parts || slice < TW) return false;
-  static const int limit = optin_dynamic_smem(k_round_blocks_split<F, R, NW, BIG, COLS>);
+  static const int limit = optin_dynamic_smem(k_round_blocks_split<F, R, NW, BIG, COLS, SLOTS_P>);
   const SplitLayout<F, R, BIG> lay(K);
   if (lay.bytes > size_t(limit)) return false;
   static ResidentCache cache;
-  const int resident = cache.get(k_round_blocks_split<F, R, NW, BIG, COLS>, 32 * NW, lay.bytes);
+  const int resident = cache.get(k_round_blocks_split<F, R, NW, BIG, COLS, SLOTS_P>, 32 * NW, lay.bytes);
   const size_t blocks = size_t(K / F::kValues);
   for (int n0 = 0; n0 < W.rows; n0 += slice) {
     const int N = std::min(slice, W.rows - n0);
     const int per_set = balanced_grid(ceil_div(N, TW), NW, std::max(1, resident / kSplitSets));
-    launch_dependent_smem(k_round_blocks_split<F, R, NW, BIG, COLS>, dim3(per_set * kSplitSets), dim3(32 * NW), lay.bytes, L,
+    launch_dependent_smem(k_round_blocks_split<F, R, NW, BIG, COLS, SLOTS_P>, dim3(per_set * kSplitSets), dim3(32 * NW), lay.bytes, L,
                           block_tables(), sc.q8, sc.q8_scale, sc.q8_sums, W.data + size_t(n0) * blocks * F::kStride,
                           W.scales + size_t(n0) * blocks * F::kScales, N, K, y + n0, ldy, rows, int(accumulate),
                           sc.round_parts, sc.round_count);
@@ -1839,10 +1839,10 @@ bool launch_round_split_as(const BlockMat& W, int K, float* y, int ldy, int rows
   return true;
 }
 // The split kernel with a type's larger tables (MmaLocal) where the rows leave room for them, else with its Local.
-template <class F, int R, int NW, bool COLS = false>
+template <class F, int R, int NW, bool COLS = false, int SLOTS_P = 2>
 bool launch_round_split(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L) {
-  if (launch_round_split_as<F, R, NW, true, COLS>(W, K, y, ldy, rows, accumulate, L)) return true;
-  if constexpr (kHasMmaLocal<F>) return launch_round_split_as<F, R, NW, false, COLS>(W, K, y, ldy, rows, accumulate, L);
+  if (launch_round_split_as<F, R, NW, true, COLS, SLOTS_P>(W, K, y, ldy, rows, accumulate, L)) return true;
+  if constexpr (kHasMmaLocal<F>) return launch_round_split_as<F, R, NW, false, COLS, SLOTS_P>(W, K, y, ldy, rows, accumulate, L);
   return false;
 }
 constexpr int kSplitWarps = 16;
@@ -1859,6 +1859,22 @@ constexpr int kColsTiles = 4, kColsSpans = 2;
 template <class F>
 void launch_round_kernel(int kernel, int cfg, const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate,
                          const Launch& L) {
+  if (kernel == 7) {
+    if constexpr (WarpsType<F>::kTakes && F::kDtype != FQ6_K::kDtype) {
+      if (rows <= 8) {
+        if constexpr (round_tc_active<F, 10>(0)) {
+          launch_round_warps<F, 8, 8>(W, K, y, ldy, rows, accumulate, L);
+          return;
+        }
+      } else {
+        if constexpr (round_tc_active<F, 11>(0)) {
+          launch_round_warps<F, 16, 8>(W, K, y, ldy, rows, accumulate, L);
+          return;
+        }
+      }
+    }
+    kernel = 3;
+  }
   if (kernel == 5) {
     if constexpr (WarpsType<F>::kTakes) {
       if (rows <= 8) {
@@ -1879,6 +1895,18 @@ void launch_round_kernel(int kernel, int cfg, const BlockMat& W, int K, float* y
     if constexpr (round_tc_active<F, 5>(0)) {
       if (rows <= 8 && launch_round_split<F, 8, kSplitWarps, true>(W, K, y, ldy, rows, accumulate, L)) return;
     }
+    kernel = 3;
+  }
+  if (kernel == 6) {
+    bool done = false;
+    if (rows <= 8) {
+      if constexpr (round_tc_active<F, 8>(0))
+        done = launch_round_split<F, 8, kSplitWarps, false, 1>(W, K, y, ldy, rows, accumulate, L);
+    } else {
+      if constexpr (round_tc_active<F, 9>(0))
+        done = launch_round_split<F, 16, kSplitWarps, false, 1>(W, K, y, ldy, rows, accumulate, L);
+    }
+    if (done) return;
     kernel = 3;
   }
   if (kernel == 3) {  // the streams split among blocks; where that does not fit, kernel 1

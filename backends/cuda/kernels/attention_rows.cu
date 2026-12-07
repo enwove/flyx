@@ -37,12 +37,13 @@
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/variants/attention_rows.h"
 
 namespace flyx::cuda {
 namespace {
 
 constexpr int kTileKeys = 16;        // keys a tile: the m of the scores' MMA
-constexpr int kMaxWarps = 8;         // warps a block
+constexpr int kMaxWarps = kAttentionRowsDefault.max_warps;
 constexpr int kFp8Warps = 4;         // warps a block at least, with FP8 caches
 constexpr float kPScale = 16384.f;   // p into the tensor cores times 2^14, the output times 2^-14
 constexpr int kQueryTop = 14;        // a query vector scaled so its largest |value| is below 2^14
@@ -75,8 +76,8 @@ constexpr size_t rows_mma_smem() {
 // Q8 (FP8 caches only): a query vector as e4m3 (times a power of two: its largest |value| below 2^8), the scores
 // on mma.m16n8k32 with the keys' bytes as they are. q_e4m3 (not Q8): the same e4m3 query vector, held
 // exactly in binary16 and summed on the binary16 tensor cores, for a GPU whose e4m3 sums are not float32's (sm_89).
-template <int HD, int NP, bool FP8, bool Q8>  // NP: binary16 parts of q and p (Q8: of p)
-__global__ void __launch_bounds__(32 * kMaxWarps) k_attention_rows_mma(
+template <int HD, int NP, bool FP8, bool Q8, int MAX_WARPS, int MIN_BLKS>
+__global__ void __launch_bounds__(32 * MAX_WARPS, MIN_BLKS) k_attention_rows_mma(
     const float* q, KvRef kv, int nh, int nkv, int rows, int rows_per_block, int causal, int extra, float scale,
     const DevParams* P, float* __restrict__ part, int pos_add, int from, const TreeRows* __restrict__ tree,
     int q_e4m3, SplitWindow sw = {}) {
@@ -101,11 +102,11 @@ __global__ void __launch_bounds__(32 * kMaxWarps) k_attention_rows_mma(
   const int wrow = warp / WR, whead = (warp % WR) * 8;  // the warp's row, and the head of its column 0
   const int base = P->position + pos_add;  // a round's positions are set before it runs (no kernel of it writes them)
   // The keys of each of the block's rows, read once (a tree's depths come from its table: not a load at every use).
-  int totals[kMaxWarps];
+  int totals[MAX_WARPS];
   {
     const bool on = tree_on(tree);
 #pragma unroll
-    for (int i = 0; i < kMaxWarps; ++i)
+    for (int i = 0; i < MAX_WARPS; ++i)
       totals[i] = causal ? base + (on && i < nr ? int(tree->depth[r0 + i]) : r0 + i) + 1 : base + extra;
   }
   auto total_of = [&](int i) { return totals[i]; };
@@ -459,11 +460,11 @@ __global__ void __launch_bounds__(32 * kMaxWarps) k_attention_rows_mma(
   }
 }
 
-template <int HD, bool FP8>
-void launch_rows_mma(const float* q, KvRef kv, int nh, int nkv, int rows, bool causal, int extra, float scale,
-                     const DevParams* P, float* partial, int splits, const Launch& L, int pos_add, int from,
-                     const TreeRows* tree, const SplitWindow& sw) {
-  const int G = nh / nkv, WR = (G + 7) / 8, rows_per_block = sw.state ? 1 : kMaxWarps / WR;
+template <int HD, bool FP8, int MAX_WARPS, int MIN_BLKS>
+void launch_rows_mma_cfg(const float* q, KvRef kv, int nh, int nkv, int rows, bool causal, int extra, float scale,
+                         const DevParams* P, float* partial, int splits, const Launch& L, int pos_add, int from,
+                         const TreeRows* tree, const SplitWindow& sw) {
+  const int G = nh / nkv, WR = (G + 7) / 8, rows_per_block = sw.state ? 1 : MAX_WARPS / WR;
   // FP8: at least kFp8Warps a block, the ones past its rows' loading and converting with the others (a row alone in a
   // warp of its own left the SMs idle: one row at 63K tokens on the 5070 Ti ran 4% slower than the float32 kernel).
   const int blocks = ceil_div(rows, rows_per_block);
@@ -478,15 +479,15 @@ void launch_rows_mma(const float* q, KvRef kv, int nh, int nkv, int rows, bool c
   const bool asked_q8 = FP8 && opts(L).rows_mma_q8, q8 = asked_q8 && opts(L).fp8_mma;
   auto pick = [&](auto q8_tag) {
     constexpr bool Q8 = decltype(q8_tag)::value;
-    auto kernel = k_attention_rows_mma<HD, 1, FP8, Q8>;
+    auto kernel = k_attention_rows_mma<HD, 1, FP8, Q8, MAX_WARPS, MIN_BLKS>;
     if constexpr (rows_mma_smem<HD, FP8, Q8>() > 48 * 1024) {  // head dim 512: past the default dynamic limit
       static const bool attr = set_dynamic_smem(kernel, rows_mma_smem<HD, FP8, Q8>());
       (void)attr;
     }
     if constexpr (HD <= 256)
-      kernel = parts == 1   ? k_attention_rows_mma<HD, 1, FP8, Q8>
-               : parts == 2 ? k_attention_rows_mma<HD, 2, FP8, Q8>
-                            : k_attention_rows_mma<HD, 3, FP8, Q8>;
+      kernel = parts == 1   ? k_attention_rows_mma<HD, 1, FP8, Q8, MAX_WARPS, MIN_BLKS>
+               : parts == 2 ? k_attention_rows_mma<HD, 2, FP8, Q8, MAX_WARPS, MIN_BLKS>
+                            : k_attention_rows_mma<HD, 3, FP8, Q8, MAX_WARPS, MIN_BLKS>;
     launch_dependent_smem(kernel, dim3(blocks, nkv, splits), dim3(32 * warps), rows_mma_smem<HD, FP8, Q8>(), L, q, kv,
                           nh, nkv, rows, rows_per_block, int(causal), extra, scale, P, partial, pos_add, from, tree,
                           int(asked_q8 && !Q8), sw);
@@ -495,6 +496,28 @@ void launch_rows_mma(const float* q, KvRef kv, int nh, int nkv, int rows, bool c
     if (q8) return pick(std::true_type{});
   }
   pick(std::false_type{});
+}
+
+template <int HD, bool FP8>
+void launch_rows_mma(const float* q, KvRef kv, int nh, int nkv, int rows, bool causal, int extra, float scale,
+                     const DevParams* P, float* partial, int splits, const Launch& L, int pos_add, int from,
+                     const TreeRows* tree, const SplitWindow& sw) {
+  if constexpr (FP8) {
+    if (!sw.state && attention_rows_one_warp(nh, nkv)) {
+      const auto cfg = attention_rows_config(opts(L).tuning, rows);
+      if (cfg.max_warps == 6)
+        return launch_rows_mma_cfg<HD, FP8, 6, 2>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, L,
+                                                 pos_add, from, tree, sw);
+      if (cfg.min_blocks == 2)
+        return launch_rows_mma_cfg<HD, FP8, 8, 2>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, L,
+                                                 pos_add, from, tree, sw);
+      if (cfg.min_blocks == 1)
+        return launch_rows_mma_cfg<HD, FP8, 8, 1>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, L,
+                                                 pos_add, from, tree, sw);
+    }
+  }
+  launch_rows_mma_cfg<HD, FP8, kMaxWarps, kAttentionRowsDefault.min_blocks>(
+      q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, L, pos_add, from, tree, sw);
 }
 
 template <int HD>

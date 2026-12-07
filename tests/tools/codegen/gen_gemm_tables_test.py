@@ -110,8 +110,66 @@ keys = 1024
 hb = 2
 """
 text, err = generate({"a": OWN + FLASH, "b": INHERITS})
-check(text and entries(text, "kFlashGqa") == ["{0, 24, 4, 256, 128, 1024, 2}"],
+check(text and entries(text, "kFlashGqa") == ["{0, 24, 4, 256, 128, 1024, 2, 1, 511}"],
       "a staged FP8 attention rule names one SKU and one shape", err)
+
+FLASH_RANGE = """
+[[flash_gqa]]
+fp8 = true
+nh = 24
+nkv = 4
+hd = 256
+rows = [1, 176]
+keys = 32832
+hb = 2
+[[flash_gqa]]
+fp8 = true
+nh = 24
+nkv = 4
+hd = 256
+rows = [177, 272]
+keys = 32832
+hb = 3
+"""
+text, err = generate({"a": OWN + FLASH_RANGE, "b": INHERITS})
+check(text and entries(text, "kFlashGqa") == [
+          "{0, 24, 4, 256, 0, 32832, 2, 1, 176}",
+          "{0, 24, 4, 256, 0, 32832, 3, 177, 272}",
+      ],
+      "grouped attention rules support measured row-count crossover ranges", err)
+
+ATTENTION_ROWS = """
+[[attention_rows]]
+rows = [1, 4]
+max_warps = 8
+min_blocks = 1
+
+[[attention_rows]]
+rows = [5, 6]
+max_warps = 6
+min_blocks = 2
+
+[[attention_rows]]
+rows = [9, 12]
+max_warps = 8
+min_blocks = 2
+"""
+text, err = generate({"a": OWN + ATTENTION_ROWS, "b": INHERITS})
+check(text and entries(text, "kAttentionRows") == ["{0, 1, 4, 8, 1}", "{0, 5, 6, 6, 2}", "{0, 9, 12, 8, 2}"]
+      and "kAttentionRowsCount = 3;" in text,
+      "attention rows allow gaps and emit no rules for the inheriting SKU", err)
+text, err = generate({"a": 'sku = "a"\nattention_rows = []\n', "b": INHERITS})
+check(text and entries(text, "kAttentionRows") == ["{-1, 0, 0, 0, 0}"] and "kAttentionRowsCount = 0;" in text,
+      "an empty attention table emits zero selectable rules", err)
+for before, after, error in [
+    ("[9, 12]", "[6, 12]", "overlapping attention_rows range"),
+    ("[9, 12]", "[9, 17]", "row range within 1..16"),
+    ("[9, 12]", "[true, 12]", "row range within 1..16"),
+    ("max_warps = 6", "max_warps = 4", "is not compiled"),
+    ("min_blocks = 1", "min_blocks = true", "is not compiled"),
+]:
+    _, err = generate({"a": OWN + ATTENTION_ROWS.replace(before, after)})
+    check(err is not None and error in err, f"refused attention rows rule with {after}", err)
 
 PLACEMENT = """
 [[strata_placement]]
@@ -733,6 +791,11 @@ with tempfile.TemporaryDirectory() as d:
 check(text is not None, f"the {len(committed)} committed tables generate", err)
 if text is not None:
     skus = [re.match(r'\{"([^"]+)", kDevices(\d+), (\d+),', e) for e in entries(text, "kSkus")]
+    sid = next(i for i, match in enumerate(skus) if match and match.group(1) == "rtx5070ti")
+    check([r for r in entries(text, "kAttentionRows") if r.startswith(f"{{{sid},")] == [
+              f"{{{sid}, 1, 4, 8, 1}}", f"{{{sid}, 5, 6, 6, 2}}", f"{{{sid}, 7, 8, 8, 2}}",
+              f"{{{sid}, 9, 12, 6, 2}}", f"{{{sid}, 13, 16, 8, 2}}",
+          ], "RTX 5070 Ti emits the five measured FP8 decode ranges")
     names = {}
     for path in committed:
         t = gen._load_toml(path)
