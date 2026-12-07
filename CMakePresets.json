@@ -146,6 +146,7 @@
         "FLYX_LOAD_READS": "",
         "FLYX_WARM_PREFILL": "",
         "FLYX_USE_NEW_PLANNER": "",
+        "FLYX_FORCE_REBUILD_ROWS": "",
         "FLYX_API_KEY": "",
         "FLYX_KEY": "",
         "FLYX_MODELS_DIR": "",

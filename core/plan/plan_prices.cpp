@@ -2809,7 +2809,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
     }
   }
 
-const auto& win = scratch.evaluated[size_t(best_merged_idx)];
+  const auto& win = scratch.evaluated[size_t(best_merged_idx)];
   const OptimalityStatus opt = (any_feasible_unpriced || win.sampled || any_sampled)
                                    ? OptimalityStatus::cheapest_priceable
                                    : OptimalityStatus::certified_minimum;
