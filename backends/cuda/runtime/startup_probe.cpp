@@ -376,6 +376,89 @@ int startup_query_switches(flyx_bmodel* m, flyx_startup_switch_info* out) {
     out->gpu_l2_cache_bytes = uint64_t(prop.l2CacheSize);
   }
   out->cpu_l3_cache_bytes = query_cpu_l3_cache_bytes();
+
+  // Section 11b Rule 10: report real captured/lowered round graph widths and per-stage kernel row ranges.
+  {
+    std::vector<int32_t> gw;
+    {
+      std::lock_guard<std::mutex> lock(m->graph_mu);
+      for (const auto& [pl, pg] : m->round_graphs) {
+        (void)pg;
+        if (!pl || pl->phase != FLYX_PHASE_ROUND || pl->tree) continue;
+        const int32_t r = std::max<int32_t>(1, pl->width + 1);
+        gw.push_back(r);
+      }
+    }
+    if (gw.empty()) gw.push_back(1);
+    std::sort(gw.begin(), gw.end());
+    gw.erase(std::unique(gw.begin(), gw.end()), gw.end());
+    out->n_graph_widths = std::min<int32_t>(int32_t(gw.size()), 16);
+    for (int32_t i = 0; i < out->n_graph_widths; ++i) out->graph_widths[i] = gw[size_t(i)];
+  }
+
+  auto push_range = [&](const char* sid, const char* kname, int32_t lo, int32_t hi) {
+    if (out->n_stage_ranges >= 24) return;
+    for (int32_t i = 0; i < out->n_stage_ranges; ++i) {
+      if (std::strcmp(out->stage_ranges[i].stage_id, sid) == 0 &&
+          std::strcmp(out->stage_ranges[i].kernel_name, kname) == 0 &&
+          out->stage_ranges[i].row_lo == lo && out->stage_ranges[i].row_hi == hi) {
+        return;
+      }
+    }
+    auto& sr = out->stage_ranges[out->n_stage_ranges++];
+    std::snprintf(sr.stage_id, sizeof(sr.stage_id), "%s", sid);
+    std::snprintf(sr.kernel_name, sizeof(sr.kernel_name), "%s", kname);
+    sr.row_lo = lo;
+    sr.row_hi = hi;
+  };
+  const int32_t kInf = std::numeric_limits<int32_t>::max();
+  for (const Block& b : m->blocks) {
+    if (std::holds_alternative<GdnBlock>(b)) {
+      push_range("gdn_qkv", "cuda_gdn_qkv", 1, kInf);
+      if (out->gdn_round_max_rows > 0) {
+        push_range("gdn_round", "cuda_gdn_round", 1, out->gdn_round_max_rows);
+        push_range("gdn_conv", "cuda_gdn_conv", out->gdn_round_max_rows + 1, kInf);
+        push_range("gdn_recur", "cuda_gdn_recur", out->gdn_round_max_rows + 1, kInf);
+      } else {
+        push_range("gdn_conv", "cuda_gdn_conv", 1, kInf);
+        push_range("gdn_recur", "cuda_gdn_recur", 1, kInf);
+      }
+      push_range("gdn_o", "cuda_gdn_o", 1, kInf);
+    } else if (const auto* a = std::get_if<AttnBlock>(&b)) {
+      push_range("attn_qkv", "cuda_attn_qkv", 1, kInf);
+      if (a->index_state >= 0) {
+        push_range("qsa_index", "cuda_qsa_index", 1, kInf);
+        push_range("attn_gpu", "cuda_attn_gpu_decode", 1, out->attn_decode_max_rows);
+        push_range("attn_gpu", "cuda_attn_gpu_prefill", out->attn_decode_max_rows + 1, kInf);
+        push_range("attn_gpu", "cuda_qsa_attn_gpu_decode", 1, out->attn_decode_max_rows);
+        push_range("attn_gpu", "cuda_qsa_attn_gpu_prefill", out->attn_decode_max_rows + 1, kInf);
+      } else {
+        push_range("attn_gpu", "cuda_attn_gpu_decode", 1, out->attn_decode_max_rows);
+        push_range("attn_gpu", "cuda_attn_gpu_prefill", out->attn_decode_max_rows + 1, kInf);
+      }
+      push_range("attn_o", "cuda_attn_o", 1, kInf);
+    } else if (std::holds_alternative<RelAttnBlock>(b)) {
+      push_range("attn_qkv", "cuda_attn_qkv", 1, kInf);
+      push_range("attn_gpu", "cuda_attn_gpu_decode", 1, out->attn_decode_max_rows);
+      push_range("attn_gpu", "cuda_attn_gpu_prefill", out->attn_decode_max_rows + 1, kInf);
+      push_range("attn_o", "cuda_attn_o", 1, kInf);
+    } else if (const auto* f = std::get_if<MoeBlock>(&b)) {
+      const int32_t msw = out->moe_prefill_min_rows > 1 ? out->moe_prefill_min_rows : (FLYX_MAX_ROWS + 1);
+      push_range("moe_router", "cuda_moe_router_decode", 1, msw - 1);
+      push_range("moe_router", "cuda_moe_router_prefill", msw, kInf);
+      push_range("moe_gpu", "cuda_moe_gpu_decode", 1, msw - 1);
+      push_range("moe_gpu", "cuda_moe_gpu_prefill", msw, kInf);
+      if (f->shared_inter > 0) push_range("moe_shared", "cuda_moe_shared", 1, kInf);
+      push_range("moe_merge", "cuda_moe_merge", 1, kInf);
+    } else if (std::holds_alternative<MlpBlock>(b)) {
+      push_range("ffn", "cuda_ffn", 1, kInf);
+    } else if (std::holds_alternative<HcBlock>(b)) {
+      push_range("hc_mix", "cuda_hc_mix", 1, kInf);
+      push_range("hc_scatter", "cuda_hc_scatter", 1, kInf);
+    } else if (std::holds_alternative<PleBlock>(b)) {
+      push_range("ple", "cuda_ple", 1, kInf);
+    }
+  }
   return 0;
 }
 
@@ -883,8 +966,41 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
 
     const int32_t limit = std::min<int32_t>(int32_t(accums.size()), 16);
     out->n_stages = limit;
+    const bool is_qsa_sparse =
+        std::holds_alternative<AttnBlock>(blk) && std::get<AttnBlock>(blk).index_state >= 0 &&
+        std::get<AttnBlock>(blk).budget > 0 && ctx > std::get<AttnBlock>(blk).budget;
+    const int moe_sw_eff = (moe_switch > 0) ? std::max(FLYX_MAX_ROWS + 1, moe_switch) : (FLYX_MAX_ROWS + 1);
+    auto executed_kernel_for = [&](const std::string& sid) -> const char* {
+      if (sid == "gdn_qkv") return "cuda_gdn_qkv";
+      if (sid == "gdn_round") return "cuda_gdn_round";
+      if (sid == "gdn_conv") return "cuda_gdn_conv";
+      if (sid == "gdn_recur") return "cuda_gdn_recur";
+      if (sid == "gdn_o") return "cuda_gdn_o";
+      if (sid == "attn_qkv") return "cuda_attn_qkv";
+      if (sid == "qsa_index") return "cuda_qsa_index";
+      if (sid == "attn_o") return "cuda_attn_o";
+      if (sid == "attn_gpu") {
+        if (is_qsa_sparse) return is_round ? "cuda_qsa_attn_gpu_decode" : "cuda_qsa_attn_gpu_prefill";
+        return is_round ? "cuda_attn_gpu_decode" : "cuda_attn_gpu_prefill";
+      }
+      if (sid == "moe_router") {
+        return (R < moe_sw_eff) ? "cuda_moe_router_decode" : "cuda_moe_router_prefill";
+      }
+      if (sid == "moe_gpu") {
+        return (R < moe_sw_eff) ? "cuda_moe_gpu_decode" : "cuda_moe_gpu_prefill";
+      }
+      if (sid == "moe_shared") return "cuda_moe_shared";
+      if (sid == "moe_merge") return "cuda_moe_merge";
+      if (sid == "ffn") return "cuda_ffn";
+      if (sid == "hc_mix" || sid == "hc_attn_mix" || sid == "hc_ffn_mix") return "cuda_hc_mix";
+      if (sid == "hc_scatter" || sid == "hc_attn_scatter" || sid == "hc_ffn_scatter") return "cuda_hc_scatter";
+      if (sid == "ple") return "cuda_ple";
+      return "";
+    };
     for (int32_t i = 0; i < limit; ++i) {
       std::snprintf(out->stages[i].stage_id, sizeof(out->stages[i].stage_id), "%s", accums[size_t(i)].id.c_str());
+      std::snprintf(out->stages[i].executed_kernel, sizeof(out->stages[i].executed_kernel), "%s",
+                    executed_kernel_for(accums[size_t(i)].id));
       out->stages[i].min_ms = accums[size_t(i)].min_ms;
       out->stages[i].max_ms = accums[size_t(i)].max_ms;
       out->stages[i].sample_count = n;

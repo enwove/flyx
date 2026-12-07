@@ -34,6 +34,8 @@ namespace flyx::exec {
 struct HardwareCacheInfo {
   uint64_t gpu_l2_bytes = 0;
   uint64_t cpu_l3_bytes = 0;
+  // Section 11b Rule 10: backend-reported graph widths and stage kernel range endpoints.
+  std::vector<int> reported_rows;
 };
 
 struct BranchPoint {
@@ -147,6 +149,7 @@ struct BlockStageSample {
     double min_ms = 0;
     double max_ms = 0;
     int sample_count = 0;
+    std::string executed_kernel;  // Section 11b Rule 10: kernel/graph that actually ran (empty if unreported)
   };
   bool ok = false;
   bool vram_skipped = false;

@@ -1122,7 +1122,16 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
 
   const plan::PassDtypes dtypes{w_dt, FLYX_DT_BF16, kv_dt};
   const int gdn_round_max = sw.gdn_round_max_rows > 0 ? sw.gdn_round_max_rows : -1;
-  const exec::HardwareCacheInfo hw_cache{sw.gpu_l2_cache_bytes, sw.cpu_l3_cache_bytes};
+  exec::HardwareCacheInfo hw_cache{sw.gpu_l2_cache_bytes, sw.cpu_l3_cache_bytes, {}};
+  for (int32_t i = 0; i < sw.n_graph_widths && i < 16; ++i) {
+    if (sw.graph_widths[i] > 0) hw_cache.reported_rows.push_back(sw.graph_widths[i]);
+  }
+  for (int32_t i = 0; i < sw.n_stage_ranges && i < 24; ++i) {
+    if (sw.stage_ranges[i].row_lo > 0) hw_cache.reported_rows.push_back(sw.stage_ranges[i].row_lo);
+    if (sw.stage_ranges[i].row_hi > 0 && sw.stage_ranges[i].row_hi <= w_max) {
+      hw_cache.reported_rows.push_back(sw.stage_ranges[i].row_hi);
+    }
+  }
   exec::ScopesToMeasure scopes = exec::collect_scopes_to_measure(
       baked, candidates, layer_work_fn, w_max, ctx_max, dtypes, t_sizes, r_sizes,
       /*measure_graph_capture=*/true, sw.moe_prefill_min_rows, gdn_round_max, hw_cache);
@@ -1174,6 +1183,7 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
       st.min_ms = out.stages[i].min_ms;
       st.max_ms = out.stages[i].max_ms;
       st.sample_count = out.stages[i].sample_count;
+      if (out.stages[i].executed_kernel[0]) st.executed_kernel = out.stages[i].executed_kernel;
       sample.stages.push_back(std::move(st));
     }
     sample.ok = (out.ok != 0);
@@ -1751,6 +1761,35 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
                       {"sample_count", cp.sample_count},
                       {"scope", cp.scope}});
   }
+  nlohmann::json gw_j = nlohmann::json::array();
+  for (int32_t i = 0; i < sw.n_graph_widths && i < 16; ++i) gw_j.push_back(sw.graph_widths[i]);
+  nlohmann::json sr_j = nlohmann::json::array();
+  for (int32_t i = 0; i < sw.n_stage_ranges && i < 24; ++i) {
+    sr_j.push_back({{"stage_id", sw.stage_ranges[i].stage_id},
+                    {"kernel_name", sw.stage_ranges[i].kernel_name},
+                    {"row_lo", sw.stage_ranges[i].row_lo},
+                    {"row_hi", sw.stage_ranges[i].row_hi}});
+  }
+  nlohmann::json mrows_j = nlohmann::json::object();
+  for (const auto& ms : cold_speed.measurement_series) {
+    if (ms.batch != plan::BatchKind::single || ms.varies == plan::MeasurementSeries::Varies::bytes || ms.kernel.empty()) {
+      continue;
+    }
+    auto& arr = mrows_j[ms.kernel];
+    if (!arr.is_array()) arr = nlohmann::json::array();
+    std::vector<int> rs;
+    for (const auto& v : arr) rs.push_back(v.get<int>());
+    if (ms.varies == plan::MeasurementSeries::Varies::context_length && ms.fixed_rows > 0) {
+      rs.push_back(ms.fixed_rows);
+    } else {
+      for (const auto& p : ms.points) {
+        if (p.rows > 0) rs.push_back(p.rows);
+      }
+    }
+    std::sort(rs.begin(), rs.end());
+    rs.erase(std::unique(rs.begin(), rs.end()), rs.end());
+    arr = rs;
+  }
   std::vector<int> sup_cp_i, sup_ord_i;
   for (const auto cp : supported_cps) sup_cp_i.push_back(int(cp));
   for (const auto ord : supported_orders) sup_ord_i.push_back(int(ord));
@@ -1827,6 +1866,9 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
         {"concurrent_ram_profiles", std::move(cram_j)},
         {"signature_classes", cold_rep.signature_classes},
         {"crossover_probes", std::move(crossover_j)},
+        {"backend_graph_widths", std::move(gw_j)},
+        {"backend_stage_ranges", std::move(sr_j)},
+        {"measured_rows_by_kernel", std::move(mrows_j)},
         {"branch_points", std::move(bp_j)},
         {"router_obs",
          {{"decode_pairs", router_pairs},
@@ -2177,6 +2219,7 @@ int main(int argc, char** argv) {
       st.min_ms = out.stages[i].min_ms;
       st.max_ms = out.stages[i].max_ms;
       st.sample_count = out.stages[i].sample_count;
+      if (out.stages[i].executed_kernel[0]) st.executed_kernel = out.stages[i].executed_kernel;
       sample.stages.push_back(std::move(st));
     }
     sample.ok = (out.ok != 0);

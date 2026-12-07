@@ -389,6 +389,8 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
     if (w > std::numeric_limits<int>::max() / 2) break;
   }
   add_row_end(out.w_max);
+  // Section 11b Rule 10: incorporate every backend-reported graph width and stage-range endpoint.
+  for (int r : hw_cache.reported_rows) add_row_end(r);
   // Section 5 R5 crossover boundaries: 8/9, 16/17, 31/32 plus backend-reported switches.
   add_row_end(8);
   add_row_end(9);
@@ -1615,6 +1617,22 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
                 found_st->sample_count < repeats) {
               report->missing_scopes.push_back(format_kernel_scope(ke.scope, r, ke.depends_on_context ? ctx : 0));
               continue;
+            }
+            // Section 11b Rule 10: verify the executed kernel/graph matches what layer_work declared for this row count.
+            if (!found_st->executed_kernel.empty()) {
+              std::string decl_k = ke.scope.kernel;
+              if (decl_k.size() > 3 &&
+                  (decl_k.compare(decl_k.size() - 3, 3, "_l2") == 0 ||
+                   decl_k.compare(decl_k.size() - 3, 3, "_l3") == 0)) {
+                decl_k.resize(decl_k.size() - 3);
+              }
+              if (found_st->executed_kernel != decl_k) {
+                report->missing_scopes.push_back(
+                    format_kernel_scope(ke.scope, r, ke.depends_on_context ? ctx : 0) +
+                    " (Rule 10 kernel mismatch: executed '" + found_st->executed_kernel +
+                    "' != declared '" + decl_k + "')");
+                continue;
+              }
             }
             std::vector<ScopesToMeasure::KernelEntry::Alias> aliases = ke.aliases;
             if (aliases.empty()) aliases.push_back({ke.scope.dims, ke.point_works});

@@ -810,6 +810,52 @@ void test_section5_r5_measurements_and_non_extrapolation() {
   check(!res_below.ok && !res_above.ok && res_mid.ok,
         "residency series refuses < first_healthy and > last_healthy while pricing interior");
   std::filesystem::remove_all(os::to_path(cdir), ec);
+
+  // 3. Section 11b Rule 10: backend-reported graph widths (e.g. 2, 3, 4, 6, 8, 16) flow into scopes.rows
+  //    AND executed_kernel mismatch against declared layer_work kernel refuses strictly!
+  {
+    exec::HardwareCacheInfo hw_r10;
+    hw_r10.reported_rows = {1, 2, 3, 4, 6, 8, 16};
+    const auto sc_r10 = exec::collect_scopes_to_measure(baked, cands, test_layer_work, 32, 256, plan::PassDtypes{},
+                                                        t_sizes, r_sizes, true, 0, 0, hw_r10);
+    auto has_r10 = [&](int r) {
+      return std::find(sc_r10.rows.begin(), sc_r10.rows.end(), r) != sc_r10.rows.end();
+    };
+    check(has_r10(2) && has_r10(3) && has_r10(4) && has_r10(6) && has_r10(8) && has_r10(16),
+          "Rule 10: backend-reported graph widths (2/3/4/6/8/16) flow directly into scopes.rows");
+
+    auto ops_bad_k = make_healthy_ops(nullptr, nullptr, nullptr, nullptr);
+    ops_bad_k.measure_block_stages = [](const plan::KernelScope&, const std::vector<std::string>& stages, int rows,
+                                        int ctx, int repeats, uint64_t) {
+      exec::BlockStageSample s;
+      s.ok = true;
+      s.sample_count = repeats;
+      double tot = 0.0;
+      for (const auto& sid : stages) {
+        const double base = 0.1 * rows + 0.001 * ctx;
+        exec::BlockStageSample::Stage st;
+        st.stage_id = sid;
+        st.min_ms = base;
+        st.max_ms = base * 1.05;
+        st.sample_count = repeats;
+        st.executed_kernel = (rows == 9) ? "wrong_dispatched_kernel" : "";
+        s.stages.push_back(std::move(st));
+        tot += base;
+      }
+      s.block_min_ms = s.sum_min_ms = tot;
+      s.block_max_ms = s.sum_max_ms = tot * 1.05;
+      s.max_sum_diff_ms = 0.001;
+      return s;
+    };
+    plan::SpeedTable sp_bad;
+    exec::StartupMeasurementReport rep_bad;
+    exec::StartupMeasurementOptions o_bad;
+    o_bad.repeats = 3;
+    check(!exec::run_startup_measurement(sc_r10, ops_bad_k, o_bad, &sp_bad, &rep_bad),
+          "Rule 10: executed_kernel mismatch against declared layer_work kernel refuses strictly");
+    check(rep_bad.refusal_reason.find("Rule 10 kernel mismatch") != std::string::npos,
+          "Rule 10: refusal names executed vs declared kernel mismatch");
+  }
 }
 
 }  // namespace

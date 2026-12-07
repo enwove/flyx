@@ -192,6 +192,7 @@ These rules keep every measured speed-table entry honest:
 7. **Warm-up before timing**: one discarded run per kernel and shape before timed samples, recording `min_ms` and `max_ms` (`spread_ms = max_ms - min_ms`).
 8. **Noise and cache-level branches**: a rule pair inside the points' recorded min-max spread is noise, not a violation. A real branch (kernel switch, QSA `token_budget`, GPU L2 or CPU L3 working-set boundary) is an edge that the two rules never reach across. A true rule violation outside the spread with no branch between points is recorded as a kernel defect and applies per-rule invalidation (keeping an upper bound of measured data, never falling back).
 9. **Startup time**: large residency deltas take 2 samples (the minimum required per point); warm boots reuse persisted series keyed by GPU, driver, backend build, and model.
+10. **Measured row counts match backend kernel and graph sizes**: the backend reports, per stage, every row size at which it has a dedicated kernel or captured round graph and both ends of every row range each kernel serves (`startup_query_switches`). Startup measurement builds its row list directly from that report (plus power-of-two interior checks of Rule 8) rather than a separate hand-written ladder. Every measured stage sample records the kernel or graph that actually ran (`executed_kernel`), and startup measurement refuses with the scope named if the executed kernel does not match what `layer_work` declared for that row count.
 
 ## 12. Acceptance
 

@@ -1631,6 +1631,7 @@ typedef struct {
 
 typedef struct {
   char stage_id[32];
+  char executed_kernel[48]; /* Section 11b Rule 10: exact kernel/graph name that actually ran (empty if unreported) */
   double min_ms;
   double max_ms;
   int32_t sample_count;
@@ -1664,11 +1665,23 @@ typedef struct {
 } flyx_startup_stages_result;
 
 typedef struct {
+  char stage_id[32];
+  char kernel_name[48];
+  int32_t row_lo;
+  int32_t row_hi; /* INT32_MAX for open upper range */
+} flyx_startup_stage_range;
+
+typedef struct {
   int32_t gdn_round_max_rows;   /* <= uses fused gdn_round; > uses conv + recur */
   int32_t attn_decode_max_rows; /* <= uses round/split; > uses flash/prefill */
   int32_t moe_prefill_min_rows; /* MoE decode -> prefill switch threshold */
   uint64_t gpu_l2_cache_bytes;  /* real GPU L2 cache size in bytes (cudaDeviceProp::l2CacheSize; 0 if unknown) */
   uint64_t cpu_l3_cache_bytes;  /* real host CPU L3 cache size in bytes (OS cache query; 0 if unknown) */
+  /* Section 11b Rule 10: backend-reported captured graph widths and per-stage kernel row ranges. */
+  int32_t n_graph_widths;
+  int32_t graph_widths[16];
+  int32_t n_stage_ranges;
+  flyx_startup_stage_range stage_ranges[24];
 } flyx_startup_switch_info;
 
 /* ABI 91: joint class-specific concurrent host RAM contention measurement (Section 5 item e).
