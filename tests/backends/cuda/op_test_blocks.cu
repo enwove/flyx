@@ -672,19 +672,24 @@ void test_blocks() {
         const Vec yt = randv(size_t(aligned) * N2);
         float* dxt = up(xt);
         float* dyt = dev<float>(yt.size());
-        const std::vector<float> residual(yt.begin(), yt.end());
+        std::vector<float> residual(yt.size());
+        std::transform(yt.begin(), yt.end(), residual.begin(), [](double v) { return float(v); });
         for (bool accumulate : {false, true}) {
           auto prompt = [&](int rows) {
             CK(cudaMemcpy(dyt, residual.data(), yt.size() * sizeof(float), cudaMemcpyHostToDevice));
             gemm_blocks(dxt, K2, W8, K2, dyt, N2, rows, accumulate, TL);
             CK(cudaGetLastError());
-            return down(dyt, size_t(rows) * N2);
+            std::vector<float> out(size_t(rows) * N2);
+            CK(cudaMemcpy(out.data(), dyt, out.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            return out;
           };
-          const Vec full = prompt(aligned);
+          const auto full = prompt(aligned);
           for (int rows : {32, 33, 38, 64, 65, 96, 127, 128, 129, 150, 256, 257, 512, 513}) {
-            expect(tag + "q8 " + std::to_string(rows) + " rows, " + (accumulate ? "residual" : "overwrite") +
-                       ": the bits of 640",
-                   prompt(rows), Vec(full.begin(), full.begin() + size_t(rows) * N2), 0);
+            const auto out = prompt(rows);
+            const bool same = std::memcmp(out.data(), full.data(), out.size() * sizeof(float)) == 0;
+            std::printf("  %-4s %sq8 %d rows, %s, compared bitwise with %d: %s\n", same ? "ok" : "FAIL", tag.c_str(),
+                        rows, accumulate ? "residual" : "overwrite", aligned, same ? "0.00e+00 drift" : "different bits");
+            g_fail += !same;
           }
         }
         CK(cudaFree(dxt));
