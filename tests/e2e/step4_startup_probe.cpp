@@ -769,7 +769,7 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
   eo.backend = "cuda";
   eo.verbose = 1;
   eo.max_ctx = 32784;
-  eo.plan_trace_file = trace_path;
+  eo.plan_trace_path = trace_path;
 
   std::printf("=== Step 4 Dry Run: %s ===\n", model_path.c_str());
   std::string err;

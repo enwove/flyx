@@ -36,6 +36,7 @@
 #include "core/modelfile/modelfile.h"
 #include "core/os/os.h"
 #include "core/os/path.h"
+#include "core/exec/plans.h"
 #include "core/plan/plans.h"
 #include "core/session/session.h"
 #include "nlohmann/json.hpp"

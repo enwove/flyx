@@ -188,6 +188,11 @@ public:
   // The widest hybrid layer's inputs and gate|up columns (a sequence's mailbox takes them).
   int hybrid_K() const { return hybrid_K_; }
   int hybrid_N() const { return hybrid_N_; }
+  // Authoritative read-only per-layer observation helpers (ABI 90): read strictly from bound per-layer pages.
+  int layer_resident_experts(const MappedExpertPair& layer) const;
+  int layer_expert_host_copy(const MappedExpertPair& layer, int expert) const;
+  int layer_router_hits(const MappedExpertPair& layer, uint64_t* out_distinct, uint64_t* out_rows,
+                        uint64_t* per_expert, int32_t n_per_expert) const;
 
 private:
   struct Plane {
@@ -216,6 +221,7 @@ private:
   std::pair<std::vector<Page>, std::vector<Page>> rank_pages(bool priced);
   bool read_profile();
   bool preordered_load_ = false;
+  bool exact_layer_counts_ = false;
   // The layer (its histogram's key: gate|up or gate, and down) holds `weight`: one of those two or its separately
   // stored up.  Every page move and expert move of a layer takes all of its weights' planes.
   bool holds(std::pair<int, int> layer, int weight) const;
@@ -233,16 +239,16 @@ private:
   // refuses copies while the machine's memory is short): the next change publishes them, moving pages or not.
   bool unpublished_ = false;
   struct Histogram {
-    explicit Histogram(size_t n) : order(n), decode(n), recorded(n), heat(n), unsaved(n) {}
+    explicit Histogram(size_t n) : order(n), decode(n), recorded(n), heat(n), unsaved(n), router_unit(n) {}
     ExpertOrder order;
     uint32_t* device = nullptr;
     int* slots = nullptr;
     std::vector<uint32_t> decode, recorded;
-    std::vector<uint64_t> heat, unsaved;  // lifetime decode counts and the increments awaiting a cache merge
+    std::vector<uint64_t> heat, unsaved;  // lifetime counts and increments awaiting cache merge
+    RouterHitUnitTracker router_unit;     // active residency/epoch unit (D, T) & per-expert hits
     std::vector<uint16_t> prior;
     int planned = 0;  // the plan's resident experts of the layer (what the CPU path would keep: decode_counts)
     bool lifetime_scores = false;
-    size_t desired = 0;
     std::atomic<bool> gather[2] = {false, false};
     bool biased = false;  // a layer of these weights with expert biases (MappedExpertPair::biased): never gathers
     int top_k = 0, visits = 0;  // visits: the program's to the layer (a repeated layer counts each route of each)
@@ -337,8 +343,8 @@ private:
   std::atomic<bool> prefill_barrier_{false};
   bool profiles_enabled_ = false, learned_cache_ = false, has_prior_ = false, warm_start_ = false,
        user_started_ = false;
-  std::shared_mutex pages_mu_;  // shared across submission, exclusive across sync, remap and map publication
-  std::mutex mutex_;
+  mutable std::shared_mutex pages_mu_;  // shared across submission, exclusive across sync, remap and map publication
+  mutable std::mutex mutex_;
   std::mutex save_mu_;  // one profile merge at a time (save_profile); taken before mutex_, never while holding it
   std::atomic<int> max_rows_{0};
   std::unique_ptr<HybridPool> hybrid_;

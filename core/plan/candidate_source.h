@@ -18,6 +18,7 @@
 #include "core/plan/baked_state.h"
 #include "core/plan/memory_table.h"
 #include "core/plan/offload_plan.h"
+#include "core/plan/speed_table.h"
 
 namespace flyx::plan {
 
@@ -30,11 +31,34 @@ struct LayerTrafficOverlay {
   bool weight_on_disk = false;
   bool weight_pageable_host = false;
   double weight_upload_bytes = 0;
+  std::optional<double> weight_upload_pageable_bytes;
   std::optional<double> host_staging_bytes;
   std::optional<double> disk_read_bytes;
   bool has_host_kv_copy = false;
   double host_kv_copy_bytes_per_pos = 0;
+  // Optional per-layer resident expert override (for non-uniform B7 exact splits).
+  std::optional<int> resident_experts;
   bool operator==(const LayerTrafficOverlay&) const = default;
+};
+
+// Independent L2 transfer term (PCIe H2D or disk read) carried straight
+// from MemoryNeeded::CandidateQuote into pricing & execution authorization
+// (QSA, MTP, PLE, vision, drafter, or main-model transfers not already mapped
+// onto LayerTrafficOverlay).
+struct IndependentTransferTerm {
+  enum class Kind { pcie_h2d, disk_read };
+  std::string name;
+  Kind kind = Kind::pcie_h2d;
+  std::optional<HostMemoryClass> host_memory_class = std::nullopt;
+  uint64_t bytes = 0;
+  MemoryNeeded::CandidateQuote::Phase phase = MemoryNeeded::CandidateQuote::Phase::prefill;
+  MemoryNeeded::CandidateQuote::BytesPer unit = MemoryNeeded::CandidateQuote::BytesPer::pass;
+  MemoryNeeded::CandidateQuote::BytesCountedBy counted_by =
+      MemoryNeeded::CandidateQuote::BytesCountedBy::estimate;
+  std::string scope;
+  bool from_drafter = false;
+  bool applies = false;
+  bool operator==(const IndependentTransferTerm&) const = default;
 };
 
 // Live L2 quote reference for one residency transition edge (outward or return),
@@ -65,6 +89,7 @@ struct QuotedCandidate {
   // (e.g. 3, 5, 6, 7, 9..15) so fused_decode keeps every supported launch width
   // while single-request tables stay on the power-of-two grid + stay.
   bool fused_exact_width_only = false;
+  bool is_load_candidate = false;  // initial pre-open load candidate (zero runtime move cost)
   bool fits = false;               // L2 shared admission (cold open vs loaded stay vs incremental peak + fence)
   uint64_t workspace_bytes = 0;    // workspace_bytes(w)
   uint64_t return_fence_bytes = 0; // round-trip return fence
@@ -84,6 +109,7 @@ struct QuotedCandidate {
   bool write_kv_to_host = false;
   bool has_host_kv_copy = false;
   std::vector<LayerTrafficOverlay> layer_overlays;
+  std::vector<IndependentTransferTerm> independent_transfers;
   bool operator==(const QuotedCandidate&) const = default;
 };
 
@@ -107,6 +133,12 @@ class CandidateSource {
 
   static std::vector<QuotedCandidate> enumerate(const BakedState& baked, const MemoryTable& table,
                                                std::string* refuse_reason = nullptr);
+
+  // Build load-time QuotedCandidates directly from MemoryTable::quote_for_load
+  // output (pre-open cold admission bills, zero runtime residency moves).
+  static std::vector<QuotedCandidate> enumerate_for_load(const BakedState& baked, const MemoryTable& table,
+                                                        const MemoryNeeded& load_quote,
+                                                        std::string* refuse_reason = nullptr);
 };
 
 }  // namespace flyx::plan

@@ -29,10 +29,26 @@ void overlay_l2_layer_bytes(const OffloadPlan& plan, const BakedState& baked, in
         in->write_kv_to_host = ov.write_kv_to_host;
         in->has_host_kv_copy = ov.has_host_kv_copy;
         in->host_kv_copy_bytes_per_pos = ov.host_kv_copy_bytes_per_pos;
+        if (ov.resident_experts.has_value() && layer >= 0 && size_t(layer) < baked.layer_static.size()) {
+          const int experts = std::max(0, baked.layer_static[size_t(layer)].experts);
+          if (experts > 0) {
+            const int resident = std::max(0, std::min(*ov.resident_experts, experts));
+            in->gpu_experts.clear();
+            in->cold_expert_indices.clear();
+            for (int e = 0; e < experts; ++e) {
+              if (e < resident) in->gpu_experts.push_back(e);
+              else in->cold_expert_indices.push_back(e);
+            }
+            const bool layer_off_device =
+                size_t(layer) < baked.residency.size() ? !baked.residency[size_t(layer)].dense_on_device : true;
+            in->stream_weights = layer_off_device || resident < experts;
+          }
+        }
         if (in->stream_weights) {
           in->weight_on_disk = ov.weight_on_disk;
           in->weight_pageable_host = ov.weight_pageable_host;
           in->weight_upload_bytes = ov.weight_upload_bytes;
+          in->weight_upload_pageable_bytes = ov.weight_upload_pageable_bytes;
           in->host_staging_bytes = ov.host_staging_bytes;
           in->disk_read_bytes = ov.disk_read_bytes;
         }
@@ -192,6 +208,7 @@ PassPricer::PassPricer(const PassPricer& o)
       layer_work_(o.layer_work_),
       layer_work_into_(o.layer_work_into_),
       branch_points_fn_(o.branch_points_fn_),
+      stage_kernels_(o.stage_kernels_),
       touch_(o.touch_),
       buffer_count_(o.buffer_count_),
       dtypes_(o.dtypes_),
@@ -207,6 +224,7 @@ PassPricer& PassPricer::operator=(const PassPricer& o) {
   layer_work_ = o.layer_work_;
   layer_work_into_ = o.layer_work_into_;
   branch_points_fn_ = o.branch_points_fn_;
+  stage_kernels_ = o.stage_kernels_;
   touch_ = o.touch_;
   buffer_count_ = o.buffer_count_;
   dtypes_ = o.dtypes_;
@@ -223,6 +241,7 @@ PassPricer::PassPricer(PassPricer&& o) noexcept
       layer_work_(std::move(o.layer_work_)),
       layer_work_into_(std::move(o.layer_work_into_)),
       branch_points_fn_(std::move(o.branch_points_fn_)),
+      stage_kernels_(std::move(o.stage_kernels_)),
       touch_(std::move(o.touch_)),
       buffer_count_(o.buffer_count_),
       dtypes_(o.dtypes_),
@@ -238,6 +257,7 @@ PassPricer& PassPricer::operator=(PassPricer&& o) noexcept {
   layer_work_ = std::move(o.layer_work_);
   layer_work_into_ = std::move(o.layer_work_into_);
   branch_points_fn_ = std::move(o.branch_points_fn_);
+  stage_kernels_ = std::move(o.stage_kernels_);
   touch_ = std::move(o.touch_);
   buffer_count_ = o.buffer_count_;
   dtypes_ = o.dtypes_;
@@ -319,6 +339,7 @@ bool PassPricer::build_single_pass_work(const OffloadPlan& plan, const PassShape
     in.shape.kv_dtype = dtypes_.kv;
     if (!copy_fused_requests(*baked_, l, shape, in.shape, in.placement.host_kv_copy_bytes_per_pos, err)) return false;
     if (experts > 0) in.expert_rows = &routing;
+    in.stage_kernels_ref = stage_kernels_.empty() ? nullptr : &stage_kernels_;
     if (!invoke_layer_work(layer_work_into_, layer_work_, l, in, out_layers[size_t(l)], stage_pool, err)) return false;
     auto& dst = out_layers[size_t(l)];
     if (dst.access_pattern_counted_by == interfaces::BytesCountedBy::estimate &&
@@ -473,11 +494,13 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
         sc.work_input.placement.weight_on_disk = input_ptr->weight_on_disk;
         sc.work_input.placement.weight_pageable_host = input_ptr->weight_pageable_host;
         sc.work_input.placement.weight_upload_bytes = input_ptr->weight_upload_bytes;
+        sc.work_input.placement.weight_upload_pageable_bytes = input_ptr->weight_upload_pageable_bytes;
         sc.work_input.placement.host_staging_bytes = input_ptr->host_staging_bytes;
         sc.work_input.placement.disk_read_bytes = input_ptr->disk_read_bytes;
         sc.work_input.placement.measured_gpu_pcie_kv_positions = input_ptr->measured_gpu_pcie_kv_positions;
         sc.work_input.placement.measured_cpu_positions = input_ptr->measured_cpu_positions;
       }
+      sc.work_input.stage_kernels_ref = stage_kernels_.empty() ? nullptr : &stage_kernels_;
       sc.work_input.shape.rows = shape.rows;
       sc.work_input.shape.context_pos = shape.context_pos;
       sc.work_input.shape.rows_per_pass = plan.rows_per_pass;

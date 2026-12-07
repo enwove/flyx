@@ -28,6 +28,8 @@
 #include "models/layer_work.h"
 #include "models/llama/llama.h"
 #include "models/model.h"
+#include "tests/common/check.h"
+#include "tests/common/memory_table_test_adapter.h"
 #include "models/qwen4exp/qwen4exp.h"
 #include "nlohmann/json.hpp"
 #include "tests/common/check.h"
@@ -1135,7 +1137,7 @@ int main() {
       const flyx_seq_layout layout{256, 10, FLYX_KV_AUTO, 2, 0, 0};
       const std::string cid3 = plan::format_candidate_id(1, 0, 10, 0, 0, interfaces::PrefillOrder::pass_by_pass,
                                                          interfaces::ColdExpertPath::gpu_reads_ram, std::nullopt, 3);
-      plan::MemoryTable::Backend be;
+      test::FakeSizingProvider be;
       be.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
         plan::MemoryTable::AvailableMemory s;
         s.free_vram = 8ull << 30;
@@ -1175,7 +1177,7 @@ int main() {
         return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{uint64_t(0), uint64_t(0)};
       };
 
-      plan::MemoryTable mt(be);
+      test::ObservedMemoryTable mt(be);
       {
         plan::MemoryEntry en;
         en.layer = 0;

@@ -75,6 +75,9 @@ class OffloadRuntime {
   LayerRing& init_layers(size_t blocks, bool bounce);
   LayerRing* layers() const { return layers_.get(); }
   ColdWorkspace* experts() const { return cold_.get(); }
+  int cold_expert_host_copy(const struct MoeBlock& moe, int expert) const;
+  int cold_router_hits(const struct MoeBlock& moe, uint64_t* out_distinct, uint64_t* out_rows, uint64_t* per_expert,
+                       int32_t n_per_expert) const;
   void init_experts(flyx_bmodel* m, const struct LoadLayout& plan);
   // Populate per-layer ColdLayerSplit and bind HybridPool slots for every MoE block at load.
   void init_cold_executor(flyx_bmodel* m);

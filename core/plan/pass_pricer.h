@@ -10,6 +10,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -211,6 +212,9 @@ class PassPricer {
     residency_valid_ = baked.validate_expert_residency(&residency_validation_err_);
   }
   void set_branch_points_fn(LayerWorkBranchPointsFn fn) { branch_points_fn_ = std::move(fn); }
+  void set_stage_kernels(std::vector<std::pair<std::string, std::string>> kernels) {
+    stage_kernels_ = std::move(kernels);
+  }
 
   // Router-hit recording hook (fill-as-run feeds it from Step 4; tests feed it
   // directly). Enters pricing once >= 2 units are recorded at that row count.
@@ -287,6 +291,7 @@ class PassPricer {
   LayerWorkFn layer_work_;
   LayerWorkIntoFn layer_work_into_;
   LayerWorkBranchPointsFn branch_points_fn_;
+  std::vector<std::pair<std::string, std::string>> stage_kernels_;
   ExpertTouchSource touch_;
   std::optional<int> buffer_count_;
   PassDtypes dtypes_;

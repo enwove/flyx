@@ -12,6 +12,45 @@ namespace flyx::plan {
 
 namespace {
 
+void collect_independent_transfers(const MemoryNeeded::CandidateQuote& b, bool dense_covered_by_layers,
+                                   std::vector<IndependentTransferTerm>& out) {
+  out.clear();
+  using PcieTraffic = MemoryNeeded::CandidateQuote::PcieTraffic;
+  auto push_pcie = [&](const char* name, const PcieTraffic& term, bool from_drafter) {
+    if (!term.applies) return;
+    out.push_back(IndependentTransferTerm{name, IndependentTransferTerm::Kind::pcie_h2d, term.host_memory_class,
+                                          term.bytes, term.phase, term.unit, term.counted_by, term.scope,
+                                          from_drafter, true});
+  };
+  auto push_optional_pcie = [&](const char* name, const std::optional<PcieTraffic>& term) {
+    if (term) push_pcie(name, *term, false);
+  };
+  auto push_disk = [&](const char* name, const std::optional<MemoryNeeded::CandidateQuote::DiskRead>& term) {
+    if (!term.has_value() || !term->applies) return;
+    out.push_back(IndependentTransferTerm{name, IndependentTransferTerm::Kind::disk_read, std::nullopt,
+                                          term->bytes, term->phase, term->unit, term->counted_by, term->scope, false,
+                                          true});
+  };
+  push_optional_pcie("qsa_prefill_pcie_traffic", b.qsa_prefill_pcie_traffic);
+  push_optional_pcie("qsa_decode_pcie_traffic", b.qsa_decode_pcie_traffic);
+  push_optional_pcie("mtp_prefill_context_pcie_traffic", b.mtp_prefill_context_pcie_traffic);
+  push_optional_pcie("mtp_decode_context_pcie_traffic", b.mtp_decode_context_pcie_traffic);
+  push_optional_pcie("mtp_decode_predict_pcie_traffic", b.mtp_decode_predict_pcie_traffic);
+  if (!dense_covered_by_layers) {
+    push_optional_pcie("main_model_non_expert_prefill_pcie_traffic", b.main_model_non_expert_prefill_pcie_traffic);
+    push_optional_pcie("main_model_non_expert_decode_pcie_traffic", b.main_model_non_expert_decode_pcie_traffic);
+  }
+  push_optional_pcie("ple_prefill_pcie_traffic", b.ple_prefill_pcie_traffic);
+  push_optional_pcie("ple_decode_pcie_traffic", b.ple_decode_pcie_traffic);
+  push_disk("ple_prefill_disk_reads", b.ple_prefill_disk_reads);
+  push_disk("ple_decode_disk_reads", b.ple_decode_disk_reads);
+  push_optional_pcie("vision_prefill_pcie_traffic", b.vision_prefill_pcie_traffic);
+  for (const auto& d : b.drafter_pcie_traffic) {
+    push_pcie("drafter_prefill_pcie_traffic", d.prefill_pcie_traffic, true);
+    push_pcie("drafter_decode_pcie_traffic", d.decode_pcie_traffic, true);
+  }
+}
+
 }  // namespace
 
 const char* CandidateSource::implementation_name() { return "width_grid_x_expert_eviction_x_cold_path_x_order"; }
@@ -246,6 +285,7 @@ std::vector<QuotedCandidate> CandidateSource::enumerate(const BakedState& baked,
 
       bool any_layer_host_kv = false;
       bool any_layer_hosted_copy = false;
+      double total_whole_off = 0.0;
       // Populate per-layer L2 streaming bytes, memory classes, and per-layer KV
       // write-back strictly bound to THIS candidate (never merged by expert count).
       for (int l = 0; l <= max_layer; ++l) {
@@ -286,6 +326,7 @@ std::vector<QuotedCandidate> CandidateSource::enumerate(const BakedState& baked,
         if (layer_kv_to_host) any_layer_host_kv = true;
         if (layer_has_hosted_copy) any_layer_hosted_copy = true;
         const double whole_off = whole_pinned + whole_pageable + whole_disk;
+        total_whole_off += whole_off;
         if (whole_off > 0 || (n_exp > 0 && best->gpu_experts_per_layer < n_exp) || layer_kv_to_host ||
             layer_has_hosted_copy) {
           LayerTrafficOverlay u;
@@ -305,6 +346,7 @@ std::vector<QuotedCandidate> CandidateSource::enumerate(const BakedState& baked,
       }
       q.write_kv_to_host = any_layer_host_kv;
       q.has_host_kv_copy = any_layer_hosted_copy;
+      collect_independent_transfers(*best, total_whole_off > 0.0, q.independent_transfers);
       out.push_back(std::move(q));
     }
   }
@@ -317,6 +359,144 @@ std::vector<QuotedCandidate> CandidateSource::enumerate(const BakedState& baked,
     }
     return refuse(any_unquoted_move ? "unquoted move bytes: download_bytes or upload_bytes missing"
                                     : "no width fits any resident count");
+  }
+  return out;
+}
+
+std::vector<QuotedCandidate> CandidateSource::enumerate_for_load(const BakedState& baked, const MemoryTable& table,
+                                                               const MemoryNeeded& load_quote,
+                                                               std::string* refuse_reason) {
+  auto refuse = [&](const std::string& why) {
+    if (refuse_reason) *refuse_reason = why;
+    return std::vector<QuotedCandidate>{};
+  };
+  if (load_quote.candidates.empty()) return refuse("feasible set quoted zero candidates");
+
+  int max_layer = int(std::max(baked.residency.size(), baked.layer_static.size())) - 1;
+  for (const auto& e : table.entries()) {
+    if (e.drafter_id < 0 && e.layer > max_layer) max_layer = e.layer;
+  }
+
+  std::vector<QuotedCandidate> out;
+  std::string last_fit_err;
+  for (const auto& b : load_quote.candidates) {
+    if (!b.workspace_quoted) continue;
+    std::string fit_err;
+    bool fits = false;
+    if (!load_quote.free_vram_known) {
+      fits = !b.pre_open && b.device_bytes == 0 && b.session.device_bytes == 0 && b.workspace_bytes == 0;
+      if (!fits) fit_err = "free_vram unknown for device-resident load candidate";
+    } else {
+      fits = b.fits_vram(load_quote.free_vram, std::nullopt, std::nullopt, &fit_err);
+    }
+    if (!fits) {
+      if (!fit_err.empty()) last_fit_err = fit_err;
+      continue;
+    }
+
+    QuotedCandidate q;
+    q.plan.experts_per_layer = b.gpu_experts_per_layer;
+    q.plan.rows_per_pass = b.rows_per_pass;
+    q.plan.cold_path = b.cold_path;
+    q.plan.order = b.order;
+    q.plan.own_row_buffers = baked.shared_row_buffers > 0 && b.rows_per_pass > baked.shared_row_buffers;
+    q.candidate_id = b.candidate_id;
+    q.quote_id = b.quote_id;
+    q.quote_version = b.quote_version;
+    q.outward_quote = QuoteRef{b.candidate_id, b.quote_id, b.quote_version};
+    q.return_quote = q.outward_quote;
+    q.is_load_candidate = true;
+    q.fits = true;
+    q.workspace_bytes = b.workspace_bytes;
+    q.return_fence_bytes = b.return_bytes.value_or(0);
+    q.evict_bytes = 0;
+    q.reload_bytes = 0;
+    q.invalidates_graph = false;
+    q.return_evict_bytes = 0;
+    q.return_reload_bytes = 0;
+    q.return_invalidates_graph = false;
+    q.return_plan = q.plan;
+
+    const bool bill_has_hosted_kv_copy = (b.active_hosted_copies() > 0);
+    bool any_layer_host_kv = false;
+    bool any_layer_hosted_copy = false;
+    double total_whole_off = 0.0;
+    for (int l = 0; l <= max_layer; ++l) {
+      double whole_pinned = 0, whole_pageable = 0, whole_disk = 0;
+      int n_exp = 0;
+      bool cold_pageable = false, cold_disk = false;
+      const int layer_res_exp = (size_t(l) < b.layer_residency.size())
+                                    ? b.layer_residency[size_t(l)].resident_experts
+                                    : b.gpu_experts_per_layer;
+      if (b.dense_host_cells.has_value()) {
+        for (const auto& cell : *b.dense_host_cells) {
+          if (cell.layer != l || cell.kind != MemoryEntry::Kind::whole_layer) continue;
+          if (cell.location == MemoryLocation::pinned_ram) whole_pinned += double(cell.bytes);
+          else if (cell.location == MemoryLocation::pageable_ram) whole_pageable += double(cell.bytes);
+          else if (cell.location == MemoryLocation::disk) whole_disk += double(cell.bytes);
+        }
+      }
+      for (const auto& e : table.entries()) {
+        if (e.drafter_id >= 0 || e.layer != l) continue;
+        if (e.kind == MemoryEntry::Kind::whole_layer && !b.dense_host_cells.has_value() && l >= b.gpu_layers) {
+          if (e.location == MemoryLocation::pinned_ram) whole_pinned += double(e.bytes);
+          else if (e.location == MemoryLocation::pageable_ram) whole_pageable += double(e.bytes);
+          else if (e.location == MemoryLocation::disk) whole_disk += double(e.bytes);
+        } else if (e.kind == MemoryEntry::Kind::moe_expert) {
+          n_exp = std::max(n_exp, e.expert + 1);
+          if (e.expert >= layer_res_exp) {
+            if (e.location == MemoryLocation::pageable_ram) cold_pageable = true;
+            else if (e.location == MemoryLocation::disk) cold_disk = true;
+          }
+        }
+      }
+      const bool baked_write_kv_to_host =
+          (size_t(l) < baked.layer_static.size()) && baked.layer_static[size_t(l)].write_kv_to_host;
+      const bool baked_has_copy =
+          (size_t(l) < baked.layer_static.size()) && baked.layer_static[size_t(l)].has_host_kv_copy;
+      double copy_bpp = (size_t(l) < b.layer_host_kv_copy_bytes_per_pos.size())
+                            ? std::max(0.0, b.layer_host_kv_copy_bytes_per_pos[size_t(l)])
+                            : 0.0;
+      if (!(copy_bpp > 0.0) && size_t(l) < baked.layer_static.size()) {
+        copy_bpp = std::max(0.0, baked.layer_static[size_t(l)].host_kv_copy_bytes_per_pos);
+      }
+      const bool layer_has_hosted_copy =
+          bill_has_hosted_kv_copy ? (copy_bpp > 0.0 || baked_has_copy) : baked_has_copy;
+      if (baked_write_kv_to_host) any_layer_host_kv = true;
+      if (layer_has_hosted_copy) any_layer_hosted_copy = true;
+      const double whole_off = whole_pinned + whole_pageable + whole_disk;
+      total_whole_off += whole_off;
+      const bool non_uniform_exp = (n_exp > 0 && layer_res_exp != b.gpu_experts_per_layer);
+      if (whole_off > 0 || (n_exp > 0 && layer_res_exp < n_exp) || baked_write_kv_to_host ||
+          layer_has_hosted_copy || non_uniform_exp) {
+        LayerTrafficOverlay u;
+        u.layer = l;
+        u.write_kv_to_host = baked_write_kv_to_host;
+        u.has_host_kv_copy = layer_has_hosted_copy;
+        u.host_kv_copy_bytes_per_pos = layer_has_hosted_copy ? copy_bpp : 0.0;
+        u.weight_on_disk = whole_disk > 0 || cold_disk;
+        u.weight_pageable_host = (whole_pageable > 0 && whole_pinned == 0) || cold_pageable;
+        u.weight_upload_bytes = whole_off;
+        if (whole_pinned > 0 && whole_pageable > 0 && whole_off > 0) {
+          u.weight_upload_pageable_bytes = whole_pageable;
+        }
+        if (u.weight_on_disk) {
+          u.disk_read_bytes = whole_disk;
+          u.host_staging_bytes = whole_disk;
+        }
+        if (size_t(l) < b.layer_residency.size()) {
+          u.resident_experts = b.layer_residency[size_t(l)].resident_experts;
+        }
+        q.layer_overlays.push_back(u);
+      }
+    }
+    q.write_kv_to_host = any_layer_host_kv;
+    q.has_host_kv_copy = any_layer_hosted_copy;
+    collect_independent_transfers(b, total_whole_off > 0.0, q.independent_transfers);
+    out.push_back(std::move(q));
+  }
+  if (out.empty()) {
+    return refuse(last_fit_err.empty() ? "no quoted load candidate fits VRAM admission + return fence" : last_fit_err);
   }
   return out;
 }

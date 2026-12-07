@@ -5,6 +5,8 @@
 #include <utility>
 #include <vector>
 
+#include "core/plan/candidate_source.h"
+
 namespace flyx::plan {
 
 UnitPriceBreakdown price_detailed(const BakedState& baked, const OffloadPlan& plan, const WorkKey& key,
@@ -69,14 +71,24 @@ UnitPriceBreakdown price_detailed(const BakedState& baked, const OffloadPlan& pl
     out.total = passes_time;
     return out;
   }
+  double ind_ms = 0.0;
+  std::string ind_missing;
+  if (!price_independent_transfers(quote, passes_vec, key.kind, pricer.time_source(), /*include_decode=*/false,
+                                   &ind_ms, &ind_missing)) {
+    out.total.ok = false;
+    out.total.ms = 0.0;
+    out.total.proven = false;
+    out.total.missing = ind_missing;
+    return out;
+  }
   out.move_out_ms = move_out_ms;
-  out.pass_ms = passes_time.ms;
+  out.pass_ms = passes_time.ms + ind_ms;
   out.move_back_ms = move_back_ms;
   out.move_out_noise_ms = move_out_noise_ms;
   out.pass_noise_ms = passes_time.noise_ms;
   out.move_back_noise_ms = move_back_noise_ms;
   out.total.ok = true;
-  out.total.ms = move_out_ms + passes_time.ms + move_back_ms;
+  out.total.ms = move_out_ms + out.pass_ms + move_back_ms;
   out.total.noise_ms = move_out_noise_ms + passes_time.noise_ms + move_back_noise_ms;
   out.total.proven = moves_proven && passes_time.proven;
   return out;
@@ -104,6 +116,73 @@ PricedTime price_fused(const BakedState& baked, const OffloadPlan& plan,
   }
   const WorkKey key = make_work_key(BatchKind::fused_decode, requests);
   return price_detailed(baked, plan, key, pricer, moves, rules, false).total;
+}
+
+bool price_independent_transfers(const QuotedCandidate* quote, std::span<const PassShape> passes, BatchKind kind,
+                                 const TimeSource& time, bool include_decode, double* extra_ms,
+                                 std::string* missing, bool* contradicted) {
+  if (extra_ms) *extra_ms = 0.0;
+  if (contradicted) *contradicted = false;
+  if (!quote || quote->independent_transfers.empty()) return true;
+
+  using Phase = MemoryNeeded::CandidateQuote::Phase;
+  using BytesPer = MemoryNeeded::CandidateQuote::BytesPer;
+  using CountedBy = MemoryNeeded::CandidateQuote::BytesCountedBy;
+  using Device = interfaces::WorkStage::Device;
+
+  double total_ms = 0.0;
+  for (const auto& t : quote->independent_transfers) {
+    if (!t.applies || t.bytes == 0) continue;
+    if (t.phase == Phase::prefill) {
+      if (kind != BatchKind::single) continue;
+    } else {
+      if (kind != BatchKind::fused_decode && !include_decode) continue;
+    }
+    const Device dev = (t.kind == IndependentTransferTerm::Kind::disk_read) ? Device::disk : Device::pcie_h2d;
+    if (dev == Device::pcie_h2d && !t.host_memory_class) {
+      if (missing) *missing = "unmeasured scope: " + t.name + " has unknown PCIe lane (host memory class)";
+      return false;
+    }
+    if (t.counted_by == CountedBy::estimate) {
+      if (missing) *missing = "unmeasured scope: " + t.name + " is estimate-labeled";
+      return false;
+    }
+    const HostMemoryClass mc = dev == Device::disk ? HostMemoryClass::pinned : *t.host_memory_class;
+    auto eval_bytes = [&](double b) -> bool {
+      const TransferBound tb = time.transfer_ms(dev, mc, b, /*collect_basis=*/false);
+      if (!tb.ok) {
+        if (contradicted && tb.contradicted) *contradicted = true;
+        if (missing) {
+          const char* lane = (dev == Device::disk)
+                                 ? "disk"
+                                 : (mc == HostMemoryClass::pageable ? "pcie_h2d(pageable)" : "pcie_h2d(pinned)");
+          *missing = tb.contradicted
+                         ? ("unmeasured scope: " + t.name + " speed series contradiction (lane=" + lane +
+                            ", bytes=" + std::to_string(b) + ")")
+                         : ("unmeasured scope: " + t.name + " lacks measured transfer speed (lane=" + lane +
+                            ", scope=" + t.scope + ", bytes=" + std::to_string(b) + ")");
+        }
+        return false;
+      }
+      total_ms += tb.ms;
+      return true;
+    };
+    const bool use_pass_geometry =
+        !passes.empty() && ((t.phase == Phase::prefill && kind == BatchKind::single) ||
+                            (t.phase == Phase::decode && kind == BatchKind::fused_decode));
+    const bool scale_by_rows = (t.unit == BytesPer::row || t.unit == BytesPer::token);
+    if (use_pass_geometry) {
+      for (const PassShape& p : passes) {
+        const double b = double(t.bytes) * (scale_by_rows ? double(std::max(1, p.rows)) : 1.0);
+        if (!eval_bytes(b)) return false;
+      }
+    } else {
+      const double b = double(t.bytes);
+      if (!eval_bytes(b)) return false;
+    }
+  }
+  if (extra_ms) *extra_ms = total_ms;
+  return true;
 }
 
 }  // namespace flyx::plan

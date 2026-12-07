@@ -1,6 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// From programs to plans: the model definition's programs, lowered by the
-// backend (which picks the kernels) into the plans one engine runs.
+// Pure plan container and width/round-row helpers (no backend calls; lowering and freeing live in core/exec/plans.h).
 #pragma once
 
 #include <string>
@@ -20,15 +19,15 @@ struct Plans {
   std::vector<int> widths;           // drafts a round verifies (0 = plain decoding, or a drafter's warm-up)
   std::vector<int> drafters;         // the drafter that drafts them (-1: none)
   std::vector<bool> drafter_trees;   // the drafter drafts them as a tree (FLYX_DRAFT_TREE)
-  std::vector<flyx_plan*> rounds; // one per round
+  std::vector<flyx_plan*> rounds;    // one per round
   // Rounds whose drafts the engine gives (looked up in the text):
   // no drafter runs, so they can be wider than the drafter's.
   std::vector<int> given_widths;     // ascending
-  std::vector<flyx_plan*> given;  // one per given width
+  std::vector<flyx_plan*> given;     // one per given width
   // Rounds that verify a tree of given drafts (gen.parents; docs/design/tree-verification.md), where the backend
   // takes them: tree_widths()'s.
   std::vector<int> tree_widths;      // ascending
-  std::vector<flyx_plan*> trees;  // one per tree width
+  std::vector<flyx_plan*> trees;     // one per tree width
   // Optional intra-round adaptive confidence-stopping plan per drafter (indexed by drafter d; null if unsupported).
   std::vector<flyx_plan*> adaptive;
   std::vector<std::vector<int>> adaptive_checkpoints;
@@ -40,7 +39,7 @@ struct Plans {
   bool oom = false;
 
   int widest() const;  // the most drafts a round verifies
-  void free(const flyx_backend_api* api);
+  void clear_handles();
 };
 
 // The draft counts of rounds whose drafts are given: up to a full round. Solo
@@ -73,26 +72,6 @@ inline const std::vector<int>& draft_tree_widths() {
   static const std::vector<int> w = {9, 11, FLYX_MAX_ROWS - 1};
   return w;
 }
-
-// A prefill plan of `rows` rows; `temporary`: with row buffers of its own (flyx_program::temporary, a prefill borrow's),
-// the load's shared ones and width left as they are.
-int lower_prefill(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model& model, int rows,
-                  flyx_plan** out, bool temporary = false);
-
-// The prefill plan and the round plans: plain decoding and, for every drafter,
-// the draft counts the model names for it (Model::draft_widths), or with
-// `fixed_width` >= 0 only that many drafts (at most a drafter's widest; 0:
-// plain decoding alone); with `draft_trees` (and no fixed width), every drafter's trees of draft_tree_widths() the
-// backend lowers (a drafter that drafts no trees has none); with `given`, also the rounds of given_widths(); and the
-// tree rounds of tree_widths() where the backend has them (a backend that refuses them gets none).  A drafter that
-// drafts nothing but trees (Model::drafts_trees: DV) has the widths the backend lowers, marked trees, and when its
-// state follows its own rounds only (Model::restarts) its warm-up (round_program(0, d)); with `fixed_width`, the
-// widest of them, at most that many drafts, the backend lowers, alone (no plain or lookup round beside it: DV's
-// rounds every round, as its references draft).  Where the backend lowers none (or not its warm-up), the rounds are
-// the ones without it (`refused_drafter`); `refused` says why of every width refused.  A refusal for want of GPU
-// memory fails the build instead (the load gives memory back and builds again).
-bool build(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model& model, int prefill_chunk,
-           int fixed_width, bool given, bool draft_trees, Plans* out, std::string* err, bool adaptive = true);
 
 // Expected verify rows per decode round (drafts + 1) for backend cold-path pricing, matching build()'s width and
 // tree-only drafter pinning rules.  Returns 1 for plain decoding, fixed_width == 0, or models with no drafters.

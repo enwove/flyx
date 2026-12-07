@@ -27,10 +27,15 @@
 #include "core/exec/engine.h"
 #include "core/exec/generation.h"
 #include "core/grammar/grammar.h"
+#include "core/interfaces/model.h"
+#include "core/modelfile/modelfile.h"
 #include "core/os/env.h"
+#include "core/plan/offload_plan.h"
+#include "core/plan/speed_table.h"
 #include "core/session/session.h"
 #include "nlohmann/json.hpp"
 #include "tests/common/check.h"
+#include "tests/core/modelfile/write_flyx.h"
 
 using namespace flyx;
 
@@ -1954,6 +1959,26 @@ int shadow_hook_memory(flyx_bmodel*, flyx_memory_info* out) {
   return 0;
 }
 
+int shadow_hook_device_stats(flyx_device_stats* out) {
+  *out = flyx_device_stats{};
+  out->mem_total = 32ULL << 30;
+  out->mem_used = 16ULL << 30;
+  return 0;
+}
+
+int shadow_hook_opened_placement(flyx_bmodel* m, flyx_opened_placement* out) {
+  static uint64_t s_epoch = 0;
+  (void)m;
+  *out = flyx_opened_placement{};
+  out->gpu_layers = 1;
+  out->gpu_experts_per_layer = 0;
+  out->prefill_order = FLYX_OBSERVED_ORDER_PASS_BY_PASS;
+  out->cold_path = FLYX_OBSERVED_COLD_GPU_READS_RAM;
+  out->device_weight_bytes = 1ULL << 30;
+  out->placement_epoch = ++s_epoch;
+  return 0;
+}
+
 int shadow_hook_plan_facts(flyx_bmodel*, flyx_plan_facts* out) {
   *out = flyx_plan_facts{};
   out->choice = 1;
@@ -2017,8 +2042,169 @@ int shadow_hook_ready(flyx_seq* s) {
   return g_shadow_cpu->ready(s);
 }
 
-void test_shadow_pass_capture_end_to_end(const char* model, const flyx_backend_api* cpu) {
+std::string make_shadow_llama_bytes() {
+  using json = nlohmann::json;
+  constexpr int H = 32, I = 64, NH = 2, NKV = 2, HD = 16, V = 257;
+  std::string data;
+  json tensors = json::object();
+  auto add_bf16 = [&](const std::string& name, std::vector<int64_t> shape, uint16_t fill_bf16) {
+    int64_t elems = 1;
+    for (int64_t d : shape) elems *= d;
+    const uint64_t off = data.size();
+    const uint64_t nb = uint64_t(elems) * 2;
+    for (int64_t k = 0; k < elems; ++k) {
+      data.push_back(char(fill_bf16 & 0xff));
+      data.push_back(char((fill_bf16 >> 8) & 0xff));
+    }
+    tensors[name] = {{"dtype", "bf16"}, {"shape", shape}, {"offset", off}, {"nbytes", nb}};
+  };
+  add_bf16("target.embed", {V, H}, 0x3c00);
+  add_bf16("target.norm", {H}, 0x3f80);
+  add_bf16("target.lm_head", {V, H}, 0x3c00);
+  add_bf16("target.L0.in_norm", {H}, 0x3f80);
+  add_bf16("target.L0.attn.q", {NH * HD, H}, 0x3c00);
+  add_bf16("target.L0.attn.k", {NKV * HD, H}, 0x3c00);
+  add_bf16("target.L0.attn.v", {NKV * HD, H}, 0x3c00);
+  add_bf16("target.L0.attn.o", {H, NH * HD}, 0x3c00);
+  add_bf16("target.L0.post_norm", {H}, 0x3f80);
+  add_bf16("target.L0.mlp.gate", {I, H}, 0x3c00);
+  add_bf16("target.L0.mlp.up", {I, H}, 0x3c00);
+  add_bf16("target.L0.mlp.down", {H, I}, 0x3c00);
+
+  std::string vocab_blob;
+  vocab_blob.resize((V + 1) * 4, '\0');
+  std::string strings;
+  auto put_u32 = [&](size_t idx, uint32_t val) { std::memcpy(&vocab_blob[idx * 4], &val, 4); };
+  for (int b = 0; b < 256; ++b) {
+    put_u32(size_t(b), uint32_t(strings.size()));
+    strings.push_back(char(b));
+  }
+  put_u32(256, uint32_t(strings.size()));
+  strings += "<|endoftext|>";
+  put_u32(257, uint32_t(strings.size()));
+  vocab_blob += strings;
+  const std::string added_blob = R"([{"id":256,"content":"<|endoftext|>","special":true}])";
+  json blobs = json::object();
+  auto add_blob = [&](const std::string& name, const std::string& bytes) {
+    const uint64_t off = data.size();
+    data += bytes;
+    blobs[name] = {{"offset", off}, {"nbytes", uint64_t(bytes.size())}};
+  };
+  add_blob("tokenizer.vocab", vocab_blob);
+  add_blob("tokenizer.added", added_blob);
+  add_blob("tokenizer.merges", "");
+
+  json header = {
+      {"arch", "llama"},
+      {"config",
+       {{"hidden", H}, {"layers", 1}, {"vocab", V}, {"inter", I},
+        {"n_heads", NH}, {"n_kv", NKV}, {"head_dim", HD}, {"rope_theta", 10000.0}, {"eps", 1e-6}}},
+      {"tokenizer",
+       {{"pretokenizer", "qwen35"}, {"normalizer", "none"}, {"n_tokens", V}, {"eos_ids", {256}}}},
+      {"tensors", tensors},
+      {"blobs", blobs},
+  };
+  return flyx::testing::flyx_file(header.dump(), data);
+}
+
+struct ShadowTestFixture {
+  std::filesystem::path dir;
+  std::string model_path;
+  plan::SpeedTable speed;
+  std::vector<std::pair<std::string, std::string>> stage_kernels;
+  ShadowTestFixture() = default;
+  ShadowTestFixture(const ShadowTestFixture&) = delete;
+  ShadowTestFixture& operator=(const ShadowTestFixture&) = delete;
+  ~ShadowTestFixture() {
+    if (!dir.empty()) {
+      std::error_code ec;
+      std::filesystem::remove_all(dir, ec);
+    }
+  }
+};
+
+void init_shadow_fixture(ShadowTestFixture& fx, const std::string& tag, int ctx, int chunk, const char* kernel_name) {
+  fx.dir = std::filesystem::temp_directory_path() / ("flyx-gen-shadow-" + tag);
+  std::error_code ec;
+  std::filesystem::remove_all(fx.dir, ec);
+  std::filesystem::create_directories(fx.dir, ec);
+  fx.model_path = (fx.dir / "tiny_llama.flyx").string();
+  flyx::testing::write_file(fx.model_path, make_shadow_llama_bytes());
+
+  fx.stage_kernels = {
+      {"attn_qkv", kernel_name},
+      {"attn_gpu", kernel_name},
+      {"attn_o", kernel_name},
+      {"kv_writeback", kernel_name},
+      {"ffn", kernel_name},
+  };
+  fx.speed.version = 1;
+  fx.speed.copy_start_ms = {0.005, plan::TimeCountedBy::measurement, 4, "copy_start", false};
+  fx.speed.sync_ms = {0.005, plan::TimeCountedBy::measurement, 4, "sync", false};
+  fx.speed.graph_capture_ms = {0.5, plan::TimeCountedBy::measurement, 4, "graph_capture", false};
+  fx.speed.disk_read_bytes_per_ms = {3e6, plan::TimeCountedBy::measurement, 4, "disk", false};
+  fx.speed.shared_ram_bytes_per_ms = {3e7, plan::TimeCountedBy::measurement, 4, "ram", false};
+  std::string diag;
+  auto add_xfer = [&](interfaces::WorkStage::Device dev, plan::HostMemoryClass mc) {
+    plan::MeasurementSeries s;
+    s.varies = plan::MeasurementSeries::Varies::bytes;
+    s.device = dev;
+    s.host_memory_class = mc;
+    s.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 1.0, 1.0 / 1.6e7, 1.0 / 1.6e7, 4, 1.0});
+    s.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 1e18, 1e18 / 1.6e7, 1e18 / 1.6e7, 4, 1e18});
+    plan::insert_measurement_series(fx.speed, s, &diag);
+  };
+  for (auto dev : {interfaces::WorkStage::Device::pcie_h2d, interfaces::WorkStage::Device::pcie_d2h}) {
+    add_xfer(dev, plan::HostMemoryClass::pinned);
+    add_xfer(dev, plan::HostMemoryClass::pageable);
+  }
+
+  ModelFile mf;
+  std::string err;
+  if (mf.open(fx.model_path, &err)) {
+    interfaces::ModelOptions mo;
+    mo.speculative = false;
+    mo.drafter = "none";
+    if (auto m = interfaces::open_model(mf, mo, &err)) {
+      interfaces::LayerWorkInput in;
+      in.layer_index = 0;
+      in.shape.rows = chunk;
+      in.shape.context_pos = 0;
+      in.shape.rows_per_pass = chunk;
+      in.shape.cpu_threads = 1;
+      in.shape.weight_dtype = FLYX_DT_BF16;
+      in.shape.compute_dtype = FLYX_DT_BF16;
+      in.shape.kv_dtype = FLYX_DT_BF16;
+      in.stage_kernels = fx.stage_kernels;
+      in.placement.gpu_kv_positions = ctx;
+      in.placement.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+      const interfaces::LayerWork lw = m->layer_work(in);
+      for (const auto& st : lw.stages) {
+        if (st.device != interfaces::WorkStage::Device::gpu &&
+            st.device != interfaces::WorkStage::Device::cpu)
+          continue;
+        for (int c = 0; c <= ctx; ++c) {
+          plan::MeasurementSeries gs;
+          gs.varies = plan::MeasurementSeries::Varies::rows;
+          gs.precision = st.precision;
+          gs.device = st.device;
+          gs.kernel = st.kernel;
+          gs.dims = st.dims;
+          gs.cpu_threads = 1;
+          gs.fixed_context_pos = c;
+          gs.points.push_back(plan::MeasurementSeries::Point{1, c, c, 1.0, 1.0, 1.0, 4, 1.0});
+          gs.points.push_back(plan::MeasurementSeries::Point{std::max(2, chunk), c, c, 1e18, 1.0, 1.0, 4, 1e18});
+          plan::insert_measurement_series(fx.speed, gs, &diag);
+        }
+      }
+    }
+  }
+}
+
+void test_shadow_pass_capture_end_to_end(const char* /*model*/, const flyx_backend_api* cpu) {
   ShadowEnvGuard env_guard(env::kUseNewPlanner, "1");
+  ShadowTestFixture fx;
+  init_shadow_fixture(fx, "sync-async", 64, 8, "test_gpu");
   g_shadow_cpu = cpu;
   g_shadow_engine = nullptr;
   g_shadow_prefill_calls = 0;
@@ -2029,7 +2215,9 @@ void test_shadow_pass_capture_end_to_end(const char* model, const flyx_backend_a
   auto delegated = *cpu;
   delegated.name = "test_gpu";
   delegated.probe = shadow_hook_probe;
+  delegated.device_stats = shadow_hook_device_stats;
   delegated.memory = shadow_hook_memory;
+  delegated.opened_placement = shadow_hook_opened_placement;
   delegated.plan_facts = shadow_hook_plan_facts;
   delegated.estimate_load = shadow_hook_estimate_load;
   delegated.host_pinned = shadow_hook_host_pinned;
@@ -2047,8 +2235,9 @@ void test_shadow_pass_capture_end_to_end(const char* model, const flyx_backend_a
   eo.speculative = false;
 
   Engine engine;
+  engine.set_speed_table_for_test(fx.speed, fx.stage_kernels);
   std::string err;
-  if (!engine.load(model, eo, &err)) {
+  if (!engine.load(fx.model_path, eo, &err)) {
     flyx_test_delegate(nullptr);
     check(false, "load engine for shadow pass capture test: " + err);
     return;
@@ -2136,8 +2325,10 @@ int shadow_9c_prefill(flyx_plan* p, flyx_seq* s, const int32_t* toks, int32_t n,
 // a loop calling advance(/*wait=*/false) with FLYX_USE_NEW_PLANNER=1 and
 // api.ready returning 0 on pass boundaries, exercising pending_shadow_pass_
 // across multiple passes and finish_prefill().
-void test_shadow_advance_no_wait_pending_passes(const char* model, const flyx_backend_api* cpu) {
+void test_shadow_advance_no_wait_pending_passes(const char* /*model*/, const flyx_backend_api* cpu) {
   ShadowEnvGuard env_guard(env::kUseNewPlanner, "1");
+  ShadowTestFixture fx;
+  init_shadow_fixture(fx, "advance-async", 64, 8, "test_gpu");
   g_shadow_cpu = cpu;
   g_shadow_engine = nullptr;
   g_shadow_prefill_calls = 0;
@@ -2149,7 +2340,9 @@ void test_shadow_advance_no_wait_pending_passes(const char* model, const flyx_ba
   auto delegated = *cpu;
   delegated.name = "test_gpu";
   delegated.probe = shadow_hook_probe;
+  delegated.device_stats = shadow_hook_device_stats;
   delegated.memory = shadow_hook_memory;
+  delegated.opened_placement = shadow_hook_opened_placement;
   delegated.plan_facts = shadow_hook_plan_facts;
   delegated.estimate_load = shadow_hook_estimate_load;
   delegated.host_pinned = shadow_hook_host_pinned;
@@ -2167,8 +2360,9 @@ void test_shadow_advance_no_wait_pending_passes(const char* model, const flyx_ba
   eo.speculative = false;
 
   Engine engine;
+  engine.set_speed_table_for_test(fx.speed, fx.stage_kernels);
   std::string err;
-  if (!engine.load(model, eo, &err)) {
+  if (!engine.load(fx.model_path, eo, &err)) {
     flyx_test_delegate(nullptr);
     check(false, "load engine for advance(false) shadow test: " + err);
     return;

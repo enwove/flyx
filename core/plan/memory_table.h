@@ -4,19 +4,18 @@
 // Layer map: L1 SpeedTable (core/plan/speed_table.h: measured transfer rates,
 // fixed costs, staged kernel/stage samples) -> L2 MemoryTable/MemoryNeeded
 // (this header: the concrete byte-truth table and per-candidate byte bills)
-// -> L3 PlanTable (section-5 build over the unit domain, pure function)
-// -> L4 apply_candidate (execution). This
-// header defines L2's contract: the unified
+// -> L3 CandidateSource/PassPricer/MoveCost/PlanTable -> L4 apply_candidate
+// (execution). This header defines L2's contract: the unified
 // layer-by-expert representation, MTP tail rows with two-bill accounting,
 // independent external-drafter sub-matrices, KV cells that are never
 // borrowable, PLE lookup tables, vision model parts, and on-demand
-// re-quoting, all from the same backend quotes.
+// re-quoting, all from the same observed/backend-sourced sizing.
 //
 // What this file guarantees: the table never guesses a missing backend quote,
 // keeps capacity bytes and QSA PCIe traffic in separate books, counts money
-// once per candidate (each MemoryNeeded::CandidateQuote carries its own
-// session bill, never shared across a batch), keeps pinned and pageable host
-// bytes apart against their own rooms, and quotes real directional move bytes.
+// once per candidate (each CandidateQuote carries its own session bill, never
+// shared across a batch), keeps pinned and pageable host bytes apart against
+// their own rooms, and quotes real directional move bytes.
 #pragma once
 
 #include <atomic>
@@ -30,10 +29,12 @@
 #include "core/interfaces/layer_work.h"
 #include "core/os/env.h"
 #include "core/os/os.h"
+#include "core/plan/baked_state.h"
 #include "core/plan/joint_fit.h"
 #include "core/plan/memory_size_calculator.h"
 #include "core/plan/offload_plan.h"
 #include "core/plan/request_plan.h"
+#include "core/plan/speed_table.h"
 #include "flyx/backend_abi.h"
 
 namespace flyx {
@@ -43,9 +44,9 @@ struct PlanShadowTableAccess;
 namespace flyx::plan {
 
 // FLYX_USE_NEW_PLANNER: default OFF. When unset/off the engine runs the old
-// load path unchanged; when 1/true/on the load additionally builds concrete
-// MemoryNeeded quotes and exercises the apply_candidate handoff skeleton in
-// shadow without changing the chosen placement.
+// load path unchanged; when 1/true/on the load quotes concrete MemoryNeeded
+// candidates, chooses placement via PlanTable/choose_residency, and exercises
+// P7/borrow execution through apply_candidate.
 inline bool use_new_planner() {
   const auto v = os::env_bool(env::kUseNewPlanner);
   return v.value_or(false);
@@ -61,6 +62,7 @@ enum class MemoryLocation { gpu, pinned_ram, pageable_ram, disk };
 // Pass order and cold-expert path axes live in core/interfaces/layer_work.h
 // (interfaces::PrefillOrder, interfaces::ColdExpertPath), shared with L3's
 // OffloadPlan. This header uses those directly: zero duplicate enums.
+// LayerResidency lives in core/plan/baked_state.h (one definition, zero copy).
 
 // One matrix cell's identity and backend-reported bytes. Bytes are the
 // backend's own (estimate_load / seq_size); core never sums weights itself.
@@ -152,6 +154,8 @@ struct MemoryNeeded {
       BytesCountedBy counted_by = BytesCountedBy::estimate;
       std::string scope;  // measured scope this term came from (required non-empty for measurement)
       bool applies = true;
+      // Producer-supplied lane, or unknown until a single host class is established.
+      std::optional<HostMemoryClass> host_memory_class = std::nullopt;
       static PcieTraffic not_applicable(Phase p) {
         PcieTraffic t;
         t.bytes = 0;
@@ -260,6 +264,16 @@ struct MemoryNeeded {
     std::optional<std::string> borrow_target;
     std::optional<std::string> prior_candidate_id;  // prior placement ID that sized move_bytes
     bool prior_layout_matches = true;               // full source layout equality (all flyx_seq_layout fields)
+    uint64_t prior_pinned_ram_bytes = 0;            // prior weights/parts pinned host (post-open incremental debit)
+    uint64_t prior_session_pinned_ram_bytes = 0;    // prior per-session pinned host (post-open incremental debit)
+    uint64_t prior_pageable_ram_bytes = 0;          // prior weights/parts pageable host (post-open incremental debit)
+    uint64_t prior_session_pageable_ram_bytes = 0;  // prior per-session pageable host (post-open incremental debit)
+    std::vector<LayerResidency> layer_residency;    // per-layer R0 residency (dense, experts, KV positions)
+    // Streamed dense weights, one matrix cell per layer and observed host class.
+    std::optional<std::vector<MemoryEntry>> dense_host_cells;
+    std::optional<uint64_t> dense_pinned_staging_bytes;
+    std::vector<int32_t> device_positions_per_cache;  // ABI 90 per-KV-cache device positions (empty: scalar broadcast)
+    std::vector<int32_t> copy_host_per_cache;         // ABI 90 per-KV-cache host copy flags (empty: scalar broadcast)
     bool shadow_only = false;  // frozen shadow quote: never authorizes apply or settle
     // Per-layer byte width per position for an active separate hosted KV copy
     // (> 0 on layers with a hosted copy, 0 on layers without; empty when the
@@ -279,6 +293,10 @@ struct MemoryNeeded {
       uint64_t pinned = 0;
       uint64_t new_pinned = 0;
       uint64_t pageable = 0;
+      uint64_t prior_pinned = 0;
+      uint64_t prior_pageable = 0;
+      uint64_t new_pinned_bytes = 0;
+      uint64_t new_pageable_bytes = 0;
       uint64_t session_device = 0;
       uint64_t session_pinned = 0;
       uint64_t session_pageable = 0;
@@ -306,6 +324,7 @@ struct MemoryNeeded {
   std::vector<int> active_drafters;
   MemorySizeCalculator shape;
   uint64_t free_vram = 0;  // device room for weights + session + workspace
+  bool free_vram_known = true;
   std::optional<uint64_t> pinned_host_budget;    // nullopt unknown, UINT64_MAX uncapped
   std::optional<uint64_t> pageable_host_budget;  // nullopt unknown, UINT64_MAX uncapped
   std::optional<uint64_t> total_host_budget;     // OS combined ceiling, nullopt where unreported
@@ -335,6 +354,9 @@ struct QuoteRequest {
   // quote refuses instead of guessing.
   std::optional<flyx_seq_layout> source_layout;
   std::optional<uint64_t> return_bytes;  // fenced return space quote for L4
+  std::vector<LayerResidency> layer_residency;      // optional per-layer R0 residency
+  std::vector<int32_t> device_positions_per_cache;  // optional ABI 90 per-KV-cache device positions
+  std::vector<int32_t> copy_host_per_cache;         // optional ABI 90 per-KV-cache host copy flags
 };
 
 // Concrete backend-driven L2 table. The backend owns the matrix, pages,
@@ -395,17 +417,33 @@ class MemoryTable {
     bool pageable = false;  // true where the table may use pageable host
     bool operator==(const PleMemoryUse&) const = default;
   };
+  // Live arguments supplied to the device estimator, before planner reserves.
+  // CPU sizing uses the model and layout alone, so these arguments are absent.
+  struct SizingInputs {
+    std::optional<uint64_t> device_free;
+    std::optional<uint64_t> device_total;
+    std::optional<uint64_t> free_pinned_ram_bytes;
+    bool same_device_room(const SizingInputs& other) const {
+      return device_free == other.device_free && device_total == other.device_total;
+    }
+    bool operator==(const SizingInputs&) const = default;
+  };
   // Coherent machine room snapshot per epoch: free VRAM, split host budgets,
   // disk staging budget, and backend resource version.
   // Missing entries are unknown, never zero; uncapped (UINT64_MAX) never
   // counts as zero room.
   struct AvailableMemory {
     uint64_t free_vram = 0;
+    bool free_vram_known = true;
     std::optional<uint64_t> pinned_host_budget;
     std::optional<uint64_t> pageable_host_budget;
     std::optional<uint64_t> total_host_budget;
     std::optional<uint64_t> disk_staging_budget;
     uint64_t resource_version = 0;
+    std::optional<uint64_t> device_free_before_reserve;
+    std::optional<uint64_t> device_total;
+    std::optional<uint64_t> free_pinned_ram_bytes;
+    SizingInputs sizing_inputs() const { return {device_free_before_reserve, device_total, free_pinned_ram_bytes}; }
     bool operator==(const AvailableMemory&) const = default;
   };
   // Disjoint target-only capacity (excludes MTP, external drafters, PLE lookup tables, vision parts).
@@ -465,43 +503,53 @@ class MemoryTable {
     std::optional<MemoryNeeded::CandidateQuote::PcieTraffic> prefill_pcie_traffic;
     bool operator==(const VisionQuote&) const = default;
   };
-  // Candidate-parameterized backend: every query takes the actual candidate.
-  // A nullopt return means unsupported or missing and refuses (never zero).
-  // main_model_memory and seq_size are target-only (disjoint from MtpQuote,
-  // DrafterQuote, PleQuote, and VisionQuote).
-  struct Backend {
-    struct QsaPcieTrafficCountedBy {
-      MemoryNeeded::CandidateQuote::BytesCountedBy decode_counted_by =
-          MemoryNeeded::CandidateQuote::BytesCountedBy::estimate;
-      MemoryNeeded::CandidateQuote::BytesCountedBy prefill_counted_by =
-          MemoryNeeded::CandidateQuote::BytesCountedBy::estimate;
-      std::string decode_scope;
-      std::string prefill_scope;
-      bool operator==(const QsaPcieTrafficCountedBy&) const = default;
-    };
-    std::function<std::optional<AvailableMemory>()> resource_snapshot;
-    std::function<std::optional<std::vector<QuoteRequest>>(const flyx_seq_layout&)> supported_candidates;
-    std::function<std::optional<MainModelMemory>(const QuoteRequest&)> main_model_memory;
-    // Target-only session KV (disjoint from MtpQuote::session and DrafterQuote::session).
-    std::function<std::optional<flyx_seq_size>(const QuoteRequest&)> seq_size;
+  // Pure observed sizing data passed from core/exec into core/plan (Section 13 purity):
+  // MemoryTable NEVER holds or invokes any backend callback; core/exec queries the backend
+  // and passes plain observed structs through this seam.
+  struct QsaPcieTrafficCountedBy {
+    MemoryNeeded::CandidateQuote::BytesCountedBy decode_counted_by =
+        MemoryNeeded::CandidateQuote::BytesCountedBy::estimate;
+    MemoryNeeded::CandidateQuote::BytesCountedBy prefill_counted_by =
+        MemoryNeeded::CandidateQuote::BytesCountedBy::estimate;
+    std::string decode_scope;
+    std::string prefill_scope;
+    bool operator==(const QsaPcieTrafficCountedBy&) const = default;
+  };
+  struct ObservedCandidateSizing {
+    QuoteRequest request;
+    std::optional<MainModelMemory> main_model_memory;
+    std::optional<std::vector<MemoryEntry>> dense_host_cells;
+    std::optional<uint64_t> dense_pinned_staging_bytes;
+    std::optional<flyx_seq_size> seq_size;
+    std::optional<HostMemoryClass> qsa_host_memory_class;
     // Optional per-layer hosted KV copy byte width per position (> 0 where a
     // separate hosted copy exists, 0 otherwise).
-    std::function<std::optional<std::vector<double>>(const QuoteRequest&)> host_kv_copy_bytes_per_pos;
-    std::function<std::optional<QsaPcieTrafficCountedBy>(const QuoteRequest&)> qsa_pcie_traffic_counted_by;
-    std::function<std::optional<uint64_t>(const QuoteRequest&)> workspace_quote;
-    // Weight-streaming buffer pool slots (machine-level, not per candidate):
-    // L3 refuses streamed candidates where this is missing or zero. Null hook
-    // or nullopt: unknown, never invented.
-    std::function<std::optional<int>()> weight_buffer_slots;
-    std::function<std::optional<std::pair<std::optional<uint64_t>, std::optional<uint64_t>>>(
-        const QuoteRequest&)>
-        move_bytes;
-    std::function<std::optional<MtpQuote>(const QuoteRequest&)> mtp_quote;
-    std::function<std::optional<DrafterQuote>(int, const QuoteRequest&)> drafter_quote;
-    std::function<std::optional<PleQuote>(const QuoteRequest&)> ple_quote;
-    std::function<std::optional<VisionQuote>(const QuoteRequest&)> vision_quote;
-    std::function<std::optional<flyx_plan_facts>()> plan_facts;
-    std::function<std::optional<std::vector<double>>(int)> expert_cold_routes;
+    std::optional<std::vector<double>> host_kv_copy_bytes_per_pos;
+    bool has_qsa_pcie_traffic_counted_by = false;
+    std::optional<QsaPcieTrafficCountedBy> qsa_pcie_traffic_counted_by;
+    std::optional<uint64_t> workspace_quote;
+    std::optional<std::pair<std::optional<uint64_t>, std::optional<uint64_t>>> move_bytes;
+    std::optional<MtpQuote> mtp_quote;
+    std::map<int, DrafterQuote> drafter_quotes;
+    std::optional<PleQuote> ple_quote;
+    std::optional<VisionQuote> vision_quote;
+    // Prior candidate observations for post-open transitions (request.current_candidate_id != self):
+    std::optional<MainModelMemory> prior_main_model_memory;
+    std::optional<flyx_seq_size> prior_seq_size;
+    std::optional<MtpQuote> prior_mtp_quote;
+    std::map<int, DrafterQuote> prior_drafter_quotes;
+    std::optional<PleQuote> prior_ple_quote;
+    std::optional<VisionQuote> prior_vision_quote;
+  };
+  struct BoundSizing {
+    SizingInputs inputs;
+    ObservedCandidateSizing sizing;
+  };
+  struct ObservedSizing {
+    bool has_supported_candidates = false;
+    std::optional<std::vector<QuoteRequest>> supported_candidates;
+    std::vector<ObservedCandidateSizing> candidates;
+    std::optional<int> weight_buffer_slots;
   };
   // What the table enumerates: layer-group and expert choices, the
   // legal lcm(base, align) width grid, pass order and cold path axes, and
@@ -524,15 +572,19 @@ class MemoryTable {
     std::optional<std::string> current_candidate_id;  // prior placement ID for exact outward move quotes
     std::optional<flyx_seq_layout> source_layout;     // prior session layout matching current_candidate_id
     std::vector<int> demoted_drafters;  // external drafters to skip (demoted under pressure)
+    std::vector<LayerResidency> layer_residency;      // optional per-layer R0 residency
+    std::vector<int32_t> device_positions_per_cache;  // optional ABI 90 per-KV-cache device positions
+    std::vector<int32_t> copy_host_per_cache;         // optional ABI 90 per-KV-cache host copy flags
     bool operator==(const CandidatesToQuote&) const = default;
   };
 
-  explicit MemoryTable(Backend backend, std::vector<MemoryEntry> entries = {},
+  MemoryTable() : memory_table_id_(next_memory_table_id()) {}
+  explicit MemoryTable(ObservedSizing observed, std::vector<MemoryEntry> entries = {},
                        MemorySizeCalculator shape = {}, std::vector<int> demoted = {},
                        bool shadow_only = false)
       : memory_table_id_(next_memory_table_id()),
         shadow_only_(shadow_only),
-        backend_(std::move(backend)),
+        observed_(std::move(observed)),
         entries_(std::move(entries)),
         shape_(std::move(shape)),
         demoted_(std::move(demoted)) {}
@@ -540,7 +592,15 @@ class MemoryTable {
   MemoryTable& operator=(const MemoryTable&) = delete;
   MemoryTable(MemoryTable&&) = default;
   MemoryTable& operator=(MemoryTable&&) = default;
-  std::optional<MemoryNeeded> memory_needed(const QuoteRequest& req, std::string* refuse_reason) const;
+  static std::vector<int> legal_widths(int base_rows, int align_rows, int max_rows);
+  static std::vector<QuoteRequest> make_quote_requests(const CandidatesToQuote& opts,
+                                                       const flyx_seq_layout& base_layout);
+  std::optional<MemoryNeeded> memory_needed(
+      const QuoteRequest& req,
+      const std::optional<AvailableMemory>& live_snapshot,
+      std::string* refuse_reason = nullptr,
+      const std::optional<AvailableMemory>* post_quote_snapshot = nullptr,
+      const ObservedCandidateSizing* override_obs = nullptr) const;
   // Authoritative L2 bills for the candidate source (section 13): the stored
   // issued bills (quote_id -> bill) this table quoted from backend facts, plus
   // the last coherent resource snapshot. Backend-free reads over cached facts;
@@ -548,53 +608,99 @@ class MemoryTable {
   std::vector<MemoryNeeded::CandidateQuote> issued_bills() const;
   std::optional<QuoteRequest> issued_request(const std::string& quote_id) const;
   std::optional<AvailableMemory> cached_resources() const;
-  const std::vector<MemoryEntry>& entries() const { return entries_; }
-  // Validate ONLY: barrier, issued-quote binding with live re-verification,
-  // and the full admission peak (upload + new workspace + session growth +
-  // return fence) against live budgets, plus host headroom. Takes NO move
-  // callback and NO backend move handle, so by its C++ type signature it
-  // CANNOT move anything: the pass-boundary pre-check entry. The actual move
-  // goes through apply_plan, which re-validates fully at move time (state
-  // may have changed since this pre-check).
+  std::optional<int> weight_buffer_slots() const { return observed_.weight_buffer_slots; }
+  // Validate ONLY: barrier, issued-quote binding with caller-supplied live
+  // re-verification, and the full admission peak (upload + new workspace +
+  // session growth + return fence) against live budgets, plus host headroom.
+  // Takes NO move callback and NO backend move handle, so by its C++ type
+  // signature it CANNOT move anything: the pass-boundary pre-check entry.
+  // The actual move goes through apply_plan, which re-validates fully at
+  // move time (state may have changed since this pre-check).
+  // Pure validation: no move or backend callbacks exist on this entry.
   bool check_plan(
       uint64_t quote_version, const std::string& quote_id,
-      const std::function<bool()>& barrier_held,
+      bool barrier_held,
+      const std::optional<AvailableMemory>& snap_before,
       std::string* refuse_reason = nullptr,
       bool is_settle = false,
       std::optional<uint64_t> return_fence_override = std::nullopt,
       std::optional<uint64_t> live_device_free = std::nullopt,
       std::optional<uint64_t> live_pinned_free = std::nullopt,
       std::optional<uint64_t> live_pageable_free = std::nullopt,
-      std::optional<int> override_sessions = std::nullopt) const;
-  // Validate + move: re-validates fully at move time (never trusts the
-  // pass-boundary check_plan result), then runs apply_fn exactly once. The
-  // move callback runs the backend mechanics; validation never moves.
-  bool apply_plan(
+      std::optional<int> override_sessions = std::nullopt,
+      const std::optional<AvailableMemory>* snap_after = nullptr,
+      const BoundSizing* revalidated_sizing = nullptr) const;
+  std::optional<MemoryNeeded> quote_for_load(
+      const CandidatesToQuote& opts,
+      const flyx_seq_layout& base_layout,
+      const std::optional<AvailableMemory>& live_snapshot,
+      std::string* refuse_reason = nullptr,
+      const std::optional<AvailableMemory>* post_quote_snapshot = nullptr) const;
+  bool check_layer_ready(const MemoryNeeded::CandidateQuote& winner,
+                         const std::optional<AvailableMemory>& snap,
+                         const std::vector<bool>& layer_ready,
+                         const std::optional<int>& buffer_slots,
+                         std::string* refuse_reason) const;
+  // Pure matrix inspection for L1/core/exec (no backend calls).
+  const std::vector<MemoryEntry>& entries() const { return entries_; }
+  int target_layer_count() const;
+  // Current quote ledger epoch on this table (live, never cached by callers).
+  uint64_t current_quote_version() const { return epoch_; }
+  void advance_quote_version();
+  std::optional<QuoteRequest> issued_request_for(const std::string& quote_id) const;
+  void set_observed_sizing(ObservedSizing observed) const { observed_ = std::move(observed); }
+  // Validate at move time: re-validates fully against barrier state, snapshots,
+  // and admission peaks (never trusts the pass-boundary check_plan result) and
+  // returns the validated CandidateQuote as pure plain data; core/exec runs the move.
+  std::optional<MemoryNeeded::CandidateQuote> apply_plan(
       uint64_t quote_version, const std::string& quote_id,
-      const std::function<bool()>& barrier_held,
-      const std::function<bool(const MemoryNeeded::CandidateQuote&, std::string* refuse_reason)>& apply_fn,
+      bool barrier_held,
+      const std::optional<AvailableMemory>& snap_before,
       std::string* refuse_reason = nullptr,
       bool is_settle = false,
       std::optional<uint64_t> return_fence_override = std::nullopt,
       std::optional<uint64_t> live_device_free = std::nullopt,
       std::optional<uint64_t> live_pinned_free = std::nullopt,
       std::optional<uint64_t> live_pageable_free = std::nullopt,
-      std::optional<int> override_sessions = std::nullopt) const;
+      std::optional<int> override_sessions = std::nullopt,
+      const std::optional<AvailableMemory>* snap_after = nullptr,
+      const BoundSizing* revalidated_sizing = nullptr) const;
+  std::optional<MemoryNeeded::CandidateQuote> admit_plan(
+      uint64_t quote_version, const std::string& quote_id,
+      const std::optional<AvailableMemory>& snap_before,
+      std::string* refuse_reason = nullptr,
+      bool is_settle = false,
+      std::optional<uint64_t> return_fence_override = std::nullopt,
+      std::optional<uint64_t> live_device_free = std::nullopt,
+      std::optional<uint64_t> live_pinned_free = std::nullopt,
+      std::optional<uint64_t> live_pageable_free = std::nullopt,
+      std::optional<int> override_sessions = std::nullopt,
+      bool perform_move = true,
+      const std::optional<AvailableMemory>* snap_after = nullptr,
+      const BoundSizing* revalidated_sizing = nullptr) const;
+
+  enum class ApplyObservation { verified, stale_epoch, wrong_candidate, wrong_quote, unknown_room };
+  static ApplyObservation verify_applied_plan(const MemoryNeeded::CandidateQuote& admitted,
+                                              uint64_t observed_epoch, const std::string& candidate_id,
+                                              const std::string& quote_id, const AvailableMemory& room,
+                                              bool require_pinned_room = true);
 
  private:
   friend struct MemoryTableTestAccess;
   friend struct MemoryEntry;
   friend struct ::flyx::PlanShadowTableAccess;
-  static MemoryTable make_shadow(Backend backend) {
-    return MemoryTable(std::move(backend), {}, {}, {}, /*shadow_only=*/true);
+  static MemoryTable make_shadow(ObservedSizing observed) {
+    return MemoryTable(std::move(observed), {}, {}, {}, /*shadow_only=*/true);
   }
   void set_shadow_only(bool v) { shadow_only_ = v; }
   bool shadow_only() const { return shadow_only_; }
   uint64_t quote_version() const { return epoch_; }
   uint64_t table_id() const { return memory_table_id_; }
-  void advance_quote_version();
-  std::optional<MemoryNeeded> memory_needed_many(const std::vector<QuoteRequest>& reqs,
-                                                 std::string* refuse_reason) const;
+  std::optional<MemoryNeeded> memory_needed_many(
+      const std::vector<QuoteRequest>& reqs,
+      const std::optional<AvailableMemory>& live_snapshot,
+      std::string* refuse_reason = nullptr,
+      const std::optional<AvailableMemory>* post_quote_snapshot = nullptr) const;
   void set_entries(std::vector<MemoryEntry> entries) {
     entries_ = std::move(entries);
     advance_epoch();
@@ -602,6 +708,7 @@ class MemoryTable {
     last_active_drafters_.reset();
     issued_quotes_.clear();
     issued_requests_.clear();
+    issued_demoted_.clear();
     issued_quotes_epoch_ = epoch_;
   }
   void set_size_calculator(MemorySizeCalculator shape) {
@@ -611,6 +718,7 @@ class MemoryTable {
     last_active_drafters_.reset();
     issued_quotes_.clear();
     issued_requests_.clear();
+    issued_demoted_.clear();
     issued_quotes_epoch_ = epoch_;
   }
   void set_demoted_drafters(std::vector<int> ids) {
@@ -620,30 +728,39 @@ class MemoryTable {
     last_active_drafters_.reset();
     issued_quotes_.clear();
     issued_requests_.clear();
+    issued_demoted_.clear();
     issued_quotes_epoch_ = epoch_;
   }
   const MemorySizeCalculator& size_calculator() const { return shape_; }
   std::optional<std::string> check_saved_entries() const { return check_entries(entries_); }
 
   std::optional<MemoryNeeded::CandidateQuote> read_issued_quote_checked(
-      uint64_t quote_version, const std::string& quote_id, AvailableMemory* snap_after_out,
-      std::string* refuse_reason = nullptr) const;
+      uint64_t quote_version, const std::string& quote_id,
+      const std::optional<AvailableMemory>& snap_before,
+      const std::optional<AvailableMemory>* snap_after_in,
+      AvailableMemory* snap_after_out,
+      std::string* refuse_reason = nullptr,
+      const ObservedCandidateSizing* revalidated_sizing = nullptr) const;
   // Full move-time validation shared by check_plan (pass-boundary pre-check)
-  // and apply_plan (move): barrier, live quote re-verification, full
-  // admission peaks, and host headroom. Returns the validated quote for
-  // apply_plan's move callback.
+  // and apply_plan (move): barrier, quote re-verification against caller
+  // snapshots, full admission peaks, and host headroom. Returns the validated
+  // quote for apply_plan's move callback.
   std::optional<MemoryNeeded::CandidateQuote> validated_plan_for_apply(
       uint64_t quote_version, const std::string& quote_id,
-      const std::function<bool()>& barrier_held, bool is_settle,
+      bool barrier_held,
+      const std::optional<AvailableMemory>& snap_before,
+      const std::optional<AvailableMemory>* snap_after_in,
+      bool is_settle,
       std::optional<uint64_t> return_fence_override, std::optional<uint64_t> live_device_free,
       std::optional<uint64_t> live_pinned_free, std::optional<uint64_t> live_pageable_free,
-      std::optional<int> override_sessions, std::string* refuse_reason) const;
-  // Apply lookup: verify an issued quote against live backend state.
+      std::optional<int> override_sessions, std::string* refuse_reason,
+      const BoundSizing* revalidated_sizing) const;
+  // Apply lookup: verify an issued quote against caller-supplied live snapshot state.
   std::optional<MemoryNeeded::CandidateQuote> read_issued_quote(
-      uint64_t quote_version, const std::string& quote_id, std::string* refuse_reason = nullptr) const;
-  // Reconcile an aggregate load estimate into disjoint target-only capacity by
-  // subtracting the MTP, active-drafter, PLE, and vision components. Every byte
-  // is counted once: components beyond the aggregate refuse.
+      uint64_t quote_version, const std::string& quote_id,
+      const std::optional<AvailableMemory>& snap_before,
+      std::string* refuse_reason = nullptr,
+      const ObservedCandidateSizing* revalidated_sizing = nullptr) const;
   static std::optional<MainModelMemory> split_load_estimate(
       const flyx_load_estimate& est,
       uint64_t mtp_device, uint64_t mtp_pinned, uint64_t mtp_pageable,
@@ -651,58 +768,61 @@ class MemoryTable {
       uint64_t ple_device, uint64_t ple_pinned, uint64_t ple_pageable,
       uint64_t vision_device, uint64_t vision_pinned, uint64_t vision_pageable,
       std::string* refuse_reason = nullptr);
-  // Matrix validation: KV never borrowable, drafter independence, MTP tail
-  // placement, demotable flags, dual host ceilings.
   static std::optional<std::string> check_entry(const MemoryEntry& entry);
   static std::optional<std::string> check_entries(const std::vector<MemoryEntry>& entries);
-  // Two-bill MTP accounting from backend-quoted bytes (never summed here).
   static MtpBytes mtp_bytes(uint64_t context_bytes, uint64_t predict_bytes_per_depth, int speculative_depth);
-  // External drafters share PCIe and session room but never target cells.
   static bool drafter_uses_own_entries(const std::vector<MemoryEntry>& entries, std::string* reason = nullptr);
-  // PLE lookup-table room: a non-pageable table is bounded by both pinned
-  // and pageable ceilings (ResidencyFitter HostRoom); unknown room refuses
-  // where bytes are needed, uncapped (UINT64_MAX) never counts as zero room.
   static bool ple_fits(uint64_t bytes, bool pageable, std::optional<uint64_t> pinned_room,
                        std::optional<uint64_t> pageable_room, std::optional<uint64_t> total_room,
                        std::string* reason = nullptr);
-  bool check_for_memory_changes(std::string* refuse_reason = nullptr) const;
-  bool is_current(uint64_t quote_version) const { return check_for_memory_changes() && quote_version == epoch_; }
-  bool is_current(const MemoryNeeded::CandidateQuote& presented) const {
-    const auto authoritative = read_issued_quote(presented.quote_version, presented.quote_id);
+  bool check_for_memory_changes(const std::optional<AvailableMemory>& snap,
+                                std::string* refuse_reason = nullptr) const;
+  bool is_current(uint64_t quote_version, const std::optional<AvailableMemory>& snap) const {
+    return check_for_memory_changes(snap) && quote_version == epoch_;
+  }
+  bool is_current(const MemoryNeeded::CandidateQuote& presented, const std::optional<AvailableMemory>& snap) const {
+    const auto authoritative = read_issued_quote(presented.quote_version, presented.quote_id, snap);
     return authoritative.has_value() && *authoritative == presented;
   }
-  bool is_current(const MemoryNeeded& quote) const;
-  std::optional<MemoryNeeded> quote_again_if_outdated(uint64_t quote_version, const QuoteRequest& req,
-                                                      std::string* refuse_reason) const;
-  std::optional<MemoryNeeded> quote_all_again_if_outdated(uint64_t quote_version,
-                                                          const std::vector<QuoteRequest>& reqs,
-                                                          std::string* refuse_reason) const;
-  static std::vector<int> legal_widths(int base_rows, int align_rows, int max_rows);
-  std::vector<QuoteRequest> make_quote_requests(const CandidatesToQuote& opts,
-                                                const flyx_seq_layout& base_layout) const;
-  std::optional<MemoryNeeded> quote_supported_candidates(const CandidatesToQuote& opts,
-                                                         const flyx_seq_layout& base_layout,
-                                                         std::string* refuse_reason) const;
-  std::optional<MemoryNeeded> quote_supported_candidates(const flyx_seq_layout& base_layout,
-                                                         std::string* refuse_reason) const;
+  bool is_current(const MemoryNeeded& quote, const std::optional<AvailableMemory>& snap) const;
+  std::optional<MemoryNeeded> quote_again_if_outdated(
+      uint64_t quote_version, const QuoteRequest& req,
+      const std::optional<AvailableMemory>& live_snapshot, std::string* refuse_reason = nullptr,
+      const std::optional<AvailableMemory>* post_quote_snapshot = nullptr) const;
+  std::optional<MemoryNeeded> quote_all_again_if_outdated(
+      uint64_t quote_version, const std::vector<QuoteRequest>& reqs,
+      const std::optional<AvailableMemory>& live_snapshot, std::string* refuse_reason = nullptr,
+      const std::optional<AvailableMemory>* post_quote_snapshot = nullptr) const;
+  std::optional<MemoryNeeded> quote_supported_candidates(
+      const CandidatesToQuote& opts, const flyx_seq_layout& base_layout,
+      const std::optional<AvailableMemory>& live_snapshot, std::string* refuse_reason = nullptr,
+      const std::optional<AvailableMemory>* post_quote_snapshot = nullptr) const;
+  std::optional<MemoryNeeded> quote_supported_candidates(
+      const flyx_seq_layout& base_layout, const std::optional<AvailableMemory>& live_snapshot,
+      std::string* refuse_reason = nullptr,
+      const std::optional<AvailableMemory>* post_quote_snapshot = nullptr) const;
   static uint64_t next_memory_table_id();
   void sync_issued_quotes_epoch() const;
   bool default_model_set_matches() const;
+  const ObservedCandidateSizing* find_observed_sizing(const QuoteRequest& req) const;
   std::optional<MemoryNeeded> quote_one(const QuoteRequest& req, const AvailableMemory& snapshot,
-                                        const std::vector<int>& demoted, std::string* refuse_reason) const;
-  std::optional<MemoryNeeded> quote_batch(const std::vector<QuoteRequest>& reqs,
-                                          const std::vector<int>& demoted, std::string* refuse_reason) const;
+                                        const std::vector<int>& demoted, std::string* refuse_reason,
+                                        const ObservedCandidateSizing* override_obs = nullptr) const;
+  std::optional<MemoryNeeded> quote_batch(
+      const std::vector<QuoteRequest>& reqs, const std::vector<int>& demoted,
+      const std::optional<AvailableMemory>& live_snapshot,
+      const std::optional<AvailableMemory>* post_quote_snapshot, std::string* refuse_reason) const;
 
  public:
   // (L3 CandidateSource enumerates OffloadPlan candidates from these bills;
   // the per-candidate move bytes plus residency_change_ms price the move.)
 
  private:
-  mutable uint64_t epoch_ = 1;  // epochs start at 1: epoch 0 is never issued
+  mutable uint64_t epoch_ = 1;  // epochs start at 1: epoch 0 is never issued (matches IssuedQuote)
   uint64_t memory_table_id_ = 0;
   bool shadow_only_ = false;
   void advance_epoch() const { ++epoch_; }
-  Backend backend_;
+  mutable ObservedSizing observed_;
   std::vector<MemoryEntry> entries_;
   MemorySizeCalculator shape_;
   std::vector<int> demoted_;
@@ -711,6 +831,7 @@ class MemoryTable {
   mutable uint64_t issued_quotes_epoch_ = UINT64_MAX;
   mutable std::map<std::string, MemoryNeeded::CandidateQuote> issued_quotes_;
   mutable std::map<std::string, QuoteRequest> issued_requests_;
+  mutable std::map<std::string, std::vector<int>> issued_demoted_;
 };
 
 int new_planner_max_prefill_rows(int backend_max_rows, int fit_ctx, int base_rows, int align_rows);
