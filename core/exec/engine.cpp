@@ -10545,6 +10545,12 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         r0_layers[size_t(l)].kv_device_positions = kv_pos;
         if (last_layer_meta[size_t(l)].has_kv && have_r0_l && opt_.kv_gpu < 0) {
           r0_kv_dev_pos.push_back(kv_pos);
+        }
+        // Scenario B: per-layer host copies follow decode_layout R0 unless an
+        // explicit --kv-copy-gpu count overrides. Built always (even with
+        // explicit --kv-gpu, which forces scalar D but still needs per-cache
+        // copies WITH the pre-open quote so quoted H matches opened H).
+        if (last_layer_meta[size_t(l)].has_kv && have_r0_l) {
           // Scenario B: per-layer host copies follow decode_layout R0 unless
           // an explicit --kv-copy-gpu count overrides (load_with_new_planner
           // runs only with FLYX_USE_NEW_PLANNER=1, so defaults are untouched).
