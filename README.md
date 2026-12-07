@@ -34,6 +34,15 @@
 
 **FLYX** is a zero-dependency local LLM engine that fits in a single ~66 MB Windows `.exe` — fast speculative decoding, native long context, tuned per GPU, no setup required. Run supported GGUF models as they are and serve them to your browser, scripts, and coding agents over OpenAI- and Anthropic-compatible APIs.
 
+## News
+
+- **`v0.3.1`** — Qwen4-35B-A3B on 16 GB: faster prompts, loads and MTP, plus causal DFlash2 at 205–210 tok/s.
+- **`v0.3.0`** — CPU/host offload for models larger than the GPU, day-0 Qwen4 support, and Flash-Next at 352K context.
+- **`v0.2.3`** — Faster long context, `.flyx` packs, Qwen4Exp, image input for Inkling-2-Mini, and document input.
+- **`v0.2.2`** — EAGLE-4, DSpine and DFlash drafters, LoRA adapters, and a tighter VRAM fit.
+- **`v0.2.1`** — Speeds verified on four GPUs, Inkling-2-Mini with DSpark, and image input.
+- **`v0.2.0`** — Initial open-source release: zero-dependency `.exe` / tarball, full-context GGUF & NVFP4 inference, speculative decoding, web dashboard, and agent integration.
+
 <p align="center">
   <img src="docs/media/dashboard-light.png" width="900" alt="FLYX built-in web dashboard showing live throughput, long-context sessions, VRAM and RAM usage, and recent agent requests">
   <br><sub>Built-in web dashboard: model management, chat, live throughput, memory breakdown, and one-click agent setup.</sub>
@@ -49,38 +58,6 @@
 - **Built-in web dashboard & terminal monitor** — Starts straight into a browser UI (7 languages) with guided next-step hints to search/download Hugging Face or local models, chat (text & images), read localized API docs, and watch live throughput, VRAM/RAM split, sessions, requests, and logs ([monitor guide](docs/monitor.md)).
 - **One-click coding agent integration** — Speaks OpenAI (Chat Completions, Responses) and Anthropic Messages with tool calls and multi-turn prompt reuse. Launch **Claude Code** or **Codex CLI** straight into your project folder from **Integration** (Windows), or copy ready-to-run commands for **DeepSeek Harness, OpenCode, and Pi**.
 - **Verified accuracy** — Every GPU kernel is tested against a `float64` reference; default FP8 K/V stays within **KL 0.0009–0.0016** of 16-bit on 27B; speculative decoding is **token-for-token identical** to plain decoding ([numerics](docs/design/numerics.md)).
-
-## Updates
-
-- **`v0.3.1`** — **Qwen4-35B-A3B on 16 GB: faster prompts, loads and MTP, and causal DFlash2**:
-  - **Faster MTP** — the MTP drafter's experts are held in 4 bits for drafting: UD-IQ4_XS decodes at **126.7 tok/s** on chat against 111.0 plain on a 16 GB RTX 5070 Ti, with the same tokens. A shipped routing prior makes the first request about **9%** faster at a 16 GB split.
-  - **Causal DFlash2** — RadixArk's drafter for Qwen4-35B-A3B, downloaded from its author (its model card states no license), writes code at **205–210 tok/s** on a 16 GB RTX 5070 Ti: **+57–61%** over plain decoding.
-  - **Faster prompts** — int8 prompt passes for the experts' GGUF types: a 32K prompt is **1.43×** (UD-IQ4_XS) and **1.94×** (UD-Q4_K_XL) faster on a 16 GB RTX 5070 Ti.
-  - **Faster loads** — a repeat load with MTP opens the model once when the machine's free memory is about where it was at the last load: **23.6 s** instead of 41.6 s for UD-IQ4_XS on a 16 GB card (Windows). On Windows a model file larger than the free RAM is now read unbuffered for the GPU: UD-IQ4_XS's backend open takes **7.8–8.7 s** instead of 10.2–13.2 s.
-  - **Long prompts under offload** — each request's plan prices the whole request: Inkling-2-Mini NVFP4's 128K prefill is **19%** faster on 16 GB.
-- **`v0.3.0`** — **Models larger than the GPU, Qwen4, and Flash-Next at 352K**:
-  - **CPU/host offload** — MoE cold experts stay in host memory (read over PCIe, computed on the CPU, or both, chosen per machine) and dense layers stream from RAM. Inkling-2-Mini NVFP4 (17.5 GB) decodes at **101.6 tok/s** plain and **129.9 tok/s** with DSpark on a 16 GB RTX 5070 Ti, with the same tokens on every path.
-  - **Faster long prompts** — prefill borrows cold experts' VRAM for wider passes: **27%** less prefill time for Inkling-2-Mini NVFP4 at 32K and 128K.
-  - **Long-context QSA** — Qwen3.8-Flash-Next runs at **352K** context on 16 GB VRAM with 32 GB-class host memory (Linux), its QSA K/V in a packed 4-bit host store.
-  - **Qwen4** — day-0 support for the official layout: dense 4B and 27B, the 35B-A3B MoE, the official tokenizer, chat template and `reasoning_effort`, with streamed layers and offloaded experts (Q4_K included). Qwen4-35B-A3B's released GGUFs (UD-Q4_K_XL, UD-IQ3_XXS) load with default options on a 16 GB card and match llama.cpp.
-  - **Still zero dependencies** — one Windows `.exe`.
-- **`v0.2.3`** — **Faster long context, `.flyx` packs, Qwen4Exp, and documents**:
-  - **Long context** — Inkling-2-Mini decodes plain at **145.3 tok/s** at 200K context on an RTX 5090 (**2.07×** v0.2.2's 70.2). `--kv-method auto` now switches to the 2-bit copy where the session's real GPU placement says, measured at load when a drafter runs.
-  - **`flyx pack`** — a GGUF with its drafters, vision projector and measured settings in one `.flyx` file, its blocks byte for byte; the dashboard lists a repository's `.flyx` tiers.
-  - **New models** — Qwen4Exp (text and vision, with every drafter family) and image input for Inkling-2-Mini.
-  - **Documents** — PDF, Word, PowerPoint, Excel and text files in the OpenAI and Anthropic APIs, read in process.
-  - **Still zero dependencies** — one Windows `.exe`, ~60 MB.
-- **`v0.2.2`** — **EAGLE-4, DSpine and DFlash drafters, LoRA adapters, and a tighter VRAM fit**:
-  - **More drafters** — EAGLE-4 (with EAGLE-2 draft trees), DSpine, DFlash and DeepSpec's DSpark join MTP, DFlash2 and DSpark. Qwen3.8-27B + DFlash2 writes code at **546.6 tok/s** on an RTX 5090 (**5.84×** plain decoding).
-  - **LoRA** — PEFT adapters from `--lora` or the dashboard's **LoRA** tab, run unmerged on a fused CUDA path.
-  - **Tighter fit** — loads into ~440 MiB less free VRAM on Windows; Linux packages for Ubuntu 22.04+ at about half the download size.
-  - **Dashboard** — a dark theme, one-click LAN access and `--chat-template-kwargs`.
-- **`v0.2.1`** — **Speeds verified on four GPUs, Inkling-2-Mini with DSpark, and image input**:
-  - **Qwen3.8-27B + DFlash2** writes code at **565.5 tok/s** on an RTX 5090 (**6.03×** plain decoding), **305.7** on an RTX 4090, **332.8** on a 16 GB RTX 5070 Ti, and **234.1** on an RTX 3090. `NVFP4` W4A4 prefill on the 5090 runs at **15,496 tok/s**.
-  - **Inkling-2-Mini + DSpark** — a new sparse-MoE model, with DSpark attached automatically: **438.9 tok/s** on code on the 5090 (**1.92×** plain decoding), **322.4** on the 4090, **276.2** on the 5070 Ti, and **222.0** on the 3090.
-  - **Vision** — image input from the CLI, the OpenAI and Anthropic APIs, and dashboard paste / drop, for vision-capable models with an `mmproj` projector.
-  - **Still zero dependencies** — one Windows `.exe`, now ~57 MB.
-- **`v0.2.0`** — **Initial open-source release of FLYX**: standalone ~59 MB zero-dependency Windows `.exe` & Linux tarball, native full-context GGUF & NVFP4 inference with automatic GPU/RAM K/V extension, built-in speculative decoding (MTP / DFlash2), 7-language web dashboard, and one-click Claude Code / Codex CLI integration.
 
 ## Performance
 
