@@ -698,103 +698,101 @@ prompt, every engine's first, left out. Decode: the tokens after the first over 
 flyx's rounds with the assistant run without prompt lookup (`--no-lookup`), as the others' do; its default adds it
 (the second table's last column). flyx's lead: how much faster flyx is than the quickest other engine of its format.
 Every flyx record with the assistant, with prompt lookup and without, gives its plain record's tokens, token for
-token (216 of 216).
+token (216 of 216). llama.cpp's 26B-A4B `Q8_0` and `UD-Q4_K_M` rows ran in three containers, whose GPUs differed by up
+to 16% in its decode and twice in its prefill; each of those cells is the fastest container's.
 
 Decode, tok/s (the mean of the six sets):
 
 | model | format | flyx | llama.cpp | vLLM | SGLang | flyx's lead |
 |---|---|---|---|---|---|---|
-| E2B | BF16 | 241.1 | 215.7 | 220.4 | 204.3 | +9% |
-| E2B | Q8_0 | 347.5 | 292.6 | - | - | +19% |
-| E2B | Q4_K_M | 413.5 | 361.0 | - | - | +15% |
-| E4B | BF16 | 135.1 | 122.2 | 121.9 | 113.0 | +11% |
-| E4B | Q8_0 | 205.1 | 181.0 | - | - | +13% |
-| E4B | Q4_K_M | 273.9 | 231.3 | - | - | +18% |
-| 12B | BF16 | 59.7 | 55.7 | 55.4 | 55.6 | +7% |
-| 12B | Q8_0 | 100.9 | 94.0 | - | - | +7% |
+| E2B | BF16 | 244.0 | 215.7 | 220.4 | 204.3 | +11% |
+| E2B | Q8_0 | 350.1 | 292.6 | - | - | +20% |
+| E2B | Q4_K_M | 426.3 | 361.0 | - | - | +18% |
+| E4B | BF16 | 135.3 | 122.2 | 121.9 | 113.0 | +11% |
+| E4B | Q8_0 | 207.9 | 181.0 | - | - | +15% |
+| E4B | Q4_K_M | 265.5 | 231.3 | - | - | +15% |
+| 12B | BF16 | 59.5 | 55.7 | 55.4 | 55.6 | +7% |
+| 12B | Q8_0 | 101.4 | 94.0 | - | - | +8% |
 | 12B | Q4_K_M | 157.6 | 140.5 | - | - | +12% |
-| 26B-A4B | BF16 | 149.9 | 133.9 | 143.7 | 142.8 | +4% |
-| 26B-A4B | Q8_0 | 242.0 | 198.3 | - | - | +22% |
-| 26B-A4B | UD-Q4_K_M | 270.3 | 213.5 | - | - | +27% |
-| 26B-A4B | MXFP4_MOE | 265.6 | 210.3 | - | - | +26% |
-| 26B-A4B | NVFP4 | 188.5 | 171.4 | 148.3 | 157.3 | +10% |
+| 26B-A4B | BF16 | 151.3 | 133.9 | 143.7 | 142.8 | +5% |
+| 26B-A4B | Q8_0 | 246.0 | 197.6 | - | - | +25% |
+| 26B-A4B | UD-Q4_K_M | 271.4 | 214.1 | - | - | +27% |
+| 26B-A4B | MXFP4_MOE | 267.1 | 210.3 | - | - | +27% |
+| 26B-A4B | NVFP4 | 189.7 | 170.4 | 148.3 | 157.3 | +11% |
 | 31B | BF16 | 23.7 | 23.2 | 22.8 | 22.9 | +2% |
-| 31B | Q8_0 | 41.6 | 41.1 | - | - | +1% |
-| 31B | Q4_K_M | 66.5 | 66.1 | - | - | +1% |
-| 31B | NVFP4 | 41.2 | - | 34.3 | 40.6 | +2% |
+| 31B | Q8_0 | 41.7 | 41.1 | - | - | +1% |
+| 31B | Q4_K_M | 66.4 | 66.1 | - | - | +1% |
+| 31B | NVFP4 | 41.1 | - | 34.3 | 40.6 | +1% |
 
 With the assistant, tok/s (the mean of the six sets; flyx's tokens a round, and each engine's draft length, the faster
 of its two, in brackets):
 
 | model | format | flyx | llama.cpp | vLLM | SGLang | flyx's lead | flyx with lookup |
 |---|---|---|---|---|---|---|---|
-| E2B | BF16 | 643.0 (3.84) | 349.4 (8) | 629.3 (7) | 324.5 (6) | +2% | 649.0 |
-| E2B | Q8_0 | 743.1 (3.65) | 430.8 (4) | - | - | +72% | 743.1 |
-| E2B | Q4_K_M | 802.3 (3.65) | 461.3 (4) | - | - | +74% | 798.1 |
-| E4B | BF16 | 457.0 (4.48) | 285.3 (8) | 427.6 (7) | 245.7 (6) | +7% | 456.3 |
-| E4B | Q8_0 | 548.8 (4.37) | 359.7 (4) | - | - | +53% | 549.3 |
-| E4B | Q4_K_M | 633.8 (4.16) | 416.8 (4) | - | - | +52% | 634.6 |
-| 12B | BF16 | 254.0 (5.59) | 190.7 (8) | 206.7 (7) | 156.2 (6) | +23% | 260.6 |
-| 12B | Q8_0 | 357.5 (5.36) | 246.2 (8) | - | - | +45% | 365.8 |
-| 12B | Q4_K_M | 481.0 (5.18) | 318.8 (8) | - | - | +51% | 488.4 |
-| 26B-A4B | BF16 | 313.1 (5.00) | 250.2 (8) | 292.5 (7) | 226.3 (6) | +7% | 314.9 |
-| 26B-A4B | Q8_0 | 493.0 (4.94) | 329.3 (4) | - | - | +50% | 497.1 |
-| 26B-A4B | UD-Q4_K_M | 574.0 (4.97) | 362.4 (4) | - | - | +58% | 578.1 |
-| 26B-A4B | MXFP4_MOE | 566.5 (4.96) | 365.5 (4) | - | - | +55% | 572.2 |
-| 26B-A4B | NVFP4 | 508.3 (5.20) | 315.8 (4) | 355.9 (7) | 298.1 (6) | +43% | 516.4 |
-| 31B | BF16 | 121.2 (6.26) | 100.6 (8) | 105.3 (7) | 85.0 (6) | +15% | 121.7 |
-| 31B | Q8_0 | 180.6 (6.09) | 152.6 (8) | - | - | +18% | 180.1 |
-| 31B | Q4_K_M | 245.5 (5.86) | 211.0 (8) | - | - | +16% | 245.2 |
-| 31B | NVFP4 | 185.7 (6.05) | - | 149.2 (7) | 135.8 (6) | +24% | 186.8 |
+| E2B | BF16 | 659.2 (3.84) | 349.4 (8) | 629.3 (7) | 324.5 (6) | +5% | 664.4 |
+| E2B | Q8_0 | 750.5 (3.68) | 430.8 (4) | - | - | +74% | 752.8 |
+| E2B | Q4_K_M | 830.1 (3.68) | 461.3 (4) | - | - | +80% | 828.7 |
+| E4B | BF16 | 458.6 (4.48) | 285.3 (8) | 427.6 (7) | 245.7 (6) | +7% | 459.7 |
+| E4B | Q8_0 | 569.4 (4.41) | 359.7 (4) | - | - | +58% | 569.2 |
+| E4B | Q4_K_M | 619.9 (4.15) | 416.8 (4) | - | - | +49% | 629.5 |
+| 12B | BF16 | 252.5 (5.58) | 190.7 (8) | 206.7 (7) | 156.2 (6) | +22% | 259.6 |
+| 12B | Q8_0 | 360.6 (5.35) | 246.2 (8) | - | - | +46% | 369.3 |
+| 12B | Q4_K_M | 479.7 (5.17) | 318.8 (8) | - | - | +50% | 489.8 |
+| 26B-A4B | BF16 | 319.4 (5.03) | 250.2 (8) | 292.5 (7) | 226.3 (6) | +9% | 322.9 |
+| 26B-A4B | Q8_0 | 507.5 (5.03) | 325.7 (4) | - | - | +56% | 513.3 |
+| 26B-A4B | UD-Q4_K_M | 575.5 (4.95) | 363.3 (4) | - | - | +58% | 583.1 |
+| 26B-A4B | MXFP4_MOE | 581.1 (4.97) | 365.5 (4) | - | - | +59% | 588.0 |
+| 26B-A4B | NVFP4 | 505.7 (5.19) | 312.8 (4) | 354.0 (7) | 291.2 (6) | +43% | 507.3 |
+| 31B | BF16 | 120.6 (6.27) | 100.6 (8) | 105.3 (7) | 85.0 (6) | +15% | 121.2 |
+| 31B | Q8_0 | 181.2 (6.09) | 152.6 (8) | - | - | +19% | 181.0 |
+| 31B | Q4_K_M | 247.3 (5.89) | 211.0 (8) | - | - | +17% | 247.7 |
+| 31B | NVFP4 | 186.0 (6.04) | - | 149.2 (7) | 135.8 (6) | +25% | 187.2 |
 
 Prefill, ms a prompt (the mean of the six sets):
 
 | model | format | flyx | llama.cpp | vLLM | SGLang | flyx's lead |
 |---|---|---|---|---|---|---|
-| E2B | BF16 | 7.9 | 17.2 | 13.3 | 24.9 | +69% |
-| E2B | Q8_0 | 7.7 | 17.8 | - | - | +132% |
-| E2B | Q4_K_M | 8.7 | 17.8 | - | - | +104% |
-| E4B | BF16 | 12.0 | 34.9 | 19.2 | 28.8 | +61% |
-| E4B | Q8_0 | 11.9 | 24.6 | - | - | +107% |
-| E4B | Q4_K_M | 12.6 | 23.3 | - | - | +85% |
+| E2B | BF16 | 7.6 | 17.2 | 13.3 | 24.9 | +76% |
+| E2B | Q8_0 | 7.6 | 17.8 | - | - | +136% |
+| E2B | Q4_K_M | 8.3 | 17.8 | - | - | +114% |
+| E4B | BF16 | 12.1 | 34.9 | 19.2 | 28.8 | +60% |
+| E4B | Q8_0 | 11.0 | 24.6 | - | - | +124% |
+| E4B | Q4_K_M | 13.0 | 23.3 | - | - | +79% |
 | 12B | BF16 | 22.7 | 70.1 | 36.8 | 38.4 | +62% |
-| 12B | Q8_0 | 23.0 | 58.7 | - | - | +156% |
+| 12B | Q8_0 | 18.8 | 58.7 | - | - | +212% |
 | 12B | Q4_K_M | 25.4 | 56.4 | - | - | +122% |
-| 26B-A4B | BF16 | 26.8 | 66.3 | 34.0 | 36.0 | +27% |
-| 26B-A4B | Q8_0 | 25.4 | 47.9 | - | - | +89% |
-| 26B-A4B | UD-Q4_K_M | 18.9 | 45.6 | - | - | +142% |
-| 26B-A4B | MXFP4_MOE | 17.0 | 52.6 | - | - | +210% |
-| 26B-A4B | NVFP4 | 15.1 | 46.5 | 21.8 | 33.9 | +44% |
+| 26B-A4B | BF16 | 26.3 | 66.3 | 34.0 | 36.0 | +29% |
+| 26B-A4B | Q8_0 | 21.1 | 47.5 | - | - | +125% |
+| 26B-A4B | UD-Q4_K_M | 16.8 | 42.3 | - | - | +152% |
+| 26B-A4B | MXFP4_MOE | 21.5 | 52.6 | - | - | +144% |
+| 26B-A4B | NVFP4 | 15.5 | 46.5 | 21.8 | 32.6 | +40% |
 | 31B | BF16 | 52.9 | 157.9 | 83.4 | 86.6 | +58% |
-| 31B | Q8_0 | 49.5 | 126.2 | - | - | +155% |
-| 31B | Q4_K_M | 56.0 | 128.7 | - | - | +130% |
-| 31B | NVFP4 | 40.3 | - | 55.8 | 66.4 | +39% |
+| 31B | Q8_0 | 47.7 | 126.2 | - | - | +165% |
+| 31B | Q4_K_M | 55.9 | 128.7 | - | - | +130% |
+| 31B | NVFP4 | 39.5 | - | 55.8 | 66.4 | +41% |
 
-flyx is faster than every other engine of its format in every row, and on every set of every row but three with the
-assistant (below):
+flyx is faster than every other engine of its format in every row, and on every set of every row but one, where it
+is level (below):
 
-- **Decode, plain**: 1-27% faster. `BF16` 2-11% (31B 23.7 tok/s against llama.cpp's 23.2; E4B 135.1 against
-  llama.cpp's 122.2), `Q8_0` 1-22% (31B 41.6 against 41.1; 26B-A4B 242.0 against 198.3), `Q4_K_M` 1-27% (31B 66.5
-  against 66.1; 26B-A4B `UD-Q4_K_M` 270.3 against 213.5), `MXFP4_MOE` 26% (265.6 against 210.3), `NVFP4` 2-10% (31B
-  41.2 against SGLang's 40.6; 26B-A4B 188.5 against llama.cpp's 171.4).
-- **With the assistant**: 2-74% faster. `BF16` 2-23% (E2B 643.0 tok/s against vLLM's 629.3 at 7 drafts; 12B 254.0
-  against vLLM's 206.7), `Q8_0` 18-72% (31B 180.6 against llama.cpp's 152.6 at 8; E2B 743.1 against 430.8 at 4),
-  `Q4_K_M` 16-74% (31B 245.5 against 211.0; E2B 802.3 against 461.3), `MXFP4_MOE` 55% (566.5 against 365.5),
-  `NVFP4` 24-43% (31B 185.7 against vLLM's 149.2; 26B-A4B 508.3 against vLLM's 355.9). Tokens a round: E2B 3.65-3.84,
-  E4B 4.16-4.48, 12B 5.18-5.59, 26B-A4B 4.94-5.20, 31B 5.86-6.26. Prompt lookup on top adds 1.6-2.6% on the 12B,
-  0.6-1.6% on 26B-A4B and -0.5 to +0.9% elsewhere.
-- **Prefill**: 27-210% faster. `BF16` 27-69% (26B-A4B 26.8 ms against vLLM's 34.0; E2B 7.9 against 13.3), `Q8_0`
-  89-156% (26B-A4B 25.4 against llama.cpp's 47.9; 12B 23.0 against 58.7), `Q4_K_M` 85-142% (E4B 12.6 against 23.3;
-  26B-A4B `UD-Q4_K_M` 18.9 against 45.6), `MXFP4_MOE` 210% (17.0 against 52.6), `NVFP4` 39-44% (31B 40.3 against
-  vLLM's 55.8; 26B-A4B 15.1 against 21.8).
+- **Decode, plain**: 0.5-27% faster. `BF16` 2-11% (31B 23.7 tok/s against llama.cpp's 23.2; E2B 244.0 against
+  vLLM's 220.4), `Q8_0` 1-25% (31B 41.7 against 41.1; 26B-A4B 246.0 against 197.6), `Q4_K_M` 0.5-27% (31B 66.4
+  against 66.1; 26B-A4B `UD-Q4_K_M` 271.4 against 214.1), `MXFP4_MOE` 27% (267.1 against 210.3), `NVFP4` 1-11% (31B
+  41.1 against SGLang's 40.6; 26B-A4B 189.7 against llama.cpp's 170.4).
+- **With the assistant**: 5-80% faster. `BF16` 5-22% (E2B 659.2 tok/s against vLLM's 629.3 at 7 drafts; 12B 252.5
+  against vLLM's 206.7), `Q8_0` 19-74% (31B 181.2 against llama.cpp's 152.6 at 8; E2B 750.5 against 430.8 at 4),
+  `Q4_K_M` 17-80% (31B 247.3 against 211.0; E2B 830.1 against 461.3), `MXFP4_MOE` 59% (581.1 against 365.5),
+  `NVFP4` 25-43% (31B 186.0 against vLLM's 149.2; 26B-A4B 505.7 against vLLM's 354.0). Tokens a round: E2B 3.68-3.84,
+  E4B 4.15-4.48, 12B 5.17-5.58, 26B-A4B 4.95-5.19, 31B 5.89-6.27. Prompt lookup on top adds 2.1-2.8% on the 12B,
+  0.3-1.3% on 26B-A4B and -0.2 to +1.6% elsewhere.
+- **Prefill**: 29-212% faster. `BF16` 29-76% (26B-A4B 26.3 ms against vLLM's 34.0; E2B 7.6 against 13.3), `Q8_0`
+  124-212% (E4B 11.0 against llama.cpp's 24.6; 12B 18.8 against 58.7), `Q4_K_M` 79-152% (E4B 13.0 against 23.3;
+  26B-A4B `UD-Q4_K_M` 16.8 against 42.3), `MXFP4_MOE` 144% (21.5 against 52.6), `NVFP4` 40-41% (26B-A4B 15.5 against
+  vLLM's 21.8; 31B 39.5 against 55.8).
 
-The thinnest margins are the 31B's plain decode, 1-2% in every format and 0.1% at the least (`Q4_K_M` on HumanEval,
-66.3 tok/s against llama.cpp's 66.2): a token of plain decoding reads all of the 31B's weights, 61.4 GB in `BF16`
-(1.46 TB/s at 23.7 tok/s, of the GPU's 1.8), so every engine's decode sits near the same memory bound. With the
-assistant vLLM's 7 drafts are faster on three sets, by 0.7-1.9%: E2B `BF16` on MBPP (753.8 tok/s against flyx's
-739.5) and on GSM8K (752.5 against 747.1), and 26B-A4B `BF16` on HumanEval (360.0 against 356.3). Run twice more on
-each of the three in one container, the same flyx build gave 762.5 and 763.2 tok/s, 771.7 and 771.4, and 365.9 and
-367.1, each run with the table's tokens.
+The thinnest margins are the 31B's plain decode, 0.5-2% in every format: a token of plain decoding reads all of the
+31B's weights, 61.4 GB in `BF16` (1.46 TB/s at 23.7 tok/s, of the GPU's 1.8), so every engine's decode sits near the
+same memory bound. On one set flyx and llama.cpp are level: `Q4_K_M` on HumanEval, 66.2 tok/s each (flyx 0.02%
+behind). With the assistant flyx is faster on every set.
 
 ### Long prompts
 
@@ -811,47 +809,47 @@ not start with its assistant, its K/V for 210,000 tokens 29.36 GiB with 28.88 fr
 
 | model | format | prefill s: flyx | llama.cpp | vLLM | SGLang | decode tok/s: flyx | llama.cpp | vLLM | SGLang | with the assistant: flyx | llama.cpp | vLLM | SGLang |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| E2B | BF16 | 2.5 | 4.1 | 12.0 | 16.3 | 179.0 | 159.1 | 144.9 | 43.6 | 828.1 | 269.9 | 308.1 | 17.6 |
-| E2B | Q8_0 | 2.5 | 5.0 | - | - | 238.0 | 198.1 | - | - | 397.0 | 285.1 | - | - |
-| E2B | Q4_K_M | 2.8 | 4.5 | - | - | 269.4 | 232.4 | - | - | 505.8 | 228.3 | - | - |
-| E4B | BF16 | 4.7 | 7.2 | 13.4 | 18.9 | 99.9 | 92.6 | 84.8 | 38.1 | 237.6 | 133.7 | 194.4 | 11.6 |
-| E4B | Q8_0 | 4.3 | 7.8 | - | - | 137.9 | 123.4 | - | - | 284.1 | 156.5 | - | - |
-| E4B | Q4_K_M | 5.5 | 8.0 | - | - | 167.3 | 145.6 | - | - | 378.6 | 200.5 | - | - |
-| 12B | BF16 | 39.2 | 53.0 | 73.9 | - | 51.6 | 49.1 | 44.7 | - | 155.0 | 94.3 | 115.0 | - |
-| 12B | Q8_0 | 35.1 | 56.5 | - | - | 80.0 | 75.0 | - | - | 198.7 | 126.4 | - | - |
-| 12B | Q4_K_M | 44.2 | 57.2 | - | - | 111.1 | 102.7 | - | - | 251.0 | 140.1 | - | - |
-| 26B-A4B | BF16 | 20.8 | 54.7 | 43.8 | 67.0 | 104.9 | 94.6 | 92.5 | 35.8 | 197.2 | 129.6 | 150.7 | 11.7 |
-| 26B-A4B | Q8_0 | 25.9 | 37.8 | - | - | 142.9 | 122.3 | - | - | 285.8 | 139.3 | - | - |
-| 26B-A4B | UD-Q4_K_M | 22.3 | 37.1 | - | - | 151.5 | 128.8 | - | - | 294.3 | 129.9 | - | - |
-| 26B-A4B | MXFP4_MOE | 20.7 | 36.5 | - | - | 150.9 | 126.5 | - | - | 286.4 | 139.5 | - | - |
-| 26B-A4B | NVFP4 | 24.6 | 34.5 | 25.9 | 34.1 | 122.1 | 111.6 | 113.8 | 50.7 | 290.0 | 135.4 | 245.6 | 25.0 |
-| 31B | BF16 | 100.7 | 174.5 | 183.3 | - | 18.7 | 18.3 | 17.6 | - | 66.1 | 51.7 | - | - |
-| 31B | Q8_0 | 93.5 | 183.3 | - | - | 28.2 | 27.8 | - | - | 95.1 | 75.3 | - | - |
-| 31B | Q4_K_M | 113.5 | 184.3 | - | - | 37.7 | 36.9 | - | - | 110.5 | 84.5 | - | - |
-| 31B | NVFP4 | 78.0 | - | 96.8 | - | 28.0 | - | 27.3 | - | 90.4 | - | 81.6 | - |
+| E2B | BF16 | 2.3 | 4.1 | 12.0 | 16.3 | 180.9 | 159.1 | 144.9 | 43.6 | 858.8 | 269.9 | 308.1 | 17.6 |
+| E2B | Q8_0 | 2.4 | 5.0 | - | - | 240.4 | 198.1 | - | - | 418.9 | 285.1 | - | - |
+| E2B | Q4_K_M | 2.7 | 4.5 | - | - | 270.8 | 232.4 | - | - | 493.1 | 228.3 | - | - |
+| E4B | BF16 | 4.5 | 7.2 | 13.4 | 18.9 | 100.1 | 92.6 | 84.8 | 38.1 | 240.6 | 133.7 | 194.4 | 11.6 |
+| E4B | Q8_0 | 4.6 | 7.8 | - | - | 138.7 | 123.4 | - | - | 282.8 | 156.5 | - | - |
+| E4B | Q4_K_M | 5.6 | 8.0 | - | - | 165.7 | 145.6 | - | - | 379.7 | 200.5 | - | - |
+| 12B | BF16 | 40.2 | 53.0 | 73.9 | - | 51.7 | 49.1 | 44.7 | - | 156.1 | 94.3 | 115.0 | - |
+| 12B | Q8_0 | 40.5 | 56.5 | - | - | 80.4 | 75.0 | - | - | 201.4 | 126.4 | - | - |
+| 12B | Q4_K_M | 46.0 | 57.2 | - | - | 112.0 | 102.7 | - | - | 256.2 | 140.1 | - | - |
+| 26B-A4B | BF16 | 21.4 | 54.7 | 43.8 | 67.0 | 105.5 | 94.6 | 92.5 | 35.8 | 196.9 | 129.6 | 150.7 | 11.7 |
+| 26B-A4B | Q8_0 | 21.0 | 37.8 | - | - | 144.3 | 122.3 | - | - | 286.9 | 139.3 | - | - |
+| 26B-A4B | UD-Q4_K_M | 23.0 | 37.1 | - | - | 152.5 | 128.7 | - | - | 293.0 | 133.6 | - | - |
+| 26B-A4B | MXFP4_MOE | 22.6 | 36.5 | - | - | 151.1 | 126.5 | - | - | 290.3 | 139.5 | - | - |
+| 26B-A4B | NVFP4 | 22.4 | 34.4 | 25.8 | 34.5 | 123.4 | 110.8 | 113.7 | 49.3 | 281.8 | 131.0 | 221.9 | 25.0 |
+| 31B | BF16 | 101.0 | 174.5 | 183.3 | - | 18.7 | 18.3 | 17.6 | - | 65.7 | 51.7 | - | - |
+| 31B | Q8_0 | 117.9 | 183.3 | - | - | 28.3 | 27.8 | - | - | 95.8 | 75.3 | - | - |
+| 31B | Q4_K_M | 113.3 | 184.3 | - | - | 37.8 | 36.9 | - | - | 111.7 | 84.5 | - | - |
+| 31B | NVFP4 | 77.7 | - | 96.8 | - | 28.1 | - | 27.3 | - | 91.3 | - | 81.6 | - |
 
 flyx is faster than every other engine of its format in every row:
 
-- **Prefill**: 6-110% faster. `BF16` 35-110% (12B 39.2 s against llama.cpp's 53.0; 26B-A4B 20.8 s against vLLM's
-  43.8), `Q8_0` 46-98% (26B-A4B 25.9 s against llama.cpp's 37.8; E2B 2.5 s against 5.0), `Q4_K_M` 29-66% (12B 44.2 s
-  against 57.2; 26B-A4B `UD-Q4_K_M` 22.3 s against 37.1), `MXFP4_MOE` 76% (20.7 s against 36.5), `NVFP4` 6-24%
-  (26B-A4B 24.6 s against vLLM's 25.9; 31B 78.0 s against vLLM's 96.8).
-- **Decode, plain**: 1-20% faster. `BF16` 2-12% (31B 18.7 tok/s against llama.cpp's 18.3; E2B 179.0 against 159.1),
-  `Q8_0` 1-20% (31B 28.2 against 27.8; E2B 238.0 against 198.1), `Q4_K_M` 2-18% (31B 37.7 against 36.9; 26B-A4B
-  `UD-Q4_K_M` 151.5 against 128.8), `MXFP4_MOE` 19% (150.9 against 126.5), `NVFP4` 2-7% (31B 28.0 against vLLM's
-  27.3; 26B-A4B 122.1 against vLLM's 113.8).
-- **With the assistant**: 11-169% faster. `BF16` 22-169% (E4B 237.6 tok/s against vLLM's 194.4 at 4 drafts; E2B
-  828.1 against vLLM's 308.1), `Q8_0` 26-105% (31B 95.1 against llama.cpp's 75.3; 26B-A4B 285.8 against 139.3),
-  `Q4_K_M` 31-126% (31B 110.5 against 84.5; 26B-A4B `UD-Q4_K_M` 294.3 against 129.9), `MXFP4_MOE` 105% (286.4
-  against 139.5), `NVFP4` 11-18% (31B 90.4 against vLLM's 81.6; 26B-A4B 290.0 against vLLM's 245.6). Tokens a
-  round 2.62-5.06 but on E2B `BF16`, whose reply (flyx's and llama.cpp's alike) ends in a loop of `, int`: 9.46
-  tokens a round there, where the others' drafts hold a round to 5 tokens at most; without that row the widest
-  margin is 26B-A4B `UD-Q4_K_M`'s 126%. Prompt lookup on top moves these by -4.8 to +2.2%, but E2B `BF16`'s loop by
-  +33% (1101.8 tok/s).
+- **Prefill**: 15-109% faster. `BF16` 32-105% (12B 40.2 s against llama.cpp's 53.0; 26B-A4B 21.4 s against vLLM's
+  43.8), `Q8_0` 39-109% (12B 40.5 s against llama.cpp's 56.5; E2B 2.4 s against 5.0), `Q4_K_M` 24-66% (12B 46.0 s
+  against 57.2; E2B 2.7 s against 4.5), `MXFP4_MOE` 61% (22.6 s against 36.5), `NVFP4` 15-25% (26B-A4B 22.4 s
+  against vLLM's 25.8; 31B 77.7 s against vLLM's 96.8).
+- **Decode, plain**: 2-21% faster. `BF16` 2-14% (31B 18.7 tok/s against llama.cpp's 18.3; E2B 180.9 against 159.1),
+  `Q8_0` 2-21% (31B 28.3 against 27.8; E2B 240.4 against 198.1), `Q4_K_M` 3-19% (31B 37.8 against 36.9; 26B-A4B
+  `UD-Q4_K_M` 152.5 against 128.7), `MXFP4_MOE` 19% (151.1 against 126.5), `NVFP4` 3-9% (31B 28.1 against vLLM's
+  27.3; 26B-A4B 123.4 against vLLM's 113.7).
+- **With the assistant**: 12-179% faster. `BF16` 24-179% (E4B 240.6 tok/s against vLLM's 194.4 at 4 drafts; E2B
+  858.8 against vLLM's 308.1), `Q8_0` 27-106% (31B 95.8 against llama.cpp's 75.3; 26B-A4B 286.9 against 139.3),
+  `Q4_K_M` 32-119% (31B 111.7 against 84.5; 26B-A4B `UD-Q4_K_M` 293.0 against 133.6), `MXFP4_MOE` 108% (290.3
+  against 139.5), `NVFP4` 12-27% (31B 91.3 against vLLM's 81.6; 26B-A4B 281.8 against vLLM's 221.9). Tokens a round
+  2.73-5.06 but on E2B `BF16`, whose reply (flyx's and llama.cpp's alike) ends in a loop of `, int`: 9.46 tokens a
+  round there, where the others' drafts hold a round to 5 tokens at most; without that row the widest margin is
+  26B-A4B `UD-Q4_K_M`'s 119%. Prompt lookup on top moves these by -4.6 to +1.8%, but E2B `BF16`'s loop by +35%
+  (1161.2 tok/s).
 
-The thinnest margins: the 31B's decode in every format (1-2%), as with short prompts, and 26B-A4B `NVFP4`'s prefill
-against vLLM, which serves NVIDIA's checkpoint (+6%: 24.6 s against 25.9). Every reply finds the passphrase: flyx's
-54, plain and with the assistant, and the other engines' 55.
+The thinnest margins: the 31B's decode in every format (2-3%), as with short prompts, and 26B-A4B `NVFP4`'s prefill
+against vLLM, which serves NVIDIA's checkpoint (+15%: 22.4 s against 25.8). Every reply finds the passphrase: flyx's
+54, plain and with the assistant, and every other engine's.
 
 ```sh
 # flyx (M: a GGUF above or the .flyx; A: the model's assistant directory; S: each set of section 3's sets/)
