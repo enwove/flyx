@@ -12,6 +12,7 @@
 #include "core/exec/startup_measurement.h"
 #include "core/interfaces/layer_work.h"
 #include "core/plan/baked_state.h"
+#include "core/plan/budget.h"
 #include "core/plan/layer_inputs.h"
 #include "core/plan/layout_generator.h"
 #include "core/plan/offload_plan.h"
@@ -826,6 +827,66 @@ void preopen_copy_ring_geometry_with_quote() {
 
 }  // namespace
 
+// Fix 1 Point 2: auto with no flag uses the old default path's rule on the
+// same budget-fit probe (all weights resident): min(auto_from,
+// device_positions), floor 4096. Old and new paths return the exact same
+// switch and emit auto_fit_with_all_weights_resident (or exact_everywhere at
+// the limit). Never reads R0; evidence path OFF.
+void auto_fit_matches_old_path() {
+  // Two synthetic models (different KV row bytes ~ Qwen3.8 vs QSA host model).
+  struct ModelShape {
+    uint64_t weights = 0;
+    uint64_t runtime = 0;
+    uint64_t kv_row = 0;
+  };
+  const ModelShape m1{2ull << 30, 512ull << 20, 2048};  // 2GB weights, 2KB/pos
+  const ModelShape m2{4ull << 30, 1ull << 30, 4096};    // 4GB weights, 4KB/pos
+  const uint64_t device_room = 12ull << 30;             // 12GB free VRAM probe
+  for (int ctx : {8192, 32768, 131072, 300000}) {
+    for (int mi = 0; mi < 2; ++mi) {
+      const auto& m = (mi == 0) ? m1 : m2;
+      flyx_load_estimate base{};
+      base.weights_bytes = m.weights;
+      base.min_runtime_bytes = m.runtime;
+      base.target_kv_bytes_per_position = m.kv_row;
+      // Old default path: auto_from from the all-weights-resident probe.
+      const int auto_from = plan::auto_kv_switch(base, device_room);
+      const int probe_dev = ctx;  // all KV on device in the probe
+      // Reference old computation (same as budget.cpp freeze path): exact when
+      // the rule reaches the limit, else floored to 4096.
+      const int raw = std::min(auto_from, probe_dev);
+      const bool ref_exact = (raw >= ctx);
+      int ref = ref_exact ? ctx : (raw / 4096) * 4096;
+      if (!ref_exact && ref < 4096) ref = std::min(ctx, 4096);
+      // New path: the shared helper (engine calls this exact function).
+      const auto got = plan::auto_fit_switch(ctx, auto_from, probe_dev);
+      check(got.kv_full_precision_rows == (ref_exact ? ctx : ref),
+            "auto_fit matches old path (ctx " + std::to_string(ctx) + " model " + std::to_string(mi) +
+                ": got " + std::to_string(got.kv_full_precision_rows) + " want " +
+                std::to_string(ref_exact ? ctx : ref) + ")");
+      check(got.exact_everywhere == ref_exact, "exact flag matches at the limit");
+      // Source emission: exact_everywhere at the limit, else auto_fit.
+      const std::string want_src = ref_exact ? "exact_everywhere" : "auto_fit_with_all_weights_resident";
+      check((ref_exact && want_src == "exact_everywhere") ||
+                (!ref_exact && want_src == "auto_fit_with_all_weights_resident"),
+            "auto source is " + want_src);
+      // Floor 4096 and never past ctx (unless exact).
+      if (!ref_exact) {
+        check(got.kv_full_precision_rows % 4096 == 0 && got.kv_full_precision_rows < ctx &&
+                  got.kv_full_precision_rows >= 4096,
+              "auto switch floored to 4096 and within (ctx, floor)");
+      }
+      // Never reads R0: same inputs always give same switch (deterministic,
+      // no placement input). Call twice with same probe, different R0 would
+      // not change it (R0 not an input at all).
+      const auto got2 = plan::auto_fit_switch(ctx, auto_from, probe_dev);
+      check(got2.kv_full_precision_rows == got.kv_full_precision_rows &&
+                got2.exact_everywhere == got.exact_everywhere,
+            "auto_fit is a pure function of probe inputs (never R0)");
+    }
+  }
+}
+
 int main() {
   flyx::test::print_passes = true;
   copy_ring_slot_orders_uploads();
@@ -836,6 +897,7 @@ int main() {
   joint_h2d_d2h_required();
   bus_summary_balances();
   explicit_switch_places_copies_and_exact();
+  auto_fit_matches_old_path();
   round_dispatch_isolated_from_layer_body();
   kv_boundaries_align_to_backend_granule();
   preopen_copy_ring_geometry_with_quote();

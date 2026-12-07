@@ -10152,6 +10152,10 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       // kv_full_precision_rows identically on both planners; it is the input
       // R0 places dense layers, exact KV (<= switch) and low-bit copies
       // (> switch) for. Trace emits the value + source on every load record.
+      // Fix 1 Point 2: auto with no flag uses the old default path's rule on
+      // the same budget-fit probe layout (all weights resident): min(auto_from,
+      // device_positions), floor 4096. NEVER reads R0. Old evidence path OFF
+      // under the new planner.
       {
         const std::string user_sw = interfaces::backend_opt_get_switch(clean_backend_opts);
         int parsed_sw = -1;
@@ -10168,10 +10172,30 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         } else if (tiers.method != FLYX_KV_AUTO || scenb_copy_bpp == 0) {
           res_facts.kv_full_precision_rows = target_ctx;
           res_facts.kv_full_precision_rows_source = "exact_everywhere";
+        } else if (have_r0_est && init_live && init_live->free_vram_known) {
+          // Same budget-fit probe as the old default path (all weights
+          // resident, built from model + context + VRAM budget): r0_est is the
+          // full-layers/full-experts estimate; auto_from is the exact target
+          // KV fitting beside plain weights + runtime (plan::auto_kv_switch);
+          // device_positions is the probe's device part (all KV on device =
+          // target_ctx when kv_gpu is auto). min(auto_from, device_positions),
+          // floored to 4096 (never below the exact floor, never past ctx).
+          // Exact when the rule reaches the context limit (no low-bit copy
+          // needed). Evidence (measured) path stays OFF under the new planner.
+          const uint64_t device_room = init_live->free_vram;
+          const int auto_from = plan::auto_kv_switch(r0_est, device_room);
+          const int probe_dev = target_ctx;
+          const auto fitted = plan::auto_fit_switch(target_ctx, auto_from, probe_dev);
+          if (fitted.exact_everywhere) {
+            res_facts.kv_full_precision_rows = target_ctx;
+            res_facts.kv_full_precision_rows_source = "exact_everywhere";
+          } else {
+            res_facts.kv_full_precision_rows = fitted.kv_full_precision_rows;
+            res_facts.kv_full_precision_rows_source = "auto_fit_with_all_weights_resident";
+          }
         } else {
-          // Point 2 auto rule lands here next ("auto_fit_with_all_weights_resident").
-          // Before it lands, auto with no flag stays exact everywhere but is
-          // marked unset and must never be used for new-vs-old comparisons.
+          // No probe (no estimate / no VRAM room): exact everywhere but marked
+          // unset, never for new-vs-old comparisons.
           res_facts.kv_full_precision_rows = target_ctx;
           res_facts.kv_full_precision_rows_source = "unset_exact_everywhere";
         }

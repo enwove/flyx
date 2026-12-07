@@ -2,6 +2,7 @@
 // Pure device/host memory accounting types and formulas (no backend calls; backend placement lives in core/exec/budget.h).
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -91,6 +92,26 @@ std::string ctx_limit_note(const Budget& b);
 int copy_words(int head_dim, int bits);
 uint64_t copy_position_bytes(const flyx_model_desc& model, int bits);
 int auto_kv_switch(const flyx_load_estimate& target, uint64_t device_room);
+
+// Fix 1 Point 2 (Section 3): auto switch from the old default path's rule on
+// the same budget-fit probe layout (all weights resident). Pure, no backend
+// calls, no clocks. NEVER reads R0. Old evidence (measured) path stays OFF
+// under the new planner. Returns the switch and whether it is exact everywhere
+// (rule reaches the context limit, no low-bit copy needed).
+inline constexpr int kAutoExactFloor = 4096;
+struct AutoFitSwitch {
+  int kv_full_precision_rows = INT32_MAX;
+  bool exact_everywhere = false;
+};
+inline AutoFitSwitch auto_fit_switch(int target_ctx, int auto_from, int probe_device_positions) {
+  const int ctx = std::max(0, target_ctx);
+  const int raw = std::min(auto_from, std::max(0, probe_device_positions));
+  if (raw >= ctx) return {ctx, true};
+  int sw = (raw / kAutoExactFloor) * kAutoExactFloor;
+  if (sw < kAutoExactFloor) sw = std::min(ctx, kAutoExactFloor);
+  if (sw >= ctx) return {ctx, true};
+  return {sw, false};
+}
 
 constexpr uint64_t kCopyRoundFloor = 128ull << 20;
 
