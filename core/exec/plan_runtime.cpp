@@ -457,8 +457,8 @@ ExecutorUnitResult DefaultPlanExecutor::run(const ExecutorUnitRequest& req, Lowe
     const double wall = std::max(0.0, now_fn() - t0);
     const double ms = mv.ms > 0.0 ? mv.ms : wall;
     res.residency_calls.push_back(ExecutorResidencyCall{
-        req.plan.experts_per_layer, mv.quote_id, mv.moved_bytes, mv.moved_pages, ms,
-        (mv.valid && mv.status == plan::ApplyStatus::applied) ? 0 : 1, mv.status});
+        req.plan.experts_per_layer, mv.moved_bytes, mv.moved_pages, ms,
+        (mv.valid && mv.status == plan::ApplyStatus::applied) ? 0 : 1, mv.quote_id, mv.status});
     if (!mv.valid || mv.quote_id.empty() || mv.status != plan::ApplyStatus::applied) {
       res.ok = false;
       res.needs_rebuild = true;
@@ -525,8 +525,8 @@ ExecutorUnitResult DefaultPlanExecutor::run(const ExecutorUnitRequest& req, Lowe
     const double wall = std::max(0.0, now_fn() - t0);
     const double ms = back.ms > 0.0 ? back.ms : wall;
     res.residency_calls.push_back(ExecutorResidencyCall{
-        req.r0_experts, back.quote_id, back.moved_bytes, back.moved_pages, ms,
-        (back.valid && back.status == plan::ApplyStatus::applied) ? 0 : 1, back.status});
+        req.r0_experts, back.moved_bytes, back.moved_pages, ms,
+        (back.valid && back.status == plan::ApplyStatus::applied) ? 0 : 1, back.quote_id, back.status});
     if (!back.valid || back.quote_id.empty() || back.status != plan::ApplyStatus::applied) {
       res.ok = false;
       res.needs_rebuild = true;

@@ -249,11 +249,11 @@ struct ExecutorPassRequest {
 
 struct ExecutorResidencyCall {
   int target_experts = 0;
-  std::string quote_id;
   uint64_t bytes = 0;
   uint32_t pages = 0;
   double ms = 0.0;
   int rc = 0;
+  std::string quote_id;
   plan::ApplyStatus status = plan::ApplyStatus::applied;
 };
 

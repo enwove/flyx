@@ -4828,9 +4828,13 @@ void backlog2_kv_cache_indexing_and_split_rules() {
       g_del.on_open = [&e_fail_rebuild, &stage_kernels]() {
         e_fail_rebuild.set_speed_table_for_test(plan::SpeedTable{}, stage_kernels);
       };
+      // Step 3/4 Blocking #1: if post-open observed-alignment rebuild fails, stale pre-open
+      // PlanPrices MUST be invalidated AND Engine::load MUST refuse (never leave a loaded
+      // FLYX_USE_NEW_PLANNER engine with missing PlanPrices).
       std::string err2;
-      check(e_fail_rebuild.load(model_path, eo, &err2),
-            "Round 2 Polish #3: Engine::load succeeds when post-open prices rebuild fails (" + err2 + ")");
+      check(!e_fail_rebuild.load(model_path, eo, &err2) &&
+                err2.find("unmeasured_scope") != std::string::npos,
+            "Round 2 Polish #3: Engine::load refuses cleanly when post-open prices rebuild fails (" + err2 + ")");
       const plan::PlanPrices* stale_tbl = e_fail_rebuild.new_planner_single_plan_prices();
       check(stale_tbl == nullptr,
             "Round 2 Polish #3: failed post-open alignment rebuild invalidates stale pre-open PlanPrices");
