@@ -1292,6 +1292,242 @@ void test_section_11b_rule11_budget_and_warmup() {
   std::filesystem::remove_all(os::to_path(cdir), ec);
 }
 
+void test_section_11b_rule12_pre_open_pcie() {
+  // 1. compute_pre_open_pcie_top_bytes: max across layers of (all routed experts of a layer)
+  //    and (whole dense layer when streamed), ignoring drafter blocks.
+  {
+    std::vector<flyx_tensor_view> tviews(12);
+    std::vector<flyx_weight> weights(12);
+    for (size_t i = 0; i < 12; ++i) {
+      tviews[i].dtype = FLYX_DT_BF16;
+      tviews[i].nbytes = 0;
+      weights[i].t = &tviews[i];
+    }
+    // Layer 0 (dense): attn q/o = 16 MiB + mlp gate/up/down = 24 MiB -> 40 MiB dense.
+    tviews[0].nbytes = 16ull << 20;
+    tviews[1].nbytes = 24ull << 20;
+    // Layer 1 (MoE): attn q = 10 MiB dense, routed experts (gate_up + down) = 48 + 24 = 72 MiB.
+    tviews[2].nbytes = 10ull << 20;
+    tviews[3].nbytes = 48ull << 20;
+    tviews[4].nbytes = 24ull << 20;
+    // Drafter MTP MLP block = 100 MiB (must be excluded from target pre-open top_bytes).
+    tviews[5].nbytes = 100ull << 20;
+
+    std::vector<flyx_block> blocks(6);
+    std::memset(blocks.data(), 0, blocks.size() * sizeof(flyx_block));
+    blocks[0].kind = FLYX_BLOCK_ATTN;
+    blocks[0].attn.norm.w = -1;
+    blocks[0].attn.q_norm.w = -1;
+    blocks[0].attn.k_norm.w = -1;
+    blocks[0].attn.q = 0;
+    blocks[0].attn.k = -1;
+    blocks[0].attn.v = -1;
+    blocks[0].attn.o = -1;
+    blocks[0].attn.q_b = blocks[0].attn.k_b = blocks[0].attn.v_b = blocks[0].attn.o_b = blocks[0].attn.sinks = -1;
+
+    blocks[1].kind = FLYX_BLOCK_MLP;
+    blocks[1].mlp.norm.w = -1;
+    blocks[1].mlp.gate = 1;
+    blocks[1].mlp.up = -1;
+    blocks[1].mlp.down = -1;
+
+    blocks[2].kind = FLYX_BLOCK_ATTN;
+    blocks[2].attn.norm.w = -1;
+    blocks[2].attn.q_norm.w = -1;
+    blocks[2].attn.k_norm.w = -1;
+    blocks[2].attn.q = 2;
+    blocks[2].attn.k = -1;
+    blocks[2].attn.v = -1;
+    blocks[2].attn.o = -1;
+    blocks[2].attn.q_b = blocks[2].attn.k_b = blocks[2].attn.v_b = blocks[2].attn.o_b = blocks[2].attn.sinks = -1;
+
+    blocks[3].kind = FLYX_BLOCK_MOE;
+    blocks[3].moe.norm.w = -1;
+    blocks[3].moe.router = -1;
+    blocks[3].moe.router_bias = blocks[3].moe.router_logit_b = -1;
+    blocks[3].moe.post_conv = blocks[3].moe.res_query = -1;
+    blocks[3].moe.loop_ctrl_down = blocks[3].moe.loop_ctrl_gain = blocks[3].moe.loop_ctrl_forget = -1;
+    blocks[3].moe.shared_gate = blocks[3].moe.shared_up = blocks[3].moe.shared_down = blocks[3].moe.shared_router = -1;
+    blocks[3].moe.gate_up = 3;
+    blocks[3].moe.gate = blocks[3].moe.up = -1;
+    blocks[3].moe.down = 4;
+    blocks[3].moe.gate_b = blocks[3].moe.up_b = blocks[3].moe.down_b = -1;
+
+    blocks[4].kind = FLYX_BLOCK_MLP;
+    blocks[4].mlp.norm.w = -1;
+    blocks[4].mlp.gate = 5;
+    blocks[4].mlp.up = -1;
+    blocks[4].mlp.down = -1;
+
+    blocks[5].kind = FLYX_BLOCK_MTP;
+    blocks[5].mtp.attn = -1;
+    blocks[5].mtp.mlp = 4;
+    blocks[5].mtp.hc_attn = blocks[5].mtp.hc_ffn = blocks[5].mtp.hc_head = -1;
+
+    flyx_model_desc desc{};
+    desc.n_weights = int32_t(weights.size());
+    desc.weights = weights.data();
+    desc.n_blocks = int32_t(blocks.size());
+    desc.blocks = blocks.data();
+
+    check(exec::compute_pre_open_pcie_top_bytes(desc) == (72ull << 20),
+          "pre-open top_bytes picks MoE routed experts (72 MiB) over dense layer (40 MiB) and excludes MTP");
+
+    // Flip so Layer 0 dense (96 MiB) > Layer 1 MoE routed experts (72 MiB).
+    tviews[1].nbytes = 80ull << 20;
+    check(exec::compute_pre_open_pcie_top_bytes(desc) == (96ull << 20),
+          "pre-open top_bytes picks whole dense layer (96 MiB) when larger than MoE routed experts (72 MiB)");
+  }
+
+  // 2. Cold pre-open PCIe ladder -> persisted cache -> warm second load makes 0 measure_pcie calls,
+  //    and post-open run_startup_measurement skips already-covered PCIe points while leaving
+  //    kernel/graph/residency probes post-open.
+  {
+    const std::string cdir =
+        (std::filesystem::temp_directory_path() / "flyx_startup_rule12_preopen_test").string();
+    std::error_code ec;
+    std::filesystem::remove_all(os::to_path(cdir), ec);
+
+    int k_calls = 0, p_calls = 0, r_calls = 0, g_calls = 0;
+    auto ops = make_healthy_ops(&k_calls, &p_calls, &r_calls, &g_calls);
+    uint64_t fake_vram = 16ull << 30;
+    int probe_seq = 0;
+    ops.query_free_vram = [&]() -> uint64_t {
+      ++probe_seq;
+      // Simulate first call before (16 GiB) vs after (16 GiB - 4 MiB).
+      return (probe_seq == 1) ? fake_vram : (fake_vram - (4ull << 20));
+    };
+
+    exec::StartupMeasurementOptions opts;
+    opts.repeats = 3;
+    opts.budget_ms = 60000.0;
+    opts.cache_dir = cdir;
+    opts.cache_id = {"gpu_r12", 16ull << 30, 12, 0, 70, "drv_r12", "cuda", "bld_r12", "modelA", "none"};
+    opts.persist_on_success = true;
+    opts.measure_fused_decode = true;
+
+    const uint64_t top_b = 32ull << 20;
+    plan::SpeedTable sp_pre;
+    exec::PreOpenPcieMeasurementReport rep_cold;
+    check(exec::run_pre_open_pcie_measurement(top_b, ops, opts, &sp_pre, &rep_cold),
+          "Rule 12 cold pre-open PCIe succeeds: " + rep_cold.refusal_reason);
+    check(!rep_cold.cache_hit && rep_cold.saved_to_cache && rep_cold.scopes_measured > 0,
+          "Rule 12 cold pre-open measured ladder and saved to cache");
+    check(rep_cold.top_bytes == top_b, "Rule 12 records top_bytes");
+    check(rep_cold.free_vram_before == (16ull << 30) && rep_cold.free_vram_after == (16ull << 30) - (4ull << 20),
+          "Rule 12 records free_vram_before and free_vram_after");
+    check(k_calls == 0 && r_calls == 0 && g_calls == 0 && p_calls == rep_cold.scopes_measured,
+          "Rule 12 pre-open runs PCIe only (0 kernel/residency/graph probes)");
+
+    // Post-open run_startup_measurement on same SpeedTable must skip ALL already-covered PCIe points
+    // (including non-power-of-2 sizes like 6.25 MiB and 18.5 MiB inside [4096, 32 MiB] and fused_decode)
+    // while running kernel/graph/residency probes post-open.
+    const int pre_p_calls = p_calls;
+    const auto baked = make_baked(4);
+    const auto cands = make_candidates();
+    const exec::TransferProbeSizes t_sizes{6.25 * 1024.0 * 1024.0, 18.5 * 1024.0 * 1024.0, 32.0 * 1024.0 * 1024.0,
+                                           4096.0};
+    const exec::ResidencyProbeSizes r_sizes{256.0 * 1024.0, 4.0 * 1024.0 * 1024.0, 256.0 * 1024.0,
+                                            4.0 * 1024.0 * 1024.0};
+    const auto sc = exec::collect_scopes_to_measure(baked, cands, test_layer_work, 4, 256, plan::PassDtypes{},
+                                                    t_sizes, r_sizes, true);
+    exec::StartupMeasurementReport post_rep;
+    check(exec::run_startup_measurement(sc, ops, opts, &sp_pre, &post_rep),
+          "post-open startup measurement succeeds after pre-open: " + post_rep.refusal_reason);
+    check(p_calls == pre_p_calls,
+          "post-open run_startup_measurement issues 0 PCIe probes when pre-open covers up to top_bytes");
+    check(k_calls > 0 && r_calls > 0 && g_calls > 0,
+          "kernel, residency, and graph capture probes still execute strictly post-open");
+
+    // Second load with another model whose top_bytes <= 32 MiB hits cache and makes 0 measure_pcie calls!
+    int p_calls_warm = 0;
+    auto ops_warm = make_healthy_ops(nullptr, &p_calls_warm, nullptr, nullptr);
+    plan::SpeedTable sp_warm;
+    exec::PreOpenPcieMeasurementReport rep_warm;
+    opts.cache_id.model_id = "modelB";
+    check(exec::run_pre_open_pcie_measurement(24ull << 20, ops_warm, opts, &sp_warm, &rep_warm),
+          "Rule 12 warm pre-open PCIe succeeds: " + rep_warm.refusal_reason);
+    check(rep_warm.cache_hit && rep_warm.scopes_measured == 0 && p_calls_warm == 0,
+          "Rule 12 warm pre-open makes 0 startup_measure_pcie calls when cache covers top_bytes");
+
+    std::filesystem::remove_all(os::to_path(cdir), ec);
+  }
+
+  // 3. Rule 11 stop rule on pre-open increasing byte ladder:
+  //    < 0.5 s -> repeats=3 (1+3), >= 0.5 s -> repeats=2 (0+2), > 1.0 s -> stop & record scopes_skipped_for_budget.
+  {
+    std::vector<std::tuple<interfaces::WorkStage::Device, plan::HostMemoryClass, uint64_t, int>> pcie_calls;
+    exec::StartupProbeOps ops = make_healthy_ops(nullptr, nullptr, nullptr, nullptr);
+    ops.measure_pcie = [&](interfaces::WorkStage::Device dir, plan::HostMemoryClass mc, double bytes, int repeats) {
+      pcie_calls.emplace_back(dir, mc, static_cast<uint64_t>(bytes), repeats);
+      exec::ProbePointResult r;
+      r.ok = true;
+      r.sample_count = std::max(2, repeats);
+      // 15 ms per MiB: 16 MiB = 240 ms, 32 MiB = 480 ms (<500ms -> 1+3), 64 MiB = 960 ms (>=500ms -> 0+2),
+      // 128 MiB -> est 1920 ms > 1000 ms -> STOP!
+      const double t = 0.01 + 15.0 * (bytes / double(1ull << 20));
+      r.min_ms = t;
+      r.max_ms = t * 1.02;
+      r.measured_bytes = bytes;
+      return r;
+    };
+    exec::StartupMeasurementOptions opts;
+    opts.repeats = 3;
+    opts.budget_ms = 60000.0;
+    plan::SpeedTable sp_r11;
+    exec::PreOpenPcieMeasurementReport rep_r11;
+    check(exec::run_pre_open_pcie_measurement(128ull << 20, ops, opts, &sp_r11, &rep_r11),
+          "Rule 11 on pre-open PCIe ladder succeeds when stopping at > 1 s: " + rep_r11.refusal_reason);
+    check(rep_r11.scopes_skipped_for_budget.size() == 4,
+          "Rule 11 records all 4 stopped transfer classes in scopes_skipped_for_budget");
+    bool saw_64m_2rep = false;
+    bool saw_128m_probed = false;
+    for (const auto& [d, mc, b, rep] : pcie_calls) {
+      if (b == (64ull << 20) && rep == 2) saw_64m_2rep = true;
+      if (b == (128ull << 20)) saw_128m_probed = true;
+    }
+    check(saw_64m_2rep, "Rule 11 >= 0.5 s transfer at 64 MiB uses 0+2 (repeats=2)");
+    check(!saw_128m_probed, "Rule 11 > 1.0 s stops before probing 128 MiB");
+  }
+
+  // 4. Post-open VRAM skip records shortage bytes in scopes_skipped_for_vram.
+  {
+    const auto baked = make_baked(2);
+    const auto cands = make_candidates();
+    const exec::TransferProbeSizes t_sizes{4096.0, 65536.0, 262144.0};
+    const exec::ResidencyProbeSizes r_sizes{65536.0, 262144.0, 65536.0, 262144.0};
+    const auto sc = exec::collect_scopes_to_measure(baked, cands, test_layer_work, 8, 64, plan::PassDtypes{},
+                                                    t_sizes, r_sizes, false);
+    auto ops_v = make_healthy_ops(nullptr, nullptr, nullptr, nullptr);
+    ops_v.measure_kernel = [](const plan::KernelScope&, int rows, int, int repeats, uint64_t) {
+      exec::ProbePointResult r;
+      if (rows >= 8) {
+        r.vram_skipped = true;
+        r.vram_shortage_bytes = 74ull << 20;
+        r.error = "out of GPU memory: 202.0 MiB asked, 896 MiB free, of which flyx keeps 768 MiB";
+        return r;
+      }
+      r.ok = true;
+      r.sample_count = repeats;
+      r.min_ms = 0.1 * rows;
+      r.max_ms = 0.105 * rows;
+      return r;
+    };
+    exec::StartupMeasurementOptions ov;
+    ov.repeats = 3;
+    ov.allow_vram_skip_wide = true;
+    plan::SpeedTable sp_v;
+    exec::StartupMeasurementReport rep_v;
+    check(exec::run_startup_measurement(sc, ops_v, ov, &sp_v, &rep_v),
+          "post-open VRAM skip with allow_vram_skip_wide succeeds");
+    bool saw_short = false;
+    for (const auto& s : rep_v.scopes_skipped_for_vram) {
+      if (s.find("short_bytes=" + std::to_string(74ull << 20)) != std::string::npos) saw_short = true;
+    }
+    check(saw_short, "post-open scopes_skipped_for_vram records shortage bytes");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1302,5 +1538,6 @@ int main() {
   test_section5_r5_measurements_and_non_extrapolation();
   test_one_stage_one_axis_and_per_model_cache();
   test_section_11b_rule11_budget_and_warmup();
+  test_section_11b_rule12_pre_open_pcie();
   return flyx::test::finish("startup_measurement_test");
 }

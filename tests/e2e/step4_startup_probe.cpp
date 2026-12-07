@@ -802,6 +802,53 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
 
   std::printf("=== Step 4 Dry Run: %s (spec=%s kv_method=%s backend_options='%s') ===\n",
               model_path.c_str(), speculative ? "on" : "off", eo.kv_method.c_str(), eo.backend_options.c_str());
+
+  // Section 11b Rule 12: run model-independent pre-open PCIe measurement BEFORE weight upload.
+  uint64_t pre_top_bytes = 0;
+  plan::SpeedTable cold_speed;
+  exec::PreOpenPcieMeasurementReport pre_rep;
+  bool pre_ran = false;
+  {
+    std::unique_ptr<os::DynLib> pre_lib;
+    const flyx_backend_api* pre_api = nullptr;
+    flyx_device_info pre_dev{};
+    std::string pre_err;
+    if (open_backend(eo, &pre_lib, &pre_api, &pre_dev, &pre_err) && pre_api &&
+        flyx_backend_has_startup_probe(pre_api)) {
+      ModelFile pre_file;
+      if (pre_file.open(model_path, &pre_err)) {
+        interfaces::ModelOptions pre_mo;
+        pre_mo.drafter = speculative ? eo.drafter : "none";
+        pre_mo.speculative = speculative;
+        pre_mo.fp4_inputs = pre_dev.fp4_inputs != 0;
+        if (auto pre_model = interfaces::open_model(pre_file, pre_mo, &pre_err)) {
+          pre_top_bytes = exec::compute_pre_open_pcie_top_bytes(pre_model->desc());
+          exec::StartupProbeOps pre_ops = exec::make_backend_startup_probe_ops(pre_api);
+          exec::StartupMeasurementOptions pre_opts;
+          pre_opts.repeats = 3;
+          pre_opts.budget_ms = 240000.0;
+          pre_opts.cache_dir = cache_dir;
+          pre_opts.persist_on_success = true;
+          pre_opts.allow_vram_skip_wide = true;
+          pre_opts.cache_id.gpu_name = pre_dev.name;
+          pre_opts.cache_id.mem_total = pre_dev.mem_total;
+          pre_opts.cache_id.sm_major = pre_dev.sm_major;
+          pre_opts.cache_id.sm_minor = pre_dev.sm_minor;
+          pre_opts.cache_id.sm_count = pre_dev.sm_count;
+          pre_opts.cache_id.driver_version = "win_cuda13";
+          pre_opts.cache_id.backend_name = pre_api->name ? pre_api->name : "cuda";
+          pre_opts.cache_id.backend_build = build_stamp();
+          pre_opts.cache_id.model_id = std::filesystem::path(model_path).filename().string();
+          if (!exec::run_pre_open_pcie_measurement(pre_top_bytes, pre_ops, pre_opts, &cold_speed, &pre_rep)) {
+            std::fprintf(stderr, "Pre-open PCIe measurement FAILED: %s\n", pre_rep.refusal_reason.c_str());
+            return 1;
+          }
+          pre_ran = true;
+        }
+      }
+    }
+  }
+
   std::string err;
   auto engine = std::make_unique<Engine>();
   if (!engine->load(model_path, eo, &err)) {
@@ -1186,10 +1233,13 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
   w_max = admitted_w_max;
 
   exec::TransferProbeSizes t_sizes;
-  t_sizes.tiny_activation_bytes = 4096.0;
+  t_sizes.tiny_activation_bytes =
+      pre_top_bytes > 0 ? std::min(4096.0, double(pre_top_bytes)) : 4096.0;
   t_sizes.single_expert_bytes = single_expert_bytes > 0 ? single_expert_bytes : (4.0 * 1024.0 * 1024.0);
   t_sizes.single_layer_bytes = single_layer_bytes > 0 ? single_layer_bytes : (32.0 * 1024.0 * 1024.0);
-  t_sizes.max_batch_bytes = std::max(t_sizes.single_layer_bytes * 2.0, 64.0 * 1024.0 * 1024.0);
+  t_sizes.max_batch_bytes = pre_top_bytes > 0
+                                ? std::max(t_sizes.single_layer_bytes, double(pre_top_bytes))
+                                : std::max(t_sizes.single_layer_bytes * 2.0, 64.0 * 1024.0 * 1024.0);
 
   exec::ResidencyProbeSizes r_sizes;
   if (max_experts_any > 0 && gpu_experts > 0 && api->set_expert_residency) {
@@ -1311,7 +1361,6 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
 
   if (ops.measure_event_overhead) (void)ops.measure_event_overhead(10);
 
-  plan::SpeedTable cold_speed;
   exec::StartupMeasurementReport cold_rep;
   const bool cold_ok = exec::run_startup_measurement(scopes, ops, opts, &cold_speed, &cold_rep);
   if (!cold_ok) {
@@ -1442,6 +1491,22 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
   fused_domain.plain_mode = !use_compiled;
 
   if (auto* tw = engine->plan_trace_writer()) {
+    if (pre_ran) {
+      exec::PreOpenPcieTraceRecord pre_trec;
+      pre_trec.free_vram_before = pre_rep.free_vram_before;
+      pre_trec.free_vram_after = pre_rep.free_vram_after;
+      pre_trec.free_vram_delta =
+          static_cast<int64_t>(pre_rep.free_vram_after) - static_cast<int64_t>(pre_rep.free_vram_before);
+      pre_trec.elapsed_ms = pre_rep.elapsed_ms;
+      pre_trec.cache_hit = pre_rep.cache_hit;
+      pre_trec.top_bytes = pre_rep.top_bytes;
+      pre_trec.scopes_measured = pre_rep.scopes_measured;
+      for (const auto& bss : pre_rep.scopes_skipped_for_budget) {
+        pre_trec.scopes_skipped_for_budget.push_back(bss.scope_label);
+      }
+      pre_trec.scopes_skipped_for_vram = pre_rep.scopes_skipped_for_vram;
+      tw->write_pre_open_pcie(pre_trec);
+    }
     exec::StartupTraceRecord st_rec;
     st_rec.startup_measurement_ms = cold_rep.startup_measurement_ms;
     st_rec.cache_hit = cold_rep.loaded_from_cache;

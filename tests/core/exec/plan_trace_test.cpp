@@ -1216,10 +1216,411 @@ void test_post_open_filter_and_trace_provenance() {
   }
 }
 
+struct PreOpenOrderingDelegate {
+  const flyx_backend_api* base = nullptr;
+  flyx_backend_api api{};
+  uint64_t mem_total = 16ull << 30;
+  uint64_t mem_used = 32ull << 20;
+  uint64_t pinned_room = 16ull << 30;
+  int seq = 0;
+  int pcie_calls = 0;
+  int post_open_pcie_calls = 0;
+  int open_calls = 0;
+  int stage_calls = 0;
+  int graph_calls = 0;
+  int last_pcie_seq = -1;
+  int first_open_seq = -1;
+  int first_stage_seq = -1;
+  int first_graph_seq = -1;
+  uint64_t admitted_free_vram = 0;
+  uint64_t admitted_pinned_room = 0;
+  uint64_t open_pinned_room = 0;
+  int gpu_layers = 1;
+  int gpu_experts = 4;
+  uint64_t epoch = 10;
+  std::vector<int32_t> block_kinds;
+};
+
+PreOpenOrderingDelegate g_pre_del;
+
+const flyx_backend_api* pre_del_entry() { return &g_pre_del.api; }
+
+void test_pre_open_pcie_engine_ordering_and_cache() {
+  const fs::path tmp_dir = fs::temp_directory_path() / "flyx-pre-open-pcie-engine-test";
+  std::error_code ec;
+  fs::remove_all(tmp_dir, ec);
+  fs::create_directories(tmp_dir, ec);
+  struct Cleanup {
+    fs::path dir;
+    ~Cleanup() {
+      std::error_code e;
+      fs::remove_all(dir, e);
+    }
+  } cleanup{tmp_dir};
+
+  const fs::path strata_dir = tmp_dir / "strata";
+  fs::create_directories(strata_dir, ec);
+  ScopedEnv strata_guard(env::kStrataProfileDir, strata_dir.string().c_str());
+
+  const std::string moe_path = (tmp_dir / "tiny_moe.flyx").string();
+  check(flyx::testing::write_file(moe_path, build_tiny_moe_flyx()), "pre-open test: write tiny MoE .flyx");
+
+  EngineOptions probe_eo;
+  probe_eo.backend = "cpu_ref";
+  std::unique_ptr<os::DynLib> lib;
+  const flyx_backend_api* cpu_api = nullptr;
+  flyx_device_info dinfo{};
+  std::string perr;
+  check(open_backend(probe_eo, &lib, &cpu_api, &dinfo, &perr) && cpu_api != nullptr,
+        "pre-open test: open cpu_ref delegate (" + perr + ")");
+  if (!cpu_api) return;
+  register_builtin_backend("test-preopen-pcie-probe", pre_del_entry);
+
+  auto setup_delegate = [&](uint64_t init_used, uint64_t init_pinned) {
+    g_pre_del = PreOpenOrderingDelegate{};
+    g_pre_del.base = cpu_api;
+    g_pre_del.api = *cpu_api;
+    g_pre_del.api.abi_version = std::max(uint32_t{90}, cpu_api->abi_version);
+    g_pre_del.api.struct_size = sizeof(flyx_backend_api);
+    g_pre_del.api.name = "test-preopen-pcie-probe";
+    g_pre_del.mem_used = init_used;
+    g_pre_del.pinned_room = init_pinned;
+
+    g_pre_del.api.probe = [](flyx_device_info* out) -> int {
+      const int rc = g_pre_del.base->probe(out);
+      if (rc != 0) return rc;
+      out->mem_total = g_pre_del.mem_total;
+      out->mem_free = g_pre_del.mem_total - g_pre_del.mem_used;
+      out->reserve_floor = 0;
+      return 0;
+    };
+    g_pre_del.api.device_stats = [](flyx_device_stats* out) -> int {
+      *out = {};
+      out->mem_total = g_pre_del.mem_total;
+      out->mem_used = g_pre_del.mem_used;
+      return 0;
+    };
+    g_pre_del.api.free_pinned_ram_bytes = [](uint64_t* out_room) -> int {
+      *out_room = g_pre_del.pinned_room;
+      return 0;
+    };
+    // Keep weights small (~300 KiB total) so raw tensor sizes aren't inflated past pre-open top_bytes.
+    g_pre_del.api.estimate_load = [](const flyx_model_desc*, const flyx_open_options* oo, uint64_t, uint64_t,
+                                       flyx_load_estimate* out) -> int {
+      *out = {};
+      const int gl = oo ? flyx_decode_cap(oo->gpu_layers_plus_one) : 1;
+      const int ge = oo ? flyx_decode_cap(oo->gpu_experts_plus_one) : 4;
+      out->dense_layers = 1;
+      out->experts_per_layer = 8;
+      out->weights_bytes = (gl > 0 ? (64ull << 10) : 0) + uint64_t(std::max(0, ge)) * (32ull << 10);
+      out->offload_pinned_bytes = (gl == 0 ? (64ull << 10) : 0) + uint64_t(std::max(0, 8 - ge)) * (32ull << 10);
+      out->session_bytes = 256ull << 10;
+      out->prefill_fixed_bytes = 256ull << 10;
+      out->prefill_row_bytes = 1024;
+      return 0;
+    };
+    g_pre_del.api.estimate_load_layout = [](const flyx_model_desc*, const flyx_open_layout_options* lo, uint64_t,
+                                              uint64_t, flyx_load_estimate* out,
+                                              flyx_dense_stream_estimate* dense) -> int {
+      *out = {};
+      *dense = {};
+      const int gl = flyx_decode_cap(lo->open.gpu_layers_plus_one);
+      const int ge = lo->n_layer_gpu_experts > 0 ? lo->layer_gpu_experts[0] : 4;
+      out->dense_layers = 1;
+      out->experts_per_layer = 8;
+      out->weights_bytes = (gl > 0 ? (64ull << 10) : 0) + uint64_t(std::max(0, ge)) * (32ull << 10);
+      dense->pinned_weight_bytes = (gl == 0 ? (64ull << 10) : 0);
+      out->offload_pinned_bytes = dense->pinned_weight_bytes + uint64_t(std::max(0, 8 - ge)) * (32ull << 10);
+      out->session_bytes = 256ull << 10;
+      out->prefill_fixed_bytes = 256ull << 10;
+      out->prefill_row_bytes = 1024;
+      return 0;
+    };
+    g_pre_del.api.estimate_load_layout_with_pinned_room = [](const flyx_model_desc* d,
+                                                               const flyx_open_layout_options* lo, uint64_t fv,
+                                                               uint64_t tv, uint64_t pinned_room,
+                                                               flyx_load_estimate* out,
+                                                               flyx_dense_stream_estimate* dense) -> int {
+      g_pre_del.admitted_free_vram = fv;
+      g_pre_del.admitted_pinned_room = pinned_room;
+      return g_pre_del.api.estimate_load_layout(d, lo, fv, tv, out, dense);
+    };
+    g_pre_del.api.open_layout = [](const flyx_model_desc* d, const flyx_open_layout_options* lo,
+                                     flyx_bmodel** out) -> int {
+      ++g_pre_del.seq;
+      if (g_pre_del.first_open_seq < 0) g_pre_del.first_open_seq = g_pre_del.seq;
+      ++g_pre_del.open_calls;
+      g_pre_del.gpu_layers = flyx_decode_cap(lo->open.gpu_layers_plus_one);
+      g_pre_del.gpu_experts = lo->n_layer_gpu_experts > 0 ? lo->layer_gpu_experts[0] : 4;
+      g_pre_del.block_kinds.clear();
+      if (d && d->blocks) {
+        for (int32_t bi = 0; bi < d->n_blocks; ++bi) g_pre_del.block_kinds.push_back(d->blocks[bi].kind);
+      }
+      ++g_pre_del.epoch;
+      return g_pre_del.base->open(d, &lo->open, out);
+    };
+    g_pre_del.api.open_layout_with_pinned_room = [](const flyx_model_desc* d, const flyx_open_layout_options* lo,
+                                                       uint64_t pinned_room, flyx_bmodel** out) -> int {
+      g_pre_del.open_pinned_room = pinned_room;
+      return g_pre_del.api.open_layout(d, lo, out);
+    };
+    g_pre_del.api.opened_expert_split = [](flyx_bmodel*, int32_t* out, uint32_t count) -> int {
+      if (count != 1) return -1;
+      out[0] = g_pre_del.gpu_experts;
+      return 0;
+    };
+    g_pre_del.api.opened_placement = [](flyx_bmodel*, flyx_opened_placement* out) -> int {
+      *out = {};
+      out->gpu_layers = g_pre_del.gpu_layers;
+      out->gpu_experts_per_layer = g_pre_del.gpu_experts;
+      out->prefill_order = FLYX_OBSERVED_ORDER_PASS_BY_PASS;
+      out->cold_path = FLYX_OBSERVED_COLD_GPU_READS_RAM;
+      out->device_weight_bytes = (64ull << 10) + uint64_t(g_pre_del.gpu_experts) * (32ull << 10);
+      out->placement_epoch = g_pre_del.epoch;
+      return 0;
+    };
+    g_pre_del.api.memory = [](flyx_bmodel*, flyx_memory_info* out) -> int {
+      *out = {};
+      out->total = g_pre_del.mem_total;
+      out->weights = (64ull << 10) + uint64_t(g_pre_del.gpu_experts) * (32ull << 10);
+      out->workspace = 64ull << 10;
+      const uint64_t used = g_pre_del.mem_used + out->weights + out->workspace;
+      out->free = g_pre_del.mem_total > used ? g_pre_del.mem_total - used : 0;
+      return 0;
+    };
+    g_pre_del.api.seq_size = [](flyx_bmodel*, const flyx_seq_layout* lay, flyx_seq_size* out) -> int {
+      *out = {};
+      out->device = 256ull << 10;
+      out->device_positions = lay ? lay->device_positions : 128;
+      out->strata_from = lay ? lay->strata_from : 128;
+      return 0;
+    };
+    g_pre_del.api.startup_query_switches = [](flyx_bmodel*, flyx_startup_switch_info* out) -> int {
+      *out = {};
+      out->moe_prefill_min_rows = 8;
+      out->gdn_round_max_rows = 16;
+      return 0;
+    };
+    g_pre_del.api.startup_measure_event_overhead = [](int32_t repeats, flyx_startup_point_result* out) -> int {
+      *out = {};
+      out->ok = 1;
+      out->min_ms = 0.002;
+      out->max_ms = 0.003;
+      out->sample_count = std::max(1, repeats);
+      return 0;
+    };
+    g_pre_del.api.startup_measure_pcie = [](int32_t, int32_t, uint64_t bytes, int32_t repeats,
+                                              flyx_startup_point_result* out) -> int {
+      ++g_pre_del.seq;
+      g_pre_del.last_pcie_seq = g_pre_del.seq;
+      ++g_pre_del.pcie_calls;
+      if (g_pre_del.open_calls > 0) ++g_pre_del.post_open_pcie_calls;
+      // Simulate VRAM & pinned RAM shift caused by PCIe probe context/buffers so Engine must re-read after.
+      g_pre_del.mem_used = 64ull << 20;
+      g_pre_del.pinned_room = 15ull << 30;
+      *out = {};
+      out->ok = 1;
+      out->min_ms = 0.01 + double(bytes) / 2e7;
+      out->max_ms = out->min_ms * 1.05;
+      out->sample_count = std::max(1, repeats);
+      return 0;
+    };
+    g_pre_del.api.startup_measure_stages = [](flyx_bmodel*, const flyx_startup_stage_req* req,
+                                                flyx_startup_stages_result* out) -> int {
+      ++g_pre_del.seq;
+      if (g_pre_del.first_stage_seq < 0) g_pre_del.first_stage_seq = g_pre_del.seq;
+      ++g_pre_del.stage_calls;
+      *out = {};
+      if (!req) return -1;
+      const double r = double(std::max(1, req->rows));
+      const double c = double(std::max(0, req->context_pos));
+      const int reps = std::max(1, req->repeats);
+      const int32_t bkind =
+          (req->block_index >= 0 && size_t(req->block_index) < g_pre_del.block_kinds.size())
+              ? g_pre_del.block_kinds[size_t(req->block_index)]
+              : -1;
+      std::vector<const char*> ids;
+      if (bkind == FLYX_BLOCK_ATTN || bkind == FLYX_BLOCK_REL_ATTN) {
+        ids = {"attn_qkv", "attn_gpu", "attn_gpu_decode", "attn_gpu_prefill", "attn_o"};
+      } else if (req->bypass_cold_cpu == 2) {
+        ids = {"moe_merge"};
+      } else if (req->bypass_cold_cpu == 3) {
+        ids = {"moe_gpu_act"};
+      } else if (req->bypass_cold_cpu >= 10) {
+        ids = {"moe_gpu"};
+      } else {
+        ids = {"moe_router", "moe_router_decode", "moe_router_prefill", "moe_gpu", "moe_gpu_decode",
+               "moe_gpu_prefill", "moe_shared", "moe_merge", "moe_gpu_act"};
+      }
+      out->ok = 1;
+      out->sample_count = reps;
+      out->event_overhead_ms = 0.002;
+      double sum_min = 0.0;
+      for (const char* sid : ids) {
+        if (out->n_stages >= 16) break;
+        auto& st = out->stages[out->n_stages++];
+        std::snprintf(st.stage_id, sizeof(st.stage_id), "%s", sid);
+        st.min_ms = 0.05 * r + 0.0005 * c;
+        st.max_ms = st.min_ms * 1.05;
+        st.sample_count = reps;
+        sum_min += st.min_ms;
+      }
+      out->block_min_ms = out->sum_min_ms = sum_min;
+      out->block_max_ms = out->sum_max_ms = sum_min * 1.05;
+      return 0;
+    };
+    g_pre_del.api.startup_measure_cpu_moe = [](flyx_bmodel*, int32_t, int32_t rows, int32_t, int32_t repeats,
+                                                 flyx_startup_point_result* out) -> int {
+      *out = {};
+      out->ok = 1;
+      out->min_ms = 0.2 * double(std::max(1, rows));
+      out->max_ms = out->min_ms * 1.05;
+      out->sample_count = std::max(1, repeats);
+      return 0;
+    };
+    g_pre_del.api.startup_measure_graph_capture = [](flyx_bmodel*, int32_t repeats,
+                                                       flyx_startup_point_result* out) -> int {
+      ++g_pre_del.seq;
+      if (g_pre_del.first_graph_seq < 0) g_pre_del.first_graph_seq = g_pre_del.seq;
+      ++g_pre_del.graph_calls;
+      *out = {};
+      out->ok = 1;
+      out->min_ms = 0.5;
+      out->max_ms = 0.6;
+      out->sample_count = std::max(1, repeats);
+      return 0;
+    };
+    g_pre_del.api.startup_measure_concurrent_ram = [](int32_t, uint64_t bytes, int32_t cpu_threads, int32_t repeats,
+                                                        flyx_startup_concurrent_ram_result* out) -> int {
+      *out = {};
+      out->ok = 1;
+      out->sample_count = std::max(1, repeats);
+      out->cpu_threads = cpu_threads;
+      out->probe_bytes = bytes;
+      const double b_ms = 0.02 + double(bytes) / 1e7;
+      out->cpu_solo_ms = 0.2;
+      out->dma_h2d_solo_ms = b_ms;
+      out->dma_d2h_solo_ms = b_ms;
+      out->concurrent_cpu_h2d_cpu_ms = 0.25;
+      out->concurrent_cpu_h2d_dma_ms = b_ms * 1.1;
+      out->concurrent_cpu_d2h_cpu_ms = 0.25;
+      out->concurrent_cpu_d2h_dma_ms = b_ms * 1.1;
+      out->concurrent_h2d_d2h_h2d_ms = b_ms * 1.1;
+      out->concurrent_h2d_d2h_d2h_ms = b_ms * 1.1;
+      return 0;
+    };
+  };
+
+  EngineOptions eo;
+  eo.backend = "test-preopen-pcie-probe";
+  eo.max_ctx = 128;
+  eo.ctx_given = true;
+  eo.gpu_layers = 1;
+  eo.gpu_experts = 4;
+  eo.prefill_chunk = 32;
+  eo.speculative = false;
+  eo.ram_reserve = 0;
+  eo.vram_reserve = 0;
+
+  // 1. Default-OFF: FLYX_USE_NEW_PLANNER=0 NEVER runs pre-open PCIe measurement.
+  {
+    setup_delegate(32ull << 20, 16ull << 30);
+    ScopedEnv off_guard(env::kUseNewPlanner, "0");
+    Engine e;
+    std::string err;
+    (void)e.load(moe_path, eo, &err);
+    check(g_pre_del.pcie_calls == 0, "FLYX_USE_NEW_PLANNER=0 never calls startup_measure_pcie");
+  }
+
+  // 2. FLYX_USE_NEW_PLANNER=1 (cold): runs pre-open PCIe strictly BEFORE open(),
+  //    re-reads live free VRAM & pinned RAM AFTER pre-open for open() admission,
+  //    skips post-open PCIe re-probing, and emits pre_open_pcie_measurement in --plan-trace.
+  const fs::path cold_trace = tmp_dir / "cold_preopen.jsonl";
+  std::remove(cold_trace.string().c_str());
+  {
+    setup_delegate(32ull << 20, 16ull << 30);
+    ScopedEnv on_guard(env::kUseNewPlanner, "1");
+    eo.plan_trace_path = cold_trace.string();
+    Engine e;
+    std::string err;
+    const bool loaded = e.load(moe_path, eo, &err);
+    check(loaded, "Rule 12 cold Engine::load succeeds (" + err + ")");
+    check(g_pre_del.pcie_calls > 0, "Rule 12 cold load probes PCIe");
+    check(g_pre_del.post_open_pcie_calls == 0, "Rule 12 post-open run_startup_measurement makes 0 PCIe calls");
+    check(g_pre_del.last_pcie_seq >= 0 && g_pre_del.first_open_seq > g_pre_del.last_pcie_seq,
+          "Rule 12 pre-open PCIe finishes strictly BEFORE open()");
+    check(g_pre_del.first_stage_seq > g_pre_del.first_open_seq &&
+              g_pre_del.first_graph_seq > g_pre_del.first_open_seq,
+          "Rule 12 kernel and graph-capture probes stay strictly AFTER open()");
+    check(g_pre_del.admitted_free_vram == g_pre_del.mem_total - (64ull << 20),
+          "Rule 12 open() admission reads live free VRAM AFTER pre-open PCIe returns");
+    check(g_pre_del.admitted_pinned_room == (15ull << 30) && g_pre_del.open_pinned_room == (15ull << 30),
+          "Rule 12 open() admission reads live free pinned RAM AFTER pre-open PCIe returns");
+
+    std::ifstream tf(cold_trace);
+    int pre_idx = -1, open_idx = -1, idx = 0;
+    bool pre_ok = false;
+    std::string tline;
+    while (std::getline(tf, tline)) {
+      if (tline.empty()) continue;
+      const json j = json::parse(tline);
+      const std::string t = j.at("type").get<std::string>();
+      if (t == "pre_open_pcie_measurement") {
+        pre_idx = idx;
+        const uint64_t vb = j.at("free_vram_before").get<uint64_t>();
+        const uint64_t va = j.at("free_vram_after").get<uint64_t>();
+        const int64_t vd = j.at("free_vram_delta").get<int64_t>();
+        pre_ok = (vb == g_pre_del.mem_total - (32ull << 20)) &&
+                 (va == g_pre_del.mem_total - (64ull << 20)) &&
+                 (vd == static_cast<int64_t>(va) - static_cast<int64_t>(vb)) &&
+                 (j.at("cache_hit").get<bool>() == false) &&
+                 (j.at("top_bytes").get<uint64_t>() > 0) &&
+                 (j.at("scopes_measured").get<int>() == g_pre_del.pcie_calls) &&
+                 j.at("scopes_skipped_for_budget").is_array() &&
+                 j.at("scopes_skipped_for_vram").is_array();
+      } else if (t == "opened_placement") {
+        open_idx = idx;
+      }
+      ++idx;
+    }
+    check(pre_ok && pre_idx >= 0 && open_idx > pre_idx,
+          "Rule 12 cold --plan-trace emits pre_open_pcie_measurement with before/after/delta before opened_placement");
+  }
+
+  // 3. Second load with same cache: 0 startup_measure_pcie calls (cache_hit = true).
+  const fs::path warm_trace = tmp_dir / "warm_preopen.jsonl";
+  std::remove(warm_trace.string().c_str());
+  {
+    setup_delegate(32ull << 20, 16ull << 30);
+    ScopedEnv on_guard(env::kUseNewPlanner, "1");
+    eo.plan_trace_path = warm_trace.string();
+    Engine e;
+    std::string err;
+    const bool loaded = e.load(moe_path, eo, &err);
+    check(loaded, "Rule 12 warm Engine::load succeeds (" + err + ")");
+    check(g_pre_del.pcie_calls == 0, "Rule 12 warm second load issues 0 startup_measure_pcie calls");
+
+    std::ifstream tf(warm_trace);
+    bool warm_pre_ok = false;
+    std::string tline;
+    while (std::getline(tf, tline)) {
+      if (tline.empty()) continue;
+      const json j = json::parse(tline);
+      if (j.at("type").get<std::string>() == "pre_open_pcie_measurement") {
+        warm_pre_ok = (j.at("cache_hit").get<bool>() == true) &&
+                      (j.at("scopes_measured").get<int>() == 0) &&
+                      (j.at("top_bytes").get<uint64_t>() > 0);
+      }
+    }
+    check(warm_pre_ok, "Rule 12 warm --plan-trace records cache_hit=true and scopes_measured=0");
+  }
+}
+
 }  // namespace
 
 int main() {
   real_load_trace_success_and_off();
   test_post_open_filter_and_trace_provenance();
+  test_pre_open_pcie_engine_ordering_and_cache();
   return flyx::test::finish("plan_trace_test");
 }

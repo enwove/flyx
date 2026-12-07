@@ -186,6 +186,7 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
 struct ProbePointResult {
   bool ok = false;
   bool vram_skipped = false;
+  uint64_t vram_shortage_bytes = 0;
   double min_ms = 0;
   double max_ms = 0;
   double measured_bytes = 0;     // actual hardware bytes moved (e.g. from flyx_residency_cost)
@@ -207,6 +208,7 @@ struct BlockStageSample {
   };
   bool ok = false;
   bool vram_skipped = false;
+  uint64_t vram_shortage_bytes = 0;
   bool crossed_kv_boundary = false;
   double block_min_ms = 0;
   double block_max_ms = 0;
@@ -407,6 +409,42 @@ struct StartupMeasurementReport {
   bool saved_to_cache = false;
   bool budget_exhausted = false;
 };
+
+struct PreOpenPcieMeasurementReport {
+  bool ok = false;
+  std::string refusal_reason;
+  uint64_t top_bytes = 0;
+  uint64_t free_vram_before = 0;
+  uint64_t free_vram_after = 0;
+  double elapsed_ms = 0.0;
+  bool cache_hit = false;
+  bool loaded_from_cache = false;
+  bool saved_to_cache = false;
+  int scopes_measured = 0;
+  int scopes_reused_from_cache = 0;
+  bool budget_exhausted = false;
+  std::vector<BudgetSkippedScope> scopes_skipped_for_budget;
+  std::vector<std::string> scopes_skipped_for_vram;
+};
+
+// Section 11b Rule 12: computes the top of the pre-open PCIe byte ladder from
+// the model description known before open(): maximum across target layers of
+// (all routed experts of that layer) and (the whole dense layer when streamed).
+uint64_t compute_pre_open_pcie_top_bytes(const flyx_model_desc& desc);
+
+// Builds the increasing PCIe byte ladder up to `top_bytes`.
+std::vector<uint64_t> build_pre_open_pcie_ladder(uint64_t top_bytes);
+
+// Section 11b Rule 12: measures the model-independent PCIe transfer ladder
+// ({pcie_h2d, pcie_d2h} x {pinned, pageable}) up to `top_bytes` before open()
+// uploads weights. Loads any existing GPU+ABI startup cache first; if all 4
+// transfer classes already cover up to `top_bytes`, measures nothing
+// (cache_hit = true, 0 calls to measure_pcie). Applies Rule 11 duration
+// sampling (< 0.5 s: 1+3, >= 0.5 s: 0+2) and > 1.0 s stop rule, merges into
+// `speed`, and persists to the startup cache.
+bool run_pre_open_pcie_measurement(uint64_t top_bytes, const StartupProbeOps& ops,
+                                   const StartupMeasurementOptions& opts, plan::SpeedTable* speed,
+                                   PreOpenPcieMeasurementReport* report);
 
 // Runs startup measurement (or incremental load + missing-only measurement) and
 // validates that every required scope in `scopes` is present with >= 3 samples

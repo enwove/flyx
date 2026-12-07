@@ -29,6 +29,18 @@ struct SpeedSeriesTraceRecord {
   double bound_ms = 0.0;
 };
 
+struct PreOpenPcieTraceRecord {
+  uint64_t free_vram_before = 0;
+  uint64_t free_vram_after = 0;
+  int64_t free_vram_delta = 0;
+  double elapsed_ms = 0.0;
+  bool cache_hit = false;
+  uint64_t top_bytes = 0;
+  int scopes_measured = 0;
+  std::vector<std::string> scopes_skipped_for_budget;
+  std::vector<std::string> scopes_skipped_for_vram;
+};
+
 struct StartupTraceRecord {
   double startup_measurement_ms = 0.0;
   bool cache_hit = false;
@@ -163,6 +175,7 @@ struct UnitTraceRecord {
 // by inspecting PlanPrices::merged_candidates / raw_layer_inputs.
 void populate_assumed_values(const plan::PlanPrices& prices, UnitTraceRecord& rec);
 
+std::string format_pre_open_pcie_trace(const PreOpenPcieTraceRecord& rec);
 std::string format_startup_trace(const StartupTraceRecord& rec);
 std::string format_load_capability_trace(const LoadCapabilityTraceRecord& rec);
 std::string format_speed_series_trace(const SpeedSeriesTraceRecord& rec);
@@ -185,6 +198,7 @@ class PlanTraceWriter {
   const std::string& path() const { return path_; }
   uint64_t lines_written() const noexcept { return lines_written_.load(std::memory_order_relaxed); }
 
+  void write_pre_open_pcie(const PreOpenPcieTraceRecord& rec);
   void write_startup(const StartupTraceRecord& rec);
   void write_load_capability(const LoadCapabilityTraceRecord& rec);
   void write_speed_series(const SpeedSeriesTraceRecord& rec);
