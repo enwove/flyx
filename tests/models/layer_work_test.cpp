@@ -1773,10 +1773,12 @@ int main() {
       check(w.valid && cs != nullptr && rf != nullptr && ag != nullptr,
             "Scenario B: copy_stage_h2d + refine_fetch_h2d + attn_gpu all emitted when hosted copy set");
       if (cs && rf && ag) {
-        const double scan_pos = 300001.0 - 4096.0;
+        // All (300000 >= 45056): copy stages the full committed prefix from 0
+        // (D-independent, 300000 positions), not the hosted span.
+        const double scan_pos = 300000.0;
         check(near(cs->bytes, scan_pos * 16.0) && cs->device == interfaces::WorkStage::Device::pcie_h2d &&
                   cs->needs_copy_start,
-              "copy_stage_h2d stages the full hosted span once per round (not per tile)");
+              "copy_stage_h2d stages the full prefix once per round (not per tile)");
         check(near(rf->bytes, scen_b_selected * 1.0 * 64.0) &&
                   rf->device == interfaces::WorkStage::Device::pcie_h2d && rf->needs_copy_start,
               "refine_fetch_h2d fetches the shared selection (bound) x rows x kv_row bytes");
@@ -1803,7 +1805,7 @@ int main() {
       in.placement.copy_chunks = 4;
       in.placement.copy_ring_slots = 2;
       const auto w = models::build_layer_work(in, llama_dims());
-      const double scan_bytes = (300001.0 - 4096.0) * 16.0;
+      const double scan_bytes = 300000.0 * 16.0;
       bool chunks_ok = w.valid;
       for (int c = 0; c < 4; ++c) {
         const interfaces::WorkStage* cs = find_stage(w, "copy_stage_h2d_" + std::to_string(c));

@@ -108,6 +108,72 @@ constexpr int hosted_copy_words(int words, int head_dim, int bits, bool compact)
   return compact && head_dim == 256 && bits == 3 ? 24 : words;
 }
 
+// Tiered read positions for one pass (offload-plan.md Sec 3, first-principles,
+// single formula used by layer_work AND LayoutGenerator — never duplicated).
+// Backend phases (runner.cpp strata_phase, backend.h:2156-2159,
+// regions/layers.cpp:1375, kernels/attention_strata.cu:2310):
+// - Prefill (is_decode=false, round=false): reads exact cache in full, stages
+//   0 copy bytes (reads_copy requires round).
+// - Decode All (is_decode, position >= switch): reads copy ONLY from position
+//   0 (Both: from switch); exact KV does NOT cross wherever stored (0 B).
+// - Decode None/Both (is_decode, position < switch): exact below switch
+//   crosses in full; copies stage past the switch only.
+// Copy bytes NEVER depend on D (backend stages from 0 in All, from S in Both;
+// proof: 1 copy to device at D108544 saved 157 MB full prefix, not 98 MB
+// hosted). D enters ONLY refinement fetches. Prefill exact is full hosted;
+// decode exact is 0 in All.
+struct TieredReadSpan {
+  int64_t exact_pos = 0;  // exact positions crossing in full (host part)
+  int64_t copy_pos = 0;   // copy positions staged (D-independent)
+};
+inline TieredReadSpan tiered_read_span(int64_t pos, int64_t span_end, int64_t dev, int64_t sw,
+                                       int64_t sliding_window, bool is_decode) {
+  TieredReadSpan out;
+  const int64_t read_lo =
+      sliding_window > 0 ? (pos + 1 > sliding_window ? pos + 1 - sliding_window : 0) : 0;
+  if (!is_decode) {
+    // Prefill: exact cache in full, no copies.
+    const int64_t h0 = pos > dev ? pos : dev;
+    const int64_t lo = read_lo > h0 ? read_lo : h0;
+    // Prefill exact covers the pass's own span [pos, span_end) past the device.
+    const int64_t hi = span_end > lo ? span_end : lo;
+    // Only pre-existing context before the unit can sit on host; the unit's own
+    // new rows are in flight. Caller passes span_end already capped to the
+    // pre-existing prefix where needed; here take [max(dev,read_lo), span_end).
+    out.exact_pos = hi > lo ? hi - lo : 0;
+    out.copy_pos = 0;
+    return out;
+  }
+  if (pos >= sw) {
+    // All: copy only from 0; exact 0. Copy length is the full committed
+    // prefix (pos), D-independent. Caller multiplies by byte widths and
+    // removes any CPU-computed segment overlap.
+    out.exact_pos = 0;
+    out.copy_pos = pos > 0 ? pos : 0;
+    return out;
+  }
+  if (span_end <= sw) {
+    // None: exact below switch in full; no copies.
+    const int64_t h0 = pos > dev ? pos : dev;
+    const int64_t lo = read_lo > h0 ? read_lo : h0;
+    const int64_t hi = span_end > lo ? span_end : lo;
+    // Exact is also capped to the switch (span_end <= sw here, so no-op).
+    const int64_t capped = hi < sw ? hi : sw;
+    out.exact_pos = capped > lo ? capped - lo : 0;
+    out.copy_pos = 0;
+    return out;
+  }
+  // Both (pos < switch < span_end): exact [max(dev,read_lo), switch), copies
+  // from switch (past-switch part only), D-independent.
+  {
+    const int64_t h0 = pos > dev ? pos : dev;
+    const int64_t lo = read_lo > h0 ? read_lo : h0;
+    out.exact_pos = sw > lo ? sw - lo : 0;
+    out.copy_pos = span_end > sw ? span_end - sw : 0;
+    return out;
+  }
+}
+
 // Distribute the hosted copies evenly in layer order.
 constexpr bool hosted_copy_at(int index, int copies, int hosted) {
   return int64_t(index + 1) * hosted / copies > int64_t(index) * hosted / copies;

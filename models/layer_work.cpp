@@ -386,26 +386,23 @@ AttnTraffic gqa_traffic(const interfaces::LayerWorkInput& in, const interfaces::
   return t;
 }
 
-// Hosted positions of a pass's read span: what the per-round low-bit copy
-// scan stages through (STRATA/AUTO, offload-plan.md Sec 3 & Sec 9). Untiled
-// (the copy streams once per pass, not once per attention tile) and excluding
-// the CPU-computed segment, whose KV the CPU reads directly from RAM.
-// First-principles: prefill reads the cache, never the copy; decode stages
-// the hosted copy only past the switch (span_end > switch); exact-everywhere
-// (switch >= span) stages nothing.
+// Hosted copy positions staged per pass (STRATA/AUTO, offload-plan.md Sec 3).
+// Untiled (streams once per pass, not per tile), excluding the CPU-computed
+// segment. Backend phases: All (position >= switch) stages the hosted copy
+// from position 0 (Both: from switch), NEVER truncated by D (proof: 1 copy to
+// device at D108544 saved 157 MB full prefix, not 98 MB hosted). D enters ONLY
+// refinement fetches. Prefill (round=false) stages nothing. First-principles.
 double hosted_copy_scan_positions(const interfaces::LayerWorkInput& in, int sliding_window) {
   if (!in.placement.has_host_kv_copy) return 0.0;
   const bool is_decode = in.shape.decode_round || in.shape.fused_request_count > 0;
   if (!is_decode) return 0.0;
   const int64_t sw_pos = int64_t(std::max(0, in.placement.kv_full_precision_rows));
-  const int64_t dev = std::max<int64_t>(0, in.placement.gpu_kv_positions);
   const int64_t cb = std::max<int64_t>(0, in.placement.cpu_kv_begin);
   const int64_t ce = std::max(cb, int64_t(in.placement.cpu_kv_end));
-  auto span_hosted = [&](int64_t lo, int64_t hi) -> double {
-    const int64_t h0 = std::max(lo, dev);
-    double h = double(std::max<int64_t>(0, hi - h0));
+  auto copy_len = [&](int64_t lo, int64_t hi) -> double {
+    double h = double(std::max<int64_t>(0, hi - lo));
     if (ce > cb) {
-      h -= double(std::max<int64_t>(0, std::min(hi, ce) - std::max(h0, cb)));
+      h -= double(std::max<int64_t>(0, std::min(hi, ce) - std::max(lo, cb)));
     }
     return std::max(0.0, h);
   };
@@ -416,20 +413,31 @@ double hosted_copy_scan_positions(const interfaces::LayerWorkInput& in, int slid
       if (req.rows <= 0 || req.context_pos < 0) continue;
       const int64_t pk = req.context_pos;
       const int64_t rk = int64_t(req.rows);
-      // Copies are read only past the switch; below it the round is exact.
-      if (pk + rk <= sw_pos) continue;
+      const int64_t span_end = pk + rk;
+      if (span_end <= sw_pos) continue;  // None.
+      if (pk < sw_pos) continue;  // Both: backend stages copies only in All.
+      // All: full committed prefix from 0 (D-independent), unless the device
+      // already covers the whole read span (all-resident, no staging).
+      const int64_t dev_pos = int64_t(std::max(0, req.gpu_kv_positions));
+      if (dev_pos >= span_end) continue;
       const int64_t read_lo =
           sliding_window > 0 ? std::max<int64_t>(0, pk + 1 - int64_t(sliding_window)) : 0;
-      total += span_hosted(read_lo, pk + rk);
+      const int64_t lo = read_lo > 0 ? read_lo : 0;
+      total += copy_len(lo, pk);
     }
     return total;
   }
   const int r = in.shape.rows;
   const int p = in.shape.context_pos;
-  // Copies are read only past the switch; below it the round is exact.
-  if (int64_t(p) + int64_t(r) <= sw_pos) return 0.0;
+  const int64_t span_end = int64_t(p) + int64_t(r);
+  if (span_end <= sw_pos) return 0.0;  // None.
+  if (int64_t(p) < sw_pos) return 0.0;  // Both: backend stages only in All.
+  // All: full committed prefix from 0 (D-independent), unless all-resident.
+  const int64_t dev_all = int64_t(std::max(0, in.placement.gpu_kv_positions));
+  if (dev_all >= span_end) return 0.0;
   const int read_lo = sliding_window > 0 ? std::max(0, p + 1 - sliding_window) : 0;
-  return span_hosted(int64_t(read_lo), int64_t(p) + int64_t(r));
+  const int64_t lo = int64_t(read_lo) > 0 ? int64_t(read_lo) : 0;
+  return copy_len(lo, int64_t(p));
 }
 
 int emit_attention_tail(WorkContext& ctx, int front, int index, const AttnTraffic& t, double kv_row) {

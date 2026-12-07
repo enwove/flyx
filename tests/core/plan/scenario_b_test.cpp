@@ -134,10 +134,11 @@ std::optional<interfaces::LayerWork> fake_scenb(int layer, const interfaces::Lay
   const int64_t dev = std::max(0, in.placement.gpu_kv_positions);
   const int64_t pre_existing = int64_t(in.shape.context_pos);
   const int64_t hosted = std::max<int64_t>(0, pre_existing - dev);
-  // Scenario B switch (Sec 3 & Sec 9, first-principles): All (position >=
-  // switch) reads copy only, exact 0; None/Both read exact below the switch.
+  // Scenario B switch (Sec 3, first-principles, one formula shared with
+  // layer_work via kv_storage::tiered_read_span): All (position >= switch)
+  // reads copy only from 0 (Both: from switch), exact 0; None/Both read exact
+  // below the switch. Copy NEVER depends on D (backend stages from 0 in All).
   // Prefill reads the cache in full; copies stage only past the switch.
-  // Mirrors models/layer_work.cpp (no tuned constants).
   const bool is_decode = in.shape.decode_round || in.shape.fused_request_count > 0;
   const int64_t sw_pos =
       is_decode ? int64_t(std::max(0, in.placement.kv_full_precision_rows)) : int64_t(INT32_MAX);
@@ -150,11 +151,17 @@ std::optional<interfaces::LayerWork> fake_scenb(int layer, const interfaces::Lay
   if (exact_pos > 0) {
     emit("kv_host_h2d", interfaces::WorkStage::Device::pcie_h2d, exact_pos * kv_row, 0, "");
   }
-  const bool copy_read = is_decode && read_hi > sw_pos && hosted > 0;
+  // Copy: All stages the full committed prefix from 0 (D-independent) unless
+  // all-resident (dev covers the read span); Both stages nothing.
+  double copy_pos = 0.0;
+  if (is_decode && read_hi > sw_pos && pre_existing >= sw_pos && dev < read_hi) {
+    copy_pos = double(std::max<int64_t>(0, pre_existing));
+  }
+  const bool copy_read = copy_pos > 0.0;
   if (in.placement.has_host_kv_copy && in.placement.host_kv_copy_bytes_per_pos > 0.0 && copy_read) {
     const int chunks = std::max(1, in.placement.copy_chunks);
     const int slots = std::max(0, in.placement.copy_ring_slots);
-    const double scan = double(hosted) * in.placement.host_kv_copy_bytes_per_pos;
+    const double scan = copy_pos * in.placement.host_kv_copy_bytes_per_pos;
     int prev_scan = -1;
     for (int c = 0; c < chunks; ++c) {
       const int cs = emit(c == 0 ? "copy_stage_h2d" : ("copy_stage_h2d_" + std::to_string(c)).c_str(),
@@ -298,9 +305,11 @@ void shared_queue_sums_all_classes() {
     return flyx::kv_storage::refine_selected_per_row(span_end, 16, 32, 0, 256, 8);
   };
   const plan::TimeSource time(facts.speed_table, plan::BatchKind::single);
+  // Single 512-row pass at 3000 with switch 3500 is Both (3000 < 3500 < 3512):
+  // exact 2000, copy 0 (backend stages copies only in All), refine at 3512.
   const double per_pass_h2d = 4.0 * 4 * kMB +  // dense weights every pass
-                              4.0 * 2000.0 * 4096.0 +  // exact KV past the boundary
-                              4.0 * 2000.0 * 1024.0 +  // low-bit copy staging
+                              4.0 * 2000.0 * 4096.0 +  // exact KV below the switch
+                              0.0 +  // Both stages no copies (All only)
                               4.0 * sel_at(3512) * 512.0 * 4096.0;  // refinement pairs
   const auto want = time.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_h2d,
                                           plan::HostMemoryClass::pinned, per_pass_h2d);
@@ -311,12 +320,13 @@ void shared_queue_sums_all_classes() {
         "bus_bytes_per_pass counts every H2D class");
   // A longer unit at the same width prices the per-pass average: spans advance,
   // so the shared selection grows pass by pass (spec section 3: B_bus per pass).
-  // Switch 3500: pass 1 (ctx 3000 < switch) exact 2000 + copy; passes 2-4
-  // (ctx >= switch, All) exact 0 + copy. Avg exact = 2000/4 = 500.
+  // Switch 3500: pass 1 Both (ctx 3000 < switch) exact 2000 + copy 0 + refine;
+  // passes 2-4 All (ctx >= switch) exact 0 + copy 3000 (full prefix) + refine.
+  // Avg exact = 2000/4 = 500, avg copy = 9000/4 = 2250.
   const plan::WorkKey key2 = plan::make_single_key(2048, 0);
   auto lays2 = plan::LayoutGenerator::layouts(facts, state, key2, split);
   const double avg4_h2d =
-      4.0 * 4 * kMB + 4.0 * 500.0 * 4096.0 + 4.0 * 2000.0 * 1024.0 +
+      4.0 * 4 * kMB + 4.0 * 500.0 * 4096.0 + 4.0 * 2250.0 * 1024.0 +
       4.0 * (sel_at(3512) * 512.0 + sel_at(4024) * 512.0 + sel_at(4536) * 512.0 + sel_at(5048) * 512.0) /
           4.0 * 4096.0;
   const auto want4 = time.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_h2d,
@@ -624,10 +634,9 @@ void bus_summary_balances() {
   plan::BakedState baked;
   baked.cpu_threads = 8;
   baked.residency = {plan::LayerResidency{false, 0, 1000}};
-  // Scenario B switch (Sec 3 & Sec 9): 3050 keeps the 3000-fill geometry exact
-  // (2000 hosted, position 3000 < switch) while span_end 3064 > switch stages
-  // copies + refine (Both/All boundary for the 64-row pass).
-  baked.kv_full_precision_rows = 3050;
+  // Scenario B switch (Sec 3): All (3000 >= 3000) reads copy only from 0,
+  // exact 0; copies full prefix 3000 (D-independent), refine at span 3064.
+  baked.kv_full_precision_rows = 3000;
   plan::LayerStatic st;
   st.kv_bytes_per_pos = 64.0;
   st.has_host_kv_copy = true;
@@ -653,11 +662,10 @@ void bus_summary_balances() {
   pass.phase = plan::WorkPhase::decode;
   const auto sum = plan::summarize_bus_price(pricer, p, {&pass, 1});
   check(sum.ok, "bus summary prices: " + sum.missing);
-  // Hosted span: 3000 - 1000 = 2000 positions; selection at span end 3064.
-  // Switch 3000: exact [1000,3000) full (2000), copies past the switch full
-  // (2000), refine past the switch at 3064.
-  const double want_kv = 2000.0 * 64.0;
-  const double want_copy = 2000.0 * 16.0;
+  // All (3000 >= 3000): exact 0, copy full prefix 3000 (D-independent),
+  // refine at span end 3064.
+  const double want_kv = 0.0;
+  const double want_copy = 3000.0 * 16.0;
   const double want_refine =
       flyx::kv_storage::refine_selected_per_row(3064, 16, 32, 0, 256, 2) * 64.0 * 64.0;
   const double want_w = double(1 << 20);
@@ -893,7 +901,7 @@ void qwen38_300k_switch_45056() {
     return speed;
   };
   // Joint decode: context 300000, 1 row, device 75776, switch 45056.
-  // Hosted = 300000 - 75776 = 224224, all past the switch.
+  // All (300000 >= 45056): exact 0, copy full prefix 300000 (D-independent).
   {
     plan::BakedState baked = make_baked();
     plan::SpeedTable speed = make_speed();
@@ -905,7 +913,7 @@ void qwen38_300k_switch_45056() {
     check(sum.ok, "qwen38 300k joint prices: " + sum.missing);
     check(near(sum.bytes.kv_host_h2d, 0.0),
           "zero full-scan kv_host_h2d past the switch (got " + std::to_string(sum.bytes.kv_host_h2d) + ")");
-    const double want_copy = 224224.0 * kCopyRow;
+    const double want_copy = 300000.0 * kCopyRow;
     check(sum.bytes.copy_stage_h2d > 0.0 && near(sum.bytes.copy_stage_h2d, want_copy),
           "copy_stage_h2d > 0 when hosted (got " + std::to_string(sum.bytes.copy_stage_h2d) + " want " +
               std::to_string(want_copy) + ")");
@@ -962,6 +970,47 @@ void qwen38_300k_switch_45056() {
     check(near(sum.bytes.kv_host_h2d, 1000.0 * kKvRow), "below-switch exact full");
     check(near(sum.bytes.copy_stage_h2d, 0.0) && near(sum.bytes.refine_fetch_h2d, 0.0),
           "below-switch stages no copies or refine");
+  }
+  // D0 == Dn staged copy bytes (All, D-independent full prefix).
+  {
+    plan::BakedState b0 = make_baked();
+    b0.residency = {plan::LayerResidency{true, 0, 0, false}};
+    plan::BakedState bn = make_baked();
+    bn.residency = {plan::LayerResidency{true, 0, kCtx, false}};
+    plan::SpeedTable s0 = make_speed(), sn = make_speed();
+    plan::PassPricer p0(b0, s0, plan::BatchKind::single, fake_scenb, std::optional<int>(2));
+    plan::PassPricer pn(bn, sn, plan::BatchKind::single, fake_scenb, std::optional<int>(2));
+    const plan::OffloadPlan p = plan::make_uniform_plan(1, true, 0, 1);
+    plan::PassShape pass{kCtx, 1};
+    pass.phase = plan::WorkPhase::decode;
+    const auto s0m = plan::summarize_bus_price(p0, p, {&pass, 1});
+    const auto snm = plan::summarize_bus_price(pn, p, {&pass, 1});
+    check(s0m.ok && snm.ok, "D0/Dn copy parity prices");
+    check(near(s0m.bytes.kv_host_h2d, 0.0) && near(snm.bytes.kv_host_h2d, 0.0),
+          "All exact 0 at D0 and Dn");
+    check(near(s0m.bytes.copy_stage_h2d, snm.bytes.copy_stage_h2d) && s0m.bytes.copy_stage_h2d > 0.0,
+          "EXACT same staged copy bytes at D=0 and D=n (got " + std::to_string(s0m.bytes.copy_stage_h2d) +
+              " vs " + std::to_string(snm.bytes.copy_stage_h2d) + ")");
+  }
+  // Prefill at pos >= switch prices the EXACT same exact-KV bytes as with
+  // S = ctx_limit, and 0 copy bytes.
+  {
+    plan::BakedState b_sw = make_baked();
+    plan::BakedState b_exact = make_baked();
+    b_exact.kv_full_precision_rows = INT32_MAX;
+    plan::SpeedTable s_sw = make_speed(), s_ex = make_speed();
+    plan::PassPricer p_sw(b_sw, s_sw, plan::BatchKind::single, fake_scenb, std::optional<int>(2));
+    plan::PassPricer p_ex(b_exact, s_ex, plan::BatchKind::single, fake_scenb, std::optional<int>(2));
+    const plan::OffloadPlan p = plan::make_uniform_plan(1, true, 0, 64);
+    plan::PassShape pass{kCtx, 64};
+    pass.phase = plan::WorkPhase::prefill;
+    const auto s_sw_m = plan::summarize_bus_price(p_sw, p, {&pass, 1});
+    const auto s_ex_m = plan::summarize_bus_price(p_ex, p, {&pass, 1});
+    check(s_sw_m.ok && s_ex_m.ok, "prefill parity prices");
+    check(near(s_sw_m.bytes.kv_host_h2d, s_ex_m.bytes.kv_host_h2d) && s_sw_m.bytes.kv_host_h2d > 0.0,
+          "prefill pos>=S exact parity with S=ctx_limit");
+    check(near(s_sw_m.bytes.copy_stage_h2d, 0.0) && near(s_ex_m.bytes.copy_stage_h2d, 0.0),
+          "prefill 0 copy bytes at pos>=S");
   }
 }
 

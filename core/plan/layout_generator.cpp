@@ -1003,16 +1003,20 @@ void LayoutGenerator::layouts_into(const PlanFacts& facts, const PlanState& stat
                 const int64_t pk = (rkv.filled >= 0) ? rkv.filled : 0;
                 const int64_t read_lo =
                     (lm.sliding_window > 0) ? std::max<int64_t>(0, pk + 1 - int64_t(lm.sliding_window)) : 0;
-                const int64_t hosted =
-                    std::max<int64_t>(0, pk - std::max<int64_t>(int64_t(dev), read_lo));
-                // All (pk >= switch): copy only, exact 0. None/Both: exact below.
+                // All (pk >= switch): copy only from 0, exact 0 (D-independent).
                 const int64_t exact_hosted =
                     (pk >= sw_pos)
                         ? 0
                         : std::max<int64_t>(0, std::min(pk, sw_pos) - std::max<int64_t>(int64_t(dev), read_lo));
                 kv_hosted_sum += double(exact_hosted);
                 const int64_t span_end = pk + int64_t(std::max(0, req.rows));
-                if (span_end > sw_pos) copy_hosted_sum += double(hosted);
+                if (span_end > sw_pos && pk >= sw_pos && int64_t(dev) < span_end) {
+                  // All, unless all-resident: full prefix from 0 (D-independent).
+                  const int64_t lo = read_lo > 0 ? read_lo : 0;
+                  copy_hosted_sum += double(std::max<int64_t>(0, pk - lo));
+                }
+                // Both: backend stages copies only in All, so 0; exact below
+                // still crosses, refine covers past-switch.
               }
             } else {
               for (const auto& run : scratch.split.runs) {
@@ -1025,11 +1029,7 @@ void LayoutGenerator::layouts_into(const PlanFacts& facts, const PlanState& stat
                   // Only positions before this unit's first pass can be on the
                   // host; the window caps the per-pass union.
                   const int64_t pre_existing = std::min(ctx_k, base_ctx);
-                  int64_t hosted = std::max<int64_t>(0, pre_existing - std::max<int64_t>(int64_t(dev), read_lo));
-                  if (lm.sliding_window > 0) {
-                    hosted = std::min(hosted, w_k + int64_t(lm.sliding_window));
-                  }
-                  // All (ctx_k >= switch): copy only, exact 0. None/Both: exact.
+                  // All (ctx_k >= switch): copy only from 0, exact 0.
                   int64_t exact_hosted = 0;
                   if (ctx_k < sw_pos) {
                     exact_hosted =
@@ -1039,9 +1039,19 @@ void LayoutGenerator::layouts_into(const PlanFacts& facts, const PlanState& stat
                     }
                   }
                   kv_hosted_sum += double(exact_hosted);
-                  // Copies stage only past the switch (span_end > switch).
+                  // Copies: All stages the full prefix from 0 (D-independent)
+                  // unless all-resident; Both stages nothing (backend stages
+                  // only in All via reads_copy_only).
                   const int64_t span_end = ctx_k + w_k;
-                  if (span_end > sw_pos) copy_hosted_sum += double(hosted);
+                  if (span_end > sw_pos && ctx_k >= sw_pos && int64_t(dev) < span_end) {
+                    const int64_t lo = read_lo > 0 ? read_lo : 0;
+                    double cp = double(std::max<int64_t>(0, pre_existing - lo));
+                    if (lm.sliding_window > 0) {
+                      // Windowed layers cap the staged span; Qwen has none.
+                      cp = std::min(cp, double(w_k + int64_t(lm.sliding_window)));
+                    }
+                    copy_hosted_sum += cp;
+                  }
                 }
               }
             }
