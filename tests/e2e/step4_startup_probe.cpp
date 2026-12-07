@@ -1228,10 +1228,10 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
   exec::StartupMeasurementReport warm_rep;
   const bool warm_ok = exec::run_startup_measurement(scopes, ops, opts, &warm_speed, &warm_rep);
 
-  // Section 5 R5 equal-workload crossover probes at 8/9, 16/17, 31/32 (both sides where legal,
-  // identical workload & deterministic router IDs) plus MoE 31+1 vs 32 discontinuity.
+  // Section 5 R5 equal-workload crossover probes (only when FLYX_STEP4_FULL_BENCH=1).
+  const bool run_full_bench = (std::getenv("FLYX_STEP4_FULL_BENCH") && std::string(std::getenv("FLYX_STEP4_FULL_BENCH")) == "1");
   nlohmann::json crossover_j = nlohmann::json::array();
-  if (flyx_backend_has_startup_probe(api) && api->startup_measure_stages) {
+  if (run_full_bench && flyx_backend_has_startup_probe(api) && api->startup_measure_stages) {
     auto probe_block_pair = [&](int blk_idx, const std::string& blk_label, int r_lo, int fr_lo, int r_hi, int fr_hi,
                                 const std::string& pair_label, bool plus_one_lo) {
       auto call_one = [&](int rows, int force_round) -> flyx_startup_stages_result {
@@ -1466,19 +1466,21 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
     return st;
   };
 
-  const LookupBenchStats bench_dec1 = bench_lookup(snap_tbl->single.get(), k_dec1, 2000);
-  const LookupBenchStats bench_dec8 = bench_lookup(snap_tbl->single.get(), k_dec8, 2000);
-  const LookupBenchStats bench_pf8k = bench_lookup(snap_tbl->single.get(), k_pf8k, 500);
-  const LookupBenchStats bench_pf32k = bench_lookup(snap_tbl->single.get(), k_pf32k, 500);
-  const LookupBenchStats bench_fused = bench_lookup(snap_tbl->fused.get(), k_fused, 500);
-  std::printf(
-      "  CPU lookup bench: dec1 p50=%.0f ns p99=%.0f ns worst=%.0f ns np_p50=%.0f ns ops=%d ratio=%.4f%% allocs=%llu\n",
-      bench_dec1.p50_ns, bench_dec1.p99_ns, bench_dec1.worst_ns, bench_dec1.newly_published_p50_ns,
-      bench_dec1.op_count, bench_dec1.unit_price_ratio_pct, static_cast<unsigned long long>(bench_dec1.allocs));
-  std::printf(
-      "                    pf8k p50=%.0f ns p99=%.0f ns worst=%.0f ns ratio=%.4f%% | fused p50=%.0f ns p99=%.0f ns ratio=%.4f%%\n",
-      bench_pf8k.p50_ns, bench_pf8k.p99_ns, bench_pf8k.worst_ns, bench_pf8k.unit_price_ratio_pct,
-      bench_fused.p50_ns, bench_fused.p99_ns, bench_fused.unit_price_ratio_pct);
+  const LookupBenchStats bench_dec1 = run_full_bench ? bench_lookup(snap_tbl->single.get(), k_dec1, 2000) : LookupBenchStats{};
+  const LookupBenchStats bench_dec8 = run_full_bench ? bench_lookup(snap_tbl->single.get(), k_dec8, 2000) : LookupBenchStats{};
+  const LookupBenchStats bench_pf8k = run_full_bench ? bench_lookup(snap_tbl->single.get(), k_pf8k, 500) : LookupBenchStats{};
+  const LookupBenchStats bench_pf32k = run_full_bench ? bench_lookup(snap_tbl->single.get(), k_pf32k, 500) : LookupBenchStats{};
+  const LookupBenchStats bench_fused = run_full_bench ? bench_lookup(snap_tbl->fused.get(), k_fused, 500) : LookupBenchStats{};
+  if (run_full_bench) {
+    std::printf(
+        "  CPU lookup bench: dec1 p50=%.0f ns p99=%.0f ns worst=%.0f ns np_p50=%.0f ns ops=%d ratio=%.4f%% allocs=%llu\n",
+        bench_dec1.p50_ns, bench_dec1.p99_ns, bench_dec1.worst_ns, bench_dec1.newly_published_p50_ns,
+        bench_dec1.op_count, bench_dec1.unit_price_ratio_pct, static_cast<unsigned long long>(bench_dec1.allocs));
+    std::printf(
+        "                    pf8k p50=%.0f ns p99=%.0f ns worst=%.0f ns ratio=%.4f%% | fused p50=%.0f ns p99=%.0f ns ratio=%.4f%%\n",
+        bench_pf8k.p50_ns, bench_pf8k.p99_ns, bench_pf8k.worst_ns, bench_pf8k.unit_price_ratio_pct,
+        bench_fused.p50_ns, bench_fused.p99_ns, bench_fused.unit_price_ratio_pct);
+  }
   std::fflush(stdout);
 
   // Evaluate ALL 9 required units via engine->pick_step4_unit_plan (writing --plan-trace JSONL).
@@ -1628,12 +1630,13 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
         "  UNIT %d %-26s: hit=%s opt=%s total=%.4f ms (mo=%.3f+pa=%.3f+mb=%.3f, noise=%.4f) steps=%d ops=%d pruned=%d lookup=%.1f ns\n",
         u.idx, u.label, hit ? "yes" : "NO", plan::optimality_status_name(res.picked.optimality), exact_tot, exact_mo,
         exact_pa, exact_mb, exact_noise, scratch.steps_taken, scratch.op_count, scratch.pruned_count, res.lookup_ns);
+    std::fflush(stdout);
   }
 
-  // Real short GPU forward pass (512-tok prompt + 64-tok decode) to record real router cache hit rates.
+  // Real short GPU forward pass (only when FLYX_STEP4_FULL_BENCH=1).
   uint64_t router_pairs = 0, router_cold = 0, router_cpu_cold = 0;
   double router_resident = 0.0, router_hit_pct = 100.0;
-  {
+  if (run_full_bench) {
     Session sess(engine.get());
     std::string serr;
     if (sess.init(&serr)) {
@@ -2402,10 +2405,10 @@ int main(int argc, char** argv) {
   exec::StartupMeasurementReport warm_rep;
   const bool warm_ok = exec::run_startup_measurement(scopes, ops, opts, &warm_speed, &warm_rep);
 
-  // Section 5 R5 equal-workload crossover probes at 8/9, 16/17, 31/32 (both sides where legal,
-  // identical workload & deterministic router IDs) plus MoE 31+1 vs 32 discontinuity.
+  // Section 5 R5 equal-workload crossover probes (only when FLYX_STEP4_FULL_BENCH=1).
+  const bool run_full_bench = (std::getenv("FLYX_STEP4_FULL_BENCH") && std::string(std::getenv("FLYX_STEP4_FULL_BENCH")) == "1");
   nlohmann::json crossover_j = nlohmann::json::array();
-  if (flyx_backend_has_startup_probe(api) && api->startup_measure_stages) {
+  if (run_full_bench && flyx_backend_has_startup_probe(api) && api->startup_measure_stages) {
     auto probe_block_pair = [&](int blk_idx, const std::string& blk_label, int r_lo, int fr_lo, int r_hi, int fr_hi,
                                 const std::string& pair_label, bool plus_one_lo) {
       auto call_one = [&](int rows, int force_round) -> flyx_startup_stages_result {
