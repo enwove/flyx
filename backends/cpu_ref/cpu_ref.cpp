@@ -3496,6 +3496,7 @@ const flyx_backend_api kApi = {
     nullptr,  // backend_abilities: CPU reference reports none
     nullptr,  // prefill_workspace: every pass runs as one
     nullptr,  // refine_fetches: it reads every position exactly, nothing fetched
+    nullptr,  // copy_ring_layout: no copy ring on the reference backend
 };
 
 }  // namespace

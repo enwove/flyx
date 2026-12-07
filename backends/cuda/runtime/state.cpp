@@ -1410,6 +1410,31 @@ bool resolve_placement(flyx_bmodel* m, const flyx_seq_layout& l, ResolvedPlaceme
   return true;
 }
 
+int copy_ring_layout(flyx_bmodel* m, const flyx_seq_layout* layout, int* out_slots, uint64_t* out_slot_bytes,
+                     int* out_chunks, int* out_whole) {
+  if (!m || !layout || !out_slots || !out_slot_bytes || !out_chunks || !out_whole) return -1;
+  if (device_lost()) return -1;
+  flyx_seq s;
+  if (!take_method(m, layout, &s)) return -1;  // a K/V layout this backend does not read
+  s.dry = true;
+  s.pinned_budget = kv_pinned_budget(m->opt);
+  apply_layout_boundaries(layout, &s);
+  try {
+    std::lock_guard lock(m->prefill_mu);
+    build_seq(m, layout->max_ctx, &s);
+  } catch (const std::exception&) {
+    return -1;
+  }
+  // No hosted copies: no ring (engine keeps whole-copy staging).
+  if (s.copy_ring <= 0 || s.copy_chunks_cap <= 0) return -1;
+  *out_slots = s.copy_ring;
+  *out_slot_bytes = uint64_t(s.copy_chunk_bytes);
+  *out_chunks = s.copy_chunks_cap;
+  *out_whole = (s.copy_chunks_cap == 1) ? 1 : 0;
+  if (*out_slots <= 0 || *out_slot_bytes == 0 || *out_chunks <= 0) return -1;
+  return 0;
+}
+
 bool ResolvedPlacement::pageable() const {
   return std::any_of(caches.begin(), caches.end(), [](const Cache& c) { return c.pageable; });
 }
@@ -2473,6 +2498,10 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
           b.hot = s->alloc<uint8_t>(b.hot_tags * 4 * size_t(k.hd) * elem);
           if (k.fp8) b.hot_scale = s->alloc<float>(b.hot_tags * 4);  // their scales
         }
+        // Scenario B refine_fetches counter: device [pairs, bytes, transfers]
+        // for the last round's host fetches. Allocated for every strata cache
+        // (24 bytes); reset each round, read back only by the query.
+        b.refine_count_dev = s->alloc<uint64_t>(3);
       }
     } else {
       b.k = s->alloc<uint8_t>(n * elem);
@@ -3177,6 +3206,12 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
 }
 
 void seq_free(flyx_seq* s) {
+  // Scenario B refine_fetches: drop the last-round pointer if this session
+  // ran last, so the query never reads a freed session's counters.
+  if (s && s->m) {
+    std::lock_guard<std::mutex> lk(s->m->refine_mu);
+    if (s->m->refine_seq == s) s->m->refine_seq = nullptr;
+  }
   // qsa_stats=1: each QSA layer's cache, what it found, fetched and copied to host memory over the session.
   // qsa_trace=N: its last N tiles' selections, qsa-trace-kvK.bin in the working directory (int32: keep, group, tiles,
   // the first tile's index; then a tile's position and its first row's keep groups, in the order they ran).

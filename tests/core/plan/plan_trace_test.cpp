@@ -464,8 +464,10 @@ void decode_layout_trace_reports_low_bit_copies() {
   const std::string j = plan::format_decode_layout_trace(res, rep, facts);
   check(has(j, "\"copy_on_device\"") && has(j, "\"resident_copy_bytes\"") &&
             has(j, "\"resident_kv_bytes\"") && has(j, "\"resident_weight_bytes\"") &&
-            has(j, "\"optimal_copy_bytes\"") && has(j, "\"copy_prefix_gap\""),
-        "decode_layout trace records per-layer copy placement, copy bytes, and the prefix gap");
+            has(j, "\"optimal_copy_bytes\"") && has(j, "\"copy_prefix_gap\"") &&
+            has(j, "\"copy_ring_slots\"") && has(j, "\"copy_ring_slot_bytes\"") &&
+            has(j, "\"copy_chunks\""),
+        "decode_layout trace records per-layer copy placement, copy bytes, prefix gap, and backend ring geometry");
 }
 
 }  // namespace

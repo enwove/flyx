@@ -2110,6 +2110,12 @@ static int validate_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
 // to read (launch_batch checked each before the first went out), which reports it after the rounds it belongs to.
 static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, bool take_cold = true) {
   s->snap_pos = -1;  // rounds write the round slots
+  // Scenario B refine_fetches: remember which sequence ran last so the
+  // read-only query knows whose per-cache counters to read back.
+  if (s && s->m) {
+    std::lock_guard<std::mutex> lk(s->m->refine_mu);
+    s->m->refine_seq = s;
+  }
   return guarded([&] {
     if (s->m->offload) {
       if (take_cold) s->m->offload->take_cold_error(s);

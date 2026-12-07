@@ -904,6 +904,12 @@ struct KvRef {
   // A pass's writes go to host memory too (K/V past the device part, a copy in host memory): the writer fences them
   // (host_writes_done) before it ends.
   bool host_writes = false;
+  // Scenario B refine_fetches counter (read-only, zero behavior change):
+  // device [pairs, bytes, transfers] for the last round's host fetches of
+  // this cache (null: not counted). Reset to zero at each round's start;
+  // k_strata_fill (pinned) and k_strata_page_list (pageable) atomicAdd one
+  // entry per winning miss. Read back only by refine_fetches query.
+  uint64_t* refine_count = nullptr;
   __host__ __device__ bool fp8() const { return ks != nullptr; }
   __host__ __device__ float* kscales(int pos) const { return pos < scale_split ? ks : ks_far; }
   __host__ __device__ float* vscales(int pos) const { return pos < scale_split ? vs : vs_far; }

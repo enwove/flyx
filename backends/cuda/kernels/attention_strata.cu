@@ -1769,6 +1769,13 @@ __global__ void __launch_bounds__(256) k_strata_fill(KvRef kv, int nkv, const in
     if (!hot_pair(kv, q, P->position)) continue;
     const int sl = kv.hot_slot(q);
     if (tag[sl] == q || claim[sl] != hot_claim_key(q)) continue;
+    // Scenario B refine_fetches: one winning miss fetches one pair over one
+    // transfer (bytes derived in the query from the layer's head dim).
+    // Counted once per winning pair (lane 0); zero change to what runs.
+    if (lane == 0 && kv.refine_count) {
+      atomicAdd(reinterpret_cast<unsigned long long*>(&kv.refine_count[0]), 1ULL);
+      atomicAdd(reinterpret_cast<unsigned long long*>(&kv.refine_count[2]), 1ULL);
+    }
     uint8_t* dst = kv.hot + ((size_t(kvh) << kv.hot_bits) + sl) * 4 * HD;  // [K, V][2 positions][HD]
     for (int x = lane; x < HD / 2; x += 32) {  // 4 HD bytes, 8 a lane
       const int part = x / (HD / 8), c = x % (HD / 8);  // part: K of 2q, K of 2q + 1, V of 2q, V of 2q + 1
@@ -1857,6 +1864,12 @@ __global__ void __launch_bounds__(256)
           const int m = atomicAdd(miss_count, 1);
           req_dev[m] = PageGatherReq{kvh, q, sl, 0};
           map_row[i] = -1;
+          // Scenario B refine_fetches: unique winning miss (deduplicated
+          // across rows by the claim). Zero change to what runs.
+          if (kv.refine_count) {
+            atomicAdd(reinterpret_cast<unsigned long long*>(&kv.refine_count[0]), 1ULL);
+            atomicAdd(reinterpret_cast<unsigned long long*>(&kv.refine_count[2]), 1ULL);
+          }
           continue;
         }
         if (win / rows == q) {
@@ -1868,6 +1881,12 @@ __global__ void __launch_bounds__(256)
     const int m = atomicAdd(miss_count, 1);
     req_dev[m] = PageGatherReq{kvh, q, -1, 0};
     map_row[i] = m;
+    // Scenario B refine_fetches: each miss fetches one pair over one transfer
+    // (no hot sharing on this path). Zero change to what runs.
+    if (kv.refine_count) {
+      atomicAdd(reinterpret_cast<unsigned long long*>(&kv.refine_count[0]), 1ULL);
+      atomicAdd(reinterpret_cast<unsigned long long*>(&kv.refine_count[2]), 1ULL);
+    }
   }
   host_writes_done();  // the requests are page-locked host memory strata_page_gather_host reads next
 }
@@ -2356,6 +2375,14 @@ void launch_strata(const float* q, KvRef kv, const StrataScratch& sc, int nh, in
                    const DevParams* P, const float* gate, int ld_gate, Out o, int ld_out, float* partial, int slots,
                    cudaStream_t st, bool cores, int from, cudaEvent_t second_ready, const DevParams* P_hot,
                    RelStrata rel, const StrataChunks* chunks, bool cta2) {
+  // Scenario B refine_fetches: reset the layer's last-round host-fetch
+  // counters (device [pairs, bytes, transfers]; bytes derived in the query).
+  // Captured in graphs like the kernels that bump them; zero effect on
+  // numerics (a 24-byte memset on the round's stream).
+  if (kv.refine_count) {
+    const cudaError_t memset_err = cudaMemsetAsync(kv.refine_count, 0, 3 * sizeof(uint64_t), st);
+    if (memset_err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(memset_err));
+  }
   k_strata_rotate_q<HD><<<dim3(rows, nh), HD, 0, st>>>(q, sc.qr);
   auto wait_for_copy = [&] {
     const cudaError_t status = cudaStreamWaitEvent(st, second_ready, 0);

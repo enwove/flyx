@@ -578,6 +578,11 @@ struct KvBuf {
   float *ks_page = nullptr, *vs_page = nullptr;
   int page_ring_base = 0, page_ring = 0, page_safe = 0;
   PageGatherCtx* page_ctx = nullptr;
+  // Scenario B refine_fetches counter: device [pairs, bytes, transfers] for
+  // the last round's host fetches (null: not counted). Allocated with the
+  // cache in build_seq for strata caches; reset each round; read back only
+  // by the refine_fetches query. Zero behavior change.
+  uint64_t* refine_count_dev = nullptr;
   // A QSA layer's K/V in host memory (QsaCache; qsa.host_k null: on the device whole): every position there, and k, v
   // (ks, vs) the device cells its passes write and its attention reads: positions [0, qsa.sink) in place, then the
   // cache's slots, then the ring (ref(): KvRef::ring).  `ring` stays 0: a snapshot holds its positions in order.
@@ -593,6 +598,7 @@ struct KvBuf {
     if (pageable) r.page_ctx = page_ctx, r.ring_safe = page_safe, r.ring_pad = page_ring_base - device_positions;
     if (qsa_host()) r.ring = qsa_cells(), r.sink = qsa.sink, r.ring_pad = qsa.slots * qsa.group;
     r.host_writes = vk != nullptr || (kq_host != nullptr && kq == kq_host);
+    r.refine_count = refine_count_dev;
     return r;
   }
   // What an attention reads: the caches, or after stage() their views.

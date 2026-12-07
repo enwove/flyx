@@ -1158,6 +1158,12 @@ struct flyx_bmodel : ModelAllocations {
   // device room) is not retried by every later caller; a later load can try again through the process's link cache.
   bool host_copy_tried = false;
   double host_copy_bytes = 0;
+  // Scenario B refine_fetches: the sequence whose last round's host-fetch
+  // counters the query reads (set by launch paths; guarded by refine_mu).
+  // The counters themselves live per-KV-cache in that sequence
+  // (KvBuf::refine_count_dev); the model holds only which sequence ran last.
+  std::mutex refine_mu;
+  flyx_seq* refine_seq = nullptr;
   // The pinned host-to-device rate a session's stage lane measured (copy_calendar's pieces, flyx_seq::pool_finish):
   // bytes a second, 0 until one did.
   std::atomic<double> lane_rate{0};
@@ -2320,6 +2326,13 @@ void strata_scratch(const flyx_bmodel* m, flyx_seq* s, flyx::cuda::StrataScratch
 // copy_ring_buys, kCopyChunksAuto; whole copies where a wide round plan is lowered, flyx_bmodel::wide_round, or where
 // a chunk would hold no less), after every cache of the session's state is made (its stagings, positions and copies).
 void copy_ring_geometry(const flyx_bmodel* m, flyx_seq* s);
+// Scenario B copy-ring facts (no ABI bump, size-checked tail): dry-builds
+// `layout` like resolve_placement/seq_size and reports the backend's own
+// copy-ring geometry (slots, slot bytes, chunks, whole vs chunked) via the
+// same copy_ring_geometry/copy_ring_buys path that quotes ring bytes.
+// Returns 0 with *out_* filled; non-zero when unknown (no ring, refused).
+int copy_ring_layout(flyx_bmodel* m, const flyx_seq_layout* layout, int* out_slots, uint64_t* out_slot_bytes,
+                     int* out_chunks, int* out_whole);
 
 // runtime/graphs.cpp: a captured graph's nodes by kind and what it takes at most once instantiated; a
 // round plan lowered, its first graph's size (counted once: the first capture's), freed; the room for a session's

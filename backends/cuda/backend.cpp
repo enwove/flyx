@@ -2123,6 +2123,56 @@ int router_hits(flyx_bmodel* m, int32_t layer, uint64_t* out_distinct, uint64_t*
   return -1;
 }
 
+int refine_fetches(flyx_bmodel* m, int32_t layer, uint64_t* out_pairs, uint64_t* out_bytes,
+                   uint64_t* out_transfers) {
+  if (!m || layer < 0 || !out_pairs || !out_bytes || !out_transfers) return -1;
+  if (device_lost()) return -1;
+  const std::vector<std::vector<int>> target_layers = collect_target_layers(m);
+  if (layer >= int(target_layers.size())) return -1;
+  const AttnBlock* attn = nullptr;
+  for (int bi : target_layers[size_t(layer)]) {
+    if (const auto* blk = std::get_if<AttnBlock>(&m->blocks[size_t(bi)])) {
+      attn = blk;
+      break;
+    }
+  }
+  if (!attn || attn->kv < 0) return -1;  // GDN / MoE / MLP target: no refinement
+  flyx_seq* s = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(m->refine_mu);
+    s = m->refine_seq;
+  }
+  if (!s) return -1;  // no round ran yet on this model
+  if (attn->kv >= int(s->kv.size())) return -1;
+  const KvBuf& b = s->kv[size_t(attn->kv)];
+  if (!b.refine_count_dev) return -1;  // not a counted strata cache
+  uint64_t host[3] = {0, 0, 0};
+  if (cudaMemcpy(host, b.refine_count_dev, sizeof(host), cudaMemcpyDeviceToHost) != cudaSuccess) return -1;
+  const uint64_t pairs = host[0], transfers = host[2];
+  // Bytes from the layer's head dim (exact KV bytes per pair); the kernels
+  // count pairs and transfers only, so the query derives bytes here.
+  // Pair = 2 positions x (K,V) x hd elements + FP8 scales (4 floats).
+  int hd = attn->hd;
+  bool fp8 = false;
+  if (attn->kv >= 0 && size_t(attn->kv) < m->states.kv.size()) {
+    const KvSpec& ks = m->states.kv[size_t(attn->kv)];
+    if (ks.hd > 0) hd = ks.hd;
+    fp8 = ks.fp8;
+  } else {
+    fp8 = (b.ks != nullptr);
+  }
+  if (hd <= 0) return -1;
+  const int elem = fp8 ? 1 : 2;
+  const uint64_t pair_bytes = uint64_t(4) * uint64_t(hd) * uint64_t(elem) + (fp8 ? 16ULL : 0ULL);
+  *out_pairs = pairs;
+  *out_bytes = pairs * pair_bytes;
+  *out_transfers = transfers;
+  return 0;
+}
+
+int copy_ring_layout(flyx_bmodel* m, const flyx_seq_layout* layout, int* out_slots, uint64_t* out_slot_bytes,
+                     int* out_chunks, int* out_whole);
+
 const flyx_backend_api kApi = {
     FLYX_BACKEND_ABI_VERSION, sizeof(flyx_backend_api), "cuda",
     probe, open_model, close_model, lower, plan_free, seq_new, seq_free,
@@ -2147,11 +2197,14 @@ const flyx_backend_api kApi = {
     startup_measure_stages, startup_measure_cpu_moe, startup_measure_graph_capture,
     startup_measure_concurrent_ram,
     backend_abilities, prefill_workspace,
-    /* refine_fetches: unknown until the attention kernels count per-round
-       host fetches (GPU-phase kernel task). NULL reads as unknown through
-       flyx_backend_has_refine_fetches; the pricer then uses the physical
-       bound. Must not change anything that runs. */
-    nullptr,
+    // Scenario B refine_fetches: read-only per-attention-layer host-fetch
+    // counters (pairs, bytes, transfers) for the last round; device-side
+    // selection readback only, zero change to what runs.
+    refine_fetches,
+    // Scenario B copy-ring facts: backend-reported geometry from
+    // copy_ring_geometry/copy_ring_buys via the same path that quotes ring
+    // bytes. Size-checked like refine_fetches, no ABI version bump.
+    copy_ring_layout,
 };
 
 }  // namespace flyx::cuda

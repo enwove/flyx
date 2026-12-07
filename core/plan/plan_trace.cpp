@@ -463,11 +463,14 @@ std::string format_decode_layout_trace(const std::vector<LayerResidency>& res, c
                                        const PlanFacts& facts) {
   std::string layers = "[";
   for (size_t i = 0; i < res.size(); ++i) {
+    int chunks = 0;
+    if (i < facts.memory.layers.size()) chunks = facts.memory.layers[i].copy_chunks;
     if (i) layers += ",";
     layers += "{\"dense_on_device\":" + std::string(res[i].dense_on_device ? "true" : "false") +
               ",\"resident_experts\":" + std::to_string(res[i].resident_experts) +
               ",\"kv_device_positions\":" + std::to_string(res[i].kv_device_positions) +
-              ",\"copy_on_device\":" + std::string(res[i].copy_on_device ? "true" : "false") + "}";
+              ",\"copy_on_device\":" + std::string(res[i].copy_on_device ? "true" : "false") +
+              ",\"copy_chunks\":" + std::to_string(chunks) + "}";
   }
   layers += "]";
   std::string mix = "[";
@@ -491,6 +494,8 @@ std::string format_decode_layout_trace(const std::vector<LayerResidency>& res, c
          ",\"copy_prefix_gap\":" + std::string(report.copy_prefix_gap ? "true" : "false") +
          ",\"copy_gap_action\":\"" +
          std::string(report.copy_prefix_gap ? "per_layer_copies" : "") + "\"" +
+         ",\"copy_ring_slots\":" + std::to_string(facts.memory.copy_ring_slots) +
+         ",\"copy_ring_slot_bytes\":" + std::to_string(facts.memory.copy_ring_slot_bytes) +
          ",\"decode_round_mix\":" + mix +
          ",\"first_load\":" + std::string(report.used_plain_decode_prior ? "true" : "false") + "}\n";
 }

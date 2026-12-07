@@ -10239,6 +10239,38 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
           res_facts.memory.copy_ring_slot_bytes = worst_chunk;
         }
       }
+      // Backend-reported copy-ring geometry (no ABI bump, size-checked tail):
+      // dry-builds the admitted layout via copy_ring_geometry/copy_ring_buys,
+      // the same path that quotes ring bytes. Overrides the opts placeholder
+      // where the backend places a ring; unknown keeps the placeholder.
+      if (flyx_backend_has_copy_ring_layout(api_) && bm_ && target_ctx > 0) {
+        int n_hosted = 0;
+        for (int l = 0; l < n_layers; ++l) {
+          if (l < int(res_facts.memory.layers.size()) &&
+              res_facts.memory.layers[size_t(l)].host_copy_bytes_per_pos > 0) {
+            ++n_hosted;
+          }
+        }
+        if (n_hosted > 0) {
+          flyx_seq_layout probe{};
+          probe.max_ctx = target_ctx;
+          probe.device_positions = 0;
+          probe.method = FLYX_KV_STRATA;
+          probe.method_arg = scenb_copy_bits;
+          probe.copy_host = n_hosted;
+          probe.strata_from = 0;
+          int slots = 0, chunks = 0, whole = 0;
+          uint64_t slot_bytes = 0;
+          if (api_->copy_ring_layout(bm_, &probe, &slots, &slot_bytes, &chunks, &whole) == 0 && slots > 0 &&
+              slot_bytes > 0 && chunks > 0) {
+            res_facts.memory.copy_ring_slots = slots;
+            res_facts.memory.copy_ring_slot_bytes = slot_bytes;
+            for (auto& lm : res_facts.memory.layers) {
+              if (lm.host_copy_bytes_per_pos > 0) lm.copy_chunks = chunks;
+            }
+          }
+        }
+      }
       if (opt_.gpu_experts >= 0) {
         const int cap = std::min(opt_.gpu_experts, max_experts);
         for (auto& lm_dst : res_facts.memory.layers) {

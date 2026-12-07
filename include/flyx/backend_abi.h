@@ -2183,6 +2183,16 @@ typedef struct flyx_backend_api {
    * anything that runs (device-side selection readback only). */
   int (*refine_fetches)(flyx_bmodel* m, int32_t layer, uint64_t* out_pairs, uint64_t* out_bytes,
                         uint64_t* out_transfers);
+  /* Optional, read-only. Backend-reported copy-ring geometry for a layout
+   * (copy_ring_geometry/copy_ring_buys via the same path that quotes ring
+   * bytes): slots in flight, bytes per slot, chunks per copy at the full
+   * context, and whether copies stage whole (1) or in chunks (0). Returns 0
+   * with *out_* filled when the backend places the layout; non-zero when
+   * unknown or on error (no copy ring, layout refused). NULL = unknown,
+   * never re-derived in core/plan. Size-checked like refine_fetches, so no
+   * ABI version bump: older backends report a smaller struct. */
+  int (*copy_ring_layout)(flyx_bmodel* m, const flyx_seq_layout* layout, int* out_slots,
+                         uint64_t* out_slot_bytes, int* out_chunks, int* out_whole);
 } flyx_backend_api;
 
 /* ABI compatibility: ABI 88 and 89 backends keep working cleanly via size-checked optional hooks.
@@ -2262,6 +2272,19 @@ static inline int flyx_backend_has_refine_fetches(const flyx_backend_api* api) {
       (uint32_t)(offsetof(flyx_backend_api, refine_fetches) + sizeof(api->refine_fetches)))
     return 0;
   return api->refine_fetches != 0;
+}
+
+/* True only where the backend-reported copy-ring geometry hook is present
+ * and non-NULL. Size-checked past refine_fetches, so no ABI version bump:
+ * older backends report a smaller struct and read as unknown (the engine
+ * keeps its opts-based facts). */
+static inline int flyx_backend_has_copy_ring_layout(const flyx_backend_api* api) {
+  if (!api) return 0;
+  if (api->abi_version < 90u) return 0;
+  if (api->struct_size <
+      (uint32_t)(offsetof(flyx_backend_api, copy_ring_layout) + sizeof(api->copy_ring_layout)))
+    return 0;
+  return api->copy_ring_layout != 0;
 }
 
 static inline int flyx_backend_has_exact_load(const flyx_backend_api* api) {
