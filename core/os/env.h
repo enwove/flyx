@@ -34,6 +34,11 @@ inline constexpr const char* kLoadReads = "FLYX_LOAD_READS";
 inline constexpr const char* kWarmPrefill = "FLYX_WARM_PREFILL";
 // 2D offload new planner (L2 MemoryTable + L3 rank_candidates + L4 apply_candidate), default OFF.
 inline constexpr const char* kUseNewPlanner = "FLYX_USE_NEW_PLANNER";
+// R3 choice 2b measurement override: force-pick the priced-or-not rebuild
+// candidate with this rows_per_pass once so its relayout series gets live
+// samples (same role as --cycle for fixed widths). 0/unset: off. Organic
+// pricing decides everything otherwise; never a chooser hack.
+inline constexpr const char* kForceRebuildRows = "FLYX_FORCE_REBUILD_ROWS";
 
 // Server & CLI
 inline constexpr const char* kApiKey = "FLYX_API_KEY";

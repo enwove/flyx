@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <set>
 #include <string>
@@ -13,9 +14,9 @@
 #include <unordered_map>
 #include <utility>
 
+#include "core/os/env.h"
 #include "core/plan/layer_inputs.h"
 #include "core/plan/plan_facts.h"
-
 namespace flyx::plan {
 
 namespace {
@@ -2771,7 +2772,44 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
     return PickedPlan{nullptr, NoPlanReason::no_table, OptimalityStatus::none};
   }
 
-  const auto& win = scratch.evaluated[size_t(best_merged_idx)];
+  // R3 choice 2b measurement override (same role as --cycle for fixed
+  // widths): force-pick the rebuild candidate once so its relayout series
+  // gets live samples; afterwards organic pricing takes over. The forced
+  // unit executes the real rebuild and reports real timings (marked
+  // sampled); never a chooser hack. Zero heap allocations on purpose
+  // (steady-state pick is allocation-free): plain getenv + manual parse,
+  // never os::env_int (its wide-char convert allocates).
+  int force_w = 0;
+  if (const char* e = std::getenv(env::kForceRebuildRows)) {
+    int v = 0;
+    for (const char* c = e; *c >= '0' && *c <= '9'; ++c) v = v * 10 + (*c - '0');
+    if (v > 0) force_w = v;
+  }
+  if (force_w > 0 && key.kind != BatchKind::fused_decode) {
+    for (size_t i = 0; i < scratch.evaluated.size(); ++i) {
+      const auto& fev = scratch.evaluated[i];
+      if (!fev.plan || fev.plan->rows_per_pass != force_w) continue;
+      bool is_rebuild = false;
+      for (const auto& st : fev.plan->moves_before.steps) {
+        if (st.action == MoveStep::Action::relayout_session && st.rows_cap_to >= fev.plan->rows_per_pass) {
+          is_rebuild = true;
+          break;
+        }
+      }
+      if (is_rebuild) {
+        best_merged_idx = int(i);
+        // Unpriced candidates skip split caching above; materialize the
+        // lifted split now so the executor runs the measured wide passes.
+        get_cached_split_idx(fev.plan->rows_per_pass, effective_rules_for_plan(*fev.plan, split_input.rules));
+        // A forced measurement run reports real timings; mark it sampled so
+        // traces never mistake it for a priced optimum.
+        scratch.evaluated[i].sampled = true;
+        break;
+      }
+    }
+  }
+
+const auto& win = scratch.evaluated[size_t(best_merged_idx)];
   const OptimalityStatus opt = (any_feasible_unpriced || win.sampled || any_sampled)
                                    ? OptimalityStatus::cheapest_priceable
                                    : OptimalityStatus::certified_minimum;
