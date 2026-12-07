@@ -246,11 +246,20 @@ bool probes_same_structure_and_affine_leaves(const PassAffineProbe& a, const Pas
 // Evaluates a single pass at (p, width) from a CompiledWidthProfile.
 // Returns: 1 = priced (ms_out/noise_out set), 0 = needs on_demand pricer call, -1 = unpriceable.
 int eval_profile_single(const CompiledWidthProfile& prof, int p, double& ms_out, double& noise_out,
-                        int& ops_out, int* exposed_out = nullptr, int* hidden_out = nullptr) noexcept {
-  if (!prof.valid || p < 0 || p > prof.max_p) return -1;
+                        int& ops_out, int* exposed_out = nullptr, int* hidden_out = nullptr,
+                        std::string* missing_out = nullptr) noexcept {
+  if (!prof.valid || p < 0 || p > prof.max_p) {
+    if (missing_out && missing_out->empty()) {
+      *missing_out = !prof.valid ? "compiled width profile invalid" : "context position out of compiled profile range";
+    }
+    return -1;
+  }
   if (prof.form == RunForm::certified_affine) {
     const auto& pieces = prof.pieces;
-    if (pieces.empty()) return -1;
+    if (pieces.empty()) {
+      if (missing_out && missing_out->empty()) *missing_out = "empty certified affine profile";
+      return -1;
+    }
     const CertifiedAffinePiece* pc = nullptr;
     if (pieces.size() == 1) {
       ++ops_out;
@@ -270,9 +279,17 @@ int eval_profile_single(const CompiledWidthProfile& prof, int p, double& ms_out,
         pc = &pieces[lo];
       }
     }
-    if (!pc) return -1;
+    if (!pc) {
+      if (missing_out && missing_out->empty()) *missing_out = "missing certified affine piece for context";
+      return -1;
+    }
     if (pc->on_demand) return 0;
-    if (!pc->ok || !pc->proven) return -1;
+    if (!pc->ok || !pc->proven) {
+      if (missing_out && missing_out->empty()) {
+        *missing_out = pc->missing.empty() ? "unproven compiled affine piece" : pc->missing;
+      }
+      return -1;
+    }
     ++ops_out;
     ms_out = pc->eval_ms(p);
     noise_out = pc->eval_noise(p);
@@ -298,17 +315,26 @@ int eval_profile_single(const CompiledWidthProfile& prof, int p, double& ms_out,
 // Returns: 1 = priced, 0 = needs fallback/on-demand evaluation, -1 = unpriceable.
 int eval_profile_run(const CompiledWidthProfile& prof, int start_p, int count, double& ms_out,
                      double& noise_out, int& ops_out, int* exposed_out = nullptr,
-                     int* hidden_out = nullptr) noexcept {
-  if (!prof.valid || count <= 0 || start_p < 0) return -1;
+                     int* hidden_out = nullptr, std::string* missing_out = nullptr) noexcept {
+  if (!prof.valid || count <= 0 || start_p < 0) {
+    if (missing_out && missing_out->empty()) *missing_out = "compiled width profile invalid";
+    return -1;
+  }
   const int w = prof.width;
   const int last_p = start_p + (count - 1) * w;
-  if (last_p > prof.max_p) return -1;
+  if (last_p > prof.max_p) {
+    if (missing_out && missing_out->empty()) *missing_out = "context position out of compiled profile range";
+    return -1;
+  }
   if (count == 1) {
-    return eval_profile_single(prof, start_p, ms_out, noise_out, ops_out, exposed_out, hidden_out);
+    return eval_profile_single(prof, start_p, ms_out, noise_out, ops_out, exposed_out, hidden_out, missing_out);
   }
   if (prof.form == RunForm::residue_prefix) {
     const auto& pt = prof.prefix;
-    if (pt.empty() || last_p > pt.max_p) return -1;
+    if (pt.empty() || last_p > pt.max_p) {
+      if (missing_out && missing_out->empty()) *missing_out = "residue prefix table out of range";
+      return -1;
+    }
     ops_out += 2;
     const int prev_p = start_p - w;
     const int unp =
@@ -320,7 +346,10 @@ int eval_profile_run(const CompiledWidthProfile& prof, int start_p, int count, d
   }
   if (prof.form == RunForm::certified_affine) {
     const auto& pieces = prof.pieces;
-    if (pieces.empty()) return -1;
+    if (pieces.empty()) {
+      if (missing_out && missing_out->empty()) *missing_out = "empty certified affine profile";
+      return -1;
+    }
     size_t idx = 0;
     if (pieces.size() > 1) {
       size_t lo = 0, hi = pieces.size();
@@ -345,10 +374,18 @@ int eval_profile_run(const CompiledWidthProfile& prof, int start_p, int count, d
     int rem = count;
     while (rem > 0) {
       while (idx < pieces.size() && pieces[idx].p_hi < p_cur) ++idx;
-      if (idx >= pieces.size() || p_cur < pieces[idx].p_lo) return -1;
+      if (idx >= pieces.size() || p_cur < pieces[idx].p_lo) {
+        if (missing_out && missing_out->empty()) *missing_out = "missing certified affine piece for context";
+        return -1;
+      }
       const auto& pc = pieces[idx];
       if (pc.on_demand) return 0;  // caller handles on-demand straddling pass
-      if (!pc.ok || !pc.proven) return -1;
+      if (!pc.ok || !pc.proven) {
+        if (missing_out && missing_out->empty()) {
+          *missing_out = pc.missing.empty() ? "unproven compiled affine piece" : pc.missing;
+        }
+        return -1;
+      }
       const int k_in = std::min(rem, (pc.p_hi - p_cur) / w + 1);
       const int p_first = p_cur;
       const int p_last = p_cur + (k_in - 1) * w;
@@ -1033,7 +1070,7 @@ PickedPlan pick_fused_decode_plan(const PlanPrices& prices, const WorkKey& key, 
     ev.ok = b.total.ok && b.total.proven;
     if (!ev.ok) {
       ev.feasible_unpriced = true;
-      ev.missing = b.total.missing;
+      ev.missing = b.total.missing.empty() ? "unproven move or pass cost" : b.total.missing;
       any_feasible_unpriced = true;
     } else if (!is_move && ev.total_ms < best_stay_ms) {
       best_stay_ms = ev.total_ms;
@@ -1864,7 +1901,8 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
       }
       double pass_ms = 0.0, pass_noise = 0.0;
       int exp_t = 0, hid_t = 0;
-      int status = hp.valid ? eval_profile_single(hp, c_pos, pass_ms, pass_noise, scratch.op_count, &exp_t, &hid_t)
+      int status = hp.valid ? eval_profile_single(hp, c_pos, pass_ms, pass_noise, scratch.op_count, &exp_t, &hid_t,
+                                                  &ev.missing)
                             : 0;
       if (status == 0) {
         // On-demand fallback for narrow straddling/direct single pass.
@@ -1879,7 +1917,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
           pass_noise = pt.noise_ms;
           status = 1;
         } else {
-          ev.missing = pt.missing;
+          ev.missing = pt.missing.empty() ? "unproven pass cost" : pt.missing;
           status = -1;
         }
       }
@@ -1895,6 +1933,17 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
           best_merged_idx = int(mi);
         }
       } else {
+        if (ev.missing.empty()) {
+          PassShape ps{c_pos, r_rows, WorkPhase::decode, 0, {}};
+          const QuotedCandidate* qc =
+              prices.has_quoted_candidates ? &prices.candidates[size_t(mc.canonical_index)] : nullptr;
+          const PricedTime pt = pricer.passes_time(mc.plan, std::span<const PassShape>(&ps, 1), nullptr, qc,
+                                                   &scratch.pricing, mc.layer_inputs, &mc.placement_id);
+          ev.missing = !pt.missing.empty()
+                           ? pt.missing
+                           : ("unmeasured scope in compiled profile (width=" + std::to_string(r_rows) +
+                              ", start_ctx=" + std::to_string(c_pos) + ")");
+        }
         ev.feasible_unpriced = true;
         any_feasible_unpriced = true;
       }
@@ -1969,11 +2018,11 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
         int status = 0;
         if (run.is_full_width && full_wp && full_wp->form != RunForm::direct_schedule) {
           status = eval_profile_run(*full_wp, run.start_context, run.count, r_ms, r_noise, scratch.op_count,
-                                    &r_exp, &r_hid);
+                                    &r_exp, &r_hid, &ev.missing);
         } else if (run.count == 1 && run.width >= 1 && run.width <= FLYX_MAX_ROWS &&
                    prog.hot_decode_profiles[size_t(run.width)].valid) {
           status = eval_profile_single(prog.hot_decode_profiles[size_t(run.width)], run.start_context, r_ms,
-                                       r_noise, scratch.op_count, &r_exp, &r_hid);
+                                       r_noise, scratch.op_count, &r_exp, &r_hid, &ev.missing);
         }
         if (status == 0) {
           // Wide non-affine fenced run (count > 16, direct_schedule): Section 5 sampled run
@@ -2040,7 +2089,8 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
               if (run.count > 1 && run.is_full_width && full_wp && full_wp->form == RunForm::certified_affine) {
                 double s_ms = 0.0, s_noise = 0.0;
                 int s_exp = 0, s_hid = 0;
-                const int s_st = eval_profile_single(*full_wp, pk, s_ms, s_noise, scratch.op_count, &s_exp, &s_hid);
+                const int s_st =
+                    eval_profile_single(*full_wp, pk, s_ms, s_noise, scratch.op_count, &s_exp, &s_hid, &ev.missing);
                 if (s_st == 1) {
                   r_ms += s_ms;
                   r_noise += s_noise;
@@ -2049,6 +2099,12 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
                   continue;
                 }
                 if (s_st == -1) {
+                  if (ev.missing.empty()) {
+                    PassShape ps{pk, run.width, run.phase, run.group_id, {}};
+                    const PricedTime pt = pricer.passes_time(mc.plan, std::span<const PassShape>(&ps, 1), nullptr, qc,
+                                                             &scratch.pricing, mc.layer_inputs, &mc.placement_id);
+                    ev.missing = pt.missing;
+                  }
                   all_ok = false;
                   break;
                 }
@@ -2058,7 +2114,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
                                                        &scratch.pricing, mc.layer_inputs, &mc.placement_id);
               ++scratch.op_count;
               if (!pt.ok || !pt.proven) {
-                ev.missing = pt.missing;
+                ev.missing = pt.missing.empty() ? "unproven pass cost" : pt.missing;
                 all_ok = false;
                 break;
               }
@@ -2071,8 +2127,30 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
         }
         if (status < 0) {
           if (ev.missing.empty()) {
-            ev.missing = "unmeasured scope in compiled profile (width=" + std::to_string(run.width) +
-                         ", start_ctx=" + std::to_string(run.start_context) + ")";
+            int fail_p = run.start_context;
+            if (run.is_full_width && full_wp && full_wp->form == RunForm::residue_prefix &&
+                !full_wp->prefix.empty()) {
+              const auto& pt = full_wp->prefix;
+              for (int k = 0; k < run.count; ++k) {
+                const int pk = run.start_context + k * run.width;
+                if (pk < 0 || pk > pt.max_p) break;
+                const int prev = pk - pt.width;
+                const int prev_u = prev >= 0 ? pt.prefix_unpriceable[size_t(prev)] : 0;
+                if (pt.prefix_unpriceable[size_t(pk)] > prev_u) {
+                  fail_p = pk;
+                  break;
+                }
+              }
+            }
+            PassShape ps{fail_p, run.width, run.phase, run.group_id, {}};
+            const PricedTime pt = pricer.passes_time(mc.plan, std::span<const PassShape>(&ps, 1), nullptr, qc,
+                                                     &scratch.pricing, mc.layer_inputs, &mc.placement_id);
+            if (!pt.missing.empty()) {
+              ev.missing = pt.missing;
+            } else {
+              ev.missing = "unmeasured scope in compiled profile (width=" + std::to_string(run.width) +
+                           ", start_ctx=" + std::to_string(run.start_context) + ")";
+            }
           }
           all_ok = false;
           break;
@@ -2094,6 +2172,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
           best_merged_idx = int(mi);
         }
       } else {
+        if (ev.missing.empty()) ev.missing = "unpriced pass cost";
         ev.feasible_unpriced = true;
         any_feasible_unpriced = true;
       }
@@ -2114,7 +2193,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
           best_merged_idx = int(mi);
         }
       } else {
-        ev.missing = pt.missing;
+        ev.missing = pt.missing.empty() ? "unproven group pass cost" : pt.missing;
         ev.feasible_unpriced = true;
         any_feasible_unpriced = true;
       }

@@ -106,7 +106,14 @@ std::string format_prices_telemetry_trace(const PricesTelemetryTraceRecord& rec)
   return os.str();
 }
 
-std::string format_unit_trace(const UnitTraceRecord& rec) {
+void populate_assumed_values(const plan::PlanPrices& prices, UnitTraceRecord& rec) {
+  for (auto& c : rec.candidates) {
+    c.assumed_values = plan::candidate_assumed_values(prices, &c.plan, -1, c.candidate_index);
+    c.uses_assumed_values = !c.assumed_values.empty();
+  }
+}
+
+std::string format_unit_trace(const UnitTraceRecord& rec, const plan::PlanPrices* prices) {
   std::ostringstream os;
   os << std::setprecision(9);
   os << "{\"type\":\"unit\""
@@ -161,6 +168,7 @@ std::string format_unit_trace(const UnitTraceRecord& rec) {
   int priced_total = 0;
   int cp_priced[3] = {0, 0, 0};
   int cp_unpriced[3] = {0, 0, 0};
+  int cp_pruned[3] = {0, 0, 0};
   os << "},\"candidates\":[";
   for (size_t i = 0; i < rec.candidates.size(); ++i) {
     if (i > 0) os << ',';
@@ -169,6 +177,7 @@ std::string format_unit_trace(const UnitTraceRecord& rec) {
     const int cpi = int(c.plan.cold_path);
     if (cpi >= 0 && cpi < 3) {
       if (c.ok) ++cp_priced[cpi];
+      else if (c.pruned) ++cp_pruned[cpi];
       else ++cp_unpriced[cpi];
     }
     os << "{\"candidate_index\":" << c.candidate_index
@@ -184,15 +193,33 @@ std::string format_unit_trace(const UnitTraceRecord& rec) {
     if (!c.missing.empty()) {
       os << ",\"missing\":";
       append_json_escaped(os, c.missing);
+    } else if ((!c.ok && !c.pruned) || c.feasible_unpriced) {
+      os << ",\"missing\":\"unmeasured scope\"";
     }
+    std::vector<std::string> resolved_assumed;
+    const std::vector<std::string>* assumed_ptr = &c.assumed_values;
+    bool uses_assumed = c.uses_assumed_values || !c.assumed_values.empty();
+    if (!uses_assumed && prices != nullptr) {
+      resolved_assumed = plan::candidate_assumed_values(*prices, &c.plan, -1, c.candidate_index);
+      assumed_ptr = &resolved_assumed;
+      uses_assumed = !resolved_assumed.empty();
+    }
+    os << ",\"uses_assumed_values\":" << (uses_assumed ? "true" : "false") << ",\"assumed_values\":[";
+    for (size_t ai = 0; ai < assumed_ptr->size(); ++ai) {
+      if (ai > 0) os << ',';
+      append_json_escaped(os, (*assumed_ptr)[ai]);
+    }
+    os << ']';
     os << '}';
   }
   os << "],\"candidates_evaluated\":" << rec.candidates.size()
      << ",\"candidates_priced\":" << priced_total
      << ",\"cold_path_counts\":{\"gpu_reads_ram\":{\"priced\":" << cp_priced[0]
-     << ",\"unpriced\":" << cp_unpriced[0] << "},\"gpu_and_cpu\":{\"priced\":" << cp_priced[1]
-     << ",\"unpriced\":" << cp_unpriced[1] << "},\"cpu\":{\"priced\":" << cp_priced[2]
-     << ",\"unpriced\":" << cp_unpriced[2] << "}}"
+     << ",\"unpriced\":" << cp_unpriced[0] << ",\"pruned\":" << cp_pruned[0]
+     << "},\"gpu_and_cpu\":{\"priced\":" << cp_priced[1]
+     << ",\"unpriced\":" << cp_unpriced[1] << ",\"pruned\":" << cp_pruned[1]
+     << "},\"cpu\":{\"priced\":" << cp_priced[2]
+     << ",\"unpriced\":" << cp_unpriced[2] << ",\"pruned\":" << cp_pruned[2] << "}}"
      << ",\"runner_up\":{\"total_ms\":" << rec.runner_up_ms
      << ",\"experts_per_layer\":" << rec.runner_up_plan.experts_per_layer
      << ",\"rows_per_pass\":" << rec.runner_up_plan.rows_per_pass
@@ -385,6 +412,7 @@ bool PlanTraceWriter::open(const std::string& path, std::string* err, bool appen
 void PlanTraceWriter::close() {
   std::lock_guard<std::mutex> lock(mu_);
   enabled_.store(false, std::memory_order_release);
+  cached_assumed_values_.clear();
   if (out_.is_open()) {
     out_.flush();
     out_.close();
@@ -411,6 +439,23 @@ void PlanTraceWriter::write_speed_series(const SpeedSeriesTraceRecord& rec) {
 
 void PlanTraceWriter::write_prices_built(const plan::PlanPrices& prices, double build_ms) {
   if (!enabled()) return;
+  {
+    std::vector<std::pair<plan::OffloadPlan, std::vector<std::string>>> cached;
+    for (size_t i = 0; i < prices.merged_candidates.size(); ++i) {
+      const auto& mc = prices.merged_candidates[i];
+      auto av = plan::candidate_assumed_values(prices, &mc.plan, int(i), mc.canonical_index);
+      if (!av.empty()) cached.emplace_back(mc.plan, std::move(av));
+    }
+    if (cached.empty()) {
+      const size_t n = std::min(prices.candidates.size(), prices.raw_layer_inputs.size());
+      for (size_t i = 0; i < n; ++i) {
+        auto av = plan::candidate_assumed_values(prices, &prices.candidates[i].plan, -1, int(i));
+        if (!av.empty()) cached.emplace_back(prices.candidates[i].plan, std::move(av));
+      }
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    cached_assumed_values_ = std::move(cached);
+  }
   std::string line = plan::format_prices_built_trace(prices, build_ms);
   if (!line.empty() && line.back() == '\n') line.pop_back();
   write_line(line);
@@ -430,8 +475,41 @@ void PlanTraceWriter::write_lookup(const plan::PlanPrices& prices, const plan::W
   write_line(line);
 }
 
-void PlanTraceWriter::write_unit(const UnitTraceRecord& rec) {
+void PlanTraceWriter::write_unit(const UnitTraceRecord& rec, const plan::PlanPrices* prices) {
   if (!enabled()) return;
+  if (prices != nullptr) {
+    write_line(format_unit_trace(rec, prices));
+    return;
+  }
+  std::vector<std::pair<plan::OffloadPlan, std::vector<std::string>>> cached;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    cached = cached_assumed_values_;
+  }
+  if (!cached.empty()) {
+    bool needs_fill = false;
+    for (const auto& c : rec.candidates) {
+      if (!c.uses_assumed_values && c.assumed_values.empty()) {
+        needs_fill = true;
+        break;
+      }
+    }
+    if (needs_fill) {
+      UnitTraceRecord enriched = rec;
+      for (auto& c : enriched.candidates) {
+        if (c.uses_assumed_values || !c.assumed_values.empty()) continue;
+        for (const auto& [pl, av] : cached) {
+          if (pl == c.plan) {
+            c.assumed_values = av;
+            c.uses_assumed_values = !av.empty();
+            break;
+          }
+        }
+      }
+      write_line(format_unit_trace(enriched));
+      return;
+    }
+  }
   write_line(format_unit_trace(rec));
 }
 

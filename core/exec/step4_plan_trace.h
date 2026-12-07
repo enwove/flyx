@@ -71,6 +71,8 @@ struct CandidateTraceEntry {
   double pass_ms = 0.0;
   double move_back_ms = 0.0;
   std::string missing;
+  bool uses_assumed_values = false;
+  std::vector<std::string> assumed_values;
 };
 
 struct DecodeReuseTraceRecord {
@@ -150,10 +152,14 @@ struct UnitTraceRecord {
   std::string refusal_reason;
 };
 
+// Populates uses_assumed_values / assumed_values on every CandidateTraceEntry in rec
+// by inspecting PlanPrices::merged_candidates / raw_layer_inputs.
+void populate_assumed_values(const plan::PlanPrices& prices, UnitTraceRecord& rec);
+
 std::string format_startup_trace(const StartupTraceRecord& rec);
 std::string format_speed_series_trace(const SpeedSeriesTraceRecord& rec);
 std::string format_prices_telemetry_trace(const PricesTelemetryTraceRecord& rec);
-std::string format_unit_trace(const UnitTraceRecord& rec);
+std::string format_unit_trace(const UnitTraceRecord& rec, const plan::PlanPrices* prices = nullptr);
 std::string format_decode_reuse_trace(const DecodeReuseTraceRecord& rec);
 
 class PlanTraceWriter {
@@ -177,7 +183,7 @@ class PlanTraceWriter {
   void write_prices_telemetry(const PricesTelemetryTraceRecord& rec);
   void write_lookup(const plan::PlanPrices& prices, const plan::WorkKey& key, const plan::SplitInput& split_input,
                     const plan::PickedPlan& picked, const plan::PickScratch& scratch, double lookup_us);
-  void write_unit(const UnitTraceRecord& rec);
+  void write_unit(const UnitTraceRecord& rec, const plan::PlanPrices* prices = nullptr);
   void write_decode_reuse(const DecodeReuseTraceRecord& rec);
   void write_refusal(const std::string& what, const std::string& missing, const std::string& invalidated);
   void write_raw_line(const std::string& json_line);
@@ -190,6 +196,7 @@ class PlanTraceWriter {
   mutable std::mutex mu_;
   std::string path_;
   std::ofstream out_;
+  std::vector<std::pair<plan::OffloadPlan, std::vector<std::string>>> cached_assumed_values_;
 };
 
 }  // namespace flyx::exec
