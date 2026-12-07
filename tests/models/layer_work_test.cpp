@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -1732,6 +1733,104 @@ int main() {
       const auto* pm = find_stage(w_pref, "moe_cold_h2d");
       check(w_pref.valid && pf && pm && pf->depends_on.empty() && !pm->depends_on.empty(),
             "item d predicted_prefetch: pre-router prefetch + post-router residual miss gather");
+    }
+  }
+
+  {  // Scenario B: low-bit copy staging + exact refinement-pair fetch H2D stages.
+    // Dense GQA layer at long context: context [300000, 300001), device holds
+    // [0, 4096), copy 16 B/pos, kv 64 B/pos, 8 refine pairs/row.
+    auto scen_b_input = [](int rows, int pos, int dev) {
+      interfaces::LayerWorkInput in;
+      in.layer_index = 0;
+      in.shape.rows = rows;
+      in.shape.context_pos = pos;
+      in.shape.rows_per_pass = rows;
+      in.shape.cpu_threads = 8;
+      in.placement.gpu_kv_positions = dev;
+      in.placement.kv_bytes_per_pos = 64.0;
+      in.placement.has_host_kv_copy = true;
+      in.placement.host_kv_copy_bytes_per_pos = 16.0;
+      in.placement.refine_pairs_per_row = 8.0;
+      return in;
+    };
+    {
+      auto in = scen_b_input(1, 300000, 4096);
+      const auto w = models::build_layer_work(in, llama_dims());
+      const interfaces::WorkStage* cs = find_stage(w, "copy_stage_h2d");
+      const interfaces::WorkStage* rf = find_stage(w, "refine_fetch_h2d");
+      const interfaces::WorkStage* ag = find_stage(w, "attn_gpu");
+      check(w.valid && cs != nullptr && rf != nullptr && ag != nullptr,
+            "Scenario B: copy_stage_h2d + refine_fetch_h2d + attn_gpu all emitted when hosted copy set");
+      if (cs && rf && ag) {
+        const double scan_pos = 300001.0 - 4096.0;
+        check(near(cs->bytes, scan_pos * 16.0) && cs->device == interfaces::WorkStage::Device::pcie_h2d &&
+                  cs->needs_copy_start,
+              "copy_stage_h2d stages the full hosted span once per round (not per tile)");
+        check(near(rf->bytes, 8.0 * 1.0 * 64.0) && rf->device == interfaces::WorkStage::Device::pcie_h2d &&
+                  rf->needs_copy_start,
+              "refine_fetch_h2d fetches pairs_per_row * rows * kv_row bytes");
+        const bool ag_waits_copy =
+            std::find(ag->depends_on.begin(), ag->depends_on.end(), stage_index(w, "copy_stage_h2d")) !=
+            ag->depends_on.end();
+        const bool ag_waits_refine =
+            std::find(ag->depends_on.begin(), ag->depends_on.end(), stage_index(w, "refine_fetch_h2d")) !=
+            ag->depends_on.end();
+        check(ag_waits_copy && ag_waits_refine, "attn_gpu waits for copy staging and refinement fetch");
+      }
+    }
+    {
+      // Chunks: 4 chunks over 2 ring slots, each a quarter of the scan with
+      // serial ring-slot edges; attn_gpu waits for the tail.
+      auto in = scen_b_input(1, 300000, 4096);
+      in.placement.copy_chunks = 4;
+      in.placement.copy_ring_slots = 2;
+      const auto w = models::build_layer_work(in, llama_dims());
+      const double scan_bytes = (300001.0 - 4096.0) * 16.0;
+      bool chunks_ok = w.valid;
+      for (int c = 0; c < 4; ++c) {
+        const interfaces::WorkStage* cs = find_stage(w, "copy_stage_h2d_" + std::to_string(c));
+        chunks_ok = chunks_ok && cs != nullptr && near(cs->bytes, scan_bytes / 4.0);
+        if (c > 0 && cs != nullptr) {
+          const bool chained = std::find(cs->depends_on.begin(), cs->depends_on.end(),
+                                         stage_index(w, "copy_stage_h2d_" + std::to_string(c - 1))) !=
+                               cs->depends_on.end();
+          chunks_ok = chunks_ok && chained;
+        }
+      }
+      check(chunks_ok, "copy_chunks=4 over 2 ring slots: quartered H2D stages with serial slot edges");
+      const interfaces::WorkStage* ag = find_stage(w, "attn_gpu");
+      const bool waits_tail =
+          ag != nullptr && std::find(ag->depends_on.begin(), ag->depends_on.end(),
+                                     stage_index(w, "copy_stage_h2d_3")) != ag->depends_on.end();
+      check(waits_tail, "attn_gpu waits for the last copy chunk");
+    }
+    {
+      // Fully resident (device past the read end): no copy or refine stages.
+      auto in = scen_b_input(1, 300000, 1 << 20);
+      const auto w = models::build_layer_work(in, llama_dims());
+      check(w.valid && find_stage(w, "copy_stage_h2d") == nullptr &&
+                find_stage(w, "refine_fetch_h2d") == nullptr,
+            "all-resident context stages no copy and no refinement");
+    }
+    {
+      // Copy-alone mode (refine_pairs_per_row = 0): copy stages, no refine.
+      auto in = scen_b_input(1, 300000, 4096);
+      in.placement.refine_pairs_per_row = 0.0;
+      const auto w = models::build_layer_work(in, llama_dims());
+      check(w.valid && find_stage(w, "copy_stage_h2d") != nullptr &&
+                find_stage(w, "refine_fetch_h2d") == nullptr,
+            "refine_pairs_per_row=0 stages the copy alone (strata_denom=0 semantics)");
+    }
+    {
+      // Invalid staging inputs refuse explicitly.
+      auto in = scen_b_input(1, 300000, 4096);
+      in.placement.copy_chunks = 0;
+      check(!models::build_layer_work(in, llama_dims()).valid,
+            "copy_chunks=0 refuses explicitly");
+      in = scen_b_input(1, 300000, 4096);
+      in.placement.refine_pairs_per_row = -1.0;
+      check(!models::build_layer_work(in, llama_dims()).valid,
+            "negative refine_pairs_per_row refuses explicitly");
     }
   }
 

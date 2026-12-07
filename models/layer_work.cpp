@@ -359,6 +359,42 @@ AttnTraffic gqa_traffic(const interfaces::LayerWorkInput& in, const interfaces::
   return t;
 }
 
+// Hosted positions of a pass's read span: what the per-round low-bit copy
+// scan stages through (STRATA/AUTO, offload-plan.md section 3). Untiled (the
+// copy streams once per pass, not once per attention tile) and excluding the
+// CPU-computed segment, whose KV the CPU reads directly from RAM.
+double hosted_copy_scan_positions(const interfaces::LayerWorkInput& in, int sliding_window) {
+  if (!in.placement.has_host_kv_copy) return 0.0;
+  const int64_t dev = std::max<int64_t>(0, in.placement.gpu_kv_positions);
+  const int64_t cb = std::max<int64_t>(0, in.placement.cpu_kv_begin);
+  const int64_t ce = std::max(cb, int64_t(in.placement.cpu_kv_end));
+  auto span_hosted = [&](int64_t lo, int64_t hi) -> double {
+    const int64_t h0 = std::max(lo, dev);
+    double h = double(std::max<int64_t>(0, hi - h0));
+    if (ce > cb) {
+      h -= double(std::max<int64_t>(0, std::min(hi, ce) - std::max(h0, cb)));
+    }
+    return std::max(0.0, h);
+  };
+  if (in.shape.fused_request_count > 0) {
+    double total = 0.0;
+    for (int k = 0; k < in.shape.fused_request_count; ++k) {
+      const auto& req = in.shape.fused_requests[size_t(k)];
+      if (req.rows <= 0 || req.context_pos < 0) continue;
+      const int64_t pk = req.context_pos;
+      const int64_t rk = int64_t(req.rows);
+      const int64_t read_lo =
+          sliding_window > 0 ? std::max<int64_t>(0, pk + 1 - int64_t(sliding_window)) : 0;
+      total += span_hosted(read_lo, pk + rk);
+    }
+    return total;
+  }
+  const int r = in.shape.rows;
+  const int p = in.shape.context_pos;
+  const int read_lo = sliding_window > 0 ? std::max(0, p + 1 - sliding_window) : 0;
+  return span_hosted(int64_t(read_lo), int64_t(p) + int64_t(r));
+}
+
 int emit_attention_tail(WorkContext& ctx, int front, int index, const AttnTraffic& t, double kv_row) {
   interfaces::LayerWork& out = *ctx.out;
   const interfaces::LayerWorkInput& in = *ctx.in;
@@ -394,6 +430,54 @@ int emit_attention_tail(WorkContext& ctx, int front, int index, const AttnTraffi
     out.stages[size_t(kv_host)].needs_copy_start = true;
     out.stages[size_t(kv_host)].depends_on.push_back(front);
   }
+  // Scenario B: the hosted low-bit copy scans through the copy ring ahead of
+  // attention, in executor copy_plan order (backends/cuda/regions/plan.cpp
+  // forward_nodes: per layer in node order, chunked over round-robin
+  // copy-ring slots), then the exact refinement pairs fetch from home. Both
+  // share the single H2D queue with streamed weights and host-KV reads
+  // (stage_schedule t_h2d: one queue in real executor issue order).
+  int copy_tail = -1;
+  if (in.placement.has_host_kv_copy && in.placement.host_kv_copy_bytes_per_pos > 0.0) {
+    const double scan_pos = hosted_copy_scan_positions(in, dims.sliding_window);
+    const double scan_bytes = scan_pos * in.placement.host_kv_copy_bytes_per_pos;
+    if (scan_bytes > 0.0) {
+      const int chunks = std::max(1, in.placement.copy_chunks);
+      const int slots = std::max(0, in.placement.copy_ring_slots);
+      int prev_chunk = -1;
+      for (int c = 0; c < chunks; ++c) {
+        std::string chunk_id = "copy_stage_h2d";
+        if (chunks > 1) {
+          chunk_id += "_" + std::to_string(c);
+        }
+        int cs = add_stage(*ctx.out, *ctx.in, chunk_id.c_str(), WorkStage::Device::pcie_h2d,
+                           scan_bytes / double(chunks), 0, in.shape.kv_dtype, WorkStage::WorkAxis::bytes,
+                           ctx.stage_pool, ctx.dims);
+        out.stages[size_t(cs)].pinned_host = true;
+        out.stages[size_t(cs)].needs_copy_start = true;
+        out.stages[size_t(cs)].depends_on.push_back(front);
+        if (prev_chunk >= 0 && slots > 0) {
+          // Ring-slot non-overlap: chunk c reuses a slot only after the
+          // previous chunk's slot work is ordered (executor issues chunks in
+          // copy_plan order over copy_ring_slots round-robin slots).
+          out.stages[size_t(cs)].depends_on.push_back(prev_chunk);
+        }
+        prev_chunk = cs;
+      }
+      copy_tail = prev_chunk;
+      if (in.placement.refine_pairs_per_row > 0.0 && r > 0) {
+        const double refine_bytes = in.placement.refine_pairs_per_row * double(r) * kv_row;
+        if (refine_bytes > 0.0) {
+          int rf = add_stage(ctx, "refine_fetch_h2d", WorkStage::Device::pcie_h2d, refine_bytes, 0,
+                             in.shape.kv_dtype, WorkStage::WorkAxis::bytes);
+          out.stages[size_t(rf)].pinned_host = true;
+          out.stages[size_t(rf)].needs_copy_start = true;
+          out.stages[size_t(rf)].depends_on.push_back(front);
+          if (copy_tail >= 0) out.stages[size_t(rf)].depends_on.push_back(copy_tail);
+          copy_tail = rf;
+        }
+      }
+    }
+  }
   int gpu = -1;
   if (gpu_pairs > 0 || cpu_pairs == 0) {
     // GPU compute stage carries its attention work axis w and Q/O activations only
@@ -405,6 +489,7 @@ int emit_attention_tail(WorkContext& ctx, int front, int index, const AttnTraffi
     out.stages[size_t(gpu)].depends_on.push_back(front);
     if (index >= 0) out.stages[size_t(gpu)].depends_on.push_back(index);
     if (kv_host >= 0) out.stages[size_t(gpu)].depends_on.push_back(kv_host);
+    if (copy_tail >= 0) out.stages[size_t(gpu)].depends_on.push_back(copy_tail);
   }
   int h2d = -1, merge = -1;
   if (cpu_pairs > 0) {
@@ -1405,6 +1490,14 @@ void build_layer_work_into(const interfaces::LayerWorkInput& in, const interface
   if (moe && (dims.top_k <= 0 || dims.top_k > dims.n_experts)) {
     out.valid = false;
     out.error = "invalid model inputs: bad MoE geometry";
+    return;
+  }
+  // Scenario B low-bit copy staging inputs are explicit and non-negative:
+  // chunks >= 1, ring slots >= 0, refine pairs >= 0 (0: the copy alone).
+  if (in.placement.copy_chunks < 1 || in.placement.copy_ring_slots < 0 ||
+      !std::isfinite(in.placement.refine_pairs_per_row) || in.placement.refine_pairs_per_row < 0.0) {
+    out.valid = false;
+    out.error = "invalid model inputs: bad low-bit copy staging (chunks, ring slots, refine pairs)";
     return;
   }
   const int EI = dims.expert_inter > 0 ? dims.expert_inter : dims.inter;

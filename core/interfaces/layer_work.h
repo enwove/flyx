@@ -153,6 +153,18 @@ struct LayerPlacementInput {
   // host_kv_copy_bytes_per_pos must be > 0 (missing/zero refuses).
   bool has_host_kv_copy = false;
   double host_kv_copy_bytes_per_pos = 0;
+  // Scenario B low-bit copy staging (STRATA/AUTO; never a plan choice):
+  // exact refinement pairs fetched per row per round (0: the copy alone,
+  // matching strata_denom=0). This is the engine's numerics input (the
+  // kv_full_precision_rows family); the pricer treats it as authoritative.
+  double refine_pairs_per_row = 0.0;
+  // Copy-ring staging: chunks the hosted copy streams through per pass
+  // (>= 1) and the ring slots chunks cycle over (0: whole copy, no slot
+  // constraint). The engine fills backend-reported strata_copy_chunks /
+  // strata_copy_slots when available; chunk-to-chunk ring-slot non-overlap is
+  // modeled as an explicit edge (see copy_stage_h2d in models/layer_work.cpp).
+  int copy_chunks = 1;
+  int copy_ring_slots = 0;
   // Expert placement: resident experts of this layer, the cold experts, and
   // how the cold ones compute. On a MoE layer both lists must be explicit,
   // disjoint, and cover 0..n_experts-1 together: residency is never invented

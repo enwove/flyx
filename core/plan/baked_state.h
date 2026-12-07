@@ -23,6 +23,10 @@ struct LayerResidency {
   bool dense_on_device = false;  // whole-layer weights (gpu_layers), fixed at load
   int resident_experts = 0;      // routed experts on the device (MoE layers)
   int kv_device_positions = 0;   // this layer's K/V positions [0, n) on the device
+  // Scenario B (section 9): this attention layer's low-bit copy resident on
+  // the device (a whole copy at a time). Set by decode_layout's R0 fill;
+  // admission translates it into per-cache copy_host.
+  bool copy_on_device = false;
   bool operator==(const LayerResidency&) const = default;
 };
 
@@ -43,6 +47,12 @@ struct LayerStatic {
   std::optional<double> disk_read_bytes;     // L2-quoted disk read bytes (when weight_on_disk)
   bool has_host_kv_copy = false;             // separate hosted KV copy alongside primary KV
   double host_kv_copy_bytes_per_pos = 0;     // byte width per position of hosted KV copy (required > 0 when enabled)
+  // Scenario B low-bit copy staging (STRATA/AUTO; never a plan choice):
+  // exact refinement pairs per row per round (0: copy alone), copy chunks per
+  // pass (>= 1) and copy-ring slots chunks cycle over (0: whole, no slot edge).
+  double refine_pairs_per_row = 0.0;
+  int copy_chunks = 1;
+  int copy_ring_slots = 0;
   // Section 5 items a-d per-layer static metadata exported by load/model:
   int weight_buffer_slot = -1;               // fixed LayerRing slot (>=0: explicit; <0: archived-block parity)
   std::optional<double> measured_cpu_cold_share;  // per-layer conditional CPU share for gpu_and_cpu
