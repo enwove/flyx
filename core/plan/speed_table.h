@@ -227,6 +227,11 @@ struct ResidencySeries {
 bool record_residency_point(SpeedTable& speed, ResidencySeries::Direction direction, double bytes, double min_ms,
                             double max_ms, int sample_count, std::string* diagnostic);
 
+// Validated insert entry for temporary own_row_buffers alloc/free points
+// (plan_lower(temporary=1) and plan_free), keyed by workspace_bytes.
+bool record_row_buffer_point(SpeedTable& speed, bool is_free, double bytes, double min_ms, double max_ms,
+                             int sample_count, std::string* diagnostic);
+
 // Section 5 item e: joint class-specific service evidence for concurrent host
 // RAM users (CPU cold experts + PCIe H2D/D2H DMA, and concurrent H2D + D2H)
 // measured at matched sizes, thread count, and host memory class.
@@ -273,6 +278,11 @@ struct SpeedTable {
   // never rises). The move is kind-free: one series per direction for both
   // batch kinds. All points enter through record_residency_point.
   std::vector<ResidencySeries> residency_series;
+  // Measured temporary own_row_buffers lifecycle (alloc on plan_lower(temporary=1),
+  // free on plan_free), keyed by workspace_bytes. All points enter through
+  // record_row_buffer_point.
+  std::vector<ResidencySeries::Point> row_buffer_alloc_points;
+  std::vector<ResidencySeries::Point> row_buffer_free_points;
   // Section 5 item e: joint class-specific concurrent CPU+DMA & H2D+D2H profiles.
   std::vector<ConcurrentRamProfile> concurrent_ram_profiles;
 };

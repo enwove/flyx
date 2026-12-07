@@ -77,6 +77,31 @@ PricedTime validated_graph_capture(const TimeSource* time, const char* context_r
   return out;
 }
 
+PricedTime validated_row_buffer_move(const TimeSource* time, bool is_free, const QuotedCandidate* quote) {
+  PricedTime out;
+  const char* leg = is_free ? "return" : "outward";
+  const char* fn = is_free ? "row_buffer_free_ms" : "row_buffer_alloc_ms";
+  if (!time) {
+    out.missing = std::string("unmeasured scope: ") + fn + " for own_row_buffers " + leg + " move";
+    return out;
+  }
+  if (!quote || quote->workspace_bytes == 0) {
+    out.missing = std::string("unmeasured scope: own_row_buffers ") + leg + " move requires quoted workspace_bytes";
+    return out;
+  }
+  const TransferBound b = is_free ? time->row_buffer_free_ms(double(quote->workspace_bytes))
+                                  : time->row_buffer_alloc_ms(double(quote->workspace_bytes));
+  if (!b.ok) {
+    out.missing = b.missing;
+    return out;
+  }
+  out.ok = true;
+  out.ms = b.ms;
+  out.noise_ms = b.noise_ms;
+  out.proven = b.sample_count >= 2;
+  return out;
+}
+
 }  // namespace
 
 PricedTime MoveCost::ms(const BakedState& from, const OffloadPlan& to, const QuotedCandidate* quote) const {
@@ -89,6 +114,11 @@ PricedTime MoveCost::ms(const BakedState& from, const OffloadPlan& to, const Quo
   }
   const bool cached = has_cached_graph_shape(from, to);
   if (same_residency(from, to.experts_per_layer)) {
+    if (to.own_row_buffers) {
+      // Temporary own_row_buffers prefill plans (flyx_program::temporary = 1) allocate
+      // their own device row buffers and never capture a CUDA round graph.
+      return validated_row_buffer_move(time_, false, quote);
+    }
     // A -> A moves nothing; an uncached destination plan pays graph capture once.
     if (cached) {
       out.ok = true;
@@ -146,7 +176,14 @@ PricedTime MoveCost::ms(const BakedState& from, const OffloadPlan& to, const Quo
     noise_ms += grow.noise_ms;
     proven = proven && (grow.sample_count >= 2);
   }
-  if (!cached || invalidates_graph) {
+  if (to.own_row_buffers) {
+    // Temporary prefill plans allocate own_row_buffers and never capture a CUDA round graph.
+    const PricedTime rb = validated_row_buffer_move(time_, false, quote);
+    if (!rb.ok) return rb;
+    ms += rb.ms;
+    noise_ms += rb.noise_ms;
+    proven = proven && rb.proven;
+  } else if (!cached || invalidates_graph) {
     const PricedTime cap = validated_graph_capture(
         time_, invalidates_graph ? "for a graph-invalidating move" : "for an uncached plan");
     if (!cap.ok) return cap;
@@ -171,8 +208,11 @@ PricedTime MoveCost::ms(const OffloadPlan& from, const BakedState& to, const Quo
   }
   const std::vector<LayerResidency>& end_res = to.effective_end_residency();
   // Return leg to end_residency (R0 by default): if `from` already has its
-  // residency, nothing moves and outward leg accounted for graph capture.
+  // residency, nothing moves except freeing temporary own_row_buffers when used.
   if (same_residency_vec(end_res, from.experts_per_layer)) {
+    if (from.own_row_buffers) {
+      return validated_row_buffer_move(time_, true, quote);
+    }
     out.ok = true;
     out.ms = 0;
     out.proven = true;
@@ -204,6 +244,13 @@ PricedTime MoveCost::ms(const OffloadPlan& from, const BakedState& to, const Quo
   double ms = 0;
   double noise_ms = 0;
   bool proven = true;
+  if (from.own_row_buffers) {
+    const PricedTime rb = validated_row_buffer_move(time_, true, quote);
+    if (!rb.ok) return rb;
+    ms += rb.ms;
+    noise_ms += rb.noise_ms;
+    proven = proven && rb.proven;
+  }
   if (evict_bytes > 0) {
     const TransferBound shrink =
         time_->residency_change_ms(ResidencySeries::Direction::shrink, double(evict_bytes));

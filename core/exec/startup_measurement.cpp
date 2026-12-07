@@ -911,9 +911,11 @@ bool load_startup_measurements(const std::string& cache_dir, const std::string& 
   loaded.copy_start_ms = speed_value_from_json(j.value("copy_start_ms", nlohmann::json{}));
   loaded.sync_ms = speed_value_from_json(j.value("sync_ms", nlohmann::json{}));
   // Preserve any model-specific measurements already present; never load cross-model
-  // graph_capture_ms or residency_series from the shared GPU file.
+  // graph_capture_ms, residency_series, or row_buffer lifecycle points from the shared GPU file.
   loaded.graph_capture_ms = speed->graph_capture_ms;
   loaded.residency_series = speed->residency_series;
+  loaded.row_buffer_alloc_points = speed->row_buffer_alloc_points;
+  loaded.row_buffer_free_points = speed->row_buffer_free_points;
 
   if (j.contains("measurement_series") && j["measurement_series"].is_array()) {
     for (const auto& s : j["measurement_series"]) {
@@ -996,6 +998,15 @@ bool save_model_startup_measurements(const std::string& cache_dir, const std::st
     res.push_back({{"direction", int(rs.direction)}, {"points", std::move(pts)}});
   }
   j["residency_series"] = std::move(res);
+  auto encode_pts = [](const std::vector<plan::ResidencySeries::Point>& pts_in) {
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& p : pts_in) {
+      arr.push_back({{"bytes", p.bytes}, {"min_ms", p.min_ms}, {"max_ms", p.max_ms}, {"sample_count", p.sample_count}});
+    }
+    return arr;
+  };
+  j["row_buffer_alloc_points"] = encode_pts(speed.row_buffer_alloc_points);
+  j["row_buffer_free_points"] = encode_pts(speed.row_buffer_free_points);
   const std::string path = model_startup_cache_path(cache_dir, model_key);
   if (!interfaces::write_file_atomic(os::to_path(path), j.dump())) {
     if (err) *err = "failed to write per-model startup cache: " + path;
@@ -1031,6 +1042,19 @@ bool load_model_startup_measurements(const std::string& cache_dir, const std::st
       }
     }
   }
+  speed->row_buffer_alloc_points.clear();
+  speed->row_buffer_free_points.clear();
+  auto decode_pts = [&](const char* field, bool is_free) {
+    if (!j.contains(field) || !j[field].is_array()) return;
+    for (const auto& jp : j[field]) {
+      if (!jp.is_object()) continue;
+      std::string diag;
+      plan::record_row_buffer_point(*speed, is_free, jp.value("bytes", 0.0), jp.value("min_ms", 0.0),
+                                    jp.value("max_ms", 0.0), jp.value("sample_count", 0), &diag);
+    }
+  };
+  decode_pts("row_buffer_alloc_points", false);
+  decode_pts("row_buffer_free_points", true);
   ++speed->version;
   return true;
 }

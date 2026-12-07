@@ -7,6 +7,7 @@
 #include <cmath>
 #include <string>
 
+#include "core/plan/candidate_source.h"
 #include "core/plan/move_cost.h"
 #include "tests/common/check.h"
 
@@ -170,11 +171,79 @@ void return_graph_matches_exact_destination_shape() {
         "mismatched order on return_graph_plan pays return graph capture");
 }
 
+void own_row_buffers_measured_alloc_and_free() {
+  plan::SpeedTable speed = speed_with_residency();
+  std::string diag;
+  constexpr double kMiB = 1024.0 * 1024.0;
+  check(plan::record_row_buffer_point(speed, false, 256.0 * kMiB, 5.0, 5.5, 3, &diag),
+        "row_buffer_alloc small point records");
+  check(plan::record_row_buffer_point(speed, false, 1246.0 * kMiB, 23.0, 24.5, 3, &diag),
+        "row_buffer_alloc large point records");
+  check(plan::record_row_buffer_point(speed, true, 256.0 * kMiB, 4.0, 4.5, 3, &diag),
+        "row_buffer_free small point records");
+  check(plan::record_row_buffer_point(speed, true, 1246.0 * kMiB, 20.0, 22.0, 3, &diag),
+        "row_buffer_free large point records");
+
+  plan::TimeSource time(speed, plan::BatchKind::single);
+  plan::MoveCost moves(time);
+  plan::BakedState b = baked(8);  // cached_graph_plans is empty (no round graph captured yet)
+
+  plan::OffloadPlan wide_stay = plan(8);
+  wide_stay.rows_per_pass = 4096;
+  wide_stay.own_row_buffers = true;
+  plan::QuotedCandidate qc;
+  qc.plan = wide_stay;
+  qc.workspace_bytes = uint64_t(1246.0 * kMiB);
+
+  // Stay with own_row_buffers=true: outward pays measured alloc (24.5 ms) and does NOT charge graph_capture_ms (0.5);
+  // return pays measured free (22.0 ms), NOT 0 ms!
+  const plan::PricedTime out_stay = moves.ms(b, wide_stay, &qc);
+  const plan::PricedTime back_stay = moves.ms(wide_stay, b, &qc);
+  check(out_stay.ok && near(out_stay.ms, 24.5) && out_stay.proven,
+        "own_row_buffers stay outward pays measured alloc only (no graph_capture_ms)");
+  check(back_stay.ok && near(back_stay.ms, 22.0) && back_stay.proven,
+        "own_row_buffers stay return pays measured free (not 0)");
+
+  // Loan with own_row_buffers=true: outward pays shrink (0.5) + alloc (24.5), NO outward graph_capture_ms;
+  // return pays free (22.0) + grow (0.7) + return graph_capture_ms (0.5, since R0 uncached) = 23.2.
+  plan::OffloadPlan wide_loan = plan(4);
+  wide_loan.rows_per_pass = 4096;
+  wide_loan.own_row_buffers = true;
+  plan::QuotedCandidate loan_qc;
+  loan_qc.plan = wide_loan;
+  loan_qc.workspace_bytes = uint64_t(1246.0 * kMiB);
+  loan_qc.evict_bytes = 1 << 20;
+  loan_qc.reload_bytes = 0;
+  loan_qc.return_evict_bytes = 0;
+  loan_qc.return_reload_bytes = 1 << 20;
+  const plan::PricedTime out_loan = moves.ms(b, wide_loan, &loan_qc);
+  const plan::PricedTime back_loan = moves.ms(wide_loan, b, &loan_qc);
+  check(out_loan.ok && near(out_loan.ms, 0.5 + 24.5) && out_loan.proven,
+        "own_row_buffers loan outward pays shrink + measured alloc (no outward graph_capture_ms)");
+  check(back_loan.ok && near(back_loan.ms, 22.0 + 0.7 + 0.5) && back_loan.proven,
+        "own_row_buffers loan return pays measured free + grow + uncached return graph_capture_ms");
+
+  // Missing row_buffer measurement refuses cleanly naming its scope.
+  plan::SpeedTable no_rb = speed_with_residency();
+  plan::TimeSource no_rb_time(no_rb, plan::BatchKind::single);
+  plan::MoveCost no_rb_moves(no_rb_time);
+  const plan::PricedTime miss_out = no_rb_moves.ms(b, wide_stay, &qc);
+  const plan::PricedTime miss_back = no_rb_moves.ms(wide_stay, b, &qc);
+  check(!miss_out.ok && miss_out.missing.find("row_buffer_alloc_ms") != std::string::npos,
+        "unmeasured own_row_buffers outward refuses naming row_buffer_alloc_ms");
+  check(!miss_back.ok && miss_back.missing.find("row_buffer_free_ms") != std::string::npos,
+        "unmeasured own_row_buffers return refuses naming row_buffer_free_ms");
+  const plan::PricedTime no_quote = moves.ms(b, wide_stay, nullptr);
+  check(!no_quote.ok && no_quote.missing.find("workspace_bytes") != std::string::npos,
+        "own_row_buffers without quoted workspace_bytes refuses");
+}
+
 }  // namespace
 
 int main() {
   stay_moves_and_single_capture();
   shrink_and_grow();
   return_graph_matches_exact_destination_shape();
+  own_row_buffers_measured_alloc_and_free();
   return flyx::test::finish("move_cost_test");
 }

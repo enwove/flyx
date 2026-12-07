@@ -262,6 +262,27 @@ bool record_residency_point(SpeedTable& speed, ResidencySeries::Direction direct
   return true;
 }
 
+bool record_row_buffer_point(SpeedTable& speed, bool is_free, double bytes, double min_ms, double max_ms,
+                             int sample_count, std::string* diagnostic) {
+  if (!(bytes > 0) || !std::isfinite(bytes)) {
+    if (diagnostic) *diagnostic = "rejected row_buffer point: non-positive or non-finite bytes";
+    return false;
+  }
+  if (!is_valid_transfer_point(bytes, min_ms, diagnostic)) return false;
+  if (!is_valid_transfer_point(bytes, max_ms, diagnostic)) return false;
+  if (!std::isfinite(min_ms) || !std::isfinite(max_ms) || min_ms < 0 || max_ms < min_ms) {
+    if (diagnostic) *diagnostic = "rejected row_buffer point: non-finite, negative, or unordered interval";
+    return false;
+  }
+  if (sample_count < 0) {
+    if (diagnostic) *diagnostic = "rejected row_buffer point: negative sample_count";
+    return false;
+  }
+  auto& dst = is_free ? speed.row_buffer_free_points : speed.row_buffer_alloc_points;
+  dst.push_back(ResidencySeries::Point{bytes, min_ms, max_ms, sample_count});
+  return true;
+}
+
 double dtype_bytes(int32_t dtype) {
   switch (dtype) {
     case FLYX_DT_BF16:
