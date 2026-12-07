@@ -5375,7 +5375,7 @@ void forced_layer_experts_and_cold_paths_e2e() {
       {"moe_cpu", "cpu_ref"},    {"moe_merge", "cpu_ref"},
   };
   int cp_idx = 0;
-  for (const char* path_opt : {"expert_path=mapped", "expert_path=hybrid", "expert_path=cpu"}) {
+  for (const char* path_opt : {"expert_path=mapped", "expert_path=hybrid", "expert_path=mapped,expert_hybrid=1", "expert_path=cpu"}) {
     setup_exact_delegate();
     g_del.api.open = [](const flyx_model_desc* desc, const flyx_open_options* oo, flyx_bmodel** out) -> int {
       ++g_del.open_calls;
@@ -5393,7 +5393,8 @@ void forced_layer_experts_and_cold_paths_e2e() {
     if (std::string(path_opt) == "expert_path=cpu") {
       cp_enum = interfaces::ColdExpertPath::cpu;
       g_del.observed_cold_path = FLYX_OBSERVED_COLD_CPU;
-    } else if (std::string(path_opt) == "expert_path=hybrid") {
+    } else if (std::string(path_opt) == "expert_path=hybrid" ||
+               std::string(path_opt) == "expert_path=mapped,expert_hybrid=1") {
       cp_enum = interfaces::ColdExpertPath::gpu_and_cpu;
       g_del.observed_cold_path = FLYX_OBSERVED_COLD_GPU_AND_CPU;
     } else {
@@ -5408,9 +5409,13 @@ void forced_layer_experts_and_cold_paths_e2e() {
     engine.set_speed_table_for_test(speed, cp_kernels);
     err.clear();
     const bool ok = engine.load(model_path, cp_opts, &err);
-    const std::string want_cp = std::string(path_opt) == "expert_path=cpu"
-                                    ? "cpu"
-                                    : (std::string(path_opt) == "expert_path=hybrid" ? "gpu_and_cpu" : "gpu_reads_ram");
+    const std::string want_cp =
+        std::string(path_opt) == "expert_path=cpu"
+            ? "cpu"
+            : ((std::string(path_opt) == "expert_path=hybrid" ||
+                std::string(path_opt) == "expert_path=mapped,expert_hybrid=1")
+                   ? "gpu_and_cpu"
+                   : "gpu_reads_ram");
     std::string got_cp;
     {
       std::ifstream tr(cp_opts.plan_trace_path);

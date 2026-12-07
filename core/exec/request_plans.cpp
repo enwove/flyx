@@ -2086,17 +2086,23 @@ plan::MemoryTable::ObservedCandidateSizing Engine::new_planner_observe_post_open
       flyx_open_options oo = new_planner_build_open_opts(
           rq.gpu_layers, rq.gpu_experts_per_layer, q_layout.max_ctx, rq.cold_path, rq.order,
           new_planner_.tiers, new_planner_.vdev_abi, new_planner_.vquant_abi, new_planner_.dw_abi,
-          new_planner_.open_opts_text, &opts_buf, uint64_t{0});
-      if (interfaces::ple_table(file_) && oo.ple_placement == FLYX_PLE_AUTO) oo.ple_placement = FLYX_PLE_HOST;
+          new_planner_.open_opts_text, &opts_buf);
       const uint64_t free_vram = inputs.device_free.value_or(0);
       const uint64_t total_vram = inputs.device_total.value_or(0);
+      std::optional<uint64_t> est_pinned_room = inputs.free_pinned_ram_bytes;
+      if (est_pinned_room && bm_ && *est_pinned_room != UINT64_MAX &&
+          new_planner_.current_pinned_ram_bytes > 0) {
+        est_pinned_room = (*est_pinned_room > UINT64_MAX - new_planner_.current_pinned_ram_bytes)
+                              ? UINT64_MAX
+                              : (*est_pinned_room + new_planner_.current_pinned_ram_bytes);
+      }
       if (new_planner_.exact_load && api_->estimate_load_layout) {
         const flyx_open_layout_options exact{oo, counts.data(), uint32_t(counts.size())};
         flyx_dense_stream_estimate dse{};
         const int rc =
-            new_planner_.pinned_load && inputs.free_pinned_ram_bytes && api_->estimate_load_layout_with_pinned_room
+            new_planner_.pinned_load && est_pinned_room && api_->estimate_load_layout_with_pinned_room
                 ? api_->estimate_load_layout_with_pinned_room(
-                      &model_->desc(), &exact, free_vram, total_vram, *inputs.free_pinned_ram_bytes, &est, &dse)
+                      &model_->desc(), &exact, free_vram, total_vram, *est_pinned_room, &est, &dse)
                 : api_->estimate_load_layout(&model_->desc(), &exact, free_vram, total_vram, &est, &dse);
         have_est = (rc == 0);
       } else if (api_->estimate_load) {
@@ -2128,15 +2134,32 @@ plan::MemoryTable::ObservedCandidateSizing Engine::new_planner_observe_post_open
                                                                  : m.pinned_ram_bytes + m.pageable_ram_bytes;
       m.cold_expert_ram_bytes = std::min(host_sum, cold_exp_bytes);
       const uint64_t host_general = host_sum - m.cold_expert_ram_bytes;
-      if (host_general > 0) {
+      uint64_t streamed_dense = 0;
+      std::vector<plan::MemoryEntry> dense_cells;
+      if (rq.gpu_layers < new_planner_.n_layers) {
+        const plan::MemoryLocation dense_loc =
+            est.offload_pinned_bytes > 0 ? plan::MemoryLocation::pinned_ram : plan::MemoryLocation::pageable_ram;
+        for (const auto& en : new_planner_.entries) {
+          if (en.kind == plan::MemoryEntry::Kind::whole_layer && en.layer >= rq.gpu_layers) {
+            streamed_dense = streamed_dense > UINT64_MAX - en.bytes ? UINT64_MAX : streamed_dense + en.bytes;
+            auto cell = en;
+            cell.location = dense_loc;
+            dense_cells.push_back(std::move(cell));
+          }
+        }
+      }
+      obs_c.dense_host_cells = std::move(dense_cells);
+      if (host_general > 0 || streamed_dense > 0) {
         using Traffic = plan::MemoryNeeded::CandidateQuote::PcieTraffic;
         using Phase = plan::MemoryNeeded::CandidateQuote::Phase;
         using BytesPer = plan::MemoryNeeded::CandidateQuote::BytesPer;
         using CountedBy = plan::MemoryNeeded::CandidateQuote::BytesCountedBy;
-        m.main_model_non_expert_prefill_pcie_traffic =
-            Traffic{host_general, Phase::prefill, BytesPer::pass, CountedBy::backend_formula, "", true};
-        m.main_model_non_expert_decode_pcie_traffic =
-            Traffic{host_general, Phase::decode, BytesPer::round, CountedBy::backend_formula, "", true};
+        Traffic pre{streamed_dense, Phase::prefill, BytesPer::pass, CountedBy::backend_formula, "",
+                    streamed_dense > 0};
+        Traffic dec{streamed_dense, Phase::decode, BytesPer::round, CountedBy::backend_formula, "",
+                    streamed_dense > 0};
+        m.main_model_non_expert_prefill_pcie_traffic = pre;
+        m.main_model_non_expert_decode_pcie_traffic = dec;
       }
       *out_main = std::move(m);
       const uint64_t raw_ws =
@@ -2144,7 +2167,7 @@ plan::MemoryTable::ObservedCandidateSizing Engine::new_planner_observe_post_open
               ? est.min_runtime_bytes
               : est.prefill_fixed_bytes + uint64_t(std::max(0, rq.rows_per_pass)) * est.prefill_row_bytes;
       *out_ws = raw_ws;
-    } else if (bm_ && api_ && api_->memory) {
+    } else if (bm_ && api_ && api_->memory && !new_planner_.exact_load) {
       flyx_memory_info mi{};
       if (api_->memory(bm_, &mi) == 0) {
         plan::MemoryTable::MainModelMemory m;
@@ -2399,13 +2422,21 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
   std::vector<plan::LayerResidency> tgt_layer_res =
       !target.layer_residency.empty() ? target.layer_residency : new_planner_.layer_residency;
   if (target.layer_residency.empty() && !tgt_layer_res.empty()) {
+    size_t kv_idx = 0;
     for (int l = 0; l < int(tgt_layer_res.size()); ++l) {
       tgt_layer_res[size_t(l)].dense_on_device = (l < tgt_layers);
       if (l < int(new_planner_.layer_meta.size()) && new_planner_.layer_meta[size_t(l)].n_experts > 0) {
         tgt_layer_res[size_t(l)].resident_experts =
             std::clamp(tgt_experts, 0, new_planner_.layer_meta[size_t(l)].n_experts);
       }
-      tgt_layer_res[size_t(l)].kv_device_positions = dest_layout.device_positions;
+      const bool has_kv = l < int(new_planner_.layer_meta.size()) ? new_planner_.layer_meta[size_t(l)].has_kv : true;
+      if (has_kv) {
+        tgt_layer_res[size_t(l)].kv_device_positions =
+            kv_idx < dest_dev_pos.size() ? dest_dev_pos[kv_idx] : dest_layout.device_positions;
+        ++kv_idx;
+      } else {
+        tgt_layer_res[size_t(l)].kv_device_positions = 0;
+      }
     }
   }
 
@@ -2902,6 +2933,7 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
       new_planner_.table->advance_quote_version();
       new_planner_.active = l4.active;
       new_planner_.gpu_layers = tgt_layers;
+      new_planner_.current_pinned_ram_bytes = q.pinned_ram_bytes;
       new_planner_.epoch = l4.published_quote_version;
       new_planner_.quote_id = l4.published_quote_id;
       new_planner_.last_backend_epoch = next_backend_epoch;
@@ -3343,6 +3375,7 @@ Engine::NewPlannerReplaceResult Engine::settle_replace_return(bool another_reque
     new_planner_.table->advance_quote_version();
     new_planner_.active = l4.active;
     new_planner_.gpu_layers = tgt_layers;
+    new_planner_.current_pinned_ram_bytes = def.target_quote.pinned_ram_bytes;
     new_planner_.epoch = l4.published_quote_version;
     new_planner_.quote_id = l4.published_quote_id;
     new_planner_.last_backend_epoch = next_backend_epoch;

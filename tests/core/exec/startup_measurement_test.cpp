@@ -1620,6 +1620,69 @@ void test_section_11b_rule12_pre_open_pcie() {
     }
     check(saw_short, "post-open scopes_skipped_for_vram records shortage bytes");
   }
+
+  // 5. Paired _l2 split parent with <2 surviving rows after wide VRAM skips is covered by _l2 child.
+  for (int skip_from : {8, 16}) {
+    auto lw_l2 = [](int layer, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+      interfaces::LayerWork w;
+      w.layer_index = layer;
+      w.rows = in.shape.rows;
+      w.context_pos = in.shape.context_pos;
+      const interfaces::LayerDims d = make_dims(512);
+      interfaces::WorkStage qkv;
+      qkv.stage_id = "attn_qkv";
+      qkv.device = interfaces::WorkStage::Device::gpu;
+      qkv.precision = FLYX_DT_BF16;
+      qkv.kernel = "gemm_bf16";
+      qkv.flops = double(in.shape.rows) * 1000.0;
+      qkv.bytes = double(in.shape.rows) * 1024.0;
+      qkv.dims = d;
+      w.stages.push_back(qkv);
+      return w;
+    };
+    const auto baked = make_baked(2);
+    const auto cands = make_candidates();
+    const exec::TransferProbeSizes t_sizes{4096.0, 65536.0, 262144.0};
+    const exec::ResidencyProbeSizes r_sizes{65536.0, 262144.0, 65536.0, 262144.0};
+    exec::HardwareCacheInfo hw;
+    hw.gpu_l2_bytes = 4096;  // splits [1,2,4,8] into _l2 and [8,16] into parent
+    const auto sc = exec::collect_scopes_to_measure(baked, cands, lw_l2, 16, 64, plan::PassDtypes{},
+                                                    t_sizes, r_sizes, false, 0, 0, hw);
+    auto ops_v = make_healthy_ops(nullptr, nullptr, nullptr, nullptr);
+    ops_v.measure_kernel = [skip_from](const plan::KernelScope&, int rows, int, int repeats, uint64_t) {
+      exec::ProbePointResult r;
+      if (rows >= skip_from) {
+        r.vram_skipped = true;
+        r.vram_shortage_bytes = 64ull << 20;
+        r.error = "out of GPU memory";
+        return r;
+      }
+      r.ok = true;
+      r.sample_count = repeats;
+      r.min_ms = 0.1 * rows;
+      r.max_ms = 0.105 * rows;
+      return r;
+    };
+    exec::StartupMeasurementOptions ov;
+    ov.repeats = 3;
+    ov.allow_vram_skip_wide = true;
+    plan::SpeedTable sp_v;
+    exec::StartupMeasurementReport rep_v;
+    check(exec::run_startup_measurement(sc, ops_v, ov, &sp_v, &rep_v),
+          "_l2 split parent with <2 rows after VRAM skips (skip_from=" + std::to_string(skip_from) +
+              ") succeeds: " + rep_v.refusal_reason);
+    const plan::TimeSource ts(sp_v, plan::BatchKind::single);
+    for (int r : {1, 2, 4, 8}) {
+      if (r >= skip_from) continue;
+      interfaces::WorkStage st;
+      st.device = interfaces::WorkStage::Device::gpu;
+      st.precision = FLYX_DT_BF16;
+      st.kernel = "gemm_bf16";
+      st.dims = make_dims(512);
+      const auto b = ts.stage_ms(st, double(r) * 1000.0, 1, r, 0, 0, false);
+      check(b.ok, "_l2 covered width r=" + std::to_string(r) + " still queryable via TimeSource");
+    }
+  }
 }
 
 }  // namespace

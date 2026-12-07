@@ -3701,6 +3701,7 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
         return false;
       }
       int verified_rows = 0;
+      int max_verified_row = 0;
       for (int r : active_rows) {
         const int ctx = active_ctxs.front();
         const std::string row_label = format_kernel_scope(entry.scope, r, entry.depends_on_context ? ctx : 0);
@@ -3721,8 +3722,43 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
           return false;
         }
         ++verified_rows;
+        max_verified_row = std::max(max_verified_row, r);
       }
       if (!entry.depends_on_context && verified_rows < 2) {
+        if (opts.allow_vram_skip_wide) {
+          const std::string want_child =
+              entry.scope.kernel +
+              (entry.scope.device == interfaces::WorkStage::Device::cpu ? "_l3" : "_l2");
+          int child_verified = 0;
+          int child_max_row = 0;
+          for (const auto& cand : scopes.kernels) {
+            if (cand.depends_on_context || cand.scope.kernel != want_child ||
+                cand.scope.device != entry.scope.device || cand.scope.precision != entry.scope.precision ||
+                !(cand.scope.dims == entry.scope.dims)) {
+              continue;
+            }
+            if (cand.scope.device == interfaces::WorkStage::Device::cpu &&
+                cand.scope.cpu_threads != entry.scope.cpu_threads) {
+              continue;
+            }
+            const auto& c_raw = cand.rows.empty() ? scopes.rows : cand.rows;
+            for (int r : c_raw) {
+              if (r > row_cap || width_skipped(r)) continue;
+              const std::string clbl = format_kernel_scope(cand.scope, r, 0);
+              if (label_matches_vram_skip(report->scopes_skipped_for_vram, clbl)) continue;
+              const double c_exact_w = cand.max_work_for(r, 0);
+              const double cw = c_exact_w > 0 ? c_exact_w : probe_work_coord(cand.scope, false, r, 0);
+              if (is_budget_skipped_point(cand.scope, false, r, cw)) continue;
+              if (ts_batch.stage_ms(cand.scope, cw, r, 0).ok) {
+                ++child_verified;
+                child_max_row = std::max(child_max_row, r);
+              }
+            }
+          }
+          if (child_verified >= 2 && (verified_rows == 0 || max_verified_row <= child_max_row)) {
+            continue;
+          }
+        }
         report->ok = false;
         const std::string lbl = format_kernel_scope(entry.scope);
         const bool any_budget_skip = is_budget_skipped_point(

@@ -1388,8 +1388,10 @@ void test_pre_open_pcie_engine_ordering_and_cache() {
                                                                uint64_t tv, uint64_t pinned_room,
                                                                flyx_load_estimate* out,
                                                                flyx_dense_stream_estimate* dense) -> int {
-      g_pre_del.admitted_free_vram = fv;
-      g_pre_del.admitted_pinned_room = pinned_room;
+      if (g_pre_del.open_calls == 0) {
+        g_pre_del.admitted_free_vram = fv;
+        g_pre_del.admitted_pinned_room = pinned_room;
+      }
       return g_pre_del.api.estimate_load_layout(d, lo, fv, tv, out, dense);
     };
     g_pre_del.api.open_layout = [](const flyx_model_desc* d, const flyx_open_layout_options* lo,

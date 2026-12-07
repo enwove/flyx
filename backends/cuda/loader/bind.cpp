@@ -3234,7 +3234,7 @@ static int estimate_load_impl(const flyx_model_desc* desc, const flyx_open_optio
   // mapped -> CPU fallback in plan_offload) and, where auto chose from the machine's rates (kept: no probe here), them.
   out->cold_pad = FLYX_ESTIMATE_COLD_PATH_RESOLVED;
   out->cold_path = offload.cold.pairs ? int32_t(ExpertPath::cpu)
-                   : offload.direct   ? int32_t(bo.expert_hybrid ? ExpertPath::hybrid : ExpertPath::mapped)
+                   : offload.direct   ? (offload.hybrid ? int32_t(ExpertPath::hybrid) : int32_t(ExpertPath::mapped))
                                       : 0;
   if (bo.expert_path_chosen) {
     const int round_rows = std::max(1, bo.round_rows);

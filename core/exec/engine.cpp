@@ -107,7 +107,10 @@ std::vector<std::pair<std::string, std::string>> startup_stage_kernels() {
 }
 
 int startup_representative_block(const flyx_model_desc& mdesc, const plan::KernelScope& ks) {
-    const std::string& k = ks.kernel;
+    std::string k = ks.kernel;
+    if (k.size() > 3 && (k.compare(k.size() - 3, 3, "_l2") == 0 || k.compare(k.size() - 3, 3, "_l3") == 0)) {
+      k.resize(k.size() - 3);
+    }
     const auto& d = ks.dims;
     if (d.weight_storage_block >= 0 && d.weight_storage_block < mdesc.n_blocks)
       return d.weight_storage_block;
@@ -133,9 +136,24 @@ int startup_representative_block(const flyx_model_desc& mdesc, const plan::Kerne
       } else if (k == "cuda_ffn" && b.kind == FLYX_BLOCK_MLP) {
         if (b.mlp.inter == d.inter) return int(bi);
       } else if (k.rfind("cuda_hc_", 0) == 0 && b.kind == FLYX_BLOCK_HC) {
-        return int(bi);
+        const flyx_hc_phase want = (k == "cuda_hc_mix") ? FLYX_HC_MIX : FLYX_HC_SCATTER;
+        if (b.hc.phase == want && (d.hc_streams <= 0 || b.hc.streams == d.hc_streams) &&
+            (d.hc_rank <= 0 || b.hc.rank == d.hc_rank)) {
+          return int(bi);
+        }
       } else if (k == "cuda_ple" && b.kind == FLYX_BLOCK_PLE) {
         return int(bi);
+      }
+    }
+    if (k.rfind("cuda_hc_", 0) == 0) {
+      const flyx_hc_phase alt = (k == "cuda_hc_mix") ? FLYX_HC_COLLAPSE : FLYX_HC_EXPAND;
+      for (int32_t bi = 0; bi < mdesc.n_blocks; ++bi) {
+        const auto& b = mdesc.blocks[bi];
+        if (b.kind == FLYX_BLOCK_HC && b.hc.phase == alt &&
+            (d.hc_streams <= 0 || b.hc.streams == d.hc_streams) &&
+            (d.hc_rank <= 0 || b.hc.rank == d.hc_rank)) {
+          return int(bi);
+        }
       }
     }
     return -1;
@@ -7444,7 +7462,7 @@ exec::PlanPricesManager::PickUnitResult Engine::pick_step4_unit_plan(const plan:
       trace_split = prefill_split;
     } else {
       trace_split.rules = res.prices->baked.split_rules;
-      trace_split.decode_round = decode_round;
+      trace_split.decode_round = true;
       trace_split.plain_decode_graph = plain_decode_graph;
     }
     step4_trace_unit_pick(res, key, trace_split, scratch, rec, session_kv);
@@ -7774,6 +7792,8 @@ void Engine::step4_clear_plan_cache() {
     step4_router_state_->prev_out_distinct.clear();
     step4_router_state_->prev_res_e.clear();
     step4_router_state_->known_hot.clear();
+    step4_router_state_->row_poll_counts.clear();
+    step4_router_state_->skipped_rounds = 0;
   }
 }
 
@@ -7876,12 +7896,48 @@ void Engine::step4_record_round_observation(int rows, int accepted_tokens, doubl
     std::lock_guard<std::mutex> lock(step4_cache_mu_);
     step4_round_dist_.record(std::max(1, rows), std::max(0, accepted_tokens));
   }
-  step4_record_captured_graph(plan);
+  if (!plan.own_row_buffers && rows <= FLYX_MAX_ROWS) {
+    step4_record_captured_graph(plan);
+  }
   if (!step4_sink_ || !step4_prices_mgr_ || !step4_runtime_baked_) return;
   auto rs = step4_router_state_;
   bool pushed_any = false;
   if (api_ && bm_ && rs && flyx_backend_has_router_hits(api_) && new_planner_.max_experts > 0 &&
       new_planner_.n_layers > 0) {
+    const int obs_rows = std::max(1, rows);
+    bool do_poll = false;
+    bool sample_baseline_only = false;
+    {
+      std::lock_guard<std::mutex> rlock(rs->mu);
+      uint64_t* count_ptr = nullptr;
+      for (auto& kv : rs->row_poll_counts) {
+        if (kv.first == obs_rows) {
+          count_ptr = &kv.second;
+          break;
+        }
+      }
+      if (!count_ptr) {
+        rs->row_poll_counts.emplace_back(obs_rows, 0);
+        count_ptr = &rs->row_poll_counts.back().second;
+      }
+      const uint64_t seen = ++(*count_ptr);
+      // Poll the first 4 rounds per row width (transitioning physical_bound ->
+      // measured_mean on round 2), then sync baseline on round 31 and sample 1
+      // exact round every 32 rounds so 40x D2H router_hits stays amortized.
+      const uint64_t mod = seen % 32;
+      if (seen <= 4 || mod == 0) {
+        do_poll = true;
+        sample_baseline_only = (seen > 4 && rs->skipped_rounds > 0);
+        rs->skipped_rounds = 0;
+      } else if (mod == 31) {
+        do_poll = true;
+        sample_baseline_only = true;
+        rs->skipped_rounds = 0;
+      } else {
+        ++rs->skipped_rounds;
+      }
+    }
+    if (!do_poll) return;
     std::vector<uint64_t> counts(size_t(new_planner_.max_experts), 0);
     std::lock_guard<std::mutex> rlock(rs->mu);
     const int n_l = new_planner_.n_layers;
@@ -7892,7 +7948,6 @@ void Engine::step4_record_round_observation(int rows, int accepted_tokens, doubl
       rs->prev_res_e.assign(size_t(n_l), -1);
       rs->known_hot.assign(size_t(n_l), {});
     }
-    const int obs_rows = std::max(1, rows);
     for (int l = 0; l < n_l; ++l) {
       if (l >= int(new_planner_.layer_meta.size()) || new_planner_.layer_meta[size_t(l)].n_experts <= 0) continue;
       const int E = new_planner_.layer_meta[size_t(l)].n_experts;
@@ -7979,6 +8034,7 @@ void Engine::step4_record_round_observation(int rows, int accepted_tokens, doubl
           }
         }
       }
+      if (sample_baseline_only) continue;
 
       exec::LiveSample sample;
       sample.kind = exec::LiveSample::Kind::router_counts;
@@ -8029,6 +8085,7 @@ void Engine::step4_record_round_observation(int rows, int accepted_tokens, doubl
           if (!router_changed && cur_pts.size() != pub_pts.size()) {
             // Do not rebuild for single-sample (< 2) arrivals alone.
           }
+          if (router_changed) ++rs->router_version;
           if (step4_layout_facts_.has_value()) {
             step4_layout_facts_->router_profile.touch_points.clear();
             for (const auto& cp : cur_pts) {
@@ -8052,6 +8109,7 @@ void Engine::step4_record_round_observation(int rows, int accepted_tokens, doubl
         }
         if (speed_changed || router_changed) {
           step4_runtime_baked_->speed_table_version = new_planner_speed_.version;
+          if (rs) step4_runtime_baked_->router_version = rs->router_version;
           step4_runtime_baked_->cached_graph_plans = step4_captured_graphs_;
           updated_baked = *step4_runtime_baked_;
           updated_speed = new_planner_speed_;
@@ -8072,7 +8130,9 @@ void Engine::step4_record_round_observation(int rows, int accepted_tokens, doubl
 void Engine::step4_record_prefill_observation(int rows, double elapsed_ms, const plan::OffloadPlan& plan) {
   (void)rows;
   (void)elapsed_ms;
-  step4_record_captured_graph(plan);
+  if (!plan.own_row_buffers && rows <= FLYX_MAX_ROWS) {
+    step4_record_captured_graph(plan);
+  }
 }
 
 void Engine::step4_flush_round_distribution() {
@@ -9699,6 +9759,12 @@ ColdPathOptionResolution resolve_new_planner_cold_path_option(const std::string&
       return res;
     }
     if (path == "mapped") {
+      int hv = 0;
+      if (!hybrid.empty() && parse_int_flag(hybrid, &hv)) {
+        res.forced_path = (hv > 0) ? interfaces::ColdExpertPath::gpu_and_cpu
+                                   : interfaces::ColdExpertPath::gpu_reads_ram;
+        return res;
+      }
       res.forced_path = interfaces::ColdExpertPath::gpu_reads_ram;
       return res;
     }
@@ -9815,7 +9881,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   new_planner_ = {};
   step4_router_state_.reset();
   deferred_return_fence_bytes_.store(0, std::memory_order_release);
-  const ColdPathOptionResolution cold_opt_res = resolve_new_planner_cold_path_option(clean_backend_opts);
+  ColdPathOptionResolution cold_opt_res = resolve_new_planner_cold_path_option(clean_backend_opts);
   auto emit_trace_refusal = [&](const std::string& reason) {
     if (!opt_.plan_trace_path.empty()) {
       trace_append_line(opt_.plan_trace_path, plan::format_load_refusal_trace(reason));
@@ -9978,21 +10044,27 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     return new_planner_layer_experts(cap, layers, max_experts, last_layer_meta);
   };
 
+  uint64_t new_planner_ple_room = plan::ResidencyFitter::ple_host_room(
+      os::host_memory(), opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
   struct LoadSizing {
     flyx_load_estimate bill{};
     std::optional<flyx_dense_stream_estimate> dense;
   };
-  using LoadEstimates = std::map<std::tuple<int, int, std::vector<int32_t>>, std::optional<LoadSizing>>;
+  using LoadEstimates =
+      std::map<std::tuple<int, int, int, int, int, uint64_t, uint64_t, uint64_t, std::vector<int32_t>>,
+               std::optional<LoadSizing>>;
   auto estimate_at = [&](const plan::QuoteRequest& q, const plan::MemoryTable::SizingInputs& inputs,
                          LoadEstimates& estimates)
       -> const std::optional<LoadSizing>& {
     const auto counts = layer_experts(q.gpu_experts_per_layer, q.layer_residency);
-    auto [it, inserted] = estimates.try_emplace({q.gpu_layers, q.gpu_experts_per_layer, counts});
+    auto [it, inserted] = estimates.try_emplace(
+        {q.gpu_layers, q.gpu_experts_per_layer, int(q.cold_path), int(q.order), q.layout.max_ctx,
+         inputs.device_free.value_or(0), inputs.device_total.value_or(0),
+         inputs.free_pinned_ram_bytes.value_or(UINT64_MAX), counts});
     if (inserted) {
       std::string opts_buf;
       auto oo = build_open_opts(q.gpu_layers, q.gpu_experts_per_layer, q.layout.max_ctx, q.cold_path, q.order,
-                                &opts_buf, uint64_t{0});
-      if (ple && oo.ple_placement == FLYX_PLE_AUTO) oo.ple_placement = FLYX_PLE_HOST;
+                                &opts_buf, new_planner_ple_room);
       LoadSizing sizing;
       const uint64_t free_vram = inputs.device_free.value_or(0);
       const uint64_t total_vram = inputs.device_total.value_or(0);
@@ -10006,7 +10078,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
                            : api_->estimate_load_layout(&model_->desc(), &exact, free_vram, total_vram, &sizing.bill,
                                                         &*sizing.dense);
         if (rc == 0) it->second = sizing;
-      } else if (q.gpu_experts_per_layer == max_experts &&
+      } else if (api_->estimate_load && q.gpu_experts_per_layer == max_experts &&
                  api_->estimate_load(&model_->desc(), &oo, free_vram, total_vram, &sizing.bill) == 0) {
         it->second = sizing;
       }
@@ -10200,12 +10272,19 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
 
     const auto init_live = query_live_available();
     const auto init_inputs = init_live ? init_live->sizing_inputs() : plan::MemoryTable::SizingInputs{};
+    if (init_live) {
+      if (init_live->total_host_budget || init_live->pageable_host_budget) {
+        new_planner_ple_room = std::min(init_live->total_host_budget.value_or(UINT64_MAX),
+                                        init_live->pageable_host_budget.value_or(UINT64_MAX));
+      }
+    }
     const uint64_t eff_sessions = uint64_t(session_limit > 0 ? session_limit : 1);
 
     LoadEstimates estimates;
     plan::QuoteRequest full{};
     full.gpu_layers = n_layers;
     full.gpu_experts_per_layer = max_experts;
+    full.cold_path = cold_opt_res.forced_path.value_or(interfaces::ColdExpertPath::gpu_reads_ram);
     full.layout.max_ctx = target_ctx;
     flyx_load_estimate r0_est{};
     bool have_r0_est = false;
@@ -10214,6 +10293,17 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       if (const auto& est = estimate_at(full, init_inputs, estimates)) {
         r0_est = est->bill;
         have_r0_est = true;
+        if (cold_opt_res.forced_path == interfaces::ColdExpertPath::gpu_and_cpu && max_experts > 0) {
+          plan::QuoteRequest cold_probe = full;
+          cold_probe.gpu_experts_per_layer = 0;
+          if (const auto& cp_est = estimate_at(cold_probe, init_inputs, estimates);
+              cp_est && cp_est->bill.cold_pad == FLYX_ESTIMATE_COLD_PATH_RESOLVED &&
+              cp_est->bill.cold_path == FLYX_PROGRAM_COLD_GPU_READS_RAM) {
+            // Backend resolved hybrid off for this model's expert dtype (e.g. IQ4_XS lacks cold_split_dot_type).
+            cold_opt_res.forced_path = interfaces::ColdExpertPath::gpu_reads_ram;
+            full.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+          }
+        }
         auto host = full;
         host.gpu_layers = 0;
         if (opt_.gpu_experts >= 0) host.gpu_experts_per_layer = std::min(opt_.gpu_experts, max_experts);
@@ -10325,7 +10415,8 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
               : 0;
       const uint64_t sess_b = new_planner_sat_mul(uint64_t(std::max<int64_t>(0, sess_one)), eff_sessions);
       const uint64_t total_need = new_planner_sat_add(
-          new_planner_sat_add(est.weights_bytes, sess_b), new_planner_sat_add(ws_b, kPreOpenReturnFence));
+          new_planner_sat_add(est.weights_bytes, sess_b),
+          new_planner_sat_add(ws_b, new_planner_sat_add(kPreOpenReturnFence, device_.reserve_floor)));
       if (total_need > free_vram) return false;
       if (init_live && init_live->pinned_host_budget && est.offload_pinned_bytes > *init_live->pinned_host_budget) {
         return false;
@@ -10384,12 +10475,22 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       if (opt_.gpu_layers >= 0) {
         res_facts.forced_resident_layers = std::min(opt_.gpu_layers, n_layers);
       }
-      if (has_device_budget && opt_.gpu_layers < 0 && max_experts > 0 && init_live && init_live->free_vram_known) {
+      std::optional<uint64_t> dense_ref_weights;
+      int dense_ref_layers = 0;
+      if (has_device_budget && init_live && init_live->free_vram_known) {
+        const int try_gl = opt_.gpu_layers >= 0 ? std::min(opt_.gpu_layers, n_layers) : n_layers;
         plan::QuoteRequest dense_only = full;
-        dense_only.gpu_layers = n_layers;
+        dense_only.gpu_layers = try_gl;
         dense_only.gpu_experts_per_layer = 0;
         if (const auto& dest = estimate_at(dense_only, init_inputs, estimates)) {
-          if (estimate_fits_vram(dest->bill, init_live->free_vram)) {
+          auto bill = dest->bill;
+          if (ple && bill.ple_placement == FLYX_PLE_GPU && have_r0_est && r0_est.ple_placement != FLYX_PLE_GPU &&
+              bill.weights_bytes > ple->nbytes) {
+            bill.weights_bytes -= ple->nbytes;
+          }
+          dense_ref_weights = bill.weights_bytes;
+          dense_ref_layers = try_gl;
+          if (opt_.gpu_layers < 0 && max_experts > 0 && estimate_fits_vram(bill, init_live->free_vram)) {
             res_facts.forced_resident_layers = n_layers;
           }
         }
@@ -10402,8 +10503,10 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
               plan::DecodeRoundMixEntry{de.round_width, de.rounds, avg_acc * de.rounds});
         }
       }
-      res_facts.memory.vram_budget_bytes =
+      const uint64_t raw_vram_budget =
           (has_device_budget && init_live && init_live->free_vram_known) ? init_live->free_vram : 0;
+      res_facts.memory.vram_budget_bytes =
+          raw_vram_budget > device_.reserve_floor ? (raw_vram_budget - device_.reserve_floor) : 0;
       uint64_t total_kv_bytes = 0;
       for (const auto& lm : last_layer_meta) {
         if (lm.has_kv && lm.kv_bytes_per_pos > 0) {
@@ -10420,7 +10523,12 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         const uint64_t ws_val = std::max(r0_est.min_runtime_bytes, ws_pre);
         res_facts.memory.workspaces.push_back(
             plan::WorkspaceSize{res_facts.memory.decode_draft_cap_rows, interfaces::PrefillOrder::pass_by_pass, ws_val});
-        const uint64_t total_sess = new_planner_sat_mul(r0_est.session_bytes, eff_sessions);
+        const bool wide_rounds = opt_.speculative && (opt_.lookup || model_->drafters() > 0);
+        const uint64_t gather_b = new_planner_sat_mul(
+            uint64_t(wide_rounds ? FLYX_MAX_ROWS : 1),
+            new_planner_sat_mul(uint64_t(std::max<int64_t>(0, r0_est.gather_row_bytes)), eff_sessions));
+        const uint64_t total_sess =
+            new_planner_sat_add(new_planner_sat_mul(r0_est.session_bytes, eff_sessions), gather_b);
         res_facts.memory.committed_state_bytes = total_sess > total_kv_bytes ? total_sess - total_kv_bytes : 0;
       }
       res_facts.memory.layers.resize(size_t(n_layers));
@@ -10433,6 +10541,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
           lm_dst.experts = src.n_experts;
           lm_dst.top_k = std::max(1, src.top_k);
           lm_dst.one_expert_bytes = src.per_expert_bytes;
+          lm_dst.expert_move_granularity = std::max(1, src.expert_move_granularity);
           lm_dst.has_kv = src.has_kv;
           lm_dst.kv_bytes_per_pos = src.kv_bytes_per_pos;
           lm_dst.sliding_window = src.kv_window;
@@ -10446,16 +10555,29 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
             }
           }
         }
-        if (db > 0) {
+        if (db > 0 && have_r0_est) {
           const int expert_cap = (opt_.gpu_experts >= 0) ? std::min(opt_.gpu_experts, max_experts) : max_experts;
-          const auto counts = layer_experts(expert_cap, {});
-          if (estimates.count({l, expert_cap, counts}) && estimates.count({l + 1, expert_cap, counts})) {
-            const auto& without = estimates.at({l, expert_cap, counts})->bill;
-            const auto& with = estimates.at({l + 1, expert_cap, counts})->bill;
-            if (with.weights_bytes > without.weights_bytes) db = with.weights_bytes - without.weights_bytes;
+          plan::QuoteRequest dense_probe = full;
+          dense_probe.gpu_experts_per_layer = expert_cap;
+          dense_probe.gpu_layers = l;
+          const auto& without = estimate_at(dense_probe, init_inputs, estimates);
+          dense_probe.gpu_layers = l + 1;
+          const auto& with = estimate_at(dense_probe, init_inputs, estimates);
+          if (without && with && with->bill.weights_bytes > without->bill.weights_bytes) {
+            db = with->bill.weights_bytes - without->bill.weights_bytes;
           }
         }
         lm_dst.dense_bytes = db;
+      }
+      if (dense_ref_weights.has_value() && dense_ref_layers > 0) {
+        uint64_t sum_dense_db = 0;
+        for (int l = 0; l < dense_ref_layers && l < int(res_facts.memory.layers.size()); ++l) {
+          sum_dense_db = new_planner_sat_add(sum_dense_db, res_facts.memory.layers[size_t(l)].dense_bytes);
+        }
+        if (*dense_ref_weights > sum_dense_db) {
+          res_facts.memory.fixed_scratch_bytes =
+              new_planner_sat_add(res_facts.memory.fixed_scratch_bytes, *dense_ref_weights - sum_dense_db);
+        }
       }
       if (!opt_.forced_layer_experts.empty()) {
         for (size_t l = 0; l < res_facts.memory.layers.size() && l < opt_.forced_layer_experts.size(); ++l) {
@@ -10508,15 +10630,21 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         opts.gpu_experts = {r0_gpu_experts};
         use_chooser_per_layer_experts = true;
       }
-      if (has_device_budget && (opt_.gpu_experts < 0 || !opt_.forced_layer_experts.empty()) && max_experts > 0 &&
-          init_live && init_live->free_vram_known && api_->estimate_load && init_inputs.device_total) {
+      if (has_device_budget && max_experts > 0 && init_live && init_live->free_vram_known && api_->estimate_load &&
+          init_inputs.device_total) {
+        std::string last_est_err;
         auto verify_split_fits = [&](int gl, int cap, const std::vector<plan::LayerResidency>& lr) -> bool {
           plan::QuoteRequest check_q = full;
           check_q.gpu_layers = gl;
           check_q.gpu_experts_per_layer = cap;
           check_q.layer_residency = lr;
           const auto& est_opt = estimate_at(check_q, init_inputs, estimates);
-          return est_opt.has_value() && estimate_fits_vram(est_opt->bill, init_live->free_vram);
+          if (!est_opt.has_value()) {
+            const char* le = api_->last_error ? api_->last_error() : nullptr;
+            if (le && *le) last_est_err = le;
+            return false;
+          }
+          return estimate_fits_vram(est_opt->bill, init_live->free_vram);
         };
         std::vector<plan::LayerResidency> cand_lr;
         cand_lr.resize(size_t(n_layers));
@@ -10531,47 +10659,120 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
           cand_lr[size_t(l)].kv_device_positions = target_ctx;
         }
         if (!verify_split_fits(r0_gpu_layers, r0_gpu_experts, cand_lr)) {
-          if (!opt_.forced_layer_experts.empty()) {
-            if (why) *why = fit_refusal_reason("vram", "forced --gpu-layer-experts split does not fit VRAM");
+          if (!opt_.forced_layer_experts.empty() || opt_.gpu_experts >= 0) {
+            const std::string which = !opt_.forced_layer_experts.empty()
+                                          ? "forced --gpu-layer-experts split"
+                                          : ("forced --gpu-experts " + std::to_string(r0_gpu_experts) + " split");
+            const std::string detail =
+                last_est_err.empty() ? (which + " does not fit VRAM") : (which + " rejected: " + last_est_err);
+            if (why) *why = fit_refusal_reason("vram", detail);
             return false;
           }
-          use_chooser_per_layer_experts = false;
-          int upper = max_experts;
-          plan::QuoteRequest dense_q = full;
-          dense_q.gpu_layers = r0_gpu_layers;
-          dense_q.gpu_experts_per_layer = 0;
-          if (have_r0_est) {
-            if (const auto& dest = estimate_at(dense_q, init_inputs, estimates)) {
-              const uint64_t dense_w = dest->bill.weights_bytes;
-              const uint64_t full_w = r0_est.weights_bytes;
-              const uint64_t ws_b =
-                  !dest->bill.session_bytes
-                      ? dest->bill.min_runtime_bytes
-                      : new_planner_sat_add(
-                            dest->bill.prefill_fixed_bytes,
-                            new_planner_sat_mul(uint64_t(std::max(1, pre_base_rows)), dest->bill.prefill_row_bytes));
-              const uint64_t sess_b = new_planner_sat_mul(dest->bill.session_bytes, eff_sessions);
-              const uint64_t base_need = new_planner_sat_add(
-                  new_planner_sat_add(dense_w, sess_b), new_planner_sat_add(ws_b, kPreOpenReturnFence));
-              if (init_live->free_vram <= base_need) {
-                upper = 0;
-              } else if (full_w > dense_w && max_experts > 0) {
-                const uint64_t avail_for_exp = init_live->free_vram - base_need;
-                const uint64_t total_exp_w = full_w - dense_w;
-                const uint64_t est_e = (avail_for_exp * uint64_t(max_experts)) / std::max<uint64_t>(1, total_exp_w);
-                upper = std::clamp(int(est_e) + 8, 0, max_experts);
+          // When decode_layout's 1-expert-step split violates backend alignment (e.g. CUDA mapped 2 MiB VMM
+          // granularity), probe each MoE shape's smallest aligned chunk size and re-run decode_layout before
+          // falling back to a uniform split.
+          if (exact_load && last_decode_report.ok && !last_decode_facts.memory.layers.empty()) {
+            auto probe_shape_granularity = [&](int target_ne, uint64_t target_pb) -> int {
+              std::vector<int32_t> counts(size_t(n_layers), 0);
+              for (int l = 0; l < n_layers; ++l) {
+                counts[size_t(l)] = last_layer_meta[size_t(l)].n_experts;
+              }
+              std::string opts_buf;
+              auto oo = build_open_opts(r0_gpu_layers, target_ne, target_ctx,
+                                        cold_opt_res.forced_path.value_or(interfaces::ColdExpertPath::gpu_reads_ram),
+                                        interfaces::PrefillOrder::pass_by_pass, &opts_buf, new_planner_ple_room);
+              auto allows_e = [&](int e) -> bool {
+                for (int l = 0; l < n_layers; ++l) {
+                  if (last_layer_meta[size_t(l)].n_experts == target_ne &&
+                      last_layer_meta[size_t(l)].per_expert_bytes == target_pb) {
+                    counts[size_t(l)] = e;
+                  }
+                }
+                const flyx_open_layout_options exact{oo, counts.data(), uint32_t(counts.size())};
+                flyx_load_estimate est_tmp{};
+                flyx_dense_stream_estimate dense_tmp{};
+                const uint64_t fv = init_inputs.device_free.value_or(0);
+                const uint64_t tv = init_inputs.device_total.value_or(0);
+                const int rc = pinned_load
+                                   ? api_->estimate_load_layout_with_pinned_room(
+                                         &model_->desc(), &exact, fv, tv, UINT64_MAX, &est_tmp, &dense_tmp)
+                                   : api_->estimate_load_layout(&model_->desc(), &exact, fv, tv, &est_tmp, &dense_tmp);
+                return rc == 0;
+              };
+              for (int p = 1; p < target_ne; p *= 2) {
+                if (allows_e(p)) return p;
+              }
+              return target_ne;
+            };
+            std::map<std::pair<int, uint64_t>, int> shape_gran;
+            bool changed_gran = false;
+            for (int l = 0; l < n_layers; ++l) {
+              const int ne = last_layer_meta[size_t(l)].n_experts;
+              const uint64_t pb = last_layer_meta[size_t(l)].per_expert_bytes;
+              if (ne <= 0) continue;
+              auto [it, ins] = shape_gran.emplace(std::pair{ne, pb}, 1);
+              if (ins) it->second = probe_shape_granularity(ne, pb);
+              if (last_decode_facts.memory.layers[size_t(l)].expert_move_granularity != it->second) {
+                last_decode_facts.memory.layers[size_t(l)].expert_move_granularity = it->second;
+                last_layer_meta[size_t(l)].expert_move_granularity = it->second;
+                changed_gran = true;
+              }
+            }
+            if (changed_gran) {
+              last_decode_residency = plan::decode_layout(last_decode_facts, &last_decode_report);
+              if (last_decode_report.ok && !last_decode_residency.empty()) {
+                r0_gpu_layers = int(std::count_if(last_decode_residency.begin(), last_decode_residency.end(),
+                                                  [](const auto& layer) { return layer.dense_on_device; }));
+                opts.gpu_layers = {r0_gpu_layers};
+                r0_gpu_experts = 0;
+                for (size_t l = 0; l < last_decode_residency.size(); ++l) {
+                  r0_gpu_experts = std::max(r0_gpu_experts, last_decode_residency[l].resident_experts);
+                  cand_lr[l].dense_on_device = last_decode_residency[l].dense_on_device;
+                  cand_lr[l].resident_experts = last_decode_residency[l].resident_experts;
+                }
+                opts.gpu_experts = {r0_gpu_experts};
               }
             }
           }
-          int fitted = 0;
-          for (int e = upper; e >= 0; --e) {
-            if (verify_split_fits(r0_gpu_layers, e, {})) {
-              fitted = e;
-              break;
+          if (!verify_split_fits(r0_gpu_layers, r0_gpu_experts, cand_lr)) {
+            use_chooser_per_layer_experts = false;
+            int upper = max_experts;
+            plan::QuoteRequest dense_q = full;
+            dense_q.gpu_layers = r0_gpu_layers;
+            dense_q.gpu_experts_per_layer = 0;
+            if (have_r0_est) {
+              if (const auto& dest = estimate_at(dense_q, init_inputs, estimates)) {
+                const uint64_t dense_w = dest->bill.weights_bytes;
+                const uint64_t full_w = r0_est.weights_bytes;
+                const uint64_t ws_b =
+                    !dest->bill.session_bytes
+                        ? dest->bill.min_runtime_bytes
+                        : new_planner_sat_add(
+                              dest->bill.prefill_fixed_bytes,
+                              new_planner_sat_mul(uint64_t(std::max(1, pre_base_rows)), dest->bill.prefill_row_bytes));
+                const uint64_t sess_b = new_planner_sat_mul(dest->bill.session_bytes, eff_sessions);
+                const uint64_t base_need = new_planner_sat_add(
+                    new_planner_sat_add(dense_w, sess_b), new_planner_sat_add(ws_b, kPreOpenReturnFence));
+                if (init_live->free_vram <= base_need) {
+                  upper = 0;
+                } else if (full_w > dense_w && max_experts > 0) {
+                  const uint64_t avail_for_exp = init_live->free_vram - base_need;
+                  const uint64_t total_exp_w = full_w - dense_w;
+                  const uint64_t est_e = (avail_for_exp * uint64_t(max_experts)) / std::max<uint64_t>(1, total_exp_w);
+                  upper = std::clamp(int(est_e) + 8, 0, max_experts);
+                }
+              }
             }
+            int fitted = 0;
+            for (int e = upper; e >= 0; --e) {
+              if (verify_split_fits(r0_gpu_layers, e, {})) {
+                fitted = e;
+                break;
+              }
+            }
+            r0_gpu_experts = fitted;
+            opts.gpu_experts = {fitted};
           }
-          r0_gpu_experts = fitted;
-          opts.gpu_experts = {fitted};
         }
       }
       r0_layers.resize(size_t(n_layers));
@@ -10940,13 +11141,18 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
                                       new_planner_speed_, preopen_prefill.event_overhead_ms);
     }
   };
+  uint64_t open_pre_raw_vram = 0;
   req.open_once = [&](const plan::MemoryNeeded::CandidateQuote& winner, std::optional<uint64_t> pinned_room) -> int {
     flyx_open_options open_oo =
         build_open_opts(winner.gpu_layers, winner.gpu_experts_per_layer, winner.max_ctx, winner.cold_path, winner.order,
-                        &active_open_opts);
-    if (ple && open_oo.ple_placement == FLYX_PLE_AUTO) open_oo.ple_placement = FLYX_PLE_HOST;
+                        &active_open_opts, new_planner_ple_room);
     measure_before_serving_open(winner, open_oo);
     invalidate_new_planner_wall_quotes();
+    open_pre_raw_vram = 0;
+    if (has_device_budget) {
+      uint64_t tmp_total = 0;
+      (void)query_live_device_room(&open_pre_raw_vram, &tmp_total);
+    }
     const auto counts = layer_experts(winner.gpu_experts_per_layer, winner.layer_residency);
     const flyx_open_layout_options exact{open_oo, counts.data(), uint32_t(counts.size())};
     const bool uses_pinned_bound_staging =
@@ -11093,17 +11299,29 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     obs.host_pageable_free = live_snap->pageable_host_budget;
     obs.host_total_free = live_snap->total_host_budget;
     if (has_device_budget) {
-      std::optional<uint64_t> dev_free =
-          live_snap->free_vram_known ? std::optional<uint64_t>(live_snap->free_vram) : std::nullopt;
-      if (have_mi && mi.total > 0) {
-        const uint64_t reserve = plan::effective_device_reserve(
-            mi.total, os::gpu_memory_paged(), opt_.vram_reserve, device_.reserve_floor);
-        const uint64_t total_room = mi.total > reserve ? mi.total - reserve : 0;
-        const uint64_t mi_free = mi.free > reserve ? mi.free - reserve : 0;
-        obs.device_total_room = total_room;
-        dev_free = dev_free.has_value() ? std::min(*dev_free, mi_free) : mi_free;
+      uint64_t raw_post_free = UINT64_MAX;
+      if (live_snap->device_free_before_reserve.has_value()) {
+        raw_post_free = std::min(raw_post_free, *live_snap->device_free_before_reserve);
       }
-      obs.device_free = dev_free;
+      if (have_mi && mi.total > 0) {
+        raw_post_free = std::min(raw_post_free, mi.free);
+      }
+      uint64_t open_paid = 0;
+      if (raw_post_free != UINT64_MAX && open_pre_raw_vram > 0) {
+        const uint64_t model_dev = new_planner_sat_add(obs.model_device_weights, obs.model_device_workspace);
+        const uint64_t accounted = new_planner_sat_add(raw_post_free, model_dev);
+        if (open_pre_raw_vram > accounted) open_paid = open_pre_raw_vram - accounted;
+      }
+      const uint64_t dev_total = (have_mi && mi.total > 0) ? mi.total : live_snap->device_total.value_or(0);
+      const uint64_t reserve =
+          dev_total > 0
+              ? plan::effective_device_reserve(dev_total, os::gpu_memory_paged(), opt_.vram_reserve,
+                                               device_.reserve_floor, open_paid)
+              : 0;
+      if (dev_total > 0) obs.device_total_room = dev_total > reserve ? dev_total - reserve : 0;
+      obs.device_free = raw_post_free == UINT64_MAX
+                            ? (live_snap->free_vram_known ? std::optional<uint64_t>(live_snap->free_vram) : std::nullopt)
+                            : std::optional<uint64_t>(raw_post_free > reserve ? raw_post_free - reserve : 0);
     } else {
       obs.device_free = live_snap->free_vram_known ? std::optional<uint64_t>(live_snap->free_vram) : std::nullopt;
     }
@@ -11635,6 +11853,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   new_planner_.vquant_abi = vquant_abi;
   new_planner_.dw_abi = dw_abi;
   new_planner_.open_opts_text = clean_backend_opts;
+  new_planner_.current_pinned_ram_bytes = out.winner.pinned_ram_bytes;
   if (have_post_lower_mi) new_planner_.last_verified_memory = post_lower_mi;
 
   // Open Step 4 trace writer in append mode so load-phase records already written are preserved.
@@ -11693,7 +11912,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     if (new_planner_.table) {
       exec::PostOpenQuoteGrid qgrid;
       qgrid.gpu_layers = new_planner_.gpu_layers;
-      qgrid.r0_experts = plan::plan_min_resident_experts(new_planner_.active.placement);
+      qgrid.r0_experts = plan::plan_max_resident_experts(new_planner_.active.placement);
       qgrid.shared_row_buffers = runtime_baked.shared_row_buffers;
       qgrid.committed_sessions = session_limit > 0 ? session_limit : 1;
       qgrid.start_candidate_id = r0_cand_id;
@@ -11755,8 +11974,19 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
                                  qgrid.legal_widths.end());
       }
       if (max_experts > 0 && qgrid.r0_experts > 0 && opt_.gpu_experts < 0 && opt_.forced_layer_experts.empty()) {
-        qgrid.expert_grid = {0, qgrid.r0_experts / 4, qgrid.r0_experts / 2, (3 * qgrid.r0_experts) / 4,
-                             qgrid.r0_experts};
+        int exp_gran = 1;
+        for (const auto& lm : new_planner_.layer_meta) {
+          if (lm.n_experts > 0 && lm.expert_move_granularity > 1) {
+            exp_gran = std::max(exp_gran, lm.expert_move_granularity);
+          }
+        }
+        auto align_e = [exp_gran, max_e = qgrid.r0_experts](int v) {
+          if (v <= 0) return 0;
+          if (v >= max_e) return max_e;
+          return (v / exp_gran) * exp_gran;
+        };
+        qgrid.expert_grid = {0, align_e(qgrid.r0_experts / 4), align_e(qgrid.r0_experts / 2),
+                             align_e((3 * qgrid.r0_experts) / 4), qgrid.r0_experts};
       } else {
         qgrid.expert_grid = {qgrid.r0_experts};
       }
@@ -12177,7 +12407,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     fused_dom.plain_mode = false;
 
     const auto buf_slots = new_planner_.table ? new_planner_.table->weight_buffer_slots() : req.buffer_count;
-    if (live_abilities && model_layer_offset && (step4_plan_trace_ || max_experts > 0)) {
+    if (live_abilities && (step4_plan_trace_ || max_experts > 0)) {
       const auto shared = exec::query_prefill_workspace(api_, bm_, runtime_baked.shared_row_buffers,
                                                         interfaces::PrefillOrder::pass_by_pass);
       if (shared) {
@@ -12198,16 +12428,18 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         for (const auto& layer : facts.memory.layers) {
           facts.memory.ring_slot_bytes = std::max(facts.memory.ring_slot_bytes, layer.dense_bytes);
         }
-        plan::PlanLayerMemory embed, head;
-        embed.kind = interfaces::LayerKind::embed;
-        head.kind = interfaces::LayerKind::head;
-        embed.dense_bytes = pass_layers.embed_bytes;
-        head.dense_bytes = pass_layers.head_bytes;
-        embed.embed_row_bytes = double(pass_layers.embed_bytes) / std::max(1, model_->desc().vocab);
-        embed.direct_weight_access = head.direct_weight_access = true;
-        if (pass_layers.tied) head.shared_residency_layer = 0;
-        facts.memory.layers.insert(facts.memory.layers.begin(), embed);
-        facts.memory.layers.push_back(head);
+        if (model_layer_offset) {
+          plan::PlanLayerMemory embed, head;
+          embed.kind = interfaces::LayerKind::embed;
+          head.kind = interfaces::LayerKind::head;
+          embed.dense_bytes = pass_layers.embed_bytes;
+          head.dense_bytes = pass_layers.head_bytes;
+          embed.embed_row_bytes = double(pass_layers.embed_bytes) / std::max(1, model_->desc().vocab);
+          embed.direct_weight_access = head.direct_weight_access = true;
+          if (pass_layers.tied) head.shared_residency_layer = 0;
+          facts.memory.layers.insert(facts.memory.layers.begin(), embed);
+          facts.memory.layers.push_back(head);
+        }
         uint64_t resident_bytes = 0;
         facts.router_profile.layers.clear();
         for (size_t l = 0; l < facts.memory.layers.size(); ++l) {
@@ -12257,51 +12489,6 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         step4_layout_facts_.emplace(std::move(facts));
       }
     }
-    plan::PassPricer single_pricer(runtime_baked, new_planner_speed_, plan::BatchKind::single, live_lw_into,
-                                   buf_slots, req.dtypes);
-    if (req.branch_points) single_pricer.set_branch_points_fn(*req.branch_points);
-    single_pricer.set_stage_kernels(new_planner_stage_kernels_);
-    plan::TimeSource single_ts(new_planner_speed_, plan::BatchKind::single);
-    plan::MoveCost single_moves(single_ts);
-
-    std::string build_missing;
-    const double t0_build = os::now_ms();
-    auto built_single =
-        plan::PlanPrices::build(single_dom, cand_plans, cand_overlays, single_pricer, single_moves, plan::choose,
-                                &build_missing, "load");
-    const double build_ms = std::max(0.0, os::now_ms() - t0_build);
-    if (!built_single || !built_single->valid) {
-      const std::string ref_why =
-          build_missing.empty() ? "PlanPrices::build refused after startup measurement" : build_missing;
-      log::error("flyx: %s", ref_why.c_str());
-      if (step4_plan_trace_ && step4_plan_trace_->enabled()) {
-        step4_plan_trace_->write_refusal("prices_build", ref_why, "");
-      }
-      step4_clear_plan_cache();
-      plan::free_plans(api_, &plans_);
-      if (bm_) {
-        invalidate_new_planner_wall_quotes();
-        api_->close(bm_);
-        bm_ = nullptr;
-      }
-      if (err) *err = fit_refusal_reason("unmeasured_scope", ref_why);
-      return false;
-    }
-
-    // Shared stay plans fit the placement and workspace already opened.
-    // Lower their exact programs now so a first prefill only looks up the handle.
-    const auto& active_prefill = new_planner_.active.placement;
-    for (const auto& candidate : built_single->merged_candidates) {
-      const auto& p = candidate.plan;
-      if (p.own_row_buffers || p.rows_per_pass > prefill_chunk_ ||
-          plan::plan_min_resident_experts(p) != plan::plan_min_resident_experts(active_prefill) ||
-          plan::plan_cold_path(p) != plan::plan_cold_path(active_prefill) ||
-          p.order != active_prefill.order) continue;
-      std::string lower_error;
-      if (!step4_get_or_lower_prefill_plan(p, p.rows_per_pass, &lower_error) && opt_.verbose)
-        log::info("flyx: prefill plan of %d rows was not prepared at load (%s)", p.rows_per_pass, lower_error.c_str());
-    }
-
     auto make_fused_cands = [](const QuotedPlanSet& src, const std::string& start_id) {
       std::pair<std::vector<plan::OffloadPlan>, std::vector<plan::PlanTrafficOverlay>> out;
       std::vector<std::pair<std::pair<int, interfaces::ColdExpertPath>, size_t>> chosen;
@@ -12353,6 +12540,54 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       } else if (!fused_missing.empty()) {
         log::warn("flyx: fused_decode PlanPrices::build refused: %s", fused_missing.c_str());
       }
+    }
+    // Decode looks up fused_decode prices whenever fused_ptr is built, so single_dom
+    // only needs precompiled hot_decode_profiles when fused_ptr is absent.
+    single_dom.compile_hot_decode = (fused_ptr == nullptr);
+
+    plan::PassPricer single_pricer(runtime_baked, new_planner_speed_, plan::BatchKind::single, live_lw_into,
+                                   buf_slots, req.dtypes);
+    if (req.branch_points) single_pricer.set_branch_points_fn(*req.branch_points);
+    single_pricer.set_stage_kernels(new_planner_stage_kernels_);
+    plan::TimeSource single_ts(new_planner_speed_, plan::BatchKind::single);
+    plan::MoveCost single_moves(single_ts);
+
+    std::string build_missing;
+    const double t0_build = os::now_ms();
+    auto built_single =
+        plan::PlanPrices::build(single_dom, cand_plans, cand_overlays, single_pricer, single_moves, plan::choose,
+                                &build_missing, "load");
+    const double build_ms = std::max(0.0, os::now_ms() - t0_build);
+    if (!built_single || !built_single->valid) {
+      const std::string ref_why =
+          build_missing.empty() ? "PlanPrices::build refused after startup measurement" : build_missing;
+      log::error("flyx: %s", ref_why.c_str());
+      if (step4_plan_trace_ && step4_plan_trace_->enabled()) {
+        step4_plan_trace_->write_refusal("prices_build", ref_why, "");
+      }
+      step4_clear_plan_cache();
+      plan::free_plans(api_, &plans_);
+      if (bm_) {
+        invalidate_new_planner_wall_quotes();
+        api_->close(bm_);
+        bm_ = nullptr;
+      }
+      if (err) *err = fit_refusal_reason("unmeasured_scope", ref_why);
+      return false;
+    }
+
+    // Shared stay plans fit the placement and workspace already opened.
+    // Lower their exact programs now so a first prefill only looks up the handle.
+    const auto& active_prefill = new_planner_.active.placement;
+    for (const auto& candidate : built_single->merged_candidates) {
+      const auto& p = candidate.plan;
+      if (p.own_row_buffers || p.rows_per_pass > prefill_chunk_ ||
+          plan::plan_min_resident_experts(p) != plan::plan_min_resident_experts(active_prefill) ||
+          plan::plan_cold_path(p) != plan::plan_cold_path(active_prefill) ||
+          p.order != active_prefill.order) continue;
+      std::string lower_error;
+      if (!step4_get_or_lower_prefill_plan(p, p.rows_per_pass, &lower_error) && opt_.verbose)
+        log::info("flyx: prefill plan of %d rows was not prepared at load (%s)", p.rows_per_pass, lower_error.c_str());
     }
     new_planner_.single_plan_prices = std::move(*built_single);
     if (step4_plan_trace_ && step4_plan_trace_->enabled()) {

@@ -18,10 +18,14 @@ void rebind_layout_arrays(flyx_seq_layout* layout, const std::vector<int32_t>& d
 
 std::vector<plan::LayerResidency> build_layer_residency(const PostOpenQuoteGrid& grid, int target_experts) {
   std::vector<plan::LayerResidency> res = grid.r0_layer_residency;
+  const bool has_r0_exp = std::any_of(res.begin(), res.end(), [](const auto& r) { return r.resident_experts > 0; });
   for (size_t l = 0; l < res.size(); ++l) {
     res[l].dense_on_device = (int(l) < grid.gpu_layers);
     if (l < grid.layer_expert_counts.size() && grid.layer_expert_counts[l] > 0) {
-      res[l].resident_experts = std::clamp(target_experts, 0, grid.layer_expert_counts[l]);
+      const int cur_e = res[l].resident_experts;
+      const int use_e =
+          has_r0_exp ? ((target_experts >= grid.r0_experts) ? cur_e : std::min(cur_e, target_experts)) : target_experts;
+      res[l].resident_experts = std::clamp(use_e, 0, grid.layer_expert_counts[l]);
     } else if (grid.layer_expert_counts.empty()) {
       res[l].resident_experts = std::max(0, target_experts);
     } else {

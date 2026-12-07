@@ -219,6 +219,22 @@ void test_background_rebuild_and_atomic_swap() {
         "prices build telemetry records merged_candidates, program_count, memory_bytes");
   check(metrics.lookup_p99_ns >= metrics.lookup_p50_ns && metrics.lookup_worst_ns >= metrics.lookup_p99_ns,
         "lookup p50/p99/worst recorded");
+
+  // Bump router_version only (no residency or table version change): must trigger rebuild.
+  {
+    plan::BakedState br = snap->single->baked;
+    br.router_version = 1;
+    mgr.notify_state_changed(br, speed, "live_measurement");
+    for (int i = 0; i < 200; ++i) {
+      auto cur = mgr.snapshot();
+      if (cur && cur->single && cur->single->baked.router_version == 1) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    const auto cur = mgr.snapshot();
+    const auto m2 = mgr.metrics();
+    check(cur && cur->single && cur->single->baked.router_version == 1 && m2.build_count == 3,
+          "router_version change in BakedState triggers PlanPricesManager rebuild");
+  }
   mgr.stop();
 }
 

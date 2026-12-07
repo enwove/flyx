@@ -111,6 +111,7 @@ struct BakedState {
   std::vector<LayerStatic> layer_static;  // per-layer static model shape
   uint64_t memory_table_version = 0;
   uint64_t speed_table_version = 0;
+  uint64_t router_version = 0;
   int cpu_threads = 1;
   // Drafter configuration (opaque version token from core/exec; any change
   // means the table rebuilds).

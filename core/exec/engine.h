@@ -713,6 +713,7 @@ class Engine {
     uint64_t kv_bytes_per_pos = 0;
     int kv_window = 0;
     int kv_token_budget = 0;
+    int expert_move_granularity = 1;
   };
   struct NewPlannerReplaceRequest {
     int gpu_layers = -1;
@@ -1309,6 +1310,9 @@ class Engine {
     plan::ExpertTouchSource touch;
     plan::ExpertTouchSource published_touch;
     uint64_t published_speed_version = 0;
+    uint64_t router_version = 0;
+    uint64_t skipped_rounds = 0;
+    std::vector<std::pair<int, uint64_t>> row_poll_counts;
     int model_layer_offset = 0;
     std::vector<std::vector<uint64_t>> prev_counts;
     std::vector<uint64_t> prev_out_rows;
@@ -1388,6 +1392,7 @@ class Engine {
     };
     std::optional<DeferredReturn> deferred_return;
     std::optional<flyx_memory_info> last_verified_memory;
+    uint64_t current_pinned_ram_bytes = 0;
   };
   NewPlannerState new_planner_;
   std::atomic<uint64_t> deferred_return_fence_bytes_{0};
