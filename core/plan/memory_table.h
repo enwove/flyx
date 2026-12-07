@@ -239,7 +239,11 @@ struct MemoryNeeded {
     std::optional<PcieTraffic> main_model_non_expert_decode_pcie_traffic;
     std::vector<DrafterPcieTraffic> drafter_pcie_traffic;  // one entry per active external drafter, sorted by drafter_id
     std::optional<PcieTraffic> ple_prefill_pcie_traffic;
+    std::optional<PcieTraffic> ple_prefill_pcie_pinned_traffic;
+    std::optional<PcieTraffic> ple_prefill_pcie_pageable_traffic;
     std::optional<PcieTraffic> ple_decode_pcie_traffic;
+    std::optional<PcieTraffic> ple_decode_pcie_pinned_traffic;
+    std::optional<PcieTraffic> ple_decode_pcie_pageable_traffic;
     std::optional<DiskRead> ple_prefill_disk_reads;
     std::optional<DiskRead> ple_decode_disk_reads;
     // Vision encoder (model part, runs at prefill when an image is present).
@@ -488,7 +492,11 @@ class MemoryTable {
     uint64_t disk_staging_pageable_bytes = 0;
     bool non_pageable_host = false;
     std::optional<MemoryNeeded::CandidateQuote::PcieTraffic> prefill_pcie_traffic;
+    std::optional<MemoryNeeded::CandidateQuote::PcieTraffic> prefill_pcie_pinned_traffic;
+    std::optional<MemoryNeeded::CandidateQuote::PcieTraffic> prefill_pcie_pageable_traffic;
     std::optional<MemoryNeeded::CandidateQuote::PcieTraffic> decode_pcie_traffic;
+    std::optional<MemoryNeeded::CandidateQuote::PcieTraffic> decode_pcie_pinned_traffic;
+    std::optional<MemoryNeeded::CandidateQuote::PcieTraffic> decode_pcie_pageable_traffic;
     std::optional<MemoryNeeded::CandidateQuote::DiskRead> prefill_disk_reads;
     std::optional<MemoryNeeded::CandidateQuote::DiskRead> decode_disk_reads;
     bool operator==(const PleQuote&) const = default;

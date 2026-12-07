@@ -1614,7 +1614,11 @@ std::optional<MemoryNeeded> MemoryTable::quote_one(const QuoteRequest& req,
   uint64_t ple_device = 0, ple_pinned = 0, ple_pageable = 0;
   bool ple_non_pageable = false;
   std::optional<PcieTraffic> ple_prefill_pcie_traffic;
+  std::optional<PcieTraffic> ple_prefill_pcie_pinned_traffic;
+  std::optional<PcieTraffic> ple_prefill_pcie_pageable_traffic;
   std::optional<PcieTraffic> ple_decode_pcie_traffic;
+  std::optional<PcieTraffic> ple_decode_pcie_pinned_traffic;
+  std::optional<PcieTraffic> ple_decode_pcie_pageable_traffic;
   std::optional<DiskRead> ple_prefill_disk_reads;
   std::optional<DiskRead> ple_decode_disk_reads;
   if (has_table) {
@@ -1622,9 +1626,19 @@ std::optional<MemoryNeeded> MemoryTable::quote_one(const QuoteRequest& req,
     if (!ple) return refuse("no PLE quote for candidate: table bytes unknown, never guessed");
     const bool needs_ram_link_traffic =
         has_ram_offgpu_table || ple->pinned_ram_bytes > 0 || ple->pageable_ram_bytes > 0;
-    if (needs_ram_link_traffic && (!ple->prefill_pcie_traffic || !ple->decode_pcie_traffic))
+    const bool has_prefill_lane_terms =
+        ple->prefill_pcie_pinned_traffic.has_value() || ple->prefill_pcie_pageable_traffic.has_value();
+    const bool has_decode_lane_terms =
+        ple->decode_pcie_pinned_traffic.has_value() || ple->decode_pcie_pageable_traffic.has_value();
+    if (ple->prefill_pcie_traffic.has_value() && has_prefill_lane_terms)
+      return refuse("ambiguous PLE prefill traffic: specify either prefill_pcie_traffic or per-lane terms");
+    if (ple->decode_pcie_traffic.has_value() && has_decode_lane_terms)
+      return refuse("ambiguous PLE decode traffic: specify either decode_pcie_traffic or per-lane terms");
+    const bool has_prefill_traffic = ple->prefill_pcie_traffic.has_value() || has_prefill_lane_terms;
+    const bool has_decode_traffic = ple->decode_pcie_traffic.has_value() || has_decode_lane_terms;
+    if (needs_ram_link_traffic && (!has_prefill_traffic || !has_decode_traffic))
       return refuse("missing PLE link traffic quote: off-GPU RAM tables need prefill and decode link traffic");
-    if (ple->prefill_pcie_traffic.has_value() != ple->decode_pcie_traffic.has_value())
+    if (has_prefill_traffic != has_decode_traffic)
       return refuse("incomplete PLE traffic quote: both prefill and decode phases must be stated explicitly");
     std::string term_reason;
     if (ple->prefill_pcie_traffic) {
@@ -1634,6 +1648,42 @@ std::optional<MemoryNeeded> MemoryTable::quote_one(const QuoteRequest& req,
                                  "measured PLE link traffic missing scope", &term_reason))
         return refuse(term_reason);
       ple_prefill_pcie_traffic = ple->prefill_pcie_traffic;
+    }
+    auto validate_ple_lane = [&](const std::optional<PcieTraffic>& src, Phase want_phase, HostMemoryClass want_lane,
+                                 const char* phase_msg, const char* unit_msg, const char* lane_msg,
+                                 std::optional<PcieTraffic>& dst) -> bool {
+      if (!src) return true;
+      if (!validate_traffic_term(*src, want_phase, phase_msg, unit_msg, "measured PLE link traffic missing scope",
+                                 &term_reason))
+        return false;
+      if (src->host_memory_class.has_value() && *src->host_memory_class != want_lane) {
+        term_reason = lane_msg;
+        return false;
+      }
+      dst = src;
+      return true;
+    };
+    if (!validate_ple_lane(ple->prefill_pcie_pinned_traffic, Phase::prefill, HostMemoryClass::pinned,
+                           "PLE prefill_pcie_pinned_traffic must have prefill phase",
+                           "PLE prefill_pcie_pinned_traffic unit invalid for prefill phase",
+                           "PLE prefill_pcie_pinned_traffic must have pinned host_memory_class",
+                           ple_prefill_pcie_pinned_traffic) ||
+        !validate_ple_lane(ple->prefill_pcie_pageable_traffic, Phase::prefill, HostMemoryClass::pageable,
+                           "PLE prefill_pcie_pageable_traffic must have prefill phase",
+                           "PLE prefill_pcie_pageable_traffic unit invalid for prefill phase",
+                           "PLE prefill_pcie_pageable_traffic must have pageable host_memory_class",
+                           ple_prefill_pcie_pageable_traffic) ||
+        !validate_ple_lane(ple->decode_pcie_pinned_traffic, Phase::decode, HostMemoryClass::pinned,
+                           "PLE decode_pcie_pinned_traffic must have decode phase",
+                           "PLE decode_pcie_pinned_traffic unit invalid for decode phase",
+                           "PLE decode_pcie_pinned_traffic must have pinned host_memory_class",
+                           ple_decode_pcie_pinned_traffic) ||
+        !validate_ple_lane(ple->decode_pcie_pageable_traffic, Phase::decode, HostMemoryClass::pageable,
+                           "PLE decode_pcie_pageable_traffic must have decode phase",
+                           "PLE decode_pcie_pageable_traffic unit invalid for decode phase",
+                           "PLE decode_pcie_pageable_traffic must have pageable host_memory_class",
+                           ple_decode_pcie_pageable_traffic)) {
+      return refuse(term_reason);
     }
     if (ple->decode_pcie_traffic) {
       if (!validate_traffic_term(*ple->decode_pcie_traffic, Phase::decode,
@@ -1897,7 +1947,11 @@ std::optional<MemoryNeeded> MemoryTable::quote_one(const QuoteRequest& req,
   qc.mtp_decode_predict_pcie_traffic = mtp_decode_predict_pcie_traffic;
   qc.drafter_pcie_traffic = std::move(drafter_pcie_traffic);
   qc.ple_prefill_pcie_traffic = ple_prefill_pcie_traffic;
+  qc.ple_prefill_pcie_pinned_traffic = ple_prefill_pcie_pinned_traffic;
+  qc.ple_prefill_pcie_pageable_traffic = ple_prefill_pcie_pageable_traffic;
   qc.ple_decode_pcie_traffic = ple_decode_pcie_traffic;
+  qc.ple_decode_pcie_pinned_traffic = ple_decode_pcie_pinned_traffic;
+  qc.ple_decode_pcie_pageable_traffic = ple_decode_pcie_pageable_traffic;
   qc.ple_prefill_disk_reads = ple_prefill_disk_reads;
   qc.ple_decode_disk_reads = ple_decode_disk_reads;
   qc.vision_prefill_pcie_traffic = vision_prefill_pcie_traffic;

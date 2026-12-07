@@ -41,7 +41,11 @@ void collect_independent_transfers(const MemoryNeeded::CandidateQuote& b, bool d
     push_optional_pcie("main_model_non_expert_decode_pcie_traffic", b.main_model_non_expert_decode_pcie_traffic);
   }
   push_optional_pcie("ple_prefill_pcie_traffic", b.ple_prefill_pcie_traffic);
+  push_optional_pcie("ple_prefill_pcie_pinned_traffic", b.ple_prefill_pcie_pinned_traffic);
+  push_optional_pcie("ple_prefill_pcie_pageable_traffic", b.ple_prefill_pcie_pageable_traffic);
   push_optional_pcie("ple_decode_pcie_traffic", b.ple_decode_pcie_traffic);
+  push_optional_pcie("ple_decode_pcie_pinned_traffic", b.ple_decode_pcie_pinned_traffic);
+  push_optional_pcie("ple_decode_pcie_pageable_traffic", b.ple_decode_pcie_pageable_traffic);
   push_disk("ple_prefill_disk_reads", b.ple_prefill_disk_reads);
   push_disk("ple_decode_disk_reads", b.ple_decode_disk_reads);
   push_optional_pcie("vision_prefill_pcie_traffic", b.vision_prefill_pcie_traffic);
