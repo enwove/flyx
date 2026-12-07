@@ -3555,10 +3555,9 @@ std::optional<plan::MemoryTable::AvailableMemory> Engine::borrow_live_room() con
   const os::HostMemory hm = os::host_memory();
   const plan::ResidencyFitter::HostRoom rooms =
       plan::ResidencyFitter::host_rooms(hm, opt_.host_reserved, opt_.ram_reserve, host_keep_profile());
-  // Producer-level pinned room (ABI 89) where the backend reports it, else
-  // the legacy host_pinned usage/cap; unknown stays unknown separately from the
-  // rest of the snapshot, never dropping the whole snapshot and never zero.
-  // Where the backend exports neither hook, the OS room is the ceiling.
+  // Producer-level pinned room where the backend reports it; unknown stays unknown separately from the rest of the
+  // snapshot, never dropping the whole snapshot and never zero.  Where the backend has no such hook, the OS room is
+  // the ceiling.
   bool pinned_unknown = false;
   std::optional<uint64_t> pinned_room;
   if (flyx_backend_has_free_pinned_mem(api_)) {
@@ -3567,12 +3566,6 @@ std::optional<plan::MemoryTable::AvailableMemory> Engine::borrow_live_room() con
       pinned_room = room;
     else
       pinned_unknown = true;
-  } else if (api_->host_pinned) {
-    uint64_t usage = 0, cap = 0;
-    if (api_->host_pinned(&usage, &cap) != 0)
-      pinned_unknown = true;
-    else if (cap > 0)
-      pinned_room = cap > usage ? cap - usage : 0;
   }
   const std::optional<uint64_t> os_room =
       rooms.pinned == UINT64_MAX ? std::nullopt : std::optional<uint64_t>(rooms.pinned);

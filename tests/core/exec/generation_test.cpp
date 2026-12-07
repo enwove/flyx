@@ -1996,7 +1996,6 @@ int shadow_hook_estimate_load(const flyx_model_desc*, const flyx_open_options*, 
   out->min_runtime_bytes = 128ULL << 20;
   out->dense_layers = 16;
   out->experts_per_layer = 0;
-  out->cold_pad = FLYX_ESTIMATE_COLD_PATH_RESOLVED;
   out->cold_path = 1;  // plan::kMapped
   out->session_bytes = 64ULL << 20;
   out->link_rate = 16e9;

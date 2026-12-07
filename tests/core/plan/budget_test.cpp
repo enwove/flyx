@@ -553,7 +553,7 @@ void reset_m() {
 
 void check_measured_switch() {
   constexpr int kCtx = 16384;
-  {  // no entry (cpu_ref, older backends): Phase 1's rule, whatever the engine passes
+  {  // no entry (a backend that leaves it null, as cpu_ref does): Phase 1's rule, whatever the engine passes
     reset_m();
     g_b.lock = 9000;
     Loaded l;
@@ -1924,26 +1924,17 @@ int main() {
         e_map.experts_per_layer = 8;
         e_map.dense_layers = 8;
         e_map.cold_path = plan::kMapped;
-        e_map.cold_pad = FLYX_ESTIMATE_COLD_PATH_RESOLVED;
         e_map.offload_pinned_bytes = 9 * kGiB;  // mapped experts via cuMemCreate(HOST)
         const auto cm = Fitter::classify_offload(e_map, {2, 8}, {8, 8});
         check(cm.pool_pinned == 9 * kGiB && cm.non_pool == 0 && hr.fits(cm.pool_pinned, cm.non_pool),
               "classify_offload: mapped experts (cuMemCreate(HOST)) are pool_pinned and fit in 24 GiB warm pool");
 
-        auto legacy = e_map;
-        legacy.cold_pad = 0;  // ABI 75 CUDA reported its configured path even after a CPU fallback.
-        const auto legacy_bytes = Fitter::classify_offload(legacy, {2, 8}, {8, 8});
-        check(legacy_bytes.pool_pinned == 0 && legacy_bytes.non_pool == 9 * kGiB &&
-                  !hr.fits(legacy_bytes.pool_pinned, legacy_bytes.non_pool) &&
-                  !Fitter::host_after_reopen({8 * kGiB, kGiB}, legacy_bytes, {0, 2 * kGiB}),
-              "classify_offload: legacy CUDA estimates cannot claim reusable pages with an unresolved allocator");
 
         // Dual-axis (mapped experts + streamed dense layers): split via mapped_only_pinned.
         flyx_load_estimate e_both{};
         e_both.experts_per_layer = 8;
         e_both.dense_layers = 8;
         e_both.cold_path = plan::kHybrid;
-        e_both.cold_pad = FLYX_ESTIMATE_COLD_PATH_RESOLVED;
         e_both.offload_pinned_bytes = 12 * kGiB;
         const auto cb_bad = Fitter::classify_offload(e_both, {2, 4}, {8, 8}, 5 * kGiB);   // 7 GiB streamed > 6 GiB
         const auto cb_ok = Fitter::classify_offload(e_both, {2, 4}, {8, 8}, 8 * kGiB);    // 4 GiB streamed <= 6 GiB

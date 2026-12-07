@@ -3735,7 +3735,6 @@ static int estimate_load_impl(const flyx_model_desc* desc, const flyx_open_optio
   out->kv_mapping_granularity = uint32_t(vmm_granularity());
   // ABI 72: the path this plan actually takes (0 when all experts are resident, else mapped/hybrid/cpu including any
   // mapped -> CPU fallback in plan_offload) and, where auto chose from the machine's rates (kept: no probe here), them.
-  out->cold_pad = FLYX_ESTIMATE_COLD_PATH_RESOLVED;
   out->cold_path = offload.cold.pairs ? int32_t(ExpertPath::cpu)
                    : offload.direct   ? int32_t(bo.expert_hybrid ? ExpertPath::hybrid : ExpertPath::mapped)
                                       : 0;

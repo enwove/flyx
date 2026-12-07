@@ -63,4 +63,5 @@ For kernel or model-path changes, also run the real-model and HTTP checks (`tool
   `Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0`
 - Ideas from other projects are credited in `docs/prior-art.md`; do not copy external code, tuned constants, or proprietary formats into our sources. Third-party libraries are vendored whole under `third_party/` with their license, listed in `NOTICE` and `docs/prior-art.md`, with any local changes documented in `README.flyx.md` beside them.
 - Prefer clear names over prose comments; use comments to explain invariants and why.
+- Keep only the latest interface: nothing for an older backend ABI or other interface between parts built together (no version windows, tables read by size, or fallbacks for hooks an older build lacked). A change to such an interface bumps its version and updates every user in the same change; any other version is refused.
 - Keep commits single-topic, tests passing, with messages stating what changed and why.

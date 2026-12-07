@@ -4966,7 +4966,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                 }
               }
             }
-            if (!timed_cold_known && now.cold_pad == FLYX_ESTIMATE_COLD_PATH_RESOLVED &&
+            if (!timed_cold_known &&
                 (now.cold_path == plan::kMapped || now.cold_path == plan::kHybrid ||
                  now.cold_path == plan::kCpuPath)) {
               if (now.cold_path == plan::kMapped)
@@ -6290,17 +6290,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       const os::HostMemory live_ram = os::host_memory();
       uint64_t pinned_usage = 0, pinned_cap = 0;
       bool have_pinned = api_->host_pinned && api_->host_pinned(&pinned_usage, &pinned_cap) == 0;
+      // The backend's pinned room; unknown (nullopt) where it reports none or fails.
       std::optional<uint64_t> live_pinned_room;
-      {
-        const bool has_new_hook = flyx_backend_has_free_pinned_mem(api_);
-        if (has_new_hook) {
-          uint64_t room = 0;
-          if (api_->free_pinned_ram_bytes(&room) == 0) live_pinned_room = room;
-          // rc != 0: leave nullopt (unknown, DO NOT fall back to legacy).
-        } else if (have_pinned && pinned_cap > 0) {
-          live_pinned_room = (pinned_cap > pinned_usage ? pinned_cap - pinned_usage : 0);
-        }
-      }
+      if (uint64_t room = 0; flyx_backend_has_free_pinned_mem(api_) && api_->free_pinned_ram_bytes(&room) == 0)
+        live_pinned_room = room;
       flyx_plan_facts live_facts{};
       bool have_facts = api_->plan_facts && api_->plan_facts(bm_, &live_facts) == 0;
       flyx_seq_size live_seq{};
@@ -6346,7 +6339,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             cold_known = true;
           }
         }
-        if (!cold_known && have_est && live_est.cold_pad == FLYX_ESTIMATE_COLD_PATH_RESOLVED) {
+        if (!cold_known && have_est) {
           if (live_est.cold_path == plan::kMapped) {
             live_cold = interfaces::ColdExpertPath::gpu_reads_ram;
             cold_known = true;
@@ -7148,12 +7141,6 @@ std::optional<plan::MemoryTable::AvailableMemory> Engine::new_planner_live_avail
         snap.free_pinned_ram_bytes = room;
         snap.pinned_host_budget =
             room == UINT64_MAX ? rooms.pinned : std::min(room, rooms.pinned);
-      }
-    } else if (api_ && api_->host_pinned) {
-      uint64_t usage = 0, cap = 0;
-      if (api_->host_pinned(&usage, &cap) == 0 && cap > 0) {
-        const uint64_t rem = cap > usage ? cap - usage : 0;
-        snap.pinned_host_budget = std::min(rem, rooms.pinned);
       }
     }
   } else {

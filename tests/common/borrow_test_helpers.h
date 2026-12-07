@@ -437,7 +437,6 @@ inline int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_optio
   const bool has_mtp = has_block(desc, FLYX_BLOCK_MTP);
   const bool has_ds = has_block(desc, FLYX_BLOCK_DSPARK);
   g_est_calls.push_back({has_df, has_mtp, has_ds, opts ? opts->gpu_experts_plus_one : 0u, opts ? opts->round_rows : 0});
-  out->cold_pad = FLYX_ESTIMATE_COLD_PATH_RESOLVED;
   if (g_cost_fit_splits && opts->gpu_experts_plus_one)
     g_cost_fit_splits->push_back(int(opts->gpu_experts_plus_one - 1));
   const int32_t dw = opts ? opts->draft_weights : FLYX_DRAFT_WEIGHTS_AUTO;

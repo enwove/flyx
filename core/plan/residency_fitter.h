@@ -100,8 +100,7 @@ class ResidencyFitter {
     return room.minus(to.non_pool).minus_mapped(to.pool_pinned).capped(kv_ram);
   }
   static bool maps_experts(const flyx_load_estimate& est) {
-    return est.cold_pad == FLYX_ESTIMATE_COLD_PATH_RESOLVED &&
-           (est.cold_path == kMapped || est.cold_path == kHybrid);
+    return est.cold_path == kMapped || est.cold_path == kHybrid;
   }
   static OffloadHostBytes classify_offload(const flyx_load_estimate& est, Caps trial, Caps limits,
                                            uint64_t mapped_only_pinned = UINT64_MAX) {
@@ -109,7 +108,7 @@ class ResidencyFitter {
     const uint64_t q = est.offload_pageable_bytes;
     const int n_lay = est.dense_layers > 0 ? est.dense_layers : limits[1];
     const bool streams_layers = n_lay > 0 && trial[1] >= 0 && trial[1] < n_lay;
-    if (!maps_experts(est)) return {0, p + q, est.cold_pad == FLYX_ESTIMATE_COLD_PATH_RESOLVED ? 0 : p};
+    if (!maps_experts(est)) return {0, p + q};
     if (!streams_layers) return {p, q};
     if (mapped_only_pinned == UINT64_MAX) return {0, p + q, p};
     const uint64_t mapped = std::min(p, mapped_only_pinned);

@@ -541,23 +541,10 @@ ShadowSnapshot capture_live_shadow_snapshot(
     uint64_t u = 0, c = 0;
     if (api->host_pinned(&u, &c) == 0) out.host_pinned = std::pair<uint64_t, uint64_t>{u, c};
   }
-  // Producer-level pinned room (ABI 89): exact remaining bytes, finite zero
-  // kept distinct from uncapped. Unknown stays unknown, never guessed.
-  // The new hook wins where present; a failed new hook never falls back to
-  // legacy host_pinned. Legacy applies only where the hook is absent
-  // (a NULL hook: every table the engine takes has the entry).
-  {
-    const bool has_new_hook = flyx_backend_has_free_pinned_mem(api);
-    if (has_new_hook) {
-      uint64_t room = 0;
-      if (api->free_pinned_ram_bytes(&room) == 0) out.free_pinned_ram_bytes = room;
-      // rc != 0: leave nullopt (unknown, DO NOT fall back to legacy).
-    } else if (out.host_pinned.has_value()) {
-      const uint64_t u = out.host_pinned->first, c = out.host_pinned->second;
-      if (c > 0) out.free_pinned_ram_bytes = (c > u ? c - u : 0);
-      // cap == 0 or unavailable: leave nullopt (unknown), never guess uncapped.
-    }
-  }
+  // Producer-level pinned room: exact remaining bytes, finite zero kept distinct from uncapped. A backend without the
+  // hook, or one whose hook fails, leaves it unknown: never guessed.
+  if (uint64_t room = 0; flyx_backend_has_free_pinned_mem(api) && api->free_pinned_ram_bytes(&room) == 0)
+    out.free_pinned_ram_bytes = room;
   if (api && api->seq_size && bm) {
     flyx_seq_size sz{};
     if (api->seq_size(bm, &layout, &sz) == 0) {

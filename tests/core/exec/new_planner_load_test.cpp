@@ -3628,11 +3628,11 @@ void b5_real_host_offload_quotes_and_ranks() {
       return g_del.api.open_layout(desc, layout, out);
     };
     {
-      auto earlier_api = g_del.api;
-      earlier_api.struct_size =
-          uint32_t(offsetof(flyx_backend_api, opened_expert_split) + sizeof(earlier_api.opened_expert_split));
-      check(flyx_backend_has_exact_load(&earlier_api) && !flyx_backend_has_pinned_load(&earlier_api),
-            "B6: earlier ABI 90 struct size lacks pinned-room open hooks");
+      auto without_pinned = g_del.api;
+      without_pinned.estimate_load_layout_with_pinned_room = nullptr;
+      without_pinned.open_layout_with_pinned_room = nullptr;
+      check(flyx_backend_has_exact_load(&without_pinned) && !flyx_backend_has_pinned_load(&without_pinned),
+            "B6: exact load without the pinned-room open hooks is no pinned load");
     }
     plan::SpeedTable speed = speed_gpu1_base;
     clear_h2d_series(speed);

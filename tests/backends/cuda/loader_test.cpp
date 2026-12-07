@@ -7091,7 +7091,6 @@ void separate_gate_up_cpu_offload() {
     flyx_load_estimate est{};
     require(estimate_load(&d, &opts, 0, 0, &est) == 0, "estimate_load separate_gate_up NVFP4 CPU path");
     require(est.experts_per_layer == E && est.cpu_experts != 0 && est.cold_path == int32_t(ExpertPath::cpu) &&
-                est.cold_pad == FLYX_ESTIMATE_COLD_PATH_RESOLVED &&
                 est.offload_pinned_bytes == sep_plan.pinned_bytes && est.offload_pinned_bytes > 0,
             "NVFP4 separate_gate_up reports placement-dependent arithmetic and a pinned CPU archive");
     if (planes == 0)
