@@ -2398,21 +2398,39 @@ int startup_measure_pass_work(flyx_bmodel* m, const flyx_startup_stage_req& req,
       }
       if (!plain) return fail("startup pass probe: no plain round plan");
       using Clock = std::chrono::steady_clock;
+      struct ReplayEvents {
+        cudaEvent_t begin = nullptr, end = nullptr;
+        ~ReplayEvents() {
+          if (begin) cudaEventDestroy(begin);
+          if (end) cudaEventDestroy(end);
+        }
+      };
+      ReplayEvents replay;
+      if (full_graph) {
+        CK(create_event_flags(&replay.begin, cudaEventDefault));
+        CK(create_event_flags(&replay.end, cudaEventDefault));
+      }
       const auto warm_end = Clock::now() + std::chrono::milliseconds(200);
       for (int i = -32; i < repeats; ++i) {
         flyx_round_result token{};
         if (full_graph) {
           // The private sequence supplies initialized KV at the requested span.
-          // Reset the anchor outside the measured interval, and time a real
-          // graph launch through the same result wait as serving.
+          // Reset the anchor outside the measured interval. Events bracket
+          // the real graph launch and ring publication without timing how
+          // long the operating system takes to reschedule a waiting host.
           set_params(s, req.context_pos, 0, s->round);
           CK(cudaStreamSynchronize(s->st));
           const uint64_t captures = s->graph_stats.captured;
           const uint64_t uncaptured = s->graph_stats.without_graph;
-          const auto begin = Clock::now();
+          if (i >= 0) CK(cudaEventRecord(replay.begin, s->st));
           if (const int status = launch(plain, s, &sample); status != 0) return status;
+          if (i >= 0) {
+            CK(cudaEventRecord(replay.end, s->st));
+            CK(cudaEventSynchronize(replay.end));
+          }
+          const auto read_begin = Clock::now();
           if (const int status = read_result(s, &token); status != 0) return status;
-          const double ms = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+          const double read_ms = std::chrono::duration<double, std::milli>(Clock::now() - read_begin).count();
           if (s->graph_stats.without_graph != uncaptured || token.n_tokens != 1)
             return fail("startup decode graph: plain round did not replay");
           if (i < 0) {
@@ -2421,7 +2439,9 @@ int startup_measure_pass_work(flyx_bmodel* m, const flyx_startup_stage_req& req,
           }
           if (s->graph_stats.captured != captures)
             return fail("startup decode graph: capture entered measured replay");
-          add_sample(0, "decode_graph", ms, i);
+          float replay_ms = 0;
+          CK(cudaEventElapsedTime(&replay_ms, replay.begin, replay.end));
+          add_sample(0, "decode_graph", replay_ms + read_ms, i);
           continue;
         }
         double submit_ms = -1;

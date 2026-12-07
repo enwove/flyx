@@ -174,8 +174,12 @@ StageBound PassPricer::resident_decode_graph_time(const OffloadPlan& plan, int c
                                                   const QuotedCandidate* quote,
                                                   std::span<const interfaces::LayerPlacementInput> inputs) const {
   if (!baked_->resident_decode_graph || time_.kind() != BatchKind::single || context_pos < 0 ||
-      plan.experts_per_layer != 0 || plan.order != interfaces::PrefillOrder::pass_by_pass ||
-      (quote && (quote->write_kv_to_host || quote->has_host_kv_copy || !quote->independent_transfers.empty())))
+      plan.experts_per_layer != 0 || plan.order != interfaces::PrefillOrder::pass_by_pass)
+    return {};
+  if (quote && (quote->write_kv_to_host || quote->has_host_kv_copy ||
+                std::any_of(quote->independent_transfers.begin(), quote->independent_transfers.end(), [](const auto& t) {
+                  return t.applies && t.bytes > 0 && t.phase == MemoryNeeded::CandidateQuote::Phase::decode;
+                })))
     return {};
   if (inputs.size() != baked_->layer_static.size()) return {};
   for (size_t l = 0; l < inputs.size(); ++l) {

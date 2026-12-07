@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "core/plan/candidate_source.h"
 #include "core/plan/pass_pricer.h"
 #include "tests/common/check.h"
 
@@ -232,6 +233,14 @@ void resident_decode_graph_requires_matching_placement() {
   const auto price = pricer.resident_decode_graph_time(p, 63, nullptr, in);
   check(price.ok && std::abs(price.ms - 3.2) < 1e-9 && std::abs(price.noise_ms - 0.2) < 1e-9,
         "resident decode uses the measured graph bound and measured noise");
+  plan::QuotedCandidate quote;
+  plan::IndependentTransferTerm transfer;
+  transfer.applies = true;
+  transfer.bytes = 1024;
+  quote.independent_transfers.push_back(transfer);
+  check(pricer.resident_decode_graph_time(p, 63, &quote, in).ok, "prefill-only traffic keeps the decode graph price");
+  quote.independent_transfers.front().phase = plan::MemoryNeeded::CandidateQuote::Phase::decode;
+  check(!pricer.resident_decode_graph_time(p, 63, &quote, in).ok, "extra decode traffic uses the stage schedule");
   in[1].stream_weights = true;
   check(!pricer.resident_decode_graph_time(p, 63, nullptr, in).ok, "streamed weights cannot reuse resident graph");
   in[1].stream_weights = false;
