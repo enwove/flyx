@@ -2,6 +2,7 @@
 // Every CUDA kernel against the float64 reference ops (ops/ops.h).
 //
 //   cuda_op_test            run all checks, exit 1 on any failure
+//   cuda_op_test --filter attention                 the attention kernels, fp8 grouped and split-KV included
 //   cuda_op_test --filter ple                      hash, packed row decoding and PLE fusion
 //   cuda_op_test --filter attn_res_mix              AttnRes mixes (standalone)
 //   cuda_op_test --filter shortconv_res_mix_norm    fused sublayer boundaries
@@ -46,103 +47,7 @@ void test_qsa_all() {
   }
 }
 
-int report_result() {
-  std::printf("%s (%d failures)\n", g_fail ? "FAILED" : "PASSED", g_fail);
-  return g_fail ? 1 : 0;
-}
-}  // namespace
-
-int main(int argc, char** argv) {
-  void (*filtered_test)() = nullptr;
-  if (argc == 3 && std::strcmp(argv[1], "--filter") == 0) {
-    if (std::strcmp(argv[2], "ple") == 0) filtered_test = test_ple;
-    if (std::strcmp(argv[2], "attn_res_mix") == 0) filtered_test = test_inkling2_attn_res;
-    if (std::strcmp(argv[2], "shortconv_res_mix_norm") == 0) filtered_test = test_inkling2_sublayer_fusion;
-    if (std::strcmp(argv[2], "inkling2_rel_attn") == 0) filtered_test = test_rel_attention;
-    if (std::strcmp(argv[2], "inkling2_moe") == 0) filtered_test = test_inkling2_moe;
-    if (std::strcmp(argv[2], "inkling2_loop_ctrl") == 0) filtered_test = test_inkling2_loop_ctrl;
-    if (std::strcmp(argv[2], "inkling2_shortconv") == 0) filtered_test = test_inkling2_shortconv;
-    if (std::strcmp(argv[2], "moe_prompt_fast") == 0) filtered_test = test_moe_prompt_fast;
-    if (std::strcmp(argv[2], "separate_gate_up") == 0) filtered_test = test_moe_separate_gate_up;
-    if (std::strcmp(argv[2], "hybrid_gate_up") == 0) filtered_test = test_hybrid_gate_up;
-    if (std::strcmp(argv[2], "qsa") == 0) filtered_test = test_qsa_all;
-    if (std::strcmp(argv[2], "blocks") == 0) filtered_test = test_blocks;
-    if (std::strcmp(argv[2], "hc") == 0) filtered_test = test_hc;
-    if (std::strcmp(argv[2], "gpt_oss") == 0) filtered_test = test_gpt_oss;
-    if (std::strcmp(argv[2], "gemma4") == 0) filtered_test = test_gemma4;
-    if (std::strcmp(argv[2], "moe_lora") == 0) filtered_test = test_moe_lora;
-  }
-  if (argc != 1 && !filtered_test) {
-    std::fprintf(stderr,
-                 "usage: cuda_op_test [--filter ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
-                 "inkling2_loop_ctrl|inkling2_shortconv|moe_prompt_fast|"
-                 "separate_gate_up|hybrid_gate_up|qsa|blocks|hc|gpt_oss|gemma4|moe_lora]\n");
-    return 2;
-  }
-  // A nonfinite element between two matching ones must not disappear in the max-error reduction.
-  const Vec finite{1., 2., 3.};
-  for (double bad : {std::nan(""), std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()}) {
-    const Vec invalid{1., bad, 3.};
-    if (std::isfinite(relative_error(finite, invalid)) || std::isfinite(relative_error(invalid, finite)) ||
-        std::isfinite(relative_error(invalid, invalid))) {
-      std::printf("FAIL nonfinite values passed the reference comparison\n");
-      return 1;
-    }
-  }
-  int n = 0;
-  if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
-    std::printf("no CUDA device\n");
-    return 2;
-  }
-  {  // scratch for every GEMM input the tests stage (prefill rows up to 1024, K up to 16384; a small filter's a round's
-     // rows of up to 5120 values), the 1..16-row GEMMs' planes first and plane_gap(K) apart as a session's round set
-     // holds them (test_fused_producers takes the other layout too)
-    // the block GEMMs' and the attention's tests stage prompt passes in 8 bits, LoopCtrl's runs a prompt pass's GEMM,
-    // gpt_oss's takes the whole of it for its passes
-    const bool small = filtered_test && filtered_test != test_blocks && filtered_test != test_rel_attention &&
-                       filtered_test != test_inkling2_loop_ctrl && filtered_test != test_gpt_oss;
-    const int rows = small ? 16 : 1024, width = small ? 5120 : 16384;
-    const size_t bytes = scratch_bytes(rows, width, !small, false, true, true, 0);
-    static Scratch sc = scratch_in(dev<unsigned char>(bytes), bytes, rows, width, !small, false, 0);
-    TL.scratch = &sc;
-  }
-  // The tests' baseline options: the prompt-pass options that are on by default (each the same bits as its generic
-  // form) off, and NVFP4 prompt passes on the 16-row kernel (moe_nvfp4=1, the rounds' bits).  A test turns an option
-  // on, or names moe_nvfp4=2, against these.
-  static const KernelOptions generic = [] {
-    KernelOptions o;
-    o.moe_stage_once = o.moe_q8_fast = o.moe_w4a4_fast = false;
-    o.prefill_proj_fuse = o.attn_rb_stage = o.attn_kv_prefetch = false;
-    o.attn_gqa_block = o.attn_full_tiles = o.attn_prep_warp = o.q8_tma = false;
-    o.proj_norm_q8 = o.attn_out_q8 = o.loop_ctrl_up_fuse = o.moe_group_wide = o.attn_res_lean = false;
-    o.moe_pairs_f16 = false;  // float32 pairs: the generic form (its own test checks binary16 pairs)
-    o.moe_nvfp4 = 1;
-    return o;
-  }();
-  TL.opt = &generic;
-  cudaDeviceProp p{};
-  cudaGetDeviceProperties(&p, 0);
-  std::printf("device: %s (sm_%d%d)\n", p.name, p.major, p.minor);
-#if defined(FLYX_TUNE_CANDIDATES) && !FLYX_TUNE_CANDIDATES
-  std::printf("a release build (FLYX_TUNE_CANDIDATES off): the GEMM configurations no tuning table gives on this GPU "
-              "are not compiled, and the tests of every configuration skip them\n");
-#endif
-  if (filtered_test) {
-    filtered_test();
-    return report_result();
-  }
-  test_gemm();
-  test_gemm_round();
-  test_gemm_draft_tables();
-  test_gemm_tables_compiled();
-  test_gemm_tuning_auto();
-  test_blocks();
-  test_q8_0_pass();
-  test_blocks_round_stacks();
-  test_blocks_round_glu();
-  test_blocks_round_side();
-  test_rmsnorm();
-  test_round_rows_bf16();
+void test_attention_family() {
   std::printf("attention\n");
   test_kv16_saturation();
   test_attention(256, 64, 16, 4, 16, 300, true, 1e7);   // target layer shape, verify rows
@@ -238,6 +143,108 @@ int main(int argc, char** argv) {
       test_attention(hd, hd / 2, 8, 2, 37, 50, true, 1e4);
       test_attention_fp8(hd, hd / 2, 8, 2, 37, 300, 1e4);
     }
+}
+
+int report_result() {
+  std::printf("%s (%d failures)\n", g_fail ? "FAILED" : "PASSED", g_fail);
+  return g_fail ? 1 : 0;
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+  void (*filtered_test)() = nullptr;
+  if (argc == 3 && std::strcmp(argv[1], "--filter") == 0) {
+    if (std::strcmp(argv[2], "attention") == 0) filtered_test = test_attention_family;
+    if (std::strcmp(argv[2], "ple") == 0) filtered_test = test_ple;
+    if (std::strcmp(argv[2], "attn_res_mix") == 0) filtered_test = test_inkling2_attn_res;
+    if (std::strcmp(argv[2], "shortconv_res_mix_norm") == 0) filtered_test = test_inkling2_sublayer_fusion;
+    if (std::strcmp(argv[2], "inkling2_rel_attn") == 0) filtered_test = test_rel_attention;
+    if (std::strcmp(argv[2], "inkling2_moe") == 0) filtered_test = test_inkling2_moe;
+    if (std::strcmp(argv[2], "inkling2_loop_ctrl") == 0) filtered_test = test_inkling2_loop_ctrl;
+    if (std::strcmp(argv[2], "inkling2_shortconv") == 0) filtered_test = test_inkling2_shortconv;
+    if (std::strcmp(argv[2], "moe_prompt_fast") == 0) filtered_test = test_moe_prompt_fast;
+    if (std::strcmp(argv[2], "separate_gate_up") == 0) filtered_test = test_moe_separate_gate_up;
+    if (std::strcmp(argv[2], "hybrid_gate_up") == 0) filtered_test = test_hybrid_gate_up;
+    if (std::strcmp(argv[2], "qsa") == 0) filtered_test = test_qsa_all;
+    if (std::strcmp(argv[2], "blocks") == 0) filtered_test = test_blocks;
+    if (std::strcmp(argv[2], "hc") == 0) filtered_test = test_hc;
+    if (std::strcmp(argv[2], "gpt_oss") == 0) filtered_test = test_gpt_oss;
+    if (std::strcmp(argv[2], "gemma4") == 0) filtered_test = test_gemma4;
+    if (std::strcmp(argv[2], "moe_lora") == 0) filtered_test = test_moe_lora;
+  }
+  if (argc != 1 && !filtered_test) {
+    std::fprintf(stderr,
+                 "usage: cuda_op_test [--filter attention|ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
+                 "inkling2_loop_ctrl|inkling2_shortconv|moe_prompt_fast|"
+                 "separate_gate_up|hybrid_gate_up|qsa|blocks|hc|gpt_oss|gemma4|moe_lora]\n");
+    return 2;
+  }
+  // A nonfinite element between two matching ones must not disappear in the max-error reduction.
+  const Vec finite{1., 2., 3.};
+  for (double bad : {std::nan(""), std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()}) {
+    const Vec invalid{1., bad, 3.};
+    if (std::isfinite(relative_error(finite, invalid)) || std::isfinite(relative_error(invalid, finite)) ||
+        std::isfinite(relative_error(invalid, invalid))) {
+      std::printf("FAIL nonfinite values passed the reference comparison\n");
+      return 1;
+    }
+  }
+  int n = 0;
+  if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
+    std::printf("no CUDA device\n");
+    return 2;
+  }
+  {  // scratch for every GEMM input the tests stage (prefill rows up to 1024, K up to 16384; a small filter's a round's
+     // rows of up to 5120 values), the 1..16-row GEMMs' planes first and plane_gap(K) apart as a session's round set
+     // holds them (test_fused_producers takes the other layout too)
+    // the block GEMMs' and the attention's tests stage prompt passes in 8 bits, LoopCtrl's runs a prompt pass's GEMM,
+    // gpt_oss's takes the whole of it for its passes
+    const bool small = filtered_test && filtered_test != test_attention_family && filtered_test != test_blocks &&
+                       filtered_test != test_rel_attention &&
+                       filtered_test != test_inkling2_loop_ctrl && filtered_test != test_gpt_oss;
+    const int rows = small ? 16 : 1024, width = small ? 5120 : 16384;
+    const size_t bytes = scratch_bytes(rows, width, !small, false, true, true, 0);
+    static Scratch sc = scratch_in(dev<unsigned char>(bytes), bytes, rows, width, !small, false, 0);
+    TL.scratch = &sc;
+  }
+  // The tests' baseline options: the prompt-pass options that are on by default (each the same bits as its generic
+  // form) off, and NVFP4 prompt passes on the 16-row kernel (moe_nvfp4=1, the rounds' bits).  A test turns an option
+  // on, or names moe_nvfp4=2, against these.
+  static const KernelOptions generic = [] {
+    KernelOptions o;
+    o.moe_stage_once = o.moe_q8_fast = o.moe_w4a4_fast = false;
+    o.prefill_proj_fuse = o.attn_rb_stage = o.attn_kv_prefetch = false;
+    o.attn_gqa_block = o.attn_full_tiles = o.attn_prep_warp = o.q8_tma = false;
+    o.proj_norm_q8 = o.attn_out_q8 = o.loop_ctrl_up_fuse = o.moe_group_wide = o.attn_res_lean = false;
+    o.moe_pairs_f16 = false;  // float32 pairs: the generic form (its own test checks binary16 pairs)
+    o.moe_nvfp4 = 1;
+    return o;
+  }();
+  TL.opt = &generic;
+  cudaDeviceProp p{};
+  cudaGetDeviceProperties(&p, 0);
+  std::printf("device: %s (sm_%d%d)\n", p.name, p.major, p.minor);
+#if defined(FLYX_TUNE_CANDIDATES) && !FLYX_TUNE_CANDIDATES
+  std::printf("a release build (FLYX_TUNE_CANDIDATES off): the GEMM configurations no tuning table gives on this GPU "
+              "are not compiled, and the tests of every configuration skip them\n");
+#endif
+  if (filtered_test) {
+    filtered_test();
+    return report_result();
+  }
+  test_gemm();
+  test_gemm_round();
+  test_gemm_draft_tables();
+  test_gemm_tables_compiled();
+  test_gemm_tuning_auto();
+  test_blocks();
+  test_q8_0_pass();
+  test_blocks_round_stacks();
+  test_blocks_round_glu();
+  test_blocks_round_side();
+  test_rmsnorm();
+  test_round_rows_bf16();
+  test_attention_family();
   test_quantize_nvfp4();
   test_fused_producers();
   test_lora();

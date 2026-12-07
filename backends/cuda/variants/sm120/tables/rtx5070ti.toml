@@ -53,6 +53,29 @@ rows = [13, 16]
 max_warps = 8
 min_blocks = 2
 
+# Equal-work packed FlashAttention probe on the RTX 5070 Ti with FP8 KV (ctx 1K..32K).
+# 7-way split eliminates the 16->17 cliff and narrow wave tails through 736 rows (46 exact 16-row tiles);
+# 2-way split outperforms both 7-way split and unsplit from 737 rows upward across 6K..32K
+# (at 6,144: 737 -20.0%, 1024 -5.5%, 2048 -0.5%, 4096 -1.1%; keeping both bands at prefix_min = 6144
+# avoids a 736->737 split/unsplit cliff between per-band thresholds and keeps stage_ranges at 24/24).
+[[flash_gqa_split]]
+nh = 24
+nkv = 4
+hd = 256
+prefix_min = 6144
+rows = [17, 736]
+hb = 2
+splits = 7
+
+[[flash_gqa_split]]
+nh = 24
+nkv = 4
+hd = 256
+prefix_min = 6144
+rows = [737, 1048576]
+hb = 2
+splits = 2
+
 # cuda_bench tune flash_gqa
 [[flash_gqa]]
 fp8 = true

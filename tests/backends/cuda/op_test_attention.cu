@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include "tests/backends/cuda/op_test.cuh"
 #include "backends/cuda/blocks.h"
+#include "backends/cuda/kernels/attention_prefill.h"
 #include "backends/cuda/runtime/strata_snapshot.h"
 
 namespace flyx::optest {
@@ -757,6 +758,41 @@ void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, dou
       for (int hb : {2, 3, 6})
         expect_windows<uint8_t>("attention, fp8 multi-binade, " + std::to_string(hb) + " heads/block " + tag, dq, dK,
                                 dV, dKs, dVs_edge, nh, nkv, hd, rows, total_k, P, dqkv + nh * hd, ld, got_edge, hb);
+      if (ctx >= 7 * kAttnMinSplitKeys && rows > FLYX_MAX_ROWS) {
+        const float scale = float(1.0 / std::sqrt(hd));
+        float* scratch = dev<float>(attention_partial_floats(rows, nh, hd, 7));
+        auto expect_bits = [&](const char* name, const Vec& actual, const Vec& expected) {
+          const bool same = std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(double)) == 0;
+          std::printf("  %-4s %s %s\n", same ? "ok" : "FAIL", name, tag.c_str());
+          if (!same) ++g_fail;
+        };
+        for (int nsplit : {7, 2}) {
+          auto run = [&](int hb, int first, int count, const KvRef& cache) {
+            const size_t offset = size_t(first) * nh * hd;
+            if (!attention_flash_gqa_split(hb, dq + offset, cache, nh, nkv, hd, count, ctx, nsplit, scale, P,
+                                           dqkv + size_t(first) * ld + nh * hd, ld, dout + offset, nh * hd,
+                                           scratch, TL, first))
+              ++g_fail;
+          };
+          Vec first_config;
+          for (int hb : {2, 3, 6}) {
+            run(hb, 0, rows, kv);
+            const Vec split_all = down(dout, out.size());
+            expect("attention, FP8 grouped split-KV s" + std::to_string(nsplit) + " " + tag, split_all, out, 3e-3);
+            if (first_config.empty()) first_config = split_all;
+            else expect_bits("attention, FP8 split-KV head packing: same bits", split_all, first_config);
+            for (int cut : {16, 17, 32, 33}) {
+              run(hb, 0, cut, kv);
+              run(hb, cut, rows - cut, kv);
+              expect_bits("attention, FP8 split-KV across row tiles: same bits", down(dout, out.size()), split_all);
+            }
+            run(hb, 0, rows, kv_edge);
+            expect("attention, FP8 split-KV s" + std::to_string(nsplit) + " masked large V scale " + tag,
+                   down(dout, out.size()), out_edge, 3e-3);
+          }
+        }
+        CK(cudaFree(scratch));
+      }
       CK(cudaFree(dVs_edge));
     }
   }

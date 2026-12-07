@@ -6,6 +6,7 @@
 #include "backends/cuda/runtime/strata_probe.h"
 #include "backends/cuda/runtime/window_ring.h"
 #include "backends/cuda/backend.h"
+#include "backends/cuda/kernels/attention_prefill.h"
 #include "backends/cuda/kernels/moe_blocks_ops.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "flyx/gemm_tables.inc"
@@ -16,6 +17,25 @@
 #include <cmath>
 
 namespace flyx::cuda {
+
+FlashGqaSplitConfig flash_gqa_split_config(int sku, int nh, int nkv, int hd, int rows) {
+  for (const auto& rule : tables::kFlashGqaSplit)
+    if (rule.sku == sku && rule.nh == nh && rule.nkv == nkv && rule.hd == hd &&
+        rows >= rule.row_min && rows <= rule.row_max)
+      return {rule.prefix_min, rule.row_min, rule.row_max, rule.hb, rule.splits};
+  return {};
+}
+
+size_t flash_gqa_split_partial_floats(int sku, int nh, int nkv, int hd, int max_rows) {
+  size_t need = 0;
+  for (const auto& rule : tables::kFlashGqaSplit) {
+    if (rule.sku == sku && rule.nh == nh && rule.nkv == nkv && rule.hd == hd && rule.row_min <= max_rows) {
+      const int rows = std::min(max_rows, rule.row_max);
+      need = std::max(need, attention_partial_floats(rows, nh, hd, rule.splits));
+    }
+  }
+  return need;
+}
 
 namespace {
 // A bound MoE block of MXFP4 pass experts (mxfp4_pass_moe as bind leaves it): gpt-oss's clamped SwiGLU, gate|up (one
@@ -364,8 +384,8 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   if (n.lora) b->lora = f(size_t(R) * n.lora);  // live beside every buffer below: a layer's linears read it
   if (n.lora_part) b->lora_part = f(size_t(std::min(R, kLoraEarlyRows)) * n.lora_part);
   // Prefill attention runs on tensor cores (no partials) above FLYX_MAX_ROWS rows, every head dim the backend
-  // loads (attention_block_head_dim) included; the split kernel then only takes a last chunk of at most that many
-  // rows (at head dim 512 a pass the tensor-core kernel does not take too, a slice at a time: attention()).
+  // loads (attention_block_head_dim) included; short prefills, tuned split-KV prefills, and head dim 512 fallback
+  // slices share this workspace.
   size_t part = 0;
   for (const Block& blk : m->blocks) {
     if (const auto* a = std::get_if<AttnBlock>(&blk)) {
@@ -379,6 +399,10 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
       part = std::max(part, prefill ? attention_partial_floats(flash ? std::min(R, FLYX_MAX_ROWS) : R, a->nh, a->hd,
                                                                kPrefillSplits)
                                     : attention_partial_floats(R, a->nh, a->hd, splits));
+      if (prefill && flash && !a->window && !a->sinks && a->index_state < 0 && a->kv >= 0 &&
+          size_t(a->kv) < m->states.kv.size() && m->states.kv[a->kv].fp8) {
+        part = std::max(part, flash_gqa_split_partial_floats(m->opt.kernels.tuning, a->nh, a->nkv, a->hd, R));
+      }
       if (prefill && a->index_state >= 0)
         part = std::max(part, attention_partial_floats(std::min(R, FLYX_MAX_ROWS), a->nh, a->hd, kQsaDecodeSplits));
     } else if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {

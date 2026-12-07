@@ -171,6 +171,31 @@ for before, after, error in [
     _, err = generate({"a": OWN + ATTENTION_ROWS.replace(before, after)})
     check(err is not None and error in err, f"refused attention rows rule with {after}", err)
 
+FLASH_SPLIT = """
+[[flash_gqa_split]]
+nh = 24
+nkv = 4
+hd = 256
+prefix_min = 8192
+rows = [17, 728]
+hb = 2
+splits = 7
+
+[[flash_gqa_split]]
+nh = 24
+nkv = 4
+hd = 256
+prefix_min = 8192
+rows = [729, 1048576]
+hb = 2
+splits = 2
+"""
+text, err = generate({"a": OWN + FLASH_SPLIT, "b": INHERITS})
+check(text and entries(text, "kFlashGqaSplit") == [
+          "{0, 24, 4, 256, 8192, 17, 728, 2, 7}",
+          "{0, 24, 4, 256, 8192, 729, 1048576, 2, 2}",
+      ], "grouped split-KV attention emits non-overlapping row bands per SKU and shape", err)
+
 PLACEMENT = """
 [[strata_placement]]
 copies = 16
@@ -719,6 +744,8 @@ refusals = {
     "a false default marker": ("[rules]\nblocks_round = [{ defaults = false }]\n", "must end"),
     "a grouped attention configuration that is not compiled": (FLASH.replace("hb = 2", "hb = 4"), "not compiled"),
     "two grouped attention winners for one shape": (FLASH + FLASH.replace("hb = 2", "hb = 6"), "duplicate flash_gqa"),
+    "split-KV configuration with too many partitions": (FLASH_SPLIT.replace("splits = 7", "splits = 9"), "not compiled"),
+    "split-KV configuration with overlapping shape": (FLASH_SPLIT + FLASH_SPLIT, "overlapping flash_gqa_split"),
     "pdl that is not true or false": ('pdl = "yes"\n', "pdl takes true or false"),
     "skinny_l1 that is not true or false": ("skinny_l1 = 1\n", "skinny_l1 takes true or false"),
     "moe_bf16_k64 that is not true or false": ('moe_bf16_k64 = "yes"\n', "moe_bf16_k64 takes true or false"),
@@ -796,6 +823,10 @@ if text is not None:
               f"{{{sid}, 1, 4, 8, 1}}", f"{{{sid}, 5, 6, 6, 2}}", f"{{{sid}, 7, 8, 8, 2}}",
               f"{{{sid}, 9, 12, 6, 2}}", f"{{{sid}, 13, 16, 8, 2}}",
           ], "RTX 5070 Ti emits the five measured FP8 decode ranges")
+    check([r for r in entries(text, "kFlashGqaSplit") if r.startswith(f"{{{sid},")] == [
+              f"{{{sid}, 24, 4, 256, 6144, 17, 736, 2, 7}}",
+              f"{{{sid}, 24, 4, 256, 6144, 737, 1048576, 2, 2}}",
+          ], "RTX 5070 Ti emits the two measured FP8 split-KV prefill bands")
     names = {}
     for path in committed:
         t = gen._load_toml(path)
