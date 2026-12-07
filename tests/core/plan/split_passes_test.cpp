@@ -181,6 +181,24 @@ void wrapper_keys() {
 
 }  // namespace
 
+void rebuild_plan_lifts_session_cap_for_pricing() {
+  plan::PassRules capped;
+  capped.max_rows = 256;
+  capped.align = 1;
+  plan::OffloadPlan plain = plan::make_uniform_plan(2, true, 4, 1024);
+  check(plan::effective_rules_for_plan(plain, capped).max_rows == 256,
+        "plan without relayout keeps the session cap");
+  plan::OffloadPlan rebuild = plain;
+  plan::MoveStep relayout{plan::MoveStep::Action::relayout_session, -1, 256, 4096, 0, true, false};
+  relayout.rows_cap_to = 4096;
+  rebuild.moves_before.steps.push_back(std::move(relayout));
+  rebuild.rows_per_pass = 4096;
+  const plan::PassRules lifted = plan::effective_rules_for_plan(rebuild, capped);
+  check(lifted.max_rows == 4096, "rebuild plan prices under the lifted cap");
+  check(plan::effective_width(rebuild.rows_per_pass, lifted) == 4096, "rebuild executes wide passes");
+  check(plan::effective_width(rebuild.rows_per_pass, capped) == 256, "capped rules would clamp it narrow");
+}
+
 int main() {
   basic_chunking();
   max_rows_cap();
@@ -188,5 +206,6 @@ int main() {
   class_k_tail();
   long_pass_region();
   wrapper_keys();
+  rebuild_plan_lifts_session_cap_for_pricing();
   return flyx::test::finish("split_passes_test");
 }
