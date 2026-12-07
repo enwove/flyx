@@ -31,6 +31,30 @@ void draft_head_pick(const HeadBlock& head, const float* x, int nr, int k, int* 
   }
 }
 
+// Gemma 4's clustered assistant head (E2B / E4B), a row: its centroids' logits, the tokens of its top_k best clusters
+// scored by its bf16 head, their best k (ids and logits; prob and margin over those candidates), in the pick's room
+// as cluster_pick_room lays it out.
+void cluster_head_pick(const KvSharedMtpBlock& b, const HeadBlock& head, const float* x, int k, int* idx, float* val,
+                       const DraftPickScratch& sc, const Launch& L, float* prob, float* margin) {
+  // supported() refuses such a head at load
+  if (!head.w || head.softcap > 0.f)
+    throw std::logic_error("cuda: a clustered kv-shared MTP head not in bf16, or capped");
+  const int H = head.hidden, per = head.vocab / b.n_centroids, C = b.top_k * per;
+  const ClusterPickRoom room = cluster_pick_room(b.n_centroids, b.top_k, per, k);
+  float* cscore = sc.logits + room.cscore;
+  float* cval = sc.logits + room.cval;
+  float* score = sc.logits + room.score;
+  int* clusters = reinterpret_cast<int*>(sc.logits + room.clusters);
+  int* cand = reinterpret_cast<int*>(sc.logits + room.cand);
+  int* pos = reinterpret_cast<int*>(sc.logits + room.pos);
+  gemm(x, H, b.centroids, b.n_centroids, H, cscore, b.n_centroids, 1, false, L);
+  topk_rows(cscore, b.n_centroids, b.n_centroids, b.top_k, clusters, cval, 1, L.st);
+  cluster_candidates(clusters, b.top_k, b.token_order, per, cand, L.st);
+  gather_logits(head.w, H, cand, C, x, score, L.st);
+  topk_rows(score, C, C, k, pos, val, 1, L.st, sc.topv, sc.topi, sc.top_rows, prob, margin);
+  map_ids(pos, cand, k, idx, L.st);
+}
+
 bool draft_head_additive_ready(const HeadBlock& head, const Lin& extra, const SignHead& extra_coarse, int K_extra) {
   return head.coarse.bits && extra_coarse.bits && (head.wb.data || head.w) &&
          (extra.w || (extra.packed() && extra.blk.size() == 1 && K_extra % 128 == 0));
@@ -80,23 +104,28 @@ void norm_and_project(const RowView& v, int R, const Norm& n, const Lin& w, int 
 bool residual16_model(flyx_bmodel* m) {
   if (m->res16 < 0) {  // every block of the stack: the embedding a bf16 table, each residual add a W4A4 GEMM
     bool ok = m->opt.kernels.prefill_fp4 && gemm_w4a4_supported();
-    std::vector<bool> drafter_parts(m->blocks.size(), false);  // the MTP layer's blocks add to no residual here
+    // the drafters' layers (the MTP layer's blocks, the assistant's) add to no residual here
+    std::vector<bool> drafter_parts(m->blocks.size(), false);
     for (const Block& b : m->blocks)
       if (const auto* t = std::get_if<MtpBlock>(&b)) {
         if (t->attn >= 0) drafter_parts[size_t(t->attn)] = true;
         if (t->mlp >= 0) drafter_parts[size_t(t->mlp)] = true;
+      } else if (const auto* g = std::get_if<KvSharedMtpBlock>(&b)) {
+        for (int j = 0; j < 2 * g->layers; ++j) drafter_parts[size_t(g->first_layer + j)] = true;
       }
     for (size_t i = 0; i < m->blocks.size() && ok; ++i) {
       if (drafter_parts[i]) continue;
       const Block& b = m->blocks[i];
-      if (const auto* e = std::get_if<EmbedBlock>(&b)) ok = e->table != nullptr && !e->has_norm;
+      if (const auto* e = std::get_if<EmbedBlock>(&b)) ok = e->table != nullptr && !e->has_norm && e->scale == 1.f;
       else if (const auto* g = std::get_if<GdnBlock>(&b))
         ok = g->w_in.q && g->w_out.q && g->hidden % 128 == 0 && g->v_width() % 128 == 0 && !g->lora;
       else if (const auto* a = std::get_if<AttnBlock>(&b))  // adapters (ABI 43) add float32 products: float32 rows
         ok = a->w_in.q && a->w_out.q && a->hidden % 128 == 0 && a->nh * a->hd % 128 == 0 && !a->lora &&
-             a->index_state < 0;  // a QSA indexer reads the float32 rows (attn_layer)
+             a->index_state < 0 &&  // a QSA indexer reads the float32 rows (attn_layer)
+             !a->post_norm.w;       // so does a norm after o
       else if (const auto* f = std::get_if<MlpBlock>(&b))
-        ok = f->w_gu.q && f->w_down.q && f->hidden % 128 == 0 && f->inter % 128 == 0 && !f->lora && !f->body_only;
+        ok = f->w_gu.q && f->w_down.q && f->hidden % 128 == 0 && f->inter % 128 == 0 && !f->lora && !f->body_only &&
+             f->plain();
       else if (std::holds_alternative<RelAttnBlock>(b) || std::holds_alternative<MoeBlock>(b) ||
                std::holds_alternative<HcBlock>(b) || std::holds_alternative<PleBlock>(b))
         ok = false;  // hyper-connections keep their wide residual and their bodies' rows in float32
@@ -114,7 +143,7 @@ bool residual16_pass(const Pass& ps) {
 bool residual16(const Pass& ps) { return ps.s->m->opt.fusion && residual16_pass(ps); }
 
 void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_proj, float* act, int ld_act,
-              const Launch& L, bool fused, bool add16) {
+              const Launch& L, bool fused, bool add16, float* branch, const float* pli, int ld_pli) {
   const int H = f.hidden, I = f.inter;
   const Norm& n = f.norm;
   if (f.body_only) {  // a hyper-connection's body (ABI 61): x mixed already, x = down(silu(gate(x)) * up(x)), no add
@@ -125,45 +154,73 @@ void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_
     gemm(act, ld_act, f.w_down, H, I, x, H, R, false, L);
     return;
   }
+  if (f.per_layer >= 0 && (!pli || branch || add16 || !f.post_norm.w))
+    throw std::logic_error("cuda: an MLP's per-layer stage without the pass's per-layer inputs");
+  // Gemma's: down's output into h (H wide: free past the gate|up GEMM, which the generic path's h fed), normed and
+  // added to x (norm_add), then x times its scalar; or, beside its experts, normed into branch (x read alone)
+  const bool post = f.post_norm.w != nullptr;
+  if (add16 && post) throw std::logic_error("cuda: a bf16 residual's MLP with a norm after down");
+  if (branch && (!post || add16)) throw std::logic_error("cuda: an MLP beside experts without its norm after down");
+  float* const down_y = post ? h : x;
+  auto finish = [&] {
+    if (branch) rmsnorm(h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, branch, H, R, H, L.st);
+    else if (post && f.per_layer < 0)
+      norm_add(x, H, h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, f.out_scale, R, H, L.st);
+    if (f.per_layer < 0) return;
+    // Gemma 4's E2B / E4B: down's normed output added, then its layer's input gated by the residual (into proj, free
+    // past the down GEMM), projected into h, normed and added, the layer times its scalar
+    const int P = f.per_layer_dim;
+    norm_add(x, H, h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, nullptr, R, H, L.st);
+    gemm(x, H, f.w_pl_gate, P, H, proj, ld_proj, R, false, L);
+    per_layer_gate(proj, ld_proj, pli + size_t(f.per_layer) * P, ld_pli, P, f.act, R, L.st);
+    gemm(proj, ld_proj, f.w_pl_proj, H, P, h, H, R, false, L);
+    norm_add(x, H, h, H, f.pl_norm.w, f.pl_norm.offset, f.pl_norm.eps, f.out_scale, R, H, L.st);
+  };
   if (fused) {
     rmsnorm_split(x, H, n.w, n.offset, n.eps, R, H, L, f.w_gu.q8_inputs());
-    // SwiGLU in the gate|up GEMM's epilogue: no float32 gate|up rows (bf16 and NVFP4 weights on both sides).
+    // The activation in the gate|up GEMM's epilogue: no float32 gate|up rows (bf16 and NVFP4 weights on both sides).
     if (R > 16 && I % 8 == 0 && !f.w_gu.packed() && !f.w_down.packed()) {
-      gemm_glu_presplit(f.w_gu, I, H, R, L);
-      gemm_on_glu(f.w_down, H, I, x, H, R, true, L);
+      Launch gu = L;
+      gu.glu_act = f.act;
+      gemm_glu_presplit(f.w_gu, I, H, R, gu);
+      gemm_on_glu(f.w_down, H, I, down_y, H, R, !post, L);
+      finish();
       return;
     }
-    // A round on block weights with 8-bit inputs on both sides: the gate|up GEMM writes the SwiGLU too, beside its own
-    // input (the bits of swiglu_split), which the down GEMM takes.
+    // A round on block weights with 8-bit inputs on both sides: the gate|up GEMM writes the activated rows too, beside
+    // its own input (the bits of swiglu_split), which the down GEMM takes.
     if (R <= 16 && f.w_gu.packed() && f.w_down.q8_inputs() &&
         gemm_blocks_round_glu_takes(f.w_gu.blk.data(), int(f.w_gu.blk.size()), R, I, L)) {
-      const RoundGlu glu{proj, ld_proj, I};
+      const RoundGlu glu{proj, ld_proj, I, f.act};
       Launch gu = L;
       gu.glu = &glu;
       gemm_presplit(f.w_gu, 2 * I, H, proj, ld_proj, R, false, gu);
       const Scratch act_q8 = glu_inputs(*L.scratch);
       Launch down = L;
       down.scratch = &act_q8;
-      gemm_presplit(f.w_down, H, I, x, H, R, true, down);
+      gemm_presplit(f.w_down, H, I, down_y, H, R, !post, down);
+      finish();
       return;
     }
     gemm_presplit(f.w_gu, 2 * I, H, proj, ld_proj, R, false, L);
-    swiglu_split(proj, ld_proj, I, R, L, f.w_down.q8_inputs());
-    gemm_presplit(f.w_down, H, I, x, H, R, true, L);
+    swiglu_split(proj, ld_proj, I, R, L, f.w_down.q8_inputs(), nullptr, {}, f.act);
+    gemm_presplit(f.w_down, H, I, down_y, H, R, !post, L);
+    finish();
     return;
   }
   rmsnorm(x, H, n.w, n.offset, n.eps, h, H, R, H, L.st);
   gemm(h, H, f.w_gu, 2 * I, H, proj, ld_proj, R, false, L);
-  swiglu(proj, ld_proj, I, act, ld_act, R, L.st);
-  // The fused gate|up GEMM keeps the SwiGLU rows in bf16 (gemm_glu_staged); a down projection of NVFP4 inputs rounds
-  // them from those rows (gemm_on_glu), whatever the gate|up weights are.
+  swiglu(proj, ld_proj, I, act, ld_act, R, L.st, f.act);
+  // The fused gate|up GEMM keeps the activated rows (act(g) u) in bf16 (gemm_glu_staged); a down projection of NVFP4
+  // inputs rounds them from those rows (gemm_on_glu), whatever the gate|up weights are.
   if (R > 16 && I % 8 == 0 && !f.w_gu.packed() && !f.w_down.packed() && prefill_rows_bf16(L, f.w_down.q, I))
     round_rows_bf16(act, ld_act, I, R, L.st);
   if (add16) {  // h, H wide, is free past the gate|up GEMM
     gemm(act, ld_act, f.w_down, H, I, h, H, R, false, L);
     add_rows_bf16(x, H, h, H, H, R, L.st);
   } else {
-    gemm(act, ld_act, f.w_down, H, I, x, H, R, true, L);
+    gemm(act, ld_act, f.w_down, H, I, down_y, H, R, !post, L);
+    finish();
   }
 }
 
@@ -633,6 +690,76 @@ void eagle4_draft_tree(flyx_seq* s, const Eagle4Block& b, int width, const Launc
   eagle_tree_finish(s->etree, width, kEagleTrunk, s->drafts, s->tree, st);
 }
 
+// MTP on the target's K/V (Gemma 4's assistant): draft step i from [embed(t) * scale | h] at the anchor's position
+// P->position, its layers' queries there reading the target's K/V before it (a sliding layer's from P->position -
+// window + 1: the attention at P->position - 1 over window - 1 keys), none written; h the ring's at P->position - 1
+// for the first step, the step before's post_proj output (s->mg) after it.  The draft as MTP's: its head's best
+// kMtpCands, then mtp_choose.
+void kv_shared_mtp_draft(flyx_seq* s, const KvSharedMtpBlock& b, int width, const Launch& L, bool fused, int start) {
+  const auto* m = s->m;
+  const auto& E = block<EmbedBlock>(m, b.embed);
+  const auto& head = block<HeadBlock>(m, b.head);
+  const RowBufs& own = s->own;
+  const int H = b.hidden, Ht = b.target_hidden;
+  cudaStream_t st = L.st;
+  if (start == 0) build_rows(s->P, nullptr, 0, s->mtok, 1, st);  // mtok[0] = anchor
+  for (int i = start; i < width; ++i) {
+    embed_tokens(E, s->mtok + i, own.mcat, 1, st);
+    pair_hidden(s->P, kPosPosition, i == 0 ? nullptr : s->mg, s->ring, Ht, own.mcat + Ht, st);
+    gemm(own.mcat, 2 * Ht, b.pre_proj, H, 2 * Ht, own.mx, H, 1, false, L);
+    for (int j = 0; j < b.layers; ++j) {
+      const auto& a = block<AttnBlock>(m, b.first_layer + 2 * j);
+      const auto& f = block<MlpBlock>(m, b.first_layer + 2 * j + 1);
+      const KvBuf& kb = s->kv[size_t(a.kv)];
+      const int nh = a.nh, hd = a.hd;
+      norm_project(own.mx, own.h, own.proj, s->ld_proj, 1, a.norm, a.w_in, a.n_in(), H, L, fused);
+      attn_prep(own.proj, s->ld_proj, 0, a.q_width(), a.q_width(), a.q_norm.w, nullptr, a.q_norm.offset,
+                a.q_norm.eps, a.theta, a.rot, nh, 0, hd, 1, s->P, kPosPosition, false, own.qbuf, KvRef{}, st, 0,
+                nullptr, 0, CanvasKeys{}, a.mrope(), nullptr, nullptr, 0.f, a.rope);
+      s->stage_before(kb, -1, 1, st);
+      attention(own.qbuf, kb.staged(), nh, a.nkv, hd, 1, true, 0, a.scale, s->P, nullptr, 0, own.act, nh * hd,
+                own.part, round_splits(hd, a.nkv), L, -1, a.window > 0 ? a.window - 1 : 0);
+      gemm(own.act, nh * hd, a.w_out, H, nh * hd, own.h, H, 1, false, L);
+      norm_add(own.mx, H, own.h, H, a.post_norm.w, a.post_norm.offset, a.post_norm.eps, nullptr, 1, H, st);
+      mlp_body(own.mx, f, 1, own.h, own.proj, s->ld_proj, own.act, s->ld_act, L, fused);
+    }
+    rmsnorm(own.mx, H, head.norm.w, head.norm.offset, head.norm.eps, own.h, H, 1, H, st);
+    gemm(own.h, H, b.post_proj, Ht, H, s->mg, Ht, 1, false, L);  // the next step's h
+    const int K = std::min(ops::kMtpCands, head.vocab);
+    if (b.n_centroids) cluster_head_pick(b, head, own.h, K, s->mcand, s->mval, pick_scratch(s), L, s->draft_prob + i,
+                                         s->draft_margin + i);
+    else draft_head_pick(head, own.h, 1, K, s->mcand, s->mval, s, L, s->draft_prob + i, s->draft_margin + i);
+    mtp_choose(s->P, s->G, s->reply.count, s->mcand, s->mval, K, head.vocab, i, s->mtok, st);
+    mtp_oracle(s->P, s->oracle, i, s->mtok, st);
+  }
+  copy_ints(s->mtok + 1 + start, s->drafts + start, width - start, st);
+}
+
+namespace {
+// A context pass's rows (H wide, a position's h each) into the ring (hring_put; a round's from its start), after
+// keeping h[pass_snap - 1] (ring_snap) where the pass keeps a checkpoint inside it: hring_put overwrites the
+// kHring-slot ring when end - pass_snap >= kHring.
+void put_context_ring(const Pass& ps, const float* rows, int H) {
+  auto* s = ps.s;
+  cudaStream_t st = ps.v.L.st;
+  if (!ps.round && s->pass_snap > 0 && s->ring_snap) {
+    const int snap_row = s->pass_snap - s->position;
+    const float* src = snap_row == 0 ? s->ring + size_t((s->pass_snap - 1) % kHring) * size_t(H)
+                                     : rows + size_t(snap_row - 1) * size_t(H);
+    CK(cudaMemcpyAsync(s->ring_snap, src, size_t(H) * sizeof(float), cudaMemcpyDeviceToDevice, st));
+  }
+  hring_put(s->P, ps.round ? kPosStart : kPosPosition, ps.round, rows, H, ps.rows, s->ring, H, st);
+}
+}  // namespace
+
+// After a pass: each row's final-normed hidden (the target's head's norm) into the ring.
+void kv_shared_mtp_context(const Pass& ps, const KvSharedMtpBlock& b) {
+  const RowView& rv = ps.v;
+  const auto& head = block<HeadBlock>(ps.s->m, b.target_head);
+  head_norm(head, rv, 0, ps.rows, rv.b.mhn, residual16(ps));
+  put_context_ring(ps, rv.b.mhn, b.target_hidden);
+}
+
 // After a pass: each row's h = fc([fc_norm_i(tap_i)]) into the ring, and the K/V of the positions base-1 ..
 // base+rows-2 from (h at j, token at j+1), as mtp_context.  In a round the entries past the accepted rows hold
 // rejected rows; they are rewritten (by the next draft steps or context pass) before anything attends to them.
@@ -662,14 +789,7 @@ void eagle4_context(const Pass& ps, const Eagle4Block& b, bool) {
   const bf16* table = (E.blk.data || ps.n_embeds > 0) ? nullptr : E.table;
   mtp_gather(s->P, sel, ps.round, nullptr, s->ring, rv.b.mhn, H, rv.b.tokens, table, rv.b.h, b.in_norm.w,
              b.hidden_norm.w, b.in_norm.offset, b.in_norm.eps, H, R, rv.b.mcat, st);
-  if (!ps.round && s->pass_snap > 0 && s->ring_snap) {
-    // Capture h[pass_snap - 1] before hring_put overwrites the kHring-slot ring when end - pass_snap >= kHring.
-    const int snap_row = s->pass_snap - s->position;
-    const float* src = snap_row == 0 ? s->ring + size_t((s->pass_snap - 1) % kHring) * size_t(H)
-                                     : rv.b.mhn + size_t(snap_row - 1) * size_t(H);
-    CK(cudaMemcpyAsync(s->ring_snap, src, size_t(H) * sizeof(float), cudaMemcpyDeviceToDevice, st));
-  }
-  hring_put(s->P, sel, ps.round, rv.b.mhn, H, R, s->ring, H, st);
+  put_context_ring(ps, rv.b.mhn, H);
   // q|k|v into act: in a prefill pass mcat and mhn sit in proj's slot (alloc_rows)
   const int n_in = a.n_in();
   gemm(rv.b.mcat, 2 * H, a.w_in, n_in, 2 * H, rv.b.act, n_in, R, false, L);
@@ -792,14 +912,7 @@ void mtp_context(const Pass& ps, const MtpBlock& b, bool fused) {
   const bf16* mtp_table = (E.blk.data || ps.n_embeds > 0) ? nullptr : E.table;
   mtp_gather(s->P, sel, ps.round, nullptr, s->ring, rv.b.mhn, H, rv.b.tokens, mtp_table, rv.b.h, b.norm_emb.w,
              b.norm_hidden.w, b.norm_emb.offset, b.norm_emb.eps, H, R, rv.b.mcat, st);
-  if (!ps.round && s->pass_snap > 0 && s->ring_snap) {
-    // Capture hidden[pass_snap - 1] before hring_put overwrites the kHring-slot ring when end - pass_snap >= kHring.
-    const int snap_row = s->pass_snap - s->position;
-    const float* src = snap_row == 0 ? s->ring + size_t((s->pass_snap - 1) % kHring) * size_t(H)
-                                     : rv.b.mhn + size_t(snap_row - 1) * size_t(H);
-    CK(cudaMemcpyAsync(s->ring_snap, src, size_t(H) * sizeof(float), cudaMemcpyDeviceToDevice, st));
-  }
-  hring_put(s->P, sel, ps.round, rv.b.mhn, H, R, s->ring, H, st);
+  put_context_ring(ps, rv.b.mhn, H);
   gemm(rv.b.mcat, 2 * H, b.fc, H, 2 * H, rv.b.mx, H, R, false, L);
   norm_project(rv.b.mx, rv.b.h, rv.b.proj, rv.ld_proj, R, a.norm, a.w_in, a.n_in(), H, L, fused);
   const int ring_span = kv.ring > 0 ? std::max(1, kv.ring - kv.sink) : R;
@@ -937,7 +1050,7 @@ void attn_windows(const Pass& ps, const AttnBlock& a, const KvBuf& kb, int windo
   auto* s = ps.s;
   const int R = ps.rows, nh = a.nh, nkv = a.nkv, hd = a.hd;
   cudaStream_t st = rv.L.st;
-  const float scale = 1.f / std::sqrt(float(hd));
+  const float scale = a.scale;
   const float* gate = a.gate ? rv.b.proj + nh * hd : nullptr;
   const int from = s->window_from(kb), len = s->window_len(kb), end = s->position + R;
   // A pass of a round's rows or fewer (pageable caches only: windows() gives the others none) takes a round's
@@ -1141,11 +1254,13 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
     norm_project(rv.b.x, rv.b.h, rv.b.index_proj, width, R, a.norm, a.index_in, width, H, L, fused);
   }
   const KvBuf& kb = s->kv[size_t(a.kv)];
-  KvRef kv = kb.ref();
+  // A block reading another's K/V (kv_shared: Gemma 4's E2B / E4B) preps q alone, over what its source layer wrote
+  // this pass: no K/V heads and no cache to write (the bind gives it no k norm, bias or v norm either)
+  KvRef kv = a.kv_shared ? KvRef{} : kb.ref();
   const TreeRows* tree = tree_of(ps);
   // Stage aligned 16-row prefill Strata writes in dead device memory (rv.b.act) and flush contiguously
   // via cudaMemcpyAsync instead of scattering 4-byte writes across PCIe into host-pinned Strata buffers.
-  const bool stage_strata =
+  const bool stage_strata = !a.kv_shared &&
       !ps.round && !tree && rv.b.act && kb.kq && kb.kq_host && kb.kq == kb.kq_host && kb.ring == 0 &&
       R >= 16 && (R & 15) == 0 && (s->position & 15) == 0;
   const bool stage_grids = kb.copy_hosted;  // a copy on the device keeps kqs/vqs there
@@ -1187,10 +1302,10 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   const bool forms_take =
       fused && !ps.round && a.index_state < 0 && attention_takes_forms(kb.ref(), hd, R, a.window, L);
   FlashForms forms;
-  if (attn_prep(rv.b.proj, rv.ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, a.q_norm.w, a.k_norm.w,
-                a.q_norm.offset, a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, R, s->P, kPosPosition, false, rv.b.qbuf,
+  if (attn_prep(rv.b.proj, rv.ld_proj, 0, a.q_width(), a.v_off(), a.q_norm.w, a.k_norm.w, a.q_norm.offset,
+                a.q_norm.eps, a.theta, a.rot, nh, a.kv_shared ? 0 : nkv, hd, R, s->P, kPosPosition, false, rv.b.qbuf,
                 kv, st, 0, tree, use_stage ? s->position : 0, CanvasKeys{}, a.mrope(ps.pos_3d), a.qkv_b,
-                forms_take ? rv.b.qbuf : nullptr)) {
+                forms_take && !a.kv_shared ? rv.b.qbuf : nullptr, a.v_eps, a.rope)) {
     forms.cs = rv.b.qbuf;
     forms.q_bias = a.qkv_b;
     forms.ld_q = rv.ld_proj;
@@ -1312,10 +1427,15 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   }
   // The attention writes the out projection's input itself where split_out puts it: for weights that take no 8-bit
   // inputs (a round's three bf16 parts, a pass's rows in bf16 or, where the scratch keeps them for NVFP4 inputs, in
-  // float32), in 8 bits for those that do where it takes FlashForms; else float32 rows, which the out projection's GEMM
-  // stages.
+  // float32; at head dim 512 a pass of more than 16 rows only where the tensor-core kernel takes it, since attention()
+  // slices the others 16 rows at a time on the split kernel, option attention=split or a sliding window, each slice
+  // its float32 rows), in 8 bits for those that do where it takes FlashForms; else float32 rows, which the out
+  // projection's GEMM stages.
   forms.q8 = forms_take && !a.lora && a.w_out.q8_inputs();
-  const bool split = (fused && !a.w_out.q8_inputs() && !a.lora) || forms.q8;
+  const bool split = (fused && !a.w_out.q8_inputs() && !a.lora &&
+                      (R <= FLYX_MAX_ROWS || attention_head_dim(hd) ||
+                       attention_flash_takes(kb.ref(), hd, R, a.window, L))) ||
+                     forms.q8;
   if (ps.reads_cache(kb)) {
     if (const int windows = ps.round ? 0 : s->windows(kb, R)) {
       attn_windows(ps, a, kb, windows, q_rows, split ? nullptr : rv.b.act, nh * hd, forms);
@@ -1324,9 +1444,9 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
       // pass past them, where they are (0074).
       const bool direct = s->reads_direct(kb, R, ps.round);
       if (!direct) s->stage_before(kb, 0, R, st);
-      attention(q_rows, direct ? kb.ref() : kb.staged(), nh, nkv, hd, R, true, 0, 1.f / std::sqrt(float(hd)), s->P,
+      attention(q_rows, direct ? kb.ref() : kb.staged(), nh, nkv, hd, R, true, 0, a.scale, s->P,
                 a.gate ? rv.b.proj + nh * hd : nullptr, rv.ld_proj, split ? nullptr : rv.b.act, nh * hd, rv.b.part,
-                ps.round ? kRoundSplits : kPrefillSplits, L, 0, a.window, tree, CanvasKeys{}, a.sinks, forms);
+                ps.round ? round_splits(hd, nkv) : kPrefillSplits, L, 0, a.window, tree, CanvasKeys{}, a.sinks, forms);
       if (!direct) s->stage_after(kb, st);
     }
   }
@@ -1334,13 +1454,13 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   // exact attention's at the switch and past it.
   if (ps.reads_copy(kb)) {
     // the copy's attention takes none of these (alloc_state keeps such caches exact)
-    if (a.sinks || a.window)
-      throw std::logic_error("cuda: the low-bit copy of an attention with sinks or a window");
+    if (a.sinks || a.window || a.rope)
+      throw std::logic_error("cuda: the low-bit copy of an attention with sinks, a window or proportional rotary");
     s->check_strata_rows(R);
     // A copy in host memory, in a round that reads only the copy: its chunks through the copy ring.
     const bool chunked = ps.reads_copy_only(kb) && kb.copy_hosted;
     StrataChunks chunks;
-    const float scale = 1.f / std::sqrt(float(hd));
+    const float scale = a.scale;
     const int from = ps.strata == kStrataBoth ? s->strata_from : 0;
     if (R <= FLYX_MAX_ROWS) {
       if (chunked) s->copy_chunks(kb, s->P, R, st, &chunks);
@@ -1369,6 +1489,13 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
     if (a.o_b) throw std::logic_error("cuda: a bf16 residual's out projection with a bias");
     if (!split || !gemm_staged_bf16(a.w_out.q, a.w_out.s, a.w_out.rs, H, nh * hd, x16_of(rv), H, R, L, true))
       throw std::logic_error("cuda: a bf16 residual's out projection is a W4A4 GEMM");
+  } else if (a.post_norm.w) {  // Gemma's: o's output (and bias) into h, free here, normed and added to x
+    // supported() refuses adapters on such a block at load, and a body (norm_add adds to x, which a body writes)
+    if (a.lora) throw std::logic_error("cuda: adapters on an attention block with a norm after o");
+    if (a.body_only) throw std::logic_error("cuda: an attention body (body_only) with a norm after o");
+    if (split) gemm_presplit(a.w_out, H, nh * hd, rv.b.h, H, R, false, L, a.o_b);
+    else gemm(rv.b.act, nh * hd, a.w_out, H, nh * hd, rv.b.h, H, R, false, L, a.o_b);
+    norm_add(rv.b.x, H, rv.b.h, H, a.post_norm.w, a.post_norm.offset, a.post_norm.eps, nullptr, R, H, st);
   } else if (split) {  // the bias onto the residual after the GEMM's sums (in a Q8_0 pass, in its epilogue)
     gemm_presplit(a.w_out, H, nh * hd, rv.b.x, H, R, !a.body_only, L, a.o_b);
   } else if (residual16_pass(ps)) {  // fusion=0: as gemm_staged_bf16 adds it; h (H wide; qbuf in a pass) is free here
@@ -1381,9 +1508,23 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   if (a.lora) lora_out_end(rv, a.lora, FLYX_LIN_O, rv.b.act, nh * hd, nh * hd, H, R, ldu, L);
 }
 
+// Every layer's input of its own (Gemma 4's E2B / E4B): the tokens' table rows into pli, the embedded rows' projection
+// (proj, free here) scaled, normed a layer's slice at a time and mixed in.
+void per_layer_input_layer(const Pass& ps, const PerLayerInputBlock& q) {
+  const RowView& rv = ps.v;
+  const int R = ps.rows, W = q.width(), ld = ps.s->m->need.per_layer, H = ps.s->m->hidden;
+  cudaStream_t st = rv.L.st;
+  if (q.table.blk.data) embed_blocks(rv.b.tokens, q.table.blk, W, rv.b.pli, R, st);
+  else embed(rv.b.tokens, q.table.table, W, rv.b.pli, R, st);
+  gemm(rv.b.x, H, q.w_proj, W, H, rv.b.proj, rv.ld_proj, R, false, rv.L);
+  scale_rows(rv.b.proj, rv.ld_proj, W, q.proj_scale, R, st);
+  per_layer_inputs(rv.b.proj, rv.ld_proj, rv.b.pli, ld, q.layers, q.dim, q.norm.w, q.norm.offset, q.norm.eps,
+                   q.table_scale, q.mix, R, st);
+}
+
 void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
   const RowView& rv = ps.v;
-  if (residual16(ps)) {  // norm from the bf16 rows, SwiGLU in the gate|up GEMM, the down GEMM added to them
+  if (residual16(ps)) {  // norm from the bf16 rows, the GLU in the gate|up GEMM, the down GEMM added to them
     const int H = f.hidden, I = f.inter, R = ps.rows;
     if (!fused) throw std::logic_error("cuda: a bf16 residual's pass runs the fused producers");
     rmsnorm_split(x16_of(rv), H, f.norm.w, f.norm.offset, f.norm.eps, R, H, rv.L, f.w_gu.q8_inputs());
@@ -1427,7 +1568,7 @@ void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
       return;
     }
     mlp_body(rv.b.x, f, ps.rows, rv.b.h, rv.b.proj, rv.ld_proj, rv.b.act, rv.ld_act, rv.L, fused,
-             residual16_pass(ps));
+             residual16_pass(ps), nullptr, rv.b.pli, ps.s->m->need.per_layer);
     return;
   }
   // The block's own adapters (ABI 43): the gate and up rows take their products before the SwiGLU, so the gate|up GEMM
@@ -1868,7 +2009,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
                          a.w_k.q8_inputs() && a.w_v.q8_inputs() &&
                          !kv_shares_q && L.side && L.side->st && ko.side_stream && !q_normed;
   if (kv_beside) {
-    // The side's 8-bit rows in the SwiGLU's buffers (Launch::glu), which no attention block uses: the q path's
+    // The side's 8-bit rows in the GLU's buffers (Launch::glu), which no attention block uses: the q path's
     // rows stay in q8 while the K and V norms write theirs.
     Scratch side_scr = side_scratch(*L.scratch);
     side_scr.q8 = side_scr.q8_glu;
@@ -2663,6 +2804,10 @@ static void hybrid_land_down(const Pass& ps, const MoeBlock& f, const MoeScratch
   }
 }
 
+// Whether the experts' weighted sum is added to the rows it goes to (the residual): not where a ShortConv, a body's
+// consumer or the norm after Gemma 4's experts (moe_layer: the MLP beside them) reads the sum alone.
+static bool moe_sum_adds(const MoeBlock& f) { return !f.post_conv && !f.body_only && f.mlp < 0; }
+
 // A gathered round on a sequence's own stream: only the host-resident experts are copied, on the gather stream, while
 // the device-resident experts' GEMMs run in place (expert banks [0, E) and the copies [E, E + pairs)); one weighted
 // sum in the router's order then takes both banks' slots, the same bits as one GEMM over every copy.  The banks' ids
@@ -2760,7 +2905,7 @@ static void gathered_experts(const Pass& ps, const MoeBlock& f, const MoeScratch
   moe_bank_down(rv.b.moe_act, I, down_copies, down_ids, rv.b.moe_w, R, K, H, I, down_out, H, false, msc, L, act_bf16, 0,
                 {copied, true});
   if (hybrid_down) hybrid_land_down(ps, f, *msc);
-  moe_sum_slots(msc->down_buf, rv.b.moe_w, R, K, H, down_out, !f.post_conv && !f.body_only, st);
+  moe_sum_slots(msc->down_buf, rv.b.moe_w, R, K, H, down_out, moe_sum_adds(f), st);
 }
 
 void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
@@ -2844,8 +2989,8 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   }
   // The router's bf16 rows written by the norm where gemm would stage them: not where moe_route_pass takes the
   // router's exact weights, which read float32 rows (up to 128 experts, as gpt-oss's and Inkling-2's, in passes of any
-  // length).  Not a body_only block's, so its rows are rv.b.h (moe_in below).
-  const bool router_presplit = !ps.round && fused && opts(L).prefill_proj_fuse && !f.body_only &&
+  // length).  Not a body_only block's, so its rows are rv.b.h (moe_in below); nor a router's with an input of its own.
+  const bool router_presplit = !ps.round && fused && opts(L).prefill_proj_fuse && !f.body_only && !f.router_in &&
                                !moe_route_pass_takes(rv.b.h, H, f.router.round, R, E, H, K, L) &&
                                can_bf16_presplit(f.router, R, H, L);
   if (f.loop_rank > 0) {
@@ -2865,6 +3010,12 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     }
   }
 
+  // Gemma 4's MLP beside the experts, first: its normed output into post_raw (free: no ShortConv after these
+  // experts), its scratch (h, proj, act) theirs after it
+  float* const mlp_y = f.mlp >= 0 ? rv.b.post_raw : nullptr;
+  if (mlp_y)
+    mlp_body(const_cast<float*>(cur), block<MlpBlock>(s->m, f.mlp), R, rv.b.h, rv.b.proj, rv.ld_proj, rv.b.act,
+             rv.ld_act, L, fused, false, mlp_y);
   const auto* moe_offload = ps.s->m->offload.get();
   const ColdWorkItem cold_item{CpuWorkKind::cold_expert, &f, R, !ps.round};
   const bool can_mapped_prefill = f.mapped && !ps.round && R >= f.mapped->stage_min_rows;
@@ -2896,20 +3047,25 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   }
   const bool staged_ok = fused && f.body_only && cur == rv.b.x && !norm_done;
   const bool router_staged = staged_ok && x_staged_lin && x_staged_lin_q8 == f.router.q8_inputs() &&
-                             can_stage_lin(f.router, H, R, L);
+                             can_stage_lin(f.router, H, R, L) && !f.router_in;
+  const float* router_x = moe_in;
+  if (f.router_in) {  // the router's own input (act: free here)
+    rmsnorm(cur, H, f.router_in, 0.f, f.router_eps, rv.b.act, H, R, H, st);
+    router_x = rv.b.act;
+  }
   // A pass's router on exact weights where moe_route_pass takes it, its routing in the same launch but for 33 to 128
   // experts in a pass of up to 256 rows (fusion=0 always: linear_f32_pass's logits, then moe_route, the same experts
-  // and weights); else the router's GEMM, then moe_route
-  const bool route_pass = moe_route_pass_takes(moe_in, H, f.router.round, R, E, H, K, L);
+  // and weights); else, and for a block with expert scales (moe_route's alone), the router's GEMM, then moe_route
+  const bool route_pass = !f.expert_scale && moe_route_pass_takes(router_x, H, f.router.round, R, E, H, K, L);
   if (route_pass && fused) {
-    moe_route_pass(moe_in, H, f.router.round, R, E, H, K, f.router_bias, f.gating_sigmoid, f.norm_weights, f.norm_eps,
+    moe_route_pass(router_x, H, f.router.round, R, E, H, K, f.router_bias, f.gating_sigmoid, f.norm_weights, f.norm_eps,
                    f.route_scale, rv.b.moe_idx, rv.b.moe_w, rv.b.proj, L, f.router_logit_b);
   } else {
-    if (route_pass) linear_f32_pass(moe_in, H, f.router.round, E, H, rv.b.proj, E, R, false, st);
+    if (route_pass) linear_f32_pass(router_x, H, f.router.round, E, H, rv.b.proj, E, R, false, st);
     else if (router_presplit || router_staged) gemm_presplit(f.router, E, H, rv.b.proj, E, R, false, L);
-    else gemm(moe_in, H, f.router, E, H, rv.b.proj, E, R, false, L);
+    else gemm(router_x, H, f.router, E, H, rv.b.proj, E, R, false, L);
     moe_route(rv.b.proj, f.router_bias, R, E, K, f.gating_sigmoid, f.norm_weights, f.norm_eps, f.route_scale,
-              rv.b.moe_idx, rv.b.moe_w, L, f.router_logit_b);
+              rv.b.moe_idx, rv.b.moe_w, L, f.router_logit_b, false, f.expert_scale);
   }
   const bool router_kept_scratch =
       router_staged || ((f.router.round.f32 || f.router.round.b16) && (R <= 16 || L.round_rows));
@@ -2917,7 +3073,10 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   if (f.route_histogram)
     moe_place_ids(rv.b.moe_idx, R * K, E, f.route_slots, f.route_histogram + (ps.round ? E : 0), nullptr, st);
   float* residual = ps.res && ps.res->x_cur ? ps.res->x_cur : rv.b.x;
-  float* down_out = f.post_conv ? rv.b.post_raw : (zero_copy_body && f.shared_inter ? rv.b.h : residual);
+  // (Gemma 4's experts beside an MLP: their sum into h, free past their gate|up GEMMs, for the norm after them)
+  float* down_out = f.post_conv ? rv.b.post_raw
+                    : mlp_y     ? rv.b.h
+                                : (zero_copy_body && f.shared_inter ? rv.b.h : residual);
   // Option moe_pairs_f16: a prompt pass's down pairs in binary16 where every expert kernel of the pass writes them
   // so: the format is the layer's (its resident experts', else its cold ones'), not the path's, so the mapped, CPU and
   // generic paths round the same pairs the same way.  A layer with down biases keeps float32 pairs: the sums of
@@ -3060,7 +3219,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
       moe_bank_down(rv.b.moe_act, I, down, gate_ids, rv.b.moe_w, R, K, H, I, down_out, H, false, msc, L, nullptr,
                     grouped, {every, true});
       hybrid_land_down(ps, f, *msc);
-      moe_sum_slots(msc->down_buf, rv.b.moe_w, R, K, H, down_out, !f.post_conv && !f.body_only, st);
+      moe_sum_slots(msc->down_buf, rv.b.moe_w, R, K, H, down_out, moe_sum_adds(f), st);
     } else {
       // The next attention's norm of the rows the weighted sum leaves, in 8 bits as its producer writes them (in one
       // launch for a pass: moe_weighted_sum_norm), where that attention takes them (attn_layer); not in a layer-major
@@ -3069,8 +3228,8 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
       const bool then_norm = fused && na && ps.res && !ps.round && ps.sub < 0 && R > FLYX_MAX_ROWS && !f.post_conv &&
                              down_out == rv.b.x && !f.body_only && !f.shared_inter && !na->body_only && !na->lora &&
                              na->hidden == H && na->w_in.q8_inputs() && !residual16(ps);
-      moe_down(rv.b.moe_act, I, down, ids, rv.b.moe_w, R, K, H, I, down_out, H, !f.post_conv && !f.body_only, msc, L,
-               act_bf16, hybrid ? 0 : grouped, f.down_b, act8,
+      moe_down(rv.b.moe_act, I, down, ids, rv.b.moe_w, R, K, H, I, down_out, H, moe_sum_adds(f), msc, L, act_bf16,
+               hybrid ? 0 : grouped, f.down_b, act8,
                then_norm ? NextNorm{na->norm.w, na->norm.offset, na->norm.eps} : NextNorm{}, down_q8_ready);
       if (then_norm) ps.res->normed = na;
     }
@@ -3079,8 +3238,8 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     std::string dispatch_err;
     if (!moe_offload->cold_executor().dispatch(
             cold_item, f.mapped != nullptr, f.cold_gu != nullptr, can_mapped_prefill, can_beside,
-            [&] { f.mapped->owner->prefill(ps, f, msc, down_out, !f.post_conv && !f.body_only, fused); },
-            [&] { hybrid_experts(ps, f, msc, down_out, !f.post_conv && !f.body_only, fused); },
+            [&] { f.mapped->owner->prefill(ps, f, msc, down_out, moe_sum_adds(f), fused); },
+            [&] { hybrid_experts(ps, f, msc, down_out, moe_sum_adds(f), fused); },
             [&](const ColdWorkPlan& plan) { gathered_experts(ps, f, msc, down_out, fused, round_q8, plan); },
             run_gpu_moe, [&] { run_gpu_moe(cold_plan); }, &dispatch_err)) {
       throw std::runtime_error("cold_work_executor: " + dispatch_err);
@@ -3104,6 +3263,11 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     shortconv_pass(rv.b.post_raw, H, f.post_conv, nullptr, sc.win, sc.w_stride, kSlotCur, next_sel, skip, rep,
                    rep_stride, kSlotCur, f.sconv_offset, sc.channels, H, f.conv, 0, s->P, R, x_cur, H, st, true,
                    nullptr, fast_sc);
+  } else if (mlp_y) {
+    // Gemma 4's: the experts' output (in h: down_out) normed and added to the MLP's, the sum normed and added to x,
+    // x then times the layer's scalar
+    norm_add(mlp_y, H, rv.b.h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, nullptr, R, H, st);
+    norm_add(residual, H, mlp_y, H, f.out_norm.w, f.out_norm.offset, f.out_norm.eps, f.out_scale, R, H, st);
   }
   if (f.shared_inter) {
     const int I_shared = f.shared_inter;
@@ -3153,13 +3317,7 @@ void dspark_context(const Pass& ps, const DSparkBlock& b, bool /*fused*/) {
   const float* feats = rv.b.feats + b.feats_offset;
   dspark_ctx_mix_norm(feats, rv.ld_feats, b.markov_ctx_mix, b.markov_ctx_norm.w, b.markov_ctx_norm.eps, b.n_taps,
                       R, H, rv.b.cx, st);
-  if (!ps.round && s->pass_snap > 0 && s->ring_snap) {
-    const int snap_row = s->pass_snap - s->position;
-    const float* src = snap_row == 0 ? s->ring + size_t((s->pass_snap - 1) % kHring) * size_t(H)
-                                     : rv.b.cx + size_t(snap_row - 1) * size_t(H);
-    CK(cudaMemcpyAsync(s->ring_snap, src, size_t(H) * sizeof(float), cudaMemcpyDeviceToDevice, st));
-  }
-  hring_put(s->P, sel, ps.round, rv.b.cx, H, R, s->ring, H, st);
+  put_context_ring(ps, rv.b.cx, H);
 
   for (int j = 0; j < b.layers(); ++j) {
     const auto& l = block<DSparkLayer>(m, b.first_layer + j);

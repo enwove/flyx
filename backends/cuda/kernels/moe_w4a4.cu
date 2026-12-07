@@ -131,7 +131,7 @@ __global__ void __launch_bounds__(128) k_moe_quant_a4(const float* x, int ldx, i
 // classes R and K).  Rows: the planes' row of a pair (gate|up: its token row, down: the
 // pair).  K % 128 == 0.
 // OUT16 (down, option moe_pairs_f16): the pairs in binary16 at out (MoeScratch::down16), each rounded once.  MACT: the
-// fused activation mact's (moe_act_of: gpt-oss's instance), mact at the end where the other instances read none.
+// fused activation mact's (moe_act_of: gpt-oss's or GELU's), mact at the end where the other instances read none.
 template <int TERMS, bool PAIRED, bool OUT16 = false, bool MACT = false>
 __global__ void __launch_bounds__(kThreads, 1)
     k_moe_w4a4_tiles(const uint8_t* Aq, const uint8_t* As, const float* Ar, int a_rows,

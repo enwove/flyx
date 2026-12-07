@@ -217,17 +217,31 @@ bool cpu_path_fits_commit(uint64_t cpu_host_bytes, uint64_t device_bytes, uint64
          double(cpu_host_bytes) + double(device_bytes) <= kCpuPathHostShare * double(commit_headroom);
 }
 
-// A layer the CPU path computes (load_layout.h cpu_computes_experts): a stored gate|up, or gate and up run apart, of
-// SiTU or SwiGLU with no expert bias, its experts taking their format's inputs or 8-bit ones.  The others (gpt-oss's)
-// keep every expert on the GPU off mapped pages (LoadLayout::kept_whole).
+// What of an MoE layer no cold-expert path takes (expert_path.h; load_layout.h declares it too and says why; here for
+// this file's device-free users): by what the block is, never by its model.
+std::string cold_refusal(const flyx_moe_block& f) {
+  std::string why;
+  auto add = [&](const char* what) { why += (why.empty() ? "" : ", ") + std::string(what); };
+  if (f.act == FLYX_MOE_GELU_TANH) add("GELU experts");
+  if (f.has_expert_scale) add("a per-expert route scale");
+  if (f.has_router_norm) add("a router norm of its own");
+  if (f.has_mlp) add("an MLP beside the experts");
+  if (f.has_post_norm) add("a norm after the experts");
+  if (f.has_out_norm) add("a norm after their sum");
+  return why;
+}
+
+// A layer the CPU path computes (load_layout.h cpu_computes_experts): one a cold path takes (cold_refusal), a stored
+// gate|up, or gate and up run apart, of SiTU or SwiGLU with no expert bias, its experts taking their format's inputs or
+// 8-bit ones.  The others (gpt-oss's) keep every expert on the GPU off mapped pages (LoadLayout::kept_whole).
 static bool cpu_path_layer(const flyx_model_desc& d, const flyx_moe_block& f) {
   auto inputs = [&](int w) {
     const int a = w >= 0 && w < d.n_weights ? d.weights[w].activations : FLYX_ACT_FORMAT;
     return a == FLYX_ACT_FORMAT || a == FLYX_ACT_Q8;
   };
-  return (f.gate_up >= 0 || f.separate_gate_up) && (f.act == FLYX_MOE_SITU || f.act == FLYX_MOE_SWIGLU) &&
-         f.gate_b < 0 && f.up_b < 0 && f.down_b < 0 && inputs(f.gate_up < 0 ? f.gate : f.gate_up) &&
-         (f.gate_up >= 0 || inputs(f.up)) && inputs(f.down);
+  return cold_refusal(f).empty() && (f.gate_up >= 0 || f.separate_gate_up) &&
+         (f.act == FLYX_MOE_SITU || f.act == FLYX_MOE_SWIGLU) && f.gate_b < 0 && f.up_b < 0 && f.down_b < 0 &&
+         inputs(f.gate_up < 0 ? f.gate : f.gate_up) && (f.gate_up >= 0 || inputs(f.up)) && inputs(f.down);
 }
 
 bool nvfp4_expert_offload(const flyx_model_desc& d, int gpu_experts) {
@@ -259,14 +273,16 @@ double nvfp4_expert_gu_share(const flyx_model_desc& d, int gpu_experts, bool pac
     return (f.separate_gate_up ? (wbytes(f.gate) + wbytes(f.up)) : wbytes(f.gate_up)) + wbytes(f.down);
   };
   // Mirror load_layout.cpp:440-479: group distinct MoE layers by (n_experts, top_k), sort descending by total
-  // projection bytes (larger layers evicted first), and compute mapped_cold_split per group.
+  // projection bytes (larger layers evicted first), and compute mapped_cold_split per group.  A layer no cold path
+  // takes (cold_refusal) has no cold expert there, so none here.
   std::set<int> seen;
   std::map<std::pair<int, int>, std::vector<const flyx_moe_block*>> groups;
   for (int i = 0; i < d.n_blocks; ++i) {
     if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
     const auto& f = d.blocks[i].moe;
     const int g = first_weight(f);
-    if (f.n_experts <= 0 || gpu_experts >= f.n_experts || g < 0 || !seen.insert(g).second) continue;
+    if (f.n_experts <= 0 || gpu_experts >= f.n_experts || g < 0 || !cold_refusal(f).empty() || !seen.insert(g).second)
+      continue;
     groups[{f.n_experts, std::max(1, f.top_k)}].push_back(&f);
   }
   std::map<int, int> cold_by_layer;

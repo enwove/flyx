@@ -270,7 +270,8 @@ bool PlanShadow::init(const LoadState& s) {
     std::vector<uint64_t> rows(size_t(desc.n_states), 0);
     for (int i = 0; i < desc.n_states; ++i) {
       const flyx_state& st = desc.states[i];
-      if (st.kind == FLYX_STATE_KV && kv_storage::tier_candidate(st.layers, st.draft, st.window, indexed[size_t(i)])) {
+      if (st.kind == FLYX_STATE_KV &&
+          kv_storage::tier_candidate(st.layers, st.draft, st.window, indexed[size_t(i)], st.head_dim)) {
         rows[size_t(i)] = kv_storage::row_bytes(st.n_kv, st.head_dim, s.kv_fp8);
         ++row_counts[rows[size_t(i)]];
       }
@@ -544,7 +545,7 @@ ShadowSnapshot capture_live_shadow_snapshot(
   // kept distinct from uncapped. Unknown stays unknown, never guessed.
   // The new hook wins where present; a failed new hook never falls back to
   // legacy host_pinned. Legacy applies only where the hook is absent
-  // (ABI 88 backend or NULL hook).
+  // (a NULL hook: every table the engine takes has the entry).
   {
     const bool has_new_hook = flyx_backend_has_free_pinned_mem(api);
     if (has_new_hook) {
@@ -744,7 +745,10 @@ plan::MemoryTable::ObservedSizing make_shadow_observed_sizing(const ShadowSnapsh
     if (pure_target) {
       const flyx_model_desc& d = snap.model->desc();
       for (int i = 0; i < d.n_blocks; ++i) {
-        if (d.blocks[i].kind == FLYX_BLOCK_MTP || d.blocks[i].kind == FLYX_BLOCK_PLE ||
+        // (a kv-shared MTP drafter is a drafter as MTP is; per-layer inputs a token table beside the layers, as
+        // PLE's is: the quote has no place for either)
+        if (d.blocks[i].kind == FLYX_BLOCK_MTP || d.blocks[i].kind == FLYX_BLOCK_KV_SHARED_MTP ||
+            d.blocks[i].kind == FLYX_BLOCK_PLE || d.blocks[i].kind == FLYX_BLOCK_PER_LAYER_INPUT ||
             d.blocks[i].kind == FLYX_BLOCK_VISION_STEM || d.blocks[i].kind == FLYX_BLOCK_VIT_ATTN ||
             d.blocks[i].kind == FLYX_BLOCK_VIT_MLP || d.blocks[i].kind == FLYX_BLOCK_VISION_MERGE) {
           pure_target = false;
@@ -796,7 +800,7 @@ plan::MemoryTable::ObservedSizing make_shadow_observed_sizing(const ShadowSnapsh
           for (int i = 0; i < desc.n_states; ++i) {
             const flyx_state& st = desc.states[i];
             if (st.kind == FLYX_STATE_KV &&
-                kv_storage::tier_candidate(st.layers, st.draft, st.window, indexed[size_t(i)])) {
+                kv_storage::tier_candidate(st.layers, st.draft, st.window, indexed[size_t(i)], st.head_dim)) {
               tiered_states.push_back(i);
             }
           }
@@ -854,10 +858,11 @@ std::vector<plan::MemoryEntry> shadow_memory_entries(const ShadowSnapshot& snap)
   if (snap.model->drafters() > 0 || snap.model->vision() != nullptr) return out;
   const flyx_model_desc& d = snap.model->desc();
   if (d.n_blocks <= 0) return out;
-  // Never guess physical tiers for MTP, PLE, or vision blocks.
+  // Never guess physical tiers for MTP (a kv-shared one too), PLE, per-layer input, or vision blocks.
   for (int i = 0; i < d.n_blocks; ++i) {
     const flyx_block& b = d.blocks[i];
-    if (b.kind == FLYX_BLOCK_MTP || b.kind == FLYX_BLOCK_PLE || b.kind == FLYX_BLOCK_VISION_STEM ||
+    if (b.kind == FLYX_BLOCK_MTP || b.kind == FLYX_BLOCK_KV_SHARED_MTP || b.kind == FLYX_BLOCK_PLE ||
+        b.kind == FLYX_BLOCK_PER_LAYER_INPUT || b.kind == FLYX_BLOCK_VISION_STEM ||
         b.kind == FLYX_BLOCK_VIT_ATTN || b.kind == FLYX_BLOCK_VIT_MLP || b.kind == FLYX_BLOCK_VISION_MERGE) {
       return out;
     }

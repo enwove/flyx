@@ -46,6 +46,31 @@ inline double rope_inv_freq(int i, double theta, int rot_dim, const flyx_rope_ya
   return inv_interp * (1.0 - extrap) + inv_extrap * extrap;
 }
 
+// Proportional rotary's factor for pair i in [0, head_dim / 2) (Gemma 4's global layers, Hugging Face's
+// _compute_proportional_rope_parameters): over the whole head, theta^(-2i/head_dim) for i < rot_dim / 2 and 0 past
+// it (cos 1, sin 0: not rotated).
+inline double rope_proportional_inv_freq(int i, double theta, int head_dim, int rot_dim) {
+  return 2 * i < rot_dim ? 1.0 / std::pow(theta, (2.0 * i) / head_dim) : 0.0;
+}
+
+// The whole head's proportional factors, as a backend's table of them holds them.  inv: head_dim / 2 factors.
+inline void proportional_inv_freq(double theta, int head_dim, int rot_dim, double* inv) {
+  for (int i = 0; i < head_dim / 2; ++i) inv[i] = rope_proportional_inv_freq(i, theta, head_dim, rot_dim);
+}
+
+// Rotate-half RoPE on a whole head by proportional rotary's factors: pair i is dims i and i + head_dim / 2, of which
+// the first rot_dim / 2 turn, at the frequencies the whole head would give them.
+inline void rope_proportional(double* x, int pos, double theta, int head_dim, int rot_dim) {
+  const int half = head_dim / 2;
+  for (int i = 0; i < half; ++i) {
+    const double inv = rope_proportional_inv_freq(i, theta, head_dim, rot_dim);
+    const double a = pos * inv, c = std::cos(a), s = std::sin(a);
+    const double x1 = x[i], x2 = x[i + half];
+    x[i] = x1 * c - x2 * s;
+    x[i + half] = x2 * c + x1 * s;
+  }
+}
+
 // Rotate-half RoPE on the first rot_dim dims of one head (optional YaRN scaling on the rotary dims only).
 inline void rope(double* x, int pos, double theta, int rot_dim, const flyx_rope_yarn& yarn = {}) {
   const int half = rot_dim / 2;

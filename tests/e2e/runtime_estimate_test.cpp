@@ -135,11 +135,17 @@ void one_case(const flyx_backend_api* api, const flyx_model_desc& desc, const st
   api->close(bm);
 }
 
+// Whether the open takes FP8 caches for the description: asked for where it does not, the open is refused, and the
+// test would have no model to hold the estimate to.  FP8 caches are the grouped kernel's, which has no instance past
+// heads of 256 (an attention block's 512 are binary16's), and a kv-shared MTP drafter's draft steps read binary16
+// caches only.
 bool supports_fp8_kv(const flyx_model_desc& d) {
   for (int i = 0; i < d.n_blocks; ++i) {
+    if (d.blocks[i].kind == FLYX_BLOCK_KV_SHARED_MTP) return false;
     if (d.blocks[i].kind != FLYX_BLOCK_ATTN) continue;
     const auto& a = d.blocks[i].attn;
     if (a.n_kv <= 0) continue;
+    if (a.head_dim > 256) return false;
     const int gqa = a.n_heads / a.n_kv;
     const bool wide = a.head_dim == 128 || a.head_dim == 256;  // gqa_compiled's (attention.cu)
     if (!(gqa == 1 || gqa == 2 || gqa == 4 || (gqa == 6 && wide) || (gqa == 8 && (wide || a.head_dim == 64))))

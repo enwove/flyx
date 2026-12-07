@@ -11737,13 +11737,16 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
     }
   }
 
-  // Round 3 Item 6: Real ABI 88 old-module load with FLYX_USE_NEW_PLANNER OFF:
-  // verifies truncated ABI-88 struct compatibility, legacy host_pinned usage,
-  // and compatible |abi 88| session-room & pass-compute cache keys.
+  // Round 3 Item 6: A module without the pinned-room hook with FLYX_USE_NEW_PLANNER OFF.
+  // ABI 91 changes the layout of the blocks a backend reads, so the older modules
+  // that had no such entry are refused, and the one table without the hook is a
+  // full table whose free_pinned_ram_bytes is NULL: verifies the refusal of the
+  // truncated ABI-88 struct and of an ABI-89 one, legacy host_pinned usage, and
+  // the table's own |abi N| in session-room & pass-compute cache keys.
   {
     const std::string saved_np = os::getenv_str(env::kUseNewPlanner);
     const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
-    const std::string dir = (std::filesystem::temp_directory_path() / "flyx-abi88-compat-test").string();
+    const std::string dir = (std::filesystem::temp_directory_path() / "flyx-legacy-pinned-test").string();
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 #if defined(_WIN32)
@@ -11753,10 +11756,10 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
     unsetenv(env::kUseNewPlanner);
     setenv(env::kStrataProfileDir, dir.c_str(), 1);
 #endif
-    struct RestoreAbi88Env {
+    struct RestoreLegacyPinnedEnv {
       std::string saved_np, saved_dir, dir;
       flyx_backend_api* orig_api;
-      ~RestoreAbi88Env() {
+      ~RestoreLegacyPinnedEnv() {
         flyx_test_delegate(orig_api);
         std::error_code e;
         std::filesystem::remove_all(dir, e);
@@ -11768,28 +11771,60 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
         else setenv(env::kUseNewPlanner, saved_np.c_str(), 1);
 #endif
       }
-    } restore_abi88{saved_np, saved_dir, dir, &delegated};
+    } restore_legacy_pinned{saved_np, saved_dir, dir, &delegated};
 
     check(!plan::use_new_planner(), "Item 6 test runs with FLYX_USE_NEW_PLANNER OFF");
 
-    // Construct an exact ABI-88 table ending at warm_prefill_rows (no free_pinned_ram_bytes field).
-    constexpr size_t kAbi88Size =
-        offsetof(flyx_backend_api, warm_prefill_rows) + sizeof(delegated.warm_prefill_rows);
-    std::vector<uint8_t> abi88_buf(kAbi88Size, 0);
-    std::memcpy(abi88_buf.data(), &delegated, kAbi88Size);
-    auto* api88 = reinterpret_cast<flyx_backend_api*>(abi88_buf.data());
-    api88->abi_version = 88u;
-    api88->struct_size = uint32_t(kAbi88Size);
-    static int abi88_pinned_calls = 0;
-    abi88_pinned_calls = 0;
-    api88->host_pinned = [](uint64_t* usage, uint64_t* cap) -> int {
-      ++abi88_pinned_calls;
+    // 0) The tables ABI 90 took are refused with the reason: an exact ABI-88 table ending at warm_prefill_rows (no
+    // free_pinned_ram_bytes field, and no byte past struct_size to read) and full ABI-89 and ABI-90 ones.
+    {
+      constexpr size_t kAbi88Size =
+          offsetof(flyx_backend_api, warm_prefill_rows) + sizeof(delegated.warm_prefill_rows);
+      std::vector<uint8_t> abi88_buf(kAbi88Size, 0);
+      std::memcpy(abi88_buf.data(), &delegated, kAbi88Size);
+      auto* api88 = reinterpret_cast<flyx_backend_api*>(abi88_buf.data());
+      api88->abi_version = 88u;
+      api88->struct_size = uint32_t(kAbi88Size);
+      flyx_backend_api api89 = delegated;
+      api89.abi_version = 89u;
+      api89.struct_size = uint32_t(sizeof(api89));
+      flyx_backend_api api90 = api89;
+      api90.abi_version = 90u;
+      const flyx_backend_api* const old_tables[] = {api88, &api89, &api90};
+      for (const flyx_backend_api* old : old_tables) {
+        flyx_test_delegate(old);
+        EngineOptions eo;
+        eo.backend = "test-host-kv";
+        std::unique_ptr<os::DynLib> old_lib;
+        const flyx_backend_api* opened = nullptr;
+        flyx_device_info old_info{};
+        std::string refusal;
+        const bool refused = !open_backend(eo, &old_lib, &opened, &old_info, &refusal) && !opened &&
+                             refusal.find("incompatible backend ABI") != std::string::npos;
+        // The refusal names the module's file on this machine: printed only where the check fails.
+        check(refused, "Item 6 ABI " + std::to_string(old->abi_version) +
+                           " module is refused as an incompatible backend ABI" + (refused ? "" : ": " + refusal));
+      }
+      flyx_test_delegate(&delegated);  // neither refused table outlives this block
+    }
+
+    // A full table of this ABI whose free_pinned_ram_bytes entry is NULL (the delegate's own table may name one):
+    // the one way left to have no pinned-room hook.
+    flyx_backend_api no_hook = delegated;
+    no_hook.free_pinned_ram_bytes = nullptr;
+    check(flyx_backend_abi_compatible(&no_hook) && !flyx_backend_has_free_pinned_mem(&no_hook),
+          "Item 6 full ABI " + std::to_string(no_hook.abi_version) + " table with a NULL hook is taken, without hook");
+    const std::string abi_field = "|abi " + std::to_string(no_hook.abi_version) + "|";
+    static int legacy_pinned_calls = 0;
+    legacy_pinned_calls = 0;
+    no_hook.host_pinned = [](uint64_t* usage, uint64_t* cap) -> int {
+      ++legacy_pinned_calls;
       *usage = 0;
       *cap = 16ull << 30;
       return 0;
     };
-    api88->link_rate = hook_link_rate;
-    flyx_test_delegate(api88);
+    no_hook.link_rate = hook_link_rate;
+    flyx_test_delegate(&no_hook);
 
     const auto make_options = [] {
       EngineOptions eo;
@@ -11803,9 +11838,10 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
       return eo;
     };
 
-    // 1) Session-room cache + legacy host_pinned under ABI 88: writes |abi 88| and second load hits in 1 open.
+    // 1) Session-room cache + legacy host_pinned without the hook: writes the table's |abi N| and second load hits
+    // in 1 open.
     {
-      auto run_abi88_room = [&](bool with_lookup) {
+      auto run_no_hook_room = [&](bool with_lookup) {
         reset_hooks();
         g_total_vram = 16ull << 30;
         g_target_bytes = 4ull << 30;
@@ -11828,55 +11864,53 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
         const bool ok = e.load(model, eo, &err);
         return std::tuple{ok, g_open_calls, err};
       };
-      const auto r1 = run_abi88_room(false);
+      const auto r1 = run_no_hook_room(false);
       check(std::get<0>(r1) && std::get<1>(r1) == 2,
-            "Item 6 ABI 88 session-room load 1 succeeds (opens=" + std::to_string(std::get<1>(r1)) + "): " +
+            "Item 6 no-hook session-room load 1 succeeds (opens=" + std::to_string(std::get<1>(r1)) + "): " +
                 std::get<2>(r1));
-      bool saw_abi88_room_key = false;
-      bool saw_abi89_room_key = false;
+      bool saw_room_key = false, room_keys_name_abi = true;
       for (const auto& f : std::filesystem::directory_iterator(dir, ec)) {
         if (!f.is_regular_file()) continue;
         std::ifstream in(f.path(), std::ios::binary);
         std::string key;
         if (std::getline(in, key) && key.find("flyx session room 1|") != std::string::npos) {
-          if (key.find("|abi 88|") != std::string::npos) saw_abi88_room_key = true;
-          if (key.find("|abi 89|") != std::string::npos) saw_abi89_room_key = true;
+          saw_room_key = true;
+          if (key.find(abi_field) == std::string::npos) room_keys_name_abi = false;
         }
       }
-      check(saw_abi88_room_key && !saw_abi89_room_key,
-            "Item 6 ABI 88 session-room cache key uses |abi 88|, never |abi 89|");
-      const auto r2 = run_abi88_room(false);
+      check(saw_room_key && room_keys_name_abi,
+            "Item 6 no-hook session-room cache key uses the table's " + abi_field + ", no other ABI");
+      const auto r2 = run_no_hook_room(false);
       check(std::get<0>(r2) && std::get<1>(r2) == 1,
-            "Item 6 ABI 88 load 2 hits existing |abi 88| session-room cache in 1 open (opens=" +
+            "Item 6 no-hook load 2 hits existing " + abi_field + " session-room cache in 1 open (opens=" +
                 std::to_string(std::get<1>(r2)) + "): " + std::get<2>(r2));
-      // Legacy host_pinned under ABI 88: exercised on FLYX_ERR_HOST_OOM in Session
-      // without reading past struct_size.
-      abi88_pinned_calls = 0;
-      auto* orig_seq_new_in = api88->seq_new_in;
-      api88->seq_new_in = [](flyx_bmodel*, const flyx_seq_layout*, flyx_seq**) -> int { return FLYX_ERR_HOST_OOM; };
+      // Legacy host_pinned without the hook: exercised on FLYX_ERR_HOST_OOM in Session.
+      legacy_pinned_calls = 0;
+      auto* orig_seq_new_in = no_hook.seq_new_in;
+      no_hook.seq_new_in = [](flyx_bmodel*, const flyx_seq_layout*, flyx_seq**) -> int { return FLYX_ERR_HOST_OOM; };
       EngineOptions eo_pin = pass_width_setup(4096);
       Engine e_pin;
       err.clear();
       const bool pin_ok = e_pin.load(model, eo_pin, &err);
-      check(pin_ok, "Item 6 ABI 88 load for legacy host_pinned check: " + err);
+      check(pin_ok, "Item 6 no-hook load for legacy host_pinned check: " + err);
       if (pin_ok) {
         Session sess(&e_pin);
         std::string serr;
         const bool sok = sess.init(&serr);
-        check(!sok && abi88_pinned_calls >= 1,
-              "Item 6 ABI 88 Session FLYX_ERR_HOST_OOM exercises legacy host_pinned (pinned_calls=" +
-                  std::to_string(abi88_pinned_calls) + "): " + serr);
+        check(!sok && legacy_pinned_calls >= 1,
+              "Item 6 no-hook Session FLYX_ERR_HOST_OOM exercises legacy host_pinned (pinned_calls=" +
+                  std::to_string(legacy_pinned_calls) + "): " + serr);
       }
-      api88->seq_new_in = orig_seq_new_in;
+      no_hook.seq_new_in = orig_seq_new_in;
     }
 
-    // 2) Pass-compute cache under ABI 88: writes |abi 88| and second load hits cached pass compute.
+    // 2) Pass-compute cache without the hook: writes the table's |abi N| and second load hits cached pass compute.
     {
       std::filesystem::remove_all(dir, ec);
       const ScopedFakeClock clock;
-      api88->set_expert_residency = hook_set_residency;
+      no_hook.set_expert_residency = hook_set_residency;
       const std::vector<std::pair<int, int>> nonlinear = {{256, 150}, {512, 160}, {1024, 170}};
-      auto run_abi88_pc = [&]() {
+      auto run_no_hook_pc = [&]() {
         EngineOptions eo = pass_width_setup(4096);
         eo.backend_options = "moe_nvfp4=2";
         g_link_rate_bytes_per_ms = 16e6;
@@ -11892,29 +11926,28 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
           if (n >= 256) ++timed;
         return std::tuple{ok, g_open_calls, timed, err};
       };
-      const auto pc1 = run_abi88_pc();
+      const auto pc1 = run_no_hook_pc();
       check(std::get<0>(pc1) && std::get<1>(pc1) >= 1 && std::get<2>(pc1) > 0,
-            "Item 6 ABI 88 pass-compute cold load succeeds and probes (opens=" +
+            "Item 6 no-hook pass-compute cold load succeeds and probes (opens=" +
                 std::to_string(std::get<1>(pc1)) + ", timed=" + std::to_string(std::get<2>(pc1)) + "): " +
                 std::get<3>(pc1));
-      bool saw_abi88_pc_key = false;
-      bool saw_abi89_pc_key = false;
+      bool saw_pc_key = false, pc_keys_name_abi = true;
       for (const auto& f : std::filesystem::directory_iterator(dir, ec)) {
         if (!f.is_regular_file()) continue;
         std::ifstream in(f.path(), std::ios::binary);
         std::string key;
         if (std::getline(in, key) && key.find("flyx pass compute 2|") != std::string::npos) {
-          if (key.find("|abi 88|") != std::string::npos) saw_abi88_pc_key = true;
-          if (key.find("|abi 89|") != std::string::npos) saw_abi89_pc_key = true;
+          saw_pc_key = true;
+          if (key.find(abi_field) == std::string::npos) pc_keys_name_abi = false;
         }
       }
-      check(saw_abi88_pc_key && !saw_abi89_pc_key,
-            "Item 6 ABI 88 pass-compute cache key uses |abi 88|, never |abi 89|");
-      const auto pc2 = run_abi88_pc();
+      check(saw_pc_key && pc_keys_name_abi,
+            "Item 6 no-hook pass-compute cache key uses the table's " + abi_field + ", no other ABI");
+      const auto pc2 = run_no_hook_pc();
       check(std::get<0>(pc2) && std::get<1>(pc2) == 1 && std::get<2>(pc2) == 0,
-            "Item 6 ABI 88 pass-compute warm load hits |abi 88| cache in 1 open with 0 timing passes (opens=" +
-                std::to_string(std::get<1>(pc2)) + ", timed=" + std::to_string(std::get<2>(pc2)) + "): " +
-                std::get<3>(pc2));
+            "Item 6 no-hook pass-compute warm load hits " + abi_field +
+                " cache in 1 open with 0 timing passes (opens=" + std::to_string(std::get<1>(pc2)) +
+                ", timed=" + std::to_string(std::get<2>(pc2)) + "): " + std::get<3>(pc2));
     }
   }
 

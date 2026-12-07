@@ -439,6 +439,35 @@ int main(int argc, char** argv) {
   check(ok && f.drafter_sources.size() == 1 && f.drafter_sources.front().from == neutral_repo + "/helper-Q8_0.gguf",
         "a cached Markov header identifies a neutral-name companion");
 
+  // The repository's MTP file (MTP/mtp-*.gguf, where unsloth keeps a GGUF's MTP layer) for a GGUF without the layer,
+  // unless an MTP drafter is named: Gemma 4's assistant, a directory whose config makes it --drafter's mtp, is the one
+  // taken (both would be refused as two MTP drafters).
+  {
+    const std::string commit(40, 'f');
+    const fs::path repo_dir = tmp / "cache" / "models--acme--Gem-Tiny-GGUF", snap = repo_dir / "snapshots" / commit;
+    fs::create_directories(repo_dir / "refs");
+    std::ofstream(repo_dir / "refs" / "main", std::ios::binary) << commit;
+    write_gguf(snap / "Gem-Tiny-Q4_K_M.gguf", "gemma4");
+    write_gguf(snap / "MTP" / "mtp-Gem-Tiny-Q8_0.gguf", "gemma4-assistant");
+    const fs::path assistant = tmp / "gemma4-assistant";
+    fs::create_directories(assistant);
+    std::ofstream(assistant / "config.json", std::ios::binary) << R"({"architectures": ["Gemma4AssistantForCausalLM"]})";
+    check(flyx::apps::drafter_kind(from_path(assistant)) == "mtp", "Gemma 4's assistant's directory: --drafter mtp");
+    auto with_mtp = [&](const std::vector<std::string>& named) {
+      return flyx::apps::fetch_model("acme/Gem-Tiny-GGUF:Q4_K_M", named, /*want_mtp=*/true, {}, nullptr, &f, &err, "",
+                                     false, false);
+    };
+    ok = with_mtp({});
+    check(ok && f.drafters.size() == 1 && fs::path(to_path(f.drafters[0])).filename() == "mtp-Gem-Tiny-Q8_0.gguf" &&
+              f.drafter_sources.size() == 1 && f.drafter_sources[0].kind == "mtp",
+          "a GGUF without the MTP layer takes its repository's MTP file" + (ok ? "" : ": " + err));
+    ok = with_mtp({from_path(assistant)});
+    check(ok && f.drafters == std::vector<std::string>{from_path(assistant)} && f.drafter_sources.size() == 1 &&
+              f.drafter_sources[0].kind == "mtp",
+          "Gemma 4's assistant named: the one MTP drafter taken, not the repository's MTP file beside it" +
+              (ok ? "" : ": " + err));
+  }
+
   flyx::hub::Repo generic;
   generic.id = "acme/Generic";
   generic.commit = std::string(40, 'd');

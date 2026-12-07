@@ -30,30 +30,39 @@ int dtype_of(const std::string& s) {
   return it == m.end() ? -1 : it->second;
 }
 
-// The block drafters a config.json names by its architecture, and the kind each reads as (draft_config).
-constexpr std::pair<std::string_view, std::string_view> kDrafterArchitectures[] = {
-    {"DFlash2DraftModel", "dflash2"},
-    {"DFlashDraftModel", "dflash"},
-    {"Qwen3DSparkModel", "dspark"},
-    {"DSparkDraftModel", "dspark"},
-    {"DSpineDraftModel", "dspine"},
-    {"LlamaForCausalLMEagle4", "eagle4"},
+// The drafters a config.json names by its architecture: the block drafters and an architecture's own MTP drafter
+// (Gemma 4's assistant).  kind: what its draft description says it is (read_drafter_dir's header, which the drafter
+// that claims it reads); word: --drafter's word that selects it, the kind itself but for an MTP drafter's "mtp".
+struct DrafterArchitecture {
+  std::string_view architecture, kind, word;
+};
+constexpr DrafterArchitecture kDrafterArchitectures[] = {
+    {"DFlash2DraftModel", "dflash2", "dflash2"},
+    {"DFlashDraftModel", "dflash", "dflash"},
+    {"Qwen3DSparkModel", "dspark", "dspark"},
+    {"DSparkDraftModel", "dspark", "dspark"},
+    {"DSpineDraftModel", "dspine", "dspine"},
+    {"LlamaForCausalLMEagle4", "eagle4", "eagle4"},
+    {"Gemma4AssistantForCausalLM", "gemma4_mtp", "mtp"},
+    {"Gemma4UnifiedAssistantForCausalLM", "gemma4_mtp", "mtp"},
 };
 
-std::string architectures_kind(const std::vector<std::string>& architectures) {
+// The table's row for the first of `architectures` it names, or nullptr.
+const DrafterArchitecture* drafter_architecture(const std::vector<std::string>& architectures) {
   for (const std::string& a : architectures)
-    for (const auto& [architecture, kind] : kDrafterArchitectures)
-      if (a == architecture) return std::string(kind);
-  return "";
+    for (const DrafterArchitecture& d : kDrafterArchitectures)
+      if (a == d.architecture) return &d;
+  return nullptr;
 }
 
-// The block drafter a config.json is: by its architecture, else speculators' type ("dflash2"); "" for none.
-std::string drafter_config_kind(const json& sc) {
+// The drafter a config.json is: by its architecture, else speculators' type (DFlash2's); nullptr for none.
+const DrafterArchitecture* config_drafter(const json& sc) {
+  static constexpr DrafterArchitecture kSpeculatorsDFlash2 = {"", "dflash2", "dflash2"};
   std::vector<std::string> archs;
   for (const auto& a : sc.value("architectures", json::array()))
     if (a.is_string()) archs.push_back(a.get<std::string>());
-  const std::string kind = architectures_kind(archs);
-  return !kind.empty() ? kind : sc.value("speculators_model_type", "") == "dflash2" ? "dflash2" : "";
+  if (const DrafterArchitecture* d = drafter_architecture(archs)) return d;
+  return sc.value("speculators_model_type", "") == "dflash2" ? &kSpeculatorsDFlash2 : nullptr;
 }
 
 // A drafter directory's config.json (at most 16 MiB, nested within json_depth_within).
@@ -78,7 +87,8 @@ std::string drafter_dir_kind(const std::string& dir, const PathAllowFn& allow_pa
     if (allow_path && (!allow_path(dir) || !allow_path(from_path(root / "config.json")))) return "";
     json sc;
     std::string err;
-    return read_config_json(root, dir, &sc, &err) ? drafter_config_kind(sc) : "";
+    const DrafterArchitecture* d = read_config_json(root, dir, &sc, &err) ? config_drafter(sc) : nullptr;
+    return d ? std::string(d->word) : "";
   } catch (const std::exception&) {  // a config.json that is no JSON
     return "";
   }
@@ -112,8 +122,9 @@ bool read_drafter_dir(const std::string& dir, std::vector<std::unique_ptr<os::Ma
   try {
     json sc;
     if (!read_config_json(root, dir, &sc, err)) return false;
-    const std::string kind = drafter_config_kind(sc);
-    if (kind.empty()) return *err = dir + ": unsupported drafter architecture", false;
+    const DrafterArchitecture* drafter = config_drafter(sc);
+    if (!drafter) return *err = dir + ": unsupported drafter architecture", false;
+    const std::string kind(drafter->kind);
     const bool speculators = sc.contains("transformer_layer_config") && !sc.contains("dflash_config");
     const json& dims = speculators ? sc.at("transformer_layer_config") : sc;
     json target = {{"layers", sc.value("num_target_layers", json())}};
@@ -122,6 +133,12 @@ bool read_drafter_dir(const std::string& dir, std::vector<std::unique_ptr<os::Ma
     if (speculators) {
       for (const auto [key, field] : {std::pair{"target_hidden_size", "hidden"}, {"draft_vocab_size", "vocab"}})
         if (sc.contains(key) && sc[key].is_number_integer() && sc[key] != 0) target[field] = sc[key];
+    }
+    if (kind == "gemma4_mtp") {  // Gemma 4's assistant: its target's width and vocabulary
+      target = json::object();
+      if (sc.contains("backbone_hidden_size")) target["hidden"] = sc["backbone_hidden_size"];
+      const json& tc = sc.value("text_config", json::object());
+      if (tc.is_object() && tc.contains("vocab_size")) target["vocab"] = tc["vocab_size"];
     }
     *out = {};
     out->arch = "drafter";
@@ -182,7 +199,8 @@ bool read_drafter_dir(const std::string& dir, std::vector<std::unique_ptr<os::Ma
 namespace flyx {
 
 std::string drafter_kind_of(const std::vector<std::string>& architectures) {
-  return modelfile::architectures_kind(architectures);
+  const modelfile::DrafterArchitecture* d = modelfile::drafter_architecture(architectures);
+  return d ? std::string(d->word) : "";
 }
 
 }  // namespace flyx

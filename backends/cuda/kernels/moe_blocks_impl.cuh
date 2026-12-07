@@ -35,7 +35,15 @@ constexpr int kMoeMmaTileWarps = 4;
 constexpr int kMoeMmaSpanRow = 32 * 32 + 32;  // 1056 bytes: 8-row bank-conflict-free uint2 loads
 constexpr int kMoeMmaRowBufs = 2;
 
+// GELU's tanh form of the gate with no biases (FLYX_MOE_GELU_TANH: Gemma 4's experts) on the instances without a
+// MoeAct: SiTU has no beta below zero, so kMoeGeluBeta in its place says it (moe_blocks_beta, read by moe_situ) and
+// every block type takes it in the instances it compiles already.
+constexpr float kMoeGeluBeta = -1.f;
+inline bool moe_blocks_gelu(const MoeAct& a) { return a.kind == FLYX_MOE_GELU_TANH && !a.bias; }
+inline float moe_blocks_beta(const MoeAct& a) { return moe_blocks_gelu(a) ? kMoeGeluBeta : moe_situ_beta(a); }
+
 __device__ __forceinline__ float moe_situ(float g, float u, float beta, float linear_beta) {
+  if (beta < 0.f) return gelu_tanh(g) * u;  // kMoeGeluBeta, as moe_act_val's FLYX_MOE_GELU_TANH
   if (beta > 0.f) {
     const float act = beta * tanhf(g / beta) * sigm(g);
     const float lin = linear_beta > 0.f ? (linear_beta * tanhf(u / linear_beta)) : u;
@@ -48,7 +56,8 @@ __device__ __forceinline__ float moe_situ(float g, float u, float beta, float li
   return exact ? situ_exact::situ(g, u, beta, linear_beta) : moe_situ(g, u, beta, linear_beta);
 }
 // The rounds' activation by instance: MACT (gpt-oss's instances, kernels.cuh moe_act_base false) mact's
-// (moe_act.cuh moe_act_val, which has no exact form), else moe_situ's of SiTU's two betas, exact as asked.
+// (moe_act.cuh moe_act_val, which has no exact form), else moe_situ's of SiTU's two betas (kMoeGeluBeta: GELU), exact
+// as asked.
 template <bool MACT>
 __device__ __forceinline__ float moe_act_round(const MoeAct& mact, float situ_beta, float situ_linear_beta, float g,
                                                float u, int e, int col, int I, bool exact) {
@@ -1012,7 +1021,7 @@ __global__ void __launch_bounds__(128)
       const float u = warp_tree_sum(au[0]) * rs;
       if (lane == 0)
         out[size_t(r * top_k + k_slot) * ld_out + col] =
-            moe_act_of<MACT>(mact, situ_beta, situ_linear_beta, g, u, e, col, I);
+            moe_act_round<MACT>(mact, situ_beta, situ_linear_beta, g, u, e, col, I, false);
     } else if (lane == 0) {
       out[size_t(r * top_k + k_slot) * ld_out + col] = g;
     }
@@ -1145,7 +1154,7 @@ __global__ void __launch_bounds__(128)
           const float u = warp_tree_sum(au[b]) * rs;
           if (lane == 0)
             out[size_t(pids[b]) * ld_out + col] =
-                moe_act_of<MACT>(mact, situ_beta, situ_linear_beta, g, u, e, col, I_or_H);
+                moe_act_round<MACT>(mact, situ_beta, situ_linear_beta, g, u, e, col, I_or_H, false);
         } else if (lane == 0) {
           out[size_t(pids[b]) * ld_out + col] = g;
         }
@@ -1179,11 +1188,12 @@ int moe_wide_rows(int M, int n_experts, int K) {
 
 // The MMA kernels on tasks of `rows` rows (16, or 32 where moe_wide_rows gives them: always the wide kernel's two
 // tiles a task): a wide round's 17..64 rows, a pass's on a type without the prompt kernel or with option moe_mmq=0.
-// mact: the block's activation, as SiTU's two betas (kernels.cuh moe_situ_beta) where MACT is not set.
+// mact: the block's activation, as SiTU's two betas (kernels.cuh moe_situ_beta; moe_blocks_beta) where MACT is not
+// set.
 template <class F, bool FUSE_ACT, bool IS_DOWN, bool MACT = false>
 void launch_mma_q8(const ExpertMat& W, int I_or_H, int K, int top_k, MoeAct mact, float* out, int ld_out,
                    const MoeScratch* sc, int max_tiles, int rows, cudaStream_t st, bool exact_situ = false) {
-  const float beta = moe_situ_beta(mact), lbeta = moe_situ_linear_beta(mact);
+  const float beta = moe_blocks_beta(mact), lbeta = moe_situ_linear_beta(mact);
   const MoeWideLayout lay = moe_wide_layout<F>(K, rows);
   // The wide kernel where it is faster: always, but for the types that decode cheaply (32 values a block, no minimum:
   // Q4_0, Q5_0, Q8_0, IQ4_NL, MXFP4) over K past one span on 16-row tasks whose experts average fewer than 49 rows
@@ -1249,7 +1259,7 @@ struct MoeMmqSmem {
   typename F::Local local;
 };
 
-// MACT: gpt-oss's activation where it fuses one (moe_act_of), mact at the end where the other instances read none.
+// MACT: gpt-oss's activation where it fuses one (moe_act_round), mact at the end where the other instances read none.
 template <class F, bool IS_DOWN, bool MACT = false>
 __global__ void __launch_bounds__(32 * kMmqWarps)
     k_moe_blocks_q8_mmq(Tables T, const int8_t* __restrict__ q8_a, const float* __restrict__ q8_d,
@@ -1513,7 +1523,8 @@ __global__ void __launch_bounds__(32 * kMmqWarps)
       if constexpr (IS_DOWN) {
         o[col] = v;
       } else if (fuse) {
-        o[col] = moe_act_of<MACT>(mact, situ_beta, situ_linear_beta, v, acc[NP - 1][sl][e4] * rs, e, col, I_or_H);
+        o[col] = moe_act_round<MACT>(mact, situ_beta, situ_linear_beta, v, acc[NP - 1][sl][e4] * rs, e, col, I_or_H,
+                                     false);
       } else {
         o[col] = v;
         if (col + I_or_H < N_exp) o[col + I_or_H] = acc[NP - 1][sl][e4] * rs;  // an odd count's last half is short
@@ -1533,7 +1544,7 @@ void launch_mmq_q8(const ExpertMat& W, int I_or_H, int K, int top_k, MoeAct mact
   const dim3 grid(ceil_div(N_work, 8 * kMmqWarps), max_tiles);
   k_moe_blocks_q8_mmq<F, IS_DOWN, MACT><<<grid, 32 * kMmqWarps, smem, st>>>(
       block_tables(), sc->q8_a, sc->q8_d, sc->q8_s, W.blk.data, W.blk.scales, W.rs, W.N, I_or_H, K, sc->tasks,
-      sc->n_tasks, sc->pairs, top_k, moe_situ_beta(mact), moe_situ_linear_beta(mact), out, ld_out, int(fuse), mact);
+      sc->n_tasks, sc->pairs, top_k, moe_blocks_beta(mact), moe_situ_linear_beta(mact), out, ld_out, int(fuse), mact);
 }
 
 // Fast FQ8_0 prompt MoE MMQ kernel (option moe_q8_fast): 64x128x64 tiles, 3-stage cp.async pipeline for both A and B,
@@ -1824,7 +1835,7 @@ void launch_dp4a_q8(int cfg, const Tables& T, const ExpertMat& W, int I_or_H, in
       launch_dependent(k_moe_blocks_q8_dp4a<F, FUSE_ACT, IS_DOWN, DIRECT_R1, CFG, C, U, EXPLICIT_CONFIG, MACT>, grid,
                        dim3(32 * WARPS), L, T, sc->q8_a, sc->q8_d, sc->q8_s, W.blk.data, W.blk.scales, W.rs,
                        w_up_d, d_up_d, rs_up_d, N_exp, I_or_H, K, eidx, sc->tasks, sc->n_tasks, sc->pairs, top_k,
-                       moe_situ_beta(mact), moe_situ_linear_beta(mact), out, ld_out, act_bf16, int(exact_situ),
+                       moe_blocks_beta(mact), moe_situ_linear_beta(mact), out, ld_out, act_bf16, int(exact_situ),
                        bank_first, bank_count, mact);
       return true;
     } else {
@@ -1845,8 +1856,10 @@ void launch_dp4a_q8(int cfg, const Tables& T, const ExpertMat& W, int I_or_H, in
                            std::to_string(F::kDtype));
 }
 
-// run(std::bool_constant<own>): an expert kernel's launch, own for gpt-oss's instances (the clamped SwiGLU, expert
-// biases), which MXFP4 blocks alone compile (bind.cpp refuses them on the other types).
+// run(std::bool_constant<own>): an expert kernel's launch, own for the instances that read a MoeAct or down biases
+// (the clamped SwiGLU and expert biases, gpt-oss's; GELU with gate|up biases), which MXFP4 blocks alone compile
+// (bind.cpp refuses them on the other types).  GELU with no biases (moe_blocks_gelu: Gemma 4's) is not theirs: every
+// type's other instances take it as a beta (moe_blocks_beta), so its launches pass own false.
 template <class F, class Run>
 void moe_blocks_own(bool own, const char* what, Run&& run) {
   if (!own) return run(std::false_type{});
@@ -1862,8 +1875,9 @@ void moe_blocks_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx,
   cudaStream_t st = L.st;
   const Tables T = block_tables();
   const int N_work = fuse_act ? I : W.N;
-  // The fused activation gpt-oss's (kernels.cuh moe_act_base): the kernels' instances of their own
-  const bool own = fuse_act && !moe_act_base(mact);
+  // The fused activation gpt-oss's (kernels.cuh moe_act_base): the kernels' instances of their own; GELU with no
+  // biases (moe_blocks_gelu: Gemma 4's) the other instances', as a beta (moe_blocks_beta)
+  const bool own = fuse_act && !moe_act_base(mact) && !moe_blocks_gelu(mact);
   const bool has_q8 = W.blk.q8 && sc && sc->q8_a && sc->q8_capacity() >= size_t(rows) * size_t(K);
   // Only the dp4a kernels that apply the activation write it in bf16: a round's, which moe_round_q8 promises.
   if (act_bf16 && !(fuse_act && has_q8 && !mma && (rows == 1 || (sc->tasks && max_tiles > 0))))
@@ -1873,7 +1887,7 @@ void moe_blocks_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx,
       if constexpr (std::is_same_v<F, FQ8_0>) {
         // Its fused activation SiTU's of two betas: gpt-oss's (own) has no instance of it.
         if (opts(L).moe_q8_fast && K % kQ8FastBK == 0 && !own) {
-          launch_mmq_q8_0_fast<false>(W, fuse_act ? I : (W.N + 1) / 2, K, top_k, moe_situ_beta(mact),
+          launch_mmq_q8_0_fast<false>(W, fuse_act ? I : (W.N + 1) / 2, K, top_k, moe_blocks_beta(mact),
                                       moe_situ_linear_beta(mact), out, ld_out, sc, max_tiles, fuse_act, L);
           return;
         }
@@ -1907,7 +1921,7 @@ void moe_blocks_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx,
     return;
   }
   if (W_up) throw std::runtime_error("moe_gate_up: separate W_up requires Q8 staging scratch");
-  const float beta = moe_situ_beta(mact), lbeta = moe_situ_linear_beta(mact);
+  const float beta = moe_blocks_beta(mact), lbeta = moe_situ_linear_beta(mact);
   if (!W.blk.q8 && (rows > 1 || bank.first >= 0) && sc && sc->tasks && max_tiles > 0) {
     const dim3 grid(ceil_div(N_work, 4), max_tiles);
     if (fuse_act)

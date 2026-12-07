@@ -230,7 +230,7 @@ struct TcSmem {
 // of 64 x 32) is used; WN = 2 (64 x 64) measured the same and needs 166
 // registers instead of 122, which would cost the second block per SM.
 // GLU: W is a gate|up weight and the N = 2 I columns follow glu_row (device.cuh);
-// the epilogue writes glu [M][I] = bf16(silu(g) u) instead of y.
+// the epilogue writes glu [M][I] = bf16(act(g) u) instead of y (act: Launch::glu_act, device.cuh glu_act).
 // GRP: experts' GEMMs (bf16 weights [n_experts][N][K]), a block a task of grp (blockIdx.x; up to BM of one expert's
 // pairs): its rows of A gathered (a pair's row: the pair, or the pair's token for the gate|up input), its outputs
 // scattered to the pairs' rows of y, times the expert's scale.  A row's sums are the same MMAs as ungrouped.
@@ -247,7 +247,7 @@ __global__ void __launch_bounds__(32 * WM * WN) k_gemm_tc(const bf16* __restrict
                                                     const uint8_t* __restrict__ Q, const uint8_t* __restrict__ S,
                                                     const float* __restrict__ RS, int N, int K, float* __restrict__ y,
                                                     int ldy, int M, int accumulate, bf16* __restrict__ glu,
-                                                    TcGroup grp = {}) {
+                                                    int act, TcGroup grp = {}) {
   pdl_trigger();
   constexpr int BM = 64 * WM, THREADS = 32 * WM * WN, NI = BN / WN / 8;
   constexpr int CH = BK / 8;  // 16-byte chunks of a tile row
@@ -423,7 +423,7 @@ __global__ void __launch_bounds__(32 * WM * WN) k_gemm_tc(const bf16* __restrict
             float u0 = acc[mi][ni + 1][2 * h], u1 = acc[mi][ni + 1][2 * h + 1];
             if (FP4) g0 *= RS[j], g1 *= RS[j + 1], u0 *= RS[I + j], u1 *= RS[I + j + 1];
             *reinterpret_cast<__nv_bfloat162*>(glu + size_t(r) * I + j) =
-                __floats2bfloat162_rn(silu(g0) * u0, silu(g1) * u1);
+                __floats2bfloat162_rn(glu_act(act, g0) * u0, glu_act(act, g1) * u1);
           }
         }
   } else {
@@ -529,7 +529,7 @@ static_assert(moe_bf16_pass_configs_listed(), "kMoeBf16PassConfigs: the configur
 // Configuration C on bf16 rows a [M][K].
 template <bool FP4, bool GLU, int C>
 void launch_tc_cfg(const bf16* a, const bf16* W, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K,
-                   float* y, int ldy, int M, bool accumulate, cudaStream_t st, bf16* glu) {
+                   float* y, int ldy, int M, bool accumulate, cudaStream_t st, bf16* glu, int act) {
   constexpr TcTile t = kTcTiles[C];
   constexpr int BM = 64 * t.wm;
   using Smem = TcSmem<FP4, BM, t.bn, t.st, t.bk>;
@@ -537,7 +537,7 @@ void launch_tc_cfg(const bf16* a, const bf16* W, const uint8_t* Q, const uint8_t
   static const bool attr = set_dynamic_smem(kernel, sizeof(Smem), true);
   (void)attr;
   const dim3 grid(ceil_div(M, BM), ceil_div(N, t.bn));
-  kernel<<<grid, 32 * t.wm * t.wn, sizeof(Smem), st>>>(a, K, W, Q, S, RS, N, K, y, ldy, M, accumulate, glu,
+  kernel<<<grid, 32 * t.wm * t.wn, sizeof(Smem), st>>>(a, K, W, Q, S, RS, N, K, y, ldy, M, accumulate, glu, act,
                                                        TcGroup{});
 }
 
@@ -552,7 +552,7 @@ void launch_moe_bf16_pass(const bf16* xa, const bf16* W, int N, int K, float* ou
   static const bool attr = set_dynamic_smem(kernel, sizeof(Smem), true);
   (void)attr;
   kernel<<<dim3(max_tiles, ceil_div(N, t.bn)), 32 * t.wm * t.wn, sizeof(Smem), st>>>(
-      xa, K, W, nullptr, nullptr, nullptr, N, K, out, ld_out, kMoeBf16PassRows, 0, nullptr, grp);
+      xa, K, W, nullptr, nullptr, nullptr, N, K, out, ld_out, kMoeBf16PassRows, 0, nullptr, 0, grp);
 }
 
 // A row of K values starts and ends on k_gemm_tc's 16-byte loads where K % 32 == 0, the dense prefill GEMM's rule
@@ -658,20 +658,21 @@ int tc_auto_config(int M, int N, int K) {
   return 0;
 }
 
-// glu non-null: the gate|up GEMM with SwiGLU in its epilogue (N = 2 I columns, glu [M][I]).
+// glu non-null: the gate|up GEMM with the gate's activation act in its epilogue (N = 2 I columns, glu [M][I]).
 // cfg: one of kTcConfigs, -1 = tc_auto_config.
 template <bool FP4, bool GLU>
 void launch_tc_glu(int cfg, const bf16* a, const bf16* W, const uint8_t* Q, const uint8_t* S, const float* RS, int N,
-                   int K, float* y, int ldy, int M, bool accumulate, cudaStream_t st, bf16* glu) {
+                   int K, float* y, int ldy, int M, bool accumulate, cudaStream_t st, bf16* glu, int act = 0) {
   tc_dispatch<FP4>(cfg < 0 ? tc_auto_config<FP4, GLU>(M, N, K) : cfg, K, [&](auto c) {
-    launch_tc_cfg<FP4, GLU, decltype(c)::value>(a, W, Q, S, RS, N, K, y, ldy, M, accumulate, st, glu);
+    launch_tc_cfg<FP4, GLU, decltype(c)::value>(a, W, Q, S, RS, N, K, y, ldy, M, accumulate, st, glu, act);
   });
 }
 
 template <bool FP4>
 void launch_tc_by(int cfg, const bf16* a, const bf16* W, const uint8_t* Q, const uint8_t* S, const float* RS, int N,
-                  int K, float* y, int ldy, int M, bool accumulate, cudaStream_t st, bf16* glu = nullptr) {
-  if (glu) launch_tc_glu<FP4, true>(cfg, a, W, Q, S, RS, N, K, y, ldy, M, false, st, glu);
+                  int K, float* y, int ldy, int M, bool accumulate, cudaStream_t st, bf16* glu = nullptr,
+                  int act = 0) {
+  if (glu) launch_tc_glu<FP4, true>(cfg, a, W, Q, S, RS, N, K, y, ldy, M, false, st, glu, act);
   else launch_tc_glu<FP4, false>(cfg, a, W, Q, S, RS, N, K, y, ldy, M, accumulate, st, nullptr);
 }
 
@@ -689,7 +690,7 @@ void w4a4_rows(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, cons
   const Scratch& sc = scratch(L);
   quantize_rows_nvfp4(x, ldx, M, K, sc.q4, sc.q4_scale, sc.q4_inv, L.st);
   gemm_w4a4(sc.q4, sc.q4_scale, sc.q4_inv, Q, S, RS, N, K, y, ldy, M, accumulate, L.st, -1, glu ? sc.glu : nullptr,
-            glu ? sc.glu_amax : nullptr);
+            glu ? sc.glu_amax : nullptr, nullptr, glu ? L.glu_act : 0);
 }
 // float32 rows x [M][ldx] as bf16 in abuf, the bf16 tensor cores' input.
 const bf16* to_abuf(const float* x, int ldx, int K, int M, const Launch& L) {
@@ -701,8 +702,9 @@ const bf16* to_abuf(const float* x, int ldx, int K, int M, const Launch& L) {
 // The bf16 tensor cores on bf16 rows a: NVFP4 weights (Q) or bf16 ones (W).
 void tc_rows(int cfg, const bf16* a, const bf16* W, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K,
              float* y, int ldy, int M, bool accumulate, const Launch& L, bf16* glu = nullptr) {
-  if (Q) launch_tc_by<true>(cfg, a, nullptr, Q, S, RS, N, K, y, ldy, M, accumulate, L.st, glu);
-  else launch_tc_by<false>(cfg, a, W, nullptr, nullptr, nullptr, N, K, y, ldy, M, accumulate, L.st, glu);
+  const int act = glu ? L.glu_act : 0;
+  if (Q) launch_tc_by<true>(cfg, a, nullptr, Q, S, RS, N, K, y, ldy, M, accumulate, L.st, glu, act);
+  else launch_tc_by<false>(cfg, a, W, nullptr, nullptr, nullptr, N, K, y, ldy, M, accumulate, L.st, glu, act);
 }
 }  // namespace
 
@@ -764,8 +766,8 @@ void gemm_glu_staged(const bf16* W, const uint8_t* Q, const uint8_t* S, const fl
                  I, M);
     std::abort();
   }
-  check_fits(size_t(M) * I, sc.glu_cap, "a SwiGLU GEMM");
-  // NVFP4 inputs: the SwiGLU rows in bf16 with each row's largest |value|, which the down projection rounds from.
+  check_fits(size_t(M) * I, sc.glu_cap, "a GLU GEMM");
+  // NVFP4 inputs: the activated rows in bf16 with each row's largest |value|, which the down projection rounds from.
   sc.glu_w4a4 = prefill_rows_bf16(L, Q, K);
   if (sc.glu_w4a4) return w4a4_rows(sc.af32, K, Q, S, RS, 2 * I, K, nullptr, 0, M, false, L, true);
   tc_rows(cfg, sc.af32 ? to_abuf(sc.af32, K, K, M, L) : sc.abuf, W, Q, S, RS, 2 * I, K, nullptr, 0, M, false, L,

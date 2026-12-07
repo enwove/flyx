@@ -50,4 +50,8 @@ inline double vact(double v, int kind) {
   }
 }
 
+// An MLP block's gate activation (flyx_mlp_block.act, a flyx_moe_act): GELU's tanh form for FLYX_MOE_GELU_TANH, else
+// SiLU (FLYX_MOE_SWIGLU; the backends refuse the other codes on an MLP block).  The block's output is glu_act(gate) up.
+inline double glu_act(int act, double gate) { return act == FLYX_MOE_GELU_TANH ? gelu_tanh(gate) : silu(gate); }
+
 }  // namespace flyx::ops

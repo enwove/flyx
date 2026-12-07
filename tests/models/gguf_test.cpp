@@ -29,6 +29,14 @@ struct Side {
   const flyx_model_desc* d;
   double at(int w, size_t i) const { return ops::load(d->weights[w].t, i); }
   size_t cols(int w) const { return size_t(d->weights[w].t->shape[d->weights[w].t->ndim - 1]); }
+  // What whole() compares of a weight: a matrix's rows, every value of any other.
+  size_t whole_rows(int w) const {
+    const flyx_tensor_view* t = d->weights[w].t;
+    if (t->ndim == 2) return size_t(t->shape[0]);
+    size_t n = 1;
+    for (int i = 0; i < t->ndim; ++i) n *= size_t(t->shape[i]);
+    return n;
+  }
 };
 
 struct Compare {
@@ -50,10 +58,17 @@ struct Compare {
     if (matrix && k != b.cols(wb)) return same(double(k), double(b.cols(wb)), "columns");
     for (size_t i = 0; ok && i < n * k; ++i) same(a.at(wa, ra * k + i), b.at(wb, rb * k + i), what);
   }
-  void whole(int wa, int wb, const char* what) { rows(wa, 0, wb, 0, size_t(a.d->weights[wa].t->shape[0]), what); }
+  // The whole weight (every value of a 3D one, as experts' are); none (-1) on both sides, or a weight on both.
+  void whole(int wa, int wb, const char* what) {
+    if (wa < 0 || wb < 0) return same(wa < 0, wb < 0, what);
+    same(double(a.whole_rows(wa)), double(b.whole_rows(wb)), "rows");
+    if (ok) rows(wa, 0, wb, 0, a.whole_rows(wa), what);
+  }
+  // A norm; its weight none (-1: no weight, or no norm, as its block says) on both sides, or one on both.
   void norm(const flyx_norm& x, const flyx_norm& y, size_t n, const char* what) {
     same(x.eps, y.eps, "eps");
-    for (size_t i = 0; ok && i < n; ++i) same(x.offset + a.at(x.w, i), y.offset + b.at(y.w, i), what);
+    same(x.w < 0, y.w < 0, what);
+    for (size_t i = 0; ok && x.w >= 0 && i < n; ++i) same(x.offset + a.at(x.w, i), y.offset + b.at(y.w, i), what);
   }
 };
 
@@ -74,16 +89,96 @@ void attention(Compare& c, const flyx_attn_block& x, const flyx_attn_block& y) {
   c.same(x.rot_dim, y.rot_dim, "rotary dims");
   c.same(x.theta, y.theta, "theta");
   c.same(x.gate != FLYX_GATE_NONE, y.gate != FLYX_GATE_NONE, "gate");
+  c.same(x.window, y.window, "window");
+  for (auto [p, q] : {std::pair{x.rope_kind, y.rope_kind}, {x.yarn.orig_ctx, y.yarn.orig_ctx},
+                      {x.yarn.truncate, y.yarn.truncate}})
+    c.same(p, q, "rotary kind and scaling");
+  for (auto [p, q] : {std::pair{x.yarn.factor, y.yarn.factor}, {x.yarn.beta_fast, y.yarn.beta_fast},
+                      {x.yarn.beta_slow, y.yarn.beta_slow}, {x.yarn.attn_factor, y.yarn.attn_factor},
+                      {x.yarn.ext_factor, y.yarn.ext_factor}})
+    c.same(p, q, "rotary scaling");
+  c.same(x.scale, y.scale, "q.k scale");
+  for (auto [p, q] : {std::pair{x.v_norm, y.v_norm}, {x.v_from_k, y.v_from_k}, {x.has_post_norm, y.has_post_norm},
+                      {x.kv_shared, y.kv_shared}, {x.kv, y.kv}})
+    c.same(p, q, "v norm, v from k, post norm, shared K/V, K/V state");
   if (!c.ok) return;
   const size_t hd = size_t(x.head_dim);
   c.norm(x.norm, y.norm, size_t(x.hidden), "norm");
   c.norm(x.q_norm, y.q_norm, hd, "q norm");
-  c.norm(x.k_norm, y.k_norm, hd, "k norm");
+  c.norm(x.k_norm, y.k_norm, hd, "k norm");  // none where the K/V are another block's
   for (int h = 0; h < x.n_heads; ++h)
     for (int part = 0; part < (x.gate ? 2 : 1); ++part) c.rows(x.q, q_row(x, h, part), y.q, q_row(y, h, part), hd, "q");
-  c.whole(x.k, y.k, "k");
-  c.whole(x.v, y.v, "v");
+  c.whole(x.k, y.k, "k");  // none where the K/V are another block's
+  c.whole(x.v, y.v, "v");  // none there too, and where v is k's projection
   c.whole(x.o, y.o, "o");
+  for (auto [p, q] : {std::pair{x.q_b, y.q_b}, {x.k_b, y.k_b}, {x.v_b, y.v_b}, {x.o_b, y.o_b}, {x.sinks, y.sinks}})
+    c.whole(p, q, "biases and sinks");
+  if (x.has_post_norm) c.norm(x.post_norm, y.post_norm, size_t(x.hidden), "post norm");
+}
+
+void mlp(Compare& c, const flyx_mlp_block& x, const flyx_mlp_block& y) {
+  for (auto [p, q] : {std::pair{x.hidden, y.hidden}, {x.inter, y.inter}, {x.act, y.act},
+                      {x.has_post_norm, y.has_post_norm}, {x.has_out_scale, y.has_out_scale},
+                      {x.has_per_layer, y.has_per_layer}})
+    c.same(p, q, "dimensions, activation, post norm, output scale and per-layer input");
+  if (!c.ok) return;
+  const size_t H = size_t(x.hidden);
+  c.norm(x.norm, y.norm, H, "norm");
+  c.whole(x.gate, y.gate, "gate");
+  c.whole(x.up, y.up, "up");
+  c.whole(x.down, y.down, "down");
+  if (x.has_post_norm) c.norm(x.post_norm, y.post_norm, H, "post norm");
+  if (x.has_out_scale) c.whole(x.out_scale, y.out_scale, "output scale");
+  if (x.has_per_layer) {
+    c.same(x.per_layer_input, y.per_layer_input, "per-layer input block");
+    c.same(x.per_layer_index, y.per_layer_index, "per-layer input's slice");
+    c.whole(x.per_layer_gate, y.per_layer_gate, "per-layer gate");
+    c.whole(x.per_layer_proj, y.per_layer_proj, "per-layer projection");
+    c.norm(x.per_layer_norm, y.per_layer_norm, H, "per-layer norm");
+  }
+}
+
+// Every layer's input of its own (Gemma 4's E2B and E4B).
+void per_layer_input(Compare& c, const flyx_per_layer_input_block& x, const flyx_per_layer_input_block& y) {
+  for (auto [p, q] : {std::pair{x.hidden, y.hidden}, {x.layers, y.layers}, {x.dim, y.dim}, {x.vocab, y.vocab}})
+    c.same(p, q, "dimensions");
+  for (auto [p, q] : {std::pair{x.table_scale, y.table_scale}, {x.proj_scale, y.proj_scale}, {x.mix, y.mix}})
+    c.same(p, q, "scales");
+  if (!c.ok) return;
+  c.whole(x.table, y.table, "table");
+  c.whole(x.proj, y.proj, "projection");
+  c.norm(x.norm, y.norm, size_t(x.dim), "norm");
+}
+
+// Experts as Gemma 4's 26B-A4B has them: the router over its own normed and scaled input, every expert's scale, the
+// dense MLP block beside them, the norms after both.
+void moe(Compare& c, const flyx_moe_block& x, const flyx_moe_block& y) {
+  for (auto [p, q] : {std::pair{x.hidden, y.hidden}, {x.inter, y.inter}, {x.n_experts, y.n_experts},
+                      {x.top_k, y.top_k}, {x.gating, y.gating}, {x.norm_weights, y.norm_weights}, {x.act, y.act},
+                      {x.has_router_norm, y.has_router_norm}, {x.has_expert_scale, y.has_expert_scale},
+                      {x.has_mlp, y.has_mlp}, {x.mlp, y.mlp}, {x.has_post_norm, y.has_post_norm},
+                      {x.has_out_norm, y.has_out_norm}})
+    c.same(p, q, "dimensions, routing and the blocks around the experts");
+  for (auto [p, q] : {std::pair{x.route_scale, y.route_scale}, {x.norm_eps, y.norm_eps}, {x.router_mul, y.router_mul}})
+    c.same(p, q, "routing scales");
+  if (!c.ok) return;
+  const size_t H = size_t(x.hidden);
+  c.norm(x.norm, y.norm, H, "norm");
+  c.whole(x.router, y.router, "router");
+  c.whole(x.gate_up, y.gate_up, "gate and up");
+  c.whole(x.gate, y.gate, "gate");
+  c.whole(x.up, y.up, "up");
+  c.whole(x.down, y.down, "down");
+  if (x.has_router_norm) {
+    c.norm(x.router_norm, y.router_norm, H, "router norm");
+    c.whole(x.router_in, y.router_in, "router input scale");
+  }
+  if (x.has_expert_scale) c.whole(x.expert_scale, y.expert_scale, "expert scale");
+  if (x.has_post_norm) c.norm(x.post_norm, y.post_norm, H, "post norm");
+  if (x.has_out_norm) {
+    c.norm(x.out_norm, y.out_norm, H, "output norm");
+    c.whole(x.out_scale, y.out_scale, "output scale");
+  }
 }
 
 void gdn(Compare& c, const flyx_gdn_block& x, const flyx_gdn_block& y) {
@@ -141,20 +236,24 @@ void same_model(const std::string& canonical, const std::string& gguf, double to
       break;
     }
     switch (x.kind) {
-      case FLYX_BLOCK_EMBED: c.whole(x.embed.table, y.embed.table, "table"); break;
+      case FLYX_BLOCK_EMBED:
+        c.whole(x.embed.table, y.embed.table, "table");
+        c.same(x.embed.scale, y.embed.scale, "scale");
+        c.same(x.embed.has_norm, y.embed.has_norm, "a norm after it");
+        if (x.embed.has_norm) c.norm(x.embed.norm, y.embed.norm, size_t(da.hidden), "norm");
+        break;
       case FLYX_BLOCK_HEAD:
         c.norm(x.head.norm, y.head.norm, size_t(da.hidden), "norm");
         c.same(x.head.w == da.blocks[0].embed.table, y.head.w == db.blocks[0].embed.table, "tied head");
         c.whole(x.head.w, y.head.w, "head");
+        c.same(x.head.softcap, y.head.softcap, "softcap");
+        c.same(x.head.vocab_out, y.head.vocab_out, "vocabulary out");
         break;
       case FLYX_BLOCK_ATTN: attention(c, x.attn, y.attn); break;
       case FLYX_BLOCK_GDN: gdn(c, x.gdn, y.gdn); break;
-      case FLYX_BLOCK_MLP:
-        c.norm(x.mlp.norm, y.mlp.norm, size_t(x.mlp.hidden), "norm");
-        c.whole(x.mlp.gate, y.mlp.gate, "gate");
-        c.whole(x.mlp.up, y.mlp.up, "up");
-        c.whole(x.mlp.down, y.mlp.down, "down");
-        break;
+      case FLYX_BLOCK_MLP: mlp(c, x.mlp, y.mlp); break;
+      case FLYX_BLOCK_PER_LAYER_INPUT: per_layer_input(c, x.per_layer_input, y.per_layer_input); break;
+      case FLYX_BLOCK_MOE: moe(c, x.moe, y.moe); break;
       case FLYX_BLOCK_MTP:
         c.norm(x.mtp.norm_emb, y.mtp.norm_emb, size_t(da.hidden), "embedding norm");
         c.norm(x.mtp.norm_hidden, y.mtp.norm_hidden, size_t(da.hidden), "hidden norm");
@@ -420,6 +519,10 @@ int main(int argc, char** argv) {
   same_model(dir + "/tiny_explicit_hd.flyx", dir + "/tiny_explicit_hd.gguf");
   same_model(dir + "/tiny_qwen3.flyx", dir + "/tiny_qwen3_gguf.gguf");
   same_model(dir + "/tiny_qwen3.flyx", dir + "/tiny_qwen3_f16.gguf", 1e-3);
+  // Gemma 4 (tiny_gemma4.py): python/convert's .flyx files of the values the GGUF files hold (their blocks decoded)
+  same_model(dir + "/tiny_gemma4.flyx", dir + "/tiny_gemma4.gguf");
+  same_model(dir + "/tiny_gemma4_e.flyx", dir + "/tiny_gemma4_e.gguf");
+  same_model(dir + "/tiny_gemma4_moe_f32.flyx", dir + "/tiny_gemma4_moe_f32.gguf");
   const std::string q3 = dir + "/tiny_qwen3_gguf.gguf";
   // A metadata value follows its key and a uint32 type; a string value, a uint64 length more.  The fixture's
   // architecture, qwen3, has five letters.
@@ -431,7 +534,8 @@ int main(int argc, char** argv) {
   // ... so a Hub repository of Llama GGUFs is not said to run here (the dashboard's library, before a fetch).
   const std::vector<std::string> archs = flyx::interfaces::model_architectures();
   const auto lists = [&](const char* name) { return std::find(archs.begin(), archs.end(), name) != archs.end(); };
-  check(lists("qwen35") && lists("qwen3") && !lists("llama"), "the architectures whose GGUFs open: qwen35, qwen3");
+  check(lists("qwen35") && lists("qwen3") && lists("gemma4") && !lists("llama"),
+        "the architectures whose GGUFs open: qwen35, qwen3, gemma4");
   refused(q3, dir, "a zero hidden size", "qwen3.embedding_length", [](char* p) { std::memset(p + 4, 0, 4); });
   refused(q3, dir, "a missing tensor", "blk.0.attn_k", [](char* p) { p[-1] = 'x'; });
   refused(dir + "/tiny_qwen35_merged.gguf", dir, "qwen35 merged matrix with wrong row count",

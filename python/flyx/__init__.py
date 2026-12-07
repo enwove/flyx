@@ -164,12 +164,13 @@ class Engine:
         activations: PREFILL[/DECODE] (docs/models.md, Precision), None as the file has it: "q8", "bf16", "mxfp8",
         "mxfp8/q8" (gpt-oss's MXFP4 experts), "nvfp4/bf16" or "nvfp4" (NVFP4 weights' NVFP4 prefill whatever the file
         says) or "exact" (every format's own rounding everywhere).
-        kv: None (binary16 where 32 GB of GPU memory are left after the weights and on Llama, Qwen4Exp and gpt-oss
-        models, else FP8), "fp8" or "16" (binary16, llama.cpp's).
+        kv: None (binary16 where 32 GB of GPU memory are left after the weights and on Llama, Qwen4Exp, gpt-oss and
+        Gemma 4 models, else FP8), "fp8" or "16" (binary16, llama.cpp's).
         chat_template: a Jinja template's source (not a path), used instead of the model file's.
         drafter_file: drafters in files of their own, one path or a list: the MTP layer from a GGUF (unsloth's
-        MTP/mtp-*.gguf), for a GGUF without it, or a drafter of the target's taps (DFlash2, DSpark, DSpine or EAGLE-4:
-        its directory, or flyx_convert --draft alone).
+        MTP/mtp-*.gguf; a Gemma 4 model's is its assistant), for a GGUF without it, Gemma 4's assistant as Google ships
+        it (its directory: the model's MTP drafter), or a drafter of the target's taps (DFlash2, DSpark, DSpine or
+        EAGLE-4: its directory, or flyx_convert --draft alone).
         mmproj_file: optional companion mmproj-*.gguf vision projector path.
         vision: False skips loading any vision encoder even if present.
         vision_device: "disk" (default, 0 VRAM / 0 locked RAM), "host", "gpu", or "auto".

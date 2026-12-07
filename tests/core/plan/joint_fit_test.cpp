@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "core/plan/joint_fit.h"
+#include "flyx/kv_storage.h"
 #include "tests/common/check.h"
 
 using namespace flyx;
@@ -17,6 +18,14 @@ using flyx::test::check;
 namespace {
 
 constexpr uint64_t kMB = 1000000ull;
+
+// The rule the CUDA backend places a cache by and the core prices it by (the joint fit below, the shadow planner):
+// one layer of the target's, no window, no index, heads no wider than 256.
+using kv_storage::tier_candidate;
+static_assert(tier_candidate(1, false, 0, false, 256) && tier_candidate(1, false, 0, false, 64));
+static_assert(!tier_candidate(1, false, 0, false, 512), "512-wide heads stay whole on the device");
+static_assert(!tier_candidate(2, false, 0, false, 64) && !tier_candidate(1, true, 0, false, 64) &&
+              !tier_candidate(1, false, 8, false, 64) && !tier_candidate(1, false, 0, true, 64));
 
 plan::MemorySizeCalculator nvfp4() {
   plan::MemorySizeCalculator s;
@@ -166,6 +175,36 @@ int main() {
     const auto mapped = plan::joint_host_bill(uncapped, estimate, 131072, placement);
     check(mapped.ordinary_mapped > 0 && mapped.ordinary_mapped == mapped.ordinary,
           "a Strata gather exceeding the bounce limit leaves ordinary K/V in the driver pool");
+  }
+
+  // Heads wider than a cache in tiers takes (kv_storage::kTierHeadDimMost: an attention block's 512) stay whole on the
+  // device, as the CUDA backend places them: such caches are no tierable rows and take no low-bit copy, and they are
+  // no partner of a row size to a narrower cache (one head of 512 holds the bytes of two of 256).
+  {
+    flyx_state states[3]{};
+    for (auto& state : states) {
+      state.kind = FLYX_STATE_KV;
+      state.layers = 1;
+      state.n_kv = 1;
+      state.head_dim = 512;
+    }
+    flyx_model_desc desc{};
+    desc.n_states = 2;
+    desc.states = states;
+    flyx_load_estimate estimate{};
+    const auto wide = plan::joint_cache_shape(desc, estimate, FLYX_KV_STRATA, 2, false, "pageable_kv=off");
+    check(wide.tiered_rows.empty() && wide.states == 0 && wide.copy_bytes == 0,
+          "caches of 512-wide heads are not in tiers and have no low-bit copy");
+    states[2].n_kv = 2;
+    states[2].head_dim = 256;
+    desc.n_states = 3;
+    const auto mixed = plan::joint_cache_shape(desc, estimate, FLYX_KV_STRATA, 2, false, "pageable_kv=off");
+    check(mixed.tiered_rows.empty() && mixed.states == 0,
+          "a cache alone of its row size among the tierable ones stays on the device beside 512-wide ones");
+    states[0] = states[1] = states[2];
+    const auto narrow = plan::joint_cache_shape(desc, estimate, FLYX_KV_STRATA, 2, false, "pageable_kv=off");
+    check(narrow.tiered_rows.size() == 3 && narrow.states == 3,
+          "three caches of 256-wide heads are in tiers, each with its copy");
   }
 
   // Short contexts: every copy fits beside the most experts (4K), or hosting a few saves less than a tenth (32K): the

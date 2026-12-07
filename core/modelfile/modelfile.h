@@ -150,12 +150,13 @@ struct PackedPeek {
 };
 PackedPeek packed_peek(const std::string& path, const PathAllowFn& allow_path = {});
 
-// The block drafter a config.json's architectures name, by one table (core/modelfile/drafter_dir.cpp): "dflash2",
-// "dflash", "dspark", "dspine"; "" for none.
+// The drafter a config.json's architectures name, by one table (core/modelfile/drafter_dir.cpp), as --drafter names
+// it: "dflash2", "dflash", "dspark", "dspine", "eagle4", or "mtp" for an architecture's own (Gemma 4's assistant);
+// "" for none.
 std::string drafter_kind_of(const std::vector<std::string>& architectures);
-// The block drafter a drafter directory (its config.json) or a .flyx file (its header's "draft") holds, read without
-// mapping it: "dflash2", "dflash", "dspark", "dspine"; "" when it holds none (a GGUF drafter's kind is its
-// header's: gguf_peek).
+// The drafter a drafter directory (its config.json, as drafter_kind_of names it) or a .flyx file (its header's
+// "draft") holds, read without mapping it: "dflash2", "dflash", "dspark", "dspine", "eagle4", "mtp"; "" when it holds
+// none (a GGUF drafter's kind is its header's: gguf_peek).
 std::string drafter_source_kind(const std::string& path, const PathAllowFn& allow_path = {});
 // Whether a path holds a drafter alone, no model: a drafter's directory, or a .flyx file whose header says "kind":
 // "drafter" (python/convert --draft alone).  What ModelFile::open refuses to open as a model, read without mapping it:

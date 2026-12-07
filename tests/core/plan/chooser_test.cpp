@@ -57,7 +57,7 @@ class ShadowModel : public interfaces::Model {
   std::vector<flyx_node> prefill_program() const override { return {}; }
   std::vector<flyx_node> round_program(int, int, bool) const override { return {}; }
 
-  flyx_state states[4]{};
+  flyx_state states[5]{};
   flyx_block attention{};
   flyx_model_desc desc_{};
 };
@@ -171,10 +171,15 @@ void shadow_storage_and_reload() {
   model.states[2] = model.states[0];
   model.states[3] = model.states[0];
   model.states[3].head_dim = 128;
-  model.desc_.n_states = 4;
+  // A cache of 512-wide heads whose rows are as large as the two caches in tiers: it stays whole on the device
+  // (kv_storage::tier_candidate), so it is neither a third cache in tiers nor a third copy.
+  model.states[4] = model.states[0];
+  model.states[4].n_kv = 2;
+  model.states[4].head_dim = 512;
+  model.desc_.n_states = 5;
   constexpr int ctx = 8192;
   constexpr uint64_t cpu_weights = 1u << 20;
-  constexpr uint64_t target_row = 2 * 4096 + 2048;
+  constexpr uint64_t target_row = 2 * 4096 + 2048 + 4096;
   constexpr uint64_t window_row = 5 * 4096;
   flyx_backend_api api{};
   api.plan_facts = [](flyx_bmodel*, flyx_plan_facts* f) {
@@ -222,9 +227,9 @@ void shadow_storage_and_reload() {
   const auto exact = measure(3584);
   const auto scan = measure(6144);
   check(near(exact.matched.front().exact_ms, (3584 - 2048) * 8192 / 1000.0),
-        "the exact host scan leaves out the unique-width global cache that stays resident");
+        "the exact host scan leaves out the unique-width global cache and the 512-wide one, which stay resident");
   check(near(scan.matched.front().scan_ms, 6144 * 800 / 1000.0),
-        "the compact hosted HD256 3-bit copy prices 800 bytes per position");
+        "the compact hosted HD256 3-bit copy prices 800 bytes per position; the 512-wide cache is not a third copy");
   bool cpu_reload = false, cpu_decode = false;
   for (const auto& f : exact.matched) {
     if (!f.feasible || f.plan.decode_path != plan::kCpuPath || f.plan.borrowed_scratch) continue;

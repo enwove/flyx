@@ -78,7 +78,7 @@ MemorySizeCalculator joint_cache_shape(const flyx_model_desc& d, const flyx_load
   for (int i = 0; i < d.n_states; ++i) {
     const auto& st = d.states[i];
     if (st.kind != FLYX_STATE_KV ||
-        !kv_storage::tier_candidate(st.layers, st.draft, st.window, sparse[size_t(i)])) continue;
+        !kv_storage::tier_candidate(st.layers, st.draft, st.window, sparse[size_t(i)], st.head_dim)) continue;
     ordinary.push_back(&st);
     ++row_counts[row(st)];
   }

@@ -1598,9 +1598,9 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
     // Read before m.reset(): with draft-only experts desc is the description they hold, and the model owns it.
     bool drafter = false;
     for (int i = 0; i < desc->n_blocks; ++i)
-      for (int k : {FLYX_BLOCK_MTP, FLYX_BLOCK_DFLASH2, FLYX_BLOCK_DFLASH2_LAYER, FLYX_BLOCK_DV, FLYX_BLOCK_DV_LAYER,
-                    FLYX_BLOCK_DSPARK, FLYX_BLOCK_DSPARK_LAYER, FLYX_BLOCK_DSPINE, FLYX_BLOCK_DSPINE_LAYER,
-                    FLYX_BLOCK_EAGLE4})
+      for (int k : {FLYX_BLOCK_MTP, FLYX_BLOCK_KV_SHARED_MTP, FLYX_BLOCK_DFLASH2, FLYX_BLOCK_DFLASH2_LAYER,
+                    FLYX_BLOCK_DV, FLYX_BLOCK_DV_LAYER, FLYX_BLOCK_DSPARK, FLYX_BLOCK_DSPARK_LAYER,
+                    FLYX_BLOCK_DSPINE, FLYX_BLOCK_DSPINE_LAYER, FLYX_BLOCK_EAGLE4})
         drafter = drafter || desc->blocks[i].kind == k;
     m.reset();
     if (device_lost()) return fail_device_lost();
@@ -1912,17 +1912,24 @@ int measure_qsa_fetch(int k_row_bytes, int v_row_bytes, int lane_bytes, int grou
 // Per-layer residency/staging observation (ABI 90): checks that target layer `layer`
 // is bound with resident device weights or staged offload backing on the open model.
 std::vector<std::vector<int>> collect_target_layers(const flyx_bmodel* m) {
-  std::unordered_set<int> draft_blocks;
+  // The core counts target layers the same way (its layer table) and compares: a drafter's layers are none of them
+  // (MTP's attention and MLP; a kv-shared MTP drafter's, an attention and an MLP block each), and the MLP an MoE
+  // block runs beside its experts is in that block's layer, no feed-forward block of its own.
+  std::unordered_set<int> draft_blocks, beside_experts;
   for (const Block& blk : m->blocks) {
     if (const auto* mtp = std::get_if<MtpBlock>(&blk)) {
       if (mtp->attn >= 0) draft_blocks.insert(mtp->attn);
       if (mtp->mlp >= 0) draft_blocks.insert(mtp->mlp);
+    } else if (const auto* g = std::get_if<KvSharedMtpBlock>(&blk)) {
+      for (int j = 0; j < 2 * g->layers; ++j) draft_blocks.insert(g->first_layer + j);
+    } else if (const auto* moe = std::get_if<MoeBlock>(&blk)) {
+      if (moe->mlp >= 0) beside_experts.insert(moe->mlp);
     }
   }
   std::vector<std::vector<int>> target_layers;
   bool expecting_ffn = false;
   for (int i = 0; i < int(m->blocks.size()); ++i) {
-    if (draft_blocks.count(i)) continue;
+    if (draft_blocks.count(i) || beside_experts.count(i)) continue;
     const Block& blk = m->blocks[size_t(i)];
     if (std::holds_alternative<AttnBlock>(blk) || std::holds_alternative<GdnBlock>(blk) ||
         std::holds_alternative<RelAttnBlock>(blk)) {
@@ -1935,6 +1942,8 @@ std::vector<std::vector<int>> collect_target_layers(const flyx_bmodel* m) {
       } else {
         target_layers.push_back({i});
       }
+      if (const auto* moe = std::get_if<MoeBlock>(&blk); moe && moe->mlp >= 0)
+        target_layers.back().push_back(moe->mlp);
     }
   }
   return target_layers;

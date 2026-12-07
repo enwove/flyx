@@ -890,8 +890,9 @@ int main() {
     }
   }
 
-  {  // P1 #2: ABI 88 compat + new-hook capture (no legacy fallback on unknown).
-    // ABI 88 table passes compat, has no pinned-room hook, falls back to legacy.
+  {  // P1 #2: ABI compat (91 only) + new-hook capture (no legacy fallback on unknown).
+    // ABI 91 changes the layout of the blocks a backend reads, so the tables ABI 90 took are refused: an ABI 88 one
+    // (ending at warm_prefill_rows, no pinned-room hook) and full ABI 89 and 90 ones, whatever hooks they hold.
     {
       flyx_backend_api api88{};
       api88.abi_version = 88u;
@@ -901,25 +902,43 @@ int main() {
         *c = 2048;
         return 0;
       };
-      check(flyx_backend_abi_compatible(&api88), "ABI 88 passes compat");
+      check(!flyx_backend_abi_compatible(&api88), "ABI 88 fails compat");
       check(!flyx_backend_has_free_pinned_mem(&api88), "ABI 88 has no free pinned memory hook");
       // NULL api fails compat.
       check(!flyx_backend_abi_compatible(nullptr), "null api fails compat");
       check(!flyx_backend_has_free_pinned_mem(nullptr), "null api has no hook");
-      // ABI 89 with hook present passes.
+      // ABI 89 fails compat at full size and with the hook: its backend reads the blocks by the earlier layout.
       flyx_backend_api api89{};
       api89.abi_version = 89u;
       api89.struct_size = uint32_t(sizeof(api89));
       api89.free_pinned_ram_bytes = [](uint64_t* out) -> int { *out = 1024; return 0; };
-      check(flyx_backend_abi_compatible(&api89), "ABI 89 passes compat");
-      check(flyx_backend_has_free_pinned_mem(&api89), "ABI 89 with hook has hook");
-      // ABI 89 with NULL hook has no hook.
-      flyx_backend_api api89null{};
-      api89null.abi_version = 89u;
-      api89null.struct_size = uint32_t(sizeof(api89null));
-      api89null.free_pinned_ram_bytes = nullptr;
-      check(flyx_backend_abi_compatible(&api89null), "ABI 89 NULL hook still compat");
-      check(!flyx_backend_has_free_pinned_mem(&api89null), "ABI 89 NULL hook has no hook");
+      check(!flyx_backend_abi_compatible(&api89), "ABI 89 fails compat");
+      flyx_backend_api api90 = api89;
+      api90.abi_version = 90u;
+      check(!flyx_backend_abi_compatible(&api90), "ABI 90 fails compat");
+      // ABI 91 with hook present passes.
+      flyx_backend_api api91{};
+      api91.abi_version = 91u;
+      api91.struct_size = uint32_t(sizeof(api91));
+      api91.free_pinned_ram_bytes = [](uint64_t* out) -> int { *out = 1024; return 0; };
+      check(flyx_backend_abi_compatible(&api91), "ABI 91 passes compat");
+      check(flyx_backend_has_free_pinned_mem(&api91), "ABI 91 with hook has hook");
+      // ABI 91 with NULL hook has no hook (the capture below takes the legacy pair for such a table).
+      flyx_backend_api api91null{};
+      api91null.abi_version = 91u;
+      api91null.struct_size = uint32_t(sizeof(api91null));
+      api91null.free_pinned_ram_bytes = nullptr;
+      check(flyx_backend_abi_compatible(&api91null), "ABI 91 NULL hook still compat");
+      check(!flyx_backend_has_free_pinned_mem(&api91null), "ABI 91 NULL hook has no hook");
+      // ABI 91 cut short (at warm_prefill_rows, where an ABI 88 table ended) fails compat: an ABI 91 table is whole.
+      flyx_backend_api api91short = api91;
+      api91short.struct_size = api88.struct_size;
+      check(!flyx_backend_abi_compatible(&api91short), "ABI 91 short table fails compat");
+      check(!flyx_backend_has_free_pinned_mem(&api91short), "ABI 91 short table has no hook");
+      // A table of a later ABI than this build's fails compat.
+      flyx_backend_api later = api91;
+      later.abi_version = FLYX_BACKEND_ABI_VERSION + 1u;
+      check(!flyx_backend_abi_compatible(&later), "later ABI fails compat");
     }
     // New hook unknown (-1) alongside legacy finite 1024 -> capture stays nullopt.
     {
@@ -970,6 +989,11 @@ int main() {
       base_in.valid = true;
       const ShadowSnapshot got = capture_live_shadow_snapshot(base_in, &api, bm, layout, 0, 256, 64ULL << 20, nullptr, std::nullopt, []() -> uint64_t { return 1; });
       check(!got.free_pinned_ram_bytes.has_value(), "new hook unknown (-1) never falls back to legacy 1024");
+      // The same full table with a NULL hook (the one way left to have none): the legacy pair's room is taken.
+      api.free_pinned_ram_bytes = nullptr;
+      const ShadowSnapshot legacy = capture_live_shadow_snapshot(
+          base_in, &api, bm, layout, 0, 256, 64ULL << 20, nullptr, std::nullopt, []() -> uint64_t { return 1; });
+      check(legacy.free_pinned_ram_bytes == std::optional<uint64_t>(1024), "NULL hook falls back to legacy 1024");
     }
   }
 

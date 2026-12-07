@@ -7,7 +7,7 @@
 | Component | Owns | Does Not Own |
 |---|---|---|
 | `core/modelfile/gguf_format.cpp` | GGUF container: header, metadata, tokenizer tables, tensor offsets and validation | Model architecture semantics; tensor rewriting |
-| `models/gguf.h`, `models/<arch>/` | `llama.cpp` metadata keys, tensor names, and architecture layout flags | Data movement or dequantization |
+| `models/gguf.h`, `models/<arch>/` | `llama.cpp` metadata keys, tensor names, and architecture layout flags; an architecture's own drafter GGUF (Gemma 4's assistant, `general.architecture=gemma4-assistant`: `models/gemma4/assistant.cpp`) | Data movement or dequantization |
 | `models/drafters/` | A drafter GGUF's keys and tensor names (`general.architecture=dflash`), mapped from the names `python/convert` gives the same drafter | A target architecture's keys or layout |
 | `ops/dtype/ggml.h` | Exact float64 definition of element `i` in every supported GGML block type | GPU kernel layout |
 | `third_party/ggml/ggml-common.h` | Upstream GGML block structs and codebooks (unchanged) | Local modifications |
@@ -30,11 +30,11 @@ Refused cleanly at open time: unsupported GGUF version/endianness, a split file 
 
 ---
 
-## Architecture Mapping (`models/qwen35/`, `models/llama/`, `models/inkling2/`, `models/gpt_oss/`)
+## Architecture Mapping (`models/qwen35/`, `models/llama/`, `models/inkling2/`, `models/gpt_oss/`, `models/gemma4/`)
 
 All architectures read standard `llama.cpp` keys (`<arch>.block_count`, `embedding_length`, `feed_forward_length`, `attention.head_count`, `attention.head_count_kv`, `attention.key_length`, `rope.dimension_count`, `rope.freq_base`, `attention.layer_norm_rms_epsilon`; for Qwen3.5 also `ssm.group_count`, `ssm.time_step_rank`, `ssm.state_size`, `ssm.inner_size`, `ssm.conv_kernel`, `full_attention_interval` or `attention.recurrent_layers`, and `nextn_predict_layers`; for Inkling-2 `inkling2_loop` also loop prelude/core/epilogue counts, AttnRes / loop-control metadata, ShortConv, relative-position-bias attention, sliding-window SWA layers, and sparse MoE expert routing / SiTU parameters; for gpt-oss `expert_count`, `expert_used_count`, `expert_feed_forward_length`, `attention.sliding_window` (every even layer slides: a GGUF naming `attention.sliding_window_pattern` is refused), YaRN's `rope.scaling.type` (`yarn`), `rope.scaling.factor`, `rope.scaling.original_context_length`, `rope.scaling.yarn_beta_fast` and `rope.scaling.yarn_beta_slow`, and its attention sinks, `attn_sinks.weight`). A missing `output.weight` ties the output head to `token_embd.weight`. Scaled RoPE is refused, gpt-oss's YaRN aside. A supported `qwen35` target reads its vision tower from a separate `qwen3vl_merger` projector GGUF. Inkling-2-Mini reads an `inkling2v` projector with `clip.vision.projector_type` and an optional separate DSpark drafter.
 
-The app can discover a matching Markov DSpark beside the target. Use `--drafter-file` to select a companion explicitly: standalone MTP GGUFs (`MTP/mtp-*.gguf`), DFlash2 checkpoints (HF directory, `.flyx`, or a drafter GGUF, below), or DSpark GGUFs (`dspark-*.gguf`), sharing the target GGUF's packed embedding and output head.
+The app can discover a matching Markov DSpark beside the target. Use `--drafter-file` to select a companion explicitly: standalone MTP GGUFs (`MTP/mtp-*.gguf`; a Gemma 4 model's is its assistant, below, with a head of its own), DFlash2 checkpoints (HF directory, `.flyx`, or a drafter GGUF, below), or DSpark GGUFs (`dspark-*.gguf`), sharing the target GGUF's packed embedding and output head.
 
 ### DFlash2 Drafter GGUF (`models/drafters/`, `general.architecture=dflash`)
 
@@ -50,6 +50,12 @@ A file `llama.cpp` reads as a DFlash2 drafter (e.g. `z-lab/Qwen3.8-27B-DFlash2-G
 Its matrices stay as stored: GGML block types packed (mixed types in one stacked projection run as one GEMM per run of a type), BF16 as BF16 (quantized at load beside a quantized target, as a `.flyx` drafter's are). The file's own tokenizer is not read. A file with `dflash.has_markov_context = true` is a DSpark drafter (`models/drafters/dspark.cpp`), never the plain block: it drafts beside a model whose programs tap for it (`inkling2_loop`) and is refused beside any other.
 
 Refused, with the file named: a width or vocabulary other than the target's (whether or not the drafter is chosen); and, when it is chosen to draft, causal layers, a sliding-window pattern that is not uniform, `dflash.sample_from_anchor`, and `dflash.has_confidence_head`.
+
+### Gemma 4 (`models/gemma4/`, `general.architecture=gemma4`)
+
+The layout of `llama.cpp`'s converter (`Gemma4Model`), read once for the model and its assistant (`models/gemma4/layer.h`): per layer whether it slides (`attention.sliding_window_pattern`, a flag a layer), its K/V heads (`attention.head_count_kv`) and its MLP's width (`feed_forward_length`), each of those one value or one a layer; each kind's head width (`attention.key_length`, `attention.key_length_swa`, the value lengths the same) and rotary base (`rope.freq_base`, `rope.freq_base_swa`). A sliding layer turns its whole head, a global one the pairs `rope_freqs.weight` turns: proportional rotary as the converter writes it, 1 for a pair that turns and 1e30 for one that does not. A global layer without `attn_v` takes v from k's projection. A layer with a router (`ffn_gate_inp`: 26B-A4B, `expert_count`, `expert_used_count`, `expert_feed_forward_length`) runs its experts beside its MLP: the router's input scale `ffn_gate_inp.scale`, `ffn_gate_up_exps` (or `ffn_gate_exps` and `ffn_up_exps` apart, GGML `NVFP4` ones each over a `.scale` [E] of its own), `ffn_down_exps` and its `.scale` [E], where the converter puts the router's per-expert scale, and the norms `post_ffw_norm_1`, `pre_ffw_norm_2` and `post_ffw_norm_2`. E2B and E4B: an input of its own for every layer (`embedding_length_per_layer_input`; `per_layer_token_embd`, `per_layer_model_proj`, `per_layer_proj_norm`, and each layer's `inp_gate`, `proj` and `post_norm`), and the last `attention.shared_kv_layers` layers reading the K/V of the last layer of their kind before them. The head's logits are softcapped at `final_logit_softcapping`. What the file does not say, the architecture does: plain RMSNorm weights, v normed without one, q.k unscaled, GELU's tanh form, the embedding times sqrt(hidden) rounded to bf16.
+
+Its assistant's GGUF (`general.architecture=gemma4-assistant`, the converter's `Gemma4AssistantModel`, e.g. unsloth's `MTP/mtp-*.gguf`) is a drafter file a Gemma 4 model claims (`models/gemma4/assistant.cpp`): its layers in the model's keys and names, every one of them reading its target's K/V (`attention.shared_kv_layers` equal to `block_count`), `nextn.pre_projection` and `nextn.post_projection`, its own head (`token_embd.weight`, `output_norm.weight`), and its target's width in `embedding_length_out`. The converter leaves out the E2B and E4B assistants' clusters (`masked_embedding`), so such a file's drafts score every token.
 
 ### Qwen3.5 Layout Flags (Zero Weight Rewriting in `models/`)
 
@@ -81,7 +87,7 @@ Refused, with the file named: a width or vocabulary other than the target's (whe
 |---|---|
 | `ggml_blocks` | Every decoded value of random blocks for every block type vs Python `gguf` decoder |
 | `gguf_reader` | Tokenizer tables, EOS IDs, chat template, tensor views, malformed-file refusal; a `gemma4` vocabulary's tables the same as python/convert's of its `tokenizer.json`, its malformed byte tokens and pieces refused |
-| `gguf_models` | GGUF model description matches `.flyx` description weight-for-weight via layout flags; a drafter GGUF matches its `.flyx` drafter file block-for-block |
+| `gguf_models` | GGUF model description matches `.flyx` description weight-for-weight via layout flags (Gemma 4's dense, E2B / E4B and float32 expert files: their ABI 91 flags and programs too); a drafter GGUF matches its `.flyx` drafter file block-for-block |
 | `dflash2_models` | Drafter GGUFs beside the tiny Qwen3 and Llama (block, taps, context nodes); drafter files refused for what they say or for the model they were made for |
 | `gguf_qwen2_nfc`, `gguf_qwen2_none` | Qwen2 pre-tokenizer regex splits vs HuggingFace `tokenizers` |
 | `gguf_gemma4_tok`, `flyx_gemma4_tok` | Gemma 4's SentencePiece BPE, from a `gemma4` GGUF vocabulary and from its `tokenizer.json` through python/convert, vs HuggingFace `tokenizers` |

@@ -7,6 +7,7 @@
 
 #include "core/interfaces/memory_policy.h"
 #include "core/os/os.h"
+#include "flyx/kv_storage.h"
 
 namespace flyx::plan {
 
@@ -134,6 +135,8 @@ uint64_t copy_position_bytes(const flyx_model_desc& model, int bits) {
     const flyx_state& st = model.states[i];
     if (st.kind != FLYX_STATE_KV || st.draft || st.layers != 1 || st.window > 0 || st.n_kv <= 0 || st.head_dim <= 0)
       continue;
+    // A cache of wider heads is never in tiers (kv_storage::tier_candidate), and only a cache in tiers has a copy.
+    if (st.head_dim > kv_storage::kTierHeadDimMost) continue;
     return layer_copy_bytes(st, bits);
   }
   return 0;

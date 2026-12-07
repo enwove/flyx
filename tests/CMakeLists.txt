@@ -22,6 +22,8 @@
 #   backends/cuda/       every CUDA kernel vs the float64 ops (ops/); a DFlash2 drafter's context ring (its slots,
 #                        the positions it still holds for rewinds, restores and snapshots); the rings checkpoints
 #                        copy (sliding-window layers', the MTP layer's: their slots, what they hold for rewinds)
+#   backends/cpu_ref/    the MLP and attention blocks the float64 backend refuses at open, as the CUDA backend does at
+#                        load; a session's allocation failed back to its caller
 #   e2e/                 the whole engine vs the Python reference (golden; make_tiny.py builds the tiny
 #                        models and their golden outputs), and a real model vs transformers; a drafter on a
 #                        prompt set vs plain decoding and bifill-dv's references (check_dv.py: its counting and
@@ -280,6 +282,9 @@ flyx_add_unit_test(load_reads_test core/modelfile/load_reads_test.cpp)
 add_test(NAME load_reads COMMAND load_reads_test)
 flyx_add_unit_test(packed_rows_test backends/common/packed_rows_test.cpp)
 add_test(NAME packed_rows COMMAND packed_rows_test)
+flyx_add_unit_test(cpu_ref_open_test backends/cpu_ref/open_test.cpp)
+add_dependencies(cpu_ref_open_test flyx-cpu_ref)
+add_test(NAME cpu_ref_open COMMAND cpu_ref_open_test)
 flyx_add_unit_test(qwen4exp_e2e_test e2e/qwen4exp_test.cpp)
 add_dependencies(qwen4exp_e2e_test flyx-cpu_ref)
 set(qwen4exp_assets ${CMAKE_BINARY_DIR}/qwen4exp)
@@ -934,8 +939,11 @@ if(TARGET flyx-cuda)
   set_tests_properties(strata_copy_bytes_cuda PROPERTIES FIXTURES_REQUIRED "assets;inkling2_models;qwen4exp_models")
   # The load estimate's session and prefill buffers (ABI 63) against the opened model's: the tiny Qwen3.5 (gated delta
   # net layers among attention ones, alone and with its MTP layer), the tiny Llama in NVFP4, Inkling-2 (sliding
-  # windows), Qwen4Exp (with and without per-layer embeddings; its wide one at 8 of 32 experts, the rest mapped) and
-  # gpt-oss (MXFP4 experts; sliding windows whose caches stay binary16 beside FP8 ones).
+  # windows), Qwen4Exp (with and without per-layer embeddings; its wide one at 8 of 32 experts, the rest mapped),
+  # gpt-oss (MXFP4 experts; sliding windows whose caches stay binary16 beside FP8 ones) and Gemma 4 (sliding layers
+  # beside global ones whose v is k's projection; with experts beside every MLP; with its assistant, whose layers
+  # read the target's K/V; E2B's and E4B's layers, per-layer inputs and global heads of 512, alone and with their
+  # assistant: the last three with binary16 caches only, which is all their open takes).
   add_dependencies(runtime_estimate_test flyx-cuda)
   flyx_register_test(runtime_estimate_cuda runtime_estimate_test cuda ${ASSETS}/tiny.flyx ${ASSETS}/tiny.flyx:mtp
                      ${ASSETS}/tiny.flyx:dflash2 ${ASSETS}/tiny_dspine.flyx:dspine ${ASSETS}/tiny_eagle4.flyx:eagle4
@@ -947,7 +955,11 @@ if(TARGET flyx-cuda)
                      ${qwen4exp_assets}/qwen4exp_coder.gguf+${qwen4exp_assets}/qwen4exp_dspark.gguf:dspark
                      ${qwen4exp_assets}/qwen4exp_parent.gguf
                      ${qwen4exp_assets}/qwen4exp_wide.gguf@8
-                     ${ASSETS}/tiny_gpt_oss_hd64.gguf)
+                     ${ASSETS}/tiny_gpt_oss_hd64.gguf
+                     ${ASSETS}/tiny_gemma4.gguf ${ASSETS}/tiny_gemma4_moe.gguf
+                     ${ASSETS}/tiny_gemma4.gguf+${ASSETS}/tiny_gemma4_assistant:mtp
+                     ${ASSETS}/tiny_gemma4_e.gguf
+                     ${ASSETS}/tiny_gemma4_e.gguf+${ASSETS}/tiny_gemma4_e_assistant:mtp)
   set_tests_properties(runtime_estimate_cuda PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets;inkling2_models;qwen4exp_models")
 
   # Packed block weights against the float64 backend on the same files; the generic regions too.  Programmatic
@@ -983,7 +995,7 @@ if(TARGET flyx-cuda)
                  backends/cuda/op_test_head.cu backends/cuda/op_test_sampling.cu backends/cuda/op_test_layers.cu
                  backends/cuda/op_test_dv.cu backends/cuda/op_test_vision.cu
                  backends/cuda/op_test_inkling2.cu backends/cuda/op_test_dspine.cu backends/cuda/op_test_separate.cu
-                 backends/cuda/op_test_hybrid.cu backends/cuda/op_test_gpt_oss.cu
+                 backends/cuda/op_test_hybrid.cu backends/cuda/op_test_gpt_oss.cu backends/cuda/op_test_gemma4.cu
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/hybrid_pool.cpp
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_work_executor.cpp
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_pool.cpp

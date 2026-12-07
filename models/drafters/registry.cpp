@@ -52,6 +52,20 @@ void DrafterRegistry::scan(const ModelFile& file, const TargetSpec& target, cons
   for (int i = 0; i < file.companions(); ++i) {
     const json& h = hdr.at("companions").at(size_t(i));
     const std::string what = companion_label(i);
+    // an architecture's own drafter, claimed by its hooks
+    if (mtp && mtp->claims && in_companion(i, [&] { return mtp->claims(h); })) {
+      if (sources_.mtp) throw std::runtime_error(what + "the model has its MTP drafter already");
+      sources_.mtp = true;
+      sources_.mtp_beside = true;
+      mtp_companion_ = i;
+      continue;
+    }
+    // A drafter of no kind of the target's taps that the model's hooks did not claim: another architecture's own
+    // (Gemma 4's assistant beside a Qwen3), or none this build runs.
+    if (h.is_object() && h.value("kind", "") == "drafter" && h.contains("draft") && h["draft"].is_object() &&
+        block_drafter_kind(h["draft"]) == Drafter::kNone)
+      throw std::runtime_error(what + "a drafter of kind '" + h["draft"].value("kind", "") + "', which a " +
+                               target.arch + " model does not run");
     // llama.cpp's DSpark GGUF (its own block, beside a drafter of DFlash2's block), or a drafter of DFlash2's block
     // (a drafter file's "draft", or an arch "dflash" GGUF).  One DSpark a model, of either.
     if (is_dspark_companion(h)) {
@@ -160,6 +174,12 @@ int DrafterRegistry::attach(Drafter kind, const ModelFile& file, Tables& T, cons
   target_layers_ = target.layers;
   explicit_post_norm_ = target.has_post_norm_tap;
   hc_taps_ = target.hc_taps;
+  if (kind == Drafter::kMtp && mtp && mtp->build) {  // a step a draft, as MTP's
+    const int blk = mtp->build(mtp_companion_);
+    context_blocks_.push_back(blk);
+    *reach = {FLYX_MAX_ROWS - 1, false};
+    return blk;
+  }
   if (kind == Drafter::kMtp) {
     if (!mtp || (!mtp->build_layer && !mtp->build_blocks) || !mtp->tensor_name)
       throw std::runtime_error("MTP drafter is not supported by this model architecture");

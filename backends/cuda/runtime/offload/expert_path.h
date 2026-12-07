@@ -115,6 +115,11 @@ void expert_path_times(const PathRates& r, int round_rows, double* mapped, doubl
                        double gu_share = 2.0 / 3.0);
 void expert_path_times(const PathRates& r, double* mapped, double* hybrid, double* cpu);
 
+// What of an MoE layer no cold-expert path takes, with commas between; empty where one may take it (load_layout.h,
+// which declares it too, names the texts and says why).  Its definition is expert_path.cpp's, which the device-free
+// tests compile without load_layout.cpp: declared here so that file sees its own declaration.  Such a layer has no
+// cold expert at any split, so nvfp4_expert_offload, nvfp4_expert_gu_share and expert_path_ticket_eligible count none.
+std::string cold_refusal(const flyx_moe_block& f);
 // Whether NVFP4 planes (GGUF NVFP4 experts) hold at least half of the bytes of the model's offloadable experts, gate|up
 // and down, and some experts are left past the residency cap: the layers the CPU path computes (a stored gate|up, or
 // gate and up run apart, of SiTU or SwiGLU with no expert bias; the others keep every expert on the GPU off mapped

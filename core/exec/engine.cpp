@@ -8381,11 +8381,20 @@ std::vector<plan::MemoryEntry> build_target_entries_for_load(const interfaces::M
                                                              int* out_layers, int* out_max_experts,
                                                              std::vector<LoadLayerMeta>* out_meta = nullptr) {
   const flyx_model_desc& d = model.desc();
-  std::unordered_set<int> draft_blocks;
+  // The backend counts target layers the same way (its observation hooks, its exact expert split) and the two are
+  // compared: a drafter's layers are none of them (MTP's attention and MLP; a kv-shared MTP drafter's, an attention
+  // and an MLP block each), and the MLP an MoE block runs beside its experts is in that block's layer, no
+  // feed-forward block of its own.
+  std::unordered_set<int> draft_blocks, beside_experts;
   for (int i = 0; i < d.n_blocks; ++i) {
     if (d.blocks[i].kind == FLYX_BLOCK_MTP) {
       if (d.blocks[i].mtp.attn >= 0) draft_blocks.insert(d.blocks[i].mtp.attn);
       if (d.blocks[i].mtp.mlp >= 0) draft_blocks.insert(d.blocks[i].mtp.mlp);
+    } else if (d.blocks[i].kind == FLYX_BLOCK_KV_SHARED_MTP) {
+      const flyx_kv_shared_mtp_block& g = d.blocks[i].kv_shared_mtp;
+      for (int64_t j = 0; j < 2 * int64_t(g.layers); ++j) draft_blocks.insert(int(g.first_layer + j));
+    } else if (d.blocks[i].kind == FLYX_BLOCK_MOE && d.blocks[i].moe.has_mlp) {
+      beside_experts.insert(d.blocks[i].moe.mlp);
     }
   }
   auto add_w = [&](int wi, std::unordered_set<int>& seen, uint64_t& sum) {
@@ -8479,9 +8488,10 @@ std::vector<plan::MemoryEntry> build_target_entries_for_load(const interfaces::M
   std::vector<LayerGroup> groups;
   bool expecting_ffn = false;
   for (int i = 0; i < d.n_blocks; ++i) {
-    if (draft_blocks.count(i)) continue;
+    if (draft_blocks.count(i) || beside_experts.count(i)) continue;
     const flyx_block& b = d.blocks[i];
-    if (b.kind == FLYX_BLOCK_MTP || b.kind == FLYX_BLOCK_PLE || b.kind == FLYX_BLOCK_VISION_STEM ||
+    if (b.kind == FLYX_BLOCK_MTP || b.kind == FLYX_BLOCK_KV_SHARED_MTP || b.kind == FLYX_BLOCK_PLE ||
+        b.kind == FLYX_BLOCK_PER_LAYER_INPUT || b.kind == FLYX_BLOCK_VISION_STEM ||
         b.kind == FLYX_BLOCK_VIT_ATTN || b.kind == FLYX_BLOCK_VIT_MLP || b.kind == FLYX_BLOCK_VISION_MERGE) {
       continue;
     }
@@ -8506,6 +8516,7 @@ std::vector<plan::MemoryEntry> build_target_entries_for_load(const interfaces::M
       } else {
         groups.push_back({{i}, ne, tk});
       }
+      if (b.moe.has_mlp && b.moe.mlp >= 0 && b.moe.mlp < d.n_blocks) groups.back().blocks.push_back(b.moe.mlp);
     }
   }
   const uint64_t kv_elem_bytes = kv_fp8 ? 1 : 2;
@@ -8522,7 +8533,10 @@ std::vector<plan::MemoryEntry> build_target_entries_for_load(const interfaces::M
     meta.dense_bytes = std::max<uint64_t>(1, dense_b);
     for (int bi : groups[size_t(l)].blocks) {
       const flyx_block& b = d.blocks[bi];
-      if (b.kind == FLYX_BLOCK_ATTN && b.attn.kv >= 0 && b.attn.n_kv > 0 && b.attn.head_dim > 0) {
+      // A block reading another's K/V (kv_shared) has no cache of its own to place: the per-cache figures are one
+      // entry a cache, as many as the backend's target caches.
+      if (b.kind == FLYX_BLOCK_ATTN && !b.attn.kv_shared && b.attn.kv >= 0 && b.attn.n_kv > 0 &&
+          b.attn.head_dim > 0) {
         meta.has_kv = true;
         meta.kv_window = std::max(0, b.attn.window);
         meta.kv_token_budget = b.attn.has_indexer ? std::max(0, b.attn.token_budget) : 0;

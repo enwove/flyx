@@ -76,10 +76,20 @@ __device__ inline void block_sum_n(float (&v)[N]) {
 }
 
 __device__ __forceinline__ float silu(float v) { return v / (1.f + __expf(-v)); }
+// GELU's tanh form (Gemma's gelu_pytorch_tanh; a vision MLP's FLYX_VACT_GELU_TANH): 0.5 v (1 + tanh(sqrt(2 / pi)
+// (v + 0.044715 v^3))).
+__device__ __forceinline__ float gelu_tanh(float v) {
+  return 0.5f * v * (1.f + tanhf(0.7978845608028654f * (v + 0.044715f * v * v * v)));
+}
+// An MLP's gate activation (flyx_mlp_block.act, a flyx_moe_act; ops::glu_act): GELU's tanh form for
+// FLYX_MOE_GELU_TANH, else SiLU (FLYX_MOE_SWIGLU: the binds refuse the other codes on an MLP).
+__device__ __forceinline__ float glu_act(int act, float v) {
+  return act == FLYX_MOE_GELU_TANH ? gelu_tanh(v) : silu(v);
+}
 // A row value where rows are float32 or bf16 (a prefill pass's bf16 rows: residual, in-projection).
 __device__ __forceinline__ float in_value(const float* p) { return *p; }
 __device__ __forceinline__ float in_value(const bf16* p) { return __bfloat162float(*p); }
-// A gate|up GEMM with SwiGLU in its epilogue (gemm_glu_staged) runs over 2 I
+// A gate|up GEMM with the gate's activation in its epilogue (gemm_glu_staged) runs over 2 I
 // columns whose 8-column groups alternate gate and up: column v reads weight
 // row glu_row(v, I) and belongs to output j = glu_col(v), so a thread's n8
 // tiles ni (gate, ni even) and ni + 1 (up) hold the same j.

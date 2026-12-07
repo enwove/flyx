@@ -66,8 +66,9 @@ typedef struct {
                                4096), wider where the backend names wider passes for the model and device (gpt-oss
                                on an RTX PRO 6000 or H100: 8192) */
   int32_t kv;               /* the K/V cache: FLYX_KV_DEFAULT (0: binary16 where 32 GB of GPU memory are left after
-                               the weights or on Llama, Qwen4Exp and gpt-oss models, else FP8), FLYX_KV_FP8 (e4m3, a
-                               scale per position and head: half the memory) or FLYX_KV_16 (binary16, llama.cpp's) */
+                               the weights or on Llama, Qwen4Exp, gpt-oss and Gemma 4 models, else FP8), FLYX_KV_FP8
+                               (e4m3, a scale per position and head: half the memory) or FLYX_KV_16 (binary16,
+                               llama.cpp's) */
   const char* backend_options; /* "key=value,..." for the backend (see its documentation); NULL = none */
   const char* activations;  /* PREFILL[/DECODE], the inputs of prefill passes then of rounds (DECODE = PREFILL where
                                left out); NULL = as each weight's file has it. "q8": GGML blocks in 8 bits (their
@@ -77,8 +78,9 @@ typedef struct {
                                own rounding everywhere. Other weights as without the word; a backend that cannot
                                compute a mode refuses the model (docs/models.md, Precision) */
   const char* chat_template; /* a Jinja chat template's source, used instead of the model file's; NULL = the file's */
-  const char* drafter_file; /* drafters in files of their own: a GGUF holding the MTP layer, or a block drafter's file
-                               (python/convert --draft alone); several separated by newlines; NULL = none */
+  const char* drafter_file; /* drafters in files of their own: a GGUF holding the MTP layer, Gemma 4's assistant (its
+                               directory or its GGUF), or a block drafter's file (python/convert --draft alone);
+                               several separated by newlines; NULL = none */
   const char* mmproj_file;  /* multimodal projector / vision encoder companion GGUF (e.g. mmproj-BF16.gguf); NULL = none */
   int32_t no_vision;        /* 1 = skip loading any vision encoder even if present in the model or companion */
   const char* vision_device; /* "disk" | "host" | "gpu" | "auto" (NULL = disk: 0 VRAM, 0 locked host RAM) */

@@ -34,9 +34,9 @@
 //                          moe_mxfp4_mxfp8_pass_rows, moe_mxfp4_bf16_pass_plan and moe_mxfp4_q8_pass_rows)
 //   cuda_bench route E K TOP softmax|sigmoid [ROWS ...]  a prefill pass's router and its routing: moe_route_pass,
 //                          its fusion=0 launches and the bf16 GEMM with moe_route (behind moe_route_pass's shapes)
-//   cuda_bench moe_prefill [gptoss|q8_0|mxfp4|bf16] [ROWS...]  experts in prefill passes of many rows, an activation
-//                          fused: Gemma 4 26B-A4B's (Q4_K/Q5_1, Q8_0, MXFP4, BF16) with SiTU, gpt-oss-20b's
-//                          (MXFP4) with its clamped SwiGLU; MXFP4 on the gpt-oss pass kernels (moe_mxfp4_q8_pass)
+//   cuda_bench moe_prefill [gptoss|q8_0|mxfp4|bf16] [ROWS...]  experts in prefill passes of many rows, each model's
+//                          activation fused: Gemma 4 26B-A4B's (Q4_K/Q5_1, Q8_0, MXFP4, BF16), gpt-oss-20b's
+//                          (MXFP4); MXFP4 on the gpt-oss pass kernels (moe_mxfp4_q8_pass)
 //   cuda_bench round T LAYER ROWS [KERNEL [CFG]]  one round on one layer, 43 launches (for a profiler)
 //   cuda_bench pass T LAYER ROWS  one prefill pass's GEMM (inputs in 8 bits) on one layer (for a profiler)
 //   cuda_bench stack ROWS K T:N [T:N ...]  a stack of projections of one input, one launch per run of a block type,
@@ -813,8 +813,8 @@ void bench_route(int argc, char** argv) {
 // Experts in prefill passes (`cuda_bench moe_prefill [gptoss|q8_0|mxfp4|bf16] [ROWS...]`, by default 256 1024 4096 rows):
 // Gemma 4 26B-A4B's (128 experts, 8 a row, H 2816, I 704; gate|up in Q4_K and down in Q5_1, the UD-Q4_K_M file's
 // types, or both in Q8_0, MXFP4 or BF16, its Q8_0, MXFP4_MOE and BF16 files') or gpt-oss-20b's (32 experts, 4 a
-// row, H = I = 2880, MXFP4); the rows' experts random, gate|up with an activation fused (SiTU as moepf fuses it,
-// gpt-oss's clamped SwiGLU); us a call (the rows' 8-bit staging and grouping included) and TOPS.  MXFP4
+// row, H = I = 2880, MXFP4); the rows' experts random, gate|up with the model's activation fused (Gemma 4's GELU
+// (tanh), gpt-oss's clamped SwiGLU); us a call (the rows' 8-bit staging and grouping included) and TOPS.  MXFP4
 // experts' passes take the gpt-oss pass kernels (moe_mxfp4_q8_pass), the other GGML types moe_blocks_q8's, BF16
 // experts moe_bf16_pass: the default (the GPU table's, moe_bf16_k64), then each configuration of kMoeBf16PassConfigs.
 void bench_moe_prefill_models(int argc, char** argv) {
@@ -888,7 +888,7 @@ void bench_moe_prefill_models(int argc, char** argv) {
               "   rows   gate|up us  TOPS     down us  TOPS\n", gptoss ? "gpt-oss-20b" : "Gemma 4 26B-A4B", E, top, H, I,
               bf ? "BF16" : block_type_name(gu_type), bf ? "BF16" : block_type_name(dn_type));
   const MoeAct mact = gptoss ? MoeAct{FLYX_MOE_SWIGLU_OAI, 1.702f, 7.f, nullptr}  // alpha, limit
-                             : MoeAct{FLYX_MOE_SITU, 6.f, 8.f, nullptr};
+                             : MoeAct{FLYX_MOE_GELU_TANH, 0.f, 0.f, nullptr};
   std::vector<int> configs = {-1};  // the default; bf16 experts: then every configuration of their GEMMs
   if (bf) configs.insert(configs.end(), std::begin(kMoeBf16PassConfigs), std::end(kMoeBf16PassConfigs));
   for (int rows : list)
@@ -1486,12 +1486,15 @@ void bench_fp4rows(int argc, char** argv) {
 // Decode attention (one row, Qwen3.5-4B: 16 query heads, 4 KV heads, head dim
 // 256, 32 key splits) over 8 layers' caches in a graph, by context length,
 // against a streaming read of the same K/V bytes.
-// cuda_bench attn [NH [SPLITS [CTX]]]: NH query heads over 4 KV heads of 256 (16: Qwen3.5-4B; 24: Qwen3.8-27B), SPLITS
-// the partials' slots (32; rounds run 64, kRoundSplits); CTX: only the short-context part, 1 row at that context (its
-// last launch is the one a profiler takes).
-void bench_attn(int nh, int splits, int only_ctx) {
+// cuda_bench attn [NH [SPLITS [CTX [NKV HD]]]]: NH query heads over NKV KV heads of HD (4 of 256 by default; 16:
+// Qwen3.5-4B, 24: Qwen3.8-27B; Gemma 4's global layers 32 4 512 (31B), 16 2 512 (26B-A4B), 8 1 512 (E2B)), SPLITS the
+// partials' slots (32; rounds run 64, kRoundSplits); CTX: only the short-context part, 1 row at that context (its last
+// launch is the one a profiler takes).  Long contexts (to 200K) on 2 layers' caches.
+void bench_attn(int nh, int splits, int only_ctx, int nkv, int hd) {
   header();
-  const int nkv = 4, hd = 256, layers = 8;
+  // FLYX_BENCH_ROWS_MMA=0: rounds' rows on the float32 kernels (head dim 512: the per-head one) at every length
+  if (const char* e = std::getenv("FLYX_BENCH_ROWS_MMA")) g_bench_opts.rows_mma = std::string(e) != "0";
+  const int layers = 8;
   int sms = 0;
   CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
   unsigned* sink;
@@ -1518,11 +1521,15 @@ void bench_attn(int nh, int splits, int only_ctx) {
     return ms * 1e3 / layers;
   };
   std::printf("decode attention, us per layer (graph of %d) | K/V MB | attention GB/s | read GB/s\n", layers);
-  for (int ctx : {1024, 4096, 8192, 16384, 32768}) {
+  for (int ctx : {1024, 4096, 8192, 16384, 32768, 65536, 131072, 200000}) {
     if (only_ctx) break;
     const size_t n = size_t(ctx) * nkv * hd;  // values per cache (binary16)
+    size_t free_b = 0, total_b = 0;
+    CK(cudaMemGetInfo(&free_b, &total_b));
+    if (4 * n * 2 > free_b) break;  // two layers' K and V
+    const int ls = ctx > 32768 ? 2 : layers;
     std::vector<kv16*> K(layers), V(layers);
-    for (int i = 0; i < layers; ++i) {
+    for (int i = 0; i < ls; ++i) {
       CK(cudaMalloc(&K[i], n * 2));
       CK(cudaMemset(K[i], 0, n * 2));
       CK(cudaMalloc(&V[i], n * 2));
@@ -1533,17 +1540,18 @@ void bench_attn(int nh, int splits, int only_ctx) {
     CK(cudaMemcpy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
     const double att = graph_us([&] {
       for (int i = 0; i < layers; ++i)
-        attention(q, K[i], V[i], nh, nkv, hd, 1, true, 0, 0.0625f, P, nullptr, 0, out, nh * hd, part, splits, BL(st), 0);
+        attention(q, K[i % ls], V[i % ls], nh, nkv, hd, 1, true, 0, 0.0625f, P, nullptr, 0, out, nh * hd, part, splits,
+                  BL(st), 0);
     });
     const double rd = graph_us([&] {
       for (int i = 0; i < layers; ++i) {
-        k_read<<<sms * 8, 256, 0, st>>>(reinterpret_cast<const uint4*>(K[i]), n * 2 / 16, sink);
-        k_read<<<sms * 8, 256, 0, st>>>(reinterpret_cast<const uint4*>(V[i]), n * 2 / 16, sink);
+        k_read<<<sms * 8, 256, 0, st>>>(reinterpret_cast<const uint4*>(K[i % ls]), n * 2 / 16, sink);
+        k_read<<<sms * 8, 256, 0, st>>>(reinterpret_cast<const uint4*>(V[i % ls]), n * 2 / 16, sink);
       }
     });
     const double mb = 2.0 * n * 2 / 1e6;
-    std::printf("  ctx %5d | %6.1f us | %6.1f | %5.0f | %5.0f\n", ctx, att, mb, mb * 1e3 / att, mb * 1e3 / rd);
-    for (int i = 0; i < layers; ++i) {
+    std::printf("  ctx %6d | %7.1f us | %7.1f | %5.0f | %5.0f\n", ctx, att, mb, mb * 1e3 / att, mb * 1e3 / rd);
+    for (int i = 0; i < ls; ++i) {
       cudaFree(K[i]);
       cudaFree(V[i]);
     }
@@ -1563,7 +1571,7 @@ void bench_attn(int nh, int splits, int only_ctx) {
   float* part4;
   CK(cudaMalloc(&part4, attention_partial_floats(4, nh, hd, splits) * 4));
   std::printf("short contexts, cache from DRAM: us per layer, rows 1 | rows 4\n");
-  for (int ctx : {64, 128, 256, 512, 1024, 2048}) {
+  for (int ctx : {64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384}) {
     if (only_ctx) ctx = only_ctx;
     const size_t n = size_t(ctx) * nkv * hd;
     std::vector<kv16*> K(layers), V(layers);
@@ -1761,13 +1769,14 @@ void bench_mlp() {
 
 
 // Prefill attention of one long prompt in 1024-row passes (by default Qwen3.5-4B: 16 query heads over 4 KV heads,
-// head dim 256, the 5760-token prefill of the perf records; `cuda_bench flash NH NKV TOKENS CHUNK` another: the 27B
-// 24 4), random queries, keys and values, over a binary16 cache and an FP8 one (e4m3, a scale per position and
-// head: the default); ms per pass and in all.
+// head dim 256, the 5760-token prefill of the perf records; `cuda_bench flash NH NKV TOKENS CHUNK [HD]` another: the
+// 27B 24 4, Gemma 4 26B-A4B's global layers 16 2 200000 4096 512), random queries, keys and values, over a binary16
+// cache and an FP8 one (e4m3, a scale per position and head: the default; not at head dim 512); ms per pass and in all.
 void bench_flash(int argc, char** argv) {
   header();
-  const int nh = argc > 2 ? std::atoi(argv[2]) : 16, nkv = argc > 3 ? std::atoi(argv[3]) : 4, hd = 256;
+  const int nh = argc > 2 ? std::atoi(argv[2]) : 16, nkv = argc > 3 ? std::atoi(argv[3]) : 4;
   const int total = argc > 4 ? std::atoi(argv[4]) : 5760, chunk = argc > 5 ? std::atoi(argv[5]) : 1024;
+  const int hd = argc > 6 ? std::atoi(argv[6]) : 256, caches_n = hd > 256 ? 1 : 2;
   float *q, *out, *gate, *ks, *vs;
   kv16 *K, *V;
   uint8_t *K8, *V8;
@@ -1791,7 +1800,7 @@ void bench_flash(int argc, char** argv) {
   DevParams* P;
   CK(cudaMalloc(&P, sizeof(DevParams)));
   CK(cudaMemset(P, 0, sizeof(DevParams)));
-  const float scale = 1.f / 16.f;
+  const float scale = float(1.0 / std::sqrt(double(hd)));
   const KvRef caches[2] = {KvRef{K, V, nullptr, nullptr}, KvRef{K8, V8, ks, vs}};
   double sum[2] = {0, 0};
   std::printf("prefill attention, %d tokens in %d-row passes: ms per pass (TFLOPS), binary16 | FP8 cache\n", total,
@@ -1800,7 +1809,7 @@ void bench_flash(int argc, char** argv) {
     const int rows = std::min(chunk, total - p0);
     const double pairs = double(rows) * p0 + double(rows) * (rows + 1) / 2;  // causal (query, key) pairs
     std::printf("  rows %5d at %5d:", rows, p0);
-    for (int c = 0; c < 2; ++c) {
+    for (int c = 0; c < caches_n; ++c) {
       const double ms = time_ms([&] {
         attention_flash(q, caches[c], nh, nkv, hd, rows, scale, P, gate, nh * hd, out, nh * hd, BL(0), p0);
       }, 10);
@@ -1810,8 +1819,10 @@ void bench_flash(int argc, char** argv) {
     std::printf("\n");
   }
   const double pairs = double(total) * (total + 1) / 2;
-  std::printf("  all: %.3f ms (%.1f TFLOPS) | %.3f ms (%.1f TFLOPS) a layer\n", sum[0],
-              4.0 * pairs * hd * nh / (sum[0] * 1e9), sum[1], 4.0 * pairs * hd * nh / (sum[1] * 1e9));
+  std::printf("  all:");
+  for (int c = 0; c < caches_n; ++c)
+    std::printf(" %s%.3f ms (%.1f TFLOPS)", c ? "| " : "", sum[c], 4.0 * pairs * hd * nh / (sum[c] * 1e9));
+  std::printf(" a layer\n");
   for (void* p : {(void*)q, (void*)gate, (void*)out, (void*)K, (void*)V, (void*)K8, (void*)V8, (void*)ks, (void*)vs,
                   (void*)P})
     cudaFree(p);
@@ -3794,7 +3805,8 @@ int main(int argc, char** argv) {
   else if (what == "tc") bench_tc();
   else if (what == "tcg") bench_tcg(argc, argv);
   else if (what == "attn") bench_attn(argc > 2 ? std::atoi(argv[2]) : 16, argc > 3 ? std::atoi(argv[3]) : 32,
-                                       argc > 4 ? std::atoi(argv[4]) : 0);
+                                       argc > 4 ? std::atoi(argv[4]) : 0, argc > 5 ? std::atoi(argv[5]) : 4,
+                                       argc > 6 ? std::atoi(argv[6]) : 256);
   else if (what == "mlp") bench_mlp();
   else if (what == "w4a4") bench_w4a4();
   else if (what == "flash") bench_flash(argc, argv);

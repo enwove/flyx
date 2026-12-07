@@ -114,6 +114,7 @@ struct EmbedBlock {
   BlockMat blk;           // the table as packed GGML blocks (data null: bf16)
   bool has_norm = false;
   Norm norm{};            // optional post-embedding RMSNorm (Inkling-2)
+  float scale = 1.f;      // each row times it (Gemma's sqrt(hidden), ABI 91)
 };
 
 // norm -> q (| output gate) | k | v -> q/k norms, rotary on the first `rot`
@@ -138,8 +139,20 @@ struct AttnBlock {
   // logit per head in its softmax's denominator), null: none; window (0: every position).
   float *qkv_b = nullptr, *o_b = nullptr, *sinks = nullptr;
   int window = 0;
+  // Gemma 4 (ABI 91): its rotary's factors where they are not rope_table's for theta, rot and yarn (proportional
+  // rotary's, which its bind makes: the whole head's pairs [hd / 2], 0 for those that do not turn, rot then hd; null:
+  // rope_table's), and the softmax's scale (the block's, else 1 / sqrt(hd)); v is k's projection (w_in q|k only),
+  // v_eps > 0: each head's v RMS-normed without a weight at that eps before it is cached; post_norm (w null: none):
+  // o's output normed before the residual add.
+  const double* rope = nullptr;
+  float scale = 0.f;
+  bool v_from_k = false;
+  bool kv_shared = false;      // its K/V another block's, which writes it: w_in is q's alone (ABI 91)
+  float v_eps = 0.f;
+  Norm post_norm;
   int q_width() const { return (gate ? 2 : 1) * nh * hd; }
-  int n_in() const { return q_width() + 2 * nkv * hd; }
+  int n_in() const { return q_width() + (kv_shared ? 0 : v_from_k ? 1 : 2) * nkv * hd; }
+  int v_off() const { return q_width() + (v_from_k ? 0 : nkv * hd); }  // v's rows in w_in's output (k's: v_from_k)
   MRoPE mrope(const int32_t* pos_3d = nullptr) const {
     return MRoPE{{mrope_section[0], mrope_section[1], mrope_section[2]}, mrope_interleaved, pos_3d, yarn};
   }
@@ -160,13 +173,40 @@ struct GdnBlock {
   int n_in() const { return gd.C() + v_width() + 2 * gd.nv; }
 };
 
-// norm -> gate | up -> silu(gate) * up -> down, added to the residual; a body (ABI 61): no norm, written, not added.
+// norm -> gate | up -> act(gate) * up -> down (-> post_norm), added to the residual (then times out_scale); a body
+// (ABI 61): no norm, written, not added.
 struct MlpBlock {
   int hidden = 0, inter = 0;
   Norm norm;                   // none for a body
   Lin w_gu, w_down;
   Adapters lora;               // its own adapters on gate, up and down
   bool body_only = false;      // a hyper-connection's body: its input mixed already, its projection the block's output
+  // Gemma 4 (ABI 91): the activation (a flyx_moe_act: FLYX_MOE_SWIGLU or FLYX_MOE_GELU_TANH), post_norm (w null:
+  // none) on down's output before the add, and out_scale ([1] on the device, null: none) multiplying the residual
+  // after it.
+  int act = FLYX_MOE_SWIGLU;
+  Norm post_norm;
+  const float* out_scale = nullptr;
+  // Gemma 4's E2B / E4B (ABI 91): after the residual add, x += pl_norm(w_pl_proj(act(w_pl_gate(x)) * pli)), pli
+  // slice per_layer (per_layer_dim wide) of the pass's per-layer inputs (RowBufs::pli; per_layer < 0: none)
+  int per_layer = -1, per_layer_dim = 0;
+  Lin w_pl_gate, w_pl_proj;
+  Norm pl_norm;
+  bool plain() const {  // SwiGLU with none of Gemma 4's stages: added as it is, or a body's (which has none of them)
+    return act == FLYX_MOE_SWIGLU && !post_norm.w && !out_scale && per_layer < 0;
+  }
+};
+
+// Every layer's input of its own (ABI 91, Gemma 4's E2B / E4B), into RowBufs::pli: its table's rows (as an
+// embedding's table: bf16 or packed GGML blocks, on the GPU or in host memory), the projection of the embedded rows,
+// each layer's slice normed alone.
+struct PerLayerInputBlock {
+  int layers = 0, dim = 0;
+  EmbedBlock table;  // [vocab, layers * dim]
+  Lin w_proj;        // [layers * dim, hidden]
+  Norm norm;         // [dim]
+  float table_scale = 1.f, proj_scale = 1.f, mix = 1.f;
+  int width() const { return layers * dim; }
 };
 
 // Final norm -> logits -> the token choice per row.
@@ -212,6 +252,23 @@ struct Eagle4Block {
   Norm fc_norm[FLYX_EAGLE4_MAX_TAPS], in_norm, hidden_norm, norm;
   Lin fc, cand_down, cand_up;                      // [hidden, n_taps target_hidden], [rank, hidden], [rows, rank]
   const bf16* head = nullptr;                      // [rows, hidden], bf16
+};
+
+// MTP on the target's K/V (flyx_kv_shared_mtp_block, Gemma 4's assistant; regions/layers.cpp kv_shared_mtp_draft):
+// its layers (blocks first_layer + 2 i: an AttnBlock reading the target's K/V, kv_shared; + 2 i + 1: an MlpBlock) a
+// step a draft at the anchor's position, from [embed(t) | h] through pre_proj; its own head (a HeadBlock of its
+// width), whose norm's output post_proj takes to the next step's h.  Its ring (MTP's) keeps the target's
+// final-normed hidden.
+struct KvSharedMtpBlock {
+  int hidden = 0, target_hidden = 0, vocab = 0;
+  int embed = -1, head = -1, target_head = -1;  // blocks: the target's embedding, its own head, the target's head
+  int first_layer = -1, layers = 0;
+  Lin pre_proj, post_proj;                      // [hidden, 2 target_hidden], [target_hidden, hidden]
+  // its clustered head (E2B / E4B; n_centroids 0: every token scored): the centroids' logits, then the tokens of the
+  // top_k best clusters (token_order: vocab / n_centroids a cluster, int32 on the device) scored by its head
+  Lin centroids;
+  int* token_order = nullptr;
+  int n_centroids = 0, top_k = 0;
 };
 
 // DFlash2: a block of `block` rows (the anchor, then mask tokens) through its
@@ -470,6 +527,16 @@ struct MoeBlock {
   int loop_rank = 0;
   LoopWeights loop_ctrl;
   int sconv = -1, sconv_offset = 0;
+  // Gemma 4's (ABI 91): the router's own input rmsnorm(x) * router_in (router_in: its scale times router_mul times
+  // the norm's weight, null: the router reads the experts' normed rows); the routed weights times expert_scale [E];
+  // the MLP block `mlp` beside the experts (-1: none); the experts' output normed (post_norm), the sum normed
+  // (out_norm) before the residual add, x then times out_scale.
+  float* router_in = nullptr;
+  float router_eps = 0.f;
+  float* expert_scale = nullptr;
+  int mlp = -1;
+  Norm post_norm, out_norm;
+  const float* out_scale = nullptr;
 };
 
 // DSpark companion drafter (Inkling-2): 3-layer DFlash with block-uniform SWA/Full + Markov RNN head.
@@ -507,7 +574,8 @@ struct DSparkBlock {
 
 using Block = std::variant<EmbedBlock, AttnBlock, GdnBlock, MlpBlock, HeadBlock, MtpBlock, DFlashBlock, DFlashLayer,
                            DvBlock, DvLayer, VisionStemBlock, VitAttnBlock, VitMlpBlock, VisionMergeBlock,
-                           RelAttnBlock, MoeBlock, DSparkBlock, DSparkLayer, Eagle4Block, HcBlock, PleBlock>;
+                           RelAttnBlock, MoeBlock, DSparkBlock, DSparkLayer, Eagle4Block, HcBlock, PleBlock,
+                           KvSharedMtpBlock, PerLayerInputBlock>;
 
 // ---- a sequence's state, as the table declares it -------------------------------------------
 struct KvBuf {

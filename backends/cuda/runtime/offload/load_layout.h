@@ -30,12 +30,28 @@ inline size_t mapped_plane_device_pages(size_t total_pages, size_t stride, size_
   if (resident_slots >= experts) return total_pages;
   return std::min(total_pages, size_add(size_mul(resident_slots, stride), granule - 1) / granule);
 }
+// What of an MoE layer no cold-expert path takes, mapped pages no more than the CPU's kernels or the hybrid: "GELU
+// experts", "a per-expert route scale", "a router norm of its own", "an MLP beside the experts", "a norm after the
+// experts", "a norm after their sum", with commas between them; empty where a cold path may take the layer.  The cold
+// paths' kernels and the CPU's arithmetic were written for SwiGLU's kinds, routes weighted as the router gives them
+// from the experts' own normed rows, and a sum that is the block's output; none has run a layer with one of these.
+// Such a layer keeps every expert on the device at any split (LoadLayout::resident_only_why).  Defined in
+// expert_path.cpp, whose device-free users read it too.
+std::string cold_refusal(const flyx_moe_block& f);
 // Whether the CPU path's kernels compute the layer's cold experts: a stored gate|up, or gate and up run apart, of SiTU
 // or SwiGLU with no expert bias, the experts taking their format's inputs or 8-bit ones (the GPU's kernels take any
-// layer); cpu_refusal: what of these the layer lacks ("gate and up stacked at load", "the clamped SwiGLU", "expert
-// biases", "bf16 or MXFP8 inputs", with commas between them; empty where the CPU path computes it).
+// layer a cold path takes); cpu_refusal: what of these the layer lacks (cold_refusal's, then "gate and up stacked at
+// load", "the clamped SwiGLU", "expert biases", "bf16 or MXFP8 inputs", with commas between them; empty where the CPU
+// path computes it).
 bool cpu_computes_experts(const flyx_model_desc& d, const flyx_moe_block& f);
 std::string cpu_refusal(const flyx_model_desc& d, const flyx_moe_block& f);
+// Why layer streaming (gpu_layers) is not offered for a description, by what its blocks are; nullptr where it is.
+// A streamed block's planes are on the device only inside its own node's lease, sized from a q|k|v stack and o
+// (attention) or gate|up and down (an MLP): not offered beside attention without a k or v projection of its own (v
+// from k, or another block's K/V), per-layer inputs (their block, an MLP's stage on them: linears the ring does not
+// hold) or an MLP beside a layer's experts (the MoE node reads it, outside its lease).  streamed_blocks then names no
+// block, and estimate_load reports no dense layers, so no fit asks for it.
+const char* stream_refusal(const flyx_model_desc& d);
 // The projection index is 0 for gate (or stacked gate|up), 1 for separate up, and 2 for down. Ordinary passes can
 // reuse the separate gate's slot for down; layer-major passes keep each projection live across the sub-passes.
 inline int prompt_slot(bool separate, int projection, bool hold) {
@@ -90,6 +106,12 @@ struct LoadLayout {
   // kernels do not compute (cpu_computes_experts), and their count by why (cpu_refusal).
   int kept_whole = 0;
   std::map<std::string, int> kept_whole_why;
+  // MoE layers no cold path takes (cold_refusal), whole on the device where fewer experts were asked for, on mapped
+  // pages too: their count by why.  Apart from kept_whole, whose layers mapped pages would take (cpu_why says what
+  // keeps them off those, and the driver is asked for it): these stay whole wherever cold experts go.
+  std::map<std::string, int> resident_only_why;
+  // Fewer layers were asked for on the device (gpu_layers) and all of them stay: why (stream_refusal), else nullptr.
+  const char* stream_refusal = nullptr;
   // The streamed dense layers' host copy to pageable memory, only their ring pinned (bounce_layers).
   void bounce_stream();
   void fit_pinned(uint64_t budget);

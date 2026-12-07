@@ -357,6 +357,14 @@ inline void free_scratch(const MoeScratch& msc) {  // q8_a: the staging buffer's
                   static_cast<void*>(msc.down_buf), static_cast<void*>(msc.q8_a)})
     CK(cudaFree(p));
 }
+// A row as GGML block weights take it in 8 bits (FLYX_ACT_Q8, ops::round_q8): each value its integer times its
+// group's scale.
+inline void round_q8_row(double* row, int K) {
+  std::vector<int8_t> p(static_cast<size_t>(K));
+  std::vector<float> d(static_cast<size_t>(K / 32));
+  ops::round_q8(row, K, p.data(), d.data());
+  for (int i = 0; i < K; ++i) row[i] = double(p[size_t(i)]) * double(d[size_t(i / 32)]);
+}
 
 void test_gemm();
 void test_gemm_round();
@@ -372,6 +380,7 @@ void test_blocks_round_glu();
 void test_blocks_round_side();
 void test_attention(int hd, int rot, int nh, int nkv, int rows, int ctx, bool causal, double theta, int window = 0,
                     bool qk_norm = true);
+void test_attention_staged(int nh, int nkv, int ctx);
 void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, double theta, bool qk_norm = true);
 void test_attention_tree(int hd, int nh, int nkv, int ctx);
 void test_kv16_saturation();
@@ -448,5 +457,6 @@ void test_moe_prompt_fast();
 void test_moe_separate_gate_up();  // op_test_separate.cu
 void test_dspark();
 void test_gpt_oss();
+void test_gemma4();
 
 }  // namespace flyx::optest

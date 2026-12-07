@@ -10,10 +10,11 @@ token for token.
 
 1. [Qwen3.8-27B on consumer GPUs](#1-qwen38-27b-on-consumer-gpus): decode and prefill on four cards, `flyx bench` on six, coding at 262K context, needle recall, DFlash2 ring memory.
 2. [Inkling-2-Mini with DSpark on consumer GPUs](#2-inkling-2-mini-with-dspark-on-consumer-gpus): plain against DSpark decode, prefill, Windows startup.
-3. [Speculative drafters on the RTX PRO 6000](#3-speculative-drafters-on-the-rtx-pro-6000): DSpine, DFlash2, DFlash and MTP on Qwen3.8-27B and Qwen3-8B; EAGLE-4; against Tencent's and SGLang's implementations.
+3. [Speculative drafters on the RTX PRO 6000](#3-speculative-drafters-on-the-rtx-pro-6000): DSpine, DFlash2, DFlash and MTP on Qwen3.8-27B and Qwen3-8B; EAGLE-4; against Tencent's and SGLang's implementations; Gemma 4's assistants as stored or in NVFP4 (and on an H100).
 4. [gpt-oss-20b against llama.cpp, vLLM and SGLang](#4-gpt-oss-20b-against-llamacpp-vllm-and-sglang-rtx-pro-6000-rtx-5090): prefill, decode and accuracy for each activation format.
-5. [MiniCPM5-1B with DV](#5-minicpm5-1b-with-dv-rtx-5060-ti-8-gb): DV drafting from private drafter inputs.
-6. [Benchmarking tools in this repo](#6-benchmarking-tools-in-this-repo).
+5. [Gemma 4 against llama.cpp, vLLM and SGLang](#5-gemma-4-against-llamacpp-vllm-and-sglang-rtx-pro-6000): every size and format each engine serves, short prompts and a 200K-token one, plain and with Google's assistant.
+6. [MiniCPM5-1B with DV](#6-minicpm5-1b-with-dv-rtx-5060-ti-8-gb): DV drafting from private drafter inputs.
+7. [Benchmarking tools in this repo](#7-benchmarking-tools-in-this-repo).
 
 ---
 
@@ -291,7 +292,9 @@ flyx serve "$I" --drafter dspark --drafter-file "$S" --no-lookup --ctx 4096 --ho
 ## 3. Speculative drafters on the RTX PRO 6000
 
 Drafters on one RTX PRO 6000 Blackwell each: every drafted answer checked against plain decoding's, and DSpine and
-EAGLE-4 against their authors' own implementations in SGLang.
+EAGLE-4 against their authors' own implementations in SGLang. Gemma 4's assistants are measured here only as stored
+against NVFP4, on an H100 too; their answers against plain decoding's and their speed against the other engines are
+in [section 5](#5-gemma-4-against-llamacpp-vllm-and-sglang-rtx-pro-6000).
 
 ### Block drafters on Qwen3.8-27B and Qwen3-8B: DSpine, DFlash2, DFlash, MTP
 
@@ -461,6 +464,72 @@ nothing to learn the chain's acceptance from. flyx's plain decoding is SGLang's 
 spans (`kernels/gemm_decode.cu`): a block's warps read neighbouring 32-value spans of its rows instead of 16 streams a
 chunk apart, 24.6 -> 30.6 tok/s on this GPU (the 27B's decode GEMMs 1.1-1.35 -> 1.4-1.6 TB/s of 1.65 its copies reach).
 
+### Gemma 4's assistants: linears as stored or in NVFP4 (RTX PRO 6000, H100)
+
+Under `draft_weights=auto` the CUDA backend keeps the float linears of an MTP drafter on its target's K/V as stored
+where the drafter is 512 wide or narrower, and reads a wider one's in NVFP4, as MTP's (`loader/bind.cpp`,
+`resolve_draft_quant`). Gemma 4's E2B and E4B assistants are 256 wide, the 12B's and 31B's 1024; these runs decided
+the rule. One RTX PRO 6000 Blackwell Server Edition (96 GB) and one H100 80GB HBM3, both driver `620.70.06`, flyx
+built for each (`-DFLYX_CUDA_ARCHS=120-real` and `90-real`) with CUDA 13.4's `nvcc`; greedy, up to 256 new tokens a
+prompt, each prompt in a fresh session; the six sets of the block-drafter tables above (the same md5s; 174 prompts),
+the 12B and the 31B on GSM8K and chat. On each GPU every model and set ran four times in one container, as stored,
+NVFP4, NVFP4, as stored; a mode's two runs are counted together, and the four gave the same tokens.
+
+- **Models**: `unsloth/gemma-4-E2B-it-GGUF` (`0314792d`: `gemma-4-E2B-it-BF16.gguf`, `gemma-4-E2B-it-Q4_K_M.gguf`),
+  `unsloth/gemma-4-E4B-it-GGUF` (`bfc15c38`: `gemma-4-E4B-it-BF16.gguf`), `unsloth/gemma-4-12b-it-GGUF` (`fc034cff`:
+  `gemma-4-12b-it-BF16.gguf`), `unsloth/gemma-4-31B-it-GGUF` (`c1ac76e9`: `gemma-4-31B-it-Q8_0.gguf`).
+- **Assistants**, from their directories (bf16): `google/gemma-4-E2B-it-assistant` (`2d874ef7`) and
+  `google/gemma-4-E4B-it-assistant` (`8d0031ea`), their heads clustered; `google/gemma-4-12B-it-assistant`
+  (`3b0b0a4a`) and `google/gemma-4-31B-it-assistant` (`627c5ec1`), their heads picked from a 1-bit copy.
+
+```sh
+# M: the model's GGUF file; A: its assistant's directory; S: each set.  As stored (the 256-wide assistants under
+# auto), then in NVFP4.  The 1024-wide ones' as-stored runs: a build whose assistant block asks for its linears as
+# stored (float_weights EXACT in models/gemma4/assistant.cpp), which keeps the 1-bit head copy that auto makes and
+# draft_weights=exact leaves out.
+flyx bench M --prompts S -n 256 --json R.json --drafter mtp --drafter-file A --no-lookup
+flyx bench M --prompts S -n 256 --json R.json --drafter mtp --drafter-file A --no-lookup --backend-opt draft_weights=nvfp4
+```
+
+Decode `tok/s` (tokens a round); the faster of each GPU's pair in bold.
+
+| Model | set | RTX PRO 6000, as stored | NVFP4 | H100, as stored | NVFP4 |
+|---|---|---:|---:|---:|---:|
+| E2B `BF16` | GSM8K | **759.5 (4.63)** | 701.6 (4.18) | **713.8 (4.63)** | 661.6 (4.18) |
+| E2B `BF16` | MATH-500 | **749.5 (4.56)** | 690.1 (4.03) | **693.7 (4.57)** | 651.4 (3.96) |
+| E2B `BF16` | HumanEval | **776.4 (5.00)** | 758.5 (4.78) | **724.5 (4.98)** | 705.8 (4.73) |
+| E2B `BF16` | MBPP | **725.4 (4.39)** | 661.9 (3.85) | **670.0 (4.38)** | 620.2 (3.85) |
+| E2B `BF16` | MT-Bench | **426.6 (2.17)** | 412.2 (2.08) | **417.5 (2.12)** | 399.7 (2.02) |
+| E2B `BF16` | chat | **455.9 (2.36)** | 430.4 (2.17) | **442.2 (2.29)** | 416.7 (2.18) |
+| E2B `BF16` | all 6 | **623.5 (3.55)** | 586.9 (3.26) | **591.2 (3.50)** | 558.1 (3.22) |
+| E4B `BF16` | GSM8K | **529.3 (5.39)** | 498.9 (4.91) | **546.4 (5.37)** | 517.3 (4.84) |
+| E4B `BF16` | MATH-500 | **500.4 (5.02)** | 460.3 (4.44) | **519.0 (4.90)** | 473.7 (4.38) |
+| E4B `BF16` | HumanEval | **579.7 (6.24)** | 547.3 (5.71) | **591.5 (6.22)** | 553.6 (5.67) |
+| E4B `BF16` | MBPP | **494.0 (4.95)** | 463.9 (4.54) | **501.8 (4.85)** | 481.8 (4.46) |
+| E4B `BF16` | MT-Bench | **271.6 (2.37)** | 258.9 (2.24) | **298.0 (2.31)** | 284.8 (2.17) |
+| E4B `BF16` | chat | **296.8 (2.60)** | 280.0 (2.42) | **322.3 (2.55)** | 304.8 (2.37) |
+| E4B `BF16` | all 6 | **418.7 (3.98)** | 394.1 (3.67) | **441.4 (3.92)** | 416.5 (3.60) |
+| E2B `Q4_K_M` | GSM8K | **938.2 (4.34)** | 895.9 (4.00) | **835.6 (4.17)** | 796.8 (3.81) |
+| E2B `Q4_K_M` | MATH-500 | **918.2 (4.28)** | 866.8 (3.78) | **811.3 (4.02)** | 771.2 (3.59) |
+| E2B `Q4_K_M` | HumanEval | **933.5 (4.55)** | 893.8 (4.17) | **825.9 (4.29)** | 791.2 (4.06) |
+| E2B `Q4_K_M` | MBPP | **895.7 (4.17)** | 840.6 (3.66) | **787.0 (3.85)** | 757.6 (3.48) |
+| E2B `Q4_K_M` | MT-Bench | **570.8 (2.04)** | 557.0 (1.96) | **525.9 (1.90)** | 503.0 (1.78) |
+| E2B `Q4_K_M` | chat | **607.7 (2.30)** | 572.7 (2.08) | **540.6 (1.98)** | 521.6 (1.86) |
+| E2B `Q4_K_M` | all 6 | **791.6 (3.35)** | 754.4 (3.07) | **706.2 (3.08)** | 676.3 (2.85) |
+| 12B `BF16` | GSM8K | 275.7 (6.59) | **292.5 (6.68)** | 343.5 (6.38) | **350.4 (6.37)** |
+| 12B `BF16` | chat | 167.9 (3.44) | **173.1 (3.44)** | 217.2 (3.33) | **221.7 (3.34)** |
+| 31B `Q8_0` | GSM8K | 198.0 (7.14) | **206.0 (7.18)** | 262.0 (6.07) | **265.2 (6.05)** |
+| 31B `Q8_0` | chat | 121.6 (3.71) | **124.0 (3.70)** | 180.4 (3.50) | **181.1 (3.48)** |
+
+- NVFP4 costs the 256-wide assistants 8% of their tokens a round (all six sets together: E2B's 3.26 against 3.55 on
+  the RTX PRO 6000, E4B's 3.67 against 3.98; on the H100 3.22 against 3.50 and 3.60 against 3.92), while their
+  drafter weights take 0.01 GB of the GPU in NVFP4 against 0.02 as stored (the backend's report, `-v`). As stored
+  they are 2-10% faster on every set on both GPUs.
+- The 1024-wide assistants accept as many in NVFP4 (within 1.5% a round) from a fraction of the bytes (0.09 GB
+  against 0.31 for the 12B's, 0.11 against 0.40 for the 31B's): NVFP4 is as fast or faster on both sets on both
+  GPUs, 2-6% on the RTX PRO 6000 and 1-2% on the H100, where the 31B's chat is even (180.7 and 180.1 tok/s as
+  stored, 180.9 and 181.2 in NVFP4).
+
 ---
 
 ## 4. gpt-oss-20b against llama.cpp, vLLM and SGLang (RTX PRO 6000, RTX 5090)
@@ -597,7 +666,222 @@ faster than SGLang; at 128K tokens each 19-27% faster.
 
 ---
 
-## 5. MiniCPM5-1B with DV (RTX 5060 Ti 8 GB)
+## 5. Gemma 4 against llama.cpp, vLLM and SGLang (RTX PRO 6000)
+
+An RTX PRO 6000 Blackwell Server Edition in the cloud for each run (96 GB, driver `620.70.06`); flyx built with
+`cmake --preset dev -DFLYX_CUDA_ARCHS=120-real -DFLYX_STATIC_RUNTIME=ON -DFLYX_CUDA_LINEINFO=OFF`, CUDA 13.4's
+`nvcc` and GCC 13.3, one build for every row; greedy, up to 512 new tokens a prompt, each prompt
+alone and in a fresh session, section 3's six prompt sets (the same md5s; 174 prompts), the chat template as flyx
+renders it, every engine fed the same token ids (`bench/ab/server_bench.py` replays flyx's records). Each engine on
+the formats it serves:
+
+- **llama.cpp** (`8e23278c`, CUDA 13.4; `llama-server -ngl 999 -c 8192 -np 1 -fa on`) and **flyx**: unsloth's GGUFs,
+  `unsloth/gemma-4-E2B-it-GGUF` (`0314792d`), `unsloth/gemma-4-E4B-it-GGUF` (`bfc15c38`),
+  `unsloth/gemma-4-12b-it-GGUF` (`fc034cff`) and `unsloth/gemma-4-31B-it-GGUF` (`c1ac76e9`) in `BF16`, `Q8_0` and
+  `Q4_K_M`, `unsloth/gemma-4-26B-A4B-it-GGUF` (`c099eb48`) in `BF16`, `Q8_0`, `UD-Q4_K_M` and `MXFP4_MOE`, and
+  `nvidia/Gemma-4-26B-A4B-NVFP4` (`a19cfe00`) as llama.cpp's converter writes it (GGML `NVFP4` experts; attention and
+  the MLP beside the experts bf16). llama.cpp's assistant: the same repositories' `MTP/mtp-*-BF16.gguf`
+  (`-md D --spec-type draft-mtp --spec-draft-n-max N`, N 4 and 8).
+- **vLLM** 0.34.0 and **SGLang** 0.5.23: Google's checkpoints in BF16 (`google/gemma-4-E2B-it` at `4adf1574`,
+  `google/gemma-4-E4B-it` at `4ecc2ba6`, `google/gemma-4-12B-it` at `43c9d014`, `google/gemma-4-26B-A4B-it` at
+  `4d7ae498`, `google/gemma-4-31B-it` at `842da379`) and NVIDIA's in NVFP4 (`nvidia/Gemma-4-26B-A4B-NVFP4` as above,
+  SGLang's experts on `--moe-runner-backend flashinfer_cutlass`; `nvidia/Gemma-4-31B-IT-NVFP4` at `4135a98a`, NVFP4
+  MLPs, bf16 attention). With the assistant: vLLM's `--speculative-config` of 4 and 7 tokens, SGLang's `NEXTN` (which
+  it runs as `FROZEN_KV_MTP`) of 3 and 6 steps.
+- **Assistants**: Google's, `google/gemma-4-E2B-it-assistant` (`2d874ef7`), `google/gemma-4-E4B-it-assistant`
+  (`8d0031ea`), `google/gemma-4-12B-it-assistant` (`3b0b0a4a`), `google/gemma-4-26B-A4B-it-assistant` (`6e5aaaf4`)
+  and `google/gemma-4-31B-it-assistant` (`627c5ec1`), which flyx, vLLM and SGLang read from their directories. flyx
+  runs NVIDIA's 31B converted (`python/convert`, `.flyx`) and its 26B-A4B as the GGUF above.
+
+Prefill: flyx's `prefill_ms` (in the process), the others' time to the first streamed token over HTTP; GSM8K's first
+prompt, every engine's first, left out. Decode: the tokens after the first over the time from the first to the last.
+flyx's rounds with the assistant run without prompt lookup (`--no-lookup`), as the others' do; its default adds it
+(the second table's last column). flyx's lead: how much faster flyx is than the quickest other engine of its format.
+Every flyx record with the assistant, with prompt lookup and without, gives its plain record's tokens, token for
+token (216 of 216).
+
+Decode, tok/s (the mean of the six sets):
+
+| model | format | flyx | llama.cpp | vLLM | SGLang | flyx's lead |
+|---|---|---|---|---|---|---|
+| E2B | BF16 | 241.1 | 215.7 | 220.4 | 204.3 | +9% |
+| E2B | Q8_0 | 347.5 | 292.6 | - | - | +19% |
+| E2B | Q4_K_M | 413.5 | 361.0 | - | - | +15% |
+| E4B | BF16 | 135.1 | 122.2 | 121.9 | 113.0 | +11% |
+| E4B | Q8_0 | 205.1 | 181.0 | - | - | +13% |
+| E4B | Q4_K_M | 273.9 | 231.3 | - | - | +18% |
+| 12B | BF16 | 59.7 | 55.7 | 55.4 | 55.6 | +7% |
+| 12B | Q8_0 | 100.9 | 94.0 | - | - | +7% |
+| 12B | Q4_K_M | 157.6 | 140.5 | - | - | +12% |
+| 26B-A4B | BF16 | 149.9 | 133.9 | 143.7 | 142.8 | +4% |
+| 26B-A4B | Q8_0 | 242.0 | 198.3 | - | - | +22% |
+| 26B-A4B | UD-Q4_K_M | 270.3 | 213.5 | - | - | +27% |
+| 26B-A4B | MXFP4_MOE | 265.6 | 210.3 | - | - | +26% |
+| 26B-A4B | NVFP4 | 188.5 | 171.4 | 148.3 | 157.3 | +10% |
+| 31B | BF16 | 23.7 | 23.2 | 22.8 | 22.9 | +2% |
+| 31B | Q8_0 | 41.6 | 41.1 | - | - | +1% |
+| 31B | Q4_K_M | 66.5 | 66.1 | - | - | +1% |
+| 31B | NVFP4 | 41.2 | - | 34.3 | 40.6 | +2% |
+
+With the assistant, tok/s (the mean of the six sets; flyx's tokens a round, and each engine's draft length, the faster
+of its two, in brackets):
+
+| model | format | flyx | llama.cpp | vLLM | SGLang | flyx's lead | flyx with lookup |
+|---|---|---|---|---|---|---|---|
+| E2B | BF16 | 643.0 (3.84) | 349.4 (8) | 629.3 (7) | 324.5 (6) | +2% | 649.0 |
+| E2B | Q8_0 | 743.1 (3.65) | 430.8 (4) | - | - | +72% | 743.1 |
+| E2B | Q4_K_M | 802.3 (3.65) | 461.3 (4) | - | - | +74% | 798.1 |
+| E4B | BF16 | 457.0 (4.48) | 285.3 (8) | 427.6 (7) | 245.7 (6) | +7% | 456.3 |
+| E4B | Q8_0 | 548.8 (4.37) | 359.7 (4) | - | - | +53% | 549.3 |
+| E4B | Q4_K_M | 633.8 (4.16) | 416.8 (4) | - | - | +52% | 634.6 |
+| 12B | BF16 | 254.0 (5.59) | 190.7 (8) | 206.7 (7) | 156.2 (6) | +23% | 260.6 |
+| 12B | Q8_0 | 357.5 (5.36) | 246.2 (8) | - | - | +45% | 365.8 |
+| 12B | Q4_K_M | 481.0 (5.18) | 318.8 (8) | - | - | +51% | 488.4 |
+| 26B-A4B | BF16 | 313.1 (5.00) | 250.2 (8) | 292.5 (7) | 226.3 (6) | +7% | 314.9 |
+| 26B-A4B | Q8_0 | 493.0 (4.94) | 329.3 (4) | - | - | +50% | 497.1 |
+| 26B-A4B | UD-Q4_K_M | 574.0 (4.97) | 362.4 (4) | - | - | +58% | 578.1 |
+| 26B-A4B | MXFP4_MOE | 566.5 (4.96) | 365.5 (4) | - | - | +55% | 572.2 |
+| 26B-A4B | NVFP4 | 508.3 (5.20) | 315.8 (4) | 355.9 (7) | 298.1 (6) | +43% | 516.4 |
+| 31B | BF16 | 121.2 (6.26) | 100.6 (8) | 105.3 (7) | 85.0 (6) | +15% | 121.7 |
+| 31B | Q8_0 | 180.6 (6.09) | 152.6 (8) | - | - | +18% | 180.1 |
+| 31B | Q4_K_M | 245.5 (5.86) | 211.0 (8) | - | - | +16% | 245.2 |
+| 31B | NVFP4 | 185.7 (6.05) | - | 149.2 (7) | 135.8 (6) | +24% | 186.8 |
+
+Prefill, ms a prompt (the mean of the six sets):
+
+| model | format | flyx | llama.cpp | vLLM | SGLang | flyx's lead |
+|---|---|---|---|---|---|---|
+| E2B | BF16 | 7.9 | 17.2 | 13.3 | 24.9 | +69% |
+| E2B | Q8_0 | 7.7 | 17.8 | - | - | +132% |
+| E2B | Q4_K_M | 8.7 | 17.8 | - | - | +104% |
+| E4B | BF16 | 12.0 | 34.9 | 19.2 | 28.8 | +61% |
+| E4B | Q8_0 | 11.9 | 24.6 | - | - | +107% |
+| E4B | Q4_K_M | 12.6 | 23.3 | - | - | +85% |
+| 12B | BF16 | 22.7 | 70.1 | 36.8 | 38.4 | +62% |
+| 12B | Q8_0 | 23.0 | 58.7 | - | - | +156% |
+| 12B | Q4_K_M | 25.4 | 56.4 | - | - | +122% |
+| 26B-A4B | BF16 | 26.8 | 66.3 | 34.0 | 36.0 | +27% |
+| 26B-A4B | Q8_0 | 25.4 | 47.9 | - | - | +89% |
+| 26B-A4B | UD-Q4_K_M | 18.9 | 45.6 | - | - | +142% |
+| 26B-A4B | MXFP4_MOE | 17.0 | 52.6 | - | - | +210% |
+| 26B-A4B | NVFP4 | 15.1 | 46.5 | 21.8 | 33.9 | +44% |
+| 31B | BF16 | 52.9 | 157.9 | 83.4 | 86.6 | +58% |
+| 31B | Q8_0 | 49.5 | 126.2 | - | - | +155% |
+| 31B | Q4_K_M | 56.0 | 128.7 | - | - | +130% |
+| 31B | NVFP4 | 40.3 | - | 55.8 | 66.4 | +39% |
+
+flyx is faster than every other engine of its format in every row, and on every set of every row but three with the
+assistant (below):
+
+- **Decode, plain**: 1-27% faster. `BF16` 2-11% (31B 23.7 tok/s against llama.cpp's 23.2; E4B 135.1 against
+  llama.cpp's 122.2), `Q8_0` 1-22% (31B 41.6 against 41.1; 26B-A4B 242.0 against 198.3), `Q4_K_M` 1-27% (31B 66.5
+  against 66.1; 26B-A4B `UD-Q4_K_M` 270.3 against 213.5), `MXFP4_MOE` 26% (265.6 against 210.3), `NVFP4` 2-10% (31B
+  41.2 against SGLang's 40.6; 26B-A4B 188.5 against llama.cpp's 171.4).
+- **With the assistant**: 2-74% faster. `BF16` 2-23% (E2B 643.0 tok/s against vLLM's 629.3 at 7 drafts; 12B 254.0
+  against vLLM's 206.7), `Q8_0` 18-72% (31B 180.6 against llama.cpp's 152.6 at 8; E2B 743.1 against 430.8 at 4),
+  `Q4_K_M` 16-74% (31B 245.5 against 211.0; E2B 802.3 against 461.3), `MXFP4_MOE` 55% (566.5 against 365.5),
+  `NVFP4` 24-43% (31B 185.7 against vLLM's 149.2; 26B-A4B 508.3 against vLLM's 355.9). Tokens a round: E2B 3.65-3.84,
+  E4B 4.16-4.48, 12B 5.18-5.59, 26B-A4B 4.94-5.20, 31B 5.86-6.26. Prompt lookup on top adds 1.6-2.6% on the 12B,
+  0.6-1.6% on 26B-A4B and -0.5 to +0.9% elsewhere.
+- **Prefill**: 27-210% faster. `BF16` 27-69% (26B-A4B 26.8 ms against vLLM's 34.0; E2B 7.9 against 13.3), `Q8_0`
+  89-156% (26B-A4B 25.4 against llama.cpp's 47.9; 12B 23.0 against 58.7), `Q4_K_M` 85-142% (E4B 12.6 against 23.3;
+  26B-A4B `UD-Q4_K_M` 18.9 against 45.6), `MXFP4_MOE` 210% (17.0 against 52.6), `NVFP4` 39-44% (31B 40.3 against
+  vLLM's 55.8; 26B-A4B 15.1 against 21.8).
+
+The thinnest margins are the 31B's plain decode, 1-2% in every format and 0.1% at the least (`Q4_K_M` on HumanEval,
+66.3 tok/s against llama.cpp's 66.2): a token of plain decoding reads all of the 31B's weights, 61.4 GB in `BF16`
+(1.46 TB/s at 23.7 tok/s, of the GPU's 1.8), so every engine's decode sits near the same memory bound. With the
+assistant vLLM's 7 drafts are faster on three sets, by 0.7-1.9%: E2B `BF16` on MBPP (753.8 tok/s against flyx's
+739.5) and on GSM8K (752.5 against 747.1), and 26B-A4B `BF16` on HumanEval (360.0 against 356.3). Run twice more on
+each of the three in one container, the same flyx build gave 762.5 and 763.2 tok/s, 771.7 and 771.4, and 365.9 and
+367.1, each run with the table's tokens.
+
+### Long prompts
+
+`bench/prompts/make_coding_prompt.py`'s coding prompt, a passphrase at half its depth: 199,971 of Gemma 4's tokens,
+and for E2B and E4B, whose context is 128K, 119,973; greedy, 512 new tokens. flyx `--ctx 204800` (E2B and E4B:
+`122880`), llama.cpp `-c` the same, vLLM `--max-model-len 210000` (`130000`), SGLang `--context-length 210000`
+(`130000`) with `--mem-fraction-static 0.93` (E2B and E4B: 0.85); with the assistant llama.cpp's 4 drafts, vLLM's 4
+tokens and SGLang's 3 steps. Prefill in seconds. Every flyx record with the assistant gives its plain record's tokens
+(36 of 36). The empty cells: llama.cpp has no `NVFP4` 31B; the 12B's long runs of vLLM and SGLang took unsloth's
+upload of its checkpoint (`unsloth/gemma-4-12b-it` at `55cdba07`), which SGLang did not load (its vision config has
+no `model_patch_size`); SGLang's K/V pool held 40,728 tokens on the 31B (`BF16`) and 162,632 on its `NVFP4`
+checkpoint, and it refused the prompt; vLLM's 31B `BF16` (at `--gpu-memory-utilization 0.97 --max-num-seqs 1`) did
+not start with its assistant, its K/V for 210,000 tokens 29.36 GiB with 28.88 free.
+
+| model | format | prefill s: flyx | llama.cpp | vLLM | SGLang | decode tok/s: flyx | llama.cpp | vLLM | SGLang | with the assistant: flyx | llama.cpp | vLLM | SGLang |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| E2B | BF16 | 2.5 | 4.1 | 12.0 | 16.3 | 179.0 | 159.1 | 144.9 | 43.6 | 828.1 | 269.9 | 308.1 | 17.6 |
+| E2B | Q8_0 | 2.5 | 5.0 | - | - | 238.0 | 198.1 | - | - | 397.0 | 285.1 | - | - |
+| E2B | Q4_K_M | 2.8 | 4.5 | - | - | 269.4 | 232.4 | - | - | 505.8 | 228.3 | - | - |
+| E4B | BF16 | 4.7 | 7.2 | 13.4 | 18.9 | 99.9 | 92.6 | 84.8 | 38.1 | 237.6 | 133.7 | 194.4 | 11.6 |
+| E4B | Q8_0 | 4.3 | 7.8 | - | - | 137.9 | 123.4 | - | - | 284.1 | 156.5 | - | - |
+| E4B | Q4_K_M | 5.5 | 8.0 | - | - | 167.3 | 145.6 | - | - | 378.6 | 200.5 | - | - |
+| 12B | BF16 | 39.2 | 53.0 | 73.9 | - | 51.6 | 49.1 | 44.7 | - | 155.0 | 94.3 | 115.0 | - |
+| 12B | Q8_0 | 35.1 | 56.5 | - | - | 80.0 | 75.0 | - | - | 198.7 | 126.4 | - | - |
+| 12B | Q4_K_M | 44.2 | 57.2 | - | - | 111.1 | 102.7 | - | - | 251.0 | 140.1 | - | - |
+| 26B-A4B | BF16 | 20.8 | 54.7 | 43.8 | 67.0 | 104.9 | 94.6 | 92.5 | 35.8 | 197.2 | 129.6 | 150.7 | 11.7 |
+| 26B-A4B | Q8_0 | 25.9 | 37.8 | - | - | 142.9 | 122.3 | - | - | 285.8 | 139.3 | - | - |
+| 26B-A4B | UD-Q4_K_M | 22.3 | 37.1 | - | - | 151.5 | 128.8 | - | - | 294.3 | 129.9 | - | - |
+| 26B-A4B | MXFP4_MOE | 20.7 | 36.5 | - | - | 150.9 | 126.5 | - | - | 286.4 | 139.5 | - | - |
+| 26B-A4B | NVFP4 | 24.6 | 34.5 | 25.9 | 34.1 | 122.1 | 111.6 | 113.8 | 50.7 | 290.0 | 135.4 | 245.6 | 25.0 |
+| 31B | BF16 | 100.7 | 174.5 | 183.3 | - | 18.7 | 18.3 | 17.6 | - | 66.1 | 51.7 | - | - |
+| 31B | Q8_0 | 93.5 | 183.3 | - | - | 28.2 | 27.8 | - | - | 95.1 | 75.3 | - | - |
+| 31B | Q4_K_M | 113.5 | 184.3 | - | - | 37.7 | 36.9 | - | - | 110.5 | 84.5 | - | - |
+| 31B | NVFP4 | 78.0 | - | 96.8 | - | 28.0 | - | 27.3 | - | 90.4 | - | 81.6 | - |
+
+flyx is faster than every other engine of its format in every row:
+
+- **Prefill**: 6-110% faster. `BF16` 35-110% (12B 39.2 s against llama.cpp's 53.0; 26B-A4B 20.8 s against vLLM's
+  43.8), `Q8_0` 46-98% (26B-A4B 25.9 s against llama.cpp's 37.8; E2B 2.5 s against 5.0), `Q4_K_M` 29-66% (12B 44.2 s
+  against 57.2; 26B-A4B `UD-Q4_K_M` 22.3 s against 37.1), `MXFP4_MOE` 76% (20.7 s against 36.5), `NVFP4` 6-24%
+  (26B-A4B 24.6 s against vLLM's 25.9; 31B 78.0 s against vLLM's 96.8).
+- **Decode, plain**: 1-20% faster. `BF16` 2-12% (31B 18.7 tok/s against llama.cpp's 18.3; E2B 179.0 against 159.1),
+  `Q8_0` 1-20% (31B 28.2 against 27.8; E2B 238.0 against 198.1), `Q4_K_M` 2-18% (31B 37.7 against 36.9; 26B-A4B
+  `UD-Q4_K_M` 151.5 against 128.8), `MXFP4_MOE` 19% (150.9 against 126.5), `NVFP4` 2-7% (31B 28.0 against vLLM's
+  27.3; 26B-A4B 122.1 against vLLM's 113.8).
+- **With the assistant**: 11-169% faster. `BF16` 22-169% (E4B 237.6 tok/s against vLLM's 194.4 at 4 drafts; E2B
+  828.1 against vLLM's 308.1), `Q8_0` 26-105% (31B 95.1 against llama.cpp's 75.3; 26B-A4B 285.8 against 139.3),
+  `Q4_K_M` 31-126% (31B 110.5 against 84.5; 26B-A4B `UD-Q4_K_M` 294.3 against 129.9), `MXFP4_MOE` 105% (286.4
+  against 139.5), `NVFP4` 11-18% (31B 90.4 against vLLM's 81.6; 26B-A4B 290.0 against vLLM's 245.6). Tokens a
+  round 2.62-5.06 but on E2B `BF16`, whose reply (flyx's and llama.cpp's alike) ends in a loop of `, int`: 9.46
+  tokens a round there, where the others' drafts hold a round to 5 tokens at most; without that row the widest
+  margin is 26B-A4B `UD-Q4_K_M`'s 126%. Prompt lookup on top moves these by -4.8 to +2.2%, but E2B `BF16`'s loop by
+  +33% (1101.8 tok/s).
+
+The thinnest margins: the 31B's decode in every format (1-2%), as with short prompts, and 26B-A4B `NVFP4`'s prefill
+against vLLM, which serves NVIDIA's checkpoint (+6%: 24.6 s against 25.9). Every reply finds the passphrase: flyx's
+54, plain and with the assistant, and the other engines' 55.
+
+```sh
+# flyx (M: a GGUF above or the .flyx; A: the model's assistant directory; S: each set of section 3's sets/)
+PYTHONPATH=python/convert python -m flyx_convert --model Gemma-4-31B-IT-NVFP4 -o gemma-4-31B-it-nvfp4.flyx
+flyx bench M --prompts S -n 512 --no-spec --json flyx_S.json
+flyx bench M --prompts S -n 512 --drafter mtp --drafter-file A --no-lookup --json flyx_mtp_S.json
+flyx bench M --prompts S -n 512 --drafter mtp --drafter-file A --json flyx_lookup_S.json
+# the long prompt (E2B and E4B: --tokens 120000, then --ctx 122880), each of the three runs above on it
+python -I bench/prompts/make_coding_prompt.py --flyx flyx --model gemma-4-E2B-it-Q4_K_M.gguf --tokens 200000 \
+  -o long200k.txt
+python -I -c 'import json, sys; t = open(sys.argv[1], encoding="utf-8").read()
+print(json.dumps({"messages": [{"role": "user", "content": t}]}))' long200k.txt > long200k.jsonl
+flyx bench M --prompts long200k.jsonl -n 512 --no-spec --ctx 204800 --json flyx_long.json
+# the others, each server up alone on the GPU, the flyx record's prompts token for token (D: the GGUF repository's
+# MTP/mtp-*-BF16.gguf; NVIDIA's 26B-A4B through llama.cpp's converter)
+python convert_hf_to_gguf.py Gemma-4-26B-A4B-NVFP4 --outfile gemma-4-26B-A4B-it-NVFP4.gguf --outtype bf16
+llama-server -m M -ngl 999 -c 8192 -np 1 -fa on --port 8080 [-md D --spec-type draft-mtp --spec-draft-n-max 8]
+python -I bench/ab/server_bench.py flyx_S.json --api llamacpp --json llamacpp_S.json
+vllm serve google/gemma-4-12B-it --served-model-name gemma --max-model-len 8192 --gpu-memory-utilization 0.90 \
+  [--speculative-config '{"model": "google/gemma-4-12B-it-assistant", "num_speculative_tokens": 7}']
+python -I bench/ab/server_bench.py flyx_S.json --api vllm --model gemma --json vllm_S.json
+python -m sglang.launch_server --model-path google/gemma-4-12B-it --context-length 8192 --mem-fraction-static 0.85 \
+  [--speculative-algorithm NEXTN --speculative-draft-model-path google/gemma-4-12B-it-assistant \
+   --speculative-num-steps 6 --speculative-eagle-topk 1 --speculative-num-draft-tokens 7]
+python -I bench/ab/server_bench.py flyx_S.json --api sglang --json sglang_S.json
+```
+
+---
+
+## 6. MiniCPM5-1B with DV (RTX 5060 Ti 8 GB)
 
 Hardware: RTX 5060 Ti 8 GB, driver `610.88`, CUDA `13.5`, Windows 11 (native, MSVC), the desktop holding about 3.3 GB of the GPU. Model: `openbmb/MiniCPM5-1B` in BF16, its DV files made from bifill-dv's checkpoints on Hugging Face (`panmz/bifill-dv`, a private repository: without access to it the DV rows below cannot be reproduced; [models](models.md) has the commands, [DV](design/dv.md#the-description-and-the-file-abi-42) the files), binary16 K/V (`--kv 16`). Prompts: GSM8K's first 100 test questions as bifill-dv prompts them (`gsm8k_test.jsonl`, made from the public `openai/gsm8k` as below; the instruction below after each), greedy, at most 512 new tokens. Every DV run generates plain decoding's tokens for all 100 (`tests/e2e/check_dv.py`).
 
@@ -652,7 +936,7 @@ done
 
 ---
 
-## 6. Benchmarking tools in this repo
+## 7. Benchmarking tools in this repo
 
 | Tool | Purpose & Command |
 |---|---|
@@ -663,11 +947,11 @@ done
 | `bench/tiers/run_tiers.sh` + `bench/tiers/tiers_table.py` | One model's quantization tiers against its drafters on those workloads: decode speed, size, peak VRAM, KL against the unquantized model, every drafted text checked against plain decoding; every tier and drafter loaded on a real card of each size, with a display and headless, at each RAM size (`--vram-reserve`; `--ram-reserve` with `--kv-ram auto`, so that K/V and streamed layers share half of it) for the context it gets and timed there (flyx streams layers from RAM to hold a context the card cannot), and two tiers to offer per card, drafted at 100 tok/s or faster (the best KL with 32K of context, the best with the model's own), several models' merged into one card table by perplexity; the recommended tiers packed with their drafters in order (`flyx pack`), checked to decode as their GGUFs do and to load on a real card as measured, and the repository's `flyx-tiers.json` that `flyx run` picks a card's tier by. A configuration file per model (`bench/tiers/models/`); the steps and checks are [`bench/tiers/README.md`](../bench/tiers/README.md). |
 | `bench/prompts/` | Fixed prefill prompt fixtures (`p512.txt`, `long.txt`, `prompt_6k.txt`), and the long chat prompts and the prompt sets DV is measured on. |
 | `bench/replay/agent_replay.py` | Multi-turn tool-using OpenAI replay measuring recomputed prompt tokens and TTFT p50/p95. |
-| `cuda_bench` | Kernel microbenchmarks (`gemm`, `skinny`, `planes`, `planes4`, `fp4`, `decode`, `tc`, `tcg`, `w4a4`, `w12`, `place`, `pick`, `gdn`, `attn`, `flash`, `mlp`, `blocks`, `q8runs`, `rounds`, `moe`, `moe_pass`, `route`, `moe_prefill`, `strata`, `mma`, `host_read`, `graphs`; `cuda_bench tcg [ROWS...]`: the prefill GEMM's configurations on Gemma 4's dense shapes at a short prompt's rows; `cuda_bench moe_prefill [gptoss\|q8_0\|mxfp4\|bf16] [ROWS...]`: experts in prefill passes, an activation fused, Gemma 4 26B-A4B's shapes (SiTU) and gpt-oss-20b's (its clamped SwiGLU); `cuda_bench place KMAX [w12:\|unlisted:]NxK...`: the 1..16-row GEMMs at 8 placements of a session's scratch, with the driver's shared memory carveout and with `skinny_l1`, the one the table's rule gives marked; `unlisted:` as a shape no table lists; `w12:` an output head in W12, in every configuration the build compiled, the table's marked) and tuning table generator (`cuda_bench tune [FAMILIES] [FILE.gguf...] [[w12:]NxK...]`; NxK: a model's bf16 GEMMs alone, w12:NxK its output head in W12, for a table that inherits the rest). |
+| `cuda_bench` | Kernel microbenchmarks (`gemm`, `skinny`, `planes`, `planes4`, `fp4`, `decode`, `tc`, `tcg`, `w4a4`, `w12`, `place`, `pick`, `gdn`, `attn`, `flash`, `mlp`, `blocks`, `q8runs`, `rounds`, `moe`, `moe_pass`, `route`, `moe_prefill`, `strata`, `mma`, `host_read`, `graphs`; `cuda_bench tcg [ROWS...]`: the prefill GEMM's configurations on Gemma 4's dense shapes at a short prompt's rows; `cuda_bench moe_prefill [gptoss\|q8_0\|mxfp4\|bf16] [ROWS...]`: experts in prefill passes, each model's activation fused, Gemma 4 26B-A4B's and gpt-oss-20b's; `cuda_bench place KMAX [w12:\|unlisted:]NxK...`: the 1..16-row GEMMs at 8 placements of a session's scratch, with the driver's shared memory carveout and with `skinny_l1`, the one the table's rule gives marked; `unlisted:` as a shape no table lists; `w12:` an output head in W12, in every configuration the build compiled, the table's marked) and tuning table generator (`cuda_bench tune [FAMILIES] [FILE.gguf...] [[w12:]NxK...]`; NxK: a model's bf16 GEMMs alone, w12:NxK its output head in W12, for a table that inherits the rest). |
 | `tree_bench` | Speculative tree verification latency and acceptance: `tree_bench MODEL [--ctx-at P] [--widths 1,15,31,63] [--drafted T]` (every width timed from the same context; trees of up to 63 drafts where the backend lowers them). |
 | `flyx bench --prompts` | A prompt set (`{"question"}`, `{"messages"}` or `{"ids"}` a line), every prompt's tokens and rounds in the `--json` record: `flyx bench MODEL --prompts FILE.jsonl [--suffix S] [--limit N] --json OUT.json`; `tests/e2e/check_dv.py` scores and compares such records. |
 | `bench/ab/paired_records.sh`, `bench/ab/summarize_records.py`, `bench/ab/same_runs.py` | Two builds' `flyx bench --prompts` runs in turns (waiting for a quiet GPU), their medians, and whether two runs give the same answers and rounds. |
-| `bench/ab/server_bench.py` | A `flyx bench --prompts` record's prompts, token for token, through an SGLang, vLLM or llama.cpp server: its decode tok/s as flyx counts it, its time to the first token, its tokens a round (SGLang's), and how many answers are the record's (sections 3 and 4). |
+| `bench/ab/server_bench.py` | A `flyx bench --prompts` record's prompts, token for token, through an SGLang, vLLM or llama.cpp server: its decode tok/s as flyx counts it, its time to the first token, its tokens a round (SGLang's), and how many answers are the record's (sections 3, 4 and 5). |
 | `bench/replay/dv_choice` | DV's per-round choice replayed on recorded rounds (`bench/replay/dv_traces/`), each constant set otherwise: `python -I bench/replay/dv_choice.py table BUILD/bin/dv_choice`. |
 | `bench/trace/dv_round_kernels.py` | Where a DV round's time goes, from an `nsys` trace of DV's rounds with graphs off. |
 | `bench/trace/` | CUPTI kernel timeline analysis (`gaps.py`, `layer_times.py`, `per_matrix.py`, `prefill_kinds.py`). |

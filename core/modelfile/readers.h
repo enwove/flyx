@@ -118,10 +118,12 @@ bool read_gguf(std::vector<std::unique_ptr<os::MappedFile>>* maps, const std::st
                ModelFile::Contents* out, std::string* err, bool need_tokenizer = true,
                const PathAllowFn& allow_path = {}, const std::vector<std::string>& shards = {});
 
-// A block drafter as published (drafter_dir.cpp): a directory with its config.json and *.safetensors,
-// read with its original tensor names and configuration.  The shards stay mapped in `maps`.
+// A drafter as published (drafter_dir.cpp): a directory with its config.json and *.safetensors, read with its
+// original tensor names and configuration, its header's "draft" kind the one its config names (Gemma 4's assistant:
+// "gemma4_mtp").  The shards stay mapped in `maps`.
 bool is_drafter_dir(const std::string& path, const PathAllowFn& allow_path = {});
-// The drafter kind named by config.json, or an empty string for an unknown architecture.
+// --drafter's word for the drafter config.json names (Gemma 4's assistant: "mtp"), or an empty string for an unknown
+// architecture.
 std::string drafter_dir_kind(const std::string& dir, const PathAllowFn& allow_path = {});
 // The drafter kind from a .flyx header, or an empty string when it holds none.
 std::string flyx_draft_kind(const std::string& path);

@@ -833,12 +833,12 @@ void test_blocks_round_stacks() {
   CK(cudaFree(dy));
 }
 
-// A round's SwiGLU in its gate|up GEMM (Launch::glu): the 8-bit rows swiglu_split leaves, bit for bit (integers,
-// scales, sums), and the gate|up rows as without it, from every dp4a configuration compiled with a SwiGLU that holds
+// A round's GLU in its gate|up GEMM (Launch::glu): the 8-bit rows swiglu_split leaves, bit for bit (integers,
+// scales, sums), and the gate|up rows as without it, from every dp4a configuration compiled with the GLU that holds
 // the round's rows, the gate and up of one type (one run, one launch) or of two (a launch each); and as the engine
 // runs it where gemm_blocks_round_glu_takes says it can.
 void test_blocks_round_glu() {
-  std::printf("GGML block weights, a round's SwiGLU in its gate|up GEMM\n");
+  std::printf("GGML block weights, a round's GLU in its gate|up GEMM\n");
   seed("blocks round glu");
   int dev_id = 0, sm_count = 0;
   CK(cudaGetDevice(&dev_id));
@@ -897,43 +897,46 @@ void test_blocks_round_glu() {
     const std::string tag = std::string(bg.name) + (n == 1 ? " gate|up: " : std::string(" gate, ") + bu.name + " up: ");
     bool same = true;
     int ran = 0, engine = 0;
-    for (int rows : {1, 2, 3, 4}) {
-      start(rows, I);
-      gemm_blocks_staged_runs(W, n, K, dy, ld, rows, false, TL);
-      swiglu_split(dy, ld, I, rows, TL, true);
-      CK(cudaGetLastError());
-      const Bytes want = read(sc.q8, sc.q8_scale, sc.q8_sums, rows, I);
-      const RoundGlu glu{dy, ld, I};
-      Launch L = TL;
-      L.glu = &glu;
-      for (int c = 0; c < kBlocksRoundConfigCount; ++c) {
-        const BlocksRoundConfig& k = kBlocksRoundConfigs[c];
-        if (rows > k.rows || k.rows > 4 || k.parts != 1 || k.staged == 2) continue;
-        const bool compiled = n == 1 ? gemm_blocks_round_glu_compiled(W[0].dtype, c)
-                                     : (gemm_blocks_round_cfg_compiled(W[0].dtype, c) &&
-                                        gemm_blocks_round_glu_compiled(W[1].dtype, c));
-        if (!compiled) continue;
+    for (const int act : {FLYX_MOE_SWIGLU, FLYX_MOE_GELU_TANH}) {
+      for (int rows : {1, 2, 3, 4}) {
         start(rows, I);
-        for (int r = 0, n0 = 0; r < n; n0 += W[r].rows, ++r)
-          gemm_blocks_round_q8_cfg(c, W[r], K, dy + n0, ld, rows, false, L);
+        gemm_blocks_staged_runs(W, n, K, dy, ld, rows, false, TL);
+        swiglu_split(dy, ld, I, rows, TL, true, nullptr, {}, act);
         CK(cudaGetLastError());
-        ++ran;
-        const bool ok = read(sc.q8_glu, sc.q8_glu_scale, sc.q8_glu_sums, rows, I) == want;
-        if (!ok && same) std::printf("  (first difference: %d rows, configuration %d)\n", rows, c);
-        same = same && ok;
-      }
-      if (gemm_blocks_round_glu_takes(W, n, rows, I, TL)) {
-        start(rows, I);
-        gemm_blocks_staged_runs(W, n, K, dy, ld, rows, false, L);
-        CK(cudaGetLastError());
-        ++engine;
-        const bool ok = read(sc.q8_glu, sc.q8_glu_scale, sc.q8_glu_sums, rows, I) == want;
-        if (!ok && same) std::printf("  (first difference: %d rows, as the engine runs it)\n", rows);
-        same = same && ok;
+        const Bytes want = read(sc.q8, sc.q8_scale, sc.q8_sums, rows, I);
+        const RoundGlu glu{dy, ld, I, act};
+        Launch L = TL;
+        L.glu = &glu;
+        for (int c = 0; c < kBlocksRoundConfigCount; ++c) {
+          const BlocksRoundConfig& k = kBlocksRoundConfigs[c];
+          if (rows > k.rows || k.rows > 4 || k.parts != 1 || k.staged == 2) continue;
+          const bool compiled = n == 1 ? gemm_blocks_round_glu_compiled(W[0].dtype, c)
+                                       : (gemm_blocks_round_cfg_compiled(W[0].dtype, c) &&
+                                          gemm_blocks_round_glu_compiled(W[1].dtype, c));
+          if (!compiled) continue;
+          start(rows, I);
+          for (int r = 0, n0 = 0; r < n; n0 += W[r].rows, ++r)
+            gemm_blocks_round_q8_cfg(c, W[r], K, dy + n0, ld, rows, false, L);
+          CK(cudaGetLastError());
+          ++ran;
+          const bool ok = read(sc.q8_glu, sc.q8_glu_scale, sc.q8_glu_sums, rows, I) == want;
+          if (!ok && same) std::printf("  (first difference: %d rows, configuration %d, act %d)\n", rows, c, act);
+          same = same && ok;
+        }
+        if (gemm_blocks_round_glu_takes(W, n, rows, I, TL)) {
+          start(rows, I);
+          gemm_blocks_staged_runs(W, n, K, dy, ld, rows, false, L);
+          CK(cudaGetLastError());
+          ++engine;
+          const bool ok = read(sc.q8_glu, sc.q8_glu_scale, sc.q8_glu_sums, rows, I) == want;
+          if (!ok && same) std::printf("  (first difference: %d rows, as the engine runs it, act %d)\n", rows, act);
+          same = same && ok;
+        }
       }
     }
     same = same && ran > 0;
-    std::printf("  %-4s %sswiglu_split's 8-bit rows and the gate|up rows (%d launches, %d as the engine)\n",
+    std::printf("  %-4s %sswiglu_split's 8-bit rows and the gate|up rows, SiLU and GELU (%d launches, %d as the "
+                "engine)\n",
                 same ? "ok" : "FAIL", tag.c_str(), ran, engine);
     g_fail += !same;
     for (int r = 0; r < n; ++r) {

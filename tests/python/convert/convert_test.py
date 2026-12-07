@@ -28,7 +28,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "..", "common"))
 from check import check, finish  # noqa: E402
 import export_dv  # noqa: E402
 from flyx_convert.convert import (canonical_dense_config, canonical_draft_config,  # noqa: E402
-                                  canonical_target_config, convert)
+                                  canonical_gemma4_config, canonical_target_config, convert)
 from flyx_convert import eagle4  # noqa: E402
 from flyx_convert.dv import add_dv, parse_tree, pool_size  # noqa: E402
 from flyx_convert.fileformat import MAGIC, Reader, Writer  # noqa: E402
@@ -84,6 +84,48 @@ def rotary():
         cfg = {**QWEN35, "rope_parameters": {**plain, key: "yarn", "factor": 4.0}}
         check(refused(canonical_target_config, cfg, "unsupported rope type yarn"),
               f"Qwen3.5 with {key} yarn: refused")
+
+
+# A Gemma 4 text config, the global layers' heads as Google's configs give them; its own partial_rotary_factor null,
+# none as transformers takes it.
+GEMMA4_ROPE = {"sliding_attention": {"rope_type": "default", "rope_theta": 10000.0},
+               "full_attention": {"rope_type": "proportional", "partial_rotary_factor": 0.25, "rope_theta": 1000000.0}}
+GEMMA4 = {"model_type": "gemma4_text", "hidden_size": 64, "num_hidden_layers": 2, "vocab_size": 512,
+          "intermediate_size": 96, "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 32,
+          "global_head_dim": 64, "num_global_key_value_heads": 1, "attention_k_eq_v": True, "sliding_window": 8,
+          "layer_types": ["sliding_attention", "full_attention"], "rms_norm_eps": 1e-6,
+          "rope_parameters": GEMMA4_ROPE, "partial_rotary_factor": None}
+
+
+def gemma4_rotary():
+    """Gemma 4's global rotary as transformers turns it (Gemma4TextRotaryEmbedding, its proportional rotary): the
+    share its rope_parameters give, else the config's own partial_rotary_factor, else the whole head; without
+    rope_parameters Gemma4TextConfig's, a quarter.  A config transformers fails on (a kind or a theta missing) or
+    turns another way (a global rotary without its rope_type turns the whole head whatever the share) is refused.
+    models/gemma4/assistant.cpp reads an assistant's alike (drafter_dir_test)."""
+    def with_global(**changes):
+        full = {k: v for k, v in {**GEMMA4_ROPE["full_attention"], **changes}.items() if v is not None}
+        return {**GEMMA4, "rope_parameters": {**GEMMA4_ROPE, "full_attention": full}}
+
+    def turned(cfg):
+        return canonical_gemma4_config(cfg)["rot_dim_full"]
+    check(turned(GEMMA4) == 16, "Gemma 4's global heads of 64: a quarter turned, its share")
+    check(turned(with_global(partial_rotary_factor=None)) == 64,
+          "without partial_rotary_factor: the whole head (proportional rotary's 1.0), not a quarter")
+    check(turned({**with_global(partial_rotary_factor=None), "partial_rotary_factor": 0.5}) == 32,
+          "without it, the config's own share")
+    c = canonical_gemma4_config({k: v for k, v in GEMMA4.items() if k != "rope_parameters"})
+    check(c["rot_dim_full"] == 16 and c["rope_theta"] == 1e6 and c["rope_theta_swa"] == 1e4,
+          f"without rope_parameters: Gemma4TextConfig's (a quarter, thetas 1e6 and 1e4): {c['rot_dim_full']}")
+    for what, cfg in (("a global rotary without its rope_type", with_global(rope_type=None)),
+                      ("a global rotary without its theta", with_global(rope_theta=None)),
+                      ("a scaled global rotary", with_global(factor=2.0)),
+                      ("a share of 0", with_global(partial_rotary_factor=0.0)),
+                      ("a share that is no number", with_global(partial_rotary_factor="0.25")),
+                      ("no sliding rotary", {**GEMMA4, "rope_parameters": {k: v for k, v in GEMMA4_ROPE.items()
+                                                                           if k == "full_attention"}}),
+                      ("empty rope_parameters", {**GEMMA4, "rope_parameters": {}})):
+        check(refused(canonical_gemma4_config, cfg, "unsupported Gemma 4 rotary"), f"{what}: refused")
 
 
 def tokenizer_json(path: str, special_s: bool, post_processor) -> str:
@@ -742,6 +784,7 @@ def dspark_config():
 
 def main():
     rotary()
+    gemma4_rotary()
     draft_taps()
     dspark_config()
     eagle4_config()

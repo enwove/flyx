@@ -56,14 +56,16 @@ const MoeBlockOps* moe_block_ops(int dtype) {
 
 // ---- moe_route, situ_rows & moe_act_rows -------------------------------------------------
 // LOGIT_BIAS: the router's logit bias where it has one (gpt-oss: the router linear's own) added to each logit; the
-// other instance reads the logits alone.
+// other instance reads the logits alone.  expert_scale [E] (null: none): each routed weight times its expert's scale
+// (Gemma 4's).
 template <bool LOGIT_BIAS>
 __global__ void __launch_bounds__(kRouteThreads) k_moe_route(const float* logits,
                                                              const float* __restrict__ bias, int E, int top_k,
                                                              int gating_sigmoid, int norm_weights, float norm_eps,
                                                              float route_scale, int* __restrict__ idx_out,
                                                              float* __restrict__ w_out,
-                                                             const float* __restrict__ logit_bias) {
+                                                             const float* __restrict__ logit_bias,
+                                                             const float* __restrict__ expert_scale) {
   pdl_trigger();
   pdl_wait();
   const int r = blockIdx.x, tid = threadIdx.x;
@@ -131,7 +133,7 @@ __global__ void __launch_bounds__(kRouteThreads) k_moe_route(const float* logits
   float* out_w = w_out + size_t(r) * top_k;
   for (int k = tid; k < top_k; k += kRouteThreads) {
     out_i[k] = s_top_i[k];
-    out_w[k] = s_top_w[k] * s_norm;
+    out_w[k] = s_top_w[k] * s_norm * (expert_scale ? expert_scale[s_top_i[k]] : 1.f);
   }
 }
 
@@ -622,8 +624,8 @@ __global__ void k_situ_rows(const float* __restrict__ gu, int ld_gu, int I, floa
                                       : situ_val(row[i], row[I + i], beta, linear_beta);
 }
 
-// The same rows -> mact's activation (gpt-oss's: kernels.cuh moe_act_base false), pair r's expert eidx[r] (its biases,
-// where mact has them).
+// The same rows -> mact's activation (kernels.cuh moe_act_base false: gpt-oss's, Gemma 4's GELU), pair r's expert
+// eidx[r] (its biases, where mact has them).
 __global__ void k_moe_act_rows(const float* __restrict__ gu, int ld_gu, int I, MoeAct mact,
                                const int* __restrict__ eidx, float* __restrict__ out, int ld_out) {
   pdl_trigger();
@@ -1157,7 +1159,8 @@ inline void launch_weighted_sum(const float* down_buf, const float* ew, int rows
 
 // ---- Tensor Core NVFP4 MoE (mma_bf16 m16n8k16, exact e2m1 * e4m3 in bf16) -----------------
 // Unified bit-identical math across R=1 (DIRECT_R1), R=2..16, and R=256 (compacted 16-row tasks).  MACT: the fused
-// activation mact's (moe_act_val: gpt-oss's instances), mact at the end where the other instances read none.
+// activation mact's (moe_act_val: gpt-oss's and GELU's instances), mact at the end where the other instances read
+// none.
 template <int SPAN, bool FUSE_ACT, bool IS_DOWN, bool DIRECT_R1, int NW, int NT, bool MACT = false>
 __global__ void __launch_bounds__(32 * NW)
     k_moe_nvfp4_mma(const float* x, int ldx, const bf16* bf16_a, const uint8_t* __restrict__ Q,
@@ -1553,8 +1556,8 @@ __device__ __forceinline__ void nvfp4_vec_products(const float* x, int ldx, cons
   }
 }
 
-// MACT: the fused activation mact's (moe_act_of: gpt-oss's instances), mact at the end where the other instances read
-// none.
+// MACT: the fused activation mact's (moe_act_of: gpt-oss's and GELU's instances), mact at the end where the other
+// instances read none.
 template <bool FUSE_ACT, bool IS_DOWN, int BMAX, bool MACT = false>
 __global__ void __launch_bounds__(32 * kVecWarps)
     k_moe_nvfp4_vec(const float* x, int ldx, const uint8_t* __restrict__ Q, const uint8_t* __restrict__ S,
@@ -1882,8 +1885,9 @@ int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx
                     int first, MoeStaged* staged = nullptr) {
   cudaStream_t st = L.st;
   const int N_work = fuse_act ? I : W.N;
-  // The fused activation gpt-oss's (kernels.cuh moe_act_base): the kernels' instances of their own (MACT); the others
-  // read SiTU's betas.  fused(run): run(std::bool_constant<MACT>).
+  // A fused activation that is not SwiGLU or SiTU with no biases (kernels.cuh moe_act_base: gpt-oss's clamped SwiGLU
+  // and biases, Gemma 4's GELU): the kernels' instances of their own (MACT); the others read SiTU's betas.
+  // fused(run): run(std::bool_constant<MACT>).
   const bool own = fuse_act && !moe_act_base(mact);
   const float situ_beta = moe_situ_beta(mact), situ_linear_beta = moe_situ_linear_beta(mact);
   auto fused = [&](auto&& run) {
@@ -2203,8 +2207,8 @@ __device__ __forceinline__ void bf16_rows_step(const bf16* const (&w_rows)[NW], 
   }
 }
 
-// MACT (and k_moe_bf16_grouped's): the fused activation gpt-oss's (moe_act_of), mact at the end where the other
-// instances read none.
+// MACT (and k_moe_bf16_grouped's): the fused activation gpt-oss's or GELU's (moe_act_of), mact at the end where the
+// other instances read none.
 template <bool FUSE_ACT, bool MACT = false>
 __global__ void __launch_bounds__(32 * kMoeWarps)
     k_moe_bf16_gu_decode(const float* __restrict__ x, int ldx, const bf16* __restrict__ W, const float* __restrict__ RS,
@@ -2577,12 +2581,13 @@ void l2_warm(const L2Ranges& r, cudaStream_t st) {
 
 void moe_route(const float* logits, const float* bias, int rows, int n_experts, int top_k, bool gating_sigmoid,
                bool norm_weights, float norm_eps, float route_scale, int* idx_out, float* w_out, const Launch& L,
-               const float* logit_bias, bool force_generic) {
+               const float* logit_bias, bool force_generic, const float* expert_scale) {
   if (rows <= 0 || n_experts <= 0 || n_experts > kMoeRouteMaxExperts || top_k <= 0 || top_k > n_experts ||
       top_k > kRouteTop)
     throw std::runtime_error("moe_route: invalid dimensions");
-  // k_moe_route_512 adds no bias to the logits: a router with one (gpt-oss's) takes k_moe_route.
-  if (!force_generic && !logit_bias && n_experts <= 512) {
+  // k_moe_route_512 adds no bias to the logits and takes no expert's scale: a router with either (gpt-oss's bias,
+  // Gemma 4's scales) takes k_moe_route.
+  if (!force_generic && !logit_bias && !expert_scale && n_experts <= 512) {
     const int threads = ceil_div(n_experts, 32) * 32;
     launch_dependent(k_moe_route_512, dim3(rows), dim3(threads), L, logits, bias, n_experts, top_k,
                      int(gating_sigmoid), int(norm_weights), norm_eps, route_scale, idx_out, w_out);
@@ -2591,7 +2596,7 @@ void moe_route(const float* logits, const float* bias, int rows, int n_experts, 
   const size_t smem = size_t(2) * size_t(n_experts) * sizeof(float);
   launch_dependent_smem(logit_bias ? k_moe_route<true> : k_moe_route<false>, dim3(rows), dim3(kRouteThreads), smem, L,
                         logits, bias, n_experts, top_k, int(gating_sigmoid), int(norm_weights), norm_eps, route_scale,
-                        idx_out, w_out, logit_bias);
+                        idx_out, w_out, logit_bias, expert_scale);
 }
 
 bool moe_route_pass_takes(const float* x, int ldx, RoundWeight W, int rows, int n_experts, int K, int top_k,
@@ -3369,8 +3374,8 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
                                  bank.staged);
     throw std::runtime_error("moe_gate_up: NVFP4 requires K multiple of 64 (got " + std::to_string(K) + ")");
   }
-  // The fused activation gpt-oss's (kernels.cuh moe_act_base): the bf16 kernels' instances of its own; the others read
-  // SiTU's betas
+  // A fused activation that is not SwiGLU or SiTU with no biases (kernels.cuh moe_act_base: gpt-oss's clamped SwiGLU
+  // and biases, Gemma 4's GELU): the bf16 kernels' instances of its own; the others read SiTU's betas
   const bool own = fuse_act && !moe_act_base(mact);
   const float beta = moe_situ_beta(mact), lbeta = moe_situ_linear_beta(mact);
   const bool tiled = (rows > 1 || first >= 0) && sc && sc->tasks && sc->pairs && W.n_experts <= sc->max_experts &&

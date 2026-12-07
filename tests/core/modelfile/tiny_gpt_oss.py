@@ -21,14 +21,14 @@ Its vocabulary: the 256 bytes as GPT-2 writes them, harmony's special tokens, re
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import os
-from importlib import metadata
 from pathlib import Path
 
 import gguf
 import numpy as np
+
+from fixture_common import byte_tokens, inputs_digest, quantized
 
 H, LAYERS, NH, NKV, HD, E, TOP_K, INTER, WINDOW, VOCAB = 64, 4, 4, 2, 32, 4, 2, 96, 8, 512
 THETA, EPS, FACTOR, ORIG_CTX, BETA_FAST, BETA_SLOW = 150000.0, 1e-5, 32.0, 4096, 32.0, 1.0
@@ -37,41 +37,19 @@ SPECIALS = ["<|startoftext|>", "<|endoftext|>", "<|return|>", "<|constrain|>", "
 MIN_MARGIN, MIN_ROUTER_GAP, NEW_TOKENS, CASES = 0.15, 0.05, 12, 8
 
 
-def byte_tokens():
-    """GPT-2's printable stand-ins for the 256 bytes (its bytes_to_unicode)."""
-    bs = list(range(ord("!"), ord("~") + 1)) + list(range(ord("¡"), ord("¬") + 1)) + list(range(ord("®"), ord("ÿ") + 1))
-    cs = bs[:]
-    n = 0
-    for b in range(256):
-        if b not in bs:
-            bs.append(b)
-            cs.append(256 + n)
-            n += 1
-    table = dict(zip(bs, cs))
-    return [chr(table[b]) for b in range(256)]
-
-
-def quantized(a, typ):
-    """a's rows in GGML blocks of type typ, and the values they decode to (typ None: float32 as it is)."""
-    if typ is None:
-        return a.astype(np.float32), a.astype(np.float32)
-    q = gguf.quants.quantize(np.ascontiguousarray(a, dtype=np.float32), typ)
-    return q, gguf.quants.dequantize(q, typ).reshape(a.shape).astype(np.float32)
-
-
-def inputs_digest() -> str:
-    """What the files are made from: this script and the packages that make them."""
-    h = hashlib.sha256(Path(__file__).read_bytes())
-    for pkg in ("torch", "transformers", "gguf", "numpy"):
-        h.update(f"{pkg} {metadata.version(pkg)}\0".encode())
-    return h.hexdigest()
+def made_from() -> str:
+    """What the files are made from (their stamp): this script, fixture_common.py (byte_tokens, quantized) and the
+    packages that make them."""
+    return inputs_digest(Path(__file__), ("torch", "transformers", "gguf", "numpy"),
+                         files=(Path(__file__).resolve().parent / "fixture_common.py",))
 
 
 def write(out: Path, quant: bool = True, stem: str = "gpt_oss", hd: int = HD):
     """quant False: every tensor float32 (no input rounding anywhere); hd: the heads' dimension.  Skipped where the
     files are there, made from the same inputs (their stamp)."""
     stamp = out / f"tiny_{stem}.stamp"
-    if stamp.exists() and stamp.read_text() == inputs_digest() and (out / f"tiny_{stem}.gguf").exists() and \
+    digest = made_from()  # before anything is made: an input edited meanwhile makes the files again next time
+    if stamp.exists() and stamp.read_text() == digest and (out / f"tiny_{stem}.gguf").exists() and \
             (out / f"golden_{stem}.json").exists():
         return
     import torch
@@ -180,7 +158,7 @@ def write(out: Path, quant: bool = True, stem: str = "gpt_oss", hd: int = HD):
                 cases.append({"prompt": prompt, "tokens": ids[n:], "min_margin": margin, "min_router_gap": gap})
     assert len(cases) == CASES, f"only {len(cases)} cases with a clear margin"
     (out / f"golden_{stem}.json").write_text(json.dumps({"eos": eos, "cases": cases}), encoding="utf-8")
-    stamp.write_text(inputs_digest())
+    stamp.write_text(digest)
 
 
 def gguf_file(path: Path, tensors, hd: int, h: int = H, inter: int = INTER, e: int = E) -> dict:
@@ -242,7 +220,8 @@ def write_wide(out: Path):
     which sends their split to the CPU path).  No reference: the tokens of every split are full residency's.  Skipped
     where the file is there, made from the same inputs."""
     path, stamp = out / "tiny_gpt_oss_wide.gguf", out / "tiny_gpt_oss_wide.stamp"
-    if stamp.exists() and stamp.read_text() == inputs_digest() and path.exists():
+    digest = made_from()
+    if stamp.exists() and stamp.read_text() == digest and path.exists():
         return
     rng = np.random.default_rng(20261201)
     h, e, inter = WIDE_H, WIDE_E, WIDE_INTER
@@ -278,4 +257,4 @@ def write_wide(out: Path):
         put(b + "ffn_up_exps.bias", rnd((e, inter), 0.2))
         put(b + "ffn_down_exps.bias", rnd((e, h), 0.2))
     gguf_file(path, tensors, HD, h, inter, e)
-    stamp.write_text(inputs_digest())
+    stamp.write_text(digest)

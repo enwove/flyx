@@ -3,10 +3,13 @@
 
 #include "backends/cuda/loader/layout.h"
 #include "backends/cuda/loader/loader.h"
+#include "backends/cuda/runtime/offload/load_layout.h"
 
 namespace flyx::cuda {
 std::vector<char> streamed_blocks(const flyx_model_desc& d, const std::vector<char>& draft, int resident) {
-  if (resident == INT_MAX) return {};
+  // None where layer streaming does not take the description (stream_refusal: blocks the sizes below and
+  // LayerRing::archive were not written for), whatever the cap: every reader of the stream then sees none.
+  if (resident == INT_MAX || stream_refusal(d)) return {};
   std::vector<char> result(size_t(d.n_blocks), 0);
   int layer = -1;
   for (int i = 0; i < d.n_blocks; ++i) {

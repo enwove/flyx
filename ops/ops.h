@@ -20,3 +20,4 @@
 #include "ops/dspine/ref.h"
 #include "ops/canvas/ref.h"
 #include "ops/vision/ref.h"
+#include "ops/per_layer/ref.h"

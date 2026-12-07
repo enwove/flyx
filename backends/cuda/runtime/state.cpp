@@ -92,9 +92,18 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       lora_part(4, g->lora.rank, g->hidden, g->v_width());
       if (g->w_in.q8_inputs() || g->w_out.q8_inputs()) n.q8 = true;
       ks({g->hidden, g->v_width(), g->lora.rank});
+    } else if (const auto* q = std::get_if<PerLayerInputBlock>(&blk)) {
+      n.per_layer = std::max(n.per_layer, q->width());
+      n.proj = std::max(n.proj, q->width());  // the embedded rows' projection
+      if (q->w_proj.q8_inputs()) n.q8 = true;
+      ks({q->table.hidden});
     } else if (const auto* f = std::get_if<MlpBlock>(&blk)) {
       n.proj = std::max(n.proj, 2 * f->inter);
       n.act = std::max(n.act, f->inter);
+      if (f->per_layer >= 0) {
+        if (f->w_pl_gate.q8_inputs() || f->w_pl_proj.q8_inputs()) n.q8 = true;
+        ks({f->per_layer_dim});
+      }
       if (!f->w_gu.packed() && !f->w_down.packed()) n.glu = true;
       if (f->w_gu.q8_inputs() || f->w_down.q8_inputs()) n.q8 = true;
       n.lora = std::max(n.lora, 2 * f->lora.rank);
@@ -148,6 +157,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       if (e->gate_up.q || e->up.q || e->down.q || cold_nvfp4(e->cold_gu) || cold_nvfp4(e->cold_up) ||
           cold_nvfp4(e->cold_down))
         nvfp4_moe = true;
+      if (e->router_in) n.act = std::max(n.act, e->hidden);  // the router's own input rows (moe_layer)
       n.max_loop_rank = std::max(n.max_loop_rank, e->loop_rank);
       ks({e->hidden, e->inter, 2 * e->hidden, e->loop_rank});
     } else if (const auto* h = std::get_if<HeadBlock>(&blk)) {
@@ -157,6 +167,11 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       n.mtp = true;
       if (t->fc.q8_inputs()) n.q8 = true;
       ks({2 * m->hidden});
+    } else if (const auto* g = std::get_if<KvSharedMtpBlock>(&blk)) {
+      n.mtp = true;  // MTP's row buffers: its step's input (mcat, 2 target_hidden), its residual (mx), the ring's (mhn)
+      for (const Lin* l : {&g->pre_proj, &g->post_proj})
+        if (l->q8_inputs()) n.q8 = true;
+      ks({2 * g->target_hidden, g->hidden});
     } else if (const auto* e = std::get_if<Eagle4Block>(&blk)) {
       // MTP's row buffers (mcat, mx, mhn), its taps; its context's q|k|v of a prefill pass go to act (mcat and mhn
       // are in proj's slot there: eagle4_context)
@@ -225,8 +240,10 @@ int max_drafts(const Block& drafter) {
     return d->dspine ? d->block - 1 : std::max(d->block, FLYX_MAX_ROWS) - 1;
   if (const auto* ds = std::get_if<DSparkBlock>(&drafter)) return ds->block - 1;
   if (const auto* v = std::get_if<DvBlock>(&drafter)) return v->tree_width;
-  return std::holds_alternative<MtpBlock>(drafter) || std::holds_alternative<Eagle4Block>(drafter) ? FLYX_MAX_ROWS - 1
-                                                                                                  : 0;
+  return std::holds_alternative<MtpBlock>(drafter) || std::holds_alternative<Eagle4Block>(drafter) ||
+                 std::holds_alternative<KvSharedMtpBlock>(drafter)
+             ? FLYX_MAX_ROWS - 1
+             : 0;
 }
 
 namespace {
@@ -341,7 +358,8 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   if (n.lora) b->lora = f(size_t(R) * n.lora);  // live beside every buffer below: a layer's linears read it
   if (n.lora_part) b->lora_part = f(size_t(std::min(R, kLoraEarlyRows)) * n.lora_part);
   // Prefill attention runs on tensor cores (no partials) above FLYX_MAX_ROWS rows, every head dim the backend
-  // loads (attention_head_dim) included; the split kernel then only takes a last chunk of at most that many rows.
+  // loads (attention_block_head_dim) included; the split kernel then only takes a last chunk of at most that many
+  // rows (at head dim 512 a pass the tensor-core kernel does not take too, a slice at a time: attention()).
   size_t part = 0;
   for (const Block& blk : m->blocks) {
     if (const auto* a = std::get_if<AttnBlock>(&blk)) {
@@ -349,9 +367,12 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
       // A QSA layer's split-K selected attention (qsa_selected_attention) takes FLYX_MAX_ROWS rows a launch in a
       // prompt pass, a round's rows at once within a round's splits.
       static_assert(kQsaDecodeSplits <= kRoundSplits, "a round's partials hold the QSA layers' splits");
+      // A round's splits are its head dim's (round_splits: at head dim 512 as many as the device's SMs give, fewer
+      // than kRoundSplits on a small one), a QSA layer's never fewer than its selected attention's.
+      const int splits = std::max(round_splits(a->hd, a->nkv), a->index_state >= 0 ? kQsaDecodeSplits : 1);
       part = std::max(part, prefill ? attention_partial_floats(flash ? std::min(R, FLYX_MAX_ROWS) : R, a->nh, a->hd,
                                                                kPrefillSplits)
-                                    : attention_partial_floats(R, a->nh, a->hd, kRoundSplits));
+                                    : attention_partial_floats(R, a->nh, a->hd, splits));
       if (prefill && a->index_state >= 0)
         part = std::max(part, attention_partial_floats(std::min(R, FLYX_MAX_ROWS), a->nh, a->hd, kQsaDecodeSplits));
     } else if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
@@ -364,6 +385,7 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
     }
   }
   if (n.feats) b->feats = f(slots * size_t(R) * n.feats);  // DFlash2/DSpark taps survive across layers
+  if (n.per_layer) b->pli = f(slots * size_t(R) * n.per_layer);  // every layer reads its slice
   if (n.max_bank > 0) {
     b->res_bank = f(slots * res_depth * R * H);
     b->attn_in = f(size_t(3) * R * H);
@@ -573,6 +595,7 @@ RowBufs layer_major_slot(const flyx_bmodel* m, const RowBufs& b, int slot, int f
   v.tokens = b.tokens + first_row;
   v.x = b.x + j * R * H;
   if (b.feats) v.feats = b.feats + j * R * size_t(n.feats);
+  if (b.pli) v.pli = b.pli + j * R * size_t(n.per_layer);
   if (b.res_bank) v.res_bank = b.res_bank + j * size_t(std::max(lm.res_depth, 1)) * R * H;
   if (b.prelude_cur) v.prelude_cur = b.prelude_cur + j * R * H;
   if (b.prelude_blocks) v.prelude_blocks = b.prelude_blocks + j * size_t(std::max(lm.prelude_depth, 1)) * R * H;
@@ -1114,10 +1137,18 @@ size_t kv_row_bytes(const KvSpec& k) { return size_t(kv_storage::row_bytes(k.nkv
 // stagings on the device (as large as one's host part): a cache alone of its size would save no device memory.  A
 // drafter's stays on the device: its draft steps read it a row at a time.
 bool tiered_cache(const flyx_bmodel* m, const KvSpec& k) {
-  if (!kv_storage::tier_candidate(k.layers, k.draft, k.window, k.sparse)) return false;
+  // Head dim 512 (Gemma 4's global layers) stays on the device: Gemma 4's assistant reads those caches in its draft
+  // steps a row at a time, at the position before the round's (stage_before(kb, -1, 1)), which a cache in tiers does
+  // not take (stage-ahead stages a pass's own rows and refuses others; without it each step restages the host
+  // part), and no whole-model test runs a cache of 512 in tiers.  k_flash_prefill512 keeps its windows of keys
+  // (FlashWindow, attn_windows'), whose bits op_test checks, for when these caches go to tiers.  The rule is
+  // tier_candidate's (kv_storage::kTierHeadDimMost), which the core prices a session by: such a cache is no other's
+  // partner of a row size either.  The width is what keeps the assistant's reads off a cache in tiers, not a rule
+  // about the assistant: no load check stops one over narrower caches (kv_storage.h says where that rule goes).
+  if (!kv_storage::tier_candidate(k.layers, k.draft, k.window, k.sparse, k.hd)) return false;
   int n = 0;
   for (const KvSpec& o : m->states.kv)
-    n += kv_storage::tier_candidate(o.layers, o.draft, o.window, o.sparse) && kv_row_bytes(o) == kv_row_bytes(k);
+    n += kv_storage::tier_candidate(o.layers, o.draft, o.window, o.sparse, o.hd) && kv_row_bytes(o) == kv_row_bytes(k);
   return n >= 2;
 }
 
@@ -1152,12 +1183,13 @@ bool qsa_hosted(const flyx_bmodel* m, const flyx_seq* s, const QsaShape& q, int 
 }
 
 // Whether strata attention's kernels take every attention block that reads a cache in tiers, at `bits` bits (none
-// with sinks, which the low-bit copy's kernels do not take).
+// with sinks, which the low-bit copy's kernels do not take, nor with rotary factors of its own, AttnBlock::rope:
+// proportional rotary, behind which no low-bit copy has been read).
 bool strata_takes(const flyx_bmodel* m, int bits) {
   for (const Block& blk : m->blocks) {
     if (const auto* a = std::get_if<AttnBlock>(&blk)) {
       if (tiered_cache(m, m->states.kv[size_t(a->kv)]) &&
-          (a->sinks || !strata_supported(a->nh, a->nkv, a->hd, bits)))
+          (a->sinks || a->rope || !strata_supported(a->nh, a->nkv, a->hd, bits)))
         return false;
     } else if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
       if (tiered_cache(m, m->states.kv[size_t(r->kv)]) && !strata_supported(r->nh, r->nkv, r->hd, bits)) return false;
@@ -1961,13 +1993,15 @@ size_t checkpoint_slot_bytes(const flyx_bmodel* m, const flyx_seq* s) {
 void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   // Strata attention reads those caches through a low-bit copy; the query heads each one's attention
   // blocks have, for the shapes its kernels take and the scratch (and none with sinks, which the copy's kernels do not
-  // have: strata_takes).
+  // have, nor with proportional rotary: strata_takes).
   const bool strata = s->kv_method == FLYX_KV_STRATA;
   int nh_most = 0, nkv_most = 0, hd_most = 0, g_hd_most = 0;  // the most of each, and of query heads times head dim
-  auto check_strata = [&](int kv_idx, int nh, int nkv, int hd, bool sinks = false) {
+  auto check_strata = [&](int kv_idx, int nh, int nkv, int hd, bool sinks = false, bool own_rotary = false) {
     const KvSpec& k = m->states.kv[size_t(kv_idx)];
     if (!strata || !tiered_cache(m, k)) return;
     if (sinks) throw std::runtime_error("strata attention: its low-bit copy's kernels take no attention sinks");
+    if (own_rotary)
+      throw std::runtime_error("strata attention: its low-bit copy takes no attention block with proportional rotary");
     if (!strata_supported(nh, nkv, hd, s->kv_bits))
       throw std::runtime_error("strata attention: not compiled for " + std::to_string(nh) + " query heads of " +
                                std::to_string(hd) + " over " + std::to_string(nkv) + " KV heads at " +
@@ -1978,7 +2012,8 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     hd_most = std::max(hd_most, hd);
   };
   for (const Block& blk : m->blocks) {
-    if (const auto* a = std::get_if<AttnBlock>(&blk)) check_strata(a->kv, a->nh, a->nkv, a->hd, a->sinks != nullptr);
+    if (const auto* a = std::get_if<AttnBlock>(&blk))
+      check_strata(a->kv, a->nh, a->nkv, a->hd, a->sinks != nullptr, a->rope != nullptr);
     else if (const auto* r = std::get_if<RelAttnBlock>(&blk)) check_strata(r->kv, r->nh, r->nkv, r->hd);
   }
   // The stagings' size: with strata attention a prefill reads keys past them a window at a time, on
@@ -2943,7 +2978,8 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   s->drafts = s->alloc<int>(size_t(m->wide_rows));
   s->P_shift = s->alloc<DevParams>(1);
   const int head_rows = std::max({FLYX_MAX_ROWS, d ? d->block : 1, ds ? ds->block : 1});
-  const int logit_cols = std::max(V, (d || ds || m->mtp_block >= 0 || m->eagle4_block >= 0) ? kDraftPickFloats : 0);
+  const int logit_cols = std::max(
+      V, (d || ds || m->mtp_block >= 0 || m->eagle4_block >= 0 || m->kv_shared_mtp_block >= 0) ? kDraftPickFloats : 0);
   const int chunks = (V + 4095) / 4096;
   s->argv = s->alloc<float>(size_t(head_rows) * chunks);
   s->argi = s->alloc<int>(size_t(head_rows) * chunks);
@@ -3103,7 +3139,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
     s->eval = s->alloc<float>(cands);
     s->eprob = s->alloc<float>(size_t(kEagleBeamMax));
   }
-  if (m->mtp_block >= 0 || m->eagle4_block >= 0) {
+  if (m->mtp_block >= 0 || m->eagle4_block >= 0 || m->kv_shared_mtp_block >= 0) {
     s->mg = s->alloc<float>(std::max(H, m->states.ring_width));
     s->mtok = s->alloc<int>(FLYX_MAX_ROWS + 1);
     s->mcand = s->alloc<int>(ops::kMtpCands);

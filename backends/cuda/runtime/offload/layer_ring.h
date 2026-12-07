@@ -6,7 +6,8 @@
 namespace flyx::cuda {
 
 // A target attention or GDN mixer starts a dense layer. Its MLP and preceding HC mixes use the same residency policy.
-// Companions can refer to their internal blocks directly, so those blocks always stay resident.
+// Companions can refer to their internal blocks directly, so those blocks always stay resident.  Names no block where
+// layer streaming does not take the description (stream_refusal(desc), load_layout.h), whatever `resident` asks.
 std::vector<char> streamed_blocks(const flyx_model_desc& desc, const std::vector<char>& draft, int resident);
 
 struct StreamEstimate {

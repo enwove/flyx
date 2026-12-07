@@ -45,6 +45,9 @@
 extern "C" const flyx_backend_api* flyx_backend_get_api(void);
 
 namespace flyx::cuda {
+// regions/plan.cpp: whether lower() takes a DV node, which it asks of each one (no header declares it)
+bool dv_runs(const flyx_bmodel* m, const DvBlock& v, const flyx_node& n, std::string* why);
+
 namespace {
 bool refuse_room = false;
 bool room_error = false;  // the room check fails otherwise than for want of memory
@@ -2399,6 +2402,287 @@ void drafter_dimensions() {
   require(!kernel_limits(desc, &why), "DSpine tap padding would overflow");
 }
 
+// A clustered assistant head is refused at load unless cluster_head_pick can score it: its bf16 rows, no softcap.
+void clustered_assistant_head() {
+  flyx_bmodel m;
+  m.hidden = m.states.ring_width = 64;
+  HeadBlock h;
+  h.hidden = 32;
+  h.vocab = 512;
+  h.w = reinterpret_cast<bf16*>(uintptr_t(16));  // only the pointers' presence is read
+  KvSharedMtpBlock g;
+  g.target_hidden = 64;
+  g.head = 0;
+  g.n_centroids = 16;
+  m.blocks = {h, g};
+  std::string why;
+  require(supported(&m, g, &why), "a clustered assistant head of bf16 rows");
+  h.softcap = 30.f;
+  m.blocks[0] = h;
+  require(!supported(&m, g, &why), "a clustered assistant head with a softcap is refused");
+  h.softcap = 0.f;
+  h.w = nullptr;
+  h.wb.data = reinterpret_cast<const uint8_t*>(uintptr_t(16));
+  m.blocks[0] = h;
+  require(!supported(&m, g, &why), "a clustered assistant head of GGML blocks is refused");
+  g.n_centroids = 0;
+  require(supported(&m, g, &why), "an assistant head scored whole, of GGML blocks");
+}
+
+// An FP8 cache is refused at load where its kernels do not take the attention's shape, head dim 512 (Gemma 4's global
+// layers) among them, with the shapes an FP8 cache takes.
+void fp8_cache_shapes() {
+  flyx_bmodel m;
+  KvSpec k;
+  k.nkv = 4;
+  k.hd = 512;
+  k.fp8 = true;
+  m.states.kv = {k};
+  AttnBlock a;
+  a.hd = 512;
+  a.rot = 128;
+  a.nh = 16;
+  a.nkv = 4;
+  a.kv = 0;
+  std::string why;
+  require(!supported(&m, a, &why) && why.find("head dim 256 or less") != std::string::npos,
+          "an FP8 cache at head dim 512 is refused with the head dims FP8 caches take");
+  a.hd = m.states.kv[0].hd = 256;
+  a.rot = 64;
+  require(supported(&m, a, &why), "an FP8 cache at head dim 256, 4 query heads a KV head");
+}
+
+// A sparse attention block (a QSA layer's) keeps the head dims its kernels have instances of: 512, which an attention
+// block without an indexer may have, is refused at load, not run on the strides of 256.
+void sparse_attention_head_dim() {
+  flyx_bmodel m;
+  m.states.kv = {KvSpec{}};
+  AttnBlock a;
+  a.hidden = 64;
+  a.hd = 512;
+  a.nh = a.nkv = 1;
+  a.kv = 0;
+  a.scale = 1.f / std::sqrt(512.f);
+  std::string why;
+  require(supported(&m, a, &why), "an attention block of head dim 512 without an indexer");
+  a.index_state = 0;
+  require(!supported(&m, a, &why) && why.find("a sparse attention block of head dim 512") != std::string::npos,
+          "a sparse attention block of head dim 512 is refused");
+  a.hd = 256;
+  a.scale = 0.0625f;  // 1 / sqrt(hd)
+  require(supported(&m, a, &why), "a sparse attention block of head dim 256");
+}
+
+// An attention block with a norm after o (Gemma's) takes no adapters (its out projection's adapter adds to the
+// residual past the norm) and is no body (its normed output is added to the residual, which a body writes): each
+// refused at load, not at its first pass.
+void post_norm_adapters() {
+  flyx_bmodel m;
+  m.states.kv = {KvSpec{}};
+  AttnBlock a;
+  a.hidden = a.hd = 64;
+  a.nh = a.nkv = 1;
+  a.kv = 0;
+  a.lora.rank = 8;
+  std::string why;
+  require(supported(&m, a, &why), "an attention block's adapters without a norm after o");
+  a.post_norm.w = reinterpret_cast<float*>(uintptr_t(16));  // only the pointer's presence is read
+  require(!supported(&m, a, &why) && why.find("norm after o") != std::string::npos,
+          "adapters on an attention block with a norm after o are refused");
+  a.lora.rank = 0;
+  require(supported(&m, a, &why), "a norm after o without adapters");
+  a.body_only = true;
+  require(!supported(&m, a, &why) && why.find("an attention body (body_only)") != std::string::npos,
+          "an attention body with a norm after o is refused");
+  a.post_norm.w = nullptr;
+  require(supported(&m, a, &why), "an attention body without a norm after o");
+}
+
+// A classic MTP layer's steps run its attention and MLP blocks one way (q, k and v of its own at w_in's offsets, plain
+// rotary, 1 / sqrt(head dim), o added as it is, a SwiGLU MLP): a layer whose blocks have another of the stages an
+// attention or MLP block may have (ABI 91), or heads of 512, is refused at load, not drafted with as if it had none.
+void mtp_layer_stages() {
+  flyx_bmodel m;
+  m.hidden = m.states.ring_width = 64;
+  m.states.kv = {KvSpec{}};
+  EmbedBlock e;
+  e.hidden = 64;
+  AttnBlock a;
+  a.hidden = a.hd = 64;
+  a.nh = a.nkv = 1;
+  a.kv = 0;
+  a.scale = 0.125f;  // 1 / sqrt(hd)
+  MlpBlock f;
+  f.hidden = f.inter = 64;
+  MtpBlock t;
+  t.embed = 0;
+  t.attn = 1;
+  t.mlp = 2;
+  std::string why;
+  static float one = 1.f;  // only the pointers' presence is read
+  static const double still = 0.0;
+  auto layer = [&](const AttnBlock& attn, const MlpBlock& mlp) {
+    m.blocks = {e, attn, mlp};
+    return supported(&m, t, &why);
+  };
+  require(layer(a, f), "an MTP layer of a plain attention and MLP block");
+  auto attn_refused = [&](const AttnBlock& attn, const char* what) {
+    require(!layer(attn, f) && why.find("an MTP layer's attention") != std::string::npos, what);
+  };
+  AttnBlock b = a;
+  b.hd = 512;
+  b.scale = 1.f / std::sqrt(512.f);
+  attn_refused(b, "an MTP layer's attention of head dim 512 is refused");
+  b = a;
+  b.rope = &still;
+  attn_refused(b, "an MTP layer's attention with proportional rotary is refused");
+  b = a;
+  b.v_from_k = true;
+  attn_refused(b, "an MTP layer's attention whose v is k's projection is refused");
+  b = a;
+  b.v_eps = 1e-6f;
+  attn_refused(b, "an MTP layer's attention with a v norm is refused");
+  b = a;
+  b.kv_shared = true;
+  attn_refused(b, "an MTP layer's attention reading another block's K/V is refused");
+  b = a;
+  b.post_norm.w = &one;
+  attn_refused(b, "an MTP layer's attention with a norm after o is refused");
+  b = a;
+  b.scale = 1.f;
+  attn_refused(b, "an MTP layer's attention with a scale of its own is refused");
+  auto mlp_refused = [&](const MlpBlock& mlp, const char* what) {
+    require(!layer(a, mlp) && why.find("an MTP layer's MLP") != std::string::npos, what);
+  };
+  MlpBlock g = f;
+  g.act = FLYX_MOE_GELU_TANH;
+  mlp_refused(g, "an MTP layer's GELU MLP is refused");
+  g = f;
+  g.post_norm.w = &one;
+  mlp_refused(g, "an MTP layer's MLP with a norm after down is refused");
+  g = f;
+  g.out_scale = &one;
+  mlp_refused(g, "an MTP layer's MLP with an out scale is refused");
+  g = f;
+  g.per_layer = 0;
+  mlp_refused(g, "an MTP layer's MLP with a per-layer stage is refused");
+}
+
+// DV's canvas pass runs the target's attention and MLP blocks its own way (dv_context): where a block has a stage
+// that pass does not run, lower goes without DV and says why (dv_runs), as it does for an output gate; the model
+// still loads.
+void dv_canvas_stages() {
+  flyx_bmodel m;
+  AttnBlock a;
+  a.hidden = a.hd = 64;
+  a.nh = a.nkv = 1;
+  a.scale = 0.125f;  // 1 / sqrt(hd)
+  MlpBlock f;
+  f.hidden = f.inter = 64;
+  DvLayer l;
+  l.attn = 0;
+  l.mlp = 1;
+  DvBlock v;
+  v.first_layer = 2;
+  v.n_layers = 1;
+  const flyx_node canvas{FLYX_NODE_CONTEXT, 3, 0, 0};
+  std::string why;
+  static float one = 1.f;  // only the pointers' presence is read
+  static const double still = 0.0;
+  auto runs = [&](const AttnBlock& attn, const MlpBlock& mlp) {
+    m.blocks = {attn, mlp, l, v};
+    return dv_runs(&m, v, canvas, &why);
+  };
+  require(runs(a, f), "DV's canvas pass over a plain attention and MLP block");
+  AttnBlock b = a;
+  b.gate = true;
+  require(!runs(b, f) && why.find("without an output gate") != std::string::npos,
+          "DV's canvas pass over an attention with an output gate is not run");
+  auto not_run = [&](const AttnBlock& attn, const MlpBlock& mlp, const char* what) {
+    require(!runs(attn, mlp) && why.find("DV's canvas pass runs attention with plain rotary") != std::string::npos,
+            what);
+  };
+  b = a;
+  b.rope = &still;
+  not_run(b, f, "DV's canvas pass over an attention with proportional rotary is not run");
+  b = a;
+  b.v_from_k = true;
+  not_run(b, f, "DV's canvas pass over an attention whose v is k's projection is not run");
+  b = a;
+  b.v_eps = 1e-6f;
+  not_run(b, f, "DV's canvas pass over an attention with a v norm is not run");
+  b = a;
+  b.kv_shared = true;
+  not_run(b, f, "DV's canvas pass over an attention reading another block's K/V is not run");
+  b = a;
+  b.post_norm.w = &one;
+  not_run(b, f, "DV's canvas pass over an attention with a norm after o is not run");
+  b = a;
+  b.scale = 1.f;
+  not_run(b, f, "DV's canvas pass over an attention with a scale of its own is not run");
+  MlpBlock g = f;
+  g.act = FLYX_MOE_GELU_TANH;
+  not_run(a, g, "DV's canvas pass over a GELU MLP is not run");
+  g = f;
+  g.post_norm.w = &one;
+  not_run(a, g, "DV's canvas pass over an MLP with a norm after down is not run");
+}
+
+// MTP's, EAGLE-4's and DV's drafts gather the target's embedding rows as stored: each is refused beside an embedding
+// with a scale (Gemma's), and opens beside one without.
+void drafters_beside_scaled_embedding() {
+  flyx_bmodel m;
+  m.hidden = m.states.ring_width = 64;
+  m.states.kv = {KvSpec{}};
+  EmbedBlock e;
+  e.hidden = 64;
+  AttnBlock a;
+  a.hidden = a.hd = 64;
+  a.nh = a.nkv = 1;
+  a.kv = 0;
+  a.scale = 0.125f;  // 1 / sqrt(hd), as bind leaves a block without a scale of its own (an MTP layer's attention)
+  MtpBlock t;
+  t.embed = 0;
+  t.attn = 1;
+  Eagle4Block g;
+  g.hidden = g.target_hidden = 64;
+  g.vocab = 512;
+  g.n_cands = 64;
+  g.embed = 0;
+  g.attn = a;
+  DvBlock v;
+  v.hidden = 64;
+  v.topk = v.res_k = 16;
+  v.embed = 0;
+  std::string why;
+  for (const bool with_scale : {false, true}) {
+    e.scale = with_scale ? 8.f : 1.f;
+    m.blocks = {e, a};
+    require(supported(&m, t, &why) != with_scale, with_scale ? "an MTP layer beside a scaled embedding is refused"
+                                                             : "an MTP layer beside an embedding as stored opens");
+    require(supported(&m, g, &why) != with_scale, with_scale ? "EAGLE-4 beside a scaled embedding is refused"
+                                                             : "EAGLE-4 beside an embedding as stored opens");
+    require(supported(&m, v, &why) != with_scale, with_scale ? "DV beside a scaled embedding is refused"
+                                                             : "DV beside an embedding as stored opens");
+  }
+}
+
+// Sessions' rounds launch together only on the attention attn_rows runs: a plain block's, not one that reads
+// another block's K/V (kv_shared), whose w_in holds q alone.
+void batched_attention() {
+  AttnBlock a;
+  a.hd = 64;
+  a.scale = 0.125f;  // 1 / sqrt(hd)
+  Block blk = a;
+  flyx_plan p{};
+  p.nodes = {flyx_node{FLYX_NODE_RUN, 0, 0}};
+  p.block = {&blk};
+  require(batch_takes(&p), "a plain attention block's rounds are batched");
+  a.kv_shared = true;
+  blk = a;
+  require(!batch_takes(&p), "an attention block reading another's K/V is not batched");
+}
+
 // A staging slot's chunk of GGML-block rows (pack_rows, expert_mat) is at most the slot in the file too, so the core's
 // reads take every range the loader asks for (flyx_file_reads declines one past FLYX_FILE_READS_MAX_BYTES).
 void staging_file_ranges() {
@@ -2867,6 +3151,42 @@ void vision_estimates() {
           "mixed-format Q/K/V arena-rounded estimate");
 }
 
+// A table whose rows a pass gathers by token (an embedding's, Gemma 4's per-layer inputs') is counted where bind()
+// puts it: in host memory under embed=host (and auto without the room) unless a head reads it, else on the GPU.
+void token_table_estimates() {
+  const uint64_t piece = weight_arena_piece();
+  auto packed = [&](uint64_t n) { return n && piece ? (n + piece - 1) / piece * piece : n; };
+  const flyx_tensor_view table{"table", FLYX_DT_BF16, 2, {8, 64}, nullptr, 8 * 64 * 2};
+  const flyx_weight weights[] = {{&table}, {&table}};
+  flyx_block blocks[3]{};
+  blocks[0].kind = FLYX_BLOCK_EMBED;
+  blocks[0].embed.table = 0;
+  blocks[1].kind = FLYX_BLOCK_PER_LAYER_INPUT;
+  blocks[1].per_layer_input.table = 1;
+  blocks[2].kind = FLYX_BLOCK_HEAD;  // tied to the embedding, from n_blocks 3
+  blocks[2].head.w = 0;
+  flyx_model_desc desc{};
+  desc.blocks = blocks;
+  desc.n_blocks = 2;
+  desc.weights = weights;
+  desc.n_weights = 2;
+  flyx_open_options opts{};
+  flyx_load_estimate est{};
+  const uint64_t bytes = 8 * 64 * 2;
+  for (const char* embed : {"embed=host", "embed=auto"}) {  // auto: host, no 32 GB to spare (free_vram 0)
+    opts.options = embed;
+    require(estimate_load(&desc, &opts, 0, 0, &est) == 0 && est.weights_bytes == 0,
+            "the embedding and the per-layer input table in host memory");
+  }
+  opts.options = "embed=gpu";
+  require(estimate_load(&desc, &opts, 0, 0, &est) == 0 && est.weights_bytes == packed(2 * bytes),
+          "both tables on the GPU");
+  desc.n_blocks = 3;
+  opts.options = "embed=host";
+  require(estimate_load(&desc, &opts, 0, 0, &est) == 0 && est.weights_bytes == packed(bytes),
+          "an embedding a head reads on the GPU under embed=host");
+}
+
 // A text model loaded with its vision encoder keeps the session and pass sizing it has without one: the encoder's
 // blocks hold no session state, and passes add the multimodal staging carve_prefill_rows reserves beside them (a
 // row's embedding, token and 3-D positions).  Unsized, the estimate fell back to its runtime floor and a 16 GB load
@@ -3002,6 +3322,91 @@ void companion_estimates() {
     require(estimate_load(&desc, &opts, 0, 0, &est) == 0 && est.draft_weights_bytes == 3 * bf16 &&
                 est.draft_compact_savings == 0, "EAGLE-4 heads stay BF16 in both load estimates");
   }
+}
+
+// Gemma 4's assistant counted as the drafter bind() binds: its layers' linears and projections at MTP's precision
+// (NVFP4 under auto, a wide one's), its own head, clusters and token order as stored, its layers' norms beside them.
+struct AssistantDesc {
+  flyx_tensor_view matrix{"matrix", FLYX_DT_BF16, 2, {3, 64}, nullptr, 3 * 128};
+  flyx_tensor_view vec{"vec", FLYX_DT_F32, 1, {64}, nullptr, 64 * 4};
+  flyx_tensor_view scalar{"scalar", FLYX_DT_F32, 1, {1}, nullptr, 4};
+  flyx_tensor_view order{"order", FLYX_DT_I32, 1, {8}, nullptr, 8 * 4};
+  // 0: none (what a field left 0 names); 1..7 the linears, 8 the head, 9 the centroids, 10 the token order, 11..13
+  // the norms and the layer scalar
+  flyx_weight weights[14] = {{},        {&matrix}, {&matrix}, {&matrix}, {&matrix}, {&matrix}, {&matrix},
+                             {&matrix}, {&matrix}, {&matrix}, {&order},  {&vec},    {&vec},    {&scalar}};
+  flyx_block blocks[4]{};
+  flyx_model_desc desc{};
+  static constexpr uint64_t kLinears = 7, kBf16 = 3 * 128, kNvfp4 = 3 * 40, kQ8 = 3 * 64 + 3 * 2 * 2;
+  static constexpr uint64_t kFixed = 3 * 128 + 3 * 128 + 8 * 4 + 64 * 4 + 64 * 4 + 4;  // head, centroids, order, ...
+
+  AssistantDesc() {
+    flyx_attn_block& a = blocks[0].attn;  // its layer: q only (the target's K/V), o, its norm, its norm after o
+    blocks[0].kind = FLYX_BLOCK_ATTN;
+    a.kv_shared = 1;
+    a.q = 1, a.o = 2, a.k = a.v = -1;
+    a.norm.w = 11, a.q_norm.w = a.k_norm.w = -1;
+    a.has_post_norm = 1, a.post_norm.w = 12;
+    flyx_mlp_block& f = blocks[1].mlp;
+    blocks[1].kind = FLYX_BLOCK_MLP;
+    f.gate = 3, f.up = 4, f.down = 5;
+    f.norm.w = -1;
+    f.has_out_scale = 1, f.out_scale = 13;
+    blocks[2].kind = FLYX_BLOCK_HEAD;  // its own
+    blocks[2].head.w = 8;
+    blocks[2].head.norm.w = -1;
+    flyx_kv_shared_mtp_block& g = blocks[3].kv_shared_mtp;
+    blocks[3].kind = FLYX_BLOCK_KV_SHARED_MTP;
+    g.hidden = 1024;  // a wide one's
+    g.first_layer = 0, g.layers = 1;
+    g.head = 2, g.target_head = -1, g.embed = -1;
+    g.pre_proj = 6, g.post_proj = 7;
+    g.centroids = 9, g.token_order = 10;
+    desc.blocks = blocks;
+    desc.n_blocks = 4;
+    desc.weights = weights;
+    desc.n_weights = 14;
+  }
+  // its draft weights' bytes as estimated under draft_weights (the open options') and their savings in NVFP4
+  std::pair<uint64_t, uint64_t> estimate(int32_t draft_weights) {
+    flyx_open_options opts{};
+    opts.draft_weights = draft_weights;
+    flyx_load_estimate est{};
+    const uint64_t piece = weight_arena_piece();  // the estimate's weights in whole pieces of the arena
+    require(estimate_load(&desc, &opts, 0, 0, &est) == 0 &&
+                est.weights_bytes == (piece ? (est.draft_weights_bytes + piece - 1) / piece * piece
+                                            : est.draft_weights_bytes),
+            "the assistant's weights, all a drafter's");
+    return {est.draft_weights_bytes, est.draft_compact_savings};
+  }
+};
+
+void assistant_estimates() {
+  AssistantDesc a;
+  using A = AssistantDesc;
+  const auto nvfp4 = std::make_pair(A::kLinears * A::kNvfp4 + A::kFixed, uint64_t(0));
+  require(a.estimate(FLYX_DRAFT_WEIGHTS_AUTO) == nvfp4, "a wide assistant's linears in NVFP4 under auto");
+  const auto stored = std::make_pair(A::kLinears * A::kBf16 + A::kFixed, A::kLinears * (A::kBf16 - A::kNvfp4));
+  require(a.estimate(FLYX_DRAFT_WEIGHTS_EXACT) == stored, "the assistant's linears as stored under exact");
+  // Under auto a narrow one (512 wide or less: E2B's and E4B's, 256) keeps them as stored; its block's request
+  // (float_weights) decides over its width, an explicit draft_weights over both.
+  flyx_kv_shared_mtp_block& g = a.blocks[3].kv_shared_mtp;
+  for (const int narrow : {256, 512}) {
+    g.hidden = narrow;
+    require(a.estimate(FLYX_DRAFT_WEIGHTS_AUTO) == stored, "a narrow assistant's linears as stored under auto");
+    require(a.estimate(FLYX_DRAFT_WEIGHTS_NVFP4) == nvfp4, "an explicit nvfp4 over its width");
+  }
+  g.float_weights = FLYX_DRAFT_WEIGHTS_NVFP4;
+  require(a.estimate(FLYX_DRAFT_WEIGHTS_AUTO) == nvfp4, "a narrow assistant asking for NVFP4");
+  g.hidden = 1024;
+  g.float_weights = FLYX_DRAFT_WEIGHTS_EXACT;
+  require(a.estimate(FLYX_DRAFT_WEIGHTS_AUTO) == stored, "a wide assistant asking for its linears as stored");
+  require(a.estimate(FLYX_DRAFT_WEIGHTS_NVFP4) == nvfp4, "an explicit nvfp4 over its request");
+  require(a.estimate(FLYX_DRAFT_WEIGHTS_Q8).first == A::kLinears * A::kQ8 + A::kFixed, "an explicit q8 over it");
+  g.float_weights = FLYX_DRAFT_WEIGHTS_Q8;
+  require(a.estimate(FLYX_DRAFT_WEIGHTS_AUTO).first == A::kLinears * A::kQ8 + A::kFixed,
+          "an assistant asking for Q8_0");
+  require(a.estimate(FLYX_DRAFT_WEIGHTS_EXACT) == stored, "an explicit exact over it");
 }
 
 // Dense layers the GPU streams give up their pinned host copy (pageable, through a pinned ring) before cold experts
@@ -4193,6 +4598,339 @@ void layer_estimates() {
   require(plan.stream.blocks == std::vector<char>({1, 1, 0, 0, 0}), "DV context projections stay resident");
 }
 
+// Layer streaming by what a description's blocks are (stream_refusal).  Plain attention and MLP layers stream from the
+// cap, a layer's experts beside them.  A description with attention that has no k or v projection of its own (v from
+// k, another block's K/V), with per-layer inputs (their block, an MLP's stage on them) or with an MLP beside a layer's
+// experts (Gemma 4's) keeps every layer on the device at any cap: the plan streams none and holds no host copy, the
+// estimate reports no dense layers (so no fit asks for a split), and a cap below the layers is told why.
+void unstreamed_descriptions() {
+  constexpr int h = 64, e = 2;
+  std::vector<uint16_t> values(size_t(e) * 2 * h * h, 0x3f80);
+  const flyx_tensor_view dense{"dense", FLYX_DT_BF16, 2, {h, h}, values.data(), size_t(h) * h * 2};
+  const flyx_tensor_view gate_up{"gate_up", FLYX_DT_BF16, 3, {e, 2 * h, h}, values.data(), values.size() * 2};
+  const flyx_tensor_view down{"down", FLYX_DT_BF16, 3, {e, h, h}, values.data(), values.size()};
+  const flyx_tensor_view router{"router", FLYX_DT_BF16, 2, {e, h}, values.data(), size_t(e) * h * 2};
+  // 0..13: two layers' q, k, v, o, gate, up and down; then a layer's experts and their router
+  constexpr int kGateUp = 14, kDown = 15, kRouter = 16;
+  std::vector<flyx_weight> weights(14, flyx_weight{&dense});
+  for (const flyx_tensor_view* t : {&gate_up, &down, &router}) weights.push_back({t});
+  auto layers = [&] {
+    std::vector<flyx_block> blocks(4);
+    for (int i = 0; i < 2; ++i) {
+      const int w = 7 * i;
+      blocks[size_t(2 * i)].kind = FLYX_BLOCK_ATTN;
+      flyx_attn_block& a = blocks[size_t(2 * i)].attn;
+      a.q = w, a.k = w + 1, a.v = w + 2, a.o = w + 3;
+      a.hidden = a.head_dim = h;
+      a.n_heads = a.n_kv = 1;
+      blocks[size_t(2 * i + 1)].kind = FLYX_BLOCK_MLP;
+      flyx_mlp_block& f = blocks[size_t(2 * i + 1)].mlp;
+      f.gate = w + 4, f.up = w + 5, f.down = w + 6;
+      f.hidden = f.inter = h;
+    }
+    return blocks;
+  };
+  auto experts = [&] {
+    flyx_block b{};
+    b.kind = FLYX_BLOCK_MOE;
+    flyx_moe_block& f = b.moe;
+    f.hidden = f.inter = h;
+    f.n_experts = f.top_k = e;
+    f.router = kRouter, f.gate_up = kGateUp, f.down = kDown;
+    f.router_bias = f.gate = f.up = f.gate_b = f.up_b = f.down_b = f.router_logit_b = -1;
+    f.post_conv = f.res_query = f.sconv = -1;
+    return b;
+  };
+  // why: stream_refusal's text, or null where the first `streamed` blocks stream from a cap of 0 layers
+  auto check = [&](const std::vector<flyx_block>& blocks, const char* why, const std::string& name) {
+    flyx_model_desc d{};
+    d.blocks = blocks.data();
+    d.n_blocks = int(blocks.size());
+    d.weights = weights.data();
+    d.n_weights = int(weights.size());
+    BackendOptions options;
+    options.gpu_layers = 0;
+    const auto plan = plan_offload(d, options);
+    options.gpu_layers = 2;  // both layers: nothing asked of the stream
+    const auto whole = plan_offload(d, options);
+    flyx_open_options opts{};
+    flyx_load_estimate est{};
+    require(estimate_load(&d, &opts, 0, 0, &est) == 0, (name + ": estimated").c_str());
+    require(whole.stream.blocks.empty() && !whole.stream_refusal,
+            (name + ": a cap of every layer streams none").c_str());
+    if (!why) {
+      std::vector<char> streamed(blocks.size(), 0);
+      std::fill_n(streamed.begin(), 4, char(1));
+      require(plan.stream.blocks == streamed && plan.stream.host_bytes > 0 && !plan.stream_refusal &&
+                  est.dense_layers == 2,
+              (name + ": both layers stream, and the estimate offers them").c_str());
+      return;
+    }
+    require(plan.stream.blocks.empty() && !plan.stream.host_bytes && !plan.stream.ring_bytes &&
+                plan.pinned_bytes == whole.pinned_bytes && plan.workspace_bytes == whole.workspace_bytes,
+            (name + ": every layer stays on the device at a cap of 0").c_str());
+    require(plan.stream_refusal && std::string(plan.stream_refusal) == why,
+            (name + ": the cap is told why (" + (plan.stream_refusal ? plan.stream_refusal : "nothing") + ")").c_str());
+    require(est.dense_layers == 0, (name + ": the estimate offers no dense layers").c_str());
+  };
+  const char* no_kv = "attention without a k or v projection of its own (v from k, or another block's K/V)";
+  auto blocks = layers();
+  check(blocks, nullptr, "plain layers");
+  blocks.push_back(experts());
+  check(blocks, nullptr, "plain layers and a layer's experts");
+  blocks.back().moe.has_mlp = 1;
+  blocks.back().moe.mlp = 3;
+  check(blocks, "an MLP beside a layer's experts", "an MLP beside a layer's experts");
+  blocks = layers();
+  blocks[2].attn.v_from_k = 1;
+  blocks[2].attn.v = -1;
+  check(blocks, no_kv, "v from k");
+  blocks = layers();
+  blocks[2].attn.kv_shared = 1;
+  blocks[2].attn.k = blocks[2].attn.v = -1;
+  check(blocks, no_kv, "another block's K/V");
+  blocks = layers();
+  blocks[3].mlp.has_per_layer = 1;
+  check(blocks, "per-layer inputs", "an MLP's per-layer stage");
+  blocks = layers();
+  flyx_block inputs{};
+  inputs.kind = FLYX_BLOCK_PER_LAYER_INPUT;
+  inputs.per_layer_input.table = kRouter;  // any table: only its block's kind is read here
+  inputs.per_layer_input.proj = -1;
+  blocks.push_back(inputs);
+  check(blocks, "per-layer inputs", "a per-layer input block");
+}
+
+// Cold experts by what an MoE block is (cold_refusal).  A layer with GELU experts, a per-expert route scale, a router
+// norm of its own, an MLP beside the experts, a norm after them or a norm after their sum (Gemma 4 26B-A4B's layers
+// have all six) keeps every expert on the device where fewer were asked for, on mapped pages as off them: no cold
+// path was written for it.  The plan gives it no cold expert and asks the driver for no host pages, the estimate does
+// not count it among the layers a split may thin (experts_per_layer) and weighs it as the whole model, and its reason
+// is its own, not the CPU path's "the clamped SwiGLU".
+void resident_only_experts() {
+  constexpr int h = 64, e = 2;
+  std::vector<uint16_t> values(size_t(e) * 2 * h * h, 0x3f80);
+  const flyx_tensor_view gate_up{"gate_up", FLYX_DT_BF16, 3, {e, 2 * h, h}, values.data(), values.size() * 2};
+  const flyx_tensor_view down{"down", FLYX_DT_BF16, 3, {e, h, h}, values.data(), values.size()};
+  const flyx_tensor_view router{"router", FLYX_DT_BF16, 2, {e, h}, values.data(), size_t(e) * h * 2};
+  const flyx_weight weights[] = {{&gate_up}, {&down}, {&router}};
+  flyx_block b{};
+  b.kind = FLYX_BLOCK_MOE;
+  b.moe.hidden = b.moe.inter = h;
+  b.moe.n_experts = b.moe.top_k = e;
+  b.moe.gate_up = 0, b.moe.down = 1, b.moe.router = 2;
+  b.moe.router_bias = b.moe.gate = b.moe.up = b.moe.gate_b = b.moe.up_b = b.moe.down_b = b.moe.router_logit_b = -1;
+  b.moe.post_conv = b.moe.res_query = b.moe.sconv = -1;
+  flyx_model_desc d{};
+  d.weights = weights;
+  d.n_weights = 3;
+  d.blocks = &b;
+  d.n_blocks = 1;
+  flyx_open_options opts{};
+  opts.options = "expert_path_cache=0";
+  flyx_load_estimate whole{}, est{};
+  require(estimate_load(&d, &opts, 0, 0, &est) == 0 && est.experts_per_layer == e,
+          "a layer of SwiGLU experts is one a split may thin");
+  require(cold_refusal(b.moe).empty() && cpu_computes_experts(d, b.moe), "a cold path takes a layer of SwiGLU experts");
+  struct Feature {
+    const char* why;
+    void (*set)(flyx_moe_block&);
+  };
+  const Feature features[] = {
+      {"GELU experts", [](flyx_moe_block& f) { f.act = FLYX_MOE_GELU_TANH; }},
+      {"a per-expert route scale", [](flyx_moe_block& f) { f.has_expert_scale = 1; }},
+      {"a router norm of its own", [](flyx_moe_block& f) { f.has_router_norm = 1; }},
+      {"an MLP beside the experts", [](flyx_moe_block& f) { f.has_mlp = 1; }},
+      {"a norm after the experts", [](flyx_moe_block& f) { f.has_post_norm = 1; }},
+      {"a norm after their sum", [](flyx_moe_block& f) { f.has_out_norm = 1; }},
+  };
+  const flyx_block plain = b;
+  for (const Feature& feature : features) {
+    b = plain;
+    feature.set(b.moe);
+    const std::string why = feature.why;
+    const std::string cpu = cpu_refusal(d, b.moe);
+    require(cold_refusal(b.moe) == why && cpu == why && !cpu_computes_experts(d, b.moe),
+            (why + ": no cold path takes the layer, under that name (" + cpu + ")").c_str());
+    for (const bool direct : {true, false}) {
+      BackendOptions options;
+      options.gpu_experts = 0;
+      options.expert_direct = direct;
+      options.expert_path_cache = "0";
+      const auto plan = plan_offload(d, options);
+      require(plan.hot[0] == e && plan.hot[1] == e && !plan.direct && !plan.cold.pairs && !plan.pinned_bytes &&
+                  !plan.pageable_bytes,
+              (why + ": every expert on the device at a cap of none" + (direct ? "" : ", off mapped pages")).c_str());
+      require(plan.resident_only_why == std::map<std::string, int>{{why, 1}} && !plan.kept_whole &&
+                  plan.kept_whole_why.empty() && plan.cpu_why.empty(),
+              (why + ": kept whole under its own reason, none of the CPU path's").c_str());
+    }
+    opts.gpu_experts_plus_one = 0;
+    require(estimate_load(&d, &opts, 0, 0, &whole) == 0 && whole.experts_per_layer == 0 && whole.weights_bytes > 0,
+            (why + ": not a layer a split may thin").c_str());
+    opts.gpu_experts_plus_one = flyx_encode_cap(0);
+    require(estimate_load(&d, &opts, 0, 0, &est) == 0 && est.experts_per_layer == 0 && est.cold_path == 0 &&
+                !est.cpu_experts && !est.offload_pinned_bytes && !est.offload_pageable_bytes &&
+                est.weights_bytes == whole.weights_bytes,
+            (why + ": a cap of none estimates the whole layer on the device").c_str());
+  }
+  // every one of them (26B-A4B's layer), gate and up stacked at load: the reasons in cold_refusal's order, before the
+  // CPU path's
+  b = plain;
+  for (const Feature& feature : features) feature.set(b.moe);
+  require(cold_refusal(b.moe) == "GELU experts, a per-expert route scale, a router norm of its own, an MLP beside the "
+                                 "experts, a norm after the experts, a norm after their sum",
+          "a layer with every one of them names each");
+  b.moe.gate_up = -1;
+  b.moe.gate = b.moe.up = 0;  // the tensors' shapes are not read here
+  require(cpu_refusal(d, b.moe) == cold_refusal(b.moe) + ", gate and up stacked at load",
+          "the CPU path's own reasons follow, the clamped SwiGLU not among them");
+}
+
+// The descriptor checks that share a drafter's or a table's line with main's kinds.  A kv-shared MTP drafter (Gemma
+// 4's assistant) is a drafter as MTP is: layer-major passes are refused under the drafters' reason, and its layers
+// are its own, never the target's dense layers (a cap of 0 layers beside it asks nothing of a target that has none).
+// Per-layer inputs (E2B's and E4B's) take ordinary passes too.
+void new_kinds_in_descriptor_checks() {
+  AssistantDesc a;
+  BackendOptions options;
+  options.prefill_layer_major = 256;
+  auto plan = plan_offload(a.desc, options);
+  require(plan.layer_major_refusal && std::string(plan.layer_major_refusal) == "an MTP, EAGLE-4 or DV drafter",
+          "layer-major passes are refused beside a kv-shared MTP drafter, as beside MTP");
+  options.gpu_layers = 0;
+  plan = plan_offload(a.desc, options);
+  require(plan.stream.blocks.empty() && !plan.stream_refusal,
+          "a kv-shared MTP drafter's layers are drafter blocks: no target layer was asked to stream");
+  flyx_block inputs{};
+  inputs.kind = FLYX_BLOCK_PER_LAYER_INPUT;
+  flyx_model_desc d{};
+  d.blocks = &inputs;
+  d.n_blocks = 1;
+  options.gpu_layers = INT_MAX;
+  plan = plan_offload(d, options);
+  require(plan.layer_major_refusal && std::string(plan.layer_major_refusal) == "per-layer inputs",
+          "layer-major passes are refused beside per-layer inputs");
+}
+
+// An MLP body (body_only: a hyper-connection's) is a plain MLP.  Its paths run SwiGLU and write down's rows, so one of
+// another activation, with a norm after down, an out scale or a per-layer stage is refused at load (bind's mlp() and
+// supported(), under one text), not run as a plain one.
+void mlp_body_stages() {
+  flyx_bmodel m;
+  MlpBlock f;
+  f.hidden = f.inter = 64;
+  f.body_only = true;
+  std::string why;
+  require(supported(&m, f, &why), "a plain MLP body");
+  auto refused = [&](const MlpBlock& body, const char* what) {
+    require(!supported(&m, body, &why) && why.find("an MLP body (body_only)") != std::string::npos, what);
+  };
+  static float one = 1.f;  // only the pointers' presence is read
+  MlpBlock g = f;
+  g.act = FLYX_MOE_GELU_TANH;
+  refused(g, "a GELU MLP body is refused");
+  g = f;
+  g.post_norm.w = &one;
+  refused(g, "an MLP body with a norm after down is refused");
+  g.out_scale = &one;
+  refused(g, "an MLP body with an out scale is refused");
+  g = f;
+  g.per_layer = 0;
+  refused(g, "an MLP body with a per-layer stage is refused");
+  g.body_only = false;
+  require(supported(&m, g, &why), "the same stage on an MLP that adds to the residual");
+}
+
+// The estimate keeps its session and pass sizing beside the two block kinds Gemma 4 adds: per-layer inputs (E2B's and
+// E4B's; a pass holds them a row, RowBufs::pli) and a kv-shared MTP drafter with its layers (the assistant).  Unsized
+// (shape_blocks stops at a kind it has no case for) the estimate falls back to its runtime floor and the load opens
+// short, as it did for the vision kinds.  The description offers no split: its attention has no k and v of its own.
+void new_kinds_session_estimates() {
+  // The per-layer dim is wide enough that a pass's rows of it (768 rows between the two sizes the estimate's line goes
+  // through: 3 MiB) outgrow the mapping granule the prefill buffers are rounded to.
+  constexpr int H = 256, I = 512, V = 64, D = 1024, AH = 64, AI = 128;  // the target's, per-layer dim, the drafter's
+  auto view = [](const char* name, int rows, int cols) {
+    return flyx_tensor_view{name, FLYX_DT_BF16, 2, {rows, cols}, nullptr, size_t(rows) * cols * 2, nullptr, 0, nullptr};
+  };
+  const flyx_tensor_view gate = view("gate", I, H), down = view("down", H, I);
+  const flyx_tensor_view pl_gate = view("per_layer_gate", D, H), pl_proj = view("per_layer_proj", H, D);
+  const flyx_tensor_view table = view("per_layer_table", V, D), proj = view("per_layer_model_proj", D, H);
+  const flyx_tensor_view q = view("q", AH, AH), a_gate = view("assistant_gate", AI, AH);
+  const flyx_tensor_view a_down = view("assistant_down", AH, AI);
+  const flyx_tensor_view pre = view("pre_proj", AH, 2 * H), post = view("post_proj", H, AH);
+  const flyx_weight weights[] = {{&gate},   {&gate},   {&down}, {&pl_gate}, {&pl_proj}, {&table}, {&proj},
+                                 {&q},      {&q},      {&a_gate}, {&a_gate}, {&a_down},  {&pre},   {&post}};
+  flyx_state states[2]{};  // the drafter's, from n_blocks 5
+  states[0].kind = FLYX_STATE_KV;  // the target's cache its layer reads
+  states[0].layers = states[0].n_kv = 1;
+  states[0].head_dim = AH;
+  states[1].kind = FLYX_STATE_RING;
+  states[1].width = H;
+  flyx_block blocks[5]{};
+  blocks[0].kind = FLYX_BLOCK_MLP;  // the target's MLP, from n_blocks 2 with its per-layer stage
+  flyx_mlp_block& f = blocks[0].mlp;
+  f.hidden = H, f.inter = I;
+  f.gate = 0, f.up = 1, f.down = 2;
+  blocks[1].kind = FLYX_BLOCK_PER_LAYER_INPUT;
+  flyx_per_layer_input_block& p = blocks[1].per_layer_input;
+  p.hidden = H, p.layers = 1, p.dim = D, p.vocab = V;
+  p.table = 5, p.proj = 6;
+  blocks[2].kind = FLYX_BLOCK_ATTN;  // the drafter's layer: q and o alone, on the target's K/V
+  flyx_attn_block& a = blocks[2].attn;
+  a.hidden = a.head_dim = AH;
+  a.n_heads = a.n_kv = 1;
+  a.kv_shared = 1;
+  a.q = 7, a.o = 8, a.k = a.v = -1;
+  a.kv = 0;
+  a.norm.w = a.q_norm.w = a.k_norm.w = a.q_b = a.k_b = a.v_b = a.o_b = a.sinks = -1;
+  blocks[3].kind = FLYX_BLOCK_MLP;
+  blocks[3].mlp.hidden = AH, blocks[3].mlp.inter = AI;
+  blocks[3].mlp.gate = 9, blocks[3].mlp.up = 10, blocks[3].mlp.down = 11;
+  blocks[3].mlp.norm.w = -1;
+  blocks[4].kind = FLYX_BLOCK_KV_SHARED_MTP;
+  flyx_kv_shared_mtp_block& g = blocks[4].kv_shared_mtp;
+  g.hidden = AH, g.target_hidden = H, g.vocab = V;
+  g.first_layer = 2, g.layers = 1;
+  g.pre_proj = 12, g.post_proj = 13;
+  g.embed = g.head = g.target_head = g.centroids = g.token_order = -1;
+  g.ring = 1;
+  flyx_model_desc desc{};
+  desc.hidden = H;
+  desc.vocab = V;
+  desc.weights = weights;
+  desc.n_weights = 14;
+  desc.states = states;
+  desc.blocks = blocks;
+  flyx_open_options opts{};
+  // A session's device bytes are whole mapping granules (seq_size rounds its arena up), so a few buffers more may
+  // leave them as they were.  The context makes the cache the drafter's layer reads (alone of its row size: whole on
+  // the device, K's and V's rows of every position) several granules of 2 MiB, which no rounding hides.
+  opts.max_ctx = 32768;
+  const uint64_t cache = 2ull * uint64_t(opts.max_ctx) * AH * sizeof(uint16_t);
+  flyx_load_estimate text{}, layered{}, drafted{};
+  desc.n_blocks = 1;
+  require(estimate_load(&desc, &opts, 0, 0, &text) == 0 && text.session_bytes > 0 && text.prefill_row_bytes > 0,
+          "a text model's estimate sizes its session and passes");
+  f.has_post_norm = f.has_per_layer = 1;
+  f.per_layer_input = 1, f.per_layer_index = 0;
+  f.per_layer_gate = 3, f.per_layer_proj = 4;
+  desc.n_blocks = 2;
+  require(estimate_load(&desc, &opts, 0, 0, &layered) == 0 && layered.session_bytes > 0 &&
+              layered.prefill_row_bytes > text.prefill_row_bytes,
+          "per-layer inputs keep the estimate's sizing, a pass holding them a row");
+  require(layered.dense_layers == 0 && layered.experts_per_layer == 0, "per-layer inputs offer no split");
+  desc.n_blocks = 5;
+  desc.n_states = 2;
+  // larger by the cache, less at most a granule of the smaller session's rounding
+  require(estimate_load(&desc, &opts, 0, 0, &drafted) == 0 &&
+              drafted.session_bytes + drafted.kv_mapping_granularity > layered.session_bytes + cache &&
+              drafted.prefill_row_bytes > 0 && drafted.draft_weights_bytes > 0,
+          "a kv-shared MTP drafter keeps the estimate's sizing, its session holding the cache its layer reads");
+  require(drafted.dense_layers == 0 && drafted.experts_per_layer == 0,
+          "a drafter's layers on another block's K/V offer no split");
+}
+
 // A core reader of the model file for the loader's copies (flyx_file_reads): each range served from a copy of its
 // bytes, and what it was asked kept.
 struct FakeFileReads {
@@ -4794,6 +5532,29 @@ void packed_drafter(bool compact) {
   require(compact ? lin.q && m.bytes == 40 : lin.packed() && m.bytes == 68, "packed drafter policy and bytes");
   // What is reported is what the drafter holds: a Q8_0 file kept packed under auto is q8, not the nvfp4 asked.
   require(std::string(held_precision({&lin})) == (compact ? "nvfp4" : "q8"), "a drafter's precision as it is held");
+}
+
+// Gemma 4's assistant's own head gets a 1-bit copy where its drafts score it whole, none where it is clustered (its
+// drafts score its best clusters' tokens on the head itself).
+void assistant_head_copy() {
+  for (const int clusters : {0, 16}) {
+    flyx_bmodel m;
+    HeadBlock h;
+    h.hidden = 128;
+    h.vocab = kDraftPickFloats;
+    const size_t n = size_t(h.vocab) * size_t(h.hidden);
+    h.w = m.alloc<bf16>(n);
+    CK(cudaMemset(h.w, 0, n * sizeof(bf16)));
+    KvSharedMtpBlock g;
+    g.head = 0;
+    g.n_centroids = clusters;
+    m.blocks = {h, g};
+    m.kv_shared_mtp_block = 1;
+    make_draft_weights(&m);
+    const bool copied = block<HeadBlock>(&m, 0).coarse.bits != nullptr;
+    require(copied == !clusters, clusters ? "no 1-bit copy of a clustered assistant head"
+                                          : "a 1-bit copy of an assistant head scored whole");
+  }
 }
 
 void held_labels() {
@@ -8727,11 +9488,13 @@ int main(int argc, char** argv) {
     expert_page_refusals();
     vision_estimates();
     vision_session_estimates();
+    token_table_estimates();
     companion_estimates();
     route_budget_and_ticket();
     dense_stream_before_cpu_path();
     kv_estimates();
     copy_layout();
+    assistant_estimates();
     expert_estimates();
     cold_archive_bounce();
     router_f32_estimates();
@@ -8740,6 +9503,11 @@ int main(int argc, char** argv) {
     ple_beside_offload();
     ple_beside_host_embedding();
     layer_estimates();
+    unstreamed_descriptions();
+    resident_only_experts();
+    new_kinds_in_descriptor_checks();
+    mlp_body_stages();
+    new_kinds_session_estimates();
     staging_rollover();
     prefill_slab_zero_refused();
     expert_staging();
@@ -8752,6 +9520,14 @@ int main(int argc, char** argv) {
     residual_query_extent();
     scratch_planes();
     drafter_dimensions();
+    clustered_assistant_head();
+    fp8_cache_shapes();
+    sparse_attention_head_dim();
+    post_norm_adapters();
+    mtp_layer_stages();
+    dv_canvas_stages();
+    drafters_beside_scaled_embedding();
+    batched_attention();
     staging_width();
     staging_file_ranges();
     certified_head_capability();
@@ -8783,6 +9559,7 @@ int main(int argc, char** argv) {
     quantized_bytes(DraftQuant::kNvfp4);
     packed_drafter(false);
     packed_drafter(true);
+    assistant_head_copy();
     held_labels();
     env_aliases();
     plan_facts_static_key_and_cache();

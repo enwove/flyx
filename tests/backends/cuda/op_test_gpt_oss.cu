@@ -22,13 +22,6 @@ namespace {
 
 constexpr int kRounds = 64, kPrefills = 8;  // attention()'s splits in a round and a prefill (backend.h)
 
-void round_q8_row(double* row, int K) {
-  std::vector<int8_t> p(static_cast<size_t>(K));
-  std::vector<float> d(static_cast<size_t>(K / 32));
-  ops::round_q8(row, K, p.data(), d.data());
-  for (int i = 0; i < K; ++i) row[i] = double(p[size_t(i)]) * double(d[size_t(i / 32)]);
-}
-
 // The experts' scratch (op_test.cuh's moe_scratch) as a gpt-oss session's is.
 MoeScratch gpt_oss_scratch(int R, int top_k, int E, int H, int I) {
   MoeScratch msc = moe_scratch(R, top_k, E, H, I);

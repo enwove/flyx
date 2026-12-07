@@ -240,6 +240,15 @@ PackedPeek packed_peek(const std::string& path, const PathAllowFn& allow_path) {
     out.projector = out.projector || role == "projector";
     if (role != "drafter") continue;
     const auto& bh = obj(b, "header");
+    // A drafter directory's config names it as --drafter does (Gemma 4's assistant: "mtp", its header's draft kind
+    // "gemma4_mtp"; the block drafters by their kinds), where its architecture is one drafter_kind_of knows.
+    std::string word;
+    if (const auto& dc = obj(b, "directory_config"); dc.contains("architectures") && dc["architectures"].is_array()) {
+      std::vector<std::string> names;
+      for (const auto& a : dc["architectures"])
+        if (a.is_string()) names.push_back(a.get<std::string>());
+      word = drafter_kind_of(names);
+    }
     std::string kind;
     if (str(bh, "arch") == "dflash") {  // llama.cpp's: a Markov head is DSpark's
       const auto& g = obj(bh, "gguf");
@@ -247,14 +256,10 @@ PackedPeek packed_peek(const std::string& path, const PathAllowFn& allow_path) {
       kind = markov != g.end() && markov->is_boolean() && markov->get<bool>() ? "dspark" : "dflash2";
     } else if (mtp_layers(bh) > 0) {
       kind = "mtp";
+    } else if (!word.empty()) {
+      kind = word;
     } else if (!obj(bh, "draft").empty()) {
       kind = str(obj(bh, "draft"), "kind");
-    } else if (const auto& dc = obj(b, "directory_config");
-               dc.contains("architectures") && dc["architectures"].is_array()) {
-      std::vector<std::string> names;
-      for (const auto& a : dc["architectures"])
-        if (a.is_string()) names.push_back(a.get<std::string>());
-      kind = drafter_kind_of(names);
     }
     out.drafters.push_back(kind);
   }

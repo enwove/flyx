@@ -310,10 +310,10 @@ std::string cpu_refusal(const flyx_model_desc& d, const flyx_moe_block& f) {
     const int a = w >= 0 && w < d.n_weights ? d.weights[w].activations : FLYX_ACT_FORMAT;
     return a == FLYX_ACT_FORMAT || a == FLYX_ACT_Q8;
   };
-  std::string why;
+  std::string why = cold_refusal(f);  // what no cold path takes, the CPU's among them (GELU is named there)
   auto add = [&](const char* what) { why += (why.empty() ? "" : ", ") + std::string(what); };
   if (f.gate_up < 0 && !f.separate_gate_up) add("gate and up stacked at load");
-  if (f.act != FLYX_MOE_SITU && f.act != FLYX_MOE_SWIGLU) add("the clamped SwiGLU");
+  if (f.act != FLYX_MOE_SITU && f.act != FLYX_MOE_SWIGLU && f.act != FLYX_MOE_GELU_TANH) add("the clamped SwiGLU");
   if (f.gate_b >= 0 || f.up_b >= 0 || f.down_b >= 0) add("expert biases");
   if (!inputs(f.gate_up < 0 ? f.gate : f.gate_up) || (f.gate_up < 0 && !inputs(f.up)) || !inputs(f.down))
     add("bf16 or MXFP8 inputs");
@@ -364,12 +364,28 @@ static const char* layer_major_refusal(const flyx_model_desc& d) {
   };
   for (int i = 0; i < d.n_blocks; ++i) {
     const auto& b = d.blocks[i];
-    if (b.kind == FLYX_BLOCK_MTP || b.kind == FLYX_BLOCK_EAGLE4 || b.kind == FLYX_BLOCK_DV)
+    if (b.kind == FLYX_BLOCK_MTP || b.kind == FLYX_BLOCK_KV_SHARED_MTP || b.kind == FLYX_BLOCK_EAGLE4 ||
+        b.kind == FLYX_BLOCK_DV)
       return "an MTP, EAGLE-4 or DV drafter";
     if (b.kind == FLYX_BLOCK_HC || b.kind == FLYX_BLOCK_PLE || (b.kind == FLYX_BLOCK_ATTN && b.attn.has_indexer))
       return "hyper-connections, PLE or an index projection";
+    // A pass's per-layer inputs are written once and read by every later layer's MLP: no pass has run them a sub-pass
+    // at a time.
+    if (b.kind == FLYX_BLOCK_PER_LAYER_INPUT) return "per-layer inputs";
     if ((b.kind == FLYX_BLOCK_ATTN && adapted(b.attn.lora)) || (b.kind == FLYX_BLOCK_MLP && adapted(b.mlp.lora)))
       return "adapters";
+  }
+  return nullptr;
+}
+
+const char* stream_refusal(const flyx_model_desc& d) {
+  for (int i = 0; i < d.n_blocks; ++i) {
+    const auto& b = d.blocks[i];
+    if (b.kind == FLYX_BLOCK_ATTN && (b.attn.kv_shared || b.attn.v_from_k || b.attn.k < 0 || b.attn.v < 0))
+      return "attention without a k or v projection of its own (v from k, or another block's K/V)";
+    if (b.kind == FLYX_BLOCK_PER_LAYER_INPUT || (b.kind == FLYX_BLOCK_MLP && b.mlp.has_per_layer))
+      return "per-layer inputs";
+    if (b.kind == FLYX_BLOCK_MOE && b.moe.has_mlp) return "an MLP beside a layer's experts";
   }
   return nullptr;
 }
@@ -412,7 +428,8 @@ static LoadLayout make_plan(const flyx_model_desc& d, const BackendOptions& o) {
            partner[f.down] == first(f);
   };
   // The driver's host pages are probed only where a layer has cold experts: a model that keeps every expert on the
-  // device (a dense one too) never maps one, and a refused probe must not fail its load.
+  // device (a dense one too, and one whose layers no cold path takes: cold_refusal) never maps one, and a refused
+  // probe must not fail its load.
   const bool exact = !o.layer_gpu_experts.empty();
   const auto requested = exact ? exact_expert_hot(d, o.layer_gpu_experts) : std::vector<int>{};
   const auto requested_hot = [&](const flyx_moe_block& f) {
@@ -421,7 +438,7 @@ static LoadLayout make_plan(const flyx_model_desc& d, const BackendOptions& o) {
     return requested[size_t(w)] >= 0 ? requested[size_t(w)] : f.n_experts;
   };
   const bool any_cold = std::any_of(d.blocks, d.blocks + d.n_blocks, [&](const flyx_block& b) {
-    return b.kind == FLYX_BLOCK_MOE && requested_hot(b.moe) < b.moe.n_experts;
+    return b.kind == FLYX_BLOCK_MOE && requested_hot(b.moe) < b.moe.n_experts && cold_refusal(b.moe).empty();
   });
   const bool mapped = any_cold && o.expert_direct && expert_pages_supported();
   if (exact && any_cold && o.expert_direct && !mapped)
@@ -433,6 +450,11 @@ static LoadLayout make_plan(const flyx_model_desc& d, const BackendOptions& o) {
       if (b.mtp.has_hc)
         for (int hc : {b.mtp.hc_attn, b.mtp.hc_ffn, b.mtp.hc_head}) draft.at(size_t(hc)) = 1;
     }
+    // A kv-shared MTP drafter's layers (an attention and an MLP block each) are its own as MTP's are, never the
+    // target's dense layers.
+    if (o.gpu_layers != INT_MAX && b.kind == FLYX_BLOCK_KV_SHARED_MTP)
+      for (int64_t j = 0; j < 2 * int64_t(b.kv_shared_mtp.layers); ++j)
+        draft.at(size_t(b.kv_shared_mtp.first_layer + j)) = 1;
     if (b.kind != FLYX_BLOCK_MOE) continue;
     const auto& f = b.moe;
     if (f.hidden < 1 || f.inter < 1 || f.inter > INT_MAX / 2 || f.n_experts < 1 || f.n_experts > kMoeRouteMaxExperts ||
@@ -467,16 +489,28 @@ static LoadLayout make_plan(const flyx_model_desc& d, const BackendOptions& o) {
     const auto& f = d.blocks[i].moe;
     if (exact) {
       const int hot = requested_hot(f);
+      // (a layer no cold path takes, cold_refusal, keeps every expert: a split of it is refused with the reason)
+      if (hot < f.n_experts && !cold_refusal(f).empty())
+        throw std::runtime_error("exact expert split is unavailable for this layer: " + cold_refusal(f));
       if (hot < f.n_experts && (!own(f) || (!mapped && !cpu_computes_experts(d, f))))
         throw std::runtime_error("exact expert split is unavailable for this layer");
       for (int w : projections(f)) plan.hot[w] = hot;
       continue;
     }
-    if (const std::string refusal = mapped ? std::string() : cpu_refusal(d, f); !refusal.empty()) {
-      // Every expert stays on the device: off the mapped path where the CPU path does not compute the layer.
+    // Every expert stays on the device: on every path where none takes the layer (cold_refusal: mapped pages
+    // neither), off the mapped path where the CPU path does not compute it.
+    const std::string resident_only = cold_refusal(f);
+    if (const std::string refusal = !resident_only.empty() ? resident_only
+                                    : mapped               ? std::string()
+                                                           : cpu_refusal(d, f);
+        !refusal.empty()) {
       if (o.gpu_experts < f.n_experts && seen.insert(first(f)).second) {
-        ++plan.kept_whole;
-        ++plan.kept_whole_why[refusal];
+        if (!resident_only.empty()) {
+          ++plan.resident_only_why[refusal];
+        } else {
+          ++plan.kept_whole;
+          ++plan.kept_whole_why[refusal];
+        }
       }
       for (int w : projections(f)) plan.hot[w] = f.n_experts;
       continue;
@@ -705,7 +739,15 @@ static LoadLayout make_plan(const flyx_model_desc& d, const BackendOptions& o) {
     plan.post_bind_workspace_bytes = size_add(plan.post_bind_workspace_bytes, place_bytes);
     plan.pageable_bytes = size_add(plan.pageable_bytes, n * (2 * sizeof(int) + sizeof(uint64_t) + sizeof(uint32_t)));
   }
+  // Where layer streaming does not take the description (stream_refusal) streamed_blocks names no block and every
+  // layer stays on the device; a cap below the target's layers is told why at load.
   plan.stream = estimate_stream(d, draft, o);
+  if (const char* why = o.gpu_layers != INT_MAX ? stream_refusal(d) : nullptr) {
+    int layers = 0;
+    for (int i = 0; i < d.n_blocks; ++i)
+      layers += !draft[size_t(i)] && (d.blocks[i].kind == FLYX_BLOCK_ATTN || d.blocks[i].kind == FLYX_BLOCK_GDN);
+    if (o.gpu_layers < layers) plan.stream_refusal = why;
+  }
   plan.workspace_bytes = size_add(plan.workspace_bytes, size_add(plan.stream.ring_bytes, plan.cold.device_bytes()));
   plan.post_bind_workspace_bytes = size_add(plan.post_bind_workspace_bytes, plan.cold.device_bytes());
   plan.pageable_bytes = size_add(plan.pageable_bytes, plan.cold.pageable_bytes());

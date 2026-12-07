@@ -1413,6 +1413,20 @@ int main() {
                 plan::copy_position_bytes(none, 2) == 0,
             "a copy's bytes a position: Inkling-2's global layer 576 at 2 bits, 1088 at 3 (padded as at 4), the 27B's "
             "544 and 864");
+      // A cache of heads wider than a cache in tiers takes (kv_storage::kTierHeadDimMost: an attention block's 512)
+      // stays whole on the device and has no copy: none where it is the only cache, else the next cache's.
+      flyx_state wide[2]{};
+      wide[0].kind = FLYX_STATE_KV, wide[0].layers = 1, wide[0].n_kv = 2, wide[0].head_dim = 512;
+      wide[1] = q27[0];
+      flyx_model_desc d512{};
+      d512.n_states = 1;
+      d512.states = wide;
+      const bool alone = plan::copy_position_bytes(d512, 2) == 0 && plan::copy_position_bytes(d512, 3) == 0 &&
+                         plan::copy_position_bytes(d512, 4) == 0;
+      d512.n_states = 2;
+      check(alone && plan::copy_position_bytes(d512, 2) == 544 && plan::copy_position_bytes(d512, 3) == 864,
+            "no copy of a cache of 512-wide heads, which is never in tiers: none where it is the only cache, the "
+            "27B-shaped cache's 544 and 864 where one follows it");
     }
     ResourceLedger ledger2;
     plan::Budget b2;  // its leases are ledger2's: after it

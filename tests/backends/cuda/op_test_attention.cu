@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Kernel tests: attention: attn_prep, the split kernel, the tensor-core kernel, the FP8 cache, strata attention.
 #include <cuda.h>
+#include <stdexcept>
 #include "tests/backends/cuda/op_test.cuh"
 #include "backends/cuda/blocks.h"
 #include "backends/cuda/runtime/strata_snapshot.h"
@@ -11,7 +12,8 @@ namespace {
 // Decode and verification attention against the reference: the float32 sums over the keys; with q and p as one
 // binary16 (the tensor-core kernel's default where llama.cpp rounds them so) prefill attention's.
 double rows_tolerance(bool mma, int parts, int nh, int nkv, int hd, int ctx) {
-  const bool one = mma && (parts == 1 || (parts == 0 && nh / nkv > 4 && hd >= 256));
+  // one binary16 part of q and p: asked for, where llama.cpp rounds them so, and always at head dim 512
+  const bool one = mma && (parts == 1 || hd > 256 || (parts == 0 && nh / nkv > 4 && hd >= 256));
   return one ? 3e-3 : ctx > 1000 ? 1e-4 : 2e-5;
 }
 
@@ -308,7 +310,10 @@ void test_attention(int hd, int rot, int nh, int nkv, int rows, int ctx, bool ca
         for (int d = 0; d < hd; ++d) o[d] *= ops::sigmoid(qkv[size_t(r) * ld + nh * hd + h * hd + d]);
       }
   }
-  expect("attention " + tag, down(dout, out.size()), out, ctx > 1000 ? 1e-4 : 2e-5);  // float32 sums over the keys
+  // The rows of attention_rows_mma_from's keys or more on the tensor-core rows kernel (at head dim 512 from
+  // min(rows_mma_from, 16384 / nh) keys, one binary16 part of q and p), the others float32 sums over the keys
+  const bool tc_rows = window == 0 && ctx + rows >= attention_rows_mma_from(opts(TL), nh, nkv, hd);
+  expect("attention " + tag, down(dout, out.size()), out, rows_tolerance(tc_rows, 0, nh, nkv, hd, ctx));
   if (window > 0) {  // sliding-window ring buffer (KvRef::ring > 0): bit-identical to flat cache across ring wraps
     const int ring = window + rows + 7;
     const size_t stride = size_t(nkv) * hd;
@@ -332,6 +337,7 @@ void test_attention(int hd, int rot, int nh, int nkv, int rows, int ctx, bool ca
     expect("attention, sliding-window ring: same bits " + tag, down(doutr, out.size()), down(dout, out.size()), 0);
     for (void* p : std::initializer_list<void*>{dKr, dVr, dqr, doutr}) CK(cudaFree(p));
   }
+  Vec alone;  // causal: each row's bits decoded alone
   if (causal) {  // each row alone (decoding) gives the bits of all rows together (verification)
     const Vec all = down(dout, out.size());
     float* dout1 = dev<float>(out.size());
@@ -339,7 +345,8 @@ void test_attention(int hd, int rot, int nh, int nkv, int rows, int ctx, bool ca
       attention_split(dq + size_t(r) * nh * hd, dK, dV, nh, nkv, hd, 1, true, 1, float(1.0 / std::sqrt(hd)), P,
                       dqkv + size_t(r) * ld + nh * hd, ld, dout1 + size_t(r) * nh * hd, nh * hd, part, splits, TL, r,
                       window);
-    expect("attention row by row: same bits " + tag, down(dout1, out.size()), all, 0);
+    alone = down(dout1, out.size());
+    expect("attention row by row: same bits " + tag, alone, all, 0);
   }
   if (window == 0) {  // the float32 kernels alone, the tensor-core one for every row, and each for half the rows
     struct Choice {
@@ -385,6 +392,125 @@ void test_attention(int hd, int rot, int nh, int nkv, int rows, int ctx, bool ca
     expect_windows<kv16>("attention, tensor cores " + tag, dq, dK, dV, nullptr, nullptr, nh, nkv, hd, rows, ctx + rows,
                          P, dqkv + nh * hd, ld, down(dout, out.size()));
   }
+  if (causal && window == 0 && rows > FLYX_MAX_ROWS) {
+    // attention() of more causal rows than a round has: a prefill pass on the tensor-core kernel where it takes the
+    // pass (its bits); under attention=split on the split kernel (at head dim 512 16 rows at a time), each row the
+    // bits it has alone; a wide round's rows (Launch::round_rows) on the split kernel together, each the same.
+    const float sc = float(1.0 / std::sqrt(hd));
+    const KvRef kv{dK, dV, nullptr, nullptr};
+    float *dflash = dev<float>(out.size()), *dpass = dev<float>(out.size());
+    const bool flashed =
+        attention_flash(dq, dK, dV, nh, nkv, hd, rows, sc, P, dqkv + nh * hd, ld, dflash, nh * hd, TL);
+    attention(dq, kv, nh, nkv, hd, rows, true, 0, sc, P, dqkv + nh * hd, ld, dpass, nh * hd, part, splits, TL);
+    expect("attention(), a prefill pass: " + std::string(flashed ? "the tensor-core kernel's" : "each row's alone") +
+               " bits " + tag,
+           down(dpass, out.size()), flashed ? down(dflash, out.size()) : alone, 0);
+    KernelOptions split_only;
+    split_only.attention = kAttnSplit;
+    Launch LS = TL;
+    LS.opt = &split_only;
+    attention(dq, kv, nh, nkv, hd, rows, true, 0, sc, P, dqkv + nh * hd, ld, dpass, nh * hd, part, splits, LS);
+    const Vec split_pass = down(dpass, out.size());
+    expect("attention(), a prefill pass under attention=split " + tag, split_pass, out,
+           rows_tolerance(tc_rows, 0, nh, nkv, hd, ctx));
+    expect("attention(), a prefill pass under attention=split: each row's bits alone " + tag, split_pass, alone, 0);
+    Launch LR = TL;
+    LR.round_rows = true;
+    attention(dq, kv, nh, nkv, hd, rows, true, 0, sc, P, dqkv + nh * hd, ld, dpass, nh * hd, part, splits, LR);
+    expect("attention(), a wide round's rows: each row's bits alone " + tag, down(dpass, out.size()), alone, 0);
+    CK(cudaFree(dflash));
+    CK(cudaFree(dpass));
+  }
+}
+
+// The out projection's input at head dim 512 (Gemma 4's global layers), which an attention layer has attention()
+// write itself in a pass that attention_flash_takes says the tensor-core prefill takes (regions/layers.cpp): with no
+// output attention() leaves the rows where split_out puts them, in bf16 the bits the prefill GEMM stages from its
+// float32 rows, in float32 (a scratch that keeps them for NVFP4 inputs) those rows' bits, and gemm_presplit on them
+// gives gemm's bits on those rows; passes of 17 to 100 rows (part of a tile of 64, a tile, a tile and part of the
+// next).  attention_flash_takes says no to the others (option attention=split, a sliding window, FP8 caches, a round's
+// rows, 16 rows or fewer); a prefill pass of more than 16 rows among them attention() runs 16 rows at a time on the
+// split kernel into float32 rows alone (no output refused), which the layer gives it there.
+void test_attention_staged(int nh, int nkv, int ctx) {
+  constexpr int hd = 512, N = 128, most = 100, splits = 8;  // N: the out projection's columns (the test's)
+  seed("attention staged", nh, nkv, ctx);
+  const int qw = nh * hd, cap = ctx + most;
+  const Vec Kc = randv(size_t(cap) * nkv * hd), Vc = randv(size_t(cap) * nkv * hd);
+  const Vec q = randv(size_t(most) * qw), w = randv(size_t(N) * qw, 0.05);
+  kv16 *dK = up_f16(Kc), *dV = up_f16(Vc);
+  float *dq = up(q), *d_rows = dev<float>(size_t(most) * qw);
+  float *y_rows = dev<float>(size_t(most) * N), *y_staged = dev<float>(size_t(most) * N);
+  float* part = dev<float>(attention_partial_floats(FLYX_MAX_ROWS, nh, hd, splits));
+  bf16* dw = up_bf16(w);
+  DevParams* P = params(ctx);
+  const KvRef kv{dK, dV, nullptr, nullptr};
+  const float scale = float(1.0 / std::sqrt(hd));
+  const std::string shape =
+      "hd 512, " + std::to_string(nh) + " heads over " + std::to_string(nkv) + ", ctx " + std::to_string(ctx);
+  auto verdict = [](bool ok, const std::string& what) {
+    std::printf("  %-4s %-48s\n", ok ? "ok" : "FAIL", what.c_str());
+    g_fail += !ok;
+  };
+  for (const int rows : {17, 40, 64, 100}) {
+    const std::string tag = shape + ", " + std::to_string(rows) + " rows";
+    const size_t n = size_t(rows) * qw, ny = size_t(rows) * N;
+    verdict(attention_flash_takes(kv, hd, rows, 0, TL), "attention_flash_takes: a pass on the tensor cores, " + tag);
+    for (const bool f32_rows : {false, true}) {
+      const std::string form = f32_rows ? "float32" : "bf16";
+      const size_t bytes = scratch_bytes(rows, qw, false, f32_rows);
+      unsigned char* mem = dev<unsigned char>(bytes);
+      Scratch sc = scratch_in(mem, bytes, rows, qw, false, f32_rows);
+      Launch L = TL;
+      L.scratch = &sc;
+      attention(dq, kv, nh, nkv, hd, rows, true, 0, scale, P, nullptr, 0, d_rows, qw, part, splits, L);
+      const Vec rows32 = down(d_rows, n);
+      attention(dq, kv, nh, nkv, hd, rows, true, 0, scale, P, nullptr, 0, nullptr, qw, part, splits, L);
+      std::vector<uint16_t> staged16(n), gemm16(n);
+      if (f32_rows) {
+        expect("attention()'s float32 staged rows: its float32 rows' bits, " + tag, down(sc.af32, n), rows32, 0);
+      } else {
+        CK(cudaDeviceSynchronize());
+        CK(cudaMemcpy(staged16.data(), sc.abuf, n * 2, cudaMemcpyDeviceToHost));
+      }
+      gemm_presplit(dw, N, qw, y_staged, N, rows, false, L);
+      if (!f32_rows) CK(cudaMemsetAsync(sc.abuf, 0xff, n * 2, L.st));  // NaNs: the rows read back are gemm's staging
+      gemm(d_rows, qw, dw, N, qw, y_rows, N, rows, false, L);  // the float32 rows staged in bf16 (abuf), then the GEMM
+      if (!f32_rows) {
+        CK(cudaDeviceSynchronize());
+        CK(cudaMemcpy(gemm16.data(), sc.abuf, n * 2, cudaMemcpyDeviceToHost));
+        verdict(staged16 == gemm16, "attention()'s bf16 staged rows: the GEMM's staging of its float32 rows, " + tag);
+      }
+      expect("gemm_presplit on attention()'s " + form + " staged rows: gemm's bits on its float32 rows, " + tag,
+             down(y_staged, ny), down(y_rows, ny), 0);
+      CK(cudaFree(mem));
+    }
+  }
+  // The passes the tensor-core kernel does not take; of more than 16 rows, float32 rows alone.
+  const int rows = 40, window = 32;
+  KernelOptions split_only;
+  split_only.attention = kAttnSplit;
+  Launch LS = TL, LR = TL;
+  LS.opt = &split_only;
+  LR.round_rows = true;
+  KvRef fp8 = kv;
+  fp8.ks = fp8.vs = part;  // scales: an FP8 cache, all the predicate reads of one
+  const std::string tag = shape + ", " + std::to_string(rows) + " rows";
+  verdict(!attention_flash_takes(kv, hd, rows, 0, LS), "attention_flash_takes: not under attention=split, " + tag);
+  verdict(!attention_flash_takes(kv, hd, rows, window, TL), "attention_flash_takes: not a sliding window, " + tag);
+  verdict(!attention_flash_takes(fp8, hd, rows, 0, TL), "attention_flash_takes: not on FP8 caches, " + tag);
+  verdict(!attention_flash_takes(kv, hd, rows, 0, LR), "attention_flash_takes: not a round's rows, " + tag);
+  verdict(!attention_flash_takes(kv, hd, FLYX_MAX_ROWS, 0, TL), "attention_flash_takes: not 16 rows, " + shape);
+  auto refused = [&](const Launch& L, int win) {
+    try {
+      attention(dq, kv, nh, nkv, hd, rows, true, 0, scale, P, nullptr, 0, nullptr, qw, part, splits, L, 0, win);
+    } catch (const std::logic_error&) {
+      return true;
+    }
+    return false;
+  };
+  verdict(refused(LS, 0), "attention() under attention=split: no output refused, " + tag);
+  verdict(refused(TL, window), "attention() of a sliding window: no output refused, " + tag);
+  for (void* p : std::initializer_list<void*>{dK, dV, dq, d_rows, y_rows, y_staged, part, dw, P}) CK(cudaFree(p));
 }
 
 // FP8 K/V cache (e4m3, scale = row amax / 448): attn_prep writes it, every

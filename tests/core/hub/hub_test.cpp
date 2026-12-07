@@ -709,10 +709,15 @@ void cache_snapshots(const fs::path& tmp) {
 }
 
 // ---- a drafter's kind from a cached config ----------------------------------------------------------------------
-// Its config's architecture: Tencent's DSpineDraftModel is DSpine, z-lab's DFlashDraftModel DFlash.
+// Its config's architecture: Tencent's DSpineDraftModel is DSpine, z-lab's DFlashDraftModel DFlash; Google's
+// Gemma4AssistantForCausalLM and Gemma4UnifiedAssistantForCausalLM are Gemma 4's assistant, its MTP drafter, which
+// --drafter calls mtp.
 void cached_drafter_kinds(const fs::path& tmp) {
   const std::string commit = "3333333333333333333333333333333333333333";
-  const std::pair<const char*, const char*> cases[] = {{"DSpine", "DSpineDraftModel"}, {"DFlash", "DFlashDraftModel"}};
+  const std::pair<const char*, const char*> cases[] = {{"DSpine", "DSpineDraftModel"},
+                                                       {"DFlash", "DFlashDraftModel"},
+                                                       {"Gemma-Assistant", "Gemma4AssistantForCausalLM"},
+                                                       {"Gemma-E-Assistant", "Gemma4UnifiedAssistantForCausalLM"}};
   for (const auto& [name, arch] : cases) {
     const std::string dir = std::string("models--acme--") + name;
     const std::string config = std::string(R"({"architectures": [")") + arch + R"("], "dflash_config": {}})";
@@ -726,6 +731,12 @@ void cached_drafter_kinds(const fs::path& tmp) {
         "a DSpineDraftModel: DSpine");
   check(flyx::hub::in_cache("acme/DFlash", "main", &flash) && flyx::hub::drafter_kind(flash) == "dflash",
         "a DFlashDraftModel: DFlash");
+  for (const char* name : {"acme/Gemma-Assistant", "acme/Gemma-E-Assistant"}) {
+    flyx::hub::Repo assistant;
+    check(flyx::hub::in_cache(name, "main", &assistant) && flyx::hub::is_drafter(assistant) &&
+              flyx::hub::drafter_kind(assistant) == "mtp",
+          std::string(name) + ": Gemma 4's assistant, --drafter mtp");
+  }
   const fs::path cfg = tmp / "models--acme--DFlash" / "snapshots" / commit / "config.json";
   for (bool oversized : {false, true}) {
     {

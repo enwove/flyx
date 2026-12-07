@@ -146,7 +146,7 @@ struct KernelOptions {
   bool gdn_round = true;      // a GDN layer's round in one kernel (up to 4 rows)
   bool stacks = true;         // a stack's run and the next of another block type in one round launch where compiled
                               // (gemm_blocks_staged_runs)
-  bool round_glu = true;      // a round's SwiGLU in its dp4a gate|up GEMM (gemm_blocks_round_glu_takes)
+  bool round_glu = true;      // a round's GLU, act(gate) up, in its dp4a gate|up GEMM (gemm_blocks_round_glu_takes)
   int moe_tc = -1;            // measurement: bf16 experts' prefill GEMMs on this of kMoeBf16PassConfigs (kTcConfigs
                               // numbers; -1: moe_bf16_pass's default, the GPU table's: gemm_tuning_moe_bf16_k64)
   int moe_dp4a = -1;          // measurement: every packed expert dp4a GEMM of a type that compiles it in this
@@ -315,7 +315,7 @@ struct Scratch {
   size_t side_parts_cap = 0;
   int* side_count = nullptr;
   size_t side_count_cap = 0;
-  // A round's SwiGLU written by its gate|up GEMM (Launch::glu): 8-bit rows laid out as a round's q8 (q8_round_cap
+  // A round's GLU written by its gate|up GEMM (Launch::glu): 8-bit rows laid out as a round's q8 (q8_round_cap
   // values, their scales and sums), which the down GEMM reads (glu_inputs) while q8 is still the gate|up GEMM's input.
   int8_t* q8_glu = nullptr;
   float* q8_glu_scale = nullptr;
@@ -323,12 +323,12 @@ struct Scratch {
   // The prefill rows in NVFP4 (gemm_w4a4): codes [rows][K/2], block scales [rows][K/16], row factors [rows].
   uint8_t *q4 = nullptr, *q4_scale = nullptr;
   float* q4_inv = nullptr;
-  // The SwiGLU output of gemm_glu_staged [rows][I], the input of gemm_on_glu (abuf holds the GEMM's input then).
+  // The activated rows of gemm_glu_staged [rows][I], the input of gemm_on_glu (abuf holds the GEMM's input then).
   bf16* glu = nullptr;
   size_t glu_cap = 0;
   // With NVFP4 inputs (scratch_*'s f32_rows; KernelOptions::prefill_fp4): a prefill pass's rows in float32, where
   // fused producers leave them (split_out), abuf_cap values, which the W4A4 kernels round once; and
-  // each SwiGLU row's largest |value| [rows], which the W4A4 gate|up GEMM leaves beside its bf16 rows in glu.
+  // each activated row's largest |value| [rows], which the W4A4 gate|up GEMM leaves beside its bf16 rows in glu.
   float* af32 = nullptr;
   float* glu_amax = nullptr;
   // Whether the last gemm_glu_staged ran W4A4 (glu_amax holds its rows' maxima; host state of the launches).
@@ -349,10 +349,11 @@ Scratch scratch_carve(void* mem, size_t bytes, int rows, int k_max, bool q8_part
 Scratch scratch_in(void* mem, size_t bytes, int rows, int k_max, bool q8_parts = true, bool f32_rows = false,
                    size_t planes_at = kPlanesStaged);
 // A round's gate|up rows gu [rows][ld] (gate columns 0..I-1, up I..2I-1): the GEMM that writes them also leaves
-// silu(gate) * up in 8 bits in its scratch (Scratch::q8_glu), the bits swiglu_split(..., q8) gives.
+// act(gate) * up in 8 bits in its scratch (Scratch::q8_glu), the bits swiglu_split(..., q8) gives with that act.
 struct RoundGlu {
   const float* gu;
   int ld, I;
+  int act = FLYX_MOE_SWIGLU;  // the gate's activation, as swiglu's
 };
 // A second stream a launch may fork work onto and join back from (a round's narrow GEMMs of a stack beside its wide
 // one, gemm_blocks_staged_runs; a captured round's graph runs them as parallel branches), with its two events.
@@ -364,7 +365,7 @@ struct SideStream {
 constexpr int kSideColumns = 2048;
 // Where a launch runs and what it may use: stream, scratch (only launchers
 // that stage GEMM inputs need it), options (null: the defaults); glu: a round's
-// gate|up GEMM on block weights that also writes the SwiGLU (only where
+// gate|up GEMM on block weights that also writes the GLU (only where
 // gemm_blocks_round_glu_takes says it can); side: a stream to fork onto (none: null).
 struct Launch {
   cudaStream_t st = nullptr;
@@ -383,10 +384,13 @@ struct Launch {
   // A pass only drafting reads (DV's canvas): a bf16 GEMM of 17..64 rows takes bf16 inputs on k_gemm_skinny_mt,
   // deterministic, not a row's bits alone.
   bool draft = false;
+  // A gate|up GEMM's epilogue activation (gemm_glu_staged), as swiglu's.  The last member: a braced Launch names the
+  // ones before it by place (strata_probe.cpp's sixth is round_rows).
+  int glu_act = FLYX_MOE_SWIGLU;
 };
 // The launch's options (the defaults when it has none).
 const KernelOptions& opts(const Launch& L);
-// The scratch whose 8-bit rows are the SwiGLU a gate|up GEMM left (Launch::glu): the down GEMM's input.
+// The scratch whose 8-bit rows are the GLU a gate|up GEMM left (Launch::glu): the down GEMM's input.
 Scratch glu_inputs(const Scratch& s);
 // The scratch of a launch on the side stream: the same rows, the split kernel's sums and counters of its own.
 Scratch side_scratch(const Scratch& s);
@@ -674,9 +678,9 @@ void gemm_blocks_staged(const BlockMat& W, int K, float* y, int ldy, int rows, b
 // either way.  bias: the stack's columns' (or null), as gemm_blocks_staged adds it.
 void gemm_blocks_staged_runs(const BlockMat* W, int n, int K, float* y, int ldy, int rows, bool accumulate,
                              const Launch& L, const float* bias = nullptr);
-// Whether a round of `rows` rows on a gate|up stack (runs W[0..n-1], 2 I columns) writes its SwiGLU as well
+// Whether a round of `rows` rows on a gate|up stack (runs W[0..n-1], 2 I columns) writes its GLU as well
 // (Launch::glu): one row (decoding), 8-bit inputs, every run in a launch of its own whose rules run it on the dp4a
-// kernel in a configuration compiled with a SwiGLU (one part of the rows, at most kRoundGluRows of them, not in
+// kernel in a configuration compiled with the GLU (one part of the rows, at most kRoundGluRows of them, not in
 // windows), where a block takes a group of 32 outputs' columns at a time.  KernelOptions::round_glu.
 bool gemm_blocks_round_glu_takes(const BlockMat* W, int n, int rows, int I, const Launch& L);
 // Benchmarks and tests: one of the compiled 1..16-row configurations
@@ -1111,9 +1115,31 @@ __host__ __device__ inline void attn_split_range(int total, int split, int split
   *ks = total < split * chunk ? total : split * chunk;
   *ke = total < *ks + chunk ? total : *ks + chunk;
 }
+// Key splits of a round's attention (the partials' slots): the tensor-core kernel uses up to 64, the float32 ones up
+// to kAttnCoresSplits (fewer at short contexts).
+constexpr int kRoundSplits = 64;
+// A round's key splits for an attention layer of head dim hd over nkv K/V heads: kRoundSplits, but at head dim 512
+// (Gemma 4's global layers: one to four K/V heads, up to a few GB of them a token at 200K keys) one wave of the rows
+// kernel's blocks (one an SM there): the device's SMs over the K/V heads, at most kRoundSplitsWide.  64 left blocks of
+// a nearly empty second wave (cuda_bench attn, RTX PRO 6000, 200K keys: four K/V heads 1263 -> 1502 GB/s with 47,
+// one 826 -> 1322 with 128; RTX 5060 Ti, one at 4K keys: 47 -> 29 us a layer with 36).  Fixed per layer and device:
+// a row's splits are its own keys' (attn_split_range), whatever rows its round has.
+constexpr int kRoundSplitsWide = 128;
+int round_splits(int hd, int nkv);
 // The head dims every attention kernel takes (split, grouped, flash; binary16 or FP8 caches): 32, 64, 128 and 256.
-// The backend refuses blocks with others at load (regions/plan.cpp).
+// The backend refuses blocks with others at load (regions/plan.cpp), an attention block's 512 excepted.
 bool attention_head_dim(int hd);
+// The head dims an attention block (FLYX_BLOCK_ATTN) may have: attention_head_dim's, and 512 (Gemma 4's global
+// layers) on binary16 caches, which no float32 grouped kernel takes: a prefill pass on the tensor-core kernel
+// (attention_flash; no sliding window), a round's rows on attention_rows_mma from attention_rows_mma_from's keys and
+// on the per-head kernel below them.
+bool attention_block_head_dim(int hd);
+// The keys from which attention_split runs a row on the tensor-core rows kernel (attention_rows_mma, where the options
+// turn it on; a row with a window or on a canvas takes the float32 kernels at every length), by the row's own key
+// count: rows_mma_from on the shapes the float32 grouped kernel takes; at head dim 512, which none takes,
+// min(rows_mma_from, 16384 / nh), the per-head kernel below (where the two cross: attention.cu); 0 (every row) on the
+// others.
+int attention_rows_mma_from(const KernelOptions& opt, int nh, int nkv, int hd);
 // Whether decode, verification and prefill can read an FP8 cache of this shape.
 bool kv_fp8_supported(const KernelOptions& opt, int nh, int nkv, int hd);
 
@@ -1405,15 +1431,19 @@ void attn_prep(const float* qkv, int ld, int q_off, int k_off, int v_off, const 
 // unused), its K/V written to slot canvas.s0 + pos_add + r.
 // rope_cs: no q, but the rows' rotary factors ([rows][hd]: each pair's cosine, then their sines) for the attention to
 // make q itself (FlashForms::cs), where a pass's kernel takes the heads (more than 16 rows of nh + nkv <= 96 heads of
-// 64 dims with no norm, rotated whole by a registered table (rope_register's) into a binary16 cache with no low-bit
-// copy; no tree, canvas or MRoPE): true then, else q in q_out as without it.
+// 64 dims with no norm of q, k or v, rotated whole by a registered table (rope, or rope_register's) into a binary16
+// cache with no low-bit copy; no tree, canvas or MRoPE): true then, else q in q_out as without it.
 bool attn_prep(const float* qkv, int ld, int q_off, int k_off, int v_off, const float* q_norm, const float* k_norm,
                float norm_offset, float eps, double theta, int rot_dim, int nh, int nkv, int hd, int rows,
                const DevParams* P, int pos_sel, bool skip_if_noop, float* q_out, KvRef kv, cudaStream_t st,
                int pos_add = 0, const TreeRows* tree = nullptr, int strata_base = 0, CanvasKeys canvas = {},
                MRoPE mrope = {},
                const float* bias = nullptr,  // bias: added to the qkv row as read (at q_off, k_off, v_off: its layout)
-               float* rope_cs = nullptr);
+               float* rope_cs = nullptr,
+               float v_eps = 0.f,  // > 0: each head's v RMS-normed without a weight at this eps (Gemma 4)
+               // rope: the pairs' factors [rot_dim / 2] in device memory where they are not rope_table's for theta,
+               // rot_dim and mrope.yarn (proportional rotary's, Gemma 4: no YaRN beside it); null: rope_table's
+               const double* rope = nullptr);
 // The MTP layer's positions a draft step reads: its first src.sink positions and its last `window`,
 // [max(0, q - window + 1), q] (q = P->position + pos_add), of src (where src.slot_of says), K, V and their scales,
 // copied in order to dst's first rows; *P_out = *P but for the position at which an attention at pos_add reads
@@ -1450,6 +1480,13 @@ void attention(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool
                const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out, float* partial, int splits,
                const Launch& L, int pos_add = 0, int window = 0, const TreeRows* tree = nullptr,
                CanvasKeys canvas = {}, const float* sinks = nullptr, FlashForms forms = {});
+// Whether attention() gives a pass's causal rows (no canvas) to the tensor-core prefill kernels: more rows than a round
+// has (no Launch::round_rows), unless the options ask for the float32 kernel, of a shape attention_flash takes
+// (attention_head_dim's head dims on binary16 or FP8 caches, a sliding window on binary16 ones that keep no first
+// positions for good; 512 on binary16 caches with no window).  Those kernels write the out projection's input where
+// split_out puts it (out null); a pass of more than 16 rows at head dim 512 that they do not take attention() runs 16
+// rows at a time, into float32 rows alone (out given).
+bool attention_flash_takes(const KvRef& kv, int hd, int rows, int window, const Launch& L);
 bool attention_takes_forms(const KvRef& kv, int hd, int rows, int window, const Launch& L);
 size_t attention_partial_floats(int rows, int nh, int hd, int splits);
 // The inverse rotary frequencies of a (theta, rot_dim, yarn) tuple live in device memory, made once at load
@@ -1459,9 +1496,9 @@ void rope_register(double theta, int rot_dim, RopeYaRN yarn = {});
 const double* rope_table(double theta, int rot_dim, RopeYaRN yarn = {});
 // The two implementations attention() chooses from: float32 split-K over the
 // keys (any shape; decode, verification, drafting), and tensor cores for
-// causal prefill of more than 16 rows (head dims 32/64/128/256; q and the
-// probabilities rounded to binary16 like the caches, fp32 accumulation).
-// attention_flash returns false when the head dim is not supported.
+// causal prefill of more than 16 rows (head dims 32/64/128/256, and 512 on binary16 caches without a sliding window;
+// q and the probabilities rounded to binary16 like the caches, fp32 accumulation).
+// attention_flash returns false for a shape it does not take.
 // Windowed split-K attention across staging windows [k_lo, k_hi) (k_lo a multiple of kFlashWindowAlign): carries the
 // in-flight split's warp state across window boundaries (at most one split per (row, head) straddles any boundary) so
 // pageable short prefills (rows <= FLYX_MAX_ROWS) reproduce single-pass attention_split bit-for-bit.  A launch has two
@@ -1572,8 +1609,30 @@ void strata_probe_fill(void* dst, size_t count, ProbeValues type, uint32_t seed,
 // the work queued behind it runs back to back once the host has queued all of it.
 void strata_probe_gate(const int* open, cudaStream_t st);
 
-// out = silu(a) * b, a and b are column blocks of the same rows.
-void swiglu(const float* gu, int ld, int I, float* out, int ld_out, int rows, cudaStream_t st);
+// out = act(a) * b, a and b are column blocks of the same rows (act: an MLP block's, flyx_moe_act FLYX_MOE_SWIGLU
+// for SiLU or FLYX_MOE_GELU_TANH for GELU's tanh form; device.cuh glu_act).
+void swiglu(const float* gu, int ld, int I, float* out, int ld_out, int rows, cudaStream_t st,
+            int act = FLYX_MOE_SWIGLU);
+// x = (x + rmsnorm(y) (offset + w)) * scale (scale null: 1; on the device), n values of each of `rows` rows: a norm
+// after a projection, before the residual add (Gemma's), and its layer scalar.
+void norm_add(float* x, int ldx, const float* y, int ldy, const float* w, float offset, float eps,
+              const float* scale, int rows, int n, cudaStream_t st);
+// x *= s, n values of each of `rows` rows, each the float32 product (none at s = 1): an embedding's scale; on a Launch,
+// launched after the kernel before it (launch_dependent), an adapter's (lora_down's) on its GEMM's product.
+void scale_rows(float* x, int ld, int n, float s, int rows, cudaStream_t st);
+void scale_rows(float* x, int ld, int n, float s, int rows, const Launch& L);
+// Gemma 4's per-layer inputs (E2B, E4B, ABI 91): over each of a row's `layers` dim-wide slices, pli = (rmsnorm(y)
+// (offset + w) + pli * table_scale) * mix, y the row's projection already scaled, pli its table row (in place).
+void per_layer_inputs(const float* y, int ldy, float* pli, int ldp, int layers, int dim, const float* w, float offset,
+                      float eps, float table_scale, float mix, int rows, cudaStream_t st);
+// Gemma 4's clustered assistant head (E2B / E4B, ABI 91): the tokens of a row's top_k clusters into cand ([top_k *
+// per], cluster by cluster as ranked; order: each cluster's per tokens, int32); out[i] = W[rows[i]] . x (bf16 rows,
+// H wide; a warp a row, lane-strided products in ascending k, a xor tree); out[i] = ids[pos[i]].
+void cluster_candidates(const int* clusters, int top_k, const int* order, int per, int* cand, cudaStream_t st);
+void gather_logits(const bf16* W, int H, const int* rows, int n, const float* x, float* out, cudaStream_t st);
+void map_ids(const int* pos, const int* ids, int n, int* out, cudaStream_t st);
+// g = act(g) * p, dim values a row (act as swiglu's): an MLP's per-layer gate over its layer's input.
+void per_layer_gate(float* g, int ldg, const float* p, int ldp, int dim, int act, int rows, cudaStream_t st);
 // Each of n values of `rows` rows x [rows][ld] rounded to bf16 in place (the generic regions' rows where a fused
 // producer keeps bf16 ones: prefill_rows_bf16, layers.cpp); add_rows_bf16: x + y first, the float32 sum rounded
 // once (a bf16 residual's add, as gemm_staged_bf16's accumulate makes it).
@@ -2058,7 +2117,7 @@ struct LoraGlu {
   float scale = 1.f;
 };
 void swiglu_split(const float* gu, int ld, int I, int rows, const Launch& L, bool q8 = false, float* also = nullptr,
-                  const LoraGlu& lora = {});
+                  const LoraGlu& lora = {}, int act = FLYX_MOE_SWIGLU);  // act: as swiglu's
 void gdn_gated_norm_split(const float* o, const float* z, int ld_z, const float* w, float eps, int rows, GdnDims d,
                           const Launch& L, bool q8 = false);
 void gdn_gated_norm_split(const float* o, const bf16* z, int ld_z, const float* w, float eps, int rows, GdnDims d,
@@ -2110,9 +2169,9 @@ void lora_up_rows(const float* u, int ldu, int rank, float scale, const LoraUp& 
                   const Launch& L);
 void gemm_fp4_presplit(const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, float* y, int ldy, int rows,
                        bool accumulate, const Launch& L);
-// A prefill MLP's gate|up GEMM with SwiGLU in its epilogue (rows > 16, I % 8 == 0): the
+// A prefill MLP's gate|up GEMM with the gate's activation in its epilogue (rows > 16, I % 8 == 0): the
 // bf16 rows a fused producer left in the scratch times W [2 I, K] (gate rows, then up;
-// bf16 W, or NVFP4 Q/S/RS) -> scratch glu [rows][I] = bf16(silu(g) u).  Same bits as the
+// bf16 W, or NVFP4 Q/S/RS) -> scratch glu [rows][I] = bf16(act(g) u), act Launch::glu_act.  Same bits as the
 // GEMM into float32 followed by swiglu_split; W4A4 under KernelOptions::prefill_fp4 as
 // gemm_fp4_presplit.  cfg: a k_gemm_tc configuration (tests), -1 the default.  Then
 // gemm_on_glu: the next GEMM (the down projection) on those rows, NVFP4 inputs rounded from them where its own
@@ -2126,12 +2185,12 @@ void gemm_on_glu(const bf16* W, const uint8_t* Q, const uint8_t* S, const float*
 // Whether this build has it and the device runs it (compute capability 12.0).
 bool gemm_w4a4_supported();
 // Whether a prefill pass's GEMM of K on NVFP4 weights Q takes NVFP4 inputs from rows a fused producer left in the
-// scratch, and so writes bf16 rows where it can (gemm_staged_bf16, gemm_glu_staged's SwiGLU rows).
+// scratch, and so writes bf16 rows where it can (gemm_staged_bf16, gemm_glu_staged's activated rows).
 bool prefill_rows_bf16(const Launch& L, const uint8_t* Q, int K);
 // float32 rows x [M][ldx] (K % 128 == 0) -> NVFP4, one rounding: q [M][K/2], block scales s [M][K/16], inv [M] =
 // 1 / g (device.cuh: kNvfp4RowRange, nvfp4_block_scale, e2m1_nearest).
 void quantize_rows_nvfp4(const float* x, int ldx, int M, int K, uint8_t* q, uint8_t* s, float* inv, cudaStream_t st);
-// The same from bf16 rows whose largest |value| per row is amax [M] (the SwiGLU rows gemm_w4a4 leaves: one read), or
+// The same from bf16 rows whose largest |value| per row is amax [M] (the activated rows gemm_w4a4 leaves: one read), or
 // found where amax is null: the codes quantize_rows_nvfp4 gives on the rows as float32.
 void quantize_rows_nvfp4_bf16(const bf16* x, int ldx, int M, int K, const float* amax, uint8_t* q, uint8_t* s,
                               float* inv, cudaStream_t st);
@@ -2139,14 +2198,15 @@ void quantize_rows_nvfp4_bf16(const bf16* x, int ldx, int M, int K, const float*
 // cfg: a tile configuration (0: 128 x 128, 4 stages; 1: 128 x 256, 3; 2: 128 x 128, 2; 3: 128 x 128, 2 stages of 256
 // values of K, where K % 256 == 0, else 2; 4: 256 x 128 on a warp-specialized TMA pipeline, where K % 256 == 0, else
 // 3's rule), all the same bits; -1: 4 where K % 256 == 0, else 2.
-// glu non-null: W is a gate|up weight [N = 2 I, K], glu [M][I] = bf16(silu(g) u) and glu_amax [M] each row's
-// largest |stored value| (gemm_glu_staged; quantize_rows_nvfp4_bf16 rounds them for the down projection, as vLLM's
-// and SGLang's bf16 SwiGLU rows are rounded), y unused.  y16 non-null (a plain product): the product, or with
+// glu non-null: W is a gate|up weight [N = 2 I, K], glu [M][I] = bf16(act(g) u), act glu_act, and glu_amax [M] each
+// row's largest |stored value| (gemm_glu_staged; quantize_rows_nvfp4_bf16 rounds them for the down projection, as
+// vLLM's and SGLang's bf16 SwiGLU rows are rounded), y unused.  y16 non-null (a plain product): the product, or with
 // accumulate the float32 sum of y16's value and the product, rounded once to bf16 into y16 [M][ldy] instead of y
 // (prefill rows vLLM and SGLang hold in bf16: projections, the residual).
 void gemm_w4a4(const uint8_t* Aq, const uint8_t* As, const float* Ar, const uint8_t* Q, const uint8_t* S,
                const float* RS, int N, int K, float* y, int ldy, int M, bool accumulate, cudaStream_t st,
-               int cfg = -1, bf16* glu = nullptr, float* glu_amax = nullptr, bf16* y16 = nullptr);
+               int cfg = -1, bf16* glu = nullptr, float* glu_amax = nullptr, bf16* y16 = nullptr,
+               int glu_act = FLYX_MOE_SWIGLU);  // glu_act: the gate's activation, as swiglu's
 
 // ---- Q8_0 prefill GEMM on 8-bit inputs with TMA loads (sm_120a; KernelOptions::q8_tma) ----
 // Whether this build has it and the device runs it (compute capability 12.x).
@@ -2430,8 +2490,8 @@ struct MoeScratch {
   int max_top_k = 0;
   // Every MoE layer gpt-oss's (flyx_bmodel's need.moe_mxfp4: mxfp4_pass_moe; chunk_rows the whole pass): a pass of
   // more than FLYX_MAX_ROWS rows on MXFP4 experts with 8-bit inputs takes moe_mxfp4_q8_pass (option moe_mmq=1).  The
-  // MXFP4 layers of other models take the 64-row kernel of every moe_mmq_type, with option moe_mmq=0 the kernels with
-  // the rounds' bits (tasks of 16 or 32 rows).
+  // MXFP4 layers of other models (Gemma 4's among them: GELU is not the clamped SwiGLU) take the 64-row kernel of every
+  // moe_mmq_type, with option moe_mmq=0 the kernels with the rounds' bits (tasks of 16 or 32 rows).
   bool mxfp4_passes = false;
   // Rows whose pairs and tasks the scratch holds at once (0: chunk_rows): pairs, tasks and down_buf are sized for
   // group_rows * max_top_k pairs.  The prompt passes' NVFP4 kernels group that many rows at a time.
@@ -2491,10 +2551,11 @@ struct L2Ranges {
 };
 void l2_warm(const L2Ranges& r, cudaStream_t st);
 // logit_bias [E] (null: none): added to each row's logits before the gating (gpt-oss's router bias); bias shifts the
-// selection alone.
+// selection alone.  expert_scale [E] (null: none): each routed weight times its expert's scale, after the
+// normalization and route_scale (Gemma 4's per-expert scale).
 void moe_route(const float* logits, const float* bias, int rows, int n_experts, int top_k, bool gating_sigmoid,
                bool norm_weights, float norm_eps, float route_scale, int* idx_out, float* w_out, const Launch& L,
-               const float* logit_bias = nullptr, bool force_generic = false);
+               const float* logit_bias = nullptr, bool force_generic = false, const float* expert_scale = nullptr);
 // A prefill pass's router W [n_experts, K] (exact weights: linear_f32_pass's) on rows x and moe_route after it, in one
 // launch but where logits says: the same experts and weights.  False (nothing launched) where moe_route_pass_takes
 // says no: not a pass (rows <= FLYX_MAX_ROWS or Launch::round_rows), no exact weights (W.f32 and W.b16 null), fewer
@@ -2511,8 +2572,8 @@ bool moe_route_pass(const float* x, int ldx, RoundWeight W, int rows, int n_expe
 void situ_rows(const float* gu, int ld_gu, int I, float beta, float linear_beta, float* out, int ld_out, int rows,
                cudaStream_t st, bool exact = false);
 // The activation an expert's gate value g and up value u go through (kind a flyx_moe_act): SWIGLU silu(g) u; SITU
-// with a, b its betas; SWIGLU_OAI with a its alpha and b its limit.  bias (null: none): the experts' gate | up biases
-// [E, 2 I], gate's I then up's, added to g and u first.
+// with a, b its betas; SWIGLU_OAI with a its alpha and b its limit; GELU_TANH gelu_tanh(g) u.  bias (null: none):
+// the experts' gate | up biases [E, 2 I], gate's I then up's, added to g and u first.
 struct MoeAct {
   int kind = FLYX_MOE_SWIGLU;
   float a = 0.f, b = 0.f;
@@ -2521,8 +2582,10 @@ struct MoeAct {
 // Whether an activation is SwiGLU or SiTU with no biases: SiTU's two betas (moe_situ_beta, moe_situ_linear_beta: 0
 // for SwiGLU) say all of it, as the expert kernels' instances without a MoeAct and the kernels taking betas
 // (hybrid_finish, the CPU path, situ_rows) read it, and moe_situ=exact's sequence applies to it.  The others (gpt-oss's
-// clamped SwiGLU, gate|up biases) take instances of their own, on MXFP4 blocks, NVFP4 planes outside their q8 rounds
-// and bf16 rows alone (bind.cpp refuses them on the others).
+// clamped SwiGLU, GELU's tanh form, gate|up biases) take instances of their own, on MXFP4 blocks, NVFP4 planes outside
+// their q8 rounds and bf16 rows alone (bind.cpp refuses them on the others), but GELU with no biases on GGML blocks:
+// every block type's instances without a MoeAct take it as a beta below zero (moe_blocks_impl.cuh kMoeGeluBeta), so
+// bind.cpp lets it through on all of them.
 inline bool moe_act_base(const MoeAct& a) {
   return !a.bias && (a.kind == FLYX_MOE_SWIGLU || a.kind == FLYX_MOE_SITU);
 }

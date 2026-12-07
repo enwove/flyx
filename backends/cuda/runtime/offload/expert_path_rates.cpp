@@ -959,12 +959,13 @@ bool expert_path_ticket_eligible(const flyx_model_desc& d, const BackendOptions&
   if (d.n_blocks < 0 || (d.n_blocks && !d.blocks) || d.n_weights < 0 || (d.n_weights && !d.weights)) return false;
   // Mirror load_layout.cpp placement_blocks + hybrid_moe.cpp direct/ticketed/deferred gates:
   // ticketed handoff requires at least one cold MoE block with a partial-hot placement (0 < hot < n_experts)
-  // and rows * top_k <= 128.
+  // and rows * top_k <= 128.  A layer no cold path takes (cold_refusal) keeps every expert hot at any split there, so
+  // it is none of them.
   std::map<std::pair<int, int>, size_t> group_layers;
   for (int i = 0; i < d.n_blocks; ++i) {
     if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
     const auto& f = d.blocks[i].moe;
-    if (f.n_experts <= 0 || f.top_k <= 0 || o.gpu_experts >= f.n_experts) continue;
+    if (f.n_experts <= 0 || f.top_k <= 0 || o.gpu_experts >= f.n_experts || !cold_refusal(f).empty()) continue;
     ++group_layers[{f.n_experts, f.top_k}];
   }
   for (const auto& [shape, layers] : group_layers) {

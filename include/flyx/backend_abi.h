@@ -74,9 +74,18 @@ extern "C" {
  *         bytes, placement epoch > 0); flyx_program gains cold_path/order (0 = auto/old path, else the exact path
  *         the backend executes); flyx_seq_layout carries per-KV-cache device_positions/copy_host (count + array,
  *         0/NULL = scalar broadcast); optional flyx_backend_api::expert_host_copy (per routed expert host-copy
- *         existence) and flyx_backend_api::router_hits (per MoE layer D/T plus per-expert counts). */
-#define FLYX_BACKEND_ABI_VERSION 90u
-#define FLYX_BACKEND_ABI_VERSION_MIN 88u
+ *         existence) and flyx_backend_api::router_hits (per MoE layer D/T plus per-expert counts).
+ * ABI 91 (Gemma 4): flyx_embed_block::scale; flyx_rope_kind and flyx_attn_block::rope_kind
+ *         (FLYX_ROPE_PROPORTIONAL), scale, v_norm, v_from_k, has_post_norm / post_norm and kv_shared;
+ *         flyx_mlp_block::act (a flyx_moe_act: FLYX_MOE_GELU_TANH), has_post_norm / post_norm, has_out_scale /
+ *         out_scale and its per-layer stage (has_per_layer, per_layer_input / per_layer_index, per_layer_gate /
+ *         per_layer_proj / per_layer_norm); flyx_moe_block::has_router_norm / router_norm / router_in / router_mul,
+ *         has_expert_scale / expert_scale, has_mlp / mlp, has_post_norm / post_norm and has_out_norm / out_norm /
+ *         out_scale; FLYX_BLOCK_KV_SHARED_MTP (flyx_kv_shared_mtp_block) and FLYX_BLOCK_PER_LAYER_INPUT
+ *         (flyx_per_layer_input_block); FLYX_RUN_SAMPLED (FLYX_NODE_RUN's arg1).  The blocks of a description
+ *         change their layout, so no table of an earlier ABI is taken (FLYX_BACKEND_ABI_VERSION_MIN). */
+#define FLYX_BACKEND_ABI_VERSION 91u
+#define FLYX_BACKEND_ABI_VERSION_MIN 91u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -379,15 +388,19 @@ typedef enum {
   FLYX_BLOCK_DSPINE_LAYER = 20, /* ABI 51: a DSpine layer: a Qwen3 layer, then its bridge's read and write */
   FLYX_BLOCK_EAGLE4 = 21,       /* ABI 55: EAGLE-4, a one-layer drafter run a step a draft from target taps */
   FLYX_BLOCK_HC = 22,
-  FLYX_BLOCK_PLE = 23
+  FLYX_BLOCK_PLE = 23,
+  FLYX_BLOCK_KV_SHARED_MTP = 24, /* ABI 91: MTP on the target's K/V, a step a draft (Gemma 4's assistant) */
+  FLYX_BLOCK_PER_LAYER_INPUT = 25 /* ABI 91: every layer's input of its own (Gemma 4's E2B / E4B) */
 } flyx_block_kind;
 
-/* Token rows -> residual rows: x = table[token], optionally followed by RMSNorm (has_norm != 0, ABI 45). */
+/* Token rows -> residual rows: x = table[token] * scale, optionally followed by RMSNorm (has_norm != 0, ABI 45). */
 typedef struct {
   int32_t hidden, vocab;
   int32_t table;                       /* [vocab, hidden] */
   int32_t has_norm;                    /* ABI 45: 1 = apply norm after lookup; 0 = none */
   flyx_norm norm;
+  float scale;                         /* ABI 91: each row times scale (Gemma's sqrt(hidden)); 0 = 1 */
+  int32_t pad0;
 } flyx_embed_block;
 
 typedef enum {
@@ -409,6 +422,26 @@ typedef struct {
   const uint64_t* offsets;     /* (ngram - 1) * heads_per_order entries, order-major */
   const uint64_t* moduli;
 } flyx_ple_block;
+
+/* ABI 91 (Gemma 4's E2B / E4B): an input of its own for every layer, from the pass's tokens and its embedded rows x
+ * (run after the embedding): pli[r] = (norm(proj(x[r]) * proj_scale) + table[token[r]] * table_scale) * mix, layers
+ * times dim values a row, each layer's dim-wide slice normed alone.  An MLP block's per-layer stage reads its slice. */
+typedef struct {
+  int32_t hidden, layers, dim, vocab;
+  int32_t table;                       /* [vocab, layers * dim] */
+  int32_t proj;                        /* [layers * dim, hidden] */
+  flyx_norm norm;                      /* [dim]: every layer's slice */
+  float table_scale, proj_scale, mix;
+  int32_t pad0;
+} flyx_per_layer_input_block;
+
+/* Which dims of a head an attention block's rotary turns, and at which frequencies (ABI 91,
+ * flyx_attn_block::rope_kind).  PLAIN: the first rot_dim dims, halves rotated, pair i at theta^(-2i / rot_dim), with
+ * YaRN's scaling where the block's yarn is active.  PROPORTIONAL (Gemma 4's global layers): the whole head's halves
+ * rotated, pair i (dims i and i + head_dim / 2) at theta^(-2i / head_dim) for i < rot_dim / 2 and not rotated past
+ * it: rot_dim dims turn, at the frequencies the whole head would give them; without YaRN and without 3D sections
+ * (the backends refuse either beside it).  ops/rope/ref.h (proportional_inv_freq). */
+typedef enum { FLYX_ROPE_PLAIN = 0, FLYX_ROPE_PROPORTIONAL = 1 } flyx_rope_kind;
 
 /* ABI 77: YaRN rotary frequency scaling (Peng et al., 2023) on an attention block's rotary dims.
  * Inactive when factor <= 1.0 (zero-initialized: plain RoPE).  When active, pair i of [0, rot_dim / 2) blends
@@ -464,6 +497,19 @@ typedef struct {
   int32_t q_b, k_b, v_b, o_b;
   int32_t sinks;
   int32_t window;
+  /* ABI 91 (Gemma 4): rope_kind, a flyx_rope_kind; scale, q.k's scale (0: 1 / sqrt(head_dim)); v_norm 1: each
+   * head's v RMS-normed without a weight (k_norm's eps) before it is cached; v_from_k 1: v is k's projection (no v
+   * weight, v -1), taken before k's norm and rotary; has_post_norm 1: x += post_norm(o(...)) (Gemma's post-attention
+   * norm) instead of x += o(...), and no adapters beside it (the CUDA backend refuses it on a body, body_only, as
+   * well); kv_shared 1: no k or v projection (k and v -1, k_norm none): its K/V state (kv) is another block's, which
+   * writes it, this one only reading it (Gemma 4's layers that share an earlier one's cache, its assistant's layers).
+   * Zero, as a block built zeroed has: plain rotary and none of the others. */
+  int32_t rope_kind;
+  float scale;
+  int32_t v_norm, v_from_k;
+  int32_t has_post_norm;
+  int32_t kv_shared;
+  flyx_norm post_norm;
 } flyx_attn_block;
 
 /* Gated delta net, as ops/ops.h: from h = norm(x), mixed = qkv(h) through
@@ -489,15 +535,35 @@ typedef struct {
   int32_t body_only, out_gate_act;     /* output gate: 0 SiLU, 1 sigmoid. The convolution always uses SiLU. */
 } flyx_gdn_block;
 
-/* x += down(silu(gate(h)) * up(h)), h = norm(x).  ABI 61: with body_only the input is already mixed (a body inside
+/* x += down(act(gate(h)) * up(h)), h = norm(x).  ABI 61: with body_only the input is already mixed (a body inside
  * hyper-connections, as an attention, gated delta net or MoE block's), so h = x, norm is none (w -1) and the block
  * writes its projection, x = down(silu(gate(x)) * up(x)), with no residual add. */
 typedef struct {
   int32_t hidden, inter;
   flyx_norm norm;
   int32_t gate, up, down;
-  flyx_lora lora[3];                   /* ABI 43: on gate, up and down, as an attention block's */
-  int32_t body_only;                   /* ABI 61 */
+  flyx_lora lora[3];                   /* ABI 43: on gate, up and down, as an attention block's, of a plain block alone
+                                        * (SwiGLU, none of the ABI 91 stages below: the backends refuse adapters beside
+                                        * another activation, a post norm, an out scale or a per-layer stage) */
+  int32_t body_only;                   /* ABI 61; of a plain block alone, as the adapters (the backends refuse a body
+                                        * of another activation or with the ABI 91 stages below, which add to the
+                                        * residual a body does not write) */
+  /* ABI 91 (Gemma 4): act, a flyx_moe_act: FLYX_MOE_SWIGLU (silu(gate) * up) or FLYX_MOE_GELU_TANH (gelu_tanh(gate)
+   * * up, Gemma's gelu_pytorch_tanh); the backends refuse the others here, whose parameters an MoE block holds;
+   * has_post_norm 1: x += post_norm(down(...)) instead of x += down(...); has_out_scale 1: then x *= out_scale ([1],
+   * Gemma's layer_scalar: the whole residual, after the add), only with has_post_norm (the backends refuse it
+   * without; every Gemma MLP has both).  Zero, as a block built zeroed has: SwiGLU, neither. */
+  int32_t act;
+  int32_t has_post_norm;
+  flyx_norm post_norm;
+  int32_t has_out_scale, out_scale;
+  /* ABI 91 (Gemma 4's E2B / E4B): has_per_layer 1, only with has_post_norm as has_out_scale: after the residual add,
+   * before out_scale, x += per_layer_norm(per_layer_proj(act(per_layer_gate(x)) * pli[per_layer_index])), pli the
+   * pass's FLYX_BLOCK_PER_LAYER_INPUT rows (block per_layer_input), act this block's. */
+  int32_t has_per_layer, per_layer_input, per_layer_index;
+  int32_t per_layer_gate, per_layer_proj; /* [dim, hidden], [hidden, dim] */
+  int32_t pad1;
+  flyx_norm per_layer_norm;
 } flyx_mlp_block;
 
 /* logits = w(norm(x)), optional softcapping (cap * tanh(logit / cap) when softcap > 0, ABI 45),
@@ -658,6 +724,32 @@ typedef struct {
   int32_t ring;                        /* state (width hidden): h per position */
   int32_t float_weights;               /* beside a float target: AUTO lets the backend choose, or request Q8 / NVFP4 */
 } flyx_eagle4_block;
+
+/* Multi-token prediction on the target's K/V (ABI 91; Gemma 4's assistant, transformers'
+ * Gemma4AssistantForCausalLM): `layers` layers of its own width (FLYX_BLOCK_ATTN, kv_shared: q only, reading the K/V
+ * of the target's last layer of its kind, sliding or global; FLYX_BLOCK_MLP), run a step a draft from (h, the token
+ * t), at the anchor's position p every step: each step reads the target's K/V before p (a sliding layer's from
+ * p - window + 1), and writes none.
+ *   x = pre_proj [embed(t) | h]         (embed: the target's table and scale; h target_hidden wide)
+ *   the layers; g = head.norm(x); h' = post_proj g: the next step's h
+ *   the draft: the best of head.w[t] . g over every token (centroids -1), or over the tokens of the top_k clusters
+ *   by centroids g (token_order: each cluster's vocab / n_centroids tokens in turn)
+ * Step 1 takes the target's final-normed hidden at p - 1 (its ring) and the anchor; step i the step before's h' and
+ * draft.  Its context keeps the target's final-normed hidden a position.  Only drafting reads it. */
+typedef struct {
+  int32_t hidden, target_hidden, vocab;
+  int32_t embed;                       /* block: the target's embedding (its table and scale) */
+  int32_t pre_proj, post_proj;         /* [hidden, 2 target_hidden], [target_hidden, hidden] */
+  int32_t first_layer, layers;         /* blocks first_layer + 2 i (attention) and + 2 i + 1 (MLP) for i < layers */
+  int32_t head;                        /* block: FLYX_BLOCK_HEAD, hidden wide, its own norm and table */
+  int32_t target_head;                 /* block: the target's head, whose norm its ring's rows take */
+  int32_t centroids, token_order;      /* [n_centroids, hidden], int32 or int64 [vocab] (each a token below vocab);
+                                        * -1: every token scored */
+  int32_t n_centroids, top_k;
+  int32_t ring;                        /* state (width target_hidden): the target's final-normed hidden a position */
+  int32_t float_weights;               /* its float linears under draft_weights=auto, beside any target: AUTO lets
+                                        * the backend choose, or request EXACT (as stored), Q8 or NVFP4 */
+} flyx_kv_shared_mtp_block;
 
 /* The tree DV drafts (flyx_dv_block.tree; ops/draft/ref.h). */
 typedef enum {
@@ -842,10 +934,11 @@ typedef struct {
   int32_t kv, sconv;                   /* state indices: FLYX_STATE_KV and FLYX_STATE_SHORTCONV */
 } flyx_rel_attn_block;
 
-/* An expert's activation on its gate and up rows (ABI 86).  SWIGLU: silu(gate) * up.  SITU: Inkling-2's
- * (situ_beta, situ_linear_beta).  SWIGLU_OAI (gpt-oss): g = min(gate, act_limit), u = clamp(up, -act_limit,
- * act_limit), (u + 1) * g * sigmoid(act_alpha * g).  ops/activation/ref.h. */
-typedef enum { FLYX_MOE_SWIGLU = 0, FLYX_MOE_SITU = 1, FLYX_MOE_SWIGLU_OAI = 2 } flyx_moe_act;
+/* An expert's activation on its gate and up rows (ABI 86), and an MLP block's (ABI 91: SWIGLU or GELU_TANH,
+ * flyx_mlp_block.act).  SWIGLU: silu(gate) * up.  SITU: Inkling-2's (situ_beta, situ_linear_beta).  SWIGLU_OAI
+ * (gpt-oss): g = min(gate, act_limit), u = clamp(up, -act_limit, act_limit), (u + 1) * g * sigmoid(act_alpha * g).
+ * GELU_TANH (ABI 91, Gemma 4): gelu_tanh(gate) * up.  ops/activation/ref.h. */
+typedef enum { FLYX_MOE_SWIGLU = 0, FLYX_MOE_SITU = 1, FLYX_MOE_SWIGLU_OAI = 2, FLYX_MOE_GELU_TANH = 3 } flyx_moe_act;
 
 /* Sparse Mixture-of-Experts block (ABI 45): optional depth-residual mix and cross-pass FFN controller,
  * RMSNorm, F32 router (softmax or sigmoid + optional bias), top-k routing with optional normalization & scale,
@@ -880,6 +973,28 @@ typedef struct {
   float act_alpha, act_limit;
   int32_t gate_b, up_b, down_b;
   int32_t router_logit_b;
+  /* ABI 91 (Gemma 4's 26B-A4B), each off in a block built zeroed.  has_router_norm 1: the router reads
+   * router_norm(x), an RMSNorm that is weightless where its w is -1 (then with offset 0: unlike a flyx_norm's none,
+   * it still normalizes), times router_in [H] (-1: none) and router_mul (0: 1), not the experts' normed rows;
+   * has_expert_scale 1: the routed weights times expert_scale [E] after their normalization; has_mlp 1: the MLP
+   * block `mlp` (FLYX_BLOCK_MLP of this block's width: its own norm before it, its post_norm after, which it must
+   * have, and no out_scale, per-layer stage or adapters, which the backends refuse there) runs beside the experts
+   * on the same rows, its output added to theirs; has_post_norm 1: the experts' output normed (post_norm) before
+   * that sum; has_out_norm 1: x = (x + out_norm(the sum)) * out_scale ([1], -1: 1) in place of x += it.  The CUDA
+   * backend takes has_mlp, has_post_norm and has_out_norm together, on a block without a ShortConv, depth-residual
+   * mix, loop controller, down biases or shared experts. */
+  int32_t has_router_norm;
+  flyx_norm router_norm;
+  int32_t router_in;
+  float router_mul;
+  int32_t has_expert_scale, expert_scale;
+  int32_t has_mlp, mlp;
+  int32_t has_post_norm;
+  flyx_norm post_norm;
+  int32_t has_out_norm;
+  flyx_norm out_norm;
+  int32_t out_scale;
+  int32_t pad1;
 } flyx_moe_block;
 
 /* One layer of a DSpark parallel block drafter (ABI 45): per-layer context tap mix + K/V projection,
@@ -936,6 +1051,8 @@ typedef struct {
     flyx_eagle4_block eagle4;             /* ABI 55 */
     flyx_hc_block hc;
     flyx_ple_block ple;
+    flyx_kv_shared_mtp_block kv_shared_mtp;     /* ABI 91 */
+    flyx_per_layer_input_block per_layer_input; /* ABI 91 */
   };
 } flyx_block;
 
@@ -954,7 +1071,8 @@ typedef struct {
 /* ---- Program nodes ---------------------------------------------------------- */
 
 typedef enum {
-  FLYX_NODE_RUN = 1,     /* run `block` on the pass's rows: embedding, mixer, MLP; head (arg0 = 1: last row only) */
+  FLYX_NODE_RUN = 1,     /* run `block` on the pass's rows: embedding, mixer, MLP; head (arg0 = 1: last row only);
+                             * arg1 = FLYX_RUN_SAMPLED: skipped by a prefill pass that samples nothing (ABI 91) */
   FLYX_NODE_TAP,         /* residual rows -> feature slot arg0 of drafter `block`; arg1 = FLYX_TAP_NORMED: through
                              * the norm of the drafter's head block first (DSpark: ABI 45, DFlash2: ABI 46) */
   FLYX_NODE_DRAFT,       /* drafter `block` proposes arg0 tokens after the anchor; arg1 = FLYX_DRAFT_TREE: a
@@ -977,6 +1095,12 @@ typedef enum {
   FLYX_NODE_RES_MIX = 11
 } flyx_node_kind;
 
+/* FLYX_NODE_RUN's arg1: a prefill pass that samples nothing skips the block, whose rows feed nothing but the head
+ * (no cache: Gemma 4's layers on another's K/V, transformers' kv_shared_layers).  The rows' residuals stay as the
+ * block before left them, which is what a drafter's context of those rows reads (the sampled row's: every block's).
+ * A backend may run it anyway (a pass that keeps a checkpoint inside it).  A pass that skips it saves no pre-head
+ * vector for replay_head (ABI 58): its last row's residual is not the head's input. */
+#define FLYX_RUN_SAMPLED 1
 /* FLYX_NODE_TAP's arg1:
  *   FLYX_TAP_NORMED  (1): copy after the norm of the drafter's head block (the target's output norm, or identity
  *                         when head.norm.w == -1) — the target's final hidden state.
@@ -1358,7 +1482,15 @@ typedef struct {
 
 /* ABI 90 exact-load extension. The original open and estimate hooks keep
  * their existing argument sizes. Counts follow target layer order, with zero
- * for layers without routed experts. A zero count of entries uses scalar caps. */
+ * for layers without routed experts. A zero count of entries uses scalar caps.
+ * A target layer, here and in layer_ready, flyx_opened_placement,
+ * expert_host_copy, router_hits and opened_expert_split, is counted over the
+ * description's blocks in order: an attention, GDN or relative-attention block
+ * opens one, an MLP or MoE block joins the layer such a block left open or
+ * else is a layer of its own, the MLP an MoE block runs beside its experts
+ * (flyx_moe_block::mlp) is in that MoE block's layer, and a drafter's blocks
+ * (an MTP block's attention and MLP, a kv-shared MTP block's layers) are in
+ * none. */
 typedef struct {
   flyx_open_options open;
   const int32_t* layer_gpu_experts;
@@ -1393,7 +1525,9 @@ typedef struct {
   int32_t ple_placement;                 /* resolved table placement, AUTO when no PLE table (ABI 56) */
   /* ABI 62: supported placement axes and additional host storage required for the requested split (a PLE table the
    * load keeps in host memory included, in the pageable bytes). Zero for both counts means that this backend/model
-   * cannot offload weights. */
+   * cannot offload weights.  One count is zero where the description's blocks take no such split (CUDA: an MoE layer
+   * no cold-expert path takes is not counted in experts_per_layer, and dense_layers is 0 where layer streaming does
+   * not take the description): a cap given on that axis keeps the model whole, and no fit asks for one. */
   int32_t experts_per_layer, dense_layers;
   uint64_t offload_pinned_bytes, offload_pageable_bytes;
   /* ABI 62: nonzero where this split leaves cold experts to the CPU's own arithmetic, so the tokens depend on the
@@ -2011,27 +2145,23 @@ typedef struct flyx_backend_api {
                                     uint64_t free_pinned_ram_bytes, flyx_bmodel** out);
 } flyx_backend_api;
 
-/* ABI compatibility: ABI 88 and 89 backends keep working cleanly via size-checked optional hooks.
- * An ABI 88 table ends at warm_prefill_rows; an ABI 89 table ends at free_pinned_ram_bytes;
- * ABI 90 requires the table through router_hits. The exact-load tail is size-checked separately. */
+/* ABI compatibility: a table of FLYX_BACKEND_ABI_VERSION_MIN .. FLYX_BACKEND_ABI_VERSION is taken, one of an
+ * earlier ABI refused.  ABI 91 changes the layout of the blocks a description holds (flyx_embed_block,
+ * flyx_attn_block, flyx_mlp_block and flyx_moe_block grow, and flyx_block with them), which a backend reads as it
+ * was built: one built for ABI 88, 89 or 90 would read every block after the first at the wrong offset, and none of
+ * the fields a Gemma 4 block sets, so the minimum is 91.  A table holds the entries through router_hits; the
+ * exact-load tail past it is size-checked separately.  (ABI 89 and 90 took the tables of ABI 88 on, which end at
+ * warm_prefill_rows and free_pinned_ram_bytes: they added optional entries and changed no layout.  An ABI that does
+ * the same may keep the minimum and check the older tables' sizes here.) */
 static inline int flyx_backend_abi_compatible(const flyx_backend_api* api) {
   if (!api) return 0;
-  if (api->abi_version == FLYX_BACKEND_ABI_VERSION_MIN) {
-    return api->struct_size >=
-           (uint32_t)(offsetof(flyx_backend_api, warm_prefill_rows) + sizeof(api->warm_prefill_rows));
-  }
-  if (api->abi_version == 89u) {
-    return api->struct_size >=
-           (uint32_t)(offsetof(flyx_backend_api, free_pinned_ram_bytes) + sizeof(api->free_pinned_ram_bytes));
-  }
-  if (api->abi_version == FLYX_BACKEND_ABI_VERSION) {
-    return api->struct_size >= (uint32_t)(offsetof(flyx_backend_api, router_hits) + sizeof(api->router_hits));
-  }
-  return 0;
+  if (api->abi_version < FLYX_BACKEND_ABI_VERSION_MIN || api->abi_version > FLYX_BACKEND_ABI_VERSION) return 0;
+  return api->struct_size >= (uint32_t)(offsetof(flyx_backend_api, router_hits) + sizeof(api->router_hits));
 }
 /* True only where the ABI 89 free pinned memory hook is present and non-NULL.
- * ABI 88 tables (or an ABI 89+ table without the hook) fall back to the
- * legacy host_pinned pair. */
+ * Every table flyx_backend_abi_compatible takes has the entry (the minimum is ABI 91),
+ * so of those only one whose entry is NULL falls back to the legacy host_pinned pair;
+ * the version and size checks below answer for a table that was never checked. */
 static inline int flyx_backend_has_free_pinned_mem(const flyx_backend_api* api) {
   if (!api) return 0;
   if (api->abi_version < 89u) return 0;

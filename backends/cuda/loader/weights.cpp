@@ -342,15 +342,29 @@ bool make_sign_head_for(flyx_bmodel* m, const bf16* w, const BlockMat* wb, int N
   return true;
 }
 
+// Whether drafts pick their candidates from a 1-bit copy of head h (draft_pick, draft_head=pick): a head of whole
+// groups of 128 values and kDraftPickFloats tokens or more, packed or at most 4096 wide.
+bool want_sign_head(const HeadBlock& h, const BackendOptions& o) {
+  return !o.full_draft_head && (h.w || h.wb.data) && h.hidden % 128 == 0 && h.vocab >= kDraftPickFloats &&
+         (h.wb.data || h.hidden <= 4096);
+}
+
 }  // namespace
 
 // Drafter linears were stream-quantized as Pass 2 of bind() uploaded them (WeightLoader::lin_stack_quant); what is
-// left here are the head copies drafts pick candidates from, for every drafter that reads the target's head (MTP,
-// DFlash2, DSpark).
+// left here are the head copies drafts pick candidates from: the heads MTP, DFlash2 and DSpark read (the target's, or
+// one of their own), and the 1-bit copy of the kv-shared MTP drafter's own head where its drafts score it whole
+// (a clustered head scores only its best clusters' tokens, on the head itself: no copy).
 void make_draft_weights(flyx_bmodel* m) {
-  if (m->opt.draft_weights == interfaces::DraftWeightsMode::kExact ||
-      (m->mtp_block < 0 && m->dflash_block < 0 && m->dspark_block < 0))
-    return;
+  if (m->opt.draft_weights == interfaces::DraftWeightsMode::kExact) return;
+  if (m->kv_shared_mtp_block >= 0) {
+    const auto& g = block<KvSharedMtpBlock>(m, m->kv_shared_mtp_block);
+    auto& h = block<HeadBlock>(m, g.head);
+    if (!g.n_centroids && want_sign_head(h, m->opt))
+      make_sign_head_for(m, h.wb.data ? nullptr : h.w, h.wb.data ? &h.wb : nullptr, h.vocab, h.hidden, &h.coarse,
+                         "kv-shared mtp head");
+  }
+  if (m->mtp_block < 0 && m->dflash_block < 0 && m->dspark_block < 0) return;
 
   std::vector<int> head_ids;
   auto add_head = [&](int hid) {
@@ -362,9 +376,7 @@ void make_draft_weights(flyx_bmodel* m) {
 
   for (int hid : head_ids) {
     auto& h = block<HeadBlock>(m, hid);
-    const bool want_sign =
-        !m->opt.full_draft_head && h.hidden % 128 == 0 && h.vocab >= kDraftPickFloats && (h.wb.data || h.hidden <= 4096);
-    if (want_sign && (h.wb.data || h.w)) {
+    if (want_sign_head(h, m->opt)) {
       make_sign_head_for(m, h.wb.data ? nullptr : h.w, h.wb.data ? &h.wb : nullptr, h.vocab, h.hidden, &h.coarse,
                          "draft head");
     } else if (!h.wb.data && h.w && h.hidden % 32 == 0) {
@@ -900,11 +912,24 @@ ExpertMat WeightLoader::expert_mat(int w, int hot, bool mapped, std::shared_ptr<
   return expert_mat(std::vector<int>{w}, hot, mapped, cold, pinned_archive, layer_max_stride);
 }
 
+// A 3D weight's per-expert scales, every expert's in the file's order: 1 where it has none.
+std::vector<float> WeightLoader::expert_scales(int w) const {
+  const size_t E = size_t(t(w)->shape[0]);
+  std::vector<float> s(E, 1.f);
+  if (const auto* s2 = weights_[w].scale2) {
+    const size_t n = numel(s2);
+    if (n != E && n != 1) throw std::runtime_error(std::string(t(w)->name) + ": unexpected per-expert scale length");
+    for (size_t e = 0; e < E; ++e) s[e] = static_cast<float>(flyx::ops::load(s2, n == 1 ? 0 : e));
+  }
+  return s;
+}
+
 // Weights [E, N_i, K] of one dtype stacked expert by expert: expert e's rows of the first, then its rows of the
 // next (gpt-oss's gate and up, stored apart, as the fused [E, 2 I, K] the kernels read).  The first names the stack's
-// mapped planes; only a single weight leaves cold experts to the CPU.
+// mapped planes; only a single weight leaves cold experts to the CPU.  first_scales: parts with per-expert scales of
+// their own are stacked under the first's (the caller takes the others' ratios to them elsewhere); refused otherwise.
 ExpertMat WeightLoader::expert_mat(const std::vector<int>& ws, int hot, bool mapped, std::shared_ptr<ColdMatrix>& cold,
-                                   bool pinned_archive, size_t layer_max_stride) {
+                                   bool pinned_archive, size_t layer_max_stride, bool first_scales) {
   const int w = ws.front();
   if (auto it = experts_.find(ws); it != experts_.end()) {
     if (auto c = cold_experts_.find(w); ws.size() == 1 && c != cold_experts_.end()) cold = c->second;
@@ -918,7 +943,7 @@ ExpertMat WeightLoader::expert_mat(const std::vector<int>& ws, int hot, bool map
   for (int x : ws) {
     const auto* u = t(x);
     if (u->ndim != 3 || u->dtype != v->dtype || size_t(u->shape[0]) != all || size_t(u->shape[2]) != K ||
-        bool(weights_[x].scale2) != bool(weights_[w].scale2) || (ws.size() > 1 && weights_[x].scale2))
+        bool(weights_[x].scale2) != bool(weights_[w].scale2) || (ws.size() > 1 && weights_[x].scale2 && !first_scales))
       throw std::runtime_error(std::string(u->name) + ": experts stacked with another dtype, shape or scale");
     part_rows.push_back(size_t(u->shape[1]));
     part_views.push_back(u);
@@ -1000,20 +1025,11 @@ ExpertMat WeightLoader::expert_mat(const std::vector<int>& ws, int hot, bool map
 
   // Optional per-expert F32 scale tensor (present on GGML NVFP4 and on requantized MoE experts in Unsloth GGUFs).
   auto upload_expert_scales = [&]() -> float* {
-    const auto* s2 = weights_[w].scale2;
     if (!layout.expert_scales) return nullptr;
     float* rs_dev = plane.operator()<float>(layout.expert_scales);
-    std::vector<float> rs_host(E, 1.f);
-    if (s2) {
-      const size_t sn = numel(s2);
-      if (sn == all)
-        for (size_t i = 0; i < E; ++i)
-          rs_host[i] = static_cast<float>(flyx::ops::load(s2, order.empty() ? i : size_t(order[i])));
-      else if (sn == 1)
-        std::fill(rs_host.begin(), rs_host.end(), static_cast<float>(flyx::ops::load(s2, 0)));
-      else
-        throw std::runtime_error(std::string(v->name) + ": unexpected per-expert scale length");
-    }
+    const std::vector<float> stored = expert_scales(w);
+    std::vector<float> rs_host(E);  // slot i's expert's (the load's order, where it has one)
+    for (size_t i = 0; i < E; ++i) rs_host[i] = stored[order.empty() ? i : size_t(order[i])];
     CK(cudaMemcpy(rs_dev, rs_host.data(), E * sizeof(float), cudaMemcpyHostToDevice));
     return rs_dev;
   };

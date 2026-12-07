@@ -394,7 +394,8 @@ std::vector<Listed> listing(const Server& s, const httplib::Request* req = nullp
     if (drafter) {
       const std::string disk = from_path(to_path(c.dir).make_preferred());
       const auto modified = fs::last_write_time(to_path(disk), ec);
-      // its config's kind ("dflash2", "dflash", "dspark", "dspine", "eagle4")
+      // its config's kind as --drafter names it ("dflash2", "dflash", "dspark", "dspine", "eagle4"; Gemma 4's
+      // assistant "mtp")
       const std::string kind = flyx::drafter_source_kind(c.dir, allow);
       l = entry(c.repo, "drafter", "", c.repo.substr(c.repo.find('/') + 1), disk, size, modified, -1, kind, kind);
     } else {

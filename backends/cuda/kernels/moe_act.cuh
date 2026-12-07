@@ -32,6 +32,7 @@ __device__ __forceinline__ float moe_act_val(const MoeAct& mact, float g, float 
     const float gc = fminf(g, mact.b), uc = fminf(fmaxf(u, -mact.b), mact.b);
     return (uc + 1.f) * gc * sigm(mact.a * gc);
   }
+  if (mact.kind == FLYX_MOE_GELU_TANH) return gelu_tanh(g) * u;
   if (mact.kind == FLYX_MOE_SITU && mact.a > 0.f) {
     const float act = mact.a * tanhf(g / mact.a) * sigm(g);
     return act * (mact.b > 0.f ? mact.b * tanhf(u / mact.b) : u);
@@ -39,7 +40,7 @@ __device__ __forceinline__ float moe_act_val(const MoeAct& mact, float g, float 
   return silu(g) * u;
 }
 
-// An expert kernel's activation by its instance: MACT (gpt-oss's instances, kernels.cuh moe_act_base false) mact's
+// An expert kernel's activation by its instance: MACT (gpt-oss's and GELU's instances, moe_act_base false) mact's
 // (moe_act_val), else SiTU's of the two betas (situ_val).
 template <bool MACT>
 __device__ __forceinline__ float moe_act_of(const MoeAct& mact, float beta, float linear_beta, float g, float u, int e,

@@ -88,6 +88,15 @@ struct AttnBlockSpec {
   bool bias = false;   // biases on q, k, v and o ("attn.q.bias" ...; gpt-oss)
   bool sinks = false;  // a learned sink logit per head ("attn.sinks"; gpt-oss)
   int window = 0;      // > 0: each query reads the window positions up to its own (its K/V state a ring of that size)
+  // Gemma 4 (ABI 91): which dims the rotary turns (a flyx_rope_kind; FLYX_ROPE_PROPORTIONAL: its global layers');
+  // q.k's scale (0: 1 / sqrt(head_dim)); v is k's projection (no "attn.v"); each head's v normed without a weight;
+  // o's output normed before the residual add ("attn.post_norm").
+  int rope_kind = FLYX_ROPE_PLAIN;
+  float scale = 0.f;
+  bool v_from_k = false, v_norm = false, post_norm = false;
+  // >= 0: the K/V state the block reads, another block's, which writes it: no k or v projection, no k norm (Gemma 4's
+  // assistant's layers, its E models' later layers)
+  int kv_from = -1;
 };
 
 // A LoRA adapter given beside the model (--lora; core/modelfile/peft_dir.cpp): one rank and scale on the linears its

@@ -153,9 +153,13 @@ class WeightLoader {
   // A 3D stacked MoE expert weight [E, N, K] (NVFP4 with optional per-expert scale2, packed GGML blocks, or bf16).
   ExpertMat expert_mat(int w, int hot, bool mapped, std::shared_ptr<ColdMatrix>& cold, bool pinned_archive = true,
                        size_t layer_max_stride = 0);
-  // [E, N_i, K] weights stacked expert by expert (gate and up stored apart, as one gate|up matrix)
+  // [E, N_i, K] weights stacked expert by expert (gate and up stored apart, as one gate|up matrix).  first_scales:
+  // parts with per-expert scales of their own are stacked under the first's, the caller taking the others' ratios to
+  // them elsewhere.
   ExpertMat expert_mat(const std::vector<int>& ws, int hot, bool mapped, std::shared_ptr<ColdMatrix>& cold,
-                       bool pinned_archive = true, size_t layer_max_stride = 0);
+                       bool pinned_archive = true, size_t layer_max_stride = 0, bool first_scales = false);
+  // A 3D weight's per-expert scales: [E], 1 where it has none.
+  std::vector<float> expert_scales(int w) const;
   void describe_mapped_expert(int w, int hot, size_t layer_max_stride);
   // Queues the core's reads of the file ranges expert_mat(ws, hot, mapped, ...) copies (where the core reads the file:
   // FileReads), so that the disk reads them while the load works on the blocks before.
