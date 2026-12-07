@@ -3203,8 +3203,8 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
       const int r = f.lora.rank;
       lora_begin(rv, f.lora.a_in, 2 * r, moe_in, H, H, R, ldu, L);
       lora_ready(rv, f.lora.a_in, 2 * r, moe_in, H, H, R, ldu, L);
-      moe_lora_up(rv.b.lora, ldu, 0, rv.b.lora_ids, R, K, f.lora.b[0], I, r, f.lora.scale, rv.b.moe_gu, 2 * I, 0, st);
-      moe_lora_up(rv.b.lora, ldu, r, rv.b.lora_ids, R, K, f.lora.b[1], I, r, f.lora.scale, rv.b.moe_gu, 2 * I, I, st);
+      moe_lora_gate_up(rv.b.lora, ldu, rv.b.lora_ids, R, K, f.lora.b[0], f.lora.b[1], I, r, f.lora.scale, rv.b.moe_gu,
+                       2 * I, st);
     };
     if (hybrid) {
       if (f.separate_gate_up) {

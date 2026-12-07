@@ -509,72 +509,85 @@ void test_lora_kernels() {
     }
 }
 
-// A sparse MoE's routed experts' adapters (backend_abi.h flyx_moe_block::lora): moe_lora_up (gate's or up's second
-// product, an expert's own b on the row's shared first product u) and moe_lora_down (down's first product, an expert's
-// own a on its pair's activations, weighted by the routing) against ops/moe/ref.h's float64 moe_lora_gate_up and
-// moe_lora_down on random routes; each row the bits it has alone (R).  u's and y's columns at an offset, as the MoE
-// layer puts up's beside gate's.
-void test_moe_lora() {
-  std::printf("routed experts' adapters (moe_lora_up, moe_lora_down)\n");
-  const int E = 8, K = 3, H = 96, I = 80;
-  for (const int r : {8, 16})
-    for (const int rows : {1, 5, 40}) {
-      seed("moe lora", r, rows);
-      const std::string rt = " (rank " + std::to_string(r) + ", " + std::to_string(rows) + " rows)";
-      const float scale = 1.5f;
-      const int pairs = rows * K, ldu = 2 * r, ldy = 2 * I;
-      Vec b = randv(size_t(E) * I * r, 0.5 / std::sqrt(r)), a = randv(size_t(E) * r * I, 1.0 / std::sqrt(I));
-      round_bf16(b);
-      round_bf16(a);
-      std::vector<int> ids(static_cast<size_t>(pairs));
-      Vec ew(static_cast<size_t>(pairs));
-      for (int row = 0; row < rows; ++row) {  // K distinct experts a row, weights as a router's
-        std::vector<int> e(static_cast<size_t>(E));
-        for (int i = 0; i < E; ++i) e[size_t(i)] = i;
-        std::shuffle(e.begin(), e.end(), rng);
-        for (int k = 0; k < K; ++k) {
-          ids[size_t(row * K + k)] = e[size_t(k)];
-          ew[size_t(row * K + k)] = std::uniform_real_distribution<double>(0.1, 1.0)(rng);
-        }
-      }
-      const Vec u = randv(size_t(rows) * ldu), y0 = randv(size_t(pairs) * ldy), x = randv(size_t(pairs) * I);
-      int* d_ids = dev<int>(size_t(pairs));
-      CK(cudaMemcpy(d_ids, ids.data(), sizeof(int) * size_t(pairs), cudaMemcpyHostToDevice));
-      bf16 *db = up_bf16(b), *da = up_bf16(a);
-      float *du = up(u), *dx = up(x), *dew = up(ew), *y1 = up(y0), *y2 = up(y0), *v1 = dev<float>(size_t(rows) * r),
-            *v2 = dev<float>(size_t(rows) * r);
-      // up's: u's columns from r, y's from I
-      Vec want = y0;
-      for (int p = 0; p < pairs; ++p) {
-        Vec uf(static_cast<size_t>(r));
-        for (int j = 0; j < r; ++j) uf[size_t(j)] = double(float(u[size_t(p / K) * ldu + r + j]));
-        ops::moe_lora_gate_up(uf.data(), r, scale, b.data(), ids[size_t(p)], I, want.data() + size_t(p) * ldy + I);
-      }
-      moe_lora_up(du, ldu, r, d_ids, rows, K, db, I, r, scale, y1, ldy, I, 0);
-      expect("moe_lora_up, against float64" + rt, down(y1, want.size()), want, 2e-5);
-      Vec wv(size_t(rows) * r, 0.0);
-      for (int p = 0; p < pairs; ++p)
-        ops::moe_lora_down(x.data() + size_t(p) * I, I, a.data(), ids[size_t(p)], double(float(ew[size_t(p)])), r,
-                           wv.data() + size_t(p / K) * r);
-      moe_lora_down(dx, I, d_ids, dew, rows, K, da, I, r, v1, r, 0);
-      expect("moe_lora_down, against float64" + rt, down(v1, wv.size()), wv, 2e-5);
-      {  // each row alone: its bits
-        const Vec all_y = down(y1, want.size()), all_v = down(v1, wv.size());
-        bool same = true;
-        for (int row = 0; row < rows; ++row) {
-          moe_lora_up(du + size_t(row) * ldu, ldu, r, d_ids + row * K, 1, K, db, I, r, scale, y2 + size_t(row) * K * ldy,
-                      ldy, I, 0);
-          moe_lora_down(dx + size_t(row) * K * I, I, d_ids + row * K, dew + row * K, 1, K, da, I, r,
-                        v2 + size_t(row) * r, r, 0);
-        }
-        const Vec one_y = down(y2, want.size()), one_v = down(v2, wv.size());
-        same = one_y == all_y && one_v == all_v;
-        std::printf("  %-4s moe_lora_up, moe_lora_down%s: every row the bits it has alone\n", same ? "ok" : "FAIL",
-                    rt.c_str());
-        g_fail += !same;
-      }
-      for (void* q : std::initializer_list<void*>{d_ids, db, da, du, dx, dew, y1, y2, v1, v2}) CK(cudaFree(q));
+// A sparse MoE's routed experts' adapters (backend_abi.h flyx_moe_block::lora): moe_lora_gate_up (gate's and up's
+// second products, an expert's own b on the row's shared first product u) and moe_lora_down (down's first product, an
+// expert's own a on its pair's activations, weighted by the routing) against ops/moe/ref.h's float64 moe_lora_gate_up
+// and moe_lora_down on random routes; each row the bits it has alone (R).  Up's u and y columns after gate's, as the
+// MoE layer keeps them.  Small experts, and Inkling-2-Mini's (8 of 128, intermediate 1152).
+namespace {
+void moe_lora_case(int E, int K, int I, int r, int rows) {
+  seed("moe lora", r, rows * 1000 + I);
+  const std::string rt = " (" + std::to_string(K) + " of " + std::to_string(E) + " experts of " + std::to_string(I) +
+                         ", rank " + std::to_string(r) + ", " + std::to_string(rows) + " rows)";
+  const float scale = 1.5f;
+  const int pairs = rows * K, ldu = 2 * r, ldy = 2 * I;
+  Vec bg = randv(size_t(E) * I * r, 0.5 / std::sqrt(r)), bu = randv(size_t(E) * I * r, 0.5 / std::sqrt(r)),
+      a = randv(size_t(E) * r * I, 1.0 / std::sqrt(I));
+  round_bf16(bg);
+  round_bf16(bu);
+  round_bf16(a);
+  std::vector<int> ids(static_cast<size_t>(pairs));
+  Vec ew(static_cast<size_t>(pairs));
+  for (int row = 0; row < rows; ++row) {  // K distinct experts a row, weights as a router's
+    std::vector<int> e(static_cast<size_t>(E));
+    for (int i = 0; i < E; ++i) e[size_t(i)] = i;
+    std::shuffle(e.begin(), e.end(), rng);
+    for (int k = 0; k < K; ++k) {
+      ids[size_t(row * K + k)] = e[size_t(k)];
+      ew[size_t(row * K + k)] = std::uniform_real_distribution<double>(0.1, 1.0)(rng);
     }
+  }
+  const Vec u = randv(size_t(rows) * ldu), y0 = randv(size_t(pairs) * ldy), x = randv(size_t(pairs) * I);
+  int* d_ids = dev<int>(size_t(pairs));
+  CK(cudaMemcpy(d_ids, ids.data(), sizeof(int) * size_t(pairs), cudaMemcpyHostToDevice));
+  bf16 *dbg = up_bf16(bg), *dbu = up_bf16(bu), *da = up_bf16(a);
+  float *du = up(u), *dx = up(x), *dew = up(ew), *y1 = up(y0), *y2 = up(y0), *v1 = dev<float>(size_t(rows) * r),
+        *v2 = dev<float>(size_t(rows) * r);
+  // gate's: u's columns from 0, y's from 0; up's: u's from r, y's from I
+  Vec want = y0;
+  for (int p = 0; p < pairs; ++p)
+    for (int half = 0; half < 2; ++half) {
+      Vec uf(static_cast<size_t>(r));
+      for (int j = 0; j < r; ++j) uf[size_t(j)] = double(float(u[size_t(p / K) * ldu + half * r + j]));
+      ops::moe_lora_gate_up(uf.data(), r, scale, (half ? bu : bg).data(), ids[size_t(p)], I,
+                            want.data() + size_t(p) * ldy + half * I);
+    }
+  moe_lora_gate_up(du, ldu, d_ids, rows, K, dbg, dbu, I, r, scale, y1, ldy, 0);
+  expect("moe_lora_gate_up, against float64" + rt, down(y1, want.size()), want, 2e-5);
+  Vec wv(size_t(rows) * r, 0.0);
+  for (int p = 0; p < pairs; ++p)
+    ops::moe_lora_down(x.data() + size_t(p) * I, I, a.data(), ids[size_t(p)], double(float(ew[size_t(p)])), r,
+                       wv.data() + size_t(p / K) * r);
+  moe_lora_down(dx, I, d_ids, dew, rows, K, da, I, r, v1, r, 0);
+  expect("moe_lora_down, against float64" + rt, down(v1, wv.size()), wv, 2e-5);
+  {  // each row alone: its bits
+    const Vec all_y = down(y1, want.size()), all_v = down(v1, wv.size());
+    bool same = true;
+    for (int row = 0; row < rows; ++row) {
+      moe_lora_gate_up(du + size_t(row) * ldu, ldu, d_ids + row * K, 1, K, dbg, dbu, I, r, scale,
+                       y2 + size_t(row) * K * ldy, ldy, 0);
+      moe_lora_down(dx + size_t(row) * K * I, I, d_ids + row * K, dew + row * K, 1, K, da, I, r,
+                    v2 + size_t(row) * r, r, 0);
+    }
+    const Vec one_y = down(y2, want.size()), one_v = down(v2, wv.size());
+    same = one_y == all_y && one_v == all_v;
+    std::printf("  %-4s moe_lora_gate_up, moe_lora_down%s: every row the bits it has alone\n", same ? "ok" : "FAIL",
+                rt.c_str());
+    g_fail += !same;
+  }
+  for (void* q : std::initializer_list<void*>{d_ids, dbg, dbu, da, du, dx, dew, y1, y2, v1, v2}) CK(cudaFree(q));
+}
+}  // namespace
+
+void test_moe_lora() {
+  std::printf("routed experts' adapters (moe_lora_gate_up, moe_lora_down)\n");
+  for (const int rows : {1, 5, 40}) {
+    for (const int r : {8, 16}) {
+      moe_lora_case(8, 3, 80, r, rows);
+      moe_lora_case(128, 8, 1152, r, rows);  // Inkling-2-Mini's: 8 of 128, intermediate 1152
+    }
+    moe_lora_case(8, 3, 80, 5, rows);  // a rank no multiple of 8: b's rows a value at a time
+  }
 }
 
 }  // namespace flyx::optest

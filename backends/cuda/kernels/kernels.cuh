@@ -2170,13 +2170,16 @@ void lora_up_rows(const float* u, int ldu, int rank, float scale, const LoraUp& 
 // A sparse MoE's routed experts' adapters (backend_abi.h flyx_moe_block::lora; ops/moe/ref.h moe_lora_gate_up and
 // moe_lora_down), on the (row, expert) pairs p = r top_k + k of `ids` (expert ids [rows][top_k], not a mapped layer's
 // slots), each output's sum in one thread in the order the reference takes, whatever the rows: a row's bits alone.
-// moe_lora_up: gate's or up's second product, y[p][y_col + n] += sum_j (scale u[r][u_col + j]) b[ids[p]][n][j] for n
-// < N, b [E, N, rank] bf16, u the rows' first product (a's: lora_down_round), scale on u first (one float32 product).
-void moe_lora_up(const float* u, int ldu, int u_col, const int* ids, int rows, int top_k, const bf16* b, int N,
-                 int rank, float scale, float* y, int ldy, int y_col, cudaStream_t st);
+// moe_lora_gate_up: gate's and up's second products in one launch, y[p][n] += sum_j (scale u[r][j]) b_gate[ids[p]][n][j]
+// and y[p][N + n] += sum_j (scale u[r][rank + j]) b_up[ids[p]][n][j] for n < N (the MoE layer's gate|up rows, y
+// [pairs][2 N]), b [E, N, rank] bf16, u the rows' first products, gate's then up's (their a's: lora_down_round), scale
+// on u first (one float32 product).
+void moe_lora_gate_up(const float* u, int ldu, const int* ids, int rows, int top_k, const bf16* b_gate,
+                      const bf16* b_up, int N, int rank, float scale, float* y, int ldy, cudaStream_t st);
 // moe_lora_down: down's first product weighted by the routing, v[r][j] = sum_k ew[r][k] (a[ids[p]][j] . x[p]) with
-// a [E, rank, K] bf16 and x the pairs' activations [rows top_k][ldx] (a warp a (row, j): its lanes' sums over i in
-// order, then warp_sum; the pairs in k's order).  Its second product, scale b v, is lora_up / lora_up_rows on v.
+// a [E, rank, K] bf16 and x the pairs' activations [rows top_k][ldx], K a multiple of 8 (a block a (row, j), a warp a
+// pair: its lanes' sums over their 8 values at a time in order, then warp_sum; the pairs in k's order).  Its second
+// product, scale b v, is lora_up / lora_up_rows on v.
 void moe_lora_down(const float* x, int ldx, const int* ids, const float* ew, int rows, int top_k, const bf16* a, int K,
                    int rank, float* v, int ldv, cudaStream_t st);
 void gemm_fp4_presplit(const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, float* y, int ldy, int rows,
