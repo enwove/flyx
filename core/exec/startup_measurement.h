@@ -142,6 +142,19 @@ struct ScopesToMeasure {
     }
   };
   std::vector<KernelEntry> kernels;     // deduplicated by structural KernelScope (aliases keep exact LayerDims)
+  struct PassLayerPoint {
+    int mode = 0, block = -1, rows = 0;
+    bool round = false;
+    struct Stage {
+      plan::KernelScope scope;
+      std::string stage_id;
+      double work = 0;
+      bool operator==(const Stage&) const = default;
+    };
+    std::vector<Stage> stages;
+    bool operator==(const PassLayerPoint&) const = default;
+  };
+  std::vector<PassLayerPoint> pass_layers;
   std::vector<int> rows;                // {1, 2, 4, ..., w_max}
   std::vector<int> context_points;      // required context lengths for depends_on_context stages
   std::vector<BranchPoint> branch_points;      // Section 5 switch / token_budget / L2-L3 cache edges
@@ -217,6 +230,19 @@ struct BlockStageSample {
   int sample_count = 0;
   std::vector<Stage> stages;
   std::string error;
+  int sm_clock_mhz = -1;
+};
+
+struct StartupWidthRoom {
+  int width = 0;
+  uint64_t required_bytes = 0;
+  uint64_t available_bytes = 0;
+  uint64_t shortfall_bytes() const { return required_bytes - std::min(required_bytes, available_bytes); }
+};
+
+struct StartupMidpoint {
+  std::string scope;
+  int lo = 0, hi = 0, midpoint = 0, sm_clock_mhz = -1;
 };
 
 // Validates Rule 1 (no duplicate stage_id; stage times add up to block event time within event overhead)
@@ -226,6 +252,8 @@ bool validate_block_stage_sample(const BlockStageSample& sample, int min_repeats
 
 // Plain-data probe callbacks supplied by core/exec (never inside core/plan).
 struct StartupProbeOps {
+  std::function<BlockStageSample(int mode, int block, int rows, bool round, int repeats)> measure_pass_work;
+  std::function<std::optional<StartupWidthRoom>(int width)> query_width_room;
   std::function<ProbePointResult(const plan::KernelScope& scope, int rows, int context_pos, int repeats,
                                    uint64_t free_vram_bytes)>
       measure_kernel;
@@ -333,6 +361,8 @@ struct StartupMeasurementOptions {
   bool persist_on_success = true;
   bool measure_fused_decode = false;
   bool allow_vram_skip_wide = false;  // record wide-row VRAM skips in scopes_skipped_for_vram without failing load
+  std::vector<int> legal_widths;
+  uint64_t committed_sequence_device_bytes = 0;
 };
 
 struct StageSumCheckRecord {
@@ -378,6 +408,8 @@ struct StartupMeasurementReport {
   std::string refusal_reason;
   std::vector<std::string> missing_scopes;
   std::vector<std::string> scopes_skipped_for_vram;
+  std::vector<StartupWidthRoom> width_shortfalls;
+  std::vector<StartupMidpoint> midpoints;
   std::vector<plan::SeriesContradiction> contradictions;
   std::vector<plan::MeasuredTimeDiff> measured_time_diffs;
   std::vector<StageSumCheckRecord> stage_sum_checks;

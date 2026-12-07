@@ -38,9 +38,9 @@ void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_
 void gdn_out_project(const RowView& v, const GdnBlock& g, int R, bool fused, bool add16 = false);
 void head_norm(const HeadBlock& h, const RowView& v, int r0, int n, float* dst, bool x16 = false);
 void head_gemm(const HeadBlock& h, const RowView& v, int n, bool cert, const CertScratch& cs, const KernelOptions& ko,
-               const float* in = nullptr);
+               const float* in = nullptr, const Pass* probe = nullptr);
 void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, bool cert, const CertScratch& cs,
-                 const KernelOptions& ko, bool x16 = false);
+                 const KernelOptions& ko, bool x16 = false, const Pass* probe = nullptr);
 // Where a draft head's pick keeps its scores and its choice's scratch: a sequence's own, or (logits given) a batch's
 // scores with one of its sequences' choice scratch, the batch's rows sharing a launch.
 struct DraftPickScratch {

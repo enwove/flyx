@@ -886,7 +886,8 @@ struct Scheduler {
     auto price_single = [&](int n, bool* est, bool* proven, std::string* fail) -> bool {
       const Item& it = items[size_t(n)];
       const auto& st = *it.stage;
-      const int match_rows = it.chunk_rows > 0 ? it.chunk_rows : (it.chunk == -1 ? std::max(1, total_rows) : 1);
+      const int match_rows = st.measurement_rows > 0 ? st.measurement_rows :
+          (it.chunk_rows > 0 ? it.chunk_rows : (it.chunk == -1 ? std::max(1, total_rows) : 1));
       const int clo = it.ctx_lo, chi = it.ctx_hi == it.ctx_lo ? it.ctx_lo + 1 : it.ctx_hi;
       const double w = stage_work(st);
       double dur = 0;
@@ -1168,7 +1169,8 @@ struct Scheduler {
       for (size_t i = 0; i < N; ++i) {
         const Item& it = items[i];
         const auto& st = *it.stage;
-        const int match_rows = it.chunk_rows > 0 ? it.chunk_rows : (it.chunk == -1 ? std::max(1, total_rows) : 1);
+        const int match_rows = st.measurement_rows > 0 ? st.measurement_rows :
+            (it.chunk_rows > 0 ? it.chunk_rows : (it.chunk == -1 ? std::max(1, total_rows) : 1));
         const int clo = it.ctx_lo, chi = it.ctx_hi == it.ctx_lo ? it.ctx_lo + 1 : it.ctx_hi;
         const double w = stage_work(st);
         double dur = 0.0;

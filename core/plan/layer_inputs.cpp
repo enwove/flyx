@@ -9,8 +9,7 @@ namespace flyx::plan {
 interfaces::LayerPlacementInput layer_inputs_for(const OffloadPlan& plan, const BakedState& baked, int layer) {
   interfaces::LayerPlacementInput in;
   const int n_layers = int(baked.residency.size());
-  const LayerResidency res =
-      (layer >= 0 && layer < n_layers) ? baked.residency[size_t(layer)] : LayerResidency{};
+  const LayerResidency res = baked.residency_for(layer);
   const LayerStatic st =
       (layer >= 0 && layer < int(baked.layer_static.size())) ? baked.layer_static[size_t(layer)] : LayerStatic{};
   // Expert placement from the plan's resident count (canonical first-N).
@@ -45,7 +44,9 @@ interfaces::LayerPlacementInput layer_inputs_for(const OffloadPlan& plan, const 
   } else if (!res.dense_on_device) {
     int archived_idx = 0;
     for (int l = 0; l < layer && l < n_layers; ++l) {
-      if (!baked.residency[size_t(l)].dense_on_device) ++archived_idx;
+      if (!baked.residency[size_t(l)].dense_on_device &&
+          (size_t(l) >= baked.layer_static.size() || !baked.layer_static[size_t(l)].direct_weight_access))
+        ++archived_idx;
     }
     in.weight_buffer_slot = archived_idx;
   } else {
@@ -64,7 +65,8 @@ interfaces::LayerPlacementInput layer_inputs_for(const OffloadPlan& plan, const 
   // streams its cold part. Byte sizes stay nullopt: the PassPricer overlays
   // the L2-quoted bytes per plan/layer.
   const bool layer_off_device = !res.dense_on_device;
-  in.stream_weights = layer_off_device || (experts > 0 && resident < experts);
+  in.dense_on_device = res.dense_on_device;
+  in.stream_weights = !st.direct_weight_access && (layer_off_device || (experts > 0 && resident < experts));
   in.weight_on_disk = st.weight_on_disk;
   in.weight_pageable_host = st.weight_pageable_host;
   in.weight_upload_bytes = std::nullopt;

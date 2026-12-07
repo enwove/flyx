@@ -21,6 +21,17 @@
 
 namespace flyx::interfaces {
 
+enum class LayerKind { transformer, embed, head };
+
+struct ModelPassLayers {
+  int embed_block = -1;
+  int head_block = -1;
+  uint64_t embed_bytes = 0;
+  uint64_t head_bytes = 0;
+  bool tied = false;
+  bool enabled() const { return embed_block >= 0 && head_block >= 0; }
+};
+
 // Which device computes an offloaded expert's work. Owner-confirmed name:
 // ColdExpertPath (never ColdPath, zero aliases).
 enum class ColdExpertPath { gpu_reads_ram = 0, gpu_and_cpu = 1, cpu = 2 };
@@ -115,6 +126,10 @@ struct LayerDims {
   double gdn_out_bytes = -1;   // out projection (+ output norm)
   double hc_mix_bytes = -1;    // one MIX block's down+up+inject (+ norm)
   double ple_bytes = -1;       // table + key + value + conv weights
+  // Model-local representative block with the same ordered tensor shapes,
+  // dtypes and byte counts (including scale tensors and adapters). A model
+  // providing this identity must keep these measurements in its model cache.
+  int weight_storage_block = -1;
   bool operator==(const LayerDims&) const = default;  // exact struct equality for KernelScope (Fix 1)
 };
 
@@ -122,6 +137,9 @@ struct LayerDims {
 // weights arrive. The same (rows, context) with a different placement yields
 // different work.
 struct LayerPlacementInput {
+  // Live residency of the layer's weight. A mapped embedding still executes on
+  // the device, reading just the accessed rows of its host table.
+  bool dense_on_device = true;
   // KV layout: exact positions on the device, the CPU attention segment
   // [cpu_kv_begin, cpu_kv_end), whether newly produced KV is written to host,
   // and the KV bytes of one position.
@@ -214,6 +232,9 @@ struct ExecutionShape {
   };
   std::array<FusedRequest, FLYX_MAX_ROWS> fused_requests{};
   int fused_request_count = 0;
+  bool decode_round = false;
+  int logits_rows = 0;
+  bool all_logits = false;
 };
 
 // Rows and context positions where a layer's stage KernelScope set changes
@@ -228,6 +249,7 @@ struct LayerWorkBranchPoints {
 
 // Everything layer_work needs for one layer.
 struct LayerWorkInput {
+  LayerKind kind = LayerKind::transformer;
   int layer_index = 0;
   LayerPlacementInput placement;
   ExecutionShape shape;
@@ -284,6 +306,7 @@ struct WorkStage {
   bool needs_host_bounce = false;
   // Section 5 item b: last-only head stage executes only on the final sub-pass of a layer-major group.
   bool is_head_last_only = false;
+  int measurement_rows = 0;  // positive for a stage that executes on a subset of the pass
   // Section 5 item d: StagingRing<3> held projection upload and release (distinct from LayerRing).
   bool is_expert_hold_upload = false;
   int expert_hold_slot = -1;          // 0=gate(/gate|up), 1=down, 2=separate up

@@ -64,6 +64,22 @@ std::string format_startup_trace(const StartupTraceRecord& rec) {
     if (i > 0) os << ',';
     append_json_escaped(os, rec.scopes_skipped_for_vram[i]);
   }
+  for (size_t i = 0; i < rec.width_shortfalls.size(); ++i) {
+    if (!rec.scopes_skipped_for_vram.empty() || i > 0) os << ',';
+    const auto& room = rec.width_shortfalls[i];
+    os << "{\"width\":" << room.width << ",\"required_bytes\":" << room.required_bytes
+       << ",\"available_bytes\":" << room.available_bytes << ",\"shortfall_bytes\":" << room.shortfall_bytes()
+       << '}';
+  }
+  os << "],\"midpoints\":[";
+  for (size_t i = 0; i < rec.midpoints.size(); ++i) {
+    if (i > 0) os << ',';
+    const auto& p = rec.midpoints[i];
+    os << "{\"scope\":";
+    append_json_escaped(os, p.scope);
+    os << ",\"lo_rows\":" << p.lo << ",\"hi_rows\":" << p.hi << ",\"rows\":" << p.midpoint
+       << ",\"sm_clock_mhz\":" << p.sm_clock_mhz << ",\"reason\":\"interval_b_dropped\"}";
+  }
   os << "]}";
   return os.str();
 }
@@ -83,7 +99,9 @@ std::string format_speed_series_trace(const SpeedSeriesTraceRecord& rec) {
     const auto& p = rec.points[i];
     if (i > 0) os << ',';
     os << "{\"work\":" << p.work << ",\"min_ms\":" << p.min_ms << ",\"max_ms\":" << p.max_ms
-       << ",\"sample_count\":" << p.sample_count << '}';
+       << ",\"sample_count\":" << p.sample_count;
+    if (p.sm_clock_mhz >= 0) os << ",\"sm_clock_mhz\":" << p.sm_clock_mhz;
+    os << '}';
   }
   os << "]}";
   return os.str();
@@ -237,7 +255,17 @@ std::string format_unit_trace(const UnitTraceRecord& rec, const plan::PlanPrices
     if (i > 0) os << ',';
     os << rec.priced_pass_ms_list[i];
   }
-  os << "]},\"critical_path\":{\"exposed_transfers\":" << rec.exposed_transfers
+  os << ']';
+  if (!rec.priced_boundary_stages.empty()) {
+    os << ",\"layer_body_ms\":" << rec.priced_layer_body_ms << ",\"boundary_stages_ms\":{";
+    for (size_t i = 0; i < rec.priced_boundary_stages.size(); ++i) {
+      if (i > 0) os << ',';
+      append_json_escaped(os, rec.priced_boundary_stages[i].first);
+      os << ':' << rec.priced_boundary_stages[i].second;
+    }
+    os << '}';
+  }
+  os << "},\"critical_path\":{\"exposed_transfers\":" << rec.exposed_transfers
      << ",\"hidden_transfers\":" << rec.hidden_transfers << '}'
      << ",\"joins\":[";
   for (size_t i = 0; i < rec.joins.size(); ++i) {

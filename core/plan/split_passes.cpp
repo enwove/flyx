@@ -273,6 +273,15 @@ void split_passes_compressed_into(const WorkKey& key, int plan_width, const Spli
   if (key.context_length < 0 || key.context_length + int64_t(key.rows) > int64_t(std::numeric_limits<int>::max())) {
     return;
   }
+  if (input.decode_round) {
+    if (w < key.rows) return;
+    out.runs.push_back({int(key.context_length), key.rows, 1, 0, WorkPhase::decode, key.rows == w, {}});
+    out.total_passes = 1;
+    out.total_rows = key.rows;
+    out.effective_w = w;
+    out.valid = true;
+    return;
+  }
   const int align = std::max(1, input.rules.align);
   const int context_pos = int(key.context_length);
   const int end_span = context_pos + key.rows;
@@ -370,6 +379,12 @@ void split_passes_compressed_into(const WorkKey& key, int plan_width, const Spli
   }
   out.effective_w = w;
   out.valid = (out.total_rows == key.rows);
+  if (input.isolate_last_pass && !out.runs.empty() && out.runs.back().count > 1) {
+    auto tail = out.runs.back();
+    tail.start_context += (--out.runs.back().count) * tail.width;
+    tail.count = 1;
+    out.runs.push_back(tail);
+  }
 }
 
 void expand_compressed_split_into(const CompressedSplit& split, std::vector<PassShape>& out) {

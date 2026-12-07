@@ -497,6 +497,17 @@ int new_planner_max_prefill_rows(int backend_max_rows, int fit_ctx, int base_row
 // dual host ceilings, legal widths, enumeration, and on-demand re-quoting.
 // All bytes are backend-quoted; missing quotes refuse naming the resource.
 
+void MemoryTable::record_pass_weight(int block, uint64_t bytes, MemoryLocation location) {
+  MemoryEntry weight;
+  weight.layer = block;
+  weight.expert = -1;
+  weight.bytes = bytes;
+  weight.location = location;
+  weight.kind = MemoryEntry::Kind::pass_weight;
+  weight.borrowable = false;
+  entries_.push_back(weight);
+}
+
 std::optional<std::string> MemoryTable::check_entry(const MemoryEntry& e) {
   if (e.kind == MemoryEntry::Kind::kv_part && e.borrowable)
     return std::string("KV cells are never borrowable: layer ") + std::to_string(e.layer);
@@ -556,6 +567,7 @@ std::optional<std::string> MemoryTable::check_entries(const std::vector<MemoryEn
       if (e.kind == MemoryEntry::Kind::kv_part) continue;
       if (e.kind == MemoryEntry::Kind::ple_part) continue;
       if (e.kind == MemoryEntry::Kind::vision_part) continue;
+      if (e.kind == MemoryEntry::Kind::pass_weight) continue;
       return std::string("MTP tail rows must be the matrix last rows");
     }
   }

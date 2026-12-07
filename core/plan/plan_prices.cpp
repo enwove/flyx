@@ -1393,7 +1393,7 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
 
   const PassPricer& bp = *out.lookup_pricer;
   const MoveCost& bm = *out.lookup_moves;
-  const int n_layers = int(out.baked.residency.size());
+  const int n_layers = out.baked.layer_count();
   out.scratch_n_layers = std::max<size_t>(1, size_t(n_layers));
   out.scratch_max_slots = std::max<size_t>(1, size_t(bp.buffer_count().value_or(1)));
   for (const auto& st : out.baked.layer_static) {
@@ -1484,7 +1484,8 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
         SeriesTrace dst;
         dst.scope = st.scope;
         dst.axis = st.axis;
-        for (const auto& pt : st.points) dst.points.push_back({pt.work, pt.min_ms, pt.max_ms, pt.sample_count});
+        for (const auto& pt : st.points)
+          dst.points.push_back({pt.work, pt.min_ms, pt.max_ms, pt.sample_count, pt.sm_clock_mhz});
         out.series.push_back(std::move(dst));
       }
     }
@@ -1777,7 +1778,8 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
       SeriesTrace dst;
       dst.scope = st.scope;
       dst.axis = st.axis;
-      for (const auto& pt : st.points) dst.points.push_back({pt.work, pt.min_ms, pt.max_ms, pt.sample_count});
+      for (const auto& pt : st.points)
+        dst.points.push_back({pt.work, pt.min_ms, pt.max_ms, pt.sample_count, pt.sm_clock_mhz});
       out.series.push_back(std::move(dst));
     }
   }
@@ -2018,6 +2020,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
       int hid_t = 0;
       bool all_ok = true;
       for (const auto& run : split.runs) {
+        const bool final_run = &run == &split.runs.back();
         double r_ms = 0.0;
         double r_noise = 0.0;
         int r_exp = 0, r_hid = 0;
@@ -2061,7 +2064,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
             for (int si = 0; si < n_sk; ++si) {
               const int k = sample_ks[si];
               const int pk = run.start_context + k * run.width;
-              PassShape ps{pk, run.width, run.phase, run.group_id, {}};
+              PassShape ps{pk, run.width, run.phase, run.group_id, {}, final_run && k + 1 == run.count};
               const PricedTime pt = pricer.passes_time(mc.plan, std::span<const PassShape>(&ps, 1), nullptr, qc,
                                                        &scratch.pricing, mc.layer_inputs, &mc.placement_id);
               ++scratch.op_count;
@@ -2106,7 +2109,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
                 }
                 if (s_st == -1) {
                   if (ev.missing.empty()) {
-                    PassShape ps{pk, run.width, run.phase, run.group_id, {}};
+                    PassShape ps{pk, run.width, run.phase, run.group_id, {}, final_run && k + 1 == run.count};
                     const PricedTime pt = pricer.passes_time(mc.plan, std::span<const PassShape>(&ps, 1), nullptr, qc,
                                                              &scratch.pricing, mc.layer_inputs, &mc.placement_id);
                     ev.missing = pt.missing;
@@ -2115,7 +2118,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
                   break;
                 }
               }
-              PassShape ps{pk, run.width, run.phase, run.group_id, {}};
+              PassShape ps{pk, run.width, run.phase, run.group_id, {}, final_run && k + 1 == run.count};
               const PricedTime pt = pricer.passes_time(mc.plan, std::span<const PassShape>(&ps, 1), nullptr, qc,
                                                        &scratch.pricing, mc.layer_inputs, &mc.placement_id);
               ++scratch.op_count;
@@ -2148,7 +2151,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
                 }
               }
             }
-            PassShape ps{fail_p, run.width, run.phase, run.group_id, {}};
+            PassShape ps{fail_p, run.width, run.phase, run.group_id, {}, false};
             const PricedTime pt = pricer.passes_time(mc.plan, std::span<const PassShape>(&ps, 1), nullptr, qc,
                                                      &scratch.pricing, mc.layer_inputs, &mc.placement_id);
             if (!pt.missing.empty()) {
@@ -2188,6 +2191,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
       // <= 16 equal groups are replayed 1-by-1; > 16 equal groups sample first,
       // last, and nearest measured context point with linear interpolation between.
       expand_compressed_split_into(split, scratch.passes.passes);
+      for (auto& pass : scratch.passes.passes) pass.emit_head = &pass == &scratch.passes.passes.back();
       const auto& all_passes = scratch.passes.passes;
       auto next_group_end = [&](size_t g_begin) -> size_t {
         const int gid = all_passes[g_begin].group_id;

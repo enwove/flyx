@@ -47,10 +47,13 @@ struct PassShape {
   WorkPhase phase = WorkPhase::prefill;
   int group_id = 0;     // outer invocation / forward_layer_major group boundary (drains when group_id changes)
   std::span<const RequestShape> requests{};  // non-empty only on fused_decode
+  bool emit_head = true;  // false for an internal prefill pass in a larger unit
+  bool all_logits = false;
 
   bool operator==(const PassShape& o) const {
     if (context_pos != o.context_pos || rows != o.rows || phase != o.phase ||
-        group_id != o.group_id || requests.size() != o.requests.size()) {
+        group_id != o.group_id || requests.size() != o.requests.size() || emit_head != o.emit_head ||
+        all_logits != o.all_logits) {
       return false;
     }
     for (size_t i = 0; i < requests.size(); ++i) {
@@ -91,10 +94,12 @@ struct SplitInput {
   PassRules rules;
   std::span<const int> cuts{};
   bool has_prefill_snapshot = false;
+  bool decode_round = false;  // runtime dispatches this unit as a round, even at one row
+  bool isolate_last_pass = false;
 
   bool operator==(const SplitInput& o) const {
     if (!(rules == o.rules) || has_prefill_snapshot != o.has_prefill_snapshot ||
-        cuts.size() != o.cuts.size()) {
+        decode_round != o.decode_round || isolate_last_pass != o.isolate_last_pass || cuts.size() != o.cuts.size()) {
       return false;
     }
     for (size_t i = 0; i < cuts.size(); ++i) {

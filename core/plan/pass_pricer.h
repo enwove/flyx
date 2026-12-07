@@ -10,6 +10,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -50,6 +51,7 @@ struct SeriesTraceEntry {
     double min_ms = 0;
     double max_ms = 0;
     int sample_count = 0;
+    int sm_clock_mhz = -1;
     bool operator==(const Point&) const = default;
   };
   std::vector<Point> points;
@@ -283,7 +285,6 @@ class PassPricer {
 
  private:
   void init_from(const BakedState& baked, const SpeedTable& speed, BatchKind kind);
-
   const BakedState* baked_ = nullptr;
   SpeedTable filtered_speed_;
   TimeSource time_;

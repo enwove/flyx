@@ -150,6 +150,7 @@ struct StageCollector {
   std::vector<Transition> trans;
   std::vector<cudaEvent_t> pool;
   size_t used = 0;
+  bool capturing = false;
 
   ~StageCollector() {
     for (cudaEvent_t e : pool) {
@@ -182,8 +183,13 @@ struct StageCollector {
   static void on_enter(void* ctx, const char* stage_id, cudaStream_t st) {
     auto* self = static_cast<StageCollector*>(ctx);
     cudaEvent_t e = self->acquire_event();
-    CK(cudaEventRecord(e, st));
+    self->record(e, st);
     self->trans.push_back({stage_id ? stage_id : "", e});
+  }
+
+  void record(cudaEvent_t event, cudaStream_t stream) const {
+    if (capturing) CK(cudaEventRecordWithFlags(event, stream, cudaEventRecordExternal));
+    else CK(cudaEventRecord(event, stream));
   }
 };
 
@@ -624,6 +630,7 @@ int startup_measure_pcie(int32_t direction, int32_t pinned, uint64_t bytes, int3
 
 int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, flyx_startup_stages_result* out) {
   if (!m || !req || !out) return fail("startup_measure_stages: null argument");
+  if (req->force_round < 0) return startup_measure_pass_work(m, *req, *out);
   *out = {};
   if (device_lost()) return fail_device_lost();
   if (req->block_index < 0 || size_t(req->block_index) >= m->blocks.size() || req->rows <= 0 ||
@@ -682,6 +689,7 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
     } else if (const auto* p = std::get_if<PleBlock>(&blk)) {
       alloc_probe_ple(s, m, *p);
     }
+    if (m->startup_cold_probes && is_round && !s.side.st) create_side(&s.side);
     out->crossed_kv_boundary = 0;
 
     std::unique_lock<std::mutex> prefill_lock(m->prefill_mu, std::defer_lock);
@@ -704,7 +712,7 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
     RowView rv = rows_of(&s, use_bufs);
     rv.L.st = s.st;
     rv.L.side = s.side.st ? &s.side : nullptr;
-    rv.L.round_rows = false;
+    rv.L.round_rows = m->startup_cold_probes && is_round;
     {
       const std::vector<int> h_tok(size_t(R), 1);
       if (rv.b.tokens) CK(cudaMemcpyAsync(rv.b.tokens, h_tok.data(), h_tok.size() * sizeof(int), cudaMemcpyHostToDevice, s.st));
@@ -801,13 +809,13 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
           throw std::runtime_error("startup_measure_stages: moe_merge requested on invalid block or buffers");
         }
         const int probe_k = (req->context_pos > 0 && req->context_pos < mf->top_k) ? req->context_pos : mf->top_k;
-        if (with_probe) CK(cudaEventRecord(block_begin, s.st));
+        if (with_probe) collector.record(block_begin, s.st);
         if (with_probe) StageCollector::on_enter(&collector, "moe_merge", s.st);
         moe_sum_slots(rv.b.moe_sc.down_buf, rv.b.moe_w, R, probe_k, mf->hidden, rv.b.x,
                       !mf->post_conv && !mf->body_only, s.st);
         if (with_probe) {
-          CK(cudaEventRecord(stage_end, s.st));
-          CK(cudaEventRecord(block_end, s.st));
+          collector.record(stage_end, s.st);
+          collector.record(block_end, s.st);
         }
         return;
       }
@@ -816,13 +824,13 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
         if (!mf || !rv.b.moe_idx || !rv.b.h || !rv.b.x) {
           throw std::runtime_error("startup_measure_stages: moe_gpu_act requested on invalid block or buffers");
         }
-        if (with_probe) CK(cudaEventRecord(block_begin, s.st));
+        if (with_probe) collector.record(block_begin, s.st);
         if (with_probe) StageCollector::on_enter(&collector, "moe_gpu_act", s.st);
         moe_place_ids(rv.b.moe_idx, R * mf->top_k, mf->n_experts, nullptr, nullptr, nullptr, s.st,
                       ResidentRoutes{nullptr, 0, nullptr, rv.b.h, rv.b.x, R * mf->hidden, nullptr, 0});
         if (with_probe) {
-          CK(cudaEventRecord(stage_end, s.st));
-          CK(cudaEventRecord(block_end, s.st));
+          collector.record(stage_end, s.st);
+          collector.record(block_end, s.st);
         }
         return;
       }
@@ -860,13 +868,13 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
         }
         bp.v = rv;
         bp.rows = R;
-        if (with_probe) CK(cudaEventRecord(block_begin, s.st));
+        if (with_probe) collector.record(block_begin, s.st);
         if (!run_batch_block(bp, &blk, req->fused != 0)) {
           throw std::runtime_error("startup_measure_stages: run_batch_block refused");
         }
         if (with_probe) {
-          CK(cudaEventRecord(stage_end, s.st));
-          CK(cudaEventRecord(block_end, s.st));
+          collector.record(stage_end, s.st);
+          collector.record(block_end, s.st);
         }
         return;
       }
@@ -885,28 +893,47 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
       if (wrapped) {
         auto lease = m->offload->lease_node(req->block_index, is_round, s.st);
         lease.wait();
-        if (with_probe) CK(cudaEventRecord(block_begin, s.st));
+        if (with_probe) collector.record(block_begin, s.st);
         impl->fn(ps, node, &blk);
         flush_pending_hc_scatter(ps);
         flush_pending_post_conv(ps, false);
         if (with_probe) {
-          CK(cudaEventRecord(stage_end, s.st));
-          CK(cudaEventRecord(block_end, s.st));
+          collector.record(stage_end, s.st);
+          collector.record(block_end, s.st);
         }
         lease.release();
       } else {
-        if (with_probe) CK(cudaEventRecord(block_begin, s.st));
+        if (with_probe) collector.record(block_begin, s.st);
         impl->fn(ps, node, &blk);
         flush_pending_hc_scatter(ps);
         flush_pending_post_conv(ps, false);
         if (with_probe) {
-          CK(cudaEventRecord(stage_end, s.st));
-          CK(cudaEventRecord(block_end, s.st));
+          collector.record(stage_end, s.st);
+          collector.record(block_end, s.st);
         }
       }
     };
 
     collector.preallocate(16);
+    float* scrub = nullptr;
+    float* scrub_vals = nullptr;
+    int* scrub_ids = nullptr;
+    int* scrub_out = nullptr;
+    int scrub_rows = 0;
+    if (m->startup_cold_probes) {
+      int device = 0, l2 = 0;
+      CK(cudaGetDevice(&device));
+      CK(cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, device));
+      if (l2 > 0 && m->vocab > 0) {
+        const size_t row_bytes = size_t(m->vocab) * sizeof(float);
+        scrub_rows = int((2 * size_t(l2) + row_bytes - 1) / row_bytes);
+        const size_t parts = size_t(scrub_rows) * ((m->vocab + 4095) / 4096);  // argmax's partials
+        scrub = s.alloc<float>(size_t(scrub_rows) * m->vocab);
+        scrub_vals = s.alloc<float>(parts);
+        scrub_ids = s.alloc<int>(parts);
+        scrub_out = s.alloc<int>(size_t(scrub_rows));
+      }
+    }
     const int n_warm = (R <= 64) ? 2 : 1;
     for (int w = 0; w < n_warm; ++w) {
       if (w + 1 == n_warm) {
@@ -925,6 +952,38 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
     }
     CK(cudaStreamSynchronize(s.st));
 
+    struct ProbeGraph {
+      cudaGraphExec_t exec = nullptr;
+      ~ProbeGraph() { if (exec) cudaGraphExecDestroy(exec); }
+    } graph;
+    // Use the round's graph launch path when measuring a resident block. Stage
+    // events are external nodes, so replay updates the same timing markers
+    // without host launch gaps between the block's kernels.
+    if (m->startup_cold_probes && req->force_round == 1 &&
+        (!m->offload || !m->offload->wraps_node(size_t(req->block_index)))) {
+      collector.reset();
+      if (cudaStreamBeginCapture(s.st, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+        collector.capturing = true;
+        bool recorded = true;
+        try {
+          run_block(true);
+        } catch (const std::exception&) {
+          recorded = false;
+        }
+        collector.capturing = false;
+        cudaGraph_t captured = nullptr;
+        const auto ended = cudaStreamEndCapture(s.st, &captured);
+        if (recorded && ended == cudaSuccess && captured)
+          (void)cudaGraphInstantiate(&graph.exec, captured, 0);
+        if (captured) cudaGraphDestroy(captured);
+        if (graph.exec) {
+          CK(cudaGraphLaunch(graph.exec, s.st));
+          CK(cudaStreamSynchronize(s.st));
+        }
+      }
+      if (!graph.exec) cudaGetLastError();
+    }
+
     struct StageAccum {
       std::string id;
       double min_ms = std::numeric_limits<double>::infinity();
@@ -937,8 +996,14 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
     out->sum_max_ms = 0.0;
 
     for (int rep = 0; rep < n; ++rep) {
-      collector.reset();
-      {
+      // Evict using reads, like the preceding model blocks. Writing a buffer
+      // here would leave dirty cache lines for the measured block to evict.
+      if (scrub) argmax_rows(scrub, m->vocab, m->vocab, scrub_out, scrub_rows, scrub_vals, scrub_ids, s.st);
+      if (graph.exec) {
+        CK(cudaGraphLaunch(graph.exec, s.st));
+        CK(cudaStreamSynchronize(s.st));
+      } else {
+        collector.reset();
         GateOpen opener{gate.host};
         *gate.host = 0;
         strata_probe_gate(gate.dev, s.st);

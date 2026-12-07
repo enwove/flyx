@@ -778,6 +778,16 @@ void make_prefill_rows(flyx_bmodel* m, int rows, std::optional<bool> force_layer
 }
 }  // namespace
 
+std::pair<uint64_t, uint64_t> startup_prefill_room(flyx_bmodel* m, int rows) {
+  std::lock_guard lock(m->prefill_mu);
+  const size_t gran = vmm_granularity();
+  const size_t bytes = prefill_set_bytes(m, rows, layer_major_for_rows(m, rows, false).sub_rows);
+  size_t free = 0, total = 0;
+  if (!gpu_memory(&free, &total)) throw std::runtime_error("could not query prefill workspace room");
+  const size_t floor = pieces_floor();
+  return {(bytes + gran - 1) / gran * gran, free - std::min(free, floor) + m->prefill_bytes};
+}
+
 void init_qsa_stage_shape(flyx_bmodel* m) {
   m->qsa_stage_positions = m->qsa_stage_groups = m->qsa_stage_row = m->qsa_stage_nkv = m->qsa_stage_slots = 0;
   m->qsa_stage_enc_k_row = m->qsa_stage_enc_v_row = m->qsa_stage_chunk = 0;
