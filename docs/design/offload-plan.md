@@ -1,6 +1,6 @@
 # OffloadPlan design: one rule from rows to plan to execution
 
-Owner-directed design (2026-12-05; revised 2026-12-06: lookup key, pass splitting, graph capture, KV, R0 per committed token, expert counts, name clash, K-survivor cell closure, refusal-capable lookup, router counts that price without bounding, tableless fused decode pricing from real per-request geometry, per-candidate monotone pieces without global edges, noise-width survivor pruning, per-cell `K(cell)` with a `t_price` rows ladder, and per-segment 2-point startup measurement). [Section 15 of 2d-offload.md](2d-offload.md#15-owner-approved-planner-interface-contract-2026-12-05) stays the outer contract; this document fills in the types, functions, and algorithms.
+Owner-directed design (2026-12-05; revised 2026-12-06: lookup key, pass splitting, graph capture, KV, R0 per committed token, expert counts, name clash, refusal-capable lookup, router counts that price without bounding, tableless fused decode pricing from real per-request geometry, and Section 5 fifth revision: `PlanPrices` with no 2D table, `SplitInput`, executor-model fixes `a-e`, interned programs, certified affine pieces & residue-indexed prefix sums, exact lower-bound pruning, strict two-rule non-extrapolation, and per-segment 2-point startup measurement). [Section 15 of 2d-offload.md](2d-offload.md#15-owner-approved-planner-interface-contract-2026-12-05) stays the outer contract; this document fills in the types, functions, and algorithms.
 
 ## 0. Owner rules this design follows
 
@@ -36,7 +36,7 @@ with `w = P.rows_per_pass`. The passes come from one function, `split_passes`, u
 
 The best plan for `(c, r)` is the candidate with the lowest price. There is no special case for decode. A decode round saves milliseconds, while a residency round trip costs hundreds of milliseconds, so `R0` wins on its own. A long prompt picks a different residency only when the saving over its known passes beats the round trip. Nothing about future work is guessed, and the state always returns to `R0` after a unit.
 
-Start and end state are inputs (for Section 15). In the formula above, `R0` stands for two baked inputs: `start_residency` (the residency the unit starts from) and `end_residency` (the residency it must leave behind). Both default to `R0` today. `PlanTable::build` takes them as parameters so Section 15 can add other start states without changing an interface.
+Start and end state are inputs (for Section 15). In the formula above, `R0` stands for two baked inputs: `start_residency` (the residency the unit starts from) and `end_residency` (the residency it must leave behind). Both default to `R0` today. `PlanPrices::build` takes them as parameters so Section 15 can add other start states without changing an interface.
 
 ## 2. OffloadPlan
 
@@ -61,7 +61,7 @@ What is NOT in it, and why:
 - The CUDA backend's internal load-time struct is `LoadLayout` (`backends/cuda/runtime/offload/load_layout.h`), so `OffloadPlan` has one meaning.
 - Which experts are resident is determined by the backend's routing profile (`set_expert_residency`); the plan carries only the count.
 
-The table also stores each cell's survivor prices and price parts (`move_out_ms`, `pass_ms`, `move_back_ms`) for logs, traces, and shadow comparison.
+`PlanPrices` also records candidate evaluations and price parts (`move_out_ms`, `pass_ms`, `move_back_ms`, `noise_ms`) into `PickScratch` for logs, traces, and shadow comparison.
 
 ## 3. Candidates (L2, MemoryTable)
 
@@ -96,41 +96,41 @@ Measured functions in L1 (`TimeSource`):
 
 Any missing scope or unproven price (`sample_count < 2` or estimate) marks `proven = false` or `ok = false` and refuses with exact diagnostics.
 
-## 5. The table (L3 build, `core/exec` trigger)
+## 5. Direct pricing (`PlanPrices`, no table; fifth revision)
 
-Closing a cell on "same winner at both corners" is unsound (counterexample: `A = 1 + x + 4y` and `B = 2 + 4x + y` on `[0, 2]^2`, where `A` wins `(0, 0)` and `(2, 2)` while `B` wins `(0, 2)`). `PlanTable` uses K-survivor cell closure for `single`, and exact tableless pricing for `fused_decode`:
+There is **no 2D cell-bisection table**, no `PlanTable`, no `survivors`, no `K`, and no noise-width survivor pruning. The fast path prices the unit directly through precompiled `PlanPrices` structures built in the background on `BakedState` change and swapped atomically.
 
-Key and domain:
-- `single`: `(context_length c, rows r)` with `1 <= r <= r_max` and `c + r <= context_limit`. One single-request table per distinct per-layer KV split among the open sessions.
-- `fused_decode`: NO table and NO `(R, A)` key. Its candidates:
-  - Only plans keeping the current residency `R0` with width equal to the launch's rows (one pass, never split; narrower plans are not candidates) — at most the 3 cold paths the backend runs.
-  - A move candidate is dropped ONLY when its round-trip move cost alone is `>=` the best no-move candidate's whole price (checked every time by physical bound, never assumed).
-  - Each surviving candidate is priced exactly from the real launch geometry (`std::span<const RequestShape>`) into caller-owned `PickScratch` with zero allocation, and the cheapest wins (ties go to candidate order).
-  - The same 1% lookup budget applies.
+### Executor-model alignment (`a-e`)
+The pricer models the exact executor that runs:
+- **a. Dense weight slots**: fixed `LayerRing` slot binding per archived block across intervening resident nodes; prior consumer release is a predecessor of slot reuse alongside copy-stream FIFO, upload-ready, consume, and host bounce wait.
+- **b. Order**: prices the real outer calls — node, then balanced sub-pass within one `forward_layer_major` invocation (charging held uploads once per group), while keeping pass-major valid for separate invocations.
+- **c. Cold accounting (`gpu_and_cpu`)**: models assigned GPU mapped pairs and CPU pairs separately (mapped/device work, mailbox D2H, CPU compute, return H2D, and stable merge order) using measured conditional shares or priced share law rather than counting `gpu_and_cpu` as all-CPU.
+- **d. Mapped projection hold**: distinguishes route-dependent gathers, direct mapped loads, full staged projections (`StagingRing<3>` held across sub-passes before the router runs), and predicted prefetch.
+- **e. Shared RAM**: uses joint class-specific service evidence (`ConcurrentRamProfile` measured at matched bytes, threads, and host class for CPU-only, DMA-only, concurrent CPU+DMA, and bidirectional H2D+D2H). Where concurrent profiles are absent, serialized RAM fallback is explicitly labeled as a conservative score.
 
-Monotonicity inside one `single` cell holds because:
-- more work never takes less time (two-rule bounds);
-- inside a cell, passes are pass-wise monotone: when `r` or `c` grows by one, every pass keeps or grows its rows and context, and passes are only appended, never removed or shrunk;
-- inside a cell, every candidate uses the same `KernelScope` set, so a candidate is either priceable on the whole cell or nowhere in it.
+### Key and domain
+- `single`: `(context_length c, rows r)` with `1 <= r <= r_max` and `c + r <= context_limit`, plus caller-supplied `SplitInput` (`PassRules` + `cuts`), against that session's `PlanPrices`.
+- `fused_decode`: NO `(R, A)` summary key. Priced directly from real per-request geometry (`std::span<const RequestShape>`) into caller-owned `PickScratch` with zero allocation. Candidates keep current residency `R0` at width equal to launch rows (never split), plus any move candidate whose round-trip move cost alone is strictly below the best stay price.
 
-Edges come from the code that branches:
-- `split_passes_branch_points` reports where `split_passes` stops being pass-wise monotone (e.g., `width = 32, fresh_last = 0` splits `33` rows as `[32, 1]` and `34` as `[17, 17]`, so `34` is an edge; balanced splits after it grow pass by pass until `65`) plus `prefill_align`, `max_rows`, `max_snap_lag`, `base_chunk`, and `fresh_passes` / `first_long_pass` thresholds.
-- Each model's `layer_work_branch_points` reports the rows and contexts where any stage's `KernelScope` changes, including shifted later-pass scopes.
-- Initial edges = union of these branch points with measured breakpoints (and continuous coverage endpoints).
+### Build (`PlanPrices::build` — background, debounced, atomic swap)
+1. **Candidates**: enumerate via `CandidateSource`; merge candidates whose lowered program, split, effective residency, graph state, and moves are equal over the domain (keeping earliest canonical ID on ties).
+2. **Interned programs**: intern each bare program once preserving layer order; layers sharing an execution signature share leaf handles while keeping layer-specific state numbers (hot expert IDs, KV boundary, neighbors).
+3. **Full-width run sums**: for each candidate and full width `w`, compile a fast run sum over pass start context `p` in one of two build-time forms:
+   - **Certified affine pieces** on `[p0, p1]` ONLY when (i) every primitive release and service time is affine on `[p0, p1]` in the same proved branch domain, (ii) event set and resource edges are fixed, and (iii) one source-to-sink path attains the makespan across `[p0, p1]` (certified via exact tight-edge intersection `T(p0) ∩ T(p1)` + endpoint witness line crossing + midpoint leaf linearity + straddling-boundary isolation).
+   - **Residue-indexed prefix sums** (`P[k] = sum_{j=0}^{k-1} t(p_base + j*w)`) where any affine condition fails (`O(1)` sum per full-width run without certifying linearity).
+   - Coupled / `layer_by_layer` / shared-RAM multi-pass regimes use direct schedule evaluation (`RunForm::direct_schedule`).
+4. **Hot decode scalar path**: precompile direct scalar profiles for single-pass decode widths `u in 1..FLYX_MAX_ROWS`.
+5. **Tail coverage & strict non-extrapolation**: declare per-segment tail coverage (`width_independent_law`, `cross_width_bound`, or `refusal`). The two-rule bound strictly refuses queries `< first_healthy` or `> last_healthy` (zero extrapolation). Cross-width bounds use exact fixed-`p` attention work `U(u,p) = min(U(b,p), U(a,p) * work(u,p)/work(a,p))`.
+6. **Moves & graph capture**: precompute `M_out`, `M_back`, and uncached `graph_capture_ms` once per merged candidate, plus `JoinStats` telemetry.
 
-Build (`single`):
-1. Start from **one cell** covering the whole domain (`1 <= r <= r_max`, `0 <= c`, `c + r <= context_limit`). There are **no global edges**: each candidate keeps its own branch points (from `split_passes`, `layer_work`, and measured breakpoints of the series it reads), cutting its domain into monotone pieces where its price is monotone and its `KernelScope` set is constant.
-2. Priceability, piece by piece: on any cell `[lo, hi]`, consider every piece of candidate `c` meeting the cell, clipped to `[lo, hi]` -> `[p_lo, p_hi]`. `c` is priceable on the cell iff every meeting piece is priceable and proven at both clipped corners with continuous coverage. Unpriceable on every piece -> `c` is out; priceable on some pieces and not others -> split the cell. A single survivor is returned only when priceable on the whole cell.
-3. Bounds & noise width: `low_c = min_{piece} price(p_lo)` and `high_c = max_{piece} price(p_hi)` (with one piece meeting the cell, simply `price(lo)` and `price(hi)`). Every priced time carries a **noise width** (`noise_ms`): the sum, over the stages and moves it prices, of the recorded `max_ms - min_ms` spread of the measured points those stages are read from (Section 11b).
-4. Deduplication & survivors: deduplicate candidates whose resolved layer inputs, move cost, and pass lists are identical everywhere in the cell (keeping candidate order). Let `best` be the candidate with the lowest `high_c` (`best_high`). Keep priceable candidates with `low_c <= best_high`, then drop every survivor `c != best` with `best_high - low_c <= noise(best_high)` (measurements cannot distinguish them). Sort survivors by `(low_c, candidate_index)`.
-5. Per-cell `K(cell)`: measure `t_price` (time to price one candidate) on a rows ladder at startup (plus `fused_decode` at `FLYX_MAX_ROWS`) and read it as a monotone series (`t_price(cell) = t_price(hi)`). Set `budget(cell) = 0.01 * min_possible_price(cell)` (1% of the cell's lowest possible price) and `K(cell) = max(1, floor(budget(cell) / t_price(cell)))`. A cell where `K = 1` because `t_price(hi) > budget(cell)` signals a pricer-speed defect to fix, not a cap on the table.
-6. Close cell when `survivors.size() <= K(cell)` or when it is a 1-point cell (exact prices, ties by candidate order / `chooser`). Otherwise bisect on the axis with the larger span.
-
-Lookup:
-- `PickedPlan pick_offload_plan(const PlanTable&, const WorkKey&, PickScratch&)`.
+### Lookup (`pick_offload_plan`)
+- `PickedPlan pick_offload_plan(const PlanPrices&, const WorkKey&, const SplitInput&, PickScratch&)` (plus convenience overload using baked `split_rules` and empty cuts).
 - `enum class NoPlanReason { none, no_table, wrong_batch_kind, rows_out_of_range, context_out_of_range, launch_too_wide }`.
+- `enum class OptimalityStatus { none, certified_minimum, cheapest_priceable }`.
+- Compressed pass splitting (`split_passes_compressed_into`) produces identical pass lists to `next_prefill_pass` in `O(cuts)` without expanding every pass.
+- Exact lower-bound pruning (`M_out + M_back + sum lower_bounds > best_ms`) prunes provably slower candidates while guaranteeing zero optimality loss. Any feasible unpriceable candidate downgrades optimality to `cheapest_priceable` rather than silently omitting it.
 - Out-of-domain or batch-kind-mismatched keys return `{nullptr, reason}` with zero clamping and zero fallback.
-- Zero allocation on 1-survivor `single`, multi-survivor `single`, and `fused_decode` lookups after `init_scratch(scratch)`.
+- Strictly zero heap allocation in steady state after `init_scratch(scratch)`, within the 1% lookup-overhead target (warm and newly published).
 
 Baked state (a change triggers rebuild): `R0` (`LayerResidency` per layer), open sessions' per-layer KV layouts, `MemoryTable` version, `SpeedTable` version, `cpu_threads`, drafter configuration, `cached_graph_plans`.
 
@@ -156,8 +156,9 @@ For each unit:
     if moved: L4 return (grow back)
 
 Plan trace (`--plan-trace <file>`, JSON lines; off by default):
-- `table_built`: reason, kind, domain, `k_survivors`, `k_histogram`, `k_1_slow_pricer_cells`, `t_price_ms`, `t_price_ladder`, `fused_t_price_ms`, `shortest_unit_ms`, `budget_ms`, baked state, seam names, breakpoints, per-cell bounds, `best_hi`, `best_hi_noise_ms`, `k_budget`, `survivors` (with `noise_lo_ms`/`noise_hi_ms`), `dropped` (including `within_noise_width`), `series`, `value_bases`, `build_ms`.
-- `lookup`: kind, input, `work_key` (`rows`, `context_length`, and `requests` for `fused_decode`), `cell`, `plan`, `price_parts`, `price`, `noise_ms`, `survivor_prices` (when multiple survivors), `lookup_us`.
+- `prices_built`: reason, kind, domain, candidate counts (raw & merged), interned program count, compiled profile summaries (affine piece counts, residue prefix counts, direct schedule flags, tail coverage segments), baked state, seam names, `series`, `value_bases`, `memory_bytes`, `build_ms`.
+- `prices_telemetry`: lookup latency (`p50_ns`, `p99_ns`, `worst_ns`), `op_count`, `pruned_count`, `join_stats`.
+- `lookup`: kind, input, `work_key` (`rows`, `context_length`, and `requests` for `fused_decode`), `plan`, `optimality`, `price_parts`, `price`, `noise_ms`, `op_count`, `pruned_count`, `exposed_transfers`, `hidden_transfers`, `lookup_us`.
 - `refusal`: what refused, missing scope / `NoPlanReason`, invalidated items.
 
 ## 9. Load-time residency R0 (PR 4)
@@ -175,7 +176,7 @@ Greedy fill (`choose_residency`) reserving decode workspace and committed contex
 1. Section 6 physical bound & mean routing; delete `uniform_estimate`.
 2. `OffloadPlan` (rename `Placement`); delete request-level pricing and `PlacementChangeQuote`.
 3. `PassPricer` (`pass_time`, `passes_time`) & `price` on `stage_schedule` + `MoveCost` on `residency_change_ms`.
-4. `PlanTable` K-survivor closure (single) + tableless zero-alloc fused pricing + `pick_offload_plan` (`PickedPlan`, `NoPlanReason`, `PickScratch`); delete old table machinery.
+4. `PlanPrices` direct pricing (interned programs, certified affine pieces + residue prefix sums, hot decode scalars, exact lower-bound pruning, `SplitInput`) + tableless zero-alloc fused pricing + `pick_offload_plan` (`PickedPlan`, `NoPlanReason`, `OptimalityStatus`, `PickScratch`); delete `PlanTable` machinery.
 5. `CandidateSource` (`MemoryTable`) + `plan_shadow` wiring.
 6. Docs sync (`docs/design/offload-plan.md`, `docs/design/2d-offload.md`).
 
@@ -185,7 +186,7 @@ These rules keep every measured speed-table entry honest:
 1. **One measured time goes into one series**: a stage in `layer_work` corresponds to a backend event boundary (fused launches are declared as one stage). Block embed or other blocks' work never leaks into a stage's time. Check: stage times of one block run add up to the block's own event time within measured event overhead, else startup refuses.
 2. **Device events for GPU, host clock for CPU**: event overhead is measured on an empty stream; CPU stages use the host clock around the real call.
 3. **Real kernels only**: every stage runs its real serving kernel, dtype, dims, and thread count (including the real `ColdPool` / `cold_dot` path for CPU experts).
-4. **At least two real points per segment**: the two-rule bound only interpolates between measured points. Each segment between two branch points counts as its own series and needs its own two real points: startup measurement places both ends of every queryable segment from the branch points reported by the model and backend (e.g., `gdn_round_max_rows` and `gdn_round_max_rows + 1`, `FLYX_MAX_ROWS` and `FLYX_MAX_ROWS + 1`, `moe_prefill_min_rows - 1` and `moe_prefill_min_rows`, `qsa_token_budget` and `qsa_token_budget + 1`), plus the ladder points inside each segment. PCIe is measured per direction (`H2D`, `D2H`) and host memory class (`pinned`, `pageable`) on a byte ladder; residency change is measured at two real expert deltas; graph capture is a full-model capture on a fresh plan each time.
+4. **At least two real points per segment (strict non-extrapolation)**: the two-rule bound only interpolates between measured points and strictly refuses `< first_healthy` and `> last_healthy`. Each segment between two branch points counts as its own series and needs its own two real points: startup measurement places both ends of every queryable segment from the branch points reported by the model and backend (including crossover boundaries `8/9`, `16/17`, `31/32`, `gdn_round_max_rows`, `FLYX_MAX_ROWS`, `moe_prefill_min_rows`, and `qsa_token_budget`), plus ladder points inside each segment, probing one representative block per execution-signature class and equal-workload crossover pairs on both sides where legal. PCIe is measured per direction (`H2D`, `D2H`) and host memory class (`pinned`, `pageable`) across at least 3 sizes (tiny activation message, interior linearity-check size, and large page batch); concurrent host RAM contention (`CPU-only`, `DMA-only`, `CPU+DMA`, and `H2D+D2H`) is measured at matched bytes, thread count, and host class (`ConcurrentRamProfile`); residency change is measured at two real expert deltas per direction recording bytes, pages, host mirror presence, remap/publication overhead, and graph invalidations; graph capture is a full-model capture on a fresh plan each time.
 5. **One axis varies at a time**: attention points along context keep KV placement fixed (all on device for the device-KV series); crossing a KV boundary is refused.
 6. **Kernel switches are separate scopes**: where the backend switches kernel by rows or context, each side is its own scope measured on its own side.
 7. **Warm-up before timing**: one discarded run per kernel and shape before timed samples, recording `min_ms` and `max_ms` (`spread_ms = max_ms - min_ms`).
@@ -194,7 +195,7 @@ These rules keep every measured speed-table entry honest:
 
 ## 12. Acceptance
 
-- Unit tests cover: decode stay vs long prompt move; `fused_decode` isolation, no table, real per-request geometry (`1+3` vs `2+2`, `[0, 4]` vs `[2, 2]` with host KV starting at position `2`, per-session KV split, sliding window, narrower plan refusal, physical move bound check); shared `split_passes` parity with `Generation::prefill` (and zero default-off regression); per-candidate pieces without global edges (mixed-priceability split, `[32, 1] -> [17, 17]` at `34`, interior unmeasured scope gap, shifted later-pass scope gap); noise-width propagation and `best_high - low_c <= noise(best_high)` pruning; per-cell `K(cell)` and `t_price` rows ladder; O(log M) multi-pass affine collapse exactness against brute-force pass-by-pass scheduling; per-segment 2-point startup probe placement; single `graph_capture_ms` payment & exact destination graph shape matching; single-sample provenance refusal; missing-scope refusal; strictly zero-alloc lookup on 1-survivor, multi-survivor, and fused paths with bounded steps; monotonicity property test; Section 5 counterexample (`A = 1 + x + 4y, B = 2 + 4x + y`); every `NoPlanReason` refusal without clamping/fallback; Section 6 `>= 2`-unit exact-width router mean rule + hot/cold resident GEMMs + `physical_bound` isolation; single L2-issued `QuotedCandidate` handoff + loaded-stay incremental admission; plan trace JSON completeness; real-scale cell count, survivor histogram, `K` histogram, measured `t_price`, build time, and lookup p50/p99.
+- Unit tests cover: all five executor-model fixes (`a-e`: finite `LayerRing` slots across resident nodes, `forward_layer_major` group pricing vs pass-major, `gpu_and_cpu` pair conservation & merge, held `StagingRing<3>` projection vs route gather/direct mapped/predicted prefetch, concurrent CPU+DMA host RAM contention); exhaustive Section 12 comparator suite (finite-slot vertical, 31-row tail, KV context-boundary crossing, charged return move + graph capture drop, fixed path with nonlinear leaf falling back to `residue_prefix`, interior third critical path `2-p`/`1.4`/`p`, missing non-anchor tail downgrading to `cheapest_priceable`, tied witnesses collapsing to one affine piece, cross-group cut release, `2*ceil(r/2)` vs `3*ceil(r/3)` parity at every `r`); `fused_decode` isolation and real per-request geometry (`1+3` vs `2+2`, `[0, 4]` vs `[2, 2]` with host KV starting at position `2`, per-session KV split, sliding window, narrower plan refusal, physical move bound check); compressed `split_passes` parity with `Generation::prefill` (and zero default-off regression); two-rule non-extrapolation (`< first_healthy` and `> last_healthy` refuse); 3-size copy linearity checks and `ConcurrentRamProfile` cache persistence; single `graph_capture_ms` payment & exact destination graph shape matching; single-sample provenance refusal; missing-scope refusal; strictly zero-alloc lookup on hot decode, multi-pass prefill, and fused paths; every `NoPlanReason` refusal without clamping/fallback; Section 6 `>= 2`-unit exact-width router mean rule + hot/cold resident GEMMs + `physical_bound` isolation; single L2-issued `QuotedCandidate` handoff + loaded-stay incremental admission; plan trace JSON completeness; real-model CPU lookup benchmark (warm and newly-published `p50`/`p99`/`worst`, `op_count`, unit-price ratio, build time, and memory footprint).
 
 ## 12b. Optimality verification
 
@@ -216,18 +217,18 @@ Every replaceable assumption sits behind one seam recording its `implementation_
 - `ExpertTouchSource`
 - `MoveCost`
 - `choose`
-- `PlanTable` / `pick_offload_plan`
+- `PlanPrices` / `pick_offload_plan`
 - `PlanExecutor` (`core/exec`)
 - `MeasurementSink` (`core/exec`)
 - `choose_residency` / `resplit`
 
-Lookup reads the built `PlanTable` and in multi-survivor cells (or `fused_decode`) invokes only the bound `PassPricer`, `MoveCost`, and `chooser` into caller-owned `PickScratch` with zero heap allocation within the 1% lookup budget.
+Lookup reads the built `PlanPrices` and invokes compiled full-width profiles, hot decode scalars, or the bound `PassPricer`, `MoveCost`, and `chooser` into caller-owned `PickScratch` with zero heap allocation within the 1% lookup budget.
 
 ## 14. Names (decided)
 
-`OffloadPlan`, `pick_offload_plan`, `PickedPlan`, `NoPlanReason`, `PickScratch`, `RequestShape`, `pass_time`, `residency_change_ms`, `pcie_transfer_ms`, `own_row_buffers`, `experts_per_layer`, `split_passes`, `next_prefill_pass`, `BatchKind` (`single`, `fused_decode`), `LoadLayout`, `WorkKey`, `make_work_key`, `CandidateSource`, `QuotedCandidate`, `layer_inputs_for`, `PassRules`, `PassList`, `PassShape`, `PassPricer`, `PricedTime`, `stage_ms`, `expert_touch`, `physical_bound`, `MoveCost`, `choose`, `PricedCandidate`, `PlanTable`, `LayerResidency`, `dense_on_device`, `resident_experts`, `kv_device_positions`, `BakedState`.
+`OffloadPlan`, `pick_offload_plan`, `PickedPlan`, `NoPlanReason`, `OptimalityStatus`, `PickScratch`, `SplitInput`, `RequestShape`, `pass_time`, `residency_change_ms`, `pcie_transfer_ms`, `own_row_buffers`, `experts_per_layer`, `split_passes`, `next_prefill_pass`, `BatchKind` (`single`, `fused_decode`), `LoadLayout`, `WorkKey`, `make_work_key`, `CandidateSource`, `QuotedCandidate`, `layer_inputs_for`, `PassRules`, `PassList`, `PassShape`, `PassPricer`, `PricedTime`, `stage_ms`, `expert_touch`, `physical_bound`, `MoveCost`, `choose`, `PricedCandidate`, `PlanPrices`, `LayerResidency`, `dense_on_device`, `resident_experts`, `kv_device_positions`, `BakedState`, `ConcurrentRamProfile`.
 
-Removed: `Placement`, `pick_candidate`, `PlacementChangeQuote`, `RequestWork` request fields, `uniform_estimate`, `WorkPhase` as a key, `attention_work` as a key.
+Removed: `PlanTable`, `survivors`, `K`, `cell`, `Placement`, `pick_candidate`, `PlacementChangeQuote`, `RequestWork` request fields, `uniform_estimate`, `WorkPhase` as a key, `attention_work` as a key.
 
 ## 15. Moves off the critical path (performance phase; 2026-12-06)
 
@@ -244,4 +245,4 @@ Design for the performance phase (deferred after the initial refactor):
 2. **Waiting state**: when decode ends with nothing queued, a background mover heads toward `R_wait` (chosen by the same greedy ratio over next-unit row distribution); arriving work pauses the mover at the next layer boundary and prices from the state in place.
 3. **Overlap return with compute**: after prefill, decode round 1 begins while experts stream back layer by layer.
 4. **Backend primitives needed**: asynchronous copy-engine residency changes with graph-safe per-layer pointer publication (no CUDA graph invalidation), plus runtime whole-layer remapping.
-5. **Scope**: the initial refactor only keeps `start_residency` and `end_residency` as `PlanTable::build` inputs; background moving and async primitives belong to the performance phase and must be benchmarked end-to-end on target hardware.
+5. **Scope**: the initial refactor only keeps `start_residency` and `end_residency` as `PlanPrices::build` inputs; background moving and async primitives belong to the performance phase and must be benchmarked end-to-end on target hardware.
