@@ -684,19 +684,25 @@ def attention_rows_rules(path, table, sid):
 
 def flash_gqa_split_rules(path, table, sid):
     rules = []
-    fields = ("nh", "nkv", "hd", "prefix_min", "rows_max", "hb", "splits")
+    int_fields = ("nh", "nkv", "hd", "prefix_min", "hb", "splits")
+    all_fields = set(int_fields) | {"rows"}
     for rule in table.get("flash_gqa_split", []):
-        if set(rule) != set(fields) or any(type(rule[f]) is not int or not 0 < rule[f] <= INF for f in fields):
-            raise SystemExit(f"{path}: flash_gqa_split takes positive integers for {', '.join(fields)}")
-        nh, nkv, hd, prefix_min, rows_max, hb, splits = (rule[f] for f in fields)
+        if set(rule) != all_fields or any(type(rule[f]) is not int or not 0 < rule[f] <= INF for f in int_fields):
+            raise SystemExit(f"{path}: flash_gqa_split takes positive integers for {', '.join(int_fields)} and rows = [lo, hi]")
+        rows = rule["rows"]
+        if (not isinstance(rows, list) or len(rows) != 2 or any(type(r) is not int for r in rows)
+                or not 17 <= rows[0] <= rows[1] <= INF):
+            raise SystemExit(f"{path}: flash_gqa_split takes a row range within 17..{INF}")
+        row_min, row_max = rows
+        nh, nkv, hd, prefix_min, hb, splits = (rule[f] for f in int_fields)
         if hd != 256 or nh % nkv or hb not in (2, 3, 6) or not 2 <= splits <= 8:
             raise SystemExit(f"{path}: flash_gqa_split configuration is not compiled")
-        if prefix_min < 128 * splits or rows_max <= 16:
-            raise SystemExit(f"{path}: flash_gqa_split needs a long prefix and more than 16 rows")
+        if prefix_min < 128 * splits:
+            raise SystemExit(f"{path}: flash_gqa_split needs a long prefix")
         shape = sid, nh, nkv, hd
-        if any(r[:len(shape)] == shape for r in rules):
-            raise SystemExit(f"{path}: duplicate flash_gqa_split rule for {shape[1:]}")
-        rules.append((*shape, prefix_min, rows_max, hb, splits))
+        if any(r[:len(shape)] == shape and r[5] <= row_max and row_min <= r[6] for r in rules):
+            raise SystemExit(f"{path}: overlapping flash_gqa_split row range {rows} for {shape[1:]}")
+        rules.append((*shape, prefix_min, row_min, row_max, hb, splits))
     return rules
 
 
@@ -964,11 +970,11 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
         out.append("    {-1, 0, 0, 0, 0},")
     out.append("};")
     out.append(f"inline constexpr int kAttentionRowsCount = {len(attention_rows)};")
-    out.append("struct FlashGqaSplitRule { int sku, nh, nkv, hd, prefix_min, rows_max, hb, splits; };")
+    out.append("struct FlashGqaSplitRule { int sku, nh, nkv, hd, prefix_min, row_min, row_max, hb, splits; };")
     out.append("inline constexpr FlashGqaSplitRule kFlashGqaSplit[] = {")
     out += [f"    {{{', '.join(str(v) for v in r)}}}," for r in flash_gqa_split]
     if not flash_gqa_split:
-        out.append("    {-1, 0, 0, 0, 0, 0, 0, 0},")
+        out.append("    {-1, 0, 0, 0, 0, 0, 0, 0, 0},")
     out.append("};")
     out.append("struct StrataPlacement { int sku, copies, host, bits, nkv, hd, min_capacity, edge_host; };")
     out.append("inline constexpr StrataPlacement kStrataPlacement[] = {")

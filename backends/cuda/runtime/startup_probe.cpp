@@ -461,30 +461,56 @@ int startup_query_switches(flyx_bmodel* m, flyx_startup_switch_info* out) {
           lo = hi + 1;
           cfg = next;
         }
+        struct SplitBand {
+          int32_t lo, hi, splits;
+        };
+        std::vector<SplitBand> split_bands;
         if (is_fp8 && !a->sinks && !a->window && a->index_state < 0 && m->opt.kernels.attention != kAttnSplit) {
-          const auto config = flash_gqa_split_config(m->opt.kernels.tuning, a->nh, a->nkv, a->hd);
-          // Rule 10 carries row ranges. The overlapping unsplit range also applies to short prefixes and staged KV.
-          if (config.rows_max > FLYX_MAX_ROWS) {
-            push_range("attn_gpu", "cuda_attn_gpu_prefill_split", FLYX_MAX_ROWS + 1, config.rows_max);
-            if (config.rows_max < kInf)
-              push_range("attn_gpu", "cuda_attn_gpu_prefill", config.rows_max + 1, kInf);
+          const int sku = m->opt.kernels.tuning;
+          for (const auto& r : tables::kFlashGqaSplit) {
+            if (r.sku == sku && r.nh == a->nh && r.nkv == a->nkv && r.hd == a->hd) {
+              const int32_t slo = (std::max)(int32_t(out->attn_decode_max_rows + 1), int32_t(r.row_min));
+              const int32_t shi = r.row_max >= 1000000 ? kInf : int32_t(r.row_max);
+              if (slo <= shi) split_bands.push_back({slo, shi, int32_t(r.splits)});
+            }
           }
+          std::sort(split_bands.begin(), split_bands.end(),
+                    [](const SplitBand& x, const SplitBand& y) { return x.lo < y.lo; });
         }
-        bool pushed_flash_gqa = false;
+        std::vector<std::pair<int32_t, int32_t>> prefill_ranges;
         if (is_fp8 && !a->sinks) {
           const int sku = m->opt.kernels.tuning;
           for (const auto& r : tables::kFlashGqa) {
             if (r.sku == sku && r.nh == a->nh && r.nkv == a->nkv && r.hd == a->hd) {
-              const int32_t lo = (std::max)(int32_t(out->attn_decode_max_rows + 1), int32_t(r.row_min));
-              const int32_t hi = r.row_max >= 1000000 ? kInf : int32_t(r.row_max);
-              if (lo <= hi) {
-                push_range("attn_gpu", kpre, lo, hi);
-                pushed_flash_gqa = true;
-              }
+              const int32_t rlo = (std::max)(int32_t(out->attn_decode_max_rows + 1), int32_t(r.row_min));
+              const int32_t rhi = r.row_max >= 1000000 ? kInf : int32_t(r.row_max);
+              if (rlo <= rhi) prefill_ranges.emplace_back(rlo, rhi);
             }
           }
         }
-        if (!pushed_flash_gqa) push_range("attn_gpu", kpre, out->attn_decode_max_rows + 1, kInf);
+        if (prefill_ranges.empty()) prefill_ranges.emplace_back(out->attn_decode_max_rows + 1, kInf);
+        for (const auto& [rlo, rhi] : prefill_ranges) {
+          int32_t cur = rlo;
+          bool done = false;
+          for (const auto& sb : split_bands) {
+            if (sb.hi < cur) continue;
+            if (sb.lo > rhi) break;
+            if (cur < sb.lo) {
+              push_range("attn_gpu", kpre, cur, (std::min)(rhi, sb.lo - 1));
+              cur = sb.lo;
+            }
+            const int32_t seg_hi = (std::min)(rhi, sb.hi);
+            char ksplit[48];
+            std::snprintf(ksplit, sizeof(ksplit), "cuda_attn_gpu_prefill_split%d", sb.splits);
+            push_range("attn_gpu", ksplit, cur, seg_hi);
+            if (seg_hi >= rhi) {
+              done = true;
+              break;
+            }
+            cur = seg_hi + 1;
+          }
+          if (!done && cur <= rhi) push_range("attn_gpu", kpre, cur, rhi);
+        }
       };
       if (a->index_state >= 0) {
         push_range("qsa_index", "cuda_qsa_index", 1, kInf);

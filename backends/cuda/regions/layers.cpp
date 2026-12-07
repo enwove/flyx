@@ -1364,8 +1364,8 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
       const auto& options = opts(L);
       if (!ps.round && !L.round_rows && !tree && R > FLYX_MAX_ROWS && !kb.vk && kv.fp8() && !kv.ring &&
           !a.window && !a.sinks && options.attention != kAttnSplit) {
-        const auto config = flash_gqa_split_config(options.tuning, nh, nkv, hd);
-        if (R <= config.rows_max && s->position >= config.prefix_min)
+        const auto config = flash_gqa_split_config(options.tuning, nh, nkv, hd, R);
+        if (config.splits >= 2 && s->position >= config.prefix_min)
           split_prefill = attention_flash_gqa_split(config.heads_per_block, q_rows, kv, nh, nkv, hd, R, s->position,
                                                     config.splits, scale, s->P, gate, rv.ld_proj, out, nh * hd,
                                                     rv.b.part, L);
