@@ -63,16 +63,24 @@ struct ApplyBackend {
     std::optional<uint64_t> device_free;
     std::optional<uint64_t> host_pinned_free;
     std::optional<uint64_t> host_pageable_free;
+    std::optional<uint64_t> host_total_free;
     int committed_sessions = 0;  // authoritative load requirement for pre-open
+    uint64_t resource_version = 0;
+    std::optional<uint64_t> device_free_before_reserve;
+    std::optional<uint64_t> device_total;
+    std::optional<uint64_t> disk_staging_budget;
+    std::optional<uint64_t> free_pinned_ram_bytes;
     bool operator==(const Snapshot&) const = default;
   };
   std::function<int()> move;
+  std::function<int(const MemoryTable::SizingInputs&)> move_with_sizing;
   std::function<bool()> verify_old;
   std::function<bool()> verify_new;
   std::function<std::optional<Snapshot>()> snapshot;
   std::function<bool()> barrier_held;
-  // Authoritative L2 MemoryTable for quote verification and plan application.
-  // apply_candidate and settle_return route solely through MemoryTable::apply_plan.
+  std::function<MemoryTable::ObservedCandidateSizing(const QuoteRequest&, const MemoryTable::SizingInputs&)>
+      observe_sizing;
+  // Authoritative L2 MemoryTable for pure admission of the issued bill.
   const MemoryTable* memory_table = nullptr;
 };
 
@@ -115,5 +123,15 @@ struct PreparedReturnApply {
 };
 
 PreparedReturnApply prepare_return_apply_request(const ReturnHandoffInput& in, const ApplyBackend& backend);
+
+// Step A/B boundary (P4-Q4): validates a candidate's borrow_target against
+// the current borrow_target encoding (borrow_target_to_id_text /
+// borrow_target_from_id_text) without duplicating Track D's state machine.
+// Step A refuses any present borrow_target (returns false with the named
+// reason); Step B consumes Track D's borrow/return entry once it lands and
+// reuses this encoding check. L4's four states (applied / rejected /
+// return_later / isolated) are unchanged.
+bool check_borrow_target_for_step_b(const std::optional<std::string>& borrow_target,
+                                    std::string* refuse_reason);
 
 }  // namespace flyx::plan

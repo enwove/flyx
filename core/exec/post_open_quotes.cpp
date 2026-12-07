@@ -1,0 +1,167 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+#include "core/exec/post_open_quotes.h"
+
+#include <algorithm>
+#include <climits>
+
+namespace flyx::exec {
+namespace {
+
+void rebind_layout_arrays(flyx_seq_layout* layout, const std::vector<int32_t>& dev_pos,
+                          const std::vector<int32_t>& copy_host) {
+  if (!layout) return;
+  layout->n_device_positions = int32_t(dev_pos.size());
+  layout->device_positions_per_cache = dev_pos.empty() ? nullptr : dev_pos.data();
+  layout->n_copy_host = int32_t(copy_host.size());
+  layout->copy_host_per_cache = copy_host.empty() ? nullptr : copy_host.data();
+}
+
+std::vector<plan::LayerResidency> build_layer_residency(const PostOpenQuoteGrid& grid, int target_experts) {
+  std::vector<plan::LayerResidency> res = grid.r0_layer_residency;
+  for (size_t l = 0; l < res.size(); ++l) {
+    res[l].dense_on_device = (int(l) < grid.gpu_layers);
+    if (l < grid.layer_expert_counts.size() && grid.layer_expert_counts[l] > 0) {
+      res[l].resident_experts = std::clamp(target_experts, 0, grid.layer_expert_counts[l]);
+    } else if (grid.layer_expert_counts.empty()) {
+      res[l].resident_experts = std::max(0, target_experts);
+    } else {
+      res[l].resident_experts = 0;
+    }
+  }
+  return res;
+}
+
+}  // namespace
+
+PostOpenQuoteReport issue_post_open_quotes(const plan::MemoryTable& table, const PostOpenQuoteGrid& grid,
+                                           const std::optional<plan::MemoryTable::AvailableMemory>& live_snap) {
+  PostOpenQuoteReport rep;
+  auto note_refusal = [&](const std::string& msg) {
+    if (rep.first_refusal.empty() && !msg.empty()) rep.first_refusal = msg;
+  };
+
+  const std::optional<plan::MemoryTable::AvailableMemory> snap =
+      live_snap.has_value() ? live_snap : table.cached_resources();
+  if (!snap.has_value()) {
+    note_refusal("issue_post_open_quotes: no live resource snapshot available");
+    return rep;
+  }
+  if (grid.start_candidate_id.empty()) {
+    note_refusal("issue_post_open_quotes: empty start_candidate_id");
+    return rep;
+  }
+  const std::string& start_id = grid.start_candidate_id;
+  const std::string& end_id = grid.end_candidate_id.empty() ? start_id : grid.end_candidate_id;
+  const int shared_w = std::max(1, grid.shared_row_buffers);
+  const int sessions = std::max(1, grid.committed_sessions);
+
+  std::vector<int> widths = grid.legal_widths;
+  if (widths.empty()) widths.push_back(shared_w);
+  std::sort(widths.begin(), widths.end());
+  widths.erase(std::unique(widths.begin(), widths.end()), widths.end());
+
+  std::vector<int> experts = grid.expert_grid;
+  if (experts.empty()) experts.push_back(std::max(0, grid.r0_experts));
+  std::sort(experts.begin(), experts.end());
+  experts.erase(std::unique(experts.begin(), experts.end()), experts.end());
+
+  std::vector<interfaces::ColdExpertPath> paths = grid.cold_paths;
+  if (paths.empty()) paths.push_back(grid.end_cold_path);
+
+  std::vector<interfaces::PrefillOrder> orders = grid.orders;
+  if (orders.empty()) orders.push_back(grid.end_order);
+
+  const plan::MemoryTable::SizingInputs sizing_inputs = snap->sizing_inputs();
+
+  auto quote_one = [&](const plan::QuoteRequest& qr, int prior_e, int prior_w, std::string* err)
+      -> std::optional<plan::MemoryNeeded::CandidateQuote> {
+    std::optional<plan::MemoryTable::ObservedCandidateSizing> obs_storage;
+    const plan::MemoryTable::ObservedCandidateSizing* obs_ptr = nullptr;
+    if (grid.observe_sizing) {
+      obs_storage = grid.observe_sizing(qr, sizing_inputs, prior_e, prior_w);
+      obs_ptr = &*obs_storage;
+    }
+    auto res = table.memory_needed(qr, snap, err, nullptr, obs_ptr);
+    if (!res || res->candidates.empty()) return std::nullopt;
+    return res->candidates.front();
+  };
+
+  auto make_base_req = [&](int e, int w, interfaces::ColdExpertPath cp, interfaces::PrefillOrder ord) {
+    plan::QuoteRequest qr;
+    qr.gpu_layers = grid.gpu_layers;
+    qr.gpu_experts_per_layer = e;
+    qr.rows_per_pass = w;
+    qr.kv_full_precision_rows = grid.kv_full_precision_rows;
+    qr.order = ord;
+    qr.cold_path = cp;
+    qr.committed_sessions = sessions;
+    qr.pre_open = false;
+    qr.device_positions_per_cache = grid.device_positions_per_cache;
+    qr.copy_host_per_cache = grid.copy_host_per_cache;
+    qr.layout = grid.layout;
+    qr.source_layout = grid.layout;
+    rebind_layout_arrays(&qr.layout, qr.device_positions_per_cache, qr.copy_host_per_cache);
+    rebind_layout_arrays(&*qr.source_layout, qr.device_positions_per_cache, qr.copy_host_per_cache);
+    qr.layer_residency = build_layer_residency(grid, e);
+    return qr;
+  };
+
+  for (int e : experts) {
+    if (e > grid.r0_experts) continue;  // post-open candidates stay at R0 or shrink for a loan
+    const bool is_stay = (e == grid.r0_experts);
+    const bool is_loan = (e < grid.r0_experts);
+    for (int w : widths) {
+      if (w <= 0) continue;
+      if (is_loan && w <= shared_w) continue;  // Section 3: loans require e < R0 and w > shared_row_buffers
+      for (interfaces::ColdExpertPath cp : paths) {
+        for (interfaces::PrefillOrder ord : orders) {
+          plan::QuoteRequest qr = make_base_req(e, w, cp, ord);
+          qr.current_candidate_id = start_id;
+          if (is_stay) {
+            qr.borrow_target = std::nullopt;
+            qr.return_bytes = 0;
+            std::string qerr;
+            if (quote_one(qr, grid.r0_experts, shared_w, &qerr).has_value()) {
+              ++rep.stay_quoted;
+            } else {
+              ++rep.stay_refused;
+              note_refusal(qerr);
+            }
+          } else {
+            // Loan outward quote: matches request_plans.cpp:3856 ("borrow" tag + positive return fence).
+            qr.borrow_target = std::string("borrow");
+            const uint64_t rb = grid.loan_return_bytes ? grid.loan_return_bytes(e) : 0;
+            qr.return_bytes = std::max(grid.min_loan_return_bytes, rb);
+            std::string qerr;
+            const auto outward = quote_one(qr, grid.r0_experts, shared_w, &qerr);
+            if (!outward.has_value()) {
+              ++rep.loan_refused;
+              note_refusal(qerr);
+              continue;
+            }
+            ++rep.loan_outward_quoted;
+
+            // Matching return quote bound to (loan_candidate_id -> end_id).
+            plan::QuoteRequest ret_qr = make_base_req(grid.r0_experts, shared_w, grid.end_cold_path, grid.end_order);
+            ret_qr.layer_residency = grid.r0_layer_residency;
+            ret_qr.borrow_target = std::nullopt;
+            ret_qr.current_candidate_id = outward->candidate_id;
+            ret_qr.return_bytes = 0;
+            (void)end_id;
+            std::string rerr;
+            const auto ret_q = quote_one(ret_qr, e, w, &rerr);
+            if (ret_q.has_value()) {
+              ++rep.loan_return_quoted;
+            } else {
+              ++rep.loan_refused;
+              note_refusal(rerr);
+            }
+          }
+        }
+      }
+    }
+  }
+  return rep;
+}
+
+}  // namespace flyx::exec

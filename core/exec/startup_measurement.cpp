@@ -2314,6 +2314,63 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
         st.last_min_ms = pr.min_ms;
         ++report->scopes_measured;
       }
+      // Lower-end work coverage for CPU MoE / partial-share scopes (e.g. gpu_and_cpu 0.5 share
+      // on cpu_moe_l3 at r=1 or cpu_moe at r_min): probe the real smaller pair count so the
+      // segment covers [min_work, max_work] on its own FLOP axis without extrapolation.
+      if (entry.scope.device == interfaces::WorkStage::Device::cpu && entry.scope.dims.top_k > 0 &&
+          !active_rows.empty() && ops.measure_kernel) {
+        const int r_min = active_rows.front();
+        const int top_k = entry.scope.dims.top_k;
+        const int full_pairs = r_min * top_k;
+        double min_frac = 1.0;
+        for (const auto& al : aliases) {
+          const double w_full = al.max_work_for(r_min, 0);
+          const double w_need = al.min_work_all();
+          if (w_full > 0.0 && w_need > 0.0 && w_need < w_full * (1.0 - 1e-6)) {
+            min_frac = std::min(min_frac, w_need / w_full);
+          }
+        }
+        if (min_frac < 1.0 - 1e-6 && full_pairs > 1) {
+          const int probe_pairs = std::max(1, int(std::floor(double(full_pairs) * min_frac + 1e-9)));
+          if (probe_pairs < full_pairs) {
+            bool any_missing_low = false;
+            for (size_t ai = 0; ai < aliases.size(); ++ai) {
+              const auto ks_a = scope_for_alias(aliases[ai]);
+              const double w_full = aliases[ai].max_work_for(r_min, 0);
+              const double w_probe = w_full * (double(probe_pairs) / double(full_pairs));
+              if (w_probe > 0.0 && !has_kernel_work_point(index, target_batch, ks_a, w_probe, repeats)) {
+                any_missing_low = true;
+                break;
+              }
+            }
+            if (!any_missing_low) {
+              ++report->scopes_reused_from_cache;
+            } else if (budget_ok()) {
+              const int probe_rows_arg =
+                  (probe_pairs >= top_k && (probe_pairs % top_k) == 0) ? (probe_pairs / top_k) : (-probe_pairs);
+              const uint64_t free_vram = ops.query_free_vram ? ops.query_free_vram() : 0;
+              const ProbePointResult pr = ops.measure_kernel(entry.scope, probe_rows_arg, 0, repeats, free_vram);
+              if (pr.ok && pr.sample_count >= repeats && pr.min_ms > 0.0 && pr.max_ms >= pr.min_ms) {
+                for (size_t ai = 0; ai < aliases.size(); ++ai) {
+                  const auto ks_a = scope_for_alias(aliases[ai]);
+                  const double w_full = aliases[ai].max_work_for(r_min, 0);
+                  const double w_probe = w_full * (double(probe_pairs) / double(full_pairs));
+                  if (!(w_probe > 0.0) || has_kernel_work_point(index, target_batch, ks_a, w_probe, repeats)) continue;
+                  plan::MeasurementSeries::Point pt;
+                  pt.rows = std::max(1, probe_pairs / top_k);
+                  pt.context_pos = 0;
+                  pt.work = w_probe;
+                  pt.min_ms = pr.min_ms;
+                  pt.max_ms = pr.max_ms;
+                  pt.sample_count = pr.sample_count;
+                  alias_pts[ai].push_back(pt);
+                }
+                ++report->scopes_measured;
+              }
+            }
+          }
+        }
+      }
       for (size_t ai = 0; ai < aliases.size(); ++ai) {
         if (alias_pts[ai].empty()) continue;
         plan::MeasurementSeries ms;

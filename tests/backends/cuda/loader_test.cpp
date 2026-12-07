@@ -5983,8 +5983,10 @@ void resolve_expert_path_guards() {
                         .c_str());
             const int expect_arith = expect_path == 3 ? FLYX_EXPERT_ARITHMETIC_SPLIT_DEPENDENT
                                                       : FLYX_EXPERT_ARITHMETIC_PLACEMENT_INVARIANT;
+            // Under ABI 90, PLACEMENT_INVARIANT represents non-split-pinned cold execution (mapped and Gate 4
+            // KL-equivalent hybrid; hybrid is timing-dependent rather than bit-invariant).
             require(arc == 0 && actual.path == est.cold_path && actual.expert_arithmetic == expect_arith,
-                    "CPU path reports split-dependent arithmetic and hybrid path reports placement-invariant (Gate 4)");
+                    "CPU path reports split-dependent arithmetic and hybrid path reports non-split-pinned (ABI 90)");
           }
         }
       }
@@ -8040,14 +8042,18 @@ void hybrid_plan_scratch_bill_matches_pool() {
   auto round_up = [](size_t n, size_t step) { return int((n + step - 1) / step * step); };
   const int I_full = std::max(128, round_up((granule + size_t(E) * q8_288_row - 1) / (size_t(E) * q8_288_row), 32));
   const int I_boundary = std::max(32, int((granule * 3 / 4) / (size_t(E) * q8_288_row) / 32 * 32));
-  const int I_sep_full = std::max(256, round_up((granule + size_t(E) * q4k_512_row - 1) / (size_t(E) * q4k_512_row), 32));
-  const int I_sep_small = std::max(256, round_up((granule + size_t(E) * q8_512_row - 1) / (size_t(E) * q8_512_row), 32));
+  const int I_sep_full = std::max(32, round_up((granule + size_t(E) * q4k_512_row - 1) / (size_t(E) * q4k_512_row), 32));
+  const int I_sep_min = std::max(32, round_up((granule + size_t(E) * q8_512_row - 1) / (size_t(E) * q8_512_row), 32));
+  const int I_sep_max = int(((granule - 1) / (size_t(E) * q4k_512_row)) / 32 * 32);
+  const bool have_sub_granule_up = I_sep_min <= I_sep_max;
   require(size_t(E) * size_t(I_boundary) * q8_288_row < granule &&
               size_t(E) * size_t(2 * I_boundary) * q8_288_row >= granule,
           "hybrid_plan_scratch_bill_matches_pool: boundary geometry straddles VMM granule");
-  require(size_t(E) * size_t(I_sep_small) * q8_512_row >= granule &&
-              size_t(E) * size_t(I_sep_small) * q4k_512_row < granule,
-          "hybrid_plan_scratch_bill_matches_pool: separate mixed geometry has sub-granule up");
+  if (have_sub_granule_up) {
+    require(size_t(E) * size_t(I_sep_min) * q8_512_row >= granule &&
+                size_t(E) * size_t(I_sep_min) * q4k_512_row < granule,
+            "hybrid_plan_scratch_bill_matches_pool: separate mixed geometry has sub-granule up");
+  }
 
   std::vector<uint8_t> dummy(16, 0);
   auto make_options = [&](int gpu_experts, int hybrid) {
@@ -8185,7 +8191,8 @@ void hybrid_plan_scratch_bill_matches_pool() {
   // (4a) up >= granule -> bills q8 + f32 + worker_K=512 (no down because up_dtype != dtype).
   // (4b) up < granule while gate/down >= granule -> direct plan, 0 hybrid scratch billed because up stays on device.
   for (bool up_mapped : {true, false}) {
-    const int I = up_mapped ? I_sep_full : I_sep_small;
+    if (!up_mapped && !have_sub_granule_up) continue;
+    const int I = up_mapped ? I_sep_full : I_sep_min;
     flyx_tensor_view views[4] = {};
     views[0] = {"gate", FLYX_DT_GGML_Q8_0, 3, {E, I, K_mix}, dummy.data(),
                 size_t(E) * size_t(I) * size_t(K_mix / q8_lo.values) * size_t(q8_lo.bytes)};
@@ -8223,6 +8230,329 @@ void hybrid_plan_scratch_bill_matches_pool() {
       require(p0.direct && p1.direct && p0.hot[0] > 0 && p0.hot[0] < E && p1.pageable_bytes == p0.pageable_bytes,
               "hybrid_plan_scratch_bill_matches_pool (4b): separate sub-granule up bills zero hybrid scratch");
     }
+  }
+}
+
+void per_cache_nonuniform_kv() {
+  CK(cudaSetDevice(0));
+  BackendOptions options;
+  options.pinned_host_mb = 0;  // keep dry/live fast without large WDDM scans
+  flyx_bmodel m(options);
+  m.hidden = 256;
+  m.vocab = 64;
+  m.states.kv = {KvSpec{1, 2, 128, false, false, 0}, KvSpec{1, 2, 128, false, false, 0}};
+  AttnBlock a0{};
+  a0.kv = 0;
+  a0.nh = 8;
+  a0.nkv = 2;
+  a0.hd = 128;
+  AttnBlock a1 = a0;
+  a1.kv = 1;
+  m.blocks.push_back(a0);
+  m.blocks.push_back(a1);
+
+  const int32_t dev_pos[2] = {4096, 8192};
+  const int32_t host_copy[2] = {1, 0};
+  flyx_seq_layout layout{16384, 0, FLYX_KV_STRATA, 2, 0, FLYX_STRATA_AT_ZERO, 2, dev_pos, 2, host_copy};
+  flyx_seq_size sz{};
+  require(seq_size(&m, &layout, &sz) == 0 && sz.device > 0,
+          "Blocking3: seq_size accepts valid nonuniform per-cache boundaries");
+  flyx_seq* seq = nullptr;
+  require(seq_new_in(&m, &layout, &seq) == 0 && seq != nullptr && seq->kv.size() == 2,
+          "Blocking3: seq_new_in creates session from nonuniform per-cache arrays");
+  require(seq->kv[0].device_positions < seq->kv[1].device_positions,
+          ("Blocking3: kv[0].device_positions (" + std::to_string(seq->kv[0].device_positions) +
+           ") < kv[1].device_positions (" + std::to_string(seq->kv[1].device_positions) + ")")
+              .c_str());
+  require(seq->kv[0].copy_hosted && !seq->kv[1].copy_hosted,
+          "Blocking3: copy_host_per_cache {1, 0} honored per cache");
+  seq_free(seq);
+
+  // Mismatched array length is still refused cleanly.
+  flyx_seq_layout bad_len = layout;
+  bad_len.n_device_positions = 1;
+  flyx_seq_size bad_sz{};
+  require(seq_size(&m, &bad_len, &bad_sz) != 0, "Blocking3: mismatched n_device_positions refused");
+}
+
+void explicit_program_order_overrides_option() {
+  constexpr int H = 64, V = 16;
+  std::vector<uint16_t> tok_data(size_t(V) * H, 0);
+  std::vector<float> norm_data(H, 1.f);
+  std::vector<uint16_t> lin_data(size_t(H) * H, 0);
+  flyx_tensor_view views[] = {
+      {"tok", FLYX_DT_BF16, 2, {V, H}, tok_data.data(), tok_data.size() * 2},
+      {"norm", FLYX_DT_F32, 1, {H}, norm_data.data(), norm_data.size() * 4},
+      {"w_q", FLYX_DT_BF16, 2, {H, H}, lin_data.data(), lin_data.size() * 2},
+  };
+  flyx_weight weights[3]{{&views[0]}, {&views[1]}, {&views[2]}};
+  flyx_block blocks[4]{};
+  blocks[0].kind = FLYX_BLOCK_EMBED;
+  blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+  for (int li = 0; li < 2; ++li) {
+    blocks[1 + li].kind = FLYX_BLOCK_MLP;
+    blocks[1 + li].mlp.hidden = H;
+    blocks[1 + li].mlp.inter = H;
+    blocks[1 + li].mlp.norm = {1, 0, 0.0, 1e-6};
+    blocks[1 + li].mlp.gate = 2;
+    blocks[1 + li].mlp.up = 2;
+    blocks[1 + li].mlp.down = 2;
+  }
+  blocks[3].kind = FLYX_BLOCK_HEAD;
+  blocks[3].head = {H, V, {1, 0, 0.0, 1e-6}, 0, V, 0.f, 0};
+  flyx_model_desc d{};
+  d.vocab = V;
+  d.hidden = H;
+  d.weights = weights;
+  d.n_weights = 3;
+  d.blocks = blocks;
+  d.n_blocks = 4;
+
+  const flyx_backend_api* api = flyx_backend_get_api();
+  flyx_open_options oo{};
+  // Even with prefill_layer_major requested, explicit FLYX_PROGRAM_ORDER_PASS_BY_PASS must override it.
+  oo.options = "head_cert=0,prefill_layer_major=64";
+  flyx_bmodel* m = nullptr;
+  require(api->open(&d, &oo, &m) == 0 && m != nullptr, "Blocking3: open tiny MLP model");
+  flyx_node nodes[2]{
+      {FLYX_NODE_RUN, 1, 0, 0},
+      {FLYX_NODE_RUN, 2, 0, 0},
+  };
+  flyx_program prog{};
+  prog.phase = FLYX_PHASE_PREFILL;
+  prog.width = 0;
+  prog.max_rows = 128;
+  prog.n_nodes = 2;
+  prog.nodes = nodes;
+  prog.cold_path = FLYX_PROGRAM_COLD_GPU_READS_RAM;
+  prog.order = FLYX_PROGRAM_ORDER_PASS_BY_PASS;
+  flyx_plan* plan = nullptr;
+  require(api->lower(m, &prog, &plan) == 0 && plan != nullptr, "Blocking3: lower explicit PASS_BY_PASS");
+  flyx_opened_placement placed{};
+  require(api->opened_placement(m, &placed) == 0, "Blocking3: opened_placement after lower");
+  require(placed.prefill_order == FLYX_OBSERVED_ORDER_PASS_BY_PASS && !m->prefill_lm_active,
+          "Blocking3: explicit PASS_BY_PASS overrides prefill_layer_major=4");
+  api->plan_free(plan);
+  api->close(m);
+}
+
+void mapped_observation_and_router_hits() {
+  constexpr int H = 1024, I = 2048, E = 4, V = 16;
+  const size_t gu_row = size_t(H) / 64 * 36;
+  const size_t dn_row = size_t(I) / 64 * 36;
+  std::vector<uint8_t> gu_data(size_t(E) * (2 * I) * gu_row, 0);
+  std::vector<uint8_t> dn_data(size_t(E) * H * dn_row, 0);
+  std::vector<uint16_t> rt_data(size_t(E) * H, 0);
+  std::vector<uint16_t> tok_data(size_t(V) * H, 0);
+  std::vector<float> norm_data(H, 1.f);
+  flyx_tensor_view views[] = {
+      {"tok", FLYX_DT_BF16, 2, {V, H}, tok_data.data(), tok_data.size() * 2},
+      {"norm", FLYX_DT_F32, 1, {H}, norm_data.data(), norm_data.size() * 4},
+      {"gate_up", FLYX_DT_GGML_NVFP4, 3, {E, 2 * I, H}, gu_data.data(), gu_data.size()},
+      {"down", FLYX_DT_GGML_NVFP4, 3, {E, H, I}, dn_data.data(), dn_data.size()},
+      {"router", FLYX_DT_BF16, 2, {E, H}, rt_data.data(), rt_data.size() * 2},
+  };
+  flyx_weight weights[] = {{&views[0]}, {&views[1]}, {&views[2]}, {&views[3]}, {&views[4]}};
+  flyx_block blocks[3]{};
+  blocks[0].kind = FLYX_BLOCK_EMBED;
+  blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+  blocks[1].kind = FLYX_BLOCK_MOE;
+  blocks[1].moe.hidden = H;
+  blocks[1].moe.inter = I;
+  blocks[1].moe.n_experts = E;
+  blocks[1].moe.top_k = 2;
+  blocks[1].moe.gating = 1;
+  blocks[1].moe.norm = {1, 0, 0.0, 1e-6};
+  blocks[1].moe.gate_up = 2;
+  blocks[1].moe.down = 3;
+  blocks[1].moe.router = 4;
+  blocks[1].moe.router_bias = -1;
+  blocks[1].moe.gate = blocks[1].moe.up = -1;
+  blocks[1].moe.gate_b = blocks[1].moe.up_b = blocks[1].moe.down_b = blocks[1].moe.router_logit_b = -1;
+  blocks[1].moe.post_conv = blocks[1].moe.res_query = blocks[1].moe.sconv = -1;
+  blocks[1].moe.loop_ctrl_down = blocks[1].moe.loop_ctrl_gain = blocks[1].moe.loop_ctrl_forget = -1;
+  blocks[2].kind = FLYX_BLOCK_HEAD;
+  blocks[2].head = {H, V, {1, 0, 0.0, 1e-6}, 0, V, 0.f, 0};
+  flyx_model_desc d{};
+  d.vocab = V;
+  d.hidden = H;
+  d.weights = weights;
+  d.n_weights = 5;
+  d.blocks = blocks;
+  d.n_blocks = 3;
+
+  const flyx_backend_api* api = flyx_backend_get_api();
+  flyx_open_options oo{};
+  oo.options = "head_cert=0,expert_path=mapped";
+  oo.max_ctx = 64;
+  oo.gpu_experts_plus_one = flyx_encode_cap(2);
+  flyx_bmodel* m = nullptr;
+  require(api->open(&d, &oo, &m) == 0 && m != nullptr, "Blocking4: open mapped MoE model");
+  flyx_opened_placement placed{};
+  require(api->opened_placement(m, &placed) == 0 && placed.cold_path == FLYX_OBSERVED_COLD_GPU_READS_RAM,
+          "Blocking4: opened_placement reports mapped cold path");
+  int host_copies = 0;
+  int dev_only = 0;
+  for (int e = 0; e < E; ++e) {
+    const int hc = api->expert_host_copy(m, 0, e);
+    require(hc == 0 || hc == 1, "Blocking4: expert_host_copy returns exact per-expert bool (0 or 1)");
+    if (hc == 1) ++host_copies;
+    else ++dev_only;
+  }
+  require(api->expert_host_copy(m, 0, E) < 0 && api->expert_host_copy(m, 5, 0) < 0,
+          "Blocking4: out-of-range layer/expert returns -1");
+  require(placed.gpu_experts_per_layer == dev_only && dev_only > 0 && host_copies > 0,
+          ("Blocking4: gpu_experts_per_layer (" + std::to_string(placed.gpu_experts_per_layer) +
+           ") matches bound resident experts (" + std::to_string(dev_only) + "), host=" + std::to_string(host_copies))
+              .c_str());
+
+  flyx_node pnodes[3]{
+      {FLYX_NODE_RUN, 0, 0, 0},
+      {FLYX_NODE_RUN, 1, 0, 0},
+      {FLYX_NODE_RUN, 2, 1, 0},
+  };
+  flyx_program pprog{};
+  pprog.phase = FLYX_PHASE_PREFILL;
+  pprog.max_rows = 4;
+  pprog.n_nodes = 3;
+  pprog.nodes = pnodes;
+  pprog.cold_path = FLYX_PROGRAM_COLD_GPU_READS_RAM;
+  pprog.order = FLYX_PROGRAM_ORDER_PASS_BY_PASS;
+  flyx_plan* pplan = nullptr;
+  require(api->lower(m, &pprog, &pplan) == 0, "Blocking4: lower MoE prefill plan");
+  flyx_seq* seq = nullptr;
+  require(api->seq_new(m, 64, &seq) == 0, "Blocking4: create seq");
+  const int32_t toks[2] = {1, 2};
+  require(api->prefill(pplan, seq, toks, 2, nullptr) == 0, "Blocking4: run prefill");
+  uint64_t distinct = 0, cold_rows = 0;
+  uint64_t per_exp[E]{};
+  require(api->router_hits(m, 0, &distinct, &cold_rows, per_exp, E) == 0,
+          "Blocking4: router_hits succeeds on mapped MoE layer");
+  uint64_t sum_hits = 0;
+  for (int e = 0; e < E; ++e) sum_hits += per_exp[e];
+  require(sum_hits == uint64_t(2 * blocks[1].moe.top_k),
+          ("Blocking4: router_hits recorded all 2*top_k selections (got " + std::to_string(sum_hits) + ")").c_str());
+  api->seq_free(seq);
+  api->plan_free(pplan);
+  api->close(m);
+}
+
+void mapped_prefill_through_cold_executor() {
+  if (!expert_pages_supported()) return;
+  constexpr int H = 1024, I = 2048, E = 4, V = 16;
+  const size_t gu_row = size_t(H) / 64 * 36;
+  const size_t dn_row = size_t(I) / 64 * 36;
+  std::vector<uint8_t> gu_data(size_t(E) * (2 * I) * gu_row, 0);
+  std::vector<uint8_t> dn_data(size_t(E) * H * dn_row, 0);
+  std::vector<uint16_t> rt_data(size_t(E) * H, 0);
+  std::vector<uint16_t> tok_data(size_t(V) * H, 0);
+  std::vector<float> norm_data(H, 1.f);
+  flyx_tensor_view views[] = {
+      {"tok", FLYX_DT_BF16, 2, {V, H}, tok_data.data(), tok_data.size() * 2},
+      {"norm", FLYX_DT_F32, 1, {H}, norm_data.data(), norm_data.size() * 4},
+      {"gate_up", FLYX_DT_GGML_NVFP4, 3, {E, 2 * I, H}, gu_data.data(), gu_data.size()},
+      {"down", FLYX_DT_GGML_NVFP4, 3, {E, H, I}, dn_data.data(), dn_data.size()},
+      {"router", FLYX_DT_BF16, 2, {E, H}, rt_data.data(), rt_data.size() * 2},
+  };
+  flyx_weight weights[] = {{&views[0]}, {&views[1]}, {&views[2]}, {&views[3]}, {&views[4]}};
+  flyx_block blocks[3]{};
+  blocks[0].kind = FLYX_BLOCK_EMBED;
+  blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+  blocks[1].kind = FLYX_BLOCK_MOE;
+  blocks[1].moe.hidden = H;
+  blocks[1].moe.inter = I;
+  blocks[1].moe.n_experts = E;
+  blocks[1].moe.top_k = 2;
+  blocks[1].moe.gating = 1;
+  blocks[1].moe.norm = {1, 0, 0.0, 1e-6};
+  blocks[1].moe.gate_up = 2;
+  blocks[1].moe.down = 3;
+  blocks[1].moe.router = 4;
+  blocks[1].moe.router_bias = -1;
+  blocks[1].moe.gate = blocks[1].moe.up = -1;
+  blocks[1].moe.gate_b = blocks[1].moe.up_b = blocks[1].moe.down_b = blocks[1].moe.router_logit_b = -1;
+  blocks[1].moe.post_conv = blocks[1].moe.res_query = blocks[1].moe.sconv = -1;
+  blocks[1].moe.loop_ctrl_down = blocks[1].moe.loop_ctrl_gain = blocks[1].moe.loop_ctrl_forget = -1;
+  blocks[2].kind = FLYX_BLOCK_HEAD;
+  blocks[2].head = {H, V, {1, 0, 0.0, 1e-6}, 0, V, 0.f, 0};
+  flyx_model_desc d{};
+  d.vocab = V;
+  d.hidden = H;
+  d.weights = weights;
+  d.n_weights = 5;
+  d.blocks = blocks;
+  d.n_blocks = 3;
+
+  const flyx_backend_api* api = flyx_backend_get_api();
+  // (1) Mapped prefill (expert_prefill_min=2) flows through ColdWorkExecutor and explicitly rejects ColdExpertPath::cpu.
+  {
+    flyx_open_options oo{};
+    oo.options = "head_cert=0,expert_path=mapped,expert_prefill_min=2";
+    oo.max_ctx = 64;
+    oo.gpu_experts_plus_one = flyx_encode_cap(2);
+    flyx_bmodel* m = nullptr;
+    require(api->open(&d, &oo, &m) == 0 && m != nullptr, "mapped_prefill_through_cold_executor: open mapped model");
+    const MoeBlock* moe = &std::get<MoeBlock>(m->blocks.at(1));
+    require(moe->mapped && moe->mapped->stage_min_rows == 2 && m->offload,
+            "mapped_prefill_through_cold_executor: mapped stage_min_rows == 2");
+    const ColdWorkPlan mp_plan =
+        m->offload->cold_executor().plan_work(ColdWorkItem{CpuWorkKind::cold_expert, moe, 2, true});
+    require(mp_plan.supported && mp_plan.read_mapped_pages && mp_plan.stage_mapped_prefill,
+            "mapped_prefill_through_cold_executor: ColdWorkExecutor enables stage_mapped_prefill");
+    flyx_node pnodes[3]{{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 2, 1, 0}};
+    flyx_program pprog{};
+    pprog.phase = FLYX_PHASE_PREFILL;
+    pprog.max_rows = 4;
+    pprog.n_nodes = 3;
+    pprog.nodes = pnodes;
+    pprog.cold_path = FLYX_PROGRAM_COLD_GPU_READS_RAM;
+    pprog.order = FLYX_PROGRAM_ORDER_PASS_BY_PASS;
+    flyx_plan* pplan = nullptr;
+    require(api->lower(m, &pprog, &pplan) == 0, "mapped_prefill_through_cold_executor: lower prefill plan");
+    flyx_seq* seq = nullptr;
+    require(api->seq_new(m, 64, &seq) == 0, "mapped_prefill_through_cold_executor: create seq");
+    const int32_t toks[2] = {1, 2};
+    require(api->prefill(pplan, seq, toks, 2, nullptr) == 0,
+            "mapped_prefill_through_cold_executor: mapped_prefill executes cleanly via ColdWorkExecutor");
+    // Overriding the layer policy to ColdExpertPath::cpu must be explicitly rejected (never silently run mapped_prefill).
+    m->offload->cold_executor().set_layer_policy(moe, {ColdExpertPath::cpu, 255});
+    require(api->prefill(pplan, seq, toks, 2, nullptr) != 0 &&
+                std::string(api->last_error()).find("cold_work_executor") != std::string::npos,
+            "mapped_prefill_through_cold_executor: rejects unsupported cpu policy on mapped prefill");
+    api->seq_free(seq);
+    api->plan_free(pplan);
+    api->close(m);
+  }
+  // (2) CPU cold path refuses unsupported mapped policy explicitly instead of falling through to generic GPU GEMM.
+  {
+    flyx_open_options oo{};
+    oo.options = "head_cert=0,expert_path=cpu,expert_prefill_min=0";
+    oo.max_ctx = 64;
+    oo.gpu_experts_plus_one = flyx_encode_cap(0);
+    flyx_bmodel* m = nullptr;
+    require(api->open(&d, &oo, &m) == 0 && m != nullptr, "mapped_prefill_through_cold_executor: open cpu model");
+    const MoeBlock* moe = &std::get<MoeBlock>(m->blocks.at(1));
+    require(moe->cold_gu && m->offload, "mapped_prefill_through_cold_executor: cpu cold_gu bound");
+    flyx_node pnodes[3]{{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 2, 1, 0}};
+    flyx_program pprog{};
+    pprog.phase = FLYX_PHASE_PREFILL;
+    pprog.max_rows = 4;
+    pprog.n_nodes = 3;
+    pprog.nodes = pnodes;
+    pprog.cold_path = FLYX_PROGRAM_COLD_CPU;
+    pprog.order = FLYX_PROGRAM_ORDER_PASS_BY_PASS;
+    flyx_plan* pplan = nullptr;
+    require(api->lower(m, &pprog, &pplan) == 0, "mapped_prefill_through_cold_executor: lower cpu prefill plan");
+    flyx_seq* seq = nullptr;
+    require(api->seq_new(m, 64, &seq) == 0, "mapped_prefill_through_cold_executor: create cpu seq");
+    const int32_t toks[2] = {1, 2};
+    m->offload->cold_executor().set_layer_policy(moe, {ColdExpertPath::gpu_reads_ram, 0});
+    require(api->prefill(pplan, seq, toks, 2, nullptr) != 0 &&
+                std::string(api->last_error()).find("cold_work_executor") != std::string::npos,
+            "mapped_prefill_through_cold_executor: rejects unsupported mapped policy on cpu cold layer");
+    api->seq_free(seq);
+    api->plan_free(pplan);
+    api->close(m);
   }
 }
 }  // namespace
@@ -8429,6 +8759,10 @@ int main(int argc, char** argv) {
     ticket_handoff_probe_eligibility();
     probe_capability_failure_and_incomplete_disk_record();
     hybrid_plan_scratch_bill_matches_pool();
+    per_cache_nonuniform_kv();
+    explicit_program_order_overrides_option();
+    mapped_observation_and_router_hits();
+    mapped_prefill_through_cold_executor();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());
     return 1;

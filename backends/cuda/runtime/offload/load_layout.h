@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include <map>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -99,7 +100,7 @@ struct LoadLayout {
 // A budget pinned_host_mb fixes is the model's own and takes nothing back.
 // device_vram: hypothetical free VRAM budget for estimate_load (0 queries live free VRAM on Windows commit checks).
 LoadLayout plan_offload(const flyx_model_desc& desc, const BackendOptions& options, uint64_t held_pinned = 0,
-                         uint64_t device_vram = 0);
+                        uint64_t device_vram = 0, std::optional<uint64_t> free_pinned_ram_bytes = std::nullopt);
 int mapped_profile_routes(const flyx_model_desc& desc, const BackendOptions& options, int rows, double* out, int n_out);
 uint64_t query_pinned_budget(const BackendOptions& options);
 }  // namespace flyx::cuda

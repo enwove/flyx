@@ -390,6 +390,7 @@ int main() {
       PlanShadow* ps = nullptr;
       bool bump_in_memory = false;
       bool bump_in_cold_routes = false;
+      bool bump_in_seq_size = false;
       int host_copy_rate_calls = 0;
     };
     static FakeBackendState g_fake;
@@ -406,6 +407,10 @@ int main() {
       return 0;
     };
     auto fake_seq_size = [](flyx_bmodel*, const flyx_seq_layout*, flyx_seq_size* out) -> int {
+      if (g_fake.bump_in_seq_size && g_fake.ps) {
+        g_fake.ps->advance_shadow_version();
+        g_fake.bump_in_seq_size = false;
+      }
       *out = {};
       out->device = 64ULL << 20;
       out->pinned = 0;
@@ -587,7 +592,7 @@ int main() {
       check(g_fake.host_copy_rate_calls <= 1, "PlanShadow::end calls host_copy_rate at most once");
     }
 
-    // (e) Generation changes DURING L2 quote (inside api.expert_cold_routes) -> unavailable.
+    // (e) Generation changes DURING L2 quote (inside api.seq_size) -> unavailable.
     {
       g_fake = {};
       PlanShadow ps;
@@ -597,11 +602,11 @@ int main() {
       b.prefill_borrowed = false;
       b.pass_timings = {{normal_id, 0, 256, 10.0, 7}};
       g_fake.ps = &ps;
-      g_fake.bump_in_cold_routes = true;
+      g_fake.bump_in_seq_size = true;
       const PlanRecord r = ps.end(&api, fake_bm, b, 0, 256, 1, 10.0, 1, 2, 1, 5.0);
       check(r.present && r.planner_comparison.active && r.planner_comparison.new_choice.empty() &&
                 !r.planner_comparison.agrees.has_value() && r.planner_comparison.status == "unavailable",
-            "real PlanShadow::end rejects generation bump during L2 expert_cold_routes as unavailable");
+            "real PlanShadow::end rejects generation bump during L2 seq_size as unavailable");
     }
 
     // (f) Generation changes BETWEEN ranking and publication (via run_before_saving_for_test) -> unavailable.
@@ -666,28 +671,24 @@ int main() {
       snap.host_pinned = std::pair<uint64_t, uint64_t>{0, 0};
       // Finite zero with no usage and no shortfall still publishes 0 (never uncapped).
       snap.free_pinned_ram_bytes = uint64_t{0};
-      auto be_zero = make_shadow_memory_table_backend(snap, nullptr, nullptr);
-      const auto zero_room = be_zero.resource_snapshot();
+      const auto zero_room = make_shadow_available_memory(snap);
       check(zero_room.has_value() && zero_room->pinned_host_budget.has_value() &&
                 *zero_room->pinned_host_budget == 0,
             "finite zero room publishes pinned room 0, never uncapped");
       // Uncapped publishes OS room (or UINT64_MAX where OS uncapped).
       snap.free_pinned_ram_bytes = UINT64_MAX;
-      auto be_uncapped = make_shadow_memory_table_backend(snap, nullptr, nullptr);
-      const auto uncapped_room = be_uncapped.resource_snapshot();
+      const auto uncapped_room = make_shadow_available_memory(snap);
       check(uncapped_room.has_value() && uncapped_room->pinned_host_budget.has_value(),
             "uncapped room publishes known budget (OS-capped or UINT64_MAX)");
       // Unknown (nullopt) stays unknown, never guessed uncapped.
       snap.free_pinned_ram_bytes = std::nullopt;
-      auto be_unknown = make_shadow_memory_table_backend(snap, nullptr, nullptr);
-      const auto unknown_room = be_unknown.resource_snapshot();
+      const auto unknown_room = make_shadow_available_memory(snap);
       check(unknown_room.has_value() && !unknown_room->pinned_host_budget.has_value(),
             "unknown room publishes nullopt (unknown, never uncapped)");
       // Legacy cap == 0 without room also stays unknown.
       snap.host_pinned = std::pair<uint64_t, uint64_t>{1ULL << 30, 0};
       snap.free_pinned_ram_bytes = std::nullopt;
-      auto be_legacy = make_shadow_memory_table_backend(snap, nullptr, nullptr);
-      const auto legacy_room = be_legacy.resource_snapshot();
+      const auto legacy_room = make_shadow_available_memory(snap);
       check(legacy_room.has_value() && !legacy_room->pinned_host_budget.has_value(),
             "legacy cap==0 without room stays unknown, never guessed");
     }
@@ -721,29 +722,39 @@ int main() {
       snap.plan_facts = flyx_plan_facts{};
       snap.workspace_bytes = 64ULL << 20;
       snap.valid = true;
-      auto be = make_shadow_memory_table_backend(snap, nullptr, nullptr);
+      auto obs = make_shadow_observed_sizing(snap);
+      plan::MemoryTable tbl(obs, shadow_memory_entries(snap), shadow_memory_size_calculator(snap), {},
+                            /*shadow_only=*/true);
+      const auto avail = make_shadow_available_memory(snap);
       plan::QuoteRequest good = make_shadow_quote_request(snap, 0);
-      check(be.main_model_memory(good).has_value(), "matching placement issues target bill");
-      check(be.seq_size(good).has_value(), "matching placement issues session bill");
-      check(be.workspace_quote(good).has_value(), "matching placement issues workspace bill");
-      check(be.qsa_pcie_traffic_counted_by(good).has_value(), "matching placement issues QSA provenance");
+      check(!obs.candidates.empty() && obs.candidates[0].main_model_memory.has_value(),
+            "matching placement issues target bill");
+      check(!obs.candidates.empty() && obs.candidates[0].seq_size.has_value(),
+            "matching placement issues session bill");
+      check(!obs.candidates.empty() && obs.candidates[0].workspace_quote.has_value(),
+            "matching placement issues workspace bill");
+      check(!obs.candidates.empty() && obs.candidates[0].has_qsa_pcie_traffic_counted_by,
+            "matching placement issues QSA provenance");
       plan::QuoteRequest bad_rows = good;
       bad_rows.rows_per_pass = 512;
-      // 512 rows from a 256-row snapshot must be refused, never reuse old bills.
-      check(!be.main_model_memory(bad_rows).has_value(), "512 rows from 256-row snapshot refused (main)");
-      check(!be.seq_size(bad_rows).has_value(), "512 rows from 256-row snapshot refused (session)");
-      check(!be.workspace_quote(bad_rows).has_value(), "512 rows from 256-row snapshot refused (workspace)");
-      check(!be.qsa_pcie_traffic_counted_by(bad_rows).has_value(),
-            "512 rows from 256-row snapshot refused (QSA)");
+      check(!request_matches_shadow_snapshot(snap, bad_rows) &&
+                !tbl.memory_needed(bad_rows, avail, nullptr).has_value(),
+            "512 rows from 256-row snapshot refused");
       plan::QuoteRequest bad_ctx = good;
       bad_ctx.layout.max_ctx = 512;
-      check(!be.main_model_memory(bad_ctx).has_value(), "512 context from 128-context snapshot refused");
+      check(!request_matches_shadow_snapshot(snap, bad_ctx) &&
+                !tbl.memory_needed(bad_ctx, avail, nullptr).has_value(),
+            "512 context from 128-context snapshot refused");
       plan::QuoteRequest bad_kv = good;
       bad_kv.kv_full_precision_rows = 64;
-      check(!be.main_model_memory(bad_kv).has_value(), "mismatched KV rows refused");
+      check(!request_matches_shadow_snapshot(snap, bad_kv) &&
+                !tbl.memory_needed(bad_kv, avail, nullptr).has_value(),
+            "mismatched KV rows refused");
       plan::QuoteRequest bad_borrow = good;
       bad_borrow.borrow_target = std::string("x");
-      check(!be.main_model_memory(bad_borrow).has_value(), "borrow_target refused in shadow");
+      check(!request_matches_shadow_snapshot(snap, bad_borrow) &&
+                !tbl.memory_needed(bad_borrow, avail, nullptr).has_value(),
+            "borrow_target refused in shadow");
     }
 
     // Blocking 1b: missing model or unquoted non-target refuses; real model populates real cells + shape.
@@ -790,9 +801,8 @@ int main() {
       snap_d.seq_size = flyx_seq_size{};
       snap_d.seq_layout = flyx_seq_layout{128, 0, FLYX_KV_READ_ALL, 0, 0, 0};
       snap_d.workspace_bytes = 64ULL << 20;
-      auto be_d = make_shadow_memory_table_backend(snap_d, nullptr, nullptr);
-      auto req_d = make_shadow_quote_request(snap_d, 0);
-      check(!be_d.main_model_memory(req_d).has_value(),
+      auto obs_d = make_shadow_observed_sizing(snap_d);
+      check(obs_d.candidates.empty() || !obs_d.candidates[0].main_model_memory.has_value(),
             "snapshot with active drafter refuses target-only bill (never folded)");
     }
 
@@ -865,14 +875,14 @@ int main() {
       snap_v.load_estimate->weights_bytes = 1ULL << 30;
       snap_v.seq_layout = flyx_seq_layout{128, 0, FLYX_KV_READ_ALL, 0, 0, 0};
       snap_v.workspace_bytes = 64ULL << 20;
-      auto be_v = make_shadow_memory_table_backend(snap_v, nullptr, nullptr);
+      auto obs_v = make_shadow_observed_sizing(snap_v);
       auto req_v = make_shadow_quote_request(snap_v, 0);
-      check(!be_v.main_model_memory(req_v).has_value(),
+      check(obs_v.candidates.empty() || !obs_v.candidates[0].main_model_memory.has_value(),
             "vision model refuses target-only bill (vision never folded into main)");
-      // No vision_quote in the shadow backend, so a vision_part quote refuses naming vision.
-      plan::MemoryTable t(be_v, entries, shadow_memory_size_calculator(snap_v));
+      // No vision_quote in the shadow observed sizing, so a vision_part quote refuses naming vision.
+      plan::MemoryTable t(obs_v, entries, shadow_memory_size_calculator(snap_v));
       std::string vre;
-      auto vq = t.memory_needed(req_v, &vre);
+      auto vq = t.memory_needed(req_v, make_shadow_available_memory(snap_v), &vre);
       check(!vq.has_value() && (vre.find("vision") != std::string::npos ||
                                              vre.find("Vision") != std::string::npos ||
                                              vre.find("main_model") != std::string::npos),
@@ -1246,10 +1256,11 @@ int main() {
       const auto entries = shadow_memory_entries(captured);
       check(entries.empty(),
             "Item 4 CPU-path all-cold MoE without observed_entries stays unplaced (never stamped pinned)");
-      plan::MemoryTable tbl(make_shadow_memory_table_backend(captured, &api_cpu, bm_cpu), entries,
+      plan::MemoryTable tbl(make_shadow_observed_sizing(captured), entries,
                             shadow_memory_size_calculator(captured));
       std::string refuse_why;
-      auto q = tbl.memory_needed(make_shadow_quote_request(captured, 0), &refuse_why);
+      auto q = tbl.memory_needed(make_shadow_quote_request(captured, 0),
+                                 make_shadow_available_memory(captured), &refuse_why);
       check(!q.has_value() && refuse_why.find("empty memory table") != std::string::npos,
             "Item 4 CPU-path all-cold MoE without observed_entries refuses quote");
 
@@ -1593,12 +1604,12 @@ int main() {
     // Production load-shadow entry point (engine.cpp make_load_shadow_baked_state ->
     // CandidateSource::enumerate): runs unconditionally!
     {
-      plan::MemoryTable load_tbl(make_shadow_memory_table_backend(obs_snap, &api, fake_bm),
+      plan::MemoryTable load_tbl(make_shadow_observed_sizing(obs_snap),
                                  shadow_memory_entries(obs_snap),
                                  shadow_memory_size_calculator(obs_snap), {}, /*shadow_only=*/true);
       const plan::QuoteRequest load_req = make_shadow_quote_request(obs_snap, obs_snap.seq_layout->strata_from);
       std::string load_q_err;
-      const auto load_q = load_tbl.memory_needed(load_req, &load_q_err);
+      const auto load_q = load_tbl.memory_needed(load_req, make_shadow_available_memory(obs_snap), &load_q_err);
       check(load_q.has_value() && !load_q->candidates.empty(),
             "engine load-shadow L2 stay quotes (" + load_q_err + ")");
       if (load_q) {
@@ -1661,12 +1672,12 @@ int main() {
         snap_primary.observed_layout = snap_primary.seq_layout;
         snap_primary.observed_generation = snap_primary.generation;
 
-        plan::MemoryTable tbl_p(make_shadow_memory_table_backend(snap_primary, &api, fake_bm),
+        plan::MemoryTable tbl_p(make_shadow_observed_sizing(snap_primary),
                                 shadow_memory_entries(snap_primary),
                                 shadow_memory_size_calculator(snap_primary), {}, /*shadow_only=*/true);
         const plan::QuoteRequest req_p = make_shadow_quote_request(snap_primary, 0);
         std::string perr;
-        const auto q_p = tbl_p.memory_needed(req_p, &perr);
+        const auto q_p = tbl_p.memory_needed(req_p, make_shadow_available_memory(snap_primary), &perr);
         check(q_p.has_value() && !q_p->candidates.empty(), "shadow primary host-KV quotes (" + perr + ")");
         if (q_p && !q_p->candidates.empty()) {
           plan::BakedState bk_p = make_load_shadow_baked_state(snap_primary, req_p, *q_p, 2);
@@ -1776,12 +1787,12 @@ int main() {
         snap_copy.observed_layout = snap_copy.seq_layout;
         snap_copy.observed_generation = snap_copy.generation;
 
-        plan::MemoryTable tbl_c(make_shadow_memory_table_backend(snap_copy, &api, fake_bm),
+        plan::MemoryTable tbl_c(make_shadow_observed_sizing(snap_copy),
                                 shadow_memory_entries(snap_copy),
                                 shadow_memory_size_calculator(snap_copy), {}, /*shadow_only=*/true);
         const plan::QuoteRequest req_c = make_shadow_quote_request(snap_copy, 0);
         std::string cerr;
-        const auto q_c = tbl_c.memory_needed(req_c, &cerr);
+        const auto q_c = tbl_c.memory_needed(req_c, make_shadow_available_memory(snap_copy), &cerr);
         check(q_c.has_value() && !q_c->candidates.empty() &&
                   q_c->candidates[0].layer_host_kv_copy_bytes_per_pos.size() == 1 &&
                   q_c->candidates[0].layer_host_kv_copy_bytes_per_pos[0] == 16.0,

@@ -116,6 +116,16 @@ void SplitRound::launch(const Pass& ps) const {
       // The draft takes one row of the same sequence buffers even when the target verifies several rows.
       Pass visit = ps;
       visit.rows = step.expert_rows;
+      const auto* offload = ps.s->m->offload.get();
+      if (!offload) throw std::runtime_error("cold_work_executor: split round cold experts require OffloadRuntime");
+      std::string err;
+      ColdMechanic mech = ColdMechanic::resident_only;
+      if (!offload->cold_executor().select_mechanic(ColdWorkItem{CpuWorkKind::cold_expert, step.experts, visit.rows, false},
+                                                   step.experts->mapped != nullptr, step.experts->cold_gu != nullptr,
+                                                   false, false, &mech, nullptr, &err) ||
+          mech != ColdMechanic::cpu_path) {
+        throw std::runtime_error("cold_work_executor: " + (err.empty() ? std::string("split round refused") : err));
+      }
       const auto& sc = ps.v.b.moe_sc;
       hybrid_experts(visit, *step.experts, sc.pairs ? &sc : nullptr, step.output, step.accumulate, step.fused);
       continue;

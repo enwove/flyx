@@ -15,6 +15,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -35,12 +36,14 @@ class BatchCostModel {
   // Builds the cost model from the engine's calibrated round and lookup timings.
   void build(const std::vector<int>& widths, const std::vector<int>& drafters, const std::vector<double>& round_ms,
              const std::vector<int>& lookup_widths, const std::vector<double>& lookup_ms);
-  bool ready() const { return !knots_.empty() || has_fused_plan_prices(); }
+  bool ready() const { return !knots_.empty() || has_fused_plan_prices() || require_fused_plan_prices_; }
 
   void attach_fused_plan_prices(std::shared_ptr<const plan::PlanPrices> prices) {
     fused_prices_ = std::move(prices);
   }
   void clear_fused_plan_prices() { fused_prices_.reset(); }
+  void set_require_fused_plan_prices(bool require) { require_fused_plan_prices_ = require; }
+  bool require_fused_plan_prices() const noexcept { return require_fused_plan_prices_; }
   bool has_fused_plan_prices() const noexcept { return fused_prices_ && fused_prices_->valid; }
   const std::shared_ptr<const plan::PlanPrices>& fused_plan_prices() const noexcept { return fused_prices_; }
 
@@ -50,11 +53,12 @@ class BatchCostModel {
   // Total shared-batch time (ms) for `n_sessions` sharing `rows` rows plus their `draft_ms`:
   // includes per-session mixer/state overhead beyond the single session already in target_ms().
   double batch_ms(int rows, int n_sessions, double draft_ms) const;
-  // When fused_prices_ is attached (FLYX_USE_NEW_PLANNER), queries pick_offload_plan using
-  // real per-request RequestShape geometry.
+  // When fused_prices_ is attached or required (FLYX_USE_NEW_PLANNER), queries pick_offload_plan using
+  // real per-request RequestShape geometry and outputs the picked OffloadPlan.
   // Returns < 0 with *refusal_out set on explicit refusal (zero clamping, zero fallback).
   double fused_batch_ms(std::span<const RoundCandidate* const> items, double draft_ms, plan::PickScratch& scratch,
-                        plan::NoPlanReason* refusal_out = nullptr) const;
+                        plan::NoPlanReason* refusal_out = nullptr,
+                        std::optional<plan::OffloadPlan>* picked_plan_out = nullptr) const;
   // Marginal drafting time (ms) of candidate `c` beyond target verification.
   double draft_ms(const RoundCandidate& c) const;
   // Total drafting time (ms) of a batch whose members may share drafters:
@@ -68,6 +72,7 @@ class BatchCostModel {
   };
   std::vector<Knot> knots_;
   std::shared_ptr<const plan::PlanPrices> fused_prices_;
+  bool require_fused_plan_prices_ = false;
 };
 
 struct ScheduledRound {
@@ -77,6 +82,7 @@ struct ScheduledRound {
 
 struct ScheduledBatch {
   std::vector<ScheduledRound> items;
+  std::optional<plan::OffloadPlan> picked_plan;  // set when priced via fused PlanPrices
 };
 
 // Assigns each session in `sessions` one of its candidates and groups them into

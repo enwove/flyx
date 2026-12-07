@@ -17,6 +17,7 @@ struct ExpertResidency {
   int top_k = 0, visits = 1;  // a token's visits of the layer: a program can visit one layer's weights twice
   int* slots = nullptr;
   uint32_t* counts = nullptr;
+  RouterHitUnitTracker router_unit;
 };
 
 struct ColdWorkspace {
@@ -42,7 +43,7 @@ struct ColdWorkspace {
   // submit_mutex: the GPU side of visits (the owner's fence, the tickets, the host-mapped buffers they fill), taken
   // before mutex: the host side (the host buffers, placements, counters), which the driver takes for each of its
   // visits.  A thread that computes a visit itself or touches the host buffers first drains the driver.
-  std::mutex submit_mutex, mutex;
+  mutable std::mutex submit_mutex, mutex;
   int *ids = nullptr, *resident_ids = nullptr, *mapped_ids = nullptr;
   float *mapped_input = nullptr, *mapped_output = nullptr;
   uint32_t *ticket = nullptr, *mapped_ticket = nullptr;

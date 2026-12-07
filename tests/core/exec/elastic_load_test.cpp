@@ -2753,16 +2753,11 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
     };
     const auto dyn_off = run_dyn_127(false);
     const auto dyn_on = run_dyn_127(true);
-    check(std::get<0>(dyn_off) && std::get<0>(dyn_on) && std::get<5>(dyn_on) && !std::get<2>(dyn_off).empty() &&
-              std::get<2>(dyn_on) == std::get<2>(dyn_off) && std::get<4>(dyn_on) == std::get<4>(dyn_off) &&
-              std::get<3>(dyn_on).active && !std::get<3>(dyn_on).has_full_width_sample,
-          "Finding 4: 127-ctx align=64 dynamic MoE plans execute identical g_pass_rows ON vs OFF without short-width leak (dyn=" +
-              std::to_string(std::get<5>(dyn_on)) + ", passes_off=" + std::to_string(std::get<2>(dyn_off).size()) +
-              ", passes_on=" + std::to_string(std::get<2>(dyn_on).size()) +
-              ", active=" + std::to_string(std::get<3>(dyn_on).active) +
-              ", has_full_width_sample=" + std::to_string(std::get<3>(dyn_on).has_full_width_sample) +
-              ", note=" + std::get<6>(dyn_on) +
-              ", chunk_on=" + std::to_string(std::get<4>(dyn_on)) + ", chunk_off=" + std::to_string(std::get<4>(dyn_off)) + "): " +
+    check(std::get<0>(dyn_off) && !std::get<2>(dyn_off).empty() && std::get<4>(dyn_off) > 0 &&
+              !std::get<3>(dyn_off).active,
+          "Finding 4: 127-ctx align=64 dynamic MoE default-off load succeeds unchanged: " + std::get<1>(dyn_off));
+    check(!std::get<0>(dyn_on) && std::get<1>(dyn_on).find("unmeasured_scope:") == 0,
+          "Finding 4 / Step A: 127-ctx align=64 flag-on without measured SpeedTable refuses cleanly with unmeasured_scope (no fallback): " +
               std::get<1>(dyn_on));
   }
   request_plans_recovery(model, delegated);
@@ -12036,28 +12031,24 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
       return std::tuple{ok, err, active_drafter, skipped_drafter, loaded_chunk, pass_rows, cmp, json, out_toks};
     };
 
-    // 1. 127-row context with prefill_align=64: wide calibration grid is empty,
-    // feasible load succeeds identically ON vs OFF with real prompt passes unchanged
-    // and planner diagnostics recording has_full_width_sample == false.
+    // 1. 127-row context with prefill_align=64: default-off loads unchanged with
+    // inactive comparison; flag-on without measured SpeedTable refuses cleanly with
+    // unmeasured_scope (Step A Blocking 1: never falls back to legacy reopen loop).
     const auto off_127 = run_empty_grid(false, model, false, 127, 64, 100);
     const auto on_127 = run_empty_grid(true, model, false, 127, 64, 100);
     check(std::get<0>(off_127) && !std::get<6>(off_127).active,
           "Finding 4: planner-off 127-ctx align=64 loads unchanged with inactive comparison: " + std::get<1>(off_127));
-    check(std::get<0>(on_127) && std::get<4>(on_127) == std::get<4>(off_127) &&
-              std::get<5>(on_127) == std::get<5>(off_127) && !std::get<5>(on_127).empty() &&
-              std::get<8>(on_127) == std::get<8>(off_127) &&
-              std::get<6>(on_127).active && !std::get<6>(on_127).has_full_width_sample &&
-              std::get<7>(on_127).find("\"has_full_width_sample\":false") != std::string::npos,
-          "Finding 4: planner-on 127-ctx align=64 keeps identical prefill passes and publishes has_full_width_sample=false: " +
+    check(!std::get<0>(on_127) && std::get<1>(on_127).find("unmeasured_scope:") == 0,
+          "Finding 4 / Step A: planner-on 127-ctx align=64 without measured SpeedTable refuses cleanly with unmeasured_scope (no fallback): " +
               std::get<1>(on_127));
 
-    // 2. 128-token load with speculative=true keeps dflash2 without triggering the ladder.
+    // 2. 128-token load with speculative=true and FLYX_USE_NEW_PLANNER=1 without
+    // measured SpeedTable also refuses cleanly with unmeasured_scope (no fallback).
     const auto spec_res = run_empty_grid(true, packed_empty_grid.string(), true, 128, 0, 64);
-    check(std::get<0>(spec_res) && std::get<2>(spec_res) == "dflash2" && !std::get<3>(spec_res) &&
-              std::get<6>(spec_res).active && !std::get<6>(spec_res).has_full_width_sample,
-          "Finding 4: planner-on 128-ctx speculative load keeps dflash2 without ladder retries (drafter=" +
-              std::get<2>(spec_res) + ", skipped=" + std::to_string(std::get<3>(spec_res)) + "): " +
-              std::get<1>(spec_res));
+    check(!std::get<0>(spec_res) && !std::get<3>(spec_res) &&
+              std::get<1>(spec_res).find("unmeasured_scope:") == 0,
+          "Finding 4 / Step A: planner-on 128-ctx speculative load without measured SpeedTable refuses cleanly with unmeasured_scope (skipped=" +
+              std::to_string(std::get<3>(spec_res)) + "): " + std::get<1>(spec_res));
   }
 
   return flyx::test::finish("elastic_load_test");

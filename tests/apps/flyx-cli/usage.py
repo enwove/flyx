@@ -49,6 +49,10 @@ for args, says in [(("run", model, "-p", "hello", "--frobnicate"), "unknown opti
     assert rc == 2 and says in err and not out, (args, rc, out[:80], err[:300])
     assert err.count("\n") <= 2, (args, err)  # what is wrong, not the usage it would be lost in
 
+rc, out, err = run("--help")
+assert rc == 0 and "--plan-trace" in out and not err, (rc, out[:200], err[:200])
+rc, out, err = run("run", "--help")
+assert rc == 0 and "--plan-trace" in out and not err, (rc, out[:200], err[:200])
 rc, out, err = run("bench", "--help")
 assert rc == 0 and "--strict" in out and not err, (rc, out[:200], err[:200])
 

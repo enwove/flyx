@@ -112,6 +112,9 @@ int plan_apply(flyx_bmodel* m, const flyx_cold_plan* plan, flyx_cold_state* out)
     }
     out->epoch = m->plan_epoch.load(std::memory_order_relaxed);
     out->path = !o || (!o->maps_experts() && !o->experts()) ? 0 : o->maps_experts() ? (pool ? 2 : 1) : 3;
+    // Under ABI 90, FLYX_EXPERT_ARITHMETIC_PLACEMENT_INVARIANT means cold execution does not pin the
+    // gpu_experts split (true for both mapped and Gate 4 hybrid; hybrid is timing-dependent rather than
+    // bit-invariant, with any dedicated enum value deferred to ABI 91).
     out->expert_arithmetic = m->cpu_expert_arithmetic ? FLYX_EXPERT_ARITHMETIC_SPLIT_DEPENDENT
                                                      : FLYX_EXPERT_ARITHMETIC_PLACEMENT_INVARIANT;
     if (pool) {

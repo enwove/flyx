@@ -52,8 +52,9 @@ double resolved_or(double real, double derived) { return real >= 0 ? real : deri
 
 std::string_view lookup_stage_kernel(const interfaces::LayerWorkInput& in, const char* id,
                                      const interfaces::LayerDims* dims = nullptr) {
+  const auto& map = in.stage_kernels_ref ? *in.stage_kernels_ref : in.stage_kernels;
   auto find_key = [&](const char* key) -> std::string_view {
-    for (const auto& [stage, kernel] : in.stage_kernels) {
+    for (const auto& [stage, kernel] : map) {
       if (stage == key && !kernel.empty()) return kernel;
     }
     return {};
@@ -180,52 +181,47 @@ int work_weight_upload(WorkContext& ctx) {
   if (!in.placement.stream_weights) return -1;
   // Validated by build_layer_work: the L2-quoted sizes are engaged, never
   // synthesized from dimensions.
-  int upload_idx = -1;
+  int dep = -1;
   if (in.placement.weight_on_disk) {
     const double disk_bytes = *in.placement.disk_read_bytes;
     const int disk = add_stage(ctx, "weight_disk", WorkStage::Device::disk, disk_bytes, 0, in.shape.weight_dtype,
                                WorkStage::WorkAxis::bytes);
     out.stages[size_t(disk)].is_weight_upload_group = true;
     const double staging_bytes = *in.placement.host_staging_bytes;
-    const int staging =
-        add_stage(ctx, "weight_host_stage", WorkStage::Device::host_ram_stage, staging_bytes, 0, in.shape.weight_dtype,
-                  WorkStage::WorkAxis::bytes);
-    out.stages[size_t(staging)].is_weight_upload_group = true;
-    out.stages[size_t(staging)].depends_on.push_back(disk);
-    const double up_bytes = *in.placement.weight_upload_bytes;
-    upload_idx = add_stage(ctx, "weight_upload", WorkStage::Device::pcie_h2d, up_bytes, 0, in.shape.weight_dtype,
-                           WorkStage::WorkAxis::bytes);
-    out.stages[size_t(upload_idx)].is_weight_upload_group = true;
-    out.stages[size_t(upload_idx)].pinned_host = !in.placement.weight_pageable_host;
-    out.stages[size_t(upload_idx)].needs_copy_start = up_bytes > 0;
-    out.stages[size_t(upload_idx)].waits_for_weight_buffer = true;
-    out.stages[size_t(upload_idx)].weight_buffer_slot = in.placement.weight_buffer_slot;
-    out.stages[size_t(upload_idx)].needs_host_bounce = in.placement.weight_pageable_host;
-    out.stages[size_t(upload_idx)].depends_on.push_back(staging);
-  } else {
-    int bounce_idx = -1;
-    if (in.placement.weight_pageable_host && in.placement.host_staging_bytes.has_value() &&
-        *in.placement.host_staging_bytes > 0.0) {
-      bounce_idx = add_stage(ctx, "weight_host_bounce", WorkStage::Device::host_ram_stage,
-                             *in.placement.host_staging_bytes, 0, in.shape.weight_dtype,
-                             WorkStage::WorkAxis::bytes);
-      out.stages[size_t(bounce_idx)].is_weight_upload_group = true;
-      out.stages[size_t(bounce_idx)].pinned_host = false;
-      out.stages[size_t(bounce_idx)].weight_buffer_slot = in.placement.weight_buffer_slot;
-      out.stages[size_t(bounce_idx)].needs_host_bounce = true;
-    }
-    const double up_bytes = *in.placement.weight_upload_bytes;
-    upload_idx = add_stage(ctx, "weight_upload", WorkStage::Device::pcie_h2d, up_bytes, 0, in.shape.weight_dtype,
-                           WorkStage::WorkAxis::bytes);
-    out.stages[size_t(upload_idx)].is_weight_upload_group = true;
-    out.stages[size_t(upload_idx)].pinned_host = !in.placement.weight_pageable_host;
-    out.stages[size_t(upload_idx)].needs_copy_start = up_bytes > 0;
-    out.stages[size_t(upload_idx)].waits_for_weight_buffer = true;
-    out.stages[size_t(upload_idx)].weight_buffer_slot = in.placement.weight_buffer_slot;
-    out.stages[size_t(upload_idx)].needs_host_bounce = in.placement.weight_pageable_host;
-    if (bounce_idx >= 0) out.stages[size_t(upload_idx)].depends_on.push_back(bounce_idx);
+    dep = add_stage(ctx, "weight_host_stage", WorkStage::Device::host_ram_stage, staging_bytes, 0,
+                    in.shape.weight_dtype, WorkStage::WorkAxis::bytes);
+    out.stages[size_t(dep)].is_weight_upload_group = true;
+    chain_after(out, dep, disk);
+  } else if (in.placement.weight_pageable_host && in.placement.host_staging_bytes.has_value() &&
+             *in.placement.host_staging_bytes > 0.0) {
+    dep = add_stage(ctx, "weight_host_bounce", WorkStage::Device::host_ram_stage, *in.placement.host_staging_bytes, 0,
+                    in.shape.weight_dtype, WorkStage::WorkAxis::bytes);
+    out.stages[size_t(dep)].is_weight_upload_group = true;
+    out.stages[size_t(dep)].pinned_host = false;
+    out.stages[size_t(dep)].weight_buffer_slot = in.placement.weight_buffer_slot;
+    out.stages[size_t(dep)].needs_host_bounce = true;
   }
-  return upload_idx;
+  auto upload = [&](const char* id, double bytes, bool pinned, bool acquire_buffer) {
+    const int idx = add_stage(ctx, id, WorkStage::Device::pcie_h2d, bytes, 0, in.shape.weight_dtype,
+                              WorkStage::WorkAxis::bytes);
+    auto& stage = out.stages[size_t(idx)];
+    stage.is_weight_upload_group = true;
+    stage.pinned_host = pinned;
+    stage.needs_copy_start = bytes > 0;
+    stage.waits_for_weight_buffer = acquire_buffer;
+    stage.weight_buffer_slot = in.placement.weight_buffer_slot;
+    stage.needs_host_bounce = !pinned;
+    chain_after(out, idx, dep);
+    dep = idx;
+  };
+  const double total = *in.placement.weight_upload_bytes;
+  if (const auto pageable = in.placement.weight_upload_pageable_bytes) {
+    upload("weight_upload", total - *pageable, true, true);
+    upload("weight_upload_pageable", *pageable, false, false);
+  } else {
+    upload("weight_upload", total, !in.placement.weight_pageable_host, true);
+  }
+  return dep;
 }
 
 int work_ple(WorkContext& ctx, int dep) {
@@ -1424,6 +1420,12 @@ void build_layer_work_into(const interfaces::LayerWorkInput& in, const interface
     if (!in.placement.weight_upload_bytes || !(*in.placement.weight_upload_bytes >= 0)) {
       out.valid = false;
       out.error = "missing L2-quoted weight transfer bytes";
+      return;
+    }
+    if (const auto pageable = in.placement.weight_upload_pageable_bytes;
+        pageable && !(*pageable > 0 && *pageable < *in.placement.weight_upload_bytes)) {
+      out.valid = false;
+      out.error = "invalid L2-quoted mixed weight transfer bytes";
       return;
     }
     if (in.placement.weight_on_disk &&

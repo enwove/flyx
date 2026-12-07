@@ -227,14 +227,38 @@ void test_plan_executor_seam() {
       [](flyx_plan*) {});
 
   std::vector<int> residency_seq;
+  std::vector<std::string> quote_seq;
   exec::ExecutorBackendOps ops;
   ops.now_ms = []() { return 1.0; };
-  ops.set_expert_residency = [&](int experts, flyx_residency_cost* out) {
-    residency_seq.push_back(experts);
-    out->bytes = 8ull << 20;
-    out->pages = 2;
-    out->ms = 12.0;
-    return 0;
+  ops.apply_move_out = [&](const plan::OffloadPlan& target, int /*r0_experts*/, uint64_t return_fence) {
+    residency_seq.push_back(target.experts_per_layer);
+    quote_seq.push_back("l2-quote-out");
+    exec::ExecutorMoveOutcome mv;
+    mv.valid = true;
+    mv.status = plan::ApplyStatus::applied;
+    mv.quote_id = "l2-quote-out";
+    mv.candidate_id = "cand-out";
+    mv.quote_version = 1;
+    mv.return_fence_bytes = return_fence;
+    mv.moved_bytes = 8ull << 20;
+    mv.moved_pages = 2;
+    mv.ms = 12.0;
+    return mv;
+  };
+  ops.settle_move_back = [&](int r0_experts, const std::string& out_qid) {
+    check(out_qid == "l2-quote-out", "settle_move_back receives out_quote_id");
+    residency_seq.push_back(r0_experts);
+    quote_seq.push_back("l2-quote-back");
+    exec::ExecutorMoveOutcome mv;
+    mv.valid = true;
+    mv.status = plan::ApplyStatus::applied;
+    mv.quote_id = "l2-quote-back";
+    mv.candidate_id = "cand-r0";
+    mv.quote_version = 2;
+    mv.moved_bytes = 8ull << 20;
+    mv.moved_pages = 2;
+    mv.ms = 12.0;
+    return mv;
   };
   ops.run_pass = [&](flyx_plan*, const exec::ExecutorPassRequest& pass, double* ms_out,
                      std::vector<exec::RouterRowCounts>* router_out, std::string* call_name) {
@@ -251,17 +275,34 @@ void test_plan_executor_seam() {
 
   exec::ExecutorUnitRequest req;
   req.r0_experts = 8;
+  req.return_fence_bytes = 8ull << 20;
   req.plan = plan::OffloadPlan{2, 32, interfaces::ColdExpertPath::gpu_reads_ram,
                                interfaces::PrefillOrder::pass_by_pass, false};
   req.passes = {exec::ExecutorPassRequest{0, 32, 32, interfaces::ColdExpertPath::gpu_reads_ram,
                                           interfaces::PrefillOrder::pass_by_pass, 4.5}};
 
   const auto res = executor.run(req, cache, &sink);
-  check(res.ok && !res.needs_rebuild, "executor completes residency round trip");
-  check(res.residency_calls.size() == 2 && residency_seq == std::vector<int>({2, 8}),
-        "executor shrinks to plan experts and grows back to R0");
+  check(res.ok && !res.needs_rebuild, "executor completes L2-quoted residency round trip");
+  check(res.residency_calls.size() == 2 && residency_seq == std::vector<int>({2, 8}) &&
+            quote_seq == std::vector<std::string>({"l2-quote-out", "l2-quote-back"}),
+        "executor shrinks and returns to R0 carrying L2 quotes");
   check(res.pass_outcomes.size() == 1 && res.pass_outcomes[0].actual_ms == 5.0, "executor records pass outcome");
   check(res.router_counts.size() == 1, "executor records router counts");
+
+  // Missing L2 quote / callback must refuse cleanly without executing passes.
+  exec::ExecutorBackendOps no_quote_ops = ops;
+  no_quote_ops.apply_move_out = [](const plan::OffloadPlan&, int, uint64_t) {
+    exec::ExecutorMoveOutcome mv;
+    mv.valid = false;
+    mv.status = plan::ApplyStatus::rejected;
+    mv.reason = "unquoted move refused";
+    return mv;
+  };
+  exec::DefaultPlanExecutor no_quote_exec(no_quote_ops);
+  const auto refused = no_quote_exec.run(req, cache, &sink);
+  check(!refused.ok && refused.needs_rebuild && refused.pass_outcomes.empty() &&
+            refused.refusal_reason.find("unquoted move refused") != std::string::npos,
+        "executor refuses unquoted residency move without running passes");
 
   plan::SpeedTable speed;
   plan::ExpertTouchSource touch;

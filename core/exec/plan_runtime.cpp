@@ -260,6 +260,27 @@ bool PlanPricesManager::run_build_locked(const plan::BakedState& baked, const pl
   return true;
 }
 
+void PlanPricesManager::publish_initial(const plan::BakedState& baked, std::shared_ptr<const plan::PlanPrices> single,
+                                        std::shared_ptr<const plan::PlanPrices> fused, const std::string& reason,
+                                        double build_ms) {
+  std::lock_guard<std::mutex> lock(mu_);
+  BuildResult res;
+  res.ok = (single != nullptr);
+  res.single = single;
+  res.fused = fused;
+  res.build_ms = build_ms;
+  record_build_metrics_locked(res, build_ms);
+  auto next = std::make_shared<Snapshot>();
+  next->single = std::move(single);
+  next->fused = std::move(fused);
+  next->build_generation = ++metrics_.build_count;
+  next->last_build_ms = build_ms;
+  next->build_reason = reason;
+  snapshot_.store(std::shared_ptr<const Snapshot>(std::move(next)), std::memory_order_release);
+  last_built_baked_ = baked;
+  has_last_built_state_ = true;
+}
+
 void PlanPricesManager::worker_loop() {
   std::unique_lock<std::mutex> lock(mu_);
   while (!stop_) {
@@ -423,34 +444,39 @@ ExecutorUnitResult DefaultPlanExecutor::run(const ExecutorUnitRequest& req, Lowe
 
   const bool need_move = req.plan.experts_per_layer != req.r0_experts;
   bool moved = false;
+  std::string out_quote_id;
   if (need_move) {
-    if (!ops_.set_expert_residency) {
+    if (!ops_.apply_move_out || !ops_.settle_move_back) {
       res.ok = false;
       res.needs_rebuild = true;
-      res.refusal_reason = "executor refused move: set_expert_residency unavailable";
+      res.refusal_reason = "executor refused move: L2-quoted apply_candidate/settle_return unavailable";
       return res;
     }
-    flyx_residency_cost cost{};
     const double t0 = now_fn();
-    const int rc = ops_.set_expert_residency(req.plan.experts_per_layer, &cost);
+    const ExecutorMoveOutcome mv = ops_.apply_move_out(req.plan, req.r0_experts, req.return_fence_bytes);
     const double wall = std::max(0.0, now_fn() - t0);
-    const double ms = cost.ms > 0.0 ? cost.ms : wall;
-    res.residency_calls.push_back(ExecutorResidencyCall{req.plan.experts_per_layer, cost.bytes, cost.pages, ms, rc});
-    if (rc != 0) {
+    const double ms = mv.ms > 0.0 ? mv.ms : wall;
+    res.residency_calls.push_back(ExecutorResidencyCall{
+        req.plan.experts_per_layer, mv.moved_bytes, mv.moved_pages, ms,
+        (mv.valid && mv.status == plan::ApplyStatus::applied) ? 0 : 1, mv.quote_id, mv.status});
+    if (!mv.valid || mv.quote_id.empty() || mv.status != plan::ApplyStatus::applied) {
       res.ok = false;
       res.needs_rebuild = true;
-      res.refusal_reason = "executor refused residency move out (rc=" + std::to_string(rc) + ")";
+      res.refusal_reason =
+          mv.reason.empty() ? "executor refused residency move out: missing L2 quote or apply_candidate rejected"
+                            : "executor refused residency move out: " + mv.reason;
       return res;
     }
     moved = true;
+    out_quote_id = mv.quote_id;
     res.actual_move_out_ms = ms;
-    if (sink && cost.bytes > 0 && ms > 0.0) {
+    if (sink && mv.moved_bytes > 0 && ms > 0.0) {
       LiveSample ls;
       ls.kind = LiveSample::Kind::residency_change;
       ls.residency_direction = (req.plan.experts_per_layer < req.r0_experts)
                                    ? plan::ResidencySeries::Direction::shrink
                                    : plan::ResidencySeries::Direction::grow;
-      ls.bytes = double(cost.bytes);
+      ls.bytes = double(mv.moved_bytes);
       ls.min_ms = ms;
       ls.max_ms = ms;
       ls.sample_count = 1;
@@ -473,10 +499,9 @@ ExecutorUnitResult DefaultPlanExecutor::run(const ExecutorUnitRequest& req, Lowe
       res.ok = false;
       res.needs_rebuild = true;
       res.refusal_reason = "executor pass failed (rc=" + std::to_string(rc) + ")";
-      // Attempt best-effort return before reporting failure if we moved.
-      if (moved && ops_.set_expert_residency) {
-        flyx_residency_cost back{};
-        (void)ops_.set_expert_residency(req.r0_experts, &back);
+      // Settle return through L2-quoted settle_return before reporting failure if we moved.
+      if (moved && ops_.settle_move_back) {
+        (void)ops_.settle_move_back(req.r0_experts, out_quote_id);
       }
       return res;
     }
@@ -495,26 +520,29 @@ ExecutorUnitResult DefaultPlanExecutor::run(const ExecutorUnitRequest& req, Lowe
   }
 
   if (moved) {
-    flyx_residency_cost back{};
     const double t0 = now_fn();
-    const int rc = ops_.set_expert_residency(req.r0_experts, &back);
+    const ExecutorMoveOutcome back = ops_.settle_move_back(req.r0_experts, out_quote_id);
     const double wall = std::max(0.0, now_fn() - t0);
     const double ms = back.ms > 0.0 ? back.ms : wall;
-    res.residency_calls.push_back(ExecutorResidencyCall{req.r0_experts, back.bytes, back.pages, ms, rc});
-    if (rc != 0) {
+    res.residency_calls.push_back(ExecutorResidencyCall{
+        req.r0_experts, back.moved_bytes, back.moved_pages, ms,
+        (back.valid && back.status == plan::ApplyStatus::applied) ? 0 : 1, back.quote_id, back.status});
+    if (!back.valid || back.quote_id.empty() || back.status != plan::ApplyStatus::applied) {
       res.ok = false;
       res.needs_rebuild = true;
-      res.refusal_reason = "executor refused residency return to R0 (rc=" + std::to_string(rc) + ")";
+      res.refusal_reason =
+          back.reason.empty() ? "executor refused residency return to R0: missing L2 quote or settle_return rejected"
+                              : "executor refused residency return to R0: " + back.reason;
       return res;
     }
     res.actual_move_back_ms = ms;
-    if (sink && back.bytes > 0 && ms > 0.0) {
+    if (sink && back.moved_bytes > 0 && ms > 0.0) {
       LiveSample ls;
       ls.kind = LiveSample::Kind::residency_change;
       ls.residency_direction = (req.r0_experts < req.plan.experts_per_layer)
                                    ? plan::ResidencySeries::Direction::shrink
                                    : plan::ResidencySeries::Direction::grow;
-      ls.bytes = double(back.bytes);
+      ls.bytes = double(back.moved_bytes);
       ls.min_ms = ms;
       ls.max_ms = ms;
       ls.sample_count = 1;

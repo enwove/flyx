@@ -172,6 +172,9 @@ struct LayerPlacementInput {
   bool weight_on_disk = false;
   bool weight_pageable_host = false;
   std::optional<double> weight_upload_bytes;
+  // For a mixed upload, the pageable part of weight_upload_bytes. Homogeneous
+  // uploads use weight_pageable_host and leave this unset.
+  std::optional<double> weight_upload_pageable_bytes;
   std::optional<double> host_staging_bytes;
   std::optional<double> disk_read_bytes;
   // Explicitly measured KV access positions, where L2/backend measured each
@@ -248,6 +251,9 @@ struct LayerWorkInput {
   // Optional (stage_id, kernel) variants supplied by the model or backend.
   // Unlisted stages keep kernel empty and never match a series point.
   std::vector<std::pair<std::string, std::string>> stage_kernels;
+  // Optional non-owning pointer for zero-allocation lookup paths: when non-null,
+  // read directly in place of copying `stage_kernels` into scratch.
+  const std::vector<std::pair<std::string, std::string>>* stage_kernels_ref = nullptr;
 };
 
 // One stage in LayerWork::stages: a unit of work on one hardware timeline.

@@ -712,6 +712,77 @@ int main() {
       exec.clear();
       test::check(exec.layer_policies() == 0 && exec.plan_work(visit).hand_to_hybrid,
                   "cold executor: cleared policies fall back to the placement-driven dispatch");
+
+      // Bound mechanics, mapped_prefill routing, and explicit rejection of unsupported mechanics.
+      using cuda::ColdLayerMechanics;
+      using cuda::ColdMechanic;
+      ColdWorkExecutor mech_exec;
+      int mapped_layer = 0, cpu_layer = 0, no_pool_layer = 0, resident_layer = 0;
+      mech_exec.bind_layer_mechanics(&mapped_layer, ColdLayerMechanics{true, false, true, 4});
+      mech_exec.set_layer_policy(&mapped_layer, {ColdExpertPath::gpu_and_cpu, 128});
+      const auto mp_small = mech_exec.plan_work(ColdWorkItem{CpuWorkKind::cold_expert, &mapped_layer, 2, true});
+      const auto mp_stage = mech_exec.plan_work(ColdWorkItem{CpuWorkKind::cold_expert, &mapped_layer, 4, true});
+      const auto mp_decode = mech_exec.plan_work(ColdWorkItem{CpuWorkKind::cold_expert, &mapped_layer, 4, false});
+      test::check(mp_small.supported && mp_small.read_mapped_pages && !mp_small.stage_mapped_prefill &&
+                      !mp_small.hand_to_hybrid && mp_stage.supported && mp_stage.read_mapped_pages &&
+                      mp_stage.stage_mapped_prefill && !mp_stage.hand_to_hybrid && mp_decode.supported &&
+                      mp_decode.read_mapped_pages && !mp_decode.stage_mapped_prefill && mp_decode.hand_to_hybrid,
+                  "cold executor: routes mapped_prefill by stage_min_rows and keeps prefill free of hybrid handoff");
+
+      std::string err;
+      int called = 0;
+      const bool ok_mp = mech_exec.dispatch(
+          ColdWorkItem{CpuWorkKind::cold_expert, &mapped_layer, 4, true}, true, false, true, false,
+          [&] { called = 1; }, [&] { called = 2; }, [&](const cuda::ColdWorkPlan&) { called = 3; },
+          [&](const cuda::ColdWorkPlan&) { called = 4; }, [&] { called = 5; }, &err);
+      test::check(ok_mp && called == 1 && err.empty(),
+                  "cold executor: dispatch routes mapped_prefill through the single ColdWorkExecutor seam");
+
+      // Unsupported: ColdExpertPath::cpu on mapped-only layer (even for mapped_prefill) must refuse explicitly.
+      mech_exec.set_layer_policy(&mapped_layer, {ColdExpertPath::cpu, 255});
+      const auto bad_cpu = mech_exec.plan_work(ColdWorkItem{CpuWorkKind::cold_expert, &mapped_layer, 4, true});
+      called = 0;
+      err.clear();
+      const bool ok_bad_cpu = mech_exec.dispatch(
+          ColdWorkItem{CpuWorkKind::cold_expert, &mapped_layer, 4, true}, true, false, true, false,
+          [&] { called = 1; }, [&] { called = 2; }, [&](const cuda::ColdWorkPlan&) { called = 3; },
+          [&](const cuda::ColdWorkPlan&) { called = 4; }, [&] { called = 5; }, &err);
+      test::check(!bad_cpu.supported && bad_cpu.refusal != nullptr && !ok_bad_cpu && called == 0 && !err.empty(),
+                  "cold executor: rejects cpu policy on mapped-only layer without silent fallback");
+
+      // Unsupported: gpu_reads_ram on cpu-only cold layer must refuse explicitly.
+      mech_exec.bind_layer_mechanics(&cpu_layer, ColdLayerMechanics{false, true, false, INT_MAX});
+      mech_exec.set_layer_policy(&cpu_layer, {ColdExpertPath::gpu_reads_ram, 0});
+      called = 0;
+      err.clear();
+      const bool ok_bad_map = mech_exec.dispatch(
+          ColdWorkItem{CpuWorkKind::cold_expert, &cpu_layer, 4, true}, false, true, false, false,
+          [&] { called = 1; }, [&] { called = 2; }, [&](const cuda::ColdWorkPlan&) { called = 3; },
+          [&](const cuda::ColdWorkPlan&) { called = 4; }, [&] { called = 5; }, &err);
+      test::check(!ok_bad_map && called == 0 && !err.empty(),
+                  "cold executor: rejects mapped policy on cpu-only cold layer without silent fallback");
+
+      // Unsupported: gpu_and_cpu without hybrid pool support must refuse explicitly.
+      mech_exec.bind_layer_mechanics(&no_pool_layer, ColdLayerMechanics{true, false, false, 4});
+      mech_exec.set_layer_policy(&no_pool_layer, {ColdExpertPath::gpu_and_cpu, 128});
+      called = 0;
+      err.clear();
+      const bool ok_no_pool = mech_exec.dispatch(
+          ColdWorkItem{CpuWorkKind::cold_expert, &no_pool_layer, 2, false}, true, false, false, false,
+          [&] { called = 1; }, [&] { called = 2; }, [&](const cuda::ColdWorkPlan&) { called = 3; },
+          [&](const cuda::ColdWorkPlan&) { called = 4; }, [&] { called = 5; }, &err);
+      test::check(!ok_no_pool && called == 0 && !err.empty(),
+                  "cold executor: rejects gpu_and_cpu on layer without hybrid pool support");
+
+      // Unsupported: CpuWorkKind::attention dispatches nothing and refuses explicitly.
+      called = 0;
+      err.clear();
+      const bool ok_attn = mech_exec.dispatch(
+          ColdWorkItem{CpuWorkKind::attention, &resident_layer, 1, false}, false, false, false, false,
+          [&] { called = 1; }, [&] { called = 2; }, [&](const cuda::ColdWorkPlan&) { called = 3; },
+          [&](const cuda::ColdWorkPlan&) { called = 4; }, [&] { called = 5; }, &err);
+      test::check(!attn.supported && attn.refusal != nullptr && !ok_attn && called == 0 && !err.empty(),
+                  "cold executor: attention refuses explicitly via dispatch");
     }
   }
   {

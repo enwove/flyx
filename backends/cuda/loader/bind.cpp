@@ -2065,7 +2065,7 @@ DraftQuant resolve_hc_quant(const flyx_model_desc& d, const std::vector<char>& d
                                        : TargetQuant::kFloat);
 }
 
-void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
+void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optional<uint64_t> free_pinned_ram_bytes) {
   m->hidden = d.hidden;
   m->vocab = d.vocab;
   WeightLoader L(m, d);
@@ -2117,7 +2117,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
   const TargetQuant tq = target_quant(d, is_draft, m->opt.packed_blocks);
   const DraftQuant hc_dq = resolve_hc_quant(m->opt, tq);
 
-  auto offload = plan_offload(d, m->opt);
+  auto offload = plan_offload(d, m->opt, 0, 0, free_pinned_ram_bytes);
   m->layer_major_model_refusal = offload.layer_major_refusal;
   m->cpu_expert_arithmetic = offload.cold.pairs && cpu_path_moves_tokens(d, m->opt, offload);
   if (m->cpu_expert_arithmetic) say_cpu_path(offload.cpu_why);
@@ -2666,7 +2666,8 @@ int resolve_vision_device(const flyx_model_desc& desc, const BackendOptions& opt
 // The options an estimate prices: the open's, resolved as open_model resolves them (draft weights, the residency caps,
 // the core's CPU ledger, the NVFP4 decode and the cold-expert path).  -1 (with the error set) where they do not parse.
 static int estimate_options(const flyx_model_desc& desc, const flyx_open_options* opts, BackendOptions* out,
-                            size_t held_pinned = 0, uint64_t free_vram = 0) {
+                            size_t held_pinned = 0, uint64_t free_vram = 0,
+                            const flyx_open_layout_options* exact = nullptr) {
   BackendOptions& bo = *out;
   if (opts) {
     bo.vision = opts->vision_device;
@@ -2683,6 +2684,10 @@ static int estimate_options(const flyx_model_desc& desc, const flyx_open_options
   std::string err;
   if (!resolve_options(opts ? opts->options : nullptr, &bo, &err)) return -1;
   if (!apply_weight_caps(opts, &bo)) return fail("GPU residency cap exceeds INT_MAX");
+  if (exact && exact->n_layer_gpu_experts) {
+    if (!exact->layer_gpu_experts) return fail("missing exact layer expert counts");
+    bo.layer_gpu_experts.assign(exact->layer_gpu_experts, exact->layer_gpu_experts + exact->n_layer_gpu_experts);
+  }
   if (opts) {  // the core's CPU ledger (ABI 65), as open_model takes it: the rates' machine key and threads
     bo.cpu_cap = opts->cpu_cap;
     bo.cpu_brand = opts->cpu_brand ? opts->cpu_brand : "";
@@ -2696,20 +2701,23 @@ static int estimate_options(const flyx_model_desc& desc, const flyx_open_options
   return 0;
 }
 
-int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, uint64_t free_vram,
-                  uint64_t total_vram, flyx_load_estimate* out) try {
+static int estimate_load_impl(const flyx_model_desc* desc, const flyx_open_options* opts, uint64_t free_vram,
+                              uint64_t total_vram, flyx_load_estimate* out, const flyx_open_layout_options* exact,
+                              flyx_dense_stream_estimate* dense,
+                              std::optional<uint64_t> free_pinned_ram_bytes = std::nullopt) try {
   if (!desc || !out) return -1;
   *out = {};
+  if (dense) *dense = {};
   if (opts && opts->verbose) set_commit_room_verbose(true);
   BackendOptions bo{};
   const size_t held_pinned = open_models_pinned();
-  if (estimate_options(*desc, opts, &bo, held_pinned, free_vram) != 0) return -1;
+  if (estimate_options(*desc, opts, &bo, held_pinned, free_vram, exact) != 0) return -1;
   // Draft-only experts as the open holds them (draft_experts.h): sized in their new type, the options resolved on it.
   DraftExperts held;
   if (draft_experts(*desc, bo, false, &held)) {
     desc = &held.desc;
     bo = BackendOptions{};
-    if (estimate_options(*desc, opts, &bo, held_pinned, free_vram) != 0) return -1;
+    if (estimate_options(*desc, opts, &bo, held_pinned, free_vram, exact) != 0) return -1;
   }
   // The open's tuning table: a session's round scratch holds its NVFP4 planes that far in (gemm_tuning_nvfp4_planes_at).
   std::string err;
@@ -2759,8 +2767,16 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
 
   // The open this estimates follows the close of the models open now (an engine's next split): their expert pages' pins
   // back in the budget, which Windows counts them against while they are open.
-  auto offload = plan_offload(*desc, bo, open_models_pinned(), free_vram);
+  auto offload = plan_offload(*desc, bo, open_models_pinned(), free_vram, free_pinned_ram_bytes);
   const auto& streamed = offload.stream;
+  if (dense) {
+    if (offload.bounce_layers) {
+      dense->pageable_weight_bytes = streamed.host_bytes;
+      dense->pinned_staging_bytes = streamed.ring_bytes;
+    } else {
+      dense->pinned_weight_bytes = streamed.host_bytes;
+    }
+  }
   const TargetQuant tq = target_quant(*desc, is_draft_blk, bo.packed_blocks);
   const DraftQuants q = resolve_draft_quant(*desc, bo.draft_weights, tq);
   const DraftQuant hc_dq = resolve_hc_quant(bo, tq);
@@ -3229,6 +3245,24 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   return 0;
 } catch (const std::exception& error) {
   return fail_exception(error, "");
+}
+
+int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, uint64_t free_vram,
+                  uint64_t total_vram, flyx_load_estimate* out) {
+  return estimate_load_impl(desc, opts, free_vram, total_vram, out, nullptr, nullptr);
+}
+
+int estimate_load_layout(const flyx_model_desc* desc, const flyx_open_layout_options* opts, uint64_t free_vram,
+                         uint64_t total_vram, flyx_load_estimate* out, flyx_dense_stream_estimate* dense) {
+  if (!opts || !dense) return fail("estimate_load_layout: missing options or dense stream output");
+  return estimate_load_impl(desc, &opts->open, free_vram, total_vram, out, opts, dense);
+}
+
+int estimate_load_layout_with_pinned_room(const flyx_model_desc* desc, const flyx_open_layout_options* opts,
+                                         uint64_t free_vram, uint64_t total_vram, uint64_t free_pinned_ram_bytes,
+                                         flyx_load_estimate* out, flyx_dense_stream_estimate* dense) {
+  if (!opts || !dense) return fail("estimate_load_layout_with_pinned_room: missing options or dense stream output");
+  return estimate_load_impl(desc, &opts->open, free_vram, total_vram, out, opts, dense, free_pinned_ram_bytes);
 }
 
 int qsa_fetch_rate(const flyx_model_desc* desc, const flyx_open_options* opts, double* bytes_per_ms) try {
