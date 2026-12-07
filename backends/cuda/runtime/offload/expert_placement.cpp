@@ -169,6 +169,10 @@ void OffloadRuntime::init_cold_executor(flyx_bmodel* m) {
   for (auto& blk : m->blocks) {
     auto* f = std::get_if<MoeBlock>(&blk);
     if (!f) continue;
+    cold_executor_.bind_layer_mechanics(
+        f, ColdLayerMechanics{f->mapped != nullptr, f->cold_gu != nullptr,
+                              f->mapped != nullptr && f->mapped->cpu_ok != nullptr && pool != nullptr,
+                              f->mapped ? f->mapped->stage_min_rows : INT_MAX});
     if (f->cold_gu) {
       cold_executor_.set_layer_policy(f, {ColdExpertPath::cpu, 255});
     } else if (f->mapped && f->mapped->cpu_ok && pool) {

@@ -2865,8 +2865,20 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     }
   }
 
-  const bool mapped_prefill = f.mapped && !ps.round && R >= f.mapped->stage_min_rows;
-  const bool beside = gathers_beside(ps, f);
+  const auto* moe_offload = ps.s->m->offload.get();
+  const ColdWorkItem cold_item{CpuWorkKind::cold_expert, &f, R, !ps.round};
+  const bool can_mapped_prefill = f.mapped && !ps.round && R >= f.mapped->stage_min_rows;
+  const bool can_beside = gathers_beside(ps, f);
+  const ColdWorkPlan cold_plan =
+      moe_offload ? moe_offload->cold_executor().plan_work(cold_item)
+                  : ColdWorkPlan{true, true, true, 255, can_mapped_prefill, true, nullptr};
+  if (!cold_plan.supported)
+    throw std::runtime_error(std::string("cold_work_executor: ") +
+                             (cold_plan.refusal ? cold_plan.refusal : "unsupported cold work"));
+  if (!moe_offload && (f.mapped || f.cold_gu))
+    throw std::runtime_error("cold_work_executor: cold experts require OffloadRuntime");
+  const bool mapped_prefill = can_mapped_prefill && cold_plan.read_mapped_pages && cold_plan.stage_mapped_prefill;
+  const bool beside = can_beside && cold_plan.read_mapped_pages;
   const bool zero_copy_body = f.body_only && !f.post_conv && !mapped_prefill && !f.cold_gu && !beside;
   const float* moe_in = rv.b.h;
   if (zero_copy_body) {
@@ -2923,18 +2935,9 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
       msc = &msc16;
     }
   }
-  // The unified cold-path entry point (cold_work_executor.h): planned once per layer visit.
-  const auto* moe_offload = ps.s->m->offload.get();
-  const ColdWorkPlan cold_plan =
-      moe_offload ? moe_offload->cold_executor().plan_work(ColdWorkItem{CpuWorkKind::cold_expert, &f, R})
-                  : ColdWorkPlan{true, true, true, 255};
-  if (mapped_prefill) {
-    f.mapped->owner->prefill(ps, f, msc, down_out, !f.post_conv && !f.body_only, fused);
-  } else if (f.cold_gu && cold_plan.run_cpu_path) {
-    hybrid_experts(ps, f, msc, down_out, !f.post_conv && !f.body_only, fused);
-  } else if (beside) {
-    gathered_experts(ps, f, msc, down_out, fused, round_q8, cold_plan);
-  } else {
+  // The unified cold-path entry point (cold_work_executor.h): every cold-expert execution (decode and prefill:
+  // mapped, cpu, hybrid) flows through ColdWorkExecutor::dispatch and refuses unsupported mechanics explicitly.
+  auto run_gpu_moe = [&](const ColdWorkPlan& plan) {
     // Biases are indexed by experts, which the gathered copies' ids are not: such a layer reads its mapped pages
     const bool gather = ps.round && R >= 1 && R <= rv.b.gather_rows && f.mapped && !f.act.bias && !f.down_b &&
                         f.mapped->gather_for(R) && R * K <= E;
@@ -2971,9 +2974,9 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     // GEMM leaves the CPU's pairs out (a round of two or more rows filters them as a bank of every expert; one of a
     // row skips them), and its tiles do not serve the down GEMM, which takes every pair unless hybrid_down hands down
     // to the CPU too.
-    const bool hybrid = !gather && hybrid_round(ps, f, msc, cold_plan),
+    const bool hybrid = !gather && hybrid_round(ps, f, msc, plan),
                hybrid_q8 = hybrid && hybrid_q8_rows(ps, f.gate_up);
-    const bool hybrid_down = hybrid && hybrid_down_round(ps, f, msc, cold_plan);
+    const bool hybrid_down = hybrid && hybrid_down_round(ps, f, msc, plan);
     const bool need_mins = moe_q8_mins(gate) || (f.separate_gate_up && moe_q8_mins(f.up));
     const bool mins_ready = round_q8 || (pre_q8 && x_staged_moe_mins);
     if (hybrid_q8 && (!q8_in || (need_mins && !mins_ready)))
@@ -3071,6 +3074,19 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                then_norm ? NextNorm{na->norm.w, na->norm.offset, na->norm.eps} : NextNorm{}, down_q8_ready);
       if (then_norm) ps.res->normed = na;
     }
+  };
+  if (moe_offload) {
+    std::string dispatch_err;
+    if (!moe_offload->cold_executor().dispatch(
+            cold_item, f.mapped != nullptr, f.cold_gu != nullptr, can_mapped_prefill, can_beside,
+            [&] { f.mapped->owner->prefill(ps, f, msc, down_out, !f.post_conv && !f.body_only, fused); },
+            [&] { hybrid_experts(ps, f, msc, down_out, !f.post_conv && !f.body_only, fused); },
+            [&](const ColdWorkPlan& plan) { gathered_experts(ps, f, msc, down_out, fused, round_q8, plan); },
+            run_gpu_moe, [&] { run_gpu_moe(cold_plan); }, &dispatch_err)) {
+      throw std::runtime_error("cold_work_executor: " + dispatch_err);
+    }
+  } else {
+    run_gpu_moe(cold_plan);
   }
   if (f.post_conv) {
     if (fused && ps.round && R <= FLYX_MAX_ROWS && ps.res && rv.b.post_out && H <= 5120) {

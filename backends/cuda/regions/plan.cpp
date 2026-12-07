@@ -574,10 +574,18 @@ class ExpertNodeHold {
   ExpertNodeHold(const Pass& first, const flyx_node& n, const Block* b) {
     const auto* f = n.kind == FLYX_NODE_RUN && b ? std::get_if<MoeBlock>(b) : nullptr;
     if (!f || first.round) return;
-    if (f->mapped && first.rows >= f->mapped->stage_min_rows) {
+    const auto* offload = first.s->m->offload.get();
+    const ColdWorkPlan cold_plan =
+        offload ? offload->cold_executor().plan_work(ColdWorkItem{CpuWorkKind::cold_expert, f, first.rows, true})
+                : ColdWorkPlan{true, true, true, 255, f->mapped && first.rows >= f->mapped->stage_min_rows, true, nullptr};
+    if (!cold_plan.supported)
+      throw std::runtime_error(std::string("cold_work_executor: ") +
+                               (cold_plan.refusal ? cold_plan.refusal : "unsupported cold work"));
+    if (f->mapped && cold_plan.read_mapped_pages && cold_plan.stage_mapped_prefill &&
+        first.rows >= f->mapped->stage_min_rows) {
       mapped_ = f->mapped->owner;
       mapped_->hold_prefill(*f, first.v.L.st);
-    } else if (f->cold_gu && hybrid_hold_prefill(first, *f)) {
+    } else if (f->cold_gu && cold_plan.run_cpu_path && hybrid_hold_prefill(first, *f)) {
       ps_ = &first;
       cold_ = f;
     }
