@@ -449,71 +449,10 @@ double fast_stage_ram_bytes(const interfaces::WorkStage& st) {
   return st.bytes;
 }
 
-bool same_cpu_items_exact(const std::vector<interfaces::WorkStage::CpuWorkItem>& a,
-                          const std::vector<interfaces::WorkStage::CpuWorkItem>& b) {
-  if (a.size() != b.size()) return false;
-  for (size_t i = 0; i < a.size(); ++i) {
-    if (a[i].precision != b[i].precision || a[i].bytes != b[i].bytes || a[i].flops != b[i].flops) {
-      return false;
-    }
-  }
-  return true;
-}
-
-bool layer_work_stages_equal(const std::vector<interfaces::LayerWork>& a,
-                             const std::vector<interfaces::LayerWork>& b, bool check_work_values) {
-  if (a.size() != b.size()) return false;
-  for (size_t l = 0; l < a.size(); ++l) {
-    if (a[l].valid != b[l].valid || a[l].layer_index != b[l].layer_index ||
-        a[l].routing_counted_by != b[l].routing_counted_by ||
-        a[l].access_pattern_counted_by != b[l].access_pattern_counted_by ||
-        a[l].stages.size() != b[l].stages.size()) {
-      return false;
-    }
-    for (size_t s = 0; s < a[l].stages.size(); ++s) {
-      const auto& x = a[l].stages[s];
-      const auto& y = b[l].stages[s];
-      if (x.stage_id != y.stage_id || x.device != y.device || x.precision != y.precision ||
-          x.kernel != y.kernel || x.pinned_host != y.pinned_host || x.depends_on != y.depends_on ||
-          x.waits_for_prev_layer_gpu != y.waits_for_prev_layer_gpu ||
-          x.reads_prior_pass_kv != y.reads_prior_pass_kv ||
-          x.writes_kv_for_next_pass != y.writes_kv_for_next_pass ||
-          x.needs_copy_start != y.needs_copy_start || x.needs_sync != y.needs_sync ||
-          x.waits_for_weight_buffer != y.waits_for_weight_buffer ||
-          x.releases_weight_buffer != y.releases_weight_buffer ||
-          x.weight_buffer_slot != y.weight_buffer_slot || x.needs_host_bounce != y.needs_host_bounce ||
-          x.is_weight_upload_group != y.is_weight_upload_group ||
-          x.is_expert_hold_upload != y.is_expert_hold_upload || x.expert_hold_slot != y.expert_hold_slot ||
-          x.releases_expert_hold != y.releases_expert_hold ||
-          x.expert_hold_release_mask != y.expert_hold_release_mask ||
-          x.is_head_last_only != y.is_head_last_only || x.cpu_items.size() != y.cpu_items.size()) {
-        return false;
-      }
-      if (check_work_values) {
-        if (x.bytes != y.bytes || x.flops != y.flops || !same_cpu_items_exact(x.cpu_items, y.cpu_items)) {
-          return false;
-        }
-      }
-    }
-  }
-  return true;
-}
-
-bool work_stage_identical(const interfaces::WorkStage& x, const interfaces::WorkStage& y) {
-  return x.stage_id == y.stage_id && x.device == y.device && x.precision == y.precision &&
-         x.kernel == y.kernel && x.pinned_host == y.pinned_host && x.depends_on == y.depends_on &&
-         x.waits_for_weight_buffer == y.waits_for_weight_buffer &&
-         x.releases_weight_buffer == y.releases_weight_buffer && x.weight_buffer_slot == y.weight_buffer_slot &&
-         x.needs_host_bounce == y.needs_host_bounce && x.is_weight_upload_group == y.is_weight_upload_group &&
-         x.is_expert_hold_upload == y.is_expert_hold_upload && x.releases_expert_hold == y.releases_expert_hold &&
-         x.is_head_last_only == y.is_head_last_only && x.needs_copy_start == y.needs_copy_start &&
-         x.needs_sync == y.needs_sync && x.bytes == y.bytes && x.flops == y.flops &&
-         same_cpu_items_exact(x.cpu_items, y.cpu_items);
-}
-
 bool eval_fast_stage(const interfaces::WorkStage& st, const TimeSource& ts, const SpeedTable& speed,
                      int cpu_threads, int width, int p, RamContentionMode ram_mode, double& dur_out,
                      double& noise_out, bool& est_out) {
+  (void)ram_mode;
   using Device = interfaces::WorkStage::Device;
   const double w = stage_work(st);
   dur_out = 0.0;
@@ -530,8 +469,8 @@ bool eval_fast_stage(const interfaces::WorkStage& st, const TimeSource& ts, cons
     const StageBound sb = ts.stage_ms(st, w, cpu_threads, width, p, p + width, /*collect_basis=*/false);
     if (sb.ok) {
       if ((st.bytes > 0 || st.flops > 0 || !st.cpu_items.empty()) && !(sb.ms > 0)) return false;
-      if (ram_mode == RamContentionMode::conservative_serialized && st.device == Device::cpu &&
-          fast_stage_ram_bytes(st) > 0 && is_measured_transfer_rate(speed.shared_ram_bytes_per_ms)) {
+      if (st.device == Device::cpu && fast_stage_ram_bytes(st) > 0 &&
+          is_measured_transfer_rate(speed.shared_ram_bytes_per_ms)) {
         const double ram_floor = fast_stage_ram_bytes(st) / speed.shared_ram_bytes_per_ms.value;
         if (sb.ms < ram_floor - 1e-9) return false;
       }
@@ -617,672 +556,26 @@ bool eval_fast_stage(const interfaces::WorkStage& st, const TimeSource& ts, cons
   return true;
 }
 
-bool has_unpriceable_constant_stage(const std::vector<interfaces::LayerWork>& lw_a,
-                                    const std::vector<interfaces::LayerWork>& lw_mid,
-                                    const std::vector<interfaces::LayerWork>& lw_b, const TimeSource& ts,
-                                    const SpeedTable& speed, int cpu_threads, int width, int p_a,
-                                    RamContentionMode ram_mode, bool floor_non_once_only) {
-  if (lw_a.size() != lw_mid.size() || lw_a.size() != lw_b.size()) return false;
-  for (size_t l = 0; l < lw_a.size(); ++l) {
-    if (lw_a[l].stages.size() != lw_mid[l].stages.size() || lw_a[l].stages.size() != lw_b[l].stages.size()) {
-      continue;
-    }
-    for (size_t s = 0; s < lw_a[l].stages.size(); ++s) {
-      const auto& st = lw_a[l].stages[s];
-      if (floor_non_once_only && (st.is_head_last_only || st.is_weight_upload_group || st.is_expert_hold_upload)) {
-        continue;
-      }
-      if (!work_stage_identical(st, lw_mid[l].stages[s]) || !work_stage_identical(st, lw_b[l].stages[s])) {
-        continue;
-      }
-      double d = 0.0, ns = 0.0;
-      bool est = false;
-      if (!eval_fast_stage(st, ts, speed, cpu_threads, width, p_a, ram_mode, d, ns, est) || est) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-// Fast zero-alloc prebound single-pass evaluator for intervals [a, b] where all
-// varying stage bytes/flops are verified linear and no context breakpoints lie inside (a, b).
-struct FastSinglePassRunner {
-  struct Node {
-    interfaces::WorkStage stage;
-    int layer = 0;
-    int stage_idx = 0;
-    int seq = 0;
-    int assigned_slot = -1;
-    int device = 0;
-    bool is_last_subpass = true;
-    bool is_once_stage = false;
-    bool is_const = true;
-    int var_class = -1;
-    double const_dur = 0.0;
-    double const_noise = 0.0;
-    double ram_bytes = 0.0;
-  };
-  struct VarClass {
-    interfaces::WorkStage proto;
-    double flops_a = 0.0;
-    double flops_slope = 0.0;
-    double bytes_a = 0.0;
-    double bytes_slope = 0.0;
-    bool ok = false;
-    double dur = 0.0;
-    double noise = 0.0;
-    double ram_bytes = 0.0;
-    bool est = false;
-  };
-
-  int p_a = 0;
-  int width = 1;
-  int cpu_threads = 1;
-  int n_slots = 1;
-  int n_layers = 0;
-  bool vertical = false;
-  bool pure_single_gpu = false;
-  bool has_pcie_dev = false;
-  int num_active_devs = 0;
-  int active_devs[6] = {0, 0, 0, 0, 0, 0};
-  bool any_const_est = false;
-  bool const_ok = true;
-  double const_gpu_ms = 0.0;
-  double const_noise_ms = 0.0;
-  double const_dev_floor[6] = {0, 0, 0, 0, 0, 0};
-  uint8_t active_dev_mask = 0;
-  RamContentionMode ram_mode = RamContentionMode::conservative_serialized;
-  const ConcurrentRamProfile* ram_prof = nullptr;
-  const SpeedTable* speed = nullptr;
-  const TimeSource* ts = nullptr;
-
-  std::vector<Node> nodes;
-  std::vector<VarClass> var_classes;
-  std::vector<int> topo;
-  std::vector<int> pred_offsets;
-  std::vector<int> pred_edges;
-  std::vector<int> succ_offsets;
-  std::vector<int> succ_edges;
-
-  // Scratch vectors sized once for zero-alloc per-p evaluation:
-  std::vector<double> nom_dur;
-  std::vector<double> node_ram_bytes;
-  std::vector<double> rem_work;
-  std::vector<double> solo_rate;
-  std::vector<int> rem_indeg;
-  std::vector<double> starts;
-  std::vector<double> ends;
-  std::vector<double> pred_ready;
-  std::vector<double> slot_free;
-  std::vector<double> slot_uploaded;
-  std::vector<double> layer_gpu_end;
-  std::vector<std::vector<int>> ready_q;
-
-  bool init_floor(const std::vector<interfaces::LayerWork>& lw_a, const std::vector<interfaces::LayerWork>& lw_b,
-                  int interval_a, int interval_b, int w, int cpu_t, const TimeSource& time_src) {
-    p_a = interval_a;
-    width = w;
-    cpu_threads = cpu_t;
-    n_layers = int(lw_a.size());
-    ts = &time_src;
-    speed = time_src.speed();
-    if (!speed) return false;
-    ram_prof = nullptr;
-    ram_mode = has_healthy_concurrent_ram(speed, cpu_threads) ? RamContentionMode::joint_measured_rates
-                                                              : RamContentionMode::conservative_serialized;
-    nodes.clear();
-    var_classes.clear();
-    const double span = double(std::max(1, interval_b - interval_a));
-    any_const_est = false;
-    const_ok = true;
-    const_gpu_ms = 0.0;
-    const_noise_ms = 0.0;
-    for (int d = 0; d < 6; ++d) const_dev_floor[d] = 0.0;
-    active_dev_mask = 0;
-    pure_single_gpu = false;
-
-    for (size_t l = 0; l < lw_a.size(); ++l) {
-      if (lw_a[l].stages.size() != lw_b[l].stages.size()) return false;
-      for (size_t s = 0; s < lw_a[l].stages.size(); ++s) {
-        const auto& st_a = lw_a[l].stages[s];
-        const auto& st_b = lw_b[l].stages[s];
-        if (st_a.is_head_last_only || st_a.is_weight_upload_group || st_a.is_expert_hold_upload) continue;
-        Node nd;
-        nd.stage = st_a;
-        nd.layer = int(l);
-        nd.stage_idx = int(s);
-        nd.device = static_cast<int>(st_a.device);
-        nd.is_once_stage = false;
-        if (nd.device >= 0 && nd.device < 6) active_dev_mask |= uint8_t(1u << nd.device);
-        if (st_a.flops == st_b.flops && st_a.bytes == st_b.bytes &&
-            same_cpu_items_exact(st_a.cpu_items, st_b.cpu_items)) {
-          nd.is_const = true;
-          bool est = false;
-          if (!eval_fast_stage(st_a, *ts, *speed, cpu_threads, width, p_a, ram_mode, nd.const_dur, nd.const_noise,
-                               est)) {
-            const_ok = false;
-            return true;
-          }
-          if (est) any_const_est = true;
-          if (nd.device >= 0 && nd.device < 6) const_dev_floor[nd.device] += nd.const_dur;
-        } else {
-          if (!same_cpu_items_exact(st_a.cpu_items, st_b.cpu_items)) return false;
-          nd.is_const = false;
-          const double f_slope = (st_b.flops - st_a.flops) / span;
-          const double b_slope = (st_b.bytes - st_a.bytes) / span;
-          int found_vc = -1;
-          for (size_t c = 0; c < var_classes.size(); ++c) {
-            const auto& vc = var_classes[c];
-            if (vc.proto.stage_id == st_a.stage_id && vc.proto.device == st_a.device &&
-                vc.proto.precision == st_a.precision && vc.proto.kernel == st_a.kernel &&
-                vc.proto.pinned_host == st_a.pinned_host && vc.proto.needs_copy_start == st_a.needs_copy_start &&
-                vc.proto.needs_sync == st_a.needs_sync && vc.proto.dims == st_a.dims &&
-                vc.flops_a == st_a.flops && vc.flops_slope == f_slope && vc.bytes_a == st_a.bytes &&
-                vc.bytes_slope == b_slope && same_cpu_items_exact(vc.proto.cpu_items, st_a.cpu_items)) {
-              found_vc = int(c);
-              break;
-            }
-          }
-          if (found_vc < 0) {
-            found_vc = int(var_classes.size());
-            VarClass vc;
-            vc.proto = st_a;
-            vc.flops_a = st_a.flops;
-            vc.flops_slope = f_slope;
-            vc.bytes_a = st_a.bytes;
-            vc.bytes_slope = b_slope;
-            var_classes.push_back(std::move(vc));
-          }
-          nd.var_class = found_vc;
-        }
-        nodes.push_back(std::move(nd));
-      }
-    }
-    return true;
-  }
-
-  bool init(const ScheduleScratch& sc_a, const std::vector<interfaces::LayerWork>& lw_a,
-            const std::vector<interfaces::LayerWork>& lw_b, int interval_a, int interval_b, int w,
-            bool vert, int cpu_t, const TimeSource& time_src, bool floor_mode) {
-    using Device = interfaces::WorkStage::Device;
-    p_a = interval_a;
-    width = w;
-    cpu_threads = cpu_t;
-    n_layers = int(lw_a.size());
-    vertical = vert;
-    ts = &time_src;
-    speed = time_src.speed();
-    if (!speed) return false;
-    const size_t N = sc_a.items.size();
-    if (N == 0 || sc_a.topo.size() != N) return false;
-    if (!sc_a.blocks.empty()) return false;
-
-    bool any_pageable = false;
-    for (const auto& lw : lw_a) {
-      for (const auto& st : lw.stages) {
-        if (fast_stage_uses_ram(st.device) && !st.pinned_host) any_pageable = true;
-      }
-    }
-    const HostMemoryClass hmc = any_pageable ? HostMemoryClass::pageable : HostMemoryClass::pinned;
-    ram_prof = fast_find_concurrent_ram_profile(*speed, cpu_threads, hmc);
-    const bool has_shared = is_measured_transfer_rate(speed->shared_ram_bytes_per_ms);
-    ram_mode = ram_prof != nullptr
-                   ? RamContentionMode::joint_measured_rates
-                   : (has_shared ? RamContentionMode::aggregate_bandwidth_cap
-                                 : RamContentionMode::conservative_serialized);
-    if (!floor_mode && ram_mode == RamContentionMode::aggregate_bandwidth_cap) return false;
-
-    n_slots = int(std::max<size_t>(1, sc_a.slot_free.size()));
-    nodes.clear();
-    nodes.resize(N);
-    var_classes.clear();
-    topo = sc_a.topo;
-    pred_offsets = sc_a.pred_offsets;
-    pred_edges = sc_a.pred_edges;
-    succ_offsets = sc_a.succ_offsets;
-    succ_edges = sc_a.succ_edges;
-
-    const double span = double(std::max(1, interval_b - interval_a));
-    any_const_est = false;
-    const_ok = true;
-    const_gpu_ms = 0.0;
-    const_noise_ms = 0.0;
-    for (int d = 0; d < 6; ++d) const_dev_floor[d] = 0.0;
-    active_dev_mask = 0;
-
-    bool only_gpu = true;
-    for (size_t i = 0; i < N; ++i) {
-      const auto& it = sc_a.items[i];
-      if (it.layer < 0 || size_t(it.layer) >= lw_a.size() || it.stage_idx < 0 ||
-          size_t(it.stage_idx) >= lw_a[size_t(it.layer)].stages.size()) {
-        return false;
-      }
-      const auto& st_a = lw_a[size_t(it.layer)].stages[size_t(it.stage_idx)];
-      const auto& st_b = lw_b[size_t(it.layer)].stages[size_t(it.stage_idx)];
-      Node& nd = nodes[i];
-      nd.stage = st_a;
-      nd.layer = it.layer;
-      nd.stage_idx = it.stage_idx;
-      nd.seq = it.seq;
-      nd.assigned_slot = it.assigned_slot;
-      nd.device = static_cast<int>(st_a.device);
-      nd.is_last_subpass = it.is_last_subpass_in_group;
-      nd.is_once_stage = st_a.is_head_last_only || st_a.is_weight_upload_group || st_a.is_expert_hold_upload;
-      nd.ram_bytes = fast_stage_uses_ram(st_a.device) ? fast_stage_ram_bytes(st_a) : 0.0;
-      if (nd.device != static_cast<int>(Device::gpu) || st_a.waits_for_weight_buffer ||
-          st_a.is_expert_hold_upload || st_a.needs_host_bounce) {
-        only_gpu = false;
-      }
-      if (!floor_mode || !nd.is_once_stage) {
-        if (nd.device >= 0 && nd.device < 6) active_dev_mask |= uint8_t(1u << nd.device);
-      }
-
-      if (floor_mode && nd.is_once_stage) {
-        nd.is_const = true;
-        nd.const_dur = 0.0;
-        nd.const_noise = 0.0;
-        continue;
-      }
-
-      if (st_a.flops == st_b.flops && st_a.bytes == st_b.bytes && same_cpu_items_exact(st_a.cpu_items, st_b.cpu_items)) {
-        nd.is_const = true;
-        bool est = false;
-        if (!eval_fast_stage(st_a, *ts, *speed, cpu_threads, width, p_a, ram_mode, nd.const_dur, nd.const_noise,
-                             est)) {
-          const_ok = false;
-          return true;
-        }
-        if (est) any_const_est = true;
-        if (nd.device == static_cast<int>(Device::gpu)) const_gpu_ms += nd.const_dur;
-        const_noise_ms += nd.const_noise;
-        if (!floor_mode || !nd.is_once_stage) {
-          if (nd.device >= 0 && nd.device < 6) const_dev_floor[nd.device] += nd.const_dur;
-        }
-      } else {
-        if (!same_cpu_items_exact(st_a.cpu_items, st_b.cpu_items)) return false;
-        nd.is_const = false;
-        const double f_slope = (st_b.flops - st_a.flops) / span;
-        const double b_slope = (st_b.bytes - st_a.bytes) / span;
-        int found_vc = -1;
-        for (size_t c = 0; c < var_classes.size(); ++c) {
-          const auto& vc = var_classes[c];
-          if (vc.proto.stage_id == st_a.stage_id && vc.proto.device == st_a.device &&
-              vc.proto.precision == st_a.precision && vc.proto.kernel == st_a.kernel &&
-              vc.proto.pinned_host == st_a.pinned_host && vc.proto.needs_copy_start == st_a.needs_copy_start &&
-              vc.proto.needs_sync == st_a.needs_sync && vc.proto.dims == st_a.dims &&
-              vc.flops_a == st_a.flops && vc.flops_slope == f_slope && vc.bytes_a == st_a.bytes &&
-              vc.bytes_slope == b_slope) {
-            found_vc = int(c);
-            break;
-          }
-        }
-        if (found_vc < 0) {
-          found_vc = int(var_classes.size());
-          VarClass vc;
-          vc.proto = st_a;
-          vc.flops_a = st_a.flops;
-          vc.flops_slope = f_slope;
-          vc.bytes_a = st_a.bytes;
-          vc.bytes_slope = b_slope;
-          var_classes.push_back(std::move(vc));
-        }
-        nd.var_class = found_vc;
-      }
-    }
-
-    pure_single_gpu = only_gpu && !floor_mode;
-    num_active_devs = 0;
-    for (int d = 0; d < 6; ++d) {
-      if (active_dev_mask & uint8_t(1u << d)) active_devs[num_active_devs++] = d;
-    }
-    has_pcie_dev = (active_dev_mask & (uint8_t(1u << static_cast<int>(Device::pcie_h2d)) |
-                                       uint8_t(1u << static_cast<int>(Device::pcie_d2h)))) != 0;
-    nom_dur.assign(N, 0.0);
-    node_ram_bytes.assign(N, 0.0);
-    rem_work.assign(N, 0.0);
-    solo_rate.assign(N, 1.0);
-    rem_indeg.assign(N, 0);
-    starts.assign(N, 0.0);
-    ends.assign(N, 0.0);
-    pred_ready.assign(N, 0.0);
-    slot_free.assign(size_t(n_slots), 0.0);
-    slot_uploaded.assign(size_t(n_slots), 0.0);
-    layer_gpu_end.assign(size_t(std::max(1, n_layers)), 0.0);
-    ready_q.resize(6);
-    for (int d = 0; d < 6; ++d) ready_q[size_t(d)].reserve(N);
-    return true;
-  }
-
-  bool eval_point(int p, double& ms_out, double& noise_out, bool& est_out, double* dev_floor_out = nullptr) {
-    using Device = interfaces::WorkStage::Device;
-    if (!const_ok) return false;
-    const double dp = double(p - p_a);
-    est_out = any_const_est;
-    double var_noise = 0.0;
-    double var_gpu = 0.0;
-    if (dev_floor_out) {
-      for (int d = 0; d < 6; ++d) dev_floor_out[d] = const_dev_floor[d];
-    }
-    for (auto& vc : var_classes) {
-      vc.proto.flops = vc.flops_a + dp * vc.flops_slope;
-      vc.proto.bytes = vc.bytes_a + dp * vc.bytes_slope;
-      vc.ram_bytes = fast_stage_uses_ram(vc.proto.device) ? fast_stage_ram_bytes(vc.proto) : 0.0;
-      vc.est = false;
-      vc.ok = eval_fast_stage(vc.proto, *ts, *speed, cpu_threads, width, p, ram_mode, vc.dur, vc.noise, vc.est);
-      if (!vc.ok) return false;
-      if (vc.est) est_out = true;
-    }
-
-    if (dev_floor_out) {
-      for (const auto& nd : nodes) {
-        if (nd.is_const || nd.is_once_stage) continue;
-        const auto& vc = var_classes[size_t(nd.var_class)];
-        if (nd.device >= 0 && nd.device < 6) dev_floor_out[nd.device] += vc.dur;
-      }
-      ms_out = 0.0;
-      for (int d = 0; d < 6; ++d) ms_out = std::max(ms_out, dev_floor_out[d]);
-      noise_out = 0.0;
-      return true;
-    }
-
-    if (pure_single_gpu) {
-      for (const auto& nd : nodes) {
-        if (!nd.is_const) {
-          const auto& vc = var_classes[size_t(nd.var_class)];
-          var_gpu += vc.dur;
-          var_noise += vc.noise;
-        }
-      }
-      ms_out = const_gpu_ms + var_gpu;
-      noise_out = const_noise_ms + var_noise;
-      return true;
-    }
-
-    const size_t N = nodes.size();
-    for (size_t i = 0; i < N; ++i) {
-      const auto& nd = nodes[i];
-      const double dur = nd.is_const ? nd.const_dur : var_classes[size_t(nd.var_class)].dur;
-      const double rb = nd.is_const ? nd.ram_bytes : var_classes[size_t(nd.var_class)].ram_bytes;
-      if (!nd.is_const) var_noise += var_classes[size_t(nd.var_class)].noise;
-      nom_dur[i] = dur;
-      node_ram_bytes[i] = rb;
-      if (ram_mode == RamContentionMode::joint_measured_rates) {
-        if (fast_stage_uses_ram(nd.stage.device) && rb > 0.0 && dur > 0.0) {
-          rem_work[i] = rb;
-          solo_rate[i] = rb / dur;
-        } else {
-          rem_work[i] = dur;
-          solo_rate[i] = 1.0;
-        }
-      }
-    }
-    noise_out = const_noise_ms + var_noise;
-
-    std::fill(slot_free.begin(), slot_free.end(), 0.0);
-    std::fill(slot_uploaded.begin(), slot_uploaded.end(), 0.0);
-    double expert_slot_free[3] = {0.0, 0.0, 0.0};
-
-    if (ram_mode != RamContentionMode::joint_measured_rates) {
-      // Conservative serialized single-pass topological DP (zero heap allocs).
-      std::fill(layer_gpu_end.begin(), layer_gpu_end.end(), 0.0);
-      double dev_t[6] = {0, 0, 0, 0, 0, 0};
-      double t_ram = 0.0;
-      double finish = 0.0;
-      for (int n : topo) {
-        const auto& nd = nodes[size_t(n)];
-        const auto& st = nd.stage;
-        const bool uses_ram = fast_stage_uses_ram(st.device);
-        double start = uses_ram ? t_ram : dev_t[nd.device];
-        for (int k = pred_offsets[size_t(n)]; k < pred_offsets[size_t(n) + 1]; ++k) {
-          start = std::max(start, ends[size_t(pred_edges[size_t(k)])]);
-        }
-        if (st.waits_for_prev_layer_gpu && nd.layer > 0) {
-          start = std::max(start, layer_gpu_end[size_t(nd.layer - 1)]);
-        }
-        auto resolve_slot = [](const Node& node, size_t cap) -> size_t {
-          if (node.assigned_slot >= 0) return size_t(node.assigned_slot) % cap;
-          if (node.stage.weight_buffer_slot >= 0) return size_t(node.stage.weight_buffer_slot) % cap;
-          return 0u;
-        };
-        if (st.needs_host_bounce && st.device == Device::host_ram_stage && !slot_uploaded.empty()) {
-          const size_t sl = resolve_slot(nd, slot_uploaded.size());
-          start = std::max(start, slot_uploaded[sl]);
-        }
-        if (st.waits_for_weight_buffer && !slot_free.empty()) {
-          const size_t sl = resolve_slot(nd, slot_free.size());
-          start = std::max(start, slot_free[sl]);
-          if (st.needs_host_bounce) start = std::max(start, slot_uploaded[sl]);
-        }
-        if (st.is_expert_hold_upload && st.expert_hold_slot >= 0 && st.expert_hold_slot < 3) {
-          start = std::max(start, expert_slot_free[st.expert_hold_slot]);
-        }
-        const double end = start + nom_dur[size_t(n)];
-        ends[size_t(n)] = end;
-        finish = std::max(finish, end);
-        if (st.waits_for_weight_buffer && !slot_uploaded.empty()) {
-          const size_t sl = resolve_slot(nd, slot_uploaded.size());
-          slot_uploaded[sl] = std::max(slot_uploaded[sl], end);
-        } else {
-          if (nd.device == static_cast<int>(Device::gpu) && nd.layer >= 0 && size_t(nd.layer) < layer_gpu_end.size()) {
-            layer_gpu_end[size_t(nd.layer)] = std::max(layer_gpu_end[size_t(nd.layer)], end);
-          }
-          if (st.releases_weight_buffer && nd.is_last_subpass && !slot_free.empty()) {
-            const size_t sl = resolve_slot(nd, slot_free.size());
-            slot_free[sl] = std::max(slot_free[sl], end);
-          }
-          if (st.releases_expert_hold && nd.is_last_subpass) {
-            for (int b = 0; b < 3; ++b) {
-              if (st.expert_hold_release_mask & (1u << b)) expert_slot_free[b] = std::max(expert_slot_free[b], end);
-            }
-          }
-        }
-        if (uses_ram) t_ram = end;
-        else dev_t[nd.device] = end;
-      }
-      ms_out = finish;
-      return true;
-    }
-
-    // Joint measured RAM contention rates discrete-event simulation (mirrors Scheduler::schedule 100%).
-    const auto& prof = *ram_prof;
-    for (int di = 0; di < num_active_devs; ++di) ready_q[size_t(active_devs[di])].clear();
-    std::fill(pred_ready.begin(), pred_ready.end(), 0.0);
-    int active[6] = {-1, -1, -1, -1, -1, -1};
-    double dev_ready_t[6] = {0, 0, 0, 0, 0, 0};
-    for (size_t i = 0; i < N; ++i) {
-      rem_indeg[i] = pred_offsets[i + 1] - pred_offsets[i];
-      if (rem_indeg[i] == 0) ready_q[size_t(nodes[i].device)].push_back(int(i));
-    }
-    auto resolve_slot_idx = [](const Node& node, size_t cap) -> size_t {
-      if (node.assigned_slot >= 0) return size_t(node.assigned_slot) % cap;
-      if (node.stage.weight_buffer_slot >= 0) return size_t(node.stage.weight_buffer_slot) % cap;
-      return 0u;
-    };
-    auto node_release_t = [&](int idx) -> double {
-      const auto& nd = nodes[size_t(idx)];
-      const auto& st = nd.stage;
-      double r = std::max(dev_ready_t[nd.device], pred_ready[size_t(idx)]);
-      if (st.waits_for_weight_buffer && !slot_free.empty()) {
-        const size_t sl = resolve_slot_idx(nd, slot_free.size());
-        r = std::max(r, slot_free[sl]);
-        if (st.needs_host_bounce && sl < slot_uploaded.size()) r = std::max(r, slot_uploaded[sl]);
-      }
-      if (st.is_expert_hold_upload && st.expert_hold_slot >= 0 && st.expert_hold_slot < 3) {
-        r = std::max(r, expert_slot_free[st.expert_hold_slot]);
-      }
-      return r;
-    };
-    auto complete_node = [&](int idx, double end_t) {
-      const auto& nd = nodes[size_t(idx)];
-      const auto& st = nd.stage;
-      ends[size_t(idx)] = end_t;
-      dev_ready_t[nd.device] = std::max(dev_ready_t[nd.device], end_t);
-      if (st.waits_for_weight_buffer && !slot_uploaded.empty()) {
-        const size_t sl = resolve_slot_idx(nd, slot_uploaded.size());
-        slot_uploaded[sl] = std::max(slot_uploaded[sl], end_t);
-      }
-      if (st.releases_weight_buffer && nd.is_last_subpass && !slot_free.empty()) {
-        const size_t sl = resolve_slot_idx(nd, slot_free.size());
-        slot_free[sl] = std::max(slot_free[sl], end_t);
-      }
-      if (st.releases_expert_hold && nd.is_last_subpass) {
-        for (int b = 0; b < 3; ++b) {
-          if (st.expert_hold_release_mask & (1u << b)) expert_slot_free[b] = std::max(expert_slot_free[b], end_t);
-        }
-      }
-      for (int k = succ_offsets[size_t(idx)]; k < succ_offsets[size_t(idx) + 1]; ++k) {
-        const int v = succ_edges[size_t(k)];
-        if (end_t > pred_ready[size_t(v)]) pred_ready[size_t(v)] = end_t;
-        if (--rem_indeg[size_t(v)] == 0) ready_q[size_t(nodes[size_t(v)].device)].push_back(v);
-      }
-    };
-
-    double t = 0.0;
-    size_t completed = 0;
-    while (completed < N) {
-      double next_rel = std::numeric_limits<double>::infinity();
-      bool started_any_zero = true;
-      while (started_any_zero) {
-        started_any_zero = false;
-        next_rel = std::numeric_limits<double>::infinity();
-        for (int di = 0; di < num_active_devs; ++di) {
-          const int d = active_devs[di];
-          if (active[d] >= 0 || ready_q[size_t(d)].empty()) continue;
-          auto& rq = ready_q[size_t(d)];
-          size_t best_pos = 0;
-          double best_r = node_release_t(rq[0]);
-          int best_seq = nodes[size_t(rq[0])].seq;
-          for (size_t q = 1; q < rq.size(); ++q) {
-            const int cand = rq[q];
-            const double cr = node_release_t(cand);
-            const int cseq = nodes[size_t(cand)].seq;
-            if (cr < best_r - 1e-12 || (std::fabs(cr - best_r) <= 1e-12 && cseq < best_seq)) {
-              best_pos = q;
-              best_r = cr;
-              best_seq = cseq;
-            }
-          }
-          if (best_r <= t + 1e-12) {
-            const int u = rq[best_pos];
-            rq[best_pos] = rq.back();
-            rq.pop_back();
-            starts[size_t(u)] = t;
-            if (rem_work[size_t(u)] <= 1e-12) {
-              complete_node(u, t);
-              ++completed;
-              started_any_zero = true;
-            } else {
-              active[d] = u;
-            }
-          } else {
-            next_rel = std::min(next_rel, best_r);
-          }
-        }
-      }
-      if (completed >= N) break;
-      const bool cpu_on = has_pcie_dev && (active[static_cast<int>(Device::cpu)] >= 0);
-      const bool h2d_on = has_pcie_dev && (active[static_cast<int>(Device::pcie_h2d)] >= 0);
-      const bool d2h_on = has_pcie_dev && (active[static_cast<int>(Device::pcie_d2h)] >= 0);
-      bool any_active = false;
-      double eff_rate[6] = {1, 1, 1, 1, 1, 1};
-      double min_dt = std::isfinite(next_rel) ? std::max(0.0, next_rel - t) : std::numeric_limits<double>::infinity();
-      for (int di = 0; di < num_active_devs; ++di) {
-        const int d = active_devs[di];
-        const int u = active[d];
-        if (u < 0) continue;
-        any_active = true;
-        double rate = solo_rate[size_t(u)];
-        if (has_pcie_dev) {
-          const double u_rb = node_ram_bytes[size_t(u)];
-          const bool has_bytes = u_rb > 0.0 && nom_dur[size_t(u)] > 0.0;
-          if (d == static_cast<int>(Device::cpu) && (h2d_on || d2h_on)) {
-            if (has_bytes && prof.concurrent_cpu_bytes_per_ms > 0.0) {
-              rate = std::min(rate, prof.concurrent_cpu_bytes_per_ms);
-            } else if (!has_bytes && prof.cpu_solo_bytes_per_ms > 0.0 && prof.concurrent_cpu_bytes_per_ms > 0.0) {
-              rate = std::min(1.0, prof.concurrent_cpu_bytes_per_ms / prof.cpu_solo_bytes_per_ms);
-            }
-          } else if (d == static_cast<int>(Device::pcie_h2d)) {
-            if (cpu_on && prof.concurrent_dma_h2d_bytes_per_ms > 0.0) {
-              rate = has_bytes ? std::min(rate, prof.concurrent_dma_h2d_bytes_per_ms)
-                               : (prof.dma_h2d_solo_bytes_per_ms > 0.0
-                                      ? std::min(rate, prof.concurrent_dma_h2d_bytes_per_ms / prof.dma_h2d_solo_bytes_per_ms)
-                                      : rate);
-            }
-            if (d2h_on && prof.concurrent_h2d_with_d2h_bytes_per_ms > 0.0) {
-              rate = has_bytes
-                         ? std::min(rate, prof.concurrent_h2d_with_d2h_bytes_per_ms)
-                         : (prof.dma_h2d_solo_bytes_per_ms > 0.0
-                                ? std::min(rate, prof.concurrent_h2d_with_d2h_bytes_per_ms / prof.dma_h2d_solo_bytes_per_ms)
-                                : rate);
-            }
-          } else if (d == static_cast<int>(Device::pcie_d2h)) {
-            if (cpu_on && prof.concurrent_dma_d2h_bytes_per_ms > 0.0) {
-              rate = has_bytes ? std::min(rate, prof.concurrent_dma_d2h_bytes_per_ms)
-                               : (prof.dma_d2h_solo_bytes_per_ms > 0.0
-                                      ? std::min(rate, prof.concurrent_dma_d2h_bytes_per_ms / prof.dma_d2h_solo_bytes_per_ms)
-                                      : rate);
-            }
-            if (h2d_on && prof.concurrent_d2h_with_h2d_bytes_per_ms > 0.0) {
-              rate = has_bytes
-                         ? std::min(rate, prof.concurrent_d2h_with_h2d_bytes_per_ms)
-                         : (prof.dma_d2h_solo_bytes_per_ms > 0.0
-                                ? std::min(rate, prof.concurrent_d2h_with_h2d_bytes_per_ms / prof.dma_d2h_solo_bytes_per_ms)
-                                : rate);
-            }
-          }
-          if (!(rate > 0.0)) rate = solo_rate[size_t(u)];
-        }
-        eff_rate[d] = rate;
-        min_dt = std::min(min_dt, rem_work[size_t(u)] / rate);
-      }
-      if (!any_active) {
-        if (!std::isfinite(next_rel)) return false;
-        t = next_rel;
-        continue;
-      }
-      t += min_dt;
-      for (int di = 0; di < num_active_devs; ++di) {
-        const int d = active_devs[di];
-        const int u = active[d];
-        if (u < 0) continue;
-        rem_work[size_t(u)] -= eff_rate[d] * min_dt;
-        const double u_rb = node_ram_bytes[size_t(u)];
-        if (rem_work[size_t(u)] <=
-            1e-9 * std::max(1.0, u_rb > 0.0 ? u_rb : nom_dur[size_t(u)])) {
-          active[d] = -1;
-          complete_node(u, t);
-          ++completed;
-        }
-      }
-    }
-    double finish = 0.0;
-    for (size_t i = 0; i < N; ++i) finish = std::max(finish, ends[i]);
-    ms_out = finish;
-    return true;
-  }
-};
-
 // Populates ResiduePrefixTable OR CoupledFloorPrefix across [0..max_p] using
-// exact reference pricing, constant-interval fast fill, unpriceable constant-stage
-// short-circuits, and zero-alloc prebound interval runners.
+// point-by-point PassPricer evaluation whenever layer_work is an arbitrary
+// callback (never interpolating unproven interior workloads or missing
+// fixed_context_pos points).
 void populate_prefix_intervals(
     const OffloadPlan& plan, const QuotedCandidate* quote,
     std::span<const interfaces::LayerPlacementInput> layer_inputs, const std::string& pkey,
     const PassPricer& pricer, int width, int max_p, const std::vector<std::pair<int, int>>& intervals,
     const std::function<bool(int, int)>& is_straddling, PassPricerScratch& scratch, bool floor_mode,
     ResiduePrefixTable* rp_out, CoupledFloorPrefix* fp_out) {
+  (void)intervals;
+  (void)is_straddling;
   const TimeSource& ts = pricer.time_source();
   const SpeedTable* spd = ts.speed();
   const int cpu_t = pricer.baked().cpu_threads;
-  const bool vertical = (plan.order == interfaces::PrefillOrder::layer_by_layer);
   const WorkPhase wphase = (width <= FLYX_MAX_ROWS) ? WorkPhase::decode : WorkPhase::prefill;
-  const bool has_blk_m = pricer.has_measured_blocks_for(pkey);
 
   // Per-point dense workspace [0..max_p] before deciding unpriceable vector allocation:
   const size_t n_pts = size_t(max_p + 1);
   std::vector<uint8_t> pt_ok(n_pts, 0);
-  std::vector<uint8_t> pt_written(n_pts, 0);
   std::vector<double> pt_ms(floor_mode ? 0 : n_pts, 0.0);
   std::vector<double> pt_noise(floor_mode ? 0 : n_pts, 0.0);
   std::array<std::vector<double>, 6> pt_dev;
@@ -1290,23 +583,6 @@ void populate_prefix_intervals(
     for (int d = 0; d < 6; ++d) pt_dev[size_t(d)].assign(n_pts, 0.0);
   }
   uint8_t used_dev_mask = 0;
-
-  std::vector<interfaces::LayerWork> lw_a, lw_q3, lw_mid, lw_b;
-  FastSinglePassRunner runner;
-
-  auto copy_per_pass_work = [&](std::vector<interfaces::LayerWork>& dst) {
-    if (!scratch.per_pass_work.empty() && scratch.per_pass_work[0].size() == layer_inputs.size()) {
-      for (const auto& lw : scratch.per_pass_work[0]) {
-        if (!lw.valid) {
-          dst.clear();
-          return;
-        }
-      }
-      dst = scratch.per_pass_work[0];
-    } else {
-      dst.clear();
-    }
-  };
 
   auto resolve_ram_mode = [&](const std::vector<interfaces::LayerWork>& lws) -> RamContentionMode {
     if (!spd) return RamContentionMode::conservative_serialized;
@@ -1367,195 +643,22 @@ void populate_prefix_intervals(
     return !est;
   };
 
-  auto set_point = [&](int p, bool ok, double ms, double ns, const double* dev_o) {
-    pt_written[size_t(p)] = 1;
-    pt_ok[size_t(p)] = ok ? 1 : 0;
+  for (int p = 0; p <= max_p; ++p) {
+    double m_p = 0.0, n_p = 0.0, d_p[6] = {0, 0, 0, 0, 0, 0};
+    const bool r_ok = eval_ref(p, m_p, n_p, d_p);
+    pt_ok[size_t(p)] = r_ok ? 1 : 0;
     if (!floor_mode) {
-      if (ok) {
-        pt_ms[size_t(p)] = ms;
-        pt_noise[size_t(p)] = ns;
+      if (r_ok) {
+        pt_ms[size_t(p)] = m_p;
+        pt_noise[size_t(p)] = n_p;
       }
-    } else if (ok && dev_o) {
+    } else if (r_ok) {
       for (int d = 0; d < 6; ++d) {
-        if (dev_o[d] > 0.0) {
-          pt_dev[size_t(d)][size_t(p)] = dev_o[d];
+        if (d_p[d] > 0.0) {
+          pt_dev[size_t(d)][size_t(p)] = d_p[d];
           used_dev_mask |= uint8_t(1u << d);
         }
       }
-    }
-  };
-
-  for (const auto& [a, b] : intervals) {
-    if (a > b) continue;
-    double ms_a = 0.0, ns_a = 0.0, dev_a[6] = {0, 0, 0, 0, 0, 0};
-    const bool ok_a = eval_ref(a, ms_a, ns_a, dev_a);
-    set_point(a, ok_a, ms_a, ns_a, dev_a);
-    if (a == b) continue;
-    if (b == a + 1) {
-      double ms_b = 0.0, ns_b = 0.0, dev_b[6] = {0, 0, 0, 0, 0, 0};
-      const bool ok_b = eval_ref(b, ms_b, ns_b, dev_b);
-      set_point(b, ok_b, ms_b, ns_b, dev_b);
-      continue;
-    }
-
-    copy_per_pass_work(lw_a);
-
-    const int mid = a + (b - a + 1) / 2;
-    const int q3 = (b - a >= 3) ? (a + (b - a) / 3) : mid;
-    double ms_b = 0.0, ns_b = 0.0, dev_b[6] = {0, 0, 0, 0, 0, 0};
-    const bool ok_b = eval_ref(b, ms_b, ns_b, dev_b);
-    copy_per_pass_work(lw_b);
-
-    double ms_m = 0.0, ns_m = 0.0, dev_m[6] = {0, 0, 0, 0, 0, 0};
-    const bool ok_m = eval_ref(mid, ms_m, ns_m, dev_m);
-    copy_per_pass_work(lw_mid);
-
-    set_point(mid, ok_m, ms_m, ns_m, dev_m);
-    set_point(b, ok_b, ms_b, ns_b, dev_b);
-
-    // 1. Exact constant interval fill (e.g. Qwen4 [2049, 32783], unpriceable runs).
-    // Never bypass measured_block_ms overrides that may cover interior points.
-    const bool strad = is_straddling(a, b);
-    if (!strad && !has_blk_m && ok_a == ok_m && ok_a == ok_b && !lw_a.empty() &&
-        layer_work_stages_equal(lw_a, lw_mid, true) && layer_work_stages_equal(lw_mid, lw_b, true)) {
-      bool values_eq = true;
-      if (ok_a) {
-        if (!floor_mode) {
-          values_eq = std::fabs(ms_a - ms_m) <= 1e-12 && std::fabs(ms_a - ms_b) <= 1e-12 &&
-                      std::fabs(ns_a - ns_m) <= 1e-12 && std::fabs(ns_a - ns_b) <= 1e-12;
-        } else {
-          for (int d = 0; d < 6 && values_eq; ++d) {
-            if (std::fabs(dev_a[d] - dev_m[d]) > 1e-12 || std::fabs(dev_a[d] - dev_b[d]) > 1e-12) values_eq = false;
-          }
-        }
-      }
-      if (values_eq) {
-        for (int p = a + 1; p < b; ++p) {
-          if (!pt_written[size_t(p)]) set_point(p, ok_a, ms_a, ns_a, dev_a);
-        }
-        continue;
-      }
-    }
-
-    // 2. Constant-stage unpriceable proof across entire interval [a, b].
-    if (!has_blk_m && !ok_a && !ok_m && !ok_b && spd && lw_a.size() == layer_inputs.size()) {
-      const RamContentionMode rm = resolve_ram_mode(lw_a);
-      if (has_unpriceable_constant_stage(lw_a, lw_mid, lw_b, ts, *spd, cpu_t, width, a, rm, floor_mode)) {
-        for (int p = a + 1; p < b; ++p) {
-          if (!pt_written[size_t(p)]) {
-            pt_ok[size_t(p)] = 0;
-            pt_written[size_t(p)] = 1;
-          }
-        }
-        continue;
-      }
-    }
-
-    // 3. Fast prebound interval runner whenever graph topology is fixed, not straddling,
-    //    no block overrides apply, and all varying stage flops/bytes/RAM-bytes are
-    //    verified strictly affine across (a, q3, mid, b).
-    bool use_runner = !strad && (spd != nullptr) && !has_blk_m && !lw_a.empty() &&
-                      layer_work_stages_equal(lw_a, lw_mid, false) && layer_work_stages_equal(lw_mid, lw_b, false);
-    if (use_runner) {
-      if (q3 != mid) {
-        double ms_q = 0.0, ns_q = 0.0, dev_q[6] = {0, 0, 0, 0, 0, 0};
-        const bool ok_q = eval_ref(q3, ms_q, ns_q, dev_q);
-        set_point(q3, ok_q, ms_q, ns_q, dev_q);
-        copy_per_pass_work(lw_q3);
-        if (lw_q3.empty() || !layer_work_stages_equal(lw_a, lw_q3, false)) {
-          use_runner = false;
-        }
-      } else {
-        lw_q3 = lw_mid;
-      }
-    }
-    if (use_runner) {
-      const double denom = double(b - a);
-      const double f_m = double(mid - a) / denom;
-      const double f_q = double(q3 - a) / denom;
-      for (size_t l = 0; l < lw_a.size() && use_runner; ++l) {
-        if (lw_a[l].routing_counted_by == interfaces::BytesCountedBy::estimate ||
-            lw_q3[l].routing_counted_by == interfaces::BytesCountedBy::estimate ||
-            lw_mid[l].routing_counted_by == interfaces::BytesCountedBy::estimate ||
-            lw_b[l].routing_counted_by == interfaces::BytesCountedBy::estimate ||
-            lw_a[l].access_pattern_counted_by == interfaces::BytesCountedBy::estimate ||
-            lw_q3[l].access_pattern_counted_by == interfaces::BytesCountedBy::estimate ||
-            lw_mid[l].access_pattern_counted_by == interfaces::BytesCountedBy::estimate ||
-            lw_b[l].access_pattern_counted_by == interfaces::BytesCountedBy::estimate) {
-          use_runner = false;
-          break;
-        }
-        for (size_t s = 0; s < lw_a[l].stages.size(); ++s) {
-          const auto& sa = lw_a[l].stages[s];
-          const auto& sq = lw_q3[l].stages[s];
-          const auto& sm = lw_mid[l].stages[s];
-          const auto& sb = lw_b[l].stages[s];
-          if (!same_cpu_items_exact(sa.cpu_items, sq.cpu_items) ||
-              !same_cpu_items_exact(sa.cpu_items, sm.cpu_items) ||
-              !same_cpu_items_exact(sa.cpu_items, sb.cpu_items)) {
-            use_runner = false;
-            break;
-          }
-          if (sa.flops == sb.flops && sa.bytes == sb.bytes) {
-            if (sm.flops != sa.flops || sm.bytes != sa.bytes || sq.flops != sa.flops || sq.bytes != sa.bytes) {
-              use_runner = false;
-              break;
-            }
-            continue;
-          }
-          const double tol_f = 1e-8 * std::max({1.0, std::fabs(sa.flops), std::fabs(sb.flops)});
-          const double tol_b = 1e-8 * std::max({1.0, std::fabs(sa.bytes), std::fabs(sb.bytes)});
-          const double ef_m = sa.flops + f_m * (sb.flops - sa.flops);
-          const double ef_q = sa.flops + f_q * (sb.flops - sa.flops);
-          const double eb_m = sa.bytes + f_m * (sb.bytes - sa.bytes);
-          const double eb_q = sa.bytes + f_q * (sb.bytes - sa.bytes);
-          const double rb_a = fast_stage_uses_ram(sa.device) ? fast_stage_ram_bytes(sa) : 0.0;
-          const double rb_q = fast_stage_uses_ram(sq.device) ? fast_stage_ram_bytes(sq) : 0.0;
-          const double rb_m = fast_stage_uses_ram(sm.device) ? fast_stage_ram_bytes(sm) : 0.0;
-          const double rb_b = fast_stage_uses_ram(sb.device) ? fast_stage_ram_bytes(sb) : 0.0;
-          const double erb_m = rb_a + f_m * (rb_b - rb_a);
-          const double erb_q = rb_a + f_q * (rb_b - rb_a);
-          const double tol_rb = 1e-8 * std::max({1.0, std::fabs(rb_a), std::fabs(rb_b)});
-          if (std::fabs(sm.flops - ef_m) > tol_f || std::fabs(sq.flops - ef_q) > tol_f ||
-              std::fabs(sm.bytes - eb_m) > tol_b || std::fabs(sq.bytes - eb_q) > tol_b ||
-              std::fabs(rb_m - erb_m) > tol_rb || std::fabs(rb_q - erb_q) > tol_rb) {
-            use_runner = false;
-            break;
-          }
-        }
-      }
-    }
-    if (use_runner) {
-      bool runner_ok = false;
-      if (floor_mode) {
-        runner_ok = runner.init_floor(lw_a, lw_b, a, b, width, cpu_t, ts);
-      } else {
-        // Rebuild schedule graph ONCE at p = a so scratch.schedule matches lw_a identically.
-        PassShape ps_a{a, width, wphase, 0, {}};
-        (void)pricer.passes_time(plan, std::span<const PassShape>(&ps_a, 1), nullptr, quote, &scratch, layer_inputs,
-                                 &pkey);
-        copy_per_pass_work(lw_a);
-        runner_ok = !lw_a.empty() && runner.init(scratch.schedule, lw_a, lw_b, a, b, width, vertical, cpu_t, ts, false);
-      }
-      if (runner_ok) {
-        used_dev_mask |= runner.active_dev_mask;
-        for (int p = a + 1; p < b; ++p) {
-          if (pt_written[size_t(p)]) continue;
-          double m_p = 0.0, n_p = 0.0, d_p[6] = {0, 0, 0, 0, 0, 0};
-          bool est_p = false;
-          const bool r_ok = runner.eval_point(p, m_p, n_p, est_p, floor_mode ? d_p : nullptr);
-          set_point(p, r_ok && !est_p, m_p, n_p, floor_mode ? d_p : nullptr);
-        }
-        continue;
-      }
-    }
-
-    // 4. Exact point-by-point fallback for straddling or nonlinear intervals.
-    for (int p = a + 1; p < b; ++p) {
-      if (pt_written[size_t(p)]) continue;
-      double m_p = 0.0, n_p = 0.0, d_p[6] = {0, 0, 0, 0, 0, 0};
-      const bool r_ok = eval_ref(p, m_p, n_p, d_p);
-      set_point(p, r_ok, m_p, n_p, d_p);
     }
   }
 
@@ -1762,6 +865,12 @@ CompiledWidthProfile compile_width_profile(
         add_pt(c + 1);
         add_pt(c - width);
       }
+    } else if (bp.fixed_context_pos >= 0) {
+      const int c = bp.fixed_context_pos;
+      add_pt(c);
+      add_pt(c - 1);
+      add_pt(c + 1);
+      add_pt(c - width);
     }
   }
   std::sort(split_pts.begin(), split_pts.end());
@@ -1939,13 +1048,47 @@ CompiledWidthProfile compile_width_profile(
         const int mid = p0 + (p1 - p0) / 2;
         const PassAffineProbe& pm = get_probe(mid);
         if (!pm.ok) {
-          CertifiedAffinePiece pc;
-          pc.p_lo = p0;
-          pc.p_hi = p1;
-          pc.ok = false;
-          pc.proven = false;
-          pc.missing = pa.fail_reason.empty() ? pb.fail_reason : pa.fail_reason;
-          pieces.push_back(std::move(pc));
+          int ok_p = -1;
+          for (int p = p0 + 1; p < p1; ++p) {
+            if (p == mid) continue;
+            PassAffineProbe pr_local;
+            const PassAffineProbe* pr_ptr = nullptr;
+            auto it_c = probe_cache.find(p);
+            if (it_c != probe_cache.end()) {
+              pr_ptr = &it_c->second;
+            } else {
+              pr_local = probe_at(p);
+              pr_ptr = &pr_local;
+            }
+            if (pr_ptr->ok) {
+              ok_p = p;
+              if (it_c == probe_cache.end()) probe_cache.emplace(p, std::move(pr_local));
+              break;
+            }
+          }
+          if (ok_p < 0) {
+            CertifiedAffinePiece pc;
+            pc.p_lo = p0;
+            pc.p_hi = p1;
+            pc.ok = false;
+            pc.proven = false;
+            pc.missing = pa.fail_reason.empty() ? pb.fail_reason : pa.fail_reason;
+            pieces.push_back(std::move(pc));
+            return true;
+          }
+          if (ok_p - 1 == p0) {
+            if (!emit_single_point(p0)) return false;
+          } else {
+            CertifiedAffinePiece pc;
+            pc.p_lo = p0;
+            pc.p_hi = ok_p - 1;
+            pc.ok = false;
+            pc.proven = false;
+            pc.missing = pa.fail_reason.empty() ? pb.fail_reason : pa.fail_reason;
+            pieces.push_back(std::move(pc));
+          }
+          if (!emit_single_point(ok_p)) return false;
+          if (ok_p + 1 <= p1) return certify(ok_p + 1, p1, depth + 1);
           return true;
         }
       }
@@ -2042,20 +1185,82 @@ CompiledWidthProfile compile_width_profile(
         }
       }
       if (mid_matches) {
-        CertifiedAffinePiece pc;
-        pc.p_lo = p0;
-        pc.p_hi = p1;
-        pc.ok = true;
-        pc.proven = pa.all_proven && pb.all_proven && !pa.has_estimates && !pb.has_estimates &&
-                    (!pm_ptr || (pm_ptr->all_proven && !pm_ptr->has_estimates));
-        pc.slope = slope;
-        pc.intercept = intercept;
-        pc.noise_slope = n_slope;
-        pc.noise_intercept = n_intercept;
-        pc.min_ms = std::min(pa.ms, pb.ms);
-        pc.witness_nodes = std::move(common_witness);
-        count_witness_transfers(pa, pc.witness_nodes, pc.exposed_transfers, pc.hidden_transfers);
-        pieces.push_back(std::move(pc));
+        // Verify every interior integer in (p0, p1) because layer_work is an arbitrary
+        // callback that may alter workload (flops or RAM/DMA bytes) at interior contexts.
+        int bad_p = -1;
+        if (p1 - p0 >= 2) {
+          const double denom = double(p1 - p0);
+          const double m_tol = 1e-8 * std::max(1.0, std::max(pa.ms, pb.ms));
+          const double n_tol = 1e-8 * std::max(1.0, std::max(pa.noise_ms, pb.noise_ms));
+          for (int p = p0 + 1; p < p1; ++p) {
+            if (p == mid && pm_ptr) continue;
+            PassAffineProbe pr_local;
+            const PassAffineProbe* pr_ptr = nullptr;
+            auto it_c = probe_cache.find(p);
+            if (it_c != probe_cache.end()) {
+              pr_ptr = &it_c->second;
+            } else {
+              pr_local = probe_at(p);
+              pr_ptr = &pr_local;
+            }
+            if (allow_multi_pass_scalar && pr_ptr->ok && !pr_ptr->self_contained) {
+              any_coupling_detected = true;
+              return false;
+            }
+            const double exp_ms = slope * double(p) + intercept;
+            const double exp_noise = n_slope * double(p) + n_intercept;
+            const bool match = pr_ptr->ok && pr_ptr->affine_eligible &&
+                               pr_ptr->all_proven == pa.all_proven &&
+                               pr_ptr->has_estimates == pa.has_estimates &&
+                               std::fabs(pr_ptr->ms - exp_ms) <= m_tol &&
+                               std::fabs(pr_ptr->noise_ms - exp_noise) <= n_tol &&
+                               probes_same_structure_and_affine_leaves(pa, pb, pr_ptr, double(p - p0) / denom);
+            if (!match) {
+              bad_p = p;
+              if (it_c == probe_cache.end()) probe_cache.emplace(p, std::move(pr_local));
+              break;
+            }
+          }
+        }
+        if (bad_p < 0) {
+          CertifiedAffinePiece pc;
+          pc.p_lo = p0;
+          pc.p_hi = p1;
+          pc.ok = true;
+          pc.proven = pa.all_proven && pb.all_proven && !pa.has_estimates && !pb.has_estimates &&
+                      (!pm_ptr || (pm_ptr->all_proven && !pm_ptr->has_estimates));
+          pc.slope = slope;
+          pc.intercept = intercept;
+          pc.noise_slope = n_slope;
+          pc.noise_intercept = n_intercept;
+          pc.min_ms = std::min(pa.ms, pb.ms);
+          pc.witness_nodes = std::move(common_witness);
+          count_witness_transfers(pa, pc.witness_nodes, pc.exposed_transfers, pc.hidden_transfers);
+          pieces.push_back(std::move(pc));
+          return true;
+        }
+        if (bad_p - 1 == p0) {
+          if (!emit_single_point(p0)) return false;
+        } else {
+          if (pieces.size() >= kMaxAffinePieces) return false;
+          CertifiedAffinePiece pc;
+          pc.p_lo = p0;
+          pc.p_hi = bad_p - 1;
+          pc.ok = true;
+          pc.proven = pa.all_proven && !pa.has_estimates;
+          pc.slope = slope;
+          pc.intercept = intercept;
+          pc.noise_slope = n_slope;
+          pc.noise_intercept = n_intercept;
+          pc.min_ms = std::min(pc.eval_ms(p0), pc.eval_ms(bad_p - 1));
+          pc.witness_nodes = common_witness;
+          count_witness_transfers(pa, pc.witness_nodes, pc.exposed_transfers, pc.hidden_transfers);
+          pieces.push_back(std::move(pc));
+        }
+        if (!emit_single_point(bad_p)) return false;
+        if (bad_p + 1 <= p1) {
+          return certify(bad_p + 1, p1, depth + 1);
+        }
         return true;
       }
     }
@@ -2300,9 +1505,52 @@ void assign_missing_fallback(std::string& dst, const char* fmt, int a, int b) {
   }
 }
 
+void clear_evaluated_preserving_missing(PickScratch& scratch) {
+  if (scratch.evaluated_missing_pool.size() < scratch.evaluated.size()) {
+    scratch.evaluated_missing_pool.resize(scratch.evaluated.size());
+  }
+  for (size_t i = 0; i < scratch.evaluated.size(); ++i) {
+    auto& src = scratch.evaluated[i].missing;
+    auto& dst = scratch.evaluated_missing_pool[i];
+    if (src.capacity() > dst.capacity()) {
+      dst.swap(src);
+    }
+    dst.clear();
+  }
+  scratch.evaluated.clear();
+}
+
+void prepare_evaluated_preserving_missing(PickScratch& scratch, size_t n) {
+  const size_t old_n = scratch.evaluated.size();
+  if (scratch.evaluated_missing_pool.size() < std::max(old_n, n)) {
+    scratch.evaluated_missing_pool.resize(std::max(old_n, n));
+  }
+  if (n < old_n) {
+    for (size_t i = n; i < old_n; ++i) {
+      auto& src = scratch.evaluated[i].missing;
+      auto& dst = scratch.evaluated_missing_pool[i];
+      if (src.capacity() > dst.capacity()) {
+        dst.swap(src);
+      }
+      dst.clear();
+    }
+  }
+  scratch.evaluated.resize(n);
+  if (n > old_n) {
+    for (size_t i = old_n; i < n; ++i) {
+      auto& src = scratch.evaluated_missing_pool[i];
+      auto& dst = scratch.evaluated[i].missing;
+      if (src.capacity() > dst.capacity()) {
+        dst.swap(src);
+      }
+      dst.clear();
+    }
+  }
+}
+
 PickedPlan pick_fused_decode_plan(const PlanPrices& prices, const WorkKey& key, PickScratch& scratch) {
   auto early_refuse = [&](NoPlanReason reason) -> PickedPlan {
-    scratch.evaluated.clear();
+    clear_evaluated_preserving_missing(scratch);
     return PickedPlan{nullptr, reason, OptimalityStatus::none};
   };
   if (!prices.valid) return early_refuse(NoPlanReason::no_table);
@@ -2352,7 +1600,7 @@ PickedPlan pick_fused_decode_plan(const PlanPrices& prices, const WorkKey& key, 
 
   const size_t total_eval =
       stays.size() + (prices.domain.fused_stay_only_at_most_3_cold_paths ? size_t(0) : mv_list.size());
-  scratch.evaluated.resize(total_eval);
+  prepare_evaluated_preserving_missing(scratch, total_eval);
   size_t eval_pos = 0;
 
   auto eval_entry = [&](const FusedCandidateEntry& entry, bool is_move) {
@@ -3117,7 +2365,8 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
                                has_healthy_concurrent_ram(bp.time_source().speed(), out.baked.cpu_threads);
     for (int w : full_widths) {
       CompiledWidthProfile wp;
-      if (w >= 1 && w <= FLYX_MAX_ROWS && prog.hot_decode_profiles[size_t(w)].valid &&
+      if (w >= 1 && w <= FLYX_MAX_ROWS && rep.plan.order == interfaces::PrefillOrder::pass_by_pass &&
+          prog.hot_decode_profiles[size_t(w)].valid &&
           (pbp_fenced_ok || prog.hot_decode_profiles[size_t(w)].form == RunForm::certified_affine)) {
         // Reuse identical compiled decode profile without re-running interval compilation.
         wp = prog.hot_decode_profiles[size_t(w)];
@@ -3148,7 +2397,7 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
       if (!out.programs[size_t(mc.program_id)].is_fenced_scalar ||
           (domain.plain_mode && mc.plan.order == interfaces::PrefillOrder::layer_by_layer)) {
         any_direct_multi_pass = true;
-        max_direct_passes = std::max(max_direct_passes, std::min<size_t>(p_est, 256));
+        max_direct_passes = std::max(max_direct_passes, std::min<size_t>(p_est, PassPricerScratch::kMaxWindowPasses));
       }
     }
   }
@@ -3234,7 +2483,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
   scratch.picked_sampled = false;
 
   auto early_refuse = [&](NoPlanReason reason) -> PickedPlan {
-    scratch.evaluated.clear();
+    clear_evaluated_preserving_missing(scratch);
     return PickedPlan{nullptr, reason, OptimalityStatus::none};
   };
 
@@ -3299,7 +2548,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
   };
 
   const size_t n_merged = prices.merged_candidates.size();
-  scratch.evaluated.resize(n_merged);
+  prepare_evaluated_preserving_missing(scratch, n_merged);
   const bool two_phase = use_default_chooser && !plain_mode;
   for (int eval_phase = 0; eval_phase < (two_phase ? 2 : 1); ++eval_phase) {
   for (size_t mi = 0; mi < n_merged; ++mi) {
@@ -3505,7 +2754,12 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
             add_sk(run.count - 1);
             const int run_end_p = run.start_context + (run.count - 1) * run.width;
             for (const auto& bp : pricer.breakpoints()) {
-              if (bp.is_rows) continue;
+              if (bp.is_rows) {
+                if (bp.fixed_context_pos >= run.start_context && bp.fixed_context_pos <= run_end_p) {
+                  add_sk((bp.fixed_context_pos - run.start_context + run.width / 2) / run.width);
+                }
+                continue;
+              }
               for (int c : bp.context_lengths) {
                 if (c >= run.start_context && c <= run_end_p) {
                   add_sk((c - run.start_context + run.width / 2) / run.width);
@@ -3722,7 +2976,13 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
           const int64_t first_c = int64_t(all_passes[g0_b].context_pos);
           const int64_t last_c = int64_t(all_passes[g0_b + size_t(r_cnt - 1) * m].context_pos);
           for (const auto& bp : pricer.breakpoints()) {
-            if (bp.is_rows) continue;
+            if (bp.is_rows) {
+              if (int64_t(bp.fixed_context_pos) >= first_c && int64_t(bp.fixed_context_pos) <= last_c &&
+                  stride_c > 0) {
+                add_sk(int((int64_t(bp.fixed_context_pos) - first_c + stride_c / 2) / stride_c));
+              }
+              continue;
+            }
             for (int c : bp.context_lengths) {
               if (int64_t(c) >= first_c && int64_t(c) <= last_c && stride_c > 0) {
                 add_sk(int((int64_t(c) - first_c + stride_c / 2) / stride_c));

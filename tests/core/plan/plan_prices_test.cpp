@@ -2532,6 +2532,516 @@ void test_pick_scratch_zero_alloc_all_paths() {
   }
 }
 
+// Round 2 Blocking 1 regression:
+// Row-swept series with a valid measured point at fixed_context_pos = 101
+// (identical work -> 360.245 ms at context=101 vs 110.345 ms at neighbors)
+// must be isolated and matched exactly by BOTH residue_prefix and coupled_floor
+// (plus certified_affine when eligible).
+void test_fixed_context_pos_101_residue_and_coupled_floor() {
+  constexpr int kCtxMax = 256;
+  BakedState baked;
+  baked.cpu_threads = 8;
+  baked.residency = {{false, 0, kCtxMax}};
+  baked.layer_static = {{0, 0, 1024.0}};
+  baked.shared_row_buffers = 8;
+  const OffloadPlan pbp_w1 =
+      make_plan(0, 1, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::pass_by_pass);
+  const OffloadPlan lbl_w8 =
+      make_plan(0, 8, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::layer_by_layer);
+  const OffloadPlan pbp_w8 =
+      make_plan(0, 8, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::pass_by_pass);
+  baked.cached_graph_plans = {pbp_w1, lbl_w8, pbp_w8};
+
+  SpeedTable st_base;
+  add_fixed_costs(st_base);
+  interfaces::LayerDims dims;
+  dims.hidden = 64;
+  // Baseline context-independent row-swept series: work=100 -> 100.345 ms (w=1 and w=8).
+  {
+    MeasurementSeries ms;
+    ms.varies = MeasurementSeries::Varies::rows;
+    ms.batch = BatchKind::single;
+    ms.device = interfaces::WorkStage::Device::gpu;
+    ms.precision = FLYX_DT_BF16;
+    ms.kernel = "blk_gpu";
+    ms.dims = dims;
+    ms.context_independent = true;
+    ms.points = {
+        make_pt(100.0, 100.345, 100.345, 2, 1),
+        make_pt(800.0, 100.345, 100.345, 2, 8),
+    };
+    insert_measurement_series(st_base, ms, nullptr);
+  }
+  // Fixed-context_pos = 101 row-swept series with identical work -> 350.245 ms!
+  // Combined with 10.0 ms CPU stage -> 110.345 ms at p != 101 and 360.245 ms at p == 101!
+  {
+    MeasurementSeries ms101;
+    ms101.varies = MeasurementSeries::Varies::rows;
+    ms101.batch = BatchKind::single;
+    ms101.device = interfaces::WorkStage::Device::gpu;
+    ms101.precision = FLYX_DT_BF16;
+    ms101.kernel = "blk_gpu";
+    ms101.dims = dims;
+    ms101.context_independent = false;
+    ms101.fixed_context_pos = 101;
+    ms101.points = {
+        make_pt(100.0, 350.245, 350.245, 2, 1, 101),
+        make_pt(800.0, 350.245, 350.245, 2, 8, 101),
+    };
+    insert_measurement_series(st_base, ms101, nullptr);
+  }
+  {
+    MeasurementSeries cpu_s;
+    cpu_s.varies = MeasurementSeries::Varies::rows;
+    cpu_s.batch = BatchKind::single;
+    cpu_s.device = interfaces::WorkStage::Device::cpu;
+    cpu_s.precision = FLYX_DT_BF16;
+    cpu_s.kernel = "blk_cpu";
+    cpu_s.dims = dims;
+    cpu_s.cpu_threads = 8;
+    cpu_s.context_independent = true;
+    cpu_s.points = {make_pt(1e6, 10.0, 10.0, 2, 1), make_pt(8e6, 10.0, 10.0, 2, 8)};
+    insert_measurement_series(st_base, cpu_s, nullptr);
+  }
+  // Add concurrent_ram_profiles so pbp_w1/pbp_w8 compile to residue_prefix and lbl_w8 builds coupled_floor.
+  SpeedTable st_crp = st_base;
+  {
+    ConcurrentRamProfile crp;
+    crp.cpu_threads = 8;
+    crp.memory_class = HostMemoryClass::pinned;
+    crp.sample_count = 2;
+    crp.cpu_solo_bytes_per_ms = 1e5;
+    crp.dma_h2d_solo_bytes_per_ms = 1e8;
+    crp.dma_d2h_solo_bytes_per_ms = 1e8;
+    crp.concurrent_cpu_bytes_per_ms = 1e5;
+    crp.concurrent_dma_h2d_bytes_per_ms = 1e8;
+    crp.concurrent_dma_d2h_bytes_per_ms = 1e8;
+    crp.concurrent_h2d_with_d2h_bytes_per_ms = 1e8;
+    crp.concurrent_d2h_with_h2d_bytes_per_ms = 1e8;
+    st_crp.concurrent_ram_profiles.push_back(crp);
+  }
+
+  // Constant LayerWork (identical work at ALL contexts 0..255):
+  // GPU = 100.345 ms (350.245 ms at fixed_context_pos=101), CPU = 10.0 ms -> total = 110.345 ms (360.245 ms at 101).
+  LayerWorkFn lw_const = [dims](int layer, const interfaces::LayerWorkInput& in)
+      -> std::optional<interfaces::LayerWork> {
+    interfaces::LayerWork lw;
+    lw.layer_index = layer;
+    const double r = double(in.shape.rows);
+    interfaces::WorkStage g{"gpu", interfaces::WorkStage::Device::gpu, FLYX_DT_BF16, "blk_gpu", 0.0, 100.0 * r};
+    g.dims = dims;
+    interfaces::WorkStage c{"cpu", interfaces::WorkStage::Device::cpu, FLYX_DT_BF16, "blk_cpu", 1e6 * r, 1e6 * r};
+    c.work_axis = interfaces::WorkStage::WorkAxis::bytes;
+    c.depends_on = {0};
+    c.dims = dims;
+    lw.stages = {g, c};
+    lw.valid = true;
+    return lw;
+  };
+
+  // Part A: residue_prefix (pbp_w1 and pbp_w8 with concurrent_ram_profiles) + certified_affine (without CRP).
+  {
+    PassPricer pr_res(baked, st_crp, BatchKind::single, lw_const);
+    MoveCost mv_res(pr_res.time_source());
+    PlanDomain dom{BatchKind::single, 64, kCtxMax, false};
+    std::string missing;
+    auto prices_w1 = PlanPrices::build(dom, {pbp_w1}, pr_res, mv_res, choose, &missing, "fcp101-res-w1");
+    check(prices_w1.has_value(), "fixed_context_pos=101 residue w=1 builds (" + missing + ")");
+    if (prices_w1) {
+      check(prices_w1->programs[0].hot_decode_profiles[1].form == RunForm::residue_prefix,
+            "fixed_context_pos=101 w=1 uses residue_prefix");
+      PickScratch sc;
+      prices_w1->init_scratch(sc);
+      PassPricerScratch ref_psc;
+      bool all_match = true;
+      for (int p : {0, 99, 100, 101, 102, 103, 255}) {
+        const PickedPlan pk = pick_offload_plan(*prices_w1, make_single_key(1, p), sc);
+        PassShape ps{p, 1, WorkPhase::decode, 0, {}};
+        const PricedTime ref_pt = pr_res.passes_time(pbp_w1, std::span<const PassShape>(&ps, 1), nullptr, nullptr,
+                                                     &ref_psc);
+        const double want = (p == 101) ? 360.245 : 110.345;
+        if (!pk.plan || !ref_pt.ok || !near(sc.picked_pass_ms, ref_pt.ms, 1e-8) || !near(ref_pt.ms, want, 1e-8)) {
+          all_match = false;
+        }
+      }
+      check(all_match, "residue w=1 fixed_context_pos=101 matches independent replay (360.245 vs 110.345 ms)");
+      // Multi-pass full-width run crossing p=101 (c=98, r=8 -> 7*110.345 + 360.245 = 1132.660 ms).
+      {
+        PickScratch sc_span;
+        prices_w1->init_scratch(sc_span);
+        const PickedPlan pk_span = pick_offload_plan(*prices_w1, make_single_key(8, 98), sc_span);
+        double ref_span_ms = 0.0;
+        for (int k = 0; k < 8; ++k) {
+          PassShape ps{98 + k, 1, WorkPhase::prefill, 0, {}};
+          const PricedTime pt = pr_res.passes_time(pbp_w1, std::span<const PassShape>(&ps, 1), nullptr, nullptr,
+                                                   &ref_psc);
+          ref_span_ms += pt.ms;
+        }
+        check(pk_span.plan != nullptr && near(sc_span.picked_pass_ms, ref_span_ms, 1e-8) &&
+                  near(ref_span_ms, 1132.660, 1e-8),
+              "residue w=1 multi-pass span crossing context=101 matches independent pass replay (1132.660 ms)");
+      }
+    }
+
+    auto prices_w8 = PlanPrices::build(dom, {pbp_w8}, pr_res, mv_res, choose, &missing, "fcp101-res-w8");
+    check(prices_w8.has_value(), "fixed_context_pos=101 residue w=8 builds (" + missing + ")");
+    if (prices_w8) {
+      verify_matches_exhaustive(*prices_w8, {pbp_w8}, make_single_key(8, 101),
+                                SplitInput{baked.split_rules, {}, false}, pr_res, mv_res, "fcp101-res-w8-c101");
+      PickScratch sc_w8;
+      prices_w8->init_scratch(sc_w8);
+      const PickedPlan pk_w8 = pick_offload_plan(*prices_w8, make_single_key(16, 93), sc_w8);
+      PassPricerScratch ref_psc;
+      const PassShape ps0{93, 8, WorkPhase::prefill, 0, {}};
+      const PassShape ps1{101, 8, WorkPhase::prefill, 0, {}};
+      const double ref_w8 = pr_res.passes_time(pbp_w8, std::span<const PassShape>(&ps0, 1), nullptr, nullptr,
+                                               &ref_psc).ms +
+                            pr_res.passes_time(pbp_w8, std::span<const PassShape>(&ps1, 1), nullptr, nullptr,
+                                               &ref_psc).ms;
+      check(pk_w8.plan != nullptr && near(sc_w8.picked_pass_ms, ref_w8, 1e-8) && near(ref_w8, 470.590, 1e-8),
+            "residue w=8 multi-pass span hitting context=101 matches independent pass replay (470.590 ms)");
+    }
+
+    // Without CRP: certified_affine must also isolate fixed_context_pos = 101!
+    PassPricer pr_aff(baked, st_base, BatchKind::single, lw_const);
+    MoveCost mv_aff(pr_aff.time_source());
+    auto prices_aff = PlanPrices::build(dom, {pbp_w1}, pr_aff, mv_aff, choose, &missing, "fcp101-aff");
+    check(prices_aff.has_value(), "fixed_context_pos=101 certified_affine builds (" + missing + ")");
+    if (prices_aff) {
+      check(prices_aff->programs[0].hot_decode_profiles[1].form == RunForm::certified_affine,
+            "fixed_context_pos=101 without CRP uses certified_affine");
+      PickScratch sc;
+      prices_aff->init_scratch(sc);
+      (void)pick_offload_plan(*prices_aff, make_single_key(1, 100), sc);
+      check(near(sc.picked_pass_ms, 110.345, 1e-8), "certified_affine p=100 is 110.345 ms");
+      (void)pick_offload_plan(*prices_aff, make_single_key(1, 101), sc);
+      check(near(sc.picked_pass_ms, 360.245, 1e-8), "certified_affine p=101 is 360.245 ms");
+      (void)pick_offload_plan(*prices_aff, make_single_key(1, 102), sc);
+      check(near(sc.picked_pass_ms, 110.345, 1e-8), "certified_affine p=102 is 110.345 ms");
+    }
+  }
+
+  // Part B: coupled_floor (layer_by_layer with stream_weights=true + coupled multi-pass).
+  // Verify coupled_floor's dev_prefix_ms directly at p=100, 101, 102 AND pick_offload_plan vs independent replay!
+  {
+    PassPricer pr_cf(baked, st_crp, BatchKind::single, lw_const);
+    MoveCost mv_cf(pr_cf.time_source());
+    PlanDomain dom{BatchKind::single, 64, kCtxMax, false};
+    std::string missing;
+    auto prices_cf = PlanPrices::build(dom, {lbl_w8}, pr_cf, mv_cf, choose, &missing, "fcp101-cf");
+    check(prices_cf.has_value(), "fixed_context_pos=101 coupled_floor builds (" + missing + ")");
+    if (prices_cf) {
+      const auto* wp = prices_cf->programs[0].find_width_profile(8);
+      check(wp != nullptr && wp->is_coupled && !wp->coupled_floor.empty(),
+            "layer_by_layer w=8 builds coupled_floor");
+      if (wp && !wp->coupled_floor.empty()) {
+        const auto& cf = wp->coupled_floor;
+        const auto& gpu_pref = cf.dev_prefix_ms[static_cast<size_t>(interfaces::WorkStage::Device::gpu)];
+        const auto& cpu_pref = cf.dev_prefix_ms[static_cast<size_t>(interfaces::WorkStage::Device::cpu)];
+        auto single_pass_dev = [&](const std::vector<double>& pref, int p) -> double {
+          return pref[size_t(p)] - (p - 8 >= 0 ? pref[size_t(p - 8)] : 0.0);
+        };
+        check(near(single_pass_dev(gpu_pref, 100) + single_pass_dev(cpu_pref, 100), 110.345, 1e-8),
+              "coupled_floor at p=100 matches 110.345 ms");
+        check(near(single_pass_dev(gpu_pref, 101) + single_pass_dev(cpu_pref, 101), 360.245, 1e-8),
+              "coupled_floor at p=101 matches 360.245 ms (got=" +
+                  std::to_string(single_pass_dev(gpu_pref, 101) + single_pass_dev(cpu_pref, 101)) + ")");
+        check(near(single_pass_dev(gpu_pref, 102) + single_pass_dev(cpu_pref, 102), 110.345, 1e-8),
+              "coupled_floor at p=102 matches 110.345 ms");
+      }
+      verify_matches_exhaustive(*prices_cf, {lbl_w8}, make_single_key(8, 101),
+                                SplitInput{baked.split_rules, {}, false}, pr_cf, mv_cf, "fcp101-cf-c101-r8");
+      verify_matches_exhaustive(*prices_cf, {lbl_w8}, make_single_key(16, 93),
+                                SplitInput{baked.split_rules, {}, false}, pr_cf, mv_cf, "fcp101-cf-c93-r16");
+    }
+  }
+}
+
+// Round 2 Blocking 2 regression:
+// Arbitrary layer_work changing ONLY CPU RAM bytes at interior context = 101
+// (110.795 ms at context=101 vs 110.345 ms at neighbors) must NEVER slip past
+// residue_prefix, coupled_floor, OR certified_affine!
+void test_interior_context_101_ram_bytes_residue_coupled_and_affine() {
+  constexpr int kCtxMax = 256;
+  BakedState baked;
+  baked.cpu_threads = 8;
+  baked.residency = {{false, 0, kCtxMax}};
+  baked.layer_static = {{0, 0, 1024.0}};
+  baked.shared_row_buffers = 8;
+  const OffloadPlan pbp_w1 =
+      make_plan(0, 1, interfaces::ColdExpertPath::cpu, interfaces::PrefillOrder::pass_by_pass);
+  const OffloadPlan lbl_w8 =
+      make_plan(0, 8, interfaces::ColdExpertPath::cpu, interfaces::PrefillOrder::layer_by_layer);
+  baked.cached_graph_plans = {pbp_w1, lbl_w8};
+
+  SpeedTable st_base;
+  add_fixed_costs(st_base);
+  interfaces::LayerDims dims;
+  dims.hidden = 64;
+  // GPU = 100.345 ms constant; CPU RAM stage = linear bytes/ms (1e5 bytes/ms -> 1e6 B = 10.0 ms, 1.045e6 B = 10.450 ms).
+  // Total = 110.345 ms normally, 110.795 ms when CPU RAM bytes = 1.045e6 at interior context=101!
+  add_linear_gpu_series(st_base, "blk_gpu", dims, BatchKind::single, 0.0, 1.0, 1e6, 100.345);
+  {
+    MeasurementSeries cpu_s;
+    cpu_s.varies = MeasurementSeries::Varies::rows;
+    cpu_s.batch = BatchKind::single;
+    cpu_s.device = interfaces::WorkStage::Device::cpu;
+    cpu_s.precision = FLYX_DT_BF16;
+    cpu_s.kernel = "ram_cpu";
+    cpu_s.dims = dims;
+    cpu_s.cpu_threads = 8;
+    cpu_s.context_independent = true;
+    cpu_s.points = {
+        make_pt(1e5, 1.0, 1.0, 2, 1),
+        make_pt(1e7, 100.0, 100.0, 2, 1),
+        make_pt(1e5, 1.0, 1.0, 2, 8),
+        make_pt(1e7, 100.0, 100.0, 2, 8),
+    };
+    insert_measurement_series(st_base, cpu_s, nullptr);
+  }
+  SpeedTable st_crp = st_base;
+  {
+    ConcurrentRamProfile crp;
+    crp.cpu_threads = 8;
+    crp.memory_class = HostMemoryClass::pinned;
+    crp.sample_count = 2;
+    crp.cpu_solo_bytes_per_ms = 1e5;
+    crp.dma_h2d_solo_bytes_per_ms = 1e8;
+    crp.dma_d2h_solo_bytes_per_ms = 1e8;
+    crp.concurrent_cpu_bytes_per_ms = 1e5;
+    crp.concurrent_dma_h2d_bytes_per_ms = 1e8;
+    crp.concurrent_dma_d2h_bytes_per_ms = 1e8;
+    crp.concurrent_h2d_with_d2h_bytes_per_ms = 1e8;
+    crp.concurrent_d2h_with_h2d_bytes_per_ms = 1e8;
+    st_crp.concurrent_ram_profiles.push_back(crp);
+  }
+
+  // Only CPU RAM bytes change at interior context = 101!
+  LayerWorkFn lw_ram101 = [dims](int layer, const interfaces::LayerWorkInput& in)
+      -> std::optional<interfaces::LayerWork> {
+    interfaces::LayerWork lw;
+    lw.layer_index = layer;
+    interfaces::WorkStage g{"gpu", interfaces::WorkStage::Device::gpu, FLYX_DT_BF16, "blk_gpu", 0.0, 100.0};
+    g.dims = dims;
+    const double cpu_ram_bytes = (in.shape.context_pos == 101) ? 1.045e6 : 1.0e6;
+    interfaces::WorkStage c{"cpu_ram", interfaces::WorkStage::Device::cpu, FLYX_DT_BF16, "ram_cpu", cpu_ram_bytes,
+                            1e6};
+    c.work_axis = interfaces::WorkStage::WorkAxis::bytes;
+    c.depends_on = {0};
+    c.dims = dims;
+    lw.stages = {g, c};
+    lw.valid = true;
+    return lw;
+  };
+
+  // Part A: residue_prefix (with CRP) + certified_affine (without CRP).
+  {
+    PassPricer pr_res(baked, st_crp, BatchKind::single, lw_ram101);
+    MoveCost mv_res(pr_res.time_source());
+    PlanDomain dom{BatchKind::single, 64, kCtxMax, false};
+    std::string missing;
+    auto prices_res = PlanPrices::build(dom, {pbp_w1}, pr_res, mv_res, choose, &missing, "ram101-res");
+    check(prices_res.has_value(), "interior context=101 RAM-byte residue builds (" + missing + ")");
+    if (prices_res) {
+      check(prices_res->programs[0].hot_decode_profiles[1].form == RunForm::residue_prefix,
+            "interior context=101 RAM-byte test uses residue_prefix");
+      PickScratch sc;
+      prices_res->init_scratch(sc);
+      PassPricerScratch ref_psc;
+      bool all_exact = true;
+      for (int p = 0; p < kCtxMax; ++p) {
+        const PickedPlan pk = pick_offload_plan(*prices_res, make_single_key(1, p), sc);
+        PassShape ps{p, 1, WorkPhase::decode, 0, {}};
+        const PricedTime ref_pt =
+            pr_res.passes_time(pbp_w1, std::span<const PassShape>(&ps, 1), nullptr, nullptr, &ref_psc);
+        const double want = (p == 101) ? 110.795 : 110.345;
+        if (!pk.plan || !ref_pt.ok || !near(sc.picked_pass_ms, ref_pt.ms, 1e-8) || !near(ref_pt.ms, want, 1e-8)) {
+          all_exact = false;
+          break;
+        }
+      }
+      check(all_exact, "residue interior context=101 RAM-byte perturbation matches 0..255 (110.795 vs 110.345 ms)");
+      {
+        PickScratch sc_span;
+        prices_res->init_scratch(sc_span);
+        const PickedPlan pk_span = pick_offload_plan(*prices_res, make_single_key(8, 98), sc_span);
+        double ref_span_ms = 0.0;
+        for (int k = 0; k < 8; ++k) {
+          PassShape ps{98 + k, 1, WorkPhase::prefill, 0, {}};
+          const PricedTime pt = pr_res.passes_time(pbp_w1, std::span<const PassShape>(&ps, 1), nullptr, nullptr,
+                                                   &ref_psc);
+          ref_span_ms += pt.ms;
+        }
+        check(pk_span.plan != nullptr && near(sc_span.picked_pass_ms, ref_span_ms, 1e-8) &&
+                  near(ref_span_ms, 883.210, 1e-8),
+              "residue interior RAM-byte multi-pass span crossing context=101 matches independent replay (883.210 ms)");
+      }
+    }
+
+    PassPricer pr_aff(baked, st_base, BatchKind::single, lw_ram101);
+    MoveCost mv_aff(pr_aff.time_source());
+    auto prices_aff = PlanPrices::build(dom, {pbp_w1}, pr_aff, mv_aff, choose, &missing, "ram101-aff");
+    check(prices_aff.has_value(), "interior context=101 RAM-byte certified_affine builds (" + missing + ")");
+    if (prices_aff) {
+      check(prices_aff->programs[0].hot_decode_profiles[1].form == RunForm::certified_affine,
+            "interior context=101 RAM-byte without CRP uses certified_affine");
+      PickScratch sc;
+      prices_aff->init_scratch(sc);
+      (void)pick_offload_plan(*prices_aff, make_single_key(1, 100), sc);
+      check(near(sc.picked_pass_ms, 110.345, 1e-8), "certified_affine interior p=100 is 110.345 ms");
+      (void)pick_offload_plan(*prices_aff, make_single_key(1, 101), sc);
+      check(near(sc.picked_pass_ms, 110.795, 1e-8), "certified_affine interior p=101 is 110.795 ms");
+      (void)pick_offload_plan(*prices_aff, make_single_key(1, 102), sc);
+      check(near(sc.picked_pass_ms, 110.345, 1e-8), "certified_affine interior p=102 is 110.345 ms");
+    }
+  }
+
+  // Part B: coupled_floor (layer_by_layer).
+  {
+    PassPricer pr_cf(baked, st_crp, BatchKind::single, lw_ram101);
+    MoveCost mv_cf(pr_cf.time_source());
+    PlanDomain dom{BatchKind::single, 64, kCtxMax, false};
+    std::string missing;
+    auto prices_cf = PlanPrices::build(dom, {lbl_w8}, pr_cf, mv_cf, choose, &missing, "ram101-cf");
+    check(prices_cf.has_value(), "interior context=101 RAM-byte coupled_floor builds (" + missing + ")");
+    if (prices_cf) {
+      const auto* wp = prices_cf->programs[0].find_width_profile(8);
+      check(wp != nullptr && wp->is_coupled && !wp->coupled_floor.empty(),
+            "layer_by_layer w=8 builds coupled_floor for interior RAM-byte test");
+      if (wp && !wp->coupled_floor.empty()) {
+        const auto& cf = wp->coupled_floor;
+        const auto& gpu_pref = cf.dev_prefix_ms[static_cast<size_t>(interfaces::WorkStage::Device::gpu)];
+        const auto& cpu_pref = cf.dev_prefix_ms[static_cast<size_t>(interfaces::WorkStage::Device::cpu)];
+        auto single_pass_dev = [&](const std::vector<double>& pref, int p) -> double {
+          return pref[size_t(p)] - (p - 8 >= 0 ? pref[size_t(p - 8)] : 0.0);
+        };
+        check(near(single_pass_dev(gpu_pref, 100) + single_pass_dev(cpu_pref, 100), 110.345, 1e-8),
+              "coupled_floor interior RAM p=100 is 110.345 ms");
+        check(near(single_pass_dev(gpu_pref, 101) + single_pass_dev(cpu_pref, 101), 110.795, 1e-8),
+              "coupled_floor interior RAM p=101 is 110.795 ms");
+        check(near(single_pass_dev(gpu_pref, 102) + single_pass_dev(cpu_pref, 102), 110.345, 1e-8),
+              "coupled_floor interior RAM p=102 is 110.345 ms");
+      }
+      verify_matches_exhaustive(*prices_cf, {lbl_w8}, make_single_key(8, 101),
+                                SplitInput{baked.split_rules, {}, false}, pr_cf, mv_cf, "ram101-cf-c101-r8");
+      verify_matches_exhaustive(*prices_cf, {lbl_w8}, make_single_key(16, 93),
+                                SplitInput{baked.split_rules, {}, false}, pr_cf, mv_cf, "ram101-cf-c93-r16");
+    }
+  }
+}
+
+// Round 2 Backlog 1 & 2 regressions:
+// 1. Interleaved (valid -> invalid_query -> candidate_refuse -> valid) preserves warm
+//    EvaluatedCandidate::missing capacity across early_refuse with 0 PickScratch allocs.
+// 2. 40-layer, 256-expert PickScratch::reserve stays bounded (~16.4 MiB) for both
+//    16 passes and 256 passes (never scaling linearly to 233 MiB).
+void test_interleaved_refusal_capacity_and_bounded_40layer_scratch() {
+  auto measure_allocs = [&](auto&& fn) -> size_t {
+    g_alloc_count = 0;
+    g_track_allocs = true;
+    fn();
+    g_track_allocs = false;
+    return g_alloc_count;
+  };
+
+  // Backlog 1: interleaved valid -> invalid_query -> candidate_refuse -> valid
+  {
+    BakedState baked;
+    baked.residency = {{true, 0, 64}};
+    baked.layer_static = {{0, 0, 1024.0}};
+    baked.shared_row_buffers = 8;
+    const OffloadPlan ok_p = make_plan(0, 1);
+    const OffloadPlan gap_p = make_plan(0, 8);
+    baked.cached_graph_plans = {ok_p, gap_p};
+
+    SpeedTable st;
+    add_fixed_costs(st);
+    interfaces::LayerDims dims;
+    dims.hidden = 64;
+    add_linear_gpu_series(st, "k_ok", dims, BatchKind::single, 1.0, 1.0, 64.0);
+    {
+      MeasurementSeries ms;
+      ms.varies = MeasurementSeries::Varies::rows;
+      ms.batch = BatchKind::single;
+      ms.device = interfaces::WorkStage::Device::gpu;
+      ms.precision = FLYX_DT_BF16;
+      ms.kernel = "k_gap";
+      ms.dims = dims;
+      ms.context_independent = true;
+      ms.points = {make_pt(8.0, 2.0, 2.0, 2, 8), make_pt(16.0, 3.0, 3.0, 2, 16)};
+      insert_measurement_series(st, ms, nullptr);
+    }
+    LayerWorkIntoFn lw_gap = [dims](int layer, const interfaces::LayerWorkInput& in, interfaces::LayerWork& out,
+                                    std::vector<interfaces::WorkStage>* pool) -> bool {
+      out.layer_index = layer;
+      out.stages.clear();
+      interfaces::WorkStage s;
+      if (pool && !pool->empty()) {
+        s = std::move(pool->back());
+        pool->pop_back();
+        s.depends_on.clear();
+        s.cpu_items.clear();
+      }
+      s.stage_id = "op";
+      s.device = interfaces::WorkStage::Device::gpu;
+      s.precision = FLYX_DT_BF16;
+      s.kernel = (in.shape.rows_per_pass == 1) ? "k_ok" : "k_gap";
+      s.flops = double(in.shape.rows);
+      s.bytes = 0.0;
+      s.dims = dims;
+      out.stages.push_back(std::move(s));
+      out.valid = true;
+      return true;
+    };
+    PassPricer pr(baked, st, BatchKind::single, lw_gap);
+    MoveCost mv(pr.time_source());
+    PlanDomain dom{BatchKind::single, 16, 64, false};
+    auto prices = PlanPrices::build(dom, baked.cached_graph_plans, pr, mv, choose, nullptr, "interleaved-alloc");
+    check(prices.has_value(), "interleaved refusal capacity fixture builds");
+    if (prices) {
+      PickScratch sc;
+      prices->init_scratch(sc);
+      // Warm up valid and candidate_refuse paths so ev.missing holds its heap capacity.
+      (void)pick_offload_plan(*prices, make_single_key(8, 0), sc);
+      (void)pick_offload_plan(*prices, make_single_key(15, 0), sc);
+      const size_t warm_bytes = sc.allocated_bytes();
+
+      // Interleaved sequence: valid -> invalid_query -> candidate_refuse -> valid
+      const size_t a_valid1 =
+          measure_allocs([&]() { (void)pick_offload_plan(*prices, make_single_key(8, 0), sc); });
+      const size_t a_invalid =
+          measure_allocs([&]() { (void)pick_offload_plan(*prices, make_single_key(17, 0), sc); });
+      const bool eval_empty_after_invalid = sc.evaluated.empty();
+      const size_t a_cand_ref =
+          measure_allocs([&]() { (void)pick_offload_plan(*prices, make_single_key(15, 0), sc); });
+      const bool missing_populated = sc.evaluated.size() == 2 && !sc.evaluated[1].missing.empty();
+      const size_t a_valid2 =
+          measure_allocs([&]() { (void)pick_offload_plan(*prices, make_single_key(8, 0), sc); });
+      const size_t after_bytes = sc.allocated_bytes();
+
+      check(a_valid1 == 0 && a_invalid == 0 && eval_empty_after_invalid && a_valid2 == 0,
+            "interleaved valid/invalid_query do 0 allocs and clear evaluated");
+      check(a_cand_ref <= 1 && missing_populated && after_bytes == warm_bytes,
+            "candidate_refuse after early_refuse preserves warm missing capacity (allocs=" +
+                std::to_string(a_cand_ref) + ", before=" + std::to_string(warm_bytes) +
+                ", after=" + std::to_string(after_bytes) + ")");
+    }
+  }
+
+  // Backlog 2: 40-layer, 256-expert reserve probe must stay bounded (~16.4 MiB) for 256 passes!
+  {
+    PickScratch sc16, sc256;
+    sc16.reserve(4, 16, 32, 40, 256, 16, 2, 16);
+    sc256.reserve(4, 16, 256, 40, 256, 16, 2, 256);
+    const size_t b16 = sc16.allocated_bytes();
+    const size_t b256 = sc256.allocated_bytes();
+    constexpr size_t kLimitBytes = 24ULL << 20;  // strictly bounded near ~16.4 MiB, never 233 MiB!
+    check(b16 < kLimitBytes && b256 < kLimitBytes && b256 <= b16 + (1ULL << 20),
+          "40-layer 256-expert reserve bounded for 256 passes (b16=" + std::to_string(b16) +
+              ", b256=" + std::to_string(b256) + ")");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2550,6 +3060,9 @@ int main() {
   test_fast_runner_varying_ram_bytes_swap_order();
   test_residue_q3_and_disjoint_measured_block_qsa_32k();
   test_pick_scratch_zero_alloc_all_paths();
+  test_fixed_context_pos_101_residue_and_coupled_floor();
+  test_interior_context_101_ram_bytes_residue_coupled_and_affine();
+  test_interleaved_refusal_capacity_and_bounded_40layer_scratch();
 
   std::cout << "plan_prices_test: " << g_checks << " checks, " << g_fails << " failures\n";
   return g_fails == 0 ? 0 : 1;

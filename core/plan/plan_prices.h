@@ -261,11 +261,11 @@ struct InternedProgram {
   std::vector<CompiledWidthProfile> width_profiles;
 
   const CompiledWidthProfile* find_width_profile(int w) const noexcept {
-    if (w >= 1 && w <= FLYX_MAX_ROWS && hot_decode_profiles[size_t(w)].valid) {
-      return &hot_decode_profiles[size_t(w)];
-    }
     for (const auto& wp : width_profiles) {
       if (wp.width == w && wp.valid) return &wp;
+    }
+    if (w >= 1 && w <= FLYX_MAX_ROWS && hot_decode_profiles[size_t(w)].valid) {
+      return &hot_decode_profiles[size_t(w)];
     }
     return nullptr;
   }
@@ -352,6 +352,7 @@ struct PickScratch {
   };
 
   std::vector<EvaluatedCandidate> evaluated;
+  std::vector<std::string> evaluated_missing_pool;
   std::vector<PricedCandidate> priced_candidates;
   std::vector<CachedSplit> split_cache;
   size_t split_cache_used = 0;
@@ -381,8 +382,10 @@ struct PickScratch {
   void reserve(size_t max_candidates, size_t max_distinct_widths = 16, size_t max_passes = 32, size_t n_layers = 1,
                size_t max_experts = 0, size_t max_stages_per_layer = 16, size_t max_slots = 1,
                size_t max_work_passes = 1, size_t max_cpu_stages = 0, size_t min_ram_intervals = 0) {
-    evaluated.reserve(std::max<size_t>(1, max_candidates));
-    priced_candidates.reserve(std::max<size_t>(1, max_candidates));
+    const size_t n_cand = std::max<size_t>(1, max_candidates);
+    evaluated.reserve(n_cand);
+    if (evaluated_missing_pool.size() < n_cand) evaluated_missing_pool.resize(n_cand);
+    priced_candidates.reserve(n_cand);
     const size_t n_sc = std::max<size_t>(1, max_distinct_widths);
     if (split_cache.size() < n_sc) split_cache.resize(n_sc);
     for (auto& cs : split_cache) cs.split.runs.reserve(std::max<size_t>(4, max_passes));
@@ -391,39 +394,16 @@ struct PickScratch {
     if (fused_passes.empty()) fused_passes.resize(1);
     tmp_missing.reserve(256);
     winner_joins.reserve(16);
+    // Keep pre-reservation bounded by PassPricerScratch::kMaxWindowPasses (16) so
+    // long whole-group probes never scale linearly with max_work_passes; longer
+    // launches reuse or grow scratch lazily once if needed.
     pricing.reserve(max_work_passes, n_layers, max_experts, max_stages_per_layer, max_slots, max_cpu_stages,
                     min_ram_intervals);
-    // PassPricerScratch::reserve caps per_pass_work/schedule at kMaxWindowPasses (16);
-    // extend capacity for direct multi-pass whole-group launches up to max_work_passes.
-    if (max_work_passes > PassPricerScratch::kMaxWindowPasses) {
-      const size_t nl = std::max<size_t>(1, n_layers);
-      const size_t ms = std::max<size_t>(4, max_stages_per_layer);
-      if (pricing.per_pass_work.size() < max_work_passes) {
-        pricing.per_pass_work.resize(max_work_passes);
-      }
-      for (auto& pv : pricing.per_pass_work) {
-        if (pv.size() < nl) pv.resize(nl);
-        for (auto& lw : pv) {
-          lw.stages.reserve(ms);
-          lw.rows_per_expert.reserve(max_experts);
-        }
-      }
-      pricing.chunks.reserve(max_work_passes);
-      const size_t total_stages = max_work_passes * nl * ms;
-      pricing.stage_pool.reserve(total_stages);
-      while (pricing.stage_pool.size() < total_stages) {
-        interfaces::WorkStage ws;
-        ws.stage_id.reserve(31);
-        ws.kernel.reserve(31);
-        ws.depends_on.reserve(4);
-        pricing.stage_pool.push_back(std::move(ws));
-      }
-      pricing.schedule.reserve(total_stages, total_stages * 4, std::max<size_t>(1, max_slots), min_ram_intervals);
-    }
   }
 
   size_t allocated_bytes() const {
     size_t b = evaluated.capacity() * sizeof(EvaluatedCandidate) +
+               evaluated_missing_pool.capacity() * sizeof(std::string) +
                priced_candidates.capacity() * sizeof(PricedCandidate) +
                split_cache.capacity() * sizeof(CachedSplit) +
                winner_split.runs.capacity() * sizeof(SplitRun) +
@@ -432,6 +412,7 @@ struct PickScratch {
                tmp_missing.capacity() +
                winner_joins.capacity() * sizeof(JoinStats) + pricing.allocated_bytes();
     for (const auto& ev : evaluated) b += ev.missing.capacity();
+    for (const auto& s : evaluated_missing_pool) b += s.capacity();
     for (const auto& cs : split_cache) b += cs.split.runs.capacity() * sizeof(SplitRun);
     return b;
   }
