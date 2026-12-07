@@ -52,6 +52,8 @@ class LayoutGenerator {
     std::vector<std::string> kept_items;
     uint64_t resident_bytes = 0;
     uint64_t stream_bytes = 0;
+    std::optional<double> transfer_ms = 0.0;
+    std::string transfer_missing;
     uint64_t workspace_bytes = 0;
     uint64_t ring_bytes = 0;
     uint64_t kv_bytes = 0;

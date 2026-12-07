@@ -1284,7 +1284,7 @@ PickedPlan pick_fused_decode_plan(const PlanPrices& prices, const WorkKey& key, 
       scratch.evaluated.push_back(ev);
       return;
     }
-    if (is_move && std::isfinite(best_stay_ms) && round_trip >= best_stay_ms) {
+    if (!prices.domain.evaluate_all_candidates && is_move && std::isfinite(best_stay_ms) && round_trip >= best_stay_ms) {
       ++scratch.fused_moves_pruned_by_bound;
       ++scratch.pruned_count;
       ev.pruned = true;
@@ -2250,7 +2250,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
       const CompiledWidthProfile& hp = prog.hot_decode_profiles[size_t(r_rows)];
       const double lb = mc.move_total_ms + (hp.valid ? hp.min_pass_ms : 0.0);
       ev.lower_bound_ms = lb;
-      if (use_default_chooser && std::isfinite(best_ms) && lb > best_ms + 1e-12) {
+      if (!prices.domain.evaluate_all_candidates && use_default_chooser && std::isfinite(best_ms) && lb > best_ms + 1e-12) {
         ++scratch.op_count;
         ++scratch.pruned_count;
         ev.pruned = true;
@@ -2340,7 +2340,8 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
       lb += double(n_full) * full_wp->min_pass_ms;
     }
     ev.lower_bound_ms = lb;
-    if (!plain_mode && use_default_chooser && std::isfinite(best_ms) && lb > best_ms + 1e-12) {
+    if (!prices.domain.evaluate_all_candidates && !plain_mode && use_default_chooser && std::isfinite(best_ms) &&
+        lb > best_ms + 1e-12) {
       ++scratch.op_count;
       ++scratch.pruned_count;
       ev.pruned = true;

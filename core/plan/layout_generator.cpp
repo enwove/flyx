@@ -891,21 +891,32 @@ void LayoutGenerator::layouts_into(const PlanFacts& facts, const PlanState& stat
         }
       }
 
-      uint64_t stream_b = 0;
+      Layout lay;
+      auto account_upload = [&](uint64_t bytes, HostMemoryClass lane) {
+        if (bytes == 0) return;
+        lay.stream_bytes += bytes;
+        if (!lay.transfer_ms) return;
+        const auto upload = time.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_h2d, lane, double(bytes));
+        if (upload.ok) {
+          *lay.transfer_ms += upload.ms;
+        } else {
+          lay.transfer_ms.reset();
+          lay.transfer_missing = upload.missing;
+        }
+      };
       for (int l = 0; l < n_layers; ++l) {
         const auto& lm = facts.memory.layers[size_t(l)];
         if (!scratch.layer_dense_on_device[size_t(l)] && lm.dense_bytes > 0 && !lm.direct_weight_access) {
-          stream_b += lm.dense_bytes;
+          account_upload(lm.dense_bytes, HostMemoryClass::pinned);
         }
         if (lm.experts > 0 && lm.one_expert_bytes > 0 &&
             scratch.layer_cold_paths[size_t(l)] == interfaces::ColdExpertPath::gpu_reads_ram) {
           const int non_res = std::max(0, lm.experts - scratch.layer_resident_experts[size_t(l)]);
           const int max_distinct = std::min(non_res, w * std::max(1, lm.top_k));
-          stream_b += uint64_t(max_distinct) * lm.one_expert_bytes;
+          account_upload(uint64_t(max_distinct) * lm.one_expert_bytes, lm.expert_host_class);
         }
       }
 
-      Layout lay;
       lay.width = w;
       lay.order = order;
       lay.workspace_bytes = ws_bytes;
@@ -913,7 +924,6 @@ void LayoutGenerator::layouts_into(const PlanFacts& facts, const PlanState& stat
       lay.kv_bytes = kv_bytes;
       lay.fixed_scratch_bytes = fixed_scratch;
       lay.resident_bytes = mandatory_bytes + kept_ranked_bytes;
-      lay.stream_bytes = stream_b;
       lay.fits_vram = true;
       lay.mode = mode;
       lay.kept_items = std::move(kept_names);

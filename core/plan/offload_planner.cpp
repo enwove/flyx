@@ -187,6 +187,7 @@ PlanDomain make_domain(const PlanFacts& facts, const WorkKey& key, SessionKvStat
   }
   if (dom.ctx_max < dom.rows_max) dom.ctx_max = dom.rows_max;
   dom.collect_trace = opts.collect_trace;
+  dom.evaluate_all_candidates = opts.collect_trace;
   dom.plain_mode = opts.plain_mode;
   dom.compile_hot_decode = opts.compile_hot_decode;
   return dom;
@@ -207,10 +208,8 @@ struct BuiltDualPrices {
   std::vector<LayoutGenerator::Layout> exec_layouts;
   std::vector<LayoutGenerator::Layout> opt_layouts;
   std::vector<double> exec_compute_ms;
-  std::vector<double> exec_transfer_ms;
   std::vector<uint8_t> exec_whole_graph;
   std::vector<double> opt_compute_ms;
-  std::vector<double> opt_transfer_ms;
   std::vector<uint8_t> opt_whole_graph;
   std::optional<PlanPrices> exec_prices;
   std::optional<PlanPrices> opt_prices;
@@ -219,28 +218,17 @@ struct BuiltDualPrices {
   std::string optimal_missing;
 };
 
-void compute_layout_balance_metrics(const PlanFacts& facts, const TimeSource& time, const PassPricer& pricer,
+void compute_layout_balance_metrics(const PlanFacts& facts, const PassPricer& pricer,
                                     const WorkKey& key, SessionKvState session_kv, const SplitInput& split,
                                     const std::vector<LayoutGenerator::Layout>& lays,
-                                    std::vector<double>& c_ms_out, std::vector<double>& t_ms_out) {
+                                    std::vector<double>& c_ms_out) {
   c_ms_out.assign(lays.size(), 0.0);
-  t_ms_out.assign(lays.size(), 0.0);
   PassPricerScratch psc;
   psc.reserve(1, std::max<size_t>(1, facts.memory.layers.size()), 64, 16,
               size_t(std::max(1, facts.memory.weight_buffer_slots)));
 
   for (size_t i = 0; i < lays.size(); ++i) {
     const auto& lay = lays[i];
-    if (lay.stream_bytes > 0) {
-      TransferBound tb =
-          time.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_h2d, HostMemoryClass::pinned, double(lay.stream_bytes));
-      if (!tb.ok) {
-        tb = time.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_h2d, HostMemoryClass::pageable,
-                                   double(lay.stream_bytes));
-      }
-      if (tb.ok) t_ms_out[i] = tb.ms;
-    }
-
     const int pass_w = std::max(1, std::min(lay.width, key.rows));
     PassShape ps{int(session_kv.get(key.session).filled), pass_w, split.decode_round ? WorkPhase::decode : WorkPhase::prefill, 0, {}};
     ps.emit_head = split.decode_round || pass_w == key.rows;
@@ -267,7 +255,7 @@ void compute_layout_balance_metrics(const PlanFacts& facts, const TimeSource& ti
             c_sum += b.bound_ms;
           }
         }
-        c_ms_out[i] = (c_sum > 0.0) ? c_sum : std::max(0.0, pt.ms - t_ms_out[i]);
+        c_ms_out[i] = (c_sum > 0.0) ? c_sum : std::max(0.0, pt.ms - lay.transfer_ms.value_or(0.0));
       }
     }
   }
@@ -295,7 +283,7 @@ void compute_whole_graph_flags(const PlanFacts& facts, const WorkKey& key,
 }
 
 void build_dual_prices_bundle(const PlanFacts& facts, const PlanState& state, const BakedState& baked,
-                              const TimeSource& time, const PassPricer& pricer, const MoveCost& move_cost,
+                              const PassPricer& pricer, const MoveCost& move_cost,
                               const WorkKey& key, const SplitInput& split, const OffloadPlanner::Options& opts,
                               BuiltDualPrices& out) {
   out.valid = false;
@@ -313,10 +301,8 @@ void build_dual_prices_bundle(const PlanFacts& facts, const PlanState& state, co
     return;
   }
 
-  compute_layout_balance_metrics(facts, time, pricer, key, state.session_kv, split, out.exec_layouts, out.exec_compute_ms,
-                                 out.exec_transfer_ms);
-  compute_layout_balance_metrics(facts, time, pricer, key, state.session_kv, split, out.opt_layouts, out.opt_compute_ms,
-                                 out.opt_transfer_ms);
+  compute_layout_balance_metrics(facts, pricer, key, state.session_kv, split, out.exec_layouts, out.exec_compute_ms);
+  compute_layout_balance_metrics(facts, pricer, key, state.session_kv, split, out.opt_layouts, out.opt_compute_ms);
   compute_whole_graph_flags(facts, key, out.exec_layouts, out.exec_whole_graph);
   compute_whole_graph_flags(facts, key, out.opt_layouts, out.opt_whole_graph);
 
@@ -357,7 +343,7 @@ void record_generated_traces(const BuiltDualPrices& bundle, const PickScratch& e
     out_sc.generated_layouts.resize(total);
   }
 
-  auto populate_one = [&](size_t dst_idx, const LayoutGenerator::Layout& lay, double c_ms, double t_ms,
+  auto populate_one = [&](size_t dst_idx, const LayoutGenerator::Layout& lay, double c_ms,
                           bool whole_graph, const PickScratch& eval_sc, size_t cand_idx, bool is_opt) {
     auto& tr = out_sc.generated_layouts[dst_idx];
     tr.optimal = is_opt;
@@ -375,7 +361,8 @@ void record_generated_traces(const BuiltDualPrices& bundle, const PickScratch& e
     tr.head_on_device = lay.plan.layers.size() > 1 && lay.plan.layers.back().dense_on_device;
     tr.stream_bytes = lay.stream_bytes;
     tr.compute_ms = c_ms;
-    tr.transfer_ms = t_ms;
+    tr.transfer_ms = lay.transfer_ms;
+    assign_string_in_place(tr.transfer_missing, lay.transfer_missing);
     tr.priced_whole_graph = whole_graph;
     assign_string_vec_in_place(tr.kept_items, lay.kept_items);
 
@@ -393,23 +380,25 @@ void record_generated_traces(const BuiltDualPrices& bundle, const PickScratch& e
         tr.move_out_ms = ev.move_out_ms;
         tr.pass_ms = ev.pass_ms;
         tr.move_back_ms = ev.move_back_ms;
-        assign_string_in_place(tr.missing, ev.missing);
+        assign_string_in_place(tr.missing, ev.pruned ? "pruned by price lower bound" : ev.missing);
         break;
       }
+    }
+    if (!tr.priced_ok && tr.missing.empty()) {
+      const auto& missing = is_opt ? bundle.optimal_missing : bundle.build_missing;
+      assign_string_in_place(tr.missing, missing.empty() ? "layout price unavailable" : missing);
     }
   };
 
   for (size_t i = 0; i < n_exec; ++i) {
     const double cm = i < bundle.exec_compute_ms.size() ? bundle.exec_compute_ms[i] : 0.0;
-    const double tm = i < bundle.exec_transfer_ms.size() ? bundle.exec_transfer_ms[i] : 0.0;
     const bool wg = i < bundle.exec_whole_graph.size() && bundle.exec_whole_graph[i] != 0;
-    populate_one(i, bundle.exec_layouts[i], cm, tm, wg, exec_sc, i, false);
+    populate_one(i, bundle.exec_layouts[i], cm, wg, exec_sc, i, false);
   }
   for (size_t i = 0; i < n_opt; ++i) {
     const double cm = i < bundle.opt_compute_ms.size() ? bundle.opt_compute_ms[i] : 0.0;
-    const double tm = i < bundle.opt_transfer_ms.size() ? bundle.opt_transfer_ms[i] : 0.0;
     const bool wg = i < bundle.opt_whole_graph.size() && bundle.opt_whole_graph[i] != 0;
-    populate_one(n_exec + i, bundle.opt_layouts[i], cm, tm, wg, bundle.opt_scratch, i, true);
+    populate_one(n_exec + i, bundle.opt_layouts[i], cm, wg, bundle.opt_scratch, i, true);
   }
 
   // Compute crossing w* (narrowest width with T(w) <= C(w)) and decision margin
@@ -417,8 +406,9 @@ void record_generated_traces(const BuiltDualPrices& bundle, const PickScratch& e
   int w_star = 0;
   size_t w_star_idx = n_exec;
   for (size_t i = 0; i < n_exec; ++i) {
-    if (!out_sc.generated_layouts[i].priced_ok) continue;
-    if (out_sc.generated_layouts[i].transfer_ms <= out_sc.generated_layouts[i].compute_ms + 1e-12) {
+    const auto& layout = out_sc.generated_layouts[i];
+    if (!layout.priced_ok || !layout.transfer_ms) continue;
+    if (*layout.transfer_ms <= layout.compute_ms + 1e-12) {
       if (w_star == 0 || out_sc.generated_layouts[i].width < w_star) {
         w_star = out_sc.generated_layouts[i].width;
         w_star_idx = i;
@@ -454,7 +444,9 @@ PickedPlan run_dual_lookup(BuiltDualPrices& bundle, const WorkKey& key, SessionK
   }
 
   PickedPlan exec_pick = flyx::plan::pick_offload_plan(*bundle.exec_prices, key, split, scratch, session_kv);
+  scratch.gap.known = false;
   scratch.gap.has_gap = false;
+  scratch.gap.missing_actions.clear();
   scratch.gap.executable_total_ms = 0.0;
   scratch.gap.optimal_total_ms = 0.0;
   scratch.gap.gap_ms = 0.0;
@@ -476,6 +468,9 @@ PickedPlan run_dual_lookup(BuiltDualPrices& bundle, const WorkKey& key, SessionK
 
   if (bundle.opt_prices.has_value()) {
     PickedPlan opt_pick = flyx::plan::pick_offload_plan(*bundle.opt_prices, key, split, bundle.opt_scratch, session_kv);
+    scratch.gap.known = opt_pick.plan &&
+        std::all_of(bundle.opt_scratch.evaluated.begin(), bundle.opt_scratch.evaluated.end(),
+                    [](const auto& ev) { return ev.ok; });
     if (opt_pick.plan != nullptr) {
       copy_plan_in_place(scratch.owned_optimal_plan, *opt_pick.plan);
       scratch.optimal_total_ms = opt_pick.total_ms;
@@ -486,9 +481,10 @@ PickedPlan run_dual_lookup(BuiltDualPrices& bundle, const WorkKey& key, SessionK
       exec_pick.optimal_total_ms = opt_pick.total_ms;
 
       const size_t opt_idx = size_t(std::max(0, bundle.opt_scratch.picked_candidate_index));
-      const std::vector<std::string>& miss_acts =
-          (opt_idx < bundle.opt_layouts.size()) ? bundle.opt_layouts[opt_idx].missing_abilities
-                                                : std::vector<std::string>{};
+      if (opt_idx < bundle.opt_layouts.size()) {
+        assign_string_vec_in_place(scratch.gap.missing_actions, bundle.opt_layouts[opt_idx].missing_abilities);
+      }
+      const auto& miss_acts = scratch.gap.missing_actions;
       const bool differs = !same_plan_layout(scratch.owned_chosen_plan, scratch.owned_optimal_plan);
       const double raw_gap = exec_pick.total_ms - opt_pick.total_ms;
       if ((raw_gap > 1e-12 || !miss_acts.empty()) && (differs || !miss_acts.empty())) {
@@ -496,11 +492,8 @@ PickedPlan run_dual_lookup(BuiltDualPrices& bundle, const WorkKey& key, SessionK
         scratch.gap.executable_total_ms = exec_pick.total_ms;
         scratch.gap.optimal_total_ms = opt_pick.total_ms;
         scratch.gap.gap_ms = std::max(0.0, raw_gap);
-        assign_string_vec_in_place(scratch.gap.missing_actions, miss_acts);
         copy_plan_in_place(scratch.gap.optimal_plan, scratch.owned_optimal_plan);
         exec_pick.gap = &scratch.gap;
-      } else {
-        scratch.gap.missing_actions.clear();
       }
     } else if (refusal_detail) {
       for (const auto& ev : bundle.opt_scratch.evaluated) {
@@ -516,6 +509,16 @@ PickedPlan run_dual_lookup(BuiltDualPrices& bundle, const WorkKey& key, SessionK
 
   if (bundle.exec_prices->domain.collect_trace) {
     record_generated_traces(bundle, scratch, scratch);
+    if (std::any_of(scratch.generated_layouts.begin(), scratch.generated_layouts.end(),
+                    [](const auto& layout) { return layout.optimal && !layout.priced_ok; })) {
+      scratch.gap.known = false;
+    }
+  }
+  if (!scratch.gap.known) {
+    scratch.gap.has_gap = false;
+    exec_pick.optimal_plan = nullptr;
+    exec_pick.optimal_total_ms = 0.0;
+    exec_pick.gap = &scratch.gap;
   }
   return exec_pick;
 }
@@ -545,7 +548,6 @@ struct OffloadPlanner::Impl {
     ++builds;
     baked = make_baked_state(facts, state);
     time.emplace(facts.speed_table, BatchKind::single);
-    time_fused.emplace(facts.speed_table, BatchKind::fused_decode);
     pricer_single.emplace(make_pricer_for_facts(baked, facts, BatchKind::single));
     pricer_fused.emplace(make_pricer_for_facts(baked, facts, BatchKind::fused_decode));
     move_cost.emplace(*time);
@@ -553,12 +555,9 @@ struct OffloadPlanner::Impl {
     lru_clock = 0;
   }
 
-  std::optional<TimeSource> time_fused;
-
   BuiltDualPrices* find_or_build(const PlanFacts& facts, const PlanState& state, const WorkKey& key,
                                  const SplitInput& split) {
     const PassPricer& pricer = (key.kind == BatchKind::fused_decode) ? *pricer_fused : *pricer_single;
-    const TimeSource& ts = (key.kind == BatchKind::fused_decode) ? *time_fused : *time;
     if (split.cuts.empty()) {
       const int64_t filled = key.kind == BatchKind::single ? state.session_kv.get(key.session).filled : 0;
       // With no cuts or fresh-tail rule, candidate layout costs depend on
@@ -601,11 +600,11 @@ struct OffloadPlanner::Impl {
         c.session_kv[i] = state.session_kv.get(key.requests[i].session);
       }
       c.lru = ++lru_clock;
-      build_dual_prices_bundle(facts, state, baked, ts, pricer, *move_cost, key, split, opts, c);
+      build_dual_prices_bundle(facts, state, baked, pricer, *move_cost, key, split, opts, c);
       return &c;
     }
 
-    build_dual_prices_bundle(facts, state, baked, ts, pricer, *move_cost, key, split, opts, uncached_bundle);
+    build_dual_prices_bundle(facts, state, baked, pricer, *move_cost, key, split, opts, uncached_bundle);
     return &uncached_bundle;
   }
 };
@@ -693,7 +692,7 @@ PickedPlan OffloadPlanner::solve_from_scratch(const PlanFacts& facts, const Plan
   const MoveCost moves(time);
 
   BuiltDualPrices bundle;
-  build_dual_prices_bundle(facts, state, baked, time, pricer, moves, key, split, options, bundle);
+  build_dual_prices_bundle(facts, state, baked, pricer, moves, key, split, options, bundle);
   return run_dual_lookup(bundle, key, state.session_kv, split, scratch, refusal_detail);
 }
 

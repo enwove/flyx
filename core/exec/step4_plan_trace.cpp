@@ -71,7 +71,22 @@ std::string format_startup_trace(const StartupTraceRecord& rec) {
        << ",\"available_bytes\":" << room.available_bytes << ",\"shortfall_bytes\":" << room.shortfall_bytes()
        << '}';
   }
-  os << "],\"midpoints\":[";
+  os << "],\"layout_independent_widths\":[";
+  for (size_t i = 0; i < rec.layout_independent_widths.size(); ++i) {
+    if (i > 0) os << ',';
+    os << rec.layout_independent_widths[i];
+  }
+  os << "],\"preopen_row_buffers\":[";
+  for (size_t i = 0; i < rec.preopen_row_buffers.size(); ++i) {
+    if (i > 0) os << ',';
+    const auto& point = rec.preopen_row_buffers[i];
+    os << "{\"width\":" << point.width << ",\"bytes\":" << point.bytes
+       << ",\"free_before\":" << point.free_before << ",\"free_after\":" << point.free_after
+       << ",\"alloc_ms\":" << point.alloc_ms << ",\"free_ms\":" << point.free_ms << '}';
+  }
+  os << "],\"preopen_refusal\":";
+  append_json_escaped(os, rec.preopen_refusal);
+  os << ",\"midpoints\":[";
   for (size_t i = 0; i < rec.midpoints.size(); ++i) {
     if (i > 0) os << ',';
     const auto& p = rec.midpoints[i];
@@ -346,10 +361,14 @@ std::string format_unit_trace(const UnitTraceRecord& rec, const plan::PlanPrices
   }
   os << "],\"needs_rebuild\":" << (rec.needs_rebuild ? "true" : "false") << ",\"refusal_reason\":";
   append_json_escaped(os, rec.refusal_reason);
-  os << ",\"optimal_total_ms\":" << rec.optimal_total_ms
-     << ",\"has_gap\":" << (rec.has_gap ? "true" : "false")
-     << ",\"gap_ms\":" << rec.gap_ms
-     << ",\"w_star\":" << rec.w_star;
+  os << ",\"optimal_total_ms\":";
+  if (rec.gap_known) os << rec.optimal_total_ms;
+  else os << "null";
+  os << ",\"has_gap\":" << (rec.has_gap ? "true" : "false")
+     << ",\"gap_status\":\"" << (rec.gap_known ? "known" : "unknown") << "\",\"gap_ms\":";
+  if (rec.gap_known) os << rec.gap_ms;
+  else os << "null";
+  os << ",\"w_star\":" << rec.w_star;
   const char* balance_label = (rec.picked_width_balance == 1)
                                   ? "at_w_star"
                                   : (rec.picked_width_balance == 2
@@ -385,9 +404,18 @@ std::string format_unit_trace(const UnitTraceRecord& rec, const plan::PlanPrices
        << ",\"resident_experts_total\":" << gl.resident_experts_total
        << ",\"stream_bytes\":" << gl.stream_bytes
        << ",\"compute_ms\":" << gl.compute_ms
-       << ",\"transfer_ms\":" << gl.transfer_ms
-       << ",\"total_ms\":" << gl.total_ms
-       << ",\"priced_ok\":" << (gl.priced_ok ? "true" : "false")
+       << ",\"transfer_ms\":";
+    if (gl.transfer_ms) os << *gl.transfer_ms;
+    else os << "null";
+    os << ",\"transfer_missing\":";
+    append_json_escaped(os, gl.transfer_missing);
+    os << ",\"total_ms\":" << gl.total_ms
+       << ",\"move_out_ms\":" << gl.move_out_ms
+       << ",\"pass_ms\":" << gl.pass_ms
+       << ",\"move_back_ms\":" << gl.move_back_ms
+       << ",\"missing\":";
+    append_json_escaped(os, gl.missing);
+    os << ",\"priced_ok\":" << (gl.priced_ok ? "true" : "false")
        << ",\"pricing_method\":\"" << (gl.priced_whole_graph ? "whole_graph" : "stage_sum") << '"'
        << ",\"kept_items\":[";
     for (size_t k = 0; k < gl.kept_items.size(); ++k) {

@@ -286,6 +286,7 @@ struct MergedCandidate {
 
 // Section 3 gap record when the backend cannot run the physical optimum.
 struct GapRecord {
+  bool known = true;
   bool has_gap = false;
   double executable_total_ms = 0.0;
   double optimal_total_ms = 0.0;
@@ -306,7 +307,8 @@ struct GeneratedLayoutTrace {
   bool head_on_device = false;
   uint64_t stream_bytes = 0;
   double compute_ms = 0.0;   // C(w): pass compute time for width w
-  double transfer_ms = 0.0;  // T(w): stream bytes / measured upload speed
+  std::optional<double> transfer_ms = 0.0;
+  std::string transfer_missing;  // T(w): stream bytes / measured upload speed
   double total_ms = 0.0;
   double move_out_ms = 0.0;
   double pass_ms = 0.0;
@@ -487,6 +489,7 @@ struct PlanDomain {
   bool fused_no_move_only_at_most_3_cold_paths = false;  // explicit eligibility rule (Section 5 Lookup Step 4)
   bool plain_mode = false;  // Section 5 "Run first" Plain seam: replay passes (<=16 1-by-1, >16 sampled), no compilation/pruning
   bool compile_hot_decode = false;  // When plain_mode is true, still compile hot_decode_profiles (rows <= FLYX_MAX_ROWS) for sub-us decode
+  bool evaluate_all_candidates = false;  // collect an exact quote for every generated layout
   bool operator==(const PlanDomain&) const = default;
 };
 

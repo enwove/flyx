@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -68,6 +69,77 @@ struct QuotedPlanSet {
   std::vector<plan::PlanTrafficOverlay> overlays;
   std::vector<plan::MemoryNeeded::CandidateQuote> bills;
 };
+
+std::vector<std::pair<std::string, std::string>> startup_stage_kernels() {
+  return {
+      {"ple", "cuda_ple"},
+      {"hc_attn_mix", "cuda_hc_mix"},
+      {"hc_ffn_mix", "cuda_hc_mix"},
+      {"hc_attn_scatter", "cuda_hc_scatter"},
+      {"hc_ffn_scatter", "cuda_hc_scatter"},
+      {"attn_qkv", "cuda_attn_qkv"},
+      {"qsa_index", "cuda_qsa_index"},
+      {"attn_gpu", "cuda_attn_gpu"},
+      {"attn_gpu_decode", "cuda_attn_gpu_decode"},
+      {"attn_gpu_prefill", "cuda_attn_gpu_prefill"},
+      {"qsa_attn_gpu_decode", "cuda_qsa_attn_gpu_decode"},
+      {"qsa_attn_gpu_prefill", "cuda_qsa_attn_gpu_prefill"},
+      {"attn_cpu", "cpu_attn"},
+      {"attn_merge", "cuda_attn_merge"},
+      {"attn_o", "cuda_attn_o"},
+      {"gdn_qkv", "cuda_gdn_qkv"},
+      {"gdn_round", "cuda_gdn_round"},
+      {"gdn_conv", "cuda_gdn_conv"},
+      {"gdn_recur", "cuda_gdn_recur"},
+      {"gdn_o", "cuda_gdn_o"},
+      {"ffn", "cuda_ffn"},
+      {"moe_router", "cuda_moe_router"},
+      {"moe_router_decode", "cuda_moe_router_decode"},
+      {"moe_router_prefill", "cuda_moe_router_prefill"},
+      {"moe_cpu", "cpu_moe"},
+      {"moe_gpu", "cuda_moe_gpu"},
+      {"moe_gpu_decode", "cuda_moe_gpu_decode"},
+      {"moe_gpu_prefill", "cuda_moe_gpu_prefill"},
+      {"moe_gpu_act", "cuda_moe_gpu_act"},
+      {"moe_shared", "cuda_moe_shared"},
+      {"moe_merge", "cuda_moe_merge"},
+    };
+}
+
+int startup_representative_block(const flyx_model_desc& mdesc, const plan::KernelScope& ks) {
+    const std::string& k = ks.kernel;
+    const auto& d = ks.dims;
+    if (d.weight_storage_block >= 0 && d.weight_storage_block < mdesc.n_blocks)
+      return d.weight_storage_block;
+    for (int32_t bi = 0; bi < mdesc.n_blocks; ++bi) {
+      const auto& b = mdesc.blocks[bi];
+      if (k.rfind("cuda_gdn_", 0) == 0 && b.kind == FLYX_BLOCK_GDN) {
+        if ((d.gdn_nk <= 0 || b.gdn.nk == d.gdn_nk) && (d.gdn_dv <= 0 || b.gdn.dv == d.gdn_dv)) return int(bi);
+      } else if ((k.rfind("cuda_attn_", 0) == 0 || k.rfind("cuda_qsa_", 0) == 0) &&
+                 (b.kind == FLYX_BLOCK_ATTN || b.kind == FLYX_BLOCK_REL_ATTN)) {
+        const bool want_qsa = (d.qsa_keep > 0 && d.qsa_group > 0);
+        if (b.kind == FLYX_BLOCK_ATTN) {
+          const bool has_qsa = (b.attn.has_indexer != 0);
+          if (want_qsa == has_qsa && (d.n_heads <= 0 || b.attn.n_heads == d.n_heads) &&
+              b.attn.window == d.sliding_window) {
+            return int(bi);
+          }
+        } else if (!want_qsa && (d.n_heads <= 0 || b.rel_attn.n_heads == d.n_heads) &&
+                   b.rel_attn.window == d.sliding_window) {
+          return int(bi);
+        }
+      } else if (k.rfind("cuda_moe_", 0) == 0 && b.kind == FLYX_BLOCK_MOE) {
+        if (b.moe.n_experts == d.n_experts && b.moe.inter == d.expert_inter) return int(bi);
+      } else if (k == "cuda_ffn" && b.kind == FLYX_BLOCK_MLP) {
+        if (b.mlp.inter == d.inter) return int(bi);
+      } else if (k.rfind("cuda_hc_", 0) == 0 && b.kind == FLYX_BLOCK_HC) {
+        return int(bi);
+      } else if (k == "cuda_ple" && b.kind == FLYX_BLOCK_PLE) {
+        return int(bi);
+      }
+    }
+    return -1;
+}
 
 int new_planner_legal_max_prefill_rows(int backend_max, int ctx, int align) {
   const int safe_ctx = std::max(1, ctx);
@@ -7417,6 +7489,19 @@ void Engine::step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult
       trace.gap.gap_ms = std::max(0.0, picked.total_ms - picked.optimal_total_ms);
       picked.gap = &trace.gap;
     }
+    rec.gap_known = comparison.gap ? comparison.gap->known : comparison.optimal_plan != nullptr;
+    if (picked.optimal_plan) rec.optimal_plan = *picked.optimal_plan;
+    rec.optimal_total_ms = picked.optimal_total_ms;
+    if (picked.gap) {
+      rec.has_gap = picked.gap->has_gap;
+      rec.gap_ms = picked.gap->gap_ms;
+      rec.missing_actions = picked.gap->missing_actions;
+    }
+    rec.generated_layouts = trace.generated_layouts;
+    rec.w_star = trace.w_star;
+    rec.picked_width_balance = trace.picked_width_balance;
+    rec.balance_compute_saved_ms = trace.balance_compute_saved_ms;
+    rec.balance_extra_return_ms = trace.balance_extra_return_ms;
     if (!missing.empty()) {
       step4_plan_trace_->write_refusal(comparison.plan ? "optimal_layout" : "layout_comparison", missing, "");
     }
@@ -9848,7 +9933,9 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       step4_cache_id_.driver_version = os::gpu_driver_version();
       step4_cache_id_.backend_name = backend_name_;
       step4_cache_id_.backend_build = backend_build_;
-      step4_cache_id_.model_id = std::to_string(files_id_) + "|" + clean_backend_opts;
+      step4_cache_id_.model_id = std::to_string(files_id_) + "|" + clean_backend_opts +
+                                 "|ctx=" + std::to_string(target_ctx) +
+                                 "|prefill=" + std::to_string(opt_.prefill_chunk);
       std::string did;
       for (int d = 0; d < model_->drafters(); ++d) {
         if (!did.empty()) did += "+";
@@ -9868,14 +9955,19 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       plan::TimeSource pre_ts(new_planner_speed_, plan::BatchKind::single);
       const auto h2d_chk = pre_ts.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_h2d,
                                                    plan::HostMemoryClass::pinned, 16.0 * 1024.0 * 1024.0);
-      if (!h2d_chk.ok && api_->startup_measure_pcie) {
+      const auto tiny_h2d = pre_ts.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_h2d,
+                                                       plan::HostMemoryClass::pinned, 512.0);
+      const auto tiny_d2h = pre_ts.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_d2h,
+                                                       plan::HostMemoryClass::pinned, 512.0);
+      if ((!h2d_chk.ok || !tiny_h2d.ok || !tiny_d2h.ok) && api_->startup_measure_pcie) {
         double max_exp_b = 4.0 * 1024.0 * 1024.0;
         double max_layer_b = 32.0 * 1024.0 * 1024.0;
         for (const auto& lm : last_layer_meta) {
           if (lm.per_expert_bytes > 0) max_exp_b = std::max(max_exp_b, double(lm.per_expert_bytes));
           if (lm.dense_bytes > 0) max_layer_b = std::max(max_layer_b, double(lm.dense_bytes));
         }
-        const double pre_sizes[4] = {4096.0, max_exp_b, max_layer_b, std::max(max_layer_b * 2.0, 64.0 * 1024.0 * 1024.0)};
+        const double pre_sizes[] = {512.0, 2048.0, 4096.0, 16384.0, max_exp_b, max_layer_b,
+                                    std::max(max_layer_b * 2.0, 64.0 * 1024.0 * 1024.0)};
         for (int dir = 0; dir <= 1; ++dir) {
           for (int pin = 0; pin <= 1; ++pin) {
             plan::MeasurementSeries ms;
@@ -9885,6 +9977,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
                                    : interfaces::WorkStage::Device::pcie_d2h;
             ms.host_memory_class = (pin == 1) ? plan::HostMemoryClass::pinned : plan::HostMemoryClass::pageable;
             for (double sz : pre_sizes) {
+              if (pin == 0 && (sz == 512.0 || sz == 2048.0 || sz == 16384.0)) continue;
               flyx_startup_point_result pr{};
               if (api_->startup_measure_pcie(dir, pin, static_cast<uint64_t>(sz), 3, &pr) == 0 && pr.ok &&
                   pr.sample_count >= 3 && pr.min_ms > 0.0 && pr.max_ms >= pr.min_ms) {
@@ -10330,11 +10423,190 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
 
   std::string last_open_error;
   std::string active_open_opts;
+  exec::StartupMeasurementReport preopen_prefill;
+  std::vector<exec::StartupRowBufferTrace> preopen_row_buffers;
+  std::vector<int> preopen_widths;
+  std::string preopen_refusal;
+  std::string preopen_model_key;
+  auto measure_before_serving_open = [&](const plan::MemoryNeeded::CandidateQuote& winner,
+                                         const flyx_open_options& serving) {
+    const auto pass_layers = model_->pass_layers();
+    if (new_planner_speed_injected_ || !flyx_backend_has_startup_probe(api_) ||
+        !flyx_backend_has_prefill_workspace(api_) || max_experts != 0 || !pass_layers.enabled() ||
+        winner.gpu_layers <= 0 || winner.max_ctx <= winner.rows_per_pass) return;
+    const auto model_key = exec::model_startup_cache_key(step4_cache_id_);
+    if (model_key == preopen_model_key) return;
+    preopen_model_key = model_key;
+    preopen_widths = new_planner_speed_.layout_independent_prefill_widths;
+    const bool measured_narrow_embed = std::any_of(new_planner_speed_.measurement_series.begin(),
+        new_planner_speed_.measurement_series.end(), [](const auto& series) {
+          return series.kernel == "prefill_embed_device" &&
+                 std::any_of(series.points.begin(), series.points.end(), [](const auto& p) { return p.rows == 1; });
+        });
+    if (!preopen_widths.empty() && measured_narrow_embed) return;
+    preopen_widths.clear();
+
+    const auto available = query_live_available();
+    flyx_open_options probe_options = serving;
+    probe_options.gpu_layers_plus_one = flyx_encode_cap(0);
+    std::string probe_opts = serving.options ? serving.options : "";
+    // This private open measures the device embedding alternative even if the
+    // serving load elects to keep its embedding table on the host.
+    if (std::strcmp(api_->name, "cuda") == 0) {
+      probe_opts += probe_opts.empty() ? "embed=gpu" : ",embed=gpu";
+      probe_options.options = probe_opts.c_str();
+    }
+    const flyx_open_layout_options exact_probe{probe_options, nullptr, 0};
+    flyx_bmodel* raw_probe = nullptr;
+    const int rc = pinned_load && available && available->free_pinned_ram_bytes
+                       ? api_->open_layout_with_pinned_room(
+                             &model_->desc(), &exact_probe, *available->free_pinned_ram_bytes, &raw_probe)
+                       : api_->open(&model_->desc(), &probe_options, &raw_probe);
+    std::unique_ptr<flyx_bmodel, decltype(api_->close)> probe(raw_probe, api_->close);
+    if (rc != 0 || !probe) {
+      preopen_refusal = api_->last_error ? api_->last_error() : "independent prefill probe open failed";
+      return;
+    }
+    const auto abilities = exec::query_backend_abilities(api_, probe.get());
+    if (!abilities || abilities->max_live_prefill_rows <= FLYX_MAX_ROWS) {
+      preopen_refusal = "independent prefill probe has no wide workspace";
+      return;
+    }
+    const int align = opt_.prefill_chunk > 0 || !api_->prefill_align
+                          ? 1 : std::max(1, int(api_->prefill_align(probe.get())));
+    const int requested = opt_.prefill_chunk > 0 ? opt_.prefill_chunk : winner.max_ctx;
+    const int w_max = new_planner_legal_max_prefill_rows(abilities->max_live_prefill_rows, requested, align);
+    if (w_max <= FLYX_MAX_ROWS) return;
+    auto add_width = [&](int w) {
+      if (w > FLYX_MAX_ROWS && w <= w_max && w % align == 0) preopen_widths.push_back(w);
+    };
+    add_width(w_max);
+    add_width(winner.rows_per_pass);
+    for (int64_t w = align; w <= w_max; w *= 2) add_width(int(w));
+    for (int w : abilities->kernel_widths) add_width(w);
+    if (available && available->free_vram_known) {
+      const uint64_t fixed = winner.device_bytes - std::min(winner.device_bytes, winner.workspace_bytes);
+      const uint64_t serving_budget = available->free_vram - std::min(available->free_vram, fixed);
+      int lo = 0, hi = w_max / align;
+      while (lo < hi) {
+        const int mid = hi - (hi - lo) / 2;
+        const auto ws = exec::query_prefill_workspace(api_, probe.get(), mid * align,
+                                                       interfaces::PrefillOrder::pass_by_pass);
+        if (ws && ws->workspace_bytes <= serving_budget) lo = mid;
+        else hi = mid - 1;
+      }
+      add_width(lo * align);
+    }
+    std::sort(preopen_widths.begin(), preopen_widths.end());
+    preopen_widths.erase(std::unique(preopen_widths.begin(), preopen_widths.end()), preopen_widths.end());
+
+    flyx_startup_stage_req placement_query{};
+    placement_query.block_index = pass_layers.embed_block;
+    placement_query.force_round = FLYX_STARTUP_PASS_PLACEMENT;
+    flyx_startup_stages_result placement{};
+    if (api_->startup_measure_stages(probe.get(), &placement_query, &placement) != 0 || !placement.ok) {
+      preopen_refusal = "independent prefill probe could not identify embedding placement";
+      return;
+    }
+    flyx_startup_switch_info sw{};
+    if (api_->startup_query_switches) (void)api_->startup_query_switches(probe.get(), &sw);
+    plan::BakedState baked;
+    baked.layer_static = req.layer_static;
+    baked.cpu_threads = std::max(1, int(std::thread::hardware_concurrency() / 2));
+    baked.residency.assign(size_t(n_layers), {true, 0, winner.max_ctx});
+    plan::LayerStatic embed, head;
+    embed.kind = interfaces::LayerKind::embed;
+    head.kind = interfaces::LayerKind::head;
+    embed.direct_weight_access = head.direct_weight_access = true;
+    if (pass_layers.tied) head.shared_residency_layer = 0;
+    baked.layer_static.insert(baked.layer_static.begin(), embed);
+    baked.layer_static.push_back(head);
+    baked.residency.insert(baked.residency.begin(), {placement.block_min_ms != 0, 0, 0});
+    baked.residency.push_back({placement.block_max_ms != 0, 0, 0});
+
+    plan::OffloadPlan shape = plan::make_uniform_plan(n_layers + 2, true, 0, w_max);
+    shape.layers.front().dense_on_device = baked.residency.front().dense_on_device;
+    shape.layers.back().dense_on_device = baked.residency.back().dense_on_device;
+    const auto stage_kernels = startup_stage_kernels();
+    const auto work = [&](int l, const interfaces::LayerWorkInput& in) {
+      auto input = in;
+      input.layer_index = l - 1;
+      input.shape.moe_prefill_min_rows = sw.moe_prefill_min_rows;
+      input.shape.gdn_round_max_rows = sw.gdn_round_max_rows > 0 ? sw.gdn_round_max_rows : -1;
+      input.stage_kernels_ref = &stage_kernels;
+      auto lw = model_->layer_work(input);
+      lw.layer_index = l;
+      return std::optional<interfaces::LayerWork>(std::move(lw));
+    };
+    exec::HardwareCacheInfo hw{sw.gpu_l2_cache_bytes, sw.cpu_l3_cache_bytes, preopen_widths};
+    auto scopes = exec::collect_scopes_to_measure(baked, {shape}, work, w_max, winner.max_ctx, req.dtypes,
+                                                  {}, {}, false, sw.moe_prefill_min_rows,
+                                                  sw.gdn_round_max_rows > 0 ? sw.gdn_round_max_rows : -1, hw);
+    std::erase_if(scopes.pass_layers, [](const auto& pass) {
+      return pass.mode != FLYX_STARTUP_PASS_EMBED || pass.round;
+    });
+    std::erase_if(scopes.kernels, [](auto& kernel) {
+      std::erase_if(kernel.rows, [](int w) { return w <= FLYX_MAX_ROWS; });
+      return kernel.rows.empty() || kernel.scope.device != interfaces::WorkStage::Device::gpu;
+    });
+    scopes.transfers.clear();
+    scopes.transfer_bytes.clear();
+    scopes.measure_concurrent_ram = false;
+    const auto& desc = model_->desc();
+    auto ops = exec::make_backend_startup_probe_ops(
+        api_, probe.get(), -1, nullptr, nullptr,
+        [&](const plan::KernelScope& scope) { return startup_representative_block(desc, scope); },
+        std::max(winner.max_ctx, w_max) + FLYX_MAX_ROWS);
+    exec::StartupMeasurementOptions options;
+    options.repeats = 3;
+    options.budget_ms = 240000.0;
+    options.allow_vram_skip_wide = true;
+    options.legal_widths = preopen_widths;
+    const bool kernels_covered = exec::run_startup_measurement(scopes, ops, options, &new_planner_speed_,
+                                                               &preopen_prefill);
+    if (!kernels_covered) preopen_refusal = preopen_prefill.refusal_reason;
+
+    for (int width : preopen_widths) {
+      const auto ws = exec::query_prefill_workspace(api_, probe.get(), width, interfaces::PrefillOrder::pass_by_pass);
+      if (!ws) continue;
+      flyx_startup_stage_req request{};
+      request.force_round = FLYX_STARTUP_ROW_BUFFERS;
+      request.rows = width;
+      request.repeats = 3;
+      flyx_startup_stages_result result{};
+      if (api_->startup_measure_stages(probe.get(), &request, &result) != 0 || !result.ok || result.n_stages != 2) {
+        preopen_prefill.scopes_skipped_for_vram.push_back("pre-open row buffers at " + std::to_string(width) +
+                                                        " rows (" + std::to_string(ws->workspace_bytes) + " bytes)");
+        continue;
+      }
+      const auto& alloc = result.stages[0];
+      const auto& release = result.stages[1];
+      const double bytes = double(ws->workspace_bytes);
+      if (plan::record_row_buffer_point(new_planner_speed_, false, bytes, alloc.min_ms, alloc.max_ms,
+                                        alloc.sample_count, nullptr) &&
+          plan::record_row_buffer_point(new_planner_speed_, true, bytes, release.min_ms, release.max_ms,
+                                        release.sample_count, nullptr)) {
+        preopen_row_buffers.push_back({width, ws->workspace_bytes, std::bit_cast<uint64_t>(result.sum_min_ms),
+                                      std::bit_cast<uint64_t>(result.sum_max_ms), alloc.max_ms, release.max_ms});
+        preopen_prefill.scopes_measured += 2;
+        ++new_planner_speed_.version;
+      }
+    }
+    if (kernels_covered && !preopen_row_buffers.empty() && preopen_row_buffers.back().width == w_max) {
+      new_planner_speed_.layout_independent_prefill_widths = preopen_widths;
+    }
+    if (preopen_prefill.scopes_measured > 0 && !step4_cache_dir_.empty()) {
+      exec::save_model_startup_measurements(step4_cache_dir_, model_key, new_planner_speed_, nullptr);
+      exec::save_startup_measurements(step4_cache_dir_, exec::startup_cache_key(step4_cache_id_),
+                                      new_planner_speed_, preopen_prefill.event_overhead_ms);
+    }
+  };
   req.open_once = [&](const plan::MemoryNeeded::CandidateQuote& winner, std::optional<uint64_t> pinned_room) -> int {
     flyx_open_options open_oo =
         build_open_opts(winner.gpu_layers, winner.gpu_experts_per_layer, winner.max_ctx, winner.cold_path, winner.order,
                         &active_open_opts);
     if (ple && open_oo.ple_placement == FLYX_PLE_AUTO) open_oo.ple_placement = FLYX_PLE_HOST;
+    measure_before_serving_open(winner, open_oo);
     invalidate_new_planner_wall_quotes();
     const auto counts = layer_experts(winner.gpu_experts_per_layer, winner.layer_residency);
     const flyx_open_layout_options exact{open_oo, counts.data(), uint32_t(counts.size())};
@@ -11048,39 +11320,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     step4_moe_prefill_min_rows_ = sw.moe_prefill_min_rows;
     step4_gdn_round_max_rows_ = sw.gdn_round_max_rows > 0 ? sw.gdn_round_max_rows : -1;
 
-    new_planner_stage_kernels_ = {
-        {"ple", "cuda_ple"},
-        {"hc_attn_mix", "cuda_hc_mix"},
-        {"hc_ffn_mix", "cuda_hc_mix"},
-        {"hc_attn_scatter", "cuda_hc_scatter"},
-        {"hc_ffn_scatter", "cuda_hc_scatter"},
-        {"attn_qkv", "cuda_attn_qkv"},
-        {"qsa_index", "cuda_qsa_index"},
-        {"attn_gpu", "cuda_attn_gpu"},
-        {"attn_gpu_decode", "cuda_attn_gpu_decode"},
-        {"attn_gpu_prefill", "cuda_attn_gpu_prefill"},
-        {"qsa_attn_gpu_decode", "cuda_qsa_attn_gpu_decode"},
-        {"qsa_attn_gpu_prefill", "cuda_qsa_attn_gpu_prefill"},
-        {"attn_cpu", "cpu_attn"},
-        {"attn_merge", "cuda_attn_merge"},
-        {"attn_o", "cuda_attn_o"},
-        {"gdn_qkv", "cuda_gdn_qkv"},
-        {"gdn_round", "cuda_gdn_round"},
-        {"gdn_conv", "cuda_gdn_conv"},
-        {"gdn_recur", "cuda_gdn_recur"},
-        {"gdn_o", "cuda_gdn_o"},
-        {"ffn", "cuda_ffn"},
-        {"moe_router", "cuda_moe_router"},
-        {"moe_router_decode", "cuda_moe_router_decode"},
-        {"moe_router_prefill", "cuda_moe_router_prefill"},
-        {"moe_cpu", "cpu_moe"},
-        {"moe_gpu", "cuda_moe_gpu"},
-        {"moe_gpu_decode", "cuda_moe_gpu_decode"},
-        {"moe_gpu_prefill", "cuda_moe_gpu_prefill"},
-        {"moe_gpu_act", "cuda_moe_gpu_act"},
-        {"moe_shared", "cuda_moe_shared"},
-        {"moe_merge", "cuda_moe_merge"},
-    };
+    new_planner_stage_kernels_ = startup_stage_kernels();
     const std::string r0_cand_id = new_planner_.active.candidate_id;
     plan::BakedState runtime_baked;
     runtime_baked.residency = new_planner_.layer_residency;
@@ -11166,6 +11406,9 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
           }
           if (lo > 0) qgrid.legal_widths.push_back(lo * eff_align);
         }
+        for (int w : preopen_widths) {
+          if (w <= engine_max_rows && w % eff_align == 0) qgrid.legal_widths.push_back(w);
+        }
         std::sort(qgrid.legal_widths.begin(), qgrid.legal_widths.end());
         qgrid.legal_widths.erase(std::unique(qgrid.legal_widths.begin(), qgrid.legal_widths.end()),
                                  qgrid.legal_widths.end());
@@ -11230,6 +11473,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     for (const auto& p : cand_plans) {
       w_max = std::max(w_max, p.rows_per_pass);
     }
+    if (!preopen_widths.empty()) w_max = std::max(w_max, preopen_widths.back());
     if (cand_plans.empty()) {
       cand_plans.push_back(plan::make_uniform_plan(n_layers, new_planner_.gpu_layers >= n_layers,
                                                    plan::plan_min_resident_experts(new_planner_.active.placement),
@@ -11333,12 +11577,8 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     }
 
     exec::HardwareCacheInfo hw_cache{sw.gpu_l2_cache_bytes, sw.cpu_l3_cache_bytes, {}};
-    if (live_abilities) {
-      for (int width : live_abilities->kernel_widths) {
-        if (width <= w_max && std::binary_search(legal_probe_widths.begin(), legal_probe_widths.end(), width)) {
-          hw_cache.reported_rows.push_back(width);
-        }
-      }
+    for (int width : legal_probe_widths) {
+      if (width <= w_max) hw_cache.reported_rows.push_back(width);
     }
     for (int32_t i = 0; i < sw.n_graph_widths && i < 16; ++i) {
       if (sw.graph_widths[i] > 0) hw_cache.reported_rows.push_back(sw.graph_widths[i]);
@@ -11381,39 +11621,8 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         /*measure_graph_capture=*/true, step4_moe_prefill_min_rows_, step4_gdn_round_max_rows_, hw_cache);
 
     const flyx_model_desc& mdesc = model_->desc();
-    auto find_rep_block = [&mdesc](const plan::KernelScope& ks) -> int {
-      const std::string& k = ks.kernel;
-      const auto& d = ks.dims;
-      if (d.weight_storage_block >= 0 && d.weight_storage_block < mdesc.n_blocks)
-        return d.weight_storage_block;
-      for (int32_t bi = 0; bi < mdesc.n_blocks; ++bi) {
-        const auto& b = mdesc.blocks[bi];
-        if (k.rfind("cuda_gdn_", 0) == 0 && b.kind == FLYX_BLOCK_GDN) {
-          if ((d.gdn_nk <= 0 || b.gdn.nk == d.gdn_nk) && (d.gdn_dv <= 0 || b.gdn.dv == d.gdn_dv)) return int(bi);
-        } else if ((k.rfind("cuda_attn_", 0) == 0 || k.rfind("cuda_qsa_", 0) == 0) &&
-                   (b.kind == FLYX_BLOCK_ATTN || b.kind == FLYX_BLOCK_REL_ATTN)) {
-          const bool want_qsa = (d.qsa_keep > 0 && d.qsa_group > 0);
-          if (b.kind == FLYX_BLOCK_ATTN) {
-            const bool has_qsa = (b.attn.has_indexer != 0);
-            if (want_qsa == has_qsa && (d.n_heads <= 0 || b.attn.n_heads == d.n_heads) &&
-                b.attn.window == d.sliding_window) {
-              return int(bi);
-            }
-          } else if (!want_qsa && (d.n_heads <= 0 || b.rel_attn.n_heads == d.n_heads) &&
-                     b.rel_attn.window == d.sliding_window) {
-            return int(bi);
-          }
-        } else if (k.rfind("cuda_moe_", 0) == 0 && b.kind == FLYX_BLOCK_MOE) {
-          if (b.moe.n_experts == d.n_experts && b.moe.inter == d.expert_inter) return int(bi);
-        } else if (k == "cuda_ffn" && b.kind == FLYX_BLOCK_MLP) {
-          if (b.mlp.inter == d.inter) return int(bi);
-        } else if (k.rfind("cuda_hc_", 0) == 0 && b.kind == FLYX_BLOCK_HC) {
-          return int(bi);
-        } else if (k == "cuda_ple" && b.kind == FLYX_BLOCK_PLE) {
-          return int(bi);
-        }
-      }
-      return -1;
+    auto find_rep_block = [&mdesc](const plan::KernelScope& scope) {
+      return startup_representative_block(mdesc, scope);
     };
 
     const int home_exp = dyn_.on ? plan::plan_min_resident_experts(new_planner_.active.placement) : -1;
@@ -11438,11 +11647,18 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     auto write_startup_trace = [&]() {
       if (step4_plan_trace_ && step4_plan_trace_->enabled()) {
         exec::StartupTraceRecord srec;
-        srec.startup_measurement_ms = startup_rep.startup_measurement_ms;
-        srec.cache_hit = startup_rep.loaded_from_cache && startup_rep.scopes_measured == 0;
+        srec.startup_measurement_ms = startup_rep.startup_measurement_ms + preopen_prefill.startup_measurement_ms;
+        srec.cache_hit = startup_rep.loaded_from_cache &&
+                         startup_rep.scopes_measured + preopen_prefill.scopes_measured == 0;
+        srec.layout_independent_widths = preopen_widths;
+        srec.preopen_row_buffers = preopen_row_buffers;
+        srec.preopen_refusal = preopen_refusal;
         srec.cache_key = exec::startup_cache_key(step4_cache_id_);
-        srec.scopes_measured = startup_rep.scopes_measured;
+        srec.scopes_measured = startup_rep.scopes_measured + preopen_prefill.scopes_measured;
         srec.scopes_skipped_for_vram = startup_rep.scopes_skipped_for_vram;
+        srec.scopes_skipped_for_vram.insert(srec.scopes_skipped_for_vram.end(),
+                                           preopen_prefill.scopes_skipped_for_vram.begin(),
+                                           preopen_prefill.scopes_skipped_for_vram.end());
         srec.width_shortfalls = startup_rep.width_shortfalls;
         srec.midpoints = startup_rep.midpoints;
         step4_plan_trace_->write_startup(srec);

@@ -30,6 +30,15 @@ struct SpeedSeriesTraceRecord {
   double bound_ms = 0.0;
 };
 
+struct StartupRowBufferTrace {
+  int width = 0;
+  uint64_t bytes = 0;
+  uint64_t free_before = 0;
+  uint64_t free_after = 0;
+  double alloc_ms = 0.0;
+  double free_ms = 0.0;
+};
+
 struct StartupTraceRecord {
   double startup_measurement_ms = 0.0;
   bool cache_hit = false;
@@ -37,6 +46,9 @@ struct StartupTraceRecord {
   int scopes_measured = 0;
   std::vector<std::string> scopes_skipped_for_vram;
   std::vector<StartupWidthRoom> width_shortfalls;
+  std::vector<int> layout_independent_widths;
+  std::vector<StartupRowBufferTrace> preopen_row_buffers;
+  std::string preopen_refusal;
   std::vector<StartupMidpoint> midpoints;
 };
 
@@ -174,6 +186,7 @@ struct UnitTraceRecord {
   // Section 3 dual solve, gap record, and transfer/compute balance fields.
   std::optional<plan::OffloadPlan> optimal_plan;
   double optimal_total_ms = 0.0;
+  bool gap_known = false;
   bool has_gap = false;
   double gap_ms = 0.0;
   std::vector<std::string> missing_actions;

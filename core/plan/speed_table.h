@@ -282,6 +282,7 @@ struct SpeedTable {
   // Measured temporary own_row_buffers lifecycle (alloc on plan_lower(temporary=1),
   // free on plan_free), keyed by workspace_bytes. All points enter through
   // record_row_buffer_point.
+  std::vector<int> layout_independent_prefill_widths;  // cached pre-open measurement anchors
   std::vector<ResidencySeries::Point> row_buffer_alloc_points;
   std::vector<ResidencySeries::Point> row_buffer_free_points;
   // Section 5 item e: joint class-specific concurrent CPU+DMA & H2D+D2H profiles.

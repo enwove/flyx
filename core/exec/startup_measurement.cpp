@@ -1029,6 +1029,7 @@ bool load_startup_measurements(const std::string& cache_dir, const std::string& 
   // graph_capture_ms, residency_series, or row_buffer lifecycle points from the shared GPU file.
   loaded.graph_capture_ms = speed->graph_capture_ms;
   loaded.residency_series = speed->residency_series;
+  loaded.layout_independent_prefill_widths = speed->layout_independent_prefill_widths;
   loaded.row_buffer_alloc_points = speed->row_buffer_alloc_points;
   loaded.row_buffer_free_points = speed->row_buffer_free_points;
 
@@ -1086,6 +1087,7 @@ bool save_model_startup_measurements(const std::string& cache_dir, const std::st
     }
     return arr;
   };
+  j["layout_independent_prefill_widths"] = speed.layout_independent_prefill_widths;
   j["row_buffer_alloc_points"] = encode_pts(speed.row_buffer_alloc_points);
   j["row_buffer_free_points"] = encode_pts(speed.row_buffer_free_points);
   const std::string path = model_startup_cache_path(cache_dir, model_key);
@@ -1121,6 +1123,14 @@ bool load_model_startup_measurements(const std::string& cache_dir, const std::st
           plan::record_residency_point(*speed, dir, jp.value("bytes", 0.0), jp.value("min_ms", 0.0),
                                        jp.value("max_ms", 0.0), jp.value("sample_count", 0), &diag);
         }
+      }
+    }
+  }
+  speed->layout_independent_prefill_widths.clear();
+  if (const auto it = j.find("layout_independent_prefill_widths"); it != j.end() && it->is_array()) {
+    for (const auto& w : *it) {
+      if (w.is_number_integer() && w.get<int64_t>() > 0 && w.get<int64_t>() <= std::numeric_limits<int>::max()) {
+        speed->layout_independent_prefill_widths.push_back(w.get<int>());
       }
     }
   }
@@ -1728,7 +1738,6 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
                        [rows](const auto& room) { return room.width == rows; });
   };
   for (const auto& point : scopes.pass_layers) {
-    if (width_skipped(point.rows) && point.mode == FLYX_STARTUP_PASS_EMBED && !point.round) continue;
     const bool varies_context = point.context_pos >= 0;
     const int ctx = std::max(0, point.context_pos);
     const auto cached = [&](const auto& stage) {

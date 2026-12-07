@@ -387,7 +387,8 @@ std::string format_lookup_trace(const PlanPrices& prices, const WorkKey& key, co
        ",\"lookup_us\":" + num(lookup_us);
   // Dual solve optimal plan, gap record, and generated layouts (Section 3 & 8).
   j += ",\"optimal_plan\":" + (picked.optimal_plan ? plan_json(*picked.optimal_plan) : std::string("null"));
-  j += ",\"optimal_total_ms\":" + num(picked.optimal_total_ms);
+  const bool gap_known = picked.gap ? picked.gap->known : picked.optimal_plan != nullptr;
+  j += ",\"optimal_total_ms\":" + (gap_known ? num(picked.optimal_total_ms) : std::string("null"));
   if (picked.optimal_plan) {
     const auto bytes = [](const MoveList& moves) {
       uint64_t sum = 0;
@@ -403,9 +404,11 @@ std::string format_lookup_trace(const PlanPrices& prices, const WorkKey& key, co
          ",\"optimal_ideal_pcie\":" + std::string(uses_ideal(p.moves_before) || uses_ideal(p.moves_after) ? "true" : "false");
   }
   j += ",\"has_gap\":" + std::string((picked.gap && picked.gap->has_gap) ? "true" : "false");
-  j += ",\"gap_ms\":" + num((picked.gap && picked.gap->has_gap) ? picked.gap->gap_ms : 0.0);
+  j += ",\"gap_status\":\"" + std::string(gap_known ? "known" : "unknown") + "\"";
+  j += ",\"gap_ms\":" + (gap_known ? num(picked.gap && picked.gap->has_gap ? picked.gap->gap_ms : 0.0)
+                                    : std::string("null"));
   j += ",\"missing_actions\":" +
-       ((picked.gap && picked.gap->has_gap) ? string_array_json(picked.gap->missing_actions) : std::string("[]"));
+       (picked.gap ? string_array_json(picked.gap->missing_actions) : std::string("[]"));
   j += ",\"w_star\":" + std::to_string(scratch.w_star);
   const char* balance_label = (scratch.picked_width_balance == 1)
                                   ? "at_w_star"
@@ -428,7 +431,8 @@ std::string format_lookup_trace(const PlanPrices& prices, const WorkKey& key, co
          ",\"head_on_device\":" + std::string(gl.head_on_device ? "true" : "false") +
          ",\"stream_bytes\":" + std::to_string(gl.stream_bytes) +
          ",\"compute_ms\":" + num(gl.compute_ms) +
-         ",\"transfer_ms\":" + num(gl.transfer_ms) +
+         ",\"transfer_ms\":" + (gl.transfer_ms ? num(*gl.transfer_ms) : std::string("null")) +
+         ",\"transfer_missing\":\"" + json_escape(gl.transfer_missing) + "\"" +
          ",\"total_ms\":" + num(gl.total_ms) +
          ",\"move_out_ms\":" + num(gl.move_out_ms) +
          ",\"pass_ms\":" + num(gl.pass_ms) +

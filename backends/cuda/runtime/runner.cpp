@@ -2342,6 +2342,45 @@ int startup_measure_pass_work(flyx_bmodel* m, const flyx_startup_stage_req& req,
       out.ok = 1;
       return 0;
     }
+    if (req.force_round == FLYX_STARTUP_ROW_BUFFERS) {
+      if (req.rows <= 0 || req.rows > m->prefill_launch_rows) return fail("startup row buffers: illegal width");
+      using Clock = std::chrono::steady_clock;
+      auto elapsed = [](Clock::time_point start) {
+        return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+      };
+      size_t free_before = 0, free_after = 0, total = 0;
+      CK(cudaMemGetInfo(&free_before, &total));
+      std::snprintf(out.stages[0].stage_id, sizeof(out.stages[0].stage_id), "row_buffer_alloc_ms");
+      std::snprintf(out.stages[1].stage_id, sizeof(out.stages[1].stage_id), "row_buffer_free_ms");
+      const int repeats = std::max(3, req.repeats);
+      for (int rep = 0; rep < repeats; ++rep) {
+        flyx_plan probe{};
+        const auto start = Clock::now();
+        const int rc = alloc_loan_prefill(m, &probe, req.rows);
+        if (rc != 0) {
+          out.vram_skipped = rc == FLYX_ERR_OOM;
+          return rc;
+        }
+        const double alloc_ms = elapsed(start);
+        const auto allocated = Clock::now();
+        free_loan_prefill(m, &probe);
+        const double free_ms = elapsed(allocated);
+        const double times[] = {alloc_ms, free_ms};
+        for (size_t i = 0; i < std::size(times); ++i) {
+          auto& stage = out.stages[i];
+          stage.min_ms = rep == 0 ? times[i] : std::min(stage.min_ms, times[i]);
+          stage.max_ms = std::max(stage.max_ms, times[i]);
+          ++stage.sample_count;
+        }
+      }
+      CK(cudaMemGetInfo(&free_after, &total));
+      out.sum_min_ms = std::bit_cast<double>(uint64_t(free_before));
+      out.sum_max_ms = std::bit_cast<double>(uint64_t(free_after));
+      out.ok = 1;
+      out.n_stages = 2;
+      out.sample_count = repeats;
+      return 0;
+    }
     m->startup_cold_probes = true;
     const int repeats = std::max(3, req.repeats);
     const bool dispatch = req.force_round == FLYX_STARTUP_ROUND_DISPATCH;

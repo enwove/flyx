@@ -474,8 +474,10 @@ void report_stage_ranges(flyx_bmodel* m, flyx_startup_switch_info* out) {
     sr.row_hi = hi;
   };
   const int32_t kInf = std::numeric_limits<int32_t>::max();
+  bool has_gdn = false;
   for (const Block& b : m->blocks) {
     if (const auto* g = std::get_if<GdnBlock>(&b)) {
+      has_gdn = true;
       int round_max = 0;
       if (m->opt.fusion) {
         const auto& dims = g->gd;
@@ -564,6 +566,7 @@ void report_stage_ranges(flyx_bmodel* m, flyx_startup_switch_info* out) {
       push_range("ple", "cuda_ple", 1, kInf);
     }
   }
+  if (!has_gdn) out->gdn_round_max_rows = sm90_or_newer() ? 3 : 0;
 }
 
 }  // namespace

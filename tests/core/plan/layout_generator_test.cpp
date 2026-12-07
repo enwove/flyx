@@ -655,10 +655,29 @@ void test_optimal_vs_executable_gap_and_trace() {
                                  LayoutGenerator::implementation_name(), &facts, &state, false);
     check(tbl.has_value(), "gap tbl builds");
     const std::string jsonl = format_lookup_trace(*tbl, key, split, picked, sc, 25.0);
-    check(jsonl.find("\"has_gap\":true") != std::string::npos, "trace emits has_gap=true");
+    check(jsonl.find("\"has_gap\":true") != std::string::npos &&
+              jsonl.find("\"gap_status\":\"known\"") != std::string::npos, "trace emits the known gap");
     check(jsonl.find("\"runtime_whole_layer_move\"") != std::string::npos,
           "trace emits missing_actions runtime_whole_layer_move");
     check(jsonl.find("\"optimal_plan\":{") != std::string::npos, "trace emits optimal_plan");
+
+    // Price the executable workspace and make the optimal workspace exceed
+    // the measured allocation ladder.
+    facts.memory.shared_row_buffers = 16;
+    ++facts.memory.version;
+    record_row_buffer_point(facts.speed_table, false, 80 * kMB, 0.1, 0.1, 3, nullptr);
+    record_row_buffer_point(facts.speed_table, false, 160 * kMB, 0.2, 0.2, 3, nullptr);
+    ++facts.speed_table.version;
+    const auto unknown = planner.pick_offload_plan(facts, state, key, split, sc);
+    check(unknown.plan && unknown.gap && !unknown.gap->known && !unknown.optimal_plan,
+          "an unpriced optimal layout leaves the optimum unknown");
+    const auto unpriced = std::find_if(sc.generated_layouts.begin(), sc.generated_layouts.end(),
+        [](const auto& layout) { return layout.optimal && !layout.priced_ok; });
+    check(unpriced != sc.generated_layouts.end() && unpriced->missing.find("row_buffer_alloc_ms") != std::string::npos,
+          "unpriced optimal layout keeps the missing scope");
+    const std::string unknown_trace = format_lookup_trace(*tbl, key, split, unknown, sc, 25.0);
+    check(unknown_trace.find("\"gap_status\":\"unknown\",\"gap_ms\":null") != std::string::npos,
+          "an unpriced optimal layout emits a null gap");
   }
 }
 
@@ -789,6 +808,14 @@ void test_qwen38_64_layer_walkthrough() {
     SplitInput split;
     const PickedPlan p32 = planner.pick_offload_plan(facts, state, k32, split, sc);
     check(p32.plan != nullptr, "Qwen3.8 32K prefill picks executable plan");
+    const auto streamed = std::find_if(sc.generated_layouts.begin(), sc.generated_layouts.end(),
+        [](const auto& layout) { return layout.optimal && layout.stream_bytes > (400ull << 20); });
+    const TimeSource time(facts.speed_table, BatchKind::single);
+    const auto one_upload =
+        time.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_h2d, HostMemoryClass::pinned, 400.0 * kMB);
+    check(streamed != sc.generated_layouts.end() && streamed->transfer_ms && one_upload.ok &&
+              std::fabs(*streamed->transfer_ms - one_upload.ms * double(streamed->stream_bytes / (400 * kMB))) < 1e-9,
+          "T(w) sums separate pinned transfers for streamed transformer layers");
     check(p32.gap != nullptr && p32.gap->has_gap,
           "Qwen3.8 32K prefill records gap vs optimal (exec=" + std::to_string(p32.total_ms) +
               ", opt=" + std::to_string(p32.optimal_total_ms) + ")");

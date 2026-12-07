@@ -8,6 +8,7 @@
 #include <string>
 
 #include "core/plan/move_cost.h"
+#include "core/plan/plan_facts.h"
 #include "tests/common/check.h"
 
 using namespace flyx;
@@ -232,6 +233,33 @@ void own_row_buffers_measured_alloc_and_free() {
         "own_row_buffers without quoted workspace_bytes refuses");
 }
 
+void dense_returns_are_priced_per_item() {
+  plan::PlanFacts facts;
+  facts.memory.layers.resize(2);
+  plan::MeasurementSeries pcie;
+  pcie.varies = plan::MeasurementSeries::Varies::bytes;
+  pcie.device = interfaces::WorkStage::Device::pcie_h2d;
+  pcie.host_memory_class = plan::HostMemoryClass::pinned;
+  pcie.points = {{0, 0, 0, 1000, 1.0, 1.0, 3, 1000},
+                 {0, 0, 0, 2000, 2.0, 2.0, 3, 2000}};
+  check(plan::insert_measurement_series(facts.speed_table, pcie, nullptr), "install per-item PCIe ladder");
+  const plan::TimeSource time(facts.speed_table, plan::BatchKind::single);
+  const plan::MoveCost moves(time);
+  plan::MoveList list;
+  for (int layer = 0; layer < 2; ++layer) {
+    plan::MoveStep step;
+    step.action = plan::MoveStep::Action::bring_in_dense_layer;
+    step.layer = layer;
+    step.bytes = 2000;
+    step.ideal_pcie = true;
+    list.steps.push_back(step);
+  }
+  bool ideal = false;
+  const auto result = moves.price_move_list(list, facts, {}, nullptr, false, true, &ideal);
+  check(result.ok && result.proven && ideal && near(result.ms, 4.0),
+        "two 2000-byte return transfers are each bounded by the 2000-byte ladder endpoint");
+}
+
 }  // namespace
 
 int main() {
@@ -239,5 +267,6 @@ int main() {
   shrink_and_grow();
   return_graph_matches_exact_destination_shape();
   own_row_buffers_measured_alloc_and_free();
+  dense_returns_are_priced_per_item();
   return flyx::test::finish("move_cost_test");
 }

@@ -116,19 +116,29 @@ PricedTime MoveCost::price_move_list(const MoveList& moves, const PlanFacts& fac
   double total_noise = 0.0;
   bool proven = true;
 
-  // Aggregate bytes per direction/kind so multi-layer moves price accurately at
-  // total move volume without summing fixed per-call overheads N times when
-  // residency moves run as a single batch, or per step when separate.
-  // Wait: expert residency_change_ms is measured per set_expert_residency call
-  // (one uniform move or per-layer move); dense ideal_pcie is summed per move.
+  // The measured expert residency call batches its moves. Dense and ideal
+  // PCIe moves use distinct transfers for the items in the move list.
   uint64_t expert_evict_bytes = 0;
   uint64_t expert_reload_bytes = 0;
-  uint64_t dense_evict_bytes = 0;
-  uint64_t dense_reload_bytes = 0;
-  HostMemoryClass dense_evict_class = HostMemoryClass::pinned;
-  HostMemoryClass dense_reload_class = HostMemoryClass::pinned;
-  bool any_dense_move = false;
-  bool any_dense_ideal = false;
+  bool used_ideal_pcie = false;
+  auto charge_transfer = [&](const MoveStep& step, bool grow, bool expert) {
+    if (step.bytes == 0 || (!grow && step.has_host_copy)) return true;
+    HostMemoryClass lane = HostMemoryClass::pinned;
+    if (step.layer >= 0 && size_t(step.layer) < facts.memory.layers.size()) {
+      const auto& lm = facts.memory.layers[size_t(step.layer)];
+      lane = expert ? lm.expert_host_class : lm.dense_host_class;
+    }
+    const auto dir = grow ? interfaces::WorkStage::Device::pcie_h2d : interfaces::WorkStage::Device::pcie_d2h;
+    const TransferBound tb = time_->pcie_transfer_ms(dir, lane, double(step.bytes));
+    if (!tb.ok) {
+      out.missing = tb.missing + " (move layer " + std::to_string(step.layer) + ")";
+      return false;
+    }
+    total_ms += tb.ms;
+    total_noise += tb.noise_ms;
+    proven = proven && tb.sample_count >= 2;
+    return true;
+  };
 
   for (const auto& step : moves.steps) {
     switch (step.action) {
@@ -138,8 +148,8 @@ PricedTime MoveCost::price_move_list(const MoveList& moves, const PlanFacts& fac
           return out;
         }
         if (step.ideal_pcie) {
-          any_dense_ideal = true;
-          if (!step.has_host_copy && step.bytes > 0) dense_evict_bytes += step.bytes;
+          used_ideal_pcie = true;
+          if (!charge_transfer(step, false, true)) return out;
         } else if (!step.has_host_copy && step.bytes > 0) {
           expert_evict_bytes += step.bytes;
         }
@@ -150,8 +160,8 @@ PricedTime MoveCost::price_move_list(const MoveList& moves, const PlanFacts& fac
           return out;
         }
         if (step.ideal_pcie) {
-          any_dense_ideal = true;
-          if (step.bytes > 0) dense_reload_bytes += step.bytes;
+          used_ideal_pcie = true;
+          if (!charge_transfer(step, true, true)) return out;
         } else if (step.bytes > 0) {
           expert_reload_bytes += step.bytes;
         }
@@ -161,28 +171,16 @@ PricedTime MoveCost::price_move_list(const MoveList& moves, const PlanFacts& fac
           out.missing = "unsupported runtime whole-layer drop on layer " + std::to_string(step.layer);
           return out;
         }
-        if (step.ideal_pcie) any_dense_ideal = true;
-        if (!step.has_host_copy && step.bytes > 0) {
-          dense_evict_bytes += step.bytes;
-          any_dense_move = true;
-          if (step.layer >= 0 && size_t(step.layer) < facts.memory.layers.size()) {
-            dense_evict_class = facts.memory.layers[size_t(step.layer)].dense_host_class;
-          }
-        }
+        used_ideal_pcie = used_ideal_pcie || step.ideal_pcie;
+        if (!charge_transfer(step, false, false)) return out;
         break;
       case MoveStep::Action::bring_in_dense_layer:
         if (step.ideal_pcie && !allow_ideal_pcie) {
           out.missing = "unsupported runtime whole-layer move on layer " + std::to_string(step.layer);
           return out;
         }
-        if (step.ideal_pcie) any_dense_ideal = true;
-        if (step.bytes > 0) {
-          dense_reload_bytes += step.bytes;
-          any_dense_move = true;
-          if (step.layer >= 0 && size_t(step.layer) < facts.memory.layers.size()) {
-            dense_reload_class = facts.memory.layers[size_t(step.layer)].dense_host_class;
-          }
-        }
+        used_ideal_pcie = used_ideal_pcie || step.ideal_pcie;
+        if (!charge_transfer(step, true, false)) return out;
         break;
       case MoveStep::Action::alloc_row_buffers: {
         // When row_buffer_alloc_points are measured in SpeedTable, charge them;
@@ -233,31 +231,7 @@ PricedTime MoveCost::price_move_list(const MoveList& moves, const PlanFacts& fac
     total_noise += grow.noise_ms;
     proven = proven && (grow.sample_count >= 2);
   }
-  if (dense_evict_bytes > 0) {
-    const TransferBound tb =
-        time_->pcie_transfer_ms(interfaces::WorkStage::Device::pcie_d2h, dense_evict_class, double(dense_evict_bytes));
-    if (!tb.ok) {
-      out.missing = tb.missing;
-      return out;
-    }
-    total_ms += tb.ms;
-    total_noise += tb.noise_ms;
-    proven = proven && (tb.sample_count >= 2);
-  }
-  if (dense_reload_bytes > 0) {
-    const TransferBound tb = time_->pcie_transfer_ms(interfaces::WorkStage::Device::pcie_h2d, dense_reload_class,
-                                                     double(dense_reload_bytes));
-    if (!tb.ok) {
-      out.missing = tb.missing;
-      return out;
-    }
-    total_ms += tb.ms;
-    total_noise += tb.noise_ms;
-    proven = proven && (tb.sample_count >= 2);
-  }
-  if ((any_dense_move || any_dense_ideal) && used_ideal_pcie_out) {
-    *used_ideal_pcie_out = any_dense_ideal;
-  }
+  if (used_ideal_pcie_out) *used_ideal_pcie_out = used_ideal_pcie;
 
   if (check_graph_capture && destination_graph_plan && !destination_graph_plan->own_row_buffers) {
     const bool is_graph_width =

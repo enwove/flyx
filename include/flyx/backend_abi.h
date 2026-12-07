@@ -1727,7 +1727,9 @@ enum {
   FLYX_STARTUP_ROUND_TAIL = -3,
   FLYX_STARTUP_ROUND_DISPATCH = -4,
   FLYX_STARTUP_WIDTH_ROOM = -5,
-  FLYX_STARTUP_PASS_PLACEMENT = -6
+  FLYX_STARTUP_PASS_PLACEMENT = -6,
+  /* row-buffer lifecycle stages; sum_min/max carry free VRAM bytes before/after (bit-cast uint64_t). */
+  FLYX_STARTUP_ROW_BUFFERS = -8
 };
 
 typedef struct {
