@@ -7111,7 +7111,7 @@ exec::PlanPricesManager::PickUnitResult Engine::pick_step4_unit_plan(const plan:
         rec.candidates.push_back(std::move(ce));
       }
       rec.refusal_reason = detail;
-      step4_plan_trace_->write_unit(rec);
+      step4_plan_trace_->write_unit(rec, res.prices);
       step4_plan_trace_->write_refusal("unit_lookup", detail, "");
     }
     return res;
@@ -7177,7 +7177,7 @@ exec::PlanPricesManager::PickUnitResult Engine::pick_step4_unit_plan(const plan:
     rec.exposed_transfers = scratch.winner_exposed_transfers;
     rec.hidden_transfers = scratch.winner_hidden_transfers;
     rec.joins = scratch.winner_joins;
-    step4_plan_trace_->write_unit(rec);
+    step4_plan_trace_->write_unit(rec, res.prices);
   }
   return res;
 }
