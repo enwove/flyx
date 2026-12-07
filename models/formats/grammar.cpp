@@ -14,20 +14,21 @@ namespace {
 
 ojson any_text(const TagSyntax& s, const char* extra_exclude = nullptr) {
   ojson t = {{"type", "any_text"}};
-  ojson ex = s.thinking ? ojson::array({"<think>", "</think>"}) : ojson::array();
+  ojson ex = s.thinking ? ojson::array({s.think_open, s.think_close}) : ojson::array();
   if (extra_exclude && *extra_exclude) ex.push_back(extra_exclude);
   t["excludes"] = std::move(ex);
   return t;
 }
 
 // The thinking block: the rest of one the prompt opened, else an optional whole one.
-// Compact templates (Qwen4) emit content or a tool call directly after </think> without forcing "\n\n".
+// Compact templates (Qwen4) emit content or a tool call directly after </think> without forcing "\n\n"; a syntax
+// whose block's end nothing follows (think_after empty: Gemma 4) has no separator at all.
 ojson thinking(const TagSyntax& s, bool in_reasoning) {
-  ojson tag = {{"type", "tag"}, {"begin", in_reasoning ? "" : "<think>"},
-               {"content", any_text(s)}, {"end", "</think>"}};
-  ojson sep = s.compact_think ? ojson{{"type", "regex"}, {"pattern", "\\n*"}}
-                              : ojson{{"type", "const_string"}, {"value", "\n\n"}};
-  ojson seq = {{"type", "sequence"}, {"elements", ojson::array({std::move(tag), std::move(sep)})}};
+  ojson block = ojson::array({ojson{{"type", "tag"}, {"begin", in_reasoning ? "" : s.think_open},
+                                    {"content", any_text(s)}, {"end", s.think_close}}});
+  if (s.compact_think) block.push_back(ojson{{"type", "regex"}, {"pattern", "\\n*"}});
+  else if (*s.think_after) block.push_back(ojson{{"type", "const_string"}, {"value", s.think_after}});
+  ojson seq = {{"type", "sequence"}, {"elements", std::move(block)}};
   if (in_reasoning) return seq;
   return {{"type", "optional"}, {"content", seq}};
 }
@@ -84,8 +85,11 @@ std::string reply_grammar(const TagSyntax& syntax, const std::vector<ojson>& too
         ojson more = {{"type", "star"}, {"content", {{"type", "sequence"}, {"elements", ojson::array({sep, one})}}}};
         calls_only = {{"type", "sequence"}, {"elements", ojson::array({std::move(one), std::move(more)})}};
       } else {
+        // Between two calls: the newline the tag formats' templates write there; nothing in a syntax that writes no
+        // separator of its own (think_after empty: Gemma 4, whose template writes <tool_call|><|tool_call>), where a
+        // newline asked for would hold a second call off the model's own way of writing it.
         calls_only = {{"type", "tags_with_separator"}, {"tags", std::move(tags)},
-                      {"separator", syntax.compact_think ? "" : "\n"},
+                      {"separator", syntax.compact_think || !*syntax.think_after ? "" : "\n"},
                       {"at_least_one", true}, {"stop_after_first", !rules.parallel}};
       }
       if (rules.tools == Rules::kAuto)

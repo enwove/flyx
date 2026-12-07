@@ -13,6 +13,7 @@
 #include "core/interfaces/chat.h"
 #include "core/modelfile/modelfile.h"
 #include "models/formats/family.h"
+#include "models/formats/gemma4.h"
 #include "models/formats/harmony.h"
 #include "models/formats/inkling2.h"
 #include "models/formats/qwen35.h"
@@ -59,6 +60,12 @@ class Chat : public interfaces::Chat {
       harmony_ = true;
       return;
     }
+    if (is_gemma4_template(source_)) {  // Gemma 4: <|channel>thought..<channel|>, <|tool_call>call:NAME{..}<tool_call|>
+      format_ = "gemma4";
+      gemma4_ = true;
+      syntax_ = kGemma4Syntax;
+      return;
+    }
     // Tool calls written as XML: Qwen3.5, Qwen3-Coder (llama.cpp's test, chat.cpp "Qwen3-Coder").
     if (has(source_, "<tool_call>") && has(source_, "<function=") && has(source_, "<parameter=")) {
       format_ = "qwen3_coder";
@@ -76,19 +83,20 @@ class Chat : public interfaces::Chat {
   const ojson& template_tokens() const override { return tokens_; }
   const char* format() const override { return format_; }
   bool reads_tool_calls() const override {
-    return harmony_ || (inkling2_ ? inkling2_tools_ : (syntax_.calls != nullptr));
+    return harmony_ || gemma4_ || (inkling2_ ? inkling2_tools_ : (syntax_.calls != nullptr));
   }
 
   bool opens_reasoning(std::string_view gen) const override {
     if (harmony_) return harmony_opens_reasoning(gen);
     if (inkling2_ || !syntax_.thinking) return false;
-    size_t open = gen.rfind("<think>");
-    return open != std::string_view::npos && gen.find("</think>", open) == std::string_view::npos;
+    size_t open = gen.rfind(syntax_.think_open);
+    return open != std::string_view::npos && gen.find(syntax_.think_close, open) == std::string_view::npos;
   }
 
   std::unique_ptr<interfaces::OutputParser> parser(bool in_reasoning, const std::vector<ojson>* tools) const override {
     if (inkling2_) return make_inkling2_parser(inkling2_tools_ ? tools : nullptr);
     if (harmony_) return make_harmony_parser(in_reasoning, tools);
+    if (gemma4_) return make_gemma4_parser(in_reasoning, tools);
     TagSyntax s = syntax_;
     if (!tools || tools->empty()) s.calls = nullptr;
     if (!s.thinking && !s.calls) return std::make_unique<PlainParser>();
@@ -104,11 +112,13 @@ class Chat : public interfaces::Chat {
   bool writes_reply_grammars() const override { return !harmony_; }
 
   // The tags a tagged format writes replies with.  Where the vocabulary marks one special (Qwen4's tokenizer marks
-  // <think>, </think>, <tool_call> and </tool_call> so; Qwen3.x's are ordinary text) the engine takes it as a reply
-  // marker (Engine::grammar keeps the special ones): a grammar writes such a tag as its token, never spelled out.
+  // <think>, </think>, <tool_call> and </tool_call> so; Qwen3.x's are ordinary text, and so are Gemma 4's marks in
+  // llama.cpp's GGUF files and python/convert's) the engine takes it as a reply marker (Engine::grammar keeps the
+  // special ones): a grammar writes such a tag as its token, never spelled out.
   std::vector<std::string> reply_tokens() const override {
     if (inkling2_) return inkling2_reply_tokens();
     if (harmony_) return harmony_reply_tokens();
+    if (gemma4_) return gemma4_reply_tokens();  // its own marks: <think> and <tool_call> are no marks of its replies
     std::vector<std::string> tags;
     if (syntax_.thinking) tags = {"<think>", "</think>"};
     if (syntax_.calls) tags.insert(tags.end(), {"<tool_call>", "</tool_call>"});
@@ -124,7 +134,7 @@ class Chat : public interfaces::Chat {
     if (inkling2_) return *open = "<|content_thinking|>", *close = "<|end_message|>", true;
     if (harmony_) return harmony_thinking_markers(open, close), true;
     if (!syntax_.thinking) return false;
-    return *open = "<think>", *close = "</think>", true;
+    return *open = syntax_.think_open, *close = syntax_.think_close, true;
   }
 
   const interfaces::SpentBudget* spent_budget(bool calls) const override {
@@ -139,6 +149,8 @@ class Chat : public interfaces::Chat {
   }
 
   const char* thinking_key() const override { return harmony_ ? "thinking" : nullptr; }
+  // Gemma 4's template adds a turn's thinking to a string, which blocks are not; any other is given them as they came.
+  bool thinking_as_text() const override { return gemma4_; }
 
   void observe_no_think_prompt(std::string_view gen) override {
     if (!family_ && !inkling2_ && syntax_.thinking && gen.ends_with("<think></think>")) syntax_.compact_think = true;
@@ -159,6 +171,7 @@ class Chat : public interfaces::Chat {
   bool inkling2_ = false;
   bool inkling2_tools_ = false;
   bool harmony_ = false;
+  bool gemma4_ = false;  // syntax_ is kGemma4Syntax; its own parser reads the replies
   TagSyntax syntax_{.thinking = false};  // the tag formats' (set above); Inkling-2's and harmony's replies are no tags
 };
 

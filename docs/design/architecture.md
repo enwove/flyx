@@ -24,7 +24,7 @@ core/                 Plain C++20 engine, zero CUDA headers
   vision/             Base64/data-URI & in-memory image decoding (image.cpp), media-span prefix matching (media_span.h)
   document/           Documents in requests as text: PDF (pdf.cpp), Office Open XML (ooxml.cpp over zip.cpp, xml.cpp),
                       bounded DEFLATE (inflate.cpp), text files; a per-document Budget, the parse cache (document.cpp)
-  tokenizer/          Byte-level BPE (template-only special tokens) and streaming UTF-8 decoder
+  tokenizer/          Byte-level and SentencePiece BPE (template-only special tokens) and streaming UTF-8 decoder
   grammar/            XGrammar compiler, cache, and per-request token matcher
   os/                 OS abstraction (mmap, dynamic libraries, time, process/system stats, env.h, utf8.manifest)
 ops/<op>/ref.h        Float64 reference per op; ops/sampling/sampling.h (host/device token choice);

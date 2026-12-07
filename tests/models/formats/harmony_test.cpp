@@ -17,50 +17,22 @@
 
 #include "models/formats/harmony.h"
 #include "tests/common/check.h"
+#include "tests/models/formats/replies.h"
 
 using namespace flyx;
 using namespace flyx::models::formats;
 using interfaces::ojson;
-using interfaces::OutputEvent;
+using test::same_at_every_step;
 
 namespace {
 
 const std::vector<ojson> kTools = {ojson::parse(R"({"type": "function", "function": {"name": "get_weather",
   "parameters": {"type": "object", "properties": {"location": {"type": "string"}}}}})")};
 
-struct Reply {
-  std::string reasoning, content;
-  std::vector<interfaces::ToolCall> calls;
-};
-
-// The reply's events fed `step` bytes at a time, neighbouring deltas joined.
-Reply read(const std::string& reply, size_t step, const std::vector<ojson>* tools = &kTools,
-           bool in_reasoning = false) {
-  auto p = make_harmony_parser(in_reasoning, tools);
-  Reply r;
-  auto take = [&](std::vector<OutputEvent> ev) {
-    for (auto& e : ev) {
-      if (e.kind == OutputEvent::kReasoning) r.reasoning += e.text;
-      else if (e.kind == OutputEvent::kContent) r.content += e.text;
-      else if (e.kind == OutputEvent::kToolCall) r.calls.push_back(e.call);
-    }
-  };
-  for (size_t i = 0; i < reply.size(); i += step) take(p->feed(reply.substr(i, step)));
-  take(p->finish());
-  return r;
-}
-
-void same_at_every_step(const std::string& what, const std::string& reply, const Reply& want,
-                        const std::vector<ojson>* tools = &kTools, bool in_reasoning = false) {
-  for (size_t step : {reply.size(), size_t(7), size_t(1)}) {
-    const Reply got = read(reply, step, tools, in_reasoning);
-    bool calls = got.calls.size() == want.calls.size();
-    for (size_t i = 0; calls && i < got.calls.size(); ++i)
-      calls = got.calls[i].name == want.calls[i].name && got.calls[i].arguments == want.calls[i].arguments;
-    check(got.reasoning == want.reasoning && got.content == want.content && calls,
-          what + " (" + std::to_string(step) + " bytes at a time): thinking \"" + got.reasoning + "\", text \"" +
-              got.content + "\", " + std::to_string(got.calls.size()) + " calls");
-  }
+// The parser for a reply to a request with these tools (in_reasoning: from inside an analysis message the generation
+// prompt left open).
+test::MakeParser harmony(const std::vector<ojson>* tools = &kTools, bool in_reasoning = false) {
+  return [tools, in_reasoning] { return make_harmony_parser(in_reasoning, tools); };
 }
 
 // The channel of a header's text as harmony writes it: the word after its first <|channel|>, up to a space or a
@@ -252,9 +224,9 @@ void spent_headers_can_end() {
         if (after.rfind("<|message|>", 0) == 0) continue;  // a message's text: the header ended
         if (!ends(after) && stuck.empty()) stuck = text;
         if (!rule.refuses(after, "<|message|>")) {  // the parser reads what may end here as final's or a call
-          const Reply got = read("<|channel|>analysis<|message|>Cut<|end|>" + text +
-                                     "<|message|>{\"location\": \"Paris\"}<|call|>",
-                                 1, tools ? &kTools : nullptr);
+          const test::Reply got = test::read("<|channel|>analysis<|message|>Cut<|end|>" + text +
+                                                 "<|message|>{\"location\": \"Paris\"}<|call|>",
+                                             1, harmony(tools ? &kTools : nullptr));
           const bool final = got.calls.empty() && channel_of(text) == "final";
           if ((got.reasoning != "Cut" || !(final || (tools && got.calls.size() == 1))) && misread.empty())
             misread = text;
@@ -283,7 +255,7 @@ int main() {
   same_at_every_step("analysis then final",
                      "<|channel|>analysis<|message|>The user greets. Reply.<|end|>"
                      "<|start|>assistant<|channel|>final<|message|>Hello! <b>Hi</b><|return|>",
-                     {"The user greets. Reply.", "Hello! <b>Hi</b>", {}});
+                     {"The user greets. Reply.", "Hello! <b>Hi</b>", {}}, harmony());
   interfaces::ToolCall call;
   call.name = "get_weather";
   call.arguments = ojson::parse(R"({"location": "Tokyo"})");
@@ -291,19 +263,20 @@ int main() {
                      "<|channel|>analysis<|message|>Need the weather.<|end|>"
                      "<|start|>assistant<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>"
                      "{\"location\": \"Tokyo\"}<|call|>",
-                     {"Need the weather.", "", {call}});
+                     {"Need the weather.", "", {call}}, harmony());
   same_at_every_step("a preamble on commentary, then final",
                      "<|channel|>commentary<|message|>Checking.<|end|><|start|>assistant<|channel|>final<|message|>"
                      "Done.<|return|>",
-                     {"", "Checking.Done.", {}});
+                     {"", "Checking.Done.", {}}, harmony());
   same_at_every_step("a call without tools given: its body as text",
                      "<|channel|>commentary to=functions.get_weather<|message|>{\"location\": \"x\"}<|call|>",
-                     {"", "{\"location\": \"x\"}", {}}, nullptr);
+                     {"", "{\"location\": \"x\"}", {}}, harmony(nullptr));
   same_at_every_step("a reply cut short inside final", "<|channel|>final<|message|>Partial ans",
-                     {"", "Partial ans", {}});
+                     {"", "Partial ans", {}}, harmony());
   same_at_every_step("a reply cut short inside the next message's header: the header left out",
-                     "<|channel|>final<|message|>Answer.<|end|><|start|>assistant<|channel|>fin", {"", "Answer.", {}});
-  same_at_every_step("text that is no harmony", "just words <|end|>", {"", "just words ", {}});
+                     "<|channel|>final<|message|>Answer.<|end|><|start|>assistant<|channel|>fin", {"", "Answer.", {}},
+                     harmony());
+  same_at_every_step("text that is no harmony", "just words <|end|>", {"", "just words ", {}}, harmony());
 
   // A generation prompt that leaves an analysis message open: the reply starts in its body.
   const std::string open_analysis = "<|start|>assistant<|channel|>analysis<|message|>";
@@ -316,8 +289,9 @@ int main() {
         "<|start|>assistant; a call on analysis, its recipient in the channel or the role, is no thinking)");
   same_at_every_step("from inside an analysis message the prompt opened",
                      "Weigh it.<|end|><|start|>assistant<|channel|>final<|message|>Yes.<|return|>",
-                     {"Weigh it.", "Yes.", {}}, &kTools, true);
-  same_at_every_step("from inside an analysis message, cut short", "Still weig", {"Still weig", "", {}}, &kTools, true);
+                     {"Weigh it.", "Yes.", {}}, harmony(&kTools, true));
+  same_at_every_step("from inside an analysis message, cut short", "Still weig", {"Still weig", "", {}},
+                     harmony(&kTools, true));
 
   // The reply a thinking budget closes: its thinking up to the close, then the model's own next message, a tool call
   // (its recipient after the channel, or in the role) or the final channel's answer, read as any reply's.  What a
@@ -353,7 +327,8 @@ int main() {
   for (bool tools : {false, true}) {
     const interfaces::SpentBudget& rule = *harmony_spent_budget(tools);
     for (const Form& f : forms) {
-      const Reply got = read(f.header + "<|message|>{\"location\": \"Paris\"}<|call|>", 1, tools ? &kTools : nullptr);
+      const test::Reply got =
+          test::read(f.header + "<|message|>{\"location\": \"Paris\"}<|call|>", 1, harmony(tools ? &kTools : nullptr));
       const bool call = got.calls.size() == 1 && got.content.empty(), text = got.calls.empty() && !got.content.empty();
       const bool ends = (f.final || (f.call && tools));
       check(call == (f.call && tools) && text == !(f.call && tools) &&
@@ -383,15 +358,15 @@ int main() {
                      open.substr(role.size()) + "The user asks wh" + close +
                          "<|start|>assistant<|channel|>commentary to=functions.get_weather <|constrain|>json"
                          "<|message|>{\"location\": \"Paris\"}<|call|>",
-                     {"The user asks wh", "", {paris}});
+                     {"The user asks wh", "", {paris}}, harmony());
   same_at_every_step("a reply whose analysis a thinking budget closed, then a call with its recipient in the role",
                      open.substr(role.size()) + "The user asks wh" + close +
                          "<|start|>assistant to=functions.get_weather<|channel|>commentary json<|message|>"
                          "{\"location\": \"Paris\"}<|call|>",
-                     {"The user asks wh", "", {paris}});
+                     {"The user asks wh", "", {paris}}, harmony());
   same_at_every_step("closed by a budget from inside the analysis the prompt opened, then the final channel",
                      "Count th" + close + "<|start|>assistant<|channel|>final<|message|>Three.",
-                     {"Count th", "Three.", {}}, &kTools, true);
+                     {"Count th", "Three.", {}}, harmony(&kTools, true));
   check(is_harmony_template("{{- '<|start|>' + role + '<|channel|>final<|message|>' + content + '<|end|>' }}"),
         "a template with harmony's control tokens is harmony's");
   check(!is_harmony_template("<|im_start|>{{ role }}<|im_end|>"), "ChatML is not harmony");

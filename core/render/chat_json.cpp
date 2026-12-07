@@ -335,7 +335,7 @@ bool messages_from_openai(const ojson& messages, std::vector<ChatMessage>* out, 
       const auto r = m.find(key);
       if (r == m.end() || r->is_null()) continue;
       if (r->is_string()) cm.reasoning = r->get<std::string>();
-      else cm.reasoning_json = *r;  // blocks: the template reads them as they came
+      else cm.reasoning_json = *r;  // blocks: the template reads them as they came, or as their text (thinking_as_text)
       break;
     }
     if (const auto tcs = m.find("tool_calls"); tcs != m.end() && !tcs->is_null()) {

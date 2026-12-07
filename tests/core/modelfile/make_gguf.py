@@ -17,6 +17,7 @@
 * a tiny gpt-oss in MXFP4 and Q8_0, the same in float32 and at gpt-oss's head dimension, 64, with transformers'
   tokens for them (tiny_gpt_oss.py), and golden_test's prompts for the last (golden_gpt_oss_plain.json: held to its
   own plain decoding)
+* a small tokenizer of Gemma 4's kind (SentencePiece's BPE) with tokenizers' ids (gemma4_tokenizer.py)
 """
 from __future__ import annotations
 
@@ -34,6 +35,7 @@ sys.path.insert(0, str(ROOT / "python" / "convert"))
 from flyx_convert.fileformat import Reader, Writer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gemma4_tokenizer  # noqa: E402
 import tiny_gpt_oss  # noqa: E402
 
 QUANTS = ("Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K",
@@ -761,6 +763,7 @@ def main(out):
     (out / "golden_gpt_oss_plain.json").write_text(json.dumps({"eos": golden["eos"], "plain_only": True,
                                                                "own_through_passes": False, "cases": cases}),
                                                    encoding="utf-8")
+    gemma4_tokenizer.write(out)
     print("wrote GGUF model, tokenizer and independent quantization fixtures")
 
 

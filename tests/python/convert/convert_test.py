@@ -33,7 +33,7 @@ from flyx_convert import eagle4  # noqa: E402
 from flyx_convert.dv import add_dv, parse_tree, pool_size  # noqa: E402
 from flyx_convert.fileformat import MAGIC, Reader, Writer  # noqa: E402
 from flyx_convert.lora import add_lora  # noqa: E402
-from flyx_convert.tokenizer_export import MINICPM5_NUMBERS, MINICPM5_SPLIT, export  # noqa: E402
+from flyx_convert.tokenizer_export import GEMMA4_TEXT_MARKS, MINICPM5_NUMBERS, MINICPM5_SPLIT, export  # noqa: E402
 
 
 def refused(f, arg, because: str) -> bool:
@@ -151,6 +151,90 @@ def post_processor(tmp: str):
     not_special = tokenizer_json(os.path.join(tmp, "t.json"), False,
                                  lambda s, e: template([special("<s>"), text()], {"<s>": s}))
     check(refused(export, not_special, "not all special"), "a prefix token that is not special: refused")
+
+
+def metaspace(tmp: str):
+    """Gemma 4's SentencePiece BPE (its spaces written U+2581, a character the vocabulary lacks as its bytes' <0xNN>
+    tokens), as its tokenizer.json has it: the tables the engine reads (core/tokenizer's pipeline gemma4, the byte
+    tokens' ids in the header), the marks of its replies read as text as its GGUF files have them, and what is refused
+    rather than tokenized otherwise than tokenizers does.  Its tokens against tokenizers' own: ctest's
+    flyx_gemma4_tok, on the tokenizer.json of tests/core/modelfile/gemma4_tokenizer.py."""
+    specials, marks = ["<pad>", "<eos>", "<bos>", "<unk>", "<|turn>", "<turn|>"], sorted(GEMMA4_TEXT_MARKS)
+    vocab = {t: i for i, t in enumerate(specials + marks)}
+    for b in range(256):
+        vocab[f"<0x{b:02X}>"] = len(vocab)
+    for piece in ("▁", "a", "b", "é", "\n", "▁a", "ab", "▁ab", "\n\n"):
+        vocab[piece] = len(vocab)
+    merges = [["▁", "a"], ["a", "b"], ["▁a", "b"], ["\n", "\n"]]
+
+    def tokenizer_json(edit=None) -> str:
+        model = {"type": "BPE", "dropout": None, "unk_token": "<unk>", "continuing_subword_prefix": None,
+                 "end_of_word_suffix": None, "fuse_unk": True, "byte_fallback": True, "ignore_merges": False,
+                 "vocab": dict(vocab), "merges": [list(m) for m in merges]}
+        tj = {"version": "1.0", "truncation": None, "padding": None,
+              "added_tokens": [{"id": vocab[t], "content": t, "single_word": False, "lstrip": False, "rstrip": False,
+                                "normalized": False, "special": True} for t in specials + marks],
+              "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "▁"},
+              "pre_tokenizer": {"type": "Split", "pattern": {"String": " "}, "behavior": "MergedWithPrevious",
+                                "invert": False},
+              "post_processor": {"type": "TemplateProcessing", "single": [text()], "pair": [text(), text("B")],
+                                 "special_tokens": {}},
+              "decoder": {"type": "Sequence", "decoders": [
+                  {"type": "Replace", "pattern": {"String": "▁"}, "content": " "}, {"type": "ByteFallback"},
+                  {"type": "Fuse"}]},
+              "model": model}
+        if edit:
+            edit(tj)
+        path = os.path.join(tmp, "tokenizer.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(tj, f, ensure_ascii=False)
+        return path
+
+    info, blobs = export(tokenizer_json())
+    check(info.get("pretokenizer") == "gemma4" and info.get("normalizer") == "none" and not info.get("ignore_merges")
+          and "prefix_ids" not in info and info.get("n_tokens") == len(vocab),
+          f"Gemma 4's pipeline: gemma4, no NFC, no tokens before a text: {dict(info, byte_ids='...')}")
+    check(info.get("byte_ids") == [vocab[f"<0x{b:02X}>"] for b in range(256)], "byte_ids: each byte's <0xNN> token")
+    n = len(vocab)
+    offsets = struct.unpack_from(f"<{n + 1}I", blobs["tokenizer.vocab"])
+    data = blobs["tokenizer.vocab"][4 * (n + 1):]
+
+    def bytes_of(token):
+        return data[offsets[vocab[token]]:offsets[vocab[token] + 1]]
+    check(all(bytes_of(f"<0x{b:02X}>") == bytes([b]) for b in range(256)), "a byte token's text: its byte")
+    check(bytes_of("▁ab") == b" ab" and bytes_of("▁") == b" " and bytes_of("é") == "é".encode() and
+          bytes_of("\n\n") == b"\n\n" and bytes_of("<|channel>") == b"<|channel>",
+          "a piece's text with U+2581 a space again, an added token's its content")
+    check(list(struct.unpack(f"<{3 * len(merges)}I", blobs["tokenizer.merges"])) ==
+          [vocab[t] for a, b in merges for t in (a, b, a + b)], "the merges in rank order, (left, right, merged)")
+    added = {a["content"]: a["special"] for a in json.loads(blobs["tokenizer.added"])}
+    check(set(added) == set(specials + marks) and not any(added[m] for m in marks) and all(added[s] for s in specials),
+          f"its replies' marks text, as its GGUF files have them; <bos>, <eos> and its turns special: {added}")
+
+    def pop(key):
+        return lambda tj: tj["model"]["vocab"].pop(key)
+
+    def add(piece):
+        return lambda tj: tj["model"]["vocab"].update({piece: n})
+    refusals = {
+        "the token of a byte missing": (pop("<0x41>"), "byte fallback without the token of byte 65"),
+        "a piece with a space in it": (add("a b"), "with a space in it"),
+        # the engine cuts a text at its newlines: a merge into such a piece would join what the cut keeps apart
+        "a piece that mixes a newline with other text": (add("a\n"), "mixes a newline with other text"),
+        "dropout": (lambda tj: tj["model"].update(dropout=0.1), "unsupported SentencePiece BPE"),
+        "no byte fallback (no pipeline the engine runs)": (lambda tj: tj["model"].update(byte_fallback=False),
+                                                           "unsupported normalizer"),
+    }
+    for what, (edit, because) in refusals.items():
+        check(refused(export, tokenizer_json(edit), because), f"Gemma 4's pipeline with {what}: refused")
+
+    def added_token(tj):  # matched whole where it stands, before the cut and the merges
+        tj["model"]["vocab"]["<br>\n"] = n
+        tj["added_tokens"].append({"id": n, "content": "<br>\n", "single_word": False, "lstrip": False,
+                                   "rstrip": False, "normalized": False, "special": False})
+    info, blobs = export(tokenizer_json(added_token))
+    check(info["n_tokens"] == n + 1 and {"id": n, "content": "<br>\n", "special": False} in
+          json.loads(blobs["tokenizer.added"]), "an added token that mixes a newline with other text: taken")
 
 
 def save_safetensors(path: str, tensors: dict):
@@ -663,6 +747,8 @@ def main():
     eagle4_config()
     with tempfile.TemporaryDirectory() as tmp:
         post_processor(tmp)
+    with tempfile.TemporaryDirectory() as tmp:
+        metaspace(tmp)
     with tempfile.TemporaryDirectory() as tmp:
         dv_drafter(tmp)
     with tempfile.TemporaryDirectory() as tmp:

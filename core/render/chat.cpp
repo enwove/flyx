@@ -113,11 +113,35 @@ jinja::value to_jinja_value(const ojson& j, bool mark_input, int depth = 0) {
   return jinja::mk_val<jinja::value_none>();
 }
 
+// Thinking a client gave as blocks (ChatMessage::reasoning_json), as the text of a template that joins them itself
+// (Qwen4's render_reasoning): a string as it is, a block whose type is "text", null or absent its text where that is
+// a string, any other item as tojson writes it; a value that is no list as tojson writes it.
+std::string blocks_text(const ojson& blocks) {
+  // What tojson writes for a value `depth` levels into the messages, where the nesting limit counts from
+  // (reasoning_content itself is at 2: message_to_jinja).
+  const auto json_text = [](const ojson& j, int depth) { return jinja::value_to_json(to_jinja_value(j, true, depth)); };
+  if (blocks.is_string()) return blocks.get<std::string>();
+  if (!blocks.is_array()) return json_text(blocks, 2);
+  std::string text;
+  for (const auto& item : blocks) {
+    const auto type = item.is_object() ? item.find("type") : item.end();
+    if (item.is_string()) {
+      text += item.get_ref<const std::string&>();
+    } else if (!item.is_object() || (type != item.end() && !type->is_null() && *type != "text")) {
+      text += json_text(item, 3);
+    } else if (const auto t = item.find("text"); t != item.end() && t->is_string()) {
+      text += t->get_ref<const std::string&>();
+    }
+  }
+  return text;
+}
+
 // The message as transformers hands it to a template, built directly as a marked jinja::value_object.  thinking_key:
 // the template's own name for an assistant turn's thinking (interfaces::Chat::thinking_key), given beside
 // reasoning_content; a turn with tool calls and thinking then goes without its content, which such a template refuses
-// beside it.
-jinja::value message_to_jinja(const ChatMessage& m, const char* thinking_key) {
+// beside it.  thinking_as_text (interfaces::Chat::thinking_as_text): thinking that came as blocks is given as their
+// text, to a template that takes a turn's thinking for a string.
+jinja::value message_to_jinja(const ChatMessage& m, const char* thinking_key, bool thinking_as_text) {
   auto obj = jinja::mk_val<jinja::value_object>();
   obj->val_obj.reserve(6);
   obj->unordered.reserve(6);
@@ -145,7 +169,9 @@ jinja::value message_to_jinja(const ChatMessage& m, const char* thinking_key) {
   if (m.reasoning) insert_input_lit(obj, "reasoning_content", make_jinja_string(*m.reasoning, true));
   if (thinking) insert_input_lit(obj, thinking_key, make_jinja_string(*m.reasoning, true));
   if (!m.reasoning && !m.reasoning_json.is_null())
-    insert_input_lit(obj, "reasoning_content", to_jinja_value(m.reasoning_json, true, 2));
+    insert_input_lit(obj, "reasoning_content",
+                     thinking_as_text ? make_jinja_string(blocks_text(m.reasoning_json), true)
+                                      : to_jinja_value(m.reasoning_json, true, 2));
   if (!m.tool_calls.empty()) {
     auto calls = jinja::mk_val<jinja::value_array>();
     calls->val_arr.reserve(m.tool_calls.size());
@@ -513,7 +539,9 @@ struct ChatTemplate::Impl {
     auto messages_val = jinja::mk_val<jinja::value_array>();
     messages_val->val_arr.reserve(count);
     const char* thinking_key = chat->thinking_key();
-    for (size_t i = 0; i < count; ++i) messages_val->push_back(message_to_jinja(msgs[i], thinking_key));
+    const bool thinking_as_text = chat->thinking_as_text();
+    for (size_t i = 0; i < count; ++i)
+      messages_val->push_back(message_to_jinja(msgs[i], thinking_key, thinking_as_text));
     ctx.set_val("messages", std::move(messages_val));
     if (!tools.empty()) {
       auto tools_val = jinja::mk_val<jinja::value_array>();
@@ -628,9 +656,13 @@ struct ChatTemplate::Impl {
   }
 
   // The generation prompt, from a one-message conversation rendered with and without it: what the template appends
-  // to open the reply.  The conversation ends where `text` ends with it.
-  std::optional<size_t> probe_conversation_end(const std::vector<ojson>& tools, const ChatOptions& opt,
-                                               const RenderedChat& rendered, bool* in_reasoning) const {
+  // to open the reply.  The conversation ends where `text` ends with it.  After tool results a template may open the
+  // reply otherwise (Gemma 4: the reply goes on in the model's turn, its thought reopened or nothing written at all):
+  // there the conversation ends where it does rendered without one, if the rest (if any) is the template's own text.
+  std::optional<size_t> probe_conversation_end(const Conversation& conv, const RenderedChat& rendered,
+                                               bool* in_reasoning) const {
+    const std::vector<ojson>& tools = conv.tools;
+    const ChatOptions& opt = conv.opt;
     const std::string& text = rendered.text;
     if (!opt.add_generation_prompt) return text.size();
     std::optional<std::string> gen;
@@ -676,12 +708,21 @@ struct ChatTemplate::Impl {
     }
     std::optional<size_t> end;
     if (gen && text.ends_with(*gen)) end = text.size() - gen->size();
-    // Never scan untrusted message text if the 1-message probe did not match: only check a trailing template literal.
+    const auto& lit = rendered.literal;
+    const bool literal_tail = !lit.empty() && lit.back().end == text.size();
+    if (!end && literal_tail && !conv.msgs.empty() && conv.msgs.back().role == "tool") {
+      RenderedChat without;
+      std::string ignored;
+      if (render(conv, conv.msgs.size(), false, &without, &ignored) && text.starts_with(without.text) &&
+          lit.back().begin <= without.text.size())
+        end = without.text.size();
+    }
+    // Never scan untrusted message text if no probe matched: only check a trailing template literal.
     std::string_view tail;
     if (end) {
-      tail = std::string_view(*gen);
-    } else if (!rendered.literal.empty() && rendered.literal.back().end == text.size()) {
-      tail = std::string_view(text).substr(rendered.literal.back().begin);
+      tail = std::string_view(text).substr(*end);
+    } else if (literal_tail) {
+      tail = std::string_view(text).substr(lit.back().begin);
     }
     *in_reasoning = chat->opens_reasoning(tail);
     return end;
@@ -793,7 +834,7 @@ struct ChatTemplate::Impl {
     const auto& msgs = conv.msgs;
     const std::string& text = out->text;
     const size_t n = msgs.size();
-    const std::optional<size_t> end = probe_conversation_end(conv.tools, conv.opt, *out, &out->in_reasoning);
+    const std::optional<size_t> end = probe_conversation_end(conv, *out, &out->in_reasoning);
     if (end) out->conversation_end = *end;
 
     // Branch points, where a later request is likely to continue or diverge:

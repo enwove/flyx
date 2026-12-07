@@ -73,7 +73,8 @@ struct ChatMessage {
   // Kept last so existing aggregate initializers for text-only messages remain valid.
   std::vector<ContentPart> parts;
   // reasoning_content the client gave as JSON other than text (a list of text blocks): the template gets it as given,
-  // as transformers hands it over (Qwen4's joins the blocks' text; a template that reads only a string leaves it out).
+  // as transformers hands it over (Qwen4's joins the blocks' text; a template that reads only a string leaves it out),
+  // or as the blocks' text where its chat says the template takes text alone (Chat::thinking_as_text).
   // `reasoning` is then unset; null when the thinking came as text or not at all.
   ojson reasoning_json;
 };
@@ -246,6 +247,12 @@ class Chat {
   // turn keeps between its calls).  It refuses content beside thinking in a turn with tool calls, so such a turn's
   // content stays out, as llama.cpp's handler leaves it out.  Null: transformers' reasoning_content alone.
   virtual const char* thinking_key() const { return nullptr; }
+  // Whether the template takes an assistant turn's thinking as text alone: Gemma 4's adds it to a string, which Jinja2
+  // refuses for a list of blocks and this build's Jinja engine answers by writing the list out as Python prints it,
+  // into the prompt.  Thinking a client gave as blocks (ChatMessage::reasoning_json) then reaches the template as the
+  // blocks' text, joined as content parts are.  false: as the client gave it (Qwen4's template joins the blocks
+  // itself; one that reads only a string leaves them out).
+  virtual bool thinking_as_text() const { return false; }
   // Called once at load with the generation prompt rendered when enable_thinking is false (where the template
   // renders it), so a format can tell compact thinking tags (<think></think>) from newline-separated ones.
   virtual void observe_no_think_prompt(std::string_view generation_prompt) {}

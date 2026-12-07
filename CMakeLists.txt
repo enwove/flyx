@@ -260,7 +260,8 @@ add_library(flyx_models OBJECT models/model.cpp models/dv.cpp models/layer_work.
             models/vision/preprocess.cpp models/vision/qwen3vl.cpp
             models/formats/formats.cpp models/formats/pytext.cpp models/formats/calls.cpp
             models/formats/tags.cpp models/formats/grammar.cpp models/formats/qwen35.cpp models/formats/inkling2.cpp
-            models/formats/harmony.cpp)
+            models/formats/harmony.cpp
+            models/formats/gemma4.cpp)
 target_include_directories(flyx_models PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include
                            ${CMAKE_SOURCE_DIR}/third_party)
 target_sources(flyx_core PRIVATE $<TARGET_OBJECTS:flyx_models>)

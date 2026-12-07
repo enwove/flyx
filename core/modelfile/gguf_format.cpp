@@ -282,13 +282,32 @@ void append_token_bytes(std::string_view encoded, std::vector<uint8_t>* out) {
 
 void write_u32(uint8_t* dst, uint32_t v) { std::memcpy(dst, &v, 4); }
 
+// The byte a SentencePiece byte token names ("<0x0A>": 10): "<0x", two hexadecimal digits, ">"; -1 for any other text.
+int byte_token_value(std::string_view s) {
+  auto digit = [](char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+  };
+  if (s.size() != 6 || s.substr(0, 3) != "<0x" || s[5] != '>') return -1;
+  const int hi = digit(s[3]), lo = digit(s[4]);
+  return hi < 0 || lo < 0 ? -1 : hi * 16 + lo;
+}
+
 // The tokenizer tables core/tokenizer reads (the layout python/convert
 // writes), the stop tokens and the chat template, from GGUF's tokenizer keys.
+// GGUF's tokenizer models read here: gpt2 (byte-level BPE, its tokens in GPT-2's byte alphabet) and gemma4
+// (SentencePiece's BPE: tokens as text with spaces written U+2581, the bytes as tokens <0x00>..<0xFF>; llama.cpp's
+// converter for Gemma 4 writes it, with add_bos_token.  A raw prompt takes transformers' tokens all the same, which
+// begin with no <bos> (the chat template writes it): the model's .flyx and GGUF files give it the same tokens).
 void tokenizer(const json& meta, const RawTokenizer& raw, ModelFile::Contents* out) {
-  if (meta.value("tokenizer.ggml.model", "") != "gpt2") invalid("unsupported GGUF tokenizer model (need gpt2 BPE)");
+  const std::string model = meta.value("tokenizer.ggml.model", "");
+  const bool metaspace = model == "gemma4";
+  if (model != "gpt2" && !metaspace) invalid("unsupported GGUF tokenizer model (need gpt2 or gemma4 BPE)");
   for (const char* key : {"tokenizer.ggml.add_bos_token", "tokenizer.ggml.add_eos_token",
                           "tokenizer.ggml.add_prefix_space", "tokenizer.ggml.clean_spaces"})
-    if (meta.value(key, false)) invalid(std::string("unsupported GGUF tokenizer option ") + key);
+    if (meta.value(key, false) && !(metaspace && std::string_view(key) == "tokenizer.ggml.add_bos_token"))
+      invalid(std::string("unsupported GGUF tokenizer option ") + key);
   if (!raw.seen_tokens || !raw.seen_types || !raw.seen_merges)
     invalid("GGUF tokenizer without tokens, token types or merges");
   if (!raw.has_tokens || raw.tokens.empty() || !raw.has_types || raw.types.size() != raw.tokens.size())
@@ -340,6 +359,8 @@ void tokenizer(const json& meta, const RawTokenizer& raw, ModelFile::Contents* o
     }
   };
   json added = json::array();
+  json byte_ids = json::array();  // gemma4: the token of each byte, <0x00>..<0xFF>
+  std::vector<int> byte_token(256, -1);
 
   auto& vocab_buf = out->owned["tokenizer.vocab"];
   const size_t offsets_bytes = (size_t(n) + 1) * 4;
@@ -348,13 +369,33 @@ void tokenizer(const json& meta, const RawTokenizer& raw, ModelFile::Contents* o
   for (int i = 0; i < n; ++i) {
     const std::string_view s = raw.tokens[size_t(i)];
     if (!insert_id(s, uint32_t(i))) invalid("duplicate GGUF tokenizer token");
-    // GGUF token types: 1 normal, 3 control (special), 4 user defined (added, not special), 6 byte.
-    const int type = raw.types[size_t(i)];
+    // GGUF token types: 1 normal, 3 control (special), 4 user defined (added, not special), 6 byte.  Gemma 4's <eos>,
+    // which some of its GGUF files name a normal token (unsloth's, converted from a tokenizer_config.json that names
+    // <turn|> the eos token; a file converted from Google's own names <eos> a control token already, and this changes
+    // nothing there): the special added token its tokenizer.json has, so a raw prompt's <eos> is that token, as in
+    // transformers and the model's .flyx file.
+    const int type = metaspace && s == "<eos>" ? 3 : raw.types[size_t(i)];
     const bool is_added = type != 1 && type != 6;
     if (is_added) {
       vocab_buf.insert(vocab_buf.end(), reinterpret_cast<const uint8_t*>(s.data()),
                        reinterpret_cast<const uint8_t*>(s.data() + s.size()));
       added.push_back({{"id", i}, {"content", std::string(s)}, {"special", type != 4}});
+    } else if (metaspace && type == 6) {  // <0xNN>: the byte
+      const int v = byte_token_value(s);
+      if (v < 0) invalid("GGUF gemma4 byte token is not <0xNN>");
+      if (byte_token[size_t(v)] >= 0) invalid("GGUF gemma4 byte token twice");
+      byte_token[size_t(v)] = i;
+      vocab_buf.push_back(uint8_t(v));
+    } else if (metaspace) {  // its text, spaces written U+2581 as SentencePiece writes them
+      for (size_t k = 0; k < s.size();) {
+        if (s.compare(k, 3, "\xE2\x96\x81") == 0) {
+          vocab_buf.push_back(' ');
+          k += 3;
+        } else {
+          if (s[k] == ' ') invalid("GGUF gemma4 token with a space in it");
+          vocab_buf.push_back(uint8_t(s[k++]));
+        }
+      }
     } else {
       append_token_bytes(s, &vocab_buf);
     }
@@ -405,16 +446,26 @@ void tokenizer(const json& meta, const RawTokenizer& raw, ModelFile::Contents* o
   }
   out->blobs["tokenizer.merges"] =
       std::string_view(reinterpret_cast<const char*>(merges_buf.data()), merges_buf.size());
-  const std::string pre = meta.value("tokenizer.ggml.pre", "");
+  const std::string pre = metaspace ? "gemma4" : meta.value("tokenizer.ggml.pre", "");
   const bool is_inkling2 = pre == "inkling2";
   const bool is_gpt4o = pre == "gpt-4o";
   const bool is_qwen4 = pre == "qwen4";
+  // gemma4's normalizer none: its pre-tokenizer writes the spaces U+2581 (core/tokenizer), its byte_ids below
+  const bool nfc =
+      !metaspace && meta.value("tokenizer.ggml.normalizer.nfc", !(is_inkling2 || is_gpt4o || is_qwen4));
   out->header["tokenizer"] = {
       {"pretokenizer", pre},
-      {"normalizer", meta.value("tokenizer.ggml.normalizer.nfc", !(is_inkling2 || is_gpt4o || is_qwen4)) ? "nfc" : "none"},
+      {"normalizer", nfc ? "nfc" : "none"},
       {"ignore_merges", meta.value("tokenizer.ggml.ignore_merges", is_inkling2 || is_qwen4)},
       {"n_tokens", n},
       {"n_merges", n_merges}};
+  if (metaspace) {
+    for (int b = 0; b < 256; ++b) {
+      if (byte_token[size_t(b)] < 0) invalid("GGUF gemma4 tokenizer without the token of byte " + std::to_string(b));
+      byte_ids.push_back(byte_token[size_t(b)]);
+    }
+    out->header["tokenizer"]["byte_ids"] = byte_ids;
+  }
   add_blob(out, "tokenizer.added", added.dump());
 
   // Where generation ends: the ids the file names, and ChatML's turn end and
@@ -424,8 +475,13 @@ void tokenizer(const json& meta, const RawTokenizer& raw, ModelFile::Contents* o
   auto stop = [&](int id) {
     if (std::find(eos.begin(), eos.end(), json(id)) == eos.end()) eos.push_back(id);
   };
-  for (std::string_view s : {"<|im_end|>", "<|endoftext|>"})
+  // Gemma 4's turn end and the tool response a call stops at (its generation_config's eos ids with <eos>)
+  for (std::string_view s : {"<|im_end|>", "<|endoftext|>", "<turn|>", "<|tool_response>"})
     if (const uint32_t id = find_id(s); id != UINT32_MAX) stop(int(id));
+  // Gemma 4's <eos>: a file that names <turn|> the eos id (unsloth's) names <eos> a normal token; one that names
+  // <eos> the eos id (converted from Google's own tokenizer_config.json) ends a turn at <turn|> by the list above alone
+  if (metaspace)
+    if (const uint32_t id = find_id("<eos>"); id != UINT32_MAX) stop(int(id));
   for (const char* kind : {"eos", "eot", "eom", "bos"}) {
     const std::string key = std::string("tokenizer.ggml.") + kind + "_token_id";
     if (!meta.contains(key)) continue;
