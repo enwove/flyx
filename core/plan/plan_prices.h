@@ -196,6 +196,7 @@ struct CompiledWidthProfile {
   ResiduePrefixTable prefix;
   double min_pass_ms = 0.0;
   bool has_any_unpriceable = false;
+  bool is_coupled = false;
   bool valid = false;
 
   size_t memory_bytes() const noexcept {
@@ -312,6 +313,7 @@ struct PickScratch {
     bool ok = false;
     bool pruned = false;
     bool feasible_unpriced = false;
+    bool sampled = false;
     int exposed_transfers = 0;
     int hidden_transfers = 0;
     std::string missing;
@@ -345,6 +347,7 @@ struct PickScratch {
   double picked_noise_ms = 0.0;
   int winner_exposed_transfers = 0;
   int winner_hidden_transfers = 0;
+  bool picked_sampled = false;
 
   void reserve(size_t max_candidates, size_t max_distinct_widths = 16, size_t max_passes = 32, size_t n_layers = 1,
                size_t max_experts = 0, size_t max_stages_per_layer = 16, size_t max_slots = 1,
@@ -383,6 +386,7 @@ struct PlanDomain {
   int ctx_max = 0;
   bool collect_trace = false;
   bool fused_stay_only_at_most_3_cold_paths = false;  // explicit eligibility rule (Section 5 Lookup Step 4)
+  bool plain_mode = false;  // Section 5 "Run first" Plain seam: replay passes (<=16 1-by-1, >16 sampled), no compilation/pruning
   bool operator==(const PlanDomain&) const = default;
 };
 
