@@ -644,6 +644,19 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
     flyx_seq s{};
     s.m = m;
     CK(create_stream_flags(&s.st, cudaStreamNonBlocking));
+    flyx_plan dummy_plan{};
+    dummy_plan.m = m;
+    dummy_plan.phase = is_round ? FLYX_PHASE_ROUND : FLYX_PHASE_PREFILL;
+    dummy_plan.max_rows = R;
+    struct PrefillScratch {
+      flyx_seq& seq;
+      flyx_plan& plan;
+      ~PrefillScratch() {
+        if (!plan.loan_alloc) return;
+        cudaStreamSynchronize(seq.st);
+        free_loan_prefill(plan.m, &plan);
+      }
+    } prefill_scratch{s, dummy_plan};
     s.max_ctx = probe_ctx;
     s.cap = probe_ctx;
     s.position = ctx;
@@ -684,7 +697,6 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
     }
     out->crossed_kv_boundary = 0;
 
-    std::unique_lock<std::mutex> prefill_lock(m->prefill_mu, std::defer_lock);
     RowBufs round_bufs{};
     RowBufs* use_bufs = nullptr;
     if (is_round) {
@@ -692,13 +704,22 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
       round_bufs.post_out = nullptr;  // flush shortconv inline inside the timed block
       use_bufs = &round_bufs;
     } else {
-      if (ensure_prefill_rows(m, R) != 0) {
-        out->vram_skipped = 1;
-        copy_err(out->error, g_error);
-        return 0;
+      // A probe owns its rows. Resizing the live slab also changes the model's
+      // workspace and can evict the sequence whose staging is mapped over it.
+      {
+        std::lock_guard<std::mutex> lock(m->lent_pages.mu);
+        if (m->lent_pages.on) {
+          copy_err(out->error, "startup_measure_stages: prefill loan in progress");
+          return fail(out->error);
+        }
       }
-      prefill_lock.lock();
-      use_bufs = &m->prefill_bufs;
+      const int rc = alloc_loan_prefill(m, &dummy_plan, R);
+      if (rc != 0) {
+        out->vram_skipped = rc == FLYX_ERR_OOM;
+        copy_err(out->error, g_error);
+        return out->vram_skipped ? 0 : rc;
+      }
+      use_bufs = &dummy_plan.loan_bufs;
     }
 
     RowView rv = rows_of(&s, use_bufs);
@@ -718,12 +739,6 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
       }
       CK(cudaStreamSynchronize(s.st));
     }
-
-    flyx_plan dummy_plan{};
-    dummy_plan.m = m;
-    dummy_plan.phase = is_round ? FLYX_PHASE_ROUND : FLYX_PHASE_PREFILL;
-    dummy_plan.width = 0;
-    dummy_plan.max_rows = R;
 
     const flyx_node node{FLYX_NODE_RUN, req->block_index, 0, 0};
     const bool wide = is_round && R > FLYX_MAX_ROWS;
@@ -1432,7 +1447,9 @@ int startup_measure_graph_capture(flyx_bmodel* m, int32_t repeats, flyx_startup_
       }
     } plan_guard{plan};
 
-    const flyx_seq_layout tiny_layout{64, 64, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
+    // Include the backend's KV slots past max_ctx. A finite boundary at
+    // max_ctx introduces a host tier and measures the larger staging graph.
+    constexpr int probe_ctx = 64;
     double min_ms = std::numeric_limits<double>::infinity();
     double max_ms = 0.0;
     flyx_gen_params gp{};
@@ -1440,7 +1457,7 @@ int startup_measure_graph_capture(flyx_bmodel* m, int32_t repeats, flyx_startup_
 
     for (int rep = 0; rep < n; ++rep) {
       flyx_seq* seq = nullptr;
-      const int rc = seq_new_in(m, &tiny_layout, &seq);
+      const int rc = seq_new(m, probe_ctx, &seq);
       if (rc == FLYX_ERR_OOM || !seq) {
         out->vram_skipped = 1;
         copy_err(out->error, g_error.empty() ? "seq_new_in OOM for graph capture probe" : g_error);
@@ -1455,18 +1472,27 @@ int startup_measure_graph_capture(flyx_bmodel* m, int32_t repeats, flyx_startup_
 
       const uint64_t cap_before = m->graph_captures.load(std::memory_order_relaxed);
       const uint64_t ns_before = m->graph_capture_ns.load(std::memory_order_relaxed);
-      if (launch(plan, seq, &gp) != 0) {
+      const int launch_rc = launch(plan, seq, &gp);
+      const uint64_t captures = m->graph_captures.load(std::memory_order_relaxed) - cap_before;
+      const uint64_t capture_ns = m->graph_capture_ns.load(std::memory_order_relaxed) - ns_before;
+      // Startup owns the model while it probes. Do not bill these captures to
+      // the live planner's graph counters.
+      m->graph_captures.fetch_sub(captures, std::memory_order_relaxed);
+      m->graph_capture_ns.fetch_sub(capture_ns, std::memory_order_relaxed);
+      if (launch_rc != 0) {
         copy_err(out->error, g_error);
         return fail(out->error);
       }
-      while (ready(seq) == 0) {}
-      const uint64_t cap_after = m->graph_captures.load(std::memory_order_relaxed);
-      const uint64_t ns_after = m->graph_capture_ns.load(std::memory_order_relaxed);
-      if (cap_after <= cap_before || ns_after <= ns_before) {
+      flyx_round_result result{};
+      if (read_result(seq, &result) != 0) {
+        copy_err(out->error, g_error);
+        return fail(out->error);
+      }
+      if (seq->graph_stats.captured != 1 || captures != 1 || capture_ns == 0) {
         copy_err(out->error, "startup_measure_graph_capture: repeat replayed or skipped capture");
         return fail(out->error);
       }
-      const double dt_ms = std::max(1e-4, double(ns_after - ns_before) * 1e-6);
+      const double dt_ms = std::max(1e-4, double(capture_ns) * 1e-6);
       min_ms = std::min(min_ms, dt_ms);
       max_ms = std::max(max_ms, dt_ms);
     }

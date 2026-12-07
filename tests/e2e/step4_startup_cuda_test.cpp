@@ -39,6 +39,7 @@ int main(int argc, char** argv) {
     EngineOptions eo;
     eo.backend = "cuda";
     eo.max_ctx = 256;
+    eo.prefill_chunk = 32;
     std::string err;
     Engine engine;
     check(engine.load(qwen3_path, eo, &err), "load tiny qwen3 cuda ok: " + err);
@@ -119,9 +120,47 @@ int main(int argc, char** argv) {
                 "): " + (out.error[0] ? out.error : (api->last_error ? api->last_error() : "")));
     }
 
+    flyx_plan* round_plan = engine.round_plan(0);
+    auto capture_round = [&] {
+      flyx_graph_stats stats{};
+      flyx_seq* raw = nullptr;
+      check(api->seq_new(bm, 64, &raw) == 0 && raw, "allocate all-device sequence for graph comparison");
+      if (!raw) return stats;
+      const std::unique_ptr<flyx_seq, decltype(api->seq_free)> seq(raw, api->seq_free);
+      const flyx_gen_params greedy{};
+      if (api->launch(round_plan, raw, &greedy) == 0) {
+        flyx_round_result result{};
+        check(api->read(raw, &result) == 0, "read round used for graph comparison");
+      } else {
+        check(false, "launch round used for graph comparison");
+      }
+      check(api->graph_stats(raw, &stats) == 0 && stats.captured == 1 && stats.from_graph == 1 && stats.held > 0,
+            "round captured exactly one graph");
+      return stats;
+    };
+    const auto graph_before = capture_round();
+    flyx_memory_info before{}, after{};
+    check(api->memory(bm, &before) == 0, "read model memory before startup probes");
+    if (mlp_bi >= 0) {
+      flyx_startup_stage_req req{};
+      req.block_index = mlp_bi;
+      req.rows = 2048;
+      req.repeats = 3;
+      req.fused = 1;
+      flyx_startup_stages_result out{};
+      check(api->startup_measure_stages(bm, &req, &out) == 0 && out.ok,
+            "measure a prefill block wider than the live shared plan");
+    }
     flyx_startup_point_result gr{};
     check(api->startup_measure_graph_capture(bm, 3, &gr) == 0 && gr.ok && gr.min_ms > 0.0 && gr.sample_count >= 3,
           "full-model graph_capture_ms measured cleanly across fresh sequences");
+    check(api->memory(bm, &after) == 0 && before.workspace == after.workspace &&
+              before.workspace_kept == after.workspace_kept && before.weights == after.weights,
+          "startup probes preserve live model memory");
+    const auto graph_after = capture_round();
+    check(graph_after.held == graph_before.held && graph_after.params_most == graph_before.params_most &&
+              graph_after.params_unknown == graph_before.params_unknown,
+          "startup probes preserve the live single-row graph footprint");
 
     check(flyx_backend_has_concurrent_ram_probe(api) != 0, "CUDA backend exports ABI 91 concurrent RAM probe");
     if (flyx_backend_has_concurrent_ram_probe(api)) {
