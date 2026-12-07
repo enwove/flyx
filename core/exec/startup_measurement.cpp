@@ -743,15 +743,15 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
     }
     vec.push_back(v);
   };
-  push_unique_pos(out.transfer_bytes, transfer_sizes.tiny_activation_bytes);
+  double tiny_b = transfer_sizes.tiny_activation_bytes;
+  if (std::isfinite(min_pcie_stage_bytes) && min_pcie_stage_bytes > 0.0) {
+    const double tiny_floor = std::max(256.0, std::floor(min_pcie_stage_bytes));
+    if (tiny_b <= 0.0 || tiny_floor < tiny_b) tiny_b = tiny_floor;
+  }
+  push_unique_pos(out.transfer_bytes, tiny_b);
   push_unique_pos(out.transfer_bytes, transfer_sizes.single_expert_bytes);
   push_unique_pos(out.transfer_bytes, transfer_sizes.single_layer_bytes);
   push_unique_pos(out.transfer_bytes, transfer_sizes.max_batch_bytes);
-  if (!out.transfer_bytes.empty() && std::isfinite(min_pcie_stage_bytes) && min_pcie_stage_bytes > 0.0) {
-    const double cur_min = *std::min_element(out.transfer_bytes.begin(), out.transfer_bytes.end());
-    const double tiny_floor = std::max(256.0, std::floor(min_pcie_stage_bytes));
-    if (tiny_floor < cur_min) push_unique_pos(out.transfer_bytes, tiny_floor);
-  }
   std::sort(out.transfer_bytes.begin(), out.transfer_bytes.end());
 
   if (!out.transfer_bytes.empty()) {
