@@ -849,6 +849,21 @@ void test_qwen38_64_layer_walkthrough() {
       std::cout << "[WALKTHROUGH_SAMPLE_32K_LOOKUP] " << trace_line << "\n";
     }
   }
+
+  // Every walkthrough unit: the optimum holds every executable layout, so it is never above the executable pick.
+  for (int rows : {512, 4096, 16384, 32768}) {
+    WorkKey unit{BatchKind::single, rows, 0, {}};
+    SplitInput unit_split;
+    state.session_kv = {};
+    const PickedPlan unit_pick = planner.pick_offload_plan(facts, state, unit, unit_split, sc);
+    const std::string name = "Qwen3.8 " + std::to_string(rows) + "-row unit";
+    check(unit_pick.plan != nullptr, name + " picks an executable plan");
+    check(unit_pick.optimal_plan != nullptr, name + " has an optimal plan whenever it has an executable one");
+    check(unit_pick.optimal_total_ms <= unit_pick.total_ms + 1e-9,
+          name + " optimal " + std::to_string(unit_pick.optimal_total_ms) + " ms <= executable " +
+              std::to_string(unit_pick.total_ms) + " ms");
+    check(unit_pick.gap == nullptr || unit_pick.gap->gap_ms >= 0.0, name + " gap is never negative");
+  }
 }
 
 void test_decode_layout_keeps_eligible_dense_prefix() {
@@ -868,6 +883,82 @@ void test_decode_layout_keeps_eligible_dense_prefix() {
 
 }  // namespace
 
+// An embed/head read in place from host memory never passes through the weight ring. Optimal must not reserve the
+// ring for them and drop a resident piece the executable layout keeps (16K unit: 8,192 x 2 kept the head on the GPU
+// in the executable search and moved it to host in the optimal one, which then priced above the executable pick).
+void test_optimal_keeps_what_executable_keeps_beside_direct_access_embed() {
+  constexpr uint64_t kMB = 1ull << 20;
+  PlanFacts facts;
+  facts.memory.version = 1;
+  // 64 layers of 100 MB + embed 100 MB + head 100 MB. Width 8192 needs 3000 MB: the 64 layers and the head
+  // (6500 MB) fit in 9550 MB; the embed (6600 MB) does not, and then the ring (2 x 100 MB) would not either.
+  facts.memory.vram_budget_bytes = 9550 * kMB;
+  facts.memory.ring_slot_bytes = 100 * kMB;
+  facts.memory.weight_buffer_slots = 2;
+  facts.memory.shared_row_buffers = 512;
+  facts.memory.workspaces = {
+      {512, interfaces::PrefillOrder::pass_by_pass, 500 * kMB},
+      {4096, interfaces::PrefillOrder::pass_by_pass, 1500 * kMB},
+      {8192, interfaces::PrefillOrder::pass_by_pass, 3000 * kMB},
+  };
+  const int n_total = 66;
+  facts.memory.layers.resize(n_total);
+  facts.memory.layers[0] = {interfaces::LayerKind::embed, 0, 100 * kMB, true, HostMemoryClass::pinned, false, true};
+  for (int l = 1; l <= 64; ++l) {
+    PlanLayerMemory lm;
+    lm.kind = interfaces::LayerKind::transformer;
+    lm.layer_index = l;
+    lm.dense_bytes = 100 * kMB;
+    facts.memory.layers[size_t(l)] = lm;
+  }
+  facts.memory.layers[65] = {interfaces::LayerKind::head, 65, 100 * kMB, true, HostMemoryClass::pinned, false, true};
+  facts.memory.layers[0].embed_row_bytes = 1.0e3;  // rows are read in place, far less than the head's whole read per pass
+
+  facts.abilities.place_whole_layer_at_load = true;
+  facts.abilities.move_whole_layer_at_runtime = false;
+  facts.abilities.place_embed_head_at_load = true;
+  facts.abilities.move_embed_head_at_runtime = false;
+  facts.abilities.kernel_widths = {512, 4096, 8192};
+  facts.abilities.supported_orders = {interfaces::PrefillOrder::pass_by_pass};
+
+  setup_pcie_and_fixed_costs(facts.speed_table, 50.0 * kMB, 0.01);
+  interfaces::LayerDims dims;
+  dims.hidden = 4096;
+  add_dense_compute_series(facts.speed_table, "mm_test", dims, 1e6, 0.50, 0.0005);
+  attach_synthetic_model(facts, dims, 1e6);
+
+  PlanState state;
+  state.residency.assign(size_t(n_total), LayerResidency{true, 0, 0});
+  state.residency[0] = LayerResidency{false, 0, 0};  // embed read from host, head on the GPU
+
+  OffloadPlanner planner;
+  PickScratch sc;
+  OffloadPlanner::init_scratch(facts, sc);
+  WorkKey key{BatchKind::single, 16384, 0, {}};
+  SplitInput split;
+  const PickedPlan picked = planner.pick_offload_plan(facts, state, key, split, sc);
+  check(picked.plan != nullptr, "direct-access embed: executable plan found (" + planner.last_missing_detail() + ")");
+  check(picked.optimal_plan != nullptr, "direct-access embed: optimal plan found");
+  if (picked.plan && picked.optimal_plan) {
+    check(picked.optimal_total_ms <= picked.total_ms + 1e-9,
+          "direct-access embed: optimal " + std::to_string(picked.optimal_total_ms) + " ms <= executable " +
+              std::to_string(picked.total_ms) + " ms");
+  }
+  // The layout generator alone: at width 8192 the optimal fill keeps all 64 layers and the head too.
+  std::string missing;
+  PlanState gen_state = state;
+  const auto layouts = LayoutGenerator::layouts(facts, gen_state, WorkKey{BatchKind::single, 16384, 0, {}},
+                                                 SplitInput{}, LayoutGenerator::SolveMode::optimal, &missing);
+  const auto at_8192 = std::find_if(layouts.begin(), layouts.end(), [](const auto& l) { return l.width == 8192; });
+  check(at_8192 != layouts.end(), "direct-access embed: optimal generates width 8192 (" + missing + ")");
+  if (at_8192 != layouts.end()) {
+    check(at_8192->plan.layers[65].dense_on_device, "direct-access embed: optimal width 8192 keeps the head resident");
+    check(at_8192->stream_bytes == 0 && at_8192->plan.layers[1].dense_on_device &&
+              at_8192->plan.layers[64].dense_on_device,
+          "direct-access embed: optimal width 8192 streams nothing and keeps every layer resident");
+  }
+}
+
 int main() {
   test_fixed_width_fills_vram();
   test_even_spacing_of_streamed_layers();
@@ -876,5 +967,6 @@ int main() {
   test_optimal_vs_executable_gap_and_trace();
   test_qwen38_64_layer_walkthrough();
   test_decode_layout_keeps_eligible_dense_prefix();
+  test_optimal_keeps_what_executable_keeps_beside_direct_access_embed();
   return flyx::test::finish("layout_generator");
 }

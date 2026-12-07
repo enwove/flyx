@@ -526,6 +526,9 @@ void LayoutGenerator::layouts_into(const PlanFacts& facts, const PlanState& stat
 
       uint64_t mandatory_bytes = 0;
       uint64_t all_items_bytes = 0;
+      // Movable embed/head bytes inside all_items_bytes. They are read from host memory in place and never
+      // pass through the weight ring, so leaving them out must not make the ring necessary.
+      uint64_t direct_access_bytes = 0;
       std::vector<std::string> missing_abilities_for_w;
       bool can_fit_with_mandatory = true;
       bool pricing_failed = false;
@@ -616,6 +619,7 @@ void LayoutGenerator::layouts_into(const PlanFacts& facts, const PlanState& stat
         }
         const double saved = read_ms + drop_ms + ret_ms - in_ms;
         all_items_bytes += lm.dense_bytes;
+        if (lm.direct_weight_access) direct_access_bytes += lm.dense_bytes;
 
         if (saved > 0.0 || in_S) {
           RankedItem it;
@@ -768,8 +772,9 @@ void LayoutGenerator::layouts_into(const PlanFacts& facts, const PlanState& stat
       const uint64_t base_fixed = ws_bytes + kv_bytes + fixed_scratch;
       const uint64_t ring_if_needed =
           facts.memory.ring_slot_bytes * uint64_t(std::max(1, facts.memory.weight_buffer_slots));
+      const uint64_t ring_items_bytes = all_items_bytes - std::min(all_items_bytes, direct_access_bytes);
       const bool all_fit_without_ring =
-          !facts.memory.ring_slots_always_reserved && (base_fixed + all_items_bytes <= facts.memory.vram_budget_bytes);
+          !facts.memory.ring_slots_always_reserved && (base_fixed + ring_items_bytes <= facts.memory.vram_budget_bytes);
       const uint64_t ring_bytes = all_fit_without_ring ? 0ULL : ring_if_needed;
       const uint64_t fixed_total = base_fixed + ring_bytes;
       if (fixed_total + mandatory_bytes > facts.memory.vram_budget_bytes) {
@@ -791,6 +796,14 @@ void LayoutGenerator::layouts_into(const PlanFacts& facts, const PlanState& stat
         if (a.in_S != b.in_S) return a.in_S;
         return a.tie_order < b.tie_order;
       });
+
+      // No ring is reserved because every ring-fed item fits resident. Keep them all before an embed/head
+      // read in place competes for the remaining room, or a layer dropped for it would stream through no ring.
+      if (all_fit_without_ring && direct_access_bytes > 0 && base_fixed + all_items_bytes > facts.memory.vram_budget_bytes) {
+        std::stable_partition(scratch.items.begin(), scratch.items.end(), [&](const RankedItem& item) {
+          return !(item.kind == RankedItem::Kind::dense_layer && facts.memory.layers[size_t(item.layer)].direct_weight_access);
+        });
+      }
 
       uint64_t kept_ranked_bytes = 0;
       std::vector<std::string> kept_names;

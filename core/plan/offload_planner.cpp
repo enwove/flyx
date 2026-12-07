@@ -300,6 +300,15 @@ void build_dual_prices_bundle(const PlanFacts& facts, const PlanState& state, co
     out.build_missing = gen_miss.empty() ? "no executable layout fits VRAM" : gen_miss;
     return;
   }
+  // Optimal is the executable layouts and whatever the backend cannot yet do: its search holds every
+  // executable layout, so its price is never above the executable pick and a gap is never negative.
+  for (const auto& exec_layout : out.exec_layouts) {
+    const bool held = std::any_of(out.opt_layouts.begin(), out.opt_layouts.end(), [&](const auto& opt_layout) {
+      return opt_layout.width == exec_layout.width && opt_layout.order == exec_layout.order &&
+             same_plan_layout(opt_layout.plan, exec_layout.plan);
+    });
+    if (!held) out.opt_layouts.push_back(exec_layout);
+  }
 
   compute_layout_balance_metrics(facts, pricer, key, state.session_kv, split, out.exec_layouts, out.exec_compute_ms);
   compute_layout_balance_metrics(facts, pricer, key, state.session_kv, split, out.opt_layouts, out.opt_compute_ms);
