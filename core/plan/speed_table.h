@@ -289,7 +289,34 @@ struct SpeedTable {
   std::vector<ResidencySeries::Point> serving_row_buffer_free_points;
   // Section 5 item e: joint class-specific concurrent CPU+DMA & H2D+D2H profiles.
   std::vector<ConcurrentRamProfile> concurrent_ram_profiles;
+  // F1: whole-graph decode measurements (executor replays a captured CUDA graph
+  // for these widths: 1,2,4,6,8,16 rows). C for graph widths MUST come from a
+  // whole-graph measurement of that width (at open + live), never stage_sum.
+  // Stage_sum is ONLY for eager widths. Keyed by placement + rows + context
+  // (decode time grows with KV length); priced only on exact placement match.
+  struct DecodeGraphSample {
+    std::string placement_id;
+    int rows = 0;
+    int64_t context_pos = 0;
+    double min_ms = 0.0;
+    double max_ms = 0.0;
+    int sample_count = 0;
+    bool operator==(const DecodeGraphSample&) const = default;
+  };
+  std::vector<DecodeGraphSample> measured_decode_graphs;
 };
+
+// F1: whole-graph decode measurements (executor's captured-graph replay time
+// for graph widths 1,2,4,6,8,16 rows). Validated insert + exact-match lookup.
+// Merges into the identical (placement_id, rows, context_pos) entry by
+// min/max (running median approximated by min; sample_count accumulates).
+bool record_decode_graph_point(SpeedTable& speed, const std::string& placement_id, int rows, int64_t context_pos,
+                               double min_ms, double max_ms, int sample_count, std::string* diagnostic);
+// Exact-match lookup for pricing: same placement, rows, and context_pos within
+// tolerance (decode time grows slowly with KV; require exact rows + placement,
+// context within 2K positions — validated by F1 gate at 2K and 32K).
+const SpeedTable::DecodeGraphSample* find_decode_graph(const SpeedTable& speed, const std::string& placement_id,
+                                                       int rows, int64_t context_pos);
 
 // Inserts one MeasurementSeries entry's points into the ONE canonical series
 // store (Fix 5). The single validated insert entry for ALL kernel and transfer

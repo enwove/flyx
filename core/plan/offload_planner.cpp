@@ -221,7 +221,7 @@ struct BuiltDualPrices {
 void compute_layout_balance_metrics(const PlanFacts& facts, const PassPricer& pricer,
                                     const WorkKey& key, SessionKvState session_kv, const SplitInput& split,
                                     const std::vector<LayoutGenerator::Layout>& lays,
-                                    std::vector<double>& c_ms_out) {
+                                    std::vector<double>& c_ms_out, bool is_executable) {
   c_ms_out.assign(lays.size(), 0.0);
   PassPricerScratch psc;
   psc.reserve(1, std::max<size_t>(1, facts.memory.layers.size()), 64, 16,
@@ -229,7 +229,11 @@ void compute_layout_balance_metrics(const PlanFacts& facts, const PassPricer& pr
 
   for (size_t i = 0; i < lays.size(); ++i) {
     const auto& lay = lays[i];
-    const int pass_w = std::max(1, std::min(lay.width, key.rows));
+    // F5a: C(w) for Executable uses the executed width (effective_width under
+    // the session cap), not the candidate's raw rows_per_pass. Optimal stays
+    // unconstrained (raw width) so w* and pick_vs_w_star are not masked.
+    const int eff_w = is_executable ? effective_width(lay.width, split.rules) : lay.width;
+    const int pass_w = std::max(1, std::min(eff_w, key.rows));
     PassShape ps{int(session_kv.get(key.session).filled), pass_w, split.decode_round ? WorkPhase::decode : WorkPhase::prefill, 0, {}};
     ps.emit_head = split.decode_round || pass_w == key.rows;
     if (key.kind == BatchKind::fused_decode) {
@@ -301,8 +305,10 @@ void build_dual_prices_bundle(const PlanFacts& facts, const PlanState& state, co
     return;
   }
 
-  compute_layout_balance_metrics(facts, pricer, key, state.session_kv, split, out.exec_layouts, out.exec_compute_ms);
-  compute_layout_balance_metrics(facts, pricer, key, state.session_kv, split, out.opt_layouts, out.opt_compute_ms);
+  compute_layout_balance_metrics(facts, pricer, key, state.session_kv, split, out.exec_layouts, out.exec_compute_ms,
+                                   /*is_executable=*/true);
+  compute_layout_balance_metrics(facts, pricer, key, state.session_kv, split, out.opt_layouts, out.opt_compute_ms,
+                                 /*is_executable=*/false);
   compute_whole_graph_flags(facts, key, out.exec_layouts, out.exec_whole_graph);
   compute_whole_graph_flags(facts, key, out.opt_layouts, out.opt_whole_graph);
 
@@ -467,7 +473,16 @@ PickedPlan run_dual_lookup(BuiltDualPrices& bundle, const WorkKey& key, SessionK
   exec_pick.plan = &scratch.owned_chosen_plan;
 
   if (bundle.opt_prices.has_value()) {
-    PickedPlan opt_pick = flyx::plan::pick_offload_plan(*bundle.opt_prices, key, split, bundle.opt_scratch, session_kv);
+    // F5a: Optimal is NOT clamped by the executable session cap
+    // (split.rules.max_rows, e.g. s->max_pass_rows=256 when QSA host-backed).
+    // Price Optimal with an unconstrained split so wide passes (4096, 8192)
+    // show their true ~5 s vs the Executable ~19 s; record the missing backend
+    // action and the real gap instead of masking it.
+    SplitInput opt_split = split;
+    const bool opt_capped = (split.rules.max_rows > 0);
+    if (opt_capped) opt_split.rules.max_rows = 0;
+    PickedPlan opt_pick =
+        flyx::plan::pick_offload_plan(*bundle.opt_prices, key, opt_split, bundle.opt_scratch, session_kv);
     scratch.gap.known = opt_pick.plan &&
         std::all_of(bundle.opt_scratch.evaluated.begin(), bundle.opt_scratch.evaluated.end(),
                     [](const auto& ev) { return ev.ok; });
@@ -483,6 +498,18 @@ PickedPlan run_dual_lookup(BuiltDualPrices& bundle, const WorkKey& key, SessionK
       const size_t opt_idx = size_t(std::max(0, bundle.opt_scratch.picked_candidate_index));
       if (opt_idx < bundle.opt_layouts.size()) {
         assign_string_vec_in_place(scratch.gap.missing_actions, bundle.opt_layouts[opt_idx].missing_abilities);
+      }
+      // F5a: session cap gap — Optimal wants wide passes past s->max_pass_rows
+      // (host-KV prefill), Executable cannot. Name the missing backend action.
+      if (opt_capped && opt_pick.plan != nullptr && opt_pick.plan->rows_per_pass > split.rules.max_rows) {
+        bool has_cap = false;
+        for (const auto& a : scratch.gap.missing_actions) {
+          if (a == "wide_host_kv_prefill" || a == "session_max_pass_rows_cap") {
+            has_cap = true;
+            break;
+          }
+        }
+        if (!has_cap) scratch.gap.missing_actions.push_back("wide_host_kv_prefill");
       }
       const auto& miss_acts = scratch.gap.missing_actions;
       const bool differs = !same_plan_layout(scratch.owned_chosen_plan, scratch.owned_optimal_plan);

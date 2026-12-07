@@ -1724,8 +1724,12 @@ int main() {
 
       const auto w_dir = run_mode(interfaces::ColdExpertAccessMode::direct_mapped, false);
       const auto* dm = find_stage(w_dir, "moe_direct_mapped");
-      check(w_dir.valid && dm && !dm->needs_copy_start && !dm->depends_on.empty(),
-            "item d direct_mapped: post-router mapped read without copy_start");
+      const auto* mg_dir = find_stage(w_dir, "moe_gpu");
+      // F1 mapped: zero-copy in-kernel reads — no separate pcie stage; cold bytes
+      // folded into moe_gpu (priced from GPU mapped-step measurement, not DMA).
+      check(w_dir.valid && dm == nullptr && mg_dir != nullptr &&
+                mg_dir->bytes >= 2.0 * moe_d.moe_expert_one_bytes,
+            "item d direct_mapped: no separate pcie stage, cold bytes in moe_gpu (F1)");
 
       const auto w_pref = run_mode(interfaces::ColdExpertAccessMode::predicted_prefetch, false);
       const auto* pf = find_stage(w_pref, "moe_prefetch_h2d");

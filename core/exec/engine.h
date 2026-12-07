@@ -4,6 +4,7 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -12,6 +13,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "core/exec/apply_candidate.h"
@@ -29,6 +31,7 @@
 #include "core/plan/expert_touch.h"
 #include "core/plan/joint_fit.h"
 #include "core/plan/pass_width.h"
+#include "core/plan/plan_facts.h"
 #include "core/plan/plan_prices.h"
 #include "core/plan/plans.h"
 #include "core/plan/prefill_borrow.h"
@@ -592,7 +595,12 @@ class Engine {
                                            interfaces::ColdExpertPath cold_path, flyx_plan* fallback_default,
                                            std::string* err);
   void step4_record_captured_graph(const plan::OffloadPlan& plan);
-  void step4_record_round_observation(int rows, int accepted_tokens, double elapsed_ms, const plan::OffloadPlan& plan);
+  void step4_record_round_observation(int rows, int accepted_tokens, double elapsed_ms, const plan::OffloadPlan& plan,
+                                      int64_t context_pos = 0);
+  // F7: test hook — wait for background trace worker to drain (traces complete
+  // before reading trace files). Production GPU runs call this after all prompts
+  // before building R2 tables; no-op when background never started.
+  void trace_bg_flush_for_test() const;
   void step4_record_prefill_observation(int rows, double elapsed_ms, const plan::OffloadPlan& plan);
   void step4_flush_round_distribution();
   void step4_clear_plan_cache();
@@ -1303,6 +1311,34 @@ class Engine {
     bool operator==(const Step4RoundPlanKey&) const = default;
   };
   mutable std::mutex step4_cache_mu_;
+  // F7: deferred trace comparison + JSON off the decode thread. Pick fills
+  // cheap fields and stashes small copies (key/split/kv/state); write (after
+  // the timed round) enqueues to a background worker that runs
+  // solve_from_scratch + heavy JSON + file I/O. Decode never blocks >~0.1ms.
+  struct TracePending {
+    plan::WorkKey key;
+    plan::SplitInput split;
+    std::vector<plan::SessionKv> kv_sessions;
+    plan::PlanState state;  // without session_kv span (rebuilt in bg from kv_sessions)
+  };
+  mutable std::mutex trace_pending_mu_;
+  mutable std::map<uint64_t, TracePending> trace_pending_;
+  struct TraceBgWork {
+    uint64_t unit_id = 0;
+    exec::UnitTraceRecord rec;
+    TracePending pending;
+  };
+  mutable std::mutex trace_bg_mu_;
+  mutable std::condition_variable trace_bg_cv_;
+  mutable std::deque<TraceBgWork> trace_bg_queue_;
+  mutable std::thread trace_bg_thread_;
+  mutable std::atomic<bool> trace_bg_stop_{false};
+  mutable std::atomic<bool> trace_bg_started_{false};
+  mutable std::atomic<int> trace_bg_inflight_{0};
+  void trace_bg_ensure_started() const;
+  void trace_bg_enqueue(TraceBgWork&& w) const;
+  void trace_bg_thread_main() const;
+  void trace_bg_shutdown();
   std::vector<std::pair<Step4PrefillPlanKey, flyx_plan*>> step4_prefill_plan_cache_;
   std::vector<std::pair<Step4RoundPlanKey, flyx_plan*>> step4_round_plan_cache_;
   struct Step4ExpertTouchShared {

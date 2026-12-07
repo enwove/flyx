@@ -175,6 +175,14 @@ ExpertTouch ExpertTouchSource::expert_touch(int layer, int resident_experts, int
   const ExpertTouch phys = physical_bound(layer, resident_experts, rows);
   if (phys.distinct < 0 || rows <= 0) return phys;
 
+  // F2 addition: per-expert frequencies price every candidate resident count
+  // from the same samples (exact by linearity, no independence assumption).
+  // Preferred over the exact-point mean (which only prices the loaded S).
+  ExpertTouch from_qh;
+  if (expert_touch_from_per_expert(layer, resident_experts, rows, &from_qh)) {
+    return from_qh;
+  }
+
   const Series* series = nullptr;
   for (const auto& s : series_) {
     if (s.layer == layer && s.resident_experts == resident_experts) {
@@ -186,11 +194,20 @@ ExpertTouch ExpertTouchSource::expert_touch(int layer, int resident_experts, int
 
   // Exact eligible measured width: return ITS OWN measured mean (clipped only
   // by physical_bound), NEVER overwritten by another width's mean.
+  // Hard invariants (F2 addition, checked in CPU test + every trace record):
+  // D<=T<=r*top_k, D<=experts outside S, D==T at r==1.
   for (const auto& p : series->points) {
     if (p.rows == rows && p.sample_count >= 2 && p.distinct >= 0 && p.touched_rows >= 0) {
-      const int distinct = std::clamp(int(std::ceil(p.distinct - 1e-12)), 0, phys.distinct);
+      int distinct = std::clamp(int(std::ceil(p.distinct - 1e-12)), 0, phys.distinct);
       double touched = std::clamp(p.touched_rows, 0.0, phys.touched_rows);
       touched = std::min(touched, double(distinct) * double(rows));
+      // Enforce D<=T (each distinct carries >=1 row); at r==1 each distinct
+      // carries exactly one row, so T==D (fixes trace D=2 vs T=1.125).
+      if (rows == 1) {
+        touched = double(distinct);
+      } else {
+        touched = std::max(touched, double(distinct));
+      }
       return ExpertTouch{distinct, touched, ExpertTouchKind::measured_mean};
     }
   }
@@ -211,6 +228,8 @@ ExpertTouch ExpertTouchSource::expert_touch(int layer, int resident_experts, int
   const int distinct = std::clamp(int(std::ceil(mean_distinct - 1e-12)), 0, phys.distinct);
   double touched = std::clamp(mean_touched, 0.0, phys.touched_rows);
   touched = std::min(touched, double(distinct) * double(rows));
+  if (rows == 1) touched = double(distinct);
+  else touched = std::max(touched, double(distinct));
   return ExpertTouch{distinct, touched, ExpertTouchKind::measured_mean};
 }
 
@@ -316,6 +335,136 @@ std::vector<ExpertTouchSource::RecordedPoint> ExpertTouchSource::recorded_points
   return out;
 }
 
+int direct_cold_distinct_count(int n_experts, int resident_experts, int rows, int top_k,
+                               const std::vector<int>& touched_ids) {
+  if (n_experts <= 0 || rows <= 0 || top_k <= 0) return 0;
+  const int res = std::clamp(resident_experts, 0, n_experts);
+  const int n_cold = n_experts - res;
+  if (n_cold <= 0) return 0;
+  int cold = 0;
+  for (int e : touched_ids) {
+    if (e >= res && e < n_experts) ++cold;
+  }
+  const int64_t cap = std::min<int64_t>(int64_t(n_cold), int64_t(rows) * int64_t(top_k));
+  return std::clamp(cold, 0, int(cap));
+}
+
+void ExpertTouchSource::record_per_expert(int layer, int rows, const std::vector<int>& touched_ids,
+                                          const std::vector<double>& touched_rows) {
+  if (rows <= 0) return;
+  const LayerShape* shape = nullptr;
+  for (const auto& l : layers_) {
+    if (l.layer == layer) {
+      shape = &l;
+      break;
+    }
+  }
+  if (!shape || shape->n_experts <= 0 || shape->top_k <= 0) return;
+  const int E = shape->n_experts;
+  PerExpertStats* st = nullptr;
+  for (auto& s : per_expert_) {
+    if (s.layer == layer && s.rows == rows) {
+      st = &s;
+      break;
+    }
+  }
+  if (!st) {
+    PerExpertStats s;
+    s.layer = layer;
+    s.rows = rows;
+    s.n_experts = E;
+    s.top_k = std::max(1, shape->top_k);
+    s.rounds = 0;
+    s.routed_rounds.assign(size_t(E), 0);
+    s.total_rows.assign(size_t(E), 0.0);
+    per_expert_.push_back(std::move(s));
+    st = &per_expert_.back();
+    // Re-fetch shape pointer (vector may have reallocated, but shape is in layers_, unaffected).
+  }
+  if (int(st->routed_rounds.size()) != E) {
+    st->n_experts = E;
+    st->routed_rounds.assign(size_t(E), 0);
+    st->total_rows.assign(size_t(E), 0.0);
+    st->rounds = 0;
+  }
+  ++st->rounds;
+  const size_t n = std::min(touched_ids.size(), touched_rows.size());
+  for (size_t i = 0; i < n; ++i) {
+    const int e = touched_ids[i];
+    const double r = touched_rows[i];
+    if (e < 0 || e >= E || !(r > 0.0)) continue;
+    ++st->routed_rounds[size_t(e)];
+    st->total_rows[size_t(e)] += r;
+  }
+}
+
+bool ExpertTouchSource::per_expert_means(int layer, int rows, std::vector<double>* q_out,
+                                         std::vector<double>* h_out) const {
+  for (const auto& s : per_expert_) {
+    if (s.layer != layer || s.rows != rows) continue;
+    if (s.rounds < 2 || s.n_experts <= 0) return false;
+    if (q_out) {
+      q_out->assign(size_t(s.n_experts), 0.0);
+      for (int e = 0; e < s.n_experts; ++e) {
+        (*q_out)[size_t(e)] = double(s.routed_rounds[size_t(e)]) / double(std::max(1, s.rounds));
+      }
+    }
+    if (h_out) {
+      h_out->assign(size_t(s.n_experts), 0.0);
+      for (int e = 0; e < s.n_experts; ++e) {
+        (*h_out)[size_t(e)] = s.total_rows[size_t(e)] / double(std::max(1, s.rounds));
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+bool ExpertTouchSource::expert_touch_from_per_expert(int layer, int resident_experts, int rows,
+                                                     ExpertTouch* out) const {
+  if (!out || rows <= 0) return false;
+  const LayerShape* shape = nullptr;
+  for (const auto& l : layers_) {
+    if (l.layer == layer) {
+      shape = &l;
+      break;
+    }
+  }
+  if (!shape || shape->n_experts <= 0) return false;
+  const int E = shape->n_experts;
+  const int top_k = std::max(1, shape->top_k);
+  const PerExpertStats* st = nullptr;
+  for (const auto& s : per_expert_) {
+    if (s.layer == layer && s.rows == rows) {
+      st = &s;
+      break;
+    }
+  }
+  if (!st || st->rounds < 2 || st->n_experts != E) return false;
+  const int res = std::clamp(resident_experts, 0, E);
+  double sum_q = 0.0, sum_h = 0.0;
+  for (int e = res; e < E; ++e) {
+    sum_q += double(st->routed_rounds[size_t(e)]) / double(std::max(1, st->rounds));
+    sum_h += st->total_rows[size_t(e)] / double(std::max(1, st->rounds));
+  }
+  // Hard invariants: D<=T<=r*top_k, D<=experts outside S, D==T at r==1.
+  const int n_cold = E - res;
+  const double cap_pairs = double(rows) * double(top_k);
+  int D = int(std::llround(sum_q));
+  double T = sum_h;
+  // At r==1 each routed expert carries exactly one row: T==D.
+  if (rows == 1) T = double(D);
+  // Enforce ordering (measurement noise must not break pricing).
+  D = std::clamp(D, 0, std::min(n_cold, int(std::llround(cap_pairs))));
+  T = std::clamp(T, double(D), cap_pairs);
+  T = std::min(T, double(D) * double(std::max(1, rows)));
+  // Physical bound cap (same as physical_bound for this S).
+  const int phys_D = std::min(n_cold, int(int64_t(rows) * int64_t(top_k)));
+  D = std::min(D, phys_D);
+  *out = ExpertTouch{D, T, ExpertTouchKind::measured_mean};
+  return true;
+}
+
 const ExpertTouchPoint* ExpertTouchSource::exact_point(int layer, int resident_experts, int rows) const {
   if (rows <= 0) return nullptr;
   for (const auto& s : series_) {
@@ -326,6 +475,72 @@ const ExpertTouchPoint* ExpertTouchSource::exact_point(int layer, int resident_e
     return nullptr;
   }
   return nullptr;
+}
+
+std::vector<ExpertTouchSource::PerExpertExport> ExpertTouchSource::export_per_expert() const {
+  std::vector<PerExpertExport> out;
+  for (const auto& s : per_expert_) {
+    if (s.rounds < 2 || s.n_experts <= 0) continue;
+    PerExpertExport e;
+    e.layer = s.layer;
+    e.rows = s.rows;
+    e.n_experts = s.n_experts;
+    e.top_k = s.top_k;
+    e.rounds = s.rounds;
+    e.q.assign(size_t(s.n_experts), 0.0);
+    e.h.assign(size_t(s.n_experts), 0.0);
+    for (int i = 0; i < s.n_experts; ++i) {
+      e.q[size_t(i)] = double(s.routed_rounds[size_t(i)]) / double(std::max(1, s.rounds));
+      e.h[size_t(i)] = s.total_rows[size_t(i)] / double(std::max(1, s.rounds));
+    }
+    out.push_back(std::move(e));
+  }
+  return out;
+}
+
+void ExpertTouchSource::import_per_expert(const PerExpertExport& e) {
+  if (e.layer < 0 || e.rows <= 0 || e.n_experts <= 0 || e.rounds < 2) return;
+  if (int(e.q.size()) != e.n_experts || int(e.h.size()) != e.n_experts) return;
+  const LayerShape* shape = nullptr;
+  for (const auto& l : layers_) {
+    if (l.layer == e.layer) {
+      shape = &l;
+      break;
+    }
+  }
+  if (!shape) {
+    layers_.push_back(LayerShape{e.layer, e.n_experts, std::max(1, e.top_k)});
+  }
+  PerExpertStats* st = nullptr;
+  for (auto& s : per_expert_) {
+    if (s.layer == e.layer && s.rows == e.rows) {
+      st = &s;
+      break;
+    }
+  }
+  if (!st) {
+    PerExpertStats s;
+    s.layer = e.layer;
+    s.rows = e.rows;
+    s.n_experts = e.n_experts;
+    s.top_k = std::max(1, e.top_k);
+    s.rounds = 0;
+    s.routed_rounds.assign(size_t(e.n_experts), 0);
+    s.total_rows.assign(size_t(e.n_experts), 0.0);
+    per_expert_.push_back(std::move(s));
+    st = &per_expert_.back();
+  }
+  st->n_experts = e.n_experts;
+  st->top_k = std::max(1, e.top_k);
+  st->rounds = e.rounds;
+  st->routed_rounds.assign(size_t(e.n_experts), 0);
+  st->total_rows.assign(size_t(e.n_experts), 0.0);
+  for (int i = 0; i < e.n_experts; ++i) {
+    const double qv = std::clamp(e.q[size_t(i)], 0.0, 1.0);
+    const double hv = std::max(0.0, e.h[size_t(i)]);
+    st->routed_rounds[size_t(i)] = int(std::llround(qv * double(e.rounds)));
+    st->total_rows[size_t(i)] = hv * double(e.rounds);
+  }
 }
 
 }  // namespace flyx::plan

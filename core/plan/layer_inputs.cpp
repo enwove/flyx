@@ -35,6 +35,16 @@ interfaces::LayerPlacementInput layer_inputs_for(const OffloadPlan& plan, const 
   in.cold_path = lp.cold_path;
   in.cpu_cold_share = st.measured_cpu_cold_share;
   in.cold_access_mode = st.cold_access_mode;
+  // F1: the mapped (gpu_reads_ram) cold path reads D distinct cold experts'
+  // bytes in-kernel (zero-copy, no DMA setup), priced from the GPU mapped-step
+  // measurement itself — never as separate pcie_h2d DMA copies. Route-gather
+  // (DMA + gather with per-copy setup, serial with compute) is for staged
+  // paths; mapped uses direct_mapped so layer_work folds cold bytes into the
+  // GPU stage.
+  if (lp.cold_path == interfaces::ColdExpertPath::gpu_reads_ram &&
+      in.cold_access_mode == interfaces::ColdExpertAccessMode::route_gather) {
+    in.cold_access_mode = interfaces::ColdExpertAccessMode::direct_mapped;
+  }
   if (st.stage_min_rows > 0 && plan.rows_per_pass >= st.stage_min_rows &&
       (lp.cold_path == interfaces::ColdExpertPath::gpu_reads_ram ||
        lp.cold_path == interfaces::ColdExpertPath::gpu_and_cpu)) {

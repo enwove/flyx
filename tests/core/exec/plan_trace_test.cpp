@@ -608,6 +608,9 @@ void real_load_trace_success_and_off() {
         },
         &res, &err);
     check(rc == 0 && toks.size() == 4, "split test: generate succeeds (" + err + ")");
+    // F7: background trace worker (solve + JSON off decode thread) — flush before
+    // reading trace files, otherwise unit traces (Optimal, priced passes) are missing.
+    e.trace_bg_flush_for_test();
     // Wait briefly for debounced graph_captured rebuild (25 ms debounce) and verify generation advanced.
     for (int i = 0; i < 40 && e.step4_prices_generation() == gen_before; ++i) {
       std::this_thread::sleep_for(std::chrono::milliseconds(10));

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 
 namespace flyx::plan {
@@ -282,6 +283,48 @@ bool record_row_buffer_point(SpeedTable& speed, bool is_free, double bytes, doub
                       : (is_free ? speed.row_buffer_free_points : speed.row_buffer_alloc_points);
   dst.push_back(ResidencySeries::Point{bytes, min_ms, max_ms, sample_count});
   return true;
+}
+
+bool record_decode_graph_point(SpeedTable& speed, const std::string& placement_id, int rows, int64_t context_pos,
+                               double min_ms, double max_ms, int sample_count, std::string* diagnostic) {
+  if (placement_id.empty() || rows <= 0 || rows > 64 || context_pos < 0) {
+    if (diagnostic) *diagnostic = "rejected decode-graph point: bad placement/rows/ctx";
+    return false;
+  }
+  if (!(min_ms > 0) || !(max_ms >= min_ms) || !std::isfinite(min_ms) || !std::isfinite(max_ms)) {
+    if (diagnostic) *diagnostic = "rejected decode-graph point: non-positive or unordered ms";
+    return false;
+  }
+  if (sample_count < 1) {
+    if (diagnostic) *diagnostic = "rejected decode-graph point: sample_count < 1";
+    return false;
+  }
+  for (auto& e : speed.measured_decode_graphs) {
+    if (e.placement_id == placement_id && e.rows == rows && e.context_pos == context_pos) {
+      e.min_ms = std::min(e.min_ms, min_ms);
+      e.max_ms = std::max(e.max_ms, max_ms);
+      e.sample_count += sample_count;
+      ++speed.version;
+      return true;
+    }
+  }
+  speed.measured_decode_graphs.push_back(
+      SpeedTable::DecodeGraphSample{placement_id, rows, context_pos, min_ms, max_ms, sample_count});
+  ++speed.version;
+  return true;
+}
+
+const SpeedTable::DecodeGraphSample* find_decode_graph(const SpeedTable& speed, const std::string& placement_id,
+                                                       int rows, int64_t context_pos) {
+  const SpeedTable::DecodeGraphSample* best = nullptr;
+  for (const auto& e : speed.measured_decode_graphs) {
+    if (e.placement_id != placement_id || e.rows != rows) continue;
+    // Decode time grows slowly with KV length; accept within 2048 positions
+    // (covers steady-decode drift; F1 gate validates 2K and 32K separately).
+    if (std::llabs(e.context_pos - context_pos) > 2048) continue;
+    if (!best || e.sample_count > best->sample_count) best = &e;
+  }
+  return best;
 }
 
 double dtype_bytes(int32_t dtype) {

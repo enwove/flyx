@@ -804,6 +804,33 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
     return out;
   }
 
+  // F1: whole-graph pricing for captured decode widths. The executor replays
+  // these widths as captured CUDA graphs (1,2,4,6,8,16 rows); C MUST come from
+  // a whole-graph measurement of that width (at open + live), never stage_sum.
+  // Stage_sum is ONLY for eager widths. Proven once sample_count >= 2.
+  if (passes.size() == 1 && passes[0].phase == WorkPhase::decode && passes[0].rows > 0) {
+    const int gr = passes[0].rows;
+    const bool is_graph_width = (gr == 1 || gr == 2 || gr == 4 || gr == 6 || gr == 8 || gr == 16);
+    if (is_graph_width) {
+      std::string local_pkey;
+      const std::string* pkey_ptr = precomputed_pkey;
+      if (!pkey_ptr) {
+        local_pkey = make_placement_id(plan);
+        pkey_ptr = &local_pkey;
+      }
+      if (const auto* dg = find_decode_graph(filtered_speed_, *pkey_ptr, gr, passes[0].context_pos)) {
+        out.ok = true;
+        out.ms = dg->min_ms;
+        out.noise_ms = std::max(0.0, dg->max_ms - dg->min_ms);
+        out.proven = (dg->sample_count >= 2);
+        if (!out.proven) {
+          out.missing = "unproven: whole-graph decode sample_count < 2 (prior, replaces stage_sum for graph widths)";
+        }
+        return out;
+      }
+    }
+  }
+
   PassPricerScratch local_scratch;
   PassPricerScratch& sc = scratch ? *scratch : local_scratch;
   const bool use_scalar_experts = static_cast<bool>(layer_work_into_);

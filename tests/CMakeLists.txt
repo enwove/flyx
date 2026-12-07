@@ -272,6 +272,7 @@ flyx_add_unit_test(pass_width_test core/plan/pass_width_test.cpp)
 flyx_add_unit_test(load_fit_test core/plan/load_fit_test.cpp)
 flyx_add_unit_test(file_fit_test core/plan/file_fit_test.cpp)
 flyx_add_unit_test(prefill_borrow_test core/plan/prefill_borrow_test.cpp)
+flyx_add_unit_test(scenA_f1f7_test core/plan/scenA_f1f7_test.cpp)
 flyx_add_unit_test(prefill_chunk_test core/exec/prefill_chunk_test.cpp)
 flyx_add_unit_test(golden_test e2e/golden_test.cpp)
 flyx_add_unit_test(gguf_test core/modelfile/gguf_test.cpp)
@@ -680,6 +681,9 @@ add_test(NAME file_fit COMMAND file_fit_test)
 # Prefill borrows: temporarily borrowing cold resident experts during prefill to widen passes, priced with separate borrow
 # and return rates, workspace alloc/free overhead, host budget, and kJointTie (no model, no GPU).
 add_test(NAME prefill_borrow COMMAND prefill_borrow_test)
+# Scenario A F1-F7 fix round (Qwen4 decode): whole-graph pricing, mapped cold-expert
+# step, direct cold counting, shared memory accounting, unified E[D], MoE borrow, deferred trace.
+add_test(NAME scenA_f1f7 COMMAND scenA_f1f7_test)
 # The rows of a prefill pass of an automatic size: by the memory the weights leave and the model's MoE blocks (no
 # model, no GPU).
 add_test(NAME prefill_chunk COMMAND prefill_chunk_test)

@@ -116,6 +116,22 @@ ExpertTouchSource build_expert_touch_source(const PlanFacts& facts) {
   for (const auto& tp : facts.router_profile.touch_points) {
     ts.record(tp.layer, tp.resident_experts, tp.point);
   }
+  // F2 addition: per-expert q_e/h_e (prices every S, ranks individual experts).
+  for (const auto& pe : facts.router_profile.per_expert_points) {
+    if (pe.sample_rounds < 2 || pe.q.empty() || pe.h.empty()) continue;
+    ExpertTouchSource::PerExpertExport e;
+    e.layer = pe.layer;
+    e.rows = pe.rows;
+    e.n_experts = int(pe.q.size());
+    e.top_k = 1;
+    for (int l = 0; l < int(facts.memory.layers.size()); ++l) {
+      if (l == pe.layer) e.top_k = std::max(1, facts.memory.layers[size_t(l)].top_k);
+    }
+    e.q = pe.q;
+    e.h = pe.h;
+    e.rounds = pe.sample_rounds;
+    ts.import_per_expert(e);
+  }
   return ts;
 }
 
@@ -138,26 +154,19 @@ ChunkTouchEstimate evaluate_chunk_touch(const PlanFacts& facts, const ExpertTouc
     if (ref_res < 0) ref_res = 0;
   }
   ref_res = std::clamp(ref_res, 0, std::max(0, lm.experts - 1));
-  const ExpertTouch measured = touch_src.expert_touch(layer, ref_res, width);
-  if (measured.kind == ExpertTouchKind::measured_mean) {
-    const int n_cold = std::max(1, lm.experts - ref_res);
-    const double chunk_share = std::clamp(double(chunk_experts) / double(n_cold), 0.0, 1.0);
-    out.pass_prob = std::min(1.0, measured.distinct * chunk_share);
-    out.expected_rows = std::max(0.0, measured.touched_rows * chunk_share);
-    return out;
-  }
-  for (const auto& rp : facts.router_profile.layers) {
-    if (rp.layer == layer && rp.measured_expert_hit_rate >= 0.0) {
-      const double hit = std::min(1.0, rp.measured_expert_hit_rate);
-      out.pass_prob = std::min(1.0, double(width) * hit);
-      out.expected_rows =
-          std::max(1.0, double(width) * double(std::max(1, lm.top_k)) * (double(chunk_experts) / lm.experts));
-      return out;
-    }
-  }
-  const ExpertTouch phys = touch_src.physical_bound(layer, ref_res, width);
+  // F4: one source for cold counts — use the same observed E[D]/E[T] as
+  // PassPricer (ExpertTouchSource::expert_touch: own exact measured mean once
+  // sample_count >= 2, physical bound before). No hit-rate fallback: it
+  // diverges from the pricer and inflates T on unobserved widths.
+  const ExpertTouch et = touch_src.expert_touch(layer, ref_res, width);
   const int n_cold = std::max(1, lm.experts - ref_res);
   const double chunk_share = std::clamp(double(chunk_experts) / double(n_cold), 0.0, 1.0);
+  if (et.kind == ExpertTouchKind::measured_mean) {
+    out.pass_prob = std::min(1.0, et.distinct * chunk_share);
+    out.expected_rows = std::max(0.0, et.touched_rows * chunk_share);
+    return out;
+  }
+  const ExpertTouch phys = touch_src.physical_bound(layer, ref_res, width);
   out.pass_prob = std::min(1.0, double(phys.distinct) * chunk_share);
   out.expected_rows =
       std::max(1.0, std::min(phys.touched_rows, double(width) * double(std::max(1, lm.top_k))) *
@@ -507,6 +516,15 @@ void LayoutGenerator::layouts_into(const PlanFacts& facts, const PlanState& stat
         w > facts.abilities.max_prefill_rows) {
       return;
     }
+    // F5a: never emit an Executable candidate whose rows_per_pass exceeds the
+    // session's max_rows cap (split.rules.max_rows, e.g. s->max_pass_rows=256
+    // when QSA is host-backed). Such a candidate would pay wide workspace and
+    // row-buffer costs and then run clamped narrow passes (identical pass_ms,
+    // totals differing only by alloc/free). Optimal stays unconstrained; the
+    // gap names the missing backend action.
+    if (mode == SolveMode::executable && split.rules.max_rows > 0 && w > split.rules.max_rows) {
+      return;
+    }
     if (key.kind == BatchKind::fused_decode && (w < key.rows || w > FLYX_MAX_ROWS)) return;
     scratch.widths.push_back(w);
   };
@@ -738,7 +756,26 @@ void LayoutGenerator::layouts_into(const PlanFacts& facts, const PlanState& stat
               const bool seg_in_N = res_N(l).resident_experts >= k + cnt;
               all_in_S = all_in_S && seg_in_S;
               all_in_N = all_in_N && seg_in_N;
-              const double read_ms = per_layer_chunk_pass_ms[size_t(l)] * (double(cnt) / double(g));
+              double read_ms = per_layer_chunk_pass_ms[size_t(l)] * (double(cnt) / double(g));
+            // F4: rank individual experts by q_e (keeping e saves q_e cold reads).
+            // Scale generic chunk time by sum q_e in [k,k+cnt) vs total cold.
+            {
+              std::vector<double> _q, _h;
+              if (touch_src.per_expert_means(l, w, &_q, nullptr)) {
+                const int _res = std::clamp(res_S(l).resident_experts, 0, lm.experts);
+                double _sum_q = 0.0, _sum_tot = 0.0;
+                for (int _e = k; _e < k + cnt && _e < int(_q.size()); ++_e) {
+                  if (_e >= _res) _sum_q += _q[size_t(_e)];
+                }
+                for (int _e = _res; _e < int(_q.size()); ++_e) _sum_tot += _q[size_t(_e)];
+                if (_sum_tot > 1e-12 && _sum_q >= 0.0) {
+                  const int _ncold = std::max(1, lm.experts - _res);
+                  const double _total_ms =
+                      per_layer_chunk_pass_ms[size_t(l)] * (double(_ncold) / double(std::max(1, g)));
+                  read_ms = _total_ms * (_sum_q / _sum_tot);
+                }
+              }
+            }
               const double drop_ms = seg_in_S ? expert_move_ms(lm, b, false, false, time, &local_missing) : 0.0;
               const double ret_ms = seg_in_N ? expert_move_ms(lm, b, true, false, time, &local_missing) : 0.0;
               const double in_ms = seg_in_S ? 0.0 : expert_move_ms(lm, b, true, false, time, &local_missing);
@@ -805,7 +842,26 @@ void LayoutGenerator::layouts_into(const PlanFacts& facts, const PlanState& stat
               }
               continue;
             }
-            const double read_ms = per_layer_chunk_pass_ms[size_t(l)] * (double(cnt) / double(g));
+            double read_ms = per_layer_chunk_pass_ms[size_t(l)] * (double(cnt) / double(g));
+            // F4: rank individual experts by q_e (keeping e saves q_e cold reads).
+            // Scale generic chunk time by sum q_e in [k,k+cnt) vs total cold.
+            {
+              std::vector<double> _q, _h;
+              if (touch_src.per_expert_means(l, w, &_q, nullptr)) {
+                const int _res = std::clamp(res_S(l).resident_experts, 0, lm.experts);
+                double _sum_q = 0.0, _sum_tot = 0.0;
+                for (int _e = k; _e < k + cnt && _e < int(_q.size()); ++_e) {
+                  if (_e >= _res) _sum_q += _q[size_t(_e)];
+                }
+                for (int _e = _res; _e < int(_q.size()); ++_e) _sum_tot += _q[size_t(_e)];
+                if (_sum_tot > 1e-12 && _sum_q >= 0.0) {
+                  const int _ncold = std::max(1, lm.experts - _res);
+                  const double _total_ms =
+                      per_layer_chunk_pass_ms[size_t(l)] * (double(_ncold) / double(std::max(1, g)));
+                  read_ms = _total_ms * (_sum_q / _sum_tot);
+                }
+              }
+            }
             const double drop_ms = seg_in_S ? expert_move_ms(lm, b, false, ideal_move, time, &local_missing) : 0.0;
             const double ret_ms = seg_in_N ? expert_move_ms(lm, b, true, ideal_move, time, &local_missing) : 0.0;
             const double in_ms = seg_in_S ? 0.0 : expert_move_ms(lm, b, true, ideal_move, time, &local_missing);
@@ -984,9 +1040,17 @@ void LayoutGenerator::layouts_into(const PlanFacts& facts, const PlanState& stat
         }
         if (lm.experts > 0 && lm.one_expert_bytes > 0 &&
             scratch.layer_cold_paths[size_t(l)] == interfaces::ColdExpertPath::gpu_reads_ram) {
-          const int non_res = std::max(0, lm.experts - scratch.layer_resident_experts[size_t(l)]);
-          const int max_distinct = std::min(non_res, w * std::max(1, lm.top_k));
-          account_upload(uint64_t(max_distinct) * lm.one_expert_bytes, lm.expert_host_class);
+          // F4: stream-byte accounting uses the same observed E[D] as PassPricer
+          // (exact measured mean once sample_count >= 2, physical bound before).
+          const int res_l = scratch.layer_resident_experts[size_t(l)];
+          const ExpertTouch et_f4 = touch_src.expert_touch(l, res_l, w);
+          const int non_res = std::max(0, lm.experts - res_l);
+          const int phys_distinct = std::min(non_res, w * std::max(1, lm.top_k));
+          const int use_distinct =
+              (et_f4.kind == ExpertTouchKind::measured_mean && et_f4.distinct >= 0)
+                  ? std::min(et_f4.distinct, phys_distinct)
+                  : phys_distinct;
+          account_upload(uint64_t(use_distinct) * lm.one_expert_bytes, lm.expert_host_class);
         }
       }
 

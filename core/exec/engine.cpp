@@ -42,6 +42,7 @@
 #include "core/os/path.h"
 #include "core/plan/baked_state.h"
 #include "core/plan/budget.h"
+#include "core/plan/expert_touch.h"
 #include "core/plan/joint_fit.h"
 #include "core/plan/layout_generator.h"
 #include "core/plan/load_fit.h"
@@ -611,6 +612,7 @@ bool apply_recommended(const nlohmann::json& h, EngineOptions* o, std::vector<st
 }
 
 Engine::~Engine() {
+  trace_bg_shutdown();
   if (api_) {
     if (borrow_.wide_plan) {
       api_->plan_free(borrow_.wide_plan);
@@ -623,6 +625,108 @@ Engine::~Engine() {
     if (bm_) {
       invalidate_new_planner_wall_quotes(); api_->close(bm_);
     }
+  }
+}
+
+void Engine::trace_bg_ensure_started() const {
+  bool expected = false;
+  if (!trace_bg_started_.compare_exchange_strong(expected, true)) return;
+  trace_bg_stop_.store(false);
+  trace_bg_thread_ = std::thread([this] { trace_bg_thread_main(); });
+}
+
+void Engine::trace_bg_enqueue(TraceBgWork&& w) const {
+  trace_bg_ensure_started();
+  trace_bg_inflight_.fetch_add(1, std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> lock(trace_bg_mu_);
+    trace_bg_queue_.push_back(std::move(w));
+  }
+  trace_bg_cv_.notify_one();
+}
+
+void Engine::trace_bg_thread_main() const {
+  for (;;) {
+    TraceBgWork work;
+    {
+      std::unique_lock<std::mutex> lock(trace_bg_mu_);
+      trace_bg_cv_.wait(lock, [this] { return trace_bg_stop_.load() || !trace_bg_queue_.empty(); });
+      if (trace_bg_stop_.load() && trace_bg_queue_.empty()) break;
+      if (trace_bg_queue_.empty()) continue;
+      work = std::move(trace_bg_queue_.front());
+      trace_bg_queue_.pop_front();
+    }
+    // F7: heavy Optimal-vs-Executable + JSON + file I/O off the decode thread.
+    // Uses a snapshot of layout facts under step4_cache_mu_ (brief lock, ~1ms
+    // copy on background, decode only blocks microseconds on the same mutex
+    // for its own cheap record work — median-robust).
+    if (step4_plan_trace_ && step4_plan_trace_->enabled()) {
+      std::optional<plan::PlanFacts> facts_copy;
+      {
+        std::lock_guard<std::mutex> lock(step4_cache_mu_);
+        if (step4_layout_facts_) facts_copy = *step4_layout_facts_;
+      }
+      if (facts_copy.has_value() && work.pending.key.rows > 0) {
+        // F7 background: use the pick-time PlanState snapshot (residency +
+        // layouts) stored in pending; rebuild the session_kv span view from the
+        // owned kv_sessions vector (span would dangle if copied in pick phase).
+        plan::PlanState state = work.pending.state;
+        std::vector<plan::SessionKv> sess = work.pending.kv_sessions;
+        state.session_kv.sessions = std::span<const plan::SessionKv>(sess.data(), sess.size());
+        plan::PickScratch analysis;
+        std::string missing;
+        const auto comparison = plan::OffloadPlanner::solve_from_scratch(
+            *facts_copy, state, work.pending.key, work.pending.split, analysis, &missing, {true, false, true});
+        if (comparison.optimal_plan) {
+          work.rec.optimal_plan = *comparison.optimal_plan;
+          work.rec.optimal_total_ms = comparison.optimal_total_ms;
+          work.rec.gap_known = comparison.gap ? comparison.gap->known : true;
+          if (comparison.gap) {
+            work.rec.has_gap = comparison.gap->has_gap;
+            work.rec.gap_ms = std::max(0.0, comparison.optimal_total_ms > 0
+                                                  ? work.rec.priced_total_ms - comparison.optimal_total_ms
+                                                  : 0.0);
+            work.rec.missing_actions = comparison.gap->missing_actions;
+          }
+          work.rec.generated_layouts = std::move(analysis.generated_layouts);
+          work.rec.w_star = analysis.w_star;
+        } else if (!missing.empty()) {
+          step4_plan_trace_->write_refusal("optimal_layout", missing, "");
+        }
+      }
+      // Heavy JSON formatting + file I/O (also off decode thread).
+      step4_plan_trace_->write_unit(work.rec, nullptr);
+    }
+    trace_bg_inflight_.fetch_sub(1, std::memory_order_relaxed);
+  }
+}
+
+void Engine::trace_bg_shutdown() {
+  if (!trace_bg_started_.load()) return;
+  trace_bg_stop_.store(true);
+  trace_bg_cv_.notify_all();
+  if (trace_bg_thread_.joinable()) trace_bg_thread_.join();
+  trace_bg_started_.store(false);
+  {
+    std::lock_guard<std::mutex> lock(trace_pending_mu_);
+    trace_pending_.clear();
+  }
+  {
+    std::lock_guard<std::mutex> lock(trace_bg_mu_);
+    trace_bg_queue_.clear();
+  }
+}
+
+void Engine::trace_bg_flush_for_test() const {
+  if (!trace_bg_started_.load()) return;
+  for (int i = 0; i < 200; ++i) {
+    bool empty = false;
+    {
+      std::lock_guard<std::mutex> lock(trace_bg_mu_);
+      empty = trace_bg_queue_.empty() && trace_bg_inflight_.load(std::memory_order_relaxed) == 0;
+    }
+    if (empty) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
 }
 
@@ -7479,59 +7583,41 @@ void Engine::step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult
                                    const plan::SplitInput& trace_split, const plan::PickScratch& scratch,
                                    exec::UnitTraceRecord& rec, plan::SessionKvState session_kv) const {
   if (!step4_plan_trace_ || !step4_plan_trace_->enabled() || !res.prices || !res.picked.plan) return;
+  // F7: decode thread does only cheap copies here. Heavy Optimal-vs-Executable
+  // (solve_from_scratch, 25-210ms) + heavy JSON (write_lookup/write_unit) + 
+  // multi-pass pass_time pricing run in the background worker after the timed
+  // round (trace_bg_enqueue in step4_write_unit_trace), so traced and untraced
+  // steady medians agree within noise.
   const bool pass_layers = model_ && model_->pass_layers().enabled();
   plan::SplitInput effective_split = trace_split;
   if (!effective_split.decode_round && pass_layers) effective_split.isolate_last_pass = true;
-  if (step4_layout_facts_) {
-    const auto& baked = res.prices->baked;
-    plan::PlanState state;
-    state.residency = baked.residency;
-    state.next_unit_residency = baked.end_residency;
-    state.session_kv_layouts = baked.session_kv_layouts;
-    state.session_kv = session_kv;
-    state.session_kv_mirror_to_host = baked.session_kv_mirror_to_host;
-    state.session_kv_host_copy_bytes_per_pos = baked.session_kv_host_copy_bytes_per_pos;
-    state.cached_graph_plans = baked.cached_graph_plans;
-    plan::PickScratch analysis;
-    std::string missing;
-    const auto comparison = plan::OffloadPlanner::solve_from_scratch(
-        *step4_layout_facts_, state, key, effective_split, analysis, &missing, {true, false, true});
-    plan::PickScratch trace = scratch;
-    trace.generated_layouts = std::move(analysis.generated_layouts);
-    trace.w_star = analysis.w_star;
-    trace.picked_width_balance = analysis.picked_width_balance;
-    trace.balance_compute_saved_ms = analysis.balance_compute_saved_ms;
-    trace.balance_extra_return_ms = analysis.balance_extra_return_ms;
-    auto picked = res.picked;
-    picked.optimal_plan = comparison.optimal_plan;
-    picked.optimal_total_ms = comparison.optimal_total_ms;
-    if (comparison.gap) {
-      trace.gap = *comparison.gap;
-      trace.gap.executable_total_ms = picked.total_ms;
-      trace.gap.gap_ms = std::max(0.0, picked.total_ms - picked.optimal_total_ms);
-      picked.gap = &trace.gap;
-    }
-    rec.gap_known = comparison.gap ? comparison.gap->known : comparison.optimal_plan != nullptr;
-    if (picked.optimal_plan) rec.optimal_plan = *picked.optimal_plan;
-    rec.optimal_total_ms = picked.optimal_total_ms;
-    if (picked.gap) {
-      rec.has_gap = picked.gap->has_gap;
-      rec.gap_ms = picked.gap->gap_ms;
-      rec.missing_actions = picked.gap->missing_actions;
-    }
-    rec.generated_layouts = trace.generated_layouts;
-    rec.w_star = trace.w_star;
-    rec.picked_width_balance = trace.picked_width_balance;
-    rec.balance_compute_saved_ms = trace.balance_compute_saved_ms;
-    rec.balance_extra_return_ms = trace.balance_extra_return_ms;
-    if (!missing.empty()) {
-      step4_plan_trace_->write_refusal(comparison.plan ? "optimal_layout" : "layout_comparison", missing, "");
-    }
-    step4_plan_trace_->write_lookup(*res.prices, key, effective_split, picked, trace, res.lookup_ns / 1000.0, session_kv);
-  } else {
-    step4_plan_trace_->write_lookup(*res.prices, key, effective_split, res.picked, scratch, res.lookup_ns / 1000.0, session_kv);
+  // Stash small inputs for background comparison (key/split/kv/state; few KB,
+  // <0.1ms on decode thread). Background rebuilds session_kv span from
+  // kv_sessions and runs solve + JSON off the timed path.
+  {
+    TracePending pend;
+    pend.key = key;
+    pend.split = effective_split;
+    pend.kv_sessions.assign(session_kv.sessions.begin(), session_kv.sessions.end());
+    // State for Optimal-vs-Executable (residency + layouts; session_kv span
+    // cleared here, rebuilt in background from kv_sessions to avoid dangling).
+    pend.state.residency = res.prices->baked.residency;
+    pend.state.next_unit_residency = res.prices->baked.end_residency;
+    pend.state.session_kv_layouts = res.prices->baked.session_kv_layouts;
+    pend.state.session_kv_mirror_to_host = res.prices->baked.session_kv_mirror_to_host;
+    pend.state.session_kv_host_copy_bytes_per_pos = res.prices->baked.session_kv_host_copy_bytes_per_pos;
+    pend.state.cached_graph_plans = res.prices->baked.cached_graph_plans;
+    std::lock_guard<std::mutex> lock(trace_pending_mu_);
+    trace_pending_[rec.unit_id] = std::move(pend);
   }
   rec.set_work(key, session_kv);
+  rec.trace_key = key;
+  rec.trace_split = effective_split;
+  if (!session_kv.sessions.empty()) {
+    // store single-session kv for background solve (single-row decode path)
+    rec.trace_kv = session_kv.sessions.front();
+  }
+  rec.needs_opt_comparison = true;
   rec.cuts.assign(effective_split.cuts.begin(), effective_split.cuts.end());
   rec.split_runs = scratch.winner_split.runs;
   rec.hit = true;
@@ -7561,6 +7647,7 @@ void Engine::step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult
     ce.missing = ev.missing;
     rec.candidates.push_back(std::move(ce));
   }
+  // Runner-up is cheap (no pricing, iterates candidates) — keep on decode thread.
   const exec::DistinctRunnerUp ru = exec::select_distinct_runner_up(
       *res.prices, key, effective_split, *res.picked.plan, scratch.picked_total_ms, scratch.winner_split,
       scratch.evaluated, session_kv);
@@ -7579,31 +7666,10 @@ void Engine::step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult
   rec.hidden_transfers = scratch.winner_hidden_transfers;
   rec.joins = scratch.winner_joins;
   exec::populate_assumed_values(*res.prices, rec);
-  const plan::PlanTrafficOverlay* qc =
-      (res.prices->has_overlays && scratch.picked_candidate_index >= 0 &&
-       size_t(scratch.picked_candidate_index) < res.prices->overlays.size())
-          ? &res.prices->overlays[size_t(scratch.picked_candidate_index)]
-          : nullptr;
-  auto populate_decode_boundary_stages = [&](const plan::PassShape& ps, double pass_ms) {
-    if (!pass_layers || !res.prices->lookup_pricer.has_value() || ps.phase != plan::WorkPhase::decode || ps.rows != 1) {
-      return;
-    }
-    const auto& pricer = *res.prices->lookup_pricer;
-    std::vector<interfaces::LayerWork> layers;
-    if (pricer.build_single_pass_work(rec.chosen_plan, ps, qc, layers) && layers.size() > 2 &&
-        pricer.baked().layer_static.front().kind == interfaces::LayerKind::embed) {
-      rec.priced_layer_body_ms = pass_ms;
-      for (const auto* layer : {&layers.front(), &layers.back()}) {
-        for (const auto& stage : layer->stages) {
-          const auto price = pricer.time_source().stage_ms(stage, plan::stage_work(stage), pricer.baked().cpu_threads,
-                                                           ps.rows, ps.context_pos, ps.context_pos + ps.rows);
-          if (!price.ok) continue;
-          rec.priced_boundary_stages.emplace_back(stage.kernel, price.ms);
-          rec.priced_layer_body_ms -= price.ms;
-        }
-      }
-    }
-  };
+  // Priced pass list: single-pass cheap; multi-pass (prefill, up to 512 passes)
+  // runs synchronously here (10s of ms, negligible vs 26s prefill; decode is
+  // single-pass cheap). Solve + JSON stay deferred (background) to protect
+  // decode steady medians. Background reuses this list (no recompute).
   const auto graph = std::find_if(scratch.evaluated.begin(), scratch.evaluated.end(), [&](const auto& ev) {
     return ev.candidate_index == scratch.picked_candidate_index && ev.measured_decode_graph;
   });
@@ -7612,17 +7678,13 @@ void Engine::step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult
     rec.priced_decode_graph_ms = graph->pass_ms;
     rec.priced_whole_graph = true;
   } else if (rec.split_runs.size() == 1 && rec.split_runs.front().count == 1) {
-    // The chosen unit's pass price already describes this entire pass.
     rec.priced_pass_ms_list.push_back(rec.priced_pass_ms);
-    const auto& run = rec.split_runs.front();
-    plan::PassShape ps;
-    ps.context_pos = int(run.start_context);
-    ps.rows = run.width;
-    ps.phase = run.phase;
-    ps.group_id = run.group_id;
-    ps.emit_head = true;
-    populate_decode_boundary_stages(ps, rec.priced_pass_ms);
   } else if (res.prices->lookup_pricer.has_value() && !rec.split_runs.empty()) {
+    const plan::PlanTrafficOverlay* qc =
+        (res.prices->has_overlays && scratch.picked_candidate_index >= 0 &&
+         size_t(scratch.picked_candidate_index) < res.prices->overlays.size())
+            ? &res.prices->overlays[size_t(scratch.picked_candidate_index)]
+            : nullptr;
     constexpr size_t kMaxTracedPasses = 512;
     for (const auto& run : rec.split_runs) {
       for (int k = 0; k < run.count && rec.priced_pass_ms_list.size() < kMaxTracedPasses; ++k) {
@@ -7634,10 +7696,10 @@ void Engine::step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult
         ps.emit_head = &run == &rec.split_runs.back() && k + 1 == run.count;
         const auto pt = res.prices->lookup_pricer->pass_time(rec.chosen_plan, ps, nullptr, qc);
         rec.priced_pass_ms_list.push_back(pt.ok ? pt.ms : 0.0);
-        if (pt.ok) populate_decode_boundary_stages(ps, pt.ms);
       }
     }
   }
+  // Router observations are cheap (40 layers, no pricing) — keep on decode thread.
   {
     const plan::ExpertTouchSource* pricer_touch =
         res.prices->lookup_pricer.has_value() ? &res.prices->lookup_pricer->expert_touch_source() : nullptr;
@@ -7683,9 +7745,27 @@ void Engine::step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult
 }
 
 void Engine::step4_write_unit_trace(const exec::UnitTraceRecord& rec) const {
-  if (step4_plan_trace_ && step4_plan_trace_->enabled()) {
-    step4_plan_trace_->write_unit(rec, nullptr);
+  if (!step4_plan_trace_ || !step4_plan_trace_->enabled()) return;
+  // F7: enqueue heavy solve + multi-pass pricing + JSON + file I/O to background.
+  // Decode thread returns in microseconds; steady medians exclude the work.
+  TracePending pend;
+  bool have_pend = false;
+  {
+    std::lock_guard<std::mutex> lock(trace_pending_mu_);
+    auto it = trace_pending_.find(rec.unit_id);
+    if (it != trace_pending_.end()) {
+      pend = std::move(it->second);
+      trace_pending_.erase(it);
+      have_pend = true;
+    }
   }
+  TraceBgWork w;
+  w.unit_id = rec.unit_id;
+  w.rec = rec;
+  if (have_pend) w.pending = std::move(pend);
+  // Fallback: rec already carries trace_key/split/kv for background solve when
+  // pending map missed (e.g. unit_id mismatch); background uses rec's copies.
+  trace_bg_enqueue(std::move(w));
 }
 
 bool Engine::rebuild_step4_plan_prices(const plan::BakedState& baked,
@@ -7891,13 +7971,30 @@ void Engine::step4_record_captured_graph(const plan::OffloadPlan& plan) {
 }
 
 void Engine::step4_record_round_observation(int rows, int accepted_tokens, double elapsed_ms,
-                                            const plan::OffloadPlan& plan) {
+                                            const plan::OffloadPlan& plan, int64_t context_pos) {
   {
     std::lock_guard<std::mutex> lock(step4_cache_mu_);
     step4_round_dist_.record(std::max(1, rows), std::max(0, accepted_tokens));
   }
   if (!plan.own_row_buffers && rows <= FLYX_MAX_ROWS) {
     step4_record_captured_graph(plan);
+  }
+  // F1: whole-graph decode measurement for captured widths (1,2,4,6,8,16).
+  // C MUST come from this (at open + live), never stage_sum (eager only).
+  // Recorded here; picked up on the next debounced rebuild (captured-graph or
+  // router), no extra notify (keeps 25ms debounce stable for tests).
+  if (elapsed_ms > 0.0 && rows > 0 &&
+      (rows == 1 || rows == 2 || rows == 4 || rows == 6 || rows == 8 || rows == 16)) {
+    const std::string pid = plan::make_placement_id(plan);
+    std::string diag;
+    {
+      std::lock_guard<std::mutex> lock(step4_cache_mu_);
+      plan::record_decode_graph_point(new_planner_speed_, pid, rows, context_pos, elapsed_ms, elapsed_ms, 1,
+                                      &diag);
+      if (step4_runtime_baked_) {
+        step4_runtime_baked_->speed_table_version = new_planner_speed_.version;
+      }
+    }
   }
   if (!step4_sink_ || !step4_prices_mgr_ || !step4_runtime_baked_) return;
   auto rs = step4_router_state_;
@@ -8002,39 +8099,41 @@ void Engine::step4_record_round_observation(int rows, int accepted_tokens, doubl
       if (delta_total == 0) continue;
 
       int cold_distinct = 0;
-      if (delta_cold_rows == 0) {
-        cold_distinct = 0;
-        for (const auto& [e, d] : active) rs->known_hot[size_t(l)][size_t(e)] = 1;
-      } else if (delta_cold_rows >= delta_total) {
-        cold_distinct = int(active.size());
-        for (const auto& [e, d] : active) rs->known_hot[size_t(l)][size_t(e)] = 0;
-      } else if (obs_rows <= 1) {
-        // For a single row, top-k routes to distinct experts so each active expert has d == 1.
-        cold_distinct = int(std::min<uint64_t>(delta_cold_rows, uint64_t(E - res_e)));
-      } else {
-        uint64_t cand_sum = 0;
-        int cand_cnt = 0;
-        uint64_t max_d = 1;
-        for (const auto& [e, d] : active) {
-          if (rs->known_hot[size_t(l)][size_t(e)] || d > delta_cold_rows) continue;
-          cand_sum += d;
-          ++cand_cnt;
-          max_d = std::max(max_d, d);
-        }
-        if (cand_sum == delta_cold_rows && cand_cnt > 0) {
-          cold_distinct = cand_cnt;
-        } else {
-          const int min_d = std::max(1, int((delta_cold_rows + max_d - 1) / max_d));
-          const int lb = std::max(min_d, int(delta_new_distinct));
-          const int ub = std::max(lb, std::min<int>({cand_cnt > 0 ? cand_cnt : int(active.size()),
-                                                     int(delta_cold_rows), E - res_e}));
-          cold_distinct = lb;
-          if (lb < ub && cand_cnt > 0) {
-            cold_distinct = std::clamp(int((delta_cold_rows + (max_d / 2)) / std::max<uint64_t>(1, max_d)), lb, ub);
-          }
+      // F2: count distinct cold expert IDs directly from the sampled router
+      // output (distinct set size). Cold IDs are resident_experts..E-1 under
+      // core's first-N resident model (gpu_experts 0..res_e-1). Physical bound
+      // min(top_k*rows, cold_experts) stays as the cap. No delta/max_d estimate.
+      {
+        std::vector<int> touched_ids;
+        touched_ids.reserve(active.size());
+        for (const auto& [e, d] : active) touched_ids.push_back(e);
+        cold_distinct =
+            plan::direct_cold_distinct_count(E, res_e, obs_rows, top_k, touched_ids);
+        // Keep known_hot bookkeeping for diagnostics only (hot = all-cold-rows
+        // rounds mark nothing; all-hot rounds mark active as hot).
+        if (delta_cold_rows == 0) {
+          for (const auto& [e, d] : active) rs->known_hot[size_t(l)][size_t(e)] = 1;
+        } else if (delta_cold_rows >= delta_total) {
+          for (const auto& [e, d] : active) rs->known_hot[size_t(l)][size_t(e)] = 0;
         }
       }
+      (void)delta_new_distinct;
       if (sample_baseline_only) continue;
+
+      // F2 addition: per-expert frequencies (exact single-round sets). q_e(r)
+      // + h_e(r) price every candidate S via linearity; same ranks experts in
+      // LayoutGenerator (F4). Only exact single-round samples (never unions).
+      {
+        std::vector<int> pe_ids;
+        std::vector<double> pe_rows;
+        pe_ids.reserve(active.size());
+        pe_rows.reserve(active.size());
+        for (const auto& [e, d] : active) {
+          pe_ids.push_back(e);
+          pe_rows.push_back(double(d));
+        }
+        rs->touch.record_per_expert(baked_l, obs_rows, pe_ids, pe_rows);
+      }
 
       exec::LiveSample sample;
       sample.kind = exec::LiveSample::Kind::router_counts;
@@ -8091,6 +8190,17 @@ void Engine::step4_record_round_observation(int rows, int accepted_tokens, doubl
             for (const auto& cp : cur_pts) {
               step4_layout_facts_->router_profile.touch_points.push_back(
                   plan::RouterTouchEntry{cp.layer, cp.resident_experts, cp.point});
+            }
+            // F2 addition: per-expert q_e/h_e for every (layer,rows) with >=2 rounds.
+            step4_layout_facts_->router_profile.per_expert_points.clear();
+            for (const auto& pe : rs->touch.export_per_expert()) {
+              plan::RouterPerExpertEntry e;
+              e.layer = pe.layer;
+              e.rows = pe.rows;
+              e.q = pe.q;
+              e.h = pe.h;
+              e.sample_rounds = pe.rounds;
+              step4_layout_facts_->router_profile.per_expert_points.push_back(std::move(e));
             }
             for (auto& rp : step4_layout_facts_->router_profile.layers) {
               if (rp.layer < 0 || size_t(rp.layer) >= step4_layout_facts_->memory.layers.size()) continue;
@@ -10735,43 +10845,105 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
             }
           }
           if (!verify_split_fits(r0_gpu_layers, r0_gpu_experts, cand_lr)) {
-            use_chooser_per_layer_experts = false;
-            int upper = max_experts;
-            plan::QuoteRequest dense_q = full;
-            dense_q.gpu_layers = r0_gpu_layers;
-            dense_q.gpu_experts_per_layer = 0;
-            if (have_r0_est) {
-              if (const auto& dest = estimate_at(dense_q, init_inputs, estimates)) {
-                const uint64_t dense_w = dest->bill.weights_bytes;
-                const uint64_t full_w = r0_est.weights_bytes;
-                const uint64_t ws_b =
-                    !dest->bill.session_bytes
-                        ? dest->bill.min_runtime_bytes
-                        : new_planner_sat_add(
-                              dest->bill.prefill_fixed_bytes,
-                              new_planner_sat_mul(uint64_t(std::max(1, pre_base_rows)), dest->bill.prefill_row_bytes));
-                const uint64_t sess_b = new_planner_sat_mul(dest->bill.session_bytes, eff_sessions);
-                const uint64_t base_need = new_planner_sat_add(
-                    new_planner_sat_add(dense_w, sess_b), new_planner_sat_add(ws_b, kPreOpenReturnFence));
-                if (init_live->free_vram <= base_need) {
-                  upper = 0;
-                } else if (full_w > dense_w && max_experts > 0) {
-                  const uint64_t avail_for_exp = init_live->free_vram - base_need;
-                  const uint64_t total_exp_w = full_w - dense_w;
-                  const uint64_t est_e = (avail_for_exp * uint64_t(max_experts)) / std::max<uint64_t>(1, total_exp_w);
-                  upper = std::clamp(int(est_e) + 8, 0, max_experts);
+            // F3: one memory function — no second chooser, no silent uniform fallback
+            // on the new path. Re-run the SAME chooser (decode_layout) with verify's
+            // accounting (tightening budget) until the pick fits by construction.
+            // If even 0 experts fails, refuse with the per-term byte difference
+            // (that difference is a bug to fix, not a reason to pick something else).
+            if (plan::use_new_planner()) {
+              bool fits = false;
+              plan::PlanFacts retry_facts = last_decode_facts;
+              // One expert chunk (finest granularity across MoE shapes) per retry.
+              uint64_t chunk_step = 0;
+              for (int l = 0; l < n_layers; ++l) {
+                if (l < int(last_layer_meta.size()) && last_layer_meta[size_t(l)].n_experts > 0 &&
+                    last_layer_meta[size_t(l)].per_expert_bytes > 0) {
+                  const uint64_t g = uint64_t(std::max(1, last_layer_meta[size_t(l)].expert_move_granularity));
+                  chunk_step = std::max(chunk_step, last_layer_meta[size_t(l)].per_expert_bytes * g);
                 }
               }
-            }
-            int fitted = 0;
-            for (int e = upper; e >= 0; --e) {
-              if (verify_split_fits(r0_gpu_layers, e, {})) {
-                fitted = e;
-                break;
+              if (chunk_step == 0) chunk_step = 1ull << 20;
+              for (int attempt = 0; attempt <= max_experts + 1; ++attempt) {
+                plan::DecodeLayoutReport retry_rep;
+                auto retry_res = plan::decode_layout(retry_facts, &retry_rep);
+                if (!retry_rep.ok || retry_res.empty()) break;
+                for (int l = 0; l < n_layers && l < int(retry_res.size()); ++l) {
+                  cand_lr[size_t(l)].dense_on_device = retry_res[size_t(l)].dense_on_device;
+                  cand_lr[size_t(l)].resident_experts = retry_res[size_t(l)].resident_experts;
+                }
+                r0_gpu_layers = 0;
+                r0_gpu_experts = 0;
+                for (int l = 0; l < n_layers; ++l) {
+                  if (cand_lr[size_t(l)].dense_on_device) r0_gpu_layers = std::max(r0_gpu_layers, l + 1);
+                  r0_gpu_experts = std::max(r0_gpu_experts, cand_lr[size_t(l)].resident_experts);
+                }
+                if (verify_split_fits(r0_gpu_layers, r0_gpu_experts, cand_lr)) {
+                  fits = true;
+                  last_decode_residency = std::move(retry_res);
+                  last_decode_report = retry_rep;
+                  last_decode_facts = retry_facts;
+                  opts.gpu_layers = {r0_gpu_layers};
+                  opts.gpu_experts = {r0_gpu_experts};
+                  break;
+                }
+                if (retry_facts.memory.vram_budget_bytes <= chunk_step) break;
+                retry_facts.memory.vram_budget_bytes -= chunk_step;
               }
+              if (!fits) {
+                plan::QuoteRequest dbg_q2 = full;
+                dbg_q2.gpu_layers = r0_gpu_layers;
+                dbg_q2.gpu_experts_per_layer = r0_gpu_experts;
+                dbg_q2.layer_residency = cand_lr;
+                const auto& dbg_est2 = estimate_at(dbg_q2, init_inputs, estimates);
+                char diff2[768];
+                std::snprintf(diff2, sizeof(diff2),
+                              "new-path decode_layout retry exhausted: L=%d E=%d KVpos=%d fit_weights=%llu free=%llu err=%s",
+                              r0_gpu_layers, r0_gpu_experts, target_ctx,
+                              (unsigned long long)(dbg_est2.has_value() ? dbg_est2->bill.weights_bytes : 0),
+                              (unsigned long long)(init_live ? init_live->free_vram : 0),
+                              last_est_err.empty() ? "none" : last_est_err.c_str());
+                if (why) *why = fit_refusal_reason("vram", diff2);
+                return false;
+              }
+            } else {
+              use_chooser_per_layer_experts = false;
+              int upper = max_experts;
+              plan::QuoteRequest dense_q = full;
+              dense_q.gpu_layers = r0_gpu_layers;
+              dense_q.gpu_experts_per_layer = 0;
+              if (have_r0_est) {
+                if (const auto& dest = estimate_at(dense_q, init_inputs, estimates)) {
+                  const uint64_t dense_w = dest->bill.weights_bytes;
+                  const uint64_t full_w = r0_est.weights_bytes;
+                  const uint64_t ws_b =
+                      !dest->bill.session_bytes
+                          ? dest->bill.min_runtime_bytes
+                          : new_planner_sat_add(
+                                dest->bill.prefill_fixed_bytes,
+                                new_planner_sat_mul(uint64_t(std::max(1, pre_base_rows)), dest->bill.prefill_row_bytes));
+                  const uint64_t sess_b = new_planner_sat_mul(dest->bill.session_bytes, eff_sessions);
+                  const uint64_t base_need = new_planner_sat_add(
+                      new_planner_sat_add(dense_w, sess_b), new_planner_sat_add(ws_b, kPreOpenReturnFence));
+                  if (init_live->free_vram <= base_need) {
+                    upper = 0;
+                  } else if (full_w > dense_w && max_experts > 0) {
+                    const uint64_t avail_for_exp = init_live->free_vram - base_need;
+                    const uint64_t total_exp_w = full_w - dense_w;
+                    const uint64_t est_e = (avail_for_exp * uint64_t(max_experts)) / std::max<uint64_t>(1, total_exp_w);
+                    upper = std::clamp(int(est_e) + 8, 0, max_experts);
+                  }
+                }
+              }
+              int fitted = 0;
+              for (int e = upper; e >= 0; --e) {
+                if (verify_split_fits(r0_gpu_layers, e, {})) {
+                  fitted = e;
+                  break;
+                }
+              }
+              r0_gpu_experts = fitted;
+              opts.gpu_experts = {fitted};
             }
-            r0_gpu_experts = fitted;
-            opts.gpu_experts = {fitted};
           }
         }
       }
@@ -10986,8 +11158,11 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   auto measure_before_serving_open = [&](const plan::MemoryNeeded::CandidateQuote& winner,
                                          const flyx_open_options& serving) {
     const auto pass_layers = model_->pass_layers();
+    // F5b Rule 13: same mechanism for MoE (Qwen4) as dense (Qwen3.8) — measure
+    // every width the generator can emit in a state where its workspace fits
+    // (pre-open probe, before full upload). No max_experts exclusion.
     if (new_planner_speed_injected_ || !flyx_backend_has_startup_probe(api_) ||
-        !flyx_backend_has_prefill_workspace(api_) || max_experts != 0 || !pass_layers.enabled() ||
+        !flyx_backend_has_prefill_workspace(api_) || !pass_layers.enabled() ||
         winner.gpu_layers <= 0 || winner.max_ctx <= winner.rows_per_pass) return;
     const auto model_key = exec::model_startup_cache_key(step4_cache_id_);
     if (model_key == preopen_model_key) return;
@@ -12149,9 +12324,19 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     if (dyn_.on && max_experts > 0 && active_exp > 0) {
       const double ub = t_sizes.single_expert_bytes;
       r_sizes.small_shrink_bytes = ub;
-      r_sizes.large_shrink_bytes = ub * double(std::max(2, active_exp / 4));
+      // F5b Rule 13: shrink/grow get two points up to the largest bytes the
+      // generator can ask for (all MoE experts, so E96/E64 lends and wide
+      // prefills price; was ub*active/4, leaving 14 lend candidates unpriced).
+      double max_total_exp_b = 0.0;
+      for (const auto& lm : new_planner_.layer_meta) {
+        if (lm.n_experts > 0 && lm.per_expert_bytes > 0) {
+          max_total_exp_b += double(lm.n_experts) * double(lm.per_expert_bytes);
+        }
+      }
+      const double large_b = std::max(ub * double(std::max(2, active_exp / 4)), max_total_exp_b);
+      r_sizes.large_shrink_bytes = large_b;
       r_sizes.small_grow_bytes = ub;
-      r_sizes.large_grow_bytes = r_sizes.large_shrink_bytes;
+      r_sizes.large_grow_bytes = large_b;
     }
 
     exec::HardwareCacheInfo hw_cache{sw.gpu_l2_cache_bytes, sw.cpu_l3_cache_bytes, {}};

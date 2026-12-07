@@ -212,6 +212,15 @@ struct UnitTraceRecord {
 
   bool needs_rebuild = false;
   std::string refusal_reason;
+
+  // F7: deferred Optimal-vs-Executable comparison. The decode thread fills
+  // trace_key/trace_split/trace_kv cheaply during pick (no solve, no heavy
+  // formatting) and sets needs_opt_comparison; step4_write_unit_trace (after
+  // the timed round) runs solve_from_scratch off the timed path.
+  bool needs_opt_comparison = false;
+  plan::WorkKey trace_key{};
+  plan::SplitInput trace_split{};
+  plan::SessionKv trace_kv{};
 };
 
 // Populates uses_assumed_values / assumed_values on every CandidateTraceEntry in rec

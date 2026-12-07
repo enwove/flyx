@@ -127,10 +127,23 @@ struct RouterTouchEntry {
   bool operator==(const RouterTouchEntry&) const = default;
 };
 
+// F2 addition: per-expert frequencies for every MoE layer and captured width r.
+// q_e(r) = share of sampled rounds in which expert e is routed at least once;
+// h_e(r) = mean routed rows of expert e per round. Exact by linearity for any S.
+struct RouterPerExpertEntry {
+  int layer = 0;
+  int rows = 0;
+  std::vector<double> q;  // per expert, size n_experts
+  std::vector<double> h;  // per expert, size n_experts
+  int sample_rounds = 0;  // >=2 to use
+  bool operator==(const RouterPerExpertEntry&) const = default;
+};
+
 struct PlanRouterProfile {
   uint64_t version = 1;
   std::vector<RouterLayerProfile> layers;
   std::vector<RouterTouchEntry> touch_points;
+  std::vector<RouterPerExpertEntry> per_expert_points;
   bool operator==(const PlanRouterProfile&) const = default;
 };
 

@@ -86,6 +86,35 @@ class ExpertTouchSource {
   // Returns the exact stored observation at (layer, resident_experts, rows), or nullptr.
   const ExpertTouchPoint* exact_point(int layer, int resident_experts, int rows) const;
 
+  // F2 addition (2026-12-07, per-expert frequencies): for every MoE layer and
+  // captured width r, for each expert e: q_e(r) = share of sampled rounds in
+  // which e is routed at least once; h_e(r) = mean routed rows of e per round.
+  // For any resident set S (first-N: 0..res-1): E[D] = sum q_e outside S,
+  // E[T] = sum h_e outside S (exact by linearity, no independence assumption).
+  // Recorded from single-round router deltas (exact sampled sets, never totals
+  // over several rounds). Used once >=2 rounds sampled for (layer, rows);
+  // physical bound before. Hard invariants enforced: D<=T<=r*top_k,
+  // D<=experts outside S, D==T at r==1.
+  void record_per_expert(int layer, int rows, const std::vector<int>& touched_ids,
+                         const std::vector<double>& touched_rows);
+  // Per-expert shares for ranking (layout_generator F4: keeping e saves q_e).
+  // Returns false where (layer, rows) has <2 sampled rounds.
+  bool per_expert_means(int layer, int rows, std::vector<double>* q_out, std::vector<double>* h_out) const;
+  // E[D]/E[T] for an arbitrary first-N resident count via q_e/h_e sums.
+  // Returns false where <2 rounds (caller falls back to exact-point/physical).
+  bool expert_touch_from_per_expert(int layer, int resident_experts, int rows, ExpertTouch* out) const;
+  struct PerExpertExport {
+    int layer = -1;
+    int rows = 0;
+    int n_experts = 0;
+    int top_k = 0;
+    std::vector<double> q;
+    std::vector<double> h;
+    int rounds = 0;
+  };
+  std::vector<PerExpertExport> export_per_expert() const;
+  void import_per_expert(const PerExpertExport& e);
+
  private:
   struct LayerShape {
     int layer = -1;
@@ -107,6 +136,17 @@ class ExpertTouchSource {
   static void finalize_series(Series& s);
   std::vector<LayerShape> layers_;
   std::vector<Series> series_;
+  // Per-expert round frequencies (F2 addition): one entry per (layer, rows).
+  struct PerExpertStats {
+    int layer = -1;
+    int rows = 0;
+    int n_experts = 0;
+    int top_k = 0;
+    int rounds = 0;
+    std::vector<int> routed_rounds;   // per expert: rounds routed at least once
+    std::vector<double> total_rows;   // per expert: sum of routed rows
+  };
+  std::vector<PerExpertStats> per_expert_;
 };
 
 // Canonical per-expert rows realizing an ExpertTouch bound for cold experts
@@ -129,5 +169,17 @@ void bound_rows_per_expert_into(int n_experts, int top_k, int rows, std::span<co
 // bound_rows_per_expert_into without constructing per-expert vectors.
 interfaces::LayerWorkInput::ScalarExpertSummary scalar_expert_summary(int n_experts, int top_k, int rows,
                                                                       int resident_count, const ExpertTouch& touch);
+
+// F2: direct distinct cold-expert count for one decode round.
+// Counts the distinct cold expert IDs the router selected in that round
+// (the distinct set size of the sampled router output), capped by the
+// physical bound min(top_k*rows, cold_experts). `touched_ids` are the
+// distinct expert IDs with per-round hits > 0 (single-round delta); cold
+// IDs are those >= resident_experts under core's first-N resident model
+// (gpu_experts are 0..resident-1, cold are resident..E-1, matching
+// PassPricer::resolved_layer_input / overlay_l2_layer_bytes). Drops the
+// old delta_cold_rows / max_d estimate entirely.
+int direct_cold_distinct_count(int n_experts, int resident_experts, int rows, int top_k,
+                               const std::vector<int>& touched_ids);
 
 }  // namespace flyx::plan

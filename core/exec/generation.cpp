@@ -1583,7 +1583,7 @@ bool Generation::round(bool wait, bool* busy) {
           }
         }
       }
-      e_->step4_record_round_observation(obs_rows, r.n_tokens, took, was_step4_plan);
+      e_->step4_record_round_observation(obs_rows, r.n_tokens, took, was_step4_plan, ran_at);
     }
     if (req_.on_round) req_.on_round(drafted, r.n_accepted);
     if (was.lookup) {

@@ -1254,11 +1254,11 @@ int work_moe_ffn(WorkContext& ctx, int dep) {
         break;
       }
       case interfaces::ColdExpertAccessMode::direct_mapped: {
-        moe_cold_h2d = add_stage(ctx, "moe_direct_mapped", WorkStage::Device::pcie_h2d, gpu_cold_bytes, 0,
-                                 in.shape.weight_dtype, WorkStage::WorkAxis::bytes);
-        out.stages[size_t(moe_cold_h2d)].pinned_host = true;
-        out.stages[size_t(moe_cold_h2d)].needs_copy_start = false;
-        out.stages[size_t(moe_cold_h2d)].depends_on.push_back(router);
+        // F1: mapped (gpu_reads_ram) zero-copy in-kernel reads — priced from the
+        // GPU mapped-step measurement itself (cold bytes folded into moe_gpu),
+        // NOT as separate pcie_h2d DMA copies. Overlap with compute is whatever
+        // the measured GPU step shows (no assumed zero/full overlap, no DMA setup).
+        // No separate transfer stage; cold bytes join the GPU stage below.
         break;
       }
       case interfaces::ColdExpertAccessMode::predicted_prefetch: {
@@ -1292,8 +1292,12 @@ int work_moe_ffn(WorkContext& ctx, int dep) {
       }
     }
     moe_gpu = add_stage(ctx, "moe_gpu", WorkStage::Device::gpu,
-                        hot_bytes + 2.0 * double(r) * double(H) * ctx.cb, hot_flops + gpu_cold_flops,
-                        in.shape.compute_dtype, WorkStage::WorkAxis::flops);
+                        hot_bytes +
+                            (in.placement.cold_access_mode == interfaces::ColdExpertAccessMode::direct_mapped
+                                 ? gpu_cold_bytes
+                                 : 0.0) +
+                            2.0 * double(r) * double(H) * ctx.cb,
+                        hot_flops + gpu_cold_flops, in.shape.compute_dtype, WorkStage::WorkAxis::flops);
     out.stages[size_t(moe_gpu)].depends_on.push_back(router);
     if (moe_cold_h2d >= 0) out.stages[size_t(moe_gpu)].depends_on.push_back(moe_cold_h2d);
     if (moe_prefetch_h2d >= 0) out.stages[size_t(moe_gpu)].depends_on.push_back(moe_prefetch_h2d);
