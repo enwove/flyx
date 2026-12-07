@@ -202,7 +202,8 @@ struct BuiltDualPrices {
 };
 
 void compute_layout_balance_metrics(const PlanFacts& facts, const TimeSource& time, const PassPricer& pricer,
-                                    const WorkKey& key, const std::vector<LayoutGenerator::Layout>& lays,
+                                    const WorkKey& key, const SplitInput& split,
+                                    const std::vector<LayoutGenerator::Layout>& lays,
                                     std::vector<double>& c_ms_out, std::vector<double>& t_ms_out) {
   c_ms_out.assign(lays.size(), 0.0);
   t_ms_out.assign(lays.size(), 0.0);
@@ -223,7 +224,8 @@ void compute_layout_balance_metrics(const PlanFacts& facts, const TimeSource& ti
     }
 
     const int pass_w = std::max(1, std::min(lay.width, key.rows));
-    PassShape ps{0, pass_w, (pass_w <= FLYX_MAX_ROWS ? WorkPhase::decode : WorkPhase::prefill), 0, {}};
+    PassShape ps{int(key.context_length), pass_w, split.decode_round ? WorkPhase::decode : WorkPhase::prefill, 0, {}};
+    ps.emit_head = split.decode_round || pass_w == key.rows;
     if (key.kind == BatchKind::fused_decode) {
       ps.phase = WorkPhase::decode;
       ps.requests = key.requests;
@@ -290,8 +292,10 @@ void build_dual_prices_bundle(const PlanFacts& facts, const PlanState& state, co
     return;
   }
 
-  compute_layout_balance_metrics(facts, time, pricer, key, out.exec_layouts, out.exec_compute_ms, out.exec_transfer_ms);
-  compute_layout_balance_metrics(facts, time, pricer, key, out.opt_layouts, out.opt_compute_ms, out.opt_transfer_ms);
+  compute_layout_balance_metrics(facts, time, pricer, key, split, out.exec_layouts, out.exec_compute_ms,
+                                 out.exec_transfer_ms);
+  compute_layout_balance_metrics(facts, time, pricer, key, split, out.opt_layouts, out.opt_compute_ms,
+                                 out.opt_transfer_ms);
   compute_whole_graph_flags(facts, key, out.exec_layouts, out.exec_whole_graph);
   compute_whole_graph_flags(facts, key, out.opt_layouts, out.opt_whole_graph);
 
@@ -364,6 +368,7 @@ void record_generated_traces(const BuiltDualPrices& bundle, const PickScratch& e
     for (const auto& ev : eval_sc.evaluated) {
       if (size_t(ev.candidate_index) == cand_idx) {
         tr.priced_ok = ev.ok;
+        tr.priced_whole_graph = ev.measured_decode_graph || whole_graph;
         tr.total_ms = ev.total_ms;
         tr.move_out_ms = ev.move_out_ms;
         tr.pass_ms = ev.pass_ms;
