@@ -10147,10 +10147,45 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     {
       plan::PlanFacts res_facts;
       res_facts.speed_table = new_planner_speed_;
+      // Fix 1 Point 1 (Section 3): explicit numerics switch BEFORE decode_layout.
+      // --backend-opt strata_from=N (alias kv_full_precision_rows=N) sets
+      // kv_full_precision_rows identically on both planners; it is the input
+      // R0 places dense layers, exact KV (<= switch) and low-bit copies
+      // (> switch) for. Trace emits the value + source on every load record.
+      {
+        const std::string user_sw = interfaces::backend_opt_get_switch(clean_backend_opts);
+        int parsed_sw = -1;
+        if (!user_sw.empty()) {
+          try {
+            parsed_sw = std::max(0, std::stoi(user_sw));
+          } catch (...) {
+            parsed_sw = -1;
+          }
+        }
+        if (parsed_sw >= 0) {
+          res_facts.kv_full_precision_rows = parsed_sw;
+          res_facts.kv_full_precision_rows_source = "flag";
+        } else if (tiers.method != FLYX_KV_AUTO || scenb_copy_bpp == 0) {
+          res_facts.kv_full_precision_rows = target_ctx;
+          res_facts.kv_full_precision_rows_source = "exact_everywhere";
+        } else {
+          // Point 2 auto rule lands here next ("auto_fit_with_all_weights_resident").
+          // Before it lands, auto with no flag stays exact everywhere but is
+          // marked unset and must never be used for new-vs-old comparisons.
+          res_facts.kv_full_precision_rows = target_ctx;
+          res_facts.kv_full_precision_rows_source = "unset_exact_everywhere";
+        }
+      }
       // ABI 90 describes an opened model. Admission instead uses the backend's load quotes.
       res_facts.abilities.place_whole_layer_at_load = have_r0_est && has_device_budget;
       res_facts.abilities.per_layer_expert_counts_at_load = exact_load;
       res_facts.abilities.dense_prefix_only_at_load = has_device_budget;
+      // Fix 2: backend-reported KV device-position granule (bytes). No
+      // hardcoded constant in core/plan; decode_layout derives positions
+      // granules per layer and emits boundaries only at multiples or full ctx.
+      if (have_r0_est) {
+        res_facts.abilities.kv_mapping_granularity_bytes = r0_est.kv_mapping_granularity;
+      }
       res_facts.memory.max_ctx = target_ctx;
       res_facts.memory.kv_chunk_positions = std::max(1, std::min(target_ctx, std::max(64, target_ctx / 8)));
       res_facts.memory.committed_sessions = int(eff_sessions);
@@ -10241,30 +10276,39 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
               new_planner_sat_add(layer_weights_sum, new_planner_sat_mul(uint64_t(shown_e), lm_dst.one_expert_bytes));
         }
       }
-      // Scenario B copy-ring facts (Section 3): slot count from explicit
-      // backend opts; slot bytes sized from planner-visible whole-copy bytes
-      // (largest chunk) when chunked. Backend-reported geometry overrides when
-      // available (GPU phase); auto (0 slots) keeps whole-copy staging.
-      res_facts.memory.copy_ring_slots = 0;
-      res_facts.memory.copy_ring_slot_bytes = 0;
-      if (scenb_copy_slots > 0 && scenb_copy_chunks > 1 && scenb_copy_bpp > 0 && target_ctx > 0) {
-        uint64_t worst_chunk = 0;
+      // Fix 3 (Section 3): pre-open copy-ring geometry WITH the memory quote.
+      // Same call that quotes bytes (same layout, same copy bytes, same opts),
+      // since ring bytes are in the bill. Never a separate query requiring an
+      // open bm_: pre-open (no bm_) uses planner-visible facts + explicit opts
+      // + switch (copies read iff switch < ctx); post-open backend override
+      // (when bm_ exists) only narrows to the backend's placed ring.
+      {
+        int n_hosted = 0;
         for (int l = 0; l < n_layers; ++l) {
-          const auto& lm = res_facts.memory.layers[size_t(l)];
-          if (lm.host_copy_bytes_per_pos == 0 || lm.copy_chunks <= 1) continue;
-          const uint64_t whole = scenb_copy_bpp * uint64_t(target_ctx);
-          worst_chunk = std::max(worst_chunk,
-                                 (whole + uint64_t(lm.copy_chunks) - 1) / uint64_t(lm.copy_chunks));
+          if (l < int(res_facts.memory.layers.size()) &&
+              res_facts.memory.layers[size_t(l)].host_copy_bytes_per_pos > 0) {
+            ++n_hosted;
+          }
         }
-        if (worst_chunk > 0) {
-          res_facts.memory.copy_ring_slots = scenb_copy_slots;
-          res_facts.memory.copy_ring_slot_bytes = worst_chunk;
+        const auto geo = plan::preopen_copy_ring_geometry(
+            target_ctx, scenb_copy_bpp, n_hosted, scenb_copy_slots, scenb_copy_chunks,
+            res_facts.kv_full_precision_rows);
+        res_facts.memory.copy_ring_slots = geo.slots;
+        res_facts.memory.copy_ring_slot_bytes = geo.slot_bytes;
+        res_facts.memory.copy_chunks_per_copy = geo.chunks_per_copy;
+        if (!geo.whole) {
+          for (auto& lm : res_facts.memory.layers) {
+            if (lm.host_copy_bytes_per_pos > 0) lm.copy_chunks = geo.chunks_per_copy;
+          }
+        } else {
+          for (auto& lm : res_facts.memory.layers) {
+            if (lm.host_copy_bytes_per_pos > 0) lm.copy_chunks = 1;
+          }
         }
       }
-      // Backend-reported copy-ring geometry (no ABI bump, size-checked tail):
-      // dry-builds the admitted layout via copy_ring_geometry/copy_ring_buys,
-      // the same path that quotes ring bytes. Overrides the opts placeholder
-      // where the backend places a ring; unknown keeps the placeholder.
+      // Post-open backend-reported override (same dry-build path that quotes
+      // ring bytes) narrows the pre-open geometry when bm_ exists; unknown
+      // keeps the pre-open geometry (Fix 3: pre-open never requires bm_).
       if (flyx_backend_has_copy_ring_layout(api_) && bm_ && target_ctx > 0) {
         int n_hosted = 0;
         for (int l = 0; l < n_layers; ++l) {
@@ -10499,7 +10543,27 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     opts.orders = {interfaces::PrefillOrder::pass_by_pass};
     opts.paths = {cold_opt_res.forced_path.value_or(interfaces::ColdExpertPath::gpu_reads_ram)};
     target_req->defer_pricing_until_post_open = live_startup_probe;
-    opts.kv_rows = {tiers.method == FLYX_KV_READ_ALL ? target_ctx : 0};
+    // Fix 1: explicit switch flows into L2 quotes identically on both planners.
+    // Flag -> that value; otherwise exact everywhere for Point 1 (auto with no
+    // flag is unset_exact_everywhere until Point 2 lands).
+    {
+      const std::string user_sw = interfaces::backend_opt_get_switch(clean_backend_opts);
+      int parsed_sw = -1;
+      if (!user_sw.empty()) {
+        try {
+          parsed_sw = std::max(0, std::stoi(user_sw));
+        } catch (...) {
+          parsed_sw = -1;
+        }
+      }
+      if (parsed_sw >= 0) {
+        opts.kv_rows = {parsed_sw};
+      } else if (tiers.method == FLYX_KV_READ_ALL) {
+        opts.kv_rows = {target_ctx};
+      } else {
+        opts.kv_rows = {target_ctx};
+      }
+    }
     opts.committed_sessions = session_limit > 0 ? session_limit : 1;
     opts.pre_open = has_device_budget;
     if (has_device_budget) opts.return_bytes = uint64_t{1} << 20;
@@ -10516,7 +10580,24 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     layout.method = tiers.method;
     layout.method_arg = tiers.method_arg;
     layout.copy_host = opt_.kv_copy_gpu >= 0 ? opt_.kv_copy_gpu : 0;
-    layout.strata_from = tiers.method == FLYX_KV_READ_ALL ? target_ctx : 0;
+    // Fix 1: explicit switch flows into the pre-open layout identically on both
+    // planners; otherwise exact everywhere for Point 1.
+    {
+      const std::string user_sw = interfaces::backend_opt_get_switch(clean_backend_opts);
+      int parsed_sw = -1;
+      if (!user_sw.empty()) {
+        try {
+          parsed_sw = std::max(0, std::stoi(user_sw));
+        } catch (...) {
+          parsed_sw = -1;
+        }
+      }
+      if (parsed_sw >= 0) {
+        layout.strata_from = parsed_sw;
+      } else {
+        layout.strata_from = target_ctx;
+      }
+    }
 
     plan::MemoryTable::ObservedSizing observed;
     observed.weight_buffer_slots = std::optional<int>(has_device_budget ? 2 : 1);
@@ -11273,14 +11354,17 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   if (!opt_.plan_trace_path.empty()) {
     trace_append_line(opt_.plan_trace_path,
                       plan::format_decode_layout_trace(last_decode_residency, last_decode_report, last_decode_facts));
-    trace_append_line(opt_.plan_trace_path, plan::format_load_admission_trace(out.winner));
+    trace_append_line(opt_.plan_trace_path,
+                      plan::format_load_admission_trace(out.winner, last_decode_facts.kv_full_precision_rows_source));
     const auto o = out.observed_after_open.value_or(NewPlannerOpenedState{});
     trace_append_line(opt_.plan_trace_path,
                       plan::format_opened_placement_trace(prefill_align_, post_lower.prefill_order,
                                                           post_lower.cold_path, post_lower.gpu_layers,
                                                           post_lower.gpu_experts_per_layer, o.model_device_weights,
                                                           o.model_device_workspace, o.applied_quote_id,
-                                                          post_lower.placement_epoch));
+                                                          post_lower.placement_epoch,
+                                                          last_decode_report.kv_full_precision_rows,
+                                                          last_decode_report.kv_full_precision_rows_source));
     exec::LoadCapabilityTraceRecord cap_rec;
     cap_rec.layer_by_layer_offered = false;
     cap_rec.layer_by_layer_not_offered_reason =

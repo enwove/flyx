@@ -30,6 +30,12 @@ struct BackendAbilities {
   int max_prefill_rows = 0;         // 0 = unbounded by backend (VRAM limits width)
   int max_live_prefill_rows = 0;    // widest pass-by-pass workspace at the opened placement
   uint64_t max_workspace_bytes = 0; // 0 = unbounded
+  // Scenario B Fix 2 (Section 3): backend-reported KV device-position alignment
+  // granule in BYTES (flyx_load_estimate::kv_mapping_granularity, e.g. VMM
+  // piece size). core/plan never hardcodes it; decode_layout emits KV
+  // boundaries only at multiples of the derived positions granule or at full
+  // context. 0 = unknown (no alignment constraint).
+  uint64_t kv_mapping_granularity_bytes = 0;
   bool operator==(const BackendAbilities&) const = default;
 };
 

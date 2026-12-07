@@ -2493,30 +2493,85 @@ int startup_measure_pass_work(flyx_bmodel* m, const flyx_startup_stage_req& req,
         double submit_ms = -1;
         const uint64_t cap_before = m->graph_captures.load(std::memory_order_relaxed);
         const uint64_t ns_before = m->graph_capture_ns.load(std::memory_order_relaxed);
+        // Fix 4a (Section 11b Rules 1 & 2): bracket the device-side layer body
+        // with CUDA events BEFORE launch so the eager dispatch sample can
+        // subtract it. One measured time goes into one series (Rule 1); GPU
+        // time comes from device events, never the host clock (Rule 2).
+        cudaEvent_t body_begin = nullptr, body_end = nullptr;
+        const bool have_body_ev =
+            cudaEventCreateWithFlags(&body_begin, cudaEventDefault) == cudaSuccess &&
+            cudaEventCreateWithFlags(&body_end, cudaEventDefault) == cudaSuccess;
+        if (have_body_ev) {
+          if (cudaEventRecord(body_begin, s->st) != cudaSuccess) {
+            if (body_begin) cudaEventDestroy(body_begin);
+            if (body_end) cudaEventDestroy(body_end);
+            return fail("startup pass probe: body begin event record failed");
+          }
+        }
         s->startup_graph_submit_ms = &submit_ms;
         const int rc = launch(plain, s, &sample);
         s->startup_graph_submit_ms = nullptr;
+        if (have_body_ev) {
+          // End brackets the body enqueued by launch (same stream, async).
+          if (cudaEventRecord(body_end, s->st) != cudaSuccess) {
+            cudaEventDestroy(body_begin);
+            cudaEventDestroy(body_end);
+            return fail("startup pass probe: body end event record failed");
+          }
+        }
         const uint64_t cap_delta = m->graph_captures.load(std::memory_order_relaxed) - cap_before;
         const uint64_t ns_delta = m->graph_capture_ns.load(std::memory_order_relaxed) - ns_before;
         if (cap_delta > 0) m->graph_captures.fetch_sub(cap_delta, std::memory_order_relaxed);
         if (ns_delta > 0) m->graph_capture_ns.fetch_sub(ns_delta, std::memory_order_relaxed);
-        if (rc != 0) return rc;
+        if (rc != 0) {
+          if (body_begin) cudaEventDestroy(body_begin);
+          if (body_end) cudaEventDestroy(body_end);
+          return rc;
+        }
         if (submit_ms < 0) {
           // No graph replay on this placement (offloaded layer streaming,
-          // pageable exact reads, or no room): time the eager round the
-          // serving path actually runs instead of refusing the load. The
-          // sample covers the same submit-to-published interval as the
-          // graph path below (queue drain, sync, publish).
+          // pageable exact reads, or no room): the serving path runs eager.
+          // Dispatch is host submit-to-published MINUS the device body span.
           const auto eager_begin = Clock::now();
-          if (const int status = read_result(s, &token); status != 0) return status;
+          const int read_rc = read_result(s, &token);
           const double eager_ms =
               std::chrono::duration<double, std::milli>(Clock::now() - eager_begin).count();
+          double body_ms = 0.0;
+          if (have_body_ev) {
+            // Synchronize the end marker, then read the device-side body span.
+            // This waits for the body (as the serving sync would) without
+            // attributing its time to dispatch.
+            if (cudaEventSynchronize(body_end) != cudaSuccess) {
+              cudaEventDestroy(body_begin);
+              cudaEventDestroy(body_end);
+              return fail("startup pass probe: body end sync failed");
+            }
+            float span_ms = 0.0f;
+            if (cudaEventElapsedTime(&span_ms, body_begin, body_end) != cudaSuccess) {
+              cudaEventDestroy(body_begin);
+              cudaEventDestroy(body_end);
+              return fail("startup pass probe: body elapsed failed");
+            }
+            body_ms = double(span_ms);
+            cudaEventDestroy(body_begin);
+            cudaEventDestroy(body_end);
+          }
+          if (read_rc != 0) return read_rc;
           if (i < 0) {
             if (Clock::now() >= warm_end) i = -1;
             continue;
           }
-          add_sample(0, "dispatch", eager_ms, i);
+          // Fixed dispatch only: never contains the layer body (Rule 1), GPU
+          // time from device events (Rule 2). Clamp >= 0 (noise can make host
+          // slightly shorter than the device span).
+          double dispatch_ms = eager_ms - body_ms;
+          if (!(dispatch_ms > 0.0)) dispatch_ms = 0.0;
+          add_sample(0, "dispatch", dispatch_ms, i);
           continue;
+        }
+        if (have_body_ev) {
+          cudaEventDestroy(body_begin);
+          cudaEventDestroy(body_end);
         }
         if (i < 0) {
           if (const int status = read_result(s, &token); status != 0) return status;

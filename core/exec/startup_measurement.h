@@ -442,4 +442,14 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
 // Formats a canonical human-readable KernelScope name for diagnostics/refusals.
 std::string format_kernel_scope(const plan::KernelScope& scope, int rows = -1, int context_pos = -1);
 
+// Fix 4a (Section 11b Rules 1 & 2): eager ROUND_DISPATCH must NEVER contain the
+// layer body. Host round time covers submit-to-published (queue drain, device
+// execution, sync, publish); the CUDA device-event body time is the layer
+// compute/transfer body alone. The fixed dispatch stage is the difference:
+// fixed launch + host sync overhead only. Pure, no backend calls, no clocks.
+inline double isolate_dispatch_ms(double host_round_ms, double device_body_ms) {
+  const double d = host_round_ms - device_body_ms;
+  return d > 0.0 ? d : 0.0;
+}
+
 }  // namespace flyx::exec

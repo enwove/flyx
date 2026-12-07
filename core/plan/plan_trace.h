@@ -107,13 +107,15 @@ std::string format_decode_layout_trace(const std::vector<LayerResidency>& res, c
 std::string format_load_refusal_trace(const std::string& reason);
 
 // Load admission record for the winning L2 quote.
-std::string format_load_admission_trace(const MemoryNeeded::CandidateQuote& winner);
+std::string format_load_admission_trace(const MemoryNeeded::CandidateQuote& winner,
+                                        const std::string& kv_source = "unset_exact_everywhere");
 
 // Post-open/post-lower observed placement verification record.
 std::string format_opened_placement_trace(int prefill_align, int prefill_order, int cold_path, int gpu_layers,
                                           int gpu_experts_per_layer, uint64_t model_device_weights,
                                           uint64_t model_device_workspace, const std::string& applied_quote_id,
-                                          uint64_t applied_epoch);
+                                          uint64_t applied_epoch, int kv_full_precision_rows = INT32_MAX,
+                                          const std::string& kv_source = "unset_exact_everywhere");
 
 // P7 placement status record (plan_move, plan_refusal, plan_defer, plan_settle, plan_isolated).
 std::string format_plan_status_trace(const char* event_type, const std::string& from_cand,

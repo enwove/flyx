@@ -80,6 +80,14 @@ struct PlanMemoryFacts {
   // for streamed items" when a hosted copy stages chunked.
   int copy_ring_slots = 0;
   uint64_t copy_ring_slot_bytes = 0;
+  // Fix 3: chunks per copy for the hosted-copy staging (1 = whole-copy staging,
+  // >1 = chunked through the ring). Returned WITH the pre-open memory quote
+  // for the candidate layout (same call that quotes its bytes, since ring
+  // bytes are in the bill), never a separate query requiring an open bm_.
+  // Pre-open (no bm_): explicit opts win; auto (slots=0,chunks<=1) keeps whole
+  // copies unless the switch says copies will be read, when the backend's
+  // auto ring (2 slots, 16 chunks) is what keeps copies on the GPU.
+  int copy_chunks_per_copy = 1;
   uint64_t fixed_scratch_bytes = 0;
   uint64_t committed_state_bytes = 0;
   int shared_row_buffers = 0;
@@ -123,6 +131,58 @@ struct PlanMemoryFacts {
 
   bool operator==(const PlanMemoryFacts&) const = default;
 };
+
+// Fix 3: pre-open copy-ring geometry WITH the memory quote (same call, same
+// layout, since ring bytes are in the bill). Pure, no backend calls, no
+// clocks. Explicit opts win; auto (slots_opt<=0 or chunks_opt<=1) keeps whole
+// copies (chunks=1, no ring) unless copies will be read (switch < max_ctx and
+// hosted copies exist), when the backend's auto ring (2 slots, 16 chunks,
+// whole=false) is what keeps copies on the GPU. Returns slots, slot bytes,
+// chunks per copy, whole flag, and ring bytes. Never requires an open bm_.
+struct PreopenCopyRingGeometry {
+  int slots = 0;
+  uint64_t slot_bytes = 0;
+  int chunks_per_copy = 1;
+  bool whole = true;
+  uint64_t ring_bytes = 0;
+};
+
+inline PreopenCopyRingGeometry preopen_copy_ring_geometry(int max_ctx, uint64_t copy_bytes_per_pos,
+                                                         int n_hosted_copies, int slots_opt,
+                                                         int chunks_opt, int kv_switch) {
+  PreopenCopyRingGeometry g;
+  if (max_ctx <= 0 || copy_bytes_per_pos == 0 || n_hosted_copies <= 0) {
+    return g;  // no hosted copies: whole (no ring), chunks=1
+  }
+  const bool copies_read = kv_switch < max_ctx;
+  if (slots_opt > 0 && chunks_opt > 1) {
+    // Explicit chunked staging through the ring.
+    const uint64_t whole = copy_bytes_per_pos * uint64_t(std::max(0, max_ctx));
+    const uint64_t chunk = (whole + uint64_t(chunks_opt) - 1) / uint64_t(chunks_opt);
+    g.slots = slots_opt;
+    g.slot_bytes = chunk;
+    g.chunks_per_copy = chunks_opt;
+    g.whole = false;
+    g.ring_bytes = uint64_t(g.slots) * g.slot_bytes;
+    return g;
+  }
+  if (!copies_read) {
+    // Copies unread (switch at/above ctx): whole-copy staging, no ring.
+    return g;
+  }
+  // Auto with copies read: backend's auto ring (2 slots, 16 chunks) is what
+  // keeps copies on the GPU (kCopyChunksAuto). Whole=false, chunked.
+  constexpr int kAutoSlots = 2;
+  constexpr int kAutoChunks = 16;
+  const uint64_t whole = copy_bytes_per_pos * uint64_t(std::max(0, max_ctx));
+  const uint64_t chunk = (whole + uint64_t(kAutoChunks) - 1) / uint64_t(kAutoChunks);
+  g.slots = kAutoSlots;
+  g.slot_bytes = chunk;
+  g.chunks_per_copy = kAutoChunks;
+  g.whole = false;
+  g.ring_bytes = uint64_t(g.slots) * g.slot_bytes;
+  return g;
+}
 
 struct DecodeRoundMixEntry {
   int round_width = 1;
@@ -189,6 +249,17 @@ struct PlanFacts {
   LayerWorkBranchPointsFn branch_points;
   std::optional<LayerWorkBranchPointsFn> branch_points_opt;
 
+  // Scenario B numerics switch (Section 3, "The plan never chooses numerics"):
+  // kv_full_precision_rows is the AUTO switch position (exact < switch, copy
+  // past it). Set once per load BEFORE decode_layout from the engine's rule;
+  // decode_layout never reads its own placement. Source is one of "flag"
+  // (explicit --backend-opt strata_from=/kv_full_precision_rows=), 
+  // "auto_fit_with_all_weights_resident" (Point 2 auto rule),
+  // "exact_everywhere" (no low-bit copy, or rule reaches context limit), or
+  // "unset_exact_everywhere" (new-planner auto load with no flag before
+  // Point 2 lands; never use for new-vs-old comparisons).
+  int kv_full_precision_rows = INT32_MAX;
+  std::string kv_full_precision_rows_source = "unset_exact_everywhere";
   // Optional forced-layout hooks (0 / -1 = normal solver).
   int forced_width = 0;
   int forced_resident_layers = -1;

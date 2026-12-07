@@ -496,6 +496,8 @@ std::string format_decode_layout_trace(const std::vector<LayerResidency>& res, c
          std::string(report.copy_prefix_gap ? "per_layer_copies" : "") + "\"" +
          ",\"copy_ring_slots\":" + std::to_string(facts.memory.copy_ring_slots) +
          ",\"copy_ring_slot_bytes\":" + std::to_string(facts.memory.copy_ring_slot_bytes) +
+         ",\"kv_full_precision_rows\":" + std::to_string(report.kv_full_precision_rows) +
+         ",\"kv_full_precision_rows_source\":\"" + json_escape(report.kv_full_precision_rows_source) + "\"" +
          ",\"decode_round_mix\":" + mix +
          ",\"first_load\":" + std::string(report.used_plain_decode_prior ? "true" : "false") + "}\n";
 }
@@ -504,20 +506,24 @@ std::string format_load_refusal_trace(const std::string& reason) {
   return "{\"type\":\"load_refusal\",\"reason\":\"" + json_escape(reason) + "\"}\n";
 }
 
-std::string format_load_admission_trace(const MemoryNeeded::CandidateQuote& winner) {
+std::string format_load_admission_trace(const MemoryNeeded::CandidateQuote& winner,
+                                          const std::string& kv_source) {
   return "{\"type\":\"load_admission\",\"quote_id\":\"" + json_escape(winner.quote_id) +
          "\",\"candidate_id\":\"" + json_escape(winner.candidate_id) +
          "\",\"gpu_layers\":" + std::to_string(winner.gpu_layers) +
          ",\"gpu_experts_per_layer\":" + std::to_string(winner.gpu_experts_per_layer) +
          ",\"rows_per_pass\":" + std::to_string(winner.rows_per_pass) +
          ",\"device_positions\":" + std::to_string(winner.device_positions) +
-         ",\"max_ctx\":" + std::to_string(winner.max_ctx) + "}\n";
+         ",\"max_ctx\":" + std::to_string(winner.max_ctx) +
+         ",\"kv_full_precision_rows\":" + std::to_string(winner.kv_full_precision_rows) +
+         ",\"kv_full_precision_rows_source\":\"" + json_escape(kv_source) + "\"}\n";
 }
 
 std::string format_opened_placement_trace(int prefill_align, int prefill_order, int cold_path, int gpu_layers,
                                           int gpu_experts_per_layer, uint64_t model_device_weights,
                                           uint64_t model_device_workspace, const std::string& applied_quote_id,
-                                          uint64_t applied_epoch) {
+                                          uint64_t applied_epoch, int kv_full_precision_rows,
+                                          const std::string& kv_source) {
   return "{\"type\":\"opened_placement\",\"prefill_align\":" + std::to_string(prefill_align) +
          ",\"prefill_order\":" + std::to_string(prefill_order) +
          ",\"cold_path\":" + std::to_string(cold_path) +
@@ -526,7 +532,9 @@ std::string format_opened_placement_trace(int prefill_align, int prefill_order, 
          ",\"model_device_weights\":" + std::to_string(model_device_weights) +
          ",\"model_device_workspace\":" + std::to_string(model_device_workspace) +
          ",\"applied_quote_id\":\"" + json_escape(applied_quote_id) +
-         "\",\"applied_epoch\":" + std::to_string(applied_epoch) + "}\n";
+         "\",\"applied_epoch\":" + std::to_string(applied_epoch) +
+         ",\"kv_full_precision_rows\":" + std::to_string(kv_full_precision_rows) +
+         ",\"kv_full_precision_rows_source\":\"" + json_escape(kv_source) + "\"}\n";
 }
 
 std::string format_plan_status_trace(const char* event_type, const std::string& from_cand,

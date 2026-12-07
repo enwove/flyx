@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "core/exec/startup_measurement.h"
 #include "core/interfaces/layer_work.h"
 #include "core/plan/baked_state.h"
 #include "core/plan/layer_inputs.h"
@@ -653,6 +654,176 @@ void bus_summary_balances() {
         "bidirectional demand flagged with the conservative RAM mode");
 }
 
+// Fix 1 Point 1 (Section 3): explicit switch BEFORE decode_layout. R0 places
+// dense layers, exact KV (<= switch) and low-bit copies (> switch); exact KV
+// past the switch leaves first (only fetch value) and trace emits flag.
+void explicit_switch_places_copies_and_exact() {
+  plan::PlanFacts facts;
+  facts.memory.vram_budget_bytes = 0;
+  facts.memory.workspaces = {{1, interfaces::PrefillOrder::pass_by_pass, 1 * kMB}};
+  facts.memory.max_ctx = 8192;
+  facts.memory.kv_chunk_positions = 1024;
+  facts.memory.decode_draft_cap_rows = 1;
+  facts.memory.layers.resize(1);
+  auto& lm = facts.memory.layers[0];
+  lm.kind = interfaces::LayerKind::transformer;
+  lm.dense_bytes = 0;
+  lm.has_kv = true;
+  lm.kv_bytes_per_pos = 1024;
+  lm.host_copy_bytes_per_pos = 1024;
+  lm.refine_selection.denom = 16;
+  lm.refine_selection.least = 32;
+  lm.refine_selection.recent = 0;
+  lm.refine_selection.most = 256;
+  lm.refine_selection.kv_heads = 2;
+  setup_bus_series(facts.speed_table);
+  facts.abilities.place_whole_layer_at_load = true;
+  facts.kv_full_precision_rows = 2048;
+  facts.kv_full_precision_rows_source = "flag";
+  facts.memory.vram_budget_bytes = 1 * kMB + 2048 * 1024;
+  plan::DecodeLayoutReport rep;
+  const auto res = plan::decode_layout(facts, &rep);
+  check(rep.ok && res.size() == 1, "explicit-switch R0 solves: " + rep.refusal_reason);
+  check(rep.kv_full_precision_rows == 2048 && rep.kv_full_precision_rows_source == "flag",
+        "R0 reports the explicit switch and flag source");
+  check(res[0].kv_device_positions <= 2048,
+        "exact KV past the switch leaves first (kept " + std::to_string(res[0].kv_device_positions) +
+            " <= switch 2048)");
+  const std::string j = plan::format_decode_layout_trace(res, rep, facts);
+  check(j.find("\"kv_full_precision_rows\":2048") != std::string::npos &&
+            j.find("\"kv_full_precision_rows_source\":\"flag\"") != std::string::npos,
+        "decode_layout trace emits kv_full_precision_rows + flag source");
+  facts.kv_full_precision_rows = 8192;
+  facts.kv_full_precision_rows_source = "exact_everywhere";
+  facts.memory.vram_budget_bytes = 1 * kMB + 8192 * 1024;
+  plan::DecodeLayoutReport rep2;
+  const auto res2 = plan::decode_layout(facts, &rep2);
+  check(rep2.ok && res2.size() == 1 && res2[0].kv_device_positions == 8192 &&
+            rep2.kv_full_precision_rows_source == "exact_everywhere",
+        "exact_everywhere keeps full exact and reports its source");
+  facts.kv_full_precision_rows = 8192;
+  facts.kv_full_precision_rows_source = "unset_exact_everywhere";
+  plan::DecodeLayoutReport rep3;
+  const auto res3 = plan::decode_layout(facts, &rep3);
+  check(rep3.ok && rep3.kv_full_precision_rows_source == "unset_exact_everywhere",
+        "unset_exact_everywhere marked and never for new-vs-old");
+  (void)res3;
+}
+
+// Fix 4a (Section 11b Rules 1 & 2): eager ROUND_DISPATCH NEVER contains the
+// layer body. Dispatch is host submit-to-published MINUS CUDA device-event
+// body time (fixed launch + host sync only), additive with layer_body_ms.
+void round_dispatch_isolated_from_layer_body() {
+  const double host_ms = 131.44;
+  const double body_ms = 148.37;
+  const double d = flyx::exec::isolate_dispatch_ms(host_ms, body_ms);
+  check(d == 0.0, "host < body (noise) clamps dispatch to 0, never negative");
+  const double host2 = 150.0;
+  const double body2 = 148.37;
+  const double d2 = flyx::exec::isolate_dispatch_ms(host2, body2);
+  check(near(d2, 1.63) && near(body2 + d2, host2),
+        "dispatch is additive with layer body (body + dispatch == host)");
+  const double d3 = flyx::exec::isolate_dispatch_ms(300.0, 148.37);
+  const double d4 = flyx::exec::isolate_dispatch_ms(300.0, 200.0);
+  check(d3 > d4 && near((300.0 - 148.37) - (300.0 - 200.0), 51.63),
+        "dispatch excludes the body (larger body -> smaller dispatch at same host)");
+  check(d2 < 10.0 && body2 > 100.0, "fixed dispatch << layer body");
+}
+
+// Fix 2 (Section 3): backend-reported KV device-position granule. No
+// hardcoded constant in core/plan: boundaries ONLY at multiples of the granule
+// or full ctx. Forced layer-in produces backend-aligned device_positions.
+void kv_boundaries_align_to_backend_granule() {
+  plan::PlanFacts facts;
+  facts.memory.vram_budget_bytes = 100 * kMB;
+  facts.memory.workspaces = {{1, interfaces::PrefillOrder::pass_by_pass, 1 * kMB}};
+  facts.memory.max_ctx = 8192;
+  facts.memory.kv_chunk_positions = 64;
+  facts.memory.decode_draft_cap_rows = 1;
+  facts.memory.layers.resize(1);
+  auto& lm = facts.memory.layers[0];
+  lm.kind = interfaces::LayerKind::transformer;
+  lm.has_kv = true;
+  lm.kv_bytes_per_pos = 2048;
+  setup_bus_series(facts.speed_table);
+  facts.abilities.place_whole_layer_at_load = true;
+  facts.abilities.kv_mapping_granularity_bytes = 2ull << 20;
+  facts.kv_full_precision_rows = 8192;
+  facts.kv_full_precision_rows_source = "exact_everywhere";
+  facts.forced_kv_device_positions = {7000};
+  plan::DecodeLayoutReport rep;
+  const auto res = plan::decode_layout(facts, &rep);
+  check(rep.ok && res.size() == 1, "granule-aligned R0 solves: " + rep.refusal_reason);
+  check(res[0].kv_device_positions % 1024 == 0 || res[0].kv_device_positions == 8192,
+        "KV boundary is a multiple of the backend granule or full ctx (got " +
+            std::to_string(res[0].kv_device_positions) + ")");
+  check(res[0].kv_device_positions == 6144,
+        "forced 7000 aligns down to 6144 (1024 granule), matching opened_placement");
+  facts.forced_kv_device_positions = {8192};
+  plan::DecodeLayoutReport rep2;
+  const auto res2 = plan::decode_layout(facts, &rep2);
+  check(rep2.ok && res2[0].kv_device_positions == 8192, "full ctx allowed despite granule");
+  facts.forced_kv_device_positions.clear();
+  facts.memory.vram_budget_bytes = 1 * kMB + 4096 * 2048;
+  plan::DecodeLayoutReport rep3;
+  const auto res3 = plan::decode_layout(facts, &rep3);
+  check(rep3.ok && (res3[0].kv_device_positions % 1024 == 0 || res3[0].kv_device_positions == 8192),
+        "solver emits only granule-aligned boundaries");
+}
+
+// Fix 3 (Section 3): pre-open copy-ring geometry WITH the memory quote (same
+// call that quotes bytes, since ring bytes are in the bill). No separate query
+// requiring an open bm_.
+void preopen_copy_ring_geometry_with_quote() {
+  {
+    const auto g = plan::preopen_copy_ring_geometry(300000, 1024, 0, 0, 1, 45056);
+    check(g.slots == 0 && g.slot_bytes == 0 && g.chunks_per_copy == 1 && g.whole && g.ring_bytes == 0,
+          "no hosted copies -> whole, no ring");
+  }
+  {
+    const auto g = plan::preopen_copy_ring_geometry(300000, 1024, 16, 0, 1, 300000);
+    check(g.whole && g.slots == 0 && g.chunks_per_copy == 1,
+          "copies unread (switch>=ctx) -> whole, no ring");
+  }
+  {
+    const auto g = plan::preopen_copy_ring_geometry(300000, 1024, 16, 2, 4, 45056);
+    check(!g.whole && g.slots == 2 && g.chunks_per_copy == 4 &&
+              g.slot_bytes == (1024ull * 300000ull + 3) / 4 && g.ring_bytes == uint64_t(g.slots) * g.slot_bytes,
+          "explicit chunked opts return slots/slot_bytes/chunks/whole=false with ring bytes");
+  }
+  {
+    const auto g = plan::preopen_copy_ring_geometry(300000, 1024, 16, 0, 1, 45056);
+    check(!g.whole && g.slots == 2 && g.chunks_per_copy == 16 &&
+              g.slot_bytes == (1024ull * 300000ull + 15) / 16,
+          "auto with copies read returns the backend auto ring (2 slots, 16 chunks)");
+  }
+  {
+    plan::PlanFacts facts;
+    facts.memory.vram_budget_bytes = 100 * kMB;
+    facts.memory.workspaces = {{1, interfaces::PrefillOrder::pass_by_pass, 1 * kMB}};
+    facts.memory.max_ctx = 8192;
+    facts.memory.kv_chunk_positions = 1024;
+    facts.memory.decode_draft_cap_rows = 1;
+    facts.memory.copy_ring_slots = 2;
+    facts.memory.copy_ring_slot_bytes = 512 * 1024;
+    facts.memory.layers.resize(1);
+    auto& lm = facts.memory.layers[0];
+    lm.kind = interfaces::LayerKind::transformer;
+    lm.has_kv = true;
+    lm.kv_bytes_per_pos = 1024;
+    lm.host_copy_bytes_per_pos = 512;
+    lm.copy_chunks = 4;
+    setup_bus_series(facts.speed_table);
+    facts.abilities.place_whole_layer_at_load = true;
+    facts.kv_full_precision_rows = 2048;
+    facts.kv_full_precision_rows_source = "flag";
+    plan::DecodeLayoutReport rep;
+    const auto res = plan::decode_layout(facts, &rep);
+    check(rep.ok, "copy-ring VRAM accounting solves: " + rep.refusal_reason);
+    (void)res;
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -664,5 +835,9 @@ int main() {
   staging_knobs_forward();
   joint_h2d_d2h_required();
   bus_summary_balances();
+  explicit_switch_places_copies_and_exact();
+  round_dispatch_isolated_from_layer_body();
+  kv_boundaries_align_to_backend_granule();
+  preopen_copy_ring_geometry_with_quote();
   return flyx::test::finish("scenario_b_test");
 }

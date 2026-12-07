@@ -39,6 +39,11 @@ struct DecodeLayoutReport {
   bool copy_prefix_gap = false;
   uint64_t vram_used_bytes = 0;
   int decode_width_max = 1;
+  // Scenario B numerics switch (Section 3, Fix 1): the switch value R0 was
+  // solved for and where it came from ("flag", "auto_fit_with_all_weights_resident",
+  // "exact_everywhere", "unset_exact_everywhere"). Emitted on every load record.
+  int kv_full_precision_rows = INT32_MAX;
+  std::string kv_full_precision_rows_source = "unset_exact_everywhere";
   bool operator==(const DecodeLayoutReport&) const = default;
 };
 

@@ -1180,6 +1180,9 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
 
   const int n_layers = int(facts.memory.layers.size());
   local.vram_budget_bytes = facts.memory.vram_budget_bytes;
+  local.kv_full_precision_rows =
+      (facts.kv_full_precision_rows < 0) ? 0 : facts.kv_full_precision_rows;
+  local.kv_full_precision_rows_source = facts.kv_full_precision_rows_source;
   if (n_layers <= 0) {
     return fail("decode_layout requires non-empty PlanMemoryFacts.layers");
   }
@@ -1208,7 +1211,36 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
   // Compute maximum all-resident bytes (weights + all committed KV chunks) to see if ring slots are needed.
   const int max_ctx = std::max(0, facts.memory.max_ctx);
   const int sess_count = std::max(1, facts.memory.committed_sessions);
-  const int kv_chunk_pos = std::max(1, facts.memory.kv_chunk_positions);
+  // Fix 2 (Section 3): backend-reported KV device-position granule. No
+  // hardcoded constant in core/plan: the granule comes from
+  // facts.abilities.kv_mapping_granularity_bytes (backend VMM piece size).
+  // KV boundaries are emitted ONLY at multiples of the positions granule or
+  // at full context, so quoted device_positions match opened_placement.
+  auto kv_positions_granule = [&](int layer) -> int {
+    const uint64_t gran_b = facts.abilities.kv_mapping_granularity_bytes;
+    if (gran_b == 0 || layer < 0 || size_t(layer) >= facts.memory.layers.size()) return 1;
+    const auto& lm = facts.memory.layers[size_t(layer)];
+    if (!lm.has_kv || lm.kv_bytes_per_pos == 0) return 1;
+    const uint64_t row_b = uint64_t(lm.kv_bytes_per_pos) * uint64_t(sess_count);
+    if (row_b == 0) return 1;
+    const uint64_t g = std::gcd(gran_b, row_b);
+    if (g == 0) return 1;
+    const uint64_t p = gran_b / g;
+    if (p == 0 || p > uint64_t(INT32_MAX)) return 1;
+    return std::max(1, int(p));
+  };
+  int max_kv_granule = 1;
+  for (int l = 0; l < n_layers; ++l) {
+    max_kv_granule = std::max(max_kv_granule, kv_positions_granule(l));
+  }
+  int kv_chunk_pos = std::max(1, facts.memory.kv_chunk_positions);
+  if (max_kv_granule > 1 && max_ctx > 0) {
+    // Round the ranking chunk up to a multiple of the granule so every
+    // emitted boundary (sums of chunks from 0) is granule-aligned; the final
+    // full-context boundary is allowed even when max_ctx is not a multiple.
+    kv_chunk_pos = ((kv_chunk_pos + max_kv_granule - 1) / max_kv_granule) * max_kv_granule;
+    kv_chunk_pos = std::max(1, std::min(kv_chunk_pos, max_ctx));
+  }
 
   uint64_t max_all_resident = 0;
   std::vector<int> shared_owner(size_t(n_layers), -1);
@@ -1247,6 +1279,10 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
   if (reserved > facts.memory.vram_budget_bytes) {
     return fail("decode_layout: workspace and committed fixed state exceed VRAM budget");
   }
+  // Scenario B numerics switch (Fix 1, Section 3): R0 is solved for this
+  // switch value; it never reads its own placement. Clamp to [0, max_ctx];
+  // INT32_MAX (or >= max_ctx) means exact everywhere.
+  const int kv_switch = std::clamp(facts.kv_full_precision_rows, 0, max_ctx);
 
   struct DecodeItem {
     enum class Kind { dense, expert_chunk, bundled_expert_chunk, kv_chunk, low_bit_copy };
@@ -1443,15 +1479,27 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
     const int fkv = forced_kv(l);
     if (fkv >= 0) {
       // Forced neighbour: this layer's KV boundary is set, not competed for.
-      const int kept = std::min(max_ctx, fkv);
+      // Fix 2: align to the backend-reported granule (or full context) so the
+      // quote matches opened_placement (e.g. D262500 -> D262144).
+      int kept = std::min(max_ctx, fkv);
+      const int g = kv_positions_granule(l);
+      if (kept < max_ctx && g > 1) {
+        kept = (kept / g) * g;
+      }
       res[size_t(l)].kv_device_positions = kept;
       forced_kv_bytes += uint64_t(kept) * lm.kv_bytes_per_pos * uint64_t(sess_count);
       continue;
     }
     if (solo_weights) {
-      // Solo weights streaming: exact KV forced fully resident.
-      res[size_t(l)].kv_device_positions = max_ctx;
-      forced_kv_bytes += uint64_t(max_ctx) * lm.kv_bytes_per_pos * uint64_t(sess_count);
+      // Solo weights streaming: exact KV forced resident up to the switch
+      // (past-switch exact has only fetch value; the copy covers it).
+      int keep = std::min(max_ctx, kv_switch);
+      const int g = kv_positions_granule(l);
+      if (keep < max_ctx && g > 1) {
+        keep = (keep / g) * g;
+      }
+      res[size_t(l)].kv_device_positions = keep;
+      forced_kv_bytes += uint64_t(keep) * lm.kv_bytes_per_pos * uint64_t(sess_count);
       continue;
     }
     double read_frac = 1.0;
@@ -1460,15 +1508,46 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
     } else if (lm.qsa_sparse_positions > 0 && lm.qsa_sparse_positions < max_ctx) {
       read_frac = double(lm.qsa_sparse_positions) / double(max_ctx);
     }
+    // Switch-aware exact-KV value (Fix 1, Section 3): positions below the
+    // switch read exactly every round (full chunk bytes); positions at/past
+    // the switch read through the low-bit copy, so keeping them saves only
+    // the refinement fetches (selected pairs) for their share of the hosted
+    // region. Exact past the switch therefore leaves the device first.
+    const int hosted_total = std::max(0, max_ctx - kv_switch);
+    double fetch_per_row = 0.0;
+    if (hosted_total > 0 && lm.refine_selection.denom > 0 && lm.refine_selection.kv_heads > 0 &&
+        lm.kv_bytes_per_pos > 0) {
+      fetch_per_row = refine_selected_per_row(int64_t(max_ctx), lm.refine_selection);
+    }
     for (int pos = 0; pos < max_ctx; pos += kv_chunk_pos) {
       const int cnt = std::min(kv_chunk_pos, max_ctx - pos);
       const uint64_t b = uint64_t(cnt) * lm.kv_bytes_per_pos * uint64_t(sess_count);
-      std::string miss;
-      const double kv_ms = read_pcie_ms(HostMemoryClass::pinned, b, &miss);
-      if (kv_ms < 0.0) return fail("unmeasured scope in decode_layout: " + miss, miss);
+      const int exact_cnt = std::clamp(kv_switch - pos, 0, cnt);
+      const int past_cnt = cnt - exact_cnt;
       double sum_ms = 0.0;
-      for (const auto& rm : mix) {
-        sum_ms += double(rm.rounds) * read_frac * kv_ms;
+      std::string miss;
+      if (exact_cnt > 0) {
+        const uint64_t eb = uint64_t(exact_cnt) * lm.kv_bytes_per_pos * uint64_t(sess_count);
+        const double kv_ms = read_pcie_ms(HostMemoryClass::pinned, eb, &miss);
+        if (kv_ms < 0.0) return fail("unmeasured scope in decode_layout: " + miss, miss);
+        for (const auto& rm : mix) {
+          sum_ms += double(rm.rounds) * read_frac * kv_ms;
+        }
+      }
+      if (past_cnt > 0) {
+        // Past-switch share of the per-round refinement fetches. Zero when
+        // refinement is disabled (copy alone): no value, leaves first.
+        if (fetch_per_row > 0.0 && hosted_total > 0) {
+          const double fetch_bytes =
+              fetch_per_row * double(lm.kv_bytes_per_pos) * double(past_cnt) / double(hosted_total);
+          if (fetch_bytes > 0.0) {
+            const double fms = read_pcie_ms(HostMemoryClass::pinned, fetch_bytes, &miss);
+            if (fms < 0.0) return fail("unmeasured scope in decode_layout: " + miss, miss);
+            for (const auto& rm : mix) {
+              sum_ms += double(rm.rounds) * read_frac * fms;
+            }
+          }
+        }
       }
       const double tie_decay = 1.0 - 1e-12 * double(pos + 1);
       items.push_back(DecodeItem{DecodeItem::Kind::kv_chunk, l, cnt, b,
