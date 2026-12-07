@@ -56,6 +56,7 @@ struct PostOpenQuoteGrid {
 
 struct PostOpenQuoteReport {
   int stay_quoted = 0;
+  int stay_return_quoted = 0;
   int stay_refused = 0;
   int loan_outward_quoted = 0;
   int loan_return_quoted = 0;
@@ -64,9 +65,13 @@ struct PostOpenQuoteReport {
 };
 
 // Issues post-open (pre_open = false) L2 bills on `table` for
-// (legal_widths) x (expert_grid) x (cold_paths) x (orders) using live free_vram
+// (filtered legal_widths) x (expert_grid) x (cold_paths) x (orders) using live free_vram
 // from `live_snap` (or table.cached_resources() when nullopt; never free + weights):
-//   - Stay (e == r0_experts): steady-state borrow_target = nullopt, prior_candidate_id = start_id.
+//   - Width filter keeps every width CandidateSource::enumerate can select: power-of-2 ladder,
+//     aligned power-of-2 multiples, [1..FLYX_MAX_ROWS], shared_row_buffers, and max legal width.
+//   - Stay (e == r0_experts): steady-state borrow_target = nullopt, prior_candidate_id = start_id,
+//     PLUS matching return quote bound to (outward->candidate_id -> end_id) whenever
+//     outward->candidate_id != end_id (e.g. w != shared_row_buffers, different cold_path or order).
 //   - Loan (e < r0_experts && w > shared_row_buffers): borrow_target = "borrow",
 //     prior_candidate_id = start_id, return_bytes > 0, PLUS matching return quote bound to
 //     (loan_candidate_id -> end_id) with borrow_target = nullopt and rows_per_pass = shared_row_buffers.

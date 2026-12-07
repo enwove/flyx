@@ -55,10 +55,30 @@ PostOpenQuoteReport issue_post_open_quotes(const plan::MemoryTable& table, const
   const int shared_w = std::max(1, grid.shared_row_buffers);
   const int sessions = std::max(1, grid.committed_sessions);
 
-  std::vector<int> widths = grid.legal_widths;
+  std::vector<int> raw_widths;
+  raw_widths.reserve(grid.legal_widths.size() + 1);
+  for (int w : grid.legal_widths) {
+    if (w > 0) raw_widths.push_back(w);
+  }
+  if (raw_widths.empty()) raw_widths.push_back(shared_w);
+  std::sort(raw_widths.begin(), raw_widths.end());
+  raw_widths.erase(std::unique(raw_widths.begin(), raw_widths.end()), raw_widths.end());
+
+  // Filter legal widths to the exact set CandidateSource::enumerate uses:
+  // power-of-2 ladder, aligned power-of-2 ladder from min_w, [1..FLYX_MAX_ROWS],
+  // shared_row_buffers, and max legal width (avoids quoting hundreds of redundant linear steps).
+  const int min_legal_w = raw_widths.front();
+  const int max_legal_w = raw_widths.back();
+  auto is_pow2 = [](int v) -> bool { return v > 0 && (v & (v - 1)) == 0; };
+  std::vector<int> widths;
+  widths.reserve(32);
+  for (int w : raw_widths) {
+    const bool keep_aligned_pow2 = (min_legal_w > 0) && (w % min_legal_w == 0) && is_pow2(w / min_legal_w);
+    if (w == shared_w || w == max_legal_w || (w >= 1 && w <= FLYX_MAX_ROWS) || is_pow2(w) || keep_aligned_pow2) {
+      widths.push_back(w);
+    }
+  }
   if (widths.empty()) widths.push_back(shared_w);
-  std::sort(widths.begin(), widths.end());
-  widths.erase(std::unique(widths.begin(), widths.end()), widths.end());
 
   std::vector<int> experts = grid.expert_grid;
   if (experts.empty()) experts.push_back(std::max(0, grid.r0_experts));
@@ -121,11 +141,30 @@ PostOpenQuoteReport issue_post_open_quotes(const plan::MemoryTable& table, const
             qr.borrow_target = std::nullopt;
             qr.return_bytes = 0;
             std::string qerr;
-            if (quote_one(qr, grid.r0_experts, shared_w, &qerr).has_value()) {
-              ++rep.stay_quoted;
-            } else {
+            const auto outward = quote_one(qr, grid.r0_experts, shared_w, &qerr);
+            if (!outward.has_value()) {
               ++rep.stay_refused;
               note_refusal(qerr);
+              continue;
+            }
+            ++rep.stay_quoted;
+            // CandidateSource::enumerate requires an exact return bill bound to
+            // (outward->candidate_id -> end_id) whenever outward->candidate_id != end_id
+            // (wider/narrower stay width, different cold_path, or layer_by_layer order).
+            if (outward->candidate_id != end_id) {
+              plan::QuoteRequest ret_qr = make_base_req(grid.r0_experts, shared_w, grid.end_cold_path, grid.end_order);
+              ret_qr.layer_residency = grid.r0_layer_residency;
+              ret_qr.borrow_target = std::nullopt;
+              ret_qr.current_candidate_id = outward->candidate_id;
+              ret_qr.return_bytes = 0;
+              std::string rerr;
+              const auto ret_q = quote_one(ret_qr, grid.r0_experts, w, &rerr);
+              if (ret_q.has_value()) {
+                ++rep.stay_return_quoted;
+              } else {
+                ++rep.stay_refused;
+                note_refusal(rerr);
+              }
             }
           } else {
             // Loan outward quote: matches request_plans.cpp:3856 ("borrow" tag + positive return fence).

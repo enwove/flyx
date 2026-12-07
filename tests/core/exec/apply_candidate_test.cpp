@@ -4589,9 +4589,9 @@ int main() {
     };
 
     const auto qrep = exec::issue_post_open_quotes(table, grid, avail_snap(live_free_vram, 16 * gib, 16 * gib));
-    check(qrep.stay_quoted == 2 && qrep.loan_outward_quoted == 1 && qrep.loan_return_quoted == 1 &&
-              qrep.loan_refused == 0,
-          "Step B: shared issue_post_open_quotes issues stay + loan outward + matching return quotes (" +
+    check(qrep.stay_quoted == 2 && qrep.stay_return_quoted == 1 && qrep.loan_outward_quoted == 1 &&
+              qrep.loan_return_quoted == 1 && qrep.loan_refused == 0,
+          "Step B: shared issue_post_open_quotes issues stay + stay return + loan outward + matching return quotes (" +
               qrep.first_refusal + ")");
 
     // Pick the loan outward quote (e=2, w=2048, borrow_target="borrow") and execute via apply_candidate + settle_return.
@@ -4722,6 +4722,139 @@ int main() {
         }
       }
     }
+  }
+
+  {
+    // Audit fix regression: stay candidates with w != shared_w (including w > shared_w when VRAM
+    // has room, e.g. Qwen3.8 w=1024/2048), different cold_path (gpu_and_cpu, cpu), and layer_by_layer
+    // order MUST all receive matching return quotes and survive CandidateSource::enumerate; AND a
+    // dense linear legal_widths grid must be filtered to the canonical ladder (no hundreds of redundant quotes).
+    constexpr uint64_t gib = 1ull << 30;
+    constexpr uint64_t mib = 1ull << 20;
+    const uint64_t free_vram = 4 * gib;  // roomy like Qwen3.8: stay w=1024/2048 fits without shrinking!
+    const uint64_t exp_bytes = 512 * mib;
+
+    test::FakeSizingProvider provider;
+    provider.resource_snapshot = [=]() -> std::optional<plan::MemoryTable::AvailableMemory> {
+      return avail_snap(free_vram, 16 * gib, 16 * gib);
+    };
+    provider.main_model_memory = [=](const plan::QuoteRequest& qr) {
+      plan::MemoryTable::MainModelMemory m;
+      m.device_bytes = uint64_t(std::max(0, qr.gpu_experts_per_layer)) * exp_bytes + 1 * gib;
+      m.pinned_ram_bytes = uint64_t(std::max(0, 8 - qr.gpu_experts_per_layer)) * exp_bytes;
+      m.cold_expert_ram_bytes = m.pinned_ram_bytes;
+      m.pageable_ram_bytes = 0;
+      return m;
+    };
+    provider.seq_size = [](const plan::QuoteRequest& qr) {
+      flyx_seq_size s{};
+      s.device = 512 * mib;
+      s.device_positions = qr.layout.device_positions;
+      s.copies = qr.layout.copy_host;
+      s.strata_from = qr.layout.strata_from;
+      return s;
+    };
+    provider.workspace_quote = [=](const plan::QuoteRequest& qr) -> std::optional<uint64_t> {
+      if (qr.rows_per_pass <= 256) return uint64_t{0};
+      // 1 MiB per row above shared 256 -> w=1024 needs 768 MiB, w=2048 needs 1792 MiB, w=4096 needs 3840 MiB (all <= 4 GiB).
+      return uint64_t(qr.rows_per_pass - 256) * mib;
+    };
+    provider.move_bytes = [=](const plan::QuoteRequest& qr) {
+      const uint64_t dst_w = uint64_t(std::max(0, qr.gpu_experts_per_layer)) * exp_bytes + 1 * gib;
+      uint64_t src_w = dst_w;
+      if (qr.current_candidate_id.has_value()) {
+        int l = 0, e = 0;
+        if (std::sscanf(qr.current_candidate_id->c_str(), "L%d/E%d/", &l, &e) == 2) {
+          src_w = uint64_t(std::max(0, e)) * exp_bytes + 1 * gib;
+        }
+      }
+      return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{
+          src_w > dst_w ? src_w - dst_w : 0, dst_w > src_w ? dst_w - src_w : 0};
+    };
+
+    std::vector<plan::MemoryEntry> entries;
+    for (int e = 0; e < 8; ++e) {
+      plan::MemoryEntry me;
+      me.layer = 0;
+      me.expert = e;
+      me.kind = plan::MemoryEntry::Kind::moe_expert;
+      me.location = e < 4 ? plan::MemoryLocation::gpu : plan::MemoryLocation::pinned_ram;
+      me.bytes = exp_bytes;
+      entries.push_back(me);
+    }
+    test::ObservedMemoryTable table(provider, entries);
+    const flyx_seq_layout lay{8192, 8192, 0, 0, 0, 0};
+    const std::string start_id = plan::format_candidate_id(
+        1, 4, 8192, 0, 0, interfaces::PrefillOrder::pass_by_pass, interfaces::ColdExpertPath::gpu_reads_ram,
+        std::nullopt, 256);
+
+    exec::PostOpenQuoteGrid grid;
+    grid.gpu_layers = 1;
+    grid.r0_experts = 4;
+    grid.shared_row_buffers = 256;
+    grid.committed_sessions = 1;
+    grid.start_candidate_id = start_id;
+    grid.end_candidate_id = start_id;
+    grid.end_order = interfaces::PrefillOrder::pass_by_pass;
+    grid.end_cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+    grid.layout = lay;
+    grid.r0_layer_residency = {plan::LayerResidency{true, 4, 8192}};
+    grid.layer_expert_counts = {8};
+    // Feed a dense linear 256-width list (multiples of 16 up to 4096) to prove width filtering works.
+    for (int w = 16; w <= 4096; w += 16) grid.legal_widths.push_back(w);
+    grid.expert_grid = {4};
+    grid.cold_paths = {interfaces::ColdExpertPath::gpu_reads_ram, interfaces::ColdExpertPath::gpu_and_cpu,
+                       interfaces::ColdExpertPath::cpu};
+    grid.orders = {interfaces::PrefillOrder::pass_by_pass, interfaces::PrefillOrder::layer_by_layer};
+    grid.observe_sizing = [&](const plan::QuoteRequest& qr, const plan::MemoryTable::SizingInputs&, int, int) {
+      return test::observe_candidate(provider, qr, table.entries(), {});
+    };
+
+    const auto snap = avail_snap(free_vram, 16 * gib, 16 * gib);
+    const auto qrep = exec::issue_post_open_quotes(table, grid, snap);
+    // 9 filtered power-of-2 widths {16, 32, 64, 128, 256, 512, 1024, 2048, 4096} x 3 cold_paths x 2 orders = 54 stay quotes
+    // (NOT 256 x 6 = 1536!), and 53 of them have candidate_id != end_id -> 53 return quotes.
+    check(qrep.stay_quoted == 54 && qrep.stay_return_quoted == 53 && qrep.stay_refused == 0,
+          "Stay return + width filter: 9 filtered widths x 6 axes = 54 stay, 53 return quotes, 0 refused (got stay=" +
+              std::to_string(qrep.stay_quoted) + ", ret=" + std::to_string(qrep.stay_return_quoted) +
+              ", ref=" + std::to_string(qrep.stay_refused) + " " + qrep.first_refusal + ")");
+
+    plan::BakedState baked;
+    baked.residency = {plan::LayerResidency{true, 4, 8192}};
+    baked.session_kv_layouts = {{8192}};
+    baked.shared_row_buffers = 256;
+    baked.start_candidate_id = start_id;
+    baked.end_candidate_id = start_id;
+    baked.memory_table_version = table.current_quote_version();
+    std::string enum_err;
+    const auto enumerated = plan::CandidateSource::enumerate(baked, table, &enum_err);
+    check(!enumerated.empty(), "Stay return + width filter: CandidateSource::enumerate succeeds (" + enum_err + ")");
+
+    auto has_cand = [&](int e, int w, interfaces::ColdExpertPath cp, interfaces::PrefillOrder ord) {
+      for (const auto& qc : enumerated) {
+        if (qc.plan.experts_per_layer == e && qc.plan.rows_per_pass == w && qc.plan.cold_path == cp &&
+            qc.plan.order == ord) {
+          return qc.outward_quote.valid() && qc.return_quote.valid();
+        }
+      }
+      return false;
+    };
+    check(has_cand(4, 256, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::pass_by_pass),
+          "Stay return: R0 home (E4/R256/pass_by_pass/gpu_reads_ram) survives enumerate");
+    check(has_cand(4, 1024, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::pass_by_pass),
+          "Stay return: wider stay w=1024 (> shared_w) survives enumerate");
+    check(has_cand(4, 2048, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::pass_by_pass),
+          "Stay return: wider stay w=2048 (> shared_w) survives enumerate");
+    check(has_cand(4, 16, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::pass_by_pass),
+          "Stay return: narrower stay w=16 (< shared_w) survives enumerate");
+    check(has_cand(4, 256, interfaces::ColdExpertPath::gpu_and_cpu, interfaces::PrefillOrder::pass_by_pass),
+          "Stay return: cold_path=gpu_and_cpu stay survives enumerate");
+    check(has_cand(4, 256, interfaces::ColdExpertPath::cpu, interfaces::PrefillOrder::pass_by_pass),
+          "Stay return: cold_path=cpu stay survives enumerate");
+    check(has_cand(4, 1024, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::layer_by_layer),
+          "Stay return: order=layer_by_layer wider stay survives enumerate");
+    check(has_cand(4, 2048, interfaces::ColdExpertPath::cpu, interfaces::PrefillOrder::layer_by_layer),
+          "Stay return: combined wider + cpu + layer_by_layer stay survives enumerate");
   }
 
   return flyx::test::finish("apply_candidate_test");

@@ -10641,8 +10641,12 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       if (opt_.prefill_chunk > 0) {
         qgrid.legal_widths = {opt_.prefill_chunk};
       } else {
-        // Section 3 width grid W = {align, 2*align, ..., engine_max_rows} plus shared_row_buffers and engine_max_rows.
+        // Section 3 width grid: aligned [1..FLYX_MAX_ROWS] (exact fused_decode widths) +
+        // power-of-2 ladder up to engine_max_rows + engine_max_rows + shared_row_buffers.
         qgrid.legal_widths.clear();
+        for (int w = eff_align; w <= std::min(FLYX_MAX_ROWS, engine_max_rows); w += eff_align) {
+          qgrid.legal_widths.push_back(w);
+        }
         for (int64_t w = eff_align; w <= engine_max_rows; w *= 2) {
           qgrid.legal_widths.push_back(int(w));
         }
@@ -10693,9 +10697,9 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       const auto post_snap = new_planner_live_available(has_device_budget);
       const exec::PostOpenQuoteReport qrep = exec::issue_post_open_quotes(*new_planner_.table, qgrid, post_snap);
       if (opt_.verbose) {
-        log::info("flyx: post-open quotes: stay=%d (refused=%d) loan_out=%d loan_ret=%d (refused=%d)",
-                  qrep.stay_quoted, qrep.stay_refused, qrep.loan_outward_quoted, qrep.loan_return_quoted,
-                  qrep.loan_refused);
+        log::info("flyx: post-open quotes: stay=%d stay_ret=%d (refused=%d) loan_out=%d loan_ret=%d (refused=%d)",
+                  qrep.stay_quoted, qrep.stay_return_quoted, qrep.stay_refused, qrep.loan_outward_quoted,
+                  qrep.loan_return_quoted, qrep.loan_refused);
       }
       quoted_all = plan::CandidateSource::enumerate(runtime_baked, *new_planner_.table, &enum_err);
       if (quoted_all.empty() && !enum_err.empty()) {
