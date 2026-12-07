@@ -386,6 +386,7 @@ int startup_query_switches(flyx_bmodel* m, flyx_startup_switch_info* out) {
         (void)pg;
         if (!pl || pl->phase != FLYX_PHASE_ROUND || pl->tree) continue;
         const int32_t r = std::max<int32_t>(1, pl->width + 1);
+        if (r > FLYX_MAX_ROWS) continue;
         gw.push_back(r);
       }
     }
@@ -887,7 +888,7 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
     };
 
     collector.preallocate(16);
-    const int n_warm = (R <= 32) ? 2 : 1;
+    const int n_warm = (R <= 64) ? 2 : 1;
     for (int w = 0; w < n_warm; ++w) {
       if (w + 1 == n_warm) {
         collector.reset();

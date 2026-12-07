@@ -98,9 +98,9 @@ void finalize_logical_series(LogicalMeasurementSeries& ls) {
     check.total_time_rule_ok = !(hi.max_ms < lo.min_ms - 1e-12);
     check.per_unit_rule_ok = !(hi.min_ms / hi.work > lo.max_ms / lo.work * (1.0 + 1e-12));
     if (!check.total_time_rule_ok) {
-      ls.excluded[i] = 1;
-      ls.excluded[i + 1] = 1;
       if (!is_spread_noise_pair(lo, hi, /*is_rule_a=*/true)) {
+        ls.excluded[i] = 1;
+        ls.excluded[i + 1] = 1;
         const double ratio = lo.max_ms > 0 ? hi.max_ms / lo.max_ms : 0.0;
         ls.contradictions.push_back({lo, hi, ratio});
       }
@@ -462,7 +462,7 @@ TwoRuleSeriesBound evaluate_two_rule_series_bound(const LogicalMeasurementSeries
     if (ls.points[loi].work < w && w < ls.points[hii].work) {
       const auto& lo = ls.points[loi];
       const auto& hi = ls.points[hii];
-      const double bound_a = hi.max_ms;
+      const double bound_a = std::max(lo.max_ms, hi.max_ms);
       const bool dropped = is_dropped(loi, hii);
       const double scale = (lo.work > 0) ? (w / lo.work) : 1.0;
       const double bound_b = dropped ? bound_a : lo.max_ms * scale;
