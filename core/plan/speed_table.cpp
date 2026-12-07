@@ -53,7 +53,7 @@ bool is_spread_noise_pair(const MeasurementSeries::Point& lo, const MeasurementS
                           bool is_rule_a) {
   const double spread_lo = std::max(0.0, lo.max_ms - lo.min_ms);
   const double spread_hi = std::max(0.0, hi.max_ms - hi.min_ms);
-  constexpr double kEventQuantMs = 0.002;  // 2 us timer resolution floor
+  constexpr double kEventQuantMs = 0.015;  // 15 us WDDM/GPU-event timer quantization floor on sub-20us launches
   if (is_rule_a) {
     return (lo.min_ms - hi.max_ms) <= (spread_lo + spread_hi + kEventQuantMs);
   }
