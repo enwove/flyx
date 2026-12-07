@@ -34,6 +34,17 @@
 
 **FLYX** is a zero-dependency local LLM engine that fits in a single ~66 MB Windows `.exe` — fast speculative decoding, native long context, tuned per GPU, no setup required. Run supported GGUF models as they are and serve them to your browser, scripts, and coding agents over OpenAI- and Anthropic-compatible APIs.
 
+## News
+
+- **`v0.3.1`** — Qwen4-35B-A3B on 16 GB: faster prompts, loads and MTP, plus causal DFlash2 at 205–210 tok/s.
+- **`v0.3.0`** — CPU/host offload for models larger than the GPU, day-0 Qwen4 support, and Flash-Next at 352K context.
+- **`v0.2.3`** — Faster long context, `.flyx` packs, Qwen4Exp, image input for Inkling-2-Mini, and document input.
+- **`v0.2.2`** — EAGLE-4, DSpine and DFlash drafters, LoRA adapters, and a tighter VRAM fit.
+- **`v0.2.1`** — Speeds verified on four GPUs, Inkling-2-Mini with DSpark, and image input.
+- **`v0.2.0`** — Initial open-source release: zero-dependency `.exe` / tarball, full-context GGUF & NVFP4 inference, speculative decoding, web dashboard, and agent integration.
+
+Full details: [All updates](#all-updates).
+
 <p align="center">
   <img src="docs/media/dashboard-light.png" width="900" alt="FLYX built-in web dashboard showing live throughput, long-context sessions, VRAM and RAM usage, and recent agent requests">
   <br><sub>Built-in web dashboard: model management, chat, live throughput, memory breakdown, and one-click agent setup.</sub>
@@ -50,7 +61,7 @@
 - **One-click coding agent integration** — Speaks OpenAI (Chat Completions, Responses) and Anthropic Messages with tool calls and multi-turn prompt reuse. Launch **Claude Code** or **Codex CLI** straight into your project folder from **Integration** (Windows), or copy ready-to-run commands for **DeepSeek Harness, OpenCode, and Pi**.
 - **Verified accuracy** — Every GPU kernel is tested against a `float64` reference; default FP8 K/V stays within **KL 0.0009–0.0016** of 16-bit on 27B; speculative decoding is **token-for-token identical** to plain decoding ([numerics](docs/design/numerics.md)).
 
-## Updates
+## All updates
 
 - **`v0.3.1`** — **Qwen4-35B-A3B on 16 GB: faster prompts, loads and MTP, and causal DFlash2**:
   - **Faster MTP** — the MTP drafter's experts are held in 4 bits for drafting: UD-IQ4_XS decodes at **126.7 tok/s** on chat against 111.0 plain on a 16 GB RTX 5070 Ti, with the same tokens. A shipped routing prior makes the first request about **9%** faster at a 16 GB split.
