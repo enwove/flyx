@@ -1816,7 +1816,10 @@ static void add_round(L2Ranges& r, const Lin& w, size_t n) {
 }
 
 void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
-  // Its adapters (ABI 92) on the float32 rows each linear reads, which the generic layer's GEMMs read too
+  // Its adapters (ABI 92) on the float32 rows each linear reads, which the generic layer's GEMMs read too: its
+  // projections unfused.  Its sublayer boundaries stay fused (shortconv_res_mix_norm, bit for bit the generic steps;
+  // o's adapter adds to post_raw before the next boundary reads it), and with them the next MoE's expert guess.
+  const bool fused_boundary = fused;
   if (a.lora) fused = false;
   const RowView& rv = ps.v;
   auto* s = ps.s;
@@ -1890,12 +1893,13 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   // A fused round's producers write a projection's input as its GEMM reads it, in the launch that computes it; the
   // generic layer stages it from float32 rows in a launch of its own for each reader.
   const bool round_q8 = fused && ps.round && R <= FLYX_MAX_ROWS;
+  const bool boundary_round = fused_boundary && ps.round && R <= FLYX_MAX_ROWS;
   bool q_staged = false;
   bool q_normed = false;
   const float* in_raw[3] = {rv.b.x, rv.b.x, rv.b.x};
 
   const bool has_pending = ps.res && ps.res->pending.post_raw != nullptr;
-  const bool can_fuse_sub = has_pending && round_q8 && a.res_query && rv.b.post_out && H <= 5120 &&
+  const bool can_fuse_sub = has_pending && boundary_round && a.res_query && rv.b.post_out && H <= 5120 &&
                             (ps.res->res_n + int(ps.res->pending.res_push) + 1) <= 64;
   if (can_fuse_sub) {
     const PendingPostConv pend = ps.res->pending;
@@ -1903,7 +1907,8 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     float* x_src = ps.res->x_cur ? ps.res->x_cur : rv.b.x;
     float* x_dst = (x_src == rv.b.x) ? rv.b.post_out : rv.b.x;
     const int nq = a.res_queries();
-    const bool q_dual = a.loop_rank == 0 && a.stacked_qgr && a.w_qgr.q8_inputs() && (H % 32 == 0) &&
+    // (not an adapted layer's: its q path reads float32 normed rows, which the generic norm writes)
+    const bool q_dual = round_q8 && a.loop_rank == 0 && a.stacked_qgr && a.w_qgr.q8_inputs() && (H % 32 == 0) &&
                         gemm_reads_split(rv.b.h, H, a.w_sink, H, L);
     const bool swa_reuse = is_swa && same_norm(a.q_norm_in, a.k_norm_in) && same_norm(a.q_norm_in, a.v_norm_in) &&
                            a.w_k.q8_inputs() && a.w_v.q8_inputs();
@@ -2267,7 +2272,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   }
 
   finish_residual_read();
-  if (round_q8 && ps.res && a.post_conv && rv.b.post_out && H <= 5120) {
+  if (boundary_round && ps.res && a.post_conv && rv.b.post_out && H <= 5120) {
     ps.res->pending = PendingPostConv{rv.b.post_raw, a.post_conv, a.sconv, 2 * kv_dim, a.conv, a.res_push != 0};
     return;
   }
@@ -2955,7 +2960,10 @@ static void gathered_experts(const Pass& ps, const MoeBlock& f, const MoeScratch
 }
 
 void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
-  // Its routed experts' adapters (ABI 92) on their gate|up rows before the activation, which the generic layer writes
+  // Its routed experts' adapters (ABI 92) on their gate|up rows before the activation, which the generic layer writes:
+  // its experts unfused.  Its sublayer boundaries stay fused (shortconv_res_mix_norm writing the float32 normed rows
+  // the adapters read, bit for bit the generic steps; down's adapter adds to post_raw before the next boundary).
+  const bool fused_boundary = fused;
   if (f.lora) fused = false;
   const RowView& rv = ps.v;
   auto* s = ps.s;
@@ -2984,8 +2992,8 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   const float* cur = rv.b.x;
 
   const bool has_pending = ps.res && ps.res->pending.post_raw != nullptr;
-  const bool can_fuse_sub = has_pending && fused && ps.round && R <= FLYX_MAX_ROWS && f.res_query && rv.b.post_out &&
-                            H <= 5120 && (ps.res->res_n + int(ps.res->pending.res_push) + 1) <= 64;
+  const bool can_fuse_sub = has_pending && fused_boundary && ps.round && R <= FLYX_MAX_ROWS && f.res_query &&
+                            rv.b.post_out && H <= 5120 && (ps.res->res_n + int(ps.res->pending.res_push) + 1) <= 64;
   if (can_fuse_sub) {
     const PendingPostConv pend = ps.res->pending;
     const SublayerPostConv spc = make_sublayer_post_conv(ps, pend);
@@ -3326,7 +3334,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     run_gpu_moe(cold_plan);
   }
   if (f.post_conv) {
-    if (fused && ps.round && R <= FLYX_MAX_ROWS && ps.res && rv.b.post_out && H <= 5120) {
+    if (fused_boundary && ps.round && R <= FLYX_MAX_ROWS && ps.res && rv.b.post_out && H <= 5120) {
       ps.res->pending = PendingPostConv{rv.b.post_raw, f.post_conv, f.sconv, f.sconv_offset, f.conv, false};
       return;
     }

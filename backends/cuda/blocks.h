@@ -500,7 +500,8 @@ struct RelAttnBlock {
   LoopWeights loop_ctrl[3];
   int kv = -1, sconv = -1;
   // Its own adapters (ABI 92): a_in the a's of q, gate and rel (which read the q input), then k's and v's (each its
-  // own input) [5 rank, hidden], a_out o's [rank, nh hd]; b q, gate, rel, k, v, o (kRelLora's order).  Run unfused.
+  // own input) [5 rank, hidden], a_out o's [rank, nh hd]; b q, gate, rel, k, v, o (kRelLora's order).  Its
+  // projections run unfused, its sublayer boundaries fused (rel_attn_layer).
   Adapters lora;
 };
 // RelAttnBlock::lora's linears in the order its a's and b's are uploaded.
@@ -546,8 +547,9 @@ struct MoeBlock {
   const float* out_scale = nullptr;
   // Its routed experts' adapters (ABI 92): a_in gate's and up's a's, which every expert shares [2 rank, hidden];
   // a_out down's, an expert's own [E, rank, inter]; b gate's and up's an expert's own [E, inter, rank], down's shared
-  // [hidden, rank]; experts in their logical order (RowBufs::lora_ids, never a mapped layer's slots).  Run unfused, on
-  // the GPU's experts (resident or read from their mapped pages): never the CPU's (load_layout.cpp cpu_refusal).
+  // [hidden, rank]; experts in their logical order (RowBufs::lora_ids, never a mapped layer's slots).  Its experts run
+  // unfused (its sublayer boundaries fused: moe_layer), on the GPU's (resident or read from their mapped pages): never
+  // the CPU's (load_layout.cpp cpu_refusal).
   Adapters lora;
 };
 
