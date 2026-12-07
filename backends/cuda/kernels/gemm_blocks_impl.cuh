@@ -22,6 +22,9 @@
 #endif
 
 namespace flyx::cuda {
+
+int gemm_blocks_q8_band_tiles(int dtype, int n_tiles, int K, int bm, int bn, int slots, size_t local_per_cta);
+
 namespace {
 
 template <int NT, int NW, int KW>
@@ -1102,13 +1105,16 @@ void launch_q8(const BlockMat& W, int K, float* y, int ldy, int rows, bool accum
   const bool side = fits && (spread == 1 || (spread < 0 && side_by_side(tiles, runs, slots)));
   int bands = 1;
   if (rows >= 1024 && !side && n_tiles > 1) {
-    // Reuse the int8 rows and their FP32 scales across column tiles. Reserve three eighths of L2 for weights,
-    // output and concurrent traffic. A power-of-two cap keeps the common aligned passes full.
-    const size_t bytes_per_tile = BM * (size_t(K) + size_t(K / 32) * sizeof(float));
-    const size_t cache_tiles = (device_l2_cache_bytes() / 8 * 5) / bytes_per_tile;
-    int max_band_tiles = 1;
-    while (size_t(max_band_tiles) <= cache_tiles / 2) max_band_tiles *= 2;
-    if (cache_tiles && max_band_tiles < m_tiles && int64_t(max_band_tiles) * n_tiles >= slots)
+    static const int64_t local_per_cta = [] {
+      cudaFuncAttributes fa{};
+      if (cudaFuncGetAttributes(&fa, k_gemm_blocks_q8<F, BN, QK, BM>) == cudaSuccess)
+        return int64_t(fa.localSizeBytes) * (4 * BN);
+      cudaGetLastError();
+      return int64_t(-1);
+    }();
+    const int max_band_tiles =
+        local_per_cta < 0 ? 0 : gemm_blocks_q8_band_tiles(F::kDtype, n_tiles, K, BM, BN, slots, size_t(local_per_cta));
+    if (max_band_tiles && max_band_tiles < m_tiles)
       bands = ceil_div(m_tiles, max_band_tiles);
   }
   // Balance the tiles across the bands so a short final band can use more of the GPU. Every band starts
