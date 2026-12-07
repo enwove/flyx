@@ -1118,6 +1118,13 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
     return 1;
   }
 
+  // Rule 11: only widths of admitted candidates are measured (Section 3 & 11b Rule 11).
+  int admitted_w_max = baked.shared_row_buffers;
+  for (const auto& c : candidates) {
+    admitted_w_max = std::max(admitted_w_max, c.rows_per_pass);
+  }
+  w_max = admitted_w_max;
+
   exec::TransferProbeSizes t_sizes;
   t_sizes.tiny_activation_bytes = 4096.0;
   t_sizes.single_expert_bytes = single_expert_bytes > 0 ? single_expert_bytes : (4.0 * 1024.0 * 1024.0);
@@ -1144,12 +1151,12 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
   }
   for (int32_t i = 0; i < sw.n_stage_ranges && i < 24; ++i) {
     if (sw.stage_ranges[i].row_lo > 0) hw_cache.reported_rows.push_back(sw.stage_ranges[i].row_lo);
-    if (sw.stage_ranges[i].row_hi > 0 && sw.stage_ranges[i].row_hi <= w_max) {
+    if (sw.stage_ranges[i].row_hi > 0 && sw.stage_ranges[i].row_hi <= admitted_w_max) {
       hw_cache.reported_rows.push_back(sw.stage_ranges[i].row_hi);
     }
   }
   exec::ScopesToMeasure scopes = exec::collect_scopes_to_measure(
-      baked, candidates, layer_work_fn, w_max, ctx_max, dtypes, t_sizes, r_sizes,
+      baked, candidates, layer_work_fn, admitted_w_max, ctx_max, dtypes, t_sizes, r_sizes,
       /*measure_graph_capture=*/true, sw.moe_prefill_min_rows, gdn_round_max, hw_cache);
 
   exec::StartupProbeOps ops = exec::make_backend_startup_probe_ops(api, bm, gpu_experts);
@@ -1170,7 +1177,7 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
     req.block_index = rep_block;
     req.rows = rows;
     req.context_pos = std::max(0, context_pos);
-    req.repeats = std::max(3, repeats);
+    req.repeats = (repeats == 2) ? 2 : std::max(3, repeats);
     req.force_round = force_round;
     req.fused = 1;
     const bool single_stage = (expected_stage_ids.size() == 1);
@@ -1649,10 +1656,21 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
               plan::price_detailed(baked, *ev.plan, key, u_pricer, u_moves, baked.split_rules, false,
                                    find_quoted_for(*ev.plan));
           std::string vram_reason;
+          std::string budget_reason;
           const std::string row_needle = "rows=" + std::to_string(ev.plan->rows_per_pass) + " ";
           for (const auto& vs : cold_rep.scopes_skipped_for_vram) {
             if (vs.find(row_needle) != std::string::npos) {
               vram_reason = vs;
+              break;
+            }
+          }
+          for (const auto& bs : cold_rep.scopes_skipped_for_budget) {
+            const bool matches_kernel = !bs.scope.kernel.empty() && bd.total.missing.find(bs.scope.kernel) != std::string::npos;
+            const bool matches_cpu = (bs.scope.device != interfaces::WorkStage::Device::cpu) ||
+                                     (ev.plan->cold_path != interfaces::ColdExpertPath::gpu_reads_ram);
+            if ((matches_kernel || matches_cpu) && ev.plan->rows_per_pass >= bs.rows) {
+              budget_reason = bs.scope_label + " (stop_work=" + std::to_string(bs.stop_work) +
+                              ", est_ms=" + std::to_string(bs.estimated_single_call_ms) + ")";
               break;
             }
           }
@@ -1663,6 +1681,7 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
               {"order", int(ev.plan->order)},
               {"missing", bd.total.missing},
               {"vram_skipped_scope", vram_reason},
+              {"budget_skipped_scope", budget_reason},
           });
         }
       }
@@ -1883,6 +1902,16 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
     return wd;
   }();
 
+  nlohmann::json budget_skipped_j = nlohmann::json::array();
+  for (const auto& bs : cold_rep.scopes_skipped_for_budget) {
+    budget_skipped_j.push_back({{"scope", bs.scope_label},
+                                {"stop_work", bs.stop_work},
+                                {"last_measured_work", bs.last_measured_work},
+                                {"last_single_call_ms", bs.last_single_call_ms},
+                                {"estimated_single_call_ms", bs.estimated_single_call_ms},
+                                {"rows", bs.rows},
+                                {"context_pos", bs.context_pos}});
+  }
   const nlohmann::json facts = {
       {"model_name", opts.cache_id.model_id},
       {"model_path", model_path},
@@ -1941,6 +1970,8 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
         {"n_missing", int(cold_rep.missing_scopes.size())},
         {"n_vram_skipped", int(cold_rep.scopes_skipped_for_vram.size())},
         {"scopes_skipped_for_vram", cold_rep.scopes_skipped_for_vram},
+        {"n_budget_skipped", int(cold_rep.scopes_skipped_for_budget.size())},
+        {"scopes_skipped_for_budget", std::move(budget_skipped_j)},
         {"event_overhead_ms", cold_rep.event_overhead_ms},
         {"graph_capture_ms", plan::is_measured_fixed_cost(cold_speed.graph_capture_ms) ? cold_speed.graph_capture_ms.value : 0.0},
         {"stage_sum_checks", int(cold_rep.stage_sum_checks.size())},
@@ -2218,6 +2249,13 @@ int main(int argc, char** argv) {
     return model.layer_work(in);
   };
 
+  // Rule 11: only widths of admitted candidates are measured (Section 3 & 11b Rule 11).
+  int admitted_w_max = baked.shared_row_buffers;
+  for (const auto& c : candidates) {
+    admitted_w_max = std::max(admitted_w_max, c.rows_per_pass);
+  }
+  w_max = admitted_w_max;
+
   exec::TransferProbeSizes t_sizes;
   t_sizes.tiny_activation_bytes = 4096.0;
   t_sizes.single_expert_bytes = single_expert_bytes > 0 ? single_expert_bytes : (4.0 * 1024.0 * 1024.0);
@@ -2275,7 +2313,7 @@ int main(int argc, char** argv) {
     req.block_index = rep_block;
     req.rows = rows;
     req.context_pos = std::max(0, context_pos);
-    req.repeats = std::max(3, repeats);
+    req.repeats = (repeats == 2) ? 2 : std::max(3, repeats);
     req.force_round = (rows <= FLYX_MAX_ROWS) ? 1 : 0;
     req.fused = 1;
     const bool single_stage = (expected_stage_ids.size() == 1);

@@ -1174,6 +1174,124 @@ void test_one_stage_one_axis_and_per_model_cache() {
   }
 }
 
+void test_section_11b_rule11_budget_and_warmup() {
+  // Section 11b Rule 11:
+  // 1) Points of a scope are measured in strictly increasing work order.
+  // 2) < 0.5 s single call -> 1 warmup + 3 timed (repeats = 3).
+  // 3) >= 0.5 s single call -> previous point is warmup, 0 warmup + 2 timed (repeats = -2, sample_count = 2).
+  // 4) Stop rule: t_last * work / work_last > 1000 ms stops that scope and records scopes_skipped_for_budget.
+  // 5) Warm cache reload reuses sample_count=2 points and stops at the same stop_work without probing.
+  // 6) Stopped upper points are NOT extrapolated by TimeSource::stage_ms.
+  plan::BakedState baked;
+  baked.residency = {plan::LayerResidency{true, 0, 256}};
+  baked.layer_static = {plan::LayerStatic{16, 4, 0, 0, false, false, false, std::nullopt, std::nullopt, std::nullopt,
+                                          0.0}};
+  baked.shared_row_buffers = 16;
+  baked.cpu_threads = 4;
+
+  std::vector<plan::OffloadPlan> cands = {
+      plan::OffloadPlan{0, 16, interfaces::ColdExpertPath::cpu, interfaces::PrefillOrder::pass_by_pass, false},
+      plan::OffloadPlan{0, 64, interfaces::ColdExpertPath::cpu, interfaces::PrefillOrder::pass_by_pass, true},
+      plan::OffloadPlan{0, 256, interfaces::ColdExpertPath::cpu, interfaces::PrefillOrder::pass_by_pass, true},
+      plan::OffloadPlan{0, 512, interfaces::ColdExpertPath::cpu, interfaces::PrefillOrder::pass_by_pass, true},
+      plan::OffloadPlan{0, 1024, interfaces::ColdExpertPath::cpu, interfaces::PrefillOrder::pass_by_pass, true},
+  };
+  auto cpu_only_lw = [](int layer, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+    interfaces::LayerWork lw;
+    lw.layer_index = layer;
+    lw.rows = in.shape.rows;
+    lw.context_pos = in.shape.context_pos;
+    interfaces::LayerDims d = make_dims(1024);
+    d.n_experts = 16;
+    d.top_k = 4;
+    d.expert_inter = 1024;
+    interfaces::WorkStage s;
+    s.stage_id = "cpu_moe";
+    s.kernel = "cold_pool_dot";
+    s.device = interfaces::WorkStage::Device::cpu;
+    s.precision = FLYX_DT_GGML_IQ4_XS;
+    s.flops = 2.0 * double(in.shape.rows) * 4.0 * 1024.0 * 1024.0;
+    s.bytes = 0.0;
+    s.dims = d;
+    lw.stages.push_back(s);
+    return lw;
+  };
+  exec::TransferProbeSizes t_sizes;
+  exec::ResidencyProbeSizes r_sizes;
+  const auto sc = exec::collect_scopes_to_measure(baked, cands, cpu_only_lw, 1024, 64, plan::PassDtypes{}, t_sizes,
+                                                  r_sizes, /*measure_graph_capture=*/false);
+
+  std::vector<std::pair<int, int>> probed_calls;  // (rows, repeats_arg)
+  exec::StartupProbeOps ops = make_healthy_ops(nullptr, nullptr, nullptr, nullptr);
+  ops.measure_kernel = [&](const plan::KernelScope&, int rows, int, int repeats_arg, uint64_t) {
+    probed_calls.emplace_back(rows, repeats_arg);
+    exec::ProbePointResult r;
+    r.ok = true;
+    r.sample_count = std::max(2, repeats_arg);
+    // Single-call duration = 1.6 ms * rows:
+    // r<=256 (<410ms) -> <500ms (repeats=3), r=512 -> est 819.2ms >=500ms (repeats=2, sample=2),
+    // r=1024 -> est 1638.4ms > 1000ms -> STOP!
+    const double t = 1.6 * double(std::max(1, rows));
+    r.min_ms = t;
+    r.max_ms = t * 1.02;
+    return r;
+  };
+  const std::string cdir = (std::filesystem::temp_directory_path() / "flyx_startup_rule11_test").string();
+  std::error_code ec;
+  std::filesystem::remove_all(os::to_path(cdir), ec);
+
+  exec::StartupMeasurementOptions opts;
+  opts.repeats = 3;
+  opts.budget_ms = 60000.0;
+  opts.cache_dir = cdir;
+  opts.cache_id = {"gpu0", 16ull << 30, 8, 9, 64, "drv0", "cuda", "bld0", "rule11_model", "none"};
+
+  plan::SpeedTable sp1;
+  exec::StartupMeasurementReport rep1;
+  const bool ok1 = exec::run_startup_measurement(sc, ops, opts, &sp1, &rep1);
+  check(ok1, "Rule 11 cold startup succeeds cleanly when stopping at > 1s (" + rep1.refusal_reason + ")");
+  check(rep1.scopes_skipped_for_budget.size() == 1, "one scope recorded in scopes_skipped_for_budget");
+  if (!rep1.scopes_skipped_for_budget.empty()) {
+    const auto& sk = rep1.scopes_skipped_for_budget[0];
+    check(sk.rows == 1024 && sk.estimated_single_call_ms > 1000.0 && sk.stop_work > 0.0,
+          "Rule 11 stopped at rows=1024 with est > 1000ms and recorded stop_work");
+  }
+  bool saw_ordered = true;
+  bool saw_2_at_512 = false;
+  bool saw_1024_probed = false;
+  int prev_r = -1;
+  for (const auto& [r, rep_arg] : probed_calls) {
+    if (r < prev_r) saw_ordered = false;
+    prev_r = r;
+    if (r < 512) check(rep_arg == 3, "rows < 0.5s probed with 1+3 (repeats=3)");
+    if (r == 512) saw_2_at_512 = (rep_arg == 2);
+    if (r == 1024) saw_1024_probed = true;
+  }
+  check(saw_ordered, "Rule 11 probed points in strictly increasing work order");
+  check(saw_2_at_512, "Rule 11 >= 0.5s passed repeats=2 (0 warmup + 2 timed)");
+  check(!saw_1024_probed, "Rule 11 > 1.0s stopped without calling measure_kernel at rows=1024");
+
+  // Non-extrapolation check: r=512 prices, r=1024 refuses (unpriced upper tail).
+  const plan::TimeSource ts1(sp1, plan::BatchKind::single);
+  const plan::KernelScope ks = sc.kernels[0].scope;
+  const double w512 = sc.kernels[0].max_work_for(512, 0);
+  const double w1024 = sc.kernels[0].max_work_for(1024, 0);
+  check(ts1.stage_ms(ks, w512, 512, 0).ok, "measured sample_count=2 point at r=512 prices cleanly");
+  check(!ts1.stage_ms(ks, w1024, 1024, 0).ok, "budget-stopped r=1024 never extrapolates");
+
+  // Warm cache reload: 0 backend calls, same scopes_skipped_for_budget recorded!
+  probed_calls.clear();
+  plan::SpeedTable sp2;
+  exec::StartupMeasurementReport rep2;
+  const bool ok2 = exec::run_startup_measurement(sc, ops, opts, &sp2, &rep2);
+  check(ok2, "Rule 11 warm cache reload succeeds cleanly (" + rep2.refusal_reason + ")");
+  check(probed_calls.empty(), "warm cache reload reuses sample_count=2 points with 0 probes");
+  check(rep2.scopes_skipped_for_budget.size() == 1 && rep2.scopes_skipped_for_budget[0].rows == 1024,
+        "warm reload preserves scopes_skipped_for_budget at rows=1024");
+
+  std::filesystem::remove_all(os::to_path(cdir), ec);
+}
+
 }  // namespace
 
 int main() {
@@ -1183,5 +1301,6 @@ int main() {
   test_section_11b_rules();
   test_section5_r5_measurements_and_non_extrapolation();
   test_one_stage_one_axis_and_per_model_cache();
+  test_section_11b_rule11_budget_and_warmup();
   return flyx::test::finish("startup_measurement_test");
 }

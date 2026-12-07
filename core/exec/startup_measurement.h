@@ -373,11 +373,24 @@ struct ResidencyDeltaRecord {
   int sample_count = 0;
 };
 
+struct BudgetSkippedScope {
+  plan::KernelScope scope;
+  std::string scope_label;
+  double stop_work = 0.0;
+  double last_measured_work = 0.0;
+  double last_single_call_ms = 0.0;
+  double estimated_single_call_ms = 0.0;
+  int rows = 0;
+  int context_pos = 0;
+  bool operator==(const BudgetSkippedScope&) const = default;
+};
+
 struct StartupMeasurementReport {
   bool ok = false;
   std::string refusal_reason;
   std::vector<std::string> missing_scopes;
   std::vector<std::string> scopes_skipped_for_vram;
+  std::vector<BudgetSkippedScope> scopes_skipped_for_budget;
   std::vector<plan::SeriesContradiction> contradictions;
   std::vector<plan::MeasuredTimeDiff> measured_time_diffs;
   std::vector<StageSumCheckRecord> stage_sum_checks;

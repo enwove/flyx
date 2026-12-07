@@ -973,6 +973,157 @@ void non_power_of_two_exact_fused_widths_preserved() {
   g_free_vram = 5ull << 30;
 }
 
+void stay_and_loan_two_admission_rules() {
+  // Real-VRAM scenario (Section 3, 2026-12-06):
+  // - free_vram = 1.0 GiB after R0=8 load at w=128 (shared_row_buffers=128).
+  // - Steady stay (w=128, e=8, download=0, upload=0, return_bytes=0): fits_vram == true.
+  // - Steady wide candidate (w=1024 or 2048): workspace 1.5..3.0 GiB > free_vram (1.0 GiB) -> fits_vram == false.
+  // - Loan wide candidate (borrow_target="loan", e=4 or e=0): shrinks first, freeing 4 GiB (e=4) or 8 GiB (e=0):
+  //   - At w=1024, ws=1.5 GiB, e=4 frees 4 GiB, return_fence=2 GiB:
+  //     pre_shrink=0 <= 1.0 GiB, peak=1.5+2.0=3.5 GiB <= 1.0+4.0=5.0 GiB -> LOAN ADMITTED (even though fits_vram is false!).
+  //   - At w=4096, ws=6.0 GiB, e=0 frees 8 GiB, return_fence=4 GiB:
+  //     peak=6.0+4.0=10.0 GiB > 1.0+8.0=9.0 GiB -> DROPPED by fence!
+  //   - Return bill (loan -> start_id) has upload_bytes = 4 GiB (> live free_vram 1.0 GiB before ws freed),
+  //     so rb.fits_vram(1.0 GiB) is FALSE, yet loan enumerates because return leg is fenced in outward peak.
+  const uint64_t free_vram = 1ull << 30;
+  const std::string start_id = start_cand_id();
+  plan::MemoryTable::Backend be;
+  be.resource_snapshot = [free_vram]() -> std::optional<plan::MemoryTable::AvailableMemory> {
+    plan::MemoryTable::AvailableMemory s;
+    s.free_vram = free_vram;
+    s.pinned_host_budget = 32ull << 30;
+    s.pageable_host_budget = 32ull << 30;
+    s.total_host_budget = 64ull << 30;
+    return s;
+  };
+  be.main_model_memory = [](const plan::QuoteRequest& req) -> std::optional<plan::MemoryTable::MainModelMemory> {
+    plan::MemoryTable::MainModelMemory m;
+    m.device_bytes = (req.gpu_experts_per_layer >= 8 ? 10ull : req.gpu_experts_per_layer >= 4 ? 6ull : 2ull) << 30;
+    return m;
+  };
+  be.seq_size = [](const plan::QuoteRequest&) -> std::optional<flyx_seq_size> {
+    flyx_seq_size s{};
+    s.device = 512ull << 20;
+    s.device_positions = 2048;
+    return s;
+  };
+  be.workspace_quote = [](const plan::QuoteRequest& req) -> std::optional<uint64_t> {
+    if (req.rows_per_pass == 128) return 256ull << 20;
+    if (req.rows_per_pass == 1024) return 1536ull << 20;  // 1.5 GiB > 1.0 GiB free_vram
+    if (req.rows_per_pass == 4096) return 6ull << 30;     // 6.0 GiB
+    return uint64_t(req.rows_per_pass) * (2ull << 20);
+  };
+  be.move_bytes = [](const plan::QuoteRequest& req) {
+    if (req.gpu_experts_per_layer == 8 && req.rows_per_pass == 128) {
+      // If coming back from a loan, reload = (8 - from) GiB; wait: check current_candidate_id
+      if (req.current_candidate_id && req.current_candidate_id->find("/E4/") != std::string::npos) {
+        return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0ull, 4ull << 30};
+      }
+      if (req.current_candidate_id && req.current_candidate_id->find("/E0/") != std::string::npos) {
+        return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0ull, 8ull << 30};
+      }
+      return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0ull, 0ull};
+    }
+    const uint64_t evict = uint64_t(8 - req.gpu_experts_per_layer) << 30;
+    return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{evict, 0ull};
+  };
+
+  auto issue_all = [&](bool with_loan_returns) {
+    plan::MemoryTable tbl(be, eight_experts());
+    plan::MemorySizeCalculator shape;
+    shape.moe_visits = 4;
+    shape.topk = 2;
+    shape.experts = 8;
+    shape.expert_bytes = 1e6;
+    TestMT::set_size_calculator(tbl, shape);
+    flyx_seq_layout lay{8192, 2048, FLYX_KV_AUTO, 2, 0, 0};
+    std::string err;
+
+    auto mk = [&](int e, int r, std::optional<std::string> borrow, std::optional<uint64_t> ret_fence,
+                  std::optional<std::string> prior) {
+      plan::QuoteRequest req;
+      req.layout = lay;
+      req.gpu_layers = 1;
+      req.gpu_experts_per_layer = e;
+      req.rows_per_pass = r;
+      req.order = interfaces::PrefillOrder::pass_by_pass;
+      req.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+      req.committed_sessions = 1;
+      req.borrow_target = std::move(borrow);
+      req.return_bytes = ret_fence;
+      req.current_candidate_id = std::move(prior);
+      req.source_layout = lay;
+      return req;
+    };
+
+    // 1. Stay at w=128, e=8.
+    check(tbl.memory_needed(mk(8, 128, std::nullopt, std::nullopt, start_id), &err).has_value(), "stay quotes: " + err);
+    // 2. Non-borrow wide candidate e=4, w=1024 (fits_vram must reject!).
+    check(tbl.memory_needed(mk(4, 1024, std::nullopt, 2ull << 30, start_id), &err).has_value(),
+          "steady wide quotes: " + err);
+    // 3. Loan e=4 at w=1024 (return_fence=2 GiB): fits ordered peak (1.5+2.0 <= 1.0+4.0).
+    auto l4 = tbl.memory_needed(mk(4, 1024, "loan", 2ull << 30, start_id), &err);
+    check(l4.has_value(), "loan e=4 w=1024 quotes: " + err);
+    // 4. Loan e=0 at w=4096 (return_fence=4 GiB): 6.0+4.0 = 10.0 GiB > 1.0+8.0 = 9.0 GiB -> refused by ordered peak!
+    auto l0 = tbl.memory_needed(mk(0, 4096, "loan", 4ull << 30, start_id), &err);
+    check(l0.has_value(), "loan e=0 w=4096 quotes: " + err);
+    // 5. Loan e=8 (not < R0=8) must NEVER be admitted as loan even if borrow_target is set.
+    check(tbl.memory_needed(mk(8, 1024, "loan", 0ull, start_id), &err).has_value(), "loan e=8 quotes: " + err);
+    if (with_loan_returns) {
+      if (l4) {
+        check(tbl.memory_needed(mk(8, 128, std::nullopt, std::nullopt, l4->candidates[0].candidate_id), &err).has_value(),
+              "loan e=4 return quotes: " + err);
+      }
+      if (l0) {
+        check(tbl.memory_needed(mk(8, 128, std::nullopt, std::nullopt, l0->candidates[0].candidate_id), &err).has_value(),
+              "loan e=0 return quotes: " + err);
+      }
+    }
+    return tbl;
+  };
+
+  plan::BakedState bk = baked();
+  bk.shared_row_buffers = 128;
+
+  // Case A: end == start, loan return exists -> stay(w=128,e=8) + loan(w=1024,e=4); w=4096 dropped by fence!
+  {
+    plan::MemoryTable tbl = issue_all(/*with_loan_returns=*/true);
+    std::string err;
+    auto qs = plan::CandidateSource::enumerate(bk, tbl, &err);
+    const auto* c128 = find_q(qs, 128, interfaces::PrefillOrder::pass_by_pass, interfaces::ColdExpertPath::gpu_reads_ram);
+    const auto* c1024 = find_q(qs, 1024, interfaces::PrefillOrder::pass_by_pass, interfaces::ColdExpertPath::gpu_reads_ram);
+    const auto* c4096 = find_q(qs, 4096, interfaces::PrefillOrder::pass_by_pass, interfaces::ColdExpertPath::gpu_reads_ram);
+    check(c128 && c128->plan.experts_per_layer == 8 && c128->evict_bytes == 0,
+          "stay admitted at w=128 e=8 (" + err + ")");
+    check(c1024 && c1024->plan.experts_per_layer == 4 && c1024->evict_bytes == (4ull << 30) &&
+              c1024->return_reload_bytes == (4ull << 30),
+          "loan admitted at w=1024 e=4 with ordered peak + oversized return quote accepted");
+    check(!c4096, "loan at w=4096 dropped because workspace + return fence exceeds free_vram + download");
+  }
+
+  // Case B: missing loan return quote -> loan refused (stay still enumerates).
+  {
+    plan::MemoryTable tbl = issue_all(/*with_loan_returns=*/false);
+    std::string err;
+    auto qs = plan::CandidateSource::enumerate(bk, tbl, &err);
+    const auto* c1024 = find_q(qs, 1024, interfaces::PrefillOrder::pass_by_pass, interfaces::ColdExpertPath::gpu_reads_ram);
+    check(!c1024, "loan without exact return quote is refused");
+  }
+
+  // Case C: end != start -> loan refused even with borrow-tagged bill & return bill.
+  {
+    plan::MemoryTable tbl = issue_all(/*with_loan_returns=*/true);
+    plan::BakedState bk_diff_end = bk;
+    bk_diff_end.end_candidate_id = plan::format_candidate_id(
+        1, 6, 2048, 0, 0, interfaces::PrefillOrder::pass_by_pass, interfaces::ColdExpertPath::gpu_reads_ram,
+        std::nullopt, 128);
+    std::string err;
+    auto qs = plan::CandidateSource::enumerate(bk_diff_end, tbl, &err);
+    const auto* c1024 = find_q(qs, 1024, interfaces::PrefillOrder::pass_by_pass, interfaces::ColdExpertPath::gpu_reads_ram);
+    check(!c1024, "loan refused when end_candidate_id != start_candidate_id");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -984,5 +1135,6 @@ int main() {
   loaded_stay_admission_and_per_layer_quoted_candidate_handoff();
   exact_l2_quote_binding_and_no_host_kv_broadcast();
   non_power_of_two_exact_fused_widths_preserved();
+  stay_and_loan_two_admission_rules();
   return flyx::test::finish("candidate_source_test");
 }

@@ -4151,7 +4151,8 @@ int main() {
       check(qb4.has_value(), "Blocking 4: shrink probe quotes (" + qerr + ")");
       if (qb4) {
         const auto& c = qb4->candidates[0];
-        std::string cerr, aerr;
+        std::string cerr, aerr, perr;
+        const bool p_ok = plan::MemoryTable::ordered_device_peak_fits(c, 60ull, std::nullopt, std::nullopt, &perr);
         const bool c_ok = tbl_b4.check_plan(c.quote_version, c.quote_id, [] { return true; }, &cerr);
         bool moved = false;
         const bool a_ok = tbl_b4.apply_plan(c.quote_version, c.quote_id, [] { return true; },
@@ -4160,10 +4161,10 @@ int main() {
                                               return true;
                                             },
                                             &aerr);
-        check(c_ok == expect_pass && a_ok == expect_pass && moved == expect_pass,
-              std::string("Blocking 4 (ws=") + std::to_string(ws_bytes) + "): check_plan & apply_plan " +
+        check(p_ok == expect_pass && c_ok == expect_pass && a_ok == expect_pass && moved == expect_pass,
+              std::string("Blocking 4 (ws=") + std::to_string(ws_bytes) + "): ordered_device_peak_fits, check_plan & apply_plan " +
                   (expect_pass ? "admit 80+60<=60+100" : "refuse 120+60>60+100") +
-                  " (c=" + cerr + ", a=" + aerr + ")");
+                  " (p=" + perr + ", c=" + cerr + ", a=" + aerr + ")");
       }
     }
 

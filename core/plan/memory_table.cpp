@@ -358,10 +358,10 @@ uint64_t sat_add_u64_local(uint64_t a, uint64_t b) {
   return a > UINT64_MAX - b ? UINT64_MAX : a + b;
 }
 
-bool ordered_device_peak_fits(const MemoryNeeded::CandidateQuote& q,
-                              const MemoryNeeded::CandidateQuote::MemoryToReserve& need,
-                              uint64_t vram_free, uint64_t fence, bool is_settle,
-                              bool include_fence, std::string* refuse_reason) {
+bool ordered_device_peak_fits_detail(const MemoryNeeded::CandidateQuote& q,
+                                     const MemoryNeeded::CandidateQuote::MemoryToReserve& need,
+                                     uint64_t vram_free, uint64_t fence, bool is_settle,
+                                     bool include_fence, std::string* refuse_reason) {
   auto refuse = [&](const std::string& msg) {
     if (refuse_reason) *refuse_reason = msg;
     return false;
@@ -414,6 +414,18 @@ bool ordered_device_peak_fits(const MemoryNeeded::CandidateQuote& q,
 }
 
 }  // namespace
+
+bool MemoryTable::ordered_device_peak_fits(const MemoryNeeded::CandidateQuote& quote, uint64_t free_vram,
+                                           std::optional<uint64_t> return_fence_override,
+                                           std::optional<int> override_sessions,
+                                           std::string* refuse_reason) {
+  const auto need = quote.memory_to_reserve(refuse_reason, override_sessions);
+  if (!need) return false;
+  const uint64_t fence =
+      return_fence_override.has_value() ? std::max(*return_fence_override, need->return_fence) : need->return_fence;
+  return ordered_device_peak_fits_detail(quote, *need, free_vram, fence, /*is_settle=*/false,
+                                         /*include_fence=*/true, refuse_reason);
+}
 
 int new_planner_max_prefill_rows(int backend_max_rows, int fit_ctx, int base_rows, int align_rows) {
   const int backend_cap = backend_max_rows > 0 ? backend_max_rows : INT32_MAX;
@@ -942,8 +954,8 @@ std::optional<MemoryNeeded::CandidateQuote> MemoryTable::read_issued_quote_check
     const auto need = stored.memory_to_reserve(&adm_reason);
     if (!need) return refuse(adm_reason);
     std::string peak_err;
-    if (!ordered_device_peak_fits(stored, *need, snap_after->free_vram, 0, /*is_settle=*/false,
-                                  /*include_fence=*/false, &peak_err)) {
+    if (!ordered_device_peak_fits_detail(stored, *need, snap_after->free_vram, 0, /*is_settle=*/false,
+                                         /*include_fence=*/false, &peak_err)) {
       return refuse(peak_err);
     }
   }
@@ -1054,7 +1066,7 @@ std::optional<MemoryNeeded::CandidateQuote> MemoryTable::validated_plan_for_appl
       return refuse_quote("no return space fenced: nothing to settle");
     }
     std::string peak_err;
-    if (!ordered_device_peak_fits(*resolved, *need, vram_free, fence, is_settle, /*include_fence=*/true, &peak_err)) {
+    if (!ordered_device_peak_fits_detail(*resolved, *need, vram_free, fence, is_settle, /*include_fence=*/true, &peak_err)) {
       return refuse_quote(peak_err);
     }
   }

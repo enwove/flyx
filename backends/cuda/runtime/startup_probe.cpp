@@ -633,7 +633,9 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
   }
   const int R = req->rows;
   const int ctx = req->context_pos;
-  const int n = std::max<int>(3, req->repeats);
+  // Rule 11 (>= 0.5 s): repeats == 2 (or < 0) encodes no-warmup 0 + 2 timed runs (Rule 9).
+  const bool no_warmup = (req->repeats == 2 || req->repeats < 0);
+  const int n = no_warmup ? std::max<int>(2, req->repeats < 0 ? -req->repeats : req->repeats) : std::max<int>(3, req->repeats);
   const bool is_fused_batch = (req->force_round == 2) && (R <= FLYX_MAX_ROWS);
   const bool is_round = (req->force_round != 0) && (R <= FLYX_MAX_ROWS);
   const int moe_switch = query_moe_switch_rows(m);
@@ -907,7 +909,10 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
     };
 
     collector.preallocate(16);
-    const int n_warm = (R <= 64) ? 2 : 1;
+    // Warm up at least twice for small rows (cold CUDA kernel/pool dispatch) and
+    // once for large rows, except Rule 11 (>= 0.5 s) where negative repeats
+    // signals that the preceding point of the same scope already warmed it up.
+    const int n_warm = no_warmup ? 0 : ((R <= 64) ? 2 : 1);
     for (int w = 0; w < n_warm; ++w) {
       if (w + 1 == n_warm) {
         collector.reset();
@@ -1056,7 +1061,9 @@ int startup_measure_cpu_moe(flyx_bmodel* m, int32_t block_index, int32_t rows, i
     return fail(out->error);
   }
   const int thr = std::clamp(cpu_threads > 0 ? cpu_threads : default_cpu_moe_threads(m), 1, 64);
-  const int n = std::max<int>(3, repeats);
+  // Rule 11 (>= 0.5 s): repeats == 2 (or < 0) encodes no-warmup 0 + 2 timed runs (Rule 9).
+  const bool no_warmup = (repeats == 2 || repeats < 0);
+  const int n = no_warmup ? std::max<int>(2, repeats < 0 ? -repeats : repeats) : std::max<int>(3, repeats);
   const CpuIsa isa = cold_fast_isa();
 
   try {
@@ -1177,7 +1184,7 @@ int startup_measure_cpu_moe(flyx_bmodel* m, int32_t block_index, int32_t rows, i
         cold_visit(pool, visit);
       };
 
-      run_one();  // 1 warmup
+      if (!no_warmup) run_one();  // 1 warmup (skipped under Rule 11 >= 0.5 s)
       double min_ms = std::numeric_limits<double>::infinity();
       double max_ms = 0.0;
       for (int rep = 0; rep < n; ++rep) {
@@ -1354,7 +1361,7 @@ int startup_measure_cpu_moe(flyx_bmodel* m, int32_t block_index, int32_t rows, i
       });
     };
 
-    run_split_visit();  // 1 warmup
+    if (!no_warmup) run_split_visit();  // 1 warmup (skipped under Rule 11 >= 0.5 s)
     double min_ms = std::numeric_limits<double>::infinity();
     double max_ms = 0.0;
     for (int rep = 0; rep < n; ++rep) {

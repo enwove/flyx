@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <utility>
 #include <vector>
@@ -11,6 +12,16 @@
 namespace flyx::plan {
 
 namespace {
+
+int start_resident_experts(const std::string& start_id, const BakedState& baked) {
+  int l = 0, e = 0, d = 0, h = 0, s = 0, n = 0;
+  if (std::sscanf(start_id.c_str(), "L%d/E%d/D%d/H%d/S%d%n", &l, &e, &d, &h, &s, &n) == 5 && n > 0 && e >= 0) {
+    return e;
+  }
+  int max_e = 0;
+  for (const auto& r : baked.residency) max_e = std::max(max_e, r.resident_experts);
+  return max_e;
+}
 
 }  // namespace
 
@@ -37,58 +48,59 @@ std::vector<QuotedCandidate> CandidateSource::enumerate(const BakedState& baked,
   if (!snap.has_value()) return refuse("unknown free VRAM: no resource snapshot cached");
   const uint64_t free_vram = snap->free_vram;
 
-  // Steady-state residencies only: borrow targets are transient loans and
-  // pre-open quotes are admission variants. Shadow tables mark bills
-  // shadow_only (which only bars apply_plan/settle, never enumeration).
-  std::vector<MemoryNeeded::CandidateQuote> all_bills;
+  // Two kinds of candidate (section 3):
+  // - stay / steady-state: non-borrow bills admitted by fits_vram;
+  // - loan: borrow-tagged outward bills with e < R0 and end == start, admitted
+  //   by MemoryTable::ordered_device_peak_fits (return fence included).
+  // pre_open quotes are admission variants and are always skipped here.
+  const int start_experts = start_resident_experts(start_id, baked);
+  std::vector<MemoryNeeded::CandidateQuote> steady_bills;
   std::vector<MemoryNeeded::CandidateQuote> outward_bills;
+  bool any_issued_non_preopen = false;
   for (const auto& b : table.issued_bills()) {
-    if (b.borrow_target.has_value() || b.pre_open) continue;
-    all_bills.push_back(b);
+    if (b.pre_open) continue;
+    any_issued_non_preopen = true;
+    if (!b.borrow_target.has_value()) {
+      steady_bills.push_back(b);
+    }
     // Exact outward edge binding: prior_candidate_id MUST match start_id.
     if (b.prior_candidate_id.has_value() && *b.prior_candidate_id == start_id) {
       outward_bills.push_back(b);
     }
   }
-  if (all_bills.empty()) return refuse("no authoritative steady-state bills issued");
+  if (!any_issued_non_preopen) return refuse("no authoritative bills issued");
   if (outward_bills.empty()) {
     return refuse("no outward L2 bills bound to start_candidate_id (" + start_id + ")");
   }
 
-  // Use L2's shared admission rule: cold opens check device_admission + return_fence;
-  // loaded stays check incremental delta (0) + return_fence; post-open transitions
-  // check incremental upload + new workspace + session growth + return_fence.
-  auto fits = [&](const MemoryNeeded::CandidateQuote& b) { return b.fits_vram(free_vram); };
+  bool any_loan_end_mismatch = false;
+  auto fits = [&](const MemoryNeeded::CandidateQuote& b) -> bool {
+    if (!b.borrow_target.has_value()) {
+      return b.fits_vram(free_vram);
+    }
+    if (b.gpu_experts_per_layer >= start_experts) return false;
+    if (end_id != start_id) {
+      any_loan_end_mismatch = true;
+      return false;
+    }
+    return MemoryTable::ordered_device_peak_fits(b, free_vram);
+  };
   auto is_stay_bill = [&](const MemoryNeeded::CandidateQuote& b) {
-    return b.prior_candidate_id.has_value() && *b.prior_candidate_id == start_id && b.candidate_id == start_id;
+    return !b.borrow_target.has_value() && b.prior_candidate_id.has_value() &&
+           *b.prior_candidate_id == start_id && b.candidate_id == start_id;
   };
 
-  // w_max: the largest width whose row buffers fit with every routed expert
-  // evicted (or over all fitting outward bills when no 0-expert bill fits, e.g.
-  // a loaded stay whose incremental VRAM delta is 0).
-  bool has_zero_expert_bill = false;
-  for (const auto& b : outward_bills) {
-    if (b.gpu_experts_per_layer == 0) {
-      has_zero_expert_bill = true;
-      break;
-    }
-  }
+  // w_max: the largest width over all admitted outward bills (stay, steady, or loan).
   int w_max = 0;
   for (const auto& b : outward_bills) {
-    if (!b.workspace_quoted || !fits(b)) continue;
-    if (!has_zero_expert_bill || b.gpu_experts_per_layer == 0 || is_stay_bill(b)) {
+    if (b.workspace_quoted && fits(b)) {
       w_max = std::max(w_max, b.rows_per_pass);
-    }
-  }
-  if (w_max <= 0) {
-    for (const auto& b : outward_bills) {
-      if (b.workspace_quoted && fits(b)) w_max = std::max(w_max, b.rows_per_pass);
     }
   }
   if (w_max <= 0) return refuse("no evicted or stay width fits: workspace plus reserved state exceed free VRAM");
 
   // Width grid W = {1, 2, 4, ..., w_max} over quoted outward widths, plus any
-  // fitting loaded-stay width, PLUS every fitting outward width in
+  // admitted stay or loan width, PLUS every fitting outward width in
   // [1, FLYX_MAX_ROWS] so non-power-of-two exact fused_decode launch widths
   // (e.g. 3, 5, 6, 7, 9..15) are never dropped before fused pricing.
   std::vector<int> widths;
@@ -97,7 +109,7 @@ std::vector<QuotedCandidate> CandidateSource::enumerate(const BakedState& baked,
   for (const auto& b : outward_bills) {
     if (!b.workspace_quoted || !fits(b)) continue;
     const bool keep_exact_fused_width = (b.rows_per_pass >= 1 && b.rows_per_pass <= FLYX_MAX_ROWS);
-    if (is_stay_bill(b) || keep_exact_fused_width) {
+    if (is_stay_bill(b) || b.borrow_target.has_value() || keep_exact_fused_width) {
       if (std::find(widths.begin(), widths.end(), b.rows_per_pass) == widths.end()) {
         widths.push_back(b.rows_per_pass);
       }
@@ -139,7 +151,11 @@ std::vector<QuotedCandidate> CandidateSource::enumerate(const BakedState& baked,
         if (b.rows_per_pass != w || b.order != axis.order || b.cold_path != axis.cold_path) continue;
         if (!b.workspace_quoted) continue;
         if (!fits(b)) continue;
-        if (!best || b.gpu_experts_per_layer > best->gpu_experts_per_layer) best = &b;
+        if (!best || b.gpu_experts_per_layer > best->gpu_experts_per_layer ||
+            (b.gpu_experts_per_layer == best->gpu_experts_per_layer && best->borrow_target.has_value() &&
+             !b.borrow_target.has_value())) {
+          best = &b;
+        }
       }
       if (!best) continue;  // even zero resident experts do not fit: w dropped on this axis
       if (!best->download_bytes.has_value() || !best->upload_bytes.has_value()) {
@@ -182,11 +198,12 @@ std::vector<QuotedCandidate> CandidateSource::enumerate(const BakedState& baked,
         q.return_invalidates_graph = false;
         q.return_plan = baked.return_graph_plan.has_value() ? baked.return_graph_plan : std::optional<OffloadPlan>(q.plan);
       } else {
+        const bool is_loan = best->borrow_target.has_value();
         const MemoryNeeded::CandidateQuote* ret_bill = nullptr;
-        for (const auto& rb : all_bills) {
+        for (const auto& rb : steady_bills) {
           if (rb.candidate_id == end_id && rb.prior_candidate_id.has_value() &&
               *rb.prior_candidate_id == best->candidate_id && rb.download_bytes.has_value() &&
-              rb.upload_bytes.has_value() && rb.fits_vram(free_vram)) {
+              rb.upload_bytes.has_value() && (is_loan || rb.fits_vram(free_vram))) {
             ret_bill = &rb;
             break;
           }
@@ -314,6 +331,9 @@ std::vector<QuotedCandidate> CandidateSource::enumerate(const BakedState& baked,
     }
     if (any_missing_return_quote) {
       return refuse("missing exact L2 return quote to end_candidate_id (" + end_id + ")");
+    }
+    if (any_loan_end_mismatch) {
+      return refuse("loan candidates require end_candidate_id == start_candidate_id");
     }
     return refuse(any_unquoted_move ? "unquoted move bytes: download_bytes or upload_bytes missing"
                                     : "no width fits any resident count");

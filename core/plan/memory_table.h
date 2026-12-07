@@ -580,6 +580,14 @@ class MemoryTable {
       std::optional<uint64_t> live_pinned_free = std::nullopt,
       std::optional<uint64_t> live_pageable_free = std::nullopt,
       std::optional<int> override_sessions = std::nullopt) const;
+  // Ordered device-peak admission check with the return fence included (exact
+  // same peak rule check_plan / apply_plan enforce). Does not run barrier or
+  // live backend re-quote; safe for backend-free CandidateSource loan checks.
+  static bool ordered_device_peak_fits(
+      const MemoryNeeded::CandidateQuote& quote, uint64_t free_vram,
+      std::optional<uint64_t> return_fence_override = std::nullopt,
+      std::optional<int> override_sessions = std::nullopt,
+      std::string* refuse_reason = nullptr);
 
  private:
   friend struct MemoryTableTestAccess;

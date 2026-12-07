@@ -99,9 +99,9 @@ const interfaces::WorkStage* find_matching_stage(const std::vector<interfaces::W
   return nullptr;
 }
 
-bool has_kernel_point(const std::vector<plan::LogicalMeasurementSeries>& index, plan::BatchKind batch,
-                      const plan::KernelScope& scope, bool depends_on_context, int rows, int context_pos,
-                      int min_samples, double expected_work = 0.0) {
+std::optional<std::pair<double, double>> find_kernel_point_stats(
+    const std::vector<plan::LogicalMeasurementSeries>& index, plan::BatchKind batch, const plan::KernelScope& scope,
+    bool depends_on_context, int rows, int context_pos, int min_samples, double expected_work = 0.0) {
   for (const auto& ls : index) {
     if (ls.batch != batch || ls.varies == plan::MeasurementSeries::Varies::bytes) continue;
     const plan::KernelScope s{ls.kernel, ls.dims, ls.device, ls.precision, ls.cpu_threads};
@@ -117,13 +117,25 @@ bool has_kernel_point(const std::vector<plan::LogicalMeasurementSeries>& index, 
       if (p.sample_count < min_samples) continue;
       if (expected_work > 0.0 && !near_val(p.work, expected_work)) continue;
       if (depends_on_context) {
-        if (p.rows == rows && p.context_length == context_pos) return true;
+        if (p.rows == rows && p.context_length == context_pos) {
+          return std::pair<double, double>{p.work > 0.0 ? p.work : expected_work, p.min_ms};
+        }
       } else {
-        if (p.rows == rows && p.context_pos == 0) return true;
+        if (p.rows == rows && p.context_pos == 0) {
+          return std::pair<double, double>{p.work > 0.0 ? p.work : expected_work, p.min_ms};
+        }
       }
     }
   }
-  return false;
+  return std::nullopt;
+}
+
+bool has_kernel_point(const std::vector<plan::LogicalMeasurementSeries>& index, plan::BatchKind batch,
+                      const plan::KernelScope& scope, bool depends_on_context, int rows, int context_pos,
+                      int min_samples, double expected_work = 0.0) {
+  return find_kernel_point_stats(index, batch, scope, depends_on_context, rows, context_pos, min_samples,
+                                 expected_work)
+      .has_value();
 }
 
 bool has_kernel_work_point(const std::vector<plan::LogicalMeasurementSeries>& index, plan::BatchKind batch,
@@ -1363,8 +1375,9 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
         return r;
       }
       flyx_startup_point_result out{};
-      if (api->startup_measure_cpu_moe(bm_for_residency, -1, rows, scope.cpu_threads, std::max(3, repeats), &out) !=
-              0 ||
+      // Rule 11 (>= 0.5 s): repeats == 2 signals no-warmup 0 + 2 timed runs (Rule 9).
+      const int32_t abi_repeats = (repeats == 2) ? 2 : std::max(3, repeats);
+      if (api->startup_measure_cpu_moe(bm_for_residency, -1, rows, scope.cpu_threads, abi_repeats, &out) != 0 ||
           !out.ok) {
         r.vram_skipped = out.vram_skipped != 0;
         r.error = out.error[0] ? out.error : (api->last_error ? api->last_error() : "startup_measure_cpu_moe failed");
@@ -1468,7 +1481,8 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
       req.block_index = rep_block;
       req.rows = rows;
       req.context_pos = std::max(0, context_pos);
-      req.repeats = std::max(3, repeats);
+      // Rule 11 (>= 0.5 s): repeats == 2 signals no-warmup 0 + 2 timed runs (Rule 9).
+      req.repeats = (repeats == 2) ? 2 : std::max(3, repeats);
       req.force_round = force_round;
       req.fused = 1;
       const bool single_stage = (expected_stage_ids.size() == 1);
@@ -1583,6 +1597,37 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
   std::vector<plan::BatchKind> batch_kinds{plan::BatchKind::single};
   if (opts.measure_fused_decode) batch_kinds.push_back(plan::BatchKind::fused_decode);
 
+  // Rule 11 helpers: per-series stop rule (> 1.0 s) and adaptive warm-up (>= 0.5 s).
+  struct ScopeBudgetState {
+    bool has_last = false;
+    bool last_measured_live = false;
+    double last_work = 0.0;
+    double last_min_ms = 0.0;
+    bool stopped = false;
+    double stop_work = 0.0;
+  };
+  auto record_budget_skip = [&](const plan::KernelScope& sc, const std::string& label, double stop_w, double last_w,
+                                double last_ms, double est_ms, int r, int ctx) {
+    for (const auto& existing : report->scopes_skipped_for_budget) {
+      if (existing.scope == sc && existing.rows == r && existing.context_pos == ctx) return;
+    }
+    report->scopes_skipped_for_budget.push_back(
+        BudgetSkippedScope{sc, label, stop_w, last_w, last_ms, est_ms, r, ctx});
+  };
+  auto entry_point_work = [&](const ScopesToMeasure::KernelEntry& ke, int r, int ctx) -> double {
+    std::vector<ScopesToMeasure::KernelEntry::Alias> aliases = ke.aliases;
+    if (aliases.empty()) aliases.push_back({ke.scope.dims, ke.point_works});
+    double best = 0.0;
+    for (const auto& al : aliases) {
+      plan::KernelScope ks_a = ke.scope;
+      ks_a.dims = al.dims;
+      const double exact_w = al.max_work_for(r, ctx);
+      const double pt_w = exact_w > 0.0 ? exact_w : probe_work_coord(ks_a, ke.depends_on_context, r, ctx);
+      if (pt_w > best) best = pt_w;
+    }
+    return best;
+  };
+
   for (const plan::BatchKind target_batch : batch_kinds) {
     const int row_cap = (target_batch == plan::BatchKind::fused_decode) ? FLYX_MAX_ROWS : std::numeric_limits<int>::max();
     const plan::WorkPhase ms_phase =
@@ -1660,20 +1705,26 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
               report->signature_classes.end()) {
         report->signature_classes.push_back(gk);
       }
-      const std::vector<int> ctxs = bg.depends_on_context ? scopes.context_points : std::vector<int>{0};
+      std::vector<int> ctxs = bg.depends_on_context ? scopes.context_points : std::vector<int>{0};
+      std::sort(ctxs.begin(), ctxs.end());
       // Collect per-entry points across (r, ctx) before inserting into SpeedTable.
       std::vector<std::vector<std::vector<plan::MeasurementSeries::Point>>> per_entry_alias_pts(bg.indices.size());
+      std::vector<std::vector<ScopeBudgetState>> bg_budget(bg.indices.size());
       for (size_t gi = 0; gi < bg.indices.size(); ++gi) {
         const auto& ke = scopes.kernels[bg.indices[gi]];
         const size_t n_al = std::max<size_t>(1, ke.aliases.size());
         per_entry_alias_pts[gi].resize(n_al);
+        bg_budget[gi].resize(ke.depends_on_context ? std::max<size_t>(1, bg.rows.size()) : 1);
       }
 
       for (int ctx : ctxs) {
-        for (int r : bg.rows) {
+        for (size_t ri = 0; ri < bg.rows.size(); ++ri) {
+          const int r = bg.rows[ri];
           std::vector<size_t> active_gi;
           std::vector<std::string> active_stage_ids;
           bool any_missing = false;
+          bool any_slow_call = false;
+          bool all_slow_warmed = true;
           for (size_t gi = 0; gi < bg.indices.size(); ++gi) {
             const auto& ke = scopes.kernels[bg.indices[gi]];
             const auto& kr = ke.rows.empty() ? scopes.rows : ke.rows;
@@ -1683,25 +1734,55 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
                 std::find(ke.context_points.begin(), ke.context_points.end(), ctx) == ke.context_points.end()) {
               continue;
             }
-            active_gi.push_back(gi);
-            active_stage_ids.push_back(ke.stage_id);
+            const int pt_ctx = ke.depends_on_context ? ctx : 0;
+            ScopeBudgetState& bstate = bg_budget[gi][ke.depends_on_context ? ri : 0];
+            if (bstate.stopped) continue;
+            const double pt_w = entry_point_work(ke, r, pt_ctx);
+            const bool can_estimate = bstate.has_last && bstate.last_work > 0.0 && bstate.last_min_ms >= 20.0 &&
+                                      pt_w > 0.0;
+            const double est_ms = can_estimate ? (bstate.last_min_ms * (pt_w / bstate.last_work)) : 0.0;
+            const bool est_slow = bstate.has_last && bstate.last_work > 0.0 &&
+                                  (bstate.last_min_ms >= 500.0 || (can_estimate && est_ms >= 500.0));
+            const int cache_min_samples = est_slow ? 2 : repeats;
             std::vector<ScopesToMeasure::KernelEntry::Alias> aliases = ke.aliases;
             if (aliases.empty()) aliases.push_back({ke.scope.dims, ke.point_works});
+            bool gi_missing = false;
+            double cached_min_ms = 0.0;
             for (const auto& al : aliases) {
               plan::KernelScope s = ke.scope;
               s.dims = al.dims;
-              const double exp_w = al.max_work_for(r, ke.depends_on_context ? ctx : 0);
-              if (!has_kernel_point(index, target_batch, s, ke.depends_on_context, r,
-                                    ke.depends_on_context ? ctx : 0, repeats, exp_w)) {
-                any_missing = true;
+              const double exp_w = al.max_work_for(r, pt_ctx);
+              const auto stats =
+                  find_kernel_point_stats(index, target_batch, s, ke.depends_on_context, r, pt_ctx, cache_min_samples,
+                                          exp_w);
+              if (!stats) {
+                gi_missing = true;
+                break;
               }
+              cached_min_ms = (cached_min_ms <= 0.0) ? stats->second : std::min(cached_min_ms, stats->second);
             }
+            if (!gi_missing) {
+              bstate.has_last = true;
+              bstate.last_measured_live = false;
+              bstate.last_work = pt_w;
+              bstate.last_min_ms = cached_min_ms;
+              ++report->scopes_reused_from_cache;
+              continue;
+            }
+            if (can_estimate && est_ms > 1000.0) {
+              bstate.stopped = true;
+              bstate.stop_work = pt_w;
+              record_budget_skip(ke.scope, format_kernel_scope(ke.scope, r, pt_ctx), pt_w, bstate.last_work,
+                                 bstate.last_min_ms, est_ms, r, pt_ctx);
+              continue;
+            }
+            any_missing = true;
+            if (est_slow) any_slow_call = true;
+            if (!(bstate.has_last && bstate.last_measured_live)) all_slow_warmed = false;
+            active_gi.push_back(gi);
+            active_stage_ids.push_back(ke.stage_id);
           }
-          if (active_gi.empty()) continue;
-          if (!any_missing) {
-            report->scopes_reused_from_cache += static_cast<int>(active_gi.size());
-            continue;
-          }
+          if (active_gi.empty() || !any_missing) continue;
           if (!budget_ok()) {
             for (size_t gi : active_gi) {
               const auto& ke = scopes.kernels[bg.indices[gi]];
@@ -1709,10 +1790,13 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
             }
             continue;
           }
+          const bool want_no_warmup = any_slow_call && all_slow_warmed;
+          const int pt_repeats = want_no_warmup ? 2 : repeats;
+          const int pt_min_samples = want_no_warmup ? 2 : repeats;
           const uint64_t free_vram = ops.query_free_vram ? ops.query_free_vram() : 0;
           const auto& lead = scopes.kernels[bg.indices[active_gi.front()]];
           BlockStageSample bsample =
-              block_probe_fn(lead.scope, active_stage_ids, r, ctx, repeats, free_vram);
+              block_probe_fn(lead.scope, active_stage_ids, r, ctx, pt_repeats, free_vram);
           if (bsample.vram_skipped) {
             for (size_t gi : active_gi) {
               const auto& ke = scopes.kernels[bg.indices[gi]];
@@ -1727,11 +1811,11 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
           std::string val_err;
           for (int retry = 0; retry < 3; ++retry) {
             val_err.clear();
-            if (validate_block_stage_sample(bsample, repeats, report->event_overhead_ms, &val_err)) break;
+            if (validate_block_stage_sample(bsample, pt_min_samples, report->event_overhead_ms, &val_err)) break;
             if (val_err.find("block stage sum mismatch") == std::string::npos || retry == 2) break;
             // Re-probe on transient OS/WDDM GPU scheduler jitter; persistent mismatch still refuses.
             BlockStageSample retry_sample =
-                block_probe_fn(lead.scope, active_stage_ids, r, ctx, repeats, free_vram);
+                block_probe_fn(lead.scope, active_stage_ids, r, ctx, pt_repeats, free_vram);
             if (!retry_sample.vram_skipped) bsample = std::move(retry_sample);
           }
           if (!val_err.empty()) {
@@ -1758,7 +1842,7 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
               }
             }
             if (!found_st || !(found_st->min_ms >= 0.0) || !(found_st->max_ms >= found_st->min_ms) ||
-                found_st->sample_count < repeats) {
+                found_st->sample_count < pt_min_samples) {
               report->missing_scopes.push_back(format_kernel_scope(ke.scope, r, ke.depends_on_context ? ctx : 0));
               continue;
             }
@@ -1786,7 +1870,7 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
               ks_a.dims = aliases[ai].dims;
               const double exact_w = aliases[ai].max_work_for(r, pt_ctx);
               const double pt_w = exact_w > 0 ? exact_w : probe_work_coord(ks_a, ke.depends_on_context, r, pt_ctx);
-              if (has_kernel_point(index, target_batch, ks_a, ke.depends_on_context, r, pt_ctx, repeats, pt_w)) {
+              if (has_kernel_point(index, target_batch, ks_a, ke.depends_on_context, r, pt_ctx, pt_min_samples, pt_w)) {
                 continue;
               }
               plan::MeasurementSeries::Point pt;
@@ -1799,6 +1883,11 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
               pt.sample_count = found_st->sample_count;
               per_entry_alias_pts[gi][ai].push_back(pt);
             }
+            ScopeBudgetState& bstate = bg_budget[gi][ke.depends_on_context ? ri : 0];
+            bstate.has_last = true;
+            bstate.last_measured_live = true;
+            bstate.last_work = entry_point_work(ke, r, pt_ctx);
+            bstate.last_min_ms = found_st->min_ms;
             ++report->scopes_measured;
           }
         }
@@ -1955,29 +2044,57 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
     };
     if (entry.depends_on_context) {
       const size_t n_rows = active_rows.size();
-      const auto& active_ctxs = entry.context_points.empty() ? scopes.context_points : entry.context_points;
+      std::vector<int> active_ctxs = entry.context_points.empty() ? scopes.context_points : entry.context_points;
+      std::sort(active_ctxs.begin(), active_ctxs.end());
       std::vector<std::vector<std::vector<plan::MeasurementSeries::Point>>> row_alias_pts(
           n_rows, std::vector<std::vector<plan::MeasurementSeries::Point>>(aliases.size()));
-      for (int ctx : active_ctxs) {
-        for (size_t ri = 0; ri < n_rows; ++ri) {
-          const int r = active_rows[ri];
+      for (size_t ri = 0; ri < n_rows; ++ri) {
+        const int r = active_rows[ri];
+        ScopeBudgetState st;
+        for (int ctx : active_ctxs) {
+          const double pt_work = entry_point_work(entry, r, ctx);
+          const bool can_estimate = st.has_last && st.last_work > 0.0 && st.last_min_ms >= 20.0 && pt_work > 0.0;
+          const double est_ms = can_estimate ? (st.last_min_ms * (pt_work / st.last_work)) : 0.0;
+          const bool est_slow =
+              st.has_last && st.last_work > 0.0 && (st.last_min_ms >= 500.0 || (can_estimate && est_ms >= 500.0));
+          const int cache_min_samples = est_slow ? 2 : repeats;
           bool all_cached = true;
+          double cached_min_ms = 0.0;
           for (size_t ai = 0; ai < aliases.size(); ++ai) {
-            if (!has_kernel_point(index, target_batch, scope_for_alias(aliases[ai]), true, r, ctx, repeats)) {
+            const auto ks_a = scope_for_alias(aliases[ai]);
+            const double exp_w = aliases[ai].max_work_for(r, ctx);
+            const auto stats =
+                find_kernel_point_stats(index, target_batch, ks_a, true, r, ctx, cache_min_samples, exp_w);
+            if (!stats) {
               all_cached = false;
               break;
             }
+            cached_min_ms = (cached_min_ms <= 0.0) ? stats->second : std::min(cached_min_ms, stats->second);
           }
           if (all_cached) {
+            st.has_last = true;
+            st.last_measured_live = false;
+            st.last_work = pt_work;
+            st.last_min_ms = cached_min_ms;
             ++report->scopes_reused_from_cache;
             continue;
+          }
+          if (can_estimate && est_ms > 1000.0) {
+            st.stopped = true;
+            st.stop_work = pt_work;
+            record_budget_skip(entry.scope, format_kernel_scope(entry.scope, r, ctx), pt_work, st.last_work,
+                               st.last_min_ms, est_ms, r, ctx);
+            break;
           }
           if (!budget_ok() || !ops.measure_kernel) {
             report->missing_scopes.push_back(format_kernel_scope(entry.scope, r, ctx));
             continue;
           }
+          const bool want_no_warmup = est_slow && st.last_measured_live;
+          const int pt_repeats = want_no_warmup ? 2 : repeats;
+          const int pt_min_samples = want_no_warmup ? 2 : repeats;
           const uint64_t free_vram = ops.query_free_vram ? ops.query_free_vram() : 0;
-          const ProbePointResult pr = ops.measure_kernel(entry.scope, r, ctx, repeats, free_vram);
+          const ProbePointResult pr = ops.measure_kernel(entry.scope, r, ctx, pt_repeats, free_vram);
           if (pr.vram_skipped) {
             const std::string label = format_kernel_scope(entry.scope, r, ctx);
             report->scopes_skipped_for_vram.push_back(label);
@@ -1986,7 +2103,7 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
             }
             continue;
           }
-          if (!pr.ok || pr.sample_count < repeats || !(pr.min_ms > 0) || !(pr.max_ms >= pr.min_ms)) {
+          if (!pr.ok || pr.sample_count < pt_min_samples || !(pr.min_ms > 0) || !(pr.max_ms >= pr.min_ms)) {
             report->missing_scopes.push_back(format_kernel_scope(entry.scope, r, ctx));
             continue;
           }
@@ -1994,7 +2111,7 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
             const auto ks_a = scope_for_alias(aliases[ai]);
             const double exact_w = aliases[ai].max_work_for(r, ctx);
             const double pt_w = exact_w > 0 ? exact_w : probe_work_coord(ks_a, true, r, ctx);
-            if (has_kernel_point(index, target_batch, ks_a, true, r, ctx, repeats, pt_w)) continue;
+            if (has_kernel_point(index, target_batch, ks_a, true, r, ctx, pt_min_samples, pt_w)) continue;
             plan::MeasurementSeries::Point pt;
             pt.rows = r;
             pt.context_pos = ctx;
@@ -2005,6 +2122,10 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
             pt.sample_count = pr.sample_count;
             row_alias_pts[ri][ai].push_back(pt);
           }
+          st.has_last = true;
+          st.last_measured_live = true;
+          st.last_work = pt_work;
+          st.last_min_ms = pr.min_ms;
           ++report->scopes_measured;
         }
       }
@@ -2031,56 +2152,15 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
       }
     } else {
       std::vector<std::vector<plan::MeasurementSeries::Point>> alias_pts(aliases.size());
-      for (int r : active_rows) {
-        bool all_cached = true;
-        for (size_t ai = 0; ai < aliases.size(); ++ai) {
-          const double exp_w = aliases[ai].max_work_for(r, 0);
-          if (!has_kernel_point(index, target_batch, scope_for_alias(aliases[ai]), false, r, 0, repeats, exp_w)) {
-            all_cached = false;
-            break;
-          }
-        }
-        if (all_cached) {
-          ++report->scopes_reused_from_cache;
-          continue;
-        }
-        if (!budget_ok() || !ops.measure_kernel) {
-          report->missing_scopes.push_back(format_kernel_scope(entry.scope, r, 0));
-          continue;
-        }
-        const uint64_t free_vram = ops.query_free_vram ? ops.query_free_vram() : 0;
-        const ProbePointResult pr = ops.measure_kernel(entry.scope, r, 0, repeats, free_vram);
-        if (pr.vram_skipped) {
-          const std::string label = format_kernel_scope(entry.scope, r, 0);
-          report->scopes_skipped_for_vram.push_back(label);
-          if (!opts.allow_vram_skip_wide) {
-            report->missing_scopes.push_back(label + " (VRAM skipped)");
-          }
-          continue;
-        }
-        if (!pr.ok || pr.sample_count < repeats || !(pr.min_ms > 0) || !(pr.max_ms >= pr.min_ms)) {
-          report->missing_scopes.push_back(format_kernel_scope(entry.scope, r, 0));
-          continue;
-        }
-        for (size_t ai = 0; ai < aliases.size(); ++ai) {
-          const auto ks_a = scope_for_alias(aliases[ai]);
-          const double exact_w = aliases[ai].max_work_for(r, 0);
-          const double pt_w = exact_w > 0 ? exact_w : probe_work_coord(ks_a, false, r, 0);
-          if (has_kernel_point(index, target_batch, ks_a, false, r, 0, repeats, pt_w)) continue;
-          plan::MeasurementSeries::Point pt;
-          pt.rows = r;
-          pt.context_pos = 0;
-          pt.work = pt_w;
-          pt.min_ms = pr.min_ms;
-          pt.max_ms = pr.max_ms;
-          pt.sample_count = pr.sample_count;
-          alias_pts[ai].push_back(pt);
-        }
-        ++report->scopes_measured;
-      }
-      // Lower-end work coverage for CPU MoE / partial-share scopes (e.g. gpu_and_cpu 0.5 share
-      // on cpu_moe_l3 at r=1 or cpu_moe at r_min): probe the real smaller pair count so the
-      // segment covers [min_work, max_work] on its own FLOP axis without extrapolation.
+      std::sort(active_rows.begin(), active_rows.end(), [&](int a, int b) {
+        const double wa = entry_point_work(entry, a, 0);
+        const double wb = entry_point_work(entry, b, 0);
+        if (wa != wb) return wa < wb;
+        return a < b;
+      });
+      ScopeBudgetState st;
+      // Lower-end work coverage for CPU MoE / partial-share scopes first so all points
+      // of the scope are measured in strictly increasing work order (Rule 11).
       if (entry.scope.device == interfaces::WorkStage::Device::cpu && entry.scope.dims.top_k > 0 &&
           !active_rows.empty() && ops.measure_kernel) {
         const int r_min = active_rows.front();
@@ -2098,16 +2178,33 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
           const int probe_pairs = std::max(1, int(std::floor(double(full_pairs) * min_frac + 1e-9)));
           if (probe_pairs < full_pairs) {
             bool any_missing_low = false;
+            double cached_low_min_ms = 0.0;
+            double low_rep_w = 0.0;
             for (size_t ai = 0; ai < aliases.size(); ++ai) {
               const auto ks_a = scope_for_alias(aliases[ai]);
               const double w_full = aliases[ai].max_work_for(r_min, 0);
               const double w_probe = w_full * (double(probe_pairs) / double(full_pairs));
-              if (w_probe > 0.0 && !has_kernel_work_point(index, target_batch, ks_a, w_probe, repeats)) {
-                any_missing_low = true;
-                break;
+              low_rep_w = std::max(low_rep_w, w_probe);
+              if (w_probe > 0.0) {
+                const int probe_r_pt = std::max(1, probe_pairs / top_k);
+                const auto stats = find_kernel_point_stats(index, target_batch, ks_a, false, probe_r_pt, 0, repeats, w_probe);
+                if (!stats && !has_kernel_work_point(index, target_batch, ks_a, w_probe, repeats)) {
+                  any_missing_low = true;
+                  break;
+                }
+                if (stats) {
+                  cached_low_min_ms =
+                      (cached_low_min_ms <= 0.0) ? stats->second : std::min(cached_low_min_ms, stats->second);
+                }
               }
             }
             if (!any_missing_low) {
+              if (low_rep_w > 0.0 && cached_low_min_ms > 0.0) {
+                st.has_last = true;
+                st.last_measured_live = false;
+                st.last_work = low_rep_w;
+                st.last_min_ms = cached_low_min_ms;
+              }
               ++report->scopes_reused_from_cache;
             } else if (budget_ok()) {
               const int probe_rows_arg =
@@ -2129,11 +2226,93 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
                   pt.sample_count = pr.sample_count;
                   alias_pts[ai].push_back(pt);
                 }
+                if (low_rep_w > 0.0) {
+                  st.has_last = true;
+                  st.last_measured_live = true;
+                  st.last_work = low_rep_w;
+                  st.last_min_ms = pr.min_ms;
+                }
                 ++report->scopes_measured;
               }
             }
           }
         }
+      }
+      for (int r : active_rows) {
+        const double pt_work = entry_point_work(entry, r, 0);
+        const bool can_estimate = st.has_last && st.last_work > 0.0 && st.last_min_ms >= 20.0 && pt_work > 0.0;
+        const double est_ms = can_estimate ? (st.last_min_ms * (pt_work / st.last_work)) : 0.0;
+        const bool est_slow =
+            st.has_last && st.last_work > 0.0 && (st.last_min_ms >= 500.0 || (can_estimate && est_ms >= 500.0));
+        const int cache_min_samples = est_slow ? 2 : repeats;
+        bool all_cached = true;
+        double cached_min_ms = 0.0;
+        for (size_t ai = 0; ai < aliases.size(); ++ai) {
+          const double exp_w = aliases[ai].max_work_for(r, 0);
+          const auto stats =
+              find_kernel_point_stats(index, target_batch, scope_for_alias(aliases[ai]), false, r, 0,
+                                      cache_min_samples, exp_w);
+          if (!stats) {
+            all_cached = false;
+            break;
+          }
+          cached_min_ms = (cached_min_ms <= 0.0) ? stats->second : std::min(cached_min_ms, stats->second);
+        }
+        if (all_cached) {
+          st.has_last = true;
+          st.last_measured_live = false;
+          st.last_work = pt_work;
+          st.last_min_ms = cached_min_ms;
+          ++report->scopes_reused_from_cache;
+          continue;
+        }
+        if (can_estimate && est_ms > 1000.0) {
+          st.stopped = true;
+          st.stop_work = pt_work;
+          record_budget_skip(entry.scope, format_kernel_scope(entry.scope, r, 0), pt_work, st.last_work,
+                             st.last_min_ms, est_ms, r, 0);
+          break;
+        }
+        if (!budget_ok() || !ops.measure_kernel) {
+          report->missing_scopes.push_back(format_kernel_scope(entry.scope, r, 0));
+          continue;
+        }
+        const bool want_no_warmup = est_slow && st.last_measured_live;
+        const int pt_repeats = want_no_warmup ? 2 : repeats;
+        const int pt_min_samples = want_no_warmup ? 2 : repeats;
+        const uint64_t free_vram = ops.query_free_vram ? ops.query_free_vram() : 0;
+        const ProbePointResult pr = ops.measure_kernel(entry.scope, r, 0, pt_repeats, free_vram);
+        if (pr.vram_skipped) {
+          const std::string label = format_kernel_scope(entry.scope, r, 0);
+          report->scopes_skipped_for_vram.push_back(label);
+          if (!opts.allow_vram_skip_wide) {
+            report->missing_scopes.push_back(label + " (VRAM skipped)");
+          }
+          continue;
+        }
+        if (!pr.ok || pr.sample_count < pt_min_samples || !(pr.min_ms > 0) || !(pr.max_ms >= pr.min_ms)) {
+          report->missing_scopes.push_back(format_kernel_scope(entry.scope, r, 0));
+          continue;
+        }
+        for (size_t ai = 0; ai < aliases.size(); ++ai) {
+          const auto ks_a = scope_for_alias(aliases[ai]);
+          const double exact_w = aliases[ai].max_work_for(r, 0);
+          const double pt_w = exact_w > 0 ? exact_w : probe_work_coord(ks_a, false, r, 0);
+          if (has_kernel_point(index, target_batch, ks_a, false, r, 0, pt_min_samples, pt_w)) continue;
+          plan::MeasurementSeries::Point pt;
+          pt.rows = r;
+          pt.context_pos = 0;
+          pt.work = pt_w;
+          pt.min_ms = pr.min_ms;
+          pt.max_ms = pr.max_ms;
+          pt.sample_count = pr.sample_count;
+          alias_pts[ai].push_back(pt);
+        }
+        st.has_last = true;
+        st.last_measured_live = true;
+        st.last_work = pt_work;
+        st.last_min_ms = pr.min_ms;
+        ++report->scopes_measured;
       }
       for (size_t ai = 0; ai < aliases.size(); ++ai) {
         if (alias_pts[ai].empty()) continue;
@@ -2433,6 +2612,14 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
   }
 
   // Check if any required scope's logical series was completely invalidated by rule(a) contradictions.
+  auto is_budget_skipped_point = [&](const plan::KernelScope& sc, bool dep_ctx, int r, double w) -> bool {
+    for (const auto& bs : report->scopes_skipped_for_budget) {
+      if (!(bs.scope == sc)) continue;
+      if (dep_ctx && bs.rows != r) continue;
+      if (bs.stop_work > 0.0 && w >= bs.stop_work * (1.0 - 1e-6)) return true;
+    }
+    return false;
+  };
   for (const plan::BatchKind target_batch : batch_kinds) {
     const plan::TimeSource ts_batch(*speed, target_batch);
     const int row_cap = (target_batch == plan::BatchKind::fused_decode) ? FLYX_MAX_ROWS : std::numeric_limits<int>::max();
@@ -2474,6 +2661,9 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
         }
         const double exact_w = entry.max_work_for(r, ctx);
         const double w = exact_w > 0 ? exact_w : probe_work_coord(entry.scope, entry.depends_on_context, r, ctx);
+        if (is_budget_skipped_point(entry.scope, entry.depends_on_context, r, w)) {
+          continue;
+        }
         const auto b = ts_batch.stage_ms(entry.scope, w, r, ctx);
         if (!b.ok) {
           report->ok = false;
@@ -2484,11 +2674,16 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
         }
         ++verified_rows;
       }
-      if (opts.allow_vram_skip_wide && !entry.depends_on_context && verified_rows < 2) {
+      if (!entry.depends_on_context && verified_rows < 2) {
         report->ok = false;
         const std::string lbl = format_kernel_scope(entry.scope);
-        report->missing_scopes.push_back(lbl + " (<2 non-VRAM-skipped points)");
-        report->refusal_reason = "startup measurement refused: <2 points remained after VRAM skips: " + lbl;
+        const bool any_budget_skip = is_budget_skipped_point(
+            entry.scope, false, active_rows.back(),
+            entry_point_work(entry, active_rows.back(), 0));
+        report->missing_scopes.push_back(lbl + (any_budget_skip ? " (<2 non-budget-skipped points)"
+                                                                : " (<2 non-VRAM-skipped points)"));
+        report->refusal_reason = std::string("startup measurement refused: <2 points remained after ") +
+                                 (any_budget_skip ? "budget skips: " : "VRAM skips: ") + lbl;
         return false;
       }
     }
