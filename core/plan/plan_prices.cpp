@@ -2217,8 +2217,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
     }
 
     if (split_input.decode_round && split_input.plain_decode_graph && r_rows == 1) {
-      const QuotedCandidate* qc =
-          prices.has_quoted_candidates ? &prices.candidates[size_t(mc.canonical_index)] : nullptr;
+      const PlanTrafficOverlay* qc = prices.has_overlays ? &prices.overlays[size_t(mc.canonical_index)] : nullptr;
       const StageBound graph = pricer.resident_decode_graph_time(mc.plan, c_pos, qc, mc.layer_inputs);
       if (graph.ok) {
         ++scratch.op_count;

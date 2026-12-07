@@ -1302,6 +1302,7 @@ class Engine {
   std::vector<std::pair<Step4RoundPlanKey, flyx_plan*>> step4_round_plan_cache_;
   std::shared_ptr<const plan::MemoryTable> step4_runtime_table_;
   std::optional<plan::BakedState> step4_runtime_baked_;
+  std::optional<plan::PlanFacts> step4_layout_facts_;
   plan::PassDtypes step4_runtime_dtypes_{};
   int step4_moe_prefill_min_rows_ = 0;
   int step4_gdn_round_max_rows_ = 0;

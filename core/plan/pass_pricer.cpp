@@ -301,15 +301,14 @@ double accum_gqa_pairs_gpu_pp(int64_t p, int64_t r, int64_t sw) noexcept {
 const char* PassPricer::implementation_name() { return "layer_work_plus_stage_schedule_plus_l1_bounds"; }
 
 StageBound PassPricer::resident_decode_graph_time(const OffloadPlan& plan, int context_pos,
-                                                  const QuotedCandidate* quote,
+                                                  const PlanTrafficOverlay* quote,
                                                   std::span<const interfaces::LayerPlacementInput> inputs) const {
   if (!baked_->resident_decode_graph || time_.kind() != BatchKind::single || context_pos < 0 ||
-      plan.experts_per_layer != 0 || plan.order != interfaces::PrefillOrder::pass_by_pass)
+      plan_max_resident_experts(plan) != 0 || plan.order != interfaces::PrefillOrder::pass_by_pass)
     return {};
-  if (quote && (quote->write_kv_to_host || quote->has_host_kv_copy ||
-                std::any_of(quote->independent_transfers.begin(), quote->independent_transfers.end(), [](const auto& t) {
+  if (quote && std::any_of(quote->independent_transfers.begin(), quote->independent_transfers.end(), [](const auto& t) {
                   return t.applies && t.bytes > 0 && t.phase == MemoryNeeded::CandidateQuote::Phase::decode;
-                })))
+                }))
     return {};
   if (inputs.size() != baked_->layer_static.size()) return {};
   for (size_t l = 0; l < inputs.size(); ++l) {

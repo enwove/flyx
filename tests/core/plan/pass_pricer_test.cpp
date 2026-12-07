@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-#include "core/plan/candidate_source.h"
+#include "core/plan/memory_table.h"
 #include "core/plan/pass_pricer.h"
 #include "tests/common/check.h"
 
@@ -224,13 +224,14 @@ void resident_decode_graph_requires_matching_placement() {
   check(plan::insert_measurement_series(speed, series, nullptr), "resident round points insert");
   plan::LayerWorkFn work;
   const plan::PassPricer pricer(baked, speed, plan::BatchKind::single, work);
-  const auto p = plan(0, 64);
+  auto p = plan::make_uniform_plan(3, true, 0, 64);
+  p.layers.front().dense_on_device = false;
   std::vector<interfaces::LayerPlacementInput> in;
   for (int l = 0; l < 3; ++l) in.push_back(pricer.resolved_layer_input(p, l, nullptr));
   const auto price = pricer.resident_decode_graph_time(p, 63, nullptr, in);
   check(price.ok && std::abs(price.ms - 3.2) < 1e-9 && std::abs(price.noise_ms - 0.2) < 1e-9,
         "resident decode uses the measured graph bound and measured noise");
-  plan::QuotedCandidate quote;
+  plan::PlanTrafficOverlay quote;
   plan::IndependentTransferTerm transfer;
   transfer.applies = true;
   transfer.bytes = 1024;

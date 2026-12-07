@@ -75,6 +75,7 @@ BakedState make_baked_state(const PlanFacts& facts, const PlanState& state) {
   baked.session_kv_mirror_to_host = state.session_kv_mirror_to_host;
   baked.session_kv_host_copy_bytes_per_pos = state.session_kv_host_copy_bytes_per_pos;
   baked.cached_graph_plans = state.cached_graph_plans;
+  baked.resident_decode_graph = facts.resident_decode_graph;
 
   const int n_layers = int(facts.memory.layers.size());
   baked.layer_static.resize(size_t(n_layers));

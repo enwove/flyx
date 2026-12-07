@@ -1,5 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/exec/startup_measurement.h"
+#include "core/exec/backend_abilities_adapter.h"
 
 #include <algorithm>
 #include <bit>
@@ -1570,6 +1571,12 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
       return api->device_stats && api->device_stats(&stats) == 0 ? stats.sm_clock_mhz : -1;
     };
     ops.query_width_room = [api, bm_for_residency](int width) -> std::optional<StartupWidthRoom> {
+      if (flyx_backend_has_prefill_workspace(api)) {
+        const auto room = query_prefill_workspace(api, bm_for_residency, width,
+                                                  interfaces::PrefillOrder::pass_by_pass);
+        if (!room) return std::nullopt;
+        return StartupWidthRoom{width, room->workspace_bytes, room->workspace_budget_bytes};
+      }
       flyx_startup_stage_req req{};
       req.block_index = -1;
       req.rows = width;

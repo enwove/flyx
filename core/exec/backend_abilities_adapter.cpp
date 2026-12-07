@@ -1,58 +1,53 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Adapter mapping flyx_backend_api -> plan::BackendAbilities. See backend_abilities_adapter.h.
 #include "core/exec/backend_abilities_adapter.h"
 
 #include <algorithm>
-#include <cstddef>
+#include <iterator>
 
 namespace flyx::exec {
 
-plan::BackendAbilities query_backend_abilities(const flyx_backend_api* api,
-                                               const flyx_device_info* dev,
-                                               flyx_bmodel* model,
-                                               uint64_t version) {
+std::optional<plan::BackendAbilities> query_backend_abilities(const flyx_backend_api* api, flyx_bmodel* model) {
+  interfaces::BackendAbilities reported{};
+  if (flyx_backend_query_abilities(api, model, &reported) != 0) return std::nullopt;
+
   plan::BackendAbilities a;
-  a.version = version;
-  // Current backend supports whole-layer & embed/head placement at load time,
-  // while runtime moves are experts-only unless a runtime layer-move primitive exists.
-  a.place_whole_layer_at_load = true;
-  a.move_whole_layer_at_runtime = false;
-  a.place_embed_head_at_load = true;
-  a.move_embed_head_at_runtime = false;
-
-  if (api && api->set_expert_residency) {
-    if (model) {
-      flyx_residency_cost rc{};
-      a.move_experts_at_runtime = (api->set_expert_residency(model, -1, &rc) == 0);
-    } else {
-      a.move_experts_at_runtime = true;
-    }
-  } else {
-    a.move_experts_at_runtime = false;
-  }
-
-  // Exact-load / open-layout ABI supports per-layer expert counts at load via exact_load
-  // while runtime set_expert_residency takes a single uniform count across layers.
-  a.per_layer_expert_counts = false;
-  a.per_layer_expert_counts_at_load = (api && flyx_backend_has_exact_load(api)) != 0;
-  a.per_layer_cold_path = (api && api->plan_apply != nullptr);
-  a.dense_prefix_only_at_load = true;
-
-  a.supported_cold_paths = {interfaces::ColdExpertPath::gpu_reads_ram};
-  if (api && api->plan_apply) {
-    a.supported_cold_paths.push_back(interfaces::ColdExpertPath::cpu);
-    a.supported_cold_paths.push_back(interfaces::ColdExpertPath::gpu_and_cpu);
-  }
-
-  a.supported_orders = {interfaces::PrefillOrder::pass_by_pass};
-  if (api && api->prefill_rows_like) {
+  a.place_whole_layer_at_load = reported.dense_layer.can_place_at_load;
+  a.move_whole_layer_at_runtime = reported.dense_layer.can_move_at_runtime;
+  a.place_embed_head_at_load = reported.embed.can_place_at_load || reported.head.can_place_at_load;
+  a.move_embed_head_at_runtime = reported.embed.can_move_at_runtime && reported.head.can_move_at_runtime;
+  a.move_experts_at_runtime = reported.routed_expert.can_move_at_runtime;
+  a.per_layer_expert_counts = reported.per_layer_expert_counts;
+  a.per_layer_expert_counts_at_load = reported.routed_expert.can_place_at_load && flyx_backend_has_exact_load(api);
+  a.dense_prefix_only_at_load = reported.dense_layer.load_granularity == FLYX_PLACEMENT_LAYER_SUFFIX;
+  a.supported_cold_paths.clear();
+  const auto paths = reported.routed_expert.nonresident_paths;
+  if (paths & FLYX_PATH_GPU_READS_RAM) a.supported_cold_paths.push_back(interfaces::ColdExpertPath::gpu_reads_ram);
+  if (paths & FLYX_PATH_CPU) a.supported_cold_paths.push_back(interfaces::ColdExpertPath::cpu);
+  if (paths & FLYX_PATH_GPU_AND_CPU) a.supported_cold_paths.push_back(interfaces::ColdExpertPath::gpu_and_cpu);
+  a.supported_orders.clear();
+  if (reported.orders & (1u << FLYX_PROGRAM_ORDER_PASS_BY_PASS))
+    a.supported_orders.push_back(interfaces::PrefillOrder::pass_by_pass);
+  if (reported.orders & (1u << FLYX_PROGRAM_ORDER_LAYER_BY_LAYER))
     a.supported_orders.push_back(interfaces::PrefillOrder::layer_by_layer);
-  }
-
-  a.graph_widths = {1, 2, 4, 8, 16};
-  a.kernel_widths = {1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384};
-  a.max_prefill_rows = dev ? std::max<int>(0, dev->max_prefill_rows) : 0;
+  a.layer_by_layer_subpass_rows = reported.layer_by_layer_sub_pass_rows;
+  a.graph_widths.assign(reported.graph_widths, reported.graph_widths +
+      std::clamp(reported.n_graph_widths, 0, int(std::size(reported.graph_widths))));
+  a.kernel_widths.assign(reported.prefill_widths, reported.prefill_widths +
+      std::clamp(reported.n_prefill_widths, 0, int(std::size(reported.prefill_widths))));
+  a.max_prefill_rows = reported.prefill_launch_rows;
+  a.max_live_prefill_rows = reported.max_pass_by_pass_rows;
   return a;
+}
+
+std::optional<interfaces::PrefillWorkspace> query_prefill_workspace(const flyx_backend_api* api, flyx_bmodel* model,
+                                                                   int rows, interfaces::PrefillOrder order) {
+  if (!model || !flyx_backend_has_prefill_workspace(api)) return std::nullopt;
+  const int abi_order = order == interfaces::PrefillOrder::layer_by_layer
+                            ? FLYX_PROGRAM_ORDER_LAYER_BY_LAYER
+                            : FLYX_PROGRAM_ORDER_PASS_BY_PASS;
+  interfaces::PrefillWorkspace workspace{};
+  if (api->prefill_workspace(model, rows, abi_order, &workspace) != 0) return std::nullopt;
+  return workspace;
 }
 
 }  // namespace flyx::exec

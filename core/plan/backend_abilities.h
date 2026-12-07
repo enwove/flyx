@@ -28,6 +28,7 @@ struct BackendAbilities {
   std::vector<int> kernel_widths;
   std::vector<int> graph_widths;
   int max_prefill_rows = 0;         // 0 = unbounded by backend (VRAM limits width)
+  int max_live_prefill_rows = 0;    // widest pass-by-pass workspace at the opened placement
   uint64_t max_workspace_bytes = 0; // 0 = unbounded
   bool operator==(const BackendAbilities&) const = default;
 };

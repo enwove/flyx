@@ -302,7 +302,7 @@ class PassPricer {
  public:
   static const char* implementation_name();  // recorded in PlanTable, printed in logs/trace
 
-  StageBound resident_decode_graph_time(const OffloadPlan& plan, int context_pos, const QuotedCandidate* quote,
+  StageBound resident_decode_graph_time(const OffloadPlan& plan, int context_pos, const PlanTrafficOverlay* quote,
                                        std::span<const interfaces::LayerPlacementInput> inputs) const;
 
   PassPricer(const BakedState& baked, const SpeedTable& speed, BatchKind kind, LayerWorkFn layer_work,

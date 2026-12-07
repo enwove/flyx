@@ -138,6 +138,7 @@ struct PlanRouterProfile {
 struct PlanFacts {
   PlanMemoryFacts memory;
   SpeedTable speed_table;
+  std::optional<BakedState::ResidentDecodeGraph> resident_decode_graph;
   PlanRouterProfile router_profile;
   BackendAbilities abilities;
   std::vector<DecodeRoundMixEntry> decode_round_mix;

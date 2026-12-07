@@ -2,6 +2,7 @@
 // Plan trace (2D offload, Section 8 R5): definitions. See plan_trace.h.
 #include "core/plan/plan_trace.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -386,6 +387,20 @@ std::string format_lookup_trace(const PlanPrices& prices, const WorkKey& key, co
   // Dual solve optimal plan, gap record, and generated layouts (Section 3 & 8).
   j += ",\"optimal_plan\":" + (picked.optimal_plan ? plan_json(*picked.optimal_plan) : std::string("null"));
   j += ",\"optimal_total_ms\":" + num(picked.optimal_total_ms);
+  if (picked.optimal_plan) {
+    const auto bytes = [](const MoveList& moves) {
+      uint64_t sum = 0;
+      for (const auto& step : moves.steps) sum += step.bytes;
+      return sum;
+    };
+    const auto uses_ideal = [](const MoveList& moves) {
+      return std::any_of(moves.steps.begin(), moves.steps.end(), [](const auto& step) { return step.ideal_pcie; });
+    };
+    const auto& p = *picked.optimal_plan;
+    j += ",\"optimal_moves_before_bytes\":" + std::to_string(bytes(p.moves_before)) +
+         ",\"optimal_moves_after_bytes\":" + std::to_string(bytes(p.moves_after)) +
+         ",\"optimal_ideal_pcie\":" + std::string(uses_ideal(p.moves_before) || uses_ideal(p.moves_after) ? "true" : "false");
+  }
   j += ",\"has_gap\":" + std::string((picked.gap && picked.gap->has_gap) ? "true" : "false");
   j += ",\"gap_ms\":" + num((picked.gap && picked.gap->has_gap) ? picked.gap->gap_ms : 0.0);
   j += ",\"missing_actions\":" +

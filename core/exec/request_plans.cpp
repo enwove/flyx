@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "core/exec/apply_candidate.h"
+#include "core/exec/backend_abilities_adapter.h"
 #include "core/exec/budget.h"
 #include "core/exec/engine.h"
 #include "core/exec/generation.h"
@@ -2154,6 +2155,11 @@ plan::MemoryTable::ObservedCandidateSizing Engine::new_planner_observe_post_open
         *out_main = std::move(m);
         const uint64_t ws_est = workspace_at(rq.rows_per_pass);
         *out_ws = ws_est > 0 ? ws_est : mi.workspace;
+      }
+    }
+    if (rq.gpu_layers == new_planner_.gpu_layers) {
+      if (const auto workspace = exec::query_prefill_workspace(api_, bm_, rq.rows_per_pass, rq.order)) {
+        *out_ws = workspace->workspace_bytes;
       }
     }
   };

@@ -27,6 +27,7 @@
 
 #include "core/exec/apply_candidate.h"
 #include "core/exec/backend_abilities_adapter.h"
+#include "core/plan/offload_planner.h"
 #include "core/exec/budget.h"
 #include "core/exec/generation.h"
 #include "core/exec/plans.h"
@@ -7390,7 +7391,39 @@ void Engine::step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult
   const bool pass_layers = model_ && model_->pass_layers().enabled();
   plan::SplitInput effective_split = trace_split;
   if (!effective_split.decode_round && pass_layers) effective_split.isolate_last_pass = true;
-  step4_plan_trace_->write_lookup(*res.prices, key, effective_split, res.picked, scratch, res.lookup_ns / 1000.0);
+  if (step4_layout_facts_) {
+    const auto& baked = res.prices->baked;
+    plan::PlanState state;
+    state.residency = baked.residency;
+    state.next_unit_residency = baked.end_residency;
+    state.session_kv_layouts = baked.session_kv_layouts;
+    state.session_kv_mirror_to_host = baked.session_kv_mirror_to_host;
+    state.session_kv_host_copy_bytes_per_pos = baked.session_kv_host_copy_bytes_per_pos;
+    state.cached_graph_plans = baked.cached_graph_plans;
+    plan::PickScratch analysis;
+    std::string missing;
+    const auto comparison = plan::OffloadPlanner::solve_from_scratch(
+        *step4_layout_facts_, state, key, effective_split, analysis, &missing, {true, false, true});
+    plan::PickScratch trace = scratch;
+    trace.generated_layouts = std::move(analysis.generated_layouts);
+    trace.w_star = analysis.w_star;
+    trace.picked_width_balance = analysis.picked_width_balance;
+    trace.balance_compute_saved_ms = analysis.balance_compute_saved_ms;
+    trace.balance_extra_return_ms = analysis.balance_extra_return_ms;
+    auto picked = res.picked;
+    picked.optimal_plan = comparison.optimal_plan;
+    picked.optimal_total_ms = comparison.optimal_total_ms;
+    if (comparison.gap) {
+      trace.gap = *comparison.gap;
+      trace.gap.executable_total_ms = picked.total_ms;
+      trace.gap.gap_ms = std::max(0.0, picked.total_ms - picked.optimal_total_ms);
+      picked.gap = &trace.gap;
+    }
+    if (!missing.empty()) step4_plan_trace_->write_refusal("layout_comparison", missing, "");
+    step4_plan_trace_->write_lookup(*res.prices, key, effective_split, picked, trace, res.lookup_ns / 1000.0);
+  } else {
+    step4_plan_trace_->write_lookup(*res.prices, key, effective_split, res.picked, scratch, res.lookup_ns / 1000.0);
+  }
   rec.batch = key.kind;
   rec.rows = key.rows;
   rec.context_length = static_cast<int>(key.context_length);
@@ -9913,9 +9946,10 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     {
       plan::PlanFacts res_facts;
       res_facts.speed_table = new_planner_speed_;
-      res_facts.abilities = exec::query_backend_abilities(api_, nullptr, bm_);
+      // ABI 90 describes an opened model. Admission instead uses the backend's load quotes.
+      res_facts.abilities.place_whole_layer_at_load = have_r0_est && has_device_budget;
       res_facts.abilities.per_layer_expert_counts_at_load = exact_load;
-      res_facts.abilities.dense_prefix_only_at_load = true;
+      res_facts.abilities.dense_prefix_only_at_load = has_device_budget;
       res_facts.memory.max_ctx = target_ctx;
       res_facts.memory.kv_chunk_positions = std::max(1, std::min(target_ctx, std::max(64, target_ctx / 8)));
       res_facts.memory.committed_sessions = int(eff_sessions);
@@ -11004,6 +11038,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     }
   }
   step4_sink_ = std::make_unique<exec::LiveMeasurementSink>();
+  step4_layout_facts_.reset();
   step4_runtime_dtypes_ = req.dtypes;
   step4_captured_graphs_.clear();
 
@@ -11071,6 +11106,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
 
     QuotedPlanSet qset;
     std::vector<int> legal_probe_widths;
+    const auto live_abilities = exec::query_backend_abilities(api_, bm_);
     if (new_planner_.table) {
       exec::PostOpenQuoteGrid qgrid;
       qgrid.gpu_layers = new_planner_.gpu_layers;
@@ -11090,7 +11126,8 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       for (const auto& lm : new_planner_.layer_meta) qgrid.layer_expert_counts.push_back(lm.n_experts);
 
       const int eff_align = std::max(1, prefill_align_);
-      const int max_backend_rows = backend_max_prefill_rows();
+      const int max_backend_rows = live_abilities && live_abilities->max_prefill_rows > 0
+                                       ? live_abilities->max_prefill_rows : backend_max_prefill_rows();
       const int engine_max_rows = new_planner_legal_max_prefill_rows(
           max_backend_rows, std::max(1, opt_.max_ctx), eff_align);
       if (opt_.prefill_chunk > 0) {
@@ -11112,6 +11149,28 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
             qgrid.legal_widths.end()) {
           qgrid.legal_widths.push_back(runtime_baked.shared_row_buffers);
         }
+        if (live_abilities) {
+          for (int w : live_abilities->kernel_widths) {
+            if (w <= engine_max_rows && w % eff_align == 0) qgrid.legal_widths.push_back(w);
+          }
+          const uint64_t sequence_bytes = real_loaded_size.device * uint64_t(std::max(1, session_limit));
+          int lo = 0, hi = std::min(engine_max_rows, live_abilities->max_live_prefill_rows) / eff_align;
+          while (lo < hi) {
+            const int mid = hi - (hi - lo) / 2;
+            const auto room = exec::query_prefill_workspace(api_, bm_, mid * eff_align,
+                                                            interfaces::PrefillOrder::pass_by_pass);
+            if (room && room->workspace_bytes <= room->workspace_budget_bytes -
+                                                     std::min(room->workspace_budget_bytes, sequence_bytes)) {
+              lo = mid;
+            } else {
+              hi = mid - 1;
+            }
+          }
+          if (lo > 0) qgrid.legal_widths.push_back(lo * eff_align);
+        }
+        std::sort(qgrid.legal_widths.begin(), qgrid.legal_widths.end());
+        qgrid.legal_widths.erase(std::unique(qgrid.legal_widths.begin(), qgrid.legal_widths.end()),
+                                 qgrid.legal_widths.end());
       }
       if (max_experts > 0 && qgrid.r0_experts > 0 && opt_.gpu_experts < 0) {
         qgrid.expert_grid = {0, qgrid.r0_experts / 4, qgrid.r0_experts / 2, (3 * qgrid.r0_experts) / 4,
@@ -11173,6 +11232,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     for (const auto& p : cand_plans) {
       w_max = std::max(w_max, p.rows_per_pass);
     }
+    for (int width : legal_probe_widths) w_max = std::max(w_max, width);
     if (cand_plans.empty()) {
       cand_plans.push_back(plan::make_uniform_plan(n_layers, new_planner_.gpu_layers >= n_layers,
                                                    plan::plan_min_resident_experts(new_planner_.active.placement),
@@ -11216,6 +11276,20 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         runtime_baked.layer_static.push_back(head);
         runtime_baked.residency.insert(runtime_baked.residency.begin(), {embed_device, 0, 0});
         if (!pass_layers.tied) runtime_baked.residency.push_back({head_device, 0, 0});
+        auto add_pass_placements = [&](std::vector<plan::OffloadPlan>& candidates) {
+          for (auto& p : candidates) {
+            const auto cold = plan::plan_cold_path(p);
+            p.layers.insert(p.layers.begin(), {embed_device, 0, cold});
+            p.layers.push_back({pass_layers.tied ? embed_device : head_device, 0, cold});
+            for (auto* moves : {&p.moves_before, &p.moves_after}) {
+              for (auto& step : moves->steps) {
+                if (step.layer >= 0) ++step.layer;
+              }
+            }
+          }
+        };
+        add_pass_placements(qset.plans);
+        add_pass_placements(cand_plans);
         for (auto& layout : runtime_baked.session_kv_layouts) {
           layout.insert(layout.begin(), 0);
           layout.push_back(0);
@@ -11258,6 +11332,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     }
 
     exec::HardwareCacheInfo hw_cache{sw.gpu_l2_cache_bytes, sw.cpu_l3_cache_bytes, {}};
+    if (live_abilities) hw_cache.reported_rows = live_abilities->kernel_widths;
     for (int32_t i = 0; i < sw.n_graph_widths && i < 16; ++i) {
       if (sw.graph_widths[i] > 0) hw_cache.reported_rows.push_back(sw.graph_widths[i]);
     }
@@ -11347,7 +11422,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     probe_opts.measure_fused_decode = true;
     probe_opts.allow_vram_skip_wide = true;
     if (model_layer_offset != 0) {
-      probe_opts.legal_widths = std::move(legal_probe_widths);
+      probe_opts.legal_widths = legal_probe_widths;
       probe_opts.committed_sequence_device_bytes = real_loaded_size.device * uint64_t(std::max(1, session_limit));
     }
 
@@ -11515,6 +11590,74 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     fused_dom.plain_mode = false;
 
     const auto buf_slots = new_planner_.table ? new_planner_.table->weight_buffer_slots() : req.buffer_count;
+    if (live_abilities && model_layer_offset && max_experts == 0 && step4_plan_trace_) {
+      const auto shared = exec::query_prefill_workspace(api_, bm_, runtime_baked.shared_row_buffers,
+                                                        interfaces::PrefillOrder::pass_by_pass);
+      if (shared) {
+        auto facts = std::move(last_decode_facts);
+        facts.abilities = *live_abilities;
+        facts.speed_table = new_planner_speed_;
+        facts.resident_decode_graph = runtime_baked.resident_decode_graph;
+        facts.cpu_threads = runtime_baked.cpu_threads;
+        facts.dtypes = req.dtypes;
+        facts.split_rules = runtime_baked.split_rules;
+        facts.drafter_config = runtime_baked.drafter_config;
+        facts.stage_kernels = new_planner_stage_kernels_;
+        facts.layer_work_into = live_lw_into;
+        if (req.branch_points) facts.branch_points = *req.branch_points;
+        facts.memory.layer_static = runtime_baked.layer_static;
+        facts.memory.shared_row_buffers = runtime_baked.shared_row_buffers;
+        facts.memory.weight_buffer_slots = buf_slots.value_or(facts.memory.weight_buffer_slots);
+        for (const auto& layer : facts.memory.layers) {
+          facts.memory.ring_slot_bytes = std::max(facts.memory.ring_slot_bytes, layer.dense_bytes);
+        }
+        plan::PlanLayerMemory embed, head;
+        embed.kind = interfaces::LayerKind::embed;
+        head.kind = interfaces::LayerKind::head;
+        embed.dense_bytes = pass_layers.embed_bytes;
+        head.dense_bytes = pass_layers.head_bytes;
+        embed.direct_weight_access = head.direct_weight_access = true;
+        if (pass_layers.tied) head.shared_residency_layer = 0;
+        facts.memory.layers.insert(facts.memory.layers.begin(), embed);
+        facts.memory.layers.push_back(head);
+        uint64_t resident_bytes = 0;
+        for (size_t l = 0; l < facts.memory.layers.size(); ++l) {
+          const auto& layer = facts.memory.layers[l];
+          if (layer.shared_residency_layer < 0 && runtime_baked.residency_for(int(l)).dense_on_device) {
+            resident_bytes += layer.dense_bytes;
+          }
+          if (layer.kind == interfaces::LayerKind::transformer && layer.dense_bytes > 0) {
+            facts.memory.layer_static[l].stream_weight_bytes = double(layer.dense_bytes);
+          }
+        }
+        // The backend room already excludes the opened weights and fixed GPU allocations.
+        // Add back the weights the layout generator is allowed to pack.
+        facts.memory.vram_budget_bytes = shared->workspace_budget_bytes + resident_bytes;
+        facts.memory.fixed_scratch_bytes = 0;
+        uint64_t kv_bytes = 0;
+        for (size_t l = 0; l < facts.memory.layers.size(); ++l) {
+          kv_bytes += uint64_t(std::max(0, runtime_baked.residency_for(int(l)).kv_device_positions)) *
+                      facts.memory.layers[l].kv_bytes_per_pos;
+        }
+        facts.memory.committed_state_bytes = real_loaded_size.device - std::min(real_loaded_size.device, kv_bytes);
+        facts.memory.workspaces.clear();
+        legal_probe_widths.insert(legal_probe_widths.end(), facts.abilities.graph_widths.begin(),
+                                  facts.abilities.graph_widths.end());
+        legal_probe_widths.push_back(facts.memory.shared_row_buffers);
+        std::sort(legal_probe_widths.begin(), legal_probe_widths.end());
+        legal_probe_widths.erase(std::unique(legal_probe_widths.begin(), legal_probe_widths.end()),
+                                 legal_probe_widths.end());
+        facts.abilities.kernel_widths.clear();
+        for (int w : legal_probe_widths) {
+          const auto ws = exec::query_prefill_workspace(api_, bm_, w, interfaces::PrefillOrder::pass_by_pass);
+          if (ws) {
+            facts.abilities.kernel_widths.push_back(w);
+            facts.memory.workspaces.push_back({w, interfaces::PrefillOrder::pass_by_pass, ws->workspace_bytes});
+          }
+        }
+        step4_layout_facts_.emplace(std::move(facts));
+      }
+    }
     plan::PassPricer single_pricer(runtime_baked, new_planner_speed_, plan::BatchKind::single, live_lw_into,
                                    buf_slots, req.dtypes);
     if (req.branch_points) single_pricer.set_branch_points_fn(*req.branch_points);
