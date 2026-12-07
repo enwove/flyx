@@ -9927,6 +9927,26 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       sz.device_positions = q_layout.device_positions;
       sz.strata_from = q.kv_full_precision_rows > 0 ? std::min(q.kv_full_precision_rows, q_layout.max_ctx)
                                                      : q_layout.max_ctx;
+      // Fix 3 (pre-open quote WITH geometry): copies WITH the bytes quote.
+      // seq_size with per-cache reports total caches with a low-bit copy;
+      // pre-open estimate (no bm_) must report the same, or quoted H0 vs
+      // opened H16 mismatches verification (Fix 2 granule aside). Total copies
+      // = per-cache entries when present (each cache with a copy when the
+      // switch is below ctx and the method keeps copies); 0 when exact
+      // everywhere (switch >= ctx, backend keeps no copy).
+      if (!q.copy_host_per_cache.empty() && sz.strata_from < q_layout.max_ctx) {
+        sz.copies = int32_t(q.copy_host_per_cache.size());
+      } else if (!q.copy_host_per_cache.empty() && q_layout.method != FLYX_KV_READ_ALL) {
+        // Switch at/above ctx but method keeps copies? Backend keeps none when
+        // exact everywhere; per-cache size still counts caches, but copies=0.
+        // Keep 0 to match opened (no copy when exact everywhere).
+        sz.copies = 0;
+      } else {
+        sz.copies = 0;
+      }
+      // Host/device split for the pre-open bill uses the same per-cache
+      // hosted flags when present (hosted = flags != 0), so ring + host bytes
+      // match the geometry WITH the quote.
       obs_c.seq_size = sz;
     } else if (api_->seq_size) {
       flyx_seq_size sz{};
@@ -10603,7 +10623,26 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     }
     layout.method = tiers.method;
     layout.method_arg = tiers.method_arg;
-    layout.copy_host = opt_.kv_copy_gpu >= 0 ? opt_.kv_copy_gpu : 0;
+    // Fix: layout.copy_host counts hosted copies (in host memory), while
+    // --kv-copy-gpu N counts copies kept on GPU (at most N). Hosted =
+    // total - min(N, total). Scalar 0 means all on device (0 hosted).
+    {
+      int total_copies = 0;
+      for (int l = 0; l < n_layers; ++l) {
+        if (l < int(last_layer_meta.size()) && last_layer_meta[size_t(l)].has_kv &&
+            last_layer_meta[size_t(l)].kv_window == 0) {
+          ++total_copies;
+        }
+      }
+      // Attention layers with low-bit copies (STRATA/AUTO, not READ_ALL).
+      if (tiers.method == FLYX_KV_READ_ALL) total_copies = 0;
+      if (opt_.kv_copy_gpu >= 0) {
+        const int on_gpu = std::min(opt_.kv_copy_gpu, total_copies);
+        layout.copy_host = total_copies - on_gpu;
+      } else {
+        layout.copy_host = 0;
+      }
+    }
     // Fix 1: explicit switch flows into the pre-open layout identically on both
     // planners; otherwise exact everywhere for Point 1.
     {
