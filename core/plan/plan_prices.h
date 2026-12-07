@@ -178,13 +178,36 @@ struct ResiduePrefixTable {
   std::vector<int> prefix_unpriceable;  // cumulative unpriceable or unproven pass count per residue chain
   double min_pass_ms = 0.0;
   bool has_any_unpriceable = false;
+  bool all_unpriceable = false;
 
-  bool empty() const noexcept { return width <= 0 || max_p < 0 || prefix_ms.empty(); }
+  bool empty() const noexcept { return width <= 0 || max_p < 0 || (!all_unpriceable && prefix_ms.empty()); }
   size_t memory_bytes() const noexcept {
     return prefix_ms.capacity() * sizeof(double) + prefix_noise.capacity() * sizeof(double) +
            prefix_unpriceable.capacity() * sizeof(int);
   }
   bool operator==(const ResiduePrefixTable&) const = default;
+};
+
+// Sound per-device resource floor prefix table for coupled (e.g. layer_by_layer)
+// multi-pass widths: sums non-once stage solo durations along each residue class
+// mod w so dominated candidates prune in O(1) without running full-group DAGs.
+struct CoupledFloorPrefix {
+  int width = 0;
+  int max_p = -1;
+  bool valid = false;
+  bool all_unpriceable = false;
+  bool has_any_unpriceable = false;
+  uint8_t active_dev_mask = 0;
+  std::array<std::vector<double>, 6> dev_prefix_ms;
+  std::vector<int> prefix_unpriceable;
+
+  bool empty() const noexcept { return !valid || width <= 0 || max_p < 0; }
+  size_t memory_bytes() const noexcept {
+    size_t b = prefix_unpriceable.capacity() * sizeof(int);
+    for (const auto& v : dev_prefix_ms) b += v.capacity() * sizeof(double);
+    return b;
+  }
+  bool operator==(const CoupledFloorPrefix&) const = default;
 };
 
 // Compiled scalar / run-sum profile for one (program, width) pair.
@@ -194,13 +217,15 @@ struct CompiledWidthProfile {
   RunForm form = RunForm::direct_schedule;
   std::vector<CertifiedAffinePiece> pieces;
   ResiduePrefixTable prefix;
+  CoupledFloorPrefix coupled_floor;
   double min_pass_ms = 0.0;
   bool has_any_unpriceable = false;
   bool is_coupled = false;
   bool valid = false;
 
   size_t memory_bytes() const noexcept {
-    size_t b = pieces.capacity() * sizeof(CertifiedAffinePiece) + prefix.memory_bytes();
+    size_t b = pieces.capacity() * sizeof(CertifiedAffinePiece) + prefix.memory_bytes() +
+               coupled_floor.memory_bytes();
     for (const auto& pc : pieces) {
       b += pc.witness_nodes.capacity() * sizeof(int) + pc.missing.capacity();
     }
@@ -225,6 +250,8 @@ struct ExecutionSignatureClass {
 struct InternedProgram {
   int program_id = 0;
   bool is_fenced_scalar = false;
+  bool rows_per_pass_independent = false;
+  int single_pass_equiv_prog_id = -1;
   std::vector<int> layer_signature_class;  // per layer, preserving layer order
   std::vector<ExecutionSignatureClass> classes;
   std::vector<SegmentTailCoverage> tail_coverage;

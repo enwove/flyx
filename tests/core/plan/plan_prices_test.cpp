@@ -1184,6 +1184,385 @@ void test_fused_refusals_zero_alloc_merge_and_joins() {
   }
 }
 
+// Non-affine QSA (BytesCountedBy::estimate + concurrent_ram_profiles) at ctx_max = 32784:
+// MUST compile full-width residue prefix sums (P_w(p+w) = P_w(p) + F(p,w)) and
+// hot u=1 scalar profile quickly with 0 timeouts, 0 fallback to 32768-pass direct DAG,
+// and exact equality against independent PassPricer pass-by-pass replay!
+void test_qsa_32k_residue_prefix_with_concurrent_ram() {
+  constexpr int kCtxMax = 32784;
+  BakedState baked;
+  baked.cpu_threads = 8;
+  baked.residency = {{true, 0, kCtxMax}, {true, 0, kCtxMax}};
+  baked.layer_static = {{0, 0, 1024.0}, {16, 2, 1024.0}};
+  baked.shared_row_buffers = 1024;
+  baked.cached_graph_plans = {
+      make_plan(0, 1, interfaces::ColdExpertPath::cpu, interfaces::PrefillOrder::pass_by_pass),
+      make_plan(0, 8, interfaces::ColdExpertPath::cpu, interfaces::PrefillOrder::pass_by_pass),
+      make_plan(0, 1024, interfaces::ColdExpertPath::cpu, interfaces::PrefillOrder::pass_by_pass),
+  };
+
+  SpeedTable st;
+  add_fixed_costs(st);
+  // Real-style ABI 91 concurrent RAM profile on host: forces schedule_probe_single_pass_affine
+  // to set self_contained = false & affine_eligible = false.
+  {
+    ConcurrentRamProfile crp;
+    crp.cpu_threads = 8;
+    crp.memory_class = HostMemoryClass::pinned;
+    crp.sample_count = 2;
+    crp.cpu_solo_bytes_per_ms = 1e8;
+    crp.dma_h2d_solo_bytes_per_ms = 5e7;
+    crp.dma_d2h_solo_bytes_per_ms = 5e7;
+    crp.concurrent_cpu_bytes_per_ms = 2.8e8;
+    crp.concurrent_dma_h2d_bytes_per_ms = 5e7;
+    crp.concurrent_dma_d2h_bytes_per_ms = 5e7;
+    crp.concurrent_h2d_with_d2h_bytes_per_ms = 5e7;
+    crp.concurrent_d2h_with_h2d_bytes_per_ms = 5e7;
+    st.concurrent_ram_profiles.push_back(crp);
+  }
+  interfaces::LayerDims gdn_dims;
+  gdn_dims.hidden = 64;
+  gdn_dims.recurrent = true;
+  interfaces::LayerDims qsa_dims;
+  qsa_dims.hidden = 64;
+  qsa_dims.n_heads = 4;
+  qsa_dims.head_dim = 16;
+  qsa_dims.qsa_sink = 64;
+  qsa_dims.qsa_keep = 31;
+  qsa_dims.qsa_group = 64;  // qsa_cap = 64 + 31*64 = 2048
+
+  add_linear_gpu_series(st, "gdn_op", gdn_dims, BatchKind::single, 1e-3, 1.0, 1e9, 0.5);
+  add_linear_gpu_series(st, "qsa_op", qsa_dims, BatchKind::single, 1e-4, 1.0, 1e9, 0.2);
+  {
+    MeasurementSeries cpu_s;
+    cpu_s.varies = MeasurementSeries::Varies::rows;
+    cpu_s.batch = BatchKind::single;
+    cpu_s.device = interfaces::WorkStage::Device::cpu;
+    cpu_s.precision = FLYX_DT_BF16;
+    cpu_s.kernel = "cpu_moe";
+    cpu_s.dims = qsa_dims;
+    cpu_s.cpu_threads = 8;
+    cpu_s.context_independent = true;
+    cpu_s.points = {make_pt(1e4, 0.5, 0.5, 2, 1), make_pt(1e9, 50.0, 50.0, 2, 1024)};
+    insert_measurement_series(st, cpu_s, nullptr);
+  }
+
+  LayerWorkFn lw_qsa = [gdn_dims, qsa_dims](int layer, const interfaces::LayerWorkInput& in)
+      -> std::optional<interfaces::LayerWork> {
+    interfaces::LayerWork lw;
+    lw.layer_index = layer;
+    const int p = in.shape.context_pos;
+    const int r = in.shape.rows;
+    if (layer == 0) {
+      interfaces::WorkStage s{"gdn", interfaces::WorkStage::Device::gpu, FLYX_DT_BF16, "gdn_op", 0,
+                              double(r) * 100.0};
+      s.dims = gdn_dims;
+      lw.stages = {s};
+    } else {
+      const int eff_p = std::min(p, 2048);
+      interfaces::WorkStage q{"qsa", interfaces::WorkStage::Device::gpu, FLYX_DT_BF16, "qsa_op", 0,
+                              double(r) * (100.0 + double(eff_p))};
+      q.dims = qsa_dims;
+      interfaces::WorkStage c{"moe_cpu", interfaces::WorkStage::Device::cpu, FLYX_DT_BF16, "cpu_moe",
+                              double(r) * 1e5, double(r) * 1e5};
+      c.dims = qsa_dims;
+      c.depends_on = {0};
+      lw.stages = {q, c};
+      // Emulate QSA BytesCountedBy::estimate tagging on initial query (cleared when
+      // PassPricer re-queries with measured_gpu_pcie_kv_positions bound).
+      if (!in.placement.measured_gpu_pcie_kv_positions && p < 2048) {
+        lw.access_pattern_counted_by = interfaces::BytesCountedBy::estimate;
+      }
+    }
+    lw.valid = true;
+    return lw;
+  };
+
+  PassPricer pricer(baked, st, BatchKind::single, lw_qsa);
+  MoveCost moves(pricer.time_source());
+  PlanDomain dom{BatchKind::single, 32768, kCtxMax, false};
+  std::string missing;
+  auto prices = PlanPrices::build(dom, baked.cached_graph_plans, pricer, moves, choose, &missing, "qsa-32k");
+  check(prices.has_value(), "non-affine QSA ctx_max=32784 builds (" + missing + ")");
+  if (!prices) return;
+  check(prices->programs.size() == 1 && prices->programs[0].is_fenced_scalar,
+        "QSA pass_by_pass with concurrent_ram stays fenced_scalar");
+  const auto& hp1 = prices->programs[0].hot_decode_profiles[1];
+  check(hp1.valid && hp1.form == RunForm::residue_prefix && hp1.max_p == kCtxMax - 1 &&
+            hp1.prefix.prefix_ms.size() == size_t(kCtxMax),
+        "u=1 hot profile builds full ctx_max=32784 residue_prefix table");
+  const auto* wp1024 = prices->programs[0].find_width_profile(1024);
+  check(wp1024 != nullptr && wp1024->valid && wp1024->form == RunForm::residue_prefix &&
+            wp1024->max_p == kCtxMax - 1024,
+        "w=1024 full-width profile builds full ctx_max=32784 residue_prefix table");
+
+  // Verify exact parity against direct single-pass PassPricer replay across key points & runs.
+  PickScratch sc;
+  prices->init_scratch(sc);
+  for (int c : {0, 100, 2047, 2048, 4096, 16384, 32768}) {
+    for (int r : {1, 8, 128, 2048, 8192}) {
+      if (c + r > kCtxMax) continue;
+      const PickedPlan pk = pick_offload_plan(*prices, make_single_key(r, c), sc);
+      check(pk.plan != nullptr, "QSA 32K pick succeeds at c=" + std::to_string(c) + " r=" + std::to_string(r));
+      if (!pk.plan) continue;
+      // Independent pass-by-pass replay for winning candidate:
+      SplitInput si{baked.split_rules, {}, false};
+      CompressedSplit cs;
+      split_passes_compressed_into(make_single_key(r, c), pk.plan->rows_per_pass, si, cs);
+      PassPricerScratch ref_psc;
+      double ref_ms = 0.0;
+      for (const auto& run : cs.runs) {
+        for (int k = 0; k < run.count; ++k) {
+          PassShape ps{run.start_context + k * run.width, run.width, run.phase, run.group_id, {}};
+          const PricedTime pt = pricer.passes_time(*pk.plan, std::span<const PassShape>(&ps, 1), nullptr, nullptr,
+                                                   &ref_psc);
+          ref_ms += pt.ms;
+        }
+      }
+      check(near(sc.picked_pass_ms, ref_ms, 1e-8),
+            "QSA 32K residue_prefix matches exact pass replay at c=" + std::to_string(c) + " r=" + std::to_string(r));
+    }
+  }
+}
+
+// Parity between plain and compiled modes on a stay + loan QuotedCandidate set,
+// plus non-empty ev.missing propagation in plain, compiled residue_prefix,
+// and compiled coupled_floor paths.
+void test_plain_compiled_stay_loan_and_missing_parity() {
+  // Part A: Stay + Loan QuotedCandidate parity between plain_mode=true and plain_mode=false.
+  {
+    BakedState baked;
+    baked.cpu_threads = 8;
+    baked.residency = {{false, 4, 256}};
+    baked.layer_static = {{8, 2, 1024.0}};
+    baked.shared_row_buffers = 8;
+    const OffloadPlan stay_1 = make_plan(4, 1, interfaces::ColdExpertPath::cpu, interfaces::PrefillOrder::pass_by_pass);
+    const OffloadPlan stay_8 = make_plan(4, 8, interfaces::ColdExpertPath::cpu, interfaces::PrefillOrder::pass_by_pass);
+    const OffloadPlan loan_64_pbp =
+        make_plan(2, 64, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::pass_by_pass);
+    const OffloadPlan loan_64_lbl =
+        make_plan(2, 64, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::layer_by_layer);
+    baked.cached_graph_plans = {stay_1, stay_8, loan_64_pbp, loan_64_lbl};
+
+    auto make_qc = [&](const OffloadPlan& p, const std::string& cid, bool is_loan, const OffloadPlan* ret_plan) {
+      QuotedCandidate qc;
+      qc.plan = p;
+      qc.fits = true;
+      qc.candidate_id = cid;
+      qc.quote_id = "q_" + cid;
+      qc.quote_version = 1;
+      qc.outward_quote = QuoteRef{cid, "q_" + cid, 1};
+      qc.evict_bytes = is_loan ? (2ULL << 20) : 0;
+      qc.reload_bytes = is_loan ? 0 : 0;
+      if (is_loan && ret_plan) {
+        qc.return_plan = *ret_plan;
+        qc.return_fence_bytes = 2ULL << 20;
+        qc.return_evict_bytes = 0;
+        qc.return_reload_bytes = 2ULL << 20;
+        qc.return_quote = QuoteRef{"stay_8", "q_ret_" + cid, 1};
+      } else {
+        qc.return_evict_bytes = 0;
+        qc.return_reload_bytes = 0;
+      }
+      LayerTrafficOverlay ov;
+      ov.layer = 0;
+      ov.resident_experts = p.experts_per_layer;
+      ov.weight_upload_bytes = is_loan ? 1e6 : 0.0;
+      qc.layer_overlays.push_back(ov);
+      return qc;
+    };
+
+    const std::vector<QuotedCandidate> quoted = {
+        make_qc(stay_1, "stay_1", false, nullptr),
+        make_qc(stay_8, "stay_8", false, nullptr),
+        make_qc(loan_64_pbp, "loan_64_pbp", true, &stay_8),
+        make_qc(loan_64_lbl, "loan_64_lbl", true, &stay_8),
+    };
+
+    SpeedTable st;
+    add_fixed_costs(st);
+    {
+      ConcurrentRamProfile crp;
+      crp.cpu_threads = 8;
+      crp.memory_class = HostMemoryClass::pinned;
+      crp.sample_count = 2;
+      crp.cpu_solo_bytes_per_ms = 1e8;
+      crp.dma_h2d_solo_bytes_per_ms = 5e7;
+      crp.dma_d2h_solo_bytes_per_ms = 5e7;
+      crp.concurrent_cpu_bytes_per_ms = 2.8e8;
+      crp.concurrent_dma_h2d_bytes_per_ms = 5e7;
+      crp.concurrent_dma_d2h_bytes_per_ms = 5e7;
+      crp.concurrent_h2d_with_d2h_bytes_per_ms = 5e7;
+      crp.concurrent_d2h_with_h2d_bytes_per_ms = 5e7;
+      st.concurrent_ram_profiles.push_back(crp);
+    }
+    interfaces::LayerDims dims;
+    dims.hidden = 64;
+    add_linear_gpu_series(st, "op_gpu", dims, BatchKind::single, 0.05, 1.0, 1e6);
+    {
+      MeasurementSeries cpu_s;
+      cpu_s.varies = MeasurementSeries::Varies::rows;
+      cpu_s.batch = BatchKind::single;
+      cpu_s.device = interfaces::WorkStage::Device::cpu;
+      cpu_s.precision = FLYX_DT_BF16;
+      cpu_s.kernel = "op_cpu";
+      cpu_s.dims = dims;
+      cpu_s.cpu_threads = 8;
+      cpu_s.context_independent = true;
+      cpu_s.points = {make_pt(1.0, 0.2, 0.2, 2, 1), make_pt(1e6, 200.0, 200.0, 2, 128)};
+      insert_measurement_series(st, cpu_s, nullptr);
+    }
+
+    LayerWorkFn lw_fn = [dims](int layer, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+      interfaces::LayerWork lw;
+      lw.layer_index = layer;
+      const double cold_frac = double(in.placement.cold_expert_indices.size()) / 8.0;
+      interfaces::WorkStage g{"gpu", interfaces::WorkStage::Device::gpu, FLYX_DT_BF16, "op_gpu", 0,
+                              double(in.shape.rows) * 10.0 + 0.01 * double(in.shape.context_pos)};
+      g.dims = dims;
+      interfaces::WorkStage c{"cpu", interfaces::WorkStage::Device::cpu, FLYX_DT_BF16, "op_cpu",
+                              double(in.shape.rows) * (1.0 + cold_frac), double(in.shape.rows) * (1.0 + cold_frac)};
+      c.dims = dims;
+      c.depends_on = {0};
+      lw.stages = {g, c};
+      lw.valid = true;
+      return lw;
+    };
+
+    PassPricer pricer(baked, st, BatchKind::single, lw_fn);
+    MoveCost moves(pricer.time_source());
+    PlanDomain dom_plain{BatchKind::single, 256, 256, false, false, /*plain_mode=*/true};
+    PlanDomain dom_comp{BatchKind::single, 256, 256, false, false, /*plain_mode=*/false};
+    std::string miss_p, miss_c;
+    auto pp = PlanPrices::build(dom_plain, quoted, pricer, moves, choose, &miss_p, "stay-loan-plain");
+    auto pc = PlanPrices::build(dom_comp, quoted, pricer, moves, choose, &miss_c, "stay-loan-comp");
+    check(pp.has_value() && pc.has_value(), "stay+loan builds in both plain (" + miss_p + ") and compiled (" + miss_c + ")");
+    if (pp && pc) {
+      check(pp->seams.prices == std::string("plain_plan_prices") &&
+                pc->seams.prices == std::string(PlanPrices::implementation_name()),
+            "seam implementation names reflect plain vs compiled");
+      PickScratch sp, sc;
+      pp->init_scratch(sp);
+      pc->init_scratch(sc);
+      for (const auto& [r, c] : std::vector<std::pair<int, int>>{{1, 0}, {1, 64}, {8, 32}, {64, 0}, {128, 0}}) {
+        const WorkKey wk = make_single_key(r, c);
+        const PickedPlan rp = pick_offload_plan(*pp, wk, sp);
+        const PickedPlan rc = pick_offload_plan(*pc, wk, sc);
+        check(rp.plan != nullptr && rc.plan != nullptr && *rp.plan == *rc.plan,
+              "stay+loan plain vs compiled pick parity at r=" + std::to_string(r) + " c=" + std::to_string(c));
+        check(near(sp.picked_total_ms, sc.picked_total_ms, 1e-8),
+              "stay+loan plain vs compiled price parity at r=" + std::to_string(r) + " c=" + std::to_string(c));
+        check((rp.outward_quote != nullptr) == (rc.outward_quote != nullptr) &&
+                  (rp.return_quote != nullptr) == (rc.return_quote != nullptr) &&
+                  rp.return_fence_bytes == rc.return_fence_bytes,
+              "stay+loan quotes and return_fence_bytes preserved identically");
+      }
+    }
+  }
+
+  // Part B: ev.missing propagation in BOTH plain and compiled modes (including residue_prefix
+  // all_unpriceable and coupled_floor floor_st < 0).
+  {
+    BakedState baked;
+    baked.cpu_threads = 8;
+    baked.residency = {{true, 0, 128}};
+    baked.layer_static = {{0, 0, 1024.0}};
+    baked.shared_row_buffers = 8;
+    const OffloadPlan ok_plan = make_plan(0, 1, interfaces::ColdExpertPath::cpu, interfaces::PrefillOrder::pass_by_pass);
+    const OffloadPlan bad_pbp = make_plan(0, 8, interfaces::ColdExpertPath::cpu, interfaces::PrefillOrder::pass_by_pass);
+    const OffloadPlan bad_lbl =
+        make_plan(0, 8, interfaces::ColdExpertPath::cpu, interfaces::PrefillOrder::layer_by_layer);
+    baked.cached_graph_plans = {ok_plan, bad_pbp, bad_lbl};
+
+    SpeedTable st;
+    add_fixed_costs(st);
+    interfaces::LayerDims dims;
+    dims.hidden = 64;
+    add_linear_gpu_series(st, "ok_k", dims, BatchKind::single, 1.0, 1.0, 1e6);
+    {
+      MeasurementSeries cpu_s;
+      cpu_s.varies = MeasurementSeries::Varies::rows;
+      cpu_s.batch = BatchKind::single;
+      cpu_s.device = interfaces::WorkStage::Device::cpu;
+      cpu_s.precision = FLYX_DT_BF16;
+      cpu_s.kernel = "ok_cpu";
+      cpu_s.dims = dims;
+      cpu_s.cpu_threads = 8;
+      cpu_s.context_independent = true;
+      cpu_s.points = {make_pt(1.0, 1.0, 1.0, 2, 1), make_pt(1e6, 100.0, 100.0, 2, 128)};
+      insert_measurement_series(st, cpu_s, nullptr);
+    }
+    // Note: "missing_k" is intentionally NOT in SpeedTable, AND we add concurrent_ram_profiles
+    // so bad_pbp compiles to residue_prefix (all_unpriceable) and bad_lbl compiles to coupled_floor!
+    {
+      ConcurrentRamProfile crp;
+      crp.cpu_threads = 8;
+      crp.memory_class = HostMemoryClass::pinned;
+      crp.sample_count = 2;
+      crp.cpu_solo_bytes_per_ms = 1e8;
+      crp.dma_h2d_solo_bytes_per_ms = 5e7;
+      crp.dma_d2h_solo_bytes_per_ms = 5e7;
+      crp.concurrent_cpu_bytes_per_ms = 2.8e8;
+      crp.concurrent_dma_h2d_bytes_per_ms = 5e7;
+      crp.concurrent_dma_d2h_bytes_per_ms = 5e7;
+      crp.concurrent_h2d_with_d2h_bytes_per_ms = 5e7;
+      crp.concurrent_d2h_with_h2d_bytes_per_ms = 5e7;
+      st.concurrent_ram_profiles.push_back(crp);
+    }
+
+    LayerWorkFn lw_fn = [dims](int layer, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+      interfaces::LayerWork lw;
+      lw.layer_index = layer;
+      const std::string kname = (in.shape.rows_per_pass == 1) ? "ok_k" : "missing_k";
+      interfaces::WorkStage g{"g", interfaces::WorkStage::Device::gpu, FLYX_DT_BF16, kname, 0,
+                              double(in.shape.rows) + 0.01 * double(in.shape.context_pos)};
+      g.dims = dims;
+      interfaces::WorkStage c{"c", interfaces::WorkStage::Device::cpu, FLYX_DT_BF16, "ok_cpu", double(in.shape.rows),
+                              double(in.shape.rows)};
+      c.dims = dims;
+      c.depends_on = {0};
+      lw.stages = {g, c};
+      if (!in.placement.measured_gpu_pcie_kv_positions) {
+        lw.access_pattern_counted_by = interfaces::BytesCountedBy::estimate;
+      }
+      lw.valid = true;
+      return lw;
+    };
+
+    PassPricer pricer(baked, st, BatchKind::single, lw_fn);
+    MoveCost moves(pricer.time_source());
+    PlanDomain dom_plain{BatchKind::single, 64, 128, false, false, /*plain_mode=*/true};
+    PlanDomain dom_comp{BatchKind::single, 64, 128, false, false, /*plain_mode=*/false};
+    std::string miss_p, miss_c;
+    auto pp = PlanPrices::build(dom_plain, baked.cached_graph_plans, pricer, moves, choose, &miss_p, "miss-plain");
+    auto pc = PlanPrices::build(dom_comp, baked.cached_graph_plans, pricer, moves, choose, &miss_c, "miss-comp");
+    check(pp.has_value() && pc.has_value(), "missing-scope parity fixture builds");
+    if (pp && pc) {
+      PickScratch sp, sc;
+      pp->init_scratch(sp);
+      pc->init_scratch(sc);
+      const PickedPlan rp = pick_offload_plan(*pp, make_single_key(16, 0), sp);
+      const PickedPlan rc = pick_offload_plan(*pc, make_single_key(16, 0), sc);
+      check(rp.plan != nullptr && rc.plan != nullptr && rp.plan->rows_per_pass == 1 && rc.plan->rows_per_pass == 1,
+            "both plain and compiled fall back to priceable w=1");
+      check(rp.optimality == OptimalityStatus::cheapest_priceable &&
+                rc.optimality == OptimalityStatus::cheapest_priceable,
+            "both report cheapest_priceable when bad_pbp/bad_lbl unpriceable");
+      check(sp.evaluated.size() == 3 && sc.evaluated.size() == 3, "all 3 candidates evaluated");
+      if (sp.evaluated.size() == 3 && sc.evaluated.size() == 3) {
+        check(sp.evaluated[1].feasible_unpriced && !sp.evaluated[1].missing.empty(),
+              "plain sets non-empty ev.missing for bad_pbp");
+        check(sp.evaluated[2].feasible_unpriced && !sp.evaluated[2].missing.empty(),
+              "plain sets non-empty ev.missing for bad_lbl");
+        check(sc.evaluated[1].feasible_unpriced && !sc.evaluated[1].missing.empty(),
+              "compiled residue_prefix(all_unpriceable) sets non-empty ev.missing for bad_pbp");
+        check(sc.evaluated[2].feasible_unpriced && !sc.evaluated[2].missing.empty(),
+              "compiled coupled_floor sets non-empty ev.missing for bad_lbl");
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1196,6 +1575,8 @@ int main() {
   test_missing_non_anchor_tail();
   test_two_rule_non_extrapolation();
   test_fused_refusals_zero_alloc_merge_and_joins();
+  test_qsa_32k_residue_prefix_with_concurrent_ram();
+  test_plain_compiled_stay_loan_and_missing_parity();
 
   std::cout << "plan_prices_test: " << g_checks << " checks, " << g_fails << " failures\n";
   return g_fails == 0 ? 0 : 1;
