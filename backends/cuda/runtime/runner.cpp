@@ -2501,7 +2501,23 @@ int startup_measure_pass_work(flyx_bmodel* m, const flyx_startup_stage_req& req,
         if (cap_delta > 0) m->graph_captures.fetch_sub(cap_delta, std::memory_order_relaxed);
         if (ns_delta > 0) m->graph_capture_ns.fetch_sub(ns_delta, std::memory_order_relaxed);
         if (rc != 0) return rc;
-        if (submit_ms < 0) return fail("startup pass probe: plain round graph did not replay");
+        if (submit_ms < 0) {
+          // No graph replay on this placement (offloaded layer streaming,
+          // pageable exact reads, or no room): time the eager round the
+          // serving path actually runs instead of refusing the load. The
+          // sample covers the same submit-to-published interval as the
+          // graph path below (queue drain, sync, publish).
+          const auto eager_begin = Clock::now();
+          if (const int status = read_result(s, &token); status != 0) return status;
+          const double eager_ms =
+              std::chrono::duration<double, std::milli>(Clock::now() - eager_begin).count();
+          if (i < 0) {
+            if (Clock::now() >= warm_end) i = -1;
+            continue;
+          }
+          add_sample(0, "dispatch", eager_ms, i);
+          continue;
+        }
         if (i < 0) {
           if (const int status = read_result(s, &token); status != 0) return status;
           if (Clock::now() >= warm_end) i = -1;
