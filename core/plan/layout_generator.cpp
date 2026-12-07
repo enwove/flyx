@@ -1079,6 +1079,7 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
 
   const TimeSource time(facts.speed_table, BatchKind::single);
   std::vector<DecodeItem> items;
+  std::vector<DecodeItem> dense_prefix;
   std::vector<LayerResidency> res;
   res.resize(size_t(n_layers));
 
@@ -1143,11 +1144,13 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
         sum_ms += double(rm.rounds) * ms;
       }
     }
-    double score = (sum_ms / total_tokens) / double(lm.dense_bytes);
+    const double score = (sum_ms / total_tokens) / double(lm.dense_bytes);
+    const DecodeItem item{DecodeItem::Kind::dense, l, 1, lm.dense_bytes, score, l};
     if (facts.abilities.dense_prefix_only_at_load && lm.kind == interfaces::LayerKind::transformer) {
-      score *= (1.0 - 1e-12 * double(l + 1));
+      dense_prefix.push_back(item);
+    } else {
+      items.push_back(item);
     }
-    items.push_back(DecodeItem{DecodeItem::Kind::dense, l, 1, lm.dense_bytes, score, l});
   }
 
   // 2. MoE expert chunks (bundled if !per_layer_expert_counts_at_load && !per_layer_expert_counts).
@@ -1247,30 +1250,27 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
   }
 
   uint64_t avail = facts.memory.vram_budget_bytes - reserved - forced_bytes;
-  std::sort(items.begin(), items.end(), [](const DecodeItem& a, const DecodeItem& b) {
-    if (std::abs(a.score_per_byte_per_token - b.score_per_byte_per_token) > 1e-12) {
+  const auto higher_rank = [](const DecodeItem& a, const DecodeItem& b) {
+    if (a.score_per_byte_per_token != b.score_per_byte_per_token) {
       return a.score_per_byte_per_token > b.score_per_byte_per_token;
     }
     return a.tie_order < b.tie_order;
-  });
+  };
+  std::sort(items.begin(), items.end(), higher_rank);
 
   uint64_t kept_weight_bytes = mandatory_weight_bytes;
   uint64_t kept_kv_bytes = 0;
-  for (const auto& it : items) {
-    if (facts.abilities.dense_prefix_only_at_load && it.kind == DecodeItem::Kind::dense &&
-        it.layer >= 0 && facts.memory.layers[size_t(it.layer)].kind == interfaces::LayerKind::transformer) {
-      bool prev_missing = false;
-      for (int prev = 0; prev < it.layer; ++prev) {
-        const auto& plm = facts.memory.layers[size_t(prev)];
-        if (plm.kind == interfaces::LayerKind::transformer && plm.dense_bytes > 0 &&
-            shared_owner[size_t(prev)] == prev && !res[size_t(prev)].dense_on_device) {
-          prev_missing = true;
-          break;
-        }
-      }
-      if (prev_missing) continue;
+  size_t next_item = 0, next_dense = 0;
+  while (next_item < items.size() || next_dense < dense_prefix.size()) {
+    // Only the next layer of a prefix is eligible. Ranking later layers too early can discard them before
+    // their predecessors are placed, even with enough memory for all of them.
+    const bool take_dense = next_dense < dense_prefix.size() &&
+                            (next_item == items.size() || higher_rank(dense_prefix[next_dense], items[next_item]));
+    const auto& it = take_dense ? dense_prefix[next_dense++] : items[next_item++];
+    if (it.bytes > avail) {
+      if (take_dense) next_dense = dense_prefix.size();
+      continue;
     }
-    if (it.bytes > avail) continue;
     avail -= it.bytes;
     switch (it.kind) {
       case DecodeItem::Kind::dense:

@@ -808,6 +808,21 @@ void test_qwen38_64_layer_walkthrough() {
   }
 }
 
+void test_decode_layout_keeps_eligible_dense_prefix() {
+  PlanFacts facts;
+  facts.abilities.dense_prefix_only_at_load = true;
+  facts.memory.layers.resize(2);
+  facts.memory.layers[0].dense_bytes = 100'000'000;
+  facts.memory.layers[1].dense_bytes = 1'000'000;
+  facts.memory.vram_budget_bytes = 101'000'000;
+  setup_pcie_and_fixed_costs(facts.speed_table, 1e6, 1.0);
+
+  DecodeLayoutReport report;
+  const auto layers = decode_layout(facts, &report);
+  check(report.ok && layers.size() == 2 && layers[0].dense_on_device && layers[1].dense_on_device,
+        "a high-ranked later layer stays eligible after its lower-ranked predecessor fits");
+}
+
 }  // namespace
 
 int main() {
@@ -817,5 +832,6 @@ int main() {
   test_balance_w_star_and_trace();
   test_optimal_vs_executable_gap_and_trace();
   test_qwen38_64_layer_walkthrough();
+  test_decode_layout_keeps_eligible_dense_prefix();
   return flyx::test::finish("layout_generator");
 }
