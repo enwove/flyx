@@ -36,6 +36,7 @@
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
+#include "backends/cuda/runtime/stage_range_writer.h"
 #include "backends/cuda/variants/attention_rows.h"
 
 namespace flyx::cuda {
@@ -405,20 +406,9 @@ int startup_query_switches(flyx_bmodel* m, flyx_startup_switch_info* out) {
     for (int32_t i = 0; i < out->n_graph_widths; ++i) out->graph_widths[i] = gw[size_t(i)];
   }
 
+  StageRangeWriter stage_ranges(out);
   auto push_range = [&](const char* sid, const char* kname, int32_t lo, int32_t hi) {
-    if (out->n_stage_ranges >= 24) return;
-    for (int32_t i = 0; i < out->n_stage_ranges; ++i) {
-      if (std::strcmp(out->stage_ranges[i].stage_id, sid) == 0 &&
-          std::strcmp(out->stage_ranges[i].kernel_name, kname) == 0 &&
-          out->stage_ranges[i].row_lo == lo && out->stage_ranges[i].row_hi == hi) {
-        return;
-      }
-    }
-    auto& sr = out->stage_ranges[out->n_stage_ranges++];
-    std::snprintf(sr.stage_id, sizeof(sr.stage_id), "%s", sid);
-    std::snprintf(sr.kernel_name, sizeof(sr.kernel_name), "%s", kname);
-    sr.row_lo = lo;
-    sr.row_hi = hi;
+    (void)stage_ranges.push(sid, kname, lo, hi);
   };
   const int32_t kInf = std::numeric_limits<int32_t>::max();
   for (const Block& b : m->blocks) {
@@ -545,6 +535,11 @@ int startup_query_switches(flyx_bmodel* m, flyx_startup_switch_info* out) {
     } else if (std::holds_alternative<PleBlock>(b)) {
       push_range("ple", "cuda_ple", 1, kInf);
     }
+  }
+  if (stage_ranges.overflowed()) {
+    const std::string msg = stage_ranges.overflow_error();
+    std::fprintf(stderr, "flyx-cuda: %s\n", msg.c_str());
+    return fail(msg);
   }
   return 0;
 }
