@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Kernel tests: GGML block weights, packed: every type and kernel against their float64 values.
 #include "tests/backends/cuda/op_test.cuh"
+#include "backends/cuda/kernels/gemm_internal.h"
 
 #include <cstring>
 #include <stdexcept>
@@ -699,6 +700,90 @@ void test_blocks() {
       }
       CK(cudaFree(const_cast<uint8_t*>(W2.data)));
       CK(cudaFree(const_cast<uint16_t*>(W2.scales)));
+    }
+  }
+
+  // Combined Fix #1 (L2 CTA banding >= 1024 rows) + Fix #4A (predicated tail CTA):
+  // Run a real >= 1024-row unaligned shape where bands > 1 AND Tail=true execute simultaneously,
+  // verifying 0.00e+00 bitwise drift for both overwrite and residual accumulation against both
+  // the aligned banded pass and an unbanded 129-row pass.
+  {
+    const BlockType* iq3 = nullptr;
+    for (const BlockType& bt : kBlockTypes)
+      if (bt.dtype == FLYX_DT_GGML_IQ3_XXS) iq3 = &bt;
+    if (iq3) {
+      constexpr int N = 5120, K = 17408;  // Qwen3.8 FFN down shape (n_tiles = 80 at BN=64, BM=128)
+      const int block_values = blocks_layout(iq3->dtype).values;
+      const auto file = random_blocks(*iq3, size_t(N) * (K / block_values));
+      BlockMat W = up_blocks(iq3->dtype, file, N);
+      W.q8 = true;
+      // Probe the smallest power-of-two band boundary >= 1024 where band_rows + 1 triggers bands > 1.
+      int band_rows = 1024;
+      for (int probe_cap : {1024, 2048, 4096}) {
+        const int test_r = probe_cap + 1;
+        const size_t sc_bytes = scratch_bytes(test_r, K, true, false, true, true, 0);
+        unsigned char* sc_mem = dev<unsigned char>(sc_bytes);
+        Scratch sc = scratch_in(sc_mem, sc_bytes, test_r, K, true, false, 0);
+        Launch L = TL;
+        L.scratch = &sc;
+        float* dx_p = dev<float>(size_t(test_r) * K);
+        float* dy_p = dev<float>(size_t(test_r) * N);
+        CK(cudaMemset(dx_p, 0, size_t(test_r) * K * sizeof(float)));
+        CK(cudaMemset(dy_p, 0, size_t(test_r) * N * sizeof(float)));
+        gemm_blocks(dx_p, K, W, K, dy_p, N, test_r, false, L);
+        CK(cudaDeviceSynchronize());
+        const auto info = gemm_blocks_q8_last_launch();
+        CK(cudaFree(dx_p));
+        CK(cudaFree(dy_p));
+        CK(cudaFree(sc_mem));
+        band_rows = probe_cap;
+        if (info.bands > 1) break;
+      }
+      const int full_rows = band_rows + 128;
+      const size_t sc_bytes = scratch_bytes(full_rows, K, true, false, true, true, 0);
+      unsigned char* sc_mem = dev<unsigned char>(sc_bytes);
+      Scratch sc = scratch_in(sc_mem, sc_bytes, full_rows, K, true, false, 0);
+      Launch L = TL;
+      L.scratch = &sc;
+      const Vec x = randv(size_t(full_rows) * K), initial = randv(size_t(full_rows) * N);
+      const std::vector<float> residual(initial.begin(), initial.end());
+      float* dx = up(x);
+      float* dy = dev<float>(residual.size());
+      for (bool accumulate : {false, true}) {
+        auto pass = [&](int rows, GemmBlocksQ8LaunchInfo* out_info) {
+          CK(cudaMemcpy(dy, residual.data(), residual.size() * sizeof(float), cudaMemcpyHostToDevice));
+          gemm_blocks(dx, K, W, K, dy, N, rows, accumulate, L);
+          CK(cudaGetLastError());
+          if (out_info) *out_info = gemm_blocks_q8_last_launch();
+          std::vector<float> out(size_t(rows) * N);
+          CK(cudaMemcpy(out.data(), dy, out.size() * sizeof(float), cudaMemcpyDeviceToHost));
+          return out;
+        };
+        GemmBlocksQ8LaunchInfo ref_info{}, unbanded_info{};
+        const auto reference = pass(full_rows, &ref_info);
+        const auto unbanded = pass(129, &unbanded_info);
+        for (int rows : {band_rows + 1, band_rows + 33}) {
+          GemmBlocksQ8LaunchInfo info{};
+          const auto out = pass(rows, &info);
+          const bool triggered = info.bands > 1 && info.tail_kernel && unbanded_info.bands == 1;
+          const bool same_ref = std::memcmp(out.data(), reference.data(), out.size() * sizeof(float)) == 0;
+          const bool same_unbanded = std::memcmp(out.data(), unbanded.data(), unbanded.size() * sizeof(float)) == 0;
+          const bool ok = triggered && same_ref && same_unbanded;
+          std::printf("  %-4s IQ3_XXS banded+tail q8 %d rows (bands=%d, final=%d, tail=%d), %s, bitwise vs %d & 129: %s\n",
+                      ok ? "ok" : "FAIL", rows, info.bands, info.final_band_rows, int(info.tail_kernel),
+                      accumulate ? "residual" : "overwrite", full_rows,
+                      !triggered      ? "did not trigger bands>1 + Tail=true"
+                      : !same_ref     ? "different bits vs aligned banded"
+                      : !same_unbanded ? "different bits vs unbanded 129"
+                                      : "0.00e+00 drift");
+          g_fail += !ok;
+        }
+      }
+      CK(cudaFree(dx));
+      CK(cudaFree(dy));
+      CK(cudaFree(sc_mem));
+      CK(cudaFree(const_cast<uint8_t*>(W.data)));
+      CK(cudaFree(const_cast<uint16_t*>(W.scales)));
     }
   }
 

@@ -422,6 +422,13 @@ int gemm_blocks_q8_band_tiles(int dtype, int n_tiles, int K, int bm, int bn, int
   return 0;
 }
 
+namespace {
+thread_local GemmBlocksQ8LaunchInfo g_last_q8_launch{};
+}
+
+void gemm_blocks_q8_record_launch(const GemmBlocksQ8LaunchInfo& info) { g_last_q8_launch = info; }
+GemmBlocksQ8LaunchInfo gemm_blocks_q8_last_launch() { return g_last_q8_launch; }
+
 bool blocks_supported(int dtype, int K) {
   const BlockLayout l = blocks_layout(dtype);
   return l.values != 0 && K > 0 && K % l.values == 0;

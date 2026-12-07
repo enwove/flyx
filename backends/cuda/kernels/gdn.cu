@@ -8,6 +8,7 @@
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/variants/gdn_tuning.h"
 #include <type_traits>
 #include <cooperative_groups.h>
 
@@ -410,7 +411,7 @@ constexpr int kGdnJB = 32, kGdnRT = 16;
 // for 8 rows cost a round of 1 row 7% (cuda_bench gdn 27b on the RTX 5090: 4.63 -> 4.97 us a layer), so rounds of
 // up to 4 rows take the 4-row kernel and 5 to 8 the 8-row one (8 rows 13.3 us a layer against the four kernels'
 // 15.4); from 9 rows the four kernels, the one kernel repeating its key head's q and k conv in every block.
-constexpr int kGdnRoundRows = 3, kGdnRoundFew = 4;
+constexpr int kGdnRoundRows = 8, kGdnRoundFew = 4;
 
 // k . q of one row (normalised, in shared memory), summed by one warp; every lane gets it.
 template <int DK>
@@ -890,7 +891,8 @@ void gdn_conv(const float* mixed, int ld_mixed, const float* conv_w, float* win,
 namespace {
 bool gdn_round_supported(const KernelOptions& opt, const GdnDims& d, int rows, const float* S, size_t s_stride) {
   const bool aligned = reinterpret_cast<uintptr_t>(S) % 16 == 0 && s_stride % 4 == 0;
-  return opt.gdn_round && sm90_or_newer() && aligned && rows >= 1 && rows <= kGdnRoundRows && d.nk > 0 && d.nv % d.nk == 0 &&
+  const int max_rows = std::min(kGdnRoundRows, gdn_tuning(opt.tuning).round_max_rows);
+  return opt.gdn_round && sm90_or_newer() && aligned && rows >= 1 && rows <= max_rows && d.nk > 0 && d.nv % d.nk == 0 &&
          (d.dk == 16 || d.dk == 32 || d.dk == 64 || d.dk == 128) && d.dv <= 8 * kGdnJB && d.ck >= 1 && d.ck <= 8;
 }
 }  // namespace
@@ -956,15 +958,15 @@ bool gdn_round(const float* proj, int ld, const float* conv_w, float* win, size_
 }
 
 void gdn_prep(GdnBufs bufs, int bufs_sel, const float* b, const float* a, int ld_ba, const float* A_log,
-              const float* dt_bias, const DevParams* P, int rows, cudaStream_t st) {
-  const int r_step = rows >= 28 ? 2 : 1;
+              const float* dt_bias, const DevParams* P, int rows, cudaStream_t st, int sku) {
+  const int r_step = gdn_prep_row_step(sku, rows);
   k_gdn_prep<<<dim3(bufs.d.nk + 1, ceil_div(rows, r_step)), 128, 0, st>>>(bufs, bufs_sel, b, a, ld_ba, A_log, dt_bias,
                                                                           P, rows, r_step);
 }
 
 void gdn_prep(GdnBufs bufs, int bufs_sel, const bf16* b, const bf16* a, int ld_ba, const float* A_log,
-              const float* dt_bias, const DevParams* P, int rows, cudaStream_t st) {
-  const int r_step = rows >= 28 ? 2 : 1;
+              const float* dt_bias, const DevParams* P, int rows, cudaStream_t st, int sku) {
+  const int r_step = gdn_prep_row_step(sku, rows);
   k_gdn_prep<bf16><<<dim3(bufs.d.nk + 1, ceil_div(rows, r_step)), 128, 0, st>>>(bufs, bufs_sel, b, a, ld_ba, A_log,
                                                                                 dt_bias, P, rows, r_step);
 }
@@ -1110,22 +1112,22 @@ bool gdn_fold_layers(const GdnLayer* layers, int n, size_t s_stride, size_t w_st
 }
 
 void gdn_gated_norm(const float* o, const float* z, int ld_z, const float* w, float eps, float* y, int rows,
-                    GdnDims d, cudaStream_t st) {
-  const int r_step = rows >= 12 ? 2 : 1;
+                    GdnDims d, cudaStream_t st, int sku) {
+  const int r_step = gdn_gated_norm_row_step(sku, rows);
   k_gdn_gated_norm<<<dim3(d.nv, ceil_div(rows, r_step)), (d.dv + 31) / 32 * 32, 0, st>>>(
       o, z, ld_z, w, eps, Out{y, nullptr, nullptr}, d.nv, d.dv, rows, r_step, d.sigmoid_output);
 }
 
 void gdn_gated_norm_split(const float* o, const float* z, int ld_z, const float* w, float eps, int rows, GdnDims d,
                           const Launch& L, bool q8) {
-  const int r_step = rows >= 12 ? 2 : 1;
+  const int r_step = gdn_gated_norm_row_step(opts(L).tuning, rows);
   k_gdn_gated_norm<<<dim3(d.nv, ceil_div(rows, r_step)), (d.dv + 31) / 32 * 32, 0, L.st>>>(
       o, z, ld_z, w, eps, split_out(L, rows, d.nv * d.dv, q8), d.nv, d.dv, rows, r_step, d.sigmoid_output);
 }
 
 void gdn_gated_norm_split(const float* o, const bf16* z, int ld_z, const float* w, float eps, int rows, GdnDims d,
                           const Launch& L, bool q8) {
-  const int r_step = rows >= 12 ? 2 : 1;
+  const int r_step = gdn_gated_norm_row_step(opts(L).tuning, rows);
   k_gdn_gated_norm<bf16><<<dim3(d.nv, ceil_div(rows, r_step)), (d.dv + 31) / 32 * 32, 0, L.st>>>(
       o, z, ld_z, w, eps, split_out(L, rows, d.nv * d.dv, q8), d.nv, d.dv, rows, r_step, d.sigmoid_output);
 }

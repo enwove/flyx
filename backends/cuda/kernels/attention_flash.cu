@@ -1276,7 +1276,7 @@ void launch_flash_general(const float* q, KvRef kv, int nh, int nkv, int rows, f
         // 24 KiB SMEM lets HB=2 run 4 blocks/SM (8 warps/SM vs HB=3's 6 warps/SM) once the grid fills the GPU;
         // smaller chunks (<512 rows) keep HB=3 for fewer redundant K/V tile reads per KV head.
         const int hb = rows >= 512 ? 2 : 3;
-        if (win.history && win.k_lo % kGqaKeys == 0 && win.k_hi % kGqaKeys == 0 &&
+        if (win.history && rows % kGqaRows == 0 && win.k_lo % kGqaKeys == 0 && win.k_hi % kGqaKeys == 0 &&
             (win.k_lo >= kv.scale_split || win.k_hi <= kv.scale_split)) {
           kv.ks = kv.kscales(win.k_lo);
           kv.vs = kv.vscales(win.k_lo);
@@ -1320,12 +1320,14 @@ void launch_flash(const float* q, KvRef kv, int nh, int nkv, int rows, float sca
 
 bool attention_flash_gqa_cfg(int hb, const float* q, KvRef kv, int nh, int nkv, int hd, int rows, float scale,
                              const DevParams* P, const float* gate, int ld_gate, float* out_f, int ld_out,
-                             const Launch& L, int pos_add, const FlashWindow& win) {
+                             const Launch& L, int pos_add, const FlashWindow& win, bool partial_history) {
   if (!kv.fp8() || nh != 24 || nkv != 4 || hd != 256 || win.sinks) return false;  // the grouped kernels take no sinks
   const Out out = out_f ? Out{out_f, nullptr, nullptr} : split_out(L, rows, nh * hd);
   // A complete historical window uses one set of scales and has no partial or causal tile.
-  if ((hb == 2 || hb == 3 || hb == 6) && win.history && win.k_lo % kGqaKeys == 0 &&
-      win.k_hi % kGqaKeys == 0 && (win.k_lo >= kv.scale_split || win.k_hi <= kv.scale_split)) {
+  // Non-target GPUs keep the whole-row-block guard (rows % kGqaRows == 0) unless enabled by their table rule.
+  if ((hb == 2 || hb == 3 || hb == 6) && win.history && (partial_history || rows % kGqaRows == 0) &&
+      win.k_lo % kGqaKeys == 0 && win.k_hi % kGqaKeys == 0 &&
+      (win.k_lo >= kv.scale_split || win.k_hi <= kv.scale_split)) {
     kv.ks = kv.kscales(win.k_lo);
     kv.vs = kv.vscales(win.k_lo);
     if (hb == 2)
@@ -1369,12 +1371,12 @@ bool attention_flash(const float* q, KvRef kv, int nh, int nkv, int hd, int rows
       for (const auto& r : tables::kFlashGqa)
         if (r.sku == sku && r.nh == nh && r.nkv == nkv && r.hd == hd && r.rows == rows && r.keys == keys)
           return attention_flash_gqa_cfg(r.hb, q, kv, nh, nkv, hd, rows, scale, P, gate, ld_gate, out_f, ld_out, L,
-                                         pos_add, win);
+                                         pos_add, win, r.partial_history != 0);
     }
     for (const auto& r : tables::kFlashGqa)
       if (r.sku == sku && r.nh == nh && r.nkv == nkv && r.hd == hd && rows >= r.row_min && rows <= r.row_max)
         return attention_flash_gqa_cfg(r.hb, q, kv, nh, nkv, hd, rows, scale, P, gate, ld_gate, out_f, ld_out, L,
-                                       pos_add, win);
+                                       pos_add, win, r.partial_history != 0);
   }
   const cudaStream_t st = L.st;
   // null out_f: the next GEMM's input

@@ -1,0 +1,168 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// Pure-CPU unit tests for GPU-scoped GDN/FlashGQA tuning isolation and prefix-reachable
+// split-KV workspace sizing + VMM-aligned linear upper-envelope quoting.
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "backends/cuda/variants/attention_rows.h"
+#include "backends/cuda/variants/flash_gqa_split.h"
+#include "backends/cuda/variants/gdn_tuning.h"
+
+namespace {
+
+int g_fail = 0;
+int g_checks = 0;
+
+void check(bool cond, const char* msg) {
+  ++g_checks;
+  if (!cond) {
+    std::fprintf(stderr, "FAIL: %s\n", msg);
+    ++g_fail;
+  }
+}
+
+int find_sku(const char* name) {
+  for (int i = 0; i < flyx::cuda::tables::kSkuCount; ++i) {
+    if (std::strcmp(flyx::cuda::tables::kSkus[i].name, name) == 0) return i;
+  }
+  return -1;
+}
+
+uint64_t align_up(uint64_t v, uint64_t g) { return (v + g - 1) / g * g; }
+
+void test_non_target_gpu_isolation() {
+  using namespace flyx::cuda;
+  const int s_5070ti = find_sku("rtx5070ti");
+  const int s_5090 = find_sku("rtx5090");
+  const int s_h100 = find_sku("h100sxm");
+  check(s_5070ti >= 0, "rtx5070ti SKU present in generated tables");
+  check(s_5090 >= 0, "rtx5090 SKU present in generated tables");
+  check(s_h100 >= 0, "h100sxm SKU present in generated tables");
+
+  // RTX 5070 Ti gets its measured [gdn] thresholds.
+  const auto t5070 = gdn_tuning(s_5070ti);
+  check(t5070.round_max_rows == 3, "RTX 5070 Ti GDN round_max_rows == 3");
+  check(gdn_prep_row_step(s_5070ti, 27) == 1 && gdn_prep_row_step(s_5070ti, 28) == 2,
+        "RTX 5070 Ti gdn_prep groups 2 rows from 28");
+  check(gdn_gated_norm_row_step(s_5070ti, 11) == 1 && gdn_gated_norm_row_step(s_5070ti, 12) == 2,
+        "RTX 5070 Ti gdn_gated_norm groups 2 rows from 12");
+
+  // Non-target GPUs (RTX 5090, H100 SXM, unknown -1) retain exact origin/main defaults.
+  for (int sku : {s_5090, s_h100, -1}) {
+    const auto t = gdn_tuning(sku);
+    check(t.round_max_rows == 8, "non-target GPU retains GDN fused round_max_rows == 8");
+    check(t.prep_group_from == 64 && t.prep_group_step == 4, "non-target GPU retains gdn_prep 64/4 grouping");
+    check(t.gated_norm_group_from == 64 && t.gated_norm_group_step == 4,
+          "non-target GPU retains gdn_gated_norm 64/4 grouping");
+    check(gdn_prep_row_step(sku, 28) == 1 && gdn_prep_row_step(sku, 63) == 1 && gdn_prep_row_step(sku, 64) == 4,
+          "non-target GPU gdn_prep step unchanged at 28/63/64");
+    check(gdn_gated_norm_row_step(sku, 12) == 1 && gdn_gated_norm_row_step(sku, 63) == 1 &&
+              gdn_gated_norm_row_step(sku, 64) == 4,
+          "non-target GPU gdn_gated_norm step unchanged at 12/63/64");
+    // attention_rows defaults unchanged on non-target GPUs.
+    for (int r = 1; r <= 16; ++r) {
+      const auto ar = attention_rows_config(sku, r);
+      check(ar.max_warps == 8 && ar.min_blocks == 0, "non-target GPU retains default attention_rows launch bounds");
+    }
+    // split-KV disabled on non-target GPUs.
+    check(!flash_gqa_split_has_reachable(sku, 24, 4, 256, 4096, 32784), "non-target GPU has no split-KV rules");
+    check(flash_gqa_split_partial_floats(sku, 24, 4, 256, 4096, 32784) == 0,
+          "non-target GPU reserves 0 split-KV partials");
+  }
+
+  // Non-target GPUs keep partial_history == 0 on all [[flash_gqa]] entries; RTX 5070 Ti enables it.
+  int saw_5070 = 0, saw_5090 = 0;
+  for (const auto& r : tables::kFlashGqa) {
+    if (r.sku == s_5070ti) {
+      ++saw_5070;
+      check(r.partial_history == 1, "RTX 5070 Ti [[flash_gqa]] enables partial_history");
+    } else if (r.sku >= 0) {
+      if (r.sku == s_5090) ++saw_5090;
+      check(r.partial_history == 0, "non-target GPU [[flash_gqa]] keeps partial_history == 0");
+    }
+  }
+  check(saw_5070 == 3 && saw_5090 >= 1, "verified [[flash_gqa]] entries on RTX 5070 Ti and RTX 5090");
+}
+
+void test_split_kv_reachability_and_quote() {
+  using namespace flyx::cuda;
+  const int s_5070ti = find_sku("rtx5070ti");
+  constexpr int nh = 24, nkv = 4, hd = 256;
+
+  // 1. max_ctx = 4096 (< prefix_min = 6144): split-KV is unreachable, 0 extra bytes reserved/quoted.
+  for (int w : {16, 17, 256, 512, 736, 737, 1024, 2048, 4096}) {
+    check(!flash_gqa_split_has_reachable(s_5070ti, nh, nkv, hd, w, 4096),
+          "max_ctx=4096 reports split-KV unreachable");
+    check(flash_gqa_split_partial_floats(s_5070ti, nh, nkv, hd, w, 4096) == 0,
+          "max_ctx=4096 reserves 0 split-KV partials");
+  }
+  check(flash_gqa_split_config(s_5070ti, nh, nkv, hd, 512, 3584, 4096).splits == 0,
+        "max_ctx=4096 runtime dispatch never selects split-KV");
+
+  // 2. Partial reachability near prefix_min (max_ctx = 6200 -> at most 56 rows can start at >= 6144).
+  check(flash_gqa_split_has_reachable(s_5070ti, nh, nkv, hd, 512, 6200),
+        "max_ctx=6200 reaches band 1 for narrow passes");
+  check(flash_gqa_split_partial_floats(s_5070ti, nh, nkv, hd, 512, 6200) == flash_gqa_split_floats(56, nh, hd, 7),
+        "max_ctx=6200 caps reserved partials at reachable 56 rows");
+  check(flash_gqa_split_config(s_5070ti, nh, nkv, hd, 56, 6144, 6200).splits == 7,
+        "max_ctx=6200 allows 56 rows at prefix 6144");
+  check(flash_gqa_split_config(s_5070ti, nh, nkv, hd, 57, 6144, 6200).splits == 0,
+        "max_ctx=6200 rejects 57 rows at prefix 6144 (exceeds max_ctx)");
+
+  // 3. Linear upper-envelope quoting across realistic Qwen3.8-27B prefill workspace with 2 MiB VMM alignment.
+  constexpr uint64_t kVmmGran = 2ull * 1024 * 1024;  // 2 MiB CUDA VMM granularity
+  constexpr uint64_t kBaseFixed = 4ull * 1024 * 1024;
+  constexpr uint64_t kBasePerRow = 52ull * 1024;     // ~52 KiB/row non-partial prefill buffers
+  constexpr uint64_t kInputsPerRow = 1024;
+
+  for (int max_ctx : {6200, 8192, 16384, 32784}) {
+    const int w_max = std::min(16384, std::max(4096, max_ctx));
+    auto raw_set = [&](int w) -> uint64_t {
+      const size_t base_part = flash_gqa_split_floats(std::min(w, 16), nh, hd, 8);
+      const size_t split_part = flash_gqa_split_partial_floats(s_5070ti, nh, nkv, hd, w, max_ctx);
+      const uint64_t part_bytes = uint64_t(std::max(base_part, split_part)) * sizeof(float);
+      return kBaseFixed + uint64_t(w) * kBasePerRow + part_bytes;
+    };
+    auto unaligned = [&](int w) -> uint64_t { return raw_set(w) + uint64_t(w) * kInputsPerRow; };
+    auto aligned = [&](int w) -> uint64_t { return align_up(raw_set(w), kVmmGran) + uint64_t(w) * kInputsPerRow; };
+
+    std::vector<int> crit{16, 17, 256, 512, 1024, 2048, 4096};
+    flash_gqa_split_append_critical_widths(s_5070ti, nh, nkv, hd, w_max, max_ctx, crit);
+    uint64_t fixed = 0, per_row = 0;
+    prefill_linear_upper_envelope(crit, w_max, kVmmGran, unaligned, aligned, &fixed, &per_row);
+
+    // Must never under-quote ANY integer width in [1, w_max], including VMM alignment and band boundaries.
+    bool all_ok = true;
+    for (int w = 1; w <= w_max; ++w) {
+      const uint64_t quoted = fixed + uint64_t(w) * per_row;
+      const uint64_t actual = aligned(w);
+      if (quoted < actual) {
+        std::fprintf(stderr, "FAIL: under-quoted at max_ctx=%d w=%d: quoted=%llu < actual=%llu\n", max_ctx, w,
+                     static_cast<unsigned long long>(quoted), static_cast<unsigned long long>(actual));
+        all_ok = false;
+        break;
+      }
+    }
+    check(all_ok, "linear envelope upper-bounds VMM-aligned actual workspace at every width 1..w_max");
+
+    // Verify specific required band boundaries explicitly.
+    for (int w : {16, 17, 256, 512, 736, 737, 1024, 2048, 4096}) {
+      if (w <= w_max) {
+        check(fixed + uint64_t(w) * per_row >= aligned(w), "band boundary upper-bounded");
+      }
+    }
+  }
+}
+
+}  // namespace
+
+int main() {
+  test_non_target_gpu_isolation();
+  test_split_kv_reachability_and_quote();
+  std::printf("tuning_workspace_test: %s (%d checks, %d failures)\n", g_fail ? "FAILED" : "PASSED", g_checks, g_fail);
+  return g_fail ? 1 : 0;
+}

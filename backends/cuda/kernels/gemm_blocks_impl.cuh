@@ -22,9 +22,6 @@
 #endif
 
 namespace flyx::cuda {
-
-int gemm_blocks_q8_band_tiles(int dtype, int n_tiles, int K, int bm, int bn, int slots, size_t local_per_cta);
-
 namespace {
 
 template <int NT, int NW, int KW>
@@ -1180,6 +1177,12 @@ void launch_q8(const BlockMat& W, int K, float* y, int ldy, int rows, bool accum
   float* parts = size_t(runs) * rows * W.rows <= sc.q8_parts_cap ? sc.q8_parts : nullptr;  // else in order
   static const int slots = resident_blocks(k_gemm_blocks_q8<F, BN, QK, BM>, 4 * BN, sizeof(S));
   const bool side = fits && (spread == 1 || (spread < 0 && side_by_side(tiles, runs, slots)));
+  // Each band re-reads the full packed weight matrix once from DRAM to keep the band's activation tiles
+  // resident in L2 across all n_tiles column tiles. Requiring rows >= 1024 (8 full BM=128 tiles) ensures
+  // each band carries enough rows to amortize its full weight pass and prevents small-L2 GPUs from
+  // fragmenting short/medium prefills into many weight-bound launches; on large-L2 GPUs (e.g. 48 MiB
+  // RTX 5070 Ti), gemm_blocks_q8_band_tiles() already returns cap >= 8 for K <= 17408 so <= 1024-row
+  // passes fit in a single band regardless.
   int bands = 1;
   if (rows >= 1024 && !side && n_tiles > 1) {
     static const int64_t local_per_cta = [] {
@@ -1198,6 +1201,8 @@ void launch_q8(const BlockMat& W, int K, float* y, int ldy, int rows, bool accum
   // on a tile boundary and uses the same kernel, and only the final tile can be partial.
   const int tiles_per_band = m_tiles / bands, extra_tiles = m_tiles % bands;
   const auto tables = block_tables();
+  int last_count = 0;
+  bool last_tail = false;
   for (int band = 0, first = 0; first < rows; ++band) {
     const int band_tiles = tiles_per_band + (band < extra_tiles);
     const int count = band == bands - 1 ? rows - first : band_tiles * BM;
@@ -1206,7 +1211,8 @@ void launch_q8(const BlockMat& W, int K, float* y, int ldy, int rows, bool accum
     const auto* da = sc.q8_scale + size_t(first) * (K / 32);
     auto* out = y + size_t(first) * ldy;
     const int tail_rows = count % BM;
-    if (tail_rows && tail_rows <= BM - 16) {
+    const bool use_tail = tail_rows && tail_rows <= BM - 16;
+    if (use_tail) {
       static const bool tail_attr = set_dynamic_smem(k_gemm_blocks_q8<F, BN, QK, BM, true>, sizeof(S));
       (void)tail_attr;
       k_gemm_blocks_q8<F, BN, QK, BM, true><<<grid, 4 * BN, sizeof(S), L.st>>>(
@@ -1215,8 +1221,11 @@ void launch_q8(const BlockMat& W, int K, float* y, int ldy, int rows, bool accum
       k_gemm_blocks_q8<F, BN, QK, BM><<<grid, 4 * BN, sizeof(S), L.st>>>(
           tables, a, da, W.data, W.scales, W.rows, K, out, ldy, count, int(accumulate), runs, parts, sc.q8_count);
     }
+    last_count = count;
+    last_tail = use_tail;
     first += count;
   }
+  gemm_blocks_q8_record_launch({bands, BM, last_count, last_tail});
 }
 
 template <class F>

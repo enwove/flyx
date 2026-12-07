@@ -2381,9 +2381,7 @@ std::optional<RuntimeShape> shape_runtime(const flyx_model_desc& d, BackendOptio
   r.session_row = *at_wide > *at_narrow ? (*at_wide - *at_narrow) / 768 : 0;
   r.gather_pool = gather_pool;
   r.gather_lse = gather_lse;
-  const uint64_t narrow = prefill_rows_bytes(&m, 256), wide = prefill_rows_bytes(&m, 1024);
-  r.prefill_row = wide > narrow ? (wide - narrow) / 768 : 0;
-  r.prefill_fixed = narrow - std::min<uint64_t>(narrow, 256 * r.prefill_row);
+  prefill_rows_quote(&m, &r.prefill_fixed, &r.prefill_row);
   return r;
 } catch (const std::exception&) {
   return std::nullopt;

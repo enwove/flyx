@@ -70,6 +70,18 @@ struct BlockTables {
 };
 const BlockTables& block_tables();
 size_t block_table_device_bytes();
+int gemm_blocks_q8_band_tiles(int dtype, int n_tiles, int K, int bm, int bn, int slots, size_t local_per_cta);
+
+// Host-side summary of the most recent launch_q8() dispatch (used by op_test_blocks to verify
+// that banded + predicated-tail tests actually trigger bands > 1 and Tail=true simultaneously).
+struct GemmBlocksQ8LaunchInfo {
+  int bands = 0;
+  int bm = 0;
+  int final_band_rows = 0;
+  bool tail_kernel = false;
+};
+void gemm_blocks_q8_record_launch(const GemmBlocksQ8LaunchInfo& info);
+GemmBlocksQ8LaunchInfo gemm_blocks_q8_last_launch();
 
 // A round (1..16 rows) on GGML block weights whose inputs are 8 bits (W.q8), on the rows blocks_stage left in the
 // launch's scratch (gemm_blocks_round.cu).

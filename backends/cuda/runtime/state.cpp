@@ -18,25 +18,6 @@
 
 namespace flyx::cuda {
 
-FlashGqaSplitConfig flash_gqa_split_config(int sku, int nh, int nkv, int hd, int rows) {
-  for (const auto& rule : tables::kFlashGqaSplit)
-    if (rule.sku == sku && rule.nh == nh && rule.nkv == nkv && rule.hd == hd &&
-        rows >= rule.row_min && rows <= rule.row_max)
-      return {rule.prefix_min, rule.row_min, rule.row_max, rule.hb, rule.splits};
-  return {};
-}
-
-size_t flash_gqa_split_partial_floats(int sku, int nh, int nkv, int hd, int max_rows) {
-  size_t need = 0;
-  for (const auto& rule : tables::kFlashGqaSplit) {
-    if (rule.sku == sku && rule.nh == nh && rule.nkv == nkv && rule.hd == hd && rule.row_min <= max_rows) {
-      const int rows = std::min(max_rows, rule.row_max);
-      need = std::max(need, attention_partial_floats(rows, nh, hd, rule.splits));
-    }
-  }
-  return need;
-}
-
 namespace {
 // A bound MoE block of MXFP4 pass experts (mxfp4_pass_moe as bind leaves it): gpt-oss's clamped SwiGLU, gate|up (one
 // matrix: stacked at load, or fused in the file) and down packed MXFP4 blocks.
@@ -401,7 +382,8 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
                                     : attention_partial_floats(R, a->nh, a->hd, splits));
       if (prefill && flash && !a->window && !a->sinks && a->index_state < 0 && a->kv >= 0 &&
           size_t(a->kv) < m->states.kv.size() && m->states.kv[a->kv].fp8) {
-        part = std::max(part, flash_gqa_split_partial_floats(m->opt.kernels.tuning, a->nh, a->nkv, a->hd, R));
+        part = std::max(part,
+                        flash_gqa_split_partial_floats(m->opt.kernels.tuning, a->nh, a->nkv, a->hd, R, m->max_ctx));
       }
       if (prefill && a->index_state >= 0)
         part = std::max(part, attention_partial_floats(std::min(R, FLYX_MAX_ROWS), a->nh, a->hd, kQsaDecodeSplits));
@@ -535,6 +517,7 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
     b->gdn_o = base_b;
     b->qbuf = base_b;
     b->part = base_b + q_off;
+    b->part_cap_floats = part;
     if (n.attn_state > 0) b->attn_state = separate_state ? b->part + part_span : base_b + q_off;
     if (n.split_state > 0) b->split_state = b->part + part_span;
   } else {
@@ -982,6 +965,36 @@ size_t prefill_rows_bytes(const flyx_bmodel* m, int rows) {
   const size_t gran = vmm_granularity();
   return (prefill_set_bytes(m, rows, 0) + gran - 1) / gran * gran + m->qsa_stage_cap_bytes +
          prefill_inputs_bytes(m, rows);
+}
+
+void prefill_rows_quote(const flyx_bmodel* m, uint64_t* out_fixed, uint64_t* out_row) {
+  const bool flash = m->opt.kernels.attention != kAttnSplit;
+  const int w_max = m->max_ctx > 0 ? std::min(kMaxPrefillRows, std::max(4096, m->max_ctx)) : kMaxPrefillRows;
+  std::vector<int> widths;
+  if (flash) {
+    for (const Block& blk : m->blocks) {
+      if (const auto* a = std::get_if<AttnBlock>(&blk);
+          a && !a->window && !a->sinks && a->index_state < 0 && a->kv >= 0 &&
+          size_t(a->kv) < m->states.kv.size() && m->states.kv[a->kv].fp8) {
+        flash_gqa_split_append_critical_widths(m->opt.kernels.tuning, a->nh, a->nkv, a->hd, w_max, m->max_ctx,
+                                               widths);
+      }
+    }
+  }
+  if (widths.empty()) {
+    const uint64_t narrow = prefill_rows_bytes(m, 256), wide = prefill_rows_bytes(m, 1024);
+    *out_row = wide > narrow ? (wide - narrow) / 768 : 0;
+    *out_fixed = narrow - std::min<uint64_t>(narrow, 256 * *out_row);
+    return;
+  }
+  for (int w : {FLYX_MAX_ROWS, FLYX_MAX_ROWS + 1, 256, 512, 1024, 2048, 4096}) widths.push_back(w);
+  const size_t gran = vmm_granularity();
+  prefill_linear_upper_envelope(
+      std::move(widths), w_max, uint64_t(gran),
+      [&](int w) -> uint64_t {
+        return uint64_t(prefill_set_bytes(m, w, 0) + m->qsa_stage_cap_bytes + prefill_inputs_bytes(m, w));
+      },
+      [&](int w) -> uint64_t { return uint64_t(prefill_rows_bytes(m, w)); }, out_fixed, out_row);
 }
 
 int32_t warm_prefill_rows(flyx_bmodel* m, int32_t longest, int32_t align, int32_t prefilled, int32_t* out,

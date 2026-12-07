@@ -530,6 +530,7 @@ struct RowBufs {
   int* moe_idx = nullptr;
   int gather_rows = -1;
   size_t part_floats = 0;       // round attention partials deferred to build_seq's transient scratch pool
+  size_t part_cap_floats = 0;   // prefill attention partials capacity in floats carved into `part`
   size_t gather_buf_bytes = 0;  // gather_bytes(pairs) deferred to build_seq's transient scratch pool
   uint8_t* gathered = nullptr;  // gather_bytes(pairs): the selected experts' copies, a projection at a time
   int* gather_ids = nullptr;
@@ -2251,6 +2252,8 @@ void free_loan_prefill(flyx_bmodel* m, flyx_plan* p);
 // The device bytes ensure_prefill_rows takes for passes of `rows` rows (the buffers alloc_rows lays out, in the
 // granularity's pieces), allocating nothing.
 size_t prefill_rows_bytes(const flyx_bmodel* m, int rows);
+// Linear upper-envelope quote `(fixed, per_row)` for prefill workspace across all supported pass widths.
+void prefill_rows_quote(const flyx_bmodel* m, uint64_t* out_fixed, uint64_t* out_row);
 // The options' kernel tuning table (kernels.tuning) for device 0: none with tuning=defaults, the one tuning= names
 // (refused, saying why, where it is no table or not compiled for the loaded code), else the GPU's own or its
 // architecture's (gemm_tuning_auto; *arch_cc where given).  open_model and estimate_load share it, so an estimate sizes

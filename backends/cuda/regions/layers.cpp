@@ -249,7 +249,7 @@ void gdn_out_project(const RowView& v, const GdnBlock& g, int R, bool fused, boo
     gdn_gated_norm_split(v.b.gdn_o, z, v.ld_proj, g.gated.w, g.gated.eps, R, gd, v.L, g.w_out.q8_inputs());
     gemm_presplit(g.w_out, H, vd, v.b.x, H, R, !g.body_only, v.L);
   } else {
-    gdn_gated_norm(v.b.gdn_o, z, v.ld_proj, g.gated.w, g.gated.eps, v.b.act, R, gd, v.L.st);
+    gdn_gated_norm(v.b.gdn_o, z, v.ld_proj, g.gated.w, g.gated.eps, v.b.act, R, gd, v.L.st, opts(v.L).tuning);
     if (add16) {  // h (H wide; gdn_o in a pass's buffers) is free past the gated norm
       gemm(v.b.act, vd, g.w_out, H, vd, v.b.h, H, R, false, v.L);
       add_rows_bf16(v.b.x, H, v.b.h, H, H, R, v.L.st);
@@ -981,7 +981,8 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
       const int snap_sel = snap_row >= 0 ? kSlotExplicit + s->snap_slot : -1;
       gdn_conv(p16, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, kSlotCur, bf, kSlotCur, s->P, R, st, snap_sel,
                snap_row);
-      gdn_prep(bf, kSlotCur, p16 + C + vd, p16 + C + vd + gd.nv, rv.ld_proj, g.A_log, g.dt_bias, s->P, R, st);
+      gdn_prep(bf, kSlotCur, p16 + C + vd, p16 + C + vd + gd.nv, rv.ld_proj, g.A_log, g.dt_bias, s->P, R, st,
+               opts(L).tuning);
       if (!gdn_chunk(sb.S, sb.s_stride, kSlotCur, bf, s->P, s->position, rv.b.gdn_o, R, st, snap_sel, snap_row))
         gdn_recur(sb.S, sb.s_stride, kSlotCur, kSlotCur, bf, kSlotCur, s->P, rv.b.gdn_o, R, nullptr, false, st);
       gdn_gated_norm_split(rv.b.gdn_o, p16 + C, rv.ld_proj, g.gated.w, g.gated.eps, R, gd, L, g.w_out.q8_inputs());
@@ -1025,7 +1026,7 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
     const GdnBufs& bf = sb.replay;
     gdn_conv(rv.b.proj, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, next, kSkipIfStopped, bf, kSlotCur, s->P,
              R, st, -1, -1, tree);
-    gdn_prep(bf, kSlotCur, b, a, rv.ld_proj, g.A_log, g.dt_bias, s->P, R, st);
+    gdn_prep(bf, kSlotCur, b, a, rv.ld_proj, g.A_log, g.dt_bias, s->P, R, st, opts(L).tuning);
     if (!tree) {
       gdn_recur(sb.S, sb.s_stride, kSlotCur, next, bf, kSlotCur, s->P, rv.b.gdn_o, R, nullptr,
                 direct ? kSkipIfStopped : kSkipNever, st);
@@ -1040,7 +1041,7 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
     const int snap_sel = snap_row >= 0 ? kSlotExplicit + s->snap_slot : -1;
     gdn_conv(rv.b.proj, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, kSlotCur, kSkipNever, bf, kSlotCur, s->P,
              R, st, snap_sel, snap_row);
-    gdn_prep(bf, kSlotCur, b, a, rv.ld_proj, g.A_log, g.dt_bias, s->P, R, st);
+    gdn_prep(bf, kSlotCur, b, a, rv.ld_proj, g.A_log, g.dt_bias, s->P, R, st, opts(L).tuning);
     // Chunks on tensor cores where the shapes allow (numerics.md: P, K); s->position is the pass's first row.
     if (!gdn_chunk(sb.S, sb.s_stride, kSlotCur, bf, s->P, s->position, rv.b.gdn_o, R, st, snap_sel, snap_row))
       gdn_recur(sb.S, sb.s_stride, kSlotCur, kSlotCur, bf, kSlotCur, s->P, rv.b.gdn_o, R, nullptr, false, st);
@@ -1483,8 +1484,8 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
       const auto& options = opts(L);
       if (!ps.round && !L.round_rows && !tree && R > FLYX_MAX_ROWS && !kb.vk && kv.fp8() && !kv.ring &&
           !a.window && !a.sinks && options.attention != kAttnSplit) {
-        const auto config = flash_gqa_split_config(options.tuning, nh, nkv, hd, R);
-        if (config.splits >= 2 && s->position >= config.prefix_min)
+        const auto config = flash_gqa_split_config(options.tuning, nh, nkv, hd, R, s->position, s->m->max_ctx);
+        if (config.splits >= 2 && attention_partial_floats(R, nh, hd, config.splits) <= rv.b.part_cap_floats)
           split_prefill = attention_flash_gqa_split(config.heads_per_block, q_rows, kv, nh, nkv, hd, R, s->position,
                                                     config.splits, scale, s->P, gate, rv.ld_proj, out, nh * hd,
                                                     rv.b.part, L);

@@ -1130,6 +1130,11 @@ if(TARGET flyx-cuda)
   endforeach()
   flyx_register_test(cuda_stream_hc_plan cuda_loader_test stream-hc)
   flyx_register_test(cuda_stream_indexer_plan cuda_loader_test stream-indexer)
+  add_executable(tuning_workspace_test backends/cuda/tuning_workspace_test.cpp)
+  target_include_directories(tuning_workspace_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include
+                             ${CMAKE_BINARY_DIR}/generated)
+  add_dependencies(tuning_workspace_test flyx_gemm_tables)
+  flyx_register_test(tuning_workspace tuning_workspace_test)
 endif()
 
 # On Windows these programs read their files by UTF-8 paths as flyx does (a build tree under a user folder named in

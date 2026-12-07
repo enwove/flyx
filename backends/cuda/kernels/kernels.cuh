@@ -1556,7 +1556,7 @@ bool attention_flash(const float* q, KvRef kv, int nh, int nkv, int hd, int rows
 // The FP8 24:4, HD 256 grouped kernel with 2, 3 or 6 query heads per block (tuner and bit tests).
 bool attention_flash_gqa_cfg(int hb, const float* q, KvRef kv, int nh, int nkv, int hd, int rows, float scale,
                              const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out, const Launch& L,
-                             int pos_add = 0, const FlashWindow& win = FlashWindow{});
+                             int pos_add = 0, const FlashWindow& win = FlashWindow{}, bool partial_history = false);
 // Strata attention for a round's causal rows at P->position + r: the low-bit copy's attention for
 // every position, each row's StrataScratch::how pairs most attended to replaced by the cache's own values (kv.k / kv.v,
 // FP8 or binary16, in device or host memory).  The shapes strata_supported names; `partial` as attention_split's.
@@ -1743,9 +1743,9 @@ void gdn_conv(const bf16* mixed, int ld_mixed, const float* conv_w, float* win, 
               int snap_sel = -1, int snap_row = -1);
 // q,k l2-normalised (q also * 1/sqrt(dk)); beta = sigmoid(b); g = -exp(A_log) * softplus(a + dt_bias).
 void gdn_prep(GdnBufs bufs, int bufs_sel, const float* b, const float* a, int ld_ba, const float* A_log,
-              const float* dt_bias, const DevParams* P, int rows, cudaStream_t st);
+              const float* dt_bias, const DevParams* P, int rows, cudaStream_t st, int sku = -1);
 void gdn_prep(GdnBufs bufs, int bufs_sel, const bf16* b, const bf16* a, int ld_ba, const float* A_log,
-              const float* dt_bias, const DevParams* P, int rows, cudaStream_t st);  // bf16 rows (gdn_conv's)
+              const float* dt_bias, const DevParams* P, int rows, cudaStream_t st, int sku = -1);  // bf16 rows (gdn_conv's)
 // Recurrence over rows.  S: [4][nv][dv][dk].  Reads slot in_sel, writes slot out_sel (skip if < 0).
 // out [rows, nv*dv] may be null (fold).  rows = rows_dev ? *rows_dev + 1 : rows.
 // skip: a SkipWhen (true = kSkipIfNoop).
@@ -1798,7 +1798,7 @@ void gdn_compact(const GdnLayer* layers, int n, GdnBufs bufs, const DevParams* P
                  cudaStream_t st);
 // y = rmsnorm(o per head, w) * silu(z)   (o: [rows, nv*dv])
 void gdn_gated_norm(const float* o, const float* z, int ld_z, const float* w, float eps, float* y, int rows,
-                    GdnDims d, cudaStream_t st);
+                    GdnDims d, cudaStream_t st, int sku = -1);
 // A round's whole mixer between the two projections in one kernel (rows <=
 // 16): gdn_conv, gdn_prep, gdn_recur with outputs and gdn_gated_norm on the
 // proj rows [mixed | z | b | a], with the same bits.  Reads window, state and

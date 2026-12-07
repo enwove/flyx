@@ -76,7 +76,7 @@ void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused) {
     const GdnBufs& bf = sb.replay;
     gdn_conv(proj, v.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, next, kSkipIfStopped, bf, kSlotCur, s->P,
              ps.rows, st);
-    gdn_prep(bf, kSlotCur, b, a, v.ld_proj, g.A_log, g.dt_bias, s->P, ps.rows, st);
+    gdn_prep(bf, kSlotCur, b, a, v.ld_proj, g.A_log, g.dt_bias, s->P, ps.rows, st, opts(v.L).tuning);
     gdn_recur(sb.S, sb.s_stride, kSlotCur, next, bf, kSlotCur, s->P, v.b.gdn_o + size_t(bp.first[i]) * vd, ps.rows,
               nullptr, direct ? kSkipIfStopped : kSkipNever, st);
   }
