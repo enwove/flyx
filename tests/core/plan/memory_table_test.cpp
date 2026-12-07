@@ -8,7 +8,9 @@
 
 #include <type_traits>
 #include "core/interfaces/options.h"
+#include "core/plan/candidate_source.h"
 #include "core/plan/memory_table.h"
+#include "core/plan/price.h"
 #include "tests/common/check.h"
 #include "tests/common/memory_table_test_adapter.h"
 
@@ -4600,6 +4602,213 @@ int main() {
       auto q = tbl.memory_needed(req, &q_err);
       check(q.has_value(), "#7b: post-open L2 quotes cleanly (" + q_err + ")");
     }
+  }
+
+  // Dual-lane PLE within ONE phase: MemoryTable preserves per-lane terms without overwriting,
+  // CandidateSource forwards every lane term into IndependentTransferTerms, price_independent_transfers
+  // prices pinned vs pageable against their own SpeedTable series and sums durations, and std::nullopt
+  // lane is explicitly refused.
+  {
+    using Lane = plan::HostMemoryClass;
+    using TP = plan::MemoryNeeded::CandidateQuote::Phase;
+    using TU = plan::MemoryNeeded::CandidateQuote::BytesPer;
+    using TS = plan::MemoryNeeded::CandidateQuote::BytesCountedBy;
+    using Device = interfaces::WorkStage::Device;
+    plan::MemoryEntry dense;
+    dense.layer = 0;
+    dense.expert = -1;
+    dense.kind = plan::MemoryEntry::Kind::whole_layer;
+    dense.location = plan::MemoryLocation::gpu;
+    dense.bytes = 1000;
+    std::vector<plan::MemoryEntry> ple_entries = {dense};
+    plan::MemoryEntry p0;
+    p0.kind = plan::MemoryEntry::Kind::ple_part;
+    p0.table = 0;
+    p0.location = plan::MemoryLocation::pinned_ram;
+    p0.bytes = 16384;
+    ple_entries.push_back(p0);
+    plan::MemoryEntry p1 = p0;
+    p1.table = 1;
+    p1.location = plan::MemoryLocation::pageable_ram;
+    ple_entries.push_back(p1);
+
+    SnapBackend be;
+    be.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
+      plan::MemoryTable::AvailableMemory s;
+      s.free_vram = 8ull << 30;
+      s.pinned_host_budget = 8ull << 30;
+      s.pageable_host_budget = 8ull << 30;
+      return s;
+    };
+    be.main_model_memory = [](const plan::QuoteRequest&) {
+      return plan::MemoryTable::MainModelMemory{1000, 0, 0};
+    };
+    be.seq_size = [](const plan::QuoteRequest& r) {
+      flyx_seq_size s{};
+      s.device = 1000;
+      s.device_positions = r.layout.device_positions;
+      return s;
+    };
+    be.workspace_quote = [](const plan::QuoteRequest&) -> std::optional<uint64_t> { return 64; };
+    be.move_bytes = [](const plan::QuoteRequest&) {
+      return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0ull, 0ull};
+    };
+    be.qsa_pcie_traffic_counted_by = [](const plan::QuoteRequest&) {
+      plan::MemoryTable::QsaPcieTrafficCountedBy c;
+      c.prefill_counted_by = TS::measurement;
+      c.prefill_scope = "qsa_p";
+      c.decode_counted_by = TS::measurement;
+      c.decode_scope = "qsa_d";
+      return c;
+    };
+    be.ple_quote = [](const plan::QuoteRequest&) {
+      plan::MemoryTable::PleQuote q;
+      q.pinned_ram_bytes = 16384;
+      q.pageable_ram_bytes = 16384;
+      q.prefill_pcie_pinned_traffic = {8192, TP::prefill, TU::pass, TS::measurement, "ple_p_pin", true, Lane::pinned};
+      q.prefill_pcie_pageable_traffic = {4096, TP::prefill, TU::pass, TS::measurement, "ple_p_pg", true, Lane::pageable};
+      q.decode_pcie_pinned_traffic = {2048, TP::decode, TU::round, TS::measurement, "ple_d_pin", true, Lane::pinned};
+      q.decode_pcie_pageable_traffic = {1024, TP::decode, TU::round, TS::measurement, "ple_d_pg", true, Lane::pageable};
+      return q;
+    };
+
+    auto make_req = []() {
+      auto r = canned_request();
+      r.gpu_layers = 1;
+      r.gpu_experts_per_layer = 0;
+      r.rows_per_pass = 16;
+      r.kv_full_precision_rows = 0;
+      r.layout.strata_from = 0;
+      r.layout.max_ctx = 4096;
+      r.layout.device_positions = 4096;
+      r.committed_sessions = 1;
+      r.pre_open = true;
+      r.return_bytes = 64;
+      return r;
+    };
+
+    SnapTable tbl(be, ple_entries);
+    std::string err;
+    auto needed = tbl.memory_needed(make_req(), &err);
+    check(needed.has_value() && needed->candidates.size() == 1,
+          "dual-lane PLE memory_needed succeeds (" + err + ")");
+    const auto& cq = needed->candidates[0];
+    check(cq.ple_prefill_pcie_pinned_traffic && cq.ple_prefill_pcie_pinned_traffic->bytes == 8192 &&
+              cq.ple_prefill_pcie_pinned_traffic->host_memory_class == Lane::pinned &&
+              cq.ple_prefill_pcie_pageable_traffic && cq.ple_prefill_pcie_pageable_traffic->bytes == 4096 &&
+              cq.ple_prefill_pcie_pageable_traffic->host_memory_class == Lane::pageable &&
+              cq.ple_decode_pcie_pinned_traffic && cq.ple_decode_pcie_pinned_traffic->bytes == 2048 &&
+              cq.ple_decode_pcie_pinned_traffic->host_memory_class == Lane::pinned &&
+              cq.ple_decode_pcie_pageable_traffic && cq.ple_decode_pcie_pageable_traffic->bytes == 1024 &&
+              cq.ple_decode_pcie_pageable_traffic->host_memory_class == Lane::pageable,
+          "MemoryTable preserves all four per-lane PLE terms untouched");
+
+    plan::BakedState baked;
+    baked.shared_row_buffers = 16;
+    auto cands = plan::CandidateSource::enumerate_for_load(baked, tbl, *needed, &err);
+    check(cands.size() == 1, "CandidateSource::enumerate_for_load yields candidate (" + err + ")");
+    const auto& qc = cands[0];
+    auto find_term = [&](const char* name) -> const plan::IndependentTransferTerm* {
+      for (const auto& t : qc.independent_transfers) {
+        if (t.name == name) return &t;
+      }
+      return nullptr;
+    };
+    const auto* t_pp = find_term("ple_prefill_pcie_pinned_traffic");
+    const auto* t_pg = find_term("ple_prefill_pcie_pageable_traffic");
+    const auto* t_dp = find_term("ple_decode_pcie_pinned_traffic");
+    const auto* t_dg = find_term("ple_decode_pcie_pageable_traffic");
+    check(t_pp && t_pp->bytes == 8192 && t_pp->host_memory_class == Lane::pinned &&
+              t_pg && t_pg->bytes == 4096 && t_pg->host_memory_class == Lane::pageable &&
+              t_dp && t_dp->bytes == 2048 && t_dp->host_memory_class == Lane::pinned &&
+              t_dg && t_dg->bytes == 1024 && t_dg->host_memory_class == Lane::pageable,
+          "CandidateSource forwards all four per-lane PLE terms untouched");
+
+    plan::SpeedTable speed;
+    auto add_series = [&](Lane mc, double rate, plan::BatchKind batch) {
+      plan::MeasurementSeries s;
+      s.varies = plan::MeasurementSeries::Varies::bytes;
+      s.batch = batch;
+      s.device = Device::pcie_h2d;
+      s.host_memory_class = mc;
+      s.cpu_threads = 1;
+      for (double b : {1024.0, 8192.0}) {
+        const double ms = b / rate;
+        s.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, b, ms, ms, 4, 0.0});
+      }
+      std::string diag;
+      check(plan::insert_measurement_series(speed, s, &diag), "insert dual-lane PLE transfer series (" + diag + ")");
+    };
+    add_series(Lane::pinned, 100.0, plan::BatchKind::single);
+    add_series(Lane::pageable, 25.0, plan::BatchKind::single);
+    add_series(Lane::pinned, 100.0, plan::BatchKind::fused_decode);
+    add_series(Lane::pageable, 25.0, plan::BatchKind::fused_decode);
+    plan::TimeSource ts_pre(speed, plan::BatchKind::single);
+    plan::TimeSource ts_dec(speed, plan::BatchKind::fused_decode);
+    plan::PassShape pass;
+    pass.context_pos = 0;
+    pass.rows = 16;
+    pass.phase = plan::WorkPhase::prefill;
+    double prefill_ms = 0.0, decode_ms = 0.0;
+    std::string miss;
+    check(plan::price_independent_transfers(&qc, std::span<const plan::PassShape>(&pass, 1), plan::BatchKind::single,
+                                            ts_pre, /*include_decode=*/false, &prefill_ms, &miss),
+          "dual-lane PLE prefill pricing succeeds (" + miss + ")");
+    const double want_prefill_ms = ts_pre.transfer_ms(Device::pcie_h2d, Lane::pinned, 8192.0, false).ms +
+                                   ts_pre.transfer_ms(Device::pcie_h2d, Lane::pageable, 4096.0, false).ms;
+    check(std::abs(prefill_ms - want_prefill_ms) < 1e-9,
+          "dual-lane PLE prefill transfer_ms equals sum of pinned + pageable series");
+
+    check(plan::price_independent_transfers(&qc, {}, plan::BatchKind::fused_decode, ts_dec, /*include_decode=*/true,
+                                            &decode_ms, &miss),
+          "dual-lane PLE decode pricing succeeds (" + miss + ")");
+    const double want_decode_ms = ts_dec.transfer_ms(Device::pcie_h2d, Lane::pinned, 2048.0, false).ms +
+                                  ts_dec.transfer_ms(Device::pcie_h2d, Lane::pageable, 1024.0, false).ms;
+    check(std::abs(decode_ms - want_decode_ms) < 1e-9,
+          "dual-lane PLE decode transfer_ms equals sum of pinned + pageable series");
+
+    // Unknown (std::nullopt) lane on a nonzero per-lane term must remain std::nullopt and refuse at pricing.
+    auto bad_be = be;
+    bad_be.ple_quote = [orig = be.ple_quote](const plan::QuoteRequest& r) {
+      auto q = orig(r);
+      q->prefill_pcie_pageable_traffic->host_memory_class = std::nullopt;
+      return q;
+    };
+    SnapTable bad_tbl(bad_be, ple_entries);
+    auto bad_needed = bad_tbl.memory_needed(make_req(), &err);
+    check(bad_needed.has_value() && !bad_needed->candidates[0].ple_prefill_pcie_pageable_traffic->host_memory_class,
+          "MemoryTable does not overwrite std::nullopt lane on per-lane PLE term");
+    auto bad_cands = plan::CandidateSource::enumerate_for_load(baked, bad_tbl, *bad_needed, &err);
+    check(bad_cands.size() == 1 &&
+              !plan::price_independent_transfers(&bad_cands[0], std::span<const plan::PassShape>(&pass, 1),
+                                                 plan::BatchKind::single, ts_pre, false, &prefill_ms, &miss) &&
+              miss.find("unknown PCIe lane") != std::string::npos,
+          "dual-lane PLE with std::nullopt lane refuses explicitly (" + miss + ")");
+
+    // Mismatched explicit lane or ambiguous legacy+per-lane specification is refused by MemoryTable.
+    auto mismatch_be = be;
+    mismatch_be.ple_quote = [orig = be.ple_quote](const plan::QuoteRequest& r) {
+      auto q = orig(r);
+      q->prefill_pcie_pinned_traffic->host_memory_class = Lane::pageable;
+      return q;
+    };
+    SnapTable mismatch_tbl(mismatch_be, ple_entries);
+    std::string mismatch_err;
+    check(!mismatch_tbl.memory_needed(make_req(), &mismatch_err) &&
+              mismatch_err.find("must have pinned") != std::string::npos,
+          "MemoryTable refuses mismatched lane on prefill_pcie_pinned_traffic (" + mismatch_err + ")");
+
+    auto ambig_be = be;
+    ambig_be.ple_quote = [orig = be.ple_quote](const plan::QuoteRequest& r) {
+      auto q = orig(r);
+      q->prefill_pcie_traffic = {1024, TP::prefill, TU::pass, TS::measurement, "ple_p", true, Lane::pinned};
+      return q;
+    };
+    SnapTable ambig_tbl(ambig_be, ple_entries);
+    std::string ambig_err;
+    check(!ambig_tbl.memory_needed(make_req(), &ambig_err) &&
+              ambig_err.find("ambiguous PLE prefill") != std::string::npos,
+          "MemoryTable refuses ambiguous legacy + per-lane PLE terms (" + ambig_err + ")");
   }
 
   return flyx::test::finish("memory_table_test");

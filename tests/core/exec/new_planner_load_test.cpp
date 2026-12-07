@@ -6,6 +6,7 @@
 // check_layer_ready, open_from_quote, fit_refusal_reason, run_new_planner_load,
 // or check_borrow_target_for_step_b, which do not exist before Step A.
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -26,6 +27,7 @@
 #include "core/plan/memory_table.h"
 #include "core/plan/offload_plan.h"
 #include "core/plan/plan_table.h"
+#include "core/plan/price.h"
 #include "core/session/session.h"
 #include "tests/common/check.h"
 #include "tests/common/memory_table_test_adapter.h"
@@ -5046,6 +5048,144 @@ void explicit_mixed_lanes() {
             unknown.refuse_reason + ")");
 }
 
+void single_phase_dual_lane_ple_test() {
+  using Lane = plan::HostMemoryClass;
+  using Device = interfaces::WorkStage::Device;
+  using Quote = plan::MemoryNeeded::CandidateQuote;
+  FakeRooms rooms;
+  auto entries = dense_entries(2);
+  plan::MemoryEntry ple;
+  ple.table = 0;
+  ple.kind = plan::MemoryEntry::Kind::ple_part;
+  ple.location = plan::MemoryLocation::pinned_ram;
+  ple.bytes = 16384;
+  entries.push_back(ple);
+  ple.table = 1;
+  ple.location = plan::MemoryLocation::pageable_ram;
+  entries.push_back(ple);
+
+  auto backend = fake_backend(rooms);
+  backend.ple_quote = [](const plan::QuoteRequest&) {
+    plan::MemoryTable::PleQuote q;
+    q.pinned_ram_bytes = 16384;
+    q.pageable_ram_bytes = 16384;
+    q.prefill_pcie_pinned_traffic =
+        Quote::PcieTraffic{8192, Quote::Phase::prefill, Quote::BytesPer::pass, Quote::BytesCountedBy::measurement,
+                           "ple_prefill_pinned", true, Lane::pinned};
+    q.prefill_pcie_pageable_traffic =
+        Quote::PcieTraffic{4096, Quote::Phase::prefill, Quote::BytesPer::pass, Quote::BytesCountedBy::measurement,
+                           "ple_prefill_pageable", true, Lane::pageable};
+    q.decode_pcie_pinned_traffic =
+        Quote::PcieTraffic{2048, Quote::Phase::decode, Quote::BytesPer::round, Quote::BytesCountedBy::measurement,
+                           "ple_decode_pinned", true, Lane::pinned};
+    q.decode_pcie_pageable_traffic =
+        Quote::PcieTraffic{1024, Quote::Phase::decode, Quote::BytesPer::round, Quote::BytesCountedBy::measurement,
+                           "ple_decode_pageable", true, Lane::pageable};
+    return q;
+  };
+  LocalObservedTable table(backend, entries);
+  TestMT::set_shape(table, plan::MemorySizeCalculator{});
+  NewPlannerLoadRequest req;
+  req.table = &table;
+  req.candidates = load_opts(1, true);
+  req.candidates.gpu_layers = {2};
+  req.candidates.base_rows = 16;
+  req.candidates.max_rows = 16;
+  req.base_layout = base_layout(64);
+  req.speed = make_unit_speed(64, 16);
+  set_test_workload(req, 16, 2);
+
+  int opens = 0;
+  req.open_once = [&](const Quote& q, std::optional<uint64_t>) {
+    ++opens;
+    check(q.ple_prefill_pcie_pinned_traffic && q.ple_prefill_pcie_pinned_traffic->bytes == 8192 &&
+              q.ple_prefill_pcie_pinned_traffic->host_memory_class == Lane::pinned &&
+              q.ple_prefill_pcie_pageable_traffic && q.ple_prefill_pcie_pageable_traffic->bytes == 4096 &&
+              q.ple_prefill_pcie_pageable_traffic->host_memory_class == Lane::pageable &&
+              q.ple_decode_pcie_pinned_traffic && q.ple_decode_pcie_pinned_traffic->bytes == 2048 &&
+              q.ple_decode_pcie_pinned_traffic->host_memory_class == Lane::pinned &&
+              q.ple_decode_pcie_pageable_traffic && q.ple_decode_pcie_pageable_traffic->bytes == 1024 &&
+              q.ple_decode_pcie_pageable_traffic->host_memory_class == Lane::pageable,
+          "single-phase dual-lane PLE preserves both pinned and pageable quotes in prefill and decode");
+    return 0;
+  };
+  req.teardown_open = []() {};
+  req.observe_opened = fake_observe_opened(rooms);
+  req.live_snapshot = [rooms]() { return fake_snapshot(rooms); };
+  req.check_layer = all_layers_ready_cb(2);
+
+  // (1) Pinned-only H2D evidence -> refuses pre-open (opens == 0).
+  clear_h2d_series(req.speed);
+  add_transfer_points(req.speed, Device::pcie_h2d, Lane::pinned, {{1024, 100.0}, {8192, 100.0}});
+  opens = 0;
+  const auto pinned_only = run_observed_load(req);
+  check(!pinned_only.ok && opens == 0 &&
+            pinned_only.refuse_reason.find("pcie_h2d(pageable)") != std::string::npos,
+        "dual-lane PLE refuses before open with pinned-only H2D evidence (" + pinned_only.refuse_reason + ")");
+
+  // (2) Pageable-only H2D evidence -> refuses pre-open (opens == 0).
+  clear_h2d_series(req.speed);
+  add_transfer_points(req.speed, Device::pcie_h2d, Lane::pageable, {{1024, 25.0}, {8192, 25.0}});
+  opens = 0;
+  const auto pageable_only = run_observed_load(req);
+  check(!pageable_only.ok && opens == 0 &&
+            pageable_only.refuse_reason.find("pcie_h2d(pinned)") != std::string::npos,
+        "dual-lane PLE refuses before open with pageable-only H2D evidence (" + pageable_only.refuse_reason + ")");
+
+  // (3) Both pinned + pageable H2D evidence -> opens once (opens == 1) AND exact billed transfer time
+  // equals transfer_ms(pinned, pinned_bytes) + transfer_ms(pageable, pageable_bytes).
+  add_transfer_points(req.speed, Device::pcie_h2d, Lane::pinned, {{1024, 100.0}, {8192, 100.0}});
+  opens = 0;
+  const auto both = run_observed_load(req);
+  check(both.ok && opens == 1 && both.built_table.has_value() && both.picked_plan.has_value(),
+        "dual-lane PLE opens once with both H2D lanes measured (" + both.refuse_reason + ")");
+  if (both.ok && both.built_table && both.picked_plan) {
+    const plan::QuotedCandidate* qc = nullptr;
+    for (const auto& c : both.built_table->candidates) {
+      if (c.candidate_id == both.candidate_id) {
+        qc = &c;
+        break;
+      }
+    }
+    check(qc != nullptr, "dual-lane PLE winner candidate present in built PlanTable");
+    if (qc) {
+      plan::TimeSource ts_pre(req.speed, plan::BatchKind::single);
+      plan::PassShape pass;
+      pass.context_pos = 0;
+      pass.rows = 16;
+      pass.phase = plan::WorkPhase::prefill;
+      double prefill_ms = 0.0, decode_ms = 0.0;
+      std::string miss;
+      const bool ok_p = plan::price_independent_transfers(qc, std::span<const plan::PassShape>(&pass, 1),
+                                                          plan::BatchKind::single, ts_pre, false, &prefill_ms, &miss);
+      const double want_p = ts_pre.transfer_ms(Device::pcie_h2d, Lane::pinned, 8192.0, false).ms +
+                            ts_pre.transfer_ms(Device::pcie_h2d, Lane::pageable, 4096.0, false).ms;
+      const bool ok_d = plan::price_independent_transfers(qc, {}, plan::BatchKind::fused_decode, ts_pre, true,
+                                                          &decode_ms, &miss);
+      const double want_d = ts_pre.transfer_ms(Device::pcie_h2d, Lane::pinned, 2048.0, false).ms +
+                            ts_pre.transfer_ms(Device::pcie_h2d, Lane::pageable, 1024.0, false).ms;
+      check(ok_p && ok_d && std::abs(prefill_ms - want_p) < 1e-9 && std::abs(decode_ms - want_d) < 1e-9,
+            "dual-lane PLE exact billed transfer time equals transfer_ms(pinned) + transfer_ms(pageable) (" + miss +
+                ")");
+    }
+  }
+
+  // (4) Mixed allocation with an unspecified (std::nullopt) lane -> still refuses pre-open (opens == 0).
+  backend.ple_quote = [quote_ple = backend.ple_quote](const plan::QuoteRequest& q) {
+    auto quote = quote_ple(q);
+    quote->prefill_pcie_pageable_traffic->host_memory_class = std::nullopt;
+    return quote;
+  };
+  LocalObservedTable unknown_lane_table(backend, entries);
+  TestMT::set_shape(unknown_lane_table, plan::MemorySizeCalculator{});
+  req.table = &unknown_lane_table;
+  opens = 0;
+  const auto unknown = run_observed_load(req);
+  check(!unknown.ok && opens == 0 &&
+            unknown.refuse_reason.find("ple_prefill_pcie_pageable_traffic has unknown PCIe lane") != std::string::npos,
+        "dual-lane PLE with std::nullopt lane refuses before open (" + unknown.refuse_reason + ")");
+}
+
 }  // namespace
 
 int main() {
@@ -5084,5 +5224,6 @@ int main() {
   backlog2_kv_cache_indexing_and_split_rules();
   backlog1_zero_alloc_persisted_table_lookup();
   default_off_parity();
+  single_phase_dual_lane_ple_test();
   return flyx::test::finish("new_planner_load_test");
 }

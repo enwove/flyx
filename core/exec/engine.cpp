@@ -7615,7 +7615,11 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
                                   term_ok(q.main_model_non_expert_prefill_pcie_traffic) &&
                                   term_ok(q.main_model_non_expert_decode_pcie_traffic) &&
                                   term_ok(q.ple_prefill_pcie_traffic) &&
+                                  term_ok(q.ple_prefill_pcie_pinned_traffic) &&
+                                  term_ok(q.ple_prefill_pcie_pageable_traffic) &&
                                   term_ok(q.ple_decode_pcie_traffic) &&
+                                  term_ok(q.ple_decode_pcie_pinned_traffic) &&
+                                  term_ok(q.ple_decode_pcie_pageable_traffic) &&
                                   term_ok(q.ple_prefill_disk_reads) &&
                                   term_ok(q.ple_decode_disk_reads) &&
                                   term_ok(q.vision_prefill_pcie_traffic);

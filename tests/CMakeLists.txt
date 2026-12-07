@@ -330,6 +330,9 @@ if(TARGET flyx-cuda)
   add_dependencies(vision_test flyx-cuda)
 endif()
 flyx_add_unit_test(inkling2_test e2e/inkling2_test.cpp)
+if(MSVC)
+  target_link_options(inkling2_test PRIVATE /STACK:8388608)
+endif()
 flyx_add_unit_test(strata_copy_bytes_test e2e/strata_copy_bytes_test.cpp)  # strata_copy_bytes_cuda: the GPU's tests
 flyx_add_unit_test(runtime_estimate_test e2e/runtime_estimate_test.cpp)  # runtime_estimate_cuda: the GPU's tests
 add_dependencies(inkling2_test flyx-cpu_ref)
