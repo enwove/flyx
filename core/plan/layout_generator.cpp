@@ -895,8 +895,25 @@ void LayoutGenerator::layouts_into(const PlanFacts& facts, const PlanState& stat
       auto account_upload = [&](uint64_t bytes, HostMemoryClass lane) {
         if (bytes == 0) return;
         lay.stream_bytes += bytes;
+        lay.bus_bytes_per_pass += bytes;  // streams every pass, so per-pass == per-unit here
         if (!lay.transfer_ms) return;
         const auto upload = time.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_h2d, lane, double(bytes));
+        if (upload.ok) {
+          *lay.transfer_ms += upload.ms;
+        } else {
+          lay.transfer_ms.reset();
+          lay.transfer_missing = upload.missing;
+        }
+      };
+      // Priced but not streamed here: per-pass H2D accounting for the pass's
+      // own transfers. Weights and cold experts stream every pass identically,
+      // so one lookup stands for every pass (existing pattern above). KV, copy
+      // and refinement bytes vary by pass span; they are averaged below.
+      auto account_pass_upload = [&](double bytes, HostMemoryClass lane) {
+        if (!(bytes > 0.0)) return;
+        lay.bus_bytes_per_pass += uint64_t(std::ceil(bytes));
+        if (!lay.transfer_ms) return;
+        const auto upload = time.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_h2d, lane, bytes);
         if (upload.ok) {
           *lay.transfer_ms += upload.ms;
         } else {
@@ -914,6 +931,110 @@ void LayoutGenerator::layouts_into(const PlanFacts& facts, const PlanState& stat
           const int non_res = std::max(0, lm.experts - scratch.layer_resident_experts[size_t(l)]);
           const int max_distinct = std::min(non_res, w * std::max(1, lm.top_k));
           account_upload(uint64_t(max_distinct) * lm.one_expert_bytes, lm.expert_host_class);
+        }
+      }
+      // Scenario B one-queue bus accounting (offload-plan.md section 3): every
+      // H2D class of a pass shares the single upload queue in real executor
+      // issue order, so B_bus and T(w) sum dense weights, cold experts, host
+      // KV reads past the device boundary, low-bit copy staging, exact
+      // refinement pairs and the pageable KV ring. New-KV D2H write-back rides
+      // the other direction (concurrent H2D+D2H is joint-measured, section 5e).
+      // Only pre-existing context (before this unit's first pass) can sit on
+      // the host: positions the unit itself produces are in flight, never
+      // host-read. Kv and copy bytes are averaged over the unit's passes; the
+      // exact per-pass schedule stays the pricer referee.
+      {
+        const int total_passes = std::max(1, scratch.split.total_passes);
+        const int64_t base_ctx =
+            (!scratch.split.runs.empty()) ? int64_t(scratch.split.runs.front().start_context) : 0;
+        auto layer_dev_pos = [&](int l) -> int {
+          if (key.kind == BatchKind::single) {
+            const auto kv = state.session_kv.get(key.session);
+            const uint64_t layout = kv.layout_index.value_or(key.session);
+            if (layout < state.session_kv_layouts.size() &&
+                size_t(l) < state.session_kv_layouts[size_t(layout)].size()) {
+              return std::max(0, state.session_kv_layouts[size_t(layout)][size_t(l)]);
+            }
+          }
+          return (l >= 0 && size_t(l) < state.residency.size())
+                     ? std::max(0, state.residency[size_t(l)].kv_device_positions)
+                     : 0;
+        };
+        auto layer_copy_on_device = [&](int l) -> bool {
+          return (l >= 0 && size_t(l) < state.residency.size()) && state.residency[size_t(l)].copy_on_device;
+        };
+        for (int l = 0; l < n_layers; ++l) {
+          const auto& lm = facts.memory.layers[size_t(l)];
+          const int dev = layer_dev_pos(l);
+          const bool is_fused = (key.kind == BatchKind::fused_decode);
+          // Pre-existing hosted positions read by an average pass. Full
+          // attention reads every pre-existing hosted position; a sliding
+          // window caps the union by width + window - 1 per pass.
+          double kv_hosted_sum = 0.0;
+          double copy_hosted_sum = 0.0;
+          if ((lm.has_kv && lm.kv_bytes_per_pos > 0) ||
+              (lm.host_copy_bytes_per_pos > 0 && !layer_copy_on_device(l))) {
+            if (is_fused) {
+              for (const auto& req : key.requests) {
+                const auto rkv = state.session_kv.get(req.session);
+                const int64_t pk = (rkv.filled >= 0) ? rkv.filled : 0;
+                const int64_t read_lo =
+                    (lm.sliding_window > 0) ? std::max<int64_t>(0, pk + 1 - int64_t(lm.sliding_window)) : 0;
+                const int64_t hosted =
+                    std::max<int64_t>(0, pk - std::max<int64_t>(int64_t(dev), read_lo));
+                kv_hosted_sum += double(hosted);
+                copy_hosted_sum += double(hosted);
+              }
+            } else {
+              for (const auto& run : scratch.split.runs) {
+                for (int k = 0; k < run.count; ++k) {
+                  const int64_t ctx_k = int64_t(run.start_context) + int64_t(k) * int64_t(run.width);
+                  const int64_t w_k = int64_t(run.width);
+                  const int64_t read_lo = (lm.sliding_window > 0)
+                                              ? std::max<int64_t>(0, ctx_k + 1 - int64_t(lm.sliding_window))
+                                              : 0;
+                  // Only positions before this unit's first pass can be on the
+                  // host; the window caps the per-pass union.
+                  const int64_t pre_existing = std::min(ctx_k, base_ctx);
+                  int64_t hosted = std::max<int64_t>(0, pre_existing - std::max<int64_t>(int64_t(dev), read_lo));
+                  if (lm.sliding_window > 0) {
+                    hosted = std::min(hosted, w_k + int64_t(lm.sliding_window));
+                  }
+                  kv_hosted_sum += double(hosted);
+                  copy_hosted_sum += double(hosted);
+                }
+              }
+            }
+          }
+          const double passes = is_fused ? double(std::max<size_t>(1, key.requests.size()))
+                                         : double(total_passes);
+          if (lm.has_kv && lm.kv_bytes_per_pos > 0 && kv_hosted_sum > 0.0) {
+            account_pass_upload(kv_hosted_sum / passes * double(lm.kv_bytes_per_pos),
+                                HostMemoryClass::pinned);
+          }
+          if (lm.host_copy_bytes_per_pos > 0 && !layer_copy_on_device(l) && copy_hosted_sum > 0.0) {
+            account_pass_upload(copy_hosted_sum / passes * double(lm.host_copy_bytes_per_pos),
+                                HostMemoryClass::pinned);
+          }
+          if (lm.refine_pairs_per_row > 0.0 && lm.has_kv && lm.kv_bytes_per_pos > 0) {
+            // Exact pairs fetch per pass: pairs/row x pass rows x KV row bytes.
+            double refine_sum = 0.0;
+            if (is_fused) {
+              for (const auto& req : key.requests) {
+                refine_sum += lm.refine_pairs_per_row * double(std::max(0, req.rows)) *
+                              double(lm.kv_bytes_per_pos);
+              }
+            } else {
+              for (const auto& run : scratch.split.runs) {
+                refine_sum += double(run.count) * lm.refine_pairs_per_row * double(run.width) *
+                              double(lm.kv_bytes_per_pos);
+              }
+            }
+            account_pass_upload(refine_sum / passes, HostMemoryClass::pinned);
+          }
+          if (lm.pageable_ring_bytes_per_pass > 0) {
+            account_pass_upload(double(lm.pageable_ring_bytes_per_pass), HostMemoryClass::pageable);
+          }
         }
       }
 
@@ -1078,7 +1199,7 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
   }
 
   struct DecodeItem {
-    enum class Kind { dense, expert_chunk, bundled_expert_chunk, kv_chunk };
+    enum class Kind { dense, expert_chunk, bundled_expert_chunk, kv_chunk, low_bit_copy };
     Kind kind = Kind::dense;
     int layer = 0;
     int count = 0;
@@ -1092,6 +1213,21 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
   std::vector<DecodeItem> dense_prefix;
   std::vector<LayerResidency> res;
   res.resize(size_t(n_layers));
+
+  // Scenario B solo-vs-joint R0 variants (test/CLI forced runs): weights_only
+  // streams dense weights only (copies and exact KV forced resident);
+  // kv_copy_only stages KV and copies only (dense weights forced resident).
+  const bool solo_weights = facts.decode_solo_mode == PlanFacts::DecodeSoloMode::weights_only;
+  const bool solo_kv_copy = facts.decode_solo_mode == PlanFacts::DecodeSoloMode::kv_copy_only;
+  auto forced_copy = [&](int l) -> int {
+    return (l >= 0 && size_t(l) < facts.forced_copy_on_device.size()) ? facts.forced_copy_on_device[size_t(l)]
+                                                                      : -1;
+  };
+  auto forced_kv = [&](int l) -> int {
+    return (l >= 0 && size_t(l) < facts.forced_kv_device_positions.size())
+               ? facts.forced_kv_device_positions[size_t(l)]
+               : -1;
+  };
 
   // Forced dense transformer ordinals (--gpu-layers / forced_resident_layers).
   std::vector<int> dense_ord(size_t(n_layers), -1);
@@ -1124,6 +1260,15 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
     if (shared_owner[size_t(l)] != l) continue;
     const auto& lm = facts.memory.layers[size_t(l)];
     if (lm.dense_bytes == 0) continue;
+
+    if (solo_kv_copy) {
+      // Solo KV/copy staging: dense weights forced resident (refuses honestly
+      // when they no longer fit beside workspace, fixed state and KV/copies).
+      res[size_t(l)].dense_on_device = true;
+      forced_bytes += lm.dense_bytes;
+      mandatory_weight_bytes += lm.dense_bytes;
+      continue;
+    }
 
     if (facts.forced_resident_layers >= 0 && dense_ord[size_t(l)] >= 0) {
       if (dense_ord[size_t(l)] < facts.forced_resident_layers) {
@@ -1166,7 +1311,17 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
   // 2. MoE expert chunks (bundled if !per_layer_expert_counts_at_load && !per_layer_expert_counts).
   const bool bundle_at_load =
       !facts.abilities.per_layer_expert_counts_at_load && !facts.abilities.per_layer_expert_counts;
-  if (bundle_at_load) {
+  if (solo_kv_copy) {
+    // Solo KV/copy staging: all routed experts forced resident.
+    for (int l = 0; l < n_layers; ++l) {
+      const auto& lm = facts.memory.layers[size_t(l)];
+      if (lm.experts > 0 && lm.one_expert_bytes > 0) {
+        res[size_t(l)].resident_experts = lm.experts;
+        forced_bytes += uint64_t(lm.experts) * lm.one_expert_bytes;
+        mandatory_weight_bytes += uint64_t(lm.experts) * lm.one_expert_bytes;
+      }
+    }
+  } else if (bundle_at_load) {
     int max_exp = 0;
     int min_g = std::numeric_limits<int>::max();
     bool any_moe = false;
@@ -1229,9 +1384,26 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
   }
 
   // 3. Per-layer KV chunks (Section 7 & 9).
+  // Forced KV boundaries and solo-weights residency bypass the chunk ranking;
+  // their bytes join kept_kv_bytes below.
+  uint64_t forced_kv_bytes = 0;
   for (int l = 0; l < n_layers; ++l) {
     const auto& lm = facts.memory.layers[size_t(l)];
     if (!lm.has_kv || lm.kv_bytes_per_pos == 0 || max_ctx <= 0) continue;
+    const int fkv = forced_kv(l);
+    if (fkv >= 0) {
+      // Forced neighbour: this layer's KV boundary is set, not competed for.
+      const int kept = std::min(max_ctx, fkv);
+      res[size_t(l)].kv_device_positions = kept;
+      forced_kv_bytes += uint64_t(kept) * lm.kv_bytes_per_pos * uint64_t(sess_count);
+      continue;
+    }
+    if (solo_weights) {
+      // Solo weights streaming: exact KV forced fully resident.
+      res[size_t(l)].kv_device_positions = max_ctx;
+      forced_kv_bytes += uint64_t(max_ctx) * lm.kv_bytes_per_pos * uint64_t(sess_count);
+      continue;
+    }
     double read_frac = 1.0;
     if (lm.sliding_window > 0 && lm.sliding_window < max_ctx) {
       read_frac = double(lm.sliding_window) / double(max_ctx);
@@ -1255,7 +1427,38 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
     }
   }
 
-  if (reserved + forced_bytes > facts.memory.vram_budget_bytes) {
+  // 3b. Per-layer low-bit copies, one whole copy per attention layer (Sec 9).
+  // A hosted copy is scanned in full every round (read_frac = 1.0), so its
+  // score is the full-copy scan cost per byte per committed token, competing
+  // directly against dense weights and KV position chunks.
+  uint64_t forced_copy_bytes = 0;
+  for (int l = 0; l < n_layers; ++l) {
+    const auto& lm = facts.memory.layers[size_t(l)];
+    if (lm.host_copy_bytes_per_pos == 0 || max_ctx <= 0) continue;
+    const uint64_t b = uint64_t(max_ctx) * lm.host_copy_bytes_per_pos * uint64_t(sess_count);
+    if (b == 0) continue;
+    const int fc = forced_copy(l);
+    if (fc > 0 || solo_weights) {
+      // Forced (or solo-weights) resident copy: kept whole, not competed for.
+      res[size_t(l)].copy_on_device = true;
+      forced_copy_bytes += b;
+      continue;
+    }
+    if (fc == 0) continue;  // forced host copy: stays out, not an item
+    std::string miss;
+    const double copy_ms = read_pcie_ms(HostMemoryClass::pinned, b, &miss);
+    if (copy_ms < 0.0) return fail("unmeasured scope in decode_layout: " + miss, miss);
+    double sum_ms = 0.0;
+    for (const auto& rm : mix) {
+      sum_ms += double(rm.rounds) * copy_ms;
+    }
+    const double tie_decay = 1.0 - 1e-12 * double(n_layers + l + 1);
+    items.push_back(DecodeItem{DecodeItem::Kind::low_bit_copy, l, 1, b,
+                               ((sum_ms / total_tokens) / double(std::max<uint64_t>(1, b))) * tie_decay,
+                               l * 20000});
+  }
+
+  if (reserved + forced_bytes + forced_kv_bytes + forced_copy_bytes > facts.memory.vram_budget_bytes) {
     return fail("decode_layout: forced resident layers exceed VRAM budget");
   }
 
@@ -1269,7 +1472,8 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
   std::sort(items.begin(), items.end(), higher_rank);
 
   uint64_t kept_weight_bytes = mandatory_weight_bytes;
-  uint64_t kept_kv_bytes = 0;
+  uint64_t kept_kv_bytes = forced_kv_bytes;
+  uint64_t kept_copy_bytes = forced_copy_bytes;
   size_t next_item = 0, next_dense = 0;
   while (next_item < items.size() || next_dense < dense_prefix.size()) {
     // Only the next layer of a prefix is eligible. Ranking later layers too early can discard them before
@@ -1307,6 +1511,14 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
             std::min(max_ctx, res[size_t(it.layer)].kv_device_positions + it.count);
         kept_kv_bytes += it.bytes;
         break;
+      case DecodeItem::Kind::low_bit_copy:
+        // Whole low-bit copy at a time: a layer's copy is kept or not, never
+        // partially (Section 9). The bytes join the weight-family ledger; the
+        // copy's own placement rides LayerResidency::copy_on_device.
+        res[size_t(it.layer)].copy_on_device = true;
+        kept_copy_bytes += it.bytes;
+        kept_weight_bytes += it.bytes;
+        break;
     }
   }
 
@@ -1318,6 +1530,7 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
   local.ok = true;
   local.resident_weight_bytes = kept_weight_bytes;
   local.resident_kv_bytes = kept_kv_bytes;
+  local.resident_copy_bytes = kept_copy_bytes;
   local.vram_used_bytes = reserved + kept_weight_bytes + kept_kv_bytes;
   if (report) *report = local;
   return res;

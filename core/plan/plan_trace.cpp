@@ -122,7 +122,8 @@ std::string format_prices_built_trace(const PlanPrices& prices, double build_ms)
     const auto& r = prices.baked.residency[i];
     j += "{\"dense_on_device\":" + std::string(r.dense_on_device ? "true" : "false") +
          ",\"resident_experts\":" + std::to_string(r.resident_experts) +
-         ",\"kv_device_positions\":" + std::to_string(r.kv_device_positions) + "}";
+         ",\"kv_device_positions\":" + std::to_string(r.kv_device_positions) +
+         ",\"copy_on_device\":" + std::string(r.copy_on_device ? "true" : "false") + "}";
   }
   j += "],\"session_kv_layouts\":[";
   for (size_t i = 0; i < prices.baked.session_kv_layouts.size(); ++i) {
@@ -461,7 +462,8 @@ std::string format_decode_layout_trace(const std::vector<LayerResidency>& res, c
     if (i) layers += ",";
     layers += "{\"dense_on_device\":" + std::string(res[i].dense_on_device ? "true" : "false") +
               ",\"resident_experts\":" + std::to_string(res[i].resident_experts) +
-              ",\"kv_device_positions\":" + std::to_string(res[i].kv_device_positions) + "}";
+              ",\"kv_device_positions\":" + std::to_string(res[i].kv_device_positions) +
+              ",\"copy_on_device\":" + std::string(res[i].copy_on_device ? "true" : "false") + "}";
   }
   layers += "]";
   std::string mix = "[";
@@ -478,6 +480,9 @@ std::string format_decode_layout_trace(const std::vector<LayerResidency>& res, c
          ",\"workspace_bytes\":" + std::to_string(report.reserved_workspace_bytes) +
          ",\"committed_state_bytes\":" + std::to_string(report.reserved_fixed_state_bytes) +
          ",\"vram_budget_bytes\":" + std::to_string(report.vram_budget_bytes) +
+         ",\"resident_weight_bytes\":" + std::to_string(report.resident_weight_bytes) +
+         ",\"resident_kv_bytes\":" + std::to_string(report.resident_kv_bytes) +
+         ",\"resident_copy_bytes\":" + std::to_string(report.resident_copy_bytes) +
          ",\"decode_round_mix\":" + mix +
          ",\"first_load\":" + std::string(report.used_plain_decode_prior ? "true" : "false") + "}\n";
 }

@@ -40,6 +40,13 @@ struct PlanLayerMemory {
   bool expert_on_disk = false;
   bool has_kv = false;
   uint64_t kv_bytes_per_pos = 0;
+  // Scenario B low-bit copy staging (STRATA/AUTO; never a plan choice):
+  // hosted copy bytes staged from host per round position (0: no hosted copy),
+  // exact refinement pairs fetched per row per round (0: copy alone), and
+  // pageable KV ring H2D bytes per pass (0: ring inactive).
+  uint64_t host_copy_bytes_per_pos = 0;
+  double refine_pairs_per_row = 0.0;
+  uint64_t pageable_ring_bytes_per_pass = 0;
   int sliding_window = 0;             // > 0: sliding-window ring size
   int qsa_sparse_positions = 0;       // > 0: sparse QSA kept positions per row
   double embed_row_bytes = 0.0;       // bytes read per row when embed is on host
@@ -159,6 +166,16 @@ struct PlanFacts {
   // Optional forced-layout hooks (0 / -1 = normal solver).
   int forced_width = 0;
   int forced_resident_layers = -1;
+  // Scenario B forced-neighbour overrides for decode_layout R0 (test/CLI only;
+  // empty = solver decides). One more layer out / one more copy in (and the
+  // reverse) are expressed as R0 variants; the runner prices and runs those.
+  std::vector<int> forced_copy_on_device;      // per-layer 0/1: this layer's low-bit copy on device
+  std::vector<int> forced_kv_device_positions;  // per-layer: this layer's KV device boundary
+  // Solo-vs-joint R0 variants: weights_only streams weights only (copies and
+  // exact KV forced resident); kv_copy_only stages KV and copies only (dense
+  // weights forced resident). off = normal competition.
+  enum class DecodeSoloMode { off = 0, weights_only = 1, kv_copy_only = 2 };
+  DecodeSoloMode decode_solo_mode = DecodeSoloMode::off;
 };
 
 // What is in place now (Section 2): current residency S, open sessions' KV,

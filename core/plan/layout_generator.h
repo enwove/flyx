@@ -31,6 +31,8 @@ struct DecodeLayoutReport {
   uint64_t reserved_fixed_state_bytes = 0;
   uint64_t resident_weight_bytes = 0;
   uint64_t resident_kv_bytes = 0;
+  // Scenario B: resident low-bit copy bytes (a subset of resident_weight_bytes).
+  uint64_t resident_copy_bytes = 0;
   uint64_t vram_used_bytes = 0;
   int decode_width_max = 1;
   bool operator==(const DecodeLayoutReport&) const = default;
@@ -52,6 +54,12 @@ class LayoutGenerator {
     std::vector<std::string> kept_items;
     uint64_t resident_bytes = 0;
     uint64_t stream_bytes = 0;
+    // Scenario B: per-pass H2D bus bytes over ALL classes on the single
+    // upload queue (dense weights, cold experts, host KV reads, low-bit copy
+    // staging, refinement pairs, pageable ring). transfer_ms prices exactly
+    // these bytes; stream_bytes keeps its historical meaning (unique streamed
+    // weight bytes) for compatibility.
+    uint64_t bus_bytes_per_pass = 0;
     std::optional<double> transfer_ms = 0.0;
     std::string transfer_missing;
     uint64_t workspace_bytes = 0;
