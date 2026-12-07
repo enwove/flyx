@@ -2288,6 +2288,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                                  to_abi_vision_device(vdev), to_abi_vision_quant(vquant),
                                  to_abi_draft_weights(cur_dw), session_limit, requested_trees, err);
   }
+  if (!opt_.forced_layer_experts.empty()) {
+    if (err) *err = "--gpu-layer-experts requires FLYX_USE_NEW_PLANNER=1";
+    return false;
+  }
 
   const bool orig_has_vision = model_->vision() != nullptr;
   const std::string orig_drafters_str = model_drafters_str(*model_);
@@ -8929,7 +8933,12 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
                                                     win_moves, plan::choose, &ignored_missing, "load");
         if (local_prices && local_prices->valid) {
           winning_prices = std::move(*local_prices);
+        } else {
+          log::warn("flyx: winning PlanPrices::build failed: %s",
+                    (ignored_missing.empty() ? build_missing : ignored_missing).c_str());
         }
+      } else if (!build_missing.empty()) {
+        log::warn("flyx: winning PlanPrices::build failed: %s", build_missing.c_str());
       }
     }
 
@@ -10328,6 +10337,38 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       return true;
     };
 
+    if (!opt_.forced_layer_experts.empty()) {
+      if (!exact_load) {
+        if (why) *why = fit_refusal_reason("unknown_room", "--gpu-layer-experts requires exact_load backend");
+        return false;
+      }
+      if (max_experts <= 0 || opt_.forced_layer_experts.size() != size_t(n_layers)) {
+        if (why) {
+          *why = fit_refusal_reason("unknown_room",
+                                    "--gpu-layer-experts count (" +
+                                        std::to_string(opt_.forced_layer_experts.size()) +
+                                        ") must match target layers (" + std::to_string(n_layers) + ")");
+        }
+        return false;
+      }
+      for (int l = 0; l < n_layers; ++l) {
+        const int req_e = opt_.forced_layer_experts[size_t(l)];
+        const int lim_e = last_layer_meta[size_t(l)].n_experts;
+        if (req_e < 0 || req_e > lim_e) {
+          if (why) {
+            *why = fit_refusal_reason("unknown_room", "--gpu-layer-experts layer " + std::to_string(l) + " value " +
+                                                          std::to_string(req_e) + " out of range [0, " +
+                                                          std::to_string(lim_e) + "]");
+          }
+          return false;
+        }
+        if (req_e > 0 && !has_device_budget) {
+          if (why) *why = fit_refusal_reason("vram", "--gpu-layer-experts requires GPU budget for non-zero experts");
+          return false;
+        }
+      }
+    }
+
     {
       plan::PlanFacts res_facts;
       res_facts.speed_table = new_planner_speed_;
@@ -10416,7 +10457,12 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         }
         lm_dst.dense_bytes = db;
       }
-      if (opt_.gpu_experts >= 0) {
+      if (!opt_.forced_layer_experts.empty()) {
+        for (size_t l = 0; l < res_facts.memory.layers.size() && l < opt_.forced_layer_experts.size(); ++l) {
+          res_facts.memory.layers[l].experts = std::min(res_facts.memory.layers[l].experts,
+                                                        opt_.forced_layer_experts[l]);
+        }
+      } else if (opt_.gpu_experts >= 0) {
         const int cap = std::min(opt_.gpu_experts, max_experts);
         for (auto& lm_dst : res_facts.memory.layers) {
           lm_dst.experts = std::min(lm_dst.experts, cap);
@@ -10450,15 +10496,20 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       const int full_experts = opt_.gpu_experts >= 0 ? std::min(opt_.gpu_experts, max_experts) : max_experts;
       opts.gpu_experts = {full_experts};
       bool use_chooser_per_layer_experts = false;
-      if (opt_.gpu_experts < 0 && max_experts > 0 && last_decode_report.ok && !last_decode_residency.empty()) {
+      if (!opt_.forced_layer_experts.empty()) {
+        r0_gpu_experts = 0;
+        for (int v : opt_.forced_layer_experts) r0_gpu_experts = std::max(r0_gpu_experts, v);
+        opts.gpu_experts = {r0_gpu_experts};
+        use_chooser_per_layer_experts = true;
+      } else if (opt_.gpu_experts < 0 && max_experts > 0 && last_decode_report.ok && !last_decode_residency.empty()) {
         r0_gpu_experts = 0;
         for (const auto& layer : last_decode_residency)
           r0_gpu_experts = std::max(r0_gpu_experts, layer.resident_experts);
         opts.gpu_experts = {r0_gpu_experts};
         use_chooser_per_layer_experts = true;
       }
-      if (has_device_budget && opt_.gpu_experts < 0 && max_experts > 0 && init_live && init_live->free_vram_known &&
-          api_->estimate_load && init_inputs.device_total) {
+      if (has_device_budget && (opt_.gpu_experts < 0 || !opt_.forced_layer_experts.empty()) && max_experts > 0 &&
+          init_live && init_live->free_vram_known && api_->estimate_load && init_inputs.device_total) {
         auto verify_split_fits = [&](int gl, int cap, const std::vector<plan::LayerResidency>& lr) -> bool {
           plan::QuoteRequest check_q = full;
           check_q.gpu_layers = gl;
@@ -10472,12 +10523,18 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         for (int l = 0; l < n_layers; ++l) {
           cand_lr[size_t(l)].dense_on_device = l < r0_gpu_layers;
           cand_lr[size_t(l)].resident_experts =
-              use_chooser_per_layer_experts && l < int(last_decode_residency.size())
-                  ? last_decode_residency[size_t(l)].resident_experts
-                  : std::min(last_layer_meta[size_t(l)].n_experts, r0_gpu_experts);
+              !opt_.forced_layer_experts.empty()
+                  ? opt_.forced_layer_experts[size_t(l)]
+                  : (use_chooser_per_layer_experts && l < int(last_decode_residency.size())
+                         ? last_decode_residency[size_t(l)].resident_experts
+                         : std::min(last_layer_meta[size_t(l)].n_experts, r0_gpu_experts));
           cand_lr[size_t(l)].kv_device_positions = target_ctx;
         }
         if (!verify_split_fits(r0_gpu_layers, r0_gpu_experts, cand_lr)) {
+          if (!opt_.forced_layer_experts.empty()) {
+            if (why) *why = fit_refusal_reason("vram", "forced --gpu-layer-experts split does not fit VRAM");
+            return false;
+          }
           use_chooser_per_layer_experts = false;
           int upper = max_experts;
           plan::QuoteRequest dense_q = full;
@@ -10521,9 +10578,12 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       for (int l = 0; l < n_layers; ++l) {
         const bool have_r0_l = last_decode_report.ok && l < int(last_decode_residency.size());
         r0_layers[size_t(l)].dense_on_device = l < r0_gpu_layers;
-        r0_layers[size_t(l)].resident_experts = use_chooser_per_layer_experts && have_r0_l
-                                                 ? last_decode_residency[size_t(l)].resident_experts
-                                                 : std::min(last_layer_meta[size_t(l)].n_experts, r0_gpu_experts);
+        r0_layers[size_t(l)].resident_experts =
+            !opt_.forced_layer_experts.empty()
+                ? opt_.forced_layer_experts[size_t(l)]
+                : (use_chooser_per_layer_experts && have_r0_l
+                       ? last_decode_residency[size_t(l)].resident_experts
+                       : std::min(last_layer_meta[size_t(l)].n_experts, r0_gpu_experts));
         const int kv_pos =
             !last_layer_meta[size_t(l)].has_kv
                 ? 0
@@ -11470,8 +11530,8 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       dyn_.off_why = "--plan-switch off";
     } else if (!api_->set_expert_residency) {
       dyn_.off_why = "the backend moves no expert residency";
-    } else if (opt_.gpu_experts >= 0) {
-      dyn_.off_why = "--gpu-experts gives the split";
+    } else if (opt_.gpu_experts >= 0 || !opt_.forced_layer_experts.empty()) {
+      dyn_.off_why = opt_.gpu_experts >= 0 ? "--gpu-experts gives the split" : "--gpu-layer-experts gives the split";
     } else if (opt_.kv_gpu >= 0 || opt_.kv_copy_gpu >= 0) {
       dyn_.off_why = "--kv-gpu or --kv-copy-gpu gives the K/V's placement";
     } else if (!opt_.elastic_load) {
@@ -11694,7 +11754,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         qgrid.legal_widths.erase(std::unique(qgrid.legal_widths.begin(), qgrid.legal_widths.end()),
                                  qgrid.legal_widths.end());
       }
-      if (max_experts > 0 && qgrid.r0_experts > 0 && opt_.gpu_experts < 0) {
+      if (max_experts > 0 && qgrid.r0_experts > 0 && opt_.gpu_experts < 0 && opt_.forced_layer_experts.empty()) {
         qgrid.expert_grid = {0, qgrid.r0_experts / 4, qgrid.r0_experts / 2, (3 * qgrid.r0_experts) / 4,
                              qgrid.r0_experts};
       } else {

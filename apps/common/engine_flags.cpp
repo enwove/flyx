@@ -108,6 +108,19 @@ bool engine_flag(const std::string& a, const std::function<std::string()>& value
     const auto cap = whole_flag(a.c_str(), value(), 0, INT_MAX);
     if (a == "--gpu-experts") eo->gpu_experts = int(cap);
     else eo->gpu_layers = int(cap);
+  } else if (a == "--gpu-layer-experts") {
+    const std::string v = value();
+    if (v.empty()) {
+      std::fprintf(stderr, "error: --gpu-layer-experts requires a comma-separated list\n");
+      std::exit(2);
+    }
+    eo->forced_layer_experts.clear();
+    for (size_t at = 0; at <= v.size();) {
+      const size_t comma = std::min(v.find(',', at), v.size());
+      eo->forced_layer_experts.push_back(
+          int32_t(whole_flag("--gpu-layer-experts", v.substr(at, comma - at), 0, INT_MAX)));
+      at = comma + 1;
+    }
   } else if (a == "--joint-fit" || a == "--plan-switch") {
     const std::string v = value();
     std::string canonical, err;
@@ -244,6 +257,8 @@ std::string engine_flags_help(int ctx) {
          "  --ple-hot-mb N       maximum RAM for cached n-gram rows, in MiB (default 64)\n"
          "  --gpu-layers N       keep N dense layers on GPU and stream later layers through VRAM\n"
          "  --gpu-experts N      keep up to N routed experts per layer on GPU (default: fit to VRAM)\n"
+         "  --gpu-layer-experts CSV\n"
+         "                       keep exact per-layer routed expert counts on GPU (one integer per target layer)\n"
          "  --joint-fit M        joint fit of expert residency and K/V at load: auto (default: off), on or off\n"
          "  --plan-switch M      per-request residency and K/V placement switching: auto (default: on), on or off\n"
          "  --backend-opt K=V    a backend option (repeatable; also FLYX_BACKEND_OPTIONS=K=V,...)\n"

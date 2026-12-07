@@ -1344,7 +1344,9 @@ plan::SpeedTable build_real_model_speed_table(const std::string& model_path, int
                                               int max_ctx,
                                               const std::vector<std::pair<std::string, std::string>>& stage_kernels,
                                               int gpu_layers = 0,
-                                              const std::vector<int32_t>& layer_experts = {}) {
+                                              const std::vector<int32_t>& layer_experts = {},
+                                              interfaces::ColdExpertPath cold_path =
+                                                  interfaces::ColdExpertPath::gpu_reads_ram) {
   (void)gpu_layers;
   plan::SpeedTable speed;
   speed.version = 1;
@@ -1359,13 +1361,17 @@ plan::SpeedTable build_real_model_speed_table(const std::string& model_path, int
   check(m != nullptr, "helper: open Model (" + merr + ")");
   if (!m) return speed;
 
-  interfaces::ExpertRowCounts routes;
-  routes.counted_by = interfaces::BytesCountedBy::backend_formula;
+  interfaces::ExpertRowCounts routes, routes_lo;
+  routes.counted_by = routes_lo.counted_by = interfaces::BytesCountedBy::backend_formula;
   routes.rows_per_expert.resize(layer_experts.size(), std::vector<double>(8));
+  routes_lo.rows_per_expert.resize(layer_experts.size(), std::vector<double>(8));
   for (size_t l = 0; l < layer_experts.size(); ++l) {
     const int first = layer_experts[l] == 8 ? 0 : layer_experts[l];
     const int distinct = 8 - first;
-    for (int e = first; e < 8; ++e) routes.rows_per_expert[l][size_t(e)] = double(2 * rows_per_pass) / distinct;
+    for (int e = first; e < 8; ++e) {
+      routes.rows_per_expert[l][size_t(e)] = double(2 * rows_per_pass) / distinct;
+      routes_lo.rows_per_expert[l][size_t(e)] = 2.0 / distinct;
+    }
   }
   std::string diag;
   for (int l = 0; l < n_layers; ++l) {
@@ -1381,7 +1387,7 @@ plan::SpeedTable build_real_model_speed_table(const std::string& model_path, int
       in.shape.kv_dtype = FLYX_DT_BF16;
       in.stage_kernels = stage_kernels;
       in.placement.gpu_kv_positions = max_ctx;
-      in.placement.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+      in.placement.cold_path = cold_path;
       if (!layer_experts.empty()) {
         in.expert_rows = &routes;
         for (int e = 0; e < 8; ++e) {
@@ -1392,6 +1398,7 @@ plan::SpeedTable build_real_model_speed_table(const std::string& model_path, int
       interfaces::LayerWorkInput in_lo = in;
       in_lo.shape.rows = 1;
       in_lo.shape.rows_per_pass = 1;
+      if (!layer_experts.empty()) in_lo.expert_rows = &routes_lo;
       const interfaces::LayerWork lw_lo = m->layer_work(in_lo);
       const interfaces::LayerWork lw = m->layer_work(in);
       if (ctx == 0) check(lw.valid && !lw.stages.empty(), "helper: layer_work valid for layer " + std::to_string(l));
@@ -5195,6 +5202,228 @@ void single_phase_dual_lane_ple_test() {
         "dual-lane PLE with std::nullopt lane refuses before open (" + unknown.refuse_reason + ")");
 }
 
+void forced_layer_experts_and_cold_paths_e2e() {
+  const auto dir = std::filesystem::temp_directory_path() / "flyx-new-planner-forced-layer-experts";
+  std::error_code ec;
+  std::filesystem::create_directories(dir, ec);
+  struct Cleanup {
+    std::filesystem::path path;
+    ~Cleanup() {
+      std::error_code ignored;
+      std::filesystem::remove_all(path, ignored);
+    }
+  } cleanup{dir};
+  const auto model_path = (dir / "two_moe_forced.flyx").string();
+  check(flyx::testing::write_file(model_path, build_tiny_decoder_flyx(2, /*moe=*/true)),
+        "ForcedExperts: write two eight-expert MoE layers");
+
+  EngineOptions opts;
+  opts.backend = "cpu_ref";
+  std::unique_ptr<os::DynLib> lib;
+  const flyx_backend_api* cpu_api = nullptr;
+  flyx_device_info device{};
+  std::string err;
+  check(open_backend(opts, &lib, &cpu_api, &device, &err) && cpu_api,
+        "ForcedExperts: open CPU delegate (" + err + ")");
+  if (!cpu_api) return;
+  register_builtin_backend("test-pr4-delegate", delegated_entry);
+  opts.backend = "test-pr4-delegate";
+  opts.max_ctx = opts.kv_gpu = 128;
+  opts.ctx_given = true;
+  opts.speculative = false;
+  opts.prefill_chunk = 64;
+  opts.ram_reserve = opts.vram_reserve = 0;
+  opts.gpu_layers = 2;
+  const std::vector<std::pair<std::string, std::string>> kernels = {
+      {"attn_qkv", "cpu_ref"}, {"attn_gpu", "cpu_ref"}, {"attn_o", "cpu_ref"},
+      {"kv_writeback", "cpu_ref"}, {"moe_router", "cpu_ref"}, {"moe_gpu", "cpu_ref"},
+  };
+  os::HostMemory host{};
+  host.total = host.host_total = 32ull << 30;
+  host.available = host.host_available = 16ull << 30;
+  os::ScopedHostMemoryForTest host_room([host] { return host; });
+
+  auto setup_exact_delegate = [&]() {
+    reset_delegated(cpu_api);
+    g_del.gpu_mode = true;
+    constexpr uint64_t mib = 1ull << 20;
+    g_del.mem_total = 256 * mib;
+    g_del.mem_used = 0;
+    g_del.post_open_workspace = 16 * mib;
+    g_del.post_open_seq_device = 1 * mib;
+    g_del.api.estimate_load_layout = [](const flyx_model_desc*, const flyx_open_layout_options* layout,
+                                        uint64_t, uint64_t, flyx_load_estimate* out, flyx_dense_stream_estimate* dense) {
+      if (layout->n_layer_gpu_experts != 2) return -1;
+      const int32_t* counts = layout->layer_gpu_experts;
+      *out = {};
+      *dense = {};
+      const int prefix = flyx_decode_cap(layout->open.gpu_layers_plus_one);
+      constexpr uint64_t dense_layer = 25312 * 1024ull;
+      out->weights_bytes = uint64_t(prefix) * dense_layer + (uint64_t(4 * counts[0] + 4 * counts[1]) << 20);
+      dense->pinned_weight_bytes = uint64_t(2 - prefix) * dense_layer;
+      out->offload_pinned_bytes = dense->pinned_weight_bytes +
+                                  (uint64_t(4 * (8 - counts[0]) + 4 * (8 - counts[1])) << 20);
+      out->session_bytes = 1ull << 20;
+      out->prefill_fixed_bytes = 16ull << 20;
+      return 0;
+    };
+    g_del.api.open_layout = [](const flyx_model_desc* desc, const flyx_open_layout_options* layout, flyx_bmodel** out) {
+      if (layout->n_layer_gpu_experts != 2) return -1;
+      g_del.bound_experts.assign(layout->layer_gpu_experts, layout->layer_gpu_experts + 2);
+      flyx_load_estimate estimate{};
+      flyx_dense_stream_estimate dense{};
+      if (g_del.api.estimate_load_layout(desc, layout, 0, 0, &estimate, &dense) != 0) return -1;
+      g_del.post_open_weights = estimate.weights_bytes;
+      return g_del.api.open(desc, &layout->open, out);
+    };
+    g_del.api.estimate_load_layout_with_pinned_room = [](const flyx_model_desc* desc,
+                                                         const flyx_open_layout_options* layout, uint64_t free_vram,
+                                                         uint64_t total_vram, uint64_t, flyx_load_estimate* out,
+                                                         flyx_dense_stream_estimate* dense) {
+      return g_del.api.estimate_load_layout(desc, layout, free_vram, total_vram, out, dense);
+    };
+    g_del.api.open_layout_with_pinned_room = [](const flyx_model_desc* desc, const flyx_open_layout_options* layout,
+                                                uint64_t room, flyx_bmodel** out) {
+      g_del.opened_with_pinned_room = room;
+      return g_del.api.open_layout(desc, layout, out);
+    };
+    g_del.api.opened_expert_split = [](flyx_bmodel*, int32_t* out, uint32_t count) {
+      if (count != g_del.bound_experts.size()) return -1;
+      std::copy(g_del.bound_experts.begin(), g_del.bound_experts.end(), out);
+      return 0;
+    };
+  };
+
+  // 1. Old planner refuses --gpu-layer-experts cleanly rather than ignoring it.
+  {
+    ScopedEnv off(env::kUseNewPlanner, "0");
+    setup_exact_delegate();
+    EngineOptions old_opts = opts;
+    old_opts.forced_layer_experts = {5, 7};
+    Engine engine;
+    err.clear();
+    const bool ok = engine.load(model_path, old_opts, &err);
+    check(!ok && err.find("--gpu-layer-experts requires FLYX_USE_NEW_PLANNER=1") != std::string::npos,
+          "ForcedExperts: old planner refuses cleanly (" + err + ")");
+  }
+
+  ScopedEnv on(env::kUseNewPlanner, "1");
+  // 2. Per-layer split [5, 7] binds and passes observe_exact_experts cleanly.
+  {
+    setup_exact_delegate();
+    EngineOptions exact_opts = opts;
+    exact_opts.forced_layer_experts = {5, 7};
+    auto speed = build_real_model_speed_table(model_path, 2, 64, 128, kernels, 2, {5, 7});
+    clear_h2d_series(speed);
+    add_transfer_points(speed, interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pinned,
+                        {{1024.0, 1024.0 / 0.01}, {64.0 * (1ull << 20), (64.0 * (1ull << 20)) / 0.01}});
+    exact_opts.plan_trace_path = (dir / "forced_exact.jsonl").string();
+    Engine engine;
+    engine.set_speed_table_for_test(speed, kernels);
+    err.clear();
+    const bool ok = engine.load(model_path, exact_opts, &err);
+    const auto& layers = engine.loaded_layer_residency();
+    check(ok && g_del.bound_experts == std::vector<int32_t>{5, 7} && layers.size() == 2 &&
+              layers[0].resident_experts == 5 && layers[1].resident_experts == 7,
+          "ForcedExperts: exact split [5, 7] verified (" + err + ")");
+  }
+
+  // 3. Mismatched opened_expert_split refuses in observe_exact_experts.
+  {
+    setup_exact_delegate();
+    g_del.api.opened_expert_split = [](flyx_bmodel*, int32_t* out, uint32_t count) {
+      if (count != 2) return -1;
+      out[0] = 5;
+      out[1] = 6;
+      return 0;
+    };
+    EngineOptions bad_obs_opts = opts;
+    bad_obs_opts.forced_layer_experts = {5, 7};
+    auto speed = build_real_model_speed_table(model_path, 2, 64, 128, kernels, 2, {5, 7});
+    clear_h2d_series(speed);
+    add_transfer_points(speed, interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pinned,
+                        {{1024.0, 1024.0 / 0.01}, {64.0 * (1ull << 20), (64.0 * (1ull << 20)) / 0.01}});
+    Engine engine;
+    engine.set_speed_table_for_test(speed, kernels);
+    err.clear();
+    const bool ok = engine.load(model_path, bad_obs_opts, &err);
+    check(!ok && err.find("per-layer expert residency differs") != std::string::npos,
+          "ForcedExperts: mismatched opened_expert_split fails observe_exact_experts (" + err + ")");
+  }
+
+  // 4. Out-of-range and wrong-length forced_layer_experts refuse before open.
+  for (const auto& bad_vec : {std::vector<int32_t>{5}, std::vector<int32_t>{5, 9}}) {
+    setup_exact_delegate();
+    EngineOptions inv_opts = opts;
+    inv_opts.forced_layer_experts = bad_vec;
+    auto speed = build_real_model_speed_table(model_path, 2, 64, 128, kernels, 2, {5, 7});
+    clear_h2d_series(speed);
+    add_transfer_points(speed, interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pinned,
+                        {{1024.0, 1024.0 / 0.01}, {64.0 * (1ull << 20), (64.0 * (1ull << 20)) / 0.01}});
+    Engine engine;
+    engine.set_speed_table_for_test(speed, kernels);
+    err.clear();
+    const bool ok = engine.load(model_path, inv_opts, &err);
+    check(!ok && g_del.open_calls == 0 && err.find("--gpu-layer-experts") != std::string::npos,
+          "ForcedExperts: invalid vector refused pre-open (" + err + ")");
+  }
+
+  // 5. Cold path options (mapped, hybrid, cpu) propagate cleanly into opened placement.
+  const std::vector<std::pair<std::string, std::string>> cp_kernels = {
+      {"attn_qkv", "cpu_ref"}, {"attn_gpu", "cpu_ref"},    {"attn_o", "cpu_ref"},   {"kv_writeback", "cpu_ref"},
+      {"moe_router", "cpu_ref"}, {"moe_gpu", "cpu_ref"},   {"moe_gpu_act", "cpu_ref"},
+      {"moe_cpu", "cpu_ref"},    {"moe_merge", "cpu_ref"},
+  };
+  int cp_idx = 0;
+  for (const char* path_opt : {"expert_path=mapped", "expert_path=hybrid", "expert_path=cpu"}) {
+    setup_exact_delegate();
+    g_del.api.open = [](const flyx_model_desc* desc, const flyx_open_options* oo, flyx_bmodel** out) -> int {
+      ++g_del.open_calls;
+      g_del.observed_gpu_layers = flyx_decode_cap(oo->gpu_layers_plus_one);
+      g_del.observed_gpu_experts = flyx_decode_cap(oo->gpu_experts_plus_one);
+      ++g_del.observed_epoch;
+      flyx_open_options clean = *oo;
+      clean.options = nullptr;  // cpu_ref rejects CUDA-specific expert_path option string
+      return g_del.base->open(desc, &clean, out);
+    };
+    EngineOptions cp_opts = opts;
+    cp_opts.gpu_experts = 4;
+    cp_opts.backend_options = path_opt;
+    interfaces::ColdExpertPath cp_enum = interfaces::ColdExpertPath::gpu_reads_ram;
+    if (std::string(path_opt) == "expert_path=cpu") {
+      cp_enum = interfaces::ColdExpertPath::cpu;
+      g_del.observed_cold_path = FLYX_OBSERVED_COLD_CPU;
+    } else if (std::string(path_opt) == "expert_path=hybrid") {
+      cp_enum = interfaces::ColdExpertPath::gpu_and_cpu;
+      g_del.observed_cold_path = FLYX_OBSERVED_COLD_GPU_AND_CPU;
+    } else {
+      g_del.observed_cold_path = FLYX_OBSERVED_COLD_GPU_READS_RAM;
+    }
+    cp_opts.plan_trace_path = (dir / ("trace_cold_" + std::to_string(cp_idx++) + ".jsonl")).string();
+    auto speed = build_real_model_speed_table(model_path, 2, 64, 128, cp_kernels, 2, {4, 4}, cp_enum);
+    clear_h2d_series(speed);
+    add_transfer_points(speed, interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pinned,
+                        {{64.0, 64.0 / 0.01}, {64.0 * (1ull << 20), (64.0 * (1ull << 20)) / 0.01}});
+    Engine engine;
+    engine.set_speed_table_for_test(speed, cp_kernels);
+    err.clear();
+    const bool ok = engine.load(model_path, cp_opts, &err);
+    const std::string want_cp = std::string(path_opt) == "expert_path=cpu"
+                                    ? "cpu"
+                                    : (std::string(path_opt) == "expert_path=hybrid" ? "gpu_and_cpu" : "gpu_reads_ram");
+    std::string got_cp;
+    {
+      std::ifstream tr(cp_opts.plan_trace_path);
+      for (std::string line; std::getline(tr, line);) {
+        const auto obj = nlohmann::json::parse(line);
+        if (obj.value("type", "") == "load_capabilities") got_cp = obj.value("opened_cold_path", "");
+      }
+    }
+    check(ok && got_cp == want_cp,
+          std::string("ColdPath option ") + path_opt + " opened_cold_path=" + got_cp + " (" + err + ")");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -5234,5 +5463,6 @@ int main() {
   backlog1_zero_alloc_persisted_table_lookup();
   default_off_parity();
   single_phase_dual_lane_ple_test();
+  forced_layer_experts_and_cold_paths_e2e();
   return flyx::test::finish("new_planner_load_test");
 }

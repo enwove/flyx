@@ -160,6 +160,7 @@ struct EngineOptions {
   int64_t ram_reserve = -1;
   int gpu_experts = -1;  // resident routed experts per layer (-1: elastic placement)
   int gpu_layers = -1;   // resident target layers (-1: elastic placement)
+  std::vector<int32_t> forced_layer_experts;  // explicit per-layer resident expert counts (exact open)
   // Whether an elastic load fits expert residency and session K/V together ("auto", "on", "off"; empty = "auto").
   // "auto" and "off" keep the elastic fit's split (and AUTO's switch); "on" runs core/plan/joint_fit.h.
   std::string joint_fit;
