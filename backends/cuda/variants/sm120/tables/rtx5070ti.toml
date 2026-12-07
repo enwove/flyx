@@ -53,15 +53,16 @@ rows = [13, 16]
 max_warps = 8
 min_blocks = 2
 
-# Equal-work packed FlashAttention probe on the RTX 5070 Ti with FP8 KV (ctx 8,192 / 16,384 / 32,035).
+# Equal-work packed FlashAttention probe on the RTX 5070 Ti with FP8 KV (ctx 1K..32K).
 # 7-way split eliminates the 16->17 cliff and narrow wave tails through 736 rows (46 exact 16-row tiles);
-# 2-way split outperforms both 7-way split and unsplit from 737 rows upward across 8K, 16K and 32K
-# (16K 736->737: 69.42 -> 68.11 ms; 32K 736->737: 130.98 -> 130.29 ms; 32K 4096: 737.28 vs 761.41 ms unsplit).
+# 2-way split outperforms both 7-way split and unsplit from 737 rows upward across 6K..32K
+# (at 6,144: 737 -20.0%, 1024 -5.5%, 2048 -0.5%, 4096 -1.1%; keeping both bands at prefix_min = 6144
+# avoids a 736->737 split/unsplit cliff between per-band thresholds and keeps stage_ranges at 24/24).
 [[flash_gqa_split]]
 nh = 24
 nkv = 4
 hd = 256
-prefix_min = 8192
+prefix_min = 6144
 rows = [17, 736]
 hb = 2
 splits = 7
@@ -70,7 +71,7 @@ splits = 7
 nh = 24
 nkv = 4
 hd = 256
-prefix_min = 8192
+prefix_min = 6144
 rows = [737, 1048576]
 hb = 2
 splits = 2

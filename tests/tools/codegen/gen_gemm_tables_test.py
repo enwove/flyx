@@ -727,8 +727,8 @@ if text is not None:
               f"{{{sid}, 9, 12, 6, 2}}", f"{{{sid}, 13, 16, 8, 2}}",
           ], "RTX 5070 Ti emits the five measured FP8 decode ranges")
     check([r for r in entries(text, "kFlashGqaSplit") if r.startswith(f"{{{sid},")] == [
-              f"{{{sid}, 24, 4, 256, 8192, 17, 736, 2, 7}}",
-              f"{{{sid}, 24, 4, 256, 8192, 737, 1048576, 2, 2}}",
+              f"{{{sid}, 24, 4, 256, 6144, 17, 736, 2, 7}}",
+              f"{{{sid}, 24, 4, 256, 6144, 737, 1048576, 2, 2}}",
           ], "RTX 5070 Ti emits the two measured FP8 split-KV prefill bands")
     names = {}
     for path in committed:
