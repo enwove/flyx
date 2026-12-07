@@ -858,6 +858,292 @@ void test_section5_r5_measurements_and_non_extrapolation() {
   }
 }
 
+void test_one_stage_one_axis_and_per_model_cache() {
+  // 1. One stage, one axis + all 3 MoE cold paths + max_pcie_stage_bytes + no (rows,ctx) dedup.
+  {
+    plan::BakedState baked;
+    baked.residency = {plan::LayerResidency{true, 0, 256}};
+    baked.layer_static = {plan::LayerStatic{16, 4, 0, 0, false, false, false, std::nullopt, std::nullopt,
+                                            std::nullopt, 0.0}};
+    baked.shared_row_buffers = 16;
+    baked.cpu_threads = 4;
+
+    interfaces::LayerDims moe_dims;
+    moe_dims.hidden = 256;
+    moe_dims.inter = 512;
+    moe_dims.n_heads = 4;
+    moe_dims.n_kv = 4;
+    moe_dims.head_dim = 64;
+    moe_dims.n_experts = 16;
+    moe_dims.top_k = 4;
+    moe_dims.expert_inter = 128;
+
+    auto moe_lw = [moe_dims](int layer, const interfaces::LayerWorkInput& raw) -> std::optional<interfaces::LayerWork> {
+      interfaces::LayerWork lw;
+      lw.layer_index = layer;
+      lw.rows = raw.shape.rows;
+      lw.context_pos = raw.shape.context_pos;
+      const int r = raw.shape.rows;
+      const double one_pair_flops = 6.0 * double(moe_dims.hidden) * double(moe_dims.expert_inter);
+      const double total_pairs = double(r) * double(moe_dims.top_k);
+      if (raw.placement.cold_path == interfaces::ColdExpertPath::cpu) {
+        // Zero GPU experts -> moe_gpu_act on bytes axis (NEVER 0-FLOP on moe_gpu!) + full cpu_moe.
+        interfaces::WorkStage act;
+        act.stage_id = "moe_gpu_act";
+        act.kernel = "cuda_moe_gpu_act";
+        act.device = interfaces::WorkStage::Device::gpu;
+        act.precision = FLYX_DT_BF16;
+        act.bytes = 2.0 * double(r) * double(moe_dims.hidden) * 2.0;
+        act.flops = 0.0;
+        act.work_axis = interfaces::WorkStage::WorkAxis::bytes;
+        act.dims = moe_dims;
+        lw.stages.push_back(act);
+
+        interfaces::WorkStage cm;
+        cm.stage_id = "moe_cpu";
+        cm.kernel = "cpu_moe";
+        cm.device = interfaces::WorkStage::Device::cpu;
+        cm.precision = FLYX_DT_BF16;
+        cm.bytes = total_pairs * 1024.0;
+        cm.flops = total_pairs * one_pair_flops;
+        cm.work_axis = interfaces::WorkStage::WorkAxis::flops;
+        cm.dims = moe_dims;
+        lw.stages.push_back(cm);
+      } else if (raw.placement.cold_path == interfaces::ColdExpertPath::gpu_and_cpu) {
+        // Half share: 0.5 pairs on GPU, 0.5 pairs on CPU + PCIe gather.
+        interfaces::WorkStage h2d;
+        h2d.stage_id = "moe_cold_h2d";
+        h2d.device = interfaces::WorkStage::Device::pcie_h2d;
+        h2d.precision = FLYX_DT_BF16;
+        h2d.bytes = double(r) * 20.0 * 1024.0 * 1024.0;  // larger than TransferProbeSizes::max_batch_bytes!
+        h2d.pinned_host = true;
+        h2d.work_axis = interfaces::WorkStage::WorkAxis::bytes;
+        h2d.dims = moe_dims;
+        lw.stages.push_back(h2d);
+
+        interfaces::WorkStage mg;
+        mg.stage_id = "moe_gpu";
+        mg.kernel = "cuda_moe_gpu_decode";
+        mg.device = interfaces::WorkStage::Device::gpu;
+        mg.precision = FLYX_DT_BF16;
+        mg.bytes = 4096.0 * double(r);
+        mg.flops = 0.5 * total_pairs * one_pair_flops;
+        mg.work_axis = interfaces::WorkStage::WorkAxis::flops;
+        mg.dims = moe_dims;
+        lw.stages.push_back(mg);
+
+        interfaces::WorkStage cm;
+        cm.stage_id = "moe_cpu";
+        cm.kernel = "cpu_moe";
+        cm.device = interfaces::WorkStage::Device::cpu;
+        cm.precision = FLYX_DT_BF16;
+        cm.bytes = 0.5 * total_pairs * 1024.0;
+        cm.flops = 0.5 * total_pairs * one_pair_flops;
+        cm.work_axis = interfaces::WorkStage::WorkAxis::flops;
+        cm.dims = moe_dims;
+        lw.stages.push_back(cm);
+      } else {
+        // gpu_reads_ram: full pairs on GPU + large PCIe gather.
+        interfaces::WorkStage h2d;
+        h2d.stage_id = "moe_cold_h2d";
+        h2d.device = interfaces::WorkStage::Device::pcie_h2d;
+        h2d.precision = FLYX_DT_BF16;
+        h2d.bytes = double(r) * 40.0 * 1024.0 * 1024.0;  // 160 MiB at r=4
+        h2d.pinned_host = true;
+        h2d.work_axis = interfaces::WorkStage::WorkAxis::bytes;
+        h2d.dims = moe_dims;
+        lw.stages.push_back(h2d);
+
+        interfaces::WorkStage mg;
+        mg.stage_id = "moe_gpu";
+        mg.kernel = "cuda_moe_gpu_decode";
+        mg.device = interfaces::WorkStage::Device::gpu;
+        mg.precision = FLYX_DT_BF16;
+        mg.bytes = 4096.0 * double(r);
+        mg.flops = total_pairs * one_pair_flops;
+        mg.work_axis = interfaces::WorkStage::WorkAxis::flops;
+        mg.dims = moe_dims;
+        lw.stages.push_back(mg);
+      }
+      lw.valid = true;
+      return lw;
+    };
+
+    std::vector<plan::OffloadPlan> cands = {
+        plan::OffloadPlan{0, 4, interfaces::ColdExpertPath::cpu, interfaces::PrefillOrder::pass_by_pass, false},
+        plan::OffloadPlan{0, 4, interfaces::ColdExpertPath::gpu_and_cpu, interfaces::PrefillOrder::pass_by_pass, false},
+        plan::OffloadPlan{0, 4, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::pass_by_pass,
+                          false},
+    };
+    exec::TransferProbeSizes t_sizes{1e6, 8e6, 32e6, 4096.0};
+    exec::ResidencyProbeSizes r_sizes{};
+    const auto sc = exec::collect_scopes_to_measure(baked, cands, moe_lw, 4, 64, plan::PassDtypes{}, t_sizes, r_sizes,
+                                                    /*measure_graph_capture=*/false);
+    // Verify distinct scopes (moe_gpu_act separate from moe_gpu), no (rows,ctx) dedup on cpu_moe/moe_gpu,
+    // and max_pcie_stage_bytes (160 MiB) included in transfer_bytes.
+    bool saw_act = false, saw_gpu = false, saw_cpu_half_and_full = false;
+    for (const auto& ke : sc.kernels) {
+      if (ke.stage_id == "moe_gpu_act") saw_act = true;
+      if (ke.stage_id == "moe_gpu") saw_gpu = true;
+      if (ke.stage_id == "moe_cpu") {
+        const double wmin = ke.min_work_for(1, 0);
+        const double wmax = ke.max_work_for(1, 0);
+        if (wmin > 0.0 && wmax > wmin * 1.9) saw_cpu_half_and_full = true;
+      }
+    }
+    check(saw_act && saw_gpu, "one-stage-one-axis: moe_gpu_act (bytes) and moe_gpu (flops) are distinct scopes");
+    check(saw_cpu_half_and_full, "no (rows,ctx) dedup: cpu_moe keeps both half-share and full work at r=1");
+    check(!sc.transfer_bytes.empty() && sc.transfer_bytes.back() >= 160.0 * 1024.0 * 1024.0 - 1.0,
+          "max_pcie_stage_bytes extends transfer_bytes to cover wide moe_cold_h2d (160 MiB)");
+
+    auto ops = make_healthy_ops(nullptr, nullptr, nullptr, nullptr);
+    ops.measure_kernel = [](const plan::KernelScope&, int rows, int, int repeats, uint64_t) {
+      exec::ProbePointResult r;
+      r.ok = true;
+      r.sample_count = repeats;
+      // Negative rows = exact pair count (partial-share ColdPool probe).
+      const double units = (rows < 0) ? (double(-rows) / 4.0) : double(rows);
+      r.min_ms = 0.05 + 0.1 * units;
+      r.max_ms = r.min_ms * 1.05;
+      return r;
+    };
+    ops.measure_block_stages = [](const plan::KernelScope& ks, const std::vector<std::string>& stages, int rows,
+                                  int ctx, int repeats, uint64_t) {
+      exec::BlockStageSample s;
+      s.ok = true;
+      s.sample_count = repeats;
+      const double k_frac = (ctx < 0 && ks.dims.top_k > 0) ? (double(-ctx) / double(ks.dims.top_k)) : 1.0;
+      double tot = 0.0;
+      for (const auto& sid : stages) {
+        exec::BlockStageSample::Stage st;
+        st.stage_id = sid;
+        st.min_ms = 0.02 + 0.1 * double(rows) * k_frac;
+        st.max_ms = st.min_ms * 1.05;
+        st.sample_count = repeats;
+        s.stages.push_back(st);
+        tot += st.min_ms;
+      }
+      s.block_min_ms = s.sum_min_ms = tot;
+      s.block_max_ms = s.sum_max_ms = tot * 1.05;
+      s.max_sum_diff_ms = 0.001;
+      return s;
+    };
+    plan::SpeedTable sp;
+    exec::StartupMeasurementReport rep;
+    exec::StartupMeasurementOptions o;
+    o.repeats = 3;
+    check(exec::run_startup_measurement(sc, ops, o, &sp, &rep),
+          "MoE 3-cold-path startup measurement succeeds: " + rep.refusal_reason);
+    const plan::TimeSource ts(sp, plan::BatchKind::single);
+    const double one_pair_flops = 6.0 * double(moe_dims.hidden) * double(moe_dims.expert_inter);
+    const plan::KernelScope ks_cpu{"cpu_moe", moe_dims, interfaces::WorkStage::Device::cpu, FLYX_DT_BF16, 4};
+    const plan::KernelScope ks_gpu{"cuda_moe_gpu_decode", moe_dims, interfaces::WorkStage::Device::gpu, FLYX_DT_BF16, 4};
+    const plan::KernelScope ks_act{"cuda_moe_gpu_act", moe_dims, interfaces::WorkStage::Device::gpu, FLYX_DT_BF16, 4};
+    check(ts.stage_ms(ks_cpu, 2.0 * one_pair_flops, 1, 0).ok, "gpu_and_cpu half-share cpu_moe at r=1 is priced (ok=true)");
+    check(ts.stage_ms(ks_gpu, 2.0 * one_pair_flops, 1, 0).ok, "gpu_and_cpu half-share moe_gpu at r=1 is priced (ok=true)");
+    check(ts.stage_ms(ks_gpu, 4.0 * one_pair_flops, 1, 0).ok, "gpu_reads_ram full moe_gpu at r=1 is priced (ok=true)");
+    check(ts.stage_ms(ks_act, 2.0 * 1.0 * double(moe_dims.hidden) * 2.0, 1, 0).ok,
+          "cpu cold path moe_gpu_act on bytes axis at r=1 is priced (ok=true)");
+    check(ts.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pinned,
+                              160.0 * 1024.0 * 1024.0).ok,
+          "wide moe_cold_h2d transfer (160 MiB) is priced without extrapolation");
+  }
+
+  // 2. Per-model non-kernel cache isolation: graph_capture_ms & residency_series are keyed by
+  //    GPU + driver + build + model_id, while kernel & PCIe series are shared across models.
+  {
+    const std::string cdir =
+        (std::filesystem::temp_directory_path() / "flyx_per_model_cache_test").string();
+    std::error_code ec;
+    std::filesystem::remove_all(os::to_path(cdir), ec);
+    std::filesystem::create_directories(os::to_path(cdir), ec);
+
+    plan::BakedState baked;
+    baked.residency = {plan::LayerResidency{true, 4, 256}};
+    baked.shared_row_buffers = 8;
+    baked.cpu_threads = 4;
+    std::vector<plan::OffloadPlan> cands = {
+        plan::OffloadPlan{4, 4, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::pass_by_pass,
+                          false},
+    };
+    exec::TransferProbeSizes t_sizes{4096.0, 65536.0, 262144.0, 1024.0};
+    exec::ResidencyProbeSizes r_sizes{1e6, 4e6, 1e6, 4e6};
+    const auto sc = exec::collect_scopes_to_measure(baked, cands, test_layer_work, 4, 64, plan::PassDtypes{}, t_sizes,
+                                                    r_sizes, /*measure_graph_capture=*/true);
+
+    exec::StartupCacheIdentity id_a;
+    id_a.gpu_name = "TestGPU";
+    id_a.mem_total = 24ull << 30;
+    id_a.sm_major = 8;
+    id_a.sm_minor = 9;
+    id_a.sm_count = 128;
+    id_a.driver_version = "580.00";
+    id_a.backend_name = "cuda";
+    id_a.backend_build = "abi90";
+    id_a.model_id = "ModelA.flyx";
+
+    int ka = 0, pa = 0, ra = 0, ga = 0;
+    auto ops_a = make_healthy_ops(&ka, &pa, &ra, &ga);
+    exec::StartupMeasurementOptions oa;
+    oa.repeats = 3;
+    oa.cache_dir = cdir;
+    oa.cache_id = id_a;
+    plan::SpeedTable sp_a;
+    exec::StartupMeasurementReport rep_a;
+    check(exec::run_startup_measurement(sc, ops_a, oa, &sp_a, &rep_a), "ModelA startup measurement ok");
+    check(ka > 0 && pa > 0 && ra > 0 && ga > 0, "ModelA probed kernels, PCIe, residency, and graph_capture");
+
+    // ModelB on SAME GPU + driver + build: reuses kernels & PCIe, MUST re-measure residency & graph_capture!
+    exec::StartupCacheIdentity id_b = id_a;
+    id_b.model_id = "ModelB.flyx";
+    int kb = 0, pb = 0, rb = 0, gb = 0;
+    auto ops_b = make_healthy_ops(&kb, &pb, &rb, &gb);
+    exec::StartupMeasurementOptions ob = oa;
+    ob.cache_id = id_b;
+    plan::SpeedTable sp_b;
+    exec::StartupMeasurementReport rep_b;
+    check(exec::run_startup_measurement(sc, ops_b, ob, &sp_b, &rep_b), "ModelB startup measurement ok");
+    check(kb == 0 && pb == 0, "ModelB reused shared kernel and PCIe series from GPU cache");
+    check(rb > 0 && gb > 0, "ModelB NEVER reused ModelA's residency_series or graph_capture_ms");
+
+    // ModelB warm reload: 0 probes of any kind!
+    int kb2 = 0, pb2 = 0, rb2 = 0, gb2 = 0;
+    auto ops_b2 = make_healthy_ops(&kb2, &pb2, &rb2, &gb2);
+    plan::SpeedTable sp_b2;
+    exec::StartupMeasurementReport rep_b2;
+    check(exec::run_startup_measurement(sc, ops_b2, ob, &sp_b2, &rep_b2), "ModelB warm reload ok");
+    check(kb2 == 0 && pb2 == 0 && rb2 == 0 && gb2 == 0, "ModelB warm reload hits both GPU and per-model caches");
+
+    // 3. allow_vram_skip_wide records wide-row VRAM skip without failing startup when >=2 narrower points exist.
+    const auto sc_w = exec::collect_scopes_to_measure(baked, cands, test_layer_work, 8, 64, plan::PassDtypes{}, t_sizes,
+                                                      r_sizes, /*measure_graph_capture=*/true);
+    auto ops_w = make_healthy_ops(nullptr, nullptr, nullptr, nullptr);
+    ops_w.measure_kernel = [](const plan::KernelScope&, int rows, int, int repeats, uint64_t) {
+      exec::ProbePointResult r;
+      if (rows >= 8) {
+        r.vram_skipped = true;
+        r.error = "OOM at wide width";
+        return r;
+      }
+      r.ok = true;
+      r.sample_count = repeats;
+      r.min_ms = 0.1 * rows;
+      r.max_ms = 0.105 * rows;
+      return r;
+    };
+    exec::StartupMeasurementOptions ow;
+    ow.repeats = 3;
+    ow.allow_vram_skip_wide = true;
+    plan::SpeedTable sp_w;
+    exec::StartupMeasurementReport rep_w;
+    check(exec::run_startup_measurement(sc_w, ops_w, ow, &sp_w, &rep_w),
+          "allow_vram_skip_wide succeeds while recording wide-row VRAM skip");
+    check(!rep_w.scopes_skipped_for_vram.empty(), "scopes_skipped_for_vram records skipped wide width");
+
+    std::filesystem::remove_all(os::to_path(cdir), ec);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -866,5 +1152,6 @@ int main() {
   test_refusals_vram_skip_and_contradiction();
   test_section_11b_rules();
   test_section5_r5_measurements_and_non_extrapolation();
+  test_one_stage_one_axis_and_per_model_cache();
   return flyx::test::finish("startup_measurement_test");
 }

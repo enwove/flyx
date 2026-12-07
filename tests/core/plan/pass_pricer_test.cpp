@@ -2137,6 +2137,7 @@ void executor_model_e_shared_ram_concurrent_cpu_dma() {
       c.device = interfaces::WorkStage::Device::cpu;
       c.kernel = "k_ram_cpu";
       c.bytes = 40e6;
+      c.work_axis = interfaces::WorkStage::WorkAxis::bytes;
       c.dims = ld;
       join_deps.push_back(int(lws[0].stages.size()));
       lws[0].stages.push_back(c);

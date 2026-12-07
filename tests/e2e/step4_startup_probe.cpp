@@ -101,6 +101,7 @@ std::vector<std::pair<std::string, std::string>> default_cuda_stage_kernels() {
       {"moe_gpu", "cuda_moe_gpu"},
       {"moe_gpu_decode", "cuda_moe_gpu_decode"},
       {"moe_gpu_prefill", "cuda_moe_gpu_prefill"},
+      {"moe_gpu_act", "cuda_moe_gpu_act"},
       {"moe_shared", "cuda_moe_shared"},
       {"moe_merge", "cuda_moe_merge"},
   };
@@ -982,8 +983,14 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
   baked.start_candidate_id = r0_cand_id;
   baked.end_candidate_id = r0_cand_id;
 
-  // Legal grids matching Step 4 design rules.
-  std::vector<int> legal_widths = {16, 32, 64, 128, 256, 512, 1024};
+  // Legal widths derived from the engine's max_prefill_rows ceiling (no hardcoded {16..1024} cap).
+  const int engine_max_rows = plan::new_planner_max_prefill_rows(
+      dev_info.max_prefill_rows > 0 ? int(dev_info.max_prefill_rows) : 4096, ctx_max, 16, 16);
+  std::vector<int> legal_widths;
+  for (int w = 16; w <= std::max(16, engine_max_rows); w *= 2) legal_widths.push_back(w);
+  if (engine_max_rows > 16 && (legal_widths.empty() || legal_widths.back() != engine_max_rows)) {
+    legal_widths.push_back(engine_max_rows);
+  }
   int w_max = baked.shared_row_buffers;
   for (int w : legal_widths) w_max = std::max(w_max, w);
   std::vector<int> legal_fused_widths;
@@ -1153,11 +1160,22 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
     flyx_startup_stage_req req{};
     req.block_index = rep_block;
     req.rows = rows;
-    req.context_pos = context_pos;
+    req.context_pos = std::max(0, context_pos);
     req.repeats = std::max(3, repeats);
     req.force_round = force_round;
     req.fused = 1;
-    req.bypass_cold_cpu = (expected_stage_ids.size() == 1 && expected_stage_ids[0] == "moe_merge") ? 2 : 1;
+    const bool single_stage = (expected_stage_ids.size() == 1);
+    if (single_stage && expected_stage_ids[0] == "moe_merge") {
+      req.bypass_cold_cpu = 2;
+      if (context_pos < 0) req.context_pos = -context_pos;
+    } else if (single_stage && expected_stage_ids[0] == "moe_gpu_act") {
+      req.bypass_cold_cpu = 3;
+    } else if (single_stage && expected_stage_ids[0] == "moe_gpu" && context_pos < 0) {
+      req.bypass_cold_cpu = 10 + (-context_pos);
+      req.context_pos = 0;
+    } else {
+      req.bypass_cold_cpu = 1;
+    }
     req.probe_max_ctx = ctx_max + std::max(w_max, FLYX_MAX_ROWS) + FLYX_MAX_ROWS;
     flyx_startup_stages_result out{};
     if (api->startup_measure_stages(bm, &req, &out) != 0) {
@@ -1204,6 +1222,7 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
   opts.cache_dir = cache_dir;
   opts.persist_on_success = true;
   opts.measure_fused_decode = true;
+  opts.allow_vram_skip_wide = true;
   opts.cache_id.gpu_name = dev_info.name;
   opts.cache_id.mem_total = mem_info.total;
   opts.cache_id.sm_major = dev_info.sm_major;
@@ -1561,46 +1580,29 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
           exact_n_passes = int(u_passes.size());
         }
       }
-      int best_i = -1;
-      for (size_t ei = 0; ei < scratch.evaluated.size(); ++ei) {
-        if (scratch.evaluated[ei].ok && scratch.evaluated[ei].plan && *scratch.evaluated[ei].plan == cp) {
-          best_i = int(ei);
-          break;
+      if (res.prices) {
+        plan::SplitInput u_si;
+        u_si.rules = res.prices->baked.split_rules;
+        const exec::DistinctRunnerUp ru = exec::select_distinct_runner_up(
+            *res.prices, key, u_si, cp, exact_tot, scratch.winner_split, scratch.evaluated);
+        ru_reason = ru.reason;
+        if (ru.found) {
+          ru_j = {{"experts_per_layer", ru.plan.experts_per_layer}, {"rows_per_pass", ru.plan.rows_per_pass},
+                  {"cold_path", int(ru.plan.cold_path)}, {"order", int(ru.plan.order)}};
+          ru_lo = ru_hi = ru.total_ms;
         }
       }
-      double second_ms = std::numeric_limits<double>::infinity();
-      int second_i = -1;
-      for (size_t ei = 0; ei < scratch.evaluated.size(); ++ei) {
-        if (int(ei) == best_i || !scratch.evaluated[ei].ok || !scratch.evaluated[ei].plan) continue;
-        if (scratch.evaluated[ei].total_ms < second_ms) {
-          second_ms = scratch.evaluated[ei].total_ms;
-          second_i = int(ei);
-        }
-      }
-      if (second_i >= 0) {
-        const auto& rp = *scratch.evaluated[size_t(second_i)].plan;
-        ru_j = {{"experts_per_layer", rp.experts_per_layer}, {"rows_per_pass", rp.rows_per_pass},
-                {"cold_path", int(rp.cold_path)}, {"order", int(rp.order)}};
-        ru_lo = ru_hi = second_ms;
-        ru_reason = "higher priced total among candidates";
-      } else if (use_compiled) {
-        double best_alt_ms = std::numeric_limits<double>::infinity();
-        const plan::OffloadPlan* best_alt = nullptr;
-        for (const auto& qc : quoted_all) {
-          if (!qc.fits || qc.plan == cp) continue;
-          if (u.batch == plan::BatchKind::fused_decode && qc.plan.rows_per_pass != u.rows) continue;
-          const auto alt_bd = plan::price_detailed(baked, qc.plan, key, u_pricer, u_moves, baked.split_rules, false,
-                                                   &qc);
-          if (alt_bd.total.ok && alt_bd.total.ms < best_alt_ms) {
-            best_alt_ms = alt_bd.total.ms;
-            best_alt = &qc.plan;
-          }
-        }
-        if (best_alt) {
-          ru_j = {{"experts_per_layer", best_alt->experts_per_layer}, {"rows_per_pass", best_alt->rows_per_pass},
-                  {"cold_path", int(best_alt->cold_path)}, {"order", int(best_alt->order)}};
-          ru_lo = ru_hi = best_alt_ms;
-          ru_reason = "higher priced total (pruned by lower bound)";
+    }
+    int n_priced_ok = 0;
+    int cp_priced[3] = {0, 0, 0};
+    int cp_unpriced[3] = {0, 0, 0};
+    for (const auto& ev : scratch.evaluated) {
+      if (ev.ok) ++n_priced_ok;
+      if (ev.plan) {
+        const int cpi = int(ev.plan->cold_path);
+        if (cpi >= 0 && cpi < 3) {
+          if (ev.ok) ++cp_priced[cpi];
+          else ++cp_unpriced[cpi];
         }
       }
     }
@@ -1618,7 +1620,12 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
         {"implementation", single_domain.plain_mode ? "plain" : "compiled"},
         {"run_price_mode", scratch.picked_sampled ? "sampled" : "exact"},
         {"sampled", scratch.picked_sampled},
-        {"candidates_priced", int(scratch.evaluated.size())},
+        {"candidates_evaluated", int(scratch.evaluated.size())},
+        {"candidates_priced", n_priced_ok},
+        {"cold_path_counts",
+         {{"gpu_reads_ram", {{"priced", cp_priced[0]}, {"unpriced", cp_unpriced[0]}}},
+          {"gpu_and_cpu", {{"priced", cp_priced[1]}, {"unpriced", cp_unpriced[1]}}},
+          {"cpu", {{"priced", cp_priced[2]}, {"unpriced", cp_unpriced[2]}}}}},
         {"lookup_ns", res.lookup_ns},
         {"steps_taken", scratch.steps_taken},
         {"op_count", scratch.op_count},
@@ -2203,11 +2210,22 @@ int main(int argc, char** argv) {
     flyx_startup_stage_req req{};
     req.block_index = rep_block;
     req.rows = rows;
-    req.context_pos = context_pos;
+    req.context_pos = std::max(0, context_pos);
     req.repeats = std::max(3, repeats);
     req.force_round = (rows <= FLYX_MAX_ROWS) ? 1 : 0;
     req.fused = 1;
-    req.bypass_cold_cpu = (expected_stage_ids.size() == 1 && expected_stage_ids[0] == "moe_merge") ? 2 : 1;
+    const bool single_stage = (expected_stage_ids.size() == 1);
+    if (single_stage && expected_stage_ids[0] == "moe_merge") {
+      req.bypass_cold_cpu = 2;
+      if (context_pos < 0) req.context_pos = -context_pos;
+    } else if (single_stage && expected_stage_ids[0] == "moe_gpu_act") {
+      req.bypass_cold_cpu = 3;
+    } else if (single_stage && expected_stage_ids[0] == "moe_gpu" && context_pos < 0) {
+      req.bypass_cold_cpu = 10 + (-context_pos);
+      req.context_pos = 0;
+    } else {
+      req.bypass_cold_cpu = 1;
+    }
     req.probe_max_ctx = ctx_max + std::max(w_max, FLYX_MAX_ROWS) + FLYX_MAX_ROWS;
 
     flyx_startup_stages_result out{};

@@ -449,6 +449,7 @@ int startup_query_switches(flyx_bmodel* m, flyx_startup_switch_info* out) {
       push_range("moe_router", "cuda_moe_router_prefill", msw, kInf);
       push_range("moe_gpu", "cuda_moe_gpu_decode", 1, msw - 1);
       push_range("moe_gpu", "cuda_moe_gpu_prefill", msw, kInf);
+      push_range("moe_gpu_act", "cuda_moe_gpu_act", 1, kInf);
       if (f->shared_inter > 0) push_range("moe_shared", "cuda_moe_shared", 1, kInf);
       push_range("moe_merge", "cuda_moe_merge", 1, kInf);
     } else if (std::holds_alternative<MlpBlock>(b)) {
@@ -742,7 +743,8 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
       }
     } s2_guard{s2_opt};
     const bool use_batch_block =
-        is_fused_batch && m->need.hc_streams == 0 && R >= 2 && req->bypass_cold_cpu != 2 &&
+        is_fused_batch && m->need.hc_streams == 0 && R >= 2 && req->bypass_cold_cpu != 2 && req->bypass_cold_cpu != 3 &&
+        req->bypass_cold_cpu < 10 &&
         (std::holds_alternative<GdnBlock>(blk) ||
          (std::holds_alternative<AttnBlock>(blk) && std::get<AttnBlock>(blk).index_state < 0 &&
           !std::get<AttnBlock>(blk).sinks && !std::get<AttnBlock>(blk).window));
@@ -798,10 +800,26 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
         if (!mf || !rv.b.moe_sc.down_buf || !rv.b.moe_w || !rv.b.x) {
           throw std::runtime_error("startup_measure_stages: moe_merge requested on invalid block or buffers");
         }
+        const int probe_k = (req->context_pos > 0 && req->context_pos < mf->top_k) ? req->context_pos : mf->top_k;
         if (with_probe) CK(cudaEventRecord(block_begin, s.st));
         if (with_probe) StageCollector::on_enter(&collector, "moe_merge", s.st);
-        moe_sum_slots(rv.b.moe_sc.down_buf, rv.b.moe_w, R, mf->top_k, mf->hidden, rv.b.x,
+        moe_sum_slots(rv.b.moe_sc.down_buf, rv.b.moe_w, R, probe_k, mf->hidden, rv.b.x,
                       !mf->post_conv && !mf->body_only, s.st);
+        if (with_probe) {
+          CK(cudaEventRecord(stage_end, s.st));
+          CK(cudaEventRecord(block_end, s.st));
+        }
+        return;
+      }
+      if (req->bypass_cold_cpu == 3) {
+        const auto* mf = std::get_if<MoeBlock>(&blk);
+        if (!mf || !rv.b.moe_idx || !rv.b.h || !rv.b.x) {
+          throw std::runtime_error("startup_measure_stages: moe_gpu_act requested on invalid block or buffers");
+        }
+        if (with_probe) CK(cudaEventRecord(block_begin, s.st));
+        if (with_probe) StageCollector::on_enter(&collector, "moe_gpu_act", s.st);
+        moe_place_ids(rv.b.moe_idx, R * mf->top_k, mf->n_experts, nullptr, nullptr, nullptr, s.st,
+                      ResidentRoutes{nullptr, 0, nullptr, rv.b.h, rv.b.x, R * mf->hidden, nullptr, 0});
         if (with_probe) {
           CK(cudaEventRecord(stage_end, s.st));
           CK(cudaEventRecord(block_end, s.st));
@@ -860,6 +878,7 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
       ps.v = rv;
       ps.res = &res_state;
       ps.bypass_cold_cpu = (req->bypass_cold_cpu != 0);
+      ps.moe_probe_k = (req->bypass_cold_cpu >= 10) ? (req->bypass_cold_cpu - 10) : 0;
       if (with_probe) ps.stage_probe = {&StageCollector::on_enter, &collector};
 
       const bool wrapped = m->offload && m->offload->wraps_node(size_t(req->block_index));
@@ -990,6 +1009,7 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
       if (sid == "moe_gpu") {
         return (R < moe_sw_eff) ? "cuda_moe_gpu_decode" : "cuda_moe_gpu_prefill";
       }
+      if (sid == "moe_gpu_act") return "cuda_moe_gpu_act";
       if (sid == "moe_shared") return "cuda_moe_shared";
       if (sid == "moe_merge") return "cuda_moe_merge";
       if (sid == "ffn") return "cuda_ffn";
@@ -1026,8 +1046,8 @@ int startup_measure_cpu_moe(flyx_bmodel* m, int32_t block_index, int32_t rows, i
                             flyx_startup_point_result* out) {
   if (!m || !out) return fail("startup_measure_cpu_moe: null argument");
   *out = {};
-  if (rows <= 0) {
-    copy_err(out->error, "startup_measure_cpu_moe: rows <= 0");
+  if (rows == 0) {
+    copy_err(out->error, "startup_measure_cpu_moe: rows == 0");
     return fail(out->error);
   }
   const MoeBlock* f = find_moe_block(m, block_index);
@@ -1041,7 +1061,12 @@ int startup_measure_cpu_moe(flyx_bmodel* m, int32_t block_index, int32_t rows, i
 
   try {
     ColdPool pool(thr, std::max(0, m->opt.expert_cpu_spin_us), m->opt.cpu_cap);
-    const int H = f->hidden, I = f->inter, K = std::max(1, f->top_k), n_slots = rows * K;
+    const int H = f->hidden, I = f->inter, K = std::max(1, f->top_k);
+    // Positive rows runs rows * top_k routed pairs; negative rows runs exact -rows pairs
+    // directly so startup can measure real partial-share ColdPool latency (e.g. gpu_and_cpu at r=1).
+    const int n_slots = (rows < 0) ? (-rows) : (rows * K);
+    const int eff_rows = (rows < 0) ? std::max(1, (n_slots + K - 1) / K) : rows;
+    const int eff_k = (rows < 0) ? std::min(K, n_slots) : K;
     const float beta = moe_situ_beta(f->act);
     const float linear_beta = moe_situ_linear_beta(f->act);
 
@@ -1116,17 +1141,17 @@ int startup_measure_cpu_moe(flyx_bmodel* m, int32_t block_index, int32_t rows, i
         for (int sl : by_e[size_t(e)]) slots[size_t(cursor++)] = sl;
       }
       offsets[size_t(n_active)] = cursor;
-      const ColdMatrix::Groups groups{group_ids.data(), slots.data(), offsets.data(), n_active, K};
+      const ColdMatrix::Groups groups{group_ids.data(), slots.data(), offsets.data(), n_active, eff_k};
 
-      std::vector<float> values(static_cast<size_t>(rows) * size_t(H), 0.125f);
-      std::vector<ColdQ8> quant(static_cast<size_t>(rows) * size_t((H + 31) / 32));
+      std::vector<float> values(static_cast<size_t>(eff_rows) * size_t(H), 0.125f);
+      std::vector<ColdQ8> quant(static_cast<size_t>(eff_rows) * size_t((H + 31) / 32));
       std::vector<float> act(static_cast<size_t>(n_slots) * size_t(I), 0.0f);
       std::vector<ColdQ8> down_quant(static_cast<size_t>(n_slots) * size_t((I + 31) / 32));
       std::vector<float> output(static_cast<size_t>(n_slots) * size_t(H), 0.0f);
 
       auto run_one = [&]() {
         if (gu_ptr->uses_quant()) {
-          for (int r = 0; r < rows; ++r) {
+          for (int r = 0; r < eff_rows; ++r) {
             gu_ptr->quantize(values.data() + size_t(r) * H, quant.data() + size_t(r) * ((H + 31) / 32));
           }
         }
@@ -1195,10 +1220,10 @@ int startup_measure_cpu_moe(flyx_bmodel* m, int32_t block_index, int32_t rows, i
     std::vector<uint8_t> dn_payload(static_cast<size_t>(n_active) * dn_exp_p, 0x3c);
     std::vector<uint8_t> dn_scales(std::max<size_t>(1, static_cast<size_t>(n_active) * dn_exp_s), 0x11);
 
-    std::vector<float> in_f32(static_cast<size_t>(rows) * H, 0.125f);
+    std::vector<float> in_f32(static_cast<size_t>(eff_rows) * H, 0.125f);
     const int h_q8_units = (H + 31) / 32;
     const int i_q8_units = (I + 31) / 32;
-    std::vector<ColdQ8> in_q8(static_cast<size_t>(rows) * h_q8_units);
+    std::vector<ColdQ8> in_q8(static_cast<size_t>(eff_rows) * h_q8_units);
     std::vector<float> gu_out(static_cast<size_t>(n_slots) * (2 * size_t(I)), 0.0f);
     std::vector<float> act_f32(static_cast<size_t>(n_slots) * I, 0.0f);
     std::vector<ColdQ8> act_q8(static_cast<size_t>(n_slots) * i_q8_units);
@@ -1224,7 +1249,7 @@ int startup_measure_cpu_moe(flyx_bmodel* m, int32_t block_index, int32_t rows, i
 
     auto run_split_visit = [&]() {
       if (!cold_split_f32_input(gu_dtype)) {
-        for (int r = 0; r < rows; ++r) {
+        for (int r = 0; r < eff_rows; ++r) {
           if (gu_dtype == FLYX_DT_GGML_NVFP4 || gu_dtype == FLYX_DT_GGML_Q8_0) {
             quantize_ggml_q8_0(in_f32.data() + size_t(r) * H, in_q8.data() + size_t(r) * h_q8_units, H, isa);
           } else {

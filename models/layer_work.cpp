@@ -77,13 +77,18 @@ std::string_view lookup_stage_kernel(const interfaces::LayerWorkInput& in, const
     const char* pre_key = (std::string_view(id) == "moe_gpu") ? "moe_gpu_prefill" : "moe_router_prefill";
     const std::string_view k = find_key(r < sw ? dec_key : pre_key);
     if (!k.empty()) return k;
+  } else if (std::string_view(id) == "moe_gpu_act") {
+    const int sw = in.shape.moe_prefill_min_rows > 0 ? std::max(FLYX_MAX_ROWS + 1, in.shape.moe_prefill_min_rows)
+                                                     : (FLYX_MAX_ROWS + 1);
+    const std::string_view k = find_key(r < sw ? "moe_gpu_act_decode" : "moe_gpu_act_prefill");
+    if (!k.empty()) return k;
   }
   return find_key(id);
 }
 
 int add_stage(interfaces::LayerWork& out, const interfaces::LayerWorkInput& in, const char* id, WorkStage::Device dev,
-              double bytes, double flops, flyx_dtype prec, std::vector<WorkStage>* stage_pool = nullptr,
-              const interfaces::LayerDims* dims = nullptr) {
+              double bytes, double flops, flyx_dtype prec, WorkStage::WorkAxis axis,
+              std::vector<WorkStage>* stage_pool = nullptr, const interfaces::LayerDims* dims = nullptr) {
   const int idx = int(out.stages.size());
   if (stage_pool && !stage_pool->empty()) {
     // Match CPU stages with cpu_items-reserved pool entries and keep non-CPU
@@ -133,6 +138,7 @@ int add_stage(interfaces::LayerWork& out, const interfaces::LayerWorkInput& in, 
     s.cpu_items.clear();
     s.depends_on.clear();
     s.dims = {};
+    s.work_axis = axis;
     return idx;
   }
   WorkStage s;
@@ -145,12 +151,14 @@ int add_stage(interfaces::LayerWork& out, const interfaces::LayerWorkInput& in, 
   s.precision = prec;
   s.bytes = bytes;
   s.flops = flops;
+  s.work_axis = axis;
   out.stages.push_back(std::move(s));
   return idx;
 }
 
-int add_stage(WorkContext& ctx, const char* id, WorkStage::Device dev, double bytes, double flops, flyx_dtype prec) {
-  return add_stage(*ctx.out, *ctx.in, id, dev, bytes, flops, prec, ctx.stage_pool, ctx.dims);
+int add_stage(WorkContext& ctx, const char* id, WorkStage::Device dev, double bytes, double flops, flyx_dtype prec,
+              WorkStage::WorkAxis axis) {
+  return add_stage(*ctx.out, *ctx.in, id, dev, bytes, flops, prec, axis, ctx.stage_pool, ctx.dims);
 }
 
 void chain_after(interfaces::LayerWork& out, int stage, int dep) {
@@ -176,24 +184,26 @@ int work_weight_upload(WorkContext& ctx) {
   int dep = -1;
   if (in.placement.weight_on_disk) {
     const double disk_bytes = *in.placement.disk_read_bytes;
-    const int disk = add_stage(ctx, "weight_disk", WorkStage::Device::disk, disk_bytes, 0, in.shape.weight_dtype);
+    const int disk = add_stage(ctx, "weight_disk", WorkStage::Device::disk, disk_bytes, 0, in.shape.weight_dtype,
+                               WorkStage::WorkAxis::bytes);
     out.stages[size_t(disk)].is_weight_upload_group = true;
     const double staging_bytes = *in.placement.host_staging_bytes;
     dep = add_stage(ctx, "weight_host_stage", WorkStage::Device::host_ram_stage, staging_bytes, 0,
-                    in.shape.weight_dtype);
+                    in.shape.weight_dtype, WorkStage::WorkAxis::bytes);
     out.stages[size_t(dep)].is_weight_upload_group = true;
     chain_after(out, dep, disk);
   } else if (in.placement.weight_pageable_host && in.placement.host_staging_bytes.has_value() &&
              *in.placement.host_staging_bytes > 0.0) {
     dep = add_stage(ctx, "weight_host_bounce", WorkStage::Device::host_ram_stage, *in.placement.host_staging_bytes, 0,
-                    in.shape.weight_dtype);
+                    in.shape.weight_dtype, WorkStage::WorkAxis::bytes);
     out.stages[size_t(dep)].is_weight_upload_group = true;
     out.stages[size_t(dep)].pinned_host = false;
     out.stages[size_t(dep)].weight_buffer_slot = in.placement.weight_buffer_slot;
     out.stages[size_t(dep)].needs_host_bounce = true;
   }
   auto upload = [&](const char* id, double bytes, bool pinned, bool acquire_buffer) {
-    const int idx = add_stage(ctx, id, WorkStage::Device::pcie_h2d, bytes, 0, in.shape.weight_dtype);
+    const int idx = add_stage(ctx, id, WorkStage::Device::pcie_h2d, bytes, 0, in.shape.weight_dtype,
+                              WorkStage::WorkAxis::bytes);
     auto& stage = out.stages[size_t(idx)];
     stage.is_weight_upload_group = true;
     stage.pinned_host = pinned;
@@ -226,7 +236,8 @@ int work_ple(WorkContext& ctx, int dep) {
   const int ple = add_stage(ctx, "ple", WorkStage::Device::gpu,
                             table_bytes + (dims.ple_bytes >= 0 ? dims.ple_bytes : 0) +
                                 2.0 * double(r) * double(dims.ple_embed) * ctx.cb,
-                            2.0 * double(r) * double(dims.ple_embed), in.shape.compute_dtype);
+                            2.0 * double(r) * double(dims.ple_embed), in.shape.compute_dtype,
+                            WorkStage::WorkAxis::flops);
   out.stages[size_t(ple)].waits_for_prev_layer_gpu = true;
   chain_after(out, ple, dep);
   return ple;
@@ -242,7 +253,7 @@ int work_hc_mix(WorkContext& ctx, int dep, const char* id) {
   const double w = resolved_or(dims.hc_mix_bytes, params * elem_bytes(in.shape.weight_dtype));
   const int mix = add_stage(ctx, id, WorkStage::Device::gpu,
                             w + 2.0 * double(r) * double(dims.hc_wide) * ctx.cb, 2.0 * double(r) * params,
-                            in.shape.compute_dtype);
+                            in.shape.compute_dtype, WorkStage::WorkAxis::flops);
   out.stages[size_t(mix)].waits_for_prev_layer_gpu = true;
   chain_after(out, mix, dep);
   return mix;
@@ -256,7 +267,8 @@ int work_hc_scatter(WorkContext& ctx, int dep, const char* id) {
   const int r = in.shape.rows;
   const int scatter =
       add_stage(ctx, id, WorkStage::Device::gpu, 2.0 * double(r) * double(dims.hc_wide) * ctx.cb,
-                2.0 * double(r) * double(dims.hc_wide) * double(dims.hc_streams), in.shape.compute_dtype);
+                2.0 * double(r) * double(dims.hc_wide) * double(dims.hc_streams), in.shape.compute_dtype,
+                WorkStage::WorkAxis::flops);
   chain_after(out, scatter, dep);
   return scatter;
 }
@@ -360,14 +372,15 @@ int emit_attention_tail(WorkContext& ctx, int front, int index, const AttnTraffi
   int d2h = -1;
   if (cpu_pairs > 0) {
     d2h = add_stage(ctx, "attn_d2h", WorkStage::Device::pcie_d2h, double(r) * double(H) * ctx.cb, 0,
-                    in.shape.compute_dtype);
+                    in.shape.compute_dtype, WorkStage::WorkAxis::bytes);
     out.stages[size_t(d2h)].needs_copy_start = true;
     out.stages[size_t(d2h)].depends_on.push_back(front);
   }
   int cpu = -1;
   if (cpu_pairs > 0) {
     cpu = add_stage(ctx, "attn_cpu", WorkStage::Device::cpu, double(cpu_pos) * kv_row,
-                    4.0 * cpu_pairs * double(nh) * double(hd), in.shape.compute_dtype);
+                    4.0 * cpu_pairs * double(nh) * double(hd), in.shape.compute_dtype,
+                    WorkStage::WorkAxis::attention_work);
     out.stages[size_t(cpu)].needs_sync = true;
     out.stages[size_t(cpu)].reads_prior_pass_kv = true;
     if (d2h >= 0) out.stages[size_t(cpu)].depends_on.push_back(d2h);
@@ -375,17 +388,19 @@ int emit_attention_tail(WorkContext& ctx, int front, int index, const AttnTraffi
   // Host-mapped KV the GPU reads over PCIe H2D.
   int kv_host = -1;
   if (host_kv_bytes > 0) {
-    kv_host = add_stage(ctx, "kv_host_h2d", WorkStage::Device::pcie_h2d, host_kv_bytes, 0, in.shape.kv_dtype);
+    kv_host = add_stage(ctx, "kv_host_h2d", WorkStage::Device::pcie_h2d, host_kv_bytes, 0, in.shape.kv_dtype,
+                        WorkStage::WorkAxis::bytes);
     out.stages[size_t(kv_host)].pinned_host = true;
     out.stages[size_t(kv_host)].needs_copy_start = true;
     out.stages[size_t(kv_host)].depends_on.push_back(front);
   }
   int gpu = -1;
   if (gpu_pairs > 0 || cpu_pairs == 0) {
-    // GPU compute stage carries its FLOP work axis w and Q/O activations only
+    // GPU compute stage carries its attention work axis w and Q/O activations only
     // (no modeled GPU VRAM KV read traffic).
     gpu = add_stage(ctx, "attn_gpu", WorkStage::Device::gpu, 2.0 * double(r) * double(H) * ctx.cb,
-                    4.0 * gpu_pairs * double(nh) * double(hd), in.shape.compute_dtype);
+                    4.0 * gpu_pairs * double(nh) * double(hd), in.shape.compute_dtype,
+                    WorkStage::WorkAxis::attention_work);
     out.stages[size_t(gpu)].reads_prior_pass_kv = true;
     out.stages[size_t(gpu)].depends_on.push_back(front);
     if (index >= 0) out.stages[size_t(gpu)].depends_on.push_back(index);
@@ -396,11 +411,11 @@ int emit_attention_tail(WorkContext& ctx, int front, int index, const AttnTraffi
     // The return carries the partial output plus the logsumexp/max merge state.
     h2d = add_stage(ctx, "attn_h2d", WorkStage::Device::pcie_h2d,
                     double(r) * double(H) * ctx.cb + 2.0 * double(r) * double(nh) * double(sizeof(float)), 0,
-                    in.shape.compute_dtype);
+                    in.shape.compute_dtype, WorkStage::WorkAxis::bytes);
     out.stages[size_t(h2d)].needs_copy_start = true;
     if (cpu >= 0) out.stages[size_t(h2d)].depends_on.push_back(cpu);
     merge = add_stage(ctx, "attn_merge", WorkStage::Device::gpu, 2.0 * double(r) * double(H) * ctx.cb,
-                      8.0 * double(r) * double(nh), in.shape.compute_dtype);
+                      8.0 * double(r) * double(nh), in.shape.compute_dtype, WorkStage::WorkAxis::flops);
     out.stages[size_t(merge)].needs_sync = true;
     if (h2d >= 0) out.stages[size_t(merge)].depends_on.push_back(h2d);
     if (gpu >= 0) out.stages[size_t(merge)].depends_on.push_back(gpu);
@@ -658,21 +673,24 @@ void emit_kv_writeback(WorkContext& ctx, int mixer_done, double kv_row) {
   out.kv_writeback_bytes = gpu_wb_bytes + host_wb_bytes;
   out.kv_writeback_host_bytes = host_wb_bytes;
   if (host_wb_bytes > 0 && gpu_wb_bytes <= 0) {
-    int wback = add_stage(ctx, "kv_writeback", WorkStage::Device::pcie_d2h, host_wb_bytes, 0, in.shape.kv_dtype);
+    int wback = add_stage(ctx, "kv_writeback", WorkStage::Device::pcie_d2h, host_wb_bytes, 0, in.shape.kv_dtype,
+                          WorkStage::WorkAxis::bytes);
     out.stages[size_t(wback)].writes_kv_for_next_pass = true;
     out.stages[size_t(wback)].needs_copy_start = true;
     out.stages[size_t(wback)].depends_on.push_back(mixer_done);
   } else if (host_wb_bytes > 0) {
-    int wback_gpu = add_stage(ctx, "kv_writeback", WorkStage::Device::gpu, gpu_wb_bytes, 0, in.shape.kv_dtype);
+    int wback_gpu = add_stage(ctx, "kv_writeback", WorkStage::Device::gpu, gpu_wb_bytes, 0, in.shape.kv_dtype,
+                              WorkStage::WorkAxis::bytes);
     out.stages[size_t(wback_gpu)].writes_kv_for_next_pass = true;
     out.stages[size_t(wback_gpu)].depends_on.push_back(mixer_done);
-    int wback_host =
-        add_stage(ctx, "kv_writeback_host", WorkStage::Device::pcie_d2h, host_wb_bytes, 0, in.shape.kv_dtype);
+    int wback_host = add_stage(ctx, "kv_writeback_host", WorkStage::Device::pcie_d2h, host_wb_bytes, 0,
+                               in.shape.kv_dtype, WorkStage::WorkAxis::bytes);
     out.stages[size_t(wback_host)].writes_kv_for_next_pass = true;
     out.stages[size_t(wback_host)].needs_copy_start = true;
     out.stages[size_t(wback_host)].depends_on.push_back(mixer_done);
   } else {
-    int wback = add_stage(ctx, "kv_writeback", WorkStage::Device::gpu, gpu_wb_bytes, 0, in.shape.kv_dtype);
+    int wback = add_stage(ctx, "kv_writeback", WorkStage::Device::gpu, gpu_wb_bytes, 0, in.shape.kv_dtype,
+                          WorkStage::WorkAxis::bytes);
     out.stages[size_t(wback)].writes_kv_for_next_pass = true;
     out.stages[size_t(wback)].depends_on.push_back(mixer_done);
   }
@@ -726,7 +744,7 @@ int work_gqa_attention(WorkContext& ctx, int dep) {
   const double o_bytes = resolved_or(dims.attn_o_bytes, o_params * wb);
 
   int front = add_stage(ctx, "attn_qkv", WorkStage::Device::gpu, qkv_bytes + 2.0 * double(r) * double(H) * ctx.cb,
-                        2.0 * double(r) * qkv_params, in.shape.compute_dtype);
+                        2.0 * double(r) * qkv_params, in.shape.compute_dtype, WorkStage::WorkAxis::flops);
   out.stages[size_t(front)].waits_for_prev_layer_gpu = true;
   out.stages[size_t(front)].reads_prior_pass_kv = true;
   chain_after(out, front, dep);
@@ -735,7 +753,7 @@ int work_gqa_attention(WorkContext& ctx, int dep) {
   // Output projection after the merge (or directly after the GPU segment):
   // the GPU follow-up that the attention merge feeds.
   int attn_o = add_stage(ctx, "attn_o", WorkStage::Device::gpu, o_bytes + 2.0 * double(r) * double(H) * ctx.cb,
-                         2.0 * double(r) * o_params, in.shape.compute_dtype);
+                         2.0 * double(r) * o_params, in.shape.compute_dtype, WorkStage::WorkAxis::flops);
   // Re-resolve the tail: it is the merge where one exists, else the GPU
   // segment, else the front.
   int merge = stage_index_of(out, "attn_merge");
@@ -931,7 +949,7 @@ int work_qsa_attention(WorkContext& ctx, int dep) {
                                              wb);
 
   int front = add_stage(ctx, "attn_qkv", WorkStage::Device::gpu, qkv_bytes + 2.0 * double(r) * double(H) * ctx.cb,
-                        2.0 * double(r) * qkv_params, in.shape.compute_dtype);
+                        2.0 * double(r) * qkv_params, in.shape.compute_dtype, WorkStage::WorkAxis::flops);
   out.stages[size_t(front)].waits_for_prev_layer_gpu = true;
   out.stages[size_t(front)].reads_prior_pass_kv = true;
   chain_after(out, front, dep);
@@ -946,13 +964,13 @@ int work_qsa_attention(WorkContext& ctx, int dep) {
         2.0 * double(r) * double(dims.qsa_index_heads) * double(dims.qsa_index_dim) *
             double(std::max(0, dims.qsa_keep) * std::max(0, dims.qsa_group));
     index = add_stage(ctx, "qsa_index", WorkStage::Device::gpu, index_bytes + 2.0 * double(r) * double(H) * ctx.cb,
-                      index_flops, in.shape.compute_dtype);
+                      index_flops, in.shape.compute_dtype, WorkStage::WorkAxis::flops);
     out.stages[size_t(index)].depends_on.push_back(front);
   }
 
   emit_attention_tail(ctx, front, index, t, kv_row);
   int attn_o = add_stage(ctx, "attn_o", WorkStage::Device::gpu, o_bytes + 2.0 * double(r) * double(H) * ctx.cb,
-                         2.0 * double(r) * o_params, in.shape.compute_dtype);
+                         2.0 * double(r) * o_params, in.shape.compute_dtype, WorkStage::WorkAxis::flops);
   int merge = stage_index_of(out, "attn_merge");
   int gpu = stage_index_of(out, "attn_gpu");
   if (merge >= 0) {
@@ -986,7 +1004,7 @@ int work_gdn_mixer(WorkContext& ctx, int dep) {
   const double state_elems = double(gnk) * double(gnv) * double(gdk) * double(gdv);
 
   int gqkv = add_stage(ctx, "gdn_qkv", WorkStage::Device::gpu, gdn_proj_bytes + 2.0 * double(r) * double(H) * ctx.cb,
-                       2.0 * double(r) * gdn_proj_params, in.shape.compute_dtype);
+                       2.0 * double(r) * gdn_proj_params, in.shape.compute_dtype, WorkStage::WorkAxis::flops);
   out.stages[size_t(gqkv)].waits_for_prev_layer_gpu = true;
   chain_after(out, gqkv, dep);
   int before_out = gqkv;
@@ -999,16 +1017,18 @@ int work_gdn_mixer(WorkContext& ctx, int dep) {
                                2.0 * double(r) * state_elems * double(sizeof(float));
     const double round_flops = 4.0 * double(r) * double(g_channels) * double(gconv) + 6.0 * double(r) * state_elems +
                                5.0 * double(r) * double(gnv) * double(gdv);
-    int ground = add_stage(ctx, "gdn_round", WorkStage::Device::gpu, round_bytes, round_flops, in.shape.compute_dtype);
+    int ground = add_stage(ctx, "gdn_round", WorkStage::Device::gpu, round_bytes, round_flops, in.shape.compute_dtype,
+                           WorkStage::WorkAxis::flops);
     out.stages[size_t(ground)].depends_on.push_back(gqkv);
     before_out = ground;
   } else {
     int gconv_stage = add_stage(ctx, "gdn_conv", WorkStage::Device::gpu,
                                 gdn_conv_w + 2.0 * double(r) * double(g_channels) * double(gconv) * ctx.cb,
-                                4.0 * double(r) * double(g_channels) * double(gconv), in.shape.compute_dtype);
+                                4.0 * double(r) * double(g_channels) * double(gconv), in.shape.compute_dtype,
+                                WorkStage::WorkAxis::flops);
     out.stages[size_t(gconv_stage)].depends_on.push_back(gqkv);
     int grec = add_stage(ctx, "gdn_recur", WorkStage::Device::gpu, 2.0 * double(r) * state_elems * double(sizeof(float)),
-                         6.0 * double(r) * state_elems, in.shape.compute_dtype);
+                         6.0 * double(r) * state_elems, in.shape.compute_dtype, WorkStage::WorkAxis::flops);
     out.stages[size_t(grec)].depends_on.push_back(gconv_stage);
     before_out = grec;
   }
@@ -1018,7 +1038,7 @@ int work_gdn_mixer(WorkContext& ctx, int dep) {
                            (before_out == stage_index_of(out, "gdn_round")
                                 ? 0.0
                                 : 5.0 * double(r) * double(gnv) * double(gdv)),
-                       in.shape.compute_dtype);
+                       in.shape.compute_dtype, WorkStage::WorkAxis::flops);
   out.stages[size_t(gout)].depends_on.push_back(before_out);
   // The recurrent mixer carries no KV cache: no kv_writeback stage, and
   // kv_writeback_bytes stays 0.
@@ -1035,7 +1055,8 @@ int work_dense_ffn(WorkContext& ctx, int dep) {
   const double ffn_bytes = resolved_or(dims.dense_ffn_bytes, 3.0 * double(H) * double(dims.inter) * wb);
   int ffn = add_stage(ctx, "ffn", WorkStage::Device::gpu,
                       ffn_bytes + 2.0 * double(r) * double(H) * ctx.cb + double(r) * double(dims.inter) * ctx.cb,
-                      6.0 * double(r) * double(H) * double(dims.inter), in.shape.compute_dtype);
+                      6.0 * double(r) * double(H) * double(dims.inter), in.shape.compute_dtype,
+                      WorkStage::WorkAxis::flops);
   chain_after(out, ffn, dep);
   return ffn;
 }
@@ -1060,7 +1081,7 @@ int work_moe_ffn(WorkContext& ctx, int dep) {
                             : 0;
 
   int router = add_stage(ctx, "moe_router", WorkStage::Device::gpu, router_bytes + 2.0 * double(r) * double(H) * ctx.cb,
-                         2.0 * double(r) * router_params, in.shape.compute_dtype);
+                         2.0 * double(r) * router_params, in.shape.compute_dtype, WorkStage::WorkAxis::flops);
   chain_after(out, router, dep);
 
   double hot_rows = 0;
@@ -1144,14 +1165,16 @@ int work_moe_ffn(WorkContext& ctx, int dep) {
                                      : 0.0;
     out.moe_mailbox_bytes = mailbox_bytes;
     moe_d2h = add_stage(ctx, "moe_d2h", WorkStage::Device::pcie_d2h,
-                        cpu_cold_rows * double(H) * ctx.cb + mailbox_bytes, 0, in.shape.compute_dtype);
+                        cpu_cold_rows * double(H) * ctx.cb + mailbox_bytes, 0, in.shape.compute_dtype,
+                        WorkStage::WorkAxis::bytes);
     out.stages[size_t(moe_d2h)].needs_copy_start = true;
     out.stages[size_t(moe_d2h)].depends_on.push_back(router);
     if (use_scalar) {
       moe_cpu = add_stage(ctx, "moe_cpu", WorkStage::Device::cpu, cpu_cold_bytes, cpu_cold_flops,
-                          in.shape.compute_dtype);
+                          in.shape.compute_dtype, WorkStage::WorkAxis::flops);
     } else {
-      moe_cpu = add_stage(ctx, "moe_cpu", WorkStage::Device::cpu, 0, 0, in.shape.compute_dtype);
+      moe_cpu = add_stage(ctx, "moe_cpu", WorkStage::Device::cpu, 0, 0, in.shape.compute_dtype,
+                          WorkStage::WorkAxis::flops);
       const auto& rows_e = out.rows_per_expert;
       for (int e = 0; e < E; ++e) {
         if (is_hot[size_t(e)] || rows_e[size_t(e)] <= 0) continue;
@@ -1167,7 +1190,7 @@ int work_moe_ffn(WorkContext& ctx, int dep) {
     out.stages[size_t(moe_cpu)].needs_sync = true;
     out.stages[size_t(moe_cpu)].depends_on.push_back(moe_d2h);
     moe_h2d = add_stage(ctx, "moe_h2d", WorkStage::Device::pcie_h2d, cpu_cold_rows * double(H) * ctx.cb, 0,
-                        in.shape.compute_dtype);
+                        in.shape.compute_dtype, WorkStage::WorkAxis::bytes);
     out.stages[size_t(moe_h2d)].needs_copy_start = true;
     out.stages[size_t(moe_h2d)].depends_on.push_back(moe_cpu);
   }
@@ -1200,7 +1223,7 @@ int work_moe_ffn(WorkContext& ctx, int dep) {
         const bool held = in.placement.hold_cold_projections;
         if (gate_b > 0.0) {
           moe_hold_gate = add_stage(ctx, "moe_hold_gate", WorkStage::Device::pcie_h2d, gate_b, 0,
-                                    in.shape.weight_dtype);
+                                    in.shape.weight_dtype, WorkStage::WorkAxis::bytes);
           out.stages[size_t(moe_hold_gate)].pinned_host = true;
           out.stages[size_t(moe_hold_gate)].needs_copy_start = true;
           out.stages[size_t(moe_hold_gate)].is_expert_hold_upload = held;
@@ -1209,7 +1232,8 @@ int work_moe_ffn(WorkContext& ctx, int dep) {
           if (!held) out.stages[size_t(moe_hold_gate)].depends_on.push_back(router);
         }
         if (in.placement.separate_gate_up && up_b > 0.0) {
-          moe_hold_up = add_stage(ctx, "moe_hold_up", WorkStage::Device::pcie_h2d, up_b, 0, in.shape.weight_dtype);
+          moe_hold_up = add_stage(ctx, "moe_hold_up", WorkStage::Device::pcie_h2d, up_b, 0, in.shape.weight_dtype,
+                                  WorkStage::WorkAxis::bytes);
           out.stages[size_t(moe_hold_up)].pinned_host = true;
           out.stages[size_t(moe_hold_up)].needs_copy_start = true;
           out.stages[size_t(moe_hold_up)].is_expert_hold_upload = held;
@@ -1219,7 +1243,7 @@ int work_moe_ffn(WorkContext& ctx, int dep) {
         }
         if (down_b > 0.0) {
           moe_hold_down = add_stage(ctx, "moe_hold_down", WorkStage::Device::pcie_h2d, down_b, 0,
-                                    in.shape.weight_dtype);
+                                    in.shape.weight_dtype, WorkStage::WorkAxis::bytes);
           out.stages[size_t(moe_hold_down)].pinned_host = true;
           out.stages[size_t(moe_hold_down)].needs_copy_start = true;
           out.stages[size_t(moe_hold_down)].is_expert_hold_upload = held;
@@ -1231,7 +1255,7 @@ int work_moe_ffn(WorkContext& ctx, int dep) {
       }
       case interfaces::ColdExpertAccessMode::direct_mapped: {
         moe_cold_h2d = add_stage(ctx, "moe_direct_mapped", WorkStage::Device::pcie_h2d, gpu_cold_bytes, 0,
-                                 in.shape.weight_dtype);
+                                 in.shape.weight_dtype, WorkStage::WorkAxis::bytes);
         out.stages[size_t(moe_cold_h2d)].pinned_host = true;
         out.stages[size_t(moe_cold_h2d)].needs_copy_start = false;
         out.stages[size_t(moe_cold_h2d)].depends_on.push_back(router);
@@ -1243,14 +1267,14 @@ int work_moe_ffn(WorkContext& ctx, int dep) {
         const double miss_bytes = std::max(0.0, gpu_cold_bytes - pref_bytes);
         if (pref_bytes > 0.0) {
           moe_prefetch_h2d = add_stage(ctx, "moe_prefetch_h2d", WorkStage::Device::pcie_h2d, pref_bytes, 0,
-                                       in.shape.weight_dtype);
+                                       in.shape.weight_dtype, WorkStage::WorkAxis::bytes);
           out.stages[size_t(moe_prefetch_h2d)].pinned_host = true;
           out.stages[size_t(moe_prefetch_h2d)].needs_copy_start = true;
           // Pre-router side-stream predicted prefetch: no dependency on router.
         }
         if (miss_bytes > 0.0) {
           moe_cold_h2d = add_stage(ctx, "moe_cold_h2d", WorkStage::Device::pcie_h2d, miss_bytes, 0,
-                                   in.shape.weight_dtype);
+                                   in.shape.weight_dtype, WorkStage::WorkAxis::bytes);
           out.stages[size_t(moe_cold_h2d)].pinned_host = true;
           out.stages[size_t(moe_cold_h2d)].needs_copy_start = true;
           out.stages[size_t(moe_cold_h2d)].depends_on.push_back(router);
@@ -1260,7 +1284,7 @@ int work_moe_ffn(WorkContext& ctx, int dep) {
       case interfaces::ColdExpertAccessMode::route_gather:
       default: {
         moe_cold_h2d = add_stage(ctx, "moe_cold_h2d", WorkStage::Device::pcie_h2d, gpu_cold_bytes, 0,
-                                 in.shape.weight_dtype);
+                                 in.shape.weight_dtype, WorkStage::WorkAxis::bytes);
         out.stages[size_t(moe_cold_h2d)].pinned_host = true;
         out.stages[size_t(moe_cold_h2d)].needs_copy_start = true;
         out.stages[size_t(moe_cold_h2d)].depends_on.push_back(router);
@@ -1269,7 +1293,7 @@ int work_moe_ffn(WorkContext& ctx, int dep) {
     }
     moe_gpu = add_stage(ctx, "moe_gpu", WorkStage::Device::gpu,
                         hot_bytes + 2.0 * double(r) * double(H) * ctx.cb, hot_flops + gpu_cold_flops,
-                        in.shape.compute_dtype);
+                        in.shape.compute_dtype, WorkStage::WorkAxis::flops);
     out.stages[size_t(moe_gpu)].depends_on.push_back(router);
     if (moe_cold_h2d >= 0) out.stages[size_t(moe_gpu)].depends_on.push_back(moe_cold_h2d);
     if (moe_prefetch_h2d >= 0) out.stages[size_t(moe_gpu)].depends_on.push_back(moe_prefetch_h2d);
@@ -1281,9 +1305,18 @@ int work_moe_ffn(WorkContext& ctx, int dep) {
       out.stages[size_t(moe_gpu)].releases_expert_hold = true;
       out.stages[size_t(moe_gpu)].expert_hold_release_mask = in.placement.separate_gate_up ? 0x7u : 0x3u;
     }
-  } else {
+  } else if (hot_flops > 0.0) {
     moe_gpu = add_stage(ctx, "moe_gpu", WorkStage::Device::gpu,
-                        hot_bytes + 2.0 * double(r) * double(H) * ctx.cb, hot_flops, in.shape.compute_dtype);
+                        hot_bytes + 2.0 * double(r) * double(H) * ctx.cb, hot_flops, in.shape.compute_dtype,
+                        WorkStage::WorkAxis::flops);
+    out.stages[size_t(moe_gpu)].depends_on.push_back(router);
+  } else {
+    // Zero GPU expert work (hot_rows + gpu_cold_rows == 0): GPU only stages/moves
+    // activations for CPU handoff. Declared as its own stage/scope on a bytes axis,
+    // never a 0-FLOP point on moe_gpu's FLOP series (one stage, one axis).
+    moe_gpu = add_stage(ctx, "moe_gpu_act", WorkStage::Device::gpu,
+                        2.0 * double(r) * double(H) * ctx.cb, 0.0, in.shape.compute_dtype,
+                        WorkStage::WorkAxis::bytes);
     out.stages[size_t(moe_gpu)].depends_on.push_back(router);
   }
   // The shared expert (present: shared_inter > 0) runs on the GPU over all rows.
@@ -1291,12 +1324,13 @@ int work_moe_ffn(WorkContext& ctx, int dep) {
   if (dims.shared_inter > 0) {
     moe_shared = add_stage(ctx, "moe_shared", WorkStage::Device::gpu,
                            shared_bytes + 2.0 * double(r) * double(H) * ctx.cb,
-                           6.0 * double(r) * double(H) * double(dims.shared_inter), in.shape.compute_dtype);
+                           6.0 * double(r) * double(H) * double(dims.shared_inter), in.shape.compute_dtype,
+                           WorkStage::WorkAxis::flops);
     out.stages[size_t(moe_shared)].depends_on.push_back(router);
   }
   if (has_cpu_branch) {
     moe_merge = add_stage(ctx, "moe_merge", WorkStage::Device::gpu, 2.0 * cpu_cold_rows * double(H) * ctx.cb,
-                          2.0 * cpu_cold_rows * double(H), in.shape.compute_dtype);
+                          2.0 * cpu_cold_rows * double(H), in.shape.compute_dtype, WorkStage::WorkAxis::flops);
     out.stages[size_t(moe_merge)].needs_sync = true;
     out.stages[size_t(moe_merge)].stable_merge_order = true;
     if (moe_h2d >= 0) out.stages[size_t(moe_merge)].depends_on.push_back(moe_h2d);
@@ -1537,7 +1571,8 @@ void build_layer_work_into(const interfaces::LayerWorkInput& in, const interface
   if (in.placement.has_head_last_only) {
     const int head = add_stage(ctx, "head_last", WorkStage::Device::gpu,
                                2.0 * double(r) * double(dims.hidden) * ctx.cb,
-                               2.0 * double(r) * double(dims.hidden) * double(dims.hidden), in.shape.compute_dtype);
+                               2.0 * double(r) * double(dims.hidden) * double(dims.hidden), in.shape.compute_dtype,
+                               WorkStage::WorkAxis::flops);
     out.stages[size_t(head)].is_head_last_only = true;
     chain_after(out, head, tail_stage);
   }

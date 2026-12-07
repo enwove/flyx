@@ -262,6 +262,9 @@ struct LayerWorkInput {
 // flags below: L3 never interprets stage_id strings to discover them.
 struct WorkStage {
   enum class Device { gpu = 0, cpu = 1, pcie_h2d = 2, pcie_d2h = 3, disk = 4, host_ram_stage = 5 };
+  // Explicit single physical work axis declared by layer_work (one stage, one axis;
+  // stage_work never silently falls back between flops and bytes).
+  enum class WorkAxis { flops = 0, bytes = 1, attention_work = 2 };
 
   std::string stage_id;  // unique within the layer (e.g. "weight_upload")
   Device device = Device::gpu;
@@ -307,6 +310,8 @@ struct WorkStage {
   // The layer's shared geometry (set by build_layer_work from its LayerDims):
   // L3 compares it by exact struct equality for KernelScope matching (Fix 1).
   LayerDims dims;
+  // Declared single work axis for this stage (flops, bytes, or attention_work).
+  WorkAxis work_axis = WorkAxis::flops;
 };
 
 // One layer's work for r rows from position p: an ordered list of dependent

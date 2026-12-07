@@ -37,22 +37,41 @@ bool series_matches_scope(const LogicalMeasurementSeries& ls, const interfaces::
 
 }  // namespace
 
-// Binding work count w for a stage: FLOPs when the stage carries FLOPs (e.g.
-// attention compute ~ r*(p + r/2), GEMM/FFN), else transfer/memory bytes.
+// Binding work count w for a stage, strictly on its declared single work axis
+// (one stage, one axis; NEVER switches between flops and bytes on a single series).
 double stage_work(const interfaces::WorkStage& stage) {
-  if (stage.flops > 0) return stage.flops;
-  if (!stage.cpu_items.empty()) {
-    double item_flops = 0;
-    double item_bytes = 0;
-    for (const auto& item : stage.cpu_items) {
-      if (item.flops > 0) item_flops += item.flops;
-      if (item.bytes > 0) item_bytes += item.bytes;
-    }
-    if (item_flops > 0) return item_flops;
-    if (stage.bytes > 0) return stage.bytes;
-    return item_bytes;
+  if (stage.device == interfaces::WorkStage::Device::pcie_h2d ||
+      stage.device == interfaces::WorkStage::Device::pcie_d2h ||
+      stage.device == interfaces::WorkStage::Device::disk ||
+      stage.device == interfaces::WorkStage::Device::host_ram_stage) {
+    return stage.bytes > 0 ? stage.bytes : 0.0;
   }
-  return stage.bytes > 0 ? stage.bytes : 0.0;
+  switch (stage.work_axis) {
+    case interfaces::WorkStage::WorkAxis::bytes: {
+      if (stage.bytes > 0) return stage.bytes;
+      if (!stage.cpu_items.empty()) {
+        double item_bytes = 0.0;
+        for (const auto& item : stage.cpu_items) {
+          if (item.bytes > 0) item_bytes += item.bytes;
+        }
+        return item_bytes;
+      }
+      return 0.0;
+    }
+    case interfaces::WorkStage::WorkAxis::attention_work:
+    case interfaces::WorkStage::WorkAxis::flops:
+    default: {
+      if (stage.flops > 0) return stage.flops;
+      if (!stage.cpu_items.empty()) {
+        double item_flops = 0.0;
+        for (const auto& item : stage.cpu_items) {
+          if (item.flops > 0) item_flops += item.flops;
+        }
+        return item_flops;
+      }
+      return 0.0;
+    }
+  }
 }
 
 bool is_measured_transfer_rate(const SpeedTableValue& v) {

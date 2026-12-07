@@ -67,6 +67,7 @@ std::vector<std::pair<std::string, std::string>> default_cuda_stage_kernels() {
       {"moe_gpu", "cuda_moe_gpu"},
       {"moe_gpu_decode", "cuda_moe_gpu_decode"},
       {"moe_gpu_prefill", "cuda_moe_gpu_prefill"},
+      {"moe_gpu_act", "cuda_moe_gpu_act"},
       {"moe_shared", "cuda_moe_shared"},
       {"moe_merge", "cuda_moe_merge"},
   };
