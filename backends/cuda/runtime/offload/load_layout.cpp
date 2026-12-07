@@ -465,6 +465,8 @@ static LoadLayout make_plan(const flyx_model_desc& d, const BackendOptions& o) {
   for (int i = 0; i < d.n_blocks; ++i) {
     if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
     const auto& f = d.blocks[i].moe;
+    plan.can_place_experts = plan.can_place_experts ||
+                             (own(f) && (mapped || cpu_computes_experts(d, f)));
     if (exact) {
       const int hot = requested_hot(f);
       if (hot < f.n_experts && (!own(f) || (!mapped && !cpu_computes_experts(d, f))))

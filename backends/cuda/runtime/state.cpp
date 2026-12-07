@@ -538,7 +538,21 @@ bool layer_major_takes(flyx_bmodel* m, std::string* why) {
 
 int layer_major_sub_rows(const flyx_bmodel* m) {
   const int o = m->opt.prefill_layer_major;
-  return o == kLayerMajorAuto ? m->layer_major.auto_sub : std::max(o, 0);
+  const int sub = o == kLayerMajorAuto ? m->layer_major.auto_sub : o;
+  return std::clamp(sub, 0, m->prefill_launch_rows);
+}
+
+int layer_major_group_limit(const flyx_bmodel* m) {
+  // Outer groups use the sequence's position range. The context must still leave room for a decode round.
+  return std::max(m->prefill_launch_rows, std::max(0, m->max_ctx) - FLYX_MAX_ROWS);
+}
+
+int explicit_layer_major_sub_rows(flyx_bmodel* m) {
+  if (!layer_major_takes(m, nullptr)) return 0;
+  for (const Block& block : m->blocks)
+    if (const auto* a = std::get_if<RelAttnBlock>(&block); a && a->window) return 0;
+  const int sub = layer_major_sub_rows(m);
+  return sub >= kMinLayerMajorSubRows ? sub : 0;
 }
 
 RowBufs layer_major_slot(const flyx_bmodel* m, const RowBufs& b, int slot, int first_row) {
@@ -662,10 +676,7 @@ LayerMajor layer_major_for_rows(flyx_bmodel* m, int rows, std::optional<bool> fo
   if (force_layer_major.has_value() && !*force_layer_major) return lm;
   const bool eligible =
       force_layer_major.has_value() ? layer_major_model_takes(m, nullptr) : layer_major_takes(m, nullptr);
-  int sub = layer_major_sub_rows(m);
-  if (force_layer_major.has_value() && *force_layer_major && sub <= 0) {
-    sub = m->layer_major.auto_sub > 0 ? m->layer_major.auto_sub : std::min(rows, kMaxPrefillRows);
-  }
+  const int sub = layer_major_sub_rows(m);
   if (sub > 0 && rows > sub && eligible) {
     lm.sub_rows = sub;
     lm.slots = layer_major_subs(rows, sub);
@@ -778,14 +789,71 @@ void make_prefill_rows(flyx_bmodel* m, int rows, std::optional<bool> force_layer
 }
 }  // namespace
 
-std::pair<uint64_t, uint64_t> startup_prefill_room(flyx_bmodel* m, int rows) {
-  std::lock_guard lock(m->prefill_mu);
+namespace {
+
+uint64_t workspace_bytes(const flyx_bmodel* m, int rows, int sub) {
   const size_t gran = vmm_granularity();
-  const size_t bytes = prefill_set_bytes(m, rows, layer_major_for_rows(m, rows, false).sub_rows);
+  const size_t buffers = (prefill_set_bytes(m, rows, sub) + gran - 1) / gran * gran;
+  // QSA staging has its own ledger. The row slab and the input staging grow with the plan's width.
+  return size_add(buffers, prefill_inputs_bytes(m, rows));
+}
+
+uint64_t workspace_budget(const flyx_bmodel* m) {
   size_t free = 0, total = 0;
   if (!gpu_memory(&free, &total)) throw std::runtime_error("could not query prefill workspace room");
-  const size_t floor = pieces_floor();
-  return {(bytes + gran - 1) / gran * gran, free - std::min(free, floor) + m->prefill_bytes};
+  return free - std::min(free, pieces_floor()) + m->prefill_bytes;
+}
+
+int widest_prefill(const flyx_bmodel* m, int limit, int sub, uint64_t budget) {
+  // A layered group begins with two sub-passes. That allocation can exceed a single pass of the same width.
+  if (limit <= sub || workspace_bytes(m, sub + 1, sub) > budget) return 0;
+  int lo = sub + 1, hi = limit;
+  while (lo < hi) {
+    const int mid = hi - (hi - lo) / 2;
+    if (workspace_bytes(m, mid, sub) <= budget) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
+}
+
+}  // namespace
+
+std::pair<uint64_t, uint64_t> startup_prefill_room(flyx_bmodel* m, int rows) {
+  std::lock_guard lock(m->prefill_mu);
+  const uint64_t bytes = rows > 0 && rows <= m->prefill_launch_rows ? workspace_bytes(m, rows, 0) : UINT64_MAX;
+  return {bytes, workspace_budget(m)};
+}
+
+void report_prefill_widths(flyx_bmodel* m, flyx_backend_abilities& out) {
+  std::lock_guard lock(m->prefill_mu);
+  const uint64_t budget = workspace_budget(m);
+  const int ctx_limit = m->max_ctx > 0 ? std::max(0, m->max_ctx - FLYX_MAX_ROWS) : m->prefill_launch_rows;
+  out.orders = 1u << FLYX_PROGRAM_ORDER_PASS_BY_PASS;
+  out.prefill_launch_rows = m->prefill_launch_rows;
+  out.max_pass_by_pass_rows = widest_prefill(m, std::min(ctx_limit, m->prefill_launch_rows), 0, budget);
+  out.layer_by_layer_sub_pass_rows = explicit_layer_major_sub_rows(m);
+  if (out.layer_by_layer_sub_pass_rows > 0) {
+    out.orders |= 1u << FLYX_PROGRAM_ORDER_LAYER_BY_LAYER;
+    out.max_layer_by_layer_rows = widest_prefill(m, ctx_limit, out.layer_by_layer_sub_pass_rows, budget);
+  }
+}
+
+int prefill_workspace(flyx_bmodel* m, int32_t rows, int32_t order, flyx_prefill_workspace* out) try {
+  if (!m || !out) return fail("prefill_workspace: null argument");
+  *out = {};
+  std::lock_guard lock(m->prefill_mu);
+  int sub = 0;
+  if (order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER) {
+    sub = explicit_layer_major_sub_rows(m);
+    if (sub <= 0 || rows <= sub || rows > layer_major_group_limit(m))
+      return fail("prefill_workspace: unsupported layer_by_layer width");
+  } else if (order != FLYX_PROGRAM_ORDER_PASS_BY_PASS || rows <= 0 || rows > m->prefill_launch_rows) {
+    return fail("prefill_workspace: unsupported order or pass width");
+  }
+  *out = {workspace_bytes(m, rows, sub), workspace_budget(m)};
+  return 0;
+} catch (const std::exception& e) {
+  return fail(e.what());
 }
 
 void init_qsa_stage_shape(flyx_bmodel* m) {
@@ -911,9 +979,7 @@ bool ensure_qsa_stage(flyx_bmodel* m, bool allow_oom) {
 }
 
 size_t prefill_rows_bytes(const flyx_bmodel* m, int rows) {
-  const size_t gran = vmm_granularity();
-  return (prefill_set_bytes(m, rows, 0) + gran - 1) / gran * gran + m->qsa_stage_cap_bytes +
-         prefill_inputs_bytes(m, rows);
+  return size_add(workspace_bytes(m, rows, 0), m->qsa_stage_cap_bytes);
 }
 
 int32_t warm_prefill_rows(flyx_bmodel* m, int32_t longest, int32_t align, int32_t prefilled, int32_t* out,
@@ -931,6 +997,7 @@ int32_t warm_prefill_rows(flyx_bmodel* m, int32_t longest, int32_t align, int32_
   if (!m || !out || n_out < 1 || longest < 1 || align < 1 || !m->need.moe_mxfp4 || m->offload ||
       !lazy_module_loading())
     return 0;
+  longest = std::min(longest, m->prefill_launch_rows);
   int32_t n = 0;
   for (int64_t rows = 256; rows < 2 * int64_t(longest) && n < n_out; rows *= 2) {
     const int32_t len = int32_t(std::min<int64_t>(rows, longest)) / align * align;
@@ -948,7 +1015,7 @@ int32_t prefill_rows_like(flyx_bmodel* m, int32_t rows, int32_t given) {
     const size_t budget = prefill_set_bytes(m, rows, 0);
     if (o == kLayerMajorAuto) {
       // The widest sub-passes whose pass of kLayerMajorAutoSubs of them fits the plain pass's memory.
-      int lo = kMinLayerMajorSubRows - 1, hi = std::min(rows, kMaxPrefillRows);
+      int lo = kMinLayerMajorSubRows - 1, hi = std::min(rows, m->prefill_launch_rows);
       while (lo < hi) {
         const int mid = lo + (hi - lo + 1) / 2;
         if (prefill_set_bytes(m, kLayerMajorAutoSubs * mid, mid) <= budget) lo = mid;
@@ -956,13 +1023,14 @@ int32_t prefill_rows_like(flyx_bmodel* m, int32_t rows, int32_t given) {
       }
       if (lo < kMinLayerMajorSubRows || kLayerMajorAutoSubs * lo <= rows) return rows;
       m->layer_major.auto_sub = lo;
-      return std::min(kLayerMajorAutoSubs * lo, kMaxLayerMajorRows);
+      return std::min(kLayerMajorAutoSubs * lo, layer_major_group_limit(m));
     }
-    int lo = rows, hi = kMaxLayerMajorRows;
-    if (lo >= hi || prefill_set_bytes(m, lo, o) > budget) return rows;
+    const int sub = layer_major_sub_rows(m);
+    int lo = rows, hi = layer_major_group_limit(m);
+    if (lo >= hi || prefill_set_bytes(m, lo, sub) > budget) return rows;
     while (lo < hi) {  // the bytes grow with the rows
       const int mid = lo + (hi - lo + 1) / 2;
-      if (prefill_set_bytes(m, mid, o) <= budget) lo = mid;
+      if (prefill_set_bytes(m, mid, sub) <= budget) lo = mid;
       else hi = mid - 1;
     }
     return lo;
@@ -2190,7 +2258,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       }
     }
   if (!s->ple_stages.empty() && !s->dry) create_side(&s->ple_side);
-  s->ring_snap_cap = kMaxPrefillRows;
+  s->ring_snap_cap = std::max(s->pass_cap, m->prefill_launch_rows);
   const int index_prec = m->opt.kernels.index_prec;
   for (const IndexSpec& ix : m->states.index) {
     IndexBuf ib;
@@ -2228,7 +2296,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       s->index_select_scratch_bytes = qsa_select_scratch_bytes(FLYX_MAX_ROWS, m->need.index_keep);
   }
   int copy_i = 0, copy_streamed = 0;
-  s->max_pass_rows = kMaxPrefillRows;
+  s->max_pass_rows = m->prefill_launch_rows;
   int max_qsa_enc_k_row = 0, max_qsa_enc_v_row = 0;
   const DFlashBlock* dflash = m->dflash_block >= 0 ? &block<DFlashBlock>(m, m->dflash_block) : nullptr;
   const int dflash_kv = dflash ? dflash->kv : -1;

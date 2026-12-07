@@ -2170,6 +2170,13 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
     };
     const bool missing = it == s->graph.end();
     const auto capture_start = std::chrono::steady_clock::now();
+    auto record_capture_time = [&](auto start) {
+      p->m->graph_captures.fetch_add(1, std::memory_order_relaxed);
+      p->m->graph_capture_ns.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                   std::chrono::steady_clock::now() - start)
+                                                   .count()),
+                                      std::memory_order_relaxed);
+    };
     // A capture that found no room waits kGraphRecent rounds before the next: the graphs it would take
     // the place of are by then ones the session ran lately, or not.
     if (it == s->graph.end() && s->graphs && s->seq_no >= s->graph_retry && !s->m->allows_graphs() && !page_exact) {
@@ -2190,6 +2197,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
       } else {
         s->graphs = false;
       }
+      record_capture_time(capture_start);
     }
     if (it == s->graph.end() && !page_exact && s->graphs && s->m->allows_graphs() && s->seq_no >= s->graph_retry) {
       cudaGraphExec_t exec = nullptr;
@@ -2249,12 +2257,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
           if (s->m->verbose) std::fprintf(stderr, "flyx-cuda: graph capture failed, running rounds eagerly\n");
         }
       }
-      auto* model = const_cast<flyx_bmodel*>(s->m);
-      model->graph_captures.fetch_add(1, std::memory_order_relaxed);
-      model->graph_capture_ns.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                                     std::chrono::steady_clock::now() - capture_started)
-                                                     .count()),
-                                        std::memory_order_relaxed);
+      record_capture_time(capture_started);
     }
     if (missing && it != s->graph.end() && s->hybrid_timing) {
       // The per-token hybrid prices its probes from zero by what their graph costs to capture.

@@ -148,7 +148,7 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
 // blocks again): MoE routing (moe_route), the MXFP4 expert passes' 32-bit offsets (MXFP8, bf16 and 8-bit inputs), the
 // AttnRes bank's depth (row_needs: max_bank, which attn_res_mix and shortconv_res_mix_norm read with the current
 // state), the ShortConvs' taps.  Counts in 64 bits: a description's int32 fields can multiply past an int.
-bool kernel_limits(const flyx_model_desc& d, std::string* why) {
+bool kernel_limits(const flyx_model_desc& d, int* prefill_launch_rows, std::string* why) {
   auto no = [&](const std::string& w) { return *why = w, false; };
   if (d.n_blocks < 0 || (d.n_blocks > 0 && !d.blocks)) return no("a model description without its blocks");
   int64_t tap_stride = 0;
@@ -197,15 +197,17 @@ bool kernel_limits(const flyx_model_desc& d, std::string* why) {
                                                         d.weights[w].activations == FLYX_ACT_MXFP8_Q8));
       const int64_t plane = int64_t(e.inter) * e.hidden;  // n_experts: at most kMoeRouteMaxExperts (above)
       const int64_t codes = plane > INT64_MAX / kMoeRouteMaxExperts ? INT64_MAX : plane * e.n_experts;
-      const int64_t staged = int64_t(kMaxPrefillRows) * std::max<int64_t>(e.hidden, int64_t(e.top_k) * e.inter);
-      if (mxfp8 && std::max(codes, staged) > int64_t(UINT32_MAX))
-        return no("MoE block " + std::to_string(i) + ": MXFP8 inputs on experts of " + std::to_string(codes) +
-                  " bytes of codes, " + std::to_string(staged) + " of a prefill pass's staged rows: past the kernels' "
-                  "32-bit offsets");
+      if (mxfp8) {
+        if (codes > int64_t(UINT32_MAX))
+          return no("MoE block " + std::to_string(i) + ": MXFP8 expert codes exceed the kernels' 32-bit offsets");
+        const int64_t staged_per_row = std::max<int64_t>(e.hidden, int64_t(e.top_k) * e.inter);
+        if (staged_per_row > 0)
+          *prefill_launch_rows = int(std::min<int64_t>(*prefill_launch_rows, UINT32_MAX / staged_per_row));
+      }
       // MXFP4 experts with bf16 inputs, and with 8-bit ones in a model of MXFP4 down experts alone (mxfp4_downs): the
       // pass kernels' 32-bit offsets (moe_mxfp4_bf16_pass, moe_mxfp4_q8_pass: moe_mxfp4_pass_offsets_fit) into the
       // experts' units of 32 values (gate|up's E x 2 I rows of H values, down's E x H of I) and into the rows a prefill
-      // pass stages for them (at most kMaxPrefillRows rows of as many pairs as the model's largest top_k, H values each
+      // pass stages for them (as many pairs per row as the model's largest top_k, H values each
       // for gate|up, I for down)
       for (int w : {e.gate_up, e.gate, e.up, e.down}) {
         if (w < 0 || w >= d.n_weights) continue;
@@ -215,12 +217,14 @@ bool kernel_limits(const flyx_model_desc& d, std::string* why) {
           continue;
         const bool down = w == e.down;
         const int64_t N = down ? int64_t(e.hidden) : 2 * int64_t(e.inter), K = down ? e.inter : e.hidden;
-        if (!moe_mxfp4_pass_offsets_fit(e.n_experts, N, K, kMaxPrefillRows, max_top_k))
+        if (!moe_mxfp4_pass_offsets_fit(e.n_experts, N, K, 0, max_top_k))
           return no("MoE block " + std::to_string(i) + ": " + (wt.activations == FLYX_ACT_BF16 ? "bf16" : "8-bit") +
                     " inputs on MXFP4 experts (" + (down ? "down" : "gate|up") + ": " + std::to_string(e.n_experts) +
-                    " x " + std::to_string(N) + " rows of " + std::to_string(K) + " values; a prefill pass's " +
-                    std::to_string(kMaxPrefillRows) + " rows of " + std::to_string(max_top_k) +
-                    " pairs): past the pass kernels' 32-bit offsets");
+                    " x " + std::to_string(N) + " rows of " + std::to_string(K) +
+                    " values): past the pass kernels' 32-bit offsets");
+        const int64_t staged_per_row = K * max_top_k;
+        if (staged_per_row > 0)
+          *prefill_launch_rows = int(std::min<int64_t>(*prefill_launch_rows, (UINT32_MAX - 1) / staged_per_row));
       }
     } else if (b.kind == FLYX_BLOCK_HC) {
       const flyx_hc_block& hc = b.hc;
@@ -242,6 +246,7 @@ bool kernel_limits(const flyx_model_desc& d, std::string* why) {
   if (bank >= kAttnResMaxStates)
     return no("an AttnRes bank of " + std::to_string(bank) + " blocks, where the CUDA kernels mix fewer than " +
               std::to_string(kAttnResMaxStates));
+  if (*prefill_launch_rows < 1) return no("one prefill row exceeds CUDA kernel offsets");
   return true;
 }
 
@@ -1038,21 +1043,13 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
       return fail("lower: layer_by_layer order is only valid for prefill programs");
     if (prog->temporary)
       return fail("lower: layer_by_layer order is unsupported on temporary prefill plans");
-    if (!layer_major_model_takes(m, nullptr))
+    if (!explicit_layer_major_sub_rows(m))
       return fail("lower: layer_by_layer order on a model whose passes run as one");
   }
   if (prog->cold_path != FLYX_PROGRAM_COLD_AUTO && m->offload) {
-    const OffloadRuntime* o = m->offload.get();
-    const bool mapped = o->maps_experts();
-    const bool hybrid = mapped && o->hybrid();
-    const bool cpu_path = !mapped && o->experts() != nullptr;
-    const bool no_cold = !mapped && !cpu_path;
-    bool ok = false;
-    if (no_cold) ok = prog->cold_path == FLYX_PROGRAM_COLD_GPU_READS_RAM;
-    if (mapped && !hybrid) ok = prog->cold_path == FLYX_PROGRAM_COLD_GPU_READS_RAM;
-    if (hybrid) ok = prog->cold_path == FLYX_PROGRAM_COLD_GPU_AND_CPU;
-    if (cpu_path) ok = prog->cold_path == FLYX_PROGRAM_COLD_CPU;
-    if (!ok) return fail("lower: cold_path the loaded model does not execute");
+    const int cold = loaded_cold_path(m);
+    const int allowed = cold == FLYX_PROGRAM_COLD_AUTO ? FLYX_PROGRAM_COLD_GPU_READS_RAM : cold;
+    if (prog->cold_path != allowed) return fail("lower: cold_path the loaded model does not execute");
   }
   if (prog->phase == FLYX_PHASE_VISION) {
     if (prog->max_rows < 1 || prog->n_nodes < 1) return fail("lower: bad vision program");
@@ -1085,7 +1082,7 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
     *out = p.release();
     return 0;
   }
-  // A layer-major prefill pass (LayerMajor) holds more rows: its sub-passes are kMaxPrefillRows at most.
+  // A layer-major prefill group can hold more rows than one kernel launch. Only its sub-passes launch kernels.
   // A temporary plan (a prefill loan's) runs its passes as one unless explicitly rejected above.
   // ABI 90 explicit order overrides the option: pass_by_pass forces one pass, layer_by_layer requires model support.
   const bool layer_major_auto = prog->phase == FLYX_PHASE_PREFILL && !prog->temporary && layer_major_takes(m, nullptr);
@@ -1094,13 +1091,13 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
                             (prog->order == FLYX_PROGRAM_ORDER_AUTO && layer_major_auto));
   const bool layered =
       layer_major && (prog->order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER || layer_major_sub_rows(m) > 0);
-  if (prog->phase == FLYX_PHASE_PREFILL && !layered && prog->max_rows > kMaxPrefillRows)
-    return fail("prefill passes of " + std::to_string(prog->max_rows) + " rows: the CUDA backend's passes take " +
-                std::to_string(kMaxPrefillRows) + " at most (--prefill-chunk 1 to " + std::to_string(kMaxPrefillRows) +
-                ")");
-  if (prog->max_rows < 1 || (prog->phase == FLYX_PHASE_ROUND && prog->max_rows > m->wide_rows) ||
-      prog->max_rows > (layered ? kMaxLayerMajorRows : kMaxPrefillRows))
-    return fail("bad row count");
+  const int row_limit = prog->phase == FLYX_PHASE_ROUND ? m->wide_rows
+                      : layered ? layer_major_group_limit(m)
+                                : m->prefill_launch_rows;
+  if (prog->max_rows < 1 || prog->max_rows > row_limit)
+    return fail("bad row count: CUDA program takes 1 to " + std::to_string(row_limit) + " rows");
+  if (prog->order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER && prog->max_rows <= layer_major_sub_rows(m))
+    return fail("lower: layer_by_layer group must exceed its sub-pass width");
   // A wide round (more rows than FLYX_MAX_ROWS): given drafts in a chain or a tree, the generic regions on every row's
   // 1..16-row bits (Launch::round_rows).
   const bool wide = prog->phase == FLYX_PHASE_ROUND && prog->max_rows > FLYX_MAX_ROWS;
