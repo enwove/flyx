@@ -29,7 +29,7 @@
 
 namespace flyx::plan {
 
-struct QuotedCandidate;
+struct PlanTrafficOverlay;
 class PassPricer;
 
 // Plain-data breakpoint summary extracted by PassPricer for PlanTable::build
@@ -331,19 +331,19 @@ class PassPricer {
 
   // Computes one layer's placement input with L2 per-candidate overlay applied.
   interfaces::LayerPlacementInput resolved_layer_input(const OffloadPlan& plan, int layer,
-                                                       const QuotedCandidate* quote = nullptr) const;
+                                                       const PlanTrafficOverlay* quote = nullptr) const;
 
   // Collects model-reported KernelScope branch points for `plan` across all
   // layers (section 5: edges come from the code that branches).
-  void collect_branch_points(const OffloadPlan& plan, const QuotedCandidate* quote, int rows_max, int64_t ctx_max,
+  void collect_branch_points(const OffloadPlan& plan, const PlanTrafficOverlay* quote, int rows_max, int64_t ctx_max,
                              std::vector<int>& row_edges, std::vector<int64_t>& ctx_edges) const;
 
   // Builds per-pass LayerWork for inspection by PlanTable::build's coverage proof.
-  bool build_single_pass_work(const OffloadPlan& plan, const PassShape& shape, const QuotedCandidate* quote,
+  bool build_single_pass_work(const OffloadPlan& plan, const PassShape& shape, const PlanTrafficOverlay* quote,
                               std::vector<interfaces::LayerWork>& out_layers,
                               std::vector<interfaces::WorkStage>* stage_pool = nullptr,
                               std::string* err = nullptr) const;
-  bool build_passes_work(const OffloadPlan& plan, std::span<const PassShape> passes, const QuotedCandidate* quote,
+  bool build_passes_work(const OffloadPlan& plan, std::span<const PassShape> passes, const PlanTrafficOverlay* quote,
                          std::vector<std::vector<interfaces::LayerWork>>& out, std::string* err = nullptr) const;
 
   // Builds a pre-grouped, pre-bucketed class layout for one program once at
@@ -362,7 +362,7 @@ class PassPricer {
   // LayerWorkIntoFn and `bounds_out == nullptr`.
   PricedTime passes_time(const OffloadPlan& plan, std::span<const PassShape> passes,
                          std::vector<StageTimeBound>* bounds_out = nullptr,
-                         const QuotedCandidate* quote = nullptr, PassPricerScratch* scratch = nullptr,
+                         const PlanTrafficOverlay* quote = nullptr, PassPricerScratch* scratch = nullptr,
                          std::span<const interfaces::LayerPlacementInput> precomputed_inputs = {},
                          const std::string* precomputed_pkey = nullptr,
                          const CachedProgramLayout* cached_layout = nullptr) const;
@@ -370,12 +370,12 @@ class PassPricer {
   // Single-pass convenience forwarding to passes_time({shape}).
   PricedTime pass_time(const OffloadPlan& plan, const PassShape& shape,
                        std::vector<StageTimeBound>* bounds_out = nullptr,
-                       const QuotedCandidate* quote = nullptr) const;
+                       const PlanTrafficOverlay* quote = nullptr) const;
 
   // Single-pass augmented DAG probe for PlanPrices::build certified affine
   // pieces and critical-path trace (Section 5 R5).
   PassAffineProbe probe_single_pass_affine(
-      const OffloadPlan& plan, const PassShape& shape, const QuotedCandidate* quote,
+      const OffloadPlan& plan, const PassShape& shape, const PlanTrafficOverlay* quote,
       PassPricerScratch& scratch,
       std::span<const interfaces::LayerPlacementInput> precomputed_inputs = {},
       const std::string* precomputed_pkey = nullptr) const;

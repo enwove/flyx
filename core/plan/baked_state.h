@@ -62,10 +62,10 @@ struct LayerStatic {
   bool operator==(const LayerStatic&) const = default;
 };
 
-// Per-(experts_per_layer, layer) L2 upload byte overlay when a plan changes
-// how much weight data a layer streams (populated from QuotedCandidate).
+// Per-(resident_experts, layer) L2 upload byte overlay when a plan changes
+// how much weight data a layer streams.
 struct LayerUploadQuote {
-  int experts_per_layer = 0;
+  int resident_experts = 0;
   int layer = 0;
   bool weight_on_disk = false;
   bool weight_pageable_host = false;
@@ -127,7 +127,7 @@ struct BakedState {
   // seq_limits, fresh_passes/first_long_pass region).
   PassRules split_rules;
   // Plans with a captured CUDA graph: a plan in this set pays no graph
-  // capture on a move to it (MoveCost). Compared by (experts, rows, cold_path, order).
+  // capture on a move to it (MoveCost). Compared by (layers, rows, order).
   std::vector<OffloadPlan> cached_graph_plans;
   // Exact destination graph plan at end_residency for return graph-capture checks
   // (when unset, return checks the departing plan's shape at end_residency).
@@ -266,7 +266,7 @@ struct BakedState {
 
 inline bool has_cached_graph(const BakedState& baked, const OffloadPlan& plan) {
   for (const auto& p : baked.cached_graph_plans)
-    if (p == plan) return true;
+    if (same_plan_graph_shape(p, plan)) return true;
   return false;
 }
 

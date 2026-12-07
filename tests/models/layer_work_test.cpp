@@ -19,7 +19,6 @@
 
 #include "core/interfaces/layer_work.h"
 #include "core/plan/baked_state.h"
-#include "core/plan/candidate_source.h"
 #include "core/plan/expert_touch.h"
 #include "core/plan/memory_table.h"
 #include "core/plan/pass_pricer.h"
@@ -1216,12 +1215,10 @@ int main() {
       baked.speed_table_version = 1;
       baked.cpu_threads = 1;
 
-      std::string cs_refuse;
-      const auto quoted = plan::CandidateSource::enumerate(baked, mt, &cs_refuse);
-      check(!quoted.empty() && quoted[0].write_kv_to_host,
-            "formal-quote mixed fused KV: CandidateSource sets layer write_kv_to_host=true (" + cs_refuse + ")");
-
-      if (!quoted.empty()) baked.cached_graph_plans = {quoted[0].plan};
+      const std::vector<plan::OffloadPlan> quoted = {plan::make_uniform_plan(1, true, 0, 3)};
+      check(mn.has_value() && !mn->candidates.empty() && mn->candidates[0].session.pinned_ram_bytes > 0,
+            "formal-quote mixed fused KV: L2 quote carries host KV bytes");
+      baked.cached_graph_plans = {quoted[0]};
 
       // Build exact SpeedTable for all stages emitted by models::build_layer_work_into on `d`:
       // every GPU / PCIe H2D stage has tiny cost (1e-6 ms), while PCIe D2H (kv_writeback_host)

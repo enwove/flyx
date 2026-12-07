@@ -5,7 +5,6 @@
 
 #include "core/exec/apply_candidate.h"
 #include "core/exec/post_open_quotes.h"
-#include "core/plan/candidate_source.h"
 #include "core/plan/plan_prices.h"
 #include "core/plan/memory_table.h"
 #include "tests/common/check.h"
@@ -57,8 +56,7 @@ plan::ChosenCandidate candidate(const std::string& id, uint64_t device_bytes) {
   plan::ChosenCandidate c;
   c.present = true;
   c.candidate_id = id;
-  c.placement.experts_per_layer = 4;
-  c.placement.rows_per_pass = 1024;
+  c.placement = plan::make_uniform_plan(1, true, 4, 1024);
   c.device_bytes = device_bytes;
   return c;
 }
@@ -2536,10 +2534,8 @@ int main() {
     plan::ChosenCandidate cur;
     cur.present = true;
     cur.candidate_id = live_id;
-    cur.placement.experts_per_layer = auth.gpu_experts_per_layer;
-    cur.placement.rows_per_pass = auth.rows_per_pass;
-    cur.placement.order = auth.order;
-    cur.placement.cold_path = auth.cold_path;
+    cur.placement = plan::make_uniform_plan(1, true, auth.gpu_experts_per_layer, auth.rows_per_pass,
+                                            auth.cold_path, auth.order);
     cur.device_bytes = auth.device_bytes;
     bool moved = false;
     plan::ApplyBackend b;
@@ -2618,10 +2614,8 @@ int main() {
         plan::ChosenCandidate forged;
         forged.present = true;
         forged.candidate_id = qc.candidate_id;
-        forged.placement.experts_per_layer = qc.gpu_experts_per_layer;
-        forged.placement.rows_per_pass = qc.rows_per_pass;
-        forged.placement.order = qc.order;
-        forged.placement.cold_path = qc.cold_path;
+        forged.placement = plan::make_uniform_plan(1, true, qc.gpu_experts_per_layer, qc.rows_per_pass,
+                                                   qc.cold_path, qc.order);
         plan::ApplyRequest mut_req;
         mut_req.current = forged;
         mut_req.desired = forged;
@@ -3660,12 +3654,8 @@ int main() {
       bk.shared_row_buffers = 256;
       bk.start_candidate_id = start_id;
       bk.end_candidate_id = start_id;
-      plan::OffloadPlan p_tgt;
-      p_tgt.experts_per_layer = 4;
-      p_tgt.rows_per_pass = 256;
-      plan::OffloadPlan p_start;
-      p_start.experts_per_layer = 8;
-      p_start.rows_per_pass = 128;
+      const plan::OffloadPlan p_tgt = plan::make_uniform_plan(1, true, 4, 256);
+      const plan::OffloadPlan p_start = plan::make_uniform_plan(1, true, 8, 128);
       bk.cached_graph_plans = {p_tgt, p_start};
       bk.return_graph_plan = p_start;
 
@@ -3715,8 +3705,20 @@ int main() {
       plan::TimeSource ts(sp, plan::BatchKind::single);
       plan::PassPricer pricer(bk, sp, plan::BatchKind::single, lfn, 1);
       plan::MoveCost moves(ts);
-      auto ptbl = plan::PlanPrices::build(plan::PlanDomain{plan::BatchKind::single, 256, 256}, mt, pricer, moves,
-                                          plan::choose, &qerr, "handoff-e2e");
+      plan::PlanTrafficOverlay ov;
+      ov.evict_bytes = out_q.download_bytes.value_or(0);
+      ov.reload_bytes = out_q.upload_bytes.value_or(0);
+      ov.return_evict_bytes = ret_q_v0.download_bytes;
+      ov.return_reload_bytes = ret_q_v0.upload_bytes;
+      ov.outward_quote = plan::QuoteRef{out_q.candidate_id, out_q.quote_id, out_q.quote_version};
+      ov.return_quote = plan::QuoteRef{ret_q_v0.candidate_id, ret_q_v0.quote_id, ret_q_v0.quote_version};
+      ov.return_quote_request = req_ret;
+      ov.return_plan = p_start;
+      ov.return_fence_bytes = kFence;
+      auto ptbl = plan::PlanPrices::build(plan::PlanDomain{plan::BatchKind::single, 256, 256},
+                                          std::vector<plan::OffloadPlan>{p_tgt},
+                                          std::vector<plan::PlanTrafficOverlay>{ov},
+                                          pricer, moves, plan::choose, &qerr, "handoff-e2e");
       check(ptbl.has_value() && ptbl->valid, "handoff PlanPrices builds (" + qerr + ")");
       if (ptbl) {
         plan::PickScratch sc;
@@ -4625,9 +4627,9 @@ int main() {
         plan::ApplyRequest areq;
         areq.current = candidate(start_id, 9 * gib);
         areq.desired = candidate(lq.candidate_id, lq.device_bytes);
-        areq.desired.placement.experts_per_layer = 2;
-        areq.desired.placement.rows_per_pass = 2048;
-        areq.desired.placement.own_row_buffers = true;
+        areq.desired.placement = plan::make_uniform_plan(1, true, 2, 2048,
+                                                         interfaces::ColdExpertPath::gpu_reads_ram,
+                                                         interfaces::PrefillOrder::pass_by_pass, true);
         areq.quote = lq;
         areq.current_epoch = lq.quote_version;
         areq.quiescent = areq.move_requested = true;
@@ -4826,15 +4828,28 @@ int main() {
     baked.start_candidate_id = start_id;
     baked.end_candidate_id = start_id;
     baked.memory_table_version = table.current_quote_version();
-    std::string enum_err;
-    const auto enumerated = plan::CandidateSource::enumerate(baked, table, &enum_err);
-    check(!enumerated.empty(), "Stay return + width filter: CandidateSource::enumerate succeeds (" + enum_err + ")");
+    const auto& quotes = table.mt.issued_quotes();
+    check(!quotes.empty(), "Stay return + width filter: MemoryTable records stay quotes");
 
     auto has_cand = [&](int e, int w, interfaces::ColdExpertPath cp, interfaces::PrefillOrder ord) {
-      for (const auto& qc : enumerated) {
-        if (qc.plan.experts_per_layer == e && qc.plan.rows_per_pass == w && qc.plan.cold_path == cp &&
-            qc.plan.order == ord) {
-          return qc.outward_quote.valid() && qc.return_quote.valid();
+      bool saw_stay = false;
+      std::string cid;
+      for (const auto& [cid_key, q] : quotes) {
+        (void)cid_key;
+        if (!q.borrow_target.has_value() && q.gpu_experts_per_layer == e && q.rows_per_pass == w &&
+            q.cold_path == cp && q.order == ord &&
+            (!q.prior_candidate_id.has_value() || *q.prior_candidate_id == start_id)) {
+          saw_stay = true;
+          cid = q.candidate_id;
+          break;
+        }
+      }
+      if (!saw_stay) return false;
+      if (cid == start_id) return true;
+      for (const auto& [cid_key, q] : quotes) {
+        (void)cid_key;
+        if (q.prior_candidate_id.has_value() && *q.prior_candidate_id == cid && !q.borrow_target.has_value()) {
+          return true;
         }
       }
       return false;
@@ -4940,13 +4955,18 @@ int main() {
       baked.start_candidate_id = home_id;
       baked.end_candidate_id = home_id;
       baked.memory_table_version = table.current_quote_version();
-      std::string eerr;
-      const auto cands = plan::CandidateSource::enumerate(baked, table, &eerr);
-      check(cands.size() == 3, "PostOpen caller filter: enumerate returns 3 candidates (" + eerr + ")");
-      for (const auto& qc : cands) {
-        check(qc.plan.cold_path == interfaces::ColdExpertPath::gpu_and_cpu &&
-                  qc.plan.order == interfaces::PrefillOrder::pass_by_pass,
-              "PostOpen caller filter: only caller-supplied cold_path and order enumerated");
+      std::vector<plan::MemoryNeeded::CandidateQuote> stay_cands;
+      for (const auto& [cid_key, q] : table.mt.issued_quotes()) {
+        (void)cid_key;
+        if (q.prior_candidate_id.has_value() && *q.prior_candidate_id == home_id && !q.borrow_target.has_value()) {
+          stay_cands.push_back(q);
+        }
+      }
+      check(stay_cands.size() == 3, "PostOpen caller filter: table records 3 stay candidates");
+      for (const auto& qc : stay_cands) {
+        check(qc.cold_path == interfaces::ColdExpertPath::gpu_and_cpu &&
+                  qc.order == interfaces::PrefillOrder::pass_by_pass,
+              "PostOpen caller filter: only caller-supplied cold_path and order issued");
       }
     }
 
@@ -4986,12 +5006,17 @@ int main() {
       baked.start_candidate_id = home_id;
       baked.end_candidate_id = home_id;
       baked.memory_table_version = table.current_quote_version();
-      std::string eerr;
-      const auto cands = plan::CandidateSource::enumerate(baked, table, &eerr);
-      check(cands.size() == 3, "PostOpen empty defaults: enumerate returns 3 candidates (" + eerr + ")");
-      for (const auto& qc : cands) {
-        check(qc.plan.cold_path == interfaces::ColdExpertPath::cpu &&
-                  qc.plan.order == interfaces::PrefillOrder::pass_by_pass,
+      std::vector<plan::MemoryNeeded::CandidateQuote> stay_cands;
+      for (const auto& [cid_key, q] : table.mt.issued_quotes()) {
+        (void)cid_key;
+        if (q.prior_candidate_id.has_value() && *q.prior_candidate_id == home_id && !q.borrow_target.has_value()) {
+          stay_cands.push_back(q);
+        }
+      }
+      check(stay_cands.size() == 3, "PostOpen empty defaults: table records 3 stay candidates");
+      for (const auto& qc : stay_cands) {
+        check(qc.cold_path == interfaces::ColdExpertPath::cpu &&
+                  qc.order == interfaces::PrefillOrder::pass_by_pass,
               "PostOpen empty defaults: never hardcodes other cold_paths or layer_by_layer");
       }
     }

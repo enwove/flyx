@@ -60,11 +60,19 @@ bool near(double a, double b, double tol = 1e-6) {
 OffloadPlan make_plan(int experts, int width,
                       interfaces::ColdExpertPath cold = interfaces::ColdExpertPath::gpu_reads_ram,
                       interfaces::PrefillOrder order = interfaces::PrefillOrder::pass_by_pass) {
+  return make_uniform_plan(1, true, experts, width, cold, order);
+}
+
+OffloadPlan make_plan_for(const BakedState& baked, int experts, int width,
+                          interfaces::ColdExpertPath cold = interfaces::ColdExpertPath::gpu_reads_ram,
+                          interfaces::PrefillOrder order = interfaces::PrefillOrder::pass_by_pass) {
   OffloadPlan p;
-  p.experts_per_layer = experts;
   p.rows_per_pass = width;
-  p.cold_path = cold;
   p.order = order;
+  for (const auto& r : baked.residency) {
+    p.layers.push_back(LayerPlan{r.dense_on_device, experts >= 0 ? experts : r.resident_experts, cold});
+  }
+  if (p.layers.empty()) p.layers.push_back(LayerPlan{true, std::max(0, experts), cold});
   return p;
 }
 
@@ -230,9 +238,9 @@ void verify_matches_exhaustive(const PlanPrices& prices, const std::vector<Offlo
   if (!got.plan) return;
   check(*got.plan == plans[size_t(ref.winner_idx)],
         label + ": winner matches exhaustive (got w=" + std::to_string(got.plan->rows_per_pass) +
-            " exp=" + std::to_string(got.plan->experts_per_layer) +
+            " exp=" + std::to_string(plan_min_resident_experts(*got.plan)) +
             " vs ref w=" + std::to_string(plans[size_t(ref.winner_idx)].rows_per_pass) +
-            " exp=" + std::to_string(plans[size_t(ref.winner_idx)].experts_per_layer) + ")");
+            " exp=" + std::to_string(plan_min_resident_experts(plans[size_t(ref.winner_idx)])) + ")");
   check(near(sc.picked_total_ms, ref.winner_ms, 1e-5),
         label + ": winner total_ms matches exhaustive (got=" + std::to_string(sc.picked_total_ms) +
             " ref=" + std::to_string(ref.winner_ms) + ")");
@@ -615,7 +623,8 @@ void test_context_boundary_tail31_and_charged_moves() {
     PickScratch sc;
     prices->init_scratch(sc);
     const PickedPlan pk = pick_offload_plan(*prices, make_single_key(1, 0), si, sc);
-    check(pk.plan != nullptr && pk.plan->experts_per_layer == 8, "decode never moves when round-trip exceeds saving");
+    check(pk.plan != nullptr && plan_min_resident_experts(*pk.plan) == 8,
+          "decode never moves when round-trip exceeds saving");
     verify_matches_exhaustive(*prices, plans, make_single_key(1, 0), si, pricer, moves, "decode-r1");
   }
   // 31-row tail (r = 63 = 32 + 31, r = 95 = 64 + 31) and context-boundary crossings around c = 40..70!
@@ -648,8 +657,8 @@ void test_finite_slot_vertical_and_cross_group_release() {
   baked.layer_static = {{0, 0, 1024.0}, {0, 0, 1024.0}, {0, 0, 1024.0}};
   baked.shared_row_buffers = 8;
   baked.cached_graph_plans = {
-      make_plan(0, 8, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::pass_by_pass),
-      make_plan(0, 8, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::layer_by_layer),
+      make_plan_for(baked, 0, 8, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::pass_by_pass),
+      make_plan_for(baked, 0, 8, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::layer_by_layer),
   };
 
   SpeedTable st;
@@ -755,8 +764,8 @@ void test_plain_whole_group_and_sampled_never_certified() {
     baked.layer_static = {{0, 0, 1024.0}, {0, 0, 1024.0}, {0, 0, 1024.0}};
     baked.shared_row_buffers = 8;
     baked.cached_graph_plans = {
-        make_plan(0, 8, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::pass_by_pass),
-        make_plan(0, 8, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::layer_by_layer),
+        make_plan_for(baked, 0, 8, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::pass_by_pass),
+        make_plan_for(baked, 0, 8, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::layer_by_layer),
     };
 
     SpeedTable st;
@@ -858,8 +867,8 @@ void test_plain_whole_group_and_sampled_never_certified() {
     baked.layer_static = {{0, 0, 1024.0}};
     baked.shared_row_buffers = 8;
     baked.cached_graph_plans = {
-        make_plan(0, 8, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::pass_by_pass),
-        make_plan(0, 8, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::layer_by_layer),
+        make_plan_for(baked, 0, 8, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::pass_by_pass),
+        make_plan_for(baked, 0, 8, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::layer_by_layer),
     };
     SpeedTable st;
     add_fixed_costs(st);
@@ -1354,7 +1363,8 @@ void test_item6_classes_hot_decode_fused_dedup_and_zero_alloc() {
   MoveCost single_moves(single_ts);
 
   std::vector<OffloadPlan> cands = {
-      make_plan(0, 32), make_plan(0, 64), make_plan(0, 128), make_plan(0, 256),
+      make_plan_for(baked, 0, 32), make_plan_for(baked, 0, 64), make_plan_for(baked, 0, 128),
+      make_plan_for(baked, 0, 256),
   };
 
   PlanDomain dom_item6{BatchKind::single, 256, 256, false};
@@ -1436,7 +1446,8 @@ void test_item6_classes_hot_decode_fused_dedup_and_zero_alloc() {
   PassPricer fused_pricer(baked, st, BatchKind::fused_decode, lw_into, 1);
   TimeSource fused_ts(st, BatchKind::fused_decode);
   MoveCost fused_moves(fused_ts);
-  std::vector<OffloadPlan> fcands = {make_plan(0, 1), make_plan(0, 2), make_plan(0, 4)};
+  std::vector<OffloadPlan> fcands = {make_plan_for(baked, 0, 1), make_plan_for(baked, 0, 2),
+                                       make_plan_for(baked, 0, 4)};
   PlanDomain fdom{BatchKind::fused_decode, FLYX_MAX_ROWS, 256, false};
   fdom.plain_mode = false;
   PlanDomain fdom_plain = fdom;
@@ -1446,8 +1457,8 @@ void test_item6_classes_hot_decode_fused_dedup_and_zero_alloc() {
   check(pp_ffast.has_value() && pp_ffast->valid && pp_fplain.has_value() && pp_fplain->valid,
         "fused_decode builds cleanly");
   if (pp_ffast && pp_fplain) {
-    check(!pp_ffast->fused_stay_by_rows[4].empty() && pp_ffast->fused_stay_by_rows[4][0].fast.valid &&
-              pp_ffast->fused_stay_by_rows[4][0].fast.attn_terms.size() == 1,
+    check(!pp_ffast->fused_unchanged_by_rows[4].empty() && pp_ffast->fused_unchanged_by_rows[4][0].fast.valid &&
+              pp_ffast->fused_unchanged_by_rows[4][0].fast.attn_terms.size() == 1,
           "FusedFastProfile compiles ATTN term despite GDN kv=0 layers and concurrent_ram_profiles");
     PickScratch fsc_f, fsc_p;
     pp_ffast->init_scratch(fsc_f);
@@ -1677,7 +1688,7 @@ void test_item3_item6_mixed_storage_and_pass_layers() {
   PassPricer single_pricer(baked, st, BatchKind::single, lw_into, 1);
   TimeSource single_ts(st, BatchKind::single);
   MoveCost single_moves(single_ts);
-  std::vector<OffloadPlan> cands = {make_plan(0, 32), make_plan(0, 64)};
+  std::vector<OffloadPlan> cands = {make_plan_for(baked, 0, 32), make_plan_for(baked, 0, 64)};
   PlanDomain dom{BatchKind::single, 256, 256, false};
   dom.plain_mode = true;
   dom.compile_hot_decode = true;
@@ -1755,7 +1766,8 @@ void test_item3_item6_mixed_storage_and_pass_layers() {
   PassPricer fused_pricer(baked, st, BatchKind::fused_decode, lw_into, 1);
   TimeSource fused_ts(st, BatchKind::fused_decode);
   MoveCost fused_moves(fused_ts);
-  std::vector<OffloadPlan> fcands = {make_plan(0, 1), make_plan(0, 2), make_plan(0, 4)};
+  std::vector<OffloadPlan> fcands = {make_plan_for(baked, 0, 1), make_plan_for(baked, 0, 2),
+                                       make_plan_for(baked, 0, 4)};
   PlanDomain fdom{BatchKind::fused_decode, FLYX_MAX_ROWS, 256, false};
   fdom.plain_mode = false;
   auto pp_f = PlanPrices::build(fdom, fcands, fused_pricer, fused_moves, choose, &missing, "fused_i36");

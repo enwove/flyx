@@ -126,10 +126,7 @@ plan::BakedState baked(int experts, int top_k, int resident) {
 }
 
 plan::OffloadPlan plan(int experts, int width) {
-  plan::OffloadPlan p;
-  p.experts_per_layer = experts;
-  p.rows_per_pass = width;
-  return p;
+  return plan::make_uniform_plan(1, true, experts, width);
 }
 
 void pass_layers_price_each_embedding_and_only_the_final_head() {
@@ -341,8 +338,10 @@ void hot_resident_and_l2_overlay() {
   };
   plan::PassPricer pricer(b, priced_speed(), plan::BatchKind::single, inspect, 1);
   plan::OffloadPlan pass_by = plan(8, 2);
+  pass_by.layers[0].dense_on_device = false;
   pass_by.order = interfaces::PrefillOrder::pass_by_pass;
   plan::OffloadPlan lbl = plan(8, 2);
+  lbl.layers[0].dense_on_device = false;
   lbl.order = interfaces::PrefillOrder::layer_by_layer;
   const std::vector<plan::PassShape> passes = {plan::PassShape{0, 2}, plan::PassShape{2, 2}};
   const plan::PricedTime tp = pricer.passes_time(pass_by, passes);
@@ -585,7 +584,7 @@ void streaming_bounded_ram_intervals_and_unrelated_measured_block() {
     return lw;
   };
 
-  plan::OffloadPlan p = plan(0, 1);
+  plan::OffloadPlan p = plan::make_uniform_plan(2, false, 0, 1);
   p.order = interfaces::PrefillOrder::layer_by_layer;
 
   plan::PassPricer pricer(b, sp, plan::BatchKind::single, layer_fn, /*buffer_count=*/2);
@@ -1446,7 +1445,7 @@ void multipass_affine_collapse_exactness_and_speed() {
   for (auto cold : {interfaces::ColdExpertPath::gpu_reads_ram, interfaces::ColdExpertPath::cpu}) {
     for (int n_passes : {1, 2, 7, 32}) {
       plan::OffloadPlan p = plan(8, 1);
-      p.cold_path = cold;
+      for (auto& lp : p.layers) lp.cold_path = cold;
       std::vector<plan::PassShape> passes;
       for (int i = 0; i < n_passes; ++i) passes.push_back(plan::PassShape{i, 1});
       const plan::PricedTime collapsed = pricer.passes_time(p, passes);
@@ -1730,7 +1729,7 @@ void baked_state_validation_and_scalar_expert_equivalence() {
     pricer_full.record_expert_touch(0, 4, plan::ExpertTouchPoint{4, 2.0, 3.0, 4});
 
     plan::OffloadPlan p = plan(4, 4);
-    p.cold_path = interfaces::ColdExpertPath::cpu;
+    for (auto& lp : p.layers) lp.cold_path = interfaces::ColdExpertPath::cpu;
     std::vector<plan::PassShape> passes = {{0, 4}, {4, 4}, {8, 4}, {12, 4}};
     const plan::PricedTime ts = pricer_scalar.passes_time(p, passes);
     const plan::PricedTime tf = pricer_full.passes_time(p, passes);
@@ -2116,7 +2115,7 @@ void executor_model_d_mapped_projection_hold_vs_gather() {
 
   const auto idx = plan::build_measurement_series_index(sp);
   plan::TimeSource ts(sp, plan::BatchKind::single);
-  plan::OffloadPlan p = plan(0, 1);
+  plan::OffloadPlan p = plan::make_uniform_plan(2, false, 0, 1);
   p.order = interfaces::PrefillOrder::layer_by_layer;
 
   auto h0 = build_2layer_sub(true), h1 = build_2layer_sub(true);
@@ -2423,9 +2422,7 @@ void cached_layout_mixed_precision_embed_head_and_moe() {
     return true;
   };
 
-  plan::OffloadPlan p;
-  p.rows_per_pass = 32;
-  p.experts_per_layer = 2;
+  plan::OffloadPlan p = plan::make_uniform_plan(6, true, 2, 32);
   plan::PassPricer pr(bk, sp, plan::BatchKind::single, lw_into, 1);
 
   std::vector<interfaces::LayerPlacementInput> lins(6);

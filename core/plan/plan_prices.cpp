@@ -14,6 +14,7 @@
 #include <utility>
 
 #include "core/plan/layer_inputs.h"
+#include "core/plan/plan_facts.h"
 
 namespace flyx::plan {
 
@@ -74,7 +75,7 @@ bool eval_fused_fast_profile(const FusedFastProfile& fast, const TimeSource& ts,
 }
 
 void build_fused_candidate_cache(const BakedState& baked, const PassPricer& bp, const MoveCost& bm,
-                                 const QuotedCandidate* qc,
+                                 const PlanTrafficOverlay* qc,
                                  std::span<const interfaces::LayerPlacementInput> layer_inputs,
                                  FusedCandidateEntry& entry, size_t& max_stages_out, bool build_fast_profile) {
   const int n_layers = baked.layer_count();
@@ -215,25 +216,51 @@ void build_fused_candidate_cache(const BakedState& baked, const PassPricer& bp, 
 
 bool has_cached_graph_shape(const BakedState& baked, const OffloadPlan& target) {
   for (const auto& p : baked.cached_graph_plans) {
-    if (p.experts_per_layer == target.experts_per_layer && p.rows_per_pass == target.rows_per_pass &&
-        p.cold_path == target.cold_path && p.order == target.order) {
+    if (same_plan_graph_shape(p, target)) {
       return true;
     }
   }
   return false;
 }
 
-bool same_residency_vec(const std::vector<LayerResidency>& res, int experts_per_layer) {
-  if (res.empty()) return false;
-  for (const auto& r : res) {
-    if (r.resident_experts != experts_per_layer) return false;
+bool same_residency_vec(const std::vector<LayerResidency>& res, const OffloadPlan& plan) {
+  if (res.empty() || res.size() != plan.layers.size()) return false;
+  for (size_t l = 0; l < res.size(); ++l) {
+    if (res[l].dense_on_device != plan.layers[l].dense_on_device ||
+        res[l].resident_experts != plan.layers[l].resident_experts) {
+      return false;
+    }
   }
   return true;
 }
 
 PrecomputedMove precompute_move(const BakedState& baked, const OffloadPlan& plan, const MoveCost& moves,
-                                const QuotedCandidate* quote, std::string* missing_out = nullptr) {
+                                const PlanTrafficOverlay* quote, const PlanFacts* facts, const PlanState* state,
+                                bool allow_ideal_pcie, std::string* missing_out = nullptr) {
   PrecomputedMove pm;
+  if (facts && state) {
+    const PricedTime m_out =
+        moves.price_move_list(plan.moves_before, *facts, *state, &plan, true, allow_ideal_pcie);
+    if (!m_out.ok) {
+      pm.missing = m_out.missing;
+      if (missing_out) *missing_out = m_out.missing;
+      return pm;
+    }
+    const PricedTime m_back =
+        moves.price_move_list(plan.moves_after, *facts, *state, nullptr, false, allow_ideal_pcie);
+    if (!m_back.ok) {
+      pm.missing = m_back.missing;
+      if (missing_out) *missing_out = m_back.missing;
+      return pm;
+    }
+    pm.ok = true;
+    pm.proven = m_out.proven && m_back.proven;
+    pm.move_out_ms = m_out.ms;
+    pm.move_back_ms = m_back.ms;
+    pm.move_out_noise_ms = m_out.noise_ms;
+    pm.move_back_noise_ms = m_back.noise_ms;
+    return pm;
+  }
   const PricedTime m_out = moves.ms(baked, plan, quote);
   if (!m_out.ok) {
     pm.missing = m_out.missing;
@@ -612,7 +639,7 @@ int eval_profile_run(const CompiledWidthProfile& prof, int start_p, int count, d
 // Compiles a CompiledWidthProfile for one (program, width) pair using either
 // Certified Affine Pieces (Section 5 Build Step 3) or Residue Prefix Sums.
 CompiledWidthProfile compile_width_profile(
-    const OffloadPlan& plan, const QuotedCandidate* quote,
+    const OffloadPlan& plan, const PlanTrafficOverlay* quote,
     std::span<const interfaces::LayerPlacementInput> layer_inputs, const std::string& pkey,
     const PassPricer& pricer, const BakedState& baked, int width, int ctx_max,
     bool allow_multi_pass_scalar, PassPricerScratch& scratch) {
@@ -1107,7 +1134,7 @@ CompiledWidthProfile compile_width_profile(
 
 // Declares per-segment tail coverage for an interned program (Section 5 Build Step 5).
 std::vector<SegmentTailCoverage> compute_tail_coverage(
-    const OffloadPlan& plan, const QuotedCandidate* quote,
+    const OffloadPlan& plan, const PlanTrafficOverlay* quote,
     std::span<const interfaces::LayerPlacementInput> layer_inputs, const std::string& pkey,
     const PassPricer& pricer, int rows_max, int ctx_max, PassPricerScratch& scratch) {
   std::vector<SegmentTailCoverage> out;
@@ -1175,18 +1202,25 @@ std::vector<SegmentTailCoverage> compute_tail_coverage(
 }
 
 PickedPlan make_picked_plan(const PlanPrices& prices, const OffloadPlan* plan_ptr, int canonical_index,
-                            OptimalityStatus opt) {
+                            OptimalityStatus opt, const PickScratch& scratch) {
   PickedPlan out;
   out.plan = plan_ptr;
   out.no_plan = NoPlanReason::none;
   out.optimality = opt;
-  if (prices.has_quoted_candidates && canonical_index >= 0 && size_t(canonical_index) < prices.candidates.size()) {
-    const QuotedCandidate& qc = prices.candidates[size_t(canonical_index)];
-    out.outward_quote = &qc.outward_quote;
-    if (qc.return_quote.valid()) out.return_quote = &qc.return_quote;
-    if (qc.return_quote_request.has_value()) out.return_quote_request = &*qc.return_quote_request;
-    if (qc.return_plan.has_value()) out.return_plan = &*qc.return_plan;
-    out.return_fence_bytes = qc.return_fence_bytes;
+  out.total_ms = scratch.picked_total_ms;
+  out.move_out_ms = scratch.picked_move_out_ms;
+  out.pass_ms = scratch.picked_pass_ms;
+  out.move_back_ms = scratch.picked_move_back_ms;
+  out.noise_ms = scratch.picked_noise_ms;
+  if (prices.has_overlays && canonical_index >= 0 && size_t(canonical_index) < prices.overlays.size()) {
+    const PlanTrafficOverlay& ov = prices.overlays[size_t(canonical_index)];
+    if (ov.outward_quote.valid() || !ov.outward_quote.candidate_id.empty()) {
+      out.outward_quote = &ov.outward_quote;
+    }
+    if (ov.return_quote.valid()) out.return_quote = &ov.return_quote;
+    if (ov.return_quote_request.has_value()) out.return_quote_request = &*ov.return_quote_request;
+    if (ov.return_plan.has_value()) out.return_plan = &*ov.return_plan;
+    out.return_fence_bytes = ov.return_fence_bytes;
   }
   return out;
 }
@@ -1218,7 +1252,7 @@ PickedPlan pick_fused_decode_plan(const PlanPrices& prices, const WorkKey& key, 
     return PickedPlan{nullptr, NoPlanReason::no_table, OptimalityStatus::none};
   }
 
-  const auto& stays = prices.fused_stay_by_rows[size_t(key.rows)];
+  const auto& stays = prices.fused_unchanged_by_rows[size_t(key.rows)];
   const auto& mv_list = prices.fused_move_by_rows[size_t(key.rows)];
   if (stays.empty() && mv_list.empty()) {
     return PickedPlan{nullptr, NoPlanReason::launch_too_wide, OptimalityStatus::none};
@@ -1276,10 +1310,10 @@ PickedPlan pick_fused_decode_plan(const PlanPrices& prices, const WorkKey& key, 
       return;
     }
 
-    const QuotedCandidate* qc =
-        (prices.has_quoted_candidates && entry.source_candidate_index >= 0 &&
-         size_t(entry.source_candidate_index) < prices.candidates.size())
-            ? &prices.candidates[size_t(entry.source_candidate_index)]
+    const PlanTrafficOverlay* qc =
+        (prices.has_overlays && entry.source_candidate_index >= 0 &&
+         size_t(entry.source_candidate_index) < prices.overlays.size())
+            ? &prices.overlays[size_t(entry.source_candidate_index)]
             : nullptr;
     const std::span<const interfaces::LayerPlacementInput> pre_in =
         (entry.source_candidate_index >= 0 &&
@@ -1334,35 +1368,46 @@ PickedPlan pick_fused_decode_plan(const PlanPrices& prices, const WorkKey& key, 
   };
 
   for (const auto& entry : stays) eval_entry(entry, false);
-  if (!prices.domain.fused_stay_only_at_most_3_cold_paths) {
+  if (!prices.domain.fused_no_move_only_at_most_3_cold_paths) {
     for (const auto& entry : mv_list) eval_entry(entry, true);
   }
 
-  for (const auto& ev : scratch.evaluated) {
-    if (!ev.ok) continue;
-    PricedCandidate pc;
-    pc.plan = *ev.plan;
-    pc.total_ms = ev.total_ms;
-    pc.ok = true;
-    scratch.priced_candidates.push_back(pc);
-  }
-  if (scratch.priced_candidates.empty()) {
-    return PickedPlan{nullptr, NoPlanReason::no_table, OptimalityStatus::none};
-  }
-  const int chosen_priced = prices.lookup_chooser(std::span<const PricedCandidate>(scratch.priced_candidates));
-  if (chosen_priced < 0 || size_t(chosen_priced) >= scratch.priced_candidates.size()) {
-    return PickedPlan{nullptr, NoPlanReason::no_table, OptimalityStatus::none};
-  }
-  // Map chosen priced index back to evaluated entry.
-  int ok_i = 0;
   int eval_idx = -1;
-  for (size_t i = 0; i < scratch.evaluated.size(); ++i) {
-    if (!scratch.evaluated[i].ok) continue;
-    if (ok_i == chosen_priced) {
-      eval_idx = int(i);
-      break;
+  if (prices.lookup_chooser == choose) {
+    double best_eval_ms = std::numeric_limits<double>::infinity();
+    for (size_t i = 0; i < scratch.evaluated.size(); ++i) {
+      const auto& ev = scratch.evaluated[i];
+      if (!ev.ok || !(ev.total_ms >= 0.0) || !std::isfinite(ev.total_ms)) continue;
+      if (eval_idx < 0 || ev.total_ms < best_eval_ms) {
+        best_eval_ms = ev.total_ms;
+        eval_idx = int(i);
+      }
     }
-    ++ok_i;
+  } else {
+    for (const auto& ev : scratch.evaluated) {
+      if (!ev.ok) continue;
+      PricedCandidate pc;
+      pc.plan = *ev.plan;
+      pc.total_ms = ev.total_ms;
+      pc.ok = true;
+      scratch.priced_candidates.push_back(std::move(pc));
+    }
+    if (scratch.priced_candidates.empty()) {
+      return PickedPlan{nullptr, NoPlanReason::no_table, OptimalityStatus::none};
+    }
+    const int chosen_priced = prices.lookup_chooser(std::span<const PricedCandidate>(scratch.priced_candidates));
+    if (chosen_priced < 0 || size_t(chosen_priced) >= scratch.priced_candidates.size()) {
+      return PickedPlan{nullptr, NoPlanReason::no_table, OptimalityStatus::none};
+    }
+    int ok_i = 0;
+    for (size_t i = 0; i < scratch.evaluated.size(); ++i) {
+      if (!scratch.evaluated[i].ok) continue;
+      if (ok_i == chosen_priced) {
+        eval_idx = int(i);
+        break;
+      }
+      ++ok_i;
+    }
   }
   if (eval_idx < 0) return PickedPlan{nullptr, NoPlanReason::no_table, OptimalityStatus::none};
   const auto& win = scratch.evaluated[size_t(eval_idx)];
@@ -1377,7 +1422,7 @@ PickedPlan pick_fused_decode_plan(const PlanPrices& prices, const WorkKey& key, 
   scratch.picked_move_back_ms = win.move_back_ms;
   scratch.picked_noise_ms = win.noise_ms;
   scratch.picked_compiled = any_used_compiled;
-  return make_picked_plan(prices, win.plan, win.candidate_index, opt);
+  return make_picked_plan(prices, win.plan, win.candidate_index, opt, scratch);
 }
 
 }  // namespace
@@ -1431,11 +1476,12 @@ PlanPrices::PlanPrices(const PlanPrices& o)
       reason(o.reason),
       build_epoch(o.build_epoch),
       candidates(o.candidates),
-      has_quoted_candidates(o.has_quoted_candidates),
+      overlays(o.overlays),
+      has_overlays(o.has_overlays),
       merged_candidates(o.merged_candidates),
       distinct_widths(o.distinct_widths),
       programs(o.programs),
-      fused_stay_by_rows(o.fused_stay_by_rows),
+      fused_unchanged_by_rows(o.fused_unchanged_by_rows),
       fused_move_by_rows(o.fused_move_by_rows),
       raw_layer_inputs(o.raw_layer_inputs),
       series(o.series),
@@ -1470,11 +1516,12 @@ PlanPrices::PlanPrices(PlanPrices&& o) noexcept
       reason(std::move(o.reason)),
       build_epoch(o.build_epoch),
       candidates(std::move(o.candidates)),
-      has_quoted_candidates(o.has_quoted_candidates),
+      overlays(std::move(o.overlays)),
+      has_overlays(o.has_overlays),
       merged_candidates(std::move(o.merged_candidates)),
       distinct_widths(std::move(o.distinct_widths)),
       programs(std::move(o.programs)),
-      fused_stay_by_rows(std::move(o.fused_stay_by_rows)),
+      fused_unchanged_by_rows(std::move(o.fused_unchanged_by_rows)),
       fused_move_by_rows(std::move(o.fused_move_by_rows)),
       raw_layer_inputs(std::move(o.raw_layer_inputs)),
       series(std::move(o.series)),
@@ -1503,11 +1550,12 @@ PlanPrices& PlanPrices::operator=(PlanPrices&& o) noexcept {
   reason = std::move(o.reason);
   build_epoch = o.build_epoch;
   candidates = std::move(o.candidates);
-  has_quoted_candidates = o.has_quoted_candidates;
+  overlays = std::move(o.overlays);
+  has_overlays = o.has_overlays;
   merged_candidates = std::move(o.merged_candidates);
   distinct_widths = std::move(o.distinct_widths);
   programs = std::move(o.programs);
-  fused_stay_by_rows = std::move(o.fused_stay_by_rows);
+  fused_unchanged_by_rows = std::move(o.fused_unchanged_by_rows);
   fused_move_by_rows = std::move(o.fused_move_by_rows);
   raw_layer_inputs = std::move(o.raw_layer_inputs);
   series = std::move(o.series);
@@ -1535,10 +1583,11 @@ size_t PlanPrices::memory_bytes() const noexcept {
   b += programs.capacity() * sizeof(InternedProgram);
   for (const auto& pr : programs) b += pr.memory_bytes();
   b += distinct_widths.capacity() * sizeof(int);
-  b += candidates.capacity() * sizeof(QuotedCandidate);
+  b += candidates.capacity() * sizeof(OffloadPlan);
+  b += overlays.capacity() * sizeof(PlanTrafficOverlay);
   b += raw_layer_inputs.capacity() * sizeof(std::vector<interfaces::LayerPlacementInput>);
   for (const auto& v : raw_layer_inputs) b += v.capacity() * sizeof(interfaces::LayerPlacementInput);
-  for (const auto& f : fused_stay_by_rows) b += f.capacity() * sizeof(FusedCandidateEntry);
+  for (const auto& f : fused_unchanged_by_rows) b += f.capacity() * sizeof(FusedCandidateEntry);
   for (const auto& f : fused_move_by_rows) b += f.capacity() * sizeof(FusedCandidateEntry);
   return b;
 }
@@ -1549,43 +1598,28 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
                                             std::string* missing, const std::string& reason,
                                             const char* chooser_name,
                                             std::span<const LayerResidency> start_residency,
-                                            std::span<const LayerResidency> end_residency) {
-  std::vector<QuotedCandidate> wrapped;
-  wrapped.reserve(plans.size());
-  for (const auto& p : plans) {
-    QuotedCandidate qc;
-    qc.plan = p;
-    wrapped.push_back(std::move(qc));
-  }
-  auto res = build(domain, wrapped, pricer, moves, chooser, missing, reason, chooser_name, start_residency,
-                   end_residency);
-  if (res.has_value()) res->has_quoted_candidates = false;
-  return res;
+                                            std::span<const LayerResidency> end_residency,
+                                            const char* generator_name,
+                                            const PlanFacts* facts,
+                                            const PlanState* state,
+                                            bool allow_ideal_pcie) {
+  static const std::vector<PlanTrafficOverlay> empty_overlays;
+  return build(domain, plans, empty_overlays, pricer, moves, chooser, missing, reason, chooser_name,
+               start_residency, end_residency, generator_name, facts, state, allow_ideal_pcie);
 }
 
-std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const MemoryTable& memory_table,
+std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std::vector<OffloadPlan>& plans,
+                                            const std::vector<PlanTrafficOverlay>& overlays,
                                             const PassPricer& pricer, const MoveCost& moves,
                                             int (*chooser)(std::span<const PricedCandidate>),
                                             std::string* missing, const std::string& reason,
                                             const char* chooser_name,
                                             std::span<const LayerResidency> start_residency,
-                                            std::span<const LayerResidency> end_residency) {
-  std::string enum_err;
-  const std::vector<QuotedCandidate> quoted = CandidateSource::enumerate(pricer.baked(), memory_table, &enum_err);
-  if (quoted.empty()) {
-    if (missing) *missing = enum_err.empty() ? "CandidateSource returned no candidates" : enum_err;
-    return std::nullopt;
-  }
-  return build(domain, quoted, pricer, moves, chooser, missing, reason, chooser_name, start_residency, end_residency);
-}
-
-std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std::vector<QuotedCandidate>& quoted,
-                                            const PassPricer& pricer, const MoveCost& moves,
-                                            int (*chooser)(std::span<const PricedCandidate>),
-                                            std::string* missing, const std::string& reason,
-                                            const char* chooser_name,
-                                            std::span<const LayerResidency> start_residency,
-                                            std::span<const LayerResidency> end_residency) {
+                                            std::span<const LayerResidency> end_residency,
+                                            const char* generator_name,
+                                            const PlanFacts* facts,
+                                            const PlanState* state,
+                                            bool allow_ideal_pcie) {
   auto fail = [&](const std::string& msg) -> std::optional<PlanPrices> {
     if (missing) *missing = msg;
     return std::nullopt;
@@ -1596,8 +1630,11 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
   if (domain.kind != pricer.batch_kind()) {
     return fail("batch kind mismatch between PlanDomain and PassPricer");
   }
-  if (quoted.empty()) {
-    return fail("no candidates supplied to PlanPrices::build");
+  if (plans.empty()) {
+    return fail("no plans supplied to PlanPrices::build");
+  }
+  if (!overlays.empty() && overlays.size() != plans.size()) {
+    return fail("overlays size mismatch in PlanPrices::build");
   }
   if (!chooser) chooser = choose;
 
@@ -1617,7 +1654,8 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
 
   out.reason = reason;
   out.seams.work_key = work_key_implementation_name();
-  out.seams.candidate_source = CandidateSource::implementation_name();
+  out.seams.layout_generator =
+      (generator_name && *generator_name) ? generator_name : "ranked_by_time_saved_per_byte";
   out.seams.layer_inputs = layer_inputs_implementation_name();
   out.seams.split_passes = split_passes_implementation_name();
   out.seams.pricer = PassPricer::implementation_name();
@@ -1633,19 +1671,9 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
   out.lookup_moves->rebind(out.lookup_pricer->time_source());
   out.lookup_chooser = chooser;
 
-  out.candidates = quoted;
-  out.has_quoted_candidates = true;
-  // Detect unwrapped quoted candidates (when built from vector<OffloadPlan>, quote_id is empty).
-  bool any_quote_meta = false;
-  for (const auto& qc : quoted) {
-    if (!qc.outward_quote.candidate_id.empty() || !qc.layer_overlays.empty() ||
-        qc.return_evict_bytes.has_value() || qc.return_reload_bytes.has_value() ||
-        qc.evict_bytes > 0 || qc.reload_bytes > 0 || qc.invalidates_graph) {
-      any_quote_meta = true;
-      break;
-    }
-  }
-  out.has_quoted_candidates = any_quote_meta;
+  out.candidates = plans;
+  out.overlays = overlays;
+  out.has_overlays = !overlays.empty();
 
   const PassPricer& bp = *out.lookup_pricer;
   const MoveCost& bm = *out.lookup_moves;
@@ -1657,20 +1685,20 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
   }
 
   // Precompute per-raw-candidate layer inputs, placement IDs, and moves.
-  out.raw_layer_inputs.resize(quoted.size());
-  std::vector<std::string> raw_pkeys(quoted.size());
-  std::vector<PrecomputedMove> raw_moves(quoted.size());
-  std::vector<std::string> raw_move_err(quoted.size());
-  std::vector<bool> raw_cached(quoted.size(), false);
-  for (size_t i = 0; i < quoted.size(); ++i) {
-    const QuotedCandidate* qp = out.has_quoted_candidates ? &out.candidates[i] : nullptr;
+  out.raw_layer_inputs.resize(plans.size());
+  std::vector<std::string> raw_pkeys(plans.size());
+  std::vector<PrecomputedMove> raw_moves(plans.size());
+  std::vector<std::string> raw_move_err(plans.size());
+  std::vector<bool> raw_cached(plans.size(), false);
+  for (size_t i = 0; i < plans.size(); ++i) {
+    const PlanTrafficOverlay* qp = out.has_overlays ? &out.overlays[i] : nullptr;
     out.raw_layer_inputs[i].resize(size_t(n_layers));
     for (int l = 0; l < n_layers; ++l) {
-      out.raw_layer_inputs[i][size_t(l)] = bp.resolved_layer_input(quoted[i].plan, l, qp);
+      out.raw_layer_inputs[i][size_t(l)] = bp.resolved_layer_input(plans[i], l, qp);
     }
-    raw_pkeys[i] = make_placement_id(quoted[i].plan);
-    raw_moves[i] = precompute_move(out.baked, quoted[i].plan, bm, qp, &raw_move_err[i]);
-    raw_cached[i] = has_cached_graph_shape(out.baked, quoted[i].plan);
+    raw_pkeys[i] = make_placement_id(plans[i]);
+    raw_moves[i] = precompute_move(out.baked, plans[i], bm, qp, facts, state, allow_ideal_pcie, &raw_move_err[i]);
+    raw_cached[i] = has_cached_graph_shape(out.baked, plans[i]);
   }
 
   // ---- BatchKind::fused_decode ----
@@ -1684,24 +1712,24 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
     PassPricerScratch probe_sc;
     probe_sc.reserve(1, out.scratch_n_layers, out.scratch_max_experts, 16, out.scratch_max_slots);
 
-    for (size_t i = 0; i < quoted.size(); ++i) {
-      const OffloadPlan& pl = quoted[i].plan;
+    for (size_t i = 0; i < plans.size(); ++i) {
+      const OffloadPlan& pl = plans[i];
       const int eff_w = effective_width(pl.rows_per_pass, out.baked.split_rules);
       if (eff_w < 1 || pl.rows_per_pass > FLYX_MAX_ROWS) continue;
       if (pl.rows_per_pass > max_r) continue;
       const int r = pl.rows_per_pass;
-      const bool is_stay = same_residency_vec(out.baked.residency, pl.experts_per_layer);
+      const bool is_unchanged = same_residency_vec(out.baked.residency, pl);
       FusedCandidateEntry entry;
       entry.plan = pl;
       entry.source_candidate_index = int(i);
       entry.placement_id = raw_pkeys[i];
       entry.move = raw_moves[i];
       if (!entry.move.ok && first_missing.empty()) first_missing = raw_move_err[i];
-      const QuotedCandidate* qp = out.has_quoted_candidates ? &out.candidates[i] : nullptr;
+      const PlanTrafficOverlay* qp = out.has_overlays ? &out.overlays[i] : nullptr;
       build_fused_candidate_cache(out.baked, bp, bm, qp, out.raw_layer_inputs[i], entry,
                                   out.scratch_max_stages_per_layer, /*build_fast_profile=*/!domain.plain_mode);
-      if (is_stay) {
-        out.fused_stay_by_rows[size_t(r)].push_back(std::move(entry));
+      if (is_unchanged) {
+        out.fused_unchanged_by_rows[size_t(r)].push_back(std::move(entry));
       } else {
         out.fused_move_by_rows[size_t(r)].push_back(std::move(entry));
       }
@@ -1716,8 +1744,8 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
       auto check_list = [&](const std::vector<FusedCandidateEntry>& list) {
         for (const auto& entry : list) {
           if (!entry.move.ok || !entry.move.proven) continue;
-          const QuotedCandidate* qp =
-              out.has_quoted_candidates ? &out.candidates[size_t(entry.source_candidate_index)] : nullptr;
+          const PlanTrafficOverlay* qp =
+              out.has_overlays ? &out.overlays[size_t(entry.source_candidate_index)] : nullptr;
           const UnitPriceBreakdown b = price_detailed(
               out.baked, entry.plan, wk, bp, bm, out.baked.split_rules, false, qp, &probe_sc, &pbuf, &entry.move,
               out.raw_layer_inputs[size_t(entry.source_candidate_index)], &entry.placement_id);
@@ -1728,7 +1756,7 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
           }
         }
       };
-      check_list(out.fused_stay_by_rows[size_t(r)]);
+      check_list(out.fused_unchanged_by_rows[size_t(r)]);
       check_list(out.fused_move_by_rows[size_t(r)]);
     }
     if (!any_priceable) {
@@ -1758,20 +1786,20 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
 
   // Build Step 1: Merge candidates whose lowered program, split, effective
   // residency, graph state, and moves are equal over the whole domain.
-  std::vector<std::vector<interfaces::LayerWork>> probe_lw_1(quoted.size());
-  std::vector<std::vector<interfaces::LayerWork>> probe_lw_w(quoted.size());
-  std::vector<int> probe_lw_w_rows(quoted.size(), 0);
-  std::vector<bool> probe_lw_ok(quoted.size(), false);
-  for (size_t i = 0; i < quoted.size(); ++i) {
-    const QuotedCandidate* qp = out.has_quoted_candidates ? &out.candidates[i] : nullptr;
-    const int eff_w = effective_width(quoted[i].plan.rows_per_pass, out.baked.split_rules);
+  std::vector<std::vector<interfaces::LayerWork>> probe_lw_1(plans.size());
+  std::vector<std::vector<interfaces::LayerWork>> probe_lw_w(plans.size());
+  std::vector<int> probe_lw_w_rows(plans.size(), 0);
+  std::vector<bool> probe_lw_ok(plans.size(), false);
+  for (size_t i = 0; i < plans.size(); ++i) {
+    const PlanTrafficOverlay* qp = out.has_overlays ? &out.overlays[i] : nullptr;
+    const int eff_w = effective_width(plans[i].rows_per_pass, out.baked.split_rules);
     if (eff_w <= 0) continue;
     PassShape ps1{0, 1, WorkPhase::decode, 0, {}};
-    bool ok1 = bp.build_single_pass_work(quoted[i].plan, ps1, qp, probe_lw_1[i], nullptr, nullptr);
+    bool ok1 = bp.build_single_pass_work(plans[i], ps1, qp, probe_lw_1[i], nullptr, nullptr);
     const int w_chk = std::min(eff_w, std::min(domain.rows_max, domain.ctx_max));
     probe_lw_w_rows[i] = w_chk;
     PassShape psw{0, w_chk, (w_chk <= FLYX_MAX_ROWS ? WorkPhase::decode : WorkPhase::prefill), 0, {}};
-    bool okw = (w_chk == 1) ? ok1 : bp.build_single_pass_work(quoted[i].plan, psw, qp, probe_lw_w[i], nullptr, nullptr);
+    bool okw = (w_chk == 1) ? ok1 : bp.build_single_pass_work(plans[i], psw, qp, probe_lw_w[i], nullptr, nullptr);
     probe_lw_ok[i] = ok1 && okw;
     if (ok1) {
       for (const auto& lw : probe_lw_1[i]) {
@@ -1785,9 +1813,9 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
     }
   }
 
-  for (size_t i = 0; i < quoted.size(); ++i) {
-    if (quoted[i].fused_exact_width_only) continue;
-    const OffloadPlan& pl = quoted[i].plan;
+  for (size_t i = 0; i < plans.size(); ++i) {
+    if (out.has_overlays && out.overlays[i].fused_exact_width_only) continue;
+    const OffloadPlan& pl = plans[i];
     const int eff_w = effective_width(pl.rows_per_pass, out.baked.split_rules);
     if (eff_w <= 0) continue;
     int merged_into = -1;
@@ -1795,8 +1823,14 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
     for (size_t m = 0; m < out.merged_candidates.size(); ++m) {
       const auto& mc = out.merged_candidates[m];
       const int ci = mc.canonical_index;
-      if (mc.plan.rows_per_pass != pl.rows_per_pass || mc.plan.order != pl.order ||
-          mc.plan.experts_per_layer != pl.experts_per_layer ||
+      bool res_eq = (mc.plan.layers.size() == pl.layers.size());
+      for (size_t l = 0; res_eq && l < pl.layers.size(); ++l) {
+        if (mc.plan.layers[l].dense_on_device != pl.layers[l].dense_on_device ||
+            mc.plan.layers[l].resident_experts != pl.layers[l].resident_experts) {
+          res_eq = false;
+        }
+      }
+      if (mc.plan.rows_per_pass != pl.rows_per_pass || mc.plan.order != pl.order || !res_eq ||
           mc.plan.own_row_buffers != pl.own_row_buffers || mc.has_cached_graph != raw_cached[i] ||
           !(mc.move == raw_moves[i])) {
         continue;
@@ -1930,7 +1964,7 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
     for (size_t pid = 0; pid < out.programs.size(); ++pid) {
       auto& prog = out.programs[pid];
       const auto& rep = out.merged_candidates[size_t(program_rep_merged[pid])];
-      const QuotedCandidate* qp = out.has_quoted_candidates ? &out.candidates[size_t(rep.canonical_index)] : nullptr;
+      const PlanTrafficOverlay* qp = out.has_overlays ? &out.overlays[size_t(rep.canonical_index)] : nullptr;
 
       std::vector<int> full_widths;
       for (const auto& mc : out.merged_candidates) {
@@ -2226,8 +2260,8 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
       if (status == 0) {
         // On-demand fallback for narrow straddling/direct single pass.
         PassShape ps{c_pos, r_rows, WorkPhase::decode, 0, {}};
-        const QuotedCandidate* qc =
-            prices.has_quoted_candidates ? &prices.candidates[size_t(mc.canonical_index)] : nullptr;
+        const PlanTrafficOverlay* qc =
+            prices.has_overlays ? &prices.overlays[size_t(mc.canonical_index)] : nullptr;
         const PricedTime pt = pricer.passes_time(mc.plan, std::span<const PassShape>(&ps, 1), nullptr, qc,
                                                  &scratch.pricing, mc.layer_inputs, &mc.placement_id,
                                                  &prog.class_cache);
@@ -2255,8 +2289,8 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
       } else {
         if (ev.missing.empty()) {
           PassShape ps{c_pos, r_rows, WorkPhase::decode, 0, {}};
-          const QuotedCandidate* qc =
-              prices.has_quoted_candidates ? &prices.candidates[size_t(mc.canonical_index)] : nullptr;
+          const PlanTrafficOverlay* qc =
+              prices.has_overlays ? &prices.overlays[size_t(mc.canonical_index)] : nullptr;
           const PricedTime pt = pricer.passes_time(mc.plan, std::span<const PassShape>(&ps, 1), nullptr, qc,
                                                    &scratch.pricing, mc.layer_inputs, &mc.placement_id,
                                                    &prog.class_cache);
@@ -2319,8 +2353,8 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
       continue;
     }
 
-    const QuotedCandidate* qc =
-        prices.has_quoted_candidates ? &prices.candidates[size_t(mc.canonical_index)] : nullptr;
+    const PlanTrafficOverlay* qc =
+        prices.has_overlays ? &prices.overlays[size_t(mc.canonical_index)] : nullptr;
 
     // Evaluate candidate passes:
     // - Fenced scalar (independent pass_by_pass): sum certified runs + hot decode + pre-bound tails!
@@ -2344,7 +2378,8 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
       if (can_cache_geom) {
         for (size_t gi = 0; gi < scratch.pass_geom_cache_used; ++gi) {
           const auto& cg = scratch.pass_geom_cache[gi];
-          if (cg.program_id != mc.program_id || cg.order != mc.plan.order || cg.cold_path != mc.plan.cold_path ||
+          if (cg.program_id != mc.program_id || cg.order != mc.plan.order ||
+              cg.cold_path != plan_cold_path(mc.plan) ||
               cg.own_row_buffers != mc.plan.own_row_buffers || cg.check_full_flag != check_full) {
             continue;
           }
@@ -2515,7 +2550,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
           auto& cg = scratch.pass_geom_cache[scratch.pass_geom_cache_used++];
           cg.program_id = mc.program_id;
           cg.order = mc.plan.order;
-          cg.cold_path = mc.plan.cold_path;
+          cg.cold_path = plan_cold_path(mc.plan);
           cg.own_row_buffers = mc.plan.own_row_buffers;
           cg.check_full_flag = check_full;
           cg.sampled = ev.sampled;
@@ -2768,7 +2803,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
     }
   }
 
-  return make_picked_plan(prices, win.plan, win.candidate_index, opt);
+  return make_picked_plan(prices, win.plan, win.candidate_index, opt, scratch);
 }
 
 }  // namespace flyx::plan

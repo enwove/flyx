@@ -27,7 +27,6 @@
 #include "core/interfaces/layer_work.h"
 #include "core/os/os.h"
 #include "core/plan/baked_state.h"
-#include "core/plan/candidate_source.h"
 #include "core/plan/layer_inputs.h"
 #include "core/plan/memory_table.h"
 #include "core/plan/move_cost.h"
@@ -848,8 +847,9 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
     // Extract authoritative LayerDims & FLOPs from model.layer_work.
     interfaces::LayerWorkInput qin;
     qin.layer_index = l;
-    qin.placement = plan::layer_inputs_for(plan::OffloadPlan{lr.resident_experts, 1, snap.cold_path, snap.order, false},
-                                           baked, l);
+    qin.placement = plan::layer_inputs_for(
+        plan::make_uniform_plan(n_layers, lr.dense_on_device, lr.resident_experts, 1, snap.cold_path, snap.order),
+        baked, l);
     if (qin.placement.stream_weights && !qin.placement.weight_upload_bytes) qin.placement.weight_upload_bytes = 0.0;
     if (qin.placement.weight_on_disk && !qin.placement.disk_read_bytes) qin.placement.disk_read_bytes = 0.0;
     if (qin.placement.weight_on_disk && !qin.placement.host_staging_bytes) qin.placement.host_staging_bytes = 0.0;
@@ -946,8 +946,7 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
   baked.end_candidate_id = r0_cand_id;
 
   // Legal widths derived from the engine's max_prefill_rows ceiling (no hardcoded {16..1024} cap).
-  const int engine_max_rows = plan::new_planner_max_prefill_rows(
-      dev_info.max_prefill_rows > 0 ? int(dev_info.max_prefill_rows) : 4096, ctx_max, 16, 16);
+  const int engine_max_rows = dev_info.max_prefill_rows > 0 ? int(dev_info.max_prefill_rows) : std::min(ctx_max, 32768);
   std::vector<int> legal_widths;
   for (int w = 16; w <= std::max(16, engine_max_rows); w *= 2) legal_widths.push_back(w);
   if (engine_max_rows > 16 && (legal_widths.empty() || legal_widths.back() != engine_max_rows)) {
@@ -1005,53 +1004,54 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
     }
   }
 
-  std::string enum_err;
-  const std::vector<plan::QuotedCandidate> quoted_all = plan::CandidateSource::enumerate(baked, *mem_table, &enum_err);
+  struct EnumEntry {
+    plan::OffloadPlan plan;
+    plan::PlanTrafficOverlay ov;
+    std::string candidate_id;
+    std::string quote_id;
+    bool fits = true;
+  };
+  std::vector<EnumEntry> quoted_all;
   std::vector<plan::OffloadPlan> candidates;
   nlohmann::json quotes_json = nlohmann::json::array();
-  for (const auto& qc : quoted_all) {
-    if (qc.fits) candidates.push_back(qc.plan);
+  for (const auto& [cid_key, mq] : mem_table->issued_quotes()) {
+    (void)cid_key;
+    if (mq.borrow_target.has_value()) continue;
+    EnumEntry qc;
+    qc.plan = plan::make_uniform_plan(n_layers, true, mq.gpu_experts_per_layer, mq.rows_per_pass, mq.cold_path,
+                                      mq.order, mq.rows_per_pass > baked.shared_row_buffers);
+    qc.candidate_id = mq.candidate_id;
+    qc.quote_id = mq.quote_id;
+    qc.fits = true;
+    qc.ov.evict_bytes = mq.download_bytes.value_or(0);
+    qc.ov.reload_bytes = mq.upload_bytes.value_or(0);
+    candidates.push_back(qc.plan);
     nlohmann::json ov_j = nlohmann::json::array();
-    for (const auto& ov : qc.layer_overlays) ov_j.push_back(overlay_to_json(ov));
-    uint64_t est_vram = 0, est_host = 0;
-    plan::QuoteRequest qr_q;
-    qr_q.gpu_layers = gpu_layers;
-    qr_q.gpu_experts_per_layer = qc.plan.experts_per_layer;
-    qr_q.rows_per_pass = qc.plan.rows_per_pass;
-    qr_q.order = qc.plan.order;
-    qr_q.cold_path = qc.plan.cold_path;
-    qr_q.layout = base_layout;
-    qr_q.source_layout = base_layout;
-    qr_q.kv_full_precision_rows = base_layout.strata_from;
-    qr_q.committed_sessions = 1;
-    qr_q.current_candidate_id = baked.start_candidate_id;
-    if (const auto f = mem_table->memory_needed(qr_q, dryrun_avail, nullptr); f && !f->candidates.empty()) {
-      est_vram = f->candidates.front().device_bytes + f->candidates.front().workspace_bytes +
-                 f->candidates.front().session.device_bytes;
-      est_host = f->candidates.front().pinned_ram_bytes + f->candidates.front().pageable_ram_bytes;
-    }
+    uint64_t est_vram = mq.device_bytes + mq.workspace_bytes + mq.session.device_bytes;
+    uint64_t est_host = mq.pinned_ram_bytes + mq.pageable_ram_bytes;
     quotes_json.push_back({
-        {"plan", {{"experts_per_layer", qc.plan.experts_per_layer}, {"rows_per_pass", qc.plan.rows_per_pass},
-                  {"cold_path", int(qc.plan.cold_path)}, {"order", int(qc.plan.order)},
+        {"plan", {{"experts_per_layer", mq.gpu_experts_per_layer}, {"rows_per_pass", mq.rows_per_pass},
+                  {"cold_path", int(mq.cold_path)}, {"order", int(mq.order)},
                   {"own_row_buffers", qc.plan.own_row_buffers}}},
         {"candidate_id", qc.candidate_id},
         {"quote_id", qc.quote_id},
         {"fits", qc.fits},
-        {"evict_bytes", qc.evict_bytes},
-        {"reload_bytes", qc.reload_bytes},
-        {"invalidates_graph", qc.invalidates_graph},
-        {"return_evict_bytes", qc.return_evict_bytes ? nlohmann::json(*qc.return_evict_bytes) : nlohmann::json(nullptr)},
-        {"return_reload_bytes", qc.return_reload_bytes ? nlohmann::json(*qc.return_reload_bytes) : nlohmann::json(nullptr)},
-        {"return_invalidates_graph", qc.return_invalidates_graph},
-        {"write_kv_to_host", qc.write_kv_to_host},
-        {"has_host_kv_copy", qc.has_host_kv_copy},
+        {"evict_bytes", qc.ov.evict_bytes},
+        {"reload_bytes", qc.ov.reload_bytes},
+        {"invalidates_graph", qc.ov.invalidates_graph},
+        {"return_evict_bytes", nlohmann::json(nullptr)},
+        {"return_reload_bytes", nlohmann::json(nullptr)},
+        {"return_invalidates_graph", false},
+        {"write_kv_to_host", false},
+        {"has_host_kv_copy", false},
         {"layer_overlays", std::move(ov_j)},
         {"vram_bytes", est_vram},
         {"host_ram_bytes", est_host},
     });
+    quoted_all.push_back(std::move(qc));
   }
   if (candidates.empty()) {
-    std::fprintf(stderr, "CandidateSource::enumerate produced 0 fitting candidates: %s\n", enum_err.c_str());
+    std::fprintf(stderr, "mem_table issued 0 fitting candidates\n");
     const auto dbg_bills = mem_table->issued_bills();
     const auto dbg_snap = mem_table->cached_resources();
     std::fprintf(stderr, "  diag: start_id=%s end_id=%s bills=%zu free_vram=%llu\n",
@@ -1492,9 +1492,9 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
       {9, "fused (c2048,r2)+(c8192,r2)", plan::BatchKind::fused_decode, 4, 8192, 2, {{2048, 2, 0}, {8192, 2, 1}}},
   };
 
-  auto find_quoted_for = [&](const plan::OffloadPlan& p) -> const plan::QuotedCandidate* {
+  auto find_quoted_for = [&](const plan::OffloadPlan& p) -> const plan::PlanTrafficOverlay* {
     for (const auto& qc : quoted_all) {
-      if (qc.fits && qc.plan == p) return &qc;
+      if (qc.fits && qc.plan == p) return &qc.ov;
     }
     return nullptr;
   };
@@ -1524,8 +1524,10 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
     const auto& u_moves = (u.batch == plan::BatchKind::fused_decode) ? moves_fused : moves_single;
     if (hit) {
       const auto& cp = *res.picked.plan;
-      chosen_j = {{"experts_per_layer", cp.experts_per_layer}, {"rows_per_pass", cp.rows_per_pass},
-                  {"cold_path", int(cp.cold_path)}, {"order", int(cp.order)},
+      chosen_j = {{"experts_per_layer", plan::plan_min_resident_experts(cp)},
+                  {"rows_per_pass", cp.rows_per_pass},
+                  {"cold_path", int(plan::plan_cold_path(cp))},
+                  {"order", int(cp.order)},
                   {"own_row_buffers", cp.own_row_buffers}};
       // Use the winner breakdown and runner-up directly from pick_offload_plan's PickScratch
       // (zero redundant full-pass price_detailed re-expansion in plain_mode!).
@@ -1551,8 +1553,10 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
             *res.prices, key, u_si, cp, exact_tot, scratch.winner_split, scratch.evaluated);
         ru_reason = ru.reason;
         if (ru.found) {
-          ru_j = {{"experts_per_layer", ru.plan.experts_per_layer}, {"rows_per_pass", ru.plan.rows_per_pass},
-                  {"cold_path", int(ru.plan.cold_path)}, {"order", int(ru.plan.order)}};
+          ru_j = {{"experts_per_layer", plan::plan_min_resident_experts(ru.plan)},
+                  {"rows_per_pass", ru.plan.rows_per_pass},
+                  {"cold_path", int(plan::plan_cold_path(ru.plan))},
+                  {"order", int(ru.plan.order)}};
           ru_lo = ru_hi = ru.total_ms;
         }
       }
@@ -1563,7 +1567,7 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
     for (const auto& ev : scratch.evaluated) {
       if (ev.ok) ++n_priced_ok;
       if (ev.plan) {
-        const int cpi = int(ev.plan->cold_path);
+        const int cpi = int(plan::plan_cold_path(*ev.plan));
         if (cpi >= 0 && cpi < 3) {
           if (ev.ok) ++cp_priced[cpi];
           else ++cp_unpriced[cpi];
@@ -1871,7 +1875,7 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
         {"fused_stay_candidates", [&]() {
            size_t c = 0;
            if (snap_tbl->fused) {
-             for (const auto& v : snap_tbl->fused->fused_stay_by_rows) c += v.size();
+             for (const auto& v : snap_tbl->fused->fused_unchanged_by_rows) c += v.size();
            }
            return int(c);
          }()},
@@ -2094,15 +2098,18 @@ int main(int argc, char** argv) {
     const plan::QuoteRequest qreq = make_shadow_quote_request(snap, strata_from);
     std::string qerr;
     if (mem_table.memory_needed(qreq, make_shadow_available_memory(snap), &qerr).has_value()) {
-      std::string enum_err;
-      for (const auto& qc : plan::CandidateSource::enumerate(baked, mem_table, &enum_err)) {
-        if (qc.fits) candidates.push_back(qc.plan);
+      for (const auto& [cid_key, mq] : mem_table.issued_quotes()) {
+        (void)cid_key;
+        if (!mq.borrow_target.has_value()) {
+          candidates.push_back(plan::make_uniform_plan(n_layers, true, mq.gpu_experts_per_layer, mq.rows_per_pass,
+                                                       mq.cold_path, mq.order, false));
+        }
       }
     }
   }
   if (candidates.empty()) {
-    candidates.push_back(plan::OffloadPlan{std::max(0, gpu_experts), baked.shared_row_buffers,
-                                           snap.cold_path, snap.order, false});
+    candidates.push_back(plan::make_uniform_plan(n_layers, true, std::max(0, gpu_experts), baked.shared_row_buffers,
+                                                 snap.cold_path, snap.order, false));
   }
   int w_max = std::max(1, baked.shared_row_buffers);
   for (const auto& c : candidates) w_max = std::max(w_max, c.rows_per_pass);

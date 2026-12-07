@@ -20,7 +20,6 @@
 #include "core/exec/startup_measurement.h"
 #include "core/interfaces/layer_work.h"
 #include "core/plan/baked_state.h"
-#include "core/plan/candidate_source.h"
 #include "core/plan/memory_table.h"
 #include "core/plan/move_cost.h"
 #include "core/plan/offload_plan.h"
@@ -153,7 +152,11 @@ plan::LayerTrafficOverlay overlay_from_json(const nlohmann::json& j) {
 }
 
 struct QuoteEntry {
-  plan::QuotedCandidate qc;
+  plan::OffloadPlan plan;
+  plan::PlanTrafficOverlay ov;
+  std::string candidate_id;
+  std::string quote_id;
+  bool fits = true;
   uint64_t vram_bytes = 0;
   uint64_t host_ram_bytes = 0;
 };
@@ -251,30 +254,29 @@ int run_cli(const std::string& facts_path, const std::string& out_path) {
     }
   }
 
+  const int baked_n_layers = std::max(1, int(baked.layer_static.size()));
   std::vector<QuoteEntry> quotes;
   for (const auto& qj : facts.at("quotes")) {
     QuoteEntry qe;
     const auto& pj = qj.at("plan");
-    qe.qc.plan.experts_per_layer = pj.at("experts_per_layer").get<int>();
-    qe.qc.plan.rows_per_pass = pj.at("rows_per_pass").get<int>();
-    qe.qc.plan.cold_path = static_cast<interfaces::ColdExpertPath>(pj.at("cold_path").get<int>());
-    qe.qc.plan.order = static_cast<interfaces::PrefillOrder>(pj.at("order").get<int>());
-    qe.qc.plan.own_row_buffers = pj.value("own_row_buffers", false);
-    qe.qc.candidate_id = qj.value("candidate_id", "");
-    qe.qc.quote_id = qj.value("quote_id", "");
-    qe.qc.fits = qj.value("fits", true);
-    qe.qc.evict_bytes = qj.value("evict_bytes", uint64_t(0));
-    qe.qc.reload_bytes = qj.value("reload_bytes", uint64_t(0));
-    qe.qc.invalidates_graph = qj.value("invalidates_graph", false);
+    qe.plan = plan::make_uniform_plan(
+        baked_n_layers, true, pj.at("experts_per_layer").get<int>(), pj.at("rows_per_pass").get<int>(),
+        static_cast<interfaces::ColdExpertPath>(pj.at("cold_path").get<int>()),
+        static_cast<interfaces::PrefillOrder>(pj.at("order").get<int>()),
+        pj.value("own_row_buffers", false));
+    qe.candidate_id = qj.value("candidate_id", "");
+    qe.quote_id = qj.value("quote_id", "");
+    qe.fits = qj.value("fits", true);
+    qe.ov.evict_bytes = qj.value("evict_bytes", uint64_t(0));
+    qe.ov.reload_bytes = qj.value("reload_bytes", uint64_t(0));
+    qe.ov.invalidates_graph = qj.value("invalidates_graph", false);
     if (qj.contains("return_evict_bytes") && !qj["return_evict_bytes"].is_null())
-      qe.qc.return_evict_bytes = qj["return_evict_bytes"].get<uint64_t>();
+      qe.ov.return_evict_bytes = qj["return_evict_bytes"].get<uint64_t>();
     if (qj.contains("return_reload_bytes") && !qj["return_reload_bytes"].is_null())
-      qe.qc.return_reload_bytes = qj["return_reload_bytes"].get<uint64_t>();
-    qe.qc.return_invalidates_graph = qj.value("return_invalidates_graph", false);
-    qe.qc.write_kv_to_host = qj.value("write_kv_to_host", false);
-    qe.qc.has_host_kv_copy = qj.value("has_host_kv_copy", false);
+      qe.ov.return_reload_bytes = qj["return_reload_bytes"].get<uint64_t>();
+    qe.ov.return_invalidates_graph = qj.value("return_invalidates_graph", false);
     if (qj.contains("layer_overlays")) {
-      for (const auto& oj : qj["layer_overlays"]) qe.qc.layer_overlays.push_back(overlay_from_json(oj));
+      for (const auto& oj : qj["layer_overlays"]) qe.ov.layer_overlays.push_back(overlay_from_json(oj));
     }
     qe.vram_bytes = qj.value("vram_bytes", uint64_t(0));
     qe.host_ram_bytes = qj.value("host_ram_bytes", uint64_t(0));
@@ -283,7 +285,7 @@ int run_cli(const std::string& facts_path, const std::string& out_path) {
 
   auto find_exact_quote = [&](const plan::OffloadPlan& p) -> const QuoteEntry* {
     for (const auto& q : quotes) {
-      if (q.qc.plan == p) return &q;
+      if (q.plan == p) return &q;
     }
     return nullptr;
   };
@@ -314,13 +316,13 @@ int run_cli(const std::string& facts_path, const std::string& out_path) {
       -> const QuoteEntry* {
     const QuoteEntry* best = nullptr;
     for (const auto& q : quotes) {
-      if (q.qc.plan.rows_per_pass == w && q.qc.plan.cold_path == cp && q.qc.plan.order == ord) {
-        if (!best || q.qc.plan.experts_per_layer > best->qc.plan.experts_per_layer) best = &q;
+      if (q.plan.rows_per_pass == w && plan::plan_cold_path(q.plan) == cp && q.plan.order == ord) {
+        if (!best || plan::plan_min_resident_experts(q.plan) > plan::plan_min_resident_experts(best->plan)) best = &q;
       }
     }
     if (!best) {
       for (const auto& q : quotes) {
-        if (q.qc.plan.rows_per_pass == w) return &q;
+        if (q.plan.rows_per_pass == w) return &q;
       }
     }
     return best ? best : (quotes.empty() ? nullptr : &quotes.front());
@@ -338,13 +340,13 @@ int run_cli(const std::string& facts_path, const std::string& out_path) {
 
   auto uniform_fits_vram = [&](int e, int w, interfaces::ColdExpertPath cp, interfaces::PrefillOrder ord,
                                bool own_rb) -> bool {
-    const plan::OffloadPlan p{e, w, cp, ord, own_rb};
+    const plan::OffloadPlan p = plan::make_uniform_plan(n_layers, true, e, w, cp, ord, own_rb);
     if (const auto* exact = find_exact_quote(p)) {
-      return exact->qc.fits;
+      return exact->fits;
     }
     const auto* tpl = template_quote_for(w, cp, ord);
     if (!tpl) return false;
-    const uint64_t tpl_exp_vram = total_expert_vram_for_uniform(tpl->qc.plan.experts_per_layer);
+    const uint64_t tpl_exp_vram = total_expert_vram_for_uniform(plan::plan_min_resident_experts(tpl->plan));
     const int64_t delta_exp = int64_t(total_expert_vram_for_uniform(e)) - int64_t(tpl_exp_vram);
     const int64_t est_vram = int64_t(tpl->vram_bytes) + delta_exp;
     return est_vram >= 0 && uint64_t(est_vram) <= vram_budget;
@@ -354,21 +356,20 @@ int run_cli(const std::string& facts_path, const std::string& out_path) {
       facts.value("residency_unit_bytes", double(std::max<uint64_t>(one_layer_one_expert_bytes, 4096) *
                                                  std::max(1, n_moe_layers)));
 
-  auto make_offgrid_quote = [&](const plan::OffloadPlan& p) -> plan::QuotedCandidate {
-    plan::QuotedCandidate qc;
-    if (const auto* tpl = template_quote_for(p.rows_per_pass, p.cold_path, p.order)) {
-      qc = tpl->qc;
+  auto make_offgrid_quote = [&](const plan::OffloadPlan& p) -> plan::PlanTrafficOverlay {
+    plan::PlanTrafficOverlay qc;
+    if (const auto* tpl = template_quote_for(p.rows_per_pass, plan::plan_cold_path(p), p.order)) {
+      qc = tpl->ov;
     }
-    qc.plan = p;
-    qc.fits = true;
     qc.evict_bytes = 0;
     qc.reload_bytes = 0;
     qc.return_evict_bytes = 0;
     qc.return_reload_bytes = 0;
-    if (n_moe_layers > 0 && p.experts_per_layer != r0_experts) {
-      const uint64_t cur_exp_v = total_expert_vram_for_uniform(p.experts_per_layer);
+    const int pe = plan::plan_min_resident_experts(p);
+    if (n_moe_layers > 0 && pe != r0_experts) {
+      const uint64_t cur_exp_v = total_expert_vram_for_uniform(pe);
       const uint64_t min_unit = uint64_t(std::max(4096.0, expert_move_granularity));
-      if (p.experts_per_layer < r0_experts) {
+      if (pe < r0_experts) {
         const uint64_t moved = (r0_exp_vram > cur_exp_v) ? (r0_exp_vram - cur_exp_v) : 0;
         const uint64_t aligned = std::max(min_unit, moved);
         qc.evict_bytes = aligned;
@@ -455,11 +456,10 @@ int run_cli(const std::string& facts_path, const std::string& out_path) {
     plan::OffloadPlan our_plan;
     if (our_hit) {
       const auto& cj = uj.at("chosen");
-      our_plan.experts_per_layer = cj.at("experts_per_layer").get<int>();
-      our_plan.rows_per_pass = cj.at("rows_per_pass").get<int>();
-      our_plan.cold_path = static_cast<interfaces::ColdExpertPath>(cj.at("cold_path").get<int>());
-      our_plan.order = static_cast<interfaces::PrefillOrder>(cj.at("order").get<int>());
-      our_plan.own_row_buffers = cj.value("own_row_buffers", false);
+      our_plan = plan::make_uniform_plan(
+          n_layers, true, cj.at("experts_per_layer").get<int>(), cj.at("rows_per_pass").get<int>(),
+          static_cast<interfaces::ColdExpertPath>(cj.at("cold_path").get<int>()),
+          static_cast<interfaces::PrefillOrder>(cj.at("order").get<int>()), cj.value("own_row_buffers", false));
     }
 
     // 1. Exhaustive uniform search: e in [0..max_experts_any] step 1 x legal widths x cold_paths x orders.
@@ -483,10 +483,10 @@ int run_cli(const std::string& facts_path, const std::string& out_path) {
         for (const auto cp : cps) {
           for (const auto ord : ords) {
             if (!uniform_fits_vram(e, w, cp, ord, own_rb)) continue;
-            const plan::OffloadPlan cand{e, w, cp, ord, own_rb};
+            const plan::OffloadPlan cand = plan::make_uniform_plan(n_layers, true, e, w, cp, ord, own_rb);
             const QuoteEntry* exact_q = find_exact_quote(cand);
-            plan::QuotedCandidate offgrid_q;
-            const plan::QuotedCandidate* use_q = exact_q ? &exact_q->qc : nullptr;
+            plan::PlanTrafficOverlay offgrid_q;
+            const plan::PlanTrafficOverlay* use_q = exact_q ? &exact_q->ov : nullptr;
             if (!use_q) {
               offgrid_q = make_offgrid_quote(cand);
               use_q = &offgrid_q;
@@ -514,21 +514,21 @@ int run_cli(const std::string& facts_path, const std::string& out_path) {
     // 2. Per-layer greedy refinement from uniform optimum (MoE layers only).
     SearchChoice greedy_best = uniform_best;
     int64_t greedy_space = 0;
-    if (uniform_best.ok && n_moe_layers > 1 && max_experts_any > 0 &&
-        uniform_best.plan.experts_per_layer < max_experts_any) {
+    const int unif_e = plan::plan_min_resident_experts(uniform_best.plan);
+    if (uniform_best.ok && n_moe_layers > 1 && max_experts_any > 0 && unif_e < max_experts_any) {
       plan::BakedState mut_baked = baked;
       std::vector<int> cur_exp(size_t(n_layers), 0);
       for (int l = 0; l < n_layers; ++l) {
-        cur_exp[size_t(l)] = std::min(uniform_best.plan.experts_per_layer, baked.layer_static[size_t(l)].experts);
+        cur_exp[size_t(l)] = std::min(unif_e, baked.layer_static[size_t(l)].experts);
       }
       const QuoteEntry* base_q = find_exact_quote(uniform_best.plan);
-      plan::QuotedCandidate base_offgrid = base_q ? base_q->qc : make_offgrid_quote(uniform_best.plan);
+      plan::PlanTrafficOverlay base_offgrid = base_q ? base_q->ov : make_offgrid_quote(uniform_best.plan);
       const uint64_t base_tpl_vram = base_q ? base_q->vram_bytes : r0_vram_used;
-      const uint64_t base_exp_vram = total_expert_vram_for_uniform(uniform_best.plan.experts_per_layer);
+      const uint64_t base_exp_vram = total_expert_vram_for_uniform(unif_e);
 
       auto eval_per_layer = [&](const std::vector<int>& per_l, double* out_tot, double* out_mo, double* out_pa,
                                 double* out_mb) -> bool {
-        plan::QuotedCandidate q_custom = base_offgrid;
+        plan::PlanTrafficOverlay q_custom = base_offgrid;
         uint64_t cur_exp_vram = 0;
         for (int l = 0; l < n_layers; ++l) {
           const int ne = baked.layer_static[size_t(l)].experts;
@@ -622,22 +622,27 @@ int run_cli(const std::string& facts_path, const std::string& out_path) {
     } else if (our_noise > 0.0 && gap_greedy_ms <= our_noise + 1e-9) {
       why = "within measurement noise width (" + std::to_string(our_noise) + " ms)";
     } else if (!uniform_best.from_exact_quote) {
-      why = "intermediate uniform expert count e=" + std::to_string(uniform_best.plan.experts_per_layer) +
+      why = "intermediate uniform expert count e=" +
+            std::to_string(plan::plan_min_resident_experts(uniform_best.plan)) +
             " not in discrete L2 candidate grid";
-    } else if (our_plan != uniform_best.plan) {
+    } else if (!plan::same_plan_layout(our_plan, uniform_best.plan)) {
       why = "cell-corner minimax chose conservative plan across cell bounds vs exact-point evaluation";
     } else {
       why = "per-layer non-uniform refinement beats uniform optimum";
     }
 
+    const int our_e = plan::plan_min_resident_experts(our_plan);
+    const auto our_cp = plan::plan_cold_path(our_plan);
+    const int opt_e = plan::plan_min_resident_experts(uniform_best.plan);
+    const auto opt_cp = plan::plan_cold_path(uniform_best.plan);
     std::printf(
         "  U%d %-22s | N_unif=%4lld N_greedy=%4lld | ours=(e=%d,w=%d,%s,%s) %.4fms (%.3f+%.3f+%.3f) | "
         "opt_unif=(e=%d,w=%d,%s,%s) %.4fms (%.3f+%.3f+%.3f) | opt_perL=%.4fms | gap=%.4fms (%.3f%%) | %s\n",
         unit_idx, label.c_str(), static_cast<long long>(space_size), static_cast<long long>(greedy_space),
-        our_plan.experts_per_layer, our_plan.rows_per_pass, cold_path_name(our_plan.cold_path).c_str(),
+        our_e, our_plan.rows_per_pass, cold_path_name(our_cp).c_str(),
         order_name(our_plan.order).c_str(), our_total, our_move_out, our_pass, our_move_back,
-        uniform_best.plan.experts_per_layer, uniform_best.plan.rows_per_pass,
-        cold_path_name(uniform_best.plan.cold_path).c_str(), order_name(uniform_best.plan.order).c_str(),
+        opt_e, uniform_best.plan.rows_per_pass,
+        cold_path_name(opt_cp).c_str(), order_name(uniform_best.plan.order).c_str(),
         uniform_best.total_ms, uniform_best.move_out_ms, uniform_best.pass_ms, uniform_best.move_back_ms,
         greedy_best.total_ms, gap_greedy_ms, gap_greedy_pct, why.c_str());
 
@@ -652,16 +657,16 @@ int run_cli(const std::string& facts_path, const std::string& out_path) {
         {"our_pass_ms", our_pass},
         {"our_move_back_ms", our_move_back},
         {"our_noise_ms", our_noise},
-        {"our_plan", {{"e", our_plan.experts_per_layer}, {"w", our_plan.rows_per_pass},
-                      {"cold_path", cold_path_name(our_plan.cold_path)}, {"order", order_name(our_plan.order)}}},
+        {"our_plan", {{"e", our_e}, {"w", our_plan.rows_per_pass},
+                      {"cold_path", cold_path_name(our_cp)}, {"order", order_name(our_plan.order)}}},
         {"uniform_opt_ok", uniform_best.ok},
         {"uniform_opt_total_ms", uniform_best.total_ms},
         {"uniform_opt_noise_ms", uniform_best.noise_ms},
         {"uniform_opt_move_out_ms", uniform_best.move_out_ms},
         {"uniform_opt_pass_ms", uniform_best.pass_ms},
         {"uniform_opt_move_back_ms", uniform_best.move_back_ms},
-        {"uniform_opt_plan", {{"e", uniform_best.plan.experts_per_layer}, {"w", uniform_best.plan.rows_per_pass},
-                              {"cold_path", cold_path_name(uniform_best.plan.cold_path)},
+        {"uniform_opt_plan", {{"e", opt_e}, {"w", uniform_best.plan.rows_per_pass},
+                              {"cold_path", cold_path_name(opt_cp)},
                               {"order", order_name(uniform_best.plan.order)},
                               {"exact_quote", uniform_best.from_exact_quote}}},
         {"greedy_opt_total_ms", greedy_best.total_ms},

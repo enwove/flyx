@@ -300,10 +300,10 @@ void real_load_trace_success_and_off() {
         saw_table_built = true;
       } else if (t == "lookup") {
         saw_lookup = true;
-      } else if (t == "choose_residency") {
+      } else if (t == "decode_layout") {
         saw_residency = true;
         check(!j.at("seam").get<std::string>().empty(), "residency: seam filled");
-        check(!j.at("note").get<std::string>().empty(), "residency: note filled");
+        check(j.at("ok").get<bool>(), "residency: ok true");
         check(j.at("n_layers").get<int>() == 1, "residency: n_layers filled from real model");
         check(j.at("layers").is_array() && j.at("layers").size() == 1, "residency: layers filled");
         check(j.contains("first_load"), "residency: first_load filled");
@@ -336,7 +336,7 @@ void real_load_trace_success_and_off() {
     }
     check(lines == 6 && saw_table_built && saw_lookup && saw_residency && saw_admission && saw_placement &&
               saw_load_cap && !saw_refusal,
-          "plan trace ON: real Engine::load emits table_built, lookup, choose_residency, load_admission, "
+          "plan trace ON: real Engine::load emits table_built, lookup, decode_layout, load_admission, "
           "opened_placement, load_capabilities");
   }
 
@@ -669,11 +669,9 @@ void real_load_trace_success_and_off() {
 
     // Verify own_row_buffers=true temporary prefill plans are lowered fresh (not leaked in engine cache, Item 1).
     {
-      plan::OffloadPlan temp_p;
-      temp_p.experts_per_layer = 0;
-      temp_p.rows_per_pass = 64;
-      temp_p.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
-      temp_p.order = interfaces::PrefillOrder::pass_by_pass;
+      plan::OffloadPlan temp_p =
+          plan::make_uniform_plan(1, true, 0, 64, interfaces::ColdExpertPath::gpu_reads_ram,
+                                  interfaces::PrefillOrder::pass_by_pass);
       temp_p.own_row_buffers = true;
       std::string low_err;
       flyx_plan* h1 = e.step4_get_or_lower_prefill_plan(temp_p, 64, &low_err);
@@ -1170,13 +1168,14 @@ void test_post_open_filter_and_trace_provenance() {
           check(!prices->candidates.empty(),
                 std::string("post-open filter (") + sc.name + "): non-empty candidates");
           for (const auto& qc : prices->candidates) {
-            check(qc.plan.order == interfaces::PrefillOrder::pass_by_pass,
+            check(qc.order == interfaces::PrefillOrder::pass_by_pass,
                   std::string("post-open filter (") + sc.name + "): candidate order == pass_by_pass only");
-            check(qc.plan.cold_path == sc.expected_cp,
+            check(plan::plan_cold_path(qc) == sc.expected_cp,
                   std::string("post-open filter (") + sc.name + "): candidate cold_path == opened_cold_path only");
           }
           for (const auto& mc : prices->merged_candidates) {
-            check(mc.plan.order == interfaces::PrefillOrder::pass_by_pass && mc.plan.cold_path == sc.expected_cp,
+            check(mc.plan.order == interfaces::PrefillOrder::pass_by_pass &&
+                      plan::plan_cold_path(mc.plan) == sc.expected_cp,
                   std::string("post-open filter (") + sc.name + "): merged candidate matches {pass_by_pass, opened}");
           }
         }

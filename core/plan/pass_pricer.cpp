@@ -6,8 +6,8 @@
 #include <cmath>
 #include <string>
 
-#include "core/plan/candidate_source.h"
 #include "core/plan/layer_inputs.h"
+#include "core/plan/memory_table.h"
 #include "core/plan/stage_schedule.h"
 
 namespace flyx::plan {
@@ -15,12 +15,8 @@ namespace flyx::plan {
 namespace {
 
 void overlay_l2_layer_bytes(const OffloadPlan& plan, const BakedState& baked, int layer,
-                            const QuotedCandidate* quote, interfaces::LayerPlacementInput* in) {
+                            const PlanTrafficOverlay* quote, interfaces::LayerPlacementInput* in) {
   if (!in) return;
-  // Thread ONE request-bound QuotedCandidate's exact per-layer overlay
-  // directly (including per-layer write_kv_to_host, streaming bytes, and
-  // memory class): NEVER re-merge by experts_per_layer alone, NEVER blanket
-  // write_kv_to_host across all layers.
   if (quote != nullptr) {
     bool found_layer = false;
     for (const auto& ov : quote->layer_overlays) {
@@ -40,7 +36,8 @@ void overlay_l2_layer_bytes(const OffloadPlan& plan, const BakedState& baked, in
               else in->cold_expert_indices.push_back(e);
             }
             const bool layer_off_device =
-                !baked.residency_for(layer).dense_on_device;
+                size_t(layer) < plan.layers.size() ? !plan.layers[size_t(layer)].dense_on_device
+                                                   : !baked.residency_for(layer).dense_on_device;
             in->stream_weights = layer_off_device || resident < experts;
           }
         }
@@ -56,14 +53,14 @@ void overlay_l2_layer_bytes(const OffloadPlan& plan, const BakedState& baked, in
       }
     }
     if (found_layer) return;
-    // Layer absent from quote->layer_overlays: keep layer_inputs_for's base
-    // write_kv_to_host (false unless baked layer_static set it), and fall
-    // through only for streaming weight-upload default on dense_on_device MoE.
     if (!in->stream_weights) return;
   } else {
     if (!in->stream_weights) return;
+    const int plan_exp = (layer >= 0 && size_t(layer) < plan.layers.size())
+                             ? plan.layers[size_t(layer)].resident_experts
+                             : 0;
     for (const auto& q : baked.layer_upload_quotes) {
-      if (q.experts_per_layer == plan.experts_per_layer && q.layer == layer) {
+      if (q.resident_experts == plan_exp && q.layer == layer) {
         in->weight_on_disk = q.weight_on_disk;
         in->weight_pageable_host = q.weight_pageable_host;
         in->weight_upload_bytes = q.weight_upload_bytes;
@@ -81,8 +78,10 @@ void overlay_l2_layer_bytes(const OffloadPlan& plan, const BakedState& baked, in
     in->disk_read_bytes = st.disk_read_bytes;
     return;
   }
-  const LayerResidency res = baked.residency_for(layer);
-  if (res.dense_on_device && st.experts > 0) {
+  const bool layer_dense = (layer >= 0 && size_t(layer) < plan.layers.size())
+                               ? plan.layers[size_t(layer)].dense_on_device
+                               : baked.residency_for(layer).dense_on_device;
+  if (layer_dense && st.experts > 0) {
     in->weight_upload_bytes = 0.0;
   }
 }
@@ -473,13 +472,13 @@ void PassPricer::record_expert_touch(int layer, int resident_experts, const Expe
 }
 
 interfaces::LayerPlacementInput PassPricer::resolved_layer_input(const OffloadPlan& plan, int layer,
-                                                                 const QuotedCandidate* quote) const {
+                                                                 const PlanTrafficOverlay* quote) const {
   interfaces::LayerPlacementInput input = layer_inputs_for(plan, *baked_, layer);
   overlay_l2_layer_bytes(plan, *baked_, layer, quote, &input);
   return input;
 }
 
-void PassPricer::collect_branch_points(const OffloadPlan& plan, const QuotedCandidate* quote, int rows_max,
+void PassPricer::collect_branch_points(const OffloadPlan& plan, const PlanTrafficOverlay* quote, int rows_max,
                                        int64_t ctx_max, std::vector<int>& row_edges,
                                        std::vector<int64_t>& ctx_edges) const {
   if (!branch_points_fn_ || !baked_) return;
@@ -497,7 +496,7 @@ void PassPricer::collect_branch_points(const OffloadPlan& plan, const QuotedCand
 }
 
 bool PassPricer::build_single_pass_work(const OffloadPlan& plan, const PassShape& shape,
-                                        const QuotedCandidate* quote,
+                                        const PlanTrafficOverlay* quote,
                                         std::vector<interfaces::LayerWork>& out_layers,
                                         std::vector<interfaces::WorkStage>* stage_pool, std::string* err) const {
   const int layers = baked_->layer_count();
@@ -563,7 +562,7 @@ bool PassPricer::build_single_pass_work(const OffloadPlan& plan, const PassShape
 }
 
 bool PassPricer::build_passes_work(const OffloadPlan& plan, std::span<const PassShape> passes,
-                                   const QuotedCandidate* quote,
+                                   const PlanTrafficOverlay* quote,
                                    std::vector<std::vector<interfaces::LayerWork>>& out, std::string* err) const {
   out.clear();
   if (passes.empty()) {
@@ -780,7 +779,7 @@ bool PassPricer::build_cached_program_layout(const OffloadPlan& plan,
 }
 
 PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const PassShape> passes,
-                                   std::vector<StageTimeBound>* bounds_out, const QuotedCandidate* quote,
+                                   std::vector<StageTimeBound>* bounds_out, const PlanTrafficOverlay* quote,
                                    PassPricerScratch* scratch,
                                    std::span<const interfaces::LayerPlacementInput> precomputed_inputs,
                                    const std::string* precomputed_pkey,
@@ -1770,12 +1769,12 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
 }
 
 PricedTime PassPricer::pass_time(const OffloadPlan& plan, const PassShape& shape,
-                                 std::vector<StageTimeBound>* bounds_out, const QuotedCandidate* quote) const {
+                                 std::vector<StageTimeBound>* bounds_out, const PlanTrafficOverlay* quote) const {
   return passes_time(plan, std::span<const PassShape>(&shape, 1), bounds_out, quote);
 }
 
 PassAffineProbe PassPricer::probe_single_pass_affine(
-    const OffloadPlan& plan, const PassShape& shape, const QuotedCandidate* quote,
+    const OffloadPlan& plan, const PassShape& shape, const PlanTrafficOverlay* quote,
     PassPricerScratch& sc, std::span<const interfaces::LayerPlacementInput> precomputed_inputs,
     const std::string* precomputed_pkey) const {
   PassAffineProbe out;

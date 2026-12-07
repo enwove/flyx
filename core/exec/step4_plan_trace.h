@@ -163,6 +163,18 @@ struct UnitTraceRecord {
   std::vector<ExecutorPassOutcome> pass_outcomes;
   std::vector<RouterTraceEntry> router_observations;
 
+  // Section 3 dual solve, gap record, and transfer/compute balance fields.
+  std::optional<plan::OffloadPlan> optimal_plan;
+  double optimal_total_ms = 0.0;
+  bool has_gap = false;
+  double gap_ms = 0.0;
+  std::vector<std::string> missing_actions;
+  int w_star = 0;
+  int picked_width_balance = 0;  // 0=none, 1=at_w_star, 2=past_w_star, -1=below_w_star
+  double balance_compute_saved_ms = 0.0;
+  double balance_extra_return_ms = 0.0;
+  std::vector<plan::GeneratedLayoutTrace> generated_layouts;
+
   bool needs_rebuild = false;
   std::string refusal_reason;
 };

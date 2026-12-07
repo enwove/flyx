@@ -1995,11 +1995,9 @@ std::optional<ObservedP7State> read_observed_p7_candidate(
   state.gpu_layers = obs_layers;
   state.candidate.present = true;
   state.candidate.device_bytes = mi.weights;
-  state.candidate.placement.experts_per_layer = obs_experts;
-  state.candidate.placement.rows_per_pass = obs_rows;
-  state.candidate.placement.order = obs_order;
-  state.candidate.placement.cold_path = obs_cold;
-  state.candidate.placement.own_row_buffers = own_row_buffers;
+  state.candidate.placement =
+      plan::make_uniform_plan(std::max(1, obs_layers), obs_layers > 0, obs_experts, obs_rows, obs_cold,
+                              obs_order, own_row_buffers);
   state.candidate.candidate_id = plan::format_candidate_id(
       obs_layers, obs_experts, obs_layout.device_positions, obs_layout.copy_host,
       obs_layout.strata_from, obs_order, obs_cold, borrow_target, obs_rows);
@@ -2012,9 +2010,11 @@ bool observed_candidate_matches(const ObservedP7State& obs, int expected_layers,
                                 const flyx_seq_layout& expected_layout, const std::vector<int32_t>& expected_dev_pos,
                                 const std::vector<int32_t>& expected_copy_host) {
   if (!obs.candidate.present) return false;
-  if (obs.gpu_layers != expected_layers || obs.candidate.placement.experts_per_layer != expected_experts ||
+  if (obs.gpu_layers != expected_layers ||
+      plan::plan_min_resident_experts(obs.candidate.placement) != expected_experts ||
       (expected_rows > 0 && obs.candidate.placement.rows_per_pass != expected_rows) ||
-      obs.candidate.placement.order != expected_order || obs.candidate.placement.cold_path != expected_cold ||
+      obs.candidate.placement.order != expected_order ||
+      plan::plan_cold_path(obs.candidate.placement) != expected_cold ||
       obs_layout.device_positions != expected_layout.device_positions ||
       obs_layout.copy_host != expected_layout.copy_host ||
       obs_layout.strata_from != expected_layout.strata_from) {
@@ -2148,7 +2148,7 @@ plan::MemoryTable::ObservedCandidateSizing Engine::new_planner_observe_post_open
       if (api_->memory(bm_, &mi) == 0) {
         plan::MemoryTable::MainModelMemory m;
         m.device_bytes = mi.weights;
-        if (rq.gpu_experts_per_layer != new_planner_.active.placement.experts_per_layer) {
+        if (rq.gpu_experts_per_layer != plan::plan_min_resident_experts(new_planner_.active.placement)) {
           if (const auto pw = plan_weights_at(rq.gpu_experts_per_layer)) m.device_bytes = pw->first;
         }
         *out_main = std::move(m);
@@ -2299,12 +2299,12 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
     if (picked.outward_quote) picked_outward_quote = *picked.outward_quote;
     out.picked_plan = *picked.plan;
 
-    if (target.gpu_experts_per_layer >= 0 &&
-        target.gpu_experts_per_layer != table_picked_plan->experts_per_layer) {
+    const int picked_exp = plan::plan_min_resident_experts(*table_picked_plan);
+    const auto picked_cold = plan::plan_cold_path(*table_picked_plan);
+    if (target.gpu_experts_per_layer >= 0 && target.gpu_experts_per_layer != picked_exp) {
       return reject("conflicting target override: gpu_experts_per_layer=" +
                     std::to_string(target.gpu_experts_per_layer) +
-                    " conflicts with picked PlanPrices experts_per_layer=" +
-                    std::to_string(table_picked_plan->experts_per_layer));
+                    " conflicts with picked PlanPrices experts=" + std::to_string(picked_exp));
     }
     if (target.rows_per_pass > 0 && target.rows_per_pass != table_picked_plan->rows_per_pass) {
       return reject("conflicting target override: rows_per_pass=" + std::to_string(target.rows_per_pass) +
@@ -2314,7 +2314,7 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
     if (target.has_order && target.order != table_picked_plan->order) {
       return reject("conflicting target override: order conflicts with picked PlanPrices plan");
     }
-    if (target.has_cold_path && target.cold_path != table_picked_plan->cold_path) {
+    if (target.has_cold_path && target.cold_path != picked_cold) {
       return reject("conflicting target override: cold_path conflicts with picked PlanPrices plan");
     }
     if (target.own_row_buffers && !table_picked_plan->own_row_buffers) {
@@ -2323,8 +2323,9 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
     if (!target.layer_residency.empty()) {
       for (size_t l = 0; l < target.layer_residency.size(); ++l) {
         if (l < new_planner_.layer_meta.size() && new_planner_.layer_meta[l].n_experts > 0) {
-          const int exp_e =
-              std::clamp(table_picked_plan->experts_per_layer, 0, new_planner_.layer_meta[l].n_experts);
+          const int layer_e = (l < table_picked_plan->layers.size()) ? table_picked_plan->layers[l].resident_experts
+                                                                     : picked_exp;
+          const int exp_e = std::clamp(layer_e, 0, new_planner_.layer_meta[l].n_experts);
           if (target.layer_residency[l].resident_experts != exp_e) {
             return reject("conflicting target override: layer_residency experts conflict with picked PlanPrices plan");
           }
@@ -2334,7 +2335,7 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
   }
 
   const int cur_layers = new_planner_.gpu_layers;
-  const int cur_experts = new_planner_.active.placement.experts_per_layer;
+  const int cur_experts = plan::plan_min_resident_experts(new_planner_.active.placement);
   const int cur_rows = prefill_chunk_ > 0 ? prefill_chunk_ : new_planner_.active.placement.rows_per_pass;
   const uint64_t cur_ws = workspace_at_.count(cur_rows) ? workspace_at_.at(cur_rows) : budget_.workspace.bytes();
 
@@ -2372,9 +2373,10 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
   rebind_p7_layout_ptrs(&dest_layout, dest_dev_pos, dest_copy_host);
 
   const int tgt_layers = target.gpu_layers >= 0 ? target.gpu_layers : cur_layers;
-  const int tgt_experts = target.gpu_experts_per_layer >= 0
-                              ? target.gpu_experts_per_layer
-                              : (table_picked_plan ? table_picked_plan->experts_per_layer : cur_experts);
+  const int tgt_experts =
+      target.gpu_experts_per_layer >= 0
+          ? target.gpu_experts_per_layer
+          : (table_picked_plan ? plan::plan_min_resident_experts(*table_picked_plan) : cur_experts);
   const int tgt_rows = target.rows_per_pass > 0
                            ? target.rows_per_pass
                            : (table_picked_plan ? table_picked_plan->rows_per_pass : cur_rows);
@@ -2383,8 +2385,8 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
                        : (table_picked_plan ? table_picked_plan->order : new_planner_.active.placement.order);
   const interfaces::ColdExpertPath tgt_cold =
       target.has_cold_path ? target.cold_path
-                           : (table_picked_plan ? table_picked_plan->cold_path
-                                                : new_planner_.active.placement.cold_path);
+                           : (table_picked_plan ? plan::plan_cold_path(*table_picked_plan)
+                                                : plan::plan_cold_path(new_planner_.active.placement));
   const bool tgt_own_row_buffers =
       table_picked_plan ? table_picked_plan->own_row_buffers : target.own_row_buffers;
 
@@ -2407,7 +2409,7 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
   if (tgt_order != new_planner_.active.placement.order) {
     return reject("unsupported axis change: in-session replace cannot change prefill_order (reopen required)");
   }
-  if (tgt_cold != new_planner_.active.placement.cold_path) {
+  if (tgt_cold != plan::plan_cold_path(new_planner_.active.placement)) {
     return reject("unsupported axis change: in-session replace cannot change cold_path (reopen required)");
   }
   if (tgt_layer_res.size() != new_planner_.layer_residency.size()) {
@@ -2514,9 +2516,9 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
   }
   const plan::MemoryNeeded::CandidateQuote q = quoted->candidates.front();
   if (table_picked_plan.has_value()) {
-    if (q.gpu_experts_per_layer != table_picked_plan->experts_per_layer ||
+    if (q.gpu_experts_per_layer != plan::plan_min_resident_experts(*table_picked_plan) ||
         q.rows_per_pass != table_picked_plan->rows_per_pass || q.order != table_picked_plan->order ||
-        q.cold_path != table_picked_plan->cold_path ||
+        q.cold_path != plan::plan_cold_path(*table_picked_plan) ||
         (picked_outward_quote.valid() && q.candidate_id != picked_outward_quote.candidate_id)) {
       return reject("fresh L2 quote does not match picked PlanPrices plan", q.quote_id, q.candidate_id);
     }
@@ -2586,11 +2588,8 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
   desired.present = true;
   desired.candidate_id = q.candidate_id;
   desired.device_bytes = q.device_bytes;
-  desired.placement.experts_per_layer = q.gpu_experts_per_layer;
-  desired.placement.rows_per_pass = q.rows_per_pass;
-  desired.placement.cold_path = q.cold_path;
-  desired.placement.order = q.order;
-  desired.placement.own_row_buffers = tgt_own_row_buffers;
+  desired.placement = plan::make_uniform_plan(std::max(1, q.gpu_layers), q.gpu_layers > 0, q.gpu_experts_per_layer,
+                                              q.rows_per_pass, q.cold_path, q.order, tgt_own_row_buffers);
 
   plan::MemoryReservation r;
   r.candidate_id = q.candidate_id;
@@ -2837,10 +2836,8 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
       if (target.loan_exec_plan.has_value()) {
         loan_offload = *target.loan_exec_plan;
       } else {
-        loan_offload.experts_per_layer = tgt_experts;
-        loan_offload.rows_per_pass = tgt_rows;
-        loan_offload.cold_path = tgt_cold;
-        loan_offload.order = tgt_order;
+        loan_offload = plan::make_uniform_plan(int(new_planner_.layer_meta.size()), true, tgt_experts, tgt_rows,
+                                               tgt_cold, tgt_order, true);
       }
       loan_offload.own_row_buffers = true;
       const double w0 = os::now_ms();
@@ -2948,7 +2945,7 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
 
       {
         std::lock_guard<std::mutex> lock(plan_mu_);
-        dyn_.experts = l4.active.placement.experts_per_layer;
+        dyn_.experts = plan::plan_min_resident_experts(l4.active.placement);
         dyn_.since_switch = 0;
         dyn_.last_direction = dyn_.experts > cur_experts ? 1 : dyn_.experts < cur_experts ? -1 : dyn_.last_direction;
         if (move_width_ms > 0) dyn_.link.width_ms = std::max(dyn_.link.width_ms, move_width_ms);
@@ -2971,8 +2968,8 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
               dyn_.relayout_samples.empty() ? dyn_.first_relayout_ms : lower_median(dyn_.relayout_samples);
         }
       }
-      if (l4.active.placement.experts_per_layer != cur_experts) {
-        note_weight_bytes(l4.active.placement.experts_per_layer, l4.active.device_bytes);
+      if (plan::plan_min_resident_experts(l4.active.placement) != cur_experts) {
+        note_weight_bytes(plan::plan_min_resident_experts(l4.active.placement), l4.active.device_bytes);
       }
       advance_shadow_version(true);
       out.moved = *moved_flag;
@@ -3105,15 +3102,15 @@ Engine::NewPlannerReplaceResult Engine::settle_replace_return(bool another_reque
   const NewPlannerState::DeferredReturn def = *new_planner_.deferred_return;
   const plan::MemoryReservation& fence = def.fence;
   const int cur_layers = new_planner_.gpu_layers;
-  const int cur_experts = new_planner_.active.placement.experts_per_layer;
+  const int cur_experts = plan::plan_min_resident_experts(new_planner_.active.placement);
   const int cur_rows = prefill_chunk_ > 0 ? prefill_chunk_ : new_planner_.active.placement.rows_per_pass;
   const interfaces::PrefillOrder cur_order = new_planner_.active.placement.order;
-  const interfaces::ColdExpertPath cur_cold = new_planner_.active.placement.cold_path;
+  const interfaces::ColdExpertPath cur_cold = plan::plan_cold_path(new_planner_.active.placement);
   const int tgt_layers = def.target_gpu_layers;
-  const int tgt_experts = def.target_active.placement.experts_per_layer;
+  const int tgt_experts = plan::plan_min_resident_experts(def.target_active.placement);
   const int tgt_rows = def.target_rows_per_pass > 0 ? def.target_rows_per_pass : cur_rows;
   const interfaces::PrefillOrder tgt_order = def.target_active.placement.order;
-  const interfaces::ColdExpertPath tgt_cold = def.target_active.placement.cold_path;
+  const interfaces::ColdExpertPath tgt_cold = plan::plan_cold_path(def.target_active.placement);
   const bool tgt_own_row_buffers = def.target_active.placement.own_row_buffers;
   flyx_seq_layout src_layout = new_planner_.current_layout;
   rebind_p7_layout_ptrs(&src_layout, new_planner_.kv_dev_pos, new_planner_.kv_copy_host);
@@ -3353,13 +3350,13 @@ Engine::NewPlannerReplaceResult Engine::settle_replace_return(bool another_reque
     deferred_return_fence_bytes_.store(0, std::memory_order_release);
     if (api_->memory(bm_, &held_before) == 0) {
       new_planner_.last_verified_memory = held_before;
-      if (l4.active.placement.experts_per_layer != cur_experts) {
-        note_weight_bytes(l4.active.placement.experts_per_layer, l4.active.device_bytes);
+      if (plan::plan_min_resident_experts(l4.active.placement) != cur_experts) {
+        note_weight_bytes(plan::plan_min_resident_experts(l4.active.placement), l4.active.device_bytes);
       }
     }
     {
       std::lock_guard<std::mutex> lock(plan_mu_);
-      dyn_.experts = l4.active.placement.experts_per_layer;
+      dyn_.experts = plan::plan_min_resident_experts(l4.active.placement);
       dyn_.since_switch = 0;
       dyn_.last_direction = dyn_.experts > cur_experts ? 1 : dyn_.experts < cur_experts ? -1 : dyn_.last_direction;
     }

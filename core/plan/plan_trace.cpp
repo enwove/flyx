@@ -40,11 +40,14 @@ std::string num(double v) {
 }
 
 std::string plan_json(const OffloadPlan& p) {
-  char buf[160];
-  std::snprintf(buf, sizeof(buf),
-                "{\"experts_per_layer\":%d,\"rows_per_pass\":%d,\"cold_path\":%d,\"order\":%d,\"own_row_buffers\":%s}",
-                p.experts_per_layer, p.rows_per_pass, int(p.cold_path), int(p.order),
-                p.own_row_buffers ? "true" : "false");
+  char buf[256];
+  std::snprintf(
+      buf, sizeof(buf),
+      "{\"dense_layers\":%d,\"min_resident_experts\":%d,\"max_resident_experts\":%d,\"rows_per_pass\":%d,"
+      "\"cold_path\":%d,\"order\":%d,\"own_row_buffers\":%s,\"moves_before\":%zu,\"moves_after\":%zu}",
+      plan_dense_layer_count(p), plan_min_resident_experts(p), plan_max_resident_experts(p), p.rows_per_pass,
+      int(plan_cold_path(p)), int(p.order), p.own_row_buffers ? "true" : "false", p.moves_before.steps.size(),
+      p.moves_after.steps.size());
   return buf;
 }
 
@@ -77,7 +80,7 @@ std::vector<std::string> candidate_assumed_values(const PlanPrices& prices, cons
     if (inputs.empty()) {
       const size_t n = std::min(prices.candidates.size(), prices.raw_layer_inputs.size());
       for (size_t i = 0; i < n; ++i) {
-        if (prices.candidates[i].plan == *plan) {
+        if (prices.candidates[i] == *plan) {
           inputs = prices.raw_layer_inputs[i];
           break;
         }
@@ -136,7 +139,7 @@ std::string format_prices_built_trace(const PlanPrices& prices, double build_ms)
        ",\"drafter_config\":\"" + json_escape(prices.baked.drafter_config) + "\"}";
   // Seam implementation names.
   j += ",\"seams\":{\"work_key\":\"" + json_escape(prices.seams.work_key) +
-       "\",\"candidate_source\":\"" + json_escape(prices.seams.candidate_source) +
+       "\",\"layout_generator\":\"" + json_escape(prices.seams.layout_generator) +
        "\",\"layer_inputs\":\"" + json_escape(prices.seams.layer_inputs) +
        "\",\"split_passes\":\"" + json_escape(prices.seams.split_passes) +
        "\",\"pricer\":\"" + json_escape(prices.seams.pricer) +
@@ -145,7 +148,7 @@ std::string format_prices_built_trace(const PlanPrices& prices, double build_ms)
        "\",\"move_cost\":\"" + json_escape(prices.seams.move_cost) +
        "\",\"choose\":\"" + json_escape(prices.seams.choose) +
        "\",\"prices\":\"" + json_escape(prices.seams.prices) + "\"}";
-  // Merged candidates (single: merged_candidates; fused_decode: fused_stay_by_rows + fused_move_by_rows).
+  // Merged candidates (single: merged_candidates; fused_decode: fused_unchanged_by_rows + fused_move_by_rows).
   j += ",\"merged_candidates\":[";
   if (!prices.merged_candidates.empty()) {
     for (size_t i = 0; i < prices.merged_candidates.size(); ++i) {
@@ -183,7 +186,7 @@ std::string format_prices_built_trace(const PlanPrices& prices, double build_ms)
            ",\"assumed_values\":" + string_array_json(assumed) + "}";
     };
     for (int r = 1; r <= FLYX_MAX_ROWS; ++r) {
-      for (const auto& fe : prices.fused_stay_by_rows[size_t(r)]) emit_fused_entry(fe);
+      for (const auto& fe : prices.fused_unchanged_by_rows[size_t(r)]) emit_fused_entry(fe);
       for (const auto& fe : prices.fused_move_by_rows[size_t(r)]) emit_fused_entry(fe);
     }
   }
@@ -305,6 +308,17 @@ std::string format_lookup_trace(const PlanPrices& prices, const WorkKey& key, co
   }
   j += ",\"plan\":" + (picked.plan ? plan_json(*picked.plan) : std::string("null"));
   j += ",\"pricing_method\":\"" + std::string(winner_whole_graph ? "whole_graph" : "stage_sum") + "\"";
+  if (picked.plan) {
+    const bool emb_on = !picked.plan->layers.empty() && picked.plan->layers.front().dense_on_device;
+    const bool head_on = picked.plan->layers.size() > 1 && picked.plan->layers.back().dense_on_device;
+    uint64_t mb_b = 0, ma_b = 0;
+    for (const auto& st : picked.plan->moves_before.steps) mb_b += st.bytes;
+    for (const auto& st : picked.plan->moves_after.steps) ma_b += st.bytes;
+    j += ",\"embed_on_device\":" + std::string(emb_on ? "true" : "false") +
+         ",\"head_on_device\":" + std::string(head_on ? "true" : "false") +
+         ",\"moves_before_bytes\":" + std::to_string(mb_b) +
+         ",\"moves_after_bytes\":" + std::to_string(ma_b);
+  }
   j += ",\"price_parts\":{\"move_out\":" + num(scratch.picked_move_out_ms) +
        ",\"passes\":" + num(scratch.picked_pass_ms) +
        ",\"move_back\":" + num(scratch.picked_move_back_ms) +
@@ -322,7 +336,7 @@ std::string format_lookup_trace(const PlanPrices& prices, const WorkKey& key, co
     const auto& ev = scratch.evaluated[i];
     if (ev.ok) ++priced_total;
     if (ev.plan) {
-      const int cpi = int(ev.plan->cold_path);
+      const int cpi = int(plan_cold_path(*ev.plan));
       if (cpi >= 0 && cpi < 3) {
         if (ev.ok) ++cp_priced[cpi];
         else if (ev.pruned) ++cp_pruned[cpi];
@@ -369,6 +383,47 @@ std::string format_lookup_trace(const PlanPrices& prices, const WorkKey& key, co
        ",\"op_count\":" + std::to_string(scratch.op_count) +
        ",\"pruned_count\":" + std::to_string(scratch.pruned_count) +
        ",\"lookup_us\":" + num(lookup_us);
+  // Dual solve optimal plan, gap record, and generated layouts (Section 3 & 8).
+  j += ",\"optimal_plan\":" + (picked.optimal_plan ? plan_json(*picked.optimal_plan) : std::string("null"));
+  j += ",\"optimal_total_ms\":" + num(picked.optimal_total_ms);
+  j += ",\"has_gap\":" + std::string((picked.gap && picked.gap->has_gap) ? "true" : "false");
+  j += ",\"gap_ms\":" + num((picked.gap && picked.gap->has_gap) ? picked.gap->gap_ms : 0.0);
+  j += ",\"missing_actions\":" +
+       ((picked.gap && picked.gap->has_gap) ? string_array_json(picked.gap->missing_actions) : std::string("[]"));
+  j += ",\"w_star\":" + std::to_string(scratch.w_star);
+  const char* balance_label = (scratch.picked_width_balance == 1)
+                                  ? "at_w_star"
+                                  : (scratch.picked_width_balance == 2
+                                         ? "past_w_star"
+                                         : (scratch.picked_width_balance < 0 ? "below_w_star" : "none"));
+  j += ",\"pick_vs_w_star\":\"" + std::string(balance_label) + "\"";
+  j += ",\"compute_saved_ms\":" + num(scratch.balance_compute_saved_ms);
+  j += ",\"extra_return_ms\":" + num(scratch.balance_extra_return_ms);
+  j += ",\"generated_layouts\":[";
+  for (size_t i = 0; i < scratch.generated_layouts.size(); ++i) {
+    if (i) j += ",";
+    const auto& gl = scratch.generated_layouts[i];
+    j += "{\"optimal\":" + std::string(gl.optimal ? "true" : "false") +
+         ",\"width\":" + std::to_string(gl.width) +
+         ",\"order\":" + std::to_string(int(gl.order)) +
+         ",\"resident_dense_layers\":" + std::to_string(gl.resident_dense_layers) +
+         ",\"resident_experts_total\":" + std::to_string(gl.resident_experts_total) +
+         ",\"embed_on_device\":" + std::string(gl.embed_on_device ? "true" : "false") +
+         ",\"head_on_device\":" + std::string(gl.head_on_device ? "true" : "false") +
+         ",\"stream_bytes\":" + std::to_string(gl.stream_bytes) +
+         ",\"compute_ms\":" + num(gl.compute_ms) +
+         ",\"transfer_ms\":" + num(gl.transfer_ms) +
+         ",\"total_ms\":" + num(gl.total_ms) +
+         ",\"move_out_ms\":" + num(gl.move_out_ms) +
+         ",\"pass_ms\":" + num(gl.pass_ms) +
+         ",\"move_back_ms\":" + num(gl.move_back_ms) +
+         ",\"priced_ok\":" + std::string(gl.priced_ok ? "true" : "false") +
+         ",\"pricing_method\":\"" + std::string(gl.priced_whole_graph ? "whole_graph" : "stage_sum") + "\"" +
+         ",\"kept_items\":" + string_array_json(gl.kept_items);
+    if (!gl.missing.empty()) j += ",\"missing\":\"" + json_escape(gl.missing) + "\"";
+    j += "}";
+  }
+  j += "]";
   j += "}\n";
   return j;
 }
@@ -379,30 +434,32 @@ std::string format_refusal_trace(const std::string& what, const std::string& mis
          "\",\"invalidated\":\"" + json_escape(invalidated) + "\"}\n";
 }
 
-std::string format_choose_residency_trace(const ResidencyResult& res, const ResidencyInput& in) {
+std::string format_decode_layout_trace(const std::vector<LayerResidency>& res, const DecodeLayoutReport& report,
+                                       const PlanFacts& facts) {
   std::string layers = "[";
-  for (size_t i = 0; i < res.layers.size(); ++i) {
+  for (size_t i = 0; i < res.size(); ++i) {
     if (i) layers += ",";
-    layers += "{\"dense_on_device\":" + std::string(res.layers[i].dense_on_device ? "true" : "false") +
-              ",\"resident_experts\":" + std::to_string(res.layers[i].resident_experts) +
-              ",\"kv_device_positions\":" + std::to_string(res.layers[i].kv_device_positions) + "}";
+    layers += "{\"dense_on_device\":" + std::string(res[i].dense_on_device ? "true" : "false") +
+              ",\"resident_experts\":" + std::to_string(res[i].resident_experts) +
+              ",\"kv_device_positions\":" + std::to_string(res[i].kv_device_positions) + "}";
   }
   layers += "]";
-  std::string dist = "[";
-  for (size_t i = 0; i < in.dist.size(); ++i) {
-    if (i) dist += ",";
-    dist += "{\"rows\":" + std::to_string(in.dist[i].rows) +
-            ",\"accepted_tokens\":" + std::to_string(in.dist[i].accepted_tokens) +
-            ",\"count\":" + std::to_string(in.dist[i].count) + "}";
+  std::string mix = "[";
+  for (size_t i = 0; i < facts.decode_round_mix.size(); ++i) {
+    if (i) mix += ",";
+    mix += "{\"rows\":" + std::to_string(facts.decode_round_mix[i].round_width) +
+           ",\"accepted_tokens\":" + std::to_string(facts.decode_round_mix[i].accepted_tokens) +
+           ",\"rounds\":" + std::to_string(facts.decode_round_mix[i].rounds) + "}";
   }
-  dist += "]";
-  return "{\"type\":\"choose_residency\",\"seam\":\"" + json_escape(res.seam) + "\",\"note\":\"" +
-         json_escape(res.note) + "\",\"ok\":" + (res.ok ? "true" : "false") +
-         ",\"n_layers\":" + std::to_string(in.n_layers) + ",\"layers\":" + layers +
-         ",\"workspace_bytes\":" + std::to_string(in.workspace_bytes) +
-         ",\"committed_state_bytes\":" + std::to_string(in.committed_state_bytes) +
-         ",\"vram_budget_bytes\":" + std::to_string(in.vram_budget_bytes) + ",\"dist\":" + dist +
-         ",\"first_load\":" + std::string(in.dist.empty() ? "true" : "false") + "}\n";
+  mix += "]";
+  return "{\"type\":\"decode_layout\",\"seam\":\"" + json_escape(report.seam) +
+         "\",\"ok\":" + (report.ok ? "true" : "false") +
+         ",\"n_layers\":" + std::to_string(facts.memory.layers.size()) + ",\"layers\":" + layers +
+         ",\"workspace_bytes\":" + std::to_string(report.reserved_workspace_bytes) +
+         ",\"committed_state_bytes\":" + std::to_string(report.reserved_fixed_state_bytes) +
+         ",\"vram_budget_bytes\":" + std::to_string(report.vram_budget_bytes) +
+         ",\"decode_round_mix\":" + mix +
+         ",\"first_load\":" + std::string(report.used_plain_decode_prior ? "true" : "false") + "}\n";
 }
 
 std::string format_load_refusal_trace(const std::string& reason) {

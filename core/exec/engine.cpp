@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "core/exec/apply_candidate.h"
+#include "core/exec/backend_abilities_adapter.h"
 #include "core/exec/budget.h"
 #include "core/exec/generation.h"
 #include "core/exec/plans.h"
@@ -39,12 +40,13 @@
 #include "core/os/path.h"
 #include "core/plan/baked_state.h"
 #include "core/plan/budget.h"
-#include "core/plan/candidate_source.h"
 #include "core/plan/joint_fit.h"
+#include "core/plan/layout_generator.h"
 #include "core/plan/load_fit.h"
 #include "core/plan/memory_table.h"
 #include "core/plan/move_cost.h"
 #include "core/plan/offload_plan.h"
+#include "core/plan/offload_planner.h"
 #include "core/plan/pass_pricer.h"
 #include "core/plan/pass_width.h"
 #include "core/plan/plan_prices.h"
@@ -59,6 +61,244 @@
 namespace flyx {
 
 namespace {
+
+struct QuotedPlanSet {
+  std::vector<plan::OffloadPlan> plans;
+  std::vector<plan::PlanTrafficOverlay> overlays;
+  std::vector<plan::MemoryNeeded::CandidateQuote> bills;
+};
+
+int new_planner_legal_max_prefill_rows(int backend_max, int ctx, int align) {
+  const int safe_ctx = std::max(1, ctx);
+  const int safe_align = std::max(1, align);
+  int cap = (backend_max > 0) ? std::min(backend_max, safe_ctx) : safe_ctx;
+  cap = (cap / safe_align) * safe_align;
+  return std::max(0, cap);
+}
+
+void collect_quote_independent_transfers(const plan::MemoryNeeded::CandidateQuote& b,
+                                         bool dense_covered_by_layers,
+                                         std::vector<plan::IndependentTransferTerm>& out) {
+  out.clear();
+  using PcieTraffic = plan::MemoryNeeded::CandidateQuote::PcieTraffic;
+  auto push_pcie = [&](const char* name, const PcieTraffic& term, bool from_drafter) {
+    if (!term.applies) return;
+    out.push_back(plan::IndependentTransferTerm{name, plan::IndependentTransferTerm::Kind::pcie_h2d,
+                                                term.host_memory_class, term.bytes, term.phase, term.unit,
+                                                term.counted_by, term.scope, from_drafter, true});
+  };
+  auto push_optional_pcie = [&](const char* name, const std::optional<PcieTraffic>& term) {
+    if (term) push_pcie(name, *term, false);
+  };
+  auto push_disk = [&](const char* name, const std::optional<plan::MemoryNeeded::CandidateQuote::DiskRead>& term) {
+    if (!term.has_value() || !term->applies) return;
+    out.push_back(plan::IndependentTransferTerm{name, plan::IndependentTransferTerm::Kind::disk_read, std::nullopt,
+                                                term->bytes, term->phase, term->unit, term->counted_by, term->scope,
+                                                false, true});
+  };
+  push_optional_pcie("qsa_prefill_pcie_traffic", b.qsa_prefill_pcie_traffic);
+  push_optional_pcie("qsa_decode_pcie_traffic", b.qsa_decode_pcie_traffic);
+  push_optional_pcie("mtp_prefill_context_pcie_traffic", b.mtp_prefill_context_pcie_traffic);
+  push_optional_pcie("mtp_decode_context_pcie_traffic", b.mtp_decode_context_pcie_traffic);
+  push_optional_pcie("mtp_decode_predict_pcie_traffic", b.mtp_decode_predict_pcie_traffic);
+  if (!dense_covered_by_layers) {
+    push_optional_pcie("main_model_non_expert_prefill_pcie_traffic", b.main_model_non_expert_prefill_pcie_traffic);
+    push_optional_pcie("main_model_non_expert_decode_pcie_traffic", b.main_model_non_expert_decode_pcie_traffic);
+  }
+  push_optional_pcie("ple_prefill_pcie_traffic", b.ple_prefill_pcie_traffic);
+  push_optional_pcie("ple_prefill_pcie_pinned_traffic", b.ple_prefill_pcie_pinned_traffic);
+  push_optional_pcie("ple_prefill_pcie_pageable_traffic", b.ple_prefill_pcie_pageable_traffic);
+  push_optional_pcie("ple_decode_pcie_traffic", b.ple_decode_pcie_traffic);
+  push_optional_pcie("ple_decode_pcie_pinned_traffic", b.ple_decode_pcie_pinned_traffic);
+  push_optional_pcie("ple_decode_pcie_pageable_traffic", b.ple_decode_pcie_pageable_traffic);
+  push_disk("ple_prefill_disk_reads", b.ple_prefill_disk_reads);
+  push_disk("ple_decode_disk_reads", b.ple_decode_disk_reads);
+  push_optional_pcie("vision_prefill_pcie_traffic", b.vision_prefill_pcie_traffic);
+  for (const auto& d : b.drafter_pcie_traffic) {
+    push_pcie("drafter_prefill_pcie_traffic", d.prefill_pcie_traffic, true);
+    push_pcie("drafter_decode_pcie_traffic", d.decode_pcie_traffic, true);
+  }
+}
+
+QuotedPlanSet build_plans_from_quote_list(const plan::BakedState& baked,
+                                          std::span<const plan::MemoryNeeded::CandidateQuote> quotes,
+                                          const std::string& start_candidate_id,
+                                          std::span<const plan::MemoryEntry> entries = {}) {
+  QuotedPlanSet out;
+  const int n_layers = baked.layer_count();
+  std::vector<int> shared_owner(size_t(n_layers), -1);
+  for (int l = 0; l < n_layers; ++l) {
+    const int sh = (size_t(l) < baked.layer_static.size()) ? baked.layer_static[size_t(l)].shared_residency_layer : -1;
+    shared_owner[size_t(l)] = (sh >= 0 && sh < n_layers) ? sh : l;
+  }
+
+  for (const auto& q : quotes) {
+    if (!start_candidate_id.empty() && q.prior_candidate_id.has_value() &&
+        *q.prior_candidate_id != start_candidate_id) {
+      continue;
+    }
+    const bool own_rb = q.borrow_target.has_value() ||
+                        (baked.shared_row_buffers > 0 && q.rows_per_pass > baked.shared_row_buffers);
+    plan::OffloadPlan p;
+    p.rows_per_pass = std::max(1, q.rows_per_pass);
+    p.order = q.order;
+    p.own_row_buffers = own_rb;
+    p.layers.resize(size_t(n_layers));
+    for (int l = 0; l < n_layers; ++l) {
+      const int max_e = (size_t(l) < baked.layer_static.size()) ? baked.layer_static[size_t(l)].experts : 0;
+      const bool dense = (size_t(l) < q.layer_residency.size())
+                             ? q.layer_residency[size_t(l)].dense_on_device
+                             : (l < q.gpu_layers);
+      const int raw_e = (size_t(l) < q.layer_residency.size())
+                            ? q.layer_residency[size_t(l)].resident_experts
+                            : q.gpu_experts_per_layer;
+      const int res_e = (max_e > 0) ? std::clamp(raw_e, 0, max_e) : 0;
+      p.layers[size_t(l)] = plan::LayerPlan{dense, res_e, q.cold_path};
+    }
+
+    // Derive moves_before (S -> L) and moves_after (L -> N) from residency deltas.
+    const auto& end_r = baked.end_residency.empty() ? baked.residency : baked.end_residency;
+    for (int l = 0; l < n_layers; ++l) {
+      if (shared_owner[size_t(l)] != l) continue;
+      const int s_exp = (size_t(l) < baked.residency.size()) ? baked.residency[size_t(l)].resident_experts : p.layers[size_t(l)].resident_experts;
+      if (s_exp > p.layers[size_t(l)].resident_experts) {
+        p.moves_before.steps.push_back(plan::MoveStep{plan::MoveStep::Action::drop_experts, l,
+                                                      p.layers[size_t(l)].resident_experts, s_exp,
+                                                      q.download_bytes.value_or(0), true, false});
+      }
+    }
+    if (own_rb && q.workspace_bytes > 0) {
+      p.moves_before.steps.push_back(
+          plan::MoveStep{plan::MoveStep::Action::alloc_row_buffers, -1, 0, 0, q.workspace_bytes, false, false});
+      p.moves_after.steps.push_back(
+          plan::MoveStep{plan::MoveStep::Action::free_row_buffers, -1, 0, 0, q.workspace_bytes, false, false});
+    }
+    for (int l = 0; l < n_layers; ++l) {
+      if (shared_owner[size_t(l)] != l) continue;
+      const int s_exp = (size_t(l) < baked.residency.size()) ? baked.residency[size_t(l)].resident_experts : p.layers[size_t(l)].resident_experts;
+      if (p.layers[size_t(l)].resident_experts > s_exp) {
+        p.moves_before.steps.push_back(plan::MoveStep{plan::MoveStep::Action::bring_in_experts, l, s_exp,
+                                                      p.layers[size_t(l)].resident_experts, q.upload_bytes.value_or(0),
+                                                      true, false});
+      }
+      const int n_exp = (size_t(l) < end_r.size()) ? end_r[size_t(l)].resident_experts : s_exp;
+      if (p.layers[size_t(l)].resident_experts > n_exp) {
+        p.moves_after.steps.push_back(plan::MoveStep{plan::MoveStep::Action::drop_experts, l, n_exp,
+                                                     p.layers[size_t(l)].resident_experts, 0, true, false});
+      } else if (n_exp > p.layers[size_t(l)].resident_experts) {
+        p.moves_after.steps.push_back(plan::MoveStep{plan::MoveStep::Action::bring_in_experts, l,
+                                                     p.layers[size_t(l)].resident_experts, n_exp,
+                                                     q.return_bytes.value_or(q.download_bytes.value_or(0)), true, false});
+      }
+    }
+
+    plan::PlanTrafficOverlay ov;
+    ov.is_load_candidate = q.pre_open;
+    ov.workspace_bytes = q.workspace_bytes;
+    ov.evict_bytes = (!start_candidate_id.empty() && q.candidate_id == start_candidate_id) ? 0 : q.download_bytes.value_or(0);
+    ov.reload_bytes = (!start_candidate_id.empty() && q.candidate_id == start_candidate_id) ? 0 : q.upload_bytes.value_or(0);
+    ov.invalidates_graph = q.borrow_target.has_value();
+    ov.outward_quote = plan::QuoteRef{q.candidate_id, q.quote_id, q.quote_version};
+    ov.return_fence_bytes = q.return_bytes.value_or(0);
+    // Attach matching return quote if present in the same quote batch.
+    for (const auto& rq : quotes) {
+      if (rq.prior_candidate_id.has_value() && *rq.prior_candidate_id == q.candidate_id && !rq.borrow_target.has_value()) {
+        ov.return_quote = plan::QuoteRef{rq.candidate_id, rq.quote_id, rq.quote_version};
+        ov.return_evict_bytes = rq.download_bytes.value_or(0);
+        ov.return_reload_bytes = rq.upload_bytes.value_or(0);
+        ov.return_invalidates_graph = rq.borrow_target.has_value();
+        break;
+      }
+    }
+    const bool bill_has_hosted_kv_copy = q.hosted_copies > 0;
+    double total_whole_off = 0.0;
+    for (int l = 0; l < n_layers; ++l) {
+      double whole_pinned = 0.0, whole_pageable = 0.0, whole_disk = 0.0;
+      int n_exp = (size_t(l) < baked.layer_static.size()) ? std::max(0, baked.layer_static[size_t(l)].experts) : 0;
+      bool cold_pageable = false, cold_disk = false;
+      const int res_e = p.layers[size_t(l)].resident_experts;
+      if (q.dense_host_cells.has_value()) {
+        for (const auto& cell : *q.dense_host_cells) {
+          if (cell.layer == l && cell.kind == plan::MemoryEntry::Kind::whole_layer) {
+            if (cell.location == plan::MemoryLocation::pinned_ram) whole_pinned += double(cell.bytes);
+            else if (cell.location == plan::MemoryLocation::pageable_ram) whole_pageable += double(cell.bytes);
+            else if (cell.location == plan::MemoryLocation::disk) whole_disk += double(cell.bytes);
+          }
+        }
+      }
+      for (const auto& e : entries) {
+        if (e.drafter_id >= 0 || e.layer != l) continue;
+        if (e.kind == plan::MemoryEntry::Kind::whole_layer && !q.dense_host_cells.has_value() &&
+            !p.layers[size_t(l)].dense_on_device) {
+          if (e.location == plan::MemoryLocation::pinned_ram) whole_pinned += double(e.bytes);
+          else if (e.location == plan::MemoryLocation::pageable_ram) whole_pageable += double(e.bytes);
+          else if (e.location == plan::MemoryLocation::disk) whole_disk += double(e.bytes);
+        } else if (e.kind == plan::MemoryEntry::Kind::moe_expert) {
+          n_exp = std::max(n_exp, e.expert + 1);
+          if (e.expert >= res_e) {
+            if (e.location == plan::MemoryLocation::pageable_ram) cold_pageable = true;
+            else if (e.location == plan::MemoryLocation::disk) cold_disk = true;
+          }
+        }
+      }
+      const bool baked_write_kv_to_host =
+          (size_t(l) < baked.layer_static.size()) && baked.layer_static[size_t(l)].write_kv_to_host;
+      const bool baked_has_copy =
+          (size_t(l) < baked.layer_static.size()) && baked.layer_static[size_t(l)].has_host_kv_copy;
+      double copy_bpp = (size_t(l) < q.layer_host_kv_copy_bytes_per_pos.size())
+                            ? std::max(0.0, q.layer_host_kv_copy_bytes_per_pos[size_t(l)])
+                            : 0.0;
+      if (!(copy_bpp > 0.0) && size_t(l) < baked.layer_static.size()) {
+        copy_bpp = std::max(0.0, baked.layer_static[size_t(l)].host_kv_copy_bytes_per_pos);
+      }
+      const bool layer_has_hosted_copy =
+          bill_has_hosted_kv_copy ? (copy_bpp > 0.0 || baked_has_copy) : baked_has_copy;
+      const bool layer_kv_to_host = baked_write_kv_to_host;
+      const double whole_off = whole_pinned + whole_pageable + whole_disk;
+      total_whole_off += whole_off;
+      const bool layer_off_device = !p.layers[size_t(l)].dense_on_device &&
+          (size_t(l) >= baked.layer_static.size() || !baked.layer_static[size_t(l)].direct_weight_access);
+      if (whole_off > 0.0 || layer_off_device || (n_exp > 0 && res_e < n_exp) ||
+          layer_kv_to_host || layer_has_hosted_copy) {
+        plan::LayerTrafficOverlay u;
+        u.layer = l;
+        u.write_kv_to_host = layer_kv_to_host;
+        u.has_host_kv_copy = layer_has_hosted_copy;
+        u.host_kv_copy_bytes_per_pos = layer_has_hosted_copy ? copy_bpp : 0.0;
+        u.weight_on_disk = whole_disk > 0.0 || cold_disk;
+        u.weight_pageable_host = (whole_pageable > 0.0 && whole_pinned == 0.0) || cold_pageable;
+        u.weight_upload_bytes = whole_off;
+        if (whole_pinned > 0.0 && whole_pageable > 0.0 && whole_off > 0.0) {
+          u.weight_upload_pageable_bytes = whole_pageable;
+        }
+        if (u.weight_on_disk) {
+          u.disk_read_bytes = whole_disk;
+          u.host_staging_bytes = whole_disk;
+        }
+        if (size_t(l) < q.layer_residency.size()) {
+          u.resident_experts = q.layer_residency[size_t(l)].resident_experts;
+        }
+        ov.layer_overlays.push_back(std::move(u));
+      }
+    }
+    collect_quote_independent_transfers(q, total_whole_off > 0.0, ov.independent_transfers);
+    out.plans.push_back(std::move(p));
+    out.overlays.push_back(std::move(ov));
+    out.bills.push_back(q);
+  }
+  return out;
+}
+
+QuotedPlanSet build_plans_from_table(const plan::BakedState& baked, const plan::MemoryTable& table) {
+  std::vector<plan::MemoryNeeded::CandidateQuote> quotes;
+  const auto& iq = table.issued_quotes();
+  quotes.reserve(iq.size());
+  for (const auto& [_, q] : iq) {
+    quotes.push_back(q);
+  }
+  const std::string start_id = baked.start_candidate_id.value_or(std::string());
+  return build_plans_from_quote_list(baked, quotes, start_id, table.entries());
+}
 
 // The inputs each kind of quantized weight takes, PREFILL/DECODE as --activations names them (one name: the same in
 // both), e.g. "GGML blocks q8, MXFP4 experts mxfp8/q8"; empty for a model of floating-point weights alone.
@@ -4192,9 +4432,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                                                      wide_prefill_, max_auto_prefill_rows());
           const int wide =
               plan::use_new_planner()
-                  ? plan::new_planner_max_prefill_rows(backend_max_prefill_rows(), fit_ctx,
-                                                  std::max(1, opt_.prefill_chunk > 0 ? opt_.prefill_chunk : least),
-                                                  std::max(1, prefill_align_))
+                  ? new_planner_legal_max_prefill_rows(backend_max_prefill_rows(), fit_ctx,
+                                                       std::max(1, opt_.prefill_chunk > 0 ? opt_.prefill_chunk : least))
                   : wide_default;
           // An empty lcm(base, align) calibration grid under FLYX_USE_NEW_PLANNER
           // does not abort a feasible load or trigger the drafter ladder; record
@@ -6461,18 +6700,13 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             // the unit-candidate enumeration (telemetry-only).
             const plan::BakedState baked_lite =
                 make_load_shadow_baked_state(snap, new_req, *new_quote, prefill_chunk_);
-            std::string enum_reason;
-            const auto unit_candidates = plan::CandidateSource::enumerate(baked_lite, new_table, &enum_reason);
-            // Shadow only (telemetry-only): the load's placement stands; the
-            // apply_candidate handoff skeleton is prepared here (admission
-            // credential shape) but never moves on this path; Track D owns
-            // the real move.
+            const auto unit_qset =
+                build_plans_from_quote_list(baked_lite, new_quote->candidates, "", new_table.entries());
             if (opt_.verbose)
-              log::info("flyx: new planner shadow (telemetry-only): %llu L2 candidates quoted, %llu unit candidates (%s)",
+              log::info("flyx: new planner shadow (telemetry-only): %llu L2 candidates quoted, %llu unit plans (%s)",
                         static_cast<unsigned long long>(new_quote->candidates.size()),
-                        static_cast<unsigned long long>(unit_candidates.size()),
-                        new_reason.empty() ? (enum_reason.empty() ? "quoted" : enum_reason.c_str())
-                                           : new_reason.c_str());
+                        static_cast<unsigned long long>(unit_qset.plans.size()),
+                        new_reason.empty() ? "quoted" : new_reason.c_str());
           } else if (opt_.verbose) {
             log::info("flyx: new planner shadow: no quote (%s)", new_reason.c_str());
           }
@@ -7208,10 +7442,10 @@ void Engine::step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult
   rec.hidden_transfers = scratch.winner_hidden_transfers;
   rec.joins = scratch.winner_joins;
   exec::populate_assumed_values(*res.prices, rec);
-  const plan::QuotedCandidate* qc =
-      (res.prices->has_quoted_candidates && scratch.picked_candidate_index >= 0 &&
-       size_t(scratch.picked_candidate_index) < res.prices->candidates.size())
-          ? &res.prices->candidates[size_t(scratch.picked_candidate_index)]
+  const plan::PlanTrafficOverlay* qc =
+      (res.prices->has_overlays && scratch.picked_candidate_index >= 0 &&
+       size_t(scratch.picked_candidate_index) < res.prices->overlays.size())
+          ? &res.prices->overlays[size_t(scratch.picked_candidate_index)]
           : nullptr;
   auto populate_decode_boundary_stages = [&](const plan::PassShape& ps, double pass_ms) {
     if (!pass_layers || !res.prices->lookup_pricer.has_value() || ps.phase != plan::WorkPhase::decode || ps.rows != 1) {
@@ -7308,10 +7542,11 @@ bool Engine::rebuild_step4_plan_prices(const plan::BakedState& baked,
       std::vector<plan::LayerResidency>(r0_residency.begin(), r0_residency.end())});
   step4_prices_mgr_->start(
       [inputs](const plan::BakedState& b, const plan::SpeedTable&, const std::string& r) {
-        return exec::PlanPricesManager::build_prices_from_memory(
-            b, *inputs->memory_table, inputs->pricer, inputs->moves, inputs->single_domain, inputs->fused_domain,
-            inputs->r0, r, inputs->fused_pricer ? &*inputs->fused_pricer : nullptr,
-            inputs->fused_moves ? &*inputs->fused_moves : nullptr);
+        const auto qset = build_plans_from_table(b, *inputs->memory_table);
+        return exec::PlanPricesManager::build_prices_from_plans(
+            b, qset.plans, inputs->pricer, inputs->moves, inputs->single_domain, inputs->fused_domain, inputs->r0, r,
+            inputs->fused_pricer ? &*inputs->fused_pricer : nullptr,
+            inputs->fused_moves ? &*inputs->fused_moves : nullptr, &qset.overlays);
       },
       /*debounce_ms=*/25);
   plan::SpeedTable empty_st;
@@ -7391,7 +7626,7 @@ flyx_plan* Engine::step4_get_or_lower_prefill_plan(const plan::OffloadPlan& plan
     }
     return lowered;
   }
-  const Step4PrefillPlanKey key{eff_rows, plan.cold_path, plan.order, plan.own_row_buffers};
+  const Step4PrefillPlanKey key{eff_rows, plan::plan_cold_path(plan), plan.order, plan.own_row_buffers};
   {
     std::lock_guard<std::mutex> lock(step4_cache_mu_);
     for (const auto& [k, h] : step4_prefill_plan_cache_) {
@@ -7448,8 +7683,7 @@ void Engine::step4_record_captured_graph(const plan::OffloadPlan& plan) {
     std::lock_guard<std::mutex> lock(step4_cache_mu_);
     bool found = false;
     for (const auto& p : step4_captured_graphs_) {
-      if (p.experts_per_layer == plan.experts_per_layer && p.rows_per_pass == plan.rows_per_pass &&
-          p.cold_path == plan.cold_path && p.order == plan.order) {
+      if (plan::same_plan_graph_shape(p, plan)) {
         found = true;
         break;
       }
@@ -7485,7 +7719,7 @@ void Engine::step4_record_round_observation(int rows, int accepted_tokens, doubl
       if (api_->router_hits(bm_, l, &out_distinct, &out_rows, counts.data(), E) == 0) {
         const int res_e = (l < int(new_planner_.layer_residency.size()))
                               ? new_planner_.layer_residency[size_t(l)].resident_experts
-                              : plan.experts_per_layer;
+                              : plan::plan_min_resident_experts(plan);
         int cold_distinct = 0;
         double cold_touched = 0.0;
         for (int e = std::max(0, res_e); e < E; ++e) {
@@ -8169,7 +8403,7 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
     std::optional<plan::PlanPrices> winning_prices;
     std::optional<plan::BakedState> winning_baked;
     std::optional<plan::PassPricer> winning_pricer;
-    std::vector<plan::QuotedCandidate> winning_enumerated;
+    QuotedPlanSet winning_qset;
     std::vector<plan::MemoryNeeded::CandidateQuote> winning_group_bills;
     int winning_ctx_max = 1;
     int winning_max_rpp = 1;
@@ -8200,6 +8434,13 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
           continue;
         }
         any_span_fits = true;
+        if (load_snap && load_snap->free_vram_known) {
+          std::string vram_err;
+          if (!b.fits_vram(load_snap->free_vram, std::nullopt, std::nullopt, &vram_err)) {
+            if (last_enum_err.empty()) last_enum_err = vram_err;
+            continue;
+          }
+        }
         max_rpp = std::max(max_rpp, b.rows_per_pass);
         ctx_max = std::max(ctx_max, b.max_ctx);
         group_bills.push_back(b);
@@ -8207,13 +8448,11 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
       if (group_bills.empty()) continue;
 
       plan::BakedState baked = build_load_baked_state(cur, g, group_bills);
-      plan::MemoryNeeded group_quote = *quoted;
-      group_quote.candidates = group_bills;
-      std::string enum_err;
-      std::vector<plan::QuotedCandidate> enumerated =
-          plan::CandidateSource::enumerate_for_load(baked, *cur.table, group_quote, &enum_err);
-      if (enumerated.empty()) {
-        if (!enum_err.empty()) last_enum_err = enum_err;
+      QuotedPlanSet qset = build_plans_from_quote_list(
+          baked, group_bills, "", cur.table ? std::span<const plan::MemoryEntry>(cur.table->entries())
+                                            : std::span<const plan::MemoryEntry>{});
+      if (qset.plans.empty()) {
+        last_enum_err = "no quoted candidate converted to load plan";
         continue;
       }
       any_enumerated = true;
@@ -8221,20 +8460,24 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
       plan::PassPricer pricer = make_pricer(baked, buf_slots);
       plan::MoveCost moves(pricer.time_source());
 
-      for (const auto& qc : enumerated) {
+      for (size_t qi = 0; qi < qset.plans.size(); ++qi) {
+        const auto& cand_plan = qset.plans[qi];
+        const auto& cand_ov = qset.overlays[qi];
         const plan::MemoryNeeded::CandidateQuote* matched_bill = nullptr;
+        const std::string& cid = cand_ov.outward_quote.candidate_id;
+        const std::string& qid = cand_ov.outward_quote.quote_id;
         for (const auto& b : group_bills) {
-          if (b.candidate_id == qc.candidate_id && b.quote_id == qc.quote_id) {
+          if (b.candidate_id == cid && b.quote_id == qid) {
             matched_bill = &b;
             break;
           }
         }
         if (!matched_bill) {
           for (const auto& b : group_bills) {
-            if (b.gpu_experts_per_layer == qc.plan.experts_per_layer &&
-                b.rows_per_pass == qc.plan.rows_per_pass &&
-                b.cold_path == qc.plan.cold_path &&
-                b.order == qc.plan.order) {
+            if (b.gpu_experts_per_layer == plan::plan_min_resident_experts(cand_plan) &&
+                b.rows_per_pass == cand_plan.rows_per_pass &&
+                b.cold_path == plan::plan_cold_path(cand_plan) &&
+                b.order == cand_plan.order) {
               matched_bill = &b;
               break;
             }
@@ -8256,11 +8499,6 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
         }
 
         if (cur.defer_pricing_until_post_open) {
-          // Cold-boot hardware startup probe: open the canonical R0 admission candidate first,
-          // then measure missing scopes on the open backend and build PlanPrices before returning.
-          // Deterministically prefer: highest gpu_layers, highest gpu_experts_per_layer,
-          // pass_by_pass over layer_by_layer, gpu_reads_ram first, and rows_per_pass closest to
-          // base_rows (never picking an arbitrary first candidate or wasting shared VRAM on max_rows).
           const int target_base = std::max(1, cur.candidates.base_rows);
           auto rank_r0 = [target_base](const plan::MemoryNeeded::CandidateQuote& q) {
             const int order_rank = (q.order == interfaces::PrefillOrder::pass_by_pass) ? 0 : 1;
@@ -8274,9 +8512,9 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
           };
           if (!winning_plan || !bills || rank_r0(*matched_bill) < rank_r0(*bills)) {
             best_total_ms = 0.0;
-            winning_plan = qc.plan;
+            winning_plan = cand_plan;
             winning_baked = baked;
-            winning_enumerated = enumerated;
+            winning_qset = qset;
             winning_group_bills = group_bills;
             winning_ctx_max = ctx_max;
             winning_max_rpp = max_rpp;
@@ -8290,7 +8528,7 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
           continue;
         }
         const plan::UnitPriceBreakdown priced =
-            plan::price_detailed(baked, qc.plan, req_key, pricer, moves, baked.split_rules, false, &qc);
+            plan::price_detailed(baked, cand_plan, req_key, pricer, moves, baked.split_rules, false, &cand_ov);
         if (!priced.total.ok || !priced.total.proven) {
           saw_missing_measurement = true;
           if (!priced.total.missing.empty()) last_price_err = priced.total.missing;
@@ -8299,7 +8537,7 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
         }
         double decode_xfer_ms = 0.0;
         std::string dec_missing;
-        if (!plan::price_independent_transfers(&qc, {}, plan::BatchKind::fused_decode, pricer.time_source(),
+        if (!plan::price_independent_transfers(&cand_ov, {}, plan::BatchKind::fused_decode, pricer.time_source(),
                                                /*include_decode=*/true, &decode_xfer_ms, &dec_missing)) {
           saw_missing_measurement = true;
           if (!dec_missing.empty()) last_price_err = dec_missing;
@@ -8309,10 +8547,10 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
         const double total_ms = priced.total.ms + decode_xfer_ms;
         if (!winning_plan || total_ms < best_total_ms) {
           best_total_ms = total_ms;
-          winning_plan = qc.plan;
+          winning_plan = cand_plan;
           winning_baked = baked;
           winning_pricer.emplace(pricer);
-          winning_enumerated = enumerated;
+          winning_qset = qset;
           winning_group_bills = group_bills;
           winning_ctx_max = ctx_max;
           winning_max_rpp = max_rpp;
@@ -8348,7 +8586,7 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
 
     // Build persisted runtime PlanPrices ONLY for the winning placement group (never failing load
     // when unrelated non-requested contexts lack measurement samples yet).
-    if (!cur.defer_pricing_until_post_open && winning_baked.has_value() && !winning_enumerated.empty()) {
+    if (!cur.defer_pricing_until_post_open && winning_baked.has_value() && !winning_qset.plans.empty()) {
       plan::PassPricer win_pricer =
           winning_pricer.has_value() ? std::move(*winning_pricer) : make_pricer(*winning_baked, buf_slots);
       win_pricer.rebind_baked(*winning_baked);
@@ -8364,8 +8602,8 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
 
       std::string build_missing;
       const auto t_build_start = std::chrono::steady_clock::now();
-      auto prices_opt =
-          plan::PlanPrices::build(dom, winning_enumerated, win_pricer, win_moves, plan::choose, &build_missing, "load");
+      auto prices_opt = plan::PlanPrices::build(dom, winning_qset.plans, winning_qset.overlays, win_pricer, win_moves,
+                                                plan::choose, &build_missing, "load");
       const double build_ms =
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_build_start).count();
       if (prices_opt && prices_opt->valid) {
@@ -8387,8 +8625,8 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
         plan::PlanDomain local_dom = dom;
         local_dom.ctx_max = std::max(1, req_ctx + req_rows);
         std::string ignored_missing;
-        auto local_prices = plan::PlanPrices::build(local_dom, winning_enumerated, win_pricer, win_moves, plan::choose,
-                                                    &ignored_missing, "load");
+        auto local_prices = plan::PlanPrices::build(local_dom, winning_qset.plans, winning_qset.overlays, win_pricer,
+                                                    win_moves, plan::choose, &ignored_missing, "load");
         if (local_prices && local_prices->valid) {
           winning_prices = std::move(*local_prices);
         }
@@ -9278,8 +9516,9 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   int n_layers = 0;
   int max_experts = 0;
   uint64_t last_observed_backend_epoch = 0;
-  plan::ResidencyInput last_residency_input;
-  plan::ResidencyResult last_residency_result;
+  plan::PlanFacts last_decode_facts;
+  plan::DecodeLayoutReport last_decode_report;
+  std::vector<plan::LayerResidency> last_decode_residency;
   std::vector<LoadLayerMeta> last_layer_meta;
   std::vector<plan::MemoryEntry> last_table_entries;
   plan::MemorySizeCalculator last_shape_calc;
@@ -9633,8 +9872,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     }
 
     const int backend_max_pre = backend_max_prefill_rows();
-    const int cap_rows_pre = backend_max_pre > 0 ? std::min(target_ctx, backend_max_pre)
-                                                 : std::min(target_ctx, kAutoMaxPrefillRows);
+    const int cap_rows_pre = backend_max_pre > 0 ? std::min(target_ctx, backend_max_pre) : target_ctx;
     const int pre_align = opt_.prefill_chunk > 0 ? 1 : (has_device_budget ? 16 : 1);
     const int pre_base_rows =
         opt_.prefill_chunk > 0
@@ -9673,36 +9911,39 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     };
 
     {
-      plan::ResidencyInput res_in;
-      res_in.n_layers = n_layers;
-      res_in.dense_prefix_only = true;
-      res_in.uniform_moe_experts = !exact_load;
-      if (opt_.gpu_layers >= 0) res_in.fixed_dense_prefix = std::min(opt_.gpu_layers, n_layers);
-      if (opt_.gpu_experts >= 0) res_in.fixed_moe_expert_cap = std::min(opt_.gpu_experts, max_experts);
-      // For MoE models with automatic gpu_layers: dense layers (attention/GDN/norms/shared FFN)
-      // are read on 100% of every round, whereas routed experts are read sparsely (~top_k/E).
-      // Place all dense layers on GPU first whenever they fit in live VRAM so PCIe launch
-      // overhead on small expert blocks never inverts dense layers below experts (gpu_layers=0).
+      plan::PlanFacts res_facts;
+      res_facts.speed_table = new_planner_speed_;
+      res_facts.abilities = exec::query_backend_abilities(api_, nullptr, bm_);
+      res_facts.abilities.per_layer_expert_counts_at_load = exact_load;
+      res_facts.abilities.dense_prefix_only_at_load = true;
+      res_facts.memory.max_ctx = target_ctx;
+      res_facts.memory.kv_chunk_positions = std::max(1, std::min(target_ctx, std::max(64, target_ctx / 8)));
+      res_facts.memory.committed_sessions = int(eff_sessions);
+      res_facts.memory.decode_draft_cap_rows =
+          plan::expected_round_rows(*model_, opt_.speculative, opt_.width, opt_.adaptive);
+      if (opt_.gpu_layers >= 0) {
+        res_facts.forced_resident_layers = std::min(opt_.gpu_layers, n_layers);
+      }
       if (has_device_budget && opt_.gpu_layers < 0 && max_experts > 0 && init_live && init_live->free_vram_known) {
         plan::QuoteRequest dense_only = full;
         dense_only.gpu_layers = n_layers;
         dense_only.gpu_experts_per_layer = 0;
         if (const auto& dest = estimate_at(dense_only, init_inputs, estimates)) {
           if (estimate_fits_vram(dest->bill, init_live->free_vram)) {
-            res_in.fixed_dense_prefix = n_layers;
-          } else if (opt_.gpu_experts < 0) {
-            res_in.fixed_moe_expert_cap = 0;
+            res_facts.forced_resident_layers = n_layers;
           }
         }
       }
-      res_in.draft_cap_rows = plan::expected_round_rows(*model_, opt_.speculative, opt_.width, opt_.adaptive);
       for (const auto& de : step4_round_dist_.entries) {
         if (de.round_width > 0 && de.rounds > 0) {
-          const int avg_acc = std::max(1, int(std::llround(double(de.accepted_tokens) / double(de.rounds))));
-          res_in.dist.push_back(plan::ResidencyRoundDist{de.round_width, avg_acc, de.rounds});
+          const uint64_t avg_acc =
+              std::max<uint64_t>(1, uint64_t(std::llround(double(de.accepted_tokens) / double(de.rounds))));
+          res_facts.decode_round_mix.push_back(
+              plan::DecodeRoundMixEntry{de.round_width, de.rounds, avg_acc * de.rounds});
         }
       }
-      res_in.vram_budget_bytes = (has_device_budget && init_live && init_live->free_vram_known) ? init_live->free_vram : 0;
+      res_facts.memory.vram_budget_bytes =
+          (has_device_budget && init_live && init_live->free_vram_known) ? init_live->free_vram : 0;
       uint64_t total_kv_bytes = 0;
       for (const auto& lm : last_layer_meta) {
         if (lm.has_kv && lm.kv_bytes_per_pos > 0) {
@@ -9712,71 +9953,58 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         }
       }
       if (have_r0_est) {
-        const uint64_t ws_pre =
-            new_planner_sat_add(r0_est.prefill_fixed_bytes,
-                                new_planner_sat_mul(uint64_t(std::max(1, res_in.draft_cap_rows)),
-                                                    r0_est.prefill_row_bytes));
-        res_in.workspace_bytes = std::max(r0_est.min_runtime_bytes, ws_pre);
+        const uint64_t ws_pre = new_planner_sat_add(
+            r0_est.prefill_fixed_bytes,
+            new_planner_sat_mul(uint64_t(std::max(1, res_facts.memory.decode_draft_cap_rows)),
+                                r0_est.prefill_row_bytes));
+        const uint64_t ws_val = std::max(r0_est.min_runtime_bytes, ws_pre);
+        res_facts.memory.workspaces.push_back(
+            plan::WorkspaceSize{res_facts.memory.decode_draft_cap_rows, interfaces::PrefillOrder::pass_by_pass, ws_val});
         const uint64_t total_sess = new_planner_sat_mul(r0_est.session_bytes, eff_sessions);
-        res_in.committed_state_bytes = total_sess > total_kv_bytes ? total_sess - total_kv_bytes : 0;
+        res_facts.memory.committed_state_bytes = total_sess > total_kv_bytes ? total_sess - total_kv_bytes : 0;
       }
-      for (const auto& en : entries) {
-        plan::ResidencyBlock blk;
-        blk.layer = en.layer;
-        blk.bytes = en.bytes;
-        if (en.kind == plan::MemoryEntry::Kind::moe_expert) {
-          blk.kind = plan::ResidencyBlock::Kind::kExpert;
-          blk.expert = en.expert;
-          blk.top_k = (en.layer >= 0 && size_t(en.layer) < last_layer_meta.size())
-                          ? std::max(1, last_layer_meta[size_t(en.layer)].top_k)
-                          : 1;
-          blk.n_experts = (en.layer >= 0 && size_t(en.layer) < last_layer_meta.size())
-                              ? last_layer_meta[size_t(en.layer)].n_experts
-                              : max_experts;
-          blk.has_measured_hit = false;
-          blk.hit_rate = 1.0;
-        } else {
-          blk.kind = plan::ResidencyBlock::Kind::kDense;
-          const uint64_t host_bytes = dense_host_bytes[size_t(en.layer)];
-          if (host_bytes > 0) {
-            blk.bytes = host_bytes;
-            const int expert_cap = res_in.fixed_moe_expert_cap.value_or(max_experts);
-            const auto counts = layer_experts(expert_cap, {});
-            const auto& without = estimates.at({en.layer, expert_cap, counts})->bill;
-            const auto& with = estimates.at({en.layer + 1, expert_cap, counts})->bill;
-            if (with.weights_bytes > without.weights_bytes)
-              blk.bytes = with.weights_bytes - without.weights_bytes;
+      res_facts.memory.layers.resize(size_t(n_layers));
+      for (int l = 0; l < n_layers; ++l) {
+        auto& lm_dst = res_facts.memory.layers[size_t(l)];
+        lm_dst.kind = interfaces::LayerKind::transformer;
+        lm_dst.layer_index = l;
+        if (l < int(last_layer_meta.size())) {
+          const auto& src = last_layer_meta[size_t(l)];
+          lm_dst.experts = src.n_experts;
+          lm_dst.top_k = std::max(1, src.top_k);
+          lm_dst.one_expert_bytes = src.per_expert_bytes;
+          lm_dst.has_kv = src.has_kv;
+          lm_dst.kv_bytes_per_pos = src.kv_bytes_per_pos;
+          lm_dst.sliding_window = src.kv_window;
+          lm_dst.qsa_sparse_positions = src.kv_token_budget;
+        }
+        uint64_t db = dense_host_bytes[size_t(l)];
+        if (db == 0) {
+          for (const auto& en : entries) {
+            if (en.drafter_id < 0 && en.layer == l && en.kind == plan::MemoryEntry::Kind::whole_layer) {
+              db = new_planner_sat_add(db, en.bytes);
+            }
           }
-          blk.expert = -1;
-          blk.hit_rate = 1.0;
         }
-        res_in.blocks.push_back(blk);
+        if (db > 0) {
+          const int expert_cap = (opt_.gpu_experts >= 0) ? std::min(opt_.gpu_experts, max_experts) : max_experts;
+          const auto counts = layer_experts(expert_cap, {});
+          if (estimates.count({l, expert_cap, counts}) && estimates.count({l + 1, expert_cap, counts})) {
+            const auto& without = estimates.at({l, expert_cap, counts})->bill;
+            const auto& with = estimates.at({l + 1, expert_cap, counts})->bill;
+            if (with.weights_bytes > without.weights_bytes) db = with.weights_bytes - without.weights_bytes;
+          }
+        }
+        lm_dst.dense_bytes = db;
       }
-      const int chunk_pos = std::max(1, std::min(target_ctx, std::max(64, target_ctx / 8)));
-      for (int l = 0; l < n_layers && l < int(last_layer_meta.size()); ++l) {
-        const auto& lm = last_layer_meta[size_t(l)];
-        if (!lm.has_kv || lm.kv_bytes_per_pos == 0) continue;
-        double kv_read_frac = 1.0;
-        if (lm.kv_window > 0) {
-          kv_read_frac = std::min(1.0, double(lm.kv_window) / double(std::max(1, target_ctx)));
-        } else if (lm.kv_token_budget > 0) {
-          kv_read_frac = std::min(1.0, double(lm.kv_token_budget) / double(std::max(1, target_ctx)));
-        }
-        for (int pos = 0; pos < target_ctx; pos += chunk_pos) {
-          const int take = std::min(chunk_pos, target_ctx - pos);
-          plan::ResidencyBlock kvb;
-          kvb.layer = l;
-          kvb.kind = plan::ResidencyBlock::Kind::kKvChunk;
-          kvb.expert = -1;
-          kvb.kv_positions = uint64_t(take);
-          kvb.bytes = new_planner_sat_mul(uint64_t(take), new_planner_sat_mul(lm.kv_bytes_per_pos, eff_sessions));
-          kvb.hit_rate = kv_read_frac;
-          res_in.blocks.push_back(kvb);
+      if (opt_.gpu_experts >= 0) {
+        const int cap = std::min(opt_.gpu_experts, max_experts);
+        for (auto& lm_dst : res_facts.memory.layers) {
+          lm_dst.experts = std::min(lm_dst.experts, cap);
         }
       }
-      const plan::MemoryTable tmp_res_table(plan::MemoryTable::ObservedSizing{}, std::move(source_entries));
-      last_residency_result = plan::choose_residency(tmp_res_table, new_planner_speed_, res_in);
-      last_residency_input = std::move(res_in);
+      last_decode_residency = plan::decode_layout(res_facts, &last_decode_report);
+      last_decode_facts = std::move(res_facts);
     }
 
     plan::MemoryTable::CandidatesToQuote opts;
@@ -9789,11 +10017,11 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     if (has_device_budget) {
       const int full_layers = opt_.gpu_layers >= 0 ? std::min(opt_.gpu_layers, n_layers) : n_layers;
       opts.gpu_layers = {full_layers};
-      if (opt_.gpu_layers < 0 && last_residency_result.ok && !last_residency_result.layers.empty()) {
-        r0_gpu_layers = int(std::count_if(last_residency_result.layers.begin(), last_residency_result.layers.end(),
+      if (opt_.gpu_layers < 0 && last_decode_report.ok && !last_decode_residency.empty()) {
+        r0_gpu_layers = int(std::count_if(last_decode_residency.begin(), last_decode_residency.end(),
                                          [](const auto& layer) { return layer.dense_on_device; }));
         opts.gpu_layers = {r0_gpu_layers};
-      } else if (opt_.gpu_layers < 0 && !last_residency_result.ok && have_r0_est && init_live &&
+      } else if (opt_.gpu_layers < 0 && !last_decode_report.ok && have_r0_est && init_live &&
                  init_live->free_vram_known && r0_est.weights_bytes > init_live->free_vram && full_layers > 1) {
         const int est_fit = int(std::min<uint64_t>(
             uint64_t(full_layers - 1),
@@ -9803,19 +10031,13 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       const int full_experts = opt_.gpu_experts >= 0 ? std::min(opt_.gpu_experts, max_experts) : max_experts;
       opts.gpu_experts = {full_experts};
       bool use_chooser_per_layer_experts = false;
-      if (opt_.gpu_experts < 0 && max_experts > 0 && last_residency_result.ok &&
-          !last_residency_result.layers.empty()) {
+      if (opt_.gpu_experts < 0 && max_experts > 0 && last_decode_report.ok && !last_decode_residency.empty()) {
         r0_gpu_experts = 0;
-        for (const auto& layer : last_residency_result.layers)
+        for (const auto& layer : last_decode_residency)
           r0_gpu_experts = std::max(r0_gpu_experts, layer.resident_experts);
         opts.gpu_experts = {r0_gpu_experts};
         use_chooser_per_layer_experts = true;
       }
-      // Verify the chosen MoE split against the backend's authoritative estimate_load_layout
-      // (exact VMM granularity alignment + live VRAM budget including base weights, session,
-      // prefill workspace, and return fence). If the chooser's unaligned or over-budget split
-      // fails backend verification under auto gpu_experts, find the largest VMM-valid uniform
-      // expert count that fits live VRAM.
       if (has_device_budget && opt_.gpu_experts < 0 && max_experts > 0 && init_live && init_live->free_vram_known &&
           api_->estimate_load && init_inputs.device_total) {
         auto verify_split_fits = [&](int gl, int cap, const std::vector<plan::LayerResidency>& lr) -> bool {
@@ -9831,15 +10053,13 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         for (int l = 0; l < n_layers; ++l) {
           cand_lr[size_t(l)].dense_on_device = l < r0_gpu_layers;
           cand_lr[size_t(l)].resident_experts =
-              use_chooser_per_layer_experts && l < int(last_residency_result.layers.size())
-                  ? last_residency_result.layers[size_t(l)].resident_experts
+              use_chooser_per_layer_experts && l < int(last_decode_residency.size())
+                  ? last_decode_residency[size_t(l)].resident_experts
                   : std::min(last_layer_meta[size_t(l)].n_experts, r0_gpu_experts);
           cand_lr[size_t(l)].kv_device_positions = target_ctx;
         }
         if (!verify_split_fits(r0_gpu_layers, r0_gpu_experts, cand_lr)) {
           use_chooser_per_layer_experts = false;
-          // Estimate a safe upper bound from full vs dense-only weights, then walk down to
-          // the largest backend-accepted (VMM-aligned) uniform expert count that fits VRAM.
           int upper = max_experts;
           plan::QuoteRequest dense_q = full;
           dense_q.gpu_layers = r0_gpu_layers;
@@ -9880,17 +10100,17 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       }
       r0_layers.resize(size_t(n_layers));
       for (int l = 0; l < n_layers; ++l) {
-        const bool have_r0_l = last_residency_result.ok && l < int(last_residency_result.layers.size());
+        const bool have_r0_l = last_decode_report.ok && l < int(last_decode_residency.size());
         r0_layers[size_t(l)].dense_on_device = l < r0_gpu_layers;
         r0_layers[size_t(l)].resident_experts = use_chooser_per_layer_experts && have_r0_l
-                                                 ? last_residency_result.layers[size_t(l)].resident_experts
+                                                 ? last_decode_residency[size_t(l)].resident_experts
                                                  : std::min(last_layer_meta[size_t(l)].n_experts, r0_gpu_experts);
         const int kv_pos =
             !last_layer_meta[size_t(l)].has_kv
                 ? 0
                 : (opt_.kv_gpu >= 0 ? std::min(target_ctx, opt_.kv_gpu)
                                     : (have_r0_l
-                                           ? std::clamp(last_residency_result.layers[size_t(l)].kv_device_positions, 0,
+                                           ? std::clamp(last_decode_residency[size_t(l)].kv_device_positions, 0,
                                                         target_ctx)
                                            : target_ctx));
         r0_layers[size_t(l)].kv_device_positions = kv_pos;
@@ -9911,8 +10131,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     }
 
     const int backend_max = backend_max_prefill_rows();
-    const int cap_rows = backend_max > 0 ? std::min(target_ctx, backend_max)
-                                         : std::min(target_ctx, kAutoMaxPrefillRows);
+    const int cap_rows = backend_max > 0 ? std::min(target_ctx, backend_max) : target_ctx;
     if (opt_.prefill_chunk > 0) {
       if (backend_max > 0 && opt_.prefill_chunk > backend_max) {
         if (why) {
@@ -10248,11 +10467,17 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
 
     plan::ChosenCandidate active;
     active.present = true;
-    active.placement.experts_per_layer = op.gpu_experts_per_layer;
-    active.placement.rows_per_pass = winner.rows_per_pass;
-    active.placement.cold_path = observed_cold_path;
-    active.placement.order = observed_order;
-    active.placement.own_row_buffers = false;
+    active.placement = plan::make_uniform_plan(
+        std::max(1, n_layers), op.gpu_layers >= n_layers, op.gpu_experts_per_layer, winner.rows_per_pass,
+        observed_cold_path, observed_order, false);
+    for (int l = 0; l < n_layers; ++l) {
+      active.placement.layers[size_t(l)].dense_on_device = (l < op.gpu_layers);
+      const int max_e = (size_t(l) < last_layer_meta.size()) ? last_layer_meta[size_t(l)].n_experts : 0;
+      const int raw_e = (size_t(l) < winner.layer_residency.size())
+                            ? winner.layer_residency[size_t(l)].resident_experts
+                            : op.gpu_experts_per_layer;
+      active.placement.layers[size_t(l)].resident_experts = max_e > 0 ? std::clamp(raw_e, 0, max_e) : 0;
+    }
     active.candidate_id = plan::format_candidate_id(
         op.gpu_layers, op.gpu_experts_per_layer, real_seq.device_positions, real_seq.copies,
         real_seq.strata_from, observed_order, observed_cold_path, winner.borrow_target, winner.rows_per_pass);
@@ -10308,7 +10533,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   if (!out.ok) {
     if (!opt_.plan_trace_path.empty()) {
       trace_append_line(opt_.plan_trace_path,
-                        plan::format_choose_residency_trace(last_residency_result, last_residency_input));
+                        plan::format_decode_layout_trace(last_decode_residency, last_decode_report, last_decode_facts));
     }
     if (bm_) req.teardown_open();
     if (err) {
@@ -10340,7 +10565,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
                                          model_->draft_trees_by_default() && tiers.method != FLYX_KV_STRATA);
   interfaces::ColdExpertPath opened_cold_path =
       (out.observed_after_open && out.observed_after_open->active_candidate)
-          ? out.observed_after_open->active_candidate->placement.cold_path
+          ? plan::plan_cold_path(out.observed_after_open->active_candidate->placement)
           : out.winner.cold_path;
   {
     std::string lower_err;
@@ -10535,7 +10760,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
 
   if (!opt_.plan_trace_path.empty()) {
     trace_append_line(opt_.plan_trace_path,
-                      plan::format_choose_residency_trace(last_residency_result, last_residency_input));
+                      plan::format_decode_layout_trace(last_decode_residency, last_decode_report, last_decode_facts));
     trace_append_line(opt_.plan_trace_path, plan::format_load_admission_trace(out.winner));
     const auto o = out.observed_after_open.value_or(NewPlannerOpenedState{});
     trace_append_line(opt_.plan_trace_path,
@@ -10637,7 +10862,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     dyn_.estimate_total = device_.mem_total;
     dyn_.tiers = tiers;
     dyn_.experts = out.observed_after_open && out.observed_after_open->active_candidate
-                       ? out.observed_after_open->active_candidate->placement.experts_per_layer
+                       ? plan::plan_min_resident_experts(out.observed_after_open->active_candidate->placement)
                        : out.winner.gpu_experts_per_layer;
     dyn_.load_experts = dyn_.experts;
     dyn_.high = max_experts;
@@ -10698,7 +10923,9 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       plan::MoveCost post_moves(post_time);
       std::string ignored_post_missing;
       if (auto rebuilt = plan::PlanPrices::build(new_planner_.single_plan_prices->domain,
-                                                 new_planner_.single_plan_prices->candidates, post_pricer, post_moves,
+                                                 new_planner_.single_plan_prices->candidates,
+                                                 new_planner_.single_plan_prices->overlays,
+                                                 post_pricer, post_moves,
                                                  plan::choose, &ignored_post_missing, "load");
           rebuilt && rebuilt->valid) {
         new_planner_.single_plan_prices = std::move(*rebuilt);
@@ -10712,7 +10939,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   }
   if (out.observed_after_open && out.observed_after_open->active_candidate) {
     new_planner_.active = *out.observed_after_open->active_candidate;
-    new_planner_.active.placement.cold_path = opened_cold_path;
+    for (auto& lp : new_planner_.active.placement.layers) lp.cold_path = opened_cold_path;
     new_planner_.gpu_layers = out.observed_after_open->observed_gpu_layers >= 0
                                   ? out.observed_after_open->observed_gpu_layers
                                   : out.winner.gpu_layers;
@@ -10722,12 +10949,13 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     new_planner_.active.present = true;
     new_planner_.active.candidate_id = out.winner.candidate_id;
     new_planner_.active.device_bytes = have_post_lower_mi ? post_lower_mi.weights : out.winner.device_bytes;
-    new_planner_.active.placement.experts_per_layer = out.winner.gpu_experts_per_layer;
-    new_planner_.active.placement.rows_per_pass = out.winner.rows_per_pass;
-    new_planner_.active.placement.cold_path = opened_cold_path;
-    new_planner_.active.placement.order = out.winner.order;
-    new_planner_.active.placement.own_row_buffers =
-        out.picked_plan ? out.picked_plan->own_row_buffers : false;
+    new_planner_.active.placement = plan::make_uniform_plan(
+        std::max(1, n_layers), out.winner.gpu_layers >= n_layers, out.winner.gpu_experts_per_layer,
+        out.winner.rows_per_pass, opened_cold_path, out.winner.order,
+        out.picked_plan ? out.picked_plan->own_row_buffers : false);
+    for (int l = 0; l < n_layers; ++l) {
+      new_planner_.active.placement.layers[size_t(l)].dense_on_device = (l < out.winner.gpu_layers);
+    }
     new_planner_.gpu_layers = out.winner.gpu_layers;
     new_planner_.epoch = new_planner_.table ? new_planner_.table->current_quote_version() : 1;
     new_planner_.quote_id = out.quote_id;
@@ -10841,19 +11069,18 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     runtime_baked.memory_table_version = new_planner_.table ? new_planner_.table->current_quote_version() : 1;
     runtime_baked.speed_table_version = new_planner_speed_.version;
 
-    std::vector<plan::QuotedCandidate> quoted_all;
+    QuotedPlanSet qset;
     std::vector<int> legal_probe_widths;
-    std::string enum_err;
     if (new_planner_.table) {
       exec::PostOpenQuoteGrid qgrid;
       qgrid.gpu_layers = new_planner_.gpu_layers;
-      qgrid.r0_experts = new_planner_.active.placement.experts_per_layer;
+      qgrid.r0_experts = plan::plan_min_resident_experts(new_planner_.active.placement);
       qgrid.shared_row_buffers = runtime_baked.shared_row_buffers;
       qgrid.committed_sessions = session_limit > 0 ? session_limit : 1;
       qgrid.start_candidate_id = r0_cand_id;
       qgrid.end_candidate_id = r0_cand_id;
       qgrid.end_order = new_planner_.active.placement.order;
-      qgrid.end_cold_path = new_planner_.active.placement.cold_path;
+      qgrid.end_cold_path = plan::plan_cold_path(new_planner_.active.placement);
       qgrid.layout = new_planner_.current_layout;
       qgrid.device_positions_per_cache = new_planner_.kv_dev_pos;
       qgrid.copy_host_per_cache = new_planner_.kv_copy_host;
@@ -10864,13 +11091,11 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
 
       const int eff_align = std::max(1, prefill_align_);
       const int max_backend_rows = backend_max_prefill_rows();
-      const int engine_max_rows = plan::new_planner_max_prefill_rows(
-          max_backend_rows > 0 ? max_backend_rows : 4096, std::max(1, opt_.max_ctx), eff_align, eff_align);
+      const int engine_max_rows = new_planner_legal_max_prefill_rows(
+          max_backend_rows, std::max(1, opt_.max_ctx), eff_align);
       if (opt_.prefill_chunk > 0) {
         qgrid.legal_widths = {opt_.prefill_chunk};
       } else {
-        // Section 3 width grid: aligned [1..FLYX_MAX_ROWS] (exact fused_decode widths) +
-        // power-of-2 ladder up to engine_max_rows + engine_max_rows + shared_row_buffers.
         qgrid.legal_widths.clear();
         for (int w = eff_align; w <= std::min(FLYX_MAX_ROWS, engine_max_rows); w += eff_align) {
           qgrid.legal_widths.push_back(w);
@@ -10895,12 +11120,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         qgrid.expert_grid = {qgrid.r0_experts};
       }
       legal_probe_widths = qgrid.legal_widths;
-      // Option A (first run): only quote the exact cold_path the loaded backend opened with
-      // (backends/cuda/regions/plan.cpp enforces 1-to-1 equality with opened m->offload).
-      qgrid.cold_paths = {new_planner_.active.placement.cold_path};
-      // First run: only pass_by_pass is executable across models (backend refuses layer_by_layer
-      // on GDN / sliding-window / all-resident / temporary loans, and split_passes group modeling
-      // is deferred until after first run).
+      qgrid.cold_paths = {plan::plan_cold_path(new_planner_.active.placement)};
       qgrid.orders = {interfaces::PrefillOrder::pass_by_pass};
       const uint64_t r0_ws = (new_planner_.last_verified_memory && new_planner_.last_verified_memory->workspace > 0)
                                  ? new_planner_.last_verified_memory->workspace
@@ -10916,7 +11136,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
           if (en.kind != plan::MemoryEntry::Kind::moe_expert) continue;
           const int home_cap = (en.layer >= 0 && size_t(en.layer) < new_planner_.layer_residency.size())
                                    ? new_planner_.layer_residency[size_t(en.layer)].resident_experts
-                                   : new_planner_.active.placement.experts_per_layer;
+                                   : plan::plan_min_resident_experts(new_planner_.active.placement);
           if (en.expert >= loan_e && en.expert < home_cap && sum <= UINT64_MAX - en.bytes) {
             sum += en.bytes;
           }
@@ -10930,33 +11150,36 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
                   qrep.stay_quoted, qrep.stay_return_quoted, qrep.stay_refused, qrep.loan_outward_quoted,
                   qrep.loan_return_quoted, qrep.loan_refused);
       }
-      quoted_all = plan::CandidateSource::enumerate(runtime_baked, *new_planner_.table, &enum_err);
-      // Never retain candidates the loaded backend cannot execute: pass_by_pass and the opened cold_path only.
-      quoted_all.erase(
-          std::remove_if(quoted_all.begin(), quoted_all.end(),
-                         [&](const plan::QuotedCandidate& qc) {
-                           return qc.plan.order != interfaces::PrefillOrder::pass_by_pass ||
-                                  qc.plan.cold_path != new_planner_.active.placement.cold_path;
-                         }),
-          quoted_all.end());
-      if (quoted_all.empty() && !enum_err.empty()) {
-        log::warn("flyx: CandidateSource::enumerate returned 0 candidates: %s (first quote refusal: %s)",
-                  enum_err.c_str(), qrep.first_refusal.c_str());
+      qset = build_plans_from_table(runtime_baked, *new_planner_.table);
+      // Never retain plans the loaded backend cannot execute: pass_by_pass and the opened cold_path only.
+      for (size_t i = 0; i < qset.plans.size();) {
+        if (qset.plans[i].order != interfaces::PrefillOrder::pass_by_pass ||
+            plan::plan_cold_path(qset.plans[i]) != plan::plan_cold_path(new_planner_.active.placement)) {
+          qset.plans.erase(qset.plans.begin() + std::ptrdiff_t(i));
+          qset.overlays.erase(qset.overlays.begin() + std::ptrdiff_t(i));
+          qset.bills.erase(qset.bills.begin() + std::ptrdiff_t(i));
+        } else {
+          ++i;
+        }
+      }
+      if (qset.plans.empty()) {
+        log::warn("flyx: build_plans_from_table returned 0 plans (first quote refusal: %s)",
+                  qrep.first_refusal.c_str());
       }
     }
-    std::vector<plan::OffloadPlan> cand_plans;
+    std::vector<plan::OffloadPlan> cand_plans = qset.plans;
+    std::vector<plan::PlanTrafficOverlay> cand_overlays = qset.overlays;
     int w_max = std::max(1, prefill_chunk_);
-    for (const auto& qc : quoted_all) {
-      cand_plans.push_back(qc.plan);
-      w_max = std::max(w_max, qc.plan.rows_per_pass);
+    for (const auto& p : cand_plans) {
+      w_max = std::max(w_max, p.rows_per_pass);
     }
     if (cand_plans.empty()) {
-      plan::OffloadPlan fallback_p;
-      fallback_p.experts_per_layer = new_planner_.active.placement.experts_per_layer;
-      fallback_p.rows_per_pass = std::max(1, prefill_chunk_);
-      fallback_p.cold_path = new_planner_.active.placement.cold_path;
-      fallback_p.order = new_planner_.active.placement.order;
-      cand_plans.push_back(fallback_p);
+      cand_plans.push_back(plan::make_uniform_plan(n_layers, new_planner_.gpu_layers >= n_layers,
+                                                   plan::plan_min_resident_experts(new_planner_.active.placement),
+                                                   std::max(1, prefill_chunk_),
+                                                   plan::plan_cold_path(new_planner_.active.placement),
+                                                   new_planner_.active.placement.order, false));
+      cand_overlays.emplace_back();
     }
 
     const auto pass_layers = model_->pass_layers();
@@ -10997,8 +11220,12 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
           layout.insert(layout.begin(), 0);
           layout.push_back(0);
         }
-        for (auto& candidate : quoted_all)
-          for (auto& overlay : candidate.layer_overlays) ++overlay.layer;
+        for (auto& ov : qset.overlays) {
+          for (auto& overlay : ov.layer_overlays) ++overlay.layer;
+        }
+        for (auto& ov : cand_overlays) {
+          for (auto& overlay : ov.layer_overlays) ++overlay.layer;
+        }
         if (new_planner_.table) {
           using Location = plan::MemoryLocation;
           new_planner_.table->record_pass_weight(pass_layers.embed_block, pass_layers.embed_bytes,
@@ -11021,10 +11248,11 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     t_sizes.single_layer_bytes = single_layer_b > 0.0 ? single_layer_b : (32.0 * 1024.0 * 1024.0);
     t_sizes.max_batch_bytes = std::max(t_sizes.single_layer_bytes * 2.0, 64.0 * 1024.0 * 1024.0);
     exec::ResidencyProbeSizes r_sizes;
-    if (dyn_.on && max_experts > 0 && new_planner_.active.placement.experts_per_layer > 0) {
+    const int active_exp = plan::plan_min_resident_experts(new_planner_.active.placement);
+    if (dyn_.on && max_experts > 0 && active_exp > 0) {
       const double ub = t_sizes.single_expert_bytes;
       r_sizes.small_shrink_bytes = ub;
-      r_sizes.large_shrink_bytes = ub * double(std::max(2, new_planner_.active.placement.experts_per_layer / 4));
+      r_sizes.large_shrink_bytes = ub * double(std::max(2, active_exp / 4));
       r_sizes.small_grow_bytes = ub;
       r_sizes.large_grow_bytes = r_sizes.large_shrink_bytes;
     }
@@ -11106,7 +11334,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       return -1;
     };
 
-    const int home_exp = dyn_.on ? new_planner_.active.placement.experts_per_layer : -1;
+    const int home_exp = dyn_.on ? plan::plan_min_resident_experts(new_planner_.active.placement) : -1;
     const int probe_max_ctx = ctx_max_probe + std::max(w_max, FLYX_MAX_ROWS) + FLYX_MAX_ROWS;
     exec::StartupProbeOps probe_ops = exec::make_backend_startup_probe_ops(
         api_, bm_, home_exp, nullptr, nullptr, find_rep_block, probe_max_ctx);
@@ -11159,13 +11387,31 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     // Live workspace admission has the backend's allocation granularity and
     // reserve. A width it rejects belongs in the startup trace, not in the
     // feasible candidates handed to the pricer.
-    std::erase_if(quoted_all, [&](const auto& quoted) {
-      return std::any_of(startup_rep.width_shortfalls.begin(), startup_rep.width_shortfalls.end(),
-                         [&](const auto& room) { return room.width == quoted.plan.rows_per_pass; });
-    });
+    for (size_t i = 0; i < qset.plans.size();) {
+      const bool short_w = std::any_of(
+          startup_rep.width_shortfalls.begin(), startup_rep.width_shortfalls.end(),
+          [&](const auto& room) { return room.width == qset.plans[i].rows_per_pass; });
+      if (short_w) {
+        qset.plans.erase(qset.plans.begin() + std::ptrdiff_t(i));
+        qset.overlays.erase(qset.overlays.begin() + std::ptrdiff_t(i));
+        qset.bills.erase(qset.bills.begin() + std::ptrdiff_t(i));
+      } else {
+        ++i;
+      }
+    }
+    for (size_t i = 0; i < cand_plans.size();) {
+      const bool short_w = std::any_of(
+          startup_rep.width_shortfalls.begin(), startup_rep.width_shortfalls.end(),
+          [&](const auto& room) { return room.width == cand_plans[i].rows_per_pass; });
+      if (short_w) {
+        cand_plans.erase(cand_plans.begin() + std::ptrdiff_t(i));
+        cand_overlays.erase(cand_overlays.begin() + std::ptrdiff_t(i));
+      } else {
+        ++i;
+      }
+    }
     // Measure temporary own_row_buffers lifecycle (plan_lower(temporary=1) alloc and plan_free release)
     // for every quoted own_row_buffers=true width not already covered by the per-model startup cache.
-    // This prices the real VMM alloc/zero/unmap/release cost as a measured move with zero hardcoded ms.
     {
       struct RbProbeTarget {
         uint64_t workspace_bytes = 0;
@@ -11173,12 +11419,14 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         plan::OffloadPlan plan;
       };
       std::vector<RbProbeTarget> rb_targets;
-      for (const auto& qc : quoted_all) {
-        if (!qc.plan.own_row_buffers || qc.workspace_bytes == 0 || qc.plan.rows_per_pass <= 0) continue;
+      for (size_t qi = 0; qi < qset.plans.size(); ++qi) {
+        const auto& pl = qset.plans[qi];
+        const uint64_t ws_b = qi < qset.overlays.size() ? qset.overlays[qi].workspace_bytes : 0;
+        if (!pl.own_row_buffers || ws_b == 0 || pl.rows_per_pass <= 0) continue;
         const bool dup = std::any_of(rb_targets.begin(), rb_targets.end(), [&](const RbProbeTarget& t) {
-          return t.workspace_bytes == qc.workspace_bytes;
+          return t.workspace_bytes == ws_b;
         });
-        if (!dup) rb_targets.push_back(RbProbeTarget{qc.workspace_bytes, qc.plan.rows_per_pass, qc.plan});
+        if (!dup) rb_targets.push_back(RbProbeTarget{ws_b, pl.rows_per_pass, pl});
       }
       std::sort(rb_targets.begin(), rb_targets.end(),
                 [](const RbProbeTarget& a, const RbProbeTarget& b) { return a.workspace_bytes < b.workspace_bytes; });
@@ -11277,7 +11525,8 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     std::string build_missing;
     const double t0_build = os::now_ms();
     auto built_single =
-        plan::PlanPrices::build(single_dom, quoted_all, single_pricer, single_moves, plan::choose, &build_missing, "load");
+        plan::PlanPrices::build(single_dom, cand_plans, cand_overlays, single_pricer, single_moves, plan::choose,
+                                &build_missing, "load");
     const double build_ms = std::max(0.0, os::now_ms() - t0_build);
     if (!built_single || !built_single->valid) {
       const std::string ref_why =
@@ -11303,44 +11552,49 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     for (const auto& candidate : built_single->merged_candidates) {
       const auto& p = candidate.plan;
       if (p.own_row_buffers || p.rows_per_pass > prefill_chunk_ ||
-          p.experts_per_layer != active_prefill.experts_per_layer || p.cold_path != active_prefill.cold_path ||
+          plan::plan_min_resident_experts(p) != plan::plan_min_resident_experts(active_prefill) ||
+          plan::plan_cold_path(p) != plan::plan_cold_path(active_prefill) ||
           p.order != active_prefill.order) continue;
       std::string lower_error;
       if (!step4_get_or_lower_prefill_plan(p, p.rows_per_pass, &lower_error) && opt_.verbose)
         log::info("flyx: prefill plan of %d rows was not prepared at load (%s)", p.rows_per_pass, lower_error.c_str());
     }
 
-    auto make_fused_cands = [](const std::vector<plan::QuotedCandidate>& src, const std::string& start_id) {
-      std::vector<plan::QuotedCandidate> out;
-      // Fused decode runs on per-sequence round buffers (own_row_buffers=false, pass_by_pass)
-      // at launch widths 1..FLYX_MAX_ROWS. Deduplicate by (experts_per_layer, cold_path),
-      // preferring the zero-move R0 stay candidate (candidate_id == start_id).
-      std::vector<std::pair<std::pair<int, interfaces::ColdExpertPath>, const plan::QuotedCandidate*>> chosen;
-      for (const auto& qc : src) {
-        if (qc.plan.own_row_buffers || qc.plan.order != interfaces::PrefillOrder::pass_by_pass) continue;
-        const auto key = std::make_pair(qc.plan.experts_per_layer, qc.plan.cold_path);
+    auto make_fused_cands = [](const QuotedPlanSet& src, const std::string& start_id) {
+      std::pair<std::vector<plan::OffloadPlan>, std::vector<plan::PlanTrafficOverlay>> out;
+      std::vector<std::pair<std::pair<int, interfaces::ColdExpertPath>, size_t>> chosen;
+      for (size_t i = 0; i < src.plans.size(); ++i) {
+        const auto& pl = src.plans[i];
+        if (pl.own_row_buffers || pl.order != interfaces::PrefillOrder::pass_by_pass) continue;
+        const auto key = std::make_pair(plan::plan_min_resident_experts(pl), plan::plan_cold_path(pl));
+        const std::string& cid = (i < src.overlays.size()) ? src.overlays[i].outward_quote.candidate_id : std::string();
         auto it = std::find_if(chosen.begin(), chosen.end(), [&](const auto& p) { return p.first == key; });
         if (it == chosen.end()) {
-          chosen.emplace_back(key, &qc);
-        } else if (!start_id.empty() && qc.candidate_id == start_id && it->second->candidate_id != start_id) {
-          it->second = &qc;
+          chosen.emplace_back(key, i);
+        } else {
+          const std::string& prev_cid =
+              (it->second < src.overlays.size()) ? src.overlays[it->second].outward_quote.candidate_id : std::string();
+          if (!start_id.empty() && cid == start_id && prev_cid != start_id) {
+            it->second = i;
+          }
         }
       }
-      for (const auto& [_, qp] : chosen) {
+      for (const auto& [_, idx] : chosen) {
         for (int r = 1; r <= FLYX_MAX_ROWS; ++r) {
-          plan::QuotedCandidate fc = *qp;
-          fc.plan.rows_per_pass = r;
-          fc.plan.own_row_buffers = false;
-          fc.plan.order = interfaces::PrefillOrder::pass_by_pass;
-          out.push_back(std::move(fc));
+          plan::OffloadPlan fp = src.plans[idx];
+          fp.rows_per_pass = r;
+          fp.own_row_buffers = false;
+          fp.order = interfaces::PrefillOrder::pass_by_pass;
+          out.first.push_back(std::move(fp));
+          out.second.push_back(idx < src.overlays.size() ? src.overlays[idx] : plan::PlanTrafficOverlay{});
         }
       }
       return out;
     };
     std::shared_ptr<const plan::PlanPrices> fused_ptr;
-    const auto fused_cands = make_fused_cands(quoted_all, r0_cand_id);
+    const auto fused_cands = make_fused_cands(qset, r0_cand_id);
     double fused_build_ms = 0.0;
-    {
+    if (!fused_cands.first.empty()) {
       plan::PassPricer fused_pricer(runtime_baked, new_planner_speed_, plan::BatchKind::fused_decode,
                                     live_lw_into, buf_slots, req.dtypes);
       if (req.branch_points) fused_pricer.set_branch_points_fn(*req.branch_points);
@@ -11349,8 +11603,8 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       plan::MoveCost fused_moves(fused_ts);
       std::string fused_missing;
       const double t0_fused = os::now_ms();
-      if (auto bf = plan::PlanPrices::build(fused_dom, fused_cands, fused_pricer, fused_moves, plan::choose,
-                                            &fused_missing, "load");
+      if (auto bf = plan::PlanPrices::build(fused_dom, fused_cands.first, fused_cands.second, fused_pricer, fused_moves,
+                                            plan::choose, &fused_missing, "load");
           bf && bf->valid) {
         fused_build_ms = std::max(0.0, os::now_ms() - t0_fused);
         fused_ptr = std::make_shared<plan::PlanPrices>(std::move(*bf));
@@ -11366,14 +11620,17 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     step4_runtime_baked_ = runtime_baked;
     step4_prices_mgr_ = std::make_unique<exec::PlanPricesManager>();
     auto single_ptr = std::make_shared<plan::PlanPrices>(*new_planner_.single_plan_prices);
-    const auto saved_cands = single_ptr->candidates;
-    const auto saved_fused_cands = fused_cands;
+    const auto saved_plans = single_ptr->candidates;
+    const auto saved_overlays = single_ptr->overlays;
+    const auto saved_fused_plans = fused_cands.first;
+    const auto saved_fused_overlays = fused_cands.second;
     const auto saved_sk = new_planner_stage_kernels_;
     const auto saved_lw_into = live_lw_into;
     const auto saved_bp = req.branch_points;
     const auto saved_dtypes = req.dtypes;
     step4_prices_mgr_->start(
-        [saved_cands, saved_fused_cands, saved_sk, saved_lw_into, saved_bp, saved_dtypes, buf_slots, single_dom,
+        [saved_plans, saved_overlays, saved_fused_plans, saved_fused_overlays, saved_sk, saved_lw_into, saved_bp,
+         saved_dtypes, buf_slots, single_dom,
          fused_dom](const plan::BakedState& b, const plan::SpeedTable& sp, const std::string& reason) {
           exec::PlanPricesManager::BuildResult br;
           const double t0 = os::now_ms();
@@ -11383,7 +11640,8 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
           plan::TimeSource ts(sp, plan::BatchKind::single);
           plan::MoveCost mv(ts);
           std::string miss;
-          auto sp_opt = plan::PlanPrices::build(single_dom, saved_cands, pr, mv, plan::choose, &miss, reason);
+          auto sp_opt = plan::PlanPrices::build(single_dom, saved_plans, saved_overlays, pr, mv, plan::choose, &miss,
+                                                reason);
           if (!sp_opt || !sp_opt->valid) {
             br.ok = false;
             br.refusal_reason = miss.empty() ? "PlanPrices rebuild refused" : miss;
@@ -11397,10 +11655,12 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
           plan::TimeSource fts(sp, plan::BatchKind::fused_decode);
           plan::MoveCost fmv(fts);
           std::string fmiss;
-          if (auto fp_opt = plan::PlanPrices::build(fused_dom, saved_fused_cands, fpr, fmv, plan::choose, &fmiss,
-                                                    reason);
-              fp_opt && fp_opt->valid) {
-            br.fused = std::make_shared<plan::PlanPrices>(std::move(*fp_opt));
+          if (!saved_fused_plans.empty()) {
+            if (auto fp_opt = plan::PlanPrices::build(fused_dom, saved_fused_plans, saved_fused_overlays, fpr, fmv,
+                                                      plan::choose, &fmiss, reason);
+                fp_opt && fp_opt->valid) {
+              br.fused = std::make_shared<plan::PlanPrices>(std::move(*fp_opt));
+            }
           }
           br.ok = true;
           br.build_ms = std::max(0.0, os::now_ms() - t0);
@@ -11415,7 +11675,8 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     const size_t plain = plain_round();
     const int warm_rows = std::min(prefill_chunk_, prompt_limit(opt_.max_ctx));
     if (opt_.warm_prefill && has_device_budget && new_planner_.gpu_layers >= n_layers &&
-        active_prefill.experts_per_layer >= max_experts && plain < plans_.rounds.size() && warm_rows > 0) {
+        plan::plan_min_resident_experts(active_prefill) >= max_experts && plain < plans_.rounds.size() &&
+        warm_rows > 0) {
       auto prompt = calibration_prompt();
       if (!prompt.empty()) {
         prompt.resize(std::min(prompt.size(), size_t(warm_rows)));
@@ -11444,28 +11705,40 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     }
     step4_prices_mgr_ = std::make_unique<exec::PlanPricesManager>();
     auto single_ptr = std::make_shared<plan::PlanPrices>(*new_planner_.single_plan_prices);
-    const auto saved_cands = single_ptr->candidates;
-    std::vector<plan::QuotedCandidate> saved_fused_cands;
+    const auto saved_plans = single_ptr->candidates;
+    const auto saved_overlays = single_ptr->overlays;
+    std::vector<plan::OffloadPlan> saved_fused_plans;
+    std::vector<plan::PlanTrafficOverlay> saved_fused_overlays;
     {
       const std::string start_id = step4_runtime_baked_->start_candidate_id.value_or(std::string());
-      std::vector<std::pair<std::pair<int, interfaces::ColdExpertPath>, const plan::QuotedCandidate*>> chosen;
-      for (const auto& qc : saved_cands) {
-        if (qc.plan.own_row_buffers || qc.plan.order != interfaces::PrefillOrder::pass_by_pass) continue;
-        const auto key = std::make_pair(qc.plan.experts_per_layer, qc.plan.cold_path);
+      std::vector<std::pair<std::pair<int, interfaces::ColdExpertPath>, size_t>> chosen;
+      for (size_t i = 0; i < saved_plans.size(); ++i) {
+        const auto& pl = saved_plans[i];
+        if (pl.own_row_buffers || pl.order != interfaces::PrefillOrder::pass_by_pass) continue;
+        const auto key = std::make_pair(plan::plan_min_resident_experts(pl), plan::plan_cold_path(pl));
+        const std::string& cid =
+            (i < saved_overlays.size()) ? saved_overlays[i].outward_quote.candidate_id : std::string();
         auto it = std::find_if(chosen.begin(), chosen.end(), [&](const auto& p) { return p.first == key; });
         if (it == chosen.end()) {
-          chosen.emplace_back(key, &qc);
-        } else if (!start_id.empty() && qc.candidate_id == start_id && it->second->candidate_id != start_id) {
-          it->second = &qc;
+          chosen.emplace_back(key, i);
+        } else {
+          const std::string& prev_cid = (it->second < saved_overlays.size())
+                                            ? saved_overlays[it->second].outward_quote.candidate_id
+                                            : std::string();
+          if (!start_id.empty() && cid == start_id && prev_cid != start_id) {
+            it->second = i;
+          }
         }
       }
-      for (const auto& [_, qp] : chosen) {
+      for (const auto& [_, idx] : chosen) {
         for (int r = 1; r <= FLYX_MAX_ROWS; ++r) {
-          plan::QuotedCandidate fc = *qp;
-          fc.plan.rows_per_pass = r;
-          fc.plan.own_row_buffers = false;
-          fc.plan.order = interfaces::PrefillOrder::pass_by_pass;
-          saved_fused_cands.push_back(std::move(fc));
+          plan::OffloadPlan fp = saved_plans[idx];
+          fp.rows_per_pass = r;
+          fp.own_row_buffers = false;
+          fp.order = interfaces::PrefillOrder::pass_by_pass;
+          saved_fused_plans.push_back(std::move(fp));
+          saved_fused_overlays.push_back(
+              idx < saved_overlays.size() ? saved_overlays[idx] : plan::PlanTrafficOverlay{});
         }
       }
     }
@@ -11487,13 +11760,17 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       plan::TimeSource fts(new_planner_speed_, plan::BatchKind::fused_decode);
       plan::MoveCost fmv(fts);
       std::string fmiss;
-      if (auto fp_opt = plan::PlanPrices::build(fused_dom, saved_fused_cands, fpr, fmv, plan::choose, &fmiss, "load");
-          fp_opt && fp_opt->valid) {
-        fused_ptr = std::make_shared<plan::PlanPrices>(std::move(*fp_opt));
+      if (!saved_fused_plans.empty()) {
+        if (auto fp_opt = plan::PlanPrices::build(fused_dom, saved_fused_plans, saved_fused_overlays, fpr, fmv,
+                                                  plan::choose, &fmiss, "load");
+            fp_opt && fp_opt->valid) {
+          fused_ptr = std::make_shared<plan::PlanPrices>(std::move(*fp_opt));
+        }
       }
     }
     step4_prices_mgr_->start(
-        [saved_cands, saved_fused_cands, saved_dom, fused_dom, saved_sk, saved_lw_into, saved_bp, saved_dtypes,
+        [saved_plans, saved_overlays, saved_fused_plans, saved_fused_overlays, saved_dom, fused_dom, saved_sk,
+         saved_lw_into, saved_bp, saved_dtypes,
          buf_slots](const plan::BakedState& b, const plan::SpeedTable& sp, const std::string& reason) {
           exec::PlanPricesManager::BuildResult br;
           const double t0 = os::now_ms();
@@ -11503,7 +11780,8 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
           plan::TimeSource ts(sp, plan::BatchKind::single);
           plan::MoveCost mv(ts);
           std::string miss;
-          auto sp_opt = plan::PlanPrices::build(saved_dom, saved_cands, pr, mv, plan::choose, &miss, reason);
+          auto sp_opt =
+              plan::PlanPrices::build(saved_dom, saved_plans, saved_overlays, pr, mv, plan::choose, &miss, reason);
           if (!sp_opt || !sp_opt->valid) {
             br.ok = false;
             br.refusal_reason = miss.empty() ? "PlanPrices rebuild refused" : miss;
@@ -11517,10 +11795,12 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
           plan::TimeSource fts(sp, plan::BatchKind::fused_decode);
           plan::MoveCost fmv(fts);
           std::string fmiss;
-          if (auto fp_opt = plan::PlanPrices::build(fused_dom, saved_fused_cands, fpr, fmv, plan::choose, &fmiss,
-                                                    reason);
-              fp_opt && fp_opt->valid) {
-            br.fused = std::make_shared<plan::PlanPrices>(std::move(*fp_opt));
+          if (!saved_fused_plans.empty()) {
+            if (auto fp_opt = plan::PlanPrices::build(fused_dom, saved_fused_plans, saved_fused_overlays, fpr, fmv,
+                                                      plan::choose, &fmiss, reason);
+                fp_opt && fp_opt->valid) {
+              br.fused = std::make_shared<plan::PlanPrices>(std::move(*fp_opt));
+            }
           }
           br.ok = true;
           br.build_ms = std::max(0.0, os::now_ms() - t0);

@@ -105,8 +105,8 @@ void test_enabled_trace_end_to_end_fake_data() {
   prices.valid = true;
   prices.domain = {plan::BatchKind::single, 64, 4096};
   prices.baked.residency = {plan::LayerResidency{true, 8, 256}};
-  plan::OffloadPlan chosen{4, 32, interfaces::ColdExpertPath::gpu_reads_ram,
-                           interfaces::PrefillOrder::pass_by_pass, false};
+  plan::OffloadPlan chosen = plan::make_uniform_plan(
+      1, true, 4, 32, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::pass_by_pass, false);
   plan::MergedCandidate mc;
   mc.plan = chosen;
   mc.canonical_index = 0;
@@ -149,8 +149,8 @@ void test_enabled_trace_end_to_end_fake_data() {
     u.split_runs = {plan::SplitRun{512, 16, 1, 0, plan::WorkPhase::decode, false, {}}};
     u.chosen_plan = chosen;
     u.runner_up_ms = 15.0;
-    u.runner_up_plan = plan::OffloadPlan{8, 16, interfaces::ColdExpertPath::cpu,
-                                         interfaces::PrefillOrder::layer_by_layer, false};
+    u.runner_up_plan = plan::make_uniform_plan(1, true, 8, 16, interfaces::ColdExpertPath::cpu,
+                                               interfaces::PrefillOrder::layer_by_layer, false);
     u.runner_up_reason = "higher total priced ms";
     u.priced_move_out_ms = 2.0;
     u.priced_pass_ms = 8.5;
@@ -239,16 +239,16 @@ void test_distinct_runner_up_tie_label_and_decode_reuse() {
   prices.baked.split_rules.max_rows = 64;
   prices.baked.split_rules.align = 1;
 
-  const plan::OffloadPlan p_win{8, 16, interfaces::ColdExpertPath::gpu_reads_ram,
-                                interfaces::PrefillOrder::pass_by_pass, false};
-  const plan::OffloadPlan p_same_width{8, 32, interfaces::ColdExpertPath::gpu_reads_ram,
-                                       interfaces::PrefillOrder::pass_by_pass, false};
-  const plan::OffloadPlan p_same_unstreamed_lbl{8, 16, interfaces::ColdExpertPath::gpu_reads_ram,
-                                                interfaces::PrefillOrder::layer_by_layer, false};
-  const plan::OffloadPlan p_distinct_tie{8, 16, interfaces::ColdExpertPath::cpu,
-                                         interfaces::PrefillOrder::pass_by_pass, false};
-  const plan::OffloadPlan p_unpriced{8, 16, interfaces::ColdExpertPath::gpu_and_cpu,
-                                     interfaces::PrefillOrder::pass_by_pass, false};
+  const plan::OffloadPlan p_win = plan::make_uniform_plan(
+      1, true, 8, 16, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::pass_by_pass, false);
+  const plan::OffloadPlan p_same_width = plan::make_uniform_plan(
+      1, true, 8, 32, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::pass_by_pass, false);
+  const plan::OffloadPlan p_same_unstreamed_lbl = plan::make_uniform_plan(
+      1, true, 8, 16, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::layer_by_layer, false);
+  const plan::OffloadPlan p_distinct_tie = plan::make_uniform_plan(
+      1, true, 8, 16, interfaces::ColdExpertPath::cpu, interfaces::PrefillOrder::pass_by_pass, false);
+  const plan::OffloadPlan p_unpriced = plan::make_uniform_plan(
+      1, true, 8, 16, interfaces::ColdExpertPath::gpu_and_cpu, interfaces::PrefillOrder::pass_by_pass, false);
 
   std::vector<plan::PickScratch::EvaluatedCandidate> evals;
   auto push_ev = [&](const plan::OffloadPlan* pl, int idx, bool ok, double ms, std::string miss = {}) {
@@ -280,10 +280,10 @@ void test_distinct_runner_up_tie_label_and_decode_reuse() {
 
   // 2. UnitTraceRecord serializes missing scope, counts ONLY ok==true in candidates_priced,
   //    separates priced/unpriced/pruned per cold path, and falls back if an unpriced missing reason was empty.
-  const plan::OffloadPlan p_pruned{4, 16, interfaces::ColdExpertPath::gpu_reads_ram,
-                                   interfaces::PrefillOrder::pass_by_pass, false};
-  const plan::OffloadPlan p_unpriced_empty{2, 16, interfaces::ColdExpertPath::cpu,
-                                           interfaces::PrefillOrder::pass_by_pass, false};
+  const plan::OffloadPlan p_pruned = plan::make_uniform_plan(
+      1, true, 4, 16, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::pass_by_pass, false);
+  const plan::OffloadPlan p_unpriced_empty = plan::make_uniform_plan(
+      1, true, 2, 16, interfaces::ColdExpertPath::cpu, interfaces::PrefillOrder::pass_by_pass, false);
 
   exec::UnitTraceRecord rec;
   rec.unit_id = 42;
@@ -340,8 +340,8 @@ void test_distinct_runner_up_tie_label_and_decode_reuse() {
                                                             std::nullopt, std::nullopt, 0.0}};
     streamed_prices.baked.split_rules.max_rows = 64;
     streamed_prices.baked.split_rules.align = 1;
-    const plan::OffloadPlan p_lbl_higher{8, 16, interfaces::ColdExpertPath::gpu_reads_ram,
-                                         interfaces::PrefillOrder::layer_by_layer, false};
+    const plan::OffloadPlan p_lbl_higher = plan::make_uniform_plan(
+        1, false, 8, 16, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::layer_by_layer, false);
     std::vector<plan::PickScratch::EvaluatedCandidate> mp_evals;
     auto push_mp = [&](const plan::OffloadPlan* pl, int idx, double ms) {
       plan::PickScratch::EvaluatedCandidate ev;
@@ -412,10 +412,10 @@ void test_distinct_runner_up_tie_label_and_decode_reuse() {
 }
 
 void test_assumed_values_tags() {
-  const plan::OffloadPlan p_unset{4, 16, interfaces::ColdExpertPath::gpu_and_cpu,
-                                  interfaces::PrefillOrder::pass_by_pass, false};
-  const plan::OffloadPlan p_explicit{4, 32, interfaces::ColdExpertPath::gpu_and_cpu,
-                                     interfaces::PrefillOrder::pass_by_pass, false};
+  const plan::OffloadPlan p_unset = plan::make_uniform_plan(
+      1, true, 4, 16, interfaces::ColdExpertPath::gpu_and_cpu, interfaces::PrefillOrder::pass_by_pass, false);
+  const plan::OffloadPlan p_explicit = plan::make_uniform_plan(
+      1, true, 4, 32, interfaces::ColdExpertPath::gpu_and_cpu, interfaces::PrefillOrder::pass_by_pass, false);
 
   plan::PlanPrices prices;
   prices.valid = true;

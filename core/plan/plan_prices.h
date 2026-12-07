@@ -1,12 +1,12 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Plan prices (2D offload, Section 5 Fifth Revision): compile every feasible
+// Plan prices (2D offload, Section 5): compile every feasible
 // merged candidate's lowered program once per baked state, and price every
 // candidate at the unit's exact SplitInput with zero allocation and pruning
 // against the incumbent. Retires the 2-D cell-bisection table (PlanTable,
 // survivors, K, cell, global edges, noise-width closure).
 //
 // Build (per baked state, background, debounced, atomic swap):
-// 1. Enumerate via CandidateSource; merge equivalent candidates over the domain
+// 1. Accept generated OffloadPlans; merge equivalent candidates over the domain
 //    (keeping earliest canonical ID for ties).
 // 2. Intern each bare program once preserving layer order; layers of the same
 //    execution signature share leaf handles while keeping layer-specific state.
@@ -35,7 +35,6 @@
 #include <vector>
 
 #include "core/plan/baked_state.h"
-#include "core/plan/candidate_source.h"
 #include "core/plan/choose.h"
 #include "core/plan/memory_table.h"
 #include "core/plan/move_cost.h"
@@ -285,12 +284,55 @@ struct MergedCandidate {
   }
 };
 
+// Section 3 gap record when the backend cannot run the physical optimum.
+struct GapRecord {
+  bool has_gap = false;
+  double executable_total_ms = 0.0;
+  double optimal_total_ms = 0.0;
+  double gap_ms = 0.0;
+  std::vector<std::string> missing_actions;
+  OffloadPlan optimal_plan;
+  bool operator==(const GapRecord&) const = default;
+};
+
+// One generated layout trace entry recorded per unit in --plan-trace.
+struct GeneratedLayoutTrace {
+  bool optimal = false;
+  int width = 0;
+  interfaces::PrefillOrder order = interfaces::PrefillOrder::pass_by_pass;
+  int resident_dense_layers = 0;
+  int resident_experts_total = 0;
+  bool embed_on_device = false;
+  bool head_on_device = false;
+  uint64_t stream_bytes = 0;
+  double compute_ms = 0.0;   // C(w): pass compute time for width w
+  double transfer_ms = 0.0;  // T(w): stream bytes / measured upload speed
+  double total_ms = 0.0;
+  double move_out_ms = 0.0;
+  double pass_ms = 0.0;
+  double move_back_ms = 0.0;
+  bool priced_ok = false;
+  bool priced_whole_graph = false;  // true when "whole_graph", false when "stage_sum"
+  std::string missing;
+  std::vector<std::string> kept_items;
+  bool operator==(const GeneratedLayoutTrace&) const = default;
+};
+
 // Lookup result returned by pick_offload_plan. plan == nullptr iff
-// no_plan != NoPlanReason::none. Exposes L2 quotes directly for L4 apply/return.
+// no_plan != NoPlanReason::none. Exposes price parts, gap record, and L2
+// quotes directly for L4 apply/return and trace logging.
 struct PickedPlan {
   const OffloadPlan* plan = nullptr;
   NoPlanReason no_plan = NoPlanReason::none;
   OptimalityStatus optimality = OptimalityStatus::none;
+  double total_ms = 0.0;
+  double move_out_ms = 0.0;
+  double pass_ms = 0.0;
+  double move_back_ms = 0.0;
+  double noise_ms = 0.0;
+  const OffloadPlan* optimal_plan = nullptr;
+  double optimal_total_ms = 0.0;
+  const GapRecord* gap = nullptr;
   const QuoteRef* outward_quote = nullptr;
   const QuoteRef* return_quote = nullptr;
   const QuoteRequest* return_quote_request = nullptr;
@@ -367,6 +409,19 @@ struct PickScratch {
   int winner_hidden_transfers = 0;
   bool picked_sampled = false;
   bool picked_compiled = false;
+  double optimal_total_ms = 0.0;
+  double optimal_move_out_ms = 0.0;
+  double optimal_pass_ms = 0.0;
+  double optimal_move_back_ms = 0.0;
+  int w_star = 0;                  // narrowest width with T(w) <= C(w) (0 = none)
+  int picked_width_balance = 0;    // 0 = none, 1 = at_w_star, 2 = past_w_star, -1 = below_w_star
+  double balance_compute_saved_ms = 0.0;
+  double balance_extra_return_ms = 0.0;
+  OffloadPlan owned_chosen_plan;
+  OffloadPlan owned_optimal_plan;
+  GapRecord gap;
+  std::vector<GeneratedLayoutTrace> generated_layouts;
+  std::vector<LayerResidency> scratch_residency;
 
   void reserve(size_t max_candidates, size_t max_distinct_widths = 16, size_t max_passes = 32, size_t n_layers = 1,
                size_t max_experts = 0, size_t max_stages_per_layer = 16, size_t max_slots = 1,
@@ -381,6 +436,19 @@ struct PickScratch {
     winner_split.runs.reserve(std::max<size_t>(4, max_passes));
     passes.passes.reserve(std::max<size_t>(1, max_passes));
     winner_joins.reserve(16);
+    const size_t nl = std::max<size_t>(1, n_layers);
+    owned_chosen_plan.layers.reserve(nl);
+    owned_chosen_plan.moves_before.steps.reserve(nl * 2 + 4);
+    owned_chosen_plan.moves_after.steps.reserve(nl * 2 + 4);
+    owned_optimal_plan.layers.reserve(nl);
+    owned_optimal_plan.moves_before.steps.reserve(nl * 2 + 4);
+    owned_optimal_plan.moves_after.steps.reserve(nl * 2 + 4);
+    gap.optimal_plan.layers.reserve(nl);
+    gap.optimal_plan.moves_before.steps.reserve(nl * 2 + 4);
+    gap.optimal_plan.moves_after.steps.reserve(nl * 2 + 4);
+    gap.missing_actions.reserve(8);
+    generated_layouts.reserve(std::max<size_t>(4, max_candidates * 2));
+    scratch_residency.reserve(nl);
     pricing.reserve(max_work_passes, n_layers, max_experts, max_stages_per_layer, max_slots, max_cpu_stages,
                     min_ram_intervals);
   }
@@ -392,7 +460,16 @@ struct PickScratch {
                pass_geom_cache.capacity() * sizeof(CachedPassGeometry) +
                winner_split.runs.capacity() * sizeof(SplitRun) +
                passes.passes.capacity() * sizeof(PassShape) +
-               winner_joins.capacity() * sizeof(JoinStats) + pricing.allocated_bytes();
+               winner_joins.capacity() * sizeof(JoinStats) +
+               owned_chosen_plan.layers.capacity() * sizeof(LayerPlan) +
+               owned_chosen_plan.moves_before.steps.capacity() * sizeof(MoveStep) +
+               owned_chosen_plan.moves_after.steps.capacity() * sizeof(MoveStep) +
+               owned_optimal_plan.layers.capacity() * sizeof(LayerPlan) +
+               owned_optimal_plan.moves_before.steps.capacity() * sizeof(MoveStep) +
+               owned_optimal_plan.moves_after.steps.capacity() * sizeof(MoveStep) +
+               generated_layouts.capacity() * sizeof(GeneratedLayoutTrace) +
+               scratch_residency.capacity() * sizeof(LayerResidency) +
+               pricing.allocated_bytes();
     for (const auto& cs : split_cache) b += cs.split.runs.capacity() * sizeof(SplitRun);
     return b;
   }
@@ -407,7 +484,7 @@ struct PlanDomain {
   int rows_max = 1;
   int ctx_max = 0;
   bool collect_trace = false;
-  bool fused_stay_only_at_most_3_cold_paths = false;  // explicit eligibility rule (Section 5 Lookup Step 4)
+  bool fused_no_move_only_at_most_3_cold_paths = false;  // explicit eligibility rule (Section 5 Lookup Step 4)
   bool plain_mode = false;  // Section 5 "Run first" Plain seam: replay passes (<=16 1-by-1, >16 sampled), no compilation/pruning
   bool compile_hot_decode = false;  // When plain_mode is true, still compile hot_decode_profiles (rows <= FLYX_MAX_ROWS) for sub-us decode
   bool operator==(const PlanDomain&) const = default;
@@ -416,7 +493,7 @@ struct PlanDomain {
 // Which implementation built PlanPrices for every Section 13 seam.
 struct PlanSeamNames {
   const char* work_key = "";
-  const char* candidate_source = "";
+  const char* layout_generator = "";
   const char* layer_inputs = "";
   const char* split_passes = "";
   const char* pricer = "";
@@ -482,6 +559,9 @@ struct FusedCandidateEntry {
   FusedFastProfile fast;
 };
 
+struct PlanFacts;
+struct PlanState;
+
 // Immutable Section 5 R5 build product replacing PlanTable.
 struct PlanPrices {
   static constexpr size_t kMaxLookupRamIntervals = ScheduleScratch::kMaxLookupRamIntervals;
@@ -501,21 +581,23 @@ struct PlanPrices {
                                          std::string* missing = nullptr, const std::string& reason = "",
                                          const char* chooser_name = nullptr,
                                          std::span<const LayerResidency> start_residency = {},
-                                         std::span<const LayerResidency> end_residency = {});
-  static std::optional<PlanPrices> build(const PlanDomain& domain, const std::vector<QuotedCandidate>& quoted,
+                                         std::span<const LayerResidency> end_residency = {},
+                                         const char* generator_name = nullptr,
+                                         const PlanFacts* facts = nullptr,
+                                         const PlanState* state = nullptr,
+                                         bool allow_ideal_pcie = false);
+  static std::optional<PlanPrices> build(const PlanDomain& domain, const std::vector<OffloadPlan>& plans,
+                                         const std::vector<PlanTrafficOverlay>& overlays,
                                          const PassPricer& pricer, const MoveCost& moves,
                                          int (*chooser)(std::span<const PricedCandidate>) = choose,
                                          std::string* missing = nullptr, const std::string& reason = "",
                                          const char* chooser_name = nullptr,
                                          std::span<const LayerResidency> start_residency = {},
-                                         std::span<const LayerResidency> end_residency = {});
-  static std::optional<PlanPrices> build(const PlanDomain& domain, const MemoryTable& memory_table,
-                                         const PassPricer& pricer, const MoveCost& moves,
-                                         int (*chooser)(std::span<const PricedCandidate>) = choose,
-                                         std::string* missing = nullptr, const std::string& reason = "",
-                                         const char* chooser_name = nullptr,
-                                         std::span<const LayerResidency> start_residency = {},
-                                         std::span<const LayerResidency> end_residency = {});
+                                         std::span<const LayerResidency> end_residency = {},
+                                         const char* generator_name = nullptr,
+                                         const PlanFacts* facts = nullptr,
+                                         const PlanState* state = nullptr,
+                                         bool allow_ideal_pcie = false);
 
   void init_scratch(PickScratch& scratch) const {
     scratch.reserve(std::max(merged_candidates.size(), candidates.size()), distinct_widths.size(),
@@ -532,9 +614,10 @@ struct PlanPrices {
   std::string reason;
   uint64_t build_epoch = 0;
 
-  // Step 1: raw and merged candidates.
-  std::vector<QuotedCandidate> candidates;
-  bool has_quoted_candidates = false;
+  // Step 1: raw plans, optional L2 traffic overlays, and merged candidates.
+  std::vector<OffloadPlan> candidates;
+  std::vector<PlanTrafficOverlay> overlays;
+  bool has_overlays = false;
   std::vector<MergedCandidate> merged_candidates;
   std::vector<int> distinct_widths;
 
@@ -543,7 +626,7 @@ struct PlanPrices {
   std::vector<InternedProgram> programs;
 
   // Fused-decode candidate lists indexed by launch rows R in 1..FLYX_MAX_ROWS.
-  std::array<std::vector<FusedCandidateEntry>, FLYX_MAX_ROWS + 1> fused_stay_by_rows;
+  std::array<std::vector<FusedCandidateEntry>, FLYX_MAX_ROWS + 1> fused_unchanged_by_rows;
   std::array<std::vector<FusedCandidateEntry>, FLYX_MAX_ROWS + 1> fused_move_by_rows;
   std::vector<std::vector<interfaces::LayerPlacementInput>> raw_layer_inputs;
 

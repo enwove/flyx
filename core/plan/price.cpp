@@ -5,13 +5,13 @@
 #include <utility>
 #include <vector>
 
-#include "core/plan/candidate_source.h"
+#include "core/plan/memory_table.h"
 
 namespace flyx::plan {
 
 UnitPriceBreakdown price_detailed(const BakedState& baked, const OffloadPlan& plan, const WorkKey& key,
                                   const PassPricer& pricer, const MoveCost& moves, const PassRules& rules,
-                                  bool collect_bounds, const QuotedCandidate* quote, PassPricerScratch* scratch,
+                                  bool collect_bounds, const PlanTrafficOverlay* quote, PassPricerScratch* scratch,
                                   std::vector<PassShape>* pass_buf, const PrecomputedMove* precomputed_move,
                                   std::span<const interfaces::LayerPlacementInput> precomputed_inputs,
                                   const std::string* precomputed_pkey) {
@@ -118,7 +118,7 @@ PricedTime price_fused(const BakedState& baked, const OffloadPlan& plan,
   return price_detailed(baked, plan, key, pricer, moves, rules, false).total;
 }
 
-bool price_independent_transfers(const QuotedCandidate* quote, std::span<const PassShape> passes, BatchKind kind,
+bool price_independent_transfers(const PlanTrafficOverlay* quote, std::span<const PassShape> passes, BatchKind kind,
                                  const TimeSource& time, bool include_decode, double* extra_ms,
                                  std::string* missing, bool* contradicted) {
   if (extra_ms) *extra_ms = 0.0;

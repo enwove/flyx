@@ -8,7 +8,6 @@
 
 #include <type_traits>
 #include "core/interfaces/options.h"
-#include "core/plan/candidate_source.h"
 #include "core/plan/memory_table.h"
 #include "core/plan/price.h"
 #include "tests/common/check.h"
@@ -4703,11 +4702,29 @@ int main() {
               cq.ple_decode_pcie_pageable_traffic->host_memory_class == Lane::pageable,
           "MemoryTable preserves all four per-lane PLE terms untouched");
 
-    plan::BakedState baked;
-    baked.shared_row_buffers = 16;
-    auto cands = plan::CandidateSource::enumerate_for_load(baked, tbl, *needed, &err);
-    check(cands.size() == 1, "CandidateSource::enumerate_for_load yields candidate (" + err + ")");
-    const auto& qc = cands[0];
+    auto overlay_from_cq = [](const plan::MemoryNeeded::CandidateQuote& q) {
+      plan::PlanTrafficOverlay ov;
+      auto push_t = [&](const char* name, const std::optional<plan::MemoryNeeded::CandidateQuote::PcieTraffic>& t) {
+        if (!t.has_value()) return;
+        plan::IndependentTransferTerm term;
+        term.name = name;
+        term.kind = plan::IndependentTransferTerm::Kind::pcie_h2d;
+        term.host_memory_class = t->host_memory_class;
+        term.bytes = t->bytes;
+        term.phase = t->phase;
+        term.unit = t->unit;
+        term.counted_by = static_cast<plan::MemoryNeeded::CandidateQuote::BytesCountedBy>(t->counted_by);
+        term.scope = t->scope;
+        term.applies = t->applies;
+        ov.independent_transfers.push_back(std::move(term));
+      };
+      push_t("ple_prefill_pcie_pinned_traffic", q.ple_prefill_pcie_pinned_traffic);
+      push_t("ple_prefill_pcie_pageable_traffic", q.ple_prefill_pcie_pageable_traffic);
+      push_t("ple_decode_pcie_pinned_traffic", q.ple_decode_pcie_pinned_traffic);
+      push_t("ple_decode_pcie_pageable_traffic", q.ple_decode_pcie_pageable_traffic);
+      return ov;
+    };
+    const auto qc = overlay_from_cq(cq);
     auto find_term = [&](const char* name) -> const plan::IndependentTransferTerm* {
       for (const auto& t : qc.independent_transfers) {
         if (t.name == name) return &t;
@@ -4722,7 +4739,7 @@ int main() {
               t_pg && t_pg->bytes == 4096 && t_pg->host_memory_class == Lane::pageable &&
               t_dp && t_dp->bytes == 2048 && t_dp->host_memory_class == Lane::pinned &&
               t_dg && t_dg->bytes == 1024 && t_dg->host_memory_class == Lane::pageable,
-          "CandidateSource forwards all four per-lane PLE terms untouched");
+          "PlanTrafficOverlay preserves all four per-lane PLE terms untouched");
 
     plan::SpeedTable speed;
     auto add_series = [&](Lane mc, double rate, plan::BatchKind batch) {
@@ -4778,10 +4795,9 @@ int main() {
     auto bad_needed = bad_tbl.memory_needed(make_req(), &err);
     check(bad_needed.has_value() && !bad_needed->candidates[0].ple_prefill_pcie_pageable_traffic->host_memory_class,
           "MemoryTable does not overwrite std::nullopt lane on per-lane PLE term");
-    auto bad_cands = plan::CandidateSource::enumerate_for_load(baked, bad_tbl, *bad_needed, &err);
-    check(bad_cands.size() == 1 &&
-              !plan::price_independent_transfers(&bad_cands[0], std::span<const plan::PassShape>(&pass, 1),
-                                                 plan::BatchKind::single, ts_pre, false, &prefill_ms, &miss) &&
+    const auto bad_qc = overlay_from_cq(bad_needed->candidates[0]);
+    check(!plan::price_independent_transfers(&bad_qc, std::span<const plan::PassShape>(&pass, 1),
+                                               plan::BatchKind::single, ts_pre, false, &prefill_ms, &miss) &&
               miss.find("unknown PCIe lane") != std::string::npos,
           "dual-lane PLE with std::nullopt lane refuses explicitly (" + miss + ")");
 

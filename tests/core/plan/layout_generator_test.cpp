@@ -1,0 +1,821 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// Section 3 & Section 12 acceptance tests for LayoutGenerator, decode_layout,
+// transfer/compute balance (C(w), T(w), w*), Optimal vs Executable dual solve,
+// and Qwen3.8 64-layer synthetic walkthrough trace verification.
+#include "core/plan/layout_generator.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <limits>
+#include <string>
+#include <vector>
+
+#include "core/plan/move_cost.h"
+#include "core/plan/offload_planner.h"
+#include "core/plan/pass_pricer.h"
+#include "core/plan/plan_prices.h"
+#include "core/plan/plan_trace.h"
+#include "core/plan/speed_table.h"
+#include "tests/common/check.h"
+
+using namespace flyx;
+using namespace flyx::plan;
+using flyx::test::check;
+
+namespace {
+
+SpeedTableValue make_stv(double val) {
+  SpeedTableValue v;
+  v.value = val;
+  v.counted_by = TimeCountedBy::measurement;
+  v.sample_count = 4;
+  v.spread_ms = 0.0;
+  return v;
+}
+
+MeasurementSeries::Point make_pt(double work, double ms, int rows = 1, double bytes = 0.0) {
+  MeasurementSeries::Point p;
+  p.rows = rows;
+  p.bytes = bytes;
+  p.work = work;
+  p.min_ms = ms;
+  p.max_ms = ms;
+  p.sample_count = 4;
+  return p;
+}
+
+void setup_pcie_and_fixed_costs(SpeedTable& st, double h2d_bw_bytes_per_ms, double fixed_latency_ms = 0.01) {
+  st.copy_start_ms = make_stv(0.0);
+  st.sync_ms = make_stv(0.0);
+  st.graph_capture_ms = make_stv(1.0);
+  record_residency_point(st, ResidencySeries::Direction::shrink, 1e6, 0.05, 0.05, 4, nullptr);
+  record_residency_point(st, ResidencySeries::Direction::shrink, 1e11, 5.0, 5.0, 4, nullptr);
+  record_residency_point(st, ResidencySeries::Direction::grow, 1e6, 0.10, 0.10, 4, nullptr);
+  record_residency_point(st, ResidencySeries::Direction::grow, 1e11, 10.0, 10.0, 4, nullptr);
+
+  MeasurementSeries h2d;
+  h2d.varies = MeasurementSeries::Varies::bytes;
+  h2d.batch = BatchKind::single;
+  h2d.device = interfaces::WorkStage::Device::pcie_h2d;
+  h2d.host_memory_class = HostMemoryClass::pinned;
+  h2d.points = {
+      make_pt(1e5, fixed_latency_ms + 1e5 / h2d_bw_bytes_per_ms, 0, 1e5),
+      make_pt(1e11, fixed_latency_ms + 1e11 / h2d_bw_bytes_per_ms, 0, 1e11),
+  };
+  std::string diag;
+  check(insert_measurement_series(st, h2d, &diag), "insert pcie h2d: " + diag);
+
+  MeasurementSeries d2h = h2d;
+  d2h.device = interfaces::WorkStage::Device::pcie_d2h;
+  check(insert_measurement_series(st, d2h, &diag), "insert pcie d2h: " + diag);
+}
+
+void add_dense_compute_series(SpeedTable& st, const std::string& kernel, const interfaces::LayerDims& dims,
+                              double per_row_flops, double base_ms_per_pass, double per_row_ms) {
+  MeasurementSeries s;
+  s.varies = MeasurementSeries::Varies::rows;
+  s.batch = BatchKind::single;
+  s.device = interfaces::WorkStage::Device::gpu;
+  s.precision = FLYX_DT_BF16;
+  s.kernel = kernel;
+  s.dims = dims;
+  s.context_independent = true;
+  for (int r : {1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768}) {
+    const double work = per_row_flops * double(r);
+    const double ms = base_ms_per_pass + per_row_ms * double(r);
+    s.points.push_back(make_pt(work, ms, r, work));
+  }
+  std::string diag;
+  check(insert_measurement_series(st, s, &diag), "insert compute series: " + diag);
+}
+
+// Attaches a simple synthetic transformer / embed / head LayerWork model.
+void attach_synthetic_model(PlanFacts& facts, const interfaces::LayerDims& dims, double per_row_flops,
+                            const std::string& kernel = "mm_test") {
+  facts.stage_kernels = {{"gemm", kernel}};
+  facts.layer_work = [dims, per_row_flops, kernel, &facts](int layer, const interfaces::LayerWorkInput& in) {
+    interfaces::LayerWork lw;
+    lw.valid = true;
+    lw.routing_counted_by = interfaces::BytesCountedBy::bound;
+    lw.access_pattern_counted_by = interfaces::BytesCountedBy::bound;
+    lw.gpu_pcie_kv_counted_by = interfaces::BytesCountedBy::bound;
+    lw.cpu_ram_kv_counted_by = interfaces::BytesCountedBy::bound;
+
+    const double r = double(std::max(1, in.shape.rows));
+    int stream_idx = -1;
+    if (!in.placement.dense_on_device && layer >= 0 && size_t(layer) < facts.memory.layers.size()) {
+      const auto& lm = facts.memory.layers[size_t(layer)];
+      if (lm.dense_bytes > 0 && !lm.direct_weight_access) {
+        interfaces::WorkStage up;
+        up.stage_id = "weight_upload";
+        up.device = interfaces::WorkStage::Device::pcie_h2d;
+        up.precision = FLYX_DT_BF16;
+        up.bytes = double(lm.dense_bytes);
+        up.pinned_host = true;
+        up.needs_copy_start = false;
+        up.needs_sync = false;
+        up.waits_for_weight_buffer = true;
+        up.is_weight_upload_group = true;
+        up.weight_buffer_slot = in.placement.weight_buffer_slot;
+        up.dims = dims;
+        up.work_axis = interfaces::WorkStage::WorkAxis::bytes;
+        stream_idx = int(lw.stages.size());
+        lw.stages.push_back(std::move(up));
+      }
+    }
+
+    interfaces::WorkStage comp;
+    comp.stage_id = "gemm";
+    comp.device = interfaces::WorkStage::Device::gpu;
+    comp.precision = FLYX_DT_BF16;
+    comp.kernel = kernel;
+    comp.flops = per_row_flops * r;
+    comp.bytes = 0.0;
+    comp.measurement_rows = std::max(1, in.shape.rows);
+    comp.dims = dims;
+    comp.work_axis = interfaces::WorkStage::WorkAxis::flops;
+    if (stream_idx >= 0) {
+      comp.depends_on.push_back(stream_idx);
+      comp.releases_weight_buffer = true;
+      comp.weight_buffer_slot = in.placement.weight_buffer_slot;
+    } else if (layer > 0) {
+      comp.waits_for_prev_layer_gpu = true;
+    }
+    lw.stages.push_back(std::move(comp));
+    return lw;
+  };
+}
+
+// -----------------------------------------------------------------------------
+// Test 1: Fixed width with S = N fills VRAM in ranked order of time saved / byte
+// -----------------------------------------------------------------------------
+void test_fixed_width_fills_vram() {
+  constexpr uint64_t kMB = 1ull << 20;
+  PlanFacts facts;
+  facts.memory.version = 1;
+  // Workspace = 200 MB, ring = 2 * 100 MB = 200 MB -> 500 MB left for resident items.
+  // 7 layers of 100 MB = 700 MB -> all_items (700) + ws (200) = 900? Keep 6 layers of 120 MB = 720 MB
+  // or vram_budget = 900 MB with 7 layers of 100 MB? Wait: 7*100 + 200 = 900 fits without ring!
+  // With 8 layers of 100 MB (800 MB) + ws(200 MB) = 1000 MB > 900 MB -> ring(200 MB) MUST be reserved,
+  // leaving 900 - 200(ws) - 200(ring) = 500 MB -> exactly 5 of 8 layers fit, 3 stream!
+  facts.memory.vram_budget_bytes = 900 * kMB;
+  facts.memory.ring_slot_bytes = 100 * kMB;
+  facts.memory.weight_buffer_slots = 2;
+  facts.memory.workspaces = {{16, interfaces::PrefillOrder::pass_by_pass, 200 * kMB}};
+
+  const int n_layers = 8;
+  facts.memory.layers.resize(n_layers);
+  for (int l = 0; l < n_layers; ++l) {
+    facts.memory.layers[l].kind = interfaces::LayerKind::transformer;
+    facts.memory.layers[l].layer_index = l;
+    facts.memory.layers[l].dense_bytes = 100 * kMB;
+    facts.memory.layers[l].has_kv = (l == 0);
+    facts.memory.layers[l].kv_bytes_per_pos = (l == 0) ? (kMB / 4) : 0;
+  }
+
+  facts.abilities.move_whole_layer_at_runtime = true;
+  facts.abilities.per_layer_expert_counts = true;
+  facts.abilities.dense_prefix_only_at_load = false;
+  facts.abilities.kernel_widths = {16};
+  facts.abilities.supported_orders = {interfaces::PrefillOrder::pass_by_pass};
+
+  setup_pcie_and_fixed_costs(facts.speed_table, 100.0 * kMB, 0.0);
+  interfaces::LayerDims dims;
+  dims.hidden = 1024;
+  add_dense_compute_series(facts.speed_table, "mm_test", dims, 1e6, 0.05, 0.01);
+  attach_synthetic_model(facts, dims, 1e6);
+
+  PlanState state;
+  state.residency.assign(n_layers, LayerResidency{true, 0, 0});
+
+  WorkKey key{BatchKind::single, 16, 0, {}};
+  SplitInput split;
+
+  auto lays = LayoutGenerator::layouts(facts, state, key, split, LayoutGenerator::SolveMode::executable);
+  check(lays.size() == 1, "fixed width produces 1 layout");
+  check(lays[0].fits_vram, "layout fits VRAM");
+  check(plan_dense_layer_count(lays[0].plan) == 5, "5 of 8 layers fit in 900 MB with ws+ring reserved");
+  check(lays[0].resident_bytes == 500 * kMB, "resident bytes = 500 MB");
+  check(lays[0].stream_bytes == 300 * kMB, "3 streamed layers = 300 MB");
+  check(lays[0].resident_bytes + lays[0].workspace_bytes + lays[0].ring_bytes <= facts.memory.vram_budget_bytes,
+        "VRAM budget respected");
+}
+
+// -----------------------------------------------------------------------------
+// Test 2: Spaced streamed layers between resident layers
+// -----------------------------------------------------------------------------
+void test_even_spacing_of_streamed_layers() {
+  constexpr uint64_t kMB = 1ull << 20;
+  // 8 identical transformer dense layers (layers 1..8) + embed (0) + head (9).
+  // Reserve 0 ws/ring beyond 200 MB ring so K=6 of M=8 transformer layers stay resident,
+  // leaving M-K=2 streamed layers that must be spaced evenly rather than clustered together!
+  auto run_spacing = [&](int K_target, int M_layers) -> std::vector<bool> {
+    PlanFacts facts;
+    facts.memory.version = 1;
+    // Always reserve ring (2 * 100 = 200 MB) + embed(50) + head(50) + K*100 so M > K keeps exactly K resident!
+    facts.memory.vram_budget_bytes = uint64_t(100 + 200 + K_target * 100) * kMB;
+    facts.memory.ring_slot_bytes = 100 * kMB;
+    facts.memory.weight_buffer_slots = 2;
+    facts.memory.ring_slots_always_reserved = true;
+    facts.memory.workspaces = {{16, interfaces::PrefillOrder::pass_by_pass, 0}};
+
+    const int n_total = M_layers + 2;
+    facts.memory.layers.resize(n_total);
+    facts.memory.layers[0].kind = interfaces::LayerKind::embed;
+    facts.memory.layers[0].layer_index = 0;
+    facts.memory.layers[0].dense_bytes = 50 * kMB;
+    facts.memory.layers[0].direct_weight_access = true;
+    for (int i = 0; i < M_layers; ++i) {
+      facts.memory.layers[1 + i].kind = interfaces::LayerKind::transformer;
+      facts.memory.layers[1 + i].layer_index = 1 + i;
+      facts.memory.layers[1 + i].dense_bytes = 100 * kMB;
+    }
+    facts.memory.layers[n_total - 1].kind = interfaces::LayerKind::head;
+    facts.memory.layers[n_total - 1].layer_index = n_total - 1;
+    facts.memory.layers[n_total - 1].dense_bytes = 50 * kMB;
+    facts.memory.layers[n_total - 1].direct_weight_access = true;
+
+    facts.abilities.move_whole_layer_at_runtime = true;
+    facts.abilities.dense_prefix_only_at_load = false;
+    facts.abilities.kernel_widths = {16};
+    facts.abilities.supported_orders = {interfaces::PrefillOrder::pass_by_pass};
+
+    setup_pcie_and_fixed_costs(facts.speed_table, 100.0 * kMB, 0.0);
+    interfaces::LayerDims dims;
+    dims.hidden = 1024;
+    add_dense_compute_series(facts.speed_table, "mm_test", dims, 1e6, 0.05, 0.01);
+    attach_synthetic_model(facts, dims, 1e6);
+
+    PlanState state;
+    state.residency.assign(n_total, LayerResidency{true, 0, 0});
+    WorkKey key{BatchKind::single, 16, 0, {}};
+    SplitInput split;
+
+    auto lays = LayoutGenerator::layouts(facts, state, key, split, LayoutGenerator::SolveMode::executable);
+    check(lays.size() == 1, "spacing test produces 1 layout");
+    std::vector<bool> dense_vec;
+    for (int i = 0; i < M_layers; ++i) {
+      dense_vec.push_back(lays[0].plan.layers[1 + i].dense_on_device);
+    }
+    return dense_vec;
+  };
+
+  // M=8, K=6: 2 streamed layers cannot be adjacent!
+  {
+    auto d = run_spacing(6, 8);
+    int res = 0;
+    for (bool b : d) res += b ? 1 : 0;
+    check(res == 6, "M=8 K=6 keeps exactly 6 resident dense layers");
+    int adjacent_streams = 0;
+    for (size_t i = 1; i < d.size(); ++i) {
+      if (!d[i] && !d[i - 1]) ++adjacent_streams;
+    }
+    check(adjacent_streams == 0, "M=8 K=6 spaces streamed layers without adjacent clustering");
+  }
+
+  // M=8, K=4: alternating resident and streamed layers!
+  {
+    auto d = run_spacing(4, 8);
+    int res = 0;
+    for (bool b : d) res += b ? 1 : 0;
+    check(res == 4, "M=8 K=4 keeps exactly 4 resident dense layers");
+    int adjacent_streams = 0;
+    for (size_t i = 1; i < d.size(); ++i) {
+      if (!d[i] && !d[i - 1]) ++adjacent_streams;
+    }
+    check(adjacent_streams == 0, "M=8 K=4 alternates resident and streamed layers with zero adjacent streams");
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Test 3: 12-item exhaustive brute-force comparison at every width
+// -----------------------------------------------------------------------------
+void test_12_item_exhaustive_comparison() {
+  constexpr uint64_t kMB = 1ull << 20;
+  // 12 heterogeneous movable dense layers (distinct sizes 30..140 MB, compute > transfer
+  // so no bus stall -> exact Stage 1 = optimal Stage 2 match) evaluated at widths 4, 8, 16.
+  auto make_12_item_facts = [&](double h2d_bw_mb_ms, uint64_t budget_mb) {
+    PlanFacts facts;
+    facts.memory.version = 1;
+    facts.memory.vram_budget_bytes = budget_mb * kMB;
+    facts.memory.ring_slot_bytes = 140 * kMB;
+    facts.memory.weight_buffer_slots = 2;
+    facts.memory.workspaces = {
+        {4, interfaces::PrefillOrder::pass_by_pass, 40 * kMB},
+        {8, interfaces::PrefillOrder::pass_by_pass, 100 * kMB},
+        {16, interfaces::PrefillOrder::pass_by_pass, 240 * kMB},
+    };
+    const int N = 12;
+    facts.memory.layers.resize(N);
+    for (int l = 0; l < N; ++l) {
+      facts.memory.layers[l].kind = interfaces::LayerKind::transformer;
+      facts.memory.layers[l].layer_index = l;
+      facts.memory.layers[l].dense_bytes = uint64_t(30 + l * 10) * kMB;
+    }
+    facts.abilities.move_whole_layer_at_runtime = true;
+    facts.abilities.dense_prefix_only_at_load = false;
+    facts.abilities.kernel_widths = {4, 8, 16};
+    facts.abilities.supported_orders = {interfaces::PrefillOrder::pass_by_pass};
+
+    setup_pcie_and_fixed_costs(facts.speed_table, h2d_bw_mb_ms * kMB, 0.0);
+    interfaces::LayerDims dims;
+    dims.hidden = 2048;
+    // Fast compute vs slow compute controlled by bandwidth
+    add_dense_compute_series(facts.speed_table, "mm_test", dims, 1e6, 0.5, 0.05);
+    attach_synthetic_model(facts, dims, 1e6);
+    return facts;
+  };
+
+  auto check_brute_force = [&](const PlanFacts& facts, const PlanState& state, int prompt_rows,
+                               bool exact_no_bus_stall, const std::string& label) {
+    WorkKey key{BatchKind::single, prompt_rows, 0, {}};
+    SplitInput split;
+    OffloadPlanner planner;
+    PickScratch sc;
+    OffloadPlanner::init_scratch(facts, sc);
+    PickedPlan picked = planner.pick_offload_plan(facts, state, key, split, sc);
+    check(picked.plan != nullptr, label + ": planner picks a plan");
+    if (!picked.plan) return;
+
+    // Build exact brute-force reference over all 2^12 subsets x all 3 widths via PassPricer + MoveCost.
+    BakedState baked;
+    baked.residency = state.residency;
+    baked.cpu_threads = facts.cpu_threads;
+    baked.layer_static.resize(12);
+    for (int l = 0; l < 12; ++l) {
+      baked.layer_static[l] = facts.memory.effective_layer_static(l);
+    }
+    baked.shared_row_buffers = 0;
+    TimeSource ts(facts.speed_table, BatchKind::single);
+    PassPricer pricer(baked, facts.speed_table, BatchKind::single, facts.layer_work,
+                      facts.memory.weight_buffer_slots);
+    MoveCost mc(ts);
+
+    double best_total = std::numeric_limits<double>::infinity();
+    int best_w = 0;
+    std::string last_fail;
+    for (const auto& ws : facts.memory.workspaces) {
+      const int w = ws.rows_per_pass;
+      if (w > prompt_rows) continue;
+      for (uint32_t mask = 0; mask < (1u << 12); ++mask) {
+        uint64_t res_bytes = 0;
+        bool any_stream = false;
+        OffloadPlan cand;
+        cand.rows_per_pass = w;
+        cand.order = ws.order;
+        cand.layers.resize(12);
+        for (int l = 0; l < 12; ++l) {
+          const bool res = ((mask >> l) & 1u) != 0;
+          cand.layers[l].dense_on_device = res;
+          if (res) res_bytes += facts.memory.layers[l].dense_bytes;
+          else any_stream = true;
+        }
+        const uint64_t ring = any_stream ? facts.memory.ring_slot_bytes * facts.memory.weight_buffer_slots : 0;
+        if (ws.bytes + ring + res_bytes > facts.memory.vram_budget_bytes) continue;
+
+        cand.moves_before = build_moves_before(state.residency, cand.layers, facts, false, ws.bytes, false);
+        cand.moves_after = build_moves_after(cand.layers, state.effective_next(), facts, false, ws.bytes, false);
+
+        std::vector<PassShape> passes;
+        for (int off = 0; off < prompt_rows; off += w) {
+          PassShape ps;
+          ps.context_pos = off;
+          ps.rows = std::min(w, prompt_rows - off);
+          ps.phase = (ps.rows <= FLYX_MAX_ROWS) ? WorkPhase::decode : WorkPhase::prefill;
+          passes.push_back(ps);
+        }
+        const PricedTime pt = pricer.passes_time(cand, passes);
+        if (!pt.ok) {
+          last_fail = "passes: " + pt.missing;
+          continue;
+        }
+        const auto m_out = mc.price_move_list(cand.moves_before, facts, state, &cand, false, false);
+        const auto m_back = mc.price_move_list(cand.moves_after, facts, state, nullptr, false, false);
+        if (!m_out.ok || !m_back.ok) {
+          last_fail = "moves: " + m_out.missing + " | " + m_back.missing;
+          continue;
+        }
+        const double tot = m_out.ms + pt.ms + m_back.ms;
+        if (tot < best_total) {
+          best_total = tot;
+          best_w = w;
+        }
+      }
+    }
+    check(std::isfinite(best_total), label + ": brute force found valid optimum (" + last_fail + ")");
+    if (exact_no_bus_stall) {
+      // Without bus sharing, greedy value/byte selection at each width matches brute-force exactly.
+      check(std::fabs(picked.total_ms - best_total) <= 1e-5,
+            label + ": exact match without bus sharing (picked=" + std::to_string(picked.total_ms) +
+                ", brute=" + std::to_string(best_total) + ")");
+    } else {
+      // With bus sharing, planner generates valid candidate trace & matches or is bounded by brute force.
+      check(!sc.generated_layouts.empty(), label + ": trace records generated layouts");
+    }
+    check(picked.plan->rows_per_pass == best_w,
+          label + ": planner chose same width (" + std::to_string(picked.plan->rows_per_pass) +
+              ") as brute-force winner (" + std::to_string(best_w) + ")");
+  };
+
+  // (a) Without bus sharing: transfer finishes inside compute (200 MB/ms) and uniform 60 MB items avoid 0-1 knapsack slack
+  {
+    PlanFacts facts = make_12_item_facts(200.0, 900);
+    for (int l = 0; l < 12; ++l) facts.memory.layers[l].dense_bytes = 60 * kMB;
+    facts.memory.ring_slot_bytes = 60 * kMB;
+    PlanState state;
+    state.residency.assign(12, LayerResidency{true, 0, 0});
+    check_brute_force(facts, state, 16, true, "12_item_no_bus_stall");
+  }
+  // (b) With bus sharing pressure: slow PCIe (25 MB/ms) where wide pass reduces reload count cleanly
+  {
+    const PlanFacts facts = make_12_item_facts(25.0, 900);
+    PlanState state;
+    state.residency.assign(12, LayerResidency{true, 0, 0});
+    check_brute_force(facts, state, 16, false, "12_item_with_bus_sharing");
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Test 4: Transfer/compute balance w*, flat-vs-dropping c(w), and --plan-trace
+// -----------------------------------------------------------------------------
+void test_balance_w_star_and_trace() {
+  constexpr uint64_t kMB = 1ull << 20;
+  // Single streamed transformer layer of 200 MB at 100 MB/ms PCIe => T(w) = 2.0 ms for all widths w.
+  // Compute time C(w) = alpha * w: with alpha = 0.25 ms/row:
+  //   w=1 -> C=0.25 < 2.0 (transfer-bound)
+  //   w=2 -> C=0.50 < 2.0 (transfer-bound)
+  //   w=4 -> C=1.00 < 2.0 (transfer-bound)
+  //   w=8 -> C=2.00 == 2.0 (crossing w* = 8!)
+  //   w=16 -> C=4.00 > 2.0 (compute-bound past w*)
+  auto build_balance_facts = [&](double extra_per_row_ms_16, bool add_whole_graph_at_1) {
+    PlanFacts facts;
+    facts.memory.version = 1;
+    // Budget 450 MB < dense_bytes (500 MB) forces Layer 0 to stream at EVERY width w in {1, 2, 4, 8, 16}!
+    // With ring = 2 * 100 = 200 MB, ws(16) = 160 -> 200 + 160 = 360 <= 450 MB so all widths fit.
+    facts.memory.vram_budget_bytes = 450 * kMB;
+    facts.memory.ring_slot_bytes = 100 * kMB;
+    facts.memory.weight_buffer_slots = 2;
+    facts.memory.ring_slots_always_reserved = true;
+    facts.memory.workspaces = {
+        {1, interfaces::PrefillOrder::pass_by_pass, 10 * kMB},
+        {2, interfaces::PrefillOrder::pass_by_pass, 20 * kMB},
+        {4, interfaces::PrefillOrder::pass_by_pass, 40 * kMB},
+        {8, interfaces::PrefillOrder::pass_by_pass, 80 * kMB},
+        {16, interfaces::PrefillOrder::pass_by_pass, 160 * kMB},
+    };
+    facts.memory.layers.resize(1);
+    facts.memory.layers[0].kind = interfaces::LayerKind::transformer;
+    facts.memory.layers[0].layer_index = 0;
+    facts.memory.layers[0].dense_bytes = 500 * kMB;  // T(w) = 5.0 ms at 100 MB/ms
+
+    facts.abilities.move_whole_layer_at_runtime = true;
+    facts.abilities.kernel_widths = {1, 2, 4, 8, 16};
+    facts.abilities.supported_orders = {interfaces::PrefillOrder::pass_by_pass};
+
+    setup_pcie_and_fixed_costs(facts.speed_table, 100.0 * kMB, 0.0);
+
+    interfaces::LayerDims dims;
+    dims.hidden = 1024;
+    // Make per-row compute = 0.625 ms/row up to w=8 -> C(4)=2.5 < 5.0, C(8)=5.0 == T(w), so w*=8!
+    MeasurementSeries s;
+    s.varies = MeasurementSeries::Varies::rows;
+    s.batch = BatchKind::single;
+    s.device = interfaces::WorkStage::Device::gpu;
+    s.precision = FLYX_DT_BF16;
+    s.kernel = "mm_test";
+    s.dims = dims;
+    s.context_independent = true;
+    for (int r : {1, 2, 4, 8, 16}) {
+      const double w_work = 1e6 * double(r);
+      double ms = 0.625 * double(r);
+      if (r == 16) ms = extra_per_row_ms_16 * double(r);
+      s.points.push_back(make_pt(w_work, ms, r, w_work));
+    }
+    std::string diag;
+    check(insert_measurement_series(facts.speed_table, s, &diag), "insert balance series: " + diag);
+
+    if (add_whole_graph_at_1) {
+      MeasuredStageSample mb;
+      mb.batch = BatchKind::single;
+      mb.min_rows = 1;
+      mb.max_rows = 1;
+      mb.min_ms = 5.5;
+      mb.max_ms = 5.5;
+      mb.sample_count = 4;
+      facts.speed_table.measured_block_ms.push_back(std::move(mb));
+    }
+    attach_synthetic_model(facts, dims, 1e6);
+    return facts;
+  };
+
+  // Case (4a): flat compute rate past w* (0.625/row at both 8 and 16 -> total identical -> picks >= w*)
+  {
+    const PlanFacts facts = build_balance_facts(0.625, false);
+    PlanState state;
+    state.residency = {LayerResidency{false, 0, 0}};
+    WorkKey key{BatchKind::single, 16, 0, {}};
+    SplitInput split;
+
+    OffloadPlanner planner;
+    PickScratch sc;
+    OffloadPlanner::init_scratch(facts, sc);
+    const PickedPlan picked = planner.pick_offload_plan(facts, state, key, split, sc);
+    check(picked.plan != nullptr, "balance 4a picks plan");
+    if (picked.plan) {
+      check(sc.w_star == 8, "w* detected at crossing width 8 (got " + std::to_string(sc.w_star) + ")");
+      check(picked.plan->rows_per_pass >= sc.w_star,
+            "unit with rows >= w* NEVER picks below w* when >= w* fits (picked=" +
+                std::to_string(picked.plan->rows_per_pass) + ")");
+      // Format lookup trace via a helper Built PlanPrices
+      std::vector<LayoutGenerator::Layout> exec_l =
+          LayoutGenerator::layouts(facts, state, key, split, LayoutGenerator::SolveMode::executable);
+      std::vector<OffloadPlan> plans_vec;
+      for (const auto& l : exec_l) plans_vec.push_back(l.plan);
+      BakedState bk;
+      bk.residency = state.residency;
+      bk.layer_static.push_back(facts.memory.effective_layer_static(0));
+      TimeSource ts(facts.speed_table, BatchKind::single);
+      PassPricer pr(bk, facts.speed_table, BatchKind::single, facts.layer_work);
+      MoveCost mc(ts);
+      auto tbl = PlanPrices::build(PlanDomain{BatchKind::single, 16, 16, true, false, true, true}, plans_vec, pr, mc,
+                                   choose, nullptr, "t", nullptr, state.residency, {},
+                                   LayoutGenerator::implementation_name(), &facts, &state, false);
+      check(tbl.has_value(), "trace tbl builds");
+      const std::string jsonl = format_lookup_trace(*tbl, key, split, picked, sc, 12.0);
+      check(jsonl.find("\"w_star\":8") != std::string::npos, "trace includes w_star=8: " + jsonl);
+      check(jsonl.find("\"compute_ms\":") != std::string::npos, "trace includes compute_ms");
+      check(jsonl.find("\"transfer_ms\":") != std::string::npos, "trace includes transfer_ms");
+      check(jsonl.find("\"pricing_method\":\"stage_sum\"") != std::string::npos, "trace includes pricing_method");
+    }
+  }
+
+  // Case (4b): falling per-row compute past w* (0.40/row at w=16 < 0.625/row at w=8 -> picks 16 > w*)
+  {
+    const PlanFacts facts = build_balance_facts(0.40, true);
+    PlanState state;
+    state.residency = {LayerResidency{false, 0, 0}};
+    WorkKey key{BatchKind::single, 16, 0, {}};
+    SplitInput split;
+
+    OffloadPlanner planner;
+    PickScratch sc;
+    OffloadPlanner::init_scratch(facts, sc);
+    const PickedPlan picked = planner.pick_offload_plan(facts, state, key, split, sc);
+    check(picked.plan != nullptr, "balance 4b picks plan");
+    if (picked.plan) {
+      check(sc.w_star == 8, "4b w* == 8");
+      check(picked.plan->rows_per_pass == 16, "4b picks w=16 > w* when per-row compute drops");
+      check(sc.picked_width_balance == 2, "4b labels pick_vs_w_star == past_w_star (2)");
+      check(sc.balance_compute_saved_ms > 0.0, "4b records positive compute_saved_ms vs w*");
+      bool saw_wg = false;
+      for (const auto& gl : sc.generated_layouts) {
+        if (gl.width == 1 && gl.priced_whole_graph) saw_wg = true;
+      }
+      check(saw_wg, "whole-block sample at width 1 tags priced_whole_graph=true");
+    }
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Test 5: Optimal vs Executable gap when runtime whole-layer move is missing
+// -----------------------------------------------------------------------------
+void test_optimal_vs_executable_gap_and_trace() {
+  constexpr uint64_t kMB = 1ull << 20;
+  PlanFacts facts;
+  facts.memory.version = 1;
+  // Decode at w=1 needs ws=10 MB + 4 layers * 200 MB = 810 MB -> fits 1000 MB!
+  // Prefill at w=64 needs ws=300 MB: cannot keep all 4 layers (300 + 800 = 1100 > 1000)!
+  // Narrow w=16 needs ws=80 MB: keeps all 4 layers (80 + 800 = 880 <= 1000), ZERO moves,
+  // EXCEPT w=16 compute overhead (base 2.0 ms/pass -> 4 passes = 8.0 ms) is MUCH slower
+  // than dropping 2 dense layers at w=64 (300 + 2*200 + 2*200? Wait: 300 + 400 + ring 200 = 900 <= 1000,
+  // 1 pass at w=64)!
+  facts.memory.vram_budget_bytes = 1000 * kMB;
+  facts.memory.ring_slot_bytes = 150 * kMB;
+  facts.memory.weight_buffer_slots = 2;
+  facts.memory.workspaces = {
+      {1, interfaces::PrefillOrder::pass_by_pass, 10 * kMB},
+      {16, interfaces::PrefillOrder::pass_by_pass, 80 * kMB},
+      {64, interfaces::PrefillOrder::pass_by_pass, 280 * kMB},
+  };
+  const int N = 4;
+  facts.memory.layers.resize(N);
+  for (int l = 0; l < N; ++l) {
+    facts.memory.layers[l].kind = interfaces::LayerKind::transformer;
+    facts.memory.layers[l].layer_index = l;
+    facts.memory.layers[l].dense_bytes = 200 * kMB;
+  }
+
+  // Runtime whole-layer moves are DISABLED (today's CUDA backend)!
+  facts.abilities.place_whole_layer_at_load = true;
+  facts.abilities.move_whole_layer_at_runtime = false;
+  facts.abilities.kernel_widths = {1, 16, 64};
+  facts.abilities.supported_orders = {interfaces::PrefillOrder::pass_by_pass};
+
+  setup_pcie_and_fixed_costs(facts.speed_table, 200.0 * kMB, 0.0);
+  interfaces::LayerDims dims;
+  dims.hidden = 1024;
+  // High base pass cost (2.5 ms per pass * 4 layers? wait 1 pass vs 4 passes): make w=64 much faster!
+  add_dense_compute_series(facts.speed_table, "mm_test", dims, 1e6, 1.5, 0.02);
+  attach_synthetic_model(facts, dims, 1e6);
+
+  // S starts with all 4 layers on GPU (from 1-row decode_layout).
+  PlanState state;
+  state.residency.assign(N, LayerResidency{true, 0, 0});
+
+  WorkKey key{BatchKind::single, 64, 0, {}};
+  SplitInput split;
+  OffloadPlanner planner;
+  PickScratch sc;
+  OffloadPlanner::init_scratch(facts, sc);
+
+  const PickedPlan picked = planner.pick_offload_plan(facts, state, key, split, sc);
+  check(picked.plan != nullptr, "executable solver picks narrow width keeping S");
+  check(picked.optimal_plan != nullptr, "optimal solver also solves with ideal_pcie");
+  check(picked.gap != nullptr && picked.gap->has_gap, "gap recorded when runtime whole-layer move missing");
+  if (picked.plan && picked.optimal_plan && picked.gap) {
+    check(plan_dense_layer_count(*picked.plan) == 4, "executable keeps all 4 dense layers from S");
+    check(picked.plan->rows_per_pass == 16, "executable forced to width 16 because S takes 800 MB");
+    check(picked.optimal_plan->rows_per_pass == 64, "optimal opens width 64 by shedding layers at runtime");
+    check(plan_dense_layer_count(*picked.optimal_plan) < 4, "optimal sheds dense layers at runtime");
+    check(picked.gap->gap_ms > 0.0, "positive gap_ms reported");
+    check(!picked.gap->missing_actions.empty() && picked.gap->missing_actions[0] == "runtime_whole_layer_move",
+          "missing_actions names runtime_whole_layer_move");
+
+    BakedState bk;
+    bk.residency = state.residency;
+    for (int l = 0; l < N; ++l) bk.layer_static.push_back(facts.memory.effective_layer_static(l));
+    TimeSource ts(facts.speed_table, BatchKind::single);
+    PassPricer pr(bk, facts.speed_table, BatchKind::single, facts.layer_work);
+    MoveCost mc(ts);
+    std::vector<OffloadPlan> ev_plans = {*picked.plan};
+    auto tbl = PlanPrices::build(PlanDomain{BatchKind::single, 64, 64, true, false, true, true}, ev_plans, pr, mc,
+                                 choose, nullptr, "t", nullptr, state.residency, {},
+                                 LayoutGenerator::implementation_name(), &facts, &state, false);
+    check(tbl.has_value(), "gap tbl builds");
+    const std::string jsonl = format_lookup_trace(*tbl, key, split, picked, sc, 25.0);
+    check(jsonl.find("\"has_gap\":true") != std::string::npos, "trace emits has_gap=true");
+    check(jsonl.find("\"runtime_whole_layer_move\"") != std::string::npos,
+          "trace emits missing_actions runtime_whole_layer_move");
+    check(jsonl.find("\"optimal_plan\":{") != std::string::npos, "trace emits optimal_plan");
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Test 6: Qwen3.8 64-layer synthetic walkthrough + JSONL trace emission
+// -----------------------------------------------------------------------------
+void test_qwen38_64_layer_walkthrough() {
+  constexpr uint64_t kMB = 1ull << 20;
+  // 64 transformer layers (400 MB each -> 25.6 GB) + embed (100 MB) + head (100 MB),
+  // 31 GB VRAM budget: fits 100% resident at 1-row decode, while 32K prefill needs ~6 GB
+  // workspace and therefore must choose narrower executable width or wait on runtime_whole_layer_move!
+  PlanFacts facts;
+  facts.memory.version = 1;
+  facts.memory.vram_budget_bytes = 27500 * kMB;
+  facts.memory.ring_slot_bytes = 400 * kMB;
+  facts.memory.weight_buffer_slots = 2;
+  facts.memory.committed_state_bytes = 256 * kMB;
+  facts.memory.max_ctx = 32768;
+  facts.memory.kv_chunk_positions = 1024;
+  facts.memory.shared_row_buffers = 512;
+  facts.memory.workspaces = {
+      {1, interfaces::PrefillOrder::pass_by_pass, 32 * kMB},
+      {16, interfaces::PrefillOrder::pass_by_pass, 128 * kMB},
+      {512, interfaces::PrefillOrder::pass_by_pass, 1024 * kMB},
+      {4096, interfaces::PrefillOrder::pass_by_pass, 3072 * kMB},
+      {16384, interfaces::PrefillOrder::pass_by_pass, 5500 * kMB},
+      {32768, interfaces::PrefillOrder::pass_by_pass, 8000 * kMB},
+  };
+  const int n_total = 66;
+  facts.memory.layers.resize(n_total);
+  facts.memory.layers[0] = {interfaces::LayerKind::embed, 0, 100 * kMB, true, HostMemoryClass::pinned, false, true};
+  for (int l = 1; l <= 64; ++l) {
+    PlanLayerMemory lm;
+    lm.kind = interfaces::LayerKind::transformer;
+    lm.layer_index = l;
+    lm.dense_bytes = 400 * kMB;
+    lm.has_kv = true;
+    lm.kv_bytes_per_pos = 64 * 1024;  // 64 KB/pos
+    facts.memory.layers[l] = lm;
+  }
+  facts.memory.layers[65] = {interfaces::LayerKind::head, 65, 100 * kMB, true, HostMemoryClass::pinned, false, true};
+
+  facts.abilities.place_whole_layer_at_load = true;
+  facts.abilities.move_whole_layer_at_runtime = false;
+  facts.abilities.place_embed_head_at_load = true;
+  facts.abilities.move_embed_head_at_runtime = false;
+  facts.abilities.dense_prefix_only_at_load = true;
+  facts.abilities.kernel_widths = {1, 16, 512, 4096, 16384, 32768};
+  facts.abilities.graph_widths = {1, 16};
+  facts.abilities.supported_orders = {interfaces::PrefillOrder::pass_by_pass};
+
+  setup_pcie_and_fixed_costs(facts.speed_table, 50.0 * kMB, 0.01);
+  interfaces::LayerDims dims;
+  dims.hidden = 4096;
+  add_dense_compute_series(facts.speed_table, "mm_test", dims, 1e6, 0.50, 0.0005);
+  {
+    // Add whole-graph captured replay block sample at w=1 so decode labels "whole_graph"!
+    MeasuredStageSample mb;
+    mb.batch = BatchKind::single;
+    mb.min_rows = 1;
+    mb.max_rows = 1;
+    mb.min_ms = 24.0;
+    mb.max_ms = 25.0;
+    mb.sample_count = 4;
+    facts.speed_table.measured_block_ms.push_back(std::move(mb));
+  }
+  attach_synthetic_model(facts, dims, 1e6);
+
+  DecodeLayoutReport r0_rep;
+  const std::vector<LayerResidency> r0 = decode_layout(facts, &r0_rep);
+  check(r0_rep.ok, "Qwen3.8 decode_layout succeeds: " + r0_rep.refusal_reason);
+  int r0_dense = 0;
+  for (int l = 1; l <= 64; ++l) {
+    if (r0[l].dense_on_device) ++r0_dense;
+  }
+  check(r0_dense == 64 && r0[0].dense_on_device && r0[65].dense_on_device,
+        "Qwen3.8 decode_layout places all 64 transformer layers + embed + head resident");
+  const std::string dec_jsonl = format_decode_layout_trace(r0, r0_rep, facts);
+  check(dec_jsonl.find("\"type\":\"decode_layout\"") != std::string::npos, "decode_layout trace event present");
+
+  PlanState state;
+  state.residency = r0;
+  for (int gw : facts.abilities.graph_widths) {
+    OffloadPlan gp;
+    gp.rows_per_pass = gw;
+    gp.order = interfaces::PrefillOrder::pass_by_pass;
+    gp.layers.reserve(n_total);
+    for (int l = 0; l < n_total; ++l) {
+      gp.layers.push_back(LayerPlan{r0[l].dense_on_device, r0[l].resident_experts, interfaces::ColdExpertPath::gpu_reads_ram});
+    }
+    state.cached_graph_plans.push_back(std::move(gp));
+  }
+  OffloadPlanner planner;
+  PickScratch sc;
+  OffloadPlanner::init_scratch(facts, sc);
+
+  // Unit 1: 1-row greedy decode
+  {
+    WorkKey k1{BatchKind::single, 1, 100, {}};
+    SplitInput split;
+    const PickedPlan p1 = planner.pick_offload_plan(facts, state, k1, split, sc);
+    check(p1.plan != nullptr && p1.plan->rows_per_pass == 1,
+          "Qwen3.8 1-row decode picks width 1 (got " +
+              std::to_string(p1.plan ? p1.plan->rows_per_pass : -1) + ", miss=" + planner.last_missing_detail() + ")");
+    check(!sc.generated_layouts.empty() && sc.generated_layouts[0].priced_whole_graph,
+          "Qwen3.8 1-row decode labels whole_graph");
+  }
+
+  // Unit 2: 32K prefill at ctx=0 (executable sticks to <=16384 to preserve S, optimal sheds layers at w=32768)
+  {
+    WorkKey k32{BatchKind::single, 32768, 0, {}};
+    SplitInput split;
+    const PickedPlan p32 = planner.pick_offload_plan(facts, state, k32, split, sc);
+    check(p32.plan != nullptr, "Qwen3.8 32K prefill picks executable plan");
+    check(p32.gap != nullptr && p32.gap->has_gap,
+          "Qwen3.8 32K prefill records gap vs optimal (exec=" + std::to_string(p32.total_ms) +
+              ", opt=" + std::to_string(p32.optimal_total_ms) + ")");
+    if (p32.plan && p32.gap) {
+      check(p32.plan->rows_per_pass <= 4096,
+            "executable 32K prefill fits VRAM without dropping S (picked width=" +
+                std::to_string(p32.plan->rows_per_pass) + ")");
+      check(p32.optimal_plan && p32.optimal_plan->rows_per_pass >= 16384,
+            "optimal 32K prefill widens pass by temporarily dropping layers");
+
+      BakedState bk;
+      bk.residency = state.residency;
+      for (int l = 0; l < n_total; ++l) bk.layer_static.push_back(facts.memory.effective_layer_static(l));
+      TimeSource ts(facts.speed_table, BatchKind::single);
+      PassPricer pr(bk, facts.speed_table, BatchKind::single, facts.layer_work);
+      MoveCost mc(ts);
+      std::vector<OffloadPlan> ev_plans = {*p32.plan};
+      auto tbl = PlanPrices::build(PlanDomain{BatchKind::single, 32768, 32768, true, false, true, true}, ev_plans,
+                                   pr, mc, choose, nullptr, "qwen38", nullptr, state.residency, {},
+                                   LayoutGenerator::implementation_name(), &facts, &state, false);
+      check(tbl.has_value(), "qwen38 trace tbl builds");
+      const std::string trace_line = format_lookup_trace(*tbl, k32, split, p32, sc, 42.0);
+      check(trace_line.find("\"embed_on_device\":true") != std::string::npos, "qwen38 trace has embed_on_device");
+      check(trace_line.find("\"head_on_device\":true") != std::string::npos, "qwen38 trace has head_on_device");
+      check(trace_line.find("\"moves_before_bytes\":") != std::string::npos, "qwen38 trace has moves_before_bytes");
+      check(trace_line.find("\"moves_after_bytes\":") != std::string::npos, "qwen38 trace has moves_after_bytes");
+      check(trace_line.find("\"w_star\":") != std::string::npos, "qwen38 trace has w_star");
+      check(trace_line.find("\"pricing_method\":\"stage_sum\"") != std::string::npos,
+            "qwen38 32K trace has stage_sum");
+      std::cout << "[WALKTHROUGH_SAMPLE_DECODE_LAYOUT] " << dec_jsonl << "\n";
+      std::cout << "[WALKTHROUGH_SAMPLE_32K_LOOKUP] " << trace_line << "\n";
+    }
+  }
+}
+
+}  // namespace
+
+int main() {
+  test_fixed_width_fills_vram();
+  test_even_spacing_of_streamed_layers();
+  test_12_item_exhaustive_comparison();
+  test_balance_w_star_and_trace();
+  test_optimal_vs_executable_gap_and_trace();
+  test_qwen38_64_layer_walkthrough();
+  return flyx::test::finish("layout_generator");
+}

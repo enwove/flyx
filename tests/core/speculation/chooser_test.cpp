@@ -1359,8 +1359,8 @@ int main() {
     baked.session_kv_layouts = {{4096}, {4096}};
     std::vector<plan::OffloadPlan> cands;
     for (int w = 1; w <= 8; ++w) {
-      cands.push_back(plan::OffloadPlan{0, w, interfaces::ColdExpertPath::gpu_reads_ram,
-                                        interfaces::PrefillOrder::pass_by_pass, false});
+      cands.push_back(plan::make_uniform_plan(1, true, 0, w, interfaces::ColdExpertPath::gpu_reads_ram,
+                                              interfaces::PrefillOrder::pass_by_pass, false));
     }
     baked.cached_graph_plans = cands;
 
