@@ -9,7 +9,7 @@
 #include <thread>
 #include <vector>
 
-#include "core/plan/plan_table.h"
+#include "core/plan/plan_prices.h"
 #include "tests/common/check.h"
 
 using namespace flyx;
@@ -107,43 +107,65 @@ void test_admission_kv_ledger_and_per_token_invariance() {
 }
 
 void test_background_rebuild_and_atomic_swap() {
-  exec::PlanTableManager mgr;
+  exec::PlanPricesManager mgr;
   std::atomic<int> builds{0};
 
-  auto make_dummy_table = [&](const plan::BakedState& baked, const std::string& reason) {
-    auto t = std::make_shared<plan::PlanTable>();
-    t->valid = true;
-    t->domain = plan::PlanDomain{plan::BatchKind::single, 128, 128};
-    t->baked = baked;
-    t->reason = reason;
-    plan::PlanTable::Node leaf;
-    leaf.leaf = true;
-    leaf.cell.rows_lo = 1;
-    leaf.cell.rows_hi = 128;
-    leaf.cell.ctx_lo = 0;
-    leaf.cell.ctx_hi = 128;
-    leaf.cell.plan = plan::OffloadPlan{baked.residency.empty() ? 0 : baked.residency[0].resident_experts, 8,
-                                       interfaces::ColdExpertPath::gpu_reads_ram,
-                                       interfaces::PrefillOrder::pass_by_pass, false};
-    leaf.cell.price = 10.0;
-    leaf.cell.survivors.push_back(plan::CellSurvivor{leaf.cell.plan, 0, 10.0, 1.0, 8.0, 1.0, 10.0, 1.0, 8.0, 1.0});
-    t->leaf_count = 1;
-    t->k_survivors = 1;
-    t->max_cell_survivors = 1;
-    t->nodes.push_back(leaf);
-    return t;
+  auto make_dummy_prices = [&](const plan::BakedState& baked, const std::string& reason) {
+    auto p = std::make_shared<plan::PlanPrices>();
+    p->valid = true;
+    p->domain = plan::PlanDomain{plan::BatchKind::single, 128, 128};
+    p->baked = baked;
+    p->reason = reason;
+    plan::OffloadPlan pl{baked.residency.empty() ? 0 : baked.residency[0].resident_experts, 8,
+                         interfaces::ColdExpertPath::gpu_reads_ram,
+                         interfaces::PrefillOrder::pass_by_pass, false};
+    plan::MergedCandidate mc;
+    mc.plan = pl;
+    mc.canonical_index = 0;
+    mc.merged_from_indices = {0};
+    mc.program_id = 0;
+    mc.effective_w = 8;
+    mc.move.ok = true;
+    mc.move.proven = true;
+    p->merged_candidates.push_back(mc);
+    p->distinct_widths = {8};
+    plan::InternedProgram prog;
+    prog.program_id = 0;
+    prog.is_fenced_scalar = true;
+    plan::CertifiedAffinePiece pc;
+    pc.p_lo = 0;
+    pc.p_hi = 127;
+    pc.ok = true;
+    pc.proven = true;
+    pc.intercept = 10.0;
+    pc.min_ms = 10.0;
+    plan::CompiledWidthProfile hp;
+    hp.width = 1;
+    hp.max_p = 127;
+    hp.form = plan::RunForm::certified_affine;
+    hp.pieces.push_back(pc);
+    hp.min_pass_ms = 10.0;
+    hp.valid = true;
+    prog.hot_decode_profiles[1] = hp;
+    p->programs.push_back(std::move(prog));
+    plan::SpeedTable empty_speed;
+    p->lookup_pricer.emplace(p->baked, empty_speed, plan::BatchKind::single,
+                             plan::LayerWorkFn([](int, const interfaces::LayerWorkInput&) {
+                               return std::nullopt;
+                             }));
+    p->lookup_moves.emplace(p->lookup_pricer->time_source());
+    p->lookup_chooser = plan::choose;
+    return p;
   };
 
   mgr.start(
       [&](const plan::BakedState& baked, const plan::SpeedTable&, const std::string& reason) {
         ++builds;
-        exec::PlanTableManager::BuildResult r;
+        exec::PlanPricesManager::BuildResult r;
         r.ok = true;
-        r.single = make_dummy_table(baked, reason);
-        r.fused = make_dummy_table(baked, reason);
+        r.single = make_dummy_prices(baked, reason);
+        r.fused = make_dummy_prices(baked, reason);
         r.build_ms = 0.5;
-        r.t_price_ms = 0.25;
-        r.max_survivors_k = 2;
         return r;
       },
       /*debounce_ms=*/15);
@@ -177,7 +199,6 @@ void test_background_rebuild_and_atomic_swap() {
     mgr.notify_state_changed(bn, speed, "session_open");
   }
 
-  // Wait up to 2s for background debounced rebuild to publish build_generation >= 2.
   for (int i = 0; i < 200; ++i) {
     auto snap = mgr.snapshot();
     if (snap && snap->build_generation >= 2 && snap->single &&
@@ -192,10 +213,10 @@ void test_background_rebuild_and_atomic_swap() {
   const auto metrics = mgr.metrics();
   check(metrics.build_count == 2, "burst of 3 rapid updates coalesced into 1 background rebuild");
   check(metrics.last_build_ms > 0.0, "build time recorded");
-  check(metrics.cell_count == 2 && metrics.max_survivors_k == 2 && metrics.t_price_ms > 0.0,
-        "table build telemetry records cell_count, K, t_price_ms, survivor histogram");
-  check(!metrics.survivor_histogram.empty() && metrics.lookup_p99_ns >= metrics.lookup_p50_ns,
-        "lookup p50/p99 and survivor histogram recorded");
+  check(metrics.merged_candidates >= 1 && metrics.program_count >= 1 && metrics.memory_bytes > 0,
+        "prices build telemetry records merged_candidates, program_count, memory_bytes");
+  check(metrics.lookup_p99_ns >= metrics.lookup_p50_ns && metrics.lookup_worst_ns >= metrics.lookup_p99_ns,
+        "lookup p50/p99/worst recorded");
   mgr.stop();
 }
 

@@ -545,14 +545,15 @@ class Engine {
   PlanShadow* plan_shadow() const { return plan_shadow_.get(); }
   exec::PlanTraceWriter* plan_trace_writer() const { return step4_plan_trace_.get(); }
   exec::LiveMeasurementSink* measurement_sink() const { return step4_sink_.get(); }
-  exec::PlanTableManager* plan_table_manager() const { return step4_table_mgr_.get(); }
+  exec::PlanPricesManager* plan_prices_manager() const { return step4_prices_mgr_.get(); }
   const ShadowSnapshot& shadow_snapshot() const { return shadow_snapshot_; }
 
-  // Step 4 unit plan lookup & traced table publishing (active ONLY when FLYX_USE_NEW_PLANNER is ON).
+  // Step 4 unit plan lookup & traced prices publishing (active ONLY when FLYX_USE_NEW_PLANNER is ON).
   // Strictly refuses (logs NoPlanReason, writes --plan-trace, returns null plan) — zero clamping, zero fallback.
-  exec::PlanTableManager::PickUnitResult pick_step4_unit_plan(const plan::WorkKey& key, plan::PickScratch& scratch,
-                                                              uint64_t unit_id = 0, int draft_tokens = 0) const;
-  bool rebuild_step4_plan_tables(const plan::BakedState& baked,
+  exec::PlanPricesManager::PickUnitResult pick_step4_unit_plan(const plan::WorkKey& key, plan::PickScratch& scratch,
+                                                               uint64_t unit_id = 0, int draft_tokens = 0,
+                                                               const plan::SplitInput* split_input = nullptr) const;
+  bool rebuild_step4_plan_prices(const plan::BakedState& baked,
                                  std::shared_ptr<const plan::MemoryTable> memory_table,
                                  const plan::PassPricer& pricer, const plan::MoveCost& moves,
                                  const plan::PlanDomain& single_domain, const plan::PlanDomain& fused_domain,
@@ -1143,7 +1144,7 @@ class Engine {
   // Step 4 planner components (initialized ONLY when FLYX_USE_NEW_PLANNER is ON).
   std::unique_ptr<exec::PlanTraceWriter> step4_plan_trace_;
   std::unique_ptr<exec::LiveMeasurementSink> step4_sink_;
-  std::unique_ptr<exec::PlanTableManager> step4_table_mgr_;
+  std::unique_ptr<exec::PlanPricesManager> step4_prices_mgr_;
   mutable std::mutex host_keep_mu_;
   plan::HostKeepProfile host_keep_profile_;
   std::string host_keep_dir_, host_keep_key_;

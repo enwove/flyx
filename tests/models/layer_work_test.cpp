@@ -23,7 +23,7 @@
 #include "core/plan/expert_touch.h"
 #include "core/plan/memory_table.h"
 #include "core/plan/pass_pricer.h"
-#include "core/plan/plan_table.h"
+#include "core/plan/plan_prices.h"
 #include "core/modelfile/modelfile.h"
 #include "models/layer_work.h"
 #include "models/llama/llama.h"
@@ -1259,7 +1259,7 @@ int main() {
           s.host_memory_class = plan::HostMemoryClass::pinned;
           s.kernel.clear();
           s.dims = interfaces::LayerDims{};
-          s.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 64.0, 64.0, 64.0, 4, 64.0});
+          s.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 16.0, 16.0, 16.0, 4, 16.0});
           s.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 256.0, 256.0, 256.0, 4, 256.0});
         } else if (st.device == interfaces::WorkStage::Device::pcie_h2d) {
           s.varies = plan::MeasurementSeries::Varies::bytes;
@@ -1304,8 +1304,8 @@ int main() {
 
       // Case A: default (session 0 NOT mirrored to host) -> ~128 ms (2 host rows * 64 B), NOT 192 ms!
       plan::PassPricer pricer_nomirror(baked, sp, plan::BatchKind::fused_decode, layer_into, 1);
-      const auto pt_nomirror = plan::PlanTable::build(dom, quoted, pricer_nomirror, moves, plan::choose, &missing);
-      check(pt_nomirror.has_value(), "formal-quote mixed fused KV: PlanTable built without mirror (" + missing + ")");
+      const auto pt_nomirror = plan::PlanPrices::build(dom, quoted, pricer_nomirror, moves, plan::choose, &missing);
+      check(pt_nomirror.has_value(), "formal-quote mixed fused KV: PlanPrices built without mirror (" + missing + ")");
       if (pt_nomirror) {
         pt_nomirror->init_scratch(sc);
         const auto pick_nomirror = plan::pick_offload_plan(*pt_nomirror, fk, sc);
@@ -1321,8 +1321,8 @@ int main() {
       baked.session_kv_mirror_to_host = {{true}, {false}};
       baked.session_kv_host_copy_bytes_per_pos = {{16.0}, {0.0}};
       plan::PassPricer pricer_mirror(baked, sp, plan::BatchKind::fused_decode, layer_into, 1);
-      const auto pt_mirror = plan::PlanTable::build(dom, quoted, pricer_mirror, moves, plan::choose, &missing);
-      check(pt_mirror.has_value(), "formal-quote mixed fused KV: PlanTable built with hosted copy (" + missing + ")");
+      const auto pt_mirror = plan::PlanPrices::build(dom, quoted, pricer_mirror, moves, plan::choose, &missing);
+      check(pt_mirror.has_value(), "formal-quote mixed fused KV: PlanPrices built with hosted copy (" + missing + ")");
       if (pt_mirror) {
         pt_mirror->init_scratch(sc);
         const auto pick_mirror = plan::pick_offload_plan(*pt_mirror, fk, sc);
@@ -1335,7 +1335,7 @@ int main() {
       // Case C: session 0 sets mirror_kv_to_host=true WITHOUT host_copy_bytes_per_pos -> refuses!
       baked.session_kv_host_copy_bytes_per_pos = {{0.0}, {0.0}};
       plan::PassPricer pricer_missing_copy(baked, sp, plan::BatchKind::fused_decode, layer_into, 1);
-      const auto pt_missing_copy = plan::PlanTable::build(dom, quoted, pricer_missing_copy, moves, plan::choose, &missing);
+      const auto pt_missing_copy = plan::PlanPrices::build(dom, quoted, pricer_missing_copy, moves, plan::choose, &missing);
       if (pt_missing_copy) {
         pt_missing_copy->init_scratch(sc);
         const auto pick_missing = plan::pick_offload_plan(*pt_missing_copy, fk, sc);

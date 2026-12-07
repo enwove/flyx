@@ -375,6 +375,60 @@ IsolatedPassProbe streaming_schedule_probe_isolated_pass(
 void streaming_schedule_advance_affine_run(StreamingSchedule& state, ScheduleScratch& scratch, double delta_ms,
                                            double delta_noise_ms, const IsolatedPassProbe& last_probe);
 
+// Exact single-pass probe returning the augmented fixed DAG, tight-edge mask,
+// critical-path witness, per-event affine segment bounds, and two-way join
+// branch times for PlanPrices::build affine certification (Section 5 R5).
+struct PassAffineProbe {
+  bool ok = false;
+  bool self_contained = false;
+  bool affine_eligible = false;
+  bool has_estimates = false;
+  bool all_proven = true;
+  double ms = 0.0;
+  double noise_ms = 0.0;
+  std::string fail_reason;
+
+  struct EventInfo {
+    int layer = -1;
+    int stage_idx = -1;
+    int device = 0;
+    int slot = -1;
+    double work = 0.0;
+    double dur = 0.0;
+    double start = 0.0;
+    double end = 0.0;
+    double seg_w_lo = 0.0;
+    double seg_w_hi = 0.0;
+    int seg_tag = 0;
+    bool is_transfer = false;
+    bool is_exposed_transfer = false;
+    uint64_t scope_hash = 0;
+  };
+  struct JoinBranchSample {
+    int layer = -1;
+    int stage_idx = -1;
+    int dev_x = 0;
+    int dev_y = 0;
+    double x_ms = 0.0;
+    double y_ms = 0.0;
+  };
+
+  std::vector<EventInfo> events;
+  std::vector<std::pair<int, int>> edges;
+  std::vector<uint8_t> node_tight;
+  std::vector<uint8_t> node_is_crit_source;
+  std::vector<uint8_t> node_is_crit_sink;
+  std::vector<uint8_t> edge_tight;
+  std::vector<int> witness_nodes;
+  std::vector<JoinBranchSample> joins;
+};
+
+PassAffineProbe schedule_probe_single_pass_affine(
+    const ChunkView& chunk, const OffloadPlan& placement, const std::optional<int>& buffer_count,
+    const SpeedTable& speed, const std::vector<LogicalMeasurementSeries>& series_index, WorkPhase phase,
+    int cpu_threads, const TimeSource* time_source, ScheduleScratch& scratch,
+    const std::string* precomputed_pkey = nullptr);
+
 PhasePrice streaming_schedule_finish(StreamingSchedule& state);
 
 bool validate_stages(const std::vector<interfaces::WorkStage>& stages, std::string* why);

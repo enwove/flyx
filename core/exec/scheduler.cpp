@@ -906,19 +906,19 @@ bool Scheduler::launch_rounds() {
     r->gen->set_batched(true);
     if (!r->gen->done() && r->gen->in_rounds() && !r->gen->round_ready()) return false;
   }
-  std::shared_ptr<const plan::PlanTable> fused_tbl;
-  if (plan::use_new_planner() && engine_ && engine_->plan_table_manager()) {
-    fused_tbl = engine_->plan_table_manager()->current_table(plan::BatchKind::fused_decode);
+  std::shared_ptr<const plan::PlanPrices> fused_prices;
+  if (plan::use_new_planner() && engine_ && engine_->plan_prices_manager()) {
+    fused_prices = engine_->plan_prices_manager()->current_prices(plan::BatchKind::fused_decode);
   }
-  if (fused_tbl) {
-    batch_cost_.attach_fused_plan_table(fused_tbl);
-    if (fused_tbl.get() != last_fused_table_ptr_) {
-      fused_tbl->init_scratch(batch_pick_scratch_);
-      last_fused_table_ptr_ = fused_tbl.get();
+  if (fused_prices) {
+    batch_cost_.attach_fused_plan_prices(fused_prices);
+    if (fused_prices.get() != last_fused_prices_ptr_) {
+      fused_prices->init_scratch(batch_pick_scratch_);
+      last_fused_prices_ptr_ = fused_prices.get();
     }
   } else {
-    batch_cost_.clear_fused_plan_table();
-    last_fused_table_ptr_ = nullptr;
+    batch_cost_.clear_fused_plan_prices();
+    last_fused_prices_ptr_ = nullptr;
   }
   batch_ready_.clear();
   size_t idx = 0;
@@ -928,7 +928,7 @@ bool Scheduler::launch_rounds() {
     batch_cands_[idx].clear();
     if (r->gen->round_candidates(&batch_cands_[idx])) {
       const int ctx_pos = r->gen->session() ? static_cast<int>(r->gen->session()->resident_tokens()) : 0;
-      const uint64_t sess_idx = (fused_tbl && fused_tbl->baked.has_session_kv_layout(idx)) ? uint64_t(idx) : 0ull;
+      const uint64_t sess_idx = (fused_prices && fused_prices->baked.has_session_kv_layout(idx)) ? uint64_t(idx) : 0ull;
       for (auto& cand : batch_cands_[idx]) {
         cand.context_length = ctx_pos;
         cand.session = sess_idx;

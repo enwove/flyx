@@ -247,4 +247,145 @@ PassList split_passes(const WorkKey& key, const OffloadPlan& plan, const PassRul
   return out;
 }
 
+void split_passes_compressed_into(const WorkKey& key, int plan_width, const SplitInput& input,
+                                  CompressedSplit& out) {
+  out.clear();
+  if (key.rows <= 0) return;
+  const int w = effective_width(plan_width, input.rules);
+  if (w <= 0) return;
+  if (key.kind == BatchKind::fused_decode) {
+    if (w < key.rows || key.rows > FLYX_MAX_ROWS || key.requests.empty()) return;
+    SplitRun run;
+    run.start_context = 0;
+    run.width = key.rows;
+    run.count = 1;
+    run.group_id = 0;
+    run.phase = WorkPhase::decode;
+    run.is_full_width = (key.rows == w);
+    run.requests = key.requests;
+    out.runs.push_back(run);
+    out.total_passes = 1;
+    out.total_rows = key.rows;
+    out.effective_w = w;
+    out.valid = true;
+    return;
+  }
+  if (key.context_length < 0 || key.context_length + int64_t(key.rows) > int64_t(std::numeric_limits<int>::max())) {
+    return;
+  }
+  const int align = std::max(1, input.rules.align);
+  const int context_pos = int(key.context_length);
+  const int end_span = context_pos + key.rows;
+  const bool long_pass_active =
+      (input.rules.fresh_last >= 0) && (end_span - input.rules.fresh_last > FLYX_MAX_ROWS);
+
+  auto append_run = [&](int start_c, int width, int count, int group_id, bool full_w) {
+    if (count <= 0 || width <= 0) return;
+    if (full_w && !out.runs.empty()) {
+      auto& prev = out.runs.back();
+      if (prev.is_full_width && prev.width == width && prev.group_id == group_id &&
+          prev.start_context + prev.count * prev.width == start_c) {
+        prev.count += count;
+        out.total_passes += count;
+        out.total_rows += count * width;
+        return;
+      }
+    }
+    SplitRun r;
+    r.start_context = start_c;
+    r.width = width;
+    r.count = count;
+    r.group_id = group_id;
+    r.phase = WorkPhase::prefill;
+    r.is_full_width = full_w;
+    out.runs.push_back(r);
+    out.total_passes += count;
+    out.total_rows += count * width;
+  };
+
+  size_t ci = 0;
+  int pos = context_pos;
+  int group_id = 0;
+  while (pos < end_span) {
+    while (ci < input.cuts.size() && input.cuts[ci] <= pos) ++ci;
+    const int next_cut = (ci < input.cuts.size()) ? input.cuts[ci] : end_span;
+    const PassStep step =
+        next_prefill_pass(pos, end_span, plan_width, input.rules, input.cuts, input.has_prefill_snapshot);
+    if (step.end <= pos) {
+      out.clear();
+      return;
+    }
+    const int step_w = step.end - pos;
+    const bool stopped_at_cut = (ci < input.cuts.size() && step.end == input.cuts[ci] && step.crossed < 0);
+
+    // O(1) fast-forward for contiguous full-width runs when mathematically guaranteed
+    // identical to iterating next_prefill_pass step-by-step.
+    if (step_w == w && step.crossed < 0 && !stopped_at_cut && (pos % align == 0) && (w % align == 0)) {
+      int safe_end = std::min(end_span, next_cut);
+      bool can_ff = true;
+      if (long_pass_active) {
+        if (pos < input.rules.fresh_cut) {
+          safe_end = std::min(safe_end, input.rules.fresh_cut);
+        } else {
+          const int least = FLYX_MAX_ROWS + 1;
+          if (w > least) {
+            const int diff = w - least;
+            const int k_safe = 1 + ((w - 1) + diff - 1) / diff;
+            const int rem_floor = (k_safe - 1) * w + 1;
+            const int max_last_start = end_span - rem_floor;
+            if (max_last_start >= pos) {
+              safe_end = std::min(safe_end, max_last_start + w);
+            } else {
+              can_ff = false;
+            }
+          } else if (w == least && ((end_span - pos) % w == 0)) {
+            // Every remaining pass is exact width w == least.
+          } else {
+            can_ff = false;
+          }
+        }
+      }
+      // If base_chunk > 0 and next_cut < end_span, base_prefill_end stops merging
+      // across cut_bound; guarantee every fast-forwarded pass satisfies p + w <= safe_end.
+      if (can_ff && safe_end - pos >= w) {
+        int n_full = (safe_end - pos) / w;
+        // Never absorb the final pass if next_cut == safe_end and an uncrossed cut lands
+        // right at the pass end (handle that final pass normally so group_id increments).
+        if (n_full > 1 && ci < input.cuts.size() && pos + n_full * w == input.cuts[ci]) {
+          --n_full;
+        }
+        if (n_full >= 1) {
+          append_run(pos, w, n_full, group_id, /*full_w=*/true);
+          pos += n_full * w;
+          continue;
+        }
+      }
+    }
+
+    append_run(pos, step_w, 1, group_id, /*full_w=*/(step_w == w));
+    pos = step.end;
+    if (stopped_at_cut) {
+      ++group_id;
+    }
+  }
+  out.effective_w = w;
+  out.valid = (out.total_rows == key.rows);
+}
+
+void expand_compressed_split_into(const CompressedSplit& split, std::vector<PassShape>& out) {
+  out.clear();
+  if (!split.valid) return;
+  for (const auto& run : split.runs) {
+    for (int i = 0; i < run.count; ++i) {
+      PassShape p;
+      p.context_pos = run.requests.empty() ? (run.start_context + i * run.width) : 0;
+      p.rows = run.width;
+      p.phase = run.phase;
+      p.group_id = run.group_id;
+      p.requests = run.requests;
+      out.push_back(p);
+    }
+  }
+}
+
 }  // namespace flyx::plan

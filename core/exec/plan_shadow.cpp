@@ -15,7 +15,7 @@
 #include "core/plan/candidate_source.h"
 #include "core/plan/choose.h"
 #include "core/plan/layer_inputs.h"
-#include "core/plan/plan_table.h"
+#include "core/plan/plan_prices.h"
 #include "core/plan/residency_fitter.h"
 #include "flyx/kv_storage.h"
 #include "nlohmann/json.hpp"
@@ -1292,7 +1292,7 @@ PickedPlanLog shadow_pick_plan(const ShadowSnapshot& snap, const plan::MemoryTab
     s.expert_touch = plan::ExpertTouchSource::implementation_name();
     s.move_cost = plan::MoveCost::implementation_name();
     s.choose = plan::choose_implementation_name();
-    s.table = plan::PlanTable::implementation_name();
+    s.prices = plan::PlanPrices::implementation_name();
     return s;
   };
   log.seams = seam_names();
@@ -1333,15 +1333,16 @@ PickedPlanLog shadow_pick_plan(const ShadowSnapshot& snap, const plan::MemoryTab
   domain.ctx_max = std::max({1, domain.rows_max, prompt_start + prompt_rows + new_tokens, o.length});
   domain.collect_trace = false;
   std::string build_missing;
-  auto built = plan::PlanTable::build(domain, quoted, pricer, moves, plan::choose, &build_missing, "shadow");
+  auto built = plan::PlanPrices::build(domain, quoted, pricer, moves, plan::choose, &build_missing, "shadow");
   if (!built || !built->valid) {
-    log.refusal = build_missing.empty() ? "table build failed" : build_missing;
+    log.refusal = build_missing.empty() ? "prices build failed" : build_missing;
     return log;
   }
   const plan::WorkKey key = prompt_rows > 0 ? plan::make_single_key(prompt_rows, prompt_start)
                                            : plan::make_single_key(std::max(1, o.rows),
                                                                    std::max(0, o.length - std::max(1, o.rows)));
   plan::PickScratch scratch;
+  built->init_scratch(scratch);
   const plan::PickedPlan picked = plan::pick_offload_plan(*built, key, scratch);
   if (!picked.plan) {
     log.refusal = std::string("lookup refused: ") + plan::no_plan_reason_name(picked.no_plan);
@@ -1353,10 +1354,15 @@ PickedPlanLog shadow_pick_plan(const ShadowSnapshot& snap, const plan::MemoryTab
   log.move_out_ms = scratch.picked_move_out_ms;
   log.pass_ms = scratch.picked_pass_ms;
   log.move_back_ms = scratch.picked_move_back_ms;
-  if (scratch.cell) {
-    log.runner_up_hi = scratch.cell->runner_up_hi;
-    log.runner_up_lo = scratch.cell->runner_up_lo;
+  double best_other = -1.0;
+  for (size_t i = 0; i < scratch.evaluated.size(); ++i) {
+    if (int(i) == scratch.picked_merged_index || !scratch.evaluated[i].ok) continue;
+    if (best_other < 0.0 || scratch.evaluated[i].total_ms < best_other) {
+      best_other = scratch.evaluated[i].total_ms;
+    }
   }
+  log.runner_up_hi = best_other;
+  log.runner_up_lo = best_other;
   log.seams = built->seams;
   return log;
 }
@@ -1758,7 +1764,7 @@ std::string plan_record_json(const PlanRecord& r, bool compact) {
                        {"expert_touch", name_or_null(sn.expert_touch)},
                        {"move_cost", name_or_null(sn.move_cost)},
                        {"choose", name_or_null(sn.choose)},
-                       {"table", name_or_null(sn.table)}};
+                       {"prices", name_or_null(sn.prices)}};
     j["picked_plan"] = picked;
   }
   if (!r.measured_time_diff.empty()) {

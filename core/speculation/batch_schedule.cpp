@@ -101,7 +101,7 @@ double BatchCostModel::batch_ms(int rows, int n_sessions, double draft_ms) const
 
 double BatchCostModel::fused_batch_ms(std::span<const RoundCandidate* const> items, double draft_ms,
                                       plan::PickScratch& scratch, plan::NoPlanReason* refusal_out) const {
-  if (!has_fused_plan_table()) {
+  if (!has_fused_plan_prices()) {
     int total_rows = 0;
     for (const RoundCandidate* c : items) {
       if (c) total_rows += c->choice.width + 1;
@@ -124,7 +124,7 @@ double BatchCostModel::fused_batch_ms(std::span<const RoundCandidate* const> ite
     total_rows += r;
   }
   const plan::WorkKey key = plan::make_work_key(std::span<const plan::RequestShape>(reqs.data(), n_reqs));
-  const plan::PickedPlan picked = plan::pick_offload_plan(*fused_table_, key, scratch);
+  const plan::PickedPlan picked = plan::pick_offload_plan(*fused_prices_, key, scratch);
   if (picked.no_plan != plan::NoPlanReason::none) {
     if (refusal_out) *refusal_out = picked.no_plan;
     return -1.0;
@@ -179,7 +179,7 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
   if (refusal_out) *refusal_out = plan::NoPlanReason::none;
   plan::PickScratch local_scratch;
   plan::PickScratch& scratch_ref = scratch ? *scratch : local_scratch;
-  if (cost.has_fused_plan_table()) cost.fused_plan_table()->init_scratch(scratch_ref);
+  if (cost.has_fused_plan_prices()) cost.fused_plan_prices()->init_scratch(scratch_ref);
   std::vector<ScheduledBatch> result;
   std::vector<size_t> batchable;
   batchable.reserve(sessions.size());
@@ -255,7 +255,7 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
   for (auto& bin : bins) {
     const double draft = cost.shared_draft_ms(bin.cands);
     double bm = 0.0;
-    if (cost.has_fused_plan_table()) {
+    if (cost.has_fused_plan_prices()) {
       plan::NoPlanReason r_err = plan::NoPlanReason::none;
       bm = cost.fused_batch_ms(bin.cands, draft, scratch_ref, &r_err);
       if (r_err != plan::NoPlanReason::none) {
@@ -374,7 +374,7 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
       if (!feasible || min_rows_sum > FLYX_MAX_ROWS) continue;
 
       plan::NoPlanReason t_ref_err = plan::NoPlanReason::none;
-      double t_ref = cost.has_fused_plan_table()
+      double t_ref = cost.has_fused_plan_prices()
                          ? cost.fused_batch_ms(picked_ptrs, cost.shared_draft_ms(picked_ptrs), scratch_ref, &t_ref_err)
                          : cost.batch_ms(min_rows_sum, static_cast<int>(m), cost.shared_draft_ms(picked_ptrs));
       if (t_ref_err != plan::NoPlanReason::none) {
@@ -431,7 +431,7 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
           }
           const double draft = cost.shared_draft_ms(picked_ptrs);
           plan::NoPlanReason t_err = plan::NoPlanReason::none;
-          const double t = cost.has_fused_plan_table()
+          const double t = cost.has_fused_plan_prices()
                                ? cost.fused_batch_ms(picked_ptrs, draft, scratch_ref, &t_err)
                                : cost.batch_ms(R, static_cast<int>(m), draft);
           if (t_err != plan::NoPlanReason::none) continue;
@@ -455,7 +455,7 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
   // drafter context are batched in lockstep inside the CUDA backend, so trimming widths that already
   // fit in one weight read reduces tokens/round more than it saves in round time.  When Plan A would
   // spill into 2+ batches (multiple target weight reads), compare against 1-batch packing (Plan B).
-  if (cost.has_fused_plan_table() && plan_a_refusal != plan::NoPlanReason::none && !have_b) {
+  if (cost.has_fused_plan_prices() && plan_a_refusal != plan::NoPlanReason::none && !have_b) {
     if (refusal_out) *refusal_out = plan_a_refusal;
     return {};
   }

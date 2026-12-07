@@ -18,13 +18,13 @@
 #include <span>
 #include <vector>
 
-#include "core/plan/plan_table.h"
+#include "core/plan/plan_prices.h"
 #include "core/speculation/chooser.h"
 
 namespace flyx {
 
 // Calibrated cost of a shared batch: target_ms(total_rows) + extra_sessions + shared_draft_ms(items),
-// or under FLYX_USE_NEW_PLANNER the attached fused_decode PlanTable keyed directly on (R, A).
+// or under FLYX_USE_NEW_PLANNER the attached fused_decode PlanPrices keyed on real RequestShape geometry.
 class BatchCostModel {
  public:
   // Marginal fraction of a session's solo draft cost paid by additional sessions sharing the same drafter
@@ -35,14 +35,14 @@ class BatchCostModel {
   // Builds the cost model from the engine's calibrated round and lookup timings.
   void build(const std::vector<int>& widths, const std::vector<int>& drafters, const std::vector<double>& round_ms,
              const std::vector<int>& lookup_widths, const std::vector<double>& lookup_ms);
-  bool ready() const { return !knots_.empty() || has_fused_plan_table(); }
+  bool ready() const { return !knots_.empty() || has_fused_plan_prices(); }
 
-  void attach_fused_plan_table(std::shared_ptr<const plan::PlanTable> table) {
-    fused_table_ = std::move(table);
+  void attach_fused_plan_prices(std::shared_ptr<const plan::PlanPrices> prices) {
+    fused_prices_ = std::move(prices);
   }
-  void clear_fused_plan_table() { fused_table_.reset(); }
-  bool has_fused_plan_table() const noexcept { return fused_table_ && fused_table_->valid; }
-  const std::shared_ptr<const plan::PlanTable>& fused_plan_table() const noexcept { return fused_table_; }
+  void clear_fused_plan_prices() { fused_prices_.reset(); }
+  bool has_fused_plan_prices() const noexcept { return fused_prices_ && fused_prices_->valid; }
+  const std::shared_ptr<const plan::PlanPrices>& fused_plan_prices() const noexcept { return fused_prices_; }
 
   // Target-only verification time (ms) for `rows` rows (1..FLYX_MAX_ROWS),
   // piecewise-linearly interpolated from the calibrated plain and lookup timings.
@@ -50,8 +50,8 @@ class BatchCostModel {
   // Total shared-batch time (ms) for `n_sessions` sharing `rows` rows plus their `draft_ms`:
   // includes per-session mixer/state overhead beyond the single session already in target_ms().
   double batch_ms(int rows, int n_sessions, double draft_ms) const;
-  // When fused_table_ is attached (FLYX_USE_NEW_PLANNER), queries pick_offload_plan using
-  // WorkKey { fused_decode, R = sum(r_i), 0, A = sum(r_i * c_i + r_i * (r_i + 1) / 2) }.
+  // When fused_prices_ is attached (FLYX_USE_NEW_PLANNER), queries pick_offload_plan using
+  // real per-request RequestShape geometry.
   // Returns < 0 with *refusal_out set on explicit refusal (zero clamping, zero fallback).
   double fused_batch_ms(std::span<const RoundCandidate* const> items, double draft_ms, plan::PickScratch& scratch,
                         plan::NoPlanReason* refusal_out = nullptr) const;
@@ -67,7 +67,7 @@ class BatchCostModel {
     double ms = 1.0;
   };
   std::vector<Knot> knots_;
-  std::shared_ptr<const plan::PlanTable> fused_table_;
+  std::shared_ptr<const plan::PlanPrices> fused_prices_;
 };
 
 struct ScheduledRound {

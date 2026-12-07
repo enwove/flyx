@@ -249,6 +249,14 @@ class PassPricer {
                        std::vector<StageTimeBound>* bounds_out = nullptr,
                        const QuotedCandidate* quote = nullptr) const;
 
+  // Single-pass augmented DAG probe for PlanPrices::build certified affine
+  // pieces and critical-path trace (Section 5 R5).
+  PassAffineProbe probe_single_pass_affine(
+      const OffloadPlan& plan, const PassShape& shape, const QuotedCandidate* quote,
+      PassPricerScratch& scratch,
+      std::span<const interfaces::LayerPlacementInput> precomputed_inputs = {},
+      const std::string* precomputed_pkey = nullptr) const;
+
   // Plain-data breakpoints and series traces (keeps PlanTable free of TimeSource reach-ins).
   std::vector<SeriesBreakpoint> breakpoints() const;
   std::vector<int> expert_touch_widths() const { return touch_.measured_row_widths(); }

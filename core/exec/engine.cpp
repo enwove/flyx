@@ -6262,7 +6262,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     // nothing is guessed.
     if (plan::use_new_planner() && api_ && bm_) {
       if (!step4_sink_) step4_sink_ = std::make_unique<exec::LiveMeasurementSink>();
-      if (!step4_table_mgr_) step4_table_mgr_ = std::make_unique<exec::PlanTableManager>();
+      if (!step4_prices_mgr_) step4_prices_mgr_ = std::make_unique<exec::PlanPricesManager>();
       if (!opt_.plan_trace_file.empty()) {
         if (!step4_plan_trace_) step4_plan_trace_ = std::make_unique<exec::PlanTraceWriter>();
         std::string trace_err;
@@ -7017,11 +7017,12 @@ void Engine::observe_prefill_compute(int prompt_tokens, double prefill_ms) {
   }
 }
 
-exec::PlanTableManager::PickUnitResult Engine::pick_step4_unit_plan(const plan::WorkKey& key,
-                                                                    plan::PickScratch& scratch, uint64_t unit_id,
-                                                                    int draft_tokens) const {
-  if (!step4_table_mgr_) {
-    exec::PlanTableManager::PickUnitResult res;
+exec::PlanPricesManager::PickUnitResult Engine::pick_step4_unit_plan(const plan::WorkKey& key,
+                                                                     plan::PickScratch& scratch, uint64_t unit_id,
+                                                                     int draft_tokens,
+                                                                     const plan::SplitInput* split_input) const {
+  if (!step4_prices_mgr_) {
+    exec::PlanPricesManager::PickUnitResult res;
     res.picked = plan::PickedPlan{nullptr, plan::NoPlanReason::no_table};
     log::error("flyx: Step 4 lookup refused (no_table)");
     if (step4_plan_trace_ && step4_plan_trace_->enabled()) {
@@ -7029,20 +7030,9 @@ exec::PlanTableManager::PickUnitResult Engine::pick_step4_unit_plan(const plan::
     }
     return res;
   }
-  const auto res = step4_table_mgr_->lookup_unit(key, scratch);
+  const auto res = split_input ? step4_prices_mgr_->lookup_unit(key, *split_input, scratch)
+                               : step4_prices_mgr_->lookup_unit(key, scratch);
   const bool trace_on = step4_plan_trace_ && step4_plan_trace_->enabled();
-  auto compute_attention_work = [](const plan::WorkKey& k) -> double {
-    if (!k.requests.empty()) {
-      double aw = 0.0;
-      for (const auto& rq : k.requests) {
-        aw += double(rq.rows) * double(std::max<int64_t>(0, rq.context_length)) +
-              double(rq.rows) * double(rq.rows + 1) / 2.0;
-      }
-      return aw;
-    }
-    return double(k.rows) * double(std::max<int64_t>(0, k.context_length)) +
-           double(k.rows) * double(k.rows + 1) / 2.0;
-  };
   if (res.picked.no_plan != plan::NoPlanReason::none) {
     const char* why = plan::no_plan_reason_name(res.picked.no_plan);
     log::error("flyx: Step 4 unit %llu lookup refused: %s (rows=%d ctx=%lld)",
@@ -7055,10 +7045,11 @@ exec::PlanTableManager::PickUnitResult Engine::pick_step4_unit_plan(const plan::
       rec.rows = key.rows;
       rec.context_length = static_cast<int>(key.context_length);
       rec.draft_tokens = draft_tokens;
-      rec.attention_work = compute_attention_work(key);
+      if (split_input) rec.cuts.assign(split_input->cuts.begin(), split_input->cuts.end());
       rec.requests.assign(key.requests.begin(), key.requests.end());
       rec.hit = false;
       rec.no_plan_reason = why;
+      rec.optimality = "none";
       rec.lookup_ns = res.lookup_ns;
       rec.refusal_reason = why;
       step4_plan_trace_->write_unit(rec);
@@ -7066,54 +7057,54 @@ exec::PlanTableManager::PickUnitResult Engine::pick_step4_unit_plan(const plan::
     }
     return res;
   }
-  if (trace_on && res.table) {
-    if (scratch.cell) {
-      step4_plan_trace_->write_lookup(*res.table, key.kind, static_cast<int>(key.context_length), key.rows, key,
-                                      *scratch.cell, res.lookup_ns / 1000.0, &scratch);
+  if (trace_on && res.prices) {
+    plan::SplitInput trace_split;
+    if (split_input) {
+      trace_split = *split_input;
+    } else {
+      trace_split.rules = res.prices->baked.split_rules;
     }
+    step4_plan_trace_->write_lookup(*res.prices, key, trace_split, res.picked, scratch, res.lookup_ns / 1000.0);
     exec::UnitTraceRecord rec;
     rec.unit_id = unit_id;
     rec.batch = key.kind;
     rec.rows = key.rows;
     rec.context_length = static_cast<int>(key.context_length);
     rec.draft_tokens = draft_tokens;
-    rec.attention_work = compute_attention_work(key);
+    rec.cuts.assign(trace_split.cuts.begin(), trace_split.cuts.end());
     rec.requests.assign(key.requests.begin(), key.requests.end());
+    rec.split_runs = scratch.winner_split.runs;
     rec.hit = true;
     rec.no_plan_reason = "none";
+    rec.optimality = plan::optimality_status_name(res.picked.optimality);
     rec.lookup_ns = res.lookup_ns;
-    if (scratch.cell) {
-      rec.cell_rows_lo = scratch.cell->rows_lo;
-      rec.cell_rows_hi = scratch.cell->rows_hi;
-      rec.cell_ctx_lo = scratch.cell->ctx_lo;
-      rec.cell_ctx_hi = scratch.cell->ctx_hi;
-      rec.runner_up_hi = scratch.cell->runner_up_hi;
-      rec.runner_up_lo = scratch.cell->runner_up_lo;
-      if (scratch.cell->survivors.size() > 1) {
-        const int ru_idx = (scratch.picked_survivor_index == 0) ? 1 : 0;
-        rec.runner_up_plan = scratch.cell->survivors[size_t(ru_idx)].plan;
-        rec.runner_up_reason = "evaluated higher total ms in K-survivor cell";
-      } else if (!scratch.cell->dropped.empty()) {
-        rec.runner_up_plan = scratch.cell->dropped[0].plan;
-        rec.runner_up_reason = scratch.cell->dropped[0].reason.empty() ? "dominated at both corners (price_lo > best_hi)"
-                                                                       : scratch.cell->dropped[0].reason;
+    rec.steps_taken = scratch.steps_taken;
+    rec.op_count = scratch.op_count;
+    rec.pruned_count = scratch.pruned_count;
+    int best_other = -1;
+    for (size_t i = 0; i < scratch.evaluated.size(); ++i) {
+      const auto& ev = scratch.evaluated[i];
+      exec::CandidateTraceEntry ce;
+      ce.candidate_index = ev.candidate_index;
+      if (ev.plan) ce.plan = *ev.plan;
+      ce.ok = ev.ok;
+      ce.pruned = ev.pruned;
+      ce.feasible_unpriced = ev.feasible_unpriced;
+      ce.lower_bound_ms = ev.lower_bound_ms;
+      ce.total_ms = ev.total_ms;
+      ce.move_out_ms = ev.move_out_ms;
+      ce.pass_ms = ev.pass_ms;
+      ce.move_back_ms = ev.move_back_ms;
+      rec.candidates.push_back(ce);
+      if (int(i) == scratch.picked_merged_index || !ev.ok) continue;
+      if (best_other < 0 || ev.total_ms < scratch.evaluated[size_t(best_other)].total_ms) {
+        best_other = int(i);
       }
-    } else {
-      rec.cell_rows_lo = key.rows;
-      rec.cell_rows_hi = key.rows;
-      int best_other = -1;
-      for (size_t i = 0; i < scratch.evaluated.size(); ++i) {
-        if (int(i) == scratch.picked_survivor_index || !scratch.evaluated[i].ok) continue;
-        if (best_other < 0 || scratch.evaluated[i].total_ms < scratch.evaluated[size_t(best_other)].total_ms) {
-          best_other = int(i);
-        }
-      }
-      if (best_other >= 0 && scratch.evaluated[size_t(best_other)].plan) {
-        rec.runner_up_plan = *scratch.evaluated[size_t(best_other)].plan;
-        rec.runner_up_lo = scratch.evaluated[size_t(best_other)].total_ms;
-        rec.runner_up_hi = scratch.evaluated[size_t(best_other)].total_ms;
-        rec.runner_up_reason = "evaluated higher total ms from exact fused RequestShape geometry";
-      }
+    }
+    if (best_other >= 0 && scratch.evaluated[size_t(best_other)].plan) {
+      rec.runner_up_plan = *scratch.evaluated[size_t(best_other)].plan;
+      rec.runner_up_ms = scratch.evaluated[size_t(best_other)].total_ms;
+      rec.runner_up_reason = "higher total priced ms";
     }
     rec.chosen_plan = *res.picked.plan;
     rec.priced_move_out_ms = scratch.picked_move_out_ms;
@@ -7121,12 +7112,15 @@ exec::PlanTableManager::PickUnitResult Engine::pick_step4_unit_plan(const plan::
     rec.priced_move_back_ms = scratch.picked_move_back_ms;
     rec.priced_total_ms = scratch.picked_total_ms;
     rec.priced_noise_ms = scratch.picked_noise_ms;
+    rec.exposed_transfers = scratch.winner_exposed_transfers;
+    rec.hidden_transfers = scratch.winner_hidden_transfers;
+    rec.joins = scratch.winner_joins;
     step4_plan_trace_->write_unit(rec);
   }
   return res;
 }
 
-bool Engine::rebuild_step4_plan_tables(const plan::BakedState& baked,
+bool Engine::rebuild_step4_plan_prices(const plan::BakedState& baked,
                                        std::shared_ptr<const plan::MemoryTable> memory_table,
                                        const plan::PassPricer& pricer, const plan::MoveCost& moves,
                                        const plan::PlanDomain& single_domain, const plan::PlanDomain& fused_domain,
@@ -7134,10 +7128,10 @@ bool Engine::rebuild_step4_plan_tables(const plan::BakedState& baked,
                                        std::string* err, const plan::PassPricer* fused_pricer,
                                        const plan::MoveCost* fused_moves, const plan::SpeedTable* speed) {
   if (!memory_table) {
-    if (err) *err = "rebuild_step4_plan_tables: null MemoryTable";
+    if (err) *err = "rebuild_step4_plan_prices: null MemoryTable";
     return false;
   }
-  if (!step4_table_mgr_) step4_table_mgr_ = std::make_unique<exec::PlanTableManager>();
+  if (!step4_prices_mgr_) step4_prices_mgr_ = std::make_unique<exec::PlanPricesManager>();
   struct BuildInputs {
     std::shared_ptr<const plan::MemoryTable> memory_table;
     plan::PassPricer pricer;
@@ -7157,47 +7151,44 @@ bool Engine::rebuild_step4_plan_tables(const plan::BakedState& baked,
       single_domain,
       fused_domain,
       std::vector<plan::LayerResidency>(r0_residency.begin(), r0_residency.end())});
-  step4_table_mgr_->start(
+  step4_prices_mgr_->start(
       [inputs](const plan::BakedState& b, const plan::SpeedTable&, const std::string& r) {
-        return exec::PlanTableManager::build_tables_from_memory(
+        return exec::PlanPricesManager::build_prices_from_memory(
             b, *inputs->memory_table, inputs->pricer, inputs->moves, inputs->single_domain, inputs->fused_domain,
             inputs->r0, r, inputs->fused_pricer ? &*inputs->fused_pricer : nullptr,
             inputs->fused_moves ? &*inputs->fused_moves : nullptr);
       },
       /*debounce_ms=*/25);
   plan::SpeedTable empty_st;
-  const bool ok = step4_table_mgr_->rebuild_now(baked, speed ? *speed : empty_st, reason);
+  const bool ok = step4_prices_mgr_->rebuild_now(baked, speed ? *speed : empty_st, reason);
   if (!ok) {
-    const auto m = step4_table_mgr_->metrics();
+    const auto m = step4_prices_mgr_->metrics();
     if (err) *err = m.last_refusal;
     if (step4_plan_trace_ && step4_plan_trace_->enabled()) {
-      step4_plan_trace_->write_refusal("table_build", m.last_refusal, "");
+      step4_plan_trace_->write_refusal("prices_build", m.last_refusal, "");
     }
     return false;
   }
-  const auto snap = step4_table_mgr_->snapshot();
-  const auto m = step4_table_mgr_->metrics();
-  log::info("flyx: Step 4 PlanTable built (%s): cells=%llu K=%d t_price=%.3f ms build=%.2f ms",
-            reason.c_str(), static_cast<unsigned long long>(m.cell_count), m.max_survivors_k, m.t_price_ms,
+  const auto snap = step4_prices_mgr_->snapshot();
+  const auto m = step4_prices_mgr_->metrics();
+  log::info("flyx: Step 4 PlanPrices built (%s): merged=%llu programs=%llu mem=%llu B build=%.2f ms",
+            reason.c_str(), static_cast<unsigned long long>(m.merged_candidates),
+            static_cast<unsigned long long>(m.program_count), static_cast<unsigned long long>(m.memory_bytes),
             m.last_build_ms);
   if (step4_plan_trace_ && step4_plan_trace_->enabled() && snap) {
-    exec::TableTelemetryTraceRecord tt;
+    exec::PricesTelemetryTraceRecord tt;
     tt.build_generation = snap->build_generation;
     tt.reason = reason;
-    tt.cell_count = m.cell_count;
-    tt.max_survivors_k = m.max_survivors_k;
-    tt.survivor_histogram = m.survivor_histogram;
-    tt.k_histogram = m.k_histogram;
-    tt.k_1_slow_pricer_cells = m.k_1_slow_pricer_cells;
-    tt.t_price_ladder = m.t_price_ladder;
-    tt.fused_t_price_ms = m.fused_t_price_ms;
-    tt.t_price_ms = m.t_price_ms;
+    tt.merged_candidates = m.merged_candidates;
+    tt.program_count = m.program_count;
+    tt.memory_bytes = m.memory_bytes;
     tt.build_ms = m.last_build_ms;
     tt.lookup_p50_ns = m.lookup_p50_ns;
     tt.lookup_p99_ns = m.lookup_p99_ns;
-    step4_plan_trace_->write_table_telemetry(tt);
-    if (snap->single) step4_plan_trace_->write_table_built(*snap->single, m.last_build_ms);
-    if (snap->fused) step4_plan_trace_->write_table_built(*snap->fused, m.last_build_ms);
+    tt.lookup_worst_ns = m.lookup_worst_ns;
+    step4_plan_trace_->write_prices_telemetry(tt);
+    if (snap->single) step4_plan_trace_->write_prices_built(*snap->single, m.last_build_ms);
+    if (snap->fused) step4_plan_trace_->write_prices_built(*snap->fused, m.last_build_ms);
   }
   return true;
 }

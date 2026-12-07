@@ -20,7 +20,7 @@ plan::SpeedTable make_pcie_speed() {
   pcie.device = interfaces::WorkStage::Device::pcie_h2d;
   pcie.host_memory_class = plan::HostMemoryClass::pinned;
   // Latency 0.02 ms + 20 GB/s (2e7 bytes/ms).
-  for (double b : {1e5, 1e6, 1e8}) {
+  for (double b : {1e5, 1e6, 2e9}) {
     plan::MeasurementSeries::Point p;
     p.bytes = b;
     p.work = b;

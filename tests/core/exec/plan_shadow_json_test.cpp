@@ -114,7 +114,7 @@ int main() {
     r.picked_plan.move_back_ms = 5.0;
     r.picked_plan.runner_up_hi = 70.0;
     r.picked_plan.runner_up_lo = 65.0;
-    r.picked_plan.seams.table = plan::PlanTable::implementation_name();
+    r.picked_plan.seams.prices = plan::PlanPrices::implementation_name();
     r.picked_plan.seams.choose = plan::choose_implementation_name();
     for (const bool compact : {false, true}) {
       const std::string j = plan_record_json(r, compact);
@@ -128,7 +128,7 @@ int main() {
       check(j.find("\"move_back_ms\":5") != std::string::npos, "picked plan carries move back");
       check(j.find("\"runner_up_hi\":70") != std::string::npos, "picked plan carries runner-up hi");
       check(j.find("\"runner_up_lo\":65") != std::string::npos, "picked plan carries runner-up lo");
-      check(j.find("cells_plus_bisection") != std::string::npos, "picked plan carries table seam name");
+      check(j.find("compiled_programs_with_certified_runs") != std::string::npos, "picked plan carries prices seam name");
       check(j.find("lowest_total_price") != std::string::npos, "picked plan carries choose seam name");
     }
     const std::string text = plan_record_text(r);

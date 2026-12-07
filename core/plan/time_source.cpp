@@ -56,17 +56,8 @@ SeriesAffineSeg open_interval_segment(const LogicalMeasurementSeries& ls, double
   const double mid = 0.5 * (a + b);
   const auto& first = ls.points[h.front()];
   const auto& last = ls.points[h.back()];
-  if (mid < first.work) {
-    seg.ok = true;
-    seg.slope = 0.0;
-    seg.intercept = first.max_ms;
-    return seg;
-  }
-  if (mid > last.work) {
-    if (!(last.work > 0)) return seg;
-    seg.ok = true;
-    seg.slope = last.max_ms / last.work;
-    seg.intercept = 0.0;
+  // Section 5 Build Step 5: never extrapolate outside [first.work, last.work].
+  if (mid < first.work || mid > last.work) {
     return seg;
   }
   for (size_t k = 0; k + 1 < h.size(); ++k) {
@@ -178,44 +169,36 @@ bool series_dominates(const LogicalMeasurementSeries& lo_ls, const LogicalMeasur
     return hi_v + 1e-12 * std::max(1.0, lo_v) >= lo_v;
   };
 
-  // 1. Exact value at every critical coordinate x_k.
+  const double lo_first = lo_ls.points[lo_ls.healthy_indices.front()].work;
+  const double lo_last = lo_ls.points[lo_ls.healthy_indices.back()].work;
+  const double hi_first = hi_ls.points[hi_ls.healthy_indices.front()].work;
+  const double hi_last = hi_ls.points[hi_ls.healthy_indices.back()].work;
+  if (hi_first > lo_first + 1e-12 * std::max(1.0, lo_first) ||
+      hi_last + 1e-12 * std::max(1.0, lo_last) < lo_last) {
+    return false;
+  }
+
+  // 1. Exact value at every critical coordinate x_k inside [lo_first, lo_last].
   for (double x : crit) {
+    if (x < lo_first - 1e-12 * std::max(1.0, lo_first) || x > lo_last + 1e-12 * std::max(1.0, lo_last)) continue;
     const auto lo_v = exact_or_bound_at(lo_ls, x);
     const auto hi_v = exact_or_bound_at(hi_ls, x);
     if (!lo_v.has_value() || !hi_v.has_value()) return false;
     if (!dominates_val(*lo_v, *hi_v)) return false;
   }
 
-  // 2. Left open interval (0, x_0): both series are constant rule-(a) caps.
-  {
-    const SeriesAffineSeg lo_seg = open_interval_segment(lo_ls, 0.0, crit.front());
-    const SeriesAffineSeg hi_seg = open_interval_segment(hi_ls, 0.0, crit.front());
-    if (!lo_seg.ok || !hi_seg.ok) return false;
-    if (!dominates_val(lo_seg.eval(0.0), hi_seg.eval(0.0))) return false;
-    if (!dominates_val(lo_seg.eval(crit.front()), hi_seg.eval(crit.front()))) return false;
-  }
-
-  // 3. Every interior open interval (x_k, x_{k+1}): both series are strictly
-  // affine on (x_k, x_{k+1}), so checking the exact right-limit at x_k+ and
-  // left-limit at x_{k+1}- is necessary and sufficient over all w in (x_k, x_{k+1}).
+  // 2. Every interior open interval (x_k, x_{k+1}) inside [lo_first, lo_last].
   for (size_t k = 0; k + 1 < crit.size(); ++k) {
     const double a = crit[k];
     const double b = crit[k + 1];
+    const double mid = 0.5 * (a + b);
+    if (mid < lo_first || mid > lo_last) continue;
     const SeriesAffineSeg lo_seg = open_interval_segment(lo_ls, a, b);
     const SeriesAffineSeg hi_seg = open_interval_segment(hi_ls, a, b);
     if (!lo_seg.ok || !hi_seg.ok) return false;
     if (!dominates_val(lo_seg.eval(a), hi_seg.eval(a))) return false;
     if (!dominates_val(lo_seg.eval(b), hi_seg.eval(b))) return false;
   }
-
-  // 4. Right open ray (x_m, +inf): rule-(b) asymptotic rays from origin.
-  const auto& lo_last = lo_ls.points[lo_ls.healthy_indices.back()];
-  const auto& hi_last = hi_ls.points[hi_ls.healthy_indices.back()];
-  if (!(lo_last.work > 0) || !(hi_last.work > 0)) return false;
-  const double lo_slope = lo_last.max_ms / lo_last.work;
-  const double hi_slope = hi_last.max_ms / hi_last.work;
-  if (!dominates_val(lo_slope, hi_slope)) return false;
-  if (!dominates_val(lo_slope * crit.back(), hi_slope * crit.back())) return false;
   return true;
 }
 
@@ -551,7 +534,7 @@ StageBound TimeSource::stage_ms(const interfaces::WorkStage& stage, double axis,
         bound_res.max_ms = b.max_ms;
         bound_res.seg_w_lo = b.seg_w_lo;
         bound_res.seg_w_hi = b.seg_w_hi;
-        bound_res.seg_tag = 2;
+        bound_res.seg_tag = b.seg_tag != 0 ? b.seg_tag : 2;
       }
     }
   };
@@ -611,12 +594,42 @@ StageBound TimeSource::stage_ms(const interfaces::WorkStage& stage, double axis,
             emit_work_contradiction(diffs_out, *scope_name, *cid, pass_pos, stage.stage_id, c.lo, c.hi, c.ratio);
           }
         }
-        const double w_lo = axis * (double(lo_r) / double(query_rows));
-        const double w_hi = axis * (double(hi_r) / double(query_rows));
+        // Section 5 Build Step 5: named cross-width bound at fixed p inside one
+        // dispatch/cache/tiling regime:
+        //   U(u, p) = min(U(b, p), U(a, p) * work(u, p) / work(a, p)) for a <= u <= b.
+        // Compute exact causal/window/QSA work at fixed p = query_ctx_lo for lo_r and hi_r.
+        auto fixed_p_attn_work = [&](int r_val) -> double {
+          if (stage.dims.recurrent || stage.dims.n_heads <= 0 || stage.dims.head_dim <= 0) {
+            return axis * (double(r_val) / double(query_rows));
+          }
+          const int64_t p0 = std::max(0, query_ctx_lo);
+          const int64_t sw = stage.dims.sliding_window;
+          const int64_t qsa_cap =
+              (stage.dims.qsa_sink > 0 || stage.dims.qsa_keep > 0)
+                  ? int64_t(stage.dims.qsa_sink) + int64_t(stage.dims.qsa_keep) * std::max<int64_t>(0, stage.dims.qsa_group)
+                  : 0;
+          int64_t cap = sw;
+          if (qsa_cap > 0) cap = (cap > 0) ? std::min(cap, qsa_cap) : qsa_cap;
+          const int64_t A = p0 + 1;
+          const int64_t B = p0 + int64_t(r_val);
+          double pairs = 0.0;
+          if (cap <= 0 || B <= cap) {
+            pairs = 0.5 * double(B - A + 1) * double(A + B);
+          } else if (A >= cap) {
+            pairs = double(r_val) * double(cap);
+          } else {
+            const int64_t n1 = cap - A;
+            pairs = 0.5 * double(n1) * double(A + cap - 1) + double(B - cap + 1) * double(cap);
+          }
+          const double w_exact = 4.0 * pairs * double(stage.dims.n_heads) * double(stage.dims.head_dim);
+          return (w_exact > 0.0) ? w_exact : (axis * (double(r_val) / double(query_rows)));
+        };
+        const double w_lo = fixed_p_attn_work(lo_r);
+        const double w_hi = fixed_p_attn_work(hi_r);
         const TwoRuleSeriesBound b_lo = evaluate_two_rule_series_bound(*lo_ls, w_lo, collect_basis);
         const TwoRuleSeriesBound b_hi = evaluate_two_rule_series_bound(*hi_ls, w_hi, collect_basis);
-        if (b_lo.ok && b_hi.ok) {
-          const double r_scale = double(query_rows) / double(lo_r);
+        if (b_lo.ok && b_hi.ok && w_lo > 0.0 && w_hi > 0.0) {
+          const double r_scale = axis / w_lo;
           const double rule_a = b_hi.bound_ms;
           const double rule_b = b_lo.bound_ms * r_scale;
           const bool use_b = (rule_b <= rule_a);
@@ -634,16 +647,15 @@ StageBound TimeSource::stage_ms(const interfaces::WorkStage& stage, double axis,
             bound_res.linear_interp_ms = t_lo + (t_hi - t_lo) * frac;
             if (collect_basis) {
               bound_res.bound_from_samples =
-                  (use_b ? "row_grid rule(b) ray from r=" : "row_grid rule(a) cap from r=") +
+                  (use_b ? "cross_width rule(b) ray from r=" : "cross_width rule(a) cap from r=") +
                   std::to_string(use_b ? lo_r : hi_r);
             }
             bound_res.sample_count = std::min(b_lo.sample_count, b_hi.sample_count);
             bound_res.min_ms = std::min(b_lo.min_ms * r_scale, b_hi.min_ms);
             bound_res.max_ms = win_ms;
-            const double hi_scale = double(query_rows) / double(hi_r);
-            bound_res.seg_w_lo = std::max(b_lo.seg_w_lo * r_scale, b_hi.seg_w_lo * hi_scale);
-            bound_res.seg_w_hi = std::min(b_lo.seg_w_hi * r_scale, b_hi.seg_w_hi * hi_scale);
-            bound_res.seg_tag = use_b ? 3 : 4;
+            bound_res.seg_w_lo = axis;
+            bound_res.seg_w_hi = axis;
+            bound_res.seg_tag = use_b ? 4 : 5;
           }
         }
       }

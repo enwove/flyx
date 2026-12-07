@@ -195,7 +195,7 @@ add_library(flyx_core STATIC
   core/plan/joint_fit.cpp
   core/plan/memory_size_calculator.cpp
   core/plan/pass_width.cpp
-  core/plan/plan_table.cpp
+  core/plan/plan_prices.cpp
   core/plan/plan_trace.cpp
   core/plan/candidate_source.cpp
   core/plan/layer_inputs.cpp

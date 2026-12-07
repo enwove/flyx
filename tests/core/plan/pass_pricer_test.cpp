@@ -82,7 +82,7 @@ plan::SpeedTable priced_speed() {
     gemm.dims = dims();
     gemm.cpu_threads = 8;
     gemm.fixed_context_pos = ctx;
-    for (int rows : {1, 2, 4}) {
+    for (int rows : {1, 2, 4, 16}) {
       plan::MeasurementSeries::Point p;
       p.rows = rows;
       p.context_pos = ctx;
@@ -98,13 +98,15 @@ plan::SpeedTable priced_speed() {
   read.varies = plan::MeasurementSeries::Varies::bytes;
   read.device = interfaces::WorkStage::Device::pcie_h2d;
   read.host_memory_class = plan::HostMemoryClass::pinned;
-  plan::MeasurementSeries::Point p;
-  p.bytes = 1 << 20;
-  p.work = double(1 << 20);
-  p.min_ms = 0.05;
-  p.max_ms = 0.05;
-  p.sample_count = 4;
-  read.points.push_back(p);
+  for (int mib : {1, 64}) {
+    plan::MeasurementSeries::Point p;
+    p.bytes = double(mib) * double(1 << 20);
+    p.work = p.bytes;
+    p.min_ms = 0.05 * double(mib);
+    p.max_ms = 0.05 * double(mib);
+    p.sample_count = 4;
+    read.points.push_back(p);
+  }
   check(plan::insert_measurement_series(s, read, &diag), "read series inserts");
   s.copy_start_ms = {0.005, plan::TimeCountedBy::measurement, 4, "copy_start", false};
   s.sync_ms = {0.005, plan::TimeCountedBy::measurement, 4, "sync", false};
@@ -844,7 +846,7 @@ void streaming_late_new_channel_and_dual_kv_writeback() {
       cs.dims = ld;
       cs.cpu_threads = 1;
       cs.fixed_context_pos = ctx;
-      cs.points.push_back(plan::MeasurementSeries::Point{1, ctx, ctx, 100.0, 10.0, 10.0, 4, 100.0});
+      cs.points.push_back(plan::MeasurementSeries::Point{1, ctx, ctx, double(ctx) + 1.0, 10.0, 10.0, 4, 100.0});
       check(plan::insert_measurement_series(sp, cs, &diag), "late-channel cpu series inserts");
     }
     {

@@ -18,7 +18,7 @@
 #include "core/plan/chooser.h"
 #include "core/plan/host_keep.h"
 #include "core/plan/memory_table.h"
-#include "core/plan/plan_table.h"
+#include "core/plan/plan_prices.h"
 #include "core/plan/series_bound.h"
 #include "flyx/backend_abi.h"
 

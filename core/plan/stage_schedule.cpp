@@ -3320,6 +3320,326 @@ void streaming_schedule_advance_affine_run(StreamingSchedule& state, ScheduleScr
   }
 }
 
+PassAffineProbe schedule_probe_single_pass_affine(
+    const ChunkView& chunk, const OffloadPlan& placement, const std::optional<int>& buffer_count,
+    const SpeedTable& speed, const std::vector<LogicalMeasurementSeries>& series_index, WorkPhase phase,
+    int cpu_threads, const TimeSource* time_source, ScheduleScratch& scratch,
+    const std::string* precomputed_pkey) {
+  PassAffineProbe out;
+  const std::string pkey_local = precomputed_pkey ? std::string() : make_placement_id(placement);
+  const std::string& pkey = precomputed_pkey ? *precomputed_pkey : pkey_local;
+  const std::vector<ChunkView> one_chunk{chunk};
+
+  // Detect shared-bandwidth allocation or whole-block overrides up front:
+  // neither may ever yield certified affine pieces (Section 5 Build Step 3).
+  const bool has_concurrent_ram =
+      (find_concurrent_ram_profile(speed, cpu_threads, HostMemoryClass::pinned) != nullptr) ||
+      (find_concurrent_ram_profile(speed, cpu_threads, HostMemoryClass::pageable) != nullptr);
+  const bool has_agg_ram = is_measured_transfer_rate(speed.shared_ram_bytes_per_ms);
+  const bool ram_shared = !has_agg_ram && !has_concurrent_ram;
+
+  // Build exact single-pass graph using the canonical build_graph.
+  const size_t n_slots = std::max<size_t>(1, size_t(buffer_count.value_or(1)));
+  std::string why;
+  if (!build_graph(one_chunk, placement.order == interfaces::PrefillOrder::layer_by_layer, n_slots, &why, scratch,
+                   nullptr)) {
+    out.fail_reason = why.empty() ? "invalid stage graph" : why;
+    return out;
+  }
+
+  // Check if a whole-block override applies to this single pass.
+  bool block_override = false;
+  if (!speed.measured_block_ms.empty()) {
+    PassShape ps;
+    ps.context_pos = chunk.ctx_lo;
+    ps.rows = chunk.rows;
+    ps.phase = phase;
+    ps.group_id = chunk.group_id;
+    const int n_layers = chunk.layers ? int(chunk.layers->size()) : 0;
+    struct LoaderCtx {
+      const std::vector<interfaces::LayerWork>* layers;
+    } lctx{chunk.layers};
+    auto loader = [](void* raw, size_t pi) -> const std::vector<interfaces::LayerWork>* {
+      return pi == 0 ? static_cast<LoaderCtx*>(raw)->layers : nullptr;
+    };
+    block_override = has_matching_measured_block(speed, placement, &pkey, n_layers, cpu_threads,
+                                                 std::span<const PassShape>(&ps, 1), loader, &lctx, nullptr);
+  }
+
+  if (!ram_shared || block_override) {
+    PhasePrice priced = price_chunks(one_chunk, placement, buffer_count, speed, series_index, /*peaks=*/nullptr,
+                                     phase, "probe", "probe", cpu_threads, /*diffs=*/nullptr, time_source, &scratch,
+                                     /*collect_bounds=*/false, &pkey, /*collect_trace=*/false);
+    if (!priced.ok) {
+      out.fail_reason = priced.reason;
+      return out;
+    }
+    out.ok = true;
+    out.ms = priced.ms;
+    out.noise_ms = priced.noise_ms;
+    out.has_estimates = priced.has_estimates;
+    out.all_proven = priced.all_proven;
+    out.self_contained = (placement.order == interfaces::PrefillOrder::pass_by_pass) && !has_agg_ram &&
+                         !has_concurrent_ram;
+    out.affine_eligible = false;
+    return out;
+  }
+
+  scratch.slot_free.assign(n_slots, 0.0);
+  scratch.slot_uploaded.assign(n_slots, 0.0);
+  scratch.expert_slot_free[0] = scratch.expert_slot_free[1] = scratch.expert_slot_free[2] = 0.0;
+  scratch.item_min_start.clear();
+  scratch.ram_used.clear();
+  scratch.affine_a.clear();
+  scratch.node_block.assign(scratch.items.size(), -1);
+  scratch.blocks.clear();
+
+  static const std::string kProbeTag = "probe";
+  bool has_est = false;
+  bool all_prov = true;
+  Scheduler sch;
+  sch.speed = &speed;
+  sch.series_index = &series_index;
+  sch.peaks = nullptr;
+  sch.time_source = time_source;
+  sch.phase = phase;
+  sch.pkey = &pkey;
+  sch.candidate_id = &kProbeTag;
+  sch.scope = &kProbeTag;
+  sch.cpu_threads = cpu_threads;
+  sch.total_rows = std::max(1, chunk.rows);
+  sch.phase_ctx = chunk.ctx_lo;
+  sch.vertical = (placement.order == interfaces::PrefillOrder::layer_by_layer);
+  sch.last_chunk = chunk.chunk;
+  sch.ram_shared = true;
+  sch.ram_mode = RamContentionMode::conservative_serialized;
+  sch.ram_bandwidth = 0.0;
+  sch.collect_bounds = false;
+  sch.collect_trace = false;
+  sch.record_affine = &scratch.affine_a;
+  sch.s = &scratch;
+  sch.t_gpu = 0.0;
+  sch.t_cpu = 0.0;
+  sch.t_h2d = 0.0;
+  sch.t_d2h = 0.0;
+  sch.t_disk = 0.0;
+  sch.t_host = 0.0;
+  sch.t_ram = 0.0;
+
+  const ScheduleResult res = sch.schedule(&has_est, &all_prov, /*clear_held=*/true);
+  if (!res.ok) {
+    out.fail_reason = res.fail;
+    return out;
+  }
+
+  const size_t N = scratch.topo.size();
+  out.ok = true;
+  out.ms = res.ms;
+  out.noise_ms = res.noise_ms;
+  out.has_estimates = has_est;
+  out.all_proven = all_prov;
+
+  double max_kv_end = -1e9;
+  for (size_t i = 0; i < scratch.items.size(); ++i) {
+    if (scratch.items[i].stage->writes_kv_for_next_pass) {
+      max_kv_end = std::max(max_kv_end, scratch.ends[i]);
+    }
+  }
+  double max_slot_end = -1e9;
+  for (double sf : scratch.slot_free) max_slot_end = std::max(max_slot_end, sf);
+  const double max_other =
+      std::max({sch.t_cpu, sch.t_h2d, sch.t_d2h, sch.t_disk, sch.t_host, sch.t_ram, max_kv_end, max_slot_end});
+  out.self_contained = (placement.order == interfaces::PrefillOrder::pass_by_pass) &&
+                       sch.all_started_ge_0 && !sch.any_waited_buf && !sch.any_ram_contention &&
+                       std::fabs(res.ms - sch.t_gpu) <= 1e-12 * std::max(1.0, res.ms) &&
+                       max_other <= sch.t_gpu + 1e-12 * std::max(1.0, sch.t_gpu);
+
+  // Build topo-reindexed events and augmented fixed DAG (static + resource + slot edges).
+  std::vector<int> orig_to_topo(scratch.items.size(), -1);
+  out.events.resize(N);
+  for (size_t ti = 0; ti < N; ++ti) {
+    const int orig = scratch.topo[ti];
+    orig_to_topo[size_t(orig)] = int(ti);
+    const auto& it = scratch.items[size_t(orig)];
+    const auto& st = *it.stage;
+    PassAffineProbe::EventInfo ev;
+    ev.layer = it.layer;
+    ev.stage_idx = it.stage_idx;
+    ev.device = static_cast<int>(st.device);
+    ev.slot = it.assigned_slot;
+    ev.start = scratch.starts[size_t(orig)];
+    ev.end = scratch.ends[size_t(orig)];
+    ev.dur = std::max(0.0, ev.end - ev.start);
+    if (ti < scratch.affine_a.size()) {
+      ev.work = scratch.affine_a[ti].work;
+      ev.seg_w_lo = scratch.affine_a[ti].seg_w_lo;
+      ev.seg_w_hi = scratch.affine_a[ti].seg_w_hi;
+      ev.seg_tag = scratch.affine_a[ti].seg_tag;
+    }
+    using Dev = interfaces::WorkStage::Device;
+    ev.is_transfer = (st.device == Dev::pcie_h2d || st.device == Dev::pcie_d2h ||
+                      st.device == Dev::disk || st.device == Dev::host_ram_stage);
+    uint64_t h = 14695981039346656037ull;
+    auto mix = [&](uint64_t v) {
+      h ^= v;
+      h *= 1099511628211ull;
+    };
+    mix(uint64_t(ev.device + 7));
+    mix(uint64_t(int(st.precision) + 31));
+    mix(uint64_t(st.pinned_host ? 1 : 0));
+    for (unsigned char ch : st.kernel) mix(uint64_t(ch) + 131u);
+    for (unsigned char ch : st.stage_id) mix(uint64_t(ch) + 257u);
+    ev.scope_hash = h;
+    out.events[ti] = ev;
+  }
+
+  // Static DAG edges.
+  for (const auto& [u_orig, v_orig] : scratch.raw_edges) {
+    const int u = orig_to_topo[size_t(u_orig)];
+    const int v = orig_to_topo[size_t(v_orig)];
+    if (u >= 0 && v >= 0 && u < v) out.edges.emplace_back(u, v);
+  }
+  // Fixed resource edges in topo order (device FIFO, conservative serialized RAM, LayerRing & StagingRing slots).
+  int last_dev[6] = {-1, -1, -1, -1, -1, -1};
+  int last_ram = -1;
+  std::vector<int> last_slot_upload(n_slots, -1);
+  std::vector<int> last_slot_release(n_slots, -1);
+  int last_expert_release[3] = {-1, -1, -1};
+  for (size_t ti = 0; ti < N; ++ti) {
+    const int orig = scratch.topo[ti];
+    const auto& it = scratch.items[size_t(orig)];
+    const auto& st = *it.stage;
+    const int d = static_cast<int>(st.device);
+    if (d >= 0 && d < 6) {
+      if (last_dev[d] >= 0) out.edges.emplace_back(last_dev[d], int(ti));
+      last_dev[d] = int(ti);
+    }
+    if (stage_uses_ram(st.device)) {
+      if (last_ram >= 0) out.edges.emplace_back(last_ram, int(ti));
+      last_ram = int(ti);
+    }
+    if (st.needs_host_bounce && st.device == interfaces::WorkStage::Device::host_ram_stage && n_slots > 0) {
+      const size_t sl = (it.assigned_slot >= 0) ? (size_t(it.assigned_slot) % n_slots) : 0u;
+      if (last_slot_upload[sl] >= 0) out.edges.emplace_back(last_slot_upload[sl], int(ti));
+    }
+    if (st.waits_for_weight_buffer && n_slots > 0) {
+      const size_t sl = (it.assigned_slot >= 0) ? (size_t(it.assigned_slot) % n_slots) : 0u;
+      if (last_slot_release[sl] >= 0) out.edges.emplace_back(last_slot_release[sl], int(ti));
+      if (st.needs_host_bounce && last_slot_upload[sl] >= 0) out.edges.emplace_back(last_slot_upload[sl], int(ti));
+      last_slot_upload[sl] = int(ti);
+    }
+    if (st.releases_weight_buffer && it.is_last_subpass_in_group && n_slots > 0) {
+      const size_t sl = (it.assigned_slot >= 0) ? (size_t(it.assigned_slot) % n_slots) : 0u;
+      last_slot_release[sl] = int(ti);
+    }
+    if (st.is_expert_hold_upload && st.expert_hold_slot >= 0 && st.expert_hold_slot < 3) {
+      if (last_expert_release[st.expert_hold_slot] >= 0) {
+        out.edges.emplace_back(last_expert_release[st.expert_hold_slot], int(ti));
+      }
+    }
+    if (st.releases_expert_hold && it.is_last_subpass_in_group) {
+      for (int b = 0; b < 3; ++b) {
+        if (st.expert_hold_release_mask & (1u << b)) last_expert_release[b] = int(ti);
+      }
+    }
+  }
+  std::sort(out.edges.begin(), out.edges.end());
+  out.edges.erase(std::unique(out.edges.begin(), out.edges.end()), out.edges.end());
+
+  // Self-verifying forward & backward longest-path DP on the augmented fixed DAG.
+  std::vector<double> fwd_start(N, 0.0), fwd_end(N, 0.0);
+  std::vector<std::vector<int>> preds(N), succs(N);
+  for (size_t e = 0; e < out.edges.size(); ++e) {
+    const auto [u, v] = out.edges[e];
+    preds[size_t(v)].push_back(u);
+    succs[size_t(u)].push_back(v);
+  }
+  double dag_ms = 0.0;
+  for (size_t i = 0; i < N; ++i) {
+    double s_t = 0.0;
+    for (int u : preds[i]) s_t = std::max(s_t, fwd_end[size_t(u)]);
+    fwd_start[i] = s_t;
+    fwd_end[i] = s_t + out.events[i].dur;
+    dag_ms = std::max(dag_ms, fwd_end[i]);
+    // Record two-way fork-join statistics when a node joins two distinct devices.
+    if (preds[i].size() >= 2) {
+      int best_u = -1, second_u = -1;
+      for (int u : preds[i]) {
+        if (best_u < 0 || fwd_end[size_t(u)] > fwd_end[size_t(best_u)]) {
+          second_u = best_u;
+          best_u = u;
+        } else if (second_u < 0 || fwd_end[size_t(u)] > fwd_end[size_t(second_u)]) {
+          second_u = u;
+        }
+      }
+      if (best_u >= 0 && second_u >= 0 && out.events[size_t(best_u)].device != out.events[size_t(second_u)].device) {
+        PassAffineProbe::JoinBranchSample jb;
+        jb.layer = out.events[i].layer;
+        jb.stage_idx = out.events[i].stage_idx;
+        jb.dev_x = out.events[size_t(best_u)].device;
+        jb.dev_y = out.events[size_t(second_u)].device;
+        jb.x_ms = fwd_end[size_t(best_u)];
+        jb.y_ms = fwd_end[size_t(second_u)];
+        out.joins.push_back(jb);
+      }
+    }
+  }
+  const double tol = 1e-9 * std::max(1.0, std::max(res.ms, dag_ms));
+  const bool dag_matches = (std::fabs(dag_ms - res.ms) <= tol);
+  out.affine_eligible = dag_matches && (N > 0);
+  if (!dag_matches || N == 0) return out;
+
+  std::vector<double> bwd_start(N, res.ms), bwd_end(N, res.ms);
+  for (size_t idx = N; idx > 0; --idx) {
+    const size_t i = idx - 1;
+    double e_t = res.ms;
+    for (int v : succs[i]) e_t = std::min(e_t, bwd_start[size_t(v)]);
+    bwd_end[i] = e_t;
+    bwd_start[i] = e_t - out.events[i].dur;
+  }
+
+  out.node_tight.assign(N, 0);
+  out.node_is_crit_source.assign(N, 0);
+  out.node_is_crit_sink.assign(N, 0);
+  for (size_t i = 0; i < N; ++i) {
+    const bool tight = std::fabs(fwd_start[i] - bwd_start[i]) <= tol;
+    out.node_tight[i] = tight ? 1 : 0;
+    out.node_is_crit_source[i] = (tight && fwd_start[i] <= tol) ? 1 : 0;
+    out.node_is_crit_sink[i] = (tight && std::fabs(fwd_end[i] - res.ms) <= tol) ? 1 : 0;
+    if (tight && out.events[i].is_transfer) out.events[i].is_exposed_transfer = true;
+  }
+  out.edge_tight.assign(out.edges.size(), 0);
+  for (size_t e = 0; e < out.edges.size(); ++e) {
+    const auto [u, v] = out.edges[e];
+    if (out.node_tight[size_t(u)] && out.node_tight[size_t(v)] &&
+        std::fabs(fwd_end[size_t(u)] - fwd_start[size_t(v)]) <= tol) {
+      out.edge_tight[e] = 1;
+    }
+  }
+  // Extract one canonical source-to-sink witness path.
+  int cur = -1;
+  for (size_t i = 0; i < N; ++i) {
+    if (out.node_is_crit_sink[i]) {
+      cur = int(i);
+      break;
+    }
+  }
+  while (cur >= 0) {
+    out.witness_nodes.push_back(cur);
+    if (out.node_is_crit_source[size_t(cur)]) break;
+    int prev = -1;
+    for (int u : preds[size_t(cur)]) {
+      if (out.node_tight[size_t(u)] && std::fabs(fwd_end[size_t(u)] - fwd_start[size_t(cur)]) <= tol) {
+        prev = u;
+        break;
+      }
+    }
+    cur = prev;
+  }
+  std::reverse(out.witness_nodes.begin(), out.witness_nodes.end());
+  return out;
+}
+
 PhasePrice streaming_schedule_finish(StreamingSchedule& state) {
   PhasePrice out;
   if (state.failed) {

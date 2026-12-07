@@ -1014,6 +1014,124 @@ PricedTime PassPricer::pass_time(const OffloadPlan& plan, const PassShape& shape
   return passes_time(plan, std::span<const PassShape>(&shape, 1), bounds_out, quote);
 }
 
+PassAffineProbe PassPricer::probe_single_pass_affine(
+    const OffloadPlan& plan, const PassShape& shape, const QuotedCandidate* quote,
+    PassPricerScratch& sc, std::span<const interfaces::LayerPlacementInput> precomputed_inputs,
+    const std::string* precomputed_pkey) const {
+  PassAffineProbe out;
+  if (!residency_valid_) {
+    out.fail_reason = residency_validation_err_.empty() ? "invalid expert residency" : residency_validation_err_;
+    return out;
+  }
+  const int layers = int(baked_->residency.size());
+  if (layers <= 0 || (!layer_work_ && !layer_work_into_)) {
+    out.fail_reason = "unmeasured scope: no layer residency or layer work source";
+    return out;
+  }
+  if (!(shape.rows > 0) || shape.context_pos < 0) {
+    out.fail_reason = "unmeasured scope: invalid pass shape";
+    return out;
+  }
+  const bool have_precomputed = (precomputed_inputs.size() == size_t(layers));
+  if (!have_precomputed) {
+    sc.local_inputs.resize(size_t(layers));
+    for (int l = 0; l < layers; ++l) sc.local_inputs[size_t(l)] = resolved_layer_input(plan, l, quote);
+  }
+  const interfaces::LayerPlacementInput* inputs =
+      have_precomputed ? precomputed_inputs.data() : sc.local_inputs.data();
+  if (sc.per_pass_work.empty()) sc.per_pass_work.resize(1);
+  auto& work = sc.per_pass_work[0];
+  if (work.size() < size_t(layers)) work.resize(size_t(layers));
+  if (layer_work_into_) {
+    for (int l = 0; l < layers; ++l) {
+      for (auto& st : work[size_t(l)].stages) sc.stage_pool.push_back(std::move(st));
+      work[size_t(l)].stages.clear();
+    }
+  }
+  const bool use_scalar_experts =
+      std::all_of(baked_->layer_static.begin(), baked_->layer_static.end(),
+                  [](const LayerStatic& s) { return s.experts <= 0; }) ||
+      (!baked_->layer_static.empty());
+  if (sc.scalar_routing.size() < size_t(layers)) sc.scalar_routing.resize(size_t(layers));
+  if (sc.routing.rows_per_expert.size() < size_t(layers)) sc.routing.rows_per_expert.resize(size_t(layers));
+  bool any_est_routing = false;
+  bool any_est_access = false;
+  for (int l = 0; l < layers; ++l) {
+    const auto& input = inputs[l];
+    const LayerStatic st =
+        (l >= 0 && size_t(l) < baked_->layer_static.size()) ? baked_->layer_static[size_t(l)] : LayerStatic{};
+    const int experts = std::max(0, st.experts);
+    sc.work_input.layer_index = l;
+    sc.work_input.placement = input;
+    sc.work_input.shape.rows = shape.rows;
+    sc.work_input.shape.context_pos = shape.context_pos;
+    sc.work_input.shape.rows_per_pass = plan.rows_per_pass;
+    sc.work_input.shape.cpu_threads = baked_->cpu_threads;
+    sc.work_input.shape.weight_dtype = dtypes_.weight;
+    sc.work_input.shape.compute_dtype = dtypes_.compute;
+    sc.work_input.shape.kv_dtype = dtypes_.kv;
+    if (!copy_fused_requests(*baked_, l, shape, sc.work_input.shape, input.host_kv_copy_bytes_per_pos,
+                             &out.fail_reason)) {
+      return out;
+    }
+    if (experts > 0) {
+      const int resident = int(input.gpu_experts.size());
+      const ExpertTouch touch = touch_.expert_touch(l, resident, shape.rows);
+      if (touch.distinct < 0) {
+        out.fail_reason = "unmeasured scope: negative expert touch";
+        return out;
+      }
+      const auto counted = (touch.kind == ExpertTouchKind::measured_mean) ? interfaces::BytesCountedBy::measurement
+                                                                          : interfaces::BytesCountedBy::bound;
+      if (use_scalar_experts) {
+        sc.scalar_routing[size_t(l)] = scalar_expert_summary(experts, st.top_k, shape.rows, resident, touch);
+        sc.work_input.expert_rows = nullptr;
+        sc.work_input.scalar_experts = sc.scalar_routing[size_t(l)];
+      } else {
+        sc.routing.rows_per_expert[size_t(l)] = bound_rows_per_expert(
+            experts, st.top_k, shape.rows, input.gpu_experts, input.cold_expert_indices, touch);
+        sc.routing.counted_by = counted;
+        sc.work_input.expert_rows = &sc.routing;
+        sc.work_input.scalar_experts = std::nullopt;
+      }
+    } else {
+      sc.work_input.expert_rows = nullptr;
+      sc.work_input.scalar_experts = std::nullopt;
+    }
+    interfaces::LayerWork& dst = work[size_t(l)];
+    if (!invoke_layer_work(layer_work_into_, layer_work_, l, sc.work_input, dst,
+                           layer_work_into_ ? &sc.stage_pool : nullptr, &out.fail_reason)) {
+      return out;
+    }
+    if (dst.access_pattern_counted_by == interfaces::BytesCountedBy::estimate &&
+        !input.measured_gpu_pcie_kv_positions && !input.measured_cpu_positions &&
+        input.cpu_kv_begin == input.cpu_kv_end) {
+      sc.work_input.placement.measured_cpu_positions = 0.0;
+      sc.work_input.placement.measured_gpu_pcie_kv_positions = qsa_physical_host_kv_bound(sc.work_input, dst);
+      if (layer_work_into_) {
+        for (auto& s : dst.stages) sc.stage_pool.push_back(std::move(s));
+        dst.stages.clear();
+      }
+      if (!invoke_layer_work(layer_work_into_, layer_work_, l, sc.work_input, dst,
+                             layer_work_into_ ? &sc.stage_pool : nullptr, &out.fail_reason)) {
+        return out;
+      }
+    }
+    if (dst.routing_counted_by == interfaces::BytesCountedBy::estimate) any_est_routing = true;
+    if (dst.access_pattern_counted_by == interfaces::BytesCountedBy::estimate) any_est_access = true;
+  }
+  if (work.size() > size_t(layers)) work.resize(size_t(layers));
+  const ChunkView cv{shape.context_pos, shape.context_pos + shape.rows, shape.rows, &work, 0, shape.group_id};
+  out = schedule_probe_single_pass_affine(cv, plan, buffer_count_, filtered_speed_, series_index_, shape.phase,
+                                          baked_->cpu_threads, &time_, sc.schedule, precomputed_pkey);
+  if (any_est_routing || any_est_access) {
+    out.has_estimates = true;
+    out.all_proven = false;
+    out.affine_eligible = false;  // Section 5: QSA group-union estimate never gives affine pieces
+  }
+  return out;
+}
+
 std::vector<SeriesBreakpoint> PassPricer::breakpoints() const {
   std::vector<SeriesBreakpoint> out;
   for (const auto& ls : series_index_) {

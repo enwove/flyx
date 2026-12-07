@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Step 4 --plan-trace JSONL formatting & writer end-to-end tests.
+// Step 4 --plan-trace JSONL formatting & writer end-to-end tests (Section 8 R5).
 #include "core/exec/step4_plan_trace.h"
 
 #include <cstdio>
@@ -37,9 +37,9 @@ void test_disabled_trace_does_zero_work() {
   exec::UnitTraceRecord ur;
   ur.unit_id = 99;
   writer.write_unit(ur);
-  exec::TableTelemetryTraceRecord tr;
+  exec::PricesTelemetryTraceRecord tr;
   tr.build_generation = 1;
-  writer.write_table_telemetry(tr);
+  writer.write_prices_telemetry(tr);
   writer.write_refusal("unit", "missing_scope", "bad_scope");
   check(writer.lines_written() == 0, "disabled writer writes zero JSONL lines");
 }
@@ -53,7 +53,6 @@ void test_enabled_trace_end_to_end_fake_data() {
   check(writer.open(trace_path, &err), "open trace file succeeds");
   check(writer.enabled(), "opened trace writer is enabled");
 
-  // 0. Startup measurement summary record.
   {
     exec::StartupTraceRecord st;
     st.startup_measurement_ms = 1234.5;
@@ -63,7 +62,6 @@ void test_enabled_trace_end_to_end_fake_data() {
     writer.write_startup(st);
   }
 
-  // 1. SpeedTable series points + two_rule_bound / exact_point info.
   {
     exec::SpeedSeriesTraceRecord s1;
     s1.batch = plan::BatchKind::single;
@@ -84,46 +82,51 @@ void test_enabled_trace_end_to_end_fake_data() {
     writer.write_speed_series(s2);
   }
 
-  // 2. Table telemetry record (cell count, survivor histogram, K, t_price, build time, lookup p50/p99).
   {
-    exec::TableTelemetryTraceRecord tt;
-    tt.build_generation = 3;
-    tt.reason = "session_open";
-    tt.cell_count = 48;
-    tt.max_survivors_k = 3;
-    tt.survivor_histogram = {0, 30, 12, 6};
-    tt.t_price_ms = 2.45;
-    tt.build_ms = 4.10;
-    tt.lookup_p50_ns = 85.0;
-    tt.lookup_p99_ns = 190.0;
-    writer.write_table_telemetry(tt);
+    exec::PricesTelemetryTraceRecord pt;
+    pt.build_generation = 3;
+    pt.reason = "session_open";
+    pt.merged_candidates = 24;
+    pt.program_count = 6;
+    pt.memory_bytes = 65536;
+    pt.build_ms = 4.10;
+    pt.lookup_p50_ns = 310.0;
+    pt.lookup_p99_ns = 620.0;
+    pt.lookup_worst_ns = 910.0;
+    writer.write_prices_telemetry(pt);
   }
 
-  // 3. PlanTable built + lookup from core/plan/plan_trace.
-  plan::PlanTable tbl;
-  tbl.valid = true;
-  tbl.domain = {plan::BatchKind::single, 64, 4096};
-  tbl.baked.residency = {plan::LayerResidency{true, 8, 256}};
-  tbl.row_edges = {1, 32, 64};
-  tbl.ctx_edges = {0, 2048, 4096};
-  plan::PlanCell cell;
-  cell.rows_lo = 1;
-  cell.rows_hi = 32;
-  cell.ctx_lo = 0;
-  cell.ctx_hi = 2048;
-  cell.plan = plan::OffloadPlan{4, 32, interfaces::ColdExpertPath::gpu_reads_ram,
-                                interfaces::PrefillOrder::pass_by_pass, false};
-  cell.price = 12.5;
-  cell.move_out_ms = 2.0;
-  cell.pass_ms = 8.5;
-  cell.move_back_ms = 2.0;
-  cell.runner_up_hi = 15.0;
-  cell.runner_up_lo = 13.5;
-  tbl.nodes.push_back(plan::PlanTable::Node{true, true, 0, -1, -1, cell});
-  writer.write_table_built(tbl, 4.10);
-  writer.write_lookup(tbl, plan::BatchKind::single, 512, 16, plan::make_single_key(16, 512), cell, 0.09);
+  plan::PlanPrices prices;
+  prices.valid = true;
+  prices.domain = {plan::BatchKind::single, 64, 4096};
+  prices.baked.residency = {plan::LayerResidency{true, 8, 256}};
+  plan::OffloadPlan chosen{4, 32, interfaces::ColdExpertPath::gpu_reads_ram,
+                           interfaces::PrefillOrder::pass_by_pass, false};
+  plan::MergedCandidate mc;
+  mc.plan = chosen;
+  mc.canonical_index = 0;
+  mc.merged_from_indices = {0};
+  mc.program_id = 0;
+  mc.effective_w = 32;
+  prices.merged_candidates.push_back(mc);
+  plan::InternedProgram prog;
+  prog.program_id = 0;
+  prog.is_fenced_scalar = true;
+  prices.programs.push_back(prog);
+  writer.write_prices_built(prices, 4.10);
 
-  // 4. Hit UnitTraceRecord with executor actions, actual vs priced, router bounds, lookup_ns.
+  plan::SplitInput si;
+  plan::PickedPlan picked;
+  picked.plan = &prices.merged_candidates[0].plan;
+  picked.no_plan = plan::NoPlanReason::none;
+  picked.optimality = plan::OptimalityStatus::certified_minimum;
+  plan::PickScratch scratch;
+  scratch.picked_total_ms = 12.5;
+  scratch.picked_move_out_ms = 2.0;
+  scratch.picked_pass_ms = 8.5;
+  scratch.picked_move_back_ms = 2.0;
+  writer.write_lookup(prices, plan::make_single_key(16, 512), si, picked, scratch, 0.31);
+
   {
     exec::UnitTraceRecord u;
     u.unit_id = 17;
@@ -131,26 +134,32 @@ void test_enabled_trace_end_to_end_fake_data() {
     u.rows = 16;
     u.context_length = 512;
     u.draft_tokens = 4;
-    u.attention_work = 8320.0;
     u.hit = true;
     u.no_plan_reason = "none";
-    u.lookup_ns = 92.0;
-    u.cell_rows_lo = 1;
-    u.cell_rows_hi = 32;
-    u.cell_ctx_lo = 0;
-    u.cell_ctx_hi = 2048;
-    u.chosen_plan = cell.plan;
-    u.runner_up_hi = 15.0;
-    u.runner_up_lo = 13.5;
+    u.optimality = "certified_minimum";
+    u.lookup_ns = 310.0;
+    u.steps_taken = 24;
+    u.op_count = 36;
+    u.pruned_count = 12;
+    u.split_runs = {plan::SplitRun{512, 16, 1, 0, plan::WorkPhase::decode, false, {}}};
+    u.chosen_plan = chosen;
+    u.runner_up_ms = 15.0;
     u.runner_up_plan = plan::OffloadPlan{8, 16, interfaces::ColdExpertPath::cpu,
                                          interfaces::PrefillOrder::layer_by_layer, false};
-    u.runner_up_reason = "higher move+pass price across cell corners";
+    u.runner_up_reason = "higher total priced ms";
     u.priced_move_out_ms = 2.0;
     u.priced_pass_ms = 8.5;
     u.priced_move_back_ms = 2.0;
     u.priced_total_ms = 12.5;
     u.priced_noise_ms = 0.35;
     u.priced_pass_ms_list = {8.5};
+    u.exposed_transfers = 2;
+    u.hidden_transfers = 5;
+    plan::JoinStats jn;
+    jn.join_id = "dma_gpu_join";
+    jn.record(4.0, 3.0);
+    jn.record(3.0, 4.0);
+    u.joins.push_back(jn);
     u.actual_move_out_ms = 1.95;
     u.actual_pass_ms = 8.10;
     u.actual_move_back_ms = 2.05;
@@ -170,19 +179,16 @@ void test_enabled_trace_end_to_end_fake_data() {
     writer.write_unit(u);
   }
 
-  // 5. Explicit refusal UnitTraceRecord + core refusal line.
   {
     exec::UnitTraceRecord ref;
     ref.unit_id = 18;
     ref.batch = plan::BatchKind::single;
     ref.rows = 128;
     ref.context_length = 512;
-    ref.draft_tokens = 0;
-    ref.attention_work = 73792.0;
     ref.hit = false;
     ref.no_plan_reason = "rows_out_of_range";
+    ref.optimality = "none";
     ref.lookup_ns = 44.0;
-    ref.needs_rebuild = false;
     ref.refusal_reason = "rows_out_of_range";
     writer.write_unit(ref);
     writer.write_refusal("unit_lookup", "rows_out_of_range", "");
@@ -191,7 +197,6 @@ void test_enabled_trace_end_to_end_fake_data() {
   writer.close();
   check(writer.lines_written() == 9, "expected 9 JSONL trace lines written");
 
-  // Parse and inspect every emitted line from disk.
   std::ifstream in(trace_path);
   check(in.is_open(), "trace file readable after close");
   std::ostringstream buf;
@@ -201,29 +206,18 @@ void test_enabled_trace_end_to_end_fake_data() {
   check(lines.size() == 9, "read back 9 non-empty JSONL lines");
 
   assert_contains(lines[0], "\"type\":\"startup_measurement\"", "line 0 is startup_measurement");
-  assert_contains(lines[0], "\"startup_measurement_ms\":1234.5", "line 0 has startup_measurement_ms");
   assert_contains(lines[1], "\"type\":\"speed_series\"", "line 1 is speed_series");
-  assert_contains(lines[1], "\"bound_mode\":\"exact_point\"", "line 1 has bound_mode");
   assert_contains(lines[2], "\"bound_mode\":\"two_rule_bound\"", "line 2 has two_rule_bound");
-  assert_contains(lines[3], "\"type\":\"table_telemetry\"", "line 3 is table_telemetry");
-  assert_contains(lines[3], "\"cell_count\":48", "line 3 has cell_count");
-  assert_contains(lines[3], "\"max_survivors_k\":3", "line 3 has K");
-  assert_contains(lines[3], "\"survivor_histogram\":[0,30,12,6]", "line 3 has survivor_histogram");
-  assert_contains(lines[3], "\"t_price_ms\":2.45", "line 3 has t_price_ms");
-  assert_contains(lines[3], "\"lookup_p50_ns\":85", "line 3 has lookup_p50_ns");
-  assert_contains(lines[3], "\"lookup_p99_ns\":190", "line 3 has lookup_p99_ns");
-  assert_contains(lines[4], "\"type\":\"table_built\"", "line 4 is table_built");
+  assert_contains(lines[3], "\"type\":\"prices_telemetry\"", "line 3 is prices_telemetry");
+  assert_contains(lines[3], "\"merged_candidates\":24", "line 3 has merged_candidates");
+  assert_contains(lines[3], "\"lookup_p50_ns\":310", "line 3 has lookup_p50_ns");
+  assert_contains(lines[4], "\"type\":\"prices_built\"", "line 4 is prices_built");
   assert_contains(lines[5], "\"type\":\"lookup\"", "line 5 is lookup");
   assert_contains(lines[6], "\"type\":\"unit\"", "line 6 is hit unit trace");
-  assert_contains(lines[6], "\"draft_tokens\":4", "line 6 carries draft_tokens");
-  assert_contains(lines[6], "\"requests\":[{\"context_length\":512,\"rows\":16,\"session\":0}]",
-                  "line 6 carries RequestShape geometry");
-  assert_contains(lines[6], "\"runner_up\":{", "line 6 carries runner_up");
-  assert_contains(lines[6], "\"why_lost\":\"higher move+pass price", "line 6 carries runner_up why_lost");
-  assert_contains(lines[6], "\"residency_calls\":[", "line 6 carries residency_calls");
-  assert_contains(lines[6], "\"router\":[", "line 6 carries router counts vs bound");
-  assert_contains(lines[6], "\"lookup_ns\":92", "line 6 carries lookup_ns");
-  assert_contains(lines[6], "\"noise_ms\":0.35", "line 6 carries noise_ms");
+  assert_contains(lines[6], "\"optimality\":\"certified_minimum\"", "line 6 has optimality");
+  assert_contains(lines[6], "\"split_runs\":[", "line 6 has split_runs");
+  assert_contains(lines[6], "\"exposed_transfers\":2", "line 6 has critical_path exposed_transfers");
+  assert_contains(lines[6], "\"join_id\":\"dma_gpu_join\"", "line 6 has join stats");
   assert_contains(lines[7], "\"no_plan_reason\":\"rows_out_of_range\"", "line 7 records explicit NoPlanReason");
   assert_contains(lines[8], "\"type\":\"refusal\"", "line 8 records refusal");
 

@@ -1405,12 +1405,12 @@ int main() {
     plan::MoveCost moves(time);
     plan::PlanDomain domain{plan::BatchKind::fused_decode, 8, 4096};
     std::string missing;
-    auto ftbl_opt = plan::PlanTable::build(domain, cands, pricer, moves, plan::choose, &missing, "chooser-fused");
-    check(ftbl_opt.has_value() && ftbl_opt->valid, "fused PlanTable builds (" + missing + ")");
-    auto ftbl = std::make_shared<plan::PlanTable>(std::move(*ftbl_opt));
+    auto ftbl_opt = plan::PlanPrices::build(domain, cands, pricer, moves, plan::choose, &missing, "chooser-fused");
+    check(ftbl_opt.has_value() && ftbl_opt->valid, "fused PlanPrices builds (" + missing + ")");
+    auto ftbl = std::make_shared<plan::PlanPrices>(std::move(*ftbl_opt));
 
     BatchCostModel fused_cost;
-    fused_cost.attach_fused_plan_table(ftbl);
+    fused_cost.attach_fused_plan_prices(ftbl);
     plan::PickScratch scratch;
     plan::NoPlanReason refusal = plan::NoPlanReason::none;
 

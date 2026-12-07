@@ -9,7 +9,7 @@
 #include <vector>
 
 #include "core/plan/candidate_source.h"
-#include "core/plan/plan_table.h"
+#include "core/plan/plan_prices.h"
 #include "tests/common/check.h"
 
 using namespace flyx;
@@ -406,7 +406,7 @@ void shadow_and_table_build() {
     s.dims = ld;
     s.cpu_threads = 1;
     s.fixed_context_pos = ctx;
-    for (int rows : {256, 512}) {
+    for (int rows : {1, 256, 512}) {
       plan::MeasurementSeries::Point p;
       p.rows = rows;
       p.context_pos = ctx;
@@ -418,10 +418,16 @@ void shadow_and_table_build() {
     }
     check(plan::insert_measurement_series(speed, s, &diag), "gpu series inserts");
   }
+  check(plan::record_residency_point(speed, plan::ResidencySeries::Direction::shrink, 1ull << 20, 1.0 / 1024.0,
+                                     1.0 / 1024.0, 2, &diag),
+        "shrink point 0 inserts");
   check(plan::record_residency_point(speed, plan::ResidencySeries::Direction::shrink, 1ull << 30, 1.0, 1.0, 2, &diag),
         "shrink point 1 inserts");
   check(plan::record_residency_point(speed, plan::ResidencySeries::Direction::shrink, 8ull << 30, 8.0, 8.0, 2, &diag),
         "shrink point 2 inserts");
+  check(plan::record_residency_point(speed, plan::ResidencySeries::Direction::grow, 1ull << 20, 1.0 / 1024.0,
+                                     1.0 / 1024.0, 2, &diag),
+        "grow point 0 inserts");
   check(plan::record_residency_point(speed, plan::ResidencySeries::Direction::grow, 1ull << 30, 1.0, 1.0, 2, &diag),
         "grow point 1 inserts");
   check(plan::record_residency_point(speed, plan::ResidencySeries::Direction::grow, 8ull << 30, 8.0, 8.0, 2, &diag),
@@ -448,8 +454,8 @@ void shadow_and_table_build() {
   domain.rows_max = 512;
   domain.ctx_max = 512;
   std::string missing;
-  auto table = plan::PlanTable::build(domain, shadow_tbl, pricer, moves, plan::choose, &missing, "candidate-source");
-  check(table.has_value() && table->valid, "PlanTable::build(MemoryTable) succeeds (" + missing + ")");
+  auto table = plan::PlanPrices::build(domain, shadow_tbl, pricer, moves, plan::choose, &missing, "candidate-source");
+  check(table.has_value() && table->valid, "PlanPrices::build(MemoryTable) succeeds (" + missing + ")");
   if (table) {
     check(std::string(table->seams.candidate_source) == plan::CandidateSource::implementation_name(),
           "PlanTable records CandidateSource implementation name");
@@ -589,6 +595,7 @@ void loaded_stay_admission_and_per_layer_quoted_candidate_handoff() {
   d2h.device = interfaces::WorkStage::Device::pcie_d2h;
   d2h.host_memory_class = plan::HostMemoryClass::pinned;
   d2h.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 1024.0, 5.0, 5.0, 4, 1024});
+  d2h.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 16384.0, 80.0, 80.0, 4, 16384});
   check(plan::insert_measurement_series(sp, d2h, &diag), "overlay d2h series inserts");
   sp.copy_start_ms = {0.0, plan::TimeCountedBy::measurement, 4, "copy_start", false};
   sp.sync_ms = {0.0, plan::TimeCountedBy::measurement, 4, "sync", false};
@@ -628,14 +635,14 @@ void loaded_stay_admission_and_per_layer_quoted_candidate_handoff() {
   dom.rows_max = 8;
   dom.ctx_max = 8;
   std::string err;
-  auto tbl = plan::PlanTable::build(dom, std::vector<plan::QuotedCandidate>{qc_host_kv, qc_gpu_kv}, pricer, moves,
-                                    plan::choose, &err, "overlay-test");
-  check(tbl.has_value() && tbl->valid, "QuotedCandidate handoff table builds (" + err + ")");
+  auto tbl = plan::PlanPrices::build(dom, std::vector<plan::QuotedCandidate>{qc_host_kv, qc_gpu_kv}, pricer, moves,
+                                     plan::choose, &err, "overlay-test");
+  check(tbl.has_value() && tbl->valid, "QuotedCandidate handoff prices builds (" + err + ")");
   if (tbl) {
-    check(tbl->plan_layer_inputs.size() == 2, "both equal-experts QuotedCandidates preserved");
-    check(tbl->plan_layer_inputs[0][0].write_kv_to_host && !tbl->plan_layer_inputs[0][1].write_kv_to_host,
+    check(tbl->raw_layer_inputs.size() == 2, "both equal-experts QuotedCandidates preserved");
+    check(tbl->raw_layer_inputs[0][0].write_kv_to_host && !tbl->raw_layer_inputs[0][1].write_kv_to_host,
           "per-layer write_kv_to_host set on layer 0 only (never blanket to layer 1)");
-    check(!tbl->plan_layer_inputs[1][0].write_kv_to_host && !tbl->plan_layer_inputs[1][1].write_kv_to_host,
+    check(!tbl->raw_layer_inputs[1][0].write_kv_to_host && !tbl->raw_layer_inputs[1][1].write_kv_to_host,
           "second equal-experts QuotedCandidate keeps write_kv_to_host=false");
     const auto p_host = plan::price_detailed(b2, qc_host_kv.plan, plan::make_single_key(4, 0), pricer, moves,
                                              b2.split_rules, false, &qc_host_kv);
@@ -648,9 +655,9 @@ void loaded_stay_admission_and_per_layer_quoted_candidate_handoff() {
     const auto p_gpu8 = plan::price_detailed(b2, qc_gpu_kv.plan, plan::make_single_key(8, 0), pricer, moves,
                                              b2.split_rules, false, &qc_gpu_kv);
     const auto picked = plan::pick_offload_plan(*tbl, plan::make_single_key(8, 0), sc);
-    check(picked.plan != nullptr && sc.cell != nullptr && !sc.cell->survivors.empty() &&
-              sc.cell->survivors[0].candidate_index == 1 && std::fabs(sc.picked_total_ms - p_gpu8.total.ms) <= 1e-9,
-          "PlanTable picks cheaper equal-experts QuotedCandidate instead of merging them");
+    check(picked.plan != nullptr && sc.picked_candidate_index == 1 &&
+              std::fabs(sc.picked_total_ms - p_gpu8.total.ms) <= 1e-9,
+          "PlanPrices picks cheaper equal-experts QuotedCandidate instead of merging them");
   }
 }
 
@@ -931,7 +938,7 @@ void non_power_of_two_exact_fused_widths_preserved() {
   plan::PassPricer fpricer(bk, sp, plan::BatchKind::fused_decode, layer_fn, 1);
   plan::MoveCost fmoves(fts);
   plan::PlanDomain fdom{plan::BatchKind::fused_decode, 8, 16};
-  auto ftbl = plan::PlanTable::build(fdom, tbl, fpricer, fmoves, plan::choose, &err, "fused-exact-w");
+  auto ftbl = plan::PlanPrices::build(fdom, tbl, fpricer, fmoves, plan::choose, &err, "fused-exact-w");
   check(ftbl.has_value() && ftbl->valid, "fused table builds from MemoryTable (" + err + ")");
   if (ftbl) {
     plan::PickScratch sc;
@@ -955,12 +962,12 @@ void non_power_of_two_exact_fused_widths_preserved() {
   plan::PassPricer spricer(bk, sp, plan::BatchKind::single, layer_fn, 1);
   plan::MoveCost smoves(sts);
   plan::PlanDomain sdom{plan::BatchKind::single, 8, 16};
-  auto stbl = plan::PlanTable::build(sdom, tbl, spricer, smoves, plan::choose, &err, "single-pow2");
-  check(stbl.has_value() && stbl->valid, "single table builds from MemoryTable (" + err + ")");
+  auto stbl = plan::PlanPrices::build(sdom, tbl, spricer, smoves, plan::choose, &err, "single-pow2");
+  check(stbl.has_value() && stbl->valid, "single prices builds from MemoryTable (" + err + ")");
   if (stbl) {
-    for (const auto& c : stbl->candidates) {
+    for (const auto& c : stbl->merged_candidates) {
       check(c.plan.rows_per_pass != 3 && c.plan.rows_per_pass != 5,
-            "single-request table stays on power-of-two width grid (excludes 3 and 5)");
+            "single-request prices stays on power-of-two width grid (excludes 3 and 5)");
     }
   }
   g_free_vram = 5ull << 30;

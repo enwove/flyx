@@ -85,36 +85,20 @@ std::string format_speed_series_trace(const SpeedSeriesTraceRecord& rec) {
   return os.str();
 }
 
-std::string format_table_telemetry_trace(const TableTelemetryTraceRecord& rec) {
+std::string format_prices_telemetry_trace(const PricesTelemetryTraceRecord& rec) {
   std::ostringstream os;
   os << std::setprecision(9);
-  os << "{\"type\":\"table_telemetry\",\"build_generation\":" << rec.build_generation
+  os << "{\"type\":\"prices_telemetry\",\"build_generation\":" << rec.build_generation
      << ",\"reason\":";
   append_json_escaped(os, rec.reason);
-  os << ",\"cell_count\":" << rec.cell_count
-     << ",\"max_survivors_k\":" << rec.max_survivors_k
-     << ",\"k_1_slow_pricer_cells\":" << rec.k_1_slow_pricer_cells
-     << ",\"t_price_ms\":" << rec.t_price_ms
-     << ",\"fused_t_price_ms\":" << rec.fused_t_price_ms
+  os << ",\"merged_candidates\":" << rec.merged_candidates
+     << ",\"program_count\":" << rec.program_count
+     << ",\"memory_bytes\":" << rec.memory_bytes
      << ",\"build_ms\":" << rec.build_ms
      << ",\"lookup_p50_ns\":" << rec.lookup_p50_ns
      << ",\"lookup_p99_ns\":" << rec.lookup_p99_ns
-     << ",\"survivor_histogram\":[";
-  for (size_t i = 0; i < rec.survivor_histogram.size(); ++i) {
-    if (i > 0) os << ',';
-    os << rec.survivor_histogram[i];
-  }
-  os << "],\"k_histogram\":[";
-  for (size_t i = 0; i < rec.k_histogram.size(); ++i) {
-    if (i > 0) os << ',';
-    os << "{\"k\":" << rec.k_histogram[i].first << ",\"cells\":" << rec.k_histogram[i].second << '}';
-  }
-  os << "],\"t_price_ladder\":[";
-  for (size_t i = 0; i < rec.t_price_ladder.size(); ++i) {
-    if (i > 0) os << ',';
-    os << "{\"rows\":" << rec.t_price_ladder[i].rows << ",\"ms\":" << rec.t_price_ladder[i].ms << '}';
-  }
-  os << "]}";
+     << ",\"lookup_worst_ns\":" << rec.lookup_worst_ns
+     << "}";
   return os.str();
 }
 
@@ -127,7 +111,12 @@ std::string format_unit_trace(const UnitTraceRecord& rec) {
      << ",\"rows\":" << rec.rows
      << ",\"context_length\":" << rec.context_length
      << ",\"draft_tokens\":" << rec.draft_tokens
-     << ",\"attention_work\":" << rec.attention_work;
+     << ",\"cuts\":[";
+  for (size_t i = 0; i < rec.cuts.size(); ++i) {
+    if (i > 0) os << ',';
+    os << rec.cuts[i];
+  }
+  os << ']';
   if (!rec.requests.empty()) {
     os << ",\"requests\":[";
     for (size_t i = 0; i < rec.requests.size(); ++i) {
@@ -137,12 +126,23 @@ std::string format_unit_trace(const UnitTraceRecord& rec) {
     }
     os << ']';
   }
-  os << ",\"hit\":" << (rec.hit ? "true" : "false")
+  os << ",\"split_runs\":[";
+  for (size_t i = 0; i < rec.split_runs.size(); ++i) {
+    if (i > 0) os << ',';
+    const auto& sr = rec.split_runs[i];
+    os << "{\"start_context\":" << sr.start_context << ",\"width\":" << sr.width
+       << ",\"count\":" << sr.count << ",\"group_id\":" << sr.group_id
+       << ",\"is_full_width\":" << (sr.is_full_width ? "true" : "false") << '}';
+  }
+  os << "],\"hit\":" << (rec.hit ? "true" : "false")
      << ",\"no_plan_reason\":";
   append_json_escaped(os, rec.no_plan_reason.empty() ? "none" : rec.no_plan_reason);
+  os << ",\"optimality\":";
+  append_json_escaped(os, rec.optimality.empty() ? "none" : rec.optimality);
   os << ",\"lookup_ns\":" << rec.lookup_ns
-     << ",\"cell\":{\"rows_lo\":" << rec.cell_rows_lo << ",\"rows_hi\":" << rec.cell_rows_hi
-     << ",\"ctx_lo\":" << rec.cell_ctx_lo << ",\"ctx_hi\":" << rec.cell_ctx_hi << '}'
+     << ",\"steps_taken\":" << rec.steps_taken
+     << ",\"op_count\":" << rec.op_count
+     << ",\"pruned_count\":" << rec.pruned_count
      << ",\"offload_plan\":{\"experts_per_layer\":" << rec.chosen_plan.experts_per_layer
      << ",\"rows_per_pass\":" << rec.chosen_plan.rows_per_pass
      << ",\"cold_path\":\"" << cold_path_name(rec.chosen_plan.cold_path) << '"'
@@ -150,16 +150,29 @@ std::string format_unit_trace(const UnitTraceRecord& rec) {
      << ",\"own_row_buffers\":" << (rec.chosen_plan.own_row_buffers ? "true" : "false")
      << ",\"placement_id\":";
   append_json_escaped(os, plan::make_placement_id(rec.chosen_plan));
-  os << '}'
-     << ",\"runner_up\":{\"hi_ms\":" << rec.runner_up_hi << ",\"lo_ms\":" << rec.runner_up_lo
+  os << "},\"candidates\":[";
+  for (size_t i = 0; i < rec.candidates.size(); ++i) {
+    if (i > 0) os << ',';
+    const auto& c = rec.candidates[i];
+    os << "{\"candidate_index\":" << c.candidate_index
+       << ",\"experts_per_layer\":" << c.plan.experts_per_layer
+       << ",\"rows_per_pass\":" << c.plan.rows_per_pass
+       << ",\"cold_path\":\"" << cold_path_name(c.plan.cold_path) << '"'
+       << ",\"order\":\"" << order_name(c.plan.order) << '"'
+       << ",\"ok\":" << (c.ok ? "true" : "false")
+       << ",\"pruned\":" << (c.pruned ? "true" : "false")
+       << ",\"feasible_unpriced\":" << (c.feasible_unpriced ? "true" : "false")
+       << ",\"lower_bound_ms\":" << c.lower_bound_ms
+       << ",\"total_ms\":" << c.total_ms << '}';
+  }
+  os << "],\"runner_up\":{\"total_ms\":" << rec.runner_up_ms
      << ",\"experts_per_layer\":" << rec.runner_up_plan.experts_per_layer
      << ",\"rows_per_pass\":" << rec.runner_up_plan.rows_per_pass
      << ",\"cold_path\":\"" << cold_path_name(rec.runner_up_plan.cold_path) << '"'
      << ",\"order\":\"" << order_name(rec.runner_up_plan.order) << '"'
      << ",\"why_lost\":";
   append_json_escaped(os, rec.runner_up_reason);
-  os << '}'
-     << ",\"priced\":{\"move_out_ms\":" << rec.priced_move_out_ms
+  os << "},\"priced\":{\"move_out_ms\":" << rec.priced_move_out_ms
      << ",\"pass_ms\":" << rec.priced_pass_ms
      << ",\"move_back_ms\":" << rec.priced_move_back_ms
      << ",\"total_ms\":" << rec.priced_total_ms
@@ -169,8 +182,21 @@ std::string format_unit_trace(const UnitTraceRecord& rec) {
     if (i > 0) os << ',';
     os << rec.priced_pass_ms_list[i];
   }
-  os << "]}"
-     << ",\"actual\":{\"move_out_ms\":" << rec.actual_move_out_ms
+  os << "]},\"critical_path\":{\"exposed_transfers\":" << rec.exposed_transfers
+     << ",\"hidden_transfers\":" << rec.hidden_transfers << '}'
+     << ",\"joins\":[";
+  for (size_t i = 0; i < rec.joins.size(); ++i) {
+    if (i > 0) os << ',';
+    const auto& jn = rec.joins[i];
+    os << "{\"join_id\":";
+    append_json_escaped(os, jn.join_id);
+    os << ",\"n\":" << jn.n << ",\"sum_x\":" << jn.sum_x << ",\"sum_y\":" << jn.sum_y
+       << ",\"sum_z2\":" << jn.sum_z2 << ",\"sum_abs_z\":" << jn.sum_abs_z
+       << ",\"last_branch\":";
+    append_json_escaped(os, jn.last_branch);
+    os << ",\"bias_ms\":" << jn.bias_ms() << '}';
+  }
+  os << "],\"actual\":{\"move_out_ms\":" << rec.actual_move_out_ms
      << ",\"pass_ms\":" << rec.actual_pass_ms
      << ",\"move_back_ms\":" << rec.actual_move_back_ms
      << ",\"total_ms\":" << rec.actual_total_ms << '}'
@@ -250,21 +276,25 @@ void PlanTraceWriter::write_speed_series(const SpeedSeriesTraceRecord& rec) {
   write_line(format_speed_series_trace(rec));
 }
 
-void PlanTraceWriter::write_table_built(const plan::PlanTable& table, double build_ms) {
+void PlanTraceWriter::write_prices_built(const plan::PlanPrices& prices, double build_ms) {
   if (!enabled()) return;
-  write_line(plan::format_table_built_trace(table, build_ms));
+  std::string line = plan::format_prices_built_trace(prices, build_ms);
+  if (!line.empty() && line.back() == '\n') line.pop_back();
+  write_line(line);
 }
 
-void PlanTraceWriter::write_table_telemetry(const TableTelemetryTraceRecord& rec) {
+void PlanTraceWriter::write_prices_telemetry(const PricesTelemetryTraceRecord& rec) {
   if (!enabled()) return;
-  write_line(format_table_telemetry_trace(rec));
+  write_line(format_prices_telemetry_trace(rec));
 }
 
-void PlanTraceWriter::write_lookup(const plan::PlanTable& table, plan::BatchKind kind, int context_or_mean, int rows,
-                                   const plan::WorkKey& key, const plan::PlanCell& cell, double lookup_us,
-                                   const plan::PickScratch* scratch) {
+void PlanTraceWriter::write_lookup(const plan::PlanPrices& prices, const plan::WorkKey& key,
+                                   const plan::SplitInput& split_input, const plan::PickedPlan& picked,
+                                   const plan::PickScratch& scratch, double lookup_us) {
   if (!enabled()) return;
-  write_line(plan::format_lookup_trace(table, kind, context_or_mean, rows, key, cell, lookup_us, scratch));
+  std::string line = plan::format_lookup_trace(prices, key, split_input, picked, scratch, lookup_us);
+  if (!line.empty() && line.back() == '\n') line.pop_back();
+  write_line(line);
 }
 
 void PlanTraceWriter::write_unit(const UnitTraceRecord& rec) {
@@ -275,7 +305,9 @@ void PlanTraceWriter::write_unit(const UnitTraceRecord& rec) {
 void PlanTraceWriter::write_refusal(const std::string& what, const std::string& missing,
                                     const std::string& invalidated) {
   if (!enabled()) return;
-  write_line(plan::format_refusal_trace(what, missing, invalidated));
+  std::string line = plan::format_refusal_trace(what, missing, invalidated);
+  if (!line.empty() && line.back() == '\n') line.pop_back();
+  write_line(line);
 }
 
 }  // namespace flyx::exec

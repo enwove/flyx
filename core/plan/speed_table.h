@@ -344,6 +344,7 @@ struct TwoRuleSeriesBound {
   double max_ms = 0;
   double seg_w_lo = 0;  // closed affine segment [seg_w_lo, seg_w_hi] on which bound_ms & noise_ms are affine
   double seg_w_hi = 0;
+  int seg_tag = 0;      // 1 = exact point, 2 = rule(b) linear ray, 3 = rule(a) flat cap
   std::string basis;
 };
 

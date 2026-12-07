@@ -5,7 +5,7 @@
 
 #include "core/exec/apply_candidate.h"
 #include "core/plan/candidate_source.h"
-#include "core/plan/plan_table.h"
+#include "core/plan/plan_prices.h"
 #include "core/plan/memory_table.h"
 #include "tests/common/check.h"
 #include "tests/common/borrow_test_helpers.h"
@@ -3661,9 +3661,9 @@ int main() {
       plan::TimeSource ts(sp, plan::BatchKind::single);
       plan::PassPricer pricer(bk, sp, plan::BatchKind::single, lfn, 1);
       plan::MoveCost moves(ts);
-      auto ptbl = plan::PlanTable::build(plan::PlanDomain{plan::BatchKind::single, 256, 256}, mt, pricer, moves,
-                                         plan::choose, &qerr, "handoff-e2e");
-      check(ptbl.has_value() && ptbl->valid, "handoff PlanTable builds (" + qerr + ")");
+      auto ptbl = plan::PlanPrices::build(plan::PlanDomain{plan::BatchKind::single, 256, 256}, mt, pricer, moves,
+                                          plan::choose, &qerr, "handoff-e2e");
+      check(ptbl.has_value() && ptbl->valid, "handoff PlanPrices builds (" + qerr + ")");
       if (ptbl) {
         plan::PickScratch sc;
         ptbl->init_scratch(sc);

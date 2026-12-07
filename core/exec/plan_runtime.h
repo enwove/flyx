@@ -6,7 +6,7 @@
 //     through choose_residency / resplit; per-token growth NEVER bumps
 //     MemoryTable version or triggers PlanTable rebuilds; KV never enters
 //     prefill residency round trips.
-//   - PlanTableManager: debounced background PlanTable rebuild on BakedState
+//   - PlanPricesManager: debounced background PlanPrices rebuild on BakedState
 //     changes with atomic shared_ptr swap for lock-free zero-alloc lookups.
 //   - PlanExecutor seam (Section 13): plain-data interface + DefaultPlanExecutor
 //     mapping OffloadPlan -> backend calls (set_expert_residency, cached passes,
@@ -28,7 +28,7 @@
 #include "core/exec/measurement_sink.h"
 #include "core/plan/baked_state.h"
 #include "core/plan/offload_plan.h"
-#include "core/plan/plan_table.h"
+#include "core/plan/plan_prices.h"
 #include "core/plan/residency.h"
 #include "core/plan/speed_table.h"
 #include "flyx/backend_abi.h"
@@ -112,14 +112,14 @@ class AdmissionKvLedger {
   std::vector<SessionEntry> sessions_;
 };
 
-// Debounced background PlanTable rebuild manager with atomic snapshot swap.
-// Lookups keep reading the current immutable table atomically (zero lock
-// contention, zero allocation, zero rank-on-miss).
-class PlanTableManager {
+// Debounced background PlanPrices rebuild manager with atomic snapshot swap.
+// Lookups keep reading the current immutable PlanPrices atomically (zero lock
+// contention, zero allocation, with version & epoch checks).
+class PlanPricesManager {
  public:
   struct Snapshot {
-    std::shared_ptr<const plan::PlanTable> single;
-    std::shared_ptr<const plan::PlanTable> fused;
+    std::shared_ptr<const plan::PlanPrices> single;
+    std::shared_ptr<const plan::PlanPrices> fused;
     uint64_t build_generation = 0;
     double last_build_ms = 0.0;
     std::string build_reason;
@@ -127,13 +127,10 @@ class PlanTableManager {
 
   struct BuildResult {
     bool ok = false;
-    std::shared_ptr<const plan::PlanTable> single;
-    std::shared_ptr<const plan::PlanTable> fused;
+    std::shared_ptr<const plan::PlanPrices> single;
+    std::shared_ptr<const plan::PlanPrices> fused;
     std::string refusal_reason;
     double build_ms = 0.0;
-    double t_price_ms = 0.0;
-    int max_survivors_k = 0;
-    std::vector<size_t> survivor_histogram;
   };
 
   using BuildFn = std::function<BuildResult(const plan::BakedState&, const plan::SpeedTable&,
@@ -142,39 +139,29 @@ class PlanTableManager {
   struct Metrics {
     uint64_t build_count = 0;
     uint64_t refusal_count = 0;
-    size_t cell_count = 0;
-    int max_survivors_k = 0;
-    std::vector<size_t> survivor_histogram;  // index = candidate/survivor count per cell
-    std::vector<std::pair<int, size_t>> k_histogram;
-    size_t k_1_slow_pricer_cells = 0;
-    std::vector<plan::TPricePoint> t_price_ladder;
-    double fused_t_price_ms = 0.0;
-    double t_price_ms = 0.0;
+    size_t merged_candidates = 0;
+    size_t program_count = 0;
+    size_t memory_bytes = 0;
     double last_build_ms = 0.0;
     double last_lookup_ns = 0.0;
     double lookup_p50_ns = 0.0;
     double lookup_p99_ns = 0.0;
+    double lookup_worst_ns = 0.0;
     std::string last_refusal;
-  };
-
-  struct LookupResult {
-    std::shared_ptr<const Snapshot> snapshot;
-    const plan::PlanCell* cell = nullptr;
-    double lookup_ns = 0.0;
   };
 
   struct PickUnitResult {
     std::shared_ptr<const Snapshot> snapshot;
-    const plan::PlanTable* table = nullptr;
+    const plan::PlanPrices* prices = nullptr;
     plan::PickedPlan picked;
     double lookup_ns = 0.0;
   };
 
-  PlanTableManager() = default;
-  ~PlanTableManager();
+  PlanPricesManager() = default;
+  ~PlanPricesManager();
 
-  PlanTableManager(const PlanTableManager&) = delete;
-  PlanTableManager& operator=(const PlanTableManager&) = delete;
+  PlanPricesManager(const PlanPricesManager&) = delete;
+  PlanPricesManager& operator=(const PlanPricesManager&) = delete;
 
   // Starts the background rebuild worker (called ONLY when FLYX_USE_NEW_PLANNER is ON).
   void start(BuildFn build_fn, int debounce_ms = 25);
@@ -191,19 +178,17 @@ class PlanTableManager {
 
   // Lock-free atomic snapshot read for live lookups.
   std::shared_ptr<const Snapshot> snapshot() const;
-  std::shared_ptr<const plan::PlanTable> current_table(plan::BatchKind kind) const;
+  std::shared_ptr<const plan::PlanPrices> current_prices(plan::BatchKind kind) const;
 
-  // Zero-alloc lookup on current immutable table via pick_offload_plan(table, key, scratch),
-  // holding snapshot alive and returning explicit NoPlanReason on refusal (zero clamping, zero fallback).
+  // Zero-alloc lookup on current immutable PlanPrices via pick_offload_plan,
+  // holding snapshot alive and returning explicit NoPlanReason on refusal.
+  PickUnitResult lookup_unit(const plan::WorkKey& key, const plan::SplitInput& split_input,
+                             plan::PickScratch& scratch) const noexcept;
   PickUnitResult lookup_unit(const plan::WorkKey& key, plan::PickScratch& scratch) const noexcept;
-  // Zero-alloc lookup on current immutable table, recording lookup_ns and holding snapshot alive.
-  LookupResult lookup_snapshot(plan::BatchKind kind, const plan::WorkKey& key) const noexcept;
-  const plan::PlanCell* lookup_cell(plan::BatchKind kind, const plan::WorkKey& key,
-                                    double* lookup_ns_out = nullptr) const noexcept;
 
-  // Shared helper building both single and fused_decode PlanTables via CandidateSource + PlanTable::build
+  // Shared helper building both single and fused_decode PlanPrices via CandidateSource + PlanPrices::build
   // with explicit start_residency = end_residency = r0_residency.
-  static BuildResult build_tables_from_memory(const plan::BakedState& baked, const plan::MemoryTable& memory_table,
+  static BuildResult build_prices_from_memory(const plan::BakedState& baked, const plan::MemoryTable& memory_table,
                                               const plan::PassPricer& pricer, const plan::MoveCost& moves,
                                               const plan::PlanDomain& single_domain,
                                               const plan::PlanDomain& fused_domain,
@@ -238,6 +223,7 @@ class PlanTableManager {
 
   std::atomic<std::shared_ptr<const Snapshot>> snapshot_;
   mutable std::atomic<double> last_lookup_ns_{0.0};
+  mutable std::atomic<double> worst_lookup_ns_{0.0};
   mutable std::atomic<uint64_t> lookup_count_{0};
   mutable std::atomic<double> lookup_ring_[kLookupRingSize]{};
   Metrics metrics_;

@@ -1,5 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Step 4 JSONL plan trace formatting & gated writer (--plan-trace FILE).
+// Step 4 JSONL plan trace formatting & gated writer (--plan-trace FILE),
+// Section 8 Fifth Revision of docs/design/offload-plan.md.
 // Strictly gated behind PlanTraceWriter::enabled(): when disabled (--plan-trace
 // not passed), callers pay zero string formatting, zero allocation, and zero I/O.
 #pragma once
@@ -13,7 +14,7 @@
 
 #include "core/exec/plan_runtime.h"
 #include "core/plan/offload_plan.h"
-#include "core/plan/plan_table.h"
+#include "core/plan/plan_prices.h"
 #include "core/plan/plan_trace.h"
 #include "core/plan/speed_table.h"
 
@@ -36,20 +37,16 @@ struct StartupTraceRecord {
   std::vector<std::string> scopes_skipped_for_vram;
 };
 
-struct TableTelemetryTraceRecord {
+struct PricesTelemetryTraceRecord {
   uint64_t build_generation = 0;
   std::string reason;
-  size_t cell_count = 0;
-  int max_survivors_k = 0;
-  std::vector<size_t> survivor_histogram;
-  std::vector<std::pair<int, size_t>> k_histogram;
-  size_t k_1_slow_pricer_cells = 0;
-  std::vector<plan::TPricePoint> t_price_ladder;
-  double fused_t_price_ms = 0.0;
-  double t_price_ms = 0.0;
+  size_t merged_candidates = 0;
+  size_t program_count = 0;
+  size_t memory_bytes = 0;
   double build_ms = 0.0;
   double lookup_p50_ns = 0.0;
   double lookup_p99_ns = 0.0;
+  double lookup_worst_ns = 0.0;
 };
 
 struct RouterTraceEntry {
@@ -62,27 +59,41 @@ struct RouterTraceEntry {
   double physical_touched = 0.0;
 };
 
+struct CandidateTraceEntry {
+  int candidate_index = -1;
+  plan::OffloadPlan plan;
+  bool ok = false;
+  bool pruned = false;
+  bool feasible_unpriced = false;
+  double lower_bound_ms = 0.0;
+  double total_ms = 0.0;
+  double move_out_ms = 0.0;
+  double pass_ms = 0.0;
+  double move_back_ms = 0.0;
+};
+
 struct UnitTraceRecord {
   uint64_t unit_id = 0;
   plan::BatchKind batch = plan::BatchKind::single;
   int rows = 0;
   int context_length = 0;
   int draft_tokens = 0;
-  double attention_work = 0.0;
+  std::vector<int> cuts;
   std::vector<plan::RequestShape> requests;
+  std::vector<plan::SplitRun> split_runs;
 
   bool hit = false;
-  std::string no_plan_reason = "none";  // none | no_table | wrong_batch_kind | rows_out_of_range |
-                                        // context_out_of_range | launch_too_wide
+  std::string no_plan_reason = "none";
+  std::string optimality = "none";  // certified_minimum | cheapest_priceable | none
   double lookup_ns = 0.0;
-  int cell_rows_lo = 0;
-  int cell_rows_hi = 0;
-  int64_t cell_ctx_lo = 0;
-  int64_t cell_ctx_hi = 0;
+  int steps_taken = 0;
+  int op_count = 0;
+  int pruned_count = 0;
+
   plan::OffloadPlan chosen_plan;
-  double runner_up_hi = 0.0;
-  double runner_up_lo = 0.0;
+  std::vector<CandidateTraceEntry> candidates;
   plan::OffloadPlan runner_up_plan;
+  double runner_up_ms = 0.0;
   std::string runner_up_reason;
 
   double priced_move_out_ms = 0.0;
@@ -91,6 +102,10 @@ struct UnitTraceRecord {
   double priced_total_ms = 0.0;
   double priced_noise_ms = 0.0;
   std::vector<double> priced_pass_ms_list;
+
+  int exposed_transfers = 0;
+  int hidden_transfers = 0;
+  std::vector<plan::JoinStats> joins;
 
   double actual_move_out_ms = 0.0;
   double actual_pass_ms = 0.0;
@@ -106,7 +121,7 @@ struct UnitTraceRecord {
 
 std::string format_startup_trace(const StartupTraceRecord& rec);
 std::string format_speed_series_trace(const SpeedSeriesTraceRecord& rec);
-std::string format_table_telemetry_trace(const TableTelemetryTraceRecord& rec);
+std::string format_prices_telemetry_trace(const PricesTelemetryTraceRecord& rec);
 std::string format_unit_trace(const UnitTraceRecord& rec);
 
 class PlanTraceWriter {
@@ -126,11 +141,10 @@ class PlanTraceWriter {
 
   void write_startup(const StartupTraceRecord& rec);
   void write_speed_series(const SpeedSeriesTraceRecord& rec);
-  void write_table_built(const plan::PlanTable& table, double build_ms);
-  void write_table_telemetry(const TableTelemetryTraceRecord& rec);
-  void write_lookup(const plan::PlanTable& table, plan::BatchKind kind, int context_or_mean, int rows,
-                    const plan::WorkKey& key, const plan::PlanCell& cell, double lookup_us,
-                    const plan::PickScratch* scratch = nullptr);
+  void write_prices_built(const plan::PlanPrices& prices, double build_ms);
+  void write_prices_telemetry(const PricesTelemetryTraceRecord& rec);
+  void write_lookup(const plan::PlanPrices& prices, const plan::WorkKey& key, const plan::SplitInput& split_input,
+                    const plan::PickedPlan& picked, const plan::PickScratch& scratch, double lookup_us);
   void write_unit(const UnitTraceRecord& rec);
   void write_refusal(const std::string& what, const std::string& missing, const std::string& invalidated);
 

@@ -430,6 +430,7 @@ TwoRuleSeriesBound evaluate_two_rule_series_bound(const LogicalMeasurementSeries
       out.max_ms = eq_max;
       out.seg_w_lo = w;
       out.seg_w_hi = w;
+      out.seg_tag = 1;
       if (build_basis) {
         out.basis = std::string("rule(a) from series point ") + axis_cstr + fmt_series_num(w) + " (" +
                     fmt_series_num(eq_ms) + " ms)";
@@ -448,37 +449,12 @@ TwoRuleSeriesBound evaluate_two_rule_series_bound(const LogicalMeasurementSeries
     return false;
   };
   const size_t f = h.front(), b = h.back();
+  // Section 5 Build Step 5: NEVER extrapolate below the first healthy point or
+  // above the last healthy point. Refusal names the missing scope at caller.
   if (w < ls.points[f].work) {
-    out.ok = true;
-    out.bound_ms = ls.points[f].max_ms;
-    out.noise_ms = std::max(0.0, ls.points[f].max_ms - ls.points[f].min_ms);
-    out.linear_interp_ms = 0.0;
-    out.sample_count = ls.points[f].sample_count;
-    out.min_ms = ls.points[f].min_ms;
-    out.max_ms = ls.points[f].max_ms;
-    out.seg_w_lo = 0.0;
-    out.seg_w_hi = ls.points[f].work;
-    if (build_basis) {
-      out.basis = std::string("rule(a) from series point ") + axis_cstr + fmt_series_num(ls.points[f].work) + " (" +
-                  fmt_series_num(ls.points[f].max_ms) + " ms)";
-    }
     return out;
   }
   if (w > ls.points[b].work) {
-    const double scale = w / ls.points[b].work;
-    out.ok = true;
-    out.bound_ms = ls.points[b].max_ms * scale;
-    out.noise_ms = std::max(0.0, ls.points[b].max_ms - ls.points[b].min_ms) * scale;
-    out.linear_interp_ms = 0.0;
-    out.sample_count = ls.points[b].sample_count;
-    out.min_ms = ls.points[b].min_ms;
-    out.max_ms = ls.points[b].max_ms;
-    out.seg_w_lo = ls.points[b].work;
-    out.seg_w_hi = std::numeric_limits<double>::infinity();
-    if (build_basis) {
-      out.basis = std::string("rule(b) from series point ") + axis_cstr + fmt_series_num(ls.points[b].work) + " (" +
-                  fmt_series_num(ls.points[b].max_ms) + " ms)";
-    }
     return out;
   }
   for (size_t k = 0; k + 1 < h.size(); ++k) {
@@ -501,14 +477,17 @@ TwoRuleSeriesBound evaluate_two_rule_series_bound(const LogicalMeasurementSeries
       if (dropped || !(lo.max_ms > 0) || !(lo.work > 0)) {
         out.seg_w_lo = std::nextafter(lo.work, hi.work);
         out.seg_w_hi = hi.work;
+        out.seg_tag = 3;
       } else {
         const double w_kink = hi.max_ms * lo.work / lo.max_ms;
         if (use_b) {
           out.seg_w_lo = lo.work;
           out.seg_w_hi = std::min(w_kink, hi.work);
+          out.seg_tag = 2;
         } else {
           out.seg_w_lo = std::max(lo.work, w_kink);
           out.seg_w_hi = hi.work;
+          out.seg_tag = 3;
         }
       }
       if (build_basis) {
