@@ -7055,7 +7055,8 @@ exec::PlanPricesManager::PickUnitResult Engine::pick_step4_unit_plan(const plan:
                                                                      plan::PickScratch& scratch, uint64_t unit_id,
                                                                      int draft_tokens,
                                                                      const plan::SplitInput* split_input,
-                                                                     exec::UnitTraceRecord* deferred_trace_out) const {
+                                                                     exec::UnitTraceRecord* deferred_trace_out,
+                                                                     bool trace_success) const {
   if (!step4_prices_mgr_) {
     exec::PlanPricesManager::PickUnitResult res;
     res.picked = plan::PickedPlan{nullptr, plan::NoPlanReason::no_table};
@@ -7118,92 +7119,14 @@ exec::PlanPricesManager::PickUnitResult Engine::pick_step4_unit_plan(const plan:
     }
     return res;
   }
-  if (trace_on && res.prices) {
-    plan::SplitInput trace_split;
-    if (split_input) {
-      trace_split = *split_input;
-    } else {
-      trace_split.rules = res.prices->baked.split_rules;
-    }
-    step4_plan_trace_->write_lookup(*res.prices, key, trace_split, res.picked, scratch, res.lookup_ns / 1000.0);
+  if (trace_success && trace_on && res.prices) {
     exec::UnitTraceRecord rec;
     rec.unit_id = unit_id;
-    rec.batch = key.kind;
-    rec.rows = key.rows;
-    rec.context_length = static_cast<int>(key.context_length);
     rec.draft_tokens = draft_tokens;
-    rec.cuts.assign(trace_split.cuts.begin(), trace_split.cuts.end());
-    rec.requests.assign(key.requests.begin(), key.requests.end());
-    rec.split_runs = scratch.winner_split.runs;
-    rec.hit = true;
-    rec.no_plan_reason = "none";
-    rec.optimality = plan::optimality_status_name(res.picked.optimality);
-    rec.implementation = res.prices->domain.plain_mode ? "plain" : "compiled";
-    rec.run_price_mode = scratch.picked_sampled ? "sampled" : "exact";
-    rec.lookup_ns = res.lookup_ns;
-    rec.steps_taken = scratch.steps_taken;
-    rec.op_count = scratch.op_count;
-    rec.pruned_count = scratch.pruned_count;
-    for (size_t i = 0; i < scratch.evaluated.size(); ++i) {
-      const auto& ev = scratch.evaluated[i];
-      exec::CandidateTraceEntry ce;
-      ce.candidate_index = ev.candidate_index;
-      if (ev.plan) ce.plan = *ev.plan;
-      ce.ok = ev.ok;
-      ce.pruned = ev.pruned;
-      ce.feasible_unpriced = ev.feasible_unpriced;
-      ce.lower_bound_ms = ev.lower_bound_ms;
-      ce.total_ms = ev.total_ms;
-      ce.move_out_ms = ev.move_out_ms;
-      ce.pass_ms = ev.pass_ms;
-      ce.move_back_ms = ev.move_back_ms;
-      ce.missing = ev.missing;
-      rec.candidates.push_back(std::move(ce));
-    }
-    if (res.picked.plan) {
-      const exec::DistinctRunnerUp ru = exec::select_distinct_runner_up(
-          *res.prices, key, trace_split, *res.picked.plan, scratch.picked_total_ms, scratch.winner_split,
-          scratch.evaluated);
-      rec.runner_up_reason = ru.reason;
-      if (ru.found) {
-        rec.runner_up_plan = ru.plan;
-        rec.runner_up_ms = ru.total_ms;
-      }
-    }
-    rec.chosen_plan = *res.picked.plan;
-    rec.priced_move_out_ms = scratch.picked_move_out_ms;
-    rec.priced_pass_ms = scratch.picked_pass_ms;
-    rec.priced_move_back_ms = scratch.picked_move_back_ms;
-    rec.priced_total_ms = scratch.picked_total_ms;
-    rec.priced_noise_ms = scratch.picked_noise_ms;
-    rec.exposed_transfers = scratch.winner_exposed_transfers;
-    rec.hidden_transfers = scratch.winner_hidden_transfers;
-    rec.joins = scratch.winner_joins;
-    exec::populate_assumed_values(*res.prices, rec);
-    if (rec.split_runs.size() == 1 && rec.split_runs.front().count == 1) {
-      // The chosen unit's pass price already describes this entire pass.
-      rec.priced_pass_ms_list.push_back(rec.priced_pass_ms);
-    } else if (res.prices->lookup_pricer.has_value() && !rec.split_runs.empty()) {
-      const plan::QuotedCandidate* qc =
-          (res.prices->has_quoted_candidates && scratch.picked_candidate_index >= 0 &&
-           size_t(scratch.picked_candidate_index) < res.prices->candidates.size())
-              ? &res.prices->candidates[size_t(scratch.picked_candidate_index)]
-              : nullptr;
-      constexpr size_t kMaxTracedPasses = 512;
-      for (const auto& run : rec.split_runs) {
-        for (int k = 0; k < run.count && rec.priced_pass_ms_list.size() < kMaxTracedPasses; ++k) {
-          plan::PassShape ps;
-          ps.context_pos = int(run.start_context + int64_t(k) * int64_t(run.width));
-          ps.rows = run.width;
-          ps.phase = (run.width <= FLYX_MAX_ROWS && rec.split_runs.size() == 1 && run.count == 1)
-                         ? plan::WorkPhase::decode
-                         : plan::WorkPhase::prefill;
-          ps.group_id = run.group_id;
-          const auto pt = res.prices->lookup_pricer->pass_time(rec.chosen_plan, ps, nullptr, qc);
-          rec.priced_pass_ms_list.push_back(pt.ok ? pt.ms : 0.0);
-        }
-      }
-    }
+    plan::SplitInput trace_split;
+    if (split_input) trace_split = *split_input;
+    else trace_split.rules = res.prices->baked.split_rules;
+    step4_trace_unit_pick(res, key, trace_split, scratch, rec);
     if (deferred_trace_out) {
       *deferred_trace_out = std::move(rec);
     } else {
@@ -7211,6 +7134,85 @@ exec::PlanPricesManager::PickUnitResult Engine::pick_step4_unit_plan(const plan:
     }
   }
   return res;
+}
+
+void Engine::step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult& res, const plan::WorkKey& key,
+                                   const plan::SplitInput& trace_split, const plan::PickScratch& scratch,
+                                   exec::UnitTraceRecord& rec) const {
+  if (!step4_plan_trace_ || !step4_plan_trace_->enabled() || !res.prices || !res.picked.plan) return;
+  step4_plan_trace_->write_lookup(*res.prices, key, trace_split, res.picked, scratch, res.lookup_ns / 1000.0);
+  rec.batch = key.kind;
+  rec.rows = key.rows;
+  rec.context_length = static_cast<int>(key.context_length);
+  rec.cuts.assign(trace_split.cuts.begin(), trace_split.cuts.end());
+  rec.requests.assign(key.requests.begin(), key.requests.end());
+  rec.split_runs = scratch.winner_split.runs;
+  rec.hit = true;
+  rec.no_plan_reason = "none";
+  rec.optimality = plan::optimality_status_name(res.picked.optimality);
+  rec.implementation = res.prices->domain.plain_mode ? "plain" : "compiled";
+  rec.run_price_mode = scratch.picked_sampled ? "sampled" : "exact";
+  rec.lookup_ns = res.lookup_ns;
+  rec.steps_taken = scratch.steps_taken;
+  rec.op_count = scratch.op_count;
+  rec.pruned_count = scratch.pruned_count;
+  for (size_t i = 0; i < scratch.evaluated.size(); ++i) {
+    const auto& ev = scratch.evaluated[i];
+    exec::CandidateTraceEntry ce;
+    ce.candidate_index = ev.candidate_index;
+    if (ev.plan) ce.plan = *ev.plan;
+    ce.ok = ev.ok;
+    ce.pruned = ev.pruned;
+    ce.feasible_unpriced = ev.feasible_unpriced;
+    ce.lower_bound_ms = ev.lower_bound_ms;
+    ce.total_ms = ev.total_ms;
+    ce.move_out_ms = ev.move_out_ms;
+    ce.pass_ms = ev.pass_ms;
+    ce.move_back_ms = ev.move_back_ms;
+    ce.missing = ev.missing;
+    rec.candidates.push_back(std::move(ce));
+  }
+  const exec::DistinctRunnerUp ru = exec::select_distinct_runner_up(
+      *res.prices, key, trace_split, *res.picked.plan, scratch.picked_total_ms, scratch.winner_split, scratch.evaluated);
+  rec.runner_up_reason = ru.reason;
+  if (ru.found) {
+    rec.runner_up_plan = ru.plan;
+    rec.runner_up_ms = ru.total_ms;
+  }
+  rec.chosen_plan = *res.picked.plan;
+  rec.priced_move_out_ms = scratch.picked_move_out_ms;
+  rec.priced_pass_ms = scratch.picked_pass_ms;
+  rec.priced_move_back_ms = scratch.picked_move_back_ms;
+  rec.priced_total_ms = scratch.picked_total_ms;
+  rec.priced_noise_ms = scratch.picked_noise_ms;
+  rec.exposed_transfers = scratch.winner_exposed_transfers;
+  rec.hidden_transfers = scratch.winner_hidden_transfers;
+  rec.joins = scratch.winner_joins;
+  exec::populate_assumed_values(*res.prices, rec);
+  if (rec.split_runs.size() == 1 && rec.split_runs.front().count == 1) {
+    // The chosen unit's pass price already describes this entire pass.
+    rec.priced_pass_ms_list.push_back(rec.priced_pass_ms);
+  } else if (res.prices->lookup_pricer.has_value() && !rec.split_runs.empty()) {
+    const plan::QuotedCandidate* qc =
+        (res.prices->has_quoted_candidates && scratch.picked_candidate_index >= 0 &&
+         size_t(scratch.picked_candidate_index) < res.prices->candidates.size())
+            ? &res.prices->candidates[size_t(scratch.picked_candidate_index)]
+            : nullptr;
+    constexpr size_t kMaxTracedPasses = 512;
+    for (const auto& run : rec.split_runs) {
+      for (int k = 0; k < run.count && rec.priced_pass_ms_list.size() < kMaxTracedPasses; ++k) {
+        plan::PassShape ps;
+        ps.context_pos = int(run.start_context + int64_t(k) * int64_t(run.width));
+        ps.rows = run.width;
+        ps.phase = (run.width <= FLYX_MAX_ROWS && rec.split_runs.size() == 1 && run.count == 1)
+                       ? plan::WorkPhase::decode
+                       : plan::WorkPhase::prefill;
+        ps.group_id = run.group_id;
+        const auto pt = res.prices->lookup_pricer->pass_time(rec.chosen_plan, ps, nullptr, qc);
+        rec.priced_pass_ms_list.push_back(pt.ok ? pt.ms : 0.0);
+      }
+    }
+  }
 }
 
 void Engine::step4_write_unit_trace(const exec::UnitTraceRecord& rec) const {
@@ -10995,6 +10997,19 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       return false;
     }
 
+    // Shared stay plans fit the placement and workspace already opened.
+    // Lower their exact programs now so a first prefill only looks up the handle.
+    const auto& active_prefill = new_planner_.active.placement;
+    for (const auto& candidate : built_single->merged_candidates) {
+      const auto& p = candidate.plan;
+      if (p.own_row_buffers || p.rows_per_pass > prefill_chunk_ ||
+          p.experts_per_layer != active_prefill.experts_per_layer || p.cold_path != active_prefill.cold_path ||
+          p.order != active_prefill.order) continue;
+      std::string lower_error;
+      if (!step4_get_or_lower_prefill_plan(p, p.rows_per_pass, &lower_error) && opt_.verbose)
+        log::info("flyx: prefill plan of %d rows was not prepared at load (%s)", p.rows_per_pass, lower_error.c_str());
+    }
+
     auto make_fused_cands = [](const std::vector<plan::QuotedCandidate>& src, const std::string& start_id) {
       std::vector<plan::QuotedCandidate> out;
       // Fused decode runs on per-sequence round buffers (own_row_buffers=false, pass_by_pass)
@@ -11093,6 +11108,30 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         },
         /*debounce_ms=*/25);
     step4_prices_mgr_->publish_initial(runtime_baked, std::move(single_ptr), std::move(fused_ptr), "load", build_ms);
+
+    // Block probes do not exercise embedding, the full prefill program, and
+    // first-token sampling together. Use the regular calibration prompt on
+    // device-resident loads, where warming it requires no weight transfers.
+    const size_t plain = plain_round();
+    const int warm_rows = std::min(prefill_chunk_, prompt_limit(opt_.max_ctx));
+    if (opt_.warm_prefill && has_device_budget && new_planner_.gpu_layers >= n_layers &&
+        active_prefill.experts_per_layer >= max_experts && plain < plans_.rounds.size() && warm_rows > 0) {
+      auto prompt = calibration_prompt();
+      if (!prompt.empty()) {
+        prompt.resize(std::min(prompt.size(), size_t(warm_rows)));
+        const int rc = spec::warm_rounds(api_, bm_, plans_.prefill, prefill_chunk_, {plans_.rounds[plain]}, prompt, 0,
+                                        final_device_reserve);
+        std::string lost;
+        if (rc == FLYX_ERR_DEVICE || device_failed(&lost)) return err ? round_refused(FLYX_ERR_DEVICE, err) : false;
+        if (opt_.verbose) {
+          if (rc == 0) log::info("flyx: prefill warm-up ran a %zu-token calibration prompt", prompt.size());
+          else {
+            const char* detail = api_->last_error ? api_->last_error() : nullptr;
+            log::info("flyx: prefill warm-up stopped (%s)", detail && *detail ? detail : "backend refused");
+          }
+        }
+      }
+    }
   } else if (new_planner_.single_plan_prices && new_planner_.single_plan_prices->valid) {
     // Test-injected SpeedTable path: publish prebuilt PlanPrices into PlanPricesManager
     // with live debounced rebuild callback (zero extra load trace lines).

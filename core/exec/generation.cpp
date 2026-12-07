@@ -561,11 +561,6 @@ bool Generation::prefill(bool wait) {
   }
   const bool trace_prefill_pass = plan::use_new_planner() && step4_prefill_trace_active_;
   const double step4_pass_t0 = trace_prefill_pass ? os::now_ms() : 0.0;
-  const size_t step4_cur_pass_idx = step4_prefill_pass_idx_ > 0 ? step4_prefill_pass_idx_ - 1 : 0;
-  const double step4_pass_priced_ms =
-      (trace_prefill_pass && step4_cur_pass_idx < step4_prefill_trace_.priced_pass_ms_list.size())
-          ? step4_prefill_trace_.priced_pass_ms_list[step4_cur_pass_idx]
-          : 0.0;
   const double submitted = (epoch || shadow_sub) ? os::now_ms() : 0;
   flyx_plan* active_pf_plan = plan::use_new_planner() ? step4_prefill_handle_ : e_->active_prefill_plan(*s_);
   if (!active_pf_plan) return fail("new planner prefill refused: no lowered prefill plan handle", false);
@@ -661,6 +656,10 @@ bool Generation::prefill(bool wait) {
       return fail(std::string("prefill_ex: ") + api_->last_error(), true);
   }
   if (trace_prefill_pass) {
+    step4_trace_prefill_pick();
+    const size_t pass_index = step4_prefill_pass_idx_ - 1;
+    const auto& prices = step4_prefill_trace_.priced_pass_ms_list;
+    const double step4_pass_priced_ms = pass_index < prices.size() ? prices[pass_index] : 0.0;
     const char* call_name = multimodal ? "prefill_ex" : "prefill";
     if (!last) {
       if (!waited_for_pass && api_->ready) {
@@ -851,7 +850,8 @@ bool Generation::finish_prefill() {
     }
     result_.plan.experts = e_->plan_facts(s_->plan()).experts;
   }
-  if (!step4_finish_prefill_return()) {
+  const bool observe_prefill = step4_prefill_picked_;
+  if (!step4_finish_prefill_return(/*publish_now=*/false)) {
     std::string iso_why;
     (void)e_->borrow_isolated(&iso_why);
     if (request_started_ && s_->seq()) {
@@ -872,6 +872,7 @@ bool Generation::finish_prefill() {
   // takes the same state after it, and its copies (and a slot's first use: pinning its host memory, ~30 ms on the
   // 27B) stay off the time to the first token.
   const bool more = deliver(r);
+  step4_publish_prefill_result(observe_prefill);
   checkpoint_prompt_end();
   decoding_ms_ = os::now_ms();
 
@@ -976,9 +977,9 @@ bool Generation::step4_prepare_prefill_once(int align, const flyx_seq_limits& li
   step4_last_pass_pending_ = false;
   step4_prefill_owns_handle_ = false;
   const bool trace_on = e_->plan_trace_writer() && e_->plan_trace_writer()->enabled();
-  step4_prefill_unit_id_ = e_->step4_next_unit_id();
-  const auto res = e_->pick_step4_unit_plan(key, step4_pick_scratch_, step4_prefill_unit_id_, 0, &split_in,
-                                            trace_on ? &step4_prefill_trace_ : nullptr);
+  const uint64_t unit_id = e_->step4_next_unit_id();
+  const auto res = e_->pick_step4_unit_plan(key, step4_pick_scratch_, unit_id, 0, &split_in,
+                                            nullptr, /*trace_success=*/false);
   if (!res.picked.plan) {
     std::string why = std::string("new planner prefill refused: ") + plan::no_plan_reason_name(res.picked.no_plan);
     for (const auto& ev : step4_pick_scratch_.evaluated) {
@@ -989,7 +990,11 @@ bool Generation::step4_prepare_prefill_once(int align, const flyx_seq_limits& li
     }
     return fail(why, false);
   }
-  if (trace_on) step4_prefill_trace_active_ = true;
+  if (trace_on) {
+    step4_prefill_trace_active_ = true;
+    step4_prefill_trace_.unit_id = unit_id;
+    step4_prefill_trace_pick_.emplace(PrefillTracePick{res, key, split_in});
+  }
   step4_prefill_plan_ = *res.picked.plan;
 
   // Materialize exact winner_split pass widths (never silently revert to session width).
@@ -1086,6 +1091,15 @@ bool Generation::step4_prepare_prefill_once(int align, const flyx_seq_limits& li
   return true;
 }
 
+void Generation::step4_trace_prefill_pick() {
+  if (!step4_prefill_trace_pick_) return;
+  // Retain the lookup's price snapshot and use its scratch before the first
+  // decode lookup. Format the record while the submitted prefill runs.
+  const auto& pick = *step4_prefill_trace_pick_;
+  e_->step4_trace_unit_pick(pick.result, pick.key, pick.split, step4_pick_scratch_, step4_prefill_trace_);
+  step4_prefill_trace_pick_.reset();
+}
+
 void Generation::step4_complete_pending_last_pass() {
   if (!step4_prefill_trace_active_ || !step4_last_pass_pending_) return;
   const double pass_ms = std::max(0.0, os::now_ms() - step4_last_pass_start_ms_);
@@ -1102,7 +1116,7 @@ void Generation::step4_complete_pending_last_pass() {
   step4_last_pass_pending_ = false;
 }
 
-bool Generation::step4_finish_prefill_return() {
+bool Generation::step4_finish_prefill_return(bool publish_now) {
   bool ok = true;
   const double ret_t0 = step4_prefill_trace_active_ ? os::now_ms() : 0.0;
   bool did_return = false;
@@ -1185,13 +1199,9 @@ bool Generation::step4_finish_prefill_return() {
     step4_prefill_trace_.actual_pass_ms = pass_sum;
     step4_prefill_trace_.actual_total_ms =
         step4_prefill_trace_.actual_move_out_ms + pass_sum + step4_prefill_trace_.actual_move_back_ms;
-    e_->step4_write_unit_trace(step4_prefill_trace_);
-    step4_prefill_trace_active_ = false;
-    step4_prefill_trace_ = {};
   }
+  if (publish_now || !ok) step4_publish_prefill_result(step4_prefill_picked_);
   if (step4_prefill_picked_) {
-    const int pf_rows = std::max(0, n_ - result_.usage.reused_tokens);
-    e_->step4_record_prefill_observation(pf_rows, result_.usage.prefill_ms, step4_prefill_plan_);
     step4_prefill_picked_ = false;
     step4_prefill_passes_.clear();
     step4_prefill_pass_idx_ = 0;
@@ -1199,6 +1209,22 @@ bool Generation::step4_finish_prefill_return() {
     step4_prefill_owns_handle_ = false;
   }
   return ok;
+}
+
+void Generation::step4_publish_prefill_result(bool observe) {
+  step4_write_prefill_trace();
+  if (observe) {
+    const int rows = std::max(0, n_ - result_.usage.reused_tokens);
+    e_->step4_record_prefill_observation(rows, result_.usage.prefill_ms, step4_prefill_plan_);
+  }
+}
+
+void Generation::step4_write_prefill_trace() {
+  if (!step4_prefill_trace_active_) return;
+  step4_trace_prefill_pick();
+  e_->step4_write_unit_trace(step4_prefill_trace_);
+  step4_prefill_trace_active_ = false;
+  step4_prefill_trace_ = {};
 }
 
 void Generation::step4_flush_decode_cache() {

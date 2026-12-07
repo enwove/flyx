@@ -29,6 +29,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -353,8 +354,11 @@ class Generation {
     double actual_max_ms = 0.0;
   };
   bool step4_prepare_prefill_once(int align, const flyx_seq_limits& lim);
+  void step4_trace_prefill_pick();
   void step4_complete_pending_last_pass();
-  bool step4_finish_prefill_return();
+  bool step4_finish_prefill_return(bool publish_now = true);
+  void step4_publish_prefill_result(bool observe);
+  void step4_write_prefill_trace();
   void step4_flush_decode_cache();
   bool step4_pick_decode_plan(const RoundChoice& round, plan::OffloadPlan* out_plan,
                               exec::UnitTraceRecord* trace_out = nullptr, bool* has_trace_out = nullptr);
@@ -370,9 +374,14 @@ class Generation {
   std::vector<int> step4_prefill_passes_;
   size_t step4_prefill_pass_idx_ = 0;
   flyx_plan* step4_prefill_handle_ = nullptr;
-  uint64_t step4_prefill_unit_id_ = 0;
   bool step4_prefill_trace_active_ = false;
   exec::UnitTraceRecord step4_prefill_trace_{};
+  struct PrefillTracePick {
+    exec::PlanPricesManager::PickUnitResult result;
+    plan::WorkKey key;
+    plan::SplitInput split;
+  };
+  std::optional<PrefillTracePick> step4_prefill_trace_pick_;
   bool step4_last_pass_pending_ = false;
   double step4_last_pass_start_ms_ = 0.0;
   int step4_last_pass_pos_ = 0;
