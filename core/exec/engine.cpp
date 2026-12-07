@@ -11232,7 +11232,6 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     for (const auto& p : cand_plans) {
       w_max = std::max(w_max, p.rows_per_pass);
     }
-    for (int width : legal_probe_widths) w_max = std::max(w_max, width);
     if (cand_plans.empty()) {
       cand_plans.push_back(plan::make_uniform_plan(n_layers, new_planner_.gpu_layers >= n_layers,
                                                    plan::plan_min_resident_experts(new_planner_.active.placement),
@@ -11332,7 +11331,13 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     }
 
     exec::HardwareCacheInfo hw_cache{sw.gpu_l2_cache_bytes, sw.cpu_l3_cache_bytes, {}};
-    if (live_abilities) hw_cache.reported_rows = live_abilities->kernel_widths;
+    if (live_abilities) {
+      for (int width : live_abilities->kernel_widths) {
+        if (width <= w_max && std::binary_search(legal_probe_widths.begin(), legal_probe_widths.end(), width)) {
+          hw_cache.reported_rows.push_back(width);
+        }
+      }
+    }
     for (int32_t i = 0; i < sw.n_graph_widths && i < 16; ++i) {
       if (sw.graph_widths[i] > 0) hw_cache.reported_rows.push_back(sw.graph_widths[i]);
     }
@@ -11410,7 +11415,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     };
 
     const int home_exp = dyn_.on ? plan::plan_min_resident_experts(new_planner_.active.placement) : -1;
-    const int probe_max_ctx = ctx_max_probe + std::max(w_max, FLYX_MAX_ROWS) + FLYX_MAX_ROWS;
+    const int probe_max_ctx = std::max(ctx_max_probe, w_max) + FLYX_MAX_ROWS;
     exec::StartupProbeOps probe_ops = exec::make_backend_startup_probe_ops(
         api_, bm_, home_exp, nullptr, nullptr, find_rep_block, probe_max_ctx);
     exec::StartupMeasurementOptions probe_opts;
