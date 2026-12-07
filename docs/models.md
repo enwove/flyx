@@ -60,6 +60,7 @@ Every n-gram table placement (`--ple auto|gpu|host|disk|hybrid`) reads a table f
 | `F32` matrices (Inkling-2's routers and loop controllers, for one) | float32; bf16 on tensor cores in prefill passes, but for an MoE router of up to 128 experts | — |
 | GGML blocks (GGUF `Q*`, `IQ*`, `MXFP4`) | `q8`: 8 bits with a scale per 32 (llama.cpp's `q8_1`) | `exact`: binary16 over a row's power-of-two scale |
 | `NVFP4` matrices (ModelOpt `.flyx`, GGML `NVFP4`) | `nvfp4/bf16` on GPUs with FP4 tensor cores unless the file declares bf16; else bf16 | `nvfp4/bf16` whatever the file declares; `exact`: bf16 |
+| `BF16` MoE experts (3D) | prefill bf16 (tensor cores); decode float32 | — |
 | `NVFP4` MoE experts (3D) | prefill two FP4 terms an input on sm_120 (CUDA option `moe_nvfp4`), else bf16; decode bf16, `q8` on an NVFP4 expert file (every routed expert GGUF `NVFP4` or `Q8_0`; `moe_nvfp4_rounds`) | — |
 | `MXFP4` MoE experts | `q8` (llama.cpp's) | gpt-oss's (the clamped SwiGLU, gate and up stacked) alone, which the MXFP4 expert pass kernels take: `bf16` (vLLM's, Marlin); `mxfp8`: e4m3 with a power-of-two scale per 32 (SGLang's, FlashInfer CUTLASS; sm_120); `mxfp8/q8` (its prefill's `mxfp8`: sm_120). Other models' MXFP4 experts (a Qwen4-35B-A3B `MXFP4_MOE` file's) take the GGML blocks' kernels: CUDA refuses those three on them at load |
 

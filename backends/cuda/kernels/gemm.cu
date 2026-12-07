@@ -227,6 +227,10 @@ bool gemm_tuning_skinny_l1(int tuning) {
   return tuning >= 0 && tuning < tables::kSkuCount && tables::kSkus[tuning].skinny_l1;
 }
 
+bool gemm_tuning_moe_bf16_k64(int tuning) {
+  return tuning >= 0 && tuning < tables::kSkuCount && tables::kSkus[tuning].moe_bf16_k64;
+}
+
 bool gemm_skinny_l1(int tuning, int N, int K, int rows, bool listed) {
   return pick_skinny(tuning, N, K, rows, listed).l1;
 }

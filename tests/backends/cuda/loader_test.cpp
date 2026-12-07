@@ -4737,6 +4737,46 @@ void mxfp4_pass_needs() {
   require(!needs({decoded}), "gpt-oss's experts decoded at load (blocks=bf16): not");
 }
 
+// A prefill pass's MoE stage (state.cpp's moe_stage_size).  Experts in bf16 take a pass's rows from its bf16 view
+// (moe_bf16_pass), 2 bytes a value; GGML blocks with 8-bit inputs read the 8-bit views alone, 1.375 bytes a value,
+// and keep 256 rows of the bf16 view: a pass of 256 rows is the same for both, and one of 1,024 rows of 32,768 values
+// (top 8 of an inter of 4,096) 64 MiB against 44.  One projection in bf16 is enough for the whole view.
+void moe_stage_views() {
+  static const uint8_t payload[16] = {};
+  auto bytes = [](bool gate_packed, bool down_packed, int rows) {
+    auto experts = [](bool packed, int N) {
+      ExpertMat w;
+      w.n_experts = 8;
+      w.N = N;
+      if (packed) {
+        w.blk.data = payload;
+        w.blk.dtype = FLYX_DT_GGML_Q8_0;
+        w.blk.q8 = true;
+      }
+      return w;
+    };
+    MoeBlock f;
+    f.hidden = 64;
+    f.inter = 4096;
+    f.n_experts = 8;
+    f.top_k = 8;
+    f.gate_up = experts(gate_packed, 2 * f.inter);
+    f.down = experts(down_packed, f.hidden);
+    flyx_bmodel m;
+    m.hidden = 64;
+    m.blocks = {f};
+    m.need = row_needs(&m);
+    return prefill_rows_bytes(&m, rows);
+  };
+  require(bytes(true, true, 256) == bytes(false, false, 256), "passes of 256 rows: one MoE stage for either experts");
+  const size_t blocks = bytes(true, true, 1024), bf16s = bytes(false, false, 1024);
+  const size_t saved = size_t(20) << 20;  // 2 x 1024 x 32768 bytes less the 8-bit views' 1.375 x 1024 x 32768
+  require(bf16s > blocks && bf16s - blocks + vmm_granularity() > saved && bf16s - blocks < saved + vmm_granularity(),
+          "a pass of 1,024 rows: GGML blocks stage it in the 8-bit views, without the bf16 view of it");
+  require(bytes(true, false, 1024) == bf16s && bytes(false, true, 1024) == bf16s,
+          "one projection in bf16 keeps the bf16 view of the pass");
+}
+
 void packed_drafter(bool compact) {
   constexpr int cols = 64;
   std::vector<uint8_t> data(68);  // two zero Q8_0 blocks
@@ -8708,6 +8748,7 @@ int main(int argc, char** argv) {
     bf16_pass_rules();
     q8_0_pass_rules();
     mxfp4_pass_needs();
+    moe_stage_views();
     residual_query_extent();
     scratch_planes();
     drafter_dimensions();

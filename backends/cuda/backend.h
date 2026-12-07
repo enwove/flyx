@@ -572,6 +572,9 @@ struct RowNeeds {
   // once, on the MXFP4 pass kernels (MoeScratch::mxfp4_passes)
   bool moe_mxfp4 = false;
   bool moe_bf16 = false;   // MXFP4 experts with bf16 inputs (FLYX_ACT_BF16): the MoE stage holds their rows in bf16
+  // no MoE block with an NVFP4 expert (GGML blocks or bf16 experts): a pass's rows through the experts at once there
+  // too (moe_chunk_rows)
+  bool moe_pass = false;
   // every projection of the stack NVFP4 (an MTP layer's aside): its 1..16-row GEMMs read their inputs' high plane alone
   // (a round set's planes gemm_tuning_nvfp4_planes_at into its scratch: lay_out), its 17..64-row ones the weights once
   // (wide=auto)

@@ -66,8 +66,9 @@ constexpr int kMoeMmqRows = 64;
 // UD-IQ3_XXS: IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS gate|up, MXFP4, Q2_0, IQ4_NL down; NVFP4: Q8_0; Qwen4-35B-A3B
 // UD-IQ4_XS: IQ4_XS gate|up, Q4_K down, Q5_K MTP; UD-Q4_K_XL: Q4_K and Q5_K gate|up, Q5_K and Q6_K down) and the
 // K and I types next to them (Q2_K, Q3_K, IQ3_S); every type costs some 70 KB of the release EXE (sm_80/89/120).  The
-// others' (Q4_0, Q4_1, Q5_0, Q5_1, IQ1_M) prompt passes keep the 16-row kernel, which has the rounds' bits; numerics
-// class K holds either way.
+// others' (Q4_0, Q4_1, Q5_0, Q5_1, IQ1_M) prompt passes keep the kernels with the rounds' bits (moe.cu's moe_mma_rows:
+// in a dense chunk k_moe_blocks_q8_wide or k_moe_blocks_q8_mma on tasks of 16 or 32 rows, as moe_blocks_impl.cuh's
+// launch_mma_q8 picks, else dp4a); numerics class K holds either way.
 constexpr bool moe_mmq_type(int dtype) {
   switch (dtype) {
     case FLYX_DT_GGML_IQ1_S:
@@ -93,8 +94,8 @@ constexpr bool moe_mmq_type(int dtype) {
 }
 
 // dp4a: the moe_dp4a configuration of the dp4a kernel, one compiled for the type (moe_dp4a_cfg_compiled).  mma: the
-// rows of a tensor-core task (moe.cu's moe_mma_rows): 64 the prompt passes' kernel, 16 the one with the rounds' bits,
-// 0 the dp4a kernel.
+// rows of a tensor-core task (moe.cu's moe_mma_rows): 64 the prompt passes' kernel, 16 or 32 (the type's mma_rows)
+// the kernels with the rounds' bits on the tasks sc holds, 0 the dp4a kernel.
 struct MoeBlockOps {
   bool mins;  // F::kFlatRun != 0 (requires q8_s half-group sums during staging)
   bool mmq;   // moe_mmq_type: the prompt kernel is compiled for the type
@@ -113,6 +114,10 @@ struct MoeBlockOps {
   // Only the staged dp4a kernels (NVFP4's planes in 8 bits, moe_blocks_nvfp4.cu): rounds and passes of 16 rows or
   // fewer, the dp4a tile's tasks whatever their density (moe_mma_rows does not apply).
   bool rounds_only = false;
+  // The rows of a task of the tensor-core kernels with the rounds' bits for M (row, expert) pairs over n_experts,
+  // rows of K values: 16, or 32 where the wide kernel takes two tiles a task (moe_blocks_impl.cuh, moe_wide_rows).
+  // null: 16.
+  int (*mma_rows)(int M, int n_experts, int K) = nullptr;
 };
 
 // The block types whose gate|up the hybrid workers compute with the fast whole-expert dots.

@@ -327,6 +327,37 @@ inline flyx_tensor_view view_of(const Vec& w, std::vector<uint16_t>* store, int 
   return t;
 }
 
+// The expert GEMMs' scratch for R rows of top_k experts of E (H wide, I an expert), as the engine sizes it: the
+// pairs and their tasks, down_buf max(H, 2 I) floats a pair (the down GEMM's outputs, and a bf16 experts' pass's
+// gate | up ahead of their activation), and one buffer for the staged rows (8-bit with their scales and sums, or
+// bf16).
+inline MoeScratch moe_scratch(int R, int top_k, int E, int H, int I) {
+  MoeScratch msc{};
+  msc.pairs = dev<int>(size_t(R) * top_k);
+  // the defaults' room (the tests' options), the most any table's plans take: one size's tasks need only the pairs
+  msc.tasks = dev<MoeTask>(size_t(moe_task_room(-1, R * top_k, E, R)));
+  msc.n_tasks = dev<int>(kMoeTaskClasses);
+  msc.down_buf = dev<float>(size_t(R) * top_k * std::max(H, 2 * I));
+  msc.stage_elems = std::max(size_t(R) * H, size_t(R) * top_k * I);
+  const size_t q8_a = (msc.stage_elems + 255) / 256 * 256;
+  const size_t q8_d = (((msc.stage_elems + 31) / 32) * sizeof(float) + 255) / 256 * 256;
+  const size_t q8_s = (((msc.stage_elems + 15) / 16) * sizeof(float) + 255) / 256 * 256;
+  uint8_t* stage = dev<uint8_t>(std::max(msc.stage_elems * sizeof(bf16), q8_a + q8_d + q8_s));
+  msc.q8_a = reinterpret_cast<int8_t*>(stage);
+  msc.q8_d = reinterpret_cast<float*>(stage + q8_a);
+  msc.q8_s = reinterpret_cast<float*>(stage + q8_a + q8_d);
+  msc.bf16_a = reinterpret_cast<bf16*>(stage);
+  msc.chunk_rows = R;
+  msc.max_experts = E;
+  msc.max_top_k = top_k;
+  return msc;
+}
+inline void free_scratch(const MoeScratch& msc) {  // q8_a: the staging buffer's start
+  for (void* p : {static_cast<void*>(msc.pairs), static_cast<void*>(msc.tasks), static_cast<void*>(msc.n_tasks),
+                  static_cast<void*>(msc.down_buf), static_cast<void*>(msc.q8_a)})
+    CK(cudaFree(p));
+}
+
 void test_gemm();
 void test_gemm_round();
 void test_gemm_draft_tables();

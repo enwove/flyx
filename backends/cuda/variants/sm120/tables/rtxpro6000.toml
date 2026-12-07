@@ -32,6 +32,12 @@ nvfp4_planes_kib = 192
 # of every bf16 rule this GPU takes (this table's shapes and the RTX 5090's: no slower at 1, 4, 8 and 16 rows); the
 # rules for shapes no table lists, below, take the driver's where it measured slower.
 skinny_l1 = true
+# bf16 experts' prefill passes (moe_bf16_pass) on 64 x 128 tiles in k-tiles of 64, not in 2 stages of 32 (the
+# defaults').  2026-11-29, driver 620.70.06, CUDA 13.4: `cuda_bench moe_prefill bf16 100 256 512 1024 2048 4096 8192`,
+# Gemma 4 26B-A4B's experts, gate|up with its GELU (tanh) and down, us a pass: 100 rows 1677 -> 1084, 256 1726 ->
+# 1128, 512 1809 -> 1191, 1024 1981 -> 1348, 2048 2408 -> 1697, 4096 3365 -> 2508, 8192 6164 -> 5118.  (The H100 SXM
+# took 2-4% longer in k-tiles of 64 from 2048 rows: its table says none.)
+moe_bf16_k64 = true
 
 [[gemm]]  # qwen3-8b attention q|k|v
 format = "bf16"

@@ -24,6 +24,17 @@ bool mxfp4_pass_block(const MoeBlock& f) {
   auto mxfp4 = [](const ExpertMat& w) { return w.packed() && w.blk.dtype == FLYX_DT_GGML_MXFP4; };
   return f.act.kind == FLYX_MOE_SWIGLU_OAI && !f.separate_gate_up && mxfp4(f.gate_up) && mxfp4(f.down);
 }
+// A MoE block one of whose kernels takes stage_elems values of a whole chunk (moe.cu): MXFP4 pass experts (their 8-bit,
+// MXFP8 and bf16 rows) and experts in bf16 (moe_bf16_pass, from bf16_a).  GGML blocks of other types stage a chunk in
+// the 8-bit views alone (MoeScratch::q8_capacity) and NVFP4 experts keep chunks of 256.  By the experts' format, on
+// the device or cold, not by where they are: the estimate's shapes (shape_experts: no bytes, every expert) and the
+// bound model then size one stage.
+bool stage_pass_block(const MoeBlock& f) {
+  auto bf16 = [](const ExpertMat& w, const std::shared_ptr<ColdMatrix>& cold) {
+    return w.n_experts > 0 ? !w.packed() && !w.q : cold && !cold->nvfp4 && !cold->q8 && !cold->a16h;
+  };
+  return mxfp4_pass_block(f) || bf16(f.gate_up, f.cold_gu) || bf16(f.down, f.cold_down) || bf16(f.up, f.cold_up);
+}
 }  // namespace
 
 RowNeeds row_needs(const flyx_bmodel* m) {
@@ -32,6 +43,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
   int pass0_pushes = 0;
   bool has_rel_attn = false;
   bool mxfp4_moe = false, other_moe = false;  // sparse MoEs of MXFP4 pass experts, and the others
+  bool nvfp4_moe = false;                     // ... with NVFP4 experts (not GGML blocks), on the device or cold
   auto ks = [&](std::initializer_list<int> l) { k = std::max(k, std::max(l)); };
   // lora_down_rows' slice sums a row: the stacked a's (`linears` of them on the block's input, K `in`), the last's (K
   // `last_in`)
@@ -133,6 +145,9 @@ RowNeeds row_needs(const flyx_bmodel* m) {
           n.moe_mmq_inputs = std::max(n.moe_mmq_inputs, size_mul(size_t(e->top_k), size_t(e->inter)));
       }
       (mxfp4_pass_block(*e) ? mxfp4_moe : other_moe) = true;
+      if (e->gate_up.q || e->up.q || e->down.q || cold_nvfp4(e->cold_gu) || cold_nvfp4(e->cold_up) ||
+          cold_nvfp4(e->cold_down))
+        nvfp4_moe = true;
       n.max_loop_rank = std::max(n.max_loop_rank, e->loop_rank);
       ks({e->hidden, e->inter, 2 * e->hidden, e->loop_rank});
     } else if (const auto* h = std::get_if<HeadBlock>(&blk)) {
@@ -185,6 +200,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
   if (has_rel_attn) n.max_bank = std::max(pass0_pushes + 2, 4);
   n.k_max = (k + 63) / 64 * 64;
   n.moe_mxfp4 = mxfp4_moe && !other_moe;
+  n.moe_pass = (mxfp4_moe || other_moe) && !nvfp4_moe;
   std::vector<bool> mtp_parts(m->blocks.size(), false);  // the MTP layer's blocks
   for (const Block& b : m->blocks)
     if (const auto* t = std::get_if<MtpBlock>(&b)) {
@@ -216,11 +232,14 @@ int max_drafts(const Block& drafter) {
 namespace {
 // The MoE stage buffer of a set of R rows: one buffer whose views alias (q8_a with q8_d and q8_s, bf16_a, a4), as big
 // as the most any expert kernel stages at once.  Every kernel that stages takes a chunk's rows (moe_chunk_rows: 256,
-// the whole pass where every MoE layer is gpt-oss's, RowNeeds::moe_mxfp4), in 8 bits or bf16 (stage_elems values); a
-// prompt pass of a model with NVFP4 experts more: the bf16 rows of the whole pass for the 16-row kernel (moe_nvfp4=1,
-// or 2 where moe_w4a4 does not run), or the FP4 input planes of the whole pass (moe_nvfp4=2 on sm_120a: moe_a4_bytes of
-// gate|up's rows and of down's pairs, in turn).  A model whose every MoE layer is gpt-oss's stages bf16 rows only where
-// they take bf16 inputs (RowNeeds::moe_bf16); in 8 bits or MXFP8 its rows are q8_a's and q8_d's, and it has no bf16_a.
+// the whole pass where every MoE layer is gpt-oss's, RowNeeds::moe_mxfp4, or none has an NVFP4 expert,
+// RowNeeds::moe_pass), in 8 bits or bf16 (stage_elems values); a prompt pass of a model with NVFP4 experts more: the
+// bf16 rows of the whole pass for the 16-row kernel (moe_nvfp4=1, or 2 where moe_w4a4 does not run), or the FP4 input
+// planes of the whole pass (moe_nvfp4=2 on sm_120a: moe_a4_bytes of gate|up's rows and of down's pairs, in turn).  A
+// model whose every MoE layer is gpt-oss's stages bf16 rows only where they take bf16 inputs (RowNeeds::moe_bf16); in
+// 8 bits or MXFP8 its rows are q8_a's and q8_d's, and it has no bf16_a.  stage_elems (and bf16_a, of 2 bytes a value)
+// is a whole pass's only where a block's kernels take it so (stage_pass_block); a model of GGML blocks of other types
+// alone keeps 256 rows of it and holds a pass in the 8-bit views (1.375 bytes a value), whose kernels read no other.
 // Part of the prefill scratch: ensure_prefill_rows allocates (and the fit sees) what this says, for any R.
 struct MoeStage {
   size_t elems = 0, q8_elems = 0, q8_d_at = 0, q8_s_at = 0, bytes = 0;
@@ -230,15 +249,26 @@ struct MoeStage {
 // The rows a chunk of the expert GEMMs takes: 256 (the scratch's size bounded), a pass's rows at once where every
 // MoE block's experts are MXFP4 pass experts (RowNeeds::moe_mxfp4: gpt-oss's), whose kernels give a row the same bits
 // at any rows an expert gets (moe_mxfp4_mxfp8_pass, moe_mxfp4_bf16_pass, moe_mxfp4_q8_pass): each expert's weights
-// read once a pass, not once every 256 rows.
-int moe_chunk_rows(const flyx_bmodel* m, int R) { return m->need.moe_mxfp4 ? R : std::min(R, 256); }
+// read once a pass, not once every 256 rows.  The same where no MoE block has an NVFP4 expert (RowNeeds::moe_pass),
+// for GGML blocks of other types (moe_blocks_q8_wide) and bf16 experts (moe_bf16_pass): 26B-A4B's 200K-token prompt on
+// an RTX PRO 6000, its experts 30 -> 21 s; the staged rows grow with the chunk (passes of 4096 rows: 46 MB in bf16,
+// from 3; 32 in 8 bits).  NVFP4 experts keep chunks of 256.
+int moe_chunk_rows(const flyx_bmodel* m, int R) {
+  return m->need.moe_mxfp4 || m->need.moe_pass ? R : std::min(R, 256);
+}
 MoeStage moe_stage_size(const flyx_bmodel* m, int R, bool prefill) {
   const RowNeeds& n = m->need;
   const size_t H = size_t(m->hidden), I = size_t(n.moe_inter), K = size_t(n.moe_topk);
   const size_t chunk = size_t(moe_chunk_rows(m, R));
   auto align256 = [](size_t bytes) { return (bytes + 255) / 256 * 256; };
   MoeStage st;
-  st.elems = std::max(chunk * H, chunk * K * I);
+  // The bf16 view's rows: a chunk's where a kernel takes stage_elems values of one (stage_pass_block), else 256, the
+  // chunks every model had before a pass went through GGML blocks at once: those kernels check the 8-bit views alone
+  bool whole = false;
+  for (const Block& blk : m->blocks)
+    if (const auto* e = std::get_if<MoeBlock>(&blk)) whole = whole || stage_pass_block(*e);
+  const size_t wide = whole ? chunk : std::min(chunk, size_t(256));
+  st.elems = std::max(wide * H, wide * K * I);
   size_t a4_bytes = 0;
   const int mode = m->opt.kernels.moe_nvfp4;
   if (prefill && n.moe_nvfp4 && R > FLYX_MAX_ROWS && mode >= 1) {
@@ -247,8 +277,9 @@ MoeStage moe_stage_size(const flyx_bmodel* m, int R, bool prefill) {
     else
       st.elems = std::max({st.elems, size_t(R) * H, size_t(R) * K * I});
   }
-  // Packed prompt inputs can use the whole pass without reserving a bf16 array of that size.
-  st.q8_elems = prefill ? std::max(st.elems, size_mul(size_t(R), n.moe_mmq_inputs)) : st.elems;
+  // The 8-bit views hold a chunk's rows, and a prompt pass's packed MMQ inputs, without a bf16 array of that size.
+  st.q8_elems = std::max({st.elems, chunk * H, chunk * K * I,
+                          prefill ? size_mul(size_t(R), n.moe_mmq_inputs) : size_t(0)});
   const size_t q8_a = align256(st.q8_elems), q8_d = align256((st.q8_elems + 31) / 32 * sizeof(float));
   const size_t q8_s = align256((st.q8_elems + 15) / 16 * sizeof(float));
   st.q8_d_at = q8_a;

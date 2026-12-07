@@ -53,13 +53,16 @@ says): ``pdl = true``, programmatic dependent launch; ``skinny_l1 = true``, the
 blocks the SM holds need, the rest of it is L1 (a launch's preferred carveout).
 That one is the default of the GPU's bf16 rules: a bf16 rule, of a shape or of
 the family ``bf16``, may say ``skinny_l1 = true`` or ``false`` itself, which
-then holds on every GPU that takes the rule.  Neither changes the bits: a
-kernel reads what the one before wrote only after waiting for it, and the
-carveout changes no instruction.  And where the 1..16-row GEMMs' input planes
-start in a session's round set when every projection is NVFP4 (those GEMMs read
-the high plane alone): ``nvfp4_planes_kib = 16``, KiB into the round set's
-scratch, inherited the same way, else 0 (lay_out in kernels/common/launch.cu);
-it changes no bit either.
+then holds on every GPU that takes the rule.  ``moe_bf16_k64 = true``, bf16
+experts' prefill passes (moe_bf16_pass) on 64 x 128 tiles in k-tiles of 64 (in
+4 stages of 32 where K % 64 != 0) rather than in 2 stages of 32, where
+KernelOptions::moe_tc does not name a configuration.  None changes the bits: a
+kernel reads what the one before wrote only after waiting for it, the carveout
+changes no instruction, and every experts' configuration makes the same sums.
+And where the 1..16-row GEMMs' input planes start in a session's round set when
+every projection is NVFP4 (those GEMMs read the high plane alone):
+``nvfp4_planes_kib = 16``, KiB into the round set's scratch, inherited the same
+way, else 0 (lay_out in kernels/common/launch.cu); it changes no bit either.
 
 Checked here: every rule names a compiled configuration; the rules of a shape
 cover rows 1..16 once; an NVFP4 shape uses one K partition (span, chunks) for
@@ -172,9 +175,10 @@ MOE_DP4A_TYPES = frozenset({"IQ3_XXS", "IQ2_S", "IQ2_XXS", "IQ2_XS", "IQ4_NL", "
 MT_PARTS = {"bf16_rows": 3, "bf16_draft": 1}
 MT_ROWS = (17, 64)
 DRAFT_KEYS = ("nt", "unroll")  # a bf16_draft rule's: its chunks are K's, its parts 1
-# How kernels launch on a table's GPU (KernelOptions of these names): true or false, a table's own, else the nearest
-# inherited table's that says, else off; skinny_l1 where the bf16 rule that serves a GEMM does not say (skinny_l1_of).
-LAUNCH_FLAGS = ("pdl", "skinny_l1")
+# How kernels launch on a table's GPU: true or false, a table's own, else the nearest inherited table's that says, else
+# off.  pdl and skinny_l1, the KernelOptions of these names (skinny_l1 where the bf16 rule that serves a GEMM does not
+# say: skinny_l1_of); moe_bf16_k64, a bf16 experts' pass's configuration where KernelOptions::moe_tc does not say.
+LAUNCH_FLAGS = ("pdl", "skinny_l1", "moe_bf16_k64")
 # A drafting pass's K partition: 8 chunks, 16 from K = 4096, so that a warp has 8 spans of 32 or more where K has them
 # (at 32 rows MiniCPM5-1B's down GEMM, K = 4608, takes 27% longer in 8 chunks, its GEMMs over K = 1536
 # and 2048 3 to 10% longer in 16).
@@ -896,7 +900,8 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out.append("};")
     out.append("// How kernels launch on this GPU unless the options say otherwise: pdl, as programmatic dependents;")
     out.append("// skinny_l1, the 1..16-row bf16 GEMM with the least shared memory carveout that keeps its occupancy")
-    out.append("// where the rule that serves it does not say (Rule::l1, Bf16Rule::l1);")
+    out.append("// where the rule that serves it does not say (Rule::l1, Bf16Rule::l1); moe_bf16_k64, a bf16 experts'")
+    out.append("// prefill pass in k-tiles of 64 (moe_bf16_pass);")
     out.append("// nvfp4_planes_kib: an NVFP4 stack's round set has its planes that far into its scratch (lay_out)")
     out.append("struct Sku { const char* name; const char* const* devices; int n_devices; int parent; unsigned families; "
                + " ".join(f"bool {f};" for f in LAUNCH_FLAGS) + " int nvfp4_planes_kib; };")

@@ -154,8 +154,8 @@ if text:
     rule = [r for r in entries(text, "kBlocksRound") if r.startswith("{0, -1, 9, 16,")]
     check(bool(rule and rule[0].endswith(", -1, 3}")), "its rule runs kernel 3", rule)
 
-# How kernels launch by GPU (programmatic dependent launch, the 1..16-row GEMM's carveout), each flag on its own: a
-# table's own, else the one it inherits, else off.
+# How kernels launch by GPU (programmatic dependent launch, the 1..16-row GEMM's carveout, a bf16 experts' pass's
+# k-tiles), each flag on its own: a table's own, else the one it inherits, else off.
 def launch_flags(text):
     """Each sku's launch flags, in gen.LAUNCH_FLAGS order, from its kSkus entry (they end it, but for the
     nvfp4_planes_kib after them)."""
@@ -177,6 +177,15 @@ if text:
     got = [(f[gen.LAUNCH_FLAGS.index("pdl")], f[gen.LAUNCH_FLAGS.index("skinny_l1")]) for f in launch_flags(text)]
     check(got == [("false", "true"), ("true", "true"), ("true", "false"), ("true", "false")],
           "skinny_l1 apart from pdl: the table's own, the inherited one, an inheriting table's own, none", got)
+# A bf16 experts' pass in k-tiles of 64 by GPU, apart from the other flags.
+text, err = generate({"a": 'sku = "a"\nmoe_bf16_k64 = true\n', "b": 'sku = "b"\ninherit = "a"\nskinny_l1 = true\n',
+                      "c": 'sku = "c"\ninherit = "b"\nmoe_bf16_k64 = false\n', "d": 'sku = "d"\nskinny_l1 = true\n'})
+check(text is not None, "tables that say moe_bf16_k64 generate", err)
+if text:
+    got = [(f[gen.LAUNCH_FLAGS.index("skinny_l1")], f[gen.LAUNCH_FLAGS.index("moe_bf16_k64")])
+           for f in launch_flags(text)]
+    check(got == [("false", "true"), ("true", "true"), ("true", "false"), ("true", "false")],
+          "moe_bf16_k64 apart from skinny_l1: the table's own, the inherited one, an inheriting table's own, none", got)
 
 # Where an NVFP4 stack's round set has its planes, by GPU: a table's own, else the one it inherits, else none (0).
 text, err = generate({"a": 'sku = "a"\nnvfp4_planes_kib = 16\n', "b": 'sku = "b"\ninherit = "a"\n',
@@ -654,6 +663,7 @@ refusals = {
     "two grouped attention winners for one shape": (FLASH + FLASH.replace("hb = 2", "hb = 6"), "duplicate flash_gqa"),
     "pdl that is not true or false": ('pdl = "yes"\n', "pdl takes true or false"),
     "skinny_l1 that is not true or false": ("skinny_l1 = 1\n", "skinny_l1 takes true or false"),
+    "moe_bf16_k64 that is not true or false": ('moe_bf16_k64 = "yes"\n', "moe_bf16_k64 takes true or false"),
     "a bf16 rule's skinny_l1 that is not true or false": (
         "[rules]\nbf16 = [{ rows = [1, 16], nt = 1, warps = 16, unroll = 8, skinny_l1 = 1 }]\n",
         "skinny_l1 takes true or false"),

@@ -29,32 +29,11 @@ void round_q8_row(double* row, int K) {
   for (int i = 0; i < K; ++i) row[i] = double(p[size_t(i)]) * double(d[size_t(i / 32)]);
 }
 
-MoeScratch moe_scratch(int R, int top_k, int E, int H, int I) {
-  MoeScratch msc{};
-  msc.pairs = dev<int>(size_t(R) * top_k);
-  // the defaults' room (the tests' options), the most any table's plans take: one size's tasks need only the pairs
-  msc.tasks = dev<MoeTask>(size_t(moe_task_room(-1, R * top_k, E, R)));
-  msc.n_tasks = dev<int>(kMoeTaskClasses);
-  msc.down_buf = dev<float>(size_t(R) * top_k * std::max(H, 2 * I));
-  msc.stage_elems = std::max(size_t(R) * H, size_t(R) * top_k * I);
-  const size_t q8_a = (msc.stage_elems + 255) / 256 * 256;
-  const size_t q8_d = (((msc.stage_elems + 31) / 32) * sizeof(float) + 255) / 256 * 256;
-  const size_t q8_s = (((msc.stage_elems + 15) / 16) * sizeof(float) + 255) / 256 * 256;
-  uint8_t* stage = dev<uint8_t>(std::max(msc.stage_elems * sizeof(bf16), q8_a + q8_d + q8_s));
-  msc.q8_a = reinterpret_cast<int8_t*>(stage);
-  msc.q8_d = reinterpret_cast<float*>(stage + q8_a);
-  msc.q8_s = reinterpret_cast<float*>(stage + q8_a + q8_d);
-  msc.bf16_a = reinterpret_cast<bf16*>(stage);
-  msc.chunk_rows = R;
-  msc.max_experts = E;
-  msc.max_top_k = top_k;
+// The experts' scratch (op_test.cuh's moe_scratch) as a gpt-oss session's is.
+MoeScratch gpt_oss_scratch(int R, int top_k, int E, int H, int I) {
+  MoeScratch msc = moe_scratch(R, top_k, E, H, I);
   msc.mxfp4_passes = true;  // every MoE layer gpt-oss's (RowNeeds::moe_mxfp4): its passes' pass kernels (state.cpp)
   return msc;
-}
-void free_scratch(const MoeScratch& msc) {  // q8_a: the staging buffer's start
-  for (void* p : {static_cast<void*>(msc.pairs), static_cast<void*>(msc.tasks), static_cast<void*>(msc.n_tasks),
-                  static_cast<void*>(msc.down_buf), static_cast<void*>(msc.q8_a)})
-    CK(cudaFree(p));
 }
 
 // How the experts take their inputs: binary16 pairs (the format's own), 8 bits (FLYX_ACT_Q8), bf16 (FLYX_ACT_BF16),
@@ -209,7 +188,7 @@ void moe_case(int E, int top_k, int H, int I, int R, In in, bool counted = false
   float* d_act = dev<float>(size_t(R) * top_k * I);
   float* d_fused = dev<float>(size_t(R) * top_k * I);
   float* d_y = dev<float>(size_t(R) * H);
-  MoeScratch msc = moe_scratch(R, top_k, E, H, I);
+  MoeScratch msc = gpt_oss_scratch(R, top_k, E, H, I);
   const MoeAct act{FLYX_MOE_SWIGLU_OAI, alpha, limit, d_gub};
   moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, false, d_gu, 2 * I, &msc, TL);
   moe_act_rows(d_gu, 2 * I, I, act, d_eidx, d_act, I, R * top_k, 0);
@@ -473,7 +452,7 @@ void nvfp4_case(int E, int top_k, int H, int I) {
   float* d_again = dev<float>(size_t(kR) * top_k * I);
   float* d_y = dev<float>(size_t(kR) * H);
   float* d_y2 = dev<float>(size_t(kR) * H);
-  MoeScratch msc = moe_scratch(kR, top_k, E, H, I);
+  MoeScratch msc = gpt_oss_scratch(kR, top_k, E, H, I);
   msc.mxfp4_passes = false;
   const bool fp4_inputs = moe_w4a4_supported() && (H % 128 == 0 || I % 128 == 0);
   if (fp4_inputs) {
@@ -616,7 +595,7 @@ void moe_tiles_case(int E, int top_k, int H, int I, int R, In in, int tile) {
   const size_t n_act = size_t(R) * top_k * I, n_y = size_t(R) * H;
   float *d_act = dev<float>(n_act), *d_y = dev<float>(n_y), *d_act1 = dev<float>(n_act), *d_y1 = dev<float>(n_y);
   float *d_gu = dev<float>(size_t(R) * top_k * 2 * I), *d_act2 = dev<float>(n_act), *d_y2 = dev<float>(n_y);
-  MoeScratch msc = moe_scratch(R, top_k, E, H, I);
+  MoeScratch msc = gpt_oss_scratch(R, top_k, E, H, I);
   const MoeAct act{FLYX_MOE_SWIGLU_OAI, 1.702f, 7.f, d_gub};
   const int grouped = moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, true, d_act, I, &msc, TL);
   moe_down(d_act, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y, H, false, &msc, TL, nullptr, grouped, d_dnb);
@@ -1230,7 +1209,7 @@ void act_rows_pairs_case() {
   float* d_gu = dev<float>(pairs * 2 * I);
   float* d_act = dev<float>(pairs * I);
   float* d_fused = dev<float>(pairs * I);
-  MoeScratch msc = moe_scratch(R, top_k, E, H, I);
+  MoeScratch msc = gpt_oss_scratch(R, top_k, E, H, I);
   const MoeAct act{FLYX_MOE_SWIGLU_OAI, 1.702f, 7.f, d_gub};
   moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, false, d_gu, 2 * I, &msc, TL);
   moe_act_rows(d_gu, 2 * I, I, act, d_eidx, d_act, I, int(pairs), 0);
@@ -1279,7 +1258,7 @@ void bf16_plan_case(const char* table, int R, int want_classes, int want_tok) {
   float* d_ew = up(randv(size_t(M), 0.3));
   float* d_y = dev<float>(size_t(R) * H);
   const MoeAct act{FLYX_MOE_SWIGLU_OAI, 1.702f, 7.f, d_gub};
-  MoeScratch msc = moe_scratch(R, top_k, E, H, I), sref = moe_scratch(R, top_k, E, H, I);
+  MoeScratch msc = gpt_oss_scratch(R, top_k, E, H, I), sref = gpt_oss_scratch(R, top_k, E, H, I);
   bf16* a16 = dev<bf16>(size_t(M) * I);
   bf16* a16_ref = dev<bf16>(size_t(M) * I);
   // the engine's: the table's plan
@@ -1389,7 +1368,7 @@ void q8_pass_case(int E, int top_k, int H, int I, int H_dn, int R) {
   float* d_x = up(randv(size_t(R) * H, 0.02));
   float* d_gub = up(randv(size_t(E) * 2 * I, 1.0));
   const MoeAct act{FLYX_MOE_SWIGLU_OAI, 1.702f, 7.f, d_gub};
-  MoeScratch msc = moe_scratch(R, top_k, E, H, I), sref = moe_scratch(R, top_k, E, H, I);
+  MoeScratch msc = gpt_oss_scratch(R, top_k, E, H, I), sref = gpt_oss_scratch(R, top_k, E, H, I);
   moe_stage_q8(d_x, H, H, R, msc, false, 0);  // the gate|up GEMM's rows as moe_gate_up stages them
   // the reference: the gate|up sums, their activations staged for the down GEMM (sref), the down sums
   const size_t n_out = size_t(M) * std::max(2 * I, H_dn);

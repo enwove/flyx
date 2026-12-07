@@ -34,6 +34,9 @@
 //                          moe_mxfp4_mxfp8_pass_rows, moe_mxfp4_bf16_pass_plan and moe_mxfp4_q8_pass_rows)
 //   cuda_bench route E K TOP softmax|sigmoid [ROWS ...]  a prefill pass's router and its routing: moe_route_pass,
 //                          its fusion=0 launches and the bf16 GEMM with moe_route (behind moe_route_pass's shapes)
+//   cuda_bench moe_prefill [gptoss|q8_0|mxfp4|bf16] [ROWS...]  experts in prefill passes of many rows, an activation
+//                          fused: Gemma 4 26B-A4B's (Q4_K/Q5_1, Q8_0, MXFP4, BF16) with SiTU, gpt-oss-20b's
+//                          (MXFP4) with its clamped SwiGLU; MXFP4 on the gpt-oss pass kernels (moe_mxfp4_q8_pass)
 //   cuda_bench round T LAYER ROWS [KERNEL [CFG]]  one round on one layer, 43 launches (for a profiler)
 //   cuda_bench pass T LAYER ROWS  one prefill pass's GEMM (inputs in 8 bits) on one layer (for a profiler)
 //   cuda_bench stack ROWS K T:N [T:N ...]  a stack of projections of one input, one launch per run of a block type,
@@ -75,6 +78,7 @@
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -342,12 +346,17 @@ void bench_moe() {
 
 // Inkling-2-Mini's (or Qwen4-35B-A3B's) prefill MoE projections on GGML block experts and NVFP4 ones (GGML NVFP4's
 // planes, random codes): cuda_bench moepf [TYPE|all] [ROWS] [gu|down|both] [mmq|mma16|fp4] [inkling|qwen4] (mmq: the
-// prompt passes' kernels; mma16: options moe_mmq=0 and moe_nvfp4=0, the 16-row kernels with the rounds' bits; fp4:
-// NVFP4 experts with NVFP4 inputs).  Inkling-2-Mini: a bank of 128 experts, 8 a row, gate|up K = 2304 with fused SiTU
-// in float32, down K = 1152 into its slots and the weighted sum; Qwen4-35B-A3B: 256 experts, 8 a row, gate|up
-// K = 2048, down K = 512.  Rows routed with a fixed skew (Zipf 0.8 over a shuffled bank, as real routers favour some
-// experts); a type whose blocks do not divide K is skipped.  3 warm-up and 10 timed calls, and the FNV-1a hash of the
-// outputs (a kernel change that keeps the bits keeps it).
+// prompt passes' kernels; mma16: options moe_mmq=0 and moe_nvfp4=0, the kernels with the rounds' bits; fp4: NVFP4
+// experts with NVFP4 inputs).  mma16's kernel on GGML blocks is the one moe_blocks_impl.cuh's launch_mma_q8 picks for
+// the pass, not the 16-row MMA kernel alone: the wide kernel (k_moe_blocks_q8_wide, tasks of 16 or 32 rows) for every
+// type here but Q8_0, IQ4_NL and MXFP4 over K past 1024 on 16-row tasks, which keep k_moe_blocks_q8_mma (Q8_0 and
+// IQ4_NL: under 49 rows an expert), and dp4a under 2 rows an expert; on NVFP4 planes it is their 16-row kernel.  A
+// speed given against the 16-row MMA kernel (docs/design/numerics.md's are) is not one against mma16 where the wide
+// kernel runs.  Inkling-2-Mini: a bank of 128 experts, 8 a row, gate|up K = 2304 with fused SiTU in float32, down
+// K = 1152 into its slots and the weighted sum; Qwen4-35B-A3B: 256 experts, 8 a row, gate|up K = 2048, down K = 512.
+// Rows routed with a fixed skew (Zipf 0.8 over a shuffled bank, as real routers favour some experts); a type whose
+// blocks do not divide K is skipped.  3 warm-up and 10 timed calls, and the FNV-1a hash of the outputs (a kernel
+// change that keeps the bits keeps it).
 void bench_moe_prefill(int argc, char** argv) {
   const std::string type = argc > 2 ? argv[2] : "all";
   const int rows = argc > 3 ? std::atoi(argv[3]) : 1024;
@@ -799,6 +808,105 @@ void bench_route(int argc, char** argv) {
     std::fflush(stdout);
   }
   for (void* p : mem) CK(cudaFree(p));
+}
+
+// Experts in prefill passes (`cuda_bench moe_prefill [gptoss|q8_0|mxfp4|bf16] [ROWS...]`, by default 256 1024 4096 rows):
+// Gemma 4 26B-A4B's (128 experts, 8 a row, H 2816, I 704; gate|up in Q4_K and down in Q5_1, the UD-Q4_K_M file's
+// types, or both in Q8_0, MXFP4 or BF16, its Q8_0, MXFP4_MOE and BF16 files') or gpt-oss-20b's (32 experts, 4 a
+// row, H = I = 2880, MXFP4); the rows' experts random, gate|up with an activation fused (SiTU as moepf fuses it,
+// gpt-oss's clamped SwiGLU); us a call (the rows' 8-bit staging and grouping included) and TOPS.  MXFP4
+// experts' passes take the gpt-oss pass kernels (moe_mxfp4_q8_pass), the other GGML types moe_blocks_q8's, BF16
+// experts moe_bf16_pass: the default (the GPU table's, moe_bf16_k64), then each configuration of kMoeBf16PassConfigs.
+void bench_moe_prefill_models(int argc, char** argv) {
+  header();
+  const std::string shape = argc > 2 && !std::isdigit(static_cast<unsigned char>(argv[2][0])) ? argv[2] : "";
+  const bool gptoss = shape == "gptoss";
+  const int H = gptoss ? 2880 : 2816, I = gptoss ? 2880 : 704, E = gptoss ? 32 : 128, top = gptoss ? 4 : 8;
+  const int one = shape == "q8_0" ? FLYX_DT_GGML_Q8_0 : shape == "mxfp4" || gptoss ? FLYX_DT_GGML_MXFP4 : 0;
+  const int gu_type = one ? one : FLYX_DT_GGML_Q4_K, dn_type = one ? one : FLYX_DT_GGML_Q5_1;
+  std::vector<int> list;
+  for (int i = shape.empty() ? 2 : 3; i < argc; ++i) list.push_back(std::atoi(argv[i]));
+  if (list.empty()) list = {256, 1024, 4096};
+  const int max_rows = *std::max_element(list.begin(), list.end()), max_pairs = max_rows * top;
+  MoeBenchBuffers mem;
+  const bool bf = shape == "bf16";
+  std::vector<BlockMat> gu, dn;
+  if (!bf) gu = block_copies(gu_type, E * 2 * I, H), dn = block_copies(dn_type, E * H, I);
+  float* rs = mem.alloc<float>(E);
+  k_fill_f<<<1, 256>>>(rs, E, 7u, 0.5f, 0.5f);
+  ExpertMat Wgu{}, Wdn{};
+  Wgu.n_experts = Wdn.n_experts = E;
+  Wgu.N = 2 * I;
+  Wdn.N = H;
+  Wgu.rs = Wdn.rs = rs;
+  if (bf) {
+    bf16* wg = mem.alloc<bf16>(size_t(E) * 2 * I * H);
+    bf16* wd = mem.alloc<bf16>(size_t(E) * H * I);
+    k_fill_bf16<<<1024, 256>>>(wg, size_t(E) * 2 * I * H, 41u, -0.05f, 0.1f);
+    k_fill_bf16<<<1024, 256>>>(wd, size_t(E) * H * I, 43u, -0.05f, 0.1f);
+    Wgu.w = wg;
+    Wdn.w = wd;
+  } else {
+    Wgu.blk = gu.front();
+    Wdn.blk = dn.front();
+    Wgu.blk.q8 = Wdn.blk.q8 = true;
+  }
+  MoeScratch sc{};
+  sc.chunk_rows = max_rows;
+  sc.max_experts = E;
+  sc.max_top_k = top;
+  sc.mxfp4_passes = one == FLYX_DT_GGML_MXFP4;  // every expert MXFP4 (state.cpp): its passes' pass kernels
+  sc.pairs = mem.alloc<int>(max_pairs);
+  sc.tasks = mem.alloc<MoeTask>(max_pairs);
+  sc.n_tasks = mem.alloc<int>(1);
+  sc.stage_elems = std::max(size_t(max_rows) * H, size_t(max_pairs) * I);
+  sc.q8_a = mem.alloc<int8_t>(sc.stage_elems);
+  sc.q8_d = mem.alloc<float>(sc.stage_elems / 32);
+  sc.q8_s = mem.alloc<float>(sc.stage_elems / 16);
+  sc.bf16_a = mem.alloc<bf16>(sc.stage_elems);  // (bf16 experts)
+  sc.down_buf = mem.alloc<float>(size_t(max_pairs) * std::max(H, 2 * I));
+  float* x = mem.alloc<float>(size_t(max_rows) * H);
+  k_fill_f<<<256, 256>>>(x, size_t(max_rows) * H, 31u, -1.f, 2.f);
+  float* act = mem.alloc<float>(size_t(max_pairs) * I);
+  float* y = mem.alloc<float>(size_t(max_rows) * H);
+  float* ew = mem.alloc<float>(max_pairs);
+  k_fill_f<<<64, 256>>>(ew, max_pairs, 23u, 0.1f, 0.05f);
+  int* eidx = mem.alloc<int>(max_pairs);
+  std::vector<int> routes(max_pairs);
+  std::mt19937 rng(5);
+  for (int r = 0; r < max_rows; ++r) {
+    std::vector<int> e(E);
+    for (int i = 0; i < E; ++i) e[i] = i;
+    for (int k = 0; k < top; ++k) {
+      std::swap(e[k], e[k + rng() % (E - k)]);
+      routes[size_t(r) * top + k] = e[k];
+    }
+  }
+  CK(cudaMemcpy(eidx, routes.data(), routes.size() * sizeof(int), cudaMemcpyHostToDevice));
+  const Launch launch{0, nullptr, &g_bench_opts};
+  std::printf("%s experts (E %d, top %d, H %d, I %d): gate|up %s fused, down %s\n"
+              "   rows   gate|up us  TOPS     down us  TOPS\n", gptoss ? "gpt-oss-20b" : "Gemma 4 26B-A4B", E, top, H, I,
+              bf ? "BF16" : block_type_name(gu_type), bf ? "BF16" : block_type_name(dn_type));
+  const MoeAct mact = gptoss ? MoeAct{FLYX_MOE_SWIGLU_OAI, 1.702f, 7.f, nullptr}  // alpha, limit
+                             : MoeAct{FLYX_MOE_SITU, 6.f, 8.f, nullptr};
+  std::vector<int> configs = {-1};  // the default; bf16 experts: then every configuration of their GEMMs
+  if (bf) configs.insert(configs.end(), std::begin(kMoeBf16PassConfigs), std::end(kMoeBf16PassConfigs));
+  for (int rows : list)
+    for (const int c : configs) {
+      g_bench_opts.moe_tc = c;
+      const double pairs = double(rows) * top;
+      const double gu_ms = time_ms([&] {
+        moe_gate_up(x, H, Wgu, eidx, rows, top, I, H, mact, true, act, I, &sc, launch);
+      }, 10);
+      const double dn_ms = time_ms([&] { moe_down(act, I, Wdn, eidx, ew, rows, top, H, I, y, H, false, &sc, launch); },
+                                   10);
+      std::printf("  %5d %11.1f %5.1f %11.1f %5.1f", rows, gu_ms * 1e3, 2 * pairs * 2 * I * H / (gu_ms * 1e9),
+                  dn_ms * 1e3, 2 * pairs * H * I / (dn_ms * 1e9));
+      std::printf(c >= 0 ? "  (configuration %d)\n" : "\n", c);
+    }
+  g_bench_opts.moe_tc = -1;
+  free_copies(gu);
+  free_copies(dn);
 }
 
 // NVFP4 weights: bytes streamed are K/2 + K/16 (+4) per output column.
@@ -3663,6 +3771,10 @@ int main(int argc, char** argv) {
     bench_route(argc, argv);
     return 0;
   }
+  if (what == "moe_prefill") {  // the same
+    bench_moe_prefill_models(argc, argv);
+    return 0;
+  }
   if (what == "paging") return bench_paging(argc, argv);  // the device's memory as it is, no scratch beside it
   {
     void* mem = nullptr;
@@ -3710,7 +3822,7 @@ int main(int argc, char** argv) {
     std::printf("usage: cuda_bench "
                 "gemm|skinny|fp4|fp4cfgs|fp4rows|tune|gdn|decode|tc|tcg|attn|flash|strata|mlp|w4a4|w12|place|pick|dots|"
                 "blocks|q8runs|rounds|"
-                "round|moe|moepf|cold_dot|moe_pass|route|glu|pass|stack|mma|host_read|stream|graphs|paging|mt|qsa|planes|planes4\n");
+                "round|moe|moepf|cold_dot|moe_pass|route|moe_prefill|glu|pass|stack|mma|host_read|stream|graphs|paging|mt|qsa|planes|planes4\n");
     return 2;
   }
   return 0;

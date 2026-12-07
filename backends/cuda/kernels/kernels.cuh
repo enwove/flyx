@@ -147,6 +147,8 @@ struct KernelOptions {
   bool stacks = true;         // a stack's run and the next of another block type in one round launch where compiled
                               // (gemm_blocks_staged_runs)
   bool round_glu = true;      // a round's SwiGLU in its dp4a gate|up GEMM (gemm_blocks_round_glu_takes)
+  int moe_tc = -1;            // measurement: bf16 experts' prefill GEMMs on this of kMoeBf16PassConfigs (kTcConfigs
+                              // numbers; -1: moe_bf16_pass's default, the GPU table's: gemm_tuning_moe_bf16_k64)
   int moe_dp4a = -1;          // measurement: every packed expert dp4a GEMM of a type that compiles it in this
                               // configuration (moe_dp4a_name); -1: the tables' rules (moe_gate_up_dp4a)
   bool side_stream = true;    // a round's narrow GEMMs of a stack on the launch's side stream (gemm_blocks_staged_runs)
@@ -553,6 +555,9 @@ bool gemm_tuning_skinny_l1(int tuning);
 // Whether a 1..16-row bf16 GEMM of this shape and row count takes it with this table: its rule's (the shape's, else the
 // rules for shapes no table lists) skinny_l1, else the table's default; listed = false as gemm_config's.
 bool gemm_skinny_l1(int tuning, int N, int K, int rows, bool listed = true);
+// Whether bf16 experts' prefill passes (moe_bf16_pass) take k-tiles of 64 on the GPU of this table where
+// KernelOptions::moe_tc does not say: the table's moe_bf16_k64.
+bool gemm_tuning_moe_bf16_k64(int tuning);
 // The table a device runs unless the options name one or none (option tuning=table; the engine and cuda_bench alike):
 // the device's own (gemm_tuning_for, by its name, else by its compute capability device_cc), where the loaded code
 // (compute capability code_cc, compiled_arch) has its kernels; else the loaded code's architecture's table, where it
@@ -2406,7 +2411,8 @@ struct MoeScratch {
   int* pairs = nullptr;        // [max(chunk_rows, group_rows) * max_top_k]
   MoeTask* tasks = nullptr;    // [moe_task_room(the table, that many pairs, max_experts, those rows)] (compacted tasks)
   int* n_tasks = nullptr;      // [kMoeTaskClasses]
-  float* down_buf = nullptr;   // [max(chunk_rows, group_rows) * max_top_k * H]
+  float* down_buf = nullptr;   // [max(chunk_rows, group_rows) * max_top_k * max(H, 2 I)]: the down GEMM's outputs, and
+                               // a bf16 experts' pass's gate | up ahead of their activation
   // A prompt pass's down pairs in binary16 (option moe_pairs_f16; null: float32 in down_buf): at down_buf's address,
   // pair element i at half i.  Every producer of the pass writes them so and its sum reads them so.
   __half* down16 = nullptr;
@@ -2424,7 +2430,8 @@ struct MoeScratch {
   int max_top_k = 0;
   // Every MoE layer gpt-oss's (flyx_bmodel's need.moe_mxfp4: mxfp4_pass_moe; chunk_rows the whole pass): a pass of
   // more than FLYX_MAX_ROWS rows on MXFP4 experts with 8-bit inputs takes moe_mxfp4_q8_pass (option moe_mmq=1).  The
-  // MXFP4 layers of other models take the 64-row kernel of every moe_mmq_type, with option moe_mmq=0 the 16-row one.
+  // MXFP4 layers of other models take the 64-row kernel of every moe_mmq_type, with option moe_mmq=0 the kernels with
+  // the rounds' bits (tasks of 16 or 32 rows).
   bool mxfp4_passes = false;
   // Rows whose pairs and tasks the scratch holds at once (0: chunk_rows): pairs, tasks and down_buf are sized for
   // group_rows * max_top_k pairs.  The prompt passes' NVFP4 kernels group that many rows at a time.
@@ -2670,6 +2677,19 @@ MoeTaskPlan moe_mxfp4_bf16_pass_plan(int tuning, int pairs, int n_experts, int r
 // gives such passes the two classes (MoeScratch::tasks' room).
 int moe_task_room(int tuning, int pairs, int n_experts, int rows);
 int moe_mxfp4_mxfp8_pass_rows(int pairs, int n_experts);
+// BF16 experts in a prefill pass (more than FLYX_MAX_ROWS rows, not a round) on bf16 tensor cores (gemm_prefill.cu,
+// k_gemm_tc's tiles): the rows xa in bf16 [..][K] (is_down: a pair's row, else its token's), W's weights
+// [n_experts][N][K], out [pair][ld_out] (N columns) times W.rs[expert] (null: 1), over the tasks sc holds (grouped
+// kMoeBf16PassRows rows a task, max_tiles of them at most).  A row's sums are the same MMAs in any pass and on every
+// configuration of kMoeBf16PassConfigs (those of kTcConfigs with block tiles of 64 rows; KernelOptions::moe_tc, by
+// default 7, 64 x 128 in k-tiles of 64, where the GPU's table says moe_bf16_k64, else 0, 64 x 128 in 2 stages of
+// 32).  moe_bf16_pass_takes: whether they take rows of K values (their 16-byte loads); other widths keep the
+// CUDA-core kernels.
+constexpr int kMoeBf16PassRows = 64;
+inline constexpr int kMoeBf16PassConfigs[] = {0, 2, 3, 4, 5, 6, 7};
+bool moe_bf16_pass_takes(int K);
+void moe_bf16_pass(bool is_down, const bf16* xa, const ExpertMat& W, int N, int K, const MoeScratch& sc, int max_tiles,
+                   int top_k, float* out, int ld_out, const Launch& L);
 // Weighted down-projection: out[r, n] (=|+=) sum_{k=0..top_k-1} ew[r, k] * (down_{eidx[r, k]}(act[r * top_k + k])[n]
 // + bias[eidx[r, k], n]) (bias [E, H], null: none).
 // act_bf16 (with moe_round_bf16_down): its input [rows*top_k, K] in bf16 already, read in place of act.
