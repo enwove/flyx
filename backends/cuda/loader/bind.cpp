@@ -2119,6 +2119,8 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
 
   auto offload = plan_offload(d, m->opt, 0, 0, free_pinned_ram_bytes);
   m->layer_major_model_refusal = offload.layer_major_refusal;
+  m->can_place_dense_layers = !streamed_blocks(d, is_mtp, 0).empty();
+  m->can_place_experts = offload.can_place_experts;
   m->cpu_expert_arithmetic = offload.cold.pairs && cpu_path_moves_tokens(d, m->opt, offload);
   if (m->cpu_expert_arithmetic) say_cpu_path(offload.cpu_why);
   for (const auto& [refusal, layers] : offload.kept_whole_why) say_kept_whole(layers, refusal, offload.cpu_why);
@@ -2129,7 +2131,9 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
   for (int i = 0; i < d.n_blocks; ++i) {
     if (is_draft[size_t(i)] || d.blocks[i].kind != FLYX_BLOCK_EMBED) continue;
     const int w = d.blocks[i].embed.table;
-    if (m->opt.embed != 1 || head_reads(d, w)) continue;
+    if (head_reads(d, w)) continue;
+    m->can_place_embed = true;
+    if (m->opt.embed != 1) continue;
     const auto* t = L.t(w);
     if (L.packable(w)) {
       const BlockLayout lo = blocks_layout(t->dtype);

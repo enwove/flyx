@@ -25,6 +25,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -1765,6 +1766,49 @@ typedef struct {
   flyx_startup_stage_range stage_ranges[24];
 } flyx_startup_switch_info;
 
+/* ABI 90 optional model abilities. Zero is an unavailable placement or an empty path set. */
+enum flyx_placement_granularity {
+  FLYX_PLACEMENT_NONE = 0,
+  FLYX_PLACEMENT_LAYER_SUFFIX,
+  FLYX_PLACEMENT_EXPERT,
+  FLYX_PLACEMENT_EXPERT_PAGE,
+  FLYX_PLACEMENT_TABLE,
+};
+enum flyx_nonresident_path {
+  FLYX_PATH_LAYER_RING = 1u << 0,
+  FLYX_PATH_GPU_READS_RAM = 1u << 1,
+  FLYX_PATH_GPU_AND_CPU = 1u << 2,
+  FLYX_PATH_CPU = 1u << 3,
+};
+typedef struct {
+  int32_t can_place_at_load, load_granularity;
+  int32_t can_move_at_runtime, move_granularity;
+  uint32_t nonresident_paths; /* flyx_nonresident_path bits */
+} flyx_item_abilities;
+
+typedef struct {
+  flyx_item_abilities dense_layer, routed_expert, embed, head;
+  uint64_t routed_expert_page_bytes; /* CUDA VMM granularity when move_granularity is EXPERT_PAGE */
+  int32_t per_layer_expert_counts; /* set_expert_residency accepts independent layer counts */
+  uint32_t orders; /* bits indexed by flyx_program_order, excluding AUTO */
+  int32_t layer_by_layer_sub_pass_rows; /* configured sub-pass maximum; zero if unavailable */
+  int32_t prefill_launch_rows; /* device/kernel limit on a single launch before workspace or context */
+  int32_t max_pass_by_pass_rows; /* contiguous workspace widths from 1 through this width; zero if unknown or none */
+  int32_t max_layer_by_layer_rows; /* group widths above sub_pass_rows through this width */
+  int32_t n_graph_widths;
+  int32_t graph_widths[FLYX_MAX_WIDE_ROWS]; /* widths of lowered, graph-eligible round plans */
+  int32_t n_captured_graph_widths;
+  int32_t captured_graph_widths[FLYX_MAX_WIDE_ROWS]; /* widths with a successful graph capture recorded */
+  int32_t n_prefill_widths;
+  /* Sorted pass-by-pass measurement widths: admitted kernel-range endpoints, graph widths, and the fit limit. */
+  int32_t prefill_widths[2 * 24 + FLYX_MAX_WIDE_ROWS + 1];
+} flyx_backend_abilities;
+
+typedef struct {
+  uint64_t workspace_bytes; /* full shared workspace at the requested width/order */
+  uint64_t workspace_budget_bytes; /* live free memory over the allocator floor plus the shared slab */
+} flyx_prefill_workspace;
+
 /* ABI 91: joint class-specific concurrent host RAM contention measurement (Section 5 item e).
  * Reports conservative (max over repeats) durations in ms at matched bytes, thread count, and host class. */
 typedef struct {
@@ -2122,6 +2166,11 @@ typedef struct flyx_backend_api {
   int (*startup_measure_concurrent_ram)(int32_t pinned /*1=pinned, 0=pageable*/, uint64_t bytes,
                                         int32_t cpu_threads, int32_t repeats,
                                         flyx_startup_concurrent_ram_result* out);
+  /* Optional ABI 90 tail. Both queries are read-only. Query after lowering round plans to see their graph widths.
+   * The workspace fit is for the loaded placement and current free VRAM. Session limits (seq_limits), KV and any
+   * additional scratch still belong in admission. Use startup_query_switches for the kernel names at each width. */
+  int (*backend_abilities)(flyx_bmodel* m, flyx_backend_abilities* out);
+  int (*prefill_workspace)(flyx_bmodel* m, int32_t rows, int32_t order, flyx_prefill_workspace* out);
 } flyx_backend_api;
 
 /* ABI compatibility: ABI 88 and 89 backends keep working cleanly via size-checked optional hooks.
@@ -2223,6 +2272,36 @@ static inline int flyx_backend_has_concurrent_ram_probe(const flyx_backend_api* 
                  sizeof(api->startup_measure_concurrent_ram)))
     return 0;
   return api->startup_measure_concurrent_ram != 0;
+}
+
+static inline int flyx_backend_has_abilities(const flyx_backend_api* api) {
+  return api && api->abi_version >= 90u &&
+         api->struct_size >= (uint32_t)(offsetof(flyx_backend_api, backend_abilities) + sizeof(api->backend_abilities)) &&
+         api->backend_abilities;
+}
+
+static inline int flyx_backend_has_prefill_workspace(const flyx_backend_api* api) {
+  return api && api->abi_version >= 90u &&
+         api->struct_size >= (uint32_t)(offsetof(flyx_backend_api, prefill_workspace) + sizeof(api->prefill_workspace)) &&
+         api->prefill_workspace;
+}
+
+/* Query the optional extension, including the fixed host-only contract of the built-in CPU reference backend.
+ * Returns 1 when no report is available and a negative code on a query error. */
+static inline int flyx_backend_query_abilities(const flyx_backend_api* api, flyx_bmodel* m,
+                                               flyx_backend_abilities* out) {
+  if (!out || !m) return -1;
+  if (flyx_backend_has_abilities(api)) return api->backend_abilities(m, out);
+  const flyx_backend_abilities empty = {0};
+  *out = empty;
+  if (!flyx_backend_abi_compatible(api) || !api->name || strcmp(api->name, "cpu_ref") != 0) return 1;
+  out->dense_layer.nonresident_paths = FLYX_PATH_CPU;
+  out->routed_expert.nonresident_paths = FLYX_PATH_CPU;
+  out->embed.nonresident_paths = FLYX_PATH_CPU;
+  out->head.nonresident_paths = FLYX_PATH_CPU;
+  out->orders = 1u << FLYX_PROGRAM_ORDER_PASS_BY_PASS;
+  out->prefill_launch_rows = INT32_MAX - FLYX_MAX_ROWS;
+  return 0;
 }
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);

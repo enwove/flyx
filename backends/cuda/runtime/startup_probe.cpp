@@ -369,42 +369,96 @@ std::vector<flyx_node> build_full_round_nodes_from_blocks(const flyx_bmodel* m) 
 
 }  // namespace
 
-int startup_query_switches(flyx_bmodel* m, flyx_startup_switch_info* out) {
-  if (!m || !out) return fail("startup_query_switches: null argument");
+int loaded_cold_path(const flyx_bmodel* m) {
+  const OffloadRuntime* o = m->offload.get();
+  if (!o) return FLYX_PROGRAM_COLD_AUTO;
+  if (o->maps_experts()) return o->hybrid() ? FLYX_PROGRAM_COLD_GPU_AND_CPU : FLYX_PROGRAM_COLD_GPU_READS_RAM;
+  return o->experts() ? FLYX_PROGRAM_COLD_CPU : FLYX_PROGRAM_COLD_AUTO;
+}
+
+namespace {
+
+void report_stage_ranges(flyx_bmodel* m, flyx_startup_switch_info* out);
+
+void report_graph_widths(flyx_bmodel* m, flyx_backend_abilities& out) {
+  // A streamed or CPU-expert round can capture a split graph even when it cannot capture one whole graph.
+  if (!m->opt.graphs) return;
+  bool eligible[FLYX_MAX_WIDE_ROWS + 1]{};
+  bool captured[FLYX_MAX_WIDE_ROWS + 1]{};
+  std::lock_guard lock(m->graph_mu);
+  for (const auto& [plan, graph] : m->round_graphs) {
+    if (plan->phase != FLYX_PHASE_ROUND) continue;
+    const int rows = plan->width + 1;
+    if (rows < 1 || rows > FLYX_MAX_WIDE_ROWS) continue;
+    eligible[rows] = true;
+    if (graph.counted && graph.bytes > 0) captured[rows] = true;
+  }
+  for (int rows = 1; rows <= FLYX_MAX_WIDE_ROWS; ++rows) {
+    if (eligible[rows]) out.graph_widths[out.n_graph_widths++] = rows;
+    if (captured[rows]) out.captured_graph_widths[out.n_captured_graph_widths++] = rows;
+  }
+}
+
+void report_measurement_widths(flyx_bmodel* m, flyx_backend_abilities& out) {
+  if (!out.max_pass_by_pass_rows) return;
+  flyx_startup_switch_info switches{};
+  report_stage_ranges(m, &switches);
+  auto* end = out.prefill_widths;
+  *end++ = out.max_pass_by_pass_rows;
+  for (int i = 0; i < switches.n_stage_ranges; ++i) {
+    const auto& range = switches.stage_ranges[i];
+    if (range.row_lo > out.max_pass_by_pass_rows) continue;
+    *end++ = range.row_lo;
+    *end++ = std::min(range.row_hi, out.max_pass_by_pass_rows);
+  }
+  for (int i = 0; i < out.n_graph_widths; ++i)
+    if (out.graph_widths[i] <= out.max_pass_by_pass_rows) *end++ = out.graph_widths[i];
+  std::sort(out.prefill_widths, end);
+  out.n_prefill_widths = int32_t(std::unique(out.prefill_widths, end) - out.prefill_widths);
+}
+
+}  // namespace
+
+int backend_abilities(flyx_bmodel* m, flyx_backend_abilities* out) try {
+  if (!m || !out) return fail("backend_abilities: null argument");
   *out = {};
-  out->gdn_round_max_rows = sm90_or_newer() ? 8 : 0;  // kGdnRoundRows = 8 in gdn.cu on SM90+
+  if (m->can_place_dense_layers)
+    out->dense_layer = {1, FLYX_PLACEMENT_LAYER_SUFFIX, 0, FLYX_PLACEMENT_NONE, FLYX_PATH_LAYER_RING};
+  if (m->can_place_experts)
+    out->routed_expert = {1, FLYX_PLACEMENT_EXPERT, 0, FLYX_PLACEMENT_NONE, 0};
+  if (m->can_place_embed)
+    out->embed = {1, FLYX_PLACEMENT_TABLE, 0, FLYX_PLACEMENT_NONE, FLYX_PATH_GPU_READS_RAM};
+  const int cold = loaded_cold_path(m);
+  if (cold == FLYX_PROGRAM_COLD_GPU_READS_RAM) out->routed_expert.nonresident_paths = FLYX_PATH_GPU_READS_RAM;
+  if (cold == FLYX_PROGRAM_COLD_GPU_AND_CPU) out->routed_expert.nonresident_paths = FLYX_PATH_GPU_AND_CPU;
+  if (cold == FLYX_PROGRAM_COLD_CPU) out->routed_expert.nonresident_paths = FLYX_PATH_CPU;
+  if (m->offload && m->offload->maps_experts()) {
+    flyx_residency_cost cost{};
+    // A busy request can defer the change (1), while 2 means this load can never make it.
+    const int rc = m->offload->set_expert_residency(m, -1, &cost);
+    if (rc == 0 || rc == 1) {
+      out->routed_expert.can_move_at_runtime = 1;
+      out->routed_expert.move_granularity = FLYX_PLACEMENT_EXPERT_PAGE;
+      out->routed_expert_page_bytes = vmm_granularity();
+    }
+  }
+  report_prefill_widths(m, *out);
+  report_graph_widths(m, *out);
+  report_measurement_widths(m, *out);
+  return 0;
+} catch (const std::exception& e) {
+  return fail(e.what());
+}
+
+namespace {
+
+void report_stage_ranges(flyx_bmodel* m, flyx_startup_switch_info* out) {
   out->attn_decode_max_rows = FLYX_MAX_ROWS;
   out->moe_prefill_min_rows = query_moe_switch_rows(m);
-  int dev = 0;
-  cudaDeviceProp prop{};
-  if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
-      prop.l2CacheSize > 0) {
-    out->gpu_l2_cache_bytes = uint64_t(prop.l2CacheSize);
-  }
-  out->cpu_l3_cache_bytes = query_cpu_l3_cache_bytes();
-
-  // Section 11b Rule 10: report real captured/lowered round graph widths and per-stage kernel row ranges.
-  {
-    std::vector<int32_t> gw;
-    {
-      std::lock_guard<std::mutex> lock(m->graph_mu);
-      for (const auto& [pl, pg] : m->round_graphs) {
-        (void)pg;
-        if (!pl || pl->phase != FLYX_PHASE_ROUND || pl->tree) continue;
-        const int32_t r = std::max<int32_t>(1, pl->width + 1);
-        if (r > FLYX_MAX_ROWS) continue;
-        gw.push_back(r);
-      }
-    }
-    if (gw.empty()) gw.push_back(1);
-    std::sort(gw.begin(), gw.end());
-    gw.erase(std::unique(gw.begin(), gw.end()), gw.end());
-    out->n_graph_widths = std::min<int32_t>(int32_t(gw.size()), 16);
-    for (int32_t i = 0; i < out->n_graph_widths; ++i) out->graph_widths[i] = gw[size_t(i)];
-  }
-
   auto push_range = [&](const char* sid, const char* kname, int32_t lo, int32_t hi) {
-    if (out->n_stage_ranges >= 24) return;
+    hi = std::min(hi, m->prefill_launch_rows);
+    if (lo > hi) return;
+    if (size_t(out->n_stage_ranges) >= std::size(out->stage_ranges)) return;
     for (int32_t i = 0; i < out->n_stage_ranges; ++i) {
       if (std::strcmp(out->stage_ranges[i].stage_id, sid) == 0 &&
           std::strcmp(out->stage_ranges[i].kernel_name, kname) == 0 &&
@@ -420,16 +474,20 @@ int startup_query_switches(flyx_bmodel* m, flyx_startup_switch_info* out) {
   };
   const int32_t kInf = std::numeric_limits<int32_t>::max();
   for (const Block& b : m->blocks) {
-    if (std::holds_alternative<GdnBlock>(b)) {
-      push_range("gdn_qkv", "cuda_gdn_qkv", 1, kInf);
-      if (out->gdn_round_max_rows > 0) {
-        push_range("gdn_round", "cuda_gdn_round", 1, out->gdn_round_max_rows);
-        push_range("gdn_conv", "cuda_gdn_conv", out->gdn_round_max_rows + 1, kInf);
-        push_range("gdn_recur", "cuda_gdn_recur", out->gdn_round_max_rows + 1, kInf);
-      } else {
-        push_range("gdn_conv", "cuda_gdn_conv", 1, kInf);
-        push_range("gdn_recur", "cuda_gdn_recur", 1, kInf);
+    if (const auto* g = std::get_if<GdnBlock>(&b)) {
+      int round_max = 0;
+      if (m->opt.fusion) {
+        const auto& dims = g->gd;
+        const size_t stride = size_t(dims.nv) * dims.dv * dims.dk;
+        const Launch launch{nullptr, nullptr, &m->opt.kernels};
+        for (int rows = 1; rows <= FLYX_MAX_ROWS; ++rows)
+          if (gdn_round_fits(dims, rows, nullptr, stride, launch, g->w_out.q8_inputs())) round_max = rows;
       }
+      out->gdn_round_max_rows = std::max(out->gdn_round_max_rows, round_max);
+      push_range("gdn_qkv", "cuda_gdn_qkv", 1, kInf);
+      if (round_max > 0) push_range("gdn_round", "cuda_gdn_round", 1, round_max);
+      push_range("gdn_conv", "cuda_gdn_conv", round_max + 1, kInf);
+      push_range("gdn_recur", "cuda_gdn_recur", round_max + 1, kInf);
       push_range("gdn_o", "cuda_gdn_o", 1, kInf);
     } else if (const auto* a = std::get_if<AttnBlock>(&b)) {
       push_range("attn_qkv", "cuda_attn_qkv", 1, kInf);
@@ -467,6 +525,30 @@ int startup_query_switches(flyx_bmodel* m, flyx_startup_switch_info* out) {
       push_range("ple", "cuda_ple", 1, kInf);
     }
   }
+}
+
+}  // namespace
+
+int startup_query_switches(flyx_bmodel* m, flyx_startup_switch_info* out) {
+  if (!m || !out) return fail("startup_query_switches: null argument");
+  *out = {};
+  report_stage_ranges(m, out);
+  // The ABI's legacy switch field also describes the device on models with no GDN layers. Stage ranges above
+  // are restricted to the kernels that the opened model can use.
+  if (m->states.gdn.empty()) out->gdn_round_max_rows = sm90_or_newer() ? 8 : 0;
+  int dev = 0;
+  cudaDeviceProp prop{};
+  if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+      prop.l2CacheSize > 0) {
+    out->gpu_l2_cache_bytes = uint64_t(prop.l2CacheSize);
+  }
+  out->cpu_l3_cache_bytes = query_cpu_l3_cache_bytes();
+
+  // The legacy probe result has a smaller graph array than the abilities query.
+  flyx_backend_abilities abilities{};
+  report_graph_widths(m, abilities);
+  out->n_graph_widths = std::min<int32_t>(abilities.n_graph_widths, int32_t(std::size(out->graph_widths)));
+  std::copy_n(abilities.graph_widths, out->n_graph_widths, out->graph_widths);
   return 0;
 }
 
@@ -643,6 +725,10 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
   const int n = std::max<int>(3, req->repeats);
   const bool is_fused_batch = (req->force_round == 2) && (R <= FLYX_MAX_ROWS);
   const bool is_round = (req->force_round != 0) && (R <= FLYX_MAX_ROWS);
+  if ((!is_round && R > m->prefill_launch_rows) || int64_t(ctx) + R + FLYX_MAX_ROWS > INT_MAX) {
+    copy_err(out->error, "startup_measure_stages: rows or context exceed CUDA launch limits");
+    return fail(out->error);
+  }
   const int moe_switch = query_moe_switch_rows(m);
   const Block& blk = m->blocks[size_t(req->block_index)];
   const int probe_ctx = std::max({1, req->probe_max_ctx, ctx + R + FLYX_MAX_ROWS});
@@ -1461,7 +1547,7 @@ int startup_measure_graph_capture(flyx_bmodel* m, int32_t repeats, flyx_startup_
   if (!m || !out) return fail("startup_measure_graph_capture: null argument");
   *out = {};
   if (device_lost()) return fail_device_lost();
-  if (!m->allows_graphs()) {
+  if (!m->opt.graphs) {
     copy_err(out->error, "startup_measure_graph_capture: CUDA graphs disabled or unsupported on this load");
     return 0;
   }

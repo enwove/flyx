@@ -2615,9 +2615,8 @@ bool moe_mxfp4_bf16_act_staged(const ExpertMat& W, int rows, const Launch& L);
 // sources by their copies' 32-bit offsets: n_experts experts of N rows of K values, K / 32 units a row, at most
 // 2^32 - 1 units; rows rows of top_k pairs of K staged values, fewer than 2^32 - 1 values (~0u marks a row past a
 // task's).  kernel_limits refuses a model past it whose passes may take them (bf16 inputs; 8-bit inputs where every
-// MoE block's down experts are MXFP4) before a load allocates (rows kMaxPrefillRows, the most a pass's scratch holds,
-// top_k the largest of the model's MoE blocks); the kernels' launches assert it of their scratch (chunk_rows,
-// max_top_k).
+// MoE block's down experts are MXFP4) if its weight offsets overflow, and derives the row limit from the staged
+// values per row. The launches assert the limit on their scratch (chunk_rows, max_top_k).
 inline bool moe_mxfp4_pass_offsets_fit(int64_t n_experts, int64_t N, int64_t K, int64_t rows, int64_t top_k) {
   constexpr uint64_t kLast = 0xFFFFFFFFu;  // the largest 32-bit offset
   if (n_experts < 0 || N < 0 || K < 0 || rows < 0 || top_k < 0 || uint64_t(n_experts) > kLast ||

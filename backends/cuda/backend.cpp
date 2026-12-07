@@ -1320,12 +1320,9 @@ int probe(flyx_device_info* out) {
                  double(out->reserve_floor) / (1 << 20), double(fr) / (1 << 20), double(floor) / (1 << 20));
   }
 #endif
-  // A pass's rows (kMaxPrefillRows, 16,384): within CUDA's 65,535 on grid.y / grid.z, where per-row prefill kernels
-  // put rows (k_round_rows_bf16, k_attention_combine, k_hc_rows, write_index/selected_attention,
-  // k_rel_attention_combine/k_rel_bias_table/k_softcap_rows, ple, k_moe_weighted_sum; MoE tile groups keep
-  // max_work_tiles within it), and past the widest pass a prefill loan took on real checkpoints: 13,312 rows (Flash-Next
-  // UD-IQ2_XS at 128K on a 32 GB RTX 5090, the same width under a 65,535-row cap), 11,264 on a 16 GB RTX 5070 Ti.
-  out->max_prefill_rows = kMaxPrefillRows;
+  // Some prefill kernels place one row on each grid.y or grid.z entry. The loaded model may also have narrower
+  // kernel offset limits (kernel_limits).
+  out->max_prefill_rows = std::min(prop.maxGridSize[1], prop.maxGridSize[2]);
   card_of(&out->mem_card, &out->display);
   return 0;
 }
@@ -1517,14 +1514,16 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
     // The GPU's own table, else its architecture's, unless the options name one or none.
     int arch_cc = 0;
     if (!resolve_tuning(&resolved, &err, &arch_cc)) return fail(err);
+    const int grid_rows = std::min(prop.maxGridSize[1], prop.maxGridSize[2]);
     if (resolved.prefill_layer_major != 0 && resolved.prefill_layer_major != kLayerMajorAuto &&
-        (resolved.prefill_layer_major < kMinLayerMajorSubRows || resolved.prefill_layer_major > kMaxPrefillRows))
+        (resolved.prefill_layer_major < kMinLayerMajorSubRows || resolved.prefill_layer_major > grid_rows))
       return fail("options: prefill_layer_major takes 0 (off), auto, or a sub-pass's rows, " +
-                  std::to_string(kMinLayerMajorSubRows) + " to " + std::to_string(kMaxPrefillRows));
+                  std::to_string(kMinLayerMajorSubRows) + " to " + std::to_string(grid_rows));
     if (resolved.expert_prefill_min < 0)
       resolved.expert_prefill_min = gemm_tuning_expert_prefill(resolved.kernels.tuning);
     if (!resolved.pdl_given) resolved.kernels.pdl = gemm_tuning_pdl(resolved.kernels.tuning);
     m = std::make_unique<flyx_bmodel>(std::move(resolved));
+    m->prefill_launch_rows = grid_rows;
     m->draft_experts = std::move(held_draft_experts);
     m->auto_from = auto_from;
     m->ple_placement = ple_placement;
@@ -1542,7 +1541,7 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
     }
   }
   // The kernels' hard limits, before anything is allocated for the model.
-  if (std::string why; !kernel_limits(*desc, &why)) return fail(why);
+  if (std::string why; !kernel_limits(*desc, &m->prefill_launch_rows, &why)) return fail(why);
   double t[6] = {load_clock(), 0, 0, 0, 0, 0};  // the load's steps, for its report
   LoadTimes load_times{};
   try {
@@ -2147,6 +2146,7 @@ const flyx_backend_api kApi = {
     startup_query_switches, startup_measure_event_overhead, startup_measure_pcie,
     startup_measure_stages, startup_measure_cpu_moe, startup_measure_graph_capture,
     startup_measure_concurrent_ram,
+    backend_abilities, prefill_workspace,
 };
 
 }  // namespace flyx::cuda

@@ -979,7 +979,7 @@ struct LayerMajor {
 };
 // The sub-passes of a layer-major pass of `rows` rows at most `sub_rows` each: as many as that takes, of nearly equal
 // rows (the first rows % subs one more), more than 16 each where rows > sub_rows >= kMinLayerMajorSubRows.
-inline int layer_major_subs(int rows, int sub_rows) { return (rows + sub_rows - 1) / sub_rows; }
+inline int layer_major_subs(int rows, int sub_rows) { return 1 + (rows - 1) / sub_rows; }
 inline int layer_major_first(int rows, int subs, int j) { return int(int64_t(rows) * j / subs); }
 
 }  // namespace flyx::cuda
@@ -1068,6 +1068,11 @@ struct flyx_bmodel : ModelAllocations {
   bool startup_cold_probes = false;  // enabled by the measured pass planner
   std::multiset<int> prefill_plans;  // the rows of every prefill plan alive (lower, plan_free; under prefill_mu)
   int prefill_align = 1;  // gdn_chunk_align() when every GDN block takes the chunked prefill recurrence
+  // CUDA's y/z grid size for the shape-only allocator. Open also checks the device and model kernel offsets.
+  int prefill_launch_rows = 65535;
+  bool can_place_dense_layers = false;
+  bool can_place_experts = false;
+  bool can_place_embed = false;
   int res16 = -1;         // residual16(): whether the model's prefill passes may keep the residual in bf16 (-1: unknown)
   // The most rows a round may have: FLYX_MAX_WIDE_ROWS where lookup rounds may be wide (open_model), else
   // FLYX_MAX_ROWS.  Each sequence's round buffers hold this many rows.
@@ -1320,11 +1325,7 @@ constexpr int kStrataHostExact = 0;
 // at: the prefix's next span, the rows of the rounds in flight past it and a wide round's.
 constexpr int kCopyPrefixSpan = 4096;
 constexpr int kCopyPlanReach = kCopyPrefixSpan + 16 + (FLYX_MAX_IN_FLIGHT + 1) * FLYX_MAX_WIDE_ROWS;
-constexpr int kMaxPrefillRows = 16384;
 constexpr int kPrefillSplits = 8;
-// A layer-major prefill pass (option prefill_layer_major): its rows at most.  Its sub-passes are kMaxPrefillRows rows
-// at most; the pass's rows cost only the buffers a node leaves to the next (LayerMajor).
-constexpr int kMaxLayerMajorRows = 65536;
 constexpr int kMinLayerMajorSubRows = 64;
 constexpr int kLayerMajorAuto = -1;  // option prefill_layer_major=auto
 // prefill_layer_major=auto: a pass of this many sub-passes in a plain pass's memory.  Measured on Inkling-2-Mini (RTX
@@ -1380,8 +1381,8 @@ struct flyx_seq {
   // beside its recent window, and an attention block's window ring past the window), and the most rows a pass may run
   // past its intra-pass snapshot before a window ring wraps over the window there: what seq_limits reports, each at
   // least rows_cap.
-  int max_pass_rows = flyx::cuda::kMaxPrefillRows;
-  int ring_snap_cap = flyx::cuda::kMaxPrefillRows;
+  int max_pass_rows = 0;
+  int ring_snap_cap = 0;
   cudaStream_t st = nullptr;
   flyx::cuda::SideStream side{};  // a round's narrow GEMMs of a stack beside its wide ones (Launch::side)
   // A round's expert reads ahead (moe_prefetch): a stream of its own, so they never queue before Launch::side's GEMMs.
@@ -2187,7 +2188,7 @@ void draft_logits(const HeadBlock& h, const float* x, int ldx, float* y, int row
 // regions/plan.cpp: which blocks the kernels take, the block a node runs, the
 // implementation lower() picks for it, and running a plan's nodes.
 bool supported(const flyx_bmodel* m, const Block& b, std::string* why);
-bool kernel_limits(const flyx_model_desc& d, std::string* why);
+bool kernel_limits(const flyx_model_desc& d, int* prefill_launch_rows, std::string* why);
 const Block* block_of(const flyx_bmodel* m, const flyx_node& n, std::string* err);
 const RegionImpl* resolve(const flyx_bmodel* m, const flyx_node& n, const Block* b, int max_rows);
 extern const RegionImpl kGeneric;  // every node's generic implementation
@@ -2227,6 +2228,12 @@ int max_drafts(const Block& drafter);  // most drafts a round of this drafter ca
 // runs on the buffers then.
 int ensure_prefill_rows(flyx_bmodel* m, int rows, std::optional<bool> force_layer_major = std::nullopt);
 bool layer_major_model_takes(flyx_bmodel* m, std::string* why = nullptr);
+int layer_major_group_limit(const flyx_bmodel* m);
+int explicit_layer_major_sub_rows(flyx_bmodel* m);
+int backend_abilities(flyx_bmodel* m, flyx_backend_abilities* out);
+int loaded_cold_path(const flyx_bmodel* m);
+int prefill_workspace(flyx_bmodel* m, int32_t rows, int32_t order, flyx_prefill_workspace* out);
+void report_prefill_widths(flyx_bmodel* m, flyx_backend_abilities& out);
 flyx::cuda::RowBufs alloc_probe_round_rows(flyx_bmodel* m, int rows, flyx_seq* owner);
 // Whether the model's prefill passes may run layer-major (option prefill_layer_major, LayerMajor): no, with why, where
 // a pass stages nothing (every weight resident), for a prefill alignment above 1 (GDN's intra-pass snapshots), a bf16
