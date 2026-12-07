@@ -1094,16 +1094,34 @@ void launch_q8(const BlockMat& W, int K, float* y, int ldy, int rows, bool accum
                                         runs, L.st))
       return;
   }
-  const int64_t tiles = int64_t(ceil_div(rows, BM)) * ceil_div(W.rows, BN);
+  const int m_tiles = ceil_div(rows, BM), n_tiles = ceil_div(W.rows, BN);
+  const int64_t tiles = int64_t(m_tiles) * n_tiles;
   const bool fits = runs > 1 && tiles <= kQ8Tiles;
   float* parts = size_t(runs) * rows * W.rows <= sc.q8_parts_cap ? sc.q8_parts : nullptr;  // else in order
   static const int slots = resident_blocks(k_gemm_blocks_q8<F, BN, QK, BM>, 4 * BN, sizeof(S));
   const bool side = fits && (spread == 1 || (spread < 0 && side_by_side(tiles, runs, slots)));
-  // a column's weights read once by each of its tiles of rows (and runs of K, side by side)
-  const dim3 grid(ceil_div(rows, BM), ceil_div(W.rows, BN), side ? runs : 1);
-  k_gemm_blocks_q8<F, BN, QK, BM><<<grid, 4 * BN, sizeof(S), L.st>>>(
-      block_tables(), reinterpret_cast<const uint8_t*>(sc.q8), sc.q8_scale, W.data, W.scales, W.rows, K, y, ldy, rows,
-      int(accumulate), runs, parts, sc.q8_count);
+  int band_rows = rows;
+  if (rows >= 1024 && !side && n_tiles > 1) {
+    // Reuse the int8 rows and their FP32 scales across column tiles. Reserve three eighths of L2 for weights,
+    // output and concurrent traffic. Power-of-two bands keep the common aligned passes full.
+    const size_t bytes_per_tile = BM * (size_t(K) + size_t(K / 32) * sizeof(float));
+    const size_t cache_tiles = (device_l2_cache_bytes() / 8 * 5) / bytes_per_tile;
+    int band_tiles = 1;
+    while (size_t(band_tiles) <= cache_tiles / 2) band_tiles *= 2;
+    if (cache_tiles && band_tiles < m_tiles && int64_t(band_tiles) * n_tiles >= slots)
+      band_rows = band_tiles * BM;
+  }
+  // Reuse the original kernel image for every band to keep its register allocation and occupancy. The band
+  // starts on a tile boundary, and its output and staged inputs are disjoint from the other bands'.
+  const auto tables = block_tables();
+  for (int first = 0; first < rows;) {
+    const int count = std::min(band_rows, rows - first);
+    const dim3 grid(ceil_div(count, BM), n_tiles, side ? runs : 1);
+    k_gemm_blocks_q8<F, BN, QK, BM><<<grid, 4 * BN, sizeof(S), L.st>>>(
+        tables, reinterpret_cast<const uint8_t*>(sc.q8) + size_t(first) * K, sc.q8_scale + size_t(first) * (K / 32),
+        W.data, W.scales, W.rows, K, y + size_t(first) * ldy, ldy, count, int(accumulate), runs, parts, sc.q8_count);
+    first += count;
+  }
 }
 
 template <class F>
