@@ -40,11 +40,11 @@ double accum_gqa_pairs_gpu_only(int64_t p, int64_t r, int64_t sw) noexcept {
 }
 
 bool eval_fused_fast_profile(const FusedFastProfile& fast, const TimeSource& ts, int cpu_threads,
-                             const WorkKey& key, const BakedState& baked, double& pass_ms_out,
+                             const WorkKey& key, SessionKvState session_kv, const BakedState& baked, double& pass_ms_out,
                              double& noise_ms_out, bool& proven_out) noexcept {
   if (!fast.valid || key.requests.empty()) return false;
   for (const auto& req : key.requests) {
-    if (req.rows <= 0 || req.context_length < 0) return false;
+    if (req.rows <= 0 || session_kv.get(req.session).filled < 0) return false;
   }
   double total_ms = fast.fixed_ms;
   double total_noise = fast.fixed_noise_ms;
@@ -54,8 +54,9 @@ bool eval_fused_fast_profile(const FusedFastProfile& fast, const TimeSource& ts,
   for (const auto& term : fast.attn_terms) {
     double gpu_pairs = 0.0;
     for (const auto& req : key.requests) {
-      if (req.context_length + int64_t(req.rows) > int64_t(term.min_dev_pos)) return false;
-      gpu_pairs += accum_gqa_pairs_gpu_only(req.context_length, req.rows, term.sliding_window);
+      const int64_t filled = session_kv.get(req.session).filled;
+      if (filled > int64_t(term.min_dev_pos) - req.rows) return false;
+      gpu_pairs += accum_gqa_pairs_gpu_only(filled, req.rows, term.sliding_window);
     }
     const double axis = gpu_pairs * term.flops_per_pair;
     const StageBound sb =
@@ -102,11 +103,12 @@ void build_fused_candidate_cache(const BakedState& baked, const PassPricer& bp, 
   if (min_pos_dev == std::numeric_limits<int>::max()) min_pos_dev = 0;
 
   std::vector<interfaces::LayerWork> lw_0, lw_hi;
-  RequestShape req_0{0, r, 0};
-  PassShape ps_0{0, r, WorkPhase::decode, 0, std::span<const RequestShape>(&req_0, 1)};
+  RequestShape req{r, 0};
+  PassShape ps_0{0, r, WorkPhase::decode, 0, std::span<const RequestShape>(&req, 1)};
   const int hi_ctx = std::max(0, min_pos_dev - r);
-  RequestShape req_hi{hi_ctx, r, 0};
-  PassShape ps_hi{0, r, WorkPhase::decode, 0, std::span<const RequestShape>(&req_hi, 1)};
+  const SessionKv hi_kv[] = {{0, hi_ctx}};
+  PassShape ps_hi{0, r, WorkPhase::decode, 0, std::span<const RequestShape>(&req, 1)};
+  ps_hi.session_kv = {hi_kv};
   if (!bp.build_single_pass_work(entry.plan, ps_0, qc, lw_0, nullptr, nullptr)) return;
   if (!bp.build_single_pass_work(entry.plan, ps_hi, qc, lw_hi, nullptr, nullptr)) return;
   for (const auto& lw : lw_0) max_stages_out = std::max(max_stages_out, lw.stages.size());
@@ -199,13 +201,14 @@ void build_fused_candidate_cache(const BakedState& baked, const PassPricer& bp, 
   ver_sc.reserve(1, size_t(n_layers), 0, std::max<size_t>(16, max_stages_out), 1);
   std::vector<PassShape> ver_pbuf;
   for (int test_ctx : {0, hi_ctx}) {
-    RequestShape rq{test_ctx, r, 0};
+    RequestShape rq{r, 0};
+    const SessionKv test_kv[] = {{0, test_ctx}};
     WorkKey wk = make_work_key(std::span<const RequestShape>(&rq, 1));
-    const UnitPriceBreakdown ref = price_detailed(baked, entry.plan, wk, bp, bm, baked.split_rules, false, qc,
+    const UnitPriceBreakdown ref = price_detailed(baked, entry.plan, wk, {test_kv}, bp, bm, baked.split_rules, false, qc,
                                                   &ver_sc, &ver_pbuf, &entry.move, layer_inputs, &entry.placement_id);
     double f_pass = 0.0, f_noise = 0.0;
     bool f_prov = false;
-    if (!ref.total.ok || !eval_fused_fast_profile(fp, bp.time_source(), baked.cpu_threads, wk, baked, f_pass, f_noise,
+    if (!ref.total.ok || !eval_fused_fast_profile(fp, bp.time_source(), baked.cpu_threads, wk, {test_kv}, baked, f_pass, f_noise,
                                                   f_prov) ||
         f_prov != ref.total.proven || std::fabs(f_pass - ref.pass_ms) > 1e-9 * std::max(1.0, ref.pass_ms)) {
       return;
@@ -1225,7 +1228,7 @@ PickedPlan make_picked_plan(const PlanPrices& prices, const OffloadPlan* plan_pt
   return out;
 }
 
-PickedPlan pick_fused_decode_plan(const PlanPrices& prices, const WorkKey& key, PickScratch& scratch) {
+PickedPlan pick_fused_decode_plan(const PlanPrices& prices, const WorkKey& key, PickScratch& scratch, SessionKvState session_kv) {
   if (!prices.valid) return PickedPlan{nullptr, NoPlanReason::no_table, OptimalityStatus::none};
   if (key.kind != BatchKind::fused_decode) {
     return PickedPlan{nullptr, NoPlanReason::wrong_batch_kind, OptimalityStatus::none};
@@ -1239,10 +1242,11 @@ PickedPlan pick_fused_decode_plan(const PlanPrices& prices, const WorkKey& key, 
   int sum_r = 0;
   for (const auto& req : key.requests) {
     if (req.rows <= 0) return PickedPlan{nullptr, NoPlanReason::rows_out_of_range, OptimalityStatus::none};
-    if (req.context_length < 0 || req.context_length + int64_t(req.rows) > int64_t(prices.domain.ctx_max)) {
+    const auto kv = session_kv.get(req.session);
+    if (kv.filled < 0 || kv.filled > int64_t(prices.domain.ctx_max) - req.rows) {
       return PickedPlan{nullptr, NoPlanReason::context_out_of_range, OptimalityStatus::none};
     }
-    if (!prices.baked.has_session_kv_layout(req.session)) {
+    if (!prices.baked.has_session_kv_layout(kv.layout_index.value_or(req.session))) {
       return PickedPlan{nullptr, NoPlanReason::no_table, OptimalityStatus::none};
     }
     sum_r += req.rows;
@@ -1290,7 +1294,7 @@ PickedPlan pick_fused_decode_plan(const PlanPrices& prices, const WorkKey& key, 
     double f_pass_ms = 0.0, f_noise_ms = 0.0;
     bool f_proven = false;
     if (!prices.domain.plain_mode && entry.fast.valid &&
-        eval_fused_fast_profile(entry.fast, pricer.time_source(), baked.cpu_threads, key, baked, f_pass_ms, f_noise_ms,
+        eval_fused_fast_profile(entry.fast, pricer.time_source(), baked.cpu_threads, key, session_kv, baked, f_pass_ms, f_noise_ms,
                                 f_proven)) {
       any_used_compiled = true;
       ev.move_out_ms = entry.move.move_out_ms;
@@ -1337,6 +1341,7 @@ PickedPlan pick_fused_decode_plan(const PlanPrices& prices, const WorkKey& key, 
     fp.phase = WorkPhase::decode;
     fp.group_id = 0;
     fp.requests = key.requests;
+    fp.session_kv = session_kv;
     const std::span<const PassShape> pspan(&fp, 1);
     const PricedTime pt = pricer.passes_time(entry.plan, pspan, nullptr, qc, &scratch.pricing, pre_in,
                                              &entry.placement_id, &entry.class_cache);
@@ -1739,7 +1744,7 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
     const uint64_t sample_sess = 0;
     std::vector<PassShape> pbuf;
     for (int r = 1; r <= max_r; ++r) {
-      RequestShape rq{0, r, sample_sess};
+      RequestShape rq{r, sample_sess};
       WorkKey wk = make_work_key(std::span<const RequestShape>(&rq, 1));
       auto check_list = [&](const std::vector<FusedCandidateEntry>& list) {
         for (const auto& entry : list) {
@@ -1747,7 +1752,7 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
           const PlanTrafficOverlay* qp =
               out.has_overlays ? &out.overlays[size_t(entry.source_candidate_index)] : nullptr;
           const UnitPriceBreakdown b = price_detailed(
-              out.baked, entry.plan, wk, bp, bm, out.baked.split_rules, false, qp, &probe_sc, &pbuf, &entry.move,
+              out.baked, entry.plan, wk, {}, bp, bm, out.baked.split_rules, false, qp, &probe_sc, &pbuf, &entry.move,
               out.raw_layer_inputs[size_t(entry.source_candidate_index)], &entry.placement_id);
           if (b.total.ok && b.total.proven) {
             any_priceable = true;
@@ -2031,8 +2036,9 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
   std::string sample_missing;
   auto check_key = [&](int c, int r) -> bool {
     if (r < 1 || r > domain.rows_max || c < 0 || c + r > domain.ctx_max) return true;
-    const WorkKey wk = make_single_key(r, c);
-    const PickedPlan p = pick_offload_plan(out, wk, verify_sc);
+    const WorkKey wk = make_single_key(r);
+    const SessionKv kv[] = {{0, c}};
+    const PickedPlan p = pick_offload_plan(out, wk, verify_sc, {kv});
     if (p.plan != nullptr) return true;
     for (const auto& ev : verify_sc.evaluated) {
       if (!ev.missing.empty() && sample_missing.empty()) sample_missing = ev.missing;
@@ -2081,7 +2087,7 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
 }
 
 PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const SplitInput& split_input,
-                             PickScratch& scratch) {
+                             PickScratch& scratch, SessionKvState session_kv) {
   scratch.evaluated.clear();
   scratch.priced_candidates.clear();
   scratch.split_cache_used = 0;
@@ -2110,21 +2116,22 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
     return PickedPlan{nullptr, NoPlanReason::wrong_batch_kind, OptimalityStatus::none};
   }
   if (prices.domain.kind == BatchKind::fused_decode) {
-    return pick_fused_decode_plan(prices, key, scratch);
+    return pick_fused_decode_plan(prices, key, scratch, session_kv);
   }
 
   // Exact single-request domain validation (zero clamping, zero fallback).
   if (key.rows < 1 || key.rows > prices.domain.rows_max) {
     return PickedPlan{nullptr, NoPlanReason::rows_out_of_range, OptimalityStatus::none};
   }
-  if (key.context_length < 0 || key.context_length + int64_t(key.rows) > int64_t(prices.domain.ctx_max)) {
+  const int64_t filled = session_kv.get(key.session).filled;
+  if (filled < 0 || filled > int64_t(prices.domain.ctx_max) - key.rows) {
     return PickedPlan{nullptr, NoPlanReason::context_out_of_range, OptimalityStatus::none};
   }
   if (prices.merged_candidates.empty() || !prices.lookup_pricer.has_value() || !prices.lookup_chooser) {
     return PickedPlan{nullptr, NoPlanReason::no_table, OptimalityStatus::none};
   }
 
-  const int c_pos = int(key.context_length);
+  const int c_pos = int(filled);
   const int r_rows = key.rows;
   const bool plain_mode = prices.domain.plain_mode;
   const bool compile_decode = !plain_mode || prices.domain.compile_hot_decode;
@@ -2164,7 +2171,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
     const size_t idx = scratch.split_cache_used++;
     auto& slot = scratch.split_cache[idx];
     slot.plan_width = plan_width;
-    split_passes_compressed_into(key, plan_width, split_input, slot.split);
+    split_passes_compressed_into(key, plan_width, split_input, slot.split, session_kv);
     return idx;
   };
   auto split_runs_equal = [](const CompressedSplit& a, const CompressedSplit& b, bool check_full) {

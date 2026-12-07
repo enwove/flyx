@@ -10,13 +10,13 @@
 namespace flyx::plan {
 
 UnitPriceBreakdown price_detailed(const BakedState& baked, const OffloadPlan& plan, const WorkKey& key,
-                                  const PassPricer& pricer, const MoveCost& moves, const PassRules& rules,
+                                  SessionKvState session_kv, const PassPricer& pricer, const MoveCost& moves, const PassRules& rules,
                                   bool collect_bounds, const PlanTrafficOverlay* quote, PassPricerScratch* scratch,
                                   std::vector<PassShape>* pass_buf, const PrecomputedMove* precomputed_move,
                                   std::span<const interfaces::LayerPlacementInput> precomputed_inputs,
                                   const std::string* precomputed_pkey) {
   UnitPriceBreakdown out;
-  if (key.rows <= 0 || (key.kind == BatchKind::single && key.context_length < 0) ||
+  if (key.rows <= 0 || (key.kind == BatchKind::single && session_kv.get(key.session).filled < 0) ||
       (key.kind == BatchKind::fused_decode && key.requests.empty())) {
     out.total.missing = "unmeasured scope: price needs positive rows and valid context/requests";
     return out;
@@ -56,7 +56,7 @@ UnitPriceBreakdown price_detailed(const BakedState& baked, const OffloadPlan& pl
 
   PassList local_passes;
   std::vector<PassShape>& passes_vec = pass_buf ? *pass_buf : local_passes.passes;
-  split_passes_into(key, plan, rules, passes_vec);
+  split_passes_into(key, plan, rules, passes_vec, session_kv);
   if (passes_vec.empty()) {
     out.total.missing =
         key.kind == BatchKind::fused_decode
@@ -96,11 +96,12 @@ UnitPriceBreakdown price_detailed(const BakedState& baked, const OffloadPlan& pl
 
 PricedTime price(const BakedState& baked, const OffloadPlan& plan, int context_pos, int rows,
                 const PassPricer& pricer, const MoveCost& moves, const PassRules& rules) {
-  return price_detailed(baked, plan, make_single_key(rows, context_pos), pricer, moves, rules, false).total;
+  const SessionKv kv[] = {{0, context_pos}};
+  return price_detailed(baked, plan, make_single_key(rows), {kv}, pricer, moves, rules, false).total;
 }
 
 PricedTime price_fused(const BakedState& baked, const OffloadPlan& plan,
-                       std::span<const RequestShape> requests, const PassPricer& pricer,
+                       std::span<const RequestShape> requests, SessionKvState session_kv, const PassPricer& pricer,
                        const MoveCost& moves, const PassRules& rules) {
   if (requests.empty()) {
     PricedTime out;
@@ -108,14 +109,14 @@ PricedTime price_fused(const BakedState& baked, const OffloadPlan& plan,
     return out;
   }
   for (const auto& req : requests) {
-    if (req.rows <= 0 || req.context_length < 0) {
+    if (req.rows <= 0 || session_kv.get(req.session).filled < 0) {
       PricedTime out;
       out.missing = "unmeasured scope: fused request needs positive rows and non-negative context";
       return out;
     }
   }
   const WorkKey key = make_work_key(BatchKind::fused_decode, requests);
-  return price_detailed(baked, plan, key, pricer, moves, rules, false).total;
+  return price_detailed(baked, plan, key, session_kv, pricer, moves, rules, false).total;
 }
 
 bool price_independent_transfers(const PlanTrafficOverlay* quote, std::span<const PassShape> passes, BatchKind kind,

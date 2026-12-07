@@ -171,8 +171,8 @@ KV boundaries (`kv_device_positions`) live in `BakedState::residency`
 (`LayerResidency`).
 
 Unit pricing (`price` / `price_detailed` in `core/plan/price.h`) prices one unit
-for a `WorkKey` (`BatchKind` + `rows` + `context_length` for `single`, or
-`std::span<const RequestShape>` for `fused_decode`) via
+for a `WorkKey` (rows and session for `single`, or a `std::span<const RequestShape>` for `fused_decode`)
+with the filled KV lengths from `PlanState` via
 `split_passes` + `PassPricer::passes_time` + `MoveCost::ms` around the unit's
 complete pass list, including hot resident expert GEMMs (`r * top_k - T`) and
 cold non-resident expert work (`D, T`).
@@ -478,7 +478,7 @@ Types are `CamelCase`; fields, functions, and files are `snake_case`. No
 | `BakedState` | State baked into a `PlanPrices` build (`residency`, `session_kv_layouts`, versions, `cpu_threads`, `drafter_config`, `split_rules`, `layer_static`, `layer_upload_quotes`, `move_bytes`, `cached_graph_plans`) |
 | `LayerResidency` | Per-layer residency (`dense_on_device`, `resident_experts`, `kv_device_positions`) |
 | `BatchKind` (`single` / `fused_decode`) | Discrete batch kind on `WorkKey`, `MeasurementSeries`, `TimeSource`, `PassPricer`, and `PlanPrices` |
-| `WorkKey` / `RequestShape` / `SplitInput` | Unit lookup key (`kind`, `rows`, `context_length` for `single`, `std::span<const RequestShape>` for `fused_decode`) and caller-supplied pass-split rules + message cuts |
+| `WorkKey` / `RequestShape` / `SplitInput` | Unit lookup key (`kind`, `rows`, `session` for `single`, `std::span<const RequestShape>` for `fused_decode`) and caller-supplied pass-split rules plus message cuts |
 | `CandidateSource` / `QuotedCandidate` | Enumerates unit candidates (`OffloadPlan`, `fits`, `evict_bytes`, `reload_bytes`, return move quotes, per-layer `LayerTrafficOverlay`) from `BakedState` and `MemoryTable` |
 | `PassRules` / `PassShape` / `PassList` / `PassStep` | Hard pass-splitting rules, branch points, and outputs shared by `split_passes` / `next_prefill_pass` between pricing and executor |
 | `PassPricer` / `PricedTime` / `MoveCost` | Pure unit pass-list and residency-move pricers (`passes_time`, `pass_time`, `ms`, `proven`) |
@@ -1100,8 +1100,8 @@ Rules for pricing it:
    table or part of the same plan. Its memory is in L2.
 8. Several requests in one pass (`BatchKind::fused_decode`). There is no table
    and no `(R, A)` summary key: `WorkKey` carries `std::span<const RequestShape>`
-   (each request's `context_length`, `rows`, and `session`, whose per-layer KV
-   split comes from the baked state). A fused launch runs all `R` rows in one
+   (each request's `rows` and `session`). Filled KV lengths and per-layer layouts
+   come from the state. A fused launch runs all `R` rows in one
    pass (never split; narrower candidates are excluded; `R > FLYX_MAX_ROWS`
    refuses with `NoPlanReason::launch_too_wide`). Candidates are the stay cold
    paths (at most 3) plus any move candidate whose round-trip move cost alone is

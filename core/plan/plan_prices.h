@@ -476,9 +476,9 @@ struct PickScratch {
 };
 
 // Build domain:
-// - single: (context_length c, rows r) with 1 <= r <= rows_max and c + r <= ctx_max
+// - single: (filled KV c, rows r) with 1 <= r <= rows_max and c + r <= ctx_max
 // - fused_decode: 1 <= R <= min(rows_max, FLYX_MAX_ROWS) and each request has
-//   req.context_length + req.rows <= ctx_max.
+//   the session's filled KV plus req.rows must fit ctx_max.
 struct PlanDomain {
   BatchKind kind = BatchKind::single;
   int rows_max = 1;
@@ -659,13 +659,14 @@ struct PlanPrices {
 //   tails, and exact group scheduling for layer_by_layer / coupled programs.
 // - Zero allocation when `scratch` was initialized with `prices.init_scratch`.
 PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const SplitInput& split_input,
-                             PickScratch& scratch);
+                             PickScratch& scratch, SessionKvState session_kv = {});
 
 // Convenience overload using SplitInput{prices.baked.split_rules} (no cuts).
-inline PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, PickScratch& scratch) {
+inline PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, PickScratch& scratch,
+                                    SessionKvState session_kv = {}) {
   SplitInput input;
   input.rules = prices.baked.split_rules;
-  return pick_offload_plan(prices, key, input, scratch);
+  return pick_offload_plan(prices, key, input, scratch, session_kv);
 }
 
 }  // namespace flyx::plan

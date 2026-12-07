@@ -757,7 +757,9 @@ void test_qwen38_64_layer_walkthrough() {
 
   // Unit 1: 1-row greedy decode
   {
-    WorkKey k1{BatchKind::single, 1, 100, {}};
+    const WorkKey k1 = make_single_key(1, 7);
+    const SessionKv kv[] = {{7, 100}};
+    state.session_kv = {kv};
     SplitInput split;
     const PickedPlan p1 = planner.pick_offload_plan(facts, state, k1, split, sc);
     check(p1.plan != nullptr && p1.plan->rows_per_pass == 1,
@@ -765,6 +767,20 @@ void test_qwen38_64_layer_walkthrough() {
               std::to_string(p1.plan ? p1.plan->rows_per_pass : -1) + ", miss=" + planner.last_missing_detail() + ")");
     check(!sc.generated_layouts.empty() && sc.generated_layouts[0].priced_whole_graph,
           "Qwen3.8 1-row decode labels whole_graph");
+    state.session_kv = {};
+  }
+
+  // Append 16K rows at the filled position of session 7.
+  {
+    const WorkKey key = make_single_key(16384, 7);
+    const SessionKv kv[] = {{7, 16384}};
+    state.session_kv = {kv};
+    SplitInput split;
+    const PickedPlan appended = planner.pick_offload_plan(facts, state, key, split, sc);
+    check(appended.plan && sc.winner_split.valid && sc.winner_split.total_rows == 16384 &&
+              !sc.winner_split.runs.empty() && sc.winner_split.runs.front().start_context == 16384,
+          "Qwen3.8 appends 16K rows at session KV position 16K");
+    state.session_kv = {};
   }
 
   // Unit 2: 32K prefill at ctx=0 (executable sticks to <=16384 to preserve S, optimal sheds layers at w=32768)

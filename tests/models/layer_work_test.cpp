@@ -1284,12 +1284,9 @@ int main() {
       sp.sync_ms = {0.0, plan::TimeCountedBy::measurement, 4, "sync", false};
       sp.graph_capture_ms = {0.5, plan::TimeCountedBy::measurement, 4, "graph", false};
 
-      const plan::RequestShape reqs[2] = {{0, 1, 0}, {20, 2, 1}};
-      plan::WorkKey fk;
-      fk.kind = plan::BatchKind::fused_decode;
-      fk.rows = 3;
-      fk.context_length = 20;
-      fk.requests = std::span<const plan::RequestShape>(reqs, 2);
+      const plan::RequestShape reqs[] = {{1, 0}, {2, 1}};
+      const plan::SessionKv kv[] = {{0, 0}, {1, 20}};
+      const auto fk = plan::make_work_key(reqs);
 
       plan::PlanDomain dom;
       dom.kind = plan::BatchKind::fused_decode;
@@ -1307,7 +1304,7 @@ int main() {
       check(pt_nomirror.has_value(), "formal-quote mixed fused KV: PlanPrices built without mirror (" + missing + ")");
       if (pt_nomirror) {
         pt_nomirror->init_scratch(sc);
-        const auto pick_nomirror = plan::pick_offload_plan(*pt_nomirror, fk, sc);
+        const auto pick_nomirror = plan::pick_offload_plan(*pt_nomirror, fk, sc, {kv});
         check(pick_nomirror.plan != nullptr && std::fabs(sc.picked_total_ms - 128.0) < 1e-3,
               "formal-quote fused path bills 128 B host D2H (not 192 B) even with layer write_kv_to_host=true (plan=" +
                   std::string(pick_nomirror.plan ? "ok" : "null") + " reason=" +
@@ -1324,7 +1321,7 @@ int main() {
       check(pt_mirror.has_value(), "formal-quote mixed fused KV: PlanPrices built with hosted copy (" + missing + ")");
       if (pt_mirror) {
         pt_mirror->init_scratch(sc);
-        const auto pick_mirror = plan::pick_offload_plan(*pt_mirror, fk, sc);
+        const auto pick_mirror = plan::pick_offload_plan(*pt_mirror, fk, sc, {kv});
         check(pick_mirror.plan != nullptr && std::fabs(sc.picked_total_ms - 144.0) < 1e-3,
               "formal-quote fused path bills 144 B host D2H (16 B copy + 128 B primary) while keeping primary GPU write (" +
                   std::string(pick_mirror.plan ? "ok" : "null") + " reason=" +
@@ -1337,7 +1334,7 @@ int main() {
       const auto pt_missing_copy = plan::PlanPrices::build(dom, quoted, pricer_missing_copy, moves, plan::choose, &missing);
       if (pt_missing_copy) {
         pt_missing_copy->init_scratch(sc);
-        const auto pick_missing = plan::pick_offload_plan(*pt_missing_copy, fk, sc);
+        const auto pick_missing = plan::pick_offload_plan(*pt_missing_copy, fk, sc, {kv});
         check(pick_missing.plan == nullptr,
               "formal-quote fused path refuses when session_kv_mirror_to_host=true lacks host_copy_bytes_per_pos");
       } else {

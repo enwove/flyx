@@ -351,7 +351,7 @@ std::shared_ptr<const plan::PlanPrices> PlanPricesManager::current_prices(plan::
 
 PlanPricesManager::PickUnitResult PlanPricesManager::lookup_unit(const plan::WorkKey& key,
                                                                  const plan::SplitInput& split_input,
-                                                                 plan::PickScratch& scratch) const noexcept {
+                                                                 plan::PickScratch& scratch, plan::SessionKvState session_kv) const noexcept {
   const auto t0 = std::chrono::steady_clock::now();
   PickUnitResult out;
   out.snapshot = snapshot_.load(std::memory_order_acquire);
@@ -361,7 +361,7 @@ PlanPricesManager::PickUnitResult PlanPricesManager::lookup_unit(const plan::Wor
   if (!out.prices || !out.prices->valid) {
     out.picked = plan::PickedPlan{nullptr, plan::NoPlanReason::no_table};
   } else {
-    out.picked = plan::pick_offload_plan(*out.prices, key, split_input, scratch);
+    out.picked = plan::pick_offload_plan(*out.prices, key, split_input, scratch, session_kv);
   }
   const auto t1 = std::chrono::steady_clock::now();
   out.lookup_ns = std::chrono::duration<double, std::nano>(t1 - t0).count();
@@ -372,7 +372,7 @@ PlanPricesManager::PickUnitResult PlanPricesManager::lookup_unit(const plan::Wor
 PlanPricesManager::PickUnitResult PlanPricesManager::lookup_unit(const plan::WorkKey& key,
                                                                  plan::PickScratch& scratch,
                                                                  bool decode_round,
-                                                                 bool plain_decode_graph) const noexcept {
+                                                                 bool plain_decode_graph, plan::SessionKvState session_kv) const noexcept {
   const auto t0 = std::chrono::steady_clock::now();
   PickUnitResult out;
   out.snapshot = snapshot_.load(std::memory_order_acquire);
@@ -387,9 +387,9 @@ PlanPricesManager::PickUnitResult PlanPricesManager::lookup_unit(const plan::Wor
       input.rules = out.prices->baked.split_rules;
       input.decode_round = true;
       input.plain_decode_graph = plain_decode_graph;
-      out.picked = plan::pick_offload_plan(*out.prices, key, input, scratch);
+      out.picked = plan::pick_offload_plan(*out.prices, key, input, scratch, session_kv);
     } else {
-      out.picked = plan::pick_offload_plan(*out.prices, key, scratch);
+      out.picked = plan::pick_offload_plan(*out.prices, key, scratch, session_kv);
     }
   }
   const auto t1 = std::chrono::steady_clock::now();

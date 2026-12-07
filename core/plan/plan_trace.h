@@ -37,7 +37,8 @@ std::string format_prices_built_trace(const PlanPrices& prices, double build_ms)
 // plan picked and certified vs cheapest-priceable status, price parts, winner
 // critical path exposed vs hidden transfers, join stats, and lookup time.
 std::string format_lookup_trace(const PlanPrices& prices, const WorkKey& key, const SplitInput& split_input,
-                                const PickedPlan& picked, const PickScratch& scratch, double lookup_us);
+                                const PickedPlan& picked, const PickScratch& scratch, double lookup_us,
+                                SessionKvState session_kv = {});
 
 // Refusal record: what refused, exact missing scopes, and which records it
 // invalidated (caller-supplied strings).

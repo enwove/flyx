@@ -107,22 +107,24 @@ bool copy_fused_requests(const BakedState& baked, int layer, const PassShape& sh
   dst.fused_request_count = n;
   for (int i = 0; i < n; ++i) {
     const RequestShape& req = shape.requests[size_t(i)];
-    const std::optional<int> dev_pos = baked.session_kv_device_positions(req.session, layer);
+    const auto kv = shape.session_kv.get(req.session);
+    const uint64_t layout = kv.layout_index.value_or(req.session);
+    const std::optional<int> dev_pos = baked.session_kv_device_positions(layout, layer);
     if (!dev_pos.has_value()) {
       if (err) {
         *err = "unknown session " + std::to_string(req.session) + " KV layout for layer " + std::to_string(layer);
       }
       return false;
     }
-    const bool mirror = baked.session_kv_mirrors_to_host(req.session, layer);
-    double copy_bpp = baked.session_kv_host_copy_width(req.session, layer);
+    const bool mirror = baked.session_kv_mirrors_to_host(layout, layer);
+    double copy_bpp = baked.session_kv_host_copy_width(layout, layer);
     if (!(copy_bpp > 0.0) && overlay_copy_bpp > 0.0) {
       copy_bpp = overlay_copy_bpp;
     }
     if (!(copy_bpp > 0.0) && layer >= 0 && size_t(layer) < baked.layer_static.size()) {
       copy_bpp = baked.layer_static[size_t(layer)].host_kv_copy_bytes_per_pos;
     }
-    dst.fused_requests[size_t(i)] = {req.context_length, req.rows, *dev_pos, mirror, copy_bpp};
+    dst.fused_requests[size_t(i)] = {kv.filled, req.rows, *dev_pos, mirror, copy_bpp};
   }
   return true;
 }

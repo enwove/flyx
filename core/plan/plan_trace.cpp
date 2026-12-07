@@ -268,17 +268,18 @@ std::string format_prices_built_trace(const PlanPrices& prices, double build_ms)
 }
 
 std::string format_lookup_trace(const PlanPrices& prices, const WorkKey& key, const SplitInput& split_input,
-                                const PickedPlan& picked, const PickScratch& scratch, double lookup_us) {
+                                const PickedPlan& picked, const PickScratch& scratch, double lookup_us, SessionKvState session_kv) {
   (void)prices;
   std::string j = "{\"type\":\"lookup\"";
   j += ",\"kind\":\"" + std::string(key.kind == BatchKind::single ? "single" : "fused_decode") + "\"";
   j += ",\"work_key\":{\"rows\":" + std::to_string(key.rows) +
-       ",\"context_length\":" + std::to_string(key.context_length);
+       ",\"context_length\":" + std::to_string(key.kind == BatchKind::single ? session_kv.get(key.session).filled : 0);
+  if (key.kind == BatchKind::single) j += ",\"session\":" + std::to_string(key.session);
   if (!key.requests.empty()) {
     j += ",\"requests\":[";
     for (size_t i = 0; i < key.requests.size(); ++i) {
       if (i) j += ",";
-      j += "{\"context\":" + std::to_string(key.requests[i].context_length) +
+      j += "{\"context\":" + std::to_string(session_kv.get(key.requests[i].session).filled) +
            ",\"rows\":" + std::to_string(key.requests[i].rows) +
            ",\"session\":" + std::to_string(key.requests[i].session) + "}";
     }

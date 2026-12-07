@@ -145,6 +145,10 @@ void add_linear_gpu_series(SpeedTable& st, const std::string& kernel, const inte
 // Splits each candidate with next_prefill_pass directly (NO compressed fast-forward,
 // NO PlanPrices shortcuts, NO pruning), prices every candidate with price_detailed /
 // passes_time + MoveCost, and returns the exact cheapest price and canonical winner.
+std::array<SessionKv, 1> kv_at(int64_t filled) {
+  return {SessionKv{0, filled}};
+}
+
 struct ExhaustiveResult {
   int winner_idx = -1;
   double winner_ms = 0.0;
@@ -155,7 +159,7 @@ struct ExhaustiveResult {
 
 ExhaustiveResult exhaustive_reference_pick(
     const BakedState& baked, const std::vector<OffloadPlan>& plans, const WorkKey& key,
-    const SplitInput& split_in, const PassPricer& pricer, const MoveCost& moves) {
+    const SplitInput& split_in, const PassPricer& pricer, const MoveCost& moves, SessionKvState session_kv) {
   ExhaustiveResult out;
   out.cand_ms.assign(plans.size(), 0.0);
   out.cand_ok.assign(plans.size(), false);
@@ -177,9 +181,10 @@ ExhaustiveResult exhaustive_reference_pick(
       p.rows = key.rows;
       p.phase = WorkPhase::decode;
       p.requests = key.requests;
+      p.session_kv = session_kv;
       passes.push_back(p);
     } else {
-      int pos = int(key.context_length);
+      int pos = int(session_kv.get(key.session).filled);
       const int end_span = pos + key.rows;
       int group_id = 0;
       size_t ci = 0;
@@ -225,11 +230,11 @@ ExhaustiveResult exhaustive_reference_pick(
 
 void verify_matches_exhaustive(const PlanPrices& prices, const std::vector<OffloadPlan>& plans,
                                const WorkKey& key, const SplitInput& split_in, const PassPricer& pricer,
-                               const MoveCost& moves, const std::string& label) {
+                               const MoveCost& moves, const std::string& label, SessionKvState session_kv = {}) {
   PickScratch sc;
   prices.init_scratch(sc);
-  const PickedPlan got = pick_offload_plan(prices, key, split_in, sc);
-  const ExhaustiveResult ref = exhaustive_reference_pick(prices.baked, plans, key, split_in, pricer, moves);
+  const PickedPlan got = pick_offload_plan(prices, key, split_in, sc, session_kv);
+  const ExhaustiveResult ref = exhaustive_reference_pick(prices.baked, plans, key, split_in, pricer, moves, session_kv);
   if (ref.winner_idx < 0) {
     check(got.plan == nullptr, label + ": expected refusal when exhaustive has no winner");
     return;
@@ -315,10 +320,10 @@ void test_ceil_oscillation_2_vs_3() {
     const int expected_w = (c2 <= c3) ? 2 : 3;  // tie goes to canonical order (plan 0 -> w=2)
     PickScratch sc;
     prices->init_scratch(sc);
-    const PickedPlan p = pick_offload_plan(*prices, make_single_key(r, 0), si, sc);
+    const PickedPlan p = pick_offload_plan(*prices, make_single_key(r), si, sc);
     check(p.plan != nullptr && p.plan->rows_per_pass == expected_w,
           "2*ceil(r/2) vs 3*ceil(r/3) at r=" + std::to_string(r) + " expects w=" + std::to_string(expected_w));
-    verify_matches_exhaustive(*prices, plans, make_single_key(r, 0), si, pricer, moves,
+    verify_matches_exhaustive(*prices, plans, make_single_key(r), si, pricer, moves,
                               "ceil-2v3-r" + std::to_string(r));
   }
 }
@@ -420,13 +425,13 @@ void test_interior_third_critical_path_and_tied_witnesses() {
     for (int p : {0, 1, 100, 101, 102, 120, 121, 139, 140, 141, 199, 200}) {
       PickScratch sc;
       prices->init_scratch(sc);
-      const PickedPlan pick = pick_offload_plan(*prices, make_single_key(1, p), si, sc);
+      const PickedPlan pick = pick_offload_plan(*prices, make_single_key(1), si, sc, {kv_at(p)});
       const double want = std::max({342.0 - double(p), 241.0, 101.0 + double(p)});
       check(pick.plan != nullptr && near(sc.picked_total_ms, want, 1e-5),
             "third-crit p=" + std::to_string(p) + " got=" + std::to_string(sc.picked_total_ms) +
                 " want=" + std::to_string(want));
-      verify_matches_exhaustive(*prices, plans, make_single_key(1, p), si, pricer, moves,
-                                "third-crit-p" + std::to_string(p));
+      verify_matches_exhaustive(*prices, plans, make_single_key(1), si, pricer, moves,
+                                "third-crit-p" + std::to_string(p), {kv_at(p)});
     }
   }
 
@@ -465,8 +470,8 @@ void test_interior_third_critical_path_and_tied_witnesses() {
       SplitInput si;
       si.rules = baked.split_rules;
       for (int p : {0, 1, 2}) {
-        verify_matches_exhaustive(*p02, plans, make_single_key(1, p), si, pr02, mv02,
-                                  "third-02-p" + std::to_string(p));
+        verify_matches_exhaustive(*p02, plans, make_single_key(1), si, pr02, mv02,
+                                  "third-02-p" + std::to_string(p), {kv_at(p)});
       }
     }
   }
@@ -498,8 +503,8 @@ void test_interior_third_critical_path_and_tied_witnesses() {
       SplitInput si;
       si.rules = baked.split_rules;
       for (int p : {0, 5, 10, 20}) {
-        verify_matches_exhaustive(*ptie, plans, make_single_key(1, p), si, pr_tie, mv_tie,
-                                  "tied-p" + std::to_string(p));
+        verify_matches_exhaustive(*ptie, plans, make_single_key(1), si, pr_tie, mv_tie,
+                                  "tied-p" + std::to_string(p), {kv_at(p)});
       }
     }
   }
@@ -548,8 +553,8 @@ void test_fixed_path_nonlinear_leaf() {
   for (int c : {0, 3, 12}) {
     for (int r : {4, 16, 23, 40}) {
       if (c + r > 64) continue;
-      verify_matches_exhaustive(*prices, plans, make_single_key(r, c), si, pricer, moves,
-                                "nl-c" + std::to_string(c) + "-r" + std::to_string(r));
+      verify_matches_exhaustive(*prices, plans, make_single_key(r), si, pricer, moves,
+                                "nl-c" + std::to_string(c) + "-r" + std::to_string(r), {kv_at(c)});
     }
   }
 }
@@ -622,17 +627,17 @@ void test_context_boundary_tail31_and_charged_moves() {
   {
     PickScratch sc;
     prices->init_scratch(sc);
-    const PickedPlan pk = pick_offload_plan(*prices, make_single_key(1, 0), si, sc);
+    const PickedPlan pk = pick_offload_plan(*prices, make_single_key(1), si, sc);
     check(pk.plan != nullptr && plan_min_resident_experts(*pk.plan) == 8,
           "decode never moves when round-trip exceeds saving");
-    verify_matches_exhaustive(*prices, plans, make_single_key(1, 0), si, pricer, moves, "decode-r1");
+    verify_matches_exhaustive(*prices, plans, make_single_key(1), si, pricer, moves, "decode-r1");
   }
   // 31-row tail (r = 63 = 32 + 31, r = 95 = 64 + 31) and context-boundary crossings around c = 40..70!
   for (int c : {0, 40, 48, 63, 64}) {
     for (int r : {31, 63, 95, 255}) {
       if (c + r > 320) continue;
-      verify_matches_exhaustive(*prices, plans, make_single_key(r, c), si, pricer, moves,
-                                "ctx-c" + std::to_string(c) + "-r" + std::to_string(r));
+      verify_matches_exhaustive(*prices, plans, make_single_key(r), si, pricer, moves,
+                                "ctx-c" + std::to_string(c) + "-r" + std::to_string(r), {kv_at(c)});
     }
   }
   // Verify uncached graph_capture_ms drops once plan(0, 64) is added to cached_graph_plans!
@@ -710,20 +715,20 @@ void test_finite_slot_vertical_and_cross_group_release() {
   // Verify single-group (no cuts) and cross-group release (cut at position 16 splits into 2 groups!).
   SplitInput no_cuts;
   no_cuts.rules = baked.split_rules;
-  verify_matches_exhaustive(*prices, plans, make_single_key(24, 0), no_cuts, pricer, moves, "vertical-single-group");
+  verify_matches_exhaustive(*prices, plans, make_single_key(24), no_cuts, pricer, moves, "vertical-single-group");
 
   const int cuts_arr[1] = {16};
   SplitInput with_cut;
   with_cut.rules = baked.split_rules;
   with_cut.cuts = std::span<const int>(cuts_arr, 1);
-  verify_matches_exhaustive(*prices, plans, make_single_key(24, 0), with_cut, pricer, moves, "vertical-cross-group-cut");
+  verify_matches_exhaustive(*prices, plans, make_single_key(24), with_cut, pricer, moves, "vertical-cross-group-cut");
 
   // Confirm cross-group cut actually costs more for layer_by_layer than single-group (held upload charged per group!).
   PickScratch sc1, sc2;
   prices->init_scratch(sc1);
   prices->init_scratch(sc2);
-  (void)pick_offload_plan(*prices, make_single_key(24, 0), no_cuts, sc1);
-  (void)pick_offload_plan(*prices, make_single_key(24, 0), with_cut, sc2);
+  (void)pick_offload_plan(*prices, make_single_key(24), no_cuts, sc1);
+  (void)pick_offload_plan(*prices, make_single_key(24), with_cut, sc2);
   check(sc2.evaluated[1].total_ms > sc1.evaluated[1].total_ms,
         "cross-group cut drains and re-uploads held dense weights per group");
 
@@ -737,8 +742,8 @@ void test_finite_slot_vertical_and_cross_group_release() {
     PickScratch psc1, psc2;
     plain_prices->init_scratch(psc1);
     plain_prices->init_scratch(psc2);
-    const PickedPlan pp1 = pick_offload_plan(*plain_prices, make_single_key(24, 0), no_cuts, psc1);
-    const PickedPlan pp2 = pick_offload_plan(*plain_prices, make_single_key(24, 0), with_cut, psc2);
+    const PickedPlan pp1 = pick_offload_plan(*plain_prices, make_single_key(24), no_cuts, psc1);
+    const PickedPlan pp2 = pick_offload_plan(*plain_prices, make_single_key(24), with_cut, psc2);
     check(pp1.plan != nullptr && near(psc1.evaluated[1].total_ms, sc1.evaluated[1].total_ms, 1e-9),
           "plain layer_by_layer 1-group matches reference group scheduler");
     check(pp2.plan != nullptr && near(psc2.evaluated[1].total_ms, sc2.evaluated[1].total_ms, 1e-9),
@@ -846,8 +851,8 @@ void test_plain_whole_group_and_sampled_never_certified() {
       PickScratch sc1, sc2;
       prices->init_scratch(sc1);
       prices->init_scratch(sc2);
-      const PickedPlan pk1 = pick_offload_plan(*prices, make_single_key(24, 0), no_cuts, sc1);
-      const PickedPlan pk2 = pick_offload_plan(*prices, make_single_key(24, 0), with_cut, sc2);
+      const PickedPlan pk1 = pick_offload_plan(*prices, make_single_key(24), no_cuts, sc1);
+      const PickedPlan pk2 = pick_offload_plan(*prices, make_single_key(24), with_cut, sc2);
       check(pk1.plan != nullptr && pk1.plan->order == interfaces::PrefillOrder::layer_by_layer,
             "plain picks layer_by_layer over pass_by_pass");
       check(near(ref_g1.ms, 66.0, 1e-5) && near(sc1.evaluated[1].total_ms, 66.0, 1e-5),
@@ -895,7 +900,7 @@ void test_plain_whole_group_and_sampled_never_certified() {
     if (p_pbp) {
       PickScratch sc;
       p_pbp->init_scratch(sc);
-      const PickedPlan pk = pick_offload_plan(*p_pbp, make_single_key(160, 0), sc);  // 20 passes > 16
+      const PickedPlan pk = pick_offload_plan(*p_pbp, make_single_key(160), sc);  // 20 passes > 16
       check(pk.plan != nullptr && sc.picked_sampled, "plain >16 equal passes marks picked_sampled");
       check(pk.optimality == OptimalityStatus::cheapest_priceable &&
                 pk.optimality != OptimalityStatus::certified_minimum,
@@ -912,7 +917,7 @@ void test_plain_whole_group_and_sampled_never_certified() {
       SplitInput si{baked.split_rules, std::span<const int>(cuts), false};
       PickScratch sc;
       p_lbl->init_scratch(sc);
-      const PickedPlan pk = pick_offload_plan(*p_lbl, make_single_key(288, 0), si, sc);
+      const PickedPlan pk = pick_offload_plan(*p_lbl, make_single_key(288), si, sc);
       check(pk.plan != nullptr && sc.picked_sampled, "plain >16 equal whole groups marks picked_sampled");
       check(pk.optimality == OptimalityStatus::cheapest_priceable &&
                 pk.optimality != OptimalityStatus::certified_minimum,
@@ -975,20 +980,20 @@ void test_missing_non_anchor_tail() {
   {
     PickScratch sc;
     prices->init_scratch(sc);
-    const PickedPlan p = pick_offload_plan(*prices, make_single_key(8, 0), si, sc);
+    const PickedPlan p = pick_offload_plan(*prices, make_single_key(8), si, sc);
     check(p.plan != nullptr && p.plan->rows_per_pass == 8 && p.optimality == OptimalityStatus::certified_minimum,
           "r=8 has all candidates priceable -> certified_minimum");
-    verify_matches_exhaustive(*prices, plans, make_single_key(8, 0), si, pricer, moves, "tail-r8");
+    verify_matches_exhaustive(*prices, plans, make_single_key(8), si, pricer, moves, "tail-r8");
   }
   // At r=15 (= 8 + 7): w=8's 7-row tail falls below first healthy point (8.0) -> refuses ->
   // w=1 picked with OptimalityStatus::cheapest_priceable!
   {
     PickScratch sc;
     prices->init_scratch(sc);
-    const PickedPlan p = pick_offload_plan(*prices, make_single_key(15, 0), si, sc);
+    const PickedPlan p = pick_offload_plan(*prices, make_single_key(15), si, sc);
     check(p.plan != nullptr && p.plan->rows_per_pass == 1 && p.optimality == OptimalityStatus::cheapest_priceable,
           "r=15 missing 7-row tail -> w=1 picked as cheapest_priceable (not certified_minimum)");
-    verify_matches_exhaustive(*prices, plans, make_single_key(15, 0), si, pricer, moves, "tail-r15");
+    verify_matches_exhaustive(*prices, plans, make_single_key(15), si, pricer, moves, "tail-r15");
   }
 }
 
@@ -1035,8 +1040,8 @@ void test_fused_refusals_zero_alloc_merge_and_joins() {
     std::vector<PassShape> expanded;
     for (int c : {0, 2, 16, 20}) {
       for (int r : {1, 17, 33, 34, 65, 97, 128}) {
-        const WorkKey wk = make_single_key(r, c);
-        split_passes_compressed_into(wk, 32, si, cs);
+        const WorkKey wk = make_single_key(r);
+        split_passes_compressed_into(wk, 32, si, cs, {kv_at(c)});
         expand_compressed_split_into(cs, expanded);
         std::vector<PassShape> ref;
         int pos = c;
@@ -1095,27 +1100,27 @@ void test_fused_refusals_zero_alloc_merge_and_joins() {
       PickScratch sc;
       prices->init_scratch(sc);
       // Warm up once, then verify ZERO heap growth across repeated single-row and multi-pass lookups!
-      (void)pick_offload_plan(*prices, make_single_key(1, 0), sc);
-      (void)pick_offload_plan(*prices, make_single_key(64, 0), sc);
+      (void)pick_offload_plan(*prices, make_single_key(1), sc);
+      (void)pick_offload_plan(*prices, make_single_key(64), sc);
       const size_t before_bytes = sc.allocated_bytes();
       for (int i = 0; i < 100; ++i) {
-        const auto pk1 = pick_offload_plan(*prices, make_single_key(1, i % 60), sc);
-        const auto pk2 = pick_offload_plan(*prices, make_single_key(48, 0), sc);
+        const auto pk1 = pick_offload_plan(*prices, make_single_key(1), sc, {kv_at(i % 60)});
+        const auto pk2 = pick_offload_plan(*prices, make_single_key(48), sc);
         check(pk1.plan != nullptr && pk2.plan != nullptr, "steady lookup succeeds");
       }
       check(sc.allocated_bytes() == before_bytes, "zero allocation during steady-state lookups");
 
       // Refusals: wrong_batch_kind, rows_out_of_range, context_out_of_range, no_table.
-      RequestShape rq{0, 1, 0};
+      RequestShape rq{1, 0};
       check(pick_offload_plan(*prices, make_work_key(std::span<const RequestShape>(&rq, 1)), sc).no_plan ==
                 NoPlanReason::wrong_batch_kind,
             "wrong_batch_kind refuses");
-      check(pick_offload_plan(*prices, make_single_key(65, 0), sc).no_plan == NoPlanReason::rows_out_of_range,
+      check(pick_offload_plan(*prices, make_single_key(65), sc).no_plan == NoPlanReason::rows_out_of_range,
             "rows_out_of_range refuses");
-      check(pick_offload_plan(*prices, make_single_key(1, 128), sc).no_plan == NoPlanReason::context_out_of_range,
-            "context_out_of_range refuses");
+      check(pick_offload_plan(*prices, make_single_key(1), sc, {kv_at(128)}).no_plan ==
+                NoPlanReason::context_out_of_range, "context_out_of_range refuses");
       PlanPrices empty_prices;
-      check(pick_offload_plan(empty_prices, make_single_key(1, 0), sc).no_plan == NoPlanReason::no_table,
+      check(pick_offload_plan(empty_prices, make_single_key(1), sc).no_plan == NoPlanReason::no_table,
             "invalid PlanPrices returns no_table");
     }
   }
@@ -1179,22 +1184,22 @@ void test_fused_refusals_zero_alloc_merge_and_joins() {
       prices->init_scratch(sc2);
       prices->init_scratch(sc3);
       prices->init_scratch(sc4);
-      const RequestShape r13[2] = {{0, 1, 0}, {0, 3, 1}};
-      const RequestShape r22[2] = {{0, 2, 0}, {0, 2, 1}};
-      const RequestShape c04[2] = {{0, 2, 0}, {4, 2, 1}};
-      const RequestShape c22[2] = {{2, 2, 0}, {2, 2, 1}};
+      const RequestShape r13[2] = {{1, 0}, {3, 1}};
+      const RequestShape r22[2] = {{2, 0}, {2, 1}};
+      const SessionKv c04[] = {{0, 0}, {1, 4}};
+      const SessionKv c22[] = {{0, 2}, {1, 2}};
       check(pick_offload_plan(*prices, make_work_key(std::span<const RequestShape>(r13, 2)), sc1).plan != nullptr,
             "fused 1+3 succeeds");
       check(pick_offload_plan(*prices, make_work_key(std::span<const RequestShape>(r22, 2)), sc2).plan != nullptr,
             "fused 2+2 succeeds");
       check(!near(sc1.picked_total_ms, sc2.picked_total_ms, 1e-6), "fused 1+3 and 2+2 price differently");
-      check(pick_offload_plan(*prices, make_work_key(std::span<const RequestShape>(c04, 2)), sc3).plan != nullptr,
+      check(pick_offload_plan(*prices, make_work_key(r22), sc3, {c04}).plan != nullptr,
             "fused [0,4] succeeds");
-      check(pick_offload_plan(*prices, make_work_key(std::span<const RequestShape>(c22, 2)), sc4).plan != nullptr,
+      check(pick_offload_plan(*prices, make_work_key(r22), sc4, {c22}).plan != nullptr,
             "fused [2,2] succeeds");
       check(!near(sc3.picked_total_ms, sc4.picked_total_ms, 1e-6),
             "fused [0,4] and [2,2] with host KV at 2 price differently");
-      const RequestShape wide[2] = {{0, 10, 0}, {0, 10, 1}};
+      const RequestShape wide[2] = {{10, 0}, {10, 1}};
       check(pick_offload_plan(*prices, make_work_key(std::span<const RequestShape>(wide, 2)), sc1).no_plan ==
                 NoPlanReason::launch_too_wide,
             "fused wider than FLYX_MAX_ROWS refuses with launch_too_wide");
@@ -1396,17 +1401,17 @@ void test_item6_classes_hot_decode_fused_dedup_and_zero_alloc() {
   si.rules = baked.split_rules;
 
   // Warmup once so internal scratch pools reach steady capacity.
-  (void)pick_offload_plan(*pp_fast, make_single_key(1, 44), si, sc_f);
-  (void)pick_offload_plan(*pp_fast, make_single_key(18, 0), si, sc_f);
-  (void)pick_offload_plan(*pp_fast, make_single_key(224, 0), si, sc_f);
+  (void)pick_offload_plan(*pp_fast, make_single_key(1), si, sc_f, {kv_at(44)});
+  (void)pick_offload_plan(*pp_fast, make_single_key(18), si, sc_f);
+  (void)pick_offload_plan(*pp_fast, make_single_key(224), si, sc_f);
 
   // Decode parity + compiled flag + zero-alloc check (align=32!)
   g_heap_alloc_count = 0;
   g_track_heap_allocs = true;
-  auto pk_dec_f = pick_offload_plan(*pp_fast, make_single_key(1, 44), si, sc_f);
+  auto pk_dec_f = pick_offload_plan(*pp_fast, make_single_key(1), si, sc_f, {kv_at(44)});
   const size_t dec_allocs = g_heap_alloc_count;
   g_track_heap_allocs = false;
-  auto pk_dec_r = pick_offload_plan(*pp_ref, make_single_key(1, 44), si, sc_r);
+  auto pk_dec_r = pick_offload_plan(*pp_ref, make_single_key(1), si, sc_r, {kv_at(44)});
   check(pk_dec_f.plan && pk_dec_r.plan, "decode(1,44) picks valid plan");
   check(sc_f.picked_compiled, "item6 decode uses compiled hot_decode_profile");
   check(!sc_r.picked_compiled, "pure plain decode reports plain");
@@ -1418,10 +1423,10 @@ void test_item6_classes_hot_decode_fused_dedup_and_zero_alloc() {
   // Short prefill (rows=18): all candidates fit in 1 pass (w=32..256), dedup reuses price across candidates, 0 allocs!
   g_heap_alloc_count = 0;
   g_track_heap_allocs = true;
-  auto pk_short_f = pick_offload_plan(*pp_fast, make_single_key(18, 0), si, sc_f);
+  auto pk_short_f = pick_offload_plan(*pp_fast, make_single_key(18), si, sc_f);
   const size_t short_allocs = g_heap_alloc_count;
   g_track_heap_allocs = false;
-  auto pk_short_r = pick_offload_plan(*pp_ref, make_single_key(18, 0), si, sc_r);
+  auto pk_short_r = pick_offload_plan(*pp_ref, make_single_key(18), si, sc_r);
   check(pk_short_f.plan && pk_short_r.plan, "short prefill(18,0) picks valid plan");
   check(!sc_f.picked_compiled, "item6 prefill(18,0) stays plain (non-decode width)");
   check(near(sc_f.picked_total_ms, sc_r.picked_total_ms, 1e-12), "short prefill matches pure plain");
@@ -1434,10 +1439,10 @@ void test_item6_classes_hot_decode_fused_dedup_and_zero_alloc() {
   // Multi-pass prefill (rows=224): zero heap allocs & parity!
   g_heap_alloc_count = 0;
   g_track_heap_allocs = true;
-  auto pk_wide_f = pick_offload_plan(*pp_fast, make_single_key(224, 0), si, sc_f);
+  auto pk_wide_f = pick_offload_plan(*pp_fast, make_single_key(224), si, sc_f);
   const size_t wide_allocs = g_heap_alloc_count;
   g_track_heap_allocs = false;
-  auto pk_wide_r = pick_offload_plan(*pp_ref, make_single_key(224, 0), si, sc_r);
+  auto pk_wide_r = pick_offload_plan(*pp_ref, make_single_key(224), si, sc_r);
   check(pk_wide_f.plan && pk_wide_r.plan && near(sc_f.picked_total_ms, sc_r.picked_total_ms, 1e-12),
         "wide prefill(224,0) matches pure plain");
   check(wide_allocs == 0, "wide prefill performs 0 heap allocations (got " + std::to_string(wide_allocs) + ")");
@@ -1463,15 +1468,16 @@ void test_item6_classes_hot_decode_fused_dedup_and_zero_alloc() {
     PickScratch fsc_f, fsc_p;
     pp_ffast->init_scratch(fsc_f);
     pp_fplain->init_scratch(fsc_p);
-    const RequestShape freq[2] = {{20, 2, 0}, {80, 2, 0}};
+    const RequestShape freq[] = {{2, 10}, {2, 11}};
+    const SessionKv fused_kv[] = {{10, 20, 0}, {11, 80, 0}};
     const WorkKey fwk = make_work_key(std::span<const RequestShape>(freq, 2));
-    (void)pick_offload_plan(*pp_ffast, fwk, fsc_f);
+    (void)pick_offload_plan(*pp_ffast, fwk, fsc_f, {fused_kv});
     g_heap_alloc_count = 0;
     g_track_heap_allocs = true;
-    auto pk_ff = pick_offload_plan(*pp_ffast, fwk, fsc_f);
+    auto pk_ff = pick_offload_plan(*pp_ffast, fwk, fsc_f, {fused_kv});
     const size_t fused_allocs = g_heap_alloc_count;
     g_track_heap_allocs = false;
-    auto pk_fp = pick_offload_plan(*pp_fplain, fwk, fsc_p);
+    auto pk_fp = pick_offload_plan(*pp_fplain, fwk, fsc_p, {fused_kv});
     check(pk_ff.plan && pk_fp.plan && fsc_f.picked_compiled &&
               near(fsc_f.picked_total_ms, fsc_p.picked_total_ms, 1e-12),
           "compiled fused_decode matches plain fused_decode bit-for-bit");
@@ -1712,10 +1718,10 @@ void test_item3_item6_mixed_storage_and_pass_layers() {
   SplitInput si_dec;
   si_dec.rules = baked.split_rules;
   si_dec.decode_round = true;
-  (void)pick_offload_plan(*pp, make_single_key(1, 44), si_dec, sc);  // warmup
+  (void)pick_offload_plan(*pp, make_single_key(1), si_dec, sc, {kv_at(44)});  // warmup
   g_heap_alloc_count = 0;
   g_track_heap_allocs = true;
-  auto pk_dec = pick_offload_plan(*pp, make_single_key(1, 44), si_dec, sc);
+  auto pk_dec = pick_offload_plan(*pp, make_single_key(1), si_dec, sc, {kv_at(44)});
   const size_t dec_allocs = g_heap_alloc_count;
   g_track_heap_allocs = false;
   PassShape ps_dec{44, 1, WorkPhase::decode, 0, {}, true};
@@ -1728,10 +1734,10 @@ void test_item3_item6_mixed_storage_and_pass_layers() {
   SplitInput si_pre;
   si_pre.rules = baked.split_rules;
   si_pre.isolate_last_pass = true;
-  (void)pick_offload_plan(*pp, make_single_key(8, 0), si_pre, sc);  // warmup
+  (void)pick_offload_plan(*pp, make_single_key(8), si_pre, sc);  // warmup
   g_heap_alloc_count = 0;
   g_track_heap_allocs = true;
-  auto pk_short = pick_offload_plan(*pp, make_single_key(8, 0), si_pre, sc);
+  auto pk_short = pick_offload_plan(*pp, make_single_key(8), si_pre, sc);
   const size_t short_allocs = g_heap_alloc_count;
   g_track_heap_allocs = false;
   PassShape ps_short{0, 8, WorkPhase::prefill, 0, {}, true};
@@ -1742,10 +1748,10 @@ void test_item3_item6_mixed_storage_and_pass_layers() {
 
   // 3) Multi-pass prefill (rows=96, w=32 -> 3 passes: 2 internal emit_head=false + 1 final emit_head=true):
   // Verify inv_slots separates emit_head=false from emit_head=true and matches uncached PassPricer!
-  (void)pick_offload_plan(*pp, make_single_key(96, 0), si_pre, sc);  // warmup
+  (void)pick_offload_plan(*pp, make_single_key(96), si_pre, sc);  // warmup
   g_heap_alloc_count = 0;
   g_track_heap_allocs = true;
-  auto pk_wide = pick_offload_plan(*pp, make_single_key(96, 0), si_pre, sc);
+  auto pk_wide = pick_offload_plan(*pp, make_single_key(96), si_pre, sc);
   const size_t wide_allocs = g_heap_alloc_count;
   g_track_heap_allocs = false;
   check(pk_wide.plan != nullptr, "item3+item6 96-row prefill picks plan");
@@ -1775,12 +1781,13 @@ void test_item3_item6_mixed_storage_and_pass_layers() {
   if (pp_f) {
     PickScratch fsc;
     pp_f->init_scratch(fsc);
-    const RequestShape freq[2] = {{20, 2, 0}, {80, 2, 0}};
+    const RequestShape freq[] = {{2, 10}, {2, 11}};
+    const SessionKv fused_kv[] = {{10, 20, 0}, {11, 80, 0}};
     const WorkKey fwk = make_work_key(std::span<const RequestShape>(freq, 2));
-    (void)pick_offload_plan(*pp_f, fwk, fsc);
+    (void)pick_offload_plan(*pp_f, fwk, fsc, {fused_kv});
     g_heap_alloc_count = 0;
     g_track_heap_allocs = true;
-    auto pk_f = pick_offload_plan(*pp_f, fwk, fsc);
+    auto pk_f = pick_offload_plan(*pp_f, fwk, fsc, {fused_kv});
     const size_t f_allocs = g_heap_alloc_count;
     g_track_heap_allocs = false;
     check(pk_f.plan && fsc.picked_compiled && f_allocs == 0,

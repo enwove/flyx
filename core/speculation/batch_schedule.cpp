@@ -116,6 +116,7 @@ double BatchCostModel::fused_batch_ms(std::span<const RoundCandidate* const> ite
     return batch_ms(total_rows, static_cast<int>(items.size()), draft_ms);
   }
   std::array<plan::RequestShape, FLYX_MAX_ROWS> reqs{};
+  std::array<plan::SessionKv, FLYX_MAX_ROWS> kv{};
   size_t n_reqs = 0;
   int total_rows = 0;
   for (const RoundCandidate* c : items) {
@@ -126,11 +127,12 @@ double BatchCostModel::fused_batch_ms(std::span<const RoundCandidate* const> ite
       if (refusal_out) *refusal_out = plan::NoPlanReason::launch_too_wide;
       return -1.0;
     }
-    reqs[n_reqs++] = plan::RequestShape{std::max(0, c->context_length), r, c->session};
+    reqs[n_reqs] = {r, c->session};
+    kv[n_reqs++] = {c->session, std::max(0, c->context_length), c->session_kv_layout};
     total_rows += r;
   }
   const plan::WorkKey key = plan::make_work_key(std::span<const plan::RequestShape>(reqs.data(), n_reqs));
-  const plan::PickedPlan picked = plan::pick_offload_plan(*fused_prices_, key, scratch);
+  const plan::PickedPlan picked = plan::pick_offload_plan(*fused_prices_, key, scratch, {std::span(kv).first(n_reqs)});
   if (picked.no_plan != plan::NoPlanReason::none || !picked.plan) {
     if (refusal_out) {
       *refusal_out = picked.no_plan != plan::NoPlanReason::none ? picked.no_plan

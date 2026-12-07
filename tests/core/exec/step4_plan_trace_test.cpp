@@ -130,7 +130,8 @@ void test_enabled_trace_end_to_end_fake_data() {
   scratch.picked_move_out_ms = 2.0;
   scratch.picked_pass_ms = 8.5;
   scratch.picked_move_back_ms = 2.0;
-  writer.write_lookup(prices, plan::make_single_key(16, 512), si, picked, scratch, 0.31);
+  const plan::SessionKv kv[] = {{7, 512}};
+  writer.write_lookup(prices, plan::make_single_key(16, 7), si, picked, scratch, 0.31, {kv});
 
   {
     exec::UnitTraceRecord u;
@@ -180,7 +181,7 @@ void test_enabled_trace_end_to_end_fake_data() {
     u.router_observations = {
         exec::RouterTraceEntry{0, 4, 16, 7, 22.0, 12, 32.0},
     };
-    u.requests = {plan::RequestShape{512, 16, 0}};
+    u.requests = {{512, 16, 0}};
     writer.write_unit(u);
   }
 
@@ -268,7 +269,7 @@ void test_distinct_runner_up_tie_label_and_decode_reuse() {
   push_ev(&p_distinct_tie, 3, true, 1.5);        // distinct cold_path, exact tie -> canonical tie label!
   push_ev(&p_unpriced, 4, false, 0.0, "unmeasured scope: cpu_moe_l3");
 
-  const plan::WorkKey k1 = plan::make_single_key(1, 0);
+  const plan::WorkKey k1 = plan::make_single_key(1);
   plan::SplitInput si;
   si.rules = prices.baked.split_rules;
   plan::CompressedSplit ws;
@@ -353,7 +354,7 @@ void test_distinct_runner_up_tie_label_and_decode_reuse() {
     };
     push_mp(&p_win, 0, 2.0);
     push_mp(&p_lbl_higher, 1, 2.5);
-    const plan::WorkKey k32 = plan::make_single_key(32, 0);
+    const plan::WorkKey k32 = plan::make_single_key(32);
     plan::CompressedSplit ws32;
     const auto ru_mp = exec::select_distinct_runner_up(streamed_prices, k32, si, p_win, 2.0, ws32, mp_evals);
     check(ru_mp.found && ru_mp.plan == p_lbl_higher && ru_mp.reason == "higher total priced ms",

@@ -1321,12 +1321,12 @@ PickedPlanLog shadow_pick_plan(const ShadowSnapshot& snap, const plan::MemoryTab
     log.refusal = build_missing.empty() ? "prices build failed" : build_missing;
     return log;
   }
-  const plan::WorkKey key = prompt_rows > 0 ? plan::make_single_key(prompt_rows, prompt_start)
-                                           : plan::make_single_key(std::max(1, o.rows),
-                                                                   std::max(0, o.length - std::max(1, o.rows)));
+  const int rows = prompt_rows > 0 ? prompt_rows : std::max(1, o.rows);
+  const plan::WorkKey key = plan::make_single_key(rows);
+  const plan::SessionKv kv[] = {{key.session, prompt_rows > 0 ? prompt_start : std::max(0, o.length - rows)}};
   plan::PickScratch scratch;
   built->init_scratch(scratch);
-  const plan::PickedPlan picked = plan::pick_offload_plan(*built, key, scratch);
+  const plan::PickedPlan picked = plan::pick_offload_plan(*built, key, scratch, {kv});
   if (!picked.plan) {
     log.refusal = std::string("lookup refused: ") + plan::no_plan_reason_name(picked.no_plan);
     return log;

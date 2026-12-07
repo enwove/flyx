@@ -1271,7 +1271,7 @@ int main() {
       check(s.init(&err), "P7 pick_key: session init (" + err + ")");
       if (s.seq()) {
         Engine::NewPlannerReplaceRequest pick_req;
-        pick_req.pick_key = plan::make_single_key(32, 0);
+        pick_req.pick_key = plan::make_single_key(32);
         pick_req.in_place = true;
         pick_req.move_requested = true;
         const auto res = e.plan_replace(s, pick_req);
@@ -1366,7 +1366,7 @@ int main() {
       if (s.seq()) {
         const int moves_before = g_rep.move_calls;
         Engine::NewPlannerReplaceRequest override_req;
-        override_req.pick_key = plan::make_single_key(32, 0);
+        override_req.pick_key = plan::make_single_key(32);
         override_req.gpu_experts_per_layer = 6;
         override_req.in_place = true;
         override_req.move_requested = true;
@@ -1379,7 +1379,7 @@ int main() {
                   res.reason + ")");
 
         Engine::NewPlannerReplaceRequest row_override;
-        row_override.pick_key = plan::make_single_key(32, 0);
+        row_override.pick_key = plan::make_single_key(32);
         row_override.rows_per_pass = 32;
         row_override.in_place = true;
         row_override.move_requested = true;

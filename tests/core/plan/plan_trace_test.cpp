@@ -137,7 +137,7 @@ void lookup_and_refusal_records() {
   auto prices = plan::PlanPrices::build(domain, {p, p2}, pricer, moves);
   check(prices.has_value(), "PlanPrices builds");
   if (!prices) return;
-  const plan::WorkKey key = plan::make_single_key(3, 0);
+  const plan::WorkKey key = plan::make_single_key(3);
   plan::SplitInput si;
   si.rules = b.split_rules;
   plan::PickScratch scratch;
@@ -146,7 +146,7 @@ void lookup_and_refusal_records() {
   check(picked.plan != nullptr, "lookup succeeds");
   const std::string j = plan::format_lookup_trace(*prices, key, si, picked, scratch, 1.5);
   check(has(j, "\"type\":\"lookup\"") && has(j, "\"single\""), "lookup kind");
-  check(has(j, "\"context_length\":0") && has(j, "\"rows\":3"), "WorkKey (rows, context_length)");
+  check(has(j, "\"context_length\":0") && has(j, "\"rows\":3"), "lookup records the work rows and filled KV length");
   check(has(j, "\"split_runs\"") && has(j, "\"optimality\":\"certified_minimum\""),
         "split_runs and certified_minimum optimality recorded");
   check(has(j, "\"candidates\"") && has(j, "\"plan\"") && has(j, "\"price_parts\"") &&
@@ -235,7 +235,7 @@ void lookup_trace_reports_missing_scope_pruned_and_cold_path_counts() {
   check(prices.has_value(), "PlanPrices builds with mixed candidates (" + build_miss + ")");
   if (!prices) return;
 
-  const plan::WorkKey key = plan::make_single_key(1, 0);
+  const plan::WorkKey key = plan::make_single_key(1);
   plan::SplitInput si;
   si.rules = b.split_rules;
   plan::PickScratch scratch;
@@ -299,12 +299,13 @@ void lookup_trace_reports_missing_scope_pruned_and_cold_path_counts() {
   if (prices2) {
     plan::PickScratch sc2;
     prices2->init_scratch(sc2);
-    const plan::WorkKey k_miss = plan::make_single_key(1, 2);  // ctx=2 unmeasured
-    const auto pk2 = plan::pick_offload_plan(*prices2, k_miss, si, sc2);
+    const plan::WorkKey k_miss = plan::make_single_key(1, 7);
+    const plan::SessionKv kv[] = {{7, 2}};  // ctx=2 unmeasured
+    const auto pk2 = plan::pick_offload_plan(*prices2, k_miss, si, sc2, {kv});
     check(pk2.plan == nullptr && sc2.evaluated.size() == 1, "ctx=2 lookup fails with 1 evaluated candidate");
     check(sc2.evaluated[0].feasible_unpriced && !sc2.evaluated[0].missing.empty(),
           "compiled 1-pass decode unpriced candidate preserves exact non-empty missing scope");
-    const std::string j2 = plan::format_lookup_trace(*prices2, k_miss, si, pk2, sc2, 1.0);
+    const std::string j2 = plan::format_lookup_trace(*prices2, k_miss, si, pk2, sc2, 1.0, {kv});
     check(has(j2, "\"missing\":") && !has(j2, "\"missing\":\"\""),
           "lookup trace emits non-empty missing scope for compiled unpriced decode");
   }
@@ -372,7 +373,7 @@ void assumed_values_tags_appear_when_unset_and_disappear_when_explicit() {
     plan::PickedPlan picked;
     picked.plan = ev0.plan;
     const std::string lk =
-        plan::format_lookup_trace(prices, plan::make_single_key(16, 0), plan::SplitInput{}, picked, scratch, 1.0);
+        plan::format_lookup_trace(prices, plan::make_single_key(16), plan::SplitInput{}, picked, scratch, 1.0);
     check(has(lk, "\"uses_assumed_values\":true") && has(lk, "assumed hybrid share 0.5") &&
               has(lk, "assumed projection bytes 1/3 split"),
           "lookup trace marks and names both assumed defaults when unset");
@@ -406,7 +407,7 @@ void assumed_values_tags_appear_when_unset_and_disappear_when_explicit() {
     plan::PickedPlan picked;
     picked.plan = ev.plan;
     const std::string lk =
-        plan::format_lookup_trace(prices, plan::make_single_key(16, 0), plan::SplitInput{}, picked, scratch, 1.0);
+        plan::format_lookup_trace(prices, plan::make_single_key(16), plan::SplitInput{}, picked, scratch, 1.0);
     check(has(lk, "\"uses_assumed_values\":false") && has(lk, "\"assumed_values\":[]") &&
               !has(lk, "assumed hybrid share 0.5") && !has(lk, "assumed projection bytes 1/3 split"),
           "lookup trace omits assumed-value tags when explicit values are supplied");

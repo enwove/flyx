@@ -226,7 +226,8 @@ void test_versioned_cache_and_solve_from_scratch() {
   OffloadPlanner::init_scratch(facts, sc_ref);
 
   WorkKey k_pre{BatchKind::single, 64, 0, {}};
-  WorkKey k_dec{BatchKind::single, 1, 10, {}};
+  const WorkKey k_dec = make_single_key(1, 7);
+  const SessionKv kv[] = {{7, 10}};
   SplitInput split;
 
   // Call 1 builds cache.
@@ -259,6 +260,7 @@ void test_versioned_cache_and_solve_from_scratch() {
   // Bump PlanState.version -> cache invalidates cleanly.
   const uint64_t builds_before_state = planner.cache_builds();
   state.version = 2;
+  state.session_kv = {kv};
   state.residency[3].dense_on_device = false;
   const PickedPlan p_st = planner.pick_offload_plan(facts, state, k_dec, split, sc1);
   const PickedPlan p_st_ref = OffloadPlanner::solve_from_scratch(facts, state, k_dec, split, sc_ref);
@@ -279,8 +281,10 @@ void test_plain_vs_compiled_identical() {
   OffloadPlanner::init_scratch(facts, sc_comp);
   SplitInput split;
 
+  const SessionKv kv[] = {{7, 5}};
+  state.session_kv = {kv};
   for (int rows : {1, 4, 16, 64}) {
-    WorkKey key{BatchKind::single, rows, 5, {}};
+    const WorkKey key = make_single_key(rows, 7);
     const PickedPlan pp = plain_planner.pick_offload_plan(facts, state, key, split, sc_plain);
     const PickedPlan pc = compiled_planner.pick_offload_plan(facts, state, key, split, sc_comp);
     check(pp.plan && pc.plan, "both plain & compiled succeed at rows=" + std::to_string(rows));
@@ -304,7 +308,9 @@ void test_zero_alloc_steady_state() {
     PickScratch sc;
     OffloadPlanner::init_scratch(facts, sc);
     SplitInput split;
-    WorkKey k_pre{BatchKind::single, 64, 0, {}};
+    const WorkKey k_pre = make_single_key(64, 7);
+    SessionKv kv[] = {{7, 0}};
+    state.session_kv = {kv};
 
     // Warmup populates internal cache AND OptScratch/PickScratch vector/string capacities.
     (void)planner.pick_offload_plan(facts, state, k_pre, split, sc);
@@ -312,11 +318,14 @@ void test_zero_alloc_steady_state() {
 
     g_heap_alloc_count = 0;
     g_track_heap_allocs = true;
+    if (!collect_trace) kv[0].filled = 16;
     const PickedPlan steady = planner.pick_offload_plan(facts, state, k_pre, split, sc);
     g_track_heap_allocs = false;
 
     check(planner.cache_builds() == builds_after_warmup, "steady-state does not rebuild cache");
     check(steady.plan != nullptr, "steady-state returns valid picked plan");
+    check(!sc.winner_split.runs.empty() && sc.winner_split.runs.front().start_context == kv[0].filled,
+          "cached prices split at the current filled position");
     check(g_heap_alloc_count == 0,
           std::string("steady-state pick_offload_plan (collect_trace=") + (collect_trace ? "1" : "0") +
               ") performs 0 heap allocations (observed " + std::to_string(g_heap_alloc_count) + ")");

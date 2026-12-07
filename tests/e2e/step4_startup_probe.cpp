@@ -1383,11 +1383,13 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
   // reporting p50, p99, worst, op_count, unit-price ratio, and zero-alloc count.
   plan::PickScratch scratch;
   if (snap_tbl->single) snap_tbl->single->init_scratch(scratch);
-  const std::vector<plan::RequestShape> fused_reqs = {{2048, 2, 0}, {8192, 2, 1}};
-  const plan::WorkKey k_dec1 = plan::make_single_key(1, 4096);
-  const plan::WorkKey k_dec8 = plan::make_single_key(8, 4096);
-  const plan::WorkKey k_pf8k = plan::make_single_key(8192, 0);
-  const plan::WorkKey k_pf32k = plan::make_single_key(32768, 0);
+  const plan::RequestShape fused_reqs[] = {{2, 0}, {2, 1}};
+  const plan::SessionKv fused_kv[] = {{0, 2048}, {1, 8192}};
+  const plan::SessionKv decode_kv[] = {{0, 4096}};
+  const plan::WorkKey k_dec1 = plan::make_single_key(1);
+  const plan::WorkKey k_dec8 = plan::make_single_key(8);
+  const plan::WorkKey k_pf8k = plan::make_single_key(8192);
+  const plan::WorkKey k_pf32k = plan::make_single_key(32768);
   const plan::WorkKey k_fused = plan::make_work_key(plan::BatchKind::fused_decode, fused_reqs);
 
   struct LookupBenchStats {
@@ -1404,7 +1406,8 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
     double newly_published_ratio_pct = 0.0;
     uint64_t allocs = 0;
   };
-  auto bench_lookup = [&](const plan::PlanPrices* pr, const plan::WorkKey& key, int iters) -> LookupBenchStats {
+  auto bench_lookup = [&](const plan::PlanPrices* pr, const plan::WorkKey& key, int iters,
+                          plan::SessionKvState session_kv = {}) -> LookupBenchStats {
     LookupBenchStats st{};
     if (!pr) return st;
     // Newly-published state: first lookup immediately after a fresh snapshot publish / copy.
@@ -1416,7 +1419,7 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
         plan::PickScratch fresh_sc;
         fresh_copy.init_scratch(fresh_sc);
         const auto t0 = std::chrono::steady_clock::now();
-        (void)plan::pick_offload_plan(fresh_copy, key, fresh_sc);
+        (void)plan::pick_offload_plan(fresh_copy, key, fresh_sc, session_kv);
         const auto t1 = std::chrono::steady_clock::now();
         np_ns.push_back(std::chrono::duration<double, std::nano>(t1 - t0).count());
       }
@@ -1425,14 +1428,14 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
       st.newly_published_worst_ns = np_ns.back();
     }
     pr->init_scratch(scratch);
-    for (int w = 0; w < 50; ++w) (void)plan::pick_offload_plan(*pr, key, scratch);
+    for (int w = 0; w < 50; ++w) (void)plan::pick_offload_plan(*pr, key, scratch, session_kv);
     std::vector<double> ns;
     ns.reserve(size_t(iters));
     g_alloc_count = 0;
     g_track_allocs = true;
     for (int i = 0; i < iters; ++i) {
       const auto t0 = std::chrono::steady_clock::now();
-      (void)plan::pick_offload_plan(*pr, key, scratch);
+      (void)plan::pick_offload_plan(*pr, key, scratch, session_kv);
       const auto t1 = std::chrono::steady_clock::now();
       ns.push_back(std::chrono::duration<double, std::nano>(t1 - t0).count());
     }
@@ -1453,11 +1456,11 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
     return st;
   };
 
-  const LookupBenchStats bench_dec1 = run_full_bench ? bench_lookup(snap_tbl->single.get(), k_dec1, 2000) : LookupBenchStats{};
-  const LookupBenchStats bench_dec8 = run_full_bench ? bench_lookup(snap_tbl->single.get(), k_dec8, 2000) : LookupBenchStats{};
+  const LookupBenchStats bench_dec1 = run_full_bench ? bench_lookup(snap_tbl->single.get(), k_dec1, 2000, {decode_kv}) : LookupBenchStats{};
+  const LookupBenchStats bench_dec8 = run_full_bench ? bench_lookup(snap_tbl->single.get(), k_dec8, 2000, {decode_kv}) : LookupBenchStats{};
   const LookupBenchStats bench_pf8k = run_full_bench ? bench_lookup(snap_tbl->single.get(), k_pf8k, 500) : LookupBenchStats{};
   const LookupBenchStats bench_pf32k = run_full_bench ? bench_lookup(snap_tbl->single.get(), k_pf32k, 500) : LookupBenchStats{};
-  const LookupBenchStats bench_fused = run_full_bench ? bench_lookup(snap_tbl->fused.get(), k_fused, 500) : LookupBenchStats{};
+  const LookupBenchStats bench_fused = run_full_bench ? bench_lookup(snap_tbl->fused.get(), k_fused, 500, {fused_kv}) : LookupBenchStats{};
   if (run_full_bench) {
     std::printf(
         "  CPU lookup bench: dec1 p50=%.0f ns p99=%.0f ns worst=%.0f ns np_p50=%.0f ns ops=%d ratio=%.4f%% allocs=%llu\n",
@@ -1479,17 +1482,18 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
     int ctx;
     int drafts;
     std::vector<plan::RequestShape> reqs;
+    std::vector<plan::SessionKv> kv;
   };
   const std::vector<UnitSpec> unit_specs = {
-      {1, "dec 1@c0", plan::BatchKind::single, 1, 0, 0, {{0, 1, 0}}},
-      {2, "dec 1@c4096", plan::BatchKind::single, 1, 4096, 0, {{4096, 1, 0}}},
-      {3, "dec 1@c32768", plan::BatchKind::single, 1, 32768, 0, {{32768, 1, 0}}},
-      {4, "dec 1+7@c4096", plan::BatchKind::single, 8, 4096, 7, {{4096, 8, 0}}},
-      {5, "prompt 128@c0", plan::BatchKind::single, 128, 0, 0, {{0, 128, 0}}},
-      {6, "prompt 2048@c0", plan::BatchKind::single, 2048, 0, 0, {{0, 2048, 0}}},
-      {7, "prompt 8192@c0", plan::BatchKind::single, 8192, 0, 0, {{0, 8192, 0}}},
-      {8, "prompt 32768@c0", plan::BatchKind::single, 32768, 0, 0, {{0, 32768, 0}}},
-      {9, "fused (c2048,r2)+(c8192,r2)", plan::BatchKind::fused_decode, 4, 8192, 2, {{2048, 2, 0}, {8192, 2, 1}}},
+      {1, "dec 1@c0", plan::BatchKind::single, 1, 0, 0, {{1, 0}}, {{0, 0}}},
+      {2, "dec 1@c4096", plan::BatchKind::single, 1, 4096, 0, {{1, 0}}, {{0, 4096}}},
+      {3, "dec 1@c32768", plan::BatchKind::single, 1, 32768, 0, {{1, 0}}, {{0, 32768}}},
+      {4, "dec 1+7@c4096", plan::BatchKind::single, 8, 4096, 7, {{8, 0}}, {{0, 4096}}},
+      {5, "prompt 128@c0", plan::BatchKind::single, 128, 0, 0, {{128, 0}}, {{0, 0}}},
+      {6, "prompt 2048@c0", plan::BatchKind::single, 2048, 0, 0, {{2048, 0}}, {{0, 0}}},
+      {7, "prompt 8192@c0", plan::BatchKind::single, 8192, 0, 0, {{8192, 0}}, {{0, 0}}},
+      {8, "prompt 32768@c0", plan::BatchKind::single, 32768, 0, 0, {{32768, 0}}, {{0, 0}}},
+      {9, "fused (c2048,r2)+(c8192,r2)", plan::BatchKind::fused_decode, 4, 8192, 2, {{2, 0}, {2, 1}}, {{0, 2048}, {1, 8192}}},
   };
 
   auto find_quoted_for = [&](const plan::OffloadPlan& p) -> const plan::PlanTrafficOverlay* {
@@ -1503,12 +1507,14 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
   for (const auto& u : unit_specs) {
     const plan::WorkKey key = (u.batch == plan::BatchKind::fused_decode)
                                   ? plan::make_work_key(plan::BatchKind::fused_decode, u.reqs)
-                                  : plan::make_single_key(u.rows, u.ctx);
-    const auto res = engine->pick_step4_unit_plan(key, scratch, uint64_t(u.idx), u.drafts);
+                                  : plan::make_single_key(u.rows);
+    const plan::SessionKvState session_kv{u.kv};
+    const auto res = engine->pick_step4_unit_plan(key, scratch, uint64_t(u.idx), u.drafts, nullptr,
+                                                  nullptr, true, false, session_kv);
     const bool hit = (res.picked.plan != nullptr);
     nlohmann::json reqs_j = nlohmann::json::array();
     for (const auto& rq : u.reqs) {
-      reqs_j.push_back({{"context_length", rq.context_length}, {"rows", rq.rows}, {"session", rq.session}});
+      reqs_j.push_back({{"context_length", session_kv.get(rq.session).filled}, {"rows", rq.rows}, {"session", rq.session}});
     }
     nlohmann::json chosen_j = nlohmann::json::object();
     nlohmann::json ru_j = nlohmann::json::object();
@@ -1535,7 +1541,7 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
       if (use_compiled) {
         const auto* chosen_q = find_quoted_for(cp);
         std::vector<plan::PassShape> u_passes;
-        const auto exact_bd = plan::price_detailed(baked, cp, key, u_pricer, u_moves, baked.split_rules, false,
+        const auto exact_bd = plan::price_detailed(baked, cp, key, session_kv, u_pricer, u_moves, baked.split_rules, false,
                                                    chosen_q, nullptr, &u_passes);
         if (exact_bd.total.ok) {
           exact_mo = exact_bd.move_out_ms;
@@ -1550,7 +1556,7 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
         plan::SplitInput u_si;
         u_si.rules = res.prices->baked.split_rules;
         const exec::DistinctRunnerUp ru = exec::select_distinct_runner_up(
-            *res.prices, key, u_si, cp, exact_tot, scratch.winner_split, scratch.evaluated);
+            *res.prices, key, u_si, cp, exact_tot, scratch.winner_split, scratch.evaluated, session_kv);
         ru_reason = ru.reason;
         if (ru.found) {
           ru_j = {{"experts_per_layer", plan::plan_min_resident_experts(ru.plan)},

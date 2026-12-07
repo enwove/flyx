@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "core/plan/offload_plan.h"
+#include "core/plan/session_kv.h"
 #include "core/plan/speed_table.h"
 #include "core/plan/work_key.h"
 
@@ -49,11 +50,12 @@ struct PassShape {
   std::span<const RequestShape> requests{};  // non-empty only on fused_decode
   bool emit_head = true;  // false for an internal prefill pass in a larger unit
   bool all_logits = false;
+  SessionKvState session_kv;
 
   bool operator==(const PassShape& o) const {
     if (context_pos != o.context_pos || rows != o.rows || phase != o.phase ||
         group_id != o.group_id || requests.size() != o.requests.size() || emit_head != o.emit_head ||
-        all_logits != o.all_logits) {
+        all_logits != o.all_logits || !(session_kv == o.session_kv)) {
       return false;
     }
     for (size_t i = 0; i < requests.size(); ++i) {
@@ -126,11 +128,12 @@ struct SplitRun {
   WorkPhase phase = WorkPhase::prefill;
   bool is_full_width = false;
   std::span<const RequestShape> requests{};  // non-empty only on fused_decode
+  SessionKvState session_kv;
 
   bool operator==(const SplitRun& o) const {
     if (start_context != o.start_context || width != o.width || count != o.count ||
         group_id != o.group_id || phase != o.phase || is_full_width != o.is_full_width ||
-        requests.size() != o.requests.size()) {
+        requests.size() != o.requests.size() || !(session_kv == o.session_kv)) {
       return false;
     }
     for (size_t i = 0; i < requests.size(); ++i) {
@@ -182,18 +185,19 @@ PassList split_passes(int context_pos, int rows, int width, const PassRules& rul
 // WorkKey wrapper: `single` splits (c, r) in passes of width; `fused_decode`
 // runs all R rows in ONE launch (refusing any candidate with effective width
 // < R; never splitting and never synthesizing a rounded mean context).
-PassList split_passes(const WorkKey& key, const OffloadPlan& plan, const PassRules& rules);
+PassList split_passes(const WorkKey& key, const OffloadPlan& plan, const PassRules& rules,
+                      SessionKvState session_kv = {});
 
 // Zero-allocation variant writing directly into `out` (preserving capacity).
 void split_passes_into(const WorkKey& key, const OffloadPlan& plan, const PassRules& rules,
-                       std::vector<PassShape>& out);
+                       std::vector<PassShape>& out, SessionKvState session_kv = {});
 
 // Zero-allocation compressed run splitter shared by PlanPrices lookup and
 // executor (Section 5). Produces O(1) runs for contiguous full-width segments
 // plus irregular head/tail/cut/balanced fragments, mathematically identical to
 // expanding next_prefill_pass step by step.
 void split_passes_compressed_into(const WorkKey& key, int plan_width, const SplitInput& input,
-                                  CompressedSplit& out);
+                                  CompressedSplit& out, SessionKvState session_kv = {});
 
 // Expands a CompressedSplit into an explicit PassShape vector (zero-alloc when
 // `out` has capacity >= split.total_passes).

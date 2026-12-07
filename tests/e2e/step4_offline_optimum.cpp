@@ -436,14 +436,19 @@ int run_cli(const std::string& facts_path, const std::string& out_path) {
     const int rows = uj.at("rows").get<int>();
     const int ctx = uj.at("context_length").get<int>();
     std::vector<plan::RequestShape> reqs;
-    if (uj.contains("requests")) {
+    std::vector<plan::SessionKv> kv;
+    if (batch == plan::BatchKind::fused_decode && uj.contains("requests")) {
       for (const auto& rj : uj["requests"]) {
-        reqs.push_back(plan::RequestShape{rj.at("context_length").get<int>(), rj.at("rows").get<int>(),
-                                          rj.at("session").get<uint64_t>()});
+        const auto session = rj.at("session").get<uint64_t>();
+        reqs.push_back({rj.at("rows").get<int>(), session});
+        kv.push_back({session, rj.at("context_length").get<int>()});
       }
+    } else if (batch == plan::BatchKind::single) {
+      kv.push_back({0, ctx});
     }
     const plan::WorkKey key = (batch == plan::BatchKind::fused_decode) ? plan::make_work_key(batch, reqs)
-                                                                       : plan::make_single_key(rows, ctx);
+                                                                       : plan::make_single_key(rows);
+    const plan::SessionKvState session_kv{kv};
     const plan::PassPricer& pricer = (batch == plan::BatchKind::fused_decode) ? pricer_fused : pricer_single;
     const plan::MoveCost& moves = (batch == plan::BatchKind::fused_decode) ? moves_fused : moves_single;
 
@@ -492,7 +497,7 @@ int run_cli(const std::string& facts_path, const std::string& out_path) {
               use_q = &offgrid_q;
             }
             const plan::UnitPriceBreakdown bd =
-                plan::price_detailed(baked, cand, key, pricer, moves, rules, false, use_q, &scratch, &pass_buf);
+                plan::price_detailed(baked, cand, key, session_kv, pricer, moves, rules, false, use_q, &scratch, &pass_buf);
             if (!bd.total.ok) continue;
             ++space_size;
             if (!uniform_best.ok || bd.total.ms < uniform_best.total_ms) {
@@ -549,7 +554,7 @@ int run_cli(const std::string& facts_path, const std::string& out_path) {
         q_custom.return_reload_bytes = q_custom.evict_bytes;
         q_custom.return_evict_bytes = q_custom.reload_bytes;
         const plan::UnitPriceBreakdown bd =
-            plan::price_detailed(mut_baked, uniform_best.plan, key, p_mut, mc_m, rules, false, &q_custom, &scratch,
+            plan::price_detailed(mut_baked, uniform_best.plan, key, session_kv, p_mut, mc_m, rules, false, &q_custom, &scratch,
                                  &pass_buf);
         if (!bd.total.ok) return false;
         *out_tot = bd.total.ms;

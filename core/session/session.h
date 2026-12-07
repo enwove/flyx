@@ -53,6 +53,7 @@ class Session {
   int seq_rows() const { return seq_rows_; }  // the engine's prefill rows when its sequence was made (0: none)
   const flyx_seq_size& bytes() const { return plan_.size; }
   Engine* engine() const { return e_; }
+  uint64_t plan_session_id() const { return plan_session_id_; }
   // Null where init failed (the engine had no room for the session, or seq_new failed) or was not called; a
   // generation on such a session fails with init_error() (empty: init was not called).
   flyx_seq* seq() { return seq_; }
@@ -256,6 +257,8 @@ class Session {
   // After a restore of checkpoint c: the state's canonical prefix and round tail are the checkpoint's.
   void restored(int c);
 
+  inline static std::atomic<uint64_t> next_plan_session_id_{1};
+  const uint64_t plan_session_id_ = next_plan_session_id_.fetch_add(1, std::memory_order_relaxed);
   Engine* e_;
   flyx_seq* seq_ = nullptr;
   int seq_rows_ = 0;  // the engine's prefill rows when seq_ was made (0: none made)

@@ -167,6 +167,7 @@ struct PlanState {
   uint64_t version = 1;
   std::vector<LayerResidency> residency;             // S: one per layer (embed and head included)
   std::vector<std::vector<int>> session_kv_layouts;  // open sessions' per-layer kv_device_positions
+  SessionKvState session_kv;                        // filled positions for this lookup
   std::vector<std::vector<bool>> session_kv_mirror_to_host;
   std::vector<std::vector<double>> session_kv_host_copy_bytes_per_pos;
   std::vector<OffloadPlan> cached_graph_plans;       // captured graphs

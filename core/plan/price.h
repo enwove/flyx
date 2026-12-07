@@ -51,7 +51,7 @@ struct UnitPriceBreakdown {
 // this exact function. Zero-alloc when `scratch`, `pass_buf`, `precomputed_move`,
 // `precomputed_inputs`, and `precomputed_pkey` are supplied with `collect_bounds == false`.
 UnitPriceBreakdown price_detailed(const BakedState& baked, const OffloadPlan& plan, const WorkKey& key,
-                                  const PassPricer& pricer, const MoveCost& moves, const PassRules& rules,
+                                  SessionKvState session_kv, const PassPricer& pricer, const MoveCost& moves, const PassRules& rules,
                                   bool collect_bounds = false, const PlanTrafficOverlay* quote = nullptr,
                                   PassPricerScratch* scratch = nullptr, std::vector<PassShape>* pass_buf = nullptr,
                                   const PrecomputedMove* precomputed_move = nullptr,
@@ -69,7 +69,7 @@ PricedTime price(const BakedState& baked, const OffloadPlan& plan, int context_p
 // context, rows, and session KV split). Moves are per-unit (one round trip for
 // the whole launch). Unpriceable anywhere refuses.
 PricedTime price_fused(const BakedState& baked, const OffloadPlan& plan,
-                       std::span<const RequestShape> requests, const PassPricer& pricer,
+                       std::span<const RequestShape> requests, SessionKvState session_kv, const PassPricer& pricer,
                        const MoveCost& moves, const PassRules& rules);
 
 // Price every applicable independent transfer term attached to `quote`

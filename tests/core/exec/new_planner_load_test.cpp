@@ -4825,7 +4825,8 @@ void backlog2_kv_cache_indexing_and_split_rules() {
             "Backlog 2b: pos=3, width=16 with align=16 splits into [3..16) + [16..19)");
       plan::PickScratch sc;
       tbl->init_scratch(sc);
-      const auto picked = plan::pick_offload_plan(*tbl, plan::make_single_key(16, 3), sc);
+      const plan::SessionKv kv[] = {{0, 3}};
+      const auto picked = plan::pick_offload_plan(*tbl, plan::make_single_key(16), sc, {kv});
       check(picked.plan != nullptr, "Backlog 2b: persisted PlanPrices picks plan at (rows=16, ctx=3)");
     }
 
@@ -4933,14 +4934,15 @@ void backlog1_zero_alloc_persisted_table_lookup() {
 
   plan::PickScratch sc;
   tbl->init_scratch(sc);
-  const auto key = plan::make_single_key(32, 0);
+  const auto key = plan::make_single_key(32);
   const auto warm = plan::pick_offload_plan(*tbl, key, sc);
   check(warm.plan != nullptr, "Backlog 1: warm lookup succeeds");
 
   g_tracked_alloc_count = 0;
   g_track_allocs = true;
   for (int i = 0; i < 16; ++i) {
-    const auto p = plan::pick_offload_plan(*tbl, plan::make_single_key(17 + (i % 15), 1), sc);
+    const plan::SessionKv kv[] = {{0, 1}};
+    const auto p = plan::pick_offload_plan(*tbl, plan::make_single_key(17 + (i % 15)), sc, {kv});
     if (!p.plan) {
       g_track_allocs = false;
       check(false, "Backlog 1: steady lookup failed unexpectedly");
@@ -4960,7 +4962,8 @@ void backlog1_zero_alloc_persisted_table_lookup() {
     two.init_scratch(fresh);
     g_tracked_alloc_count = 0;
     g_track_allocs = true;
-    const auto p = plan::pick_offload_plan(two, plan::make_single_key(19, 1), fresh);
+    const plan::SessionKv kv[] = {{0, 1}};
+    const auto p = plan::pick_offload_plan(two, plan::make_single_key(19), fresh, {kv});
     g_track_allocs = false;
     check(p.plan != nullptr, "Round 2 Polish #2: lookup succeeds on fresh PickScratch");
     check(!fresh.evaluated.empty(),

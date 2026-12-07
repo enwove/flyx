@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <string>
 
 #include "core/plan/move_cost.h"
@@ -122,7 +123,8 @@ void assign_string_vec_in_place(std::vector<std::string>& dst, const std::vector
   if (dst.size() > src.size()) dst.erase(dst.begin() + std::ptrdiff_t(src.size()), dst.end());
 }
 
-NoPlanReason validate_work_key(const PlanFacts& facts, const WorkKey& key, std::string* detail) {
+NoPlanReason validate_work_key(const PlanFacts& facts, const WorkKey& key, SessionKvState session_kv, std::string* detail) {
+  const int max_ctx = facts.memory.max_ctx > 0 ? facts.memory.max_ctx : std::numeric_limits<int>::max();
   if (key.kind == BatchKind::fused_decode) {
     if (key.rows <= 0 || key.requests.empty()) {
       if (detail) *detail = "fused_decode request count must be positive";
@@ -134,11 +136,12 @@ NoPlanReason validate_work_key(const PlanFacts& facts, const WorkKey& key, std::
     }
     int sum_r = 0;
     for (const auto& rq : key.requests) {
-      if (rq.rows <= 0 || rq.context_length < 0) {
+      const int64_t filled = session_kv.get(rq.session).filled;
+      if (rq.rows <= 0 || filled < 0) {
         if (detail) *detail = "invalid request rows/context in fused_decode";
         return NoPlanReason::rows_out_of_range;
       }
-      if (facts.memory.max_ctx > 0 && rq.context_length + rq.rows > facts.memory.max_ctx) {
+      if (filled > int64_t(max_ctx) - rq.rows) {
         if (detail) *detail = "context_length + rows exceeds max_ctx";
         return NoPlanReason::context_out_of_range;
       }
@@ -151,18 +154,20 @@ NoPlanReason validate_work_key(const PlanFacts& facts, const WorkKey& key, std::
     return NoPlanReason::none;
   }
 
-  if (key.rows <= 0 || key.context_length < 0) {
+  const int64_t filled = session_kv.get(key.session).filled;
+  if (key.rows <= 0 || filled < 0) {
     if (detail) *detail = "single WorkKey rows must be positive and context_length non-negative";
     return NoPlanReason::rows_out_of_range;
   }
-  if (facts.memory.max_ctx > 0 && key.context_length + key.rows > facts.memory.max_ctx) {
+  if (filled > int64_t(max_ctx) - key.rows) {
     if (detail) *detail = "context_length + rows exceeds max_ctx";
     return NoPlanReason::context_out_of_range;
   }
   return NoPlanReason::none;
 }
 
-PlanDomain make_domain(const PlanFacts& facts, const WorkKey& key, const OffloadPlanner::Options& opts) {
+PlanDomain make_domain(const PlanFacts& facts, const WorkKey& key, SessionKvState session_kv,
+                       const OffloadPlanner::Options& opts) {
   PlanDomain dom;
   dom.kind = key.kind;
   int max_w = std::max(1, key.rows);
@@ -172,7 +177,14 @@ PlanDomain make_domain(const PlanFacts& facts, const WorkKey& key, const Offload
   if (facts.rows_max > 0) max_w = std::max(max_w, facts.rows_max);
   if (facts.memory.max_ctx > 0) max_w = std::min(std::max(max_w, facts.memory.max_ctx), facts.memory.max_ctx);
   dom.rows_max = (key.kind == BatchKind::fused_decode) ? FLYX_MAX_ROWS : std::max(max_w, key.rows);
-  dom.ctx_max = std::max<int>(facts.memory.max_ctx, int(key.context_length + key.rows));
+  dom.ctx_max = facts.memory.max_ctx;
+  if (key.kind == BatchKind::single) {
+    dom.ctx_max = std::max(dom.ctx_max, int(session_kv.get(key.session).filled + key.rows));
+  } else {
+    for (const auto& req : key.requests) {
+      dom.ctx_max = std::max(dom.ctx_max, int(session_kv.get(req.session).filled + req.rows));
+    }
+  }
   if (dom.ctx_max < dom.rows_max) dom.ctx_max = dom.rows_max;
   dom.collect_trace = opts.collect_trace;
   dom.plain_mode = opts.plain_mode;
@@ -184,7 +196,12 @@ PlanDomain make_domain(const PlanFacts& facts, const WorkKey& key, const Offload
 struct BuiltDualPrices {
   bool valid = false;
   BatchKind kind = BatchKind::single;
-  int key_rows_tag = 0;  // 0 for decode widths (<= max_hot_w) when S==N or per key.rows
+  int key_rows_tag = 0;
+  int64_t context_tag = 0;
+  SplitInput split;
+  size_t traced_requests = 0;
+  std::array<RequestShape, FLYX_MAX_ROWS> requests;
+  std::array<SessionKv, FLYX_MAX_ROWS> session_kv;
   uint64_t lru = 0;
 
   std::vector<LayoutGenerator::Layout> exec_layouts;
@@ -203,7 +220,7 @@ struct BuiltDualPrices {
 };
 
 void compute_layout_balance_metrics(const PlanFacts& facts, const TimeSource& time, const PassPricer& pricer,
-                                    const WorkKey& key, const SplitInput& split,
+                                    const WorkKey& key, SessionKvState session_kv, const SplitInput& split,
                                     const std::vector<LayoutGenerator::Layout>& lays,
                                     std::vector<double>& c_ms_out, std::vector<double>& t_ms_out) {
   c_ms_out.assign(lays.size(), 0.0);
@@ -225,11 +242,12 @@ void compute_layout_balance_metrics(const PlanFacts& facts, const TimeSource& ti
     }
 
     const int pass_w = std::max(1, std::min(lay.width, key.rows));
-    PassShape ps{int(key.context_length), pass_w, split.decode_round ? WorkPhase::decode : WorkPhase::prefill, 0, {}};
+    PassShape ps{int(session_kv.get(key.session).filled), pass_w, split.decode_round ? WorkPhase::decode : WorkPhase::prefill, 0, {}};
     ps.emit_head = split.decode_round || pass_w == key.rows;
     if (key.kind == BatchKind::fused_decode) {
       ps.phase = WorkPhase::decode;
       ps.requests = key.requests;
+      ps.session_kv = session_kv;
     }
     OffloadPlan compute_only = lay.plan;
     for (size_t l = 0; l < compute_only.layers.size() && l < facts.memory.layers.size(); ++l) {
@@ -295,9 +313,9 @@ void build_dual_prices_bundle(const PlanFacts& facts, const PlanState& state, co
     return;
   }
 
-  compute_layout_balance_metrics(facts, time, pricer, key, split, out.exec_layouts, out.exec_compute_ms,
+  compute_layout_balance_metrics(facts, time, pricer, key, state.session_kv, split, out.exec_layouts, out.exec_compute_ms,
                                  out.exec_transfer_ms);
-  compute_layout_balance_metrics(facts, time, pricer, key, split, out.opt_layouts, out.opt_compute_ms,
+  compute_layout_balance_metrics(facts, time, pricer, key, state.session_kv, split, out.opt_layouts, out.opt_compute_ms,
                                  out.opt_transfer_ms);
   compute_whole_graph_flags(facts, key, out.exec_layouts, out.exec_whole_graph);
   compute_whole_graph_flags(facts, key, out.opt_layouts, out.opt_whole_graph);
@@ -306,7 +324,7 @@ void build_dual_prices_bundle(const PlanFacts& facts, const PlanState& state, co
   exec_plans.reserve(out.exec_layouts.size());
   for (const auto& l : out.exec_layouts) exec_plans.push_back(l.plan);
 
-  const PlanDomain dom = make_domain(facts, key, opts);
+  const PlanDomain dom = make_domain(facts, key, state.session_kv, opts);
   out.exec_prices = PlanPrices::build(dom, exec_plans, pricer, move_cost, choose, &out.build_missing,
                                       "offload_planner_executable", nullptr, state.residency, state.effective_next(),
                                       LayoutGenerator::implementation_name(), &facts, &state, false);
@@ -427,14 +445,15 @@ void record_generated_traces(const BuiltDualPrices& bundle, const PickScratch& e
   }
 }
 
-PickedPlan run_dual_lookup(BuiltDualPrices& bundle, const WorkKey& key, const SplitInput& split,
+PickedPlan run_dual_lookup(BuiltDualPrices& bundle, const WorkKey& key, SessionKvState session_kv,
+                           const SplitInput& split,
                            PickScratch& scratch, std::string* refusal_detail) {
   if (!bundle.valid || !bundle.exec_prices.has_value()) {
     if (refusal_detail) *refusal_detail = bundle.build_missing;
     return PickedPlan{nullptr, NoPlanReason::no_table, OptimalityStatus::none};
   }
 
-  PickedPlan exec_pick = flyx::plan::pick_offload_plan(*bundle.exec_prices, key, split, scratch);
+  PickedPlan exec_pick = flyx::plan::pick_offload_plan(*bundle.exec_prices, key, split, scratch, session_kv);
   scratch.gap.has_gap = false;
   scratch.gap.executable_total_ms = 0.0;
   scratch.gap.optimal_total_ms = 0.0;
@@ -456,7 +475,7 @@ PickedPlan run_dual_lookup(BuiltDualPrices& bundle, const WorkKey& key, const Sp
   exec_pick.plan = &scratch.owned_chosen_plan;
 
   if (bundle.opt_prices.has_value()) {
-    PickedPlan opt_pick = flyx::plan::pick_offload_plan(*bundle.opt_prices, key, split, bundle.opt_scratch);
+    PickedPlan opt_pick = flyx::plan::pick_offload_plan(*bundle.opt_prices, key, split, bundle.opt_scratch, session_kv);
     if (opt_pick.plan != nullptr) {
       copy_plan_in_place(scratch.owned_optimal_plan, *opt_pick.plan);
       scratch.optimal_total_ms = opt_pick.total_ms;
@@ -541,8 +560,25 @@ struct OffloadPlanner::Impl {
     const PassPricer& pricer = (key.kind == BatchKind::fused_decode) ? *pricer_fused : *pricer_single;
     const TimeSource& ts = (key.kind == BatchKind::fused_decode) ? *time_fused : *time;
     if (split.cuts.empty()) {
+      const int64_t filled = key.kind == BatchKind::single ? state.session_kv.get(key.session).filled : 0;
+      // With no cuts or fresh-tail rule, candidate layout costs depend on
+      // pass widths. Lookup still prices the actual context on a cache hit.
+      const int64_t context_tag = (opts.collect_trace || split.rules.fresh_last >= 0)
+                                      ? filled
+                                      : (split.decode_round ? 0 : filled % std::max(1, split.rules.align));
+      const size_t traced_requests = opts.collect_trace ? key.requests.size() : 0;
+      const int domain_ctx = make_domain(facts, key, state.session_kv, opts).ctx_max;
+      auto same_traced_requests = [&](const BuiltDualPrices& c) {
+        if (c.traced_requests != traced_requests) return false;
+        for (size_t i = 0; i < traced_requests; ++i) {
+          if (!(c.requests[i] == key.requests[i]) ||
+              !(c.session_kv[i] == state.session_kv.get(key.requests[i].session))) return false;
+        }
+        return true;
+      };
       for (auto& c : cache) {
-        if (c.valid && c.kind == key.kind && c.key_rows_tag == key.rows) {
+        if (c.valid && c.kind == key.kind && c.key_rows_tag == key.rows && c.context_tag == context_tag &&
+            c.split == split && c.exec_prices->domain.ctx_max >= domain_ctx && same_traced_requests(c)) {
           c.lru = ++lru_clock;
           return &c;
         }
@@ -557,6 +593,13 @@ struct OffloadPlanner::Impl {
       }
       auto& c = cache[victim];
       c.key_rows_tag = key.rows;
+      c.context_tag = context_tag;
+      c.split = split;
+      c.traced_requests = traced_requests;
+      for (size_t i = 0; i < traced_requests; ++i) {
+        c.requests[i] = key.requests[i];
+        c.session_kv[i] = state.session_kv.get(key.requests[i].session);
+      }
       c.lru = ++lru_clock;
       build_dual_prices_bundle(facts, state, baked, ts, pricer, *move_cost, key, split, opts, c);
       return &c;
@@ -618,7 +661,7 @@ PickedPlan OffloadPlanner::pick_offload_plan(const PlanFacts& facts, const PlanS
   if (!impl_) return PickedPlan{nullptr, NoPlanReason::no_table, OptimalityStatus::none};
   impl_->last_missing.clear();
 
-  const NoPlanReason key_err = validate_work_key(facts, key, &impl_->last_missing);
+  const NoPlanReason key_err = validate_work_key(facts, key, state.session_kv, &impl_->last_missing);
   if (key_err != NoPlanReason::none) {
     return PickedPlan{nullptr, key_err, OptimalityStatus::none};
   }
@@ -629,13 +672,13 @@ PickedPlan OffloadPlanner::pick_offload_plan(const PlanFacts& facts, const PlanS
 
   impl_->ensure_base(facts, state);
   BuiltDualPrices* bundle = impl_->find_or_build(facts, state, key, split);
-  return run_dual_lookup(*bundle, key, split, scratch, &impl_->last_missing);
+  return run_dual_lookup(*bundle, key, state.session_kv, split, scratch, &impl_->last_missing);
 }
 
 PickedPlan OffloadPlanner::solve_from_scratch(const PlanFacts& facts, const PlanState& state, const WorkKey& key,
                                                 const SplitInput& split, PickScratch& scratch,
                                                 std::string* refusal_detail, Options options) {
-  const NoPlanReason key_err = validate_work_key(facts, key, refusal_detail);
+  const NoPlanReason key_err = validate_work_key(facts, key, state.session_kv, refusal_detail);
   if (key_err != NoPlanReason::none) {
     return PickedPlan{nullptr, key_err, OptimalityStatus::none};
   }
@@ -651,7 +694,7 @@ PickedPlan OffloadPlanner::solve_from_scratch(const PlanFacts& facts, const Plan
 
   BuiltDualPrices bundle;
   build_dual_prices_bundle(facts, state, baked, time, pricer, moves, key, split, options, bundle);
-  return run_dual_lookup(bundle, key, split, scratch, refusal_detail);
+  return run_dual_lookup(bundle, key, state.session_kv, split, scratch, refusal_detail);
 }
 
 }  // namespace flyx::plan

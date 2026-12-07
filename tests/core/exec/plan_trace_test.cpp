@@ -685,7 +685,7 @@ void real_load_trace_success_and_off() {
     // (8) Unpriceable runtime unit (exceeding measured rows domain / max_ctx) refuses cleanly with zero fallback.
     // Force a lookup past the built domain via pick_step4_unit_plan and verify refusal names reason.
     plan::PickScratch ref_scratch;
-    const auto ref_res = e.pick_step4_unit_plan(plan::make_single_key(9999, 0), ref_scratch, 999);
+    const auto ref_res = e.pick_step4_unit_plan(plan::make_single_key(9999), ref_scratch, 999);
     check(!ref_res.picked.plan && ref_res.picked.no_plan == plan::NoPlanReason::rows_out_of_range,
           "runtime out-of-range unit refuses explicitly with rows_out_of_range (zero fallback)");
   }

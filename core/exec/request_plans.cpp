@@ -2297,7 +2297,7 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
     }
     plan::PickScratch scratch;
     new_planner_.single_plan_prices->init_scratch(scratch);
-    const plan::PickedPlan picked = plan::pick_offload_plan(*new_planner_.single_plan_prices, *target.pick_key, scratch);
+    const plan::PickedPlan picked = plan::pick_offload_plan(*new_planner_.single_plan_prices, *target.pick_key, scratch, target.pick_session_kv);
     if (!picked.plan) {
       return reject(std::string("PlanPrices lookup refused: ") + plan::no_plan_reason_name(picked.no_plan));
     }

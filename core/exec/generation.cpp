@@ -959,7 +959,8 @@ void Generation::prepare_round(const RoundChoice& round, bool masked, bool again
 
 bool Generation::step4_prepare_prefill_once(int align, const flyx_seq_limits& lim) {
   const int remaining_rows = std::max(1, n_ - pos_);
-  const plan::WorkKey key = plan::make_single_key(remaining_rows, pos_);
+  const plan::WorkKey key = plan::make_single_key(remaining_rows, s_->plan_session_id());
+  const plan::SessionKv kv[] = {{key.session, pos_}};
   plan::SplitInput split_in;
   split_in.rules.max_rows = lim.max_rows;
   split_in.rules.max_snap_lag = lim.max_snap_lag;
@@ -979,7 +980,7 @@ bool Generation::step4_prepare_prefill_once(int align, const flyx_seq_limits& li
   const bool trace_on = e_->plan_trace_writer() && e_->plan_trace_writer()->enabled();
   const uint64_t unit_id = e_->step4_next_unit_id();
   const auto res = e_->pick_step4_unit_plan(key, step4_pick_scratch_, unit_id, 0, &split_in,
-                                            nullptr, /*trace_success=*/false);
+                                            nullptr, /*trace_success=*/false, /*plain_decode_graph=*/false, {kv});
   if (!res.picked.plan) {
     std::string why = std::string("new planner prefill refused: ") + plan::no_plan_reason_name(res.picked.no_plan);
     for (const auto& ev : step4_pick_scratch_.evaluated) {
@@ -993,7 +994,7 @@ bool Generation::step4_prepare_prefill_once(int align, const flyx_seq_limits& li
   if (trace_on) {
     step4_prefill_trace_active_ = true;
     step4_prefill_trace_.unit_id = unit_id;
-    step4_prefill_trace_pick_.emplace(PrefillTracePick{res, key, split_in});
+    step4_prefill_trace_pick_.emplace(PrefillTracePick{res, key, kv[0], split_in});
   }
   step4_prefill_plan_ = *res.picked.plan;
 
@@ -1110,7 +1111,8 @@ void Generation::step4_trace_prefill_pick() {
   // Retain the lookup's price snapshot and use its scratch before the first
   // decode lookup. Format the record while the submitted prefill runs.
   const auto& pick = *step4_prefill_trace_pick_;
-  e_->step4_trace_unit_pick(pick.result, pick.key, pick.split, step4_pick_scratch_, step4_prefill_trace_);
+  e_->step4_trace_unit_pick(pick.result, pick.key, pick.split, step4_pick_scratch_, step4_prefill_trace_,
+                            {std::span<const plan::SessionKv>(&pick.kv, 1)});
   step4_prefill_trace_pick_.reset();
 }
 
@@ -1290,12 +1292,13 @@ bool Generation::step4_pick_decode_plan(const RoundChoice& round, bool plain_dec
   // First time this decode width occurs in this generation (under this PlanPrices generation):
   // run lookup once, trace it, and cache the pick for every later round of the same width.
   const int ctx = static_cast<int>(s_->tokens().size());
-  const plan::WorkKey key = plan::make_single_key(rows, ctx);
+  const plan::WorkKey key = plan::make_single_key(rows, s_->plan_session_id());
+  const plan::SessionKv kv[] = {{key.session, ctx}};
   const uint64_t unit_id = e_->step4_next_unit_id();
   const bool trace_on = trace_out != nullptr && e_->plan_trace_writer() && e_->plan_trace_writer()->enabled();
   const auto res =
       e_->pick_step4_unit_plan(key, step4_pick_scratch_, unit_id, round.width, nullptr, trace_on ? trace_out : nullptr,
-                               /*trace_success=*/true, plain_decode_graph);
+                               /*trace_success=*/true, plain_decode_graph, {kv});
   if (!res.picked.plan) {
     std::string why = std::string("new planner decode refused: ") + plan::no_plan_reason_name(res.picked.no_plan);
     for (const auto& ev : step4_pick_scratch_.evaluated) {

@@ -144,6 +144,18 @@ void populate_assumed_values(const plan::PlanPrices& prices, UnitTraceRecord& re
   }
 }
 
+void UnitTraceRecord::set_work(const plan::WorkKey& key, plan::SessionKvState session_kv) {
+  batch = key.kind;
+  rows = key.rows;
+  session = key.session;
+  context_length = batch == plan::BatchKind::single ? session_kv.get(session).filled : 0;
+  requests.clear();
+  requests.reserve(key.requests.size());
+  for (const auto& req : key.requests) {
+    requests.push_back({session_kv.get(req.session).filled, req.rows, req.session});
+  }
+}
+
 std::string format_unit_trace(const UnitTraceRecord& rec, const plan::PlanPrices* prices) {
   std::ostringstream os;
   os << std::setprecision(9);
@@ -151,8 +163,9 @@ std::string format_unit_trace(const UnitTraceRecord& rec, const plan::PlanPrices
      << ",\"unit_id\":" << rec.unit_id
      << ",\"batch\":\"" << batch_name(rec.batch) << '"'
      << ",\"rows\":" << rec.rows
-     << ",\"context_length\":" << rec.context_length
-     << ",\"draft_tokens\":" << rec.draft_tokens
+     << ",\"context_length\":" << rec.context_length;
+  if (rec.batch == plan::BatchKind::single) os << ",\"session\":" << rec.session;
+  os << ",\"draft_tokens\":" << rec.draft_tokens
      << ",\"cuts\":[";
   for (size_t i = 0; i < rec.cuts.size(); ++i) {
     if (i > 0) os << ',';
@@ -415,7 +428,8 @@ std::string format_decode_reuse_trace(const DecodeReuseTraceRecord& rec) {
 DistinctRunnerUp select_distinct_runner_up(const plan::PlanPrices& prices, const plan::WorkKey& key,
                                            const plan::SplitInput& split_input, const plan::OffloadPlan& winner_plan,
                                            double winner_ms, const plan::CompressedSplit& winner_split,
-                                           const std::vector<plan::PickScratch::EvaluatedCandidate>& evaluated) {
+                                           const std::vector<plan::PickScratch::EvaluatedCandidate>& evaluated,
+                                           plan::SessionKvState session_kv) {
   DistinctRunnerUp out;
   auto has_streamed_layers = [&](int merged_idx, const plan::OffloadPlan& p) -> bool {
     if (merged_idx >= 0 && size_t(merged_idx) < prices.merged_candidates.size()) {
@@ -446,7 +460,7 @@ DistinctRunnerUp select_distinct_runner_up(const plan::PlanPrices& prices, const
 
   plan::CompressedSplit effective_win_split = winner_split;
   if (effective_win_split.runs.empty() && key.kind == plan::BatchKind::single) {
-    plan::split_passes_compressed_into(key, winner_plan.rows_per_pass, split_input, effective_win_split);
+    plan::split_passes_compressed_into(key, winner_plan.rows_per_pass, split_input, effective_win_split, session_kv);
   }
   const bool multi_pass_win = (effective_win_split.total_passes > 1);
 
@@ -459,7 +473,7 @@ DistinctRunnerUp select_distinct_runner_up(const plan::PlanPrices& prices, const
     bool identical_passes = (cp.layers == winner_plan.layers);
     if (identical_passes && key.kind == plan::BatchKind::single) {
       plan::CompressedSplit cand_split;
-      plan::split_passes_compressed_into(key, cp.rows_per_pass, split_input, cand_split);
+      plan::split_passes_compressed_into(key, cp.rows_per_pass, split_input, cand_split, session_kv);
       if (!same_runs(cand_split, effective_win_split)) {
         identical_passes = false;
       }
@@ -575,9 +589,9 @@ void PlanTraceWriter::write_prices_telemetry(const PricesTelemetryTraceRecord& r
 
 void PlanTraceWriter::write_lookup(const plan::PlanPrices& prices, const plan::WorkKey& key,
                                    const plan::SplitInput& split_input, const plan::PickedPlan& picked,
-                                   const plan::PickScratch& scratch, double lookup_us) {
+                                   const plan::PickScratch& scratch, double lookup_us, plan::SessionKvState session_kv) {
   if (!enabled()) return;
-  std::string line = plan::format_lookup_trace(prices, key, split_input, picked, scratch, lookup_us);
+  std::string line = plan::format_lookup_trace(prices, key, split_input, picked, scratch, lookup_us, session_kv);
   if (!line.empty() && line.back() == '\n') line.pop_back();
   write_line(line);
 }

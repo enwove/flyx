@@ -201,14 +201,15 @@ PassList split_passes(int context_pos, int rows, int width, const PassRules& rul
 }
 
 void split_passes_into(const WorkKey& key, const OffloadPlan& plan, const PassRules& rules,
-                       std::vector<PassShape>& out) {
+                       std::vector<PassShape>& out, SessionKvState session_kv) {
   out.clear();
   if (key.rows <= 0) return;
   if (key.kind == BatchKind::single) {
-    if (key.context_length < 0 || key.context_length > std::numeric_limits<int>::max()) return;
+    const int64_t filled = session_kv.get(key.session).filled;
+    if (filled < 0 || filled > std::numeric_limits<int>::max() - key.rows) return;
     const int width = plan.rows_per_pass;
     if (width <= 0 || effective_width(width, rules) <= 0) return;
-    const int context_pos = int(key.context_length);
+    const int context_pos = int(filled);
     const int end_span = context_pos + key.rows;
     int pos = context_pos;
     while (pos < end_span) {
@@ -238,17 +239,19 @@ void split_passes_into(const WorkKey& key, const OffloadPlan& plan, const PassRu
   p.rows = key.rows;
   p.phase = WorkPhase::decode;
   p.requests = key.requests;
+  p.session_kv = session_kv;
   out.push_back(p);
 }
 
-PassList split_passes(const WorkKey& key, const OffloadPlan& plan, const PassRules& rules) {
+PassList split_passes(const WorkKey& key, const OffloadPlan& plan, const PassRules& rules,
+                      SessionKvState session_kv) {
   PassList out;
-  split_passes_into(key, plan, rules, out.passes);
+  split_passes_into(key, plan, rules, out.passes, session_kv);
   return out;
 }
 
 void split_passes_compressed_into(const WorkKey& key, int plan_width, const SplitInput& input,
-                                  CompressedSplit& out) {
+                                  CompressedSplit& out, SessionKvState session_kv) {
   out.clear();
   if (key.rows <= 0) return;
   const int w = effective_width(plan_width, input.rules);
@@ -263,6 +266,7 @@ void split_passes_compressed_into(const WorkKey& key, int plan_width, const Spli
     run.phase = WorkPhase::decode;
     run.is_full_width = (key.rows == w);
     run.requests = key.requests;
+    run.session_kv = session_kv;
     out.runs.push_back(run);
     out.total_passes = 1;
     out.total_rows = key.rows;
@@ -270,12 +274,13 @@ void split_passes_compressed_into(const WorkKey& key, int plan_width, const Spli
     out.valid = true;
     return;
   }
-  if (key.context_length < 0 || key.context_length + int64_t(key.rows) > int64_t(std::numeric_limits<int>::max())) {
+  const int64_t filled = session_kv.get(key.session).filled;
+  if (filled < 0 || filled > std::numeric_limits<int>::max() - key.rows) {
     return;
   }
   if (input.decode_round) {
     if (w < key.rows) return;
-    out.runs.push_back({int(key.context_length), key.rows, 1, 0, WorkPhase::decode, key.rows == w, {}});
+    out.runs.push_back({int(filled), key.rows, 1, 0, WorkPhase::decode, key.rows == w, {}});
     out.total_passes = 1;
     out.total_rows = key.rows;
     out.effective_w = w;
@@ -283,7 +288,7 @@ void split_passes_compressed_into(const WorkKey& key, int plan_width, const Spli
     return;
   }
   const int align = std::max(1, input.rules.align);
-  const int context_pos = int(key.context_length);
+  const int context_pos = int(filled);
   const int end_span = context_pos + key.rows;
   const bool long_pass_active =
       (input.rules.fresh_last >= 0) && (end_span - input.rules.fresh_last > FLYX_MAX_ROWS);
@@ -398,6 +403,7 @@ void expand_compressed_split_into(const CompressedSplit& split, std::vector<Pass
       p.phase = run.phase;
       p.group_id = run.group_id;
       p.requests = run.requests;
+      p.session_kv = run.session_kv;
       out.push_back(p);
     }
   }

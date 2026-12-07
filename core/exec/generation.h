@@ -380,6 +380,7 @@ class Generation {
   struct PrefillTracePick {
     exec::PlanPricesManager::PickUnitResult result;
     plan::WorkKey key;
+    plan::SessionKv kv;
     plan::SplitInput split;
   };
   std::optional<PrefillTracePick> step4_prefill_trace_pick_;

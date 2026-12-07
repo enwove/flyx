@@ -929,11 +929,13 @@ bool Scheduler::launch_rounds() {
     if (idx == batch_cands_.size()) batch_cands_.emplace_back();
     batch_cands_[idx].clear();
     if (r->gen->round_candidates(&batch_cands_[idx])) {
-      const int ctx_pos = r->gen->session() ? static_cast<int>(r->gen->session()->resident_tokens()) : 0;
+      const Session* session = r->gen->session();
+      const int ctx_pos = session ? static_cast<int>(session->resident_tokens()) : 0;
       const uint64_t sess_idx = (fused_prices && fused_prices->baked.has_session_kv_layout(idx)) ? uint64_t(idx) : 0ull;
       for (auto& cand : batch_cands_[idx]) {
         cand.context_length = ctx_pos;
-        cand.session = sess_idx;
+        cand.session = session ? session->plan_session_id() : 0;
+        cand.session_kv_layout = sess_idx;
       }
       batch_ready_.push_back(r->gen.get());
       ++idx;

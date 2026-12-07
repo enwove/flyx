@@ -7292,7 +7292,7 @@ exec::PlanPricesManager::PickUnitResult Engine::pick_step4_unit_plan(const plan:
                                                                      const plan::SplitInput* split_input,
                                                                      exec::UnitTraceRecord* deferred_trace_out,
                                                                      bool trace_success,
-                                                                     bool plain_decode_graph) const {
+                                                                     bool plain_decode_graph, plan::SessionKvState session_kv) const {
   if (!step4_prices_mgr_) {
     exec::PlanPricesManager::PickUnitResult res;
     res.picked = plan::PickedPlan{nullptr, plan::NoPlanReason::no_table};
@@ -7309,8 +7309,8 @@ exec::PlanPricesManager::PickUnitResult Engine::pick_step4_unit_plan(const plan:
     prefill_split = *split_input;
     prefill_split.isolate_last_pass = pass_layers;
   }
-  const auto res = split_input ? step4_prices_mgr_->lookup_unit(key, prefill_split, scratch)
-                               : step4_prices_mgr_->lookup_unit(key, scratch, decode_round, plain_decode_graph);
+  const auto res = split_input ? step4_prices_mgr_->lookup_unit(key, prefill_split, scratch, session_kv)
+                               : step4_prices_mgr_->lookup_unit(key, scratch, decode_round, plain_decode_graph, session_kv);
   const bool trace_on = step4_plan_trace_ && step4_plan_trace_->enabled();
   if (res.picked.no_plan != plan::NoPlanReason::none) {
     const char* why = plan::no_plan_reason_name(res.picked.no_plan);
@@ -7323,16 +7323,13 @@ exec::PlanPricesManager::PickUnitResult Engine::pick_step4_unit_plan(const plan:
     }
     log::error("flyx: Step 4 unit %llu lookup refused: %s (rows=%d ctx=%lld)",
                static_cast<unsigned long long>(unit_id), detail.c_str(), key.rows,
-               static_cast<long long>(key.context_length));
+               static_cast<long long>(session_kv.get(key.session).filled));
     if (trace_on) {
       exec::UnitTraceRecord rec;
       rec.unit_id = unit_id;
-      rec.batch = key.kind;
-      rec.rows = key.rows;
-      rec.context_length = static_cast<int>(key.context_length);
+      rec.set_work(key, session_kv);
       rec.draft_tokens = draft_tokens;
       if (split_input) rec.cuts.assign(split_input->cuts.begin(), split_input->cuts.end());
-      rec.requests.assign(key.requests.begin(), key.requests.end());
       rec.hit = false;
       rec.no_plan_reason = why;
       rec.optimality = "none";
@@ -7374,7 +7371,7 @@ exec::PlanPricesManager::PickUnitResult Engine::pick_step4_unit_plan(const plan:
       trace_split.decode_round = decode_round;
       trace_split.plain_decode_graph = plain_decode_graph;
     }
-    step4_trace_unit_pick(res, key, trace_split, scratch, rec);
+    step4_trace_unit_pick(res, key, trace_split, scratch, rec, session_kv);
     if (deferred_trace_out) {
       *deferred_trace_out = std::move(rec);
     } else {
@@ -7386,7 +7383,7 @@ exec::PlanPricesManager::PickUnitResult Engine::pick_step4_unit_plan(const plan:
 
 void Engine::step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult& res, const plan::WorkKey& key,
                                    const plan::SplitInput& trace_split, const plan::PickScratch& scratch,
-                                   exec::UnitTraceRecord& rec) const {
+                                   exec::UnitTraceRecord& rec, plan::SessionKvState session_kv) const {
   if (!step4_plan_trace_ || !step4_plan_trace_->enabled() || !res.prices || !res.picked.plan) return;
   const bool pass_layers = model_ && model_->pass_layers().enabled();
   plan::SplitInput effective_split = trace_split;
@@ -7397,6 +7394,7 @@ void Engine::step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult
     state.residency = baked.residency;
     state.next_unit_residency = baked.end_residency;
     state.session_kv_layouts = baked.session_kv_layouts;
+    state.session_kv = session_kv;
     state.session_kv_mirror_to_host = baked.session_kv_mirror_to_host;
     state.session_kv_host_copy_bytes_per_pos = baked.session_kv_host_copy_bytes_per_pos;
     state.cached_graph_plans = baked.cached_graph_plans;
@@ -7422,15 +7420,12 @@ void Engine::step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult
     if (!missing.empty()) {
       step4_plan_trace_->write_refusal(comparison.plan ? "optimal_layout" : "layout_comparison", missing, "");
     }
-    step4_plan_trace_->write_lookup(*res.prices, key, effective_split, picked, trace, res.lookup_ns / 1000.0);
+    step4_plan_trace_->write_lookup(*res.prices, key, effective_split, picked, trace, res.lookup_ns / 1000.0, session_kv);
   } else {
-    step4_plan_trace_->write_lookup(*res.prices, key, effective_split, res.picked, scratch, res.lookup_ns / 1000.0);
+    step4_plan_trace_->write_lookup(*res.prices, key, effective_split, res.picked, scratch, res.lookup_ns / 1000.0, session_kv);
   }
-  rec.batch = key.kind;
-  rec.rows = key.rows;
-  rec.context_length = static_cast<int>(key.context_length);
+  rec.set_work(key, session_kv);
   rec.cuts.assign(effective_split.cuts.begin(), effective_split.cuts.end());
-  rec.requests.assign(key.requests.begin(), key.requests.end());
   rec.split_runs = scratch.winner_split.runs;
   rec.hit = true;
   rec.no_plan_reason = "none";
@@ -7461,7 +7456,7 @@ void Engine::step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult
   }
   const exec::DistinctRunnerUp ru = exec::select_distinct_runner_up(
       *res.prices, key, effective_split, *res.picked.plan, scratch.picked_total_ms, scratch.winner_split,
-      scratch.evaluated);
+      scratch.evaluated, session_kv);
   rec.runner_up_reason = ru.reason;
   if (ru.found) {
     rec.runner_up_plan = ru.plan;
@@ -8455,7 +8450,8 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
 
     const std::optional<int> buf_slots =
         cur.buffer_count.has_value() ? cur.buffer_count : cur.table->weight_buffer_slots();
-    const plan::WorkKey req_key = plan::make_single_key(req_rows, req_ctx);
+    const plan::WorkKey req_key = plan::make_single_key(req_rows);
+    const plan::SessionKv req_kv[] = {{req_key.session, req_ctx}};
 
     for (const int g : layer_groups) {
       std::vector<plan::MemoryNeeded::CandidateQuote> group_bills;
@@ -8563,7 +8559,7 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
           continue;
         }
         const plan::UnitPriceBreakdown priced =
-            plan::price_detailed(baked, cand_plan, req_key, pricer, moves, baked.split_rules, false, &cand_ov);
+            plan::price_detailed(baked, cand_plan, req_key, {req_kv}, pricer, moves, baked.split_rules, false, &cand_ov);
         if (!priced.total.ok || !priced.total.proven) {
           saw_missing_measurement = true;
           if (!priced.total.missing.empty()) last_price_err = priced.total.missing;
@@ -8649,11 +8645,11 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
           plan::SplitInput split_in;
           split_in.rules = prices_opt->baked.split_rules;
           const auto t_pick_start = std::chrono::steady_clock::now();
-          const plan::PickedPlan picked = plan::pick_offload_plan(*prices_opt, req_key, split_in, scratch);
+          const plan::PickedPlan picked = plan::pick_offload_plan(*prices_opt, req_key, split_in, scratch, {req_kv});
           const double lookup_us =
               std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_pick_start).count();
           trace_append_line(cur.plan_trace_path,
-                            plan::format_lookup_trace(*prices_opt, req_key, split_in, picked, scratch, lookup_us));
+                            plan::format_lookup_trace(*prices_opt, req_key, split_in, picked, scratch, lookup_us, {req_kv}));
         }
         winning_prices = std::move(*prices_opt);
       } else if (req_ctx + req_rows < winning_ctx_max) {

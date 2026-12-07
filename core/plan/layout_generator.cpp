@@ -500,7 +500,7 @@ void LayoutGenerator::layouts_into(const PlanFacts& facts, const PlanState& stat
   std::string local_missing;
   for (int w : scratch.widths) {
     if (key.kind == BatchKind::single) {
-      split_passes_compressed_into(key, w, split, scratch.split);
+      split_passes_compressed_into(key, w, split, scratch.split, state.session_kv);
       if (!scratch.split.valid || scratch.split.runs.empty()) continue;
     } else {
       scratch.split.runs.clear();
@@ -997,7 +997,7 @@ std::vector<LayoutGenerator::Layout> LayoutGenerator::layouts(const PlanFacts& f
   } else if (!facts.abilities.kernel_widths.empty()) {
     rep_rows = *std::max_element(facts.abilities.kernel_widths.begin(), facts.abilities.kernel_widths.end());
   }
-  WorkKey wk = make_work_key(0, rep_rows);
+  const WorkKey wk = make_single_key(rep_rows);
   SplitInput sp;
   sp.rules = facts.split_rules;
   return layouts(facts, state, wk, sp, mode, missing);

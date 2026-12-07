@@ -191,9 +191,10 @@ class PlanPricesManager {
   // Zero-alloc lookup on current immutable PlanPrices via pick_offload_plan,
   // holding snapshot alive and returning explicit NoPlanReason on refusal.
   PickUnitResult lookup_unit(const plan::WorkKey& key, const plan::SplitInput& split_input,
-                             plan::PickScratch& scratch) const noexcept;
+                             plan::PickScratch& scratch, plan::SessionKvState session_kv = {}) const noexcept;
   PickUnitResult lookup_unit(const plan::WorkKey& key, plan::PickScratch& scratch,
-                             bool decode_round = false, bool plain_decode_graph = false) const noexcept;
+                             bool decode_round = false, bool plain_decode_graph = false,
+                             plan::SessionKvState session_kv = {}) const noexcept;
 
   // Shared helper building both single and fused_decode PlanPrices from generated layouts/plans
   // with explicit start_residency = end_residency = r0_residency.

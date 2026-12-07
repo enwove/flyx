@@ -13,13 +13,14 @@ Owner-directed design (2026-12-05; revised 2026-12-06: lookup key, pass splittin
 ## 1. One pricing rule for every unit of work
 
 A unit of work is what runs next without interruption:
-- a prompt (or the rest of one): `rows` = tokens left to prefill, `context_length` = KV already present;
+- a prompt (or the rest of one) gives the number of tokens left to prefill;
 - one decode round: `rows = 1 + drafts`, known when the round is formed;
 - one fused decode launch (`launch_batch`): several requests in one launch.
 
-Lookup key:
-- `single` (one request: a prompt or one decode round): `(context_length c, rows r)` against that session's table.
-- `fused_decode` (`launch_batch`, at most `FLYX_MAX_ROWS` rows): the launch's real geometry (`std::span<const RequestShape>`), meaning each request's `context_length` and `rows` plus its `session` (whose per-layer KV split comes from the baked state). It is priced exactly at lookup (Section 5) and has no table.
+The lookup takes the current `PlanState` and a `WorkKey`.
+- `single` identifies the session and rows to fill.
+- `fused_decode` identifies each request's rows and session in a `std::span<const RequestShape>`. The launch runs at most `FLYX_MAX_ROWS` rows and is priced exactly at lookup (Section 5).
+- The state supplies each session's filled KV length alongside its per-layer KV layout.
 - Why fused has no `(R, A)` key: equal `R` and `A` can still be different work. Contexts `[0, 4]` and `[2, 2]` have equal `A`, but when host KV starts at position `2` they read different host bytes. Window attention counts pairs differently too. No short summary of a fused launch is safe, and its candidates are few (Section 5), so it is priced from the real geometry.
 - Each kind is priced only from measurements of that kind. Single-request timings are never applied to fused launches.
 - KV layout is session state, identical for every candidate of a unit, so attention time does not change which candidate wins; it changes only the absolute price. The choice between candidates is driven by expert and weight work and by moves.
@@ -138,7 +139,7 @@ The pricer models the exact executor that runs:
 6. **Moves & graph capture**: precompute `M_out`, `M_back`, and uncached `graph_capture_ms` once per merged candidate, plus `JoinStats` telemetry.
 
 ### Lookup (`pick_offload_plan`)
-- `PickedPlan pick_offload_plan(const PlanPrices&, const WorkKey&, const SplitInput&, PickScratch&)` (plus convenience overload using baked `split_rules` and empty cuts).
+- `PickedPlan pick_offload_plan(const PlanPrices&, const WorkKey&, const SplitInput&, PickScratch&, SessionKvState)` (plus convenience overload using baked `split_rules` and empty cuts).
 - `enum class NoPlanReason { none, no_table, wrong_batch_kind, rows_out_of_range, context_out_of_range, launch_too_wide }`.
 - `enum class OptimalityStatus { none, certified_minimum, cheapest_priceable }`.
 - Compressed pass splitting (`split_passes_compressed_into`) produces identical pass lists to `next_prefill_pass` in `O(cuts)` without expanding every pass.
@@ -224,7 +225,7 @@ Two comparisons for every dry-run unit (across target models and decode/prefill/
 ## 13. Replaceable seams
 
 Every replaceable assumption sits behind one seam recording its `implementation_name()` in `PlanSeamNames`:
-- `WorkKey` (`BatchKind`, `rows`, `context_length`, `std::span<const RequestShape> requests`) / `make_work_key`
+- `WorkKey` (`BatchKind`, `rows`, `session`, `std::span<const RequestShape> requests`) / `make_work_key`. `PlanState` supplies the filled KV length for each session.
 - `CandidateSource::enumerate`
 - `layer_inputs_for`
 - `split_passes` / `next_prefill_pass` / `split_passes_branch_points`

@@ -112,16 +112,24 @@ struct DistinctRunnerUp {
 DistinctRunnerUp select_distinct_runner_up(const plan::PlanPrices& prices, const plan::WorkKey& key,
                                            const plan::SplitInput& split_input, const plan::OffloadPlan& winner_plan,
                                            double winner_ms, const plan::CompressedSplit& winner_split,
-                                           const std::vector<plan::PickScratch::EvaluatedCandidate>& evaluated);
+                                           const std::vector<plan::PickScratch::EvaluatedCandidate>& evaluated,
+                                           plan::SessionKvState session_kv = {});
 
 struct UnitTraceRecord {
   uint64_t unit_id = 0;
   plan::BatchKind batch = plan::BatchKind::single;
   int rows = 0;
-  int context_length = 0;
+  int64_t context_length = 0;
+  uint64_t session = 0;
   int draft_tokens = 0;
   std::vector<int> cuts;
-  std::vector<plan::RequestShape> requests;
+  struct Request {
+    int64_t context_length = 0;
+    int rows = 0;
+    uint64_t session = 0;
+  };
+  std::vector<Request> requests;
+  void set_work(const plan::WorkKey& key, plan::SessionKvState session_kv);
   std::vector<plan::SplitRun> split_runs;
 
   bool hit = false;
@@ -211,7 +219,8 @@ class PlanTraceWriter {
   void write_prices_built(const plan::PlanPrices& prices, double build_ms);
   void write_prices_telemetry(const PricesTelemetryTraceRecord& rec);
   void write_lookup(const plan::PlanPrices& prices, const plan::WorkKey& key, const plan::SplitInput& split_input,
-                    const plan::PickedPlan& picked, const plan::PickScratch& scratch, double lookup_us);
+                    const plan::PickedPlan& picked, const plan::PickScratch& scratch, double lookup_us,
+                    plan::SessionKvState session_kv = {});
   void write_unit(const UnitTraceRecord& rec, const plan::PlanPrices* prices = nullptr);
   void write_decode_reuse(const DecodeReuseTraceRecord& rec);
   void write_refusal(const std::string& what, const std::string& missing, const std::string& invalidated);

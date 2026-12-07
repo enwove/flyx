@@ -179,16 +179,17 @@ void test_background_rebuild_and_atomic_swap() {
 
   check(mgr.rebuild_now(b1, speed, "initial"), "initial synchronous rebuild succeeds");
   plan::PickScratch scratch;
-  const auto u1 = mgr.lookup_unit(plan::make_single_key(1, 0), scratch);
+  const auto u1 = mgr.lookup_unit(plan::make_single_key(1), scratch);
   check(u1.picked.no_plan == plan::NoPlanReason::none && u1.picked.plan != nullptr &&
             plan::plan_min_resident_experts(*u1.picked.plan) == 8,
         "lookup_unit returns R0=8 plan via PickScratch");
 
   // Explicit NoPlanReason refusals (zero clamping, zero fallback):
-  const auto u_rows = mgr.lookup_unit(plan::make_single_key(512, 0), scratch);
+  const auto u_rows = mgr.lookup_unit(plan::make_single_key(512), scratch);
   check(u_rows.picked.plan == nullptr && u_rows.picked.no_plan == plan::NoPlanReason::rows_out_of_range,
         "out-of-range rows returns explicit NoPlanReason::rows_out_of_range");
-  const auto u_ctx = mgr.lookup_unit(plan::make_single_key(1, 512), scratch);
+  const plan::SessionKv kv[] = {{7, 512}};
+  const auto u_ctx = mgr.lookup_unit(plan::make_single_key(1, 7), scratch, false, false, {kv});
   check(u_ctx.picked.plan == nullptr && u_ctx.picked.no_plan == plan::NoPlanReason::context_out_of_range,
         "out-of-range context returns explicit NoPlanReason::context_out_of_range");
 

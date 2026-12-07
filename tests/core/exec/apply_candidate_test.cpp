@@ -3723,7 +3723,7 @@ int main() {
       if (ptbl) {
         plan::PickScratch sc;
         ptbl->init_scratch(sc);
-        const auto picked = plan::pick_offload_plan(*ptbl, plan::make_single_key(256, 0), sc);
+        const auto picked = plan::pick_offload_plan(*ptbl, plan::make_single_key(256), sc);
         check(picked.plan && picked.outward_quote && picked.return_quote && picked.return_quote_request &&
                   picked.return_plan,
               "PickedPlan carries outward_quote, return_quote, return_quote_request, and return_plan");

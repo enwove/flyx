@@ -576,10 +576,11 @@ class Engine {
                                                                const plan::SplitInput* split_input = nullptr,
                                                                exec::UnitTraceRecord* deferred_trace_out = nullptr,
                                                                bool trace_success = true,
-                                                               bool plain_decode_graph = false) const;
+                                                               bool plain_decode_graph = false,
+                                                               plan::SessionKvState session_kv = {}) const;
   void step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult& res, const plan::WorkKey& key,
                             const plan::SplitInput& split, const plan::PickScratch& scratch,
-                            exec::UnitTraceRecord& rec) const;
+                            exec::UnitTraceRecord& rec, plan::SessionKvState session_kv) const;
   void step4_write_unit_trace(const exec::UnitTraceRecord& rec) const;
   uint64_t step4_next_unit_id() const { return step4_next_unit_id_.fetch_add(1, std::memory_order_relaxed); }
   uint64_t step4_next_generation_id() const { return step4_next_gen_id_.fetch_add(1, std::memory_order_relaxed); }
@@ -725,6 +726,7 @@ class Engine {
     bool has_cold_path = false;
     // When set and single_plan_prices is built, look up placement via pick_offload_plan.
     std::optional<plan::WorkKey> pick_key;
+    plan::SessionKvState pick_session_kv;
     // Section 3 loan outward move: non-empty borrow tag (e.g. "borrow").
     // Validated by check_borrow_target_for_step_b; arms deferred_return on apply.
     std::optional<std::string> borrow_target;
