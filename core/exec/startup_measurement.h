@@ -439,6 +439,23 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
                              const StartupMeasurementOptions& opts, plan::SpeedTable* speed,
                              StartupMeasurementReport* report);
 
+// One serving row-buffer lifecycle point to measure over the opened weights.
+struct ServingRowBufferProbe {
+  int rows = 0;
+  uint64_t workspace_bytes = 0;
+};
+
+// The widths whose own row buffers the planner may price over the opened weights: every width of the backend's
+// ladder (below the quoted widths too: the narrowest width past the shared buffers is the one a bound needs most,
+// because a series prices no byte count under its smallest point). `workspace_bytes_for_rows` is the backend's
+// workspace for a width (nullopt: it does not fit). A width that needs no more than the shared buffers, a
+// width the live admission refused (`width_shortfalls`), and one past `max_rows` or off `align` take none.
+// One probe per distinct byte count, in rising bytes (the widest probe that does not fit ends the series).
+std::vector<ServingRowBufferProbe> serving_row_buffer_probe_ladder(
+    const std::vector<int>& ladder_widths, int max_rows, int align, uint64_t shared_row_buffer_bytes,
+    const std::vector<StartupWidthRoom>& width_shortfalls,
+    const std::function<std::optional<uint64_t>(int rows)>& workspace_bytes_for_rows);
+
 // Formats a canonical human-readable KernelScope name for diagnostics/refusals.
 std::string format_kernel_scope(const plan::KernelScope& scope, int rows = -1, int context_pos = -1);
 

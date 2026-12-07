@@ -386,6 +386,34 @@ interfaces::LayerWorkInput prepare_probe_work_input(const plan::BakedState& bake
 
 }  // namespace
 
+std::vector<ServingRowBufferProbe> serving_row_buffer_probe_ladder(
+    const std::vector<int>& ladder_widths, int max_rows, int align, uint64_t shared_row_buffer_bytes,
+    const std::vector<StartupWidthRoom>& width_shortfalls,
+    const std::function<std::optional<uint64_t>(int rows)>& workspace_bytes_for_rows) {
+  std::vector<int> widths = ladder_widths;
+  std::sort(widths.begin(), widths.end());
+  widths.erase(std::unique(widths.begin(), widths.end()), widths.end());
+  std::vector<ServingRowBufferProbe> probes;
+  for (int width : widths) {
+    if (width <= 0 || width > max_rows || width % std::max(1, align) != 0) continue;
+    if (std::any_of(width_shortfalls.begin(), width_shortfalls.end(),
+                    [width](const StartupWidthRoom& room) { return room.width == width; })) {
+      continue;
+    }
+    const std::optional<uint64_t> bytes = workspace_bytes_for_rows(width);
+    if (!bytes || *bytes == 0 || *bytes <= shared_row_buffer_bytes) continue;
+    if (std::any_of(probes.begin(), probes.end(),
+                    [&](const ServingRowBufferProbe& probe) { return probe.workspace_bytes == *bytes; })) {
+      continue;
+    }
+    probes.push_back({width, *bytes});
+  }
+  std::sort(probes.begin(), probes.end(), [](const ServingRowBufferProbe& a, const ServingRowBufferProbe& b) {
+    return a.workspace_bytes < b.workspace_bytes;
+  });
+  return probes;
+}
+
 std::string format_kernel_scope(const plan::KernelScope& scope, int rows, int context_pos) {
   char buf[320];
   if (rows > 0 && context_pos >= 0) {

@@ -2,8 +2,10 @@
 // Startup measurement & persistence tests (2D offload Step 4, C1).
 #include "core/exec/startup_measurement.h"
 
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -1280,6 +1282,69 @@ void test_backend_ladder_ignores_serving_boundary() {
   }
 }
 
+// The serving row-buffer series must reach below the narrowest quoted width: a series prices no byte count under its
+// smallest point, so a ladder width of 384 rows (a candidate of every unit, never a quoted one) was unpriced.
+void test_serving_row_buffer_ladder_reaches_below_512_rows() {
+  constexpr uint64_t kMiB = 1ull << 20;
+  const std::vector<int> ladder = {1, 16, 32, 64, 128, 256, 384, 385, 512, 513, 640, 641, 736, 768, 1024, 2048,
+                                   4096, 8192, 16384, 32768};
+  // The backend's workspace grows with the rows; 256 rows is the shared buffer.
+  auto workspace = [](int rows) -> std::optional<uint64_t> {
+    if (rows > 20000) return std::nullopt;
+    return uint64_t(rows) * 600 * 1024 + 40 * kMiB;
+  };
+  const uint64_t shared = *workspace(256);
+  const std::vector<exec::StartupWidthRoom> shortfalls = {{16384, 5842665472ull, 3456732160ull}};
+  const auto probes = exec::serving_row_buffer_probe_ladder(ladder, 32768, 1, shared, shortfalls, workspace);
+
+  auto rows_of = [&](int rows) {
+    return std::find_if(probes.begin(), probes.end(), [rows](const auto& p) { return p.rows == rows; });
+  };
+  check(rows_of(384) != probes.end(), "a 384-row serving row buffer is probed");
+  check(rows_of(384) != probes.end() && rows_of(384)->workspace_bytes == *workspace(384),
+        "the 384-row probe takes the backend's workspace bytes");
+  check(rows_of(385) != probes.end() && rows_of(512) != probes.end() && rows_of(640) != probes.end() &&
+            rows_of(736) != probes.end() && rows_of(768) != probes.end(),
+        "ladder widths between the quoted widths are probed too");
+  check(!probes.empty() && probes.front().rows == 384,
+        "the narrowest probe is the first width past the shared buffers, below 512 rows");
+  check(rows_of(256) == probes.end() && rows_of(128) == probes.end() && rows_of(1) == probes.end(),
+        "widths inside the shared row buffers need no serving probe");
+  check(rows_of(16384) == probes.end() && rows_of(32768) == probes.end(),
+        "a refused width and one that does not fit take no probe");
+  check(rows_of(8192) != probes.end(), "the widest width that fits is probed");
+  check(std::is_sorted(probes.begin(), probes.end(),
+                       [](const auto& a, const auto& b) { return a.workspace_bytes < b.workspace_bytes; }),
+        "probes rise in bytes");
+
+  // The series the probes make prices every ladder width past the shared buffers, 384 rows included.
+  plan::SpeedTable speed;
+  for (const auto& probe : probes) {
+    const double ms = 1.0 + double(probe.workspace_bytes) / double(kMiB) * 0.02;
+    check(plan::record_row_buffer_point(speed, false, double(probe.workspace_bytes), ms, ms * 1.1, 3, nullptr, true) &&
+              plan::record_row_buffer_point(speed, true, double(probe.workspace_bytes), ms, ms * 1.1, 3, nullptr, true),
+          "serving point recorded at " + std::to_string(probe.rows) + " rows");
+  }
+  const plan::TimeSource time(speed, plan::BatchKind::single);
+  for (int width : ladder) {
+    const auto bytes = workspace(width);
+    if (!bytes || *bytes <= shared || width == 16384) continue;
+    const auto alloc = time.row_buffer_alloc_ms(double(*bytes), false, true);
+    const auto release = time.row_buffer_free_ms(double(*bytes), false, true);
+    check(alloc.ok && release.ok, "serving alloc and free are priced at " + std::to_string(width) + " rows");
+  }
+  // The old series (quoted widths only) left 384 rows unpriced.
+  plan::SpeedTable quoted_only;
+  for (int width : {512, 1024, 2048, 4096, 8192}) {
+    const double bytes = double(*workspace(width));
+    plan::record_row_buffer_point(quoted_only, false, bytes, 10.0, 11.0, 3, nullptr, true);
+    plan::record_row_buffer_point(quoted_only, true, bytes, 10.0, 11.0, 3, nullptr, true);
+  }
+  const plan::TimeSource quoted_time(quoted_only, plan::BatchKind::single);
+  check(!quoted_time.row_buffer_alloc_ms(double(*workspace(384)), false, true).ok,
+        "quoted widths alone leave the 384-row serving alloc unpriced (the defect)");
+}
+
 }  // namespace
 
 int main() {
@@ -1292,5 +1357,6 @@ int main() {
   test_non_grid_tail_and_exact_width_shortfall();
   test_probe_uses_exact_weight_storage_representative();
   test_backend_ladder_ignores_serving_boundary();
+  test_serving_row_buffer_ladder_reaches_below_512_rows();
   return flyx::test::finish("startup_measurement_test");
 }

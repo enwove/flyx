@@ -11725,6 +11725,48 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         });
         if (!dup) rb_targets.push_back(RbProbeTarget{ws_b, pl.rows_per_pass, pl});
       }
+      // The layout generator prices every width of the ladder, not only the widths the memory table quoted.
+      // A bound needs a measured point at or below the bytes it prices, so measure each ladder width that
+      // takes its own row buffers (the narrowest, 384 rows, sits below the narrowest quoted width).
+      {
+        std::vector<int> ladder_widths = legal_probe_widths;
+        if (live_abilities) {
+          ladder_widths.insert(ladder_widths.end(), live_abilities->kernel_widths.begin(),
+                               live_abilities->kernel_widths.end());
+          ladder_widths.insert(ladder_widths.end(), live_abilities->graph_widths.begin(),
+                               live_abilities->graph_widths.end());
+        }
+        const uint64_t sequence_bytes = real_loaded_size.device * uint64_t(std::max(1, session_limit));
+        const auto room_bytes = [&](int rows) -> std::optional<uint64_t> {
+          const auto room = exec::query_prefill_workspace(api_, bm_, rows, interfaces::PrefillOrder::pass_by_pass);
+          if (!room || room->workspace_bytes > room->workspace_budget_bytes -
+                                                   std::min(room->workspace_budget_bytes, sequence_bytes)) {
+            return std::nullopt;
+          }
+          return room->workspace_bytes;
+        };
+        const auto shared_room =
+            runtime_baked.shared_row_buffers > 0 ? room_bytes(runtime_baked.shared_row_buffers) : std::nullopt;
+        const plan::OffloadPlan* template_plan = !rb_targets.empty()  ? &rb_targets.front().plan
+                                                 : !qset.plans.empty() ? &qset.plans.front()
+                                                                       : &cand_plans.front();
+        std::vector<RbProbeTarget> ladder_targets;
+        for (const auto& probe : exec::serving_row_buffer_probe_ladder(
+                 ladder_widths, std::max(1, w_max), std::max(1, prefill_align_), shared_room.value_or(0),
+                 startup_rep.width_shortfalls, room_bytes)) {
+          const bool quoted = std::any_of(rb_targets.begin(), rb_targets.end(), [&](const RbProbeTarget& t) {
+            return t.workspace_bytes == probe.workspace_bytes;
+          });
+          if (quoted) continue;
+          RbProbeTarget target{probe.workspace_bytes, probe.rows, *template_plan};
+          target.plan.rows_per_pass = probe.rows;
+          target.plan.own_row_buffers = true;
+          target.plan.order = interfaces::PrefillOrder::pass_by_pass;
+          ladder_targets.push_back(std::move(target));
+        }
+        rb_targets.insert(rb_targets.end(), std::make_move_iterator(ladder_targets.begin()),
+                          std::make_move_iterator(ladder_targets.end()));
+      }
       std::sort(rb_targets.begin(), rb_targets.end(),
                 [](const RbProbeTarget& a, const RbProbeTarget& b) { return a.workspace_bytes < b.workspace_bytes; });
       if (!rb_targets.empty()) {
