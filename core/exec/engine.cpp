@@ -7151,11 +7151,14 @@ void Engine::step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult
                                    const plan::SplitInput& trace_split, const plan::PickScratch& scratch,
                                    exec::UnitTraceRecord& rec) const {
   if (!step4_plan_trace_ || !step4_plan_trace_->enabled() || !res.prices || !res.picked.plan) return;
-  step4_plan_trace_->write_lookup(*res.prices, key, trace_split, res.picked, scratch, res.lookup_ns / 1000.0);
+  const bool pass_layers = model_ && model_->pass_layers().enabled();
+  plan::SplitInput effective_split = trace_split;
+  if (!effective_split.decode_round && pass_layers) effective_split.isolate_last_pass = true;
+  step4_plan_trace_->write_lookup(*res.prices, key, effective_split, res.picked, scratch, res.lookup_ns / 1000.0);
   rec.batch = key.kind;
   rec.rows = key.rows;
   rec.context_length = static_cast<int>(key.context_length);
-  rec.cuts.assign(trace_split.cuts.begin(), trace_split.cuts.end());
+  rec.cuts.assign(effective_split.cuts.begin(), effective_split.cuts.end());
   rec.requests.assign(key.requests.begin(), key.requests.end());
   rec.split_runs = scratch.winner_split.runs;
   rec.hit = true;
@@ -7185,7 +7188,8 @@ void Engine::step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult
     rec.candidates.push_back(std::move(ce));
   }
   const exec::DistinctRunnerUp ru = exec::select_distinct_runner_up(
-      *res.prices, key, trace_split, *res.picked.plan, scratch.picked_total_ms, scratch.winner_split, scratch.evaluated);
+      *res.prices, key, effective_split, *res.picked.plan, scratch.picked_total_ms, scratch.winner_split,
+      scratch.evaluated);
   rec.runner_up_reason = ru.reason;
   if (ru.found) {
     rec.runner_up_plan = ru.plan;
@@ -7201,27 +7205,55 @@ void Engine::step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult
   rec.hidden_transfers = scratch.winner_hidden_transfers;
   rec.joins = scratch.winner_joins;
   exec::populate_assumed_values(*res.prices, rec);
+  const plan::QuotedCandidate* qc =
+      (res.prices->has_quoted_candidates && scratch.picked_candidate_index >= 0 &&
+       size_t(scratch.picked_candidate_index) < res.prices->candidates.size())
+          ? &res.prices->candidates[size_t(scratch.picked_candidate_index)]
+          : nullptr;
+  auto populate_decode_boundary_stages = [&](const plan::PassShape& ps, double pass_ms) {
+    if (!pass_layers || !res.prices->lookup_pricer.has_value() || ps.phase != plan::WorkPhase::decode || ps.rows != 1) {
+      return;
+    }
+    const auto& pricer = *res.prices->lookup_pricer;
+    std::vector<interfaces::LayerWork> layers;
+    if (pricer.build_single_pass_work(rec.chosen_plan, ps, qc, layers) && layers.size() > 2 &&
+        pricer.baked().layer_static.front().kind == interfaces::LayerKind::embed) {
+      rec.priced_layer_body_ms = pass_ms;
+      for (const auto* layer : {&layers.front(), &layers.back()}) {
+        for (const auto& stage : layer->stages) {
+          const auto price = pricer.time_source().stage_ms(stage, plan::stage_work(stage), pricer.baked().cpu_threads,
+                                                           stage.measurement_rows, ps.context_pos, ps.context_pos + 1);
+          if (!price.ok) continue;
+          rec.priced_boundary_stages.emplace_back(stage.kernel, price.ms);
+          rec.priced_layer_body_ms -= price.ms;
+        }
+      }
+    }
+  };
   if (rec.split_runs.size() == 1 && rec.split_runs.front().count == 1) {
     // The chosen unit's pass price already describes this entire pass.
     rec.priced_pass_ms_list.push_back(rec.priced_pass_ms);
+    const auto& run = rec.split_runs.front();
+    plan::PassShape ps;
+    ps.context_pos = int(run.start_context);
+    ps.rows = run.width;
+    ps.phase = run.phase;
+    ps.group_id = run.group_id;
+    ps.emit_head = true;
+    populate_decode_boundary_stages(ps, rec.priced_pass_ms);
   } else if (res.prices->lookup_pricer.has_value() && !rec.split_runs.empty()) {
-    const plan::QuotedCandidate* qc =
-        (res.prices->has_quoted_candidates && scratch.picked_candidate_index >= 0 &&
-         size_t(scratch.picked_candidate_index) < res.prices->candidates.size())
-            ? &res.prices->candidates[size_t(scratch.picked_candidate_index)]
-            : nullptr;
     constexpr size_t kMaxTracedPasses = 512;
     for (const auto& run : rec.split_runs) {
       for (int k = 0; k < run.count && rec.priced_pass_ms_list.size() < kMaxTracedPasses; ++k) {
         plan::PassShape ps;
         ps.context_pos = int(run.start_context + int64_t(k) * int64_t(run.width));
         ps.rows = run.width;
-        ps.phase = (run.width <= FLYX_MAX_ROWS && rec.split_runs.size() == 1 && run.count == 1)
-                       ? plan::WorkPhase::decode
-                       : plan::WorkPhase::prefill;
+        ps.phase = run.phase;
         ps.group_id = run.group_id;
+        ps.emit_head = &run == &rec.split_runs.back() && k + 1 == run.count;
         const auto pt = res.prices->lookup_pricer->pass_time(rec.chosen_plan, ps, nullptr, qc);
         rec.priced_pass_ms_list.push_back(pt.ok ? pt.ms : 0.0);
+        if (pt.ok) populate_decode_boundary_stages(ps, pt.ms);
       }
     }
   }

@@ -403,7 +403,8 @@ std::shared_ptr<plan::MemoryTable> make_dryrun_memory_table(
     const flyx_memory_info& mem_info, const std::vector<int>& legal_widths,
     const std::vector<interfaces::ColdExpertPath>& cold_paths,
     const std::vector<interfaces::PrefillOrder>& orders,
-    std::vector<plan::QuoteRequest>* out_reqs = nullptr) {
+    std::vector<plan::QuoteRequest>* out_reqs = nullptr,
+    plan::MemoryTable::AvailableMemory* out_avail = nullptr) {
   const auto* api = engine.api();
   flyx_bmodel* bm = const_cast<flyx_bmodel*>(engine.bmodel());
   const auto& model = engine.model();
@@ -485,17 +486,14 @@ std::shared_ptr<plan::MemoryTable> make_dryrun_memory_table(
     return oo;
   };
 
-  plan::MemoryTable::Backend be;
-  be.resource_snapshot = [free_vram = est_avail_vram, total_ram]() -> std::optional<plan::MemoryTable::AvailableMemory> {
-    plan::MemoryTable::AvailableMemory am;
-    am.free_vram = free_vram;
-    am.pinned_host_budget = total_ram / 2;
-    am.pageable_host_budget = total_ram;
-    am.total_host_budget = total_ram;
-    am.disk_staging_budget = 16ull << 30;
-    am.resource_version = 1;
-    return am;
-  };
+  plan::MemoryTable::AvailableMemory am;
+  am.free_vram = est_avail_vram;
+  am.pinned_host_budget = total_ram / 2;
+  am.pageable_host_budget = total_ram;
+  am.total_host_budget = total_ram;
+  am.disk_staging_budget = 16ull << 30;
+  am.resource_version = 1;
+  if (out_avail) *out_avail = am;
 
   // Build deduplicated QuoteRequest grid:
   // - Expert fractions {0, r0/4, r0/2, 3*r0/4, r0} (plus all fitting counts up to max_experts_any)
@@ -555,67 +553,42 @@ std::shared_ptr<plan::MemoryTable> make_dryrun_memory_table(
   }
 
   if (out_reqs) *out_reqs = all_reqs;
-  be.supported_candidates = [all_reqs](const flyx_seq_layout&) -> std::optional<std::vector<plan::QuoteRequest>> {
-    return all_reqs;
-  };
 
-  be.main_model_memory = [api, &desc, mem_info, fill_open_opts, n_moe_layers, single_exp_bytes_avg,
-                          max_experts_any](const plan::QuoteRequest& req)
-      -> std::optional<plan::MemoryTable::MainModelMemory> {
+  auto observe_candidate = [&](const plan::QuoteRequest& req) -> plan::MemoryTable::ObservedCandidateSizing {
+    plan::MemoryTable::ObservedCandidateSizing obs;
+    obs.request = req;
     std::string opt_str;
     flyx_open_options oo = fill_open_opts(req, opt_str);
     flyx_load_estimate est{};
-    if (!api || !api->estimate_load ||
-        api->estimate_load(&desc, &oo, mem_info.total, mem_info.total, &est) != 0) {
-      return std::nullopt;
+    if (api && api->estimate_load &&
+        api->estimate_load(&desc, &oo, mem_info.total, mem_info.total, &est) == 0) {
+      plan::MemoryTable::MainModelMemory m;
+      m.device_bytes = est.weights_bytes;
+      m.pinned_ram_bytes = est.offload_pinned_bytes;
+      m.pageable_ram_bytes = est.offload_pageable_bytes;
+      const uint64_t cold_exp = uint64_t(std::max(0, max_experts_any - req.gpu_experts_per_layer)) *
+                                uint64_t(n_moe_layers) * single_exp_bytes_avg;
+      const uint64_t host_tot = m.pinned_ram_bytes + m.pageable_ram_bytes;
+      m.cold_expert_ram_bytes = std::min(cold_exp, host_tot);
+      const uint64_t general_host = host_tot - m.cold_expert_ram_bytes;
+      if (general_host > 0) {
+        m.main_model_non_expert_prefill_pcie_traffic = plan::MemoryNeeded::CandidateQuote::PcieTraffic{
+            general_host, plan::MemoryNeeded::CandidateQuote::Phase::prefill,
+            plan::MemoryNeeded::CandidateQuote::BytesPer::pass,
+            plan::MemoryNeeded::CandidateQuote::BytesCountedBy::backend_formula, "", true};
+        m.main_model_non_expert_decode_pcie_traffic = plan::MemoryNeeded::CandidateQuote::PcieTraffic{
+            general_host, plan::MemoryNeeded::CandidateQuote::Phase::decode,
+            plan::MemoryNeeded::CandidateQuote::BytesPer::round,
+            plan::MemoryNeeded::CandidateQuote::BytesCountedBy::backend_formula, "", true};
+      }
+      obs.main_model_memory = m;
+      obs.workspace_quote = est.prefill_fixed_bytes + uint64_t(std::max(1, req.rows_per_pass)) * est.prefill_row_bytes;
     }
-    plan::MemoryTable::MainModelMemory m;
-    m.device_bytes = est.weights_bytes;
-    m.pinned_ram_bytes = est.offload_pinned_bytes;
-    m.pageable_ram_bytes = est.offload_pageable_bytes;
-    const uint64_t cold_exp = uint64_t(std::max(0, max_experts_any - req.gpu_experts_per_layer)) *
-                              uint64_t(n_moe_layers) * single_exp_bytes_avg;
-    const uint64_t host_tot = m.pinned_ram_bytes + m.pageable_ram_bytes;
-    m.cold_expert_ram_bytes = std::min(cold_exp, host_tot);
-    const uint64_t general_host = host_tot - m.cold_expert_ram_bytes;
-    if (general_host > 0) {
-      m.main_model_non_expert_prefill_pcie_traffic = plan::MemoryNeeded::CandidateQuote::PcieTraffic{
-          general_host, plan::MemoryNeeded::CandidateQuote::Phase::prefill,
-          plan::MemoryNeeded::CandidateQuote::BytesPer::pass,
-          plan::MemoryNeeded::CandidateQuote::BytesCountedBy::backend_formula, "", true};
-      m.main_model_non_expert_decode_pcie_traffic = plan::MemoryNeeded::CandidateQuote::PcieTraffic{
-          general_host, plan::MemoryNeeded::CandidateQuote::Phase::decode,
-          plan::MemoryNeeded::CandidateQuote::BytesPer::round,
-          plan::MemoryNeeded::CandidateQuote::BytesCountedBy::backend_formula, "", true};
+    if (api && api->seq_size && bm) {
+      flyx_seq_size sz{};
+      flyx_seq_layout l = req.layout;
+      if (api->seq_size(bm, &l, &sz) == 0) obs.seq_size = sz;
     }
-    return m;
-  };
-
-  be.seq_size = [api, bm](const plan::QuoteRequest& req) -> std::optional<flyx_seq_size> {
-    if (!api || !api->seq_size || !bm) return std::nullopt;
-    flyx_seq_size sz{};
-    flyx_seq_layout l = req.layout;
-    if (api->seq_size(bm, &l, &sz) != 0) return std::nullopt;
-    return sz;
-  };
-
-  be.workspace_quote = [api, &desc, mem_info, fill_open_opts](const plan::QuoteRequest& req) -> std::optional<uint64_t> {
-    std::string opt_str;
-    flyx_open_options oo = fill_open_opts(req, opt_str);
-    flyx_load_estimate est{};
-    if (!api || !api->estimate_load ||
-        api->estimate_load(&desc, &oo, mem_info.total, mem_info.total, &est) != 0) {
-      return std::nullopt;
-    }
-    return est.prefill_fixed_bytes + uint64_t(std::max(1, req.rows_per_pass)) * est.prefill_row_bytes;
-  };
-
-  be.weight_buffer_slots = [buffer_count]() -> std::optional<int> {
-    return std::max(1, buffer_count > 0 ? buffer_count : 2);
-  };
-
-  be.move_bytes = [r0_experts, n_moe_layers, single_exp_bytes_avg](
-                      const plan::QuoteRequest& req) -> std::optional<std::pair<std::optional<uint64_t>, std::optional<uint64_t>>> {
     int e_cur = r0_experts;
     if (req.current_candidate_id) {
       const size_t pos = req.current_candidate_id->find("/E");
@@ -632,40 +605,29 @@ std::shared_ptr<plan::MemoryTable> make_dryrun_memory_table(
       }
     }
     if (n_moe_layers <= 0 || req.gpu_experts_per_layer == e_cur) {
-      return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{uint64_t(0), uint64_t(0)};
+      obs.move_bytes = std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{uint64_t(0), uint64_t(0)};
+    } else {
+      const uint64_t delta = uint64_t(std::abs(e_cur - req.gpu_experts_per_layer)) *
+                             uint64_t(n_moe_layers) * std::max<uint64_t>(4096, single_exp_bytes_avg);
+      if (req.gpu_experts_per_layer < e_cur) {
+        obs.move_bytes = std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{delta, uint64_t(0)};
+      } else {
+        obs.move_bytes = std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{uint64_t(0), delta};
+      }
     }
-    const uint64_t delta = uint64_t(std::abs(e_cur - req.gpu_experts_per_layer)) *
-                           uint64_t(n_moe_layers) * std::max<uint64_t>(4096, single_exp_bytes_avg);
-    if (req.gpu_experts_per_layer < e_cur) {
-      return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{delta, uint64_t(0)};
-    }
-    return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{uint64_t(0), delta};
-  };
-
-  be.qsa_pcie_traffic_counted_by = [](const plan::QuoteRequest&) {
-    return plan::MemoryTable::Backend::QsaPcieTrafficCountedBy{};
-  };
-
-  be.host_kv_copy_bytes_per_pos = [snap, &desc](const plan::QuoteRequest& req) -> std::optional<std::vector<double>> {
-    const int copies = snap.seq_size ? snap.seq_size->copies : 0;
+    obs.has_qsa_pcie_traffic_counted_by = true;
+    obs.qsa_pcie_traffic_counted_by = plan::MemoryTable::QsaPcieTrafficCountedBy{};
     auto widths = compute_dryrun_hosted_copy_widths(snap, desc, req.layout, copies);
-    if (widths.empty()) return std::nullopt;
-    return widths;
+    if (!widths.empty()) obs.host_kv_copy_bytes_per_pos = std::move(widths);
+    return obs;
   };
 
-  be.plan_facts = [snap]() -> std::optional<flyx_plan_facts> {
-    if (snap.plan_facts) return *snap.plan_facts;
-    return std::nullopt;
-  };
-
-  be.expert_cold_routes = [api, bm](int rows) -> std::optional<std::vector<double>> {
-    if (!api || !api->expert_cold_routes || !bm) return std::nullopt;
-    std::vector<double> out(257, 0.0);
-    const int32_t n = api->expert_cold_routes(bm, rows, out.data(), int(out.size()));
-    if (n <= 0 || n > int(out.size())) return std::nullopt;
-    out.resize(size_t(n));
-    return out;
-  };
+  plan::MemoryTable::ObservedSizing obs;
+  obs.has_supported_candidates = true;
+  obs.supported_candidates = all_reqs;
+  obs.weight_buffer_slots = std::max(1, buffer_count > 0 ? buffer_count : 2);
+  obs.candidates.reserve(all_reqs.size());
+  for (const auto& req : all_reqs) obs.candidates.push_back(observe_candidate(req));
 
   (void)n_mtp;
   (void)n_ple;
@@ -676,7 +638,7 @@ std::shared_ptr<plan::MemoryTable> make_dryrun_memory_table(
   plan::MemorySizeCalculator calc;
   if (snap.load_estimate) calc = shadow_memory_size_calculator(snap);
   if (calc.capacity_padding <= 0) calc.capacity_padding = 1;
-  return std::make_shared<plan::MemoryTable>(std::move(be), std::move(entries), calc);
+  return std::make_shared<plan::MemoryTable>(std::move(obs), std::move(entries), calc);
 }
 
 int run_overhead_check(const std::string& model_path, bool enable_planner, uint64_t seed) {
@@ -1007,14 +969,16 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
   const uint64_t host_ram_budget = 64ull << 30;
   const int buf_count = 2;
   std::vector<plan::QuoteRequest> outward_reqs;
+  plan::MemoryTable::AvailableMemory dryrun_avail;
   auto mem_table = make_dryrun_memory_table(*engine, minfo, baked, layer_dims, gpu_layers, gpu_experts, w_max,
                                             max_experts_any, ctx_max, host_ram_budget, buf_count, mem_info,
-                                            legal_widths, supported_cps, supported_orders, &outward_reqs);
+                                            legal_widths, supported_cps, supported_orders, &outward_reqs,
+                                            &dryrun_avail);
 
   std::string quote_err;
   bool printed_quote_err = false;
   for (const auto& req : outward_reqs) {
-    if (!mem_table->memory_needed(req, &quote_err) && !printed_quote_err) {
+    if (!mem_table->memory_needed(req, dryrun_avail, &quote_err) && !printed_quote_err) {
       std::fprintf(stderr, "first outward memory_needed failed (E=%d R=%d): %s\n",
                    req.gpu_experts_per_layer, req.rows_per_pass, quote_err.c_str());
       printed_quote_err = true;
@@ -1035,7 +999,7 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
     ret.committed_sessions = 1;
     ret.current_candidate_id = b.candidate_id;
     std::string ret_err;
-    if (!mem_table->memory_needed(ret, &ret_err)) {
+    if (!mem_table->memory_needed(ret, dryrun_avail, &ret_err)) {
       std::fprintf(stderr, "return memory_needed failed (%s -> %s): %s\n",
                    b.candidate_id.c_str(), baked.end_candidate_id.value_or("").c_str(), ret_err.c_str());
     }
@@ -1061,7 +1025,7 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
     qr_q.kv_full_precision_rows = base_layout.strata_from;
     qr_q.committed_sessions = 1;
     qr_q.current_candidate_id = baked.start_candidate_id;
-    if (const auto f = mem_table->memory_needed(qr_q, nullptr); f && !f->candidates.empty()) {
+    if (const auto f = mem_table->memory_needed(qr_q, dryrun_avail, nullptr); f && !f->candidates.empty()) {
       est_vram = f->candidates.front().device_bytes + f->candidates.front().workspace_bytes +
                  f->candidates.front().session.device_bytes;
       est_host = f->candidates.front().pinned_ram_bytes + f->candidates.front().pageable_ram_bytes;
@@ -2122,14 +2086,14 @@ int main(int argc, char** argv) {
   // Enumerate candidate plans via L2 CandidateSource (with base fallback for dense single-placement control).
   std::vector<plan::OffloadPlan> candidates;
   {
-    plan::MemoryTable mem_table(make_shadow_memory_table_backend(snap, api, bm),
+    plan::MemoryTable mem_table(make_shadow_observed_sizing(snap),
                                 shadow_memory_entries(snap),
                                 shadow_memory_size_calculator(snap), {},
                                 /*shadow_only=*/true);
     const int strata_from = snap.seq_layout ? snap.seq_layout->strata_from : 0;
     const plan::QuoteRequest qreq = make_shadow_quote_request(snap, strata_from);
     std::string qerr;
-    if (mem_table.memory_needed(qreq, &qerr).has_value()) {
+    if (mem_table.memory_needed(qreq, make_shadow_available_memory(snap), &qerr).has_value()) {
       std::string enum_err;
       for (const auto& qc : plan::CandidateSource::enumerate(baked, mem_table, &enum_err)) {
         if (qc.fits) candidates.push_back(qc.plan);

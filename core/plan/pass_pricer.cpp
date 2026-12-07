@@ -175,7 +175,7 @@ bool stage_fields_identical(const interfaces::WorkStage& sa, const interfaces::W
          sa.releases_weight_buffer == sb.releases_weight_buffer &&
          sa.waits_for_prev_layer_gpu == sb.waits_for_prev_layer_gpu &&
          sa.weight_buffer_slot == sb.weight_buffer_slot && sa.needs_host_bounce == sb.needs_host_bounce &&
-         sa.is_head_last_only == sb.is_head_last_only &&
+         sa.is_head_last_only == sb.is_head_last_only && sa.measurement_rows == sb.measurement_rows &&
          sa.is_expert_hold_upload == sb.is_expert_hold_upload && sa.expert_hold_slot == sb.expert_hold_slot &&
          sa.releases_expert_hold == sb.releases_expert_hold &&
          sa.expert_hold_release_mask == sb.expert_hold_release_mask &&
@@ -222,6 +222,7 @@ void copy_stage_preserving_pool(const interfaces::WorkStage& src, interfaces::Wo
   dst.weight_buffer_slot = src.weight_buffer_slot;
   dst.needs_host_bounce = src.needs_host_bounce;
   dst.is_head_last_only = src.is_head_last_only;
+  dst.measurement_rows = src.measurement_rows;
   dst.is_expert_hold_upload = src.is_expert_hold_upload;
   dst.expert_hold_slot = src.expert_hold_slot;
   dst.releases_expert_hold = src.releases_expert_hold;
@@ -532,7 +533,7 @@ bool PassPricer::build_cached_program_layout(const OffloadPlan& plan,
                                              CachedProgramLayout& out, int probe_w) const {
   out = CachedProgramLayout{};
   if (!baked_ || !residency_valid_) return false;
-  const int layers = int(baked_->residency.size());
+  const int layers = baked_->layer_count();
   if (layers <= 0 || inputs.size() != size_t(layers) || probe_lw_1.size() != size_t(layers) ||
       probe_lw_w.size() != size_t(layers)) {
     return false;
@@ -546,6 +547,9 @@ bool PassPricer::build_cached_program_layout(const OffloadPlan& plan,
   auto layer_static_eq = [](const LayerStatic& a, const LayerStatic& b) {
     return a.experts == b.experts && a.top_k == b.top_k && a.stream_weight_bytes == b.stream_weight_bytes &&
            a.host_staging_bytes == b.host_staging_bytes && a.disk_read_bytes == b.disk_read_bytes &&
+           a.has_head_last_only == b.has_head_last_only && a.kind == b.kind &&
+           a.direct_weight_access == b.direct_weight_access &&
+           a.shared_residency_layer == b.shared_residency_layer &&
            std::fabs(a.host_kv_copy_bytes_per_pos - b.host_kv_copy_bytes_per_pos) <= 1e-12;
   };
   auto sessions_eq = [&](int la, int lb) {
@@ -610,10 +614,12 @@ bool PassPricer::build_cached_program_layout(const OffloadPlan& plan,
       grp.experts = std::max(0, st_l.experts);
       grp.top_k = st_l.top_k;
       const auto& in_rep = inputs[size_t(l)];
+      const bool pass_boundary_layer = (st_l.kind != interfaces::LayerKind::transformer);
       bool ctx_inv = (time_.kind() == BatchKind::single) && !in_rep.stream_weights && !in_rep.write_kv_to_host &&
                      !in_rep.has_host_kv_copy && !in_rep.has_head_last_only &&
                      (in_rep.cpu_kv_begin == in_rep.cpu_kv_end) &&
-                     !probe_lw_1[size_t(l)].stages.empty() && !probe_lw_w[size_t(l)].stages.empty();
+                     (pass_boundary_layer ||
+                      (!probe_lw_1[size_t(l)].stages.empty() && !probe_lw_w[size_t(l)].stages.empty()));
       auto check_stages_inv = [&](const interfaces::LayerWork& lw) {
         if (lw.routing_counted_by == interfaces::BytesCountedBy::estimate ||
             lw.access_pattern_counted_by == interfaces::BytesCountedBy::estimate) {
@@ -622,7 +628,8 @@ bool PassPricer::build_cached_program_layout(const OffloadPlan& plan,
         }
         for (const auto& st : lw.stages) {
           if (!stage_is_serial_gpu(st) || st.reads_prior_pass_kv || st.writes_kv_for_next_pass ||
-              st.is_head_last_only || st.dims.sliding_window > 0 || st.dims.qsa_keep > 0) {
+              st.is_head_last_only || st.dims.sliding_window > 0 || st.dims.qsa_keep > 0 ||
+              st.work_axis == interfaces::WorkStage::WorkAxis::attention_work) {
             ctx_inv = false;
             return;
           }
@@ -648,6 +655,7 @@ bool PassPricer::build_cached_program_layout(const OffloadPlan& plan,
         if (stages_ok) {
           interfaces::LayerWorkInput hi_in;
           hi_in.layer_index = l;
+          hi_in.kind = st_l.kind;
           hi_in.placement = in_rep;
           hi_in.stage_kernels_ref = stage_kernels_.empty() ? nullptr : &stage_kernels_;
           hi_in.shape.rows = probe_w;
@@ -941,7 +949,8 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
     if (shape.requests.empty()) {
       for (auto& sl : sc.inv_slots) {
         if (sl.valid && sl.layout == cached_layout && sl.pricer == this && sl.rows == shape.rows &&
-            sl.rows_per_pass == plan.rows_per_pass && sl.phase == shape.phase) {
+            sl.rows_per_pass == plan.rows_per_pass && sl.phase == shape.phase &&
+            sl.emit_head == shape.emit_head && sl.all_logits == shape.all_logits) {
           matched_slot = &sl;
           sl.lru_stamp = ++sc.inv_lru_counter;
           break;
@@ -964,9 +973,10 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
         const double pairs = accum_gqa_pairs_gpu_pp(shape.context_pos, shape.rows, term.sliding_window);
         const double axis = pairs * term.flops_per_pair;
         if (!(axis > 0.0)) continue;
+        const int term_rows = term.tmpl_stage.measurement_rows > 0 ? term.tmpl_stage.measurement_rows : match_rows;
         const StageBound sb =
             time_.stage_ms_by_bucket_index(term.bucket_index, term.tmpl_stage, axis, baked_->cpu_threads,
-                                           match_rows, clo, chi, false);
+                                           term_rows, clo, chi, false);
         if (!sb.ok || (axis > 0.0 && !(sb.ms > 0.0))) {
           attn_fast_ok = false;
           break;
@@ -1046,6 +1056,8 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
         dst_slot->rows = shape.rows;
         dst_slot->rows_per_pass = plan.rows_per_pass;
         dst_slot->phase = shape.phase;
+        dst_slot->emit_head = shape.emit_head;
+        dst_slot->all_logits = shape.all_logits;
         dst_slot->valid = false;
         dst_slot->all_classes_cached = true;
         dst_slot->any_est = false;
@@ -1073,8 +1085,9 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
           if (!(w > 0)) continue;
           int32_t b_idx = cls.find_bucket_index(st);
           if (b_idx < 0) b_idx = time_.resolve_stage_bucket_index(st, baked_->cpu_threads);
+          const int st_match_rows = st.measurement_rows > 0 ? st.measurement_rows : match_rows;
           const StageBound sb =
-              time_.stage_ms_by_bucket_index(b_idx, st, w, baked_->cpu_threads, match_rows, clo, chi, false);
+              time_.stage_ms_by_bucket_index(b_idx, st, w, baked_->cpu_threads, st_match_rows, clo, chi, false);
           if (sb.ok) {
             if ((st.bytes > 0 || st.flops > 0 || !st.cpu_items.empty()) && !(sb.ms > 0)) {
               out.missing = "physics contradiction: measured stage reports zero time for nonzero work (stage " +
@@ -1102,6 +1115,7 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
               term.tmpl_stage.flops = st.flops;
               term.tmpl_stage.dims = st.dims;
               term.tmpl_stage.work_axis = st.work_axis;
+              term.tmpl_stage.measurement_rows = st.measurement_rows;
               c_added_attn_term = true;
             } else {
               c_non_attn_ms += sb.ms;
@@ -1201,7 +1215,8 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
     sc.chunks.push_back(ChunkView{shape.context_pos, shape.context_pos + shape.rows, shape.rows, &work0, 0,
                                   shape.group_id});
     static const std::string kUnitTagB = "unit";
-    const std::string& pkey_b = precomputed_pkey ? *precomputed_pkey : make_placement_id(plan);
+    std::string local_pkey_b;
+    const std::string& pkey_b = precomputed_pkey ? *precomputed_pkey : (local_pkey_b = make_placement_id(plan));
     PhasePrice priced_b =
         price_chunks(sc.chunks, plan, buffer_count_, filtered_speed_, series_index_, /*peaks=*/nullptr,
                      shape.phase, kUnitTagB, kUnitTagB, baked_->cpu_threads, /*diffs=*/nullptr, &time_,
@@ -1756,6 +1771,7 @@ PassAffineProbe PassPricer::probe_single_pass_affine(
     sc.work_input.kind = st.kind;
     set_output_shape(sc.work_input.shape, shape, shape.emit_head);
     sc.work_input.placement = input;
+    sc.work_input.stage_kernels_ref = stage_kernels_.empty() ? nullptr : &stage_kernels_;
     sc.work_input.shape.rows = shape.rows;
     sc.work_input.shape.context_pos = shape.context_pos;
     sc.work_input.shape.rows_per_pass = plan.rows_per_pass;

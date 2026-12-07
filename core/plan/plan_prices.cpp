@@ -77,7 +77,7 @@ void build_fused_candidate_cache(const BakedState& baked, const PassPricer& bp, 
                                  const QuotedCandidate* qc,
                                  std::span<const interfaces::LayerPlacementInput> layer_inputs,
                                  FusedCandidateEntry& entry, size_t& max_stages_out, bool build_fast_profile) {
-  const int n_layers = int(baked.residency.size());
+  const int n_layers = baked.layer_count();
   const int r = entry.plan.rows_per_pass;
   if (n_layers <= 0 || baked.session_kv_layouts.empty() || r < 1 || r > FLYX_MAX_ROWS) return;
 
@@ -159,8 +159,9 @@ void build_fused_candidate_cache(const BakedState& baked, const PassPricer& bp, 
       if (std::fabs(w0 - w1) <= 1e-9 && std::fabs(s0.bytes - s1.bytes) <= 1e-9 &&
           std::fabs(s0.flops - s1.flops) <= 1e-9) {
         if (!(w0 > 0.0)) continue;
+        const int st_match_rows = s0.measurement_rows > 0 ? s0.measurement_rows : r;
         const StageBound sb =
-            bp.time_source().stage_ms_by_bucket_index(b_idx, s0, w0, baked.cpu_threads, r, 0, r, false);
+            bp.time_source().stage_ms_by_bucket_index(b_idx, s0, w0, baked.cpu_threads, st_match_rows, 0, r, false);
         if (!sb.ok) {
           if (s0.stage_id == "kv_writeback" && s0.kernel.empty() && !(s0.flops > 0.0)) continue;
           return;
@@ -268,12 +269,12 @@ bool work_stages_equal(const std::vector<interfaces::LayerWork>& a, const std::v
           sa.waits_for_weight_buffer != sb.waits_for_weight_buffer ||
           sa.releases_weight_buffer != sb.releases_weight_buffer ||
           sa.weight_buffer_slot != sb.weight_buffer_slot || sa.needs_host_bounce != sb.needs_host_bounce ||
-          sa.is_head_last_only != sb.is_head_last_only ||
+          sa.is_head_last_only != sb.is_head_last_only || sa.measurement_rows != sb.measurement_rows ||
           sa.is_expert_hold_upload != sb.is_expert_hold_upload ||
           sa.expert_hold_slot != sb.expert_hold_slot || sa.releases_expert_hold != sb.releases_expert_hold ||
           sa.expert_hold_release_mask != sb.expert_hold_release_mask ||
           sa.needs_copy_start != sb.needs_copy_start || sa.needs_sync != sb.needs_sync ||
-          sa.depends_on != sb.depends_on || !(sa.dims == sb.dims) ||
+          sa.depends_on != sb.depends_on || !(sa.dims == sb.dims) || sa.work_axis != sb.work_axis ||
           std::fabs(sa.bytes - sb.bytes) > 1e-6 || std::fabs(sa.flops - sb.flops) > 1e-6) {
         return false;
       }
@@ -287,7 +288,8 @@ bool layer_inputs_equivalent(const interfaces::LayerPlacementInput& a, const int
   const bool no_cold = (layer_experts <= 0) || (a.cold_expert_indices.empty() && b.cold_expert_indices.empty());
   if (!no_cold && a.cold_path != b.cold_path) return false;
   if (!no_cold && a.cold_access_mode != b.cold_access_mode) return false;
-  return a.gpu_experts == b.gpu_experts && a.cold_expert_indices == b.cold_expert_indices &&
+  return a.dense_on_device == b.dense_on_device &&
+         a.gpu_experts == b.gpu_experts && a.cold_expert_indices == b.cold_expert_indices &&
          a.gpu_kv_positions == b.gpu_kv_positions && a.cpu_kv_begin == b.cpu_kv_begin &&
          a.cpu_kv_end == b.cpu_kv_end && a.write_kv_to_host == b.write_kv_to_host &&
          a.has_host_kv_copy == b.has_host_kv_copy &&
@@ -310,7 +312,9 @@ std::string build_layer_signature_key(const interfaces::LayerWork& lw, const int
                                       const LayerStatic& st, std::vector<std::string>* scopes_out) {
   std::string key;
   key.reserve(384);
-  key += "exp=" + std::to_string(st.experts) + ";tk=" + std::to_string(st.top_k) +
+  key += "k=" + std::to_string(int(st.kind)) + ";sr=" + std::to_string(st.shared_residency_layer) +
+         ";dd=" + std::to_string(in.dense_on_device ? 1 : 0) +
+         ";exp=" + std::to_string(st.experts) + ";tk=" + std::to_string(st.top_k) +
          ";res=" + std::to_string(in.gpu_experts.size()) +
          ";gkv=" + std::to_string(in.gpu_kv_positions) +
          ";ckv=" + std::to_string(in.cpu_kv_begin) + ":" + std::to_string(in.cpu_kv_end) +
@@ -326,12 +330,12 @@ std::string build_layer_signature_key(const interfaces::LayerWork& lw, const int
     char buf[512];
     std::snprintf(
         buf, sizeof(buf),
-        "%s:%s:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%.0f:%.0f:%.0f:%.0f:%.0f:%.0f:%.0f:%.0f:%.0f:%.0f:%.0f:%.0f:%.0f;",
+        "%s:%s:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%.0f:%.0f:%.0f:%.0f:%.0f:%.0f:%.0f:%.0f:%.0f:%.0f:%.0f:%.0f:%.0f;",
         s.stage_id.c_str(), s.kernel.c_str(), int(s.device), int(s.precision),
         s.dims.hidden, s.dims.inter, s.dims.n_heads, s.dims.n_kv, s.dims.head_dim,
         s.dims.sliding_window, s.dims.recurrent ? 1 : 0, s.dims.gdn_nk, s.dims.gdn_nv,
         s.dims.gdn_dk, s.dims.gdn_dv, s.dims.gdn_conv, s.dims.n_experts,
-        s.reads_prior_pass_kv ? 1 : 0, s.bytes,
+        s.reads_prior_pass_kv ? 1 : 0, s.dims.weight_storage_block, s.measurement_rows, s.bytes,
         s.dims.attn_qkv_bytes, s.dims.attn_o_bytes, s.dims.attn_index_bytes,
         s.dims.dense_ffn_bytes, s.dims.moe_router_bytes, s.dims.moe_expert_one_bytes,
         s.dims.moe_shared_bytes, s.dims.gdn_proj_bytes, s.dims.gdn_conv_bytes,
@@ -2096,14 +2100,25 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
   // Fast hot-scalar decode path: when hot decode profiles are compiled, no cuts,
   // no fresh-pass split, and r_rows <= FLYX_MAX_ROWS, every candidate whose
   // alignment geometry fits ONE single pass (c_pos, r_rows) evaluates directly
-  // from its compiled hot decode profile.
+  // from its compiled hot decode profile. When pass boundary layers (embed/head)
+  // are present, only explicit decode_round queries may take hot_decode_profiles,
+  // because prefill passes of <= FLYX_MAX_ROWS rows use prefill head stages instead.
+  bool has_pass_layers = false;
+  for (const auto& ls : prices.baked.layer_static) {
+    if (ls.kind != interfaces::LayerKind::transformer) {
+      has_pass_layers = true;
+      break;
+    }
+  }
   const int rule_align = std::max(1, split_input.rules.align);
   const int align_rem = (rule_align > 1) ? (c_pos % rule_align) : 0;
   const bool simple_single_pass_shape =
-      compile_decode && split_input.cuts.empty() && r_rows <= FLYX_MAX_ROWS &&
-      (split_input.rules.base_chunk <= 0 || split_input.rules.base_chunk >= r_rows) &&
-      (split_input.rules.fresh_last < 0 ||
-       int64_t(c_pos) + int64_t(r_rows) - int64_t(split_input.rules.fresh_last) <= FLYX_MAX_ROWS);
+      compile_decode && r_rows <= FLYX_MAX_ROWS &&
+      (split_input.decode_round ||
+       (!has_pass_layers && split_input.cuts.empty() &&
+        (split_input.rules.base_chunk <= 0 || split_input.rules.base_chunk >= r_rows) &&
+        (split_input.rules.fresh_last < 0 ||
+         int64_t(c_pos) + int64_t(r_rows) - int64_t(split_input.rules.fresh_last) <= FLYX_MAX_ROWS)));
 
   auto get_cached_split_idx = [&](int plan_width) -> size_t {
     for (size_t i = 0; i < scratch.split_cache_used; ++i) {
@@ -2170,7 +2185,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
     // Fast path: 1-pass decode hot scalar profile.
     const bool single_pass_fits =
         simple_single_pass_shape && eff_w >= r_rows &&
-        (rule_align <= 1 || align_rem >= eff_w || align_rem + r_rows <= eff_w);
+        (split_input.decode_round || rule_align <= 1 || align_rem >= eff_w || align_rem + r_rows <= eff_w);
     if (single_pass_fits) {
       const CompiledWidthProfile& hp = prog.hot_decode_profiles[size_t(r_rows)];
       const double lb = mc.move_total_ms + (hp.valid ? hp.min_pass_ms : 0.0);
@@ -2330,10 +2345,11 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
         double r_noise = 0.0;
         int r_exp = 0, r_hid = 0;
         int status = 0;
-        if (run.is_full_width && full_wp && full_wp->form != RunForm::direct_schedule) {
+        if (!has_pass_layers && run.is_full_width && full_wp && full_wp->form != RunForm::direct_schedule) {
           status = eval_profile_run(*full_wp, run.start_context, run.count, r_ms, r_noise, scratch.op_count,
                                     &r_exp, &r_hid, &ev.missing);
-        } else if (run.count == 1 && run.width >= 1 && run.width <= FLYX_MAX_ROWS &&
+        } else if (run.count == 1 && (!has_pass_layers || (run.phase == WorkPhase::decode && final_run)) &&
+                   run.width >= 1 && run.width <= FLYX_MAX_ROWS &&
                    prog.hot_decode_profiles[size_t(run.width)].valid) {
           status = eval_profile_single(prog.hot_decode_profiles[size_t(run.width)], run.start_context, r_ms,
                                        r_noise, scratch.op_count, &r_exp, &r_hid, &ev.missing);

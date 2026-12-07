@@ -157,6 +157,8 @@ struct PassPricerScratch {
     int rows = -1;
     int rows_per_pass = -1;
     WorkPhase phase = WorkPhase::prefill;
+    bool emit_head = true;
+    bool all_logits = false;
     bool valid = false;
     bool all_classes_cached = false;
     bool any_est = false;

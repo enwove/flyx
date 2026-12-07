@@ -1468,6 +1468,314 @@ void test_item6_classes_hot_decode_fused_dedup_and_zero_alloc() {
   }
 }
 
+void test_item3_item6_mixed_storage_and_pass_layers() {
+  // Verify Item 3 + Item 6 integration:
+  // 1) Distinct weight_storage_block with identical summed bytes NEVER collapse into one class.
+  // 2) Tied embed/head LayerKind::embed/head with measurement_rows=1 achieve 0.00e+00 ms parity
+  //    across compiled hot decode, short prefill (<=16 rows), multi-pass prefill, and fused_decode,
+  //    with 0 heap allocations on steady-state lookup.
+  SpeedTable st;
+  st.version = 1;
+  add_fixed_costs(st);
+
+  auto add_row_series = [&](const char* k, const interfaces::LayerDims& d, WorkPhase ph, double base_ms,
+                            double per_row_ms, const std::vector<int>& rs, BatchKind bk = BatchKind::single) {
+    MeasurementSeries ms;
+    ms.varies = MeasurementSeries::Varies::rows;
+    ms.batch = bk;
+    ms.kernel = k;
+    ms.dims = d;
+    ms.device = interfaces::WorkStage::Device::gpu;
+    ms.precision = FLYX_DT_BF16;
+    ms.phase = ph;
+    ms.cpu_threads = 1;
+    ms.context_independent = true;
+    for (int r : rs) {
+      const double w = double(r) * 1e6;
+      const double t = base_ms + per_row_ms * double(r);
+      ms.points.push_back({r, 0, 0, w, t, t, 3, 0.0});
+    }
+    insert_measurement_series(st, ms, nullptr);
+  };
+  auto add_attn_series = [&](const interfaces::LayerDims& d, BatchKind bk) {
+    for (int r : {1, 2, 4, 8, 32, 64}) {
+      MeasurementSeries ms;
+      ms.varies = MeasurementSeries::Varies::context_length;
+      ms.batch = bk;
+      ms.kernel = "cuda_attn_gpu";
+      ms.dims = d;
+      ms.device = interfaces::WorkStage::Device::gpu;
+      ms.precision = FLYX_DT_BF16;
+      ms.phase = WorkPhase::prefill;
+      ms.cpu_threads = 1;
+      ms.fixed_rows = r;
+      for (int c : {0, 64, 192, 256}) {
+        const double pairs = 0.5 * double(r) * double(2 * c + r + 1);
+        const double fl = pairs * 64.0;
+        const double t = 0.05 + 1e-6 * fl;
+        ms.points.push_back({r, c, c + r, fl, t, t, 3, 0.0});
+      }
+      insert_measurement_series(st, ms, nullptr);
+    }
+  };
+
+  // Identical summed dense_ffn_bytes, DIFFERENT weight_storage_block (10 vs 11) and different timings!
+  interfaces::LayerDims d_gdn_a{};
+  d_gdn_a.hidden = 128;
+  d_gdn_a.inter = 256;
+  d_gdn_a.recurrent = true;
+  d_gdn_a.dense_ffn_bytes = 20000.0;
+  d_gdn_a.weight_storage_block = 10;
+
+  interfaces::LayerDims d_gdn_b = d_gdn_a;
+  d_gdn_b.weight_storage_block = 11;
+
+  interfaces::LayerDims d_attn{};
+  d_attn.hidden = 128;
+  d_attn.inter = 256;
+  d_attn.n_heads = 4;
+  d_attn.n_kv = 2;
+  d_attn.head_dim = 32;
+  d_attn.dense_ffn_bytes = 20000.0;
+  d_attn.weight_storage_block = 12;
+
+  interfaces::LayerDims d_embed{};
+  d_embed.hidden = 128;
+  d_embed.inter = 1024;
+  d_embed.weight_storage_block = 0;
+
+  interfaces::LayerDims d_head{};
+  d_head.hidden = 128;
+  d_head.inter = 1024;
+  d_head.weight_storage_block = 99;
+
+  for (BatchKind bk : {BatchKind::single, BatchKind::fused_decode}) {
+    add_row_series("cuda_ffn", d_gdn_a, WorkPhase::prefill, 0.20, 0.010, {1, 2, 4, 8, 32, 64}, bk);
+    add_row_series("cuda_ffn", d_gdn_b, WorkPhase::prefill, 0.55, 0.025, {1, 2, 4, 8, 32, 64}, bk);
+    add_row_series("cuda_ffn", d_attn, WorkPhase::prefill, 0.30, 0.015, {1, 2, 4, 8, 32, 64}, bk);
+    add_attn_series(d_attn, bk);
+  }
+  add_row_series("prefill_embed_device", d_embed, WorkPhase::prefill, 0.04, 0.001, {1, 2, 4, 8, 32, 64});
+  add_row_series("round_embed_device", d_embed, WorkPhase::decode, 0.03, 0.001, {1, 2, 4, 8});
+  add_row_series("prefill_head_gemm", d_head, WorkPhase::prefill, 0.80, 0.0, {1});
+  add_row_series("round_head_gemm", d_head, WorkPhase::decode, 0.90, 0.05, {1, 2, 4, 8});
+  add_row_series("round_dispatch", d_head, WorkPhase::decode, 0.03, 0.0, {1});
+
+  // Layers: 0=embed, 1=gdn_a(block 10), 2=gdn_b(block 11), 3=attn(block 12), 4=head (tied to 0)
+  BakedState baked;
+  baked.cpu_threads = 1;
+  baked.shared_row_buffers = 32;
+  baked.split_rules.align = 32;
+  baked.residency = {
+      {true, 0, 0},    // 0: embed
+      {true, 0, 0},    // 1: gdn_a
+      {true, 0, 0},    // 2: gdn_b
+      {true, 0, 256},  // 3: attn
+  };
+  LayerStatic ls_emb;
+  ls_emb.kind = interfaces::LayerKind::embed;
+  ls_emb.direct_weight_access = true;
+  LayerStatic ls_gdn;
+  ls_gdn.kind = interfaces::LayerKind::transformer;
+  LayerStatic ls_attn;
+  ls_attn.kind = interfaces::LayerKind::transformer;
+  ls_attn.kv_bytes_per_pos = 128.0;
+  LayerStatic ls_head;
+  ls_head.kind = interfaces::LayerKind::head;
+  ls_head.direct_weight_access = true;
+  ls_head.shared_residency_layer = 0;  // tied!
+  baked.layer_static = {ls_emb, ls_gdn, ls_gdn, ls_attn, ls_head};
+  baked.session_kv_layouts = {{0, 0, 0, 256, 0}};
+  baked.cached_graph_plans = {make_plan(0, 32), make_plan(0, 64)};
+
+  LayerWorkIntoFn lw_into = [&](int layer, const interfaces::LayerWorkInput& in, interfaces::LayerWork& lw,
+                                std::vector<interfaces::WorkStage>*) -> bool {
+    lw.layer_index = layer;
+    lw.rows = in.shape.rows;
+    lw.context_pos = in.shape.context_pos;
+    lw.valid = true;
+    lw.gpu_attention_pairs = 0.0;
+    lw.cpu_attention_pairs = 0.0;
+    lw.stages.clear();
+    if (in.kind == interfaces::LayerKind::embed) {
+      if (in.shape.fused_request_count > 0) return true;
+      interfaces::WorkStage s;
+      s.stage_id = "embed_device";
+      s.kernel = in.shape.decode_round ? "round_embed_device" : "prefill_embed_device";
+      s.device = interfaces::WorkStage::Device::gpu;
+      s.precision = FLYX_DT_BF16;
+      s.work_axis = interfaces::WorkStage::WorkAxis::bytes;
+      s.bytes = double(in.shape.rows) * 1e6;
+      s.dims = d_embed;
+      s.measurement_rows = in.shape.rows;
+      lw.stages.push_back(std::move(s));
+      return true;
+    }
+    if (in.kind == interfaces::LayerKind::head) {
+      if (in.shape.fused_request_count > 0 || in.shape.logits_rows <= 0) return true;
+      interfaces::WorkStage s;
+      s.stage_id = "head_gemm";
+      s.kernel = in.shape.decode_round ? "round_head_gemm" : "prefill_head_gemm";
+      s.device = interfaces::WorkStage::Device::gpu;
+      s.precision = FLYX_DT_BF16;
+      s.work_axis = interfaces::WorkStage::WorkAxis::bytes;
+      s.bytes = double(in.shape.logits_rows) * 1e6;
+      s.dims = d_head;
+      s.measurement_rows = in.shape.logits_rows;
+      lw.stages.push_back(std::move(s));
+      if (in.shape.decode_round && in.shape.logits_rows == 1) {
+        interfaces::WorkStage d;
+        d.stage_id = "dispatch";
+        d.kernel = "round_dispatch";
+        d.device = interfaces::WorkStage::Device::gpu;
+        d.precision = FLYX_DT_BF16;
+        d.work_axis = interfaces::WorkStage::WorkAxis::bytes;
+        d.bytes = 1e6;
+        d.dims = d_head;
+        d.measurement_rows = 1;
+        d.depends_on = {0};
+        lw.stages.push_back(std::move(d));
+      }
+      return true;
+    }
+    const interfaces::LayerDims& d = (layer == 1) ? d_gdn_a : (layer == 2 ? d_gdn_b : d_attn);
+    interfaces::WorkStage ffn;
+    ffn.stage_id = "ffn";
+    ffn.kernel = "cuda_ffn";
+    ffn.device = interfaces::WorkStage::Device::gpu;
+    ffn.precision = FLYX_DT_BF16;
+    ffn.work_axis = interfaces::WorkStage::WorkAxis::bytes;
+    ffn.bytes = double(in.shape.rows) * 1e6;
+    ffn.dims = d;
+    lw.stages.push_back(std::move(ffn));
+    if (layer == 3) {
+      double pairs = 0.0;
+      if (in.shape.fused_request_count > 0) {
+        for (int i = 0; i < in.shape.fused_request_count; ++i) {
+          const auto& rq = in.shape.fused_requests[size_t(i)];
+          pairs += 0.5 * double(rq.rows) * double(2 * rq.context_pos + rq.rows + 1);
+        }
+      } else {
+        pairs = 0.5 * double(in.shape.rows) * double(2 * in.shape.context_pos + in.shape.rows + 1);
+      }
+      lw.gpu_attention_pairs = pairs;
+      interfaces::WorkStage attn;
+      attn.stage_id = "attn_gpu";
+      attn.kernel = "cuda_attn_gpu";
+      attn.device = interfaces::WorkStage::Device::gpu;
+      attn.precision = FLYX_DT_BF16;
+      attn.work_axis = interfaces::WorkStage::WorkAxis::attention_work;
+      attn.reads_prior_pass_kv = true;
+      attn.flops = pairs * 64.0;
+      attn.dims = d_attn;
+      attn.depends_on = {0};
+      lw.stages.push_back(std::move(attn));
+    }
+    return true;
+  };
+
+  PassPricer single_pricer(baked, st, BatchKind::single, lw_into, 1);
+  TimeSource single_ts(st, BatchKind::single);
+  MoveCost single_moves(single_ts);
+  std::vector<OffloadPlan> cands = {make_plan(0, 32), make_plan(0, 64)};
+  PlanDomain dom{BatchKind::single, 256, 256, false};
+  dom.plain_mode = true;
+  dom.compile_hot_decode = true;
+
+  std::string missing;
+  auto pp = PlanPrices::build(dom, cands, single_pricer, single_moves, choose, &missing, "item3_item6");
+  check(pp.has_value() && pp->valid, "item3+item6 single build succeeds (" + missing + ")");
+  if (!pp) return;
+
+  // All 5 layers MUST be in 5 distinct classes (embed, gdn_a[10], gdn_b[11], attn[12], head).
+  check(pp->programs[0].classes.size() == 5,
+        "distinct weight_storage_block + embed/head produce 5 classes (got " +
+            std::to_string(pp->programs[0].classes.size()) + ")");
+  const auto& ltc = pp->programs[0].layer_signature_class;
+  check(ltc.size() == 5 && ltc[1] != ltc[2], "gdn_a(block 10) and gdn_b(block 11) never collapse");
+
+  PickScratch sc;
+  pp->init_scratch(sc);
+
+  // 1) Decode round (rows=1, ctx=44, decode_round=true): compiled hot decode, 0 allocs, exact parity!
+  SplitInput si_dec;
+  si_dec.rules = baked.split_rules;
+  si_dec.decode_round = true;
+  (void)pick_offload_plan(*pp, make_single_key(1, 44), si_dec, sc);  // warmup
+  g_heap_alloc_count = 0;
+  g_track_heap_allocs = true;
+  auto pk_dec = pick_offload_plan(*pp, make_single_key(1, 44), si_dec, sc);
+  const size_t dec_allocs = g_heap_alloc_count;
+  g_track_heap_allocs = false;
+  PassShape ps_dec{44, 1, WorkPhase::decode, 0, {}, true};
+  const PricedTime ref_dec = single_pricer.passes_time(cands[0], std::span<const PassShape>(&ps_dec, 1));
+  check(pk_dec.plan && sc.picked_compiled, "item3+item6 decode_round hits compiled hot_decode_profile");
+  check(near(sc.picked_pass_ms, ref_dec.ms, 1e-12), "item3+item6 compiled decode matches uncached PassPricer");
+  check(dec_allocs == 0, "item3+item6 decode performs 0 heap allocs (got " + std::to_string(dec_allocs) + ")");
+
+  // 2) Short prefill (rows=8 <= FLYX_MAX_ROWS, decode_round=false): MUST NOT hit hot_decode_profiles!
+  SplitInput si_pre;
+  si_pre.rules = baked.split_rules;
+  si_pre.isolate_last_pass = true;
+  (void)pick_offload_plan(*pp, make_single_key(8, 0), si_pre, sc);  // warmup
+  g_heap_alloc_count = 0;
+  g_track_heap_allocs = true;
+  auto pk_short = pick_offload_plan(*pp, make_single_key(8, 0), si_pre, sc);
+  const size_t short_allocs = g_heap_alloc_count;
+  g_track_heap_allocs = false;
+  PassShape ps_short{0, 8, WorkPhase::prefill, 0, {}, true};
+  const PricedTime ref_short = single_pricer.passes_time(cands[0], std::span<const PassShape>(&ps_short, 1));
+  check(pk_short.plan && !sc.picked_compiled, "item3+item6 8-row prefill stays plain (does not use decode profile)");
+  check(near(sc.picked_pass_ms, ref_short.ms, 1e-12), "item3+item6 8-row prefill matches uncached PassPricer");
+  check(short_allocs == 0, "item3+item6 8-row prefill performs 0 heap allocs (got " + std::to_string(short_allocs) + ")");
+
+  // 3) Multi-pass prefill (rows=96, w=32 -> 3 passes: 2 internal emit_head=false + 1 final emit_head=true):
+  // Verify inv_slots separates emit_head=false from emit_head=true and matches uncached PassPricer!
+  (void)pick_offload_plan(*pp, make_single_key(96, 0), si_pre, sc);  // warmup
+  g_heap_alloc_count = 0;
+  g_track_heap_allocs = true;
+  auto pk_wide = pick_offload_plan(*pp, make_single_key(96, 0), si_pre, sc);
+  const size_t wide_allocs = g_heap_alloc_count;
+  g_track_heap_allocs = false;
+  check(pk_wide.plan != nullptr, "item3+item6 96-row prefill picks plan");
+  // Compare candidate 0 (w=32) against uncached 3-pass sum:
+  PassShape ps_p0{0, 32, WorkPhase::prefill, 0, {}, false};
+  PassShape ps_p1{32, 32, WorkPhase::prefill, 0, {}, false};
+  PassShape ps_p2{64, 32, WorkPhase::prefill, 0, {}, true};
+  const double ref_w32 = single_pricer.passes_time(cands[0], std::span<const PassShape>(&ps_p0, 1)).ms +
+                         single_pricer.passes_time(cands[0], std::span<const PassShape>(&ps_p1, 1)).ms +
+                         single_pricer.passes_time(cands[0], std::span<const PassShape>(&ps_p2, 1)).ms;
+  check(!sc.evaluated.empty() && near(sc.evaluated[0].pass_ms, ref_w32, 1e-12),
+        "item3+item6 3-pass prefill separates emit_head=false/true with 0.00e+00 ms parity (got=" +
+            std::to_string(sc.evaluated.empty() ? -1.0 : sc.evaluated[0].pass_ms) + " ref=" + std::to_string(ref_w32) +
+            ")");
+  check(wide_allocs == 0, "item3+item6 96-row prefill performs 0 heap allocs (got " + std::to_string(wide_allocs) + ")");
+
+  // 4) Fused decode with tied embed/head (layer_count() == residency.size() + 1):
+  PassPricer fused_pricer(baked, st, BatchKind::fused_decode, lw_into, 1);
+  TimeSource fused_ts(st, BatchKind::fused_decode);
+  MoveCost fused_moves(fused_ts);
+  std::vector<OffloadPlan> fcands = {make_plan(0, 1), make_plan(0, 2), make_plan(0, 4)};
+  PlanDomain fdom{BatchKind::fused_decode, FLYX_MAX_ROWS, 256, false};
+  fdom.plain_mode = false;
+  auto pp_f = PlanPrices::build(fdom, fcands, fused_pricer, fused_moves, choose, &missing, "fused_i36");
+  check(pp_f.has_value() && pp_f->valid, "item3+item6 fused_decode builds cleanly with tied embed/head (" + missing + ")");
+  if (pp_f) {
+    PickScratch fsc;
+    pp_f->init_scratch(fsc);
+    const RequestShape freq[2] = {{20, 2, 0}, {80, 2, 0}};
+    const WorkKey fwk = make_work_key(std::span<const RequestShape>(freq, 2));
+    (void)pick_offload_plan(*pp_f, fwk, fsc);
+    g_heap_alloc_count = 0;
+    g_track_heap_allocs = true;
+    auto pk_f = pick_offload_plan(*pp_f, fwk, fsc);
+    const size_t f_allocs = g_heap_alloc_count;
+    g_track_heap_allocs = false;
+    check(pk_f.plan && fsc.picked_compiled && f_allocs == 0,
+          "item3+item6 fused_decode runs compiled with 0 heap allocs");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1481,6 +1789,7 @@ int main() {
   test_two_rule_non_extrapolation();
   test_fused_refusals_zero_alloc_merge_and_joins();
   test_item6_classes_hot_decode_fused_dedup_and_zero_alloc();
+  test_item3_item6_mixed_storage_and_pass_layers();
 
   std::cout << "plan_prices_test: " << g_checks << " checks, " << g_fails << " failures\n";
   return g_fails == 0 ? 0 : 1;

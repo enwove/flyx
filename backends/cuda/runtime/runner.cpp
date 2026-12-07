@@ -2344,9 +2344,8 @@ int startup_measure_pass_work(flyx_bmodel* m, const flyx_startup_stage_req& req,
     const bool round = dispatch || req.force_round == FLYX_STARTUP_ROUND_TAIL ||
                        (req.force_round == FLYX_STARTUP_PASS_EMBED && req.context_pos != 0);
     const int cap = std::max(round ? req.rows + FLYX_MAX_ROWS : FLYX_MAX_ROWS, repeats + 64);
-    const flyx_seq_layout layout{cap, cap, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
     flyx_seq* raw = nullptr;
-    if (const int rc = seq_new_in(m, &layout, &raw); rc != 0) return rc;
+    if (const int rc = seq_new(m, cap, &raw); rc != 0) return rc;
     std::unique_ptr<flyx_seq, decltype(&seq_free)> seq(raw, seq_free);
     flyx_seq* s = seq.get();
     flyx_gen_params sample{};
@@ -2379,9 +2378,15 @@ int startup_measure_pass_work(flyx_bmodel* m, const flyx_startup_stage_req& req,
       for (int i = -32; i < repeats; ++i) {
         flyx_round_result token{};
         double submit_ms = -1;
+        const uint64_t cap_before = m->graph_captures.load(std::memory_order_relaxed);
+        const uint64_t ns_before = m->graph_capture_ns.load(std::memory_order_relaxed);
         s->startup_graph_submit_ms = &submit_ms;
         const int rc = launch(plain, s, &sample);
         s->startup_graph_submit_ms = nullptr;
+        const uint64_t cap_delta = m->graph_captures.load(std::memory_order_relaxed) - cap_before;
+        const uint64_t ns_delta = m->graph_capture_ns.load(std::memory_order_relaxed) - ns_before;
+        if (cap_delta > 0) m->graph_captures.fetch_sub(cap_delta, std::memory_order_relaxed);
+        if (ns_delta > 0) m->graph_capture_ns.fetch_sub(ns_delta, std::memory_order_relaxed);
         if (rc != 0) return rc;
         if (submit_ms < 0) return fail("startup pass probe: plain round graph did not replay");
         if (i < 0) {
