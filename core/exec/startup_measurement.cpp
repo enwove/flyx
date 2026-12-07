@@ -1255,7 +1255,8 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
           if (api->set_expert_residency(bm_for_residency, experts_home, &up) != 0) {
             return false;
           }
-          if (down.pages <= 0 || down.bytes == 0 || up.bytes == 0 || !(down.ms > 0) || !(up.ms > 0)) {
+          if (down.pages <= 0 || up.pages <= 0 || down.bytes == 0 || up.bytes == 0 || !(down.ms > 0) ||
+              !(up.ms > 0)) {
             return false;
           }
           if (s_bytes > 0 && (double(down.bytes) != s_bytes || double(up.bytes) != g_bytes)) {
@@ -1290,7 +1291,7 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
         return true;
       };
 
-      // 1. Discover smallest delta that moves >= 1 VMM page.
+      // 1. Discover smallest delta that moves >= 1 VMM page in BOTH shrink and grow-back directions.
       int small_d = 0;
       for (int try_d = 1; try_d <= experts_home; try_d *= 2) {
         const int away = std::max(0, experts_home - try_d);
@@ -1301,7 +1302,7 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
         }
         const bool restored = (api->set_expert_residency(bm_for_residency, experts_home, &up) == 0);
         if (!restored) break;
-        if (down.pages > 0 && down.bytes > 0) {
+        if (down.pages > 0 && down.bytes > 0 && up.pages > 0 && up.bytes > 0) {
           small_d = try_d;
           break;
         }
@@ -1698,7 +1699,26 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
     }
   }
 
-  // 3. Measure residency_change_ms at two genuinely distinct real deltas (small & large shrink and grow).
+  // 3. Measure full-model graph_capture_ms where graphs are used BEFORE residency moves alter VRAM.
+  if (scopes.measure_graph_capture) {
+    if (plan::is_measured_fixed_cost(speed->graph_capture_ms) && speed->graph_capture_ms.sample_count >= repeats) {
+      ++report->scopes_reused_from_cache;
+    } else if (!budget_ok() || !ops.measure_graph_capture) {
+      report->missing_scopes.push_back("graph_capture_ms");
+    } else {
+      const ProbePointResult pr = ops.measure_graph_capture(repeats);
+      if (!pr.ok || pr.sample_count < repeats || !(pr.min_ms >= 0) || !(pr.max_ms >= pr.min_ms)) {
+        report->missing_scopes.push_back("graph_capture_ms");
+      } else {
+        speed->graph_capture_ms = {pr.max_ms, plan::TimeCountedBy::measurement, pr.sample_count, "graph_capture",
+                                   false, std::max(0.0, pr.max_ms - pr.min_ms)};
+        ++speed->version;
+        ++report->scopes_measured;
+      }
+    }
+  }
+
+  // 4. Measure residency_change_ms at two genuinely distinct real deltas (small & large shrink and grow).
   auto measure_residency_list = [&](plan::ResidencySeries::Direction dir, const std::vector<double>& sizes) {
     if (sizes.empty()) return;
     const size_t need_pts = std::max<size_t>(2, sizes.size());
@@ -1754,25 +1774,6 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
   };
   measure_residency_list(plan::ResidencySeries::Direction::shrink, scopes.residency_shrink_bytes);
   measure_residency_list(plan::ResidencySeries::Direction::grow, scopes.residency_grow_bytes);
-
-  // 4. Measure full-model graph_capture_ms where graphs are used.
-  if (scopes.measure_graph_capture) {
-    if (plan::is_measured_fixed_cost(speed->graph_capture_ms) && speed->graph_capture_ms.sample_count >= repeats) {
-      ++report->scopes_reused_from_cache;
-    } else if (!budget_ok() || !ops.measure_graph_capture) {
-      report->missing_scopes.push_back("graph_capture_ms");
-    } else {
-      const ProbePointResult pr = ops.measure_graph_capture(repeats);
-      if (!pr.ok || pr.sample_count < repeats || !(pr.min_ms >= 0) || !(pr.max_ms >= pr.min_ms)) {
-        report->missing_scopes.push_back("graph_capture_ms");
-      } else {
-        speed->graph_capture_ms = {pr.max_ms, plan::TimeCountedBy::measurement, pr.sample_count, "graph_capture",
-                                   false, std::max(0.0, pr.max_ms - pr.min_ms)};
-        ++speed->version;
-        ++report->scopes_measured;
-      }
-    }
-  }
 
   // 4b. Measure concurrent host RAM profiles (CPU+DMA and H2D+D2H) at matched sizes, threads, and host class.
   if (scopes.measure_concurrent_ram && ops.measure_concurrent_ram && scopes.concurrent_ram_probe_bytes >= 4096) {
@@ -2648,9 +2649,24 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
         }
         continue;
       }
+      int verified_bytes = 0;
       for (double bytes : scopes.transfer_bytes) {
+        const std::string t_label = transfer_scope_text(t.device, t.memory_class, bytes);
+        if (opts.allow_vram_skip_wide &&
+            std::find(report->scopes_skipped_for_vram.begin(), report->scopes_skipped_for_vram.end(), t_label) !=
+                report->scopes_skipped_for_vram.end()) {
+          continue;
+        }
         const auto b = ts_batch.pcie_transfer_ms(t.device, t.memory_class, bytes);
-        if (!b.ok) report->missing_scopes.push_back(b.missing);
+        if (!b.ok) {
+          report->missing_scopes.push_back(b.missing);
+        } else {
+          ++verified_bytes;
+        }
+      }
+      if (verified_bytes < 2) {
+        report->missing_scopes.push_back(transfer_scope_text(t.device, t.memory_class, 0) +
+                                         " (<2 non-VRAM-skipped points)");
       }
     }
   }

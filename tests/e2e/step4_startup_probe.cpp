@@ -227,7 +227,7 @@ int find_rep_block(const interfaces::Model& model, const ExtractedModelInfo& inf
   const flyx_model_desc& desc = model.desc();
   if (k.rfind("cuda_hc_mix", 0) == 0 && info.hc_mix_block >= 0) return info.hc_mix_block;
   if (k.rfind("cuda_hc_scatter", 0) == 0 && info.hc_scatter_block >= 0) return info.hc_scatter_block;
-  if (k == "cuda_ple" && info.ple_block >= 0) return info.ple_block;
+  if (k.rfind("cuda_ple", 0) == 0 && info.ple_block >= 0) return info.ple_block;
   for (const auto& l : info.layers) {
     if (k.find("gdn") != std::string::npos && l.mixer_block >= 0 &&
         desc.blocks[l.mixer_block].kind == FLYX_BLOCK_GDN) {
@@ -682,64 +682,12 @@ std::shared_ptr<plan::MemoryTable> make_dryrun_memory_table(
   };
 
   const exec::PostOpenQuoteReport qrep = exec::issue_post_open_quotes(*table, qgrid, live_am);
-  std::printf("Post-open quotes (live free_vram=%.2f GiB): stay=%d (refused=%d) loan_out=%d loan_ret=%d (refused=%d)\n",
+  std::printf("Post-open quotes (live free_vram=%.2f GiB): stay=%d stay_ret=%d (refused=%d) loan_out=%d loan_ret=%d (refused=%d)\n",
               double(live_am.free_vram) / double(1024ull * 1024ull * 1024ull),
-              qrep.stay_quoted, qrep.stay_refused, qrep.loan_outward_quoted, qrep.loan_return_quoted,
-              qrep.loan_refused);
+              qrep.stay_quoted, qrep.stay_return_quoted, qrep.stay_refused, qrep.loan_outward_quoted,
+              qrep.loan_return_quoted, qrep.loan_refused);
   if (!qrep.first_refusal.empty()) {
     std::printf("  first post-open quote refusal: %s\n", qrep.first_refusal.c_str());
-  }
-  // CandidateSource requires exact L2 return bills (cand_id -> end_id) for stay variants where
-  // width/order/cold_path differ from end_id; issue any missing stay returns until post_open_quotes adds them.
-  {
-    const std::optional<plan::MemoryTable::AvailableMemory> live_snap(live_am);
-    const auto existing = table->issued_bills();
-    for (const auto& b : existing) {
-      if (b.pre_open || b.borrow_target.has_value()) continue;
-      if (!b.prior_candidate_id.has_value() || *b.prior_candidate_id != qgrid.start_candidate_id) continue;
-      if (b.candidate_id == qgrid.end_candidate_id) continue;
-      bool has_ret = false;
-      for (const auto& eb : existing) {
-        if (!eb.pre_open && !eb.borrow_target.has_value() && eb.candidate_id == qgrid.end_candidate_id &&
-            eb.prior_candidate_id.has_value() && *eb.prior_candidate_id == b.candidate_id) {
-          has_ret = true;
-          break;
-        }
-      }
-      if (has_ret) continue;
-      plan::QuoteRequest ret_qr;
-      ret_qr.gpu_layers = qgrid.gpu_layers;
-      ret_qr.gpu_experts_per_layer = qgrid.r0_experts;
-      ret_qr.rows_per_pass = std::max(1, qgrid.shared_row_buffers);
-      ret_qr.kv_full_precision_rows = qgrid.kv_full_precision_rows;
-      ret_qr.order = qgrid.end_order;
-      ret_qr.cold_path = qgrid.end_cold_path;
-      ret_qr.committed_sessions = qgrid.committed_sessions;
-      ret_qr.pre_open = false;
-      ret_qr.device_positions_per_cache = qgrid.device_positions_per_cache;
-      ret_qr.copy_host_per_cache = qgrid.copy_host_per_cache;
-      ret_qr.layout = qgrid.layout;
-      ret_qr.source_layout = qgrid.layout;
-      if (!ret_qr.device_positions_per_cache.empty()) {
-        ret_qr.layout.n_device_positions = int32_t(ret_qr.device_positions_per_cache.size());
-        ret_qr.layout.device_positions_per_cache = ret_qr.device_positions_per_cache.data();
-        ret_qr.source_layout->n_device_positions = int32_t(ret_qr.device_positions_per_cache.size());
-        ret_qr.source_layout->device_positions_per_cache = ret_qr.device_positions_per_cache.data();
-      }
-      if (!ret_qr.copy_host_per_cache.empty()) {
-        ret_qr.layout.n_copy_host = int32_t(ret_qr.copy_host_per_cache.size());
-        ret_qr.layout.copy_host_per_cache = ret_qr.copy_host_per_cache.data();
-        ret_qr.source_layout->n_copy_host = int32_t(ret_qr.copy_host_per_cache.size());
-        ret_qr.source_layout->copy_host_per_cache = ret_qr.copy_host_per_cache.data();
-      }
-      ret_qr.layer_residency = qgrid.r0_layer_residency;
-      ret_qr.current_candidate_id = b.candidate_id;
-      ret_qr.return_bytes = 0;
-      const auto obs_ret = qgrid.observe_sizing(ret_qr, live_snap->sizing_inputs(), b.gpu_experts_per_layer,
-                                                b.rows_per_pass);
-      std::string rerr;
-      (void)table->memory_needed(ret_qr, live_snap, &rerr, nullptr, &obs_ret);
-    }
   }
   (void)w_max;
   return table;
@@ -824,7 +772,7 @@ int run_overhead_check(const std::string& model_path, bool enable_planner, uint6
 }
 
 int run_dryrun(const std::string& model_path, const std::string& cache_dir, const std::string& trace_path,
-               const std::string& facts_path) {
+               const std::string& facts_path, bool speculative = true) {
   std::filesystem::create_directories(cache_dir);
   if (auto p = std::filesystem::path(trace_path).parent_path(); !p.empty()) std::filesystem::create_directories(p);
   if (auto p = std::filesystem::path(facts_path).parent_path(); !p.empty()) std::filesystem::create_directories(p);
@@ -839,6 +787,8 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
   eo.verbose = 1;
   eo.max_ctx = 32784;
   eo.plan_trace_path = trace_path;
+  eo.speculative = speculative;
+  if (!speculative) eo.drafter = "none";
 
   std::printf("=== Step 4 Dry Run: %s ===\n", model_path.c_str());
   std::string err;
@@ -2148,11 +2098,24 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
 
 int main(int argc, char** argv) {
   if (argc >= 2 && std::string(argv[1]) == "--dryrun") {
-    if (argc < 6) {
-      std::fprintf(stderr, "usage: %s --dryrun <model.gguf> <cache_dir> <trace.jsonl> <facts.json>\n", argv[0]);
+    bool speculative = true;
+    if (std::getenv("FLYX_SPECULATIVE") && std::string(std::getenv("FLYX_SPECULATIVE")) == "0") {
+      speculative = false;
+    }
+    std::vector<std::string> pos;
+    for (int i = 2; i < argc; ++i) {
+      if (std::string(argv[i]) == "--no-spec") {
+        speculative = false;
+      } else {
+        pos.emplace_back(argv[i]);
+      }
+    }
+    if (pos.size() < 4) {
+      std::fprintf(stderr, "usage: %s --dryrun [--no-spec] <model.gguf> <cache_dir> <trace.jsonl> <facts.json>\n",
+                   argv[0]);
       return 2;
     }
-    return run_dryrun(argv[2], argv[3], argv[4], argv[5]);
+    return run_dryrun(pos[0], pos[1], pos[2], pos[3], speculative);
   }
   if (argc >= 2 && std::string(argv[1]) == "--overhead") {
     if (argc < 4) {
