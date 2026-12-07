@@ -7419,7 +7419,9 @@ void Engine::step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult
       trace.gap.gap_ms = std::max(0.0, picked.total_ms - picked.optimal_total_ms);
       picked.gap = &trace.gap;
     }
-    if (!missing.empty()) step4_plan_trace_->write_refusal("layout_comparison", missing, "");
+    if (!missing.empty()) {
+      step4_plan_trace_->write_refusal(comparison.plan ? "optimal_layout" : "layout_comparison", missing, "");
+    }
     step4_plan_trace_->write_lookup(*res.prices, key, effective_split, picked, trace, res.lookup_ns / 1000.0);
   } else {
     step4_plan_trace_->write_lookup(*res.prices, key, effective_split, res.picked, scratch, res.lookup_ns / 1000.0);
@@ -11320,6 +11322,10 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     t_sizes.single_expert_bytes = single_exp_b > 0.0 ? single_exp_b : (4.0 * 1024.0 * 1024.0);
     t_sizes.single_layer_bytes = single_layer_b > 0.0 ? single_layer_b : (32.0 * 1024.0 * 1024.0);
     t_sizes.max_batch_bytes = std::max(t_sizes.single_layer_bytes * 2.0, 64.0 * 1024.0 * 1024.0);
+    if (model_layer_offset) {
+      t_sizes.max_batch_bytes = std::max(t_sizes.max_batch_bytes,
+                                         double(std::max(pass_layers.embed_bytes, pass_layers.head_bytes)));
+    }
     exec::ResidencyProbeSizes r_sizes;
     const int active_exp = plan::plan_min_resident_experts(new_planner_.active.placement);
     if (dyn_.on && max_experts > 0 && active_exp > 0) {
@@ -11621,6 +11627,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         head.kind = interfaces::LayerKind::head;
         embed.dense_bytes = pass_layers.embed_bytes;
         head.dense_bytes = pass_layers.head_bytes;
+        embed.embed_row_bytes = double(pass_layers.embed_bytes) / std::max(1, model_->desc().vocab);
         embed.direct_weight_access = head.direct_weight_access = true;
         if (pass_layers.tied) head.shared_residency_layer = 0;
         facts.memory.layers.insert(facts.memory.layers.begin(), embed);

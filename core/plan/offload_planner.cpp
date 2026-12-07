@@ -199,6 +199,7 @@ struct BuiltDualPrices {
   std::optional<PlanPrices> opt_prices;
   PickScratch opt_scratch;
   std::string build_missing;
+  std::string optimal_missing;
 };
 
 void compute_layout_balance_metrics(const PlanFacts& facts, const TimeSource& time, const PassPricer& pricer,
@@ -282,10 +283,12 @@ void build_dual_prices_bundle(const PlanFacts& facts, const PlanState& state, co
   out.valid = false;
   out.kind = key.kind;
   out.build_missing.clear();
+  out.optimal_missing.clear();
 
   std::string gen_miss;
   out.exec_layouts = LayoutGenerator::layouts(facts, state, key, split, LayoutGenerator::SolveMode::executable, &gen_miss);
-  out.opt_layouts = LayoutGenerator::layouts(facts, state, key, split, LayoutGenerator::SolveMode::optimal, nullptr);
+  out.opt_layouts = LayoutGenerator::layouts(facts, state, key, split, LayoutGenerator::SolveMode::optimal,
+                                            &out.optimal_missing);
 
   if (out.exec_layouts.empty()) {
     out.build_missing = gen_miss.empty() ? "no executable layout fits VRAM" : gen_miss;
@@ -316,8 +319,7 @@ void build_dual_prices_bundle(const PlanFacts& facts, const PlanState& state, co
     std::vector<OffloadPlan> opt_plans;
     opt_plans.reserve(out.opt_layouts.size());
     for (const auto& l : out.opt_layouts) opt_plans.push_back(l.plan);
-    std::string opt_miss;
-    out.opt_prices = PlanPrices::build(dom, opt_plans, pricer, move_cost, choose, &opt_miss,
+    out.opt_prices = PlanPrices::build(dom, opt_plans, pricer, move_cost, choose, &out.optimal_missing,
                                        "offload_planner_optimal", nullptr, state.residency, state.effective_next(),
                                        LayoutGenerator::implementation_name(), &facts, &state, true);
     if (out.opt_prices.has_value()) {
@@ -481,7 +483,16 @@ PickedPlan run_dual_lookup(BuiltDualPrices& bundle, const WorkKey& key, const Sp
       } else {
         scratch.gap.missing_actions.clear();
       }
+    } else if (refusal_detail) {
+      for (const auto& ev : bundle.opt_scratch.evaluated) {
+        if (!ev.missing.empty()) {
+          *refusal_detail = ev.missing;
+          break;
+        }
+      }
     }
+  } else if (refusal_detail) {
+    *refusal_detail = bundle.optimal_missing;
   }
 
   if (bundle.exec_prices->domain.collect_trace) {
