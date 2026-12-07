@@ -1226,7 +1226,10 @@ typedef struct {
   uint64_t epoch;        /* the engine's plan epoch, reported back in flyx_cold_state */
 } flyx_cold_plan;
 
-/* What runs (plan_apply's report). The expert arithmetic field occupies former zeroed ABI 75 padding. */
+/* What runs (plan_apply's report). The expert arithmetic field occupies former zeroed ABI 75 padding.
+ * Under ABI 90, PLACEMENT_INVARIANT denotes non-split-pinned cold execution (mapped and Gate 4 KL-equivalent
+ * hybrid); SPLIT_DEPENDENT denotes the CPU cold path whose arithmetic changes with the resident expert split.
+ * A separate timing-dependent enum value for hybrid is deferred to ABI 91. */
 enum {
   FLYX_EXPERT_ARITHMETIC_UNKNOWN = 0,
   FLYX_EXPERT_ARITHMETIC_PLACEMENT_INVARIANT = 1,
