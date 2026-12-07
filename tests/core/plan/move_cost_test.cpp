@@ -7,7 +7,6 @@
 #include <cmath>
 #include <string>
 
-#include "core/plan/candidate_source.h"
 #include "core/plan/move_cost.h"
 #include "tests/common/check.h"
 
@@ -41,10 +40,7 @@ plan::BakedState baked(int resident) {
 }
 
 plan::OffloadPlan plan(int experts) {
-  plan::OffloadPlan p;
-  p.experts_per_layer = experts;
-  p.rows_per_pass = 64;
-  return p;
+  return plan::make_uniform_plan(1, true, experts, 64);
 }
 
 void stay_moves_and_single_capture() {
@@ -156,7 +152,7 @@ void return_graph_matches_exact_destination_shape() {
 
   // Differing cold_path on return_graph_plan does NOT match cached graph -> pays capture!
   plan::OffloadPlan diff_cold = cached_narrow;
-  diff_cold.cold_path = interfaces::ColdExpertPath::cpu;
+  for (auto& lp : diff_cold.layers) lp.cold_path = interfaces::ColdExpertPath::cpu;
   b.return_graph_plan = diff_cold;
   const plan::PricedTime bad_cold = moves.ms(plan(4), b);
   check(bad_cold.ok && near(bad_cold.ms, 0.7 + 0.5),
@@ -191,8 +187,7 @@ void own_row_buffers_measured_alloc_and_free() {
   plan::OffloadPlan wide_stay = plan(8);
   wide_stay.rows_per_pass = 4096;
   wide_stay.own_row_buffers = true;
-  plan::QuotedCandidate qc;
-  qc.plan = wide_stay;
+  plan::PlanTrafficOverlay qc;
   qc.workspace_bytes = uint64_t(1246.0 * kMiB);
 
   // Stay with own_row_buffers=true: outward pays measured alloc (24.5 ms) and does NOT charge graph_capture_ms (0.5);
@@ -209,8 +204,7 @@ void own_row_buffers_measured_alloc_and_free() {
   plan::OffloadPlan wide_loan = plan(4);
   wide_loan.rows_per_pass = 4096;
   wide_loan.own_row_buffers = true;
-  plan::QuotedCandidate loan_qc;
-  loan_qc.plan = wide_loan;
+  plan::PlanTrafficOverlay loan_qc;
   loan_qc.workspace_bytes = uint64_t(1246.0 * kMiB);
   loan_qc.evict_bytes = 1 << 20;
   loan_qc.reload_bytes = 0;

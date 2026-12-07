@@ -18,7 +18,7 @@
 
 namespace flyx::plan {
 
-struct QuotedCandidate;
+struct PlanTrafficOverlay;
 
 // Static move cost precomputed once per candidate at PlanTable::build (moves
 // depend only on baked state and candidate plan, never on (c, r)).
@@ -52,7 +52,7 @@ struct UnitPriceBreakdown {
 // `precomputed_inputs`, and `precomputed_pkey` are supplied with `collect_bounds == false`.
 UnitPriceBreakdown price_detailed(const BakedState& baked, const OffloadPlan& plan, const WorkKey& key,
                                   const PassPricer& pricer, const MoveCost& moves, const PassRules& rules,
-                                  bool collect_bounds = false, const QuotedCandidate* quote = nullptr,
+                                  bool collect_bounds = false, const PlanTrafficOverlay* quote = nullptr,
                                   PassPricerScratch* scratch = nullptr, std::vector<PassShape>* pass_buf = nullptr,
                                   const PrecomputedMove* precomputed_move = nullptr,
                                   std::span<const interfaces::LayerPlacementInput> precomputed_inputs = {},
@@ -74,7 +74,7 @@ PricedTime price_fused(const BakedState& baked, const OffloadPlan& plan,
 
 // Price every applicable independent transfer term attached to `quote`
 // (PCIe H2D or disk reads across prefill passes and optionally decode rounds).
-bool price_independent_transfers(const QuotedCandidate* quote, std::span<const PassShape> passes, BatchKind kind,
+bool price_independent_transfers(const PlanTrafficOverlay* quote, std::span<const PassShape> passes, BatchKind kind,
                                  const TimeSource& time, bool include_decode, double* extra_ms,
                                  std::string* missing = nullptr, bool* contradicted = nullptr);
 

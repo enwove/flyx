@@ -296,7 +296,7 @@ std::string engine_flags_help(int ctx) {
          "                       nvfp4/bf16 or nvfp4 (NVFP4 weights' NVFP4 prefill whatever the file says),\n"
          "                       exact (every format's own rounding everywhere); default: as the file has it\n"
          "  --chat-template F    a Jinja chat template file instead of the model's\n"
-          "  --plan-trace F       JSONL plan trace file for planner decisions (startup, prices built, choose_residency,\n"
+          "  --plan-trace F       JSONL plan trace file for planner decisions (startup, prices built, decode_layout,\n"
           "                       load admission, opened placement, and per-unit picks); off by default (zero overhead)\n";
 }
 

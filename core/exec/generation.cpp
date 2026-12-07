@@ -670,7 +670,7 @@ bool Generation::prefill(bool wait) {
       po.context_pos = pos_;
       po.rows = end - pos_;
       po.width = step4_prefill_plan_.rows_per_pass;
-      po.cold_path = step4_prefill_plan_.cold_path;
+      po.cold_path = plan::plan_cold_path(step4_prefill_plan_);
       po.order = step4_prefill_plan_.order;
       po.backend_call = call_name;
       po.actual_ms = pass_ms;
@@ -1017,10 +1017,19 @@ bool Generation::step4_prepare_prefill_once(int align, const flyx_seq_limits& li
   }
 
   const auto active_cand = e_->new_planner_active_candidate();
-  const int cur_experts = active_cand.placement.experts_per_layer;
+  const int cur_experts = plan::plan_min_resident_experts(active_cand.placement);
   step4_prefill_handle_ = nullptr;
   step4_prefill_loan_ = false;
-  if (step4_prefill_plan_.experts_per_layer != cur_experts) {
+  const int prefill_tgt_experts = plan::plan_min_resident_experts(step4_prefill_plan_);
+  const bool prefill_has_residency_moves = std::any_of(
+      step4_prefill_plan_.moves_before.steps.begin(), step4_prefill_plan_.moves_before.steps.end(),
+      [](const plan::MoveStep& st) {
+        return st.action == plan::MoveStep::Action::drop_experts ||
+               st.action == plan::MoveStep::Action::bring_in_experts ||
+               st.action == plan::MoveStep::Action::drop_dense_layer ||
+               st.action == plan::MoveStep::Action::bring_in_dense_layer;
+      });
+  if (prefill_has_residency_moves) {
     // Drain submitted work and enter the sole-request prefill quiescence barrier before moving.
     if (s_->seq() && api_->ready) {
       while (api_->ready(s_->seq()) == 0) os::sleep_us(50);
@@ -1028,12 +1037,17 @@ bool Generation::step4_prepare_prefill_once(int align, const flyx_seq_limits& li
     const bool another_open =
         (e_->generations() > 1) ||
         (request_started_ && api_->request_boundary && s_->seq() && api_->request_boundary(s_->seq(), 2) != 0);
-    const bool is_loan = step4_prefill_plan_.experts_per_layer < cur_experts;
+    const bool is_loan = std::any_of(
+        step4_prefill_plan_.moves_before.steps.begin(), step4_prefill_plan_.moves_before.steps.end(),
+        [](const plan::MoveStep& st) {
+          return st.action == plan::MoveStep::Action::drop_experts ||
+                 st.action == plan::MoveStep::Action::drop_dense_layer;
+        });
     step4_prefill_r0_experts_ = cur_experts;
     step4_prefill_r0_rows_ =
         active_cand.placement.rows_per_pass > 0 ? active_cand.placement.rows_per_pass : e_->prefill_base();
     Engine::NewPlannerReplaceRequest rreq;
-    rreq.gpu_experts_per_layer = step4_prefill_plan_.experts_per_layer;
+    rreq.gpu_experts_per_layer = prefill_tgt_experts;
     rreq.rows_per_pass = step4_prefill_plan_.rows_per_pass;
     rreq.own_row_buffers = step4_prefill_plan_.own_row_buffers;
     rreq.in_place = true;
@@ -1053,7 +1067,7 @@ bool Generation::step4_prepare_prefill_once(int align, const flyx_seq_limits& li
       const double mv_ms = std::max(0.0, os::now_ms() - mv_t0);
       step4_prefill_trace_.actual_move_out_ms += mv_ms;
       step4_prefill_trace_.residency_calls.push_back(exec::ExecutorResidencyCall{
-          step4_prefill_plan_.experts_per_layer, rres.relayout_bytes, 0, mv_ms,
+          prefill_tgt_experts, rres.relayout_bytes, 0, mv_ms,
           rres.status == plan::ApplyStatus::applied ? 0 : 1, rres.published_quote_id, rres.status});
     }
     if (rres.status == plan::ApplyStatus::isolated) {
@@ -1107,7 +1121,7 @@ void Generation::step4_complete_pending_last_pass() {
   po.context_pos = step4_last_pass_pos_;
   po.rows = step4_last_pass_rows_;
   po.width = step4_prefill_plan_.rows_per_pass;
-  po.cold_path = step4_prefill_plan_.cold_path;
+  po.cold_path = plan::plan_cold_path(step4_prefill_plan_);
   po.order = step4_prefill_plan_.order;
   po.backend_call = step4_last_pass_call_;
   po.actual_ms = pass_ms;
@@ -1316,15 +1330,23 @@ bool Generation::launch(const RoundChoice& round, bool masked, bool again) {
   if (plan::use_new_planner() && !batched_) {
     if (!step4_pick_decode_plan(round, &chosen_plan, &decode_trace, &has_decode_trace)) return false;
     has_step4_plan = true;
-    const int cur_experts = e_->new_planner_active_candidate().placement.experts_per_layer;
-    if (chosen_plan.experts_per_layer != cur_experts) {
+    const int decode_tgt_experts = plan::plan_min_resident_experts(chosen_plan);
+    const bool decode_has_residency_moves = std::any_of(
+        chosen_plan.moves_before.steps.begin(), chosen_plan.moves_before.steps.end(),
+        [](const plan::MoveStep& st) {
+          return st.action == plan::MoveStep::Action::drop_experts ||
+                 st.action == plan::MoveStep::Action::bring_in_experts ||
+                 st.action == plan::MoveStep::Action::drop_dense_layer ||
+                 st.action == plan::MoveStep::Action::bring_in_dense_layer;
+        });
+    if (decode_has_residency_moves) {
       if (in_flight_ > 0) {
         if (has_decode_trace) e_->step4_write_unit_trace(decode_trace);
         fail("new planner decode replace refused: residency change requested while rounds are in flight", false);
         return false;
       }
       Engine::NewPlannerReplaceRequest rreq;
-      rreq.gpu_experts_per_layer = chosen_plan.experts_per_layer;
+      rreq.gpu_experts_per_layer = decode_tgt_experts;
       rreq.rows_per_pass = e_->prefill_base();
       rreq.own_row_buffers = chosen_plan.own_row_buffers;
       rreq.in_place = true;
@@ -1336,7 +1358,7 @@ bool Generation::launch(const RoundChoice& round, bool masked, bool again) {
         const double mv_ms = std::max(0.0, os::now_ms() - mv_t0);
         decode_trace.actual_move_out_ms += mv_ms;
         decode_trace.residency_calls.push_back(exec::ExecutorResidencyCall{
-            chosen_plan.experts_per_layer, rres.relayout_bytes, 0, mv_ms,
+            decode_tgt_experts, rres.relayout_bytes, 0, mv_ms,
             rres.status == plan::ApplyStatus::applied ? 0 : 1, rres.published_quote_id, rres.status});
       }
       if (rres.status != plan::ApplyStatus::applied) {
@@ -1350,7 +1372,8 @@ bool Generation::launch(const RoundChoice& round, bool masked, bool again) {
                          e_->round_trees()[round.index];
     std::string low_err;
     flyx_plan* explicit_plan = e_->step4_get_or_lower_round_plan(round.width, round.drafter, round.lookup, is_tree,
-                                                                 is_adaptive, chosen_plan.cold_path, plan, &low_err);
+                                                                 is_adaptive, plan::plan_cold_path(chosen_plan), plan,
+                                                                 &low_err);
     if (!explicit_plan) {
       if (has_decode_trace) e_->step4_write_unit_trace(decode_trace);
       fail(low_err.empty() ? "new planner round lowering failed" : low_err, false);
@@ -1515,7 +1538,7 @@ bool Generation::round(bool wait, bool* busy) {
     po.context_pos = ran_at;
     po.rows = obs_rows;
     po.width = obs_rows;
-    po.cold_path = was_step4_plan.cold_path;
+    po.cold_path = plan::plan_cold_path(was_step4_plan);
     po.order = was_step4_plan.order;
     po.backend_call = "launch";
     po.actual_ms = measured_ms;

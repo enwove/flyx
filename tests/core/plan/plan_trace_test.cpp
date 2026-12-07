@@ -78,8 +78,7 @@ plan::BakedState baked() {
 
 void prices_built_record_is_complete() {
   plan::BakedState b = baked();
-  plan::OffloadPlan stay;
-  stay.rows_per_pass = 2;
+  plan::OffloadPlan stay = plan::make_uniform_plan(2, true, 0, 2);
   b.cached_graph_plans = {stay};
   plan::SpeedTable s = speed();
   plan::TimeSource time(s, plan::BatchKind::single);
@@ -105,7 +104,7 @@ void prices_built_record_is_complete() {
             has(j, "\"drafter_config\":\"none\""),
         "versions, threads, drafter config");
   for (const char* seam :
-       {"work_key", "candidate_source", "layer_inputs", "split_passes", "pricer", "time_source", "expert_touch",
+       {"work_key", "layout_generator", "layer_inputs", "split_passes", "pricer", "time_source", "expert_touch",
         "move_cost", "choose", "prices"}) {
     check(has(j, std::string("\"") + seam + "\":"), std::string("seam name recorded: ") + seam);
   }
@@ -122,8 +121,7 @@ void prices_built_record_is_complete() {
 
 void lookup_and_refusal_records() {
   plan::BakedState b = baked();
-  plan::OffloadPlan p;
-  p.rows_per_pass = 2;
+  plan::OffloadPlan p = plan::make_uniform_plan(2, true, 0, 2);
   plan::OffloadPlan p2 = p;
   p2.rows_per_pass = 4;
   b.cached_graph_plans = {p, p2};
@@ -215,12 +213,12 @@ void lookup_trace_reports_missing_scope_pruned_and_cold_path_counts() {
     }
   }
 
-  const plan::OffloadPlan p_win{2, 2, interfaces::ColdExpertPath::gpu_reads_ram,
-                                interfaces::PrefillOrder::pass_by_pass, false};
-  const plan::OffloadPlan p_pruned{0, 2, interfaces::ColdExpertPath::gpu_reads_ram,
-                                   interfaces::PrefillOrder::pass_by_pass, false};
-  const plan::OffloadPlan p_unpriced_cpu{1, 2, interfaces::ColdExpertPath::cpu,
-                                         interfaces::PrefillOrder::pass_by_pass, false};
+  const plan::OffloadPlan p_win =
+      plan::make_uniform_plan(1, true, 2, 2, interfaces::ColdExpertPath::gpu_reads_ram);
+  const plan::OffloadPlan p_pruned =
+      plan::make_uniform_plan(1, true, 0, 2, interfaces::ColdExpertPath::gpu_reads_ram);
+  const plan::OffloadPlan p_unpriced_cpu =
+      plan::make_uniform_plan(1, true, 1, 2, interfaces::ColdExpertPath::cpu);
   b.cached_graph_plans = {p_unpriced_cpu, p_win, p_pruned};
 
   plan::TimeSource time(s, plan::BatchKind::single);
@@ -282,8 +280,8 @@ void lookup_trace_reports_missing_scope_pruned_and_cold_path_counts() {
     }
     check(plan::insert_measurement_series(partial_s, ms, &diag), "partial series inserts");
   }
-  const plan::OffloadPlan p_partial_win{0, 2, interfaces::ColdExpertPath::gpu_reads_ram,
-                                        interfaces::PrefillOrder::pass_by_pass, false};
+  const plan::OffloadPlan p_partial_win =
+      plan::make_uniform_plan(1, true, 0, 2, interfaces::ColdExpertPath::gpu_reads_ram);
   plan::BakedState b2 = baked();
   b2.residency = {plan::LayerResidency{true, 0, 64}};
   b2.session_kv_layouts = {{64}};
@@ -313,12 +311,12 @@ void lookup_trace_reports_missing_scope_pruned_and_cold_path_counts() {
 }
 
 void assumed_values_tags_appear_when_unset_and_disappear_when_explicit() {
-  const plan::OffloadPlan p_hybrid_hold{4, 16, interfaces::ColdExpertPath::gpu_and_cpu,
-                                        interfaces::PrefillOrder::pass_by_pass, false};
-  const plan::OffloadPlan p_up_unset{4, 32, interfaces::ColdExpertPath::gpu_reads_ram,
-                                     interfaces::PrefillOrder::pass_by_pass, false};
-  const plan::OffloadPlan p_explicit{4, 64, interfaces::ColdExpertPath::gpu_and_cpu,
-                                     interfaces::PrefillOrder::pass_by_pass, false};
+  const plan::OffloadPlan p_hybrid_hold =
+      plan::make_uniform_plan(1, true, 4, 16, interfaces::ColdExpertPath::gpu_and_cpu);
+  const plan::OffloadPlan p_up_unset =
+      plan::make_uniform_plan(1, true, 4, 32, interfaces::ColdExpertPath::gpu_reads_ram);
+  const plan::OffloadPlan p_explicit =
+      plan::make_uniform_plan(1, true, 4, 64, interfaces::ColdExpertPath::gpu_and_cpu);
 
   auto make_li = [](interfaces::ColdExpertPath cp, std::optional<double> share,
                     interfaces::ColdExpertAccessMode mode, bool sep_gu, double g, double u, double d) {

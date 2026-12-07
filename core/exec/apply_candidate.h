@@ -7,7 +7,6 @@
 #include <optional>
 #include <string>
 
-#include "core/plan/candidate_source.h"
 #include "core/plan/memory_table.h"
 #include "core/plan/offload_plan.h"
 

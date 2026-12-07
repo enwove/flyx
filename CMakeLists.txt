@@ -197,7 +197,8 @@ add_library(flyx_core STATIC
   core/plan/pass_width.cpp
   core/plan/plan_prices.cpp
   core/plan/plan_trace.cpp
-  core/plan/candidate_source.cpp
+  core/plan/layout_generator.cpp
+  core/plan/offload_planner.cpp
   core/plan/layer_inputs.cpp
   core/plan/expert_touch.cpp
   core/plan/move_cost.cpp
@@ -231,6 +232,7 @@ add_library(flyx_core STATIC
   core/exec/telemetry.cpp
   core/exec/plan_shadow.cpp
   core/exec/apply_candidate.cpp
+  core/exec/backend_abilities_adapter.cpp
   core/exec/measurement_sink.cpp
   core/exec/plan_runtime.cpp
   core/exec/post_open_quotes.cpp

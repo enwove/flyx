@@ -4,7 +4,7 @@
 // Layer map: L1 SpeedTable (core/plan/speed_table.h: measured transfer rates,
 // fixed costs, staged kernel/stage samples) -> L2 MemoryTable/MemoryNeeded
 // (this header: the concrete byte-truth table and per-candidate byte bills)
-// -> L3 CandidateSource/PassPricer/MoveCost/PlanTable -> L4 apply_candidate
+// -> L3 LayoutGenerator/PassPricer/MoveCost/OffloadPlanner -> L4 apply_candidate
 // (execution). This header defines L2's contract: the unified
 // layer-by-expert representation, MTP tail rows with two-bill accounting,
 // independent external-drafter sub-matrices, KV cells that are never
@@ -44,9 +44,8 @@ struct PlanShadowTableAccess;
 namespace flyx::plan {
 
 // FLYX_USE_NEW_PLANNER: default OFF. When unset/off the engine runs the old
-// load path unchanged; when 1/true/on the load quotes concrete MemoryNeeded
-// candidates, chooses placement via PlanTable/choose_residency, and exercises
-// P7/borrow execution through apply_candidate.
+// load path unchanged; when 1/true/on the load chooses placement via
+// decode_layout/OffloadPlanner, and exercises execution through apply_candidate.
 inline bool use_new_planner() {
   const auto v = os::env_bool(env::kUseNewPlanner);
   return v.value_or(false);
@@ -659,6 +658,10 @@ class MemoryTable {
   uint64_t current_quote_version() const { return epoch_; }
   void advance_quote_version();
   std::optional<QuoteRequest> issued_request_for(const std::string& quote_id) const;
+  const std::map<std::string, MemoryNeeded::CandidateQuote>& issued_quotes() const {
+    sync_issued_quotes_epoch();
+    return issued_quotes_;
+  }
   void set_observed_sizing(ObservedSizing observed) const { observed_ = std::move(observed); }
   // Validate at move time: re-validates fully against barrier state, snapshots,
   // and admission peaks (never trusts the pass-boundary check_plan result) and
@@ -825,8 +828,7 @@ class MemoryTable {
       const std::optional<AvailableMemory>* post_quote_snapshot, std::string* refuse_reason) const;
 
  public:
-  // (L3 CandidateSource enumerates OffloadPlan candidates from these bills;
-  // the per-candidate move bytes plus residency_change_ms price the move.)
+  // Per-candidate L2 move bytes plus residency_change_ms price moves.
 
  private:
   mutable uint64_t epoch_ = 1;  // epochs start at 1: epoch 0 is never issued (matches IssuedQuote)
@@ -845,6 +847,69 @@ class MemoryTable {
   mutable std::map<std::string, std::vector<int>> issued_demoted_;
 };
 
-int new_planner_max_prefill_rows(int backend_max_rows, int fit_ctx, int base_rows, int align_rows);
+// Per-layer L2 traffic overlay bound to ONE specific candidate quote.
+struct LayerTrafficOverlay {
+  int layer = 0;
+  bool write_kv_to_host = false;
+  bool weight_on_disk = false;
+  bool weight_pageable_host = false;
+  double weight_upload_bytes = 0;
+  std::optional<double> weight_upload_pageable_bytes;
+  std::optional<double> host_staging_bytes;
+  std::optional<double> disk_read_bytes;
+  bool has_host_kv_copy = false;
+  double host_kv_copy_bytes_per_pos = 0;
+  std::optional<int> resident_experts;
+  bool operator==(const LayerTrafficOverlay&) const = default;
+};
+
+// Independent L2 transfer term (PCIe H2D or disk read) carried straight
+// from MemoryNeeded::CandidateQuote into pricing & execution authorization.
+struct IndependentTransferTerm {
+  enum class Kind { pcie_h2d, disk_read };
+  std::string name;
+  Kind kind = Kind::pcie_h2d;
+  std::optional<HostMemoryClass> host_memory_class = std::nullopt;
+  uint64_t bytes = 0;
+  MemoryNeeded::CandidateQuote::Phase phase = MemoryNeeded::CandidateQuote::Phase::prefill;
+  MemoryNeeded::CandidateQuote::BytesPer unit = MemoryNeeded::CandidateQuote::BytesPer::pass;
+  MemoryNeeded::CandidateQuote::BytesCountedBy counted_by =
+      MemoryNeeded::CandidateQuote::BytesCountedBy::estimate;
+  std::string scope;
+  bool from_drafter = false;
+  bool applies = false;
+  bool operator==(const IndependentTransferTerm&) const = default;
+};
+
+// Live L2 quote reference for one residency transition edge (outward or return).
+struct QuoteRef {
+  std::string candidate_id;
+  std::string quote_id;
+  uint64_t quote_version = 0;
+  bool valid() const { return !candidate_id.empty() && !quote_id.empty() && quote_version > 0; }
+  bool operator==(const QuoteRef&) const = default;
+};
+
+// Optional L2 traffic & move-byte overlay for PassPricer / MoveCost when
+// pricing a quote-backed layout.
+struct PlanTrafficOverlay {
+  bool is_load_candidate = false;
+  bool fused_exact_width_only = false;
+  uint64_t workspace_bytes = 0;
+  uint64_t evict_bytes = 0;
+  uint64_t reload_bytes = 0;
+  bool invalidates_graph = false;
+  std::optional<uint64_t> return_evict_bytes;
+  std::optional<uint64_t> return_reload_bytes;
+  bool return_invalidates_graph = false;
+  std::optional<OffloadPlan> return_plan;
+  QuoteRef outward_quote;
+  QuoteRef return_quote;
+  std::optional<QuoteRequest> return_quote_request;
+  uint64_t return_fence_bytes = 0;
+  std::vector<LayerTrafficOverlay> layer_overlays;
+  std::vector<IndependentTransferTerm> independent_transfers;
+  bool operator==(const PlanTrafficOverlay&) const = default;
+};
 
 }  // namespace flyx::plan

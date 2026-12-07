@@ -44,10 +44,11 @@ std::string format_lookup_trace(const PlanPrices& prices, const WorkKey& key, co
 std::string format_refusal_trace(const std::string& what, const std::string& missing,
                                  const std::string& invalidated);
 
-// Load-time choose_residency decision record (per-layer LayerResidency, reserved
-// workspace & committed KV state, first-load declared scenario vs measured
+// Load-time decode_layout decision record (per-layer LayerResidency, reserved
+// workspace & committed KV state, first-load plain-decode prior vs measured
 // distribution, seam implementation name).
-std::string format_choose_residency_trace(const ResidencyResult& res, const ResidencyInput& in);
+std::string format_decode_layout_trace(const std::vector<LayerResidency>& res, const DecodeLayoutReport& report,
+                                       const PlanFacts& facts);
 
 // Early or post-lower load refusal record.
 std::string format_load_refusal_trace(const std::string& reason);

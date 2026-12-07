@@ -20,12 +20,8 @@ plan::BakedState baked() {
 }
 
 plan::OffloadPlan plan() {
-  plan::OffloadPlan p;
-  p.experts_per_layer = 4;
-  p.rows_per_pass = 256;
-  p.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
-  p.order = interfaces::PrefillOrder::pass_by_pass;
-  return p;
+  return plan::make_uniform_plan(1, true, 4, 256, interfaces::ColdExpertPath::gpu_reads_ram,
+                                 interfaces::PrefillOrder::pass_by_pass);
 }
 
 void moE_layer() {
@@ -48,19 +44,21 @@ void moE_layer() {
 void resident_counts() {
   // All resident: nothing cold, nothing streams.
   plan::OffloadPlan p = plan();
-  p.experts_per_layer = 8;
+  for (auto& lp : p.layers) lp.resident_experts = 8;
   const auto full = plan::layer_inputs_for(p, baked(), 0);
   check(full.gpu_experts.size() == 8 && full.cold_expert_indices.empty(), "all resident: no cold experts");
   check(!full.stream_weights, "all resident: nothing streams");
   // Over-count clamps to the layer's experts.
-  p.experts_per_layer = 100;
+  for (auto& lp : p.layers) lp.resident_experts = 100;
   const auto clamped = plan::layer_inputs_for(p, baked(), 0);
   check(clamped.gpu_experts.size() == 8 && clamped.cold_expert_indices.empty(), "resident count clamps to experts");
   // Dense layer off the device streams whole.
   plan::BakedState b = baked();
   b.residency = {plan::LayerResidency{false, 0, 1024}};
   b.layer_static = {plan::LayerStatic{0, 0, 128.0}};
-  const auto dense = plan::layer_inputs_for(plan(), b, 0);
+  plan::OffloadPlan p_off = plan();
+  p_off.layers[0].dense_on_device = false;
+  const auto dense = plan::layer_inputs_for(p_off, b, 0);
   check(dense.gpu_experts.empty() && dense.cold_expert_indices.empty(), "dense layer has no experts");
   check(dense.stream_weights, "dense layer off the device streams");
   check(dense.gpu_kv_positions == 1024, "dense layer KV boundary from its residency");

@@ -490,7 +490,7 @@ int main() {
     if (loaded) {
       check(e.new_planner_active() && e.plan_dynamic(), "P7 applied: new planner placement & dyn_.on initialized");
       const uint64_t initial_epoch = e.new_planner_epoch();
-      const int initial_experts = e.new_planner_active_candidate().placement.experts_per_layer;
+      const int initial_experts = plan::plan_min_resident_experts(e.new_planner_active_candidate().placement);
 
       Session s(&e);
       const bool s_ok = s.init(&err);
@@ -507,7 +507,7 @@ int main() {
                   g_rep.move_calls == moves_before_refuse,
               "P7 pass-boundary check_plan refuses open request without invoking move");
         check(e.new_planner_epoch() == initial_epoch &&
-                  e.new_planner_active_candidate().placement.experts_per_layer == initial_experts &&
+                  plan::plan_min_resident_experts(e.new_planner_active_candidate().placement) == initial_experts &&
                   e.plan_dynamic(),
               "P7 rejected preserves prior split, epoch, and keeps dyn_.on active");
 
@@ -521,7 +521,8 @@ int main() {
         check(applied.checked_before_move && applied.applied_via_l4 && applied.status == plan::ApplyStatus::applied &&
                   applied.moved && applied.published_epoch > initial_epoch,
               "P7 applied moves through check_plan -> apply_plan and advances epoch (" + applied.reason + ")");
-        check(e.new_planner_active_candidate().placement.experts_per_layer == apply_req.gpu_experts_per_layer &&
+        check(plan::plan_min_resident_experts(e.new_planner_active_candidate().placement) ==
+                      apply_req.gpu_experts_per_layer &&
                   e.loaded_layer_residency().size() == 2 &&
                   e.loaded_layer_residency()[0].resident_experts == apply_req.gpu_experts_per_layer &&
                   g_rep.bound_experts ==
@@ -541,7 +542,7 @@ int main() {
         const uint64_t epoch_before_grow = e.new_planner_epoch();
         const bool pm_ok = e.plan_move(s, grow_est, {}, "test plan_move route", &change);
         check(pm_ok && change.epoch > 0 && e.new_planner_epoch() > epoch_before_grow &&
-                  e.new_planner_active_candidate().placement.experts_per_layer == initial_experts,
+                  plan::plan_min_resident_experts(e.new_planner_active_candidate().placement) == initial_experts,
               "P7 plan_move routes through check_plan -> apply_plan (" + change.why + ")");
 
         // Session::relayout remains intact and usable alongside P7.
@@ -583,7 +584,7 @@ int main() {
       check(s_ok, "P7 rollback: session init (" + err + ")");
       if (s_ok) {
         const uint64_t ep0 = e.new_planner_epoch();
-        const int exp0 = e.new_planner_active_candidate().placement.experts_per_layer;
+        const int exp0 = plan::plan_min_resident_experts(e.new_planner_active_candidate().placement);
 
         g_rep.fail_forward_with_oom = true;
         Engine::NewPlannerReplaceRequest req;
@@ -592,7 +593,7 @@ int main() {
         const auto r = e.plan_replace(s, req);
         check(r.status == plan::ApplyStatus::rejected && !r.moved && !e.borrow_isolated(nullptr) &&
                   e.plan_dynamic() && s.seq() != nullptr &&
-                  e.new_planner_active_candidate().placement.experts_per_layer == exp0 &&
+                  plan::plan_min_resident_experts(e.new_planner_active_candidate().placement) == exp0 &&
                   e.new_planner_epoch() == ep0,
               "P7 clean backend OOM refusal preserves prior split, epoch, dyn_.on, and session (" + r.reason + ")");
       }
@@ -617,7 +618,8 @@ int main() {
         const uint64_t ep0 = e.new_planner_epoch();
 
         Engine::NewPlannerReplaceRequest defer_req;
-        defer_req.gpu_experts_per_layer = e.new_planner_active_candidate().placement.experts_per_layer;
+        defer_req.gpu_experts_per_layer =
+            plan::plan_min_resident_experts(e.new_planner_active_candidate().placement);
         defer_req.move_requested = false;
         defer_req.another_request_open = true;
         defer_req.return_bytes = 1ull << 20;
@@ -665,7 +667,7 @@ int main() {
         g_rep.fail_rollback = true;
         Engine::NewPlannerReplaceRequest tear_req;
         tear_req.gpu_experts_per_layer =
-            std::max(1, e.new_planner_active_candidate().placement.experts_per_layer - 2);
+            std::max(1, plan::plan_min_resident_experts(e.new_planner_active_candidate().placement) - 2);
         tear_req.move_requested = true;
         const auto iso = e.plan_replace(s, tear_req);
         std::string iso_why;
@@ -717,7 +719,7 @@ int main() {
       if (s_ok) {
         Engine::NewPlannerReplaceRequest rel_req;
         rel_req.gpu_experts_per_layer =
-            std::max(1, e.new_planner_active_candidate().placement.experts_per_layer - 2);
+            std::max(1, plan::plan_min_resident_experts(e.new_planner_active_candidate().placement) - 2);
         rel_req.in_place = false;
         rel_req.move_requested = true;
         const auto moved = e.plan_replace(s, rel_req);
@@ -757,7 +759,7 @@ int main() {
       Session s(&e);
       check(s.init(&err), "Blocking 1: session init (" + err + ")");
       if (s.seq()) {
-        const int exp0 = e.new_planner_active_candidate().placement.experts_per_layer;
+        const int exp0 = plan::plan_min_resident_experts(e.new_planner_active_candidate().placement);
         const int moves0 = g_rep.move_calls;
 
         // 1a. gpu_layers=1 refuses before move.
@@ -847,7 +849,8 @@ int main() {
                   e.loaded_layer_residency().size() == 2 &&
                   e.loaded_layer_residency()[0].dense_on_device &&
                   e.loaded_layer_residency()[1].dense_on_device &&
-                  e.new_planner_active_candidate().placement.experts_per_layer != mismatch_req.gpu_experts_per_layer,
+                  plan::plan_min_resident_experts(e.new_planner_active_candidate().placement) !=
+                      mismatch_req.gpu_experts_per_layer,
               "Blocking 1: post-move snapshot builds from backend readback and refuses contradicting axis (" +
                   bad.reason + ")");
       }
@@ -885,7 +888,7 @@ int main() {
         shrink_req.move_requested = true;
         const auto shrunk = e.plan_replace(s, shrink_req);
         check(shrunk.status == plan::ApplyStatus::applied && shrunk.moved && g_rep.gpu_experts == 6 &&
-                  e.new_planner_active_candidate().placement.experts_per_layer == 6,
+                  plan::plan_min_resident_experts(e.new_planner_active_candidate().placement) == 6,
               "Blocking 2: 8 -> 6 applies cleanly (" + shrunk.reason + ")");
 
         // Step 2: defer move to 8 with 64 MiB return fence.
@@ -927,7 +930,7 @@ int main() {
         const auto settled = e.settle_replace_return(/*another_request_open=*/false);
         check(settled.status == plan::ApplyStatus::applied && settled.moved && g_rep.gpu_experts == 8 &&
                   g_rep.bound_experts == std::vector<int32_t>{8, 8} &&
-                  e.new_planner_active_candidate().placement.experts_per_layer == 8 &&
+                  plan::plan_min_resident_experts(e.new_planner_active_candidate().placement) == 8 &&
                   !e.new_planner_deferred_return().has_value() &&
                   e.new_planner_deferred_return_fence_bytes() == 0,
               "Blocking 2: settle_replace_return moves backend 6 -> 8, verifies 8, and releases fence (" +
@@ -1021,7 +1024,7 @@ int main() {
         shrink_req.move_requested = true;
         const auto shrunk = e.plan_replace(s, shrink_req);
         check(shrunk.status == plan::ApplyStatus::applied && shrunk.moved && g_rep.gpu_experts == 6 &&
-                  e.new_planner_active_candidate().placement.experts_per_layer == 6,
+                  plan::plan_min_resident_experts(e.new_planner_active_candidate().placement) == 6,
               "Round 2 Blocking 1: 8 -> 6 applies cleanly (" + shrunk.reason + ")");
 
         // Defer return to 8 with 1 MiB fence.
@@ -1047,7 +1050,7 @@ int main() {
         const auto comp_res = e.plan_replace(s, compete_7);
         check(comp_res.status == plan::ApplyStatus::rejected && !comp_res.moved &&
                   g_rep.move_calls == moves_before_compete && g_rep.gpu_experts == 6 &&
-                  e.new_planner_active_candidate().placement.experts_per_layer == 6 &&
+                  plan::plan_min_resident_experts(e.new_planner_active_candidate().placement) == 6 &&
                   e.new_planner_deferred_return().has_value() &&
                   e.new_planner_deferred_return()->candidate_id.find("/E8/") != std::string::npos &&
                   e.new_planner_deferred_return_fence_bytes() == (1ull << 20),
@@ -1074,7 +1077,7 @@ int main() {
         const auto settled = e.settle_replace_return(/*another_request_open=*/false);
         check(settled.status == plan::ApplyStatus::applied && settled.moved && g_rep.gpu_experts == 8 &&
                   g_rep.bound_experts == std::vector<int32_t>{8, 8} &&
-                  e.new_planner_active_candidate().placement.experts_per_layer == 8 &&
+                  plan::plan_min_resident_experts(e.new_planner_active_candidate().placement) == 8 &&
                   !e.new_planner_deferred_return().has_value() &&
                   e.new_planner_deferred_return_fence_bytes() == 0,
               "Round 2 Blocking 1: settle_replace_return restores 8 and clears fence to 0 (" + settled.reason + ")");
@@ -1273,7 +1276,8 @@ int main() {
         pick_req.move_requested = true;
         const auto res = e.plan_replace(s, pick_req);
         check(res.status == plan::ApplyStatus::applied && res.picked_plan.has_value() &&
-                  res.picked_plan->experts_per_layer == res.active.placement.experts_per_layer &&
+                  plan::plan_min_resident_experts(*res.picked_plan) ==
+                      plan::plan_min_resident_experts(res.active.placement) &&
                   res.active.placement == e.new_planner_active_candidate().placement,
               "P7 pick_key: plan_replace looks up PlanTable and populates picked_plan (" + res.reason + ")");
       }
@@ -1322,7 +1326,8 @@ int main() {
         recorded_seq_layouts.clear();
         record_seq_calls = true;
         Engine::NewPlannerReplaceRequest req;
-        req.gpu_experts_per_layer = std::max(1, e.new_planner_active_candidate().placement.experts_per_layer - 2);
+        req.gpu_experts_per_layer =
+            std::max(1, plan::plan_min_resident_experts(e.new_planner_active_candidate().placement) - 2);
         req.in_place = false;
         req.move_requested = true;
         req.has_layout = true;
@@ -1367,7 +1372,8 @@ int main() {
         override_req.move_requested = true;
         const auto res = e.plan_replace(s, override_req);
         check(res.status == plan::ApplyStatus::rejected && !res.moved && g_rep.move_calls == moves_before &&
-                  g_rep.gpu_experts == 8 && e.new_planner_active_candidate().placement.experts_per_layer == 8 &&
+                  g_rep.gpu_experts == 8 &&
+                  plan::plan_min_resident_experts(e.new_planner_active_candidate().placement) == 8 &&
                   res.reason.find("conflicts with picked PlanPrices") != std::string::npos,
               "Blocking 3 override: conflicting gpu_experts_per_layer=6 against E8 pick rejects with 0 moves (" +
                   res.reason + ")");
@@ -1429,7 +1435,7 @@ int main() {
         check(loan_res.status == plan::ApplyStatus::applied && loan_res.applied_via_l4 && loan_res.moved &&
                   loan_res.loan_plan != nullptr && loan_res.return_reserved && g_rep.gpu_experts == 4 &&
                   g_rep.bound_experts == std::vector<int32_t>{4, 4} &&
-                  e.new_planner_active_candidate().placement.experts_per_layer == 4 &&
+                  plan::plan_min_resident_experts(e.new_planner_active_candidate().placement) == 4 &&
                   e.new_planner_active_candidate().candidate_id.find("/Bborrow/R128") != std::string::npos &&
                   e.new_planner_deferred_return().has_value() && e.new_planner_deferred_return_fence_bytes() >= (1ull << 20),
               "Section 3 loan: outward loan shrinks 8 -> 4 via apply_candidate, lowers temp wide plan, arms fence (" +
@@ -1447,7 +1453,7 @@ int main() {
         check(done_settle.status == plan::ApplyStatus::applied && done_settle.applied_via_l4 && done_settle.moved &&
                   !done_settle.return_reserved && g_rep.gpu_experts == 8 &&
                   g_rep.bound_experts == std::vector<int32_t>{8, 8} &&
-                  e.new_planner_active_candidate().placement.experts_per_layer == 8 &&
+                  plan::plan_min_resident_experts(e.new_planner_active_candidate().placement) == 8 &&
                   e.new_planner_active_candidate().candidate_id.find("/Bborrow") == std::string::npos &&
                   !e.new_planner_deferred_return().has_value() && e.new_planner_deferred_return_fence_bytes() == 0,
               "Section 3 loan: quiescent settle_return restores R0 (E8) and clears fence to 0 (" + done_settle.reason +
@@ -1528,7 +1534,7 @@ int main() {
     const bool loaded = e.load(model_path, auto_opts, &err);
     check(loaded && g_rep.gpu_layers == 2 && g_rep.gpu_experts == 4 &&
               g_rep.bound_experts == std::vector<int32_t>{4, 4} &&
-              e.new_planner_active_candidate().placement.experts_per_layer == 4,
+              plan::plan_min_resident_experts(e.new_planner_active_candidate().placement) == 4,
           "MoE auto R0: keeps all dense layers (gpu_layers=2, never 0) and picks largest VMM-valid fitting experts (4) (" +
               err + ")");
   }

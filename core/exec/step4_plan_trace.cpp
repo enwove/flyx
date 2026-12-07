@@ -189,11 +189,15 @@ std::string format_unit_trace(const UnitTraceRecord& rec, const plan::PlanPrices
      << ",\"steps_taken\":" << rec.steps_taken
      << ",\"op_count\":" << rec.op_count
      << ",\"pruned_count\":" << rec.pruned_count
-     << ",\"offload_plan\":{\"experts_per_layer\":" << rec.chosen_plan.experts_per_layer
+     << ",\"offload_plan\":{\"dense_layers\":" << plan::plan_dense_layer_count(rec.chosen_plan)
+     << ",\"min_resident_experts\":" << plan::plan_min_resident_experts(rec.chosen_plan)
+     << ",\"max_resident_experts\":" << plan::plan_max_resident_experts(rec.chosen_plan)
      << ",\"rows_per_pass\":" << rec.chosen_plan.rows_per_pass
-     << ",\"cold_path\":\"" << cold_path_name(rec.chosen_plan.cold_path) << '"'
+     << ",\"cold_path\":\"" << cold_path_name(plan::plan_cold_path(rec.chosen_plan)) << '"'
      << ",\"order\":\"" << order_name(rec.chosen_plan.order) << '"'
      << ",\"own_row_buffers\":" << (rec.chosen_plan.own_row_buffers ? "true" : "false")
+     << ",\"moves_before\":" << rec.chosen_plan.moves_before.steps.size()
+     << ",\"moves_after\":" << rec.chosen_plan.moves_after.steps.size()
      << ",\"placement_id\":";
   append_json_escaped(os, plan::make_placement_id(rec.chosen_plan));
   int priced_total = 0;
@@ -205,16 +209,17 @@ std::string format_unit_trace(const UnitTraceRecord& rec, const plan::PlanPrices
     if (i > 0) os << ',';
     const auto& c = rec.candidates[i];
     if (c.ok) ++priced_total;
-    const int cpi = int(c.plan.cold_path);
+    const int cpi = int(plan::plan_cold_path(c.plan));
     if (cpi >= 0 && cpi < 3) {
       if (c.ok) ++cp_priced[cpi];
       else if (c.pruned) ++cp_pruned[cpi];
       else ++cp_unpriced[cpi];
     }
     os << "{\"candidate_index\":" << c.candidate_index
-       << ",\"experts_per_layer\":" << c.plan.experts_per_layer
+       << ",\"dense_layers\":" << plan::plan_dense_layer_count(c.plan)
+       << ",\"min_resident_experts\":" << plan::plan_min_resident_experts(c.plan)
        << ",\"rows_per_pass\":" << c.plan.rows_per_pass
-       << ",\"cold_path\":\"" << cold_path_name(c.plan.cold_path) << '"'
+       << ",\"cold_path\":\"" << cold_path_name(plan::plan_cold_path(c.plan)) << '"'
        << ",\"order\":\"" << order_name(c.plan.order) << '"'
        << ",\"ok\":" << (c.ok ? "true" : "false")
        << ",\"pruned\":" << (c.pruned ? "true" : "false")
@@ -252,9 +257,10 @@ std::string format_unit_trace(const UnitTraceRecord& rec, const plan::PlanPrices
      << "},\"cpu\":{\"priced\":" << cp_priced[2]
      << ",\"unpriced\":" << cp_unpriced[2] << ",\"pruned\":" << cp_pruned[2] << "}}"
      << ",\"runner_up\":{\"total_ms\":" << rec.runner_up_ms
-     << ",\"experts_per_layer\":" << rec.runner_up_plan.experts_per_layer
+     << ",\"dense_layers\":" << plan::plan_dense_layer_count(rec.runner_up_plan)
+     << ",\"min_resident_experts\":" << plan::plan_min_resident_experts(rec.runner_up_plan)
      << ",\"rows_per_pass\":" << rec.runner_up_plan.rows_per_pass
-     << ",\"cold_path\":\"" << cold_path_name(rec.runner_up_plan.cold_path) << '"'
+     << ",\"cold_path\":\"" << cold_path_name(plan::plan_cold_path(rec.runner_up_plan)) << '"'
      << ",\"order\":\"" << order_name(rec.runner_up_plan.order) << '"'
      << ",\"why_lost\":";
   append_json_escaped(os, rec.runner_up_reason);
@@ -323,6 +329,57 @@ std::string format_unit_trace(const UnitTraceRecord& rec, const plan::PlanPrices
   }
   os << "],\"needs_rebuild\":" << (rec.needs_rebuild ? "true" : "false") << ",\"refusal_reason\":";
   append_json_escaped(os, rec.refusal_reason);
+  os << ",\"optimal_total_ms\":" << rec.optimal_total_ms
+     << ",\"has_gap\":" << (rec.has_gap ? "true" : "false")
+     << ",\"gap_ms\":" << rec.gap_ms
+     << ",\"w_star\":" << rec.w_star;
+  const char* balance_label = (rec.picked_width_balance == 1)
+                                  ? "at_w_star"
+                                  : (rec.picked_width_balance == 2
+                                         ? "past_w_star"
+                                         : (rec.picked_width_balance < 0 ? "below_w_star" : "none"));
+  os << ",\"pick_vs_w_star\":\"" << balance_label << '"'
+     << ",\"compute_saved_ms\":" << rec.balance_compute_saved_ms
+     << ",\"extra_return_ms\":" << rec.balance_extra_return_ms
+     << ",\"missing_actions\":[";
+  for (size_t i = 0; i < rec.missing_actions.size(); ++i) {
+    if (i > 0) os << ',';
+    append_json_escaped(os, rec.missing_actions[i]);
+  }
+  os << ']';
+  if (rec.optimal_plan.has_value()) {
+    os << ",\"optimal_plan\":{\"dense_layers\":" << plan::plan_dense_layer_count(*rec.optimal_plan)
+       << ",\"min_resident_experts\":" << plan::plan_min_resident_experts(*rec.optimal_plan)
+       << ",\"rows_per_pass\":" << rec.optimal_plan->rows_per_pass
+       << ",\"cold_path\":\"" << cold_path_name(plan::plan_cold_path(*rec.optimal_plan)) << '"'
+       << ",\"order\":\"" << order_name(rec.optimal_plan->order) << '"'
+       << ",\"own_row_buffers\":" << (rec.optimal_plan->own_row_buffers ? "true" : "false") << '}';
+  } else {
+    os << ",\"optimal_plan\":null";
+  }
+  os << ",\"generated_layouts\":[";
+  for (size_t i = 0; i < rec.generated_layouts.size(); ++i) {
+    if (i > 0) os << ',';
+    const auto& gl = rec.generated_layouts[i];
+    os << "{\"optimal\":" << (gl.optimal ? "true" : "false")
+       << ",\"width\":" << gl.width
+       << ",\"order\":\"" << order_name(gl.order) << '"'
+       << ",\"resident_dense_layers\":" << gl.resident_dense_layers
+       << ",\"resident_experts_total\":" << gl.resident_experts_total
+       << ",\"stream_bytes\":" << gl.stream_bytes
+       << ",\"compute_ms\":" << gl.compute_ms
+       << ",\"transfer_ms\":" << gl.transfer_ms
+       << ",\"total_ms\":" << gl.total_ms
+       << ",\"priced_ok\":" << (gl.priced_ok ? "true" : "false")
+       << ",\"pricing_method\":\"" << (gl.priced_whole_graph ? "whole_graph" : "stage_sum") << '"'
+       << ",\"kept_items\":[";
+    for (size_t k = 0; k < gl.kept_items.size(); ++k) {
+      if (k > 0) os << ',';
+      append_json_escaped(os, gl.kept_items[k]);
+    }
+    os << "]}";
+  }
+  os << ']';
   os << '}';
   return os.str();
 }
@@ -336,9 +393,10 @@ std::string format_decode_reuse_trace(const DecodeReuseTraceRecord& rec) {
      << ",\"prices_generation\":" << rec.prices_generation
      << ",\"rows\":" << rec.rows
      << ",\"reuse_count\":" << rec.reuse_count
-     << ",\"offload_plan\":{\"experts_per_layer\":" << rec.chosen_plan.experts_per_layer
+     << ",\"offload_plan\":{\"dense_layers\":" << plan::plan_dense_layer_count(rec.chosen_plan)
+     << ",\"min_resident_experts\":" << plan::plan_min_resident_experts(rec.chosen_plan)
      << ",\"rows_per_pass\":" << rec.chosen_plan.rows_per_pass
-     << ",\"cold_path\":\"" << cold_path_name(rec.chosen_plan.cold_path) << '"'
+     << ",\"cold_path\":\"" << cold_path_name(plan::plan_cold_path(rec.chosen_plan)) << '"'
      << ",\"order\":\"" << order_name(rec.chosen_plan.order) << '"'
      << ",\"own_row_buffers\":" << (rec.chosen_plan.own_row_buffers ? "true" : "false")
      << ",\"placement_id\":";
@@ -365,7 +423,7 @@ DistinctRunnerUp select_distinct_runner_up(const plan::PlanPrices& prices, const
     for (size_t l = 0; l < prices.baked.residency.size(); ++l) {
       if (!prices.baked.residency[l].dense_on_device) return true;
       if (l < prices.baked.layer_static.size() && prices.baked.layer_static[l].experts > 0 &&
-          p.experts_per_layer < prices.baked.layer_static[l].experts) {
+          (l >= p.layers.size() || p.layers[l].resident_experts < prices.baked.layer_static[l].experts)) {
         return true;
       }
     }
@@ -394,8 +452,7 @@ DistinctRunnerUp select_distinct_runner_up(const plan::PlanPrices& prices, const
     const plan::OffloadPlan& cp = *ev.plan;
     if (cp == winner_plan) continue;
 
-    bool identical_passes = (cp.experts_per_layer == winner_plan.experts_per_layer &&
-                             cp.cold_path == winner_plan.cold_path);
+    bool identical_passes = (cp.layers == winner_plan.layers);
     if (identical_passes && key.kind == plan::BatchKind::single) {
       plan::CompressedSplit cand_split;
       plan::split_passes_compressed_into(key, cp.rows_per_pass, split_input, cand_split);
@@ -495,8 +552,8 @@ void PlanTraceWriter::write_prices_built(const plan::PlanPrices& prices, double 
     if (cached.empty()) {
       const size_t n = std::min(prices.candidates.size(), prices.raw_layer_inputs.size());
       for (size_t i = 0; i < n; ++i) {
-        auto av = plan::candidate_assumed_values(prices, &prices.candidates[i].plan, -1, int(i));
-        if (!av.empty()) cached.emplace_back(prices.candidates[i].plan, std::move(av));
+        auto av = plan::candidate_assumed_values(prices, &prices.candidates[i], -1, int(i));
+        if (!av.empty()) cached.emplace_back(prices.candidates[i], std::move(av));
       }
     }
     std::lock_guard<std::mutex> lock(mu_);

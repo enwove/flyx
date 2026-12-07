@@ -83,8 +83,10 @@ plan::BakedState make_baked(int cpu_threads) {
 }
 
 std::vector<plan::OffloadPlan> make_candidates() {
-  plan::OffloadPlan p1{4, 8, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::pass_by_pass, false};
-  plan::OffloadPlan p2{2, 8, interfaces::ColdExpertPath::cpu, interfaces::PrefillOrder::pass_by_pass, false};
+  plan::OffloadPlan p1 = plan::make_uniform_plan(
+      2, true, 4, 8, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::pass_by_pass, false);
+  plan::OffloadPlan p2 = plan::make_uniform_plan(
+      2, true, 2, 8, interfaces::ColdExpertPath::cpu, interfaces::PrefillOrder::pass_by_pass, false);
   return {p1, p2};
 }
 
@@ -294,8 +296,8 @@ void test_persistence_and_incremental_reload() {
 
 void test_refusals_vram_skip_and_contradiction() {
   const auto baked = make_baked(1);
-  const std::vector<plan::OffloadPlan> cands = {
-      {4, 4, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::pass_by_pass, false}};
+  const std::vector<plan::OffloadPlan> cands = {plan::make_uniform_plan(
+      2, true, 4, 4, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::pass_by_pass, false)};
   const exec::TransferProbeSizes t_sizes{1e5, 1e6, 0};
   const exec::ResidencyProbeSizes r_sizes{1e5, 1e6, 1e5, 1e6};
   const auto scopes =
@@ -381,8 +383,8 @@ void test_section_11b_rules() {
   check(flyx_backend_has_startup_probe(&new_api), "ABI 90 with full probe table returns true");
 
   const auto baked = make_baked(2);
-  const std::vector<plan::OffloadPlan> cands = {
-      {4, 8, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::pass_by_pass, false}};
+  const std::vector<plan::OffloadPlan> cands = {plan::make_uniform_plan(
+      2, true, 4, 8, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::pass_by_pass, false)};
   const exec::TransferProbeSizes t_sizes{256.0 * 1024.0, 2.0 * 1024.0 * 1024.0, 8.0 * 1024.0 * 1024.0};
   const exec::ResidencyProbeSizes r_sizes{256.0 * 1024.0, 4.0 * 1024.0 * 1024.0, 256.0 * 1024.0,
                                           4.0 * 1024.0 * 1024.0};
@@ -595,7 +597,8 @@ void test_section_11b_rules() {
     b2.shared_row_buffers = 64;
     b2.residency.push_back({true, 8, 4096});
     b2.layer_static.push_back({16, 2, 1024.0});
-    std::vector<plan::OffloadPlan> c2{{8, 64, interfaces::ColdExpertPath::cpu, interfaces::PrefillOrder::pass_by_pass}};
+    std::vector<plan::OffloadPlan> c2{plan::make_uniform_plan(
+        1, true, 8, 64, interfaces::ColdExpertPath::cpu, interfaces::PrefillOrder::pass_by_pass, false)};
     auto lw_8b = [](int, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
       interfaces::LayerWork w;
       w.valid = true;
@@ -721,8 +724,8 @@ void test_section5_r5_measurements_and_non_extrapolation() {
 
   // 2. 3-size copy linearity check + concurrent RAM measurement & cache persistence + non-extrapolation.
   const auto baked = make_baked(2);
-  const std::vector<plan::OffloadPlan> cands = {
-      {4, 32, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::pass_by_pass, false}};
+  const std::vector<plan::OffloadPlan> cands = {plan::make_uniform_plan(
+      2, true, 4, 32, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::pass_by_pass, false)};
   exec::TransferProbeSizes t_sizes;
   t_sizes.tiny_activation_bytes = 4096.0;
   t_sizes.single_expert_bytes = 4.0 * 1024.0 * 1024.0;
@@ -971,10 +974,9 @@ void test_one_stage_one_axis_and_per_model_cache() {
     };
 
     std::vector<plan::OffloadPlan> cands = {
-        plan::OffloadPlan{0, 4, interfaces::ColdExpertPath::cpu, interfaces::PrefillOrder::pass_by_pass, false},
-        plan::OffloadPlan{0, 4, interfaces::ColdExpertPath::gpu_and_cpu, interfaces::PrefillOrder::pass_by_pass, false},
-        plan::OffloadPlan{0, 4, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::pass_by_pass,
-                          false},
+        plan::make_uniform_plan(1, true, 0, 4, interfaces::ColdExpertPath::cpu),
+        plan::make_uniform_plan(1, true, 0, 4, interfaces::ColdExpertPath::gpu_and_cpu),
+        plan::make_uniform_plan(1, true, 0, 4, interfaces::ColdExpertPath::gpu_reads_ram),
     };
     exec::TransferProbeSizes t_sizes{1e6, 8e6, 32e6, 4096.0};
     exec::ResidencyProbeSizes r_sizes{};
@@ -1064,8 +1066,7 @@ void test_one_stage_one_axis_and_per_model_cache() {
     baked.shared_row_buffers = 8;
     baked.cpu_threads = 4;
     std::vector<plan::OffloadPlan> cands = {
-        plan::OffloadPlan{4, 4, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::pass_by_pass,
-                          false},
+        plan::make_uniform_plan(1, true, 4, 4, interfaces::ColdExpertPath::gpu_reads_ram),
     };
     exec::TransferProbeSizes t_sizes{4096.0, 65536.0, 262144.0, 1024.0};
     exec::ResidencyProbeSizes r_sizes{1e6, 4e6, 1e6, 4e6};

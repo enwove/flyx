@@ -480,19 +480,6 @@ std::vector<int> merge_demoted_drafters(const std::vector<int>& base, const std:
 
 }  // namespace
 
-int new_planner_max_prefill_rows(int backend_max_rows, int fit_ctx, int base_rows, int align_rows) {
-  const int backend_cap = backend_max_rows > 0 ? backend_max_rows : INT32_MAX;
-  if (fit_ctx <= 0) return 0;
-  const int64_t a = std::max(1, align_rows);
-  const int64_t b = base_rows > 0 ? int64_t(base_rows) : a;
-  const int64_t g = std::gcd(a, b);
-  const int64_t step = a / g * b;
-  if (step <= 0 || step > INT32_MAX) return 0;
-  const int64_t cap = std::min<int64_t>(backend_cap, fit_ctx);
-  if (cap < step) return 0;
-  return int(cap / step * step);
-}
-
 // Memory matrix: structural checks, two-bill MTP, drafter independence,
 // dual host ceilings, legal widths, enumeration, and on-demand re-quoting.
 // All bytes are backend-quoted; missing quotes refuse naming the resource.

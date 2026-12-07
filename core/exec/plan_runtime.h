@@ -3,8 +3,8 @@
 //   - LoweredPlanCache: caches lowered flyx_plan* keyed by distinct OffloadPlan
 //     so steady decode never lowers a new plan.
 //   - AdmissionKvLedger: reserves committed context KV at session open/close
-//     through choose_residency / resplit; per-token growth NEVER bumps
-//     MemoryTable version or triggers PlanTable rebuilds; KV never enters
+//     through decode_layout / resplit; per-token growth NEVER bumps
+//     MemoryTable version or triggers PlanPrices rebuilds; KV never enters
 //     prefill residency round trips.
 //   - PlanPricesManager: debounced background PlanPrices rebuild on BakedState
 //     changes with atomic shared_ptr swap for lock-free zero-alloc lookups.
@@ -28,7 +28,9 @@
 #include "core/exec/apply_candidate.h"
 #include "core/exec/measurement_sink.h"
 #include "core/plan/baked_state.h"
+#include "core/plan/layout_generator.h"
 #include "core/plan/offload_plan.h"
+#include "core/plan/plan_facts.h"
 #include "core/plan/plan_prices.h"
 #include "core/plan/residency.h"
 #include "core/plan/speed_table.h"
@@ -85,10 +87,10 @@ class AdmissionKvLedger {
 
   AdmissionKvLedger() = default;
 
-  // Reserves committed context KV for a new session using choose_residency
-  // (admission_kv_only = true). Returns true on success and bumps version.
-  bool open_session(uint64_t session_id, int committed_ctx, const plan::ResidencyPolicyRequest& base_req,
-                    const plan::SpeedTable& speed, plan::ResidencyPolicyReport* report = nullptr);
+  // Reserves committed context KV for a new session using decode_layout
+  // (weights fixed via base_facts.memory.fixed_scratch_bytes).
+  bool open_session(uint64_t session_id, int committed_ctx, const plan::PlanFacts& base_facts,
+                    plan::DecodeLayoutReport* report = nullptr);
 
   // Releases a session's committed reservation and bumps version.
   bool close_session(uint64_t session_id);
@@ -193,16 +195,18 @@ class PlanPricesManager {
   PickUnitResult lookup_unit(const plan::WorkKey& key, plan::PickScratch& scratch,
                              bool decode_round = false) const noexcept;
 
-  // Shared helper building both single and fused_decode PlanPrices via CandidateSource + PlanPrices::build
+  // Shared helper building both single and fused_decode PlanPrices from generated layouts/plans
   // with explicit start_residency = end_residency = r0_residency.
-  static BuildResult build_prices_from_memory(const plan::BakedState& baked, const plan::MemoryTable& memory_table,
-                                              const plan::PassPricer& pricer, const plan::MoveCost& moves,
-                                              const plan::PlanDomain& single_domain,
-                                              const plan::PlanDomain& fused_domain,
-                                              std::span<const plan::LayerResidency> r0_residency,
-                                              const std::string& reason,
-                                              const plan::PassPricer* fused_pricer = nullptr,
-                                              const plan::MoveCost* fused_moves = nullptr);
+  static BuildResult build_prices_from_plans(const plan::BakedState& baked,
+                                             const std::vector<plan::OffloadPlan>& plans,
+                                             const plan::PassPricer& pricer, const plan::MoveCost& moves,
+                                             const plan::PlanDomain& single_domain,
+                                             const plan::PlanDomain& fused_domain,
+                                             std::span<const plan::LayerResidency> r0_residency,
+                                             const std::string& reason,
+                                             const plan::PassPricer* fused_pricer = nullptr,
+                                             const plan::MoveCost* fused_moves = nullptr,
+                                             const std::vector<plan::PlanTrafficOverlay>* overlays = nullptr);
 
   Metrics metrics() const;
 
@@ -282,9 +286,14 @@ struct ExecutorMoveOutcome {
   std::string reason;
 };
 
+struct ExecutedMoveRecord {
+  plan::MoveStep step;
+  bool is_after = false;
+  ExecutorMoveOutcome outcome;
+};
+
 struct ExecutorUnitRequest {
   plan::BatchKind kind = plan::BatchKind::single;
-  int r0_experts = 0;
   plan::OffloadPlan plan;
   uint64_t return_fence_bytes = 0;
   double priced_move_out_ms = 0.0;
@@ -296,11 +305,14 @@ struct ExecutorUnitResult {
   bool ok = false;
   bool needs_rebuild = false;
   std::string refusal_reason;
+  std::vector<ExecutedMoveRecord> executed_moves;
   std::vector<ExecutorResidencyCall> residency_calls;
   std::vector<ExecutorPassOutcome> pass_outcomes;
   double actual_move_out_ms = 0.0;
   double actual_move_back_ms = 0.0;
   std::vector<RouterRowCounts> router_counts;
+  // Updated device state S matching what executed (zero executor choice).
+  std::vector<plan::LayerResidency> final_residency;
 };
 
 class PlanExecutor {
@@ -312,12 +324,14 @@ class PlanExecutor {
 };
 
 // Backend execution callbacks (plain C ABI boundary wrapper in core/exec).
-// Residency moves out and back MUST carry L2 quotes through apply_candidate / settle_return
-// (never raw set_expert_residency).
+// Executor never compares plans to R0 and never decides moves: it strictly runs
+// req.plan.moves_before, then passes, then req.plan.moves_after.
 struct ExecutorBackendOps {
-  std::function<ExecutorMoveOutcome(const plan::OffloadPlan& target, int r0_experts, uint64_t return_fence_bytes)>
+  std::function<ExecutorMoveOutcome(const plan::MoveStep& step, const plan::OffloadPlan& plan, bool is_after)>
+      execute_move_step;
+  std::function<ExecutorMoveOutcome(const plan::OffloadPlan& target, uint64_t return_fence_bytes)>
       apply_move_out;
-  std::function<ExecutorMoveOutcome(int r0_experts, const std::string& out_quote_id)> settle_move_back;
+  std::function<ExecutorMoveOutcome(const std::string& out_quote_id)> settle_move_back;
   std::function<int(flyx_plan* plan, const ExecutorPassRequest& pass, double* elapsed_ms_out,
                     std::vector<RouterRowCounts>* router_out, std::string* call_name_out)>
       run_pass;

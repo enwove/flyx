@@ -988,11 +988,9 @@ bool Scheduler::launch_rounds() {
         }
         continue;
       }
-      const int cur_experts = engine_->new_planner_active_candidate().placement.experts_per_layer;
-      if (b.picked_plan->experts_per_layer != cur_experts) {
-        const std::string detail = "picked experts_per_layer=" + std::to_string(b.picked_plan->experts_per_layer) +
-                                   " differs from active=" + std::to_string(cur_experts) +
-                                   " during concurrent fused batch";
+      if (!b.picked_plan->moves_before.steps.empty()) {
+        const std::string detail =
+            "picked plan requires moves_before during concurrent fused batch";
         log::error("flyx: fused batch plan refused: %s", detail.c_str());
         if (auto* tw = engine_->plan_trace_writer(); tw && tw->enabled()) {
           tw->write_refusal("fused_batch", detail, "");
@@ -1020,8 +1018,8 @@ bool Scheduler::launch_rounds() {
                              engine_->round_trees()[rc.index];
         std::string low_err;
         flyx_plan* explicit_plan = engine_->step4_get_or_lower_round_plan(
-            rc.width, rc.drafter, rc.lookup, is_tree, is_adaptive, b.picked_plan->cold_path, batch_nr_[i].plan,
-            &low_err);
+            rc.width, rc.drafter, rc.lookup, is_tree, is_adaptive, plan::plan_cold_path(*b.picked_plan),
+            batch_nr_[i].plan, &low_err);
         if (!explicit_plan) {
           const std::string detail = low_err.empty() ? "fused batch round lowering failed" : low_err;
           for (size_t j = 0; j < n; ++j) {

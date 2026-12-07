@@ -47,7 +47,7 @@ int lower_prefill_with_plan(const flyx_backend_api* api, flyx_bmodel* bm, const 
   auto pre = model.prefill_program();
   flyx_program pp{FLYX_PHASE_PREFILL, 0, std::max(1, rows), static_cast<int32_t>(pre.size()), pre.data()};
   pp.temporary = plan.own_row_buffers ? 1 : 0;
-  pp.cold_path = to_abi_cold_path(plan.cold_path);
+  pp.cold_path = to_abi_cold_path(plan::plan_cold_path(plan));
   pp.order = to_abi_order(plan.order);
   return api->lower(bm, &pp, out);
 }

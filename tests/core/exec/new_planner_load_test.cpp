@@ -235,10 +235,15 @@ fake_observe_opened(const FakeRooms& r, int prefill_align = 1) {
     obs.prefill_align = prefill_align;
     plan::ChosenCandidate active;
     active.present = true;
-    active.placement.experts_per_layer = winner.gpu_experts_per_layer;
-    active.placement.rows_per_pass = winner.rows_per_pass;
-    active.placement.order = winner.order;
-    active.placement.cold_path = winner.cold_path;
+    const int nl = !winner.layer_residency.empty() ? int(winner.layer_residency.size()) : std::max(1, r.n_layers);
+    active.placement = plan::make_uniform_plan(
+        nl, winner.gpu_layers >= nl, winner.gpu_experts_per_layer, winner.rows_per_pass, winner.cold_path, winner.order);
+    for (int l = 0; l < nl; ++l) {
+      active.placement.layers[size_t(l)].dense_on_device = (l < winner.gpu_layers);
+      if (size_t(l) < winner.layer_residency.size()) {
+        active.placement.layers[size_t(l)].resident_experts = winner.layer_residency[size_t(l)].resident_experts;
+      }
+    }
     obs.observed_gpu_layers = winner.gpu_layers;
     active.candidate_id = plan::format_candidate_id(
         winner.gpu_layers, winner.gpu_experts_per_layer, obs.session.device_positions,
@@ -3217,6 +3222,7 @@ void b3_explicit_lowering_never_auto() {
 void b3_tick_4kib_16gib_one_open_no_sleeps() {
   // 3.3: 4 KiB decline per host read with ~16 GiB free succeeds in 1 open with zero sleeps (no retry loop).
   FakeRooms r;
+  r.n_layers = 2;
   r.free_vram = 16ull << 30;
   r.pinned = 16ull << 30;
   r.pageable = 16ull << 30;
@@ -3260,6 +3266,7 @@ void b3_tick_4kib_16gib_one_open_no_sleeps() {
 
 void b4_no_plan_facts_probe_post_open() {
   FakeRooms r;
+  r.n_layers = 2;
   r.free_vram = 8ull << 30;
   int plan_facts_calls = 0;
   auto be = fake_backend(r);
@@ -3765,11 +3772,11 @@ void b5_real_host_offload_quotes_and_ranks() {
     std::ifstream trace(trace_eo.plan_trace_path);
     for (std::string line; std::getline(trace, line);) {
       const auto record = nlohmann::json::parse(line);
-      if (record.value("type", "") != "choose_residency") continue;
+      if (record.value("type", "") != "decode_layout") continue;
       const auto& layers = record.at("layers");
       check(record.at("ok") == true && layers.size() == 2 && !layers[0].at("dense_on_device").get<bool>() &&
                 !layers[1].at("dense_on_device").get<bool>(),
-            "B7: choose_residency selected the same executable host-only prefix");
+            "B7: decode_layout selected the same executable host-only prefix");
       return;
     }
     check(false, "B7: load logged the successful residency choice");
@@ -3906,7 +3913,7 @@ void b7_exact_moe_split_e2e() {
         std::ifstream trace(opts.plan_trace_path);
         for (std::string line; std::getline(trace, line);) {
           const auto event = nlohmann::json::parse(line);
-          if (event.value("type", "") == "choose_residency") err += " (chooser: " + line + ")";
+          if (event.value("type", "") == "decode_layout") err += " (chooser: " + line + ")";
         }
       }
       const auto& layers = engine.loaded_layer_residency();
@@ -4157,7 +4164,7 @@ void blocking1_independent_transfer_terms() {
        {TermKind::ple_pcie, TermKind::vision_pcie, TermKind::mtp_pcie, TermKind::qsa_pcie,
         TermKind::main_non_expert_pcie}) {
     FakeRooms r;
-    r.n_layers = 2;
+    r.n_layers = (kind == TermKind::mtp_pcie) ? 3 : 2;
     auto entries = dense_entries(2);
     if (kind == TermKind::ple_pcie) {
       plan::MemoryEntry e;
@@ -4442,7 +4449,7 @@ void blocking1_independent_transfer_terms() {
     using Phase = plan::MemoryNeeded::CandidateQuote::Phase;
     using Per = plan::MemoryNeeded::CandidateQuote::BytesPer;
     using CB = plan::MemoryNeeded::CandidateQuote::BytesCountedBy;
-    plan::QuotedCandidate qc;
+    plan::PlanTrafficOverlay qc;
     plan::IndependentTransferTerm term;
     term.name = "qsa_decode_pcie_traffic";
     term.kind = plan::IndependentTransferTerm::Kind::pcie_h2d;
@@ -5049,6 +5056,7 @@ void single_phase_dual_lane_ple_test() {
   using Device = interfaces::WorkStage::Device;
   using Quote = plan::MemoryNeeded::CandidateQuote;
   FakeRooms rooms;
+  rooms.n_layers = 2;
   auto entries = dense_entries(2);
   plan::MemoryEntry ple;
   ple.table = 0;
@@ -5136,11 +5144,13 @@ void single_phase_dual_lane_ple_test() {
   check(both.ok && opens == 1 && both.built_prices.has_value() && both.picked_plan.has_value(),
         "dual-lane PLE opens once with both H2D lanes measured (" + both.refuse_reason + ")");
   if (both.ok && both.built_prices && both.picked_plan) {
-    const plan::QuotedCandidate* qc = nullptr;
-    for (const auto& c : both.built_prices->candidates) {
-      if (c.candidate_id == both.candidate_id) {
-        qc = &c;
-        break;
+    const plan::PlanTrafficOverlay* qc = nullptr;
+    if (both.built_prices->has_overlays) {
+      for (const auto& ov : both.built_prices->overlays) {
+        if (ov.outward_quote.candidate_id == both.candidate_id) {
+          qc = &ov;
+          break;
+        }
       }
     }
     check(qc != nullptr, "dual-lane PLE winner candidate present in built PlanPrices");

@@ -4,45 +4,41 @@
 // residency_change_ms(grow, reload_bytes), plus graph_capture_ms when the move
 // invalidates graphs or the plan lacks a cached graph. Section 13 seam: one
 // small interface, exactly one implementation today, dedicated unit tests in
-// tests/core/plan/move_cost_test.cpp. VMM remap, layer rings, or a faster move
-// path would replace it here. Pure plain data in and out: move byte quotes
-// come from the BakedState (populated from QuotedCandidate at table build),
-// no backend calls, no clocks.
+// tests/core/plan/move_cost_test.cpp. Pure plain data in and out: no backend
+// calls, no clocks.
 #pragma once
 
+#include <string>
+
 #include "core/plan/baked_state.h"
+#include "core/plan/memory_table.h"
 #include "core/plan/offload_plan.h"
 #include "core/plan/pass_pricer.h"
+#include "core/plan/plan_facts.h"
 #include "core/plan/time_source.h"
 
 namespace flyx::plan {
 
-struct QuotedCandidate;
-
-// Move cost seam (section 13). Outward A -> B: residency_change_ms +
-// graph_capture_ms once when the destination plan lacks a cached graph or
-// the move invalidates graphs. Return B -> R0: 0 when B has R0's residency,
-// else residency_change_ms + graph_capture_ms only if the return invalidates
-// graphs or the actual destination graph (experts, rows_per_pass, cold_path,
-// order) lacks a cached graph (never matches an arbitrary cached graph with
-// the same experts_per_layer alone, and never double-charges).
 class MoveCost {
  public:
-  static const char* implementation_name();  // recorded in PlanTable, printed in logs/trace
+  static const char* implementation_name();  // recorded in PlanPrices, printed in logs/trace
 
   explicit MoveCost(const TimeSource& time);
 
   void rebind(const TimeSource& time) { time_ = &time; }
 
-  // Residency part plus graph capture validated through TimeSource. When
-  // `quote != nullptr`, uses that QuotedCandidate's L2-issued directional move
-  // bytes and return graph identity directly. Missing L2 move bytes refuse
-  // naming the pair; an unmeasured residency or capture cost refuses naming its
-  // scope.
+  // Price an explicit MoveList (moves_before or moves_after). When
+  // `allow_ideal_pcie` is true (Optimal solve), moves marked `ideal_pcie` are
+  // priced at the measured raw PCIe series and `used_ideal_pcie_out` is set.
+  PricedTime price_move_list(const MoveList& moves, const PlanFacts& facts, const PlanState& state,
+                             const OffloadPlan* destination_graph_plan, bool check_graph_capture,
+                             bool allow_ideal_pcie, bool* used_ideal_pcie_out = nullptr) const;
+
+  // Residency part plus graph capture validated through TimeSource.
   PricedTime ms(const BakedState& from, const OffloadPlan& to,
-                const QuotedCandidate* quote = nullptr) const;
+                const PlanTrafficOverlay* quote = nullptr) const;
   PricedTime ms(const OffloadPlan& from, const BakedState& to,
-                const QuotedCandidate* quote = nullptr) const;
+                const PlanTrafficOverlay* quote = nullptr) const;
 
  private:
   const TimeSource* time_ = nullptr;
