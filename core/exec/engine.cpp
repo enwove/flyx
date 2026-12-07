@@ -7054,7 +7054,8 @@ void Engine::observe_prefill_compute(int prompt_tokens, double prefill_ms) {
 exec::PlanPricesManager::PickUnitResult Engine::pick_step4_unit_plan(const plan::WorkKey& key,
                                                                      plan::PickScratch& scratch, uint64_t unit_id,
                                                                      int draft_tokens,
-                                                                     const plan::SplitInput* split_input) const {
+                                                                     const plan::SplitInput* split_input,
+                                                                     exec::UnitTraceRecord* deferred_trace_out) const {
   if (!step4_prices_mgr_) {
     exec::PlanPricesManager::PickUnitResult res;
     res.picked = plan::PickedPlan{nullptr, plan::NoPlanReason::no_table};
@@ -7178,9 +7179,41 @@ exec::PlanPricesManager::PickUnitResult Engine::pick_step4_unit_plan(const plan:
     rec.exposed_transfers = scratch.winner_exposed_transfers;
     rec.hidden_transfers = scratch.winner_hidden_transfers;
     rec.joins = scratch.winner_joins;
-    step4_plan_trace_->write_unit(rec, res.prices);
+    exec::populate_assumed_values(*res.prices, rec);
+    if (res.prices->lookup_pricer.has_value() && !rec.split_runs.empty()) {
+      const plan::QuotedCandidate* qc =
+          (res.prices->has_quoted_candidates && scratch.picked_candidate_index >= 0 &&
+           size_t(scratch.picked_candidate_index) < res.prices->candidates.size())
+              ? &res.prices->candidates[size_t(scratch.picked_candidate_index)]
+              : nullptr;
+      constexpr size_t kMaxTracedPasses = 512;
+      for (const auto& run : rec.split_runs) {
+        for (int k = 0; k < run.count && rec.priced_pass_ms_list.size() < kMaxTracedPasses; ++k) {
+          plan::PassShape ps;
+          ps.context_pos = int(run.start_context + int64_t(k) * int64_t(run.width));
+          ps.rows = run.width;
+          ps.phase = (run.width <= FLYX_MAX_ROWS && rec.split_runs.size() == 1 && run.count == 1)
+                         ? plan::WorkPhase::decode
+                         : plan::WorkPhase::prefill;
+          ps.group_id = run.group_id;
+          const auto pt = res.prices->lookup_pricer->pass_time(rec.chosen_plan, ps, nullptr, qc);
+          rec.priced_pass_ms_list.push_back(pt.ok ? pt.ms : 0.0);
+        }
+      }
+    }
+    if (deferred_trace_out) {
+      *deferred_trace_out = std::move(rec);
+    } else {
+      step4_plan_trace_->write_unit(rec, res.prices);
+    }
   }
   return res;
+}
+
+void Engine::step4_write_unit_trace(const exec::UnitTraceRecord& rec) const {
+  if (step4_plan_trace_ && step4_plan_trace_->enabled()) {
+    step4_plan_trace_->write_unit(rec, nullptr);
+  }
 }
 
 bool Engine::rebuild_step4_plan_prices(const plan::BakedState& baked,
@@ -7287,6 +7320,18 @@ flyx_plan* Engine::step4_get_or_lower_prefill_plan(const plan::OffloadPlan& plan
     return nullptr;
   }
   const int eff_rows = std::max(1, rows > 0 ? rows : plan.rows_per_pass);
+  // Temporary plans (own_row_buffers == true) own per-unit row buffers (pp.temporary = 1)
+  // that must be freed by the caller when the unit finishes; never retain them in the
+  // engine-lifetime prefill cache.
+  if (plan.own_row_buffers) {
+    flyx_plan* lowered = nullptr;
+    const int rc = plan::lower_prefill_with_plan(api_, bm_, *model_, plan, eff_rows, &lowered);
+    if (rc != 0 || !lowered) {
+      if (err) *err = std::string("lower_prefill_with_plan: ") + (api_->last_error ? api_->last_error() : "failed");
+      return nullptr;
+    }
+    return lowered;
+  }
   const Step4PrefillPlanKey key{eff_rows, plan.cold_path, plan.order, plan.own_row_buffers};
   {
     std::lock_guard<std::mutex> lock(step4_cache_mu_);
@@ -7610,11 +7655,15 @@ flyx_open_options Engine::new_planner_build_open_opts(int gpu_layers, int gpu_ex
       if (!combined.empty()) combined += ',';
       combined += kv_opt;
     };
-    if (cold_path == interfaces::ColdExpertPath::cpu) {
+    const std::string req_ep = interfaces::backend_opt_get(clean_backend_opts, "expert_path");
+    const std::string req_eh = interfaces::backend_opt_get(clean_backend_opts, "expert_hybrid");
+    if (req_ep == "exact") {
+      // Preserve expert_path=exact so the backend resolves hybrid vs mapped from round kernels.
+    } else if (cold_path == interfaces::ColdExpertPath::cpu) {
       append_opt("expert_path=cpu");
     } else if (cold_path == interfaces::ColdExpertPath::gpu_and_cpu) {
       append_opt("expert_path=mapped");
-      append_opt("expert_hybrid=1");
+      if (req_eh.empty() || req_eh == "0") append_opt("expert_hybrid=1");
     } else {
       append_opt("expert_path=mapped");
       append_opt("expert_hybrid=0");
@@ -9012,6 +9061,72 @@ uint64_t total_model_weight_bytes(const flyx_model_desc& d) {
   }
   return total;
 }
+
+struct ColdPathOptionResolution {
+  std::optional<interfaces::ColdExpertPath> forced_path;
+  bool is_exact = false;
+  bool from_option = false;  // true -> "option", false -> "pick"
+};
+
+ColdPathOptionResolution resolve_new_planner_cold_path_option(const std::string& backend_opts) {
+  ColdPathOptionResolution res;
+  const std::string path = interfaces::backend_opt_get(backend_opts, "expert_path");
+  const std::string hybrid = interfaces::backend_opt_get(backend_opts, "expert_hybrid");
+  const std::string direct = interfaces::backend_opt_get(backend_opts, "expert_direct");
+  auto parse_int_flag = [](const std::string& s, int* out) -> bool {
+    if (s.empty()) return false;
+    int v = 0;
+    const auto r = std::from_chars(s.data(), s.data() + s.size(), v);
+    if (r.ec != std::errc{} || r.ptr != s.data() + s.size()) return false;
+    *out = v;
+    return true;
+  };
+  if (!path.empty() && path != "auto") {
+    res.from_option = true;
+    if (path == "cpu") {
+      res.forced_path = interfaces::ColdExpertPath::cpu;
+      return res;
+    }
+    if (path == "hybrid") {
+      res.forced_path = interfaces::ColdExpertPath::gpu_and_cpu;
+      return res;
+    }
+    if (path == "mapped") {
+      res.forced_path = interfaces::ColdExpertPath::gpu_reads_ram;
+      return res;
+    }
+    if (path == "exact") {
+      res.is_exact = true;
+      return res;
+    }
+  }
+  if (!direct.empty()) {
+    int dv = 1;
+    if (parse_int_flag(direct, &dv) && dv == 0) {
+      res.from_option = true;
+      res.forced_path = interfaces::ColdExpertPath::cpu;
+      return res;
+    }
+  }
+  if (!hybrid.empty()) {
+    int hv = 0;
+    if (parse_int_flag(hybrid, &hv)) {
+      res.from_option = true;
+      res.forced_path = (hv > 0) ? interfaces::ColdExpertPath::gpu_and_cpu
+                                 : interfaces::ColdExpertPath::gpu_reads_ram;
+      return res;
+    }
+  }
+  if (!direct.empty()) {
+    int dv = 1;
+    if (parse_int_flag(direct, &dv)) {
+      res.from_option = true;
+      res.forced_path = interfaces::ColdExpertPath::gpu_reads_ram;
+      return res;
+    }
+  }
+  return res;
+}
 }  // namespace
 
 bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces::ModelOptions& base_mo,
@@ -9020,6 +9135,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
                                    int dw_abi, int session_limit, bool requested_trees, std::string* err) {
   new_planner_ = {};
   deferred_return_fence_bytes_.store(0, std::memory_order_release);
+  const ColdPathOptionResolution cold_opt_res = resolve_new_planner_cold_path_option(clean_backend_opts);
   auto emit_trace_refusal = [&](const std::string& reason) {
     if (!opt_.plan_trace_path.empty()) {
       trace_append_line(opt_.plan_trace_path, plan::format_load_refusal_trace(reason));
@@ -9051,6 +9167,18 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     return false;
   }
   const auto* ple = interfaces::ple_table(file_);
+  // Resolve model default KV cache precision identically to Engine::load:
+  // binary16 only where GPU free memory beside the text weights reaches kRoomyBytes (32 GB),
+  // else FP8 when the model defaults to FP8 KV (matching old planner bit-for-bit).
+  {
+    uint64_t weights = 0;
+    for (int i = 0; i < model_->desc().n_weights; ++i)
+      if (const auto* w = model_->desc().weights[i].t) weights += w->nbytes;
+    constexpr uint64_t kRoomyBytes = 32000000000ull;
+    roomy_ = device_.mem_free >= weights && device_.mem_free - weights >= kRoomyBytes;
+    if (opt_.kv == FLYX_KV_DEFAULT)
+      opt_.kv = roomy() || !model_->kv_fp8_by_default() ? FLYX_KV_16 : FLYX_KV_FP8;
+  }
 
   auto build_open_opts = [&](int gpu_layers, int gpu_experts, int ctx,
                              interfaces::ColdExpertPath cold_path = interfaces::ColdExpertPath::gpu_reads_ram,
@@ -9748,7 +9876,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       opts.max_rows = std::max(opts.base_rows, cap_rows);
     }
     opts.orders = {interfaces::PrefillOrder::pass_by_pass};
-    opts.paths = {interfaces::ColdExpertPath::gpu_reads_ram};
+    opts.paths = {cold_opt_res.forced_path.value_or(interfaces::ColdExpertPath::gpu_reads_ram)};
     target_req->defer_pricing_until_post_open = live_startup_probe;
     opts.kv_rows = {tiers.method == FLYX_KV_READ_ALL ? target_ctx : 0};
     opts.committed_sessions = session_limit > 0 ? session_limit : 1;
@@ -10152,10 +10280,14 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   prefill_chunk_ = out.winner.rows_per_pass;
   opt_.draft_trees = requested_trees || (!opt_.draft_trees_given && opt_.speculative &&
                                          model_->draft_trees_by_default() && tiers.method != FLYX_KV_STRATA);
+  interfaces::ColdExpertPath opened_cold_path =
+      (out.observed_after_open && out.observed_after_open->active_candidate)
+          ? out.observed_after_open->active_candidate->placement.cold_path
+          : out.winner.cold_path;
   {
     std::string lower_err;
     if (!lower_plans_explicit(api_, bm_, *model_, prefill_chunk_, opt_.width, opt_.lookup && opt_.speculative,
-                              opt_.draft_trees, out.winner.cold_path, out.winner.order, &plans_, &lower_err,
+                              opt_.draft_trees, opened_cold_path, out.winner.order, &plans_, &lower_err,
                               opt_.adaptive)) {
       req.teardown_open();
       emit_trace_refusal(lower_err);
@@ -10194,6 +10326,21 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         "unknown_room",
         "post-lower opened_placement reported unrecognized prefill_order=" +
             std::to_string(post_lower.prefill_order));
+    req.teardown_open();
+    emit_trace_refusal(r);
+    if (err) *err = r;
+    return false;
+  }
+  if (post_lower.cold_path == FLYX_OBSERVED_COLD_GPU_READS_RAM) {
+    opened_cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+  } else if (post_lower.cold_path == FLYX_OBSERVED_COLD_GPU_AND_CPU) {
+    opened_cold_path = interfaces::ColdExpertPath::gpu_and_cpu;
+  } else if (post_lower.cold_path == FLYX_OBSERVED_COLD_CPU) {
+    opened_cold_path = interfaces::ColdExpertPath::cpu;
+  } else {
+    const std::string r = fit_refusal_reason(
+        "unknown_room",
+        "post-lower opened_placement reported unrecognized cold_path=" + std::to_string(post_lower.cold_path));
     req.teardown_open();
     emit_trace_refusal(r);
     if (err) *err = r;
@@ -10327,6 +10474,15 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
                                                           post_lower.gpu_experts_per_layer, o.model_device_weights,
                                                           o.model_device_workspace, o.applied_quote_id,
                                                           post_lower.placement_epoch));
+    exec::LoadCapabilityTraceRecord cap_rec;
+    cap_rec.layer_by_layer_offered = false;
+    cap_rec.layer_by_layer_not_offered_reason =
+        "layer_by_layer is not offered in the first run because the backend refuses layer-major on GDN, "
+        "sliding-window, all-resident, and temporary loan plans, and split_passes group modeling is deferred "
+        "until after first run";
+    cap_rec.opened_cold_path = opened_cold_path;
+    cap_rec.opened_cold_path_source = cold_opt_res.from_option ? "option" : "pick";
+    trace_append_line(opt_.plan_trace_path, exec::format_load_capability_trace(cap_rec));
   }
 
   drafter_.clear();
@@ -10486,6 +10642,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   }
   if (out.observed_after_open && out.observed_after_open->active_candidate) {
     new_planner_.active = *out.observed_after_open->active_candidate;
+    new_planner_.active.placement.cold_path = opened_cold_path;
     new_planner_.gpu_layers = out.observed_after_open->observed_gpu_layers >= 0
                                   ? out.observed_after_open->observed_gpu_layers
                                   : out.winner.gpu_layers;
@@ -10497,7 +10654,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     new_planner_.active.device_bytes = have_post_lower_mi ? post_lower_mi.weights : out.winner.device_bytes;
     new_planner_.active.placement.experts_per_layer = out.winner.gpu_experts_per_layer;
     new_planner_.active.placement.rows_per_pass = out.winner.rows_per_pass;
-    new_planner_.active.placement.cold_path = out.winner.cold_path;
+    new_planner_.active.placement.cold_path = opened_cold_path;
     new_planner_.active.placement.order = out.winner.order;
     new_planner_.active.placement.own_row_buffers =
         out.picked_plan ? out.picked_plan->own_row_buffers : false;
@@ -10666,13 +10823,13 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       } else {
         qgrid.expert_grid = {qgrid.r0_experts};
       }
-      if (max_experts > 0) {
-        qgrid.cold_paths = {interfaces::ColdExpertPath::gpu_reads_ram, interfaces::ColdExpertPath::gpu_and_cpu,
-                            interfaces::ColdExpertPath::cpu};
-      } else {
-        qgrid.cold_paths = {new_planner_.active.placement.cold_path};
-      }
-      qgrid.orders = {interfaces::PrefillOrder::pass_by_pass, interfaces::PrefillOrder::layer_by_layer};
+      // Option A (first run): only quote the exact cold_path the loaded backend opened with
+      // (backends/cuda/regions/plan.cpp enforces 1-to-1 equality with opened m->offload).
+      qgrid.cold_paths = {new_planner_.active.placement.cold_path};
+      // First run: only pass_by_pass is executable across models (backend refuses layer_by_layer
+      // on GDN / sliding-window / all-resident / temporary loans, and split_passes group modeling
+      // is deferred until after first run).
+      qgrid.orders = {interfaces::PrefillOrder::pass_by_pass};
       const uint64_t r0_ws = (new_planner_.last_verified_memory && new_planner_.last_verified_memory->workspace > 0)
                                  ? new_planner_.last_verified_memory->workspace
                                  : workspace_at(runtime_baked.shared_row_buffers);
@@ -10702,6 +10859,14 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
                   qrep.loan_return_quoted, qrep.loan_refused);
       }
       quoted_all = plan::CandidateSource::enumerate(runtime_baked, *new_planner_.table, &enum_err);
+      // Never retain candidates the loaded backend cannot execute: pass_by_pass and the opened cold_path only.
+      quoted_all.erase(
+          std::remove_if(quoted_all.begin(), quoted_all.end(),
+                         [&](const plan::QuotedCandidate& qc) {
+                           return qc.plan.order != interfaces::PrefillOrder::pass_by_pass ||
+                                  qc.plan.cold_path != new_planner_.active.placement.cold_path;
+                         }),
+          quoted_all.end());
       if (quoted_all.empty() && !enum_err.empty()) {
         log::warn("flyx: CandidateSource::enumerate returned 0 candidates: %s (first quote refusal: %s)",
                   enum_err.c_str(), qrep.first_refusal.c_str());
@@ -10845,6 +11010,17 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       if (err) *err = fit_refusal_reason("unmeasured_scope", ref_why);
       return false;
     }
+    // Startup stage probing may have grown the shared VMM prefill buffer to w_max (> prefill_chunk_).
+    // Shrink it back to the R0 shared width so sessions never lose VRAM to probe scratch.
+    if (w_max > prefill_chunk_ && prefill_chunk_ > 0) {
+      plan::OffloadPlan restore_p = new_planner_.active.placement;
+      restore_p.rows_per_pass = prefill_chunk_;
+      restore_p.own_row_buffers = false;
+      flyx_plan* restore_h = nullptr;
+      if (plan::lower_prefill_with_plan(api_, bm_, *model_, restore_p, prefill_chunk_, &restore_h) == 0 && restore_h) {
+        api_->plan_free(restore_h);
+      }
+    }
 
     if (step4_plan_trace_ && step4_plan_trace_->enabled()) {
       exec::StartupTraceRecord srec;
@@ -10902,24 +11078,36 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       return false;
     }
 
-    auto make_fused_cands = [](const std::vector<plan::QuotedCandidate>& src) {
+    auto make_fused_cands = [](const std::vector<plan::QuotedCandidate>& src, const std::string& start_id) {
       std::vector<plan::QuotedCandidate> out;
-      std::vector<std::tuple<int, interfaces::ColdExpertPath, interfaces::PrefillOrder, bool>> seen;
+      // Fused decode runs on per-sequence round buffers (own_row_buffers=false, pass_by_pass)
+      // at launch widths 1..FLYX_MAX_ROWS. Deduplicate by (experts_per_layer, cold_path),
+      // preferring the zero-move R0 stay candidate (candidate_id == start_id).
+      std::vector<std::pair<std::pair<int, interfaces::ColdExpertPath>, const plan::QuotedCandidate*>> chosen;
       for (const auto& qc : src) {
-        auto key = std::make_tuple(qc.plan.experts_per_layer, qc.plan.cold_path, qc.plan.order,
-                                   qc.plan.own_row_buffers);
-        if (std::find(seen.begin(), seen.end(), key) != seen.end()) continue;
-        seen.push_back(key);
+        if (qc.plan.own_row_buffers || qc.plan.order != interfaces::PrefillOrder::pass_by_pass) continue;
+        const auto key = std::make_pair(qc.plan.experts_per_layer, qc.plan.cold_path);
+        auto it = std::find_if(chosen.begin(), chosen.end(), [&](const auto& p) { return p.first == key; });
+        if (it == chosen.end()) {
+          chosen.emplace_back(key, &qc);
+        } else if (!start_id.empty() && qc.candidate_id == start_id && it->second->candidate_id != start_id) {
+          it->second = &qc;
+        }
+      }
+      for (const auto& [_, qp] : chosen) {
         for (int r = 1; r <= FLYX_MAX_ROWS; ++r) {
-          plan::QuotedCandidate fc = qc;
+          plan::QuotedCandidate fc = *qp;
           fc.plan.rows_per_pass = r;
+          fc.plan.own_row_buffers = false;
+          fc.plan.order = interfaces::PrefillOrder::pass_by_pass;
           out.push_back(std::move(fc));
         }
       }
       return out;
     };
     std::shared_ptr<const plan::PlanPrices> fused_ptr;
-    const auto fused_cands = make_fused_cands(quoted_all);
+    const auto fused_cands = make_fused_cands(quoted_all, r0_cand_id);
+    double fused_build_ms = 0.0;
     {
       plan::PassPricer fused_pricer(runtime_baked, new_planner_speed_, plan::BatchKind::fused_decode,
                                     live_lw_into, buf_slots, req.dtypes);
@@ -10928,16 +11116,20 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       plan::TimeSource fused_ts(new_planner_speed_, plan::BatchKind::fused_decode);
       plan::MoveCost fused_moves(fused_ts);
       std::string fused_missing;
+      const double t0_fused = os::now_ms();
       if (auto bf = plan::PlanPrices::build(fused_dom, fused_cands, fused_pricer, fused_moves, plan::choose,
                                             &fused_missing, "load");
           bf && bf->valid) {
+        fused_build_ms = std::max(0.0, os::now_ms() - t0_fused);
         fused_ptr = std::make_shared<plan::PlanPrices>(std::move(*bf));
+      } else if (!fused_missing.empty()) {
+        log::warn("flyx: fused_decode PlanPrices::build refused: %s", fused_missing.c_str());
       }
     }
     new_planner_.single_plan_prices = std::move(*built_single);
     if (step4_plan_trace_ && step4_plan_trace_->enabled()) {
       step4_plan_trace_->write_prices_built(*new_planner_.single_plan_prices, build_ms);
-      if (fused_ptr) step4_plan_trace_->write_prices_built(*fused_ptr, 0.0);
+      if (fused_ptr) step4_plan_trace_->write_prices_built(*fused_ptr, fused_build_ms);
     }
     step4_runtime_baked_ = runtime_baked;
     step4_prices_mgr_ = std::make_unique<exec::PlanPricesManager>();
@@ -10999,15 +11191,24 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     const auto saved_cands = single_ptr->candidates;
     std::vector<plan::QuotedCandidate> saved_fused_cands;
     {
-      std::vector<std::tuple<int, interfaces::ColdExpertPath, interfaces::PrefillOrder, bool>> seen;
+      const std::string start_id = step4_runtime_baked_->start_candidate_id.value_or(std::string());
+      std::vector<std::pair<std::pair<int, interfaces::ColdExpertPath>, const plan::QuotedCandidate*>> chosen;
       for (const auto& qc : saved_cands) {
-        auto key = std::make_tuple(qc.plan.experts_per_layer, qc.plan.cold_path, qc.plan.order,
-                                   qc.plan.own_row_buffers);
-        if (std::find(seen.begin(), seen.end(), key) != seen.end()) continue;
-        seen.push_back(key);
+        if (qc.plan.own_row_buffers || qc.plan.order != interfaces::PrefillOrder::pass_by_pass) continue;
+        const auto key = std::make_pair(qc.plan.experts_per_layer, qc.plan.cold_path);
+        auto it = std::find_if(chosen.begin(), chosen.end(), [&](const auto& p) { return p.first == key; });
+        if (it == chosen.end()) {
+          chosen.emplace_back(key, &qc);
+        } else if (!start_id.empty() && qc.candidate_id == start_id && it->second->candidate_id != start_id) {
+          it->second = &qc;
+        }
+      }
+      for (const auto& [_, qp] : chosen) {
         for (int r = 1; r <= FLYX_MAX_ROWS; ++r) {
-          plan::QuotedCandidate fc = qc;
+          plan::QuotedCandidate fc = *qp;
           fc.plan.rows_per_pass = r;
+          fc.plan.own_row_buffers = false;
+          fc.plan.order = interfaces::PrefillOrder::pass_by_pass;
           saved_fused_cands.push_back(std::move(fc));
         }
       }

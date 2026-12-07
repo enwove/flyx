@@ -40,6 +40,11 @@ void test_disabled_trace_does_zero_work() {
   exec::PricesTelemetryTraceRecord tr;
   tr.build_generation = 1;
   writer.write_prices_telemetry(tr);
+  exec::LoadCapabilityTraceRecord lcr;
+  lcr.layer_by_layer_offered = false;
+  lcr.layer_by_layer_not_offered_reason = "deferred";
+  lcr.opened_cold_path_source = "pick";
+  writer.write_load_capability(lcr);
   writer.write_refusal("unit", "missing_scope", "bad_scope");
   check(writer.lines_written() == 0, "disabled writer writes zero JSONL lines");
 }
@@ -501,6 +506,57 @@ void test_assumed_values_tags() {
   std::remove(path.c_str());
 }
 
+void test_load_capability_trace() {
+  exec::LoadCapabilityTraceRecord r_pick;
+  r_pick.layer_by_layer_offered = false;
+  r_pick.layer_by_layer_not_offered_reason =
+      "backend refuses layer-major on GDN/window/all-resident/loan; split_passes group modeling deferred";
+  r_pick.opened_cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+  r_pick.opened_cold_path_source = "pick";
+  const std::string j_pick = exec::format_load_capability_trace(r_pick);
+  assert_contains(j_pick, "\"type\":\"load_capabilities\"", "load_capabilities type");
+  assert_contains(j_pick, "\"layer_by_layer_offered\":false", "layer_by_layer_offered=false");
+  assert_contains(j_pick, "\"layer_by_layer_not_offered_reason\":\"backend refuses layer-major",
+                  "layer_by_layer_not_offered_reason serialized");
+  assert_contains(j_pick, "\"opened_cold_path\":\"gpu_reads_ram\"", "opened_cold_path=gpu_reads_ram");
+  assert_contains(j_pick, "\"opened_cold_path_source\":\"pick\"", "opened_cold_path_source=pick");
+
+  exec::LoadCapabilityTraceRecord r_opt = r_pick;
+  r_opt.opened_cold_path = interfaces::ColdExpertPath::gpu_and_cpu;
+  r_opt.opened_cold_path_source = "option";
+  const std::string j_opt = exec::format_load_capability_trace(r_opt);
+  assert_contains(j_opt, "\"opened_cold_path\":\"gpu_and_cpu\"", "opened_cold_path=gpu_and_cpu");
+  assert_contains(j_opt, "\"opened_cold_path_source\":\"option\"", "opened_cold_path_source=option");
+
+  exec::LoadCapabilityTraceRecord r_cpu = r_pick;
+  r_cpu.opened_cold_path = interfaces::ColdExpertPath::cpu;
+  r_cpu.opened_cold_path_source = "option";
+  const std::string j_cpu = exec::format_load_capability_trace(r_cpu);
+  assert_contains(j_cpu, "\"opened_cold_path\":\"cpu\"", "opened_cold_path=cpu");
+
+  const std::string cap_path = "step4_load_cap_test_out.jsonl";
+  std::remove(cap_path.c_str());
+  {
+    exec::PlanTraceWriter w;
+    std::string err;
+    check(w.open(cap_path, &err), "open load capability trace");
+    w.write_load_capability(r_pick);
+    w.write_load_capability(r_opt);
+    w.close();
+    check(w.lines_written() == 2, "wrote 2 load_capabilities lines");
+  }
+  {
+    std::ifstream in(cap_path);
+    std::ostringstream buf;
+    buf << in.rdbuf();
+    const auto lines = split_lines(buf.str());
+    check(lines.size() == 2, "read back 2 load_capabilities lines");
+    assert_contains(lines[0], "\"opened_cold_path_source\":\"pick\"", "written line 0 has pick");
+    assert_contains(lines[1], "\"opened_cold_path_source\":\"option\"", "written line 1 has option");
+  }
+  std::remove(cap_path.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -508,5 +564,6 @@ int main() {
   test_enabled_trace_end_to_end_fake_data();
   test_distinct_runner_up_tie_label_and_decode_reuse();
   test_assumed_values_tags();
+  test_load_capability_trace();
   return flyx::test::finish("step4_plan_trace_test");
 }

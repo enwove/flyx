@@ -2168,9 +2168,10 @@ plan::MemoryTable::ObservedCandidateSizing Engine::new_planner_observe_post_open
   if (dst_ws.has_value()) {
     if (prior_ws == UINT64_MAX) {
       obs_c.workspace_quote = uint64_t{0};
-    } else if (q.borrow_target.has_value()) {
-      // Section 3 loan: temporary wide row buffers coexist with the shared workspace
-      // until settle_return frees them, so bill the full temporary workspace.
+    } else if (q.borrow_target.has_value() || q.rows_per_pass > prefill_chunk_) {
+      // Section 3 loan or wider stay with own_row_buffers (temporary=1):
+      // temporary wide row buffers coexist with the shared workspace until freed,
+      // so bill the full temporary workspace.
       obs_c.workspace_quote = *dst_ws;
     } else if (q.rows_per_pass == prefill_chunk_) {
       obs_c.workspace_quote = uint64_t{0};

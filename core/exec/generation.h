@@ -353,14 +353,17 @@ class Generation {
     double actual_max_ms = 0.0;
   };
   bool step4_prepare_prefill_once(int align, const flyx_seq_limits& lim);
+  void step4_complete_pending_last_pass();
   bool step4_finish_prefill_return();
   void step4_flush_decode_cache();
-  bool step4_pick_decode_plan(const RoundChoice& round, plan::OffloadPlan* out_plan);
+  bool step4_pick_decode_plan(const RoundChoice& round, plan::OffloadPlan* out_plan,
+                              exec::UnitTraceRecord* trace_out = nullptr, bool* has_trace_out = nullptr);
 
   uint64_t step4_gen_id_ = 0;
   bool step4_prefill_picked_ = false;
   bool step4_prefill_moved_ = false;
   bool step4_prefill_loan_ = false;
+  bool step4_prefill_owns_handle_ = false;
   int step4_prefill_r0_experts_ = 0;
   int step4_prefill_r0_rows_ = 0;
   plan::OffloadPlan step4_prefill_plan_{};
@@ -368,11 +371,22 @@ class Generation {
   size_t step4_prefill_pass_idx_ = 0;
   flyx_plan* step4_prefill_handle_ = nullptr;
   uint64_t step4_prefill_unit_id_ = 0;
+  bool step4_prefill_trace_active_ = false;
+  exec::UnitTraceRecord step4_prefill_trace_{};
+  bool step4_last_pass_pending_ = false;
+  double step4_last_pass_start_ms_ = 0.0;
+  int step4_last_pass_pos_ = 0;
+  int step4_last_pass_rows_ = 0;
+  double step4_last_pass_priced_ms_ = 0.0;
+  const char* step4_last_pass_call_ = "prefill";
   plan::PickScratch step4_pick_scratch_;
   std::vector<Step4DecodeWidthEntry> step4_decode_cache_;
   uint64_t step4_decode_cache_gen_ = 0;
   plan::OffloadPlan step4_launched_plan_[FLYX_MAX_IN_FLIGHT]{};
   bool step4_launched_valid_[FLYX_MAX_IN_FLIGHT]{};
+  bool step4_launched_has_trace_[FLYX_MAX_IN_FLIGHT]{};
+  exec::UnitTraceRecord step4_launched_trace_[FLYX_MAX_IN_FLIGHT]{};
+  double step4_launched_at_ms_[FLYX_MAX_IN_FLIGHT]{};
 };
 
 // Runs a request to its end on the calling thread (the C API, the command

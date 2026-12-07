@@ -17,6 +17,7 @@
 #include "core/exec/engine.h"
 #include "core/exec/generation.h"
 #include "core/interfaces/model.h"
+#include "core/interfaces/options.h"
 #include "core/modelfile/modelfile.h"
 #include "core/os/env.h"
 #include "core/plan/offload_plan.h"
@@ -288,7 +289,7 @@ void real_load_trace_success_and_off() {
     check(!!f, "plan trace ON: trace file opens");
     int lines = 0;
     bool saw_table_built = false, saw_lookup = false, saw_residency = false, saw_admission = false,
-         saw_placement = false, saw_refusal = false;
+         saw_placement = false, saw_load_cap = false, saw_refusal = false;
     std::string line;
     while (std::getline(f, line)) {
       if (line.empty()) continue;
@@ -318,14 +319,25 @@ void real_load_trace_success_and_off() {
                               "model_device_weights", "applied_quote_id", "applied_epoch"}) {
           check(j.contains(k), std::string("placement: ") + k + " filled");
         }
+      } else if (t == "load_capabilities") {
+        saw_load_cap = true;
+        check(j.contains("layer_by_layer_offered") && j.at("layer_by_layer_offered").get<bool>() == false,
+              "load_capabilities: layer_by_layer_offered=false");
+        check(j.contains("layer_by_layer_not_offered_reason") &&
+                  !j.at("layer_by_layer_not_offered_reason").get<std::string>().empty(),
+              "load_capabilities: layer_by_layer_not_offered_reason non-empty");
+        check(j.value("opened_cold_path", std::string()) == "gpu_reads_ram",
+              "load_capabilities: opened_cold_path=gpu_reads_ram");
+        check(j.value("opened_cold_path_source", std::string()) == "pick",
+              "load_capabilities: opened_cold_path_source=pick");
       } else if (t == "load_refusal") {
         saw_refusal = true;
       }
     }
-    check(lines == 5 && saw_table_built && saw_lookup && saw_residency && saw_admission && saw_placement &&
-              !saw_refusal,
+    check(lines == 6 && saw_table_built && saw_lookup && saw_residency && saw_admission && saw_placement &&
+              saw_load_cap && !saw_refusal,
           "plan trace ON: real Engine::load emits table_built, lookup, choose_residency, load_admission, "
-          "opened_placement");
+          "opened_placement, load_capabilities");
   }
 
   // (3) Refused real Engine::load (post-lower opened_placement error) -> ONLY load_refusal (0 admission/placement).
@@ -606,10 +618,15 @@ void real_load_trace_success_and_off() {
     check(rebuilt_prices && !rebuilt_prices->baked.cached_graph_plans.empty(),
           "rebuilt PlanPrices records captured graph plans for 0.0 ms graph capture");
 
-    // Verify executed prefill pass widths match winner_split recorded in the unit trace.
+    // Verify executed prefill pass widths match winner_split recorded in the unit trace,
+    // AND verify Section 8 measured actual timings & per-pass outcomes are populated (Item 2).
     std::ifstream f(trace_split);
     std::vector<int> traced_pass_widths;
+    std::vector<int> traced_outcome_rows;
     bool saw_prefill_unit = false;
+    bool prefill_actual_ok = false;
+    bool saw_decode_unit = false;
+    bool decode_actual_ok = false;
     std::string line;
     while (std::getline(f, line)) {
       if (line.empty()) continue;
@@ -623,10 +640,48 @@ void real_load_trace_success_and_off() {
             for (int k = 0; k < c; ++k) traced_pass_widths.push_back(w);
           }
         }
+        if (j.contains("passes") && j["passes"].is_array()) {
+          for (const auto& po : j["passes"]) {
+            traced_outcome_rows.push_back(po.value("rows", 0));
+          }
+        }
+        const double act_pass = j["actual"].value("pass_ms", -1.0);
+        const double act_tot = j["actual"].value("total_ms", -1.0);
+        const bool priced_list_ok = j.contains("priced") && j["priced"].contains("passes_ms") &&
+                                    j["priced"]["passes_ms"].size() == traced_pass_widths.size();
+        prefill_actual_ok = (act_pass >= 0.0 && act_tot >= act_pass && priced_list_ok);
+      } else if (j.at("type") == "unit" && j.value("rows", 0) == 1 && j.value("hit", false)) {
+        saw_decode_unit = true;
+        const bool has_pass = j.contains("passes") && j["passes"].is_array() && j["passes"].size() == 1 &&
+                              j["passes"][0].value("backend_call", "") == "launch";
+        const double act_pass = j["actual"].value("pass_ms", -1.0);
+        const double act_tot = j["actual"].value("total_ms", -1.0);
+        decode_actual_ok = has_pass && act_pass >= 0.0 && act_tot >= act_pass;
       }
     }
     check(saw_prefill_unit && executed_pass_widths.size() >= 2 && executed_pass_widths == traced_pass_widths,
           "executed prefill pass widths match picked winner_split exactly");
+    check(traced_outcome_rows == executed_pass_widths && prefill_actual_ok,
+          "prefill unit trace records per-pass actual outcomes and priced passes_ms");
+    check(saw_decode_unit && decode_actual_ok,
+          "decode unit trace records actual round timing and launch pass outcome");
+
+    // Verify own_row_buffers=true temporary prefill plans are lowered fresh (not leaked in engine cache, Item 1).
+    {
+      plan::OffloadPlan temp_p;
+      temp_p.experts_per_layer = 0;
+      temp_p.rows_per_pass = 64;
+      temp_p.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+      temp_p.order = interfaces::PrefillOrder::pass_by_pass;
+      temp_p.own_row_buffers = true;
+      std::string low_err;
+      flyx_plan* h1 = e.step4_get_or_lower_prefill_plan(temp_p, 64, &low_err);
+      flyx_plan* h2 = e.step4_get_or_lower_prefill_plan(temp_p, 64, &low_err);
+      check(h1 != nullptr && h2 != nullptr && h1 != h2,
+            "own_row_buffers=true prefill plans are caller-owned temporary handles, never cached");
+      if (h1) e.api()->plan_free(h1);
+      if (h2) e.api()->plan_free(h2);
+    }
 
     // (8) Unpriceable runtime unit (exceeding measured rows domain / max_ctx) refuses cleanly with zero fallback.
     // Force a lookup past the built domain via pick_step4_unit_plan and verify refusal names reason.
@@ -638,7 +693,8 @@ void real_load_trace_success_and_off() {
 
   // (9) BatchCostModel / plan_batches under FLYX_USE_NEW_PLANNER (require_fused_plan_prices):
   //     - missing fused PlanPrices MUST refuse with NoPlanReason::no_table (never fall back to old batch_ms);
-  //     - attached fused PlanPrices MUST populate ScheduledBatch::picked_plan for every batch.
+  //     - attached fused PlanPrices MUST populate ScheduledBatch::picked_plan for every batch;
+  //     - format_prices_built_trace for fused_decode MUST serialize non-empty merged_candidates (Item 5).
   {
     BatchCostModel bcm;
     bcm.build({0}, {-1}, {1.0}, {}, {});
@@ -685,6 +741,19 @@ void real_load_trace_success_and_off() {
     const auto fused_prices = e.plan_prices_manager()->current_prices(plan::BatchKind::fused_decode);
     check(fused_prices && fused_prices->valid, "fused batch test: fused_decode PlanPrices published");
     if (fused_prices && fused_prices->valid) {
+      const json fj = json::parse(plan::format_prices_built_trace(*fused_prices, 1.25));
+      check(fj.at("kind") == "fused_decode" && fj.contains("merged_candidates") &&
+                fj["merged_candidates"].is_array() && fj["merged_candidates"].size() == size_t(FLYX_MAX_ROWS),
+            "prices_built(fused_decode) serializes all 1..FLYX_MAX_ROWS fused candidates (got " +
+                std::to_string(fj["merged_candidates"].size()) + ")");
+      bool all_valid_fused = true;
+      for (const auto& mc : fj["merged_candidates"]) {
+        if (mc["plan"].value("own_row_buffers", true) || mc["plan"].value("order", -1) != 0) {
+          all_valid_fused = false;
+        }
+      }
+      check(all_valid_fused, "all fused_decode candidates use own_row_buffers=false and pass_by_pass");
+
       bcm.attach_fused_plan_prices(fused_prices);
       refusal = plan::NoPlanReason::none;
       const auto batches = plan_batches(bcm, sessions, &bscratch, &refusal);
@@ -702,9 +771,455 @@ void real_load_trace_success_and_off() {
   }
 }
 
+  std::string build_tiny_moe_flyx() {
+  constexpr int H = 2048, V = 257;
+  std::string data;
+  json tensors = json::object();
+  auto add_bf16 = [&](const std::string& name, std::vector<int64_t> shape, uint16_t fill_bf16) {
+    int64_t elems = 1;
+    for (int64_t d : shape) elems *= d;
+    const uint64_t off = data.size();
+    const uint64_t nb = uint64_t(elems) * 2;
+    for (int64_t k = 0; k < elems; ++k) {
+      data.push_back(char(fill_bf16 & 0xff));
+      data.push_back(char((fill_bf16 >> 8) & 0xff));
+    }
+    tensors[name] = {{"dtype", "bf16"}, {"shape", shape}, {"offset", off}, {"nbytes", nb}};
+  };
+  add_bf16("token_embd.weight", {V, H}, 0x3c00);
+  add_bf16("output_norm.weight", {H}, 0x3f80);
+  add_bf16("blk.0.attn_norm.weight", {H}, 0x3f80);
+  add_bf16("blk.0.attn_q.weight", {64, H}, 0x3c00);
+  add_bf16("blk.0.attn_k.weight", {16, H}, 0x3c00);
+  add_bf16("blk.0.attn_v.weight", {16, H}, 0x3c00);
+  add_bf16("blk.0.attn_output.weight", {H, 32}, 0x3c00);
+  add_bf16("blk.0.attn_q_norm.weight", {8}, 0x3f80);
+  add_bf16("blk.0.attn_k_norm.weight", {8}, 0x3f80);
+  add_bf16("blk.0.post_attention_norm.weight", {H}, 0x3f80);
+  add_bf16("blk.0.ffn_gate_inp.weight", {8, H}, 0x3c00);
+  add_bf16("blk.0.ffn_gate_exps.weight", {8, 16, H}, 0x3c00);
+  add_bf16("blk.0.ffn_up_exps.weight", {8, 16, H}, 0x3c00);
+  add_bf16("blk.0.ffn_down_exps.weight", {8, H, 16}, 0x3c00);
+
+  std::string vocab_blob((V + 1) * 4, '\0');
+  std::string strings;
+  auto put_u32 = [&](size_t idx, uint32_t val) { std::memcpy(&vocab_blob[idx * 4], &val, 4); };
+  for (int b = 0; b < 256; ++b) {
+    put_u32(size_t(b), uint32_t(strings.size()));
+    strings.push_back(char(b));
+  }
+  put_u32(256, uint32_t(strings.size()));
+  strings += "<|endoftext|>";
+  put_u32(257, uint32_t(strings.size()));
+  vocab_blob += strings;
+  const std::string added_blob = R"([{"id":256,"content":"<|endoftext|>","special":true}])";
+  json blobs = json::object();
+  auto add_blob = [&](const std::string& name, const std::string& bytes) {
+    const uint64_t off = data.size();
+    data += bytes;
+    blobs[name] = {{"offset", off}, {"nbytes", uint64_t(bytes.size())}};
+  };
+  add_blob("tokenizer.vocab", vocab_blob);
+  add_blob("tokenizer.added", added_blob);
+  add_blob("tokenizer.merges", "");
+
+  json header = {
+      {"arch", "qwen4exp"},
+      {"gguf",
+       {{"qwen4exp.embedding_length", H},
+        {"qwen4exp.block_count", 1},
+        {"qwen4exp.context_length", 128},
+        {"qwen4exp.attention.head_count", 4},
+        {"qwen4exp.attention.head_count_kv", 2},
+        {"qwen4exp.attention.key_length", 8},
+        {"qwen4exp.attention.value_length", 8},
+        {"qwen4exp.rope.dimension_count", 8},
+        {"qwen4exp.rope.dimension_sections", {2, 1, 1, 0}},
+        {"qwen4exp.attention.layer_norm_rms_epsilon", 1e-6},
+        {"qwen4exp.attention.recurrent_layers", {false}},
+        {"qwen4exp.attention.compress_ratios", {0}},
+        {"qwen4exp.feed_forward_length", 64},
+        {"qwen4exp.expert_count", 8},
+        {"qwen4exp.expert_used_count", 2},
+        {"qwen4exp.expert_feed_forward_length", 16}}},
+      {"tokenizer",
+       {{"pretokenizer", "qwen35"}, {"normalizer", "none"}, {"n_tokens", V}, {"eos_ids", {256}}}},
+      {"tensors", tensors},
+      {"blobs", blobs},
+  };
+  return flyx::testing::flyx_file(header.dump(), data);
+}
+
+struct PostOpenProbeDelegate {
+  const flyx_backend_api* base = nullptr;
+  flyx_backend_api api{};
+  int32_t cold_path = FLYX_OBSERVED_COLD_GPU_READS_RAM;
+  int32_t gpu_layers = 1;
+  int32_t gpu_experts = 4;
+  std::vector<int32_t> bound_experts{4};
+  std::vector<int32_t> block_kinds;
+  uint64_t epoch = 1;
+  uint64_t mem_total = 4ull << 30;
+  uint64_t mem_used = 1ull << 30;
+} g_probe_del;
+
+const flyx_backend_api* probe_del_entry() { return &g_probe_del.api; }
+
+void test_post_open_filter_and_trace_provenance() {
+  const fs::path tmp_dir = fs::temp_directory_path() / "flyx-plan-trace-post-open-filter";
+  std::error_code ec;
+  fs::remove_all(tmp_dir, ec);
+  fs::create_directories(tmp_dir, ec);
+  struct Cleanup {
+    fs::path dir;
+    ~Cleanup() {
+      std::error_code e;
+      fs::remove_all(dir, e);
+    }
+  } cleanup{tmp_dir};
+
+  const fs::path strata_dir = tmp_dir / "strata";
+  fs::create_directories(strata_dir, ec);
+  ScopedEnv strata_guard(env::kStrataProfileDir, strata_dir.string().c_str());
+
+  const std::string moe_path = (tmp_dir / "tiny_moe.flyx").string();
+  check(flyx::testing::write_file(moe_path, build_tiny_moe_flyx()), "post-open filter: write tiny MoE .flyx");
+
+  EngineOptions probe_eo;
+  probe_eo.backend = "cpu_ref";
+  std::unique_ptr<os::DynLib> lib;
+  const flyx_backend_api* cpu_api = nullptr;
+  flyx_device_info dinfo{};
+  std::string perr;
+  check(open_backend(probe_eo, &lib, &cpu_api, &dinfo, &perr) && cpu_api != nullptr,
+        "post-open filter: open cpu_ref delegate (" + perr + ")");
+  if (!cpu_api) return;
+  register_builtin_backend("test-post-open-probe", probe_del_entry);
+
+  struct Scenario {
+    const char* name;
+    const char* backend_opts;
+    int32_t observed_cold;
+    interfaces::ColdExpertPath expected_cp;
+    const char* expected_cp_str;
+    const char* expected_source;
+  };
+  const Scenario scenarios[] = {
+      {"pick_default", "", FLYX_OBSERVED_COLD_GPU_READS_RAM, interfaces::ColdExpertPath::gpu_reads_ram,
+       "gpu_reads_ram", "pick"},
+      {"option_expert_hybrid_1", "expert_hybrid=1", FLYX_OBSERVED_COLD_GPU_AND_CPU,
+       interfaces::ColdExpertPath::gpu_and_cpu, "gpu_and_cpu", "option"},
+      {"option_expert_path_cpu", "expert_path=cpu", FLYX_OBSERVED_COLD_CPU, interfaces::ColdExpertPath::cpu,
+       "cpu", "option"},
+      {"option_expert_hybrid_0", "expert_hybrid=0", FLYX_OBSERVED_COLD_GPU_READS_RAM,
+       interfaces::ColdExpertPath::gpu_reads_ram, "gpu_reads_ram", "option"},
+  };
+
+  for (const auto& sc : scenarios) {
+    g_probe_del = PostOpenProbeDelegate{};
+    g_probe_del.base = cpu_api;
+    g_probe_del.api = *cpu_api;
+    g_probe_del.api.abi_version = std::max(uint32_t{90}, cpu_api->abi_version);
+    g_probe_del.api.struct_size = sizeof(flyx_backend_api);
+    g_probe_del.api.name = "test-post-open-probe";
+    g_probe_del.cold_path = sc.observed_cold;
+    g_probe_del.bound_experts = {4};
+
+    g_probe_del.api.probe = [](flyx_device_info* out) -> int {
+      const int rc = g_probe_del.base->probe(out);
+      if (rc != 0) return rc;
+      out->mem_total = g_probe_del.mem_total;
+      out->mem_free = g_probe_del.mem_total - g_probe_del.mem_used;
+      out->reserve_floor = 0;
+      return 0;
+    };
+    g_probe_del.api.device_stats = [](flyx_device_stats* out) -> int {
+      *out = {};
+      out->mem_total = g_probe_del.mem_total;
+      out->mem_used = g_probe_del.mem_used;
+      return 0;
+    };
+    g_probe_del.api.free_pinned_ram_bytes = [](uint64_t* out_room) -> int {
+      *out_room = 16ull << 30;
+      return 0;
+    };
+    g_probe_del.api.estimate_load = [](const flyx_model_desc*, const flyx_open_options* oo, uint64_t, uint64_t,
+                                       flyx_load_estimate* out) -> int {
+      *out = {};
+      const int gl = oo ? flyx_decode_cap(oo->gpu_layers_plus_one) : 1;
+      const int ge = oo ? flyx_decode_cap(oo->gpu_experts_plus_one) : 4;
+      out->dense_layers = 1;
+      out->experts_per_layer = 8;
+      out->weights_bytes = (gl > 0 ? (16ull << 20) : 0) + uint64_t(std::max(0, ge)) * (8ull << 20);
+      out->offload_pinned_bytes = (gl == 0 ? (16ull << 20) : 0) + uint64_t(std::max(0, 8 - ge)) * (8ull << 20);
+      out->session_bytes = 4ull << 20;
+      out->prefill_fixed_bytes = 4ull << 20;
+      out->prefill_row_bytes = 4096;
+      return 0;
+    };
+    g_probe_del.api.estimate_load_layout = [](const flyx_model_desc*, const flyx_open_layout_options* lo, uint64_t,
+                                              uint64_t, flyx_load_estimate* out,
+                                              flyx_dense_stream_estimate* dense) -> int {
+      *out = {};
+      *dense = {};
+      const int gl = flyx_decode_cap(lo->open.gpu_layers_plus_one);
+      const int ge = lo->n_layer_gpu_experts > 0 ? lo->layer_gpu_experts[0] : 4;
+      out->dense_layers = 1;
+      out->experts_per_layer = 8;
+      out->weights_bytes = (gl > 0 ? (16ull << 20) : 0) + uint64_t(std::max(0, ge)) * (8ull << 20);
+      dense->pinned_weight_bytes = (gl == 0 ? (16ull << 20) : 0);
+      out->offload_pinned_bytes = dense->pinned_weight_bytes + uint64_t(std::max(0, 8 - ge)) * (8ull << 20);
+      out->session_bytes = 4ull << 20;
+      out->prefill_fixed_bytes = 4ull << 20;
+      out->prefill_row_bytes = 4096;
+      return 0;
+    };
+    g_probe_del.api.estimate_load_layout_with_pinned_room = [](const flyx_model_desc* d,
+                                                               const flyx_open_layout_options* lo, uint64_t fv,
+                                                               uint64_t tv, uint64_t, flyx_load_estimate* out,
+                                                               flyx_dense_stream_estimate* dense) -> int {
+      return g_probe_del.api.estimate_load_layout(d, lo, fv, tv, out, dense);
+    };
+    g_probe_del.api.open_layout = [](const flyx_model_desc* d, const flyx_open_layout_options* lo,
+                                     flyx_bmodel** out) -> int {
+      g_probe_del.gpu_layers = flyx_decode_cap(lo->open.gpu_layers_plus_one);
+      g_probe_del.gpu_experts = lo->n_layer_gpu_experts > 0 ? lo->layer_gpu_experts[0] : 4;
+      g_probe_del.bound_experts = {g_probe_del.gpu_experts};
+      g_probe_del.block_kinds.clear();
+      if (d && d->blocks) {
+        for (int32_t bi = 0; bi < d->n_blocks; ++bi) g_probe_del.block_kinds.push_back(d->blocks[bi].kind);
+      }
+      ++g_probe_del.epoch;
+      flyx_open_options base_oo = lo->open;
+      std::string stripped = lo->open.options ? lo->open.options : "";
+      stripped = interfaces::backend_opt_strip(stripped, "expert_path");
+      stripped = interfaces::backend_opt_strip(stripped, "expert_hybrid");
+      stripped = interfaces::backend_opt_strip(stripped, "expert_direct");
+      base_oo.options = stripped.c_str();
+      return g_probe_del.base->open(d, &base_oo, out);
+    };
+    g_probe_del.api.open_layout_with_pinned_room = [](const flyx_model_desc* d, const flyx_open_layout_options* lo,
+                                                       uint64_t, flyx_bmodel** out) -> int {
+      return g_probe_del.api.open_layout(d, lo, out);
+    };
+    g_probe_del.api.opened_expert_split = [](flyx_bmodel*, int32_t* out, uint32_t count) -> int {
+      if (count != 1) return -1;
+      out[0] = g_probe_del.gpu_experts;
+      return 0;
+    };
+    g_probe_del.api.opened_placement = [](flyx_bmodel*, flyx_opened_placement* out) -> int {
+      *out = {};
+      out->gpu_layers = g_probe_del.gpu_layers;
+      out->gpu_experts_per_layer = g_probe_del.gpu_experts;
+      out->prefill_order = FLYX_OBSERVED_ORDER_PASS_BY_PASS;
+      out->cold_path = g_probe_del.cold_path;
+      out->device_weight_bytes = (16ull << 20) + uint64_t(g_probe_del.gpu_experts) * (8ull << 20);
+      out->placement_epoch = g_probe_del.epoch;
+      return 0;
+    };
+    g_probe_del.api.memory = [](flyx_bmodel*, flyx_memory_info* out) -> int {
+      *out = {};
+      out->total = g_probe_del.mem_total;
+      out->weights = (16ull << 20) + uint64_t(g_probe_del.gpu_experts) * (8ull << 20);
+      out->workspace = 4ull << 20;
+      const uint64_t used = g_probe_del.mem_used + out->weights + out->workspace;
+      out->free = g_probe_del.mem_total > used ? g_probe_del.mem_total - used : 0;
+      return 0;
+    };
+    g_probe_del.api.seq_size = [](flyx_bmodel*, const flyx_seq_layout* lay, flyx_seq_size* out) -> int {
+      *out = {};
+      out->device = 4ull << 20;
+      out->device_positions = lay ? lay->device_positions : 128;
+      out->strata_from = lay ? lay->strata_from : 128;
+      return 0;
+    };
+    g_probe_del.api.startup_query_switches = [](flyx_bmodel*, flyx_startup_switch_info* out) -> int {
+      *out = {};
+      out->moe_prefill_min_rows = 8;
+      out->gdn_round_max_rows = 16;
+      return 0;
+    };
+    g_probe_del.api.startup_measure_event_overhead = [](int32_t repeats, flyx_startup_point_result* out) -> int {
+      *out = {};
+      out->ok = 1;
+      out->min_ms = 0.002;
+      out->max_ms = 0.003;
+      out->sample_count = std::max(1, repeats);
+      return 0;
+    };
+    g_probe_del.api.startup_measure_pcie = [](int32_t, int32_t, uint64_t bytes, int32_t repeats,
+                                              flyx_startup_point_result* out) -> int {
+      *out = {};
+      out->ok = 1;
+      out->min_ms = 0.01 + double(bytes) / 2e7;
+      out->max_ms = out->min_ms * 1.05;
+      out->sample_count = std::max(1, repeats);
+      return 0;
+    };
+    g_probe_del.api.startup_measure_stages = [](flyx_bmodel*, const flyx_startup_stage_req* req,
+                                                flyx_startup_stages_result* out) -> int {
+      *out = {};
+      if (!req) return -1;
+      const double r = double(std::max(1, req->rows));
+      const double c = double(std::max(0, req->context_pos));
+      const int reps = std::max(1, req->repeats);
+      const int32_t bkind =
+          (req->block_index >= 0 && size_t(req->block_index) < g_probe_del.block_kinds.size())
+              ? g_probe_del.block_kinds[size_t(req->block_index)]
+              : -1;
+      std::vector<const char*> ids;
+      if (bkind == FLYX_BLOCK_ATTN || bkind == FLYX_BLOCK_REL_ATTN) {
+        ids = {"attn_qkv", "attn_gpu", "attn_gpu_decode", "attn_gpu_prefill", "attn_o"};
+      } else if (req->bypass_cold_cpu == 2) {
+        ids = {"moe_merge"};
+      } else if (req->bypass_cold_cpu == 3) {
+        ids = {"moe_gpu_act"};
+      } else if (req->bypass_cold_cpu >= 10) {
+        ids = {"moe_gpu"};
+      } else {
+        ids = {"moe_router", "moe_router_decode", "moe_router_prefill", "moe_gpu", "moe_gpu_decode",
+               "moe_gpu_prefill", "moe_shared", "moe_merge", "moe_gpu_act"};
+      }
+      out->ok = 1;
+      out->sample_count = reps;
+      out->event_overhead_ms = 0.002;
+      double sum_min = 0.0;
+      for (const char* sid : ids) {
+        if (out->n_stages >= 16) break;
+        auto& st = out->stages[out->n_stages++];
+        std::snprintf(st.stage_id, sizeof(st.stage_id), "%s", sid);
+        st.min_ms = 0.05 * r + 0.0005 * c;
+        st.max_ms = st.min_ms * 1.05;
+        st.sample_count = reps;
+        sum_min += st.min_ms;
+      }
+      out->block_min_ms = out->sum_min_ms = sum_min;
+      out->block_max_ms = out->sum_max_ms = sum_min * 1.05;
+      return 0;
+    };
+    g_probe_del.api.startup_measure_cpu_moe = [](flyx_bmodel*, int32_t, int32_t rows, int32_t, int32_t repeats,
+                                                 flyx_startup_point_result* out) -> int {
+      *out = {};
+      out->ok = 1;
+      out->min_ms = 0.2 * double(std::max(1, rows));
+      out->max_ms = out->min_ms * 1.05;
+      out->sample_count = std::max(1, repeats);
+      return 0;
+    };
+    g_probe_del.api.startup_measure_graph_capture = [](flyx_bmodel*, int32_t repeats,
+                                                       flyx_startup_point_result* out) -> int {
+      *out = {};
+      out->ok = 1;
+      out->min_ms = 0.5;
+      out->max_ms = 0.6;
+      out->sample_count = std::max(1, repeats);
+      return 0;
+    };
+    g_probe_del.api.startup_measure_concurrent_ram = [](int32_t, uint64_t bytes, int32_t cpu_threads, int32_t repeats,
+                                                        flyx_startup_concurrent_ram_result* out) -> int {
+      *out = {};
+      out->ok = 1;
+      out->sample_count = std::max(1, repeats);
+      out->cpu_threads = cpu_threads;
+      out->probe_bytes = bytes;
+      const double b_ms = 0.02 + double(bytes) / 1e7;
+      out->cpu_solo_ms = 0.2;
+      out->dma_h2d_solo_ms = b_ms;
+      out->dma_d2h_solo_ms = b_ms;
+      out->concurrent_cpu_h2d_cpu_ms = 0.25;
+      out->concurrent_cpu_h2d_dma_ms = b_ms * 1.1;
+      out->concurrent_cpu_d2h_cpu_ms = 0.25;
+      out->concurrent_cpu_d2h_dma_ms = b_ms * 1.1;
+      out->concurrent_h2d_d2h_h2d_ms = b_ms * 1.1;
+      out->concurrent_h2d_d2h_d2h_ms = b_ms * 1.1;
+      return 0;
+    };
+
+    const fs::path trace_file = tmp_dir / (std::string(sc.name) + ".jsonl");
+    std::remove(trace_file.string().c_str());
+    ScopedEnv on_guard(env::kUseNewPlanner, "1");
+    EngineOptions eo;
+    eo.backend = "test-post-open-probe";
+    eo.backend_options = sc.backend_opts;
+    eo.max_ctx = 128;
+    eo.ctx_given = true;
+    eo.gpu_layers = 1;
+    eo.gpu_experts = 4;
+    eo.prefill_chunk = 32;
+    eo.speculative = false;
+    eo.ram_reserve = 0;
+    eo.vram_reserve = 0;
+    eo.plan_trace_path = trace_file.string();
+
+    Engine e;
+    std::string err;
+    const bool loaded = e.load(moe_path, eo, &err);
+    check(loaded,
+          std::string("post-open filter (") + sc.name + "): Engine::load succeeds (" + err + ")");
+
+    // Verify Engine post-open candidate sets in PlanPrices ONLY contain {pass_by_pass} and {opened_cold_path}.
+    const auto* pm = e.plan_prices_manager();
+    check(pm != nullptr, std::string("post-open filter (") + sc.name + "): PlanPricesManager present");
+    if (pm) {
+      for (const auto kind : {plan::BatchKind::single, plan::BatchKind::fused_decode}) {
+        const auto prices = pm->current_prices(kind);
+        check(prices && prices->valid,
+              std::string("post-open filter (") + sc.name + "): prices valid for kind");
+        if (prices) {
+          check(!prices->candidates.empty(),
+                std::string("post-open filter (") + sc.name + "): non-empty candidates");
+          for (const auto& qc : prices->candidates) {
+            check(qc.plan.order == interfaces::PrefillOrder::pass_by_pass,
+                  std::string("post-open filter (") + sc.name + "): candidate order == pass_by_pass only");
+            check(qc.plan.cold_path == sc.expected_cp,
+                  std::string("post-open filter (") + sc.name + "): candidate cold_path == opened_cold_path only");
+          }
+          for (const auto& mc : prices->merged_candidates) {
+            check(mc.plan.order == interfaces::PrefillOrder::pass_by_pass && mc.plan.cold_path == sc.expected_cp,
+                  std::string("post-open filter (") + sc.name + "): merged candidate matches {pass_by_pass, opened}");
+          }
+        }
+      }
+    }
+
+    // Verify --plan-trace emitted load_capabilities once with exact provenance and prices_built matches.
+    std::ifstream tf(trace_file);
+    int load_cap_count = 0;
+    bool prices_built_ok = false;
+    std::string tline;
+    while (std::getline(tf, tline)) {
+      if (tline.empty()) continue;
+      const json j = json::parse(tline);
+      const std::string t = j.at("type").get<std::string>();
+      if (t == "load_capabilities") {
+        ++load_cap_count;
+        check(j.at("layer_by_layer_offered").get<bool>() == false,
+              std::string("trace provenance (") + sc.name + "): layer_by_layer_offered=false");
+        check(!j.at("layer_by_layer_not_offered_reason").get<std::string>().empty(),
+              std::string("trace provenance (") + sc.name + "): layer_by_layer_not_offered_reason non-empty");
+        check(j.at("opened_cold_path").get<std::string>() == sc.expected_cp_str,
+              std::string("trace provenance (") + sc.name + "): opened_cold_path==" + sc.expected_cp_str);
+        check(j.at("opened_cold_path_source").get<std::string>() == sc.expected_source,
+              std::string("trace provenance (") + sc.name + "): opened_cold_path_source==" + sc.expected_source);
+      } else if (t == "prices_built") {
+        prices_built_ok = true;
+        for (const auto& mc : j.at("merged_candidates")) {
+          check(mc["plan"].at("order").get<int>() == int(interfaces::PrefillOrder::pass_by_pass),
+                std::string("trace prices_built (") + sc.name + "): only pass_by_pass");
+          check(mc["plan"].at("cold_path").get<int>() == int(sc.expected_cp),
+                std::string("trace prices_built (") + sc.name + "): only opened_cold_path");
+        }
+      }
+    }
+    check(load_cap_count == 1 && prices_built_ok,
+          std::string("trace provenance (") + sc.name + "): emitted 1 load_capabilities + prices_built");
+  }
+}
+
 }  // namespace
 
 int main() {
   real_load_trace_success_and_off();
+  test_post_open_filter_and_trace_provenance();
   return flyx::test::finish("plan_trace_test");
 }

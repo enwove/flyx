@@ -37,6 +37,8 @@ struct PostOpenQuoteGrid {
 
   std::vector<int> legal_widths;  // engine's legal widths (no hardcoded list)
   std::vector<int> expert_grid;   // expert counts to quote (r0_experts -> stay, < r0_experts -> loan)
+  // Caller-supplied executable sets reflecting what the loaded backend can lower.
+  // Never hardcoded inside post_open_quotes: empty defaults solely to {end_cold_path} / {end_order}.
   std::vector<interfaces::ColdExpertPath> cold_paths;
   std::vector<interfaces::PrefillOrder> orders;
 

@@ -85,10 +85,18 @@ PostOpenQuoteReport issue_post_open_quotes(const plan::MemoryTable& table, const
   std::sort(experts.begin(), experts.end());
   experts.erase(std::unique(experts.begin(), experts.end()), experts.end());
 
-  std::vector<interfaces::ColdExpertPath> paths = grid.cold_paths;
+  std::vector<interfaces::ColdExpertPath> paths;
+  paths.reserve(grid.cold_paths.size() + 1);
+  for (interfaces::ColdExpertPath cp : grid.cold_paths) {
+    if (std::find(paths.begin(), paths.end(), cp) == paths.end()) paths.push_back(cp);
+  }
   if (paths.empty()) paths.push_back(grid.end_cold_path);
 
-  std::vector<interfaces::PrefillOrder> orders = grid.orders;
+  std::vector<interfaces::PrefillOrder> orders;
+  orders.reserve(grid.orders.size() + 1);
+  for (interfaces::PrefillOrder ord : grid.orders) {
+    if (std::find(orders.begin(), orders.end(), ord) == orders.end()) orders.push_back(ord);
+  }
   if (orders.empty()) orders.push_back(grid.end_order);
 
   const plan::MemoryTable::SizingInputs sizing_inputs = snap->sizing_inputs();

@@ -4857,6 +4857,146 @@ int main() {
           "Stay return: combined wider + cpu + layer_by_layer stay survives enumerate");
   }
 
+  {
+    // Lane 1: issue_post_open_quotes ONLY emits caller-provided orders and cold_paths,
+    // and when empty defaults strictly to {grid.end_order} / {grid.end_cold_path} (never
+    // hardcoding {gpu_reads_ram, gpu_and_cpu, cpu} or layer_by_layer).
+    constexpr uint64_t gib = 1ull << 30;
+    constexpr uint64_t mib = 1ull << 20;
+    test::FakeSizingProvider provider;
+    provider.resource_snapshot = [=]() -> std::optional<plan::MemoryTable::AvailableMemory> {
+      return avail_snap(4 * gib, 16 * gib, 16 * gib);
+    };
+    provider.main_model_memory = [=](const plan::QuoteRequest& qr) {
+      plan::MemoryTable::MainModelMemory m;
+      m.device_bytes = uint64_t(std::max(0, qr.gpu_experts_per_layer)) * (256 * mib) + 1 * gib;
+      m.pinned_ram_bytes = uint64_t(std::max(0, 8 - qr.gpu_experts_per_layer)) * (256 * mib);
+      m.cold_expert_ram_bytes = m.pinned_ram_bytes;
+      return m;
+    };
+    provider.seq_size = [](const plan::QuoteRequest& qr) {
+      flyx_seq_size s{};
+      s.device = 256 * mib;
+      s.device_positions = qr.layout.device_positions;
+      s.copies = qr.layout.copy_host;
+      s.strata_from = qr.layout.strata_from;
+      return s;
+    };
+    provider.workspace_quote = [=](const plan::QuoteRequest& qr) -> std::optional<uint64_t> {
+      return qr.rows_per_pass <= 256 ? uint64_t{0} : uint64_t(qr.rows_per_pass - 256) * mib;
+    };
+    provider.move_bytes = [](const plan::QuoteRequest&) {
+      return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0, 0};
+    };
+
+    std::vector<plan::MemoryEntry> entries;
+    for (int e = 0; e < 8; ++e) {
+      plan::MemoryEntry me;
+      me.layer = 0;
+      me.expert = e;
+      me.kind = plan::MemoryEntry::Kind::moe_expert;
+      me.location = e < 4 ? plan::MemoryLocation::gpu : plan::MemoryLocation::pinned_ram;
+      me.bytes = 256 * mib;
+      entries.push_back(me);
+    }
+
+    const flyx_seq_layout lay{8192, 8192, 0, 0, 0, 0};
+    const auto snap = avail_snap(4 * gib, 16 * gib, 16 * gib);
+
+    // Case 1: explicit single caller-supplied cold_path=gpu_and_cpu and order=pass_by_pass (with duplicates).
+    {
+      test::ObservedMemoryTable table(provider, entries);
+      const std::string home_id = plan::format_candidate_id(
+          1, 4, 8192, 0, 0, interfaces::PrefillOrder::pass_by_pass, interfaces::ColdExpertPath::gpu_and_cpu,
+          std::nullopt, 256);
+      exec::PostOpenQuoteGrid grid;
+      grid.gpu_layers = 1;
+      grid.r0_experts = 4;
+      grid.shared_row_buffers = 256;
+      grid.committed_sessions = 1;
+      grid.start_candidate_id = home_id;
+      grid.end_candidate_id = home_id;
+      grid.end_order = interfaces::PrefillOrder::pass_by_pass;
+      grid.end_cold_path = interfaces::ColdExpertPath::gpu_and_cpu;
+      grid.layout = lay;
+      grid.r0_layer_residency = {plan::LayerResidency{true, 4, 8192}};
+      grid.layer_expert_counts = {8};
+      grid.legal_widths = {128, 256, 512};
+      grid.expert_grid = {4};
+      grid.cold_paths = {interfaces::ColdExpertPath::gpu_and_cpu, interfaces::ColdExpertPath::gpu_and_cpu};
+      grid.orders = {interfaces::PrefillOrder::pass_by_pass, interfaces::PrefillOrder::pass_by_pass};
+      grid.observe_sizing = [&](const plan::QuoteRequest& qr, const plan::MemoryTable::SizingInputs&, int, int) {
+        return test::observe_candidate(provider, qr, table.entries(), {});
+      };
+
+      const auto rep = exec::issue_post_open_quotes(table, grid, snap);
+      check(rep.stay_quoted == 3 && rep.stay_return_quoted == 2 && rep.stay_refused == 0,
+            "PostOpen caller filter: explicit {gpu_and_cpu}x{pass_by_pass} quotes exactly 3 widths (got " +
+                std::to_string(rep.stay_quoted) + ")");
+      plan::BakedState baked;
+      baked.residency = {plan::LayerResidency{true, 4, 8192}};
+      baked.session_kv_layouts = {{8192}};
+      baked.shared_row_buffers = 256;
+      baked.start_candidate_id = home_id;
+      baked.end_candidate_id = home_id;
+      baked.memory_table_version = table.current_quote_version();
+      std::string eerr;
+      const auto cands = plan::CandidateSource::enumerate(baked, table, &eerr);
+      check(cands.size() == 3, "PostOpen caller filter: enumerate returns 3 candidates (" + eerr + ")");
+      for (const auto& qc : cands) {
+        check(qc.plan.cold_path == interfaces::ColdExpertPath::gpu_and_cpu &&
+                  qc.plan.order == interfaces::PrefillOrder::pass_by_pass,
+              "PostOpen caller filter: only caller-supplied cold_path and order enumerated");
+      }
+    }
+
+    // Case 2: empty cold_paths and empty orders default strictly to {end_cold_path} and {end_order}.
+    {
+      test::ObservedMemoryTable table(provider, entries);
+      const std::string home_id = plan::format_candidate_id(
+          1, 4, 8192, 0, 0, interfaces::PrefillOrder::pass_by_pass, interfaces::ColdExpertPath::cpu,
+          std::nullopt, 256);
+      exec::PostOpenQuoteGrid grid;
+      grid.gpu_layers = 1;
+      grid.r0_experts = 4;
+      grid.shared_row_buffers = 256;
+      grid.committed_sessions = 1;
+      grid.start_candidate_id = home_id;
+      grid.end_candidate_id = home_id;
+      grid.end_order = interfaces::PrefillOrder::pass_by_pass;
+      grid.end_cold_path = interfaces::ColdExpertPath::cpu;
+      grid.layout = lay;
+      grid.r0_layer_residency = {plan::LayerResidency{true, 4, 8192}};
+      grid.layer_expert_counts = {8};
+      grid.legal_widths = {128, 256, 512};
+      grid.expert_grid = {4};
+      // Leave grid.cold_paths and grid.orders empty!
+      grid.observe_sizing = [&](const plan::QuoteRequest& qr, const plan::MemoryTable::SizingInputs&, int, int) {
+        return test::observe_candidate(provider, qr, table.entries(), {});
+      };
+
+      const auto rep = exec::issue_post_open_quotes(table, grid, snap);
+      check(rep.stay_quoted == 3 && rep.stay_return_quoted == 2 && rep.stay_refused == 0,
+            "PostOpen empty defaults: defaults strictly to {end_cold_path}x{end_order} -> 3 widths (got " +
+                std::to_string(rep.stay_quoted) + ")");
+      plan::BakedState baked;
+      baked.residency = {plan::LayerResidency{true, 4, 8192}};
+      baked.session_kv_layouts = {{8192}};
+      baked.shared_row_buffers = 256;
+      baked.start_candidate_id = home_id;
+      baked.end_candidate_id = home_id;
+      baked.memory_table_version = table.current_quote_version();
+      std::string eerr;
+      const auto cands = plan::CandidateSource::enumerate(baked, table, &eerr);
+      check(cands.size() == 3, "PostOpen empty defaults: enumerate returns 3 candidates (" + eerr + ")");
+      for (const auto& qc : cands) {
+        check(qc.plan.cold_path == interfaces::ColdExpertPath::cpu &&
+                  qc.plan.order == interfaces::PrefillOrder::pass_by_pass,
+              "PostOpen empty defaults: never hardcodes other cold_paths or layer_by_layer");
+      }
+    }
+  }
+
   return flyx::test::finish("apply_candidate_test");
 
 }
