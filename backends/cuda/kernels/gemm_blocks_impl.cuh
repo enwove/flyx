@@ -699,7 +699,10 @@ __device__ __forceinline__ void fold_runs(EachOut&& each_out, float* y, int ldy,
 // Blocks of 64 columns two an SM, so at most 128 registers a thread: the tiles of 128 rows then keep some values on
 // the stack (16 to 176 bytes a thread), and lifting the cap (one block an SM, up to 252 registers, nothing on the
 // stack) was 2 to 27% slower for every type measured but Q5_1's most crowded configuration.
-template <class F, int BN, int QK, int BM>
+// The mixed grid uses the usual tile and weight decode, including in its last CTA for each N tile.
+// Every warp participates in staging weights and in the barriers. Only whole 16-row activation
+// groups can skip work: a live group's ldmatrix still needs zero padding up to its last lane.
+template <class F, int BN, int QK, int BM, bool Tail = false>
 __global__ void __launch_bounds__(4 * BN, BN == 64 ? 2 : 1)
 k_gemm_blocks_q8(Tables T, const uint8_t* A, const float* d_a, const uint8_t* __restrict__ W,
                  const uint16_t* __restrict__ D, int N, int K, float* __restrict__ y, int ldy, int M, int accumulate,
@@ -724,6 +727,8 @@ k_gemm_blocks_q8(Tables T, const uint8_t* A, const float* d_a, const uint8_t* __
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int wm = warp / WN, wn = warp % WN, g = lane >> 2, t = lane & 3;
   const int m0 = blockIdx.x * BM, n0 = blockIdx.y * BN, blocks = K / UNIT;  // the tiles of rows side by side
+  const int staged_rows = (M - m0 + 15) & ~15;
+  auto live_group = [&](int mi) { return !Tail || wm * RW + mi * 16 < staged_rows; };
   float acc[MI][4][4];
 #pragma unroll
   for (int mi = 0; mi < MI; ++mi)
@@ -776,6 +781,8 @@ k_gemm_blocks_q8(Tables T, const uint8_t* A, const float* d_a, const uint8_t* __
 #pragma unroll
     for (int i = 0; i < PIECES; ++i) {
       const int idx = tid + i * THREADS, pr = idx / PR, pc = idx % PR, pm = m0 + pr;
+      if constexpr (Tail)
+        if (pr >= staged_rows) continue;
       const bool in = pm < M && kq + 16 * pc < K;
       piece[i] = in ? *reinterpret_cast<const uint4*>(A + size_t(pm) * K + kq + 16 * pc) : make_uint4(0u, 0u, 0u, 0u);
       pd[i] = in ? d_a[size_t(pm) * (K / 32) + kq / 32 + (pc >> 1)] : 0.f;
@@ -785,6 +792,8 @@ k_gemm_blocks_q8(Tables T, const uint8_t* A, const float* d_a, const uint8_t* __
 #pragma unroll
     for (int i = 0; i < PIECES; ++i) {
       const int idx = tid + i * THREADS, pr = idx / PR, pc = idx % PR;
+      if constexpr (Tail)
+        if (pr >= staged_rows) continue;
       *reinterpret_cast<uint4*>(&sm.a[pr][q8_row_at<QK>(pr, pc)]) = piece[i];
       if (!(pc & 1)) sm.da[pr][pc >> 1] = pd[i];
       if constexpr (MINS) {  // d times the sum of the piece's 16 values
@@ -834,13 +843,15 @@ k_gemm_blocks_q8(Tables T, const uint8_t* A, const float* d_a, const uint8_t* __
         if (kq + QK < ke) load_rows(kq + QK);
       }
       __syncthreads();
-      if (kq < ke) {
+      if (kq < ke && live_group(0)) {
 #pragma unroll
         for (int s = 0; s < QK / 32; ++s) {
           if (kq + 32 * s >= ke) break;
           uint32_t af[MI][4], bf[4][2];
 #pragma unroll
           for (int mi = 0; mi < MI; ++mi) {
+            if constexpr (Tail && MI > 1)
+              if (!live_group(mi)) continue;
             const int r = wm * RW + mi * 16 + (lane & 15);
             ldmatrix_x4(af[mi], &sm.a[r][q8_row_at<QK>(r, 2 * s + (lane >> 4))]);
           }
@@ -852,13 +863,16 @@ k_gemm_blocks_q8(Tables T, const uint8_t* A, const float* d_a, const uint8_t* __
           }
           float da[MI][2], sums[MI][2][2];  // the rows' scales; their sums of 16 times them
 #pragma unroll
-          for (int mi = 0; mi < MI; ++mi)
+          for (int mi = 0; mi < MI; ++mi) {
+            if constexpr (Tail && MI > 1)
+              if (!live_group(mi)) continue;
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
               const int r = wm * RW + mi * 16 + g + 8 * h;
               da[mi][h] = sm.da[r][s];
               if constexpr (MINS) sums[mi][h][0] = sm.ds[r][2 * s], sums[mi][h][1] = sm.ds[r][2 * s + 1];
             }
+          }
 #pragma unroll
           for (int u = 0; u < HALVES; ++u) {
             const int sub = kw / SUB + u;
@@ -872,6 +886,8 @@ k_gemm_blocks_q8(Tables T, const uint8_t* A, const float* d_a, const uint8_t* __
             }
 #pragma unroll
             for (int mi = 0; mi < MI; ++mi) {
+              if constexpr (Tail && MI > 1)
+                if (!live_group(mi)) continue;
               int C[4][4];
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 860
               constexpr bool from_zero = SUB == 32;  // the sums from zero, converted (kMagic's note)
@@ -1125,9 +1141,19 @@ void launch_q8(const BlockMat& W, int K, float* y, int ldy, int rows, bool accum
     const int band_tiles = tiles_per_band + (band < extra_tiles);
     const int count = band == bands - 1 ? rows - first : band_tiles * BM;
     const dim3 grid(band_tiles, n_tiles, side ? runs : 1);
-    k_gemm_blocks_q8<F, BN, QK, BM><<<grid, 4 * BN, sizeof(S), L.st>>>(
-        tables, reinterpret_cast<const uint8_t*>(sc.q8) + size_t(first) * K, sc.q8_scale + size_t(first) * (K / 32),
-        W.data, W.scales, W.rows, K, y + size_t(first) * ldy, ldy, count, int(accumulate), runs, parts, sc.q8_count);
+    const auto* a = reinterpret_cast<const uint8_t*>(sc.q8) + size_t(first) * K;
+    const auto* da = sc.q8_scale + size_t(first) * (K / 32);
+    auto* out = y + size_t(first) * ldy;
+    const int tail_rows = count % BM;
+    if (tail_rows && tail_rows <= BM - 16) {
+      static const bool tail_attr = set_dynamic_smem(k_gemm_blocks_q8<F, BN, QK, BM, true>, sizeof(S));
+      (void)tail_attr;
+      k_gemm_blocks_q8<F, BN, QK, BM, true><<<grid, 4 * BN, sizeof(S), L.st>>>(
+          tables, a, da, W.data, W.scales, W.rows, K, out, ldy, count, int(accumulate), runs, parts, sc.q8_count);
+    } else {
+      k_gemm_blocks_q8<F, BN, QK, BM><<<grid, 4 * BN, sizeof(S), L.st>>>(
+          tables, a, da, W.data, W.scales, W.rows, K, out, ldy, count, int(accumulate), runs, parts, sc.q8_count);
+    }
     first += count;
   }
 }
