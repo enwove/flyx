@@ -7180,7 +7180,10 @@ exec::PlanPricesManager::PickUnitResult Engine::pick_step4_unit_plan(const plan:
     rec.hidden_transfers = scratch.winner_hidden_transfers;
     rec.joins = scratch.winner_joins;
     exec::populate_assumed_values(*res.prices, rec);
-    if (res.prices->lookup_pricer.has_value() && !rec.split_runs.empty()) {
+    if (rec.split_runs.size() == 1 && rec.split_runs.front().count == 1) {
+      // The chosen unit's pass price already describes this entire pass.
+      rec.priced_pass_ms_list.push_back(rec.priced_pass_ms);
+    } else if (res.prices->lookup_pricer.has_value() && !rec.split_runs.empty()) {
       const plan::QuotedCandidate* qc =
           (res.prices->has_quoted_candidates && scratch.picked_candidate_index >= 0 &&
            size_t(scratch.picked_candidate_index) < res.prices->candidates.size())
@@ -10298,7 +10301,19 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     loaded_layout.copy_host_per_cache = pending_kv_copy_host.data();
   }
   flyx_seq_size real_loaded_size{};
-  if (api_->seq_size(bm_, &loaded_layout, &real_loaded_size) != 0) {
+  int size_rc = api_->seq_size(bm_, &loaded_layout, &real_loaded_size);
+  // The post-open quote used an unbounded device boundary for each fully
+  // resident cache. Keep that boundary if the finite spelling would move the
+  // backend's extra round slots to the host.
+  if (size_rc == 0 && out.observed_after_open &&
+      real_loaded_size.host_mapped > out.observed_after_open->session.host_mapped) {
+    if (loaded_layout.device_positions >= loaded_layout.max_ctx) loaded_layout.device_positions = INT32_MAX;
+    for (int32_t& dp : pending_kv_dev_pos) {
+      if (dp >= loaded_layout.max_ctx) dp = INT32_MAX;
+    }
+    size_rc = api_->seq_size(bm_, &loaded_layout, &real_loaded_size);
+  }
+  if (size_rc != 0) {
     const std::string r = api_->last_error() ? api_->last_error() : "seq_size failed after open";
     req.teardown_open();
     emit_trace_refusal(r);
@@ -10924,18 +10939,6 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       if (err) *err = fit_refusal_reason("unmeasured_scope", ref_why);
       return false;
     }
-    // Startup stage probing may have grown the shared VMM prefill buffer to w_max (> prefill_chunk_).
-    // Shrink it back to the R0 shared width so sessions never lose VRAM to probe scratch.
-    if (w_max > prefill_chunk_ && prefill_chunk_ > 0) {
-      plan::OffloadPlan restore_p = new_planner_.active.placement;
-      restore_p.rows_per_pass = prefill_chunk_;
-      restore_p.own_row_buffers = false;
-      flyx_plan* restore_h = nullptr;
-      if (plan::lower_prefill_with_plan(api_, bm_, *model_, restore_p, prefill_chunk_, &restore_h) == 0 && restore_h) {
-        api_->plan_free(restore_h);
-      }
-    }
-
     if (step4_plan_trace_ && step4_plan_trace_->enabled()) {
       exec::StartupTraceRecord srec;
       srec.startup_measurement_ms = startup_rep.startup_measurement_ms;
