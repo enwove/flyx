@@ -864,6 +864,10 @@ __global__ void __launch_bounds__(32 * HB) k_flash_gqa(const float* __restrict__
   const int head_at[2] = {Split ? head_base + q0 % group : h, Split ? head_base + q1 % group : h};
   const int base = P->position + pos_add;
   const int last_row = min(rows - 1, tile_last);
+  // Whether every row of this block's tile exists. The plain grouped kernel keeps its whole-row-block guard (it
+  // decides what a partial tail tile may treat as a history tile); split-KV's packed tiles and the history kernel
+  // never rely on it, so only they run without (both are reached through a GPU's table rule alone).
+  const bool full_rows = History || Split || (wrow0 + QR <= rows);
   const int kend = base + last_row + 1;          // keys the block needs: [0, kend)
   const int kwin = History ? win.k_hi : min(kend, win.k_hi);  // this window's keys: [win.k_lo, kwin)
   const int it0 = win.k_lo / KT, ntiles = (kwin + KT - 1) / KT;  // its tiles: [it0, ntiles)
@@ -1003,7 +1007,7 @@ __global__ void __launch_bounds__(32 * HB) k_flash_gqa(const float* __restrict__
             mma_f16(s[j + 1], qa[kq], b + 2);
           }
       }
-      const bool hist_tile = History || (k0 + KT <= min(base + tile_first, kwin));
+      const bool hist_tile = History || (full_rows && k0 + KT <= min(base + tile_first, kwin));
       float tile_vbig = 0.f;
       if constexpr (FP8) {
         if (hist_tile) {

@@ -719,6 +719,38 @@ void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, dou
       for (int hb : {2, 6})
         expect_windows<uint8_t>("attention, fp8 grouped, " + std::to_string(hb) + " heads/block " + tag, dq, dK, dV,
                                 dKs, dVs, nh, nkv, hd, rows, ctx + rows, P, dqkv + nh * hd, ld, whole, hb);
+      // A history-only window [0, 16) of a pass whose rows end in a short query tile (a GPU whose table has no
+      // partial_history rule takes the plain grouped kernel there: its last tile keeps the whole-row-block guard).
+      // Every query sees all 16 keys; the output is the reference over those keys, whichever kernel takes the window.
+      if (rows % 16 != 0 && ctx >= 16) {
+        Vec window_out(out.size());
+        for (int r = 0; r < rows; ++r)
+          for (int h = 0; h < nh; ++h) {
+            double* o = &window_out[(size_t(r) * nh + h) * hd];
+            ops::attend(&q[(size_t(r) * nh + h) * hd], Kr.data(), Vr.data(), 16, nkv, hd, h / (nh / nkv),
+                        1.0 / std::sqrt(hd), o);
+            for (int d = 0; d < hd; ++d) o[d] *= ops::sigmoid(qkv[size_t(r) * ld + nh * hd + h * hd + d]);
+          }
+        FlashWindow fw;
+        fw.k_lo = 0;
+        fw.k_hi = 16;
+        fw.history = true;
+        for (int hb : {2, 3, 6})
+          for (const bool partial_history : {false, true}) {
+            CK(cudaMemset(dout, 0, out.size() * sizeof(float)));
+            const bool ran = attention_flash_gqa_cfg(hb, dq, kv, nh, nkv, hd, rows, float(1.0 / std::sqrt(hd)), P,
+                                                     dqkv + nh * hd, ld, dout, nh * hd, TL, 0, fw, partial_history);
+            const std::string what = std::string("attention, fp8 grouped, ") + std::to_string(hb) +
+                                     " heads/block, history window [0,16) of a short tail tile, " +
+                                     (partial_history ? "partial_history rule" : "no rule (the plain kernel)") + " " + tag;
+            if (!ran) {
+              std::printf("  FAIL %s: configuration unavailable\n", what.c_str());
+              ++g_fail;
+              continue;
+            }
+            expect(what, down(dout, out.size()), window_out, 3e-3);
+          }
+      }
       // Edge cases for deferred FP8 V scaling across FlashWindow boundaries:
       // zero-V window (kGqaVeUnset), tiny-scale window (1e-20), growing-scale window (1e+10),
       // and a masked future key with huge V scale (1e+35) that must never yield 0 * +INF = NaN.

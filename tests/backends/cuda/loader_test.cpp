@@ -34,6 +34,7 @@
 #include "backends/cuda/runtime/offload/expert_profile.h"
 #include "backends/cuda/runtime/offload/host_handoff.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
+#include "backends/cuda/variants/flash_gqa_split.h"
 #include "core/modelfile/readers.h"
 #include "core/os/os.h"
 #include "core/plan/budget.h"
@@ -5515,6 +5516,83 @@ void moe_stage_views() {
           "one projection in bf16 keeps the bf16 view of the pass");
 }
 
+// prefill_rows_quote against the real dry sizing (prefill_rows_bytes: alloc_rows' carve of the prefill set, scratch_bytes'
+// staging with its bend at 8 rows, each buffer's 256-byte alignment, the VMM granularity) at every width, on an FP8
+// 24:4 head-256 attention layer with a GDN state and 8-bit staging, on a GPU whose table has split-KV rules.  The
+// model is described on the host: no device memory is made, no kernel launched.  A short context reaches none of the
+// rules' bands (4,096 positions < prefix_min 6,144: the bytes of a GPU with no rule), 6,200 only the first 56 rows.
+void prefill_quote_dry_sizing() {
+  int target = -1, other = -1;
+  for (int i = 0; i < tables::kSkuCount; ++i) {
+    if (std::string_view(tables::kSkus[i].name) == "rtx5070ti") target = i;
+    if (std::string_view(tables::kSkus[i].name) == "rtx5090") other = i;
+  }
+  require(target >= 0 && other >= 0, "the tuning tables name the RTX 5070 Ti and the RTX 5090");
+  constexpr int hidden = 5120, nh = 24, nkv = 4, hd = 256;
+  auto describe = [&](flyx_bmodel& m, int max_ctx) {
+    AttnBlock a;
+    a.hidden = hidden;
+    a.nh = nh;
+    a.nkv = nkv;
+    a.hd = hd;
+    a.kv = 0;
+    KvSpec kv;
+    kv.nkv = nkv;
+    kv.hd = hd;
+    kv.fp8 = true;
+    m.states.kv = {kv};
+    m.states.gdn = {GdnDims{16, 48, 128, 128, 4}};
+    m.hidden = hidden;
+    m.max_ctx = max_ctx;
+    m.blocks = {a};
+    m.need = row_needs(&m);
+    m.need.k_max = std::max(m.need.k_max, 17408);  // the MLP down projection's K
+    m.need.q8 = true;                              // 8-bit weights: the staging and run sums of the Q8 GEMMs
+    m.need.proj = std::max(m.need.proj, 2 * 17408);
+    m.need.act = std::max(m.need.act, 17408);
+  };
+  const size_t gran = vmm_granularity();
+  for (const int max_ctx : {4096, 6200, 8192, 32784}) {
+    BackendOptions with_rules_opt, without_rules_opt;
+    with_rules_opt.kernels.tuning = target;
+    without_rules_opt.kernels.tuning = other;
+    flyx_bmodel m(with_rules_opt), nontarget(without_rules_opt);
+    describe(m, max_ctx);
+    describe(nontarget, max_ctx);
+    uint64_t fixed = 0, per_row = 0;
+    prefill_rows_quote(&m, &fixed, &per_row);
+    const int w_max = std::min(kMaxPrefillRows, std::max(4096, max_ctx));
+    // Where split-KV is unreachable (4,096 positions) the quote is the two-point chord every GPU's workspace gets, which
+    // the rules did not touch; where a band is reachable the quote is the upper envelope over the band's boundaries.
+    const bool reachable = flash_gqa_split_partial_floats(target, nh, nkv, hd, w_max, max_ctx) > 0;
+    require(reachable == (max_ctx > 4096), "split-KV is reachable from the first band's prefix (6,144) up");
+    int under_at = 0;
+    uint64_t under_by = 0;
+    for (int w = 1; reachable && w <= w_max && !under_at; ++w) {
+      const uint64_t quoted = fixed + uint64_t(w) * per_row, real = prefill_rows_bytes(&m, w);
+      if (quoted < real) under_at = w, under_by = real - quoted;
+    }
+    if (under_at)
+      std::fprintf(stderr, "max_ctx %d: the quote %llu + w x %llu is %llu bytes short at %d rows\n", max_ctx,
+                   static_cast<unsigned long long>(fixed), static_cast<unsigned long long>(per_row),
+                   static_cast<unsigned long long>(under_by), under_at);
+    require(!under_at, "prefill_rows_quote bounds prefill_rows_bytes at every width from 1 to the widest pass");
+    for (const int w : {1, 8, 16, 17, 256, 512, 736, 737, 1024, 2048, 4096}) {
+      if (w > w_max) continue;
+      if (reachable) require(fixed + uint64_t(w) * per_row >= prefill_rows_bytes(&m, w), "the quote bounds the sampled widths");
+      // What the target's rules add to a GPU without them: nothing where no pass reaches a band, else at most the
+      // widest reachable pass's partials.
+      const size_t with_rules = prefill_rows_bytes(&m, w), without = prefill_rows_bytes(&nontarget, w);
+      const size_t extra = with_rules > without ? with_rules - without : 0;
+      if (max_ctx == 4096)
+        require(with_rules == without, "4,096 positions reach no split-KV band: the bytes of a GPU without the rules");
+      if (max_ctx == 6200)
+        require(extra <= flash_gqa_split_floats(56, nh, hd, 7) * sizeof(float) + gran,
+                "6,200 positions reach 56 rows of the first band: its partials alone");
+    }
+  }
+}
+
 void packed_drafter(bool compact) {
   constexpr int cols = 64;
   std::vector<uint8_t> data(68);  // two zero Q8_0 blocks
@@ -9449,6 +9527,11 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "pinned-commit") {
       pinned_commit_bound();
       std::printf("cuda_loader_test pinned-commit: ok\n");
+      return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "prefill-quote") {
+      prefill_quote_dry_sizing();
+      std::printf("cuda_loader_test prefill-quote: ok\n");
       return 0;
     }
     if (argc > 1 && (std::string_view(argv[1]) == "stream-hc" || std::string_view(argv[1]) == "stream-indexer")) {
