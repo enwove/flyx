@@ -117,6 +117,112 @@ keys = 32832
 hb = 2
 partial_history = true
 
+# Equal-work decode-once + exact f32-scaled int8 GEMM crossovers on RTX 5070 Ti (Qwen3.8-27B UD-IQ3_XXS,
+# 7-median L2-flushed sweeps across all 48 unique (dtype, N, K) shapes in the 9 MINS=0 types, 0 bit diffs).
+# Boundaries sit on 128-row BM tile edges (128*k + 1) so Rule (a) total monotonicity and Rule (b) per-row
+# non-increase hold across every switch, keeping per-shape crossovers (e.g. gate|up vs down) distinct.
+[[blocks_decode_once]]
+types = ["IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ2_S", "IQ2_XS", "IQ1_M"]
+n = 34816
+k = 5120
+min_rows = 385
+
+[[blocks_decode_once]]
+types = ["IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ2_S", "IQ2_XS", "IQ1_M"]
+n = 17408
+k = 5120
+min_rows = 385
+
+[[blocks_decode_once]]
+types = ["IQ3_XXS", "IQ3_S", "IQ4_XS"]
+n = 16384
+k = 5120
+min_rows = 385
+
+[[blocks_decode_once]]
+types = ["IQ3_XXS", "IQ3_S", "IQ4_XS"]
+n = 12288
+k = 5120
+min_rows = 385
+
+[[blocks_decode_once]]
+types = ["IQ3_XXS", "IQ3_S", "IQ2_S"]
+n = 10240
+k = 5120
+min_rows = 385
+
+[[blocks_decode_once]]
+types = ["Q3_K"]
+n = 17408
+k = 5120
+min_rows = 641
+
+[[blocks_decode_once]]
+types = ["IQ2_XXS", "IQ1_S"]
+n = 34816
+k = 5120
+min_rows = 769
+
+[[blocks_decode_once]]
+types = ["IQ2_XXS", "IQ1_S"]
+n = 17408
+k = 5120
+min_rows = 769
+
+[[blocks_decode_once]]
+types = ["IQ2_XXS"]
+n = 12288
+k = 5120
+min_rows = 769
+
+[[blocks_decode_once]]
+types = ["IQ2_XXS"]
+n = 10240
+k = 5120
+min_rows = 769
+
+[[blocks_decode_once]]
+types = ["IQ3_XXS", "IQ3_S", "IQ4_XS"]
+n = 5120
+k = 17408
+min_rows = 513
+
+[[blocks_decode_once]]
+types = ["IQ2_XXS", "IQ1_S", "IQ2_S", "IQ2_XS", "Q3_K", "IQ1_M"]
+n = 5120
+k = 17408
+min_rows = 769
+
+[[blocks_decode_once]]
+types = ["IQ3_XXS", "IQ3_S", "IQ2_XXS", "IQ2_S", "IQ2_XS"]
+n = 6144
+k = 5120
+min_rows = 257
+
+[[blocks_decode_once]]
+types = ["IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ2_S"]
+n = 5120
+k = 6144
+min_rows = 257
+
+[[blocks_decode_once]]
+types = ["IQ2_XXS"]
+n = 5120
+k = 6144
+min_rows = 385
+
+[[blocks_decode_once]]
+types = ["Q3_K"]
+n = 5120
+k = 6144
+min_rows = 769
+
+[[blocks_decode_once]]
+types = ["IQ3_S", "IQ4_XS"]
+n = 1024
+k = 5120
+min_rows = 513
+
 [[gemm]]  # attention q|k|v
 format = "nvfp4"
 n = 10240

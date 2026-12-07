@@ -333,6 +333,12 @@ struct Scratch {
   float* glu_amax = nullptr;
   // Whether the last gemm_glu_staged ran W4A4 (glu_amax holds its rows' maxima; host state of the launches).
   mutable bool glu_w4a4 = false;
+  // Conditional decode-once prefill weight staging (gemm_blocks_decode_once.cu): decoded int8 codes [N][K]
+  // and per-subblock float32 scales [N][K/kSub], allocated inside prefill workspace only when active.
+  int8_t* w_stage_q8 = nullptr;
+  float* w_stage_scale = nullptr;
+  size_t w_stage_q8_cap = 0;
+  size_t w_stage_scale_cap = 0;
 };
 // Scratch for passes of up to `rows` rows whose GEMMs have K <= k_max: its
 // bytes, and its buffers carved from `bytes` of memory at a 256-byte boundary
@@ -717,6 +723,18 @@ int gemm_blocks_q8_runs(int tuning, int N, int K);
 bool gemm_q8_0_pass_takes(int tuning, const BlockMat& W, int K, int rows);
 void gemm_q8_0_pass(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L,
                     int mbar = -1, int runs = 0, const float* bias = nullptr);
+// Decode-once + exact block-scaled int8 GEMM (gemm_blocks_decode_once.cu) for large prefill passes on MINS=0 GGML
+// block weights (kSub=32: IQ3_XXS, IQ3_S, IQ4_XS, IQ2_XXS, IQ1_S; kSub=16: IQ2_S, IQ2_XS, Q3_K, IQ1_M): decodes the
+// packed weight matrix once into Scratch::w_stage_q8 / w_stage_scale and multiplies with L2-swizzled 128x128 int8
+// tensor-core tiles, producing k_gemm_blocks_q8's exact bits (0 bit diffs).
+bool gemm_blocks_decode_once_supported(int dtype, int K);
+int gemm_blocks_decode_once_sub(int dtype);
+int gemm_blocks_decode_once_min_rows(int tuning, int dtype, int N, int K);
+bool gemm_blocks_decode_once_takes(int tuning, const BlockMat& W, int K, int rows, const Scratch* sc);
+size_t gemm_blocks_decode_once_codes_bytes(int dtype, int N, int K);
+size_t gemm_blocks_decode_once_scales_bytes(int dtype, int N, int K);
+void gemm_blocks_decode_once(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L,
+                             int runs = 0, const float* bias = nullptr);
 int gemm_blocks_q8_default(int tuning, int dtype, int N, int rows);
 // Rounds (1..16 rows) with inputs in 8 bits on rows staged by blocks_stage(..., true): kernel 0 dp4a, 1 the integer
 // tensor cores with the rows in the MMA's first operand, 2 with the columns there (8 rows; more: kernel 1), 3 and 4

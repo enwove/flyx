@@ -9501,11 +9501,55 @@ cudaError_t test_cuda_host_device_pointer(void** out, void* p) {
   if (e == cudaSuccess && device_pointer_moved) *out = static_cast<unsigned char*>(*out) + (64u << 10);
   return e;
 }
+void decode_once_workspace_conditional() {
+  // Conditional prefill workspace sizing: 0 extra bytes on defaults (-1), decode widths, or narrow prefills
+  // below any tuned crossover; exact staging bytes added only when a tuned decode-once matrix activates.
+  BackendOptions bo;
+  bo.kernels.tuning = -1;  // defaults: no decode-once entries
+  flyx_bmodel m_def(bo);
+  m_def.hidden = 5120;
+  MlpBlock mlp;
+  mlp.hidden = 5120;
+  mlp.inter = 17408;
+  mlp.w_gu.blk.push_back(BlockMat{reinterpret_cast<const uint8_t*>(0x1000), nullptr, FLYX_DT_GGML_IQ3_XXS, 34816, true});
+  mlp.w_down.blk.push_back(BlockMat{reinterpret_cast<const uint8_t*>(0x1000), nullptr, FLYX_DT_GGML_IQ3_XXS, 5120, true});
+  m_def.blocks.emplace_back(mlp);
+  m_def.need = row_needs(&m_def);
+
+  const int sku = gemm_tuning_named("rtx5070ti");
+  if (sku >= 0) {
+    const int min_gu = gemm_blocks_decode_once_min_rows(sku, FLYX_DT_GGML_IQ3_XXS, 34816, 5120);
+    if (min_gu < INT_MAX) {
+      BackendOptions bo_sku = bo;
+      bo_sku.kernels.tuning = sku;
+      flyx_bmodel m_sku(bo_sku);
+      m_sku.hidden = m_def.hidden;
+      m_sku.blocks = m_def.blocks;
+      m_sku.need = row_needs(&m_sku);
+      // Below switch: identical bytes to defaults (0 extra staging bytes).
+      const int below = std::max(17, min_gu - 1);
+      require(prefill_rows_bytes(&m_sku, below) == prefill_rows_bytes(&m_def, below),
+              "prefill workspace adds 0 extra bytes below decode-once crossover");
+      // At switch: grows by the exact decode-once staging buffer (~191.25 MiB rounded to VMM granularity).
+      const size_t expected_stage = gemm_blocks_decode_once_codes_bytes(FLYX_DT_GGML_IQ3_XXS, 34816, 5120) +
+                                    gemm_blocks_decode_once_scales_bytes(FLYX_DT_GGML_IQ3_XXS, 34816, 5120);
+      const size_t diff = prefill_rows_bytes(&m_sku, min_gu) - prefill_rows_bytes(&m_def, min_gu);
+      require(diff >= expected_stage && diff <= expected_stage + 4 * 1024 * 1024,
+              "prefill workspace bills exact decode-once staging buffer once width >= min_rows");
+    }
+  }
+}
+
 }  // namespace flyx::cuda
 
 int main(int argc, char** argv) {
   using namespace flyx::cuda;
   try {
+    if (argc > 1 && std::string(argv[1]) == "decode-once") {
+      decode_once_workspace_conditional();
+      std::printf("cuda_loader_test decode-once: ok\n");
+      return 0;
+    }
     if (argc > 1 && std::string(argv[1]) == "sticky") return sticky_main();
     if (argc > 1 && std::string(argv[1]) == "probe-refused") return probe_refused_main();
     if (argc > 1 && std::string(argv[1]) == "probe-retry") return probe_retry_main();
@@ -9612,6 +9656,7 @@ int main(int argc, char** argv) {
     batched_attention();
     staging_width();
     staging_file_ranges();
+    decode_once_workspace_conditional();
     certified_head_capability();
     trimmable_and_granularity();
     strata_scratch_rows();

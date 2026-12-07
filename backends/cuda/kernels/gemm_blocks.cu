@@ -552,6 +552,8 @@ void gemm_blocks_staged(const BlockMat& W, int K, float* y, int ldy, int rows, b
   if (rows > 16 && W.q8 && gemm_q8_0_pass_takes(tuning, W, K, rows) &&
       (bias || !(opts(L).q8_tma && K % kWindow == 0 && gemm_q8_0_tma_supported())))
     return gemm_q8_0_pass(W, K, y, ldy, rows, accumulate, L, -1, 0, bias);
+  if (rows > 16 && W.q8 && gemm_blocks_decode_once_takes(tuning, W, K, rows, L.scratch))
+    return gemm_blocks_decode_once(W, K, y, ldy, rows, accumulate, L, 0, bias);
   if (rows > 16 && W.q8)
     ops.q8(default_q8_config(tuning, W.dtype, W.rows, rows), W, K, y, ldy, rows, accumulate, L, -1, 0);
   else if (rows > 16) ops.rows(W, K, y, ldy, rows, accumulate, L);
