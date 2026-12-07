@@ -1718,7 +1718,9 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
     if (mc.effective_w > 0) {
       const size_t p_est = size_t((domain.rows_max + mc.effective_w - 1) / mc.effective_w) + 2;
       max_passes_hint = std::max(max_passes_hint, std::min<size_t>(p_est, 4096));
-      if (!out.programs[size_t(mc.program_id)].is_fenced_scalar) {
+      if (!out.programs[size_t(mc.program_id)].is_fenced_scalar ||
+          (domain.plain_mode && mc.plan.order == interfaces::PrefillOrder::layer_by_layer)) {
+        any_direct_multi_pass = true;
         max_direct_passes = std::max(max_direct_passes, std::min<size_t>(p_est, 256));
       }
     }
@@ -1855,6 +1857,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
   double best_ms = std::numeric_limits<double>::infinity();
   int best_merged_idx = -1;
   bool any_feasible_unpriced = false;
+  bool any_sampled = false;
 
   const size_t n_merged = prices.merged_candidates.size();
   for (size_t mi = 0; mi < n_merged; ++mi) {
@@ -2002,10 +2005,13 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
 
     // Evaluate candidate passes:
     // - Fenced scalar (independent pass_by_pass): sum certified runs + hot decode + pre-bound tails!
+    // - In plain_mode: replay fenced passes for pass_by_pass, and WHOLE GROUPS (by group_id)
+    //   for layer_by_layer (Section 5 line 120: <= 16 equal units 1-by-1, > 16 sampled by unit).
     // - Single-pass non-fenced (e.g. 1-pass layer_by_layer): single pass profile is exact!
     // - Multi-pass group / coupled / layer_by_layer: exact group schedule via lookup_pricer!
     const bool single_pass_unit = (split.total_passes == 1);
-    if (plain_mode || prog.is_fenced_scalar || single_pass_unit) {
+    const bool plain_layer_major = plain_mode && (mc.plan.order == interfaces::PrefillOrder::layer_by_layer);
+    if ((plain_mode && !plain_layer_major) || (!plain_mode && prog.is_fenced_scalar) || single_pass_unit) {
       double total_pass_ms = 0.0;
       double total_pass_noise = 0.0;
       int exp_t = 0;
@@ -2176,6 +2182,137 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
         ev.feasible_unpriced = true;
         any_feasible_unpriced = true;
       }
+    } else if (plain_layer_major) {
+      // Plain mode whole-group replay for layer_by_layer (Section 5 line 120):
+      // the unit of replay is a WHOLE GROUP taken from split's group_id.
+      // <= 16 equal groups are replayed 1-by-1; > 16 equal groups sample first,
+      // last, and nearest measured context point with linear interpolation between.
+      expand_compressed_split_into(split, scratch.passes.passes);
+      const auto& all_passes = scratch.passes.passes;
+      auto next_group_end = [&](size_t g_begin) -> size_t {
+        const int gid = all_passes[g_begin].group_id;
+        size_t g_end = g_begin + 1;
+        while (g_end < all_passes.size() && all_passes[g_end].group_id == gid) ++g_end;
+        return g_end;
+      };
+      double total_pass_ms = 0.0;
+      double total_pass_noise = 0.0;
+      bool all_ok = !all_passes.empty();
+      size_t g_pos = 0;
+      while (all_ok && g_pos < all_passes.size()) {
+        const size_t g0_b = g_pos;
+        const size_t g0_e = next_group_end(g0_b);
+        const size_t m = g0_e - g0_b;
+        size_t run_len = 1;
+        int64_t stride_c = 0;
+        if (g0_e < all_passes.size()) {
+          const size_t g1_b = g0_e;
+          const size_t g1_e = next_group_end(g1_b);
+          if ((g1_e - g1_b) == m && all_passes[g0_b].requests.empty() && all_passes[g1_b].requests.empty()) {
+            stride_c = int64_t(all_passes[g1_b].context_pos) - int64_t(all_passes[g0_b].context_pos);
+            if (stride_c > 0) {
+              while (g_pos + run_len * m < all_passes.size()) {
+                const size_t gk_b = g_pos + run_len * m;
+                const size_t gk_e = next_group_end(gk_b);
+                if ((gk_e - gk_b) != m) break;
+                bool eq = true;
+                for (size_t j = 0; j < m; ++j) {
+                  const PassShape& p0 = all_passes[g0_b + j];
+                  const PassShape& pk = all_passes[gk_b + j];
+                  if (pk.rows != p0.rows || pk.phase != p0.phase || !pk.requests.empty() ||
+                      int64_t(pk.context_pos) - int64_t(p0.context_pos) != int64_t(run_len) * stride_c) {
+                    eq = false;
+                    break;
+                  }
+                }
+                if (!eq) break;
+                ++run_len;
+              }
+            }
+          }
+        }
+        if (run_len <= 16) {
+          for (size_t k = 0; k < run_len; ++k) {
+            const std::span<const PassShape> grp(all_passes.data() + g0_b + k * m, m);
+            const PricedTime pt = pricer.passes_time(mc.plan, grp, nullptr, qc, &scratch.pricing, mc.layer_inputs,
+                                                     &mc.placement_id);
+            ++scratch.op_count;
+            if (!pt.ok || !pt.proven) {
+              ev.missing = pt.missing;
+              all_ok = false;
+              break;
+            }
+            total_pass_ms += pt.ms;
+            total_pass_noise += pt.noise_ms;
+          }
+        } else {
+          int sample_ks[64];
+          int n_sk = 0;
+          const int r_cnt = int(run_len);
+          auto add_sk = [&](int k) {
+            k = std::clamp(k, 0, r_cnt - 1);
+            for (int i = 0; i < n_sk; ++i) {
+              if (sample_ks[i] == k) return;
+            }
+            if (n_sk < 64) sample_ks[n_sk++] = k;
+          };
+          add_sk(0);
+          add_sk(r_cnt - 1);
+          const int64_t first_c = int64_t(all_passes[g0_b].context_pos);
+          const int64_t last_c = int64_t(all_passes[g0_b + size_t(r_cnt - 1) * m].context_pos);
+          for (const auto& bp : pricer.breakpoints()) {
+            if (bp.is_rows) continue;
+            for (int c : bp.context_lengths) {
+              if (int64_t(c) >= first_c && int64_t(c) <= last_c && stride_c > 0) {
+                add_sk(int((int64_t(c) - first_c + stride_c / 2) / stride_c));
+              }
+            }
+          }
+          std::sort(sample_ks, sample_ks + n_sk);
+          double prev_ms = 0.0, prev_noise = 0.0;
+          int prev_k = -1;
+          for (int si = 0; si < n_sk; ++si) {
+            const int k = sample_ks[si];
+            const std::span<const PassShape> grp(all_passes.data() + g0_b + size_t(k) * m, m);
+            const PricedTime pt = pricer.passes_time(mc.plan, grp, nullptr, qc, &scratch.pricing, mc.layer_inputs,
+                                                     &mc.placement_id);
+            ++scratch.op_count;
+            if (!pt.ok || !pt.proven) {
+              ev.missing = pt.missing;
+              all_ok = false;
+              break;
+            }
+            if (si == 0) {
+              total_pass_ms += pt.ms;
+              total_pass_noise += pt.noise_ms;
+            } else {
+              const int d = k - prev_k;
+              const double first_ms = prev_ms + (pt.ms - prev_ms) / double(d);
+              const double first_noise = prev_noise + (pt.noise_ms - prev_noise) / double(d);
+              total_pass_ms += 0.5 * double(d) * (first_ms + pt.ms);
+              total_pass_noise += 0.5 * double(d) * (first_noise + pt.noise_ms);
+            }
+            prev_ms = pt.ms;
+            prev_noise = pt.noise_ms;
+            prev_k = k;
+          }
+          if (all_ok) ev.sampled = true;
+        }
+        g_pos = g0_b + run_len * m;
+      }
+      if (all_ok) {
+        ev.ok = true;
+        ev.pass_ms = total_pass_ms;
+        ev.total_ms = mc.move_total_ms + total_pass_ms;
+        ev.noise_ms = mc.move_noise_ms + total_pass_noise;
+        if (ev.total_ms < best_ms - 1e-15) {
+          best_ms = ev.total_ms;
+          best_merged_idx = int(mi);
+        }
+      } else {
+        ev.feasible_unpriced = true;
+        any_feasible_unpriced = true;
+      }
     } else {
       // Multi-pass layer_by_layer group, finite-slot vertical ring, or cross-pass coupled schedule:
       // price the complete group sequence once via exact reference scheduler.
@@ -2198,6 +2335,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
         any_feasible_unpriced = true;
       }
     }
+    if (ev.sampled) any_sampled = true;
     scratch.evaluated.push_back(ev);
   }
 
@@ -2231,8 +2369,9 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
   }
 
   const auto& win = scratch.evaluated[size_t(best_merged_idx)];
-  const OptimalityStatus opt =
-      any_feasible_unpriced ? OptimalityStatus::cheapest_priceable : OptimalityStatus::certified_minimum;
+  const OptimalityStatus opt = (any_feasible_unpriced || win.sampled || any_sampled)
+                                   ? OptimalityStatus::cheapest_priceable
+                                   : OptimalityStatus::certified_minimum;
   scratch.picked_candidate_index = win.candidate_index;
   scratch.picked_merged_index = best_merged_idx;
   scratch.optimality = opt;
