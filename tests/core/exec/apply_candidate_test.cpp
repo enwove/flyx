@@ -4,6 +4,7 @@
 #include <string>
 
 #include "core/exec/apply_candidate.h"
+#include "core/exec/post_open_quotes.h"
 #include "core/plan/candidate_source.h"
 #include "core/plan/plan_prices.h"
 #include "core/plan/memory_table.h"
@@ -4487,6 +4488,238 @@ int main() {
       } else {
         check(result.status == plan::ApplyStatus::applied && moves == 1 && sizing_calls == 1 && snapshots == 3,
               "B6: CPU admission tolerates 4 KiB of host jitter on every read (" + result.reason + ")");
+      }
+    }
+  }
+
+  {
+    // Section 3 / Step B: borrow_target validation accepts valid non-empty
+    // round-trip targets and rejects empty ones; shared post_open_quotes helper
+    // issues stay + loan outward + loan return quotes using live free_vram, and
+    // a borrow-tagged loan executes through apply_candidate + settle_return.
+    std::string reason;
+    check(plan::check_borrow_target_for_step_b(std::nullopt, &reason),
+          "Step B: absent borrow_target passes");
+    check(plan::check_borrow_target_for_step_b(std::string("borrow"), &reason),
+          "Step B: valid borrow_target 'borrow' passes");
+    check(plan::check_borrow_target_for_step_b(std::string("e0/1%25"), &reason),
+          "Step B: special-char borrow_target round-trips cleanly and passes");
+    reason.clear();
+    check(!plan::check_borrow_target_for_step_b(std::string(""), &reason),
+          "Step B: empty borrow_target refuses");
+    check(reason.find("borrow_target") != std::string::npos,
+          "Step B: empty borrow_target refusal names borrow_target (" + reason + ")");
+
+    // Post-open quote helper + Track D loan round-trip (shrink -> wide -> settle back).
+    constexpr uint64_t gib = 1ull << 30;
+    constexpr uint64_t mib = 1ull << 20;
+    const uint64_t live_free_vram = 2 * gib;  // tight free VRAM: wide 2048 ws (2 GiB) + 4 GiB fence = 6 GiB needs shrink (4 GiB)!
+    const uint64_t expert_step_bytes = 2 * gib;  // 4 experts = 8 GiB, 2 experts = 4 GiB (shrink frees 4 GiB)
+
+    test::FakeSizingProvider provider;
+    provider.resource_snapshot = [=]() -> std::optional<plan::MemoryTable::AvailableMemory> {
+      return avail_snap(live_free_vram, 16 * gib, 16 * gib);
+    };
+    provider.main_model_memory = [=](const plan::QuoteRequest& qr) {
+      plan::MemoryTable::MainModelMemory m;
+      m.device_bytes = uint64_t(std::max(0, qr.gpu_experts_per_layer)) * expert_step_bytes + 1 * gib;
+      m.pinned_ram_bytes = 0;
+      m.pageable_ram_bytes = 0;
+      return m;
+    };
+    provider.seq_size = [](const plan::QuoteRequest& qr) {
+      flyx_seq_size s{};
+      s.device = 512 * mib;
+      s.device_positions = qr.layout.device_positions;
+      s.copies = qr.layout.copy_host;
+      s.strata_from = qr.layout.strata_from;
+      return s;
+    };
+    provider.workspace_quote = [=](const plan::QuoteRequest& qr) -> std::optional<uint64_t> {
+      if (!qr.borrow_target.has_value() && qr.rows_per_pass <= 256) return uint64_t{0};
+      if (qr.rows_per_pass >= 2048) return 2 * gib;
+      return 256 * mib;
+    };
+    provider.move_bytes = [=](const plan::QuoteRequest& qr) {
+      const uint64_t dst_w = uint64_t(std::max(0, qr.gpu_experts_per_layer)) * expert_step_bytes + 1 * gib;
+      uint64_t src_w = dst_w;
+      if (qr.current_candidate_id.has_value()) {
+        int l = 0, e = 0;
+        if (std::sscanf(qr.current_candidate_id->c_str(), "L%d/E%d/", &l, &e) == 2) {
+          src_w = uint64_t(std::max(0, e)) * expert_step_bytes + 1 * gib;
+        }
+      }
+      return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{
+          src_w > dst_w ? src_w - dst_w : 0, dst_w > src_w ? dst_w - src_w : 0};
+    };
+
+    std::vector<plan::MemoryEntry> entries;
+    for (int e = 0; e < 4; ++e) {
+      plan::MemoryEntry me;
+      me.layer = 0;
+      me.expert = e;
+      me.kind = plan::MemoryEntry::Kind::moe_expert;
+      me.location = plan::MemoryLocation::gpu;
+      me.bytes = expert_step_bytes;
+      entries.push_back(me);
+    }
+    test::ObservedMemoryTable table(provider, entries);
+    const flyx_seq_layout lay{8192, 8192, 0, 0, 0, 0};
+    const std::string start_id = plan::format_candidate_id(
+        1, 4, 8192, 0, 0, interfaces::PrefillOrder::pass_by_pass, interfaces::ColdExpertPath::gpu_reads_ram,
+        std::nullopt, 256);
+
+    exec::PostOpenQuoteGrid grid;
+    grid.gpu_layers = 1;
+    grid.r0_experts = 4;
+    grid.shared_row_buffers = 256;
+    grid.committed_sessions = 1;
+    grid.start_candidate_id = start_id;
+    grid.end_candidate_id = start_id;
+    grid.layout = lay;
+    grid.r0_layer_residency = {plan::LayerResidency{true, 4, 8192}};
+    grid.layer_expert_counts = {4};
+    grid.legal_widths = {256, 2048};
+    grid.expert_grid = {2, 4};
+    grid.cold_paths = {interfaces::ColdExpertPath::gpu_reads_ram};
+    grid.orders = {interfaces::PrefillOrder::pass_by_pass};
+    grid.loan_return_bytes = [=](int e) { return uint64_t(std::max(0, 4 - e)) * expert_step_bytes; };
+    grid.observe_sizing = [&](const plan::QuoteRequest& qr, const plan::MemoryTable::SizingInputs& si, int, int) {
+      return test::observe_candidate(provider, qr, table.entries(), {});
+    };
+
+    const auto qrep = exec::issue_post_open_quotes(table, grid, avail_snap(live_free_vram, 16 * gib, 16 * gib));
+    check(qrep.stay_quoted == 2 && qrep.loan_outward_quoted == 1 && qrep.loan_return_quoted == 1 &&
+              qrep.loan_refused == 0,
+          "Step B: shared issue_post_open_quotes issues stay + loan outward + matching return quotes (" +
+              qrep.first_refusal + ")");
+
+    // Pick the loan outward quote (e=2, w=2048, borrow_target="borrow") and execute via apply_candidate + settle_return.
+    const std::string loan_id = plan::format_candidate_id(
+        1, 2, 8192, 0, 0, interfaces::PrefillOrder::pass_by_pass, interfaces::ColdExpertPath::gpu_reads_ram,
+        std::string("borrow"), 2048);
+    plan::QuoteRequest out_qr;
+    out_qr.gpu_layers = 1;
+    out_qr.gpu_experts_per_layer = 2;
+    out_qr.rows_per_pass = 2048;
+    out_qr.layout = lay;
+    out_qr.source_layout = lay;
+    out_qr.layer_residency = {plan::LayerResidency{true, 2, 8192}};
+    out_qr.current_candidate_id = start_id;
+    out_qr.borrow_target = std::string("borrow");
+    out_qr.return_bytes = 2 * expert_step_bytes;
+    out_qr.committed_sessions = 1;
+    out_qr.pre_open = false;
+    std::string qerr;
+    const auto out_q = table.memory_needed(out_qr, avail_snap(live_free_vram, 16 * gib, 16 * gib), &qerr);
+    check(out_q.has_value() && !out_q->candidates.empty(),
+          "Step B: loan outward quote issued (" + qerr + ")");
+    if (out_q && !out_q->candidates.empty()) {
+      const auto& lq = out_q->candidates.front();
+      check(lq.candidate_id == loan_id && lq.borrow_target == std::optional<std::string>("borrow") &&
+                lq.download_bytes.value_or(0) == 2 * expert_step_bytes,
+            "Step B: loan outward quote carries borrow_target and shrink download_bytes");
+      const auto need = lq.memory_to_reserve(&qerr);
+      check(need.has_value(), "Step B: loan outward memory_to_reserve ok (" + qerr + ")");
+      if (need) {
+        plan::ApplyRequest areq;
+        areq.current = candidate(start_id, 9 * gib);
+        areq.desired = candidate(lq.candidate_id, lq.device_bytes);
+        areq.desired.placement.experts_per_layer = 2;
+        areq.desired.placement.rows_per_pass = 2048;
+        areq.desired.placement.own_row_buffers = true;
+        areq.quote = lq;
+        areq.current_epoch = lq.quote_version;
+        areq.quiescent = areq.move_requested = true;
+        areq.reservation = reservation_for(lq.candidate_id, need->device_admission, lq.quote_version);
+        areq.reservation.quote_id = lq.quote_id;
+        areq.reservation.return_bytes = need->return_fence;
+        bool moved = false;
+        plan::ApplyBackend b;
+        b.memory_table = &table;
+        b.barrier_held = b.verify_old = b.verify_new = [] { return true; };
+        b.move = [&] {
+          moved = true;
+          return 0;
+        };
+        b.snapshot = [&] {
+          plan::ApplyBackend::Snapshot s;
+          s.quote_version = moved ? (lq.quote_version + 1) : lq.quote_version;
+          s.quote_id = lq.quote_id;
+          s.candidate = moved ? areq.desired : areq.current;
+          // After shrink (-4 GiB) + wide ws (+2 GiB), free VRAM is 2 + 4 - 2 = 4 GiB.
+          s.device_free = moved ? (4 * gib) : live_free_vram;
+          s.host_pinned_free = 16 * gib;
+          s.host_pageable_free = s.host_total_free = 16 * gib;
+          s.committed_sessions = 1;
+          return s;
+        };
+        b.observe_sizing = [&](const plan::QuoteRequest& qr, const plan::MemoryTable::SizingInputs& si) {
+          return test::observe_candidate(provider, qr, table.entries(), {});
+        };
+        const auto ares = plan::apply_candidate(areq, b);
+        check(ares.status == plan::ApplyStatus::applied && moved,
+              "Step B: borrow-tagged loan applies via apply_candidate under ordered peak check (" + ares.reason + ")");
+
+        // Now free wide workspace (free VRAM jumps from 3 GiB to 6 GiB) and settle back via settle_return.
+        plan::QuoteRequest ret_qr;
+        ret_qr.gpu_layers = 1;
+        ret_qr.gpu_experts_per_layer = 4;
+        ret_qr.rows_per_pass = 256;
+        ret_qr.layout = lay;
+        ret_qr.source_layout = lay;
+        ret_qr.layer_residency = {plan::LayerResidency{true, 4, 8192}};
+        ret_qr.current_candidate_id = lq.candidate_id;
+        ret_qr.return_bytes = 2 * expert_step_bytes;
+        ret_qr.committed_sessions = 1;
+        ret_qr.pre_open = false;
+        const uint64_t post_free_ws_vram = 6 * gib;
+        const auto ret_q = table.memory_needed(ret_qr, avail_snap(post_free_ws_vram, 16 * gib, 16 * gib), &qerr);
+        check(ret_q.has_value() && !ret_q->candidates.empty(),
+              "Step B: loan return quote issued (" + qerr + ")");
+        if (ret_q && !ret_q->candidates.empty()) {
+          const auto& sq = ret_q->candidates.front();
+          const auto sneed = sq.memory_to_reserve(&qerr);
+          check(sneed.has_value(), "Step B: loan return memory_to_reserve ok (" + qerr + ")");
+          if (sneed) {
+            plan::ApplyRequest sreq;
+            sreq.current = areq.desired;
+            sreq.desired = areq.current;
+            sreq.desired.candidate_id = sq.candidate_id;
+            sreq.quote = sq;
+            sreq.current_epoch = sq.quote_version;
+            sreq.quiescent = true;
+            sreq.move_requested = false;
+            sreq.reservation = reservation_for(sq.candidate_id, sneed->device_admission, sq.quote_version);
+            sreq.reservation.quote_id = sq.quote_id;
+            sreq.reservation.return_bytes = sneed->return_fence;
+            bool settled = false;
+            plan::ApplyBackend sb;
+            sb.memory_table = &table;
+            sb.barrier_held = sb.verify_old = sb.verify_new = [] { return true; };
+            sb.move = [&] {
+              settled = true;
+              return 0;
+            };
+            sb.snapshot = [&] {
+              plan::ApplyBackend::Snapshot s;
+              s.quote_version = settled ? (sq.quote_version + 1) : sq.quote_version;
+              s.quote_id = sq.quote_id;
+              s.candidate = settled ? sreq.desired : sreq.current;
+              s.device_free = settled ? live_free_vram : post_free_ws_vram;
+              s.host_pinned_free = 16 * gib;
+              s.host_pageable_free = s.host_total_free = 16 * gib;
+              s.committed_sessions = 1;
+              return s;
+            };
+            sb.observe_sizing = [&](const plan::QuoteRequest& qr, const plan::MemoryTable::SizingInputs& si) {
+              return test::observe_candidate(provider, qr, table.entries(), {});
+            };
+            const auto sres = plan::settle_return(sreq, sb);
+            check(sres.status == plan::ApplyStatus::applied && settled && !sres.return_reserved,
+                  "Step B: loan return settles back to R0 via settle_return (" + sres.reason + ")");
+          }
+        }
       }
     }
   }

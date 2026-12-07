@@ -798,14 +798,12 @@ bool check_borrow_target_for_step_b(const std::optional<std::string>& borrow_tar
     return false;
   };
   if (!borrow_target.has_value()) return true;
+  if (borrow_target->empty()) return refuse("borrow_target must not be empty");
   const std::string encoded = borrow_target_to_id_text(*borrow_target);
   const auto decoded = borrow_target_from_id_text(encoded);
   if (!decoded.has_value() || *decoded != *borrow_target)
     return refuse("borrow_target encoding not round-trip clean");
-  // Step A: any present borrow_target refuses; Step B enables it once Track D
-  // (borrow/return atomicity) lands, against this same encoding.
-  return refuse(
-      "borrowing is not supported in PR 4 Step A (deferred to Step B / Track D): candidate carries borrow_target");
+  return true;
 }
 
 }  // namespace flyx::plan

@@ -368,12 +368,32 @@ void populate_default_transfers_and_residency(plan::SpeedTable& speed, int cpu_t
 }
 
 plan::SpeedTable make_unit_speed(int max_ctx = 8192, int max_rows = 1024, double ms_lo = 0.5, double ms_hi = 1.0) {
-  static const plan::SpeedTable cached_default = []() {
+  auto build_table = [](int mc, int mr, double lo, double hi) {
     plan::SpeedTable st;
     st.version = 1;
     populate_default_transfers_and_residency(st, 1);
     const auto dims = test_layer_dims();
-    for (int ctx = 0; ctx <= 8192; ++ctx) {
+    const int r_hi = std::max(2, mr);
+    if (mc > 256) {
+      // test_cpu has depends_on_context == false: one context-independent series covers [0, max_ctx]
+      // without O(max_ctx^2) build_measurement_series_index overhead in unit tests.
+      plan::MeasurementSeries s;
+      s.varies = plan::MeasurementSeries::Varies::rows;
+      s.precision = FLYX_DT_BF16;
+      s.device = interfaces::WorkStage::Device::cpu;
+      s.kernel = "test_cpu";
+      s.dims = dims;
+      s.cpu_threads = 1;
+      s.context_independent = true;
+      s.fixed_context_pos = 0;
+      s.points = {
+          plan::MeasurementSeries::Point{1, 0, 0, 10.0, lo, lo, 4, 0.0},
+          plan::MeasurementSeries::Point{r_hi, 0, 0, double(r_hi) * 10.0, hi, hi, 4, 0.0},
+      };
+      st.measurement_series.push_back(std::move(s));
+      return st;
+    }
+    for (int ctx = 0; ctx <= mc; ++ctx) {
       plan::MeasurementSeries s;
       s.varies = plan::MeasurementSeries::Varies::rows;
       s.precision = FLYX_DT_BF16;
@@ -383,35 +403,16 @@ plan::SpeedTable make_unit_speed(int max_ctx = 8192, int max_rows = 1024, double
       s.cpu_threads = 1;
       s.fixed_context_pos = ctx;
       s.points = {
-          plan::MeasurementSeries::Point{1, ctx, ctx, 10.0, 0.5, 0.5, 4, 0.0},
-          plan::MeasurementSeries::Point{1024, ctx, ctx, 10240.0, 1.0, 1.0, 4, 0.0},
+          plan::MeasurementSeries::Point{1, ctx, ctx, 10.0, lo, lo, 4, 0.0},
+          plan::MeasurementSeries::Point{r_hi, ctx, ctx, double(r_hi) * 10.0, hi, hi, 4, 0.0},
       };
       st.measurement_series.push_back(std::move(s));
     }
     return st;
-  }();
+  };
+  static const plan::SpeedTable cached_default = build_table(8192, 1024, 0.5, 1.0);
   if (max_ctx == 8192 && max_rows == 1024 && ms_lo == 0.5 && ms_hi == 1.0) return cached_default;
-  plan::SpeedTable st;
-  st.version = 1;
-  populate_default_transfers_and_residency(st, 1);
-  const auto dims = test_layer_dims();
-  const int r_hi = std::max(2, max_rows);
-  for (int ctx = 0; ctx <= max_ctx; ++ctx) {
-    plan::MeasurementSeries s;
-    s.varies = plan::MeasurementSeries::Varies::rows;
-    s.precision = FLYX_DT_BF16;
-    s.device = interfaces::WorkStage::Device::cpu;
-    s.kernel = "test_cpu";
-    s.dims = dims;
-    s.cpu_threads = 1;
-    s.fixed_context_pos = ctx;
-    s.points = {
-        plan::MeasurementSeries::Point{1, ctx, ctx, 10.0, ms_lo, ms_lo, 4, 0.0},
-        plan::MeasurementSeries::Point{r_hi, ctx, ctx, double(r_hi) * 10.0, ms_hi, ms_hi, 4, 0.0},
-    };
-    st.measurement_series.push_back(std::move(s));
-  }
-  return st;
+  return build_table(max_ctx, max_rows, ms_lo, ms_hi);
 }
 
 plan::SpeedTable measured_speed_for(const plan::MemoryTable&, const plan::MemoryNeeded& quoted, int prompt = 512) {
@@ -668,12 +669,17 @@ void t5_t6_drafter_handoff_ladder_intact() {
         "T6 ladder: tried dflash2 once then advanced to none once");
   check(ladder_out.refused_drafters.size() == 1 && ladder_out.refused_drafters[0].first == "dflash2",
         "T6 ladder: recorded failed drafter dflash2");
-  // Borrow targets stay refused in Step A (Step B / Track D owns them).
+  // Step B / Section 3: valid non-empty borrow targets pass round-trip check;
+  // malformed (empty) borrow targets refuse with a named reason.
   std::string brew;
-  check(!plan::check_borrow_target_for_step_b(std::string("e0"), &brew),
-        "T5: present borrow_target refuses in Step A");
-  check(!brew.empty(), "T5: borrow refusal names its reason");
   check(plan::check_borrow_target_for_step_b(std::nullopt, &brew), "T5: absent borrow_target passes");
+  check(plan::check_borrow_target_for_step_b(std::string("e0"), &brew), "T5: valid borrow_target e0 passes in Step B");
+  check(plan::check_borrow_target_for_step_b(std::string("borrow"), &brew),
+        "T5: valid borrow_target borrow passes in Step B");
+  brew.clear();
+  check(!plan::check_borrow_target_for_step_b(std::string(""), &brew), "T5: empty borrow_target refuses");
+  check(!brew.empty() && brew.find("borrow_target") != std::string::npos,
+        "T5: empty borrow_target refusal names borrow_target: " + brew);
 }
 
 void t7_width_grid_up_front() {
@@ -1165,16 +1171,16 @@ void backlog5_and_6_originating_reason_and_borrow_helper() {
             out.refuse_reason.find("vram") == std::string::npos,
         "Backlog 5: missing main_model_memory preserves unknown_room (never vram): " + out.refuse_reason);
 
-  // Backlog 6: borrow_target routes through shared check_borrow_target_for_step_b.
+  // Backlog 6: malformed borrow_target routes through shared check_borrow_target_for_step_b.
   LocalObservedTable tbl_ok(fake_backend(r), dense_entries(4));
   TestMT::set_shape(tbl_ok, plan::MemorySizeCalculator{});
   NewPlannerLoadRequest breq = req;
   breq.table = &tbl_ok;
-  breq.borrow_target = std::string("e0/1");
+  breq.borrow_target = std::string("");
   const auto bout = run_observed_load(breq);
   check(!bout.ok && opens == 0 && bout.refuse_reason.find("unknown_room:") == 0 &&
             bout.refuse_reason.find("borrow_target") != std::string::npos,
-        "Backlog 6: borrow_target routed through check_borrow_target_for_step_b: " + bout.refuse_reason);
+        "Backlog 6: malformed borrow_target routed through check_borrow_target_for_step_b: " + bout.refuse_reason);
 }
 
 struct ScopedEnv {

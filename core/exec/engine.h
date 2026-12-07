@@ -718,6 +718,12 @@ class Engine {
     bool has_cold_path = false;
     // When set and single_plan_prices is built, look up placement via pick_offload_plan.
     std::optional<plan::WorkKey> pick_key;
+    // Section 3 loan outward move: non-empty borrow tag (e.g. "borrow").
+    // Validated by check_borrow_target_for_step_b; arms deferred_return on apply.
+    std::optional<std::string> borrow_target;
+    // Optional execution plan (cold_path / order / own_row_buffers) lowered for a
+    // temporary loan pass inside apply_candidate without changing opened_placement.
+    std::optional<plan::OffloadPlan> loan_exec_plan;
     bool in_place = true;
     bool another_request_open = false;
     bool move_requested = true;
@@ -738,6 +744,9 @@ class Engine {
     bool applied_via_l4 = false;
     bool relayout_moved = false;
     uint64_t relayout_bytes = 0;
+    // Non-owning handle to the temporary wide prefill plan allocated during a
+    // Section 3 loan apply_candidate (freed by settle_replace_return before grow-back).
+    flyx_plan* loan_plan = nullptr;
   };
   // Post-load in-place placement replacement (PR 4 Step B Part 2, P7):
   // Pass-boundary validation goes strictly through MemoryTable::check_plan,
@@ -1339,6 +1348,8 @@ class Engine {
       int source_rows_per_pass = 0;
       int target_rows_per_pass = 0;
       std::vector<int32_t> target_next_tokens;
+      // Temporary wide plan owned by an active Section 3 loan; freed before grow-back.
+      flyx_plan* temp_plan = nullptr;
     };
     std::optional<DeferredReturn> deferred_return;
     std::optional<flyx_memory_info> last_verified_memory;
