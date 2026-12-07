@@ -344,6 +344,7 @@ class Generation {
   // Step 4 new-planner runtime state (active ONLY when FLYX_USE_NEW_PLANNER=1 && e_->new_planner_active()).
   struct Step4DecodeWidthEntry {
     int rows = 0;  // 1 + round.width
+    bool plain_decode_graph = false;
     uint64_t prices_generation = 0;
     uint64_t first_lookup_unit_id = 0;
     plan::OffloadPlan plan{};
@@ -360,7 +361,7 @@ class Generation {
   void step4_publish_prefill_result(bool observe);
   void step4_write_prefill_trace();
   void step4_flush_decode_cache();
-  bool step4_pick_decode_plan(const RoundChoice& round, plan::OffloadPlan* out_plan,
+  bool step4_pick_decode_plan(const RoundChoice& round, bool plain_decode_graph, plan::OffloadPlan* out_plan,
                               exec::UnitTraceRecord* trace_out = nullptr, bool* has_trace_out = nullptr);
 
   uint64_t step4_gen_id_ = 0;
@@ -393,6 +394,7 @@ class Generation {
   uint64_t step4_decode_cache_gen_ = 0;
   plan::OffloadPlan step4_launched_plan_[FLYX_MAX_IN_FLIGHT]{};
   bool step4_launched_valid_[FLYX_MAX_IN_FLIGHT]{};
+  bool step4_launched_plain_graph_[FLYX_MAX_IN_FLIGHT]{};
   bool step4_launched_has_trace_[FLYX_MAX_IN_FLIGHT]{};
   exec::UnitTraceRecord step4_launched_trace_[FLYX_MAX_IN_FLIGHT]{};
   double step4_launched_at_ms_[FLYX_MAX_IN_FLIGHT]{};

@@ -296,7 +296,15 @@ std::string format_lookup_trace(const PlanPrices& prices, const WorkKey& key, co
   }
   j += "],\"no_plan_reason\":\"" + std::string(no_plan_reason_name(picked.no_plan)) + "\"";
   j += ",\"optimality\":\"" + std::string(optimality_status_name(picked.optimality)) + "\"";
+  bool winner_whole_graph = false;
+  for (const auto& ev : scratch.evaluated) {
+    if (ev.candidate_index == scratch.picked_candidate_index && ev.measured_decode_graph) {
+      winner_whole_graph = true;
+      break;
+    }
+  }
   j += ",\"plan\":" + (picked.plan ? plan_json(*picked.plan) : std::string("null"));
+  j += ",\"pricing_method\":\"" + std::string(winner_whole_graph ? "whole_graph" : "stage_sum") + "\"";
   j += ",\"price_parts\":{\"move_out\":" + num(scratch.picked_move_out_ms) +
        ",\"passes\":" + num(scratch.picked_pass_ms) +
        ",\"move_back\":" + num(scratch.picked_move_back_ms) +
@@ -326,6 +334,7 @@ std::string format_lookup_trace(const PlanPrices& prices, const WorkKey& key, co
          ",\"ok\":" + std::string(ev.ok ? "true" : "false") +
          ",\"pruned\":" + std::string(ev.pruned ? "true" : "false") +
          ",\"feasible_unpriced\":" + std::string(ev.feasible_unpriced ? "true" : "false") +
+         ",\"pricing_method\":\"" + std::string(ev.measured_decode_graph ? "whole_graph" : "stage_sum") + "\"" +
          ",\"lower_bound_ms\":" + num(ev.lower_bound_ms) +
          ",\"total_ms\":" + num(ev.total_ms);
     if (!ev.missing.empty()) {

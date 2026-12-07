@@ -575,7 +575,8 @@ class Engine {
                                                                uint64_t unit_id = 0, int draft_tokens = 0,
                                                                const plan::SplitInput* split_input = nullptr,
                                                                exec::UnitTraceRecord* deferred_trace_out = nullptr,
-                                                               bool trace_success = true) const;
+                                                               bool trace_success = true,
+                                                               bool plain_decode_graph = false) const;
   void step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult& res, const plan::WorkKey& key,
                             const plan::SplitInput& split, const plan::PickScratch& scratch,
                             exec::UnitTraceRecord& rec) const;

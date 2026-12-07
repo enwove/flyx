@@ -1256,7 +1256,7 @@ void Generation::step4_flush_decode_cache() {
   e_->step4_flush_round_distribution();
 }
 
-bool Generation::step4_pick_decode_plan(const RoundChoice& round, plan::OffloadPlan* out_plan,
+bool Generation::step4_pick_decode_plan(const RoundChoice& round, bool plain_decode_graph, plan::OffloadPlan* out_plan,
                                         exec::UnitTraceRecord* trace_out, bool* has_trace_out) {
   if (has_trace_out) *has_trace_out = false;
   const int rows = 1 + std::max(0, round.width);
@@ -1267,7 +1267,7 @@ bool Generation::step4_pick_decode_plan(const RoundChoice& round, plan::OffloadP
     step4_decode_cache_gen_ = cur_gen;
   }
   for (auto& entry : step4_decode_cache_) {
-    if (entry.rows == rows) {
+    if (entry.rows == rows && entry.plain_decode_graph == plain_decode_graph) {
       ++entry.reuse_count;
       *out_plan = entry.plan;
       return true;
@@ -1280,7 +1280,8 @@ bool Generation::step4_pick_decode_plan(const RoundChoice& round, plan::OffloadP
   const uint64_t unit_id = e_->step4_next_unit_id();
   const bool trace_on = trace_out != nullptr && e_->plan_trace_writer() && e_->plan_trace_writer()->enabled();
   const auto res =
-      e_->pick_step4_unit_plan(key, step4_pick_scratch_, unit_id, round.width, nullptr, trace_on ? trace_out : nullptr);
+      e_->pick_step4_unit_plan(key, step4_pick_scratch_, unit_id, round.width, nullptr, trace_on ? trace_out : nullptr,
+                               /*trace_success=*/true, plain_decode_graph);
   if (!res.picked.plan) {
     std::string why = std::string("new planner decode refused: ") + plan::no_plan_reason_name(res.picked.no_plan);
     for (const auto& ev : step4_pick_scratch_.evaluated) {
@@ -1295,6 +1296,7 @@ bool Generation::step4_pick_decode_plan(const RoundChoice& round, plan::OffloadP
   if (trace_on && has_trace_out) *has_trace_out = true;
   Step4DecodeWidthEntry entry;
   entry.rows = rows;
+  entry.plain_decode_graph = plain_decode_graph;
   entry.prices_generation = cur_gen;
   entry.first_lookup_unit_id = unit_id;
   entry.plan = *res.picked.plan;
@@ -1312,9 +1314,16 @@ bool Generation::launch(const RoundChoice& round, bool masked, bool again) {
   plan::OffloadPlan chosen_plan{};
   bool has_step4_plan = false;
   bool has_decode_trace = false;
+  bool plain_decode_graph = false;
   exec::UnitTraceRecord decode_trace{};
   if (plan::use_new_planner() && !batched_) {
-    if (!step4_pick_decode_plan(round, &chosen_plan, &decode_trace, &has_decode_trace)) return false;
+    const auto& seq_size = s_->bytes();
+    plain_decode_graph = round.width == 0 && round.drafter < 0 && !round.lookup && !round.adaptive &&
+                         params.temperature <= 0.f && !params.mask &&
+                         params.presence_penalty == 0.f && params.frequency_penalty == 0.f &&
+                         params.accept_min_p <= 0.f && params.accept_typical <= 0.f &&
+                         seq_size.host_mapped == 0 && seq_size.copies == 0;
+    if (!step4_pick_decode_plan(round, plain_decode_graph, &chosen_plan, &decode_trace, &has_decode_trace)) return false;
     has_step4_plan = true;
     const int cur_experts = e_->new_planner_active_candidate().placement.experts_per_layer;
     if (chosen_plan.experts_per_layer != cur_experts) {
@@ -1370,6 +1379,7 @@ bool Generation::launch(const RoundChoice& round, bool masked, bool again) {
   launch_idle_[in_flight_] = in_flight_ == 0;
   step4_launched_plan_[in_flight_] = chosen_plan;
   step4_launched_valid_[in_flight_] = has_step4_plan;
+  step4_launched_plain_graph_[in_flight_] = plain_decode_graph;
   step4_launched_has_trace_[in_flight_] = has_decode_trace;
   if (has_decode_trace) step4_launched_trace_[in_flight_] = std::move(decode_trace);
   step4_launched_at_ms_[in_flight_] = launching;
@@ -1475,6 +1485,7 @@ bool Generation::round(bool wait, bool* busy) {
   const int ran_at = launch_at_[0];
   const plan::OffloadPlan was_step4_plan = step4_launched_plan_[0];
   const bool was_step4_valid = step4_launched_valid_[0];
+  const bool was_plain_graph = step4_launched_plain_graph_[0];
   const bool was_step4_has_trace = step4_launched_has_trace_[0];
   exec::UnitTraceRecord was_step4_trace{};
   if (was_step4_has_trace) was_step4_trace = std::move(step4_launched_trace_[0]);
@@ -1486,6 +1497,7 @@ bool Generation::round(bool wait, bool* busy) {
   std::copy(launch_epoch_ + 1, launch_epoch_ + in_flight_, launch_epoch_);
   std::copy(step4_launched_plan_ + 1, step4_launched_plan_ + in_flight_, step4_launched_plan_);
   std::copy(step4_launched_valid_ + 1, step4_launched_valid_ + in_flight_, step4_launched_valid_);
+  std::copy(step4_launched_plain_graph_ + 1, step4_launched_plain_graph_ + in_flight_, step4_launched_plain_graph_);
   std::copy(step4_launched_has_trace_ + 1, step4_launched_has_trace_ + in_flight_, step4_launched_has_trace_);
   for (int k = 1; k < in_flight_; ++k) {
     step4_launched_trace_[k - 1] = std::move(step4_launched_trace_[k]);
@@ -1537,7 +1549,7 @@ bool Generation::round(bool wait, bool* busy) {
       const int obs_rows = 1 + std::max(0, drafted);
       if (took > 0.0) {
         for (auto& entry : step4_decode_cache_) {
-          if (entry.rows == obs_rows) {
+          if (entry.rows == obs_rows && entry.plain_decode_graph == was_plain_graph) {
             entry.actual_ms_sum += took;
             entry.actual_min_ms = (entry.actual_min_ms <= 0.0) ? took : std::min(entry.actual_min_ms, took);
             entry.actual_max_ms = std::max(entry.actual_max_ms, took);

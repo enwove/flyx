@@ -218,7 +218,16 @@ class Qwen35 final : public Model {
   int embed_ = -1, head_ = -1;
   std::vector<int> mixer_, mlp_;
   mutable std::once_flag weight_storage_once_;
-  mutable std::vector<int> weight_storage_block_;
+  struct StageStorageReps {
+    int full = -1;
+    int qkv = -1;
+    int out = -1;
+    int attn_gpu = -1;
+    int gdn_conv = -1;
+    int gdn_recur = -1;
+    int gdn_round = -1;
+  };
+  mutable std::vector<StageStorageReps> weight_storage_reps_;
   drafters::DrafterRegistry drafters_reg_;
 };
 
@@ -431,33 +440,70 @@ void Qwen35::classify_weight_storage() const {
     int block;
     std::vector<uint64_t> storage;
   };
-  std::vector<Representative> classes;
-  weight_storage_block_.assign(size_t(d.n_blocks), -1);
-  auto classify = [&](int bi, std::vector<uint64_t> key) {
+  weight_storage_reps_.assign(size_t(d.n_blocks), StageStorageReps{});
+  auto classify_into = [&](std::vector<Representative>& classes, int bi, std::vector<uint64_t> key) -> int {
     const auto same = std::find_if(classes.begin(), classes.end(), [&](const auto& c) {
       return d.blocks[c.block].kind == d.blocks[bi].kind && c.storage == key;
     });
     if (same == classes.end()) {
       classes.push_back({bi, std::move(key)});
-      weight_storage_block_[size_t(bi)] = bi;
-    } else {
-      weight_storage_block_[size_t(bi)] = same->block;
+      return bi;
     }
+    return same->block;
   };
+  // Classify each stage by ONLY the weight tensors that stage actually reads:
+  // attn_gpu reads only KV (+ optional sinks), gdn_conv/recur/round read only their
+  // FP32 state/conv tensors, qkv and out projections read their own weights, and MLP
+  // reads norm/gate/up/down. Secondary stages prefer already-chosen qkv representatives
+  // so startup probes the minimal covering set of real blocks with 100% exact tensor dtypes.
+  std::vector<Representative> full_classes, qkv_classes, out_classes, attn_gpu_classes;
+  std::vector<Representative> gdn_conv_classes, gdn_recur_classes, gdn_round_classes, mlp_classes;
+  std::vector<bool> chosen_qkv(size_t(d.n_blocks), false);
   for (int bi : mixer_) {
     const auto& b = d.blocks[bi];
+    auto& reps = weight_storage_reps_[size_t(bi)];
     if (b.kind == FLYX_BLOCK_GDN) {
       const auto& g = b.gdn;
-      classify(bi, storage({g.norm.w, g.qkv, g.z, g.b, g.a, g.out, g.conv_w, g.A_log, g.dt_bias, g.out_norm.w}, g.lora));
+      reps.full = classify_into(full_classes, bi,
+                                storage({g.norm.w, g.qkv, g.z, g.b, g.a, g.out, g.conv_w, g.A_log, g.dt_bias,
+                                         g.out_norm.w}, g.lora));
+      reps.qkv = classify_into(qkv_classes, bi, storage({g.norm.w, g.qkv, g.z, g.b, g.a}, g.lora));
+      if (reps.qkv == bi) chosen_qkv[size_t(bi)] = true;
+      reps.gdn_conv = classify_into(gdn_conv_classes, bi, storage({g.conv_w}, {}));
+      reps.gdn_recur = classify_into(gdn_recur_classes, bi, storage({g.A_log, g.dt_bias, g.out_norm.w}, {}));
+      reps.gdn_round = classify_into(gdn_round_classes, bi,
+                                     storage({g.conv_w, g.A_log, g.dt_bias, g.out_norm.w}, {}));
     } else {
       const auto& a = b.attn;
-      classify(bi, storage({a.norm.w, a.q, a.k, a.v, a.o, a.q_norm.w, a.k_norm.w, a.q_b, a.k_b, a.v_b, a.o_b,
-                            a.sinks}, a.lora));
+      reps.full = classify_into(full_classes, bi,
+                                storage({a.norm.w, a.q, a.k, a.v, a.o, a.q_norm.w, a.k_norm.w, a.q_b, a.k_b, a.v_b,
+                                         a.o_b, a.sinks}, a.lora));
+      reps.qkv = classify_into(qkv_classes, bi,
+                               storage({a.norm.w, a.q, a.k, a.v, a.q_norm.w, a.k_norm.w, a.q_b, a.k_b, a.v_b}, a.lora));
+      if (reps.qkv == bi) chosen_qkv[size_t(bi)] = true;
+      reps.attn_gpu = classify_into(attn_gpu_classes, bi, storage({a.sinks}, {}));
+    }
+  }
+  // Seed output-projection classes from already-selected qkv representative blocks first,
+  // then assign all remaining mixer blocks to minimize the union of probed blocks.
+  for (int pass = 0; pass < 2; ++pass) {
+    for (int bi : mixer_) {
+      if ((pass == 0) != chosen_qkv[size_t(bi)]) continue;
+      const auto& b = d.blocks[bi];
+      auto& reps = weight_storage_reps_[size_t(bi)];
+      if (b.kind == FLYX_BLOCK_GDN) {
+        const auto& g = b.gdn;
+        reps.out = classify_into(out_classes, bi, storage({g.out}, g.lora));
+      } else {
+        const auto& a = b.attn;
+        reps.out = classify_into(out_classes, bi, storage({a.o, a.o_b}, a.lora));
+      }
     }
   }
   for (int bi : mlp_) {
     const auto& f = d.blocks[bi].mlp;
-    classify(bi, storage({f.norm.w, f.gate, f.up, f.down}, f.lora));
+    weight_storage_reps_[size_t(bi)].full =
+        classify_into(mlp_classes, bi, storage({f.norm.w, f.gate, f.up, f.down}, f.lora));
   }
 }
 
@@ -632,8 +678,26 @@ interfaces::LayerWork Qwen35::layer_work(const interfaces::LayerWorkInput& in) c
   out = build_layer_work(in, dims);
   std::call_once(weight_storage_once_, [this] { classify_weight_storage(); });
   for (auto& stage : out.stages) {
-    const auto& blocks = stage.stage_id == "ffn" ? mlp_ : mixer_;
-    stage.dims.weight_storage_block = weight_storage_block_[size_t(blocks[size_t(in.layer_index)])];
+    if (stage.stage_id == "ffn") {
+      stage.dims.weight_storage_block = weight_storage_reps_[size_t(mlp_[size_t(in.layer_index)])].full;
+    } else {
+      const auto& reps = weight_storage_reps_[size_t(mixer_[size_t(in.layer_index)])];
+      if (stage.stage_id == "attn_qkv" || stage.stage_id == "gdn_qkv") {
+        stage.dims.weight_storage_block = reps.qkv;
+      } else if (stage.stage_id == "attn_o" || stage.stage_id == "gdn_o") {
+        stage.dims.weight_storage_block = reps.out;
+      } else if (stage.stage_id == "attn_gpu") {
+        stage.dims.weight_storage_block = reps.attn_gpu;
+      } else if (stage.stage_id == "gdn_conv") {
+        stage.dims.weight_storage_block = reps.gdn_conv;
+      } else if (stage.stage_id == "gdn_recur") {
+        stage.dims.weight_storage_block = reps.gdn_recur;
+      } else if (stage.stage_id == "gdn_round") {
+        stage.dims.weight_storage_block = reps.gdn_round;
+      } else {
+        stage.dims.weight_storage_block = reps.full;
+      }
+    }
   }
   return out;
 }

@@ -75,6 +75,7 @@ struct CandidateTraceEntry {
   bool ok = false;
   bool pruned = false;
   bool feasible_unpriced = false;
+  bool measured_decode_graph = false;
   double lower_bound_ms = 0.0;
   double total_ms = 0.0;
   double move_out_ms = 0.0;
@@ -146,6 +147,8 @@ struct UnitTraceRecord {
   double priced_noise_ms = 0.0;
   std::vector<double> priced_pass_ms_list;
   double priced_layer_body_ms = 0;
+  double priced_decode_graph_ms = 0;
+  bool priced_whole_graph = false;
   std::vector<std::pair<std::string, double>> priced_boundary_stages;
 
   int exposed_transfers = 0;

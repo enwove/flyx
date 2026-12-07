@@ -219,6 +219,7 @@ std::string format_unit_trace(const UnitTraceRecord& rec, const plan::PlanPrices
        << ",\"ok\":" << (c.ok ? "true" : "false")
        << ",\"pruned\":" << (c.pruned ? "true" : "false")
        << ",\"feasible_unpriced\":" << (c.feasible_unpriced ? "true" : "false")
+       << ",\"pricing_method\":\"" << (c.measured_decode_graph ? "whole_graph" : "stage_sum") << '"'
        << ",\"lower_bound_ms\":" << c.lower_bound_ms
        << ",\"total_ms\":" << c.total_ms;
     if (!c.missing.empty()) {
@@ -258,7 +259,9 @@ std::string format_unit_trace(const UnitTraceRecord& rec, const plan::PlanPrices
      << ",\"order\":\"" << order_name(rec.runner_up_plan.order) << '"'
      << ",\"why_lost\":";
   append_json_escaped(os, rec.runner_up_reason);
-  os << "},\"priced\":{\"move_out_ms\":" << rec.priced_move_out_ms
+  os << "},\"priced\":{\"pricing_method\":\""
+     << ((rec.priced_whole_graph || rec.priced_decode_graph_ms > 0) ? "whole_graph" : "stage_sum")
+     << "\",\"move_out_ms\":" << rec.priced_move_out_ms
      << ",\"pass_ms\":" << rec.priced_pass_ms
      << ",\"move_back_ms\":" << rec.priced_move_back_ms
      << ",\"total_ms\":" << rec.priced_total_ms
@@ -269,6 +272,7 @@ std::string format_unit_trace(const UnitTraceRecord& rec, const plan::PlanPrices
     os << rec.priced_pass_ms_list[i];
   }
   os << ']';
+  if (rec.priced_decode_graph_ms > 0) os << ",\"decode_graph_ms\":" << rec.priced_decode_graph_ms;
   if (!rec.priced_boundary_stages.empty()) {
     os << ",\"layer_body_ms\":" << rec.priced_layer_body_ms << ",\"boundary_stages_ms\":{";
     for (size_t i = 0; i < rec.priced_boundary_stages.size(); ++i) {

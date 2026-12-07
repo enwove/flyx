@@ -302,6 +302,9 @@ class PassPricer {
  public:
   static const char* implementation_name();  // recorded in PlanTable, printed in logs/trace
 
+  StageBound resident_decode_graph_time(const OffloadPlan& plan, int context_pos, const QuotedCandidate* quote,
+                                       std::span<const interfaces::LayerPlacementInput> inputs) const;
+
   PassPricer(const BakedState& baked, const SpeedTable& speed, BatchKind kind, LayerWorkFn layer_work,
              std::optional<int> buffer_count = std::nullopt, PassDtypes dtypes = PassDtypes{});
   PassPricer(const BakedState& baked, const SpeedTable& speed, BatchKind kind, LayerWorkIntoFn layer_work_into,
@@ -315,6 +318,7 @@ class PassPricer {
   void rebind_baked(const BakedState& baked) {
     baked_ = &baked;
     residency_valid_ = baked.validate_expert_residency(&residency_validation_err_);
+    refresh_resident_decode_graph_cache();
   }
   void set_branch_points_fn(LayerWorkBranchPointsFn fn) { branch_points_fn_ = std::move(fn); }
   void set_stage_kernels(std::vector<std::pair<std::string, std::string>> kernels) {
@@ -400,9 +404,12 @@ class PassPricer {
 
  private:
   void init_from(const BakedState& baked, const SpeedTable& speed, BatchKind kind);
+  void refresh_resident_decode_graph_cache();
   const BakedState* baked_ = nullptr;
   SpeedTable filtered_speed_;
   TimeSource time_;
+  interfaces::WorkStage resident_decode_graph_stage_;
+  int32_t resident_decode_graph_bucket_ = -1;
   std::vector<LogicalMeasurementSeries> series_index_;
   std::vector<int> context_breakpoints_;
   LayerWorkFn layer_work_;

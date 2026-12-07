@@ -96,10 +96,12 @@ struct SplitInput {
   bool has_prefill_snapshot = false;
   bool decode_round = false;  // runtime dispatches this unit as a round, even at one row
   bool isolate_last_pass = false;
+  bool plain_decode_graph = false;  // the request matches the measured one-row sampler and graph shape
 
   bool operator==(const SplitInput& o) const {
     if (!(rules == o.rules) || has_prefill_snapshot != o.has_prefill_snapshot ||
-        decode_round != o.decode_round || isolate_last_pass != o.isolate_last_pass || cuts.size() != o.cuts.size()) {
+        decode_round != o.decode_round || isolate_last_pass != o.isolate_last_pass ||
+        plain_decode_graph != o.plain_decode_graph || cuts.size() != o.cuts.size()) {
       return false;
     }
     for (size_t i = 0; i < cuts.size(); ++i) {

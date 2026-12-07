@@ -735,15 +735,16 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
     rv.L.side = s.side.st ? &s.side : nullptr;
     rv.L.round_rows = m->startup_cold_probes && is_round;
     {
-      const std::vector<int> h_tok(size_t(R), 1);
-      if (rv.b.tokens) CK(cudaMemcpyAsync(rv.b.tokens, h_tok.data(), h_tok.size() * sizeof(int), cudaMemcpyHostToDevice, s.st));
+      // Initialize probe inputs directly on the device to avoid multi-hundred-MB
+      // host allocations and PCIe transfers per wide startup probe.
+      // 0x3d3d3d3d is ~0.0462f (normal finite float32).
+      if (rv.b.tokens) CK(cudaMemsetAsync(rv.b.tokens, 0, size_t(R) * sizeof(int), s.st));
       if (rv.b.x && m->hidden > 0) {
-        const std::vector<float> h_x(size_t(R) * size_t(m->hidden), 0.25f);
-        CK(cudaMemcpyAsync(rv.b.x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice, s.st));
+        CK(cudaMemsetAsync(rv.b.x, 0x3d, size_t(R) * size_t(m->hidden) * sizeof(float), s.st));
       }
       if (rv.b.hc_wide && m->need.hc_streams > 0 && m->hidden > 0) {
-        const std::vector<float> h_w(size_t(R) * size_t(m->need.hc_streams) * size_t(m->hidden), 0.1f);
-        CK(cudaMemcpyAsync(rv.b.hc_wide, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice, s.st));
+        CK(cudaMemsetAsync(rv.b.hc_wide, 0x3d,
+                           size_t(R) * size_t(m->need.hc_streams) * size_t(m->hidden) * sizeof(float), s.st));
       }
       CK(cudaStreamSynchronize(s.st));
     }

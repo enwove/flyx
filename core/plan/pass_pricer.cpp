@@ -301,6 +301,51 @@ double accum_gqa_pairs_gpu_pp(int64_t p, int64_t r, int64_t sw) noexcept {
 
 const char* PassPricer::implementation_name() { return "layer_work_plus_stage_schedule_plus_l1_bounds"; }
 
+StageBound PassPricer::resident_decode_graph_time(const OffloadPlan& plan, int context_pos,
+                                                  const QuotedCandidate* quote,
+                                                  std::span<const interfaces::LayerPlacementInput> inputs) const {
+  if (!baked_->resident_decode_graph || time_.kind() != BatchKind::single || context_pos < 0 ||
+      plan.experts_per_layer != 0 || plan.order != interfaces::PrefillOrder::pass_by_pass)
+    return {};
+  if (quote && (quote->write_kv_to_host || quote->has_host_kv_copy ||
+                std::any_of(quote->independent_transfers.begin(), quote->independent_transfers.end(), [](const auto& t) {
+                  return t.applies && t.bytes > 0 && t.phase == MemoryNeeded::CandidateQuote::Phase::decode;
+                })))
+    return {};
+  if (inputs.size() != baked_->layer_static.size()) return {};
+  for (size_t l = 0; l < inputs.size(); ++l) {
+    const auto& in = inputs[l];
+    const auto& layer = baked_->layer_static[l];
+    const auto at_load = baked_->residency_for(int(l));
+    const bool device_weights = layer.kind == interfaces::LayerKind::embed
+                                    ? baked_->resident_decode_graph->embed_on_device : true;
+    if (in.dense_on_device != device_weights || in.stream_weights || in.write_kv_to_host ||
+        in.has_host_kv_copy || layer.experts != 0 ||
+        (layer.kv_bytes_per_pos > 0 &&
+         (in.gpu_kv_positions != at_load.kv_device_positions || in.gpu_kv_positions <= context_pos)))
+      return {};
+  }
+  const double axis = double(context_pos) + 1;
+  if (resident_decode_graph_bucket_ >= 0) {
+    return time_.stage_ms_by_bucket_index(resident_decode_graph_bucket_, resident_decode_graph_stage_, axis,
+                                          baked_->resident_decode_graph->scope.cpu_threads, 1, context_pos,
+                                          context_pos, /*collect_basis=*/false);
+  }
+  return time_.stage_ms(baked_->resident_decode_graph->scope, axis, 1, context_pos, /*collect_basis=*/false);
+}
+
+void PassPricer::refresh_resident_decode_graph_cache() {
+  resident_decode_graph_stage_ = {};
+  resident_decode_graph_bucket_ = -1;
+  if (!baked_ || !baked_->resident_decode_graph || time_.kind() != BatchKind::single) return;
+  const auto& scope = baked_->resident_decode_graph->scope;
+  resident_decode_graph_stage_.device = scope.device;
+  resident_decode_graph_stage_.precision = scope.precision;
+  resident_decode_graph_stage_.kernel = scope.kernel;
+  resident_decode_graph_stage_.dims = scope.dims;
+  resident_decode_graph_bucket_ = time_.resolve_stage_bucket_index(resident_decode_graph_stage_, scope.cpu_threads);
+}
+
 void PassPricer::init_from(const BakedState& baked, const SpeedTable& speed, BatchKind kind) {
   residency_valid_ = baked.validate_expert_residency(&residency_validation_err_);
   filtered_speed_ = speed;
@@ -322,6 +367,7 @@ void PassPricer::init_from(const BakedState& baked, const SpeedTable& speed, Bat
   for (size_t l = 0; l < baked.layer_static.size(); ++l) {
     touch_.set_layer(int(l), baked.layer_static[l].experts, baked.layer_static[l].top_k);
   }
+  refresh_resident_decode_graph_cache();
 }
 
 PassPricer::PassPricer(const BakedState& baked, const SpeedTable& speed, BatchKind kind, LayerWorkFn layer_work,
@@ -348,6 +394,8 @@ PassPricer::PassPricer(const PassPricer& o)
     : baked_(o.baked_),
       filtered_speed_(o.filtered_speed_),
       time_(filtered_speed_, o.time_.kind()),
+      resident_decode_graph_stage_(o.resident_decode_graph_stage_),
+      resident_decode_graph_bucket_(o.resident_decode_graph_bucket_),
       series_index_(o.series_index_),
       context_breakpoints_(o.context_breakpoints_),
       layer_work_(o.layer_work_),
@@ -365,6 +413,8 @@ PassPricer& PassPricer::operator=(const PassPricer& o) {
   baked_ = o.baked_;
   filtered_speed_ = o.filtered_speed_;
   time_ = TimeSource(filtered_speed_, o.time_.kind());
+  resident_decode_graph_stage_ = o.resident_decode_graph_stage_;
+  resident_decode_graph_bucket_ = o.resident_decode_graph_bucket_;
   series_index_ = o.series_index_;
   context_breakpoints_ = o.context_breakpoints_;
   layer_work_ = o.layer_work_;
@@ -383,6 +433,8 @@ PassPricer::PassPricer(PassPricer&& o) noexcept
     : baked_(o.baked_),
       filtered_speed_(std::move(o.filtered_speed_)),
       time_(filtered_speed_, o.time_.kind()),
+      resident_decode_graph_stage_(std::move(o.resident_decode_graph_stage_)),
+      resident_decode_graph_bucket_(o.resident_decode_graph_bucket_),
       series_index_(std::move(o.series_index_)),
       context_breakpoints_(std::move(o.context_breakpoints_)),
       layer_work_(std::move(o.layer_work_)),
@@ -400,6 +452,8 @@ PassPricer& PassPricer::operator=(PassPricer&& o) noexcept {
   baked_ = o.baked_;
   filtered_speed_ = std::move(o.filtered_speed_);
   time_ = TimeSource(filtered_speed_, o.time_.kind());
+  resident_decode_graph_stage_ = std::move(o.resident_decode_graph_stage_);
+  resident_decode_graph_bucket_ = o.resident_decode_graph_bucket_;
   series_index_ = std::move(o.series_index_);
   context_breakpoints_ = std::move(o.context_breakpoints_);
   layer_work_ = std::move(o.layer_work_);

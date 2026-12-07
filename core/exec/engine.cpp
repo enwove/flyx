@@ -7056,7 +7056,8 @@ exec::PlanPricesManager::PickUnitResult Engine::pick_step4_unit_plan(const plan:
                                                                      int draft_tokens,
                                                                      const plan::SplitInput* split_input,
                                                                      exec::UnitTraceRecord* deferred_trace_out,
-                                                                     bool trace_success) const {
+                                                                     bool trace_success,
+                                                                     bool plain_decode_graph) const {
   if (!step4_prices_mgr_) {
     exec::PlanPricesManager::PickUnitResult res;
     res.picked = plan::PickedPlan{nullptr, plan::NoPlanReason::no_table};
@@ -7074,7 +7075,7 @@ exec::PlanPricesManager::PickUnitResult Engine::pick_step4_unit_plan(const plan:
     prefill_split.isolate_last_pass = pass_layers;
   }
   const auto res = split_input ? step4_prices_mgr_->lookup_unit(key, prefill_split, scratch)
-                               : step4_prices_mgr_->lookup_unit(key, scratch, decode_round);
+                               : step4_prices_mgr_->lookup_unit(key, scratch, decode_round, plain_decode_graph);
   const bool trace_on = step4_plan_trace_ && step4_plan_trace_->enabled();
   if (res.picked.no_plan != plan::NoPlanReason::none) {
     const char* why = plan::no_plan_reason_name(res.picked.no_plan);
@@ -7136,6 +7137,7 @@ exec::PlanPricesManager::PickUnitResult Engine::pick_step4_unit_plan(const plan:
     } else {
       trace_split.rules = res.prices->baked.split_rules;
       trace_split.decode_round = decode_round;
+      trace_split.plain_decode_graph = plain_decode_graph;
     }
     step4_trace_unit_pick(res, key, trace_split, scratch, rec);
     if (deferred_trace_out) {
@@ -7179,6 +7181,7 @@ void Engine::step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult
     ce.ok = ev.ok;
     ce.pruned = ev.pruned;
     ce.feasible_unpriced = ev.feasible_unpriced;
+    ce.measured_decode_graph = ev.measured_decode_graph;
     ce.lower_bound_ms = ev.lower_bound_ms;
     ce.total_ms = ev.total_ms;
     ce.move_out_ms = ev.move_out_ms;
@@ -7230,7 +7233,14 @@ void Engine::step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult
       }
     }
   };
-  if (rec.split_runs.size() == 1 && rec.split_runs.front().count == 1) {
+  const auto graph = std::find_if(scratch.evaluated.begin(), scratch.evaluated.end(), [&](const auto& ev) {
+    return ev.candidate_index == scratch.picked_candidate_index && ev.measured_decode_graph;
+  });
+  if (graph != scratch.evaluated.end()) {
+    rec.priced_pass_ms_list.push_back(graph->pass_ms);
+    rec.priced_decode_graph_ms = graph->pass_ms;
+    rec.priced_whole_graph = true;
+  } else if (rec.split_runs.size() == 1 && rec.split_runs.front().count == 1) {
     // The chosen unit's pass price already describes this entire pass.
     rec.priced_pass_ms_list.push_back(rec.priced_pass_ms);
     const auto& run = rec.split_runs.front();
@@ -10966,6 +10976,19 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         if (pass_layers.tied) head.shared_residency_layer = 0;
         const bool embed_device = placement.block_min_ms != 0;
         const bool head_device = placement.block_max_ms != 0;
+        const bool weights_resident = std::all_of(runtime_baked.residency.begin(), runtime_baked.residency.end(),
+                                                   [](const auto& lr) { return lr.dense_on_device; });
+        const bool dense = std::none_of(runtime_baked.layer_static.begin(), runtime_baked.layer_static.end(),
+                                        [](const auto& layer) { return layer.experts > 0; });
+        if (weights_resident && dense && head_device && !pass_layers.tied && real_loaded_size.host_mapped == 0 &&
+            real_loaded_size.copies == 0 && real_loaded_size.strata_from >= loaded_layout.max_ctx) {
+          interfaces::LayerDims dims;
+          dims.weight_storage_block = pass_layers.head_block;
+          runtime_baked.resident_decode_graph = plan::BakedState::ResidentDecodeGraph{
+              {embed_device ? "decode_graph_device_embed" : "decode_graph_host_embed", dims,
+               interfaces::WorkStage::Device::gpu, req.dtypes.kv},
+              embed_device};
+        }
         runtime_baked.layer_static.insert(runtime_baked.layer_static.begin(), embed);
         runtime_baked.layer_static.push_back(head);
         runtime_baked.residency.insert(runtime_baked.residency.begin(), {embed_device, 0, 0});

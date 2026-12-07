@@ -191,7 +191,7 @@ class PlanPricesManager {
   PickUnitResult lookup_unit(const plan::WorkKey& key, const plan::SplitInput& split_input,
                              plan::PickScratch& scratch) const noexcept;
   PickUnitResult lookup_unit(const plan::WorkKey& key, plan::PickScratch& scratch,
-                             bool decode_round = false) const noexcept;
+                             bool decode_round = false, bool plain_decode_graph = false) const noexcept;
 
   // Shared helper building both single and fused_decode PlanPrices via CandidateSource + PlanPrices::build
   // with explicit start_residency = end_residency = r0_residency.

@@ -2182,6 +2182,26 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
       continue;
     }
 
+    if (split_input.decode_round && split_input.plain_decode_graph && r_rows == 1) {
+      const QuotedCandidate* qc =
+          prices.has_quoted_candidates ? &prices.candidates[size_t(mc.canonical_index)] : nullptr;
+      const StageBound graph = pricer.resident_decode_graph_time(mc.plan, c_pos, qc, mc.layer_inputs);
+      if (graph.ok) {
+        ++scratch.op_count;
+        ev.ok = true;
+        ev.measured_decode_graph = true;
+        ev.pass_ms = graph.ms;
+        ev.total_ms = mc.move_total_ms + graph.ms;
+        ev.noise_ms = mc.move_noise_ms + graph.noise_ms;
+        if (ev.total_ms < best_ms - 1e-15) {
+          best_ms = ev.total_ms;
+          best_merged_idx = int(mi);
+        }
+        scratch.evaluated.push_back(std::move(ev));
+        continue;
+      }
+    }
+
     // Fast path: 1-pass decode hot scalar profile.
     const bool single_pass_fits =
         simple_single_pass_shape && eff_w >= r_rows &&
@@ -2724,8 +2744,9 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
   // or materialize the 1-pass SplitRun cheaply without allocating!).
   const int win_eff_w = effective_width(win.plan->rows_per_pass, split_input.rules);
   const bool win_single_pass =
-      simple_single_pass_shape && win_eff_w >= r_rows &&
-      (rule_align <= 1 || align_rem >= win_eff_w || align_rem + r_rows <= win_eff_w);
+      win.measured_decode_graph ||
+      (simple_single_pass_shape && win_eff_w >= r_rows &&
+       (rule_align <= 1 || align_rem >= win_eff_w || align_rem + r_rows <= win_eff_w));
   if (win_single_pass) {
     scratch.winner_split.runs.push_back(SplitRun{c_pos, r_rows, 1, 0, WorkPhase::decode,
                                                  (r_rows == win_eff_w), {}});
