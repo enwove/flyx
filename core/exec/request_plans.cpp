@@ -2047,9 +2047,21 @@ plan::MemoryTable::ObservedCandidateSizing Engine::new_planner_observe_post_open
                             std::optional<flyx_seq_size>* out_seq,
                             std::optional<uint64_t>* out_ws) {
     flyx_seq_layout q_layout = rq.layout;
-    q_layout.n_device_positions = int32_t(rq.device_positions_per_cache.size());
-    q_layout.device_positions_per_cache =
-        rq.device_positions_per_cache.empty() ? nullptr : rq.device_positions_per_cache.data();
+    if (q_layout.max_ctx > 0 && q_layout.device_positions >= q_layout.max_ctx) {
+      q_layout.device_positions = INT32_MAX;
+    }
+    std::vector<int32_t> eff_dev_pos;
+    if (!rq.device_positions_per_cache.empty()) {
+      eff_dev_pos.reserve(rq.device_positions_per_cache.size());
+      for (int32_t dp : rq.device_positions_per_cache) {
+        eff_dev_pos.push_back((q_layout.max_ctx > 0 && dp >= q_layout.max_ctx) ? INT32_MAX : dp);
+      }
+      q_layout.n_device_positions = int32_t(eff_dev_pos.size());
+      q_layout.device_positions_per_cache = eff_dev_pos.data();
+    } else {
+      q_layout.n_device_positions = 0;
+      q_layout.device_positions_per_cache = nullptr;
+    }
     q_layout.n_copy_host = int32_t(rq.copy_host_per_cache.size());
     q_layout.copy_host_per_cache =
         rq.copy_host_per_cache.empty() ? nullptr : rq.copy_host_per_cache.data();
@@ -2174,6 +2186,14 @@ plan::MemoryTable::ObservedCandidateSizing Engine::new_planner_observe_post_open
     prior_rq.current_candidate_id = std::nullopt;
     prior_rq.source_layout = std::nullopt;
     prior_rq.layer_residency = new_planner_.layer_residency;
+    if (prior_experts.has_value()) {
+      for (size_t l = 0; l < prior_rq.layer_residency.size(); ++l) {
+        if (l < new_planner_.layer_meta.size() && new_planner_.layer_meta[l].n_experts > 0) {
+          prior_rq.layer_residency[l].resident_experts =
+              std::clamp(*prior_experts, 0, new_planner_.layer_meta[l].n_experts);
+        }
+      }
+    }
     // item:373: When source_layout is explicitly set with (0, nullptr), keep scalar broadcast;
     // only fall back to new_planner_.kv_{dev_pos,copy_host} when source_layout itself is absent.
     if (q.source_layout.has_value()) {

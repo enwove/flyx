@@ -29,6 +29,7 @@
 #include "core/exec/budget.h"
 #include "core/exec/generation.h"
 #include "core/exec/plans.h"
+#include "core/exec/post_open_quotes.h"
 #include "core/interfaces/atomic_file.h"
 #include "core/interfaces/options.h"
 #include "core/modelfile/load_reads.h"
@@ -9010,7 +9011,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     if (err) *err = r;
     return false;
   }
-  if (new_planner_speed_.measured_block_ms.empty() &&
+  if (!flyx_backend_has_startup_probe(api_) && new_planner_speed_.measured_block_ms.empty() &&
       new_planner_speed_.measurement_series.empty()) {
     const std::string r = fit_refusal_reason(
         "unmeasured_scope",
@@ -9867,14 +9868,20 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     }
     flyx_seq_layout opened_layout{};
     opened_layout.max_ctx = winner.max_ctx;
-    opened_layout.device_positions = winner.device_positions;
+    opened_layout.device_positions =
+        winner.device_positions >= winner.max_ctx ? INT32_MAX : winner.device_positions;
     opened_layout.method = tiers.method;
     opened_layout.method_arg = tiers.method_arg;
     opened_layout.copy_host = winner.hosted_copies;
     opened_layout.strata_from = winner.kv_full_precision_rows;
+    std::vector<int32_t> opened_dev_pos;
     if (!winner.device_positions_per_cache.empty()) {
-      opened_layout.n_device_positions = int32_t(winner.device_positions_per_cache.size());
-      opened_layout.device_positions_per_cache = winner.device_positions_per_cache.data();
+      opened_dev_pos.reserve(winner.device_positions_per_cache.size());
+      for (int32_t dp : winner.device_positions_per_cache) {
+        opened_dev_pos.push_back(dp >= winner.max_ctx ? INT32_MAX : dp);
+      }
+      opened_layout.n_device_positions = int32_t(opened_dev_pos.size());
+      opened_layout.device_positions_per_cache = opened_dev_pos.data();
     }
     if (!winner.copy_host_per_cache.empty()) {
       opened_layout.n_copy_host = int32_t(winner.copy_host_per_cache.size());
@@ -10483,7 +10490,82 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     std::vector<plan::QuotedCandidate> quoted_all;
     std::string enum_err;
     if (new_planner_.table) {
+      exec::PostOpenQuoteGrid qgrid;
+      qgrid.gpu_layers = new_planner_.gpu_layers;
+      qgrid.r0_experts = new_planner_.active.placement.experts_per_layer;
+      qgrid.shared_row_buffers = runtime_baked.shared_row_buffers;
+      qgrid.committed_sessions = session_limit > 0 ? session_limit : 1;
+      qgrid.start_candidate_id = r0_cand_id;
+      qgrid.end_candidate_id = r0_cand_id;
+      qgrid.end_order = new_planner_.active.placement.order;
+      qgrid.end_cold_path = new_planner_.active.placement.cold_path;
+      qgrid.layout = new_planner_.current_layout;
+      qgrid.device_positions_per_cache = new_planner_.kv_dev_pos;
+      qgrid.copy_host_per_cache = new_planner_.kv_copy_host;
+      qgrid.kv_full_precision_rows = new_planner_.current_layout.strata_from;
+      qgrid.r0_layer_residency = new_planner_.layer_residency;
+      qgrid.layer_expert_counts.reserve(new_planner_.layer_meta.size());
+      for (const auto& lm : new_planner_.layer_meta) qgrid.layer_expert_counts.push_back(lm.n_experts);
+
+      const int eff_align = std::max(1, prefill_align_);
+      const int max_backend_rows = backend_max_prefill_rows();
+      const int engine_max_rows = plan::new_planner_max_prefill_rows(
+          max_backend_rows > 0 ? max_backend_rows : 4096, std::max(1, opt_.max_ctx), eff_align, eff_align);
+      if (opt_.prefill_chunk > 0) {
+        qgrid.legal_widths = {opt_.prefill_chunk};
+      } else {
+        qgrid.legal_widths = plan::MemoryTable::legal_widths(eff_align, eff_align, std::max(eff_align, engine_max_rows));
+        if (std::find(qgrid.legal_widths.begin(), qgrid.legal_widths.end(), runtime_baked.shared_row_buffers) ==
+            qgrid.legal_widths.end()) {
+          qgrid.legal_widths.push_back(runtime_baked.shared_row_buffers);
+        }
+      }
+      if (max_experts > 0 && qgrid.r0_experts > 0 && opt_.gpu_experts < 0) {
+        qgrid.expert_grid = {0, qgrid.r0_experts / 4, qgrid.r0_experts / 2, (3 * qgrid.r0_experts) / 4,
+                             qgrid.r0_experts};
+      } else {
+        qgrid.expert_grid = {qgrid.r0_experts};
+      }
+      if (max_experts > 0) {
+        qgrid.cold_paths = {interfaces::ColdExpertPath::gpu_reads_ram, interfaces::ColdExpertPath::gpu_and_cpu,
+                            interfaces::ColdExpertPath::cpu};
+      } else {
+        qgrid.cold_paths = {new_planner_.active.placement.cold_path};
+      }
+      qgrid.orders = {interfaces::PrefillOrder::pass_by_pass, interfaces::PrefillOrder::layer_by_layer};
+      const uint64_t r0_ws = (new_planner_.last_verified_memory && new_planner_.last_verified_memory->workspace > 0)
+                                 ? new_planner_.last_verified_memory->workspace
+                                 : workspace_at(runtime_baked.shared_row_buffers);
+      qgrid.observe_sizing = [this, r0_ws](const plan::QuoteRequest& qr, const plan::MemoryTable::SizingInputs& si,
+                                           int prior_e, int prior_w) {
+        const uint64_t p_ws = (prior_w == prefill_chunk_) ? r0_ws : workspace_at(prior_w);
+        return new_planner_observe_post_open_sizing(qr, si, new_planner_.gpu_layers, prior_e, p_ws);
+      };
+      qgrid.loan_return_bytes = [this](int loan_e) -> uint64_t {
+        uint64_t sum = 0;
+        for (const auto& en : new_planner_.entries) {
+          if (en.kind != plan::MemoryEntry::Kind::moe_expert) continue;
+          const int home_cap = (en.layer >= 0 && size_t(en.layer) < new_planner_.layer_residency.size())
+                                   ? new_planner_.layer_residency[size_t(en.layer)].resident_experts
+                                   : new_planner_.active.placement.experts_per_layer;
+          if (en.expert >= loan_e && en.expert < home_cap && sum <= UINT64_MAX - en.bytes) {
+            sum += en.bytes;
+          }
+        }
+        return sum;
+      };
+      const auto post_snap = new_planner_live_available(has_device_budget);
+      const exec::PostOpenQuoteReport qrep = exec::issue_post_open_quotes(*new_planner_.table, qgrid, post_snap);
+      if (opt_.verbose) {
+        log::info("flyx: post-open quotes: stay=%d (refused=%d) loan_out=%d loan_ret=%d (refused=%d)",
+                  qrep.stay_quoted, qrep.stay_refused, qrep.loan_outward_quoted, qrep.loan_return_quoted,
+                  qrep.loan_refused);
+      }
       quoted_all = plan::CandidateSource::enumerate(runtime_baked, *new_planner_.table, &enum_err);
+      if (quoted_all.empty() && !enum_err.empty()) {
+        log::warn("flyx: CandidateSource::enumerate returned 0 candidates: %s (first quote refusal: %s)",
+                  enum_err.c_str(), qrep.first_refusal.c_str());
+      }
     }
     std::vector<plan::OffloadPlan> cand_plans;
     int w_max = std::max(1, prefill_chunk_);
@@ -10563,12 +10645,20 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       for (int32_t bi = 0; bi < mdesc.n_blocks; ++bi) {
         const auto& b = mdesc.blocks[bi];
         if (k.rfind("cuda_gdn_", 0) == 0 && b.kind == FLYX_BLOCK_GDN) {
-          if (b.gdn.nk == d.gdn_nk && b.gdn.dv == d.gdn_dv) return int(bi);
+          if ((d.gdn_nk <= 0 || b.gdn.nk == d.gdn_nk) && (d.gdn_dv <= 0 || b.gdn.dv == d.gdn_dv)) return int(bi);
         } else if ((k.rfind("cuda_attn_", 0) == 0 || k.rfind("cuda_qsa_", 0) == 0) &&
                    (b.kind == FLYX_BLOCK_ATTN || b.kind == FLYX_BLOCK_REL_ATTN)) {
           const bool want_qsa = (d.qsa_keep > 0 && d.qsa_group > 0);
-          const bool has_qsa = (b.kind == FLYX_BLOCK_ATTN && b.attn.index_state >= 0);
-          if (want_qsa == has_qsa) return int(bi);
+          if (b.kind == FLYX_BLOCK_ATTN) {
+            const bool has_qsa = (b.attn.has_indexer != 0);
+            if (want_qsa == has_qsa && (d.n_heads <= 0 || b.attn.n_heads == d.n_heads) &&
+                b.attn.window == d.sliding_window) {
+              return int(bi);
+            }
+          } else if (!want_qsa && (d.n_heads <= 0 || b.rel_attn.n_heads == d.n_heads) &&
+                     b.rel_attn.window == d.sliding_window) {
+            return int(bi);
+          }
         } else if (k.rfind("cuda_moe_", 0) == 0 && b.kind == FLYX_BLOCK_MOE) {
           if (b.moe.n_experts == d.n_experts && b.moe.inter == d.expert_inter) return int(bi);
         } else if (k == "cuda_ffn" && b.kind == FLYX_BLOCK_MLP) {
