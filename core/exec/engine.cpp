@@ -7655,11 +7655,15 @@ flyx_open_options Engine::new_planner_build_open_opts(int gpu_layers, int gpu_ex
       if (!combined.empty()) combined += ',';
       combined += kv_opt;
     };
-    if (cold_path == interfaces::ColdExpertPath::cpu) {
+    const std::string req_ep = interfaces::backend_opt_get(clean_backend_opts, "expert_path");
+    const std::string req_eh = interfaces::backend_opt_get(clean_backend_opts, "expert_hybrid");
+    if (req_ep == "exact") {
+      // Preserve expert_path=exact so the backend resolves hybrid vs mapped from round kernels.
+    } else if (cold_path == interfaces::ColdExpertPath::cpu) {
       append_opt("expert_path=cpu");
     } else if (cold_path == interfaces::ColdExpertPath::gpu_and_cpu) {
       append_opt("expert_path=mapped");
-      append_opt("expert_hybrid=1");
+      if (req_eh.empty() || req_eh == "0") append_opt("expert_hybrid=1");
     } else {
       append_opt("expert_path=mapped");
       append_opt("expert_hybrid=0");
@@ -9057,6 +9061,72 @@ uint64_t total_model_weight_bytes(const flyx_model_desc& d) {
   }
   return total;
 }
+
+struct ColdPathOptionResolution {
+  std::optional<interfaces::ColdExpertPath> forced_path;
+  bool is_exact = false;
+  bool from_option = false;  // true -> "option", false -> "pick"
+};
+
+ColdPathOptionResolution resolve_new_planner_cold_path_option(const std::string& backend_opts) {
+  ColdPathOptionResolution res;
+  const std::string path = interfaces::backend_opt_get(backend_opts, "expert_path");
+  const std::string hybrid = interfaces::backend_opt_get(backend_opts, "expert_hybrid");
+  const std::string direct = interfaces::backend_opt_get(backend_opts, "expert_direct");
+  auto parse_int_flag = [](const std::string& s, int* out) -> bool {
+    if (s.empty()) return false;
+    int v = 0;
+    const auto r = std::from_chars(s.data(), s.data() + s.size(), v);
+    if (r.ec != std::errc{} || r.ptr != s.data() + s.size()) return false;
+    *out = v;
+    return true;
+  };
+  if (!path.empty() && path != "auto") {
+    res.from_option = true;
+    if (path == "cpu") {
+      res.forced_path = interfaces::ColdExpertPath::cpu;
+      return res;
+    }
+    if (path == "hybrid") {
+      res.forced_path = interfaces::ColdExpertPath::gpu_and_cpu;
+      return res;
+    }
+    if (path == "mapped") {
+      res.forced_path = interfaces::ColdExpertPath::gpu_reads_ram;
+      return res;
+    }
+    if (path == "exact") {
+      res.is_exact = true;
+      return res;
+    }
+  }
+  if (!direct.empty()) {
+    int dv = 1;
+    if (parse_int_flag(direct, &dv) && dv == 0) {
+      res.from_option = true;
+      res.forced_path = interfaces::ColdExpertPath::cpu;
+      return res;
+    }
+  }
+  if (!hybrid.empty()) {
+    int hv = 0;
+    if (parse_int_flag(hybrid, &hv)) {
+      res.from_option = true;
+      res.forced_path = (hv > 0) ? interfaces::ColdExpertPath::gpu_and_cpu
+                                 : interfaces::ColdExpertPath::gpu_reads_ram;
+      return res;
+    }
+  }
+  if (!direct.empty()) {
+    int dv = 1;
+    if (parse_int_flag(direct, &dv)) {
+      res.from_option = true;
+      res.forced_path = interfaces::ColdExpertPath::gpu_reads_ram;
+      return res;
+    }
+  }
+  return res;
+}
 }  // namespace
 
 bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces::ModelOptions& base_mo,
@@ -9065,6 +9135,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
                                    int dw_abi, int session_limit, bool requested_trees, std::string* err) {
   new_planner_ = {};
   deferred_return_fence_bytes_.store(0, std::memory_order_release);
+  const ColdPathOptionResolution cold_opt_res = resolve_new_planner_cold_path_option(clean_backend_opts);
   auto emit_trace_refusal = [&](const std::string& reason) {
     if (!opt_.plan_trace_path.empty()) {
       trace_append_line(opt_.plan_trace_path, plan::format_load_refusal_trace(reason));
@@ -9805,7 +9876,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       opts.max_rows = std::max(opts.base_rows, cap_rows);
     }
     opts.orders = {interfaces::PrefillOrder::pass_by_pass};
-    opts.paths = {interfaces::ColdExpertPath::gpu_reads_ram};
+    opts.paths = {cold_opt_res.forced_path.value_or(interfaces::ColdExpertPath::gpu_reads_ram)};
     target_req->defer_pricing_until_post_open = live_startup_probe;
     opts.kv_rows = {tiers.method == FLYX_KV_READ_ALL ? target_ctx : 0};
     opts.committed_sessions = session_limit > 0 ? session_limit : 1;
@@ -10209,10 +10280,14 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   prefill_chunk_ = out.winner.rows_per_pass;
   opt_.draft_trees = requested_trees || (!opt_.draft_trees_given && opt_.speculative &&
                                          model_->draft_trees_by_default() && tiers.method != FLYX_KV_STRATA);
+  interfaces::ColdExpertPath opened_cold_path =
+      (out.observed_after_open && out.observed_after_open->active_candidate)
+          ? out.observed_after_open->active_candidate->placement.cold_path
+          : out.winner.cold_path;
   {
     std::string lower_err;
     if (!lower_plans_explicit(api_, bm_, *model_, prefill_chunk_, opt_.width, opt_.lookup && opt_.speculative,
-                              opt_.draft_trees, out.winner.cold_path, out.winner.order, &plans_, &lower_err,
+                              opt_.draft_trees, opened_cold_path, out.winner.order, &plans_, &lower_err,
                               opt_.adaptive)) {
       req.teardown_open();
       emit_trace_refusal(lower_err);
@@ -10251,6 +10326,21 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         "unknown_room",
         "post-lower opened_placement reported unrecognized prefill_order=" +
             std::to_string(post_lower.prefill_order));
+    req.teardown_open();
+    emit_trace_refusal(r);
+    if (err) *err = r;
+    return false;
+  }
+  if (post_lower.cold_path == FLYX_OBSERVED_COLD_GPU_READS_RAM) {
+    opened_cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+  } else if (post_lower.cold_path == FLYX_OBSERVED_COLD_GPU_AND_CPU) {
+    opened_cold_path = interfaces::ColdExpertPath::gpu_and_cpu;
+  } else if (post_lower.cold_path == FLYX_OBSERVED_COLD_CPU) {
+    opened_cold_path = interfaces::ColdExpertPath::cpu;
+  } else {
+    const std::string r = fit_refusal_reason(
+        "unknown_room",
+        "post-lower opened_placement reported unrecognized cold_path=" + std::to_string(post_lower.cold_path));
     req.teardown_open();
     emit_trace_refusal(r);
     if (err) *err = r;
@@ -10384,6 +10474,15 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
                                                           post_lower.gpu_experts_per_layer, o.model_device_weights,
                                                           o.model_device_workspace, o.applied_quote_id,
                                                           post_lower.placement_epoch));
+    exec::LoadCapabilityTraceRecord cap_rec;
+    cap_rec.layer_by_layer_offered = false;
+    cap_rec.layer_by_layer_not_offered_reason =
+        "layer_by_layer is not offered in the first run because the backend refuses layer-major on GDN, "
+        "sliding-window, all-resident, and temporary loan plans, and split_passes group modeling is deferred "
+        "until after first run";
+    cap_rec.opened_cold_path = opened_cold_path;
+    cap_rec.opened_cold_path_source = cold_opt_res.from_option ? "option" : "pick";
+    trace_append_line(opt_.plan_trace_path, exec::format_load_capability_trace(cap_rec));
   }
 
   drafter_.clear();
@@ -10543,6 +10642,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   }
   if (out.observed_after_open && out.observed_after_open->active_candidate) {
     new_planner_.active = *out.observed_after_open->active_candidate;
+    new_planner_.active.placement.cold_path = opened_cold_path;
     new_planner_.gpu_layers = out.observed_after_open->observed_gpu_layers >= 0
                                   ? out.observed_after_open->observed_gpu_layers
                                   : out.winner.gpu_layers;
@@ -10554,7 +10654,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     new_planner_.active.device_bytes = have_post_lower_mi ? post_lower_mi.weights : out.winner.device_bytes;
     new_planner_.active.placement.experts_per_layer = out.winner.gpu_experts_per_layer;
     new_planner_.active.placement.rows_per_pass = out.winner.rows_per_pass;
-    new_planner_.active.placement.cold_path = out.winner.cold_path;
+    new_planner_.active.placement.cold_path = opened_cold_path;
     new_planner_.active.placement.order = out.winner.order;
     new_planner_.active.placement.own_row_buffers =
         out.picked_plan ? out.picked_plan->own_row_buffers : false;
@@ -10723,21 +10823,13 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       } else {
         qgrid.expert_grid = {qgrid.r0_experts};
       }
-      if (max_experts > 0) {
-        qgrid.cold_paths = {interfaces::ColdExpertPath::gpu_reads_ram, interfaces::ColdExpertPath::gpu_and_cpu,
-                            interfaces::ColdExpertPath::cpu};
-      } else {
-        qgrid.cold_paths = {new_planner_.active.placement.cold_path};
-      }
-      const bool any_offloaded_weights =
-          (new_planner_.gpu_layers < n_layers) ||
-          (max_experts > 0 && (qgrid.r0_experts < max_experts || qgrid.expert_grid.size() > 1));
-      if ((any_offloaded_weights && eff_align <= 1) ||
-          new_planner_.active.placement.order == interfaces::PrefillOrder::layer_by_layer) {
-        qgrid.orders = {interfaces::PrefillOrder::pass_by_pass, interfaces::PrefillOrder::layer_by_layer};
-      } else {
-        qgrid.orders = {interfaces::PrefillOrder::pass_by_pass};
-      }
+      // Option A (first run): only quote the exact cold_path the loaded backend opened with
+      // (backends/cuda/regions/plan.cpp enforces 1-to-1 equality with opened m->offload).
+      qgrid.cold_paths = {new_planner_.active.placement.cold_path};
+      // First run: only pass_by_pass is executable across models (backend refuses layer_by_layer
+      // on GDN / sliding-window / all-resident / temporary loans, and split_passes group modeling
+      // is deferred until after first run).
+      qgrid.orders = {interfaces::PrefillOrder::pass_by_pass};
       const uint64_t r0_ws = (new_planner_.last_verified_memory && new_planner_.last_verified_memory->workspace > 0)
                                  ? new_planner_.last_verified_memory->workspace
                                  : workspace_at(runtime_baked.shared_row_buffers);
@@ -10767,18 +10859,12 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
                   qrep.loan_return_quoted, qrep.loan_refused);
       }
       quoted_all = plan::CandidateSource::enumerate(runtime_baked, *new_planner_.table, &enum_err);
-      // Drop layer_by_layer candidates that the backend cannot lower: temporary plans
-      // (own_row_buffers=true) and fully resident placements (nothing staged to share across sub-passes).
+      // Never retain candidates the loaded backend cannot execute: pass_by_pass and the opened cold_path only.
       quoted_all.erase(
           std::remove_if(quoted_all.begin(), quoted_all.end(),
                          [&](const plan::QuotedCandidate& qc) {
-                           if (qc.plan.order != interfaces::PrefillOrder::layer_by_layer) return false;
-                           if (qc.plan.own_row_buffers) return true;
-                           if (eff_align > 1) return true;
-                           const bool all_resident =
-                               (new_planner_.gpu_layers >= n_layers) &&
-                               (max_experts == 0 || qc.plan.experts_per_layer >= max_experts);
-                           return all_resident;
+                           return qc.plan.order != interfaces::PrefillOrder::pass_by_pass ||
+                                  qc.plan.cold_path != new_planner_.active.placement.cold_path;
                          }),
           quoted_all.end());
       if (quoted_all.empty() && !enum_err.empty()) {

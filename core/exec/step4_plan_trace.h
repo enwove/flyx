@@ -37,6 +37,13 @@ struct StartupTraceRecord {
   std::vector<std::string> scopes_skipped_for_vram;
 };
 
+struct LoadCapabilityTraceRecord {
+  bool layer_by_layer_offered = false;
+  std::string layer_by_layer_not_offered_reason;
+  interfaces::ColdExpertPath opened_cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+  std::string opened_cold_path_source;  // "option" | "pick"
+};
+
 struct PricesTelemetryTraceRecord {
   uint64_t build_generation = 0;
   std::string reason;
@@ -157,6 +164,7 @@ struct UnitTraceRecord {
 void populate_assumed_values(const plan::PlanPrices& prices, UnitTraceRecord& rec);
 
 std::string format_startup_trace(const StartupTraceRecord& rec);
+std::string format_load_capability_trace(const LoadCapabilityTraceRecord& rec);
 std::string format_speed_series_trace(const SpeedSeriesTraceRecord& rec);
 std::string format_prices_telemetry_trace(const PricesTelemetryTraceRecord& rec);
 std::string format_unit_trace(const UnitTraceRecord& rec, const plan::PlanPrices* prices = nullptr);
@@ -178,6 +186,7 @@ class PlanTraceWriter {
   uint64_t lines_written() const noexcept { return lines_written_.load(std::memory_order_relaxed); }
 
   void write_startup(const StartupTraceRecord& rec);
+  void write_load_capability(const LoadCapabilityTraceRecord& rec);
   void write_speed_series(const SpeedSeriesTraceRecord& rec);
   void write_prices_built(const plan::PlanPrices& prices, double build_ms);
   void write_prices_telemetry(const PricesTelemetryTraceRecord& rec);

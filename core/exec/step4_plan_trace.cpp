@@ -68,6 +68,19 @@ std::string format_startup_trace(const StartupTraceRecord& rec) {
   return os.str();
 }
 
+std::string format_load_capability_trace(const LoadCapabilityTraceRecord& rec) {
+  std::ostringstream os;
+  os << "{\"type\":\"load_capabilities\""
+     << ",\"layer_by_layer_offered\":" << (rec.layer_by_layer_offered ? "true" : "false")
+     << ",\"layer_by_layer_not_offered_reason\":";
+  append_json_escaped(os, rec.layer_by_layer_not_offered_reason);
+  os << ",\"opened_cold_path\":\"" << cold_path_name(rec.opened_cold_path) << '"'
+     << ",\"opened_cold_path_source\":";
+  append_json_escaped(os, rec.opened_cold_path_source.empty() ? "pick" : rec.opened_cold_path_source);
+  os << '}';
+  return os.str();
+}
+
 std::string format_speed_series_trace(const SpeedSeriesTraceRecord& rec) {
   std::ostringstream os;
   os << std::setprecision(9);
@@ -430,6 +443,11 @@ void PlanTraceWriter::write_line(const std::string& json_line) {
 void PlanTraceWriter::write_startup(const StartupTraceRecord& rec) {
   if (!enabled()) return;
   write_line(format_startup_trace(rec));
+}
+
+void PlanTraceWriter::write_load_capability(const LoadCapabilityTraceRecord& rec) {
+  if (!enabled()) return;
+  write_line(format_load_capability_trace(rec));
 }
 
 void PlanTraceWriter::write_speed_series(const SpeedSeriesTraceRecord& rec) {
