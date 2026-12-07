@@ -1292,6 +1292,10 @@ class Engine {
   exec::StartupCacheIdentity step4_cache_id_;
   exec::RoundDistribution step4_round_dist_;
   std::vector<plan::OffloadPlan> step4_captured_graphs_;
+  // F1 warmup: skip first 2 replays per (placement,rows) before whole-graph samples.
+  std::map<std::pair<std::string,int>, int> decode_graph_warmups_;
+  // F2 warmup: skip first 2 sampled rounds per (layer,rows) before per-expert q_e/h_e.
+  std::map<std::pair<int,int>, int> per_expert_warmups_;
   mutable std::atomic<uint64_t> step4_next_unit_id_{1};
   mutable std::atomic<uint64_t> step4_next_gen_id_{1};
   struct Step4PrefillPlanKey {

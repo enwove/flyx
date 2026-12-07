@@ -133,6 +133,9 @@ std::string format_load_capability_trace(const LoadCapabilityTraceRecord& rec) {
   os << ",\"opened_cold_path\":\"" << cold_path_name(rec.opened_cold_path) << '"'
      << ",\"opened_cold_path_source\":";
   append_json_escaped(os, rec.opened_cold_path_source.empty() ? "pick" : rec.opened_cold_path_source);
+  os << ",\"kv_full_precision_rows\":" << rec.kv_full_precision_rows
+      << ",\"kv_full_precision_rows_source\":";
+  append_json_escaped(os, rec.kv_full_precision_rows_source.empty() ? "unset_exact_everywhere" : rec.kv_full_precision_rows_source);
   os << '}';
   return os.str();
 }

@@ -69,6 +69,8 @@ struct LoadCapabilityTraceRecord {
   std::string layer_by_layer_not_offered_reason;
   interfaces::ColdExpertPath opened_cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
   std::string opened_cold_path_source;  // "option" | "pick"
+  int kv_full_precision_rows = 0;
+  std::string kv_full_precision_rows_source;  // "flag" | "auto_fit_with_all_weights_resident" | "exact_everywhere" | "unset_exact_everywhere"
 };
 
 struct PricesTelemetryTraceRecord {

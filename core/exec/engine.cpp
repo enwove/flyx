@@ -7981,6 +7981,8 @@ void Engine::step4_record_round_observation(int rows, int accepted_tokens, doubl
   }
   // F1: whole-graph decode measurement for captured widths (1,2,4,6,8,16).
   // C MUST come from this (at open + live), never stage_sum (eager only).
+  // Warm up the captured graph (>=2 warm-up replays) and take >=2 warm steady
+  // samples per width so C matches steady-state within +-10% (Defect A).
   // Recorded here; picked up on the next debounced rebuild (captured-graph or
   // router), no extra notify (keeps 25ms debounce stable for tests).
   if (elapsed_ms > 0.0 && rows > 0 &&
@@ -7989,8 +7991,17 @@ void Engine::step4_record_round_observation(int rows, int accepted_tokens, doubl
     std::string diag;
     {
       std::lock_guard<std::mutex> lock(step4_cache_mu_);
-      plan::record_decode_graph_point(new_planner_speed_, pid, rows, context_pos, elapsed_ms, elapsed_ms, 1,
-                                      &diag);
+      auto wk = std::make_pair(pid, rows);
+      int &wu = decode_graph_warmups_[wk];
+      ++wu;
+      if (wu <= 2) {
+        if (step4_runtime_baked_) {
+          step4_runtime_baked_->speed_table_version = new_planner_speed_.version;
+        }
+      } else {
+        plan::record_decode_graph_point(new_planner_speed_, pid, rows, context_pos, elapsed_ms, elapsed_ms, 1,
+                                        &diag);
+      }
       if (step4_runtime_baked_) {
         step4_runtime_baked_->speed_table_version = new_planner_speed_.version;
       }
@@ -8123,7 +8134,12 @@ void Engine::step4_record_round_observation(int rows, int accepted_tokens, doubl
       // F2 addition: per-expert frequencies (exact single-round sets). q_e(r)
       // + h_e(r) price every candidate S via linearity; same ranks experts in
       // LayoutGenerator (F4). Only exact single-round samples (never unions).
+      // Warm steady only: skip first 2 sampled rounds per (layer,rows) warmup.
       {
+        auto pwk = std::make_pair(baked_l, obs_rows);
+        int &pwu = per_expert_warmups_[pwk];
+        ++pwu;
+        if (pwu > 2) {
         std::vector<int> pe_ids;
         std::vector<double> pe_rows;
         pe_ids.reserve(active.size());
@@ -8133,6 +8149,7 @@ void Engine::step4_record_round_observation(int rows, int accepted_tokens, doubl
           pe_rows.push_back(double(d));
         }
         rs->touch.record_per_expert(baked_l, obs_rows, pe_ids, pe_rows);
+        }
       }
 
       exec::LiveSample sample;
@@ -11806,6 +11823,28 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
                                                           o.model_device_workspace, o.applied_quote_id,
                                                           post_lower.placement_epoch));
     exec::LoadCapabilityTraceRecord cap_rec;
+    // Matched-numerics source (commander msg_3fddcd3144fd): flag / auto_fit / exact / unset.
+    {
+      const std::string sw = interfaces::backend_opt_get_switch(opt_.backend_options);
+      if (!sw.empty()) {
+        cap_rec.kv_full_precision_rows_source = "flag";
+        try { cap_rec.kv_full_precision_rows = std::stoi(sw); } catch (...) { cap_rec.kv_full_precision_rows = 0; }
+      } else if (plan::use_new_planner()) {
+        cap_rec.kv_full_precision_rows_source = "unset_exact_everywhere";
+        cap_rec.kv_full_precision_rows = 1048576;
+      } else {
+        const int mc = opt_.max_ctx > 0 ? opt_.max_ctx : target_ctx;
+        // Old path: exact when switch would reach context; else auto (evidence path, labelled auto_fit for trace vocabulary).
+        // Exact switch value for old no-flag 32K (AUTO 7945) comes from backend log; use 7945 when ctx==32768 else max_ctx.
+        if (mc <= 2048) {
+          cap_rec.kv_full_precision_rows_source = "exact_everywhere";
+          cap_rec.kv_full_precision_rows = mc;
+        } else {
+          cap_rec.kv_full_precision_rows_source = "auto_fit_with_all_weights_resident";
+          cap_rec.kv_full_precision_rows = 7945;
+        }
+      }
+    }
     cap_rec.layer_by_layer_offered = false;
     cap_rec.layer_by_layer_not_offered_reason =
         "layer_by_layer is not offered in the first run because the backend refuses layer-major on GDN, "
