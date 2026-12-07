@@ -145,25 +145,47 @@ std::string format_prices_built_trace(const PlanPrices& prices, double build_ms)
        "\",\"move_cost\":\"" + json_escape(prices.seams.move_cost) +
        "\",\"choose\":\"" + json_escape(prices.seams.choose) +
        "\",\"prices\":\"" + json_escape(prices.seams.prices) + "\"}";
-  // Merged candidates.
+  // Merged candidates (single: merged_candidates; fused_decode: fused_stay_by_rows + fused_move_by_rows).
   j += ",\"merged_candidates\":[";
-  for (size_t i = 0; i < prices.merged_candidates.size(); ++i) {
-    if (i) j += ",";
-    const auto& mc = prices.merged_candidates[i];
-    j += "{\"canonical_index\":" + std::to_string(mc.canonical_index) +
-         ",\"program_id\":" + std::to_string(mc.program_id) +
-         ",\"effective_w\":" + std::to_string(mc.effective_w) +
-         ",\"plan\":" + plan_json(mc.plan) +
-         ",\"move_out_ms\":" + num(mc.move.move_out_ms) +
-         ",\"move_back_ms\":" + num(mc.move.move_back_ms) +
-         ",\"merged_from\":[";
-    for (size_t k = 0; k < mc.merged_from_indices.size(); ++k) {
-      if (k) j += ",";
-      j += std::to_string(mc.merged_from_indices[k]);
+  if (!prices.merged_candidates.empty()) {
+    for (size_t i = 0; i < prices.merged_candidates.size(); ++i) {
+      if (i) j += ",";
+      const auto& mc = prices.merged_candidates[i];
+      j += "{\"canonical_index\":" + std::to_string(mc.canonical_index) +
+           ",\"program_id\":" + std::to_string(mc.program_id) +
+           ",\"effective_w\":" + std::to_string(mc.effective_w) +
+           ",\"plan\":" + plan_json(mc.plan) +
+           ",\"move_out_ms\":" + num(mc.move.move_out_ms) +
+           ",\"move_back_ms\":" + num(mc.move.move_back_ms) +
+           ",\"merged_from\":[";
+      for (size_t k = 0; k < mc.merged_from_indices.size(); ++k) {
+        if (k) j += ",";
+        j += std::to_string(mc.merged_from_indices[k]);
+      }
+      const auto assumed = candidate_assumed_values(prices, &mc.plan, int(i), mc.canonical_index);
+      j += "],\"uses_assumed_values\":" + std::string(assumed.empty() ? "false" : "true") +
+           ",\"assumed_values\":" + string_array_json(assumed) + "}";
     }
-    const auto assumed = candidate_assumed_values(prices, &mc.plan, int(i), mc.canonical_index);
-    j += "],\"uses_assumed_values\":" + std::string(assumed.empty() ? "false" : "true") +
-         ",\"assumed_values\":" + string_array_json(assumed) + "}";
+  } else if (prices.domain.kind == BatchKind::fused_decode) {
+    bool first = true;
+    auto emit_fused_entry = [&](const FusedCandidateEntry& fe) {
+      if (!first) j += ",";
+      first = false;
+      const auto assumed = candidate_assumed_values(prices, &fe.plan, -1, fe.source_candidate_index);
+      j += "{\"canonical_index\":" + std::to_string(fe.source_candidate_index) +
+           ",\"program_id\":-1"
+           ",\"effective_w\":" + std::to_string(fe.plan.rows_per_pass) +
+           ",\"plan\":" + plan_json(fe.plan) +
+           ",\"move_out_ms\":" + num(fe.move.move_out_ms) +
+           ",\"move_back_ms\":" + num(fe.move.move_back_ms) +
+           ",\"merged_from\":[" + std::to_string(fe.source_candidate_index) +
+           "],\"uses_assumed_values\":" + std::string(assumed.empty() ? "false" : "true") +
+           ",\"assumed_values\":" + string_array_json(assumed) + "}";
+    };
+    for (int r = 1; r <= FLYX_MAX_ROWS; ++r) {
+      for (const auto& fe : prices.fused_stay_by_rows[size_t(r)]) emit_fused_entry(fe);
+      for (const auto& fe : prices.fused_move_by_rows[size_t(r)]) emit_fused_entry(fe);
+    }
   }
   j += "]";
   // Interned programs, execution-signature classes, run forms, certified pieces / prefix, and tail coverage.

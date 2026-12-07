@@ -573,7 +573,9 @@ class Engine {
   // Strictly refuses (logs NoPlanReason, writes --plan-trace, returns null plan) — zero clamping, zero fallback.
   exec::PlanPricesManager::PickUnitResult pick_step4_unit_plan(const plan::WorkKey& key, plan::PickScratch& scratch,
                                                                uint64_t unit_id = 0, int draft_tokens = 0,
-                                                               const plan::SplitInput* split_input = nullptr) const;
+                                                               const plan::SplitInput* split_input = nullptr,
+                                                               exec::UnitTraceRecord* deferred_trace_out = nullptr) const;
+  void step4_write_unit_trace(const exec::UnitTraceRecord& rec) const;
   uint64_t step4_next_unit_id() const { return step4_next_unit_id_.fetch_add(1, std::memory_order_relaxed); }
   uint64_t step4_next_generation_id() const { return step4_next_gen_id_.fetch_add(1, std::memory_order_relaxed); }
   uint64_t step4_prices_generation() const;

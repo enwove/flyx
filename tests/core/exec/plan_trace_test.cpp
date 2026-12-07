@@ -606,10 +606,15 @@ void real_load_trace_success_and_off() {
     check(rebuilt_prices && !rebuilt_prices->baked.cached_graph_plans.empty(),
           "rebuilt PlanPrices records captured graph plans for 0.0 ms graph capture");
 
-    // Verify executed prefill pass widths match winner_split recorded in the unit trace.
+    // Verify executed prefill pass widths match winner_split recorded in the unit trace,
+    // AND verify Section 8 measured actual timings & per-pass outcomes are populated (Item 2).
     std::ifstream f(trace_split);
     std::vector<int> traced_pass_widths;
+    std::vector<int> traced_outcome_rows;
     bool saw_prefill_unit = false;
+    bool prefill_actual_ok = false;
+    bool saw_decode_unit = false;
+    bool decode_actual_ok = false;
     std::string line;
     while (std::getline(f, line)) {
       if (line.empty()) continue;
@@ -623,10 +628,48 @@ void real_load_trace_success_and_off() {
             for (int k = 0; k < c; ++k) traced_pass_widths.push_back(w);
           }
         }
+        if (j.contains("passes") && j["passes"].is_array()) {
+          for (const auto& po : j["passes"]) {
+            traced_outcome_rows.push_back(po.value("rows", 0));
+          }
+        }
+        const double act_pass = j["actual"].value("pass_ms", -1.0);
+        const double act_tot = j["actual"].value("total_ms", -1.0);
+        const bool priced_list_ok = j.contains("priced") && j["priced"].contains("passes_ms") &&
+                                    j["priced"]["passes_ms"].size() == traced_pass_widths.size();
+        prefill_actual_ok = (act_pass >= 0.0 && act_tot >= act_pass && priced_list_ok);
+      } else if (j.at("type") == "unit" && j.value("rows", 0) == 1 && j.value("hit", false)) {
+        saw_decode_unit = true;
+        const bool has_pass = j.contains("passes") && j["passes"].is_array() && j["passes"].size() == 1 &&
+                              j["passes"][0].value("backend_call", "") == "launch";
+        const double act_pass = j["actual"].value("pass_ms", -1.0);
+        const double act_tot = j["actual"].value("total_ms", -1.0);
+        decode_actual_ok = has_pass && act_pass >= 0.0 && act_tot >= act_pass;
       }
     }
     check(saw_prefill_unit && executed_pass_widths.size() >= 2 && executed_pass_widths == traced_pass_widths,
           "executed prefill pass widths match picked winner_split exactly");
+    check(traced_outcome_rows == executed_pass_widths && prefill_actual_ok,
+          "prefill unit trace records per-pass actual outcomes and priced passes_ms");
+    check(saw_decode_unit && decode_actual_ok,
+          "decode unit trace records actual round timing and launch pass outcome");
+
+    // Verify own_row_buffers=true temporary prefill plans are lowered fresh (not leaked in engine cache, Item 1).
+    {
+      plan::OffloadPlan temp_p;
+      temp_p.experts_per_layer = 0;
+      temp_p.rows_per_pass = 64;
+      temp_p.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+      temp_p.order = interfaces::PrefillOrder::pass_by_pass;
+      temp_p.own_row_buffers = true;
+      std::string low_err;
+      flyx_plan* h1 = e.step4_get_or_lower_prefill_plan(temp_p, 64, &low_err);
+      flyx_plan* h2 = e.step4_get_or_lower_prefill_plan(temp_p, 64, &low_err);
+      check(h1 != nullptr && h2 != nullptr && h1 != h2,
+            "own_row_buffers=true prefill plans are caller-owned temporary handles, never cached");
+      if (h1) e.api()->plan_free(h1);
+      if (h2) e.api()->plan_free(h2);
+    }
 
     // (8) Unpriceable runtime unit (exceeding measured rows domain / max_ctx) refuses cleanly with zero fallback.
     // Force a lookup past the built domain via pick_step4_unit_plan and verify refusal names reason.
@@ -638,7 +681,8 @@ void real_load_trace_success_and_off() {
 
   // (9) BatchCostModel / plan_batches under FLYX_USE_NEW_PLANNER (require_fused_plan_prices):
   //     - missing fused PlanPrices MUST refuse with NoPlanReason::no_table (never fall back to old batch_ms);
-  //     - attached fused PlanPrices MUST populate ScheduledBatch::picked_plan for every batch.
+  //     - attached fused PlanPrices MUST populate ScheduledBatch::picked_plan for every batch;
+  //     - format_prices_built_trace for fused_decode MUST serialize non-empty merged_candidates (Item 5).
   {
     BatchCostModel bcm;
     bcm.build({0}, {-1}, {1.0}, {}, {});
@@ -685,6 +729,19 @@ void real_load_trace_success_and_off() {
     const auto fused_prices = e.plan_prices_manager()->current_prices(plan::BatchKind::fused_decode);
     check(fused_prices && fused_prices->valid, "fused batch test: fused_decode PlanPrices published");
     if (fused_prices && fused_prices->valid) {
+      const json fj = json::parse(plan::format_prices_built_trace(*fused_prices, 1.25));
+      check(fj.at("kind") == "fused_decode" && fj.contains("merged_candidates") &&
+                fj["merged_candidates"].is_array() && fj["merged_candidates"].size() == size_t(FLYX_MAX_ROWS),
+            "prices_built(fused_decode) serializes all 1..FLYX_MAX_ROWS fused candidates (got " +
+                std::to_string(fj["merged_candidates"].size()) + ")");
+      bool all_valid_fused = true;
+      for (const auto& mc : fj["merged_candidates"]) {
+        if (mc["plan"].value("own_row_buffers", true) || mc["plan"].value("order", -1) != 0) {
+          all_valid_fused = false;
+        }
+      }
+      check(all_valid_fused, "all fused_decode candidates use own_row_buffers=false and pass_by_pass");
+
       bcm.attach_fused_plan_prices(fused_prices);
       refusal = plan::NoPlanReason::none;
       const auto batches = plan_batches(bcm, sessions, &bscratch, &refusal);
