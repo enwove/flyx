@@ -7616,6 +7616,28 @@ void Engine::step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult
       }
     }
   }
+  // Scenario B shared-bus summary (trace-gated): exact per-class bus bytes,
+  // shared queue vs compute finish, free budget and per-layer waits for the
+  // chosen plan's passes (Section 3). One rebuild + one schedule; the lookup
+  // path pays nothing with the trace off.
+  if (res.prices->lookup_pricer.has_value() && !rec.split_runs.empty()) {
+    const auto& pricer = *res.prices->lookup_pricer;
+    std::vector<plan::PassShape> bus_shapes;
+    bus_shapes.reserve(std::min<size_t>(rec.split_runs.size() * 2, 512));
+    for (const auto& run : rec.split_runs) {
+      for (int k = 0; k < run.count && bus_shapes.size() < 512; ++k) {
+        plan::PassShape ps;
+        ps.context_pos = int(run.start_context + int64_t(k) * int64_t(run.width));
+        ps.rows = run.width;
+        ps.phase = run.phase;
+        ps.group_id = run.group_id;
+        ps.session_kv = session_kv;
+        ps.emit_head = &run == &rec.split_runs.back() && k + 1 == run.count;
+        bus_shapes.push_back(std::move(ps));
+      }
+    }
+    rec.bus = plan::summarize_bus_price(pricer, rec.chosen_plan, bus_shapes, qc);
+  }
 }
 
 void Engine::step4_write_unit_trace(const exec::UnitTraceRecord& rec) const {
@@ -10034,6 +10056,30 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       return true;
     };
 
+    // Scenario B low-bit copy staging inputs (Section 3/7/9): the load's copy
+    // bit-width, the engine's configured refinement budget (commander Q1: the
+    // source is the kv_full_precision_rows family; pairs = min(most,
+    // least + recent) from backend opts with kv_storage defaults, one place to
+    // rewire), and the copy-ring geometry from explicit backend opts
+    // (defaults: whole copy, no slot edge, until the backend reports its ring).
+    const int scenb_copy_bits = tiers.method_arg ? tiers.method_arg : 2;
+    const uint64_t scenb_copy_bpp = plan::copy_position_bytes(model_->desc(), scenb_copy_bits);
+    auto scenb_opt_int = [&](const char* key, int fallback) -> int {
+      const std::string v = interfaces::backend_opt_get(clean_backend_opts, key);
+      if (v.empty()) return fallback;
+      try {
+        return std::max(0, std::stoi(v));
+      } catch (...) {
+        return fallback;
+      }
+    };
+    const double scenb_refine_pairs = double(std::max(
+        0, std::min(scenb_opt_int("strata_most", flyx::kv_storage::kStrataMost),
+                    scenb_opt_int("strata_least", flyx::kv_storage::kStrataLeast) +
+                        scenb_opt_int("strata_recent", 0))));
+    const int scenb_copy_chunks = std::max(1, scenb_opt_int("strata_copy_chunks", 1));
+    const int scenb_copy_slots = std::max(0, scenb_opt_int("strata_copy_slots", 0));
+
     {
       plan::PlanFacts res_facts;
       res_facts.speed_table = new_planner_speed_;
@@ -10089,6 +10135,11 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         res_facts.memory.committed_state_bytes = total_sess > total_kv_bytes ? total_sess - total_kv_bytes : 0;
       }
       res_facts.memory.layers.resize(size_t(n_layers));
+      // Scenario B low-bit copy staging inputs (Section 3/7/9): per-layer
+      // hosted copy bytes from the model desc at the load's copy bit-width
+      // (attention layers only; windowed layers keep rings, not copies), the
+      // engine's configured refinement budget, and a zeroed pageable ring
+      // (the engine sets it when pageable KV is active).
       for (int l = 0; l < n_layers; ++l) {
         auto& lm_dst = res_facts.memory.layers[size_t(l)];
         lm_dst.kind = interfaces::LayerKind::transformer;
@@ -10102,6 +10153,12 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
           lm_dst.kv_bytes_per_pos = src.kv_bytes_per_pos;
           lm_dst.sliding_window = src.kv_window;
           lm_dst.qsa_sparse_positions = src.kv_token_budget;
+          if (src.has_kv && src.kv_window == 0 && scenb_copy_bpp > 0 &&
+              tiers.method != FLYX_KV_READ_ALL) {
+            lm_dst.host_copy_bytes_per_pos = scenb_copy_bpp;
+            lm_dst.refine_pairs_per_row = scenb_refine_pairs;
+            lm_dst.pageable_ring_bytes_per_pass = 0;
+          }
         }
         uint64_t db = dense_host_bytes[size_t(l)];
         if (db == 0) {
@@ -10241,11 +10298,14 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         r0_layers[size_t(l)].kv_device_positions = kv_pos;
         if (last_layer_meta[size_t(l)].has_kv && have_r0_l && opt_.kv_gpu < 0) {
           r0_kv_dev_pos.push_back(kv_pos);
+          // Scenario B: per-layer host copies follow decode_layout R0 unless
+          // an explicit --kv-copy-gpu count overrides (load_with_new_planner
+          // runs only with FLYX_USE_NEW_PLANNER=1, so defaults are untouched).
           const int copy_host_l = (tiers.method == FLYX_KV_READ_ALL || kv_pos >= target_ctx)
                                       ? 0
                                       : (opt_.kv_copy_gpu >= 0
                                              ? (int(r0_kv_copy_host.size()) < opt_.kv_copy_gpu ? 0 : 1)
-                                             : 0);
+                                             : (last_decode_residency[size_t(l)].copy_on_device ? 0 : 1));
           r0_kv_copy_host.push_back(copy_host_l);
         }
       }
@@ -10377,6 +10437,9 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       st.top_k = last_layer_meta[size_t(l)].top_k;
       st.kv_bytes_per_pos = double(last_layer_meta[size_t(l)].kv_bytes_per_pos);
       st.sliding_window = last_layer_meta[size_t(l)].kv_window;
+      st.refine_pairs_per_row = scenb_refine_pairs;
+      st.copy_chunks = scenb_copy_chunks;
+      st.copy_ring_slots = scenb_copy_slots;
       target_req->layer_has_kv[size_t(l)] = last_layer_meta[size_t(l)].has_kv;
     }
     target_req->workload_rows =

@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <limits>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -431,6 +433,7 @@ std::string format_lookup_trace(const PlanPrices& prices, const WorkKey& key, co
          ",\"embed_on_device\":" + std::string(gl.embed_on_device ? "true" : "false") +
          ",\"head_on_device\":" + std::string(gl.head_on_device ? "true" : "false") +
          ",\"stream_bytes\":" + std::to_string(gl.stream_bytes) +
+         ",\"bus_bytes_per_pass\":" + std::to_string(gl.bus_bytes_per_pass) +
          ",\"compute_ms\":" + num(gl.compute_ms) +
          ",\"transfer_ms\":" + (gl.transfer_ms ? num(*gl.transfer_ms) : std::string("null")) +
          ",\"transfer_missing\":\"" + json_escape(gl.transfer_missing) + "\"" +
@@ -522,6 +525,140 @@ std::string format_plan_status_trace(const char* event_type, const std::string& 
   return std::string("{\"type\":\"") + (event_type ? event_type : "") + "\",\"from\":\"" + json_escape(from_cand) +
          "\",\"to\":\"" + json_escape(to_cand) + "\",\"quote_id\":\"" + json_escape(quote_id) +
          "\",\"epoch\":" + std::to_string(epoch) + ",\"reason\":\"" + json_escape(reason) + "\"}\n";
+}
+
+namespace {
+
+bool stage_id_starts_with(const std::string& id, const char* prefix) {
+  const size_t n = std::char_traits<char>::length(prefix);
+  return id.size() >= n && id.compare(0, n, prefix) == 0;
+}
+
+}  // namespace
+
+BusPriceSummary summarize_bus_price(const PassPricer& pricer, const OffloadPlan& plan,
+                                    std::span<const PassShape> passes,
+                                    const PlanTrafficOverlay* overlay) {
+  BusPriceSummary out;
+  if (passes.empty()) {
+    out.missing = "unmeasured scope: no passes to summarize";
+    return out;
+  }
+  std::vector<std::vector<interfaces::LayerWork>> work;
+  std::string err;
+  if (!pricer.build_passes_work(plan, passes, overlay, work, &err)) {
+    out.missing = err.empty() ? "unmeasured scope: no layer work for bus summary" : err;
+    return out;
+  }
+  using Device = interfaces::WorkStage::Device;
+  for (const auto& pass_work : work) {
+    for (const auto& lw : pass_work) {
+      for (const auto& st : lw.stages) {
+        if (!(st.bytes > 0.0)) continue;
+        const bool h2d = (st.device == Device::pcie_h2d);
+        const bool d2h = (st.device == Device::pcie_d2h);
+        if (h2d) {
+          out.total_h2d_bytes += st.bytes;
+          const std::string& id = st.stage_id;
+          if (stage_id_starts_with(id, "weight_upload") || stage_id_starts_with(id, "moe_cold_h2d") ||
+              stage_id_starts_with(id, "moe_hold_") || stage_id_starts_with(id, "moe_prefetch_h2d") ||
+              stage_id_starts_with(id, "moe_direct_mapped")) {
+            out.bytes.weights_h2d += st.bytes;
+          } else if (stage_id_starts_with(id, "kv_host_h2d")) {
+            out.bytes.kv_host_h2d += st.bytes;
+          } else if (stage_id_starts_with(id, "copy_stage_h2d")) {
+            out.bytes.copy_stage_h2d += st.bytes;
+          } else if (stage_id_starts_with(id, "refine_fetch_h2d")) {
+            out.bytes.refine_fetch_h2d += st.bytes;
+          }
+          // Other H2D (e.g. attn_h2d CPU-merge return) counts in the
+          // direction total only; the six named classes cover Scenario B's
+          // dense gpu_reads_ram path exactly.
+        } else if (d2h) {
+          out.total_d2h_bytes += st.bytes;
+          const std::string& id = st.stage_id;
+          if (stage_id_starts_with(id, "kv_writeback") || stage_id_starts_with(id, "attn_d2h")) {
+            out.bytes.new_kv_d2h += st.bytes;
+          }
+          // Other D2H (e.g. moe_d2h CPU-path expert input) counts in the
+          // direction total only.
+        } else if (st.device == Device::host_ram_stage && !stage_id_starts_with(st.stage_id, "weight_")) {
+          // Non-weight host staging (pageable KV ring path); weight staging
+          // legs bill through their weight_upload H2D stage.
+          out.bytes.pageable_ring_h2d += st.bytes;
+          out.total_h2d_bytes += 0.0;  // host-RAM staging is not PCIe H2D
+        }
+      }
+    }
+  }
+  const int n_layers = pricer.baked().layer_count();
+  std::vector<ChunkView> chunks;
+  chunks.reserve(work.size());
+  for (size_t i = 0; i < work.size(); ++i) {
+    const PassShape& ps = passes[i];
+    chunks.push_back(ChunkView{ps.context_pos, ps.context_pos + ps.rows, ps.rows, &work[i], int(i)});
+  }
+  ScheduleScratch scratch;
+  scratch.reserve(work.size() * size_t(std::max(1, n_layers)) * 8,
+                  work.size() * size_t(std::max(1, n_layers)) * 32,
+                  size_t(std::max(4, pricer.buffer_count().value_or(2))));
+  const PhasePrice priced =
+      price_chunks(chunks, plan, pricer.buffer_count(), pricer.filtered_speed(), pricer.series_index(),
+                   /*peaks=*/nullptr, passes.front().phase, "bus_summary", "bus_summary",
+                   pricer.baked().cpu_threads, /*measured_time_diffs=*/nullptr, &pricer.time_source(), &scratch,
+                   /*collect_bounds=*/false, /*precomputed_pkey=*/nullptr, /*collect_trace=*/true,
+                   pricer.baked().require_joint_h2d_d2h);
+  if (!priced.ok) {
+    out.missing = priced.reason.empty() ? "unmeasured scope: bus summary has no price" : priced.reason;
+    return out;
+  }
+  out.h2d_finish_ms = priced.h2d_finish_ms;
+  out.gpu_finish_ms = priced.gpu_finish_ms;
+  out.ram_mode = priced.ram_contention_mode;
+  out.bidirectional_h2d_d2h = priced.bidirectional_h2d_d2h;
+  out.assumes_free_bidirectional_overlap = priced.assumes_free_bidirectional_overlap;
+  out.layer_waits_ms.assign(size_t(std::max(0, n_layers)), 0.0);
+  double compute_span_lo = 0.0;
+  double compute_span_hi = 0.0;
+  bool have_compute = false;
+  std::vector<double> upload_end(size_t(std::max(0, n_layers)), -1.0);
+  std::vector<double> compute_start(size_t(std::max(0, n_layers)),
+                                    std::numeric_limits<double>::infinity());
+  for (const auto& ev : priced.events) {
+    if (ev.layer < 0 || size_t(ev.layer) >= upload_end.size()) continue;
+    if (ev.device == Device::pcie_h2d) {
+      upload_end[size_t(ev.layer)] = std::max(upload_end[size_t(ev.layer)], ev.end_ms);
+    }
+    if (ev.device == Device::gpu && ev.end_ms > ev.start_ms) {
+      compute_start[size_t(ev.layer)] = std::min(compute_start[size_t(ev.layer)], ev.start_ms);
+      if (!have_compute) {
+        compute_span_lo = ev.start_ms;
+        compute_span_hi = ev.end_ms;
+        have_compute = true;
+      } else {
+        compute_span_lo = std::min(compute_span_lo, ev.start_ms);
+        compute_span_hi = std::max(compute_span_hi, ev.end_ms);
+      }
+    }
+  }
+  for (size_t l = 0; l < upload_end.size(); ++l) {
+    if (upload_end[l] >= 0.0 && compute_start[l] < std::numeric_limits<double>::infinity()) {
+      out.layer_waits_ms[l] = std::max(0.0, compute_start[l] - upload_end[l]);
+    }
+  }
+  // Free budget BW x C: marginal H2D rate at the pass's total H2D bytes times
+  // the GPU compute span. The rate comes from the same measured series that
+  // prices the transfers (pinned; pageable legs are second order here).
+  if (have_compute && out.total_h2d_bytes > 0.0) {
+    const TransferBound tb = pricer.time_source().pcie_transfer_ms(
+        Device::pcie_h2d, HostMemoryClass::pinned, out.total_h2d_bytes, /*collect_basis=*/false);
+    if (tb.ok && tb.ms > 0.0) {
+      const double rate = out.total_h2d_bytes / tb.ms;
+      out.free_budget_bytes = rate * std::max(0.0, compute_span_hi - compute_span_lo);
+    }
+  }
+  out.ok = true;
+  return out;
 }
 
 }  // namespace flyx::plan

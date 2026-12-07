@@ -306,6 +306,10 @@ struct GeneratedLayoutTrace {
   bool embed_on_device = false;
   bool head_on_device = false;
   uint64_t stream_bytes = 0;
+  // Scenario B: per-pass H2D bus bytes over ALL classes on the single upload
+  // queue (transfer_ms prices exactly these bytes). stream_bytes keeps its
+  // historical meaning (unique streamed weight bytes).
+  uint64_t bus_bytes_per_pass = 0;
   double compute_ms = 0.0;   // C(w): pass compute time for width w
   std::optional<double> transfer_ms = 0.0;
   std::string transfer_missing;  // T(w): stream bytes / measured upload speed

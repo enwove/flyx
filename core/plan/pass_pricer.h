@@ -388,6 +388,7 @@ class PassPricer {
   BatchKind batch_kind() const { return time_.kind(); }
   const TimeSource& time_source() const { return time_; }
   const SpeedTable& filtered_speed() const { return filtered_speed_; }
+  const std::vector<LogicalMeasurementSeries>& series_index() const noexcept { return series_index_; }
   const BakedState& baked() const { return *baked_; }
   const std::optional<int>& buffer_count() const { return buffer_count_; }
   bool has_measured_blocks() const { return !filtered_speed_.measured_block_ms.empty(); }

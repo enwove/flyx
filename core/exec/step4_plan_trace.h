@@ -182,6 +182,10 @@ struct UnitTraceRecord {
   std::vector<ExecutorResidencyCall> residency_calls;
   std::vector<ExecutorPassOutcome> pass_outcomes;
   std::vector<RouterTraceEntry> router_observations;
+  // Scenario B shared-bus summary (Section 3): per-class H2D bytes, new-KV
+  // D2H, shared queue finish vs compute finish, free budget, per-layer waits.
+  // Populated by step4_trace_unit_pick only when the trace is enabled.
+  plan::BusPriceSummary bus;
 
   // Section 3 dual solve, gap record, and transfer/compute balance fields.
   std::optional<plan::OffloadPlan> optimal_plan;

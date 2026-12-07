@@ -360,6 +360,7 @@ void record_generated_traces(const BuiltDualPrices& bundle, const PickScratch& e
     tr.embed_on_device = !lay.plan.layers.empty() && lay.plan.layers.front().dense_on_device;
     tr.head_on_device = lay.plan.layers.size() > 1 && lay.plan.layers.back().dense_on_device;
     tr.stream_bytes = lay.stream_bytes;
+    tr.bus_bytes_per_pass = lay.bus_bytes_per_pass;
     tr.compute_ms = c_ms;
     tr.transfer_ms = lay.transfer_ms;
     assign_string_in_place(tr.transfer_missing, lay.transfer_missing);

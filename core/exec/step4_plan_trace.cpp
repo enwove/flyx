@@ -318,6 +318,31 @@ std::string format_unit_trace(const UnitTraceRecord& rec, const plan::PlanPrices
   }
   os << "},\"critical_path\":{\"exposed_transfers\":" << rec.exposed_transfers
      << ",\"hidden_transfers\":" << rec.hidden_transfers << '}'
+     << ",\"bus\":{\"by_class\":{\"weights_h2d\":" << rec.bus.bytes.weights_h2d
+     << ",\"kv_host_h2d\":" << rec.bus.bytes.kv_host_h2d
+     << ",\"copy_stage_h2d\":" << rec.bus.bytes.copy_stage_h2d
+     << ",\"refine_fetch_h2d\":" << rec.bus.bytes.refine_fetch_h2d
+     << ",\"pageable_ring_h2d\":" << rec.bus.bytes.pageable_ring_h2d
+     << ",\"new_kv_d2h\":" << rec.bus.bytes.new_kv_d2h
+     << "},\"total_h2d_bytes\":" << rec.bus.total_h2d_bytes
+     << ",\"total_d2h_bytes\":" << rec.bus.total_d2h_bytes
+     << ",\"h2d_finish_ms\":" << rec.bus.h2d_finish_ms
+     << ",\"gpu_finish_ms\":" << rec.bus.gpu_finish_ms
+     << ",\"free_budget_bytes\":" << rec.bus.free_budget_bytes
+     << ",\"layer_waits_ms\":[";
+  for (size_t i = 0; i < rec.bus.layer_waits_ms.size(); ++i) {
+    if (i > 0) os << ',';
+    os << rec.bus.layer_waits_ms[i];
+  }
+  os << "],\"bidirectional_h2d_d2h\":" << (rec.bus.bidirectional_h2d_d2h ? "true" : "false")
+     << ",\"assumes_free_bidirectional_overlap\":"
+     << (rec.bus.assumes_free_bidirectional_overlap ? "true" : "false") << ",\"ram_contention_mode\":\""
+     << plan::ram_contention_mode_name(rec.bus.ram_mode) << '"';
+  if (!rec.bus.ok) {
+    os << ",\"missing\":";
+    append_json_escaped(os, rec.bus.missing);
+  }
+  os << '}'
      << ",\"joins\":[";
   for (size_t i = 0; i < rec.joins.size(); ++i) {
     if (i > 0) os << ',';
@@ -403,6 +428,7 @@ std::string format_unit_trace(const UnitTraceRecord& rec, const plan::PlanPrices
        << ",\"resident_dense_layers\":" << gl.resident_dense_layers
        << ",\"resident_experts_total\":" << gl.resident_experts_total
        << ",\"stream_bytes\":" << gl.stream_bytes
+       << ",\"bus_bytes_per_pass\":" << gl.bus_bytes_per_pass
        << ",\"compute_ms\":" << gl.compute_ms
        << ",\"transfer_ms\":";
     if (gl.transfer_ms) os << *gl.transfer_ms;

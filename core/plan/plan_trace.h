@@ -4,10 +4,14 @@
 // lines) turns it on. The lookup path does not change: the executor writes the
 // record after the lookup, and with the option off nothing is built. Pure
 // string builders (no backend calls, no clocks): every timestamp comes from the
-// caller so core/plan never reads a clock.
+// caller so core/plan never reads a clock. summarize_bus_price is the one
+// trace-only analysis helper here (still no backend calls, no clocks): the
+// executor calls it only when the trace is enabled, so the lookup path pays
+// nothing with the option off.
 #pragma once
 
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -23,6 +27,43 @@ namespace flyx::plan {
 //     (staged_gate_bytes < 0 || staged_down_bytes < 0 || (separate_gate_up && staged_up_bytes < 0))
 std::vector<std::string> candidate_assumed_values(const PlanPrices& prices, const OffloadPlan* plan,
                                                   int merged_index = -1, int candidate_index = -1);
+
+// Scenario B per-class bus accounting (Section 3, one shared H2D queue):
+// every H2D class of a pass summed separately, plus new-KV D2H. Directions
+// are implicit in the field (only new_kv_d2h goes down).
+struct BusBytesByClass {
+  double weights_h2d = 0.0;       // streamed dense weights + cold experts up
+  double kv_host_h2d = 0.0;       // exact KV past the device boundary up
+  double copy_stage_h2d = 0.0;    // hosted low-bit copy staging up
+  double refine_fetch_h2d = 0.0;  // exact refinement pairs up
+  double pageable_ring_h2d = 0.0;  // pageable KV ring up
+  double new_kv_d2h = 0.0;        // new KV written to host down
+  bool operator==(const BusBytesByClass&) const = default;
+};
+
+// Exact one-schedule bus summary for a unit's passes (trace only): rebuilds
+// the plan's per-pass LayerWork once, sums stage bytes by class/direction,
+// and schedules once with event tracing for queue-vs-compute finish,
+// the free budget (BW x compute span) and per-layer waits.
+struct BusPriceSummary {
+  bool ok = false;
+  std::string missing;
+  BusBytesByClass bytes;
+  double total_h2d_bytes = 0.0;
+  double total_d2h_bytes = 0.0;
+  double h2d_finish_ms = 0.0;    // shared H2D queue finish
+  double gpu_finish_ms = 0.0;    // compute finish
+  double free_budget_bytes = 0.0;  // BW x GPU compute span: bytes streaming free
+  std::vector<double> layer_waits_ms;  // per layer: first GPU compute start minus own upload end (>= 0)
+  RamContentionMode ram_mode = RamContentionMode::conservative_serialized;
+  bool bidirectional_h2d_d2h = false;
+  bool assumes_free_bidirectional_overlap = false;
+  bool operator==(const BusPriceSummary&) const = default;
+};
+
+BusPriceSummary summarize_bus_price(const PassPricer& pricer, const OffloadPlan& plan,
+                                    std::span<const PassShape> passes,
+                                    const PlanTrafficOverlay* overlay = nullptr);
 
 // Prices-built record (Section 8 R5): why prices were (re)built, the baked
 // state (one LayerResidency per layer, open sessions' per-layer KV layouts,
