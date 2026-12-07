@@ -298,7 +298,8 @@ void print_round_rule(const std::vector<int>& types, const RowClass& rc, long n_
   if (n_max != kInf) std::printf("n_max = %ld, ", n_max);
   if (k < 0) {
     std::printf("tensor_cores = \"%s\" },\n",
-                k == -1 ? "rows" : k == -2 ? "columns" : k == -3 ? "split" : k == -4 ? "split_columns" : "warps");
+                k == -1 ? "rows" : k == -2 ? "columns" : k == -3 ? "split" : k == -4 ? "split_columns"
+                        : k == -5 ? "warps" : k == -6 ? "split1" : "warps8");
     return;
   }
   const BlocksRoundConfig& c = kBlocksRoundConfigs[k];
