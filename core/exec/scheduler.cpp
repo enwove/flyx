@@ -906,11 +906,13 @@ bool Scheduler::launch_rounds() {
     r->gen->set_batched(true);
     if (!r->gen->done() && r->gen->in_rounds() && !r->gen->round_ready()) return false;
   }
+  const bool new_planner = plan::use_new_planner();
   std::shared_ptr<const plan::PlanPrices> fused_prices;
-  if (plan::use_new_planner() && engine_ && engine_->plan_prices_manager()) {
+  if (new_planner && engine_ && engine_->plan_prices_manager()) {
     fused_prices = engine_->plan_prices_manager()->current_prices(plan::BatchKind::fused_decode);
   }
-  if (fused_prices) {
+  batch_cost_.set_require_fused_plan_prices(new_planner);
+  if (fused_prices && fused_prices->valid) {
     batch_cost_.attach_fused_plan_prices(fused_prices);
     if (fused_prices.get() != last_fused_prices_ptr_) {
       fused_prices->init_scratch(batch_pick_scratch_);
@@ -939,36 +941,109 @@ bool Scheduler::launch_rounds() {
   }
   if (idx == 0) return false;
   batch_cands_.resize(idx);
+  if (new_planner && (!fused_prices || !fused_prices->valid)) {
+    const std::string detail = "fused_decode PlanPrices missing (no_table)";
+    log::error("flyx: fused batch plan refused: %s", detail.c_str());
+    if (auto* tw = engine_->plan_trace_writer(); tw && tw->enabled()) {
+      tw->write_refusal("fused_batch", detail, "");
+    }
+    for (Generation* g : batch_ready_) {
+      if (g) g->launch_failed("fused batch plan refused: " + detail);
+    }
+    return false;
+  }
   plan::NoPlanReason batch_refusal = plan::NoPlanReason::none;
   const auto batches = plan_batches(batch_cost_, batch_cands_, &batch_pick_scratch_, &batch_refusal);
   if (batch_refusal != plan::NoPlanReason::none) {
-    const char* why = plan::no_plan_reason_name(batch_refusal);
-    log::error("flyx: fused batch plan refused: %s", why);
+    std::string detail = plan::no_plan_reason_name(batch_refusal);
+    for (const auto& ev : batch_pick_scratch_.evaluated) {
+      if (!ev.ok && !ev.missing.empty()) {
+        detail += ": " + ev.missing;
+        break;
+      }
+    }
+    log::error("flyx: fused batch plan refused: %s", detail.c_str());
     if (auto* tw = engine_->plan_trace_writer(); tw && tw->enabled()) {
-      tw->write_refusal("fused_batch", why, "");
+      tw->write_refusal("fused_batch", detail, "");
     }
     for (Generation* g : batch_ready_) {
-      if (g) g->launch_failed(std::string("fused batch plan refused: ") + why);
+      if (g) g->launch_failed("fused batch plan refused: " + detail);
     }
     return false;
   }
   const auto* api = engine_->api();
   for (const auto& b : batches) {
     const size_t n = b.items.size();
+    if (new_planner) {
+      if (!b.picked_plan.has_value()) {
+        const std::string detail = "missing picked OffloadPlan for fused batch";
+        log::error("flyx: fused batch plan refused: %s", detail.c_str());
+        if (auto* tw = engine_->plan_trace_writer(); tw && tw->enabled()) {
+          tw->write_refusal("fused_batch", detail, "");
+        }
+        for (size_t i = 0; i < n; ++i) {
+          if (Generation* g = batch_ready_[b.items[i].session]) {
+            g->launch_failed("fused batch plan refused: " + detail);
+          }
+        }
+        continue;
+      }
+      const int cur_experts = engine_->new_planner_active_candidate().placement.experts_per_layer;
+      if (b.picked_plan->experts_per_layer != cur_experts) {
+        const std::string detail = "picked experts_per_layer=" + std::to_string(b.picked_plan->experts_per_layer) +
+                                   " differs from active=" + std::to_string(cur_experts) +
+                                   " during concurrent fused batch";
+        log::error("flyx: fused batch plan refused: %s", detail.c_str());
+        if (auto* tw = engine_->plan_trace_writer(); tw && tw->enabled()) {
+          tw->write_refusal("fused_batch", detail, "");
+        }
+        for (size_t i = 0; i < n; ++i) {
+          if (Generation* g = batch_ready_[b.items[i].session]) {
+            g->launch_failed("fused batch plan refused: " + detail);
+          }
+        }
+        continue;
+      }
+    }
     batch_nr_.resize(n);
     batch_plans_.resize(n);
     batch_seqs_.resize(n);
     batch_gens_.resize(n);
+    bool lower_failed = false;
     for (size_t i = 0; i < n; ++i) {
       Generation* g = batch_ready_[b.items[i].session];
       g->commit_round(b.items[i].choice, &batch_nr_[i]);
+      if (new_planner && b.picked_plan.has_value()) {
+        const RoundChoice& rc = b.items[i].choice;
+        const bool is_adaptive = (batch_nr_[i].g.stop_policy != nullptr);
+        const bool is_tree = !rc.lookup && !is_adaptive && rc.index < engine_->round_trees().size() &&
+                             engine_->round_trees()[rc.index];
+        std::string low_err;
+        flyx_plan* explicit_plan = engine_->step4_get_or_lower_round_plan(
+            rc.width, rc.drafter, rc.lookup, is_tree, is_adaptive, b.picked_plan->cold_path, batch_nr_[i].plan,
+            &low_err);
+        if (!explicit_plan) {
+          const std::string detail = low_err.empty() ? "fused batch round lowering failed" : low_err;
+          for (size_t j = 0; j < n; ++j) {
+            if (Generation* gj = batch_ready_[b.items[j].session]) gj->launch_failed(detail);
+          }
+          lower_failed = true;
+          break;
+        }
+        batch_nr_[i].plan = explicit_plan;
+      }
       batch_plans_[i] = batch_nr_[i].plan;
       batch_seqs_[i] = g->session()->seq();
       batch_gens_[i] = &batch_nr_[i].g;
     }
-    // A batch the backend refuses (it checks before it runs anything): each round on its own.
+    if (lower_failed) continue;
+    // A batch the backend refuses (it checks before it runs anything): each round on its own
+    // (still using the explicitly lowered batch_plans_[i] honoring picked_plan->cold_path).
     const bool ok = api->launch_batch(batch_plans_.data(), batch_seqs_.data(), batch_gens_.data(),
                                       static_cast<int32_t>(n)) == 0;
+    if (ok && new_planner && b.picked_plan.has_value()) {
+      engine_->step4_record_captured_graph(*b.picked_plan);
+    }
     for (size_t i = 0; i < n; ++i) {
       Generation* g = batch_ready_[b.items[i].session];
       if (ok || (n > 1 && api->launch_batch(&batch_plans_[i], &batch_seqs_[i], &batch_gens_[i], 1) == 0))

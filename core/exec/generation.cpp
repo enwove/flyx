@@ -439,25 +439,23 @@ bool Generation::prefill(bool wait) {
   int crossed = -1;
   if (plan::use_new_planner()) {
     const flyx_seq_limits lim = e_->pass_limits(*s_);
-    if (e_->new_planner_active() && !step4_prefill_picked_) {
+    if (!step4_prefill_picked_) {
       if (!step4_prepare_prefill_once(align, lim)) return false;
     }
-    const int wide = step4_prefill_picked_ ? step4_prefill_plan_.rows_per_pass : e_->active_prefill_chunk(*s_);
-    plan::PassRules split_rules;
-    split_rules.max_rows =
-        wide <= s_->pass_rows() ? std::min(lim.max_rows, s_->pass_rows()) : lim.max_rows;
-    split_rules.max_snap_lag = lim.max_snap_lag;
-    split_rules.align = align;
-    split_rules.base_chunk = wide <= s_->pass_rows() ? e_->unmerged_chunk() : e_->prefill_base();
-    split_rules.fresh_cut = fresh_.cut;
-    split_rules.fresh_last = fresh_.last;
-    const int width = step4_prefill_picked_ ? step4_prefill_plan_.rows_per_pass
-                                            : (wide <= s_->pass_rows() ? e_->prefill_chunk() : wide);
-    const std::span<const int> remaining_cuts(cuts_.data() + cut_, cuts_.size() - cut_);
-    const plan::PassStep step =
-        plan::next_prefill_pass(pos_, n_, width, split_rules, remaining_cuts, api_->prefill_snapshot != nullptr);
-    end = step.end;
-    crossed = step.crossed;
+    if (step4_prefill_pass_idx_ >= step4_prefill_passes_.size() || !step4_prefill_handle_) {
+      return fail("new planner prefill refused: winner_split pass schedule exhausted", false);
+    }
+    const int pass_rows = step4_prefill_passes_[step4_prefill_pass_idx_++];
+    end = pos_ + pass_rows;
+    if (end <= pos_ || end > n_) {
+      return fail("new planner prefill refused: invalid winner_split pass bounds", false);
+    }
+    if (cut_ < cuts_.size() && cuts_[cut_] < end) {
+      const int c = cuts_[cut_];
+      const bool alone = cut_ + 1 >= cuts_.size() || cuts_[cut_ + 1] >= end;
+      const bool kept = align > 1 && (c == end / align * align || (api_->prefill_snapshot && alone));
+      if (kept && end - c <= lim.max_snap_lag) crossed = c;
+    }
   } else {
     end = e_->active_prefill_end(*s_, pos_, n_, cut_ < cuts_.size() ? cuts_[cut_] : n_);
     // A cut the pass crosses needs no pass of its own: the backend keeps the state there (checkpoint() gives it, the
@@ -560,7 +558,8 @@ bool Generation::prefill(bool wait) {
         e_->begin_shadow_pass_timing(*s_, pos_, end - pos_, prefill_borrowed_, shadow_.shadow_version);
   }
   const double submitted = (epoch || shadow_sub) ? os::now_ms() : 0;
-  flyx_plan* active_pf_plan = step4_prefill_handle_ ? step4_prefill_handle_ : e_->active_prefill_plan(*s_);
+  flyx_plan* active_pf_plan = plan::use_new_planner() ? step4_prefill_handle_ : e_->active_prefill_plan(*s_);
+  if (!active_pf_plan) return fail("new planner prefill refused: no lowered prefill plan handle", false);
   if (!multimodal) {
     ++shadow_passes_;
     if (api_->prefill(active_pf_plan, s_->seq(), prompt.data() + pos_, end - pos_, sample ? &g_ : nullptr) !=
@@ -925,22 +924,48 @@ bool Generation::step4_prepare_prefill_once(int align, const flyx_seq_limits& li
   step4_prefill_unit_id_ = e_->step4_next_unit_id();
   const auto res = e_->pick_step4_unit_plan(key, step4_pick_scratch_, step4_prefill_unit_id_, 0, &split_in);
   if (!res.picked.plan) {
-    const std::string why = std::string("new planner prefill refused: ") +
-                            plan::no_plan_reason_name(res.picked.no_plan);
+    std::string why = std::string("new planner prefill refused: ") + plan::no_plan_reason_name(res.picked.no_plan);
+    for (const auto& ev : step4_pick_scratch_.evaluated) {
+      if (!ev.ok && !ev.missing.empty()) {
+        why += ": " + ev.missing;
+        break;
+      }
+    }
     return fail(why, false);
   }
   step4_prefill_plan_ = *res.picked.plan;
-  const int cur_experts = e_->new_planner_active_candidate().placement.experts_per_layer;
+
+  // Materialize exact winner_split pass widths (never silently revert to session width).
+  step4_prefill_passes_.clear();
+  step4_prefill_pass_idx_ = 0;
+  int split_sum = 0;
+  for (const auto& run : step4_pick_scratch_.winner_split.runs) {
+    if (run.width <= 0 || run.count <= 0) {
+      return fail("new planner prefill refused: winner_split contains non-positive pass", false);
+    }
+    for (int k = 0; k < run.count; ++k) {
+      step4_prefill_passes_.push_back(run.width);
+      split_sum += run.width;
+    }
+  }
+  if (step4_prefill_passes_.empty() || split_sum != remaining_rows) {
+    return fail("new planner prefill refused: winner_split rows (" + std::to_string(split_sum) +
+                    ") != prompt rows (" + std::to_string(remaining_rows) + ")",
+                false);
+  }
+
+  const auto active_cand = e_->new_planner_active_candidate();
+  const int cur_experts = active_cand.placement.experts_per_layer;
   if (step4_prefill_plan_.experts_per_layer != cur_experts) {
+    step4_prefill_r0_experts_ = cur_experts;
+    step4_prefill_r0_rows_ =
+        active_cand.placement.rows_per_pass > 0 ? active_cand.placement.rows_per_pass : e_->prefill_base();
     Engine::NewPlannerReplaceRequest rreq;
     rreq.gpu_experts_per_layer = step4_prefill_plan_.experts_per_layer;
     rreq.rows_per_pass = step4_prefill_plan_.rows_per_pass;
-    rreq.order = step4_prefill_plan_.order;
-    rreq.cold_path = step4_prefill_plan_.cold_path;
     rreq.own_row_buffers = step4_prefill_plan_.own_row_buffers;
-    rreq.has_order = true;
-    rreq.has_cold_path = true;
     rreq.in_place = true;
+    rreq.move_requested = true;
     rreq.return_bytes = res.picked.return_fence_bytes;
     rreq.why = "step4 prefill";
     const auto rres = e_->plan_replace(*s_, rreq);
@@ -953,6 +978,7 @@ bool Generation::step4_prepare_prefill_once(int align, const flyx_seq_limits& li
   step4_prefill_handle_ =
       e_->step4_get_or_lower_prefill_plan(step4_prefill_plan_, step4_prefill_plan_.rows_per_pass, &low_err);
   if (!step4_prefill_handle_) {
+    if (step4_prefill_moved_) step4_finish_prefill_return();
     return fail(low_err.empty() ? "new planner prefill lowering failed" : low_err, false);
   }
   step4_prefill_picked_ = true;
@@ -962,12 +988,27 @@ bool Generation::step4_prepare_prefill_once(int align, const flyx_seq_limits& li
 void Generation::step4_finish_prefill_return() {
   if (step4_prefill_moved_) {
     step4_prefill_moved_ = false;
-    (void)e_->settle_replace_return(false);
+    if (s_ && s_->seq()) {
+      Engine::NewPlannerReplaceRequest back_req;
+      back_req.gpu_experts_per_layer = step4_prefill_r0_experts_;
+      back_req.rows_per_pass = step4_prefill_r0_rows_;
+      back_req.in_place = true;
+      back_req.move_requested = false;
+      back_req.why = "step4 prefill return to R0";
+      const auto bres = e_->plan_replace(*s_, back_req);
+      if (bres.status == plan::ApplyStatus::return_later && e_->generations() <= 1) {
+        (void)e_->settle_replace_return(false);
+      }
+    } else {
+      (void)e_->settle_replace_return(e_->generations() > 1);
+    }
   }
   if (step4_prefill_picked_) {
     const int pf_rows = std::max(0, n_ - result_.usage.reused_tokens);
     e_->step4_record_prefill_observation(pf_rows, result_.usage.prefill_ms, step4_prefill_plan_);
     step4_prefill_picked_ = false;
+    step4_prefill_passes_.clear();
+    step4_prefill_pass_idx_ = 0;
     step4_prefill_handle_ = nullptr;
   }
 }
@@ -1016,8 +1057,13 @@ bool Generation::step4_pick_decode_plan(const RoundChoice& round, plan::OffloadP
   const uint64_t unit_id = e_->step4_next_unit_id();
   const auto res = e_->pick_step4_unit_plan(key, step4_pick_scratch_, unit_id, round.width);
   if (!res.picked.plan) {
-    const std::string why = std::string("new planner decode refused: ") +
-                            plan::no_plan_reason_name(res.picked.no_plan);
+    std::string why = std::string("new planner decode refused: ") + plan::no_plan_reason_name(res.picked.no_plan);
+    for (const auto& ev : step4_pick_scratch_.evaluated) {
+      if (!ev.ok && !ev.missing.empty()) {
+        why += ": " + ev.missing;
+        break;
+      }
+    }
     fail(why, false);
     return false;
   }
@@ -1039,9 +1085,28 @@ bool Generation::launch(const RoundChoice& round, bool masked, bool again) {
   prepare_round(round, masked, again, &params, &plan);
   plan::OffloadPlan chosen_plan{};
   bool has_step4_plan = false;
-  if (plan::use_new_planner() && e_->new_planner_active() && !batched_) {
+  if (plan::use_new_planner() && !batched_) {
     if (!step4_pick_decode_plan(round, &chosen_plan)) return false;
     has_step4_plan = true;
+    const int cur_experts = e_->new_planner_active_candidate().placement.experts_per_layer;
+    if (chosen_plan.experts_per_layer != cur_experts) {
+      if (in_flight_ > 0) {
+        fail("new planner decode replace refused: residency change requested while rounds are in flight", false);
+        return false;
+      }
+      Engine::NewPlannerReplaceRequest rreq;
+      rreq.gpu_experts_per_layer = chosen_plan.experts_per_layer;
+      rreq.rows_per_pass = e_->prefill_base();
+      rreq.own_row_buffers = chosen_plan.own_row_buffers;
+      rreq.in_place = true;
+      rreq.move_requested = true;
+      rreq.why = "step4 decode";
+      const auto rres = e_->plan_replace(*s_, rreq);
+      if (rres.status != plan::ApplyStatus::applied) {
+        fail("new planner decode replace refused: " + rres.reason, false);
+        return false;
+      }
+    }
     const bool is_adaptive = (params.stop_policy != nullptr);
     const bool is_tree = !round.lookup && !is_adaptive && round.index < e_->round_trees().size() &&
                          e_->round_trees()[round.index];

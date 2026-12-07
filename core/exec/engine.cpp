@@ -8227,7 +8227,7 @@ NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req) {
 
       plan::PlanDomain dom;
       dom.kind = plan::BatchKind::single;
-      dom.rows_max = std::max(1, std::max(winning_max_rpp, req_rows));
+      dom.rows_max = std::max(1, std::max({winning_max_rpp, req_rows, winning_ctx_max}));
       dom.ctx_max = std::max(1, winning_ctx_max);
       dom.collect_trace = !cur.plan_trace_path.empty();
       dom.plain_mode = true;
@@ -10462,6 +10462,12 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     const std::string r0_cand_id = new_planner_.active.candidate_id;
     plan::BakedState runtime_baked;
     runtime_baked.residency = new_planner_.layer_residency;
+    if (!new_planner_.layer_residency.empty()) {
+      std::vector<int> sess_kv;
+      sess_kv.reserve(new_planner_.layer_residency.size());
+      for (const auto& lr : new_planner_.layer_residency) sess_kv.push_back(lr.kv_device_positions);
+      runtime_baked.session_kv_layouts.push_back(std::move(sess_kv));
+    }
     runtime_baked.shared_row_buffers = std::max(1, prefill_chunk_);
     runtime_baked.cpu_threads = std::max(1, int(std::thread::hardware_concurrency() / 2));
     runtime_baked.drafter_config = drafter_;
@@ -10664,7 +10670,24 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       return false;
     }
 
+    auto make_fused_cands = [](const std::vector<plan::QuotedCandidate>& src) {
+      std::vector<plan::QuotedCandidate> out;
+      std::vector<std::tuple<int, interfaces::ColdExpertPath, interfaces::PrefillOrder, bool>> seen;
+      for (const auto& qc : src) {
+        auto key = std::make_tuple(qc.plan.experts_per_layer, qc.plan.cold_path, qc.plan.order,
+                                   qc.plan.own_row_buffers);
+        if (std::find(seen.begin(), seen.end(), key) != seen.end()) continue;
+        seen.push_back(key);
+        for (int r = 1; r <= FLYX_MAX_ROWS; ++r) {
+          plan::QuotedCandidate fc = qc;
+          fc.plan.rows_per_pass = r;
+          out.push_back(std::move(fc));
+        }
+      }
+      return out;
+    };
     std::shared_ptr<const plan::PlanPrices> fused_ptr;
+    const auto fused_cands = make_fused_cands(quoted_all);
     {
       plan::PassPricer fused_pricer(runtime_baked, new_planner_speed_, plan::BatchKind::fused_decode,
                                     live_lw_into, buf_slots, req.dtypes);
@@ -10673,7 +10696,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       plan::TimeSource fused_ts(new_planner_speed_, plan::BatchKind::fused_decode);
       plan::MoveCost fused_moves(fused_ts);
       std::string fused_missing;
-      if (auto bf = plan::PlanPrices::build(fused_dom, quoted_all, fused_pricer, fused_moves, plan::choose,
+      if (auto bf = plan::PlanPrices::build(fused_dom, fused_cands, fused_pricer, fused_moves, plan::choose,
                                             &fused_missing, "load");
           bf && bf->valid) {
         fused_ptr = std::make_shared<plan::PlanPrices>(std::move(*bf));
@@ -10688,13 +10711,14 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     step4_prices_mgr_ = std::make_unique<exec::PlanPricesManager>();
     auto single_ptr = std::make_shared<plan::PlanPrices>(*new_planner_.single_plan_prices);
     const auto saved_cands = single_ptr->candidates;
+    const auto saved_fused_cands = fused_cands;
     const auto saved_sk = new_planner_stage_kernels_;
     const auto saved_lw_into = live_lw_into;
     const auto saved_bp = req.branch_points;
     const auto saved_dtypes = req.dtypes;
     step4_prices_mgr_->start(
-        [saved_cands, saved_sk, saved_lw_into, saved_bp, saved_dtypes, buf_slots, single_dom, fused_dom](
-            const plan::BakedState& b, const plan::SpeedTable& sp, const std::string& reason) {
+        [saved_cands, saved_fused_cands, saved_sk, saved_lw_into, saved_bp, saved_dtypes, buf_slots, single_dom,
+         fused_dom](const plan::BakedState& b, const plan::SpeedTable& sp, const std::string& reason) {
           exec::PlanPricesManager::BuildResult br;
           const double t0 = os::now_ms();
           plan::PassPricer pr(b, sp, plan::BatchKind::single, saved_lw_into, buf_slots, saved_dtypes);
@@ -10717,7 +10741,8 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
           plan::TimeSource fts(sp, plan::BatchKind::fused_decode);
           plan::MoveCost fmv(fts);
           std::string fmiss;
-          if (auto fp_opt = plan::PlanPrices::build(fused_dom, saved_cands, fpr, fmv, plan::choose, &fmiss, reason);
+          if (auto fp_opt = plan::PlanPrices::build(fused_dom, saved_fused_cands, fpr, fmv, plan::choose, &fmiss,
+                                                    reason);
               fp_opt && fp_opt->valid) {
             br.fused = std::make_shared<plan::PlanPrices>(std::move(*fp_opt));
           }
@@ -10731,18 +10756,56 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     // Test-injected SpeedTable path: publish prebuilt PlanPrices into PlanPricesManager
     // with live debounced rebuild callback (zero extra load trace lines).
     step4_runtime_baked_ = new_planner_.single_plan_prices->baked;
+    if (step4_runtime_baked_->session_kv_layouts.empty() && !new_planner_.layer_residency.empty()) {
+      std::vector<int> sess_kv;
+      sess_kv.reserve(new_planner_.layer_residency.size());
+      for (const auto& lr : new_planner_.layer_residency) sess_kv.push_back(lr.kv_device_positions);
+      step4_runtime_baked_->session_kv_layouts.push_back(std::move(sess_kv));
+    }
     step4_prices_mgr_ = std::make_unique<exec::PlanPricesManager>();
     auto single_ptr = std::make_shared<plan::PlanPrices>(*new_planner_.single_plan_prices);
     const auto saved_cands = single_ptr->candidates;
+    std::vector<plan::QuotedCandidate> saved_fused_cands;
+    {
+      std::vector<std::tuple<int, interfaces::ColdExpertPath, interfaces::PrefillOrder, bool>> seen;
+      for (const auto& qc : saved_cands) {
+        auto key = std::make_tuple(qc.plan.experts_per_layer, qc.plan.cold_path, qc.plan.order,
+                                   qc.plan.own_row_buffers);
+        if (std::find(seen.begin(), seen.end(), key) != seen.end()) continue;
+        seen.push_back(key);
+        for (int r = 1; r <= FLYX_MAX_ROWS; ++r) {
+          plan::QuotedCandidate fc = qc;
+          fc.plan.rows_per_pass = r;
+          saved_fused_cands.push_back(std::move(fc));
+        }
+      }
+    }
     const auto saved_dom = single_ptr->domain;
+    plan::PlanDomain fused_dom = saved_dom;
+    fused_dom.kind = plan::BatchKind::fused_decode;
+    fused_dom.rows_max = FLYX_MAX_ROWS;
     const auto saved_sk = new_planner_stage_kernels_;
     const auto saved_lw_into = req.layer_work_into;
     const auto saved_bp = req.branch_points;
     const auto saved_dtypes = req.dtypes;
     const auto buf_slots = new_planner_.table ? new_planner_.table->weight_buffer_slots() : req.buffer_count;
+    std::shared_ptr<const plan::PlanPrices> fused_ptr;
+    {
+      plan::PassPricer fpr(*step4_runtime_baked_, new_planner_speed_, plan::BatchKind::fused_decode, saved_lw_into,
+                           buf_slots, saved_dtypes);
+      if (saved_bp) fpr.set_branch_points_fn(*saved_bp);
+      if (!saved_sk.empty()) fpr.set_stage_kernels(saved_sk);
+      plan::TimeSource fts(new_planner_speed_, plan::BatchKind::fused_decode);
+      plan::MoveCost fmv(fts);
+      std::string fmiss;
+      if (auto fp_opt = plan::PlanPrices::build(fused_dom, saved_fused_cands, fpr, fmv, plan::choose, &fmiss, "load");
+          fp_opt && fp_opt->valid) {
+        fused_ptr = std::make_shared<plan::PlanPrices>(std::move(*fp_opt));
+      }
+    }
     step4_prices_mgr_->start(
-        [saved_cands, saved_dom, saved_sk, saved_lw_into, saved_bp, saved_dtypes, buf_slots](
-            const plan::BakedState& b, const plan::SpeedTable& sp, const std::string& reason) {
+        [saved_cands, saved_fused_cands, saved_dom, fused_dom, saved_sk, saved_lw_into, saved_bp, saved_dtypes,
+         buf_slots](const plan::BakedState& b, const plan::SpeedTable& sp, const std::string& reason) {
           exec::PlanPricesManager::BuildResult br;
           const double t0 = os::now_ms();
           plan::PassPricer pr(b, sp, plan::BatchKind::single, saved_lw_into, buf_slots, saved_dtypes);
@@ -10759,15 +10822,41 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
             return br;
           }
           br.single = std::make_shared<plan::PlanPrices>(std::move(*sp_opt));
+          plan::PassPricer fpr(b, sp, plan::BatchKind::fused_decode, saved_lw_into, buf_slots, saved_dtypes);
+          if (saved_bp) fpr.set_branch_points_fn(*saved_bp);
+          if (!saved_sk.empty()) fpr.set_stage_kernels(saved_sk);
+          plan::TimeSource fts(sp, plan::BatchKind::fused_decode);
+          plan::MoveCost fmv(fts);
+          std::string fmiss;
+          if (auto fp_opt = plan::PlanPrices::build(fused_dom, saved_fused_cands, fpr, fmv, plan::choose, &fmiss,
+                                                    reason);
+              fp_opt && fp_opt->valid) {
+            br.fused = std::make_shared<plan::PlanPrices>(std::move(*fp_opt));
+          }
           br.ok = true;
           br.build_ms = std::max(0.0, os::now_ms() - t0);
           return br;
         },
         /*debounce_ms=*/25);
-    step4_prices_mgr_->publish_initial(*step4_runtime_baked_, std::move(single_ptr), nullptr, "load", 0.0);
+    step4_prices_mgr_->publish_initial(*step4_runtime_baked_, std::move(single_ptr), std::move(fused_ptr), "load", 0.0);
   } else {
     step4_prices_mgr_.reset();
     step4_runtime_baked_.reset();
+    const std::string ref_why =
+        "no PlanPrices built: backend lacks startup_probe and no SpeedTable was supplied";
+    log::error("flyx: %s", ref_why.c_str());
+    if (step4_plan_trace_ && step4_plan_trace_->enabled()) {
+      step4_plan_trace_->write_refusal("prices_build", ref_why, "");
+    }
+    step4_clear_plan_cache();
+    plan::free_plans(api_, &plans_);
+    if (bm_) {
+      invalidate_new_planner_wall_quotes();
+      api_->close(bm_);
+      bm_ = nullptr;
+    }
+    if (err) *err = fit_refusal_reason("unmeasured_scope", ref_why);
+    return false;
   }
 
   if (opt_.plan_shadow && api_->plan_facts && api_->estimate_load) {

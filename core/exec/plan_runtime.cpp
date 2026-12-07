@@ -444,34 +444,39 @@ ExecutorUnitResult DefaultPlanExecutor::run(const ExecutorUnitRequest& req, Lowe
 
   const bool need_move = req.plan.experts_per_layer != req.r0_experts;
   bool moved = false;
+  std::string out_quote_id;
   if (need_move) {
-    if (!ops_.set_expert_residency) {
+    if (!ops_.apply_move_out || !ops_.settle_move_back) {
       res.ok = false;
       res.needs_rebuild = true;
-      res.refusal_reason = "executor refused move: set_expert_residency unavailable";
+      res.refusal_reason = "executor refused move: L2-quoted apply_candidate/settle_return unavailable";
       return res;
     }
-    flyx_residency_cost cost{};
     const double t0 = now_fn();
-    const int rc = ops_.set_expert_residency(req.plan.experts_per_layer, &cost);
+    const ExecutorMoveOutcome mv = ops_.apply_move_out(req.plan, req.r0_experts, req.return_fence_bytes);
     const double wall = std::max(0.0, now_fn() - t0);
-    const double ms = cost.ms > 0.0 ? cost.ms : wall;
-    res.residency_calls.push_back(ExecutorResidencyCall{req.plan.experts_per_layer, cost.bytes, cost.pages, ms, rc});
-    if (rc != 0) {
+    const double ms = mv.ms > 0.0 ? mv.ms : wall;
+    res.residency_calls.push_back(ExecutorResidencyCall{
+        req.plan.experts_per_layer, mv.quote_id, mv.moved_bytes, mv.moved_pages, ms,
+        (mv.valid && mv.status == plan::ApplyStatus::applied) ? 0 : 1, mv.status});
+    if (!mv.valid || mv.quote_id.empty() || mv.status != plan::ApplyStatus::applied) {
       res.ok = false;
       res.needs_rebuild = true;
-      res.refusal_reason = "executor refused residency move out (rc=" + std::to_string(rc) + ")";
+      res.refusal_reason =
+          mv.reason.empty() ? "executor refused residency move out: missing L2 quote or apply_candidate rejected"
+                            : "executor refused residency move out: " + mv.reason;
       return res;
     }
     moved = true;
+    out_quote_id = mv.quote_id;
     res.actual_move_out_ms = ms;
-    if (sink && cost.bytes > 0 && ms > 0.0) {
+    if (sink && mv.moved_bytes > 0 && ms > 0.0) {
       LiveSample ls;
       ls.kind = LiveSample::Kind::residency_change;
       ls.residency_direction = (req.plan.experts_per_layer < req.r0_experts)
                                    ? plan::ResidencySeries::Direction::shrink
                                    : plan::ResidencySeries::Direction::grow;
-      ls.bytes = double(cost.bytes);
+      ls.bytes = double(mv.moved_bytes);
       ls.min_ms = ms;
       ls.max_ms = ms;
       ls.sample_count = 1;
@@ -494,10 +499,9 @@ ExecutorUnitResult DefaultPlanExecutor::run(const ExecutorUnitRequest& req, Lowe
       res.ok = false;
       res.needs_rebuild = true;
       res.refusal_reason = "executor pass failed (rc=" + std::to_string(rc) + ")";
-      // Attempt best-effort return before reporting failure if we moved.
-      if (moved && ops_.set_expert_residency) {
-        flyx_residency_cost back{};
-        (void)ops_.set_expert_residency(req.r0_experts, &back);
+      // Settle return through L2-quoted settle_return before reporting failure if we moved.
+      if (moved && ops_.settle_move_back) {
+        (void)ops_.settle_move_back(req.r0_experts, out_quote_id);
       }
       return res;
     }
@@ -516,26 +520,29 @@ ExecutorUnitResult DefaultPlanExecutor::run(const ExecutorUnitRequest& req, Lowe
   }
 
   if (moved) {
-    flyx_residency_cost back{};
     const double t0 = now_fn();
-    const int rc = ops_.set_expert_residency(req.r0_experts, &back);
+    const ExecutorMoveOutcome back = ops_.settle_move_back(req.r0_experts, out_quote_id);
     const double wall = std::max(0.0, now_fn() - t0);
     const double ms = back.ms > 0.0 ? back.ms : wall;
-    res.residency_calls.push_back(ExecutorResidencyCall{req.r0_experts, back.bytes, back.pages, ms, rc});
-    if (rc != 0) {
+    res.residency_calls.push_back(ExecutorResidencyCall{
+        req.r0_experts, back.quote_id, back.moved_bytes, back.moved_pages, ms,
+        (back.valid && back.status == plan::ApplyStatus::applied) ? 0 : 1, back.status});
+    if (!back.valid || back.quote_id.empty() || back.status != plan::ApplyStatus::applied) {
       res.ok = false;
       res.needs_rebuild = true;
-      res.refusal_reason = "executor refused residency return to R0 (rc=" + std::to_string(rc) + ")";
+      res.refusal_reason =
+          back.reason.empty() ? "executor refused residency return to R0: missing L2 quote or settle_return rejected"
+                              : "executor refused residency return to R0: " + back.reason;
       return res;
     }
     res.actual_move_back_ms = ms;
-    if (sink && back.bytes > 0 && ms > 0.0) {
+    if (sink && back.moved_bytes > 0 && ms > 0.0) {
       LiveSample ls;
       ls.kind = LiveSample::Kind::residency_change;
       ls.residency_direction = (req.r0_experts < req.plan.experts_per_layer)
                                    ? plan::ResidencySeries::Direction::shrink
                                    : plan::ResidencySeries::Direction::grow;
-      ls.bytes = double(back.bytes);
+      ls.bytes = double(back.moved_bytes);
       ls.min_ms = ms;
       ls.max_ms = ms;
       ls.sample_count = 1;

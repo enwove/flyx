@@ -4,12 +4,14 @@
 //   (1) --plan-trace off -> zero file created;
 //   (2) valid Engine::load -> choose_residency, load_admission, opened_placement emitted (0 refusals);
 //   (3) refused Engine::load (post-lower opened_placement error) -> ONLY load_refusal emitted (0 admissions/placements).
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "core/exec/engine.h"
@@ -20,6 +22,7 @@
 #include "core/plan/offload_plan.h"
 #include "core/plan/plan_prices.h"
 #include "core/plan/speed_table.h"
+#include "core/speculation/batch_schedule.h"
 #include "tests/common/check.h"
 #include "tests/core/modelfile/write_flyx.h"
 #include "third_party/nlohmann/json.hpp"
@@ -528,6 +531,173 @@ void real_load_trace_success_and_off() {
           },
           &res, &err);
       check(rc == 0 && tokens_off == tokens_on, "e2e gen OFF vs ON: greedy tokens match identically");
+    }
+  }
+
+  // (6) FLYX_USE_NEW_PLANNER=1 on cpu_ref WITHOUT startup measurement support and WITHOUT injected SpeedTable
+  //     MUST refuse Engine::load explicitly naming the missing scope (never silently generate).
+  {
+    ScopedEnv on_guard(env::kUseNewPlanner, "1");
+    EngineOptions eo;
+    eo.backend = "cpu_ref";
+    eo.max_ctx = 128;
+    eo.ctx_given = true;
+    eo.prefill_chunk = 64;
+    eo.speculative = false;
+    eo.ram_reserve = 0;
+    Engine e;
+    std::string err;
+    const bool loaded = e.load(model_path, eo, &err);
+    check(!loaded && !err.empty(),
+          "cpu_ref with FLYX_USE_NEW_PLANNER=1 and no startup probe refuses load (" + err + ")");
+  }
+
+  // (7) Executed winner_split matches planned pass widths (including multi-pass split),
+  //     and captured-graph notification rebuilds PlanPrices (clearing decode reuse cache) + charges 0.0 ms capture.
+  {
+    const fs::path trace_split = tmp_dir / "real-gen-split.jsonl";
+    ScopedEnv on_guard(env::kUseNewPlanner, "1");
+    EngineOptions eo;
+    eo.backend = "cpu_ref";
+    eo.max_ctx = 128;
+    eo.ctx_given = true;
+    eo.prefill_chunk = 32;
+    eo.speculative = false;
+    eo.ram_reserve = 0;
+    eo.plan_trace_path = trace_split.string();
+    Engine e;
+    e.set_speed_table_for_test(speed, stage_kernels);
+    std::string err;
+    check(e.load(model_path, eo, &err), "split test: Engine::load succeeds (" + err + ")");
+    const uint64_t gen_before = e.step4_prices_generation();
+    Session s(&e);
+    check(s.init(&err), "split test: Session::init succeeds (" + err + ")");
+    GenerateRequest req;
+    req.prompt.assign(40, 1);  // > 32 -> must execute multi-pass winner_split
+    req.max_new_tokens = 4;
+    req.ignore_eos = true;
+    req.sampling.temperature = 0.0f;
+    std::vector<int> executed_pass_widths;
+    int prev_done = 0;
+    req.on_prefill = [&](int done, int /*total*/) {
+      if (done > prev_done) {
+        executed_pass_widths.push_back(done - prev_done);
+        prev_done = done;
+      }
+    };
+    GenerateResult res;
+    std::vector<int32_t> toks;
+    const int rc = generate(
+        s, req,
+        [&](std::string_view, const int32_t* t, int n) {
+          for (int i = 0; i < n; ++i) toks.push_back(t[i]);
+          return true;
+        },
+        &res, &err);
+    check(rc == 0 && toks.size() == 4, "split test: generate succeeds (" + err + ")");
+    // Wait briefly for debounced graph_captured rebuild (25 ms debounce) and verify generation advanced.
+    for (int i = 0; i < 40 && e.step4_prices_generation() == gen_before; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    const uint64_t gen_after = e.step4_prices_generation();
+    check(gen_after > gen_before, "captured graph triggers debounced PlanPrices rebuild (gen " +
+                                      std::to_string(gen_before) + " -> " + std::to_string(gen_after) + ")");
+    const auto rebuilt_prices = e.plan_prices_manager()->current_prices(plan::BatchKind::single);
+    check(rebuilt_prices && !rebuilt_prices->baked.cached_graph_plans.empty(),
+          "rebuilt PlanPrices records captured graph plans for 0.0 ms graph capture");
+
+    // Verify executed prefill pass widths match winner_split recorded in the unit trace.
+    std::ifstream f(trace_split);
+    std::vector<int> traced_pass_widths;
+    bool saw_prefill_unit = false;
+    std::string line;
+    while (std::getline(f, line)) {
+      if (line.empty()) continue;
+      const json j = json::parse(line);
+      if (j.at("type") == "unit" && j.value("rows", 0) == 40) {
+        saw_prefill_unit = true;
+        if (j.contains("split_runs") && j["split_runs"].is_array()) {
+          for (const auto& run : j["split_runs"]) {
+            const int w = run.value("width", 0);
+            const int c = run.value("count", 0);
+            for (int k = 0; k < c; ++k) traced_pass_widths.push_back(w);
+          }
+        }
+      }
+    }
+    check(saw_prefill_unit && executed_pass_widths.size() >= 2 && executed_pass_widths == traced_pass_widths,
+          "executed prefill pass widths match picked winner_split exactly");
+
+    // (8) Unpriceable runtime unit (exceeding measured rows domain / max_ctx) refuses cleanly with zero fallback.
+    // Force a lookup past the built domain via pick_step4_unit_plan and verify refusal names reason.
+    plan::PickScratch ref_scratch;
+    const auto ref_res = e.pick_step4_unit_plan(plan::make_single_key(9999, 0), ref_scratch, 999);
+    check(!ref_res.picked.plan && ref_res.picked.no_plan == plan::NoPlanReason::rows_out_of_range,
+          "runtime out-of-range unit refuses explicitly with rows_out_of_range (zero fallback)");
+  }
+
+  // (9) BatchCostModel / plan_batches under FLYX_USE_NEW_PLANNER (require_fused_plan_prices):
+  //     - missing fused PlanPrices MUST refuse with NoPlanReason::no_table (never fall back to old batch_ms);
+  //     - attached fused PlanPrices MUST populate ScheduledBatch::picked_plan for every batch.
+  {
+    BatchCostModel bcm;
+    bcm.build({0}, {-1}, {1.0}, {}, {});
+    bcm.set_require_fused_plan_prices(true);
+
+    RoundCandidate c0;
+    c0.choice = RoundChoice{false, 0, 0, -1, false};
+    c0.expected_tokens = 1.0;
+    c0.solo_ms = 1.0;
+    c0.batchable = true;
+    c0.preferred = true;
+    c0.context_length = 4;
+    c0.session = 0;
+    RoundCandidate c1 = c0;
+    c1.session = 0;
+
+    std::vector<std::vector<RoundCandidate>> sessions = {{c0}, {c1}};
+    plan::PickScratch bscratch;
+    plan::NoPlanReason refusal = plan::NoPlanReason::none;
+    const auto empty_batches = plan_batches(bcm, sessions, &bscratch, &refusal);
+    check(empty_batches.empty() && refusal == plan::NoPlanReason::no_table,
+          "BatchCostModel refuses fused batch with no_table when fused PlanPrices missing (zero fallback)");
+
+    // Build real fused_decode PlanPrices from a fused SpeedTable and verify picked_plan is returned.
+    plan::SpeedTable fused_speed = speed;
+    for (const auto& s_in : speed.measurement_series) {
+      plan::MeasurementSeries fs = s_in;
+      fs.batch = plan::BatchKind::fused_decode;
+      std::string diag;
+      plan::insert_measurement_series(fused_speed, fs, &diag);
+    }
+    ScopedEnv on_guard(env::kUseNewPlanner, "1");
+    EngineOptions eo;
+    eo.backend = "cpu_ref";
+    eo.max_ctx = 128;
+    eo.ctx_given = true;
+    eo.prefill_chunk = 32;
+    eo.speculative = false;
+    eo.ram_reserve = 0;
+    Engine e;
+    e.set_speed_table_for_test(fused_speed, stage_kernels);
+    std::string err;
+    check(e.load(model_path, eo, &err), "fused batch test: Engine::load succeeds (" + err + ")");
+    const auto fused_prices = e.plan_prices_manager()->current_prices(plan::BatchKind::fused_decode);
+    check(fused_prices && fused_prices->valid, "fused batch test: fused_decode PlanPrices published");
+    if (fused_prices && fused_prices->valid) {
+      bcm.attach_fused_plan_prices(fused_prices);
+      refusal = plan::NoPlanReason::none;
+      const auto batches = plan_batches(bcm, sessions, &bscratch, &refusal);
+      std::string miss;
+      for (const auto& ev : bscratch.evaluated) {
+        if (!ev.ok && !ev.missing.empty()) {
+          miss = ev.missing;
+          break;
+        }
+      }
+      check(refusal == plan::NoPlanReason::none && !batches.empty() && batches[0].picked_plan.has_value(),
+            "BatchCostModel populates ScheduledBatch::picked_plan from fused_decode PlanPrices (refusal=" +
+                std::string(plan::no_plan_reason_name(refusal)) + ", miss=" + miss + ")");
     }
   }
 }

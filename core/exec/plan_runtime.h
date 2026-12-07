@@ -9,8 +9,8 @@
 //   - PlanPricesManager: debounced background PlanPrices rebuild on BakedState
 //     changes with atomic shared_ptr swap for lock-free zero-alloc lookups.
 //   - PlanExecutor seam (Section 13): plain-data interface + DefaultPlanExecutor
-//     mapping OffloadPlan -> backend calls (set_expert_residency, cached passes,
-//     return to R0, refusal without fallback).
+//     mapping OffloadPlan -> L2-quoted apply_candidate/settle_return residency
+//     round trip, cached lowered passes, and refusal without fallback.
 #pragma once
 
 #include <atomic>
@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/exec/apply_candidate.h"
 #include "core/exec/measurement_sink.h"
 #include "core/plan/baked_state.h"
 #include "core/plan/offload_plan.h"
@@ -248,10 +249,12 @@ struct ExecutorPassRequest {
 
 struct ExecutorResidencyCall {
   int target_experts = 0;
+  std::string quote_id;
   uint64_t bytes = 0;
   uint32_t pages = 0;
   double ms = 0.0;
   int rc = 0;
+  plan::ApplyStatus status = plan::ApplyStatus::applied;
 };
 
 struct ExecutorPassOutcome {
@@ -265,10 +268,24 @@ struct ExecutorPassOutcome {
   double priced_ms = 0.0;
 };
 
+struct ExecutorMoveOutcome {
+  bool valid = false;
+  plan::ApplyStatus status = plan::ApplyStatus::rejected;
+  std::string quote_id;
+  std::string candidate_id;
+  uint64_t quote_version = 0;
+  uint64_t return_fence_bytes = 0;
+  uint64_t moved_bytes = 0;
+  uint32_t moved_pages = 0;
+  double ms = 0.0;
+  std::string reason;
+};
+
 struct ExecutorUnitRequest {
   plan::BatchKind kind = plan::BatchKind::single;
   int r0_experts = 0;
   plan::OffloadPlan plan;
+  uint64_t return_fence_bytes = 0;
   double priced_move_out_ms = 0.0;
   double priced_move_back_ms = 0.0;
   std::vector<ExecutorPassRequest> passes;
@@ -294,8 +311,12 @@ class PlanExecutor {
 };
 
 // Backend execution callbacks (plain C ABI boundary wrapper in core/exec).
+// Residency moves out and back MUST carry L2 quotes through apply_candidate / settle_return
+// (never raw set_expert_residency).
 struct ExecutorBackendOps {
-  std::function<int(int experts_per_layer, flyx_residency_cost* out)> set_expert_residency;
+  std::function<ExecutorMoveOutcome(const plan::OffloadPlan& target, int r0_experts, uint64_t return_fence_bytes)>
+      apply_move_out;
+  std::function<ExecutorMoveOutcome(int r0_experts, const std::string& out_quote_id)> settle_move_back;
   std::function<int(flyx_plan* plan, const ExecutorPassRequest& pass, double* elapsed_ms_out,
                     std::vector<RouterRowCounts>* router_out, std::string* call_name_out)>
       run_pass;

@@ -360,7 +360,11 @@ class Generation {
   uint64_t step4_gen_id_ = 0;
   bool step4_prefill_picked_ = false;
   bool step4_prefill_moved_ = false;
+  int step4_prefill_r0_experts_ = 0;
+  int step4_prefill_r0_rows_ = 0;
   plan::OffloadPlan step4_prefill_plan_{};
+  std::vector<int> step4_prefill_passes_;
+  size_t step4_prefill_pass_idx_ = 0;
   flyx_plan* step4_prefill_handle_ = nullptr;
   uint64_t step4_prefill_unit_id_ = 0;
   plan::PickScratch step4_pick_scratch_;

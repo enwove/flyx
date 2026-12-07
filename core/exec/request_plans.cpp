@@ -1272,14 +1272,17 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
       log::info("flyx: request-boundary new planner shadow: unavailable (unresolved load placement)");
     }
   }
-  if (plan::use_new_planner() && new_planner_.initialized &&
-      deferred_return_fence_bytes_.load(std::memory_order_acquire) > 0) {
-    const auto settled = settle_replace_return(generations() > 1);
-    if (settled.status == plan::ApplyStatus::isolated) {
-      s.discard_after_isolation(settled.reason);
-      if (note) *note = settled.reason;
-      return false;
+  if (plan::use_new_planner() && new_planner_.initialized) {
+    if (deferred_return_fence_bytes_.load(std::memory_order_acquire) > 0) {
+      const auto settled = settle_replace_return(generations() > 1);
+      if (settled.status == plan::ApplyStatus::isolated) {
+        s.discard_after_isolation(settled.reason);
+        if (note) *note = settled.reason;
+        return false;
+      }
     }
+    if (note) *note = "new planner defers residency and plan choice to pick_offload_plan";
+    return false;
   }
   // The backend route query can wait for an expert residency move by another generation.
   if (generations() != 1) return *note = "kept: other generations run", false;
