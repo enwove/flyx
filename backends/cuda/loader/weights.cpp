@@ -118,6 +118,10 @@ void make_head_fp8(flyx_bmodel* m) {
     if (is_drafter_only_head(m, bi)) continue;
     Block& b = m->blocks[bi];
     if (auto* h = std::get_if<HeadBlock>(&b); h && h->w && h->hidden % 32 == 0 && !h->w8) {
+      if (h->lora) {  // its scores w's alone, which the adapter moves: the whole head
+        if (m->verbose) std::fprintf(stderr, "flyx-cuda: no e4m3 head copy for a head with an adapter; the whole head\n");
+        continue;
+      }
       if (!ko.head_fp8 && h->softcap > 0.f) {
         if (m->verbose)
           std::fprintf(stderr, "flyx-cuda: no certified head for a softcapped head (softcap %g); the whole head\n",

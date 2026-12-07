@@ -514,6 +514,7 @@ struct RowBufs {
   float* lora = nullptr;  // the target's adapters' first products (RowNeeds::lora a row; none without adapters)
   float* lora_part = nullptr;  // their slices' sums (lora_down_rows; RowNeeds::lora_part a row, kLoraEarlyRows rows)
   float* pli = nullptr;  // the pass's per-layer inputs (RowNeeds::per_layer a row; Gemma 4's E2B / E4B)
+  int* lora_ids = nullptr;  // a sparse MoE's routes as expert ids, before moe_place_ids makes them slots (its adapters')
   // Inkling-2 pass-local scratch (null for models without RelAttnBlock / MoeBlock).
   float *ple_embed = nullptr, *ple_input = nullptr;
   int* ple_ids = nullptr;
@@ -557,6 +558,7 @@ struct RowNeeds {
   int split_state = 0;                      // prefill windowed split attention warp state (floats per row, <= 16 rows)
   int lora = 0;                             // the target's adapters' first products: q|k|v's (3 rank), gate|up's
   int lora_part = 0;                        // their slices' sums a row, the most of any linear (lora_down_rows)
+  bool lora_moe = false;                    // a sparse MoE's routed experts with adapters (RowBufs::lora_ids)
   int feats = 0, cx = 0, ckv = 0;           // DFlash2/DSpark context: tapped features, fc output, K/V projections
   int per_layer = 0;                        // per-layer inputs: layers x dim floats (Gemma 4's E2B / E4B)
   bool mtp = false;                         // MTP context rows (2 x hidden, hidden, hidden)

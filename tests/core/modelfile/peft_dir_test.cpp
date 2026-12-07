@@ -184,6 +184,70 @@ int main() {
           "svd-extraction names: L2.gdn.a's lora_a and lora_b" + (ok ? std::string() : ": " + err));
   }
 
+  {  // Inkling-2 as Tinker names and packs it: the relative attention's linears, the routed experts (gate and up share
+     // one lora_A, down one lora_B: [1, ...], read as the matrix they hold), and the head.
+    const std::string p = "language_model.layers.";
+    std::vector<Tensor> t;
+    for (const Tensor& x : pair(p + "0.attn.wq_du", 16, 64, 96)) t.push_back(x);
+    for (const Tensor& x : pair(p + "0.attn.gate_attn", 16, 64, 96)) t.push_back(x);
+    for (const char* w : {"w1", "w3"}) {
+      t.push_back({p + "1.mlp.experts." + w + ".lora_A.weight", "F32", {1, 16, 64}});
+      t.push_back({p + "1.mlp.experts." + w + ".lora_B.weight", "F32", {4, 32, 16}});
+    }
+    t.push_back({p + "1.mlp.experts.w2.lora_A.weight", "F32", {4, 16, 32}});
+    t.push_back({p + "1.mlp.experts.w2.lora_B.weight", "F32", {1, 64, 16}});  // tensor 10
+    for (const Tensor& x : pair("language_model.lm_head", 16, 64, 128)) t.push_back(x);
+    std::string why;
+    std::vector<std::string> linears;
+    int layers = 0;
+    const bool listed = flyx::modelfile::peft_header_ok(header_of(t), 16, &why, &linears, &layers);
+    flyx::ModelFile f;
+    std::string err;
+    const bool ok = add(write_adapter(root, "inkling2", config(16, 32), t), &f, &err);
+    check(listed && ok, "inkling2 adapter listed and read" + (ok ? std::string() : ": " + err) + why);
+    if (ok) {
+      const json& l = f.header()["companions"][0]["lora"];
+      check(l["layers"] == 2 && layers == 2 &&
+                l["linears"] == json({"head", "moe.down", "moe.gate", "moe.up", "rel.gate", "rel.q"}) &&
+                l["linears"] == json(linears),
+            "inkling2: 2 layers, the head, the experts' three linears, q and gate");
+      const auto view = [&](const std::string& n) { return f.tensor(flyx::ModelFile::companion_name(0, n)); };
+      const flyx_tensor_view* ga = view("target.L1.moe.gate.lora_a");
+      const flyx_tensor_view* gb = view("target.L1.moe.gate.lora_b");
+      const flyx_tensor_view* da = view("target.L1.moe.down.lora_a");
+      const flyx_tensor_view* db = view("target.L1.moe.down.lora_b");
+      check(ga && ga->ndim == 2 && ga->shape[0] == 16 && ga->shape[1] == 64 && gb && gb->ndim == 3 &&
+                gb->shape[0] == 4 && gb->shape[1] == 32 && gb->shape[2] == 16,
+            "inkling2: moe.gate's shared lora_A [16, 64], its lora_B [4, 32, 16] an expert each");
+      check(da && da->ndim == 3 && da->shape[0] == 4 && da->shape[2] == 32 && db && db->ndim == 2 &&
+                db->shape[0] == 64 && db->shape[1] == 16 && db->nbytes == 64 * 16 * 4 &&
+                reinterpret_cast<const uint8_t*>(db->data)[0] == 10,
+            "inkling2: moe.down's lora_A [4, 16, 32], its shared lora_B [64, 16], its bytes in place");
+      const flyx_tensor_view* q = view("target.L0.rel.q.lora_b");
+      const flyx_tensor_view* hb = view("target.head.lora_b");
+      check(q && q->shape[0] == 96 && hb && hb->ndim == 2 && hb->shape[0] == 128 && hb->shape[1] == 16 &&
+                std::string(hb->name) == "target.head.lora_b",
+            "inkling2: L0.rel.q.lora_b [96, 16], head.lora_b [128, 16]");
+    }
+    // An expert stack packed otherwise: refused by the listing and the load, its packing named.
+    const std::string e = p + "1.mlp.experts.";
+    refused_both(root, "experts_unshared_a", 16,
+                 {{e + "w1.lora_A.weight", "F32", {4, 16, 64}}, {e + "w1.lora_B.weight", "F32", {4, 32, 16}}},
+                 "a routed expert stack's lora_A is [1, r, in]");
+    refused_both(root, "experts_2d", 16,
+                 {{e + "w2.lora_A.weight", "F32", {16, 32}}, {e + "w2.lora_B.weight", "F32", {1, 64, 16}}},
+                 "a routed expert stack's lora_A is [experts, r, in]");
+    refused_both(root, "experts_wrong_rank", 16,
+                 {{e + "w3.lora_A.weight", "F32", {1, 8, 64}}, {e + "w3.lora_B.weight", "F32", {4, 32, 8}}},
+                 "is not of rank r = 16");
+    refused_both(root, "attn_3d", 16,
+                 {{p + "0.attn.wo_ud.lora_A.weight", "F32", {1, 16, 64}}, {p + "0.attn.wo_ud.lora_B.weight", "F32", {64, 16}}},
+                 "not a matrix");
+    refused_both(root, "empty_dim", 16,
+                 {{e + "w1.lora_A.weight", "F32", {1, 16, 64}}, {e + "w1.lora_B.weight", "F32", {0, 32, 16}}},
+                 "has an empty dimension");
+  }
+
   {  // PEFT's default lora_alpha (8) when the config leaves it out.
     json c = config(4, 0);
     c.erase("lora_alpha");
@@ -201,7 +265,15 @@ int main() {
   refused(root, "modules_to_save", config(8, 16, {{"modules_to_save", {"lm_head"}}}), q, "saved whole");
   refused(root, "not_lora", config(8, 16, {{"peft_type", "IA3"}}), q, "LORA is supported");
   refused(root, "bad_rank", config(0, 16), q, "rank of 1 to 4096");
-  refused(root, "lm_head", config(8, 16), pair("base_model.model.lm_head", 8, 16, 32), "the head's adapter");
+  {  // The head's adapter is read as the head's (a model without one on its head refuses it when it binds).
+    flyx::ModelFile f;
+    std::string err;
+    const bool ok = add(write_adapter(root, "lm_head", config(8, 16), pair("base_model.model.lm_head", 8, 16, 32)), &f, &err);
+    const flyx_tensor_view* b = ok ? f.tensor(flyx::ModelFile::companion_name(0, "target.head.lora_b")) : nullptr;
+    check(ok && b && b->shape[0] == 32 && f.header()["companions"][0]["lora"]["linears"] == json({"head"}) &&
+              f.header()["companions"][0]["lora"]["layers"] == 0,
+          "lm_head: the head's lora_a and lora_b, no layer" + (ok ? std::string() : ": " + err));
+  }
   refused(root, "embedding", config(8, 16),
           {{"base_model.model.model.embed_tokens.lora_embedding_A", "F32", {8, 32}}}, "embedding's adapter");
   refused(root, "vision", config(8, 16), pair("base_model.model.model.visual.blocks.0.attn.qkv", 8, 16, 48),

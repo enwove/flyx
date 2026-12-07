@@ -291,10 +291,12 @@ CompanionLora find_lora(const ModelFile& file, const std::set<std::string>& line
   return l;
 }
 
-flyx_lora Tables::lora(const CompanionLora& l, const std::string& name, int64_t out, int64_t in) {
+flyx_lora Tables::lora(const CompanionLora& l, const std::string& name, std::vector<int64_t> a_shape,
+                       std::vector<int64_t> b_shape) {
   const std::string c = ModelFile::companion_name(l.companion, name);
   if (!l || !has(c + ".lora_a")) return flyx_lora{-1, -1, 0, l.scale};
-  const flyx_lora a{weight(c + ".lora_a", {l.rank, in}), weight(c + ".lora_b", {out, l.rank}), l.rank, l.scale};
+  const flyx_lora a{weight(c + ".lora_a", std::move(a_shape)), weight(c + ".lora_b", std::move(b_shape)), l.rank,
+                    l.scale};
   for (int w : {a.a, a.b}) {
     const int dt = weights[size_t(w)].t->dtype;
     if (dt != FLYX_DT_BF16 && dt != FLYX_DT_F16 && dt != FLYX_DT_F32)
@@ -591,18 +593,19 @@ struct ArchEntry {
   std::unique_ptr<Model> (*open)(const ModelFile&, const ModelOptions&, std::string*);
   bool gguf;    // its GGUF files read too (a Llama's are not: llama.cpp's converter permutes its q and k rows)
   bool vision;  // its build opens a vision projector (--mmproj)
+  bool lora;    // its build runs a PEFT adapter given beside the model (--lora: find_lora)
   const char* reads;  // a part a file may require (format 2's "requires") that the model reads, or null
   const char* ple_table = nullptr;
 };
 
 constexpr ArchEntry kArchitectures[] = {
-    {"qwen35", qwen35::open, true, true, nullptr},
-    {"qwen4exp", qwen4exp::open, true, true, nullptr, qwen4exp::kPleTable},
-    {"qwen3", llama::open, true, false, "lora"},  // Llama's layer with q/k norms; their own adapters (a V-LoRA)
-    {"llama", llama::open, false, false, "lora"},
-    {"inkling2_loop", inkling2::open, true, true, nullptr},
-    {"gpt-oss", gpt_oss::open, true, false, nullptr},
-    {"gemma4", gemma4::open, true, false, nullptr},
+    {"qwen35", qwen35::open, true, true, true, nullptr},
+    {"qwen4exp", qwen4exp::open, true, true, false, nullptr, qwen4exp::kPleTable},
+    {"qwen3", llama::open, true, false, true, "lora"},  // Llama's layer with q/k norms; their own adapters (a V-LoRA)
+    {"llama", llama::open, false, false, true, "lora"},
+    {"inkling2_loop", inkling2::open, true, true, true, nullptr},
+    {"gpt-oss", gpt_oss::open, true, false, false, nullptr},
+    {"gemma4", gemma4::open, true, false, false, nullptr},
 };
 
 // Other names a GGUF's general.architecture gives a model one of the entries above reads, as llama.cpp names a
@@ -632,6 +635,20 @@ const ArchEntry* find_architecture(std::string_view name) {
   for (const ArchEntry& entry : kArchitectures)
     if (name == entry.name) return &entry;
   return nullptr;
+}
+
+// Whether `entry`'s model runs the file's LoRA adapter (--lora), if it was given one.  An architecture whose build
+// never looks for one (Qwen4Exp's, gpt-oss's) would take it for a drafter it does not know.
+bool lora_runs(const ArchEntry& entry, const ModelFile& file, std::string* err) {
+  if (entry.lora) return true;
+  for (int i = 0; i < file.companions(); ++i) {
+    if (!is_lora_companion(file, i)) continue;
+    std::string run;
+    for (const ArchEntry& e : kArchitectures)
+      if (e.lora) run += (run.empty() ? "" : ", ") + std::string(e.name);
+    return *err = std::string("a LoRA adapter (--lora): ") + entry.name + " models run none (" + run + " do)", false;
+  }
+  return true;
 }
 
 // Every name a file may carry for `entry`: its own, then its aliases.
@@ -671,6 +688,7 @@ std::unique_ptr<Model> open(const ModelFile& file, const ModelOptions& o, std::s
     std::vector<std::string> reads;
     if (entry->reads) reads.emplace_back(entry->reads);
     if (!reads_required(file, reads, err)) return nullptr;
+    if (!lora_runs(*entry, file, err)) return *err = alias_note + *err, nullptr;
     try {
       if (std::string why = GgufMeta::rotated_basis(file.header()); !why.empty())
         return *err = "bad model file: " + alias_note + why, nullptr;

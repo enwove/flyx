@@ -414,6 +414,7 @@ void test_quantize_q8_0();
 void test_fused_producers();
 void test_lora();
 void test_lora_kernels();
+void test_moe_lora();
 void test_grouped_conv();
 void test_fp4();
 void test_hybrid_gate_up();  // op_test_hybrid.cu

@@ -62,4 +62,39 @@ inline void linear_expert_f64(const double* x, int K, const double* W_all, int e
   }
 }
 
+// A sparse MoE's routed experts' adapters (backend_abi.h flyx_moe_block::lora, as Tinker packs them: gate's and up's
+// lora_a one the experts share, their lora_b an expert's own; down's lora_a an expert's own, its lora_b shared), on
+// one row, before the biases and the activation as the weights' products are.
+//
+// Gate's or up's second product for expert e: y[n] += sum_j (scale u[j]) b[e][n][j], b [E, N, rank], u = a x the
+// row's first product (one for all its experts, linear_lora's first).
+inline void moe_lora_gate_up(const double* u, int rank, double scale, const double* b_all, int expert, int N,
+                             double* y) {
+  const double* b = b_all + size_t(expert) * size_t(N) * size_t(rank);
+  for (int n = 0; n < N; ++n) {
+    double acc = 0.0;
+    for (int j = 0; j < rank; ++j) acc += scale * u[j] * b[size_t(n) * size_t(rank) + size_t(j)];
+    y[n] += acc;
+  }
+}
+
+// Down's first product, an expert's own a on its activations t [K], weighted by the routing as the expert's output
+// is: v[j] += w (a[e][j] . t), a [E, rank, K], the row's experts in their order.  After them its second product, b the
+// experts share: y[n] += sum_j (scale v[j]) b[n][j], b [H, rank] (moe_lora_down_out).
+inline void moe_lora_down(const double* t, int K, const double* a_all, int expert, double w, int rank, double* v) {
+  const double* a = a_all + size_t(expert) * size_t(rank) * size_t(K);
+  for (int j = 0; j < rank; ++j) {
+    double acc = 0.0;
+    for (int k = 0; k < K; ++k) acc += a[size_t(j) * size_t(K) + size_t(k)] * t[k];
+    v[j] += w * acc;
+  }
+}
+inline void moe_lora_down_out(const double* v, int rank, double scale, const double* b, int H, double* y) {
+  for (int n = 0; n < H; ++n) {
+    double acc = 0.0;
+    for (int j = 0; j < rank; ++j) acc += scale * v[j] * b[size_t(n) * size_t(rank) + size_t(j)];
+    y[n] += acc;
+  }
+}
+
 }  // namespace flyx::ops

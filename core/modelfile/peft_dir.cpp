@@ -2,14 +2,15 @@
 // A LoRA adapter as Hugging Face PEFT saves it: adapter_config.json and adapter_model.safetensors in a directory.
 // Read as a companion of the model it adapts (ModelFile::add): a "lora" description (rank, scale, the linears it
 // sits beside) and its tensors under the names a .flyx file gives a target's own adapters
-// (target.L{l}.{attn,mlp,gdn}.<linear>.lora_{a,b}, python/convert/flyx_convert/lora.py), their bytes read in place
-// in the file's own dtype (F32, BF16 or F16) and in the Hugging Face model's row order ("layout": "hf"): models/<arch>
-// knows how its weights' rows sit against those.
+// (target.L{l}.{attn,mlp,gdn,rel,moe}.<linear>.lora_{a,b}, target.head.lora_{a,b}; python/convert/flyx_convert/lora.py),
+// their bytes read in place in the file's own dtype (F32, BF16 or F16) and in the Hugging Face model's row order
+// ("layout": "hf"): models/<arch> knows how its weights' rows sit against those, and which linears it runs one beside.
 //
-// Only what the engine can run as y = W x + scale b (a x) is read: plain LoRA on the linears of the decoder layers.
-// Anything else in the file (DoRA magnitudes, embedding adapters, modules saved whole, a head's or a vision tower's
-// adapters, ranks or alphas per module) is refused by name, never left out: a model without it would decode another
-// model.
+// Only what the engine can run as y = W x + scale b (a x) is read: plain LoRA on the linears of the decoder layers and
+// on the head, and on a sparse MoE's routed experts as an adapter trained on Tinker packs them (moe.gate / moe.up: one
+// lora_A the experts share, a lora_B each; moe.down: a lora_A each, one lora_B they share).  Anything else in the file
+// (DoRA magnitudes, embedding adapters, modules saved whole, a vision tower's adapters, ranks or alphas per module) is
+// refused by name, never left out: a model without it would decode another model.
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -116,53 +117,69 @@ json lora_config(const json& c) {
   return {{"rank", r}, {"scale", scale}, {"alpha", alpha}, {"rslora", rslora}, {"layout", "hf"}};
 }
 
-// A PEFT tensor name's layer, linear (as a .flyx file names it, "attn.q") and side ('A' or 'B'); false with `why` for
-// a name the engine cannot run.
+// A PEFT tensor name's layer (-1: the head), linear (as a .flyx file names it, "attn.q", "head") and side ('A' or
+// 'B'); false with `why` for a name the engine cannot run.
 //   base_model.model.model.layers.3.self_attn.q_proj.lora_A.weight                      (Qwen3, Llama)
 //   base_model.model.model.language_model.layers.3.linear_attn.in_proj_qkv.lora_B.weight (Qwen3.5 / 3.8)
 //   model.language_model.layers.3.linear_attn.in_proj_qkv.weight.lora_B.default          (the same, as some tools
 //                                                                                        that extract a LoRA by SVD
 //                                                                                        name it)
+//   language_model.layers.3.attn.wq_du.lora_A.weight, ...mlp.experts.w1.lora_B.weight    (Inkling-2 as Tinker names
+//                                                                                        its checkpoint's linears)
+//   base_model.model.lm_head.lora_A.weight, language_model.lm_head.lora_B.weight         (the head)
 bool parse_name(const std::string& name, int* layer, std::string* linear, char* side, std::string* why) {
   // Longer than any model's (the longest above is 85 bytes): refused before the regex, whose backtracking takes a
   // frame of the stack a character.
   if (name.size() > 256) return *why = "a name of " + std::to_string(name.size()) + " bytes, not a decoder layer's LoRA", false;
   static const std::regex re(
-      R"(^(?:base_model\.model\.)?(?:model\.)?(?:language_model\.)?(?:model\.)?layers\.(\d+)\.)"
-      R"((self_attn|mlp|linear_attn)\.(\w+)\.(?:lora_(A|B)(?:\.\w+)?\.weight|weight\.lora_(A|B)(?:\.\w+)?)$)");
+      R"(^(?:base_model\.model\.)?(?:model\.)?(?:language_model\.)?(?:model\.)?)"
+      R"((?:layers\.(\d+)\.(self_attn|attn|mlp|linear_attn)\.((?:experts\.)?\w+)|lm_head)\.)"
+      R"((?:lora_(A|B)(?:\.\w+)?\.weight|weight\.lora_(A|B)(?:\.\w+)?)$)");
   static const std::map<std::string, std::string> linears = {
       {"self_attn.q_proj", "attn.q"},        {"self_attn.k_proj", "attn.k"},       {"self_attn.v_proj", "attn.v"},
       {"self_attn.o_proj", "attn.o"},        {"mlp.gate_proj", "mlp.gate"},        {"mlp.up_proj", "mlp.up"},
       {"mlp.down_proj", "mlp.down"},         {"linear_attn.in_proj_qkv", "gdn.qkv"}, {"linear_attn.in_proj_z", "gdn.z"},
-      {"linear_attn.in_proj_b", "gdn.b"},    {"linear_attn.in_proj_a", "gdn.a"},   {"linear_attn.out_proj", "gdn.out"}};
+      {"linear_attn.in_proj_b", "gdn.b"},    {"linear_attn.in_proj_a", "gdn.a"},   {"linear_attn.out_proj", "gdn.out"},
+      // Inkling-2's relative attention (flyx_rel_attn_block) and routed experts (flyx_moe_block).
+      {"attn.wq_du", "rel.q"},               {"attn.wk_dv", "rel.k"},              {"attn.wv_dv", "rel.v"},
+      {"attn.wo_ud", "rel.o"},               {"attn.gate_attn", "rel.gate"},       {"attn.wr_du", "rel.rel"},
+      {"mlp.experts.w1", "moe.gate"},        {"mlp.experts.w3", "moe.up"},         {"mlp.experts.w2", "moe.down"}};
   std::smatch m;
   if (!std::regex_match(name, m, re)) {
     if (name.find("lora_magnitude_vector") != std::string::npos) *why = "a DoRA magnitude";
     else if (name.find("lora_embedding_") != std::string::npos) *why = "an embedding's adapter";
     else if (name.find("visual") != std::string::npos || name.find("vision") != std::string::npos)
       *why = "a vision tower's adapter";
-    else if (name.find("lm_head") != std::string::npos) *why = "the head's adapter";
     else if (name.find("embed_tokens") != std::string::npos) *why = "the embedding's adapter";
-    else *why = "not a decoder layer's LoRA";
+    else *why = "not a decoder layer's or the head's LoRA";
     return false;
   }
+  *side = (m[4].matched ? m.str(4) : m.str(5))[0];
+  if (!m[1].matched) return *layer = -1, *linear = "head", true;
   const auto it = linears.find(m.str(2) + "." + m.str(3));
   if (it == linears.end()) return *why = "an adapter on " + m.str(2) + "." + m.str(3) + ", a linear flyx does not adapt", false;
   const std::string digits = m.str(1);
   if (digits.size() > 5) return *why = "a layer past any model's", false;
   *layer = std::stoi(digits);
   *linear = it->second;
-  *side = (m[4].matched ? m.str(4) : m.str(5))[0];
   return true;
 }
 
-// One tensor of the safetensors header as read_peft_dir reads it: a decoder layer's linear, F32, BF16 or F16, lora_A
-// [r, in] or lora_B [out, r].  false with `why` (its name first).
+std::string dims(const std::vector<int64_t>& shape) {
+  std::string s;
+  for (size_t i = 0; i < shape.size(); ++i) s += (i ? ", " : "[") + std::to_string(shape[i]);
+  return s + "]";
+}
+
+// One tensor of the safetensors header as read_peft_dir reads it: a decoder layer's linear or the head, F32, BF16 or
+// F16, lora_A [r, in] and lora_B [out, r]; a routed expert stack's in Tinker's packing, where the side the experts share
+// is [1, r, in] or [1, out, r] (read as the matrix it holds) and the other one [E, r, in] or [E, out, r].  false with
+// `why` (its name first).
 struct Tensor {
-  int layer = 0, dtype = -1;
+  int layer = 0, dtype = -1;  // layer -1: the head
   std::string linear;
   char side = 0;
-  std::vector<int64_t> shape;
+  std::vector<int64_t> shape;  // as read: the shared side of an expert stack without its leading 1
 };
 bool check_tensor(const std::string& key, const json& r, int64_t rank, Tensor* t, std::string* why) {
   const std::string name = shown(key);
@@ -172,10 +189,23 @@ bool check_tensor(const std::string& key, const json& r, int64_t rank, Tensor* t
   t->dtype = dtype_of(dtype);
   if (t->dtype < 0) return *why = name + ": dtype " + dtype + " (F32, BF16 or F16)", false;
   t->shape = r.at("shape").get<std::vector<int64_t>>();
-  if (t->shape.size() != 2 || t->shape[0] <= 0 || t->shape[1] <= 0) return *why = name + ": not a matrix", false;
-  if ((t->side == 'A' ? t->shape[0] : t->shape[1]) != rank)
-    return *why = name + ": shape [" + std::to_string(t->shape[0]) + ", " + std::to_string(t->shape[1]) +
-                  "] is not of rank r = " + std::to_string(rank) + " (lora_A [r, in], lora_B [out, r])",
+  for (int64_t d : t->shape)
+    if (d <= 0) return *why = name + ": shape " + dims(t->shape) + " has an empty dimension", false;
+  if (t->linear.starts_with("moe.")) {
+    // gate and up: one lora_A shared, a lora_B per expert; down: a lora_A per expert, one lora_B shared.
+    const bool shared = (t->side == 'A') == (t->linear != "moe.down");
+    if (t->shape.size() != 3 || (shared && t->shape[0] != 1))
+      return *why = name + ": shape " + dims(t->shape) + "; a routed expert stack's lora_" + t->side + " is " +
+                    (shared ? "[1, " : "[experts, ") + (t->side == 'A' ? "r, in]" : "out, r]") +
+                    " (gate and up share their lora_A, down its lora_B)",
+             false;
+    if (shared) t->shape.erase(t->shape.begin());
+  } else if (t->shape.size() != 2) {
+    return *why = name + ": shape " + dims(t->shape) + ", not a matrix", false;
+  }
+  if ((t->side == 'A' ? t->shape[t->shape.size() - 2] : t->shape.back()) != rank)
+    return *why = name + ": shape " + dims(r.at("shape").get<std::vector<int64_t>>()) + " is not of rank r = " +
+                  std::to_string(rank) + " (lora_A [r, in], lora_B [out, r])",
            false;
   return true;
 }
@@ -186,9 +216,13 @@ bool check_tensor(const std::string& key, const json& r, int64_t rank, Tensor* t
 // loadable loads.  false with `why`.
 struct Paired {
   std::vector<std::pair<std::string, Tensor>> tensors;  // the header's key and its tensor, in the header's order
-  std::set<std::string> linears;                         // those it sits beside ("attn.q", "gdn.qkv", ...)
-  int layers = 0;                                        // one past its last layer
+  std::set<std::string> linears;                         // those it sits beside ("attn.q", "gdn.qkv", "head", ...)
+  int layers = 0;                                        // one past its last layer (the head is none)
 };
+// Where a tensor sits: "L3.attn.q", "head".
+std::string place(const Tensor& t) {
+  return t.layer < 0 ? t.linear : "L" + std::to_string(t.layer) + "." + t.linear;
+}
 bool pair_tensors(const json& h, int64_t rank, Paired* out, std::string* why) {
   if (!h.is_object()) return *why = "not a JSON object", false;
   std::map<std::string, std::pair<bool, bool>> sides;  // "L3.attn.q" -> whether its lora_A and its lora_B were seen
@@ -196,7 +230,7 @@ bool pair_tensors(const json& h, int64_t rank, Paired* out, std::string* why) {
     if (it.key() == "__metadata__") continue;
     Tensor t;
     if (!check_tensor(it.key(), it.value(), rank, &t, why)) return false;
-    const std::string key = "L" + std::to_string(t.layer) + "." + t.linear;
+    const std::string key = place(t);
     auto& [a, b] = sides.try_emplace(key, false, false).first->second;
     bool& seen = t.side == 'A' ? a : b;
     if (seen) return *why = shown(it.key()) + ": a second lora_" + t.side + " on " + key, false;
@@ -313,12 +347,11 @@ bool read_peft_dir(const std::string& dir, std::vector<std::unique_ptr<os::Mappe
       uint64_t want = 0;
       if (!plain_tensor_nbytes(v.dtype, t.shape, &want) || offsets[1] - offsets[0] != want)
         return *err = dir + ": " + shown(key) + ": byte size does not match shape and dtype", false;
-      v.ndim = 2;
-      v.shape[0] = t.shape[0];
-      v.shape[1] = t.shape[1];
+      v.ndim = int32_t(t.shape.size());
+      for (size_t d = 0; d < t.shape.size(); ++d) v.shape[d] = t.shape[d];
       v.data = p + data_start + offsets[0];
       v.nbytes = offsets[1] - offsets[0];
-      const std::string name = "target.L" + std::to_string(t.layer) + "." + t.linear + (t.side == 'A' ? ".lora_a" : ".lora_b");
+      const std::string name = "target." + place(t) + (t.side == 'A' ? ".lora_a" : ".lora_b");
       out->index[name] = out->tensors.size();
       out->names.push_back(name);
       out->tensors.push_back(v);

@@ -859,6 +859,12 @@ void rel_attn_mixer(RefSeq* s, const flyx_rel_attn_block& B, bool verify) {
   lin(M, B.rel, inputs[0].data(), R, H, nh * dr, rel_q.data(), R);
   lin(M, B.sink_proj, inputs[0].data(), R, H, nh, sink.data(), R);
   lin(M, B.gate, inputs[0].data(), R, H, q_dim, gate.data(), R);
+  // Its adapters (ABI 92) on the rows each linear read: q, rel and gate the q input's, k and v their own.
+  lora(M, B.lora[FLYX_REL_LIN_Q], inputs[0].data(), R, H, q_dim, q.data());
+  lora(M, B.lora[FLYX_REL_LIN_K], inputs[1].data(), R, H, kv_dim, k_raw.data());
+  lora(M, B.lora[FLYX_REL_LIN_V], inputs[2].data(), R, H, kv_dim, v_raw.data());
+  lora(M, B.lora[FLYX_REL_LIN_REL], inputs[0].data(), R, H, nh * dr, rel_q.data());
+  lora(M, B.lora[FLYX_REL_LIN_GATE], inputs[0].data(), R, H, q_dim, gate.data());
 
   Vec k_dyn, v_dyn;
   if (B.k_conv_proj >= 0) {
@@ -911,6 +917,7 @@ void rel_attn_mixer(RefSeq* s, const flyx_rel_attn_block& B, bool verify) {
   for (size_t i = 0; i < o.size(); ++i) o[i] *= sigmoid(gate[i]);
   Vec ao(size_t(R) * size_t(H));
   lin(M, B.o, o.data(), R, q_dim, H, ao.data(), R);
+  lora(M, B.lora[FLYX_REL_LIN_O], o.data(), R, q_dim, H, ao.data());
   Vec attn_out;
   run_shortconv_slice(s, Lsc, 2 * kv_dim, H, B.conv, 0, ao.data(), B.post_conv, nullptr, verify, &attn_out);
   if (B.res_push) {
@@ -955,6 +962,15 @@ void moe_row(const RefModel* M, const flyx_moe_block& B, const double* xr, const
   moe_route(r_logits.data(), r_bias, E, K, B.gating != 0, B.norm_weights != 0, B.norm_eps, B.route_scale, eidx.data(),
             ew.data(), expert_scale);
   std::fill_n(dst, H, 0.0);
+  // The routed experts' adapters (ABI 92): gate's and up's first products, one a row (their a every expert's), and
+  // down's weighted first product, summed over the row's experts.
+  const flyx_lora& lg = B.lora[0];
+  const flyx_lora& lu = B.lora[1];
+  const flyx_lora& ld = B.lora[2];
+  auto f64 = [&](int w) { return static_cast<const double*>(M->w(w)->data); };
+  Vec u_gate(size_t(std::max(lg.rank, 0))), u_up(size_t(std::max(lu.rank, 0))), v_down(size_t(std::max(ld.rank, 0)));
+  if (lg.rank > 0) linear(hr, 1, H, M->w(lg.a), lg.rank, u_gate.data());
+  if (lu.rank > 0) linear(hr, 1, H, M->w(lu.a), lu.rank, u_up.data());
   for (int k = 0; k < K; ++k) {
     const int e = eidx[size_t(k)];
     if (B.gate_up >= 0) {
@@ -963,6 +979,8 @@ void moe_row(const RefModel* M, const flyx_moe_block& B, const double* xr, const
       lin_expert(M, B.gate, e, hr, H, I, gu.data(), gemm_rows);
       lin_expert(M, B.up, e, hr, H, I, gu.data() + I, gemm_rows);
     }
+    if (lg.rank > 0) moe_lora_gate_up(u_gate.data(), lg.rank, lg.scale, f64(lg.b), e, I, gu.data());
+    if (lu.rank > 0) moe_lora_gate_up(u_up.data(), lu.rank, lu.scale, f64(lu.b), e, I, gu.data() + I);
     for (auto [b, off] : {std::pair{bias(B.gate_b, e, I), 0}, {bias(B.up_b, e, I), I}})
       if (b)
         for (int i = 0; i < I; ++i) gu[size_t(off + i)] += b[i];
@@ -978,7 +996,9 @@ void moe_row(const RefModel* M, const flyx_moe_block& B, const double* xr, const
       for (int c = 0; c < H; ++c) down_out[size_t(c)] += b[c];
     const double w = ew[size_t(k)];
     for (int c = 0; c < H; ++c) dst[c] += w * down_out[size_t(c)];
+    if (ld.rank > 0) moe_lora_down(act.data(), I, f64(ld.a), e, w, ld.rank, v_down.data());
   }
+  if (ld.rank > 0) moe_lora_down_out(v_down.data(), ld.rank, ld.scale, f64(ld.b), H, dst);
   if (B.has_shared) {
     Vec gate(static_cast<size_t>(B.shared_inter)), up(static_cast<size_t>(B.shared_inter));
     lin(M, B.shared_gate, hr, 1, H, B.shared_inter, gate.data(), gemm_rows);
@@ -1059,6 +1079,7 @@ int32_t head_sample_one(RefSeq* s, const flyx_head_block& B, const double* hn, i
   const int H = B.hidden, V = B.vocab_out > 0 ? B.vocab_out : B.vocab;
   Vec logits(V);
   lin(s->m, B.w, hn, 1, H, V, logits.data(), 1);
+  lora(s->m, B.lora, hn, 1, H, V, logits.data());  // the head's adapter (ABI 92), before the softcap
   if (B.softcap > 0.f)
     for (int v = 0; v < V; ++v) logits[size_t(v)] = softcap(logits[size_t(v)], double(B.softcap));
   if (s->head_logits.size() < size_t(dst_row + 1) * V) s->head_logits.resize(size_t(dst_row + 1) * V);
@@ -1083,6 +1104,7 @@ void head_rows(RefSeq* s, const flyx_head_block& B, int r0, int r1, bool round) 
   for (int r = r0; r < r1; ++r) {
     norm(s->m, B.norm, &s->x[size_t(r) * H], H, hn.data());
     lin(s->m, B.w, hn.data(), 1, H, V, logits.data(), r1 - r0);
+    lora(s->m, B.lora, hn.data(), 1, H, V, logits.data());
     if (B.softcap > 0.f)
       for (int v = 0; v < V; ++v) logits[size_t(v)] = softcap(logits[size_t(v)], double(B.softcap));
     if (s->head_logits.size() < size_t(r + 1) * V) s->head_logits.resize(size_t(r + 1) * V);
@@ -2576,9 +2598,22 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         m->dspark_tap_off = m->total_taps;
         m->total_taps += b.dspark.n_taps;
       }
-      if (k == FLYX_BLOCK_ATTN || k == FLYX_BLOCK_MLP || k == FLYX_BLOCK_GDN) {  // a target's own adapters (ABI 43, 50)
-        const flyx_lora* l = k == FLYX_BLOCK_ATTN ? b.attn.lora : k == FLYX_BLOCK_MLP ? b.mlp.lora : b.gdn.lora;
-        const int n = k == FLYX_BLOCK_ATTN ? 4 : k == FLYX_BLOCK_MLP ? 3 : 5;
+      // A target's own adapters (ABI 43, 50; a relative attention's, a sparse MoE's routed experts' and the head's:
+      // ABI 92).
+      if (k == FLYX_BLOCK_ATTN || k == FLYX_BLOCK_MLP || k == FLYX_BLOCK_GDN || k == FLYX_BLOCK_REL_ATTN ||
+          k == FLYX_BLOCK_MOE || k == FLYX_BLOCK_HEAD) {
+        const flyx_lora* l = k == FLYX_BLOCK_ATTN       ? b.attn.lora
+                             : k == FLYX_BLOCK_MLP      ? b.mlp.lora
+                             : k == FLYX_BLOCK_GDN      ? b.gdn.lora
+                             : k == FLYX_BLOCK_REL_ATTN ? b.rel_attn.lora
+                             : k == FLYX_BLOCK_MOE      ? b.moe.lora
+                                                        : &b.head.lora;
+        const int n = k == FLYX_BLOCK_ATTN       ? 4
+                      : k == FLYX_BLOCK_MLP      ? 3
+                      : k == FLYX_BLOCK_GDN      ? FLYX_GDN_LINS
+                      : k == FLYX_BLOCK_REL_ATTN ? FLYX_REL_LINS
+                      : k == FLYX_BLOCK_MOE      ? 3
+                                                 : 1;
         const std::string blk = "block " + std::to_string(i);
         auto data = [&](int w) { return static_cast<double*>(const_cast<void*>(m->W[size_t(w)]->data)); };
         auto numel = [&](int w) { return m->W[size_t(w)]->nbytes / sizeof(double); };
@@ -2652,6 +2687,8 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       for (int j = 0; j < 4; ++j) any = any || desc->blocks[t.attn].attn.lora[j].rank;
       if (desc->blocks[t.mlp].kind == FLYX_BLOCK_MLP)
         for (int j = 0; j < 3; ++j) any = any || desc->blocks[t.mlp].mlp.lora[j].rank;
+      if (desc->blocks[t.mlp].kind == FLYX_BLOCK_MOE)
+        for (int j = 0; j < 3; ++j) any = any || desc->blocks[t.mlp].moe.lora[j].rank;
       if (any)
         throw std::runtime_error("an MTP layer with adapters");
       if (t.has_hc) {

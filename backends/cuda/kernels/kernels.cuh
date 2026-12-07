@@ -2167,6 +2167,18 @@ void lora_up(const float* u, int ldu, int rank, float scale, const LoraUp& up, f
 // The same for a prefill pass's many rows (tiles of 64 rows by 64 outputs, a launch a linear; not a row's bits alone).
 void lora_up_rows(const float* u, int ldu, int rank, float scale, const LoraUp& up, float* y, int ldy, int rows,
                   const Launch& L);
+// A sparse MoE's routed experts' adapters (backend_abi.h flyx_moe_block::lora; ops/moe/ref.h moe_lora_gate_up and
+// moe_lora_down), on the (row, expert) pairs p = r top_k + k of `ids` (expert ids [rows][top_k], not a mapped layer's
+// slots), each output's sum in one thread in the order the reference takes, whatever the rows: a row's bits alone.
+// moe_lora_up: gate's or up's second product, y[p][y_col + n] += sum_j (scale u[r][u_col + j]) b[ids[p]][n][j] for n
+// < N, b [E, N, rank] bf16, u the rows' first product (a's: lora_down_round), scale on u first (one float32 product).
+void moe_lora_up(const float* u, int ldu, int u_col, const int* ids, int rows, int top_k, const bf16* b, int N,
+                 int rank, float scale, float* y, int ldy, int y_col, cudaStream_t st);
+// moe_lora_down: down's first product weighted by the routing, v[r][j] = sum_k ew[r][k] (a[ids[p]][j] . x[p]) with
+// a [E, rank, K] bf16 and x the pairs' activations [rows top_k][ldx] (a warp a (row, j): its lanes' sums over i in
+// order, then warp_sum; the pairs in k's order).  Its second product, scale b v, is lora_up / lora_up_rows on v.
+void moe_lora_down(const float* x, int ldx, const int* ids, const float* ew, int rows, int top_k, const bf16* a, int K,
+                   int rank, float* v, int ldv, cudaStream_t st);
 void gemm_fp4_presplit(const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, float* y, int ldy, int rows,
                        bool accumulate, const Launch& L);
 // A prefill MLP's gate|up GEMM with the gate's activation in its epilogue (rows > 16, I % 8 == 0): the

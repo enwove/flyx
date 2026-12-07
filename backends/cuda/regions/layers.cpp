@@ -283,6 +283,15 @@ void head_gemm(const HeadBlock& h, const RowView& v, int n, bool cert, const Cer
   } else {
     gemm(x, H, h.w, V, H, v.logits, V, n, false, v.L);
   }
+  if (h.lora) {  // its adapter (ABI 92): logits += b (scale a x) before the softcap, a row's bits alone (no e4m3 copy)
+    const int r = h.lora.rank;
+    lora_down_round(x, H, h.lora.a_out, r, H, v.b.lora, r, n, v.L.st);
+    LoraUp up;
+    up.b[0] = h.lora.b[0];
+    up.n[0] = V;
+    up.linears = 1;
+    lora_up(v.b.lora, r, r, h.lora.scale, up, v.logits, V, n, v.L);
+  }
 }
 
 void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, bool cert, const CertScratch& cs,
@@ -1204,6 +1213,27 @@ void norm_project_adapted(const RowView& rv, int R, const Norm& n, const Lin& w,
   else gemm(rv.b.h, H, w, N, H, rv.b.proj, rv.ld_proj, R, false, L);
 }
 
+namespace {
+// After their linears' GEMMs: the adapters of `linears` linears from l.b[first] that read one input x [R][K], a their
+// a's stacked: u = x a^T, then each one's y[.][y_col[i] + n] += b u (out[i] outputs).  A relative attention's
+// (RelAttnBlock::lora), whose inputs are its own (q, gate and rel the q input's; k, v and o each its own).
+void lora_after(const RowView& rv, const Adapters& l, const bf16* a, int first, int linears, const int* out,
+                const int* y_col, const float* x, int K, float* y, int ldy, int R, int ldu) {
+  const Launch& L = rv.L;
+  lora_begin(rv, a, linears * l.rank, x, K, K, R, ldu, L);
+  lora_ready(rv, a, linears * l.rank, x, K, K, R, ldu, L);
+  LoraUp up;
+  up.linears = linears;
+  for (int i = 0; i < linears; ++i) {
+    up.b[i] = l.b[first + i];
+    up.n[i] = out[i];
+    up.u_col[i] = i * l.rank;
+    up.y_col[i] = y_col[i];
+  }
+  lora_up_any(rv, l, up, y, ldy, R, ldu, L);
+}
+}  // namespace
+
 void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   const RowView& rv = ps.v;
   auto* s = ps.s;
@@ -1786,10 +1816,13 @@ static void add_round(L2Ranges& r, const Lin& w, size_t n) {
 }
 
 void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
+  // Its adapters (ABI 92) on the float32 rows each linear reads, which the generic layer's GEMMs read too
+  if (a.lora) fused = false;
   const RowView& rv = ps.v;
   auto* s = ps.s;
   const int H = a.hidden, R = ps.rows, nh = a.nh, nkv = a.nkv, hd = a.hd;
   const int q_dim = nh * hd, kv_dim = nkv * hd, dr = a.d_rel;
+  const int ldu = s->m->need.lora;
   const bool is_swa = a.window > 0;
   cudaStream_t st = rv.L.st;
   const Launch& L = rv.L;
@@ -2050,6 +2083,10 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     gemm(rv.b.h, H, a.w_rel, nh * dr, H, rv.b.proj + 2 * q_dim, rv.ld_proj, R, false, L);
     gemm(rv.b.h, H, a.w_sink, nh, H, rv.b.sink, nh, R, false, L);
   }
+  if (a.lora) {  // q's, gate's and rel's adapters on the q input's normed rows (rv.b.h: the generic layer's)
+    const int out[3] = {q_dim, q_dim, nh * dr}, col[3] = {0, q_dim, 2 * q_dim};
+    lora_after(rv, a.lora, a.lora.a_in, kRelLoraQ, 3, out, col, rv.b.h, H, rv.b.proj, rv.ld_proj, R, ldu);
+  }
 
   // A sliding-window block's q, k and v read one input through one norm: q's 8-bit rows serve k and v too.  The
   // sink's GEMM, the packed GEMMs and the ShortConv that run in between leave those rows as they are.
@@ -2061,7 +2098,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   const bool fuse_kv_sc = round_q8 && a.conv <= 64;
   const bool fast_sc = !ps.round && fused && ko.prefill_proj_fuse;
   auto project_kv = [&](const float* x, const Norm& n, const Lin& w, const Lin& taps, const float* conv, int offset,
-                        float* dyn_dst) {
+                        float* dyn_dst, int lin) {
     float* raw_dst = fuse_kv_sc ? (rv.b.kv_conv + size_t(R) * offset) : rv.b.act;
     float* dyn = nullptr;
     if (reuse_q) {
@@ -2071,6 +2108,11 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     } else {
       dyn = dyn_dst;
       project_pair(x, n, w, kv_dim, raw_dst, kv_dim, taps, nkv * a.conv, dyn);
+    }
+    if (a.lora) {  // k's or v's adapter on its input's normed rows (rv.b.h), before the ShortConv
+      const int col = 0;
+      lora_after(rv, a.lora, a.lora.a_in + size_t(lin) * a.lora.rank * H, lin, 1, &kv_dim, &col, rv.b.h, H, raw_dst,
+                 kv_dim, R, ldu);
     }
     if (!fuse_kv_sc) {
       shortconv_pass(rv.b.act, kv_dim, conv, dyn, sc.win, sc.w_stride, kSlotCur, next_sel, skip, rep, rep_stride,
@@ -2083,8 +2125,8 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   if (kv_beside) {
     CK(cudaStreamWaitEvent(L.st, L.side->join, 0));
   } else {
-    project_kv(in_raw[1], a.k_norm_in, a.w_k, a.w_k_conv_proj, a.k_conv, 0, k_dyn);
-    project_kv(in_raw[2], a.v_norm_in, a.w_v, a.w_v_conv_proj, a.v_conv, kv_dim, v_dyn);
+    project_kv(in_raw[1], a.k_norm_in, a.w_k, a.w_k_conv_proj, a.k_conv, 0, k_dyn, kRelLoraK);
+    project_kv(in_raw[2], a.v_norm_in, a.w_v, a.w_v_conv_proj, a.v_conv, kv_dim, v_dyn, kRelLoraV);
   }
 
   const KvBuf& kb = s->kv[size_t(a.kv)];
@@ -2219,6 +2261,10 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
 
   if (split || q8_out || q8_flash) gemm_presplit(a.w_o, H, q_dim, rv.b.post_raw, H, R, false, L);
   else gemm(rv.b.act, q_dim, a.w_o, H, q_dim, rv.b.post_raw, H, R, false, L);
+  if (a.lora) {  // o's adapter on the gated attention's float32 rows
+    const int col = 0;
+    lora_after(rv, a.lora, a.lora.a_out, kRelLoraO, 1, &H, &col, rv.b.act, q_dim, rv.b.post_raw, H, R, ldu);
+  }
 
   finish_residual_read();
   if (round_q8 && ps.res && a.post_conv && rv.b.post_out && H <= 5120) {
@@ -2909,11 +2955,14 @@ static void gathered_experts(const Pass& ps, const MoeBlock& f, const MoeScratch
 }
 
 void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
+  // Its routed experts' adapters (ABI 92) on their gate|up rows before the activation, which the generic layer writes
+  if (f.lora) fused = false;
   const RowView& rv = ps.v;
   auto* s = ps.s;
   const int H = f.hidden, I = f.inter, E = f.n_experts, K = f.top_k, R = ps.rows;
   cudaStream_t st = rv.L.st;
   const Launch& L = rv.L;
+  const int ldu = s->m->need.lora;
 
   // A fused round's kernels write what the next one reads, where the generic layer stages it from float32 rows in
   // a launch between them: the norm the gate|up GEMM's 8-bit rows beside the router's float32 ones, and that GEMM
@@ -3070,6 +3119,9 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   const bool router_kept_scratch =
       router_staged || ((f.router.round.f32 || f.router.round.b16) && (R <= 16 || L.round_rows));
 
+  // The adapters' experts by their ids, which a mapped layer's routes are no longer once placed in slots
+  if (f.lora)
+    CK(cudaMemcpyAsync(rv.b.lora_ids, rv.b.moe_idx, size_t(R) * K * sizeof(int), cudaMemcpyDeviceToDevice, st));
   if (f.route_histogram)
     moe_place_ids(rv.b.moe_idx, R * K, E, f.route_slots, f.route_histogram + (ps.round ? E : 0), nullptr, st);
   float* residual = ps.res && ps.res->x_cur ? ps.res->x_cur : rv.b.x;
@@ -3133,7 +3185,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     // GEMM leaves the CPU's pairs out (a round of two or more rows filters them as a bank of every expert; one of a
     // row skips them), and its tiles do not serve the down GEMM, which takes every pair unless hybrid_down hands down
     // to the CPU too.
-    const bool hybrid = !gather && hybrid_round(ps, f, msc, plan),
+    const bool hybrid = !gather && !f.lora && hybrid_round(ps, f, msc, plan),
                hybrid_q8 = hybrid && hybrid_q8_rows(ps, f.gate_up);
     const bool hybrid_down = hybrid && hybrid_down_round(ps, f, msc, plan);
     const bool need_mins = moe_q8_mins(gate) || (f.separate_gate_up && moe_q8_mins(f.up));
@@ -3144,6 +3196,16 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     const BankRange every = hybrid && R > 1 ? BankRange{0, E} : BankRange{};
     int grouped = 0;
     bool down_q8_ready = false;
+    // The adapters' second products on gate's and up's rows (moe_gu [R K][2 I]), their first (one a for every expert)
+    // on the rows the experts read
+    auto adapt_gate_up = [&] {
+      if (!f.lora) return;
+      const int r = f.lora.rank;
+      lora_begin(rv, f.lora.a_in, 2 * r, moe_in, H, H, R, ldu, L);
+      lora_ready(rv, f.lora.a_in, 2 * r, moe_in, H, H, R, ldu, L);
+      moe_lora_up(rv.b.lora, ldu, 0, rv.b.lora_ids, R, K, f.lora.b[0], I, r, f.lora.scale, rv.b.moe_gu, 2 * I, 0, st);
+      moe_lora_up(rv.b.lora, ldu, r, rv.b.lora_ids, R, K, f.lora.b[1], I, r, f.lora.scale, rv.b.moe_gu, 2 * I, I, st);
+    };
     if (hybrid) {
       if (f.separate_gate_up) {
         const bool same_q8_fmt = gate.packed() == f.up.packed() &&
@@ -3205,6 +3267,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
         moe_gate_up(moe_in, H, gate, ids, R, K, I, H, f.act, false, rv.b.moe_gu, 2 * I, msc, L);
         grouped = moe_gate_up(moe_in, H, projection(f.up, 1), ids, R, K, I, H, f.act, false, rv.b.moe_gu + I, 2 * I,
                               msc, L);
+        adapt_gate_up();
         moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, ids, rv.b.moe_act, I, R * K, st, exact_situ);
       }
     } else if (fused) {
@@ -3212,6 +3275,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                             act8);
     } else {
       grouped = moe_gate_up(moe_in, H, gate, ids, R, K, I, H, f.act, false, rv.b.moe_gu, 2 * I, msc, L);
+      adapt_gate_up();
       moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, ids, rv.b.moe_act, I, R * K, st, moe_situ_exact(L, R, f.gate_up));
     }
     const auto& down = projection(f.down, 2);
@@ -3232,9 +3296,23 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                hybrid ? 0 : grouped, f.down_b, act8,
                then_norm ? NextNorm{na->norm.w, na->norm.offset, na->norm.eps} : NextNorm{}, down_q8_ready);
       if (then_norm) ps.res->normed = na;
+      if (f.lora) {  // down's adapter: v = sum_k w_k (a[e_k] act_k) a row, then down_out += b (scale v)
+        moe_lora_down(rv.b.moe_act, I, rv.b.lora_ids, rv.b.moe_w, R, K, f.lora.a_out, I, f.lora.rank, rv.b.lora, ldu,
+                      st);
+        LoraUp up;
+        up.b[0] = f.lora.b[2];
+        up.n[0] = H;
+        up.linears = 1;
+        lora_up_any(rv, f.lora, up, down_out, H, R, ldu, L);
+      }
     }
   };
-  if (moe_offload) {
+  if (f.lora) {
+    // An adapted layer's gate|up rows come from the GPU's expert GEMMs alone: its experts resident or read from their
+    // mapped pages, never staged for a prompt pass, gathered beside or computed by the CPU (cpu_refusal)
+    if (f.cold_gu) throw std::logic_error("an MoE layer with adapters whose cold experts the CPU computes");
+    run_gpu_moe(cold_plan);
+  } else if (moe_offload) {
     std::string dispatch_err;
     if (!moe_offload->cold_executor().dispatch(
             cold_item, f.mapped != nullptr, f.cold_gu != nullptr, can_mapped_prefill, can_beside,

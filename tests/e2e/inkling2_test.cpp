@@ -10,6 +10,8 @@
 //     its drafts from both heads read whole and from their 1-bit copies (the two-stage draft head).
 //   * SWA ring wraparound: checkpoint/restore and snapshot_save/snapshot_load past ring capacity.
 //   * Multi-sequence concurrent batch (`launch_batch` fallback) and Inkling-2 chat template / format / grammar.
+//   * --lora: an adapter as Tinker saves one (relative attention, routed experts, head) against the model with it
+//     merged, CUDA against cpu_ref, at every expert placement, fused or not, drafted or not.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -22,6 +24,7 @@
 #include <fstream>
 #include <functional>
 #include <future>
+#include <map>
 #include <mutex>
 #include <new>
 #include <random>
@@ -365,6 +368,10 @@ struct TinySpec {
   bool iq_gate = false;  // gate|up in IQ2_XXS beside Q8_0 down (the hybrid cold experts' CPU type)
   bool gguf_experts = false;  // every layer's experts GGUF NVFP4 (even layers) or Q8_0 (odd): the CPU path's GPU order
   bool nvfp4_gate_q8_down = false;  // every layer's gate|up GGUF NVFP4 (>50% bytes) and down GGUF Q8_0
+  // The linears an adapter reaches (q, k, v, o, gate, rel, the experts' stacks, the head) in F32, and `merge` (when
+  // set) called on each one's values before it is written ([N, K], an expert stack [E, N, K]): an adapter merged in.
+  bool f32_linears = false;
+  std::function<void(const std::string& name, std::vector<float>* w)> merge;
   std::vector<bool> is_swa = {true, false, true, false, true, false};
 };
 
@@ -482,6 +489,15 @@ void write_tiny_inkling2(const std::filesystem::path& path, const TinySpec& c, b
   w.add_str("tokenizer.chat_template", kInkling2Template);
 
   const std::string core = "blk." + std::to_string(c.core_start) + ".";
+  // An F32 tensor's bytes, the adapter merged into them where the spec merges one.
+  auto merged = [&](const std::string& name, std::vector<uint8_t> bytes) {
+    if (!c.merge) return bytes;
+    std::vector<float> v(bytes.size() / 4);
+    std::memcpy(v.data(), bytes.data(), bytes.size());
+    c.merge(name, &v);
+    std::memcpy(bytes.data(), v.data(), bytes.size());
+    return bytes;
+  };
   auto add_mat = [&](const std::string& name, int N, int K, uint32_t dt, float sd = 0.08f) {
     const size_t n = size_t(N) * K;
     if (round_case != RoundMatrixCase::Generated &&
@@ -492,7 +508,7 @@ void write_tiny_inkling2(const std::filesystem::path& path, const TinySpec& c, b
       w.add_tensor(name, {uint64_t(N), uint64_t(K)}, kGgmlF32, std::move(data));
       return;
     }
-    if (dt == kGgmlF32) w.add_tensor(name, {uint64_t(N), uint64_t(K)}, kGgmlF32, gen_f32(rng, n, 0.f, sd));
+    if (dt == kGgmlF32) w.add_tensor(name, {uint64_t(N), uint64_t(K)}, kGgmlF32, merged(name, gen_f32(rng, n, 0.f, sd)));
     else if (dt == kGgmlBF16) w.add_tensor(name, {uint64_t(N), uint64_t(K)}, kGgmlBF16, gen_bf16(rng, n, sd));
     else if (dt == kGgmlQ8_0) w.add_tensor(name, {uint64_t(N), uint64_t(K)}, kGgmlQ8_0, gen_q8_0(rng, n, sd));
     else if (dt == kGgmlMXFP4) w.add_tensor(name, {uint64_t(N), uint64_t(K)}, kGgmlMXFP4, gen_mxfp4(rng, n));
@@ -507,7 +523,7 @@ void write_tiny_inkling2(const std::filesystem::path& path, const TinySpec& c, b
 
   add_mat("token_embd.weight", c.vocab_padded, c.H, mixed_quant ? kGgmlQ8_0 : kGgmlBF16, 0.4f);
   add_vec("token_embd_norm.weight", {uint64_t(c.H)}, 1.f, 0.1f);
-  add_mat("output.weight", c.vocab_padded, c.H, mixed_quant ? kGgmlQ8_0 : kGgmlBF16, 0.15f);
+  add_mat("output.weight", c.vocab_padded, c.H, c.f32_linears ? kGgmlF32 : mixed_quant ? kGgmlQ8_0 : kGgmlBF16, 0.15f);
   add_vec("output_norm.weight", {uint64_t(c.H)}, 1.f, 0.1f);
   add_vec("output_res_query.weight", {uint64_t(c.H)}, 0.f, 0.2f);
 
@@ -527,7 +543,9 @@ void write_tiny_inkling2(const std::filesystem::path& path, const TinySpec& c, b
       add_mat(b + "attn_k_conv_proj.weight", c.conv * c.nkv, c.H, companion_dt, 0.05f);
       add_mat(b + "attn_v_conv_proj.weight", c.conv * c.nkv, c.H, companion_dt, 0.05f);
     }
-    const uint32_t attn_dt = mixed_quant ? (i % 3 == 0 ? kGgmlQ8_0 : i % 3 == 1 ? kGgmlMXFP4 : kGgmlQ2_0) : kGgmlBF16;
+    const uint32_t attn_dt = c.f32_linears ? kGgmlF32
+                             : mixed_quant ? (i % 3 == 0 ? kGgmlQ8_0 : i % 3 == 1 ? kGgmlMXFP4 : kGgmlQ2_0)
+                                           : kGgmlBF16;
     add_mat(b + "attn_q.weight", q_dim, c.H, attn_dt);
     add_mat(b + "attn_k.weight", kv_dim, c.H, attn_dt);
     add_mat(b + "attn_v.weight", kv_dim, c.H, attn_dt);
@@ -562,7 +580,8 @@ void write_tiny_inkling2(const std::filesystem::path& path, const TinySpec& c, b
     auto add_3d = [&](const std::string& name, int E, int N, int K, uint32_t dt) {
       const size_t n = size_t(E) * N * K;
       std::vector<uint8_t> data;
-      if (dt == kGgmlBF16) data = gen_bf16(rng, n, 0.08f);
+      if (dt == kGgmlF32) data = merged(name, gen_f32(rng, n, 0.f, 0.08f));
+      else if (dt == kGgmlBF16) data = gen_bf16(rng, n, 0.08f);
       else if (dt == kGgmlNVFP4) data = gen_nvfp4(rng, n);
       else if (dt == kGgmlMXFP4) data = gen_mxfp4(rng, n);
       else if (dt == kGgmlQ2_0) data = gen_q2_0(rng, n);
@@ -571,6 +590,7 @@ void write_tiny_inkling2(const std::filesystem::path& path, const TinySpec& c, b
       w.add_tensor(name, {uint64_t(E), uint64_t(N), uint64_t(K)}, dt, std::move(data));
     };
     if (c.iq_gate || c.nvfp4_gate_q8_down) exp_dt = kGgmlQ8_0;
+    if (c.f32_linears) exp_dt = kGgmlF32;
     const uint32_t gate_type = c.iq_gate                                         ? kGgmlIQ2_XXS
                                : c.nvfp4_gate_q8_down                            ? kGgmlNVFP4
                                : c.packed_gate_nvfp4_down && exp_dt == kGgmlNVFP4 ? kGgmlQ8_0
@@ -868,6 +888,7 @@ struct LoadOpts {
   std::string vision_quant = "exact", vision_device = "disk";
   bool draft_trees = false;  // EngineOptions::draft_trees: the drafters' trees beside their chains
   int verbose = 0;           // EngineOptions::verbose: the backend's own report on stderr
+  std::string lora{};        // EngineOptions::lora_file: a PEFT adapter's directory (--lora)
 };
 
 std::unique_ptr<Engine> load_engine(const std::string& path, const std::string& backend, const LoadOpts& o = {}) {
@@ -894,6 +915,7 @@ std::unique_ptr<Engine> load_engine(const std::string& path, const std::string& 
   eo.kv_ram = o.kv_ram;
   eo.kv_method = o.kv_method;
   eo.verbose = o.verbose;
+  eo.lora_file = o.lora;
   if (o.draft_trees) eo.draft_trees = eo.draft_trees_given = true;
   auto e = std::make_unique<Engine>();
   std::string err;
@@ -4747,6 +4769,222 @@ void test_prefill_borrows_exec(const std::string& model_path) {
   }
 }
 
+// ---- --lora (ABI 92) ------------------------------------------------------------------------------------------------
+
+// An Inkling-2 adapter as Tinker saves one: PEFT's names under language_model. (attn.wq_du, ..., mlp.experts.w1, w3,
+// w2, lm_head), float32, the routed experts' stacks packed as Tinker packs them (gate and up share one lora_A
+// [1, r, H] and have a lora_B an expert [E, I, r]; down has a lora_A an expert [E, r, I] and one lora_B [1, H, r]), on
+// every linear of every layer and on the head.  Its values are bf16's, what the backends run an adapter in.
+struct TinyAdapter {
+  struct Tensor {
+    std::vector<int64_t> shape;
+    std::vector<float> v;
+  };
+  int rank = 8;
+  float alpha = 16.f;
+  std::map<std::string, Tensor> t;  // its name in the file -> its shape and values
+  const float* at(const std::string& name) const { return t.at(name).v.data(); }
+};
+
+// The relative attention's linears an adapter reaches: as the GGUF names them, as Tinker does, and their [out, in].
+struct AdaptedLinear {
+  const char *gguf, *tinker;
+  int out, in;
+};
+std::vector<AdaptedLinear> rel_linears(const TinySpec& c) {
+  const int q = c.nh * c.hd, kv = c.nkv * c.hd;
+  return {{"attn_q", "wq_du", q, c.H},          {"attn_k", "wk_dv", kv, c.H},    {"attn_v", "wv_dv", kv, c.H},
+          {"attn_output", "wo_ud", c.H, q},     {"attn_gate", "gate_attn", q, c.H},
+          {"attn_rel", "wr_du", c.d_rel * c.nh, c.H}};
+}
+
+TinyAdapter make_adapter(const TinySpec& c, uint32_t seed) {
+  std::mt19937 rng(seed);
+  TinyAdapter a;
+  const int r = a.rank;
+  auto add = [&](const std::string& name, std::vector<int64_t> shape, float sd) {
+    size_t n = 1;
+    for (int64_t d : shape) n *= size_t(d);
+    std::vector<float> v(n);
+    for (float& x : v) {
+      const uint32_t u = uint32_t(f32_to_bf16(draw_normal(rng, 0.f, sd))) << 16;
+      std::memcpy(&x, &u, 4);
+    }
+    a.t[name] = {std::move(shape), std::move(v)};
+  };
+  for (int i = 0; i < c.n_phys; ++i) {
+    const std::string p = "language_model.layers." + std::to_string(i) + ".";
+    for (const AdaptedLinear& l : rel_linears(c)) {
+      add(p + "attn." + l.tinker + ".lora_A.weight", {r, l.in}, 0.06f);
+      add(p + "attn." + l.tinker + ".lora_B.weight", {l.out, r}, 0.05f);
+    }
+    for (const char* w : {"w1", "w3"}) {
+      add(p + "mlp.experts." + w + ".lora_A.weight", {1, r, c.H}, 0.06f);
+      add(p + "mlp.experts." + w + ".lora_B.weight", {c.n_experts, c.inter, r}, 0.05f);
+    }
+    add(p + "mlp.experts.w2.lora_A.weight", {c.n_experts, r, c.inter}, 0.06f);
+    add(p + "mlp.experts.w2.lora_B.weight", {1, c.H, r}, 0.05f);
+  }
+  add("language_model.lm_head.lora_A.weight", {r, c.H}, 0.06f);
+  add("language_model.lm_head.lora_B.weight", {c.vocab_padded, r}, 0.05f);
+  return a;
+}
+
+// The adapter's directory as PEFT writes one: adapter_config.json and adapter_model.safetensors.
+void write_adapter(const std::filesystem::path& dir, const TinyAdapter& a) {
+  std::filesystem::create_directories(dir);
+  std::ofstream(dir / "adapter_config.json") << json{{"peft_type", "LORA"},
+                                                     {"r", a.rank},
+                                                     {"lora_alpha", a.alpha},
+                                                     {"target_modules", "all-linear"},
+                                                     {"base_model_name_or_path", "tiny-inkling2"}}
+                                                    .dump();
+  json h = json::object();
+  size_t at = 0;
+  for (const auto& [name, t] : a.t) {
+    h[name] = {{"dtype", "F32"}, {"shape", t.shape}, {"data_offsets", {at, at + t.v.size() * 4}}};
+    at += t.v.size() * 4;
+  }
+  const std::string header = h.dump();
+  const uint64_t n = header.size();
+  std::ofstream f(dir / "adapter_model.safetensors", std::ios::binary);
+  f.write(reinterpret_cast<const char*>(&n), 8);
+  f.write(header.data(), std::streamsize(n));
+  for (const auto& [name, t] : a.t) f.write(reinterpret_cast<const char*>(t.v.data()), std::streamsize(t.v.size() * 4));
+}
+
+// The adapter merged into the F32 weight `name` of a model written with f32_linears: W += (alpha / r) B A, in double.
+void merge_adapter(const TinyAdapter& a, const TinySpec& c, const std::string& name, std::vector<float>* w) {
+  const int r = a.rank, E = c.n_experts, I = c.inter, H = c.H;
+  const double s = double(a.alpha) / r;
+  // W [N, K] += s B [N, r] A [r, K]
+  auto add = [&](float* W, int N, int K, const float* B, const float* A) {
+    for (int n = 0; n < N; ++n)
+      for (int k = 0; k < K; ++k) {
+        double d = 0;
+        for (int j = 0; j < r; ++j) d += double(B[size_t(n) * r + j]) * A[size_t(j) * K + k];
+        W[size_t(n) * K + k] = float(double(W[size_t(n) * K + k]) + s * d);
+      }
+  };
+  if (name == "output.weight")
+    return add(w->data(), c.vocab_padded, H, a.at("language_model.lm_head.lora_B.weight"),
+               a.at("language_model.lm_head.lora_A.weight"));
+  const std::string suffix = ".weight";
+  if (name.rfind("blk.", 0) != 0 || name.size() <= suffix.size() || !name.ends_with(suffix)) return;
+  const size_t dot = name.find('.', 4);
+  const std::string p = "language_model.layers." + name.substr(4, dot - 4) + ".";
+  const std::string linear = name.substr(dot + 1, name.size() - dot - 1 - suffix.size());
+  for (const AdaptedLinear& l : rel_linears(c))
+    if (linear == l.gguf)
+      return add(w->data(), l.out, l.in, a.at(p + "attn." + l.tinker + ".lora_B.weight"),
+                 a.at(p + "attn." + l.tinker + ".lora_A.weight"));
+  if (linear == "ffn_gate_up_exps")  // [E, 2I, H]: an expert's gate rows, then its up rows
+    for (int e = 0; e < E; ++e) {
+      float* W = w->data() + size_t(e) * 2 * I * H;
+      add(W, I, H, a.at(p + "mlp.experts.w1.lora_B.weight") + size_t(e) * I * r, a.at(p + "mlp.experts.w1.lora_A.weight"));
+      add(W + size_t(I) * H, I, H, a.at(p + "mlp.experts.w3.lora_B.weight") + size_t(e) * I * r,
+          a.at(p + "mlp.experts.w3.lora_A.weight"));
+    }
+  if (linear == "ffn_down_exps")  // [E, H, I]
+    for (int e = 0; e < E; ++e)
+      add(w->data() + size_t(e) * H * I, H, I, a.at(p + "mlp.experts.w2.lora_B.weight"),
+          a.at(p + "mlp.experts.w2.lora_A.weight") + size_t(e) * r * I);
+}
+
+// The logits of the prompt's last row and of the round after it (the prompt's greedy token its input).
+std::vector<float> prompt_logits(Engine& e, const std::vector<int32_t>& prompt) {
+  Session s(&e);
+  std::string err;
+  if (!s.init(&err)) throw std::runtime_error("session init: " + err);
+  const auto* api = e.api();
+  const size_t vocab = size_t(e.model().desc().vocab);
+  flyx_gen_params plain{};
+  plain.top_p = 1.f;
+  flyx_round_result r{};
+  std::vector<float> logits(2 * vocab);
+  if (api->prefill(e.prefill_plan(), s.seq(), prompt.data(), int(prompt.size()), &plain) || api->read(s.seq(), &r) ||
+      api->logits(s.seq(), 0, logits.data()) || api->launch(e.round_plan(0), s.seq(), &plain) ||
+      api->read(s.seq(), &r) || api->logits(s.seq(), 0, logits.data() + vocab))
+    throw std::runtime_error(api->last_error());
+  return logits;
+}
+
+double max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
+  double d = a.size() == b.size() ? 0 : INFINITY;
+  for (size_t i = 0; i < a.size() && i < b.size(); ++i) d = std::max(d, std::abs(double(a[i]) - b[i]));
+  return d;
+}
+
+// Gate 3 for --lora: cpu_ref with the adapter computes what the model with it merged into its float32 weights does
+// (but for float32's rounding of the merged weights): the same tokens, the same logits to 1e-4; the adapter changes
+// both.  On CUDA (bf16 and NVFP4 weights): the float64 backend's tokens with the adapter, resident or mapped experts,
+// the CPU path's placement keeping the adapted layers' experts on the GPU, fused or generic (Gate 2), drafted (Gate 4).
+void test_lora(const std::filesystem::path& dir, const TinySpec& base, const std::string& backend,
+               const std::vector<int32_t>& prompt, const std::filesystem::path& bf16_gguf,
+               const std::filesystem::path& dspark) {
+  std::printf("Inkling-2 with an adapter as Tinker saves one (%s)\n", backend.c_str());
+  TinySpec spec = base;
+  spec.f32_linears = true;
+  const TinyAdapter adapter = make_adapter(spec, 9009);
+  const auto lora = (dir / "tinker_adapter").string();
+  write_adapter(lora, adapter);
+  const auto f32 = dir / "tiny_inkling2_f32.gguf", merged_f32 = dir / "tiny_inkling2_f32_merged.gguf";
+  write_tiny_inkling2(f32, spec, false, 1101);
+  spec.merge = [&](const std::string& name, std::vector<float>* w) { merge_adapter(adapter, spec, name, w); };
+  write_tiny_inkling2(merged_f32, spec, false, 1101);
+  {
+    auto adapted = load_engine(f32.string(), "cpu_ref", {.lora = lora});
+    auto merged = load_engine(merged_f32.string(), "cpu_ref");
+    auto plain = load_engine(f32.string(), "cpu_ref");
+    const auto want = fresh_gen(*merged, prompt, 24), want_sampled = fresh_gen(*merged, prompt, 24, true);
+    check(same_tokens(fresh_gen(*adapted, prompt, 24), want), "cpu_ref --lora: greedy == the merged model's");
+    check(same_tokens(fresh_gen(*adapted, prompt, 24, true), want_sampled),
+          "cpu_ref --lora: sampled+penalties == the merged model's");
+    const auto logits = prompt_logits(*merged, prompt);
+    const double off = max_abs_diff(prompt_logits(*adapted, prompt), logits);
+    const double moved = max_abs_diff(prompt_logits(*plain, prompt), logits);
+    check(off < 1e-4, "cpu_ref --lora: logits the merged model's to " + std::to_string(off));
+    check(moved > 0.05 && fresh_gen(*plain, prompt, 24) != want,
+          "the adapter moves the logits (by " + std::to_string(moved) + ") and the tokens");
+  }
+  {  // Drafting with the adapter gives the adapter's tokens (the drafter reads the head without it).
+    auto plain = load_engine(bf16_gguf.string(), "cpu_ref", {.lora = lora});
+    auto drafted = load_engine(bf16_gguf.string(), "cpu_ref",
+                               {.speculative = true, .drafter = "dspark", .drafter_files = {dspark.string()}, .lora = lora});
+    check(same_tokens(fresh_gen(*drafted, prompt, 24), fresh_gen(*plain, prompt, 24)),
+          "cpu_ref --lora: DSpark greedy == plain");
+  }
+  if (backend != "cuda") return;
+
+  auto ref = load_engine(bf16_gguf.string(), "cpu_ref", {.lora = lora});
+  const auto want = fresh_gen(*ref, prompt, 24), want_sampled = fresh_gen(*ref, prompt, 24, true);
+  check(want != fresh_gen(*load_engine(bf16_gguf.string(), "cpu_ref"), prompt, 24),
+        "the adapter changes the bf16 model's tokens");
+  auto cu = load_engine(bf16_gguf.string(), "cuda", {.prefill_chunk = 32, .lora = lora});
+  const auto got = fresh_gen(*cu, prompt, 24);
+  check(same_tokens(got, want), "cuda --lora greedy == float64 cpu_ref --lora");
+  check(same_tokens(fresh_gen(*cu, prompt, 24, true), want_sampled),
+        "cuda --lora sampled+penalties == float64 cpu_ref --lora");
+  for (const char* opts : {"fusion=0", "graphs=0", "gpu_experts=2,expert_cpu_kernels=0", "gpu_experts=0",
+                           "gpu_experts=2,fusion=0", "gpu_experts=2,expert_prefill_min=2",
+                           "expert_path=cpu,gpu_experts=2"}) {
+    auto e = load_engine(bf16_gguf.string(), "cuda", {.prefill_chunk = 32, .backend_opts = opts, .lora = lora});
+    check(same_tokens(fresh_gen(*e, prompt, 24), got), std::string("cuda --lora, ") + opts + ": the same tokens");
+  }
+  check(same_tokens(fresh_gen(*load_engine(bf16_gguf.string(), "cuda", {.prefill_chunk = 8, .lora = lora}), prompt, 24),
+                    got),
+        "cuda --lora, prefill_chunk=8: the same tokens");
+  for (const char* opts : {"", "fusion=0"}) {
+    auto drafted = load_engine(bf16_gguf.string(), "cuda",
+                               {.speculative = true, .prefill_chunk = 32, .drafter = "dspark",
+                                .drafter_files = {dspark.string()}, .backend_opts = opts, .lora = lora});
+    check(same_tokens(fresh_gen(*drafted, prompt, 24), got),
+          std::string("Gate 4: cuda --lora DSpark greedy == plain ") + opts);
+    check(same_tokens(fresh_gen(*drafted, prompt, 24, true), want_sampled),
+          std::string("Gate 4: cuda --lora DSpark sampled+penalties == plain ") + opts);
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -4865,6 +5103,7 @@ int main(int argc, char** argv) {
           "cpu_ref DFlash2 HF dir greedy == cpu_ref plain");
     check(same_tokens(fresh_gen(*ref_both, prompt, 24, false), ref_greedy),
           "cpu_ref DSpark + DFlash2 (--drafter all) greedy == cpu_ref plain");
+    test_lora(dir, spec, backend, prompt, bf16_gguf, dspark_bf16);
     // A MoE that routes each row to more experts than the CUDA kernels take (65 of 72; moe_route keeps 64): cpu_ref
     // runs it, and the CUDA load refuses it before allocating anything, saying why.
     {

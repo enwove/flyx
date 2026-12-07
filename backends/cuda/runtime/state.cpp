@@ -124,7 +124,9 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       if (r->window == 0) n.kv_dyn = std::max(n.kv_dyn, r->nkv * r->conv);
       n.max_loop_rank = std::max(n.max_loop_rank, r->loop_rank);
       if (r->res_push && r->loop_rank == 0) ++pass0_pushes;
-      ks({r->hidden, q_dim, 2 * r->hidden, r->loop_rank});
+      n.lora = std::max(n.lora, 3 * r->lora.rank);  // q|gate|rel's; k's, v's and o's one at a time after
+      lora_part(3, r->lora.rank, r->hidden, q_dim);
+      ks({r->hidden, q_dim, 2 * r->hidden, r->loop_rank, r->lora.rank});
     } else if (const auto* e = std::get_if<MoeBlock>(&blk)) {
       n.proj = std::max({n.proj, e->n_experts, 2 * e->shared_inter});
       n.act = std::max(n.act, e->shared_inter);
@@ -159,9 +161,13 @@ RowNeeds row_needs(const flyx_bmodel* m) {
         nvfp4_moe = true;
       if (e->router_in) n.act = std::max(n.act, e->hidden);  // the router's own input rows (moe_layer)
       n.max_loop_rank = std::max(n.max_loop_rank, e->loop_rank);
-      ks({e->hidden, e->inter, 2 * e->hidden, e->loop_rank});
+      n.lora = std::max(n.lora, 2 * e->lora.rank);  // gate|up's; down's weighted first product after
+      lora_part(2, e->lora.rank, e->hidden, e->hidden);
+      n.lora_moe |= bool(e->lora);
+      ks({e->hidden, e->inter, 2 * e->hidden, e->loop_rank, e->lora.rank});
     } else if (const auto* h = std::get_if<HeadBlock>(&blk)) {
       if (h->wb.data && h->wb.q8) n.q8 = true;
+      n.lora = std::max(n.lora, h->lora.rank);
       ks({h->hidden});
     } else if (const auto* t = std::get_if<MtpBlock>(&blk)) {
       n.mtp = true;
@@ -414,6 +420,7 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   }
   if (n.moe_experts > 0) {
     b->moe_idx = static_cast<int*>(alloc(size_t(R) * n.moe_topk * sizeof(int)));
+    if (n.lora_moe) b->lora_ids = static_cast<int*>(alloc(size_t(R) * n.moe_topk * sizeof(int)));
     b->moe_w = f(size_t(R) * n.moe_topk);
     if (!prefill && b->gather_rows > 0) {
       const int pairs = b->gather_rows * n.moe_topk;

@@ -394,11 +394,15 @@ bool fused_dflash_context(const flyx_bmodel*, const Block& blk) {
   const auto* d = std::get_if<DFlashBlock>(&blk);
   return d && d->hidden % 64 == 0;
 }
+// A relative attention's or a sparse MoE's adapters (ABI 92) run beside the generic layer's GEMMs alone.
 bool fused_rel_attn(const flyx_bmodel*, const Block& blk) {
   const auto* r = std::get_if<RelAttnBlock>(&blk);
-  return r && (r->nh * r->hd) % 64 == 0;
+  return r && !r->lora && (r->nh * r->hd) % 64 == 0;
 }
-bool fused_moe(const flyx_bmodel*, const Block& blk) { return std::holds_alternative<MoeBlock>(blk); }
+bool fused_moe(const flyx_bmodel*, const Block& blk) {
+  const auto* f = std::get_if<MoeBlock>(&blk);
+  return f && !f->lora;
+}
 bool fused_hc(const flyx_bmodel*, const Block& blk) { return std::holds_alternative<HcBlock>(blk); }
 bool fused_eagle4_draft(const flyx_bmodel*, const Block& blk) {
   const auto* e = std::get_if<Eagle4Block>(&blk);

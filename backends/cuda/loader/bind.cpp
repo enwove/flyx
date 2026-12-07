@@ -20,6 +20,7 @@
 #include "ops/sampling/sampling.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -179,6 +180,7 @@ struct AdapterPart {
   size_t n = 0;  // elements
   WeightLoader::RowOrder rows{}, cols{};
   size_t width = 0;  // a b's columns as uploaded, past its stored rank's (zeros): 0, as stored
+  size_t depth = 0;  // an expert stack's a [E, rank, K]: each expert's rows as uploaded, past its stored rank's zeros
 };
 using AdapterPiece = std::vector<AdapterPart>;
 
@@ -283,6 +285,8 @@ std::vector<AdapterPiece> block_adapters(const WeightLoader& L, const flyx_lora*
 // Windows' driver gives an allocation whole 2 MiB, and DV's adapters of rank 256 are 1.1 to 2.3 MiB each (MiniCPM5-1B:
 // one allocation each took 190 MiB more than their 0.37 GB, which memory() never counted); a V-LoRA's of rank 64 are
 // 264 pieces of 32 KiB to 0.6 MiB.
+// A piece of the same weights (the blocks of a looped layer's visits share their physical layer's adapters) is
+// uploaded once: the first take's.
 struct AdapterCarve {
   bf16* next = nullptr;
   size_t left = 0;  // elements
@@ -291,20 +295,51 @@ struct AdapterCarve {
     for (const AdapterPart& p : parts) n += p.n;
     return (n + 127) / 128 * 128;
   }
+  // What names a piece's upload: its weights as uploaded; none (empty) for zeros alone or a piece reordered.
+  using Key = std::vector<std::array<size_t, 4>>;
+  static Key key(const AdapterPiece& parts) {
+    Key k;
+    bool weights = false;
+    for (const AdapterPart& p : parts) {
+      if (p.rows || p.cols) return {};
+      weights |= p.w >= 0;
+      k.push_back({size_t(p.w + 1), p.n, p.width, p.depth});
+    }
+    return weights ? k : Key{};
+  }
+  std::set<Key> sized;
+  std::map<Key, bf16*> taken;
+  void size(const AdapterPiece& parts) {
+    if (const Key k = key(parts); k.empty() || sized.insert(k).second) left += piece(parts);
+  }
   bf16* take(WeightLoader& L, const AdapterPiece& parts) {
+    const Key k = key(parts);
+    if (const auto it = taken.find(k); !k.empty() && it != taken.end()) return it->second;
     const size_t n = piece(parts);
     expect(n <= left, "adapters: more than their allocation holds");
     bf16* p = next;
+    if (!k.empty()) taken.emplace(k, p);
     size_t off = 0;
     for (const AdapterPart& part : parts) {
-      if (part.width) {  // a b [out, rank] widened with zero columns on the host (its rows gathered, if ordered)
+      if (part.width) {  // a b [out, rank] (an expert stack's [E, out, rank]) widened with zero columns on the host (its
+                         // rows gathered, if ordered)
         const std::vector<float> f = L.host_f32(part.w);
-        const size_t R = size_t(L.t(part.w)->shape[1]), O = f.size() / R;
+        const flyx_tensor_view* t = L.t(part.w);
+        const size_t R = size_t(t->shape[t->ndim - 1]), O = f.size() / R;
         std::vector<uint16_t> h(O * part.width, 0);
         for (size_t o = 0; o < O; ++o) {
           const size_t from = part.rows ? part.rows(o) : o;
           for (size_t c = 0; c < R; ++c) h[o * part.width + c] = float_to_bf16(f[from * R + c]);
         }
+        L.upload_staged(p + off, h.data(), h.size() * sizeof(uint16_t));
+      } else if (part.depth) {  // an expert stack's a [E, stored, K], each expert's rows widened with zero rows
+        const std::vector<float> f = L.host_f32(part.w);
+        const flyx_tensor_view* t = L.t(part.w);
+        const size_t G = size_t(t->shape[0]), S = size_t(t->shape[1]), K = size_t(t->shape[2]);
+        std::vector<uint16_t> h(G * part.depth * K, 0);
+        for (size_t g = 0; g < G; ++g)
+          for (size_t r = 0; r < S; ++r)
+            for (size_t c = 0; c < K; ++c) h[(g * part.depth + r) * K + c] = float_to_bf16(f[(g * S + r) * K + c]);
         L.upload_staged(p + off, h.data(), h.size() * sizeof(uint16_t));
       } else if (part.cols) {  // a small [rank, K] matrix: its columns gathered on the host
         const std::vector<float> f = L.host_f32(part.w);
@@ -351,6 +386,79 @@ Adapters block_lora(WeightLoader& L, const flyx_lora* l, int n, const int* in, c
   a.a_in = carve.take(L, pieces[0]);
   a.a_out = carve.take(L, pieces[1]);
   for (int i = 0; i < n; ++i) a.b[i] = carve.take(L, pieces[size_t(2 + i)]);
+  return a;
+}
+
+// A relative attention's adapters (ABI 92) in the order they are uploaded (RelLora: q, gate and rel, which read the q
+// input, then k, v and o), and their linears' inputs and outputs.
+std::array<flyx_lora, kRelLoras> rel_lora_order(const flyx_rel_attn_block& b) {
+  const flyx_lora* l = b.lora;
+  return {l[FLYX_REL_LIN_Q], l[FLYX_REL_LIN_GATE], l[FLYX_REL_LIN_REL], l[FLYX_REL_LIN_K], l[FLYX_REL_LIN_V],
+          l[FLYX_REL_LIN_O]};
+}
+void rel_dims(const flyx_rel_attn_block& b, int in[kRelLoras], int out[kRelLoras]) {
+  const int q = b.n_heads * b.head_dim, kv = b.n_kv * b.head_dim, H = b.hidden;
+  const int i[kRelLoras] = {H, H, H, H, H, q}, o[kRelLoras] = {q, q, b.n_heads * b.d_rel, kv, kv, H};
+  std::copy(i, i + kRelLoras, in);
+  std::copy(o, o + kRelLoras, out);
+}
+
+// A sparse MoE's routed experts' adapters (ABI 92) as uploaded, of the padded rank: gate's and up's a's stacked (the
+// experts share them), down's a (an expert's own, each expert's rows widened), then gate's, up's (an expert's own) and
+// down's b, widened with zero columns; a linear without one zeros of its shape.
+std::vector<AdapterPiece> moe_adapters(const flyx_moe_block& b) {
+  const flyx_lora* l = b.lora;
+  const int stored = block_rank(l, 3);
+  if (!stored) return {};
+  const size_t rank = size_t(padded_rank(stored)), more = rank - size_t(stored);
+  const size_t E = size_t(b.n_experts), I = size_t(b.inter), H = size_t(b.hidden);
+  auto b_piece = [&](int i, size_t rows) {
+    if (l[i].rank <= 0) return AdapterPiece{AdapterPart{-1, rank * rows}};
+    AdapterPart p{l[i].b, rank * rows};
+    if (more) p.width = rank;
+    return AdapterPiece{p};
+  };
+  std::vector<AdapterPiece> pieces(2);
+  for (int i : {0, 1}) {
+    if (l[i].rank <= 0) {
+      pieces[0].push_back(AdapterPart{-1, rank * H});
+      continue;
+    }
+    pieces[0].push_back(AdapterPart{l[i].a, size_t(stored) * H});
+    if (more) pieces[0].push_back(AdapterPart{-1, more * H});
+  }
+  AdapterPart down_a{l[2].a, E * rank * I};
+  if (l[2].rank > 0 && more) down_a.depth = rank;
+  if (l[2].rank <= 0) down_a.w = -1;
+  pieces[1] = {down_a};
+  pieces.push_back(b_piece(0, E * I));
+  pieces.push_back(b_piece(1, E * I));
+  pieces.push_back(b_piece(2, H));
+  return pieces;
+}
+
+Adapters moe_lora(WeightLoader& L, const flyx_moe_block& b, AdapterCarve& carve) {
+  Adapters a;
+  const int stored = block_rank(b.lora, 3, &a.scale);
+  if (!stored) return a;
+  a.rank = padded_rank(stored);
+  expect(std::isfinite(a.scale), "an adapter's scale is not finite");
+  const int64_t E = b.n_experts, I = b.inter, H = b.hidden, r = stored;
+  auto is = [&](const flyx_tensor_view* t, std::initializer_list<int64_t> dims) {
+    const bool floats = t->dtype == FLYX_DT_BF16 || t->dtype == FLYX_DT_F16 || t->dtype == FLYX_DT_F32;
+    return floats && t->ndim == int(dims.size()) && std::equal(dims.begin(), dims.end(), t->shape);
+  };
+  for (int i = 0; i < 3; ++i) {
+    if (b.lora[i].rank <= 0) continue;
+    const flyx_tensor_view *ta = L.t(b.lora[i].a), *tb = L.t(b.lora[i].b);
+    expect(i < 2 ? is(ta, {r, H}) && is(tb, {E, I, r}) : is(ta, {E, r, I}) && is(tb, {H, r}),
+           std::string(ta->name) + ": a routed expert stack's adapter that is not bf16, f16 or f32 " +
+               (i < 2 ? "[rank, hidden] and [experts, inter, rank]" : "[experts, rank, inter] and [hidden, rank]"));
+  }
+  const auto pieces = moe_adapters(b);
+  a.a_in = carve.take(L, pieces[0]);
+  a.a_out = carve.take(L, pieces[1]);
+  for (int i = 0; i < 3; ++i) a.b[i] = carve.take(L, pieces[size_t(2 + i)]);
   return a;
 }
 
@@ -892,7 +1000,7 @@ LoopWeights loop_weights(WeightLoader& L, int down, int gain, int forget, int hi
   return weights;
 }
 
-RelAttnBlock rel_attn(WeightLoader& L, const flyx_rel_attn_block& b, const StateMap& sm) {
+RelAttnBlock rel_attn(WeightLoader& L, const flyx_rel_attn_block& b, const StateMap& sm, AdapterCarve& carve) {
   RelAttnBlock a;
   a.hidden = b.hidden;
   a.nh = b.n_heads;
@@ -941,6 +1049,9 @@ RelAttnBlock rel_attn(WeightLoader& L, const flyx_rel_attn_block& b, const State
   }
   a.kv = state_of(sm.kv, b.kv, "K/V");
   a.sconv = state_of(sm.sconv, b.sconv, "ShortConv");
+  int in[kRelLoras], out[kRelLoras];
+  rel_dims(b, in, out);
+  a.lora = block_lora(L, rel_lora_order(b).data(), kRelLoras, in, out, carve);
   return a;
 }
 
@@ -979,7 +1090,7 @@ void moe_ahead(WeightLoader& L, const flyx_moe_block& b, const LoadLayout& plan)
 }
 
 MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const LoadLayout& plan,
-             const flyx_model_desc& d) {
+             AdapterCarve& carve, const flyx_model_desc& d) {
   MoeBlock f;
   f.hidden = b.hidden;
   f.inter = b.inter;
@@ -1171,6 +1282,9 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
     for (size_t e = 0; e < up_over_gate.size(); ++e) s[e] *= up_over_gate[e];
     f.expert_scale = L.put(s);
   }
+  f.lora = moe_lora(L, b, carve);
+  // Its adapters read the gate|up rows the GPU's expert GEMMs write: the CPU computes none of its experts
+  expect(!f.lora || !f.cold_gu, "an MoE layer with adapters whose cold experts the CPU computes");
   return f;
 }
 
@@ -1802,6 +1916,7 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
         break;
       }
       case FLYX_BLOCK_HEAD: {
+        if (has_adapters(&b.head.lora, 1)) return false;
         HeadBlock h;
         h.hidden = b.head.hidden;
         h.vocab = b.head.vocab_out > 0 ? b.head.vocab_out : b.head.vocab;
@@ -1901,6 +2016,7 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
       }
       case FLYX_BLOCK_REL_ATTN: {
         const flyx_rel_attn_block& x = b.rel_attn;
+        if (has_adapters(x.lora, FLYX_REL_LINS)) return false;
         RelAttnBlock a;
         a.hidden = x.hidden;
         a.nh = x.n_heads;
@@ -1919,6 +2035,7 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
       }
       case FLYX_BLOCK_MOE: {
         const flyx_moe_block& x = b.moe;
+        if (has_adapters(x.lora, 3)) return false;
         MoeBlock f;
         f.hidden = x.hidden;
         f.inter = x.inter;
@@ -2476,12 +2593,19 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
   for (int i = 0; i < d.n_blocks; ++i) {
     const flyx_block& b = d.blocks[i];
     std::vector<AdapterPiece> pieces;
-    int in[5], out[5];
+    int in[kRelLoras], out[kRelLoras];
     if (b.kind == FLYX_BLOCK_DV_LAYER) pieces = dv_adapters(L, b.dv_layer);
     if (b.kind == FLYX_BLOCK_ATTN) attn_dims(b.attn, in, out), pieces = block_adapters(L, b.attn.lora, 4, in, out);
     if (b.kind == FLYX_BLOCK_MLP) mlp_dims(b.mlp, in, out), pieces = block_adapters(L, b.mlp.lora, 3, in, out);
     if (b.kind == FLYX_BLOCK_GDN) gdn_dims(b.gdn, in, out), pieces = block_adapters(L, b.gdn.lora, 5, in, out);
-    for (const auto& p : pieces) carve.left += AdapterCarve::piece(p);
+    if (b.kind == FLYX_BLOCK_REL_ATTN)
+      rel_dims(b.rel_attn, in, out), pieces = block_adapters(L, rel_lora_order(b.rel_attn).data(), kRelLoras, in, out);
+    if (b.kind == FLYX_BLOCK_MOE) pieces = moe_adapters(b.moe);
+    if (b.kind == FLYX_BLOCK_HEAD) {
+      in[0] = b.head.hidden, out[0] = b.head.vocab;
+      pieces = block_adapters(L, &b.head.lora, 1, in, out);
+    }
+    for (const auto& p : pieces) carve.size(p);
   }
   if (carve.left) carve.next = m->alloc<bf16>(carve.left);
 
@@ -2580,6 +2704,8 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
         } else {
           h.w = L.mat(b.head.w);
         }
+        const int in = b.head.hidden, out = b.head.vocab;  // its adapter's b: every row of w's
+        h.lora = block_lora(L, &b.head.lora, 1, &in, &out, carve);
         put_block(m, i, std::move(h));
         break;
       }
@@ -2611,9 +2737,9 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
         put_block(m, i, std::move(p));
         break;
       }
-      case FLYX_BLOCK_REL_ATTN: put_block(m, i, rel_attn(L, b.rel_attn, sm)); break;
+      case FLYX_BLOCK_REL_ATTN: put_block(m, i, rel_attn(L, b.rel_attn, sm, carve)); break;
       case FLYX_BLOCK_MOE:
-        put_block(m, i, moe(L, b.moe, sm, offload, d));
+        put_block(m, i, moe(L, b.moe, sm, offload, carve, d));
         break;
       case FLYX_BLOCK_DV: {
         const int e = ref(i, b.dv.embed, FLYX_BLOCK_EMBED, "embedding");
@@ -2709,7 +2835,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
     switch (b.kind) {
       case FLYX_BLOCK_ATTN: put_block(m, i, attention(L, b.attn, sm, carve, q.mtp)); break;
       case FLYX_BLOCK_MLP: put_block(m, i, mlp(L, b.mlp, carve, q.mtp)); break;
-      case FLYX_BLOCK_MOE: put_block(m, i, moe(L, b.moe, sm, offload, d)); break;  // the plan's, as the target's
+      case FLYX_BLOCK_MOE: put_block(m, i, moe(L, b.moe, sm, offload, carve, d)); break;  // the plan's, as the target's
       case FLYX_BLOCK_HC: put_block(m, i, bind_hc(L, b.hc, hc_dq)); break;
       case FLYX_BLOCK_MTP: {
         MtpBlock t;
@@ -2721,7 +2847,8 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
                "block " + std::to_string(i) + " names no MLP or MoE block");
         t.mlp = b.mtp.mlp;
         expect(!block_rank(d.blocks[t.attn].attn.lora, 4) &&
-                   (d.blocks[t.mlp].kind != FLYX_BLOCK_MLP || !block_rank(d.blocks[t.mlp].mlp.lora, 3)),
+                   (d.blocks[t.mlp].kind != FLYX_BLOCK_MLP || !block_rank(d.blocks[t.mlp].mlp.lora, 3)) &&
+                   (d.blocks[t.mlp].kind != FLYX_BLOCK_MOE || !block_rank(d.blocks[t.mlp].moe.lora, 3)),
                "an MTP layer with adapters (its draft steps run its blocks without them)");
         if (b.mtp.has_hc) {
           t.has_hc = true;

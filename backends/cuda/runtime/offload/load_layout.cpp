@@ -315,6 +315,7 @@ std::string cpu_refusal(const flyx_model_desc& d, const flyx_moe_block& f) {
   if (f.gate_up < 0 && !f.separate_gate_up) add("gate and up stacked at load");
   if (f.act != FLYX_MOE_SITU && f.act != FLYX_MOE_SWIGLU && f.act != FLYX_MOE_GELU_TANH) add("the clamped SwiGLU");
   if (f.gate_b >= 0 || f.up_b >= 0 || f.down_b >= 0) add("expert biases");
+  if (f.lora[0].rank > 0 || f.lora[1].rank > 0 || f.lora[2].rank > 0) add("adapters");
   if (!inputs(f.gate_up < 0 ? f.gate : f.gate_up) || (f.gate_up < 0 && !inputs(f.up)) || !inputs(f.down))
     add("bf16 or MXFP8 inputs");
   return why;
@@ -372,7 +373,8 @@ static const char* layer_major_refusal(const flyx_model_desc& d) {
     // A pass's per-layer inputs are written once and read by every later layer's MLP: no pass has run them a sub-pass
     // at a time.
     if (b.kind == FLYX_BLOCK_PER_LAYER_INPUT) return "per-layer inputs";
-    if ((b.kind == FLYX_BLOCK_ATTN && adapted(b.attn.lora)) || (b.kind == FLYX_BLOCK_MLP && adapted(b.mlp.lora)))
+    if ((b.kind == FLYX_BLOCK_ATTN && adapted(b.attn.lora)) || (b.kind == FLYX_BLOCK_MLP && adapted(b.mlp.lora)) ||
+        (b.kind == FLYX_BLOCK_REL_ATTN && adapted(b.rel_attn.lora)) || (b.kind == FLYX_BLOCK_MOE && adapted(b.moe.lora)))
       return "adapters";
   }
   return nullptr;

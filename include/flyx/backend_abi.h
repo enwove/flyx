@@ -83,9 +83,12 @@ extern "C" {
  *         has_expert_scale / expert_scale, has_mlp / mlp, has_post_norm / post_norm and has_out_norm / out_norm /
  *         out_scale; FLYX_BLOCK_KV_SHARED_MTP (flyx_kv_shared_mtp_block) and FLYX_BLOCK_PER_LAYER_INPUT
  *         (flyx_per_layer_input_block); FLYX_RUN_SAMPLED (FLYX_NODE_RUN's arg1).  The blocks of a description
- *         change their layout, so no table of an earlier ABI is taken (FLYX_BACKEND_ABI_VERSION_MIN). */
-#define FLYX_BACKEND_ABI_VERSION 91u
-#define FLYX_BACKEND_ABI_VERSION_MIN 91u
+ *         change their layout, so no table of an earlier ABI is taken (FLYX_BACKEND_ABI_VERSION_MIN).
+ * ABI 92: flyx_rel_attn_block::lora (flyx_rel_linear), flyx_moe_block::lora (its routed experts' gate, up and down)
+ *         and flyx_head_block::lora: a PEFT adapter beside a relative attention's linears, a sparse MoE's experts
+ *         and the head.  The blocks change their layout again, so no table of an earlier ABI is taken. */
+#define FLYX_BACKEND_ABI_VERSION 92u
+#define FLYX_BACKEND_ABI_VERSION_MIN 92u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -302,6 +305,13 @@ typedef enum {
   FLYX_LIN_GATE = 4, FLYX_LIN_UP = 5, FLYX_LIN_DOWN = 6,
   FLYX_LINS = 7
 } flyx_linear;
+
+/* A relative attention's linears, in the order its array of adapters lists them (ABI 92). */
+typedef enum {
+  FLYX_REL_LIN_Q = 0, FLYX_REL_LIN_K = 1, FLYX_REL_LIN_V = 2, FLYX_REL_LIN_O = 3,
+  FLYX_REL_LIN_GATE = 4, FLYX_REL_LIN_REL = 5,
+  FLYX_REL_LINS = 6
+} flyx_rel_linear;
 
 /* A gated delta net's linears, in the order its array of adapters lists them (ABI 50). */
 typedef enum {
@@ -575,6 +585,10 @@ typedef struct {
   int32_t vocab_out;                   /* ABI 45: unpadded vocab exposed to sampling (0 = vocab) */
   float softcap;                       /* ABI 45: final logit softcap (0 = none) */
   int32_t pad0;
+  /* ABI 92: the head's own adapter (a PEFT adapter: --lora), logits = w h + scale b (a h) before the softcap, a
+   * [rank, hidden], b [vocab, rank] (every row of w's, the padding's too).  The target's logits take it; a drafter
+   * that borrows this head may draft from w alone (its drafts, never the tokens decoding gives).  rank 0: none. */
+  flyx_lora lora;
 } flyx_head_block;
 
 /* Multi-token prediction (python/reference/flyx_ref/mtp.py): from the
@@ -932,6 +946,11 @@ typedef struct {
   int32_t loop_rank;                   /* 0 on pass 0; rank of low-rank loop controllers */
   int32_t loop_ctrl_down[3], loop_ctrl_gain[3], loop_ctrl_forget[3]; /* Q, K, V controllers */
   int32_t kv, sconv;                   /* state indices: FLYX_STATE_KV and FLYX_STATE_SHORTCONV */
+  /* ABI 92: the block's own adapters on q, k, v, o, gate and rel (flyx_rel_linear order; a PEFT adapter: --lora), as
+   * an attention block's: y = W x + scale b (a x) on the rows the linear reads (q, gate and rel the q input's norm, k
+   * and v their own), one rank and scale on those that have one, rank 0 on the others.  A block that shares its
+   * weights with another visit of the layer (a looped pass) shares these too. */
+  flyx_lora lora[FLYX_REL_LINS];
 } flyx_rel_attn_block;
 
 /* An expert's activation on its gate and up rows (ABI 86), and an MLP block's (ABI 91: SWIGLU or GELU_TANH,
@@ -995,6 +1014,14 @@ typedef struct {
   flyx_norm out_norm;
   int32_t out_scale;
   int32_t pad1;
+  /* ABI 92: the routed experts' own adapters on gate, up and down (flyx_linear's order from FLYX_LIN_GATE; a PEFT
+   * adapter: --lora), one rank and scale on those that have one, rank 0 on the others.  Expert e's
+   *   gate_e(h) = W_gate[e] h + scale b[e] (a h)        a [rank, H] every expert's, b [E, I, rank] an expert's own
+   *   up_e(h)   likewise
+   *   down_e(t) = W_down[e] t + scale b (a[e] t)        a [E, rank, I] an expert's own, b [H, rank] every expert's
+   * before the biases and the activation as the weights' products are; whether gate and up are stored fused or apart.
+   * The router and the shared expert have none. */
+  flyx_lora lora[3];
 } flyx_moe_block;
 
 /* One layer of a DSpark parallel block drafter (ABI 45): per-layer context tap mix + K/V projection,
@@ -2149,7 +2176,8 @@ typedef struct flyx_backend_api {
  * earlier ABI refused.  ABI 91 changes the layout of the blocks a description holds (flyx_embed_block,
  * flyx_attn_block, flyx_mlp_block and flyx_moe_block grow, and flyx_block with them), which a backend reads as it
  * was built: one built for ABI 88, 89 or 90 would read every block after the first at the wrong offset, and none of
- * the fields a Gemma 4 block sets, so the minimum is 91.  A table holds the entries through router_hits; the
+ * the fields a Gemma 4 block sets, so the minimum was 91; ABI 92's adapters change the layout again, so it is 92.
+ * A table holds the entries through router_hits; the
  * exact-load tail past it is size-checked separately.  (ABI 89 and 90 took the tables of ABI 88 on, which end at
  * warm_prefill_rows and free_pinned_ram_bytes: they added optional entries and changed no layout.  An ABI that does
  * the same may keep the minimum and check the older tables' sizes here.) */
@@ -2159,7 +2187,7 @@ static inline int flyx_backend_abi_compatible(const flyx_backend_api* api) {
   return api->struct_size >= (uint32_t)(offsetof(flyx_backend_api, router_hits) + sizeof(api->router_hits));
 }
 /* True only where the ABI 89 free pinned memory hook is present and non-NULL.
- * Every table flyx_backend_abi_compatible takes has the entry (the minimum is ABI 91),
+ * Every table flyx_backend_abi_compatible takes has the entry (the minimum is ABI 92),
  * so of those only one whose entry is NULL falls back to the legacy host_pinned pair;
  * the version and size checks below answer for a table that was never checked. */
 static inline int flyx_backend_has_free_pinned_mem(const flyx_backend_api* api) {

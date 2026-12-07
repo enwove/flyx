@@ -240,6 +240,7 @@ int main(int argc, char** argv) {
   test_fused_producers();
   test_lora();
   test_lora_kernels();
+  test_moe_lora();
   test_hc();
   test_qsa_all();
   test_ple();

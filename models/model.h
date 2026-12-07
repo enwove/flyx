@@ -151,7 +151,12 @@ class Tables {
     return {kind, wi, bi, 0, offset, eps};
   }
   // Linear `name`'s adapter from `l` ("target.L3.attn.q": [out, in]), rank 0 where it has none (CompanionLora).
-  flyx_lora lora(const CompanionLora& l, const std::string& name, int64_t out, int64_t in);
+  flyx_lora lora(const CompanionLora& l, const std::string& name, int64_t out, int64_t in) {
+    return lora(l, name, {l.rank, in}, {out, l.rank});
+  }
+  // The same with its lora_a and lora_b of these shapes: a routed expert stack's ("target.L3.moe.gate": a [rank, H]
+  // the experts share and b [E, I, rank]; "moe.down": a [E, rank, I] and b [H, rank]).
+  flyx_lora lora(const CompanionLora& l, const std::string& name, std::vector<int64_t> a, std::vector<int64_t> b);
   int state(const flyx_state& s);
   int block(const flyx_block& b);
   flyx_block& at(int i) { return blocks[size_t(i)]; }

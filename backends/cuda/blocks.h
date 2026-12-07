@@ -46,12 +46,13 @@ struct Norm {
 // A block's own low-rank adapters (backend_abi.h flyx_lora, ABI 43: a V-LoRA), y = W x + scale b (a x) on each of its
 // linears, one rank: the a's of the linears that read one input stacked as their W's are (attention: a_in [3 rank,
 // hidden] for q | k | v, a_out [rank, nh hd] for o; MLP: a_in [2 rank, hidden] for gate | up, a_out [rank, inter] for
-// down), then each linear's b (attention q, k, v, o; MLP gate, up, down).  rank 0: none.
+// down), then each linear's b (attention q, k, v, o; MLP gate, up, down).  rank 0: none.  A relative attention's,
+// a sparse MoE's and the head's (ABI 92) as their blocks below say.
 struct Adapters {
   int rank = 0;
   float scale = 1.f;
   bf16 *a_in = nullptr, *a_out = nullptr;
-  bf16* b[5] = {};  // each linear's b: q, k, v, o; gate, up, down; a GDN's qkv, z, b, a, out
+  bf16* b[6] = {};  // each linear's b: q, k, v, o; gate, up, down; a GDN's qkv, z, b, a, out; RelAttnBlock's
   explicit operator bool() const { return rank > 0; }
 };
 
@@ -223,6 +224,7 @@ struct HeadBlock {
   int w12_escapes = 0;         // its escape list's length as allocated (what trim() gives back)
   SignHead coarse;             // drafts' 1-bit copy (draft_pick); bits null: none
   float* cert = nullptr;       // head_cert_coef: bound coefficients followed by e4m3 weight norms, each [vocab]
+  Adapters lora;               // its own adapter (ABI 92): a_out [rank, hidden], b[0] [vocab rows, rank]; no e4m3 copy
 };
 
 // Multi-token prediction: from (target hidden, next token) pairs one decoder
@@ -497,7 +499,12 @@ struct RelAttnBlock {
   constexpr size_t res_query_bytes() const { return size_t(res_queries()) * size_t(hidden) * sizeof(float); }
   LoopWeights loop_ctrl[3];
   int kv = -1, sconv = -1;
+  // Its own adapters (ABI 92): a_in the a's of q, gate and rel (which read the q input), then k's and v's (each its
+  // own input) [5 rank, hidden], a_out o's [rank, nh hd]; b q, gate, rel, k, v, o (kRelLora's order).  Run unfused.
+  Adapters lora;
 };
+// RelAttnBlock::lora's linears in the order its a's and b's are uploaded.
+enum RelLora { kRelLoraQ = 0, kRelLoraGate, kRelLoraRel, kRelLoraK, kRelLoraV, kRelLoraO, kRelLoras };
 
 // Sparse MoE block (Inkling-2's with AttnRes, optional cross-pass loop control, SiTU activation and post ShortConv;
 // gpt-oss's with biases and its own activation).
@@ -537,6 +544,11 @@ struct MoeBlock {
   int mlp = -1;
   Norm post_norm, out_norm;
   const float* out_scale = nullptr;
+  // Its routed experts' adapters (ABI 92): a_in gate's and up's a's, which every expert shares [2 rank, hidden];
+  // a_out down's, an expert's own [E, rank, inter]; b gate's and up's an expert's own [E, inter, rank], down's shared
+  // [hidden, rank]; experts in their logical order (RowBufs::lora_ids, never a mapped layer's slots).  Run unfused, on
+  // the GPU's experts (resident or read from their mapped pages): never the CPU's (load_layout.cpp cpu_refusal).
+  Adapters lora;
 };
 
 // DSpark companion drafter (Inkling-2): 3-layer DFlash with block-uniform SWA/Full + Markov RNN head.
