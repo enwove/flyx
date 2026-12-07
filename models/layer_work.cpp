@@ -9,9 +9,12 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <string_view>
+#include <vector>
 
 #include "flyx/backend_abi.h"
+#include "flyx/kv_storage.h"
 
 namespace flyx::models {
 namespace {
@@ -125,6 +128,10 @@ int add_stage(interfaces::LayerWork& out, const interfaces::LayerWorkInput& in, 
     s.releases_weight_buffer = false;
     s.waits_for_prev_layer_gpu = false;
     s.weight_buffer_slot = -1;
+    s.waits_for_copy_slot = false;
+    s.copy_ring_slot = -1;
+    s.releases_copy_slot = false;
+    s.copy_slot_release_mask = 0;
     s.needs_host_bounce = false;
     s.is_head_last_only = false;
     s.is_expert_hold_upload = false;
@@ -400,6 +407,7 @@ int emit_attention_tail(WorkContext& ctx, int front, int index, const AttnTraffi
   const interfaces::LayerWorkInput& in = *ctx.in;
   const interfaces::LayerDims& dims = *ctx.dims;
   const int r = in.shape.rows;
+  const int p = in.shape.context_pos;
   const int H = dims.hidden, nh = dims.n_heads, hd = dims.head_dim;
   const double cpu_pairs = t.cpu_pairs, gpu_pairs = t.gpu_pairs;
   const double host_kv_bytes = t.host_read * kv_row;
@@ -443,7 +451,8 @@ int emit_attention_tail(WorkContext& ctx, int front, int index, const AttnTraffi
     if (scan_bytes > 0.0) {
       const int chunks = std::max(1, in.placement.copy_chunks);
       const int slots = std::max(0, in.placement.copy_ring_slots);
-      int prev_chunk = -1;
+      int prev_scan = -1;
+      std::vector<int> scan_idx(size_t(std::max(1, chunks)), -1);
       for (int c = 0; c < chunks; ++c) {
         std::string chunk_id = "copy_stage_h2d";
         if (chunks > 1) {
@@ -455,25 +464,81 @@ int emit_attention_tail(WorkContext& ctx, int front, int index, const AttnTraffi
         out.stages[size_t(cs)].pinned_host = true;
         out.stages[size_t(cs)].needs_copy_start = true;
         out.stages[size_t(cs)].depends_on.push_back(front);
-        if (prev_chunk >= 0 && slots > 0) {
-          // Ring-slot non-overlap: chunk c reuses a slot only after the
-          // previous chunk's slot work is ordered (executor issues chunks in
-          // copy_plan order over copy_ring_slots round-robin slots).
-          out.stages[size_t(cs)].depends_on.push_back(prev_chunk);
+        if (slots > 0) {
+          // One ring mechanism, copy instance: the chunk waits for its
+          // round-robin slot; the slot frees only when the scan consumes
+          // it (released by the per-chunk scan stage below), NOT when the
+          // upload finishes. Same-slot reuse across chunks is an explicit
+          // edge (scan_{c-S} -> chunk_c), the ring mechanism in DAG form;
+          // the scheduler's persistent RingSlots carry it across passes.
+          out.stages[size_t(cs)].waits_for_copy_slot = true;
+          out.stages[size_t(cs)].copy_ring_slot = c % slots;
+          if (c >= slots && scan_idx[size_t(c - slots)] >= 0) {
+            out.stages[size_t(cs)].depends_on.push_back(scan_idx[size_t(c - slots)]);
+          }
+        } else if (c > 0) {
+          // No ring: serial executor issue order.
+          out.stages[size_t(cs)].depends_on.push_back(cs - 1);
         }
-        prev_chunk = cs;
+        // Per-chunk scan marker: zero-work ordering stage releasing the
+        // chunk's slot when the scan consumes it (the scan's real work stays
+        // in attn_gpu, unchanged). The next scan and attn_gpu chain after it.
+        std::string scan_id = "copy_scan";
+        if (chunks > 1) {
+          scan_id += "_" + std::to_string(c);
+        }
+        int sc = add_stage(ctx, scan_id.c_str(), WorkStage::Device::gpu, 0, 0, in.shape.compute_dtype,
+                           WorkStage::WorkAxis::flops);
+        out.stages[size_t(sc)].reads_prior_pass_kv = true;
+        out.stages[size_t(sc)].depends_on.push_back(cs);
+        if (prev_scan >= 0) out.stages[size_t(sc)].depends_on.push_back(prev_scan);
+        if (slots > 0) {
+          out.stages[size_t(sc)].releases_copy_slot = true;
+          out.stages[size_t(sc)].copy_slot_release_mask = (1u << (c % slots));
+        }
+        scan_idx[size_t(c)] = sc;
+        prev_scan = sc;
       }
-      copy_tail = prev_chunk;
-      if (in.placement.refine_pairs_per_row > 0.0 && r > 0) {
-        const double refine_bytes = in.placement.refine_pairs_per_row * double(r) * kv_row;
-        if (refine_bytes > 0.0) {
-          int rf = add_stage(ctx, "refine_fetch_h2d", WorkStage::Device::pcie_h2d, refine_bytes, 0,
-                             in.shape.kv_dtype, WorkStage::WorkAxis::bytes);
-          out.stages[size_t(rf)].pinned_host = true;
-          out.stages[size_t(rf)].needs_copy_start = true;
-          out.stages[size_t(rf)].depends_on.push_back(front);
-          if (copy_tail >= 0) out.stages[size_t(rf)].depends_on.push_back(copy_tail);
-          copy_tail = rf;
+      copy_tail = prev_scan;
+      // Exact refinement pairs fetch from home (Section 3): the bound is the
+      // shared backend selection evaluated at the pass's max read span, and
+      // the pricer resolves the measured fetch mean where the backend
+      // refine_fetches counter has >= 2 samples. Small-transfer pricing:
+      // transfers chunk the fetch bytes (alpha x transfers + bytes / beta),
+      // placed in real executor issue order on the shared H2D queue.
+      const auto& rsel = in.placement.refine_selection;
+      if (rsel.denom > 0 && rsel.kv_heads > 0 && r > 0) {
+        int64_t span_end = int64_t(p) + int64_t(r);
+        if (in.shape.fused_request_count > 0) {
+          span_end = 0;
+          for (int k = 0; k < in.shape.fused_request_count; ++k) {
+            const auto& req = in.shape.fused_requests[size_t(k)];
+            if (req.rows > 0 && req.context_pos >= 0) {
+              span_end = std::max(span_end, int64_t(req.context_pos) + int64_t(req.rows));
+            }
+          }
+        }
+        const double selected_per_row = flyx::kv_storage::refine_selected_per_row(
+            span_end, rsel.denom, rsel.least, rsel.recent, rsel.most, rsel.kv_heads);
+        const double fetch_per_row = (in.placement.refine_fetch_per_row >= 0.0)
+                                         ? std::min(in.placement.refine_fetch_per_row, selected_per_row)
+                                         : selected_per_row;
+        const double fetch_bytes = fetch_per_row * double(r) * kv_row;
+        if (fetch_bytes > 0.0) {
+          const int transfers = std::max(1, in.placement.refine_transfers_per_pass);
+          int prev_fetch = (copy_tail >= 0) ? copy_tail : front;
+          for (int t = 0; t < transfers; ++t) {
+            std::string fetch_id = "refine_fetch_h2d";
+            if (transfers > 1) fetch_id += "_" + std::to_string(t);
+            int rf = add_stage(ctx, fetch_id.c_str(), WorkStage::Device::pcie_h2d, fetch_bytes / double(transfers),
+                               0, in.shape.kv_dtype, WorkStage::WorkAxis::bytes);
+            out.stages[size_t(rf)].pinned_host = true;
+            out.stages[size_t(rf)].needs_copy_start = true;
+            out.stages[size_t(rf)].depends_on.push_back(front);
+            if (prev_fetch >= 0 && prev_fetch != front) out.stages[size_t(rf)].depends_on.push_back(prev_fetch);
+            prev_fetch = rf;
+          }
+          copy_tail = prev_fetch;
         }
       }
     }
@@ -1492,12 +1557,20 @@ void build_layer_work_into(const interfaces::LayerWorkInput& in, const interface
     out.error = "invalid model inputs: bad MoE geometry";
     return;
   }
-  // Scenario B low-bit copy staging inputs are explicit and non-negative:
-  // chunks >= 1, ring slots >= 0, refine pairs >= 0 (0: the copy alone).
-  if (in.placement.copy_chunks < 1 || in.placement.copy_ring_slots < 0 ||
-      !std::isfinite(in.placement.refine_pairs_per_row) || in.placement.refine_pairs_per_row < 0.0) {
+  // Scenario B refinement selection inputs are explicit and non-negative.
+  // denom == 0 (or kv_heads == 0) disables refinement (the copy alone);
+  // negative values refuse. Fetches resolve per pass in the pricer.
+  const auto& rsel = in.placement.refine_selection;
+  if (rsel.denom < 0 || rsel.least < 0 || rsel.recent < 0 || rsel.most < 0 || rsel.kv_heads < 0 ||
+      !std::isfinite(in.placement.refine_fetch_per_row) || in.placement.refine_fetch_per_row < -1.0 ||
+      in.placement.refine_transfers_per_pass < 1) {
     out.valid = false;
-    out.error = "invalid model inputs: bad low-bit copy staging (chunks, ring slots, refine pairs)";
+    out.error = "invalid model inputs: bad refinement selection (denom, least, recent, most, heads, fetch)";
+    return;
+  }
+  if (in.placement.copy_chunks < 1 || in.placement.copy_ring_slots < 0) {
+    out.valid = false;
+    out.error = "invalid model inputs: bad low-bit copy staging (chunks, ring slots)";
     return;
   }
   const int EI = dims.expert_inter > 0 ? dims.expert_inter : dims.inter;

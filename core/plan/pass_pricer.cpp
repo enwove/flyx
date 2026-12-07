@@ -176,6 +176,9 @@ bool stage_fields_identical(const interfaces::WorkStage& sa, const interfaces::W
          sa.releases_weight_buffer == sb.releases_weight_buffer &&
          sa.waits_for_prev_layer_gpu == sb.waits_for_prev_layer_gpu &&
          sa.weight_buffer_slot == sb.weight_buffer_slot && sa.needs_host_bounce == sb.needs_host_bounce &&
+         sa.waits_for_copy_slot == sb.waits_for_copy_slot && sa.copy_ring_slot == sb.copy_ring_slot &&
+         sa.releases_copy_slot == sb.releases_copy_slot &&
+         sa.copy_slot_release_mask == sb.copy_slot_release_mask &&
          sa.is_head_last_only == sb.is_head_last_only && sa.measurement_rows == sb.measurement_rows &&
          sa.is_expert_hold_upload == sb.is_expert_hold_upload && sa.expert_hold_slot == sb.expert_hold_slot &&
          sa.releases_expert_hold == sb.releases_expert_hold &&
@@ -221,6 +224,10 @@ void copy_stage_preserving_pool(const interfaces::WorkStage& src, interfaces::Wo
   dst.releases_weight_buffer = src.releases_weight_buffer;
   dst.waits_for_prev_layer_gpu = src.waits_for_prev_layer_gpu;
   dst.weight_buffer_slot = src.weight_buffer_slot;
+  dst.waits_for_copy_slot = src.waits_for_copy_slot;
+  dst.copy_ring_slot = src.copy_ring_slot;
+  dst.releases_copy_slot = src.releases_copy_slot;
+  dst.copy_slot_release_mask = src.copy_slot_release_mask;
   dst.needs_host_bounce = src.needs_host_bounce;
   dst.is_head_last_only = src.is_head_last_only;
   dst.measurement_rows = src.measurement_rows;
@@ -403,6 +410,7 @@ PassPricer::PassPricer(const PassPricer& o)
       branch_points_fn_(o.branch_points_fn_),
       stage_kernels_(o.stage_kernels_),
       touch_(o.touch_),
+      rfetch_(o.rfetch_),
       buffer_count_(o.buffer_count_),
       dtypes_(o.dtypes_),
       residency_valid_(o.residency_valid_),
@@ -422,6 +430,7 @@ PassPricer& PassPricer::operator=(const PassPricer& o) {
   branch_points_fn_ = o.branch_points_fn_;
   stage_kernels_ = o.stage_kernels_;
   touch_ = o.touch_;
+  rfetch_ = o.rfetch_;
   buffer_count_ = o.buffer_count_;
   dtypes_ = o.dtypes_;
   residency_valid_ = o.residency_valid_;
@@ -442,6 +451,7 @@ PassPricer::PassPricer(PassPricer&& o) noexcept
       branch_points_fn_(std::move(o.branch_points_fn_)),
       stage_kernels_(std::move(o.stage_kernels_)),
       touch_(std::move(o.touch_)),
+      rfetch_(std::move(o.rfetch_)),
       buffer_count_(o.buffer_count_),
       dtypes_(o.dtypes_),
       residency_valid_(o.residency_valid_),
@@ -461,6 +471,7 @@ PassPricer& PassPricer::operator=(PassPricer&& o) noexcept {
   branch_points_fn_ = std::move(o.branch_points_fn_);
   stage_kernels_ = std::move(o.stage_kernels_);
   touch_ = std::move(o.touch_);
+  rfetch_ = std::move(o.rfetch_);
   buffer_count_ = o.buffer_count_;
   dtypes_ = o.dtypes_;
   residency_valid_ = o.residency_valid_;
@@ -470,6 +481,10 @@ PassPricer& PassPricer::operator=(PassPricer&& o) noexcept {
 
 void PassPricer::record_expert_touch(int layer, int resident_experts, const ExpertTouchPoint& point) {
   touch_.record(layer, resident_experts, point);
+}
+
+void PassPricer::record_refine_fetch(int layer, const RefineFetchPoint& point) {
+  rfetch_.record(layer, point);
 }
 
 interfaces::LayerPlacementInput PassPricer::resolved_layer_input(const OffloadPlan& plan, int layer,
@@ -543,6 +558,26 @@ bool PassPricer::build_single_pass_work(const OffloadPlan& plan, const PassShape
     in.shape.kv_dtype = dtypes_.kv;
     if (!copy_fused_requests(*baked_, l, shape, in.shape, in.placement.host_kv_copy_bytes_per_pos, err)) return false;
     if (experts > 0) in.expert_rows = &routing;
+    // Scenario B refinement fetch resolution (measured mean or bound).
+    if (in.placement.has_host_kv_copy) {
+      int64_t span_end = int64_t(shape.context_pos) + int64_t(shape.rows);
+      if (!shape.requests.empty()) {
+        span_end = 0;
+        for (const auto& rq : shape.requests) {
+          if (rq.rows > 0) {
+            span_end = std::max(span_end, shape.session_kv.get(rq.session).filled + int64_t(rq.rows));
+          }
+        }
+      }
+      const double bound_pr = refine_selected_per_row(span_end, in.placement.refine_selection);
+      if (bound_pr > 0.0 && shape.rows > 0) {
+        const RefineFetch rf = rfetch_.fetch(l, shape.rows, bound_pr);
+        if (rf.fetched_per_row >= 0.0) {
+          in.placement.refine_fetch_per_row = rf.fetched_per_row;
+          in.placement.refine_transfers_per_pass = std::max(1, int(std::llround(rf.transfers)));
+        }
+      }
+    }
     in.stage_kernels_ref = stage_kernels_.empty() ? nullptr : &stage_kernels_;
     if (!invoke_layer_work(layer_work_into_, layer_work_, l, in, out_layers[size_t(l)], stage_pool, err)) return false;
     auto& dst = out_layers[size_t(l)];
@@ -897,6 +932,37 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
       sc.work_input.placement.disk_read_bytes = input_ptr->disk_read_bytes;
       sc.work_input.placement.measured_gpu_pcie_kv_positions = input_ptr->measured_gpu_pcie_kv_positions;
       sc.work_input.placement.measured_cpu_positions = input_ptr->measured_cpu_positions;
+      sc.work_input.placement.refine_selection = input_ptr->refine_selection;
+      sc.work_input.placement.copy_chunks = input_ptr->copy_chunks;
+      sc.work_input.placement.copy_ring_slots = input_ptr->copy_ring_slots;
+      sc.work_input.placement.refine_fetch_per_row = -1.0;
+      sc.work_input.placement.refine_transfers_per_pass = 1;
+      // Scenario B refinement fetch resolution (measured mean or bound):
+      // shared selection at this pass's max read span, consulted per layer.
+      if (input_ptr->has_host_kv_copy) {
+        int64_t span_end = int64_t(shape.context_pos) + int64_t(shape.rows);
+        if (shape.requests.size() > 0) {
+          span_end = 0;
+          for (const auto& rq : shape.requests) {
+            if (rq.rows > 0) {
+              span_end =
+                  std::max(span_end, shape.session_kv.get(rq.session).filled + int64_t(rq.rows));
+            }
+          }
+        } else if (shape.context_pos < 0) {
+          span_end = int64_t(shape.rows);
+        }
+        const double bound_pr =
+            refine_selected_per_row(span_end, input_ptr->refine_selection);
+        if (bound_pr > 0.0 && shape.rows > 0) {
+          const RefineFetch rf = rfetch_.fetch(l, shape.rows, bound_pr);
+          if (rf.fetched_per_row >= 0.0) {
+            sc.work_input.placement.refine_fetch_per_row = rf.fetched_per_row;
+            sc.work_input.placement.refine_transfers_per_pass =
+                std::max(1, int(std::llround(rf.transfers)));
+          }
+        }
+      }
     }
     sc.work_input.stage_kernels_ref = stage_kernels_.empty() ? nullptr : &stage_kernels_;
     sc.work_input.shape.rows = shape.rows;

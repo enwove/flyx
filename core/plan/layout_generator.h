@@ -33,6 +33,10 @@ struct DecodeLayoutReport {
   uint64_t resident_kv_bytes = 0;
   // Scenario B: resident low-bit copy bytes (a subset of resident_weight_bytes).
   uint64_t resident_copy_bytes = 0;
+  // Executable-vs-Optimal copy gap (Section 3): free per-layer copies would
+  // keep optimal_copy_bytes; the backend-ordered count keeps resident_copy_bytes.
+  uint64_t optimal_copy_bytes = 0;
+  bool copy_prefix_gap = false;
   uint64_t vram_used_bytes = 0;
   int decode_width_max = 1;
   bool operator==(const DecodeLayoutReport&) const = default;
@@ -60,6 +64,9 @@ class LayoutGenerator {
     // these bytes; stream_bytes keeps its historical meaning (unique streamed
     // weight bytes) for compatibility.
     uint64_t bus_bytes_per_pass = 0;
+    // Scenario B copy-ring bytes reserved in VRAM (slots x slot bytes) when a
+    // hosted copy stages chunked through the ring.
+    uint64_t copy_ring_bytes = 0;
     std::optional<double> transfer_ms = 0.0;
     std::string transfer_missing;
     uint64_t workspace_bytes = 0;
@@ -133,6 +140,10 @@ class LayoutGenerator {
 // Section 9: Compute decode layout R0 (and admission KV boundaries) by running the
 // Section 3 solver on the steady decode unit (decode_round_mix or plain 1-row
 // 1-token prior on first load). Pure: no backend calls, no clocks.
-std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutReport* report = nullptr);
+// mode selects Executable (one backend-ordered count of hosted copies, the
+// form open_layout/flyx_seq_layout accept without an ABI bump; default) or
+// Optimal (copies free per layer, for the gap record).
+std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutReport* report = nullptr,
+                                          LayoutGenerator::SolveMode mode = LayoutGenerator::SolveMode::executable);
 
 }  // namespace flyx::plan

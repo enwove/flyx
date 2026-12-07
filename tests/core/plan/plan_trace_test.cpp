@@ -463,8 +463,9 @@ void decode_layout_trace_reports_low_bit_copies() {
   check(rep.ok && res.size() == 1, "R0 solves for the copy trace fixture");
   const std::string j = plan::format_decode_layout_trace(res, rep, facts);
   check(has(j, "\"copy_on_device\"") && has(j, "\"resident_copy_bytes\"") &&
-            has(j, "\"resident_kv_bytes\"") && has(j, "\"resident_weight_bytes\""),
-        "decode_layout trace records per-layer copy placement and copy bytes");
+            has(j, "\"resident_kv_bytes\"") && has(j, "\"resident_weight_bytes\"") &&
+            has(j, "\"optimal_copy_bytes\"") && has(j, "\"copy_prefix_gap\""),
+        "decode_layout trace records per-layer copy placement, copy bytes, and the prefix gap");
 }
 
 }  // namespace

@@ -12,6 +12,19 @@ constexpr int strata_default_denom(int bits) { return bits == 2 ? 16 : 64; }
 #ifdef __CUDACC__
 __host__ __device__
 #endif
+inline constexpr int strata_pairs(int total) { return total / 2 + (total & 1); }
+
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline constexpr int strata_recent_pairs(int total, int recent) {
+  const int r = strata_pairs(recent), t = strata_pairs(total);
+  return r < t ? r : t;
+}
+
+#ifdef __CUDACC__
+__host__ __device__
+#endif
 inline constexpr int strata_groups(int total, int denom, int least, int recent_pairs, int most) {
   if (denom == 0 || total == 0) return 0;
   const int pairs = total / 2 + (total & 1);
@@ -19,6 +32,32 @@ inline constexpr int strata_groups(int total, int denom, int least, int recent_p
   int k = sampled < pairs - recent_pairs ? sampled + recent_pairs : pairs;
   if (most > 0 && k > most) k = most;
   return k > least ? (k < pairs ? k : pairs) : (least < pairs ? least : pairs);
+}
+
+// Total pairs one row refines across all KV heads: the backend StrataSel::
+// groups shared definition (backends/cuda/regions StrataSel::groups calls
+// strata_groups with the same arguments). denom <= 0 selects none (the copy
+// alone); most <= 0 leaves the growth unbounded. This is the ONE place the
+// selection count is defined: core/plan, models, and the engine all call it,
+// never a second formula.
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline int strata_selected_total(int total, int n_kv_heads, int denom, int least, int recent, int most) {
+  if (denom <= 0 || total <= 0 || n_kv_heads <= 0) return 0;
+  return n_kv_heads * strata_groups(total, denom, least, strata_recent_pairs(total, recent), most);
+}
+
+// Selected pairs per row (total across KV heads) for a pass reading up to
+// span_end positions. Zero where refinement is disabled (denom <= 0 or no KV
+// heads). The physical fetch bound per row equals this selection upper bound;
+// the fetched subset (past the device boundary, minus hot-table hits) is only
+// smaller. Shared by core/plan, models, and the engine: never a second formula.
+inline double refine_selected_per_row(int64_t span_end, int denom, int least, int recent, int most,
+                                      int kv_heads) {
+  if (denom <= 0 || kv_heads <= 0 || span_end <= 0) return 0.0;
+  const int64_t capped = span_end > int64_t(2147483647) ? int64_t(2147483647) : span_end;
+  return double(strata_selected_total(int(capped), kv_heads, denom, least, recent, most));
 }
 
 // Per-pair gather request shared by the CUDA kernel and its host callback.

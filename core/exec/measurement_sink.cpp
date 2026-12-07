@@ -247,7 +247,8 @@ void LiveMeasurementSink::record_live_sample(LiveSample sample) { queue_.push(st
 
 size_t LiveMeasurementSink::flush_into(plan::SpeedTable& speed, plan::ExpertTouchSource* expert_touch,
                                        QsaMissTracker* qsa_misses, RoundDistribution* round_dist,
-                                       std::vector<std::string>* diagnostics) {
+                                       std::vector<std::string>* diagnostics,
+                                       plan::RefineFetchSource* refine_fetch) {
   std::vector<LiveSample> batch = queue_.drain();
   if (batch.empty()) return 0;
 
@@ -257,6 +258,7 @@ size_t LiveMeasurementSink::flush_into(plan::SpeedTable& speed, plan::ExpertTouc
   size_t router_cnt = 0;
   size_t qsa_cnt = 0;
   size_t relayout_cnt = 0;
+  size_t refine_cnt = 0;
   size_t rejected_cnt = 0;
   bool speed_modified = false;
 
@@ -472,6 +474,22 @@ size_t LiveMeasurementSink::flush_into(plan::SpeedTable& speed, plan::ExpertTouc
         }
         break;
       }
+      case LiveSample::Kind::refine_fetch: {
+        // Backend refine_fetches counter sample: mean fetched pairs/row and
+        // transfers/round at `rows` for one unit (sample_count = 1 each).
+        if (s.refine_layer >= 0 && s.rows > 0 && s.refine_pairs > 0) {
+          if (refine_fetch) {
+            const double per_row = double(s.refine_pairs) / double(s.rows);
+            refine_fetch->record(s.refine_layer, plan::RefineFetchPoint{
+                                                    s.rows, per_row, double(s.refine_transfers), 1});
+          }
+          ++ingested;
+          ++refine_cnt;
+        } else {
+          ++rejected_cnt;
+        }
+        break;
+      }
     }
   }
   if (speed_modified) ++speed.version;
@@ -484,6 +502,7 @@ size_t LiveMeasurementSink::flush_into(plan::SpeedTable& speed, plan::ExpertTouc
     stats_.router_samples += router_cnt;
     stats_.qsa_samples += qsa_cnt;
     stats_.relayout_samples += relayout_cnt;
+    stats_.refine_samples += refine_cnt;
     stats_.rejected_samples += rejected_cnt;
   }
   return ingested;

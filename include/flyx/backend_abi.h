@@ -2173,6 +2173,16 @@ typedef struct flyx_backend_api {
    * additional scratch still belong in admission. Use startup_query_switches for the kernel names at each width. */
   int (*backend_abilities)(flyx_bmodel* m, flyx_backend_abilities* out);
   int (*prefill_workspace)(flyx_bmodel* m, int32_t rows, int32_t order, flyx_prefill_workspace* out);
+  /* Optional, read-only. Per-attention-layer STRATA/AUTO refinement fetch
+   * counters for target layer `layer` (0-based): exact pairs fetched from host
+   * memory by the last round, their bytes, and the number of H2D transfers
+   * they crossed in. Returns 0 with *out_* filled when the backend counts
+   * them; non-zero when unknown or on error. NULL = unknown, never estimated.
+   * Size-checked like router_hits, so no ABI version bump: older backends
+   * simply report a smaller struct. The counting itself must not change
+   * anything that runs (device-side selection readback only). */
+  int (*refine_fetches)(flyx_bmodel* m, int32_t layer, uint64_t* out_pairs, uint64_t* out_bytes,
+                        uint64_t* out_transfers);
 } flyx_backend_api;
 
 /* ABI compatibility: ABI 88 and 89 backends keep working cleanly via size-checked optional hooks.
@@ -2239,6 +2249,19 @@ static inline int flyx_backend_has_router_hits(const flyx_backend_api* api) {
       (uint32_t)(offsetof(flyx_backend_api, router_hits) + sizeof(api->router_hits)))
     return 0;
   return api->router_hits != 0;
+}
+
+/* True only where the per-layer refinement-fetch observation hook is present and non-NULL.
+ * Size-checked past prefill_workspace, so no ABI version bump: older backends
+ * report a smaller struct and read as unknown (the pricer then uses the
+ * physical bound). */
+static inline int flyx_backend_has_refine_fetches(const flyx_backend_api* api) {
+  if (!api) return 0;
+  if (api->abi_version < 90u) return 0;
+  if (api->struct_size <
+      (uint32_t)(offsetof(flyx_backend_api, refine_fetches) + sizeof(api->refine_fetches)))
+    return 0;
+  return api->refine_fetches != 0;
 }
 
 static inline int flyx_backend_has_exact_load(const flyx_backend_api* api) {

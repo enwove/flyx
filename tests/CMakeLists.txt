@@ -249,6 +249,7 @@ flyx_add_unit_test(move_cost_test core/plan/move_cost_test.cpp)
 flyx_add_unit_test(choose_test core/plan/choose_test.cpp)
 flyx_add_unit_test(layout_generator_test core/plan/layout_generator_test.cpp)
 flyx_add_unit_test(scenario_b_test core/plan/scenario_b_test.cpp)
+flyx_add_unit_test(refine_fetch_test core/plan/refine_fetch_test.cpp)
 flyx_add_unit_test(offload_planner_test core/plan/offload_planner_test.cpp)
 flyx_add_unit_test(price_test core/plan/price_test.cpp)
 flyx_add_unit_test(residency_test core/plan/residency_test.cpp)
@@ -645,6 +646,8 @@ add_test(NAME layout_generator COMMAND layout_generator_test)
 # Scenario B bus-contention acceptance (shared H2D queue, R0 low-bit copies,
 # joint H2D+D2H, bus trace; pure CPU, no CUDA).
 add_test(NAME scenario_b COMMAND scenario_b_test)
+# Scenario B refinement fetch source (two-layer selection/fetch model; pure CPU, no CUDA).
+add_test(NAME refine_fetch COMMAND refine_fetch_test)
 add_test(NAME offload_planner COMMAND offload_planner_test)
 add_test(NAME price COMMAND price_test)
 add_test(NAME residency COMMAND residency_test)

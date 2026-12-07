@@ -24,6 +24,7 @@
 #include "core/plan/memory_table.h"
 #include "core/plan/pass_pricer.h"
 #include "core/plan/plan_prices.h"
+#include "flyx/kv_storage.h"
 #include "core/modelfile/modelfile.h"
 #include "models/layer_work.h"
 #include "models/llama/llama.h"
@@ -1738,7 +1739,8 @@ int main() {
 
   {  // Scenario B: low-bit copy staging + exact refinement-pair fetch H2D stages.
     // Dense GQA layer at long context: context [300000, 300001), device holds
-    // [0, 4096), copy 16 B/pos, kv 64 B/pos, 8 refine pairs/row.
+    // [0, 4096), copy 16 B/pos, kv 64 B/pos, strata selection denom 16,
+    // least 32, most 256, 2 KV heads.
     auto scen_b_input = [](int rows, int pos, int dev) {
       interfaces::LayerWorkInput in;
       in.layer_index = 0;
@@ -1750,9 +1752,16 @@ int main() {
       in.placement.kv_bytes_per_pos = 64.0;
       in.placement.has_host_kv_copy = true;
       in.placement.host_kv_copy_bytes_per_pos = 16.0;
-      in.placement.refine_pairs_per_row = 8.0;
+      in.placement.refine_selection.denom = 16;
+      in.placement.refine_selection.least = 32;
+      in.placement.refine_selection.recent = 0;
+      in.placement.refine_selection.most = 256;
+      in.placement.refine_selection.kv_heads = 2;
       return in;
     };
+    // Shared backend selection at span 300001 (total across 2 KV heads).
+    const double scen_b_selected =
+        double(flyx::kv_storage::strata_selected_total(300001, 2, 16, 32, 0, 256));
     {
       auto in = scen_b_input(1, 300000, 4096);
       const auto w = models::build_layer_work(in, llama_dims());
@@ -1766,22 +1775,28 @@ int main() {
         check(near(cs->bytes, scan_pos * 16.0) && cs->device == interfaces::WorkStage::Device::pcie_h2d &&
                   cs->needs_copy_start,
               "copy_stage_h2d stages the full hosted span once per round (not per tile)");
-        check(near(rf->bytes, 8.0 * 1.0 * 64.0) && rf->device == interfaces::WorkStage::Device::pcie_h2d &&
-                  rf->needs_copy_start,
-              "refine_fetch_h2d fetches pairs_per_row * rows * kv_row bytes");
+        check(near(rf->bytes, scen_b_selected * 1.0 * 64.0) &&
+                  rf->device == interfaces::WorkStage::Device::pcie_h2d && rf->needs_copy_start,
+              "refine_fetch_h2d fetches the shared selection (bound) x rows x kv_row bytes");
         const bool ag_waits_refine =
             std::find(ag->depends_on.begin(), ag->depends_on.end(), stage_index(w, "refine_fetch_h2d")) !=
             ag->depends_on.end();
-        const bool refine_waits_copy =
-            std::find(rf->depends_on.begin(), rf->depends_on.end(), stage_index(w, "copy_stage_h2d")) !=
-            rf->depends_on.end();
-        check(ag_waits_refine && refine_waits_copy,
-              "attn_gpu waits for refinement fetch chained after copy staging (copy->refine->attn_gpu)");
+        const interfaces::WorkStage* sc0 = find_stage(w, "copy_scan");
+        const bool refine_waits_scan =
+            rf != nullptr && sc0 != nullptr &&
+            std::find(rf->depends_on.begin(), rf->depends_on.end(), stage_index(w, "copy_scan")) !=
+                rf->depends_on.end();
+        const bool scan_waits_copy =
+            sc0 != nullptr &&
+            std::find(sc0->depends_on.begin(), sc0->depends_on.end(), stage_index(w, "copy_stage_h2d")) !=
+                sc0->depends_on.end();
+        check(ag_waits_refine && refine_waits_scan && scan_waits_copy,
+              "attn_gpu waits for refine chained after the per-chunk scan (copy->scan->refine->attn_gpu)");
       }
     }
     {
-      // Chunks: 4 chunks over 2 ring slots, each a quarter of the scan with
-      // serial ring-slot edges; attn_gpu waits for the tail.
+      // Chunks: 4 chunks over 2 ring slots with per-chunk scan markers;
+      // scan stages release slots; attn_gpu waits for the tail.
       auto in = scen_b_input(1, 300000, 4096);
       in.placement.copy_chunks = 4;
       in.placement.copy_ring_slots = 2;
@@ -1790,24 +1805,42 @@ int main() {
       bool chunks_ok = w.valid;
       for (int c = 0; c < 4; ++c) {
         const interfaces::WorkStage* cs = find_stage(w, "copy_stage_h2d_" + std::to_string(c));
-        chunks_ok = chunks_ok && cs != nullptr && near(cs->bytes, scan_bytes / 4.0);
+        const interfaces::WorkStage* sc = find_stage(w, "copy_scan_" + std::to_string(c));
+        chunks_ok = chunks_ok && cs != nullptr && near(cs->bytes, scan_bytes / 4.0) && sc != nullptr;
+        if (cs != nullptr) {
+          chunks_ok = chunks_ok && cs->waits_for_copy_slot && cs->copy_ring_slot == c % 2;
+          // Same-slot reuse is an explicit scan_{c-S} -> chunk_c edge.
+          const bool ring_edged =
+              (c < 2) || (std::find(cs->depends_on.begin(), cs->depends_on.end(),
+                                    stage_index(w, "copy_scan_" + std::to_string(c - 2))) !=
+                          cs->depends_on.end());
+          chunks_ok = chunks_ok && ring_edged;
+        }
+        if (sc != nullptr) {
+          chunks_ok = chunks_ok && sc->releases_copy_slot && sc->copy_slot_release_mask == (1u << (c % 2));
+          const bool scan_waits_chunk =
+              std::find(sc->depends_on.begin(), sc->depends_on.end(),
+                        stage_index(w, "copy_stage_h2d_" + std::to_string(c))) != sc->depends_on.end();
+          chunks_ok = chunks_ok && scan_waits_chunk;
+        }
         if (c > 0 && cs != nullptr) {
+          // No serial chunk-to-chunk chain when slotted: the ring orders chunks.
           const bool chained = std::find(cs->depends_on.begin(), cs->depends_on.end(),
                                          stage_index(w, "copy_stage_h2d_" + std::to_string(c - 1))) !=
                                cs->depends_on.end();
-          chunks_ok = chunks_ok && chained;
+          chunks_ok = chunks_ok && !chained;
         }
       }
-      check(chunks_ok, "copy_chunks=4 over 2 ring slots: quartered H2D stages with serial slot edges");
+      check(chunks_ok, "copy_chunks=4 over 2 ring slots: slot acquires, scan releases, same-slot edges");
       const interfaces::WorkStage* ag = find_stage(w, "attn_gpu");
       const interfaces::WorkStage* rf = find_stage(w, "refine_fetch_h2d");
       const bool waits_tail =
           ag != nullptr && rf != nullptr &&
           std::find(ag->depends_on.begin(), ag->depends_on.end(), stage_index(w, "refine_fetch_h2d")) !=
               ag->depends_on.end() &&
-          std::find(rf->depends_on.begin(), rf->depends_on.end(), stage_index(w, "copy_stage_h2d_3")) !=
+          std::find(rf->depends_on.begin(), rf->depends_on.end(), stage_index(w, "copy_scan_3")) !=
               rf->depends_on.end();
-      check(waits_tail, "attn_gpu waits for refine chained after the last copy chunk");
+      check(waits_tail, "attn_gpu waits for refine chained after the last copy scan");
     }
     {
       // Fully resident (device past the read end): no copy or refine stages.
@@ -1818,13 +1851,13 @@ int main() {
             "all-resident context stages no copy and no refinement");
     }
     {
-      // Copy-alone mode (refine_pairs_per_row = 0): copy stages, no refine.
+      // Copy-alone mode (denom = 0): copy stages, no refine.
       auto in = scen_b_input(1, 300000, 4096);
-      in.placement.refine_pairs_per_row = 0.0;
+      in.placement.refine_selection.denom = 0;
       const auto w = models::build_layer_work(in, llama_dims());
       check(w.valid && find_stage(w, "copy_stage_h2d") != nullptr &&
                 find_stage(w, "refine_fetch_h2d") == nullptr,
-            "refine_pairs_per_row=0 stages the copy alone (strata_denom=0 semantics)");
+            "denom=0 stages the copy alone (strata_denom=0 semantics)");
     }
     {
       // Invalid staging inputs refuse explicitly.
@@ -1833,9 +1866,9 @@ int main() {
       check(!models::build_layer_work(in, llama_dims()).valid,
             "copy_chunks=0 refuses explicitly");
       in = scen_b_input(1, 300000, 4096);
-      in.placement.refine_pairs_per_row = -1.0;
+      in.placement.refine_selection.denom = -1;
       check(!models::build_layer_work(in, llama_dims()).valid,
-            "negative refine_pairs_per_row refuses explicitly");
+            "negative refine denom refuses explicitly");
     }
   }
 

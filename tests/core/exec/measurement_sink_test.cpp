@@ -157,15 +157,28 @@ void test_sink_isolation_router_qsa_relayout() {
     exec::record_live_sample(sink, std::move(rs));
   }
 
+  // Scenario B refine_fetches counter samples -> RefineFetchSource means.
+  for (const auto pairs : {400ull, 440ull}) {
+    exec::LiveSample rf;
+    rf.kind = exec::LiveSample::Kind::refine_fetch;
+    rf.refine_layer = 3;
+    rf.rows = 64;
+    rf.refine_pairs = pairs;
+    rf.refine_bytes = pairs * 64;
+    rf.refine_transfers = 2;
+    exec::record_live_sample(sink, std::move(rf));
+  }
+
   plan::SpeedTable speed;
   plan::ExpertTouchSource touch;
   touch.set_layer(0, 8, 2);
+  plan::RefineFetchSource refine_fetch;
   exec::QsaMissTracker qsa_tracker;
   exec::RoundDistribution round_dist;
   std::vector<std::string> diags;
 
-  const size_t ingested = sink.flush_into(speed, &touch, &qsa_tracker, &round_dist, &diags);
-  check(ingested >= 9, "sink flushed all live samples");
+  const size_t ingested = sink.flush_into(speed, &touch, &qsa_tracker, &round_dist, &diags, &refine_fetch);
+  check(ingested >= 11, "sink flushed all live samples including refine fetches");
 
   // Strict single vs fused_decode separation in TimeSource:
   plan::TimeSource ts_single(speed, plan::BatchKind::single);
@@ -218,6 +231,13 @@ void test_sink_isolation_router_qsa_relayout() {
   check(round_dist.entries.size() == 1 && round_dist.entries[0].round_width == 4 &&
             round_dist.entries[0].accepted_tokens == 3,
         "round distribution recorded");
+
+  // Refine fetch means: 2 units at 64 rows activate the measured mean
+  // ((400 + 440) / 2 / 64 per row, 2 transfers).
+  const plan::RefineFetch rf = refine_fetch.fetch(3, 64, 1e9);
+  check(rf.kind == plan::RefineFetchKind::measured_mean && near(rf.fetched_per_row, 420.0 / 64.0) &&
+            near(rf.transfers, 2.0) && rf.sample_units == 2,
+        ">= 2 units activate measured refine fetch mean");
 
   // Relayout L1 series recorded in SpeedTable: both host_ram_stage bytes and session_relayout kernel.
   check(ts_single.stage_ms({"session_relayout", {}, interfaces::WorkStage::Device::host_ram_stage, FLYX_DT_BF16, 1},

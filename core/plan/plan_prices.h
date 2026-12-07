@@ -310,6 +310,9 @@ struct GeneratedLayoutTrace {
   // queue (transfer_ms prices exactly these bytes). stream_bytes keeps its
   // historical meaning (unique streamed weight bytes).
   uint64_t bus_bytes_per_pass = 0;
+  // Scenario B copy-ring bytes reserved in VRAM (slots x slot bytes) when a
+  // hosted copy stages chunked through the ring.
+  uint64_t copy_ring_bytes = 0;
   double compute_ms = 0.0;   // C(w): pass compute time for width w
   std::optional<double> transfer_ms = 0.0;
   std::string transfer_missing;  // T(w): stream bytes / measured upload speed

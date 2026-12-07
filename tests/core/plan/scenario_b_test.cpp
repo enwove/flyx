@@ -20,6 +20,7 @@
 #include "core/plan/speed_table.h"
 #include "core/plan/stage_schedule.h"
 #include "core/plan/time_source.h"
+#include "flyx/kv_storage.h"
 #include "tests/common/check.h"
 
 using namespace flyx;
@@ -136,15 +137,46 @@ std::optional<interfaces::LayerWork> fake_scenb(int layer, const interfaces::Lay
   }
   if (in.placement.has_host_kv_copy && in.placement.host_kv_copy_bytes_per_pos > 0.0 && hosted > 0) {
     const int chunks = std::max(1, in.placement.copy_chunks);
+    const int slots = std::max(0, in.placement.copy_ring_slots);
     const double scan = double(hosted) * in.placement.host_kv_copy_bytes_per_pos;
+    int prev_scan = -1;
     for (int c = 0; c < chunks; ++c) {
       const int cs = emit(c == 0 ? "copy_stage_h2d" : ("copy_stage_h2d_" + std::to_string(c)).c_str(),
                           interfaces::WorkStage::Device::pcie_h2d, scan / double(chunks), 0, "");
-      if (c > 0 && in.placement.copy_ring_slots > 0) w.stages[size_t(cs)].depends_on.push_back(cs - 1);
+      if (slots > 0) {
+        w.stages[size_t(cs)].waits_for_copy_slot = true;
+        w.stages[size_t(cs)].copy_ring_slot = c % slots;
+      } else if (c > 0) {
+        w.stages[size_t(cs)].depends_on.push_back(cs - 1);
+      }
+      std::string scan_id = c == 0 ? "copy_scan" : ("copy_scan_" + std::to_string(c));
+      const int sc = emit(scan_id.c_str(), interfaces::WorkStage::Device::gpu, 0, 0, "");
+      w.stages[size_t(sc)].reads_prior_pass_kv = true;
+      w.stages[size_t(sc)].depends_on.push_back(cs);
+      if (prev_scan >= 0) w.stages[size_t(sc)].depends_on.push_back(prev_scan);
+      if (slots > 0) {
+        w.stages[size_t(sc)].releases_copy_slot = true;
+        w.stages[size_t(sc)].copy_slot_release_mask = (1u << (c % slots));
+      }
+      prev_scan = sc;
+      dep = sc;
     }
-    if (in.placement.refine_pairs_per_row > 0.0 && in.shape.rows > 0) {
-      emit("refine_fetch_h2d", interfaces::WorkStage::Device::pcie_h2d,
-           in.placement.refine_pairs_per_row * double(in.shape.rows) * kv_row, 0, "");
+    // Shared backend selection at this pass's max read span; the pricer
+    // resolves the measured mean, else this bound.
+    const int64_t span_end = int64_t(in.shape.context_pos) + int64_t(in.shape.rows);
+    const double sel_pr = flyx::kv_storage::refine_selected_per_row(
+        span_end, in.placement.refine_selection.denom, in.placement.refine_selection.least,
+        in.placement.refine_selection.recent, in.placement.refine_selection.most,
+        in.placement.refine_selection.kv_heads);
+    const double fetch_pr =
+        (in.placement.refine_fetch_per_row >= 0.0) ? in.placement.refine_fetch_per_row : sel_pr;
+    if (fetch_pr > 0.0 && in.shape.rows > 0) {
+      const int transfers = std::max(1, in.placement.refine_transfers_per_pass);
+      const double total = fetch_pr * double(in.shape.rows) * kv_row;
+      for (int t = 0; t < transfers; ++t) {
+        emit(t == 0 ? "refine_fetch_h2d" : ("refine_fetch_h2d_" + std::to_string(t)).c_str(),
+             interfaces::WorkStage::Device::pcie_h2d, total / double(transfers), 0, "");
+      }
     }
   }
   const int gpu = emit("fake_gemm", interfaces::WorkStage::Device::gpu, 0,
@@ -196,7 +228,12 @@ plan::PlanFacts scen_facts() {
     lm.has_kv = true;
     lm.kv_bytes_per_pos = 4096;
     lm.host_copy_bytes_per_pos = 1024;
-    lm.refine_pairs_per_row = 8.0;
+    lm.refine_selection.denom = 16;
+    lm.refine_selection.least = 32;
+    lm.refine_selection.recent = 0;
+    lm.refine_selection.most = 256;
+    lm.refine_selection.kv_heads = 8;
+    lm.copy_chunks = 1;
   }
   facts.abilities.move_whole_layer_at_runtime = true;
   facts.abilities.per_layer_expert_counts = true;
@@ -234,11 +271,15 @@ void shared_queue_sums_all_classes() {
   const auto& lay = lays.front();
   check(lay.transfer_ms.has_value(), "all-class T(w) priced from measured series");
   // Pre-existing hosted context: 3000 - 1000 = 2000 positions/layer.
+  // Refinement uses the shared backend selection at each pass's max span.
+  auto sel_at = [&](int64_t span_end) {
+    return flyx::kv_storage::refine_selected_per_row(span_end, 16, 32, 0, 256, 8);
+  };
   const plan::TimeSource time(facts.speed_table, plan::BatchKind::single);
   const double per_pass_h2d = 4.0 * 4 * kMB +  // dense weights every pass
                               4.0 * 2000.0 * 4096.0 +  // exact KV past the boundary
                               4.0 * 2000.0 * 1024.0 +  // low-bit copy staging
-                              4.0 * 8.0 * 512.0 * 4096.0;  // refinement pairs
+                              4.0 * sel_at(3512) * 512.0 * 4096.0;  // refinement pairs
   const auto want = time.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_h2d,
                                           plan::HostMemoryClass::pinned, per_pass_h2d);
   check(want.ok && near(*lay.transfer_ms, want.ms),
@@ -246,13 +287,19 @@ void shared_queue_sums_all_classes() {
             std::to_string(lay.transfer_ms.value_or(-1)) + " want " + std::to_string(want.ms) + ")");
   check(lay.bus_bytes_per_pass == uint64_t(std::ceil(per_pass_h2d)),
         "bus_bytes_per_pass counts every H2D class");
-  // A longer unit at the same width prices the same per-pass T(w): the
-  // ranking-time price is per pass, not per unit (spec section 3).
+  // A longer unit at the same width prices the per-pass average: spans advance,
+  // so the shared selection grows pass by pass (spec section 3: B_bus per pass).
   const plan::WorkKey key2 = plan::make_single_key(2048, 0);
   auto lays2 = plan::LayoutGenerator::layouts(facts, state, key2, split);
+  const double avg4_h2d =
+      4.0 * 4 * kMB + 4.0 * 2000.0 * 4096.0 + 4.0 * 2000.0 * 1024.0 +
+      4.0 * (sel_at(3512) * 512.0 + sel_at(4024) * 512.0 + sel_at(4536) * 512.0 + sel_at(5048) * 512.0) /
+          4.0 * 4096.0;
+  const auto want4 = time.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_h2d,
+                                           plan::HostMemoryClass::pinned, avg4_h2d);
   check(!lays2.empty() && lays2.front().transfer_ms.has_value() &&
-            near(*lays2.front().transfer_ms, *lay.transfer_ms),
-        "T(w) is per-pass: 4 passes price like 1 pass at the same width");
+            near(*lays2.front().transfer_ms, want4.ms),
+        "T(w) averages the span-dependent selection over the unit's passes");
   // Fresh context holds no pre-existing host KV: nothing to stage.
   auto fresh_scen = scen_state(0, 0, false);
   auto& fresh_state = fresh_scen.state;
@@ -267,8 +314,7 @@ void shared_queue_sums_all_classes() {
   auto dev_scen = scen_state(3000, 1000, true);
   auto& dev_state = dev_scen.state;
   auto lays4 = plan::LayoutGenerator::layouts(facts, dev_state, key, split);
-  const double dev_h2d =
-      4.0 * 4 * kMB + 4.0 * 2000.0 * 4096.0 + 4.0 * 8.0 * 512.0 * 4096.0;
+  const double dev_h2d = 4.0 * 4 * kMB + 4.0 * 2000.0 * 4096.0 + 4.0 * sel_at(3512) * 512.0 * 4096.0;
   const auto want_d = time.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_h2d,
                                             plan::HostMemoryClass::pinned, dev_h2d);
   check(!lays4.empty() && lays4.front().transfer_ms.has_value() &&
@@ -323,6 +369,39 @@ void decode_layout_ranks_low_bit_copies() {
         "solo kv-copy-only forces dense weights resident");
 }
 
+// P3 executable vs optimal: one backend-ordered count vs free per layer.
+void decode_layout_executable_prefix_gap() {
+  plan::PlanFacts facts;
+  facts.memory.workspaces = {{1, interfaces::PrefillOrder::pass_by_pass, 1 << 20}};
+  facts.memory.max_ctx = 64;
+  facts.memory.kv_chunk_positions = 64;
+  facts.memory.decode_draft_cap_rows = 1;
+  facts.memory.layers.resize(2);
+  // Layer 0: 128 B copy; layer 1: 64 B copy (higher score/byte via alpha).
+  facts.memory.layers[0].kind = interfaces::LayerKind::transformer;
+  facts.memory.layers[0].host_copy_bytes_per_pos = 2048;
+  facts.memory.layers[1].kind = interfaces::LayerKind::transformer;
+  facts.memory.layers[1].host_copy_bytes_per_pos = 1024;
+  setup_bus_series(facts.speed_table);
+  facts.abilities.place_whole_layer_at_load = true;
+  // Copies are 128 KB (L0) and 64 KB (L1); budget fits the large one only.
+  // Per-byte the small copy ranks higher (alpha), so free-per-layer optimal
+  // keeps L1 while the backend-ordered count keeps the L0 prefix.
+  facts.memory.vram_budget_bytes = (1 << 20) + 128 * 1024;
+  plan::DecodeLayoutReport rep;
+  const auto res = plan::decode_layout(facts, &rep);
+  check(rep.ok && res.size() == 2, "executable R0 solves: " + rep.refusal_reason);
+  check(res[0].copy_on_device && !res[1].copy_on_device,
+        "executable keeps the backend-ordered prefix (layer 0 only)");
+  check(rep.copy_prefix_gap && rep.optimal_copy_bytes == 64 * 1024 &&
+            rep.resident_copy_bytes == 128 * 1024,
+        "executable reports the optimal gap (free per layer would keep layer 1)");
+  const auto res_opt = plan::decode_layout(facts, &rep, plan::LayoutGenerator::SolveMode::optimal);
+  check(rep.ok && !rep.copy_prefix_gap && res_opt.size() == 2 && !res_opt[0].copy_on_device &&
+            res_opt[1].copy_on_device,
+        "optimal mode keeps the higher-value copy free of order");
+}
+
 // P2 (seam): LayerStatic staging knobs reach LayerPlacementInput.
 void staging_knobs_forward() {
   plan::BakedState baked;
@@ -331,15 +410,22 @@ void staging_knobs_forward() {
   st.kv_bytes_per_pos = 64.0;
   st.has_host_kv_copy = true;
   st.host_kv_copy_bytes_per_pos = 16.0;
-  st.refine_pairs_per_row = 8.0;
+  st.refine_selection.denom = 16;
+  st.refine_selection.least = 32;
+  st.refine_selection.recent = 0;
+  st.refine_selection.most = 256;
+  st.refine_selection.kv_heads = 2;
   st.copy_chunks = 4;
   st.copy_ring_slots = 2;
   baked.layer_static = {st};
   const plan::OffloadPlan p = plan::make_uniform_plan(1, false, 0, 64);
   const auto in = plan::layer_inputs_for(p, baked, 0);
   check(in.has_host_kv_copy && near(in.host_kv_copy_bytes_per_pos, 16.0) &&
-            near(in.refine_pairs_per_row, 8.0) && in.copy_chunks == 4 && in.copy_ring_slots == 2,
-        "refine pairs, copy chunks and ring slots forward into the placement");
+            in.refine_selection.denom == 16 && in.refine_selection.least == 32 &&
+            in.refine_selection.recent == 0 && in.refine_selection.most == 256 &&
+            in.refine_selection.kv_heads == 2 && in.copy_chunks == 4 && in.copy_ring_slots == 2 &&
+            in.refine_fetch_per_row < 0.0 && in.refine_transfers_per_pass == 1,
+        "selection, chunks and ring slots forward; fetch resolves per pass (-1)");
 }
 
 // P4: concurrent H2D+D2H needs joint rates when required; flags free overlap.
@@ -418,6 +504,96 @@ void joint_h2d_d2h_required() {
   }
 }
 
+// Scenario B copy ring: 3 chunks on 2 slots with a slow first scan. The 3rd
+// upload must start strictly after the 1st scan's release (Section 3: a
+// slot frees only when its scan consumes it, not when the upload finishes).
+void copy_ring_slot_orders_uploads() {
+  plan::SpeedTable speed;
+  {
+    std::string diag;
+    plan::MeasurementSeries h2d;
+    h2d.varies = plan::MeasurementSeries::Varies::bytes;
+    h2d.batch = plan::BatchKind::single;
+    h2d.device = interfaces::WorkStage::Device::pcie_h2d;
+    h2d.host_memory_class = plan::HostMemoryClass::pinned;
+    h2d.points = {make_pt(1e6, 0.01 + 1e6 / (50.0 * kMB), 0, 1e6),
+                  make_pt(1e11, 0.01 + 1e11 / (50.0 * kMB), 0, 1e11)};
+    check(plan::insert_measurement_series(speed, h2d, &diag), "ring h2d series");
+    plan::MeasurementSeries scan;
+    scan.varies = plan::MeasurementSeries::Varies::rows;
+    scan.batch = plan::BatchKind::single;
+    scan.device = interfaces::WorkStage::Device::gpu;
+    scan.precision = FLYX_DT_BF16;
+    scan.kernel = "slow_scan";
+    scan.dims = scen_dims();
+    scan.context_independent = true;
+    scan.points = {make_pt(1e6, 100.0, 1, 1e6), make_pt(2e6, 200.0, 2, 2e6)};
+    check(plan::insert_measurement_series(speed, scan, &diag), "ring scan series");
+    speed.copy_start_ms = make_stv(0.0);
+    speed.sync_ms = make_stv(0.0);
+  }
+  interfaces::LayerWork lw;
+  lw.valid = true;
+  lw.rows = 1;
+  auto emit = [&](const char* id, interfaces::WorkStage::Device dev, double bytes, double flops,
+                  const char* kernel) -> int {
+    interfaces::WorkStage s;
+    s.stage_id = id;
+    s.device = dev;
+    s.precision = FLYX_DT_BF16;
+    s.kernel = kernel;
+    s.bytes = bytes;
+    s.flops = flops;
+    s.dims = scen_dims();
+    s.work_axis = flops > 0 ? interfaces::WorkStage::WorkAxis::flops
+                            : interfaces::WorkStage::WorkAxis::bytes;
+    if (dev == interfaces::WorkStage::Device::pcie_h2d) s.needs_copy_start = true;
+    lw.stages.push_back(std::move(s));
+    return int(lw.stages.size()) - 1;
+  };
+  // Three 1 MB copy chunks on slots {0, 1, 0}; same-slot reuse is an explicit
+  // scan edge (the ring mechanism in DAG form, as layer_work emits it).
+  const int u0 = emit("copy_stage_h2d_0", interfaces::WorkStage::Device::pcie_h2d, 1e6, 0, "");
+  const int u1 = emit("copy_stage_h2d_1", interfaces::WorkStage::Device::pcie_h2d, 1e6, 0, "");
+  const int u2 = emit("copy_stage_h2d_2", interfaces::WorkStage::Device::pcie_h2d, 1e6, 0, "");
+  lw.stages[size_t(u0)].waits_for_copy_slot = true;
+  lw.stages[size_t(u0)].copy_ring_slot = 0;
+  lw.stages[size_t(u1)].waits_for_copy_slot = true;
+  lw.stages[size_t(u1)].copy_ring_slot = 1;
+  lw.stages[size_t(u2)].waits_for_copy_slot = true;
+  lw.stages[size_t(u2)].copy_ring_slot = 0;
+  // Slow first scan (100 ms) releases slot 0; fast second scan releases 1.
+  const int s0 = emit("copy_scan_0", interfaces::WorkStage::Device::gpu, 0, 1e6, "slow_scan");
+  const int s1 = emit("copy_scan_1", interfaces::WorkStage::Device::gpu, 0, 1e6, "slow_scan");
+  lw.stages[size_t(s0)].depends_on.push_back(u0);
+  lw.stages[size_t(s0)].releases_copy_slot = true;
+  lw.stages[size_t(s0)].copy_slot_release_mask = 1u;
+  lw.stages[size_t(s1)].depends_on.push_back(u1);
+  lw.stages[size_t(s1)].releases_copy_slot = true;
+  lw.stages[size_t(s1)].copy_slot_release_mask = 2u;
+  lw.stages[size_t(u2)].depends_on.push_back(s0);
+  lw.stages[size_t(u2)].depends_on.push_back(s0);  // same-slot reuse edge
+  std::vector<std::vector<interfaces::LayerWork>> work = {{lw}};
+  std::vector<plan::ChunkView> chunks = {{0, 1, 1, &work[0], 0}};
+  plan::ScheduleScratch scratch;
+  scratch.reserve(32, 128, 4);
+  const plan::OffloadPlan plan = plan::make_uniform_plan(1, true, 0, 1);
+  const auto idx = plan::build_measurement_series_index(speed);
+  const plan::PhasePrice priced =
+      plan::price_chunks(chunks, plan, std::nullopt, speed, idx, nullptr, plan::WorkPhase::decode,
+                         "ring", "ring", 1, nullptr, nullptr, &scratch, false, nullptr, true);
+  check(priced.ok, "ring schedule prices: " + priced.reason);
+  double u2_start = -1.0, s0_end = -1.0;
+  for (const auto& ev : priced.events) {
+    if (ev.stage_id == "copy_stage_h2d_2") u2_start = ev.start_ms;
+    if (ev.stage_id == "copy_scan_0") s0_end = ev.end_ms;
+  }
+  check(u2_start >= 0.0 && s0_end >= 0.0 && u2_start >= s0_end - 1e-9,
+        "3rd upload starts after the 1st scan's slot release (u2 start " +
+            std::to_string(u2_start) + " vs scan0 end " + std::to_string(s0_end) + ")");
+  check(priced.copy_slot_wait_ms > 0.0, "slot stall recorded as copy_slot_wait_ms");
+}
+
 // P5: per-class bus summary balances and exposes queue vs compute.
 void bus_summary_balances() {
   plan::BakedState baked;
@@ -427,7 +603,11 @@ void bus_summary_balances() {
   st.kv_bytes_per_pos = 64.0;
   st.has_host_kv_copy = true;
   st.host_kv_copy_bytes_per_pos = 16.0;
-  st.refine_pairs_per_row = 8.0;
+  st.refine_selection.denom = 16;
+  st.refine_selection.least = 32;
+  st.refine_selection.recent = 0;
+  st.refine_selection.most = 256;
+  st.refine_selection.kv_heads = 2;
   st.write_kv_to_host = true;  // prefill writes new KV to host: bidirectional pass
   st.stream_weight_bytes = double(1 << 20);
   baked.layer_static = {st};
@@ -443,16 +623,25 @@ void bus_summary_balances() {
   const plan::PassShape pass{3000, 64};
   const auto sum = plan::summarize_bus_price(pricer, p, {&pass, 1});
   check(sum.ok, "bus summary prices: " + sum.missing);
-  // Hosted span: 3000 - 1000 = 2000 positions.
+  // Hosted span: 3000 - 1000 = 2000 positions; selection at span end 3064.
   const double want_kv = 2000.0 * 64.0;
   const double want_copy = 2000.0 * 16.0;
-  const double want_refine = 8.0 * 64.0 * 64.0;
+  const double want_refine =
+      flyx::kv_storage::refine_selected_per_row(3064, 16, 32, 0, 256, 2) * 64.0 * 64.0;
   const double want_w = double(1 << 20);
   check(near(sum.bytes.weights_h2d, want_w) && near(sum.bytes.kv_host_h2d, want_kv) &&
             near(sum.bytes.copy_stage_h2d, want_copy) &&
             near(sum.bytes.refine_fetch_h2d, want_refine) &&
             near(sum.bytes.new_kv_d2h, 64.0 * 64.0),
         "per-class H2D bytes balance; new KV bills 64 rows x 64 B D2H");
+  // Bound path (no counter samples): selected == bound; the used mean is the
+  // bound with zero sample units and physical_bound kind.
+  check(near(sum.refine_selected_pairs, want_refine / 64.0) &&
+            near(sum.refine_bound_pairs, want_refine / 64.0) &&
+            near(sum.refine_fetch_mean_per_row, want_refine / 64.0 / 64.0) &&
+            sum.refine_fetch_sample_units == 0 &&
+            sum.refine_fetch_kind == plan::RefineFetchKind::physical_bound,
+        "unmeasured refinement traces selected == bound with bound mean, no samples");
   check(near(sum.total_h2d_bytes, want_w + want_kv + want_copy + want_refine),
         "direction totals equal the class sums on the dense path");
   check(sum.h2d_finish_ms > 0.0 && sum.gpu_finish_ms > 0.0 && sum.free_budget_bytes >= 0.0,
@@ -468,8 +657,10 @@ void bus_summary_balances() {
 
 int main() {
   flyx::test::print_passes = true;
+  copy_ring_slot_orders_uploads();
   shared_queue_sums_all_classes();
   decode_layout_ranks_low_bit_copies();
+  decode_layout_executable_prefix_gap();
   staging_knobs_forward();
   joint_h2d_d2h_required();
   bus_summary_balances();

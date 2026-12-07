@@ -4,6 +4,7 @@
 // Pure C++ with zero threads/exec deps.
 #pragma once
 
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -55,6 +56,43 @@ enum class RamContentionMode {
 
 const char* ram_contention_mode_name(RamContentionMode mode) noexcept;
 
+// One ring mechanism, two instances (Section 3 copy ring; Section 5 item a
+// layer ring migrates here when its held/uploaded semantics are expressed on
+// it): N round-robin slots, each free for acquire at free_at[slot]. A chunk's
+// upload starts only when its slot is free; the slot frees only when the
+// scan consumes it (released by the consumer stage's mask), NOT when the
+// upload finishes.
+struct RingSlots {
+  std::vector<double> free_at;
+  void resize(int n) { free_at.assign(size_t(std::max(0, n)), 0.0); }
+  int count() const { return int(free_at.size()); }
+  bool empty() const { return free_at.empty(); }
+  void clear() { free_at.clear(); }
+  void grow_for(int slot) {
+    if (slot >= 0 && size_t(slot) >= free_at.size()) free_at.resize(size_t(slot) + 1, 0.0);
+  }
+  double acquire(int slot, double now) const {
+    if (slot < 0 || size_t(slot) >= free_at.size()) return now;
+    return std::max(now, free_at[size_t(slot)]);
+  }
+  void occupy(int slot) {
+    if (slot < 0) return;
+    grow_for(slot);
+    free_at[size_t(slot)] = std::numeric_limits<double>::infinity();
+  }
+  void release(int slot, double at) {
+    if (slot < 0) return;
+    grow_for(slot);
+    if (at < free_at[size_t(slot)]) free_at[size_t(slot)] = at;
+  }
+  void release_mask(uint32_t mask, double at) {
+    for (int s = 0; mask != 0 && s < 32; ++s, mask >>= 1) {
+      if (mask & 1u) release(s, at);
+    }
+  }
+  bool operator==(const RingSlots&) const = default;
+};
+
 // Section 5 item e: joint class-specific service evidence for the given host
 // memory class and CPU thread count (nullptr when unmeasured). Shared by the
 // one-shot and streaming schedulers so both price the same joint evidence.
@@ -97,6 +135,11 @@ struct PhasePrice {
   bool has_estimates = false;
   bool all_proven = true;  // every stage priced by a matched sample or a proven bound
   RamContentionMode ram_contention_mode = RamContentionMode::conservative_serialized;
+  // Scenario B copy-ring slot wait (Section 3): time chunk uploads waited for
+  // a ring slot beyond every other constraint. When positive while compute
+  // could still hide more upload, the trace records it as a gap (time more
+  // slots would save and the VRAM they would cost).
+  double copy_slot_wait_ms = 0.0;
   // Scenario B bidirectional demand (Section 5e): the pass moves bytes H2D and
   // D2H concurrently (e.g. prefill streaming weights/copies up while writing
   // new KV to host). Without a joint H2D+D2H profile the two directions are
@@ -177,6 +220,9 @@ struct ScheduleScratch {
   // Scheduler working arrays.
   std::vector<double> slot_free;
   std::vector<double> slot_uploaded;
+  // Scenario B copy-ring slots (Section 3): one RingSlots instance beside the
+  // layer ring, sized on first use from the stages' copy_ring_slot indices.
+  RingSlots copy_slots;
   double expert_slot_free[3] = {0, 0, 0};
   std::vector<RamInterval> ram_used;
   std::vector<double> starts;
@@ -216,8 +262,7 @@ struct ScheduleScratch {
   std::vector<double> joint_rem_work;
   std::vector<double> joint_solo_rate;
   std::vector<int> joint_rem_indeg;
-  std::array<std::vector<int>, 6> joint_ready_q;
-  std::vector<int> block_covered_stages;
+  std::array<std::vector<int>, 6> joint_ready_q;  std::vector<int> block_covered_stages;
   std::vector<int> block_nodes_scratch;
   // POD run-telemetry populated by streaming_schedule_* and price_chunks (zero allocs).
   size_t last_max_ram_intervals = 0;
@@ -295,6 +340,7 @@ struct ScheduleScratch {
     bytes += prev_layer_gpu_offsets.capacity() * sizeof(int);
     bytes += prev_layer_gpu_nodes.capacity() * sizeof(int);
     bytes += slot_free.capacity() * sizeof(double);
+    bytes += copy_slots.free_at.capacity() * sizeof(double);
     bytes += ram_used.capacity() * sizeof(RamInterval);
     bytes += ends.capacity() * sizeof(double);
     bytes += done.capacity() * sizeof(char);
@@ -364,6 +410,7 @@ struct StreamingSchedule {
   bool bidirectional_h2d_d2h = false;
   bool h2d_demand_seen = false;
   bool d2h_demand_seen = false;
+  double copy_slot_wait_ms = 0.0;  // Section 3: stepped chunk uploads stalled on copy-ring slots
   int archived_slot_cursor = 0;
   int total_rows = 0;
   int phase_ctx = 0;

@@ -447,6 +447,7 @@ struct ScheduleResult {
   std::string fail;
   double ms = 0;
   double noise_ms = 0;
+  double copy_slot_wait_ms = 0.0;
 };
 
 struct Scheduler {
@@ -482,6 +483,7 @@ struct Scheduler {
 
   double t_gpu = 0, t_h2d = 0, t_d2h = 0, t_disk = 0, t_host = 0, t_cpu = 0, t_ram = 0;
   double total_noise_ms = 0;
+  double copy_slot_wait_ms = 0.0;  // Section 3: chunk uploads stalled on copy-ring slots
   size_t max_ram_intervals = 0;
   ScheduleScratch* s = nullptr;
   std::vector<StageTimeBound> stage_time_bounds;
@@ -1098,7 +1100,30 @@ struct Scheduler {
         }
         held_slot = st.expert_hold_slot;
       }
-      if (record_affine != nullptr) {
+      if (st.waits_for_copy_slot && st.copy_ring_slot >= 0) {
+        // Section 3 copy ring: the chunk's upload starts only when its slot
+        // is free; the slot frees only when the scan consumes it (released
+        // by the consumer stage's mask below), NOT when the upload finishes.
+        // The stall vs the H2D queue's own readiness is the slot-wait gap
+        // (time more slots would save), even where a same-slot DAG edge
+        // also orders the chunk after its releaser.
+        auto& ring = s->copy_slots;
+        ring.grow_for(st.copy_ring_slot);
+        const double free_at = ring.free_at[size_t(st.copy_ring_slot)];
+        // Stall vs the H2D queue's own readiness (ram-shared collapses it
+        // onto t_ram; resource_now resolves the right clock).
+        const double queue_ready = resource_now(interfaces::WorkStage::Device::pcie_h2d);
+        if (free_at > queue_ready + 1e-12) {
+          copy_slot_wait_ms += free_at - queue_ready;
+        }
+        if (free_at > start) {
+          copy_slot_wait_ms += free_at - start;
+          start = free_at;
+          best_pred_node = -1;
+          win_src = 5000000u + uint64_t(st.copy_ring_slot);
+        }
+        ring.occupy(st.copy_ring_slot);
+      }      if (record_affine != nullptr) {
         if (start < -1e-9) all_started_ge_0 = false;
         record_affine->push_back(ScheduleScratch::StageSeg{w, st_seg_lo, st_seg_hi, st_seg_tag});
         hash_mix(win_src);
@@ -1151,6 +1176,9 @@ struct Scheduler {
             s->expert_slot_free[b] = std::max(s->expert_slot_free[b], end);
           }
         }
+      }
+      if (st.releases_copy_slot && st.copy_slot_release_mask != 0) {
+        s->copy_slots.release_mask(st.copy_slot_release_mask, end);
       }
       ends[size_t(n)] = end;
       done[size_t(n)] = 1;
@@ -1550,6 +1578,7 @@ struct Scheduler {
     res.ok = true;
     res.ms = finish;
     res.noise_ms = total_noise_ms;
+    res.copy_slot_wait_ms = copy_slot_wait_ms;
     return res;
   }
 };
@@ -2382,6 +2411,9 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const OffloadPlan&
 
   ScheduleScratch local_scratch;
   ScheduleScratch& sc = scratch ? *scratch : local_scratch;
+  // Copy-ring slots are per-schedule state (like the layer-ring slots below):
+  // a fresh schedule starts with every slot free.
+  sc.copy_slots.clear();
 
   // Partition chunks into contiguous outer invocations / groups by group_id.
   // Separate invocations drain completely at each group boundary (Section 5 item b).
@@ -2407,6 +2439,7 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const OffloadPlan&
       sc.slot_free.assign(n_slots, cur_t);
       sc.slot_uploaded.assign(n_slots, cur_t);
       sc.expert_slot_free[0] = sc.expert_slot_free[1] = sc.expert_slot_free[2] = cur_t;
+      sc.copy_slots.clear();  // separate invocations drain: all scans done, slots free
 
       GraphBuildStats gstats;
       std::string why;
@@ -2448,6 +2481,7 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const OffloadPlan&
       }
       cur_t = std::max(cur_t, sched.ms);
       total_noise += sched.noise_ms;
+      out.copy_slot_wait_ms += sched.copy_slot_wait_ms;
       out.h2d_finish_ms = std::max(out.h2d_finish_ms, sch.t_h2d);
       out.gpu_finish_ms = std::max(out.gpu_finish_ms, sch.t_gpu);
       out.dense_hold_count += gstats.dense_hold_count;
@@ -2676,6 +2710,7 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const OffloadPlan&
   out.noise_ms = wall_ms ? wall_noise_ms : sched.noise_ms;
   out.has_estimates = has_estimates;
   out.all_proven = all_proven;
+  out.copy_slot_wait_ms = sch.copy_slot_wait_ms;
   out.h2d_finish_ms = sch.t_h2d;
   out.gpu_finish_ms = sch.t_gpu;
   if (scratch != nullptr) {
@@ -2744,6 +2779,7 @@ void streaming_schedule_begin(StreamingSchedule& state, ScheduleScratch& scratch
   scratch.ram_used.clear();
   scratch.blocks.clear();
   scratch.held.clear();
+  scratch.copy_slots.clear();  // fresh unit: every copy-ring slot free
   const size_t n_slots = size_t(std::max(1, buffer_count.value_or(1)));
   scratch.slot_free.assign(n_slots, 0.0);
   scratch.slot_uploaded.assign(n_slots, 0.0);
@@ -2843,6 +2879,7 @@ bool streaming_schedule_step(StreamingSchedule& state, ScheduleScratch& scratch,
     state.t_host = sch.t_host;
     state.t_cpu = sch.t_cpu;
     state.t_ram = sch.t_ram;
+    state.copy_slot_wait_ms += sch.copy_slot_wait_ms;
     state.archived_slot_cursor = sch.archived_slot_cursor;
     state.max_ram_intervals = std::max(state.max_ram_intervals, sch.max_ram_intervals);
     scratch.last_max_ram_intervals = std::max(scratch.last_max_ram_intervals, state.max_ram_intervals);
@@ -3733,6 +3770,7 @@ PhasePrice streaming_schedule_finish(StreamingSchedule& state) {
   out.has_estimates = state.has_estimates;
   out.all_proven = state.all_proven;
   out.ram_contention_mode = state.ram_mode;
+  out.copy_slot_wait_ms = state.copy_slot_wait_ms;
   out.h2d_finish_ms = state.t_h2d;
   out.gpu_finish_ms = state.t_gpu;
   out.stage_time_bounds = std::move(state.stage_time_bounds);

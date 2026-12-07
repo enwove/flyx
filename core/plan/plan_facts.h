@@ -16,6 +16,7 @@
 #include "core/plan/expert_touch.h"
 #include "core/plan/offload_plan.h"
 #include "core/plan/pass_pricer.h"
+#include "core/plan/refine_fetch.h"
 #include "core/plan/speed_table.h"
 #include "core/plan/split_passes.h"
 
@@ -42,11 +43,13 @@ struct PlanLayerMemory {
   uint64_t kv_bytes_per_pos = 0;
   // Scenario B low-bit copy staging (STRATA/AUTO; never a plan choice):
   // hosted copy bytes staged from host per round position (0: no hosted copy),
-  // exact refinement pairs fetched per row per round (0: copy alone), and
+  // refinement selection parameters (shared backend selection function), and
   // pageable KV ring H2D bytes per pass (0: ring inactive).
   uint64_t host_copy_bytes_per_pos = 0;
-  double refine_pairs_per_row = 0.0;
+  interfaces::LayerPlacementInput::RefineSelection refine_selection;
   uint64_t pageable_ring_bytes_per_pass = 0;
+  // Copy-ring chunks for this layer's hosted copy (> 1: staged chunked).
+  int copy_chunks = 1;
   int sliding_window = 0;             // > 0: sliding-window ring size
   int qsa_sparse_positions = 0;       // > 0: sparse QSA kept positions per row
   double embed_row_bytes = 0.0;       // bytes read per row when embed is on host
@@ -69,6 +72,14 @@ struct PlanMemoryFacts {
   uint64_t ring_slot_bytes = 0;
   int weight_buffer_slots = 2;
   bool ring_slots_always_reserved = false;
+  // Scenario B copy ring (one ring mechanism, copy instance): planner-visible
+  // facts. Slot count/chunks from explicit backend opts (strata_copy_slots /
+  // strata_copy_chunks); slot bytes sized by the engine from planner-visible
+  // copy bytes when chunked (backend-reported geometry overrides when
+  // available, GPU phase). Counted in the VRAM constraint under "ring slots
+  // for streamed items" when a hosted copy stages chunked.
+  int copy_ring_slots = 0;
+  uint64_t copy_ring_slot_bytes = 0;
   uint64_t fixed_scratch_bytes = 0;
   uint64_t committed_state_bytes = 0;
   int shared_row_buffers = 0;
@@ -141,12 +152,27 @@ struct PlanRouterProfile {
   bool operator==(const PlanRouterProfile&) const = default;
 };
 
+// Scenario B refinement fetch profile: backend refine_fetches counter means
+// per layer and row count, fed into RefineFetchSource at pricer build (same
+// pattern as router touch points; Section 6 two-rule tightening).
+struct PlanRefineProfile {
+  struct TouchEntry {
+    int layer = 0;
+    RefineFetchPoint point;
+    bool operator==(const TouchEntry&) const = default;
+  };
+  uint64_t version = 1;
+  std::vector<TouchEntry> touch_points;
+  bool operator==(const PlanRefineProfile&) const = default;
+};
+
 // What changes rarely (Section 2): all plain data passed into OffloadPlanner and decode_layout.
 struct PlanFacts {
   PlanMemoryFacts memory;
   SpeedTable speed_table;
   std::optional<BakedState::ResidentDecodeGraph> resident_decode_graph;
   PlanRouterProfile router_profile;
+  PlanRefineProfile refine_profile;
   BackendAbilities abilities;
   std::vector<DecodeRoundMixEntry> decode_round_mix;
   uint64_t decode_round_mix_version = 1;

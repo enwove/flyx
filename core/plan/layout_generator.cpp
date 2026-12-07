@@ -9,6 +9,7 @@
 #include <string>
 
 #include "core/plan/move_cost.h"
+#include "core/plan/refine_fetch.h"
 #include "core/plan/time_source.h"
 
 namespace flyx::plan {
@@ -498,6 +499,22 @@ void LayoutGenerator::layouts_into(const PlanFacts& facts, const PlanState& stat
   }
 
   std::string local_missing;
+  // Scenario B copy-ring reserve: one shared ring (slots x slot bytes) when a
+  // hosted copy stages chunked (state's copies, planner-visible facts). The
+  // ring is per session, so it is reserved once, not per width.
+  uint64_t copy_ring_bytes = 0;
+  if (facts.memory.copy_ring_slots > 0 && facts.memory.copy_ring_slot_bytes > 0) {
+    for (int l = 0; l < n_layers; ++l) {
+      const auto& lm = facts.memory.layers[size_t(l)];
+      const bool copy_hosted =
+          lm.host_copy_bytes_per_pos > 0 && lm.copy_chunks > 1 && !res_S(l).copy_on_device;
+      if (copy_hosted) {
+        copy_ring_bytes =
+            uint64_t(facts.memory.copy_ring_slots) * facts.memory.copy_ring_slot_bytes;
+        break;
+      }
+    }
+  }
   for (int w : scratch.widths) {
     if (key.kind == BatchKind::single) {
       split_passes_compressed_into(key, w, split, scratch.split, state.session_kv);
@@ -765,7 +782,9 @@ void LayoutGenerator::layouts_into(const PlanFacts& facts, const PlanState& stat
       if (pricing_failed) continue;
 
       // Reserve workspace + KV + fixed_scratch + ring slots when any item may stream.
-      const uint64_t base_fixed = ws_bytes + kv_bytes + fixed_scratch;
+      // The copy ring joins the LayerRing reserve under "ring slots for
+      // streamed items" (Section 3): one shared ring for chunked copies.
+      const uint64_t base_fixed = ws_bytes + kv_bytes + fixed_scratch + copy_ring_bytes;
       const uint64_t ring_if_needed =
           facts.memory.ring_slot_bytes * uint64_t(std::max(1, facts.memory.weight_buffer_slots));
       const bool all_fit_without_ring =
@@ -1016,21 +1035,30 @@ void LayoutGenerator::layouts_into(const PlanFacts& facts, const PlanState& stat
             account_pass_upload(copy_hosted_sum / passes * double(lm.host_copy_bytes_per_pos),
                                 HostMemoryClass::pinned);
           }
-          if (lm.refine_pairs_per_row > 0.0 && lm.has_kv && lm.kv_bytes_per_pos > 0 &&
-              kv_hosted_sum > 0.0) {
-            // Exact pairs fetch per pass: pairs/row x pass rows x KV row bytes.
-            // Only when hosted positions exist: refinement selects from the
-            // hosted region (matches layer_work's hosted-scan gate).
+          if (lm.refine_selection.denom > 0 && lm.refine_selection.kv_heads > 0 && lm.has_kv &&
+              lm.kv_bytes_per_pos > 0 && kv_hosted_sum > 0.0) {
+            // Exact pairs fetch per pass, via the shared backend selection
+            // evaluated at each pass's max read span (same function the
+            // backend uses; the ranking-time counts are bounds, the exact
+            // pricer refines with measured means). Only when hosted positions
+            // exist: refinement selects from the hosted region.
             double refine_sum = 0.0;
             if (is_fused) {
               for (const auto& req : key.requests) {
-                refine_sum += lm.refine_pairs_per_row * double(std::max(0, req.rows)) *
-                              double(lm.kv_bytes_per_pos);
+                const auto rkv = state.session_kv.get(req.session);
+                const int64_t span_end =
+                    (rkv.filled >= 0 ? rkv.filled : 0) + int64_t(std::max(0, req.rows));
+                refine_sum += refine_selected_per_row(span_end, lm.refine_selection) *
+                              double(std::max(0, req.rows)) * double(lm.kv_bytes_per_pos);
               }
             } else {
               for (const auto& run : scratch.split.runs) {
-                refine_sum += double(run.count) * lm.refine_pairs_per_row * double(run.width) *
-                              double(lm.kv_bytes_per_pos);
+                for (int k = 0; k < run.count; ++k) {
+                  const int64_t span_end =
+                      int64_t(run.start_context) + int64_t(k + 1) * int64_t(run.width);
+                  refine_sum += refine_selected_per_row(span_end, lm.refine_selection) *
+                                double(run.width) * double(lm.kv_bytes_per_pos);
+                }
               }
             }
             account_pass_upload(refine_sum / passes, HostMemoryClass::pinned);
@@ -1044,7 +1072,9 @@ void LayoutGenerator::layouts_into(const PlanFacts& facts, const PlanState& stat
       lay.width = w;
       lay.order = order;
       lay.workspace_bytes = ws_bytes;
-      lay.ring_bytes = ring_bytes;
+      lay.ring_bytes = ring_bytes + copy_ring_bytes;
+      lay.copy_ring_bytes = copy_ring_bytes;
+      lay.copy_ring_bytes = copy_ring_bytes;
       lay.kv_bytes = kv_bytes;
       lay.fixed_scratch_bytes = fixed_scratch;
       lay.resident_bytes = mandatory_bytes + kept_ranked_bytes;
@@ -1137,7 +1167,8 @@ std::vector<LayoutGenerator::Layout> LayoutGenerator::layouts(const PlanFacts& f
   return layouts(facts, state, wk, sp, mode, missing);
 }
 
-std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutReport* report) {
+std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutReport* report,
+                                           LayoutGenerator::SolveMode mode) {
   DecodeLayoutReport local;
   auto fail = [&](const std::string& reason, const std::string& scope = "") -> std::vector<LayerResidency> {
     local.ok = false;
@@ -1196,7 +1227,23 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
       facts.memory.ring_slots_always_reserved || (ws_bytes + fixed_state + max_all_resident > facts.memory.vram_budget_bytes);
   const uint64_t ring_bytes =
       need_ring ? (facts.memory.ring_slot_bytes * uint64_t(std::max(1, facts.memory.weight_buffer_slots))) : 0;
-  const uint64_t reserved = ws_bytes + fixed_state + ring_bytes;
+  // Scenario B copy ring under "ring slots for streamed items": one shared
+  // ring when a hosted copy stages chunked (conservative: any layer that may
+  // stage chunked, i.e. not forced device-resident).
+  uint64_t copy_ring_bytes = 0;
+  if (facts.memory.copy_ring_slots > 0 && facts.memory.copy_ring_slot_bytes > 0) {
+    for (int l = 0; l < n_layers; ++l) {
+      const auto& lm = facts.memory.layers[size_t(l)];
+      const int fc = (l >= 0 && size_t(l) < facts.forced_copy_on_device.size())
+                         ? facts.forced_copy_on_device[size_t(l)]
+                         : -1;
+      if (lm.host_copy_bytes_per_pos > 0 && lm.copy_chunks > 1 && fc != 1) {
+        copy_ring_bytes = uint64_t(facts.memory.copy_ring_slots) * facts.memory.copy_ring_slot_bytes;
+        break;
+      }
+    }
+  }
+  const uint64_t reserved = ws_bytes + fixed_state + ring_bytes + copy_ring_bytes;
   if (reserved > facts.memory.vram_budget_bytes) {
     return fail("decode_layout: workspace and committed fixed state exceed VRAM budget");
   }
@@ -1469,7 +1516,7 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
     return fail("decode_layout: forced resident layers exceed VRAM budget");
   }
 
-  uint64_t avail =
+  uint64_t avail_base =
       facts.memory.vram_budget_bytes - reserved - forced_bytes - forced_kv_bytes - forced_copy_bytes;
   const auto higher_rank = [](const DecodeItem& a, const DecodeItem& b) {
     if (a.score_per_byte_per_token != b.score_per_byte_per_token) {
@@ -1477,71 +1524,129 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
     }
     return a.tie_order < b.tie_order;
   };
-  std::sort(items.begin(), items.end(), higher_rank);
 
-  uint64_t kept_weight_bytes = mandatory_weight_bytes;
-  uint64_t kept_kv_bytes = forced_kv_bytes;
-  uint64_t kept_copy_bytes = forced_copy_bytes;
-  size_t next_item = 0, next_dense = 0;
-  while (next_item < items.size() || next_dense < dense_prefix.size()) {
-    // Only the next layer of a prefix is eligible. Ranking later layers too early can discard them before
-    // their predecessors are placed, even with enough memory for all of them.
-    const bool take_dense = next_dense < dense_prefix.size() &&
-                            (next_item == items.size() || higher_rank(dense_prefix[next_dense], items[next_item]));
-    const auto& it = take_dense ? dense_prefix[next_dense++] : items[next_item++];
-    if (it.bytes > avail) {
-      if (take_dense) next_dense = dense_prefix.size();
-      continue;
-    }
-    avail -= it.bytes;
-    switch (it.kind) {
-      case DecodeItem::Kind::dense:
-        res[size_t(it.layer)].dense_on_device = true;
-        kept_weight_bytes += it.bytes;
-        break;
-      case DecodeItem::Kind::expert_chunk:
-        res[size_t(it.layer)].resident_experts =
-            std::min(facts.memory.layers[size_t(it.layer)].experts,
-                     res[size_t(it.layer)].resident_experts + it.count);
-        kept_weight_bytes += it.bytes;
-        break;
-      case DecodeItem::Kind::bundled_expert_chunk:
-        for (int l = 0; l < n_layers; ++l) {
-          const auto& lm = facts.memory.layers[size_t(l)];
-          if (lm.experts > 0) {
-            res[size_t(l)].resident_experts = std::min(lm.experts, res[size_t(l)].resident_experts + it.count);
+  struct FillOut {
+    std::vector<LayerResidency> res;
+    uint64_t kept_weight = 0;
+    uint64_t kept_kv = 0;
+    uint64_t kept_copy = 0;
+    uint64_t avail_left = 0;
+  };
+  // One greedy fill pass. Executable mode skips whole-copy items here: copies
+  // are decided as one backend-ordered count afterwards (prefix pass below),
+  // which is what open_layout/flyx_seq_layout accept without an ABI bump.
+  // Optimal mode interleaves copies freely per layer (Section 9).
+  auto run_fill = [&](const std::vector<DecodeItem>& work_items, const std::vector<DecodeItem>& prefix_items,
+                       bool skip_copies) -> FillOut {
+    FillOut out;
+    out.res = res;
+    out.kept_weight = mandatory_weight_bytes;
+    out.kept_kv = forced_kv_bytes;
+    out.kept_copy = forced_copy_bytes;
+    uint64_t avail = avail_base;
+    std::vector<DecodeItem> ranked = work_items;
+    std::vector<DecodeItem> ranked_prefix = prefix_items;
+    std::sort(ranked.begin(), ranked.end(), higher_rank);
+    size_t next_item = 0, next_dense = 0;
+    while (next_item < ranked.size() || next_dense < ranked_prefix.size()) {
+      // Only the next layer of a prefix is eligible. Ranking later layers too early can discard them before
+      // their predecessors are placed, even with enough memory for all of them.
+      const bool take_dense =
+          next_dense < ranked_prefix.size() &&
+          (next_item == ranked.size() || higher_rank(ranked_prefix[next_dense], ranked[next_item]));
+      const auto& it = take_dense ? ranked_prefix[next_dense++] : ranked[next_item++];
+      if (it.kind == DecodeItem::Kind::low_bit_copy && skip_copies) continue;
+      if (it.bytes > avail) {
+        if (take_dense) next_dense = prefix_items.size();
+        continue;
+      }
+      avail -= it.bytes;
+      switch (it.kind) {
+        case DecodeItem::Kind::dense:
+          out.res[size_t(it.layer)].dense_on_device = true;
+          out.kept_weight += it.bytes;
+          break;
+        case DecodeItem::Kind::expert_chunk:
+          out.res[size_t(it.layer)].resident_experts =
+              std::min(facts.memory.layers[size_t(it.layer)].experts,
+                       out.res[size_t(it.layer)].resident_experts + it.count);
+          out.kept_weight += it.bytes;
+          break;
+        case DecodeItem::Kind::bundled_expert_chunk:
+          for (int l = 0; l < n_layers; ++l) {
+            const auto& lm = facts.memory.layers[size_t(l)];
+            if (lm.experts > 0) {
+              out.res[size_t(l)].resident_experts =
+                  std::min(lm.experts, out.res[size_t(l)].resident_experts + it.count);
+            }
           }
-        }
-        kept_weight_bytes += it.bytes;
-        break;
-      case DecodeItem::Kind::kv_chunk:
-        res[size_t(it.layer)].kv_device_positions =
-            std::min(max_ctx, res[size_t(it.layer)].kv_device_positions + it.count);
-        kept_kv_bytes += it.bytes;
-        break;
-      case DecodeItem::Kind::low_bit_copy:
-        // Whole low-bit copy at a time: a layer's copy is kept or not, never
-        // partially (Section 9). The bytes join the weight-family ledger; the
-        // copy's own placement rides LayerResidency::copy_on_device.
-        res[size_t(it.layer)].copy_on_device = true;
-        kept_copy_bytes += it.bytes;
-        kept_weight_bytes += it.bytes;
-        break;
+          out.kept_weight += it.bytes;
+          break;
+        case DecodeItem::Kind::kv_chunk:
+          out.res[size_t(it.layer)].kv_device_positions =
+              std::min(max_ctx, out.res[size_t(it.layer)].kv_device_positions + it.count);
+          out.kept_kv += it.bytes;
+          break;
+        case DecodeItem::Kind::low_bit_copy:
+          // Whole low-bit copy at a time: a layer's copy is kept or not, never
+          // partially (Section 9). The bytes join the weight-family ledger; the
+          // copy's own placement rides LayerResidency::copy_on_device.
+          out.res[size_t(it.layer)].copy_on_device = true;
+          out.kept_copy += it.bytes;
+          out.kept_weight += it.bytes;
+          break;
+      }
     }
+    for (int l = 0; l < n_layers; ++l) {
+      const int owner = shared_owner[size_t(l)];
+      if (owner != l) out.res[size_t(l)].dense_on_device = out.res[size_t(owner)].dense_on_device;
+    }
+    out.avail_left = avail;
+    return out;
+  };
+
+  auto copy_bytes_of = [&](int l) -> uint64_t {
+    const auto& lm = facts.memory.layers[size_t(l)];
+    if (lm.host_copy_bytes_per_pos == 0 || max_ctx <= 0) return 0;
+    return uint64_t(max_ctx) * lm.host_copy_bytes_per_pos * uint64_t(sess_count);
+  };
+
+  const bool executable = (mode == LayoutGenerator::SolveMode::executable);
+  FillOut picked = run_fill(items, dense_prefix, /*skip_copies=*/executable);
+  uint64_t optimal_copy_bytes = picked.kept_copy;
+  if (executable) {
+    // Optimal numbers for the gap record: free per-layer copies.
+    optimal_copy_bytes = run_fill(items, dense_prefix, /*skip_copies=*/false).kept_copy;
+    // Executable copy rule: one count of hosted copies in backend order
+    // (layer order), the form open_layout/flyx_seq_layout accept today.
+    // Forced copies (forced_copy/solo) bypass the order as explicit overrides.
+    uint64_t avail = picked.avail_left;
+    for (int l = 0; l < n_layers; ++l) {
+      const uint64_t b = copy_bytes_of(l);
+      if (b == 0 || picked.res[size_t(l)].copy_on_device) continue;
+      if (b > avail) break;  // prefix ends: later layers stay host copies
+      picked.res[size_t(l)].copy_on_device = true;
+      avail -= b;
+      picked.kept_copy += b;
+      picked.kept_weight += b;
+    }
+    picked.avail_left = avail;
   }
 
   for (int l = 0; l < n_layers; ++l) {
     const int owner = shared_owner[size_t(l)];
-    if (owner != l) res[size_t(l)].dense_on_device = res[size_t(owner)].dense_on_device;
+    if (owner != l) picked.res[size_t(l)].dense_on_device = picked.res[size_t(owner)].dense_on_device;
   }
 
   local.ok = true;
-  local.resident_weight_bytes = kept_weight_bytes;
-  local.resident_kv_bytes = kept_kv_bytes;
-  local.resident_copy_bytes = kept_copy_bytes;
-  local.vram_used_bytes = reserved + kept_weight_bytes + kept_kv_bytes;
+  local.resident_weight_bytes = picked.kept_weight;
+  local.resident_kv_bytes = picked.kept_kv;
+  local.resident_copy_bytes = picked.kept_copy;
+  local.optimal_copy_bytes = optimal_copy_bytes;
+  local.copy_prefix_gap = executable && (optimal_copy_bytes != picked.kept_copy);
+  local.vram_used_bytes = reserved + picked.kept_weight + picked.kept_kv;
   if (report) *report = local;
-  return res;
+  return picked.res;
 }
 
 }  // namespace flyx::plan

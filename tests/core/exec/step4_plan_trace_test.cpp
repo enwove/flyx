@@ -335,6 +335,11 @@ void test_distinct_runner_up_tie_label_and_decode_reuse() {
   assert_contains(uj, "\"h2d_finish_ms\":", "unit trace emits shared queue finish");
   assert_contains(uj, "\"gpu_finish_ms\":", "unit trace emits compute finish");
   assert_contains(uj, "\"free_budget_bytes\":", "unit trace emits free budget");
+  assert_contains(uj, "\"refine_selected_pairs\":", "unit trace emits refine selected pairs");
+  assert_contains(uj, "\"refine_bound_pairs\":", "unit trace emits refine bound pairs");
+  assert_contains(uj, "\"refine_fetch_mean_per_row\":", "unit trace emits refine fetch mean");
+  assert_contains(uj, "\"refine_fetch_sample_units\":", "unit trace emits refine sample units");
+  assert_contains(uj, "\"copy_slot_wait_ms\":", "unit trace emits copy-ring slot wait");
   assert_contains(uj, "\"layer_waits_ms\":[", "unit trace emits per-layer waits");
   assert_contains(uj, "\"ram_contention_mode\":", "unit trace emits RAM contention mode");
 

@@ -6,7 +6,9 @@
 # ctx_224db86537ab owns the GPU for the 3 plan fixes). Run this only on the GPU
 # host after `git rebase` onto that item's head, with gpu.lock free.
 #
-# What it does (offload-plan.md Sections 3, 5e, 7, 9):
+# What it does (offload-plan.md Sections 3, 5e, 7, 9), DECODE-FIRST per commander
+# ruling msg_f975993e5ff4:
+#   STAGE 1 (do first, report first):
 #   (a) determines the max admitted context up to 300K and logs the limiter +
 #       KV method + switch point (kv_full_precision_rows / strata_from);
 #   (b) builds the long context ONCE per load and reuses the session across all
@@ -16,9 +18,14 @@
 #       GDN recurrent + attention KV + STRATA copy coverage must be confirmed on
 #       the GPU run by a snapshot round-trip token check, see step 5);
 #   (c) runs the solo-vs-joint check first, then decode (row 1 + captured draft
-#       widths), prefill appends (512, 4K, 32K near full context), forced
-#       neighbours, and the old-planner baseline at identical settings;
+#       widths at full context), forced neighbours (one more layer out + one
+#       more copy in, the reverse), and the old-planner baseline at identical
+#       settings;
 #   (d) writes REPORT_SCENARIO_B_QWEN38_300K.md via scenario_b_analyze.py.
+#   STAGE 2 (DEFERRED until Stage 1 decode is run & reported):
+#   prefill appends (512, 4K, 32K near full context) and P4 concurrent H2D+D2H
+#   upload-against-download measurement & pricing (kept below but clearly
+#   marked; do not run until Stage 1 is green).
 #
 # Forced neighbours map to load knobs (R0 variants under the new planner):
 #   one more layer out ........ --gpu-layers N-1
@@ -81,7 +88,9 @@ FLYX_USE_NEW_PLANNER=1 flyx bench "$MODEL" --ctx "$CTX_TARGET" --kv-method auto:
   --drafter dflash2 --plan-trace "$TRACE_DIR/decode.jsonl" -n 128 --json 2>&1 | \
   tee "$TRACE_DIR/decode.log"
 
-echo "=== Scenario B step 3: prefill appends near full context (512 / 4K / 32K) ==="
+echo "=== Scenario B STAGE 2 (DEFERRED until Stage 1 decode is run & reported): ==="
+echo "=== prefill appends near full context (512 / 4K / 32K) ==="
+echo "=== (plus P4 concurrent H2D+D2H upload-against-download measurement) ==="
 for ROWS in 512 4096 32768; do
   FLYX_USE_NEW_PLANNER=1 flyx run "$MODEL" --ctx "$CTX_TARGET" --kv-method auto:2 \
     --plan-trace "$TRACE_DIR/append_${ROWS}.jsonl" --prefill-chunk "$ROWS" \

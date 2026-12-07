@@ -329,6 +329,12 @@ std::string format_unit_trace(const UnitTraceRecord& rec, const plan::PlanPrices
      << ",\"h2d_finish_ms\":" << rec.bus.h2d_finish_ms
      << ",\"gpu_finish_ms\":" << rec.bus.gpu_finish_ms
      << ",\"free_budget_bytes\":" << rec.bus.free_budget_bytes
+     << ",\"refine_selected_pairs\":" << rec.bus.refine_selected_pairs
+     << ",\"refine_bound_pairs\":" << rec.bus.refine_bound_pairs
+     << ",\"refine_fetch_mean_per_row\":" << rec.bus.refine_fetch_mean_per_row
+     << ",\"refine_fetch_sample_units\":" << rec.bus.refine_fetch_sample_units
+     << ",\"refine_fetch_kind\":" << int(rec.bus.refine_fetch_kind)
+     << ",\"copy_slot_wait_ms\":" << rec.bus.copy_slot_wait_ms
      << ",\"layer_waits_ms\":[";
   for (size_t i = 0; i < rec.bus.layer_waits_ms.size(); ++i) {
     if (i > 0) os << ',';
@@ -429,6 +435,7 @@ std::string format_unit_trace(const UnitTraceRecord& rec, const plan::PlanPrices
        << ",\"resident_experts_total\":" << gl.resident_experts_total
        << ",\"stream_bytes\":" << gl.stream_bytes
        << ",\"bus_bytes_per_pass\":" << gl.bus_bytes_per_pass
+       << ",\"copy_ring_bytes\":" << gl.copy_ring_bytes
        << ",\"compute_ms\":" << gl.compute_ms
        << ",\"transfer_ms\":";
     if (gl.transfer_ms) os << *gl.transfer_ms;

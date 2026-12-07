@@ -48,9 +48,10 @@ struct LayerStatic {
   bool has_host_kv_copy = false;             // separate hosted KV copy alongside primary KV
   double host_kv_copy_bytes_per_pos = 0;     // byte width per position of hosted KV copy (required > 0 when enabled)
   // Scenario B low-bit copy staging (STRATA/AUTO; never a plan choice):
-  // exact refinement pairs per row per round (0: copy alone), copy chunks per
-  // pass (>= 1) and copy-ring slots chunks cycle over (0: whole, no slot edge).
-  double refine_pairs_per_row = 0.0;
+  // refinement selection parameters (RefineSelection: engine numerics using
+  // the shared backend selection function), and copy chunks per pass / ring
+  // slots chunks cycle over. Fetches resolve per pass in the pricer.
+  interfaces::LayerPlacementInput::RefineSelection refine_selection;
   int copy_chunks = 1;
   int copy_ring_slots = 0;
   // Section 5 items a-d per-layer static metadata exported by load/model:

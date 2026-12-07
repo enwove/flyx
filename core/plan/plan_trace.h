@@ -55,6 +55,17 @@ struct BusPriceSummary {
   double gpu_finish_ms = 0.0;    // compute finish
   double free_budget_bytes = 0.0;  // BW x GPU compute span: bytes streaming free
   std::vector<double> layer_waits_ms;  // per layer: first GPU compute start minus own upload end (>= 0)
+  // Scenario B refinement accounting (Section 3, two-layer model): selected
+  // pairs (engine numerics, shared backend function), physical bound, the
+  // measured mean used and its sample unit count (representative pass).
+  double refine_selected_pairs = 0.0;
+  double refine_bound_pairs = 0.0;
+  double refine_fetch_mean_per_row = -1.0;
+  int refine_fetch_sample_units = 0;
+  RefineFetchKind refine_fetch_kind = RefineFetchKind::unknown;
+  // Scenario B copy-ring slot wait (Section 3): time chunk uploads waited for
+  // a ring slot while compute could still hide more upload.
+  double copy_slot_wait_ms = 0.0;
   RamContentionMode ram_mode = RamContentionMode::conservative_serialized;
   bool bidirectional_h2d_d2h = false;
   bool assumes_free_bidirectional_overlap = false;

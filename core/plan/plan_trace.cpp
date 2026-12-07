@@ -434,6 +434,7 @@ std::string format_lookup_trace(const PlanPrices& prices, const WorkKey& key, co
          ",\"head_on_device\":" + std::string(gl.head_on_device ? "true" : "false") +
          ",\"stream_bytes\":" + std::to_string(gl.stream_bytes) +
          ",\"bus_bytes_per_pass\":" + std::to_string(gl.bus_bytes_per_pass) +
+         ",\"copy_ring_bytes\":" + std::to_string(gl.copy_ring_bytes) +
          ",\"compute_ms\":" + num(gl.compute_ms) +
          ",\"transfer_ms\":" + (gl.transfer_ms ? num(*gl.transfer_ms) : std::string("null")) +
          ",\"transfer_missing\":\"" + json_escape(gl.transfer_missing) + "\"" +
@@ -486,6 +487,10 @@ std::string format_decode_layout_trace(const std::vector<LayerResidency>& res, c
          ",\"resident_weight_bytes\":" + std::to_string(report.resident_weight_bytes) +
          ",\"resident_kv_bytes\":" + std::to_string(report.resident_kv_bytes) +
          ",\"resident_copy_bytes\":" + std::to_string(report.resident_copy_bytes) +
+         ",\"optimal_copy_bytes\":" + std::to_string(report.optimal_copy_bytes) +
+         ",\"copy_prefix_gap\":" + std::string(report.copy_prefix_gap ? "true" : "false") +
+         ",\"copy_gap_action\":\"" +
+         std::string(report.copy_prefix_gap ? "per_layer_copies" : "") + "\"" +
          ",\"decode_round_mix\":" + mix +
          ",\"first_load\":" + std::string(report.used_plain_decode_prior ? "true" : "false") + "}\n";
 }
@@ -594,9 +599,39 @@ BusPriceSummary summarize_bus_price(const PassPricer& pricer, const OffloadPlan&
   const int n_layers = pricer.baked().layer_count();
   std::vector<ChunkView> chunks;
   chunks.reserve(work.size());
+  bool refine_meta_taken = false;
   for (size_t i = 0; i < work.size(); ++i) {
     const PassShape& ps = passes[i];
     chunks.push_back(ChunkView{ps.context_pos, ps.context_pos + ps.rows, ps.rows, &work[i], int(i)});
+    // Scenario B refinement trace (Section 3): selected pairs, bound, and
+    // the measured mean used, from the same shared selection the price used.
+    int64_t span_end = int64_t(ps.context_pos) + int64_t(ps.rows);
+    if (!ps.requests.empty()) {
+      span_end = 0;
+      for (const auto& rq : ps.requests) {
+        if (rq.rows > 0) span_end = std::max(span_end, ps.session_kv.get(rq.session).filled + int64_t(rq.rows));
+      }
+    }
+    for (int l = 0; l < n_layers; ++l) {
+      const auto pin = pricer.resolved_layer_input(plan, l, overlay);
+      if (!pin.has_host_kv_copy || pin.refine_selection.denom <= 0 || pin.refine_selection.kv_heads <= 0 ||
+          ps.rows <= 0) {
+        continue;
+      }
+      const double sel_pr = refine_selected_per_row(span_end, pin.refine_selection);
+      if (!(sel_pr > 0.0)) continue;
+      out.refine_selected_pairs += sel_pr * double(ps.rows);
+      out.refine_bound_pairs += sel_pr * double(ps.rows);
+      if (!refine_meta_taken) {
+        const RefineFetch rf = pricer.rfetch_source().fetch(l, ps.rows, sel_pr);
+        if (rf.fetched_per_row >= 0.0) {
+          out.refine_fetch_mean_per_row = rf.fetched_per_row;
+          out.refine_fetch_sample_units = rf.sample_units;
+          out.refine_fetch_kind = rf.kind;
+          refine_meta_taken = true;
+        }
+      }
+    }
   }
   ScheduleScratch scratch;
   scratch.reserve(work.size() * size_t(std::max(1, n_layers)) * 8,
@@ -615,6 +650,7 @@ BusPriceSummary summarize_bus_price(const PassPricer& pricer, const OffloadPlan&
   out.h2d_finish_ms = priced.h2d_finish_ms;
   out.gpu_finish_ms = priced.gpu_finish_ms;
   out.ram_mode = priced.ram_contention_mode;
+  out.copy_slot_wait_ms = priced.copy_slot_wait_ms;
   out.bidirectional_h2d_d2h = priced.bidirectional_h2d_d2h;
   out.assumes_free_bidirectional_overlap = priced.assumes_free_bidirectional_overlap;
   // Queue vs compute finish from the traced events (mode-independent: under

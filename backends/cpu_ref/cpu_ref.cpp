@@ -3493,6 +3493,9 @@ const flyx_backend_api kApi = {
     nullptr,  // startup_measure_cpu_moe
     nullptr,  // startup_measure_graph_capture
     nullptr,  // startup_measure_concurrent_ram
+    nullptr,  // backend_abilities: CPU reference reports none
+    nullptr,  // prefill_workspace: every pass runs as one
+    nullptr,  // refine_fetches: it reads every position exactly, nothing fetched
 };
 
 }  // namespace

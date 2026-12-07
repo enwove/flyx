@@ -216,6 +216,7 @@ add_library(flyx_core STATIC
   core/plan/request_plan.cpp
   core/plan/load_fit.cpp
   core/plan/file_fit.cpp
+  core/plan/refine_fetch.cpp
   core/session/session.cpp
   core/session/prefix_cache.cpp
   core/session/store.cpp

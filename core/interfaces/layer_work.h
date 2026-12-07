@@ -153,11 +153,27 @@ struct LayerPlacementInput {
   // host_kv_copy_bytes_per_pos must be > 0 (missing/zero refuses).
   bool has_host_kv_copy = false;
   double host_kv_copy_bytes_per_pos = 0;
-  // Scenario B low-bit copy staging (STRATA/AUTO; never a plan choice):
-  // exact refinement pairs fetched per row per round (0: the copy alone,
-  // matching strata_denom=0). This is the engine's numerics input (the
-  // kv_full_precision_rows family); the pricer treats it as authoritative.
-  double refine_pairs_per_row = 0.0;
+  // Scenario B refinement selection (STRATA/AUTO; the plan never chooses it).
+  // Selected pairs per row come strictly from engine numerics using the same
+  // shared function the backend uses (kv_storage::strata_selected_total with
+  // these parameters): the per-round selected count, not traffic. Traffic
+  // (fetches) is priced from the backend refine_fetches counter means where
+  // measured, else the physical bound. kv_heads <= 0 disables refinement.
+  struct RefineSelection {
+    int denom = 0;       // selection density (0: none, the copy alone)
+    int least = 32;      // at least this many pairs (kStrataLeast)
+    int recent = 0;      // plus the last this many positions
+    int most = 256;      // at most this many pairs, 0 = unbounded (kStrataMost)
+    int kv_heads = 0;    // KV heads the selection runs over
+    bool operator==(const RefineSelection&) const = default;
+  };
+  RefineSelection refine_selection;
+  // Resolved fetches per row for this pass (measured mean where the backend
+  // counter has >= 2 samples, else the physical bound); < 0 resolves to the
+  // bound inside layer_work. Transfers chunk the fetch bytes for small-
+  // transfer pricing (alpha x transfers + bytes / beta); <= 0 stages whole.
+  double refine_fetch_per_row = -1.0;
+  int refine_transfers_per_pass = 1;
   // Copy-ring staging: chunks the hosted copy streams through per pass
   // (>= 1) and the ring slots chunks cycle over (0: whole copy, no slot
   // constraint). The engine fills backend-reported strata_copy_chunks /
@@ -315,6 +331,14 @@ struct WorkStage {
   // Section 5 item a: fixed LayerRing slot binding (>=0: bound slot; <0: archived-block parity)
   // and pageable host-bounce synchronization (waits on prior slot.uploaded before bounce copy).
   int weight_buffer_slot = -1;
+  // Section 3 copy ring (Scenario B): one ring mechanism, two instances.
+  // A copy chunk waits for its ring slot; the slot frees only when the scan
+  // consumes it (released by the consumer stage's mask), NOT when the upload
+  // finishes. Backend slot order is round-robin over the ring.
+  bool waits_for_copy_slot = false;
+  int copy_ring_slot = -1;
+  bool releases_copy_slot = false;
+  uint32_t copy_slot_release_mask = 0;
   bool needs_host_bounce = false;
   // Section 5 item b: last-only head stage executes only on the final sub-pass of a layer-major group.
   bool is_head_last_only = false;

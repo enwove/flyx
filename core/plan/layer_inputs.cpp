@@ -73,7 +73,9 @@ interfaces::LayerPlacementInput layer_inputs_for(const OffloadPlan& plan, const 
   in.kv_bytes_per_pos = std::max(0.0, st.kv_bytes_per_pos);
   in.has_host_kv_copy = st.has_host_kv_copy;
   in.host_kv_copy_bytes_per_pos = std::max(0.0, st.host_kv_copy_bytes_per_pos);
-  in.refine_pairs_per_row = std::max(0.0, st.refine_pairs_per_row);
+  in.refine_selection = st.refine_selection;
+  // refine_fetch_per_row stays unresolved (-1: bound) until the pricer
+  // resolves the measured mean or bound per pass; transfers default whole.
   in.copy_chunks = std::max(1, st.copy_chunks);
   in.copy_ring_slots = std::max(0, st.copy_ring_slots);
 

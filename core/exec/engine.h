@@ -711,6 +711,7 @@ class Engine {
     uint64_t kv_bytes_per_pos = 0;
     int kv_window = 0;
     int kv_token_budget = 0;
+    int kv_heads = 0;  // KV heads (n_kv) for strata refinement selection
   };
   struct NewPlannerReplaceRequest {
     int gpu_layers = -1;

@@ -24,6 +24,7 @@
 #include "core/exec/startup_measurement.h"
 #include "core/interfaces/layer_work.h"
 #include "core/plan/expert_touch.h"
+#include "core/plan/refine_fetch.h"
 #include "core/plan/speed_table.h"
 #include "core/plan/work_key.h"
 
@@ -62,6 +63,7 @@ struct LiveSample {
     qsa_misses = 5,
     round_distribution = 6,
     relayout = 7,
+    refine_fetch = 8,  // Scenario B backend refine_fetches counter sample
   };
 
   Kind kind = Kind::kernel_stage;
@@ -106,6 +108,14 @@ struct LiveSample {
   uint64_t state_bytes = 0;
   double state_transfer_ms = 0.0;
   double relayout_ms = 0.0;
+
+  // For refine_fetch (Section 3, backend refine_fetches counter): per-layer
+  // round sample of exact pairs fetched from host, their bytes, and the H2D
+  // transfers they crossed in.
+  int refine_layer = -1;
+  uint64_t refine_pairs = 0;
+  uint64_t refine_bytes = 0;
+  uint64_t refine_transfers = 0;
 };
 
 // Thread-safe bounded sample queue connecting the GPU execution thread to
@@ -256,6 +266,7 @@ struct MeasurementSinkStats {
   uint64_t router_samples = 0;
   uint64_t qsa_samples = 0;
   uint64_t relayout_samples = 0;
+  uint64_t refine_samples = 0;
   uint64_t rejected_samples = 0;
 };
 
@@ -268,7 +279,8 @@ class MeasurementSink {
   virtual void record_live_sample(LiveSample sample) = 0;
   virtual size_t flush_into(plan::SpeedTable& speed, plan::ExpertTouchSource* expert_touch,
                             QsaMissTracker* qsa_misses, RoundDistribution* round_dist,
-                            std::vector<std::string>* diagnostics = nullptr) = 0;
+                            std::vector<std::string>* diagnostics = nullptr,
+                            plan::RefineFetchSource* refine_fetch = nullptr) = 0;
   virtual MeasurementSinkStats stats() const = 0;
 };
 
@@ -280,7 +292,8 @@ class LiveMeasurementSink final : public MeasurementSink {
   const char* implementation_name() const override { return static_implementation_name(); }
   void record_live_sample(LiveSample sample) override;
   size_t flush_into(plan::SpeedTable& speed, plan::ExpertTouchSource* expert_touch, QsaMissTracker* qsa_misses,
-                    RoundDistribution* round_dist, std::vector<std::string>* diagnostics = nullptr) override;
+                    RoundDistribution* round_dist, std::vector<std::string>* diagnostics = nullptr,
+                    plan::RefineFetchSource* refine_fetch = nullptr) override;
   MeasurementSinkStats stats() const override;
 
   LiveSampleQueue& queue() { return queue_; }

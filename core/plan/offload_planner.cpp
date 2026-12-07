@@ -101,6 +101,9 @@ PassPricer make_pricer_for_facts(const BakedState& baked, const PlanFacts& facts
   for (const auto& tp : facts.router_profile.touch_points) {
     pr.record_expert_touch(tp.layer, tp.resident_experts, tp.point);
   }
+  for (const auto& tp : facts.refine_profile.touch_points) {
+    pr.record_refine_fetch(tp.layer, tp.point);
+  }
   return pr;
 }
 
@@ -361,6 +364,7 @@ void record_generated_traces(const BuiltDualPrices& bundle, const PickScratch& e
     tr.head_on_device = lay.plan.layers.size() > 1 && lay.plan.layers.back().dense_on_device;
     tr.stream_bytes = lay.stream_bytes;
     tr.bus_bytes_per_pass = lay.bus_bytes_per_pass;
+    tr.copy_ring_bytes = lay.copy_ring_bytes;
     tr.compute_ms = c_ms;
     tr.transfer_ms = lay.transfer_ms;
     assign_string_in_place(tr.transfer_missing, lay.transfer_missing);

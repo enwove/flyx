@@ -23,6 +23,7 @@
 #include "core/plan/baked_state.h"
 #include "core/plan/expert_touch.h"
 #include "core/plan/offload_plan.h"
+#include "core/plan/refine_fetch.h"
 #include "core/plan/split_passes.h"
 #include "core/plan/stage_schedule.h"
 #include "core/plan/time_source.h"
@@ -328,6 +329,9 @@ class PassPricer {
   // Router-hit recording hook (fill-as-run feeds it from Step 4; tests feed it
   // directly). Enters pricing once >= 2 units are recorded at that row count.
   void record_expert_touch(int layer, int resident_experts, const ExpertTouchPoint& point);
+  // Backend refine_fetches recording hook (same >= 2-unit rule): measured
+  // mean fetched pairs/row and transfers/round at that row count.
+  void record_refine_fetch(int layer, const RefineFetchPoint& point);
 
   // Computes one layer's placement input with L2 per-candidate overlay applied.
   interfaces::LayerPlacementInput resolved_layer_input(const OffloadPlan& plan, int layer,
@@ -389,6 +393,7 @@ class PassPricer {
   const TimeSource& time_source() const { return time_; }
   const SpeedTable& filtered_speed() const { return filtered_speed_; }
   const std::vector<LogicalMeasurementSeries>& series_index() const noexcept { return series_index_; }
+  const RefineFetchSource& rfetch_source() const noexcept { return rfetch_; }
   const BakedState& baked() const { return *baked_; }
   const std::optional<int>& buffer_count() const { return buffer_count_; }
   bool has_measured_blocks() const { return !filtered_speed_.measured_block_ms.empty(); }
@@ -418,6 +423,7 @@ class PassPricer {
   LayerWorkBranchPointsFn branch_points_fn_;
   std::vector<std::pair<std::string, std::string>> stage_kernels_;
   ExpertTouchSource touch_;
+  RefineFetchSource rfetch_;
   std::optional<int> buffer_count_;
   PassDtypes dtypes_;
   bool residency_valid_ = true;

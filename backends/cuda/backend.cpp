@@ -2147,6 +2147,11 @@ const flyx_backend_api kApi = {
     startup_measure_stages, startup_measure_cpu_moe, startup_measure_graph_capture,
     startup_measure_concurrent_ram,
     backend_abilities, prefill_workspace,
+    /* refine_fetches: unknown until the attention kernels count per-round
+       host fetches (GPU-phase kernel task). NULL reads as unknown through
+       flyx_backend_has_refine_fetches; the pricer then uses the physical
+       bound. Must not change anything that runs. */
+    nullptr,
 };
 
 }  // namespace flyx::cuda
