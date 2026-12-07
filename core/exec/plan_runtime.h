@@ -176,6 +176,11 @@ class PlanPricesManager {
   // Synchronous rebuild (e.g. startup initial build or deterministic tests).
   bool rebuild_now(const plan::BakedState& baked, const plan::SpeedTable& speed, const std::string& reason);
 
+  // Atomically publishes an already-built initial PlanPrices snapshot without rebuilding.
+  void publish_initial(const plan::BakedState& baked, std::shared_ptr<const plan::PlanPrices> single,
+                       std::shared_ptr<const plan::PlanPrices> fused, const std::string& reason,
+                       double build_ms = 0.0);
+
   // Lock-free atomic snapshot read for live lookups.
   std::shared_ptr<const Snapshot> snapshot() const;
   std::shared_ptr<const plan::PlanPrices> current_prices(plan::BatchKind kind) const;

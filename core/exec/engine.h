@@ -298,6 +298,7 @@ class Engine {
                                 std::vector<std::pair<std::string, std::string>> stage_kernels = {}) {
     new_planner_speed_ = speed;
     new_planner_stage_kernels_ = std::move(stage_kernels);
+    new_planner_speed_injected_ = true;
   }
   const plan::SpeedTable& new_planner_speed_table() const { return new_planner_speed_; }
   const std::vector<plan::LayerResidency>& loaded_layer_residency() const { return loaded_layer_residency_; }
@@ -573,6 +574,18 @@ class Engine {
   exec::PlanPricesManager::PickUnitResult pick_step4_unit_plan(const plan::WorkKey& key, plan::PickScratch& scratch,
                                                                uint64_t unit_id = 0, int draft_tokens = 0,
                                                                const plan::SplitInput* split_input = nullptr) const;
+  uint64_t step4_next_unit_id() const { return step4_next_unit_id_.fetch_add(1, std::memory_order_relaxed); }
+  uint64_t step4_next_generation_id() const { return step4_next_gen_id_.fetch_add(1, std::memory_order_relaxed); }
+  uint64_t step4_prices_generation() const;
+  flyx_plan* step4_get_or_lower_prefill_plan(const plan::OffloadPlan& plan, int rows, std::string* err);
+  flyx_plan* step4_get_or_lower_round_plan(int width, int drafter, bool given, bool tree, bool adaptive,
+                                           interfaces::ColdExpertPath cold_path, flyx_plan* fallback_default,
+                                           std::string* err);
+  void step4_record_captured_graph(const plan::OffloadPlan& plan);
+  void step4_record_round_observation(int rows, int accepted_tokens, double elapsed_ms, const plan::OffloadPlan& plan);
+  void step4_record_prefill_observation(int rows, double elapsed_ms, const plan::OffloadPlan& plan);
+  void step4_flush_round_distribution();
+  void step4_clear_plan_cache();
   bool rebuild_step4_plan_prices(const plan::BakedState& baked,
                                  std::shared_ptr<const plan::MemoryTable> memory_table,
                                  const plan::PassPricer& pricer, const plan::MoveCost& moves,
@@ -1245,6 +1258,37 @@ class Engine {
   std::unique_ptr<exec::PlanTraceWriter> step4_plan_trace_;
   std::unique_ptr<exec::LiveMeasurementSink> step4_sink_;
   std::unique_ptr<exec::PlanPricesManager> step4_prices_mgr_;
+  bool new_planner_speed_injected_ = false;
+  std::string step4_cache_dir_;
+  exec::StartupCacheIdentity step4_cache_id_;
+  exec::RoundDistribution step4_round_dist_;
+  std::vector<plan::OffloadPlan> step4_captured_graphs_;
+  mutable std::atomic<uint64_t> step4_next_unit_id_{1};
+  mutable std::atomic<uint64_t> step4_next_gen_id_{1};
+  struct Step4PrefillPlanKey {
+    int rows = 0;
+    interfaces::ColdExpertPath cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+    interfaces::PrefillOrder order = interfaces::PrefillOrder::pass_by_pass;
+    bool own_row_buffers = false;
+    bool operator==(const Step4PrefillPlanKey&) const = default;
+  };
+  struct Step4RoundPlanKey {
+    int width = 0;
+    int drafter = -1;
+    bool given = false;
+    bool tree = false;
+    bool adaptive = false;
+    interfaces::ColdExpertPath cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+    bool operator==(const Step4RoundPlanKey&) const = default;
+  };
+  mutable std::mutex step4_cache_mu_;
+  std::vector<std::pair<Step4PrefillPlanKey, flyx_plan*>> step4_prefill_plan_cache_;
+  std::vector<std::pair<Step4RoundPlanKey, flyx_plan*>> step4_round_plan_cache_;
+  std::shared_ptr<const plan::MemoryTable> step4_runtime_table_;
+  std::optional<plan::BakedState> step4_runtime_baked_;
+  plan::PassDtypes step4_runtime_dtypes_{};
+  int step4_moe_prefill_min_rows_ = 0;
+  int step4_gdn_round_max_rows_ = 0;
   plan::SpeedTable new_planner_speed_;
   std::vector<std::pair<std::string, std::string>> new_planner_stage_kernels_;
   std::vector<plan::LayerResidency> loaded_layer_residency_;
@@ -1370,6 +1414,10 @@ struct NewPlannerLoadRequest {
   plan::PassRules split_rules;
   int workload_rows = 0;             // <= 0 defaults to min(base_rows, ctx_max)
   int workload_context_length = 0;   // context position for initial unit lookup
+  // Cold-boot hardware startup probe mode (real backend with ABI 90 startup probe, no cached
+  // kernel series yet): open R0 from choose_residency first, then measure missing scopes on the
+  // open backend and build PlanPrices immediately after open.
+  bool defer_pricing_until_post_open = false;
   // Canonical identifier of the active model-level drafter choice (e.g.
   // "dflash2", "mtp", "none"). Combined with MemoryTable active/demoted
   // drafters to require a demonstrably different drafter choice on OOM.

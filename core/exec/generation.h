@@ -339,6 +339,35 @@ class Generation {
   uint64_t launch_epoch_[FLYX_MAX_IN_FLIGHT] = {};  // Engine::generation_epoch() at its launch
   double read_ms_ = 0;
   bool alone_ = true;
+
+  // Step 4 new-planner runtime state (active ONLY when FLYX_USE_NEW_PLANNER=1 && e_->new_planner_active()).
+  struct Step4DecodeWidthEntry {
+    int rows = 0;  // 1 + round.width
+    uint64_t prices_generation = 0;
+    uint64_t first_lookup_unit_id = 0;
+    plan::OffloadPlan plan{};
+    double priced_total_ms = 0.0;
+    uint64_t reuse_count = 0;
+    double actual_ms_sum = 0.0;
+    double actual_min_ms = 0.0;
+    double actual_max_ms = 0.0;
+  };
+  bool step4_prepare_prefill_once(int align, const flyx_seq_limits& lim);
+  void step4_finish_prefill_return();
+  void step4_flush_decode_cache();
+  bool step4_pick_decode_plan(const RoundChoice& round, plan::OffloadPlan* out_plan);
+
+  uint64_t step4_gen_id_ = 0;
+  bool step4_prefill_picked_ = false;
+  bool step4_prefill_moved_ = false;
+  plan::OffloadPlan step4_prefill_plan_{};
+  flyx_plan* step4_prefill_handle_ = nullptr;
+  uint64_t step4_prefill_unit_id_ = 0;
+  plan::PickScratch step4_pick_scratch_;
+  std::vector<Step4DecodeWidthEntry> step4_decode_cache_;
+  uint64_t step4_decode_cache_gen_ = 0;
+  plan::OffloadPlan step4_launched_plan_[FLYX_MAX_IN_FLIGHT]{};
+  bool step4_launched_valid_[FLYX_MAX_IN_FLIGHT]{};
 };
 
 // Runs a request to its end on the calling thread (the C API, the command

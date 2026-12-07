@@ -98,7 +98,21 @@ Any missing scope or unproven price (`sample_count < 2` or estimate) marks `prov
 
 ## 5. Direct pricing (`PlanPrices`, no table; fifth revision)
 
-There is **no 2D cell-bisection table**, no `PlanTable`, no `survivors`, no `K`, and no noise-width survivor pruning. The fast path prices the unit directly through precompiled `PlanPrices` structures built in the background on `BakedState` change and swapped atomically.
+There is **no 2D cell-bisection table**, no `PlanTable`, no `survivors`, no `K`, and no noise-width survivor pruning. The fast path prices the unit directly through `PlanPrices` structures built in the background on `BakedState` change and swapped atomically.
+
+### Run first, then tune the math
+- The pricing math is one module behind the `PlanPrices` seam (`PlanPrices::build` and `pick_offload_plan`). The engine, the executor, and the plan trace depend only on that interface, so work on the pricing math never touches them.
+- The seam has two implementations selected by `PlanDomain::plain_mode`:
+  - **Plain (`plain_plan_prices`)**: replays each pass with `PassPricer`, the same replay used as the reference. A run of at most 16 equal-width passes is replayed pass by pass; a longer run replays its first pass, its last pass, and the pass nearest each measured context point inside the run, interpolating straight between neighbors. Tails and irregular passes are replayed directly. No compiled runs, no certificates, and no pruning. The trace labels sampled run prices `"sampled"`.
+  - **Compiled (`PlanPrices`)**: the compiled affine/prefix-sum/pruning path described below.
+- Decode lookup cadence under `plain`: within one generation, each decode width is looked up the first time it occurs and reused for every later round of the same width in that generation; prefill looks up once at its start. A `PlanPrices` rebuild clears the reuse cache. `--plan-trace` records each first lookup and how many rounds reused it.
+- Invariants never relaxed in either mode:
+  - the new planner stays off by default (`FLYX_USE_NEW_PLANNER` unset);
+  - memory admission is never exceeded;
+  - with the flag on, a unit with no priceable candidate refuses with the missing scope named and never falls back to the old planner silently;
+  - the executor runs what the picked plan says.
+- Every `WorkStage` explicitly declares its single work axis (`WorkAxis::flops`, `WorkAxis::bytes`, or `WorkAxis::attention_work`), and a scope's series only ever holds that one quantity. When GPU MoE has zero GPU expert work (`hot_rows + gpu_cold_rows == 0`) and only moves activations for CPU handoff, it is declared as its own `moe_gpu_act` stage on the `bytes` axis rather than placing a 0-FLOP point on `moe_gpu`'s FLOP series.
+- Startup measurement caching shares kernel scopes (by dtype + dims) and raw PCIe/host-RAM/sync measurements by `GPU + driver + build`, while keying model-specific non-kernel measurements (`graph_capture_ms` and `residency_series`) by `GPU + driver + build + model`. Once a plan's graph is captured in `cached_graph_plans`, subsequent lookups charge `0.0 ms` for graph capture.
 
 ### Executor-model alignment (`a-e`)
 The pricer models the exact executor that runs:
@@ -158,7 +172,8 @@ For each unit:
 Plan trace (`--plan-trace <file>`, JSON lines; off by default):
 - `prices_built`: reason, kind, domain, candidate counts (raw & merged), interned program count, compiled profile summaries (affine piece counts, residue prefix counts, direct schedule flags, tail coverage segments), baked state, seam names, `series`, `value_bases`, `memory_bytes`, `build_ms`.
 - `prices_telemetry`: lookup latency (`p50_ns`, `p99_ns`, `worst_ns`), `op_count`, `pruned_count`, `join_stats`.
-- `lookup`: kind, input, `work_key` (`rows`, `context_length`, and `requests` for `fused_decode`), `plan`, `optimality`, `price_parts`, `price`, `noise_ms`, `op_count`, `pruned_count`, `exposed_transfers`, `hidden_transfers`, `lookup_us`.
+- `lookup`: kind, input, `work_key` (`rows`, `context_length`, and `requests` for `fused_decode`), `plan`, `optimality`, `price_parts`, `price`, `noise_ms`, `candidates` (including exact `missing` scope for unpriced candidates), `candidates_evaluated`, `candidates_priced` (`ok == true` only), per-cold-path priced/unpriced counts, `op_count`, `pruned_count`, `exposed_transfers`, `hidden_transfers`, `lookup_us`.
+- `unit` / `decode_width_reuse`: per-unit chosen plan, distinct-passes `runner_up` (cheapest priceable candidate whose actual executed passes differ from the winner's; equal totals labeled `"tie decided by canonical order"`), and per-generation decode-width reuse counts.
 - `refusal`: what refused, missing scope / `NoPlanReason`, invalidated items.
 
 ## 9. Load-time residency R0 (PR 4)

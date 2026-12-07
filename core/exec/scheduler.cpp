@@ -947,6 +947,9 @@ bool Scheduler::launch_rounds() {
     if (auto* tw = engine_->plan_trace_writer(); tw && tw->enabled()) {
       tw->write_refusal("fused_batch", why, "");
     }
+    for (Generation* g : batch_ready_) {
+      if (g) g->launch_failed(std::string("fused batch plan refused: ") + why);
+    }
     return false;
   }
   const auto* api = engine_->api();

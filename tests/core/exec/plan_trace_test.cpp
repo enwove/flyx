@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "core/exec/engine.h"
+#include "core/exec/generation.h"
 #include "core/interfaces/model.h"
 #include "core/modelfile/modelfile.h"
 #include "core/os/env.h"
@@ -424,6 +425,110 @@ void real_load_trace_success_and_off() {
     }
     check(lines >= 1 && saw_refusal && !saw_admission && !saw_placement && !saw_table_built && !saw_lookup,
           "empty SpeedTable: emits load_refusal and zero table/admission/placement");
+  }
+
+  // (5) End-to-end Generation with FLYX_USE_NEW_PLANNER=1:
+  //     - prefill looks up once;
+  //     - decode looks up each width ONCE on first occurrence and reuses on later rounds;
+  //     - --plan-trace records first lookup + decode_width_reuse (reuse_count > 0) + implementation=plain;
+  //     - default-off (FLYX_USE_NEW_PLANNER unset) produces identical tokens with zero trace file.
+  {
+    const fs::path trace_e2e = tmp_dir / "real-gen-e2e.jsonl";
+    std::vector<int32_t> tokens_on, tokens_off;
+    {
+      ScopedEnv on_guard(env::kUseNewPlanner, "1");
+      EngineOptions eo;
+      eo.backend = "cpu_ref";
+      eo.max_ctx = 128;
+      eo.ctx_given = true;
+      eo.prefill_chunk = 64;
+      eo.speculative = false;
+      eo.ram_reserve = 0;
+      eo.plan_trace_path = trace_e2e.string();
+      Engine e;
+      e.set_speed_table_for_test(speed, stage_kernels);
+      std::string err;
+      check(e.load(model_path, eo, &err), "e2e gen ON: Engine::load succeeds (" + err + ")");
+      check(e.plan_prices_manager() != nullptr &&
+                e.plan_prices_manager()->current_prices(plan::BatchKind::single) != nullptr,
+            "e2e gen ON: PlanPricesManager published single PlanPrices");
+      Session s(&e);
+      check(s.init(&err), "e2e gen ON: Session::init succeeds (" + err + ")");
+      GenerateRequest req;
+      req.prompt = {1, 2, 3, 4};
+      req.max_new_tokens = 6;
+      req.ignore_eos = true;
+      req.sampling.temperature = 0.0f;
+      GenerateResult res;
+      const int rc = generate(
+          s, req,
+          [&](std::string_view, const int32_t* toks, int n) {
+            for (int i = 0; i < n; ++i) tokens_on.push_back(toks[i]);
+            return true;
+          },
+          &res, &err);
+      check(rc == 0 && tokens_on.size() == 6, "e2e gen ON: generated 6 greedy tokens (" + err + ")");
+    }
+    check(fs::exists(trace_e2e), "e2e gen ON: trace file written");
+    {
+      std::ifstream f(trace_e2e);
+      int unit_prefill = 0, unit_decode = 0, reuse_records = 0;
+      uint64_t total_reuses = 0;
+      bool saw_plain_impl = false;
+      std::string line;
+      while (std::getline(f, line)) {
+        if (line.empty()) continue;
+        const json j = json::parse(line);
+        const std::string t = j.at("type").get<std::string>();
+        if (t == "unit") {
+          if (j.value("implementation", std::string{}) == "plain") saw_plain_impl = true;
+          const int rows = j.value("rows", 0);
+          if (rows > 1) ++unit_prefill;
+          else if (rows == 1) ++unit_decode;
+        } else if (t == "decode_width_reuse") {
+          ++reuse_records;
+          total_reuses += j.value("reuse_count", uint64_t{0});
+        }
+      }
+      check(saw_plain_impl, "e2e gen ON: runtime unit lookup uses plain implementation");
+      check(unit_prefill == 1, "e2e gen ON: prefill looked up exactly once (got " + std::to_string(unit_prefill) + ")");
+      check(unit_decode == 1 || unit_decode == 2,
+            "e2e gen ON: decode looked up width=1 on first seen (plus at most 1 after graph_captured rebuild, got " +
+                std::to_string(unit_decode) + ")");
+      check(reuse_records >= 1 && total_reuses >= 3,
+            "e2e gen ON: decode_width_reuse recorded >=3 reused rounds (got " + std::to_string(total_reuses) + ")");
+    }
+    {
+      ScopedEnv off_guard(env::kUseNewPlanner, nullptr);
+      EngineOptions eo;
+      eo.backend = "cpu_ref";
+      eo.max_ctx = 128;
+      eo.ctx_given = true;
+      eo.prefill_chunk = 64;
+      eo.speculative = false;
+      eo.ram_reserve = 0;
+      Engine e;
+      std::string err;
+      check(e.load(model_path, eo, &err), "e2e gen OFF: Engine::load succeeds (" + err + ")");
+      check(!e.new_planner_active() && e.plan_prices_manager() == nullptr,
+            "e2e gen OFF: new planner completely inactive by default");
+      Session s(&e);
+      check(s.init(&err), "e2e gen OFF: Session::init succeeds (" + err + ")");
+      GenerateRequest req;
+      req.prompt = {1, 2, 3, 4};
+      req.max_new_tokens = 6;
+      req.ignore_eos = true;
+      req.sampling.temperature = 0.0f;
+      GenerateResult res;
+      const int rc = generate(
+          s, req,
+          [&](std::string_view, const int32_t* toks, int n) {
+            for (int i = 0; i < n; ++i) tokens_off.push_back(toks[i]);
+            return true;
+          },
+          &res, &err);
+      check(rc == 0 && tokens_off == tokens_on, "e2e gen OFF vs ON: greedy tokens match identically");
+    }
   }
 }
 

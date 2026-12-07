@@ -260,6 +260,27 @@ bool PlanPricesManager::run_build_locked(const plan::BakedState& baked, const pl
   return true;
 }
 
+void PlanPricesManager::publish_initial(const plan::BakedState& baked, std::shared_ptr<const plan::PlanPrices> single,
+                                        std::shared_ptr<const plan::PlanPrices> fused, const std::string& reason,
+                                        double build_ms) {
+  std::lock_guard<std::mutex> lock(mu_);
+  BuildResult res;
+  res.ok = (single != nullptr);
+  res.single = single;
+  res.fused = fused;
+  res.build_ms = build_ms;
+  record_build_metrics_locked(res, build_ms);
+  auto next = std::make_shared<Snapshot>();
+  next->single = std::move(single);
+  next->fused = std::move(fused);
+  next->build_generation = ++metrics_.build_count;
+  next->last_build_ms = build_ms;
+  next->build_reason = reason;
+  snapshot_.store(std::shared_ptr<const Snapshot>(std::move(next)), std::memory_order_release);
+  last_built_baked_ = baked;
+  has_last_built_state_ = true;
+}
+
 void PlanPricesManager::worker_loop() {
   std::unique_lock<std::mutex> lock(mu_);
   while (!stop_) {
