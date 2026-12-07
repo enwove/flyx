@@ -201,6 +201,11 @@ bool gemm_blocks_round_kernel_compiled(int dtype, int kernel, int rows) {
     return false;
   }
   const unsigned tc = tables::kReachRoundTc[b][di];
+  if (kernel == 6) return (tc & (1u << (rows <= 8 ? 8 : 9))) != 0;
+  if (kernel == 7) {
+    if (gemm_blocks_round_warps_takes(dtype)) return (tc & (1u << (rows <= 8 ? 10 : 11))) != 0;
+    kernel = 3;
+  }
   if (kernel == 5) {
     if (gemm_blocks_round_warps_takes(dtype)) return (tc & (1u << (rows <= 8 ? 6 : 7))) != 0;
     kernel = 3;

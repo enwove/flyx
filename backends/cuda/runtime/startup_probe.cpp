@@ -35,6 +35,7 @@
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
+#include "flyx/gemm_tables.inc"
 
 namespace flyx::cuda {
 
@@ -372,7 +373,7 @@ std::vector<flyx_node> build_full_round_nodes_from_blocks(const flyx_bmodel* m) 
 int startup_query_switches(flyx_bmodel* m, flyx_startup_switch_info* out) {
   if (!m || !out) return fail("startup_query_switches: null argument");
   *out = {};
-  out->gdn_round_max_rows = sm90_or_newer() ? 8 : 0;  // kGdnRoundRows = 8 in gdn.cu on SM90+
+  out->gdn_round_max_rows = sm90_or_newer() ? 3 : 0;  // kGdnRoundRows = 3 in gdn.cu on SM90+
   out->attn_decode_max_rows = FLYX_MAX_ROWS;
   out->moe_prefill_min_rows = query_moe_switch_rows(m);
   int dev = 0;
@@ -421,27 +422,57 @@ int startup_query_switches(flyx_bmodel* m, flyx_startup_switch_info* out) {
   const int32_t kInf = std::numeric_limits<int32_t>::max();
   for (const Block& b : m->blocks) {
     if (std::holds_alternative<GdnBlock>(b)) {
-      push_range("gdn_qkv", "cuda_gdn_qkv", 1, kInf);
+      push_range("gdn_qkv", "cuda_gdn_qkv", 1, FLYX_MAX_ROWS);
+      push_range("gdn_qkv", "cuda_gdn_qkv_prefill", FLYX_MAX_ROWS + 1, kInf);
       if (out->gdn_round_max_rows > 0) {
         push_range("gdn_round", "cuda_gdn_round", 1, out->gdn_round_max_rows);
         push_range("gdn_conv", "cuda_gdn_conv", out->gdn_round_max_rows + 1, kInf);
-        push_range("gdn_recur", "cuda_gdn_recur", out->gdn_round_max_rows + 1, kInf);
+        push_range("gdn_recur", "cuda_gdn_recur", out->gdn_round_max_rows + 1, 27);
+        push_range("gdn_recur", "cuda_gdn_recur_step2", 28, kInf);
       } else {
         push_range("gdn_conv", "cuda_gdn_conv", 1, kInf);
-        push_range("gdn_recur", "cuda_gdn_recur", 1, kInf);
+        push_range("gdn_recur", "cuda_gdn_recur", 1, 27);
+        push_range("gdn_recur", "cuda_gdn_recur_step2", 28, kInf);
       }
-      push_range("gdn_o", "cuda_gdn_o", 1, kInf);
+      push_range("gdn_o", "cuda_gdn_o", 1, 11);
+      push_range("gdn_o", "cuda_gdn_o_step2", 12, kInf);
     } else if (const auto* a = std::get_if<AttnBlock>(&b)) {
-      push_range("attn_qkv", "cuda_attn_qkv", 1, kInf);
+      push_range("attn_qkv", "cuda_attn_qkv", 1, FLYX_MAX_ROWS);
+      push_range("attn_qkv", "cuda_attn_qkv_prefill", FLYX_MAX_ROWS + 1, kInf);
+      auto push_attn_gpu = [&](const char* kdec, const char* kpre) {
+        const bool is_fp8 =
+            a->kv >= 0 && size_t(a->kv) < m->states.kv.size() && m->states.kv[a->kv].fp8;
+        if (is_fp8 && a->nkv > 0 && (a->nh / a->nkv) <= 8 && out->attn_decode_max_rows >= 13) {
+          push_range("attn_gpu", kdec, 1, 4);
+          push_range("attn_gpu", "cuda_attn_gpu_decode_w6_2", 5, 6);
+          push_range("attn_gpu", "cuda_attn_gpu_decode_lb2", 7, 8);
+          push_range("attn_gpu", "cuda_attn_gpu_decode_mid", 9, 12);
+          push_range("attn_gpu", "cuda_attn_gpu_decode_hi", 13, out->attn_decode_max_rows);
+        } else {
+          push_range("attn_gpu", kdec, 1, out->attn_decode_max_rows);
+        }
+        bool pushed_flash_gqa = false;
+        if (is_fp8 && !a->sinks) {
+          const int sku = m->opt.kernels.tuning;
+          for (const auto& r : tables::kFlashGqa) {
+            if (r.sku == sku && r.nh == a->nh && r.nkv == a->nkv && r.hd == a->hd) {
+              const int32_t lo = (std::max)(int32_t(out->attn_decode_max_rows + 1), int32_t(r.row_min));
+              const int32_t hi = r.row_max >= 1000000 ? kInf : int32_t(r.row_max);
+              if (lo <= hi) {
+                push_range("attn_gpu", kpre, lo, hi);
+                pushed_flash_gqa = true;
+              }
+            }
+          }
+        }
+        if (!pushed_flash_gqa) push_range("attn_gpu", kpre, out->attn_decode_max_rows + 1, kInf);
+      };
       if (a->index_state >= 0) {
         push_range("qsa_index", "cuda_qsa_index", 1, kInf);
-        push_range("attn_gpu", "cuda_attn_gpu_decode", 1, out->attn_decode_max_rows);
-        push_range("attn_gpu", "cuda_attn_gpu_prefill", out->attn_decode_max_rows + 1, kInf);
-        push_range("attn_gpu", "cuda_qsa_attn_gpu_decode", 1, out->attn_decode_max_rows);
-        push_range("attn_gpu", "cuda_qsa_attn_gpu_prefill", out->attn_decode_max_rows + 1, kInf);
+        push_attn_gpu("cuda_attn_gpu_decode", "cuda_attn_gpu_prefill");
+        push_attn_gpu("cuda_qsa_attn_gpu_decode", "cuda_qsa_attn_gpu_prefill");
       } else {
-        push_range("attn_gpu", "cuda_attn_gpu_decode", 1, out->attn_decode_max_rows);
-        push_range("attn_gpu", "cuda_attn_gpu_prefill", out->attn_decode_max_rows + 1, kInf);
+        push_attn_gpu("cuda_attn_gpu_decode", "cuda_attn_gpu_prefill");
       }
       push_range("attn_o", "cuda_attn_o", 1, kInf);
     } else if (std::holds_alternative<RelAttnBlock>(b)) {
@@ -459,7 +490,10 @@ int startup_query_switches(flyx_bmodel* m, flyx_startup_switch_info* out) {
       if (f->shared_inter > 0) push_range("moe_shared", "cuda_moe_shared", 1, kInf);
       push_range("moe_merge", "cuda_moe_merge", 1, kInf);
     } else if (std::holds_alternative<MlpBlock>(b)) {
-      push_range("ffn", "cuda_ffn", 1, kInf);
+      push_range("ffn", "cuda_ffn_glu", 1, 1);
+      push_range("ffn", "cuda_ffn_round8", 2, 8);
+      push_range("ffn", "cuda_ffn_round16", 9, FLYX_MAX_ROWS);
+      push_range("ffn", "cuda_ffn", FLYX_MAX_ROWS + 1, kInf);
     } else if (std::holds_alternative<HcBlock>(b)) {
       push_range("hc_mix", "cuda_hc_mix", 1, kInf);
       push_range("hc_scatter", "cuda_hc_scatter", 1, kInf);
@@ -839,7 +873,7 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
       if (m->need.max_bank > 0) res_state.res_n = std::min(1, m->need.max_bank);
       if (m->need.max_loop_rank > 0) res_state.loop_n = 1;
       if (use_batch_block && s2_opt.has_value()) {
-        const int gdn_max = sm90_or_newer() ? 8 : 0;
+        const int gdn_max = sm90_or_newer() ? 3 : 0;
         const bool gdn_single_seq_non_round =
             std::holds_alternative<GdnBlock>(blk) && gdn_max > 0 && R == gdn_max + 1;
         const bool gdn_non_round =

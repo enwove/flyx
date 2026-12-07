@@ -337,6 +337,36 @@ staged = 1
 rows = 16
 columns = 0
 ahead = 0
+[[blocks_round]]
+rows = 16
+columns = 1
+ahead = 0
+warps = 16
+staged = 1
+[[blocks_round]]
+rows = 16
+columns = 2
+ahead = 0
+warps = 16
+staged = 1
+[[blocks_round]]
+rows = 16
+columns = 4
+ahead = 0
+warps = 16
+staged = 1
+[[blocks_round]]
+rows = 12
+columns = 2
+ahead = 0
+warps = 16
+staged = 1
+[[blocks_round]]
+rows = 12
+columns = 4
+ahead = 0
+warps = 16
+staged = 1
 # 8 rows on layers of few columns (the projections back to the hidden size):
 # two warps a column set, rows 0-3 and 4-7 (more warps in flight; the IQ types' best), and the rows through shared
 # memory a window of K at a time where all of them do not fit (the K types' best).  Every one gives the same bits.

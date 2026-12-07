@@ -130,7 +130,8 @@ ROUND_KEYS = ("rows", "columns", "ahead", "warps", "staged", "parts")
 ROUND_DEFAULTS = {"warps": 8, "staged": 0, "parts": 1}  # a block of 8 warps; the rows read from global memory
 # The types k_round_blocks_warps takes (gemm_blocks_round_impl.cuh: WarpsType).
 WARPS_TYPES = frozenset({"IQ4_XS", "Q4_K", "Q5_K", "Q6_K"})
-ROUND_ROWS = (1, 2, 4, 8, 16)  # the rows a dp4a round kernel holds; a round runs the fewest that take its rows
+WARPS8_TYPES = frozenset({"IQ4_XS", "Q4_K", "Q5_K"})
+ROUND_ROWS = (1, 2, 4, 8, 12, 16)  # the rows a dp4a round kernel holds; a round runs the fewest that take its rows
 
 
 def round_key(d: dict) -> tuple:
@@ -370,7 +371,7 @@ def round_rules(rules, where, c: Compiled, default_rounds=None):
     warps, k_round_blocks_warps, for the types it takes: WARPS_TYPES).
     (types, lo, hi, n_min, n_max, cfg or -1, kernel: 0 dp4a, 1 rows, 2 columns, 3 split, 4 split columns, 5 warps)."""
     held = lambda rows: next(r for r in ROUND_ROWS if r >= rows)  # noqa: E731
-    engines = {None: 0, "rows": 1, "columns": 2, "split": 3, "split_columns": 4, "warps": 5}
+    engines = {None: 0, "rows": 1, "columns": 2, "split": 3, "split_columns": 4, "warps": 5, "split1": 6, "warps8": 7}
     out, generic = [], False
     for i, r in enumerate(rules):
         if "defaults" in r:
@@ -385,15 +386,17 @@ def round_rules(rules, where, c: Compiled, default_rounds=None):
         n_min, n_max = int(r.get("n_min", 0)), int(r.get("n_max", INF))
         engine = r.get("tensor_cores")
         kernel = int(r.get("kernel", held(hi)))
-        if (any(t not in GGML_TYPES for t in types) or not 1 <= lo <= hi <= 16 or held(lo) != held(hi)
+        if (any(t not in GGML_TYPES for t in types) or not 1 <= lo <= hi <= 16
+                or not (held(lo) == held(hi) or (lo >= 9 and hi <= 16 and (engine is not None or "kernel" in r or (lo == 9 and hi == 16))))
                 or kernel not in ROUND_ROWS or kernel < hi or not 0 <= n_min < n_max or engine not in engines
                 or (engine == "split_columns" and hi > 8)
                 or (engine == "warps" and (not types or any(t not in WARPS_TYPES for t in types)))
+                or (engine == "warps8" and (not types or any(t not in WARPS8_TYPES for t in types)))
                 or (engine is not None and any(k in r for k in ("kernel", "columns", "ahead", "warps", "staged", "parts")))):
             raise SystemExit(f"{where}: a blocks_round rule names known types, rows within one kernel's (1, 2, 3-4, "
-                             f"5-8, 9-16), a kernel that holds them and n_min < n_max, and either a dp4a "
-                             f"configuration or tensor_cores = \"rows\", \"columns\", \"split\", "
-                             f"\"split_columns\" (at most 8 rows) or \"warps\" (types {sorted(WARPS_TYPES)}): {r}")
+                             f"5-8, 9-12, 13-16), a kernel that holds them and n_min < n_max, and either a dp4a "
+                             f"configuration or tensor_cores = \"rows\", \"columns\", \"split\", \"split1\", "
+                             f"\"split_columns\" (at most 8 rows), \"warps\" (types {sorted(WARPS_TYPES)}) or \"warps8\" (types {sorted(WARPS8_TYPES)}): {r}")
         cfg = -1
         if engine is None:
             k = round_key({**r, "rows": kernel})
@@ -629,19 +632,29 @@ def shape_rules(path, t, sid, c: Compiled):
 
 def flash_gqa_rules(path, table, sid):
     rules = []
-    fields = ("nh", "nkv", "hd", "rows", "keys", "hb")
+    fields = ("nh", "nkv", "hd", "keys", "hb")
     for rule in table.get("flash_gqa", []):
-        if set(rule) != {"fp8", *fields} or rule["fp8"] is not True:
-            raise SystemExit(f"{path}: flash_gqa takes fp8 = true and {', '.join(fields)}")
+        if set(rule) != {"fp8", "rows", *fields} or rule["fp8"] is not True:
+            raise SystemExit(f"{path}: flash_gqa takes fp8 = true, rows, and {', '.join(fields)}")
         if any(type(rule[f]) is not int or not 0 < rule[f] <= INF for f in fields):
             raise SystemExit(f"{path}: flash_gqa dimensions and hb must be positive integers")
-        nh, nkv, hd, rows, keys, hb = (rule[f] for f in fields)
+        nh, nkv, hd, keys, hb = (rule[f] for f in fields)
+        raw_rows = rule["rows"]
+        if type(raw_rows) is int and 0 < raw_rows <= INF:
+            exact_rows = raw_rows
+            row_min, row_max = (1, 511) if raw_rows < 512 else (512, INF)
+        elif (isinstance(raw_rows, list) and len(raw_rows) == 2
+              and all(type(v) is int and 0 < v <= INF for v in raw_rows) and raw_rows[0] <= raw_rows[1]):
+            row_min, row_max = raw_rows
+            exact_rows = row_min if row_min == row_max else 0
+        else:
+            raise SystemExit(f"{path}: flash_gqa rows must be a positive int or [lo, hi]")
         if (nh, nkv, hd) != (24, 4, 256) or hb not in (2, 3, 6):
             raise SystemExit(f"{path}: flash_gqa configuration is not compiled")
-        shape = (sid, nh, nkv, hd, rows, keys)
-        if any(r[:-1] == shape for r in rules):
-            raise SystemExit(f"{path}: duplicate flash_gqa rule for {shape[1:]}")
-        rules.append((*shape, hb))
+        if any(r[0] == sid and r[1] == nh and r[2] == nkv and r[3] == hd and r[5] == keys
+               and r[7] <= row_max and row_min <= r[8] for r in rules):
+            raise SystemExit(f"{path}: duplicate flash_gqa rule for {(nh, nkv, hd, raw_rows, keys)}")
+        rules.append((sid, nh, nkv, hd, exact_rows, keys, hb, row_min, row_max))
     return rules
 
 
@@ -806,6 +819,10 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families):
                                     round_tc[bi][di] |= (1 << 5) | (1 << 3) | (1 << 0)
                                 elif eng == 5:
                                     round_tc[bi][di] |= 1 << (6 if rows <= 8 else 7)
+                                elif eng == 6:
+                                    round_tc[bi][di] |= (1 << (8 if rows <= 8 else 9)) | (1 << (0 if rows <= 8 else 1))
+                                elif eng == 7:
+                                    round_tc[bi][di] |= 1 << (10 if rows <= 8 else 11)
                                 break
         # moe_gate_up (exact first-match by type and rows; band 0: rows == 1, band 1: rows >= 2)
         for sid in bskus:
@@ -890,11 +907,11 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
         out.append("    {-1, 0, 0, 0, 0, 0, 0},")
     out.append("};")
     out.append(f"inline constexpr int kRuleCount = {len(rules)};")
-    out.append("struct FlashGqaRule { int sku, nh, nkv, hd, rows, keys, hb; };  // FP8 staged key windows")
+    out.append("struct FlashGqaRule { int sku, nh, nkv, hd, rows, keys, hb, row_min, row_max; };  // FP8 staged key windows")
     out.append("inline constexpr FlashGqaRule kFlashGqa[] = {")
     out += [f"    {{{', '.join(str(v) for v in r)}}}," for r in flash_gqa]
     if not flash_gqa:
-        out.append("    {-1, 0, 0, 0, 0, 0, 0},")
+        out.append("    {-1, 0, 0, 0, 0, 0, 0, 0, 0},")
     out.append("};")
     out.append("struct StrataPlacement { int sku, copies, host, bits, nkv, hd, min_capacity, edge_host; };")
     out.append("inline constexpr StrataPlacement kStrataPlacement[] = {")
@@ -1030,7 +1047,7 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     emit_mat("kReachRoundDp4a", reach["round_dp4a"])
     emit_mat("kReachRoundStack", reach["round_stack"])
     emit_mat("kReachRoundGlu", reach["round_glu"])
-    emit_mat("kReachRoundTc", reach["round_tc"])  # bits: 0:mma8 1:mma16 2:cols8 3:split8 4:split16 5:split_cols8 6:warps8 7:warps16
+    emit_mat("kReachRoundTc", reach["round_tc"])  # bits: 0:mma8 1:mma16 2:cols8 3:split8 4:split16 5:split_cols8 6:warps8 7:warps16 8:split1_8 9:split1_16 10:warps8_8 11:warps8_16
     emit_mat("kReachBlocksQ8", reach["blocks_q8"])
     # bit i: moe_dp4a configuration i for fused gate|up ([arch_bucket][rows > 1][ggml_type])
     out.append(f"inline constexpr unsigned kReachMoeDp4a[{n_buckets}][2][{len(GGML_TYPES)}] = {{")

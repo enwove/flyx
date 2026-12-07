@@ -109,8 +109,33 @@ keys = 1024
 hb = 2
 """
 text, err = generate({"a": OWN + FLASH, "b": INHERITS})
-check(text and entries(text, "kFlashGqa") == ["{0, 24, 4, 256, 128, 1024, 2}"],
+check(text and entries(text, "kFlashGqa") == ["{0, 24, 4, 256, 128, 1024, 2, 1, 511}"],
       "a staged FP8 attention rule names one SKU and one shape", err)
+
+FLASH_RANGE = """
+[[flash_gqa]]
+fp8 = true
+nh = 24
+nkv = 4
+hd = 256
+rows = [1, 176]
+keys = 32832
+hb = 2
+[[flash_gqa]]
+fp8 = true
+nh = 24
+nkv = 4
+hd = 256
+rows = [177, 272]
+keys = 32832
+hb = 3
+"""
+text, err = generate({"a": OWN + FLASH_RANGE, "b": INHERITS})
+check(text and entries(text, "kFlashGqa") == [
+          "{0, 24, 4, 256, 0, 32832, 2, 1, 176}",
+          "{0, 24, 4, 256, 0, 32832, 3, 177, 272}",
+      ],
+      "grouped attention rules support measured row-count crossover ranges", err)
 
 PLACEMENT = """
 [[strata_placement]]

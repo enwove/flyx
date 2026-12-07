@@ -50,7 +50,7 @@ int main(int argc, char** argv) {
     check(api->startup_query_switches(bm, &sw) == 0, "startup_query_switches ok");
     flyx_device_info di{};
     if (api->probe) api->probe(&di);
-    const int expected_gdn_round_max = (di.sm_major >= 9) ? 8 : 0;
+    const int expected_gdn_round_max = (di.sm_major >= 9) ? 3 : 0;
     check(sw.gdn_round_max_rows == expected_gdn_round_max && sw.attn_decode_max_rows == FLYX_MAX_ROWS,
           "switch thresholds match backend kernel limits (gdn_round<=8 on SM90+, attn_decode<=FLYX_MAX_ROWS)");
     check(sw.gpu_l2_cache_bytes > 0, "startup_query_switches reports real GPU L2 cache size");
