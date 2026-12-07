@@ -41,7 +41,7 @@
 
 ## 最新消息
 
-- [2026/12] Inkling-2-Mini 支持 LoRA：Tinker 训练的全层适配器不合并直接运行，RTX PRO 6000 上解码达 141 tok/s（[PR](https://github.com/enwove/flyx/pull/249)）。
+- [2026/12] Inkling-2-Mini 支持 LoRA：Tinker 训练的全层适配器不合并直接运行，RTX 5090 上解码达 168 tok/s（[PR](https://github.com/enwove/flyx/pull/249)）。
 - [2026/12] 首日支持 Qwen4：Qwen4-35B-A3B 在 16 GB 的 RTX 5070 Ti 上写代码达 205–210 tok/s（[v0.3.1](https://github.com/enwove/flyx/releases/tag/v0.3.1)）。
 
 ## 核心特性

@@ -41,7 +41,7 @@
 
 ## À la une
 
-- [2026/12] LoRA pour Inkling-2-Mini : des adaptateurs entraînés avec Tinker sur toutes les couches, sans fusion, à 141 tok/s sur une RTX PRO 6000 ([PR](https://github.com/enwove/flyx/pull/249)).
+- [2026/12] LoRA pour Inkling-2-Mini : des adaptateurs entraînés avec Tinker sur toutes les couches, sans fusion, à 168 tok/s sur une RTX 5090 ([PR](https://github.com/enwove/flyx/pull/249)).
 - [2026/12] Prise en charge de Qwen4 dès le premier jour : Qwen4-35B-A3B écrit du code à 205–210 tok/s sur une RTX 5070 Ti de 16 Go ([v0.3.1](https://github.com/enwove/flyx/releases/tag/v0.3.1)).
 
 ## Fonctionnalités clés

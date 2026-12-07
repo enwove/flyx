@@ -41,7 +41,7 @@
 
 ## 뉴스
 
-- [2026/12] Inkling-2-Mini LoRA 지원: Tinker로 학습한 전체 레이어 어댑터를 병합 없이 실행하며, RTX PRO 6000에서 141 tok/s([PR](https://github.com/enwove/flyx/pull/249)).
+- [2026/12] Inkling-2-Mini LoRA 지원: Tinker로 학습한 전체 레이어 어댑터를 병합 없이 실행하며, RTX 5090에서 168 tok/s([PR](https://github.com/enwove/flyx/pull/249)).
 - [2026/12] Qwen4 출시 당일 지원: Qwen4-35B-A3B가 16 GB RTX 5070 Ti에서 코드를 205–210 tok/s로 생성합니다([v0.3.1](https://github.com/enwove/flyx/releases/tag/v0.3.1)).
 
 ## 주요 기능

@@ -41,7 +41,7 @@
 
 ## ニュース
 
-- [2026/12] Inkling-2-Mini が LoRA に対応：Tinker で学習した全層のアダプターをマージせずに実行し、RTX PRO 6000 で 141 tok/s（[PR](https://github.com/enwove/flyx/pull/249)）。
+- [2026/12] Inkling-2-Mini が LoRA に対応：Tinker で学習した全層のアダプターをマージせずに実行し、RTX 5090 で 168 tok/s（[PR](https://github.com/enwove/flyx/pull/249)）。
 - [2026/12] Qwen4 に公開初日から対応：Qwen4-35B-A3B は 16 GB の RTX 5070 Ti でコード生成 205–210 tok/s（[v0.3.1](https://github.com/enwove/flyx/releases/tag/v0.3.1)）。
 
 ## 主な特長
