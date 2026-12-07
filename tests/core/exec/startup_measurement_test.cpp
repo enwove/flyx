@@ -1280,6 +1280,42 @@ void test_backend_ladder_ignores_serving_boundary() {
   }
 }
 
+void test_cached_wide_rows_survive_width_shortfall() {
+  const auto baked = make_baked(2);
+  auto cands = make_candidates();
+  cands.resize(1);
+  const auto work = [](int l, const interfaces::LayerWorkInput& in) {
+    auto w = test_layer_work(l, in);
+    w->stages.resize(1);
+    return w;
+  };
+  auto scopes = exec::collect_scopes_to_measure(baked, cands, work, 4096, 32784, {}, {}, {}, false,
+                                                0, 0, {4096, 0, {1024, 2048, 4096}});
+  for (auto& ke : scopes.kernels) ke.rows = {1024, 2048, 4096};
+
+  int kernel_calls = 0;
+  auto ops = make_healthy_ops(&kernel_calls, nullptr, nullptr, nullptr);
+  ops.now_ms = [now = 0.0]() mutable { return ++now; };
+  plan::SpeedTable speed;
+  exec::StartupMeasurementReport cold_rep;
+  check(exec::run_startup_measurement(scopes, ops, {}, &speed, &cold_rep) && kernel_calls == 3,
+        "cached wide rows: cold calibration measures {1024, 2048, 4096}");
+
+  kernel_calls = 0;
+  ops.query_width_room = [](int width) -> std::optional<exec::StartupWidthRoom> {
+    return exec::StartupWidthRoom{width, uint64_t(width) * 1024, 3'500'000};
+  };
+  exec::StartupMeasurementOptions warm_opts;
+  warm_opts.allow_vram_skip_wide = true;
+  warm_opts.legal_widths = {1024, 2048, 4096};
+  warm_opts.committed_sequence_device_bytes = 2'000'000;  // leaves 1.5 MB -> 2048 & 4096 shortfall
+  exec::StartupMeasurementReport warm_rep;
+  const bool warm_ok = exec::run_startup_measurement(scopes, ops, warm_opts, &speed, &warm_rep);
+  check(warm_ok && kernel_calls == 0 && warm_rep.width_shortfalls.size() == 2,
+        "cached wide rows: cached 2048/4096 survive width_shortfalls under tight sequence memory (" +
+            warm_rep.refusal_reason + ")");
+}
+
 }  // namespace
 
 int main() {
@@ -1292,5 +1328,6 @@ int main() {
   test_non_grid_tail_and_exact_width_shortfall();
   test_probe_uses_exact_weight_storage_representative();
   test_backend_ladder_ignores_serving_boundary();
+  test_cached_wide_rows_survive_width_shortfall();
   return flyx::test::finish("startup_measurement_test");
 }

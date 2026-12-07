@@ -2758,13 +2758,25 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
     for (const auto& entry : scopes.kernels) {
       const auto& raw_rows = entry.rows.empty() ? scopes.rows : entry.rows;
       std::vector<int> active_rows;
-      for (int r : raw_rows) {
-        if (r <= row_cap && !width_skipped(r)) active_rows.push_back(r);
-      }
-      if (active_rows.empty()) continue;
       const auto& active_ctxs =
           entry.depends_on_context ? (entry.context_points.empty() ? scopes.context_points : entry.context_points)
                                    : std::vector<int>{0};
+      for (int r : raw_rows) {
+        if (r > row_cap) continue;
+        if (!width_skipped(r)) {
+          active_rows.push_back(r);
+          continue;
+        }
+        // Keep VRAM-skipped wide rows in verification when the loaded speed table
+        // already covers them, so wide cached curves are not rejected for <2 points.
+        const int probe_ctx = (!entry.depends_on_context || active_ctxs.empty()) ? 0 : active_ctxs.front();
+        const double exact_w = entry.max_work_for(r, probe_ctx);
+        const double w = exact_w > 0 ? exact_w : probe_work_coord(entry.scope, entry.depends_on_context, r, probe_ctx);
+        if (ts_batch.stage_ms(entry.scope, w, r, probe_ctx).ok) {
+          active_rows.push_back(r);
+        }
+      }
+      if (active_rows.empty()) continue;
       if (!entry.depends_on_context && active_rows.size() < 2) {
         report->ok = false;
         const std::string lbl = format_kernel_scope(entry.scope);

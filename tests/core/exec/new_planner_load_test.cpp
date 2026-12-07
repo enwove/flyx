@@ -5195,6 +5195,146 @@ void single_phase_dual_lane_ple_test() {
         "dual-lane PLE with std::nullopt lane refuses before open (" + unknown.refuse_reason + ")");
 }
 
+void target_kv_and_base_weights_residency_e2e() {
+  const std::filesystem::path tmp_dir =
+      std::filesystem::temp_directory_path() / "flyx-new-planner-kv-base-weights-e2e";
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+  std::filesystem::create_directories(tmp_dir, ec);
+  struct Cleanup {
+    std::filesystem::path dir;
+    ~Cleanup() {
+      std::error_code e;
+      std::filesystem::remove_all(dir, e);
+    }
+  } cleanup{tmp_dir};
+
+  const std::string model_path = (tmp_dir / "four_layer_dense.flyx").string();
+  check(flyx::testing::write_file(model_path, build_tiny_decoder_flyx(4)),
+        "KV+base weights: write 4-layer dense .flyx");
+
+  EngineOptions cpu_eo;
+  cpu_eo.backend = "cpu_ref";
+  std::unique_ptr<os::DynLib> cpu_lib;
+  const flyx_backend_api* cpu_api = nullptr;
+  flyx_device_info dev{};
+  std::string err;
+  check(open_backend(cpu_eo, &cpu_lib, &cpu_api, &dev, &err) && cpu_api,
+        "KV+base weights: open cpu_ref (" + err + ")");
+  if (!cpu_api) return;
+
+  register_builtin_backend("test-kv-base-delegate", delegated_entry);
+  ScopedEnv on_guard(env::kUseNewPlanner, "1");
+  os::HostMemory fixed_hm{};
+  fixed_hm.total = fixed_hm.host_total = 32ull << 30;
+  fixed_hm.available = fixed_hm.host_available = 16ull << 30;
+  os::ScopedHostMemoryForTest hm_guard([fixed_hm] { return fixed_hm; });
+
+  reset_delegated(cpu_api);
+  g_del.gpu_mode = true;
+  constexpr uint64_t mib = 1ull << 20;
+  constexpr uint64_t layer_b = 256ull * mib;
+  constexpr uint64_t base_w = 512ull * mib;
+  constexpr uint64_t ring_b = 256ull * mib;
+  constexpr uint64_t non_kv_sess = 512ull * mib;
+  constexpr uint64_t kv_per_pos = 4ull * mib;  // 128 * 4 MiB = 512 MiB KV
+  g_del.mem_total = 4096ull * mib;
+  // Leave 2304 MiB free: full 4/4 (1536 weights + 1024 seq + 16 ws = 2576 MiB) does NOT fit,
+  // while spilling dense layers (+256 MiB ring) fits cleanly at <=2/4 layers.
+  g_del.mem_used = g_del.mem_total - (2304ull * mib);
+  g_del.dense_layer_bytes = {layer_b, layer_b, layer_b, layer_b};
+  g_del.post_open_workspace = 16ull * mib;
+  g_del.api.estimate_load = [](const flyx_model_desc*, const flyx_open_options* oo, uint64_t, uint64_t,
+                               flyx_load_estimate* out) {
+    *out = {};
+    const int gl = flyx_decode_cap(oo->gpu_layers_plus_one);
+    const uint64_t ring = (gl < 4) ? ring_b : 0;
+    out->weights_bytes = base_w + ring + uint64_t(gl) * layer_b;
+    out->offload_pinned_bytes = uint64_t(4 - gl) * layer_b;
+    out->session_bytes = non_kv_sess;
+    out->target_kv_bytes_per_position = kv_per_pos;
+    out->prefill_fixed_bytes = 16ull * mib;
+    out->min_runtime_bytes = 16ull * mib;
+    return 0;
+  };
+  g_del.api.estimate_load_layout = [](const flyx_model_desc* desc, const flyx_open_layout_options* layout,
+                                      uint64_t free_vram, uint64_t total_vram, flyx_load_estimate* out,
+                                      flyx_dense_stream_estimate* dense) {
+    const int rc = g_del.api.estimate_load(desc, &layout->open, free_vram, total_vram, out);
+    if (dense) {
+      *dense = {};
+      dense->pinned_weight_bytes = out->offload_pinned_bytes;
+      dense->pinned_staging_bytes = (flyx_decode_cap(layout->open.gpu_layers_plus_one) < 4) ? ring_b : 0;
+    }
+    return rc;
+  };
+  g_del.api.open_layout = [](const flyx_model_desc* desc, const flyx_open_layout_options* layout, flyx_bmodel** out) {
+    flyx_load_estimate est{};
+    if (g_del.api.estimate_load_layout(desc, layout, 0, 0, &est, nullptr) != 0) return -1;
+    g_del.post_open_weights = est.weights_bytes;
+    const uint64_t max_ctx = uint64_t(std::max(1, layout->open.max_ctx));
+    g_del.post_open_seq_device = non_kv_sess + max_ctx * kv_per_pos;
+    return g_del.api.open(desc, &layout->open, out);
+  };
+  g_del.api.opened_expert_split = [](flyx_bmodel*, int32_t*, uint32_t) -> int { return 0; };
+  g_del.api.open_layout_with_pinned_room = [](const flyx_model_desc* desc, const flyx_open_layout_options* layout,
+                                              uint64_t, flyx_bmodel** out) {
+    return g_del.api.open_layout(desc, layout, out);
+  };
+  g_del.api.free_pinned_ram_bytes = [](uint64_t* out) {
+    *out = 16ull << 30;
+    return 0;
+  };
+  g_del.api.estimate_load_layout_with_pinned_room = [](const flyx_model_desc* desc,
+                                                       const flyx_open_layout_options* layout, uint64_t free_vram,
+                                                       uint64_t total_vram, uint64_t, flyx_load_estimate* out,
+                                                       flyx_dense_stream_estimate* dense) {
+    return g_del.api.estimate_load_layout(desc, layout, free_vram, total_vram, out, dense);
+  };
+
+  const std::vector<std::pair<std::string, std::string>> stage_kernels = {
+      {"attn_qkv", "cpu_ref"}, {"attn_gpu", "cpu_ref"}, {"attn_o", "cpu_ref"},
+      {"kv_writeback", "cpu_ref"}, {"ffn", "cpu_ref"},
+  };
+  plan::SpeedTable speed = build_real_model_speed_table(model_path, 4, 64, 128, stage_kernels, /*gpu_layers=*/0);
+  clear_h2d_series(speed);
+  add_transfer_points(speed, interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pinned,
+                      {{4096.0, 4096.0 / 0.1},
+                       {256.0 * mib, (256.0 * mib) / 8.0},
+                       {512.0 * mib, (512.0 * mib) / 16.0}});
+
+  EngineOptions eo;
+  eo.backend = "test-kv-base-delegate";
+  eo.max_ctx = eo.kv_gpu = 128;
+  eo.ctx_given = true;
+  eo.speculative = false;
+  eo.prefill_chunk = 64;
+  eo.ram_reserve = eo.vram_reserve = 0;
+  eo.gpu_layers = -1;
+  eo.plan_trace_path = (tmp_dir / "kv_base.jsonl").string();
+
+  Engine e;
+  e.set_speed_table_for_test(speed, stage_kernels);
+  err.clear();
+  const bool ok = e.load(model_path, eo, &err);
+  check(ok && g_del.open_calls == 1 && g_del.observed_gpu_layers > 0 && g_del.observed_gpu_layers < 4,
+        "KV+base weights: spills dense layers (<4) cleanly before open, got gl=" +
+            std::to_string(g_del.observed_gpu_layers) + " (" + err + ")");
+  bool saw_decode_layout = false;
+  std::ifstream trace(eo.plan_trace_path);
+  for (std::string line; std::getline(trace, line);) {
+    const auto rec = nlohmann::json::parse(line);
+    if (rec.value("type", "") != "decode_layout") continue;
+    saw_decode_layout = true;
+    check(rec.at("ok").get<bool>() &&
+              rec.at("committed_state_bytes").get<uint64_t>() >= base_w + non_kv_sess &&
+              g_del.post_open_weights == base_w + ring_b + uint64_t(g_del.observed_gpu_layers) * layer_b,
+          "KV+base weights: decode_layout trace includes base_device_weights + non_kv_session and open includes ring (" +
+              line + ")");
+  }
+  check(saw_decode_layout, "KV+base weights: decode_layout recorded in trace");
+}
+
 }  // namespace
 
 int main() {
@@ -5234,5 +5374,6 @@ int main() {
   backlog1_zero_alloc_persisted_table_lookup();
   default_off_parity();
   single_phase_dual_lane_ple_test();
+  target_kv_and_base_weights_residency_e2e();
   return flyx::test::finish("new_planner_load_test");
 }
