@@ -3,6 +3,7 @@
 // snapshots in host memory.
 #include "backends/cuda/runtime/checked_size.h"
 #include <algorithm>
+#include <bit>
 #include <condition_variable>
 #include <cstddef>
 #include <cstring>
@@ -273,7 +274,8 @@ void poll_event(cudaEvent_t e, double first_sleep_us) {
 void wait_round(flyx_seq* s, cudaEvent_t e) {
   const WaitMode w = s->m->opt.wait;
   const auto t0 = std::chrono::steady_clock::now();
-  if (w == WaitMode::spin || (w == WaitMode::automatic && s->round_wait_us < kSpinBelowUs))
+  if (w == WaitMode::spin ||
+      (w == WaitMode::automatic && (s->m->startup_cold_probes || s->round_wait_us < kSpinBelowUs)))
     CK(cudaEventSynchronize(e));
   else
     poll_event(e, std::min(0.75 * s->round_wait_us - 200.0, 4000.0));
@@ -2280,7 +2282,14 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
         it->second.split->launch(ps);
         copy_ring(s);
       } else {
-        CK(cudaGraphLaunch(it->second.exec, s->st));
+        if (s->startup_graph_submit_ms) {
+          const auto start = std::chrono::steady_clock::now();
+          CK(cudaGraphLaunch(it->second.exec, s->st));
+          *s->startup_graph_submit_ms = std::chrono::duration<double, std::milli>(
+              std::chrono::steady_clock::now() - start).count();
+        } else {
+          CK(cudaGraphLaunch(it->second.exec, s->st));
+        }
       }
       it->second.used = s->seq_no + 1;
       ++s->graph_stats.from_graph;
@@ -2303,6 +2312,168 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
 int launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   if (const int rc = validate_round(p, s, g)) return rc;
   return submit_round(p, s, g);
+}
+
+int startup_measure_pass_work(flyx_bmodel* m, const flyx_startup_stage_req& req,
+                              flyx_startup_stages_result& out) {
+  out = {};
+  return guarded([&] {
+    if (req.force_round == FLYX_STARTUP_PASS_PLACEMENT) {
+      if (req.block_index < 0 || size_t(req.block_index) >= m->blocks.size())
+        return fail("startup pass placement: missing embedding block");
+      const auto* embed = std::get_if<EmbedBlock>(&m->blocks[size_t(req.block_index)]);
+      if (!embed) return fail("startup pass placement: unexpected block kind");
+      m->startup_cold_probes = true;
+      out.ok = 1;
+      out.block_min_ms = embed->host ? 0 : 1;
+      out.block_max_ms = 1;
+      return 0;
+    }
+    if (req.force_round == FLYX_STARTUP_WIDTH_ROOM) {
+      m->startup_cold_probes = true;
+      const auto [required, available] = startup_prefill_room(m, req.rows);
+      // WIDTH_ROOM returns byte counts in the storage the timing fields use.
+      out.block_min_ms = std::bit_cast<double>(required);
+      out.block_max_ms = std::bit_cast<double>(available);
+      out.ok = 1;
+      return 0;
+    }
+    m->startup_cold_probes = true;
+    const int repeats = std::max(3, req.repeats);
+    const bool dispatch = req.force_round == FLYX_STARTUP_ROUND_DISPATCH;
+    const bool round = dispatch || req.force_round == FLYX_STARTUP_ROUND_TAIL ||
+                       (req.force_round == FLYX_STARTUP_PASS_EMBED && req.context_pos != 0);
+    const int cap = std::max(round ? req.rows + FLYX_MAX_ROWS : FLYX_MAX_ROWS, repeats + 64);
+    const flyx_seq_layout layout{cap, cap, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
+    flyx_seq* raw = nullptr;
+    if (const int rc = seq_new_in(m, &layout, &raw); rc != 0) return rc;
+    std::unique_ptr<flyx_seq, decltype(&seq_free)> seq(raw, seq_free);
+    flyx_seq* s = seq.get();
+    flyx_gen_params sample{};
+    auto add_sample = [&](int i, const char* id, double ms, int rep) {
+      auto& dst = out.stages[i];
+      if (rep == 0) {
+        std::snprintf(dst.stage_id, sizeof(dst.stage_id), "%s", id);
+        dst.min_ms = dst.max_ms = ms;
+      } else {
+        dst.min_ms = std::min(dst.min_ms, ms);
+        dst.max_ms = std::max(dst.max_ms, ms);
+      }
+      ++dst.sample_count;
+      out.n_stages = std::max(out.n_stages, i + 1);
+    };
+    if (dispatch) {
+      flyx_plan* plain = nullptr;
+      {
+        std::lock_guard lock(m->graph_mu);
+        for (const auto& [p, graphs] : m->round_graphs) {
+          if (p && p->phase == FLYX_PHASE_ROUND && p->width == 0 && !p->tree) {
+            plain = const_cast<flyx_plan*>(p);
+            break;
+          }
+        }
+      }
+      if (!plain) return fail("startup pass probe: no plain round plan");
+      using Clock = std::chrono::steady_clock;
+      const auto warm_end = Clock::now() + std::chrono::milliseconds(200);
+      for (int i = -32; i < repeats; ++i) {
+        flyx_round_result token{};
+        double submit_ms = -1;
+        s->startup_graph_submit_ms = &submit_ms;
+        const int rc = launch(plain, s, &sample);
+        s->startup_graph_submit_ms = nullptr;
+        if (rc != 0) return rc;
+        if (submit_ms < 0) return fail("startup pass probe: plain round graph did not replay");
+        if (i < 0) {
+          if (const int status = read_result(s, &token); status != 0) return status;
+          if (Clock::now() >= warm_end) i = -1;
+          continue;
+        }
+        // The kernels finish outside the host timing interval. Time the actual
+        // result read on its completed event, including synchronization and publication to the caller.
+        CK(cudaEventSynchronize(s->ev[s->seq_no % kRing]));
+        const auto begin = Clock::now();
+        if (const int status = read_result(s, &token); status != 0) return status;
+        const double read_ms = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+        add_sample(0, "dispatch", submit_ms + read_ms, i);
+      }
+    } else {
+      if (req.block_index < 0 || size_t(req.block_index) >= m->blocks.size() || req.rows <= 0)
+        return fail("startup pass probe: invalid block or rows");
+      const Block& block = m->blocks[size_t(req.block_index)];
+      const bool embed = req.force_round == FLYX_STARTUP_PASS_EMBED;
+      if (embed ? !std::holds_alternative<EmbedBlock>(block) : !std::holds_alternative<HeadBlock>(block))
+        return fail("startup pass probe: unexpected block kind");
+      RowBufs prefill_rows{};
+      RowBufs wide_round_rows{};
+      if (req.rows > 1 && (round || !embed)) wide_round_rows = alloc_probe_round_rows(m, req.rows, s);
+      if (embed && !round) {
+        // A standalone embedding reads tokens and writes residual rows. It
+        // needs no layer scratch or changes to the serving prefill workspace.
+        prefill_rows.tokens = s->alloc<int>(size_t(req.rows));
+        prefill_rows.x = s->alloc<float>(size_t(req.rows) * m->hidden);
+        prefill_rows.h = s->alloc<float>(size_t(req.rows) * m->hidden);
+        const auto& emb = std::get<EmbedBlock>(block);
+        std::vector<int> tokens(size_t(req.rows));
+        for (int r = 0; r < req.rows; ++r) tokens[size_t(r)] = r % emb.vocab;
+        CK(cudaMemcpyAsync(prefill_rows.tokens, tokens.data(), tokens.size() * sizeof(int),
+                           cudaMemcpyHostToDevice, s->st));
+        CK(cudaStreamSynchronize(s->st));
+      }
+      flyx_plan plan{};
+      plan.m = m;
+      plan.phase = round ? FLYX_PHASE_ROUND : FLYX_PHASE_PREFILL;
+      plan.width = round ? req.rows - 1 : 0;
+      const bool last_only = !round && req.rows == 1;
+      Pass pass{&plan, s, req.rows, round, last_only, !embed && certified(s, &sample)};
+      RowBufs* buffers = embed && !round ? &prefill_rows : (req.rows > 1 ? &wide_round_rows : nullptr);
+      pass.v = rows_of(s, buffers);
+      pass.v.L.round_rows = round;
+      const bool host_embed = embed && std::get<EmbedBlock>(block).host;
+      set_gen(s, &sample);
+      struct Markers {
+        std::array<cudaEvent_t, 7> events{};
+        std::array<const char*, 7> names{};
+        size_t used = 0;
+        ~Markers() { for (auto e : events) if (e) cudaEventDestroy(e); }
+        static void mark(void* ctx, const char* name, cudaStream_t st) {
+          auto& self = *static_cast<Markers*>(ctx);
+          self.names.at(self.used) = name;
+          CK(cudaEventRecord(self.events.at(self.used++), st));
+        }
+      } markers;
+      for (auto& event : markers.events) CK(create_event_flags(&event, cudaEventDefault));
+      pass.stage_probe = {&Markers::mark, &markers};
+      const auto mark = [&](const char* name) { probe_stage(pass, name, s->st); };
+      const auto run = [&] {
+        if (embed) mark(host_embed ? "embed_host" : "embed_device");
+        run_node(pass, {FLYX_NODE_RUN, req.block_index, last_only ? 1 : 0, 0}, &block);
+        if (!embed) {
+          mark(round ? "accept" : "prefill_finish");
+          if (round) run_node(pass, {FLYX_NODE_ACCEPT, -1, 0, 0}, nullptr);
+          else prefill_done(s->P, req.rows, pass.v.b.choice, 1, s->ring_dev, s->G, s->reply, s->st);
+          mark("ring_publish");
+          copy_ring(s, round);
+        }
+        mark("end");
+      };
+      for (int rep = -1; rep < repeats; ++rep) {
+        markers.used = 0;
+        set_params(s, 0, 0, 0);
+        run();
+        CK(cudaEventSynchronize(markers.events[markers.used - 1]));
+        if (rep < 0) continue;
+        for (size_t j = 1; j < markers.used; ++j) {
+          float ms = 0;
+          CK(cudaEventElapsedTime(&ms, markers.events[j - 1], markers.events[j]));
+          add_sample(int(j - 1), markers.names[j - 1], ms, rep);
+        }
+      }
+    }
+    out.sample_count = repeats;
+    out.ok = 1;
+    return 0;
+  });
 }
 
 // ---- rounds of several sequences ---------------------------------------------------------------------

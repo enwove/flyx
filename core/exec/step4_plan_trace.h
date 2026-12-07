@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "core/exec/plan_runtime.h"
+#include "core/exec/startup_measurement.h"
 #include "core/plan/offload_plan.h"
 #include "core/plan/plan_prices.h"
 #include "core/plan/plan_trace.h"
@@ -35,6 +36,8 @@ struct StartupTraceRecord {
   std::string cache_key;
   int scopes_measured = 0;
   std::vector<std::string> scopes_skipped_for_vram;
+  std::vector<StartupWidthRoom> width_shortfalls;
+  std::vector<StartupMidpoint> midpoints;
 };
 
 struct LoadCapabilityTraceRecord {
@@ -142,6 +145,8 @@ struct UnitTraceRecord {
   double priced_total_ms = 0.0;
   double priced_noise_ms = 0.0;
   std::vector<double> priced_pass_ms_list;
+  double priced_layer_body_ms = 0;
+  std::vector<std::pair<std::string, double>> priced_boundary_stages;
 
   int exposed_transfers = 0;
   int hidden_transfers = 0;

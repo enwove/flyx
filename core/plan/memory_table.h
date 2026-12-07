@@ -82,7 +82,7 @@ struct MemoryEntry {
   // ple_part is a PLE lookup table (rows read by token id, no matmul);
   // vision_part is the vision encoder model part (weights computed with
   // matmuls, runs at prefill when an image is present).
-  enum class Kind { moe_expert, whole_layer, mtp_layer, drafter_part, kv_part, ple_part, vision_part };
+  enum class Kind { moe_expert, whole_layer, mtp_layer, drafter_part, kv_part, ple_part, vision_part, pass_weight };
   Kind kind = Kind::moe_expert;
   bool borrowable = true;   // prefill may temporarily borrow resident experts; KV never
   int layer_group = 0;      // (n_experts, top_k) group from the backend plan
@@ -651,6 +651,9 @@ class MemoryTable {
                          std::string* refuse_reason) const;
   // Pure matrix inspection for L1/core/exec (no backend calls).
   const std::vector<MemoryEntry>& entries() const { return entries_; }
+  // The observed target aggregate already includes these weights. Record
+  // their actual placement without adding another charge.
+  void record_pass_weight(int block, uint64_t bytes, MemoryLocation location);
   int target_layer_count() const;
   // Current quote ledger epoch on this table (live, never cached by callers).
   uint64_t current_quote_version() const { return epoch_; }

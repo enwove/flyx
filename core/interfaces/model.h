@@ -113,6 +113,7 @@ class Model {
   // routing data. Optional so existing stub models keep compiling; each real
   // model class implements it next to its layer kind's code in models/.
   virtual LayerWork layer_work(const LayerWorkInput&) const { return {}; }
+  virtual ModelPassLayers pass_layers() const { return {}; }
   // Zero-alloc in-place variant reusing `out` (and optional `stage_pool` for
   // preserving per-stage vector capacities). Returns false if not overridden.
   virtual bool layer_work_into(const LayerWorkInput&, LayerWork&, std::vector<WorkStage>* /*stage_pool*/ = nullptr) const {

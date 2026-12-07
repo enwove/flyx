@@ -1718,6 +1718,17 @@ typedef struct {
   int32_t bypass_cold_cpu; /* 1: compute GPU experts only; 2: measure moe_merge kernel alone */
 } flyx_startup_stage_req;
 
+/* Additional ABI-90 startup requests use negative force_round, keeping the
+ * request/result layouts and function table unchanged. */
+enum {
+  FLYX_STARTUP_PASS_EMBED = -1,
+  FLYX_STARTUP_PREFILL_TAIL = -2,
+  FLYX_STARTUP_ROUND_TAIL = -3,
+  FLYX_STARTUP_ROUND_DISPATCH = -4,
+  FLYX_STARTUP_WIDTH_ROOM = -5,
+  FLYX_STARTUP_PASS_PLACEMENT = -6
+};
+
 typedef struct {
   int32_t ok;
   int32_t vram_skipped;

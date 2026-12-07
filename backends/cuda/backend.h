@@ -1065,6 +1065,7 @@ struct flyx_bmodel : ModelAllocations {
   // The rows the shared prefill buffers hold: the widest prefill plan alive (prefill_plans).  A wider plan replaces
   // them; with VMM (prefill_slab) a narrower one replaces them too once no wider plan is alive (ensure_prefill_rows).
   int prefill_rows = 0;
+  bool startup_cold_probes = false;  // enabled by the measured pass planner
   std::multiset<int> prefill_plans;  // the rows of every prefill plan alive (lower, plan_free; under prefill_mu)
   int prefill_align = 1;  // gdn_chunk_align() when every GDN block takes the chunked prefill recurrence
   int res16 = -1;         // residual16(): whether the model's prefill passes may keep the residual in bf16 (-1: unknown)
@@ -1587,6 +1588,7 @@ struct flyx_seq {
   // position reads ([pos - window + 1, pos)).  A rewind to before it is outside the rollback window.
   int rewind_floor() const;
   double round_wait_us = 0;            // moving average of the waits for round results
+  double* startup_graph_submit_ms = nullptr;  // only set on the startup probe's private sequence
   cudaEvent_t idle_ev = nullptr;       // recorded to wait for the stream without spinning
   cudaEvent_t ready_ev = nullptr;      // everything queued on the stream: a batch round waits for it (launch_batch)
   struct Meta {  // per round slot: the committed rows of the round that started from it
@@ -2191,6 +2193,8 @@ const RegionImpl* resolve(const flyx_bmodel* m, const flyx_node& n, const Block*
 extern const RegionImpl kGeneric;  // every node's generic implementation
 std::string node_name(const flyx_node& n, const Block* b);
 void forward(const Pass& ps, int copy_prefix = 0);
+int startup_measure_pass_work(flyx_bmodel*, const flyx_startup_stage_req&, flyx_startup_stages_result&);
+std::pair<uint64_t, uint64_t> startup_prefill_room(flyx_bmodel* m, int rows);
 void forward_target(const Pass& ps, int copy_prefix = 0);
 void draft_step_range(const Pass& ps, int start, int end);
 bool sequential_draft(const flyx_plan* p);

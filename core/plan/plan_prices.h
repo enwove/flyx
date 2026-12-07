@@ -436,6 +436,7 @@ struct SeriesTrace {
     double min_ms = 0;
     double max_ms = 0;
     int sample_count = 0;
+    int sm_clock_mhz = -1;
     bool operator==(const Point&) const = default;
   };
   std::vector<Point> points;

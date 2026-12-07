@@ -40,7 +40,7 @@ void overlay_l2_layer_bytes(const OffloadPlan& plan, const BakedState& baked, in
               else in->cold_expert_indices.push_back(e);
             }
             const bool layer_off_device =
-                size_t(layer) < baked.residency.size() ? !baked.residency[size_t(layer)].dense_on_device : true;
+                !baked.residency_for(layer).dense_on_device;
             in->stream_weights = layer_off_device || resident < experts;
           }
         }
@@ -81,11 +81,16 @@ void overlay_l2_layer_bytes(const OffloadPlan& plan, const BakedState& baked, in
     in->disk_read_bytes = st.disk_read_bytes;
     return;
   }
-  const int n_res = int(baked.residency.size());
-  const LayerResidency res = (layer >= 0 && layer < n_res) ? baked.residency[size_t(layer)] : LayerResidency{};
+  const LayerResidency res = baked.residency_for(layer);
   if (res.dense_on_device && st.experts > 0) {
     in->weight_upload_bytes = 0.0;
   }
+}
+
+void set_output_shape(interfaces::ExecutionShape& out, const PassShape& shape, bool emit_last) {
+  out.decode_round = shape.phase == WorkPhase::decode;
+  out.all_logits = shape.all_logits;
+  out.logits_rows = (out.decode_round || shape.all_logits) ? shape.rows : (emit_last ? 1 : 0);
 }
 
 bool copy_fused_requests(const BakedState& baked, int layer, const PassShape& shape,
@@ -423,7 +428,7 @@ void PassPricer::collect_branch_points(const OffloadPlan& plan, const QuotedCand
                                        int64_t ctx_max, std::vector<int>& row_edges,
                                        std::vector<int64_t>& ctx_edges) const {
   if (!branch_points_fn_ || !baked_) return;
-  const int layers = int(baked_->residency.size());
+  const int layers = baked_->layer_count();
   for (int l = 0; l < layers; ++l) {
     const interfaces::LayerPlacementInput input = resolved_layer_input(plan, l, quote);
     const interfaces::LayerWorkBranchPoints bp = branch_points_fn_(l, input, rows_max, ctx_max);
@@ -440,7 +445,7 @@ bool PassPricer::build_single_pass_work(const OffloadPlan& plan, const PassShape
                                         const QuotedCandidate* quote,
                                         std::vector<interfaces::LayerWork>& out_layers,
                                         std::vector<interfaces::WorkStage>* stage_pool, std::string* err) const {
-  const int layers = int(baked_->residency.size());
+  const int layers = baked_->layer_count();
   if (layers <= 0 || (!layer_work_ && !layer_work_into_)) {
     if (err) *err = "unmeasured scope: no layer residency or layer work source";
     return false;
@@ -471,6 +476,8 @@ bool PassPricer::build_single_pass_work(const OffloadPlan& plan, const PassShape
     }
     interfaces::LayerWorkInput in;
     in.layer_index = l;
+    in.kind = st.kind;
+    set_output_shape(in.shape, shape, shape.emit_head);
     in.placement = std::move(input);
     in.shape.rows = shape.rows;
     in.shape.context_pos = shape.context_pos;
@@ -510,7 +517,9 @@ bool PassPricer::build_passes_work(const OffloadPlan& plan, std::span<const Pass
   }
   out.resize(passes.size());
   for (size_t pi = 0; pi < passes.size(); ++pi) {
-    if (!build_single_pass_work(plan, passes[pi], quote, out[pi], nullptr, err)) return false;
+    auto shape = passes[pi];
+    shape.emit_head = shape.emit_head && pi + 1 == passes.size();
+    if (!build_single_pass_work(plan, shape, quote, out[pi], nullptr, err)) return false;
   }
   return true;
 }
@@ -719,7 +728,7 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
     out.missing = "unmeasured scope: no passes to price";
     return out;
   }
-  const int layers = int(baked_->residency.size());
+  const int layers = baked_->layer_count();
   if (layers <= 0) {
     out.missing = "unmeasured scope: baked state holds no layer residency";
     return out;
@@ -782,7 +791,10 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
     }
     // Reuse sc.work_input without copying 256-expert index vectors on the scalar pricing path.
     sc.work_input.layer_index = l;
+    sc.work_input.kind = st.kind;
+    set_output_shape(sc.work_input.shape, shape, shape.emit_head && &shape == &passes.back());
     {
+      sc.work_input.placement.dense_on_device = input_ptr->dense_on_device;
       sc.work_input.placement.gpu_kv_positions = input_ptr->gpu_kv_positions;
       sc.work_input.placement.cpu_kv_begin = input_ptr->cpu_kv_begin;
       sc.work_input.placement.cpu_kv_end = input_ptr->cpu_kv_end;
@@ -1702,7 +1714,7 @@ PassAffineProbe PassPricer::probe_single_pass_affine(
     out.fail_reason = residency_validation_err_.empty() ? "invalid expert residency" : residency_validation_err_;
     return out;
   }
-  const int layers = int(baked_->residency.size());
+  const int layers = baked_->layer_count();
   if (layers <= 0 || (!layer_work_ && !layer_work_into_)) {
     out.fail_reason = "unmeasured scope: no layer residency or layer work source";
     return out;
@@ -1741,6 +1753,8 @@ PassAffineProbe PassPricer::probe_single_pass_affine(
         (l >= 0 && size_t(l) < baked_->layer_static.size()) ? baked_->layer_static[size_t(l)] : LayerStatic{};
     const int experts = std::max(0, st.experts);
     sc.work_input.layer_index = l;
+    sc.work_input.kind = st.kind;
+    set_output_shape(sc.work_input.shape, shape, shape.emit_head);
     sc.work_input.placement = input;
     sc.work_input.shape.rows = shape.rows;
     sc.work_input.shape.context_pos = shape.context_pos;
@@ -1835,12 +1849,14 @@ std::vector<SeriesTraceEntry> PassPricer::series_traces() const {
     SeriesTraceEntry st;
     st.scope = (ls.kernel.empty() ? std::string("<transfer>") : ls.kernel) + "/" + device_name(ls.device) +
                "/t" + std::to_string(ls.cpu_threads);
+    if (ls.dims.weight_storage_block >= 0)
+      st.scope += "/block=" + std::to_string(ls.dims.weight_storage_block);
     st.axis = ls.varies == MeasurementSeries::Varies::rows
                   ? "rows"
                   : (ls.varies == MeasurementSeries::Varies::context_length ? "context_length" : "bytes");
     for (const auto& p : ls.points) {
       const double work = ls.varies == MeasurementSeries::Varies::bytes ? (p.bytes > 0 ? p.bytes : p.work) : p.work;
-      st.points.push_back(SeriesTraceEntry::Point{work, p.min_ms, p.max_ms, p.sample_count});
+      st.points.push_back(SeriesTraceEntry::Point{work, p.min_ms, p.max_ms, p.sample_count, p.sm_clock_mhz});
     }
     out.push_back(std::move(st));
   }

@@ -358,7 +358,8 @@ PlanPricesManager::PickUnitResult PlanPricesManager::lookup_unit(const plan::Wor
 }
 
 PlanPricesManager::PickUnitResult PlanPricesManager::lookup_unit(const plan::WorkKey& key,
-                                                                 plan::PickScratch& scratch) const noexcept {
+                                                                 plan::PickScratch& scratch,
+                                                                 bool decode_round) const noexcept {
   const auto t0 = std::chrono::steady_clock::now();
   PickUnitResult out;
   out.snapshot = snapshot_.load(std::memory_order_acquire);
@@ -368,7 +369,14 @@ PlanPricesManager::PickUnitResult PlanPricesManager::lookup_unit(const plan::Wor
   if (!out.prices || !out.prices->valid) {
     out.picked = plan::PickedPlan{nullptr, plan::NoPlanReason::no_table};
   } else {
-    out.picked = plan::pick_offload_plan(*out.prices, key, scratch);
+    if (decode_round) {
+      plan::SplitInput input;
+      input.rules = out.prices->baked.split_rules;
+      input.decode_round = true;
+      out.picked = plan::pick_offload_plan(*out.prices, key, input, scratch);
+    } else {
+      out.picked = plan::pick_offload_plan(*out.prices, key, scratch);
+    }
   }
   const auto t1 = std::chrono::steady_clock::now();
   out.lookup_ns = std::chrono::duration<double, std::nano>(t1 - t0).count();

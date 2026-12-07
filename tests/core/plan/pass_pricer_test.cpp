@@ -131,6 +131,54 @@ plan::OffloadPlan plan(int experts, int width) {
   return p;
 }
 
+void pass_layers_price_each_embedding_and_only_the_final_head() {
+  auto state = baked(0, 0, 0);
+  state.residency.insert(state.residency.begin(), {true, 0, 0});
+  state.layer_static.insert(state.layer_static.begin(), plan::LayerStatic{});
+  state.layer_static.front().kind = interfaces::LayerKind::embed;
+  plan::LayerStatic head;
+  head.kind = interfaces::LayerKind::head;
+  head.shared_residency_layer = 0;
+  state.layer_static.push_back(head);
+  check(state.residency.size() == 2 && state.layer_count() == 3 && state.residency_for(2).dense_on_device,
+        "two uses of a tied table share one placement");
+  const auto work = [](int layer, const interfaces::LayerWorkInput& in) {
+    auto w = fake_dense(layer, in);
+    if (in.kind == interfaces::LayerKind::transformer) return w;
+    const bool embed = in.kind == interfaces::LayerKind::embed;
+    const int rows = embed ? in.shape.rows : in.shape.logits_rows;
+    w->stages.clear();
+    if (rows <= 0) return w;
+    interfaces::WorkStage s;
+    s.kernel = s.stage_id = embed ? "test_embed" : "test_head";
+    s.measurement_rows = rows;
+    s.flops = rows;
+    s.waits_for_prev_layer_gpu = true;
+    w->stages.push_back(s);
+    return w;
+  };
+  auto speed = priced_speed();
+  for (const auto* name : {"test_embed", "test_head"}) {
+    plan::MeasurementSeries series;
+    series.kernel = name;
+    series.context_independent = true;
+    series.points.push_back({1, 0, 0, 1, 1.0, 1.0, 3});
+    series.points.push_back({2, 0, 0, 2, 2.0, 2.0, 3});
+    check(plan::insert_measurement_series(speed, series, nullptr), "measured pass layer inserted");
+  }
+  plan::PassPricer pricer(state, speed, plan::BatchKind::single, work, 1);
+  const plan::PassShape prefill[] = {{0, 2}, {2, 2}};
+  const auto prompt = pricer.passes_time(plan(0, 2), prefill);
+  check(prompt.ok && prompt.proven && near(prompt.ms, 0.4 + 4.0 + 1.0),
+        "each prefill embeds and only the final row runs the head");
+  const auto inner = pricer.pass_time(plan(0, 2), {0, 2, plan::WorkPhase::prefill, 0, {}, false});
+  check(inner.ok && near(inner.ms, 2.2), "internal prefill pass excludes the head");
+  const auto all = pricer.pass_time(plan(0, 2), {0, 2, plan::WorkPhase::prefill, 0, {}, false, true});
+  check(all.ok && near(all.ms, 4.2), "all-logits prefill prices all rows");
+  const auto round = pricer.pass_time(plan(0, 2), {0, 2, plan::WorkPhase::decode});
+  check(round.ok && near(round.ms, 4.2), "decode prices the head over all verification rows");
+}
+
 void dense_pass_prices() {
   plan::BakedState b = baked(0, 0, 0);
   plan::PassPricer pricer(b, priced_speed(), plan::BatchKind::single, fake_dense, 1);
@@ -2381,6 +2429,7 @@ void cached_layout_mixed_precision_embed_head_and_moe() {
 
 int main() {
   dense_pass_prices();
+  pass_layers_price_each_embedding_and_only_the_final_head();
   expert_bound_flows_into_price();
   buffer_and_order();
   hot_resident_and_l2_overlay();

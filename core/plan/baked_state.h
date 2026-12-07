@@ -4,6 +4,7 @@
 // table rebuilds. Pure plain data; core/exec fills it, core/plan only reads it.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -53,6 +54,11 @@ struct LayerStatic {
   int cold_backing_pages = 0;
   int stage_min_rows = 0;                    // >0: rows threshold switching mapped path to staged_projection_hold
   bool has_head_last_only = false;
+  interfaces::LayerKind kind = interfaces::LayerKind::transformer;
+  // Apply the layer's own placement even when the weight is host-mapped,
+  // without scheduling a whole-weight layer upload.
+  bool direct_weight_access = false;
+  int shared_residency_layer = -1;  // two uses of the same weight table share one residency
   bool operator==(const LayerStatic&) const = default;
 };
 
@@ -122,6 +128,18 @@ struct BakedState {
   // edge identity on both outward and return L2 quotes).
   std::optional<std::string> start_candidate_id;
   std::optional<std::string> end_candidate_id;
+
+  int layer_count() const {
+    size_t count = residency.size();
+    while (count < layer_static.size() && layer_static[count].shared_residency_layer >= 0) ++count;
+    return int(count);
+  }
+
+  LayerResidency residency_for(int layer) const {
+    if (layer >= 0 && size_t(layer) < layer_static.size() && layer_static[size_t(layer)].shared_residency_layer >= 0)
+      layer = layer_static[size_t(layer)].shared_residency_layer;
+    return layer >= 0 && size_t(layer) < residency.size() ? residency[size_t(layer)] : LayerResidency{};
+  }
 
   const std::vector<LayerResidency>& effective_end_residency() const {
     return end_residency.empty() ? residency : end_residency;

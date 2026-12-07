@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "core/os/os.h"
+#include "core/exec/step4_plan_trace.h"
 #include "core/os/path.h"
 #include "core/plan/memory_table.h"
 #include "core/plan/time_source.h"
@@ -1144,6 +1145,86 @@ void test_one_stage_one_axis_and_per_model_cache() {
   }
 }
 
+void test_non_grid_tail_and_exact_width_shortfall() {
+  auto baked = make_baked(4);
+  baked.split_rules.align = 32;
+  auto cands = make_candidates();
+  cands.resize(1);
+  cands.front().rows_per_pass = 96;
+  const auto work = [](int l, const interfaces::LayerWorkInput& in) {
+    auto w = test_layer_work(l, in);
+    w->stages.resize(1);
+    w->stages.front().bytes = double(in.shape.rows);
+    return w;
+  };
+  const auto scopes = exec::collect_scopes_to_measure(baked, cands, work, 8192, 32784, {}, {}, {}, false,
+                                                      0, 0, {300, 0, {}});
+  for (int width : {1, 32, 64, 96, 128, 256, 512, 1024, 2048, 4096, 8192})
+    check(std::find(scopes.rows.begin(), scopes.rows.end(), width) != scopes.rows.end(),
+          "startup grid includes aligned minimum, candidates and legal ladder");
+  auto ops = make_healthy_ops(nullptr, nullptr, nullptr, nullptr);
+  ops.now_ms = [now = 0.0]() mutable { return ++now; };
+  ops.query_width_room = [](int width) -> std::optional<exec::StartupWidthRoom> {
+    return exec::StartupWidthRoom{width, uint64_t(width) * 1024, 12'000'013};
+  };
+  exec::StartupMeasurementOptions options;
+  options.legal_widths = {8192, 16384};
+  options.committed_sequence_device_bytes = 2'000'002;
+  plan::SpeedTable speed;
+  exec::StartupMeasurementReport report;
+  check(exec::run_startup_measurement(scopes, ops, options, &speed, &report), "tail scope startup succeeded");
+  const plan::TimeSource time(speed, plan::BatchKind::single);
+  const auto scope = scopes.kernels.front().scope;
+  check(time.stage_ms(scope, 286'000, 286, 0).ok, "286-row tail is bounded across cache branches");
+  check(time.stage_ms(scope, 1'310'000, 1310, 0).ok, "1310-row tail is bounded across candidate widths");
+  check(report.width_shortfalls.size() == 1, "only 16384 exceeds the available workspace room");
+  exec::StartupTraceRecord trace;
+  trace.width_shortfalls = report.width_shortfalls;
+  check(exec::format_startup_trace(trace).find(
+            "\"width\":16384,\"required_bytes\":16777216,\"available_bytes\":10000011,\"shortfall_bytes\":6777205") !=
+            std::string::npos,
+        "startup trace preserves the exact width and byte shortfall");
+}
+
+void test_probe_uses_exact_weight_storage_representative() {
+  const auto baked = make_baked(4);
+  auto candidates = make_candidates();
+  candidates.resize(1);
+  const auto work = [](int l, const interfaces::LayerWorkInput& in) {
+    auto w = test_layer_work(l, in);
+    w->stages.resize(1);
+    w->stages[0].dims.weight_storage_block = l + 10;
+    return w;
+  };
+  const auto scopes = exec::collect_scopes_to_measure(baked, candidates, work, 8, 128, {}, {}, {}, false);
+  check(scopes.kernels.size() == 2, "equal geometry retains two distinct weight storage representatives");
+  auto ops = make_healthy_ops(nullptr, nullptr, nullptr, nullptr);
+  ops.now_ms = [now = 0.0]() mutable { return ++now; };
+  ops.measure_block_stages = [](const plan::KernelScope& scope, const std::vector<std::string>& ids,
+                                 int rows, int, int repeats, uint64_t) {
+    exec::BlockStageSample sample;
+    sample.ok = true;
+    const double ms = (scope.dims.weight_storage_block - 9) * rows;
+    sample.block_min_ms = sample.block_max_ms = sample.sum_min_ms = sample.sum_max_ms = ms;
+    sample.sample_count = repeats;
+    sample.sm_clock_mhz = 2345;
+    sample.stages.push_back({ids.front(), ms, ms, repeats, scope.kernel});
+    return sample;
+  };
+  plan::SpeedTable speed;
+  exec::StartupMeasurementReport report;
+  check(exec::run_startup_measurement(scopes, ops, {}, &speed, &report), "both real block scopes are measured");
+  const plan::TimeSource time(speed, plan::BatchKind::single);
+  check(time.stage_ms(scopes.kernels[0].scope, 8'000, 8, 0).ms == 8 &&
+        time.stage_ms(scopes.kernels[1].scope, 8'000, 8, 0).ms == 16,
+        "representative measurements stay in their own scopes");
+  check(std::all_of(speed.measurement_series.begin(), speed.measurement_series.end(), [](const auto& series) {
+          return std::all_of(series.points.begin(), series.points.end(),
+                             [](const auto& point) { return point.sm_clock_mhz == 2345; });
+        }),
+        "measured points retain the observed clock");
+}
+
 }  // namespace
 
 int main() {
@@ -1153,5 +1234,7 @@ int main() {
   test_section_11b_rules();
   test_section5_r5_measurements_and_non_extrapolation();
   test_one_stage_one_axis_and_per_model_cache();
+  test_non_grid_tail_and_exact_width_shortfall();
+  test_probe_uses_exact_weight_storage_representative();
   return flyx::test::finish("startup_measurement_test");
 }

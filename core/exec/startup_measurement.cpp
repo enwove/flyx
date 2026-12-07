@@ -2,6 +2,7 @@
 #include "core/exec/startup_measurement.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -262,6 +263,7 @@ nlohmann::json dims_to_json(const interfaces::LayerDims& d) {
       {"gdn_out_bytes", d.gdn_out_bytes},
       {"hc_mix_bytes", d.hc_mix_bytes},
       {"ple_bytes", d.ple_bytes},
+      {"weight_storage_block", d.weight_storage_block},
   };
 }
 
@@ -308,6 +310,7 @@ interfaces::LayerDims dims_from_json(const nlohmann::json& j) {
   d.gdn_out_bytes = j.value("gdn_out_bytes", -1.0);
   d.hc_mix_bytes = j.value("hc_mix_bytes", -1.0);
   d.ple_bytes = j.value("ple_bytes", -1.0);
+  d.weight_storage_block = j.value("weight_storage_block", -1);
   return d;
 }
 
@@ -362,6 +365,7 @@ interfaces::LayerWorkInput prepare_probe_work_input(const plan::BakedState& bake
   build_expert_row_counts_for_shape(baked, out_place, n_layers, layer_idx, r, out_rc);
   interfaces::LayerWorkInput in;
   in.layer_index = layer_idx;
+  if (size_t(layer_idx) < baked.layer_static.size()) in.kind = baked.layer_static[size_t(layer_idx)].kind;
   in.placement = out_place;
   in.shape.rows = r;
   in.shape.context_pos = ctx_pos;
@@ -410,6 +414,8 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
     if (w > std::numeric_limits<int>::max() / 2) break;
   }
   add_row_end(out.w_max);
+  add_row_end(baked.split_rules.align);
+  for (const auto& candidate : candidates) add_row_end(candidate.rows_per_pass);
   // Section 11b Rule 10: incorporate every backend-reported graph width and stage-range endpoint.
   for (int r : hw_cache.reported_rows) add_row_end(r);
   // Section 5 R5 crossover boundaries: 8/9, 16/17, 31/32 plus backend-reported switches.
@@ -441,7 +447,7 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
   }
   // Discover context branch points (e.g. QSA token_budget) from layer_work so BOTH ends
   // of every context segment are placed directly before stage collection (Section 11b Rule 4).
-  const int n_layers_pre = static_cast<int>(baked.residency.size());
+  const int n_layers_pre = baked.layer_count();
   if (layer_work && n_layers_pre > 0 && !candidates.empty() && clamped_ctx > 0) {
     const auto& cand0 = candidates.front();
     for (int l = 0; l < n_layers_pre; ++l) {
@@ -509,13 +515,15 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
     }
   };
 
-  const int n_layers = static_cast<int>(baked.residency.size());
+  const int n_layers = baked.layer_count();
   const int probe_ctx_hi = std::max(64, clamped_ctx);
   double min_pcie_stage_bytes = std::numeric_limits<double>::infinity();
   double max_pcie_stage_bytes = 0.0;
   if (layer_work && n_layers > 0) {
     for (const auto& cand : candidates) {
       for (int l = 0; l < n_layers; ++l) {
+        if (size_t(l) < baked.layer_static.size() &&
+            baked.layer_static[size_t(l)].kind != interfaces::LayerKind::transformer) continue;
         interfaces::LayerPlacementInput place = plan::layer_inputs_for(cand, baked, l);
         const int experts =
             (l >= 0 && size_t(l) < baked.layer_static.size()) ? std::max(0, baked.layer_static[size_t(l)].experts) : 0;
@@ -612,6 +620,45 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
     }
   }
 
+  if (layer_work && !candidates.empty()) {
+    for (int l = 0; l < n_layers && size_t(l) < baked.layer_static.size(); ++l) {
+      const auto kind = baked.layer_static[size_t(l)].kind;
+      if (kind == interfaces::LayerKind::transformer) continue;
+      const bool embed = kind == interfaces::LayerKind::embed;
+      auto add_probe = [&](int mode, int rows, bool round, bool all_logits = false) {
+        interfaces::LayerPlacementInput place;
+        interfaces::ExpertRowCounts routing;
+        auto in = prepare_probe_work_input(baked, candidates.front(), l, n_layers, rows, 0, dtypes,
+                                          moe_prefill_min_rows, gdn_round_max_rows, place, routing);
+        in.shape.decode_round = round;
+        in.shape.all_logits = all_logits;
+        in.shape.logits_rows = rows;
+        const auto work = layer_work(l, in);
+        if (!work || !work->valid || work->stages.empty()) return;
+        ScopesToMeasure::PassLayerPoint point{mode, work->stages.front().dims.weight_storage_block, rows, round, {}};
+        for (const auto& st : work->stages) {
+          if ((st.stage_id == "dispatch") != (mode == FLYX_STARTUP_ROUND_DISPATCH)) continue;
+          point.stages.push_back({{st.kernel, st.dims, st.device, st.precision, 1}, st.stage_id, plan::stage_work(st)});
+        }
+        if (!point.stages.empty()) out.pass_layers.push_back(std::move(point));
+      };
+      if (embed) {
+        for (int rows : out.rows) add_probe(FLYX_STARTUP_PASS_EMBED, rows, false);
+      } else {
+        add_probe(FLYX_STARTUP_ROUND_DISPATCH, 1, true);
+        add_probe(FLYX_STARTUP_PREFILL_TAIL, 1, false);
+      }
+      for (int rows = 1; rows <= FLYX_MAX_ROWS; ++rows) {
+        add_probe(embed ? FLYX_STARTUP_PASS_EMBED : FLYX_STARTUP_ROUND_TAIL, rows, true);
+        if (!embed) add_probe(FLYX_STARTUP_PREFILL_TAIL, rows, false, true);
+      }
+    }
+    // The production graph warmup establishes the device's sustained state
+    // before the first sample of each of the layer families.
+    std::stable_partition(out.pass_layers.begin(), out.pass_layers.end(),
+                          [](const auto& p) { return p.mode == FLYX_STARTUP_ROUND_DISPATCH; });
+  }
+
   // Segment endpoints from branch points (including gdn_round_max_rows + 1 = 9) are
   // placed directly in out.rows above, so every queryable segment [9..16], [1..8],
   // [17..w_max], [32..w_max] already carries both ends plus interior ladder points.
@@ -692,7 +739,8 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
             const auto lw = layer_work(l, in);
             if (!lw || !lw->valid) continue;
             for (const auto& s : lw->stages) {
-              if (s.kernel != ke.scope.kernel || s.device != ke.scope.device || s.precision != ke.scope.precision) {
+              if (s.kernel != ke.scope.kernel || s.device != ke.scope.device || s.precision != ke.scope.precision ||
+                  s.dims.weight_storage_block != ke.scope.dims.weight_storage_block) {
                 continue;
               }
               double b = s.bytes;
@@ -737,6 +785,9 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
           if (can_split) {
             ScopesToMeasure::KernelEntry lo_ke = ke;
             lo_ke.scope.kernel += (ke.scope.device == interfaces::WorkStage::Device::cpu) ? "_l3" : "_l2";
+            // Both series need a real point at the boundary. Otherwise a tail
+            // between the two sampled widths falls below the cold series.
+            lo_rows.push_back(hi_rows.front());
             lo_ke.rows = lo_rows;
             auto filter_pws = [](std::vector<ScopesToMeasure::KernelEntry::PointWork>& pws,
                                  const std::vector<int>& keep_rows) {
@@ -806,7 +857,7 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
 }
 
 std::string startup_cache_key(const StartupCacheIdentity& id) {
-  return "startup_v2|" + sanitize(id.gpu_name) + "|" + std::to_string(id.mem_total) + "|sm" +
+  return "startup_v4|" + sanitize(id.gpu_name) + "|" + std::to_string(id.mem_total) + "|sm" +
          std::to_string(id.sm_major) + "." + std::to_string(id.sm_minor) + "x" + std::to_string(id.sm_count) + "|" +
          sanitize(id.driver_version) + "|" + sanitize(id.backend_name) + "|" + sanitize(id.backend_build);
 }
@@ -819,22 +870,12 @@ std::string round_distribution_cache_key(const StartupCacheIdentity& id) {
   return startup_cache_key(id) + "|model=" + sanitize(id.model_id) + "|drafter=" + sanitize(id.drafter_id);
 }
 
-bool save_startup_measurements(const std::string& cache_dir, const std::string& key, const plan::SpeedTable& speed,
-                               double event_overhead_ms, std::string* err) {
-  if (cache_dir.empty() || key.empty()) return true;
-  nlohmann::json j;
-  j["version"] = 2;
-  j["key"] = key;
-  j["event_overhead_ms"] = event_overhead_ms;
-  j["disk_read_bytes_per_ms"] = speed_value_to_json(speed.disk_read_bytes_per_ms);
-  j["shared_ram_bytes_per_ms"] = speed_value_to_json(speed.shared_ram_bytes_per_ms);
-  j["copy_start_ms"] = speed_value_to_json(speed.copy_start_ms);
-  j["sync_ms"] = speed_value_to_json(speed.sync_ms);
-  // Model-specific non-kernel measurements (graph_capture_ms, residency_series) are stored
-  // separately in save_model_startup_measurements keyed by GPU + driver + build + model_id.
+namespace {
 
+nlohmann::json measurement_series_json(const plan::SpeedTable& speed, bool model_only) {
   nlohmann::json series = nlohmann::json::array();
   for (const auto& ms : speed.measurement_series) {
+    if ((ms.dims.weight_storage_block >= 0) != model_only) continue;
     nlohmann::json s;
     s["varies"] = int(ms.varies);
     s["batch"] = int(ms.batch);
@@ -842,6 +883,7 @@ bool save_startup_measurements(const std::string& cache_dir, const std::string& 
     s["precision"] = int(ms.precision);
     s["device"] = int(ms.device);
     s["kernel"] = ms.kernel;
+    s["placement_id"] = ms.placement_id;
     s["cpu_threads"] = ms.cpu_threads;
     s["dims"] = dims_to_json(ms.dims);
     s["fixed_rows"] = ms.fixed_rows;
@@ -858,12 +900,73 @@ bool save_startup_measurements(const std::string& cache_dir, const std::string& 
                      {"min_ms", p.min_ms},
                      {"max_ms", p.max_ms},
                      {"sample_count", p.sample_count},
-                     {"bytes", p.bytes}});
+                     {"bytes", p.bytes},
+                     {"sm_clock_mhz", p.sm_clock_mhz}});
     }
     s["points"] = std::move(pts);
     series.push_back(std::move(s));
   }
-  j["measurement_series"] = std::move(series);
+  return series;
+}
+
+void load_measurement_series_json(const nlohmann::json& j, plan::SpeedTable& speed) {
+  if (j.contains("measurement_series") && j["measurement_series"].is_array()) {
+    for (const auto& s : j["measurement_series"]) {
+      if (!s.is_object()) continue;
+      plan::MeasurementSeries ms;
+      ms.varies = static_cast<plan::MeasurementSeries::Varies>(s.value("varies", 0));
+      ms.batch = static_cast<plan::BatchKind>(s.value("batch", 0));
+      ms.phase = static_cast<plan::WorkPhase>(s.value("phase", 0));
+      ms.precision = static_cast<flyx_dtype>(s.value("precision", int(FLYX_DT_BF16)));
+      ms.device = static_cast<interfaces::WorkStage::Device>(s.value("device", 0));
+      ms.kernel = s.value("kernel", std::string{});
+      ms.placement_id = s.value("placement_id", std::string{});
+      ms.cpu_threads = s.value("cpu_threads", 1);
+      if (s.contains("dims") && s["dims"].is_object()) ms.dims = dims_from_json(s["dims"]);
+      ms.fixed_rows = s.value("fixed_rows", 0);
+      ms.fixed_context_pos = s.value("fixed_context_pos", 0);
+      ms.context_independent = s.value("context_independent", false);
+      ms.rows_interpolable = s.value("rows_interpolable", false);
+      ms.host_memory_class = static_cast<plan::HostMemoryClass>(s.value("host_memory_class", 0));
+      if (s.contains("points") && s["points"].is_array()) {
+        for (const auto& jp : s["points"]) {
+          if (!jp.is_object()) continue;
+          plan::MeasurementSeries::Point p;
+          p.rows = jp.value("rows", 0);
+          p.context_pos = jp.value("context_pos", 0);
+          p.context_length = jp.value("context_length", 0);
+          p.work = jp.value("work", 0.0);
+          p.min_ms = jp.value("min_ms", 0.0);
+          p.max_ms = jp.value("max_ms", 0.0);
+          p.sample_count = jp.value("sample_count", 0);
+          p.bytes = jp.value("bytes", 0.0);
+          p.sm_clock_mhz = jp.value("sm_clock_mhz", -1);
+          ms.points.push_back(p);
+        }
+      }
+      std::string diag;
+      plan::insert_measurement_series(speed, ms, &diag);
+    }
+  }
+}
+
+}  // namespace
+
+bool save_startup_measurements(const std::string& cache_dir, const std::string& key, const plan::SpeedTable& speed,
+                               double event_overhead_ms, std::string* err) {
+  if (cache_dir.empty() || key.empty()) return true;
+  nlohmann::json j;
+  j["version"] = 2;
+  j["key"] = key;
+  j["event_overhead_ms"] = event_overhead_ms;
+  j["disk_read_bytes_per_ms"] = speed_value_to_json(speed.disk_read_bytes_per_ms);
+  j["shared_ram_bytes_per_ms"] = speed_value_to_json(speed.shared_ram_bytes_per_ms);
+  j["copy_start_ms"] = speed_value_to_json(speed.copy_start_ms);
+  j["sync_ms"] = speed_value_to_json(speed.sync_ms);
+  // Model-specific non-kernel measurements (graph_capture_ms, residency_series) are stored
+  // separately in save_model_startup_measurements keyed by GPU + driver + build + model_id.
+
+  j["measurement_series"] = measurement_series_json(speed, false);
 
   nlohmann::json cram = nlohmann::json::array();
   for (const auto& cp : speed.concurrent_ram_profiles) {
@@ -917,42 +1020,7 @@ bool load_startup_measurements(const std::string& cache_dir, const std::string& 
   loaded.row_buffer_alloc_points = speed->row_buffer_alloc_points;
   loaded.row_buffer_free_points = speed->row_buffer_free_points;
 
-  if (j.contains("measurement_series") && j["measurement_series"].is_array()) {
-    for (const auto& s : j["measurement_series"]) {
-      if (!s.is_object()) continue;
-      plan::MeasurementSeries ms;
-      ms.varies = static_cast<plan::MeasurementSeries::Varies>(s.value("varies", 0));
-      ms.batch = static_cast<plan::BatchKind>(s.value("batch", 0));
-      ms.phase = static_cast<plan::WorkPhase>(s.value("phase", 0));
-      ms.precision = static_cast<flyx_dtype>(s.value("precision", int(FLYX_DT_BF16)));
-      ms.device = static_cast<interfaces::WorkStage::Device>(s.value("device", 0));
-      ms.kernel = s.value("kernel", std::string{});
-      ms.cpu_threads = s.value("cpu_threads", 1);
-      if (s.contains("dims") && s["dims"].is_object()) ms.dims = dims_from_json(s["dims"]);
-      ms.fixed_rows = s.value("fixed_rows", 0);
-      ms.fixed_context_pos = s.value("fixed_context_pos", 0);
-      ms.context_independent = s.value("context_independent", false);
-      ms.rows_interpolable = s.value("rows_interpolable", false);
-      ms.host_memory_class = static_cast<plan::HostMemoryClass>(s.value("host_memory_class", 0));
-      if (s.contains("points") && s["points"].is_array()) {
-        for (const auto& jp : s["points"]) {
-          if (!jp.is_object()) continue;
-          plan::MeasurementSeries::Point p;
-          p.rows = jp.value("rows", 0);
-          p.context_pos = jp.value("context_pos", 0);
-          p.context_length = jp.value("context_length", 0);
-          p.work = jp.value("work", 0.0);
-          p.min_ms = jp.value("min_ms", 0.0);
-          p.max_ms = jp.value("max_ms", 0.0);
-          p.sample_count = jp.value("sample_count", 0);
-          p.bytes = jp.value("bytes", 0.0);
-          ms.points.push_back(p);
-        }
-      }
-      std::string diag;
-      plan::insert_measurement_series(loaded, ms, &diag);
-    }
-  }
+  load_measurement_series_json(j, loaded);
   if (j.contains("concurrent_ram_profiles") && j["concurrent_ram_profiles"].is_array()) {
     for (const auto& jc : j["concurrent_ram_profiles"]) {
       if (!jc.is_object()) continue;
@@ -987,6 +1055,7 @@ bool save_model_startup_measurements(const std::string& cache_dir, const std::st
   nlohmann::json j;
   j["version"] = 1;
   j["key"] = model_key;
+  j["measurement_series"] = measurement_series_json(speed, true);
   j["graph_capture_ms"] = speed_value_to_json(speed.graph_capture_ms);
   nlohmann::json res = nlohmann::json::array();
   for (const auto& rs : speed.residency_series) {
@@ -1026,6 +1095,7 @@ bool load_model_startup_measurements(const std::string& cache_dir, const std::st
     if (err) *err = "per-model startup cache key mismatch";
     return false;
   }
+  load_measurement_series_json(j, *speed);
   speed->graph_capture_ms = speed_value_from_json(j.value("graph_capture_ms", nlohmann::json{}));
   speed->residency_series.clear();
   if (j.contains("residency_series") && j["residency_series"].is_array()) {
@@ -1484,7 +1554,42 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
     };
   }
   if (find_rep_block && flyx_backend_has_startup_probe(api) && api->startup_measure_stages && bm_for_residency) {
-    auto run_stage_probe = [api, bm_for_residency, find_rep_block, probe_max_ctx](
+    auto sm_clock = [api]() {
+      flyx_device_stats stats{};
+      return api->device_stats && api->device_stats(&stats) == 0 ? stats.sm_clock_mhz : -1;
+    };
+    ops.query_width_room = [api, bm_for_residency](int width) -> std::optional<StartupWidthRoom> {
+      flyx_startup_stage_req req{};
+      req.block_index = -1;
+      req.rows = width;
+      req.force_round = FLYX_STARTUP_WIDTH_ROOM;
+      flyx_startup_stages_result out{};
+      if (api->startup_measure_stages(bm_for_residency, &req, &out) != 0 || !out.ok) return std::nullopt;
+      return StartupWidthRoom{width, std::bit_cast<uint64_t>(out.block_min_ms),
+                              std::bit_cast<uint64_t>(out.block_max_ms)};
+    };
+    ops.measure_pass_work = [api, bm_for_residency, sm_clock](int mode, int block, int rows, bool round, int repeats) {
+      flyx_startup_stage_req req{};
+      req.block_index = block;
+      req.rows = rows;
+      req.context_pos = round ? 1 : 0;
+      req.repeats = repeats;
+      req.force_round = mode;
+      flyx_startup_stages_result out{};
+      BlockStageSample sample;
+      if (api->startup_measure_stages(bm_for_residency, &req, &out) != 0 || !out.ok) {
+        sample.error = api->last_error ? api->last_error() : "fixed work probe failed";
+        return sample;
+      }
+      sample.ok = true;
+      sample.sm_clock_mhz = sm_clock();
+      for (int i = 0; i < out.n_stages && i < 16; ++i) {
+        const auto& s = out.stages[i];
+        sample.stages.push_back({s.stage_id, s.min_ms, s.max_ms, s.sample_count, {}});
+      }
+      return sample;
+    };
+    auto run_stage_probe = [api, bm_for_residency, find_rep_block, probe_max_ctx, sm_clock](
                                int force_round, const plan::KernelScope& lead_scope,
                                const std::vector<std::string>& expected_stage_ids, int rows, int context_pos,
                                int repeats) -> BlockStageSample {
@@ -1529,6 +1634,7 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
       sample.max_sum_diff_ms = out.max_sum_diff_ms;
       sample.event_overhead_ms = out.event_overhead_ms;
       sample.sample_count = out.sample_count;
+      sample.sm_clock_mhz = sm_clock();
       if (out.error[0]) sample.error = out.error;
       for (int32_t i = 0; i < out.n_stages && i < 16; ++i) {
         BlockStageSample::Stage st;
@@ -1591,6 +1697,52 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
     return true;
   };
 
+  if (ops.query_width_room) {
+    for (int width : opts.legal_widths) {
+      auto room = ops.query_width_room(width);
+      if (!room) continue;
+      room->available_bytes -= std::min(room->available_bytes, opts.committed_sequence_device_bytes);
+      if (room->shortfall_bytes() > 0) report->width_shortfalls.push_back(*room);
+    }
+  }
+  const auto width_skipped = [&](int rows) {
+    return std::any_of(report->width_shortfalls.begin(), report->width_shortfalls.end(),
+                       [rows](const auto& room) { return room.width == rows; });
+  };
+  for (const auto& point : scopes.pass_layers) {
+    if (width_skipped(point.rows) && point.mode == FLYX_STARTUP_PASS_EMBED && !point.round) continue;
+    const auto cached = [&](const auto& stage) {
+      return has_kernel_point(index, plan::BatchKind::single, stage.scope, false, point.rows, 0, repeats, stage.work);
+    };
+    if (std::all_of(point.stages.begin(), point.stages.end(), cached)) {
+      ++report->scopes_reused_from_cache;
+      continue;
+    }
+    BlockStageSample sample;
+    if (budget_ok() && ops.measure_pass_work)
+      sample = ops.measure_pass_work(point.mode, point.block, point.rows, point.round, repeats);
+    for (const auto& stage : point.stages) {
+      if (cached(stage)) continue;
+      const auto measured = std::find_if(sample.stages.begin(), sample.stages.end(),
+                                         [&](const auto& item) { return item.stage_id == stage.stage_id; });
+      if (!sample.ok || measured == sample.stages.end() || measured->sample_count < repeats) {
+        report->missing_scopes.push_back(format_kernel_scope(stage.scope, point.rows, 0) + " " + sample.error);
+        continue;
+      }
+      plan::MeasurementSeries series;
+      series.kernel = stage.scope.kernel;
+      series.dims = stage.scope.dims;
+      series.precision = stage.scope.precision;
+      series.phase = point.round ? plan::WorkPhase::decode : plan::WorkPhase::prefill;
+      series.context_independent = true;
+      series.points.push_back({point.rows, 0, 0, stage.work, measured->min_ms, measured->max_ms,
+                               measured->sample_count, 0, sample.sm_clock_mhz});
+      plan::insert_measurement_series(*speed, series, nullptr);
+      ++report->scopes_measured;
+      ++speed->version;
+    }
+  }
+
   // 0. Measure device event overhead on an empty stream BEFORE block stage probes so Rule 1 sum check uses it.
   if (scopes.measure_event_overhead && report->event_overhead_ms <= 0.0) {
     if (!ops.measure_event_overhead) {
@@ -1632,6 +1784,8 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
     };
     auto block_group_key = [](const ScopesToMeasure::KernelEntry& ke) -> std::string {
       const auto& d = ke.scope.dims;
+      if (d.weight_storage_block >= 0)
+        return "block=" + std::to_string(d.weight_storage_block) + "|precision=" + std::to_string(ke.scope.precision);
       // Group stages belonging to the same block execution (attention/gdn, hc, ple, moe, mlp).
       std::string kind = "other";
       const std::string& sid = ke.stage_id;
@@ -1661,7 +1815,7 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
       const auto& kr = ke.rows.empty() ? scopes.rows : ke.rows;
       std::vector<int> filtered_rows;
       for (int r : kr) {
-        if (r <= row_cap) filtered_rows.push_back(r);
+        if (r <= row_cap && !width_skipped(r)) filtered_rows.push_back(r);
       }
       if (filtered_rows.empty()) continue;
       const std::string gk = block_group_key(ke);
@@ -1714,7 +1868,8 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
               continue;
             }
             active_gi.push_back(gi);
-            active_stage_ids.push_back(ke.stage_id);
+            if (std::find(active_stage_ids.begin(), active_stage_ids.end(), ke.stage_id) == active_stage_ids.end())
+              active_stage_ids.push_back(ke.stage_id);
             std::vector<ScopesToMeasure::KernelEntry::Alias> aliases = ke.aliases;
             if (aliases.empty()) aliases.push_back({ke.scope.dims, ke.point_works});
             for (const auto& al : aliases) {
@@ -1827,6 +1982,7 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
               pt.min_ms = found_st->min_ms;
               pt.max_ms = found_st->max_ms;
               pt.sample_count = found_st->sample_count;
+              pt.sm_clock_mhz = bsample.sm_clock_mhz;
               per_entry_alias_pts[gi][ai].push_back(pt);
             }
             ++report->scopes_measured;
@@ -1975,7 +2131,7 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
     const auto& raw_rows = entry.rows.empty() ? scopes.rows : entry.rows;
     std::vector<int> active_rows;
     for (int r : raw_rows) {
-      if (r <= row_cap) active_rows.push_back(r);
+      if (r <= row_cap && !width_skipped(r)) active_rows.push_back(r);
     }
     if (active_rows.empty()) continue;
     auto scope_for_alias = [&](const ScopesToMeasure::KernelEntry::Alias& a) {
@@ -2358,6 +2514,90 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
     report->concurrent_ram_profiles = speed->concurrent_ram_profiles;
   }
 
+  // Rule (a) remains the bound wherever (b) drops. Spend up to one second
+  // measuring one real midpoint per cliff to shorten the unmeasured interval.
+  if (!scopes.pass_layers.empty() && ops.measure_block_stages) {
+    struct MidpointProbe {
+      const plan::LogicalMeasurementSeries* series;
+      const ScopesToMeasure::KernelEntry* entry;
+      int lo, hi, rows;
+      double work, bound_ms;
+    };
+    const auto initial = plan::build_measurement_series_index(*speed);
+    std::vector<MidpointProbe> probes;
+    for (const auto& ls : initial) {
+      if (ls.batch != plan::BatchKind::single || ls.varies != plan::MeasurementSeries::Varies::rows ||
+          ls.device != interfaces::WorkStage::Device::gpu) continue;
+      const auto entry = std::find_if(scopes.kernels.begin(), scopes.kernels.end(),
+                                      [&](const auto& item) {
+        return !item.depends_on_context && item.scope.kernel == ls.kernel &&
+               item.scope.precision == ls.precision &&
+               std::any_of(item.aliases.begin(), item.aliases.end(),
+                           [&](const auto& al) { return al.dims == ls.dims; });
+      });
+      if (entry == scopes.kernels.end()) continue;
+      for (size_t i = 0; i < ls.interval_b_dropped.size(); ++i) {
+        if (!ls.interval_b_dropped[i] || ls.excluded[i] || ls.excluded[i + 1]) continue;
+        const auto& lo = ls.points[i];
+        const auto& hi = ls.points[i + 1];
+        if (lo.rows <= 0 || hi.rows - lo.rows < 2 || !near_val(lo.work / lo.rows, hi.work / hi.rows)) continue;
+        const int rows = lo.rows + (hi.rows - lo.rows) / 2;
+        probes.push_back({&ls, &*entry, lo.rows, hi.rows, rows, lo.work / lo.rows * rows, hi.max_ms});
+      }
+    }
+    int widest = 0;
+    for (int rows : scopes.rows) {
+      if (!width_skipped(rows)) widest = std::max(widest, rows);
+    }
+    // Probe interior intervals before intervals ending at the largest
+    // workspace. One probe near that endpoint can consume the whole budget.
+    std::stable_sort(probes.begin(), probes.end(), [widest](const auto& a, const auto& b) {
+      const bool a_interior = a.hi < widest, b_interior = b.hi < widest;
+      if (a_interior != b_interior) return a_interior;
+      return a.bound_ms > b.bound_ms;
+    });
+    struct MeasuredMidpoint {
+      const ScopesToMeasure::KernelEntry* entry;
+      int rows;
+      BlockStageSample sample;
+    };
+    std::vector<MeasuredMidpoint> measured;
+    const double deadline = now_fn() + 1000.0;
+    for (const auto& probe : probes) {
+      auto got = std::find_if(measured.begin(), measured.end(),
+                              [&](const auto& m) { return m.entry == probe.entry && m.rows == probe.rows; });
+      if (got == measured.end()) {
+        if (now_fn() >= deadline || !budget_ok()) break;
+        auto sample = ops.measure_block_stages(probe.entry->scope, {probe.entry->stage_id}, probe.rows, 0, repeats,
+                                               ops.query_free_vram ? ops.query_free_vram() : 0);
+        measured.push_back({probe.entry, probe.rows, std::move(sample)});
+        got = std::prev(measured.end());
+      }
+      const auto& sample = got->sample;
+      std::string err;
+      if (!validate_block_stage_sample(sample, repeats, report->event_overhead_ms, &err)) continue;
+      const auto point = std::find_if(sample.stages.begin(), sample.stages.end(),
+                                     [&](const auto& s) { return s.stage_id == probe.entry->stage_id; });
+      if (point == sample.stages.end()) continue;
+      plan::MeasurementSeries ms;
+      ms.kernel = probe.series->kernel;
+      ms.dims = probe.series->dims;
+      ms.precision = probe.series->precision;
+      ms.cpu_threads = probe.series->cpu_threads;
+      ms.context_independent = true;
+      ms.points.push_back({probe.rows, 0, 0, probe.work, point->min_ms, point->max_ms, point->sample_count,
+                           0, sample.sm_clock_mhz});
+      plan::insert_measurement_series(*speed, ms, nullptr);
+      ++speed->version;
+      ++report->scopes_measured;
+      const auto same = [&](const auto& m) {
+        return m.scope == ms.kernel && m.lo == probe.lo && m.hi == probe.hi;
+      };
+      if (std::none_of(report->midpoints.begin(), report->midpoints.end(), same))
+        report->midpoints.push_back({ms.kernel, probe.lo, probe.hi, probe.rows, sample.sm_clock_mhz});
+    }
+  }
+
   // 5. Validate merged series for physical contradictions (SeriesContradiction / MeasuredTimeDiff)
   //    and compute 3-size copy linearity checks (Section 5).
   index = plan::build_measurement_series_index(*speed);
@@ -2470,7 +2710,7 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
       const auto& raw_rows = entry.rows.empty() ? scopes.rows : entry.rows;
       std::vector<int> active_rows;
       for (int r : raw_rows) {
-        if (r <= row_cap) active_rows.push_back(r);
+        if (r <= row_cap && !width_skipped(r)) active_rows.push_back(r);
       }
       if (active_rows.empty()) continue;
       const auto& active_ctxs =

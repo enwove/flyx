@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <mutex>
 #include <stdexcept>
 
 #include "models/drafters/registry.h"
@@ -195,6 +196,7 @@ class Qwen35 final : public Model {
   std::vector<flyx_node> prefill_program() const override;
   std::vector<flyx_node> round_program(int width, int d, bool given) const override;
   interfaces::LayerWork layer_work(const interfaces::LayerWorkInput& in) const override;
+  interfaces::ModelPassLayers pass_layers() const override;
 
  private:
   int attention(const std::string& p, const Config& c, bool draft);
@@ -203,6 +205,7 @@ class Qwen35 final : public Model {
   void build_vision(const ModelFile& file, const Config& c);
   void add_layers(std::vector<flyx_node>* p) const;
   void add_contexts(std::vector<flyx_node>* p) const;  // every drafter takes the pass's rows
+  void classify_weight_storage() const;
 
   // The file's name for a tensor, and the offset of its (offset + w) norms.
   std::string n(const std::string& name) const { return gguf_ ? gguf_name(name, layers_, mtp_companion_) : name; }
@@ -214,6 +217,8 @@ class Qwen35 final : public Model {
   int layers_ = 0;
   int embed_ = -1, head_ = -1;
   std::vector<int> mixer_, mlp_;
+  mutable std::once_flag weight_storage_once_;
+  mutable std::vector<int> weight_storage_block_;
   drafters::DrafterRegistry drafters_reg_;
 };
 
@@ -389,6 +394,73 @@ bool Qwen35::build(const ModelFile& file, const ModelOptions& o, std::string* er
   return true;
 }
 
+void Qwen35::classify_weight_storage() const {
+  const auto& d = desc();
+  // Compare the ordered descriptor fields, never a sum of bytes or a hash.
+  auto storage = [&](std::initializer_list<int> weights, std::span<const flyx_lora> adapters) {
+    std::vector<uint64_t> key;
+    auto tensor = [&](const flyx_tensor_view* t) {
+      key.push_back(t ? uint64_t(t->dtype) + 1 : 0);
+      if (!t) return;
+      key.push_back(t->nbytes);
+      key.push_back(uint64_t(t->ndim));
+      for (int i = 0; i < t->ndim; ++i) key.push_back(uint64_t(t->shape[i]));
+    };
+    auto weight = [&](int wi) {
+      if (wi < 0) {
+        key.push_back(0);
+        return;
+      }
+      const auto& w = d.weights[wi];
+      key.push_back(uint64_t(w.activations) + 1);
+      tensor(w.t);
+      tensor(w.scale);
+      tensor(w.scale2);
+    };
+    for (int wi : weights) weight(wi);
+    for (const auto& adapter : adapters) {
+      key.push_back(uint64_t(adapter.rank));
+      if (adapter.rank > 0) {
+        weight(adapter.a);
+        weight(adapter.b);
+      }
+    }
+    return key;
+  };
+  struct Representative {
+    int block;
+    std::vector<uint64_t> storage;
+  };
+  std::vector<Representative> classes;
+  weight_storage_block_.assign(size_t(d.n_blocks), -1);
+  auto classify = [&](int bi, std::vector<uint64_t> key) {
+    const auto same = std::find_if(classes.begin(), classes.end(), [&](const auto& c) {
+      return d.blocks[c.block].kind == d.blocks[bi].kind && c.storage == key;
+    });
+    if (same == classes.end()) {
+      classes.push_back({bi, std::move(key)});
+      weight_storage_block_[size_t(bi)] = bi;
+    } else {
+      weight_storage_block_[size_t(bi)] = same->block;
+    }
+  };
+  for (int bi : mixer_) {
+    const auto& b = d.blocks[bi];
+    if (b.kind == FLYX_BLOCK_GDN) {
+      const auto& g = b.gdn;
+      classify(bi, storage({g.norm.w, g.qkv, g.z, g.b, g.a, g.out, g.conv_w, g.A_log, g.dt_bias, g.out_norm.w}, g.lora));
+    } else {
+      const auto& a = b.attn;
+      classify(bi, storage({a.norm.w, a.q, a.k, a.v, a.o, a.q_norm.w, a.k_norm.w, a.q_b, a.k_b, a.v_b, a.o_b,
+                            a.sinks}, a.lora));
+    }
+  }
+  for (int bi : mlp_) {
+    const auto& f = d.blocks[bi].mlp;
+    classify(bi, storage({f.norm.w, f.gate, f.up, f.down}, f.lora));
+  }
+}
+
 void Qwen35::add_layers(std::vector<flyx_node>* p) const {
   for (size_t i = 0; i < mixer_.size(); ++i) {
     p->push_back({FLYX_NODE_RUN, mixer_[i], 0, 0});
@@ -421,11 +493,64 @@ std::vector<flyx_node> Qwen35::round_program(int width, int d, bool given) const
   return p;
 }
 
+interfaces::ModelPassLayers Qwen35::pass_layers() const {
+  const auto& d = desc();
+  const auto& embed = d.blocks[embed_].embed;
+  const auto& head = d.blocks[head_].head;
+  return {embed_, head_, d.weights[embed.table].t->nbytes, d.weights[head.w].t->nbytes, head.w == embed.table};
+}
+
 interfaces::LayerWork Qwen35::layer_work(const interfaces::LayerWorkInput& in) const {
   interfaces::LayerWork out;
   out.layer_index = in.layer_index;
   out.rows = in.shape.rows;
   out.context_pos = in.shape.context_pos;
+  if (in.kind != interfaces::LayerKind::transformer) {
+    if (in.shape.fused_request_count > 0) return out;
+    const auto& d = desc();
+    const bool decode = in.shape.decode_round;
+    const bool embed = in.kind == interfaces::LayerKind::embed;
+    const int bi = embed ? embed_ : head_;
+    const auto& block = d.blocks[bi];
+    const auto& w = d.weights[embed ? block.embed.table : block.head.w];
+    const int hidden = embed ? block.embed.hidden : block.head.hidden;
+    const int vocab = embed ? block.embed.vocab : block.head.vocab;
+    const int rows = embed ? in.shape.rows : in.shape.logits_rows;
+    if (rows <= 0) return out;
+    auto stage = [&](const char* name, double bytes, int measured_rows) {
+      interfaces::WorkStage st;
+      st.stage_id = name;
+      const char* prefix = decode ? (rows == 1 ? "round_" : "round_wide_")
+                                  : (!embed && in.shape.all_logits ? "prefill_all_" : "prefill_");
+      st.kernel = std::string(prefix) + name;
+      st.device = interfaces::WorkStage::Device::gpu;
+      st.precision = static_cast<flyx_dtype>(w.t->dtype);
+      st.work_axis = interfaces::WorkStage::WorkAxis::bytes;
+      st.bytes = bytes;
+      st.dims.hidden = hidden;
+      st.dims.inter = vocab;
+      st.dims.weight_storage_block = bi;
+      st.measurement_rows = measured_rows;
+      if (out.stages.empty()) st.waits_for_prev_layer_gpu = true;
+      else st.depends_on.push_back(int(out.stages.size()) - 1);
+      out.stages.push_back(std::move(st));
+    };
+    if (embed) {
+      stage(in.placement.dense_on_device ? "embed_device" : "embed_host",
+            double(w.t->nbytes) / vocab * rows, rows);
+    } else {
+      const double input_bytes = double(rows) * hidden * sizeof(float);
+      const double logits_bytes = double(rows) * vocab * sizeof(float);
+      stage("head_norm", input_bytes, rows);
+      stage("head_input_stage", input_bytes, rows);
+      stage("head_gemm", double(w.t->nbytes) * rows, rows);
+      stage("choose_rows", logits_bytes, rows);
+      stage(decode ? "accept" : "prefill_finish", double(rows) * sizeof(int32_t), rows);
+      stage("ring_publish", double(rows) * sizeof(int32_t), rows);
+      if (decode && rows == 1) stage("dispatch", 1, 1);
+    }
+    return out;
+  }
   if (in.layer_index < 0 || size_t(in.layer_index) >= mixer_.size() ||
       size_t(in.layer_index) >= mlp_.size()) {
     out.valid = false;
@@ -504,7 +629,13 @@ interfaces::LayerWork Qwen35::layer_work(const interfaces::LayerWorkInput& in) c
     out.error = "layer " + std::to_string(in.layer_index) + " has unsupported FFN kind";
     return out;
   }
-  return build_layer_work(in, dims);
+  out = build_layer_work(in, dims);
+  std::call_once(weight_storage_once_, [this] { classify_weight_storage(); });
+  for (auto& stage : out.stages) {
+    const auto& blocks = stage.stage_id == "ffn" ? mlp_ : mixer_;
+    stage.dims.weight_storage_block = weight_storage_block_[size_t(blocks[size_t(in.layer_index)])];
+  }
+  return out;
 }
 
 }  // namespace

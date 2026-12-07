@@ -7066,8 +7066,15 @@ exec::PlanPricesManager::PickUnitResult Engine::pick_step4_unit_plan(const plan:
     }
     return res;
   }
-  const auto res = split_input ? step4_prices_mgr_->lookup_unit(key, *split_input, scratch)
-                               : step4_prices_mgr_->lookup_unit(key, scratch);
+  const bool pass_layers = model_ && model_->pass_layers().enabled();
+  const bool decode_round = !split_input && pass_layers;
+  plan::SplitInput prefill_split;
+  if (split_input) {
+    prefill_split = *split_input;
+    prefill_split.isolate_last_pass = pass_layers;
+  }
+  const auto res = split_input ? step4_prices_mgr_->lookup_unit(key, prefill_split, scratch)
+                               : step4_prices_mgr_->lookup_unit(key, scratch, decode_round);
   const bool trace_on = step4_plan_trace_ && step4_plan_trace_->enabled();
   if (res.picked.no_plan != plan::NoPlanReason::none) {
     const char* why = plan::no_plan_reason_name(res.picked.no_plan);
@@ -7124,8 +7131,12 @@ exec::PlanPricesManager::PickUnitResult Engine::pick_step4_unit_plan(const plan:
     rec.unit_id = unit_id;
     rec.draft_tokens = draft_tokens;
     plan::SplitInput trace_split;
-    if (split_input) trace_split = *split_input;
-    else trace_split.rules = res.prices->baked.split_rules;
+    if (split_input) {
+      trace_split = prefill_split;
+    } else {
+      trace_split.rules = res.prices->baked.split_rules;
+      trace_split.decode_round = decode_round;
+    }
     step4_trace_unit_pick(res, key, trace_split, scratch, rec);
     if (deferred_trace_out) {
       *deferred_trace_out = std::move(rec);
@@ -9522,12 +9533,10 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       step4_cache_id_.sm_major = device_.sm_major;
       step4_cache_id_.sm_minor = device_.sm_minor;
       step4_cache_id_.sm_count = device_.sm_count;
-      step4_cache_id_.driver_version = "abi" + std::to_string(api_->abi_version);
+      step4_cache_id_.driver_version = os::gpu_driver_version();
       step4_cache_id_.backend_name = backend_name_;
-      step4_cache_id_.backend_build = std::to_string(api_->abi_version);
-      const auto mapped = file_.mapped_paths();
-      step4_cache_id_.model_id =
-          mapped.empty() ? std::string{} : std::filesystem::path(mapped.front()).filename().string();
+      step4_cache_id_.backend_build = backend_build_;
+      step4_cache_id_.model_id = std::to_string(files_id_) + "|" + clean_backend_opts;
       std::string did;
       for (int d = 0; d < model_->drafters(); ++d) {
         if (!did.empty()) did += "+";
@@ -10791,6 +10800,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     runtime_baked.speed_table_version = new_planner_speed_.version;
 
     std::vector<plan::QuotedCandidate> quoted_all;
+    std::vector<int> legal_probe_widths;
     std::string enum_err;
     if (new_planner_.table) {
       exec::PostOpenQuoteGrid qgrid;
@@ -10842,6 +10852,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       } else {
         qgrid.expert_grid = {qgrid.r0_experts};
       }
+      legal_probe_widths = qgrid.legal_widths;
       // Option A (first run): only quote the exact cold_path the loaded backend opened with
       // (backends/cuda/regions/plan.cpp enforces 1-to-1 equality with opened m->offload).
       qgrid.cold_paths = {new_planner_.active.placement.cold_path};
@@ -10906,6 +10917,44 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       cand_plans.push_back(fallback_p);
     }
 
+    const auto pass_layers = model_->pass_layers();
+    int model_layer_offset = 0;
+    if (pass_layers.enabled() && api_->startup_measure_stages) {
+      flyx_startup_stage_req query{};
+      query.block_index = pass_layers.embed_block;
+      query.force_round = FLYX_STARTUP_PASS_PLACEMENT;
+      flyx_startup_stages_result placement{};
+      if (api_->startup_measure_stages(bm_, &query, &placement) == 0 && placement.ok) {
+        model_layer_offset = 1;
+        runtime_baked.layer_static.resize(runtime_baked.residency.size());
+        plan::LayerStatic embed, head;
+        embed.kind = interfaces::LayerKind::embed;
+        head.kind = interfaces::LayerKind::head;
+        embed.direct_weight_access = head.direct_weight_access = true;
+        if (pass_layers.tied) head.shared_residency_layer = 0;
+        const bool embed_device = placement.block_min_ms != 0;
+        const bool head_device = placement.block_max_ms != 0;
+        runtime_baked.layer_static.insert(runtime_baked.layer_static.begin(), embed);
+        runtime_baked.layer_static.push_back(head);
+        runtime_baked.residency.insert(runtime_baked.residency.begin(), {embed_device, 0, 0});
+        if (!pass_layers.tied) runtime_baked.residency.push_back({head_device, 0, 0});
+        for (auto& layout : runtime_baked.session_kv_layouts) {
+          layout.insert(layout.begin(), 0);
+          layout.push_back(0);
+        }
+        for (auto& candidate : quoted_all)
+          for (auto& overlay : candidate.layer_overlays) ++overlay.layer;
+        if (new_planner_.table) {
+          using Location = plan::MemoryLocation;
+          new_planner_.table->record_pass_weight(pass_layers.embed_block, pass_layers.embed_bytes,
+                                                 embed_device ? Location::gpu : Location::pinned_ram);
+          if (!pass_layers.tied)
+            new_planner_.table->record_pass_weight(pass_layers.head_block, pass_layers.head_bytes,
+                                                   head_device ? Location::gpu : Location::pinned_ram);
+        }
+      }
+    }
+
     exec::TransferProbeSizes t_sizes;
     t_sizes.tiny_activation_bytes = 4096.0;
     double single_exp_b = 0.0, single_layer_b = 0.0;
@@ -10936,27 +10985,29 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       }
     }
 
-    auto lw_fn = [m = model_.get(), sk = new_planner_stage_kernels_, msw = step4_moe_prefill_min_rows_,
+    auto lw_fn = [m = model_.get(), model_layer_offset, sk = new_planner_stage_kernels_, msw = step4_moe_prefill_min_rows_,
                   gmax = step4_gdn_round_max_rows_](int layer, const interfaces::LayerWorkInput& in) {
       interfaces::LayerWorkInput full = in;
-      full.layer_index = layer;
+      full.layer_index = layer - model_layer_offset;
       full.shape.moe_prefill_min_rows = msw;
       full.shape.gdn_round_max_rows = gmax;
       if (full.stage_kernels.empty() && !full.stage_kernels_ref && !sk.empty()) full.stage_kernels_ref = &sk;
-      return std::optional<interfaces::LayerWork>(m->layer_work(full));
+      auto work = m->layer_work(full);
+      work.layer_index = layer;
+      return std::optional<interfaces::LayerWork>(std::move(work));
     };
-    plan::LayerWorkIntoFn live_lw_into = [m = model_.get(), sk = new_planner_stage_kernels_,
+    plan::LayerWorkIntoFn live_lw_into = [m = model_.get(), model_layer_offset, sk = new_planner_stage_kernels_,
                                           msw = step4_moe_prefill_min_rows_, gmax = step4_gdn_round_max_rows_](
                                              int layer, const interfaces::LayerWorkInput& in,
                                              interfaces::LayerWork& out_lw,
                                              std::vector<interfaces::WorkStage>* pool) -> bool {
       interfaces::LayerWorkInput full = in;
-      full.layer_index = layer;
+      full.layer_index = layer - model_layer_offset;
       full.shape.moe_prefill_min_rows = msw;
       full.shape.gdn_round_max_rows = gmax;
       if (full.stage_kernels.empty() && !full.stage_kernels_ref && !sk.empty()) full.stage_kernels_ref = &sk;
-      if (m->layer_work_into(full, out_lw, pool)) return true;
-      out_lw = m->layer_work(full);
+      if (!m->layer_work_into(full, out_lw, pool)) out_lw = m->layer_work(full);
+      out_lw.layer_index = layer;
       return out_lw.valid;
     };
     const int ctx_max_probe = std::max(1, opt_.max_ctx);
@@ -10968,6 +11019,8 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     auto find_rep_block = [&mdesc](const plan::KernelScope& ks) -> int {
       const std::string& k = ks.kernel;
       const auto& d = ks.dims;
+      if (d.weight_storage_block >= 0 && d.weight_storage_block < mdesc.n_blocks)
+        return d.weight_storage_block;
       for (int32_t bi = 0; bi < mdesc.n_blocks; ++bi) {
         const auto& b = mdesc.blocks[bi];
         if (k.rfind("cuda_gdn_", 0) == 0 && b.kind == FLYX_BLOCK_GDN) {
@@ -11010,9 +11063,28 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     probe_opts.persist_on_success = true;
     probe_opts.measure_fused_decode = true;
     probe_opts.allow_vram_skip_wide = true;
+    if (model_layer_offset != 0) {
+      probe_opts.legal_widths = std::move(legal_probe_widths);
+      probe_opts.committed_sequence_device_bytes = real_loaded_size.device * uint64_t(std::max(1, session_limit));
+    }
 
     exec::StartupMeasurementReport startup_rep;
-    if (!exec::run_startup_measurement(scopes, probe_ops, probe_opts, &new_planner_speed_, &startup_rep)) {
+    const bool measured = exec::run_startup_measurement(scopes, probe_ops, probe_opts, &new_planner_speed_, &startup_rep);
+    auto write_startup_trace = [&]() {
+      if (step4_plan_trace_ && step4_plan_trace_->enabled()) {
+        exec::StartupTraceRecord srec;
+        srec.startup_measurement_ms = startup_rep.startup_measurement_ms;
+        srec.cache_hit = startup_rep.loaded_from_cache && startup_rep.scopes_measured == 0;
+        srec.cache_key = exec::startup_cache_key(step4_cache_id_);
+        srec.scopes_measured = startup_rep.scopes_measured;
+        srec.scopes_skipped_for_vram = startup_rep.scopes_skipped_for_vram;
+        srec.width_shortfalls = startup_rep.width_shortfalls;
+        srec.midpoints = startup_rep.midpoints;
+        step4_plan_trace_->write_startup(srec);
+      }
+    };
+    if (!measured) {
+      write_startup_trace();
       const std::string ref_why =
           startup_rep.refusal_reason.empty() ? "startup measurement refused" : startup_rep.refusal_reason;
       log::error("flyx: %s", ref_why.c_str());
@@ -11029,6 +11101,13 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       if (err) *err = fit_refusal_reason("unmeasured_scope", ref_why);
       return false;
     }
+    // Live workspace admission has the backend's allocation granularity and
+    // reserve. A width it rejects belongs in the startup trace, not in the
+    // feasible candidates handed to the pricer.
+    std::erase_if(quoted_all, [&](const auto& quoted) {
+      return std::any_of(startup_rep.width_shortfalls.begin(), startup_rep.width_shortfalls.end(),
+                         [&](const auto& room) { return room.width == quoted.plan.rows_per_pass; });
+    });
     // Measure temporary own_row_buffers lifecycle (plan_lower(temporary=1) alloc and plan_free release)
     // for every quoted own_row_buffers=true width not already covered by the per-model startup cache.
     // This prices the real VMM alloc/zero/unmap/release cost as a measured move with zero hardcoded ms.
@@ -11114,16 +11193,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         }
       }
     }
-
-    if (step4_plan_trace_ && step4_plan_trace_->enabled()) {
-      exec::StartupTraceRecord srec;
-      srec.startup_measurement_ms = startup_rep.startup_measurement_ms;
-      srec.cache_hit = startup_rep.loaded_from_cache && startup_rep.scopes_measured == 0;
-      srec.cache_key = exec::startup_cache_key(step4_cache_id_);
-      srec.scopes_measured = startup_rep.scopes_measured;
-      srec.scopes_skipped_for_vram = startup_rep.scopes_skipped_for_vram;
-      step4_plan_trace_->write_startup(srec);
-    }
+    write_startup_trace();
 
     runtime_baked.speed_table_version = new_planner_speed_.version;
     plan::PlanDomain single_dom;

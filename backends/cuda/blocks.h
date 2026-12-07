@@ -114,6 +114,7 @@ struct EmbedBlock {
   BlockMat blk;           // the table as packed GGML blocks (data null: bf16)
   bool has_norm = false;
   Norm norm{};            // optional post-embedding RMSNorm (Inkling-2)
+  bool host = false;      // the table was allocated as mapped host memory
 };
 
 // norm -> q (| output gate) | k | v -> q/k norms, rotary on the first `rot`
