@@ -11024,7 +11024,21 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     opts.orders = {interfaces::PrefillOrder::pass_by_pass};
     opts.paths = {cold_opt_res.forced_path.value_or(interfaces::ColdExpertPath::gpu_reads_ram)};
     target_req->defer_pricing_until_post_open = live_startup_probe;
-    opts.kv_rows = {tiers.method == FLYX_KV_READ_ALL ? target_ctx : 0};
+    // Matched-numerics explicit switch (commander msg_3fddcd3144fd): when the user
+    // gives --backend-opt strata_from/kv_full_precision_rows (e.g. 7945), quote with
+    // that switch so the quoted candidate (S flag) matches the backend opened placement
+    // (S flag) instead of defaulting to target_ctx (S32768 exact everywhere).
+    // New path reads the flag as kv_full_precision_rows input so R0 places for that switch.
+    {
+      const std::string _sw = interfaces::backend_opt_get_switch(opt_.backend_options);
+      int _flag = 0;
+      try { if (!_sw.empty()) _flag = std::stoi(_sw); } catch (...) { _flag = 0; }
+      if (_flag > 0) {
+        opts.kv_rows = {_flag};
+      } else {
+        opts.kv_rows = {tiers.method == FLYX_KV_READ_ALL ? target_ctx : 0};
+      }
+    }
     opts.committed_sessions = session_limit > 0 ? session_limit : 1;
     opts.pre_open = has_device_budget;
     if (has_device_budget) opts.return_bytes = uint64_t{1} << 20;
