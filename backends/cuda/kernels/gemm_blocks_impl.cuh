@@ -702,6 +702,72 @@ __device__ __forceinline__ void fold_runs(EachOut&& each_out, float* y, int ldy,
 // The mixed grid uses the usual tile and weight decode, including in its last CTA for each N tile.
 // Every warp participates in staging weights and in the barriers. Only whole 16-row activation
 // groups can skip work: a live group's ldmatrix still needs zero padding up to its last lane.
+template <class F, int BN, int QK, int BM>
+__device__ __forceinline__ void gemm_blocks_q8_step_one(const Q8Smem<F, BN, QK, BM>& sm, float (&acc0)[4][4], int kq,
+                                                        int ke, int q, int wm, int wn, int g, int t, int lane) {
+  constexpr int SUB = F::kSub, HALVES = 32 / SUB, RW = BM / 4;
+  constexpr bool MINS = Q8Smem<F, BN, QK, BM>::MINS;
+#pragma unroll
+  for (int s = 0; s < QK / 32; ++s) {
+    if (kq + 32 * s >= ke) break;
+    uint32_t af[4], bf[4][2];
+    const int ra = wm * RW + (lane & 15);
+    ldmatrix_x4(af, &sm.a[ra][q8_row_at<QK>(ra, 2 * s + (lane >> 4))]);
+    const int kw = q * QK + 32 * s;
+#pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+      const int c = wn * 32 + ni * 8 + (lane & 7);
+      ldmatrix_x2(bf[ni], &sm.b[c][q8_col_at(c, kw + 16 * ((lane >> 3) & 1))]);
+    }
+    float da[2], sums[2][2];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int r = wm * RW + g + 8 * h;
+      da[h] = sm.da[r][s];
+      if constexpr (MINS) sums[h][0] = sm.ds[r][2 * s], sums[h][1] = sm.ds[r][2 * s + 1];
+    }
+#pragma unroll
+    for (int u = 0; u < HALVES; ++u) {
+      const int sub = kw / SUB + u;
+      float2 f[4], m[4];
+#pragma unroll
+      for (int ni = 0; ni < 4; ++ni) {
+        const int c = wn * 32 + ni * 8 + 2 * t;
+        f[ni] = *reinterpret_cast<const float2*>(&sm.wf[sub][c]);
+        if constexpr (MINS) m[ni] = *reinterpret_cast<const float2*>(&sm.wm[sub][c]);
+        else m[ni] = make_float2(0.f, 0.f);
+      }
+      int C[4][4];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 860
+      constexpr bool from_zero = SUB == 32;
+#else
+      constexpr bool from_zero = false;
+#endif
+#pragma unroll
+      for (int ni = 0; ni < 4; ++ni) {
+        if constexpr (from_zero) {
+          mma_s8_k32_zero(C[ni], af, bf[ni]);
+        } else {
+          C[ni][0] = C[ni][1] = C[ni][2] = C[ni][3] = kMagicBits;
+          if (SUB == 32) mma_s8_k32(C[ni], af, bf[ni]);
+          else mma_s8_k16(C[ni], af[2 * u], af[2 * u + 1], bf[ni][u]);
+        }
+      }
+#pragma unroll
+      for (int ni = 0; ni < 4; ++ni)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          const int h = e >> 1;
+          const float fj = e & 1 ? f[ni].y : f[ni].x, mj = e & 1 ? m[ni].y : m[ni].x;
+          const float sum = from_zero ? __int2float_rn(C[ni][e]) : __int_as_float(C[ni][e]) - kMagic;
+          acc0[ni][e] = fmaf(sum, da[h] * fj, acc0[ni][e]);
+          if constexpr (MINS)
+            acc0[ni][e] = fmaf(SUB == 16 ? sums[h][u] : sums[h][0] + sums[h][1], mj, acc0[ni][e]);
+        }
+    }
+  }
+}
+
 template <class F, int BN, int QK, int BM, bool Tail = false>
 __global__ void __launch_bounds__(4 * BN, BN == 64 ? 2 : 1)
 k_gemm_blocks_q8(Tables T, const uint8_t* A, const float* d_a, const uint8_t* __restrict__ W,
@@ -781,8 +847,6 @@ k_gemm_blocks_q8(Tables T, const uint8_t* A, const float* d_a, const uint8_t* __
 #pragma unroll
     for (int i = 0; i < PIECES; ++i) {
       const int idx = tid + i * THREADS, pr = idx / PR, pc = idx % PR, pm = m0 + pr;
-      if constexpr (Tail)
-        if (pr >= staged_rows) continue;
       const bool in = pm < M && kq + 16 * pc < K;
       piece[i] = in ? *reinterpret_cast<const uint4*>(A + size_t(pm) * K + kq + 16 * pc) : make_uint4(0u, 0u, 0u, 0u);
       pd[i] = in ? d_a[size_t(pm) * (K / 32) + kq / 32 + (pc >> 1)] : 0.f;
@@ -844,78 +908,75 @@ k_gemm_blocks_q8(Tables T, const uint8_t* A, const float* d_a, const uint8_t* __
       }
       __syncthreads();
       if (kq < ke && live_group(0)) {
+        if constexpr (Tail && MI > 1)
+          if (!live_group(1)) gemm_blocks_q8_step_one<F, BN, QK, BM>(sm, acc[0], kq, ke, q, wm, wn, g, t, lane);
+        if (!Tail || MI == 1 || live_group(1)) {
 #pragma unroll
-        for (int s = 0; s < QK / 32; ++s) {
-          if (kq + 32 * s >= ke) break;
-          uint32_t af[MI][4], bf[4][2];
-#pragma unroll
-          for (int mi = 0; mi < MI; ++mi) {
-            if constexpr (Tail && MI > 1)
-              if (!live_group(mi)) continue;
-            const int r = wm * RW + mi * 16 + (lane & 15);
-            ldmatrix_x4(af[mi], &sm.a[r][q8_row_at<QK>(r, 2 * s + (lane >> 4))]);
-          }
-          const int kw = q * QK + 32 * s;  // of the window
-#pragma unroll
-          for (int ni = 0; ni < 4; ++ni) {
-            const int c = wn * 32 + ni * 8 + (lane & 7);
-            ldmatrix_x2(bf[ni], &sm.b[c][q8_col_at(c, kw + 16 * ((lane >> 3) & 1))]);
-          }
-          float da[MI][2], sums[MI][2][2];  // the rows' scales; their sums of 16 times them
-#pragma unroll
-          for (int mi = 0; mi < MI; ++mi) {
-            if constexpr (Tail && MI > 1)
-              if (!live_group(mi)) continue;
-#pragma unroll
-            for (int h = 0; h < 2; ++h) {
-              const int r = wm * RW + mi * 16 + g + 8 * h;
-              da[mi][h] = sm.da[r][s];
-              if constexpr (MINS) sums[mi][h][0] = sm.ds[r][2 * s], sums[mi][h][1] = sm.ds[r][2 * s + 1];
-            }
-          }
-#pragma unroll
-          for (int u = 0; u < HALVES; ++u) {
-            const int sub = kw / SUB + u;
-            float2 f[4], m[4];
-#pragma unroll
-            for (int ni = 0; ni < 4; ++ni) {
-              const int c = wn * 32 + ni * 8 + 2 * t;
-              f[ni] = *reinterpret_cast<const float2*>(&sm.wf[sub][c]);
-              if constexpr (MINS) m[ni] = *reinterpret_cast<const float2*>(&sm.wm[sub][c]);
-              else m[ni] = make_float2(0.f, 0.f);
-            }
+          for (int s = 0; s < QK / 32; ++s) {
+            if (kq + 32 * s >= ke) break;
+            uint32_t af[MI][4], bf[4][2];
 #pragma unroll
             for (int mi = 0; mi < MI; ++mi) {
-              if constexpr (Tail && MI > 1)
-                if (!live_group(mi)) continue;
-              int C[4][4];
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 860
-              constexpr bool from_zero = SUB == 32;  // the sums from zero, converted (kMagic's note)
-#else
-              constexpr bool from_zero = false;
-#endif
+              const int r = wm * RW + mi * 16 + (lane & 15);
+              ldmatrix_x4(af[mi], &sm.a[r][q8_row_at<QK>(r, 2 * s + (lane >> 4))]);
+            }
+            const int kw = q * QK + 32 * s;  // of the window
 #pragma unroll
-              for (int ni = 0; ni < 4; ++ni) {
-                if constexpr (from_zero) {
-                  mma_s8_k32_zero(C[ni], af[mi], bf[ni]);
-                } else {
-                  C[ni][0] = C[ni][1] = C[ni][2] = C[ni][3] = kMagicBits;
-                  if (SUB == 32) mma_s8_k32(C[ni], af[mi], bf[ni]);
-                  else mma_s8_k16(C[ni], af[mi][2 * u], af[mi][2 * u + 1], bf[ni][u]);
-                }
+            for (int ni = 0; ni < 4; ++ni) {
+              const int c = wn * 32 + ni * 8 + (lane & 7);
+              ldmatrix_x2(bf[ni], &sm.b[c][q8_col_at(c, kw + 16 * ((lane >> 3) & 1))]);
+            }
+            float da[MI][2], sums[MI][2][2];  // the rows' scales; their sums of 16 times them
+#pragma unroll
+            for (int mi = 0; mi < MI; ++mi)
+#pragma unroll
+              for (int h = 0; h < 2; ++h) {
+                const int r = wm * RW + mi * 16 + g + 8 * h;
+                da[mi][h] = sm.da[r][s];
+                if constexpr (MINS) sums[mi][h][0] = sm.ds[r][2 * s], sums[mi][h][1] = sm.ds[r][2 * s + 1];
               }
 #pragma unroll
-              for (int ni = 0; ni < 4; ++ni)
+            for (int u = 0; u < HALVES; ++u) {
+              const int sub = kw / SUB + u;
+              float2 f[4], m[4];
 #pragma unroll
-                for (int e = 0; e < 4; ++e) {
-                  const int h = e >> 1;
-                  const float fj = e & 1 ? f[ni].y : f[ni].x, mj = e & 1 ? m[ni].y : m[ni].x;
-                  const float sum = from_zero ? __int2float_rn(C[ni][e]) : __int_as_float(C[ni][e]) - kMagic;
-                  acc[mi][ni][e] = fmaf(sum, da[mi][h] * fj, acc[mi][ni][e]);
-                  if constexpr (MINS)
-                    acc[mi][ni][e] = fmaf(SUB == 16 ? sums[mi][h][u] : sums[mi][h][0] + sums[mi][h][1], mj,
-                                          acc[mi][ni][e]);
+              for (int ni = 0; ni < 4; ++ni) {
+                const int c = wn * 32 + ni * 8 + 2 * t;
+                f[ni] = *reinterpret_cast<const float2*>(&sm.wf[sub][c]);
+                if constexpr (MINS) m[ni] = *reinterpret_cast<const float2*>(&sm.wm[sub][c]);
+                else m[ni] = make_float2(0.f, 0.f);
+              }
+#pragma unroll
+              for (int mi = 0; mi < MI; ++mi) {
+                int C[4][4];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 860
+                constexpr bool from_zero = SUB == 32;  // the sums from zero, converted (kMagic's note)
+#else
+                constexpr bool from_zero = false;
+#endif
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                  if constexpr (from_zero) {
+                    mma_s8_k32_zero(C[ni], af[mi], bf[ni]);
+                  } else {
+                    C[ni][0] = C[ni][1] = C[ni][2] = C[ni][3] = kMagicBits;
+                    if (SUB == 32) mma_s8_k32(C[ni], af[mi], bf[ni]);
+                    else mma_s8_k16(C[ni], af[mi][2 * u], af[mi][2 * u + 1], bf[ni][u]);
+                  }
                 }
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni)
+#pragma unroll
+                  for (int e = 0; e < 4; ++e) {
+                    const int h = e >> 1;
+                    const float fj = e & 1 ? f[ni].y : f[ni].x, mj = e & 1 ? m[ni].y : m[ni].x;
+                    const float sum = from_zero ? __int2float_rn(C[ni][e]) : __int_as_float(C[ni][e]) - kMagic;
+                    acc[mi][ni][e] = fmaf(sum, da[mi][h] * fj, acc[mi][ni][e]);
+                    if constexpr (MINS)
+                      acc[mi][ni][e] = fmaf(SUB == 16 ? sums[mi][h][u] : sums[mi][h][0] + sums[mi][h][1], mj,
+                                            acc[mi][ni][e]);
+                  }
+              }
             }
           }
         }
