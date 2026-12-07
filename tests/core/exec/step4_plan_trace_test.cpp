@@ -558,6 +558,61 @@ void test_load_capability_trace() {
   std::remove(cap_path.c_str());
 }
 
+void test_pre_open_pcie_trace() {
+  exec::PlanTraceWriter disabled_w;
+  exec::PreOpenPcieTraceRecord pre;
+  pre.free_vram_before = 16ull << 30;
+  pre.free_vram_after = (16ull << 30) - (8ull << 20);
+  pre.free_vram_delta = static_cast<int64_t>(pre.free_vram_after) - static_cast<int64_t>(pre.free_vram_before);
+  pre.elapsed_ms = 42.5;
+  pre.cache_hit = false;
+  pre.top_bytes = 200ull << 20;
+  pre.scopes_measured = 24;
+  pre.scopes_skipped_for_budget = {"transfer device=pcie_d2h memory=pageable bytes=209715200"};
+  pre.scopes_skipped_for_vram = {};
+  disabled_w.write_pre_open_pcie(pre);
+  check(disabled_w.lines_written() == 0, "disabled writer emits 0 pre_open_pcie_measurement lines");
+
+  const std::string formatted = exec::format_pre_open_pcie_trace(pre);
+  assert_contains(formatted, "\"type\":\"pre_open_pcie_measurement\"", "pre_open_pcie_measurement type");
+  assert_contains(formatted, "\"free_vram_before\":17179869184", "free_vram_before serialized");
+  assert_contains(formatted, "\"free_vram_after\":17171480576", "free_vram_after serialized");
+  assert_contains(formatted, "\"free_vram_delta\":-8388608", "negative free_vram_delta serialized");
+  assert_contains(formatted, "\"elapsed_ms\":42.5", "elapsed_ms serialized");
+  assert_contains(formatted, "\"cache_hit\":false", "cache_hit serialized");
+  assert_contains(formatted, "\"top_bytes\":209715200", "top_bytes serialized");
+  assert_contains(formatted, "\"scopes_measured\":24", "scopes_measured serialized");
+  assert_contains(formatted, "\"scopes_skipped_for_budget\":[\"transfer device=pcie_d2h memory=pageable bytes=209715200\"]",
+                  "scopes_skipped_for_budget serialized");
+  assert_contains(formatted, "\"scopes_skipped_for_vram\":[]", "scopes_skipped_for_vram serialized");
+
+  const std::string pre_path = "step4_pre_open_pcie_test_out.jsonl";
+  std::remove(pre_path.c_str());
+  {
+    exec::PlanTraceWriter w;
+    std::string err;
+    check(w.open(pre_path, &err), "open pre_open_pcie trace file");
+    w.write_pre_open_pcie(pre);
+    pre.cache_hit = true;
+    pre.scopes_measured = 0;
+    pre.free_vram_before = pre.free_vram_after;
+    pre.free_vram_delta = 0;
+    w.write_pre_open_pcie(pre);
+    w.close();
+    check(w.lines_written() == 2, "wrote 2 pre_open_pcie_measurement lines");
+  }
+  {
+    std::ifstream in(pre_path);
+    std::ostringstream buf;
+    buf << in.rdbuf();
+    const auto lines = split_lines(buf.str());
+    check(lines.size() == 2, "read back 2 pre_open_pcie_measurement lines");
+    assert_contains(lines[0], "\"cache_hit\":false", "cold line cache_hit=false");
+    assert_contains(lines[1], "\"cache_hit\":true", "warm line cache_hit=true");
+  }
+  std::remove(pre_path.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -566,5 +621,6 @@ int main() {
   test_distinct_runner_up_tie_label_and_decode_reuse();
   test_assumed_values_tags();
   test_load_capability_trace();
+  test_pre_open_pcie_trace();
   return flyx::test::finish("step4_plan_trace_test");
 }

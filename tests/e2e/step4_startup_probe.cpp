@@ -1125,7 +1125,7 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
     req.block_index = rep_block;
     req.rows = rows;
     req.context_pos = std::max(0, context_pos);
-    req.repeats = std::max(3, repeats);
+    req.repeats = (repeats == 2) ? 2 : std::max(3, repeats);
     req.force_round = force_round;
     req.fused = 1;
     const bool single_stage = (expected_stage_ids.size() == 1);
@@ -1204,6 +1204,12 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
   const bool cold_ok = exec::run_startup_measurement(scopes, ops, opts, &cold_speed, &cold_rep);
   if (!cold_ok) {
     std::fprintf(stderr, "Cold startup measurement FAILED: %s\n", cold_rep.refusal_reason.c_str());
+    for (const auto& m : cold_rep.missing_scopes) {
+      std::fprintf(stderr, "  MISSING: %s\n", m.c_str());
+    }
+    for (const auto& v : cold_rep.scopes_skipped_for_vram) {
+      std::fprintf(stderr, "  VRAM_SKIPPED: %s\n", v.c_str());
+    }
     return 1;
   }
 
@@ -2188,7 +2194,7 @@ int main(int argc, char** argv) {
     req.block_index = rep_block;
     req.rows = rows;
     req.context_pos = std::max(0, context_pos);
-    req.repeats = std::max(3, repeats);
+    req.repeats = (repeats == 2) ? 2 : std::max(3, repeats);
     req.force_round = (rows <= FLYX_MAX_ROWS) ? 1 : 0;
     req.fused = 1;
     const bool single_stage = (expected_stage_ids.size() == 1);

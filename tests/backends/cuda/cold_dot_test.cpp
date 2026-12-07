@@ -1620,6 +1620,14 @@ int main() {
                             expected) <= 2e-6 * norm,
                   "compressed CPU GEMV vs float64 for dtype " + std::to_string(dtype));
     }
+    if (dtype == FLYX_DT_GGML_IQ4_XS) {
+      test::check(cuda::cold_float_kernel(dtype, cols, cuda::CpuIsa::avx2) == nullptr,
+                  "IQ4_XS float kernel stays unset so default dispatch is scalar");
+      const float scalar_v = cuda::cold_dot_limited(dtype, data.data(), x.data(), cols, cuda::CpuIsa::scalar);
+      const float avx2_v = cuda::cold_dot_limited(dtype, data.data(), x.data(), cols, cuda::CpuIsa::avx2);
+      test::check(std::memcmp(&scalar_v, &avx2_v, sizeof(float)) == 0,
+                  "IQ4_XS cold_dot_limited matches scalar bit-for-bit");
+    }
   }
   // expert_cpu_kernels: the CPU path's NVFP4 and Q8_0 in ggml's CPU arithmetic (cold_q8.cpp).
   {

@@ -51,6 +51,31 @@ const char* order_name(interfaces::PrefillOrder o) {
 
 }  // namespace
 
+std::string format_pre_open_pcie_trace(const PreOpenPcieTraceRecord& rec) {
+  std::ostringstream os;
+  os << std::setprecision(9);
+  os << "{\"type\":\"pre_open_pcie_measurement\""
+     << ",\"free_vram_before\":" << rec.free_vram_before
+     << ",\"free_vram_after\":" << rec.free_vram_after
+     << ",\"free_vram_delta\":" << rec.free_vram_delta
+     << ",\"elapsed_ms\":" << rec.elapsed_ms
+     << ",\"cache_hit\":" << (rec.cache_hit ? "true" : "false")
+     << ",\"top_bytes\":" << rec.top_bytes
+     << ",\"scopes_measured\":" << rec.scopes_measured
+     << ",\"scopes_skipped_for_budget\":[";
+  for (size_t i = 0; i < rec.scopes_skipped_for_budget.size(); ++i) {
+    if (i > 0) os << ',';
+    append_json_escaped(os, rec.scopes_skipped_for_budget[i]);
+  }
+  os << "],\"scopes_skipped_for_vram\":[";
+  for (size_t i = 0; i < rec.scopes_skipped_for_vram.size(); ++i) {
+    if (i > 0) os << ',';
+    append_json_escaped(os, rec.scopes_skipped_for_vram[i]);
+  }
+  os << "]}";
+  return os.str();
+}
+
 std::string format_startup_trace(const StartupTraceRecord& rec) {
   std::ostringstream os;
   os << std::setprecision(9);
@@ -673,6 +698,11 @@ void PlanTraceWriter::write_refusal(const std::string& what, const std::string& 
   std::string line = plan::format_refusal_trace(what, missing, invalidated);
   if (!line.empty() && line.back() == '\n') line.pop_back();
   write_line(line);
+}
+
+void PlanTraceWriter::write_pre_open_pcie(const PreOpenPcieTraceRecord& rec) {
+  if (!enabled()) return;
+  write_line(format_pre_open_pcie_trace(rec));
 }
 
 void PlanTraceWriter::write_raw_line(const std::string& json_line) {

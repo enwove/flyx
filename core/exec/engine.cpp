@@ -9581,6 +9581,74 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     return false;
   }
   const auto* ple = interfaces::ple_table(file_);
+  const bool live_startup_probe = !new_planner_speed_injected_ && flyx_backend_has_startup_probe(api_);
+  uint64_t pre_open_top_bytes = 0;
+  if (live_startup_probe) {
+    new_planner_speed_ = {};
+    std::error_code ec;
+    step4_cache_dir_ = os::strata_profile_dir() + "/plan_cache";
+    std::filesystem::create_directories(os::to_path(step4_cache_dir_), ec);
+    step4_cache_id_ = exec::StartupCacheIdentity{};
+    step4_cache_id_.gpu_name = device_.name;
+    step4_cache_id_.mem_total = device_.mem_total;
+    step4_cache_id_.sm_major = device_.sm_major;
+    step4_cache_id_.sm_minor = device_.sm_minor;
+    step4_cache_id_.sm_count = device_.sm_count;
+    step4_cache_id_.driver_version = os::gpu_driver_version();
+    step4_cache_id_.backend_name = backend_name_;
+    step4_cache_id_.backend_build = backend_build_;
+    step4_cache_id_.model_id = std::to_string(files_id_) + "|" + clean_backend_opts +
+                               "|ctx=" + std::to_string(target_ctx) +
+                               "|prefill=" + std::to_string(opt_.prefill_chunk);
+    std::string did;
+    for (int d = 0; d < model_->drafters(); ++d) {
+      if (!did.empty()) did += "+";
+      did += model_->drafter_name(d);
+    }
+    step4_cache_id_.drafter_id = did.empty() ? std::string("none") : did;
+
+    pre_open_top_bytes = exec::compute_pre_open_pcie_top_bytes(model_->desc());
+    exec::StartupProbeOps pre_ops = exec::make_backend_startup_probe_ops(api_);
+    exec::StartupMeasurementOptions pre_opts;
+    pre_opts.repeats = 3;
+    pre_opts.budget_ms = 240000.0;
+    pre_opts.cache_dir = step4_cache_dir_;
+    pre_opts.cache_id = step4_cache_id_;
+    pre_opts.persist_on_success = true;
+    pre_opts.allow_vram_skip_wide = true;
+
+    exec::PreOpenPcieMeasurementReport pre_rep;
+    const bool pre_ok = exec::run_pre_open_pcie_measurement(
+        pre_open_top_bytes, pre_ops, pre_opts, &new_planner_speed_, &pre_rep);
+    if (!opt_.plan_trace_path.empty()) {
+      exec::PreOpenPcieTraceRecord trec;
+      trec.free_vram_before = pre_rep.free_vram_before;
+      trec.free_vram_after = pre_rep.free_vram_after;
+      trec.free_vram_delta =
+          static_cast<int64_t>(pre_rep.free_vram_after) - static_cast<int64_t>(pre_rep.free_vram_before);
+      trec.elapsed_ms = pre_rep.elapsed_ms;
+      trec.cache_hit = pre_rep.cache_hit;
+      trec.top_bytes = pre_rep.top_bytes;
+      trec.scopes_measured = pre_rep.scopes_measured;
+      for (const auto& bss : pre_rep.scopes_skipped_for_budget) {
+        trec.scopes_skipped_for_budget.push_back(bss.scope_label);
+      }
+      trec.scopes_skipped_for_vram = pre_rep.scopes_skipped_for_vram;
+      trace_append_line(opt_.plan_trace_path, exec::format_pre_open_pcie_trace(trec));
+    }
+    if (!pre_ok) {
+      const std::string r = fit_refusal_reason(
+          "unmeasured_scope",
+          pre_rep.refusal_reason.empty() ? "pre-open PCIe measurement refused" : pre_rep.refusal_reason);
+      emit_trace_refusal(r);
+      if (err) *err = r;
+      return false;
+    }
+    if (api_->probe) {
+      flyx_device_info refreshed{};
+      if (api_->probe(&refreshed) == 0) device_ = refreshed;
+    }
+  }
   // Resolve model default KV cache precision identically to Engine::load:
   // binary16 only where GPU free memory beside the text weights reaches kRoomyBytes (32 GB),
   // else FP8 when the model defaults to FP8 KV (matching old planner bit-for-bit).
@@ -9919,80 +9987,49 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         source_entries.push_back(entry);
     }
 
-    const bool live_startup_probe = !new_planner_speed_injected_ && flyx_backend_has_startup_probe(api_);
     if (live_startup_probe) {
-      std::error_code ec;
-      step4_cache_dir_ = os::strata_profile_dir() + "/plan_cache";
-      std::filesystem::create_directories(os::to_path(step4_cache_dir_), ec);
-      step4_cache_id_ = exec::StartupCacheIdentity{};
-      step4_cache_id_.gpu_name = device_.name;
-      step4_cache_id_.mem_total = device_.mem_total;
-      step4_cache_id_.sm_major = device_.sm_major;
-      step4_cache_id_.sm_minor = device_.sm_minor;
-      step4_cache_id_.sm_count = device_.sm_count;
-      step4_cache_id_.driver_version = os::gpu_driver_version();
-      step4_cache_id_.backend_name = backend_name_;
-      step4_cache_id_.backend_build = backend_build_;
-      step4_cache_id_.model_id = std::to_string(files_id_) + "|" + clean_backend_opts +
-                                 "|ctx=" + std::to_string(target_ctx) +
-                                 "|prefill=" + std::to_string(opt_.prefill_chunk);
-      std::string did;
-      for (int d = 0; d < model_->drafters(); ++d) {
-        if (!did.empty()) did += "+";
-        did += model_->drafter_name(d);
-      }
-      step4_cache_id_.drafter_id = did.empty() ? std::string("none") : did;
-
-      const std::string gpu_key = exec::startup_cache_key(step4_cache_id_);
-      const std::string model_key = exec::model_startup_cache_key(step4_cache_id_);
-      const std::string dist_key = exec::round_distribution_cache_key(step4_cache_id_);
-      double cached_ev = 0.0;
-      (void)exec::load_startup_measurements(step4_cache_dir_, gpu_key, &new_planner_speed_, &cached_ev);
-      (void)exec::load_model_startup_measurements(step4_cache_dir_, model_key, &new_planner_speed_);
-      (void)exec::load_round_distribution(step4_cache_dir_, dist_key, &step4_round_dist_);
-
-      // Ensure PCIe H2D/D2H rates are measured before choose_residency (requires no open bm_).
-      plan::TimeSource pre_ts(new_planner_speed_, plan::BatchKind::single);
-      const auto h2d_chk = pre_ts.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_h2d,
-                                                   plan::HostMemoryClass::pinned, 16.0 * 1024.0 * 1024.0);
-      const auto tiny_h2d = pre_ts.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_h2d,
-                                                       plan::HostMemoryClass::pinned, 512.0);
-      const auto tiny_d2h = pre_ts.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_d2h,
-                                                       plan::HostMemoryClass::pinned, 512.0);
-      if ((!h2d_chk.ok || !tiny_h2d.ok || !tiny_d2h.ok) && api_->startup_measure_pcie) {
-        double max_exp_b = 4.0 * 1024.0 * 1024.0;
-        double max_layer_b = 32.0 * 1024.0 * 1024.0;
-        for (const auto& lm : last_layer_meta) {
-          if (lm.per_expert_bytes > 0) max_exp_b = std::max(max_exp_b, double(lm.per_expert_bytes));
-          if (lm.dense_bytes > 0) max_layer_b = std::max(max_layer_b, double(lm.dense_bytes));
+      uint64_t meta_top_bytes = 0;
+      for (const auto& lm : last_layer_meta) {
+        meta_top_bytes = std::max(meta_top_bytes, lm.dense_bytes);
+        if (lm.n_experts > 0 && lm.per_expert_bytes > 0) {
+          meta_top_bytes = std::max(meta_top_bytes, lm.per_expert_bytes * uint64_t(lm.n_experts));
         }
-        const double pre_sizes[] = {512.0, 2048.0, 4096.0, 16384.0, max_exp_b, max_layer_b,
-                                    std::max(max_layer_b * 2.0, 64.0 * 1024.0 * 1024.0)};
-        for (int dir = 0; dir <= 1; ++dir) {
-          for (int pin = 0; pin <= 1; ++pin) {
-            plan::MeasurementSeries ms;
-            ms.varies = plan::MeasurementSeries::Varies::bytes;
-            ms.batch = plan::BatchKind::single;
-            ms.device = (dir == 0) ? interfaces::WorkStage::Device::pcie_h2d
-                                   : interfaces::WorkStage::Device::pcie_d2h;
-            ms.host_memory_class = (pin == 1) ? plan::HostMemoryClass::pinned : plan::HostMemoryClass::pageable;
-            for (double sz : pre_sizes) {
-              if (pin == 0 && (sz == 512.0 || sz == 2048.0 || sz == 16384.0)) continue;
-              flyx_startup_point_result pr{};
-              if (api_->startup_measure_pcie(dir, pin, static_cast<uint64_t>(sz), 3, &pr) == 0 && pr.ok &&
-                  pr.sample_count >= 3 && pr.min_ms > 0.0 && pr.max_ms >= pr.min_ms) {
-                ms.points.push_back(
-                    plan::MeasurementSeries::Point{0, 0, 0, sz, pr.min_ms, pr.max_ms, pr.sample_count, sz});
-              }
-            }
-            if (!ms.points.empty()) {
-              std::string diag;
-              plan::insert_measurement_series(new_planner_speed_, ms, &diag);
-              ++new_planner_speed_.version;
-            }
+      }
+      auto accumulate_layer_entries = [&](const std::vector<plan::MemoryEntry>& vec) {
+        std::vector<uint64_t> l_dense(size_t(n_layers), 0);
+        std::vector<uint64_t> l_exp(size_t(n_layers), 0);
+        for (const auto& e : vec) {
+          if (e.layer < 0 || e.layer >= n_layers) continue;
+          if (e.kind == plan::MemoryEntry::Kind::whole_layer) {
+            l_dense[size_t(e.layer)] = new_planner_sat_add(l_dense[size_t(e.layer)], e.bytes);
+          } else if (e.kind == plan::MemoryEntry::Kind::moe_expert) {
+            l_exp[size_t(e.layer)] = new_planner_sat_add(l_exp[size_t(e.layer)], e.bytes);
           }
         }
+        for (size_t i = 0; i < l_dense.size(); ++i) {
+          meta_top_bytes = std::max({meta_top_bytes, l_dense[i], l_exp[i]});
+        }
+      };
+      accumulate_layer_entries(entries);
+      accumulate_layer_entries(source_entries);
+      if (meta_top_bytes > pre_open_top_bytes) {
+        pre_open_top_bytes = meta_top_bytes;
+        exec::StartupProbeOps pre_ops = exec::make_backend_startup_probe_ops(api_);
+        exec::StartupMeasurementOptions pre_opts;
+        pre_opts.repeats = 3;
+        pre_opts.budget_ms = 240000.0;
+        pre_opts.cache_dir = step4_cache_dir_;
+        pre_opts.cache_id = step4_cache_id_;
+        pre_opts.persist_on_success = true;
+        pre_opts.allow_vram_skip_wide = true;
+        exec::PreOpenPcieMeasurementReport ext_rep;
+        (void)exec::run_pre_open_pcie_measurement(pre_open_top_bytes, pre_ops, pre_opts, &new_planner_speed_,
+                                                  &ext_rep);
       }
+      const std::string model_key = exec::model_startup_cache_key(step4_cache_id_);
+      const std::string dist_key = exec::round_distribution_cache_key(step4_cache_id_);
+      (void)exec::load_model_startup_measurements(step4_cache_dir_, model_key, &new_planner_speed_);
+      (void)exec::load_round_distribution(step4_cache_dir_, dist_key, &step4_round_dist_);
     }
 
     const int backend_max_pre = backend_max_prefill_rows();
@@ -11541,15 +11578,21 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     }
 
     exec::TransferProbeSizes t_sizes;
-    t_sizes.tiny_activation_bytes = 4096.0;
-    double single_exp_b = 0.0, single_layer_b = 0.0;
+    t_sizes.tiny_activation_bytes =
+        pre_open_top_bytes > 0 ? std::min(4096.0, double(pre_open_top_bytes)) : 4096.0;
+    double single_exp_b = 0.0, single_layer_b = 0.0, all_exp_b = 0.0;
     for (const auto& lm : new_planner_.layer_meta) {
-      if (lm.per_expert_bytes > 0) single_exp_b = std::max(single_exp_b, double(lm.per_expert_bytes));
+      if (lm.per_expert_bytes > 0) {
+        single_exp_b = std::max(single_exp_b, double(lm.per_expert_bytes));
+        all_exp_b = std::max(all_exp_b, double(lm.per_expert_bytes) * double(std::max(1, lm.n_experts)));
+      }
       if (lm.dense_bytes > 0) single_layer_b = std::max(single_layer_b, double(lm.dense_bytes));
     }
-    t_sizes.single_expert_bytes = single_exp_b > 0.0 ? single_exp_b : (4.0 * 1024.0 * 1024.0);
-    t_sizes.single_layer_bytes = single_layer_b > 0.0 ? single_layer_b : (32.0 * 1024.0 * 1024.0);
-    t_sizes.max_batch_bytes = std::max(t_sizes.single_layer_bytes * 2.0, 64.0 * 1024.0 * 1024.0);
+    t_sizes.single_expert_bytes = single_exp_b;
+    t_sizes.single_layer_bytes = single_layer_b > 0.0 ? single_layer_b : double(pre_open_top_bytes);
+    t_sizes.max_batch_bytes =
+        pre_open_top_bytes > 0 ? std::max({t_sizes.single_layer_bytes, all_exp_b, double(pre_open_top_bytes)})
+                               : std::max(t_sizes.single_layer_bytes * 2.0, 64.0 * 1024.0 * 1024.0);
     if (model_layer_offset) {
       t_sizes.max_batch_bytes = std::max(t_sizes.max_batch_bytes,
                                          double(std::max(pass_layers.embed_bytes, pass_layers.head_bytes)));

@@ -661,7 +661,9 @@ int startup_measure_pcie(int32_t direction, int32_t pinned, uint64_t bytes, int3
     return fail(out->error);
   }
   if (device_lost()) return fail_device_lost();
-  const int n = std::max<int>(3, repeats);
+  // Rule 11 (>= 0.5 s): repeats == 2 (or < 0) encodes no-warmup 0 + 2 timed runs (Rule 9).
+  const bool no_warmup = (repeats == 2 || repeats < 0);
+  const int n = no_warmup ? std::max<int>(2, repeats < 0 ? -repeats : repeats) : std::max<int>(3, repeats);
 
   void* dev = nullptr;
   void* pin_host = nullptr;
@@ -735,7 +737,7 @@ int startup_measure_pcie(int32_t direction, int32_t pinned, uint64_t bytes, int3
       return std::max(1e-5, double(ms));
     };
 
-    (void)run_once();  // 1 warmup pass
+    if (!no_warmup) (void)run_once();  // 1 warmup pass (skipped under Rule 11 >= 0.5 s)
     double min_ms = std::numeric_limits<double>::infinity();
     double max_ms = 0.0;
     for (int i = 0; i < n; ++i) {
@@ -770,7 +772,9 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
   }
   const int R = req->rows;
   const int ctx = req->context_pos;
-  const int n = std::max<int>(3, req->repeats);
+  // Rule 11 (>= 0.5 s): repeats == 2 (or < 0) encodes no-warmup 0 + 2 timed runs (Rule 9).
+  const bool no_warmup = (req->repeats == 2 || req->repeats < 0);
+  const int n = no_warmup ? std::max<int>(2, req->repeats < 0 ? -req->repeats : req->repeats) : std::max<int>(3, req->repeats);
   const bool is_fused_batch = (req->force_round == 2) && (R <= FLYX_MAX_ROWS);
   const bool is_round = (req->force_round != 0) && (R <= FLYX_MAX_ROWS);
   if ((!is_round && R > m->prefill_launch_rows) || int64_t(ctx) + R + FLYX_MAX_ROWS > INT_MAX) {
@@ -1084,7 +1088,7 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
         scrub_out = s.alloc<int>(size_t(scrub_rows));
       }
     }
-    const int n_warm = (R <= 64) ? 2 : 1;
+    const int n_warm = no_warmup ? 0 : ((R <= 64) ? 2 : 1);
     for (int w = 0; w < n_warm; ++w) {
       if (w + 1 == n_warm) {
         collector.reset();
@@ -1271,7 +1275,9 @@ int startup_measure_cpu_moe(flyx_bmodel* m, int32_t block_index, int32_t rows, i
     return fail(out->error);
   }
   const int thr = std::clamp(cpu_threads > 0 ? cpu_threads : default_cpu_moe_threads(m), 1, 64);
-  const int n = std::max<int>(3, repeats);
+  // Rule 11 (>= 0.5 s): repeats == 2 (or < 0) encodes no-warmup 0 + 2 timed runs (Rule 9).
+  const bool no_warmup = (repeats == 2 || repeats < 0);
+  const int n = no_warmup ? std::max<int>(2, repeats < 0 ? -repeats : repeats) : std::max<int>(3, repeats);
   const CpuIsa isa = cold_fast_isa();
 
   try {
@@ -1392,7 +1398,7 @@ int startup_measure_cpu_moe(flyx_bmodel* m, int32_t block_index, int32_t rows, i
         cold_visit(pool, visit);
       };
 
-      run_one();  // 1 warmup
+      if (!no_warmup) run_one();  // 1 warmup (skipped under Rule 11 >= 0.5 s)
       double min_ms = std::numeric_limits<double>::infinity();
       double max_ms = 0.0;
       for (int rep = 0; rep < n; ++rep) {
@@ -1569,7 +1575,7 @@ int startup_measure_cpu_moe(flyx_bmodel* m, int32_t block_index, int32_t rows, i
       });
     };
 
-    run_split_visit();  // 1 warmup
+    if (!no_warmup) run_split_visit();  // 1 warmup (skipped under Rule 11 >= 0.5 s)
     double min_ms = std::numeric_limits<double>::infinity();
     double max_ms = 0.0;
     for (int rep = 0; rep < n; ++rep) {
