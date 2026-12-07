@@ -225,8 +225,8 @@ int find_rep_block(const interfaces::Model& model, const ExtractedModelInfo& inf
   const auto& k = scope.kernel;
   const auto& d = scope.dims;
   const flyx_model_desc& desc = model.desc();
-  if (k == "cuda_hc_mix" && info.hc_mix_block >= 0) return info.hc_mix_block;
-  if (k == "cuda_hc_scatter" && info.hc_scatter_block >= 0) return info.hc_scatter_block;
+  if (k.rfind("cuda_hc_mix", 0) == 0 && info.hc_mix_block >= 0) return info.hc_mix_block;
+  if (k.rfind("cuda_hc_scatter", 0) == 0 && info.hc_scatter_block >= 0) return info.hc_scatter_block;
   if (k == "cuda_ple" && info.ple_block >= 0) return info.ple_block;
   for (const auto& l : info.layers) {
     if (k.find("gdn") != std::string::npos && l.mixer_block >= 0 &&
@@ -404,7 +404,8 @@ std::shared_ptr<plan::MemoryTable> make_dryrun_memory_table(
     int max_experts_any, int max_kv_positions, uint64_t host_ram_budget, int buffer_count,
     const flyx_memory_info& mem_info, const std::vector<int>& legal_widths,
     const std::vector<interfaces::ColdExpertPath>& cold_paths,
-    const std::vector<interfaces::PrefillOrder>& orders) {
+    const std::vector<interfaces::PrefillOrder>& orders,
+    interfaces::PrefillOrder obs_order, interfaces::ColdExpertPath obs_cold) {
   const auto* api = engine.api();
   flyx_bmodel* bm = const_cast<flyx_bmodel*>(engine.bmodel());
   const auto& model = engine.model();
@@ -433,14 +434,16 @@ std::shared_ptr<plan::MemoryTable> make_dryrun_memory_table(
       ++n_moe_layers;
       const uint64_t eb = d.moe_expert_one_bytes > 0 ? uint64_t(d.moe_expert_one_bytes) : 1;
       single_exp_bytes_avg += eb;
+      const int layer_r0 =
+          (l < int(baked.residency.size())) ? baked.residency[size_t(l)].resident_experts : r0_experts;
       for (int e = 0; e < d.n_experts; ++e) {
         plan::MemoryEntry me;
         me.layer = l;
         me.expert = e;
-        me.location = (l < gpu_layers && e < r0_experts) ? plan::MemoryLocation::gpu : plan::MemoryLocation::pinned_ram;
+        me.location = (l < gpu_layers && e < layer_r0) ? plan::MemoryLocation::gpu : plan::MemoryLocation::pinned_ram;
         me.bytes = eb;
         me.kind = plan::MemoryEntry::Kind::moe_expert;
-        me.path = snap.cold_path;
+        me.path = obs_cold;
         entries.push_back(me);
       }
     }
@@ -458,15 +461,18 @@ std::shared_ptr<plan::MemoryTable> make_dryrun_memory_table(
 
   const uint64_t total_ram = std::max<uint64_t>(host_ram_budget, 128ull << 30);
 
-  auto fill_open_opts = [max_kv_positions](const plan::QuoteRequest& req, std::string& opt_str) -> flyx_open_options {
+  auto fill_open_opts = [&model, max_kv_positions, total_ram](const plan::QuoteRequest& req,
+                                                             std::string& opt_str) -> flyx_open_options {
     flyx_open_options oo{};
     oo.max_ctx = max_kv_positions;
     oo.gpu_layers_plus_one = flyx_encode_cap(req.gpu_layers);
     oo.gpu_experts_plus_one = flyx_encode_cap(req.gpu_experts_per_layer);
+    oo.kv_fp8 = model.kv_fp8_by_default() ? 1 : 0;
+    oo.ple_host_room = total_ram / 2;
     switch (req.cold_path) {
       case interfaces::ColdExpertPath::cpu: opt_str = "expert_path=cpu"; break;
-      case interfaces::ColdExpertPath::gpu_reads_ram: opt_str = "expert_path=mapped"; break;
-      case interfaces::ColdExpertPath::gpu_and_cpu: opt_str = "expert_path=hybrid"; break;
+      case interfaces::ColdExpertPath::gpu_reads_ram: opt_str = "expert_path=mapped,expert_hybrid=0"; break;
+      case interfaces::ColdExpertPath::gpu_and_cpu: opt_str = "expert_path=mapped,expert_hybrid=1"; break;
     }
     oo.options = opt_str.c_str();
     return oo;
@@ -511,8 +517,8 @@ std::shared_ptr<plan::MemoryTable> make_dryrun_memory_table(
   const std::string r0_cand_id =
       baked.start_candidate_id && !baked.start_candidate_id->empty()
           ? *baked.start_candidate_id
-          : plan::format_candidate_id(gpu_layers, r0_experts, r0_dev_pos, copies, r0_strata, snap.order,
-                                      snap.cold_path, std::nullopt, baked.shared_row_buffers);
+          : plan::format_candidate_id(gpu_layers, r0_experts, r0_dev_pos, copies, r0_strata, obs_order,
+                                      obs_cold, std::nullopt, baked.shared_row_buffers);
 
   // Query baseline R0 workspace so wider candidates bill incremental workspace above shared buffers.
   uint64_t r0_ws = mem_info.workspace;
@@ -521,8 +527,8 @@ std::shared_ptr<plan::MemoryTable> make_dryrun_memory_table(
     r0_req.gpu_layers = gpu_layers;
     r0_req.gpu_experts_per_layer = r0_experts;
     r0_req.rows_per_pass = baked.shared_row_buffers;
-    r0_req.cold_path = snap.cold_path;
-    r0_req.order = snap.order;
+    r0_req.cold_path = obs_cold;
+    r0_req.order = obs_order;
     std::string opt_str;
     flyx_open_options oo = fill_open_opts(r0_req, opt_str);
     flyx_load_estimate est0{};
@@ -587,8 +593,8 @@ std::shared_ptr<plan::MemoryTable> make_dryrun_memory_table(
   qgrid.committed_sessions = 1;
   qgrid.start_candidate_id = r0_cand_id;
   qgrid.end_candidate_id = baked.end_candidate_id.value_or(r0_cand_id);
-  qgrid.end_order = snap.order;
-  qgrid.end_cold_path = snap.cold_path;
+  qgrid.end_order = obs_order;
+  qgrid.end_cold_path = obs_cold;
   qgrid.layout = base_layout;
   if (base_layout.n_device_positions > 0 && base_layout.device_positions_per_cache) {
     qgrid.device_positions_per_cache.assign(
@@ -683,6 +689,58 @@ std::shared_ptr<plan::MemoryTable> make_dryrun_memory_table(
   if (!qrep.first_refusal.empty()) {
     std::printf("  first post-open quote refusal: %s\n", qrep.first_refusal.c_str());
   }
+  // CandidateSource requires exact L2 return bills (cand_id -> end_id) for stay variants where
+  // width/order/cold_path differ from end_id; issue any missing stay returns until post_open_quotes adds them.
+  {
+    const std::optional<plan::MemoryTable::AvailableMemory> live_snap(live_am);
+    const auto existing = table->issued_bills();
+    for (const auto& b : existing) {
+      if (b.pre_open || b.borrow_target.has_value()) continue;
+      if (!b.prior_candidate_id.has_value() || *b.prior_candidate_id != qgrid.start_candidate_id) continue;
+      if (b.candidate_id == qgrid.end_candidate_id) continue;
+      bool has_ret = false;
+      for (const auto& eb : existing) {
+        if (!eb.pre_open && !eb.borrow_target.has_value() && eb.candidate_id == qgrid.end_candidate_id &&
+            eb.prior_candidate_id.has_value() && *eb.prior_candidate_id == b.candidate_id) {
+          has_ret = true;
+          break;
+        }
+      }
+      if (has_ret) continue;
+      plan::QuoteRequest ret_qr;
+      ret_qr.gpu_layers = qgrid.gpu_layers;
+      ret_qr.gpu_experts_per_layer = qgrid.r0_experts;
+      ret_qr.rows_per_pass = std::max(1, qgrid.shared_row_buffers);
+      ret_qr.kv_full_precision_rows = qgrid.kv_full_precision_rows;
+      ret_qr.order = qgrid.end_order;
+      ret_qr.cold_path = qgrid.end_cold_path;
+      ret_qr.committed_sessions = qgrid.committed_sessions;
+      ret_qr.pre_open = false;
+      ret_qr.device_positions_per_cache = qgrid.device_positions_per_cache;
+      ret_qr.copy_host_per_cache = qgrid.copy_host_per_cache;
+      ret_qr.layout = qgrid.layout;
+      ret_qr.source_layout = qgrid.layout;
+      if (!ret_qr.device_positions_per_cache.empty()) {
+        ret_qr.layout.n_device_positions = int32_t(ret_qr.device_positions_per_cache.size());
+        ret_qr.layout.device_positions_per_cache = ret_qr.device_positions_per_cache.data();
+        ret_qr.source_layout->n_device_positions = int32_t(ret_qr.device_positions_per_cache.size());
+        ret_qr.source_layout->device_positions_per_cache = ret_qr.device_positions_per_cache.data();
+      }
+      if (!ret_qr.copy_host_per_cache.empty()) {
+        ret_qr.layout.n_copy_host = int32_t(ret_qr.copy_host_per_cache.size());
+        ret_qr.layout.copy_host_per_cache = ret_qr.copy_host_per_cache.data();
+        ret_qr.source_layout->n_copy_host = int32_t(ret_qr.copy_host_per_cache.size());
+        ret_qr.source_layout->copy_host_per_cache = ret_qr.copy_host_per_cache.data();
+      }
+      ret_qr.layer_residency = qgrid.r0_layer_residency;
+      ret_qr.current_candidate_id = b.candidate_id;
+      ret_qr.return_bytes = 0;
+      const auto obs_ret = qgrid.observe_sizing(ret_qr, live_snap->sizing_inputs(), b.gpu_experts_per_layer,
+                                                b.rows_per_pass);
+      std::string rerr;
+      (void)table->memory_needed(ret_qr, live_snap, &rerr, nullptr, &obs_ret);
+    }
+  }
   (void)w_max;
   return table;
 }
@@ -772,7 +830,9 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
   if (auto p = std::filesystem::path(facts_path).parent_path(); !p.empty()) std::filesystem::create_directories(p);
   std::remove(trace_path.c_str());
 
-  set_env_var("FLYX_USE_NEW_PLANNER", "1");
+  // Isolate Step 4 dryrun from Engine::run_new_planner_load while it is under repair:
+  // open at baseline R0 under legacy load, then re-enable FLYX_USE_NEW_PLANNER for Step 4.
+  set_env_var("FLYX_USE_NEW_PLANNER", "0");
 
   EngineOptions eo;
   eo.backend = "cuda";
@@ -787,6 +847,7 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
     std::fprintf(stderr, "Engine::load failed: %s\n", err.c_str());
     return 1;
   }
+  set_env_var("FLYX_USE_NEW_PLANNER", "1");
 
   const auto& snap = engine->shadow_snapshot();
   const auto& model = engine->model();
@@ -811,8 +872,48 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
           : FLYX_DT_BF16;
   const ExtractedModelInfo minfo = extract_model_info(model, kv_dt);
   const int n_layers = int(minfo.layers.size());
-  const int gpu_layers = snap.gpu_layers >= 0 ? snap.gpu_layers : n_layers;
-  const int gpu_experts = std::max(0, snap.gpu_experts_per_layer);
+  int gpu_layers = snap.gpu_layers >= 0 ? snap.gpu_layers : n_layers;
+  int gpu_experts = std::max(0, snap.gpu_experts_per_layer);
+  interfaces::PrefillOrder obs_order = snap.order;
+  interfaces::ColdExpertPath obs_cold = snap.cold_path;
+  if (flyx_backend_has_opened_placement(api)) {
+    flyx_opened_placement op{};
+    if (api->opened_placement(bm, &op) == 0) {
+      if (op.gpu_layers >= 0) gpu_layers = op.gpu_layers;
+      if (op.gpu_experts_per_layer >= 0) gpu_experts = op.gpu_experts_per_layer;
+      if (op.prefill_order == FLYX_OBSERVED_ORDER_LAYER_BY_LAYER) {
+        obs_order = interfaces::PrefillOrder::layer_by_layer;
+      } else if (op.prefill_order == FLYX_OBSERVED_ORDER_PASS_BY_PASS) {
+        obs_order = interfaces::PrefillOrder::pass_by_pass;
+      }
+      if (op.cold_path == FLYX_OBSERVED_COLD_GPU_AND_CPU) {
+        obs_cold = interfaces::ColdExpertPath::gpu_and_cpu;
+      } else if (op.cold_path == FLYX_OBSERVED_COLD_CPU) {
+        obs_cold = interfaces::ColdExpertPath::cpu;
+      } else if (op.cold_path == FLYX_OBSERVED_COLD_GPU_READS_RAM) {
+        obs_cold = interfaces::ColdExpertPath::gpu_reads_ram;
+      }
+    }
+  }
+  std::vector<int32_t> opened_split;
+  if (flyx_backend_has_exact_load(api) && api->opened_expert_split) {
+    std::vector<int32_t> split(size_t(n_layers), 0);
+    if (api->opened_expert_split(bm, split.data(), uint32_t(split.size())) == 0) {
+      opened_split = std::move(split);
+      if (gpu_experts <= 0) {
+        int64_t moe_sum = 0;
+        int moe_cnt = 0;
+        for (int l = 0; l < n_layers; ++l) {
+          if (minfo.layers[size_t(l)].moe_experts > 0) {
+            moe_sum += opened_split[size_t(l)];
+            ++moe_cnt;
+          }
+        }
+        gpu_experts = moe_cnt > 0 ? int(moe_sum / moe_cnt)
+                                  : *std::max_element(opened_split.begin(), opened_split.end());
+      }
+    }
+  }
   const int ctx_max = std::max(32784, engine->full_session().layout.max_ctx);
   const int seq_dev_pos = snap.seq_layout ? snap.seq_layout->device_positions : ctx_max;
 
@@ -894,7 +995,7 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
     // Extract authoritative LayerDims & FLOPs from model.layer_work.
     interfaces::LayerWorkInput qin;
     qin.layer_index = l;
-    qin.placement = plan::layer_inputs_for(plan::OffloadPlan{lr.resident_experts, 1, snap.cold_path, snap.order, false},
+    qin.placement = plan::layer_inputs_for(plan::OffloadPlan{lr.resident_experts, 1, obs_cold, obs_order, false},
                                            baked, l);
     if (qin.placement.stream_weights && !qin.placement.weight_upload_bytes) qin.placement.weight_upload_bytes = 0.0;
     if (qin.placement.weight_on_disk && !qin.placement.disk_read_bytes) qin.placement.disk_read_bytes = 0.0;
@@ -986,8 +1087,8 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
   const int r0_strata = have_r0_sz ? r0_sz.strata_from : (snap.seq_size ? snap.seq_size->strata_from : base_layout.strata_from);
   const int r0_copies = have_r0_sz ? r0_sz.copies : (snap.seq_size ? snap.seq_size->copies : 0);
   const std::string r0_cand_id = plan::format_candidate_id(
-      gpu_layers, gpu_experts, r0_dev_pos, r0_copies, r0_strata, snap.order,
-      snap.cold_path, std::nullopt, baked.shared_row_buffers);
+      gpu_layers, gpu_experts, r0_dev_pos, r0_copies, r0_strata, obs_order,
+      obs_cold, std::nullopt, baked.shared_row_buffers);
   baked.start_candidate_id = r0_cand_id;
   baked.end_candidate_id = r0_cand_id;
 
@@ -1025,7 +1126,7 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
   const int buf_count = 2;
   auto mem_table = make_dryrun_memory_table(*engine, minfo, baked, layer_dims, gpu_layers, gpu_experts, w_max,
                                             max_experts_any, ctx_max, host_ram_budget, buf_count, mem_info,
-                                            legal_widths, supported_cps, supported_orders);
+                                            legal_widths, supported_cps, supported_orders, obs_order, obs_cold);
 
   const auto issued_by_qid = [&]() {
     std::map<std::string, plan::MemoryNeeded::CandidateQuote> m;

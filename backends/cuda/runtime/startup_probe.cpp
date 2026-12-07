@@ -686,6 +686,17 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
     }
     out->crossed_kv_boundary = 0;
 
+    const int saved_prefill_rows = m->prefill_rows;
+    struct PrefillRestoreGuard {
+      flyx_bmodel* model;
+      bool active;
+      int saved_rows;
+      ~PrefillRestoreGuard() {
+        if (active && model && model->prefill_slab && saved_rows > 0 && model->prefill_rows > saved_rows) {
+          (void)ensure_prefill_rows(model, saved_rows);
+        }
+      }
+    } prefill_restore{m, !is_round, saved_prefill_rows};
     std::unique_lock<std::mutex> prefill_lock(m->prefill_mu, std::defer_lock);
     RowBufs round_bufs{};
     RowBufs* use_bufs = nullptr;

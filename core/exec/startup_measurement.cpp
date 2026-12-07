@@ -1628,6 +1628,183 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
     return best;
   };
 
+  // Measure PCIe, copy_start_ms, residency_change_ms, graph_capture_ms, and concurrent RAM BEFORE
+  // kernel stage probes so wide prefill buffer growth cannot starve device headroom.
+  // 2. Measure PCIe series across real byte ladder (H2D/D2H x pinned/pageable).
+  for (const plan::BatchKind target_batch : batch_kinds) {
+    for (const auto& ts : scopes.transfers) {
+      std::vector<plan::MeasurementSeries::Point> new_pts;
+      for (double bytes : scopes.transfer_bytes) {
+        if (has_transfer_point(index, target_batch, ts.device, ts.memory_class, bytes, repeats)) {
+          ++report->scopes_reused_from_cache;
+          continue;
+        }
+        if (!budget_ok() || !ops.measure_pcie) {
+          report->missing_scopes.push_back(transfer_scope_text(ts.device, ts.memory_class, bytes));
+          continue;
+        }
+        const ProbePointResult pr = ops.measure_pcie(ts.device, ts.memory_class, bytes, repeats);
+        if (pr.vram_skipped) {
+          const std::string label = transfer_scope_text(ts.device, ts.memory_class, bytes);
+          report->scopes_skipped_for_vram.push_back(label);
+          if (!opts.allow_vram_skip_wide) {
+            report->missing_scopes.push_back(label + " (VRAM skipped)");
+          }
+          continue;
+        }
+        if (!pr.ok || pr.sample_count < repeats || !(pr.min_ms > 0) || !(pr.max_ms >= pr.min_ms)) {
+          report->missing_scopes.push_back(transfer_scope_text(ts.device, ts.memory_class, bytes));
+          continue;
+        }
+        plan::MeasurementSeries::Point pt;
+        pt.bytes = pr.measured_bytes > 0 ? pr.measured_bytes : bytes;
+        pt.work = pt.bytes;
+        pt.min_ms = pr.min_ms;
+        pt.max_ms = pr.max_ms;
+        pt.sample_count = pr.sample_count;
+        new_pts.push_back(pt);
+        ++report->scopes_measured;
+      }
+      if (!new_pts.empty()) {
+        plan::MeasurementSeries ms;
+        ms.varies = plan::MeasurementSeries::Varies::bytes;
+        ms.batch = target_batch;
+        ms.device = ts.device;
+        ms.host_memory_class = ts.memory_class;
+        ms.points = std::move(new_pts);
+        std::string diag;
+        plan::insert_measurement_series(*speed, ms, &diag);
+        ++speed->version;
+      }
+    }
+  }
+
+  // Measure real DMA copy_start_ms when transfers are needed and copy_start_ms is not cached.
+  if (!scopes.transfers.empty() &&
+      (!plan::is_measured_fixed_cost(speed->copy_start_ms) || speed->copy_start_ms.sample_count < repeats)) {
+    if (!budget_ok() || !ops.measure_pcie) {
+      report->missing_scopes.push_back("copy_start_ms");
+    } else {
+      const ProbePointResult pr =
+          ops.measure_pcie(interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pinned, 4096.0, repeats);
+      if (pr.ok && pr.sample_count >= repeats && pr.min_ms >= 0) {
+        speed->copy_start_ms = {pr.min_ms, plan::TimeCountedBy::measurement, pr.sample_count,
+                                "pcie_h2d_4k_launch", false, std::max(0.0, pr.max_ms - pr.min_ms)};
+        ++speed->version;
+        ++report->scopes_measured;
+      } else {
+        report->missing_scopes.push_back("copy_start_ms");
+      }
+    }
+  }
+
+  // 3. Measure residency_change_ms at two genuinely distinct real deltas (small & large shrink and grow).
+  auto measure_residency_list = [&](plan::ResidencySeries::Direction dir, const std::vector<double>& sizes) {
+    if (sizes.empty()) return;
+    const size_t need_pts = std::max<size_t>(2, sizes.size());
+    if (has_residency_series_pair(*speed, dir, repeats, need_pts)) {
+      report->scopes_reused_from_cache += static_cast<int>(need_pts);
+      return;
+    }
+    std::vector<double> recorded_bytes;
+    for (size_t si = 0; si < sizes.size(); ++si) {
+      const double bytes = sizes[si];
+      const int req_samples = (si == 0) ? repeats : std::min(repeats, 2);
+      if (!budget_ok() || !ops.measure_residency) {
+        report->missing_scopes.push_back(residency_scope_text(dir, bytes));
+        continue;
+      }
+      const ProbePointResult pr = ops.measure_residency(dir, bytes, req_samples);
+      const double actual_bytes = (pr.measured_bytes > 0) ? pr.measured_bytes : bytes;
+      if (!pr.ok || pr.sample_count < req_samples || !(actual_bytes > 0) || !(pr.min_ms > 0) ||
+          !(pr.max_ms >= pr.min_ms)) {
+        report->missing_scopes.push_back(residency_scope_text(dir, bytes));
+        continue;
+      }
+      bool dup = false;
+      for (double prev : recorded_bytes) {
+        if (near_val(prev, actual_bytes)) {
+          dup = true;
+          break;
+        }
+      }
+      if (dup) {
+        report->missing_scopes.push_back(residency_scope_text(dir, actual_bytes) + " (duplicate byte size)");
+        continue;
+      }
+      recorded_bytes.push_back(actual_bytes);
+      std::string diag;
+      plan::record_residency_point(*speed, dir, actual_bytes, pr.min_ms, pr.max_ms, pr.sample_count, &diag);
+      // Estimate remap + publication overhead as total move time minus pinned DMA copy floor.
+      double remap_est = 0.0;
+      const plan::TimeSource ts_dma(*speed, plan::BatchKind::single);
+      const auto dma_dev = (dir == plan::ResidencySeries::Direction::shrink)
+                               ? interfaces::WorkStage::Device::pcie_d2h
+                               : interfaces::WorkStage::Device::pcie_h2d;
+      const auto dma_b = ts_dma.pcie_transfer_ms(dma_dev, plan::HostMemoryClass::pinned, actual_bytes);
+      if (dma_b.ok && dma_b.ms > 0.0) {
+        remap_est = std::max(0.0, pr.max_ms - dma_b.ms);
+      }
+      report->residency_deltas.push_back(ResidencyDeltaRecord{
+          dir, actual_bytes, pr.measured_pages, pr.host_mirror_present, pr.min_ms, pr.max_ms, remap_est,
+          pr.graph_invalidations, pr.sample_count});
+      ++speed->version;
+      ++report->scopes_measured;
+    }
+  };
+  measure_residency_list(plan::ResidencySeries::Direction::shrink, scopes.residency_shrink_bytes);
+  measure_residency_list(plan::ResidencySeries::Direction::grow, scopes.residency_grow_bytes);
+
+  // 4. Measure full-model graph_capture_ms where graphs are used.
+  if (scopes.measure_graph_capture) {
+    if (plan::is_measured_fixed_cost(speed->graph_capture_ms) && speed->graph_capture_ms.sample_count >= repeats) {
+      ++report->scopes_reused_from_cache;
+    } else if (!budget_ok() || !ops.measure_graph_capture) {
+      report->missing_scopes.push_back("graph_capture_ms");
+    } else {
+      const ProbePointResult pr = ops.measure_graph_capture(repeats);
+      if (!pr.ok || pr.sample_count < repeats || !(pr.min_ms >= 0) || !(pr.max_ms >= pr.min_ms)) {
+        report->missing_scopes.push_back("graph_capture_ms");
+      } else {
+        speed->graph_capture_ms = {pr.max_ms, plan::TimeCountedBy::measurement, pr.sample_count, "graph_capture",
+                                   false, std::max(0.0, pr.max_ms - pr.min_ms)};
+        ++speed->version;
+        ++report->scopes_measured;
+      }
+    }
+  }
+
+  // 4b. Measure concurrent host RAM profiles (CPU+DMA and H2D+D2H) at matched sizes, threads, and host class.
+  if (scopes.measure_concurrent_ram && ops.measure_concurrent_ram && scopes.concurrent_ram_probe_bytes >= 4096) {
+    const int thr = std::max(1, scopes.concurrent_ram_cpu_threads);
+    for (plan::HostMemoryClass mc : {plan::HostMemoryClass::pinned, plan::HostMemoryClass::pageable}) {
+      const plan::ConcurrentRamProfile* cached = nullptr;
+      for (const auto& existing : speed->concurrent_ram_profiles) {
+        if (existing.memory_class == mc && existing.cpu_threads == thr && existing.sample_count >= 2 &&
+            existing.probe_bytes > 0.0) {
+          cached = &existing;
+          break;
+        }
+      }
+      if (cached) {
+        report->concurrent_ram_profiles.push_back(*cached);
+        ++report->scopes_reused_from_cache;
+        continue;
+      }
+      if (!budget_ok()) continue;
+      if (auto measured = ops.measure_concurrent_ram(mc, scopes.concurrent_ram_probe_bytes, thr, repeats)) {
+        speed->concurrent_ram_profiles.push_back(*measured);
+        report->concurrent_ram_profiles.push_back(*measured);
+        ++speed->version;
+        ++report->scopes_measured;
+      }
+    }
+  } else {
+    report->concurrent_ram_profiles = speed->concurrent_ram_profiles;
+  }
+
+  index = plan::build_measurement_series_index(*speed);
+
   for (const plan::BatchKind target_batch : batch_kinds) {
     const int row_cap = (target_batch == plan::BatchKind::fused_decode) ? FLYX_MAX_ROWS : std::numeric_limits<int>::max();
     const plan::WorkPhase ms_phase =
@@ -2392,177 +2569,7 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
     }
   }
 
-  // 2. Measure PCIe series across real byte ladder (H2D/D2H x pinned/pageable).
-  for (const auto& ts : scopes.transfers) {
-    std::vector<plan::MeasurementSeries::Point> new_pts;
-    for (double bytes : scopes.transfer_bytes) {
-      if (has_transfer_point(index, target_batch, ts.device, ts.memory_class, bytes, repeats)) {
-        ++report->scopes_reused_from_cache;
-        continue;
-      }
-      if (!budget_ok() || !ops.measure_pcie) {
-        report->missing_scopes.push_back(transfer_scope_text(ts.device, ts.memory_class, bytes));
-        continue;
-      }
-      const ProbePointResult pr = ops.measure_pcie(ts.device, ts.memory_class, bytes, repeats);
-      if (pr.vram_skipped) {
-        const std::string label = transfer_scope_text(ts.device, ts.memory_class, bytes);
-        report->scopes_skipped_for_vram.push_back(label);
-        if (!opts.allow_vram_skip_wide) {
-          report->missing_scopes.push_back(label + " (VRAM skipped)");
-        }
-        continue;
-      }
-      if (!pr.ok || pr.sample_count < repeats || !(pr.min_ms > 0) || !(pr.max_ms >= pr.min_ms)) {
-        report->missing_scopes.push_back(transfer_scope_text(ts.device, ts.memory_class, bytes));
-        continue;
-      }
-      plan::MeasurementSeries::Point pt;
-      pt.bytes = pr.measured_bytes > 0 ? pr.measured_bytes : bytes;
-      pt.work = pt.bytes;
-      pt.min_ms = pr.min_ms;
-      pt.max_ms = pr.max_ms;
-      pt.sample_count = pr.sample_count;
-      new_pts.push_back(pt);
-      ++report->scopes_measured;
-    }
-    if (!new_pts.empty()) {
-      plan::MeasurementSeries ms;
-      ms.varies = plan::MeasurementSeries::Varies::bytes;
-      ms.batch = target_batch;
-      ms.device = ts.device;
-      ms.host_memory_class = ts.memory_class;
-      ms.points = std::move(new_pts);
-      std::string diag;
-      plan::insert_measurement_series(*speed, ms, &diag);
-      ++speed->version;
-    }
-  }
   }  // for (target_batch : batch_kinds)
-
-  // Measure real DMA copy_start_ms when transfers are needed and copy_start_ms is not cached.
-  if (!scopes.transfers.empty() &&
-      (!plan::is_measured_fixed_cost(speed->copy_start_ms) || speed->copy_start_ms.sample_count < repeats)) {
-    if (!budget_ok() || !ops.measure_pcie) {
-      report->missing_scopes.push_back("copy_start_ms");
-    } else {
-      const ProbePointResult pr =
-          ops.measure_pcie(interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pinned, 4096.0, repeats);
-      if (pr.ok && pr.sample_count >= repeats && pr.min_ms >= 0) {
-        speed->copy_start_ms = {pr.min_ms, plan::TimeCountedBy::measurement, pr.sample_count,
-                                "pcie_h2d_4k_launch", false, std::max(0.0, pr.max_ms - pr.min_ms)};
-        ++speed->version;
-        ++report->scopes_measured;
-      } else {
-        report->missing_scopes.push_back("copy_start_ms");
-      }
-    }
-  }
-
-  // 3. Measure residency_change_ms at two genuinely distinct real deltas (small & large shrink and grow).
-  auto measure_residency_list = [&](plan::ResidencySeries::Direction dir, const std::vector<double>& sizes) {
-    if (sizes.empty()) return;
-    const size_t need_pts = std::max<size_t>(2, sizes.size());
-    if (has_residency_series_pair(*speed, dir, repeats, need_pts)) {
-      report->scopes_reused_from_cache += static_cast<int>(need_pts);
-      return;
-    }
-    std::vector<double> recorded_bytes;
-    for (size_t si = 0; si < sizes.size(); ++si) {
-      const double bytes = sizes[si];
-      const int req_samples = (si == 0) ? repeats : std::min(repeats, 2);
-      if (!budget_ok() || !ops.measure_residency) {
-        report->missing_scopes.push_back(residency_scope_text(dir, bytes));
-        continue;
-      }
-      const ProbePointResult pr = ops.measure_residency(dir, bytes, req_samples);
-      const double actual_bytes = (pr.measured_bytes > 0) ? pr.measured_bytes : bytes;
-      if (!pr.ok || pr.sample_count < req_samples || !(actual_bytes > 0) || !(pr.min_ms > 0) ||
-          !(pr.max_ms >= pr.min_ms)) {
-        report->missing_scopes.push_back(residency_scope_text(dir, bytes));
-        continue;
-      }
-      bool dup = false;
-      for (double prev : recorded_bytes) {
-        if (near_val(prev, actual_bytes)) {
-          dup = true;
-          break;
-        }
-      }
-      if (dup) {
-        report->missing_scopes.push_back(residency_scope_text(dir, actual_bytes) + " (duplicate byte size)");
-        continue;
-      }
-      recorded_bytes.push_back(actual_bytes);
-      std::string diag;
-      plan::record_residency_point(*speed, dir, actual_bytes, pr.min_ms, pr.max_ms, pr.sample_count, &diag);
-      // Estimate remap + publication overhead as total move time minus pinned DMA copy floor.
-      double remap_est = 0.0;
-      const plan::TimeSource ts_dma(*speed, plan::BatchKind::single);
-      const auto dma_dev = (dir == plan::ResidencySeries::Direction::shrink)
-                               ? interfaces::WorkStage::Device::pcie_d2h
-                               : interfaces::WorkStage::Device::pcie_h2d;
-      const auto dma_b = ts_dma.pcie_transfer_ms(dma_dev, plan::HostMemoryClass::pinned, actual_bytes);
-      if (dma_b.ok && dma_b.ms > 0.0) {
-        remap_est = std::max(0.0, pr.max_ms - dma_b.ms);
-      }
-      report->residency_deltas.push_back(ResidencyDeltaRecord{
-          dir, actual_bytes, pr.measured_pages, pr.host_mirror_present, pr.min_ms, pr.max_ms, remap_est,
-          pr.graph_invalidations, pr.sample_count});
-      ++speed->version;
-      ++report->scopes_measured;
-    }
-  };
-  measure_residency_list(plan::ResidencySeries::Direction::shrink, scopes.residency_shrink_bytes);
-  measure_residency_list(plan::ResidencySeries::Direction::grow, scopes.residency_grow_bytes);
-
-  // 4. Measure full-model graph_capture_ms where graphs are used.
-  if (scopes.measure_graph_capture) {
-    if (plan::is_measured_fixed_cost(speed->graph_capture_ms) && speed->graph_capture_ms.sample_count >= repeats) {
-      ++report->scopes_reused_from_cache;
-    } else if (!budget_ok() || !ops.measure_graph_capture) {
-      report->missing_scopes.push_back("graph_capture_ms");
-    } else {
-      const ProbePointResult pr = ops.measure_graph_capture(repeats);
-      if (!pr.ok || pr.sample_count < repeats || !(pr.min_ms >= 0) || !(pr.max_ms >= pr.min_ms)) {
-        report->missing_scopes.push_back("graph_capture_ms");
-      } else {
-        speed->graph_capture_ms = {pr.max_ms, plan::TimeCountedBy::measurement, pr.sample_count, "graph_capture",
-                                   false, std::max(0.0, pr.max_ms - pr.min_ms)};
-        ++speed->version;
-        ++report->scopes_measured;
-      }
-    }
-  }
-
-  // 4b. Measure concurrent host RAM profiles (CPU+DMA and H2D+D2H) at matched sizes, threads, and host class.
-  if (scopes.measure_concurrent_ram && ops.measure_concurrent_ram && scopes.concurrent_ram_probe_bytes >= 4096) {
-    const int thr = std::max(1, scopes.concurrent_ram_cpu_threads);
-    for (plan::HostMemoryClass mc : {plan::HostMemoryClass::pinned, plan::HostMemoryClass::pageable}) {
-      const plan::ConcurrentRamProfile* cached = nullptr;
-      for (const auto& existing : speed->concurrent_ram_profiles) {
-        if (existing.memory_class == mc && existing.cpu_threads == thr && existing.sample_count >= 2 &&
-            existing.probe_bytes > 0.0) {
-          cached = &existing;
-          break;
-        }
-      }
-      if (cached) {
-        report->concurrent_ram_profiles.push_back(*cached);
-        ++report->scopes_reused_from_cache;
-        continue;
-      }
-      if (!budget_ok()) continue;
-      if (auto measured = ops.measure_concurrent_ram(mc, scopes.concurrent_ram_probe_bytes, thr, repeats)) {
-        speed->concurrent_ram_profiles.push_back(*measured);
-        report->concurrent_ram_profiles.push_back(*measured);
-        ++speed->version;
-        ++report->scopes_measured;
-      }
-    }
-  } else {
-    report->concurrent_ram_profiles = speed->concurrent_ram_profiles;
-  }
 
   // 5. Validate merged series for physical contradictions (SeriesContradiction / MeasuredTimeDiff)
   //    and compute 3-size copy linearity checks (Section 5).
