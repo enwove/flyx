@@ -139,6 +139,10 @@ std::string format_unit_trace(const UnitTraceRecord& rec) {
   append_json_escaped(os, rec.no_plan_reason.empty() ? "none" : rec.no_plan_reason);
   os << ",\"optimality\":";
   append_json_escaped(os, rec.optimality.empty() ? "none" : rec.optimality);
+  os << ",\"implementation\":";
+  append_json_escaped(os, rec.implementation.empty() ? "compiled" : rec.implementation);
+  os << ",\"run_price_mode\":";
+  append_json_escaped(os, rec.run_price_mode.empty() ? "exact" : rec.run_price_mode);
   os << ",\"lookup_ns\":" << rec.lookup_ns
      << ",\"steps_taken\":" << rec.steps_taken
      << ",\"op_count\":" << rec.op_count

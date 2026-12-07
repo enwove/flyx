@@ -386,6 +386,7 @@ struct PlanDomain {
   int ctx_max = 0;
   bool collect_trace = false;
   bool fused_stay_only_at_most_3_cold_paths = false;  // explicit eligibility rule (Section 5 Lookup Step 4)
+  bool plain_mode = false;  // Section 5 "Run first" Plain seam: replay passes (<=16 1-by-1, >16 sampled), no compilation/pruning
   bool operator==(const PlanDomain&) const = default;
 };
 

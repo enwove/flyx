@@ -1329,7 +1329,7 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
   out.seams.expert_touch = ExpertTouchSource::implementation_name();
   out.seams.move_cost = MoveCost::implementation_name();
   out.seams.choose = (chooser_name && *chooser_name) ? chooser_name : choose_implementation_name();
-  out.seams.prices = PlanPrices::implementation_name();
+  out.seams.prices = domain.plain_mode ? "plain_plan_prices" : PlanPrices::implementation_name();
 
   out.lookup_pricer.emplace(pricer);
   out.lookup_pricer->rebind_baked(out.baked);
@@ -1620,10 +1620,11 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
     }
   }
 
-  // Build Steps 3, 4, 5: Compile hot decode scalar profiles (u in 1..min(rows_max, FLYX_MAX_ROWS)),
-  // full-width run profiles for every full width w used by each program, and tail coverage rules.
+  // Build Steps 3, 4, 5: In plain_mode ("Run first" seam), skip compiled width profiles,
+  // certificates, and tail coverage tables; lookup replays each pass directly (<=16 1-by-1, >16 sampled).
   const int max_hot_u = std::min({domain.rows_max, domain.ctx_max, FLYX_MAX_ROWS});
   bool any_direct_multi_pass = false;
+  if (!domain.plain_mode) {
   for (size_t pid = 0; pid < out.programs.size(); ++pid) {
     auto& prog = out.programs[pid];
     const auto& rep = out.merged_candidates[size_t(program_rep_merged[pid])];
@@ -1668,6 +1669,7 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
     prog.tail_coverage = compute_tail_coverage(
         rep.plan, qp, rep.layer_inputs, rep.placement_id, bp, domain.rows_max, domain.ctx_max, build_sc);
   }
+  }  // if (!domain.plain_mode)
 
   // Size lookup scratch cleanly for zero-alloc steady state.
   size_t max_passes_hint = 16;
@@ -1709,7 +1711,7 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
     return false;
   };
   bool any_anchor_ok = check_key(0, 1);
-  if (domain.rows_max > 1) any_anchor_ok = check_key(0, domain.rows_max) && any_anchor_ok;
+  if (!domain.plain_mode && domain.rows_max > 1) any_anchor_ok = check_key(0, domain.rows_max) && any_anchor_ok;
   // Also check any model/series row breakpoints if single-candidate build has an unmeasured gap.
   if (any_anchor_ok && out.merged_candidates.size() == 1) {
     const auto& prog = out.programs[size_t(out.merged_candidates[0].program_id)];
@@ -1784,15 +1786,15 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
 
   const int c_pos = int(key.context_length);
   const int r_rows = key.rows;
+  const bool plain_mode = prices.domain.plain_mode;
   const bool use_default_chooser = (prices.lookup_chooser == choose);
   const PassPricer& pricer = *prices.lookup_pricer;
 
-  // Fast hot-scalar decode path: when no cuts, align == 1, no fresh-pass split,
+  // Fast hot-scalar decode path: when not in plain_mode, no cuts, align == 1, no fresh-pass split,
   // and r_rows <= FLYX_MAX_ROWS, every candidate with effective_w >= r_rows runs
-  // ONE single pass (c_pos, r_rows), evaluated purely from its compiled
-  // HotScalarProfile (0.3 us p50 for 84 candidates, zero allocation).
+  // ONE single pass (c_pos, r_rows), evaluated purely from its compiled HotScalarProfile.
   const bool simple_single_pass_shape =
-      split_input.cuts.empty() && r_rows <= FLYX_MAX_ROWS && split_input.rules.align <= 1 &&
+      !plain_mode && split_input.cuts.empty() && r_rows <= FLYX_MAX_ROWS && split_input.rules.align <= 1 &&
       (split_input.rules.base_chunk <= 0 || split_input.rules.base_chunk >= r_rows) &&
       (split_input.rules.fresh_last < 0 ||
        int64_t(c_pos) + int64_t(r_rows) - int64_t(split_input.rules.fresh_last) <= FLYX_MAX_ROWS);
@@ -1921,7 +1923,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
       lb += double(n_full) * full_wp->min_pass_ms;
     }
     ev.lower_bound_ms = lb;
-    if (use_default_chooser && std::isfinite(best_ms) && lb > best_ms + 1e-12) {
+    if (!plain_mode && use_default_chooser && std::isfinite(best_ms) && lb > best_ms + 1e-12) {
       ++scratch.op_count;
       ++scratch.pruned_count;
       ev.pruned = true;
@@ -1948,7 +1950,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
     // - Single-pass non-fenced (e.g. 1-pass layer_by_layer): single pass profile is exact!
     // - Multi-pass group / coupled / layer_by_layer: exact group schedule via lookup_pricer!
     const bool single_pass_unit = (split.total_passes == 1);
-    if (prog.is_fenced_scalar || single_pass_unit) {
+    if (plain_mode || prog.is_fenced_scalar || single_pass_unit) {
       double total_pass_ms = 0.0;
       double total_pass_noise = 0.0;
       int exp_t = 0;

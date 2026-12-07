@@ -7077,6 +7077,8 @@ exec::PlanPricesManager::PickUnitResult Engine::pick_step4_unit_plan(const plan:
     rec.hit = true;
     rec.no_plan_reason = "none";
     rec.optimality = plan::optimality_status_name(res.picked.optimality);
+    rec.implementation = res.prices->domain.plain_mode ? "plain" : "compiled";
+    rec.run_price_mode = scratch.picked_sampled ? "sampled" : "exact";
     rec.lookup_ns = res.lookup_ns;
     rec.steps_taken = scratch.steps_taken;
     rec.op_count = scratch.op_count;

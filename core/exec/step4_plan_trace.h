@@ -85,6 +85,8 @@ struct UnitTraceRecord {
   bool hit = false;
   std::string no_plan_reason = "none";
   std::string optimality = "none";  // certified_minimum | cheapest_priceable | none
+  std::string implementation = "compiled";  // compiled | plain
+  std::string run_price_mode = "exact";     // exact | sampled
   double lookup_ns = 0.0;
   int steps_taken = 0;
   int op_count = 0;
