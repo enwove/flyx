@@ -1607,6 +1607,7 @@ int run_dryrun(const std::string& model_path, const std::string& cache_dir, cons
         {"hit", hit},
         {"no_plan_reason", plan::no_plan_reason_name(res.picked.no_plan)},
         {"optimality", plan::optimality_status_name(res.picked.optimality)},
+        {"sampled", scratch.picked_sampled},
         {"lookup_ns", res.lookup_ns},
         {"steps_taken", scratch.steps_taken},
         {"op_count", scratch.op_count},

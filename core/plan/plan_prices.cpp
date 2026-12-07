@@ -19,7 +19,7 @@ namespace flyx::plan {
 
 namespace {
 
-constexpr size_t kMaxAffinePieces = 256;
+constexpr size_t kMaxAffinePieces = 48;
 constexpr int kMaxResiduePrefixCtx = 8192;
 constexpr int kMaxInlineNonAffineSlice = 64;
 
@@ -393,12 +393,20 @@ CompiledWidthProfile compile_width_profile(
   const PassAffineProbe p_first = probe_at(0);
   const PassAffineProbe p_last = (max_p > 0) ? probe_at(max_p) : p_first;
 
-  // For multi-pass full widths of layer_by_layer or cross-pass-coupled programs,
-  // per-pass scalar sums are NOT valid (must price groups via direct schedule).
+  // For multi-pass full widths of layer_by_layer (when weights stream) or cross-pass-coupled
+  // programs, per-pass scalar sums are NOT valid (must price groups via direct schedule).
+  bool any_stream_weights = false;
+  for (const auto& li : layer_inputs) {
+    if (li.stream_weights) {
+      any_stream_weights = true;
+      break;
+    }
+  }
   if (allow_multi_pass_scalar &&
-      (plan.order == interfaces::PrefillOrder::layer_by_layer ||
+      ((plan.order == interfaces::PrefillOrder::layer_by_layer && any_stream_weights) ||
        (p_first.ok && !p_first.self_contained) || (p_last.ok && !p_last.self_contained))) {
     prof.form = RunForm::direct_schedule;
+    prof.is_coupled = true;
     prof.valid = true;
     prof.min_pass_ms = 0.0;
     return prof;
@@ -462,6 +470,7 @@ CompiledWidthProfile compile_width_profile(
       return build_residue_prefix();
     }
     prof.form = RunForm::direct_schedule;
+    prof.is_coupled = true;
     prof.valid = true;
     return prof;
   }
@@ -788,6 +797,7 @@ CompiledWidthProfile compile_width_profile(
 
   if (any_coupling_detected) {
     prof.form = RunForm::direct_schedule;
+    prof.is_coupled = true;
     prof.valid = true;
     prof.min_pass_ms = 0.0;
     return prof;
@@ -1571,7 +1581,14 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
       program_rep_merged.push_back(int(m));
       InternedProgram prog;
       prog.program_id = pid;
-      prog.is_fenced_scalar = (mc.plan.order == interfaces::PrefillOrder::pass_by_pass) && !has_blk_m;
+      bool any_stream_m = false;
+      for (const auto& li : mc.layer_inputs) {
+        if (li.stream_weights) {
+          any_stream_m = true;
+          break;
+        }
+      }
+      prog.is_fenced_scalar = (!any_stream_m || mc.plan.order == interfaces::PrefillOrder::pass_by_pass) && !has_blk_m;
       prog.layer_signature_class.assign(size_t(n_layers), -1);
       if (probe_lw_ok[size_t(mc.canonical_index)]) {
         const auto& lws = probe_lw_1[size_t(mc.canonical_index)];
@@ -1624,8 +1641,12 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
     full_widths.erase(std::unique(full_widths.begin(), full_widths.end()), full_widths.end());
 
     // Hot scalar profiles for decode widths u = 1 .. max_hot_u (single-pass units!).
+    // On wide real domains (> 4096 ctx), precompile standard decode widths {1,2,4,8,16}
+    // plus any candidate width <= FLYX_MAX_ROWS; other decode widths evaluate 1 pass directly.
     for (int u = 1; u <= max_hot_u; ++u) {
-      // Compile single-pass profile (valid even for 1-pass layer_by_layer decode units!).
+      const bool compile_u = (domain.ctx_max <= 4096) || u == 1 || u == 2 || u == 4 || u == 8 || u == 16 ||
+                             std::find(full_widths.begin(), full_widths.end(), u) != full_widths.end();
+      if (!compile_u) continue;
       prog.hot_decode_profiles[size_t(u)] = compile_width_profile(
           rep.plan, qp, rep.layer_inputs, rep.placement_id, bp, out.baked, u, domain.ctx_max,
           /*allow_multi_pass_scalar=*/false, build_sc);
@@ -1636,7 +1657,7 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
       CompiledWidthProfile wp = compile_width_profile(
           rep.plan, qp, rep.layer_inputs, rep.placement_id, bp, out.baked, w, domain.ctx_max,
           /*allow_multi_pass_scalar=*/true, build_sc);
-      if (wp.form == RunForm::direct_schedule) {
+      if (wp.is_coupled) {
         prog.is_fenced_scalar = false;
         any_direct_multi_pass = true;
       }
@@ -1740,6 +1761,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
   scratch.picked_noise_ms = 0.0;
   scratch.winner_exposed_transfers = 0;
   scratch.winner_hidden_transfers = 0;
+  scratch.picked_sampled = false;
 
   if (!prices.valid) return PickedPlan{nullptr, NoPlanReason::no_table, OptimalityStatus::none};
   if (key.kind != prices.domain.kind) {
@@ -1946,42 +1968,98 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
                                        r_noise, scratch.op_count, &r_exp, &r_hid);
         }
         if (status == 0) {
-          // Irregular tail fragment (e.g. 31-row or 37-row tail) or wide on-demand straddling pass:
-          // evaluate directly via pre-bound program in lookup_pricer (zero alloc via scratch.pricing).
-          for (int k = 0; k < run.count; ++k) {
-            const int pk = run.start_context + k * run.width;
-            // For a wide run that hit one on-demand straddling slice, reuse compiled profile for
-            // every non-straddling pass in the run and call pricer ONLY on the straddling pass!
-            if (run.count > 1 && run.is_full_width && full_wp && full_wp->form == RunForm::certified_affine) {
-              double s_ms = 0.0, s_noise = 0.0;
-              int s_exp = 0, s_hid = 0;
-              const int s_st = eval_profile_single(*full_wp, pk, s_ms, s_noise, scratch.op_count, &s_exp, &s_hid);
-              if (s_st == 1) {
-                r_ms += s_ms;
-                r_noise += s_noise;
-                r_exp += s_exp;
-                r_hid += s_hid;
-                continue;
+          // Wide non-affine fenced run (count > 16, direct_schedule): Section 5 sampled run
+          // (first pass, last pass, and pass nearest each measured context point, straight line between neighbors).
+          const bool use_sampled_run = (run.count > 16) && (!full_wp || full_wp->form == RunForm::direct_schedule);
+          if (use_sampled_run) {
+            int sample_ks[64];
+            int n_sk = 0;
+            auto add_sk = [&](int k) {
+              k = std::clamp(k, 0, run.count - 1);
+              for (int i = 0; i < n_sk; ++i) {
+                if (sample_ks[i] == k) return;
               }
-              if (s_st == -1) {
+              if (n_sk < 64) sample_ks[n_sk++] = k;
+            };
+            add_sk(0);
+            add_sk(run.count - 1);
+            const int run_end_p = run.start_context + (run.count - 1) * run.width;
+            for (const auto& bp : pricer.breakpoints()) {
+              if (bp.is_rows) continue;
+              for (int c : bp.context_lengths) {
+                if (c >= run.start_context && c <= run_end_p) {
+                  add_sk((c - run.start_context + run.width / 2) / run.width);
+                }
+              }
+            }
+            std::sort(sample_ks, sample_ks + n_sk);
+            double prev_ms = 0.0, prev_noise = 0.0;
+            int prev_k = -1;
+            for (int si = 0; si < n_sk; ++si) {
+              const int k = sample_ks[si];
+              const int pk = run.start_context + k * run.width;
+              PassShape ps{pk, run.width, run.phase, run.group_id, {}};
+              const PricedTime pt = pricer.passes_time(mc.plan, std::span<const PassShape>(&ps, 1), nullptr, qc,
+                                                       &scratch.pricing, mc.layer_inputs, &mc.placement_id);
+              ++scratch.op_count;
+              if (!pt.ok || !pt.proven) {
+                ev.missing = pt.missing;
                 all_ok = false;
                 break;
               }
+              if (si == 0) {
+                r_ms += pt.ms;
+                r_noise += pt.noise_ms;
+              } else {
+                const int d = k - prev_k;
+                const double first_ms = prev_ms + (pt.ms - prev_ms) / double(d);
+                const double first_noise = prev_noise + (pt.noise_ms - prev_noise) / double(d);
+                r_ms += 0.5 * double(d) * (first_ms + pt.ms);
+                r_noise += 0.5 * double(d) * (first_noise + pt.noise_ms);
+              }
+              prev_ms = pt.ms;
+              prev_noise = pt.noise_ms;
+              prev_k = k;
             }
-            PassShape ps{pk, run.width, run.phase, run.group_id, {}};
-            const PricedTime pt = pricer.passes_time(mc.plan, std::span<const PassShape>(&ps, 1), nullptr, qc,
-                                                     &scratch.pricing, mc.layer_inputs, &mc.placement_id);
-            ++scratch.op_count;
-            if (!pt.ok || !pt.proven) {
-              ev.missing = pt.missing;
-              all_ok = false;
-              break;
+            if (!all_ok) break;
+            ev.sampled = true;
+            status = 1;
+          } else {
+            // Irregular tail fragment (e.g. 31-row or 37-row tail), short direct run (<= 16),
+            // or wide on-demand straddling pass: replay passes directly via pre-bound program.
+            for (int k = 0; k < run.count; ++k) {
+              const int pk = run.start_context + k * run.width;
+              if (run.count > 1 && run.is_full_width && full_wp && full_wp->form == RunForm::certified_affine) {
+                double s_ms = 0.0, s_noise = 0.0;
+                int s_exp = 0, s_hid = 0;
+                const int s_st = eval_profile_single(*full_wp, pk, s_ms, s_noise, scratch.op_count, &s_exp, &s_hid);
+                if (s_st == 1) {
+                  r_ms += s_ms;
+                  r_noise += s_noise;
+                  r_exp += s_exp;
+                  r_hid += s_hid;
+                  continue;
+                }
+                if (s_st == -1) {
+                  all_ok = false;
+                  break;
+                }
+              }
+              PassShape ps{pk, run.width, run.phase, run.group_id, {}};
+              const PricedTime pt = pricer.passes_time(mc.plan, std::span<const PassShape>(&ps, 1), nullptr, qc,
+                                                       &scratch.pricing, mc.layer_inputs, &mc.placement_id);
+              ++scratch.op_count;
+              if (!pt.ok || !pt.proven) {
+                ev.missing = pt.missing;
+                all_ok = false;
+                break;
+              }
+              r_ms += pt.ms;
+              r_noise += pt.noise_ms;
             }
-            r_ms += pt.ms;
-            r_noise += pt.noise_ms;
+            if (!all_ok) break;
+            status = 1;
           }
-          if (!all_ok) break;
-          status = 1;
         }
         if (status < 0) {
           all_ok = false;
@@ -2074,6 +2152,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
   scratch.picked_noise_ms = win.noise_ms;
   scratch.winner_exposed_transfers = win.exposed_transfers;
   scratch.winner_hidden_transfers = win.hidden_transfers;
+  scratch.picked_sampled = win.sampled;
 
   // Record winner's split for trace inspection (only when not on fast 1-pass scalar decode path,
   // or materialize the 1-pass SplitRun cheaply without allocating!).
