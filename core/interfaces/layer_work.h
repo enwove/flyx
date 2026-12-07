@@ -12,6 +12,7 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <utility>
@@ -153,6 +154,11 @@ struct LayerPlacementInput {
   // host_kv_copy_bytes_per_pos must be > 0 (missing/zero refuses).
   bool has_host_kv_copy = false;
   double host_kv_copy_bytes_per_pos = 0;
+  // Scenario B numerics switch (offload-plan.md Sec 3 & Sec 9): exact below
+  // the switch crosses in full, exact at/past it only via refine_fetch.
+  // INT32_MAX (or >= ctx) means exact everywhere. First-principles byte
+  // accounting, never a tuned constant.
+  int kv_full_precision_rows = INT32_MAX;
   // Scenario B refinement selection (STRATA/AUTO; the plan never chooses it).
   // Selected pairs per row come strictly from engine numerics using the same
   // shared function the backend uses (kv_storage::strata_selected_total with

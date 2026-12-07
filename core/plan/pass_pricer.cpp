@@ -559,6 +559,8 @@ bool PassPricer::build_single_pass_work(const OffloadPlan& plan, const PassShape
     if (!copy_fused_requests(*baked_, l, shape, in.shape, in.placement.host_kv_copy_bytes_per_pos, err)) return false;
     if (experts > 0) in.expert_rows = &routing;
     // Scenario B refinement fetch resolution (measured mean or bound).
+    // Past the switch only (span_end > switch); exact-everywhere fetches
+    // nothing. First-principles, never a tuned constant.
     if (in.placement.has_host_kv_copy) {
       int64_t span_end = int64_t(shape.context_pos) + int64_t(shape.rows);
       if (!shape.requests.empty()) {
@@ -569,13 +571,18 @@ bool PassPricer::build_single_pass_work(const OffloadPlan& plan, const PassShape
           }
         }
       }
-      const double bound_pr = refine_selected_per_row(span_end, in.placement.refine_selection);
-      if (bound_pr > 0.0 && shape.rows > 0) {
-        const RefineFetch rf = rfetch_.fetch(l, shape.rows, bound_pr);
-        if (rf.fetched_per_row >= 0.0) {
-          in.placement.refine_fetch_per_row = rf.fetched_per_row;
-          in.placement.refine_transfers_per_pass = std::max(1, int(std::llround(rf.transfers)));
+      const int64_t sw_pos = int64_t(std::max(0, in.placement.kv_full_precision_rows));
+      if (span_end > sw_pos) {
+        const double bound_pr = refine_selected_per_row(span_end, in.placement.refine_selection);
+        if (bound_pr > 0.0 && shape.rows > 0) {
+          const RefineFetch rf = rfetch_.fetch(l, shape.rows, bound_pr);
+          if (rf.fetched_per_row >= 0.0) {
+            in.placement.refine_fetch_per_row = rf.fetched_per_row;
+            in.placement.refine_transfers_per_pass = std::max(1, int(std::llround(rf.transfers)));
+          }
         }
+      } else {
+        in.placement.refine_fetch_per_row = 0.0;
       }
     }
     in.stage_kernels_ref = stage_kernels_.empty() ? nullptr : &stage_kernels_;

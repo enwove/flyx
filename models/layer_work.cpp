@@ -299,10 +299,20 @@ AttnTraffic gqa_traffic(const interfaces::LayerWorkInput& in, const interfaces::
   const int p = in.shape.context_pos;
   const int cb_seg = std::max(0, in.placement.cpu_kv_begin);
   const int ce_seg = std::max(cb_seg, in.placement.cpu_kv_end);
+  // Scenario B switch (Sec 3 & Sec 9, first-principles): decode reads exact
+  // [0, switch) in full; exact [switch, ctx) only via refine_fetch. Prefill
+  // reads the cache, never the copy, so its exact stays full (no cap).
+  // Fused decode is decode. INT32_MAX (or >= ctx) means exact everywhere.
+  const bool is_decode = in.shape.decode_round || in.shape.fused_request_count > 0;
+  const int64_t sw_pos =
+      is_decode ? int64_t(std::max(0, in.placement.kv_full_precision_rows)) : int64_t(INT32_MAX);
 
   // Exact per-request fused_decode geometry: compute host KV reads and
   // sliding-window pair counts per request from each request's own context,
   // rows, and its session's per-layer gpu_kv_positions (zero heap allocs).
+  // Backend strata phases (runner.cpp strata_phase): All (position >= switch)
+  // reads copy only -- exact below the switch does NOT cross; None/Both read
+  // exact below the switch. First-principles, no tuning.
   if (in.shape.fused_request_count > 0) {
     double host_formula = 0.0;
     double cpu_read_formula = 0.0;
@@ -316,12 +326,16 @@ AttnTraffic gqa_traffic(const interfaces::LayerWorkInput& in, const interfaces::
       const int64_t dev_pos = int64_t(std::max(0, req.gpu_kv_positions));
       const int64_t dev_hi = std::min(read_hi, dev_pos);
       const int64_t host_lo = std::max(read_lo, dev_hi);
-      const int64_t host_n = std::max<int64_t>(0, read_hi - host_lo);
+      // All (pk >= switch): copy only, exact 0. None/Both: exact below switch.
+      const int64_t exact_hi = (pk >= sw_pos) ? host_lo : std::min(read_hi, sw_pos);
+      const int64_t exact_n = std::max<int64_t>(0, exact_hi - host_lo);
+      const int64_t cpu_in_exact =
+          std::max<int64_t>(0, std::min<int64_t>(exact_hi, ce_seg) - std::max<int64_t>(host_lo, cb_seg));
       const int64_t cpu_in_dev = std::max<int64_t>(0, std::min<int64_t>(dev_hi, ce_seg) - std::max<int64_t>(read_lo, cb_seg));
       const int64_t cpu_in_host = std::max<int64_t>(0, std::min<int64_t>(read_hi, ce_seg) - std::max<int64_t>(host_lo, cb_seg));
       const int q_tile = in.shape.attention_q_tile_rows > 0 ? in.shape.attention_q_tile_rows : req.rows;
       const double tiles = double((req.rows + q_tile - 1) / q_tile);
-      host_formula += tiles * double(host_n - cpu_in_host);
+      host_formula += tiles * double(exact_n - cpu_in_exact);
       cpu_read_formula += double(cpu_in_dev + cpu_in_host);
       accum_gqa_pairs_closed_form(pk, rk, int64_t(dims.sliding_window), int64_t(cb_seg), int64_t(ce_seg), t.gpu_pairs,
                                   t.cpu_pairs);
@@ -343,14 +357,20 @@ AttnTraffic gqa_traffic(const interfaces::LayerWorkInput& in, const interfaces::
   const int read_hi = p + r;
   const int dev_hi = std::min(read_hi, in.placement.gpu_kv_positions);
   const int host_lo = std::max(read_lo, dev_hi);
-  const int host_n = std::max(0, read_hi - host_lo);
+  // All (p >= switch): copy only, exact 0. None/Both: exact below the switch.
+  // Backend strata_phase (runner.cpp): position >= switch => kStrataAll.
+  const int64_t exact_hi =
+      (is_decode && int64_t(p) >= sw_pos) ? int64_t(host_lo) : std::min<int64_t>(int64_t(read_hi), sw_pos);
+  const int64_t exact_n = std::max<int64_t>(0, exact_hi - int64_t(host_lo));
+  const int64_t cpu_in_exact =
+      std::max<int64_t>(0, std::min<int64_t>(exact_hi, int64_t(ce_seg)) - std::max<int64_t>(int64_t(host_lo), int64_t(cb_seg)));
   const int cpu_in_dev = std::max(0, std::min(dev_hi, ce_seg) - std::max(read_lo, cb_seg));
   const int cpu_in_host = std::max(0, std::min(read_hi, ce_seg) - std::max(host_lo, cb_seg));
   // Host/PCIe and CPU physical KV partitions are computed independently: an
   // observation on one partition never skips, zeroes, or tags another.
   const int q_tile = in.shape.attention_q_tile_rows > 0 ? in.shape.attention_q_tile_rows : r;
   const double tiles = double((r + q_tile - 1) / q_tile);
-  const double host_formula = tiles * double(host_n - cpu_in_host);
+  const double host_formula = tiles * double(exact_n - cpu_in_exact);
   if (in.placement.measured_gpu_pcie_kv_positions && *in.placement.measured_gpu_pcie_kv_positions >= 0) {
     t.host_read = *in.placement.measured_gpu_pcie_kv_positions;
   } else {
@@ -367,11 +387,17 @@ AttnTraffic gqa_traffic(const interfaces::LayerWorkInput& in, const interfaces::
 }
 
 // Hosted positions of a pass's read span: what the per-round low-bit copy
-// scan stages through (STRATA/AUTO, offload-plan.md section 3). Untiled (the
-// copy streams once per pass, not once per attention tile) and excluding the
-// CPU-computed segment, whose KV the CPU reads directly from RAM.
+// scan stages through (STRATA/AUTO, offload-plan.md Sec 3 & Sec 9). Untiled
+// (the copy streams once per pass, not once per attention tile) and excluding
+// the CPU-computed segment, whose KV the CPU reads directly from RAM.
+// First-principles: prefill reads the cache, never the copy; decode stages
+// the hosted copy only past the switch (span_end > switch); exact-everywhere
+// (switch >= span) stages nothing.
 double hosted_copy_scan_positions(const interfaces::LayerWorkInput& in, int sliding_window) {
   if (!in.placement.has_host_kv_copy) return 0.0;
+  const bool is_decode = in.shape.decode_round || in.shape.fused_request_count > 0;
+  if (!is_decode) return 0.0;
+  const int64_t sw_pos = int64_t(std::max(0, in.placement.kv_full_precision_rows));
   const int64_t dev = std::max<int64_t>(0, in.placement.gpu_kv_positions);
   const int64_t cb = std::max<int64_t>(0, in.placement.cpu_kv_begin);
   const int64_t ce = std::max(cb, int64_t(in.placement.cpu_kv_end));
@@ -390,6 +416,8 @@ double hosted_copy_scan_positions(const interfaces::LayerWorkInput& in, int slid
       if (req.rows <= 0 || req.context_pos < 0) continue;
       const int64_t pk = req.context_pos;
       const int64_t rk = int64_t(req.rows);
+      // Copies are read only past the switch; below it the round is exact.
+      if (pk + rk <= sw_pos) continue;
       const int64_t read_lo =
           sliding_window > 0 ? std::max<int64_t>(0, pk + 1 - int64_t(sliding_window)) : 0;
       total += span_hosted(read_lo, pk + rk);
@@ -398,6 +426,8 @@ double hosted_copy_scan_positions(const interfaces::LayerWorkInput& in, int slid
   }
   const int r = in.shape.rows;
   const int p = in.shape.context_pos;
+  // Copies are read only past the switch; below it the round is exact.
+  if (int64_t(p) + int64_t(r) <= sw_pos) return 0.0;
   const int read_lo = sliding_window > 0 ? std::max(0, p + 1 - sliding_window) : 0;
   return span_hosted(int64_t(read_lo), int64_t(p) + int64_t(r));
 }
@@ -500,12 +530,13 @@ int emit_attention_tail(WorkContext& ctx, int front, int index, const AttnTraffi
         prev_scan = sc;
       }
       copy_tail = prev_scan;
-      // Exact refinement pairs fetch from home (Section 3): the bound is the
-      // shared backend selection evaluated at the pass's max read span, and
-      // the pricer resolves the measured fetch mean where the backend
-      // refine_fetches counter has >= 2 samples. Small-transfer pricing:
-      // transfers chunk the fetch bytes (alpha x transfers + bytes / beta),
-      // placed in real executor issue order on the shared H2D queue.
+      // Exact refinement pairs fetch from home (Sec 3 & Sec 9): the bound is
+      // the shared backend selection evaluated at the pass's max read span,
+      // and the pricer resolves the measured fetch mean where the backend
+      // refine_fetches counter has >= 2 samples. Past the switch only
+      // (span_end > switch); exact-everywhere fetches nothing. Small-transfer
+      // pricing: transfers chunk the fetch bytes (alpha x transfers + bytes /
+      // beta), placed in real executor issue order on the shared H2D queue.
       const auto& rsel = in.placement.refine_selection;
       if (rsel.denom > 0 && rsel.kv_heads > 0 && r > 0) {
         int64_t span_end = int64_t(p) + int64_t(r);
@@ -518,8 +549,10 @@ int emit_attention_tail(WorkContext& ctx, int front, int index, const AttnTraffi
             }
           }
         }
-        const double selected_per_row = flyx::kv_storage::refine_selected_per_row(
-            span_end, rsel.denom, rsel.least, rsel.recent, rsel.most, rsel.kv_heads);
+        const int64_t sw_pos = int64_t(std::max(0, in.placement.kv_full_precision_rows));
+        if (span_end > sw_pos) {
+          const double selected_per_row = flyx::kv_storage::refine_selected_per_row(
+              span_end, rsel.denom, rsel.least, rsel.recent, rsel.most, rsel.kv_heads);
         const double fetch_per_row = (in.placement.refine_fetch_per_row >= 0.0)
                                          ? std::min(in.placement.refine_fetch_per_row, selected_per_row)
                                          : selected_per_row;
@@ -540,6 +573,7 @@ int emit_attention_tail(WorkContext& ctx, int front, int index, const AttnTraffi
           }
           copy_tail = prev_fetch;
         }
+        }  // span_end > switch
       }
     }
   }

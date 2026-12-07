@@ -982,6 +982,10 @@ void LayoutGenerator::layouts_into(const PlanFacts& facts, const PlanState& stat
         auto layer_copy_on_device = [&](int l) -> bool {
           return (l >= 0 && size_t(l) < state.residency.size()) && state.residency[size_t(l)].copy_on_device;
         };
+        // Scenario B switch (Sec 3 & Sec 9, first-principles): exact [0, switch)
+        // on host crosses full; exact [switch, ctx) only via refine_fetch;
+        // each hosted copy crosses full per round past the switch.
+        const int64_t sw_pos = int64_t(std::max(0, facts.kv_full_precision_rows));
         for (int l = 0; l < n_layers; ++l) {
           const auto& lm = facts.memory.layers[size_t(l)];
           const int dev = layer_dev_pos(l);
@@ -1001,8 +1005,14 @@ void LayoutGenerator::layouts_into(const PlanFacts& facts, const PlanState& stat
                     (lm.sliding_window > 0) ? std::max<int64_t>(0, pk + 1 - int64_t(lm.sliding_window)) : 0;
                 const int64_t hosted =
                     std::max<int64_t>(0, pk - std::max<int64_t>(int64_t(dev), read_lo));
-                kv_hosted_sum += double(hosted);
-                copy_hosted_sum += double(hosted);
+                // All (pk >= switch): copy only, exact 0. None/Both: exact below.
+                const int64_t exact_hosted =
+                    (pk >= sw_pos)
+                        ? 0
+                        : std::max<int64_t>(0, std::min(pk, sw_pos) - std::max<int64_t>(int64_t(dev), read_lo));
+                kv_hosted_sum += double(exact_hosted);
+                const int64_t span_end = pk + int64_t(std::max(0, req.rows));
+                if (span_end > sw_pos) copy_hosted_sum += double(hosted);
               }
             } else {
               for (const auto& run : scratch.split.runs) {
@@ -1019,8 +1029,19 @@ void LayoutGenerator::layouts_into(const PlanFacts& facts, const PlanState& stat
                   if (lm.sliding_window > 0) {
                     hosted = std::min(hosted, w_k + int64_t(lm.sliding_window));
                   }
-                  kv_hosted_sum += double(hosted);
-                  copy_hosted_sum += double(hosted);
+                  // All (ctx_k >= switch): copy only, exact 0. None/Both: exact.
+                  int64_t exact_hosted = 0;
+                  if (ctx_k < sw_pos) {
+                    exact_hosted =
+                        std::max<int64_t>(0, std::min(pre_existing, sw_pos) - std::max<int64_t>(int64_t(dev), read_lo));
+                    if (lm.sliding_window > 0) {
+                      exact_hosted = std::min(exact_hosted, w_k + int64_t(lm.sliding_window));
+                    }
+                  }
+                  kv_hosted_sum += double(exact_hosted);
+                  // Copies stage only past the switch (span_end > switch).
+                  const int64_t span_end = ctx_k + w_k;
+                  if (span_end > sw_pos) copy_hosted_sum += double(hosted);
                 }
               }
             }
@@ -1036,18 +1057,19 @@ void LayoutGenerator::layouts_into(const PlanFacts& facts, const PlanState& stat
                                 HostMemoryClass::pinned);
           }
           if (lm.refine_selection.denom > 0 && lm.refine_selection.kv_heads > 0 && lm.has_kv &&
-              lm.kv_bytes_per_pos > 0 && kv_hosted_sum > 0.0) {
+              lm.kv_bytes_per_pos > 0 && (kv_hosted_sum > 0.0 || copy_hosted_sum > 0.0)) {
             // Exact pairs fetch per pass, via the shared backend selection
             // evaluated at each pass's max read span (same function the
             // backend uses; the ranking-time counts are bounds, the exact
-            // pricer refines with measured means). Only when hosted positions
-            // exist: refinement selects from the hosted region.
+            // pricer refines with measured means). Past the switch only
+            // (span_end > switch); exact-everywhere fetches nothing.
             double refine_sum = 0.0;
             if (is_fused) {
               for (const auto& req : key.requests) {
                 const auto rkv = state.session_kv.get(req.session);
                 const int64_t span_end =
                     (rkv.filled >= 0 ? rkv.filled : 0) + int64_t(std::max(0, req.rows));
+                if (span_end <= sw_pos) continue;
                 refine_sum += refine_selected_per_row(span_end, lm.refine_selection) *
                               double(std::max(0, req.rows)) * double(lm.kv_bytes_per_pos);
               }
@@ -1056,6 +1078,7 @@ void LayoutGenerator::layouts_into(const PlanFacts& facts, const PlanState& stat
                 for (int k = 0; k < run.count; ++k) {
                   const int64_t span_end =
                       int64_t(run.start_context) + int64_t(k + 1) * int64_t(run.width);
+                  if (span_end <= sw_pos) continue;
                   refine_sum += refine_selected_per_row(span_end, lm.refine_selection) *
                                 double(run.width) * double(lm.kv_bytes_per_pos);
                 }

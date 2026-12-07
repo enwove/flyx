@@ -1748,10 +1748,12 @@ int main() {
       in.shape.context_pos = pos;
       in.shape.rows_per_pass = rows;
       in.shape.cpu_threads = 8;
+      in.shape.decode_round = true;
       in.placement.gpu_kv_positions = dev;
       in.placement.kv_bytes_per_pos = 64.0;
       in.placement.has_host_kv_copy = true;
       in.placement.host_kv_copy_bytes_per_pos = 16.0;
+      in.placement.kv_full_precision_rows = 45056;
       in.placement.refine_selection.denom = 16;
       in.placement.refine_selection.least = 32;
       in.placement.refine_selection.recent = 0;

@@ -134,10 +134,24 @@ std::optional<interfaces::LayerWork> fake_scenb(int layer, const interfaces::Lay
   const int64_t dev = std::max(0, in.placement.gpu_kv_positions);
   const int64_t pre_existing = int64_t(in.shape.context_pos);
   const int64_t hosted = std::max<int64_t>(0, pre_existing - dev);
-  if (hosted > 0) {
-    emit("kv_host_h2d", interfaces::WorkStage::Device::pcie_h2d, double(hosted) * kv_row, 0, "");
+  // Scenario B switch (Sec 3 & Sec 9, first-principles): All (position >=
+  // switch) reads copy only, exact 0; None/Both read exact below the switch.
+  // Prefill reads the cache in full; copies stage only past the switch.
+  // Mirrors models/layer_work.cpp (no tuned constants).
+  const bool is_decode = in.shape.decode_round || in.shape.fused_request_count > 0;
+  const int64_t sw_pos =
+      is_decode ? int64_t(std::max(0, in.placement.kv_full_precision_rows)) : int64_t(INT32_MAX);
+  const int64_t read_hi = int64_t(in.shape.context_pos) + int64_t(in.shape.rows);
+  // Exact hosted for this pass: 0 when All (pre_existing >= switch), else
+  // [dev, pre_existing) capped to switch.
+  const double exact_pos = double((is_decode && pre_existing >= sw_pos)
+                                      ? 0
+                                      : std::max<int64_t>(0, std::min(pre_existing, sw_pos) - dev));
+  if (exact_pos > 0) {
+    emit("kv_host_h2d", interfaces::WorkStage::Device::pcie_h2d, exact_pos * kv_row, 0, "");
   }
-  if (in.placement.has_host_kv_copy && in.placement.host_kv_copy_bytes_per_pos > 0.0 && hosted > 0) {
+  const bool copy_read = is_decode && read_hi > sw_pos && hosted > 0;
+  if (in.placement.has_host_kv_copy && in.placement.host_kv_copy_bytes_per_pos > 0.0 && copy_read) {
     const int chunks = std::max(1, in.placement.copy_chunks);
     const int slots = std::max(0, in.placement.copy_ring_slots);
     const double scan = double(hosted) * in.placement.host_kv_copy_bytes_per_pos;
@@ -221,6 +235,12 @@ plan::PlanFacts scen_facts() {
   facts.memory.max_ctx = 8192;
   facts.memory.kv_chunk_positions = 1024;
   facts.memory.decode_draft_cap_rows = 1;
+  // Scenario B switch (Sec 3 & Sec 9): 3500 keeps the 3000-fill P1 geometry
+  // exact (2000 hosted below the switch, All not yet reached) while
+  // past-switch spans (3512+) stage copies + refine. Backend strata phases:
+  // All (position >= switch) reads copy only. First-principles, no tuning.
+  facts.kv_full_precision_rows = 3500;
+  facts.kv_full_precision_rows_source = "flag";
   facts.memory.layers.resize(4);
   for (int l = 0; l < 4; ++l) {
     auto& lm = facts.memory.layers[size_t(l)];
@@ -291,10 +311,12 @@ void shared_queue_sums_all_classes() {
         "bus_bytes_per_pass counts every H2D class");
   // A longer unit at the same width prices the per-pass average: spans advance,
   // so the shared selection grows pass by pass (spec section 3: B_bus per pass).
+  // Switch 3500: pass 1 (ctx 3000 < switch) exact 2000 + copy; passes 2-4
+  // (ctx >= switch, All) exact 0 + copy. Avg exact = 2000/4 = 500.
   const plan::WorkKey key2 = plan::make_single_key(2048, 0);
   auto lays2 = plan::LayoutGenerator::layouts(facts, state, key2, split);
   const double avg4_h2d =
-      4.0 * 4 * kMB + 4.0 * 2000.0 * 4096.0 + 4.0 * 2000.0 * 1024.0 +
+      4.0 * 4 * kMB + 4.0 * 500.0 * 4096.0 + 4.0 * 2000.0 * 1024.0 +
       4.0 * (sel_at(3512) * 512.0 + sel_at(4024) * 512.0 + sel_at(4536) * 512.0 + sel_at(5048) * 512.0) /
           4.0 * 4096.0;
   const auto want4 = time.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_h2d,
@@ -408,6 +430,7 @@ void decode_layout_executable_prefix_gap() {
 void staging_knobs_forward() {
   plan::BakedState baked;
   baked.residency = {plan::LayerResidency{false, 0, 100}};
+  baked.kv_full_precision_rows = 45056;
   plan::LayerStatic st;
   st.kv_bytes_per_pos = 64.0;
   st.has_host_kv_copy = true;
@@ -423,10 +446,10 @@ void staging_knobs_forward() {
   const plan::OffloadPlan p = plan::make_uniform_plan(1, false, 0, 64);
   const auto in = plan::layer_inputs_for(p, baked, 0);
   check(in.has_host_kv_copy && near(in.host_kv_copy_bytes_per_pos, 16.0) &&
-            in.refine_selection.denom == 16 && in.refine_selection.least == 32 &&
-            in.refine_selection.recent == 0 && in.refine_selection.most == 256 &&
-            in.refine_selection.kv_heads == 2 && in.copy_chunks == 4 && in.copy_ring_slots == 2 &&
-            in.refine_fetch_per_row < 0.0 && in.refine_transfers_per_pass == 1,
+            in.kv_full_precision_rows == 45056 && in.refine_selection.denom == 16 &&
+            in.refine_selection.least == 32 && in.refine_selection.recent == 0 &&
+            in.refine_selection.most == 256 && in.refine_selection.kv_heads == 2 && in.copy_chunks == 4 &&
+            in.copy_ring_slots == 2 && in.refine_fetch_per_row < 0.0 && in.refine_transfers_per_pass == 1,
         "selection, chunks and ring slots forward; fetch resolves per pass (-1)");
 }
 
@@ -601,6 +624,10 @@ void bus_summary_balances() {
   plan::BakedState baked;
   baked.cpu_threads = 8;
   baked.residency = {plan::LayerResidency{false, 0, 1000}};
+  // Scenario B switch (Sec 3 & Sec 9): 3050 keeps the 3000-fill geometry exact
+  // (2000 hosted, position 3000 < switch) while span_end 3064 > switch stages
+  // copies + refine (Both/All boundary for the 64-row pass).
+  baked.kv_full_precision_rows = 3050;
   plan::LayerStatic st;
   st.kv_bytes_per_pos = 64.0;
   st.has_host_kv_copy = true;
@@ -622,10 +649,13 @@ void bus_summary_balances() {
   }
   plan::PassPricer pricer(baked, speed, plan::BatchKind::single, fake_scenb, std::optional<int>(2));
   const plan::OffloadPlan p = plan::make_uniform_plan(1, false, 0, 64);
-  const plan::PassShape pass{3000, 64};
+  plan::PassShape pass{3000, 64};
+  pass.phase = plan::WorkPhase::decode;
   const auto sum = plan::summarize_bus_price(pricer, p, {&pass, 1});
   check(sum.ok, "bus summary prices: " + sum.missing);
   // Hosted span: 3000 - 1000 = 2000 positions; selection at span end 3064.
+  // Switch 3000: exact [1000,3000) full (2000), copies past the switch full
+  // (2000), refine past the switch at 3064.
   const double want_kv = 2000.0 * 64.0;
   const double want_copy = 2000.0 * 16.0;
   const double want_refine =
@@ -825,6 +855,116 @@ void preopen_copy_ring_geometry_with_quote() {
   }
 }
 
+// Qwen3.8 @ 300K regression (Scenario B R3 prep, CPU-only): strata_from =
+// 45056, D75776/H16/S45056 joint geometry. Exact [0, switch) on host crosses
+// full; exact [switch, ctx) on host crosses only via refine_fetch; each hosted
+// copy crosses full per round via copy_stage_h2d. First-principles, zero tuned
+// constants.
+void qwen38_300k_switch_45056() {
+  constexpr int kSwitch = 45056;
+  constexpr int kCtx = 300000;
+  constexpr int kDev = 75776;
+  constexpr double kKvRow = 2048.0;
+  constexpr double kCopyRow = 512.0;
+  auto make_baked = [&]() {
+    plan::BakedState baked;
+    baked.cpu_threads = 8;
+    baked.residency = {plan::LayerResidency{true, 0, kDev, false}};
+    baked.kv_full_precision_rows = kSwitch;
+    plan::LayerStatic st;
+    st.kind = interfaces::LayerKind::transformer;
+    st.kv_bytes_per_pos = kKvRow;
+    st.has_host_kv_copy = true;
+    st.host_kv_copy_bytes_per_pos = kCopyRow;
+    st.refine_selection.denom = 16;
+    st.refine_selection.least = 32;
+    st.refine_selection.recent = 0;
+    st.refine_selection.most = 256;
+    st.refine_selection.kv_heads = 4;
+    st.copy_chunks = 16;
+    st.copy_ring_slots = 2;
+    baked.layer_static = {st};
+    return baked;
+  };
+  auto make_speed = []() {
+    plan::SpeedTable speed;
+    setup_bus_series(speed);
+    add_fake_compute(speed);
+    return speed;
+  };
+  // Joint decode: context 300000, 1 row, device 75776, switch 45056.
+  // Hosted = 300000 - 75776 = 224224, all past the switch.
+  {
+    plan::BakedState baked = make_baked();
+    plan::SpeedTable speed = make_speed();
+    plan::PassPricer pricer(baked, speed, plan::BatchKind::single, fake_scenb, std::optional<int>(2));
+    const plan::OffloadPlan p = plan::make_uniform_plan(1, true, 0, 1);
+    plan::PassShape pass{kCtx, 1};
+    pass.phase = plan::WorkPhase::decode;
+    const auto sum = plan::summarize_bus_price(pricer, p, {&pass, 1});
+    check(sum.ok, "qwen38 300k joint prices: " + sum.missing);
+    check(near(sum.bytes.kv_host_h2d, 0.0),
+          "zero full-scan kv_host_h2d past the switch (got " + std::to_string(sum.bytes.kv_host_h2d) + ")");
+    const double want_copy = 224224.0 * kCopyRow;
+    check(sum.bytes.copy_stage_h2d > 0.0 && near(sum.bytes.copy_stage_h2d, want_copy),
+          "copy_stage_h2d > 0 when hosted (got " + std::to_string(sum.bytes.copy_stage_h2d) + " want " +
+              std::to_string(want_copy) + ")");
+    check(sum.bytes.refine_fetch_h2d > 0.0,
+          "refine_fetch_h2d > 0 past device positions (got " + std::to_string(sum.bytes.refine_fetch_h2d) + ")");
+    check(sum.bytes.copy_stage_h2d > sum.bytes.kv_host_h2d,
+          "copies rank above past-switch exact KV (copy " + std::to_string(sum.bytes.copy_stage_h2d) + " > kv " +
+              std::to_string(sum.bytes.kv_host_h2d) + ")");
+  }
+  // Prefill with the same geometry reads the cache, never the copy.
+  {
+    plan::BakedState baked = make_baked();
+    plan::SpeedTable speed = make_speed();
+    plan::PassPricer pricer(baked, speed, plan::BatchKind::single, fake_scenb, std::optional<int>(2));
+    const plan::OffloadPlan p = plan::make_uniform_plan(1, true, 0, 64);
+    plan::PassShape pass{kCtx, 64};
+    pass.phase = plan::WorkPhase::prefill;
+    const auto sum = plan::summarize_bus_price(pricer, p, {&pass, 1});
+    check(sum.ok, "qwen38 300k prefill prices: " + sum.missing);
+    const double want_kv = 224224.0 * kKvRow;
+    check(near(sum.bytes.kv_host_h2d, want_kv),
+          "prefill exact full hosted (got " + std::to_string(sum.bytes.kv_host_h2d) + " want " +
+              std::to_string(want_kv) + ")");
+    check(near(sum.bytes.copy_stage_h2d, 0.0) && near(sum.bytes.refine_fetch_h2d, 0.0),
+          "prefill stages no copies or refine");
+  }
+  // Exact-everywhere (switch at ctx): exact full hosted, no copy, no refine.
+  {
+    plan::BakedState baked = make_baked();
+    baked.kv_full_precision_rows = INT32_MAX;
+    plan::SpeedTable speed = make_speed();
+    plan::PassPricer pricer(baked, speed, plan::BatchKind::single, fake_scenb, std::optional<int>(2));
+    const plan::OffloadPlan p = plan::make_uniform_plan(1, true, 0, 1);
+    plan::PassShape pass{kCtx, 1};
+    pass.phase = plan::WorkPhase::decode;
+    const auto sum = plan::summarize_bus_price(pricer, p, {&pass, 1});
+    check(sum.ok, "qwen38 300k exact-everywhere prices: " + sum.missing);
+    const double want_kv = 224224.0 * kKvRow;
+    check(near(sum.bytes.kv_host_h2d, want_kv), "exact-everywhere exact full hosted");
+    check(near(sum.bytes.copy_stage_h2d, 0.0) && near(sum.bytes.refine_fetch_h2d, 0.0),
+          "exact-everywhere stages no copies or refine");
+  }
+  // Below-switch decode (position 1000, switch 45056): exact full, no copy.
+  {
+    plan::BakedState baked = make_baked();
+    baked.residency = {plan::LayerResidency{true, 0, 0, false}};
+    plan::SpeedTable speed = make_speed();
+    plan::PassPricer pricer(baked, speed, plan::BatchKind::single, fake_scenb, std::optional<int>(2));
+    const plan::OffloadPlan p = plan::make_uniform_plan(1, true, 0, 1);
+    plan::PassShape pass{1000, 1};
+    pass.phase = plan::WorkPhase::decode;
+    const auto sum = plan::summarize_bus_price(pricer, p, {&pass, 1});
+    check(sum.ok, "below-switch decode prices: " + sum.missing);
+    check(near(sum.bytes.kv_host_h2d, 1000.0 * kKvRow), "below-switch exact full");
+    check(near(sum.bytes.copy_stage_h2d, 0.0) && near(sum.bytes.refine_fetch_h2d, 0.0),
+          "below-switch stages no copies or refine");
+  }
+}
+
 }  // namespace
 
 // Fix 1 Point 2: auto with no flag uses the old default path's rule on the
@@ -901,5 +1041,6 @@ int main() {
   round_dispatch_isolated_from_layer_body();
   kv_boundaries_align_to_backend_granule();
   preopen_copy_ring_geometry_with_quote();
+  qwen38_300k_switch_45056();
   return flyx::test::finish("scenario_b_test");
 }

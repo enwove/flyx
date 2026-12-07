@@ -106,6 +106,12 @@ struct BakedState {  struct ResidentDecodeGraph {
     bool operator==(const ResidentDecodeGraph&) const = default;
   };
 
+  // Scenario B numerics switch (offload-plan.md Sec 3 & Sec 9): exact below
+  // the switch crosses in full, exact at/past it only via refine_fetch.
+  // INT32_MAX (or >= ctx) means exact everywhere. Threaded into
+  // LayerPlacementInput by layer_inputs_for; never a tuned constant.
+  int kv_full_precision_rows = INT32_MAX;
+
   std::vector<LayerResidency> residency;      // start residency (R0 today): one LayerResidency per layer
   std::vector<LayerResidency> end_residency;  // target return residency (empty -> defaults to residency)
   std::vector<std::vector<int>> session_kv_layouts;  // per open session, per-layer kv_device_positions

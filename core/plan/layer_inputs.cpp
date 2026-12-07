@@ -71,8 +71,15 @@ interfaces::LayerPlacementInput layer_inputs_for(const OffloadPlan& plan, const 
   in.cpu_kv_end = 0;
   in.write_kv_to_host = st.write_kv_to_host;
   in.kv_bytes_per_pos = std::max(0.0, st.kv_bytes_per_pos);
-  in.has_host_kv_copy = st.has_host_kv_copy;
-  in.host_kv_copy_bytes_per_pos = std::max(0.0, st.host_kv_copy_bytes_per_pos);
+  // Scenario B hosted copy (Sec 3 & Sec 9): a device-resident copy never
+  // stages (no H2D); only a hosted copy crosses per round. First-principles.
+  in.has_host_kv_copy = st.has_host_kv_copy && !res.copy_on_device;
+  in.host_kv_copy_bytes_per_pos =
+      in.has_host_kv_copy ? std::max(0.0, st.host_kv_copy_bytes_per_pos) : 0.0;
+  // Scenario B switch (Sec 3 & Sec 9): exact [0, switch) on host crosses full;
+  // exact [switch, ctx) only via refine_fetch. Threaded from BakedState so
+  // layer_work can gate kv_host_h2d vs copy_stage/refine_fetch per pass.
+  in.kv_full_precision_rows = baked.kv_full_precision_rows;
   in.refine_selection = st.refine_selection;
   // refine_fetch_per_row stays unresolved (-1: bound) until the pricer
   // resolves the measured mean or bound per pass; transfers default whole.

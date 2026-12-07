@@ -8404,6 +8404,9 @@ plan::BakedState build_load_baked_state(const NewPlannerLoadRequest& cur, int gp
   baked.split_rules.align = std::max(1, baked.split_rules.align);
   baked.memory_table_version = cur.table->current_quote_version();
   baked.speed_table_version = cur.speed.version;
+  // Scenario B switch (Sec 3 & Sec 9): the quote's switch is the load's
+  // numerics; layer_inputs_for threads it into every LayerPlacementInput.
+  baked.kv_full_precision_rows = rep.kv_full_precision_rows;
   return baked;
 }
 }  // namespace
@@ -10750,6 +10753,17 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
                              last_layer_meta[size_t(l)].kv_heads};
       st.copy_chunks = scenb_copy_chunks;
       st.copy_ring_slots = scenb_copy_slots;
+      // Scenario B hosted-copy plumbing (Sec 3 & Sec 9): the layer's low-bit
+      // copy byte width comes from the model desc at the load's copy
+      // bit-width. Carried here so build_load_baked_state can set
+      // has_host_kv_copy from the backend quote (H>0) with a valid width.
+      // has_host_kv_copy stays false here (residency unknown until the quote);
+      // build_load_baked_state sets it when the quote hosts the copy.
+      // First-principles, no tuning.
+      if (last_layer_meta[size_t(l)].has_kv && last_layer_meta[size_t(l)].kv_window == 0 &&
+          scenb_copy_bpp > 0 && tiers.method != FLYX_KV_READ_ALL) {
+        st.host_kv_copy_bytes_per_pos = double(scenb_copy_bpp);
+      }
       target_req->layer_has_kv[size_t(l)] = last_layer_meta[size_t(l)].has_kv;
     }
     target_req->workload_rows =
@@ -11702,6 +11716,9 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     runtime_baked.layer_static = req.layer_static;
     runtime_baked.memory_table_version = new_planner_.table ? new_planner_.table->current_quote_version() : 1;
     runtime_baked.speed_table_version = new_planner_speed_.version;
+    // Scenario B switch (Sec 3 & Sec 9): the opened layout's switch is the
+    // load's numerics; layer_inputs_for threads it into every placement.
+    runtime_baked.kv_full_precision_rows = new_planner_.current_layout.strata_from;
 
     QuotedPlanSet qset;
     std::vector<int> legal_probe_widths;

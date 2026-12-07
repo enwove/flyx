@@ -46,20 +46,51 @@ EOF
 fi
 
 # Fixed prompt for Check 0a (deterministic, temperature 0, fixed seed).
-FIXED_PROMPT="The history of computing begins with counting:"
-echo "=== R2 Check 0a: equal-numerics token match (fixed prompt past ${SWITCH}) ==="
+# Equal-numerics token match FIRST: the 288950-token long context (built from
+# prompt_6k.txt x50, deterministic) with -n 16, temp 0, seed 42, switch 45056
+# on both planners, whole-copy requested (strata_copy_chunks=1; R0 uses the
+# backend auto ring when copies are read -- token-identical, speed-only).
+# Token-ID diffing: flyx run prints emitted text to stdout (teed to
+# check0a_*.log); --rounds writes per-round geometry (prefill + 15 decode
+# rounds, 1 tok/round). The runner diffs BOTH: rounds geometry via
+# Compare-Object/diff AND emitted text via diff. Same switch/prompt/seed/temp
+# + deterministic greedy => identical tokens; speed gap is executor/pricer.
+echo "=== R2 Check 0a: equal-numerics token match (fixed long prompt past ${SWITCH}) ==="
 echo "New planner WITH explicit switch:"
 FLYX_USE_NEW_PLANNER=1 flyx run "$MODEL" --ctx "$CTX_TARGET" --kv-method auto:2 \
-  --backend-opt "$SWITCH_OPT" --no-spec --temperature 0 --seed 42 --ignore-eos \
-  --plan-trace "$TRACE_DIR/check0a_new.jsonl" --prefill-chunk 512 -n 16 \
-  -p "$FIXED_PROMPT" 2>&1 | tee "$TRACE_DIR/check0a_new.log"
+  --backend-opt "$SWITCH_OPT" --backend-opt strata_copy_chunks=1 --no-spec --temperature 0 --seed 42 --ignore-eos \
+  --plan-trace "$TRACE_DIR/check0a_new.jsonl" --rounds "$TRACE_DIR/check0a_new_rounds.jsonl" --prefill-chunk 512 -n 16 \
+  -f "$PREFILL_PROMPT" 2>&1 | tee "$TRACE_DIR/check0a_new.log"
 echo "Old planner WITH explicit switch (same flag, same numerics):"
 FLYX_USE_NEW_PLANNER=0 flyx run "$MODEL" --ctx "$CTX_TARGET" --kv-method auto:2 \
-  --backend-opt "$SWITCH_OPT" --no-spec --temperature 0 --seed 42 --ignore-eos \
-  --plan-trace "$TRACE_DIR/check0a_old.jsonl" --prefill-chunk 512 -n 16 \
-  -p "$FIXED_PROMPT" 2>&1 | tee "$TRACE_DIR/check0a_old.log"
-echo "Compare the 16 emitted tokens in the two logs above: they must be identical"
-echo "(fixed mapping, same switch => same tokens). Record match/mismatch in report."
+  --backend-opt "$SWITCH_OPT" --backend-opt strata_copy_chunks=1 --no-spec --temperature 0 --seed 42 --ignore-eos \
+  --plan-trace "$TRACE_DIR/check0a_old.jsonl" --rounds "$TRACE_DIR/check0a_old_rounds.jsonl" --prefill-chunk 512 -n 16 \
+  -f "$PREFILL_PROMPT" 2>&1 | tee "$TRACE_DIR/check0a_old.log"
+echo "Diff rounds geometry (must be empty: 1 prefill + 15 decode, 1 tok/round):"
+diff -u "$TRACE_DIR/check0a_new_rounds.jsonl" "$TRACE_DIR/check0a_old_rounds.jsonl" && echo "rounds geometry identical" || echo "rounds geometry DIFFERS"
+echo "Diff emitted token text (must be empty: same switch/prompt/seed/temp => same tokens):"
+python3 - "$TRACE_DIR/check0a_new.log" "$TRACE_DIR/check0a_old.log" <<'EOF'
+import sys
+def emitted(path):
+    # flyx run prints the generated continuation to stdout (teed to the log);
+    # compare the decoded text lines, ignoring timing/report lines.
+    lines = [l.rstrip("\n") for l in open(path, encoding="utf-8", errors="replace")]
+    # Keep non-empty lines that are not timing/report traces (heuristic: drop
+    # lines with ms/tok/s and JSON trace lines).
+    keep = [l for l in lines if l.strip() and "ms" not in l and "tok/s" not in l and not l.lstrip().startswith("{")]
+    return keep
+a, b = emitted(sys.argv[1]), emitted(sys.argv[2])
+if a == b:
+    print(f"emitted text identical ({len(a)} lines)")
+else:
+    print("emitted text DIFFERS")
+    for i, (x, y) in enumerate(zip(a, b)):
+        if x != y:
+            print(f"line {i}: new={x!r} old={y!r}")
+            break
+    sys.exit(1)
+EOF
+echo "Record match/mismatch in report (Check 0a)."
 
 echo "=== R2 Check 0b: flag neutrality (old WITH switch vs WITHOUT) ==="
 echo "Old planner WITHOUT explicit switch (backend default, expect ~50.2 tok/s):"
