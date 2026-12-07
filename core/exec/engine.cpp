@@ -7616,6 +7616,48 @@ void Engine::step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult
       }
     }
   }
+  {
+    const plan::ExpertTouchSource* pricer_touch =
+        res.prices->lookup_pricer.has_value() ? &res.prices->lookup_pricer->expert_touch_source() : nullptr;
+    std::optional<plan::ExpertTouchSource> live_touch_copy;
+    if (step4_router_state_) {
+      std::lock_guard<std::mutex> lock(step4_router_state_->mu);
+      live_touch_copy = step4_router_state_->touch;
+    }
+    const auto& baked = res.prices->baked;
+    for (int l = 0; l < int(baked.layer_static.size()); ++l) {
+      if (baked.layer_static[size_t(l)].experts <= 0) continue;
+      const int E = baked.layer_static[size_t(l)].experts;
+      const int raw_res = (l < int(rec.chosen_plan.layers.size()))
+                              ? rec.chosen_plan.layers[size_t(l)].resident_experts
+                              : baked.residency_for(l).resident_experts;
+      const int res_e = std::clamp(raw_res, 0, E);
+      const plan::ExpertTouch phys =
+          pricer_touch ? pricer_touch->physical_bound(l, res_e, key.rows)
+                       : (live_touch_copy ? live_touch_copy->physical_bound(l, res_e, key.rows)
+                                          : plan::ExpertTouch{0, 0.0, plan::ExpertTouchKind::unknown});
+      const plan::ExpertTouch eff = pricer_touch ? pricer_touch->expert_touch(l, res_e, key.rows) : phys;
+      const plan::ExpertTouchPoint* pt =
+          live_touch_copy ? live_touch_copy->exact_point(l, res_e, key.rows)
+                          : (pricer_touch ? pricer_touch->exact_point(l, res_e, key.rows) : nullptr);
+      exec::RouterTraceEntry re;
+      re.layer = l;
+      re.resident_experts = res_e;
+      re.rows = key.rows;
+      re.physical_distinct = std::max(0, phys.distinct);
+      re.physical_touched = std::max(0.0, phys.touched_rows);
+      re.used_observed = (eff.kind == plan::ExpertTouchKind::measured_mean);
+      re.sample_count = pt ? pt->sample_count : 0;
+      if (re.used_observed) {
+        re.observed_distinct = int(std::llround(eff.distinct));
+        re.observed_touched = eff.touched_rows;
+      } else if (pt) {
+        re.observed_distinct = int(std::llround(pt->distinct));
+        re.observed_touched = pt->touched_rows;
+      }
+      rec.router_observations.push_back(re);
+    }
+  }
 }
 
 void Engine::step4_write_unit_trace(const exec::UnitTraceRecord& rec) const {
@@ -7721,6 +7763,14 @@ void Engine::step4_clear_plan_cache() {
   step4_prefill_plan_cache_.clear();
   step4_round_plan_cache_.clear();
   step4_captured_graphs_.clear();
+  if (step4_router_state_) {
+    std::lock_guard<std::mutex> rlock(step4_router_state_->mu);
+    step4_router_state_->prev_counts.clear();
+    step4_router_state_->prev_out_rows.clear();
+    step4_router_state_->prev_out_distinct.clear();
+    step4_router_state_->prev_res_e.clear();
+    step4_router_state_->known_hot.clear();
+  }
 }
 
 flyx_plan* Engine::step4_get_or_lower_prefill_plan(const plan::OffloadPlan& plan, int rows, std::string* err) {
@@ -7824,39 +7874,121 @@ void Engine::step4_record_round_observation(int rows, int accepted_tokens, doubl
   }
   step4_record_captured_graph(plan);
   if (!step4_sink_ || !step4_prices_mgr_ || !step4_runtime_baked_) return;
+  auto rs = step4_router_state_;
   bool pushed_any = false;
-  if (api_ && bm_ && flyx_backend_has_router_hits(api_) && new_planner_.max_experts > 0 && new_planner_.n_layers > 0) {
+  if (api_ && bm_ && rs && flyx_backend_has_router_hits(api_) && new_planner_.max_experts > 0 &&
+      new_planner_.n_layers > 0) {
     std::vector<uint64_t> counts(size_t(new_planner_.max_experts), 0);
-    for (int l = 0; l < new_planner_.n_layers; ++l) {
+    std::lock_guard<std::mutex> rlock(rs->mu);
+    const int n_l = new_planner_.n_layers;
+    if (int(rs->prev_counts.size()) != n_l) {
+      rs->prev_counts.assign(size_t(n_l), {});
+      rs->prev_out_rows.assign(size_t(n_l), 0);
+      rs->prev_out_distinct.assign(size_t(n_l), 0);
+      rs->prev_res_e.assign(size_t(n_l), -1);
+      rs->known_hot.assign(size_t(n_l), {});
+    }
+    const int obs_rows = std::max(1, rows);
+    for (int l = 0; l < n_l; ++l) {
       if (l >= int(new_planner_.layer_meta.size()) || new_planner_.layer_meta[size_t(l)].n_experts <= 0) continue;
       const int E = new_planner_.layer_meta[size_t(l)].n_experts;
+      const int baked_l = l + rs->model_layer_offset;
+      const int top_k = (baked_l >= 0 && baked_l < int(step4_runtime_baked_->layer_static.size()) &&
+                         step4_runtime_baked_->layer_static[size_t(baked_l)].top_k > 0)
+                            ? step4_runtime_baked_->layer_static[size_t(baked_l)].top_k
+                            : 1;
       uint64_t out_distinct = 0, out_rows = 0;
-      if (api_->router_hits(bm_, l, &out_distinct, &out_rows, counts.data(), E) == 0) {
-        const int res_e = (l < int(new_planner_.layer_residency.size()))
-                              ? new_planner_.layer_residency[size_t(l)].resident_experts
-                              : plan::plan_min_resident_experts(plan);
-        int cold_distinct = 0;
-        double cold_touched = 0.0;
-        for (int e = std::max(0, res_e); e < E; ++e) {
-          if (counts[size_t(e)] > 0) {
-            ++cold_distinct;
-            cold_touched += double(counts[size_t(e)]);
+      if (api_->router_hits(bm_, l, &out_distinct, &out_rows, counts.data(), E) != 0) continue;
+      const int res_e = std::clamp(
+          (baked_l >= 0 && baked_l < int(plan.layers.size()))
+              ? plan.layers[size_t(baked_l)].resident_experts
+              : ((l < int(new_planner_.layer_residency.size())) ? new_planner_.layer_residency[size_t(l)].resident_experts
+                                                                : plan::plan_min_resident_experts(plan)),
+          0, E);
+
+      bool need_reset = int(rs->prev_counts[size_t(l)].size()) != E || rs->prev_res_e[size_t(l)] != res_e ||
+                        out_rows < rs->prev_out_rows[size_t(l)];
+      if (!need_reset) {
+        for (int e = 0; e < E; ++e) {
+          if (counts[size_t(e)] < rs->prev_counts[size_t(l)][size_t(e)]) {
+            need_reset = true;
+            break;
           }
         }
-        if (cold_touched > 0.0) {
-          exec::LiveSample sample;
-          sample.kind = exec::LiveSample::Kind::router_counts;
-          sample.batch = plan::BatchKind::single;
-          sample.phase = plan::WorkPhase::decode;
-          sample.router_row_counts.layer = l;
-          sample.router_row_counts.resident_experts = res_e;
-          sample.router_row_counts.rows = std::max(1, rows);
-          sample.router_row_counts.distinct_non_resident_experts = cold_distinct;
-          sample.router_row_counts.non_resident_rows = cold_touched;
-          step4_sink_->record_live_sample(std::move(sample));
-          pushed_any = true;
+      }
+      if (need_reset) {
+        rs->prev_counts[size_t(l)].assign(size_t(E), 0);
+        rs->prev_out_rows[size_t(l)] = 0;
+        rs->prev_out_distinct[size_t(l)] = 0;
+        rs->prev_res_e[size_t(l)] = res_e;
+        rs->known_hot[size_t(l)].assign(size_t(E), 0);
+      }
+
+      uint64_t delta_total = 0;
+      std::vector<std::pair<int, uint64_t>> active;
+      for (int e = 0; e < E; ++e) {
+        const uint64_t d = counts[size_t(e)] - rs->prev_counts[size_t(l)][size_t(e)];
+        rs->prev_counts[size_t(l)][size_t(e)] = counts[size_t(e)];
+        if (d > 0) {
+          delta_total += d;
+          active.emplace_back(e, d);
         }
       }
+      const uint64_t delta_cold_rows = out_rows - rs->prev_out_rows[size_t(l)];
+      const uint64_t delta_new_distinct =
+          (out_distinct >= rs->prev_out_distinct[size_t(l)]) ? (out_distinct - rs->prev_out_distinct[size_t(l)])
+                                                             : out_distinct;
+      rs->prev_out_rows[size_t(l)] = out_rows;
+      rs->prev_out_distinct[size_t(l)] = out_distinct;
+      if (delta_total == 0) continue;
+
+      int cold_distinct = 0;
+      if (delta_cold_rows == 0) {
+        cold_distinct = 0;
+        for (const auto& [e, d] : active) rs->known_hot[size_t(l)][size_t(e)] = 1;
+      } else if (delta_cold_rows >= delta_total) {
+        cold_distinct = int(active.size());
+        for (const auto& [e, d] : active) rs->known_hot[size_t(l)][size_t(e)] = 0;
+      } else if (obs_rows <= 1) {
+        // For a single row, top-k routes to distinct experts so each active expert has d == 1.
+        cold_distinct = int(std::min<uint64_t>(delta_cold_rows, uint64_t(E - res_e)));
+      } else {
+        uint64_t cand_sum = 0;
+        int cand_cnt = 0;
+        uint64_t max_d = 1;
+        for (const auto& [e, d] : active) {
+          if (rs->known_hot[size_t(l)][size_t(e)] || d > delta_cold_rows) continue;
+          cand_sum += d;
+          ++cand_cnt;
+          max_d = std::max(max_d, d);
+        }
+        if (cand_sum == delta_cold_rows && cand_cnt > 0) {
+          cold_distinct = cand_cnt;
+        } else {
+          const int min_d = std::max(1, int((delta_cold_rows + max_d - 1) / max_d));
+          const int lb = std::max(min_d, int(delta_new_distinct));
+          const int ub = std::max(lb, std::min<int>({cand_cnt > 0 ? cand_cnt : int(active.size()),
+                                                     int(delta_cold_rows), E - res_e}));
+          cold_distinct = lb;
+          if (lb < ub && cand_cnt > 0) {
+            cold_distinct = std::clamp(int((delta_cold_rows + (max_d / 2)) / std::max<uint64_t>(1, max_d)), lb, ub);
+          }
+        }
+      }
+
+      exec::LiveSample sample;
+      sample.kind = exec::LiveSample::Kind::router_counts;
+      sample.batch = plan::BatchKind::single;
+      sample.phase = plan::WorkPhase::decode;
+      sample.router_row_counts.layer = baked_l;
+      sample.router_row_counts.n_experts = E;
+      sample.router_row_counts.top_k = top_k;
+      sample.router_row_counts.resident_experts = res_e;
+      sample.router_row_counts.rows = obs_rows;
+      sample.router_row_counts.distinct_non_resident_experts = cold_distinct;
+      sample.router_row_counts.non_resident_rows = double(delta_cold_rows);
+      step4_sink_->record_live_sample(std::move(sample));
+      pushed_any = true;
     }
   }
   (void)elapsed_ms;
@@ -7866,13 +7998,65 @@ void Engine::step4_record_round_observation(int rows, int accepted_tokens, doubl
     bool rebuilt_needed = false;
     {
       std::lock_guard<std::mutex> lock(step4_cache_mu_);
-      const size_t merged = step4_sink_->flush_into(new_planner_speed_, nullptr, nullptr, nullptr);
+      plan::ExpertTouchSource* touch_ptr = rs ? &rs->touch : nullptr;
+      std::unique_lock<std::mutex> rlock = rs ? std::unique_lock<std::mutex>(rs->mu) : std::unique_lock<std::mutex>();
+      const size_t merged = step4_sink_->flush_into(new_planner_speed_, touch_ptr, nullptr, nullptr);
       if (merged > 0) {
-        step4_runtime_baked_->speed_table_version = new_planner_speed_.version;
-        step4_runtime_baked_->cached_graph_plans = step4_captured_graphs_;
-        updated_baked = *step4_runtime_baked_;
-        updated_speed = new_planner_speed_;
-        rebuilt_needed = true;
+        const bool speed_changed = !rs || (new_planner_speed_.version != rs->published_speed_version);
+        bool router_changed = false;
+        if (rs) {
+          const auto cur_pts = rs->touch.recorded_points();
+          const auto pub_pts = rs->published_touch.recorded_points();
+          for (const auto& cp : cur_pts) {
+            if (cp.point.sample_count < 2) continue;
+            const auto* pp = rs->published_touch.exact_point(cp.layer, cp.resident_experts, cp.point.rows);
+            if (!pp || pp->sample_count < 2) {
+              router_changed = true;
+              break;
+            }
+            const double dd = std::abs(cp.point.distinct - pp->distinct);
+            const double dt = std::abs(cp.point.touched_rows - pp->touched_rows);
+            if ((dd >= 0.5 && dd >= 0.05 * std::max(1.0, pp->distinct)) ||
+                (dt >= 0.5 && dt >= 0.05 * std::max(1.0, pp->touched_rows))) {
+              router_changed = true;
+              break;
+            }
+          }
+          if (!router_changed && cur_pts.size() != pub_pts.size()) {
+            // Do not rebuild for single-sample (< 2) arrivals alone.
+          }
+          if (step4_layout_facts_.has_value()) {
+            step4_layout_facts_->router_profile.touch_points.clear();
+            for (const auto& cp : cur_pts) {
+              step4_layout_facts_->router_profile.touch_points.push_back(
+                  plan::RouterTouchEntry{cp.layer, cp.resident_experts, cp.point});
+            }
+            for (auto& rp : step4_layout_facts_->router_profile.layers) {
+              if (rp.layer < 0 || size_t(rp.layer) >= step4_layout_facts_->memory.layers.size()) continue;
+              const auto& lm = step4_layout_facts_->memory.layers[size_t(rp.layer)];
+              const int res_l = step4_runtime_baked_->residency_for(rp.layer).resident_experts;
+              const int n_cold = std::max(0, lm.experts - res_l);
+              if (n_cold <= 0) continue;
+              const auto* pt_obs = rs->touch.exact_point(rp.layer, res_l, std::max(1, rows));
+              if (pt_obs && pt_obs->sample_count >= 2) {
+                rp.measured_expert_hit_rate =
+                    std::clamp((pt_obs->distinct / double(n_cold)) / double(std::max(1, pt_obs->rows)), 0.0, 1.0);
+              }
+            }
+            if (router_changed) ++step4_layout_facts_->router_profile.version;
+          }
+        }
+        if (speed_changed || router_changed) {
+          step4_runtime_baked_->speed_table_version = new_planner_speed_.version;
+          step4_runtime_baked_->cached_graph_plans = step4_captured_graphs_;
+          updated_baked = *step4_runtime_baked_;
+          updated_speed = new_planner_speed_;
+          if (rs) {
+            rs->published_touch = rs->touch;
+            rs->published_speed_version = new_planner_speed_.version;
+          }
+          rebuilt_needed = true;
+        }
       }
     }
     if (rebuilt_needed) {
@@ -9543,11 +9727,84 @@ ColdPathOptionResolution resolve_new_planner_cold_path_option(const std::string&
 }
 }  // namespace
 
+void Engine::apply_expert_touch_points(const std::shared_ptr<Step4ExpertTouchShared>& rs, plan::PassPricer& pricer) {
+  if (!rs) return;
+  std::lock_guard<std::mutex> lock(rs->mu);
+  for (const auto& rp : rs->touch.recorded_points()) {
+    pricer.record_expert_touch(rp.layer, rp.resident_experts, rp.point);
+  }
+}
+
+std::shared_ptr<Engine::Step4ExpertTouchShared> Engine::make_step4_router_state(const plan::BakedState& baked,
+                                                                                uint64_t speed_version) {
+  auto rs = std::make_shared<Step4ExpertTouchShared>();
+  rs->model_layer_offset =
+      (!baked.layer_static.empty() && baked.layer_static.front().kind == interfaces::LayerKind::embed) ? 1 : 0;
+  rs->published_speed_version = speed_version;
+  for (int l = 0; l < int(baked.layer_static.size()); ++l) {
+    const auto& st = baked.layer_static[size_t(l)];
+    if (st.experts > 0) rs->touch.set_layer(l, st.experts, std::max(1, st.top_k));
+  }
+  rs->published_touch = rs->touch;
+  return rs;
+}
+
+exec::PlanPricesManager::BuildFn Engine::make_step4_prices_rebuild_fn(
+    std::vector<plan::OffloadPlan> saved_plans, std::vector<plan::PlanTrafficOverlay> saved_overlays,
+    std::vector<plan::OffloadPlan> saved_fused_plans, std::vector<plan::PlanTrafficOverlay> saved_fused_overlays,
+    plan::PlanDomain single_dom, plan::PlanDomain fused_dom, std::vector<std::pair<std::string, std::string>> saved_sk,
+    plan::LayerWorkIntoFn saved_lw_into, std::optional<plan::LayerWorkBranchPointsFn> saved_bp,
+    plan::PassDtypes saved_dtypes, std::optional<int> buf_slots,
+    std::shared_ptr<Step4ExpertTouchShared> router_state) {
+  return [saved_plans = std::move(saved_plans), saved_overlays = std::move(saved_overlays),
+          saved_fused_plans = std::move(saved_fused_plans), saved_fused_overlays = std::move(saved_fused_overlays),
+          single_dom, fused_dom, saved_sk = std::move(saved_sk), saved_lw_into = std::move(saved_lw_into),
+          saved_bp = std::move(saved_bp), saved_dtypes, buf_slots,
+          router_state = std::move(router_state)](const plan::BakedState& b, const plan::SpeedTable& sp,
+                                                  const std::string& reason) {
+    exec::PlanPricesManager::BuildResult br;
+    const double t0 = os::now_ms();
+    plan::PassPricer pr(b, sp, plan::BatchKind::single, saved_lw_into, buf_slots, saved_dtypes);
+    if (saved_bp) pr.set_branch_points_fn(*saved_bp);
+    if (!saved_sk.empty()) pr.set_stage_kernels(saved_sk);
+    apply_expert_touch_points(router_state, pr);
+    plan::TimeSource ts(sp, plan::BatchKind::single);
+    plan::MoveCost mv(ts);
+    std::string miss;
+    auto sp_opt = plan::PlanPrices::build(single_dom, saved_plans, saved_overlays, pr, mv, plan::choose, &miss, reason);
+    if (!sp_opt || !sp_opt->valid) {
+      br.ok = false;
+      br.refusal_reason = miss.empty() ? "PlanPrices rebuild refused" : miss;
+      br.build_ms = std::max(0.0, os::now_ms() - t0);
+      return br;
+    }
+    br.single = std::make_shared<plan::PlanPrices>(std::move(*sp_opt));
+    plan::PassPricer fpr(b, sp, plan::BatchKind::fused_decode, saved_lw_into, buf_slots, saved_dtypes);
+    if (saved_bp) fpr.set_branch_points_fn(*saved_bp);
+    if (!saved_sk.empty()) fpr.set_stage_kernels(saved_sk);
+    apply_expert_touch_points(router_state, fpr);
+    plan::TimeSource fts(sp, plan::BatchKind::fused_decode);
+    plan::MoveCost fmv(fts);
+    std::string fmiss;
+    if (!saved_fused_plans.empty()) {
+      if (auto fp_opt = plan::PlanPrices::build(fused_dom, saved_fused_plans, saved_fused_overlays, fpr, fmv,
+                                                plan::choose, &fmiss, reason);
+          fp_opt && fp_opt->valid) {
+        br.fused = std::make_shared<plan::PlanPrices>(std::move(*fp_opt));
+      }
+    }
+    br.ok = true;
+    br.build_ms = std::max(0.0, os::now_ms() - t0);
+    return br;
+  };
+}
+
 bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces::ModelOptions& base_mo,
                                    const std::vector<std::string>& later_drafters,
                                    const std::string& clean_backend_opts, int vdev_abi, int vquant_abi,
                                    int dw_abi, int session_limit, bool requested_trees, std::string* err) {
   new_planner_ = {};
+  step4_router_state_.reset();
   deferred_return_fence_bytes_.store(0, std::memory_order_release);
   const ColdPathOptionResolution cold_opt_res = resolve_new_planner_cold_path_option(clean_backend_opts);
   auto emit_trace_refusal = [&](const std::string& reason) {
@@ -11860,7 +12117,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     fused_dom.plain_mode = false;
 
     const auto buf_slots = new_planner_.table ? new_planner_.table->weight_buffer_slots() : req.buffer_count;
-    if (live_abilities && model_layer_offset && max_experts == 0 && step4_plan_trace_) {
+    if (live_abilities && model_layer_offset && (step4_plan_trace_ || max_experts > 0)) {
       const auto shared = exec::query_prefill_workspace(api_, bm_, runtime_baked.shared_row_buffers,
                                                         interfaces::PrefillOrder::pass_by_pass);
       if (shared) {
@@ -11892,10 +12149,21 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         facts.memory.layers.insert(facts.memory.layers.begin(), embed);
         facts.memory.layers.push_back(head);
         uint64_t resident_bytes = 0;
+        facts.router_profile.layers.clear();
         for (size_t l = 0; l < facts.memory.layers.size(); ++l) {
-          const auto& layer = facts.memory.layers[l];
+          auto& layer = facts.memory.layers[l];
+          layer.layer_index = int(l);
+          if (l < facts.memory.layer_static.size() && facts.memory.layer_static[l].experts > 0) {
+            layer.experts = facts.memory.layer_static[l].experts;
+            layer.top_k = std::max(1, facts.memory.layer_static[l].top_k);
+          }
           if (layer.shared_residency_layer < 0 && runtime_baked.residency_for(int(l)).dense_on_device) {
             resident_bytes += layer.dense_bytes;
+          }
+          if (layer.experts > 0 && layer.one_expert_bytes > 0) {
+            const int res_exp = std::clamp(runtime_baked.residency_for(int(l)).resident_experts, 0, layer.experts);
+            resident_bytes += uint64_t(res_exp) * layer.one_expert_bytes;
+            facts.router_profile.layers.push_back(plan::RouterLayerProfile{int(l), -1.0});
           }
           if (layer.kind == interfaces::LayerKind::transformer && layer.dense_bytes > 0) {
             facts.memory.layer_static[l].stream_weight_bytes = double(layer.dense_bytes);
@@ -12032,54 +12300,13 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       if (fused_ptr) step4_plan_trace_->write_prices_built(*fused_ptr, fused_build_ms);
     }
     step4_runtime_baked_ = runtime_baked;
+    step4_router_state_ = make_step4_router_state(*step4_runtime_baked_, new_planner_speed_.version);
     step4_prices_mgr_ = std::make_unique<exec::PlanPricesManager>();
     auto single_ptr = std::make_shared<plan::PlanPrices>(*new_planner_.single_plan_prices);
-    const auto saved_plans = single_ptr->candidates;
-    const auto saved_overlays = single_ptr->overlays;
-    const auto saved_fused_plans = fused_cands.first;
-    const auto saved_fused_overlays = fused_cands.second;
-    const auto saved_sk = new_planner_stage_kernels_;
-    const auto saved_lw_into = live_lw_into;
-    const auto saved_bp = req.branch_points;
-    const auto saved_dtypes = req.dtypes;
     step4_prices_mgr_->start(
-        [saved_plans, saved_overlays, saved_fused_plans, saved_fused_overlays, saved_sk, saved_lw_into, saved_bp,
-         saved_dtypes, buf_slots, single_dom,
-         fused_dom](const plan::BakedState& b, const plan::SpeedTable& sp, const std::string& reason) {
-          exec::PlanPricesManager::BuildResult br;
-          const double t0 = os::now_ms();
-          plan::PassPricer pr(b, sp, plan::BatchKind::single, saved_lw_into, buf_slots, saved_dtypes);
-          if (saved_bp) pr.set_branch_points_fn(*saved_bp);
-          if (!saved_sk.empty()) pr.set_stage_kernels(saved_sk);
-          plan::TimeSource ts(sp, plan::BatchKind::single);
-          plan::MoveCost mv(ts);
-          std::string miss;
-          auto sp_opt = plan::PlanPrices::build(single_dom, saved_plans, saved_overlays, pr, mv, plan::choose, &miss,
-                                                reason);
-          if (!sp_opt || !sp_opt->valid) {
-            br.ok = false;
-            br.refusal_reason = miss.empty() ? "PlanPrices rebuild refused" : miss;
-            br.build_ms = std::max(0.0, os::now_ms() - t0);
-            return br;
-          }
-          br.single = std::make_shared<plan::PlanPrices>(std::move(*sp_opt));
-          plan::PassPricer fpr(b, sp, plan::BatchKind::fused_decode, saved_lw_into, buf_slots, saved_dtypes);
-          if (saved_bp) fpr.set_branch_points_fn(*saved_bp);
-          if (!saved_sk.empty()) fpr.set_stage_kernels(saved_sk);
-          plan::TimeSource fts(sp, plan::BatchKind::fused_decode);
-          plan::MoveCost fmv(fts);
-          std::string fmiss;
-          if (!saved_fused_plans.empty()) {
-            if (auto fp_opt = plan::PlanPrices::build(fused_dom, saved_fused_plans, saved_fused_overlays, fpr, fmv,
-                                                      plan::choose, &fmiss, reason);
-                fp_opt && fp_opt->valid) {
-              br.fused = std::make_shared<plan::PlanPrices>(std::move(*fp_opt));
-            }
-          }
-          br.ok = true;
-          br.build_ms = std::max(0.0, os::now_ms() - t0);
-          return br;
-        },
+        make_step4_prices_rebuild_fn(single_ptr->candidates, single_ptr->overlays, fused_cands.first,
+                                     fused_cands.second, single_dom, fused_dom, new_planner_stage_kernels_,
+                                     live_lw_into, req.branch_points, req.dtypes, buf_slots, step4_router_state_),
         /*debounce_ms=*/25);
     step4_prices_mgr_->publish_initial(runtime_baked, std::move(single_ptr), std::move(fused_ptr), "load", build_ms);
 
@@ -12117,6 +12344,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       for (const auto& lr : new_planner_.layer_residency) sess_kv.push_back(lr.kv_device_positions);
       step4_runtime_baked_->session_kv_layouts.push_back(std::move(sess_kv));
     }
+    step4_router_state_ = make_step4_router_state(*step4_runtime_baked_, new_planner_speed_.version);
     step4_prices_mgr_ = std::make_unique<exec::PlanPricesManager>();
     auto single_ptr = std::make_shared<plan::PlanPrices>(*new_planner_.single_plan_prices);
     const auto saved_plans = single_ptr->candidates;
@@ -12183,48 +12411,15 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       }
     }
     step4_prices_mgr_->start(
-        [saved_plans, saved_overlays, saved_fused_plans, saved_fused_overlays, saved_dom, fused_dom, saved_sk,
-         saved_lw_into, saved_bp, saved_dtypes,
-         buf_slots](const plan::BakedState& b, const plan::SpeedTable& sp, const std::string& reason) {
-          exec::PlanPricesManager::BuildResult br;
-          const double t0 = os::now_ms();
-          plan::PassPricer pr(b, sp, plan::BatchKind::single, saved_lw_into, buf_slots, saved_dtypes);
-          if (saved_bp) pr.set_branch_points_fn(*saved_bp);
-          if (!saved_sk.empty()) pr.set_stage_kernels(saved_sk);
-          plan::TimeSource ts(sp, plan::BatchKind::single);
-          plan::MoveCost mv(ts);
-          std::string miss;
-          auto sp_opt =
-              plan::PlanPrices::build(saved_dom, saved_plans, saved_overlays, pr, mv, plan::choose, &miss, reason);
-          if (!sp_opt || !sp_opt->valid) {
-            br.ok = false;
-            br.refusal_reason = miss.empty() ? "PlanPrices rebuild refused" : miss;
-            br.build_ms = std::max(0.0, os::now_ms() - t0);
-            return br;
-          }
-          br.single = std::make_shared<plan::PlanPrices>(std::move(*sp_opt));
-          plan::PassPricer fpr(b, sp, plan::BatchKind::fused_decode, saved_lw_into, buf_slots, saved_dtypes);
-          if (saved_bp) fpr.set_branch_points_fn(*saved_bp);
-          if (!saved_sk.empty()) fpr.set_stage_kernels(saved_sk);
-          plan::TimeSource fts(sp, plan::BatchKind::fused_decode);
-          plan::MoveCost fmv(fts);
-          std::string fmiss;
-          if (!saved_fused_plans.empty()) {
-            if (auto fp_opt = plan::PlanPrices::build(fused_dom, saved_fused_plans, saved_fused_overlays, fpr, fmv,
-                                                      plan::choose, &fmiss, reason);
-                fp_opt && fp_opt->valid) {
-              br.fused = std::make_shared<plan::PlanPrices>(std::move(*fp_opt));
-            }
-          }
-          br.ok = true;
-          br.build_ms = std::max(0.0, os::now_ms() - t0);
-          return br;
-        },
+        make_step4_prices_rebuild_fn(saved_plans, saved_overlays, saved_fused_plans, saved_fused_overlays, saved_dom,
+                                     fused_dom, saved_sk, saved_lw_into, saved_bp, saved_dtypes, buf_slots,
+                                     step4_router_state_),
         /*debounce_ms=*/25);
     step4_prices_mgr_->publish_initial(*step4_runtime_baked_, std::move(single_ptr), std::move(fused_ptr), "load", 0.0);
   } else {
     step4_prices_mgr_.reset();
     step4_runtime_baked_.reset();
+    step4_router_state_.reset();
     const std::string ref_why =
         "no PlanPrices built: backend lacks startup_probe and no SpeedTable was supplied";
     log::error("flyx: %s", ref_why.c_str());

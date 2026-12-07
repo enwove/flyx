@@ -75,6 +75,17 @@ class ExpertTouchSource {
   // PlanTable::build can place cell boundaries on them.
   std::vector<int> measured_row_widths() const;
 
+  struct RecordedPoint {
+    int layer = -1;
+    int resident_experts = 0;
+    ExpertTouchPoint point;
+    bool operator==(const RecordedPoint&) const = default;
+  };
+  // Returns all accumulated (layer, resident_experts, point) entries in order.
+  std::vector<RecordedPoint> recorded_points() const;
+  // Returns the exact stored observation at (layer, resident_experts, rows), or nullptr.
+  const ExpertTouchPoint* exact_point(int layer, int resident_experts, int rows) const;
+
  private:
   struct LayerShape {
     int layer = -1;

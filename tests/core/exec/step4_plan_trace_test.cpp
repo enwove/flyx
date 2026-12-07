@@ -613,6 +613,37 @@ void test_pre_open_pcie_trace() {
   std::remove(pre_path.c_str());
 }
 
+void test_router_observation_attribution_trace() {
+  const std::string path = "step4_router_attr_trace_out.jsonl";
+  std::remove(path.c_str());
+  {
+    exec::PlanTraceWriter w;
+    std::string err;
+    check(w.open(path, &err), "open router attr trace");
+    exec::UnitTraceRecord u;
+    u.unit_id = 99;
+    u.rows = 1;
+    u.hit = true;
+    u.no_plan_reason = "none";
+    u.optimality = "optimal";
+    u.chosen_plan = plan::make_uniform_plan(1, true, 48, 1, interfaces::ColdExpertPath::gpu_reads_ram);
+    u.router_observations = {
+        exec::RouterTraceEntry{1, 48, 1, 2, 2.0, 8, 8.0, false, 1},
+        exec::RouterTraceEntry{2, 48, 1, 1, 1.0, 8, 8.0, true, 4},
+    };
+    w.write_unit(u);
+    w.close();
+  }
+  std::ifstream in(path);
+  std::ostringstream buf;
+  buf << in.rdbuf();
+  const auto lines = split_lines(buf.str());
+  check(lines.size() == 1, "wrote 1 unit with router attribution");
+  assert_contains(lines[0], "\"used_observed\":false,\"sample_count\":1", "physical-bound attribution at <2 samples");
+  assert_contains(lines[0], "\"used_observed\":true,\"sample_count\":4", "observed attribution at >=2 samples");
+  std::remove(path.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -622,5 +653,6 @@ int main() {
   test_assumed_values_tags();
   test_load_capability_trace();
   test_pre_open_pcie_trace();
+  test_router_observation_attribution_trace();
   return flyx::test::finish("step4_plan_trace_test");
 }

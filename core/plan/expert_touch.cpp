@@ -306,4 +306,26 @@ interfaces::LayerWorkInput::ScalarExpertSummary scalar_expert_summary(int n_expe
   return s;
 }
 
+std::vector<ExpertTouchSource::RecordedPoint> ExpertTouchSource::recorded_points() const {
+  std::vector<RecordedPoint> out;
+  for (const auto& s : series_) {
+    for (const auto& pt : s.points) {
+      out.push_back(RecordedPoint{s.layer, s.resident_experts, pt});
+    }
+  }
+  return out;
+}
+
+const ExpertTouchPoint* ExpertTouchSource::exact_point(int layer, int resident_experts, int rows) const {
+  if (rows <= 0) return nullptr;
+  for (const auto& s : series_) {
+    if (s.layer != layer || s.resident_experts != resident_experts) continue;
+    for (const auto& pt : s.points) {
+      if (pt.rows == rows) return &pt;
+    }
+    return nullptr;
+  }
+  return nullptr;
+}
+
 }  // namespace flyx::plan

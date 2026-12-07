@@ -26,6 +26,7 @@
 #include "core/modelfile/load_reads.h"
 #include "core/modelfile/modelfile.h"
 #include "core/plan/budget.h"
+#include "core/plan/expert_touch.h"
 #include "core/plan/joint_fit.h"
 #include "core/plan/pass_width.h"
 #include "core/plan/plan_prices.h"
@@ -1302,6 +1303,29 @@ class Engine {
   mutable std::mutex step4_cache_mu_;
   std::vector<std::pair<Step4PrefillPlanKey, flyx_plan*>> step4_prefill_plan_cache_;
   std::vector<std::pair<Step4RoundPlanKey, flyx_plan*>> step4_round_plan_cache_;
+  struct Step4ExpertTouchShared {
+    std::mutex mu;
+    plan::ExpertTouchSource touch;
+    plan::ExpertTouchSource published_touch;
+    uint64_t published_speed_version = 0;
+    int model_layer_offset = 0;
+    std::vector<std::vector<uint64_t>> prev_counts;
+    std::vector<uint64_t> prev_out_rows;
+    std::vector<uint64_t> prev_out_distinct;
+    std::vector<int> prev_res_e;
+    std::vector<std::vector<uint8_t>> known_hot;
+  };
+  static void apply_expert_touch_points(const std::shared_ptr<Step4ExpertTouchShared>& rs, plan::PassPricer& pricer);
+  static std::shared_ptr<Step4ExpertTouchShared> make_step4_router_state(const plan::BakedState& baked,
+                                                                         uint64_t speed_version);
+  static exec::PlanPricesManager::BuildFn make_step4_prices_rebuild_fn(
+      std::vector<plan::OffloadPlan> saved_plans, std::vector<plan::PlanTrafficOverlay> saved_overlays,
+      std::vector<plan::OffloadPlan> saved_fused_plans, std::vector<plan::PlanTrafficOverlay> saved_fused_overlays,
+      plan::PlanDomain single_dom, plan::PlanDomain fused_dom,
+      std::vector<std::pair<std::string, std::string>> saved_sk, plan::LayerWorkIntoFn saved_lw_into,
+      std::optional<plan::LayerWorkBranchPointsFn> saved_bp, plan::PassDtypes saved_dtypes,
+      std::optional<int> buf_slots, std::shared_ptr<Step4ExpertTouchShared> router_state);
+  std::shared_ptr<Step4ExpertTouchShared> step4_router_state_;
   std::shared_ptr<const plan::MemoryTable> step4_runtime_table_;
   std::optional<plan::BakedState> step4_runtime_baked_;
   std::optional<plan::PlanFacts> step4_layout_facts_;

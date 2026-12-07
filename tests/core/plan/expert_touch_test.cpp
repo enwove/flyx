@@ -124,6 +124,26 @@ void hot_and_cold_canonical_fill() {
         "fully resident experts receive non-zero r * top_k GEMM rows");
 }
 
+void zero_miss_rounds_and_point_inspection() {
+  plan::ExpertTouchSource src;
+  src.set_layer(3, 128, 8);
+  src.record(3, 48, plan::ExpertTouchPoint{1, 2.0, 2.0, 1});
+  check(src.recorded_points().size() == 1, "recorded_points exposes stored series point");
+  const auto* pt1 = src.exact_point(3, 48, 1);
+  check(pt1 != nullptr && pt1->sample_count == 1, "exact_point returns 1-unit entry");
+  check(src.expert_touch(3, 48, 1).kind == plan::ExpertTouchKind::physical_bound,
+        "1-unit observation falls back to physical_bound");
+
+  // A 0-miss round reduces E[D] and E[T] to (1.0, 1.0) and activates measured_mean at sample_count == 2.
+  src.record(3, 48, plan::ExpertTouchPoint{1, 0.0, 0.0, 1});
+  const auto* pt2 = src.exact_point(3, 48, 1);
+  check(pt2 != nullptr && pt2->sample_count == 2, "exact_point accumulates sample_count across 0-miss round");
+  const auto eff = src.expert_touch(3, 48, 1);
+  check(eff.kind == plan::ExpertTouchKind::measured_mean && std::fabs(eff.distinct - 1.0) <= 1e-9 &&
+            std::fabs(eff.touched_rows - 1.0) <= 1e-9,
+        "0-miss round enters measured_mean at 2 units");
+}
+
 }  // namespace
 
 int main() {
@@ -132,5 +152,6 @@ int main() {
   exact_width_mean_never_overwritten_by_another_width();
   unknown_layer_refuses();
   hot_and_cold_canonical_fill();
+  zero_miss_rounds_and_point_inspection();
   return flyx::test::finish("expert_touch_test");
 }

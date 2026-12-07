@@ -8,6 +8,7 @@
 #include <numeric>
 #include <string>
 
+#include "core/plan/expert_touch.h"
 #include "core/plan/move_cost.h"
 #include "core/plan/time_source.h"
 
@@ -106,14 +107,62 @@ double dense_non_resident_pass_ms(const PlanLayerMemory& lm, const CompressedSpl
   return double(std::max(1, split.total_passes)) * tb.ms;
 }
 
-double layer_expert_hit_rate(const PlanFacts& facts, int layer, const PlanLayerMemory& lm) {
+ExpertTouchSource build_expert_touch_source(const PlanFacts& facts) {
+  ExpertTouchSource ts;
+  for (int l = 0; l < int(facts.memory.layers.size()); ++l) {
+    const auto& lm = facts.memory.layers[size_t(l)];
+    if (lm.experts > 0) ts.set_layer(l, lm.experts, std::max(1, lm.top_k));
+  }
+  for (const auto& tp : facts.router_profile.touch_points) {
+    ts.record(tp.layer, tp.resident_experts, tp.point);
+  }
+  return ts;
+}
+
+struct ChunkTouchEstimate {
+  double pass_prob = 0.0;
+  double expected_rows = 0.0;
+};
+
+ChunkTouchEstimate evaluate_chunk_touch(const PlanFacts& facts, const ExpertTouchSource& touch_src, int layer,
+                                        const PlanLayerMemory& lm, int resident_experts, int chunk_experts, int width) {
+  ChunkTouchEstimate out;
+  if (lm.experts <= 0 || chunk_experts <= 0 || width <= 0) return out;
+  int ref_res = resident_experts;
+  if (ref_res < 0) {
+    for (const auto& tp : facts.router_profile.touch_points) {
+      if (tp.layer == layer && tp.point.sample_count >= 2 && tp.resident_experts < lm.experts) {
+        ref_res = std::max(ref_res, tp.resident_experts);
+      }
+    }
+    if (ref_res < 0) ref_res = 0;
+  }
+  ref_res = std::clamp(ref_res, 0, std::max(0, lm.experts - 1));
+  const ExpertTouch measured = touch_src.expert_touch(layer, ref_res, width);
+  if (measured.kind == ExpertTouchKind::measured_mean) {
+    const int n_cold = std::max(1, lm.experts - ref_res);
+    const double chunk_share = std::clamp(double(chunk_experts) / double(n_cold), 0.0, 1.0);
+    out.pass_prob = std::min(1.0, measured.distinct * chunk_share);
+    out.expected_rows = std::max(0.0, measured.touched_rows * chunk_share);
+    return out;
+  }
   for (const auto& rp : facts.router_profile.layers) {
     if (rp.layer == layer && rp.measured_expert_hit_rate >= 0.0) {
-      return std::min(1.0, rp.measured_expert_hit_rate);
+      const double hit = std::min(1.0, rp.measured_expert_hit_rate);
+      out.pass_prob = std::min(1.0, double(width) * hit);
+      out.expected_rows =
+          std::max(1.0, double(width) * double(std::max(1, lm.top_k)) * (double(chunk_experts) / lm.experts));
+      return out;
     }
   }
-  if (lm.experts <= 0) return 0.0;
-  return std::min(1.0, double(std::max(1, lm.top_k)) / double(lm.experts));
+  const ExpertTouch phys = touch_src.physical_bound(layer, ref_res, width);
+  const int n_cold = std::max(1, lm.experts - ref_res);
+  const double chunk_share = std::clamp(double(chunk_experts) / double(n_cold), 0.0, 1.0);
+  out.pass_prob = std::min(1.0, double(phys.distinct) * chunk_share);
+  out.expected_rows =
+      std::max(1.0, std::min(phys.touched_rows, double(width) * double(std::max(1, lm.top_k))) *
+                        (double(chunk_experts) / double(n_cold)));
+  return out;
 }
 
 struct ColdPathEval {
@@ -122,7 +171,8 @@ struct ColdPathEval {
   std::string missing;
 };
 
-ColdPathEval evaluate_layer_cold_path(const PlanFacts& facts, int layer, const PlanLayerMemory& lm, int chunk_experts,
+ColdPathEval evaluate_layer_cold_path(const PlanFacts& facts, const ExpertTouchSource& touch_src, int layer,
+                                      const PlanLayerMemory& lm, int resident_experts, int chunk_experts,
                                       const CompressedSplit& split, const TimeSource& time,
                                       LayoutGenerator::SolveMode mode) {
   ColdPathEval best;
@@ -131,7 +181,6 @@ ColdPathEval evaluate_layer_cold_path(const PlanFacts& facts, int layer, const P
     return best;
   }
   const uint64_t chunk_bytes = uint64_t(chunk_experts) * lm.one_expert_bytes;
-  const double hit_rate = layer_expert_hit_rate(facts, layer, lm);
 
   auto try_path = [&](interfaces::ColdExpertPath cp) -> double {
     if (cp == interfaces::ColdExpertPath::gpu_reads_ram) {
@@ -143,30 +192,51 @@ ColdPathEval evaluate_layer_cold_path(const PlanFacts& facts, int layer, const P
       }
       double total = 0.0;
       for (const auto& run : split.runs) {
-        const double pass_prob = std::min(1.0, double(run.width) * hit_rate);
-        total += double(run.count) * pass_prob * tb.ms;
+        const ChunkTouchEstimate est =
+            evaluate_chunk_touch(facts, touch_src, layer, lm, resident_experts, chunk_experts, run.width);
+        total += double(run.count) * est.pass_prob * tb.ms;
       }
       return total;
     }
     if (cp == interfaces::ColdExpertPath::cpu || cp == interfaces::ColdExpertPath::gpu_and_cpu) {
-      // Find matching CPU MoE stage scope in SpeedTable if measured.
+      // Find matching CPU MoE stage scope in SpeedTable if measured ("cpu_moe", "moe_cpu", or test "expert").
       std::optional<KernelScope> cpu_scope;
+      bool cpu_uses_flops = false;
+      auto matches_cpu_moe = [](const MeasurementSeries& ms) {
+        if (ms.device != interfaces::WorkStage::Device::cpu) return false;
+        if (ms.varies != MeasurementSeries::Varies::rows) return false;
+        return ms.kernel == "cpu_moe" || ms.kernel == "moe_cpu" || ms.kernel.find("moe") != std::string::npos ||
+               ms.kernel.find("expert") != std::string::npos;
+      };
       for (const auto& ms : facts.speed_table.measurement_series) {
-        if (ms.varies == MeasurementSeries::Varies::rows &&
-            ms.device == interfaces::WorkStage::Device::cpu &&
-            ms.kernel.find("expert") != std::string::npos) {
+        if (!matches_cpu_moe(ms)) continue;
+        if (ms.dims.n_experts == lm.experts || !cpu_scope.has_value()) {
           cpu_scope = KernelScope{ms.kernel, ms.dims, ms.device, ms.precision, facts.cpu_threads};
-          break;
+          cpu_uses_flops = ms.dims.hidden > 0 && ms.dims.expert_inter > 0 &&
+                           (ms.points.empty() || ms.points.front().work > double(std::max(1, ms.points.front().rows)) * 16.0);
+          if (ms.dims.n_experts == lm.experts) break;
         }
       }
-      if (!cpu_scope.has_value()) return -1.0;
+      if (!cpu_scope.has_value()) {
+        if (best.missing.empty()) best.missing = "unmeasured scope: cpu_moe";
+        return -1.0;
+      }
       double total = 0.0;
       for (const auto& run : split.runs) {
-        const double expected_rows =
-            std::max(1.0, double(run.width) * double(std::max(1, lm.top_k)) * (double(chunk_experts) / lm.experts));
-        const StageBound sb = time.stage_ms(*cpu_scope, expected_rows, run.width, 0, false);
-        if (!sb.ok) return -1.0;
-        total += double(run.count) * sb.ms;
+        const ChunkTouchEstimate est =
+            evaluate_chunk_touch(facts, touch_src, layer, lm, resident_experts, chunk_experts, run.width);
+        if (est.expected_rows > 0.0) {
+          const double work =
+              cpu_uses_flops
+                  ? (6.0 * est.expected_rows * double(cpu_scope->dims.hidden) * double(cpu_scope->dims.expert_inter))
+                  : std::max(1.0, est.expected_rows);
+          const StageBound sb = time.stage_ms(*cpu_scope, work, run.width, 0, false);
+          if (!sb.ok) {
+            if (best.missing.empty()) best.missing = sb.missing;
+            return -1.0;
+          }
+          total += double(run.count) * sb.ms;
+        }
       }
       if (cp == interfaces::ColdExpertPath::gpu_and_cpu) {
         // Hybrid can do at most as fast as the min of PCIe or CPU.
@@ -175,8 +245,9 @@ ColdPathEval evaluate_layer_cold_path(const PlanFacts& facts, int layer, const P
         if (!tb.ok) return total;
         double pcie_total = 0.0;
         for (const auto& run : split.runs) {
-          const double pass_prob = std::min(1.0, double(run.width) * hit_rate);
-          pcie_total += double(run.count) * pass_prob * tb.ms;
+          const ChunkTouchEstimate est =
+              evaluate_chunk_touch(facts, touch_src, layer, lm, resident_experts, chunk_experts, run.width);
+          pcie_total += double(run.count) * est.pass_prob * tb.ms;
         }
         return std::min(total, pcie_total);
       }
@@ -536,12 +607,14 @@ void LayoutGenerator::layouts_into(const PlanFacts& facts, const PlanState& stat
       bool have_moe = false;
       std::vector<double> per_layer_chunk_pass_ms(size_t(n_layers), 0.0);
 
+      const ExpertTouchSource touch_src = build_expert_touch_source(facts);
       for (int l = 0; l < n_layers; ++l) {
         const auto& lm = facts.memory.layers[size_t(l)];
         if (lm.experts > 0 && lm.one_expert_bytes > 0) {
           have_moe = true;
           const int g = std::max(1, lm.expert_move_granularity);
-          const ColdPathEval ev = evaluate_layer_cold_path(facts, l, lm, g, scratch.split, time, mode);
+          const ColdPathEval ev =
+              evaluate_layer_cold_path(facts, touch_src, l, lm, res_S(l).resident_experts, g, scratch.split, time, mode);
           if (ev.per_expert_chunk_pass_ms < 0.0) {
             if (local_missing.empty()) local_missing = ev.missing;
             pricing_failed = true;
@@ -1164,6 +1237,7 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
   }
 
   // 2. MoE expert chunks (bundled if !per_layer_expert_counts_at_load && !per_layer_expert_counts).
+  const ExpertTouchSource touch_src = build_expert_touch_source(facts);
   const bool bundle_at_load =
       !facts.abilities.per_layer_expert_counts_at_load && !facts.abilities.per_layer_expert_counts;
   if (bundle_at_load) {
@@ -1191,10 +1265,9 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
           std::string miss;
           const double chunk_ms = read_pcie_ms(lm.expert_host_class, b, &miss);
           if (chunk_ms < 0.0) return fail("unmeasured scope in decode_layout: " + miss, miss);
-          const double hit = layer_expert_hit_rate(facts, l, lm);
           for (const auto& rm : mix) {
-            const double p_round = std::min(1.0, double(rm.round_width) * hit);
-            sum_ms += double(rm.rounds) * p_round * chunk_ms;
+            const ChunkTouchEstimate est = evaluate_chunk_touch(facts, touch_src, l, lm, -1, cnt, rm.round_width);
+            sum_ms += double(rm.rounds) * est.pass_prob * chunk_ms;
           }
         }
         const double tie_decay = 1.0 - 1e-12 * double(k + 1);
@@ -1208,7 +1281,6 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
       const auto& lm = facts.memory.layers[size_t(l)];
       if (lm.experts <= 0 || lm.one_expert_bytes == 0) continue;
       const int g = std::max(1, lm.expert_move_granularity);
-      const double hit = layer_expert_hit_rate(facts, l, lm);
       for (int k = 0; k < lm.experts; k += g) {
         const int cnt = std::min(g, lm.experts - k);
         const uint64_t b = uint64_t(cnt) * lm.one_expert_bytes;
@@ -1217,8 +1289,8 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
         if (chunk_ms < 0.0) return fail("unmeasured scope in decode_layout: " + miss, miss);
         double sum_ms = 0.0;
         for (const auto& rm : mix) {
-          const double p_round = std::min(1.0, double(rm.round_width) * hit);
-          sum_ms += double(rm.rounds) * p_round * chunk_ms;
+          const ChunkTouchEstimate est = evaluate_chunk_touch(facts, touch_src, l, lm, -1, cnt, rm.round_width);
+          sum_ms += double(rm.rounds) * est.pass_prob * chunk_ms;
         }
         const double tie_decay = 1.0 - 1e-12 * double(k + 1);
         items.push_back(DecodeItem{DecodeItem::Kind::expert_chunk, l, cnt, b,

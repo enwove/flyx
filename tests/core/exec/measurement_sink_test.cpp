@@ -235,11 +235,45 @@ void test_sink_isolation_router_qsa_relayout() {
   check(found_state_transfer, "state_bytes_per_ms converted into L1 host_ram_stage bytes series");
 }
 
+void test_router_zero_miss_flushes_into_expert_touch() {
+  exec::LiveMeasurementSink sink;
+  plan::SpeedTable speed;
+  plan::ExpertTouchSource touch;
+  touch.set_layer(1, 128, 8);
+
+  auto push_obs = [&](int distinct, double touched) {
+    exec::LiveSample s;
+    s.kind = exec::LiveSample::Kind::router_counts;
+    s.batch = plan::BatchKind::single;
+    s.phase = plan::WorkPhase::decode;
+    s.router_row_counts.layer = 1;
+    s.router_row_counts.n_experts = 128;
+    s.router_row_counts.top_k = 8;
+    s.router_row_counts.resident_experts = 48;
+    s.router_row_counts.rows = 1;
+    s.router_row_counts.distinct_non_resident_experts = distinct;
+    s.router_row_counts.non_resident_rows = touched;
+    sink.record_live_sample(std::move(s));
+  };
+
+  push_obs(0, 0.0);
+  check(sink.flush_into(speed, &touch, nullptr, nullptr) == 1, "first 0-miss round ingested");
+  check(touch.expert_touch(1, 48, 1).kind == plan::ExpertTouchKind::physical_bound,
+        "1st 0-miss sample stays physical_bound");
+
+  push_obs(0, 0.0);
+  check(sink.flush_into(speed, &touch, nullptr, nullptr) == 1, "second 0-miss round ingested");
+  const auto eff = touch.expert_touch(1, 48, 1);
+  check(eff.kind == plan::ExpertTouchKind::measured_mean && eff.distinct == 0 && near(eff.touched_rows, 0.0),
+        "two 0-miss rounds transition ExpertTouchSource to measured_mean (0, 0)");
+}
+
 }  // namespace
 
 int main() {
   test_decode_cadence_under_one_percent();
   test_event_ring_graph_safe_and_no_extra_sync();
   test_sink_isolation_router_qsa_relayout();
+  test_router_zero_miss_flushes_into_expert_touch();
   return flyx::test::finish("measurement_sink_test");
 }

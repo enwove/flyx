@@ -384,6 +384,7 @@ class PassPricer {
   std::vector<SeriesBreakpoint> breakpoints() const;
   std::span<const int> context_breakpoints() const noexcept { return context_breakpoints_; }
   std::vector<int> expert_touch_widths() const { return touch_.measured_row_widths(); }
+  const ExpertTouchSource& expert_touch_source() const noexcept { return touch_; }
   std::vector<SeriesTraceEntry> series_traces() const;
   BatchKind batch_kind() const { return time_.kind(); }
   const TimeSource& time_source() const { return time_; }

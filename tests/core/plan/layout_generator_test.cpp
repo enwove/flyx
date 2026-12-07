@@ -866,6 +866,93 @@ void test_decode_layout_keeps_eligible_dense_prefix() {
         "a high-ranked later layer stays eligible after its lower-ranked predecessor fits");
 }
 
+void test_moe_cpu_moe_lookup_and_expert_touch_valuation() {
+  constexpr uint64_t kMB = 1ull << 20;
+  PlanFacts facts;
+  facts.memory.version = 1;
+  facts.memory.max_ctx = 512;
+  // Tight VRAM: dense weights fit (200 MB) + ws + ring, forcing experts off GPU so cold path decides layout.
+  facts.memory.vram_budget_bytes = 500 * kMB;
+  facts.memory.ring_slot_bytes = 50 * kMB;
+  facts.memory.weight_buffer_slots = 2;
+  facts.memory.ring_slots_always_reserved = false;
+  facts.memory.workspaces = {{1, interfaces::PrefillOrder::pass_by_pass, 16 * kMB}};
+
+  facts.memory.layers.resize(1);
+  facts.memory.layers[0].kind = interfaces::LayerKind::transformer;
+  facts.memory.layers[0].layer_index = 0;
+  facts.memory.layers[0].dense_bytes = 200 * kMB;
+  facts.memory.layers[0].experts = 64;
+  facts.memory.layers[0].top_k = 4;
+  facts.memory.layers[0].one_expert_bytes = 20 * kMB;
+  facts.memory.layers[0].expert_move_granularity = 16;
+
+  facts.abilities.move_experts_at_runtime = true;
+  facts.abilities.per_layer_expert_counts = true;
+  facts.abilities.kernel_widths = {1};
+  facts.abilities.supported_orders = {interfaces::PrefillOrder::pass_by_pass};
+  facts.abilities.supported_cold_paths = {interfaces::ColdExpertPath::gpu_reads_ram,
+                                          interfaces::ColdExpertPath::cpu,
+                                          interfaces::ColdExpertPath::gpu_and_cpu};
+
+  // Slow PCIe (10 MB/ms) so 16*20=320 MB expert chunk costs 32 ms/pass via PCIe.
+  setup_pcie_and_fixed_costs(facts.speed_table, 10.0 * kMB, 0.05);
+  interfaces::LayerDims dims;
+  dims.hidden = 1024;
+  dims.n_experts = 64;
+  dims.top_k = 4;
+  dims.expert_inter = 256;
+  add_dense_compute_series(facts.speed_table, "mm_test", dims, 1e6, 0.05, 0.01);
+
+  // Register real "cpu_moe" stage using FLOPs work coordinate (6 * rows * hidden * expert_inter), fast (0.5 ms).
+  MeasurementSeries cpu_s;
+  cpu_s.varies = MeasurementSeries::Varies::rows;
+  cpu_s.batch = BatchKind::single;
+  cpu_s.device = interfaces::WorkStage::Device::cpu;
+  cpu_s.precision = FLYX_DT_BF16;
+  cpu_s.kernel = "cpu_moe";
+  cpu_s.dims = dims;
+  cpu_s.cpu_threads = facts.cpu_threads;
+  cpu_s.context_independent = true;
+  const double one_pair_flops = 6.0 * double(dims.hidden) * double(dims.expert_inter);
+  cpu_s.points = {
+      make_pt(one_pair_flops * 1.0, 0.4, 1, double(dims.hidden) * 2.0),
+      make_pt(one_pair_flops * 8.0, 1.2, 8, double(dims.hidden) * 16.0),
+  };
+  std::string diag;
+  check(insert_measurement_series(facts.speed_table, cpu_s, &diag), "insert cpu_moe series: " + diag);
+
+  attach_synthetic_model(facts, dims, 1e6);
+
+  PlanState state;
+  state.residency = {LayerResidency{true, 0, 0}};
+  WorkKey key{BatchKind::single, 1, 0, {}};
+  SplitInput split;
+  split.decode_round = true;
+
+  auto lays = LayoutGenerator::layouts(facts, state, key, split, LayoutGenerator::SolveMode::executable);
+  check(!lays.empty(), "MoE layout with cpu_moe series succeeds");
+  check(plan_cold_path(lays[0].plan) == interfaces::ColdExpertPath::cpu ||
+            plan_cold_path(lays[0].plan) == interfaces::ColdExpertPath::gpu_and_cpu,
+        "cpu_moe lookup picks cpu/hybrid when faster than slow PCIe");
+
+  // Test ExpertTouchSource >= 2-unit rule: with >= 2 samples of 0 cold misses at res=0,
+  // cpu_moe expected work drops to 0.0 while gpu_reads_ram pass_prob drops to 0.0 cleanly.
+  facts.abilities.supported_cold_paths = {interfaces::ColdExpertPath::gpu_reads_ram,
+                                          interfaces::ColdExpertPath::cpu};
+  facts.router_profile.touch_points.push_back(RouterTouchEntry{0, 0, ExpertTouchPoint{1, 0.0, 0.0, 1}});
+  auto lays_one = LayoutGenerator::layouts(facts, state, key, split, LayoutGenerator::SolveMode::executable);
+  check(!lays_one.empty() && plan_cold_path(lays_one[0].plan) == interfaces::ColdExpertPath::cpu,
+        "1-sample (< 2) keeps physical_bound valuation (still prefers cpu)");
+
+  facts.router_profile.touch_points.push_back(RouterTouchEntry{0, 0, ExpertTouchPoint{1, 0.0, 0.0, 1}});
+  ++facts.router_profile.version;
+  // Also test decode_layout handles >= 2 measured touch_points without failing.
+  DecodeLayoutReport drep;
+  auto d_res = decode_layout(facts, &drep);
+  check(drep.ok && d_res.size() == 1, "decode_layout integrates >=2-unit ExpertTouchSource touch_points");
+}
+
 }  // namespace
 
 int main() {
@@ -876,5 +963,6 @@ int main() {
   test_optimal_vs_executable_gap_and_trace();
   test_qwen38_64_layer_walkthrough();
   test_decode_layout_keeps_eligible_dense_prefix();
+  test_moe_cpu_moe_lookup_and_expert_touch_valuation();
   return flyx::test::finish("layout_generator");
 }

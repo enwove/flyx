@@ -382,7 +382,9 @@ std::string format_unit_trace(const UnitTraceRecord& rec, const plan::PlanPrices
     os << "{\"layer\":" << r.layer << ",\"resident_experts\":" << r.resident_experts
        << ",\"rows\":" << r.rows << ",\"observed_distinct\":" << r.observed_distinct
        << ",\"observed_touched\":" << r.observed_touched << ",\"physical_distinct\":" << r.physical_distinct
-       << ",\"physical_touched\":" << r.physical_touched << '}';
+       << ",\"physical_touched\":" << r.physical_touched
+       << ",\"used_observed\":" << (r.used_observed ? "true" : "false")
+       << ",\"sample_count\":" << r.sample_count << '}';
   }
   os << "],\"needs_rebuild\":" << (rec.needs_rebuild ? "true" : "false") << ",\"refusal_reason\":";
   append_json_escaped(os, rec.refusal_reason);

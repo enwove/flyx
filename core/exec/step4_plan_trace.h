@@ -91,6 +91,8 @@ struct RouterTraceEntry {
   double observed_touched = 0.0;
   int physical_distinct = 0;
   double physical_touched = 0.0;
+  bool used_observed = false;
+  int sample_count = 0;
 };
 
 struct CandidateTraceEntry {
