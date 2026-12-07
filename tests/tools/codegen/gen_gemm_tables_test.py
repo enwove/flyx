@@ -170,6 +170,20 @@ for before, after, error in [
     _, err = generate({"a": OWN + ATTENTION_ROWS.replace(before, after)})
     check(err is not None and error in err, f"refused attention rows rule with {after}", err)
 
+FLASH_SPLIT = """
+[[flash_gqa_split]]
+nh = 24
+nkv = 4
+hd = 256
+prefix_min = 8192
+rows_max = 320
+hb = 2
+splits = 6
+"""
+text, err = generate({"a": OWN + FLASH_SPLIT, "b": INHERITS})
+check(text and entries(text, "kFlashGqaSplit") == ["{0, 24, 4, 256, 8192, 320, 2, 6}"],
+      "grouped split-KV attention emits one prefix and row crossover per SKU and shape", err)
+
 PLACEMENT = """
 [[strata_placement]]
 copies = 16
@@ -642,6 +656,8 @@ refusals = {
     "a false default marker": ("[rules]\nblocks_round = [{ defaults = false }]\n", "must end"),
     "a grouped attention configuration that is not compiled": (FLASH.replace("hb = 2", "hb = 4"), "not compiled"),
     "two grouped attention winners for one shape": (FLASH + FLASH.replace("hb = 2", "hb = 6"), "duplicate flash_gqa"),
+    "split-KV configuration with too many partitions": (FLASH_SPLIT.replace("splits = 6", "splits = 9"), "not compiled"),
+    "split-KV configuration with overlapping shape": (FLASH_SPLIT + FLASH_SPLIT, "duplicate flash_gqa_split"),
     "pdl that is not true or false": ('pdl = "yes"\n', "pdl takes true or false"),
     "nvfp4_planes_kib that is not KiB": ('nvfp4_planes_kib = true\n', "nvfp4_planes_kib takes KiB"),
     "nvfp4_planes_kib past a page's half": ('nvfp4_planes_kib = 1025\n', "nvfp4_planes_kib takes KiB"),

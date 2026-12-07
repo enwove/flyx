@@ -53,6 +53,17 @@ rows = [13, 16]
 max_warps = 8
 min_blocks = 2
 
+# Equal-work packed FlashAttention probe on the RTX 5070 Ti with FP8 KV and a 16,384-key prefix.
+# At 728 rows the split and unsplit paths measure 72.62 and 74.13 ms across 16 layers.
+[[flash_gqa_split]]
+nh = 24
+nkv = 4
+hd = 256
+prefix_min = 8192
+rows_max = 728
+hb = 2
+splits = 7
+
 # cuda_bench tune flash_gqa
 [[flash_gqa]]
 fp8 = true

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <bit>
 
+#include "backends/cuda/kernels/attention_prefill.h"
 #include "backends/cuda/runtime/offload/cold_work_executor.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
@@ -1355,9 +1356,23 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
       // pass past them, where they are (0074).
       const bool direct = s->reads_direct(kb, R, ps.round);
       if (!direct) s->stage_before(kb, 0, R, st);
-      attention(q_rows, direct ? kb.ref() : kb.staged(), nh, nkv, hd, R, true, 0, 1.f / std::sqrt(float(hd)), s->P,
-                a.gate ? rv.b.proj + nh * hd : nullptr, rv.ld_proj, split ? nullptr : rv.b.act, nh * hd, rv.b.part,
-                ps.round ? kRoundSplits : kPrefillSplits, L, 0, a.window, tree, CanvasKeys{}, a.sinks, forms);
+      const KvRef kv = direct ? kb.ref() : kb.staged();
+      const float scale = 1.f / std::sqrt(float(hd));
+      const float* gate = a.gate ? rv.b.proj + nh * hd : nullptr;
+      float* out = split ? nullptr : rv.b.act;
+      bool split_prefill = false;
+      const auto& options = opts(L);
+      if (!ps.round && !L.round_rows && !tree && R > FLYX_MAX_ROWS && !kb.vk && kv.fp8() && !kv.ring &&
+          !a.window && !a.sinks && options.attention != kAttnSplit) {
+        const auto config = flash_gqa_split_config(options.tuning, nh, nkv, hd);
+        if (R <= config.rows_max && s->position >= config.prefix_min)
+          split_prefill = attention_flash_gqa_split(config.heads_per_block, q_rows, kv, nh, nkv, hd, R, s->position,
+                                                    config.splits, scale, s->P, gate, rv.ld_proj, out, nh * hd,
+                                                    rv.b.part, L);
+      }
+      if (!split_prefill)
+        attention(q_rows, kv, nh, nkv, hd, R, true, 0, scale, s->P, gate, rv.ld_proj, out, nh * hd, rv.b.part,
+                  ps.round ? kRoundSplits : kPrefillSplits, L, 0, a.window, tree, CanvasKeys{}, a.sinks, forms);
       if (!direct) s->stage_after(kb, st);
     }
   }

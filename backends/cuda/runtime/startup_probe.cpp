@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Section 11b startup measurement probes for the CUDA backend (ABI 90).
 #include "backends/cuda/backend.h"
+#include "backends/cuda/kernels/attention_prefill.h"
 
 #include <algorithm>
 #include <atomic>
@@ -459,6 +460,15 @@ int startup_query_switches(flyx_bmodel* m, flyx_startup_switch_info* out) {
           push_range("attn_gpu", kernel, lo, hi);
           lo = hi + 1;
           cfg = next;
+        }
+        if (is_fp8 && !a->sinks && !a->window && a->index_state < 0 && m->opt.kernels.attention != kAttnSplit) {
+          const auto config = flash_gqa_split_config(m->opt.kernels.tuning, a->nh, a->nkv, a->hd);
+          // Rule 10 carries row ranges. The overlapping unsplit range also applies to short prefixes and staged KV.
+          if (config.rows_max > FLYX_MAX_ROWS) {
+            push_range("attn_gpu", "cuda_attn_gpu_prefill_split", FLYX_MAX_ROWS + 1, config.rows_max);
+            if (config.rows_max < kInf)
+              push_range("attn_gpu", "cuda_attn_gpu_prefill", config.rows_max + 1, kInf);
+          }
         }
         bool pushed_flash_gqa = false;
         if (is_fp8 && !a->sinks) {

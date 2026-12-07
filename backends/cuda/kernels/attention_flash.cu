@@ -7,6 +7,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <type_traits>
+#include "backends/cuda/kernels/attention_prefill.h"
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
@@ -636,11 +637,16 @@ constexpr size_t gqa_smem() {
   constexpr size_t tile = size_t(kGqaKeys) * (FP8 ? HD : HD + 8) * sizeof(kv16);
   return FP8 ? tile + size_t(2) * 2 * kGqaKeys * HD : 4 * tile;
 }
-template <int HD, int HB, bool FP8, bool History = false>
+struct FlashSplit {
+  float* partial;
+  int count, chunk;
+};
+
+template <int HD, int HB, bool FP8, bool History = false, bool Split = false>
 __global__ void __launch_bounds__(32 * HB) k_flash_gqa(const float* __restrict__ q, KvRef kv, int nh, int nkv,
                                                        int rows, float scale, const DevParams* P, int pos_add,
                                                        const float* __restrict__ gate, int ld_gate, Out out,
-                                                       int ld_out, FlashKeys win) {
+                                                       int ld_out, FlashKeys win, FlashSplit split_k = {}) {
   static_assert(HD % 128 == 0, "gqa_swiz16 spans 8 16-byte chunks");
   pdl_trigger();
   constexpr int KT = kGqaKeys, LD = FP8 ? HD : HD + 8, NT = HD / 8, ST = KT / 8, KQ = HD / 16, QR = kGqaRows;
@@ -655,13 +661,32 @@ __global__ void __launch_bounds__(32 * HB) k_flash_gqa(const float* __restrict__
   auto Rb = reinterpret_cast<uint8_t (*)[2][KT][RS]>(staged);
   const kv16* Kc = static_cast<const kv16*>(kv.k);
   const kv16* Vc = static_cast<const kv16*>(kv.v);
-  // the last rows see the most keys: they start first, the short blocks fill the tail
-  const int kvh = blockIdx.x, r0 = (gridDim.y - 1 - blockIdx.y) * QR, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  // The last rows see the most keys: they start first, the short blocks fill the tail.
+  const int kvh = blockIdx.x, tile = gridDim.y - 1 - blockIdx.y;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int g = lane >> 2, t = lane & 3;
-  const int h = kvh * (nh / nkv) + int(blockIdx.z) * HB + warp;  // this warp's query head
-  const int wrow0 = r0;                    // and its first row
+  const int group = nh / nkv;
+  const int head_base = kvh * group;
+  // All heads of a KV group read the same cache. Pack consecutive (row, head) pairs into the MMA rows
+  // for split-KV, so a ragged query tail doesn't launch a full tile of separate head blocks.
+  const int query0 = (tile * HB + warp) * QR;
+  const int wrow0 = Split ? query0 / group : tile * QR;
+  const int tile_first = Split ? tile * HB * QR / group : wrow0;
+  const int tile_last = Split ? ((tile + 1) * HB * QR - 1) / group : wrow0 + QR - 1;
+  const int h = head_base + int(blockIdx.z) * HB + warp;  // unsplit: this warp's query head
+  const int split = blockIdx.z;
+  if constexpr (Split) {
+    const int tail = split_k.count - 2;
+    const int half = (split_k.chunk / (2 * KT)) * KT;
+    win.k_lo = split <= tail ? split * split_k.chunk : tail * split_k.chunk + half;
+    if (split + 1 < split_k.count)
+      win.k_hi = win.k_lo + (split == tail ? half : split_k.chunk);
+  }
+  const int q0 = query0 + g, q1 = q0 + 8;
+  const int row_at[2] = {Split ? q0 / group : wrow0 + g, Split ? q1 / group : wrow0 + g + 8};
+  const int head_at[2] = {Split ? head_base + q0 % group : h, Split ? head_base + q1 % group : h};
   const int base = P->position + pos_add;
-  const int last_row = min(rows, r0 + QR) - 1;
+  const int last_row = min(rows - 1, tile_last);
   const int kend = base + last_row + 1;          // keys the block needs: [0, kend)
   const int kwin = History ? win.k_hi : min(kend, win.k_hi);  // this window's keys: [win.k_lo, kwin)
   const int it0 = win.k_lo / KT, ntiles = (kwin + KT - 1) / KT;  // its tiles: [it0, ntiles)
@@ -705,9 +730,9 @@ __global__ void __launch_bounds__(32 * HB) k_flash_gqa(const float* __restrict__
   // and kk + 4t + 2 (+3), the dims of the keys' bytes a lane holds
   uint32_t qa[KQ][4];
   {
-    const int ra = wrow0 + g, rb = ra + 8;
-    const float* qa_row = q + (size_t(ra) * nh + h) * HD;
-    const float* qb_row = q + (size_t(rb) * nh + h) * HD;
+    const int ra = row_at[0], rb = row_at[1];
+    const float* qa_row = q + (size_t(ra) * nh + head_at[0]) * HD;
+    const float* qb_row = q + (size_t(rb) * nh + head_at[1]) * HD;
 #pragma unroll
     for (int kq = 0; kq < KQ; ++kq) {
       const int c = 16 * kq + (FP8 ? 4 : 2) * t, c2 = FP8 ? c + 2 : c + 8;
@@ -728,7 +753,7 @@ __global__ void __launch_bounds__(32 * HB) k_flash_gqa(const float* __restrict__
   for (int n = 0; n < NT; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.f;
   float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
   uint32_t ve_pack = 0x80008000u;  // both halves kGqaVeUnset
-  if (!win.first) {
+  if (!Split && !win.first) {
     int ve_tmp[2] = {kGqaVeUnset, kGqaVeUnset};
     flash_state<NT, FP8>(false, win.state, nh, h, wrow0, rows, g, t, o, m, l, &ve_tmp);
     if constexpr (FP8) {
@@ -749,13 +774,16 @@ __global__ void __launch_bounds__(32 * HB) k_flash_gqa(const float* __restrict__
       convert(buf);
       if constexpr (!release_after_qk) __syncthreads();
     }
-    if (History || (wrow0 < rows && base + wrow0 + 15 >= k0)) {
+    // In a packed tile some head warps may have no live query. They must still participate in
+    // the shared V load barrier, including when other head warps get to the causal edge first.
+    if (History || (tile_first < rows && base + tile_last >= k0)) {
       // Load K scales (lanes 0..15) and V scales (lanes 16..31) ahead of the QK MMAs so latency overlaps.
       float sc_lane = 0.f;
       if constexpr (FP8) {
         const int is_v = lane >> 4, r = lane & 15, pos = k0 + r;
         if (History || pos < kwin) {
-          const float* sp = is_v ? (History ? kv.vs : kv.vscales(pos)) : (History ? kv.ks : kv.kscales(pos));
+          const float* sp = is_v ? (History || Split ? kv.vs : kv.vscales(pos))
+                                 : (History || Split ? kv.ks : kv.kscales(pos));
           sc_lane = sp[size_t(pos) * nkv + kvh];
         }
       }
@@ -798,7 +826,7 @@ __global__ void __launch_bounds__(32 * HB) k_flash_gqa(const float* __restrict__
             mma_f16(s[j + 1], qa[kq], b + 2);
           }
       }
-      const bool hist_tile = History || (k0 + KT <= min(base + r0, kwin));
+      const bool hist_tile = History || (k0 + KT <= min(base + tile_first, kwin));
       float tile_vbig = 0.f;
       if constexpr (FP8) {
         if (hist_tile) {
@@ -813,7 +841,7 @@ __global__ void __launch_bounds__(32 * HB) k_flash_gqa(const float* __restrict__
       }
 #pragma unroll
       for (int half = 0; half < 2; ++half) {
-        const int row = wrow0 + g + 8 * half, qpos = base + row;
+        const int row = row_at[half], qpos = base + row;
         float mx = -INFINITY;
 #pragma unroll
         for (int j = 0; j < ST; ++j)
@@ -933,7 +961,7 @@ __global__ void __launch_bounds__(32 * HB) k_flash_gqa(const float* __restrict__
     }
     if constexpr (!release_after_qk) __syncthreads();  // buf is reloaded two iterations on
   }
-  if (!win.last) {  // the next window goes on from here
+  if (!Split && !win.last) {  // the next window goes on from here
     int ve_tmp[2] = {ve_get(ve_pack, 0), ve_get(ve_pack, 1)};
     flash_state<NT, FP8>(true, win.state, nh, h, wrow0, rows, g, t, o, m, l, &ve_tmp);
     return;
@@ -943,21 +971,61 @@ __global__ void __launch_bounds__(32 * HB) k_flash_gqa(const float* __restrict__
     float sum = l[half];
     sum += __shfl_xor_sync(0xffffffffu, sum, 1);
     sum += __shfl_xor_sync(0xffffffffu, sum, 2);
-    const int row = wrow0 + g + 8 * half;
+    const int row = row_at[half], head = head_at[half];
     if (row >= rows) continue;
     const int ve = ve_get(ve_pack, half);
     const float vback = FP8 && ve != kGqaVeUnset ? pow2_f32(ve - kGqaPTop) : 1.f;
+    float* partial = nullptr;
+    if constexpr (Split) {
+      partial = split_k.partial + ((size_t(row) * nh + head) * split_k.count + split) * (HD + 2);
+      if (t == 0) {
+        partial[0] = m[half];
+        partial[1] = sum;
+      }
+    }
     const float inv = (sum > 0.f ? 1.f / sum : 0.f) * vback;
 #pragma unroll
     for (int n = 0; n < NT; ++n)
 #pragma unroll
       for (int e = 0; e < 2; ++e) {
         const int d = n * 8 + 2 * t + e;
-        float v = o[n][2 * half + e] * inv;
-        if (gate) v *= 1.f / (1.f + __expf(-gate[size_t(row) * ld_gate + h * HD + d]));
-        put(out, size_t(row) * ld_out + h * HD + d, size_t(row) * nh * HD + h * HD + d, v);
+        if constexpr (Split) {
+          partial[2 + d] = o[n][2 * half + e] * inv;
+        } else {
+          float v = o[n][2 * half + e] * inv;
+          if (gate) v *= 1.f / (1.f + __expf(-gate[size_t(row) * ld_gate + head * HD + d]));
+          put(out, size_t(row) * ld_out + head * HD + d, size_t(row) * nh * HD + head * HD + d, v);
+        }
       }
   }
+}
+
+// Each thread sums one output column in ascending key-partition order. The maxima and denominators
+// are shared across columns of the same head, with the same FP32 ordering for every query tile shape.
+template <int HD>
+__global__ void k_flash_gqa_combine(const float* __restrict__ partial, int nh, int splits,
+                                    const float* __restrict__ gate, int ld_gate, Out out, int ld_out) {
+  pdl_trigger();
+  const int h = blockIdx.x, row = blockIdx.y, d = threadIdx.x;
+  const float* p = partial + (size_t(row) * nh + h) * splits * (HD + 2);
+  __shared__ float factors[kFlashGqaMaxSplits];
+  if (d < 32) {
+    const float score = d < splits ? p[d * (HD + 2)] : -INFINITY;
+    float max_score = score;
+#pragma unroll
+    for (int stride = kFlashGqaMaxSplits / 2; stride > 0; stride >>= 1)
+      max_score = fmaxf(max_score, __shfl_xor_sync(0xffffffffu, max_score, stride));
+    const float mass = score == -INFINITY ? 0.f : p[d * (HD + 2) + 1] * exp2f(score - max_score);
+    float sum = 0.f;
+    for (int s = 0; s < splits; ++s) sum += __shfl_sync(0xffffffffu, mass, s);
+    if (d < splits) factors[d] = mass * (sum > 0.f ? 1.f / sum : 0.f);
+  }
+  __syncthreads();
+  float value = 0.f;
+  for (int s = 0; s < splits; ++s)
+    value += p[s * (HD + 2) + 2 + d] * factors[s];
+  if (gate) value *= 1.f / (1.f + __expf(-gate[size_t(row) * ld_gate + h * HD + d]));
+  put(out, size_t(row) * ld_out + h * HD + d, size_t(row) * nh * HD + h * HD + d, value);
 }
 
 }  // namespace
@@ -971,7 +1039,35 @@ void launch_flash_gqa(const float* q, KvRef kv, int nh, int nkv, int rows, float
   static const bool attr = set_dynamic_smem(k_flash_gqa<HD, HB, FP8, History>, smem);
   (void)attr;
   k_flash_gqa<HD, HB, FP8, History><<<dim3(nkv, ceil_div(rows, kGqaRows), nh / nkv / HB), 32 * HB, smem, st>>>(
-      q, kv, nh, nkv, rows, scale, P, pos_add, gate, ld_gate, out, ld_out, flash_keys(win));
+      q, kv, nh, nkv, rows, scale, P, pos_add, gate, ld_gate, out, ld_out, flash_keys(win), FlashSplit{});
+}
+
+bool attention_flash_gqa_split(int hb, const float* q, KvRef kv, int nh, int nkv, int hd, int rows,
+                               int prefix, int splits, float scale, const DevParams* P, const float* gate,
+                               int ld_gate, float* out_f, int ld_out, float* partial, const Launch& L, int pos_add) {
+  if (L.round_rows || !kv.fp8() || kv.ring || kv.scale_split != INT_MAX || hd != 256 ||
+      nkv <= 0 || nh < nkv || nh % nkv || !partial ||
+      (hb != 2 && hb != 3 && hb != 6) ||
+      splits < 2 || splits > kFlashGqaMaxSplits || prefix < splits * kAttnMinSplitKeys)
+    return false;
+  const Out out = out_f ? Out{out_f, nullptr, nullptr} : split_out(L, rows, nh * hd);
+  // Subdivide the last chunk so short CTAs can fill the slots left at the end of a wave.
+  // Both cuts come from the existing prefix alone. The final partition includes the append.
+  const int chunk = ceil_div(prefix, (splits - 1) * kGqaKeys) * kGqaKeys;
+  auto launch = [&](auto heads) {
+    constexpr int HB = decltype(heads)::value;
+    constexpr size_t smem = gqa_smem<256, true>();
+    auto kernel = k_flash_gqa<256, HB, true, false, true>;
+    static const bool attr = set_dynamic_smem(kernel, smem);
+    (void)attr;
+    kernel<<<dim3(nkv, ceil_div(rows * (nh / nkv), kGqaRows * HB), splits), 32 * HB, smem, L.st>>>(
+        q, kv, nh, nkv, rows, scale, P, pos_add, nullptr, 0, Out{}, 0, FlashKeys{}, FlashSplit{partial, splits, chunk});
+  };
+  if (hb == 2) launch(std::integral_constant<int, 2>{});
+  else if (hb == 3) launch(std::integral_constant<int, 3>{});
+  else launch(std::integral_constant<int, 6>{});
+  k_flash_gqa_combine<256><<<dim3(nh, rows), hd, 0, L.st>>>(partial, nh, splits, gate, ld_gate, out, ld_out);
+  return true;
 }
 
 // The heads other than gpt-oss's (heads of 64 on binary16 caches): the grouped kernels where they take the shape, else
