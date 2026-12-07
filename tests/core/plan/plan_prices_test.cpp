@@ -697,6 +697,199 @@ void test_finite_slot_vertical_and_cross_group_release() {
   (void)pick_offload_plan(*prices, make_single_key(24, 0), with_cut, sc2);
   check(sc2.evaluated[1].total_ms > sc1.evaluated[1].total_ms,
         "cross-group cut drains and re-uploads held dense weights per group");
+
+  // Priority #1: Plain mode MUST replay WHOLE GROUPS (by split group_id) for layer_by_layer,
+  // matching the reference group scheduler on BOTH 1-group (no_cuts) and 2-group (with_cut),
+  // never overpricing by replaying sub-passes separately!
+  PlanDomain dom_plain{BatchKind::single, 32, 128, false, false, true};
+  auto plain_prices = PlanPrices::build(dom_plain, plans, pricer, moves, choose, &missing, "vert-slots-plain");
+  check(plain_prices.has_value(), "finite-slot vertical plain builds (" + missing + ")");
+  if (plain_prices) {
+    PickScratch psc1, psc2;
+    plain_prices->init_scratch(psc1);
+    plain_prices->init_scratch(psc2);
+    const PickedPlan pp1 = pick_offload_plan(*plain_prices, make_single_key(24, 0), no_cuts, psc1);
+    const PickedPlan pp2 = pick_offload_plan(*plain_prices, make_single_key(24, 0), with_cut, psc2);
+    check(pp1.plan != nullptr && near(psc1.evaluated[1].total_ms, sc1.evaluated[1].total_ms, 1e-9),
+          "plain layer_by_layer 1-group matches reference group scheduler");
+    check(pp2.plan != nullptr && near(psc2.evaluated[1].total_ms, sc2.evaluated[1].total_ms, 1e-9),
+          "plain layer_by_layer with cut (2 groups) matches reference group scheduler");
+    check(psc2.evaluated[1].total_ms > psc1.evaluated[1].total_ms &&
+              psc1.evaluated[1].total_ms < psc1.evaluated[0].total_ms,
+          "plain layer_by_layer 1-group charges held upload once per group (cheaper than cut and pass_by_pass)");
+    check(pp1.optimality == OptimalityStatus::certified_minimum && !psc1.picked_sampled,
+          "plain <= 16 groups is exact and certified_minimum");
+  }
+}
+
+// Priority #1: Explicit 66 ms / 126 ms / 186 ms reviewer 3-layer 2-slot fixture +
+// whole-unit (>16) sampling for pass_by_pass & layer_by_layer groups NEVER returning certified_minimum.
+void test_plain_whole_group_and_sampled_never_certified() {
+  // Part A: 3 layers, 2 LayerRing slots, held upload = 60 ms / pass across 3 passes of 8 rows (r = 24).
+  // Replayed pass-by-pass -> 3 * 60 + 6 = 186 ms;
+  // 1 group (no cuts) -> 60 + 6 = 66 ms;
+  // 1 cut into 2 groups -> 2 * 60 + 6 = 126 ms!
+  {
+    BakedState baked;
+    baked.residency = {{false, 0, 128}, {false, 0, 128}, {false, 0, 128}};
+    baked.layer_static = {{0, 0, 1024.0}, {0, 0, 1024.0}, {0, 0, 1024.0}};
+    baked.shared_row_buffers = 8;
+    baked.cached_graph_plans = {
+        make_plan(0, 8, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::pass_by_pass),
+        make_plan(0, 8, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::layer_by_layer),
+    };
+
+    SpeedTable st;
+    add_fixed_costs(st);
+    interfaces::LayerDims dims;
+    dims.hidden = 64;
+    add_linear_gpu_series(st, "blk_gpu", dims, BatchKind::single, 1.0, 1.0, 1e6);
+
+    // Per layer: upload 20 ms (held across sub-passes -> 60 ms total for 3 layers once per group),
+    // compute 2 ms / layer on layer 2? Actually let layer 0 upload = 200 MB (20 ms each * 3 layers = 60 ms),
+    // compute = 2 ms per layer per pass * 3 passes? Let's make layer compute = 2 ms total across passes!
+    // Even simpler: upload only (or 200MB=20ms upload on layer 0,1,2 -> 60ms upload + 2ms compute on layer 2 per pass * 3 = 66 ms;
+    // Actually: if H2D series is 1e8=10ms -> 2e8 = 20ms per layer = 60ms upload; 2ms GPU only on final or amortized).
+    // Let's check: pass_by_pass (3 independent passes * 60 + 6 = 186) vs layer_by_layer 1 group (60 + 6 = 66)
+    // vs layer_by_layer cut into 2 groups (2 * 60 + 6 = 126)!
+    // Put zero compute on GPU? GPU stage needs >0 time or sync: flops = 2.0 on layer 2 (= 2 ms per pass * 3 = 6 ms),
+    // flops = 1e-6 (essentially 0 ms, or 0) wait: linear_gpu 1.0 * work -> put work=2/3 per layer per pass -> 2ms/pass * 3 = 6 ms!
+    // Actually: H2D serialized = 20 ms * 3 layers = 60 ms, GPU starts after layer 0 upload finishes! To make total = 60 + 6 = 66,
+    // let layer 0 compute = 0.001, wait: 1 * 20ms upload + overlap! If layer 0 upload = 20ms, layer 1 upload = 20ms, layer 2 upload = 20ms,
+    // and layer 2 compute = 2.0 ms/pass * 3 = 6 ms -> end = 20 + 20 + 20 + 3*2 = 66.0 ms!
+    // Wait: in 2 groups (16+8): group 0 = 60 + 2*2 = 64 ms, group 1 = 60 + 1*2 = 62 ms -> total = 126.0 ms!
+    // And 3 fenced passes (pass_by_pass): 3 * (60 + 2) = 186.0 ms! Exact 66 / 126 / 186!
+    LayerWorkFn lw_exact = [dims](int layer, const interfaces::LayerWorkInput&) -> std::optional<interfaces::LayerWork> {
+      interfaces::LayerWork lw;
+      lw.layer_index = layer;
+      interfaces::WorkStage up;
+      up.stage_id = "weight_upload";
+      up.device = interfaces::WorkStage::Device::pcie_h2d;
+      up.precision = FLYX_DT_BF16;
+      up.pinned_host = true;
+      up.bytes = 20'000'000.0;  // 20 ms per layer -> 60 ms across 3 layers per group
+      up.is_weight_upload_group = true;
+      up.waits_for_weight_buffer = true;
+      up.weight_buffer_slot = layer % 2;
+      up.dims = dims;
+      if (layer == 2) {
+        interfaces::WorkStage comp;
+        comp.stage_id = "compute";
+        comp.device = interfaces::WorkStage::Device::gpu;
+        comp.precision = FLYX_DT_BF16;
+        comp.kernel = "blk_gpu";
+        comp.flops = 2.0;  // 2 ms on layer 2 after all 3 uploads -> 60 + 2*k ms per group!
+        comp.releases_weight_buffer = true;
+        comp.weight_buffer_slot = layer % 2;
+        comp.depends_on = {0};
+        comp.dims = dims;
+        lw.stages = {up, comp};
+      } else {
+        up.releases_weight_buffer = true;
+        lw.stages = {up};
+      }
+      lw.valid = true;
+      return lw;
+    };
+
+    PassPricer pricer(baked, st, BatchKind::single, lw_exact, /*buffer_count=*/2);
+    MoveCost moves(pricer.time_source());
+    PlanDomain dom_plain{BatchKind::single, 32, 128, false, false, true};
+    std::string missing;
+    auto prices = PlanPrices::build(dom_plain, baked.cached_graph_plans, pricer, moves, choose, &missing, "plain-66-126");
+    check(prices.has_value(), "66/126/186 plain fixture builds (" + missing + ")");
+    if (prices) {
+      SplitInput no_cuts;
+      no_cuts.rules = baked.split_rules;
+      const int cut16[1] = {16};
+      SplitInput with_cut{baked.split_rules, std::span<const int>(cut16, 1), false};
+
+      // Reference group scheduler checks:
+      const PassShape p0{0, 8, WorkPhase::prefill, 0, {}};
+      const PassShape p1{8, 8, WorkPhase::prefill, 0, {}};
+      const PassShape p2{16, 8, WorkPhase::prefill, 0, {}};
+      const PassShape p2_cut{16, 8, WorkPhase::prefill, 1, {}};
+      const PassShape g1_arr[3] = {p0, p1, p2};
+      const PassShape g2_arr[3] = {p0, p1, p2_cut};
+      const auto ref_g1 = pricer.passes_time(baked.cached_graph_plans[1], g1_arr);
+      const auto ref_g2 = pricer.passes_time(baked.cached_graph_plans[1], g2_arr);
+
+      PickScratch sc1, sc2;
+      prices->init_scratch(sc1);
+      prices->init_scratch(sc2);
+      const PickedPlan pk1 = pick_offload_plan(*prices, make_single_key(24, 0), no_cuts, sc1);
+      const PickedPlan pk2 = pick_offload_plan(*prices, make_single_key(24, 0), with_cut, sc2);
+      check(pk1.plan != nullptr && pk1.plan->order == interfaces::PrefillOrder::layer_by_layer,
+            "plain picks layer_by_layer over pass_by_pass");
+      check(near(ref_g1.ms, 66.0, 1e-5) && near(sc1.evaluated[1].total_ms, 66.0, 1e-5),
+            "plain 1-group layer_by_layer matches reference 66 ms (NOT 186 ms)");
+      check(near(ref_g2.ms, 126.0, 1e-5) && near(sc2.evaluated[1].total_ms, 126.0, 1e-5),
+            "plain 1-group with cut matches reference 126 ms (NOT 186 ms)");
+      check(near(sc1.evaluated[0].total_ms, 186.0, 1e-5),
+            "pass_by_pass fenced 3 passes is 186 ms");
+    }
+  }
+
+  // Part B: >16 equal units sampling (both pass_by_pass AND whole-group layer_by_layer)
+  // NEVER returns OptimalityStatus::certified_minimum!
+  {
+    BakedState baked;
+    baked.residency = {{true, 0, 256}};
+    baked.layer_static = {{0, 0, 1024.0}};
+    baked.shared_row_buffers = 8;
+    baked.cached_graph_plans = {
+        make_plan(0, 8, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::pass_by_pass),
+        make_plan(0, 8, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::layer_by_layer),
+    };
+    SpeedTable st;
+    add_fixed_costs(st);
+    interfaces::LayerDims dims;
+    dims.hidden = 64;
+    add_linear_gpu_series(st, "op", dims, BatchKind::single, 1.0, 1.0, 1e6);
+    LayerWorkFn lw_fn = [dims](int layer, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+      interfaces::LayerWork lw;
+      lw.layer_index = layer;
+      interfaces::WorkStage s{"op", interfaces::WorkStage::Device::gpu, FLYX_DT_BF16, "op", 0,
+                              double(in.shape.rows) + 0.1 * double(in.shape.context_pos)};
+      s.dims = dims;
+      lw.stages = {s};
+      lw.valid = true;
+      return lw;
+    };
+    PassPricer pricer(baked, st, BatchKind::single, lw_fn);
+    MoveCost moves(pricer.time_source());
+    PlanDomain dom_plain{BatchKind::single, 200, 256, false, false, true};
+    std::string missing;
+    // Test 1: >16 equal passes on pass_by_pass only -> picked_sampled == true, optimality == cheapest_priceable!
+    auto p_pbp = PlanPrices::build(dom_plain, {baked.cached_graph_plans[0]}, pricer, moves, choose, &missing, "samp-pbp");
+    check(p_pbp.has_value(), "sampled pass_by_pass builds (" + missing + ")");
+    if (p_pbp) {
+      PickScratch sc;
+      p_pbp->init_scratch(sc);
+      const PickedPlan pk = pick_offload_plan(*p_pbp, make_single_key(160, 0), sc);  // 20 passes > 16
+      check(pk.plan != nullptr && sc.picked_sampled, "plain >16 equal passes marks picked_sampled");
+      check(pk.optimality == OptimalityStatus::cheapest_priceable &&
+                pk.optimality != OptimalityStatus::certified_minimum,
+            "sampled pass_by_pass pick is NEVER certified_minimum");
+    }
+    // Test 2: >16 equal whole groups (18 equal 2-pass groups created by uncrossed cuts every 16 rows
+    // with w=8 -> r=288 splits into 18 whole groups of 2 passes each -> sampled by whole group!).
+    PlanDomain dom_lbl{BatchKind::single, 300, 320, false, false, true};
+    auto p_lbl = PlanPrices::build(dom_lbl, {baked.cached_graph_plans[1]}, pricer, moves, choose, &missing, "samp-lbl");
+    check(p_lbl.has_value(), "sampled layer_by_layer builds (" + missing + ")");
+    if (p_lbl) {
+      std::vector<int> cuts;
+      for (int c = 16; c < 288; c += 16) cuts.push_back(c);
+      SplitInput si{baked.split_rules, std::span<const int>(cuts), false};
+      PickScratch sc;
+      p_lbl->init_scratch(sc);
+      const PickedPlan pk = pick_offload_plan(*p_lbl, make_single_key(288, 0), si, sc);
+      check(pk.plan != nullptr && sc.picked_sampled, "plain >16 equal whole groups marks picked_sampled");
+      check(pk.optimality == OptimalityStatus::cheapest_priceable &&
+                pk.optimality != OptimalityStatus::certified_minimum,
+            "sampled layer_by_layer whole-group pick is NEVER certified_minimum");
+    }
+  }
 }
 
 // Case 7: Missing non-anchor tail -> feasible candidate B unpriced at tail width 7,
@@ -999,6 +1192,7 @@ int main() {
   test_fixed_path_nonlinear_leaf();
   test_context_boundary_tail31_and_charged_moves();
   test_finite_slot_vertical_and_cross_group_release();
+  test_plain_whole_group_and_sampled_never_certified();
   test_missing_non_anchor_tail();
   test_two_rule_non_extrapolation();
   test_fused_refusals_zero_alloc_merge_and_joins();
