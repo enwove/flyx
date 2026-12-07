@@ -411,7 +411,60 @@ void assumed_values_tags_appear_when_unset_and_disappear_when_explicit() {
     check(has(lk, "\"uses_assumed_values\":false") && has(lk, "\"assumed_values\":[]") &&
               !has(lk, "assumed hybrid share 0.5") && !has(lk, "assumed projection bytes 1/3 split"),
           "lookup trace omits assumed-value tags when explicit values are supplied");
+
+    // Scenario B: generated layouts carry per-pass all-class bus bytes and the
+    // decode_layout record carries per-layer copy placement + copy bytes.
+    plan::GeneratedLayoutTrace gl;
+    gl.width = 2;
+    gl.stream_bytes = 100;
+    gl.bus_bytes_per_pass = 12345;
+    scratch.generated_layouts.push_back(gl);
+    const std::string lk2 =
+        plan::format_lookup_trace(prices, plan::make_single_key(16), plan::SplitInput{}, picked, scratch, 1.0);
+    check(has(lk2, "\"bus_bytes_per_pass\":12345"),
+          "generated layout trace records all-class per-pass bus bytes");
   }
+}
+
+void decode_layout_trace_reports_low_bit_copies() {
+  plan::PlanFacts facts;
+  facts.memory.vram_budget_bytes = (1 << 20) + 64 * 1024;
+  facts.memory.workspaces = {{1, interfaces::PrefillOrder::pass_by_pass, 1 << 20}};
+  facts.memory.max_ctx = 64;
+  facts.memory.kv_chunk_positions = 64;
+  facts.memory.decode_draft_cap_rows = 1;
+  facts.memory.layers.resize(1);
+  auto& lm = facts.memory.layers[0];
+  lm.kind = interfaces::LayerKind::transformer;
+  lm.has_kv = true;
+  lm.kv_bytes_per_pos = 1024;
+  lm.host_copy_bytes_per_pos = 1024;
+  std::string diag;
+  plan::MeasurementSeries ms;
+  ms.varies = plan::MeasurementSeries::Varies::bytes;
+  ms.batch = plan::BatchKind::single;
+  ms.device = interfaces::WorkStage::Device::pcie_h2d;
+  ms.host_memory_class = plan::HostMemoryClass::pinned;
+  plan::MeasurementSeries::Point p0;
+  p0.bytes = 65536;
+  p0.work = 65536;
+  p0.min_ms = 1.0;
+  p0.max_ms = 1.0;
+  p0.sample_count = 4;
+  plan::MeasurementSeries::Point p1 = p0;
+  p1.bytes = 1 << 20;
+  p1.work = double(1 << 20);
+  p1.min_ms = 16.0;
+  p1.max_ms = 16.0;
+  ms.points = {p0, p1};
+  check(plan::insert_measurement_series(facts.speed_table, ms, &diag), "copy trace series inserts");
+  plan::DecodeLayoutReport rep;
+  const auto res = plan::decode_layout(facts, &rep);
+  check(rep.ok && res.size() == 1, "R0 solves for the copy trace fixture");
+  const std::string j = plan::format_decode_layout_trace(res, rep, facts);
+  check(has(j, "\"copy_on_device\"") && has(j, "\"resident_copy_bytes\"") &&
+            has(j, "\"resident_kv_bytes\"") && has(j, "\"resident_weight_bytes\""),
+        "decode_layout trace records per-layer copy placement and copy bytes");
 }
 
 }  // namespace
@@ -421,5 +474,6 @@ int main() {
   lookup_and_refusal_records();
   lookup_trace_reports_missing_scope_pruned_and_cold_path_counts();
   assumed_values_tags_appear_when_unset_and_disappear_when_explicit();
+  decode_layout_trace_reports_low_bit_copies();
   return flyx::test::finish("plan_trace_test");
 }

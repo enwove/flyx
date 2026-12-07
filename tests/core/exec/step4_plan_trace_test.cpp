@@ -331,6 +331,12 @@ void test_distinct_runner_up_tie_label_and_decode_reuse() {
   assert_contains(uj, "\"cpu\":{\"priced\":1,\"unpriced\":1,\"pruned\":0}",
                   "cpu emits priced=1 unpriced=1 pruned=0");
   assert_contains(uj, "\"why_lost\":\"tie decided by canonical order\"", "unit trace emits canonical tie label");
+  assert_contains(uj, "\"bus\":{\"by_class\":{\"weights_h2d\":", "unit trace emits Scenario B bus block");
+  assert_contains(uj, "\"h2d_finish_ms\":", "unit trace emits shared queue finish");
+  assert_contains(uj, "\"gpu_finish_ms\":", "unit trace emits compute finish");
+  assert_contains(uj, "\"free_budget_bytes\":", "unit trace emits free budget");
+  assert_contains(uj, "\"layer_waits_ms\":[", "unit trace emits per-layer waits");
+  assert_contains(uj, "\"ram_contention_mode\":", "unit trace emits RAM contention mode");
 
   // 2b. Multi-pass streamed unit: layer_by_layer IS distinct from pass_by_pass and strictly higher ms gets
   //     "higher total priced ms"; no-distinct-candidate unit gets "no distinct priceable runner-up".
