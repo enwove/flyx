@@ -1274,7 +1274,8 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
     PhasePrice priced_b =
         price_chunks(sc.chunks, plan, buffer_count_, filtered_speed_, series_index_, /*peaks=*/nullptr,
                      shape.phase, kUnitTagB, kUnitTagB, baked_->cpu_threads, /*diffs=*/nullptr, &time_,
-                     &sc.schedule, /*collect_bounds=*/false, &pkey_b);
+                     &sc.schedule, /*collect_bounds=*/false, &pkey_b, /*collect_trace=*/false,
+                     baked_->require_joint_h2d_d2h);
     if (!priced_b.ok) {
       out.missing = priced_b.reason.empty() ? "unmeasured scope: pass has no price" : priced_b.reason;
       return out;
@@ -1363,7 +1364,7 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
       any_estimate_access = false;
       streaming_schedule_begin(stream, sc.schedule, plan, buffer_count_, filtered_speed_, layers, total_rows,
                                passes.front().context_pos, baked_->cpu_threads, forced_keep_dev, forced_prefix_start,
-                               forced_prefix_need);
+                               forced_prefix_need, baked_->require_joint_h2d_d2h);
 
       auto step_single = [&](size_t pi) -> bool {
         const PassShape& shape = passes[pi];
@@ -1750,7 +1751,8 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
   PhasePrice priced =
       price_chunks(sc.chunks, plan, buffer_count_, filtered_speed_, series_index_, /*peaks=*/nullptr,
                    passes.front().phase, kUnitTag, kUnitTag, baked_->cpu_threads, /*diffs=*/nullptr, &time_,
-                   &sc.schedule, /*collect_bounds=*/bounds_out != nullptr, precomputed_pkey);
+                   &sc.schedule, /*collect_bounds=*/bounds_out != nullptr, precomputed_pkey,
+                   /*collect_trace=*/false, baked_->require_joint_h2d_d2h);
   if (!priced.ok) {
     out.missing = priced.reason.empty() ? "unmeasured scope: pass has no price" : priced.reason;
     return out;

@@ -99,8 +99,7 @@ struct MoveByteQuote {
   bool operator==(const MoveByteQuote&) const = default;
 };
 
-struct BakedState {
-  struct ResidentDecodeGraph {
+struct BakedState {  struct ResidentDecodeGraph {
     KernelScope scope;
     bool embed_on_device = false;
     bool operator==(const ResidentDecodeGraph&) const = default;
@@ -125,6 +124,10 @@ struct BakedState {
   // Drafter configuration (opaque version token from core/exec; any change
   // means the table rebuilds).
   std::string drafter_config;
+  // Section 5e (Scenario B): refuse passes with concurrent H2D+D2H demand
+  // when no joint ConcurrentRamProfile is measured, instead of silently
+  // pricing free bidirectional overlap. Default off (current behavior).
+  bool require_joint_h2d_d2h = false;
   // L2-quoted per-residency-pair move sizes (one entry per directed pair).
   std::vector<MoveByteQuote> move_bytes;
   // L2-quoted per-(plan residency, layer) streaming byte overlays.

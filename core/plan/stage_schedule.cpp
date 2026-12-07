@@ -20,10 +20,8 @@ const char* ram_contention_mode_name(RamContentionMode mode) noexcept {
   return "conservative_serialized_score";
 }
 
-namespace {
-
-const ConcurrentRamProfile* find_concurrent_ram_profile(const SpeedTable& speed, int cpu_threads,
-                                                        HostMemoryClass mem_class) {
+const ConcurrentRamProfile* find_joint_ram_profile(const SpeedTable& speed, int cpu_threads,
+                                                   HostMemoryClass mem_class) {
   const ConcurrentRamProfile* fallback = nullptr;
   for (const auto& p : speed.concurrent_ram_profiles) {
     if (p.sample_count < 2) continue;
@@ -36,6 +34,8 @@ const ConcurrentRamProfile* find_concurrent_ram_profile(const SpeedTable& speed,
   }
   return fallback;
 }
+
+namespace {
 
 bool finite_positive(double v) { return std::isfinite(v) && v > 0; }
 
@@ -2314,7 +2314,7 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const OffloadPlan&
                         WorkPhase phase, const std::string& candidate_id, const std::string& scope, int cpu_threads,
                         std::vector<MeasuredTimeDiff>* measured_time_diffs, const TimeSource* time_source,
                         ScheduleScratch* scratch, bool collect_bounds, const std::string* precomputed_pkey,
-                        bool collect_trace) {
+                        bool collect_trace, bool require_joint_h2d_d2h) {
   PhasePrice out;
   if (chunks.empty()) {
     out.reason = "no layer work quoted for this phase";
@@ -2342,15 +2342,43 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const OffloadPlan&
     return out;
   }
 
+  // Section 5e (Scenario B): concurrent H2D+D2H demand (prefill streaming
+  // weights/copies up while writing new KV to host) is priced on separate
+  // direction clocks. Without a joint profile that is free bidirectional
+  // overlap by assumption: flag it, and refuse when the baked state requires
+  // measured joint rates instead.
+  bool demand_h2d = false;
+  bool demand_d2h = false;
+  for (const auto& c : chunks) {
+    for (const auto& lw : *c.layers) {
+      for (const auto& st : lw.stages) {
+        if (!(st.bytes > 0.0)) continue;
+        if (st.device == interfaces::WorkStage::Device::pcie_h2d) demand_h2d = true;
+        if (st.device == interfaces::WorkStage::Device::pcie_d2h) demand_d2h = true;
+      }
+    }
+  }
+
   const size_t n_slots = size_t(std::max(1, buffer_count.value_or(1)));
   const HostMemoryClass ram_mem_class = any_pageable ? HostMemoryClass::pageable : HostMemoryClass::pinned;
-  const ConcurrentRamProfile* ram_prof = find_concurrent_ram_profile(speed, cpu_threads, ram_mem_class);
+  const ConcurrentRamProfile* ram_prof = find_joint_ram_profile(speed, cpu_threads, ram_mem_class);
   const bool has_shared_ram = is_measured_transfer_rate(speed.shared_ram_bytes_per_ms);
   const RamContentionMode ram_mode = ram_prof != nullptr
                                          ? RamContentionMode::joint_measured_rates
                                          : (has_shared_ram ? RamContentionMode::aggregate_bandwidth_cap
                                                            : RamContentionMode::conservative_serialized);
   out.ram_contention_mode = ram_mode;
+  out.bidirectional_h2d_d2h = demand_h2d && demand_d2h;
+  out.assumes_free_bidirectional_overlap =
+      out.bidirectional_h2d_d2h && ram_mode != RamContentionMode::joint_measured_rates;
+  if (out.bidirectional_h2d_d2h && require_joint_h2d_d2h &&
+      ram_mode != RamContentionMode::joint_measured_rates) {
+    out.reason =
+        "unmeasured scope: concurrent H2D+D2H demand without a joint ConcurrentRamProfile (Section 5e: "
+        "prefill writing new KV to host while streaming uploads requires measured joint rates, never assumed "
+        "free bidirectional overlap)";
+    return out;
+  }
 
   ScheduleScratch local_scratch;
   ScheduleScratch& sc = scratch ? *scratch : local_scratch;
@@ -2420,6 +2448,8 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const OffloadPlan&
       }
       cur_t = std::max(cur_t, sched.ms);
       total_noise += sched.noise_ms;
+      out.h2d_finish_ms = std::max(out.h2d_finish_ms, sch.t_h2d);
+      out.gpu_finish_ms = std::max(out.gpu_finish_ms, sch.t_gpu);
       out.dense_hold_count += gstats.dense_hold_count;
       out.expert_hold_count += gstats.expert_hold_count;
       out.head_exec_count += gstats.head_exec_count;
@@ -2646,6 +2676,8 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const OffloadPlan&
   out.noise_ms = wall_ms ? wall_noise_ms : sched.noise_ms;
   out.has_estimates = has_estimates;
   out.all_proven = all_proven;
+  out.h2d_finish_ms = sch.t_h2d;
+  out.gpu_finish_ms = sch.t_gpu;
   if (scratch != nullptr) {
     scratch->last_ram_shared = sch.ram_shared;
     scratch->last_watermark_breached = false;
@@ -2686,10 +2718,12 @@ void streaming_schedule_begin(StreamingSchedule& state, ScheduleScratch& scratch
                               const SpeedTable& speed, int n_layers, int total_rows, int phase_ctx,
                               int cpu_threads, const bool* forced_keep_dev,
                               const double* forced_prefix_start,
-                              const double* forced_prefix_need_bytes) {
+                              const double* forced_prefix_need_bytes,
+                              bool require_joint_h2d_d2h) {
   state = StreamingSchedule{};
+  state.require_joint_h2d_d2h = require_joint_h2d_d2h;
   state.vertical = (placement.order == interfaces::PrefillOrder::layer_by_layer);
-  const ConcurrentRamProfile* prof = find_concurrent_ram_profile(speed, cpu_threads, HostMemoryClass::pinned);
+  const ConcurrentRamProfile* prof = find_joint_ram_profile(speed, cpu_threads, HostMemoryClass::pinned);
   const bool has_shared_ram = is_measured_transfer_rate(speed.shared_ram_bytes_per_ms);
   state.ram_mode = prof != nullptr ? RamContentionMode::joint_measured_rates
                                    : (has_shared_ram ? RamContentionMode::aggregate_bandwidth_cap
@@ -2739,6 +2773,12 @@ bool streaming_schedule_step(StreamingSchedule& state, ScheduleScratch& scratch,
   for (const auto& lw : *chunk.layers) {
     for (const auto& st : lw.stages) {
       if (st.waits_for_weight_buffer) needs_buffer = true;
+      // Section 5e: track concurrent H2D+D2H demand across stepped chunks.
+      if (st.bytes > 0.0) {
+        if (st.device == interfaces::WorkStage::Device::pcie_h2d) state.h2d_demand_seen = true;
+        if (st.device == interfaces::WorkStage::Device::pcie_d2h) state.d2h_demand_seen = true;
+        if (state.h2d_demand_seen && state.d2h_demand_seen) state.bidirectional_h2d_d2h = true;
+      }
     }
   }
   if (needs_buffer && (!buffer_count.has_value() || *buffer_count < 1)) {
@@ -2771,7 +2811,7 @@ bool streaming_schedule_step(StreamingSchedule& state, ScheduleScratch& scratch,
     sch.last_chunk = is_last_chunk ? chunk.chunk : (chunk.chunk + 1);
     sch.ram_mode = state.ram_mode;
     sch.ram_profile = (state.ram_mode == RamContentionMode::joint_measured_rates)
-                          ? find_concurrent_ram_profile(speed, state.cpu_threads, HostMemoryClass::pinned)
+                          ? find_joint_ram_profile(speed, state.cpu_threads, HostMemoryClass::pinned)
                           : nullptr;
     sch.ram_shared = state.ram_shared;
     sch.ram_bandwidth = state.ram_bandwidth;
@@ -3372,8 +3412,8 @@ PassAffineProbe schedule_probe_single_pass_affine(
     }
   }
   const bool has_concurrent_ram =
-      (find_concurrent_ram_profile(speed, cpu_threads, HostMemoryClass::pinned) != nullptr) ||
-      (find_concurrent_ram_profile(speed, cpu_threads, HostMemoryClass::pageable) != nullptr);
+      (find_joint_ram_profile(speed, cpu_threads, HostMemoryClass::pinned) != nullptr) ||
+      (find_joint_ram_profile(speed, cpu_threads, HostMemoryClass::pageable) != nullptr);
   const bool has_agg_ram = is_measured_transfer_rate(speed.shared_ram_bytes_per_ms);
   const bool ram_shared = !any_ram_stage || (!has_agg_ram && !has_concurrent_ram);
 
@@ -3676,12 +3716,25 @@ PhasePrice streaming_schedule_finish(StreamingSchedule& state) {
     out.reason = state.fail_reason.empty() ? "streaming schedule failed" : state.fail_reason;
     return out;
   }
+  out.bidirectional_h2d_d2h = state.bidirectional_h2d_d2h;
+  out.assumes_free_bidirectional_overlap =
+      out.bidirectional_h2d_d2h && state.ram_mode != RamContentionMode::joint_measured_rates;
+  if (out.bidirectional_h2d_d2h && state.require_joint_h2d_d2h &&
+      state.ram_mode != RamContentionMode::joint_measured_rates) {
+    out.reason =
+        "unmeasured scope: concurrent H2D+D2H demand without a joint ConcurrentRamProfile (Section 5e: "
+        "prefill writing new KV to host while streaming uploads requires measured joint rates, never assumed "
+        "free bidirectional overlap)";
+    return out;
+  }
   out.ok = true;
   out.ms = state.makespan;
   out.noise_ms = state.noise_ms;
   out.has_estimates = state.has_estimates;
   out.all_proven = state.all_proven;
   out.ram_contention_mode = state.ram_mode;
+  out.h2d_finish_ms = state.t_h2d;
+  out.gpu_finish_ms = state.t_gpu;
   out.stage_time_bounds = std::move(state.stage_time_bounds);
   return out;
 }

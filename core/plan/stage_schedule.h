@@ -55,6 +55,12 @@ enum class RamContentionMode {
 
 const char* ram_contention_mode_name(RamContentionMode mode) noexcept;
 
+// Section 5 item e: joint class-specific service evidence for the given host
+// memory class and CPU thread count (nullptr when unmeasured). Shared by the
+// one-shot and streaming schedulers so both price the same joint evidence.
+const ConcurrentRamProfile* find_joint_ram_profile(const SpeedTable& speed, int cpu_threads,
+                                                   HostMemoryClass mem_class);
+
 // Optional per-stage scheduled timeline record (populated only when trace is requested).
 struct ScheduledEventTrace {
   int layer = -1;
@@ -91,6 +97,17 @@ struct PhasePrice {
   bool has_estimates = false;
   bool all_proven = true;  // every stage priced by a matched sample or a proven bound
   RamContentionMode ram_contention_mode = RamContentionMode::conservative_serialized;
+  // Scenario B bidirectional demand (Section 5e): the pass moves bytes H2D and
+  // D2H concurrently (e.g. prefill streaming weights/copies up while writing
+  // new KV to host). Without a joint H2D+D2H profile the two directions are
+  // priced on separate clocks, i.e. free bidirectional overlap is assumed and
+  // flagged here; with BakedState::require_joint_h2d_d2h the price refuses.
+  bool bidirectional_h2d_d2h = false;
+  bool assumes_free_bidirectional_overlap = false;
+  // Scenario B shared-queue vs compute finish (Section 3): the shared H2D
+  // queue finish against the compute finish, for C vs T and the free budget.
+  double h2d_finish_ms = 0.0;
+  double gpu_finish_ms = 0.0;
   int dense_hold_count = 0;
   int expert_hold_count = 0;
   int head_exec_count = 0;
@@ -341,6 +358,12 @@ struct StreamingSchedule {
   bool ram_shared = true;
   RamContentionMode ram_mode = RamContentionMode::conservative_serialized;
   double ram_bandwidth = 0;
+  // Section 5e: refuse stepped passes with concurrent H2D+D2H demand when no
+  // joint profile is measured (set by streaming_schedule_begin).
+  bool require_joint_h2d_d2h = false;
+  bool bidirectional_h2d_d2h = false;
+  bool h2d_demand_seen = false;
+  bool d2h_demand_seen = false;
   int archived_slot_cursor = 0;
   int total_rows = 0;
   int phase_ctx = 0;
@@ -372,7 +395,8 @@ void streaming_schedule_begin(StreamingSchedule& state, ScheduleScratch& scratch
                               const SpeedTable& speed, int n_layers, int total_rows, int phase_ctx,
                               int cpu_threads, const bool* forced_keep_dev = nullptr,
                               const double* forced_prefix_start = nullptr,
-                              const double* forced_prefix_need_bytes = nullptr);
+                              const double* forced_prefix_need_bytes = nullptr,
+                              bool require_joint_h2d_d2h = false);
 
 bool streaming_schedule_step(StreamingSchedule& state, ScheduleScratch& scratch,
                              const ChunkView& chunk, bool is_first_chunk, bool is_last_chunk,
@@ -482,6 +506,10 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const OffloadPlan&
                         ScheduleScratch* scratch = nullptr,
                         bool collect_bounds = false,
                         const std::string* precomputed_pkey = nullptr,
-                        bool collect_trace = false);
+                        bool collect_trace = false,
+                        // Section 5e: refuse passes with concurrent H2D+D2H
+                        // demand when no joint profile is measured (instead of
+                        // silently pricing free bidirectional overlap).
+                        bool require_joint_h2d_d2h = false);
 
 }  // namespace flyx::plan
