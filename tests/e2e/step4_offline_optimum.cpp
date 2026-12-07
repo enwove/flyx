@@ -67,6 +67,7 @@ std::vector<std::pair<std::string, std::string>> default_cuda_stage_kernels() {
       {"moe_gpu", "cuda_moe_gpu"},
       {"moe_gpu_decode", "cuda_moe_gpu_decode"},
       {"moe_gpu_prefill", "cuda_moe_gpu_prefill"},
+      {"moe_gpu_act", "cuda_moe_gpu_act"},
       {"moe_shared", "cuda_moe_shared"},
       {"moe_merge", "cuda_moe_merge"},
   };
@@ -188,6 +189,10 @@ int run_cli(const std::string& facts_path, const std::string& out_path) {
     std::fprintf(stderr, "step4_offline_optimum: load_startup_measurements(%s/%s) failed: %s\n", cache_dir.c_str(),
                  cache_key.c_str(), load_err.c_str());
     return 1;
+  }
+  const std::string model_cache_key = facts.value("model_startup_cache_key", std::string{});
+  if (!model_cache_key.empty()) {
+    (void)exec::load_model_startup_measurements(cache_dir, model_cache_key, &speed);
   }
 
   std::vector<interfaces::LayerDims> layer_dims;

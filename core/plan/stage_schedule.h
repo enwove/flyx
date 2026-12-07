@@ -170,6 +170,13 @@ struct ScheduleScratch {
   std::vector<std::tuple<int, int, int>> held;
   std::vector<int> node_block;
   std::vector<WholeMatch> blocks;
+  // Pre-reserved graph-build and group-partition scratch (zero per-lookup heap allocs).
+  std::vector<int> layer_weight_slot;
+  std::vector<int> last_slot_upload;
+  std::vector<std::vector<int>> last_slot_releases;
+  std::array<std::vector<int>, 3> last_expert_releases;
+  std::vector<int> scratch_rels;
+  std::vector<std::pair<size_t, size_t>> groups;
   // Persistent O(n_layers) cross-pass state for exact streaming scheduling.
   std::vector<double> item_min_start;
   std::vector<double> prev_pass_kv_end;
@@ -217,6 +224,13 @@ struct ScheduleScratch {
     layer_chunk_gpu.reserve(max_items);
     held.reserve(max_items);
     node_block.reserve(max_items);
+    layer_weight_slot.reserve(max_items);
+    last_slot_upload.reserve(max_slots);
+    if (last_slot_releases.size() < max_slots) last_slot_releases.resize(max_slots);
+    for (auto& v : last_slot_releases) v.reserve(4);
+    for (auto& v : last_expert_releases) v.reserve(4);
+    scratch_rels.reserve(8);
+    groups.reserve(8);
     item_min_start.reserve(max_items);
     prev_pass_kv_end.reserve(max_items);
     upload_stage_end.reserve(max_items);

@@ -61,11 +61,38 @@ struct ScopesToMeasure {
     struct Alias {
       interfaces::LayerDims dims;
       std::vector<PointWork> point_works;  // exact stage_work(r, ctx) for this LayerDims variant
-      double work_for(int rows, int context_pos) const {
+      double work_for(int rows_val, int context_pos) const {
+        return max_work_for(rows_val, context_pos);
+      }
+      double max_work_for(int rows_val, int context_pos) const {
+        double best = 0.0;
         for (const auto& pw : point_works) {
-          if (pw.rows == rows && pw.context_pos == context_pos && pw.work > 0) return pw.work;
+          if (pw.rows == rows_val && pw.context_pos == context_pos && pw.work > best) best = pw.work;
         }
-        return 0.0;
+        return best;
+      }
+      double min_work_for(int rows_val, int context_pos) const {
+        double best = 0.0;
+        for (const auto& pw : point_works) {
+          if (pw.rows == rows_val && pw.context_pos == context_pos && pw.work > 0.0) {
+            best = (best <= 0.0) ? pw.work : std::min(best, pw.work);
+          }
+        }
+        return best;
+      }
+      double min_work_all() const {
+        double best = 0.0;
+        for (const auto& pw : point_works) {
+          if (pw.work > 0.0) best = (best <= 0.0) ? pw.work : std::min(best, pw.work);
+        }
+        return best;
+      }
+      double max_work_all() const {
+        double best = 0.0;
+        for (const auto& pw : point_works) {
+          if (pw.work > best) best = pw.work;
+        }
+        return best;
       }
       bool operator==(const Alias&) const = default;
     };
@@ -77,10 +104,37 @@ struct ScopesToMeasure {
     std::vector<PointWork> point_works;  // exact stage_work(r, ctx) captured during collection
     std::vector<Alias> aliases;          // distinct LayerDims byte variants sharing this structural probe scope
     double work_for(int rows_val, int context_pos) const {
+      return max_work_for(rows_val, context_pos);
+    }
+    double max_work_for(int rows_val, int context_pos) const {
+      double best = 0.0;
       for (const auto& pw : point_works) {
-        if (pw.rows == rows_val && pw.context_pos == context_pos && pw.work > 0) return pw.work;
+        if (pw.rows == rows_val && pw.context_pos == context_pos && pw.work > best) best = pw.work;
       }
-      return 0.0;
+      return best;
+    }
+    double min_work_for(int rows_val, int context_pos) const {
+      double best = 0.0;
+      for (const auto& pw : point_works) {
+        if (pw.rows == rows_val && pw.context_pos == context_pos && pw.work > 0.0) {
+          best = (best <= 0.0) ? pw.work : std::min(best, pw.work);
+        }
+      }
+      return best;
+    }
+    double min_work_all() const {
+      double best = 0.0;
+      for (const auto& pw : point_works) {
+        if (pw.work > 0.0) best = (best <= 0.0) ? pw.work : std::min(best, pw.work);
+      }
+      return best;
+    }
+    double max_work_all() const {
+      double best = 0.0;
+      for (const auto& pw : point_works) {
+        if (pw.work > best) best = pw.work;
+      }
+      return best;
     }
     bool operator==(const KernelEntry& o) const {
       return scope == o.scope && depends_on_context == o.depends_on_context && rows == o.rows &&
@@ -202,11 +256,14 @@ struct StartupProbeOps {
 
 // Builds StartupProbeOps wired directly to ABI >= 90 flyx_backend_api entry points
 // (startup_measure_pcie, startup_measure_event_overhead, startup_measure_graph_capture,
-// startup_measure_cpu_moe, set_expert_residency). Refuses explicitly if unavailable (never fabricates).
+// startup_measure_cpu_moe, startup_measure_stages, set_expert_residency). Refuses
+// explicitly if unavailable (never fabricates).
 StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx_bmodel* bm_for_residency = nullptr,
                                                int experts_home = -1,
                                                const flyx_model_desc* probe_model_desc = nullptr,
-                                               const flyx_open_options* probe_open_opts = nullptr);
+                                               const flyx_open_options* probe_open_opts = nullptr,
+                                               std::function<int(const plan::KernelScope&)> find_rep_block = nullptr,
+                                               int probe_max_ctx = 0);
 
 // Persisted fill-as-run (round_width, accepted_tokens) distribution for
 // Section 9 load residency, keyed by GPU + driver + build + model + drafter.
@@ -248,6 +305,7 @@ struct StartupCacheIdentity {
 };
 
 std::string startup_cache_key(const StartupCacheIdentity& id);
+std::string model_startup_cache_key(const StartupCacheIdentity& id);
 std::string round_distribution_cache_key(const StartupCacheIdentity& id);
 
 bool save_startup_measurements(const std::string& cache_dir, const std::string& key,
@@ -256,6 +314,11 @@ bool save_startup_measurements(const std::string& cache_dir, const std::string& 
 bool load_startup_measurements(const std::string& cache_dir, const std::string& key,
                                plan::SpeedTable* speed, double* event_overhead_ms_out = nullptr,
                                std::string* err = nullptr);
+
+bool save_model_startup_measurements(const std::string& cache_dir, const std::string& model_key,
+                                     const plan::SpeedTable& speed, std::string* err = nullptr);
+bool load_model_startup_measurements(const std::string& cache_dir, const std::string& model_key,
+                                     plan::SpeedTable* speed, std::string* err = nullptr);
 
 bool save_round_distribution(const std::string& cache_dir, const std::string& key,
                              const RoundDistribution& dist, std::string* err = nullptr);
@@ -269,6 +332,7 @@ struct StartupMeasurementOptions {
   StartupCacheIdentity cache_id;
   bool persist_on_success = true;
   bool measure_fused_decode = false;
+  bool allow_vram_skip_wide = false;  // record wide-row VRAM skips in scopes_skipped_for_vram without failing load
 };
 
 struct StageSumCheckRecord {

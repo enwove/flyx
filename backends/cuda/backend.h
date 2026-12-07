@@ -2136,6 +2136,7 @@ struct Pass {
   const AttnBlock* next_fused_attn = nullptr;  // the attention right after this node, on its fused producers
   StageProbeHook stage_probe{};                // optional per-stage device-event probe (null in normal serving)
   bool bypass_cold_cpu = false;                // startup probe: measure GPU expert kernels without CPU handoff
+  int moe_probe_k = 0;                         // startup probe: partial top_k override (0 = normal f.top_k)
   int width() const { return accept_width >= 0 ? accept_width : p->width; }
   bool reads_copy(const KvBuf& kb) const { return round && kb.kq && strata != kStrataNone; }
   bool reads_cache(const KvBuf& kb) const { return !reads_copy(kb) || strata == kStrataBoth; }

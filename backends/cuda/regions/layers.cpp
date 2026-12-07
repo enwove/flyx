@@ -2796,7 +2796,8 @@ static void gathered_experts(const Pass& ps, const MoeBlock& f, const MoeScratch
 void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   const RowView& rv = ps.v;
   auto* s = ps.s;
-  const int H = f.hidden, I = f.inter, E = f.n_experts, K = f.top_k, R = ps.rows;
+  const int H = f.hidden, I = f.inter, E = f.n_experts,
+            K = (ps.moe_probe_k > 0 && ps.moe_probe_k < f.top_k) ? ps.moe_probe_k : f.top_k, R = ps.rows;
   cudaStream_t st = rv.L.st;
   const Launch& L = rv.L;
   probe_stage(ps, "moe_router", st);
@@ -2896,8 +2897,9 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     }
   }
 
-  const bool mapped_prefill = f.mapped && !ps.round && R >= f.mapped->stage_min_rows;
-  const bool beside = gathers_beside(ps, f);
+  const bool partial_probe_k = (ps.moe_probe_k > 0 && ps.moe_probe_k < f.top_k);
+  const bool mapped_prefill = !partial_probe_k && f.mapped && !ps.round && R >= f.mapped->stage_min_rows;
+  const bool beside = !partial_probe_k && gathers_beside(ps, f);
   const bool zero_copy_body = f.body_only && !f.post_conv && !mapped_prefill && !f.cold_gu && !beside;
   const float* moe_in = rv.b.h;
   if (zero_copy_body) {

@@ -1759,7 +1759,8 @@ bool build_graph(std::span<const ChunkView> chunks, bool vertical, size_t n_weig
   };
 
   // Fixed LayerRing slot assignment per archived block (skipping resident layers).
-  std::vector<int> layer_weight_slot(n_layers, -1);
+  s.layer_weight_slot.assign(n_layers, -1);
+  auto& layer_weight_slot = s.layer_weight_slot;
   int archived_seq = 0;
   for (size_t l = 0; l < n_layers; ++l) {
     for (const auto& st : (*chunks.front().layers)[l].stages) {
@@ -1975,13 +1976,17 @@ bool build_graph(std::span<const ChunkView> chunks, bool vertical, size_t n_weig
 
   // Section 5 items a & d: explicit fixed-slot release -> reuse edges and copy-stream FIFO!
   // Dense LayerRing slots (size wslots): third DMA on slot s MUST wait for first consumer's release of slot s.
-  std::vector<int> last_slot_upload(wslots, -1);
-  std::vector<std::vector<int>> last_slot_releases(wslots);
+  s.last_slot_upload.assign(wslots, -1);
+  auto& last_slot_upload = s.last_slot_upload;
+  if (s.last_slot_releases.size() < wslots) s.last_slot_releases.resize(wslots);
+  for (size_t sl = 0; sl < wslots; ++sl) s.last_slot_releases[sl].clear();
+  auto& last_slot_releases = s.last_slot_releases;
   int last_dense_copy_node = -1;
   // StagingRing<3> held projection slots (0=gate, 1=down, 2=up): next MoE hold waits on prior MoE release.
-  std::array<std::vector<int>, 3> last_expert_releases;
-  auto collect_layer_releases = [&](int layer, int chunk_slot_filter, bool expert_hold) {
-    std::vector<int> rels;
+  for (auto& v : s.last_expert_releases) v.clear();
+  auto& last_expert_releases = s.last_expert_releases;
+  auto collect_layer_releases = [&](int layer, int chunk_slot_filter, bool expert_hold, std::vector<int>& rels) {
+    rels.clear();
     for (size_t k = 0; k < n_items; ++k) {
       const Item& it = s.items[k];
       if (it.layer != layer) continue;
@@ -1990,7 +1995,6 @@ bool build_graph(std::span<const ChunkView> chunks, bool vertical, size_t n_weig
       if (!expert_hold && it.stage->releases_weight_buffer) rels.push_back(int(k));
       if (expert_hold && it.stage->releases_expert_hold) rels.push_back(int(k));
     }
-    return rels;
   };
   for (size_t i = 0; i < n_items; ++i) {
     const Item& it = s.items[i];
@@ -2010,17 +2014,19 @@ bool build_graph(std::span<const ChunkView> chunks, bool vertical, size_t n_weig
       last_slot_upload[sl] = int(i);
       last_dense_copy_node = int(i);
       const int cfilter = vertical ? -1 : slot_of_chunk(it.chunk);
-      last_slot_releases[sl] = collect_layer_releases(it.layer, cfilter, /*expert_hold=*/false);
+      collect_layer_releases(it.layer, cfilter, /*expert_hold=*/false, last_slot_releases[sl]);
     }
     if (st.is_expert_hold_upload && st.expert_hold_slot >= 0 && st.expert_hold_slot < 3) {
       const size_t es = size_t(st.expert_hold_slot);
       for (int rnode : last_expert_releases[es]) add_edge(rnode, int(i));
       const int cfilter = vertical ? -1 : slot_of_chunk(it.chunk);
-      std::vector<int> next_rels;
-      for (int rnode : collect_layer_releases(it.layer, cfilter, /*expert_hold=*/true)) {
-        if (s.items[size_t(rnode)].stage->expert_hold_release_mask & (1u << es)) next_rels.push_back(rnode);
+      collect_layer_releases(it.layer, cfilter, /*expert_hold=*/true, s.scratch_rels);
+      last_expert_releases[es].clear();
+      for (int rnode : s.scratch_rels) {
+        if (s.items[size_t(rnode)].stage->expert_hold_release_mask & (1u << es)) {
+          last_expert_releases[es].push_back(rnode);
+        }
       }
-      last_expert_releases[es] = std::move(next_rels);
     }
   }
 
@@ -2191,10 +2197,14 @@ bool build_streaming_step_graph(const ChunkView& chunk, bool vertical, bool uplo
   }
   // Intra-pass fixed-slot release -> reuse edges (Section 5 item a) and StagingRing<3> edges (item d).
   if (!uploads_only) {
-    std::vector<int> last_slot_upload(wslots, -1);
-    std::vector<std::vector<int>> last_slot_releases(wslots);
+    s.last_slot_upload.assign(wslots, -1);
+    auto& last_slot_upload = s.last_slot_upload;
+    if (s.last_slot_releases.size() < wslots) s.last_slot_releases.resize(wslots);
+    for (size_t sl = 0; sl < wslots; ++sl) s.last_slot_releases[sl].clear();
+    auto& last_slot_releases = s.last_slot_releases;
     int last_dense_copy_node = -1;
-    std::array<std::vector<int>, 3> last_expert_releases;
+    for (auto& v : s.last_expert_releases) v.clear();
+    auto& last_expert_releases = s.last_expert_releases;
     for (size_t i = 0; i < n_items; ++i) {
       const Item& it = s.items[i];
       const auto& st = *it.stage;
@@ -2332,18 +2342,19 @@ PhasePrice price_chunks(const std::vector<ChunkView>& chunks, const OffloadPlan&
                                                            : RamContentionMode::conservative_serialized);
   out.ram_contention_mode = ram_mode;
 
+  ScheduleScratch local_scratch;
+  ScheduleScratch& sc = scratch ? *scratch : local_scratch;
+
   // Partition chunks into contiguous outer invocations / groups by group_id.
   // Separate invocations drain completely at each group boundary (Section 5 item b).
-  std::vector<std::pair<size_t, size_t>> groups;
+  sc.groups.clear();
   for (size_t gi = 0; gi < chunks.size();) {
     size_t gj = gi + 1;
     while (gj < chunks.size() && chunks[gj].group_id == chunks[gi].group_id) ++gj;
-    groups.emplace_back(gi, gj);
+    sc.groups.emplace_back(gi, gj);
     gi = gj;
   }
-
-  ScheduleScratch local_scratch;
-  ScheduleScratch& sc = scratch ? *scratch : local_scratch;
+  const auto& groups = sc.groups;
 
   if (groups.size() > 1) {
     double cur_t = 0.0;
