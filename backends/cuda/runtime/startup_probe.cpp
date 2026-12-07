@@ -35,7 +35,7 @@
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
-#include "flyx/gemm_tables.inc"
+#include "backends/cuda/variants/attention_rows.h"
 
 namespace flyx::cuda {
 
@@ -442,14 +442,23 @@ int startup_query_switches(flyx_bmodel* m, flyx_startup_switch_info* out) {
       auto push_attn_gpu = [&](const char* kdec, const char* kpre) {
         const bool is_fp8 =
             a->kv >= 0 && size_t(a->kv) < m->states.kv.size() && m->states.kv[a->kv].fp8;
-        if (is_fp8 && a->nkv > 0 && (a->nh / a->nkv) <= 8 && out->attn_decode_max_rows >= 13) {
-          push_range("attn_gpu", kdec, 1, 4);
-          push_range("attn_gpu", "cuda_attn_gpu_decode_w6_2", 5, 6);
-          push_range("attn_gpu", "cuda_attn_gpu_decode_lb2", 7, 8);
-          push_range("attn_gpu", "cuda_attn_gpu_decode_mid", 9, 12);
-          push_range("attn_gpu", "cuda_attn_gpu_decode_hi", 13, out->attn_decode_max_rows);
-        } else {
-          push_range("attn_gpu", kdec, 1, out->attn_decode_max_rows);
+        const auto& opt = m->opt.kernels;
+        const bool tuned_decode = is_fp8 && a->window == 0 && a->index_state < 0 && opt.rows_mma &&
+                                  opt.attention != kAttnPerHead && attention_rows_one_warp(a->nh, a->nkv);
+        auto decode_config = [&](int rows) {
+          return tuned_decode ? attention_rows_config(opt.tuning, rows) : kAttentionRowsDefault;
+        };
+        int lo = 1;
+        auto cfg = decode_config(lo);
+        const int last = out->attn_decode_max_rows;
+        for (int hi = lo; hi <= last; ++hi) {
+          const auto next = decode_config(hi + 1);
+          if (hi < last && cfg.max_warps == next.max_warps && cfg.min_blocks == next.min_blocks) continue;
+          const char* kernel = cfg.max_warps == 6 ? "cuda_attn_gpu_decode_w6_2"
+                             : cfg.min_blocks == 2 ? "cuda_attn_gpu_decode_lb2" : kdec;
+          push_range("attn_gpu", kernel, lo, hi);
+          lo = hi + 1;
+          cfg = next;
         }
         bool pushed_flash_gqa = false;
         if (is_fp8 && !a->sinks) {

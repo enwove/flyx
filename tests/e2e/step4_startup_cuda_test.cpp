@@ -136,6 +136,40 @@ int main(int argc, char** argv) {
     }
   }
 
+  // The same FP8 attention block exposes the active SKU's decode ranges and the defaults' single range.
+  for (bool defaults : {false, true}) {
+    EngineOptions eo;
+    eo.backend = "cuda";
+    eo.max_ctx = 256;
+    eo.kv = FLYX_KV_FP8;
+    eo.backend_options = defaults ? "tuning=defaults" : "tuning=table";
+    std::string err;
+    Engine engine;
+    const bool loaded = engine.load(qwen3_path, eo, &err);
+    check(loaded, "load tiny qwen3 with FP8 KV and " + eo.backend_options + ": " + err);
+    if (!loaded) continue;
+    const auto* api = engine.api();
+    flyx_device_info di{};
+    check(api->probe && api->probe(&di) == 0, "query GPU for FP8 attention rows");
+    flyx_startup_switch_info sw{};
+    check(api->startup_query_switches(engine.bmodel(), &sw) == 0, "query FP8 attention rows switch ranges");
+    std::vector<std::string> ranges;
+    for (int i = 0; i < sw.n_stage_ranges; ++i) {
+      const auto& r = sw.stage_ranges[i];
+      if (std::string(r.stage_id) == "attn_gpu" && r.row_hi <= FLYX_MAX_ROWS)
+        ranges.push_back(std::to_string(r.row_lo) + ".." + std::to_string(r.row_hi) + " " + r.kernel_name);
+    }
+    if (!defaults && std::string(di.name) == "NVIDIA GeForce RTX 5070 Ti") {
+      check(ranges == std::vector<std::string>{"1..4 cuda_attn_gpu_decode", "5..6 cuda_attn_gpu_decode_w6_2",
+                                              "7..8 cuda_attn_gpu_decode_lb2", "9..12 cuda_attn_gpu_decode_w6_2",
+                                              "13..16 cuda_attn_gpu_decode_lb2"},
+            "RTX 5070 Ti reports its measured FP8 decode ranges");
+    } else {
+      check(ranges == std::vector<std::string>{"1..16 cuda_attn_gpu_decode"},
+            "a table without attention rows rules reports the original decode range");
+    }
+  }
+
   // 2. Test MoE GPU stages + real ColdPool startup_measure_cpu_moe on tiny MoE model.
   {
     EngineOptions eo;
