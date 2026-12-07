@@ -21,6 +21,7 @@
 #include "backends/cuda/runtime/window_ring.h"
 #include "backends/cuda/runtime/offload/split_round.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
+#include "core/interfaces/startup_probe.h"
 #include "ops/vision/ref.h"
 
 namespace flyx::cuda {
@@ -2341,12 +2342,19 @@ int startup_measure_pass_work(flyx_bmodel* m, const flyx_startup_stage_req& req,
     m->startup_cold_probes = true;
     const int repeats = std::max(3, req.repeats);
     const bool dispatch = req.force_round == FLYX_STARTUP_ROUND_DISPATCH;
-    const bool round = dispatch || req.force_round == FLYX_STARTUP_ROUND_TAIL ||
+    const bool full_graph = req.force_round == interfaces::startup_decode_graph;
+    if (full_graph && (req.rows != 1 || req.context_pos < 0 ||
+                       req.context_pos > INT32_MAX - FLYX_MAX_ROWS || !m->allows_graphs() || m->offload ||
+                       m->has_certified_head))
+      return fail("startup decode graph: requires a resident plain graph");
+    const bool round = dispatch || full_graph || req.force_round == FLYX_STARTUP_ROUND_TAIL ||
                        (req.force_round == FLYX_STARTUP_PASS_EMBED && req.context_pos != 0);
-    const int cap = std::max(round ? req.rows + FLYX_MAX_ROWS : FLYX_MAX_ROWS, repeats + 64);
+    const int cap = full_graph ? req.context_pos + FLYX_MAX_ROWS
+                               : std::max(round ? req.rows + FLYX_MAX_ROWS : FLYX_MAX_ROWS, repeats + 64);
     const flyx_seq_layout layout{cap, cap, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
     flyx_seq* raw = nullptr;
-    if (const int rc = seq_new_in(m, &layout, &raw); rc != 0) return rc;
+    if (const int rc = (dispatch || full_graph) ? seq_new(m, cap, &raw) : seq_new_in(m, &layout, &raw); rc != 0)
+      return rc;
     std::unique_ptr<flyx_seq, decltype(&seq_free)> seq(raw, seq_free);
     flyx_seq* s = seq.get();
     flyx_gen_params sample{};
@@ -2362,7 +2370,22 @@ int startup_measure_pass_work(flyx_bmodel* m, const flyx_startup_stage_req& req,
       ++dst.sample_count;
       out.n_stages = std::max(out.n_stages, i + 1);
     };
-    if (dispatch) {
+    if (dispatch || full_graph) {
+      // Startup owns the model while this private sequence captures. Its
+      // captures should not appear in the serving counters.
+      struct CaptureCounters {
+        explicit CaptureCounters(flyx_bmodel& m)
+            : model(m), count(m.graph_captures.load(std::memory_order_relaxed)),
+              ns(m.graph_capture_ns.load(std::memory_order_relaxed)) {}
+        flyx_bmodel& model;
+        uint64_t count;
+        uint64_t ns;
+        ~CaptureCounters() {
+          model.graph_captures.store(count, std::memory_order_relaxed);
+          model.graph_capture_ns.store(ns, std::memory_order_relaxed);
+        }
+      };
+      const CaptureCounters captures_before(*m);
       flyx_plan* plain = nullptr;
       {
         std::lock_guard lock(m->graph_mu);
@@ -2378,6 +2401,29 @@ int startup_measure_pass_work(flyx_bmodel* m, const flyx_startup_stage_req& req,
       const auto warm_end = Clock::now() + std::chrono::milliseconds(200);
       for (int i = -32; i < repeats; ++i) {
         flyx_round_result token{};
+        if (full_graph) {
+          // The private sequence supplies initialized KV at the requested span.
+          // Reset the anchor outside the measured interval, and time a real
+          // graph launch through the same result wait as serving.
+          set_params(s, req.context_pos, 0, s->round);
+          CK(cudaStreamSynchronize(s->st));
+          const uint64_t captures = s->graph_stats.captured;
+          const uint64_t uncaptured = s->graph_stats.without_graph;
+          const auto begin = Clock::now();
+          if (const int status = launch(plain, s, &sample); status != 0) return status;
+          if (const int status = read_result(s, &token); status != 0) return status;
+          const double ms = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+          if (s->graph_stats.without_graph != uncaptured || token.n_tokens != 1)
+            return fail("startup decode graph: plain round did not replay");
+          if (i < 0) {
+            if (Clock::now() >= warm_end) i = -1;
+            continue;
+          }
+          if (s->graph_stats.captured != captures)
+            return fail("startup decode graph: capture entered measured replay");
+          add_sample(0, "decode_graph", ms, i);
+          continue;
+        }
         double submit_ms = -1;
         s->startup_graph_submit_ms = &submit_ms;
         const int rc = launch(plain, s, &sample);

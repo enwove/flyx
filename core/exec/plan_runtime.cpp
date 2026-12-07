@@ -359,7 +359,8 @@ PlanPricesManager::PickUnitResult PlanPricesManager::lookup_unit(const plan::Wor
 
 PlanPricesManager::PickUnitResult PlanPricesManager::lookup_unit(const plan::WorkKey& key,
                                                                  plan::PickScratch& scratch,
-                                                                 bool decode_round) const noexcept {
+                                                                 bool decode_round,
+                                                                 bool plain_decode_graph) const noexcept {
   const auto t0 = std::chrono::steady_clock::now();
   PickUnitResult out;
   out.snapshot = snapshot_.load(std::memory_order_acquire);
@@ -373,6 +374,7 @@ PlanPricesManager::PickUnitResult PlanPricesManager::lookup_unit(const plan::Wor
       plan::SplitInput input;
       input.rules = out.prices->baked.split_rules;
       input.decode_round = true;
+      input.plain_decode_graph = plain_decode_graph;
       out.picked = plan::pick_offload_plan(*out.prices, key, input, scratch);
     } else {
       out.picked = plan::pick_offload_plan(*out.prices, key, scratch);

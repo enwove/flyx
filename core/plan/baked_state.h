@@ -90,9 +90,18 @@ struct MoveByteQuote {
 };
 
 struct BakedState {
+  struct ResidentDecodeGraph {
+    KernelScope scope;
+    bool embed_on_device = false;
+    bool operator==(const ResidentDecodeGraph&) const = default;
+  };
+
   std::vector<LayerResidency> residency;      // start residency (R0 today): one LayerResidency per layer
   std::vector<LayerResidency> end_residency;  // target return residency (empty -> defaults to residency)
   std::vector<std::vector<int>> session_kv_layouts;  // per open session, per-layer kv_device_positions
+  // Scope of the loaded dense model's plain resident decode graph. Empty
+  // unless the engine and probe agree on the graph's execution layout.
+  std::optional<ResidentDecodeGraph> resident_decode_graph;
   // Optional per open session, per-layer host-mirror flag and hosted copy byte
   // width per position (true ONLY for a session whose own layout maintains a
   // separate hosted KV copy on that layer; never broadcast from a batch-wide

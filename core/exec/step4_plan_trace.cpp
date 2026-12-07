@@ -256,6 +256,7 @@ std::string format_unit_trace(const UnitTraceRecord& rec, const plan::PlanPrices
     os << rec.priced_pass_ms_list[i];
   }
   os << ']';
+  if (rec.priced_decode_graph_ms > 0) os << ",\"decode_graph_ms\":" << rec.priced_decode_graph_ms;
   if (!rec.priced_boundary_stages.empty()) {
     os << ",\"layer_body_ms\":" << rec.priced_layer_body_ms << ",\"boundary_stages_ms\":{";
     for (size_t i = 0; i < rec.priced_boundary_stages.size(); ++i) {

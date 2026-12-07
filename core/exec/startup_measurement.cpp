@@ -10,6 +10,7 @@
 #include <sstream>
 
 #include "core/interfaces/atomic_file.h"
+#include "core/interfaces/startup_probe.h"
 #include "core/os/os.h"
 #include "core/os/path.h"
 #include "core/plan/layer_inputs.h"
@@ -635,7 +636,7 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
         in.shape.logits_rows = rows;
         const auto work = layer_work(l, in);
         if (!work || !work->valid || work->stages.empty()) return;
-        ScopesToMeasure::PassLayerPoint point{mode, work->stages.front().dims.weight_storage_block, rows, round, {}};
+        ScopesToMeasure::PassLayerPoint point{mode, work->stages.front().dims.weight_storage_block, rows, round, -1, {}};
         for (const auto& st : work->stages) {
           if ((st.stage_id == "dispatch") != (mode == FLYX_STARTUP_ROUND_DISPATCH)) continue;
           point.stages.push_back({{st.kernel, st.dims, st.device, st.precision, 1}, st.stage_id, plan::stage_work(st)});
@@ -657,6 +658,16 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
     // before the first sample of each of the layer families.
     std::stable_partition(out.pass_layers.begin(), out.pass_layers.end(),
                           [](const auto& p) { return p.mode == FLYX_STARTUP_ROUND_DISPATCH; });
+  }
+
+  if (baked.resident_decode_graph) {
+    const auto& scope = baked.resident_decode_graph->scope;
+    for (int ctx : out.context_points) {
+      ctx = std::min(ctx, clamped_ctx - 1);
+      if (ctx < 0) continue;
+      out.pass_layers.push_back({interfaces::startup_decode_graph, scope.dims.weight_storage_block, 1, true, ctx,
+                                 {{scope, "decode_graph", double(ctx) + 1}}});
+    }
   }
 
   // Segment endpoints from branch points (including gdn_round_max_rows + 1 = 9) are
@@ -1544,11 +1555,11 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
       return StartupWidthRoom{width, std::bit_cast<uint64_t>(out.block_min_ms),
                               std::bit_cast<uint64_t>(out.block_max_ms)};
     };
-    ops.measure_pass_work = [api, bm_for_residency, sm_clock](int mode, int block, int rows, bool round, int repeats) {
+    ops.measure_pass_work = [api, bm_for_residency, sm_clock](int mode, int block, int rows, int context_pos, int repeats) {
       flyx_startup_stage_req req{};
       req.block_index = block;
       req.rows = rows;
-      req.context_pos = round ? 1 : 0;
+      req.context_pos = context_pos;
       req.repeats = repeats;
       req.force_round = mode;
       flyx_startup_stages_result out{};
@@ -1687,8 +1698,11 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
   };
   for (const auto& point : scopes.pass_layers) {
     if (width_skipped(point.rows) && point.mode == FLYX_STARTUP_PASS_EMBED && !point.round) continue;
+    const bool varies_context = point.context_pos >= 0;
+    const int ctx = std::max(0, point.context_pos);
     const auto cached = [&](const auto& stage) {
-      return has_kernel_point(index, plan::BatchKind::single, stage.scope, false, point.rows, 0, repeats, stage.work);
+      return has_kernel_point(index, plan::BatchKind::single, stage.scope, varies_context, point.rows, ctx, repeats,
+                              stage.work);
     };
     if (std::all_of(point.stages.begin(), point.stages.end(), cached)) {
       ++report->scopes_reused_from_cache;
@@ -1696,13 +1710,17 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
     }
     BlockStageSample sample;
     if (budget_ok() && ops.measure_pass_work)
-      sample = ops.measure_pass_work(point.mode, point.block, point.rows, point.round, repeats);
+      sample = ops.measure_pass_work(point.mode, point.block, point.rows,
+                                     varies_context ? ctx : int(point.round), repeats);
     for (const auto& stage : point.stages) {
       if (cached(stage)) continue;
       const auto measured = std::find_if(sample.stages.begin(), sample.stages.end(),
                                          [&](const auto& item) { return item.stage_id == stage.stage_id; });
       if (!sample.ok || measured == sample.stages.end() || measured->sample_count < repeats) {
-        report->missing_scopes.push_back(format_kernel_scope(stage.scope, point.rows, 0) + " " + sample.error);
+        // The resident graph is an optional alternative to the measured
+        // stage schedule. It can be unavailable, for example under VRAM pressure.
+        if (!varies_context)
+          report->missing_scopes.push_back(format_kernel_scope(stage.scope, point.rows, ctx) + " " + sample.error);
         continue;
       }
       plan::MeasurementSeries series;
@@ -1710,14 +1728,19 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
       series.dims = stage.scope.dims;
       series.precision = stage.scope.precision;
       series.phase = point.round ? plan::WorkPhase::decode : plan::WorkPhase::prefill;
-      series.context_independent = true;
-      series.points.push_back({point.rows, 0, 0, stage.work, measured->min_ms, measured->max_ms,
+      series.context_independent = !varies_context;
+      if (varies_context) {
+        series.varies = plan::MeasurementSeries::Varies::context_length;
+        series.fixed_rows = point.rows;
+      }
+      series.points.push_back({point.rows, ctx, ctx, stage.work, measured->min_ms, measured->max_ms,
                                measured->sample_count, 0, sample.sm_clock_mhz});
       plan::insert_measurement_series(*speed, series, nullptr);
       ++report->scopes_measured;
       ++speed->version;
     }
   }
+  index = plan::build_measurement_series_index(*speed);
 
   // 0. Measure device event overhead on an empty stream BEFORE block stage probes so Rule 1 sum check uses it.
   if (scopes.measure_event_overhead && report->event_overhead_ms <= 0.0) {

@@ -7055,7 +7055,8 @@ exec::PlanPricesManager::PickUnitResult Engine::pick_step4_unit_plan(const plan:
                                                                      plan::PickScratch& scratch, uint64_t unit_id,
                                                                      int draft_tokens,
                                                                      const plan::SplitInput* split_input,
-                                                                     exec::UnitTraceRecord* deferred_trace_out) const {
+                                                                     exec::UnitTraceRecord* deferred_trace_out,
+                                                                     bool plain_decode_graph) const {
   if (!step4_prices_mgr_) {
     exec::PlanPricesManager::PickUnitResult res;
     res.picked = plan::PickedPlan{nullptr, plan::NoPlanReason::no_table};
@@ -7073,7 +7074,7 @@ exec::PlanPricesManager::PickUnitResult Engine::pick_step4_unit_plan(const plan:
     prefill_split.isolate_last_pass = pass_layers;
   }
   const auto res = split_input ? step4_prices_mgr_->lookup_unit(key, prefill_split, scratch)
-                               : step4_prices_mgr_->lookup_unit(key, scratch, decode_round);
+                               : step4_prices_mgr_->lookup_unit(key, scratch, decode_round, plain_decode_graph);
   const bool trace_on = step4_plan_trace_ && step4_plan_trace_->enabled();
   if (res.picked.no_plan != plan::NoPlanReason::none) {
     const char* why = plan::no_plan_reason_name(res.picked.no_plan);
@@ -7132,6 +7133,7 @@ exec::PlanPricesManager::PickUnitResult Engine::pick_step4_unit_plan(const plan:
     } else {
       trace_split.rules = res.prices->baked.split_rules;
       trace_split.decode_round = decode_round;
+      trace_split.plain_decode_graph = plain_decode_graph;
     }
     step4_plan_trace_->write_lookup(*res.prices, key, trace_split, res.picked, scratch, res.lookup_ns / 1000.0);
     exec::UnitTraceRecord rec;
@@ -7188,7 +7190,13 @@ exec::PlanPricesManager::PickUnitResult Engine::pick_step4_unit_plan(const plan:
     rec.hidden_transfers = scratch.winner_hidden_transfers;
     rec.joins = scratch.winner_joins;
     exec::populate_assumed_values(*res.prices, rec);
-    if (res.prices->lookup_pricer.has_value() && !rec.split_runs.empty()) {
+    const auto graph = std::find_if(scratch.evaluated.begin(), scratch.evaluated.end(), [&](const auto& ev) {
+      return ev.candidate_index == scratch.picked_candidate_index && ev.measured_decode_graph;
+    });
+    if (graph != scratch.evaluated.end()) {
+      rec.priced_pass_ms_list.push_back(graph->pass_ms);
+      rec.priced_decode_graph_ms = graph->pass_ms;
+    } else if (res.prices->lookup_pricer.has_value() && !rec.split_runs.empty()) {
       const plan::QuotedCandidate* qc =
           (res.prices->has_quoted_candidates && scratch.picked_candidate_index >= 0 &&
            size_t(scratch.picked_candidate_index) < res.prices->candidates.size())
@@ -10320,7 +10328,19 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     loaded_layout.copy_host_per_cache = pending_kv_copy_host.data();
   }
   flyx_seq_size real_loaded_size{};
-  if (api_->seq_size(bm_, &loaded_layout, &real_loaded_size) != 0) {
+  int size_rc = api_->seq_size(bm_, &loaded_layout, &real_loaded_size);
+  // The post-open quote used an unbounded device boundary for each fully
+  // resident cache. Keep that boundary if the finite spelling would move the
+  // backend's extra round slots to the host.
+  if (size_rc == 0 && out.observed_after_open &&
+      real_loaded_size.host_mapped > out.observed_after_open->session.host_mapped) {
+    if (loaded_layout.device_positions >= loaded_layout.max_ctx) loaded_layout.device_positions = INT32_MAX;
+    for (int32_t& dp : pending_kv_dev_pos) {
+      if (dp >= loaded_layout.max_ctx) dp = INT32_MAX;
+    }
+    size_rc = api_->seq_size(bm_, &loaded_layout, &real_loaded_size);
+  }
+  if (size_rc != 0) {
     const std::string r = api_->last_error() ? api_->last_error() : "seq_size failed after open";
     req.teardown_open();
     emit_trace_refusal(r);
@@ -10842,6 +10862,19 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         if (pass_layers.tied) head.shared_residency_layer = 0;
         const bool embed_device = placement.block_min_ms != 0;
         const bool head_device = placement.block_max_ms != 0;
+        const bool weights_resident = std::all_of(runtime_baked.residency.begin(), runtime_baked.residency.end(),
+                                                   [](const auto& lr) { return lr.dense_on_device; });
+        const bool dense = std::none_of(runtime_baked.layer_static.begin(), runtime_baked.layer_static.end(),
+                                        [](const auto& layer) { return layer.experts > 0; });
+        if (weights_resident && dense && head_device && !pass_layers.tied && real_loaded_size.host_mapped == 0 &&
+            real_loaded_size.copies == 0 && real_loaded_size.strata_from >= loaded_layout.max_ctx) {
+          interfaces::LayerDims dims;
+          dims.weight_storage_block = pass_layers.head_block;
+          runtime_baked.resident_decode_graph = plan::BakedState::ResidentDecodeGraph{
+              {embed_device ? "decode_graph_device_embed" : "decode_graph_host_embed", dims,
+               interfaces::WorkStage::Device::gpu, req.dtypes.kv},
+              embed_device};
+        }
         runtime_baked.layer_static.insert(runtime_baked.layer_static.begin(), embed);
         runtime_baked.layer_static.push_back(head);
         runtime_baked.residency.insert(runtime_baked.residency.begin(), {embed_device, 0, 0});

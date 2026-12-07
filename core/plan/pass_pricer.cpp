@@ -170,6 +170,30 @@ bool invoke_layer_work(const LayerWorkIntoFn& into_fn, const LayerWorkFn& val_fn
 
 const char* PassPricer::implementation_name() { return "layer_work_plus_stage_schedule_plus_l1_bounds"; }
 
+StageBound PassPricer::resident_decode_graph_time(const OffloadPlan& plan, int context_pos,
+                                                  const QuotedCandidate* quote,
+                                                  std::span<const interfaces::LayerPlacementInput> inputs) const {
+  if (!baked_->resident_decode_graph || time_.kind() != BatchKind::single || context_pos < 0 ||
+      plan.experts_per_layer != 0 || plan.order != interfaces::PrefillOrder::pass_by_pass ||
+      (quote && (quote->write_kv_to_host || quote->has_host_kv_copy || !quote->independent_transfers.empty())))
+    return {};
+  if (inputs.size() != baked_->layer_static.size()) return {};
+  for (size_t l = 0; l < inputs.size(); ++l) {
+    const auto& in = inputs[l];
+    const auto& layer = baked_->layer_static[l];
+    const auto at_load = baked_->residency_for(int(l));
+    const bool device_weights = layer.kind == interfaces::LayerKind::embed
+                                    ? baked_->resident_decode_graph->embed_on_device : true;
+    if (in.dense_on_device != device_weights || in.stream_weights || in.write_kv_to_host ||
+        in.has_host_kv_copy || layer.experts != 0 ||
+        (layer.kv_bytes_per_pos > 0 &&
+         (in.gpu_kv_positions != at_load.kv_device_positions || in.gpu_kv_positions <= context_pos)))
+      return {};
+  }
+  return time_.stage_ms(baked_->resident_decode_graph->scope, double(context_pos) + 1, 1, context_pos,
+                        /*collect_basis=*/false);
+}
+
 void PassPricer::init_from(const BakedState& baked, const SpeedTable& speed, BatchKind kind) {
   residency_valid_ = baked.validate_expert_residency(&residency_validation_err_);
   filtered_speed_ = speed;

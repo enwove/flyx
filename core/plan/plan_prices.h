@@ -314,6 +314,7 @@ struct PickScratch {
     bool pruned = false;
     bool feasible_unpriced = false;
     bool sampled = false;
+    bool measured_decode_graph = false;
     int exposed_transfers = 0;
     int hidden_transfers = 0;
     std::string missing;

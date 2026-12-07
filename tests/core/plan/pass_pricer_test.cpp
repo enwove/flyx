@@ -207,6 +207,41 @@ void dense_pass_prices() {
   check(!pricer.pass_time(plan(0, 64), plan::PassShape{0, 0}).ok, "zero rows refuse");
 }
 
+void resident_decode_graph_requires_matching_placement() {
+  plan::BakedState baked;
+  baked.residency = {{false, 0, 0}, {true, 0, 1024}, {true, 0, 0}};
+  baked.layer_static.resize(3);
+  baked.layer_static[0].kind = interfaces::LayerKind::embed;
+  baked.layer_static[0].direct_weight_access = true;
+  baked.layer_static[1].kv_bytes_per_pos = 16;
+  baked.layer_static[2].kind = interfaces::LayerKind::head;
+  baked.resident_decode_graph = plan::BakedState::ResidentDecodeGraph{{"resident_replay"}, false};
+  plan::MeasurementSeries series;
+  series.kernel = "resident_replay";
+  series.phase = plan::WorkPhase::decode;
+  series.varies = plan::MeasurementSeries::Varies::context_length;
+  series.fixed_rows = 1;
+  series.points = {{1, 63, 63, 64, 3.0, 3.2, 3}, {1, 127, 127, 128, 3.4, 3.6, 3}};
+  plan::SpeedTable speed;
+  check(plan::insert_measurement_series(speed, series, nullptr), "resident round points insert");
+  plan::LayerWorkFn work;
+  const plan::PassPricer pricer(baked, speed, plan::BatchKind::single, work);
+  const auto p = plan(0, 64);
+  std::vector<interfaces::LayerPlacementInput> in;
+  for (int l = 0; l < 3; ++l) in.push_back(pricer.resolved_layer_input(p, l, nullptr));
+  const auto price = pricer.resident_decode_graph_time(p, 63, nullptr, in);
+  check(price.ok && std::abs(price.ms - 3.2) < 1e-9 && std::abs(price.noise_ms - 0.2) < 1e-9,
+        "resident decode uses the measured graph bound and measured noise");
+  in[1].stream_weights = true;
+  check(!pricer.resident_decode_graph_time(p, 63, nullptr, in).ok, "streamed weights cannot reuse resident graph");
+  in[1].stream_weights = false;
+  in[1].gpu_kv_positions = 512;
+  check(!pricer.resident_decode_graph_time(p, 63, nullptr, in).ok, "different cache boundary cannot reuse graph");
+  in[1].gpu_kv_positions = 1024;
+  in[0].dense_on_device = true;
+  check(!pricer.resident_decode_graph_time(p, 63, nullptr, in).ok, "different embed placement cannot reuse graph");
+}
+
 void expert_bound_flows_into_price() {
   // 8 experts, top_k 2, 4 resident, 16 rows: physical D = min(4, 32) = 4 cold
   // reads; a measured concentrated point tightens to 1.
@@ -2273,6 +2308,7 @@ void executor_model_e_shared_ram_concurrent_cpu_dma() {
 int main() {
   dense_pass_prices();
   pass_layers_price_each_embedding_and_only_the_final_head();
+  resident_decode_graph_requires_matching_placement();
   expert_bound_flows_into_price();
   buffer_and_order();
   hot_resident_and_l2_overlay();

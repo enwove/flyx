@@ -139,6 +139,7 @@ struct UnitTraceRecord {
   double priced_noise_ms = 0.0;
   std::vector<double> priced_pass_ms_list;
   double priced_layer_body_ms = 0;
+  double priced_decode_graph_ms = 0;
   std::vector<std::pair<std::string, double>> priced_boundary_stages;
 
   int exposed_transfers = 0;

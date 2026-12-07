@@ -145,6 +145,7 @@ struct ScopesToMeasure {
   struct PassLayerPoint {
     int mode = 0, block = -1, rows = 0;
     bool round = false;
+    int context_pos = -1;  // >= 0 for a context-dependent round wall
     struct Stage {
       plan::KernelScope scope;
       std::string stage_id;
@@ -252,7 +253,7 @@ bool validate_block_stage_sample(const BlockStageSample& sample, int min_repeats
 
 // Plain-data probe callbacks supplied by core/exec (never inside core/plan).
 struct StartupProbeOps {
-  std::function<BlockStageSample(int mode, int block, int rows, bool round, int repeats)> measure_pass_work;
+  std::function<BlockStageSample(int mode, int block, int rows, int context_pos, int repeats)> measure_pass_work;
   std::function<std::optional<StartupWidthRoom>(int width)> query_width_room;
   std::function<ProbePointResult(const plan::KernelScope& scope, int rows, int context_pos, int repeats,
                                    uint64_t free_vram_bytes)>
