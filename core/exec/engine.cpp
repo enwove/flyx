@@ -50,6 +50,7 @@
 #include "core/plan/move_cost.h"
 #include "core/plan/offload_plan.h"
 #include "core/plan/offload_planner.h"
+#include "core/plan/session_room.h"
 #include "core/plan/pass_pricer.h"
 #include "core/plan/pass_width.h"
 #include "core/plan/plan_prices.h"
@@ -3154,16 +3155,11 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     if (api_->estimate_load(&model_->desc(), &oo, device_.mem_free, device_.mem_total, &e) != 0 || !e.session_bytes ||
         e.experts_per_layer != 0)
       return;
-    room_key = "flyx session room 1|files " + std::to_string(files_id_) + "|device " + device_.name + " " +
-               std::to_string(device_.mem_total) + " sm " + std::to_string(device_.sm_major) + "." +
-               std::to_string(device_.sm_minor) + "|abi " +
-               std::to_string(api_ ? api_->abi_version : FLYX_BACKEND_ABI_VERSION) + "|build " +
-               backend_build_ + "|ctx " +
-               std::to_string(joint_ctx) + "|kv " + std::to_string(opt_.kv) + " " + std::to_string(tiers.method) +
-               ":" + std::to_string(tiers.method_arg) + "|rounds " +
-               (opt_.speculative && opt_.lookup ? "lookup " : "") + opt_.drafter + "|options " + clean_backend_opts +
-               "|estimate " + std::to_string(e.session_bytes) + " " + std::to_string(e.session_row_bytes) + " " +
-               std::to_string(e.gather_row_bytes);
+    room_key = plan::make_session_room_key(
+        files_id_, device_.name, device_.mem_total, device_.sm_major, device_.sm_minor,
+        api_ ? api_->abi_version : FLYX_BACKEND_ABI_VERSION, backend_build_, joint_ctx, opt_.kv, tiers.method,
+        tiers.method_arg, opt_.speculative && opt_.lookup, opt_.drafter, clean_backend_opts, e.session_bytes,
+        e.session_row_bytes, e.gather_row_bytes);
     for (const auto& [k, v] : pending_room_writes) {
       if (k == room_key) {
         session_extra = v;
@@ -8596,7 +8592,13 @@ bool verify_opened_bill_fits(const plan::MemoryNeeded::CandidateQuote& winner,
       return refuse("vram", "real opened bill (workspace + " + std::to_string(sessions) +
                                 " committed session(s) + return fence = " + std::to_string(remaining_dev_need) +
                                 " bytes) exceeds live post-open device headroom (" + std::to_string(*obs.device_free) +
-                                " bytes)");
+                                " bytes); quote ws=" + std::to_string(winner.workspace_bytes) + " opened ws=" +
+                                std::to_string(obs.model_device_workspace) + " quote session.device=" +
+                                std::to_string(winner.session.device_bytes) + " opened session.device=" +
+                                std::to_string(obs.session.device) + " fence=" + std::to_string(need.return_fence) +
+                                " total_room=" +
+                                (obs.device_total_room.has_value() ? std::to_string(*obs.device_total_room) : "n/a") +
+                                ")");
     }
     if (obs.device_total_room.has_value() && total_dev_bill > *obs.device_total_room) {
       return refuse("vram", "real opened model + " + std::to_string(sessions) +
@@ -10362,12 +10364,29 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       flyx_seq_size sz{};
       const bool wide_rounds = opt_.speculative && (opt_.lookup || model_->drafters() > 0);
       const int64_t gather = int64_t(wide_rounds ? FLYX_MAX_ROWS : 1) * int64_t(est.gather_row_bytes);
-      const int64_t sess =
+      int64_t sess =
           est.session_bytes
               ? std::max<int64_t>(
                     0, int64_t(est.session_bytes) + int64_t(q.rows_per_pass - 256) * int64_t(est.session_row_bytes)) +
                     gather
               : 0;
+      // R3 item 2: the shape estimate misses the session's room past the
+      // estimate (round graphs' room, sized once the plans are lowered).
+      // Add this configuration's measured room when the cache has it, so the
+      // quote only offers layouts whose full bill fits. Cold cache: 0, same
+      // as before (the post-open verify learns it; see verify_new below).
+      {
+        const std::string strata_dir = os::strata_profile_dir();
+        const std::string room_dir =
+            interfaces::strata_cache_enabled(strata_dir, clean_backend_opts) ? strata_dir : std::string();
+        if (!room_dir.empty() && est.session_bytes) {
+          const std::string room_key = plan::make_session_room_key_stable(
+              files_id_, device_.name, device_.mem_total, device_.sm_major, device_.sm_minor,
+              api_ ? api_->abi_version : FLYX_BACKEND_ABI_VERSION, backend_build_, q_layout.max_ctx, opt_.kv,
+              tiers.method, tiers.method_arg, opt_.speculative && opt_.lookup, opt_.drafter, clean_backend_opts);
+          if (const auto cached = read_session_room(room_dir, room_key)) sess += int64_t(*cached);
+        }
+      }
       sz.device = uint64_t(std::max<int64_t>(0, sess));
       sz.device_positions = q_layout.device_positions;
       sz.strata_from = q.kv_full_precision_rows > 0 ? std::min(q.kv_full_precision_rows, q_layout.max_ctx)
@@ -11556,6 +11575,25 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     const uint64_t epoch_delta = op.placement_epoch - last_observed_backend_epoch;
     last_observed_backend_epoch = op.placement_epoch;
     obs.applied_epoch = winner.quote_version + epoch_delta;
+    // R3 item 2: persist the measured open delta (session past the quote's
+    // estimate: the round graphs' room, sized once the plans are lowered) for
+    // this configuration so later quotes bill the full session and admission
+    // only offers fitting layouts. Cold-only write (never clobbers a record);
+    // the quote-side fallback in observe_sizing reads it back.
+    if (real_seq.device > winner.session.device_bytes) {
+      const uint64_t room_observed = real_seq.device - winner.session.device_bytes;
+      const std::string strata_dir = os::strata_profile_dir();
+      const std::string room_dir = interfaces::strata_cache_enabled(strata_dir, clean_backend_opts)
+                                       ? strata_dir
+                                       : std::string();
+      if (!room_dir.empty()) {
+        const std::string room_key = plan::make_session_room_key_stable(
+            files_id_, device_.name, device_.mem_total, device_.sm_major, device_.sm_minor,
+            api_ ? api_->abi_version : FLYX_BACKEND_ABI_VERSION, backend_build_, winner.max_ctx, opt_.kv,
+            tiers.method, tiers.method_arg, opt_.speculative && opt_.lookup, opt_.drafter, clean_backend_opts);
+        if (!read_session_room(room_dir, room_key)) write_session_room(room_dir, room_key, room_observed);
+      }
+    }
     return obs;
   };
 

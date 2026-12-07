@@ -207,6 +207,38 @@ PricedTime MoveCost::price_move_list(const MoveList& moves, const PlanFacts& fac
         }
         break;
       }
+      case MoveStep::Action::relayout_session: {
+        // R3 choice 2b: rebuild the sequence to lift the rows cap. State
+        // round-trip priced from the measured host_ram_stage series (filed at
+        // 2x state bytes), fixed cost from the measured session_relayout
+        // kernel series; unmeasured either refuses naming the scope.
+        if (step.bytes > 0) {
+          const TransferBound st = time_->transfer_ms(interfaces::WorkStage::Device::host_ram_stage,
+                                                      HostMemoryClass::pinned, double(step.bytes) * 2.0);
+          if (!st.ok) {
+            out.missing = st.missing.empty() ? "unmeasured scope: session_relayout state transfer"
+                                             : st.missing + " (relayout_session state)";
+            return out;
+          }
+          total_ms += st.ms;
+          total_noise += st.noise_ms;
+          proven = proven && (st.sample_count >= 2);
+        }
+        {
+          const KernelScope relayout_scope{"session_relayout", interfaces::LayerDims{},
+                                           interfaces::WorkStage::Device::host_ram_stage, FLYX_DT_BF16, 1};
+          const StageBound fx = time_->stage_ms(relayout_scope, 1.0, 1, 0);
+          if (!fx.ok) {
+            out.missing = fx.missing.empty() ? "unmeasured scope: session_relayout fixed cost"
+                                             : fx.missing + " (relayout_session fixed)";
+            return out;
+          }
+          total_ms += fx.ms;
+          total_noise += fx.noise_ms;
+          proven = proven && (fx.sample_count >= 2);
+        }
+        break;
+      }
     }
   }
 

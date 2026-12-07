@@ -480,6 +480,7 @@ ExecutorUnitResult DefaultPlanExecutor::run(const ExecutorUnitRequest& req, Lowe
       case plan::MoveStep::Action::bring_in_experts: lr.resident_experts = step.to_experts; break;
       case plan::MoveStep::Action::alloc_row_buffers:
       case plan::MoveStep::Action::free_row_buffers: break;
+      case plan::MoveStep::Action::relayout_session: break;  // session rows cap only; residency unchanged
     }
   };
   res.final_residency.resize(req.plan.layers.size());

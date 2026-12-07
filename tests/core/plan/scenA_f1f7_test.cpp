@@ -320,15 +320,29 @@ void f5a_executable_capped_by_session() {
       facts, state, key, split, plan::LayoutGenerator::SolveMode::executable, &miss);
   check(!exec_lays.empty(), "F5a executable emits layouts under session cap");
   for (const auto& l : exec_lays) {
-    check(l.width <= 256, "F5a Executable never exceeds split.rules.max_rows=256");
+    // R3 choice 2b: executable layouts at or under the cap run as-is; wider
+    // ones must carry the priced rebuild that lifts the cap (first move).
+    bool has_relayout = false;
+    if (!l.plan.moves_before.steps.empty() &&
+        l.plan.moves_before.steps.front().action == plan::MoveStep::Action::relayout_session) {
+      has_relayout = true;
+      check(l.plan.moves_before.steps.front().rows_cap_to >= l.width,
+            "R3 rebuild move lifts the cap to at least the layout width");
+    }
+    check(l.width <= 256 || has_relayout,
+          "F5a/2b Executable respects split.rules.max_rows=256 unless a rebuild lifts it");
     // Priced passes equal ceil(rows/rows_per_pass) passes of that width.
     plan::SplitInput one_split = split;
+    if (has_relayout) one_split.rules.max_rows = 0;  // post-rebuild session runs wide
     plan::CompressedSplit cs;
     plan::SessionKvState kv;
     plan::split_passes_compressed_into(key, l.plan.rows_per_pass, one_split, cs, kv);
     check(cs.valid && cs.total_rows == key.rows, "F5a executable priced passes cover all rows");
     for (const auto& r : cs.runs) {
-      check(r.width <= 256, "F5a no executed pass wider than session cap");
+      check(r.width <= (has_relayout ? l.width : 256), "F5a/2b no executed pass wider than the session cap");
+    }
+    if (has_relayout) {
+      check(!cs.runs.empty() && cs.runs.front().width == l.width, "R3 rebuild runs wide from the first pass");
     }
   }
   const auto opt_lays = plan::LayoutGenerator::layouts(

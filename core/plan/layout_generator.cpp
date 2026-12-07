@@ -516,14 +516,17 @@ void LayoutGenerator::layouts_into(const PlanFacts& facts, const PlanState& stat
         w > facts.abilities.max_prefill_rows) {
       return;
     }
-    // F5a: never emit an Executable candidate whose rows_per_pass exceeds the
-    // session's max_rows cap (split.rules.max_rows, e.g. s->max_pass_rows=256
+    // F5a: never emit a plain Executable candidate whose rows_per_pass exceeds
+    // the session's max_rows cap (split.rules.max_rows, e.g. s->max_pass_rows=256
     // when QSA is host-backed). Such a candidate would pay wide workspace and
     // row-buffer costs and then run clamped narrow passes (identical pass_ms,
     // totals differing only by alloc/free). Optimal stays unconstrained; the
     // gap names the missing backend action.
+    // R3 choice 2b: prefill widths blocked ONLY by the session cap still flow
+    // through as rebuild variants (relayout_session lifts the cap; priced with
+    // the move, passes run wide). Decode rounds never exceed the cap.
     if (mode == SolveMode::executable && split.rules.max_rows > 0 && w > split.rules.max_rows) {
-      return;
+      if (key.kind == BatchKind::fused_decode || split.decode_round) return;
     }
     if (key.kind == BatchKind::fused_decode && (w < key.rows || w > FLYX_MAX_ROWS)) return;
     scratch.widths.push_back(w);
@@ -588,8 +591,16 @@ void LayoutGenerator::layouts_into(const PlanFacts& facts, const PlanState& stat
 
   std::string local_missing;
   for (int w : scratch.widths) {
+    // R3 choice 2b: widths blocked only by the session cap (not the device
+    // cap) generate rebuild variants: priced with lifted rules (passes run
+    // wide after the relayout) plus the relayout_session move below.
+    const bool is_rebuild = (mode == SolveMode::executable && !split.decode_round &&
+                             key.kind != BatchKind::fused_decode && split.rules.max_rows > 0 &&
+                             w > split.rules.max_rows);
+    SplitInput use_split = split;
+    if (is_rebuild) use_split.rules.max_rows = w;
     if (key.kind == BatchKind::single) {
-      split_passes_compressed_into(key, w, split, scratch.split, state.session_kv);
+      split_passes_compressed_into(key, w, use_split, scratch.split, state.session_kv);
       if (!scratch.split.valid || scratch.split.runs.empty()) continue;
     } else {
       scratch.split.runs.clear();
@@ -1088,6 +1099,22 @@ void LayoutGenerator::layouts_into(const PlanFacts& facts, const PlanState& stat
           build_moves_before(state.residency, lay.plan.layers, facts, lay.plan.own_row_buffers, ws_bytes, mark_ideal);
       lay.plan.moves_after =
           build_moves_after(lay.plan.layers, next_res, facts, lay.plan.own_row_buffers, ws_bytes, mark_ideal);
+
+      // R3 choice 2b: session cap blocked this width; the layout above is
+      // sized for the wide passes already (ws_bytes for w). Prepend the
+      // priced rebuild that lifts the cap so pricing and execution run wide.
+      // State bytes move filled KV (0 for a fresh prefill); the live series
+      // learns the true cost.
+      if (is_rebuild) {
+        double kv_per_pos = 0.0;
+        for (const auto& lm : facts.memory.layers) kv_per_pos += lm.kv_bytes_per_pos;
+        const int64_t filled = state.session_kv.get(key.session).filled;
+        const uint64_t move_bytes =
+            (filled > 0 && kv_per_pos > 0.0) ? uint64_t(double(filled) * kv_per_pos) : uint64_t(0);
+        MoveStep rebuild{MoveStep::Action::relayout_session, -1, split.rules.max_rows, w, move_bytes, true, false};
+        rebuild.rows_cap_to = w;
+        lay.plan.moves_before.steps.insert(lay.plan.moves_before.steps.begin(), std::move(rebuild));
+      }
 
       // Record missing backend abilities used by Optimal plan.
       if (mode == SolveMode::optimal) {

@@ -232,7 +232,10 @@ void compute_layout_balance_metrics(const PlanFacts& facts, const PassPricer& pr
     // F5a: C(w) for Executable uses the executed width (effective_width under
     // the session cap), not the candidate's raw rows_per_pass. Optimal stays
     // unconstrained (raw width) so w* and pick_vs_w_star are not masked.
-    const int eff_w = is_executable ? effective_width(lay.width, split.rules) : lay.width;
+    // R3 choice 2b: a rebuild plan executes wide after its relayout move,
+    // so its executed width is the lifted cap, like Optimal.
+    const PassRules eff_rules = is_executable ? effective_rules_for_plan(lay.plan, split.rules) : split.rules;
+    const int eff_w = is_executable ? effective_width(lay.width, eff_rules) : lay.width;
     const int pass_w = std::max(1, std::min(eff_w, key.rows));
     PassShape ps{int(session_kv.get(key.session).filled), pass_w, split.decode_round ? WorkPhase::decode : WorkPhase::prefill, 0, {}};
     ps.emit_head = split.decode_round || pass_w == key.rows;

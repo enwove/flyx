@@ -162,6 +162,22 @@ struct CompressedSplit {
 
 int effective_width(int width, const PassRules& rules);
 
+// A plan carrying a relayout_session move runs its passes AFTER the rebuild,
+// so the session cap in force is the move's target, not the current rules.
+// Pricing and splitting must use the lifted rules for such plans (R3 2b);
+// plans without the move use rules unchanged.
+inline PassRules effective_rules_for_plan(const OffloadPlan& plan, const PassRules& rules) {
+  if (rules.max_rows <= 0) return rules;
+  for (const auto& step : plan.moves_before.steps) {
+    if (step.action == MoveStep::Action::relayout_session && step.rows_cap_to >= plan.rows_per_pass) {
+      PassRules lifted = rules;
+      lifted.max_rows = step.rows_cap_to;
+      return lifted;
+    }
+  }
+  return rules;
+}
+
 // Base-grid pass end shared by Engine::prefill_end, Engine::active_prefill_end,
 // and next_prefill_pass: honors align, max_rows, and Class-K base_chunk tail
 // preservation without absorbing a <= FLYX_MAX_ROWS remnant past next_cut.

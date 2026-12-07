@@ -290,6 +290,116 @@ void serving_loan_uses_serving_measurements() {
   check(between.ok && near(between.ms, 200), "a wider pre-open point supplies the cap when the ray is contradicted");
 }
 
+void relayout_session_prices_measured_state_and_fixed_cost() {
+  // R3 choice 2b: rebuild the sequence to lift the rows cap. State
+  // round-trip from the host_ram_stage bytes series (filed at 2x state
+  // bytes), fixed cost from the session_relayout kernel series.
+  plan::SpeedTable speed;
+  std::string diag;
+  plan::MeasurementSeries state;
+  state.varies = plan::MeasurementSeries::Varies::bytes;
+  state.batch = plan::BatchKind::single;
+  state.device = interfaces::WorkStage::Device::host_ram_stage;
+  state.host_memory_class = plan::HostMemoryClass::pinned;
+  plan::MeasurementSeries::Point sp;
+  sp.bytes = 2.0 * double(1 << 20);
+  sp.work = sp.bytes;
+  sp.min_ms = 3.0;
+  sp.max_ms = 3.0;
+  sp.sample_count = 4;
+  state.points.push_back(sp);
+  check(plan::insert_measurement_series(speed, state, &diag), "relayout state series inserts: " + diag);
+  plan::MeasurementSeries fixed;
+  fixed.varies = plan::MeasurementSeries::Varies::rows;
+  fixed.batch = plan::BatchKind::single;
+  fixed.phase = plan::WorkPhase::decode;
+  fixed.device = interfaces::WorkStage::Device::host_ram_stage;
+  fixed.kernel = "session_relayout";
+  fixed.precision = FLYX_DT_BF16;
+  fixed.cpu_threads = 1;
+  fixed.fixed_context_pos = 0;
+  plan::MeasurementSeries::Point fp;
+  fp.rows = 1;
+  fp.context_pos = 0;
+  fp.work = 1.0;
+  fp.min_ms = 7.0;
+  fp.max_ms = 7.0;
+  fp.sample_count = 4;
+  fixed.points.push_back(fp);
+  check(plan::insert_measurement_series(speed, fixed, &diag), "relayout fixed series inserts: " + diag);
+  speed.graph_capture_ms = {0.5, plan::TimeCountedBy::measurement, 4, "graph_capture", false};
+
+  plan::TimeSource time(speed, plan::BatchKind::single);
+  plan::MoveCost moves(time);
+  plan::PlanFacts facts;
+  facts.abilities.graph_widths = {4096};  // wide destination needs a captured graph
+  plan::MoveList list;
+  plan::MoveStep relayout;
+  relayout.action = plan::MoveStep::Action::relayout_session;
+  relayout.layer = -1;
+  relayout.bytes = 1 << 20;  // 1 MiB of filled state
+  relayout.rows_cap_to = 4096;
+  list.steps.push_back(relayout);
+  plan::OffloadPlan wide = plan::make_uniform_plan(1, true, 2, 4096);
+  const auto priced = moves.price_move_list(list, facts, {}, &wide, true, false, nullptr);
+  check(priced.ok && priced.proven && near(priced.ms, 3.0 + 7.0 + 0.5),
+        "relayout prices state round-trip + fixed cost + uncached graph capture");
+}
+
+void relayout_session_refuses_unmeasured_scope() {
+  plan::SpeedTable empty;
+  plan::TimeSource empty_time(empty, plan::BatchKind::single);
+  plan::MoveCost empty_moves(empty_time);
+  plan::PlanFacts facts;
+  plan::MoveList list;
+  plan::MoveStep relayout;
+  relayout.action = plan::MoveStep::Action::relayout_session;
+  relayout.layer = -1;
+  relayout.bytes = 1 << 20;
+  relayout.rows_cap_to = 4096;
+  list.steps.push_back(relayout);
+  plan::OffloadPlan wide = plan::make_uniform_plan(1, true, 2, 4096);
+  const auto missing = empty_moves.price_move_list(list, facts, {}, &wide, true, false, nullptr);
+  check(!missing.ok && missing.missing.find("relayout_session") != std::string::npos,
+        "unmeasured relayout scope refuses naming it");
+
+  // Fresh prefill (no filled state): skips the transfer, still needs fixed + capture.
+  plan::SpeedTable no_state;
+  std::string diag;
+  plan::MeasurementSeries fixed;
+  fixed.varies = plan::MeasurementSeries::Varies::rows;
+  fixed.batch = plan::BatchKind::single;
+  fixed.device = interfaces::WorkStage::Device::host_ram_stage;
+  fixed.kernel = "session_relayout";
+  fixed.precision = FLYX_DT_BF16;
+  fixed.cpu_threads = 1;
+  fixed.fixed_context_pos = 0;
+  plan::MeasurementSeries::Point fp;
+  fp.rows = 1;
+  fp.context_pos = 0;
+  fp.work = 1.0;
+  fp.min_ms = 7.0;
+  fp.max_ms = 7.0;
+  fp.sample_count = 4;
+  fixed.points.push_back(fp);
+  check(plan::insert_measurement_series(no_state, fixed, &diag), "fixed-only series inserts: " + diag);
+  no_state.graph_capture_ms = {0.5, plan::TimeCountedBy::measurement, 4, "graph_capture", false};
+  plan::TimeSource no_state_time(no_state, plan::BatchKind::single);
+  plan::MoveCost no_state_moves(no_state_time);
+  plan::PlanFacts wfacts;
+  wfacts.abilities.graph_widths = {4096};
+  plan::MoveList fresh_list;
+  plan::MoveStep fresh;
+  fresh.action = plan::MoveStep::Action::relayout_session;
+  fresh.layer = -1;
+  fresh.bytes = 0;
+  fresh.rows_cap_to = 4096;
+  fresh_list.steps.push_back(fresh);
+  const auto fresh_priced = no_state_moves.price_move_list(fresh_list, wfacts, {}, &wide, true, false, nullptr);
+  check(fresh_priced.ok && fresh_priced.proven && near(fresh_priced.ms, 7.0 + 0.5),
+        "fresh rebuild prices fixed cost + capture, no state transfer");
+}
+
 }  // namespace
 
 int main() {
@@ -299,5 +409,7 @@ int main() {
   own_row_buffers_measured_alloc_and_free();
   dense_returns_are_priced_per_item();
   serving_loan_uses_serving_measurements();
+  relayout_session_prices_measured_state_and_fixed_cost();
+  relayout_session_refuses_unmeasured_scope();
   return flyx::test::finish("move_cost_test");
 }

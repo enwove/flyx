@@ -69,6 +69,7 @@ const char* move_action_name(MoveStep::Action a) noexcept {
     case MoveStep::Action::bring_in_experts: return "bring_in_experts";
     case MoveStep::Action::alloc_row_buffers: return "alloc_row_buffers";
     case MoveStep::Action::free_row_buffers: return "free_row_buffers";
+    case MoveStep::Action::relayout_session: return "relayout_session";
   }
   return "unknown";
 }

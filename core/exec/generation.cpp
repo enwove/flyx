@@ -1022,7 +1022,11 @@ bool Generation::step4_prepare_prefill_once(int align, const flyx_seq_limits& li
   step4_prefill_handle_ = nullptr;
   step4_prefill_loan_ = false;
   const int prefill_tgt_experts = plan::plan_min_resident_experts(step4_prefill_plan_);
-  const bool prefill_has_residency_moves = std::any_of(
+  const bool prefill_has_relayout_move = std::any_of(
+      step4_prefill_plan_.moves_before.steps.begin(), step4_prefill_plan_.moves_before.steps.end(),
+      [](const plan::MoveStep& st) { return st.action == plan::MoveStep::Action::relayout_session; });
+  const bool prefill_has_residency_moves = prefill_has_relayout_move ||
+      std::any_of(
       step4_prefill_plan_.moves_before.steps.begin(), step4_prefill_plan_.moves_before.steps.end(),
       [](const plan::MoveStep& st) {
         return st.action == plan::MoveStep::Action::drop_experts ||
@@ -1051,7 +1055,10 @@ bool Generation::step4_prepare_prefill_once(int align, const flyx_seq_limits& li
     rreq.gpu_experts_per_layer = prefill_tgt_experts;
     rreq.rows_per_pass = step4_prefill_plan_.rows_per_pass;
     rreq.own_row_buffers = step4_prefill_plan_.own_row_buffers;
-    rreq.in_place = true;
+    // R3 choice 2b: a rebuild plan lifts the session rows cap, which needs
+    // a non-in-place replace (release + attach with wider rows). Residency
+    // moves alone stay in place.
+    rreq.in_place = !prefill_has_relayout_move;
     rreq.move_requested = true;
     rreq.another_request_open = another_open;
     rreq.return_bytes = res.picked.return_fence_bytes;

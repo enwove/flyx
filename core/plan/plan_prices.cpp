@@ -2161,7 +2161,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
         (split_input.rules.fresh_last < 0 ||
          int64_t(c_pos) + int64_t(r_rows) - int64_t(split_input.rules.fresh_last) <= FLYX_MAX_ROWS)));
 
-  auto get_cached_split_idx = [&](int plan_width) -> size_t {
+  auto get_cached_split_idx = [&](int plan_width, const PassRules& eff_rules) -> size_t {
     for (size_t i = 0; i < scratch.split_cache_used; ++i) {
       if (scratch.split_cache[i].plan_width == plan_width) return i;
     }
@@ -2171,7 +2171,9 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
     const size_t idx = scratch.split_cache_used++;
     auto& slot = scratch.split_cache[idx];
     slot.plan_width = plan_width;
-    split_passes_compressed_into(key, plan_width, split_input, slot.split, session_kv);
+    SplitInput eff_input = split_input;
+    eff_input.rules = eff_rules;
+    split_passes_compressed_into(key, plan_width, eff_input, slot.split, session_kv);
     return idx;
   };
   auto split_runs_equal = [](const CompressedSplit& a, const CompressedSplit& b, bool check_full) {
@@ -2197,7 +2199,10 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
   for (size_t mi = 0; mi < n_merged; ++mi) {
     const MergedCandidate& mc = prices.merged_candidates[mi];
     const InternedProgram& prog = prices.programs[size_t(mc.program_id)];
-    const int eff_w = effective_width(mc.plan.rows_per_pass, split_input.rules);
+    // R3 choice 2b: a rebuild plan runs its passes after the relayout, so
+    // price and split it under the lifted cap, not the current session cap.
+    const PassRules eff_rules = effective_rules_for_plan(mc.plan, split_input.rules);
+    const int eff_w = effective_width(mc.plan.rows_per_pass, eff_rules);
     ++scratch.steps_taken;
 
     PickScratch::EvaluatedCandidate ev;
@@ -2313,7 +2318,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
     }
 
     // General path: split once per distinct plan_width.
-    const size_t split_idx = get_cached_split_idx(mc.plan.rows_per_pass);
+    const size_t split_idx = get_cached_split_idx(mc.plan.rows_per_pass, eff_rules);
     const CompressedSplit& split = scratch.split_cache[split_idx].split;
     if (!split.valid || split.runs.empty()) {
       ev.feasible_unpriced = true;

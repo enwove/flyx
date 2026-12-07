@@ -31,6 +31,11 @@ struct MoveStep {
     bring_in_experts = 3,
     alloc_row_buffers = 4,
     free_row_buffers = 5,
+    // Rebuild the sequence to lift the session rows cap (R3 choice 2b).
+    // Runs FIRST in moves_before; priced from measured L1 series
+    // (host_ram_stage state round-trip + session_relayout fixed cost +
+    // graph capture when the wider shape lacks a cached graph).
+    relayout_session = 6,
   };
   Action action = Action::drop_experts;
   int layer = -1;            // layer index (-1 for workspace row buffers)
@@ -39,6 +44,7 @@ struct MoveStep {
   uint64_t bytes = 0;        // bytes moved (0 when dropping an item with host copy) or workspace bytes
   bool has_host_copy = true; // true if a host copy exists (drop costs 0 transfer)
   bool ideal_pcie = false;   // true in Optimal plan when backend lacks runtime move primitive
+  int rows_cap_to = 0;       // relayout_session: target session rows cap (new max_pass_rows)
   bool operator==(const MoveStep&) const = default;
 };
 
