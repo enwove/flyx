@@ -27,6 +27,7 @@ Out split_out(const Launch& L, int rows, int K, bool q8 = false);
 Out split_out_slice(const Launch& L, int total_rows, int row_offset, int K, bool q8 = false);
 // Cached device hardware queries (single-GPU backend).
 int device_sm_count();
+size_t device_l2_cache_bytes();
 size_t device_max_smem_optin();
 // Pack float32 rows [rows][ldx] into contiguous bf16 rows [rows][K] (K even).
 void rows_to_bf16(const float* x, int ldx, int rows, int K, bf16* out, cudaStream_t st);

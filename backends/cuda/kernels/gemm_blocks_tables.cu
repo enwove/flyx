@@ -145,13 +145,19 @@ uint2 sign_bytes(uint32_t bits) {
   return s;
 }
 
-BlockTables build() {
+struct TableStorage {
+  BlockTables tables{};
+  size_t bytes = 0;
+};
+
+TableStorage build() {
   check_products();
   struct Free {
     void operator()(void* p) const { cudaFree(p); }
   };
   using Allocation = std::unique_ptr<void, Free>;
   std::vector<Allocation> allocations;
+  TableStorage storage;
   auto checked = [](cudaError_t rc, const char* operation) {
     if (rc == cudaSuccess) return;
     const std::string message = std::string("block tables: ") + operation + ": " + cudaGetErrorString(rc);
@@ -169,9 +175,10 @@ BlockTables build() {
     Allocation owner(ptr);
     checked(cudaMemcpy(ptr, values.data(), bytes, cudaMemcpyHostToDevice), "copying");
     allocations.push_back(std::move(owner));
+    storage.bytes += bytes;
     return static_cast<const T*>(ptr);
   };
-  BlockTables t{};
+  BlockTables& t = storage.tables;
   std::vector<uint32_t> s32;
   std::vector<uint16_t> s16;
   uint32_t hi[2], lo[2];
@@ -288,14 +295,22 @@ BlockTables build() {
   }
   t.twice_u6 = upload(tu), t.twice_s6 = upload(ts), t.parts_s6 = upload(parts6);
   for (auto& allocation : allocations) allocation.release();  // published together by block_tables()
-  return t;
+  return storage;
+}
+
+const TableStorage& table_storage() {
+  static const TableStorage storage = build();
+  return storage;
 }
 
 }  // namespace
 
 const BlockTables& block_tables() {
-  static const BlockTables t = build();
-  return t;
+  return table_storage().tables;
+}
+
+size_t block_table_device_bytes() {
+  return table_storage().bytes;
 }
 
 }  // namespace flyx::cuda
