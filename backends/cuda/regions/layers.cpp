@@ -3007,8 +3007,8 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   // mapped, cpu, hybrid) flows through ColdWorkExecutor::dispatch and refuses unsupported mechanics explicitly.
   auto run_gpu_moe = [&](const ColdWorkPlan& plan) {
     // Biases are indexed by experts, which the gathered copies' ids are not: such a layer reads its mapped pages
-    const bool gather = ps.round && R >= 1 && R <= rv.b.gather_rows && f.mapped && !f.act.bias && !f.down_b &&
-                        f.mapped->gather_for(R) && R * K <= E;
+    const bool gather = !ps.probe_routes && ps.round && R >= 1 && R <= rv.b.gather_rows && f.mapped &&
+                        !f.act.bias && !f.down_b && f.mapped->gather_for(R) && R * K <= E;
     ExpertMat staged;
     // which: 0 gate|up (or gate), 1 a separately stored up, 2 down.  Each gathers into the one scratch once the GEMM
     // before it is done with it (stream order).

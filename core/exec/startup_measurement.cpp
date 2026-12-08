@@ -2992,6 +2992,15 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
         if (!b.ok) {
           report->ok = false;
           report->missing_scopes.push_back(b.missing);
+          for (const auto& series : index) {
+            const plan::KernelScope measured{
+                series.kernel, series.dims, series.device, series.precision, series.cpu_threads};
+            if (series.batch != target_batch || !(measured == entry.scope)) continue;
+            for (const auto& sample : series.contradictions)
+              log::info("flyx: startup contradiction: %s rows %d (%g work, %g..%g ms) vs %d (%g work, %g..%g ms)",
+                        series.kernel.c_str(), sample.lo.rows, sample.lo.work, sample.lo.min_ms, sample.lo.max_ms,
+                        sample.hi.rows, sample.hi.work, sample.hi.min_ms, sample.hi.max_ms);
+          }
           report->refusal_reason =
               "startup measurement refused: physical contradiction invalidated scope: " + b.missing;
           return false;

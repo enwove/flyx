@@ -980,10 +980,11 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
     // A staged prompt copies each host plane into device slots once. Keep those same slots across the probe's
     // samples so the GPU stage measures the prompt's staged GEMMs. The plan bills the copies independently.
     const int* device_routes = nullptr;
-    if (req->bypass_cold_cpu == 1 && !is_round) {
+    const int probe_k = req->bypass_cold_cpu >= 10 ? req->bypass_cold_cpu - 10 : 0;
+    if (req->bypass_cold_cpu == 1 || probe_k > 0) {
       const auto* mf = std::get_if<MoeBlock>(&blk);
       if (mf && mf->mapped && mf->mapped->resident && mf->top_k > 0 && mf->n_experts > 0) {
-        if (R >= mf->mapped->stage_min_rows && m->offload) {
+        if (!is_round && probe_k == 0 && R >= mf->mapped->stage_min_rows && m->offload) {
           const auto plan = m->offload->cold_executor().plan_work({CpuWorkKind::cold_expert, mf, R, true});
           if (plan.supported && plan.read_mapped_pages && plan.stage_mapped_prefill &&
               mf->mapped->owner->hold_prefill(*mf, s.st)) {
@@ -993,8 +994,9 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
         std::vector<uint8_t> on_device(size_t(mf->n_experts));
         if (!held_probe.owner)
           CK(cudaMemcpy(on_device.data(), mf->mapped->resident, on_device.size(), cudaMemcpyDeviceToHost));
-        const std::vector<int> routes = probe_routes(on_device, R, mf->top_k, held_probe.owner != nullptr);
-        if (routes.empty()) {
+        const int top_k = probe_k > 0 ? std::min(probe_k, mf->top_k) : mf->top_k;
+        const std::vector<int> routes = probe_routes(on_device, R, top_k, held_probe.owner != nullptr);
+        if (routes.empty() && !is_round && probe_k == 0) {
           copy_err(out->error, "startup_measure_stages: no device-backed expert operands for the GPU probe");
           return 0;
         }
@@ -1102,7 +1104,7 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
         ps.sub = 0;
         ps.subs = 2;  // hold the view until the probe object releases it
       }
-      ps.moe_probe_k = (req->bypass_cold_cpu >= 10) ? (req->bypass_cold_cpu - 10) : 0;
+      ps.moe_probe_k = probe_k;
       ps.probe_routes = device_routes;
       if (with_probe) ps.stage_probe = {&StageCollector::on_enter, &collector};
 

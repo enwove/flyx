@@ -67,6 +67,20 @@ void refuses_nothing_on_the_device() {
   check(probe_routes({}, 4096, 8).empty(), "probe_routes({}, 4096, 8).empty()");
 }
 
+void decode_probe_routes_use_resident_experts_at_both_work_sizes() {
+  std::vector<uint8_t> on_device(128, 0);
+  std::fill(on_device.begin() + 64, on_device.end(), 1);
+  const auto smaller = probe_routes(on_device, 1, 2);
+  const auto full = probe_routes(on_device, 1, 8);
+  const auto wider = probe_routes(on_device, 2, 8);
+  check(smaller == std::vector<int>({64, 65}) && full.size() == 8 && wider.size() == 16,
+        "partial and full startup decode work use the requested pair counts");
+  check(std::equal(smaller.begin(), smaller.end(), full.begin()) &&
+            std::equal(full.begin(), full.end(), wider.begin()) &&
+            std::all_of(wider.begin(), wider.end(), [&](int e) { return e >= 64 && e < 128; }),
+        "larger decode samples extend the same resident-only route sequence");
+}
+
 void uses_device_staging_when_every_expert_is_cold() {
   const std::vector<uint8_t> cold(128, 0);
   for (int rows : {4096, 16384}) {
@@ -85,6 +99,7 @@ int main() {
   spreads_pairs_evenly();
   keeps_a_rows_experts_apart();
   refuses_nothing_on_the_device();
+  decode_probe_routes_use_resident_experts_at_both_work_sizes();
   uses_device_staging_when_every_expert_is_cold();
   return flyx::test::finish("probe_routes_test");
 }

@@ -1,9 +1,9 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The experts a startup probe of a mapped layer's MoE GEMMs routes its pairs to (startup_measure_stages with
-// bypass_cold_cpu 1: "GPU experts only").  The probe's rows are identical, so the router sends every pair to the same
-// top_k experts; where those are cold, the GEMMs read their pages over the host link, which measures a transfer, not
-// the kernel (the plan prices the transfer by its own stages).  These routes name only experts on the device and spread
-// the pairs over them as evenly as a prompt's routing does.  Host only (tests/backends/cuda/probe_routes_test.cpp).
+// bypass_cold_cpu 1 or a reduced top-k: "GPU experts only"). The probe's rows are identical, so the router sends
+// every pair to the same top_k experts. The GPU scope prices those GEMMs separately from host reads. These routes
+// name only device-backed experts and spread the pairs over them as evenly as a prompt's routing does.
+// Host only (tests/backends/cuda/probe_routes_test.cpp).
 #pragma once
 
 #include <cstddef>
