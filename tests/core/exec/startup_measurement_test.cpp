@@ -192,6 +192,14 @@ void test_scope_dedup_and_measurement() {
   check(scopes.kernels.size() == 3, "identical layers deduplicate KernelScopes");
   check(scopes.rows == std::vector<int>({1, 2, 4, 8}), "rows grid is powers of 2 up to w_max");
   check(scopes.transfer_bytes.size() == 3, "PCIe probe measures single expert, single layer, max batch");
+  auto verify_sizes = t_sizes;
+  verify_sizes.routed_expert_bytes = {1024.0 * 1024.0, 8.0 * 1024.0 * 1024.0, t_sizes.single_layer_bytes};
+  const auto verify_scopes =
+      exec::collect_scopes_to_measure(baked, cands, test_layer_work, 8, 512, {}, verify_sizes, r_sizes, true);
+  check(verify_scopes.transfer_bytes.size() == 5 &&
+            std::find(verify_scopes.transfer_bytes.begin(), verify_scopes.transfer_bytes.end(),
+                      8.0 * 1024.0 * 1024.0) != verify_scopes.transfer_bytes.end(),
+        "PCIe probes include the routed batch between measured layer sizes");
   check(scopes.residency_shrink_bytes.size() == 2 && scopes.residency_grow_bytes.size() == 2,
         "residency measures small and large shrink and grow");
 
@@ -237,6 +245,29 @@ void test_scope_dedup_and_measurement() {
         "small shrink residency bound succeeds");
   check(ts.residency_change_ms(plan::ResidencySeries::Direction::grow, r_sizes.large_grow_bytes).ok,
         "large grow residency bound succeeds");
+}
+
+void test_tiny_pinned_transfers_do_not_require_pageable_points() {
+  using Device = interfaces::WorkStage::Device;
+  exec::ScopesToMeasure scopes;
+  scopes.transfers = {{Device::pcie_h2d, plan::HostMemoryClass::pinned},
+                      {Device::pcie_h2d, plan::HostMemoryClass::pageable}};
+  scopes.transfer_bytes = {256, 4096, 65536};
+  scopes.pageable_transfer_minimum = 4096;
+  auto ops = make_healthy_ops(nullptr, nullptr, nullptr, nullptr);
+  const auto measure = ops.measure_pcie;
+  bool refused_tiny_pageable = false;
+  ops.measure_pcie = [&](auto device, auto lane, double bytes, int repeats) {
+    if (lane == plan::HostMemoryClass::pageable && bytes == 256) {
+      refused_tiny_pageable = true;
+      return exec::ProbePointResult{};
+    }
+    return measure(device, lane, bytes, repeats);
+  };
+  plan::SpeedTable speed;
+  exec::StartupMeasurementReport report;
+  check(exec::run_startup_measurement(scopes, ops, {}, &speed, &report) && !refused_tiny_pageable,
+        "absence of an unused pageable point does not refuse startup");
 }
 
 void test_persistence_and_incremental_reload() {
@@ -1614,6 +1645,7 @@ void test_remeasure_cold_start_work_contradiction() {
 }  // namespace
 
 int main() {
+  test_tiny_pinned_transfers_do_not_require_pageable_points();
   test_resident_experts_contribute_startup_work();
   test_scope_dedup_and_measurement();
   test_persistence_and_incremental_reload();

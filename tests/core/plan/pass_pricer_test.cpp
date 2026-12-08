@@ -2595,7 +2595,9 @@ void explicit_layer_major_prices_physical_subpasses() {
   check(plan::insert_measurement_series(measurements, compute, &reason), "explicit sub-pass compute points insert");
   auto state = baked(0, 0, 0);
   state.layer_static.front().stream_weight_bytes = 2 * mib;
-  auto work = [](int l, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+  std::vector<int> seen_contexts;
+  auto work = [&](int l, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+    seen_contexts.push_back(in.shape.context_pos);
     auto out = fake_dense(l, in);
     auto& gemm = out->stages.front();
     gemm.kernel = "subpass_gemm";
@@ -2624,6 +2626,15 @@ void explicit_layer_major_prices_physical_subpasses() {
           "explicit 32K prices per-sub-pass compute plus one 2 MiB upload at sub-pass width " +
           std::to_string(sub) + " (" + price.missing + ")");
   }
+  seen_contexts.clear();
+  shape.rows_per_pass = 16384;
+  shape.sub_rows = 4096;
+  const std::array<plan::PassShape, 2> passes{{{0, 16384, plan::WorkPhase::prefill},
+                                            {16384, 16384, plan::WorkPhase::prefill}}};
+  const auto price = pricer.passes_time(shape, passes);
+  check(price.ok && std::find(seen_contexts.begin(), seen_contexts.end(), 16384) != seen_contexts.end() &&
+                    std::find(seen_contexts.begin(), seen_contexts.end(), 28672) != seen_contexts.end(),
+        "the second outer pass retains its causal key position through the last 4K sub-pass");
 }
 
 int main() {

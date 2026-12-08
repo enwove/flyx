@@ -190,6 +190,7 @@ struct UnitTraceRecord {
   struct PricedPassBreakdown {
     int context_pos = 0;
     int rows = 0;
+    bool decode = false;
     double pass_ms = 0;
     double timeline_ms = 0;
     std::vector<PricedStageSum> stages;

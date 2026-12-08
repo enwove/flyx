@@ -230,8 +230,41 @@ bool Engine::end_planned_shape(Session& s, flyx_plan* handle, std::span<const pl
   std::vector<LayerShape> decode;
   for (const auto& layer : decode_layers) decode.push_back({layer.dense_on_device, layer.resident_experts});
   const auto& target = decode.empty() ? planned_shape_return_ : decode;
-  const bool restored = api_->request_boundary && api_->request_boundary(s.seq(), 2) == 0 &&
-      shape_executor().apply_residency(target, moved, err);
+  const auto executor = shape_executor();
+  auto apply = [&] {
+    if (handle || !decode.empty()) return executor.apply_residency(target, moved, err);
+    // A decode layout can be a VRAM-filling repartition. At the response boundary
+    // there is no prefill workspace left to make room for simultaneous old and new pages.
+    ResidencyFacts live;
+    if (!executor.residency_facts(&live, err)) return false;
+    if (!live.available || live.current.size() != target.size())
+      return executor.apply_residency(target, moved, err);
+    auto release = live.current;
+    bool grow = false;
+    for (size_t l = 0; l < release.size(); ++l) {
+      auto& before = release[l];
+      const auto& after = target[l];
+      if (before.dense_on_device != after.dense_on_device)
+        return executor.apply_residency(target, moved, err);
+      grow |= before.resident_experts < after.resident_experts;
+      before.resident_experts = std::min(before.resident_experts, after.resident_experts);
+    }
+    if (!grow || release == live.current) return executor.apply_residency(target, moved, err);
+    ShapeMoveReport evict;
+    if (!executor.apply_residency(release, &evict, err) || !executor.apply_residency(target, moved, err))
+      return false;
+    for (int kind = 0; kind < FLYX_WEIGHT_KINDS; ++kind) {
+      moved->to_host[kind].bytes += evict.to_host[kind].bytes;
+      moved->to_host[kind].backing_bytes += evict.to_host[kind].backing_bytes;
+      moved->to_host[kind].ms += evict.to_host[kind].ms;
+    }
+    moved->wall_ms += evict.wall_ms;
+    moved->call_ms += evict.call_ms;
+    moved->expert_layers_changed += evict.expert_layers_changed;
+    moved->moved |= evict.moved;
+    return true;
+  };
+  const bool restored = api_->request_boundary && api_->request_boundary(s.seq(), 2) == 0 && apply();
   if (decode.empty() || !restored) {
     planned_shape_return_.clear();
     planned_shape_owner_ = nullptr;

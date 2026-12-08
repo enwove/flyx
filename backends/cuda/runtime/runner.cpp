@@ -817,6 +817,7 @@ int set_expert_residency_layers(flyx_bmodel* m, const int32_t* experts_per_layer
   out->bytes = down.backing_bytes + up.backing_bytes;
   out->pages = uint32_t(out->bytes / vmm_granularity());
   out->ms = cost.ms;
+  out->host_materialize_ms = down.host_materialize_ms;
   return 0;
 }
 
@@ -2384,6 +2385,11 @@ int startup_measure_pass_work(flyx_bmodel* m, const flyx_startup_stage_req& req,
                               flyx_startup_clock_sample_fn record, void* clock_context) {
   out = {};
   return guarded([&] {
+    const auto host_embedding = [&](const EmbedBlock& embed) {
+      const auto* layers = m->offload ? m->offload->layers() : nullptr;
+      return embed.host || (layers && layers->host_resident(size_t(req.block_index)) &&
+                            !layers->wraps_node(size_t(req.block_index)));
+    };
     if (req.force_round == FLYX_STARTUP_PASS_PLACEMENT) {
       if (req.block_index < 0 || size_t(req.block_index) >= m->blocks.size())
         return fail("startup pass placement: missing embedding block");
@@ -2391,7 +2397,7 @@ int startup_measure_pass_work(flyx_bmodel* m, const flyx_startup_stage_req& req,
       if (!embed) return fail("startup pass placement: unexpected block kind");
       m->startup_cold_probes = true;
       out.ok = 1;
-      out.block_min_ms = embed->host ? 0 : 1;
+      out.block_min_ms = host_embedding(*embed) ? 0 : 1;
       out.block_max_ms = 1;
       return 0;
     }
@@ -2615,7 +2621,7 @@ int startup_measure_pass_work(flyx_bmodel* m, const flyx_startup_stage_req& req,
       RowBufs* buffers = embed && !round ? &prefill_rows : (req.rows > 1 ? &wide_round_rows : nullptr);
       pass.v = rows_of(s, buffers);
       pass.v.L.round_rows = round;
-      const bool host_embed = embed && std::get<EmbedBlock>(block).host;
+      const bool host_embed = embed && host_embedding(std::get<EmbedBlock>(block));
       set_gen(s, &sample);
       struct Markers {
         std::array<cudaEvent_t, 7> events{};

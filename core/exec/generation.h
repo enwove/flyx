@@ -106,6 +106,7 @@ struct GenerateRequest {
   // passes run at this width through the same forced-width path as --prefill-chunk (Engine::set_pass_rows via
   // plan_widths / plan_move), restored after so nothing leaks to the next request.
   int prefill_chunk_override = 0;
+  bool uniform_decode_experts = false;
   // Bench --prompts per-request prefix reuse (default true): false prefills from token 0, skipping prefix-cache
   // lookup/reuse for this request (Session::prepare with allow_reuse=false).
   bool prefix_reuse = true;

@@ -237,6 +237,7 @@ class SpecController {
   // Round i is a tree round, with a trunk or without one (such a round runs alone: launch_batch).
   bool is_tree(size_t round) const { return tree(round) || bare(round); }
   double retry_credit_ms() const { return retry_ms_; }  // diagnostic trace
+  static constexpr double retry_budget_fraction() { return kRetryShare; }
   int plain_results() const { return plain_seen_; }
 
  private:

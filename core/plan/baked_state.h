@@ -103,6 +103,7 @@ struct BakedState {
   // Scope of the loaded dense model's plain resident decode graph. Empty
   // unless the engine and probe agree on the graph's execution layout.
   std::optional<ResidentDecodeGraph> resident_decode_graph;
+  bool price_unseen_mapped_decode = false;  // exact mapped residency can vary between requests
   // Optional per open session, per-layer host-mirror flag and hosted copy byte
   // width per position (true ONLY for a session whose own layout maintains a
   // separate hosted KV copy on that layer; never broadcast from a batch-wide

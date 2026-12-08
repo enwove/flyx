@@ -133,7 +133,7 @@ public:
   // move); FLYX_ERR_OOM, the device short part way (the pages moved so far stand); 0 moved, *out what it moved.
   int set_resident(flyx_bmodel* model, int experts, flyx_residency_cost* out);
   bool allows_exact_moves() const;
-  int expert_move_room(uint64_t* bytes) const;
+  int expert_move_room(flyx_expert_move_room* room) const;
   void move_exact(flyx_bmodel* model, std::span<const std::pair<const MappedExpertPair*, int>> target,
                   flyx_layer_residency_cost& cost, std::span<const WeightPages::Change> dense,
                   std::span<WeightPages* const> dense_donors);
@@ -200,7 +200,7 @@ public:
   int hybrid_N() const { return hybrid_N_; }
   // Authoritative read-only per-layer observation helpers (ABI 90): read strictly from bound per-layer pages.
   int layer_resident_experts(const MappedExpertPair& layer) const;
-  int layer_device_page_bytes(const MappedExpertPair& layer, int count, uint64_t* out) const;
+  int layer_device_page_bytes(const MappedExpertPair& layer, int count, uint64_t* out, uint64_t* unbacked) const;
   int layer_prefill_copy_bytes(const MappedExpertPair& layer, int count, int32_t* min_rows, uint64_t bytes[3]) const;
   int layer_expert_host_copy(const MappedExpertPair& layer, int expert) const;
   int layer_router_hits(const MappedExpertPair& layer, uint64_t* out_distinct, uint64_t* out_rows,
@@ -361,6 +361,9 @@ private:
   bool profiles_enabled_ = false, learned_cache_ = false, has_prior_ = false, warm_start_ = false,
        user_started_ = false;
   mutable std::shared_mutex pages_mu_;  // shared across submission, exclusive across sync, remap and map publication
+  double donor_remap_ms_ = 0;
+  uint64_t donor_remap_bytes_ = 0;
+  uint32_t donor_samples_ = 0;
   mutable std::mutex mutex_;
   std::atomic<bool> deferred_host_maps_{false};
   std::mutex save_mu_;  // one profile merge at a time (save_profile); taken before mutex_, never while holding it

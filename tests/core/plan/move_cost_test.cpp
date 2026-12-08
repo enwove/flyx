@@ -597,6 +597,32 @@ void breakdown_experts_and_graph_capture() {
   check(!refusal.ok && refused.parts.empty(), "a refused list clears the breakdown");
 }
 
+void unbacked_expert_eviction_bills_device_to_host_once() {
+  constexpr uint64_t mib = 1 << 20;
+  plan::PlanFacts facts;
+  facts.speed_table = speed_with_residency();
+  install_pcie(facts.speed_table, interfaces::WorkStage::Device::pcie_d2h, plan::HostMemoryClass::pinned,
+               {{mib / 2, 1.0}, {mib, 2.0}});
+  facts.memory.layers.resize(1);
+  auto& layer = facts.memory.layers.front();
+  layer.expert_device_pages_by_count = {{0, 0}, {8, mib}, {16, 2 * mib}};
+  layer.unbacked_expert_bytes_by_count = {{0, 0}, {8, mib / 2}, {16, mib}};
+  facts.expert_donor_ms_per_byte = 0.25 / double(mib / 2);
+  const plan::TimeSource time(facts.speed_table, plan::BatchKind::single);
+  const plan::MoveCost moves(time);
+  const plan::MoveStep drop{plan::MoveStep::Action::drop_experts, 0, 16, 8, mib, false};
+  const auto placement = plan(8);
+  plan::MoveCostBreakdown parts;
+  const auto first = moves.price_move_list({{drop}}, facts, {}, &placement, false, false, nullptr, &parts);
+  const auto* d2h = find_part(parts, "experts", "drop", "pcie_d2h/pinned");
+  check(first.ok && near(first.ms, 1.75) && d2h && d2h->bytes == mib / 2,
+        "a partially unbacked suffix pays its exact copy, donor remap, and device remap");
+  layer.unbacked_expert_bytes_by_count.back().second = mib / 2;
+  const auto repeat = moves.price_move_list({{drop}}, facts, {}, &placement, false, false, nullptr, &parts);
+  check(repeat.ok && near(repeat.ms, 0.5) && !find_part(parts, "experts", "drop", "pcie_d2h/pinned"),
+        "the same mirrored suffix only pays device remap");
+}
+
 }  // namespace
 
 int main() {
@@ -610,5 +636,6 @@ int main() {
   breakdown_preopen_row_buffers_when_ideal_pcie();
   breakdown_dense_head_embed_moves();
   breakdown_experts_and_graph_capture();
+  unbacked_expert_eviction_bills_device_to_host_once();
   return flyx::test::finish("move_cost_test");
 }

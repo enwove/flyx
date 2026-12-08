@@ -984,6 +984,9 @@ struct Scheduler {
             sb.bound_from_samples = wb_is_bound ? std::move(wb_basis) : std::string("measured point");
             sb.scope = stage_scope_text(st, cpu_threads, w);
             sb.axis = w;
+            sb.device = st.device;
+            sb.bytes = st.bytes;
+            sb.flops = st.flops;
             stage_time_bounds.push_back(std::move(sb));
           }
           dur = measured_or_bound_ms;
@@ -1016,6 +1019,9 @@ struct Scheduler {
             sb.bound_from_samples = tb.is_bound ? std::move(tb.bound_from_samples) : std::string("measured point");
             sb.scope = stage_scope_text(st, cpu_threads, st.bytes);
             sb.axis = st.bytes;
+            sb.device = st.device;
+            sb.bytes = st.bytes;
+            sb.flops = st.flops;
             stage_time_bounds.push_back(std::move(sb));
           }
           dur = *t;
@@ -1239,6 +1245,20 @@ struct Scheduler {
           if (tb.has_series && tb.sample_count < 2) *has_estimates = true;
           dur = *t;
           st_noise = tb.noise_ms;
+        }
+        if (collect_bounds && dur > 0.0) {
+          StageTimeBound bound;
+          bound.stage_id = st.stage_id;
+          bound.layer_index = it.layer;
+          bound.kernel = st.kernel;
+          bound.work = w;
+          bound.bound_ms = dur;
+          bound.scope = stage_scope_text(st, cpu_threads, w);
+          bound.axis = w;
+          bound.device = st.device;
+          bound.bytes = st.bytes;
+          bound.flops = st.flops;
+          stage_time_bounds.push_back(std::move(bound));
         }
         total_noise_ms += st_noise;
         nom_dur[i] = dur;

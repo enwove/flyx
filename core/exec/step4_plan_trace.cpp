@@ -318,7 +318,11 @@ std::string format_unit_trace(const UnitTraceRecord& rec, const plan::PlanPrices
        << ",\"feasible_unpriced\":" << (c.feasible_unpriced ? "true" : "false")
        << ",\"pricing_method\":\"" << (c.measured_decode_graph ? "whole_graph" : "stage_sum") << '"'
        << ",\"lower_bound_ms\":" << c.lower_bound_ms
-       << ",\"total_ms\":" << c.total_ms;
+       << ",\"total_ms\":" << c.total_ms
+       << ",\"move_out_ms\":" << c.move_out_ms
+       << ",\"pass_ms\":" << c.pass_ms
+       << ",\"move_back_ms\":" << c.move_back_ms
+       << ",\"expected_decode_ms\":" << c.plan.expected_decode_ms;
     if (!c.missing.empty()) {
       os << ",\"missing\":";
       append_json_escaped(os, c.missing);
@@ -386,7 +390,8 @@ std::string format_unit_trace(const UnitTraceRecord& rec, const plan::PlanPrices
     for (size_t i = 0; i < rec.priced_pass_breakdowns.size(); ++i) {
       const auto& b = rec.priced_pass_breakdowns[i];
       if (i > 0) os << ',';
-      os << "{\"context_pos\":" << b.context_pos << ",\"rows\":" << b.rows << ",\"pass_ms\":" << b.pass_ms
+      os << "{\"context_pos\":" << b.context_pos << ",\"rows\":" << b.rows
+         << ",\"decode\":" << (b.decode ? "true" : "false") << ",\"pass_ms\":" << b.pass_ms
          << ",\"timeline_ms\":" << b.timeline_ms << ",\"stages\":[";
       for (size_t k = 0; k < b.stages.size(); ++k) {
         const auto& st = b.stages[k];

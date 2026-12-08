@@ -271,6 +271,7 @@ PricedTime MoveCost::price_move_list(const MoveList& moves, const PlanFacts& fac
   // The measured expert residency call batches its moves. Dense and ideal
   // PCIe moves use distinct transfers for the items in the move list.
   uint64_t expert_evict_bytes = 0;
+  uint64_t expert_unbacked_bytes = 0;
   uint64_t expert_reload_bytes = 0;
   uint64_t expert_evict_items = 0;
   uint64_t expert_reload_items = 0;
@@ -334,6 +335,10 @@ PricedTime MoveCost::price_move_list(const MoveList& moves, const PlanFacts& fac
                    (size_t(step.layer) < facts.memory.layers.size() &&
                     !facts.memory.layers[size_t(step.layer)].expert_device_pages_by_count.empty()))) {
           expert_evict_bytes += step.bytes;
+          if (destination_graph_plan && size_t(step.layer) < facts.memory.layers.size()) {
+            expert_unbacked_bytes += facts.memory.layers[size_t(step.layer)].expert_unbacked_move_bytes(
+                step.from_experts, step.to_experts);
+          }
           if (want_parts) {
             expert_evict_items += delta_experts(step);
             ++expert_evict_count;
@@ -403,6 +408,7 @@ PricedTime MoveCost::price_move_list(const MoveList& moves, const PlanFacts& fac
     }
   }
 
+  double expert_remap_ms = 0;
   if (expert_evict_bytes > 0) {
     const TransferBound shrink =
         time_->residency_change_ms(ResidencySeries::Direction::shrink, double(expert_evict_bytes));
@@ -411,12 +417,36 @@ PricedTime MoveCost::price_move_list(const MoveList& moves, const PlanFacts& fac
       return out;
     }
     total_ms += shrink.ms;
+    expert_remap_ms = shrink.ms;
     total_noise += shrink.noise_ms;
     proven = proven && (shrink.sample_count >= 2);
     if (want_parts) {
       // One batched call prices every expert drop of the list: the part is that one lookup.
       parts.add("experts", "drop", "residency_shrink", false, expert_evict_count, expert_evict_bytes,
                 expert_evict_items, shrink.ms, &shrink, double(expert_evict_bytes), "");
+    }
+  }
+  if (expert_unbacked_bytes > 0) {
+    const auto copy = time_->pcie_transfer_ms(interfaces::WorkStage::Device::pcie_d2h, HostMemoryClass::pinned,
+                                              double(expert_unbacked_bytes));
+    if (!copy.ok) {
+      out.missing = copy.missing;
+      return out;
+    }
+    // With no live donor timing yet, budget another unmap/map/access cycle on these same VMM pages.
+    const double donor_rate = facts.expert_donor_ms_per_byte > 0 ? facts.expert_donor_ms_per_byte
+                                                               : expert_remap_ms / double(expert_evict_bytes);
+    const double donor = donor_rate * double(expert_unbacked_bytes);
+    total_ms += copy.ms + donor;
+    total_noise += copy.noise_ms;
+    proven = proven && copy.sample_count >= 2;
+    if (want_parts) {
+      parts.add("experts", "drop", "pcie_d2h/pinned", false, expert_evict_count, expert_unbacked_bytes,
+                expert_evict_items, copy.ms, &copy, double(expert_unbacked_bytes), "");
+      if (donor > 0)
+        parts.add("experts", "drop", "pinned_donor_remap", false, expert_evict_count, expert_unbacked_bytes,
+                  expert_evict_items, donor, nullptr, double(expert_unbacked_bytes),
+                  facts.expert_donor_ms_per_byte > 0 ? "measured_per_byte" : "residency_remap_per_byte");
     }
   }
   if (expert_reload_bytes > 0) {

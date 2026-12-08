@@ -2023,7 +2023,7 @@ int opened_expert_split(flyx_bmodel* m, int32_t* out, uint32_t count) {
   return 0;
 }
 
-int expert_device_page_bytes(flyx_bmodel* m, int32_t layer, int32_t count, uint64_t* out) {
+int expert_device_page_bytes(flyx_bmodel* m, int32_t layer, int32_t count, uint64_t* out, uint64_t* unbacked) {
   if (!m || !out || device_lost() || !m->offload || !m->offload->maps_experts()) return 1;
   try {
     const auto layers = collect_target_layers(m);
@@ -2031,7 +2031,7 @@ int expert_device_page_bytes(flyx_bmodel* m, int32_t layer, int32_t count, uint6
     for (int block : layers[size_t(layer)]) {
       const auto* moe = std::get_if<MoeBlock>(&m->blocks[size_t(block)]);
       if (moe && moe->mapped)
-        return m->offload->mapped_experts().layer_device_page_bytes(*moe->mapped, count, out);
+        return m->offload->mapped_experts().layer_device_page_bytes(*moe->mapped, count, out, unbacked);
     }
     return 1;
   } catch (const std::exception& e) {
@@ -2225,11 +2225,11 @@ int layer_residency(flyx_bmodel* m, const flyx_layer_residency* target, uint32_t
   return fail_exception(e, "layer_residency: ");
 }
 
-static int expert_move_room(flyx_bmodel* m, uint64_t* bytes) {
-  if (!m || !bytes || device_lost()) return 1;
+static int expert_move_room(flyx_bmodel* m, flyx_expert_move_room* room) {
+  if (!m || !room || device_lost()) return 1;
   std::shared_lock lock(m->residency_mu);
   auto* offload = m->offload.get();
-  return offload && offload->maps_experts() ? offload->mapped_experts().expert_move_room(bytes) : 1;
+  return offload && offload->maps_experts() ? offload->mapped_experts().expert_move_room(room) : 1;
 }
 
 int measure_layer_move(flyx_bmodel* m, uint32_t layer, flyx_layer_residency_cost* cost) try {

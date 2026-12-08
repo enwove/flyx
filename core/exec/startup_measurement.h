@@ -163,6 +163,7 @@ struct ScopesToMeasure {
   std::vector<BranchPoint> branch_points;      // Section 5 switch / token_budget / L2-L3 cache edges
   std::vector<plan::TransferScope> transfers;  // PCIe h2d/d2h x pinned/pageable
   std::vector<double> transfer_bytes;   // real transfer sizes: single expert, single layer, max batch
+  double pageable_transfer_minimum = 0;  // sub-activation probes belong to the lane that actually uses them
   std::vector<double> residency_shrink_bytes;
   std::vector<double> residency_grow_bytes;
   bool measure_graph_capture = false;
@@ -179,6 +180,7 @@ struct TransferProbeSizes {
   double single_layer_bytes = 0;
   double max_batch_bytes = 0;
   double tiny_activation_bytes = 0;  // tiny activation message (e.g. 4 KiB) for alpha + B/beta intercept
+  std::vector<double> routed_expert_bytes;
 };
 
 struct ResidencyProbeSizes {

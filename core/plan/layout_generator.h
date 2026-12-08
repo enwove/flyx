@@ -136,5 +136,7 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
 // Add expert pages that fit in the live room of the opened decode layout.
 std::vector<LayerPlan> fill_decode_expert_room(const PlanFacts& facts, const OffloadPlan& opened,
                                                uint64_t device_room);
+std::vector<LayerPlan> uniform_decode_expert_layout(const PlanFacts& facts, const OffloadPlan& opened,
+                                                    uint64_t device_room);
 
 }  // namespace flyx::plan

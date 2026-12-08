@@ -1007,6 +1007,7 @@ bool Generation::step4_prepare_prefill_once(int align, const flyx_seq_limits& li
   }
   split_in.has_prefill_snapshot = (api_->prefill_snapshot != nullptr);
   split_in.expected_decode_tokens = req_.prefill_only ? 0 : std::max(0, g_.limit - n_ - 1);
+  split_in.uniform_decode_experts = req_.uniform_decode_experts;
 
   step4_prefill_trace_active_ = false;
   step4_prefill_trace_ = {};
@@ -1029,6 +1030,8 @@ bool Generation::step4_prepare_prefill_once(int align, const flyx_seq_limits& li
     }
     return fail(why, false);
   }
+  if (req_.uniform_decode_experts && res.picked.plan->decode_layers.empty())
+    return fail("new planner prefill could not price a uniform decode placement", false);
   if (trace_on) {
     step4_prefill_trace_active_ = true;
     step4_prefill_trace_.unit_id = unit_id;
@@ -1361,6 +1364,7 @@ void Generation::step4_flush_decode_cache() {
       step4_launched_trace_[i] = {};
     }
   }
+  e_->step4_flush_round_distribution();
   if (step4_decode_cache_.empty()) return;
   if (auto* tw = e_->plan_trace_writer(); tw && tw->enabled()) {
     for (const auto& entry : step4_decode_cache_) {
@@ -1379,7 +1383,6 @@ void Generation::step4_flush_decode_cache() {
     }
   }
   step4_decode_cache_.clear();
-  e_->step4_flush_round_distribution();
 }
 
 bool Generation::step4_pick_decode_plan(const RoundChoice& round, bool plain_decode_graph, plan::OffloadPlan* out_plan,

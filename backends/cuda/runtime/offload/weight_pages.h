@@ -7,6 +7,7 @@ namespace flyx::cuda {
 
 struct WeightPageTiming {
   double create = 0, release = 0, map = 0, unmap = 0, access = 0, copy = 0, sync = 0, wall = 0;
+  double donor_remap = 0, host_materialize = 0;
   size_t copied = 0, backing = 0, handles = 0;
   size_t pool_bytes = 0, pool_reclaimable_before = 0, pool_reclaimable_after = 0;
 };
@@ -51,6 +52,7 @@ class WeightPages {
   std::span<const Chunk> chunks() const { return chunks_; }
   size_t bytes() const { return bytes_; }
   size_t pinned_bytes() const;
+  size_t unbacked_prefix_bytes(size_t prefix) const;
   size_t reclaimable_pinned_bytes() const;
   // Cache this resident chunk at load. Every serving-time demotion requires room
   // for a canonical copy; a resident chunk with a cache needs no D2H transfer.

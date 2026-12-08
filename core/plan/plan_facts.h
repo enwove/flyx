@@ -56,6 +56,15 @@ struct PlanLayerMemory {
   int qsa_sparse_positions = 0;       // > 0: sparse QSA kept positions per row
   double embed_row_bytes = 0.0;       // bytes read per row when embed is on host
   std::vector<std::pair<int, uint64_t>> expert_device_pages_by_count;  // cumulative movable device bytes at each count
+  std::vector<std::pair<int, uint64_t>> unbacked_expert_bytes_by_count;
+  uint64_t expert_unbacked_move_bytes(int from, int to) const {
+    uint64_t high = 0, low = 0;
+    for (const auto& [count, bytes] : unbacked_expert_bytes_by_count) {
+      if (count == from) high = bytes;
+      if (count == to) low = bytes;
+    }
+    return high - std::min(high, low);
+  }
   int previous_expert_count(int count) const {
     if (expert_device_pages_by_count.empty()) return (count - 1) / std::max(1, expert_move_granularity) *
                                                     std::max(1, expert_move_granularity);
@@ -191,6 +200,8 @@ struct PlanFacts {
   std::vector<DecodeRoundMixEntry> decode_round_mix;
   std::vector<DecodeRoundMeasurement> decode_round_measurements;
   uint64_t decode_round_mix_version = 1;
+  std::optional<double> decode_retry_budget_fraction;
+  double expert_donor_ms_per_byte = 0;
 
   // Pricing context (model work formulas & runtime dtypes/split rules).
   PassDtypes dtypes;
@@ -213,6 +224,23 @@ struct PlanFacts {
   int forced_width = 0;
   int forced_resident_layers = -1;
 };
+
+// A drafter can serve wide verification even if the current placement has
+// only served plain rounds. Until it produces observations, reserve one
+// accepted token for a full-cap verify round without assuming acceptance.
+inline bool has_measured_verify_rounds(const PlanFacts& facts) {
+  return std::any_of(facts.decode_round_mix.begin(), facts.decode_round_mix.end(), [](const auto& entry) {
+        return entry.round_width > 1 && entry.rounds > 0;
+  });
+}
+
+inline std::vector<DecodeRoundMixEntry> decode_rounds(const PlanFacts& facts) {
+  auto mix = facts.decode_round_mix;
+  const int width = std::max(1, facts.memory.decode_draft_cap_rows);
+  if (width > 1 && !has_measured_verify_rounds(facts)) return {{width, 1, 1}};
+  if (mix.empty()) mix.push_back({1, 1, 1});
+  return mix;
+}
 
 // What is in place now (Section 2): current residency S, open sessions' KV,
 // captured graphs, and target next-unit state N.

@@ -145,7 +145,7 @@ ColdPathEval evaluate_layer_cold_path(const PlanFacts& facts, int layer, const P
       }
       double total = 0.0;
       for (const auto& run : split.runs) {
-        const double pass_prob = std::min(1.0, double(run.width) * hit_rate);
+        const double pass_prob = decode_distinct_probability(run.width, hit_rate);
         total += double(run.count) * pass_prob * tb.ms;
       }
       return total;
@@ -177,7 +177,7 @@ ColdPathEval evaluate_layer_cold_path(const PlanFacts& facts, int layer, const P
         if (!tb.ok) return total;
         double pcie_total = 0.0;
         for (const auto& run : split.runs) {
-          const double pass_prob = std::min(1.0, double(run.width) * hit_rate);
+          const double pass_prob = decode_distinct_probability(run.width, hit_rate);
           pcie_total += double(run.count) * pass_prob * tb.ms;
         }
         return std::min(total, pcie_total);
@@ -469,8 +469,8 @@ MoveList build_moves_before(const std::vector<LayerResidency>& from_S, const std
     const auto s = s_at(l);
     if (s.resident_experts > to_L[l].resident_experts) {
       const bool ideal = mark_ideal_pcie && !backend_can_move_at_runtime(facts.abilities, lm.kind, true);
-      out.steps.push_back(MoveStep{MoveStep::Action::drop_experts, int(l), to_L[l].resident_experts,
-                                   s.resident_experts, lm.expert_move_bytes(s.resident_experts, to_L[l].resident_experts),
+      out.steps.push_back(MoveStep{MoveStep::Action::drop_experts, int(l), s.resident_experts,
+                                   to_L[l].resident_experts, lm.expert_move_bytes(s.resident_experts, to_L[l].resident_experts),
                                    lm.expert_has_host_copy,
                                    ideal});
     }
@@ -542,8 +542,8 @@ MoveList build_moves_after(const std::vector<LayerPlan>& from_L, const std::vect
     const auto dst = n_at(l);
     if (from_L[l].resident_experts > dst.resident_experts) {
       const bool ideal = mark_ideal_pcie && !backend_can_move_at_runtime(facts.abilities, lm.kind, true);
-      out.steps.push_back(MoveStep{MoveStep::Action::drop_experts, int(l), dst.resident_experts,
-                                   from_L[l].resident_experts,
+      out.steps.push_back(MoveStep{MoveStep::Action::drop_experts, int(l), from_L[l].resident_experts,
+                                   dst.resident_experts,
                                    lm.expert_move_bytes(from_L[l].resident_experts, dst.resident_experts),
                                    lm.expert_has_host_copy, ideal});
     }
@@ -1214,9 +1214,8 @@ std::vector<LayerPlan> fill_decode_expert_room(const PlanFacts& facts, const Off
   auto layers = opened.layers;
   if (!facts.abilities.move_experts_at_runtime || !facts.abilities.per_layer_expert_counts ||
       memory.size() != layers.size()) return layers;
-  const auto& mix = facts.decode_round_mix;
+  const auto mix = decode_rounds(facts);
   CompressedSplit rounds;
-  if (mix.empty()) rounds.runs.push_back({0, 1, 1, 0, WorkPhase::decode, true, {}});
   for (const auto& entry : mix)
     rounds.runs.push_back({0, entry.round_width, int(std::min<uint64_t>(entry.rounds, std::numeric_limits<int>::max())), 0,
                            WorkPhase::decode, true, {}});
@@ -1262,6 +1261,48 @@ std::vector<LayerPlan> fill_decode_expert_room(const PlanFacts& facts, const Off
   return layers;
 }
 
+std::vector<LayerPlan> uniform_decode_expert_layout(const PlanFacts& facts, const OffloadPlan& opened,
+                                                    uint64_t device_room) {
+  const auto& memory = facts.memory.layers;
+  if (!facts.abilities.move_experts_at_runtime || !facts.abilities.per_layer_expert_counts ||
+      memory.size() != opened.layers.size()) return {};
+  std::vector<size_t> owners;
+  int top = 0;
+  for (size_t l = 0; l < memory.size(); ++l) {
+    const auto& layer = memory[l];
+    if (!layer.experts_movable || layer.shared_residency_layer >= 0 || layer.expert_device_pages_by_count.size() < 2)
+      continue;
+    owners.push_back(l);
+    top = std::max(top, layer.experts);
+    device_room += layer.expert_move_bytes(0, opened.layers[l].resident_experts);
+  }
+  if (owners.empty()) return {};
+  auto layers = opened.layers;
+  for (int target = top; target >= 0; --target) {
+    uint64_t remaining = device_room;
+    bool fits = true;
+    for (size_t l : owners) {
+      const auto& layer = memory[l];
+      const auto& caps = layer.expert_device_pages_by_count;
+      const auto next = std::upper_bound(caps.begin(), caps.end(), target,
+                                         [](int value, const auto& point) { return value < point.first; });
+      if (next == caps.begin() || std::prev(next)->second > remaining) {
+        fits = false;
+        break;
+      }
+      const auto& [count, bytes] = *std::prev(next);
+      remaining -= bytes;
+      layers[l].resident_experts = count;
+    }
+    if (!fits) continue;
+    for (size_t l = 0; l < memory.size(); ++l)
+      if (memory[l].shared_residency_layer >= 0)
+        layers[l].resident_experts = layers[size_t(memory[l].shared_residency_layer)].resident_experts;
+    return layers;
+  }
+  return {};
+}
+
 std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutReport* report) {
   DecodeLayoutReport local;
   auto fail = [&](const std::string& reason, const std::string& scope = "") -> std::vector<LayerResidency> {
@@ -1278,12 +1319,8 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
     return fail("decode_layout requires non-empty PlanMemoryFacts.layers");
   }
 
-  // Build effective decode round mix (first load -> plain decode: 1 row, 1 token per round).
-  std::vector<DecodeRoundMixEntry> mix = facts.decode_round_mix;
-  if (mix.empty()) {
-    mix.push_back(DecodeRoundMixEntry{1, 1, 1});
-    local.used_plain_decode_prior = true;
-  }
+  const auto mix = decode_rounds(facts);
+  local.used_plain_decode_prior = facts.decode_round_mix.empty() && facts.memory.decode_draft_cap_rows <= 1;
 
   int w_max = std::max({1, facts.memory.decode_draft_cap_rows, facts.memory.reserve_pass_rows});
   double total_tokens = 0.0;
@@ -1443,7 +1480,7 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
           if (chunk_ms < 0.0) return fail("unmeasured scope in decode_layout: " + miss, miss);
           const double hit = layer_expert_hit_rate(facts, l, lm);
           for (const auto& rm : mix) {
-            const double p_round = std::min(1.0, double(rm.round_width) * hit);
+            const double p_round = decode_distinct_probability(rm.round_width, hit);
             sum_ms += double(rm.rounds) * p_round * chunk_ms;
           }
         }
@@ -1482,7 +1519,7 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
         double sum_ms = 0.0;
         for (const double hit : hits) {
           for (const auto& rm : mix) {
-            const double p_round = std::min(1.0, double(rm.round_width) * hit);
+            const double p_round = decode_distinct_probability(rm.round_width, hit);
             sum_ms += double(rm.rounds) * p_round * chunk_ms;
           }
         }

@@ -631,8 +631,9 @@ std::optional<PlanPrices> build_request_prefill_prices(const PlanPrices& base, c
     return bill;
   };
   const int context_end = int(session_kv.get(key.session).filled) + key.rows;
-  const std::vector<DecodeRoundMixEntry> plain_rounds{{1, 1, 1}};
-  const auto& mix = facts.decode_round_mix.empty() ? plain_rounds : facts.decode_round_mix;
+  const auto mix = decode_rounds(facts);
+  const bool bootstrap_verify = facts.decode_retry_budget_fraction.has_value() &&
+      facts.memory.decode_draft_cap_rows > 1 && !has_measured_verify_rounds(facts);
   std::vector<std::pair<std::vector<LayerPlan>, std::optional<double>>> decode_prices;
   auto decode_time = [&](const OffloadPlan& placement) -> std::optional<double> {
     if (split.expected_decode_tokens <= 0) return 0.0;
@@ -642,25 +643,39 @@ std::optional<PlanPrices> build_request_prefill_prices(const PlanPrices& base, c
     OffloadPlan round;
     round.layers = placement.layers;
     const auto bill = traffic(round);
+    auto round_time = [&](int width) -> std::optional<double> {
+      const auto measured = std::find_if(facts.decode_round_measurements.begin(), facts.decode_round_measurements.end(),
+          [&](const DecodeRoundMeasurement& m) {
+            return m.samples >= 2 && m.round_width == width && m.highest_context >= context_end &&
+                   m.layers == placement.layers;
+          });
+      if (measured != facts.decode_round_measurements.end()) return measured->max_ms;
+      const PassShape pass{context_end, width, WorkPhase::decode};
+      round.rows_per_pass = width;
+      const auto price = pricer.pass_time(round, pass, nullptr, &bill);
+      if (!price.ok || !price.proven) return std::nullopt;
+      return price.ms;
+    };
+    if (bootstrap_verify) {
+      const auto plain = round_time(1);
+      const auto verify = round_time(facts.memory.decode_draft_cap_rows);
+      if (!plain || !verify || !(*verify > 0)) return result;
+      // Until a drafter has acceptance evidence, budget one initial trial,
+      // one accepted token per verify, and the controller's plain-time credit
+      // for retry rounds. Every trial pays its measured multi-row stage price.
+      const double tokens = split.expected_decode_tokens;
+      const double paid_retries = std::floor((tokens - 1) * *plain * *facts.decode_retry_budget_fraction / *verify);
+      const double drafted = std::clamp(1.0 + paid_retries, 1.0, tokens);
+      result = (tokens - drafted) * *plain + drafted * *verify;
+      return result;
+    }
     double time = 0;
     uint64_t accepted = 0;
     for (const auto& entry : mix) {
       if (entry.round_width <= 0 || !entry.accepted_tokens) continue;
-      const auto measured = std::find_if(facts.decode_round_measurements.begin(), facts.decode_round_measurements.end(),
-          [&](const DecodeRoundMeasurement& m) {
-            return m.samples >= 2 && m.round_width == entry.round_width && m.highest_context >= context_end &&
-                   m.layers == placement.layers;
-          });
-      if (measured != facts.decode_round_measurements.end()) {
-        time += measured->max_ms * double(entry.rounds);
-        accepted += entry.accepted_tokens;
-        continue;
-      }
-      const PassShape pass{context_end, entry.round_width, WorkPhase::decode};
-      round.rows_per_pass = entry.round_width;
-      const auto price = pricer.pass_time(round, pass, nullptr, &bill);
-      if (!price.ok || !price.proven) return result;
-      time += price.ms * double(entry.rounds);
+      const auto delay = round_time(entry.round_width);
+      if (!delay) return result;
+      time += *delay * double(entry.rounds);
       accepted += entry.accepted_tokens;
     }
     if (accepted) result = time * split.expected_decode_tokens / double(accepted);
@@ -670,8 +685,16 @@ std::optional<PlanPrices> build_request_prefill_prices(const PlanPrices& base, c
   auto filled = opened;
   if (split.expected_decode_tokens > 0) filled.layers = fill_decode_expert_room(facts, opened, device_room);
   const auto filled_decode = filled.layers != opened.layers ? decode_time(filled) : std::nullopt;
-  std::vector<OffloadPlan> plans = base.candidates;
-  std::vector<PlanTrafficOverlay> overlays = base.overlays;
+  auto uniform = opened;
+  if (split.expected_decode_tokens > 0) uniform.layers = uniform_decode_expert_layout(facts, opened, device_room);
+  const auto uniform_decode = !uniform.layers.empty() && (split.uniform_decode_experts ||
+      (uniform.layers != filled.layers && uniform.layers != opened.layers)) ? decode_time(uniform) : std::nullopt;
+  std::vector<OffloadPlan> plans;
+  std::vector<PlanTrafficOverlay> overlays;
+  if (!split.uniform_decode_experts) {
+    plans = base.candidates;
+    overlays = base.overlays;
+  }
   overlays.resize(plans.size());
   for (size_t i = 0; i < plans.size(); ++i) {
     overlays[i].use_baked_move_bill = true;
@@ -691,7 +714,7 @@ std::optional<PlanPrices> build_request_prefill_prices(const PlanPrices& base, c
     bill.return_fence_bytes = bill.evict_bytes;
     bill.invalidates_graph = bill.return_invalidates_graph = false;
     if (prefill.sub_rows && split.expected_decode_tokens > 0 && home_decode &&
-        (prefill.layers != opened.layers || filled_decode)) {
+        (prefill.layers != opened.layers || filled_decode || uniform_decode)) {
       auto to_residency = [](const std::vector<LayerPlan>& layers) {
         std::vector<LayerResidency> result;
         for (const auto& layer : layers) result.push_back({layer.dense_on_device, layer.resident_experts, 0});
@@ -711,6 +734,8 @@ std::optional<PlanPrices> build_request_prefill_prices(const PlanPrices& base, c
         plans.push_back(std::move(offer));
         overlays.push_back(bill);
       };
+      if (uniform_decode) offer_decode(uniform, *uniform_decode);
+      if (split.uniform_decode_experts) continue;
       if (filled_decode) offer_decode(filled, *filled_decode);
       if (const auto stay = prefill.layers != opened.layers ? decode_time(prefill) : std::nullopt) {
         offer_decode(prefill, *stay);
@@ -747,6 +772,7 @@ std::optional<PlanPrices> build_request_prefill_prices(const PlanPrices& base, c
           if (const auto time = decode_time(partial)) offer_decode(partial, *time);
       }
     }
+    if (split.uniform_decode_experts) continue;
     if (home_decode) prefill.expected_decode_ms = *home_decode;
     plans.push_back(std::move(prefill));
     overlays.push_back(std::move(bill));

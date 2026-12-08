@@ -56,7 +56,9 @@ enum class ColdExpertAccessMode {
 enum class BytesCountedBy { backend_formula = 0, measurement = 1, estimate = 2,
                               // A proven conservative upper bound (the section-6 physical expert/QSA
                               // bound or a two-rule series bound): prices AND authorizes execution.
-                              bound = 3 };
+                              bound = 3,
+                              // Expectation for latency only. Capacity still uses the physical bound.
+                              routing_expectation = 4 };
 
 // Routing statistics: the rows each expert of each layer serves in one pass.
 // Separate from SpeedTable (it is not a time): sampled from router output,
@@ -130,6 +132,9 @@ struct LayerDims {
   // dtypes and byte counts (including scale tensors and adapters). A model
   // providing this identity must keep these measurements in its model cache.
   int weight_storage_block = -1;
+  int residual_bank_depth = 0;
+  int loop_bank_depth = 0;
+  int loop_rank = 0;
   bool operator==(const LayerDims&) const = default;  // exact struct equality for KernelScope (Fix 1)
 };
 

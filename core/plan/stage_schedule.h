@@ -33,6 +33,9 @@ struct StageTimeBound {
   // value beside the series it read.
   std::string scope;
   double axis = 0;
+  interfaces::WorkStage::Device device = interfaces::WorkStage::Device::gpu;
+  double bytes = 0;
+  double flops = 0;
   bool operator==(const StageTimeBound&) const = default;
 };
 

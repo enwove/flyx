@@ -53,6 +53,7 @@ struct Request {
   // forced-width path as --prefill-chunk (Engine::set_pass_rows / plan_widths), never a second mechanism; the
   // engine restores the load's width after the request so no state leaks to the next one.
   int prefill_chunk_override = 0;
+  bool uniform_decode_experts = false;
   // Bench --prompts per-request prefix reuse (default true): false prefills from token 0, skipping prefix-cache
   // lookup/reuse (live state, checkpoints, stored snapshots, replay_head) for this request.
   bool prefix_reuse = true;

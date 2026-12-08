@@ -125,11 +125,21 @@ int startup_representative_block(const flyx_model_desc& mdesc, const plan::Kerne
             return int(bi);
           }
         } else if (!want_qsa && (d.n_heads <= 0 || b.rel_attn.n_heads == d.n_heads) &&
-                   b.rel_attn.window == d.sliding_window) {
+                   b.rel_attn.window == d.sliding_window && b.rel_attn.loop_rank == d.loop_rank) {
           return int(bi);
         }
       } else if (k.rfind("cuda_moe_", 0) == 0 && b.kind == FLYX_BLOCK_MOE) {
-        if (b.moe.n_experts == d.n_experts && b.moe.inter == d.expert_inter) return int(bi);
+        if (b.moe.n_experts != d.n_experts || b.moe.inter != d.expert_inter || b.moe.loop_rank != d.loop_rank)
+          continue;
+        if (d.moe_expert_one_bytes >= 0) {
+          auto bytes = [&](int weight) {
+            return weight >= 0 && weight < mdesc.n_weights && mdesc.weights[weight].t
+                ? double(mdesc.weights[weight].t->nbytes) : 0.0;
+          };
+          const double gate_up = b.moe.gate_up >= 0 ? bytes(b.moe.gate_up) : bytes(b.moe.gate) + bytes(b.moe.up);
+          if ((gate_up + bytes(b.moe.down)) / b.moe.n_experts != d.moe_expert_one_bytes) continue;
+        }
+        return int(bi);
       } else if (k == "cuda_ffn" && b.kind == FLYX_BLOCK_MLP) {
         if (b.mlp.inter == d.inter) return int(bi);
       } else if (k.rfind("cuda_hc_", 0) == 0 && b.kind == FLYX_BLOCK_HC) {
@@ -7472,9 +7482,27 @@ exec::PlanPricesManager::PickUnitResult Engine::pick_step4_unit_plan(const plan:
   if (split_input && loans) {
     if (const auto host = new_planner_live_available(new_planner_.has_device_budget))
       prefill_split.pinned_move_room = host->pinned_host_budget;
-    uint64_t pool_room = 0;
-    if (api_->expert_move_room && api_->expert_move_room(bm_, &pool_room) == 0)
-      prefill_split.pinned_expert_move_room = pool_room;
+    flyx_expert_move_room pool{};
+    if (api_->expert_move_room && api_->expert_move_room(bm_, &pool) == 0) {
+      prefill_split.pinned_expert_move_room = pool.bytes;
+      if (!exact_width_facts) exact_width_facts = *loans;
+      exact_width_facts->expert_donor_ms_per_byte = pool.donor_ms_per_byte;
+      auto& layers = exact_width_facts->memory.layers;
+      if (api_->expert_device_page_bytes) {
+        for (size_t l = 1; l + 1 < layers.size(); ++l) {
+          auto& layer = layers[l];
+          if (layer.shared_residency_layer >= 0) continue;
+          for (const auto& [count, bytes] : layer.expert_device_pages_by_count) {
+            uint64_t device = 0, unbacked = 0;
+            if (api_->expert_device_page_bytes(bm_, int32_t(l - 1), count, &device, &unbacked) == 0 && device == bytes)
+              layer.unbacked_expert_bytes_by_count.emplace_back(count, unbacked);
+          }
+          if (layer.unbacked_expert_bytes_by_count.size() != layer.expert_device_pages_by_count.size())
+            layer.unbacked_expert_bytes_by_count.clear();
+        }
+      }
+      loans = &*exact_width_facts;
+    }
   }
   // Temporary placement changes shared weights. Only the backend can certify that no other open request reads them.
   const bool can_change_residency = loans && prefill_seq && api_->request_boundary &&
@@ -7686,44 +7714,49 @@ void Engine::step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult
       }
     }
   };
-  // Replay the same dependencies for diagnostics, preserving transfer stages with no kernel name.
-  auto populate_prefill_breakdown = [&](const plan::PassShape& ps, double pass_ms) {
-    if (!res.prices->lookup_pricer.has_value() || ps.phase == plan::WorkPhase::decode || ps.rows <= 16) return;
-    const auto& pricer = *res.prices->lookup_pricer;
-    std::vector<interfaces::LayerWork> layers;
-    if (!pricer.build_single_pass_work(rec.chosen_plan, ps, qc, layers)) return;
+  // Replay the executed sub-passes and their scheduler for diagnostics.
+  auto populate_breakdown = [&](const plan::OffloadPlan& placement, const plan::PassShape& ps,
+                                const plan::PlanTrafficOverlay* quote, double pass_ms) {
+    if (!res.prices->lookup_pricer) return;
+    std::vector<plan::StageTimeBound> bounds;
+    const auto price = res.prices->lookup_pricer->pass_time(placement, ps, &bounds, quote);
+    if (!price.ok) return;
     exec::UnitTraceRecord::PricedPassBreakdown bd;
     bd.context_pos = ps.context_pos;
     bd.rows = ps.rows;
+    bd.decode = ps.phase == plan::WorkPhase::decode;
     bd.pass_ms = pass_ms;
-    const std::vector<plan::ChunkView> chunks{{ps.context_pos, ps.context_pos + ps.rows, ps.rows, &layers, 0, ps.group_id}};
-    const auto& time = pricer.time_source();
-    const auto timeline = plan::price_chunks(chunks, rec.chosen_plan, pricer.buffer_count(), pricer.filtered_speed(),
-                                              time.index(), nullptr, ps.phase, "unit", "unit",
-                                              pricer.baked().cpu_threads, nullptr, &time, nullptr, false, nullptr, true);
-    if (!timeline.ok) return;
-    bd.timeline_ms = timeline.ms;
-    for (const auto& event : timeline.events) {
-      if (event.layer < 0 || size_t(event.layer) >= layers.size()) continue;
-      const auto& work = layers[size_t(event.layer)].stages;
-      if (event.stage_idx < 0 || size_t(event.stage_idx) >= work.size()) continue;
-      const auto& stage = work[size_t(event.stage_idx)];
+    bd.timeline_ms = price.ms;
+    for (const auto& bound : bounds) {
+      const int device = int(bound.device);
       auto it = std::find_if(bd.stages.begin(), bd.stages.end(), [&](const auto& sum) {
-        return sum.stage_id == stage.stage_id && sum.kernel == stage.kernel && sum.device == int(stage.device);
+        return sum.stage_id == bound.stage_id && sum.kernel == bound.kernel && sum.device == device;
       });
-      if (it == bd.stages.end()) {
-        bd.stages.push_back({stage.stage_id, stage.kernel, int(stage.device)});
-        it = bd.stages.end() - 1;
-      }
-      const double ms = event.end_ms - event.start_ms;
+      if (it == bd.stages.end()) it = bd.stages.insert(bd.stages.end(), {bound.stage_id, bound.kernel, device});
       ++it->calls;
-      it->ms += ms;
-      it->bytes += event.bytes;
-      it->flops += stage.flops;
-      if (event.is_exposed_transfer) it->exposed_transfer_ms += ms;
+      it->ms += bound.bound_ms;
+      it->bytes += bound.bytes;
+      it->flops += bound.flops;
     }
     rec.priced_pass_breakdowns.push_back(std::move(bd));
   };
+  if (effective_split.expected_decode_tokens > 0 && key.kind == plan::BatchKind::single) {
+    plan::OffloadPlan decode;
+    decode.rows_per_pass = 1;
+    decode.layers = rec.chosen_plan.decode_layers;
+    if (decode.layers.empty()) {
+      for (const auto& layer : res.prices->baked.residency)
+        decode.layers.push_back({layer.dense_on_device, layer.resident_experts, plan::plan_cold_path(rec.chosen_plan)});
+    }
+    if (decode.layers.size() == rec.chosen_plan.layers.size()) {
+      plan::PlanTrafficOverlay bill = qc ? *qc : plan::PlanTrafficOverlay{};
+      for (auto& layer : bill.layer_overlays)
+        layer.resident_experts = decode.layers[size_t(layer.layer)].resident_experts;
+      const int context_end = int(session_kv.get(key.session).filled) + key.rows;
+      const plan::PassShape ps{context_end, 1, plan::WorkPhase::decode};
+      populate_breakdown(decode, ps, &bill, rec.chosen_plan.expected_decode_ms);
+    }
+  }
   const auto graph = std::find_if(scratch.evaluated.begin(), scratch.evaluated.end(), [&](const auto& ev) {
     return ev.candidate_index == scratch.picked_candidate_index && ev.measured_decode_graph;
   });
@@ -7742,7 +7775,8 @@ void Engine::step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult
     ps.group_id = run.group_id;
     ps.emit_head = true;
     populate_decode_boundary_stages(ps, rec.priced_pass_ms);
-    populate_prefill_breakdown(ps, rec.priced_pass_ms);
+    if (ps.phase == plan::WorkPhase::decode || ps.rows > 16)
+      populate_breakdown(rec.chosen_plan, ps, qc, rec.priced_pass_ms);
   } else if (res.prices->lookup_pricer.has_value() && !rec.split_runs.empty()) {
     constexpr size_t kMaxTracedPasses = 512;
     for (const auto& run : rec.split_runs) {
@@ -7756,9 +7790,9 @@ void Engine::step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult
         const auto pt = res.prices->lookup_pricer->pass_time(rec.chosen_plan, ps, nullptr, qc);
         rec.priced_pass_ms_list.push_back(pt.ok ? pt.ms : 0.0);
         if (pt.ok) populate_decode_boundary_stages(ps, pt.ms);
-        if (pt.ok && (rec.priced_pass_ms_list.size() == 1 ||
-                      (&run == &rec.split_runs.back() && k + 1 == run.count && k > 0)))
-          populate_prefill_breakdown(ps, pt.ms);
+        if (pt.ok && ps.phase != plan::WorkPhase::decode && ps.rows > 16 &&
+            (rec.priced_pass_ms_list.size() == 1 || (&run == &rec.split_runs.back() && k + 1 == run.count)))
+          populate_breakdown(rec.chosen_plan, ps, qc, pt.ms);
       }
     }
   }
@@ -11897,7 +11931,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       auto& bytes = layer.expert_device_pages_by_count;
       for (int count = 0; count <= layer.experts; ++count) {
         uint64_t device_bytes = 0;
-        if (api_->expert_device_page_bytes(bm_, int32_t(l), count, &device_bytes) == 0)
+        if (api_->expert_device_page_bytes(bm_, int32_t(l), count, &device_bytes, nullptr) == 0)
           bytes.emplace_back(count, device_bytes);
       }
       new_planner_.layer_meta[l].expert_pages_movable =
@@ -11954,6 +11988,13 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     runtime_baked.split_rules.align = std::max(1, prefill_align_);
     runtime_baked.split_rules.base_chunk = prefill_base();
     runtime_baked.layer_static = req.layer_static;
+    // Window caches occupy fixed device state. The tiered-layout quote's zero for a
+    // window marks no tiered allocation, so its logical key range is still device-local.
+    for (size_t l = 0; l < runtime_baked.residency.size() && l < runtime_baked.layer_static.size(); ++l) {
+      if (runtime_baked.layer_static[l].sliding_window <= 0) continue;
+      runtime_baked.residency[l].kv_device_positions = loaded_layout.max_ctx;
+      for (auto& kv : runtime_baked.session_kv_layouts) kv[l] = loaded_layout.max_ctx;
+    }
     if (flyx_backend_has_expert_prefill_copy(api_) &&
         last_decode_facts.memory.layers.size() == runtime_baked.layer_static.size()) {
       for (size_t l = 0; l < runtime_baked.layer_static.size(); ++l) {
@@ -12166,6 +12207,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     ResidencyFacts runtime_placement;
     const auto executor = shape_executor();
     executor.residency_facts(&runtime_placement, nullptr);
+    runtime_baked.price_unseen_mapped_decode = runtime_placement.can_move(FLYX_WEIGHT_ROUTED_EXPERT);
     int model_layer_offset = 0;
     if (pass_layers.enabled() && api_->startup_measure_stages) {
       flyx_startup_stage_req query{};
@@ -12181,9 +12223,11 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         plan::LayerStatic embed, head;
         embed.kind = interfaces::LayerKind::embed;
         head.kind = interfaces::LayerKind::head;
-        embed.direct_weight_access = head.direct_weight_access = !runtime_placement.available;
+        // The embedding kernel gathers selected rows directly even when its table
+        // is in the layer-residency table. A streamed head needs the full matrix.
+        embed.direct_weight_access = true;
+        head.direct_weight_access = !runtime_placement.available;
         if (runtime_placement.available) {
-          embed.stream_weight_bytes = double(pass_layers.embed_bytes);
           head.stream_weight_bytes = double(pass_layers.head_bytes);
         }
         if (pass_layers.tied) head.shared_residency_layer = 0;
@@ -12251,8 +12295,14 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       if (lm.dense_bytes > 0) single_layer_b = std::max(single_layer_b, double(lm.dense_bytes));
       // The most one layer's item moves at once (the layout generator prices each layer's experts as one item): every
       // transfer and residency size a plan asks for must lie inside the sizes measured (no extrapolation beyond them).
-      if (lm.per_expert_bytes > 0 && lm.n_experts > 0)
+      if (lm.per_expert_bytes > 0 && lm.n_experts > 0) {
         widest_layer_experts_b = std::max(widest_layer_experts_b, double(lm.per_expert_bytes) * double(lm.n_experts));
+        // Verify stages transfer routed subsets. Measure each precision's small
+        // bursts and their brackets, rather than bounding them by a full layer.
+        for (int64_t count = 1; count < lm.n_experts; count *= 2)
+          t_sizes.routed_expert_bytes.push_back(double(lm.per_expert_bytes) * count);
+        t_sizes.routed_expert_bytes.push_back(double(lm.per_expert_bytes) * std::min(lm.top_k, lm.n_experts));
+      }
     }
     t_sizes.single_expert_bytes = single_exp_b > 0.0 ? single_exp_b : (4.0 * 1024.0 * 1024.0);
     t_sizes.single_layer_bytes = single_layer_b > 0.0 ? single_layer_b : (32.0 * 1024.0 * 1024.0);
@@ -12878,10 +12928,13 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       auto& facts = step4_loan_facts_.emplace();
       facts.abilities = *live_abilities;
       facts.memory.layers = last_decode_facts.memory.layers;
+      facts.memory.decode_draft_cap_rows = last_decode_facts.memory.decode_draft_cap_rows;
       facts.memory.shared_row_buffers = runtime_baked.shared_row_buffers;
       facts.memory.weight_buffer_slots = buf_slots.value_or(facts.memory.weight_buffer_slots);
       facts.speed_table = new_planner_speed_;
       facts.decode_round_mix = last_decode_facts.decode_round_mix;
+      if (opt_.speculative && opt_.width < 0)
+        facts.decode_retry_budget_fraction = SpecController::retry_budget_fraction();
       facts.forced_width = opt_.prefill_chunk;
       for (size_t l = 0; l < facts.memory.layers.size(); ++l) {
         auto& layer = facts.memory.layers[l];
@@ -12967,9 +13020,9 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         probe_facts.memory.workspaces = {ws};
         plan::SplitInput split;
         split.pinned_move_room = live->pinned_host_budget;
-        uint64_t pool_room = 0;
-        if (api_->expert_move_room && api_->expert_move_room(bm_, &pool_room) == 0)
-          split.pinned_expert_move_room = pool_room;
+        flyx_expert_move_room pool{};
+        if (api_->expert_move_room && api_->expert_move_room(bm_, &pool) == 0)
+          split.pinned_expert_move_room = pool.bytes;
         const auto layouts = plan::LayoutGenerator::prefill_loans(probe_facts, home, room,
                                                                   plan::make_single_key(ws.rows_per_pass), split, {});
         if (layouts.empty()) { skip("the joint placement cannot fit beside the committed sequence"); continue; }

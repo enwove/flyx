@@ -72,6 +72,9 @@ uint64_t hash_scope_fields(std::string_view kernel, const interfaces::LayerDims&
   h = hash_double_norm(h, d.hc_mix_bytes);
   h = hash_double_norm(h, d.ple_bytes);
   h = fnv1a_mix(h, uint64_t(d.weight_storage_block));
+  h = fnv1a_mix(h, uint64_t(d.residual_bank_depth));
+  h = fnv1a_mix(h, uint64_t(d.loop_bank_depth));
+  h = fnv1a_mix(h, uint64_t(d.loop_rank));
   return h;
 }
 

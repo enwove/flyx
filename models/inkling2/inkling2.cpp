@@ -168,6 +168,8 @@ class Inkling2 final : public Model {
   struct LogicalLayer {
     int attn = -1;
     int moe = -1;
+    int residual_bank_depth = 0;
+    int loop_bank_depth = 0;
   };
   LogicalLayer build_logical_layer(int ip, int pass, const Config& c, const CompanionLora& peft);
   void build_vision(const ModelFile&, const Config&, int companion);
@@ -519,6 +521,26 @@ bool Inkling2::build(const ModelFile& file, const ModelOptions& o, std::string* 
     for (int ip = c.core_start; ip < c.core_end; ++ip) visits_.push_back(build_logical_layer(ip, pass, c, peft));
   for (int ip = c.core_end; ip < c.n_phys; ++ip) visits_.push_back(build_logical_layer(ip, 0, c, peft));
 
+  int depth = 0, prelude = 0, loop = 0;
+  size_t visit = 0;
+  auto attach_depths = [&](int first, int end) {
+    for (int layer = first; layer < end; ++layer, ++visit) {
+      visits_[visit].residual_bank_depth = depth;
+      visits_[visit].loop_bank_depth = loop;
+      if (layer % c.attn_res_block == 0) ++depth;
+    }
+  };
+  attach_depths(0, c.core_start);
+  prelude = depth;
+  for (int pass = 0; pass < c.n_passes; ++pass) {
+    if (pass > 0) {
+      loop = std::max(0, depth - prelude - 1);
+      depth = prelude;
+    }
+    attach_depths(c.core_start, c.core_end);
+  }
+  attach_depths(c.core_end, c.n_phys);
+
   target.embed = embed_;
   target.head = head_;
   for (Drafter kind : drafters) {
@@ -646,7 +668,19 @@ interfaces::LayerWork Inkling2::layer_work(const interfaces::LayerWorkInput& in)
     return out;
   }
   dims.moe_expert_one_bytes = (gate_up + down) / double(m.n_experts);
-  return build_layer_work(in, dims);
+  out = build_layer_work(in, dims);
+  for (auto& stage : out.stages) {
+    if (stage.stage_id.starts_with("attn_")) {
+      stage.dims.residual_bank_depth = ll.residual_bank_depth;
+      stage.dims.loop_bank_depth = a.loop_rank ? ll.loop_bank_depth : 0;
+      stage.dims.loop_rank = a.loop_rank;
+    } else if (stage.stage_id.starts_with("moe_")) {
+      stage.dims.residual_bank_depth = ll.residual_bank_depth + a.res_push;
+      stage.dims.loop_bank_depth = m.loop_rank ? ll.loop_bank_depth : 0;
+      stage.dims.loop_rank = m.loop_rank;
+    }
+  }
+  return out;
 }
 
 }  // namespace

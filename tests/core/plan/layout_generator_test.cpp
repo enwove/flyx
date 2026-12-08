@@ -1734,10 +1734,127 @@ void test_explicit_moves_charge_one_dense_graph_capture() {
         "the winning explicit shape hands its own cached split to the executor");
 }
 
+void test_uniform_decode_and_verify_round_mix() {
+  PlanFacts facts;
+  auto& memory = facts.memory.layers;
+  memory.resize(3);
+  for (auto& layer : memory) {
+    layer.experts = 16;
+    layer.expert_device_pages_by_count = {{0, 0}, {8, 200}, {16, 400}};
+  }
+  memory[1].shared_residency_layer = 0;
+  facts.abilities.move_experts_at_runtime = facts.abilities.per_layer_expert_counts = true;
+  auto opened = make_uniform_plan(3, true, 16, 512);
+  opened.layers[2].resident_experts = 0;
+  auto uniform = uniform_decode_expert_layout(facts, opened, 399);
+  check(uniform.size() == 3 && std::all_of(uniform.begin(), uniform.end(), [](const auto& layer) {
+    return layer.resident_experts == 8;
+  }), "the largest common placement uses exact physical bytes and counts shared aliases only once");
+  facts.memory.decode_draft_cap_rows = 8;
+  facts.decode_round_mix = {{1, 50, 50}};
+  check(decode_rounds(facts).front().round_width == 8, "an all-plain sample still permits a drafter verify layout");
+  facts.decode_round_mix.push_back({4, 100, 300});
+  check(decode_rounds(facts) == facts.decode_round_mix, "observed multi-row rounds and acceptance replace the prior");
+}
+
+void test_prices_rebalanced_decode_candidates() {
+  constexpr uint64_t mib = 1ull << 20;
+  PlanFacts facts;
+  auto& memory = facts.memory.layers;
+  memory.resize(2);
+  for (auto& layer : memory) {
+    layer.experts = 3;
+    layer.top_k = 1;
+    layer.one_expert_bytes = 2 * mib;
+    layer.expert_device_pages_by_count = {{0, 0}, {1, 2 * mib}, {2, 4 * mib}, {3, 6 * mib}};
+  }
+  facts.abilities.move_experts_at_runtime = facts.abilities.per_layer_expert_counts = true;
+  facts.memory.workspaces.push_back({512, interfaces::PrefillOrder::pass_by_pass, 2 * mib, 512});
+  facts.decode_round_mix = {{4, 10, 30}};
+  setup_pcie_and_fixed_costs(facts.speed_table, 16 * mib);
+  for (const bool free : {false, true}) {
+    record_row_buffer_point(facts.speed_table, free, mib, 0.50, 0.50, 2, nullptr);
+    record_row_buffer_point(facts.speed_table, free, 2 * mib, 0.75, 0.75, 2, nullptr);
+  }
+  interfaces::LayerDims dims;
+  dims.hidden = 64;
+  attach_synthetic_model(facts, dims, 10.0);
+  add_dense_compute_series(facts.speed_table, "mm_test", dims, 10.0, 10.0, 0.01);
+  auto opened = make_uniform_plan(2, true, 3, 256);
+  opened.layers[1].resident_experts = 1;
+  BakedState baked;
+  baked.residency = {{true, 3, 512}, {true, 1, 512}};
+  baked.shared_row_buffers = opened.rows_per_pass;
+  baked.cached_graph_plans.push_back(opened);
+  baked.return_graph_plan = opened;
+  baked.layer_static.resize(2);
+  for (auto& layer : baked.layer_static) {
+    layer.experts = 3;
+    layer.top_k = 1;
+  }
+  const PassPricer pricer(baked, facts.speed_table, BatchKind::single, facts.layer_work, 2);
+  const MoveCost mover(pricer.time_source());
+  const PlanDomain domain{.rows_max = 512, .ctx_max = 1024, .plain_mode = true};
+  const auto base = PlanPrices::build(domain, {opened}, pricer, mover, choose, nullptr);
+  check(base.has_value(), "the opened shape is independently priceable");
+  if (!base) return;
+  const auto uniform = uniform_decode_expert_layout(facts, opened, 0);
+  facts.decode_round_measurements = {{opened.layers, 4, 512, 9.0, 3}, {uniform, 4, 512, 3.0, 3}};
+  SplitInput split;
+  split.only_rows_per_pass = 512;
+  split.expected_decode_tokens = 60;
+  const auto key = make_single_key(512);
+  const auto prices = build_request_prefill_prices(*base, facts, opened, 0, key, split, {});
+  check(prices.has_value(), "request prices include both decode placements");
+  if (!prices) return;
+  PickScratch scratch;
+  const auto picked = pick_offload_plan(*prices, key, split, scratch);
+  std::string diagnostic;
+  for (const auto& candidate : scratch.evaluated) {
+    if (!candidate.plan || candidate.excluded) continue;
+    diagnostic += " [decode=" + std::to_string(candidate.plan->expected_decode_ms) +
+                  ", total=" + std::to_string(candidate.total_ms) + ", missing=" + candidate.missing + "]";
+  }
+  check(picked.plan && picked.plan->decode_layers == uniform &&
+            std::abs(picked.plan->expected_decode_ms - 60) < 1e-9 &&
+            picked.plan->post_decode_restore_ms > 0.0,
+        "the measured multi-row price selects a repartition even when there is no room to grow" + diagnostic);
+
+  facts.memory.workspaces.front().rows_per_pass = 256;
+  facts.memory.workspaces.front().sub_rows = 256;
+  facts.decode_round_measurements = {{opened.layers, 4, 512, 1.0, 3}, {uniform, 4, 512, 3.0, 3}};
+  split.only_rows_per_pass = 0;
+  const auto stay_key = make_single_key(256);
+  const auto prices_with_stay = build_request_prefill_prices(*base, facts, opened, 0, stay_key, split, {});
+  check(prices_with_stay.has_value(), "the no-move placement and moving alternatives share one table");
+  if (!prices_with_stay) return;
+  PickScratch stay_scratch;
+  const auto stay = pick_offload_plan(*prices_with_stay, stay_key, split, stay_scratch);
+  check(stay.plan && stay.plan->layers == opened.layers && !stay.plan->own_row_buffers &&
+            stay.move_out_ms == 0.0 && stay.move_back_ms == 0.0,
+        "the price selects prefill at the current layout when the moves add time");
+
+  facts.memory.decode_draft_cap_rows = 4;
+  facts.decode_round_mix.clear();
+  facts.decode_retry_budget_fraction = 0.05;
+  facts.decode_round_measurements = {{opened.layers, 1, 512, 1.0, 3}, {opened.layers, 4, 512, 3.0, 3},
+                                     {uniform, 1, 512, 3.0, 3}, {uniform, 4, 512, 3.0, 3}};
+  const auto cold_prices = build_request_prefill_prices(*base, facts, opened, 0, stay_key, split, {});
+  check(cold_prices.has_value(), "cold speculation can price its plain and wide verify rounds");
+  if (cold_prices) {
+    PickScratch cold_scratch;
+    const auto cold = pick_offload_plan(*cold_prices, stay_key, split, cold_scratch);
+    check(cold.plan && std::abs(cold.plan->expected_decode_ms - 62.0) < 1e-9,
+          "without acceptance statistics, one measured verify is priced beside 59 plain rounds");
+  }
+}
+
 int main() {
   test_measured_decode_placement_pays_both_residency_changes();
   test_explicit_loans_rank_only_exposed_expert_pages();
   test_explicit_moves_charge_one_dense_graph_capture();
+  test_uniform_decode_and_verify_round_mix();
+  test_prices_rebalanced_decode_candidates();
   test_explicit_shapes_need_joint_device_room();
   test_drafter_weights_are_reserved_before_target_residency();
   test_request_prefill_loans_drop_only_the_ranked_items_that_make_room();

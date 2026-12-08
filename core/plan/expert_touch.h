@@ -118,5 +118,8 @@ void bound_rows_per_expert_into(int n_experts, int top_k, int rows, std::span<co
 // bound_rows_per_expert_into without constructing per-expert vectors.
 interfaces::LayerWorkInput::ScalarExpertSummary scalar_expert_summary(int n_experts, int top_k, int rows,
                                                                       int resident_count, const ExpertTouch& touch);
+interfaces::LayerWorkInput::ScalarExpertSummary decode_expert_summary(int n_experts, int top_k, int rows,
+                                                                      int resident_count, const ExpertTouch& touch);
+double decode_distinct_probability(int rows, double hit_per_row);
 
 }  // namespace flyx::plan

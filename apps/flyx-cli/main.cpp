@@ -130,6 +130,8 @@ constexpr int kPromptSetMaxNew = 512;
                "                       restored after so nothing leaks to the next request) and \"prefix_reuse\":\n"
                "                       bool (default true; false prefills from token 0, skipping prefix-cache\n"
                "                       lookup/reuse for a repeated prompt).\n"
+               "                       With the new planner, \"uniform_decode_experts\": true requires the\n"
+               "                       largest uniform routed-expert placement that fits for decode.\n"
                "  --reuse-session      bench --prompts: run every request in one session\n"
                "  --suffix S           bench --prompts: after each question (\\n in S a newline, \\\\ a backslash)\n"
                "  --limit N            bench --prompts: the set's first N prompts\n"
@@ -639,6 +641,7 @@ bool prompt_set_request(const ojson& j, const std::string& suffix, Request* rq, 
   rq->chat_options.enable_thinking = false;
   rq->split_output = false;
   rq->prefill_chunk_override = 0;
+  rq->uniform_decode_experts = false;
   rq->prefix_reuse = true;
   if (!j.is_object()) return *err = "not a JSON object", false;
   bool have_prompt = false;
@@ -667,6 +670,11 @@ bool prompt_set_request(const ojson& j, const std::string& suffix, Request* rq, 
     const int64_t v = pc.get<int64_t>();
     if (v < 1 || v > INT_MAX) return *err = "\"prefill_chunk\" is not in 1..INT_MAX", false;
     rq->prefill_chunk_override = int(v);
+  }
+  if (j.contains("uniform_decode_experts")) {
+    const auto& uniform = j["uniform_decode_experts"];
+    if (!uniform.is_boolean()) return *err = "\"uniform_decode_experts\" is not a boolean", false;
+    rq->uniform_decode_experts = uniform.get<bool>();
   }
   if (j.contains("prefix_reuse")) {
     const ojson& pr = j["prefix_reuse"];
@@ -930,6 +938,7 @@ int cmd_bench_prompts(const Args& a) {
                                    {"prefill_chunk", gen.prefill_chunk_override > 0 ? gen.prefill_chunk_override
                                                                                     : e->prefill_chunk()},
                                    {"prefix_reuse", gen.prefix_reuse},
+                                   {"uniform_decode_experts", gen.uniform_decode_experts},
                                    {"new_tokens", u.new_tokens},
                                    {"decode_ms", u.decode_ms},
                                    {"rounds", u.rounds},

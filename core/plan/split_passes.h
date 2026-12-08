@@ -109,6 +109,7 @@ struct SplitInput {
   // pruned by a cheaper one at another width; none at it is a refusal (rows_out_of_range), never a fallback.
   int only_rows_per_pass = 0;
   int expected_decode_tokens = 0;
+  bool uniform_decode_experts = false;  // bench only
   std::optional<uint64_t> pinned_move_room;
   std::optional<uint64_t> pinned_expert_move_room;
 
@@ -116,7 +117,8 @@ struct SplitInput {
     if (!(rules == o.rules) || has_prefill_snapshot != o.has_prefill_snapshot ||
         decode_round != o.decode_round || isolate_last_pass != o.isolate_last_pass ||
         plain_decode_graph != o.plain_decode_graph || only_rows_per_pass != o.only_rows_per_pass ||
-        expected_decode_tokens != o.expected_decode_tokens || pinned_move_room != o.pinned_move_room ||
+        expected_decode_tokens != o.expected_decode_tokens || uniform_decode_experts != o.uniform_decode_experts ||
+        pinned_move_room != o.pinned_move_room ||
         pinned_expert_move_room != o.pinned_expert_move_room || cuts.size() != o.cuts.size()) {
       return false;
     }

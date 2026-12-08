@@ -3167,8 +3167,12 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
              rv.ld_act, L, fused, false, mlp_y);
   const bool partial_probe_k = (ps.moe_probe_k > 0 && ps.moe_probe_k < f.top_k);
   const auto* moe_offload = ps.s->m->offload.get();
-  const ColdWorkItem cold_item{CpuWorkKind::cold_expert, &f, R, !ps.round};
-  const bool can_mapped_prefill = !partial_probe_k && f.mapped && !ps.round && R >= f.mapped->stage_min_rows;
+  // A probe can hold GPU projections even below the serving staging threshold
+  // when every expert is cold. Dispatch the held operands, with the probe's exact R rows.
+  const bool held_probe = f.mapped && ps.probe_routes && ps.sub >= 0;
+  const int staging_rows = held_probe ? std::max(R, f.mapped->stage_min_rows) : R;
+  const ColdWorkItem cold_item{CpuWorkKind::cold_expert, &f, staging_rows, !ps.round};
+  const bool can_mapped_prefill = !partial_probe_k && f.mapped && !ps.round && staging_rows >= f.mapped->stage_min_rows;
   const bool can_beside = !partial_probe_k && gathers_beside(ps, f);
   const ColdWorkPlan cold_plan =
       ps.bypass_cold_cpu

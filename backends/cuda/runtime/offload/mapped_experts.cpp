@@ -584,12 +584,13 @@ int ExpertAddressSpace::layer_resident_experts(const MappedExpertPair& layer) co
   return hot;
 }
 
-int ExpertAddressSpace::layer_device_page_bytes(const MappedExpertPair& layer, int count, uint64_t* out) const {
+int ExpertAddressSpace::layer_device_page_bytes(const MappedExpertPair& layer, int count, uint64_t* out,
+                                               uint64_t* unbacked) const {
   std::shared_lock<std::shared_mutex> pages(pages_mu_);
   const int n = layer.gate.mat.n_experts;
   if ((!exact_layer_counts_ && !movable_) || count < 0 || count > n) return 1;
   std::vector<size_t> counts, strides;
-  size_t bytes = 0;
+  size_t bytes = 0, unbacked_bytes = 0;
   for (const Plane& plane : planes_) {
     if (plane.hot.empty() || !holds(layer.weights, plane.weight)) continue;
     const size_t resident = movable_
@@ -602,6 +603,7 @@ int ExpertAddressSpace::layer_device_page_bytes(const MappedExpertPair& layer, i
       const auto boundary = std::lower_bound(chunks.begin(), chunks.end(), offset,
                                             [](const auto& chunk, size_t value) { return chunk.offset < value; });
       if (offset != plane.paged->bytes() && (boundary == chunks.end() || boundary->offset != offset)) return 1;
+      if (unbacked) unbacked_bytes = size_add(unbacked_bytes, plane.paged->unbacked_prefix_bytes(offset));
     }
     counts.push_back(resident);
     strides.push_back(plane.stride);
@@ -609,6 +611,7 @@ int ExpertAddressSpace::layer_device_page_bytes(const MappedExpertPair& layer, i
   }
   if (counts.empty() || leading_resident_experts(counts, strides, size_t(n), granule_) != size_t(count)) return 1;
   *out = bytes;
+  if (unbacked) *unbacked = unbacked_bytes;
   return 0;
 }
 
@@ -1618,15 +1621,19 @@ bool ExpertAddressSpace::allows_exact_moves() const {
   return movable_ && !failed_ && !hybrid_;
 }
 
-int ExpertAddressSpace::expert_move_room(uint64_t* out) const {
+int ExpertAddressSpace::expert_move_room(flyx_expert_move_room* out) const {
   std::shared_lock pages(pages_mu_);
   if (!out || !allows_exact_moves()) return 1;
-  *out = 0;
+  *out = {};
+  if (donor_remap_bytes_) {
+    out->donor_ms_per_byte = donor_remap_ms_ / double(donor_remap_bytes_);
+    out->donor_samples = donor_samples_;
+  }
   bool pooled = false;
   for (const auto& plane : planes_) {
     if (!plane.paged) continue;
     pooled = true;
-    *out += plane.paged->reclaimable_pinned_bytes();
+    out->bytes += plane.paged->reclaimable_pinned_bytes();
   }
   return pooled ? 0 : 1;
 }
@@ -1735,6 +1742,12 @@ void ExpertAddressSpace::move_exact(flyx_bmodel* model,
     }
   }
   WeightPages::report(model, timing, cost);
+  const auto& donors = timing[false][FLYX_WEIGHT_ROUTED_EXPERT];
+  if (donors.copied && donors.donor_remap > 0) {
+    donor_remap_ms_ += donors.donor_remap;
+    donor_remap_bytes_ += donors.copied;
+    ++donor_samples_;
+  }
   for (auto& table : tables) table.histogram->router_unit = std::move(table.router_unit);
 }
 

@@ -92,7 +92,8 @@ extern "C" {
  *         older table. */
 /* ABI 94 merges the planner measurement hooks with ABI 93. ABI 93: exact whole-layer weight residency, directional move measurements, explicit prefill sub-pass width and a prefill workspace quote. */
 /* ABI 95 adds the reusable pinned expert budget and separates copied bytes from remapped backing. */
-#define FLYX_BACKEND_ABI_VERSION 95u
+/* ABI 96 exposes unbacked expert prefixes and measures donor remaps separately from backing changes. */
+#define FLYX_BACKEND_ABI_VERSION 96u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1618,6 +1619,7 @@ typedef struct {
   uint64_t bytes;
   uint32_t pages;
   double ms;
+  double host_materialize_ms;  /* pinned donor remaps and the copy of an unbacked eviction */
 } flyx_residency_cost;
 
 typedef enum {
@@ -1632,7 +1634,14 @@ typedef struct {
   uint64_t bytes;
   double ms;
   uint64_t backing_bytes;  /* nonzero when virtual backing changes, including bytes with an existing host copy */
+  double host_materialize_ms;
 } flyx_weight_move;
+
+typedef struct {
+  uint64_t bytes;  /* resident bytes with reclaimable pinned mirrors */
+  double donor_ms_per_byte;  /* donor alias remap and access time, excluding DMA */
+  uint32_t donor_samples;
+} flyx_expert_move_room;
 
 typedef struct {
   flyx_weight_move to_host[FLYX_WEIGHT_KINDS], to_device[FLYX_WEIGHT_KINDS];
@@ -1914,6 +1923,8 @@ typedef struct {
   int32_t force_round;     /* 1: decode/round kernel side (< switch), 0: prefill kernel side (>= switch) */
   int32_t fused;           /* 1: serving fused path */
   int32_t bypass_cold_cpu; /* 1: GPU expert compute; 2: merge only; 3: activations only; 4: router only */
+  int32_t residual_bank_depth; /* entries already published at this block in the serving program */
+  int32_t loop_bank_depth;
 } flyx_startup_stage_req;
 
 /* Additional ABI-90 startup requests use negative force_round, keeping the
@@ -2426,8 +2437,8 @@ typedef struct flyx_backend_api {
                                      flyx_residency_cost* out);
   /* Optional ABI 91 tail. Exact device page bytes a movable target layer would hold at this expert count.
    * Return nonzero for unsupported counts and layers. The difference between two quotes is the move's page bytes.
-   * It omits permanently resident planes and carries no assumptions about host copies. */
-  int (*expert_device_page_bytes)(flyx_bmodel* m, int32_t layer, int32_t count, uint64_t* out);
+   * Optional unbacked returns bytes in the prefix that lack canonical pinned backing now. */
+  int (*expert_device_page_bytes)(flyx_bmodel* m, int32_t layer, int32_t count, uint64_t* out, uint64_t* unbacked);
   /* Optional. For a mapped expert layer at an exact resident count, return the minimum prefill rows
    * for staged projections and their copy bytes, ordered gate (or gate/up together), up, down. */
   int (*expert_prefill_copy)(flyx_bmodel* m, int32_t layer, int32_t count, int32_t* min_rows, uint64_t bytes[3]);
@@ -2437,7 +2448,7 @@ typedef struct flyx_backend_api {
                                         flyx_startup_clock_sample_fn record, void* context);
   /* Optional read-only limit on expert backing bytes that can become host-resident in one shrink.
    * Counts the pool already allocated, including mirrors of resident pages, before any new host allocation. */
-  int (*expert_move_room)(flyx_bmodel* m, uint64_t* bytes);
+  int (*expert_move_room)(flyx_bmodel* m, flyx_expert_move_room* room);
 } flyx_backend_api;
 
 /* A backend of this ABI, its whole table: the core and its backends are built together, and a table of any other ABI

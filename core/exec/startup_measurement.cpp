@@ -91,6 +91,7 @@ interfaces::LayerDims structural_dims_key(interfaces::LayerDims d) {
 bool same_structural_scope(const plan::KernelScope& a, const plan::KernelScope& b) {
   if (a.kernel != b.kernel || a.device != b.device || a.precision != b.precision) return false;
   if (a.device == interfaces::WorkStage::Device::cpu && a.cpu_threads != b.cpu_threads) return false;
+  if (a.kernel.starts_with("cuda_moe_") && a.dims.moe_expert_one_bytes != b.dims.moe_expert_one_bytes) return false;
   return structural_dims_key(a.dims) == structural_dims_key(b.dims);
 }
 
@@ -281,6 +282,9 @@ nlohmann::json dims_to_json(const interfaces::LayerDims& d) {
       {"hc_mix_bytes", d.hc_mix_bytes},
       {"ple_bytes", d.ple_bytes},
       {"weight_storage_block", d.weight_storage_block},
+      {"residual_bank_depth", d.residual_bank_depth},
+      {"loop_bank_depth", d.loop_bank_depth},
+      {"loop_rank", d.loop_rank},
   };
 }
 
@@ -328,6 +332,9 @@ interfaces::LayerDims dims_from_json(const nlohmann::json& j) {
   d.hc_mix_bytes = j.value("hc_mix_bytes", -1.0);
   d.ple_bytes = j.value("ple_bytes", -1.0);
   d.weight_storage_block = j.value("weight_storage_block", -1);
+  d.residual_bank_depth = j.value("residual_bank_depth", 0);
+  d.loop_bank_depth = j.value("loop_bank_depth", 0);
+  d.loop_rank = j.value("loop_rank", 0);
   return d;
 }
 
@@ -565,6 +572,7 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
   const int n_layers = baked.layer_count();
   const int probe_ctx_hi = std::max(64, clamped_ctx);
   double min_pcie_stage_bytes = std::numeric_limits<double>::infinity();
+  double min_pageable_stage_bytes = std::numeric_limits<double>::infinity();
   double max_pcie_stage_bytes = 0.0;
   if (layer_work && n_layers > 0) {
     for (const auto& cand : candidates) {
@@ -657,6 +665,7 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
                              st.pinned_host ? plan::HostMemoryClass::pinned : plan::HostMemoryClass::pageable);
                 if (st.bytes > 0.0 && std::isfinite(st.bytes)) {
                   min_pcie_stage_bytes = std::min(min_pcie_stage_bytes, st.bytes);
+                  if (!st.pinned_host) min_pageable_stage_bytes = std::min(min_pageable_stage_bytes, st.bytes);
                   max_pcie_stage_bytes = std::max(max_pcie_stage_bytes, st.bytes);
                 }
               }
@@ -879,6 +888,7 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
     vec.push_back(v);
   };
   double tiny_b = transfer_sizes.tiny_activation_bytes;
+  out.pageable_transfer_minimum = std::min(tiny_b, min_pageable_stage_bytes);
   if (std::isfinite(min_pcie_stage_bytes) && min_pcie_stage_bytes > 0.0) {
     const double tiny_floor = std::max(256.0, std::floor(min_pcie_stage_bytes));
     if (tiny_b <= 0.0 || tiny_floor < tiny_b) tiny_b = tiny_floor;
@@ -887,6 +897,7 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
   push_unique_pos(out.transfer_bytes, transfer_sizes.single_expert_bytes);
   push_unique_pos(out.transfer_bytes, transfer_sizes.single_layer_bytes);
   push_unique_pos(out.transfer_bytes, transfer_sizes.max_batch_bytes);
+  for (double bytes : transfer_sizes.routed_expert_bytes) push_unique_pos(out.transfer_bytes, bytes);
   if (max_pcie_stage_bytes > 0.0 && std::isfinite(max_pcie_stage_bytes)) {
     push_unique_pos(out.transfer_bytes, std::ceil(max_pcie_stage_bytes));
   }
@@ -920,7 +931,7 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
 }
 
 std::string startup_cache_key(const StartupCacheIdentity& id) {
-  return "startup_v4|" + sanitize(id.gpu_name) + "|" + std::to_string(id.mem_total) + "|sm" +
+  return "startup_v5|" + sanitize(id.gpu_name) + "|" + std::to_string(id.mem_total) + "|sm" +
          std::to_string(id.sm_major) + "." + std::to_string(id.sm_minor) + "x" + std::to_string(id.sm_count) + "|" +
          sanitize(id.driver_version) + "|" + sanitize(id.backend_name) + "|" + sanitize(id.backend_build) +
          (id.backend_options.empty() ? std::string{} : "|options=" + sanitize(id.backend_options)) +
@@ -1492,7 +1503,8 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
             log::info("flyx: residency probe: delta %d, change back refused by the backend", delta);
             return false;
           }
-          if (down.pages <= 0 || down.bytes == 0 || up.bytes == 0 || !(down.ms > 0) || !(up.ms > 0)) {
+          const double shrink_ms = down.ms - down.host_materialize_ms;
+          if (down.pages <= 0 || down.bytes == 0 || up.bytes == 0 || !(shrink_ms > 0) || !(up.ms > 0)) {
             log::info("flyx: residency probe: delta %d moved %u pages, %llu bytes down, %llu up", delta,
                       unsigned(down.pages), (unsigned long long)down.bytes, (unsigned long long)up.bytes);
             return false;
@@ -1506,8 +1518,8 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
           g_bytes = double(up.bytes);
           s_pages = down.pages;
           g_pages = up.pages;
-          s_min = std::min(s_min, down.ms);
-          s_max = std::max(s_max, down.ms);
+          s_min = std::min(s_min, shrink_ms);
+          s_max = std::max(s_max, shrink_ms);
           g_min = std::min(g_min, up.ms);
           g_max = std::max(g_max, up.ms);
           ++got;
@@ -1843,6 +1855,8 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
       req.repeats = std::max(3, repeats);
       req.force_round = force_round;
       req.fused = 1;
+      req.residual_bank_depth = lead_scope.dims.residual_bank_depth;
+      req.loop_bank_depth = lead_scope.dims.loop_bank_depth;
       const bool single_stage = (expected_stage_ids.size() == 1);
       if (single_stage && expected_stage_ids[0] == "moe_merge") {
         req.bypass_cold_cpu = 2;
@@ -2061,7 +2075,14 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
       std::snprintf(buf, sizeof(buf), "%s|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d", kind.c_str(), d.hidden,
                     d.inter, d.n_heads, d.n_kv, d.head_dim, d.sliding_window, d.qsa_keep, d.qsa_group, d.gdn_nk,
                     d.gdn_dv, d.n_experts, d.expert_inter, d.hc_streams, d.ple_embed, int(ke.scope.precision));
-      return buf;
+      std::string key = buf;
+      if (kind == "attn") {
+        key += "|" + std::to_string(d.attn_qkv_bytes) + "|" + std::to_string(d.attn_o_bytes);
+      } else if (kind.rfind("moe", 0) == 0) {
+        key += "|" + std::to_string(d.moe_expert_one_bytes);
+      }
+      return key + "|" + std::to_string(d.residual_bank_depth) + "|" + std::to_string(d.loop_rank) +
+             "|" + std::to_string(d.loop_bank_depth);
     };
 
     std::vector<std::pair<std::string, BlockGroup>> groups;
@@ -2674,6 +2695,8 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
   for (const auto& ts : scopes.transfers) {
     std::vector<plan::MeasurementSeries::Point> new_pts;
     for (double bytes : scopes.transfer_bytes) {
+      if (ts.memory_class == plan::HostMemoryClass::pageable && bytes < scopes.pageable_transfer_minimum)
+        continue;
       if (has_transfer_point(index, target_batch, ts.device, ts.memory_class, bytes, repeats)) {
         ++report->scopes_reused_from_cache;
         continue;
@@ -3018,14 +3041,17 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
   for (const plan::BatchKind target_batch : batch_kinds) {
     const plan::TimeSource ts_batch(*speed, target_batch);
     for (const auto& t : scopes.transfers) {
-      if (scopes.transfer_bytes.size() < 2) {
-        if (!scopes.transfer_bytes.empty()) {
+      const auto first = t.memory_class == plan::HostMemoryClass::pageable
+          ? std::lower_bound(scopes.transfer_bytes.begin(), scopes.transfer_bytes.end(), scopes.pageable_transfer_minimum)
+          : scopes.transfer_bytes.begin();
+      if (scopes.transfer_bytes.end() - first < 2) {
+        if (first != scopes.transfer_bytes.end()) {
           report->missing_scopes.push_back(transfer_scope_text(t.device, t.memory_class, 0) + " (<2 points)");
         }
         continue;
       }
-      for (double bytes : scopes.transfer_bytes) {
-        const auto b = ts_batch.pcie_transfer_ms(t.device, t.memory_class, bytes);
+      for (auto point = first; point != scopes.transfer_bytes.end(); ++point) {
+        const auto b = ts_batch.pcie_transfer_ms(t.device, t.memory_class, *point);
         if (!b.ok) report->missing_scopes.push_back(b.missing);
       }
     }

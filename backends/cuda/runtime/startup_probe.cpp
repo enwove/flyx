@@ -988,16 +988,18 @@ int startup_measure_clocked_stages(flyx_bmodel* m, const flyx_startup_stage_req*
     if (req->bypass_cold_cpu == 1 || probe_k > 0) {
       const auto* mf = std::get_if<MoeBlock>(&blk);
       if (mf && mf->mapped && mf->mapped->resident && mf->top_k > 0 && mf->n_experts > 0) {
-        if (!is_round && probe_k == 0 && R >= mf->mapped->stage_min_rows && m->offload) {
-          const auto plan = m->offload->cold_executor().plan_work({CpuWorkKind::cold_expert, mf, R, true});
+        std::vector<uint8_t> on_device(size_t(mf->n_experts));
+        CK(cudaMemcpy(on_device.data(), mf->mapped->resident, on_device.size(), cudaMemcpyDeviceToHost));
+        const bool no_resident = std::none_of(on_device.begin(), on_device.end(), [](uint8_t hot) { return hot; });
+        if (!is_round && probe_k == 0 && mf->mapped->stage_min_rows < INT_MAX &&
+            (R >= mf->mapped->stage_min_rows || no_resident) && m->offload) {
+          const int staged_rows = std::max(R, mf->mapped->stage_min_rows);
+          const auto plan = m->offload->cold_executor().plan_work({CpuWorkKind::cold_expert, mf, staged_rows, true});
           if (plan.supported && plan.read_mapped_pages && plan.stage_mapped_prefill &&
               mf->mapped->owner->hold_prefill(*mf, s.st)) {
             held_probe.owner = mf->mapped->owner;
           }
         }
-        std::vector<uint8_t> on_device(size_t(mf->n_experts));
-        if (!held_probe.owner)
-          CK(cudaMemcpy(on_device.data(), mf->mapped->resident, on_device.size(), cudaMemcpyDeviceToHost));
         const int top_k = probe_k > 0 ? std::min(probe_k, mf->top_k) : mf->top_k;
         const std::vector<int> routes = probe_routes(on_device, R, top_k, held_probe.owner != nullptr);
         if (routes.empty() && !is_round && probe_k == 0) {
@@ -1053,8 +1055,8 @@ int startup_measure_clocked_stages(flyx_bmodel* m, const flyx_startup_stage_req*
       }
       ResState res_state{};
       res_state.x_cur = rv.b.x;
-      if (m->need.max_bank > 0) res_state.res_n = std::min(1, m->need.max_bank);
-      if (m->need.max_loop_rank > 0) res_state.loop_n = 1;
+      res_state.res_n = std::clamp(req->residual_bank_depth, 0, m->need.max_bank);
+      res_state.loop_n = std::max(0, req->loop_bank_depth);
       if (use_batch_block && s2_opt.has_value()) {
         const int gdn_max = sm90_or_newer() ? 3 : 0;
         const bool gdn_single_seq_non_round =

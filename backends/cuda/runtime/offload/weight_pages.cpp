@@ -379,17 +379,22 @@ void WeightPages::move(std::span<const Change> changes, std::span<WeightPages* c
       page.fresh = create(page.chunk->bytes, false, device);
       page.timing->create += elapsed(start);
     }
+    const auto host_begin = Clock::now();
     for (auto& change : host_changes) {
       auto start = Clock::now();
       check(api.unmap(change.old_slot.address(), granule), "reclaiming a pinned slot");
       change.donor_unmapped = true;
-      change.timing->unmap += elapsed(start);
+      const double unmap = elapsed(start);
+      change.timing->unmap += unmap;
+      change.timing->donor_remap += unmap;
       start = Clock::now();
       check(api.map(change.new_slot.address(), granule, 0, change.old_slot.handle(), 0),
             "mapping a reserved pinned slot");
       change.new_slot.handle() = change.old_slot.handle();
       change.mapped = true;
-      change.timing->map += elapsed(start);
+      const double map = elapsed(start);
+      change.timing->map += map;
+      change.timing->donor_remap += map;
     }
     for (size_t at = 0; at < host_changes.size();) {
       auto& first = host_changes[at];
@@ -400,7 +405,9 @@ void WeightPages::move(std::span<const Change> changes, std::span<WeightPages* c
       const size_t bytes = (at - begin) * granule;
       const auto start = Clock::now();
       access(first.new_slot.address(), bytes, device);
-      first.timing->access += elapsed(start);
+      const double access_ms = elapsed(start);
+      first.timing->access += access_ms;
+      first.timing->donor_remap += access_ms;
       for (size_t i = begin; i < at; ++i) host_changes[i].copied = true;
       const auto& slot = first.new_slot;
       copy(*first.timing, slot.address(), slot.plane->object_ + slot.chunk->offset + slot.index * granule, bytes);
@@ -411,6 +418,10 @@ void WeightPages::move(std::span<const Change> changes, std::span<WeightPages* c
       const double wait = elapsed(start);
       for (const auto& change : changes)
         if (!change.to_device) out[false][change.kind].sync = wait;
+      auto* timing = host_changes.front().timing;
+      if (std::all_of(host_changes.begin(), host_changes.end(),
+                      [=](const HostChange& change) { return change.timing == timing; }))
+        timing->host_materialize = elapsed(host_begin);
     }
     // Queue each DMA after its object range is ready. The copy engine reads
     // the stable pinned alias while the CPU maps the following range.
@@ -535,6 +546,16 @@ void WeightPages::move(std::span<const Change> changes, std::span<WeightPages* c
   }
 }
 
+size_t WeightPages::unbacked_prefix_bytes(size_t prefix) const {
+  size_t bytes = 0;
+  for (const auto& chunk : chunks_) {
+    if (chunk.offset >= prefix) break;
+    bytes += chunk.host_granule() *
+             size_t(std::count(chunk.host.begin(), chunk.host.begin() + chunk.host_slots(), uint64_t{0}));
+  }
+  return bytes;
+}
+
 size_t WeightPages::reclaimable_pinned_bytes() const {
   size_t bytes = 0;
   for (const auto& chunk : chunks_) {
@@ -558,6 +579,7 @@ void WeightPages::report(flyx_bmodel* model, const WeightPageTiming (&timing)[2]
       direction.bytes = t.copied;
       direction.backing_bytes = t.backing;
       direction.ms = t.create + t.release + t.map + t.unmap + t.access + t.copy + t.sync;
+      direction.host_materialize_ms = t.host_materialize;
       if (model->verbose)
         std::fprintf(stderr, "flyx-cuda: paged %s %s bytes=%zu handles=%zu backing_bytes=%zu create_ms=%.3f "
                              "release_ms=%.3f map_ms=%.3f "

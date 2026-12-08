@@ -877,7 +877,10 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
         return false;
       }
       if (use_scalar_experts) {
-        sc.scalar_routing[size_t(l)] = scalar_expert_summary(experts, st.top_k, shape.rows, resident, touch);
+        sc.scalar_routing[size_t(l)] = baked_->price_unseen_mapped_decode && shape.phase == WorkPhase::decode &&
+            input_ptr->cold_path == interfaces::ColdExpertPath::gpu_reads_ram
+            ? decode_expert_summary(experts, st.top_k, shape.rows, resident, touch)
+            : scalar_expert_summary(experts, st.top_k, shape.rows, resident, touch);
       } else {
         bound_rows_per_expert_into(experts, st.top_k, shape.rows, input_ptr->gpu_experts,
                                    input_ptr->cold_expert_indices, touch, sc.routing.rows_per_expert[size_t(l)]);
@@ -1880,7 +1883,10 @@ PassAffineProbe PassPricer::probe_single_pass_affine(
       const auto counted = (touch.kind == ExpertTouchKind::measured_mean) ? interfaces::BytesCountedBy::measurement
                                                                           : interfaces::BytesCountedBy::bound;
       if (use_scalar_experts) {
-        sc.scalar_routing[size_t(l)] = scalar_expert_summary(experts, st.top_k, shape.rows, resident, touch);
+        sc.scalar_routing[size_t(l)] = baked_->price_unseen_mapped_decode && shape.phase == WorkPhase::decode &&
+            input.cold_path == interfaces::ColdExpertPath::gpu_reads_ram
+            ? decode_expert_summary(experts, st.top_k, shape.rows, resident, touch)
+            : scalar_expert_summary(experts, st.top_k, shape.rows, resident, touch);
         sc.work_input.expert_rows = nullptr;
         sc.work_input.scalar_experts = sc.scalar_routing[size_t(l)];
       } else {

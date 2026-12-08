@@ -365,7 +365,7 @@ PlanPricesManager::PickUnitResult PlanPricesManager::lookup_unit(const plan::Wor
   if (!out.prices || !out.prices->valid) {
     out.picked = plan::PickedPlan{nullptr, plan::NoPlanReason::no_table};
   } else {
-    const size_t load_candidates = out.prices->candidates.size();
+    const size_t load_candidates = split_input.uniform_decode_experts ? 0 : out.prices->candidates.size();
     scratch.generated_layouts.clear();
     if (can_change_residency && loan_facts && opened && scratch.own_row_room_bytes) {
       auto prices = plan::build_request_prefill_prices(*out.prices, *loan_facts, *opened, *scratch.own_row_room_bytes,
