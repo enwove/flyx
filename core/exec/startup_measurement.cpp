@@ -918,7 +918,9 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
 std::string startup_cache_key(const StartupCacheIdentity& id) {
   return "startup_v4|" + sanitize(id.gpu_name) + "|" + std::to_string(id.mem_total) + "|sm" +
          std::to_string(id.sm_major) + "." + std::to_string(id.sm_minor) + "x" + std::to_string(id.sm_count) + "|" +
-         sanitize(id.driver_version) + "|" + sanitize(id.backend_name) + "|" + sanitize(id.backend_build);
+         sanitize(id.driver_version) + "|" + sanitize(id.backend_name) + "|" + sanitize(id.backend_build) +
+         (id.backend_options.empty() ? std::string{} : "|options=" + sanitize(id.backend_options)) +
+         (id.decode_path ? "|decode_path=" + std::to_string(*id.decode_path) : std::string{});
 }
 
 std::string model_startup_cache_key(const StartupCacheIdentity& id) {

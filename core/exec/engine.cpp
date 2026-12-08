@@ -8216,7 +8216,7 @@ flyx_open_options Engine::new_planner_build_open_opts(int gpu_layers, int gpu_ex
     } else if (cold_path == interfaces::ColdExpertPath::cpu) {
       append_opt("expert_path=cpu");
     } else if (cold_path == interfaces::ColdExpertPath::gpu_and_cpu) {
-      append_opt("expert_path=mapped");
+      append_opt("expert_path=hybrid");
       if (req_eh.empty() || req_eh == "0") append_opt("expert_hybrid=1");
     } else {
       append_opt("expert_path=mapped");
@@ -10217,6 +10217,9 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       step4_cache_id_.driver_version = os::gpu_driver_version();
       step4_cache_id_.backend_name = backend_name_;
       step4_cache_id_.backend_build = backend_build_;
+      step4_cache_id_.backend_options = clean_backend_opts;
+      if (!cold_opt_res.is_exact)
+        step4_cache_id_.decode_path = int(cold_opt_res.forced_path.value_or(interfaces::ColdExpertPath::gpu_reads_ram));
       step4_cache_id_.model_id = std::to_string(files_id_) + "|" + clean_backend_opts +
                                  "|ctx=" + std::to_string(target_ctx) +
                                  "|prefill=" + std::to_string(opt_.prefill_chunk);
@@ -11477,6 +11480,20 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     emit_trace_refusal(r);
     if (err) *err = r;
     return false;
+  }
+  if (!step4_cache_dir_.empty() && step4_cache_id_.decode_path != int(opened_cold_path)) {
+    // An automatically resolved opening can use another path than the load
+    // quote. Reuse measurements only from the mode the backend will run.
+    step4_cache_id_.decode_path = int(opened_cold_path);
+    new_planner_speed_ = {};
+    step4_round_dist_ = {};
+    double event_overhead_ms = 0;
+    (void)exec::load_startup_measurements(step4_cache_dir_, exec::startup_cache_key(step4_cache_id_),
+                                           &new_planner_speed_, &event_overhead_ms);
+    (void)exec::load_model_startup_measurements(step4_cache_dir_, exec::model_startup_cache_key(step4_cache_id_),
+                                                 &new_planner_speed_);
+    (void)exec::load_round_distribution(step4_cache_dir_, exec::round_distribution_cache_key(step4_cache_id_),
+                                        &step4_round_dist_);
   }
   {
     const bool lowered_layer_major = post_lower.prefill_order == FLYX_OBSERVED_ORDER_LAYER_BY_LAYER;
@@ -12801,57 +12818,6 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
           measured_loan_buffers = true;
         }
       }
-      if (can_make_room && api_->layer_residency && api_->prefill_workspace) {
-        plan::PlanFacts exact;
-        for (int64_t rows = 512; rows <= opt_.max_ctx; rows *= 2) append_prefill_workspaces(exact, int(rows));
-        std::sort(exact.memory.workspaces.begin(), exact.memory.workspaces.end(), [](const auto& a, const auto& b) {
-          return a.bytes > b.bytes;
-        });
-        const auto executor = shape_executor();
-        for (const auto& ws : exact.memory.workspaces) {
-          if (ws.order != interfaces::PrefillOrder::layer_by_layer) continue;
-          const double bytes = double(ws.bytes);
-          const plan::TimeSource time(new_planner_speed_, plan::BatchKind::single);
-          if (time.row_buffer_alloc_ms(bytes).ok && time.row_buffer_free_ms(bytes).ok) continue;
-          const auto sub = exec::query_prefill_workspace(api_, bm_, ws.sub_rows, interfaces::PrefillOrder::pass_by_pass);
-          if (!sub || (ws.bytes > sub->workspace_budget_bytes &&
-                       !make_room_for(ws.sub_rows, ws.bytes - std::min(ws.bytes, sub->workspace_bytes)))) {
-            startup_rep.scopes_skipped_for_vram.push_back("layer_major_row_buffers(" +
-                std::to_string(ws.rows_per_pass) + "," + std::to_string(ws.sub_rows) + "," + std::to_string(ws.bytes) + ")");
-            continue;
-          }
-          ForcedShape shape;
-          shape.width = ws.rows_per_pass;
-          shape.sub_rows = ws.sub_rows;
-          shape.order = ws.order;
-          double alloc_min = std::numeric_limits<double>::infinity(), alloc_max = 0;
-          double free_min = std::numeric_limits<double>::infinity(), free_max = 0;
-          constexpr int repeats = 3;
-          int samples = 0;
-          for (; samples < repeats; ++samples) {
-            flyx_plan* handle = nullptr;
-            const double start = os::now_ms();
-            if (!executor.lower_prefill(shape, true, &handle, nullptr)) break;
-            const double allocated = os::now_ms();
-            api_->plan_free(handle);
-            const double alloc_ms = std::max(1e-4, allocated - start);
-            const double free_ms = std::max(1e-4, os::now_ms() - allocated);
-            alloc_min = std::min(alloc_min, alloc_ms);
-            alloc_max = std::max(alloc_max, alloc_ms);
-            free_min = std::min(free_min, free_ms);
-            free_max = std::max(free_max, free_ms);
-          }
-          if (samples == repeats &&
-              plan::record_row_buffer_point(new_planner_speed_, false, bytes, alloc_min, alloc_max, samples, nullptr) &&
-              plan::record_row_buffer_point(new_planner_speed_, true, bytes, free_min, free_max, samples, nullptr)) {
-            startup_rep.scopes_measured += 2;
-            ++new_planner_speed_.version;
-            measured_loan_buffers = true;
-            if (opt_.verbose) log::info("flyx: measured layer workspace (%d rows, %d sub-rows, %llu bytes)",
-                                        ws.rows_per_pass, ws.sub_rows, (unsigned long long)ws.bytes);
-          }
-        }
-      }
       if (!restore_home()) {
         write_startup_trace();
         if (err) *err = fit_refusal_reason("unknown_room", "loan buffer measurement could not restore the opened placement");
@@ -12859,6 +12825,153 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       }
       if (measured_loan_buffers) {
         startup_rep.startup_measurement_ms += std::max(0.0, os::now_ms() - t0);
+        if (!step4_cache_dir_.empty())
+          (void)exec::save_model_startup_measurements(step4_cache_dir_, exec::model_startup_cache_key(step4_cache_id_),
+                                                      new_planner_speed_, nullptr);
+      }
+    }
+    const auto buf_slots = new_planner_.table ? new_planner_.table->weight_buffer_slots() : req.buffer_count;
+    const bool explicit_shapes = runtime_placement.available && model_layer_offset &&
+        runtime_placement.current.size() == last_decode_facts.memory.layers.size() + 2;
+    if (rank_request_loans || (explicit_shapes && live_abilities)) {
+      auto& facts = step4_loan_facts_.emplace();
+      facts.abilities = *live_abilities;
+      facts.memory.layers = last_decode_facts.memory.layers;
+      facts.memory.shared_row_buffers = runtime_baked.shared_row_buffers;
+      facts.memory.weight_buffer_slots = buf_slots.value_or(facts.memory.weight_buffer_slots);
+      facts.speed_table = new_planner_speed_;
+      facts.decode_round_mix = last_decode_facts.decode_round_mix;
+      facts.forced_width = opt_.prefill_chunk;
+      for (size_t l = 0; l < facts.memory.layers.size(); ++l) {
+        auto& layer = facts.memory.layers[l];
+        layer.experts_movable = !new_planner_layer_experts_fixed(l);
+        facts.memory.ring_slot_bytes = std::max(facts.memory.ring_slot_bytes, layer.dense_bytes);
+        // A mapped device page can have no pinned mirror. A drop is free of D2H only when the backend says it has one.
+        if (flyx_backend_has_expert_host_copy(api_)) {
+          for (int e = 0; e < layer.experts; ++e) {
+            if (api_->expert_host_copy(bm_, int32_t(l), e) != 1) {
+              layer.expert_has_host_copy = false;
+              break;
+            }
+          }
+        }
+      }
+      if (explicit_shapes) {
+        plan::PlanLayerMemory embed, head;
+        embed.kind = interfaces::LayerKind::embed;
+        head.kind = interfaces::LayerKind::head;
+        embed.dense_bytes = pass_layers.embed_bytes;
+        head.dense_bytes = pass_layers.head_bytes;
+        embed.embed_row_bytes = double(embed.dense_bytes) / std::max(1, model_->desc().vocab);
+        embed.direct_weight_access = runtime_baked.layer_static.front().direct_weight_access;
+        head.direct_weight_access = runtime_baked.layer_static.back().direct_weight_access;
+        if (pass_layers.tied) head.shared_residency_layer = 0;
+        for (auto& layer : facts.memory.layers) {
+          if (layer.shared_residency_layer >= 0) ++layer.shared_residency_layer;
+        }
+        facts.memory.layers.insert(facts.memory.layers.begin(), embed);
+        facts.memory.layers.push_back(head);
+        for (auto& layer : facts.memory.layers) layer.dense_movable = false;
+        std::vector<LayerMove> observations;
+        executor.measure_layer_moves(runtime_placement, &observations, nullptr);
+        for (const auto& move : observations) {
+          auto& layer = facts.memory.layers[move.layer];
+          const auto kind = move.layer == 0 ? FLYX_WEIGHT_EMBED :
+              move.layer + 1 == facts.memory.layers.size() ? FLYX_WEIGHT_HEAD : FLYX_WEIGHT_DENSE_LAYER;
+          const auto& drop = move.cost.to_host[kind];
+          const auto& bring = move.cost.to_device[kind];
+          layer.dense_movable = bring.bytes > 0;
+          layer.dense_has_host_copy = drop.bytes == 0;
+          if (!layer.dense_movable) continue;
+          layer.dense_bytes = bring.bytes;
+          facts.memory.ring_slot_bytes = std::max(facts.memory.ring_slot_bytes, layer.dense_bytes);
+          layer.dense_drop_ms = drop.ms;
+          layer.dense_bring_in_ms = bring.ms;
+        }
+        for (int64_t w = 512; w <= opt_.max_ctx; w *= 2) append_prefill_workspaces(facts, int(w));
+      } else {
+        const auto order = new_planner_.active.placement.order;
+        for (const int w : scopes.rows) {
+          if (w <= facts.memory.shared_row_buffers || w > engine_max_rows) continue;
+          if (const auto ws = exec::query_prefill_workspace(api_, bm_, w, order))
+            facts.memory.workspaces.push_back({w, order, ws->workspace_bytes});
+        }
+      }
+    }
+    if (explicit_shapes && step4_loan_facts_) {
+      const double start_probe = os::now_ms();
+      auto probe_facts = *step4_loan_facts_;
+      probe_facts.forced_width = 0;
+      auto workspaces = std::move(probe_facts.memory.workspaces);
+      std::sort(workspaces.begin(), workspaces.end(), [](const auto& a, const auto& b) { return a.bytes > b.bytes; });
+      auto home = new_planner_.active.placement;
+      home.layers.clear();
+      for (const auto& layer : runtime_placement.current)
+        home.layers.push_back({layer.dense_on_device, layer.resident_experts, opened_cold_path});
+      bool added = false;
+      for (const auto& ws : workspaces) {
+        if (ws.order != interfaces::PrefillOrder::layer_by_layer) continue;
+        const double bytes = double(ws.bytes);
+        const plan::TimeSource time(new_planner_speed_, plan::BatchKind::single);
+        if (time.row_buffer_alloc_ms(bytes).ok && time.row_buffer_free_ms(bytes).ok) continue;
+        auto skip = [&](const std::string& reason) {
+          const std::string shape = "layer_major_row_buffers(" + std::to_string(ws.rows_per_pass) + "," +
+              std::to_string(ws.sub_rows) + "," + std::to_string(ws.bytes) + "): " + reason;
+          startup_rep.scopes_skipped_for_vram.push_back(shape);
+          if (opt_.verbose) log::info("flyx: exact workspace probe refused: %s", shape.c_str());
+        };
+        const auto live = new_planner_live_available(has_device_budget);
+        if (!live || !live->free_vram_known) { skip("device room is unknown"); continue; }
+        const uint64_t room = live->free_vram - std::min(live->free_vram, probe_opts.committed_sequence_device_bytes);
+        probe_facts.memory.workspaces = {ws};
+        plan::SplitInput split;
+        split.pinned_move_room = live->pinned_host_budget;
+        const auto layouts = plan::LayoutGenerator::prefill_loans(probe_facts, home, room,
+                                                                  plan::make_single_key(ws.rows_per_pass), split, {});
+        if (layouts.empty()) { skip("the joint placement cannot fit beside the committed sequence"); continue; }
+        ForcedShape shape;
+        shape.width = ws.rows_per_pass;
+        shape.sub_rows = ws.sub_rows;
+        shape.order = ws.order;
+        for (const auto& layer : layouts.front().plan.layers)
+          shape.layers.push_back({layer.dense_on_device, layer.resident_experts});
+        ShapeMoveReport move;
+        std::string reason;
+        if (!executor.apply_residency(shape.layers, &move, &reason)) { skip(reason); continue; }
+        double alloc_min = std::numeric_limits<double>::infinity(), alloc_max = 0;
+        double free_min = std::numeric_limits<double>::infinity(), free_max = 0;
+        constexpr int repeats = 3;
+        int samples = 0;
+        for (; samples < repeats; ++samples) {
+          flyx_plan* handle = nullptr;
+          const double start = os::now_ms();
+          if (!executor.lower_prefill(shape, true, &handle, &reason)) break;
+          const double allocated = os::now_ms();
+          api_->plan_free(handle);
+          const double alloc_ms = std::max(1e-4, allocated - start);
+          const double free_ms = std::max(1e-4, os::now_ms() - allocated);
+          alloc_min = std::min(alloc_min, alloc_ms);
+          alloc_max = std::max(alloc_max, alloc_ms);
+          free_min = std::min(free_min, free_ms);
+          free_max = std::max(free_max, free_ms);
+        }
+        if (move.moved && !executor.apply_residency(runtime_placement.current, nullptr, err)) {
+          write_startup_trace();
+          return false;
+        }
+        if (samples != repeats) { skip(reason); continue; }
+        if (plan::record_row_buffer_point(new_planner_speed_, false, bytes, alloc_min, alloc_max, samples, nullptr) &&
+            plan::record_row_buffer_point(new_planner_speed_, true, bytes, free_min, free_max, samples, nullptr)) {
+          startup_rep.scopes_measured += 2;
+          ++new_planner_speed_.version;
+          added = true;
+          if (opt_.verbose) log::info("flyx: measured layer workspace (%d rows, %d sub-rows, %llu bytes)",
+                                      ws.rows_per_pass, ws.sub_rows, (unsigned long long)ws.bytes);
+        }
+      }
+      startup_rep.startup_measurement_ms += std::max(0.0, os::now_ms() - start_probe);
+      if (added) {
+        step4_loan_facts_->speed_table = new_planner_speed_;
         if (!step4_cache_dir_.empty())
           (void)exec::save_model_startup_measurements(step4_cache_dir_, exec::model_startup_cache_key(step4_cache_id_),
                                                       new_planner_speed_, nullptr);
@@ -12980,74 +13093,6 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     fused_dom.collect_trace = single_dom.collect_trace;
     fused_dom.plain_mode = false;
 
-    const auto buf_slots = new_planner_.table ? new_planner_.table->weight_buffer_slots() : req.buffer_count;
-    const bool explicit_shapes = runtime_placement.available && model_layer_offset &&
-        runtime_placement.current.size() == last_decode_facts.memory.layers.size() + 2;
-    if (rank_request_loans || (explicit_shapes && live_abilities)) {
-      auto& facts = step4_loan_facts_.emplace();
-      facts.abilities = *live_abilities;
-      facts.memory.layers = last_decode_facts.memory.layers;
-      facts.memory.shared_row_buffers = runtime_baked.shared_row_buffers;
-      facts.memory.weight_buffer_slots = buf_slots.value_or(facts.memory.weight_buffer_slots);
-      facts.speed_table = new_planner_speed_;
-      facts.decode_round_mix = last_decode_facts.decode_round_mix;
-      facts.forced_width = opt_.prefill_chunk;
-      for (size_t l = 0; l < facts.memory.layers.size(); ++l) {
-        auto& layer = facts.memory.layers[l];
-        layer.experts_movable = !new_planner_layer_experts_fixed(l);
-        facts.memory.ring_slot_bytes = std::max(facts.memory.ring_slot_bytes, layer.dense_bytes);
-        // A mapped device page can have no pinned mirror. A drop is free of D2H only when the backend says it has one.
-        if (flyx_backend_has_expert_host_copy(api_)) {
-          for (int e = 0; e < layer.experts; ++e) {
-            if (api_->expert_host_copy(bm_, int32_t(l), e) != 1) {
-              layer.expert_has_host_copy = false;
-              break;
-            }
-          }
-        }
-      }
-      if (explicit_shapes) {
-        plan::PlanLayerMemory embed, head;
-        embed.kind = interfaces::LayerKind::embed;
-        head.kind = interfaces::LayerKind::head;
-        embed.dense_bytes = pass_layers.embed_bytes;
-        head.dense_bytes = pass_layers.head_bytes;
-        embed.embed_row_bytes = double(embed.dense_bytes) / std::max(1, model_->desc().vocab);
-        embed.direct_weight_access = runtime_baked.layer_static.front().direct_weight_access;
-        head.direct_weight_access = runtime_baked.layer_static.back().direct_weight_access;
-        if (pass_layers.tied) head.shared_residency_layer = 0;
-        for (auto& layer : facts.memory.layers) {
-          if (layer.shared_residency_layer >= 0) ++layer.shared_residency_layer;
-        }
-        facts.memory.layers.insert(facts.memory.layers.begin(), embed);
-        facts.memory.layers.push_back(head);
-        for (auto& layer : facts.memory.layers) layer.dense_movable = false;
-        std::vector<LayerMove> observations;
-        executor.measure_layer_moves(runtime_placement, &observations, nullptr);
-        for (const auto& move : observations) {
-          auto& layer = facts.memory.layers[move.layer];
-          const auto kind = move.layer == 0 ? FLYX_WEIGHT_EMBED :
-              move.layer + 1 == facts.memory.layers.size() ? FLYX_WEIGHT_HEAD : FLYX_WEIGHT_DENSE_LAYER;
-          const auto& drop = move.cost.to_host[kind];
-          const auto& bring = move.cost.to_device[kind];
-          layer.dense_movable = bring.bytes > 0;
-          layer.dense_has_host_copy = drop.bytes == 0;
-          if (!layer.dense_movable) continue;
-          layer.dense_bytes = bring.bytes;
-          facts.memory.ring_slot_bytes = std::max(facts.memory.ring_slot_bytes, layer.dense_bytes);
-          layer.dense_drop_ms = drop.ms;
-          layer.dense_bring_in_ms = bring.ms;
-        }
-        for (int64_t w = 512; w <= opt_.max_ctx; w *= 2) append_prefill_workspaces(facts, int(w));
-      } else {
-        const auto order = new_planner_.active.placement.order;
-        for (const int w : scopes.rows) {
-          if (w <= facts.memory.shared_row_buffers || w > engine_max_rows) continue;
-          if (const auto ws = exec::query_prefill_workspace(api_, bm_, w, order))
-            facts.memory.workspaces.push_back({w, order, ws->workspace_bytes});
-        }
-      }
-    }
     if (live_abilities && model_layer_offset && max_experts == 0 && step4_plan_trace_) {
       const auto shared = exec::query_prefill_workspace(api_, bm_, runtime_baked.shared_row_buffers,
                                                         interfaces::PrefillOrder::pass_by_pass);

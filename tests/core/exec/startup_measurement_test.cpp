@@ -1270,6 +1270,28 @@ void test_probe_uses_exact_weight_storage_representative() {
         "measured points retain the observed clock");
 }
 
+void test_hybrid_and_fixed_map_do_not_share_measurements() {
+  exec::StartupCacheIdentity fixed;
+  fixed.gpu_name = "test GPU";
+  fixed.backend_name = "cuda";
+  fixed.backend_build = "same build";
+  fixed.model_id = "same model";
+  fixed.drafter_id = "same drafter";
+  fixed.backend_options = "expert_hybrid=0";
+  auto hybrid = fixed;
+  hybrid.backend_options = "expert_hybrid=1,expert_adapt=1,expert_profile=1";
+  check(exec::startup_cache_key(fixed) != exec::startup_cache_key(hybrid),
+        "the same GPU and build keep separate fixed-map and hybrid kernel measurements");
+  check(exec::model_startup_cache_key(fixed) != exec::model_startup_cache_key(hybrid) &&
+        exec::round_distribution_cache_key(fixed) != exec::round_distribution_cache_key(hybrid),
+        "model timings and decode width histories follow the active backend selectors too");
+  fixed.backend_options = hybrid.backend_options = "expert_path=exact";
+  fixed.decode_path = int(interfaces::ColdExpertPath::gpu_reads_ram);
+  hybrid.decode_path = int(interfaces::ColdExpertPath::gpu_and_cpu);
+  check(exec::startup_cache_key(fixed) != exec::startup_cache_key(hybrid),
+        "different resolved paths from the same selector keep distinct timings");
+}
+
 void test_workspace_shortfall_retains_measured_wide_scope() {
   exec::ScopesToMeasure scopes;
   scopes.measure_event_overhead = false;
@@ -1576,6 +1598,7 @@ int main() {
   test_non_grid_tail_and_exact_width_shortfall();
   test_probe_uses_exact_weight_storage_representative();
   test_workspace_shortfall_retains_measured_wide_scope();
+  test_hybrid_and_fixed_map_do_not_share_measurements();
   test_backend_ladder_ignores_serving_boundary();
   test_serving_row_buffer_ladder_reaches_below_512_rows();
   test_residency_ladder_reaches_the_largest_feasible_split();

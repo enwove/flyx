@@ -360,6 +360,8 @@ struct StartupCacheIdentity {
   std::string driver_version;
   std::string backend_name;
   std::string backend_build;
+  std::string backend_options;  // selectors that change the measured execution path
+  std::optional<int> decode_path;  // effective cold expert path, once the model is open
   std::string model_id;    // used for RoundDistribution key
   std::string drafter_id;  // used for RoundDistribution key
 };
