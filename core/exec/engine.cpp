@@ -9884,9 +9884,12 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   int max_experts = 0;
   uint64_t last_observed_backend_epoch = 0;
   uint64_t bound_weight_overhead = 0;
+  uint64_t bound_session_overhead = 0;
   uint64_t prebind_weight_quote = 0;
   std::optional<uint64_t> prebind_device_room;
   uint64_t observed_weight_overhead = 0;
+  uint64_t observed_session_overhead = 0;
+  bool lowered_for_admission = false;
   plan::PlanFacts last_decode_facts;
   plan::DecodeLayoutReport last_decode_report;
   std::vector<plan::LayerResidency> last_decode_residency;
@@ -10122,7 +10125,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
                     0, int64_t(est.session_bytes) + int64_t(q.rows_per_pass - 256) * int64_t(est.session_row_bytes)) +
                     gather
               : 0;
-      sz.device = uint64_t(std::max<int64_t>(0, sess));
+      sz.device = new_planner_sat_add(uint64_t(std::max<int64_t>(0, sess)), bound_session_overhead);
       sz.device_positions = q_layout.device_positions;
       sz.strata_from = q.kv_full_precision_rows > 0 ? std::min(q.kv_full_precision_rows, q_layout.max_ctx)
                                                      : q_layout.max_ctx;
@@ -10418,7 +10421,8 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
           res_facts.memory.workspaces.push_back(
               plan::WorkspaceSize{opt_.prefill_chunk, interfaces::PrefillOrder::pass_by_pass, ws_wide});
         }
-        const uint64_t total_sess = new_planner_sat_mul(r0_est.session_bytes, eff_sessions);
+        const uint64_t total_sess = new_planner_sat_mul(
+            new_planner_sat_add(r0_est.session_bytes, bound_session_overhead), eff_sessions);
         res_facts.memory.committed_state_bytes = total_sess > total_kv_bytes ? total_sess - total_kv_bytes : 0;
       }
       // Movable layouts acquire request workspace after releasing weights. The
@@ -11128,6 +11132,8 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     prebind_weight_quote = 0;
     prebind_device_room.reset();
     observed_weight_overhead = 0;
+    observed_session_overhead = 0;
+    lowered_for_admission = false;
     if (!movable.empty()) {
       uint64_t free = 0, total = 0;
       flyx_load_estimate raw{};
@@ -11223,6 +11229,20 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
               ", which makes quoted rows_per_pass=" + std::to_string(winner.rows_per_pass) +
               " illegal (refusing to execute unquoted width)"));
     }
+    if (prebind_weight_quote) {
+      const auto cold = op.cold_path == FLYX_OBSERVED_COLD_GPU_AND_CPU ? interfaces::ColdExpertPath::gpu_and_cpu
+                        : op.cold_path == FLYX_OBSERVED_COLD_CPU ? interfaces::ColdExpertPath::cpu
+                                                               : interfaces::ColdExpertPath::gpu_reads_ram;
+      const bool trees = requested_trees || (!opt_.draft_trees_given && opt_.speculative &&
+                                              model_->draft_trees_by_default() && tiers.method != FLYX_KV_STRATA);
+      std::string lower_err;
+      // Lowering establishes the live round workspaces and their session bill.
+      if (!lower_plans_explicit(api_, bm_, *model_, winner.rows_per_pass, opt_.width, opt_.lookup && opt_.speculative,
+                                trees, cold, winner.order, &plans_, &lower_err, opt_.adaptive)) {
+        return fail_obs(lower_err);
+      }
+      lowered_for_admission = true;
+    }
     flyx_seq_layout opened_layout{};
     opened_layout.max_ctx = winner.max_ctx;
     opened_layout.device_positions =
@@ -11252,6 +11272,10 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     if (real_seq.device_positions == INT32_MAX && winner.max_ctx > 0) {
       real_seq.device_positions = winner.max_ctx;
     }
+    if (prebind_weight_quote) {
+      observed_session_overhead = new_planner_sat_add(
+          bound_session_overhead, real_seq.device - std::min(real_seq.device, winner.session.device_bytes));
+    }
     flyx_memory_info mi{};
     bool have_mi = false;
     if (api_->memory) {
@@ -11264,6 +11288,11 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     if (have_mi && op.device_weight_bytes != mi.weights) {
       return fail_obs("opened_placement() device_weight_bytes (" + std::to_string(op.device_weight_bytes) +
                       ") disagrees with memory().weights (" + std::to_string(mi.weights) + ")");
+    }
+    if (opt_.verbose && prebind_weight_quote && have_mi) {
+      log::info("flyx: movable admission: weights %llu quoted, %llu bound B; session %llu quoted, %llu bound B",
+                (unsigned long long)prebind_weight_quote, (unsigned long long)mi.weights,
+                (unsigned long long)winner.session.device_bytes, (unsigned long long)real_seq.device);
     }
     const auto live_snap = query_live_available();
     if (!live_snap) return fail_obs("live resource snapshot unavailable after open");
@@ -11296,8 +11325,9 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         // Preserve a negative post-bind balance. Saturating it to zero for
         // admission would understate the footprint used to re-quote the load.
         const uint64_t past_reserve = reserve - std::min(mi.free, reserve);
-        const uint64_t footprint = std::max(obs.model_device_weights,
-                                             new_planner_sat_add(device_room_spent, past_reserve));
+        const uint64_t device_spent_with_workspace = new_planner_sat_add(device_room_spent, past_reserve);
+        const uint64_t footprint = std::max(obs.model_device_weights, device_spent_with_workspace -
+                                             std::min(device_spent_with_workspace, obs.model_device_workspace));
         observed_weight_overhead = footprint - std::min(footprint, prebind_weight_quote);
       }
     } else {
@@ -11366,14 +11396,16 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     std::lock_guard lock(generations_mu_);
     if (generations_.load() == 0) {
       auto result = run_new_planner_load(req);
-      // An owned dense slot or a private copy of a shared source tensor only
-      // has an exact size after binding. Requote the same load using the
-      // observed total before attempting admission again.
-      if (!result.ok && observed_weight_overhead > bound_weight_overhead &&
+      // Binding can reveal extra weight storage or a larger committed sequence.
+      // Requote the same load with the observed difference in its own byte term.
+      if (!result.ok && (observed_weight_overhead > bound_weight_overhead ||
+                         observed_session_overhead > bound_session_overhead) &&
           result.refuse_reason.starts_with("vram: real opened")) {
-        bound_weight_overhead = observed_weight_overhead;
-        log::info("flyx: movable load measured %llu additional device bytes; requoting admission",
-                  (unsigned long long)bound_weight_overhead);
+        bound_weight_overhead = std::max(bound_weight_overhead, observed_weight_overhead);
+        bound_session_overhead = std::max(bound_session_overhead, observed_session_overhead);
+        log::info("flyx: movable load measured %llu additional weight B and %llu additional device B per session; "
+                  "requoting admission", (unsigned long long)bound_weight_overhead,
+                  (unsigned long long)bound_session_overhead);
         std::string sizing_error;
         if (rebuild_for_current_model(&req, &sizing_error)) return run_new_planner_load(req);
         if (!sizing_error.empty()) result.refuse_reason = std::move(sizing_error);
@@ -11422,7 +11454,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       (out.observed_after_open && out.observed_after_open->active_candidate)
           ? plan::plan_cold_path(out.observed_after_open->active_candidate->placement)
           : out.winner.cold_path;
-  {
+  if (!lowered_for_admission) {
     std::string lower_err;
     if (!lower_plans_explicit(api_, bm_, *model_, prefill_chunk_, opt_.width, opt_.lookup && opt_.speculative,
                               opt_.draft_trees, opened_cold_path, out.winner.order, &plans_, &lower_err,
