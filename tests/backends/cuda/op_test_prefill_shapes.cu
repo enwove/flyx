@@ -25,7 +25,10 @@ std::vector<uint8_t> bytes_of(const T* p, size_t n) {
 // into float32 rows and into the output projection's 8-bit rows.  Passes of 17..33 rows after 1007..1009 tokens
 // (the bias table's extent 1024 reached by the pass's own rows: a pass's last warp holds rows past its end, which
 // take no relative bias and read no uninitialized register, under compute-sanitizer too) also run against the
-// kernel without attn_full_tiles (both on the one-head kernel, which the option changes), whose bits they must give.
+// kernel without attn_full_tiles (both on the one-head kernel, which the option changes), whose bits they must give:
+// the one-head kernel with full tiles, and the pass's other blocks, a KV head's three query heads in one (the
+// grouped kernel, attn_gqa_block=1 without a table; the wide kernel, attn_gqa_block=2), whose last warp holds
+// such rows too.
 void test_rel_flash(int tuned, const KernelOptions& base, const Scratch& scratch) {
   constexpr int nh = 24, nkv = 8, hd = 128, dr = 16, extent = 1024, q_dim = nh * hd, kv_dim = nkv * hd;
   for (const int window : {1024, 0}) {
@@ -57,7 +60,7 @@ void test_rel_flash(int tuned, const KernelOptions& base, const Scratch& scratch
         DevParams* P = params(ctx);
         float* out = dev<float>(size_t(rows) * q_dim);
         float* part = dev<float>(attention_partial_floats(FLYX_MAX_ROWS, nh, hd, 8));
-        auto run = [&](int tuning, bool q8, bool full_tiles = true, bool gqa_block = true) {
+        auto run = [&](int tuning, bool q8, bool full_tiles = true, int gqa_block = 1) {
           KernelOptions o = base;
           o.tuning = tuning;
           o.attn_full_tiles = full_tiles;
@@ -80,9 +83,14 @@ void test_rel_flash(int tuned, const KernelOptions& base, const Scratch& scratch
         check("rel_flash_heads, 8-bit rows, " + tag, run(tuned, true) == run(-1, true));
         // attn_full_tiles only changes k_rel_flash_prefill: without attn_gqa_block both arms run that kernel (with it, and
         // no table rule, 24:8 x 128 takes the grouped one whatever the toggle says)
-        if (rows <= 33 && ctx >= 1007 && ctx <= 1009)
-          check("rel_flash_heads, full tiles against none, " + tag,
-                run(-1, false, true, false) == run(-1, false, false, false));
+        if (rows <= 33 && ctx >= 1007 && ctx <= 1009) {
+          const auto none = run(-1, false, false, 0), none8 = run(-1, true, false, 0);
+          check("rel_flash_heads, full tiles against none, " + tag, run(-1, false, true, 0) == none);
+          check("rel_flash_heads, the grouped kernel against a head a block without full tiles, " + tag,
+                run(-1, false, true, 1) == none && run(-1, true, true, 1) == none8);
+          check("rel_flash_heads, the wide kernel against a head a block without full tiles, " + tag,
+                run(-1, false, true, 2) == none && run(-1, true, true, 2) == none8);
+        }
         for (void* p : {static_cast<void*>(q), static_cast<void*>(r), static_cast<void*>(bias),
                         static_cast<void*>(sink), static_cast<void*>(gate), static_cast<void*>(dk),
                         static_cast<void*>(dv), static_cast<void*>(ks), static_cast<void*>(vs), static_cast<void*>(P),
