@@ -431,7 +431,9 @@ void bench_moe() {
 // K = 1152 into its slots and the weighted sum; Qwen4-35B-A3B: 256 experts, 8 a row, gate|up K = 2048, down K = 512.
 // Rows routed with a fixed skew (Zipf 0.8 over a shuffled bank, as real routers favour some experts); a type whose
 // blocks do not divide K is skipped.  3 warm-up and 10 timed calls, and the FNV-1a hash of the outputs (a kernel
-// change that keeps the bits keeps it).
+// change that keeps the bits keeps it).  Under fp4 a line after a result says which of moe_w4a4's kernels its 13
+// calls took and how many of the launches were fallbacks (the launcher's counts, path_taken): with `tma` the ring
+// with the experts' scales in TMA boxes, where the device and the driver run it.
 void bench_moe_prefill(int argc, char** argv) {
   const std::string type = argc > 2 ? argv[2] : "all";
   const int rows = argc > 3 ? std::atoi(argv[3]) : 1024;
@@ -582,6 +584,11 @@ void bench_moe_prefill(int argc, char** argv) {
         else moe_gate_up(x, H, W, eidx, rows, top, I, K, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, true, gu_out, I, &sc, launch);
       };
       CK(cudaStreamSynchronize(st));
+      // moe_w4a4's kernels (NVFP4 experts on FP4 inputs) by the launcher's counts: the ring and the cp.async tiles
+      // give one checksum, so only the counts say which of them the calls below timed.
+      const char* const w4a4_paths[] = {kMoeW4a4Ring, kMoeW4a4RingCp, kMoeW4a4Tiles};
+      PathTaken w4a4_then[3];
+      for (int i = 0; i < 3; ++i) w4a4_then[i] = path_taken(w4a4_paths[i]);
       double ms = 0;
       {
         for (int i = 0; i < 3; ++i) call();
@@ -601,6 +608,12 @@ void bench_moe_prefill(int argc, char** argv) {
       const uint64_t h = down ? hash_of(y, size_t(rows) * H) : hash_of(gu_out, pairs * I);
       std::printf("%-7s %-8s %5d %8.1f %9.2f  %016llx\n", down ? "down" : "gate|up", c.name, rows, ms * 1e3,
                   2 * macs / (ms * 1e9), static_cast<unsigned long long>(h));
+      for (int i = 0; i < 3; ++i) {
+        const PathTaken now = path_taken(w4a4_paths[i]);
+        if (now.launches > w4a4_then[i].launches)
+          std::printf("        %ld launches of %s (%ld of them fallbacks)\n", now.launches - w4a4_then[i].launches,
+                      w4a4_paths[i], now.fell_back - w4a4_then[i].fell_back);
+      }
       std::fflush(stdout);
     }
     if (nvfp4) {
