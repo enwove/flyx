@@ -295,8 +295,11 @@ void SpecController::commit(size_t round, int context) {
   preview(context, kAnyWidth, true, nullptr, nullptr, &other_ms_);  // what a restarting drafter's rounds beat now
   const int best = static_cast<int>(round);
   const int drafter = (*drafters_)[round];
-  // Each plain round pays in once; a drafted round ends the fallback and
-  // consumes its credit. Dropping any surplus cannot increase probe spending.
+  // Each plain round pays in kRetryShare of its measured cost; a drafted round
+  // ends the fallback and consumes the credit.  Retries during the fallback are
+  // thus capped at 5% of the plain decode time, while drafting before the first
+  // fallback to plain sits outside this budget.  Dropping any surplus cannot
+  // increase retry spending.
   if (!idle_.empty()) retry_ms_ = drafter < 0 ? retry_ms_ + kRetryShare * cost(round, context) : 0.0;
   if (drafter >= 0) {
     auto it = std::find(untried_.begin(), untried_.end(), drafter);

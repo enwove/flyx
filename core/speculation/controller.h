@@ -179,7 +179,9 @@ class SpecController {
   static constexpr double kCreditCap = 1.25;
   // The moving average of a drafter's acceptance by position: over roughly the last ten rounds.
   static constexpr double kAcceptKeep = 0.9;
-  // Worst-case extra priced time allowed for retrying a drafter while plain decoding.
+  // Retries during a fallback to plain decoding are capped at 5% of the plain decode time (kRetryShare = 0.05:
+  // each plain round contributes that share of its measured cost).  Initial drafting before the first fallback to
+  // plain sits outside this retry budget: about 2.5% of a 256-token request at 0% acceptance.
   static constexpr double kRetryShare = 0.05;
 
   // Round i verifies widths[i] drafts of drafter drafters[i] (-1: none) and costs cost_ms[i] at a context of cost_at
@@ -289,7 +291,7 @@ class SpecController {
   std::vector<PerPosition> accept_;        // per drafter: P(draft i accepted | drafts before it were), moving average
   std::vector<PerPosition> hits_, rounds_;  // per drafter: the drafter estimate's counts
   std::vector<int> idle_;                  // per drafter: rounds chosen since it last drafted
-  double retry_ms_ = 0.0;                  // plain-round credit since the last draft launch
+  double retry_ms_ = 0.0;                  // kRetryShare of the plain rounds' cost since the last drafted round
   int plain_seen_ = 0;                     // plain results since the last informative draft result
   std::vector<int> untried_;               // drafters that have not drafted yet, in order
   // Per drafter whose state follows its own rounds only: its warm-up round (-1: none, the drafter does not restart),
