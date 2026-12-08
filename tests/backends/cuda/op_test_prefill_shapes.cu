@@ -1,0 +1,105 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// A GPU table's choices between prompt-pass kernels (variants/prefill_shapes.h: rtx5070ti's
+// [[rel_flash_heads]]) give a row the bits the kernel without the rule gives, at every
+// band's edges.
+#include "backends/cuda/variants/prefill_shapes.h"
+#include "tests/backends/cuda/op_test.cuh"
+
+namespace flyx::optest {
+namespace {
+
+void check(const std::string& what, bool ok) {
+  std::printf("  %-4s %s\n", ok ? "ok" : "FAIL", what.c_str());
+  if (!ok) ++g_fail;
+}
+
+template <class T>
+std::vector<uint8_t> bytes_of(const T* p, size_t n) {
+  CK(cudaDeviceSynchronize());
+  std::vector<uint8_t> v(n * sizeof(T));
+  CK(cudaMemcpy(v.data(), p, v.size(), cudaMemcpyDeviceToHost));
+  return v;
+}
+
+// Inkling-2's relative attention (24 query heads, 8 K/V heads x 128, FP8 cache, window 1024 or the full context),
+// into float32 rows and into the output projection's 8-bit rows.
+void test_rel_flash(int tuned, const KernelOptions& base, const Scratch& scratch) {
+  constexpr int nh = 24, nkv = 8, hd = 128, dr = 16, extent = 1024, q_dim = nh * hd, kv_dim = nkv * hd;
+  for (const int window : {1024, 0}) {
+    for (const int ctx : {0, 1500}) {
+      for (const int rows : {17, 33, 64, 65, 128, 129, 256, 257, 384, 561}) {
+        seed("rel_flash_heads", window, ctx, rows);
+        const size_t pos = size_t(ctx) + rows + 16;
+        float* q = up(randv(size_t(rows) * q_dim, 0.3));
+        float* r = up(randv(size_t(rows) * nh * dr, 0.3));
+        float* bias = up(randv(size_t(extent) * dr, 0.1));
+        float* sink = up(randv(size_t(rows) * nh));
+        float* gate = up(randv(size_t(rows) * q_dim));
+        std::vector<uint8_t> k8(pos * kv_dim), v8(pos * kv_dim);
+        for (auto& c : k8) c = uint8_t(rng() % 96u);
+        for (auto& c : v8) c = uint8_t(rng() % 96u);
+        uint8_t* dk = dev<uint8_t>(k8.size());
+        uint8_t* dv = dev<uint8_t>(v8.size());
+        CK(cudaMemcpy(dk, k8.data(), k8.size(), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dv, v8.data(), v8.size(), cudaMemcpyHostToDevice));
+        std::vector<float> s(pos * nkv, 0.015f);
+        float* ks = dev<float>(s.size());
+        float* vs = dev<float>(s.size());
+        CK(cudaMemcpy(ks, s.data(), s.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(vs, s.data(), s.size() * 4, cudaMemcpyHostToDevice));
+        const KvRef kv{dk, dv, ks, vs};
+        DevParams* P = params(ctx);
+        float* out = dev<float>(size_t(rows) * q_dim);
+        float* part = dev<float>(attention_partial_floats(FLYX_MAX_ROWS, nh, hd, 8));
+        auto run = [&](int tuning, bool q8) {
+          KernelOptions o = base;
+          o.tuning = tuning;
+          Launch L;
+          L.scratch = &scratch;
+          L.opt = &o;
+          rel_attention(q, r, kv, bias, sink, nh, gate, q_dim, nh, nkv, hd, dr, extent, window, rows, P,
+                        q8 ? nullptr : out, q_dim, part, 8, L, 0, {}, q8);
+          if (!q8) return bytes_of(out, size_t(rows) * q_dim);
+          auto codes = bytes_of(scratch.q8, size_t(rows) * q_dim);
+          const auto scales = bytes_of(scratch.q8_scale, size_t(rows) * q_dim / 32);
+          codes.insert(codes.end(), scales.begin(), scales.end());
+          return codes;
+        };
+        const std::string tag = std::string(window ? "sliding" : "full") + " ctx " + std::to_string(ctx) + " rows " +
+                                std::to_string(rows) +
+                                (rel_flash_heads(tuned, nh, nkv, hd, window > 0, rows) ? " (a block a head)" : "");
+        check("rel_flash_heads, float32 rows, " + tag, run(tuned, false) == run(-1, false));
+        check("rel_flash_heads, 8-bit rows, " + tag, run(tuned, true) == run(-1, true));
+        for (void* p : {static_cast<void*>(q), static_cast<void*>(r), static_cast<void*>(bias),
+                        static_cast<void*>(sink), static_cast<void*>(gate), static_cast<void*>(dk),
+                        static_cast<void*>(dv), static_cast<void*>(ks), static_cast<void*>(vs), static_cast<void*>(P),
+                        static_cast<void*>(out), static_cast<void*>(part)})
+          CK(cudaFree(p));
+      }
+    }
+  }
+}
+
+}  // namespace
+
+void test_prefill_shapes() {
+  std::printf("the GPU table's prompt-pass shapes (rtx5070ti), against the kernels without them\n");
+  const int tuned = gemm_tuning_named("rtx5070ti");
+  check("an rtx5070ti table", tuned >= 0);
+  check("its rules choose, and no table's none",
+        rel_flash_heads(tuned, 24, 8, 128, true, 1024) &&
+            !rel_flash_heads(-1, 24, 8, 128, true, 1024) &&
+            rel_flash_heads(tuned, 24, 8, 128, false, 1024) &&
+            !rel_flash_heads(tuned, 24, 8, 128, false, 200));
+  // the engine's options: every prompt-pass option as the backend has it
+  const KernelOptions engine;
+  constexpr int rows = 4400, k_max = 4608;
+  const size_t bytes = scratch_bytes(rows, k_max);
+  unsigned char* mem = dev<unsigned char>(bytes);
+  const Scratch scratch = scratch_in(mem, bytes, rows, k_max);
+  test_rel_flash(tuned, engine, scratch);
+  CK(cudaDeviceSynchronize());
+  CK(cudaFree(mem));
+}
+
+}  // namespace flyx::optest

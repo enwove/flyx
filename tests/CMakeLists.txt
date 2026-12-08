@@ -996,6 +996,7 @@ if(TARGET flyx-cuda)
                  backends/cuda/op_test_dv.cu backends/cuda/op_test_vision.cu
                  backends/cuda/op_test_inkling2.cu backends/cuda/op_test_dspine.cu backends/cuda/op_test_separate.cu
                  backends/cuda/op_test_hybrid.cu backends/cuda/op_test_gpt_oss.cu backends/cuda/op_test_gemma4.cu
+                 backends/cuda/op_test_prefill_shapes.cu
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/hybrid_pool.cpp
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_work_executor.cpp
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_pool.cpp

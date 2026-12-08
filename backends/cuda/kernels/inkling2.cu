@@ -15,6 +15,7 @@
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/variants/prefill_shapes.h"
 
 namespace flyx::cuda {
 namespace {
@@ -3354,7 +3355,8 @@ bool launch_rel_flash(const float* q, const float* r, KvRef kv, const float* rel
   const Out dst = (!win.state || win.last) ? (out ? Out{out, nullptr, nullptr} : split_out(L, rows, nh * HD, q8))
                                            : Out{nullptr, nullptr, nullptr};
   if constexpr (HD == 128) {
-    if (opts(L).attn_gqa_block && nkv > 0 && nh == 3 * nkv) {
+    if (opts(L).attn_gqa_block && nkv > 0 && nh == 3 * nkv &&
+        !rel_flash_heads(opts(L).tuning, nh, nkv, HD, window > 0, rows)) {  // the GPU's table: a block a query head
       const size_t smem = rel_flash_gqa3_smem(d_rel);
       static const bool ready_gqa3 = set_dynamic_smem(k_rel_flash_prefill_gqa3<FP8>, rel_flash_gqa3_smem(64));
       (void)ready_gqa3;
