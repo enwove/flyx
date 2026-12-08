@@ -1438,12 +1438,23 @@ namespace flyx::cuda {
 // routed experts and head run once on every row, each sequence's gated delta nets, attention (QSA indexers and groups
 // included) and PLE window on its own rows.  Every layer and expert resident on the device (no offload runtime), a
 // PLE table the kernels read where it is (on the device, or in mapped host memory: not one fetched through a
-// sequence's stage), no adapters, and no drafter but the stack's own MTP layer.
+// sequence's stage), no adapters, and no drafter but the stack's own MTP layer.  Its attention blocks are what
+// attn_seqs runs for a sequence, as batch_takes holds a dense stack's to what attn_rows runs (q|k|v from w_in with
+// no biases, rope_table's rotary, 1 / sqrt(hd) as the scores' scale, every key (no window or sinks), o added
+// straight to x with no bias: none of Gemma 4's stages), and no block reads per-layer inputs, which a shared round
+// has no node for.
 inline bool hc_round_model(const flyx_bmodel* m) {
-  if (m->need.hc_streams == 0 || m->offload || m->need.lora > 0) return false;
-  if (m->dflash_block >= 0 || m->dv_block >= 0 || m->eagle4_block >= 0 || m->dspark_block >= 0) return false;
-  for (const Block& b : m->blocks)
+  if (m->need.hc_streams == 0 || m->offload || m->need.lora > 0 || m->need.per_layer > 0) return false;
+  if (m->dflash_block >= 0 || m->dv_block >= 0 || m->eagle4_block >= 0 || m->dspark_block >= 0 ||
+      m->kv_shared_mtp_block >= 0)
+    return false;
+  for (const Block& b : m->blocks) {
     if (const auto* p = std::get_if<PleBlock>(&b); p && !p->table) return false;
+    if (const auto* a = std::get_if<AttnBlock>(&b);
+        a && (a->qkv_b || a->o_b || a->sinks || a->window > 0 || a->rope || a->v_from_k || a->v_eps > 0.f ||
+              a->kv_shared || a->post_norm.w || a->scale != 1.f / std::sqrt(float(a->hd))))
+      return false;
+  }
   return true;
 }
 
@@ -1459,7 +1470,7 @@ inline bool serial_batch_model(const flyx_bmodel* m) {
   if (m->need.index_proj > 0 || m->need.index_group > 0 || m->need.ple_embed > 0) return true;
   if (m->need.max_bank > 0)
     return m->offload || m->need.lora > 0 || m->mtp_block >= 0 || m->dflash_block >= 0 || m->dv_block >= 0 ||
-           m->eagle4_block >= 0;
+           m->eagle4_block >= 0 || m->kv_shared_mtp_block >= 0;
   return m->need.moe_experts > 0 || m->dspark_block >= 0;
 }
 
