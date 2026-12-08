@@ -481,8 +481,8 @@ CUresult move_access(const Vmm& v, CUdeviceptr at) {
 std::atomic<int> g_copy_wait{0}, g_copy_fault_first{0}, g_copy_fault_count{0}, g_copy_fault_error{0};
 
 // A relocation's copies waited for (the null stream's): the device's answer, else the test's.
-cudaError_t copies_done() {
-  const cudaError_t done = cudaStreamSynchronize(nullptr);
+cudaError_t copies_done(cudaStream_t stream = nullptr) {
+  const cudaError_t done = cudaStreamSynchronize(stream);
   const int count = g_copy_fault_count.load(std::memory_order_relaxed);
   if (done != cudaSuccess || !count) return done;
   const int wait = g_copy_wait.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -506,6 +506,9 @@ cudaError_t copies_done() {
 }
 
 }  // namespace
+
+cudaError_t movable_weight_copy_done(cudaStream_t stream) { return copies_done(stream); }
+int movable_weight_remap_fault() { return injected(); }
 
 void expert_copy_fault_for_test(int first, int count, int error) {
   g_copy_fault_count.store(0, std::memory_order_relaxed);

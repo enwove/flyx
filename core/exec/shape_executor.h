@@ -55,6 +55,7 @@ struct ForcedShape {
 struct ResidencyFacts {
   bool available = false;  // the backend has layer_residency and residency_abilities
   flyx_residency_abilities abilities{};
+  std::optional<uint64_t> pinned_budget_bytes, pinned_process_bytes;
   std::vector<LayerShape> current;  // embed, layers, head
   bool can_move(flyx_weight_kind kind) const { return available && abilities.can_move_at_runtime[kind] != 0; }
 };

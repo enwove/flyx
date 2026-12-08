@@ -97,6 +97,11 @@ std::vector<LayerShape> shape_layers_from(const std::vector<LayerShape>& base, s
 bool ShapeExecutor::residency_facts(ResidencyFacts* out, std::string* err) const {
   *out = {};
   if (!api_ || !bm_ || !api_->layer_residency || !api_->residency_abilities) return true;
+  uint64_t held = 0, cap = 0;
+  if (api_->host_pinned && api_->host_pinned(&held, &cap) == 0) {
+    out->pinned_process_bytes = held;
+    if (cap) out->pinned_budget_bytes = cap;
+  }
   if (api_->residency_abilities(bm_, &out->abilities) != 0) {
     if (err) *err = backend_error(api_, "residency_abilities");
     return false;

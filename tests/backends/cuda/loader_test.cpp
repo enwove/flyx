@@ -6584,7 +6584,7 @@ void whole_layer_moves(const char* path, const char* logits_prefix) {
     for (int kind = 0; kind < FLYX_WEIGHT_KINDS; ++kind) {
       const auto& down = cost.to_host[kind];
       const auto& up = cost.to_device[kind];
-      if (down.bytes || up.bytes)
+      if (down.bytes || up.bytes || down.ms || up.ms)
         std::printf("move %s layer=%d kind=%d to_host_bytes=%llu to_host_ms=%.6f to_device_bytes=%llu "
                     "to_device_ms=%.6f wall_ms=%.6f\n", name, layer, kind, (unsigned long long)down.bytes, down.ms,
                     (unsigned long long)up.bytes, up.ms, cost.ms);
@@ -6634,7 +6634,7 @@ void whole_layer_moves(const char* path, const char* logits_prefix) {
     std::unique_ptr<flyx_seq, decltype(api->seq_free)> seq_handle(seq, api->seq_free);
     std::vector<int32_t> tokens(size_t(rows), 0);
     for (int i = 0; i < rows; ++i) tokens[i] = (7 * i + 3) % std::min(d.vocab, 300);
-    auto run = [&](const char* name) {
+    auto run = [&](const char* name, bool staged, bool warm = false) {
       require(api->rewind(seq, 0, 0) == 1, "rewind the same session");
       require(api->request_boundary(seq, 1) == 0, "begin request");
       flyx_gen_params gen{};
@@ -6662,8 +6662,13 @@ void whole_layer_moves(const char* path, const char* logits_prefix) {
       require(api->plan_facts(m, &after) == 0, "read graph counters after decode");
       flyx_graph_stats graphs{};
       require(api->graph_stats(seq, &graphs) == 0, "read sequence graphs");
-      require(after.graph_captures > before.graph_captures && graphs.from_graph > graphs_before.from_graph,
-              "capture and replay a graph at this residency");
+      if (staged) {
+        require(after.graph_captures == before.graph_captures, "staging keeps the resident graph cached");
+      } else {
+        require(graphs.from_graph > graphs_before.from_graph, "replay a graph at resident placement");
+        require(warm ? after.graph_captures == before.graph_captures : after.graph_captures > before.graph_captures,
+                "returning to resident weight addresses reuses the original graph");
+      }
       require(api->request_boundary(seq, 0) == 0, "end request");
       std::printf("output %s tokens=", name);
       for (const int tok : result.first) std::printf("%d,", tok);
@@ -6678,8 +6683,8 @@ void whole_layer_moves(const char* path, const char* logits_prefix) {
       }
       return result;
     };
-    if (!move) return run("load-streamed");
-    const Trace before = run("load-resident");
+    if (!move) return run("load-streamed", true);
+    const Trace before = run("load-resident", false);
     flyx_layer_residency_cost cost{};
     auto apply = [&](const std::vector<flyx_layer_residency>& target) {
       return api->layer_residency(m, target.data(), uint32_t(target.size()), nullptr, &cost);
@@ -6709,27 +6714,24 @@ void whole_layer_moves(const char* path, const char* logits_prefix) {
       expect_layout(m, resident);
     }
     require(apply(streamed) == 0, "move dense layers, embed, head and experts together");
-    const uint64_t host_expert_pages =
-        changed_expert_layer < 0 ? 0 : cost.to_host[FLYX_WEIGHT_ROUTED_EXPERT].bytes / vmm_granularity();
     print_moves("apply-streamed", -1, cost);
     expect_layout(m, streamed);
-    const Trace result = run("moved-streamed");
+    const Trace result = run("moved-streamed", true);
     require(api->request_boundary(seq, 1) == 0 && api->request_boundary(seq, 2) == 0,
             "enter the sole live request's quiescence barrier");
     require(apply(resident) == 0, "move weights back to original placement");
     require(api->request_boundary(seq, 0) == 0, "end request after restoring placement");
     print_moves("apply-resident", -1, cost);
     expect_layout(m, resident);
-    if (host_expert_pages >= 2) {
-      // The first driver calls create all host destinations. The following
-      // calls remap the old VAs. Refuse after the first page has been rebound.
-      vmm_fault_for_test(int(host_expert_pages) + 4, 1, CUDA_ERROR_OUT_OF_MEMORY);
+    if (changed_expert_layer >= 0) {
+      // Refuse the next unmap after the first fixed range has been rebound.
+      vmm_fault_for_test(3, 1, CUDA_ERROR_OUT_OF_MEMORY);
       const int remap_refused = apply(streamed);
       vmm_fault_for_test(0, 0, 0);
       require(remap_refused != 0 && cost.ms == 0, "remap refusal rolls back the whole transaction");
       expect_layout(m, resident);
     }
-    const Trace restored = run("moved-resident");
+    const Trace restored = run("moved-resident", false, true);
     require(before.first == restored.first &&
                 std::memcmp(before.second.data(), restored.second.data(), before.second.size() * sizeof(float)) == 0,
             "original placement recovered bit for bit in the same session");

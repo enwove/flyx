@@ -1015,7 +1015,7 @@ typedef struct {
   int32_t has_out_norm;
   flyx_norm out_norm;
   int32_t out_scale;
-  int32_t pad1;
+  int32_t expert_residency_step;  /* movable expert prefixes, 0: any exact prefix */
   /* ABI 92: the routed experts' own adapters on gate, up and down (flyx_linear's order from FLYX_LIN_GATE; a PEFT
    * adapter: --lora), one rank and scale on those that have one, rank 0 on the others.  Expert e's
    *   gate_e(h) = W_gate[e] h + scale b[e] (a h)        a [rank, H] every expert's, b [E, I, rank] an expert's own

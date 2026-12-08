@@ -2129,45 +2129,9 @@ static int validate_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
 // than one valid round has already been submitted. Do not recheck the latch mid-batch.
 // take_cold: a failure of the sequence's earlier rounds' cold experts fails this launch.  A batch's members leave it
 // to read (launch_batch checked each before the first went out), which reports it after the rounds it belongs to.
-static void retire_batch_graphs(flyx_bmodel& m) {
-  if (!m.batch) return;
-  auto& b = *m.batch;
-  std::lock_guard lock(b.mu);
-  if (b.residency_version == m.dense_residency_version) return;
-  const auto started = std::chrono::steady_clock::now();
-  const bool retired = !b.graphs.empty();
-  bool synced = true;  // the residency writer drained the device before changing the version
-  for (auto it = b.graphs.begin(); it != b.graphs.end();) it = drop_batch_graph(b, it, &synced);
-  b.hits.clear();
-  b.residency_version = m.dense_residency_version;
-  b.graphs_ok = true;
-  if (retired)
-    m.graph_capture_ns.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                             std::chrono::steady_clock::now() - started).count()),
-                                std::memory_order_relaxed);
-}
-
 static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, bool take_cold = true) {
   s->snap_pos = -1;  // rounds write the round slots
   return guarded([&] {
-    if (s->graph_residency_version != s->m->dense_residency_version) {
-      retire_batch_graphs(*s->m);
-      const auto started = std::chrono::steady_clock::now();
-      const bool retired = !s->graph.empty();
-      for (auto it = s->graph.begin(); it != s->graph.end();) {
-        if (it->second.exec) CK(cudaGraphExecDestroy(it->second.exec));
-        s->graph_held -= it->second.bytes;
-        it = s->graph.erase(it);
-      }
-      s->graph_residency_version = s->m->dense_residency_version;
-      s->graph_retry = 0;
-      s->graphs = s->m->opt.graphs;
-      s->stop_graph_failed = false;
-      if (retired)
-        s->m->graph_capture_ns.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                                     std::chrono::steady_clock::now() - started).count()),
-                                        std::memory_order_relaxed);
-    }
     if (s->m->offload) {
       if (take_cold) s->m->offload->take_cold_error(s);
       // A prompt end's expert moves, after its first token went out and before the rounds they pay for (no page lock
@@ -2206,7 +2170,10 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
     const int& prefix = r.prefix;
     // Exact reads over pageable K/V stage from pageable host memory via cudaMemcpyAsync (not capturable).
     // Steady-state strata rounds past device_positions always have ps.strata == kStrataAll and capture into graphs.
-    const bool page_exact = audit || s->has_page_exact(ps.strata, ps.rows);
+    // Resident graphs keep their fixed weight addresses. During a temporary
+    // staged layout the pass takes leases, so it cannot use those graphs.
+    const auto* layers = s->m->offload ? s->m->offload->layers() : nullptr;
+    const bool page_exact = audit || (layers && layers->has_movable_staging()) || s->has_page_exact(ps.strata, ps.rows);
     const uint64_t ggen = s->m->offload ? s->m->offload->gather_gen() : 0;
     auto it = page_exact ? s->graph.end() : s->graph.find(key);
     // A rewind may shorten the safe prefix. As it grows, recapture at most once per kCopyPrefixSpan positions per
@@ -2470,7 +2437,6 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     any_qsa = any_qsa || !seqs[ord[i]]->qsa_layers.empty();
   }
   return guarded([&] {
-    if (m->dense_residency_version) retire_batch_graphs(*m);
     // Lock order: the expert page lock, then prefill_mu before B.mu (make_graph_room acquires B.mu while launch() may
     // hold prefill_mu).
     auto reads = m->offload ? m->offload->expert_reads() : std::shared_lock<std::shared_mutex>();

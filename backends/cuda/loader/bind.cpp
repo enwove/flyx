@@ -1173,6 +1173,12 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
   f.separate_gate_up = b.separate_gate_up != 0;
   const int gate = b.gate_up >= 0 ? b.gate_up : b.gate;
   const bool mapped = plan.direct && (plan.hot[gate] < b.n_experts || plan.movable_experts[gate]);
+  if (mapped && plan.movable_experts[gate]) {
+    auto& pages = L.model()->offload->mapped_experts();
+    pages.describe_move_step(gate, b.expert_residency_step);
+    pages.describe_move_step(b.down, b.expert_residency_step);
+    if (f.separate_gate_up) pages.describe_move_step(b.up, b.expert_residency_step);
+  }
   if (f.separate_gate_up) {
     expect(b.gate >= 0 && (b.act == FLYX_MOE_SWIGLU || b.act == FLYX_MOE_SITU) && b.gate_b < 0 && b.up_b < 0,
            "an MoE block's separately run gate and up: SwiGLU or SiTU without biases");
@@ -2564,6 +2570,8 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
   const DraftQuant hc_dq = resolve_hc_quant(m->opt, tq);
 
   auto offload = plan_offload(d, m->opt, 0, 0, free_pinned_ram_bytes);
+  if (movable_weights && offload.direct && m->opt.expert_hybrid)
+    throw std::invalid_argument("exact movable expert residency requires expert_hybrid=0");
   m->layer_major_model_refusal = offload.layer_major_refusal;
   m->cpu_expert_arithmetic = offload.cold.pairs && cpu_path_moves_tokens(d, m->opt, offload);
   if (m->cpu_expert_arithmetic) say_cpu_path(offload.cpu_why);

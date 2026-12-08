@@ -8,6 +8,7 @@
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/runtime/offload/load_layout.h"
 #include "backends/cuda/runtime/offload/staging_ring.h"
+#include "backends/cuda/runtime/offload/weight_pages.h"
 
 #include <array>
 #include <deque>
@@ -101,6 +102,8 @@ public:
                       const std::array<const flyx_tensor_view*, 4>& views, int up,
                       const flyx_tensor_view* up_view, const uint16_t* expert_prior);
   void prepare_load();
+  void describe_move_step(int weight, int step);
+  void cache_movable_pages(flyx_bmodel* model, size_t pinned_headroom, std::optional<uint64_t> admitted_room);
   std::span<const int> load_order(int weight) const;
   // `experts` rows of `bytes` in all, one an expert of the layer `weight` names (one of its projections' weights), in
   // model memory: a placement or an exchange that moves an expert to another slot moves its row with it, so the row
@@ -130,7 +133,8 @@ public:
   int set_resident(flyx_bmodel* model, int experts, flyx_residency_cost* out);
   bool allows_exact_moves() const;
   void move_exact(flyx_bmodel* model, std::span<const std::pair<const MappedExpertPair*, int>> target,
-                  size_t dense_host_bytes, flyx_layer_residency_cost& cost, const std::function<void()>& copy_dense);
+                  flyx_layer_residency_cost& cost, std::span<const WeightPages::Change> dense,
+                  std::span<WeightPages* const> dense_donors);
   // Reads only (ABI 66, expert_cold_routes): for n = 0 .. n_out - 1, the distinct experts off the device that `rows`
   // independent rows route to at set_resident(n)'s split (split_at), each layer's experts ranked by the scores the
   // placement ranks by (Histogram::order.scores), a row taking expert e as often as top_k times its share of the
@@ -200,6 +204,7 @@ public:
 private:
   struct Plane {
     DevicePieces memory;
+    std::unique_ptr<WeightPages> paged;
     int weight = 0;
     size_t stride = 0;
     size_t layer_max_stride = 0;  // widest expert plane stride of this plane's layer (aligned initial / set_resident sizing)
@@ -230,6 +235,8 @@ private:
   // stored up.  Every page move and expert move of a layer takes all of its weights' planes.
   bool holds(std::pair<int, int> layer, int weight) const;
   std::map<int, int> ups_;  // a layer's separately stored up, by its gate
+  std::map<int, int> move_steps_;
+  CudaStream move_stream_;
   // Each paged weight's experts on the device at `experts` a layer, and its experts (set_resident's split).
   std::map<int, std::pair<int, int>> split_at(int experts) const;
   std::vector<ExpertGroup> split_;
