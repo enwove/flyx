@@ -3293,9 +3293,6 @@ static int estimate_load_impl(const flyx_model_desc* desc, const flyx_open_optio
   if (!desc || !out) return -1;
   *out = {};
   if (dense) *dense = {};
-  // The scalar estimate accounts for the shared weight arena. The exact
-  // movable representation has separately owned allocations and staging.
-  if (exact && exact->n_layer_residency) return fail("movable layer layouts require bound weight measurements");
   if (opts && opts->verbose) set_commit_room_verbose(true);
   BackendOptions bo{};
   const size_t held_pinned = open_models_pinned();

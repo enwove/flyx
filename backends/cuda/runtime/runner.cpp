@@ -2367,18 +2367,21 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
       CK(cudaEventRecord(timed->begin, s->st));
     }
     if (it != s->graph.end()) {
-      if (it->second.split) {
-        it->second.split->launch(ps);
-        copy_ring(s);
-      } else {
-        if (s->startup_graph_submit_ms) {
-          const auto start = std::chrono::steady_clock::now();
-          CK(cudaGraphLaunch(it->second.exec, s->st));
-          *s->startup_graph_submit_ms = std::chrono::duration<double, std::milli>(
-              std::chrono::steady_clock::now() - start).count();
+      const auto submit = [&] {
+        if (it->second.split) {
+          it->second.split->launch(ps);
+          copy_ring(s);
         } else {
           CK(cudaGraphLaunch(it->second.exec, s->st));
         }
+      };
+      if (s->startup_graph_submit_ms) {
+        const auto start = std::chrono::steady_clock::now();
+        submit();
+        *s->startup_graph_submit_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+      } else {
+        submit();
       }
       it->second.used = s->seq_no + 1;
       ++s->graph_stats.from_graph;
@@ -2659,8 +2662,16 @@ int startup_measure_pass_work(flyx_bmodel* m, const flyx_startup_stage_req& req,
       pass.stage_probe = {&Markers::mark, &markers};
       const auto mark = [&](const char* name) { probe_stage(pass, name, s->st); };
       const auto run = [&] {
-        if (embed) mark(host_embed ? "embed_host" : "embed_device");
-        run_node(pass, {FLYX_NODE_RUN, req.block_index, last_only ? 1 : 0, 0}, &block);
+        if (m->offload && m->offload->wraps_node(size_t(req.block_index))) {
+          auto lease = m->offload->lease_node(req.block_index, round, s->st);
+          lease.wait();
+          if (embed) mark(host_embed ? "embed_host" : "embed_device");
+          run_node(pass, {FLYX_NODE_RUN, req.block_index, last_only ? 1 : 0, 0}, &block);
+          lease.release();
+        } else {
+          if (embed) mark(host_embed ? "embed_host" : "embed_device");
+          run_node(pass, {FLYX_NODE_RUN, req.block_index, last_only ? 1 : 0, 0}, &block);
+        }
         if (!embed) {
           mark(round ? "accept" : "prefill_finish");
           if (round) run_node(pass, {FLYX_NODE_ACCEPT, -1, 0, 0}, nullptr);

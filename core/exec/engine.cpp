@@ -9860,6 +9860,10 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   int n_layers = 0;
   int max_experts = 0;
   uint64_t last_observed_backend_epoch = 0;
+  uint64_t bound_weight_overhead = 0;
+  uint64_t prebind_weight_quote = 0;
+  std::optional<uint64_t> prebind_device_room;
+  uint64_t observed_weight_overhead = 0;
   plan::PlanFacts last_decode_facts;
   plan::DecodeLayoutReport last_decode_report;
   std::vector<plan::LayerResidency> last_decode_residency;
@@ -9905,8 +9909,9 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       const uint64_t total_vram = inputs.device_total.value_or(0);
       if (exact_load) {
         const auto movable = movable_placement(oo, counts, q.layer_residency);
-        const flyx_open_layout_options exact{oo, counts.data(), uint32_t(counts.size()),
-                                            movable.data(), uint32_t(movable.size())};
+        const flyx_open_layout_options exact = movable.empty()
+            ? flyx_open_layout_options{oo, counts.data(), uint32_t(counts.size())}
+            : flyx_open_layout_options{oo, nullptr, 0, movable.data(), uint32_t(movable.size())};
         sizing.dense.emplace();
         const int rc = pinned_load && inputs.free_pinned_ram_bytes
                            ? api_->estimate_load_layout_with_pinned_room(
@@ -9914,7 +9919,11 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
                                  &sizing.bill, &*sizing.dense)
                            : api_->estimate_load_layout(&model_->desc(), &exact, free_vram, total_vram, &sizing.bill,
                                                         &*sizing.dense);
-        if (rc == 0) it->second = sizing;
+        if (rc == 0) {
+          if (!movable.empty()) sizing.bill.weights_bytes =
+              new_planner_sat_add(sizing.bill.weights_bytes, bound_weight_overhead);
+          it->second = sizing;
+        }
       } else if (q.gpu_experts_per_layer == max_experts &&
                  api_->estimate_load(&model_->desc(), &oo, free_vram, total_vram, &sizing.bill) == 0) {
         it->second = sizing;
@@ -11076,8 +11085,9 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     invalidate_new_planner_wall_quotes();
     const auto counts = layer_experts(winner.gpu_experts_per_layer, winner.layer_residency);
     const auto movable = movable_placement(open_oo, counts, winner.layer_residency);
-    const flyx_open_layout_options exact{open_oo, counts.data(), uint32_t(counts.size()),
-                                        movable.data(), uint32_t(movable.size())};
+    const flyx_open_layout_options exact = movable.empty()
+        ? flyx_open_layout_options{open_oo, counts.data(), uint32_t(counts.size())}
+        : flyx_open_layout_options{open_oo, nullptr, 0, movable.data(), uint32_t(movable.size())};
     const bool uses_pinned_bound_staging =
         winner.pinned_ram_bytes > 0 ||
         (winner.dense_pinned_staging_bytes.has_value() && *winner.dense_pinned_staging_bytes > 0) ||
@@ -11086,6 +11096,24 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       bm_ = nullptr;
       last_open_error = "staging/offload load requires flyx_backend_has_pinned_load(api_)";
       return -1;
+    }
+    prebind_weight_quote = 0;
+    prebind_device_room.reset();
+    observed_weight_overhead = 0;
+    if (!movable.empty()) {
+      uint64_t free = 0, total = 0;
+      flyx_load_estimate raw{};
+      flyx_dense_stream_estimate dense{};
+      if (query_live_device_room(&free, &total)) {
+        const int quoted = pinned_load && pinned_room
+            ? api_->estimate_load_layout_with_pinned_room(&model_->desc(), &exact, free, total, *pinned_room, &raw, &dense)
+            : api_->estimate_load_layout(&model_->desc(), &exact, free, total, &raw, &dense);
+        if (quoted == 0) {
+          prebind_weight_quote = raw.weights_bytes;
+          if (const auto live = query_live_available(); live && live->free_vram_known)
+            prebind_device_room = live->free_vram;
+        }
+      }
     }
     const int rc = pinned_load && pinned_room
                        ? api_->open_layout_with_pinned_room(&model_->desc(), &exact, *pinned_room, &bm_)
@@ -11233,6 +11261,17 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         dev_free = dev_free.has_value() ? std::min(*dev_free, mi_free) : mi_free;
       }
       obs.device_free = dev_free;
+      if (prebind_weight_quote && prebind_device_room && have_mi && obs.device_free) {
+        const uint64_t reserve = plan::effective_device_reserve(
+            mi.total, os::gpu_memory_paged(), opt_.vram_reserve, std::max(mi.reserve_floor, device_.reserve_floor));
+        const uint64_t device_room_spent = *prebind_device_room - std::min(*prebind_device_room, *obs.device_free);
+        // Preserve a negative post-bind balance. Saturating it to zero for
+        // admission would understate the footprint used to re-quote the load.
+        const uint64_t past_reserve = reserve - std::min(mi.free, reserve);
+        const uint64_t footprint = std::max(obs.model_device_weights,
+                                             new_planner_sat_add(device_room_spent, past_reserve));
+        observed_weight_overhead = footprint - std::min(footprint, prebind_weight_quote);
+      }
     } else {
       obs.device_free = live_snap->free_vram_known ? std::optional<uint64_t>(live_snap->free_vram) : std::nullopt;
     }
@@ -11268,6 +11307,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   bool tried_none = model_->drafters() == 0;
   req.advance_drafter = [&](NewPlannerLoadRequest* next, std::string* refused_label) -> bool {
     if (refused_label) *refused_label = model_drafters_str(*model_);
+    if (!opt_.elastic_load) return false;
     while (next_drafter_idx < later_drafters.size()) {
       interfaces::ModelOptions next_mo = base_mo;
       next_mo.drafter = later_drafters[next_drafter_idx++];
@@ -11296,7 +11336,22 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
 
   NewPlannerLoadResult out = [&] {
     std::lock_guard lock(generations_mu_);
-    if (generations_.load() == 0) return run_new_planner_load(req);
+    if (generations_.load() == 0) {
+      auto result = run_new_planner_load(req);
+      // An owned dense slot or a private copy of a shared source tensor only
+      // has an exact size after binding. Requote the same load using the
+      // observed total before attempting admission again.
+      if (!result.ok && observed_weight_overhead > bound_weight_overhead &&
+          result.refuse_reason.starts_with("vram: real opened")) {
+        bound_weight_overhead = observed_weight_overhead;
+        log::info("flyx: movable load measured %llu additional device bytes; requoting admission",
+                  (unsigned long long)bound_weight_overhead);
+        std::string sizing_error;
+        if (rebuild_for_current_model(&req, &sizing_error)) return run_new_planner_load(req);
+        if (!sizing_error.empty()) result.refuse_reason = std::move(sizing_error);
+      }
+      return result;
+    }
     NewPlannerLoadResult refused;
     refused.refuse_reason = fit_refusal_reason("unknown_room", "load admission requires no active generations");
     emit_trace_refusal(refused.refuse_reason);
@@ -12033,6 +12088,9 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     }
 
     const auto pass_layers = model_->pass_layers();
+    ResidencyFacts runtime_placement;
+    const auto executor = shape_executor();
+    executor.residency_facts(&runtime_placement, nullptr);
     int model_layer_offset = 0;
     if (pass_layers.enabled() && api_->startup_measure_stages) {
       flyx_startup_stage_req query{};
@@ -12045,10 +12103,16 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         plan::LayerStatic embed, head;
         embed.kind = interfaces::LayerKind::embed;
         head.kind = interfaces::LayerKind::head;
-        embed.direct_weight_access = head.direct_weight_access = true;
+        embed.direct_weight_access = head.direct_weight_access = !runtime_placement.available;
+        if (runtime_placement.available) {
+          embed.stream_weight_bytes = double(pass_layers.embed_bytes);
+          head.stream_weight_bytes = double(pass_layers.head_bytes);
+        }
         if (pass_layers.tied) head.shared_residency_layer = 0;
-        const bool embed_device = placement.block_min_ms != 0;
-        const bool head_device = placement.block_max_ms != 0;
+        const bool embed_device = runtime_placement.available ? runtime_placement.current.front().dense_on_device
+                                                             : placement.block_min_ms != 0;
+        const bool head_device = runtime_placement.available ? runtime_placement.current.back().dense_on_device
+                                                             : placement.block_max_ms != 0;
         const bool weights_resident = std::all_of(runtime_baked.residency.begin(), runtime_baked.residency.end(),
                                                    [](const auto& lr) { return lr.dense_on_device; });
         const bool dense = std::none_of(runtime_baked.layer_static.begin(), runtime_baked.layer_static.end(),
@@ -12826,9 +12890,6 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     fused_dom.plain_mode = false;
 
     const auto buf_slots = new_planner_.table ? new_planner_.table->weight_buffer_slots() : req.buffer_count;
-    ResidencyFacts runtime_placement;
-    const auto executor = shape_executor();
-    executor.residency_facts(&runtime_placement, nullptr);
     const bool explicit_shapes = runtime_placement.available && model_layer_offset &&
         runtime_placement.current.size() == last_decode_facts.memory.layers.size() + 2;
     if (rank_request_loans || (explicit_shapes && live_abilities)) {
@@ -12861,7 +12922,8 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         embed.dense_bytes = pass_layers.embed_bytes;
         head.dense_bytes = pass_layers.head_bytes;
         embed.embed_row_bytes = double(embed.dense_bytes) / std::max(1, model_->desc().vocab);
-        embed.direct_weight_access = head.direct_weight_access = true;
+        embed.direct_weight_access = runtime_baked.layer_static.front().direct_weight_access;
+        head.direct_weight_access = runtime_baked.layer_static.back().direct_weight_access;
         if (pass_layers.tied) head.shared_residency_layer = 0;
         for (auto& layer : facts.memory.layers) {
           if (layer.shared_residency_layer >= 0) ++layer.shared_residency_layer;

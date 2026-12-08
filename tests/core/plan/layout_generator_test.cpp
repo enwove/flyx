@@ -1583,7 +1583,55 @@ void test_drafter_weights_are_reserved_before_target_residency() {
         "draft weights are budgeted outside the target layers, beside the quoted session state");
 }
 
+void test_explicit_moves_charge_one_dense_graph_capture() {
+  constexpr uint64_t mib = 1ull << 20;
+  PlanFacts facts;
+  facts.memory.layers.resize(1);
+  auto& layer = facts.memory.layers.front();
+  layer.dense_bytes = 16 * mib;
+  layer.dense_has_host_copy = false;
+  layer.dense_drop_ms = 2.0;
+  layer.dense_bring_in_ms = 3.0;
+  layer.experts = 2;
+  layer.one_expert_bytes = 2 * mib;
+  layer.expert_has_host_copy = false;
+  setup_pcie_and_fixed_costs(facts.speed_table, 16 * mib);
+  interfaces::LayerDims dims;
+  dims.hidden = 64;
+  attach_synthetic_model(facts, dims, 10.0);
+  add_dense_compute_series(facts.speed_table, "mm_test", dims, 10.0, 1.0, 0.01);
+  PlanState current;
+  current.residency = {{true, 2, 0}};
+  BakedState baked;
+  baked.residency = current.residency;
+  baked.layer_static.resize(1);
+  const PassPricer pricer(baked, facts.speed_table, BatchKind::single, facts.layer_work, 2);
+  const MoveCost mover(pricer.time_source());
+  auto dense = make_uniform_plan(1, false, 2, 512);
+  auto routed = make_uniform_plan(1, true, 0, 512);
+  for (auto* plan : {&dense, &routed}) {
+    plan->sub_rows = 512;
+    plan->own_row_buffers = true;
+    plan->moves_before = build_moves_before(current.residency, plan->layers, facts, false, 0, false);
+    plan->moves_after = build_moves_after(plan->layers, current.residency, facts, false, 0, false);
+  }
+  const PlanDomain domain{.rows_max = 512, .ctx_max = 512, .plain_mode = true};
+  const auto prices = PlanPrices::build(domain, {dense, routed}, pricer, mover, choose, nullptr,
+                                         "explicit_moves", nullptr, {}, {}, nullptr, &facts, &current);
+  check(prices && prices->merged_candidates.size() == 2, "dense and expert plans price independently");
+  if (!prices || prices->merged_candidates.size() != 2) return;
+  const auto& dense_bill = prices->merged_candidates[0].move;
+  const auto& routed_bill = prices->merged_candidates[1].move;
+  const auto routed_out = pricer.time_source().residency_change_ms(ResidencySeries::Direction::shrink, 4 * mib);
+  const auto routed_back = pricer.time_source().residency_change_ms(ResidencySeries::Direction::grow, 4 * mib);
+  check(dense_bill.ok && dense_bill.move_out_ms == 2.0 && dense_bill.move_back_ms == 4.0,
+        "measured dense moves plus one recapture before decoding");
+  check(routed_bill.ok && routed_bill.move_out_ms == routed_out.ms && routed_bill.move_back_ms == routed_back.ms,
+        "expert-only moves use their own directional series and retain round graphs");
+}
+
 int main() {
+  test_explicit_moves_charge_one_dense_graph_capture();
   test_explicit_shapes_need_joint_device_room();
   test_drafter_weights_are_reserved_before_target_residency();
   test_request_prefill_loans_drop_only_the_ranked_items_that_make_room();

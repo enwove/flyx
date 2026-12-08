@@ -993,8 +993,8 @@ void report_prefill_widths(flyx_bmodel* m, flyx_backend_abilities& out) {
   const uint64_t budget = workspace_budget(m);
   const int ctx_limit = m->max_ctx > 0 ? std::max(0, m->max_ctx - FLYX_MAX_ROWS) : m->prefill_launch_rows;
   out.orders = 1u << FLYX_PROGRAM_ORDER_PASS_BY_PASS;
-  out.prefill_launch_rows = m->prefill_launch_rows;
-  out.max_pass_by_pass_rows = widest_prefill(m, std::min(ctx_limit, m->prefill_launch_rows), 0, budget);
+  out.prefill_launch_rows = std::min(m->prefill_launch_rows, kMaxPrefillRows);
+  out.max_pass_by_pass_rows = widest_prefill(m, std::min(ctx_limit, out.prefill_launch_rows), 0, budget);
   out.layer_by_layer_sub_pass_rows = explicit_layer_major_sub_rows(m);
   if (out.layer_by_layer_sub_pass_rows > 0) {
     out.orders |= 1u << FLYX_PROGRAM_ORDER_LAYER_BY_LAYER;

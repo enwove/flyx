@@ -31,6 +31,17 @@ interfaces::LayerWork build_pass_layer_work(const interfaces::LayerWorkInput& in
   const int vocab = embed ? block.embed.vocab : block.head.vocab;
   const int rows = embed ? in.shape.rows : in.shape.logits_rows;
   if (rows <= 0) return out;
+  interfaces::LayerDims dims;
+  dims.hidden = hidden;
+  dims.inter = vocab;
+  dims.weight_storage_block = bi;
+  WorkContext work{&out, &in, &dims};
+  if (in.placement.stream_weights && !in.placement.weight_upload_bytes) {
+    out.valid = false;
+    out.error = "missing pass layer weight upload bytes";
+    return out;
+  }
+  const int upload = work_weight_upload(work);
   auto stage = [&](const char* name, double bytes, int measured_rows) {
     interfaces::WorkStage st;
     st.stage_id = name;
@@ -41,16 +52,14 @@ interfaces::LayerWork build_pass_layer_work(const interfaces::LayerWorkInput& in
     st.precision = static_cast<flyx_dtype>(w.t->dtype);
     st.work_axis = interfaces::WorkStage::WorkAxis::bytes;
     st.bytes = bytes;
-    st.dims.hidden = hidden;
-    st.dims.inter = vocab;
-    st.dims.weight_storage_block = bi;
+    st.dims = dims;
     st.measurement_rows = measured_rows;
-    if (out.stages.empty()) st.waits_for_prev_layer_gpu = true;
-    else st.depends_on.push_back(int(out.stages.size()) - 1);
+    if (int(out.stages.size()) == upload + 1) st.waits_for_prev_layer_gpu = true;
+    if (!out.stages.empty()) st.depends_on.push_back(int(out.stages.size()) - 1);
     out.stages.push_back(std::move(st));
   };
   if (embed) {
-    stage(in.placement.dense_on_device ? "embed_device" : "embed_host",
+    stage(in.placement.dense_on_device || in.placement.stream_weights ? "embed_device" : "embed_host",
           double(w.t->nbytes) / vocab * rows, rows);
   } else {
     const double input_bytes = double(rows) * hidden * sizeof(float);
@@ -63,6 +72,7 @@ interfaces::LayerWork build_pass_layer_work(const interfaces::LayerWorkInput& in
     stage("ring_publish", double(rows) * sizeof(int32_t), rows);
     if (decode && rows == 1) stage("dispatch", 1, 1);
   }
+  if (upload >= 0) out.stages.back().releases_weight_buffer = true;
   return out;
 }
 

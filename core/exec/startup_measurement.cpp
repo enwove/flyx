@@ -678,9 +678,11 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
         in.shape.logits_rows = rows;
         const auto work = layer_work(l, in);
         if (!work || !work->valid || work->stages.empty()) return;
-        ScopesToMeasure::PassLayerPoint point{mode, work->stages.front().dims.weight_storage_block, rows, round, -1, {}};
+        ScopesToMeasure::PassLayerPoint point{mode, -1, rows, round, -1, {}};
         for (const auto& st : work->stages) {
+          if (st.device != interfaces::WorkStage::Device::gpu) continue;
           if ((st.stage_id == "dispatch") != (mode == FLYX_STARTUP_ROUND_DISPATCH)) continue;
+          if (point.stages.empty()) point.block = st.dims.weight_storage_block;
           point.stages.push_back({{st.kernel, st.dims, st.device, st.precision, 1}, st.stage_id, plan::stage_work(st)});
         }
         if (!point.stages.empty()) out.pass_layers.push_back(std::move(point));
