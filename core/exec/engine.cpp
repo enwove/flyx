@@ -13691,9 +13691,12 @@ bool Engine::movable_open_layout(const flyx_open_options& oo, std::vector<flyx_l
   // The embedding streams from host unless the options keep it on the device (embed=gpu): where the backend places it by
   // itself (embed=host, what a tight device takes), an exact layout otherwise puts it on the device and the open overshoots
   // the room the scalar fit left.
-  // A neural drafter reads the target's embedding directly, outside a staging lease: it keeps the embedding resident.
-  const bool drafted = model_->drafters() > 0;
-  layers->push_back({drafted || opt_.backend_options.find("embed=gpu") != std::string::npos ? 1 : 0, 0});  // embed
+  // DSpark gathers its anchor rows directly through the pinned embedding alias.
+  // Other drafters retain their existing placement.
+  bool needs_device_embed = interfaces::backend_opt_get(opt_.backend_options, "embed") == "gpu";
+  for (int d = 0; d < model_->drafters(); ++d)
+    needs_device_embed |= std::string_view(model_->drafter_name(d)) != "dspark";
+  layers->push_back({needs_device_embed ? 1 : 0, 0});  // embed
   for (int l = 0; l < n_layers; ++l) {
     const int n = meta[size_t(l)].n_experts > 0 ? std::min(meta[size_t(l)].n_experts, cap_experts) : 0;
     layers->push_back({l < cap_layers ? 1 : 0, n});

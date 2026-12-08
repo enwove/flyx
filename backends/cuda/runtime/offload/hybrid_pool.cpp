@@ -720,6 +720,9 @@ bool HybridTuner::measured(int slot, uint32_t waited_ns, int64_t now, int* out, 
   } else if (waited_ns > kSlowNs) {  // the GPU waited for the CPU: a smaller part
     share = std::min(share, cap()) - kStep;
     t.early = 0;
+    // A slow answer can drop the share below the next whole-expert handoff. Back off the probe just as for a late
+    // answer, so an unprofitable handoff does not repeat at the minimum interval.
+    t.probe_ms = std::min<int64_t>(t.probe_ms * 2, kProbeMaxMs);
     ++stats_.slow;
   } else if (++t.early >= kEarlyVisits) {  // the CPU's part ended before the GPU's, again and again: a larger one
     share += kStep;

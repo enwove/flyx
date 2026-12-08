@@ -3,10 +3,13 @@
 // token by token (teacher forcing): KL divergence, top-1 agreement, perplexity.
 //
 //   kld MODEL --text FILE [--text FILE ...] [--tokens N] [--start S] [--backend-options O] [--activations exact]
+//       [-v | --verbose]       show backend diagnostics, including CPU expert visits
 //       [--kv fp8|16]           the K/V cache's format (the model's default otherwise)
 //       [--kv-method M]         how rounds read it (exact, strata[:BITS])
 //       [--kv-ram GB]           host memory for K/V the GPU does not hold (the engine's default otherwise)
 //       [--ctx N]               context length (default: auto)
+//       [--gpu-experts N]       number of routed experts resident per layer
+//       [--move-experts N]      drop to N resident experts for prefill and restore before measuring logits
 //       [--prefill-chunk N]     prefill chunk size (default: auto)
 //       [--prefill-sub-rows N]  compare both explicit CUDA orders at each --start depth, without --save or --ref
 //       [--prefill-ref-width N] the pass_by_pass reference arm's pass rows (default: the width, at most 16384); the load takes it
@@ -218,7 +221,7 @@ struct Totals {
 int main(int argc, char** argv) {
   if (argc < 2) {
     std::fprintf(stderr, "usage: kld MODEL --text FILE [--text FILE ...] [--tokens N] [--start S] [--backend-options O] "
-                         "[--activations exact] (--save REF.bin | --ref REF.bin)\n");
+                         "[--activations exact] [-v] (--save REF.bin | --ref REF.bin)\n");
     return 2;
   }
   const std::string model = argv[1];
@@ -227,11 +230,17 @@ int main(int argc, char** argv) {
   std::string mmproj, lora, vision_device, vision_quant, prompt_text = "Describe this image in detail.";
   double kv_ram = -1;
   int tokens = 1024, start = 32, ctx = 0, prefill_chunk = 0, sub_rows = 0, ref_width = 0;
+  int gpu_experts = -1, move_experts = -1;
+  int verbose = 0;
   std::vector<int> depths;
   std::string workspace_csv;
   bool enable_thinking = true;
   for (int i = 2; i < argc; ++i) {
     const std::string k = argv[i];
+    if (k == "-v" || k == "--verbose") {
+      ++verbose;
+      continue;
+    }
     if (k == "--no-think") {
       enable_thinking = false;
       continue;
@@ -254,6 +263,8 @@ int main(int argc, char** argv) {
       depths.push_back(start);
     }
     else if (k == "--ctx") ctx = std::atoi(v.c_str());
+    else if (k == "--gpu-experts") gpu_experts = std::atoi(v.c_str());
+    else if (k == "--move-experts") move_experts = std::atoi(v.c_str());
     else if (k == "--prefill-chunk") prefill_chunk = std::atoi(v.c_str());
     else if (k == "--prefill-sub-rows") sub_rows = std::atoi(v.c_str());
     else if (k == "--prefill-ref-width") ref_width = std::atoi(v.c_str());
@@ -284,7 +295,14 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "kld: --image count (%zu) must match --text count (%zu)\n", images.size(), texts.size());
     return 2;
   }
+  if (move_experts >= 0 && (gpu_experts <= move_experts || sub_rows != 0)) {
+    std::fprintf(stderr, "kld: --move-experts requires a larger --gpu-experts cap and the logit comparison\n");
+    return 2;
+  }
   EngineOptions o;
+  o.verbose = verbose;
+  o.gpu_experts = gpu_experts;
+  o.movable_residency = move_experts >= 0;
   o.speculative = false;
   o.lookup = false;
   o.max_ctx = ctx > 0 ? ctx : (!images.empty() ? std::max(2048, tokens + 1024) : start + tokens + 64);
@@ -389,6 +407,29 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "session: %s\n", err.c_str());
       return 1;
     }
+    std::vector<flyx_layer_residency> original;
+    auto set_residency = [&](const std::vector<flyx_layer_residency>& layout) {
+      flyx_layer_residency_cost cost{};
+      if (api->layer_residency(e.bmodel(), layout.data(), uint32_t(layout.size()), nullptr, &cost)) {
+        std::fprintf(stderr, "kld: layer residency move failed: %s\n", api->last_error());
+        return false;
+      }
+      std::printf("move_wall_ms=%.3f\n", cost.ms);
+      return true;
+    };
+    if (move_experts >= 0) {
+      flyx_residency_abilities abilities{};
+      if (!api->residency_abilities || !api->layer_residency ||
+          api->residency_abilities(e.bmodel(), &abilities) || !abilities.layer_count) {
+        std::fprintf(stderr, "kld: the open does not expose movable expert residency\n");
+        return 1;
+      }
+      original.resize(abilities.layer_count);
+      if (api->layer_residency(e.bmodel(), nullptr, abilities.layer_count, original.data(), nullptr)) return 1;
+      auto prefill = original;
+      for (auto& layer : prefill) layer.resident_experts = std::min(layer.resident_experts, move_experts);
+      if (!set_residency(prefill)) return 1;
+    }
     int base_pos = start;
     int t_start = start;
     if (multimodal) {
@@ -435,6 +476,7 @@ int main(int argc, char** argv) {
         return 1;
       }
     }
+    if (!original.empty() && !set_residency(original)) return 1;
     Totals one;
     flyx_gen_params g{};
     g.top_p = 1.f;

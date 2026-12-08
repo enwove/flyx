@@ -516,6 +516,7 @@ const std::vector<OptionSpec>& option_specs() {
        }},
       whole_opt("expert_bank_experts", &BackendOptions::expert_bank_experts),
       whole_opt("expert_threads", &BackendOptions::expert_threads),
+      whole_opt("expert_probe_rounds", &BackendOptions::expert_probe_rounds),
       whole_opt("expert_simd", &BackendOptions::expert_simd),
       {"expert_hybrid",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
@@ -1695,6 +1696,7 @@ int open_layout_with_pinned_room(const flyx_model_desc* desc, const flyx_open_la
 
 void close_model(flyx_bmodel* m) {
   if (!m) return;
+  if (m->offload && m->offload->maps_experts()) m->offload->mapped_experts().wait_for_adapt();
   note_open_model(m, false);
   const auto& batch = m->batch;
   if (batch && m->verbose && batch->launched)
@@ -2174,6 +2176,7 @@ int layer_residency(flyx_bmodel* m, const flyx_layer_residency* target, uint32_t
   if (m->residency_failed) return fail("layer_residency: previous driver failure quarantined this model");
   const auto& layers = ring->weight_layers();
   if (count != layers.size()) return fail("layer_residency: wrong layer count");
+  if (target && m->offload->maps_experts()) m->offload->mapped_experts().wait_for_adapt(true);
   const auto current = read_layer_residency(m, *ring);
   if (!target) {
     std::copy(current.begin(), current.end(), observed);

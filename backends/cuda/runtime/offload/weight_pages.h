@@ -12,6 +12,17 @@ struct WeightPageTiming {
   size_t pool_bytes = 0, pool_reclaimable_before = 0, pool_reclaimable_after = 0;
 };
 
+struct WeightSwapTiming {
+  size_t host = 0, gpu_host = 0, device_to_host = 0, host_to_device = 0, device_to_device = 0;
+  size_t submissions = 0, fences = 0;
+  double submit_ms = 0, fence_ms = 0, host_ms = 0, plan_ms = 0;
+
+  void copy(void* dest, const void* source, size_t bytes, cudaMemcpyKind kind, cudaStream_t stream);
+  void wait(cudaStream_t stream);
+  void swap_host(uint8_t* a, uint8_t* b, uint8_t* scratch, size_t bytes);
+  void report(size_t slots) const;
+};
+
 // Physical GPU pages keep the kernels' fixed addresses over residency changes.
 // Host-backed pages keep their DMA alias even while the GPU has the active mapping.
 class WeightPages {
@@ -41,6 +52,7 @@ class WeightPages {
     bool to_device;
     flyx_weight_kind kind;
   };
+  struct Exchange { size_t a, b; };  // byte offsets of two expert slots
 
   WeightPages() = default;
   WeightPages(const WeightPages&) = delete;
@@ -58,13 +70,17 @@ class WeightPages {
   // for a canonical copy; a resident chunk with a cache needs no D2H transfer.
   void pin(size_t chunk);
   bool has_host(size_t chunk) const;
+  void enable_cpu_access();
+  void exchange_slots(std::span<const Exchange> swaps, size_t bytes, cudaStream_t stream, WeightSwapTiming& timing);
   void map_host_on_read();
   void copy_to(uint8_t* dest, size_t bytes, cudaStream_t stream) const;
   void measure(cudaStream_t stream, WeightPageTiming* to_device, WeightPageTiming* to_host) const;
 
   static void move(std::span<const Change> changes, std::span<WeightPages* const> pool, cudaStream_t stream,
                    WeightPageTiming (&out)[2][FLYX_WEIGHT_KINDS],
-                   const std::function<void()>& publish, bool* restore_failed);
+                   const std::function<void()>& publish, bool* restore_failed,
+                   const std::function<void()>& prepare = {},
+                   const std::function<void(WeightPages*)>& prepare_plane = {});
   static void report(flyx_bmodel* model, const WeightPageTiming (&timing)[2][FLYX_WEIGHT_KINDS],
                      flyx_layer_residency_cost& cost);
 
@@ -72,6 +88,7 @@ class WeightPages {
   std::vector<Chunk> chunks_;
   uintptr_t object_ = 0, host_ = 0;
   size_t bytes_ = 0, granule_ = 0;
+  bool cpu_access_ = false;
 };
 
 }  // namespace flyx::cuda

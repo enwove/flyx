@@ -763,6 +763,9 @@ int request_boundary(flyx_seq* s, int32_t begin) {
       s->bus_bill->mark(s);
     }
     if (s->m->offload) s->m->offload->request_boundary(begin != 0 ? 1 : 0, s->st);
+    s->expert_probe_rounds = begin && s->m->offload && s->m->offload->maps_experts()
+                                 ? std::max(0, s->m->opt.expert_probe_rounds)
+                                 : 0;
     if (exact) {
       s->m->residency_barrier.store(nullptr);
       s->residency_request_open = begin != 0;
@@ -2366,6 +2369,11 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
     s->pending.push_back({'R', ps.rows});
     if (s->bus_bill) s->bus_bill->submitted(ps);
     if (p->resident_routes) s->m->offload->count_fully_resident(p->resident_routes * ps.rows);
+    if (s->expert_probe_rounds && --s->expert_probe_rounds == 0) {
+      // Submit the diagnostic before a later pipelined round can add to the histogram.
+      CK(cudaStreamSynchronize(s->st));
+      s->m->offload->report_first_decode_routes(s->m->opt.expert_probe_rounds);
+    }
     s->update_write_hi();
     CK(cudaGetLastError());
     return 0;

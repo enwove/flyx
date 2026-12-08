@@ -14,6 +14,7 @@
 #include <deque>
 #include <map>
 #include <shared_mutex>
+#include <thread>
 
 namespace flyx::cuda {
 // Every round sees stable projection addresses. At quiescence, equally sized pages can exchange
@@ -103,6 +104,7 @@ public:
                       const std::array<const flyx_tensor_view*, 4>& views, int up,
                       const flyx_tensor_view* up_view, const uint16_t* expert_prior);
   void prepare_load();
+  void set_movable(bool movable) { movable_ = movable; }
   void describe_move_step(int weight, int step);
   void cache_movable_pages(flyx_bmodel* model, size_t pinned_headroom, std::optional<uint64_t> admitted_room);
   std::span<const int> load_order(int weight) const;
@@ -195,6 +197,8 @@ public:
   double measured_host_bytes() const { return measured_host_bytes_; }
   HybridPool* hybrid() { return hybrid_.get(); }
   bool has_hybrid_down() const { return hybrid_down_; }
+  void wait_for_adapt(bool report_move = false);
+  void report_first_decode_routes(int rounds) const;
   // The widest hybrid layer's inputs and gate|up columns (a sequence's mailbox takes them).
   int hybrid_K() const { return hybrid_K_; }
   int hybrid_N() const { return hybrid_N_; }
@@ -242,6 +246,7 @@ private:
   std::map<int, int> ups_;  // a layer's separately stored up, by its gate
   std::map<int, int> move_steps_;
   CudaStream move_stream_;
+  CudaStream adapt_stream_;
   // Each paged weight's experts on the device at `experts` a layer, and its experts (set_resident's split).
   std::map<int, std::pair<int, int>> split_at(int experts) const;
   std::vector<ExpertGroup> split_;
@@ -281,7 +286,8 @@ private:
     std::vector<double> mix_prompt, mix_prior;
   };
   bool resident(std::pair<int, int> pair, size_t slot) const;
-  bool cpu_readable(const MappedExpertPair& layer, size_t slot, bool whole_pair = false) const;
+  size_t host_bytes(std::pair<int, int> pair, size_t slot) const;
+  bool cpu_readable(const MappedExpertPair& layer, size_t slot, bool whole_pair = false, int target = -1) const;
   // Every page of the slot's gate|up payload on the device.
   bool device_resident(const MappedExpertPair& layer, size_t slot) const;
   // The CPU's take on the layer for rounds of `rows` rows, measured (mapped_experts.cpp); note: what it measured.
@@ -311,9 +317,14 @@ private:
   void move_refused(const PageMoveRefused& e);
   unsigned refused_moves_ = 0, moves_wait_ = 0;
   void rank_experts(bool upload);
+  struct SlotSwap { std::pair<int, int> weights; int a, b; };
+  bool exchange_paged_plane(const Plane& plane, std::span<const SlotSwap> swaps, uint8_t* host_scratch,
+                            WeightSwapTiming& timing);
   // ColdPrompt's swaps: in each layer, the experts in slots whose pages are all on the device for higher scoring ones
-  // in slots that are not, the swaps `rows` rows repay; the bytes swapped.
-  size_t exchange_experts(double rows);
+  // in slots that are not, the swaps `rows` rows repay; the bytes swapped. A restore scores the destination
+  // layout but exchanges the current slots, leaving the table unpublished until the restore commits.
+  size_t exchange_experts(double rows, std::vector<SlotSwap>* restoring = nullptr);
+  void schedule_paged_adapt(double rows);
   // At a sole request's prompt end: the scores, the mixture of its prompt's routes and the prior (h.heat) by the
   // weight its prompt's length was fitted to (the session's on `stream` where it has fitted one, else this machine's);
   // the distributions kept for the fit.
@@ -349,6 +360,7 @@ private:
   size_t granule_ = 0, sessions_ = 0;
   uint64_t hits_ = 0, slots_ = 0, full_routes_ = 0;
   uint64_t decode_routes_ = 0, decode_cold_ = 0, decode_cpu_cold_ = 0;  // decode_counts
+  uint64_t request_host_bytes_ = 0, request_cpu_routes_ = 0, request_host_routes_ = 0;
   double redistribute_seconds_ = 0;               // switch_counts
   uint64_t redistributed_ = 0;
   std::atomic<bool> failed_{false};
@@ -374,10 +386,13 @@ private:
   struct ScaleCopy {
     const uint8_t* device = nullptr;
     size_t bytes = 0;
+    uint16_t* address = nullptr;
     std::vector<uint16_t> host;
   };
   std::deque<ScaleCopy> scale_copies_;
   void refresh_scale_copies() noexcept;
+  std::mutex adapt_mu_;
+  std::jthread adapt_thread_;
   int hybrid_K_ = 0, hybrid_N_ = 0;
   bool hybrid_down_ = false;
   int hybrid_kept_ = -1;   // the row classes with the hybrid's kernels at the last placement, for the verbose report

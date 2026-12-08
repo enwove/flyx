@@ -78,6 +78,11 @@ struct LayerRing {
       }
     }
   };
+  struct Buffers {
+    std::array<DevicePieces, 2> pieces;
+    std::array<uint8_t*, 2> allocate(const std::array<size_t, 2>& capacity);
+    size_t bytes() const { return pieces[0].mapped + pieces[1].mapped; }
+  };
   struct Move {
     std::vector<int> changes;
     std::vector<WeightPages::Change> pages;
@@ -85,7 +90,7 @@ struct LayerRing {
     std::vector<bool> to_host;
     std::vector<int> slots;
     std::array<size_t, 2> capacities{};
-    std::array<DeviceBuffer, 2> buffers;
+    std::unique_ptr<Buffers> buffers;
     std::unique_ptr<StagingRing<2>> ring;
   };
   LayerRing(size_t blocks, bool bounce, OffloadStats& stats) : images(blocks), bounce_(bounce), stats_(stats) {}
@@ -117,7 +122,7 @@ struct LayerRing {
   bool bounce_;
   bool changed_host_read_ = false;
   std::array<size_t, 2> capacities{};
-  std::array<DeviceBuffer, 2> buffers_;
+  std::unique_ptr<Buffers> buffers_;
   std::unique_ptr<StagingRing<2>> ring_;
   CudaStream move_stream_;
   std::mutex stats_mutex_;

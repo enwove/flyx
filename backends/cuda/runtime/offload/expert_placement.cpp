@@ -250,6 +250,10 @@ void OffloadRuntime::start_rounds(cudaStream_t stream) {
   if (mapped_) mapped_->start_rounds(stream);
 }
 
+void OffloadRuntime::report_first_decode_routes(int rounds) {
+  if (mapped_) mapped_->report_first_decode_routes(rounds);
+}
+
 uint64_t OffloadRuntime::gather_gen() const { return mapped_ ? mapped_->gather_gen() : 0; }
 
 HybridPool* OffloadRuntime::hybrid() const { return mapped_ ? mapped_->hybrid() : nullptr; }
@@ -441,7 +445,7 @@ void OffloadRuntime::on_session_close(flyx_bmodel* m, const flyx_seq* sequence) 
     HybridVisit v{};
     const bool read =
         m && m->verbose && cudaMemcpy(&v, sequence->own.hybrid_visit, sizeof(v), cudaMemcpyDeviceToHost) == cudaSuccess;
-    if (read && v.handed) {
+    if (read) {
       const auto t = pool->tune_stats();
       std::fprintf(stderr,
                    "flyx-cuda: hybrid cold experts: a session's layer visits handed the CPU %u times, %u of them "

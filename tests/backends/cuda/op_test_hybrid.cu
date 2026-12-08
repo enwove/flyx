@@ -2298,8 +2298,31 @@ void cold_driver_case() {
 }
 
 void test_hybrid_gate_up() {
+  {
+    constexpr size_t bytes = 8192;
+    uint8_t *host = nullptr, *device = nullptr;
+    CK(cudaHostAlloc(reinterpret_cast<void**>(&host), 2 * bytes, cudaHostAllocMapped));
+    CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&device), host, 0));
+    std::vector<uint8_t> expected(2 * bytes);
+    for (size_t i = 0; i < bytes; ++i) {
+      expected[i] = uint8_t(17 * i + (i >> 5));
+      expected[bytes + i] = uint8_t(29 * i + (i >> 7) + 1);
+    }
+    bool exact = true;
+    for (size_t offset : {0u, 1u}) {
+      std::memcpy(host, expected.data(), expected.size());
+      std::vector<uint8_t> swapped = expected;
+      const size_t count = bytes - 2 * offset;
+      std::swap_ranges(swapped.begin() + offset, swapped.begin() + offset + count, swapped.begin() + bytes + offset);
+      swap_page_bytes(device + offset, device + bytes + offset, count, nullptr);
+      CK(cudaDeviceSynchronize());
+      exact &= std::equal(swapped.begin(), swapped.end(), host);
+    }
+    CK(cudaFreeHost(host));
+    check(exact, "swap_page_bytes: exact aligned and unaligned exchanges in mapped host memory");
+  }
   // The online take's controller: kEarlyVisits answers in time raise a slot's share by kStep, a slow one lowers it by
-  // kStep, a late one by a quarter (and doubles its probe interval); a share with no answer for its interval is tried
+  // kStep, a late one by a quarter (both double its probe interval); a share with no answer for its interval is tried
   // kStep higher; shares stay within 0 and 255; other slots untouched.
   {
     HybridTuner t(128);
@@ -2312,8 +2335,8 @@ void test_hybrid_gate_up() {
     const bool late = t.measured(5, kHybridWaitedLate, 11 * ms, &share) && t.share(5) == 128 - 32;
     for (int i = 0; i < HybridTuner::kEarlyVisits - 1; ++i) raised += t.measured(5, 0, (12 + i) * ms, &share);
     const bool streak = raised == 1 && t.share(5) == 96;  // a slow or late answer restarts the streak
-    const bool wait = t.probe(60 * ms).empty();  // the late answer doubled its interval to 100 ms
-    const auto probed = t.probe(120 * ms);
+    const bool wait = t.probe(120 * ms).empty();  // the slow and late answers doubled the interval to 200 ms
+    const auto probed = t.probe(230 * ms);
     const bool probe = probed.size() == 1 && probed[0] == std::pair{5, 96 + step} && t.share(4) == 128;
     for (int i = 0; i < 40; ++i) t.measured(6, kHybridWaitedLate, (200 + i) * ms, &share);
     for (int i = 0; i < 40 * HybridTuner::kEarlyVisits; ++i) t.measured(7, 0, (300 + i) * ms, &share);

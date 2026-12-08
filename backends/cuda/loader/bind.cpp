@@ -2549,7 +2549,8 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
       case FLYX_BLOCK_MTP: keep(b.mtp.embed); keep(b.mtp.head); break;
       case FLYX_BLOCK_DFLASH2: keep(b.dflash2.embed); keep(b.dflash2.head); break;
       case FLYX_BLOCK_DSPINE: keep(b.dspine.embed); keep(b.dspine.head); break;
-      case FLYX_BLOCK_DSPARK: keep(b.dspark.embed); keep(b.dspark.head); break;
+      // DSpark's token gather can read the embedding's stable pinned alias.
+      case FLYX_BLOCK_DSPARK: keep(b.dspark.head); break;
       case FLYX_BLOCK_EAGLE4: keep(b.eagle4.embed); break;
       case FLYX_BLOCK_KV_SHARED_MTP: keep(b.kv_shared_mtp.embed); keep(b.kv_shared_mtp.head);
         keep(b.kv_shared_mtp.target_head); break;
@@ -2568,8 +2569,6 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
   const DraftQuant hc_dq = resolve_hc_quant(m->opt, tq);
 
   auto offload = plan_offload(d, m->opt, 0, 0, free_pinned_ram_bytes);
-  if (movable_weights && offload.direct && m->opt.expert_hybrid)
-    throw std::invalid_argument("exact movable expert residency requires expert_hybrid=0");
   m->layer_major_model_refusal = offload.layer_major_refusal;
   m->can_place_dense_layers = !streamed_blocks(d, is_draft, 0).empty();
   m->can_place_experts = offload.can_place_experts;
@@ -2639,10 +2638,14 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
   if (movable_weights || !streamed.empty() || offload.cold.pairs || offload.direct)
     m->offload = std::make_unique<OffloadRuntime>();
   bool experts_reordered = false;  // mapped experts copied in the order of a profile (expert_load_order)
+  bool preordered = movable_weights && m->opt.expert_hybrid;
 #ifdef _WIN32
-  if (!movable_weights && offload.direct && m->opt.expert_load_order && m->opt.expert_adapt &&
+  preordered |= !movable_weights && m->opt.expert_load_order;
+#endif
+  if (preordered && offload.direct && m->opt.expert_adapt &&
       m->opt.expert_profile != "0") {
     experts_reordered = true;
+    m->offload->mapped_experts().set_movable(movable_weights);
     // Match the binder's target-then-drafter order for the profile fingerprint and page-score ties.
     for (bool draft : {false, true})
       for (int i = 0; i < d.n_blocks; ++i)
@@ -2651,7 +2654,6 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
     m->offload->mapped_experts().prepare_load();
     L.forget_read();  // the routers' fingerprints: their blocks read them again (moe)
   }
-#endif
   std::unique_ptr<WeightLoader> streaming;
   if (movable_weights || !streamed.empty()) {
     auto& ring = m->offload->init_layers(size_t(d.n_blocks), !movable_weights && offload.bounce_layers);
@@ -2720,8 +2722,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
         expect(e.scale == 1.f || !e.has_norm, "an embedding scaled and normed");
         e.host = !movable_weights && token_table_on_host(d, b.embed.table, m->opt.embed);
         const uint64_t pinned_before = m->pinned_bytes;
-        // A direct drafter reference keeps its embedding on the device in
-        // the movable layout. Its allowed placement still has to be exact.
+        // Host placement installs a directly readable pinned alias for row gathers.
         if (!host_embed) place_token_table(layers, d, b.embed.table, e, "the embedding", movable_weights);
         put_block(m, i, std::move(e));
         if (host_embed)
