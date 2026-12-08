@@ -2856,6 +2856,7 @@ void gather_copy(GatherPlanes planes, const int* ids, const int* copy_slot, int 
 // Bytes from one expert page to another, copied by a kernel: once the CPU's workers may read a host-located page
 // (grant_host_reads), the driver can take a cudaMemcpy that touches it for a CPU copy and fault writing device memory.
 void copy_page_bytes(void* dst, const void* src, size_t bytes, cudaStream_t st);
+void swap_page_bytes(void* a, void* b, size_t bytes, cudaStream_t st);  // nonoverlapping GPU-accessible ranges
 
 // ---- hybrid cold experts (hybrid.cu, weight-offload.md) ----------------------------------------------------------
 // A round of up to kHybridMaxRows rows hands the gate|up of some of its host-resident experts to the CPU through a

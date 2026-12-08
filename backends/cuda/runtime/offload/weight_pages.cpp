@@ -77,6 +77,40 @@ uintptr_t reserve(size_t bytes) {
 
 }  // namespace
 
+void WeightSwapTiming::copy(void* dest, const void* source, size_t bytes, cudaMemcpyKind kind, cudaStream_t stream) {
+  const auto start = Clock::now();
+  CK(cudaMemcpyAsync(dest, source, bytes, cudaMemcpyDefault, stream));
+  submit_ms += elapsed(start);
+  ++submissions;
+  if (kind == cudaMemcpyHostToDevice) host_to_device += bytes;
+  if (kind == cudaMemcpyDeviceToHost) device_to_host += bytes;
+  if (kind == cudaMemcpyDeviceToDevice) device_to_device += bytes;
+}
+
+void WeightSwapTiming::wait(cudaStream_t stream) {
+  const auto start = Clock::now();
+  CK(cudaStreamSynchronize(stream));
+  fence_ms += elapsed(start);
+  ++fences;
+}
+
+void WeightSwapTiming::swap_host(uint8_t* a, uint8_t* b, uint8_t* scratch, size_t bytes) {
+  const auto start = Clock::now();
+  std::memcpy(scratch, a, bytes);
+  std::memcpy(a, b, bytes);
+  std::memcpy(b, scratch, bytes);
+  host_ms += elapsed(start);
+  host += 2 * bytes;
+}
+
+void WeightSwapTiming::report(size_t slots) const {
+  std::fprintf(stderr, "flyx-cuda: paged adapt slots=%zu h2h_bytes=%zu gpu_h2h_bytes=%zu d2h_bytes=%zu h2d_bytes=%zu "
+                       "d2d_bytes=%zu "
+                       "submissions=%zu fences=%zu submit_ms=%.3f fence_ms=%.3f h2h_ms=%.3f plan_ms=%.3f\n",
+               slots, host, gpu_host, device_to_host, host_to_device, device_to_device, submissions, fences,
+               submit_ms, fence_ms, host_ms, plan_ms);
+}
+
 WeightPages::~WeightPages() {
   if (!object_) return;
   const auto& api = driver();
@@ -194,74 +228,49 @@ void WeightPages::enable_cpu_access() {
   cpu_access_ = true;
 }
 
-size_t WeightPages::exchange_slots(size_t a, size_t b, size_t bytes, uint8_t* device_scratch,
-                                   uint8_t* host_scratch, cudaStream_t stream,
-                                   std::atomic<size_t>& pending_host_bytes, size_t& copied_to_host) {
-  if (!cpu_access_ || a + bytes > bytes_ || b + bytes > bytes_)
-    throw std::logic_error("expert exchange outside CPU-accessible paged backing");
+void WeightPages::exchange_slots(std::span<const Exchange> swaps, size_t bytes, cudaStream_t stream,
+                                 WeightSwapTiming& timing) {
   auto chunk_at = [&](size_t offset) -> const Chunk& {
     return *std::prev(std::upper_bound(chunks_.begin(), chunks_.end(), offset,
-                                       [](size_t at, const Chunk& chunk) { return at < chunk.offset; }));
+                                     [](size_t at, const Chunk& chunk) { return at < chunk.offset; }));
   };
-  bool queued = false;
-  auto copy = [&](void* dest, const void* src, size_t n) {
-    CK(cudaMemcpyAsync(dest, src, n, cudaMemcpyDefault, stream));
-    queued = true;
-  };
-  struct HostSwap { size_t x, y, bytes; };
-  std::vector<HostSwap> cached;
-  size_t host_bytes = 0;
-  for (size_t offset = 0; offset < bytes;) {
-    const size_t x = a + offset, y = b + offset;
-    const auto& first = chunk_at(x);
-    const auto& second = chunk_at(y);
-    const size_t xp = (x - first.offset) / first.host_granule();
-    const size_t yp = (y - second.offset) / second.host_granule();
-    const size_t n = std::min({bytes - offset, granule_,
-                               first.offset + (xp + 1) * first.host_granule() - x,
-                               second.offset + (yp + 1) * second.host_granule() - y});
-    const bool xc = first.host[xp] != 0, yc = second.host[yp] != 0;
-    auto* xd = data() + x;
-    auto* yd = data() + y;
-    auto* xh = host_data() + x;
-    auto* yh = host_data() + y;
-    if (xc && yc) {
-      if (first.resident()) copy(xd, yh, n);
-      if (second.resident()) copy(yd, xh, n);
-      cached.push_back({x, y, n});
-      host_bytes += 2 * n;
-      pending_host_bytes.store(host_bytes, std::memory_order_release);
-    } else {
-      // A slot without a mirror is resident. Evacuation into the other
-      // slot's backing comes from device scratch after the incoming DMA.
-      if (xc) {
-        copy(device_scratch, yd, n);
-        copy(yd, xh, n);
-        if (first.resident()) copy(xd, device_scratch, n);
-        copy(xh, device_scratch, n);
-        copied_to_host += n;
+  for (const auto [a, b] : swaps) {
+    if (a + bytes > bytes_ || b + bytes > bytes_)
+      throw std::logic_error("expert exchange outside paged backing");
+    for (size_t offset = 0; offset < bytes;) {
+      const size_t x = a + offset, y = b + offset;
+      const auto& first = chunk_at(x);
+      const auto& second = chunk_at(y);
+      const size_t xp = (x - first.offset) / first.host_granule();
+      const size_t yp = (y - second.offset) / second.host_granule();
+      const size_t n = std::min({bytes - offset, granule_,
+                                 first.offset + (xp + 1) * first.host_granule() - x,
+                                 second.offset + (yp + 1) * second.host_granule() - y});
+      const bool xc = first.host[xp] != 0, yc = second.host[yp] != 0;
+      auto* xd = data() + x;
+      auto* yd = data() + y;
+      auto* xh = host_data() + x;
+      auto* yh = host_data() + y;
+      // Exchange the canonical bytes through their GPU mappings. Host pages need no CPU first touch,
+      // and a device-only slot can exchange directly with a pinned alias without staging either source.
+      const auto start = Clock::now();
+      swap_page_bytes(xc ? xh : xd, yc ? yh : yd, n, stream);
+      CK(cudaPeekAtLastError());
+      timing.submit_ms += elapsed(start);
+      ++timing.submissions;
+      if (xc && yc) {
+        timing.gpu_host += 2 * n;
+      } else if (xc || yc) {
+        timing.host_to_device += n;
+        timing.device_to_host += n;
       } else {
-        copy(device_scratch, xd, n);
-        copy(xd, yc ? yh : yd, n);
-        if (second.resident()) copy(yd, device_scratch, n);
-        if (yc) {
-          copy(yh, device_scratch, n);
-          copied_to_host += n;
-        }
+        timing.device_to_device += 2 * n;
       }
+      if (xc && first.resident()) timing.copy(xd, xh, n, cudaMemcpyHostToDevice, stream);
+      if (yc && second.resident()) timing.copy(yd, yh, n, cudaMemcpyHostToDevice, stream);
+      offset += n;
     }
-    offset += n;
   }
-  if (queued) CK(cudaStreamSynchronize(stream));
-  for (const auto& swap : cached) {
-    auto* x = host_data() + swap.x;
-    auto* y = host_data() + swap.y;
-    std::memcpy(host_scratch, x, swap.bytes);
-    std::memcpy(x, y, swap.bytes);
-    std::memcpy(y, host_scratch, swap.bytes);
-  }
-  pending_host_bytes.store(0, std::memory_order_release);
-  return host_bytes;
 }
 
 void WeightPages::copy_to(uint8_t* dest, size_t bytes, cudaStream_t stream) const {
@@ -371,7 +380,8 @@ void WeightPages::measure(cudaStream_t stream, WeightPageTiming* to_device, Weig
 
 void WeightPages::move(std::span<const Change> changes, std::span<WeightPages* const> pool, cudaStream_t stream,
                        WeightPageTiming (&out)[2][FLYX_WEIGHT_KINDS], const std::function<void()>& publish,
-                       bool* restore_failed, const std::function<void()>& prepare) {
+                       bool* restore_failed, const std::function<void()>& prepare,
+                       const std::function<void(WeightPages*)>& prepare_plane) {
   const auto wall_start = Clock::now();
   const auto& api = driver();
   int device = 0;
@@ -505,6 +515,7 @@ void WeightPages::move(std::span<const Change> changes, std::span<WeightPages* c
     size_t next = 0;
     for (const auto& change : changes) {
       auto& plane = *change.plane;
+      if (prepare_plane && change.to_device) prepare_plane(&plane);
       const auto offset = plane.chunks_[change.first].offset;
       const auto& last = plane.chunks_[change.end - 1];
       const auto bytes = last.offset + last.bytes - offset;
@@ -543,6 +554,7 @@ void WeightPages::move(std::span<const Change> changes, std::span<WeightPages* c
       timing.access += elapsed(start);
       copy(timing, address, plane.host_ + offset, bytes);
     }
+    if (prepare_plane) prepare_plane(nullptr);  // finish exchanges in planes outside the restore
     const auto sync = Clock::now();
     CK(movable_weight_copy_done(stream));
     const double sync_ms = elapsed(sync);

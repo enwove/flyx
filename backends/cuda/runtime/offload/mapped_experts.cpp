@@ -330,6 +330,7 @@ void ExpertAddressSpace::cache_movable_pages(flyx_bmodel* model, size_t pinned_h
   }
   if (!any) return;
   move_stream_.create();
+  if (model->opt.expert_hybrid) adapt_stream_.create();
   const uint64_t before = query_pinned_budget(model->opt);
   DevicePieces headroom;
   // The session's paged storage and the canonical pool use the same driver
@@ -1140,41 +1141,52 @@ void ExpertAddressSpace::move_refused(const PageMoveRefused& e) {
                "boundaries\n", e.what(), moves_wait_);
 }
 
-void ExpertAddressSpace::exchange_paged_slots(const SlotSwap& swap, uint8_t* host_scratch, SwapTraffic& traffic) {
-  for (const auto& plane : planes_) {
-    if (!holds(swap.weights, plane.weight)) continue;
-    const size_t a = size_t(swap.a) * plane.stride, b = size_t(swap.b) * plane.stride;
-    if (plane.paged) {
-      traffic.host += plane.paged->exchange_slots(a, b, plane.stride, scratch_, host_scratch, move_stream_,
-                                                 pending_adapt_bytes_, traffic.device_to_host);
-      continue;
+bool ExpertAddressSpace::exchange_paged_plane(const Plane& plane, std::span<const SlotSwap> swaps,
+                                               uint8_t* host_scratch, WeightSwapTiming& timing) {
+  std::vector<WeightPages::Exchange> slots;
+  for (const auto& swap : swaps)
+    if (holds(swap.weights, plane.weight)) slots.push_back({size_t(swap.a) * plane.stride, size_t(swap.b) * plane.stride});
+  if (slots.empty()) return false;
+  if (plane.paged) {
+    plane.paged->exchange_slots(slots, plane.stride, adapt_stream_, timing);
+    return true;
+  }
+  const auto scale = std::find_if(scale_copies_.begin(), scale_copies_.end(),
+                                  [&](const ScaleCopy& copy) { return copy.device == plane.data; });
+  if (scale != scale_copies_.end()) {
+    // No copy reads a scale mirror until the complete permutation is in place. Repeated slots upload once.
+    auto* host = reinterpret_cast<uint8_t*>(scale->address);
+    std::vector<size_t> touched;
+    touched.reserve(2 * slots.size());
+    for (const auto [a, b] : slots) {
+      for (size_t offset = 0; offset < plane.stride; offset += granule_)
+        timing.swap_host(host + a + offset, host + b + offset, host_scratch, std::min(granule_, plane.stride - offset));
+      touched.push_back(a);
+      touched.push_back(b);
     }
-    const auto scale = std::find_if(scale_copies_.begin(), scale_copies_.end(),
-                                    [&](const ScaleCopy& copy) { return copy.device == plane.data; });
+    std::sort(touched.begin(), touched.end());
+    touched.erase(std::unique(touched.begin(), touched.end()), touched.end());
+    for (size_t at = 0; at < touched.size();) {
+      const size_t start = touched[at++];
+      size_t end = start + plane.stride;
+      while (at < touched.size() && touched[at] == end) {
+        ++at;
+        end += plane.stride;
+      }
+      timing.copy(plane.data + start, host + start, end - start, cudaMemcpyHostToDevice, adapt_stream_);
+    }
+    return true;
+  }
+  for (const auto [a, b] : slots)
     for (size_t i = 0; i < plane.stride; i += granule_) {
       const size_t n = std::min(granule_, plane.stride - i);
       auto* x = plane.data + a + i;
       auto* y = plane.data + b + i;
-      if (scale != scale_copies_.end()) {
-        auto* host = reinterpret_cast<uint8_t*>(scale->address);
-        auto* hx = host + a + i;
-        auto* hy = host + b + i;
-        pending_adapt_bytes_.store(2 * n, std::memory_order_release);
-        CK(cudaMemcpyAsync(x, hy, n, cudaMemcpyHostToDevice, move_stream_));
-        CK(cudaMemcpyAsync(y, hx, n, cudaMemcpyHostToDevice, move_stream_));
-        CK(cudaStreamSynchronize(move_stream_));
-        std::memcpy(host_scratch, hx, n);
-        std::memcpy(hx, hy, n);
-        std::memcpy(hy, host_scratch, n);
-        traffic.host += 2 * n;
-        pending_adapt_bytes_.store(0, std::memory_order_release);
-      } else {
-        copy_page_bytes(scratch_, x, n, move_stream_);
-        copy_page_bytes(x, y, n, move_stream_);
-        copy_page_bytes(y, scratch_, n, move_stream_);
-      }
+      timing.copy(scratch_, x, n, cudaMemcpyDeviceToDevice, adapt_stream_);
+      timing.copy(x, y, n, cudaMemcpyDeviceToDevice, adapt_stream_);
+      timing.copy(y, scratch_, n, cudaMemcpyDeviceToDevice, adapt_stream_);
     }
-  }
+  return true;
 }
 
 size_t ExpertAddressSpace::exchange_experts(double rows, std::vector<SlotSwap>* restoring) {
@@ -1196,9 +1208,8 @@ size_t ExpertAddressSpace::exchange_experts(double rows, std::vector<SlotSwap>* 
   const double swap = swap_ms_per_byte_ > 0 ? swap_ms_per_byte_ : 2 * copy_ms_per_byte_;
   size_t bytes = 0;
   size_t swapped_slots = 0;
-  SwapTraffic traffic;
-  std::vector<uint8_t> host_scratch(movable_ ? granule_ : 0);
-  const cudaStream_t stream = movable_ ? cudaStream_t(move_stream_) : nullptr;
+  std::vector<SlotSwap> immediate;
+  auto& planned_swaps = restoring ? *restoring : immediate;
   for (auto& [pair, h] : histograms_) {
     const auto up = ups_.find(pair.first);
     if (uses[pair.first] != 1 || uses[pair.second] != 1 || (up != ups_.end() && uses[up->second] != 1)) continue;
@@ -1233,9 +1244,7 @@ size_t ExpertAddressSpace::exchange_experts(double rows, std::vector<SlotSwap>* 
     for (double& host : share) host /= double(paged);
     const size_t swaps = h.order.exchange_by_share(share, h.order.scores.data(), [&](int a, int b) {
       if (movable_) {
-        const SlotSwap slot{pair, a, b};
-        if (restoring) restoring->push_back(slot);
-        exchange_paged_slots(slot, host_scratch.data(), traffic);
+        planned_swaps.push_back({pair, a, b});
         return;
       }
       for (const auto& plane : planes_) {
@@ -1245,24 +1254,36 @@ size_t ExpertAddressSpace::exchange_experts(double rows, std::vector<SlotSwap>* 
           const size_t offset_a = size_t(a) * plane.stride + i, offset_b = size_t(b) * plane.stride + i;
           auto* x = plane.data + offset_a;
           auto* y = plane.data + offset_b;
-          copy_page_bytes(scratch_, x, n, stream);
-          copy_page_bytes(x, y, n, stream);
-          copy_page_bytes(y, scratch_, n, stream);
+          copy_page_bytes(scratch_, x, n, nullptr);
+          copy_page_bytes(x, y, n, nullptr);
+          copy_page_bytes(y, scratch_, n, nullptr);
         }
       }
     }, std::max(1.0, least));
-    if (swaps && !restoring) {
-      if (movable_) CK(cudaStreamSynchronize(stream));
+    if (swaps && !movable_)
       CK(cudaMemcpy(h.slots, h.order.slot.data(), h.order.slot.size() * sizeof(int), cudaMemcpyHostToDevice));
-    }
     bytes += swaps * expert;
     swapped_slots += 2 * swaps;
   }
-  CK(cudaStreamSynchronize(stream));
-  if (movable_ && verbose_ && swapped_slots)
-    std::fprintf(stderr, "flyx-cuda: paged adapt slots=%zu h2h_bytes=%zu d2h_bytes=%zu\n",
-                 swapped_slots, traffic.host, traffic.device_to_host);
-  if (bytes) {
+  if (!movable_) {
+    CK(cudaStreamSynchronize(nullptr));
+  } else if (!immediate.empty()) {
+    WeightSwapTiming timing;
+    timing.plan_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    std::vector<uint8_t> host_scratch(granule_);
+    try {
+      for (const auto& plane : planes_) exchange_paged_plane(plane, immediate, host_scratch.data(), timing);
+      timing.wait(adapt_stream_);
+    } catch (...) {
+      cudaStreamSynchronize(adapt_stream_);
+      throw;
+    }
+    for (const auto& [pair, h] : histograms_)
+      if (std::any_of(immediate.begin(), immediate.end(), [&](const SlotSwap& swap) { return swap.weights == pair; }))
+        CK(cudaMemcpy(h.slots, h.order.slot.data(), h.order.slot.size() * sizeof(int), cudaMemcpyHostToDevice));
+    if (verbose_) timing.report(swapped_slots);
+  }
+  if (bytes && !restoring) {
     const double rate =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count() / double(bytes);
     swap_ms_per_byte_ = swap_ms_per_byte_ > 0 ? 0.5 * swap_ms_per_byte_ + 0.5 * rate : rate;
@@ -1739,26 +1760,71 @@ void ExpertAddressSpace::move_exact(flyx_bmodel* model,
   if (adapt_on_restore)
     for (auto& table : tables) table.slots_before = table.histogram->order.slot;
 
-  // Reserve VRAM first. At the old placement an evicted slot can be updated in
-  // its pinned backing, so the only upload for that slot is the restore itself.
+  // Reserve VRAM first, then plan the permutation against the restored layout. Exchange each plane before
+  // the restore DMA reads its pinned backing. The next plane's exchange uses a separate stream.
   std::vector<SlotSwap> swaps;
+  std::vector<const Plane*> exchanged;
+  std::vector<uint8_t> host_scratch(adapt_on_restore ? granule_ : 0);
+  WeightSwapTiming adapt_timing;
+  CudaEvent adapt_start, adapt_end, adapt_ready;
   bool adapted = false;
-  double adapt_ms = 0;
+  bool restore_failed = false;
+  double adapt_ms = 0, calibration_ms = 0;
   size_t adapt_bytes = 0;
   std::function<void()> prepare;
+  std::function<void(WeightPages*)> prepare_plane;
   if (adapt_on_restore) prepare = [&] {
     const auto began = std::chrono::steady_clock::now();
     try {
       measure_copies();
+      const auto calibrated = std::chrono::steady_clock::now();
+      calibration_ms = std::chrono::duration<double, std::milli>(calibrated - began).count();
       if (copy_ms_per_byte_ > 0) adapt_bytes = exchange_experts(move_rows_, &swaps);
+      exchanged.reserve(planes_.size());
+      adapt_timing.plan_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - calibrated).count();
+      if (!swaps.empty()) {
+        adapt_start.create(cudaEventDefault);
+        adapt_end.create(cudaEventDefault);
+        adapt_ready.create();
+        CK(cudaEventRecord(adapt_start, adapt_stream_));
+      }
       adapted = true;
     } catch (...) {
       failed_ = model->residency_failed = true;
       throw;
     }
-    adapt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+    adapt_ms = calibration_ms + adapt_timing.plan_ms;
   };
-  bool restore_failed = false;
+  if (adapt_on_restore) prepare_plane = [&](WeightPages* restoring) {
+    if (swaps.empty()) return;
+    const auto began = std::chrono::steady_clock::now();
+    bool queued = false;
+    try {
+      for (const auto& plane : planes_) {
+        if (restoring && plane.paged.get() != restoring) continue;
+        if (std::find(exchanged.begin(), exchanged.end(), &plane) != exchanged.end()) continue;
+        if (exchange_paged_plane(plane, swaps, host_scratch.data(), adapt_timing)) {
+          exchanged.push_back(&plane);
+          queued = true;
+        }
+      }
+      // Adaptation only touches the pinned aliases being restored and the live device ranges staying in place.
+      // The new object mappings can be installed while these transfers run. Only the restore copy needs the wait.
+      if (restoring && queued) {
+        CK(cudaEventRecord(adapt_ready, adapt_stream_));
+        CK(cudaStreamWaitEvent(move_stream_, adapt_ready, 0));
+      }
+      if (!restoring) {
+        CK(cudaEventRecord(adapt_end, adapt_stream_));
+        CK(cudaStreamWaitEvent(move_stream_, adapt_end, 0));
+      }
+    } catch (...) {
+      cudaStreamSynchronize(adapt_stream_);
+      restore_failed = true;
+      throw;
+    }
+    adapt_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+  };
   size_t published = 0;
   auto publish = [&] {
     try {
@@ -1814,23 +1880,22 @@ void ExpertAddressSpace::move_exact(flyx_bmodel* model,
   } resume{hybrid_.get()};
   // A visit that timed out on the GPU may still be reading the host alias.
   if (resume.pool) resume.pool->quiesce();
-  const double swap_rate_before = swap_ms_per_byte_;
   try {
-    WeightPages::move(moves, pool, move_stream_, timing, publish, &restore_failed, prepare);
+    WeightPages::move(moves, pool, move_stream_, timing, publish, &restore_failed, prepare, prepare_plane);
   } catch (...) {
     if (adapted && !restore_failed && !swaps.empty()) {
       try {
-        std::vector<uint8_t> scratch(granule_);
-        SwapTraffic traffic;
-        for (auto at = swaps.rbegin(); at != swaps.rend(); ++at) {
-          exchange_paged_slots(*at, scratch.data(), traffic);
-          auto& order = histograms_.at(at->weights).order;
-          std::swap(order.slot[size_t(order.id[at->a])], order.slot[size_t(order.id[at->b])]);
-          std::swap(order.id[at->a], order.id[at->b]);
+        WeightSwapTiming traffic;
+        std::reverse(swaps.begin(), swaps.end());
+        for (const auto* plane : exchanged) exchange_paged_plane(*plane, swaps, host_scratch.data(), traffic);
+        traffic.wait(adapt_stream_);
+        for (const auto& swap : swaps) {
+          auto& order = histograms_.at(swap.weights).order;
+          std::swap(order.slot[size_t(order.id[swap.a])], order.slot[size_t(order.id[swap.b])]);
+          std::swap(order.id[swap.a], order.id[swap.b]);
         }
-        CK(cudaStreamSynchronize(move_stream_));
-        swap_ms_per_byte_ = swap_rate_before;
       } catch (...) {
+        cudaStreamSynchronize(adapt_stream_);
         restore_failed = true;
       }
     }
@@ -1840,9 +1905,23 @@ void ExpertAddressSpace::move_exact(flyx_bmodel* model,
   if (adapted) {
     move_due_.store(false, std::memory_order_release);
     refused_moves_ = 0;
-    if (verbose_)
+    if (adapt_bytes) {
+      float pipeline_ms = 0;
+      CK(cudaEventElapsedTime(&pipeline_ms, adapt_start, adapt_end));
+      if (verbose_)
+        std::fprintf(stderr, "flyx-cuda: paged adapt stream_ms=%.3f submit_wall_ms=%.3f\n", pipeline_ms, adapt_ms);
+      adapt_ms = std::max(adapt_ms, calibration_ms + adapt_timing.plan_ms + double(pipeline_ms));
+      const double rate = adapt_ms / double(adapt_bytes);
+      swap_ms_per_byte_ = swap_ms_per_byte_ > 0 ? 0.5 * (swap_ms_per_byte_ + rate) : rate;
+    }
+    if (verbose_) {
+      if (!swaps.empty()) {
+        adapt_timing.report(swaps.size() * 2);
+        std::fprintf(stderr, "flyx-cuda: paged adapt calibration_ms=%.3f planes=%zu\n", calibration_ms, exchanged.size());
+      }
       std::fprintf(stderr, "flyx-cuda: paged prompt adaptation before restore swapped %zu bytes in %.3f ms "
                            "(%.0f expected decode rows)\n", adapt_bytes, adapt_ms, move_rows_);
+    }
   }
   for (const auto& move : moves) {
     if (move.kind != FLYX_WEIGHT_ROUTED_EXPERT) continue;
@@ -2114,7 +2193,6 @@ void ExpertAddressSpace::schedule_paged_adapt(double rows) {
       failed_ = true;
       std::fprintf(stderr, "flyx-cuda: paged expert adaptation failed: %s\n", e.what());
     }
-    pending_adapt_bytes_.store(0, std::memory_order_release);
   });
 }
 
@@ -2122,10 +2200,10 @@ void ExpertAddressSpace::wait_for_adapt(bool report_move) {
   if (!movable_ || !hybrid_ || !scratch_) return;
   const auto start = std::chrono::steady_clock::now();
   std::lock_guard lock(adapt_mu_);
-  const auto bytes = pending_adapt_bytes_.load(std::memory_order_acquire);
   if (adapt_thread_.joinable()) adapt_thread_.join();
+  // Each exchange completes its copies in stream order. No host-to-host swap waits for a device reader.
   if (report_move && hybrid_ && verbose_)
-    std::fprintf(stderr, "flyx-cuda: paged pending host sync slots=%u bytes=%zu sync_ms=%.3f\n", bytes ? 2u : 0u, bytes,
+    std::fprintf(stderr, "flyx-cuda: paged pending host sync slots=0 bytes=0 sync_ms=%.3f\n",
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
 }
 

@@ -243,6 +243,7 @@ private:
   std::map<int, int> ups_;  // a layer's separately stored up, by its gate
   std::map<int, int> move_steps_;
   CudaStream move_stream_;
+  CudaStream adapt_stream_;
   // Each paged weight's experts on the device at `experts` a layer, and its experts (set_resident's split).
   std::map<int, std::pair<int, int>> split_at(int experts) const;
   std::vector<ExpertGroup> split_;
@@ -314,8 +315,8 @@ private:
   unsigned refused_moves_ = 0, moves_wait_ = 0;
   void rank_experts(bool upload);
   struct SlotSwap { std::pair<int, int> weights; int a, b; };
-  struct SwapTraffic { size_t host = 0, device_to_host = 0; };
-  void exchange_paged_slots(const SlotSwap& swap, uint8_t* host_scratch, SwapTraffic& traffic);
+  bool exchange_paged_plane(const Plane& plane, std::span<const SlotSwap> swaps, uint8_t* host_scratch,
+                            WeightSwapTiming& timing);
   // ColdPrompt's swaps: in each layer, the experts in slots whose pages are all on the device for higher scoring ones
   // in slots that are not, the swaps `rows` rows repay; the bytes swapped. A restore scores the destination
   // layout but exchanges the current slots, leaving the table unpublished until the restore commits.
@@ -386,7 +387,6 @@ private:
   void refresh_scale_copies() noexcept;
   std::mutex adapt_mu_;
   std::jthread adapt_thread_;
-  std::atomic<size_t> pending_adapt_bytes_{0};
   int hybrid_K_ = 0, hybrid_N_ = 0;
   bool hybrid_down_ = false;
   int hybrid_kept_ = -1;   // the row classes with the hybrid's kernels at the last placement, for the verbose report

@@ -2947,6 +2947,26 @@ void copy_page_bytes(void* dst, const void* src, size_t bytes, cudaStream_t st) 
 
 }
 
+template <class T>
+__global__ void k_swap_page_bytes(T* __restrict__ a, T* __restrict__ b, size_t count) {
+  const size_t stride = size_t(gridDim.x) * blockDim.x;
+  for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += stride) {
+    const T first = a[i], second = b[i];
+    a[i] = second;
+    b[i] = first;
+  }
+}
+
+void swap_page_bytes(void* a, void* b, size_t bytes, cudaStream_t st) {
+  if (!bytes) return;
+  const bool wide = (reinterpret_cast<uintptr_t>(a) | reinterpret_cast<uintptr_t>(b) | bytes) % 16 == 0;
+  const unsigned blocks = unsigned(std::clamp<size_t>(bytes / (16 * 256), 1, 2048));
+  if (wide)
+    k_swap_page_bytes<<<blocks, 256, 0, st>>>(static_cast<uint4*>(a), static_cast<uint4*>(b), bytes / 16);
+  else
+    k_swap_page_bytes<<<blocks, 256, 0, st>>>(static_cast<uint8_t*>(a), static_cast<uint8_t*>(b), bytes);
+}
+
 void hybrid_finish(const HybridFinish& a, int dtype, bool fuse_act, int pairs, cudaStream_t st) {
   if (dtype == FLYX_DT_NVFP4) {
     if (a.act_bf16 || !a.xf || !a.W || !a.S) throw std::logic_error("hybrid_finish: NVFP4 takes float32 rows");

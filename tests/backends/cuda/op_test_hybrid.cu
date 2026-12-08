@@ -2298,6 +2298,29 @@ void cold_driver_case() {
 }
 
 void test_hybrid_gate_up() {
+  {
+    constexpr size_t bytes = 8192;
+    uint8_t *host = nullptr, *device = nullptr;
+    CK(cudaHostAlloc(reinterpret_cast<void**>(&host), 2 * bytes, cudaHostAllocMapped));
+    CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&device), host, 0));
+    std::vector<uint8_t> expected(2 * bytes);
+    for (size_t i = 0; i < bytes; ++i) {
+      expected[i] = uint8_t(17 * i + (i >> 5));
+      expected[bytes + i] = uint8_t(29 * i + (i >> 7) + 1);
+    }
+    bool exact = true;
+    for (size_t offset : {0u, 1u}) {
+      std::memcpy(host, expected.data(), expected.size());
+      std::vector<uint8_t> swapped = expected;
+      const size_t count = bytes - 2 * offset;
+      std::swap_ranges(swapped.begin() + offset, swapped.begin() + offset + count, swapped.begin() + bytes + offset);
+      swap_page_bytes(device + offset, device + bytes + offset, count, nullptr);
+      CK(cudaDeviceSynchronize());
+      exact &= std::equal(swapped.begin(), swapped.end(), host);
+    }
+    CK(cudaFreeHost(host));
+    check(exact, "swap_page_bytes: exact aligned and unaligned exchanges in mapped host memory");
+  }
   // The online take's controller: kEarlyVisits answers in time raise a slot's share by kStep, a slow one lowers it by
   // kStep, a late one by a quarter (both double its probe interval); a share with no answer for its interval is tried
   // kStep higher; shares stay within 0 and 255; other slots untouched.
