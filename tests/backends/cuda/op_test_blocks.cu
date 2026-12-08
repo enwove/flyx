@@ -684,6 +684,7 @@ void test_blocks() {
             };
             const auto reference = pass(full_rows);
             for (int rows : {32, 33, 38, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 513, 640}) {
+              if (!g_long_cases && rows != 33 && rows != 257 && rows != 640) continue;  // (long cases: the others)
               const auto out = pass(rows);
               const bool same = std::memcmp(out.data(), reference.data(), out.size() * sizeof(float)) == 0;
               std::printf("  %-4s %sq8 %d rows, %s, compared bitwise with %d: %s\n", same ? "ok" : "FAIL", tag.c_str(),
@@ -706,8 +707,9 @@ void test_blocks() {
   // Combined Fix #1 (L2 CTA banding >= 1024 rows) + Fix #4A (predicated tail CTA):
   // Run a real >= 1024-row unaligned shape where bands > 1 AND Tail=true execute simultaneously,
   // verifying 0.00e+00 bitwise drift for both overwrite and residual accumulation against both
-  // the aligned banded pass and an unbanded 129-row pass.
-  {
+  // the aligned banded pass and an unbanded 129-row pass.  (A long case: passes of more than 1,024 rows on Qwen3.8's
+  // FFN down shape.)
+  if (g_long_cases) {
     const BlockType* iq3 = nullptr;
     for (const BlockType& bt : kBlockTypes)
       if (bt.dtype == FLYX_DT_GGML_IQ3_XXS) iq3 = &bt;

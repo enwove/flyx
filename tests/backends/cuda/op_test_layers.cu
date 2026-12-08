@@ -725,7 +725,7 @@ void test_lora_kernels() {
 // second products, an expert's own b on the row's shared first product u) and moe_lora_down (down's first product, an
 // expert's own a on its pair's activations, weighted by the routing) against ops/moe/ref.h's float64 moe_lora_gate_up
 // and moe_lora_down on random routes; each row the bits it has alone (R).  Up's u and y columns after gate's, as the
-// MoE layer keeps them.  Small experts, and Inkling-2-Mini's (8 of 128, intermediate 1152).
+// MoE layer keeps them.  Small experts, and (long cases) Inkling-2-Mini's (8 of 128, intermediate 1152).
 namespace {
 void moe_lora_case(int E, int K, int I, int r, int rows) {
   seed("moe lora", r, rows * 1000 + I);
@@ -796,7 +796,7 @@ void test_moe_lora() {
   for (const int rows : {1, 5, 40}) {
     for (const int r : {8, 16}) {
       moe_lora_case(8, 3, 80, r, rows);
-      moe_lora_case(128, 8, 1152, r, rows);  // Inkling-2-Mini's: 8 of 128, intermediate 1152
+      if (g_long_cases) moe_lora_case(128, 8, 1152, r, rows);  // Inkling-2-Mini's: 8 of 128, intermediate 1152
     }
     moe_lora_case(8, 3, 80, 5, rows);  // a rank no multiple of 8: b's rows a value at a time
   }

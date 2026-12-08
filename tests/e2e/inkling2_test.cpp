@@ -1260,8 +1260,10 @@ std::vector<uint8_t> checkpoint_bytes(Session& s, const std::vector<int32_t>& pr
 // rounds' rollback far behind, one the rollback still reaches, or none (the request prefills only); the whole prompt
 // then prefills on from the state before that row, in passes cut off the chunk grid.  A fresh session asked the whole
 // prompt with a boundary at the same place (its passes cut there, no reply between) separates a cut's effect from a
-// restore's.  `drafted`: the same requests with drafted rounds (gate 4).
-void test_extended_prompt(Engine& e, Engine* drafted, const std::string& tag, int k, int n, int out) {
+// restore's.  `drafted`: the same requests with drafted rounds (gate 4).  sampled_too false (a run without the long
+// cases): the greedy requests alone.
+void test_extended_prompt(Engine& e, Engine* drafted, const std::string& tag, int k, int n, int out,
+                          bool sampled_too = true) {
   std::vector<int32_t> whole;
   for (int i = 0; i < n; ++i) whole.push_back(11 + int((uint32_t(i) * 2654435761u) >> 8) % 250);
   const std::vector<int32_t> head(whole.begin(), whole.begin() + k);
@@ -1285,6 +1287,7 @@ void test_extended_prompt(Engine& e, Engine* drafted, const std::string& tag, in
       throw std::runtime_error("generate: " + err);
   };
   for (const bool sampled : {false, true}) {
+    if (sampled && !sampled_too) continue;
     const std::string what = tag + (sampled ? ", sampled" : ", greedy");
     auto fresh = session(&e), cut = session(&e);
     const auto want = run_gen(*fresh, whole, out, sampled, {n - 1}, n - 1);
@@ -1627,10 +1630,11 @@ constexpr double kCpuKlBf16Trunk = 1e-2, kCpuKlMixed = 1e-3;
 // arithmetic turns a choice between two tokens the resident logits hold a hair apart, so that its reply goes another
 // way from there (the tiny file of Inkling-2-Mini's head shape: KL 0.000014 on the reply's third row, which picks the
 // other token; with other weights of the same shape 0.000013 at most and the resident tokens).  chunk: the engines'
-// prompt chunk (the prompt is one pass: no longer than it).
+// prompt chunk (the prompt is one pass: no longer than it).  every_placement false (a run without the long cases):
+// every expert on the GPU and two of them there, the placements with none there and with expert_prefill_min not.
 void test_fused_rounds(const std::filesystem::path& path, const std::string& model, const std::vector<int32_t>& prompt,
                        double kl_limit, double cpu_kl_limit, const std::string& extra = "", bool exact = false,
-                       bool all_on_cpu = true, int chunk = 32) {
+                       bool all_on_cpu = true, int chunk = 32, bool every_placement = true) {
   std::vector<int32_t> resident_want, own_want;
   std::vector<float> resident_logits, generic_logits;
   for (const std::string fusion :
@@ -1638,6 +1642,9 @@ void test_fused_rounds(const std::filesystem::path& path, const std::string& mod
         "fusion=1,gpu_experts=0", "fusion=0,gpu_experts=2,expert_prefill_min=2",
         "fusion=1,gpu_experts=2,expert_prefill_min=2", "fusion=0,gpu_experts=0,expert_prefill_min=2",
         "fusion=1,gpu_experts=0,expert_prefill_min=2"}) {
+    if (!every_placement && (fusion.find("gpu_experts=0") != std::string::npos ||
+                             fusion.find("expert_prefill_min") != std::string::npos))
+      continue;
     const bool own = !all_on_cpu && fusion.find("gpu_experts=0") != std::string::npos;
     const bool is_generic = fusion.compare(0, 8, "fusion=0") == 0;
     const std::string opts = "head_cert=0,blocks=packed," + extra + fusion;
@@ -1869,7 +1876,10 @@ void test_unresolved_layer_major_limit(const std::filesystem::path& dir) {
 // windows (the copies ahead of a sub-pass hold what the sub-passes before it wrote) or pageable (each sub-pass's rows
 // moved to host memory after its attention), fused and generic, plain and with
 // DSpark (its taps and context a sub-pass at a time).  The pass's buffers take less than a plain pass of as many rows.
-void test_layer_major_prefill(const std::filesystem::path& dir, const TinySpec& base) {
+// Without the long cases: every expert on the GPU, cold experts mapped and on the CPU path, and the K/V in host
+// memory through staging windows, each fused and plain (the banks of one expert and the pageable K/V are long cases;
+// DSpark's layer-major passes in the auto widths below, at the prompt length past DSpark's width).
+void test_layer_major_prefill(const std::filesystem::path& dir, const TinySpec& base, bool long_cases) {
   TinySpec wide = base;  // the mapped path's planes span VMM pages (test_mapped_experts)
   wide.H = 256;
   wide.inter = 512;
@@ -1885,20 +1895,22 @@ void test_layer_major_prefill(const std::filesystem::path& dir, const TinySpec& 
     std::string opts;
     bool host_kv;
     std::string kv_method = "exact";
+    bool long_case = false;  // a further form of the place before it
   };
   const Place places[] = {{"every expert on the GPU", "", false},
                           {"cold experts mapped", ",gpu_experts=4", false},
                           {"cold experts on the CPU path", ",expert_path=cpu,gpu_experts=4", false},
                           // passes of 64 stage the cold experts a bank an expert, the layer-major pass them all at once
                           {"cold experts on the CPU path, banks of one expert",
-                           ",expert_path=cpu,gpu_experts=4,expert_bank_experts=1", false},
+                           ",expert_path=cpu,gpu_experts=4,expert_bank_experts=1", false, "exact", true},
                           {"K/V in host memory, staging windows", ",gpu_experts=4,stage_window=64", true},
                           // pageable host K/V (WDDM's overflow): each sub-pass's rows to host memory after its attention
                           {"K/V in pageable host memory", ",gpu_experts=4,stage_window=64,pageable_kv=on,"
-                           "strata_denom=8,strata_least=1", true, "strata"}};
+                           "strata_denom=8,strata_least=1", true, "strata", true}};
   for (const Place& place : places)
     for (const std::string fusion : {",fusion=0", ",fusion=1"})
       for (const bool drafted : {false, true}) {
+        if (!long_cases && (fusion == ",fusion=0" || drafted || place.long_case)) continue;
         const std::string opts = "head_cert=0,expert_profile=0" + place.opts + fusion;
         const std::string what = std::string(" (") + place.what + fusion + (drafted ? ", DSpark)" : ")");
         auto engine = [&](int chunk, const std::string& extra) {
@@ -2001,6 +2013,7 @@ void test_layer_major_prefill(const std::filesystem::path& dir, const TinySpec& 
       return logits;
     };
     for (const int plen : {w_draft + 5, base_chunk + 5}) {
+      if (!long_cases && plen != w_draft + 5) continue;
       std::vector<int32_t> p(static_cast<size_t>(plen));
       for (int i = 0; i < plen; ++i) p[size_t(i)] = 10 + (i * 19 + (i / 11) * 7) % 240;
       const std::string tag = "layer-major auto Gate 4 (prompt=" + std::to_string(plen) + ")";
@@ -2276,8 +2289,10 @@ void test_mapped_residency(const std::filesystem::path& dir, const std::vector<i
 // round after a rewind, and two interleaved sessions' tokens, against full residency: with the gathered copies, the
 // copies made one projection after the other (expert_overlap=0), reads through the mapped pages (expert_gather=0), and
 // a decode profile written by one load and placing the next one's experts (page exchange at load and between
-// requests).
-void test_mapped_experts(const std::filesystem::path& dir, const TinySpec& base, const std::vector<int32_t>& prompt) {
+// requests).  long_cases false: the gathered copies and the profile's two loads (expert_overlap=0 and expert_gather=0
+// are long cases).
+void test_mapped_experts(const std::filesystem::path& dir, const TinySpec& base, const std::vector<int32_t>& prompt,
+                         bool long_cases = true) {
   TinySpec wide = base;
   wide.H = 256;
   wide.inter = 512;
@@ -2294,6 +2309,9 @@ void test_mapped_experts(const std::filesystem::path& dir, const TinySpec& base,
   for (const std::string place :
        {std::string(",expert_profile=0"), ",expert_profile=0" + split, ",expert_profile=0,expert_overlap=0" + split,
         ",expert_profile=0,expert_gather=0" + split, cached + split, cached + split}) {
+    if (!long_cases && (place.find("expert_overlap=0") != std::string::npos ||
+                        place.find("expert_gather=0") != std::string::npos))
+      continue;
     const std::string options = "head_cert=0,blocks=packed" + place;
     auto e = load_engine(path.string(), "cuda", {.speculative = true, .lookup = true, .backend_opts = options});
     const auto* api = e->api();
@@ -2653,7 +2671,14 @@ void test_rewind_unread_rounds(const std::filesystem::path& path, const std::vec
 // granule (8 experts of 512 x 1024), split 4 of 8 on the mapped path.  IQ2_XXS runs the fast ColdQ8 integer dots in
 // HybridPool (Gate 4: KL-close with the same top-1 against the mapped reference), and with a wait of 0 us the GPU
 // computes every expert bit-for-bit.  With expert_hybrid_share=-2, take tables are measured and cached to disk.
-void test_hybrid_experts(const std::filesystem::path& dir, const TinySpec& base, const std::vector<int32_t>& prompt) {
+// Without the long cases: the IQ2_XXS model's reference, a share of 50 and the wait of 0 us (the whole-expert model,
+// whose file of 16 experts takes 1.5 s to write, is a long case).
+void test_hybrid_experts(const std::filesystem::path& dir, const TinySpec& base, const std::vector<int32_t>& prompt,
+                         bool long_cases) {
+  const auto short_case = [](const std::string& place) {
+    return place.empty() || place == ",expert_hybrid=1,expert_hybrid_share=50" ||
+           place.find("expert_hybrid_wait_us=0") != std::string::npos;
+  };
   TinySpec wide = base;
   wide.H = 512;
   wide.inter = 1024;
@@ -2673,6 +2698,7 @@ void test_hybrid_experts(const std::filesystem::path& dir, const TinySpec& base,
         std::string(",expert_hybrid=1,expert_hybrid_share=100"),
         std::string(",expert_hybrid=1,expert_hybrid_share=100,expert_hybrid_wait_us=0"), measured, measured,
         std::string(",expert_hybrid=1,expert_hybrid_share=50,expert_hybrid_threads=1,fusion=0")}) {
+    if (!long_cases && !short_case(place)) continue;
     const std::string options = "head_cert=0,expert_profile=0,gpu_experts=4" + place;
     auto e = load_engine(path.string(), "cuda", {.speculative = true, .lookup = true, .backend_opts = options});
     const auto* api = e->api();
@@ -2766,22 +2792,25 @@ void test_hybrid_experts(const std::filesystem::path& dir, const TinySpec& base,
           "hybrid IQ2_XXS matches mapped top-1 and KL <= " + std::to_string(kCpuKlMixed) + " (kl=" +
               std::to_string(worst_kl) + ", " + place + ")");
   }
-  int files = 0;
-  if (std::filesystem::exists(cache, ec))
-    for (const auto& f : std::filesystem::directory_iterator(cache, ec)) files += f.path().extension() == ".txt";
-  std::string report;
-  {
-    StderrCapture capture(dir / "hybrid_cache.log");
-    auto e = load_engine(path.string(), "cuda",
-                         {.backend_opts = "head_cert=0,expert_profile=0,gpu_experts=4" + measured, .verbose = 1});
-    report = capture.finish();
+  if (long_cases) {  // the measured loads' tables
+    int files = 0;
+    if (std::filesystem::exists(cache, ec))
+      for (const auto& f : std::filesystem::directory_iterator(cache, ec)) files += f.path().extension() == ".txt";
+    std::string report;
+    {
+      StderrCapture capture(dir / "hybrid_cache.log");
+      auto e = load_engine(path.string(), "cuda",
+                           {.backend_opts = "head_cert=0,expert_profile=0,gpu_experts=4" + measured, .verbose = 1});
+      report = capture.finish();
+    }
+    const bool reached = report.find("flyx-cuda:") != std::string::npos;
+    check(files >= 1 && (!reached || report.find("the take tables this machine measured") != std::string::npos ||
+                         report.find("the CPU's take by candidates") != std::string::npos),
+          "IQ2_XXS hybrid measures and caches take tables (" + std::to_string(files) + " file" +
+              (reached ? "" : "; the backend's report did not reach the capture") + ")");
   }
-  const bool reached = report.find("flyx-cuda:") != std::string::npos;
-  check(files >= 1 && (!reached || report.find("the take tables this machine measured") != std::string::npos ||
-                       report.find("the CPU's take by candidates") != std::string::npos),
-        "IQ2_XXS hybrid measures and caches take tables (" + std::to_string(files) + " file" +
-            (reached ? "" : "; the backend's report did not reach the capture") + ")");
   std::filesystem::remove_all(cache, ec);
+  if (!long_cases) return;
   // Whole-expert hybrid Plan A (expert_hybrid=2) on GGUF NVFP4 and Q8_0 experts, with both gate|up and down payload
   // planes past the 2 MiB VMM granule: the pool takes whole blocks with the fast float dots (Gate 4:
   // timing-dependent, KL close to the mapped path, not bits).  With a wait of 0 us the GPU computes everything
@@ -6615,6 +6644,10 @@ double max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
 // (but for float32's rounding of the merged weights): the same tokens, the same logits to 1e-4; the adapter changes
 // both.  On CUDA (bf16 and NVFP4 weights): the float64 backend's tokens with the adapter, resident or mapped experts,
 // the CPU path's placement keeping the adapted layers' experts on the GPU, fused or generic (Gate 2), drafted (Gate 4).
+// long_cases (the CUDA run's long cases, and the float64 backend's run): the float64 backend against the merged
+// model and its drafted rounds, CUDA's placements, generic layers, prompt passes of 8 rows, the generic layers'
+// drafted rounds and the rounds of several sequences; without them (the CUDA run's smoke test) the CUDA backend
+// against the float64 one, plain and drafted.
 void test_lora(const std::filesystem::path& dir, const TinySpec& base, const std::string& backend,
                const std::vector<int32_t>& prompt, const std::filesystem::path& bf16_gguf,
                const std::filesystem::path& dspark, bool long_cases) {
@@ -6628,7 +6661,7 @@ void test_lora(const std::filesystem::path& dir, const TinySpec& base, const std
   write_tiny_inkling2(f32, spec, false, 1101);
   spec.merge = [&](const std::string& name, std::vector<float>* w) { merge_adapter(adapter, spec, name, w); };
   write_tiny_inkling2(merged_f32, spec, false, 1101);
-  {
+  if (long_cases) {
     auto adapted = load_engine(f32.string(), "cpu_ref", {.lora = lora});
     auto merged = load_engine(merged_f32.string(), "cpu_ref");
     auto plain = load_engine(f32.string(), "cpu_ref");
@@ -6643,7 +6676,7 @@ void test_lora(const std::filesystem::path& dir, const TinySpec& base, const std
     check(moved > 0.05 && fresh_gen(*plain, prompt, 24) != want,
           "the adapter moves the logits (by " + std::to_string(moved) + ") and the tokens");
   }
-  {  // Drafting with the adapter gives the adapter's tokens (the drafter reads the head without it).
+  if (long_cases) {  // Drafting with the adapter gives the adapter's tokens (the drafter reads the head without it).
     auto plain = load_engine(bf16_gguf.string(), "cpu_ref", {.lora = lora});
     auto drafted = load_engine(bf16_gguf.string(), "cpu_ref",
                                {.speculative = true, .drafter = "dspark", .drafter_files = {dspark.string()}, .lora = lora});
@@ -6664,13 +6697,17 @@ void test_lora(const std::filesystem::path& dir, const TinySpec& base, const std
   for (const char* opts : {"fusion=0", "graphs=0", "gpu_experts=2,expert_cpu_kernels=0", "gpu_experts=0",
                            "gpu_experts=2,fusion=0", "gpu_experts=2,expert_prefill_min=2",
                            "expert_path=cpu,gpu_experts=2"}) {
+    if (!long_cases) break;
     auto e = load_engine(bf16_gguf.string(), "cuda", {.prefill_chunk = 32, .backend_opts = opts, .lora = lora});
     check(same_tokens(fresh_gen(*e, prompt, 24), got), std::string("cuda --lora, ") + opts + ": the same tokens");
   }
-  check(same_tokens(fresh_gen(*load_engine(bf16_gguf.string(), "cuda", {.prefill_chunk = 8, .lora = lora}), prompt, 24),
-                    got),
-        "cuda --lora, prefill_chunk=8: the same tokens");
+  if (long_cases)
+    check(same_tokens(fresh_gen(*load_engine(bf16_gguf.string(), "cuda", {.prefill_chunk = 8, .lora = lora}), prompt,
+                                24),
+                      got),
+          "cuda --lora, prefill_chunk=8: the same tokens");
   for (const char* opts : {"", "fusion=0"}) {
+    if (!long_cases && *opts) break;
     auto drafted = load_engine(bf16_gguf.string(), "cuda",
                                {.speculative = true, .prefill_chunk = 32, .drafter = "dspark",
                                 .drafter_files = {dspark.string()}, .backend_opts = opts, .lora = lora});
@@ -6680,7 +6717,7 @@ void test_lora(const std::filesystem::path& dir, const TinySpec& base, const std
           std::string("Gate 4: cuda --lora DSpark sampled+penalties == plain ") + opts);
   }
   // Rounds of several sequences with the adapter (launch_batch): each sequence what it gets alone, one after the other
-  // (serial_batch_model: the shared rounds' kernels take no adapter).  A long case.
+  // (serial_batch_model: the shared rounds' kernels take no adapter).
   if (long_cases) {
     StderrCapture log(dir / "lora_shared_rounds.log");
     {
@@ -6733,7 +6770,16 @@ int main(int argc, char** argv) {
     // The CUDA run's cases are two sets: the ones ctest's inkling2_cuda runs, a smoke test (the quick preset takes
     // it), and the long ones, which quick leaves out: rounds of several sequences, Inkling-2-Mini's head shape, the
     // file of Q8_0 projections, the loop controllers of gate rank 32, a ring's checkpoints by position and after
-    // the reply.  The run without an argument has both (ctest's inkling2_cuda_pdl and inkling2_cuda_no_pdl); --smoke
+    // the reply; and, of cases the smoke test keeps one form of, the other forms: the longer prompt from a checkpoint
+    // on the FP8, low-bit, mixed-weight and host K/V loads and its sampled requests, the fused rounds on the
+    // mixed-weight and mixed-expert files, on the CPU path and at the placements with no expert on the GPU and with
+    // expert_prefill_min, the decode defaults on the files of other experts beside NVFP4, the layer-major passes'
+    // generic and DSpark forms, their banks of one expert and pageable K/V, the mapped experts' copies a projection
+    // at a time and reads through the pages, the hybrid experts' other shares and the whole-expert model, DFlash2's
+    // wide and adaptive rounds on the mixed-quant file, that file with exact activations, StrataFlux's 3 bits and
+    // its binary16 cache, the two-stage draft head from bf16 weights, Class K's widths between and its other files'
+    // wide passes, and the float64 backend's own drafters and its decode of 65 experts a row (its own run has
+    // them).  The run without an argument has both (ctest's inkling2_cuda_pdl and inkling2_cuda_no_pdl); --smoke
     // leaves the long ones out and says so: a run that names no set is never the short one.  A new case of the CUDA
     // run goes under `long_cases`.  Arguments that name none of the runs above are refused: they are not this run by
     // another name.
@@ -6819,46 +6865,54 @@ int main(int argc, char** argv) {
     // ---- 1. Float64 cpu_ref baseline + cpu_ref DSpark + cpu_ref DFlash2 (GGUF & HF dir) + all ----
     std::printf("Inkling-2 bf16+nvfp4 target (%s vs cpu_ref)\n", backend.c_str());
     auto ref_plain = load_engine(bf16_gguf.string(), "cpu_ref");
-    auto ref_dspark = load_engine(bf16_gguf.string(), "cpu_ref",
-                                  {.speculative = true, .drafter = "dspark", .drafter_files = {dspark_bf16.string()}});
-    auto ref_dflash2 = load_engine(bf16_gguf.string(), "cpu_ref",
-                                   {.speculative = true, .drafter = "dflash2", .drafter_files = {dflash2_bf16.string()}});
-    auto ref_dflash2_dir =
-        load_engine(bf16_gguf.string(), "cpu_ref",
-                    {.speculative = true, .drafter = "dflash2", .drafter_files = {dflash2_dir.string()}});
-    auto ref_both = load_engine(bf16_gguf.string(), "cpu_ref",
-                                {.speculative = true,
-                                 .drafter = "all",
-                                 .drafter_files = {dspark_bf16.string(), dflash2_bf16.string()}});
-    check(std::string(ref_dspark->drafter()) == "dspark", "cpu_ref loaded DSpark companion drafter");
-    check(std::string(ref_dflash2->drafter()) == "dflash2", "cpu_ref loaded DFlash2 GGUF companion drafter");
-    check(std::string(ref_dflash2_dir->drafter()) == "dflash2", "cpu_ref loaded DFlash2 HF dir companion drafter");
-    check(ref_both->model().drafters() == 2, "cpu_ref loaded DSpark + DFlash2 simultaneously (--drafter all)");
     const auto ref_greedy = fresh_gen(*ref_plain, prompt, 24, false);
     const auto ref_sampled = fresh_gen(*ref_plain, prompt, 24, true);
-    check(same_tokens(fresh_gen(*ref_dspark, prompt, 24, false), ref_greedy),
-          "cpu_ref DSpark greedy == cpu_ref plain");
-    check(same_tokens(fresh_gen(*ref_dspark, prompt, 24, true), ref_sampled),
-          "cpu_ref DSpark sampled+penalties == cpu_ref plain");
-    check(same_tokens(fresh_gen(*ref_dflash2, prompt, 24, false), ref_greedy),
-          "cpu_ref DFlash2 GGUF greedy == cpu_ref plain");
-    check(same_tokens(fresh_gen(*ref_dflash2, prompt, 24, true), ref_sampled),
-          "cpu_ref DFlash2 GGUF sampled+penalties == cpu_ref plain");
-    check(same_tokens(fresh_gen(*ref_dflash2_dir, prompt, 24, false), ref_greedy),
-          "cpu_ref DFlash2 HF dir greedy == cpu_ref plain");
-    check(same_tokens(fresh_gen(*ref_both, prompt, 24, false), ref_greedy),
-          "cpu_ref DSpark + DFlash2 (--drafter all) greedy == cpu_ref plain");
+    // The float64 backend's own drafters against its plain decoding: its run's cases, and long cases of the CUDA
+    // run (whose smoke test takes the plain reference alone).
+    if (long_cases) {
+      auto ref_dspark =
+          load_engine(bf16_gguf.string(), "cpu_ref",
+                      {.speculative = true, .drafter = "dspark", .drafter_files = {dspark_bf16.string()}});
+      auto ref_dflash2 =
+          load_engine(bf16_gguf.string(), "cpu_ref",
+                      {.speculative = true, .drafter = "dflash2", .drafter_files = {dflash2_bf16.string()}});
+      auto ref_dflash2_dir =
+          load_engine(bf16_gguf.string(), "cpu_ref",
+                      {.speculative = true, .drafter = "dflash2", .drafter_files = {dflash2_dir.string()}});
+      auto ref_both = load_engine(bf16_gguf.string(), "cpu_ref",
+                                  {.speculative = true,
+                                   .drafter = "all",
+                                   .drafter_files = {dspark_bf16.string(), dflash2_bf16.string()}});
+      check(std::string(ref_dspark->drafter()) == "dspark", "cpu_ref loaded DSpark companion drafter");
+      check(std::string(ref_dflash2->drafter()) == "dflash2", "cpu_ref loaded DFlash2 GGUF companion drafter");
+      check(std::string(ref_dflash2_dir->drafter()) == "dflash2", "cpu_ref loaded DFlash2 HF dir companion drafter");
+      check(ref_both->model().drafters() == 2, "cpu_ref loaded DSpark + DFlash2 simultaneously (--drafter all)");
+      check(same_tokens(fresh_gen(*ref_dspark, prompt, 24, false), ref_greedy),
+            "cpu_ref DSpark greedy == cpu_ref plain");
+      check(same_tokens(fresh_gen(*ref_dspark, prompt, 24, true), ref_sampled),
+            "cpu_ref DSpark sampled+penalties == cpu_ref plain");
+      check(same_tokens(fresh_gen(*ref_dflash2, prompt, 24, false), ref_greedy),
+            "cpu_ref DFlash2 GGUF greedy == cpu_ref plain");
+      check(same_tokens(fresh_gen(*ref_dflash2, prompt, 24, true), ref_sampled),
+            "cpu_ref DFlash2 GGUF sampled+penalties == cpu_ref plain");
+      check(same_tokens(fresh_gen(*ref_dflash2_dir, prompt, 24, false), ref_greedy),
+            "cpu_ref DFlash2 HF dir greedy == cpu_ref plain");
+      check(same_tokens(fresh_gen(*ref_both, prompt, 24, false), ref_greedy),
+            "cpu_ref DSpark + DFlash2 (--drafter all) greedy == cpu_ref plain");
+    }
     test_lora(dir, spec, backend, prompt, bf16_gguf, dspark_bf16, long_cases);
     // A MoE that routes each row to more experts than the CUDA kernels take (65 of 72; moe_route keeps 64): cpu_ref
-    // runs it, and the CUDA load refuses it before allocating anything, saying why.
+    // runs it (the float64 backend's run and the long cases: 65 experts a row in float64 take 0.6 s), and the CUDA
+    // load refuses it before allocating anything, saying why.
     {
       TinySpec routed = spec;
       routed.n_experts = 72;
       routed.top_k = 65;
       const auto path = dir / "tiny_inkling2_top65.gguf";
       write_tiny_inkling2(path, routed, false, 1001);
-      check(fresh_gen(*load_engine(path.string(), "cpu_ref"), prompt, 4, false).size() == 4,
-            "cpu_ref runs a MoE routing each row to 65 of 72 experts");
+      if (long_cases)
+        check(fresh_gen(*load_engine(path.string(), "cpu_ref"), prompt, 4, false).size() == 4,
+              "cpu_ref runs a MoE routing each row to 65 of 72 experts");
       if (backend == "cuda") {
         std::string why;
         try {
@@ -6998,9 +7052,9 @@ int main(int argc, char** argv) {
     }
 
     // A conversation's longer prompt from its kept checkpoint == a fresh prefill (gates 3 and 4): passes of 128 rows,
-    // the checkpoint at 199 (71 past the grid), 500 rows prefilled on.  On CUDA also FP8
+    // the checkpoint at 199 (71 past the grid), 500 rows prefilled on.  On CUDA also (the long cases) FP8
     // and 2-bit copies (read from the start, and past a switch), 8-bit and NVFP4 weights, and K/V in host memory read
-    // in windows.
+    // in windows; and the sampled requests beside the greedy ones.
     {
       struct Extended {
         const char* tag;
@@ -7013,7 +7067,7 @@ int main(int argc, char** argv) {
       };
       const std::string narrow = "strata_denom=8,strata_least=1";
       std::vector<Extended> cases = {{"bf16", &bf16_gguf, &dspark_bf16, FLYX_KV_16, "exact", "", -1}};
-      if (backend == "cuda") {
+      if (backend == "cuda" && long_cases) {
         cases.push_back({"bf16 fp8", &bf16_gguf, &dspark_bf16, FLYX_KV_FP8, "exact", "", -1});
         cases.push_back({"bf16 fp8 strata", &bf16_gguf, &dspark_bf16, FLYX_KV_FP8, "strata", narrow, -1});
         cases.push_back({"bf16 fp8 auto past 400", &bf16_gguf, &dspark_bf16, FLYX_KV_FP8, "auto",
@@ -7039,7 +7093,7 @@ int main(int argc, char** argv) {
         o.drafter = "dspark";
         o.drafter_files = {c.drafter->string()};
         auto drafted = load_engine(c.target->string(), backend, o);
-        test_extended_prompt(*plain, drafted.get(), backend + " " + c.tag, 200, 700, 24);
+        test_extended_prompt(*plain, drafted.get(), backend + " " + c.tag, 200, 700, 24, long_cases);
         test_round_tails(*plain, small.get(), backend + " " + c.tag, 24);
       }
     }
@@ -7048,8 +7102,10 @@ int main(int argc, char** argv) {
       // The attention's producers on the mixed weights; the MoE's on experts whose gate|up GEMM reads 8-bit rows
       // and whose down GEMM is NVFP4.  Experts on the CPU take ggml's 8-bit inputs on NVFP4 and Q8_0 and add in an
       // order of their own (kCpuKl*); beside device experts in the prompt passes' kernel (moe_mmq) about 0.0002.
-      test_fused_rounds(bf16_gguf, "BF16 trunk", prompt, 1e-6, kCpuKlBf16Trunk);
-      test_fused_rounds(mixed_gguf, "mixed weights", prompt, 3e-4, kCpuKlMixed);
+      // (Without the long cases: the BF16 file here and the NVFP4 and Q8_0 experts' mapped file below, each with
+      // every expert on the GPU and with two of them there.)
+      test_fused_rounds(bf16_gguf, "BF16 trunk", prompt, 1e-6, kCpuKlBf16Trunk, "", false, true, 32, long_cases);
+      if (long_cases) test_fused_rounds(mixed_gguf, "mixed weights", prompt, 3e-4, kCpuKlMixed);
       {
         TinySpec experts = spec;
         experts.packed_gate_nvfp4_down = true;
@@ -7058,8 +7114,8 @@ int main(int argc, char** argv) {
         // bias) from taking another expert, on sm_80 and sm_89 and on sm_90 and later.  The CPU path's arithmetic
         // moves those scores by up to about 0.014, so a seed whose rounds route nearer a tie swaps a row's experts
         // at one placement and fails the top-1 and KL checks with every path computing what it should.
-        write_tiny_inkling2(path, experts, true, 2013);
-        test_fused_rounds(path, "mixed experts", prompt, 3e-4, kCpuKlMixed);
+        write_tiny_inkling2(path, experts, true, 2013);  // the decode defaults' cases below read it too
+        if (long_cases) test_fused_rounds(path, "mixed experts", prompt, 3e-4, kCpuKlMixed);
       }
       // Inkling-2-Mini's head shape (head dim 128, three query heads a KV head, relative dim 16), whose rounds take
       // k_rel_round_gqa (the other tiny files take the grouped kernel of every other shape).  Every row of a round's
@@ -7247,16 +7303,18 @@ int main(int argc, char** argv) {
         const auto wide_path = dir / "tiny_inkling2_gguf_experts_wide.gguf";
         write_tiny_inkling2(wide_path, wide_experts, false, 2004);
         test_fused_rounds(wide_path, "NVFP4 and Q8_0 experts, mapped", prompt, 0, 0,
-                          "expert_path=mapped,moe_nvfp4_rounds=q8,moe_situ=exact,", true);
+                          "expert_path=mapped,moe_nvfp4_rounds=q8,moe_situ=exact,", true, true, 32, long_cases);
         // The CPU path under the same rounds and activation: its own arithmetic, KL close to resident with the same
         // top-1 (the deprecated order option still parses and changes nothing).
-        test_fused_rounds(path, "NVFP4 and Q8_0 experts, CPU path", prompt, 3e-4, kCpuKlMixed,
-                          "expert_path=cpu,moe_nvfp4_rounds=q8,moe_situ=exact,expert_cpu_order=gpu,", false);
+        if (long_cases)
+          test_fused_rounds(path, "NVFP4 and Q8_0 experts, CPU path", prompt, 3e-4, kCpuKlMixed,
+                            "expert_path=cpu,moe_nvfp4_rounds=q8,moe_situ=exact,expert_cpu_order=gpu,", false);
         // The defaults (auto, resolve_nvfp4_decode): the q8exact bundle on this NVFP4 expert file, its Q8_0 experts
         // too; the options before it on files of other experts beside NVFP4 (Q8_0, MXFP4 and Q2_0; Q8_0 gate|up beside
         // NVFP4 down, as UD-Q2_K_XL's Q2_K beside its NVFP4 downs): bit for bit what those options pinned give, all
         // experts on the GPU and two of them (auto takes the mapped path here), and on the NVFP4 file not what the
-        // tensor cores give.  expert_cpu_order still parses (a deprecated no-op) and pins nothing.
+        // tensor cores give.  expert_cpu_order still parses (a deprecated no-op) and pins nothing.  (Long cases: the
+        // files of other experts beside NVFP4.)
         const std::string q8exact = "moe_nvfp4_rounds=q8,moe_situ=exact,",
                           before = "moe_nvfp4_rounds=mma,moe_situ=fast,";
         for (const auto& [file, pins, what] :
@@ -7265,6 +7323,7 @@ int main(int argc, char** argv) {
               std::tuple{dir / "tiny_inkling2_mixed_experts.gguf", before,
                          "Q8_0 gate|up beside NVFP4 down: the options before q8exact"}})
           for (const std::string place : {"", "gpu_experts=2,"}) {
+            if (!long_cases && pins == before) continue;
             const auto defaults = round_logits(file, "head_cert=0," + place, prompt, 4);
             check(!defaults.empty() && defaults == round_logits(file, "head_cert=0," + place + pins, prompt, 4),
                   std::string("inkling2 NVFP4 decode defaults, ") + what + " (" + place + "logits bit for bit)");
@@ -7291,6 +7350,7 @@ int main(int argc, char** argv) {
           for (const std::string place :
                {"head_cert=0,expert_path=cpu,gpu_experts=2", "head_cert=0,expert_path=cpu,gpu_experts=4",
                 "head_cert=0"}) {
+            if (!long_cases && place.find("gpu_experts=4") != std::string::npos) continue;  // (a long case)
             auto plain = load_engine(path.string(), "cuda", {.backend_opts = place});
             auto drafted = load_engine(path.string(), "cuda",
                                        {.speculative = true, .drafter = "dspark", .drafter_files = {draft.string()},
@@ -7300,7 +7360,8 @@ int main(int argc, char** argv) {
                   "Gate 4 at one split: DSpark gives plain decoding's tokens (" + place + ")");
           }
           // Gate 4 under expert_path=auto with fixed split and >16-row prompt (the deprecated CPU-order no-op,
-          // no-archive, blocks=bf16, and exact activations: checking logits, greedy, and fixed-seed sampled tokens).
+          // no-archive, blocks=bf16, and exact activations: checking logits, greedy, and fixed-seed sampled tokens;
+          // the long cases: the CPU-order option's other value and expert_prefill_min=0).
           {
             auto first_logits = [&](Engine& eng) {
               Session s(&eng);
@@ -7347,6 +7408,7 @@ int main(int argc, char** argv) {
                                        AutoCase{"expert_prefill_min=0", "", "expert_prefill_min=0"},
                                        AutoCase{"blocks=bf16", "", "blocks=bf16"},
                                        AutoCase{"expert_cpu_order=gpu", "exact", "activations=exact"}}) {
+              if (!long_cases && (ac.label == "expert_cpu_order=ggml" || ac.label == "expert_prefill_min=0")) continue;
               const std::string opts = "head_cert=0,expert_path=auto,gpu_experts=2," + ac.extra;
               auto a_plain = load_engine(path.string(), "cuda", {.backend_opts = opts, .activations = ac.activations});
               auto a_draft = load_engine(path.string(), "cuda",
@@ -7414,15 +7476,15 @@ int main(int argc, char** argv) {
       test_cpu_experts_prompt_split(bf16_gguf, "BF16 trunk");
       test_cpu_experts_calibration_placement(bf16_gguf);
       test_cpu_experts_short_pass(mixed_gguf, "mixed weights");
-      test_mapped_experts(dir, spec, prompt);
+      test_mapped_experts(dir, spec, prompt, long_cases);
       test_learned_cache_modes(dir, prompt);
       test_mapped_residency(dir, prompt);
       test_unresolved_layer_major_limit(dir);
-      test_layer_major_prefill(dir, spec);
+      test_layer_major_prefill(dir, spec, long_cases);
       test_sole_request_placement(dir, spec, prompt);
       test_prompt_end_swaps(dir, spec, prompt);
       test_rewind_unread_rounds(bf16_gguf, prompt);
-      test_hybrid_experts(dir, spec, prompt);
+      test_hybrid_experts(dir, spec, prompt, long_cases);
       {
         TinySpec experts = spec;
         experts.packed_gate_nvfp4_down = true;
@@ -7634,7 +7696,9 @@ int main(int argc, char** argv) {
               "Gate 4: cuda DSpark + DFlash2 (--drafter all) sampled+penalties == cuda plain");
 
         // 16-row (width=15) row-count invariance + adaptive conditional graphs (rounds chosen) + oracle + lookup.
+        // (On the mixed-quant file: long cases.)
         for (const bool mixed : {false, true}) {
+          if (mixed && !long_cases) continue;
           const std::string tag = mixed ? "mixed-quant" : "bf16";
           const auto& tgt = mixed ? mixed_gguf : bf16_gguf;
           const auto& df = mixed ? dflash2_q8 : dflash2_bf16;
@@ -8196,21 +8260,24 @@ int main(int argc, char** argv) {
             "mixed-quant Gate 4: Q8 DSpark sampled+penalties == cuda plain");
 
       // Also verify exact activations mode (--activations exact: a16h on MXFP4/Q2_0/Q8_0) on CUDA vs cpu_ref + Gate 4.
-      auto ref_exact = load_engine(mixed_gguf.string(), "cpu_ref", {.activations = "exact"});
-      auto cu_exact = load_engine(mixed_gguf.string(), "cuda", {.prefill_chunk = 32, .activations = "exact"});
-      auto cu_exact_dspark = load_engine(mixed_gguf.string(), "cuda",
-                                         {.speculative = true,
-                                          .prefill_chunk = 32,
-                                          .drafter = "dspark",
-                                          .drafter_files = {dspark_q8.string()},
-                                          .activations = "exact"});
-      const auto ref_exact_tok = fresh_gen(*ref_exact, prompt, 16, false);
-      const int tf_exact = teacher_forced_matches(*cu_exact, prompt, ref_exact_tok);
-      check(tf_exact >= 15,
-            "mixed-quant --activations exact (a16h) teacher-forced vs cpu_ref (" + std::to_string(tf_exact) + "/16)");
-      const auto cu_exact_sampled = fresh_gen(*cu_exact, prompt, 24, true);
-      check(same_tokens(fresh_gen(*cu_exact_dspark, prompt, 24, true), cu_exact_sampled),
-            "mixed-quant --activations exact Gate 4: DSpark sampled+penalties == cuda plain");
+      // (A long case: the mixed-quant checks above in a second activation mode.)
+      if (long_cases) {
+        auto ref_exact = load_engine(mixed_gguf.string(), "cpu_ref", {.activations = "exact"});
+        auto cu_exact = load_engine(mixed_gguf.string(), "cuda", {.prefill_chunk = 32, .activations = "exact"});
+        auto cu_exact_dspark = load_engine(mixed_gguf.string(), "cuda",
+                                           {.speculative = true,
+                                            .prefill_chunk = 32,
+                                            .drafter = "dspark",
+                                            .drafter_files = {dspark_q8.string()},
+                                            .activations = "exact"});
+        const auto ref_exact_tok = fresh_gen(*ref_exact, prompt, 16, false);
+        const int tf_exact = teacher_forced_matches(*cu_exact, prompt, ref_exact_tok);
+        check(tf_exact >= 15, "mixed-quant --activations exact (a16h) teacher-forced vs cpu_ref (" +
+                                  std::to_string(tf_exact) + "/16)");
+        const auto cu_exact_sampled = fresh_gen(*cu_exact, prompt, 24, true);
+        check(same_tokens(fresh_gen(*cu_exact_dspark, prompt, 24, true), cu_exact_sampled),
+              "mixed-quant --activations exact Gate 4: DSpark sampled+penalties == cuda plain");
+      }
 
       // ---- 4b. Every dense projection Q8_0, the sinks and the taps too (ggml-org's Inkling-2-Mini NVFP4): a round's
       // attention inputs staged once and its projections in one launch (option attn_group) ----
@@ -8422,6 +8489,8 @@ int main(int argc, char** argv) {
         // 5c. 2-bit & 3-bit StrataFlux (binary16 and FP8): plain == DSpark, host KV (+ hot cache), host copy streaming.
         for (const char* method : {"strata", "strata:3"}) {
           for (int kv_fmt : {FLYX_KV_16, FLYX_KV_FP8}) {
+            // without the long cases: 2 bits on an FP8 cache
+            if (!long_cases && !(std::string_view(method) == "strata" && kv_fmt == FLYX_KV_FP8)) continue;
             const std::string tag = std::string(method) + (kv_fmt == FLYX_KV_FP8 ? " fp8" : " f16");
             auto st_plain = load_engine(bf16_gguf.string(), "cuda",
                                         {.prefill_chunk = 32, .kv = kv_fmt, .kv_method = method, .backend_opts = narrow});
@@ -8590,8 +8659,8 @@ int main(int argc, char** argv) {
 
       // ---- 6. DSpark's two-stage draft head: 1-bit copies of the head and of the Markov head pick the candidates ----
       // The tiny models above are too small for the copies (a hidden width and a Markov rank of 128s, 1,025 tokens
-      // or more), so their drafts read both heads whole; these take the two-stage path, from bf16 and from packed
-      // weights, and draft_head=full reads the heads whole again.
+      // or more), so their drafts read both heads whole; these take the two-stage path, from bf16 (a long case) and
+      // from packed weights, and draft_head=full reads the heads whole again.
       std::printf("Inkling-2 DSpark two-stage draft head (1-bit copies of the head and the Markov head)\n");
       {
         TinySpec wide;
@@ -8600,6 +8669,7 @@ int main(int argc, char** argv) {
         wide.vocab_unpadded = 1280;
         const int rank = 128;
         for (const bool packed : {false, true}) {
+          if (!long_cases && !packed) continue;
           const std::string tag = packed ? "Q8_0 heads" : "bf16 heads";
           const auto target = dir / (packed ? "wide_inkling2_mixed.gguf" : "wide_inkling2_bf16.gguf");
           const auto drafter = dir / (packed ? "dspark-wide-q8.gguf" : "dspark-wide-bf16.gguf");
@@ -8671,6 +8741,7 @@ int main(int argc, char** argv) {
           std::vector<int32_t> ref_tokens;
 
           for (const int w : kWidths) {
+            if (!long_cases && w > kWidths[0] && w < 4096) continue;  // the widths between: long cases
             auto eng = load_engine(tc.path, "cuda",
                                    {.max_ctx = 5120, .prefill_chunk = w, .kv = tc.kv, .kv_method = "exact"});
             if (!reported_max_rows) reported_max_rows = eng->device().max_prefill_rows;
@@ -8829,6 +8900,8 @@ int main(int argc, char** argv) {
           if (wide_widths.back() != max_w) wide_widths.push_back(max_w);
 
           for (const auto& tc : cases) {
+            // without the long cases: the file and cache DSpark's wide pass and the borrowed plan are held on
+            if (!long_cases && !(tc.path == mixed_gguf.string() && tc.kv == FLYX_KV_16)) continue;
             std::vector<float> ref_prefill_logits(spec.vocab_unpadded);
             std::vector<float> ref_decode_logits(spec.vocab_unpadded);
             std::vector<int32_t> ref_tokens;

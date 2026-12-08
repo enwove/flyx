@@ -2521,21 +2521,25 @@ void test_hybrid_gate_up() {
                                 HybridMode::two, HybridMode::wrap, HybridMode::wrap_refused, HybridMode::held})
           hybrid_round_case(dtype, R, fused, mode);
   // Every gate|up type the CPU takes at Inkling-2's shape, rounds of 1 and 4 rows: the CPU's answer in time, and the
-  // GPU's own pairs where it is late, both the bits of the GEMM the round runs.
-  for (int dtype : {FLYX_DT_GGML_IQ1_S, FLYX_DT_GGML_IQ2_XXS, FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_IQ2_S,
-                    FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_Q8_0, FLYX_DT_NVFP4, FLYX_DT_GGML_NVFP4})
-    for (int R : {1, 4})
-      for (bool fused : {true, false})
-        for (HybridMode mode : {HybridMode::in_time, HybridMode::late})
-          hybrid_round_case(dtype, R, fused, mode, HybridRoundShape{16, 8, 2304, 1152});
-  for (int dtype : {FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_Q8_0})
-    for (int R : {1, 4})
-      for (bool late : {false, true})
-        hybrid_whole_expert_case(dtype, R, late, HybridRoundShape{16, 8, 2304, 1152});
+  // GPU's own pairs where it is late, both the bits of the GEMM the round runs.  (Long cases, as the whole-expert
+  // rounds below but Q4_K's of one row: the float64 reference of a round at this shape takes up to a second.)
+  if (g_long_cases)
+    for (int dtype : {FLYX_DT_GGML_IQ1_S, FLYX_DT_GGML_IQ2_XXS, FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_IQ2_S,
+                      FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_Q8_0, FLYX_DT_NVFP4, FLYX_DT_GGML_NVFP4})
+      for (int R : {1, 4})
+        for (bool fused : {true, false})
+          for (HybridMode mode : {HybridMode::in_time, HybridMode::late})
+            hybrid_round_case(dtype, R, fused, mode, HybridRoundShape{16, 8, 2304, 1152});
+  if (g_long_cases)
+    for (int dtype : {FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_Q8_0})
+      for (int R : {1, 4})
+        for (bool late : {false, true})
+          hybrid_whole_expert_case(dtype, R, late, HybridRoundShape{16, 8, 2304, 1152});
   for (int dtype : {FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_IQ3_XXS})
     for (int R : {1, 4})
       for (bool late : {false, true})
-        hybrid_whole_expert_case(dtype, R, late, HybridRoundShape{16, 8, 2304, 1024});
+        if (g_long_cases || (dtype == FLYX_DT_GGML_Q4_K && R == 1))
+          hybrid_whole_expert_case(dtype, R, late, HybridRoundShape{16, 8, 2304, 1024});
   for (int dtype : {FLYX_DT_GGML_NVFP4, FLYX_DT_NVFP4, FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_IQ3_XXS})
     for (int R : {1, 4})
       for (bool fused : {true, false})

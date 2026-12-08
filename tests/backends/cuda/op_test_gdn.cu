@@ -2145,8 +2145,10 @@ void test_hc() {
     run_hc_shape(R, C, H, 32, true, "hc tiny(R=3,H=32)");
     run_hc_shape(5, 4, 256, 64, true, "hc multi-y(R=5,H=256)");
     run_hc_shape(16, 4, 256, 64, true, "hc multi-y(R=16,H=256)");
-    run_hc_shape(1, 4, 2560, 320, true, "hc flash-next(R=1,H=2560)");
-    run_hc_shape(4, 4, 2560, 320, true, "hc flash-next(R=4,H=2560)");
+    if (g_long_cases) {  // (a second model's sizes)
+      run_hc_shape(1, 4, 2560, 320, true, "hc flash-next(R=1,H=2560)");
+      run_hc_shape(4, 4, 2560, 320, true, "hc flash-next(R=4,H=2560)");
+    }
     run_hc_shape(1, 4, 2048, 512, true, "hc qwen4(R=1,H=2048)");
     run_hc_shape(4, 4, 2048, 512, true, "hc qwen4(R=4,H=2048)");
     run_hc_shape(2, 8, 64, 96, true, "hc streams8(R=2,C=8,H=64)");

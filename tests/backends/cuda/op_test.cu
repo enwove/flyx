@@ -2,8 +2,8 @@
 // Every CUDA kernel against the float64 reference ops (ops/ops.h).
 //
 //   cuda_op_test            run all checks, exit 1 on any failure (ctest's cuda_ops_whole)
-//   cuda_op_test --smoke    every family without its long cases, and without the long families (ctest's cuda_ops, a
-//                           smoke test: the quick preset takes it)
+//   cuda_op_test --smoke    every family but DV's without its long cases, and without the long families (ctest's
+//                           cuda_ops, a smoke test: the quick preset takes it)
 //   cuda_op_test --filter inkling2_rounds          the long families
 //   cuda_op_test --filter attention                 the attention kernels, fp8 grouped and split-KV included
 //   cuda_op_test --filter ple                      hash, packed row decoding and PLE fusion
@@ -49,7 +49,7 @@ void test_sublayer_boundary() {
 
 // The run's long families, Inkling-2's rounds: the sublayer boundary and the relative attention on the rows of
 // rounds of several sequences, and a round's relative attention with the lean key loop and with far key tiles.
-// --smoke runs every family but these, and the others without their long cases (g_long_cases); --filter
+// --smoke runs every family but these and DV's, and the others without their long cases (g_long_cases); --filter
 // inkling2_rounds runs these alone.  A new long family goes into this list (or one like it), not among main()'s
 // calls; a long case of a family that stays goes under g_long_cases.
 void test_inkling2_rounds() {
@@ -61,12 +61,16 @@ void test_inkling2_rounds() {
 
 void test_qsa_all() {
   test_sparse_index();
-  for (bool rotary : {false, true}) {
-    test_sparse_index_wide(false, rotary);
-    test_sparse_index_wide(true, rotary);
+  // (FP8 cache, rotary dimensions, YaRN): 5,000 groups on both caches; the long cases: 16,500 groups (several
+  // scoring passes, the select in two stages) with rotary dimensions and with YaRN, on both caches
+  test_sparse_index_wide(false, false);
+  test_sparse_index_wide(true, false);
+  if (g_long_cases) {
+    test_sparse_index_wide(false, true);
+    test_sparse_index_wide(true, true);
+    test_sparse_index_wide(false, true, true);
+    test_sparse_index_wide(true, true, true);
   }
-  test_sparse_index_wide(false, true, true);
-  test_sparse_index_wide(true, true, true);
   test_sparse_index_indirection();
   test_sparse_index_prefill_tc();
   test_sparse_index_rollback_and_prec();
@@ -88,18 +92,20 @@ void test_attention_family() {
   test_attention(128, 128, 32, 8, 16, 300, false, 1e7, 100);  // drafter block, a sliding window (z-lab's drafters)
   test_attention(32, 8, 4, 2, 16, 9, false, 1e4, 8);    // a window shorter than the block (the tiny drafter's)
   test_attention(32, 8, 4, 2, 5, 9, true, 1e7);         // tiny model
-  test_attention(256, 64, 16, 4, 256, 3000, true, 1e7);  // prefill chunk deep in the context
+  if (g_long_cases) test_attention(256, 64, 16, 4, 256, 3000, true, 1e7);  // prefill chunk deep in the context
   test_attention(128, 128, 8, 2, 100, 0, true, 1e4);     // first chunk, rows not a multiple of 64
   // Six and eight query heads a KV head (Qwen3.5's 27B, Qwen3's 32B): the grouped kernel with one row a block at head
   // dim 256, two at 128.
   test_attention(256, 64, 24, 4, 16, 300, true, 1e7);   // the 27B's verify rows
-  test_attention(256, 64, 24, 4, 1, 5000, true, 1e7);   // the 27B's decode deep in the context
-  test_attention(256, 64, 24, 4, 100, 2000, true, 1e7);  // the 27B's prefill chunk
+  if (g_long_cases) test_attention(256, 64, 24, 4, 1, 5000, true, 1e7);    // the 27B's decode deep in the context
+  if (g_long_cases) test_attention(256, 64, 24, 4, 100, 2000, true, 1e7);  // the 27B's prefill chunk
   test_attention(128, 64, 48, 8, 9, 700, true, 1e6);     // G = 6 at head dim 128, rows not a multiple of two
   test_attention(128, 64, 64, 8, 16, 300, true, 1e6);    // G = 8
   test_attention(256, 64, 32, 4, 3, 300, true, 1e6);     // G = 8 at head dim 256
-  // Qwen4's heads (16 over 2, 256 dims): a QSA prompt pass's dense rows on tensor cores, 1 to 16 of them
-  for (int rows : {1, 2, 3, 7, 15, 16}) test_attention(256, 64, 16, 2, rows, 2048, true, 1e7);
+  // Qwen4's heads (16 over 2, 256 dims): a QSA prompt pass's dense rows on tensor cores, 1 to 16 of them (long
+  // cases: the row counts past the first)
+  for (int rows : {1, 2, 3, 7, 15, 16})
+    if (g_long_cases || rows == 1) test_attention(256, 64, 16, 2, rows, 2048, true, 1e7);
   // Two query heads a KV head (Qwen3-0.6B, 1.7B): the per-head prefill kernel, a block a head, over several key tiles.
   test_attention(128, 64, 16, 8, 37, 300, true, 1e6);
   test_attention(256, 64, 8, 4, 37, 300, true, 1e7);     // ... at head dim 256
@@ -108,10 +114,12 @@ void test_attention_family() {
   test_attention(512, 128, 32, 4, 16, 300, true, 1e6);   // the 31B's verify rows
   test_attention(512, 128, 32, 4, 1, 3000, true, 1e6);   // the 31B's decode deep in the context
   test_attention(512, 128, 16, 1, 40, 100, true, 1e6);   // the 12B's prefill rows
-  test_attention(512, 128, 16, 2, 70, 200, true, 1e6);   // the 26B-A4B's prefill rows: two tensor-core blocks
+  // (a long case) the 26B-A4B's prefill rows: two tensor-core blocks
+  if (g_long_cases) test_attention(512, 128, 16, 2, 70, 200, true, 1e6);
   // 4 query heads on 2 KV heads of 512 (tiny_gemma4.py's E2B/E4B layers): two live heads of the rows kernel's eight
   test_attention(512, 128, 4, 2, 1, 31, true, 1e6);      // decode, on the per-head kernel
-  test_attention(512, 128, 4, 2, 16, 4090, true, 1e6);   // verify rows on both sides of 16384 / nh keys
+  // (a long case) verify rows on both sides of 16384 / nh keys
+  if (g_long_cases) test_attention(512, 128, 4, 2, 16, 4090, true, 1e6);
   test_attention(512, 128, 4, 2, 64, 0, true, 1e6);      // a first prefill pass, on k_flash_prefill512
   // The out projection's input at head dim 512, written by attention() where the tensor-core prefill takes the pass
   test_attention_staged(4, 2, 0);      // 4 query heads over 2 (the tiny model's), a first pass
@@ -125,30 +133,35 @@ void test_attention_family() {
   std::printf("attention, fp8 kv cache\n");
   test_attention_fp8(256, 64, 16, 4, 16, 300, 1e7);
   test_attention_fp8(256, 64, 16, 4, 1, 3000, 1e7);
-  test_attention_fp8(256, 64, 16, 4, 100, 2000, 1e7);
+  if (g_long_cases) test_attention_fp8(256, 64, 16, 4, 100, 2000, 1e7);  // a prefill chunk deep in the context
   test_attention_fp8(32, 8, 4, 2, 5, 9, 1e7);
   test_attention_fp8(256, 64, 24, 4, 16, 300, 1e7);
   test_attention_fp8(256, 64, 24, 4, 32, 400, 1e7);  // full historical tiles before, across and after the scale split
-  test_attention_fp8(256, 64, 24, 4, 1, 3000, 1e7);
-  test_attention_fp8(256, 64, 24, 4, 70, 1000, 1e7);  // G = 6, rows in several tiles of 16, the last one short
+  if (g_long_cases) test_attention_fp8(256, 64, 24, 4, 1, 3000, 1e7);  // the 27B's decode deep in the context
+  // G = 6, rows in several tiles of 16, the last one short
+  if (g_long_cases) test_attention_fp8(256, 64, 24, 4, 70, 1000, 1e7);
   test_attention_fp8(256, 64, 24, 4, 17, 32, 1e7);  // 17 rows at 32: window [0, 16) ends in a 1-row tile
   test_attention_fp8(128, 64, 64, 8, 9, 300, 1e6);
   test_attention_fp8(128, 64, 48, 8, 9, 700, 1e6);   // G = 6 at head dim 128: the grouped kernel, 3 heads a block
   test_attention_fp8(128, 64, 16, 8, 37, 300, 1e6);  // G = 2 at head dim 128 (Qwen3-0.6B, 1.7B): a block a head
   test_attention_fp8(256, 64, 8, 4, 37, 300, 1e7);   // G = 2 at head dim 256: a block a head
-  test_attention_fp8(256, 64, 16, 2, 7, 2048, 1e7);  // Qwen4's heads, a few dense rows of a prompt pass
+  // (a long case) Qwen4's heads, a few dense rows of a prompt pass
+  if (g_long_cases) test_attention_fp8(256, 64, 16, 2, 7, 2048, 1e7);
   test_attention_fp8(128, 128, 16, 2, 100, 50, 5e6, false);  // MiniCPM5-1B's layer, no q/k norms: a prefill chunk
   test_attention_fp8(128, 128, 16, 2, 1, 1000, 5e6, false);  // ... decode
   // A tree round of more than 16 rows: MiniCPM5-1B's layer, then about rows_attention_from (some rows on tensor
   // cores), then four query heads a KV head.
   test_attention_tree(128, 16, 2, 300);
-  test_attention_tree(128, 16, 2, 8180);
+  if (g_long_cases) test_attention_tree(128, 16, 2, 8180);
   test_attention_tree(64, 16, 4, 1000);
   std::printf("strata attention\n");
-  test_strata(256, 24, 4, 7, 3000, 3, true);   // the 27B's shape, a round of MTP's rows, FP8 cache
+  // the 27B's shape, a round of MTP's rows, FP8 cache, deep in the context
+  if (g_long_cases) test_strata(256, 24, 4, 7, 3000, 3, true);
   test_strata(256, 24, 4, 1, 257, 3, false);   // single-row 3-bit scan with binary16 K/V and a partial tile
-  test_strata(256, 24, 4, 4, 1022, 2, true);   // 1023..1026 keys: full 32-key tiles and an unpaired final key
-  test_strata(256, 24, 4, 1, 1000, 2, false);  // plain decode, 2 bits, binary16 cache
+  if (g_long_cases) {
+    test_strata(256, 24, 4, 4, 1022, 2, true);   // 1023..1026 keys: full 32-key tiles and an unpaired final key
+    test_strata(256, 24, 4, 1, 1000, 2, false);  // plain decode, 2 bits, binary16 cache
+  }
   test_strata(256, 24, 4, 3, 900, 2, false);   // a round's rows on a binary16 cache: its pairs from pageable memory too
   test_strata(128, 24, 8, 8, 2000, 2, true);   // Inkling-2's global layer, DSpark's widest round: the 2-bit CTA scan
   test_strata(256, 16, 4, 9, 700, 4, true);    // G = 4, 4 bits, rows past 8
@@ -162,8 +175,10 @@ void test_attention_family() {
   test_strata(256, 16, 4, 15, 114, 4, false);  // 115..129 keys: every row but the last ends past the last one's 96
   test_strata(32, 4, 2, 5, 125, 2, true);      // the tiny model's, 126..130 keys
   // The 2-bit scan of every row count, CTA-packed and a warp each: Inkling-2's global layer (G = 3), the 27B's (G = 6).
-  test_strata_cta2_rows(128, 24, 8, 2001);
-  test_strata_cta2_rows(256, 24, 4, 1999);
+  if (g_long_cases) {
+    test_strata_cta2_rows(128, 24, 8, 2001);
+    test_strata_cta2_rows(256, 24, 4, 1999);
+  }
   test_pageable_kv_ops();
   test_ring_publish();
   // Every head dim the kernels take (the backend loads no other): decode, a prefill chunk on the tensor cores, and
@@ -312,14 +327,14 @@ int main(int argc, char** argv) {
   test_gdn_chunk(GdnDims{1, 2, 128, 128, 4}, 200, 37, 1e-2);  // a pass starting inside a chunk
   test_gdn_chunk(GdnDims{2, 4, 128, 128, 4}, 1024, 0, 1e-2);  // a prefill chunk of the real size
   test_gemm_w4a4(200, 384, 512);   // rows and columns not multiples of the 128 x 128 tile
-  test_gemm_w4a4(256, 256, 2560);
+  if (g_long_cases) test_gemm_w4a4(256, 256, 2560);
   test_gemm_w4a4(130, 256, 384);   // K no multiple of 256: the 128-value stages
   test_gemm_glu(40, 136, 96);     // a partial tile; NVFP4 scales the slow way (K % 256 != 0)
   test_gemm_glu(200, 384, 512);   // W4A4 too
   test_gemm_glu(300, 1024, 2560);
   test_gemm_fp8(1000, 2560);   // a partial column tile
   test_head_cert(5003, 256);   // a partial column group
-  test_head_cert(20000, 2560);
+  if (g_long_cases) test_head_cert(20000, 2560);
   test_head_cert_input_rounding();
   test_gemm_w12(1000, 2560);
   test_gemm_w12(64, 256);
@@ -332,7 +347,9 @@ int main(int argc, char** argv) {
   test_grouped_conv();
   test_select();
   test_stop_decide();
-  test_dv();
+  // DV's kernels run with the long cases: DV is not in production, and the quick preset takes none of DV's tests
+  // (docs/testing.md).
+  if (g_long_cases) test_dv();
   test_dspine();
   test_sample();
   test_penalize();
@@ -369,7 +386,7 @@ int main(int argc, char** argv) {
   test_gpt_oss();
   test_gemma4();
   if (smoke)
-    std::printf("cuda_op_test --smoke: the long families and the families' long cases did not run (the run without "
-                "an argument has them)\n");
+    std::printf("cuda_op_test --smoke: the long families, DV's family and the families' long cases did not run (the "
+                "run without an argument has them)\n");
   return report_result();
 }

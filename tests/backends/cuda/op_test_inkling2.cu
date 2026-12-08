@@ -1176,7 +1176,8 @@ void test_inkling2_loop_control() {
 // outputs of Inkling-2's width, 48 outputs (two blocks of 32, the second part full), Inkling-2's router (128 over
 // 2,304), sizes off its 8-element chunks; a row the same bits in passes of any length and start (numerics.md K: its 2-,
 // 4-, 8- and 32-row blocks and either side of where one gives way to the next, for outputs in one block of 32 and in
-// more), the matrix in 16 or 32 bits, accumulation.
+// more), the matrix in 16 or 32 bits, accumulation.  (A long case: gpt-oss-20b's router, 5,000 rows of 2,880; the
+// 48 outputs' 4,200 rows pass 4,096 too.)
 void test_linear_f32_pass() {
   std::printf("linear_f32_pass\n");
   struct Shape {
@@ -1184,6 +1185,7 @@ void test_linear_f32_pass() {
   };
   for (const Shape sh : {Shape{32, 2880, 5000}, Shape{24, 2304, 700}, Shape{48, 1024, 4200}, Shape{128, 2304, 600},
                          Shape{37, 101, 300}, Shape{4, 64, 40}}) {
+    if (!g_long_cases && sh.R == 5000) continue;
     const int N = sh.N, K = sh.K, R = sh.R;
     seed("linear_f32_pass", N, K, R);
     const std::string at = " " + std::to_string(N) + "x" + std::to_string(K);
@@ -5932,8 +5934,10 @@ void test_inkling2_moe() {
   //   down, K = 1152 (IQ4_NL; Q8_0 under a Q8_0 gate|up), cheap types both: the 16-row MMA kernel at 19 rows, the
   //     wide kernel on tasks of 32 rows at 70 (32 rows or more an expert, K up to 1536);
   //   down, K = 2304 (Q5_K, Q6_K): the wide kernel on tasks of 16 rows at both (K past 1536).
-  // A round of one row or of 8 takes the dp4a kernels, moe_mmq on or off.
+  // A round of one row or of 8 takes the dp4a kernels, moe_mmq on or off.  (Long cases, both passes: the float64
+  // reference of a type's experts at these widths takes most of a second, and there are eight types a pass.)
   for (const int RM : {19, 70}) {
+    if (!g_long_cases) break;
     const int EM = 4, KM = 2, HM = 2304, IM = 1152;
     seed("inkling2_moe_multispan", RM, EM, KM, HM, IM);
     Vec xm = randv(size_t(RM) * HM, 0.5);

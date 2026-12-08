@@ -1762,8 +1762,9 @@ void test_gpt_oss() {
     // on their middle ones (spans of 8)
     moe_case(4, 2, 64, 160, 300, in);
     moe_case(4, 2, 288, 288, 100, in);
-    // K of 576 (18 units) over several spans of each tile: 20, 50 and 150 rows an expert
-    for (int R : {40, 100, 300}) moe_case(4, 2, 576, 576, R, in);
+    // K of 576 (18 units) over several spans of each tile: 20 and (the long cases) 50 and 150 rows an expert
+    for (int R : {40, 100, 300})
+      if (R < 100 || g_long_cases) moe_case(4, 2, 576, 576, R, in);
     // 170 rows an expert: the bf16 and MXFP8 passes' widest tiles (bf16's K over two stages), the 8-bit ones' of 64
     moe_case(4, 2, 128, 96, 340, in);
     // 256 rows an expert: the 8-bit passes' 64-row tasks (the most that take them); 257: their widest
@@ -1773,14 +1774,15 @@ void test_gpt_oss() {
     // the MXFP8 passes' of 64 and 128; an odd count of units in the down GEMM (scales one by one)
     if (in != In::a16h)
       for (int R : {132, 260, 388}) moe_case(4, 2, 128, 160, R, in, true);
-    for (int R : {1, 3, 40}) moe_case(32, 4, 2880, 2880, R, in);  // gpt-oss-20b's experts
+    if (g_long_cases)
+      for (int R : {1, 3, 40}) moe_case(32, 4, 2880, 2880, R, in);  // gpt-oss-20b's experts
     // gpt-oss-120b's 128 experts: a round; passes of 9 rows an expert and (the pass kernels') 75 (MXFP8: tiles of 16
     // and of 128 rows)
     for (int R : {3, 300}) moe_case(128, 4, 64, 96, R, in);
-    if (in != In::a16h) moe_case(128, 4, 64, 96, 2400, in);
-    // ... in passes on each tile shape: 16 rows an expert (tiles of 16 rows, the most that take them), 17 and 20
-    // (64), 34 (64) and 102 (128)
-    if (in == In::mxfp8 || in == In::mxfp8_q8)
+    if (in != In::a16h && g_long_cases) moe_case(128, 4, 64, 96, 2400, in);
+    // gpt-oss-20b's experts in passes on each tile shape: 16 rows an expert (tiles of 16 rows, the most that take
+    // them), 17 and 20 (64), 34 (64) and 102 (128)
+    if (g_long_cases && (in == In::mxfp8 || in == In::mxfp8_q8))
       for (auto [R, tile] : {std::pair{128, 16}, {136, 64}, {160, 64}, {272, 64}, {816, 128}})
         moe_tiles_case(32, 4, 2880, 2880, R, in, tile);
     if (in == In::mxfp8) mxfp8_without_e8_case();
@@ -1793,7 +1795,8 @@ void test_gpt_oss() {
     for (int R : {3, 16, 40, 300}) moe_case(33, 4, 64, 96, R, in);
     if (in != In::a16h) {
       moe_case(5, 2, 64, 96, 700, in);
-      for (int R : {1100, 2400}) moe_case(33, 4, 64, 96, R, in);
+      if (g_long_cases)
+        for (int R : {1100, 2400}) moe_case(33, 4, 64, 96, R, in);
       moe_case(5, 2, 128, 160, 260, in, true);
       moe_case(33, 4, 128, 160, 388, in, true);
     }
@@ -1807,7 +1810,7 @@ void test_gpt_oss() {
   q8_pass_case(4, 2, 256, 160, 256, 132);  // units even (scale pairs), I a part-full fused column block
   q8_pass_case(4, 2, 256, 100, 256, 132);  // the float32 gate|up kernels' 200 and 100 columns (no staging, no down)
   q8_pass_case(4, 2, 2304, 1152, 2304, 196);   // Inkling-2's experts: the down GEMM's last stage 4 units of 8
-  q8_pass_case(32, 4, 2880, 2880, 2880, 800);  // gpt-oss-20b's experts
+  if (g_long_cases) q8_pass_case(32, 4, 2880, 2880, 2880, 800);  // gpt-oss-20b's experts
   q8_pass_refusals_case();
   staging_helpers_case();
   act_rows_pairs_case();
@@ -1890,16 +1893,18 @@ void test_gpt_oss() {
   // its blocks see whole and the other loop give a row the same bits.
   flash_pipe_case(1000, 600, 0, 0, true, false);                 // a full layer deep in the context
   flash_pipe_case(0, 333, 0, 0, false, true);                    // from position 0, a partial block; a gate
-  flash_pipe_case(3001, 1000, 0, 0, true, false);                // more blocks, the window cut inside a tile
+  if (g_long_cases) flash_pipe_case(3001, 1000, 0, 0, true, false);  // more blocks, the window cut inside a tile
   flash_pipe_case(2000, 500, 128, 128 + 500 + 37, true, false);  // a sliding window over a ring tiles wrap inside
-  flash_pipe_case(300, 256, 128, 448, true, true);               // a ring of whole tiles (window_ring_slots')
-  flash_pipe_case(700, 300, 128, 0, true, false);                // a sliding window on a slot a position (no ring)
+  if (g_long_cases) {
+    flash_pipe_case(300, 256, 128, 448, true, true);   // a ring of whole tiles (window_ring_slots')
+    flash_pipe_case(700, 300, 128, 0, true, false);    // a sliding window on a slot a position (no ring)
+  }
   flash_pipe_short_ring_case();
   yarn_case();
   route_case();
   for (bool b16 : {false, true}) {
     route_pass_case(32, 2880, 300, 4, false, b16);
-    route_pass_case(32, 2880, 5000, 4, false, b16);
+    if (g_long_cases) route_pass_case(32, 2880, 5000, 4, false, b16);
   }
   // either side of the cut between the 32-expert pass's shapes (4 rows a block below 2,048 rows, 16 from it)
   for (bool b16 : {false, true})
@@ -1912,7 +1917,8 @@ void test_gpt_oss() {
   // stages) and bf16; Inkling-2's; in k_moe_route_pass128 33, 64 and 100 experts and last steps of K of 8 and 40
   // values (K 200, 520, 1000) in float32 and bf16; 33 experts in a short pass; 32 choices; a round's rows refused
   for (bool b16 : {false, true})
-    for (int R : {200, 300, 2000, 5000}) route_pass_case(128, 2880, R, 4, false, b16);
+    for (int R : {200, 300, 2000, 5000})
+      if (R < 5000 || g_long_cases) route_pass_case(128, 2880, R, 4, false, b16);
   route_pass_case(128, 2304, 1100, 8, true, true);
   route_pass_case(33, 200, 40, 3, false, false);
   for (bool b16 : {false, true}) {
@@ -1943,7 +1949,8 @@ void test_gpt_oss() {
     CK(cudaFree(dx));
     CK(cudaFree(dw));
   }
-  for (int base : {0, 70000}) prep_pass_case(300, base, 0);
+  for (int base : {0, 70000})
+    if (base == 0 || g_long_cases) prep_pass_case(300, base, 0);
   prep_pass_case(77, 1000, 77 + 200);
   for (int R : {2 * FLYX_MAX_ROWS + 16, FLYX_MAX_WIDE_ROWS}) tree_prep_case(R, 1000);
 }

@@ -1037,19 +1037,20 @@ if(TARGET flyx-cuda)
   target_include_directories(cuda_op_test PRIVATE ${CUDAToolkit_INCLUDE_DIRS})  # cold_driver.cpp's runtime calls
   add_dependencies(cuda_op_test flyx_gemm_tables)  # op_test_gemm.cu reads the generated tables
   set_target_properties(cuda_op_test PROPERTIES CUDA_ARCHITECTURES "${FLYX_CUDA_ARCHS}")
-  # cuda_ops, a smoke test (quick takes it): every family of the op tests without its long cases, and without the
-  # long families (--smoke).  cuda_ops_whole is the run without an argument, which has them all: the long cases
-  # (g_long_cases in the families: a kernel's further shapes, the sizes whose float64 reference takes seconds, the
-  # sweeps of every row count or configuration) and the long families (Inkling-2's sublayer boundary and relative
-  # attention on the rows of rounds of several sequences, a round's relative attention with the lean key loop and
-  # with far key tiles).
+  # cuda_ops, a smoke test (quick takes it): every family of the op tests but DV's without its long cases, and
+  # without the long families (--smoke).  cuda_ops_whole is the run without an argument, which has them all: the
+  # long cases (g_long_cases in the families: a kernel's further shapes, the sizes whose float64 reference takes
+  # seconds, the sweeps of every row count or configuration), DV's family (DV is not in production: quick takes
+  # none of its tests) and the long families (Inkling-2's sublayer boundary and relative attention on the rows of
+  # rounds of several sequences, a round's relative attention with the lean key loop and with far key tiles).
   add_test(NAME cuda_ops COMMAND cuda_op_test --smoke)
   add_test(NAME cuda_ops_whole COMMAND cuda_op_test)
   add_dependencies(inkling2_test flyx-cuda)
   # A smoke test (quick takes it): the CUDA run without its long cases (--smoke: rounds of several sequences,
   # Inkling-2-Mini's head shape, the file of Q8_0 projections, the loop controllers of gate rank 32, a ring's
-  # checkpoints by position and after the reply).  The two runs below have them, and whatever the GPU's table makes
-  # the default is one of the two: no third registration.
+  # checkpoints by position and after the reply; and, of the cases it keeps one form of, the other forms:
+  # `long_cases` in the test).  The two runs below have them, and whatever the GPU's table makes the default is one
+  # of the two: no third registration.
   flyx_register_test(inkling2_cuda inkling2_test ${CMAKE_BINARY_DIR}/inkling2_assets/cuda cuda --smoke)
   # The whole run with programmatic dependent launch on and off in every CUDA load (golden_cuda_pdl's and
   # golden_cuda_no_pdl's pair for this stack's kernels): a kernel that reads what the one before it wrote ahead of
