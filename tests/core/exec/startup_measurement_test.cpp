@@ -94,8 +94,7 @@ std::vector<plan::OffloadPlan> make_candidates() {
 
 exec::StartupProbeOps make_healthy_ops(int* kernel_calls, int* pcie_calls, int* res_calls, int* graph_calls) {
   exec::StartupProbeOps ops;
-  double fake_now = 0.0;
-  ops.now_ms = [&fake_now]() mutable {
+  ops.now_ms = [fake_now = 0.0]() mutable {
     fake_now += 1.0;
     return fake_now;
   };
@@ -396,8 +395,10 @@ void test_section_11b_rules() {
   // Rule 1: healthy measure_block_stages passes block-sum validation.
   {
     auto ops = make_healthy_ops(nullptr, nullptr, nullptr, nullptr);
-    ops.measure_block_stages = [](const plan::KernelScope&, const std::vector<std::string>& stages, int rows,
-                                  int ctx, int repeats, uint64_t) {
+    std::vector<int> probed_rows;
+    ops.measure_block_stages = [&](const plan::KernelScope&, const std::vector<std::string>& stages, int rows,
+                                   int ctx, int repeats, uint64_t) {
+      probed_rows.push_back(rows);
       exec::BlockStageSample s;
       s.ok = true;
       s.sample_count = repeats;
@@ -422,6 +423,9 @@ void test_section_11b_rules() {
     check(exec::run_startup_measurement(scopes, ops, opts, &speed, &rep),
           "Rule 1 healthy block stage sample succeeds");
     check(!rep.stage_sum_checks.empty(), "Rule 1 records stage_sum_checks");
+    check(!probed_rows.empty() && probed_rows.front() < probed_rows.back() &&
+              std::is_sorted(probed_rows.begin(), probed_rows.end()),
+          "all block and context probes at one width reuse its placement before widening");
   }
 
   // Rule 1 refusal: stage sum mismatch against block_total_ms.

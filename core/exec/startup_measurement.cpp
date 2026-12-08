@@ -2013,23 +2013,36 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
       }
     }
 
-    for (const auto& [gk, bg] : groups) {
+    using ScopedPoints = std::vector<std::vector<std::vector<plan::MeasurementSeries::Point>>>;
+    std::vector<ScopedPoints> group_points(groups.size());
+    std::vector<int> group_rows;
+    for (size_t group = 0; group < groups.size(); ++group) {
+      const auto& [gk, bg] = groups[group];
       if (target_batch == plan::BatchKind::single &&
           std::find(report->signature_classes.begin(), report->signature_classes.end(), gk) ==
               report->signature_classes.end()) {
         report->signature_classes.push_back(gk);
       }
-      const std::vector<int> ctxs = bg.depends_on_context ? scopes.context_points : std::vector<int>{0};
-      // Collect per-entry points across (r, ctx) before inserting into SpeedTable.
-      std::vector<std::vector<std::vector<plan::MeasurementSeries::Point>>> per_entry_alias_pts(bg.indices.size());
+      auto& per_entry_alias_pts = group_points[group];
+      per_entry_alias_pts.resize(bg.indices.size());
+      group_rows.insert(group_rows.end(), bg.rows.begin(), bg.rows.end());
       for (size_t gi = 0; gi < bg.indices.size(); ++gi) {
         const auto& ke = scopes.kernels[bg.indices[gi]];
         const size_t n_al = std::max<size_t>(1, ke.aliases.size());
         per_entry_alias_pts[gi].resize(n_al);
       }
+    }
+    std::sort(group_rows.begin(), group_rows.end());
+    group_rows.erase(std::unique(group_rows.begin(), group_rows.end()), group_rows.end());
 
-      for (int ctx : ctxs) {
-        for (int r : bg.rows) {
+    // Reuse the layout made for this width across all blocks and contexts before widening again.
+    for (int r : group_rows) {
+      for (size_t group = 0; group < groups.size(); ++group) {
+        const auto& [gk, bg] = groups[group];
+        if (std::find(bg.rows.begin(), bg.rows.end(), r) == bg.rows.end()) continue;
+        auto& per_entry_alias_pts = group_points[group];
+        const std::vector<int> ctxs = bg.depends_on_context ? scopes.context_points : std::vector<int>{0};
+        for (int ctx : ctxs) {
           std::vector<size_t> active_gi;
           std::vector<std::string> active_stage_ids;
           bool any_missing = false;
@@ -2164,7 +2177,11 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
           }
         }
       }
+    }
 
+    for (size_t group = 0; group < groups.size(); ++group) {
+      const auto& bg = groups[group].second;
+      auto& per_entry_alias_pts = group_points[group];
       // Lower-end work coverage for partial-share MoE GPU stages (moe_gpu, moe_merge):
       // when a candidate (e.g. gpu_and_cpu at 0.5 share) asks this segment for less work
       // than a full top_k launch at r_min, measure the real smaller pair count so the

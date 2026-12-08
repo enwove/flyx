@@ -12342,7 +12342,17 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     probe_opts.persist_on_success = true;
     probe_opts.measure_fused_decode = true;
     probe_opts.allow_vram_skip_wide = true;
-    if (model_layer_offset != 0) {
+    if (can_make_room && probe_ops.query_width_room) {
+      auto query_room = probe_ops.query_width_room;
+      const uint64_t release_upper_bound = uint64_t(std::max(0.0, r_sizes.large_shrink_bytes));
+      // Even an empty expert placement cannot recover more than the currently movable device pages.
+      probe_ops.query_width_room = [query_room, release_upper_bound](int width) {
+        auto room = query_room(width);
+        if (room) room->available_bytes += std::min(release_upper_bound, UINT64_MAX - room->available_bytes);
+        return room;
+      };
+    }
+    if (model_layer_offset != 0 || can_make_room) {
       for (int width : scopes.rows) {
         if (width <= w_max) probe_opts.legal_widths.push_back(width);
       }

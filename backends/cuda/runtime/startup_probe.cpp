@@ -801,12 +801,12 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
     struct PrefillScratch {
       flyx_seq& seq;
       flyx_plan& plan;
+      std::unique_lock<std::mutex> shared;
       ~PrefillScratch() {
-        if (!plan.loan_alloc) return;
-        cudaStreamSynchronize(seq.st);
-        free_loan_prefill(plan.m, &plan);
+        if (shared.owns_lock() || plan.loan_alloc) cudaStreamSynchronize(seq.st);
+        if (plan.loan_alloc) free_loan_prefill(plan.m, &plan);
       }
-    } prefill_scratch{s, dummy_plan};
+    } prefill_scratch{s, dummy_plan, std::unique_lock<std::mutex>(m->prefill_mu, std::defer_lock)};
     s.max_ctx = probe_ctx;
     s.cap = probe_ctx;
     s.position = ctx;
@@ -850,7 +850,7 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
 
     RowBufs round_bufs{};
     RowBufs* use_bufs = nullptr;
-    std::unique_lock<std::mutex> shared_prefill(m->prefill_mu, std::defer_lock);
+    auto& shared_prefill = prefill_scratch.shared;
     if (is_round) {
       round_bufs = alloc_probe_round_rows(m, R, &s);
       round_bufs.post_out = nullptr;  // flush shortconv inline inside the timed block
