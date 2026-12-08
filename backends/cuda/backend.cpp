@@ -2003,6 +2003,22 @@ int opened_expert_split(flyx_bmodel* m, int32_t* out, uint32_t count) {
   return 0;
 }
 
+int expert_device_page_bytes(flyx_bmodel* m, int32_t layer, int32_t count, uint64_t* out) {
+  if (!m || !out || device_lost() || !m->offload || !m->offload->maps_experts()) return 1;
+  try {
+    const auto layers = collect_target_layers(m);
+    if (layer < 0 || size_t(layer) >= layers.size()) return 1;
+    for (int block : layers[size_t(layer)]) {
+      const auto* moe = std::get_if<MoeBlock>(&m->blocks[size_t(block)]);
+      if (moe && moe->mapped)
+        return m->offload->mapped_experts().layer_device_page_bytes(*moe->mapped, count, out);
+    }
+    return 1;
+  } catch (const std::exception& e) {
+    return fail_exception(e, "expert device page bytes: ");
+  }
+}
+
 // Authoritative post-open placement observation (ABI 90): inspects the open
 // model's live blocks, per-layer bound residency pages/matrices, layer-major
 // layout, device weight bytes, and backend-owned epoch (never falls back to
@@ -2148,6 +2164,7 @@ const flyx_backend_api kApi = {
     startup_measure_concurrent_ram,
     backend_abilities, prefill_workspace,
     set_expert_residency_layers,
+    expert_device_page_bytes,
 };
 
 }  // namespace flyx::cuda

@@ -196,6 +196,7 @@ public:
   int hybrid_N() const { return hybrid_N_; }
   // Authoritative read-only per-layer observation helpers (ABI 90): read strictly from bound per-layer pages.
   int layer_resident_experts(const MappedExpertPair& layer) const;
+  int layer_device_page_bytes(const MappedExpertPair& layer, int count, uint64_t* out) const;
   int layer_expert_host_copy(const MappedExpertPair& layer, int expert) const;
   int layer_router_hits(const MappedExpertPair& layer, uint64_t* out_distinct, uint64_t* out_rows,
                         uint64_t* per_expert, int32_t n_per_expert) const;

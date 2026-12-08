@@ -344,7 +344,8 @@ std::vector<LayoutGenerator::Layout> LayoutGenerator::prefill_loans(
       // Every item's cost is the work it adds to this request plus its outward and return moves.
       for (int end = held; end > 0;) {
         const int start = (end - 1) / quantum * quantum;
-        const uint64_t item_bytes = uint64_t(end - start) * layer.one_expert_bytes;
+        const uint64_t item_bytes = layer.expert_move_bytes(end, start);
+        if (!item_bytes) break;
         const double drop_ms = expert_move_ms(layer, item_bytes, false, !move_experts, time, nullptr);
         const double return_ms = expert_move_ms(layer, item_bytes, true, !move_experts, time, nullptr);
         if (drop_ms < 0 || return_ms < 0) break;
@@ -430,10 +431,10 @@ MoveList build_moves_before(const std::vector<LayerResidency>& from_S, const std
     const auto& lm = facts.memory.layers[l];
     const auto s = s_at(l);
     if (s.resident_experts > to_L[l].resident_experts) {
-      const int delta = s.resident_experts - to_L[l].resident_experts;
       const bool ideal = mark_ideal_pcie && !backend_can_move_at_runtime(facts.abilities, lm.kind, true);
       out.steps.push_back(MoveStep{MoveStep::Action::drop_experts, int(l), to_L[l].resident_experts,
-                                   s.resident_experts, uint64_t(delta) * lm.one_expert_bytes, lm.expert_has_host_copy,
+                                   s.resident_experts, lm.expert_move_bytes(s.resident_experts, to_L[l].resident_experts),
+                                   lm.expert_has_host_copy,
                                    ideal});
     }
   }
@@ -469,10 +470,9 @@ MoveList build_moves_before(const std::vector<LayerResidency>& from_S, const std
     const auto& lm = facts.memory.layers[l];
     const auto s = s_at(l);
     if (to_L[l].resident_experts > s.resident_experts) {
-      const int delta = to_L[l].resident_experts - s.resident_experts;
       const bool ideal = mark_ideal_pcie && !backend_can_move_at_runtime(facts.abilities, lm.kind, true);
       out.steps.push_back(MoveStep{MoveStep::Action::bring_in_experts, int(l), s.resident_experts,
-                                   to_L[l].resident_experts, uint64_t(delta) * lm.one_expert_bytes,
+                                   to_L[l].resident_experts, lm.expert_move_bytes(s.resident_experts, to_L[l].resident_experts),
                                    lm.expert_has_host_copy, ideal});
     }
   }
@@ -504,10 +504,10 @@ MoveList build_moves_after(const std::vector<LayerPlan>& from_L, const std::vect
     const auto& lm = facts.memory.layers[l];
     const auto dst = n_at(l);
     if (from_L[l].resident_experts > dst.resident_experts) {
-      const int delta = from_L[l].resident_experts - dst.resident_experts;
       const bool ideal = mark_ideal_pcie && !backend_can_move_at_runtime(facts.abilities, lm.kind, true);
       out.steps.push_back(MoveStep{MoveStep::Action::drop_experts, int(l), dst.resident_experts,
-                                   from_L[l].resident_experts, uint64_t(delta) * lm.one_expert_bytes,
+                                   from_L[l].resident_experts,
+                                   lm.expert_move_bytes(from_L[l].resident_experts, dst.resident_experts),
                                    lm.expert_has_host_copy, ideal});
     }
   }
@@ -538,10 +538,9 @@ MoveList build_moves_after(const std::vector<LayerPlan>& from_L, const std::vect
     const auto& lm = facts.memory.layers[l];
     const auto dst = n_at(l);
     if (dst.resident_experts > from_L[l].resident_experts) {
-      const int delta = dst.resident_experts - from_L[l].resident_experts;
       const bool ideal = mark_ideal_pcie && !backend_can_move_at_runtime(facts.abilities, lm.kind, true);
       out.steps.push_back(MoveStep{MoveStep::Action::bring_in_experts, int(l), from_L[l].resident_experts,
-                                   dst.resident_experts, uint64_t(delta) * lm.one_expert_bytes,
+                                   dst.resident_experts, lm.expert_move_bytes(from_L[l].resident_experts, dst.resident_experts),
                                    lm.expert_has_host_copy, ideal});
     }
   }

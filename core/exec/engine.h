@@ -730,6 +730,7 @@ class Engine {
     int kv_window = 0;
     int kv_token_budget = 0;
     int expert_quantum = 1;  // experts per move unit the backend accepts for this layer's expert shape
+    std::optional<bool> expert_pages_movable;
   };
   // The target layers' residency a plan names where its experts differ between layers (the current layers' dense and
   // K/V placement kept); empty where they are the same on every layer (the uniform count says it all).

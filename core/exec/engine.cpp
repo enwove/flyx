@@ -8234,10 +8234,12 @@ std::vector<plan::LayerResidency> Engine::new_planner_residency_of_plan(const pl
 }
 
 bool Engine::new_planner_layer_experts_fixed(size_t l) const {
-  if (!new_planner_.whole_layers_fixed || l >= new_planner_.layer_meta.size() || l >= new_planner_.layer_residency.size())
+  if (l >= new_planner_.layer_meta.size() || l >= new_planner_.layer_residency.size())
     return false;
-  const int n = new_planner_.layer_meta[l].n_experts;
-  return n > 0 && new_planner_.layer_residency[l].resident_experts >= n;
+  const auto& meta = new_planner_.layer_meta[l];
+  if (meta.expert_pages_movable) return !*meta.expert_pages_movable;
+  return new_planner_.whole_layers_fixed && meta.n_experts > 0 &&
+         new_planner_.layer_residency[l].resident_experts >= meta.n_experts;
 }
 
 bool Engine::new_planner_plan_changes_residency(const plan::OffloadPlan& p) const {
@@ -11693,6 +11695,23 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   new_planner_.has_device_budget = has_device_budget;
   new_planner_.exact_load = exact_load;
   if (const auto opened = exec::query_backend_abilities(api_, bm_)) new_planner_.whole_layers_fixed = opened->whole_layer_experts_fixed;
+  if (exact_load && flyx_backend_has_expert_device_page_bytes(api_) &&
+      last_decode_facts.memory.layers.size() == new_planner_.layer_meta.size()) {
+    for (size_t l = 0; l < last_decode_facts.memory.layers.size(); ++l) {
+      auto& layer = last_decode_facts.memory.layers[l];
+      if (layer.experts <= 0) continue;
+      auto& bytes = layer.expert_device_pages_by_count;
+      const int quantum = std::max(1, layer.expert_move_granularity);
+      for (int count = 0;; count += std::min(quantum, layer.experts - count)) {
+        uint64_t device_bytes = 0;
+        if (api_->expert_device_page_bytes(bm_, int32_t(l), count, &device_bytes) == 0)
+          bytes.emplace_back(count, device_bytes);
+        if (count == layer.experts) break;
+      }
+      new_planner_.layer_meta[l].expert_pages_movable =
+          bytes.size() > 1 && bytes.front().first == 0 && bytes.back().first == layer.experts;
+    }
+  }
   new_planner_.pinned_load = pinned_load;
   new_planner_.vdev_abi = vdev_abi;
   new_planner_.vquant_abi = vquant_abi;
@@ -12042,8 +12061,8 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
           const int held = new_planner_.layer_residency[l].resident_experts;
           if (new_planner_layer_experts_fixed(l) || held <= 0 || !layer.one_expert_bytes) continue;
           const int quantum = std::max(1, layer.expert_move_granularity);
-          smallest = std::min(smallest, double(std::min(held, quantum)) * layer.one_expert_bytes);
-          total += double(held) * layer.one_expert_bytes;
+          smallest = std::min(smallest, double(layer.expert_move_bytes(held, (held - 1) / quantum * quantum)));
+          total += double(layer.expert_move_bytes(held, 0));
         }
         if (total > 0) {
           r_sizes.small_shrink_bytes = r_sizes.small_grow_bytes = smallest;
@@ -12121,13 +12140,10 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         home_layers.group.push_back(l < groups.size() ? groups[l] : -1);
         home_layers.quantum.push_back(new_planner_.layer_meta[l].expert_quantum);
         home_layers.movable.push_back(!new_planner_layer_experts_fixed(l));
-        uint64_t expert_bytes = 0;
-        for (const auto& en : new_planner_.entries)
-          if (en.kind == plan::MemoryEntry::Kind::moe_expert && en.layer == int(l) && en.bytes > 0) {
-            expert_bytes = en.bytes;
-            break;
-          }
-        home_layers.unit_bytes.push_back(expert_bytes * uint64_t(std::max(1, new_planner_.layer_meta[l].expert_quantum)));
+        const auto& layers = last_decode_facts.memory.layers;
+        const int quantum = std::max(1, new_planner_.layer_meta[l].expert_quantum);
+        home_layers.unit_bytes.push_back(l < layers.size() ? layers[l].expert_move_bytes(
+            0, std::min(quantum, layers[l].experts)) : 0);
       }
       home_layers.apply = [this](const std::vector<int>& counts, flyx_residency_cost* cost) {
         const std::vector<int32_t> c32(counts.begin(), counts.end());
@@ -12609,6 +12625,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         raw["owners"].push_back({{"owner", l}, {"executed_layers", std::move(visits)},
                                  {"dense_bytes", layer.dense_bytes}, {"expert_count", layer.experts},
                                  {"bytes_per_expert", layer.one_expert_bytes}, {"move_quantum", quantum},
+                                 {"expert_device_page_bytes_by_count", layer.expert_device_pages_by_count},
                                  {"opened_resident_experts", residency[l].resident_experts},
                                  {"opened_dense_on_device", residency[l].dense_on_device},
                                  {"expert_moves_available", !new_planner_layer_experts_fixed(l)},

@@ -495,6 +495,25 @@ int ExpertAddressSpace::layer_resident_experts(const MappedExpertPair& layer) co
   return hot;
 }
 
+int ExpertAddressSpace::layer_device_page_bytes(const MappedExpertPair& layer, int count, uint64_t* out) const {
+  std::shared_lock<std::shared_mutex> pages(pages_mu_);
+  const int n = layer.gate.mat.n_experts;
+  if (!exact_layer_counts_ || count < 0 || count > n) return 1;
+  std::vector<size_t> counts, strides;
+  size_t bytes = 0;
+  for (const Plane& plane : planes_) {
+    if (plane.hot.empty() || !holds(layer.weights, plane.weight)) continue;
+    const size_t resident = exact_plane_device_pages(plane.hot.size(), plane.stride, plane.layer_max_stride,
+                                                       size_t(n), size_t(count), granule_);
+    counts.push_back(resident);
+    strides.push_back(plane.stride);
+    bytes = size_add(bytes, size_mul(resident, granule_));
+  }
+  if (counts.empty() || leading_resident_experts(counts, strides, size_t(n), granule_) != size_t(count)) return 1;
+  *out = bytes;
+  return 0;
+}
+
 int ExpertAddressSpace::layer_expert_host_copy(const MappedExpertPair& layer, int expert) const {
   std::shared_lock<std::shared_mutex> pages(pages_mu_);
   const int n = layer.gate.mat.n_experts;

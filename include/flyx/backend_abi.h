@@ -2188,6 +2188,10 @@ typedef struct flyx_backend_api {
    * flyx_backend_abilities::per_layer_expert_counts. */
   int (*set_expert_residency_layers)(flyx_bmodel* m, const int32_t* experts_per_layer, uint32_t n_layers,
                                      flyx_residency_cost* out);
+  /* Optional ABI 91 tail. Exact device page bytes a movable target layer would hold at this expert count.
+   * Return nonzero for unsupported counts and layers. The difference between two quotes is the move's page bytes.
+   * It omits permanently resident planes and carries no assumptions about host copies. */
+  int (*expert_device_page_bytes)(flyx_bmodel* m, int32_t layer, int32_t count, uint64_t* out);
 } flyx_backend_api;
 
 /* ABI compatibility: ABI 88 and 89 backends keep working cleanly via size-checked optional hooks.
@@ -2302,6 +2306,13 @@ static inline int flyx_backend_has_residency_layers(const flyx_backend_api* api)
          api->struct_size >= (uint32_t)(offsetof(flyx_backend_api, set_expert_residency_layers) +
                                        sizeof(api->set_expert_residency_layers)) &&
          api->set_expert_residency_layers;
+}
+
+static inline int flyx_backend_has_expert_device_page_bytes(const flyx_backend_api* api) {
+  return api && api->abi_version >= 91u &&
+         api->struct_size >= (uint32_t)(offsetof(flyx_backend_api, expert_device_page_bytes) +
+                                       sizeof(api->expert_device_page_bytes)) &&
+         api->expert_device_page_bytes;
 }
 
 static inline int flyx_backend_has_prefill_workspace(const flyx_backend_api* api) {

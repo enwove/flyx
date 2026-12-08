@@ -4,6 +4,7 @@
 // are passed in. Pure plain data: zero backend calls, zero clocks.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -54,6 +55,17 @@ struct PlanLayerMemory {
   int sliding_window = 0;             // > 0: sliding-window ring size
   int qsa_sparse_positions = 0;       // > 0: sparse QSA kept positions per row
   double embed_row_bytes = 0.0;       // bytes read per row when embed is on host
+  std::vector<std::pair<int, uint64_t>> expert_device_pages_by_count;  // cumulative movable device bytes at each count
+  uint64_t expert_move_bytes(int from, int to) const {
+    const auto hi = std::max(from, to), lo = std::min(from, to);
+    const auto bytes_at = [&](int count) -> std::optional<uint64_t> {
+      for (const auto& [experts, bytes] : expert_device_pages_by_count)
+        if (experts == count) return bytes;
+      return std::nullopt;
+    };
+    const auto high = bytes_at(hi), low = bytes_at(lo);
+    return high && low && *high >= *low ? *high - *low : uint64_t(hi - lo) * one_expert_bytes;
+  }
   bool operator==(const PlanLayerMemory&) const = default;
 };
 

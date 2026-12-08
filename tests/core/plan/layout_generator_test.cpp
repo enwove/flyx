@@ -1410,6 +1410,34 @@ void test_request_prefill_loans_drop_only_the_ranked_items_that_make_room() {
         "winning request loan reserves exactly its own layer returns");
 }
 
+void test_request_loan_counts_physical_expert_pages() {
+  constexpr uint64_t logical_bytes = 64ull * 4478984;
+  constexpr uint64_t physical_bytes = 139ull * (2ull << 20);
+  constexpr uint64_t room = 256ull << 20;
+  PlanFacts facts;
+  facts.abilities.move_experts_at_runtime = true;
+  facts.abilities.per_layer_expert_counts = true;
+  facts.memory.shared_row_buffers = 512;
+  facts.memory.layers.resize(1);
+  auto& layer = facts.memory.layers.front();
+  layer.experts = 64;
+  layer.top_k = 8;
+  layer.one_expert_bytes = logical_bytes / layer.experts;
+  layer.expert_move_granularity = 64;
+  layer.expert_device_pages_by_count = {{0, 0}, {64, physical_bytes}};
+  facts.memory.workspaces = {{4096, interfaces::PrefillOrder::pass_by_pass, room + physical_bytes}};
+  setup_pcie_and_fixed_costs(facts.speed_table, double(physical_bytes));
+  const auto home = make_uniform_plan(1, true, 64, 512);
+  const auto loans = LayoutGenerator::prefill_loans(facts, home, room, make_single_key(4096), {}, {});
+  check(logical_bytes == 286654976 && physical_bytes == 291504128, "fixture matches reported VMM quantum");
+  check(loans.size() == 1, "one physical quantum makes room at the exact workspace boundary");
+  if (loans.empty()) return;
+  const auto& plan = loans.front().plan;
+  check(plan.layers[0].resident_experts == 0 && plan.moves_before.steps.front().bytes == physical_bytes &&
+        plan.moves_after.steps.back().bytes == physical_bytes,
+        "drop and return agree with the byte range of the measured VMM transaction");
+}
+
 void test_request_prefill_loans_price_the_fin4_open_layout() {
   constexpr uint64_t mib = 1ull << 20;
   constexpr uint64_t room = 325 * mib;
@@ -1487,6 +1515,7 @@ void test_request_prefill_loans_price_the_fin4_open_layout() {
 
 int main() {
   test_request_prefill_loans_drop_only_the_ranked_items_that_make_room();
+  test_request_loan_counts_physical_expert_pages();
   test_request_prefill_loans_price_the_fin4_open_layout();
   test_fixed_width_fills_vram();
   test_even_spacing_of_streamed_layers();
