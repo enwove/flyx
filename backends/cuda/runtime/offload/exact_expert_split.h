@@ -91,6 +91,15 @@ inline size_t exact_plane_device_pages(size_t plane_pages, size_t plane_stride, 
                                    mapped_layer_resident_slots(layer_max_stride, experts, hot, granule), granule);
 }
 
+// Leave each plane with the same leading expert slots. Either direction retains a prefix even if a driver call stops.
+inline std::vector<size_t> exact_plane_move_order(size_t held, size_t target) {
+  std::vector<size_t> pages;
+  pages.reserve(std::max(held, target) - std::min(held, target));
+  while (held > target) pages.push_back(--held);
+  while (held < target) pages.push_back(held++);
+  return pages;
+}
+
 // The pages a plane is to hold after a residency request. A per-layer exact request names them outright: the quoted
 // count is the count the layer lands on, whatever the plane holds now (a change that stopped part way, an earlier
 // placement across layers). A scalar request moves each plane by the formula's difference from the split its pages

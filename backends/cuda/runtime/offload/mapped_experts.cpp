@@ -1429,19 +1429,19 @@ int ExpertAddressSpace::set_resident_split(flyx_bmodel* model, int experts,
         const size_t target = targets[i];
         const size_t have = size_t(std::count(plane.hot.begin(), plane.hot.end(), uint8_t(1)));
         if (target == have || (target < have) != giving) continue;
-        // A page's demand: its experts' scores by the bytes of them it holds (or peak expert score for scale planes).
-        std::vector<uint64_t> scores;
-        for (const auto& [pair, h] : histograms_)
-          if (holds(pair, plane.weight)) {
-            scores.resize(h.order.id.size());
-            for (size_t slot = 0; slot < scores.size(); ++slot) scores[slot] += h.order.scores[h.order.id[slot]];
-          }
         const bool shrink = target < have;
         const size_t n = shrink ? have - target : target - have;
         std::vector<std::pair<size_t, bool>> chosen;  // (page, came from plane.lent_pages LIFO)
         chosen.reserve(n);
         std::vector<uint8_t> queued(plane.hot.size(), 0);
-        if (!shrink && !plane.lent_pages.empty()) {
+        if (per_layer && exact_layer_counts_) {
+          // Choosing a different subset for each plane can split an expert between host and device.
+          for (const size_t pg : exact_plane_move_order(have, target)) {
+            if (bool(plane.hot[pg]) != shrink)
+              throw std::logic_error("expert residency: exact plane backing lost its contiguous prefix");
+            chosen.emplace_back(pg, !shrink);
+          }
+        } else if (!shrink && !plane.lent_pages.empty()) {
           // Drop any stale entries already resident while preserving LIFO eviction order.
           plane.lent_pages.erase(std::remove_if(plane.lent_pages.begin(), plane.lent_pages.end(),
                                                 [&](size_t pg) { return pg >= plane.hot.size() || plane.hot[pg] != 0; }),
@@ -1454,6 +1454,13 @@ int ExpertAddressSpace::set_resident_split(flyx_bmodel* model, int experts,
           }
         }
         if (chosen.size() < n) {
+          // A page's demand: its experts' scores by the bytes it holds (or peak expert score for scale planes).
+          std::vector<uint64_t> scores;
+          for (const auto& [pair, h] : histograms_)
+            if (holds(pair, plane.weight)) {
+              scores.resize(h.order.id.size());
+              for (size_t slot = 0; slot < scores.size(); ++slot) scores[slot] += h.order.scores[h.order.id[slot]];
+            }
           std::vector<std::pair<double, size_t>> pages_by;  // (demand, page) of the side that moves
           for (size_t pg = 0; pg < plane.hot.size(); ++pg) {
             if (bool(plane.hot[pg]) != shrink || queued[pg]) continue;

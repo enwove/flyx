@@ -99,6 +99,21 @@ int main() {
       check(lands_on(shape.quantum / 2) != shape.quantum / 2,
             std::string(shape.name) + " layer: half a quantum lands elsewhere, so it is refused before a page moves");
 
+      for (int plane = 0; plane < 2; ++plane) {
+        const size_t home = total[plane];
+        const size_t away = exact_plane_device_pages(home, strides[plane], shape.widest, experts, shape.quantum, page);
+        std::vector<uint8_t> resident(home, 1);
+        for (const size_t pg : flyx::cuda::exact_plane_move_order(home, away)) resident[pg] = 0;
+        check(std::count(resident.begin(), resident.end(), 1) == away &&
+                  std::all_of(resident.begin(), resident.begin() + away, [](uint8_t on_device) { return on_device; }),
+              std::string(shape.name) + " layer: the loan keeps the same leading slots in each plane");
+        const auto restore = flyx::cuda::exact_plane_move_order(away, home);
+        check(std::is_sorted(restore.begin(), restore.end()), "a partial return restores the leading pages first");
+        for (const size_t pg : restore) resident[pg] = 1;
+        check(std::all_of(resident.begin(), resident.end(), [](uint8_t on_device) { return on_device; }),
+              std::string(shape.name) + " layer: the return restores every page");
+      }
+
       // The drift of the 5070 Ti run: pages left where an earlier change stopped (26 experts' worth) while the split the
       // pages were last set to names the full count. The formula's difference moves nothing and lands on 26; naming the
       // pages outright lands on the quote.
