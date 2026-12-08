@@ -40,7 +40,19 @@ caches (fp8 = false) or FP8 ones: heads = 1 (a head, 64 rows), or a KV head's
 whole group with rows = 32 or 64 of each head; a shape no entry of the GPU's
 own table names (an entry is not inherited, and a GPU that runs the table as
 its architecture's takes none: it is a measurement of the GPUs the table
-names) takes the group with 32 rows.  Every one gives the same bits.
+names) takes the group with 32 rows.  Every one gives the same bits.  A table
+names a head shape and cache in [[rel_flash]] or in [[rel_flash_heads]] (below),
+not in both.
+[[rel_flash_heads]], [[route_pass]], [[prefill_tc]] and [[q8_0_tiles]] name,
+for one shape and a band of a prompt pass's rows, which of two kernels or shapes
+with the same bits the named SKU takes: relative attention one head a block
+instead of the grouped three-head kernel (for one cache dtype kv = "fp8" or
+"binary16", d_rel, the bias table's rel_extent and the exact window, 0 for the full context); the rows a block
+of the router's one-launch pass (for one weight dtype, weights = "bf16" or
+"float32": the kernels' stagings differ); a bf16 GEMM's tensor-core configuration
+(kTcConfigs); a wide Q8_0 projection on gemm_q8_0_pass's tiles instead of the
+TMA kernel.  Only the named SKU uses them, and only for a shape it names whole:
+a dtype, d_rel or window it does not name keeps the kernel's own choice.
 [[strata_placement]] entries spread the resident low-bit copies across the
 interior layers of a measured host-to-device transfer layout.
 
@@ -292,6 +304,8 @@ MAX_PREFILL_ROWS = 16384  # a pass's rows at most (the CUDA backend's kMaxPrefil
 BF16_PASS_KEYS = ("rows", "expert_rows_max", "tasks")
 BF16_PASS_TASKS = {32: 32, 64: 64, 128: 128, (32, 128): 0}  # a rule's tasks -> the generated code: 0 the two classes
 MIN_PASS_ROWS = 17  # a prompt pass's rows at least (16 or fewer: a round's kernels)
+# GGML block types supported by the decode-once + exact block-scaled int8 GEMM path (MINS=0, kValues=256).
+DECODE_ONCE_TYPES = frozenset({"IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ2_XXS", "IQ1_S", "IQ2_S", "IQ2_XS", "Q3_K", "IQ1_M"})
 
 
 def draft_chunks(k: int) -> int:
@@ -905,6 +919,102 @@ def rel_flash_rules(path, table, sid):
     return rules
 
 
+def blocks_decode_once_rules(path, table, sid):
+    """Per-GPU measured equal-work row crossover for decode-once + int8 GEMM.
+
+    Each [[blocks_decode_once]] entry names `types` (subset of DECODE_ONCE_TYPES), `min_rows` (>= 17),
+    and optional exact shape `n` and/or `k` (0 = wildcard; `k` must be a multiple of 256 when given).
+    GPUs without entries keep the existing blocks_q8 path and allocate 0 staging bytes.
+    """
+    entries = table.get("blocks_decode_once", [])
+    if not isinstance(entries, list):
+        raise SystemExit(f"{path}: blocks_decode_once takes an array of tables")
+    rules = []
+    seen = set()
+    for rule in entries:
+        if not isinstance(rule, dict) or not {"types", "min_rows"} <= set(rule) or set(rule) - {"types", "n", "k", "min_rows"}:
+            raise SystemExit(f"{path}: blocks_decode_once takes types, min_rows, and optional n and k: {rule}")
+        types = rule["types"]
+        if not isinstance(types, list) or not types or any(not isinstance(t, str) or t not in DECODE_ONCE_TYPES for t in types):
+            raise SystemExit(f"{path}: blocks_decode_once types must be a non-empty subset of {sorted(DECODE_ONCE_TYPES)}: {rule}")
+        if len(types) != len(set(types)):
+            raise SystemExit(f"{path}: duplicate type in blocks_decode_once rule: {rule}")
+        min_rows = rule["min_rows"]
+        if type(min_rows) is not int or not MIN_PASS_ROWS <= min_rows <= INF:
+            raise SystemExit(f"{path}: blocks_decode_once min_rows must be an int in {MIN_PASS_ROWS}..{INF}: {rule}")
+        n = rule.get("n", 0)
+        k = rule.get("k", 0)
+        if type(n) is not int or not 0 <= n <= INF or ("n" in rule and n == 0):
+            raise SystemExit(f"{path}: blocks_decode_once n must be a positive int when given: {rule}")
+        if type(k) is not int or not 0 <= k <= INF or ("k" in rule and (k == 0 or k % 256 != 0)):
+            raise SystemExit(f"{path}: blocks_decode_once k must be a positive multiple of 256 when given: {rule}")
+        for t in types:
+            key_entry = (sid, t, n, k)
+            if key_entry in seen:
+                raise SystemExit(f"{path}: duplicate blocks_decode_once rule for {(t, n, k)}")
+            seen.add(key_entry)
+            rules.append((sid, t, n, k, min_rows))
+    return rules
+
+
+# section -> (shape keys, value keys, the least rows a band may start at)
+PREFILL_SHAPE_SECTIONS = {
+    "rel_flash_heads": (("nh", "nkv", "hd", "kv", "d_rel", "rel_extent", "window"), (), MIN_PASS_ROWS),
+    "route_pass": (("experts", "k", "weights"), ("rows_a_block",), 257),  # fewer rows: linear_f32_pass and moe_route
+    "prefill_tc": (("n", "k"), ("cfg",), MIN_PASS_ROWS),
+    "q8_0_tiles": (("n", "k"), (), MIN_PASS_ROWS),
+}
+TC_CONFIGS = 8  # gemm_prefill.cu kTcTiles
+# the keys naming a dtype: their values, in the order of the 0 / 1 the tables emit (prefill_shapes.h's bool)
+PREFILL_SHAPE_DTYPES = {"kv": ("binary16", "fp8"), "weights": ("float32", "bf16")}
+
+
+def prefill_shape_rules(path, table, sid, section):
+    """A table's [[section]] entries as rows (sid, *shape, lo, hi, *values): shapes and row bands a GPU's own."""
+    shape_keys, value_keys, rows_from = PREFILL_SHAPE_SECTIONS[section]
+    entries = table.get(section, [])
+    if not isinstance(entries, list):
+        raise SystemExit(f"{path}: {section} takes an array of tables")
+    fields = (*shape_keys, "rows", *value_keys)
+    rules = []
+    for rule in entries:
+        if not isinstance(rule, dict) or set(rule) != set(fields):
+            raise SystemExit(f"{path}: {section} takes {', '.join(fields)}")
+        rows = rule["rows"]
+        if (not isinstance(rows, list) or len(rows) != 2 or any(type(r) is not int for r in rows)
+                or not rows_from <= rows[0] <= rows[1] <= INF):
+            raise SystemExit(f"{path}: {section} takes rows = [lo, hi] within {rows_from}..{INF}")
+        for f in shape_keys:
+            if f in PREFILL_SHAPE_DTYPES and rule[f] not in PREFILL_SHAPE_DTYPES[f]:
+                names = " or ".join(f'"{v}"' for v in PREFILL_SHAPE_DTYPES[f])
+                raise SystemExit(f"{path}: {section} takes {f} = {names}")
+        if any(type(rule[f]) is not int or not 0 <= rule[f] <= INF for f in (*shape_keys, *value_keys)
+               if f not in PREFILL_SHAPE_DTYPES):
+            raise SystemExit(f"{path}: {section} takes integers")
+        if section == "rel_flash_heads":
+            if rule["hd"] != 128 or rule["nkv"] < 1 or rule["nh"] != 3 * rule["nkv"]:
+                raise SystemExit(f"{path}: rel_flash_heads takes the grouped kernel's shapes (nh = 3 nkv, hd 128)")
+            if rule["rel_extent"] < 1:
+                raise SystemExit(f"{path}: rel_flash_heads takes rel_extent >= 1")
+            if not 1 <= rule["d_rel"] <= 64:
+                raise SystemExit(f"{path}: rel_flash_heads takes d_rel within 1..64 (launch_rel_flash)")
+        shape = tuple(PREFILL_SHAPE_DTYPES[f].index(rule[f]) if f in PREFILL_SHAPE_DTYPES else rule[f]
+                      for f in shape_keys)
+        if section == "route_pass" and (not 33 <= rule["experts"] <= 128 or rule["k"] < 8 or rule["k"] % 8
+                                        or rule["rows_a_block"] not in (8, 16, 24)):
+            raise SystemExit(f"{path}: route_pass takes 33..128 experts, k % 8 == 0 and rows_a_block 8, 16 or 24")
+        if section == "prefill_tc" and (rule["n"] < 1 or rule["k"] < 32 or rule["k"] % 32 or rule["cfg"] >= TC_CONFIGS):
+            raise SystemExit(f"{path}: prefill_tc takes n, k % 32 == 0 and cfg below {TC_CONFIGS}")
+        if section == "q8_0_tiles" and (rule["n"] < 1024 or rule["k"] < 64 or rule["k"] % 64):
+            raise SystemExit(f"{path}: q8_0_tiles takes n >= 1024 and k % 64 == 0 (gemm_q8_0_pass_takes)")
+        lo, hi = rows
+        head = (sid, *shape)
+        if any(r[:len(head)] == head and r[len(head)] <= hi and lo <= r[len(head) + 1] for r in rules):
+            raise SystemExit(f"{path}: overlapping {section} range {rows}")
+        rules.append((*head, lo, hi, *(rule[f] for f in value_keys)))
+    return rules
+
+
 def strata_placement_rules(path, table, sid):
     fields = ("copies", "host", "bits", "nkv", "hd", "min_capacity", "edge_host")
     rules = []
@@ -1097,7 +1207,7 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families, sku_coun
 
 def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_placement=(), sku_archs=None,
          expert_prefill=(), attention_rows=(), flash_gqa_split=(), gdn=(), rel_flash=(), sku_counts=None,
-         expert_by_type=None) -> str:
+         expert_by_type=None, blocks_decode_once=(), prefill_shapes=None) -> str:
     """families: (sku, {family: rules}), the skus' first, the defaults (sku -1) last; archs: (cc, sku)."""
     out = ["// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0",
            "// Generated by tools/codegen/gen_gemm_tables.py from backends/cuda/variants: do not edit.", "#pragma once", "",
@@ -1224,6 +1334,29 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     if not rel_flash:
         out.append("    {-1, 0, 0, 0, 0, 0, 0},")
     out.append("};")
+    out.append("struct BlocksDecodeOnceRule { int sku, dtype, n, k, min_rows; };")
+    out.append("inline constexpr BlocksDecodeOnceRule kBlocksDecodeOnce[] = {")
+    out += [f"    {{{sku}, FLYX_DT_GGML_{t}, {n}, {k}, {mr}}}," for sku, t, n, k, mr in blocks_decode_once]
+    if not blocks_decode_once:
+        out.append("    {-1, -1, 0, 0, 0},")
+    out.append("};")
+    out.append(f"inline constexpr int kBlocksDecodeOnceCount = {len(blocks_decode_once)};")
+    out.append("// A GPU's own choices between kernels or shapes that give the same bits, by shape and a pass's rows")
+    out.append("// (variants/prefill_shapes.h).")
+    for section, name, members in (
+            ("rel_flash_heads", "RelFlashHeads", "sku, nh, nkv, hd, fp8, d_rel, rel_extent, window, lo, hi"),
+            ("route_pass", "RoutePass", "sku, experts, k, bf16, lo, hi, rows_a_block"),
+            ("prefill_tc", "PrefillTc", "sku, n, k, lo, hi, cfg"),
+            ("q8_0_tiles", "Q8_0Tiles", "sku, n, k, lo, hi")):
+        entries = (prefill_shapes or {}).get(section, [])
+        struct = name + "Rule"
+        out.append(f"struct {struct} {{ int {members}; }};")
+        out.append(f"inline constexpr {struct} k{name}[] = {{")
+        out += [f"    {{{', '.join(str(v) for v in r)}}}," for r in entries]
+        if not entries:
+            out.append("    {" + ", ".join(["-1"] + ["0"] * members.count(",")) + "},")
+        out.append("};")
+        out.append(f"inline constexpr int k{name}Count = {len(entries)};")
     out.append("struct StrataPlacement { int sku, copies, host, bits, nkv, hd, min_capacity, edge_host; };")
     out.append("inline constexpr StrataPlacement kStrataPlacement[] = {")
     out += [f"    {{{', '.join(str(v) for v in r)}}}," for r in strata_placement]
@@ -1423,10 +1556,11 @@ def main(argv=None) -> int:
     defaults = family_rules(cand["defaults"], f"{a.candidates} [defaults]", c, every=True)
 
     skus, sku_archs, rules, families, archs, flash_gqa, strata_placement = [], [], [], [], [], [], []
-    expert_prefill, attention_rows, flash_gqa_split, gdn = [], [], [], []
+    expert_prefill, attention_rows, flash_gqa_split, gdn, blocks_decode_once = [], [], [], [], []
     rel_flash = []
     sku_counts = {key: [] for key, *_ in SKU_COUNTS}
     expert_by_type = {key: [] for key, *_ in EXPERT_BY_TYPE}
+    prefill_shapes = {section: [] for section in PREFILL_SHAPE_SECTIONS}
     tables = [(p, _load_toml(p)) for p in sorted(a.tables)]
     names = [t["sku"] for _, t in tables]
     if len(set(names)) != len(names):
@@ -1498,8 +1632,17 @@ def main(argv=None) -> int:
         flash_gqa += flash_gqa_rules(path, t, sid)
         gdn += gdn_rules(path, t, sid)
         attention_rows += attention_rows_rules(path, t, sid)
+        for section in PREFILL_SHAPE_SECTIONS:
+            prefill_shapes[section] += prefill_shape_rules(path, t, sid, section)
         flash_gqa_split += flash_gqa_split_rules(path, t, sid)
-        rel_flash += rel_flash_rules(path, t, sid)
+        own_rel_flash = rel_flash_rules(path, t, sid)
+        # One section a head shape and cache: a pass's block has one answer in a table (launch_rel_flash asks both).
+        for sku, nh, nkv, hd, fp8, *_ in prefill_shapes["rel_flash_heads"]:
+            if sku == sid and any(r[1:5] == (fp8, nh, nkv, hd) for r in own_rel_flash):
+                raise SystemExit(f"{path}: rel_flash and rel_flash_heads both name the head shape {(nh, nkv, hd)} over "
+                                 f"{'FP8' if fp8 else 'binary16'} caches: a table gives a shape's block in one of them")
+        rel_flash += own_rel_flash
+        blocks_decode_once += blocks_decode_once_rules(path, t, sid)
         strata_placement += strata_placement_rules(path, t, sid)
         rules_d, where = t.get("rules", {}), f"{path} [rules]"
         if "blocks_q8_of" in rules_d:
@@ -1538,7 +1681,7 @@ def main(argv=None) -> int:
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     text = emit(c, skus, rules, families, archs, flash_gqa, strata_placement, sku_archs, expert_prefill,
                 attention_rows, flash_gqa_split, gdn, rel_flash=rel_flash, sku_counts=sku_counts,
-                expert_by_type=expert_by_type)
+                expert_by_type=expert_by_type, blocks_decode_once=blocks_decode_once, prefill_shapes=prefill_shapes)
     existing = None
     if os.path.exists(a.out):
         with open(a.out, encoding="utf-8") as f:

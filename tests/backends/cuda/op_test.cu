@@ -192,6 +192,14 @@ void test_attention_family() {
     }
 }
 
+// --filter blocks: the block weights' tests together with decode-once's (its own GEMM and the PDL race of its shared
+// staging), which the full run makes as separate calls.
+void test_blocks_family() {
+  test_blocks();
+  test_blocks_decode_once();
+  test_blocks_decode_once_pdl();
+}
+
 int report_result() {
   std::printf("%s (%d failures)\n", g_fail ? "FAILED" : "PASSED", g_fail);
   return g_fail ? 1 : 0;
@@ -216,19 +224,21 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "separate_gate_up") == 0) filtered_test = test_moe_separate_gate_up;
     if (std::strcmp(argv[2], "hybrid_gate_up") == 0) filtered_test = test_hybrid_gate_up;
     if (std::strcmp(argv[2], "qsa") == 0) filtered_test = test_qsa_all;
-    if (std::strcmp(argv[2], "blocks") == 0) filtered_test = test_blocks;
+    if (std::strcmp(argv[2], "blocks") == 0) filtered_test = test_blocks_family;
     if (std::strcmp(argv[2], "blocks_round_wide") == 0) filtered_test = test_blocks_round_wide;
     if (std::strcmp(argv[2], "hc") == 0) filtered_test = test_hc;
     if (std::strcmp(argv[2], "gpt_oss") == 0) filtered_test = test_gpt_oss;
     if (std::strcmp(argv[2], "gemma4") == 0) filtered_test = test_gemma4;
     if (std::strcmp(argv[2], "moe_lora") == 0) filtered_test = test_moe_lora;
+    if (std::strcmp(argv[2], "prefill_shapes") == 0) filtered_test = test_prefill_shapes;
   }
   if (argc != 1 && !filtered_test && !smoke) {
     std::fprintf(stderr,
                  "usage: cuda_op_test [--smoke|--filter inkling2_rounds|"
                  "attention|ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
                  "inkling2_loop_ctrl|inkling2_shortconv|moe_prompt_fast|"
-                 "separate_gate_up|hybrid_gate_up|qsa|blocks|blocks_round_wide|hc|gpt_oss|gemma4|moe_lora]\n");
+                 "separate_gate_up|hybrid_gate_up|qsa|blocks|blocks_round_wide|hc|gpt_oss|gemma4|moe_lora|"
+                 "prefill_shapes]\n");
     return 2;
   }
   // A nonfinite element between two matching ones must not disappear in the max-error reduction.
@@ -251,7 +261,7 @@ int main(int argc, char** argv) {
      // holds them (test_fused_producers takes the other layout too)
     // the block GEMMs' and the attention's tests stage prompt passes in 8 bits, LoopCtrl's runs a prompt pass's GEMM,
     // gpt_oss's takes the whole of it for its passes
-    const bool small = filtered_test && filtered_test != test_attention_family && filtered_test != test_blocks &&
+    const bool small = filtered_test && filtered_test != test_attention_family && filtered_test != test_blocks_family &&
                        filtered_test != test_rel_attention &&
                        filtered_test != test_inkling2_loop_ctrl && filtered_test != test_gpt_oss &&
                        filtered_test != test_inkling2_rounds;
@@ -295,6 +305,8 @@ int main(int argc, char** argv) {
   test_gemm_tuning_auto();
   test_blocks();
   test_q8_0_pass();
+  test_blocks_decode_once();
+  test_blocks_decode_once_pdl();
   test_blocks_round_stacks();
   test_blocks_round_glu();
   test_blocks_round_side();
@@ -385,6 +397,7 @@ int main(int argc, char** argv) {
   test_dspark();
   test_gpt_oss();
   test_gemma4();
+  test_prefill_shapes();
   if (smoke)
     std::printf("cuda_op_test --smoke: the long families, DV's family and the families' long cases did not run (the "
                 "run without an argument has them)\n");

@@ -143,7 +143,7 @@ attn_far_pairs = 1048576
 # answers in every run): prompt processing of four documents of 3.6K to 5.1K tokens 1,177.5 -> 1,070.0 ms, of 28K to
 # 47K tokens 11,224.5 -> 10,176.8 ms, of 113K to 167K tokens 61,745 -> 57,546 ms.
 # The RTX 5090's own entries, both: no table inherits them, and an sm_120 GPU that runs this table as its
-# architecture's takes neither (rel_flash_heads by the launch's options) and keeps a KV head's group with 32 rows of
+# architecture's takes neither (rel_flash_block by the launch's options) and keeps a KV head's group with 32 rows of
 # each head a block, as a GPU without a table does (`attn_gqa_block=1`).
 [[rel_flash]]
 fp8 = false

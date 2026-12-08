@@ -1828,19 +1828,34 @@ const uint8_t kShaped[1] = {0};
 // The kind of weight bind makes of the description's weights `ws` stacked (WeightLoader::lin_stack's reading of them).
 Lin shape_lin(const flyx_model_desc& d, const BackendOptions& o, const std::vector<int>& ws) {
   Lin l;
-  for (const int w : ws) {
-    if (w < 0 || w >= d.n_weights || !d.weights[w].t) continue;
-    const flyx_tensor_view& t = *d.weights[w].t;
-    if (t.dtype == FLYX_DT_NVFP4 || t.dtype == FLYX_DT_GGML_NVFP4) {
-      l.q = const_cast<uint8_t*>(kShaped);
-    } else if (o.packed_blocks && t.ndim == 2 && blocks_supported(t.dtype, int(t.shape[1]))) {
+  std::vector<int> have;
+  for (const int w : ws)
+    if (w >= 0 && w < d.n_weights && d.weights[w].t) have.push_back(w);
+  if (have.empty()) return l;
+  const int64_t k0 = d.weights[have[0]].t->shape[1];
+  auto nvfp4 = [&](size_t i) {
+    const int dt = d.weights[have[i]].t->dtype;
+    return dt == FLYX_DT_NVFP4 || dt == FLYX_DT_GGML_NVFP4;
+  };
+  auto kept = [&](size_t i) {
+    const flyx_tensor_view& t = *d.weights[have[i]].t;
+    return !nvfp4(i) && o.packed_blocks && t.ndim == 2 && t.shape[1] == k0 && blocks_supported(t.dtype, int(t.shape[1]));
+  };
+  // The matrices lin_stack packs: consecutive members of one type are one matrix (gate and up of a layer: N = 2 x inter).
+  for (size_t i = 0; i < have.size();) {
+    const size_t end = stack_run_end(i, have.size(), kept, [&](size_t j) { return d.weights[have[j]].t->dtype; });
+    if (kept(i)) {
       BlockMat b;
       b.data = kShaped;
-      b.dtype = t.dtype;
-      b.rows = int(t.shape[0]);
-      b.q8 = d.weights[w].activations == FLYX_ACT_Q8;
+      b.dtype = d.weights[have[i]].t->dtype;
+      b.q8 = d.weights[have[i]].activations == FLYX_ACT_Q8;
+      for (size_t j = i; j < end; ++j) b.rows += int(d.weights[have[j]].t->shape[0]);
       l.blk.push_back(b);
+    } else {
+      for (size_t j = i; j < end; ++j)
+        if (nvfp4(j)) l.q = const_cast<uint8_t*>(kShaped);
     }
+    i = end;
   }
   return l;
 }
@@ -1907,10 +1922,13 @@ ExpertMat shape_experts(const flyx_model_desc& d, const BackendOptions& o, int w
   return e;
 }
 
-bool has_adapters(const flyx_lora* l, int n) {
-  for (int i = 0; i < n; ++i)
-    if (l[i].rank > 0) return true;
-  return false;
+// A block's adapters as the size model holds them: the padded rank alone, which is all a pass's row buffers read of
+// them (row_needs: the adapter scratch rows, the down-projection's partials, the MoE's expert ids).  The adapters'
+// own weights are the loader's (block_lora), counted with the weights.  A block without any has rank 0.
+Adapters shape_adapters(const flyx_lora* l, int n) {
+  Adapters a;
+  if (const int stored = block_rank(l, n)) a.rank = padded_rank(stored);
+  return a;
 }
 
 // Every block of `d` by its shape alone (into m->blocks, sized to the description); false at a kind not sized so.
@@ -1928,8 +1946,8 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
         break;
       }
       case FLYX_BLOCK_HEAD: {
-        if (has_adapters(&b.head.lora, 1)) return false;
         HeadBlock h;
+        h.lora = shape_adapters(&b.head.lora, 1);
         h.hidden = b.head.hidden;
         h.vocab = b.head.vocab_out > 0 ? b.head.vocab_out : b.head.vocab;
         h.softcap = b.head.softcap;
@@ -1939,9 +1957,9 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
       }
       case FLYX_BLOCK_ATTN: {
         const flyx_attn_block& x = b.attn;
-        if (has_adapters(x.lora, 4)) return false;
         const DraftQuant q = is_mtp_blk[size_t(i)] ? dq.mtp : DraftQuant::kNone;
         AttnBlock a;
+        a.lora = shape_adapters(x.lora, 4);
         a.hidden = x.hidden;
         a.nh = x.n_heads;
         a.nkv = x.n_kv;
@@ -1981,8 +1999,8 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
       }
       case FLYX_BLOCK_GDN: {
         const flyx_gdn_block& x = b.gdn;
-        if (has_adapters(x.lora, FLYX_GDN_LINS)) return false;
         GdnBlock g;
+        g.lora = shape_adapters(x.lora, FLYX_GDN_LINS);
         g.hidden = x.hidden;
         g.gd = {x.nk, x.nv, x.dk, x.dv, x.conv, x.head_order == FLYX_GDN_HEADS_TILED};
         g.gd.sigmoid_output = x.out_gate_act != 0;
@@ -1995,9 +2013,9 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
       }
       case FLYX_BLOCK_MLP: {
         const flyx_mlp_block& x = b.mlp;
-        if (has_adapters(x.lora, 3)) return false;
         const DraftQuant q = is_mtp_blk[size_t(i)] ? dq.mtp : DraftQuant::kNone;
         MlpBlock f;
+        f.lora = shape_adapters(x.lora, 3);
         f.hidden = x.hidden;
         f.inter = x.inter;
         f.body_only = x.body_only != 0;
@@ -2028,8 +2046,8 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
       }
       case FLYX_BLOCK_REL_ATTN: {
         const flyx_rel_attn_block& x = b.rel_attn;
-        if (has_adapters(x.lora, FLYX_REL_LINS)) return false;
         RelAttnBlock a;
+        a.lora = shape_adapters(rel_lora_order(x).data(), kRelLoras);
         a.hidden = x.hidden;
         a.nh = x.n_heads;
         a.nkv = x.n_kv;
@@ -2047,8 +2065,8 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
       }
       case FLYX_BLOCK_MOE: {
         const flyx_moe_block& x = b.moe;
-        if (has_adapters(x.lora, 3)) return false;
         MoeBlock f;
+        f.lora = shape_adapters(x.lora, 3);
         f.hidden = x.hidden;
         f.inter = x.inter;
         f.n_experts = x.n_experts;
@@ -3775,6 +3793,19 @@ static int estimate_load_impl(const flyx_model_desc* desc, const flyx_open_optio
 int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, uint64_t free_vram,
                   uint64_t total_vram, flyx_load_estimate* out) {
   return estimate_load_impl(desc, opts, free_vram, total_vram, out, nullptr, nullptr);
+}
+
+bool estimate_prefill_quote(const flyx_model_desc& desc, const BackendOptions& bo, const flyx_open_options* opts,
+                            uint64_t* fixed, uint64_t* row) {
+  const DrafterBlocks drafters = drafter_blocks(desc);
+  const TargetQuant tq = target_quant(desc, drafters.draft, bo.packed_blocks);
+  const auto shape = shape_runtime(desc, bo, opts, FLYX_PLE_GPU, resolve_draft_quant(desc, bo.draft_weights, tq),
+                                   resolve_hc_quant(bo, tq), drafters.mtp, /*free_after_weights=*/uint64_t(0),
+                                   /*offloaded=*/false);
+  if (!shape) return false;
+  *fixed = shape->prefill_fixed;
+  *row = shape->prefill_row;
+  return true;
 }
 
 int estimate_load_layout(const flyx_model_desc* desc, const flyx_open_layout_options* opts, uint64_t free_vram,

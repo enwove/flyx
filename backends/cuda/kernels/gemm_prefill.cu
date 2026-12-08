@@ -13,6 +13,7 @@
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
 #include "backends/cuda/kernels/gemm_internal.h"
+#include "backends/cuda/variants/prefill_shapes.h"
 
 namespace flyx::cuda {
 namespace {
@@ -799,6 +800,8 @@ const bf16* to_abuf(const float* x, int ldx, int K, int M, const Launch& L) {
 void tc_rows(int cfg, const bf16* a, const bf16* W, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K,
              float* y, int ldy, int M, bool accumulate, const Launch& L, bf16* glu = nullptr) {
   const int act = glu ? L.glu_act : 0;
+  // the GPU table's configuration for a bf16 shape (every configuration gives a row the same bits)
+  if (cfg < 0 && !Q) cfg = prefill_tc_cfg(opts(L).tuning, N, K, M);
   if (Q) launch_tc_by<true>(cfg, a, nullptr, Q, S, RS, N, K, y, ldy, M, accumulate, L.st, glu, act);
   else launch_tc_by<false>(cfg, a, W, nullptr, nullptr, nullptr, N, K, y, ldy, M, accumulate, L.st, glu, act);
 }
@@ -881,9 +884,14 @@ void gemm_on_glu(const bf16* W, const uint8_t* Q, const uint8_t* S, const float*
   tc_rows(-1, sc.glu, W, Q, S, RS, N, K, y, ldy, M, accumulate, L);
 }
 
+bool loop_ctrl_down_ruled(int rank, int rows, int H, const Launch& L) {
+  return prefill_tc_cfg(opts(L).tuning, rank, 2 * H, rows) >= 0;
+}
+
 bool loop_ctrl_down_takes(const LoopDown& d, int n, int rank, int rows, int H, const Launch& L) {
   if (n < 1 || n > kLoopCtrls || rank < 1 || H < kTcBK || H % kTcBK) return false;
   if (rows <= 16 || L.round_rows || L.draft || opts(L).row_gemms) return false;
+  if (loop_ctrl_down_ruled(rank, rows, H, L)) return false;
   uintptr_t bits = 0;
   for (int c = 0; c < n; ++c) {
     if (!d.cur[c] || !d.msg[c] || !d.w[c] || !d.gate[c]) return false;

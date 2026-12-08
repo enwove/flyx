@@ -36,6 +36,64 @@ bool stage_pass_block(const MoeBlock& f) {
   };
   return mxfp4_pass_block(f) || bf16(f.gate_up, f.cold_gu) || bf16(f.down, f.cold_down) || bf16(f.up, f.cold_up);
 }
+
+// Calls fn(matrix, K) for every GGML block matrix of the model that takes its inputs in 8 bits, where decode-once's
+// staging could be asked for: the one place that lists them, so the workspace of a width and the widths the
+// quote must bound (decode_once_critical_widths) are of the same matrices.
+template <class Fn>
+void for_each_decode_once_candidate(const flyx_bmodel* m, Fn&& fn) {
+  auto consider_mat = [&](const BlockMat& w, int K) {
+    if (w.q8 && w.rows > 0 && K > 0) fn(w, K);
+  };
+  auto consider_lin = [&](const Lin& l, int K) {
+    for (const BlockMat& w : l.blk) consider_mat(w, K);
+  };
+  for (const Block& blk : m->blocks) {
+    if (const auto* f = std::get_if<MlpBlock>(&blk)) {
+      consider_lin(f->w_gu, f->hidden);
+      consider_lin(f->w_down, f->inter);
+    } else if (const auto* g = std::get_if<GdnBlock>(&blk)) {
+      consider_lin(g->w_in, g->hidden);
+      consider_lin(g->w_out, g->v_width());
+    } else if (const auto* a = std::get_if<AttnBlock>(&blk)) {
+      consider_lin(a->w_in, a->hidden);
+      consider_lin(a->w_out, a->nh * a->hd);
+    } else if (const auto* e = std::get_if<MoeBlock>(&blk)) {
+      if (e->shared_inter > 0) {
+        consider_lin(e->shared_gu, e->hidden);
+        consider_lin(e->shared_down, e->shared_inter);
+      }
+    } else if (const auto* h = std::get_if<HeadBlock>(&blk)) {
+      consider_mat(h->wb, h->hidden);
+    }
+  }
+}
+
+// Conditional prefill workspace required by decode-once weight staging at width `rows`.
+// Allocates 0 bytes for decode passes, passes below every configured crossover, or GPUs without table rules.
+void decode_once_stage_need(const flyx_bmodel* m, int rows, size_t* codes_bytes, size_t* scales_bytes) {
+  *codes_bytes = 0;
+  *scales_bytes = 0;
+  if (!m || rows <= FLYX_MAX_ROWS) return;
+  const int tuning = m->opt.kernels.tuning;
+  for_each_decode_once_candidate(m, [&](const BlockMat& w, int K) {
+    if (rows < gemm_blocks_decode_once_min_rows(tuning, w.dtype, w.rows, K)) return;
+    *codes_bytes = std::max(*codes_bytes, gemm_blocks_decode_once_codes_bytes(w.dtype, w.rows, K));
+    *scales_bytes = std::max(*scales_bytes, gemm_blocks_decode_once_scales_bytes(w.dtype, w.rows, K));
+  });
+}
+
+// The widths where decode-once's staging steps in (a matrix's min_rows, the width before it), up to w_max: the
+// workspace is a step there, which a line through 256 and 1,024 rows (or any two widths) does not follow.
+void decode_once_critical_widths(const flyx_bmodel* m, int w_max, std::vector<int>& out) {
+  const int tuning = m->opt.kernels.tuning;
+  for_each_decode_once_candidate(m, [&](const BlockMat& w, int K) {
+    const int at = gemm_blocks_decode_once_min_rows(tuning, w.dtype, w.rows, K);
+    if (at <= FLYX_MAX_ROWS || at > w_max) return;
+    out.push_back(at - 1);
+    out.push_back(at);
+  });
+}
 }  // namespace
 
 RowNeeds row_needs(const flyx_bmodel* m) {
@@ -556,7 +614,17 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
       b->mhn = f(size_t(R) * H);
     }
   }
-  if (prefill) carve_scratch();
+  if (prefill) {
+    carve_scratch();
+    size_t w_codes = 0, w_scales = 0;
+    decode_once_stage_need(m, R, &w_codes, &w_scales);
+    if (w_codes > 0 && w_scales > 0) {
+      b->scratch.w_stage_q8 = static_cast<int8_t*>(alloc(w_codes));
+      b->scratch.w_stage_scale = static_cast<float*>(alloc(w_scales));
+      b->scratch.w_stage_q8_cap = w_codes;
+      b->scratch.w_stage_scale_cap = w_scales;
+    }
+  }
 }
 
 template <class Alloc>
@@ -994,6 +1062,7 @@ void prefill_rows_quote(const flyx_bmodel* m, uint64_t* out_fixed, uint64_t* out
       }
     }
   }
+  decode_once_critical_widths(m, w_max, widths);
   if (widths.empty()) {
     const uint64_t narrow = prefill_rows_bytes(m, 256), wide = prefill_rows_bytes(m, 1024);
     *out_row = wide > narrow ? (wide - narrow) / 768 : 0;

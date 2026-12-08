@@ -418,6 +418,12 @@ struct Scratch {
   float* glu_amax = nullptr;
   // Whether the last gemm_glu_staged ran W4A4 (glu_amax holds its rows' maxima; host state of the launches).
   mutable bool glu_w4a4 = false;
+  // Conditional decode-once prefill weight staging (gemm_blocks_decode_once.cu): decoded int8 codes [N][K]
+  // and per-subblock float32 scales [N][K/kSub], allocated inside prefill workspace only when active.
+  int8_t* w_stage_q8 = nullptr;
+  float* w_stage_scale = nullptr;
+  size_t w_stage_q8_cap = 0;
+  size_t w_stage_scale_cap = 0;
 };
 // Scratch for passes of up to `rows` rows whose GEMMs have K <= k_max: its
 // bytes, and its buffers carved from `bytes` of memory at a 256-byte boundary
@@ -858,6 +864,18 @@ int gemm_blocks_q8_runs(int tuning, int N, int K);
 bool gemm_q8_0_pass_takes(int tuning, const BlockMat& W, int K, int rows);
 void gemm_q8_0_pass(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L,
                     int mbar = -1, int runs = 0, const float* bias = nullptr);
+// Decode-once + exact block-scaled int8 GEMM (gemm_blocks_decode_once.cu) for large prefill passes on MINS=0 GGML
+// block weights (kSub=32: IQ3_XXS, IQ3_S, IQ4_XS, IQ2_XXS, IQ1_S; kSub=16: IQ2_S, IQ2_XS, Q3_K, IQ1_M): decodes the
+// packed weight matrix once into Scratch::w_stage_q8 / w_stage_scale and multiplies with L2-swizzled 128x128 int8
+// tensor-core tiles, producing k_gemm_blocks_q8's exact bits (0 bit diffs).
+bool gemm_blocks_decode_once_supported(int dtype, int K);
+int gemm_blocks_decode_once_sub(int dtype);
+int gemm_blocks_decode_once_min_rows(int tuning, int dtype, int N, int K);
+bool gemm_blocks_decode_once_takes(int tuning, const BlockMat& W, int K, int rows, const Scratch* sc);
+size_t gemm_blocks_decode_once_codes_bytes(int dtype, int N, int K);
+size_t gemm_blocks_decode_once_scales_bytes(int dtype, int N, int K);
+void gemm_blocks_decode_once(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L,
+                             int runs = 0, const float* bias = nullptr);
 int gemm_blocks_q8_default(int tuning, int dtype, int N, int rows);
 // A wide round's rows (17 to FLYX_MAX_WIDE_ROWS, Launch::round_rows) with inputs in 8 bits: blocks_stage stages them
 // as a round's, one row after the other, where the scratch holds them (Scratch::q8_round_cap), and
@@ -2679,8 +2697,13 @@ struct LoopDown {
   const bf16* w[kLoopCtrls] = {};
   float* gate[kLoopCtrls] = {};
 };
+// Whether the GPU's table names the tensor-core configuration of a controller's down projection in a pass of `rows`
+// rows ([[prefill_tc]], variants/prefill_shapes.h: rank columns over 2 H): that GPU's choice for the GEMM a controller
+// launches by itself (gemm_presplit), which its controllers then take, one after the other, not loop_ctrl_down.
+bool loop_ctrl_down_ruled(int rank, int rows, int H, const Launch& L);
 // Whether loop_ctrl_down takes these controllers: where gemm_presplit takes k_gemm_tc for a down projection (more
-// than 16 rows, not a round's or a draft's), H % 32 == 0, every plane, weight and gate 16-byte aligned.
+// than 16 rows, not a round's or a draft's) by a configuration no table names (loop_ctrl_down_ruled), H % 32 == 0,
+// every plane, weight and gate 16-byte aligned.
 bool loop_ctrl_down_takes(const LoopDown& d, int n, int rank, int rows, int H, const Launch& L);
 void loop_ctrl_down(const LoopDown& d, int n, int rank, int rows, int H, cudaStream_t st);
 // A row-major matrix for a float32 dot product. Exactly one pointer is set on a bound weight.
@@ -2840,14 +2863,16 @@ void rel_bias_table(const float* r_q, const float* rel_bias, int nh, int d_rel, 
 // The query heads a block of rel_attention's prompt-pass kernel takes at a head shape, over binary16 caches or FP8
 // ones, on the GPU of tuning table `tuning`, where that table names the shape ([[rel_flash]]: 1, or a KV head's whole
 // group, 3), and in *rows the rows of each head a block (64 a head alone; the group 32, or 64: the wide kernel); 0:
-// it names none (or `tuning` is no table), and the kernel takes what option attn_gqa_block says.  Every choice gives
-// the same bits.
-int rel_flash_heads(int tuning, bool fp8, int nh, int nkv, int hd, int* rows = nullptr);
-// The same for a launch's options, which is what launch_rel_flash asks: the entry of the table whose own rules the
-// launch's GPU takes (own_table), so a GPU that runs a table as its architecture's takes none of that table's entries.
-inline int rel_flash_heads(const KernelOptions& o, bool fp8, int nh, int nkv, int hd, int* rows = nullptr) {
-  return rel_flash_heads(own_table(o), fp8, nh, nkv, hd, rows);
-}
+// it names none (or `tuning` is no table).  Every choice gives the same bits.
+int rel_flash_block(int tuning, bool fp8, int nh, int nkv, int hd, int* rows = nullptr);
+// A pass's block by its launch's options, launch_rel_flash's one lookup of the GPU's table: a head a block where the
+// table the GPU runs names the pass's shape whole and its rows ([[rel_flash_heads]], variants/prefill_shapes.h: the
+// cache's type, d_rel, the effective rel_extent and the exact window too), else the [[rel_flash]] entry of the table
+// whose own rules the launch's GPU takes (own_table: a GPU that runs a table as its architecture's takes none of that
+// table's entries); 0: neither, and the kernel takes what option attn_gqa_block says.  A table names a head shape and
+// cache in one of the two sections (gen_gemm_tables.py refuses both).
+int rel_flash_block(const KernelOptions& o, bool fp8, int nh, int nkv, int hd, int d_rel, int rel_extent, int window,
+                    int pass_rows, int* rows = nullptr);
 // Prefill window state for windowed host-RAM staged rel_attention (mirrors FlashWindow).
 struct RelWindow {
   int k_lo = 0, k_hi = INT_MAX;

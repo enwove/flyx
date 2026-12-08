@@ -198,6 +198,78 @@ for before, after, error in [
     _, err = generate({"a": OWN + ATTENTION_ROWS.replace(before, after)})
     check(err is not None and error in err, f"refused attention rows rule with {after}", err)
 
+PREFILL_SHAPES = """
+[[rel_flash_heads]]
+nh = 24
+nkv = 8
+hd = 128
+kv = "fp8"
+d_rel = 16
+rel_extent = 1024
+window = 1024
+rows = [17, 1048576]
+
+[[rel_flash_heads]]
+nh = 24
+nkv = 8
+hd = 128
+kv = "fp8"
+d_rel = 16
+rel_extent = 1024
+window = 0
+rows = [17, 128]
+
+[[route_pass]]
+experts = 128
+k = 2304
+weights = "bf16"
+rows = [561, 1120]
+rows_a_block = 16
+
+[[prefill_tc]]
+n = 64
+k = 4608
+rows = [257, 4096]
+cfg = 6
+
+[[q8_0_tiles]]
+n = 6528
+k = 2304
+rows = [384, 1048576]
+"""
+text, err = generate({"a": OWN + PREFILL_SHAPES, "b": INHERITS})
+check(text and entries(text, "kRelFlashHeads") == ["{0, 24, 8, 128, 1, 16, 1024, 1024, 17, 1048576}",
+                                              "{0, 24, 8, 128, 1, 16, 1024, 0, 17, 128}"]
+      and entries(text, "kRoutePass") == ["{0, 128, 2304, 1, 561, 1120, 16}"]
+      and entries(text, "kPrefillTc") == ["{0, 64, 4608, 257, 4096, 6}"]
+      and entries(text, "kQ8_0Tiles") == ["{0, 6528, 2304, 384, 1048576}"],
+      "a table's prompt-pass shapes, its own alone (none for the table that inherits it)", err)
+text, err = generate({"a": 'sku = "a"\n', "b": INHERITS})
+check(text and all(f"k{n}Count = 0;" in text for n in ("RelFlashHeads", "RoutePass", "PrefillTc", "Q8_0Tiles")),
+      "no table's prompt-pass shapes: no rule", err)
+for before, after, error in [
+    ("window = 0", "window = 1024", "overlapping rel_flash_heads range"),
+    ('kv = "fp8"', 'kv = "half"', 'takes kv = "binary16" or "fp8"'),
+    ('weights = "bf16"', 'weights = "fp16"', 'takes weights = "float32" or "bf16"'),
+    ("d_rel = 16", "d_rel = 65", "d_rel within 1..64"),
+    ("window = 1024", "window = -1", "takes integers"),
+    ("rel_extent = 1024", "rel_extent = 0", "rel_extent >= 1"),
+    ("rel_extent = 1024\n", "", "rel_flash_heads takes nh, nkv, hd, kv, d_rel, rel_extent, window, rows"),
+    ("hd = 128", "hd = 256", "the grouped kernel's shapes"),
+    ('kv = "fp8"\n', "", "rel_flash_heads takes nh, nkv, hd, kv, d_rel, rel_extent, window, rows"),
+    ('weights = "bf16"\n', "", "route_pass takes experts, k, weights, rows, rows_a_block"),
+    ("rows = [561, 1120]", "rows = [256, 1120]", "within 257.."),
+    ("rows_a_block = 16", "rows_a_block = 12", "rows_a_block 8, 16 or 24"),
+    ("experts = 128", "experts = 256", "33..128 experts"),
+    ("cfg = 6", "cfg = 8", "cfg below 8"),
+    ("rows = [257, 4096]", "rows = [16, 4096]", "within 17.."),
+    ("n = 6528", "n = 512", "n >= 1024"),
+    ("k = 2304\nrows = [384", "k = 2300\nrows = [384", "k % 64 == 0"),
+    ("cfg = 6", "config = 6", "prefill_tc takes n, k, rows, cfg"),
+]:
+    _, err = generate({"a": OWN + PREFILL_SHAPES.replace(before, after, 1)})
+    check(err is not None and error in err, f"refused prompt-pass shape rule with {after!r}", err)
+
 FLASH_SPLIT = """
 [[flash_gqa_split]]
 nh = 24
@@ -239,6 +311,17 @@ check(text and entries(text, "kRelFlash") == ["{0, 0, 24, 8, 128, 3, 64}"],
       "a relative-position attention rule may give the group 64 rows of each head", err)
 text, err = generate({"a": OWN, "b": INHERITS})
 check(text and entries(text, "kRelFlash") == ["{-1, 0, 0, 0, 0, 0, 0}"], "tables without such a rule leave none", err)
+# A table gives a head shape's block over one cache in [[rel_flash]] or in [[rel_flash_heads]]: PREFILL_SHAPES names
+# the FP8 cache, REL_FLASH the binary16 one.
+text, err = generate({"a": OWN + PREFILL_SHAPES + REL_FLASH})
+check(text and len(entries(text, "kRelFlashHeads")) == 2 and entries(text, "kRelFlash") == ["{0, 0, 24, 8, 128, 1, 64}"],
+      "a table's two sections of relative attention's blocks, each a cache of its own", err)
+_, err = generate({"a": OWN + PREFILL_SHAPES + REL_FLASH_FP8})
+check(err is not None and "rel_flash and rel_flash_heads both name the head shape (24, 8, 128) over FP8 caches" in err,
+      "refused a head shape and cache named in both sections of relative attention's blocks", err)
+text, err = generate({"a": OWN + PREFILL_SHAPES, "c": 'sku = "c"\n' + REL_FLASH_FP8})
+check(text and len(entries(text, "kRelFlashHeads")) == 2 and len(entries(text, "kRelFlash")) == 1,
+      "two tables may each name the shape in a section of their own", err)
 
 PLACEMENT = """
 [[strata_placement]]
@@ -1016,10 +1099,45 @@ refusals = {
                                              "compiled configuration"),
     "a K partition per shape broken": ("[rules]\nblocks_q8_runs = [{ runs = 1 }, { n_max = 5120, runs = 2 }]\n",
                                        "rising n_max"),
+    "blocks_decode_once with unsupported MINS=1 type": (
+        '[[blocks_decode_once]]\ntypes = ["Q4_K"]\nn = 5120\nk = 17408\nmin_rows = 512\n', "non-empty subset"),
+    "blocks_decode_once with min_rows below 17": (
+        '[[blocks_decode_once]]\ntypes = ["IQ3_XXS"]\nmin_rows = 16\n', "min_rows must be an int"),
+    "blocks_decode_once with k not divisible by 256": (
+        '[[blocks_decode_once]]\ntypes = ["IQ3_XXS"]\nk = 320\nmin_rows = 512\n', "multiple of 256"),
+    "blocks_decode_once duplicate rule": (
+        '[[blocks_decode_once]]\ntypes = ["IQ3_XXS"]\nn = 5120\nk = 17408\nmin_rows = 512\n'
+        '[[blocks_decode_once]]\ntypes = ["IQ3_XXS"]\nn = 5120\nk = 17408\nmin_rows = 640\n',
+        "duplicate blocks_decode_once"),
 }
 for what, (rules, says) in refusals.items():
     _, err = generate({"a": 'sku = "a"\n' + rules})
     check(err is not None and says in err, "refused: " + what, err)
+
+# Per-GPU [[blocks_decode_once]] crossovers emit cleanly and default to empty for other GPUs.
+DO_TABLE = """
+sku = "a"
+[[blocks_decode_once]]
+types = ["IQ3_XXS", "IQ3_S"]
+n = 34816
+k = 5120
+min_rows = 512
+[[blocks_decode_once]]
+types = ["IQ2_S"]
+min_rows = 640
+"""
+do_text, do_err = generate({"a": DO_TABLE})
+check(do_text is not None, "a table with blocks_decode_once rules generates", do_err)
+if do_text:
+    check(entries(do_text, "kBlocksDecodeOnce") == [
+              "{0, FLYX_DT_GGML_IQ3_XXS, 34816, 5120, 512}",
+              "{0, FLYX_DT_GGML_IQ3_S, 34816, 5120, 512}",
+              "{0, FLYX_DT_GGML_IQ2_S, 0, 0, 640}",
+          ], "blocks_decode_once emits per-type exact/wildcard shape rules", entries(do_text, "kBlocksDecodeOnce"))
+    check("kBlocksDecodeOnceCount = 3;" in do_text, "blocks_decode_once count matches")
+empty_do, _ = generate({"a": 'sku = "a"\n'})
+check(empty_do is not None and "kBlocksDecodeOnceCount = 0;" in empty_do,
+      "table without blocks_decode_once emits 0 rules")
 _, err = generate({"a": 'sku = "a"\ninherit = "b"\n', "b": 'sku = "b"\ninherit = "a"\n'})
 check(err is not None and "goes round" in err, "refused: tables that inherit each other", err)
 _, err = generate({"a": 'sku = "a"\n', "b": 'sku = "a"\n'})
@@ -1048,6 +1166,44 @@ if text is not None:
               f"{{{sid}, 1, 4, 8, 1}}", f"{{{sid}, 5, 6, 6, 2}}", f"{{{sid}, 7, 8, 8, 2}}",
               f"{{{sid}, 9, 12, 6, 2}}", f"{{{sid}, 13, 16, 8, 2}}",
           ], "RTX 5070 Ti emits the five measured FP8 decode ranges")
+    # The prompt-pass rules name the shapes they were measured on whole (prefill_shapes.h compares every field): the
+    # lookups below are the header's, on the committed table's rows.
+    def rel_flash_heads(sku, nh, nkv, hd, fp8, d_rel, rel_extent, window, rows):
+        return any(r[:8] == [sku, nh, nkv, hd, int(fp8), d_rel, rel_extent, window] and r[8] <= rows <= r[9]
+                   for r in (list(map(int, e.strip("{}").split(","))) for e in entries(text, "kRelFlashHeads")))
+
+    def route_pass_rows_a_block(sku, experts, k, bf16, rows):
+        for e in entries(text, "kRoutePass"):
+            r = list(map(int, e.strip("{}").split(",")))
+            if r[:4] == [sku, experts, k, int(bf16)] and r[4] <= rows <= r[5]:
+                return r[6]
+        return 0
+
+    for window, rows in ((1024, 17), (1024, 561), (1024, 1 << 20), (0, 17), (0, 128), (0, 257), (0, 1 << 20)):
+        check(rel_flash_heads(sid, 24, 8, 128, True, 16, 1024, window, rows),
+              f"RTX 5070 Ti: FP8 cache, d_rel 16, rel_extent 1024, window {window}, {rows} rows takes a block a head")
+    for what, shape in (("a binary16 cache", (False, 16, 1024, 1024)), ("d_rel 32", (True, 32, 1024, 1024)),
+                        ("d_rel 8", (True, 8, 1024, 0)), ("window 512", (True, 16, 1024, 512)),
+                        ("window 2048", (True, 16, 1024, 2048)), ("window 1023", (True, 16, 1024, 1023)),
+                        ("a binary16 full context", (False, 16, 1024, 0)),
+                        ("rel_extent 4096, window 1024", (True, 16, 4096, 1024)),
+                        ("rel_extent 4096, full context", (True, 16, 4096, 0)),
+                        ("rel_extent 512, window 1024", (True, 16, 512, 1024)),
+                        ("rel_extent 512, full context", (True, 16, 512, 0)),
+                        ("rel_extent 0", (True, 16, 0, 0))):
+        check(not rel_flash_heads(sid, 24, 8, 128, *shape, 1024), f"RTX 5070 Ti: {what} keeps the grouped kernel")
+    check(not rel_flash_heads(sid, 24, 8, 128, True, 16, 1024, 0, 200)
+          and not rel_flash_heads(sid, 24, 8, 128, True, 16, 1024, 0, 129)
+          and not rel_flash_heads(sid, 24, 8, 128, True, 16, 1024, 0, 256),
+          "RTX 5070 Ti: full-context passes of 129-256 rows keep the grouped kernel")
+    check(not rel_flash_heads(sid - 1 if sid else sid + 1, 24, 8, 128, True, 16, 1024, 1024, 1024),
+          "another GPU's table: no relative attention rule")
+    check([route_pass_rows_a_block(sid, 128, 2304, True, n) for n in (561, 1120, 1121, 1680, 1681, 2240, 2241, 1 << 20)]
+          == [16, 16, 24, 24, 16, 16, 24, 24], "RTX 5070 Ti: the bf16 router's measured rows a block")
+    check(all(route_pass_rows_a_block(sid, 128, 2304, False, n) == 0 for n in (561, 1121, 1681, 2241, 16384)),
+          "RTX 5070 Ti: float32 router weights keep the kernel's own cuts")
+    check(route_pass_rows_a_block(sid, 128, 2048, True, 1024) == 0 and route_pass_rows_a_block(sid, 64, 2304, True, 1024) == 0,
+          "RTX 5070 Ti: another router shape keeps the kernel's own cuts")
     check([r for r in entries(text, "kFlashGqaSplit") if r.startswith(f"{{{sid},")] == [
               f"{{{sid}, 24, 4, 256, 6144, 17, 736, 2, 7}}",
               f"{{{sid}, 24, 4, 256, 6144, 737, 1048576, 2, 2}}",
@@ -1066,6 +1222,16 @@ if text is not None:
     rtx5090_gqa = [r for r in entries(text, "kFlashGqa") if r.startswith(f"{{{sid_5090},")]
     check(bool(rtx5090_gqa) and all(r.endswith(", 0}") for r in rtx5090_gqa),
           "non-target SKU (RTX 5090) keeps partial_history = 0 on all [[flash_gqa]] rules", rtx5090_gqa)
+    do_all = entries(text, "kBlocksDecodeOnce")
+    do_5070 = [r for r in do_all if r.startswith(f"{{{sid},")]
+    check(len(do_5070) == 48 and len(do_all) == 48,
+          "RTX 5070 Ti alone emits its 48 measured decode-once shape rules", (len(do_5070), len(do_all)))
+    check(not any(r.startswith((f"{{{sid}, FLYX_DT_GGML_IQ2_XS, 34816, 5120,", f"{{{sid}, FLYX_DT_GGML_IQ1_M, 34816, 5120,"))
+                  for r in do_5070),
+          "RTX 5070 Ti has no decode-once rule for IQ2_XS or IQ1_M at 34816 x 5120 (not measured)")
+    check(f"{{{sid}, FLYX_DT_GGML_IQ3_XXS, 34816, 5120, 385}}" in do_5070 and
+          f"{{{sid}, FLYX_DT_GGML_IQ3_XXS, 5120, 17408, 513}}" in do_5070,
+          "RTX 5070 Ti keeps IQ3_XXS gate|up (385) and down (513) crossovers distinct", do_5070[:6])
     names = {}
     for path in committed:
         t = gen._load_toml(path)

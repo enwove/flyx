@@ -2074,7 +2074,7 @@ void test_inkling2_rel_attn() {
       staged.attn_rb_stage = staged.attn_kv_prefetch = staged.attn_full_tiles = true;
       staged.attn_gqa_block = 1;
       for (int tuning = 0; tuning < tables::kSkuCount; ++tuning) {
-        const int heads = rel_flash_heads(tuning, c.fp8, c.nh, c.nkv, c.hd);
+        const int heads = rel_flash_block(tuning, c.fp8, c.nh, c.nkv, c.hd);
         if (heads == 0) continue;
         if (heads != 1 && heads != c.nh / c.nkv) {
           std::printf("  FAIL table %s gives %s %d query heads a block\n", tables::kSkus[tuning].name, c.name, heads);

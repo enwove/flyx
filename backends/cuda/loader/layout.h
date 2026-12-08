@@ -24,6 +24,19 @@ inline StackForm stack_majority(uint64_t blocks, uint64_t fp4, uint64_t dense) {
   return blocks >= std::max(fp4, dense) ? StackForm::blocks : fp4 >= dense ? StackForm::fp4 : StackForm::dense;
 }
 
+// Where the run of a stack's members that begins at `i` ends (WeightLoader::lin_stack and the load estimate's shape model
+// share it, so the dry sizing sees the matrices bind makes): a run of members kept as GGML blocks continues over the
+// members of the same type, and packs into one matrix whose rows are the members' (llama.cpp's gate and up of one
+// layer: N = 2 x inter, the width decode-once's crossovers are measured on); a run of the others continues over the
+// members that are not kept as blocks.
+template <class Kept, class TypeOf>
+size_t stack_run_end(size_t i, size_t n, Kept&& kept, TypeOf&& type_of) {
+  size_t end = i + 1;
+  const bool blocks = kept(i);
+  while (end < n && (blocks ? type_of(end) == type_of(i) : !kept(end))) ++end;
+  return end;
+}
+
 inline size_t quant_row_bytes(size_t columns, const char* name) {
   if (!columns || columns > kLoadSlotBytes / sizeof(uint16_t))
     throw std::runtime_error(std::string(name ? name : "weight") +

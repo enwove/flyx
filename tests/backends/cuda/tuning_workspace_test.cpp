@@ -11,6 +11,7 @@
 #include "backends/cuda/variants/attention_rows.h"
 #include "backends/cuda/variants/flash_gqa_split.h"
 #include "backends/cuda/variants/gdn_tuning.h"
+#include "backends/cuda/variants/prefill_shapes.h"
 
 namespace {
 
@@ -160,7 +161,45 @@ void test_split_kv_reachability_and_quote() {
 
 }  // namespace
 
+// A prompt-pass rule names the shape it was measured on whole: dtypes, d_rel and window included.
+void test_prefill_shape_scope() {
+  using namespace flyx::cuda;
+  const int s_5070ti = find_sku("rtx5070ti");
+  const int s_5090 = find_sku("rtx5090");
+  // relative attention: FP8 cache, d_rel 16, window 1024 or the full context
+  for (const int rows : {17, 561, 1 << 20}) {
+    check(rel_flash_heads(s_5070ti, 24, 8, 128, true, 16, 1024, 1024, rows), "5070 Ti: FP8, d_rel 16, window 1024 matches");
+    check(!rel_flash_heads(s_5070ti, 24, 8, 128, false, 16, 1024, 1024, rows), "5070 Ti: a binary16 cache does not match");
+    check(!rel_flash_heads(s_5070ti, 24, 8, 128, true, 32, 1024, 1024, rows), "5070 Ti: d_rel 32 does not match");
+    check(!rel_flash_heads(s_5070ti, 24, 8, 128, true, 16, 1024, 512, rows), "5070 Ti: window 512 does not match");
+    check(!rel_flash_heads(s_5070ti, 24, 8, 128, true, 16, 1024, 2048, rows), "5070 Ti: window 2048 does not match");
+    check(!rel_flash_heads(s_5070ti, 24, 8, 128, true, 16, 4096, 1024, rows), "5070 Ti: rel_extent 4096 does not match");
+    check(!rel_flash_heads(s_5070ti, 24, 8, 128, true, 16, 512, 1024, rows), "5070 Ti: rel_extent 512 does not match");
+    check(!rel_flash_heads(s_5090, 24, 8, 128, true, 16, 1024, 1024, rows), "5090: no rule");
+    check(!rel_flash_heads(-1, 24, 8, 128, true, 16, 1024, 1024, rows), "no table: no rule");
+  }
+  for (const int rows : {17, 128, 257, 1 << 20}) {
+    check(rel_flash_heads(s_5070ti, 24, 8, 128, true, 16, 1024, 0, rows), "5070 Ti: FP8, d_rel 16, full context matches");
+    check(!rel_flash_heads(s_5070ti, 24, 8, 128, false, 16, 1024, 0, rows), "5070 Ti: a binary16 full context does not match");
+    check(!rel_flash_heads(s_5070ti, 24, 8, 128, true, 16, 4096, 0, rows), "5070 Ti: full context with rel_extent 4096 does not match");
+    check(!rel_flash_heads(s_5070ti, 24, 8, 128, true, 16, 512, 0, rows), "5070 Ti: full context with rel_extent 512 does not match");
+    check(!rel_flash_heads(s_5070ti, 24, 8, 128, true, 8, 1024, 0, rows), "5070 Ti: full context with d_rel 8 does not match");
+  }
+  check(!rel_flash_heads(s_5070ti, 24, 8, 128, true, 16, 1024, 0, 200), "5070 Ti: full-context 129-256 rows keep grouped");
+  // the router's one-launch pass: bf16 weights only
+  check(route_pass_rows_a_block(s_5070ti, 128, 2304, true, 561) == 16 &&
+            route_pass_rows_a_block(s_5070ti, 128, 2304, true, 1121) == 24 &&
+            route_pass_rows_a_block(s_5070ti, 128, 2304, true, 2241) == 24,
+        "5070 Ti: the bf16 router takes the table's rows a block");
+  for (const int rows : {561, 1121, 1681, 2241, 16384}) {
+    check(route_pass_rows_a_block(s_5070ti, 128, 2304, false, rows) == 0, "5070 Ti: float32 router weights: no rule");
+    check(route_pass_rows_a_block(s_5090, 128, 2304, true, rows) == 0, "5090: no router rule");
+  }
+  check(route_pass_rows_a_block(s_5070ti, 128, 2048, true, 1024) == 0, "5070 Ti: another router k: no rule");
+}
+
 int main() {
+  test_prefill_shape_scope();
   test_non_target_gpu_isolation();
   test_split_kv_reachability_and_quote();
   std::printf("tuning_workspace_test: %s (%d checks, %d failures)\n", g_fail ? "FAILED" : "PASSED", g_checks, g_fail);

@@ -1777,4 +1777,175 @@ void test_draft_pick_blocks() {
   }
 }
 
+void test_blocks_decode_once() {
+  std::printf("Decode-once + block-scaled int8 GEMM (gemm_blocks_decode_once)\n");
+  seed("blocks_decode_once");
+  const int types[] = {FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_IQ3_S, FLYX_DT_GGML_IQ4_XS, FLYX_DT_GGML_IQ2_XXS,
+                       FLYX_DT_GGML_IQ1_S,   FLYX_DT_GGML_IQ2_S, FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_Q3_K,
+                       FLYX_DT_GGML_IQ1_M};
+  // Non-multiple-of-128 M and odd N so both full tiles and edge predicates / scalar epilogue are exercised.
+  const int N = 263, K = 1024, R = 149;
+  const Vec x = randv(size_t(R) * K);
+  const Vec y0 = randv(size_t(R) * N);
+  const Vec bias_v = randv(size_t(N));
+  float* dx = up(x);
+  float* dy = dev<float>(size_t(R) * N);
+  float* dy_ref = dev<float>(size_t(R) * N);
+  float* dbias = up(bias_v);
+  int8_t* w_q8 = dev<int8_t>(size_t(N) * K);
+  float* w_sc = dev<float>(size_t(N) * (K / 16));
+
+  Scratch sc = *TL.scratch;
+  sc.w_stage_q8 = w_q8;
+  sc.w_stage_scale = w_sc;
+  sc.w_stage_q8_cap = size_t(N) * K;
+  sc.w_stage_scale_cap = size_t(N) * (K / 16) * sizeof(float);
+  Launch L = TL;
+  L.scratch = &sc;
+
+  blocks_stage(dx, K, K, R, L, true);
+  CK(cudaGetLastError());
+
+  const bool unsupported_ok =
+      !gemm_blocks_decode_once_supported(FLYX_DT_GGML_Q4_K, K) &&
+      !gemm_blocks_decode_once_supported(FLYX_DT_GGML_IQ3_XXS, 320) &&
+      gemm_blocks_decode_once_min_rows(-1, FLYX_DT_GGML_IQ3_XXS, N, K) == INT_MAX;
+  std::printf("  %-4s unsupported MINS=1 / non-256 K / defaults rejected\n", unsupported_ok ? "ok" : "FAIL");
+  g_fail += !unsupported_ok;
+
+  for (int dt : types) {
+    const BlockType& bt = block_type(dt);
+    const std::string tag = std::string(bt.name) + ": ";
+    const auto file = random_blocks(bt, size_t(N) * (K / 256));
+    flyx_tensor_view view{};
+    view.dtype = bt.dtype;
+    view.ndim = 2;
+    view.shape[0] = N;
+    view.shape[1] = K;
+    view.data = file.data();
+    view.nbytes = file.size();
+    BlockMat W = up_blocks(bt.dtype, file, N);
+    W.q8 = true;
+
+    Vec want(size_t(R) * N);
+    ops::linear_a8(x.data(), R, K, &view, N, want.data());
+
+    for (int runs : {1, 4}) {
+      for (bool acc : {false, true}) {
+        const float* use_bias = (runs == 1 && !acc) ? dbias : nullptr;
+        if (acc) {
+          std::vector<float> y0f(y0.begin(), y0.end());
+          CK(cudaMemcpy(dy, y0f.data(), y0f.size() * sizeof(float), cudaMemcpyHostToDevice));
+          CK(cudaMemcpy(dy_ref, y0f.data(), y0f.size() * sizeof(float), cudaMemcpyHostToDevice));
+        } else {
+          CK(cudaMemset(dy, 0xFF, size_t(R) * N * sizeof(float)));
+          CK(cudaMemset(dy_ref, 0xFF, size_t(R) * N * sizeof(float)));
+        }
+        gemm_blocks_q8_cfg(gemm_blocks_q8_default(L.opt ? L.opt->tuning : -1, W.dtype, N, R), W, K, dy_ref, N, R, acc,
+                           L, 0, runs);
+        if (use_bias) add_bias(dy_ref, N, use_bias, R, N, L.st);
+        gemm_blocks_decode_once(W, K, dy, N, R, acc, L, runs, use_bias);
+        CK(cudaGetLastError());
+        const Vec got = down(dy, size_t(R) * N);
+        const Vec ref = down(dy_ref, size_t(R) * N);
+        const bool exact = (got == ref);
+        const std::string lbl = tag + "runs=" + std::to_string(runs) + (acc ? " acc" : "") + (use_bias ? " bias" : "");
+        std::printf("  %-4s %-40s (0-bit vs blocks_q8)\n", exact ? "ok" : "FAIL", lbl.c_str());
+        g_fail += !exact;
+        if (runs == 1 && !acc && !use_bias) {
+          expect(tag + "vs float64 linear_a8", got, want, 2e-5);
+        }
+      }
+    }
+    // Check runs=1 no-bias against float64 linear_a8 explicitly too.
+    CK(cudaMemset(dy, 0xFF, size_t(R) * N * sizeof(float)));
+    gemm_blocks_decode_once(W, K, dy, N, R, false, L, 1, nullptr);
+    CK(cudaGetLastError());
+    expect(tag + "vs float64 linear_a8", down(dy, size_t(R) * N), want, 2e-5);
+
+    CK(cudaFree(const_cast<uint8_t*>(W.data)));
+    CK(cudaFree(const_cast<uint16_t*>(W.scales)));
+  }
+
+  for (void* p : std::initializer_list<void*>{dx, dy, dy_ref, dbias, w_q8, w_sc}) CK(cudaFree(p));
+}
+
+// Two decode-once matrices of different types one after the other on one stream with PDL on, sharing one Scratch's
+// staging buffers and no synchronization between them: stage 1 of the second (k_decode_once) writes the codes and
+// scales that stage 2 of the first (k_gemm_q8_f32_pass) reads, which the first's pdl_trigger lets it overlap, so
+// stage 1 must pdl_wait before its first store.  (Qwen3.8's attention projections in a pass: IQ3_XXS N = 6,144 and
+// IQ3_S N = 10,240 over K = 5,120 at 512 rows, the shapes of the review's repro.)  Both outputs must keep the
+// bits of blocks_q8, in every repeat and in either order.
+void test_blocks_decode_once_pdl() {
+  std::printf("Decode-once stage 1 against the previous matrix's stage 2 under PDL (shared staging)\n");
+  seed("blocks_decode_once_pdl");
+  constexpr int K = 5120, R = 512, kGroups = 4, kRepeats = 6;
+  struct Shape {
+    int dtype, N;
+  };
+  const Shape shapes[2] = {{FLYX_DT_GGML_IQ3_XXS, 6144}, {FLYX_DT_GGML_IQ3_S, 10240}};
+  const Vec x = randv(size_t(R) * K);
+  float* dx = up(x);
+  size_t codes = 0, scales = 0;
+  BlockMat mats[2];
+  std::vector<std::vector<uint8_t>> files(2);
+  for (int g = 0; g < 2; ++g) {
+    const BlockType& bt = block_type(shapes[g].dtype);
+    files[g] = random_blocks(bt, size_t(shapes[g].N) * (K / 256));
+    mats[g] = up_blocks(bt.dtype, files[g], shapes[g].N);
+    mats[g].q8 = true;
+    codes = std::max(codes, gemm_blocks_decode_once_codes_bytes(bt.dtype, shapes[g].N, K));
+    scales = std::max(scales, gemm_blocks_decode_once_scales_bytes(bt.dtype, shapes[g].N, K));
+  }
+  Scratch sc = *TL.scratch;
+  sc.w_stage_q8 = static_cast<int8_t*>(static_cast<void*>(dev<uint8_t>(codes)));
+  sc.w_stage_scale = static_cast<float*>(static_cast<void*>(dev<uint8_t>(scales)));
+  sc.w_stage_q8_cap = codes;
+  sc.w_stage_scale_cap = scales;
+  KernelOptions pdl_on = TL.opt ? *TL.opt : KernelOptions{}, pdl_off = pdl_on;
+  pdl_on.pdl = true;
+  pdl_off.pdl = false;
+  Launch L = TL, Lref = TL;
+  L.scratch = Lref.scratch = &sc;
+  L.opt = &pdl_on;
+  Lref.opt = &pdl_off;
+
+  blocks_stage(dx, K, K, R, Lref, true);
+  CK(cudaGetLastError());
+  float* want[2];
+  for (int g = 0; g < 2; ++g) {
+    want[g] = dev<float>(size_t(R) * shapes[g].N);
+    CK(cudaMemset(want[g], 0xFF, size_t(R) * shapes[g].N * sizeof(float)));
+    gemm_blocks_q8_cfg(gemm_blocks_q8_default(pdl_off.tuning, mats[g].dtype, shapes[g].N, R), mats[g], K, want[g],
+                       shapes[g].N, R, false, Lref, 0, 1);
+  }
+  CK(cudaDeviceSynchronize());
+  const Vec ref[2] = {down(want[0], size_t(R) * shapes[0].N), down(want[1], size_t(R) * shapes[1].N)};
+
+  float* out[kGroups];
+  for (int i = 0; i < kGroups; ++i) out[i] = dev<float>(size_t(R) * shapes[i & 1].N);
+  int bad = 0;
+  for (int rep = 0; rep < kRepeats; ++rep) {
+    for (int i = 0; i < kGroups; ++i) CK(cudaMemset(out[i], 0xFF, size_t(R) * shapes[i & 1].N * sizeof(float)));
+    CK(cudaDeviceSynchronize());
+    // A, B, A, B back to back: no readback and no synchronization until every launch is queued.
+    for (int i = 0; i < kGroups; ++i)
+      gemm_blocks_decode_once(mats[i & 1], K, out[i], shapes[i & 1].N, R, false, L, 1, nullptr);
+    CK(cudaGetLastError());
+    CK(cudaDeviceSynchronize());
+    for (int i = 0; i < kGroups; ++i)
+      if (down(out[i], size_t(R) * shapes[i & 1].N) != ref[i & 1]) ++bad;
+  }
+  std::printf("  %-4s %d groups x %d repeats, pdl on, shared staging: %d outputs differ from blocks_q8\n",
+              bad ? "FAIL" : "ok", kGroups, kRepeats, bad);
+  g_fail += bad != 0;
+  for (void* p : std::initializer_list<void*>{dx, sc.w_stage_q8, sc.w_stage_scale, out[0], out[1], out[2], out[3],
+                                              want[0], want[1]})
+    CK(cudaFree(p));
+  for (int g = 0; g < 2; ++g) {
+    CK(cudaFree(const_cast<uint8_t*>(mats[g].data)));
+    CK(cudaFree(const_cast<uint16_t*>(mats[g].scales)));
+  }
+}
+
 }  // namespace flyx::optest

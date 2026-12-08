@@ -41,6 +41,7 @@ if(TARGET flyx_cuda_kernels)
                             microbench/loopctl.cu
                             microbench/sublayer.cu
                             microbench/roundexp.cu
+                            microbench/inkling_prefill.cu
                             ${PROJECT_SOURCE_DIR}/backends/cuda/runtime/offload/cold_dot.cpp
                             ${PROJECT_SOURCE_DIR}/backends/cuda/runtime/offload/cold_q8.cpp)
   if(NOT MSVC)

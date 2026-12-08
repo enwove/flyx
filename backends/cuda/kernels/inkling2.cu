@@ -15,17 +15,27 @@
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/variants/prefill_shapes.h"
 #include "flyx/gemm_tables.inc"
 
 namespace flyx::cuda {
 
-int rel_flash_heads(int tuning, bool fp8, int nh, int nkv, int hd, int* rows) {
+int rel_flash_block(int tuning, bool fp8, int nh, int nkv, int hd, int* rows) {
   for (const tables::RelFlashRule& r : tables::kRelFlash)
     if (r.sku == tuning && r.fp8 == int(fp8) && r.nh == nh && r.nkv == nkv && r.hd == hd) {
       if (rows) *rows = r.rows;
       return r.heads;
     }
   return 0;
+}
+
+int rel_flash_block(const KernelOptions& o, bool fp8, int nh, int nkv, int hd, int d_rel, int rel_extent, int window,
+                    int pass_rows, int* rows) {
+  if (rel_flash_heads(o.tuning, nh, nkv, hd, fp8, d_rel, rel_extent, window, pass_rows)) {
+    if (rows) *rows = 64;
+    return 1;
+  }
+  return rel_flash_block(own_table(o), fp8, nh, nkv, hd, rows);
 }
 
 bool rel_far_pass(const Launch& L, int position, int rows, int rel_extent, int window) {
@@ -2713,10 +2723,11 @@ __global__ void __launch_bounds__(128 * HG)
 
     // FT (option attn_full_tiles): where every (row, key) pair of this warp's tile is in range and the bias applies to
     // all of them (from the staged rows) or to none, the logits below are computed without a branch per pair: the same
-    // operations on the same values, so the same bits, but the pairs' bias chains can interleave.
-    const int q_lo = base + wrow0, q_hi = q_lo + 15;
-    const bool full = FT && wrow0 + 15 < rows && k0 + KT - 1 <= q_lo && k0 + KT - 1 < kwin &&
-                      (window <= 0 || k0 >= q_hi - window + 1);
+    // operations on the same values, so the same bits, but the pairs' bias chains can interleave.  Only the pass's own
+    // rows have to be in range: a pass's last warp may hold rows past its end, whose values no one reads (their queries
+    // are zeros, their outputs are not written), and one branchy warp would hold its whole block at its pace.
+    const int q_lo = base + wrow0, q_hi = base + min(wrow0 + 15, rows - 1);
+    const bool full = FT && k0 + KT - 1 <= q_lo && k0 + KT - 1 < kwin && (window <= 0 || k0 >= q_hi - window + 1);
     const bool full_bias = full && use_rel && stage_rb && q_hi - k0 < rel_extent;
     const bool full_plain = full && (!use_rel || q_lo - (k0 + KT - 1) >= rel_extent);
 
@@ -2737,9 +2748,10 @@ __global__ void __launch_bounds__(128 * HG)
 
     const bool tile_has_rel =
         use_rel && (base + wrow0) < (k0 + KT - 1 + rel_extent) && (base + wrow0 + 15) >= k0;
-    const bool tile_full_causal =
-        (wrow0 + 15 < rows) && (k0 >= (window > 0 ? max(0, base + wrow0 + 15 - window + 1) : 0)) &&
-        (k0 + KT - 1 <= base + wrow0) && (k0 + KT <= kwin);
+    // every pair of the warp's own rows (FT: those of the pass alone, as above)
+    const bool tile_full_causal = (FT || wrow0 + 15 < rows) &&
+                                  (k0 >= (window > 0 ? max(0, q_hi - window + 1) : 0)) && (k0 + KT - 1 <= q_lo) &&
+                                  (k0 + KT <= kwin);
 
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
@@ -2776,7 +2788,9 @@ __global__ void __launch_bounds__(128 * HG)
             mx = fmaxf(mx, v);
           }
       } else {
-        float4 rq0, rq1, rq2, rq3;
+        // A pass's padding rows (row >= rows) have no query to load: their registers are zero and they take no bias
+        // (tile_full_causal holds for them too, so they reach the pair loop below).
+        float4 rq0 = make_float4(0.f, 0.f, 0.f, 0.f), rq1 = rq0, rq2 = rq0, rq3 = rq0;
         const float* rq_ptr = tile_has_rel ? &Rs[(warp * 16 + g + 8 * half) * rs_ld] : nullptr;
         if (tile_has_rel && rb_aligned16 && row < rows) {
           rq0 = *reinterpret_cast<const float4*>(rq_ptr);
@@ -2792,7 +2806,7 @@ __global__ void __launch_bounds__(128 * HG)
             float& v = s[j][2 * half + e];
             if (tile_full_causal || (row < rows && key >= row_first && key <= qpos && key < kwin)) {
               float rb = 0.f;
-              if (tile_has_rel) {
+              if (tile_has_rel && row < rows) {
                 const int dist = qpos - key;
                 if (dist >= 0 && dist < rel_extent) {
                   const float* br = rel_bias + size_t(dist) * d_rel;
@@ -5270,13 +5284,14 @@ bool launch_rel_flash(const float* q, const float* r, KvRef kv, const float* rel
                                            : Out{nullptr, nullptr, nullptr};
   if constexpr (HD == 128) {
     // Option attn_gqa_block: a KV head's query group in one block, 32 rows of each head, unless this GPU's table gives
-    // the shape another block ([[rel_flash]]: a head a block, or the group with 64 rows of each head, the wide
+    // the pass another block (rel_flash_block: a head a block, or the group with 64 rows of each head, the wide
     // kernel); 2: the wide kernel.  It runs where it can read its rows four values at a time (16-byte aligned
     // queries; with a bias d_rel 16 and aligned r_q and bias rows; a gate's rows by aligned pairs).
     int table_rows = 0;
-    const int table_heads = nkv > 0 && nh == 3 * nkv && opts(L).attn_gqa_block == 1
-                                ? rel_flash_heads(opts(L), FP8, nh, nkv, HD, &table_rows)
-                                : 0;
+    const int table_heads =
+        nkv > 0 && nh == 3 * nkv && opts(L).attn_gqa_block == 1
+            ? rel_flash_block(opts(L), FP8, nh, nkv, HD, d_rel, rel_extent, window, rows, &table_rows)
+            : 0;
     const bool rel = rel_bias && d_rel > 0 && rel_extent > 0;
     auto aligned = [](const void* p, uintptr_t bytes) { return (reinterpret_cast<uintptr_t>(p) & (bytes - 1)) == 0; };
     const bool wide_fits = aligned(q, 16) && (!rel || (d_rel == 16 && aligned(rel_bias, 16) && aligned(r, 16))) &&

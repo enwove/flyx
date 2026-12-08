@@ -384,6 +384,8 @@ void test_rmsnorm();
 void test_round_rows_bf16();
 void test_blocks();
 void test_q8_0_pass();
+void test_blocks_decode_once();
+void test_blocks_decode_once_pdl();
 void test_blocks_round_stacks();
 void test_blocks_round_glu();
 void test_blocks_round_side();
@@ -480,5 +482,6 @@ void test_moe_separate_gate_up();  // op_test_separate.cu
 void test_dspark();
 void test_gpt_oss();
 void test_gemma4();
+void test_prefill_shapes();  // op_test_prefill_shapes.cu
 
 }  // namespace flyx::optest

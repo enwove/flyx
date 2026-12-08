@@ -1746,8 +1746,9 @@ bool loop_up_fused(const LoopWeights& w, const float* ctrl_gate, const float* cu
 // projection and apply in a launch of its own (loop_ctrl_up_apply), each controller the bits of its own launches
 // (apply_loop_ctrl_down, then loop_ctrl_up_apply).  The planes lie in ctrl_cat and the scratch's bf16 rows
 // (loop_plane); the first controller's gate in ctrl_gate, the others' in ctrl_gf's second half, behind the rows the
-// first may write there.  False (nothing launched) where a controller does not take these kernels: the caller runs
-// each one's own launches.
+// first may write there.  False (nothing launched) where a controller does not take these kernels, or the GPU's
+// table names the configuration of a down projection's own GEMM (loop_ctrl_down_ruled): the caller runs each one's
+// own launches.
 struct LoopCtl {
   const LoopWeights* w;
   const float *cur, *msg;  // [rows][H]
@@ -1759,7 +1760,7 @@ struct LoopCtl {
 // Whether a controller takes the stacked kernels on a pass's own buffers (apply_loop_ctrls's conditions on it).
 bool loop_stack_takes(const LoopWeights& w, int rows, int H, int rank, const RowBufs& b, const Launch& L) {
   return opts(L).loop_ctrl_stack && opts(L).prefill_proj_fuse && H % 32 == 0 && 2 * rank <= H &&
-         can_bf16_presplit(w.down, rows, 2 * H, L) &&
+         !loop_ctrl_down_ruled(rank, rows, H, L) && can_bf16_presplit(w.down, rows, 2 * H, L) &&
          loop_up_fused(w, b.ctrl_gate, b.attn_in, b.loop_msg, b.ctrl_gf, rows, H, rank, true, L);
 }
 
