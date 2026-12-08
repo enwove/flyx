@@ -184,4 +184,63 @@ bool Engine::end_forced_shape(Session& s, bool inside_request) {
   return ok;
 }
 
+bool Engine::begin_planned_shape(Session& s, const plan::OffloadPlan& plan, flyx_plan** handle,
+                                  ShapeMoveReport* moved, std::string* err) {
+  auto locks = acquire_borrow_session_locks(true);
+  const auto executor = shape_executor();
+  ResidencyFacts facts;
+  if (!executor.residency_facts(&facts, err)) return false;
+  if (!facts.available || facts.current.size() != plan.layers.size() || planned_shape_owner_) {
+    *err = "the selected plan does not match the open model's residency";
+    return false;
+  }
+  if (!api_->request_boundary || api_->request_boundary(s.seq(), 2) != 0) {
+    *err = "the selected plan requires exclusive access to shared model weights";
+    return false;
+  }
+  ForcedShape shape;
+  shape.width = plan.rows_per_pass;
+  shape.order = plan.order;
+  shape.sub_rows = plan.sub_rows;
+  shape.decode = DecodeLayout::planner_choice;
+  for (const auto& layer : plan.layers) shape.layers.push_back({layer.dense_on_device, layer.resident_experts});
+  if (!executor.check(shape, facts, err) || !executor.apply_residency(shape.layers, moved, err)) return false;
+  if (!executor.lower_prefill(shape, true, handle, err)) {
+    ShapeMoveReport back;
+    std::string restoration;
+    if (moved->moved && !executor.apply_residency(facts.current, &back, &restoration)) {
+      *err += "; restoring the initial residency failed: " + restoration;
+      isolate_plan_residency(*err);
+    }
+    return false;
+  }
+  planned_shape_return_ = std::move(facts.current);
+  planned_shape_owner_ = &s;
+  return true;
+}
+
+bool Engine::end_planned_shape(Session& s, flyx_plan* handle, std::span<const plan::LayerPlan> decode_layers,
+                                ShapeMoveReport* moved, std::string* err) {
+  auto locks = acquire_borrow_session_locks(true);
+  if (planned_shape_owner_ != &s) return true;
+  if (s.seq() && api_->ready) {
+    while (api_->ready(s.seq()) == 0) os::sleep_us(50);
+  }
+  if (handle) api_->plan_free(handle);
+  std::vector<LayerShape> decode;
+  for (const auto& layer : decode_layers) decode.push_back({layer.dense_on_device, layer.resident_experts});
+  const auto& target = decode.empty() ? planned_shape_return_ : decode;
+  const bool restored = api_->request_boundary && api_->request_boundary(s.seq(), 2) == 0 &&
+      shape_executor().apply_residency(target, moved, err);
+  if (decode.empty() || !restored) {
+    planned_shape_return_.clear();
+    planned_shape_owner_ = nullptr;
+  }
+  if (!restored) {
+    if (err->empty()) *err = "the backend refused the residency barrier before decode";
+    isolate_plan_residency(*err);
+  }
+  return restored;
+}
+
 }  // namespace flyx

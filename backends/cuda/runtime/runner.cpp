@@ -3,10 +3,14 @@
 // snapshots in host memory.
 #include "backends/cuda/runtime/checked_size.h"
 #include <algorithm>
+#include <bit>
 #include <condition_variable>
 #include <cstddef>
 #include <cstring>
 #include <exception>
+#include <map>
+#include <stdexcept>
+#include <variant>
 #include <string>
 #include <thread>
 #include <utility>
@@ -18,9 +22,11 @@
 #include "backends/cuda/runtime/ple_io.h"
 #include "backends/cuda/runtime/strata_snapshot.h"
 #include "backends/cuda/runtime/window_ring.h"
+#include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "backends/cuda/runtime/offload/split_round.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/runtime/offload/layer_ring.h"
+#include "core/interfaces/startup_probe.h"
 #include "ops/vision/ref.h"
 
 namespace flyx::cuda {
@@ -274,7 +280,8 @@ void poll_event(cudaEvent_t e, double first_sleep_us) {
 void wait_round(flyx_seq* s, cudaEvent_t e) {
   const WaitMode w = s->m->opt.wait;
   const auto t0 = std::chrono::steady_clock::now();
-  if (w == WaitMode::spin || (w == WaitMode::automatic && s->round_wait_us < kSpinBelowUs))
+  if (w == WaitMode::spin ||
+      (w == WaitMode::automatic && (s->m->startup_cold_probes || s->round_wait_us < kSpinBelowUs)))
     CK(cudaEventSynchronize(e));
   else
     poll_event(e, std::min(0.75 * s->round_wait_us - 200.0, 4000.0));
@@ -787,6 +794,27 @@ int set_expert_residency(flyx_bmodel* m, int32_t experts_per_layer, flyx_residen
   *out = {};
   if (!m->offload) return 2;  // every expert resident: nothing mapped to move
   return guarded([&] { return m->offload->set_expert_residency(m, experts_per_layer, out); });
+}
+
+int set_expert_residency_layers(flyx_bmodel* m, const int32_t* experts_per_layer, uint32_t n_layers,
+                                flyx_residency_cost* out) {
+  if (!m || !out || (n_layers && !experts_per_layer))
+    return fail("set_expert_residency_layers: a null model, result or count array");
+  *out = {};
+  flyx_residency_abilities abilities{};
+  if (const int rc = residency_abilities(m, &abilities)) return rc;
+  if (!abilities.can_move_at_runtime[FLYX_WEIGHT_ROUTED_EXPERT]) return 2;
+  if (!n_layers) return 0;
+  if (n_layers + 2 != abilities.layer_count) return fail("set_expert_residency_layers: wrong target layer count");
+  std::vector<flyx_layer_residency> target(abilities.layer_count);
+  if (const int rc = layer_residency(m, nullptr, abilities.layer_count, target.data(), nullptr)) return rc;
+  for (uint32_t l = 0; l < n_layers; ++l) target[l + 1].resident_experts = experts_per_layer[l];
+  flyx_layer_residency_cost cost{};
+  if (const int rc = layer_residency(m, target.data(), abilities.layer_count, nullptr, &cost)) return rc;
+  out->bytes = cost.to_host[FLYX_WEIGHT_ROUTED_EXPERT].bytes + cost.to_device[FLYX_WEIGHT_ROUTED_EXPERT].bytes;
+  out->pages = uint32_t(out->bytes / vmm_granularity());
+  out->ms = cost.ms;
+  return 0;
 }
 
 int host_copy_rate(flyx_bmodel* m, double* bytes_per_ms) {
@@ -2228,6 +2256,13 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
     };
     const bool missing = it == s->graph.end();
     const auto capture_start = std::chrono::steady_clock::now();
+    auto record_capture_time = [&](auto start) {
+      p->m->graph_captures.fetch_add(1, std::memory_order_relaxed);
+      p->m->graph_capture_ns.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                   std::chrono::steady_clock::now() - start)
+                                                   .count()),
+                                      std::memory_order_relaxed);
+    };
     // A capture that found no room waits kGraphRecent rounds before the next: the graphs it would take
     // the place of are by then ones the session ran lately, or not.
     if (it == s->graph.end() && s->graphs && s->seq_no >= s->graph_retry && !s->m->allows_graphs() && !page_exact) {
@@ -2248,10 +2283,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
       } else {
         s->graphs = false;
       }
-      s->m->graph_captures.fetch_add(1, std::memory_order_relaxed);
-      s->m->graph_capture_ns.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                                   std::chrono::steady_clock::now() - capture_start).count()),
-                                      std::memory_order_relaxed);
+      record_capture_time(capture_start);
     }
     if (it == s->graph.end() && !page_exact && s->graphs && s->m->allows_graphs() && s->seq_no >= s->graph_retry) {
       cudaGraphExec_t exec = nullptr;
@@ -2311,12 +2343,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
           if (s->m->verbose) std::fprintf(stderr, "flyx-cuda: graph capture failed, running rounds eagerly\n");
         }
       }
-      auto* model = const_cast<flyx_bmodel*>(s->m);
-      model->graph_captures.fetch_add(1, std::memory_order_relaxed);
-      model->graph_capture_ns.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                                     std::chrono::steady_clock::now() - capture_started)
-                                                     .count()),
-                                        std::memory_order_relaxed);
+      record_capture_time(capture_started);
     }
     if (missing && it != s->graph.end() && s->hybrid_timing) {
       // The per-token hybrid prices its probes from zero by what their graph costs to capture.
@@ -2344,7 +2371,14 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
         it->second.split->launch(ps);
         copy_ring(s);
       } else {
-        CK(cudaGraphLaunch(it->second.exec, s->st));
+        if (s->startup_graph_submit_ms) {
+          const auto start = std::chrono::steady_clock::now();
+          CK(cudaGraphLaunch(it->second.exec, s->st));
+          *s->startup_graph_submit_ms = std::chrono::duration<double, std::milli>(
+              std::chrono::steady_clock::now() - start).count();
+        } else {
+          CK(cudaGraphLaunch(it->second.exec, s->st));
+        }
       }
       it->second.used = s->seq_no + 1;
       ++s->graph_stats.from_graph;
@@ -2371,6 +2405,291 @@ int launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   s->m->residency_barrier.store(nullptr);
   if (const int rc = validate_round(p, s, g)) return rc;
   return submit_round(p, s, g);
+}
+
+int startup_measure_pass_work(flyx_bmodel* m, const flyx_startup_stage_req& req, flyx_startup_stages_result& out,
+                              flyx_startup_clock_sample_fn record, void* clock_context) {
+  out = {};
+  return guarded([&] {
+    if (req.force_round == FLYX_STARTUP_PASS_PLACEMENT) {
+      if (req.block_index < 0 || size_t(req.block_index) >= m->blocks.size())
+        return fail("startup pass placement: missing embedding block");
+      const auto* embed = std::get_if<EmbedBlock>(&m->blocks[size_t(req.block_index)]);
+      if (!embed) return fail("startup pass placement: unexpected block kind");
+      m->startup_cold_probes = true;
+      out.ok = 1;
+      out.block_min_ms = embed->host ? 0 : 1;
+      out.block_max_ms = 1;
+      return 0;
+    }
+    if (req.force_round == FLYX_STARTUP_WIDTH_ROOM) {
+      m->startup_cold_probes = true;
+      const auto [required, available] = startup_prefill_room(m, req.rows);
+      // WIDTH_ROOM returns byte counts in the storage the timing fields use.
+      out.block_min_ms = std::bit_cast<double>(required);
+      out.block_max_ms = std::bit_cast<double>(available);
+      out.ok = 1;
+      return 0;
+    }
+    if (req.force_round == FLYX_STARTUP_ROW_BUFFERS) {
+      if (req.rows <= 0 || req.rows > m->prefill_launch_rows) return fail("startup row buffers: illegal width");
+      using Clock = std::chrono::steady_clock;
+      auto elapsed = [](Clock::time_point start) {
+        return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+      };
+      size_t free_before = 0, free_after = 0, total = 0;
+      CK(cudaMemGetInfo(&free_before, &total));
+      std::snprintf(out.stages[0].stage_id, sizeof(out.stages[0].stage_id), "row_buffer_alloc_ms");
+      std::snprintf(out.stages[1].stage_id, sizeof(out.stages[1].stage_id), "row_buffer_free_ms");
+      const int repeats = std::max(3, req.repeats);
+      for (int rep = 0; rep < repeats; ++rep) {
+        flyx_plan probe{};
+        const auto start = Clock::now();
+        const int rc = alloc_prefill_buffers(m, &probe, req.rows);
+        if (rc != 0) {
+          out.vram_skipped = rc == FLYX_ERR_OOM;
+          return rc;
+        }
+        const double alloc_ms = elapsed(start);
+        const auto allocated = Clock::now();
+        free_prefill_buffers(m, &probe);
+        const double free_ms = elapsed(allocated);
+        const double times[] = {alloc_ms, free_ms};
+        for (size_t i = 0; i < std::size(times); ++i) {
+          auto& stage = out.stages[i];
+          stage.min_ms = rep == 0 ? times[i] : std::min(stage.min_ms, times[i]);
+          stage.max_ms = std::max(stage.max_ms, times[i]);
+          ++stage.sample_count;
+        }
+      }
+      CK(cudaMemGetInfo(&free_after, &total));
+      out.sum_min_ms = std::bit_cast<double>(uint64_t(free_before));
+      out.sum_max_ms = std::bit_cast<double>(uint64_t(free_after));
+      out.ok = 1;
+      out.n_stages = 2;
+      out.sample_count = repeats;
+      return 0;
+    }
+    m->startup_cold_probes = true;
+    const auto read_clocks = [&] { return record ? device_clocks() : flyx_startup_gpu_clocks{-1, -1}; };
+    const auto record_clocks = [&](const char* stage, double ms, flyx_startup_gpu_clocks before,
+                                   flyx_startup_gpu_clocks after) {
+      if (!record) return;
+      flyx_startup_clock_sample sample{before, after, ms, ms, {}, 1};
+      std::snprintf(sample.stage_id, sizeof(sample.stage_id), "%s", stage);
+      record(clock_context, &sample);
+    };
+    const int repeats = std::max(3, req.repeats);
+    const bool dispatch = req.force_round == FLYX_STARTUP_ROUND_DISPATCH;
+    const bool full_graph = req.force_round == interfaces::startup_decode_graph;
+    if (full_graph && (req.rows != 1 || req.context_pos < 0 ||
+                       req.context_pos > INT32_MAX - FLYX_MAX_ROWS || !m->allows_graphs() || m->offload ||
+                       m->has_certified_head))
+      return fail("startup decode graph: requires a resident plain graph");
+    const bool round = dispatch || full_graph || req.force_round == FLYX_STARTUP_ROUND_TAIL ||
+                       (req.force_round == FLYX_STARTUP_PASS_EMBED && req.context_pos != 0);
+    const int cap = full_graph ? req.context_pos + FLYX_MAX_ROWS
+                               : std::max(round ? req.rows + FLYX_MAX_ROWS : FLYX_MAX_ROWS, repeats + 64);
+    flyx_seq* raw = nullptr;
+    if (const int rc = seq_new(m, cap, &raw); rc != 0) return rc;
+    std::unique_ptr<flyx_seq, decltype(&seq_free)> seq(raw, seq_free);
+    flyx_seq* s = seq.get();
+    flyx_gen_params sample{};
+    auto add_sample = [&](int i, const char* id, double ms, int rep) {
+      auto& dst = out.stages[i];
+      if (rep == 0) {
+        std::snprintf(dst.stage_id, sizeof(dst.stage_id), "%s", id);
+        dst.min_ms = dst.max_ms = ms;
+      } else {
+        dst.min_ms = std::min(dst.min_ms, ms);
+        dst.max_ms = std::max(dst.max_ms, ms);
+      }
+      ++dst.sample_count;
+      out.n_stages = std::max(out.n_stages, i + 1);
+    };
+    if (dispatch || full_graph) {
+      // Startup owns the model while this private sequence captures. Its
+      // captures should not appear in the serving counters.
+      struct CaptureCounters {
+        explicit CaptureCounters(flyx_bmodel& m)
+            : model(m), count(m.graph_captures.load(std::memory_order_relaxed)),
+              ns(m.graph_capture_ns.load(std::memory_order_relaxed)) {}
+        flyx_bmodel& model;
+        uint64_t count;
+        uint64_t ns;
+        ~CaptureCounters() {
+          model.graph_captures.store(count, std::memory_order_relaxed);
+          model.graph_capture_ns.store(ns, std::memory_order_relaxed);
+        }
+      };
+      const CaptureCounters captures_before(*m);
+      flyx_plan* plain = nullptr;
+      {
+        std::lock_guard lock(m->graph_mu);
+        for (const auto& [p, graphs] : m->round_graphs) {
+          if (p && p->phase == FLYX_PHASE_ROUND && p->width == 0 && !p->tree) {
+            plain = const_cast<flyx_plan*>(p);
+            break;
+          }
+        }
+      }
+      if (!plain) return fail("startup pass probe: no plain round plan");
+      using Clock = std::chrono::steady_clock;
+      struct ReplayEvents {
+        cudaEvent_t begin = nullptr, end = nullptr;
+        ~ReplayEvents() {
+          if (begin) cudaEventDestroy(begin);
+          if (end) cudaEventDestroy(end);
+        }
+      };
+      ReplayEvents replay;
+      if (full_graph) {
+        CK(create_event_flags(&replay.begin, cudaEventDefault));
+        CK(create_event_flags(&replay.end, cudaEventDefault));
+      }
+      const auto warm_end = Clock::now() + std::chrono::milliseconds(200);
+      for (int i = -32; i < repeats; ++i) {
+        flyx_round_result token{};
+        if (full_graph) {
+          // The private sequence supplies initialized KV at the requested span.
+          // Reset the anchor outside the measured interval. Events bracket
+          // the real graph launch and ring publication without timing how
+          // long the operating system takes to reschedule a waiting host.
+          set_params(s, req.context_pos, 0, s->round);
+          CK(cudaStreamSynchronize(s->st));
+          const uint64_t captures = s->graph_stats.captured;
+          const uint64_t uncaptured = s->graph_stats.without_graph;
+          const auto before = i >= 0 ? read_clocks() : flyx_startup_gpu_clocks{-1, -1};
+          if (i >= 0) CK(cudaEventRecord(replay.begin, s->st));
+          if (const int status = launch(plain, s, &sample); status != 0) return status;
+          if (i >= 0) {
+            CK(cudaEventRecord(replay.end, s->st));
+            CK(cudaEventSynchronize(replay.end));
+          }
+          const auto read_begin = Clock::now();
+          if (const int status = read_result(s, &token); status != 0) return status;
+          const double read_ms = std::chrono::duration<double, std::milli>(Clock::now() - read_begin).count();
+          if (s->graph_stats.without_graph != uncaptured || token.n_tokens != 1)
+            return fail("startup decode graph: plain round did not replay");
+          if (i < 0) {
+            if (Clock::now() >= warm_end) i = -1;
+            continue;
+          }
+          if (s->graph_stats.captured != captures)
+            return fail("startup decode graph: capture entered measured replay");
+          float replay_ms = 0;
+          CK(cudaEventElapsedTime(&replay_ms, replay.begin, replay.end));
+          add_sample(0, "decode_graph", replay_ms + read_ms, i);
+          record_clocks("decode_graph", replay_ms + read_ms, before, read_clocks());
+          continue;
+        }
+        double submit_ms = -1;
+        const uint64_t cap_before = m->graph_captures.load(std::memory_order_relaxed);
+        const uint64_t ns_before = m->graph_capture_ns.load(std::memory_order_relaxed);
+        const auto before = i >= 0 ? read_clocks() : flyx_startup_gpu_clocks{-1, -1};
+        s->startup_graph_submit_ms = &submit_ms;
+        const int rc = launch(plain, s, &sample);
+        s->startup_graph_submit_ms = nullptr;
+        const uint64_t cap_delta = m->graph_captures.load(std::memory_order_relaxed) - cap_before;
+        const uint64_t ns_delta = m->graph_capture_ns.load(std::memory_order_relaxed) - ns_before;
+        if (cap_delta > 0) m->graph_captures.fetch_sub(cap_delta, std::memory_order_relaxed);
+        if (ns_delta > 0) m->graph_capture_ns.fetch_sub(ns_delta, std::memory_order_relaxed);
+        if (rc != 0) return rc;
+        if (submit_ms < 0) return fail("startup pass probe: plain round graph did not replay");
+        if (i < 0) {
+          if (const int status = read_result(s, &token); status != 0) return status;
+          if (Clock::now() >= warm_end) i = -1;
+          continue;
+        }
+        // The kernels finish outside the host timing interval. Time the actual
+        // result read on its completed event, including synchronization and publication to the caller.
+        CK(cudaEventSynchronize(s->ev[s->seq_no % kRing]));
+        const auto begin = Clock::now();
+        if (const int status = read_result(s, &token); status != 0) return status;
+        const double read_ms = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+        add_sample(0, "dispatch", submit_ms + read_ms, i);
+        record_clocks("dispatch", submit_ms + read_ms, before, read_clocks());
+      }
+    } else {
+      if (req.block_index < 0 || size_t(req.block_index) >= m->blocks.size() || req.rows <= 0)
+        return fail("startup pass probe: invalid block or rows");
+      const Block& block = m->blocks[size_t(req.block_index)];
+      const bool embed = req.force_round == FLYX_STARTUP_PASS_EMBED;
+      if (embed ? !std::holds_alternative<EmbedBlock>(block) : !std::holds_alternative<HeadBlock>(block))
+        return fail("startup pass probe: unexpected block kind");
+      RowBufs prefill_rows{};
+      RowBufs wide_round_rows{};
+      if (req.rows > 1 && (round || !embed)) wide_round_rows = alloc_probe_round_rows(m, req.rows, s);
+      if (embed && !round) {
+        // A standalone embedding reads tokens and writes residual rows. It
+        // needs no layer scratch or changes to the serving prefill workspace.
+        prefill_rows.tokens = s->alloc<int>(size_t(req.rows));
+        prefill_rows.x = s->alloc<float>(size_t(req.rows) * m->hidden);
+        prefill_rows.h = s->alloc<float>(size_t(req.rows) * m->hidden);
+        const auto& emb = std::get<EmbedBlock>(block);
+        std::vector<int> tokens(size_t(req.rows));
+        for (int r = 0; r < req.rows; ++r) tokens[size_t(r)] = r % emb.vocab;
+        CK(cudaMemcpyAsync(prefill_rows.tokens, tokens.data(), tokens.size() * sizeof(int),
+                           cudaMemcpyHostToDevice, s->st));
+        CK(cudaStreamSynchronize(s->st));
+      }
+      flyx_plan plan{};
+      plan.m = m;
+      plan.phase = round ? FLYX_PHASE_ROUND : FLYX_PHASE_PREFILL;
+      plan.width = round ? req.rows - 1 : 0;
+      const bool last_only = !round && req.rows == 1;
+      Pass pass{&plan, s, req.rows, round, last_only, !embed && certified(s, &sample)};
+      RowBufs* buffers = embed && !round ? &prefill_rows : (req.rows > 1 ? &wide_round_rows : nullptr);
+      pass.v = rows_of(s, buffers);
+      pass.v.L.round_rows = round;
+      const bool host_embed = embed && std::get<EmbedBlock>(block).host;
+      set_gen(s, &sample);
+      struct Markers {
+        std::array<cudaEvent_t, 7> events{};
+        std::array<const char*, 7> names{};
+        size_t used = 0;
+        ~Markers() { for (auto e : events) if (e) cudaEventDestroy(e); }
+        static void mark(void* ctx, const char* name, cudaStream_t st) {
+          auto& self = *static_cast<Markers*>(ctx);
+          self.names.at(self.used) = name;
+          CK(cudaEventRecord(self.events.at(self.used++), st));
+        }
+      } markers;
+      for (auto& event : markers.events) CK(create_event_flags(&event, cudaEventDefault));
+      pass.stage_probe = {&Markers::mark, &markers};
+      const auto mark = [&](const char* name) { probe_stage(pass, name, s->st); };
+      const auto run = [&] {
+        if (embed) mark(host_embed ? "embed_host" : "embed_device");
+        run_node(pass, {FLYX_NODE_RUN, req.block_index, last_only ? 1 : 0, 0}, &block);
+        if (!embed) {
+          mark(round ? "accept" : "prefill_finish");
+          if (round) run_node(pass, {FLYX_NODE_ACCEPT, -1, 0, 0}, nullptr);
+          else prefill_done(s->P, req.rows, pass.v.b.choice, 1, s->ring_dev, s->G, s->reply, s->st);
+          mark("ring_publish");
+          copy_ring(s, round);
+        }
+        mark("end");
+      };
+      for (int rep = -1; rep < repeats; ++rep) {
+        markers.used = 0;
+        set_params(s, 0, 0, 0);
+        const auto before = rep >= 0 ? read_clocks() : flyx_startup_gpu_clocks{-1, -1};
+        run();
+        CK(cudaEventSynchronize(markers.events[markers.used - 1]));
+        if (rep < 0) continue;
+        const auto after = read_clocks();
+        for (size_t j = 1; j < markers.used; ++j) {
+          float ms = 0;
+          CK(cudaEventElapsedTime(&ms, markers.events[j - 1], markers.events[j]));
+          add_sample(int(j - 1), markers.names[j - 1], ms, rep);
+          record_clocks(markers.names[j - 1], ms, before, after);
+        }
+      }
+    }
+    out.sample_count = repeats;
+    out.ok = 1;
+    return 0;
+  });
 }
 
 // ---- rounds of several sequences ---------------------------------------------------------------------

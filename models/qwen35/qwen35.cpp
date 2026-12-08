@@ -17,10 +17,12 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <mutex>
 #include <stdexcept>
 
 #include "models/drafters/registry.h"
 #include "models/gguf.h"
+#include "models/layer_work.h"
 #include "models/vision/qwen3vl.h"
 
 namespace flyx::models::qwen35 {
@@ -193,6 +195,8 @@ class Qwen35 final : public Model {
   bool build(const ModelFile& file, const ModelOptions& o, std::string* err);
   std::vector<flyx_node> prefill_program() const override;
   std::vector<flyx_node> round_program(int width, int d, bool given) const override;
+  interfaces::LayerWork layer_work(const interfaces::LayerWorkInput& in) const override;
+  interfaces::ModelPassLayers pass_layers() const override;
 
  private:
   int attention(const std::string& p, const Config& c, bool draft);
@@ -201,6 +205,7 @@ class Qwen35 final : public Model {
   void build_vision(const ModelFile& file, const Config& c);
   void add_layers(std::vector<flyx_node>* p) const;
   void add_contexts(std::vector<flyx_node>* p) const;  // every drafter takes the pass's rows
+  void classify_weight_storage() const;
 
   // The file's name for a tensor, and the offset of its (offset + w) norms.
   std::string n(const std::string& name) const { return gguf_ ? gguf_name(name, layers_, mtp_companion_) : name; }
@@ -212,6 +217,17 @@ class Qwen35 final : public Model {
   int layers_ = 0;
   int embed_ = -1, head_ = -1;
   std::vector<int> mixer_, mlp_;
+  mutable std::once_flag weight_storage_once_;
+  struct StageStorageReps {
+    int full = -1;
+    int qkv = -1;
+    int out = -1;
+    int attn_gpu = -1;
+    int gdn_conv = -1;
+    int gdn_recur = -1;
+    int gdn_round = -1;
+  };
+  mutable std::vector<StageStorageReps> weight_storage_reps_;
   drafters::DrafterRegistry drafters_reg_;
 };
 
@@ -387,6 +403,110 @@ bool Qwen35::build(const ModelFile& file, const ModelOptions& o, std::string* er
   return true;
 }
 
+void Qwen35::classify_weight_storage() const {
+  const auto& d = desc();
+  // Compare the ordered descriptor fields, never a sum of bytes or a hash.
+  auto storage = [&](std::initializer_list<int> weights, std::span<const flyx_lora> adapters) {
+    std::vector<uint64_t> key;
+    auto tensor = [&](const flyx_tensor_view* t) {
+      key.push_back(t ? uint64_t(t->dtype) + 1 : 0);
+      if (!t) return;
+      key.push_back(t->nbytes);
+      key.push_back(uint64_t(t->ndim));
+      for (int i = 0; i < t->ndim; ++i) key.push_back(uint64_t(t->shape[i]));
+    };
+    auto weight = [&](int wi) {
+      if (wi < 0) {
+        key.push_back(0);
+        return;
+      }
+      const auto& w = d.weights[wi];
+      key.push_back(uint64_t(w.activations) + 1);
+      tensor(w.t);
+      tensor(w.scale);
+      tensor(w.scale2);
+    };
+    for (int wi : weights) weight(wi);
+    for (const auto& adapter : adapters) {
+      key.push_back(uint64_t(adapter.rank));
+      if (adapter.rank > 0) {
+        weight(adapter.a);
+        weight(adapter.b);
+      }
+    }
+    return key;
+  };
+  struct Representative {
+    int block;
+    std::vector<uint64_t> storage;
+  };
+  weight_storage_reps_.assign(size_t(d.n_blocks), StageStorageReps{});
+  auto classify_into = [&](std::vector<Representative>& classes, int bi, std::vector<uint64_t> key) -> int {
+    const auto same = std::find_if(classes.begin(), classes.end(), [&](const auto& c) {
+      return d.blocks[c.block].kind == d.blocks[bi].kind && c.storage == key;
+    });
+    if (same == classes.end()) {
+      classes.push_back({bi, std::move(key)});
+      return bi;
+    }
+    return same->block;
+  };
+  // Classify each stage by ONLY the weight tensors that stage actually reads:
+  // attn_gpu reads only KV (+ optional sinks), gdn_conv/recur/round read only their
+  // FP32 state/conv tensors, qkv and out projections read their own weights, and MLP
+  // reads norm/gate/up/down. Secondary stages prefer already-chosen qkv representatives
+  // so startup probes the minimal covering set of real blocks with 100% exact tensor dtypes.
+  std::vector<Representative> full_classes, qkv_classes, out_classes, attn_gpu_classes;
+  std::vector<Representative> gdn_conv_classes, gdn_recur_classes, gdn_round_classes, mlp_classes;
+  std::vector<bool> chosen_qkv(size_t(d.n_blocks), false);
+  for (int bi : mixer_) {
+    const auto& b = d.blocks[bi];
+    auto& reps = weight_storage_reps_[size_t(bi)];
+    if (b.kind == FLYX_BLOCK_GDN) {
+      const auto& g = b.gdn;
+      reps.full = classify_into(full_classes, bi,
+                                storage({g.norm.w, g.qkv, g.z, g.b, g.a, g.out, g.conv_w, g.A_log, g.dt_bias,
+                                         g.out_norm.w}, g.lora));
+      reps.qkv = classify_into(qkv_classes, bi, storage({g.norm.w, g.qkv, g.z, g.b, g.a}, g.lora));
+      if (reps.qkv == bi) chosen_qkv[size_t(bi)] = true;
+      reps.gdn_conv = classify_into(gdn_conv_classes, bi, storage({g.conv_w}, {}));
+      reps.gdn_recur = classify_into(gdn_recur_classes, bi, storage({g.A_log, g.dt_bias, g.out_norm.w}, {}));
+      reps.gdn_round = classify_into(gdn_round_classes, bi,
+                                     storage({g.conv_w, g.A_log, g.dt_bias, g.out_norm.w}, {}));
+    } else {
+      const auto& a = b.attn;
+      reps.full = classify_into(full_classes, bi,
+                                storage({a.norm.w, a.q, a.k, a.v, a.o, a.q_norm.w, a.k_norm.w, a.q_b, a.k_b, a.v_b,
+                                         a.o_b, a.sinks}, a.lora));
+      reps.qkv = classify_into(qkv_classes, bi,
+                               storage({a.norm.w, a.q, a.k, a.v, a.q_norm.w, a.k_norm.w, a.q_b, a.k_b, a.v_b}, a.lora));
+      if (reps.qkv == bi) chosen_qkv[size_t(bi)] = true;
+      reps.attn_gpu = classify_into(attn_gpu_classes, bi, storage({a.sinks}, {}));
+    }
+  }
+  // Seed output-projection classes from already-selected qkv representative blocks first,
+  // then assign all remaining mixer blocks to minimize the union of probed blocks.
+  for (int pass = 0; pass < 2; ++pass) {
+    for (int bi : mixer_) {
+      if ((pass == 0) != chosen_qkv[size_t(bi)]) continue;
+      const auto& b = d.blocks[bi];
+      auto& reps = weight_storage_reps_[size_t(bi)];
+      if (b.kind == FLYX_BLOCK_GDN) {
+        const auto& g = b.gdn;
+        reps.out = classify_into(out_classes, bi, storage({g.out}, g.lora));
+      } else {
+        const auto& a = b.attn;
+        reps.out = classify_into(out_classes, bi, storage({a.o, a.o_b}, a.lora));
+      }
+    }
+  }
+  for (int bi : mlp_) {
+    const auto& f = d.blocks[bi].mlp;
+    weight_storage_reps_[size_t(bi)].full =
+        classify_into(mlp_classes, bi, storage({f.norm.w, f.gate, f.up, f.down}, f.lora));
+  }
+}
+
 void Qwen35::add_layers(std::vector<flyx_node>* p) const {
   for (size_t i = 0; i < mixer_.size(); ++i) {
     p->push_back({FLYX_NODE_RUN, mixer_[i], 0, 0});
@@ -417,6 +537,124 @@ std::vector<flyx_node> Qwen35::round_program(int width, int d, bool given) const
   p.push_back({FLYX_NODE_COMMIT, -1, 0, 0});
   add_contexts(&p);
   return p;
+}
+
+interfaces::ModelPassLayers Qwen35::pass_layers() const {
+  const auto& d = desc();
+  const auto& embed = d.blocks[embed_].embed;
+  const auto& head = d.blocks[head_].head;
+  return {embed_, head_, d.weights[embed.table].t->nbytes, d.weights[head.w].t->nbytes, head.w == embed.table};
+}
+
+interfaces::LayerWork Qwen35::layer_work(const interfaces::LayerWorkInput& in) const {
+  if (in.kind != interfaces::LayerKind::transformer) return build_pass_layer_work(in, desc(), embed_, head_);
+  interfaces::LayerWork out;
+  out.layer_index = in.layer_index;
+  out.rows = in.shape.rows;
+  out.context_pos = in.shape.context_pos;
+  if (in.layer_index < 0 || size_t(in.layer_index) >= mixer_.size() ||
+      size_t(in.layer_index) >= mlp_.size()) {
+    out.valid = false;
+    out.error = "layer " + std::to_string(in.layer_index) + " out of range";
+    return out;
+  }
+  const flyx_block& mixer = desc().blocks[mixer_[size_t(in.layer_index)]];
+  const flyx_block& ffn = desc().blocks[mlp_[size_t(in.layer_index)]];
+  auto weight_bytes = [&](int w) -> double {
+    if (w < 0 || w >= desc().n_weights || !desc().weights[w].t) return -1.0;
+    return double(desc().weights[w].t->nbytes);
+  };
+  auto sum = [&](std::initializer_list<int> ws) -> double {
+    double t = 0.0;
+    for (int w : ws) {
+      const double b = weight_bytes(w);
+      if (b < 0.0) return -1.0;
+      t += b;
+    }
+    return t;
+  };
+  interfaces::LayerDims dims;
+  if (mixer.kind == FLYX_BLOCK_GDN) {
+    const flyx_gdn_block& g = mixer.gdn;
+    dims.hidden = g.hidden;
+    dims.recurrent = true;
+    dims.n_heads = 1;
+    dims.n_kv = 1;
+    dims.head_dim = g.dv;
+    dims.gdn_nk = g.nk;
+    dims.gdn_nv = g.nv;
+    dims.gdn_dk = g.dk;
+    dims.gdn_dv = g.dv;
+    dims.gdn_conv = g.conv;
+    dims.gdn_proj_bytes = sum({g.qkv, g.z, g.b, g.a, g.norm.w});
+    dims.gdn_conv_bytes = sum({g.conv_w});
+    dims.gdn_out_bytes = sum({g.out, g.out_norm.w});
+    if (dims.gdn_proj_bytes < 0.0 || dims.gdn_conv_bytes < 0.0 || dims.gdn_out_bytes < 0.0) {
+      out.valid = false;
+      out.error = "layer " + std::to_string(in.layer_index) + " has unresolved GDN weights";
+      return out;
+    }
+  } else if (mixer.kind == FLYX_BLOCK_ATTN) {
+    const flyx_attn_block& a = mixer.attn;
+    dims.hidden = a.hidden;
+    dims.recurrent = false;
+    dims.n_heads = a.n_heads;
+    dims.n_kv = a.n_kv;
+    dims.head_dim = a.head_dim;
+    dims.sliding_window = a.window;
+    dims.attn_gate = a.gate;
+    dims.attn_qkv_bytes = sum({a.q, a.k, a.v});
+    dims.attn_o_bytes = sum({a.o});
+    if (dims.attn_qkv_bytes < 0.0 || dims.attn_o_bytes < 0.0) {
+      out.valid = false;
+      out.error = "layer " + std::to_string(in.layer_index) + " has unresolved ATTN weights";
+      return out;
+    }
+  } else {
+    out.valid = false;
+    out.error = "layer " + std::to_string(in.layer_index) + " has unsupported mixer kind";
+    return out;
+  }
+  if (ffn.kind == FLYX_BLOCK_MLP) {
+    const flyx_mlp_block& f = ffn.mlp;
+    dims.inter = f.inter;
+    dims.n_experts = 0;
+    dims.dense_ffn_bytes = sum({f.gate, f.up, f.down});
+    if (dims.dense_ffn_bytes < 0.0) {
+      out.valid = false;
+      out.error = "layer " + std::to_string(in.layer_index) + " has unresolved MLP weights";
+      return out;
+    }
+  } else {
+    out.valid = false;
+    out.error = "layer " + std::to_string(in.layer_index) + " has unsupported FFN kind";
+    return out;
+  }
+  out = build_layer_work(in, dims);
+  std::call_once(weight_storage_once_, [this] { classify_weight_storage(); });
+  for (auto& stage : out.stages) {
+    if (stage.stage_id == "ffn") {
+      stage.dims.weight_storage_block = weight_storage_reps_[size_t(mlp_[size_t(in.layer_index)])].full;
+    } else {
+      const auto& reps = weight_storage_reps_[size_t(mixer_[size_t(in.layer_index)])];
+      if (stage.stage_id == "attn_qkv" || stage.stage_id == "gdn_qkv") {
+        stage.dims.weight_storage_block = reps.qkv;
+      } else if (stage.stage_id == "attn_o" || stage.stage_id == "gdn_o") {
+        stage.dims.weight_storage_block = reps.out;
+      } else if (stage.stage_id == "attn_gpu") {
+        stage.dims.weight_storage_block = reps.attn_gpu;
+      } else if (stage.stage_id == "gdn_conv") {
+        stage.dims.weight_storage_block = reps.gdn_conv;
+      } else if (stage.stage_id == "gdn_recur") {
+        stage.dims.weight_storage_block = reps.gdn_recur;
+      } else if (stage.stage_id == "gdn_round") {
+        stage.dims.weight_storage_block = reps.gdn_round;
+      } else {
+        stage.dims.weight_storage_block = reps.full;
+      }
+    }
+  }
+  return out;
 }
 
 }  // namespace

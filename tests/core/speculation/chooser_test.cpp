@@ -8,6 +8,7 @@
 // it pays, left where it does not, probed again, at the costs of the context.
 // No model.
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -1306,6 +1307,132 @@ int main() {
     const int pays = run(3, 3, 28.0, 400, 300, &late);
     check(pays == 400, "adaptive rounds of 4 tokens in 28 ms (priced at 22.8): the adaptive round every round (" +
                            std::to_string(pays) + " of 400)");
+  }
+
+  // BatchCostModel wired to tableless fused_decode PlanTable keyed directly on std::span<const RequestShape> + PickScratch + strict refusal:
+  {
+    plan::SpeedTable speed;
+    {
+      plan::MeasurementSeries qkv;
+      qkv.varies = plan::MeasurementSeries::Varies::rows;
+      qkv.batch = plan::BatchKind::fused_decode;
+      qkv.phase = plan::WorkPhase::prefill;
+      qkv.precision = FLYX_DT_BF16;
+      qkv.device = interfaces::WorkStage::Device::gpu;
+      qkv.kernel = "cuda_attn_qkv";
+      qkv.dims = {128, 2, 1, 8, 128, 0, 0, 0, 0, 0, 0};
+      for (int r : {1, 2, 3, 4, 5, 6, 7, 8, 16}) {
+        qkv.points.push_back({r, 0, 0, double(r) * 100.0, 0.2 * r, 0.2 * r, 3});
+      }
+      std::string d;
+      plan::insert_measurement_series(speed, qkv, &d);
+
+      plan::MeasurementSeries att;
+      att.varies = plan::MeasurementSeries::Varies::context_length;
+      att.batch = plan::BatchKind::fused_decode;
+      att.phase = plan::WorkPhase::prefill;
+      att.precision = FLYX_DT_BF16;
+      att.device = interfaces::WorkStage::Device::gpu;
+      att.kernel = "cuda_attn_gpu";
+      att.dims = qkv.dims;
+      for (int r = 1; r <= 8; ++r) {
+        plan::MeasurementSeries m = att;
+        m.fixed_rows = r;
+        for (int c : {0, 100, 1000, 4096}) {
+          const double w = double(r) * double(c) + double(r) * double(r + 1) / 2.0;
+          m.points.push_back({r, c, c, std::max(1.0, w), 0.001 * w + 0.5, 0.001 * w + 0.5, 3});
+        }
+        plan::insert_measurement_series(speed, m, &d);
+      }
+      speed.residency_series.push_back(
+          {plan::ResidencySeries::Direction::shrink, {{1024.0, 1.0, 1.0, 3}, {4096.0, 2.0, 2.0, 3}}});
+      speed.residency_series.push_back(
+          {plan::ResidencySeries::Direction::grow, {{1024.0, 1.0, 1.0, 3}, {4096.0, 2.0, 2.0, 3}}});
+      speed.graph_capture_ms = {1.0, plan::TimeCountedBy::measurement, 3};
+    }
+
+    plan::BakedState baked;
+    baked.shared_row_buffers = 8;
+    baked.split_rules.max_rows = 8;
+    baked.residency = {plan::LayerResidency{true, 0, 4096}};
+    baked.layer_static = {plan::LayerStatic{0, 0, 128.0, 0, false, false, false}};
+    baked.session_kv_layouts = {{4096}, {4096}};
+    std::vector<plan::OffloadPlan> cands;
+    for (int w = 1; w <= 8; ++w) {
+      cands.push_back(plan::make_uniform_plan(1, true, 0, w, interfaces::ColdExpertPath::gpu_reads_ram,
+                                              interfaces::PrefillOrder::pass_by_pass, false));
+    }
+    baked.cached_graph_plans = cands;
+
+    auto work_fn = [](int, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+      interfaces::LayerWork out;
+      out.valid = true;
+      interfaces::WorkStage s1;
+      s1.stage_id = "attn_qkv";
+      s1.kernel = "cuda_attn_qkv";
+      s1.device = interfaces::WorkStage::Device::gpu;
+      s1.precision = FLYX_DT_BF16;
+      s1.dims = {128, 2, 1, 8, 128, 0, 0, 0, 0, 0, 0};
+      s1.bytes = double(in.shape.rows) * 128.0;
+      s1.flops = double(in.shape.rows) * 100.0;
+      out.stages.push_back(std::move(s1));
+
+      interfaces::WorkStage s2;
+      s2.stage_id = "attn_gpu";
+      s2.kernel = "cuda_attn_gpu";
+      s2.device = interfaces::WorkStage::Device::gpu;
+      s2.precision = FLYX_DT_BF16;
+      s2.dims = {128, 2, 1, 8, 128, 0, 0, 0, 0, 0, 0};
+      s2.bytes = double(in.shape.rows) * 128.0;
+      double aw = 0.0;
+      if (in.shape.fused_request_count > 0) {
+        for (int i = 0; i < in.shape.fused_request_count; ++i) {
+          const auto& rq = in.shape.fused_requests[size_t(i)];
+          aw += double(rq.rows) * double(rq.context_pos) + double(rq.rows) * double(rq.rows + 1) / 2.0;
+        }
+      } else {
+        aw = double(in.shape.rows) * double(in.shape.context_pos) +
+             double(in.shape.rows) * double(in.shape.rows + 1) / 2.0;
+      }
+      s2.flops = aw;
+      s2.depends_on.push_back(0);
+      out.stages.push_back(std::move(s2));
+      return out;
+    };
+
+    plan::TimeSource time(speed, plan::BatchKind::fused_decode);
+    plan::PassPricer pricer(baked, speed, plan::BatchKind::fused_decode, plan::LayerWorkFn(work_fn), 1);
+    plan::MoveCost moves(time);
+    plan::PlanDomain domain{plan::BatchKind::fused_decode, 8, 4096};
+    std::string missing;
+    auto ftbl_opt = plan::PlanPrices::build(domain, cands, pricer, moves, plan::choose, &missing, "chooser-fused");
+    check(ftbl_opt.has_value() && ftbl_opt->valid, "fused PlanPrices builds (" + missing + ")");
+    auto ftbl = std::make_shared<plan::PlanPrices>(std::move(*ftbl_opt));
+
+    BatchCostModel fused_cost;
+    fused_cost.attach_fused_plan_prices(ftbl);
+    plan::PickScratch scratch;
+    plan::NoPlanReason refusal = plan::NoPlanReason::none;
+
+    std::vector<RoundCandidate> s1 = {
+        {{false, 0, 3, 0}, 3.0, 18.0, true, true, 100, 0},
+        {{false, 1, 1, 0}, 1.8, 12.0, true, false, 100, 0},
+    };
+    std::vector<RoundCandidate> s2 = {
+        {{false, 0, 3, 0}, 3.0, 18.0, true, true, 200, 1},
+    };
+    std::vector<std::vector<RoundCandidate>> sess = {s1, s2};
+    const auto planned = plan_batches(fused_cost, sess, &scratch, &refusal);
+    check(refusal == plan::NoPlanReason::none && planned.size() == 1 && planned[0].items.size() == 2,
+          "tableless fused PlanTable prices real RequestShape geometry via PickScratch cleanly");
+
+    // Context beyond ctx_max -> explicit context_out_of_range refusal (zero clamping / fallback)!
+    sess[0][0].context_length = 10000;
+    sess[0][1].context_length = 10000;
+    sess[1][0].context_length = 10000;
+    const auto refused = plan_batches(fused_cost, sess, &scratch, &refusal);
+    check(refusal == plan::NoPlanReason::context_out_of_range && refused.empty(),
+          "fused PlanTable refuses out-of-range context explicitly without clamping or fallback");
   }
 
   return flyx::test::finish("chooser_test");

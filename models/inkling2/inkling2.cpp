@@ -19,6 +19,7 @@
 #include "models/drafters/registry.h"
 #include "models/gguf.h"
 #include "models/formats/inkling2.h"
+#include "models/layer_work.h"
 #include "models/vision/preprocess.h"
 
 namespace flyx::models::inkling2 {
@@ -159,7 +160,9 @@ class Inkling2 final : public Model {
   explicit Inkling2(const ModelFile& file) : Model(file) {}
   bool build(const ModelFile& file, const ModelOptions& o, std::string* err);
   std::vector<flyx_node> prefill_program() const override;
+  interfaces::ModelPassLayers pass_layers() const override;
   std::vector<flyx_node> round_program(int width, int d, bool given) const override;
+  interfaces::LayerWork layer_work(const interfaces::LayerWorkInput& in) const override;
 
  private:
   struct LogicalLayer {
@@ -577,6 +580,72 @@ std::vector<flyx_node> Inkling2::round_program(int width, int d, bool given) con
   p.push_back({FLYX_NODE_COMMIT, -1, 0, 0});
   drafters_reg_.emit_contexts(&p);
   return p;
+}
+
+interfaces::ModelPassLayers Inkling2::pass_layers() const {
+  const auto& d = desc();
+  const auto& embed = d.blocks[embed_].embed;
+  const auto& head = d.blocks[head_].head;
+  return {embed_, head_, d.weights[embed.table].t->nbytes, d.weights[head.w].t->nbytes, head.w == embed.table};
+}
+
+interfaces::LayerWork Inkling2::layer_work(const interfaces::LayerWorkInput& in) const {
+  if (in.kind != interfaces::LayerKind::transformer) return build_pass_layer_work(in, desc(), embed_, head_);
+  interfaces::LayerWork out;
+  out.layer_index = in.layer_index;
+  out.rows = in.shape.rows;
+  out.context_pos = in.shape.context_pos;
+  if (in.layer_index < 0 || size_t(in.layer_index) >= visits_.size()) {
+    out.valid = false;
+    out.error = "layer " + std::to_string(in.layer_index) + " out of range (0.." +
+                std::to_string(int(visits_.size()) - 1) + ")";
+    return out;
+  }
+  const LogicalLayer& ll = visits_[size_t(in.layer_index)];
+  const flyx_block& ab = desc().blocks[ll.attn];
+  const flyx_block& mb = desc().blocks[ll.moe];
+  if (ab.kind != FLYX_BLOCK_REL_ATTN || mb.kind != FLYX_BLOCK_MOE) {
+    out.valid = false;
+    out.error = "layer " + std::to_string(in.layer_index) + " has an unsupported block kind";
+    return out;
+  }
+  auto weight_bytes = [&](int w) -> double {
+    if (w < 0 || w >= desc().n_weights || !desc().weights[w].t) return -1.0;
+    return double(desc().weights[w].t->nbytes);
+  };
+  auto sum = [&](std::initializer_list<int> ws) -> double {
+    double t = 0.0;
+    for (int w : ws) {
+      const double b = weight_bytes(w);
+      if (b < 0.0) return -1.0;
+      t += b;
+    }
+    return t;
+  };
+  const auto& a = ab.rel_attn;
+  const auto& m = mb.moe;
+  interfaces::LayerDims dims;
+  dims.hidden = a.hidden;
+  dims.n_heads = a.n_heads;
+  dims.n_kv = a.n_kv;
+  dims.head_dim = a.head_dim;
+  dims.sliding_window = a.window;
+  dims.attn_qkv_bytes = sum({a.q, a.k, a.v});
+  dims.attn_o_bytes = sum({a.o});
+  dims.n_experts = m.n_experts;
+  dims.top_k = m.top_k;
+  dims.expert_inter = m.inter;
+  dims.moe_router_bytes = sum({m.router});
+  const double gate_up = weight_bytes(m.gate_up);
+  const double down = weight_bytes(m.down);
+  if (gate_up < 0.0 || down < 0.0 || m.n_experts <= 0 || dims.attn_qkv_bytes < 0.0 ||
+      dims.attn_o_bytes < 0.0 || dims.moe_router_bytes < 0.0) {
+    out.valid = false;
+    out.error = "layer " + std::to_string(in.layer_index) + " has unresolved weights";
+    return out;
+  }
+  dims.moe_expert_one_bytes = (gate_up + down) / double(m.n_experts);
+  return build_layer_work(in, dims);
 }
 
 }  // namespace

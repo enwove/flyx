@@ -74,6 +74,7 @@ struct Args {
   bool n_given = false;     // -n was on the command line (a prompt set's default is its own)
   std::string json_file;    // --json FILE: the record goes there, not to stdout
   std::string prompts, suffix;  // bench --prompts FILE.jsonl, --suffix S
+  bool reuse_session = false;  // bench: preserve one session across the prompt set
   int limit = 0;                // bench --limit N: the first N prompts of the set (0: all)
   std::vector<std::string> images;   // run --image FILE (repeatable)
   std::vector<std::string> read_files;  // -f FILE, --chat-template FILE: read as the command line is parsed
@@ -123,7 +124,13 @@ constexpr int kPromptSetMaxNew = 512;
                "                       {\"question\": \"...\"} one user message, the question then --suffix; chats\n"
                "                       without thinking. Every prompt is checked before the first runs. The record\n"
                "                       has each prompt's tokens, its answer's (the end token last) and every\n"
-               "                       round's [tokens, accepted drafts, 1 when its last token was a draft]\n"
+               "                       round's [tokens, accepted drafts, 1 when its last token was a draft].\n"
+               "                       Each object may also carry \"prefill_chunk\": N (1..INT_MAX, this request's\n"
+               "                       prefill pass width through the same forced-width path as --prefill-chunk,\n"
+               "                       restored after so nothing leaks to the next request) and \"prefix_reuse\":\n"
+               "                       bool (default true; false prefills from token 0, skipping prefix-cache\n"
+               "                       lookup/reuse for a repeated prompt).\n"
+               "  --reuse-session      bench --prompts: run every request in one session\n"
                "  --suffix S           bench --prompts: after each question (\\n in S a newline, \\\\ a backslash)\n"
                "  --limit N            bench --prompts: the set's first N prompts\n"
                "  --strict             bench: refuse elastic load adjustments (fail instead of adapting to VRAM)\n"
@@ -190,6 +197,7 @@ Args parse(int argc, char** argv) {
       if (i + 1 < argc && argv[i + 1][0] != '-') a.json_file = next();
     } else if (s == "--prompts") a.prompts = next();
     else if (s == "--suffix") a.suffix = next();
+    else if (s == "--reuse-session") a.reuse_session = true;
     else if (s == "--limit") a.limit = apps::whole_flag("--limit", next(), 0, INT_MAX);
     else if (s == "--strict") {
       if (a.cmd != "bench") bad_usage("--strict applies to bench");
@@ -630,7 +638,10 @@ const char* kv_name(int kv) {
 bool prompt_set_request(const ojson& j, const std::string& suffix, Request* rq, std::string* err) {
   rq->chat_options.enable_thinking = false;
   rq->split_output = false;
+  rq->prefill_chunk_override = 0;
+  rq->prefix_reuse = true;
   if (!j.is_object()) return *err = "not a JSON object", false;
+  bool have_prompt = false;
   if (j.contains("ids")) {
     const ojson& ids = j["ids"];
     if (!ids.is_array() || ids.empty()) return *err = "\"ids\" is not a list of token ids", false;
@@ -640,14 +651,29 @@ bool prompt_set_request(const ojson& j, const std::string& suffix, Request* rq, 
       rq->tokens.push_back(t.get<int32_t>());
     }
     rq->chat = false;
-    return true;
-  }
-  if (j.contains("messages")) return messages_from_openai(j["messages"], &rq->messages, err);
-  if (j.contains("question") && j["question"].is_string()) {
+    have_prompt = true;
+  } else if (j.contains("messages")) {
+    if (!messages_from_openai(j["messages"], &rq->messages, err)) return false;
+    have_prompt = true;
+  } else if (j.contains("question") && j["question"].is_string()) {
     rq->messages = {msg("user", j["question"].get<std::string>() + suffix)};
-    return true;
+    have_prompt = true;
   }
-  return *err = "a line needs \"ids\", \"messages\" or \"question\" (a string)", false;
+  if (!have_prompt) return *err = "a line needs \"ids\", \"messages\" or \"question\" (a string)", false;
+  // Optional per-request controls (documented in usage: --prompts): validated with line numbers like the prompt.
+  if (j.contains("prefill_chunk")) {
+    const ojson& pc = j["prefill_chunk"];
+    if (!pc.is_number_integer()) return *err = "\"prefill_chunk\" is not a positive integer", false;
+    const int64_t v = pc.get<int64_t>();
+    if (v < 1 || v > INT_MAX) return *err = "\"prefill_chunk\" is not in 1..INT_MAX", false;
+    rq->prefill_chunk_override = int(v);
+  }
+  if (j.contains("prefix_reuse")) {
+    const ojson& pr = j["prefix_reuse"];
+    if (!pr.is_boolean()) return *err = "\"prefix_reuse\" is not a boolean", false;
+    rq->prefix_reuse = pr.get<bool>();
+  }
+  return true;
 }
 
 // Whether a round's last token was one of its drafts.  A draft that is the target's choice and a stop token ends the
@@ -822,11 +848,15 @@ int cmd_bench_prompts(const Args& a) {
     text += " ]\n}\n";
     return write_record(text, a, out) && error.empty() ? 0 : 1;
   };
+  std::optional<Session> shared;
+  if (a.reuse_session) shared.emplace(e.get());
   for (size_t i = 0; i < prepared.size(); ++i) {
     const PreparedRequest ran = std::move(prepared[i]);  // its grammar's state goes with it once the prompt has run
     const GenerateRequest& gen = ran.gen;
     std::string err;
-    Session s(e.get());
+    std::optional<Session> fresh;
+    if (!shared) fresh.emplace(e.get());
+    Session& s = shared ? *shared : *fresh;
     const uint64_t epoch = e->plan_epoch();
     // The reply's tokens as they are shown (no stop strings here: all of them), then the end token that ended it.
     std::vector<int32_t> ids;
@@ -845,7 +875,7 @@ int cmd_bench_prompts(const Args& a) {
     timed_gen.on_round_detail = [&round_detail](const GenerateRequest::RoundDetail& r) {
       round_detail.push_back({r.rows, r.accepted, r.tokens, r.round, r.took_ms, r.interval_ms});
     };
-    if (!s.init(&err) || generate(s, timed_gen, sink, &res, &err) != 0) {
+    if ((!s.seq() && !s.init(&err)) || generate(s, timed_gen, sink, &res, &err) != 0) {
       const std::string error = a.prompts + " line " + std::to_string(line_of[i]) + ": " + err;
       std::fprintf(stderr, "error: %s\n", error.c_str());
       return finish(error);
@@ -891,6 +921,9 @@ int cmd_bench_prompts(const Args& a) {
     lines.push_back(nlohmann::json{{"i", i},
                                    {"prompt_tokens", u.prompt_tokens},
                                    {"prefill_ms", u.prefill_ms},
+                                   {"prefill_chunk", gen.prefill_chunk_override > 0 ? gen.prefill_chunk_override
+                                                                                    : e->prefill_chunk()},
+                                   {"prefix_reuse", gen.prefix_reuse},
                                    {"new_tokens", u.new_tokens},
                                    {"decode_ms", u.decode_ms},
                                    {"rounds", u.rounds},

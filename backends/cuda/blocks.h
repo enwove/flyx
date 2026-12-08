@@ -116,6 +116,7 @@ struct EmbedBlock {
   bool has_norm = false;
   Norm norm{};            // optional post-embedding RMSNorm (Inkling-2)
   float scale = 1.f;      // each row times it (Gemma's sqrt(hidden), ABI 91)
+  bool host = false;      // the table was allocated as mapped host memory
 };
 
 // norm -> q (| output gate) | k | v -> q/k norms, rotary on the first `rot`

@@ -848,7 +848,6 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
 void WeightLoader::describe_mapped_expert(int w, int hot, size_t layer_max_stride) {
   const auto* v = t(w);
   const auto layout = expert_layout(weights_[w], m_->opt.packed_blocks);
-  if (hot >= v->shape[0]) return;
   m_->offload->mapped_experts().describe_weight(w, size_t(v->shape[0]), size_t(hot), layer_max_stride,
                                                layout.payload_bytes(), layout.scale_bytes(),
                                                size_mul(layout.expert_scales, sizeof(float)));
@@ -860,7 +859,7 @@ WeightLoader::ExpertCopy WeightLoader::expert_copy(const std::vector<int>& ws, i
   const auto layout = expert_layout(weights_[w], m_->opt.packed_blocks);
   ExpertCopy c;
   c.all = size_t(v->shape[0]);
-  c.direct = mapped && (size_t(hot) < c.all || !m_->opt.layer_residency.empty());
+  c.direct = mapped;
   c.E = c.direct ? c.all : std::min(c.all, size_t(hot));
   c.N = size_t(v->shape[1]);
   c.K = size_t(v->shape[2]);

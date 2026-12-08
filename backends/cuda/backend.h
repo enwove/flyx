@@ -429,6 +429,7 @@ bool mxfp4_inputs(const flyx_model_desc& desc, bool packed_blocks, std::string* 
 inline constexpr int kBackendDevice = 0;
 // runtime/device_stats.cpp: NVML figures of the device probe() chose.
 void remember_device(int device);
+flyx_startup_gpu_clocks device_clocks();
 int device_stats(flyx_device_stats* out);
 // The card as flyx_device_info names it (ABI 78): NVML's total memory (nvidia-smi's memory.total; 0 without NVML)
 // and whether a display is active on it (nvmlDeviceGetDisplayActive, else nvmlDeviceGetDisplayMode; -1 unknown).
@@ -1081,9 +1082,15 @@ struct flyx_bmodel : ModelAllocations {
   // The rows the shared prefill buffers hold: the widest prefill plan alive (prefill_plans).  A wider plan replaces
   // them; with VMM (prefill_slab) a narrower one replaces them too once no wider plan is alive (ensure_prefill_rows).
   int prefill_rows = 0;
+  bool startup_cold_probes = false;  // enabled by the measured pass planner
   std::multiset<int> prefill_plans;  // shared prefill widths (lower, plan_free; under prefill_mu)
   std::multiset<int> owned_prefill_widths;  // independent non-temporary plans' sub-pass widths, for new sequences
   int prefill_align = 1;  // gdn_chunk_align() when every GDN block takes the chunked prefill recurrence
+  // CUDA's y/z grid size for the shape-only allocator. Open also checks the device and model kernel offsets.
+  int prefill_launch_rows = 65535;
+  bool can_place_dense_layers = false;
+  bool can_place_experts = false;
+  bool can_place_embed = false;
   int res16 = -1;         // residual16(): whether the model's prefill passes may keep the residual in bf16 (-1: unknown)
   // The most rows a round may have: FLYX_MAX_WIDE_ROWS where lookup rounds may be wide (open_model), else
   // FLYX_MAX_ROWS.  Each sequence's round buffers hold this many rows.
@@ -1344,10 +1351,8 @@ constexpr int kStrataHostExact = 0;
 constexpr int kCopyPrefixSpan = 4096;
 constexpr int kCopyPlanReach = kCopyPrefixSpan + 16 + (FLYX_MAX_IN_FLIGHT + 1) * FLYX_MAX_WIDE_ROWS;
 constexpr int kMaxPrefillRows = 16384;
-constexpr int kPrefillSplits = 8;
-// A layer-major prefill pass (option prefill_layer_major): its rows at most.  Its sub-passes are kMaxPrefillRows rows
-// at most; the pass's rows cost only the buffers a node leaves to the next (LayerMajor).
 constexpr int kMaxLayerMajorRows = 65536;
+constexpr int kPrefillSplits = 8;
 constexpr int kMinLayerMajorSubRows = 64;
 constexpr int kLayerMajorAuto = -1;  // option prefill_layer_major=auto
 // prefill_layer_major=auto: a pass of this many sub-passes in a plain pass's memory.  Measured on Inkling-2-Mini (RTX
@@ -1403,8 +1408,8 @@ struct flyx_seq {
   // beside its recent window, and an attention block's window ring past the window), and the most rows a pass may run
   // past its intra-pass snapshot before a window ring wraps over the window there: what seq_limits reports, each at
   // least rows_cap.
-  int max_pass_rows = flyx::cuda::kMaxPrefillRows;
-  int ring_snap_cap = flyx::cuda::kMaxPrefillRows;
+  int max_pass_rows = 0;
+  int ring_snap_cap = 0;
   cudaStream_t st = nullptr;
   flyx::cuda::SideStream side{};  // a round's narrow GEMMs of a stack beside its wide ones (Launch::side)
   // A round's expert reads ahead (moe_prefetch): a stream of its own, so they never queue before Launch::side's GEMMs.
@@ -1611,6 +1616,7 @@ struct flyx_seq {
   // position reads ([pos - window + 1, pos)).  A rewind to before it is outside the rollback window.
   int rewind_floor() const;
   double round_wait_us = 0;            // moving average of the waits for round results
+  double* startup_graph_submit_ms = nullptr;  // only set on the startup probe's private sequence
   cudaEvent_t idle_ev = nullptr;       // recorded to wait for the stream without spinning
   cudaEvent_t ready_ev = nullptr;      // everything queued on the stream: a batch round waits for it (launch_batch)
   struct Meta {  // per round slot: the committed rows of the round that started from it
@@ -2118,6 +2124,11 @@ struct ResState {
   const AttnBlock* normed = nullptr;  // the attention whose norm's 8-bit rows the node before it wrote (moe_layer)
 };
 
+struct StageProbeHook {
+  void (*enter)(void* ctx, const char* stage_id, cudaStream_t st) = nullptr;
+  void* ctx = nullptr;
+};
+
 struct Pass {
   flyx_plan* p;
   flyx_seq* s;
@@ -2162,6 +2173,15 @@ struct Pass {
   // each one's rows to host memory itself (flush_page_prefill): the caller's flush of the pass is done.
   bool* pages_flushed = nullptr;
   const AttnBlock* next_fused_attn = nullptr;  // the attention right after this node, on its fused producers
+  StageProbeHook stage_probe{};                // optional per-stage device-event probe (null in normal serving)
+  bool bypass_cold_cpu = false;                // startup probe: measure GPU expert kernels without CPU handoff
+  bool probe_moe_router_only = false;         // startup probe: stop before expert GEMMs or transfers
+  int moe_probe_k = 0;                         // startup probe: partial top_k override (0 = normal f.top_k)
+  // Startup probe of a mapped layer's MoE (bypass_cold_cpu): the [R, top_k] expert ids the GPU GEMMs take instead of the
+  // router's, naming only experts whose pages are on the device (null: the router's).  The probe's identical rows route
+  // every pair to the same few experts, and a cold one's pages are read over the host link, which is a transfer's time
+  // and not the kernel's.
+  const int* probe_routes = nullptr;
   int width() const { return accept_width >= 0 ? accept_width : p->width; }
   bool reads_copy(const KvBuf& kb) const { return round && kb.kq && strata != kStrataNone; }
   bool reads_cache(const KvBuf& kb) const { return !reads_copy(kb) || strata == kStrataBoth; }
@@ -2209,12 +2229,15 @@ void draft_logits(const HeadBlock& h, const float* x, int ldx, float* y, int row
 // regions/plan.cpp: which blocks the kernels take, the block a node runs, the
 // implementation lower() picks for it, and running a plan's nodes.
 bool supported(const flyx_bmodel* m, const Block& b, std::string* why);
-bool kernel_limits(const flyx_model_desc& d, std::string* why);
+bool kernel_limits(const flyx_model_desc& d, int* prefill_launch_rows, std::string* why);
 const Block* block_of(const flyx_bmodel* m, const flyx_node& n, std::string* err);
 const RegionImpl* resolve(const flyx_bmodel* m, const flyx_node& n, const Block* b, int max_rows);
 extern const RegionImpl kGeneric;  // every node's generic implementation
 std::string node_name(const flyx_node& n, const Block* b);
 void forward(const Pass& ps, int copy_prefix = 0);
+int startup_measure_pass_work(flyx_bmodel*, const flyx_startup_stage_req&, flyx_startup_stages_result&,
+                              flyx_startup_clock_sample_fn record = nullptr, void* clock_context = nullptr);
+std::pair<uint64_t, uint64_t> startup_prefill_room(flyx_bmodel* m, int rows);
 void forward_target(const Pass& ps, int copy_prefix = 0);
 void draft_step_range(const Pass& ps, int start, int end);
 bool sequential_draft(const flyx_plan* p);
@@ -2247,6 +2270,13 @@ int max_drafts(const Block& drafter);  // most drafts a round of this drafter ca
 // runs on the buffers then.
 int ensure_prefill_rows(flyx_bmodel* m, int rows, std::optional<bool> force_layer_major = std::nullopt);
 bool layer_major_model_takes(flyx_bmodel* m, std::string* why = nullptr);
+int layer_major_group_limit(const flyx_bmodel* m);
+int explicit_layer_major_sub_rows(flyx_bmodel* m);
+int backend_abilities(flyx_bmodel* m, flyx_backend_abilities* out);
+int loaded_cold_path(const flyx_bmodel* m);
+int prefill_workspace_budget(flyx_bmodel* m, int32_t rows, int32_t order, flyx_prefill_workspace* out);
+void report_prefill_widths(flyx_bmodel* m, flyx_backend_abilities& out);
+flyx::cuda::RowBufs alloc_probe_round_rows(flyx_bmodel* m, int rows, flyx_seq* owner);
 // Whether the legacy opt-in layer-major prefill option can be used on this model.
 bool layer_major_takes(flyx_bmodel* m, std::string* why);
 // Sub-pass `slot` of a layer-major pass, its first row the pass's `first_row`: the prefill buffers with the ones a
@@ -2303,6 +2333,11 @@ int layer_residency(flyx_bmodel* m, const flyx_layer_residency* target, uint32_t
 int residency_abilities(flyx_bmodel* m, flyx_residency_abilities* out);
 int measure_layer_move(flyx_bmodel* m, uint32_t layer, flyx_layer_residency_cost* cost);
 bool read_weight_residency_options(const flyx_open_layout_options* exact, BackendOptions* out);
+// ABI 91: the same with every target layer's own count (a layer without routed experts: 0); n_layers 0 asks only.
+int set_expert_residency_layers(flyx_bmodel* m, const int32_t* experts_per_layer, uint32_t n_layers,
+                                flyx_residency_cost* out);
+// The target layers' block indices in layer order (a mixer and the feed-forward it holds), draft blocks left out.
+std::vector<std::vector<int>> collect_target_layers(const flyx_bmodel* m);
 // runtime/plan_facts.cpp: the plan chooser's figures (ABI 67).
 int plan_facts(flyx_bmodel* m, flyx_plan_facts* out);
 // The hybrid's online take restarted between requests (ABI 68).
@@ -2411,5 +2446,19 @@ int replay_head(flyx_plan* p, flyx_seq* s, const flyx_gen_params* sample);
 int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const flyx_strata_request* req,
                           flyx_strata_report* out);
 int set_oracle(flyx_seq* s, const int32_t* tokens, int32_t n);
+
+// runtime/startup_probe.cpp (ABI 90 startup measurement probes)
+int startup_query_switches(flyx_bmodel* m, flyx_startup_switch_info* out);
+int startup_measure_event_overhead(int32_t repeats, flyx_startup_point_result* out);
+int startup_measure_pcie(int32_t direction, int32_t pinned, uint64_t bytes, int32_t repeats,
+                         flyx_startup_point_result* out);
+int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, flyx_startup_stages_result* out);
+int startup_measure_clocked_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, flyx_startup_stages_result* out,
+                                   flyx_startup_clock_report* clocks, flyx_startup_clock_sample_fn record, void* context);
+int startup_measure_cpu_moe(flyx_bmodel* m, int32_t block_index, int32_t rows, int32_t cpu_threads, int32_t repeats,
+                            flyx_startup_point_result* out);
+int startup_measure_graph_capture(flyx_bmodel* m, int32_t repeats, flyx_startup_point_result* out);
+int startup_measure_concurrent_ram(int32_t pinned, uint64_t bytes, int32_t cpu_threads, int32_t repeats,
+                                   flyx_startup_concurrent_ram_result* out);
 
 }  // namespace flyx::cuda

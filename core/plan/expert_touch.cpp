@@ -280,4 +280,30 @@ std::vector<double> bound_rows_per_expert(int n_experts, int top_k, int rows, co
   return out;
 }
 
+interfaces::LayerWorkInput::ScalarExpertSummary scalar_expert_summary(int n_experts, int top_k, int rows,
+                                                                      int resident_count, const ExpertTouch& touch) {
+  interfaces::LayerWorkInput::ScalarExpertSummary s;
+  const int E = std::max(0, n_experts);
+  const int res = std::clamp(resident_count, 0, E);
+  const int non_res = E - res;
+  s.resident_count = res;
+  s.counted_by = (touch.kind == ExpertTouchKind::measured_mean) ? interfaces::BytesCountedBy::measurement
+                                                                : interfaces::BytesCountedBy::bound;
+  if (E <= 0 || top_k <= 0 || rows <= 0) return s;
+  if (touch.distinct > 0 && touch.touched_rows > 0.0 && non_res > 0) {
+    const int placed = std::min(touch.distinct, non_res);
+    s.cold_distinct = double(placed);
+    s.cold_rows = touch.touched_rows * (double(placed) / double(touch.distinct));
+  }
+  const double cold_rows_raw = touch.touched_rows >= 0.0 ? touch.touched_rows : 0.0;
+  const double hot_rows = std::max(0.0, double(rows) * double(top_k) - cold_rows_raw);
+  if (hot_rows > 0.0 && res > 0) {
+    const int hot_distinct =
+        std::min<int>(res, std::max(1, int(std::min<int64_t>(int64_t(res), int64_t(rows) * int64_t(top_k)))));
+    s.hot_distinct = double(hot_distinct);
+    s.hot_rows = hot_rows;
+  }
+  return s;
+}
+
 }  // namespace flyx::plan

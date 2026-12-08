@@ -737,10 +737,31 @@ void Session::park_for(const std::vector<int32_t>& prompt, std::string* why,
 // Bring the device state to the longest usable prefix of `prompt`.  Returns
 // the number of prompt tokens already in the state, or -1.
 int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::string* err,
-                     const std::vector<interfaces::MediaSpan>* media, bool allow_replay, FreshPasses fresh) {
+                     const std::vector<interfaces::MediaSpan>* media, bool allow_replay, FreshPasses fresh,
+                     bool allow_reuse) {
   static const std::vector<interfaces::MediaSpan> kEmptyMedia;
   const auto& pm = media ? *media : kEmptyMedia;
   const auto* api = e_->api();
+  if (!allow_reuse) {
+    // Bench --prompts "prefix_reuse": false: no prefix-cache lookup/reuse for this request.  The device goes back
+    // to token 0 and all reusable state is forgotten, so the prompt prefills from the start even when it repeats
+    // the session's own history, a checkpoint, or a stored snapshot.  History (for tokenize) is kept: the prompt
+    // was already tokenized, and the reply will publish anew.
+    if (seq_ && state_pos_ > 0 && !prompt.empty()) {
+      if (api->rewind(seq_, 0, prompt.front()) < 0) {
+        *err = std::string("rewind: ") + (api->last_error() ? api->last_error() : "rewind failed");
+        return -1;
+      }
+    }
+    forget_state();
+    cut_checkpoints(0);
+    state_pos_ = 0;
+    tokens_.clear();
+    media_.clear();
+    rounds_.forget();
+    *how = "prefix reuse disabled for this request: recomputed from the start";
+    return 0;
+  }
   if (needs_reset_) {
     if (api->rewind(seq_, 0, prompt.front()) != 1) {
       *err = std::string("rewind: ") + (api->last_error() ? api->last_error() : "failed to reset sequence");

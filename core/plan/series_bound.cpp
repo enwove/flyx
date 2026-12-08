@@ -37,22 +37,41 @@ bool series_matches_scope(const LogicalMeasurementSeries& ls, const interfaces::
 
 }  // namespace
 
-// Binding work count w for a stage: FLOPs when the stage carries FLOPs (e.g.
-// attention compute ~ r*(p + r/2), GEMM/FFN), else transfer/memory bytes.
+// Binding work count w for a stage, strictly on its declared single work axis
+// (one stage, one axis; NEVER switches between flops and bytes on a single series).
 double stage_work(const interfaces::WorkStage& stage) {
-  if (stage.flops > 0) return stage.flops;
-  if (!stage.cpu_items.empty()) {
-    double item_flops = 0;
-    double item_bytes = 0;
-    for (const auto& item : stage.cpu_items) {
-      if (item.flops > 0) item_flops += item.flops;
-      if (item.bytes > 0) item_bytes += item.bytes;
-    }
-    if (item_flops > 0) return item_flops;
-    if (stage.bytes > 0) return stage.bytes;
-    return item_bytes;
+  if (stage.device == interfaces::WorkStage::Device::pcie_h2d ||
+      stage.device == interfaces::WorkStage::Device::pcie_d2h ||
+      stage.device == interfaces::WorkStage::Device::disk ||
+      stage.device == interfaces::WorkStage::Device::host_ram_stage) {
+    return stage.bytes > 0 ? stage.bytes : 0.0;
   }
-  return stage.bytes > 0 ? stage.bytes : 0.0;
+  switch (stage.work_axis) {
+    case interfaces::WorkStage::WorkAxis::bytes: {
+      if (stage.bytes > 0) return stage.bytes;
+      if (!stage.cpu_items.empty()) {
+        double item_bytes = 0.0;
+        for (const auto& item : stage.cpu_items) {
+          if (item.bytes > 0) item_bytes += item.bytes;
+        }
+        return item_bytes;
+      }
+      return 0.0;
+    }
+    case interfaces::WorkStage::WorkAxis::attention_work:
+    case interfaces::WorkStage::WorkAxis::flops:
+    default: {
+      if (stage.flops > 0) return stage.flops;
+      if (!stage.cpu_items.empty()) {
+        double item_flops = 0.0;
+        for (const auto& item : stage.cpu_items) {
+          if (item.flops > 0) item_flops += item.flops;
+        }
+        return item_flops;
+      }
+      return 0.0;
+    }
+  }
 }
 
 bool is_measured_transfer_rate(const SpeedTableValue& v) {
@@ -206,7 +225,10 @@ TransferLookupResult resolve_transfer_work_bound(const std::vector<LogicalMeasur
       out.found = true;
       out.is_bound = false;
       out.ms = exact_ms;
+      out.noise_ms = std::max(0.0, exact_ms - exact_min);
       out.sample_count = exact_count;
+      out.seg_w_lo = bytes;
+      out.seg_w_hi = bytes;
       return out;
     }
     const TwoRuleSeriesBound b = evaluate_two_rule_series_bound(ls, bytes, build_basis);
@@ -215,9 +237,12 @@ TransferLookupResult resolve_transfer_work_bound(const std::vector<LogicalMeasur
       out.found = true;
       out.is_bound = true;
       out.ms = b.bound_ms;
+      out.noise_ms = b.noise_ms;
       out.sample_count = b.sample_count;
       out.linear_interp_ms = b.linear_interp_ms;
       out.bound_from_samples = b.basis;
+      out.seg_w_lo = b.seg_w_lo;
+      out.seg_w_hi = b.seg_w_hi;
       return out;
     }
   }
@@ -302,10 +327,14 @@ WorkBoundResult resolve_stage_work_bound(const std::vector<LogicalMeasurementSer
           exact_res.found = true;
           exact_res.is_bound = false;
           exact_res.ms = p.max_ms;
+          exact_res.noise_ms = std::max(0.0, p.max_ms - p.min_ms);
           exact_res.work = p.work;
           exact_res.sample_count = p.sample_count;
           exact_res.min_ms = p.min_ms;
           exact_res.max_ms = p.max_ms;
+          exact_res.seg_w_lo = p.work;
+          exact_res.seg_w_hi = p.work;
+          exact_res.seg_tag = 1;
         }
       }
     }
@@ -316,12 +345,16 @@ WorkBoundResult resolve_stage_work_bound(const std::vector<LogicalMeasurementSer
       cand.found = true;
       cand.is_bound = true;
       cand.ms = b.bound_ms;
+      cand.noise_ms = b.noise_ms;
       cand.work = w;
       cand.linear_interp_ms = b.linear_interp_ms;
       cand.bound_from_samples = b.basis;
       cand.sample_count = b.sample_count;
       cand.min_ms = b.min_ms;
       cand.max_ms = b.max_ms;
+      cand.seg_w_lo = b.seg_w_lo;
+      cand.seg_w_hi = b.seg_w_hi;
+      cand.seg_tag = 2;
       if (!bound_res.found || cand.ms < bound_res.ms) {
         bound_res = std::move(cand);
       }

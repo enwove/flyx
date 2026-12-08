@@ -164,7 +164,7 @@ public:
   // A layer-major pass's MoE node (plan.cpp, LayerMajor): each projection's cold pages staged to the prompt slots once
   // for all its sub-passes, whose prefill() calls read them there; each slot is released after the last sub-pass's
   // use (or here, at the latest).
-  void hold_prefill(const MoeBlock& block, cudaStream_t stream);
+  bool hold_prefill(const MoeBlock& block, cudaStream_t stream);
   void release_prefill();
   void open();
   // A sole request's prompt has run (its last pass): rank the experts by the mixture of its routes and the prior its
@@ -193,6 +193,8 @@ public:
   int hybrid_N() const { return hybrid_N_; }
   // Authoritative read-only per-layer observation helpers (ABI 90): read strictly from bound per-layer pages.
   int layer_resident_experts(const MappedExpertPair& layer) const;
+  int layer_device_page_bytes(const MappedExpertPair& layer, int count, uint64_t* out) const;
+  int layer_prefill_copy_bytes(const MappedExpertPair& layer, int count, int32_t* min_rows, uint64_t bytes[3]) const;
   int layer_expert_host_copy(const MappedExpertPair& layer, int expert) const;
   int layer_router_hits(const MappedExpertPair& layer, uint64_t* out_distinct, uint64_t* out_rows,
                         uint64_t* per_expert, int32_t n_per_expert) const;

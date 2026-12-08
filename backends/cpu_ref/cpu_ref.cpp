@@ -3869,6 +3869,17 @@ const flyx_backend_api kApi = {
     nullptr,  // residency_abilities
     nullptr,  // measure_layer_move
     nullptr,  // prefill_workspace: CPU reference does not quote a GPU workspace
+    nullptr,  // startup_query_switches: not implemented on cpu_ref
+    nullptr,  // startup_measure_event_overhead
+    nullptr,  // startup_measure_pcie
+    nullptr,  // startup_measure_stages
+    nullptr,  // startup_measure_cpu_moe
+    nullptr,  // startup_measure_graph_capture
+    nullptr,  // startup_measure_concurrent_ram
+    nullptr,  // exact per-layer expert counts
+    nullptr,  // expert_device_page_bytes
+    nullptr,  // expert_prefill_copy
+    nullptr,  // startup_measure_clocked_stages
 };
 
 }  // namespace

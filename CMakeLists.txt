@@ -195,22 +195,23 @@ add_library(flyx_core STATIC
   core/plan/joint_fit.cpp
   core/plan/memory_size_calculator.cpp
   core/plan/pass_width.cpp
-  core/plan/plan_table.cpp
+  core/plan/plan_prices.cpp
   core/plan/plan_trace.cpp
-  core/plan/candidate_source.cpp
+  core/plan/layout_generator.cpp
+  core/plan/offload_planner.cpp
   core/plan/layer_inputs.cpp
   core/plan/expert_touch.cpp
   core/plan/move_cost.cpp
   core/plan/offload_plan.cpp
   core/plan/pass_pricer.cpp
   core/plan/price.cpp
+  core/plan/residency.cpp
   core/plan/series_bound.cpp
   core/plan/split_passes.cpp
   core/plan/stage_schedule.cpp
   core/plan/time_source.cpp
   core/plan/speed_table.cpp
   core/plan/memory_table.cpp
-  core/plan/residency.cpp
   core/plan/prefill_borrow.cpp
   core/plan/request_plan.cpp
   core/plan/load_fit.cpp
@@ -227,11 +228,17 @@ add_library(flyx_core STATIC
   core/exec/reply_text.cpp
   core/exec/thinking_budget.cpp
   core/exec/scheduler.cpp
+  core/exec/startup_measurement.cpp
   core/exec/telemetry.cpp
   core/exec/plan_shadow.cpp
   core/exec/apply_candidate.cpp
   core/exec/shape_executor.cpp
   core/exec/forced_shape.cpp
+  core/exec/backend_abilities_adapter.cpp
+  core/exec/measurement_sink.cpp
+  core/exec/plan_runtime.cpp
+  core/exec/post_open_quotes.cpp
+  core/exec/step4_plan_trace.cpp
   core/resources/ledger.cpp
   core/resources/cpu_budget.cpp
   core/resources/core_ledger.cpp

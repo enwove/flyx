@@ -53,6 +53,7 @@ class Session {
   int seq_rows() const { return seq_rows_; }  // the engine's prefill rows when its sequence was made (0: none)
   const flyx_seq_size& bytes() const { return plan_.size; }
   Engine* engine() const { return e_; }
+  uint64_t plan_session_id() const { return plan_session_id_; }
   // Null where init failed (the engine had no room for the session, or seq_new failed) or was not called; a
   // generation on such a session fails with init_error() (empty: init was not called).
   flyx_seq* seq() { return seq_; }
@@ -129,10 +130,12 @@ class Session {
   // or before the common prefix, a snapshot in the store (set_store) that
   // holds more of it than those, else nothing.  Returns the number of prompt
   // tokens in the state, or -1 with *err; *how says which it was.  fresh: how a fresh prefill of `prompt` under the
-  // request's own boundaries ends its passes (round_tail; none: not known).
+  // request's own boundaries ends its passes (round_tail; none: not known).  allow_reuse false (bench --prompts
+  // "prefix_reuse": false): skips all prefix-cache lookup/reuse (live state, checkpoints, stored snapshots,
+  // replay_head) and prefills from token 0; the device is rewound there first.
   int prepare(const std::vector<int32_t>& prompt, std::string* how, std::string* err,
               const std::vector<interfaces::MediaSpan>* media = nullptr, bool allow_replay = true,
-              FreshPasses fresh = {});
+              FreshPasses fresh = {}, bool allow_reuse = true);
   // The rows of the first of passes, each of more than a round's rows and at most `chunk`, that prefill `rows` rows:
   // as many as it can take while the rest still go in such passes, 0 where no such passes can (numerics.md: K).
   static int first_long_pass(int64_t rows, int chunk);
@@ -256,6 +259,8 @@ class Session {
   // After a restore of checkpoint c: the state's canonical prefix and round tail are the checkpoint's.
   void restored(int c);
 
+  inline static std::atomic<uint64_t> next_plan_session_id_{1};
+  const uint64_t plan_session_id_ = next_plan_session_id_.fetch_add(1, std::memory_order_relaxed);
   Engine* e_;
   flyx_seq* seq_ = nullptr;
   int seq_rows_ = 0;  // the engine's prefill rows when seq_ was made (0: none made)

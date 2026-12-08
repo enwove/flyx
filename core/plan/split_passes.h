@@ -15,10 +15,12 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
 #include "core/plan/offload_plan.h"
+#include "core/plan/session_kv.h"
 #include "core/plan/speed_table.h"
 #include "core/plan/work_key.h"
 
@@ -45,11 +47,16 @@ struct PassShape {
   int context_pos = 0;  // first row's context position (single); 0 (fused_decode)
   int rows = 0;         // rows this pass computes
   WorkPhase phase = WorkPhase::prefill;
+  int group_id = 0;     // outer invocation / forward_layer_major group boundary (drains when group_id changes)
   std::span<const RequestShape> requests{};  // non-empty only on fused_decode
+  bool emit_head = true;  // false for an internal prefill pass in a larger unit
+  bool all_logits = false;
+  SessionKvState session_kv;
 
   bool operator==(const PassShape& o) const {
     if (context_pos != o.context_pos || rows != o.rows || phase != o.phase ||
-        requests.size() != o.requests.size()) {
+        group_id != o.group_id || requests.size() != o.requests.size() || emit_head != o.emit_head ||
+        all_logits != o.all_logits || !(session_kv == o.session_kv)) {
       return false;
     }
     for (size_t i = 0; i < requests.size(); ++i) {
@@ -83,6 +90,90 @@ struct SplitPassBranchPoints {
   bool operator==(const SplitPassBranchPoints&) const = default;
 };
 
+// Caller-owned per-unit splitting input (Section 5: WorkKey carries no message
+// cuts; the caller owns a SplitInput for the unit's lifetime so the pricer and
+// executor share one exact splitter).
+// A backend-quoted temporary workspace supplies its own pass width. Checkpoint cuts and
+// recurrent replay constraints still apply to the logical pass.
+PassRules explicit_workspace_rules(PassRules rules, int width);
+
+struct SplitInput {
+  PassRules rules;
+  std::span<const int> cuts{};
+  bool has_prefill_snapshot = false;
+  bool decode_round = false;  // runtime dispatches this unit as a round, even at one row
+  bool isolate_last_pass = false;
+  bool plain_decode_graph = false;  // the request matches the measured one-row sampler and graph shape
+  // Prefill only (bench per-request width): > 0 evaluates and may pick only the candidates whose rows_per_pass is
+  // this width.  The others are excluded before any price or bound is taken, so no candidate at this width is
+  // pruned by a cheaper one at another width; none at it is a refusal (rows_out_of_range), never a fallback.
+  int only_rows_per_pass = 0;
+  int expected_decode_tokens = 0;
+  std::optional<uint64_t> pinned_move_room;
+
+  bool operator==(const SplitInput& o) const {
+    if (!(rules == o.rules) || has_prefill_snapshot != o.has_prefill_snapshot ||
+        decode_round != o.decode_round || isolate_last_pass != o.isolate_last_pass ||
+        plain_decode_graph != o.plain_decode_graph || only_rows_per_pass != o.only_rows_per_pass ||
+        expected_decode_tokens != o.expected_decode_tokens || pinned_move_room != o.pinned_move_room || cuts.size() != o.cuts.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < cuts.size(); ++i) {
+      if (cuts[i] != o.cuts[i]) return false;
+    }
+    return true;
+  }
+};
+
+// One compressed run produced by split_passes_compressed_into:
+// - is_full_width == true: `count` consecutive equal-width passes of `width`
+//   rows starting at `start_context`, advancing by `width` each pass.
+// - is_full_width == false: one irregular head, tail, cut, or balanced fragment
+//   (`count == 1`) at `start_context` with `width` rows.
+// `group_id` increments across uncrossed message-boundary cuts (separate outer
+// invocations).
+struct SplitRun {
+  int start_context = 0;
+  int width = 0;
+  int count = 0;
+  int group_id = 0;
+  WorkPhase phase = WorkPhase::prefill;
+  bool is_full_width = false;
+  std::span<const RequestShape> requests{};  // non-empty only on fused_decode
+  SessionKvState session_kv;
+
+  bool operator==(const SplitRun& o) const {
+    if (start_context != o.start_context || width != o.width || count != o.count ||
+        group_id != o.group_id || phase != o.phase || is_full_width != o.is_full_width ||
+        requests.size() != o.requests.size() || !(session_kv == o.session_kv)) {
+      return false;
+    }
+    for (size_t i = 0; i < requests.size(); ++i) {
+      if (!(requests[i] == o.requests[i])) return false;
+    }
+    return true;
+  }
+};
+
+struct CompressedSplit {
+  std::vector<SplitRun> runs;
+  int total_passes = 0;
+  int total_rows = 0;
+  int effective_w = 0;
+  bool valid = false;
+
+  void clear() {
+    runs.clear();
+    total_passes = 0;
+    total_rows = 0;
+    effective_w = 0;
+    valid = false;
+  }
+  bool operator==(const CompressedSplit&) const = default;
+};
+
+int effective_width(int width, const PassRules& rules);
+
 // Base-grid pass end shared by Engine::prefill_end, Engine::active_prefill_end,
 // and next_prefill_pass: honors align, max_rows, and Class-K base_chunk tail
 // preservation without absorbing a <= FLYX_MAX_ROWS remnant past next_cut.
@@ -106,10 +197,22 @@ PassList split_passes(int context_pos, int rows, int width, const PassRules& rul
 // WorkKey wrapper: `single` splits (c, r) in passes of width; `fused_decode`
 // runs all R rows in ONE launch (refusing any candidate with effective width
 // < R; never splitting and never synthesizing a rounded mean context).
-PassList split_passes(const WorkKey& key, const OffloadPlan& plan, const PassRules& rules);
+PassList split_passes(const WorkKey& key, const OffloadPlan& plan, const PassRules& rules,
+                      SessionKvState session_kv = {});
 
 // Zero-allocation variant writing directly into `out` (preserving capacity).
 void split_passes_into(const WorkKey& key, const OffloadPlan& plan, const PassRules& rules,
-                       std::vector<PassShape>& out);
+                       std::vector<PassShape>& out, SessionKvState session_kv = {});
+
+// Zero-allocation compressed run splitter shared by PlanPrices lookup and
+// executor (Section 5). Produces O(1) runs for contiguous full-width segments
+// plus irregular head/tail/cut/balanced fragments, mathematically identical to
+// expanding next_prefill_pass step by step.
+void split_passes_compressed_into(const WorkKey& key, int plan_width, const SplitInput& input,
+                                  CompressedSplit& out, SessionKvState session_kv = {});
+
+// Expands a CompressedSplit into an explicit PassShape vector (zero-alloc when
+// `out` has capacity >= split.total_passes).
+void expand_compressed_split_into(const CompressedSplit& split, std::vector<PassShape>& out);
 
 }  // namespace flyx::plan

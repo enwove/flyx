@@ -62,7 +62,7 @@ All commands that load a model share the parser in `apps/common/engine_flags.cpp
 | `--no-draft-trees` | flag | off | Chains only, even with a DSpark or EAGLE-4 drafter (also `FLYX_DRAFT_TREES=0`). |
 | `--activations` | `PREFILL[/DECODE]`: `q8` \| `bf16` \| `mxfp8` \| `mxfp8/q8` \| `nvfp4/bf16` \| `nvfp4` \| `exact` | as the file has it | The inputs of prefill passes, then of decoding rounds (the same where `/DECODE` is left out): see [models.md, Precision](models.md#precision). `q8`: GGML blocks' 8 bits (their default, llama.cpp's); `bf16`, `mxfp8`, `mxfp8/q8`: gpt-oss's MXFP4 experts as vLLM, as SGLang (sm_120), or SGLang's prefill with llama.cpp's decoding (CUDA refuses them at load on other models' MXFP4 experts, such as a Qwen4-35B-A3B `MXFP4_MOE` file's, which take the GGML blocks' kernels and 8-bit inputs); `nvfp4/bf16`, or `nvfp4` alone: NVFP4 weights' NVFP4 prefill even where the file declares bf16 (sm_120a, `K % 128 == 0`); `exact`: every format's own rounding everywhere. |
 | `--chat-template` | `FILE` | model's template | Override model Jinja chat template from file. |
-| `--plan-trace` | `FILE` | off (no file) | JSONL plan trace for load-time decisions (choose_residency, admission/refusal, opened-placement verification); off by default (zero overhead). |
+| `--plan-trace` | `FILE` | off (no file) | JSONL plan trace for planner decisions (startup measurement, prices built, `choose_residency`, admission/refusal, opened placement, and per-unit picks) when `FLYX_USE_NEW_PLANNER=1`; off by default (zero overhead). |
 | `-v` | flag | off | Verbose logging (memory budget bill, load timings, per-request metrics, each CUDA round graph a session keeps and the size it is counted at, and as a session ends its rounds from a graph and without one). |
 
 ### Sampling & CLI-Specific Flags
@@ -88,6 +88,7 @@ All commands that load a model share the parser in `apps/common/engine_flags.cpp
 | `--json [FILE]` | `bench` | flag, or path | off | Emit structured JSON benchmark output on stdout, or into `FILE` when the next argument is not an option. |
 | `--rounds FILE` | `run` | path | — | Write one JSONL record per decode round (`position`, `tokens`, `drafts`, `accepted`, and `prob`/`margin` when the drafter reports per-draft confidence). |
 | `--prompts FILE` | `bench` | path | — | A prompt set, one JSON object a line (`{"question": ...}`, `{"messages": [...]}` or `{"ids": [...]}`, the prompt as tokens), each prompt in a fresh session to its end token (`-n` defaults to 512 for a prompt set); `--json` then records every prompt's tokens and every round (for `tests/e2e/check_dv.py`). |
+| `--reuse-session` | `bench --prompts` | flag | off | Run every request in one session. Set `"prefix_reuse": false` in each prompt to measure a full prefill on every request. |
 | `--suffix S` | `bench --prompts` | string | none | Text after each question (`\n` in `S` a newline, `\\` a backslash, any other backslash itself). |
 | `--limit N` | `bench --prompts` | `≥ 0` | all | Run the set's first `N` prompts. |
 | `--strict` | `bench` | flag | off | Refuse elastic VRAM load adjustments: fail load instead of stepping down drafters, vision placement, or prefill chunk size. Without `--strict`, `flyx bench` prints any elastic load adjustments to `stderr` and lists them in `--json`'s `load_adjustments`. |

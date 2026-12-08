@@ -15,8 +15,11 @@
 #include <vector>
 
 #include "core/exec/apply_candidate.h"
+#include "core/exec/measurement_sink.h"
+#include "core/exec/plan_runtime.h"
 #include "core/exec/plan_shadow.h"
 #include "core/exec/shape_executor.h"
+#include "core/exec/step4_plan_trace.h"
 #include "core/exec/telemetry.h"
 #include "core/exec/thinking_budget.h"
 #include "core/grammar/grammar.h"
@@ -26,7 +29,7 @@
 #include "core/plan/budget.h"
 #include "core/plan/joint_fit.h"
 #include "core/plan/pass_width.h"
-#include "core/plan/plan_table.h"
+#include "core/plan/plan_prices.h"
 #include "core/plan/plans.h"
 #include "core/plan/prefill_borrow.h"
 #include "core/plan/request_plan.h"
@@ -231,8 +234,9 @@ struct EngineOptions {
   // Optional authorization predicate evaluated BEFORE opening or inspecting derived files (split GGUF shards,
   // PEFT adapter files, drafter directory configs/safetensors). Empty: unrestricted.
   PathAllowFn allow_path;
-  // Plan trace (offload-plan.md Section 8): JSONL trace file for load-time decisions (choose_residency,
-  // admission/refusal, opened-placement verification, PlanTable build/lookup, P7 moves). Empty (default OFF).
+  // Plan trace (offload-plan.md Section 8): JSONL trace file for planner decisions (startup measurement,
+  // choose_residency, admission/refusal, opened-placement verification, PlanPrices build/lookup, units, P7 moves).
+  // Empty (default OFF, zero overhead).
   std::string plan_trace_path;
 };
 
@@ -299,6 +303,7 @@ class Engine {
                                 std::vector<std::pair<std::string, std::string>> stage_kernels = {}) {
     new_planner_speed_ = speed;
     new_planner_stage_kernels_ = std::move(stage_kernels);
+    new_planner_speed_injected_ = true;
   }
   const plan::SpeedTable& new_planner_speed_table() const { return new_planner_speed_; }
   const std::vector<plan::LayerResidency>& loaded_layer_residency() const { return loaded_layer_residency_; }
@@ -420,6 +425,23 @@ class Engine {
   // Rows per prefill pass: the option, as a multiple of prefill_align().
   int prefill_chunk() const { return prefill_chunk_; }
   int unmerged_chunk() const { return unmerged_chunk_; }
+  // Bench --prompts per-request forced width (GenerateRequest::prefill_chunk_override): the single forced-width
+  // path shared with --prefill-chunk.  0: none (the load's width).  While set, plan_widths() is just this width
+  // (default planner) and the new-planner prefill pick is filtered to it, both lowered through the same
+  // plan::lower_prefill via set_pass_rows.  Only for sequential use (bench: one generation at a time); the
+  // holder restores the load's width after the request so nothing leaks to the next one.
+  int per_request_forced_rows() const { return per_request_forced_rows_.load(std::memory_order_acquire); }
+  // Applies a per-request forced width through the same lowering as --prefill-chunk (set_pass_rows).  False with
+  // *err where the backend refuses the width; the flag is still set so plan_widths() stays forced (the caller
+  // restores).  Only while sole generation (bench); concurrent use is refused.
+  bool apply_per_request_prefill_chunk(int rows, std::string* err);
+  // Restores the load's width after a per-request override, through the same lowering.  False with *err where the
+  // backend refuses; the flag is cleared regardless so the next request is not forced.
+  bool restore_prefill_chunk(int saved_rows, std::string* err);
+  // True where the per-request width is only held (per_request_forced_rows) and lowered by the request's own plan
+  // (FLYX_USE_NEW_PLANNER=1 with the new planner loaded: after its moves_before, never eagerly); false: the default
+  // planner's set_pass_rows lowering at apply and restore.
+  bool per_request_width_deferred() const;
   // The load's own pass size, of which wider passes join whole ones (prefill_end): where a prompt's passes end in a
   // pass of a round's rows or fewer (a round's bits, numerics.md: K) goes by it, whatever width the passes join to.
   int prefill_base() const { return unmerged_chunk_ ? unmerged_chunk_ : prefill_chunk_; }
@@ -526,6 +548,10 @@ class Engine {
   // The executor over the loaded model's prefill program, and the facts the planner reads through it (valid until
   // the engine is destroyed).
   ShapeExecutor shape_executor() const;
+  bool begin_planned_shape(Session& s, const plan::OffloadPlan& plan, flyx_plan** handle,
+                           ShapeMoveReport* moved, std::string* err);
+  bool end_planned_shape(Session& s, flyx_plan* handle, std::span<const plan::LayerPlan> decode_layers,
+                         ShapeMoveReport* moved, std::string* err);
   // Ends a request's forced shape: frees its plan, then moves back where its decode layout says (end_prefill_borrow
   // does this for every exit of a generation).  False if the return was refused or torn.
   bool end_forced_shape(Session& s, bool inside_request);  // Another session's generation holds a borrow: a request starting on `s` asks it to yield and waits for its next pass boundary.
@@ -600,6 +626,46 @@ class Engine {
   void observe_first_request(uint64_t snapshot_reserved = 0);
   std::string memory_report() const;
   PlanShadow* plan_shadow() const { return plan_shadow_.get(); }
+  exec::PlanTraceWriter* plan_trace_writer() const { return step4_plan_trace_.get(); }
+  exec::LiveMeasurementSink* measurement_sink() const { return step4_sink_.get(); }
+  exec::PlanPricesManager* plan_prices_manager() const { return step4_prices_mgr_.get(); }
+  const ShadowSnapshot& shadow_snapshot() const { return shadow_snapshot_; }
+
+  // Step 4 unit plan lookup & traced prices publishing (active ONLY when FLYX_USE_NEW_PLANNER is ON).
+  // Strictly refuses (logs NoPlanReason, writes --plan-trace, returns null plan) â€” zero clamping, zero fallback.
+  exec::PlanPricesManager::PickUnitResult pick_step4_unit_plan(const plan::WorkKey& key, plan::PickScratch& scratch,
+                                                               uint64_t unit_id = 0, int draft_tokens = 0,
+                                                               const plan::SplitInput* split_input = nullptr,
+                                                               exec::UnitTraceRecord* deferred_trace_out = nullptr,
+                                                               bool trace_success = true,
+                                                               bool plain_decode_graph = false,
+                                                               plan::SessionKvState session_kv = {},
+                                                               flyx_seq* prefill_seq = nullptr) const;
+  void step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult& res, const plan::WorkKey& key,
+                            const plan::SplitInput& split, const plan::PickScratch& scratch,
+                            exec::UnitTraceRecord& rec, plan::SessionKvState session_kv) const;
+  void step4_write_unit_trace(const exec::UnitTraceRecord& rec) const;
+  uint64_t step4_next_unit_id() const { return step4_next_unit_id_.fetch_add(1, std::memory_order_relaxed); }
+  uint64_t step4_next_generation_id() const { return step4_next_gen_id_.fetch_add(1, std::memory_order_relaxed); }
+  uint64_t step4_prices_generation() const;
+  flyx_plan* step4_get_or_lower_prefill_plan(const plan::OffloadPlan& plan, int rows, std::string* err);
+  flyx_plan* step4_get_or_lower_round_plan(int width, int drafter, bool given, bool tree, bool adaptive,
+                                           interfaces::ColdExpertPath cold_path, flyx_plan* fallback_default,
+                                           std::string* err);
+  void step4_record_captured_graph(const plan::OffloadPlan& plan);
+  void step4_record_round_observation(int rows, int accepted_tokens, double elapsed_ms, const plan::OffloadPlan& plan);
+  void step4_record_prefill_observation(int rows, double elapsed_ms, const plan::OffloadPlan& plan);
+  void step4_flush_round_distribution();
+  void step4_clear_plan_cache();
+  bool rebuild_step4_plan_prices(const plan::BakedState& baked,
+                                 std::shared_ptr<const plan::MemoryTable> memory_table,
+                                 const plan::PassPricer& pricer, const plan::MoveCost& moves,
+                                 const plan::PlanDomain& single_domain, const plan::PlanDomain& fused_domain,
+                                 std::span<const plan::LayerResidency> r0_residency, const std::string& reason,
+                                 std::string* err = nullptr,
+                                 const plan::PassPricer* fused_pricer = nullptr,
+                                 const plan::MoveCost* fused_moves = nullptr,
+                                 const plan::SpeedTable* speed = nullptr);
 
   // ---- a request's plan (core/plan/request_plan.h; core/exec/request_plans.cpp) -------------
   // At each request's boundary the engine can move to the expert residency and session placement the request's
@@ -708,7 +774,16 @@ class Engine {
     uint64_t kv_bytes_per_pos = 0;
     int kv_window = 0;
     int kv_token_budget = 0;
+    int expert_quantum = 1;  // experts per move unit the backend accepts for this layer's expert shape
+    std::optional<bool> expert_pages_movable;
   };
+  // The target layers' residency a plan names where its experts differ between layers (the current layers' dense and
+  // K/V placement kept); empty where they are the same on every layer (the uniform count says it all).
+  std::vector<plan::LayerResidency> new_planner_residency_of_plan(const plan::OffloadPlan& plan) const;
+  // Whether the plan puts any layer's dense weights or experts anywhere but where the open model has them now.
+  bool new_planner_plan_changes_residency(const plan::OffloadPlan& plan) const;
+  // The load kept this layer's experts wholly resident and the backend cannot change a layer it kept whole.
+  bool new_planner_layer_experts_fixed(size_t layer) const;
   struct NewPlannerReplaceRequest {
     int gpu_layers = -1;
     int gpu_experts_per_layer = -1;
@@ -721,8 +796,15 @@ class Engine {
     bool own_row_buffers = false;
     bool has_order = false;
     bool has_cold_path = false;
-    // When set and single_plan_table is built, look up placement via pick_offload_plan.
+    // When set and single_plan_prices is built, look up placement via pick_offload_plan.
     std::optional<plan::WorkKey> pick_key;
+    plan::SessionKvState pick_session_kv;
+    // Section 3 loan outward move: non-empty borrow tag (e.g. "borrow").
+    // Validated by check_borrow_target_for_step_b; arms deferred_return on apply.
+    std::optional<std::string> borrow_target;
+    // Optional execution plan (cold_path / order / own_row_buffers) lowered for a
+    // temporary loan pass inside apply_candidate without changing opened_placement.
+    std::optional<plan::OffloadPlan> loan_exec_plan;
     bool in_place = true;
     bool another_request_open = false;
     bool move_requested = true;
@@ -743,6 +825,9 @@ class Engine {
     bool applied_via_l4 = false;
     bool relayout_moved = false;
     uint64_t relayout_bytes = 0;
+    // Non-owning handle to the temporary wide prefill plan allocated during a
+    // Section 3 loan apply_candidate (freed by settle_replace_return before grow-back).
+    flyx_plan* loan_plan = nullptr;
   };
   // Post-load in-place placement replacement (PR 4 Step B Part 2, P7):
   // Pass-boundary validation goes strictly through MemoryTable::check_plan,
@@ -753,8 +838,8 @@ class Engine {
   bool new_planner_active() const { return new_planner_.initialized; }
   const plan::ChosenCandidate& new_planner_active_candidate() const { return new_planner_.active; }
   uint64_t new_planner_epoch() const { return new_planner_.epoch; }
-  const plan::PlanTable* new_planner_single_plan_table() const {
-    return new_planner_.single_plan_table ? &*new_planner_.single_plan_table : nullptr;
+  const plan::PlanPrices* new_planner_single_plan_prices() const {
+    return new_planner_.single_plan_prices ? &*new_planner_.single_plan_prices : nullptr;
   }
   std::optional<plan::MemoryReservation> new_planner_deferred_return() const {
     std::lock_guard<std::mutex> lock(borrow_mu_);
@@ -1047,6 +1132,9 @@ class Engine {
   bool settle_forced_return_locked(std::string* note);
   void note_forced_memory(int point);
   // The per-layer residency a movable open binds for the placement `oo`'s scalar caps name (engine.cpp).
+  void append_prefill_workspaces(plan::PlanFacts& facts, int width) const;
+  Session* planned_shape_owner_ = nullptr;  // guarded by borrow-then-session locks
+  std::vector<LayerShape> planned_shape_return_;
   bool movable_open_layout(const flyx_open_options& oo, std::vector<flyx_layer_residency>* layers,
                            std::vector<int32_t>* experts) const;
   struct ExpertArithmetic {
@@ -1174,6 +1262,7 @@ class Engine {
   std::unique_ptr<interfaces::Model> model_;          // the file as blocks, with the drafters in use
   flyx_bmodel* bm_ = nullptr;
   int prefill_align_ = 1, prefill_chunk_ = 1024;
+  mutable std::atomic<int> per_request_forced_rows_{0};  // bench per-request forced width (0: none), see above
   bool has_full_width_sample_ = true;
   int unmerged_chunk_ = 0;  // The load's own chunk where wider passes join it (prefill_base()).
   bool layer_major_widened_ = false;  // layer_major_passes widened prefill_chunk_ beyond the plain-pass workspace fit
@@ -1283,6 +1372,43 @@ class Engine {
   uint64_t host_weight_bytes_ = 0;  // host_weight_bytes()
   LoadReads::Record load_reads_;    // load_reads()
   std::unique_ptr<PlanShadow> plan_shadow_;
+  // Step 4 planner components (initialized ONLY when FLYX_USE_NEW_PLANNER is ON).
+  std::unique_ptr<exec::PlanTraceWriter> step4_plan_trace_;
+  std::unique_ptr<exec::LiveMeasurementSink> step4_sink_;
+  std::unique_ptr<exec::PlanPricesManager> step4_prices_mgr_;
+  bool new_planner_speed_injected_ = false;
+  std::string step4_cache_dir_;
+  exec::StartupCacheIdentity step4_cache_id_;
+  exec::RoundDistribution step4_round_dist_;
+  std::vector<plan::OffloadPlan> step4_captured_graphs_;
+  mutable std::atomic<uint64_t> step4_next_unit_id_{1};
+  mutable std::atomic<uint64_t> step4_next_gen_id_{1};
+  struct Step4PrefillPlanKey {
+    int rows = 0;
+    interfaces::ColdExpertPath cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+    interfaces::PrefillOrder order = interfaces::PrefillOrder::pass_by_pass;
+    bool own_row_buffers = false;
+    bool operator==(const Step4PrefillPlanKey&) const = default;
+  };
+  struct Step4RoundPlanKey {
+    int width = 0;
+    int drafter = -1;
+    bool given = false;
+    bool tree = false;
+    bool adaptive = false;
+    interfaces::ColdExpertPath cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+    bool operator==(const Step4RoundPlanKey&) const = default;
+  };
+  mutable std::mutex step4_cache_mu_;
+  std::vector<std::pair<Step4PrefillPlanKey, flyx_plan*>> step4_prefill_plan_cache_;
+  std::vector<std::pair<Step4RoundPlanKey, flyx_plan*>> step4_round_plan_cache_;
+  std::shared_ptr<const plan::MemoryTable> step4_runtime_table_;
+  std::optional<plan::BakedState> step4_runtime_baked_;
+  std::optional<plan::PlanFacts> step4_layout_facts_;
+  std::optional<plan::PlanFacts> step4_loan_facts_;
+  plan::PassDtypes step4_runtime_dtypes_{};
+  int step4_moe_prefill_min_rows_ = 0;
+  int step4_gdn_round_max_rows_ = 0;
   plan::SpeedTable new_planner_speed_;
   std::vector<std::pair<std::string, std::string>> new_planner_stage_kernels_;
   std::vector<plan::LayerResidency> loaded_layer_residency_;
@@ -1291,7 +1417,7 @@ class Engine {
   struct NewPlannerState {
     bool initialized = false;
     std::unique_ptr<plan::MemoryTable> table;
-    std::optional<plan::PlanTable> single_plan_table;
+    std::optional<plan::PlanPrices> single_plan_prices;
     plan::ChosenCandidate active;
     int gpu_layers = 0;
     uint64_t epoch = 0;
@@ -1309,6 +1435,7 @@ class Engine {
     int max_experts = 0;
     bool has_device_budget = false;
     bool exact_load = false;
+    bool whole_layers_fixed = false;  // backend ability: a layer the load kept whole cannot give experts up
     bool pinned_load = false;
     int vdev_abi = 0;
     int vquant_abi = 0;
@@ -1333,6 +1460,8 @@ class Engine {
       int source_rows_per_pass = 0;
       int target_rows_per_pass = 0;
       std::vector<int32_t> target_next_tokens;
+      // Temporary wide plan owned by an active Section 3 loan; freed before grow-back.
+      flyx_plan* temp_plan = nullptr;
     };
     std::optional<DeferredReturn> deferred_return;
     std::optional<flyx_memory_info> last_verified_memory;
@@ -1342,6 +1471,11 @@ class Engine {
   std::optional<plan::MemoryTable::AvailableMemory> new_planner_live_available(bool has_device_budget) const;
   std::vector<int32_t> new_planner_layer_experts(int cap, const std::vector<plan::LayerResidency>& layers,
                                                    int max_experts, const std::vector<NewPlannerLayerMeta>& meta) const;
+  // Moves the residency to `layers`' own per-layer expert counts where they differ between layers and the backend takes
+  // them (flyx_backend_abilities::per_layer_expert_counts: set_expert_residency_layers); else to `uniform_experts` a
+  // layer (set_expert_residency).  Returns as set_expert_residency does.
+  int new_planner_set_residency(int uniform_experts, const std::vector<plan::LayerResidency>& layers,
+                                flyx_residency_cost* out) const;
   flyx_open_options new_planner_build_open_opts(int gpu_layers, int gpu_experts, int ctx,
                                                 interfaces::ColdExpertPath cold_path, interfaces::PrefillOrder order,
                                                 const plan::KvTiers& tiers, int vdev_abi, int vquant_abi, int dw_abi,
@@ -1351,7 +1485,8 @@ class Engine {
                                        std::string* why) const;
   plan::MemoryTable::ObservedCandidateSizing new_planner_observe_post_open_sizing(
       const plan::QuoteRequest& q, const plan::MemoryTable::SizingInputs& inputs,
-      std::optional<int> prior_layers, std::optional<int> prior_experts, uint64_t prior_ws) const;
+      std::optional<int> prior_layers, std::optional<int> prior_experts, uint64_t prior_ws,
+      bool temporary_row_buffers = false) const;
   void trace_plan_event(const std::string& json_line) const;
   static std::string trace_json_escape(const std::string& s);
   mutable std::mutex host_keep_mu_;
@@ -1408,6 +1543,10 @@ struct NewPlannerLoadRequest {
   plan::PassRules split_rules;
   int workload_rows = 0;             // <= 0 defaults to min(base_rows, ctx_max)
   int workload_context_length = 0;   // context position for initial unit lookup
+  // Cold-boot hardware startup probe mode (real backend with ABI 90 startup probe, no cached
+  // kernel series yet): open R0 from choose_residency first, then measure missing scopes on the
+  // open backend and build PlanPrices immediately after open.
+  bool defer_pricing_until_post_open = false;
   // Canonical identifier of the active model-level drafter choice (e.g.
   // "dflash2", "mtp", "none"). Combined with MemoryTable active/demoted
   // drafters to require a demonstrably different drafter choice on OOM.
@@ -1450,7 +1589,7 @@ struct NewPlannerLoadResult {
   std::string refuse_reason;
   plan::MemoryNeeded::CandidateQuote winner;
   std::optional<plan::OffloadPlan> picked_plan;
-  std::optional<plan::PlanTable> built_table;
+  std::optional<plan::PlanPrices> built_prices;
   std::optional<NewPlannerOpenedState> observed_after_open;
   // Drafter ladder record: refused drafters with their named reasons.
   std::vector<std::pair<std::string, std::string>> refused_drafters;

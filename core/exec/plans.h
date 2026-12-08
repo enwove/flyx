@@ -5,6 +5,7 @@
 #include <string>
 
 #include "core/interfaces/model.h"
+#include "core/plan/offload_plan.h"
 #include "core/plan/plans.h"
 #include "flyx/backend_abi.h"
 
@@ -16,6 +17,15 @@ void free_plans(const flyx_backend_api* api, Plans* plans);
 // the load's shared ones and width left as they are.
 int lower_prefill(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model& model, int rows,
                   flyx_plan** out, bool temporary = false);
+
+// New planner (ABI 90): lower a prefill plan with explicit OffloadPlan cold_path, order, and own_row_buffers.
+int lower_prefill_with_plan(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model& model,
+                            const OffloadPlan& plan, int rows, flyx_plan** out);
+
+// New planner (ABI 90): lower a decode round plan with explicit cold_path.
+int lower_round_with_cold_path(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model& model, int k,
+                               int drafter, bool given_drafts, bool tree, interfaces::ColdExpertPath cold_path,
+                               flyx_plan** out, bool adaptive = false);
 
 // Lower the prefill plan and round plans via the backend API (see core/plan/plans.h for Plans fields).
 bool build(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model& model, int prefill_chunk,

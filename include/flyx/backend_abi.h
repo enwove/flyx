@@ -25,6 +25,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -89,8 +90,8 @@ extern "C" {
  *         and the head.  The blocks change their layout again.  A backend of any other ABI is refused
  *         (flyx_backend_abi_compatible): the core and its backends are built together, at one ABI, and none reads an
  *         older table. */
-/* ABI 93: exact whole-layer weight residency, directional move measurements, explicit prefill sub-pass width and a prefill workspace quote. */
-#define FLYX_BACKEND_ABI_VERSION 93u
+/* ABI 94 merges the planner measurement hooks with ABI 93. ABI 93: exact whole-layer weight residency, directional move measurements, explicit prefill sub-pass width and a prefill workspace quote. */
+#define FLYX_BACKEND_ABI_VERSION 94u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1883,6 +1884,173 @@ typedef struct {
 #define FLYX_ERR_OOM (-2)
 #define FLYX_ERR_DEVICE (-3)
 #define FLYX_ERR_HOST_OOM (-4)
+
+/* ABI 90: narrow startup measurement probe structs (offload-plan.md Section 11b). */
+typedef struct {
+  int32_t ok;
+  int32_t vram_skipped;
+  double min_ms;
+  double max_ms;
+  int32_t sample_count;
+  char error[192];
+} flyx_startup_point_result;
+
+typedef struct {
+  char stage_id[32];
+  char executed_kernel[48]; /* Section 11b Rule 10: exact kernel/graph name that actually ran (empty if unreported) */
+  double min_ms;
+  double max_ms;
+  int32_t sample_count;
+} flyx_startup_stage_timing;
+
+typedef struct {
+  int32_t block_index;
+  int32_t rows;
+  int32_t context_pos;
+  int32_t probe_max_ctx; /* >= context_pos + rows + FLYX_MAX_ROWS; all KV held on device */
+  int32_t repeats;
+  int32_t force_round;     /* 1: decode/round kernel side (< switch), 0: prefill kernel side (>= switch) */
+  int32_t fused;           /* 1: serving fused path */
+  int32_t bypass_cold_cpu; /* 1: GPU expert compute; 2: merge only; 3: activations only; 4: router only */
+} flyx_startup_stage_req;
+
+/* Additional ABI-90 startup requests use negative force_round, keeping the
+ * request/result layouts and function table unchanged. */
+enum {
+  FLYX_STARTUP_PASS_EMBED = -1,
+  FLYX_STARTUP_PREFILL_TAIL = -2,
+  FLYX_STARTUP_ROUND_TAIL = -3,
+  FLYX_STARTUP_ROUND_DISPATCH = -4,
+  FLYX_STARTUP_WIDTH_ROOM = -5,
+  FLYX_STARTUP_PASS_PLACEMENT = -6,
+  /* row-buffer lifecycle stages; sum_min/max carry free VRAM bytes before/after (bit-cast uint64_t). */
+  FLYX_STARTUP_ROW_BUFFERS = -8
+};
+
+typedef struct {
+  int32_t ok;
+  int32_t vram_skipped;
+  int32_t crossed_kv_boundary; /* 1 if KV crossed off device (host KV or strata copy) -> refuse */
+  int32_t n_stages;
+  int32_t sample_count;
+  double block_min_ms;
+  double block_max_ms;
+  double sum_min_ms;        /* min across repeats of sum_i stage_ms[rep][i] */
+  double sum_max_ms;        /* max across repeats of sum_i stage_ms[rep][i] */
+  double max_sum_diff_ms;   /* max across repeats of |sum_i stage_ms[rep][i] - block_ms[rep]| */
+  double event_overhead_ms; /* measured empty-stream event overhead from device */
+  flyx_startup_stage_timing stages[16];
+  char error[192];
+} flyx_startup_stages_result;
+
+typedef struct {
+  int32_t sm_clock_mhz;
+  int32_t mem_clock_mhz;
+} flyx_startup_gpu_clocks;
+
+typedef struct {
+  flyx_startup_gpu_clocks before;
+  flyx_startup_gpu_clocks after;
+  double block_ms;
+  double stage_ms;
+  char stage_id[32];
+  int32_t accepted;
+} flyx_startup_clock_sample;
+
+typedef void (*flyx_startup_clock_sample_fn)(void*, const flyx_startup_clock_sample*);
+
+typedef struct {
+  flyx_startup_gpu_clocks steady;
+  double warmup_ms;
+  int32_t rejected_samples;
+} flyx_startup_clock_report;
+
+typedef struct {
+  char stage_id[32];
+  char kernel_name[48];
+  int32_t row_lo;
+  int32_t row_hi; /* INT32_MAX for open upper range */
+} flyx_startup_stage_range;
+
+typedef struct {
+  int32_t gdn_round_max_rows;   /* <= uses fused gdn_round; > uses conv + recur */
+  int32_t attn_decode_max_rows; /* <= uses round/split; > uses flash/prefill */
+  int32_t moe_prefill_min_rows; /* MoE decode -> prefill switch threshold */
+  uint64_t gpu_l2_cache_bytes;  /* real GPU L2 cache size in bytes (cudaDeviceProp::l2CacheSize; 0 if unknown) */
+  uint64_t cpu_l3_cache_bytes;  /* real host CPU L3 cache size in bytes (OS cache query; 0 if unknown) */
+  /* Section 11b Rule 10: backend-reported captured graph widths and per-stage kernel row ranges. */
+  int32_t n_graph_widths;
+  int32_t graph_widths[16];
+  int32_t n_stage_ranges;
+  flyx_startup_stage_range stage_ranges[24];
+} flyx_startup_switch_info;
+
+/* ABI 90 optional model abilities. Zero is an unavailable placement or an empty path set. */
+enum flyx_placement_granularity {
+  FLYX_PLACEMENT_NONE = 0,
+  FLYX_PLACEMENT_LAYER_SUFFIX,
+  FLYX_PLACEMENT_EXPERT,
+  FLYX_PLACEMENT_EXPERT_PAGE,
+  FLYX_PLACEMENT_TABLE,
+};
+enum flyx_nonresident_path {
+  FLYX_PATH_LAYER_RING = 1u << 0,
+  FLYX_PATH_GPU_READS_RAM = 1u << 1,
+  FLYX_PATH_GPU_AND_CPU = 1u << 2,
+  FLYX_PATH_CPU = 1u << 3,
+};
+typedef struct {
+  int32_t can_place_at_load, load_granularity;
+  int32_t can_move_at_runtime, move_granularity;
+  uint32_t nonresident_paths; /* flyx_nonresident_path bits */
+} flyx_item_abilities;
+
+typedef struct {
+  flyx_item_abilities dense_layer, routed_expert, embed, head;
+  uint64_t routed_expert_page_bytes; /* CUDA VMM granularity when move_granularity is EXPERT_PAGE */
+  int32_t per_layer_expert_counts; /* set_expert_residency accepts independent layer counts */
+  uint32_t orders; /* bits indexed by flyx_program_order, excluding AUTO */
+  int32_t layer_by_layer_sub_pass_rows; /* configured sub-pass maximum; zero if unavailable */
+  int32_t prefill_launch_rows; /* device/kernel limit on a single launch before workspace or context */
+  int32_t max_pass_by_pass_rows; /* contiguous workspace widths from 1 through this width; zero if unknown or none */
+  int32_t max_layer_by_layer_rows; /* group widths above sub_pass_rows through this width */
+  int32_t n_graph_widths;
+  int32_t graph_widths[FLYX_MAX_WIDE_ROWS]; /* widths of lowered, graph-eligible round plans */
+  int32_t n_captured_graph_widths;
+  int32_t captured_graph_widths[FLYX_MAX_WIDE_ROWS]; /* widths with a successful graph capture recorded */
+  int32_t n_prefill_widths;
+  /* Sorted measurement ladder for the backend's launch widths, independent of workspace fit. */
+  int32_t prefill_widths[2 * 24 + FLYX_MAX_WIDE_ROWS + 1];
+  /* ABI 91, appended so an older backend leaves it zero: a layer whose experts the load kept wholly resident cannot
+   * give them up through set_expert_residency_layers (it refuses before moving a page). */
+  int32_t whole_layer_experts_fixed;
+} flyx_backend_abilities;
+
+typedef struct {
+  uint64_t workspace_bytes; /* full shared workspace at the requested width/order */
+  uint64_t workspace_budget_bytes; /* live free memory over the allocator floor plus the shared slab */
+} flyx_prefill_workspace;
+
+/* ABI 91: joint class-specific concurrent host RAM contention measurement (Section 5 item e).
+ * Reports conservative (max over repeats) durations in ms at matched bytes, thread count, and host class. */
+typedef struct {
+  int32_t ok;
+  int32_t vram_skipped;
+  int32_t sample_count;
+  int32_t cpu_threads;
+  uint64_t probe_bytes;
+  double cpu_solo_ms;
+  double dma_h2d_solo_ms;
+  double dma_d2h_solo_ms;
+  double concurrent_cpu_h2d_cpu_ms;
+  double concurrent_cpu_h2d_dma_ms;
+  double concurrent_cpu_d2h_cpu_ms;
+  double concurrent_cpu_d2h_dma_ms;
+  double concurrent_h2d_d2h_h2d_ms;
+  double concurrent_h2d_d2h_d2h_ms;
+  char error[192];
+} flyx_startup_concurrent_ram_result;
+
 typedef struct flyx_backend_api {
   uint32_t abi_version;
   uint32_t struct_size;
@@ -2226,6 +2394,45 @@ typedef struct flyx_backend_api {
    * fields that keep a slot per sub-pass. */
   int (*prefill_workspace)(flyx_bmodel* m, const flyx_program* program, uint64_t* device_bytes,
                            uint64_t* carried_bytes_per_row);
+  /* ABI 90 optional startup measurement tail (offload-plan.md Section 11b / Section 5 item e).
+   * Size-checked separately; off unless startup measurement explicitly calls them; NULL when unimplemented;
+   * changes zero serving paths. */
+  int (*startup_query_switches)(flyx_bmodel* m, flyx_startup_switch_info* out);
+  int (*startup_measure_event_overhead)(int32_t repeats, flyx_startup_point_result* out);
+  int (*startup_measure_pcie)(int32_t direction /*0=h2d, 1=d2h*/, int32_t pinned /*1=pinned, 0=pageable*/,
+                              uint64_t bytes, int32_t repeats, flyx_startup_point_result* out);
+  int (*startup_measure_stages)(flyx_bmodel* m, const flyx_startup_stage_req* req, flyx_startup_stages_result* out);
+  int (*startup_measure_cpu_moe)(flyx_bmodel* m, int32_t block_index, int32_t rows, int32_t cpu_threads,
+                                 int32_t repeats, flyx_startup_point_result* out);
+  int (*startup_measure_graph_capture)(flyx_bmodel* m, int32_t repeats, flyx_startup_point_result* out);
+  int (*startup_measure_concurrent_ram)(int32_t pinned /*1=pinned, 0=pageable*/, uint64_t bytes,
+                                        int32_t cpu_threads, int32_t repeats,
+                                        flyx_startup_concurrent_ram_result* out);
+  /* Optional ABI 90 tail. Both queries are read-only. Query after lowering round plans to see their graph widths.
+   * The workspace fit is for the loaded placement and current free VRAM. Session limits (seq_limits), KV and any
+   * additional scratch still belong in admission. Use startup_query_switches for the kernel names at each width. */
+  int (*backend_abilities)(flyx_bmodel* m, flyx_backend_abilities* out);
+  int (*prefill_workspace_budget)(flyx_bmodel* m, int32_t rows, int32_t order, flyx_prefill_workspace* out);
+  /* ABI 91, optional: set_expert_residency with each layer's own count.  `experts_per_layer` holds one count for every
+   * target layer in layer order (zero for a layer without routed experts), as the exact load's layer_gpu_experts do;
+   * n_layers 0 with a null array asks only, as set_expert_residency(-1) does.  Layers that read one shared expert
+   * table take one count, a layer the load kept resident takes its expert count, and an exact load's counts align to
+   * its page granularity; a count the backend cannot take fails with a negative code and nothing moves.  Returns and
+   * *out as set_expert_residency's.  Where it is present the backend reports
+   * flyx_backend_abilities::per_layer_expert_counts. */
+  int (*set_expert_residency_layers)(flyx_bmodel* m, const int32_t* experts_per_layer, uint32_t n_layers,
+                                     flyx_residency_cost* out);
+  /* Optional ABI 91 tail. Exact device page bytes a movable target layer would hold at this expert count.
+   * Return nonzero for unsupported counts and layers. The difference between two quotes is the move's page bytes.
+   * It omits permanently resident planes and carries no assumptions about host copies. */
+  int (*expert_device_page_bytes)(flyx_bmodel* m, int32_t layer, int32_t count, uint64_t* out);
+  /* Optional. For a mapped expert layer at an exact resident count, return the minimum prefill rows
+   * for staged projections and their copy bytes, ordered gate (or gate/up together), up, down. */
+  int (*expert_prefill_copy)(flyx_bmodel* m, int32_t layer, int32_t count, int32_t* min_rows, uint64_t bytes[3]);
+  /* Optional timing probe with device clock readings for each event-timed repeat. */
+  int (*startup_measure_clocked_stages)(flyx_bmodel* m, const flyx_startup_stage_req* req,
+                                        flyx_startup_stages_result* out, flyx_startup_clock_report* clocks,
+                                        flyx_startup_clock_sample_fn record, void* context);
 } flyx_backend_api;
 
 /* A backend of this ABI, its whole table: the core and its backends are built together, and a table of any other ABI
@@ -2251,6 +2458,82 @@ static inline int flyx_backend_has_exact_load(const flyx_backend_api* api) {
 static inline int flyx_backend_has_pinned_load(const flyx_backend_api* api) {
   return flyx_backend_has_exact_load(api) && api->estimate_load_layout_with_pinned_room &&
          api->open_layout_with_pinned_room;
+}
+/* True only where ABI 90 optional startup measurement entry points are present and non-NULL. */
+static inline int flyx_backend_has_startup_probe(const flyx_backend_api* api) {
+  if (!api) return 0;
+  if (api->abi_version < 90u) return 0;
+  if (api->struct_size <
+      (uint32_t)(offsetof(flyx_backend_api, startup_measure_graph_capture) +
+                 sizeof(api->startup_measure_graph_capture)))
+    return 0;
+  return api->startup_measure_event_overhead != 0 && api->startup_measure_pcie != 0 &&
+         api->startup_measure_stages != 0 && api->startup_measure_cpu_moe != 0 &&
+         api->startup_measure_graph_capture != 0;
+}
+/* True only where ABI 90 optional concurrent RAM contention probe is present and non-NULL. */
+static inline int flyx_backend_has_concurrent_ram_probe(const flyx_backend_api* api) {
+  if (!api) return 0;
+  if (api->abi_version < 90u) return 0;
+  if (api->struct_size <
+      (uint32_t)(offsetof(flyx_backend_api, startup_measure_concurrent_ram) +
+                 sizeof(api->startup_measure_concurrent_ram)))
+    return 0;
+  return api->startup_measure_concurrent_ram != 0;
+}
+
+static inline int flyx_backend_has_abilities(const flyx_backend_api* api) {
+  return api && api->abi_version >= 90u &&
+         api->struct_size >= (uint32_t)(offsetof(flyx_backend_api, backend_abilities) + sizeof(api->backend_abilities)) &&
+         api->backend_abilities;
+}
+
+static inline int flyx_backend_has_residency_layers(const flyx_backend_api* api) {
+  return api && api->abi_version >= 91u &&
+         api->struct_size >= (uint32_t)(offsetof(flyx_backend_api, set_expert_residency_layers) +
+                                       sizeof(api->set_expert_residency_layers)) &&
+         api->set_expert_residency_layers;
+}
+
+static inline int flyx_backend_has_expert_device_page_bytes(const flyx_backend_api* api) {
+  return api && api->abi_version >= 91u &&
+         api->struct_size >= (uint32_t)(offsetof(flyx_backend_api, expert_device_page_bytes) +
+                                       sizeof(api->expert_device_page_bytes)) &&
+         api->expert_device_page_bytes;
+}
+
+static inline int flyx_backend_has_expert_prefill_copy(const flyx_backend_api* api) {
+  return api && api->struct_size >= (uint32_t)(offsetof(flyx_backend_api, expert_prefill_copy) +
+                                               sizeof(api->expert_prefill_copy)) && api->expert_prefill_copy;
+}
+
+static inline int flyx_backend_has_startup_clocked_stages(const flyx_backend_api* api) {
+  return api && api->struct_size >= (uint32_t)(offsetof(flyx_backend_api, startup_measure_clocked_stages) +
+      sizeof(api->startup_measure_clocked_stages)) && api->startup_measure_clocked_stages;
+}
+
+static inline int flyx_backend_has_prefill_workspace_budget(const flyx_backend_api* api) {
+  return api && api->abi_version >= 90u &&
+         api->struct_size >= (uint32_t)(offsetof(flyx_backend_api, prefill_workspace_budget) + sizeof(api->prefill_workspace_budget)) &&
+         api->prefill_workspace_budget;
+}
+
+/* Query the optional extension, including the fixed host-only contract of the built-in CPU reference backend.
+ * Returns 1 when no report is available and a negative code on a query error. */
+static inline int flyx_backend_query_abilities(const flyx_backend_api* api, flyx_bmodel* m,
+                                               flyx_backend_abilities* out) {
+  if (!out || !m) return -1;
+  if (flyx_backend_has_abilities(api)) return api->backend_abilities(m, out);
+  const flyx_backend_abilities empty = {0};
+  *out = empty;
+  if (!flyx_backend_abi_compatible(api) || !api->name || strcmp(api->name, "cpu_ref") != 0) return 1;
+  out->dense_layer.nonresident_paths = FLYX_PATH_CPU;
+  out->routed_expert.nonresident_paths = FLYX_PATH_CPU;
+  out->embed.nonresident_paths = FLYX_PATH_CPU;
+  out->head.nonresident_paths = FLYX_PATH_CPU;
+  out->orders = 1u << FLYX_PROGRAM_ORDER_PASS_BY_PASS;
+  out->prefill_launch_rows = INT32_MAX - FLYX_MAX_ROWS;
+  return 0;
 }
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);

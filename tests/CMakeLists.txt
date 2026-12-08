@@ -250,16 +250,23 @@ flyx_add_unit_test(time_source_test core/plan/time_source_test.cpp)
 flyx_add_unit_test(pass_pricer_test core/plan/pass_pricer_test.cpp)
 flyx_add_unit_test(move_cost_test core/plan/move_cost_test.cpp)
 flyx_add_unit_test(choose_test core/plan/choose_test.cpp)
-flyx_add_unit_test(candidate_source_test core/plan/candidate_source_test.cpp)
+flyx_add_unit_test(layout_generator_test core/plan/layout_generator_test.cpp)
+flyx_add_unit_test(offload_planner_test core/plan/offload_planner_test.cpp)
 flyx_add_unit_test(price_test core/plan/price_test.cpp)
-flyx_add_unit_test(plan_table_test core/plan/plan_table_test.cpp)
+flyx_add_unit_test(residency_test core/plan/residency_test.cpp)
+flyx_add_unit_test(plan_prices_test core/plan/plan_prices_test.cpp)
 flyx_add_unit_test(plan_trace_test core/plan/plan_trace_test.cpp)
 flyx_add_unit_test(memory_table_test core/plan/memory_table_test.cpp)
-flyx_add_unit_test(residency_test core/plan/residency_test.cpp)
 flyx_add_unit_test(apply_candidate_test core/exec/apply_candidate_test.cpp)
 flyx_add_unit_test(shape_executor_test core/exec/shape_executor_test.cpp)
 flyx_register_test(shape_executor shape_executor_test)
 flyx_add_unit_test(borrow_atomicity_test core/exec/borrow_atomicity_test.cpp)
+flyx_add_unit_test(startup_measurement_test core/exec/startup_measurement_test.cpp)
+flyx_add_unit_test(measurement_sink_test core/exec/measurement_sink_test.cpp)
+flyx_add_unit_test(plan_runtime_test core/exec/plan_runtime_test.cpp)
+flyx_add_unit_test(step4_plan_trace_test core/exec/step4_plan_trace_test.cpp)
+flyx_add_unit_test(step4_startup_probe e2e/step4_startup_probe.cpp)
+flyx_add_unit_test(step4_offline_optimum e2e/step4_offline_optimum.cpp)
 flyx_add_unit_test(new_planner_load_test core/exec/new_planner_load_test.cpp)
 add_dependencies(new_planner_load_test flyx-cpu_ref)
 flyx_add_unit_test(new_planner_replace_test core/exec/new_planner_replace_test.cpp)
@@ -271,6 +278,8 @@ flyx_add_unit_test(load_fit_test core/plan/load_fit_test.cpp)
 flyx_add_unit_test(file_fit_test core/plan/file_fit_test.cpp)
 flyx_add_unit_test(prefill_borrow_test core/plan/prefill_borrow_test.cpp)
 flyx_add_unit_test(prefill_chunk_test core/exec/prefill_chunk_test.cpp)
+flyx_add_unit_test(bench_per_request_width_test core/exec/bench_per_request_width_test.cpp)
+add_dependencies(bench_per_request_width_test flyx-cpu_ref)
 flyx_add_unit_test(golden_test e2e/golden_test.cpp)
 flyx_add_unit_test(gguf_test core/modelfile/gguf_test.cpp)
 flyx_add_unit_test(ggml_test ops/dtype/ggml_test.cpp)
@@ -374,6 +383,10 @@ add_executable(draft_ring_test backends/cuda/draft_ring_test.cpp)
 target_include_directories(draft_ring_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include)
 add_executable(window_ring_test backends/cuda/window_ring_test.cpp)
 target_include_directories(window_ring_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include)
+add_executable(probe_routes_test backends/cuda/probe_routes_test.cpp)
+target_include_directories(probe_routes_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include)
+add_executable(moe_pairs16_test backends/cuda/moe_pairs16_test.cpp)
+target_include_directories(moe_pairs16_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include)
 add_executable(strata_profile_test backends/cuda/strata_profile_test.cpp
                ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/strata_profile.cpp)
 target_include_directories(strata_profile_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include)
@@ -601,6 +614,8 @@ add_test(NAME snapshot_store COMMAND snapshot_store_test)
 add_test(NAME strata_snapshot COMMAND strata_snapshot_test)
 flyx_register_test(draft_ring draft_ring_test)
 flyx_register_test(window_ring window_ring_test)
+flyx_register_test(probe_routes probe_routes_test)
+flyx_register_test(moe_pairs16 moe_pairs16_test)
 flyx_register_test(strata_profile strata_profile_test)
 flyx_register_test(copy_calendar copy_calendar_test)
 flyx_register_test(working_set working_set_test)
@@ -648,19 +663,24 @@ add_test(NAME time_source COMMAND time_source_test)
 add_test(NAME pass_pricer COMMAND pass_pricer_test)
 add_test(NAME move_cost COMMAND move_cost_test)
 add_test(NAME choose COMMAND choose_test)
-add_test(NAME candidate_source COMMAND candidate_source_test)
+add_test(NAME layout_generator COMMAND layout_generator_test)
+add_test(NAME offload_planner COMMAND offload_planner_test)
 add_test(NAME price COMMAND price_test)
-add_test(NAME plan_table COMMAND plan_table_test)
+add_test(NAME residency COMMAND residency_test)
+add_test(NAME plan_prices COMMAND plan_prices_test)
 add_test(NAME plan_trace COMMAND plan_trace_test)
 # The single concrete L2 MemoryTable quote contract (pure CPU, no CUDA).
 add_test(NAME memory_table COMMAND memory_table_test)
-# PR 4 Step B per-layer residency seam (choose_residency/resplit, pure CPU, no CUDA).
-add_test(NAME residency COMMAND residency_test)
 # The L4 apply_candidate entry skeleton: applied/rejected/return_later/isolated (pure CPU, no CUDA).
 add_test(NAME apply_candidate COMMAND apply_candidate_test)
 # Borrow/return atomicity fault matrix (Track D): every borrow/return change
 # through L4 ends in exactly one of the four states (pure CPU, no CUDA).
 add_test(NAME borrow_atomicity COMMAND borrow_atomicity_test)
+add_test(NAME startup_measurement COMMAND startup_measurement_test)
+add_test(NAME measurement_sink COMMAND measurement_sink_test)
+add_test(NAME plan_runtime COMMAND plan_runtime_test)
+add_test(NAME step4_plan_trace COMMAND step4_plan_trace_test)
+add_test(NAME step4_offline_optimum COMMAND step4_offline_optimum)
 # PR 4 Step A straight-line new-planner load behind FLYX_USE_NEW_PLANNER (pure CPU, no CUDA).
 add_test(NAME new_planner_load COMMAND new_planner_load_test)
 # PR 4 Step B Part 2 in-place placement replacement P7 behind FLYX_USE_NEW_PLANNER (pure CPU, no CUDA).
@@ -700,6 +720,10 @@ add_test(NAME request COMMAND request_test ${ASSETS}/tiny.flyx
                                  ${CMAKE_SOURCE_DIR}/tests/core/render/templates/qwen3.5.jinja
                                  ${ASSETS}/tiny_llama.flyx ${ASSETS}/tiny_gpt_oss.gguf)
 set_tests_properties(request PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
+# Bench --prompts per-request width and prefix-reuse (CPU-only side lane): the single forced-width path and no
+# leak, plus prefix_reuse plumbing, on the tiny model (cpu_ref backend).
+add_test(NAME bench_per_request_width COMMAND bench_per_request_width_test ${ASSETS}/tiny.flyx)
+set_tests_properties(bench_per_request_width PROPERTIES FIXTURES_REQUIRED assets)
 add_test(NAME ref_sums COMMAND sums_test)
 add_test(NAME vision COMMAND vision_test)
 set_tests_properties(vision PROPERTIES WORKING_DIRECTORY "$<TARGET_FILE_DIR:vision_test>")
@@ -733,6 +757,11 @@ flyx_add_py_test(converter ${CMAKE_SOURCE_DIR}/tests/python/convert/convert_test
 # flyx bench --prompts: each line's prompt, the generated tokens and rounds in the record (an end token accepted as a
 # draft marked), drafted answers plain's, bad prompts and output paths refused before anything runs.
 flyx_add_py_test(bench_prompts ${CMAKE_SOURCE_DIR}/tests/apps/flyx-cli/bench_prompts_test.py
+                 ARGS $<TARGET_FILE:flyx-cli> ${ASSETS} ${CMAKE_SOURCE_DIR}/tests/core/render/templates/qwen3.5.jinja
+                 FIXTURES assets)
+# flyx bench --prompts per-request controls (CPU-only side lane): "prefill_chunk" and "prefix_reuse" parsed with
+# line numbers, recorded per prompt, bad values refused before anything runs.
+flyx_add_py_test(bench_per_request_width_cli ${CMAKE_SOURCE_DIR}/tests/apps/flyx-cli/bench_per_request_width_test.py
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS} ${CMAKE_SOURCE_DIR}/tests/core/render/templates/qwen3.5.jinja
                  FIXTURES assets)
 # The same where a chat without thinking carries a reply grammar (the tiny Inkling-2 model inkling2_cpu_ref writes):
@@ -1124,6 +1153,11 @@ if(TARGET flyx-cuda)
   # exits 1 when a timing's first round starts elsewhere (every one after the first did, each where the last ended).
   add_test(NAME tree_bench_context COMMAND tree_bench ${ASSETS}/tiny_llama.flyx --ctx-at 40 --widths 1,3,7 --rounds 4)
   set_tests_properties(tree_bench_context PROPERTIES FIXTURES_REQUIRED assets)
+  add_executable(step4_startup_cuda_test e2e/step4_startup_cuda_test.cpp)
+  target_link_libraries(step4_startup_cuda_test PRIVATE flyx_core)
+  add_test(NAME step4_startup_cuda
+           COMMAND step4_startup_cuda_test ${ASSETS}/tiny_qwen3_gguf.gguf ${qwen4exp_assets}/qwen4exp_official_moe.gguf)
+  set_tests_properties(step4_startup_cuda PROPERTIES FIXTURES_REQUIRED "gguf_assets;qwen4exp_models")
   get_property(flyx_gpu_tests DIRECTORY PROPERTY TESTS)
   list(REMOVE_ITEM flyx_gpu_tests ${flyx_cpu_tests})
   set_property(TEST ${flyx_gpu_tests} residual_decision vision APPEND PROPERTY LABELS gpu)

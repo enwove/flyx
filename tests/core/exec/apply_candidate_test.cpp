@@ -4,8 +4,8 @@
 #include <string>
 
 #include "core/exec/apply_candidate.h"
-#include "core/plan/candidate_source.h"
-#include "core/plan/plan_table.h"
+#include "core/exec/post_open_quotes.h"
+#include "core/plan/plan_prices.h"
 #include "core/plan/memory_table.h"
 #include "tests/common/check.h"
 #include "tests/common/borrow_test_helpers.h"
@@ -56,8 +56,7 @@ plan::ChosenCandidate candidate(const std::string& id, uint64_t device_bytes) {
   plan::ChosenCandidate c;
   c.present = true;
   c.candidate_id = id;
-  c.placement.experts_per_layer = 4;
-  c.placement.rows_per_pass = 1024;
+  c.placement = plan::make_uniform_plan(1, true, 4, 1024);
   c.device_bytes = device_bytes;
   return c;
 }
@@ -2535,10 +2534,8 @@ int main() {
     plan::ChosenCandidate cur;
     cur.present = true;
     cur.candidate_id = live_id;
-    cur.placement.experts_per_layer = auth.gpu_experts_per_layer;
-    cur.placement.rows_per_pass = auth.rows_per_pass;
-    cur.placement.order = auth.order;
-    cur.placement.cold_path = auth.cold_path;
+    cur.placement = plan::make_uniform_plan(1, true, auth.gpu_experts_per_layer, auth.rows_per_pass,
+                                            auth.cold_path, auth.order);
     cur.device_bytes = auth.device_bytes;
     bool moved = false;
     plan::ApplyBackend b;
@@ -2617,10 +2614,8 @@ int main() {
         plan::ChosenCandidate forged;
         forged.present = true;
         forged.candidate_id = qc.candidate_id;
-        forged.placement.experts_per_layer = qc.gpu_experts_per_layer;
-        forged.placement.rows_per_pass = qc.rows_per_pass;
-        forged.placement.order = qc.order;
-        forged.placement.cold_path = qc.cold_path;
+        forged.placement = plan::make_uniform_plan(1, true, qc.gpu_experts_per_layer, qc.rows_per_pass,
+                                                   qc.cold_path, qc.order);
         plan::ApplyRequest mut_req;
         mut_req.current = forged;
         mut_req.desired = forged;
@@ -3659,12 +3654,8 @@ int main() {
       bk.shared_row_buffers = 256;
       bk.start_candidate_id = start_id;
       bk.end_candidate_id = start_id;
-      plan::OffloadPlan p_tgt;
-      p_tgt.experts_per_layer = 4;
-      p_tgt.rows_per_pass = 256;
-      plan::OffloadPlan p_start;
-      p_start.experts_per_layer = 8;
-      p_start.rows_per_pass = 128;
+      const plan::OffloadPlan p_tgt = plan::make_uniform_plan(1, true, 4, 256);
+      const plan::OffloadPlan p_start = plan::make_uniform_plan(1, true, 8, 128);
       bk.cached_graph_plans = {p_tgt, p_start};
       bk.return_graph_plan = p_start;
 
@@ -3714,13 +3705,25 @@ int main() {
       plan::TimeSource ts(sp, plan::BatchKind::single);
       plan::PassPricer pricer(bk, sp, plan::BatchKind::single, lfn, 1);
       plan::MoveCost moves(ts);
-      auto ptbl = plan::PlanTable::build(plan::PlanDomain{plan::BatchKind::single, 256, 256}, mt, pricer, moves,
-                                         plan::choose, &qerr, "handoff-e2e");
-      check(ptbl.has_value() && ptbl->valid, "handoff PlanTable builds (" + qerr + ")");
+      plan::PlanTrafficOverlay ov;
+      ov.evict_bytes = out_q.download_bytes.value_or(0);
+      ov.reload_bytes = out_q.upload_bytes.value_or(0);
+      ov.return_evict_bytes = ret_q_v0.download_bytes;
+      ov.return_reload_bytes = ret_q_v0.upload_bytes;
+      ov.outward_quote = plan::QuoteRef{out_q.candidate_id, out_q.quote_id, out_q.quote_version};
+      ov.return_quote = plan::QuoteRef{ret_q_v0.candidate_id, ret_q_v0.quote_id, ret_q_v0.quote_version};
+      ov.return_quote_request = req_ret;
+      ov.return_plan = p_start;
+      ov.return_fence_bytes = kFence;
+      auto ptbl = plan::PlanPrices::build(plan::PlanDomain{plan::BatchKind::single, 256, 256},
+                                          std::vector<plan::OffloadPlan>{p_tgt},
+                                          std::vector<plan::PlanTrafficOverlay>{ov},
+                                          pricer, moves, plan::choose, &qerr, "handoff-e2e");
+      check(ptbl.has_value() && ptbl->valid, "handoff PlanPrices builds (" + qerr + ")");
       if (ptbl) {
         plan::PickScratch sc;
         ptbl->init_scratch(sc);
-        const auto picked = plan::pick_offload_plan(*ptbl, plan::make_single_key(256, 0), sc);
+        const auto picked = plan::pick_offload_plan(*ptbl, plan::make_single_key(256), sc);
         check(picked.plan && picked.outward_quote && picked.return_quote && picked.return_quote_request &&
                   picked.return_plan,
               "PickedPlan carries outward_quote, return_quote, return_quote_request, and return_plan");
@@ -3728,6 +3731,7 @@ int main() {
         if (picked.outward_quote && picked.return_quote && picked.return_quote_request && picked.return_plan) {
           std::string pending_next_cand;
           std::string pending_next_qid;
+          std::optional<uint64_t> live_host_pinned = 16ull << 30;
           plan::ApplyBackend ab;
           ab.memory_table = &mt;
           ab.verify_old = [] { return true; };
@@ -3747,7 +3751,7 @@ int main() {
             s.candidate = candidate(live_cand_id, 4ull << 30);
             s.device_free = live_free_vram;
             s.resource_version = live_res_ver;
-            s.host_pinned_free = 16ull << 30;
+            s.host_pinned_free = live_host_pinned;
             s.host_pageable_free = 16ull << 30;
             return s;
           };
@@ -3858,6 +3862,17 @@ int main() {
           live_epoch = 4;
           hi.outward_result.published_quote_version = 4;
 
+          // Backlog (a): prepare_return_apply_request matches settle_return's incremental
+          // pinned rule — with new_pinned == 0 on return, host_pinned_free may be unknown!
+          live_host_pinned = std::nullopt;
+          const auto prep_no_pin = plan::prepare_return_apply_request(hi, ab);
+          check(prep_no_pin.ok && prep_no_pin.quote.candidate_id == start_id,
+                "prepare_return_apply_request accepts unknown host_pinned_free when new_pinned == 0 (" +
+                    prep_no_pin.reason + ")");
+
+          live_host_pinned = 16ull << 30;
+          ++live_epoch;
+          hi.outward_result.published_quote_version = live_epoch;
           const auto prep = plan::prepare_return_apply_request(hi, ab);
           check(prep.ok && prep.quote.candidate_id == start_id && prep.quote.quote_version == live_epoch,
                 "prepare_return_apply_request succeeds at tight 2 GiB VRAM without double-counting fence (" +
@@ -4475,6 +4490,715 @@ int main() {
       } else {
         check(result.status == plan::ApplyStatus::applied && moves == 1 && sizing_calls == 1 && snapshots == 3,
               "B6: CPU admission tolerates 4 KiB of host jitter on every read (" + result.reason + ")");
+      }
+    }
+  }
+
+  {
+    // Width and placement are chosen together: after a load that leaves little room (the 5070 Ti run at 32K: 1076 MiB
+    // free, 766 MiB of it for the session still to open, 310 MiB for a move), every wider pass is quoted with the
+    // experts its loan gives back, and the quotes whose workspace the dropped experts pay for pass the room. The pass
+    // widths 512 to 4096 come with 16..48 experts a layer given up, none of them held to the widths that fit beside
+    // the experts the load kept.
+    constexpr uint64_t mib = 1ull << 20;
+    constexpr uint64_t gib = 1ull << 30;
+    constexpr uint64_t expert_bytes = 48 * mib;
+    const uint64_t free_vram = 1076 * mib, session = 766 * mib, room = free_vram - session;
+    test::FakeSizingProvider provider;
+    provider.resource_snapshot = [=]() -> std::optional<plan::MemoryTable::AvailableMemory> {
+      return avail_snap(free_vram, 16 * gib, 16 * gib);
+    };
+    provider.main_model_memory = [=](const plan::QuoteRequest& qr) {
+      plan::MemoryTable::MainModelMemory m;
+      m.device_bytes = uint64_t(std::max(0, qr.gpu_experts_per_layer)) * expert_bytes + 1 * gib;
+      return m;
+    };
+    provider.seq_size = [=](const plan::QuoteRequest& qr) {
+      flyx_seq_size s{};
+      s.device = session;
+      s.device_positions = qr.layout.device_positions;
+      s.copies = qr.layout.copy_host;
+      s.strata_from = qr.layout.strata_from;
+      return s;
+    };
+    provider.workspace_quote = [=](const plan::QuoteRequest& qr) -> std::optional<uint64_t> {
+      if (!qr.borrow_target.has_value() && qr.rows_per_pass <= 256) return uint64_t{0};
+      return 26 * mib + 606208ull * uint64_t(qr.rows_per_pass);  // the Inkling file's 606,208 bytes a row
+    };
+    provider.move_bytes = [=](const plan::QuoteRequest& qr) {
+      uint64_t src = 64;
+      if (qr.current_candidate_id.has_value()) {
+        int l = 0, e = 0;
+        if (std::sscanf(qr.current_candidate_id->c_str(), "L%d/E%d/", &l, &e) == 2) src = uint64_t(std::max(0, e));
+      }
+      const uint64_t dst = uint64_t(std::max(0, qr.gpu_experts_per_layer));
+      return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{
+          src > dst ? (src - dst) * expert_bytes : 0, dst > src ? (dst - src) * expert_bytes : 0};
+    };
+    std::vector<plan::MemoryEntry> entries;
+    for (int e = 0; e < 128; ++e) {
+      plan::MemoryEntry me;
+      me.layer = 0;
+      me.expert = e;
+      me.kind = plan::MemoryEntry::Kind::moe_expert;
+      me.location = plan::MemoryLocation::gpu;
+      me.bytes = expert_bytes;
+      entries.push_back(me);
+    }
+    test::ObservedMemoryTable table(provider, entries);
+    const flyx_seq_layout lay{8192, 8192, 0, 0, 0, 0};
+    const auto order = interfaces::PrefillOrder::pass_by_pass;
+    const auto cold = interfaces::ColdExpertPath::gpu_reads_ram;
+    const std::string start_id = plan::format_candidate_id(1, 64, 8192, 0, 0, order, cold, std::nullopt, 256);
+
+    exec::PostOpenQuoteGrid grid;
+    grid.gpu_layers = 1;
+    grid.r0_experts = 64;
+    grid.shared_row_buffers = 256;
+    grid.committed_sessions = 1;
+    grid.start_candidate_id = start_id;
+    grid.end_candidate_id = start_id;
+    grid.layout = lay;
+    grid.r0_layer_residency = {plan::LayerResidency{true, 64, 8192}};
+    grid.layer_expert_counts = {128};
+    grid.legal_widths = {256, 512, 1024, 2048, 4096};
+    grid.expert_grid = {0, 16, 32, 48, 64};
+    grid.cold_paths = {cold};
+    grid.orders = {order};
+    grid.layer_expert_range_bytes = [=](size_t, int from, int to) { return uint64_t(std::max(0, to - from)) * expert_bytes; };
+    grid.observe_sizing = [&](const plan::QuoteRequest& qr, const plan::MemoryTable::SizingInputs&, int, int) {
+      return test::observe_candidate(provider, qr, table.entries(), {});
+    };
+    const auto rep = exec::issue_post_open_quotes(table, grid, avail_snap(free_vram, 16 * gib, 16 * gib));
+    check(rep.loan_outward_quoted == 16 && rep.loan_refused == 0,
+          "joint widths: every width above the shared 256 is quoted with each expert drop (16 loan quotes, got " +
+              std::to_string(rep.loan_outward_quoted) + "; " + rep.first_refusal + ")");
+
+    auto loan_fits = [&](int e, int w, std::string* why = nullptr) {
+      const std::string id = plan::format_candidate_id(1, e, 8192, 0, 0, order, cold, std::string("borrow"), w);
+      const auto& issued = table.mt.issued_quotes();
+      for (const auto& issued_quote : issued)
+        if (issued_quote.second.candidate_id == id) return issued_quote.second.fits_room_for_move(room, why);
+      if (why) *why = "no quote " + id;
+      return false;
+    };
+    std::string why;
+    const bool wide_fit = loan_fits(48, 512, &why) && loan_fits(48, 1024) && loan_fits(32, 2048) && loan_fits(16, 4096);
+    check(wide_fit, "joint widths: 512, 1024, 2048 and 4096 rows each pass the 310 MiB room with the drop that pays for them (" +
+                        why + ")");
+    check(loan_fits(0, 4096), "joint widths: giving every expert up pays for 4096 rows");
+    check(!loan_fits(48, 2048, &why) && why.find("workspace 1268776960") != std::string::npos &&
+              why.find("return 805306368") != std::string::npos,
+          "joint widths: a drop too small for its workspace is refused naming upload, workspace, growth and return (" + why +
+              ")");
+    check(!loan_fits(32, 4096), "joint widths: 32 dropped experts (1536 MiB) cannot pay a 2394 MiB workspace");
+  }
+
+  {
+    // A loan's return fence is what the loan gives up where it can move experts, layer by layer: a layer the load kept
+    // whole adds nothing (the 5070 Ti run: fences of 13.6 to 24.2 GB beside the 3.5 GB the device offered refused every
+    // loan wider than 512 rows, because the fence summed the whole layers' experts the loan never moves).
+    constexpr uint64_t mib = 1ull << 20;
+    constexpr uint64_t gib = 1ull << 30;
+    constexpr uint64_t expert_bytes = 48 * mib;
+    test::FakeSizingProvider provider;
+    provider.resource_snapshot = [=]() -> std::optional<plan::MemoryTable::AvailableMemory> {
+      return avail_snap(8 * gib, 16 * gib, 16 * gib);
+    };
+    provider.main_model_memory = [=](const plan::QuoteRequest& qr) {
+      plan::MemoryTable::MainModelMemory m;
+      m.device_bytes = uint64_t(std::max(0, qr.gpu_experts_per_layer)) * expert_bytes + 1 * gib;
+      return m;
+    };
+    provider.seq_size = [=](const plan::QuoteRequest& qr) {
+      flyx_seq_size s{};
+      s.device = 128 * mib;
+      s.device_positions = qr.layout.device_positions;
+      s.copies = qr.layout.copy_host;
+      s.strata_from = qr.layout.strata_from;
+      return s;
+    };
+    provider.workspace_quote = [=](const plan::QuoteRequest& qr) -> std::optional<uint64_t> {
+      return qr.rows_per_pass <= 256 ? uint64_t{0} : 26 * mib + 606208ull * uint64_t(qr.rows_per_pass);
+    };
+    std::vector<plan::MemoryEntry> entries;
+    for (int l = 0; l < 3; ++l)
+      for (int e = 0; e < 128; ++e) {
+        plan::MemoryEntry me;
+        me.layer = l;
+        me.expert = e;
+        me.kind = plan::MemoryEntry::Kind::moe_expert;
+        me.location = plan::MemoryLocation::gpu;
+        me.bytes = expert_bytes;
+        entries.push_back(me);
+      }
+    test::ObservedMemoryTable table(provider, entries);
+    const flyx_seq_layout lay{8192, 8192, 0, 0, 0, 0};
+    const auto order = interfaces::PrefillOrder::pass_by_pass;
+    const auto cold = interfaces::ColdExpertPath::gpu_reads_ram;
+    const std::string start_id = plan::format_candidate_id(3, 64, 8192, 0, 0, order, cold, std::nullopt, 256);
+    exec::PostOpenQuoteGrid grid;
+    grid.gpu_layers = 3;
+    grid.r0_experts = 64;
+    grid.shared_row_buffers = 256;
+    grid.committed_sessions = 1;
+    grid.start_candidate_id = start_id;
+    grid.end_candidate_id = start_id;
+    grid.layout = lay;
+    grid.keep_whole_layers = true;
+    grid.r0_layer_residency = {plan::LayerResidency{true, 64, 8192}, plan::LayerResidency{true, 64, 8192},
+                               plan::LayerResidency{true, 128, 8192}};  // layer 2 kept whole at load
+    grid.layer_expert_counts = {128, 128, 128};
+    grid.legal_widths = {256, 1024};
+    grid.expert_grid = {16, 64};
+    grid.cold_paths = {cold};
+    grid.orders = {order};
+    grid.layer_expert_range_bytes = [=](size_t layer, int from, int to) {
+      uint64_t sum = 0;
+      for (const auto& en : entries)
+        if (size_t(en.layer) == layer && en.expert >= from && en.expert < to) sum += en.bytes;
+      return sum;
+    };
+    grid.observe_sizing = [&](const plan::QuoteRequest& qr, const plan::MemoryTable::SizingInputs&, int, int) {
+      return test::observe_candidate(provider, qr, table.entries(), {});
+    };
+    const auto rep = exec::issue_post_open_quotes(table, grid, avail_snap(8 * gib, 16 * gib, 16 * gib));
+    check(rep.loan_outward_quoted == 1 && rep.loan_refused == 0,
+          "loan fence: the 1024-row loan with 16 experts a layer is quoted (" + rep.first_refusal + ")");
+    const std::string id = plan::format_candidate_id(3, 16, 8192, 0, 0, order, cold, std::string("borrow"), 1024);
+    std::optional<uint64_t> fence;
+    for (const auto& issued : table.mt.issued_quotes())
+      if (issued.second.candidate_id == id) fence = issued.second.return_bytes;
+    check(fence.has_value() && *fence == 2 * uint64_t(64 - 16) * expert_bytes,
+          "loan fence: two shrinkable layers' 48 dropped experts each (" + std::to_string(2 * 48 * 48) +
+              " MiB), the whole layer adds none (got " + (fence ? std::to_string(*fence / mib) : std::string("no quote")) +
+              " MiB)");
+  }
+
+  {
+    // Section 3 / Step B: borrow_target validation accepts valid non-empty
+    // round-trip targets and rejects empty ones; shared post_open_quotes helper
+    // issues stay + loan outward + loan return quotes using live free_vram, and
+    // a borrow-tagged loan executes through apply_candidate + settle_return.
+    std::string reason;
+    check(plan::check_borrow_target_for_step_b(std::nullopt, &reason),
+          "Step B: absent borrow_target passes");
+    check(plan::check_borrow_target_for_step_b(std::string("borrow"), &reason),
+          "Step B: valid borrow_target 'borrow' passes");
+    check(plan::check_borrow_target_for_step_b(std::string("e0/1%25"), &reason),
+          "Step B: special-char borrow_target round-trips cleanly and passes");
+    reason.clear();
+    check(!plan::check_borrow_target_for_step_b(std::string(""), &reason),
+          "Step B: empty borrow_target refuses");
+    check(reason.find("borrow_target") != std::string::npos,
+          "Step B: empty borrow_target refusal names borrow_target (" + reason + ")");
+
+    // Post-open quote helper + Track D loan round-trip (shrink -> wide -> settle back).
+    constexpr uint64_t gib = 1ull << 30;
+    constexpr uint64_t mib = 1ull << 20;
+    const uint64_t live_free_vram = 2 * gib;  // tight free VRAM: wide 2048 ws (2 GiB) + 4 GiB fence = 6 GiB needs shrink (4 GiB)!
+    const uint64_t expert_step_bytes = 2 * gib;  // 4 experts = 8 GiB, 2 experts = 4 GiB (shrink frees 4 GiB)
+
+    test::FakeSizingProvider provider;
+    provider.resource_snapshot = [=]() -> std::optional<plan::MemoryTable::AvailableMemory> {
+      return avail_snap(live_free_vram, 16 * gib, 16 * gib);
+    };
+    provider.main_model_memory = [=](const plan::QuoteRequest& qr) {
+      plan::MemoryTable::MainModelMemory m;
+      m.device_bytes = uint64_t(std::max(0, qr.gpu_experts_per_layer)) * expert_step_bytes + 1 * gib;
+      m.pinned_ram_bytes = 0;
+      m.pageable_ram_bytes = 0;
+      return m;
+    };
+    provider.seq_size = [](const plan::QuoteRequest& qr) {
+      flyx_seq_size s{};
+      s.device = 512 * mib;
+      s.device_positions = qr.layout.device_positions;
+      s.copies = qr.layout.copy_host;
+      s.strata_from = qr.layout.strata_from;
+      return s;
+    };
+    provider.workspace_quote = [=](const plan::QuoteRequest& qr) -> std::optional<uint64_t> {
+      if (!qr.borrow_target.has_value() && qr.rows_per_pass <= 256) return uint64_t{0};
+      if (qr.rows_per_pass >= 2048) return 2 * gib;
+      return 256 * mib;
+    };
+    provider.move_bytes = [=](const plan::QuoteRequest& qr) {
+      const uint64_t dst_w = uint64_t(std::max(0, qr.gpu_experts_per_layer)) * expert_step_bytes + 1 * gib;
+      uint64_t src_w = dst_w;
+      if (qr.current_candidate_id.has_value()) {
+        int l = 0, e = 0;
+        if (std::sscanf(qr.current_candidate_id->c_str(), "L%d/E%d/", &l, &e) == 2) {
+          src_w = uint64_t(std::max(0, e)) * expert_step_bytes + 1 * gib;
+        }
+      }
+      return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{
+          src_w > dst_w ? src_w - dst_w : 0, dst_w > src_w ? dst_w - src_w : 0};
+    };
+
+    std::vector<plan::MemoryEntry> entries;
+    for (int e = 0; e < 4; ++e) {
+      plan::MemoryEntry me;
+      me.layer = 0;
+      me.expert = e;
+      me.kind = plan::MemoryEntry::Kind::moe_expert;
+      me.location = plan::MemoryLocation::gpu;
+      me.bytes = expert_step_bytes;
+      entries.push_back(me);
+    }
+    test::ObservedMemoryTable table(provider, entries);
+    const flyx_seq_layout lay{8192, 8192, 0, 0, 0, 0};
+    const std::string start_id = plan::format_candidate_id(
+        1, 4, 8192, 0, 0, interfaces::PrefillOrder::pass_by_pass, interfaces::ColdExpertPath::gpu_reads_ram,
+        std::nullopt, 256);
+
+    exec::PostOpenQuoteGrid grid;
+    grid.gpu_layers = 1;
+    grid.r0_experts = 4;
+    grid.shared_row_buffers = 256;
+    grid.committed_sessions = 1;
+    grid.start_candidate_id = start_id;
+    grid.end_candidate_id = start_id;
+    grid.layout = lay;
+    grid.r0_layer_residency = {plan::LayerResidency{true, 4, 8192}};
+    grid.layer_expert_counts = {4};
+    grid.legal_widths = {256, 2048};
+    grid.expert_grid = {2, 4};
+    grid.cold_paths = {interfaces::ColdExpertPath::gpu_reads_ram};
+    grid.orders = {interfaces::PrefillOrder::pass_by_pass};
+    grid.layer_expert_range_bytes = [=](size_t, int from, int to) { return uint64_t(std::max(0, to - from)) * expert_step_bytes; };
+    grid.observe_sizing = [&](const plan::QuoteRequest& qr, const plan::MemoryTable::SizingInputs& si, int, int) {
+      return test::observe_candidate(provider, qr, table.entries(), {});
+    };
+
+    const auto qrep = exec::issue_post_open_quotes(table, grid, avail_snap(live_free_vram, 16 * gib, 16 * gib));
+    check(qrep.stay_quoted == 2 && qrep.stay_return_quoted == 1 && qrep.loan_outward_quoted == 1 &&
+              qrep.loan_return_quoted == 1 && qrep.loan_refused == 0,
+          "Step B: shared issue_post_open_quotes issues stay + stay return + loan outward + matching return quotes (" +
+              qrep.first_refusal + ")");
+
+    // Pick the loan outward quote (e=2, w=2048, borrow_target="borrow") and execute via apply_candidate + settle_return.
+    const std::string loan_id = plan::format_candidate_id(
+        1, 2, 8192, 0, 0, interfaces::PrefillOrder::pass_by_pass, interfaces::ColdExpertPath::gpu_reads_ram,
+        std::string("borrow"), 2048);
+    plan::QuoteRequest out_qr;
+    out_qr.gpu_layers = 1;
+    out_qr.gpu_experts_per_layer = 2;
+    out_qr.rows_per_pass = 2048;
+    out_qr.layout = lay;
+    out_qr.source_layout = lay;
+    out_qr.layer_residency = {plan::LayerResidency{true, 2, 8192}};
+    out_qr.current_candidate_id = start_id;
+    out_qr.borrow_target = std::string("borrow");
+    out_qr.return_bytes = 2 * expert_step_bytes;
+    out_qr.committed_sessions = 1;
+    out_qr.pre_open = false;
+    std::string qerr;
+    const auto out_q = table.memory_needed(out_qr, avail_snap(live_free_vram, 16 * gib, 16 * gib), &qerr);
+    check(out_q.has_value() && !out_q->candidates.empty(),
+          "Step B: loan outward quote issued (" + qerr + ")");
+    if (out_q && !out_q->candidates.empty()) {
+      const auto& lq = out_q->candidates.front();
+      check(lq.candidate_id == loan_id && lq.borrow_target == std::optional<std::string>("borrow") &&
+                lq.download_bytes.value_or(0) == 2 * expert_step_bytes,
+            "Step B: loan outward quote carries borrow_target and shrink download_bytes");
+      const auto need = lq.memory_to_reserve(&qerr);
+      check(need.has_value(), "Step B: loan outward memory_to_reserve ok (" + qerr + ")");
+      if (need) {
+        plan::ApplyRequest areq;
+        areq.current = candidate(start_id, 9 * gib);
+        areq.desired = candidate(lq.candidate_id, lq.device_bytes);
+        areq.desired.placement = plan::make_uniform_plan(1, true, 2, 2048,
+                                                         interfaces::ColdExpertPath::gpu_reads_ram,
+                                                         interfaces::PrefillOrder::pass_by_pass, true);
+        areq.quote = lq;
+        areq.current_epoch = lq.quote_version;
+        areq.quiescent = areq.move_requested = true;
+        areq.reservation = reservation_for(lq.candidate_id, need->device_admission, lq.quote_version);
+        areq.reservation.quote_id = lq.quote_id;
+        areq.reservation.return_bytes = need->return_fence;
+        bool moved = false;
+        plan::ApplyBackend b;
+        b.memory_table = &table;
+        b.barrier_held = b.verify_old = b.verify_new = [] { return true; };
+        b.move = [&] {
+          moved = true;
+          return 0;
+        };
+        b.snapshot = [&] {
+          plan::ApplyBackend::Snapshot s;
+          s.quote_version = moved ? (lq.quote_version + 1) : lq.quote_version;
+          s.quote_id = lq.quote_id;
+          s.candidate = moved ? areq.desired : areq.current;
+          // After shrink (-4 GiB) + wide ws (+2 GiB), free VRAM is 2 + 4 - 2 = 4 GiB.
+          s.device_free = moved ? (4 * gib) : live_free_vram;
+          s.host_pinned_free = 16 * gib;
+          s.host_pageable_free = s.host_total_free = 16 * gib;
+          s.committed_sessions = 1;
+          return s;
+        };
+        b.observe_sizing = [&](const plan::QuoteRequest& qr, const plan::MemoryTable::SizingInputs& si) {
+          return test::observe_candidate(provider, qr, table.entries(), {});
+        };
+        const auto ares = plan::apply_candidate(areq, b);
+        check(ares.status == plan::ApplyStatus::applied && moved,
+              "Step B: borrow-tagged loan applies via apply_candidate under ordered peak check (" + ares.reason + ")");
+
+        // Now free wide workspace (free VRAM jumps from 3 GiB to 6 GiB) and settle back via settle_return.
+        plan::QuoteRequest ret_qr;
+        ret_qr.gpu_layers = 1;
+        ret_qr.gpu_experts_per_layer = 4;
+        ret_qr.rows_per_pass = 256;
+        ret_qr.layout = lay;
+        ret_qr.source_layout = lay;
+        ret_qr.layer_residency = {plan::LayerResidency{true, 4, 8192}};
+        ret_qr.current_candidate_id = lq.candidate_id;
+        ret_qr.return_bytes = 2 * expert_step_bytes;
+        ret_qr.committed_sessions = 1;
+        ret_qr.pre_open = false;
+        const uint64_t post_free_ws_vram = 6 * gib;
+        const auto ret_q = table.memory_needed(ret_qr, avail_snap(post_free_ws_vram, 16 * gib, 16 * gib), &qerr);
+        check(ret_q.has_value() && !ret_q->candidates.empty(),
+              "Step B: loan return quote issued (" + qerr + ")");
+        if (ret_q && !ret_q->candidates.empty()) {
+          const auto& sq = ret_q->candidates.front();
+          const auto sneed = sq.memory_to_reserve(&qerr);
+          check(sneed.has_value(), "Step B: loan return memory_to_reserve ok (" + qerr + ")");
+          if (sneed) {
+            plan::ApplyRequest sreq;
+            sreq.current = areq.desired;
+            sreq.desired = areq.current;
+            sreq.desired.candidate_id = sq.candidate_id;
+            sreq.quote = sq;
+            sreq.current_epoch = sq.quote_version;
+            sreq.quiescent = true;
+            sreq.move_requested = false;
+            sreq.reservation = reservation_for(sq.candidate_id, sneed->device_admission, sq.quote_version);
+            sreq.reservation.quote_id = sq.quote_id;
+            sreq.reservation.return_bytes = sneed->return_fence;
+            bool settled = false;
+            plan::ApplyBackend sb;
+            sb.memory_table = &table;
+            sb.barrier_held = sb.verify_old = sb.verify_new = [] { return true; };
+            sb.move = [&] {
+              settled = true;
+              return 0;
+            };
+            sb.snapshot = [&] {
+              plan::ApplyBackend::Snapshot s;
+              s.quote_version = settled ? (sq.quote_version + 1) : sq.quote_version;
+              s.quote_id = sq.quote_id;
+              s.candidate = settled ? sreq.desired : sreq.current;
+              s.device_free = settled ? live_free_vram : post_free_ws_vram;
+              s.host_pinned_free = 16 * gib;
+              s.host_pageable_free = s.host_total_free = 16 * gib;
+              s.committed_sessions = 1;
+              return s;
+            };
+            sb.observe_sizing = [&](const plan::QuoteRequest& qr, const plan::MemoryTable::SizingInputs& si) {
+              return test::observe_candidate(provider, qr, table.entries(), {});
+            };
+            const auto sres = plan::settle_return(sreq, sb);
+            check(sres.status == plan::ApplyStatus::applied && settled && !sres.return_reserved,
+                  "Step B: loan return settles back to R0 via settle_return (" + sres.reason + ")");
+          }
+        }
+      }
+    }
+  }
+
+  {
+    // Audit fix regression: stay candidates with w != shared_w (including w > shared_w when VRAM
+    // has room, e.g. Qwen3.8 w=1024/2048), different cold_path (gpu_and_cpu, cpu), and layer_by_layer
+    // order MUST all receive matching return quotes and survive CandidateSource::enumerate; AND a
+    // dense linear legal_widths grid must be filtered to the canonical ladder (no hundreds of redundant quotes).
+    constexpr uint64_t gib = 1ull << 30;
+    constexpr uint64_t mib = 1ull << 20;
+    const uint64_t free_vram = 4 * gib;  // roomy like Qwen3.8: stay w=1024/2048 fits without shrinking!
+    const uint64_t exp_bytes = 512 * mib;
+
+    test::FakeSizingProvider provider;
+    provider.resource_snapshot = [=]() -> std::optional<plan::MemoryTable::AvailableMemory> {
+      return avail_snap(free_vram, 16 * gib, 16 * gib);
+    };
+    provider.main_model_memory = [=](const plan::QuoteRequest& qr) {
+      plan::MemoryTable::MainModelMemory m;
+      m.device_bytes = uint64_t(std::max(0, qr.gpu_experts_per_layer)) * exp_bytes + 1 * gib;
+      m.pinned_ram_bytes = uint64_t(std::max(0, 8 - qr.gpu_experts_per_layer)) * exp_bytes;
+      m.cold_expert_ram_bytes = m.pinned_ram_bytes;
+      m.pageable_ram_bytes = 0;
+      return m;
+    };
+    provider.seq_size = [](const plan::QuoteRequest& qr) {
+      flyx_seq_size s{};
+      s.device = 512 * mib;
+      s.device_positions = qr.layout.device_positions;
+      s.copies = qr.layout.copy_host;
+      s.strata_from = qr.layout.strata_from;
+      return s;
+    };
+    provider.workspace_quote = [=](const plan::QuoteRequest& qr) -> std::optional<uint64_t> {
+      if (qr.rows_per_pass <= 256) return uint64_t{0};
+      // 1 MiB per row above shared 256 -> w=1024 needs 768 MiB, w=2048 needs 1792 MiB, w=4096 needs 3840 MiB (all <= 4 GiB).
+      return uint64_t(qr.rows_per_pass - 256) * mib;
+    };
+    provider.move_bytes = [=](const plan::QuoteRequest& qr) {
+      const uint64_t dst_w = uint64_t(std::max(0, qr.gpu_experts_per_layer)) * exp_bytes + 1 * gib;
+      uint64_t src_w = dst_w;
+      if (qr.current_candidate_id.has_value()) {
+        int l = 0, e = 0;
+        if (std::sscanf(qr.current_candidate_id->c_str(), "L%d/E%d/", &l, &e) == 2) {
+          src_w = uint64_t(std::max(0, e)) * exp_bytes + 1 * gib;
+        }
+      }
+      return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{
+          src_w > dst_w ? src_w - dst_w : 0, dst_w > src_w ? dst_w - src_w : 0};
+    };
+
+    std::vector<plan::MemoryEntry> entries;
+    for (int e = 0; e < 8; ++e) {
+      plan::MemoryEntry me;
+      me.layer = 0;
+      me.expert = e;
+      me.kind = plan::MemoryEntry::Kind::moe_expert;
+      me.location = e < 4 ? plan::MemoryLocation::gpu : plan::MemoryLocation::pinned_ram;
+      me.bytes = exp_bytes;
+      entries.push_back(me);
+    }
+    test::ObservedMemoryTable table(provider, entries);
+    const flyx_seq_layout lay{8192, 8192, 0, 0, 0, 0};
+    const std::string start_id = plan::format_candidate_id(
+        1, 4, 8192, 0, 0, interfaces::PrefillOrder::pass_by_pass, interfaces::ColdExpertPath::gpu_reads_ram,
+        std::nullopt, 256);
+
+    exec::PostOpenQuoteGrid grid;
+    grid.gpu_layers = 1;
+    grid.r0_experts = 4;
+    grid.shared_row_buffers = 256;
+    grid.committed_sessions = 1;
+    grid.start_candidate_id = start_id;
+    grid.end_candidate_id = start_id;
+    grid.end_order = interfaces::PrefillOrder::pass_by_pass;
+    grid.end_cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+    grid.layout = lay;
+    grid.r0_layer_residency = {plan::LayerResidency{true, 4, 8192}};
+    grid.layer_expert_counts = {8};
+    // Feed a dense linear 256-width list (multiples of 16 up to 4096) to prove width filtering works.
+    for (int w = 16; w <= 4096; w += 16) grid.legal_widths.push_back(w);
+    grid.expert_grid = {4};
+    grid.cold_paths = {interfaces::ColdExpertPath::gpu_reads_ram, interfaces::ColdExpertPath::gpu_and_cpu,
+                       interfaces::ColdExpertPath::cpu};
+    grid.orders = {interfaces::PrefillOrder::pass_by_pass, interfaces::PrefillOrder::layer_by_layer};
+    grid.observe_sizing = [&](const plan::QuoteRequest& qr, const plan::MemoryTable::SizingInputs&, int, int) {
+      return test::observe_candidate(provider, qr, table.entries(), {});
+    };
+
+    const auto snap = avail_snap(free_vram, 16 * gib, 16 * gib);
+    const auto qrep = exec::issue_post_open_quotes(table, grid, snap);
+    // 9 filtered power-of-2 widths {16, 32, 64, 128, 256, 512, 1024, 2048, 4096} x 3 cold_paths x 2 orders = 54 stay quotes
+    // (NOT 256 x 6 = 1536!), and 53 of them have candidate_id != end_id -> 53 return quotes.
+    check(qrep.stay_quoted == 54 && qrep.stay_return_quoted == 53 && qrep.stay_refused == 0,
+          "Stay return + width filter: 9 filtered widths x 6 axes = 54 stay, 53 return quotes, 0 refused (got stay=" +
+              std::to_string(qrep.stay_quoted) + ", ret=" + std::to_string(qrep.stay_return_quoted) +
+              ", ref=" + std::to_string(qrep.stay_refused) + " " + qrep.first_refusal + ")");
+
+    plan::BakedState baked;
+    baked.residency = {plan::LayerResidency{true, 4, 8192}};
+    baked.session_kv_layouts = {{8192}};
+    baked.shared_row_buffers = 256;
+    baked.start_candidate_id = start_id;
+    baked.end_candidate_id = start_id;
+    baked.memory_table_version = table.current_quote_version();
+    const auto& quotes = table.mt.issued_quotes();
+    check(!quotes.empty(), "Stay return + width filter: MemoryTable records stay quotes");
+
+    auto has_cand = [&](int e, int w, interfaces::ColdExpertPath cp, interfaces::PrefillOrder ord) {
+      bool saw_stay = false;
+      std::string cid;
+      for (const auto& [cid_key, q] : quotes) {
+        (void)cid_key;
+        if (!q.borrow_target.has_value() && q.gpu_experts_per_layer == e && q.rows_per_pass == w &&
+            q.cold_path == cp && q.order == ord &&
+            (!q.prior_candidate_id.has_value() || *q.prior_candidate_id == start_id)) {
+          saw_stay = true;
+          cid = q.candidate_id;
+          break;
+        }
+      }
+      if (!saw_stay) return false;
+      if (cid == start_id) return true;
+      for (const auto& [cid_key, q] : quotes) {
+        (void)cid_key;
+        if (q.prior_candidate_id.has_value() && *q.prior_candidate_id == cid && !q.borrow_target.has_value()) {
+          return true;
+        }
+      }
+      return false;
+    };
+    check(has_cand(4, 256, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::pass_by_pass),
+          "Stay return: R0 home (E4/R256/pass_by_pass/gpu_reads_ram) survives enumerate");
+    check(has_cand(4, 1024, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::pass_by_pass),
+          "Stay return: wider stay w=1024 (> shared_w) survives enumerate");
+    check(has_cand(4, 2048, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::pass_by_pass),
+          "Stay return: wider stay w=2048 (> shared_w) survives enumerate");
+    check(has_cand(4, 16, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::pass_by_pass),
+          "Stay return: narrower stay w=16 (< shared_w) survives enumerate");
+    check(has_cand(4, 256, interfaces::ColdExpertPath::gpu_and_cpu, interfaces::PrefillOrder::pass_by_pass),
+          "Stay return: cold_path=gpu_and_cpu stay survives enumerate");
+    check(has_cand(4, 256, interfaces::ColdExpertPath::cpu, interfaces::PrefillOrder::pass_by_pass),
+          "Stay return: cold_path=cpu stay survives enumerate");
+    check(has_cand(4, 1024, interfaces::ColdExpertPath::gpu_reads_ram, interfaces::PrefillOrder::layer_by_layer),
+          "Stay return: order=layer_by_layer wider stay survives enumerate");
+    check(has_cand(4, 2048, interfaces::ColdExpertPath::cpu, interfaces::PrefillOrder::layer_by_layer),
+          "Stay return: combined wider + cpu + layer_by_layer stay survives enumerate");
+  }
+
+  {
+    // Lane 1: issue_post_open_quotes ONLY emits caller-provided orders and cold_paths,
+    // and when empty defaults strictly to {grid.end_order} / {grid.end_cold_path} (never
+    // hardcoding {gpu_reads_ram, gpu_and_cpu, cpu} or layer_by_layer).
+    constexpr uint64_t gib = 1ull << 30;
+    constexpr uint64_t mib = 1ull << 20;
+    test::FakeSizingProvider provider;
+    provider.resource_snapshot = [=]() -> std::optional<plan::MemoryTable::AvailableMemory> {
+      return avail_snap(4 * gib, 16 * gib, 16 * gib);
+    };
+    provider.main_model_memory = [=](const plan::QuoteRequest& qr) {
+      plan::MemoryTable::MainModelMemory m;
+      m.device_bytes = uint64_t(std::max(0, qr.gpu_experts_per_layer)) * (256 * mib) + 1 * gib;
+      m.pinned_ram_bytes = uint64_t(std::max(0, 8 - qr.gpu_experts_per_layer)) * (256 * mib);
+      m.cold_expert_ram_bytes = m.pinned_ram_bytes;
+      return m;
+    };
+    provider.seq_size = [](const plan::QuoteRequest& qr) {
+      flyx_seq_size s{};
+      s.device = 256 * mib;
+      s.device_positions = qr.layout.device_positions;
+      s.copies = qr.layout.copy_host;
+      s.strata_from = qr.layout.strata_from;
+      return s;
+    };
+    provider.workspace_quote = [=](const plan::QuoteRequest& qr) -> std::optional<uint64_t> {
+      return qr.rows_per_pass <= 256 ? uint64_t{0} : uint64_t(qr.rows_per_pass - 256) * mib;
+    };
+    provider.move_bytes = [](const plan::QuoteRequest&) {
+      return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0, 0};
+    };
+
+    std::vector<plan::MemoryEntry> entries;
+    for (int e = 0; e < 8; ++e) {
+      plan::MemoryEntry me;
+      me.layer = 0;
+      me.expert = e;
+      me.kind = plan::MemoryEntry::Kind::moe_expert;
+      me.location = e < 4 ? plan::MemoryLocation::gpu : plan::MemoryLocation::pinned_ram;
+      me.bytes = 256 * mib;
+      entries.push_back(me);
+    }
+
+    const flyx_seq_layout lay{8192, 8192, 0, 0, 0, 0};
+    const auto snap = avail_snap(4 * gib, 16 * gib, 16 * gib);
+
+    // Case 1: explicit single caller-supplied cold_path=gpu_and_cpu and order=pass_by_pass (with duplicates).
+    {
+      test::ObservedMemoryTable table(provider, entries);
+      const std::string home_id = plan::format_candidate_id(
+          1, 4, 8192, 0, 0, interfaces::PrefillOrder::pass_by_pass, interfaces::ColdExpertPath::gpu_and_cpu,
+          std::nullopt, 256);
+      exec::PostOpenQuoteGrid grid;
+      grid.gpu_layers = 1;
+      grid.r0_experts = 4;
+      grid.shared_row_buffers = 256;
+      grid.committed_sessions = 1;
+      grid.start_candidate_id = home_id;
+      grid.end_candidate_id = home_id;
+      grid.end_order = interfaces::PrefillOrder::pass_by_pass;
+      grid.end_cold_path = interfaces::ColdExpertPath::gpu_and_cpu;
+      grid.layout = lay;
+      grid.r0_layer_residency = {plan::LayerResidency{true, 4, 8192}};
+      grid.layer_expert_counts = {8};
+      grid.legal_widths = {128, 256, 512};
+      grid.expert_grid = {4};
+      grid.cold_paths = {interfaces::ColdExpertPath::gpu_and_cpu, interfaces::ColdExpertPath::gpu_and_cpu};
+      grid.orders = {interfaces::PrefillOrder::pass_by_pass, interfaces::PrefillOrder::pass_by_pass};
+      grid.observe_sizing = [&](const plan::QuoteRequest& qr, const plan::MemoryTable::SizingInputs&, int, int) {
+        return test::observe_candidate(provider, qr, table.entries(), {});
+      };
+
+      const auto rep = exec::issue_post_open_quotes(table, grid, snap);
+      check(rep.stay_quoted == 3 && rep.stay_return_quoted == 2 && rep.stay_refused == 0,
+            "PostOpen caller filter: explicit {gpu_and_cpu}x{pass_by_pass} quotes exactly 3 widths (got " +
+                std::to_string(rep.stay_quoted) + ")");
+      plan::BakedState baked;
+      baked.residency = {plan::LayerResidency{true, 4, 8192}};
+      baked.session_kv_layouts = {{8192}};
+      baked.shared_row_buffers = 256;
+      baked.start_candidate_id = home_id;
+      baked.end_candidate_id = home_id;
+      baked.memory_table_version = table.current_quote_version();
+      std::vector<plan::MemoryNeeded::CandidateQuote> stay_cands;
+      for (const auto& [cid_key, q] : table.mt.issued_quotes()) {
+        (void)cid_key;
+        if (q.prior_candidate_id.has_value() && *q.prior_candidate_id == home_id && !q.borrow_target.has_value()) {
+          stay_cands.push_back(q);
+        }
+      }
+      check(stay_cands.size() == 3, "PostOpen caller filter: table records 3 stay candidates");
+      for (const auto& qc : stay_cands) {
+        check(qc.cold_path == interfaces::ColdExpertPath::gpu_and_cpu &&
+                  qc.order == interfaces::PrefillOrder::pass_by_pass,
+              "PostOpen caller filter: only caller-supplied cold_path and order issued");
+      }
+    }
+
+    // Case 2: empty cold_paths and empty orders default strictly to {end_cold_path} and {end_order}.
+    {
+      test::ObservedMemoryTable table(provider, entries);
+      const std::string home_id = plan::format_candidate_id(
+          1, 4, 8192, 0, 0, interfaces::PrefillOrder::pass_by_pass, interfaces::ColdExpertPath::cpu,
+          std::nullopt, 256);
+      exec::PostOpenQuoteGrid grid;
+      grid.gpu_layers = 1;
+      grid.r0_experts = 4;
+      grid.shared_row_buffers = 256;
+      grid.committed_sessions = 1;
+      grid.start_candidate_id = home_id;
+      grid.end_candidate_id = home_id;
+      grid.end_order = interfaces::PrefillOrder::pass_by_pass;
+      grid.end_cold_path = interfaces::ColdExpertPath::cpu;
+      grid.layout = lay;
+      grid.r0_layer_residency = {plan::LayerResidency{true, 4, 8192}};
+      grid.layer_expert_counts = {8};
+      grid.legal_widths = {128, 256, 512};
+      grid.expert_grid = {4};
+      // Leave grid.cold_paths and grid.orders empty!
+      grid.observe_sizing = [&](const plan::QuoteRequest& qr, const plan::MemoryTable::SizingInputs&, int, int) {
+        return test::observe_candidate(provider, qr, table.entries(), {});
+      };
+
+      const auto rep = exec::issue_post_open_quotes(table, grid, snap);
+      check(rep.stay_quoted == 3 && rep.stay_return_quoted == 2 && rep.stay_refused == 0,
+            "PostOpen empty defaults: defaults strictly to {end_cold_path}x{end_order} -> 3 widths (got " +
+                std::to_string(rep.stay_quoted) + ")");
+      plan::BakedState baked;
+      baked.residency = {plan::LayerResidency{true, 4, 8192}};
+      baked.session_kv_layouts = {{8192}};
+      baked.shared_row_buffers = 256;
+      baked.start_candidate_id = home_id;
+      baked.end_candidate_id = home_id;
+      baked.memory_table_version = table.current_quote_version();
+      std::vector<plan::MemoryNeeded::CandidateQuote> stay_cands;
+      for (const auto& [cid_key, q] : table.mt.issued_quotes()) {
+        (void)cid_key;
+        if (q.prior_candidate_id.has_value() && *q.prior_candidate_id == home_id && !q.borrow_target.has_value()) {
+          stay_cands.push_back(q);
+        }
+      }
+      check(stay_cands.size() == 3, "PostOpen empty defaults: table records 3 stay candidates");
+      for (const auto& qc : stay_cands) {
+        check(qc.cold_path == interfaces::ColdExpertPath::cpu &&
+                  qc.order == interfaces::PrefillOrder::pass_by_pass,
+              "PostOpen empty defaults: never hardcodes other cold_paths or layer_by_layer");
       }
     }
   }

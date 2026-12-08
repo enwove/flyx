@@ -1056,13 +1056,12 @@ RelAttnBlock rel_attn(WeightLoader& L, const flyx_rel_attn_block& b, const State
 }
 
 void bind_mapped_moe(WeightLoader& L, const flyx_moe_block& b, const LoadLayout& plan, MoeBlock* block) {
-  if (!plan.direct) return;
   // Gate and up apart (gate_up -1): run apart (separate_gate_up) or stacked at load (gpt-oss's), the gate naming the
   // layer's mapped planes either way.
   const int gate = b.gate_up < 0 ? b.gate : b.gate_up;
+  if (!plan.mapped_experts[size_t(gate)]) return;
   const int up = b.separate_gate_up ? b.up : -1;
   const int hot = plan.hot[gate];
-  if (hot >= b.n_experts && !plan.movable_experts[gate]) return;
   auto& mapped = L.model()->offload->mapped_experts();
   const std::array views{L.t(b.router), b.router_bias >= 0 ? L.t(b.router_bias) : nullptr, L.t(gate), L.t(b.down)};
   const auto* up_view = b.gate_up < 0 ? L.t(b.up) : nullptr;
@@ -1078,8 +1077,7 @@ void bind_mapped_moe(WeightLoader& L, const flyx_moe_block& b, const LoadLayout&
 
 // Queues the reads of a MoE block's expert tensors as moe() copies them (WeightLoader::expert_ahead).
 void moe_ahead(WeightLoader& L, const flyx_moe_block& b, const LoadLayout& plan) {
-  const int gate = b.gate_up >= 0 ? b.gate_up : b.gate;
-  const bool mapped = plan.direct && (plan.hot[gate] < b.n_experts || plan.movable_experts[gate]);
+  const bool mapped = plan.mapped_experts[size_t(b.gate_up >= 0 ? b.gate_up : b.gate)];
   if (b.separate_gate_up) {
     for (const int w : {b.gate, b.up, b.down}) L.expert_ahead(w, plan.hot[b.gate], mapped);
   } else if (b.gate_up >= 0) {
@@ -1115,6 +1113,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
   if (b.router_logit_b >= 0) f.router_logit_b = L.vec(b.router_logit_b);
   expect((b.gate_up >= 0) != (b.gate >= 0) && (b.gate >= 0) == (b.up >= 0),
          "an MoE block names its gate and up fused or apart, one way");
+  const bool mapped = plan.mapped_experts[size_t(b.gate_up >= 0 ? b.gate_up : b.gate)];
   const size_t E = size_t(b.n_experts), I = size_t(b.inter), H = size_t(b.hidden);
   // Gate and up apart with per-expert scales of their own (GGML's NVFP4 experts), stacked into one GEMM: under
   // gate's, each expert's routed weight times up's over gate's, as SiLU(gate) up and GELU(gate) up are linear in up.
@@ -1151,7 +1150,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
   // The experts' biases on the device, the GEMMs reading them by the slot a route maps to: where the layer maps
   // experts, beside its pages as rows that move with their experts' slots (ExpertAddressSpace::rows, named by the
   // projection they follow: gate_rows for the gate|up biases, the down for the down's); else in model memory.
-  auto biases = [&](int gate_rows, bool mapped) {
+  auto biases = [&](int gate_rows) {
     auto beside = [&](const std::vector<float>& v, int weight) {
       const size_t bytes = v.size() * sizeof(float), row = v.size() / E;
       auto& mapped_experts = L.model()->offload->mapped_experts();
@@ -1171,8 +1170,6 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
     if (b.down_b >= 0) f.down_b = mapped ? beside(L.host_f32(b.down_b), b.down) : L.vec(b.down_b);
   };
   f.separate_gate_up = b.separate_gate_up != 0;
-  const int gate = b.gate_up >= 0 ? b.gate_up : b.gate;
-  const bool mapped = plan.direct && (plan.hot[gate] < b.n_experts || plan.movable_experts[gate]);
   if (f.separate_gate_up) {
     expect(b.gate >= 0 && (b.act == FLYX_MOE_SWIGLU || b.act == FLYX_MOE_SITU) && b.gate_b < 0 && b.up_b < 0,
            "an MoE block's separately run gate and up: SwiGLU or SiTU without biases");
@@ -1182,19 +1179,19 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
     f.gate_up = L.expert_mat(b.gate, hot, mapped, f.cold_gu, !plan.cold.bounce, plan.layer_max_stride[size_t(b.gate)]);
     f.up = L.expert_mat(b.up, hot, mapped, f.cold_up, !plan.cold.bounce, plan.layer_max_stride[size_t(b.up)]);
     f.down = L.expert_mat(b.down, hot, mapped, f.cold_down, !plan.cold.bounce, plan.layer_max_stride[size_t(b.down)]);
-    biases(b.gate, mapped);
+    biases(b.gate);
   } else if (b.gate_up >= 0) {
     f.gate_up = L.expert_mat(b.gate_up, plan.hot[b.gate_up], mapped, f.cold_gu, !plan.cold.bounce,
                              plan.layer_max_stride[size_t(b.gate_up)]);
     f.down = L.expert_mat(b.down, plan.hot[b.down], mapped, f.cold_down, !plan.cold.bounce,
                           plan.layer_max_stride[size_t(b.down)]);
-    biases(b.gate_up, mapped);
+    biases(b.gate_up);
   } else {
     // Gate and up stored apart, stacked here as one gate|up matrix (the gate naming its planes): its cold experts take
     // mapped pages as a stored gate|up's do; off the mapped path the layer stays whole on the device
     // (LoadLayout::kept_whole: the CPU path computes no stack made at load).
     const int hot = plan.hot[b.gate];
-    if (hot < b.n_experts && (!plan.direct || plan.hot[b.up] != hot || plan.hot[b.down] != hot))
+    if (hot < b.n_experts && (!mapped || plan.hot[b.up] != hot || plan.hot[b.down] != hot))
       throw std::logic_error("gate and up stacked at load take cold experts only on mapped pages, all at one split");
     // Their per-expert scales may differ: the stack takes gate's (first_scales), the routed weights up's over them
     // (up_over_gate above).
@@ -1203,7 +1200,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
                              plan.layer_max_stride[size_t(b.gate)], true);
     f.down = L.expert_mat(b.down, hot, mapped, down_cold, !plan.cold.bounce,
                           plan.layer_max_stride[size_t(b.down)]);
-    biases(b.gate, mapped);
+    biases(b.gate);
   }
   bind_mapped_moe(L, b, plan, &f);
   // The clamped SwiGLU and expert biases (gpt-oss's) have the expert kernels' instances of their own on MXFP4 blocks,
@@ -2565,6 +2562,8 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
 
   auto offload = plan_offload(d, m->opt, 0, 0, free_pinned_ram_bytes);
   m->layer_major_model_refusal = offload.layer_major_refusal;
+  m->can_place_dense_layers = !streamed_blocks(d, is_draft, 0).empty();
+  m->can_place_experts = offload.can_place_experts;
   m->cpu_expert_arithmetic = offload.cold.pairs && cpu_path_moves_tokens(d, m->opt, offload);
   if (m->cpu_expert_arithmetic) say_cpu_path(offload.cpu_why);
   for (const auto& [refusal, layers] : offload.kept_whole_why) say_kept_whole(layers, refusal, offload.cpu_why);
@@ -2703,6 +2702,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
         if (e.has_norm) e.norm = norm(layers, b.embed.norm);
         if (b.embed.scale > 0.f) e.scale = b.embed.scale;
         expect(e.scale == 1.f || !e.has_norm, "an embedding scaled and normed");
+        e.host = !movable_weights && token_table_on_host(d, b.embed.table, m->opt.embed);
         const uint64_t pinned_before = m->pinned_bytes;
         // A direct drafter reference keeps its embedding on the device in
         // the movable layout. Its allowed placement still has to be exact.

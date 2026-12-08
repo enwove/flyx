@@ -5,6 +5,7 @@
 #include "backends/cuda/runtime/commit_room.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/offload/hybrid_cache.h"
+#include "backends/cuda/runtime/offload/exact_expert_split.h"
 #include "core/interfaces/atomic_file.h"
 
 #include <algorithm>
@@ -147,10 +148,10 @@ void ExpertAddressSpace::init_prefill(flyx_bmodel* model, const std::array<size_
   }
 }
 
-void ExpertAddressSpace::hold_prefill(const MoeBlock& f, cudaStream_t stream) {
+bool ExpertAddressSpace::hold_prefill(const MoeBlock& f, cudaStream_t stream) {
   release_prefill();
   const bool separate = f.mapped->separate;
-  if (separate && !prefill_ring_.capacity(2)) return;
+  if (separate && !prefill_ring_.capacity(2)) return false;
   PrefillHold hold;
   hold.pipe = std::make_unique<StagingRing<3>::Pipeline>(prefill_ring_, stream);
   hold.pair = f.mapped;
@@ -162,6 +163,7 @@ void ExpertAddressSpace::hold_prefill(const MoeBlock& f, cudaStream_t stream) {
     });
   }
   hold_ = std::move(hold);
+  return true;
 }
 
 void ExpertAddressSpace::release_prefill() {
@@ -391,7 +393,7 @@ void ExpertAddressSpace::attach(flyx_bmodel* model, MoeBlock& block, int gate, i
     h.gather[0] = false;
     h.gather[1] = cold_routes && !h.biased;
     const int configured = model->opt.expert_prefill_min;
-    if (model->opt.keep_expert_archive && cold_routes)
+    if (model->opt.keep_expert_archive && (cold_routes || movable_ || (exact_layer_counts_ && model->opt.expert_adapt)))
       mapped.stage_min_rows =
           std::max(2, configured < 0 ? rows_per_expert_route(block.n_experts, block.top_k) : configured);
   }
@@ -494,6 +496,52 @@ int ExpertAddressSpace::layer_resident_experts(const MappedExpertPair& layer) co
     if (resident(layer.weights, size_t(slot))) ++hot;
   }
   return hot;
+}
+
+int ExpertAddressSpace::layer_device_page_bytes(const MappedExpertPair& layer, int count, uint64_t* out) const {
+  std::shared_lock<std::shared_mutex> pages(pages_mu_);
+  const int n = layer.gate.mat.n_experts;
+  if ((!exact_layer_counts_ && !movable_) || count < 0 || count > n) return 1;
+  std::vector<size_t> counts, strides;
+  size_t bytes = 0;
+  for (const Plane& plane : planes_) {
+    if (plane.hot.empty() || !holds(layer.weights, plane.weight)) continue;
+    const size_t resident = movable_
+        ? mapped_plane_device_pages(plane.hot.size(), plane.stride, size_t(n), size_t(count), granule_)
+        : exact_plane_device_pages(plane.hot.size(), plane.stride, plane.layer_max_stride,
+                                   size_t(n), size_t(count), granule_);
+    counts.push_back(resident);
+    strides.push_back(plane.stride);
+    bytes = size_add(bytes, size_mul(resident, granule_));
+  }
+  if (counts.empty() || leading_resident_experts(counts, strides, size_t(n), granule_) != size_t(count)) return 1;
+  *out = bytes;
+  return 0;
+}
+
+int ExpertAddressSpace::layer_prefill_copy_bytes(const MappedExpertPair& layer, int count, int32_t* min_rows,
+                                                 uint64_t bytes[3]) const {
+  std::shared_lock<std::shared_mutex> pages(pages_mu_);
+  const int experts = layer.gate.mat.n_experts;
+  if ((!exact_layer_counts_ && !movable_) || count < 0 || count > experts || layer.stage_min_rows == INT_MAX) return 1;
+  *min_rows = layer.stage_min_rows;
+  const std::array<const MappedExpertPair::Projection*, 3> projections{&layer.gate, &layer.up, &layer.down};
+  for (size_t k = 0; k < projections.size(); ++k) {
+    bytes[k] = 0;
+    for (const auto& prompt : projections[k]->planes) {
+      if (!prompt.bytes) continue;
+      const auto plane = std::find_if(planes_.begin(), planes_.end(),
+                                      [&](const Plane& p) { return &p.hot == prompt.hot; });
+      if (plane == planes_.end()) return 1;
+      const size_t resident = exact_plane_device_pages(plane->hot.size(), plane->stride, plane->layer_max_stride,
+                                                         size_t(experts), size_t(count), granule_);
+      // Match PromptPlane::upload, including the fallback that copies a whole projection plane.
+      const size_t copied = prompt.view.va ? prompt.bytes - std::min(prompt.bytes, size_mul(resident, granule_))
+                                           : prompt.bytes;
+      bytes[k] = size_add(bytes[k], copied);
+    }
+  }
+  return 0;
 }
 
 int ExpertAddressSpace::layer_expert_host_copy(const MappedExpertPair& layer, int expert) const {
@@ -771,6 +819,8 @@ void ExpertAddressSpace::rank_experts(bool upload) {
 
 std::pair<std::vector<ExpertAddressSpace::Page>, std::vector<ExpertAddressSpace::Page>>
 ExpertAddressSpace::rank_pages(bool priced) {
+  // Exact placement owns each layer's page count. Adaptive expert order can still change within its slots.
+  if (exact_layer_counts_) return {};
   std::vector<Page> device, host;
   size_t order = 0;
   auto payload_hot = [&](int weight, size_t slot) {

@@ -11,6 +11,7 @@
 
 #include "core/exec/plan_shadow.h"
 #include "core/os/env.h"
+#include "core/plan/layout_generator.h"
 #include "core/plan/memory_table.h"
 #include "core/plan/pass_pricer.h"
 #include "core/plan/residency_fitter.h"
@@ -106,21 +107,20 @@ int main() {
     r.present = true;
     r.picked_plan.attempted = true;
     r.picked_plan.picked = true;
-    r.picked_plan.plan.experts_per_layer = 4;
-    r.picked_plan.plan.rows_per_pass = 256;
+    r.picked_plan.plan = plan::make_uniform_plan(1, true, 4, 256);
     r.picked_plan.total_ms = 60.0;
     r.picked_plan.move_out_ms = 5.0;
     r.picked_plan.pass_ms = 50.0;
     r.picked_plan.move_back_ms = 5.0;
     r.picked_plan.runner_up_hi = 70.0;
     r.picked_plan.runner_up_lo = 65.0;
-    r.picked_plan.seams.table = plan::PlanTable::implementation_name();
+    r.picked_plan.seams.prices = plan::PlanPrices::implementation_name();
     r.picked_plan.seams.choose = plan::choose_implementation_name();
     for (const bool compact : {false, true}) {
       const std::string j = plan_record_json(r, compact);
       check(j.find("\"picked_plan\"") != std::string::npos, "picked plan emits its key");
       check(j.find("\"picked\":true") != std::string::npos, "picked flag true");
-      check(j.find("\"experts_per_layer\":4") != std::string::npos, "picked plan carries experts");
+      check(j.find("\"min_resident_experts\":4") != std::string::npos, "picked plan carries experts");
       check(j.find("\"rows_per_pass\":256") != std::string::npos, "picked plan carries width");
       check(j.find("\"total_ms\":60") != std::string::npos, "picked plan carries total");
       check(j.find("\"move_out_ms\":5") != std::string::npos, "picked plan carries move out");
@@ -128,11 +128,11 @@ int main() {
       check(j.find("\"move_back_ms\":5") != std::string::npos, "picked plan carries move back");
       check(j.find("\"runner_up_hi\":70") != std::string::npos, "picked plan carries runner-up hi");
       check(j.find("\"runner_up_lo\":65") != std::string::npos, "picked plan carries runner-up lo");
-      check(j.find("cells_plus_bisection") != std::string::npos, "picked plan carries table seam name");
+      check(j.find("compiled_programs_with_certified_runs") != std::string::npos, "picked plan carries prices seam name");
       check(j.find("lowest_total_price") != std::string::npos, "picked plan carries choose seam name");
     }
     const std::string text = plan_record_text(r);
-    check(text.find("picked E4/R256") != std::string::npos, "picked plan text names the plan");
+    check(text.find("picked L1/1/E4/R256") != std::string::npos, "picked plan text names the plan");
     check(text.find("whole 60") != std::string::npos, "picked plan text carries the total");
     PlanRecord s;
     s.present = true;
@@ -1573,10 +1573,10 @@ int main() {
             "Finding 4: PlanShadow publishes has_full_width_sample=false in JSON and text without Engine accessors");
       check(rec_obs.picked_plan.attempted && !rec_obs.picked_plan.picked && !rec_obs.picked_plan.refusal.empty() &&
                 rec_obs.picked_plan.refusal.find("start_candidate_id") == std::string::npos &&
-                std::string(rec_obs.picked_plan.seams.candidate_source) ==
-                    plan::CandidateSource::implementation_name() &&
+                std::string(rec_obs.picked_plan.seams.layout_generator) ==
+                    plan::LayoutGenerator::implementation_name() &&
                 plan_record_json(rec_obs, false).find("\"picked_plan\"") != std::string::npos,
-            "PlanShadow::end binds start_candidate_id through CandidateSource and logs refusal/seams (refusal=" +
+            "PlanShadow::end binds start_candidate_id through LayoutGenerator and logs refusal/seams (refusal=" +
                 rec_obs.picked_plan.refusal + ")");
     }
 
@@ -1597,10 +1597,8 @@ int main() {
         check(baked_lite.start_candidate_id.has_value() && !baked_lite.start_candidate_id->empty() &&
                   baked_lite.end_candidate_id == baked_lite.start_candidate_id,
               "make_load_shadow_baked_state binds exact start_candidate_id and end_candidate_id");
-        std::string enum_err;
-        const auto unit_cands = plan::CandidateSource::enumerate(baked_lite, load_tbl, &enum_err);
-        check(!unit_cands.empty() && unit_cands[0].outward_quote.valid() && unit_cands[0].return_quote.valid(),
-              "engine load-shadow CandidateSource::enumerate yields bound unit candidates (" + enum_err + ")");
+        check(!load_q->candidates.empty() && load_q->candidates[0].rows_per_pass == obs_snap.rows_per_pass,
+              "engine load-shadow L2 stay quote carries bound width");
       }
     }
 
@@ -1661,12 +1659,10 @@ int main() {
         if (q_p && !q_p->candidates.empty()) {
           plan::BakedState bk_p = make_load_shadow_baked_state(snap_primary, req_p, *q_p, 2);
           bk_p.layer_static[0].kv_bytes_per_pos = 64.0;
-          std::string eerr;
-          const auto cands_p = plan::CandidateSource::enumerate(bk_p, tbl_p, &eerr);
-          check(!cands_p.empty() && !cands_p[0].write_kv_to_host && !cands_p[0].has_host_kv_copy,
-                "primary host-KV split with pinned kv_part cell (hosted_copies=0) does NOT set write_kv_to_host or has_host_kv_copy (" +
-                    eerr + ")");
-          if (!cands_p.empty()) {
+          check(!bk_p.layer_static[0].write_kv_to_host && !bk_p.layer_static[0].has_host_kv_copy,
+                "primary host-KV split with pinned kv_part cell (hosted_copies=0) does NOT set write_kv_to_host or has_host_kv_copy");
+          {
+            plan::OffloadPlan plan_p = plan::make_uniform_plan(1, true, 0, 2);
             interfaces::LayerWorkInput probe_in;
             probe_in.layer_index = 0;
             probe_in.placement.gpu_kv_positions = 10;
@@ -1722,7 +1718,7 @@ int main() {
             // Verify resolved layer input & exact split: 64 B GPU kv_writeback + 64 B host kv_writeback_host!
             std::vector<std::vector<interfaces::LayerWork>> built_p;
             const std::array<plan::PassShape, 1> pass1 = {plan::PassShape{9, 2}};
-            check(pricer_p.build_passes_work(cands_p[0].plan, pass1, &cands_p[0], built_p) && !built_p.empty() &&
+            check(pricer_p.build_passes_work(plan_p, pass1, nullptr, built_p) && !built_p.empty() &&
                       !built_p[0].empty(),
                   "primary split PassPricer builds real LayerWork");
             double gpu_wb_b = 0.0, host_wb_b = 0.0;
@@ -1732,7 +1728,7 @@ int main() {
                 if (st.stage_id == "kv_writeback_host") host_wb_b += st.bytes;
               }
             }
-            const plan::PricedTime pt_p = pricer_p.passes_time(cands_p[0].plan, pass1, nullptr, &cands_p[0]);
+            const plan::PricedTime pt_p = pricer_p.passes_time(plan_p, pass1, nullptr, nullptr);
             // GPU kv_writeback (10 ms) + host D2H kv_writeback_host (64 ms) overlap after attn_gpu -> 64.0 ms!
             check(std::fabs(gpu_wb_b - 64.0) <= 1e-9 && std::fabs(host_wb_b - 64.0) <= 1e-9 && pt_p.ok &&
                       std::fabs(pt_p.ms - 64.0) < 1e-3,
@@ -1782,14 +1778,8 @@ int main() {
                     bk_c.layer_static[0].host_kv_copy_bytes_per_pos == 16.0,
                 "make_load_shadow_baked_state propagates has_host_kv_copy and host_kv_copy_bytes_per_pos=16.0");
           bk_c.layer_static[0].kv_bytes_per_pos = 64.0;
-          std::string eerr;
-          const auto cands_c = plan::CandidateSource::enumerate(bk_c, tbl_c, &eerr);
-          check(!cands_c.empty() && cands_c[0].has_host_kv_copy && !cands_c[0].layer_overlays.empty() &&
-                    cands_c[0].layer_overlays[0].has_host_kv_copy &&
-                    cands_c[0].layer_overlays[0].host_kv_copy_bytes_per_pos == 16.0,
-                "CandidateSource propagates hosted copy existence + 16 B/pos width from L2 quote (" + eerr + ")");
-
-          if (!cands_c.empty()) {
+          {
+            const plan::OffloadPlan plan_c = plan::make_uniform_plan(1, true, 0, 1);
             interfaces::LayerWorkInput probe_in;
             probe_in.layer_index = 0;
             probe_in.placement.gpu_kv_positions = 10;
@@ -1839,7 +1829,7 @@ int main() {
 
             plan::PassPricer pricer_c(bk_c, sp, plan::BatchKind::single, real_layer_fn, 1);
             std::vector<plan::PassShape> passes2 = {{0, 1}, {1, 1}};
-            const plan::PricedTime pt = pricer_c.passes_time(cands_c[0].plan, passes2, nullptr, &cands_c[0]);
+            const plan::PricedTime pt = pricer_c.passes_time(plan_c, passes2, nullptr, nullptr);
             check(pt.ok && std::fabs(pt.ms - 45.0) < 1e-3,
                   "end-to-end shadow hosted-copy 2-pass pricing bills BOTH primary GPU + 16 B host copy AND waits on 22 ms host producer (ms=" +
                       std::to_string(pt.ms) + ", err=" + pt.missing + ")");

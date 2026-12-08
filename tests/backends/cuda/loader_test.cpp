@@ -291,9 +291,10 @@ void oom_paths() {
     require(m.owned_prefill_bytes.load() == 0, "a temporary plan's pieces freed with it");
   }
 
-  // The pass cap, 16,384 rows (kMaxPrefillRows): a prefill loan's widest pass on real checkpoints was 13,312 rows.  A
-  // temporary plan of the cap lowers; one row more is refused, shared or temporary.
+  // Test a device that reports a 16,384-row launch limit, including shared and temporary plans.
   {
+    const int launch_rows = m.prefill_launch_rows;
+    m.prefill_launch_rows = 16384;
     flyx_program at_cap = prefill;
     at_cap.max_rows = 16384;
     at_cap.temporary = 1;
@@ -307,9 +308,10 @@ void oom_paths() {
       p = nullptr;
       const int rc = lower(&m, &over, &p);
       if (p) plan_free(p);
-      require(rc != 0 && !p && g_error.find("take 16384 at most") != std::string::npos,
-              "a prefill pass of 16,385 rows refused at lowering, naming the cap (#124's message)");
+      require(rc != 0 && !p && g_error.find("16384 rows") != std::string::npos,
+              "a prefill pass above the configured launch limit refuses and names the limit");
     }
+    m.prefill_launch_rows = launch_rows;
   }
 
   // A session's device arena, in pieces where the driver maps memory (device_pieces) or else one allocation, and the
@@ -941,6 +943,33 @@ void mapped_plane_alignment() {
     require(api->set_expert_residency(m, 3, &cost) == 0 && cost.pages > 0 && m->bytes == initial_bytes,
             "shrink residency 6 -> 3 restores exact initial bytes");
     check_prefix(expect_r3, "set_resident(3) restores slots 0..2 resident across every plane");
+    // The per-layer entry (ABI 91): the same counts a layer at a time move the same pages, and the counts come back.
+    require(flyx_backend_has_residency_layers(api), "the CUDA backend takes per-layer residency counts");
+    const auto layers = collect_target_layers(m);
+    require(!layers.empty(), "the model has target layers");
+    {
+      std::vector<int32_t> want(layers.size(), 0);
+      for (size_t l = 0; l < layers.size(); ++l)
+        for (int bi : layers[l])
+          if (std::holds_alternative<MoeBlock>(m->blocks[size_t(bi)])) want[l] = 6;
+      require(api->set_expert_residency_layers(m, want.data(), uint32_t(want.size()), &cost) == 0 && cost.pages > 0,
+              "per-layer grow 3 -> 6");
+      check_prefix(expect_r6, "per-layer 6 keeps slots 0..5 resident across every plane");
+      require(api->set_expert_residency_layers(m, want.data(), uint32_t(want.size()), &cost) == 0 && cost.pages == 0,
+              "the same per-layer counts again move no page");
+      for (auto& w : want)
+        if (w) w = 3;
+      require(api->set_expert_residency_layers(m, want.data(), uint32_t(want.size()), &cost) == 0 && cost.pages > 0 &&
+                  m->bytes == initial_bytes,
+              "per-layer shrink 6 -> 3 restores exact initial bytes");
+      check_prefix(expect_r3, "per-layer 3 restores slots 0..2 resident across every plane");
+      for (auto& w : want)
+        if (w) w = int32_t(E) + 1;
+      require(api->set_expert_residency_layers(m, want.data(), uint32_t(want.size()), &cost) < 0,
+              "a count past the layer's experts is refused");
+      require(api->set_expert_residency_layers(m, nullptr, 0, &cost) == 0, "no counts asks only");
+      check_prefix(expect_r3, "a refused count moved nothing");
+    }
     api->close(m);
   }
 
@@ -2399,9 +2428,10 @@ void drafter_dimensions() {
   desc.blocks = &block;
   desc.n_blocks = 1;
   desc.hidden = INT32_MAX - 63;
-  require(kernel_limits(desc, &why), "largest padded DSpine tap row");
+  int row_limit = 65535;
+  require(kernel_limits(desc, &row_limit, &why), "largest padded DSpine tap row");
   ++desc.hidden;
-  require(!kernel_limits(desc, &why), "DSpine tap padding would overflow");
+  require(!kernel_limits(desc, &row_limit, &why), "DSpine tap padding would overflow");
 }
 
 // A clustered assistant head is refused at load unless cluster_head_pick can score it: its bf16 rows, no softcap.
@@ -3565,6 +3595,21 @@ void route_budget_and_ticket() {
     require(grouped == blocks.size(), "every mapped layer in a group a residency change splits");
   }
 
+  if (expert_pages_supported()) {
+    auto exact = options;
+    exact.gpu_experts = experts;
+    exact.expert_adapt = true;
+    exact.layer_gpu_experts.assign(blocks.size(), experts);
+    const auto full = plan_offload(desc, exact, 0, 64ull << 20);
+    require(full.direct && full.mapped_expert_bytes > 0 && full.prefill_slots[0] && full.prefill_slots[1],
+            "a full mapped exact split reserves staging and uses VMM-backed expert planes");
+    for (const auto& blk : blocks) {
+      require(full.mapped_experts[blk.moe.gate_up] && full.mapped_experts[blk.moe.down] &&
+                  full.hot[blk.moe.gate_up] == experts && full.hot[blk.moe.down] == experts,
+              "each owner is completely resident and remains movable");
+    }
+  }
+
   // Windows lends a process a pinned (non-local) budget that does not follow the RAM free; pinned_host_mb stands in
   // for it here.  Mapped experts whose host pages do not fit it take the CPU path, its cold experts in pageable
   // memory and only its staging pinned, rather than fail the open; a budget that holds them keeps the mapped path.
@@ -4477,6 +4522,181 @@ void qsa_free_refused(const char* path) {
   api->close(m);
 }
 
+void backend_abilities_report() {
+  const auto* api = flyx_backend_get_api();
+  flyx_backend_api old_api = *api;
+  old_api.struct_size = offsetof(flyx_backend_api, backend_abilities);
+  require(flyx_backend_abi_compatible(&old_api) && !flyx_backend_has_abilities(&old_api) &&
+              !flyx_backend_has_prefill_workspace_budget(&old_api),
+          "older ABI 90 tables have no abilities or workspace extension");
+  require(flyx_backend_has_abilities(api) && flyx_backend_has_prefill_workspace_budget(api), "CUDA provides both queries");
+  flyx_bmodel model;
+  model.hidden = 32;
+  model.vocab = 64;
+  model.max_ctx = 32768 + FLYX_MAX_ROWS;
+  flyx_backend_abilities abilities{};
+  require(flyx_backend_query_abilities(api, &model, &abilities) == 0 &&
+              abilities.orders == (1u << FLYX_PROGRAM_ORDER_PASS_BY_PASS) &&
+              abilities.max_pass_by_pass_rows == 32768 && abilities.n_graph_widths == 0,
+          "workspace can reach the context bound and no graph width is invented");
+  flyx_prefill_workspace room{};
+  require(api->prefill_workspace_budget(&model, 32768, FLYX_PROGRAM_ORDER_PASS_BY_PASS, &room) == 0 &&
+              room.workspace_bytes <= room.workspace_budget_bytes &&
+              api->prefill_workspace_budget(&model, abilities.prefill_launch_rows + 1,
+                                     FLYX_PROGRAM_ORDER_PASS_BY_PASS, &room) != 0,
+          "workspace query permits a 32768-row pass and refuses a physically unsupported width");
+  model.max_ctx = 4096 + FLYX_MAX_ROWS;
+  flyx_backend_abilities shorter{};
+  require(flyx_backend_query_abilities(api, &model, &shorter) == 0 &&
+              shorter.max_pass_by_pass_rows == 4096 &&
+              shorter.n_prefill_widths == abilities.n_prefill_widths &&
+              std::equal(shorter.prefill_widths, shorter.prefill_widths + shorter.n_prefill_widths,
+                         abilities.prefill_widths),
+          "a lower workspace fit limit leaves the kernel measurement ladder intact");
+}
+
+void prefill_32768(const char* path, int gpu_layers) {
+  constexpr int rows = 32768;
+  constexpr int ctx = rows + 64;
+  const auto* api = flyx_backend_get_api();
+  auto checked = [&](int rc, const char* what) {
+    if (rc != 0) throw std::runtime_error(std::string(what) + ": " + api->last_error());
+  };
+  ModelFile file;
+  std::string err;
+  require(file.open(path, &err), err.c_str());
+  const auto model = models::open(file, {.speculative = false, .vision = false}, &err);
+  require(model != nullptr, err.c_str());
+  const auto& desc = model->desc();
+  int gdn = -1, mlp = -1;
+  for (int i = 0; i < desc.n_blocks; ++i) {
+    require(desc.blocks[i].kind != FLYX_BLOCK_MOE, "the wide prefill test takes a dense model");
+    if (desc.blocks[i].kind == FLYX_BLOCK_GDN) gdn = i;
+    if (desc.blocks[i].kind == FLYX_BLOCK_MLP) mlp = i;
+  }
+  require(gdn >= 0 && mlp >= 0, "the wide prefill test takes a dense GDN model");
+
+  auto open = [&](const std::string& options) {
+    flyx_open_options opts{};
+    opts.max_ctx = 40960;
+    opts.options = options.c_str();
+    flyx_bmodel* raw = nullptr;
+    checked(api->open(&desc, &opts, &raw), "open the dense model");
+    return std::unique_ptr<flyx_bmodel, decltype(api->close)>(raw, api->close);
+  };
+  auto round = [&](flyx_bmodel* m, int width) {
+    const auto nodes = model->round_program(width - 1, -1, width > 1);
+    const flyx_program program{FLYX_PHASE_ROUND, width - 1, width, int32_t(nodes.size()), nodes.data()};
+    flyx_plan* raw = nullptr;
+    checked(api->lower(m, &program, &raw), "lower a round");
+    return std::unique_ptr<flyx_plan, decltype(api->plan_free)>(raw, api->plan_free);
+  };
+
+  {
+    auto resident = open("head_cert=0,expert_adapt=0");
+    std::vector<decltype(round(resident.get(), 1))> plans;
+    constexpr int expected[] = {1, 2, 4, 8, 16};
+    for (int width : expected) plans.push_back(round(resident.get(), width));
+    flyx_backend_abilities abilities{};
+    checked(flyx_backend_query_abilities(api, resident.get(), &abilities), "query resident graph widths");
+    require(abilities.n_graph_widths == int(std::size(expected)) &&
+                std::equal(std::begin(expected), std::end(expected), abilities.graph_widths),
+            "resident graph widths come from the actual lowered plans");
+    std::printf("resident graph widths: 1 2 4 8 16\n");
+    const flyx_seq_layout layout{64, 64, FLYX_KV_READ_ALL};
+    flyx_seq_size bytes{};
+    checked(api->seq_size(resident.get(), &layout, &bytes), "capture and size resident round graphs");
+    checked(flyx_backend_query_abilities(api, resident.get(), &abilities), "query captured graph widths");
+    require(abilities.n_captured_graph_widths == int(std::size(expected)) &&
+                std::equal(std::begin(expected), std::end(expected), abilities.captured_graph_widths),
+            "captured graph widths come from successful round captures");
+  }
+
+  auto m = open("head_cert=0,expert_adapt=0,prefill_layer_major=64,gpu_layers=" + std::to_string(gpu_layers));
+  auto rp = round(m.get(), 1);
+  flyx_backend_abilities abilities{};
+  checked(flyx_backend_query_abilities(api, m.get(), &abilities), "query streamed abilities");
+  require(abilities.dense_layer.can_place_at_load &&
+              abilities.dense_layer.load_granularity == FLYX_PLACEMENT_LAYER_SUFFIX &&
+              abilities.dense_layer.nonresident_paths == FLYX_PATH_LAYER_RING &&
+              !abilities.dense_layer.can_move_at_runtime && !abilities.embed.can_move_at_runtime &&
+              !abilities.head.can_move_at_runtime && !abilities.routed_expert.nonresident_paths &&
+              !abilities.routed_expert.can_move_at_runtime && !abilities.per_layer_expert_counts &&
+              abilities.orders == (1u << FLYX_PROGRAM_ORDER_PASS_BY_PASS) &&
+              !abilities.layer_by_layer_sub_pass_rows && abilities.n_graph_widths == 1 &&
+              abilities.graph_widths[0] == 1,
+          "streamed dense GDN model has only pass-by-pass order and load-time layer placement");
+  std::printf("gpu_layers=%d grid_rows=%d workspace_rows=%d streamed split graph widths: 1\n",
+              gpu_layers, abilities.prefill_launch_rows, abilities.max_pass_by_pass_rows);
+  require(abilities.max_pass_by_pass_rows >= rows, "reported workspace fits 32768 rows");
+  require(abilities.n_prefill_widths > 0 &&
+              abilities.prefill_widths[abilities.n_prefill_widths - 1] == abilities.prefill_launch_rows &&
+              std::binary_search(abilities.prefill_widths, abilities.prefill_widths + abilities.n_prefill_widths, rows),
+          "the stable measurement ladder includes 32768 and reaches the launch limit");
+  flyx_prefill_workspace workspace{};
+  checked(api->prefill_workspace_budget(m.get(), rows, FLYX_PROGRAM_ORDER_PASS_BY_PASS, &workspace), "query wide workspace");
+  require(workspace.workspace_bytes <= workspace.workspace_budget_bytes, "wide workspace fits the byte ledger");
+  std::printf("rows=%d workspace_bytes=%llu workspace_budget_bytes=%llu\n", rows,
+              (unsigned long long)workspace.workspace_bytes, (unsigned long long)workspace.workspace_budget_bytes);
+
+  flyx_startup_switch_info switches{};
+  checked(api->startup_query_switches(m.get(), &switches), "query startup ranges");
+  require(std::any_of(switches.stage_ranges, switches.stage_ranges + switches.n_stage_ranges,
+                      [&](const auto& range) { return range.row_lo <= rows && range.row_hi >= rows; }),
+          "startup ranges include the 32768-row pass");
+  for (const auto& [index, width] : {std::pair{gdn, rows}, std::pair{mlp, abilities.max_pass_by_pass_rows}}) {
+    const flyx_startup_stage_req req{index, width, 0, ctx, 3, 0, 1, 0};
+    flyx_startup_stages_result result{};
+    checked(api->startup_measure_stages(m.get(), &req, &result), "measure a wide stage");
+    require(result.ok && !result.vram_skipped, result.error);
+    std::printf("startup stage block=%d rows=%d min_ms=%.3f\n", index, width, result.block_min_ms);
+  }
+
+  std::vector<int32_t> prompt(rows);
+  for (int i = 0; i < rows; ++i) prompt[size_t(i)] = 100 + i % 89;
+  const auto nodes = model->prefill_program();
+  auto run = [&](int chunk) {
+    flyx_program program{FLYX_PHASE_PREFILL, 0, chunk, int32_t(nodes.size()), nodes.data()};
+    program.order = FLYX_PROGRAM_ORDER_PASS_BY_PASS;
+    flyx_plan* plan = nullptr;
+    checked(api->lower(m.get(), &program, &plan), "lower wide prefill");
+    std::unique_ptr<flyx_plan, decltype(api->plan_free)> pf(plan, api->plan_free);
+    flyx_seq* raw = nullptr;
+    checked(api->seq_new(m.get(), ctx, &raw), "create wide prefill sequence");
+    std::unique_ptr<flyx_seq, decltype(api->seq_free)> seq(raw, api->seq_free);
+    flyx_gen_params gen{};
+    gen.top_p = 1.f;
+    gen.limit = 8;
+    for (int at = 0; at < rows; at += chunk) {
+      checked(api->prefill(pf.get(), seq.get(), prompt.data() + at, chunk, at + chunk == rows ? &gen : nullptr),
+              "execute a prefill pass");
+      require(seq->position == at + chunk, "prefill executed the full requested pass");
+    }
+    flyx_round_result result{};
+    checked(api->read(seq.get(), &result), "read prefill token");
+    require(result.n_tokens == 1, "prefill returns the first token");
+    std::vector<int32_t> tokens{result.tokens[0]};
+    std::vector<float> logits(2 * size_t(desc.vocab));
+    checked(api->logits(seq.get(), 0, logits.data()), "read prefill logits");
+    checked(api->launch(rp.get(), seq.get(), &gen), "launch decode after wide prefill");
+    checked(api->read(seq.get(), &result), "read decode token");
+    require(result.n_tokens == 1, "the next decode returns one token");
+    tokens.push_back(result.tokens[0]);
+    checked(api->logits(seq.get(), 0, logits.data() + desc.vocab), "read decode logits");
+    std::printf("executed %d pass(es) of %d rows; tokens %d %d\n", rows / chunk, chunk, tokens[0], tokens[1]);
+    return std::make_pair(std::move(tokens), std::move(logits));
+  };
+  const auto split = run(rows / 2);
+  const auto single = run(rows);
+  checked(flyx_backend_query_abilities(api, m.get(), &abilities), "query captured split graph widths");
+  require(abilities.n_captured_graph_widths == 1 && abilities.captured_graph_widths[0] == 1,
+          "streamed decode captured its split round graph");
+  require(split.first == single.first &&
+              std::memcmp(split.second.data(), single.second.data(), split.second.size() * sizeof(float)) == 0,
+          "32768-row prefill and two 16384-row passes produce bit-identical logits and tokens");
+  std::printf("bit-identical %zu logits and %zu tokens\n", single.second.size(), single.first.size());
+}
+
 void qwen4_stream_binding(const char* path) {
   ModelFile file;
   std::string err;
@@ -5101,32 +5321,37 @@ void mxfp4_pass_limits() {
   d.blocks = &b;
   d.n_blocks = 1;
   std::string why;
-  require(kernel_limits(d, &why), "gpt-oss-120b's experts with MXFP8 inputs (1.06 GB of codes a matrix)");
+  int row_limit;
+  auto limit = [&](const flyx_model_desc& desc) {
+    row_limit = 65535;
+    return kernel_limits(desc, &row_limit, &why);
+  };
+  require(limit(d), "gpt-oss-120b's experts with MXFP8 inputs (1.06 GB of codes a matrix)");
   b.moe.n_experts = 1024;  // 8.5 GB of codes
-  require(!kernel_limits(d, &why) && why.find("32-bit") != std::string::npos, "experts' codes past 4 GiB");
+  require(!limit(d) && why.find("32-bit") != std::string::npos, "experts' codes past 4 GiB");
   for (auto& w : ws) w.activations = FLYX_ACT_MXFP8_Q8;
-  require(!kernel_limits(d, &why), "... with MXFP8 inputs in passes alone");
+  require(!limit(d), "... with MXFP8 inputs in passes alone");
   for (auto& w : ws) w.activations = FLYX_ACT_Q8;
-  require(kernel_limits(d, &why), "... with 8-bit inputs: 531 million units of 32 values, under 2^32");
+  require(limit(d), "... with 8-bit inputs: 531 million units of 32 values, under 2^32");
   for (auto& w : ws) w.activations = FLYX_ACT_MXFP8;
   b.moe.n_experts = 64;
   b.moe.top_k = 64;
-  b.moe.inter = 8192;  // 16384 rows x 64 x 8192: 8.6 GB staged for the down pass
-  require(!kernel_limits(d, &why) && why.find("32-bit") != std::string::npos, "a pass's staged rows past 4 GiB");
-  b.moe.inter = 2048;  // 2.1 GB
-  require(kernel_limits(d, &why), "a pass's staged rows under 4 GiB");
+  b.moe.inter = 8192;
+  require(limit(d) && row_limit == 8191, "MXFP8 staged down rows stay within 32-bit offsets");
+  b.moe.inter = 2048;
+  require(limit(d) && row_limit == 32767, "smaller MXFP8 staged down rows allow a wider pass");
 
-  // bf16 and 8-bit inputs: the units of gate|up's E x 2 I rows of H values, the staged values of a pass's 16,384 rows
+  // bf16 and 8-bit inputs: the units of gate|up's E x 2 I rows of H values, the staged values of the pass's rows
   // of top_k pairs (H a pair for gate|up, I for down; top_k the largest of the model's MoE blocks)
   for (int act : {FLYX_ACT_BF16, FLYX_ACT_Q8}) {
     const std::string in = act == FLYX_ACT_BF16 ? "bf16" : "8-bit";
     for (auto& w : ws) w.activations = act;
     auto refused = [&](const char* gemm, const std::string& what) {
-      const bool r = !kernel_limits(d, &why) && why.find("32-bit") != std::string::npos &&
+      const bool r = !limit(d) && why.find("32-bit") != std::string::npos &&
                      why.find(in + " inputs") != std::string::npos && why.find(gemm) != std::string::npos;
       require(r, (in + " inputs: " + what + " refused").c_str());
     };
-    auto fits = [&](const std::string& what) { require(kernel_limits(d, &why), (in + " inputs: " + what).c_str()); };
+    auto fits = [&](const std::string& what) { require(limit(d), (in + " inputs: " + what).c_str()); };
     b.moe.hidden = b.moe.inter = 2880, b.moe.n_experts = 128, b.moe.top_k = 4;
     fits("gpt-oss-120b's experts");
     b.moe.n_experts = 4096, b.moe.inter = 1024, b.moe.hidden = 16384;  // 4096 x 2048 rows of 512 units: 2^32
@@ -5134,8 +5359,8 @@ void mxfp4_pass_limits() {
     b.moe.hidden = 16352;  // 511 units a row: 4,286,578,688
     fits("experts of fewer than 2^32 units");
     b.moe.n_experts = 128, b.moe.hidden = 2880, b.moe.inter = 4096, b.moe.top_k = 64;  // 2^14 x 64 x 4096: 2^32
-    refused("down", "a pass's 2^32 values staged for the down GEMM");
-    b.moe.inter = 4064;  // 4,261,412,864
+    require(limit(d) && row_limit == 16383, "staged MXFP4 down offsets limit the pass width");
+    b.moe.inter = 4064;
     fits("a pass's fewer than 2^32 - 1 values staged");
     // a block of few values whose top_k is the model's largest: every block's pass stages that many pairs a row
     flyx_block& a = blocks[0];
@@ -5144,7 +5369,7 @@ void mxfp4_pass_limits() {
     b.moe.hidden = 4096, b.moe.inter = 2048, b.moe.top_k = 4;  // its own top_k: 2^28 values; the model's: 2^32
     fits("a pass's values at the block's own top_k");
     d.blocks = blocks, d.n_blocks = 2;
-    refused("gate|up", "a pass's values at another block's larger top_k");
+    require(limit(d) && row_limit == 16383, "a different block's larger top_k also limits the pass width");
     d.blocks = &b, d.n_blocks = 1;
   }
   // Beside a MoE block whose down experts are of another type (Q8_0), no pass takes moe_mxfp4_q8_pass
@@ -5161,15 +5386,15 @@ void mxfp4_pass_limits() {
     two[0].moe.down = 2;
     flyx_model_desc mixed_d = d;
     mixed_d.weights = mixed, mixed_d.n_weights = 3, mixed_d.blocks = two, mixed_d.n_blocks = 2;
-    require(kernel_limits(mixed_d, &why),
+    require(limit(mixed_d),
             "8-bit inputs past the pass kernels' offsets beside Q8_0 down experts: loads");
     two[0].moe.down = 1;
-    require(!kernel_limits(mixed_d, &why) && why.find("8-bit inputs") != std::string::npos &&
+    require(!limit(mixed_d) && why.find("8-bit inputs") != std::string::npos &&
                 why.find("32-bit") != std::string::npos,
             "... and refused with every block's down experts MXFP4");
     two[0].moe.down = 2;
     mixed[0].activations = mixed[1].activations = FLYX_ACT_BF16;
-    require(!kernel_limits(mixed_d, &why) && why.find("bf16 inputs") != std::string::npos &&
+    require(!limit(mixed_d) && why.find("bf16 inputs") != std::string::npos &&
                 why.find("32-bit") != std::string::npos,
             "bf16 inputs past them beside Q8_0 down experts: refused");
   }
@@ -9996,6 +10221,10 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "sticky") return sticky_main();
     if (argc > 1 && std::string(argv[1]) == "probe-refused") return probe_refused_main();
     if (argc > 1 && std::string(argv[1]) == "probe-retry") return probe_retry_main();
+    if (argc == 4 && std::string_view(argv[1]) == "prefill-32768") {
+      prefill_32768(argv[2], std::stoi(argv[3]));
+      return 0;
+    }
     if (argc == 3 && std::string(argv[1]) == "host-arena-hosted") {
       host_arena_hosted(argv[2]);
       std::printf("cuda_loader_test host-arena-hosted: ok\n");
@@ -10043,8 +10272,15 @@ int main(int argc, char** argv) {
     }
     {
       flyx_device_info dev{};
-      require(flyx_backend_get_api()->probe(&dev) == 0 && dev.max_prefill_rows == kMaxPrefillRows,
-              "CUDA probe reports max_prefill_rows == kMaxPrefillRows");
+      cudaDeviceProp prop{};
+      CK(cudaGetDeviceProperties(&prop, 0));
+      require(flyx_backend_get_api()->probe(&dev) == 0 &&
+                  dev.max_prefill_rows == std::min(prop.maxGridSize[1], prop.maxGridSize[2]),
+              "CUDA probe derives its prefill ceiling from grid dimensions");
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "backend-abilities") {
+      backend_abilities_report();
+      return 0;
     }
     if (argc > 1 && std::string(argv[1]) == "cpu-profile") {
       cpu_profile_estimate_parity();
@@ -10058,6 +10294,7 @@ int main(int argc, char** argv) {
       qsa_free_refused(argv[2]);
       return 0;
     }
+    backend_abilities_report();
     expert_page_refusals();
     vision_estimates();
     vision_session_estimates();
