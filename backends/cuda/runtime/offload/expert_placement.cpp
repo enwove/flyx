@@ -445,7 +445,7 @@ void OffloadRuntime::on_session_close(flyx_bmodel* m, const flyx_seq* sequence) 
     HybridVisit v{};
     const bool read =
         m && m->verbose && cudaMemcpy(&v, sequence->own.hybrid_visit, sizeof(v), cudaMemcpyDeviceToHost) == cudaSuccess;
-    if (read && v.handed) {
+    if (read) {
       const auto t = pool->tune_stats();
       std::fprintf(stderr,
                    "flyx-cuda: hybrid cold experts: a session's layer visits handed the CPU %u times, %u of them "

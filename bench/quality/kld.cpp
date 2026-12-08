@@ -3,6 +3,7 @@
 // token by token (teacher forcing): KL divergence, top-1 agreement, perplexity.
 //
 //   kld MODEL --text FILE [--text FILE ...] [--tokens N] [--start S] [--backend-options O] [--activations exact]
+//       [-v | --verbose]       show backend diagnostics, including CPU expert visits
 //       [--kv fp8|16]           the K/V cache's format (the model's default otherwise)
 //       [--kv-method M]         how rounds read it (exact, strata[:BITS])
 //       [--kv-ram GB]           host memory for K/V the GPU does not hold (the engine's default otherwise)
@@ -220,7 +221,7 @@ struct Totals {
 int main(int argc, char** argv) {
   if (argc < 2) {
     std::fprintf(stderr, "usage: kld MODEL --text FILE [--text FILE ...] [--tokens N] [--start S] [--backend-options O] "
-                         "[--activations exact] (--save REF.bin | --ref REF.bin)\n");
+                         "[--activations exact] [-v] (--save REF.bin | --ref REF.bin)\n");
     return 2;
   }
   const std::string model = argv[1];
@@ -230,11 +231,16 @@ int main(int argc, char** argv) {
   double kv_ram = -1;
   int tokens = 1024, start = 32, ctx = 0, prefill_chunk = 0, sub_rows = 0, ref_width = 0;
   int gpu_experts = -1, move_experts = -1;
+  int verbose = 0;
   std::vector<int> depths;
   std::string workspace_csv;
   bool enable_thinking = true;
   for (int i = 2; i < argc; ++i) {
     const std::string k = argv[i];
+    if (k == "-v" || k == "--verbose") {
+      ++verbose;
+      continue;
+    }
     if (k == "--no-think") {
       enable_thinking = false;
       continue;
@@ -294,6 +300,7 @@ int main(int argc, char** argv) {
     return 2;
   }
   EngineOptions o;
+  o.verbose = verbose;
   o.gpu_experts = gpu_experts;
   o.movable_residency = move_experts >= 0;
   o.speculative = false;
