@@ -76,8 +76,8 @@ WeightPages::~WeightPages() {
   if (!object_) return;
   const auto& api = driver();
   for (const auto& chunk : chunks_) {
-    if (chunk.device || std::any_of(chunk.host.begin(), chunk.host.end(), [](uint64_t h) { return h != 0; }))
-      api.unmap(object_ + chunk.offset, chunk.bytes);
+    if (chunk.device || chunk.host_mapped)
+      api.unmap(object_ + chunk.offset, chunk.device ? chunk.bytes : chunk.host_mapped * chunk.host_granule());
     const size_t grain = chunk.host_granule();
     for (size_t page = 0; page < chunk.host_slots(); ++page) {
       if (!chunk.host[page]) continue;
@@ -90,7 +90,7 @@ WeightPages::~WeightPages() {
   api.free_va(object_, bytes_);
 }
 
-void WeightPages::bind(std::span<const Placement> placement) {
+void WeightPages::bind(std::span<const Placement> placement, bool map_host_for_upload) {
   const auto& api = driver();
   int device = 0;
   CK(cudaGetDevice(&device));
@@ -121,17 +121,70 @@ void WeightPages::bind(std::span<const Placement> placement) {
       const size_t offset = chunk.offset + index * grain;
       handle = create(grain, true, device);
       check(api.map(host_ + offset, grain, 0, handle, 0), "mapping pinned backing");
-      if (!chunk.resident()) check(api.map(object_ + offset, grain, 0, handle, 0), "mapping initial host weights");
+      if (!chunk.resident() && map_host_for_upload) {
+        check(api.map(object_ + offset, grain, 0, handle, 0), "mapping initial host weights");
+        ++chunk.host_mapped;
+      }
     }
   }
-  access(object_, bytes_, device);
   for (size_t at = 0; at < chunks_.size();) {
     const size_t first = at;
-    const bool pinned = has_host(at);
-    do { ++at; } while (at < chunks_.size() && has_host(at) == pinned);
+    const auto bound = [](const Chunk& chunk) { return chunk.resident() || chunk.host_mapped; };
+    const bool mapped = bound(chunks_[at]), pinned = has_host(at);
+    do { ++at; } while (at < chunks_.size() && bound(chunks_[at]) == mapped && has_host(at) == pinned);
+    const auto offset = chunks_[first].offset;
+    const auto bytes = chunks_[at - 1].offset + chunks_[at - 1].bytes - offset;
+    if (mapped) access(object_ + offset, bytes, device);
     if (pinned)
-      access(host_ + chunks_[first].offset, chunks_[at - 1].offset + chunks_[at - 1].bytes - chunks_[first].offset,
-             device);
+      access(host_ + offset, bytes, device);
+  }
+}
+
+void WeightPages::map_host_on_read() {
+  const auto missing = [](const Chunk& chunk) { return !chunk.resident() && !chunk.host_mapped; };
+  for (size_t at = 0; at < chunks_.size();) {
+    if (!missing(chunks_[at])) {
+      ++at;
+      continue;
+    }
+    const auto& api = driver();
+    int device = 0;
+    CK(cudaGetDevice(&device));
+    const size_t first = at++;
+    while (at < chunks_.size() && missing(chunks_[at])) ++at;
+    try {
+      for (size_t i = first; i < at; ++i) {
+        auto& chunk = chunks_[i];
+        const size_t grain = chunk.host_granule();
+        for (size_t slot = 0; slot < chunk.host_slots(); ++slot) {
+          check(api.map(object_ + chunk.offset + slot * grain, grain, 0, chunk.host[slot], 0),
+                "mapping pinned expert weights for an in-place read");
+          ++chunk.host_mapped;
+        }
+      }
+      const size_t offset = chunks_[first].offset;
+      const auto& last = chunks_[at - 1];
+      access(object_ + offset, last.offset + last.bytes - offset, device);
+    } catch (...) {
+      for (size_t i = first; i < at; ++i) {
+        auto& chunk = chunks_[i];
+        if (chunk.host_mapped && api.unmap(object_ + chunk.offset, chunk.host_mapped * chunk.host_granule()) ==
+                                     CUDA_SUCCESS)
+          chunk.host_mapped = 0;
+      }
+      throw;
+    }
+  }
+}
+
+void WeightPages::copy_to(uint8_t* dest, size_t bytes, cudaStream_t stream) const {
+  for (size_t at = 0; at < chunks_.size() && chunks_[at].offset < bytes;) {
+    const auto& first = chunks_[at++];
+    while (at < chunks_.size() && chunks_[at].resident() == first.resident()) ++at;
+    const auto& last = chunks_[at - 1];
+    const auto end = std::min(bytes, last.offset + last.bytes);
+    const auto* source = first.resident() ? data() : host_data();
+    CK(cudaMemcpyAsync(dest + first.offset, source + first.offset, end - first.offset, cudaMemcpyDefault, stream));
   }
 }
 
@@ -242,7 +295,7 @@ void WeightPages::move(std::span<const Change> changes, std::span<WeightPages* c
     WeightPageTiming* timing;
     uint64_t fresh = 0;
     bool to_device, object_unmapped = false;
-    size_t mapped = 0;
+    bool mapped = false;
   };
   std::vector<PageChange> pages;
   std::set<Chunk*> changing;
@@ -287,17 +340,22 @@ void WeightPages::move(std::span<const Change> changes, std::span<WeightPages* c
         if (!changing.contains(&chunk)) spare.push_back({plane, &chunk, i});
       }
   std::vector<HostChange> host_changes;
+  size_t pinned_shortfall = 0;
   for (auto& page : pages) {
     if (!page.chunk->granular && !page.chunk->host.front()) page.chunk->granular = true;
     for (size_t i = 0; i < page.chunk->host_slots(); ++i) {
       if (page.chunk->host[i]) continue;
       if (page.to_device) throw std::logic_error("a host weight chunk lost part of its pinned backing");
-      if (spare.empty())
-        throw OutOfHostMemory("paged weights: no pinned slot for " + std::to_string(granule) + " destination B");
+      if (spare.empty()) {
+        pinned_shortfall += granule;
+        continue;
+      }
       host_changes.push_back({spare.back(), {page.plane, page.chunk, i}, page.timing});
       spare.pop_back();
     }
   }
+  if (pinned_shortfall)
+    throw OutOfHostMemory("paged weights: pinned pool short by " + std::to_string(pinned_shortfall) + " destination B");
   const bool copy_out = !host_changes.empty();
   struct CopyTiming {
     WeightPageTiming* summary;
@@ -364,35 +422,38 @@ void WeightPages::move(std::span<const Change> changes, std::span<WeightPages* c
       const auto bytes = last.offset + last.bytes - offset;
       auto& timing = out[change.to_device][change.kind];
       const auto address = plane.object_ + offset;
-      auto start = Clock::now();
-      check(CUresult(movable_weight_remap_fault()), "checking active weight unmap");
-      check(api.unmap(address, bytes), "unmapping the active weight range");
       const size_t end = next + change.end - change.first;
-      for (size_t i = next; i < end; ++i) pages[i].object_unmapped = true;
-      timing.unmap += elapsed(start);
-      start = Clock::now();
+      for (size_t at = next; at < end;) {
+        const size_t first = at++;
+        const bool mapped = !change.to_device || pages[first].chunk->host_mapped;
+        while (at < end && (!change.to_device || bool(pages[at].chunk->host_mapped)) == mapped) ++at;
+        if (!mapped) continue;
+        const auto& first_chunk = *pages[first].chunk;
+        const auto& last_chunk = *pages[at - 1].chunk;
+        const auto start = Clock::now();
+        check(CUresult(movable_weight_remap_fault()), "checking active weight unmap");
+        check(api.unmap(plane.object_ + first_chunk.offset, last_chunk.offset + last_chunk.bytes - first_chunk.offset),
+              "unmapping the active weight range");
+        for (size_t i = first; i < at; ++i) pages[i].object_unmapped = true;
+        timing.unmap += elapsed(start);
+      }
+      if (!change.to_device) {
+        next = end;
+        continue;
+      }
+      auto start = Clock::now();
       for (; next < end; ++next) {
         auto& page = pages[next];
         auto& chunk = *page.chunk;
-        if (page.to_device) {
-          check(CUresult(movable_weight_remap_fault()), "checking active device weight map");
-          check(api.map(plane.object_ + chunk.offset, chunk.bytes, 0, page.fresh, 0), "mapping new device weights");
-          page.mapped = 1;
-        } else {
-          const size_t grain = chunk.host_granule();
-          for (size_t i = 0; i < chunk.host_slots(); ++i) {
-            check(CUresult(movable_weight_remap_fault()), "checking active host weight map");
-            check(api.map(plane.object_ + chunk.offset + i * grain, grain, 0, chunk.host[i], 0),
-                  "mapping canonical host weights");
-            ++page.mapped;
-          }
-        }
+        check(CUresult(movable_weight_remap_fault()), "checking active device weight map");
+        check(api.map(plane.object_ + chunk.offset, chunk.bytes, 0, page.fresh, 0), "mapping new device weights");
+        page.mapped = true;
       }
       timing.map += elapsed(start);
       start = Clock::now();
       access(address, bytes, device);
       timing.access += elapsed(start);
-      if (change.to_device) copy(timing, address, plane.host_ + offset, bytes);
+      copy(timing, address, plane.host_ + offset, bytes);
     }
     const auto sync = Clock::now();
     CK(movable_weight_copy_done(stream));
@@ -410,8 +471,7 @@ void WeightPages::move(std::span<const Change> changes, std::span<WeightPages* c
     for (auto& page : pages) {
       auto& chunk = *page.chunk;
       const auto at = page.plane->object_ + chunk.offset;
-      if (page.mapped)
-        restored &= api.unmap(at, page.to_device ? chunk.bytes : page.mapped * chunk.host_granule()) == CUDA_SUCCESS;
+      if (page.mapped) restored &= api.unmap(at, chunk.bytes) == CUDA_SUCCESS;
       if (page.object_unmapped) {
         const CUmemAccessDesc permissions{{CU_MEM_LOCATION_TYPE_DEVICE, device}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE};
         if (page.to_device) {
@@ -447,6 +507,7 @@ void WeightPages::move(std::span<const Change> changes, std::span<WeightPages* c
   for (auto& page : pages) {
     if (page.to_device) {
       page.chunk->device = page.fresh;
+      page.chunk->host_mapped = 0;
     } else {
       const auto start = Clock::now();
       auto rc = api.release(page.chunk->device);

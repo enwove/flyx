@@ -80,6 +80,10 @@ ExpertMat MappedExpertPair::Projection::copies(uint8_t* buffer, int pairs, Gathe
 
 void MappedExpertPair::PromptPlane::upload(cudaStream_t stream) const {
   if (!bytes) return;
+  if (paged) {
+    paged->copy_to(dest, bytes, stream);
+    return;
+  }
   if (!view.va) {
     CK(cudaMemcpyAsync(dest, source, bytes, cudaMemcpyDeviceToDevice, stream));
     return;
@@ -125,6 +129,7 @@ void ExpertAddressSpace::init_prefill(flyx_bmodel* model, const std::array<size_
         p.hot = &it->hot;
         p.slot = &prefill_backing_[i];
         p.source = it->data;
+        p.paged = it->paged.get();
         first = size_add(first, it->hot.size());
         if (first > slots[i] / granule_) throw std::logic_error("expert projection exceeds prefill slot");
         if (backing[i] && !it->paged) {
@@ -283,8 +288,12 @@ void* ExpertAddressSpace::allocate(flyx_bmodel* model, int weight, size_t bytes,
     cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
     std::vector<WeightPages::Placement> placement;
     placement.reserve(cuts.size() - 1);
-    for (size_t i = 1; i < cuts.size(); ++i)
-      placement.push_back({cuts[i] - cuts[i - 1], cuts[i] <= device});
+    for (size_t i = 1; i < cuts.size(); ++i) {
+      const bool resident = cuts[i] <= device;
+      // GPU handles follow the prefix grid. Their optional host caches
+      // can lend individual pages to a wider temporary cold prefix.
+      placement.push_back({cuts[i] - cuts[i - 1], resident, false, resident});
+    }
     if (device) device_room(device, pieces_floor());
     plane.paged = std::make_unique<WeightPages>();
     plane.paged->bind(placement);
@@ -1646,6 +1655,7 @@ void ExpertAddressSpace::move_exact(flyx_bmodel* model,
   }
   for (const auto& move : moves) {
     if (move.kind != FLYX_WEIGHT_ROUTED_EXPERT) continue;
+    if (!move.to_device) deferred_host_maps_.store(true, std::memory_order_release);
     auto plane = std::find_if(planes_.begin(), planes_.end(), [&](const Plane& p) { return p.paged.get() == move.plane; });
     for (size_t i = move.first; i < move.end; ++i) {
       const auto& chunk = move.plane->chunks()[i];
@@ -1773,6 +1783,20 @@ void ExpertAddressSpace::finish_prompt(cudaStream_t stream, int decode_limit, in
 }
 
 void ExpertAddressSpace::start_rounds(cudaStream_t stream) {
+  if (deferred_host_maps_.load(std::memory_order_acquire)) {
+    auto pages = reading();
+    std::lock_guard lock(mutex_);
+    if (deferred_host_maps_.load(std::memory_order_relaxed)) {
+      try {
+        for (auto& plane : planes_)
+          if (plane.paged) plane.paged->map_host_on_read();
+      } catch (...) {
+        failed_ = true;
+        throw;
+      }
+      deferred_host_maps_.store(false, std::memory_order_release);
+    }
+  }
   if (!move_due_.load(std::memory_order_acquire)) return;
   std::unique_lock pages(pages_mu_);
   std::lock_guard lock(mutex_);
@@ -1801,6 +1825,21 @@ void ExpertAddressSpace::start_rounds(cudaStream_t stream) {
     for (auto [gather, value] : held)
       if (gather->exchange(value, std::memory_order_relaxed) != value) restored = true;
     if (restored) gather_gen_.fetch_add(1, std::memory_order_relaxed);
+  } catch (...) {
+    failed_ = true;
+    throw;
+  }
+}
+
+void ExpertAddressSpace::read_in_place(const MappedExpertPair& pair) {
+  if (!deferred_host_maps_.load(std::memory_order_acquire)) return;
+  // The caller holds the shared page lock across submission. Serialize the
+  // lazy installation between readers, before they queue an in-place kernel.
+  std::lock_guard lock(mutex_);
+  if (failed_) throw std::runtime_error("mapped expert placement failed");
+  try {
+    for (auto& plane : planes_)
+      if (plane.paged && holds(pair.weights, plane.weight)) plane.paged->map_host_on_read();
   } catch (...) {
     failed_ = true;
     throw;

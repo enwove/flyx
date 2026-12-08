@@ -14,7 +14,9 @@ ExpertAddressSpace& OffloadRuntime::mapped_experts() {
 }
 OffloadRuntime::OffloadRuntime() = default;
 OffloadRuntime::~OffloadRuntime() = default;
-bool OffloadRuntime::allows_graphs() const { return (!layers_ || !layers_->active()) && !cold_; }
+bool OffloadRuntime::allows_graphs() const {
+  return (!layers_ || (!layers_->active() && !layers_->has_movable_staging())) && !cold_;
+}
 LayerRing& OffloadRuntime::init_layers(size_t blocks, bool bounce) {
   layers_ = std::make_unique<LayerRing>(blocks, bounce, stats_);
   return *layers_;

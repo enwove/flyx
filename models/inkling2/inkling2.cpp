@@ -284,7 +284,7 @@ Inkling2::LogicalLayer Inkling2::build_logical_layer(int ip, int pass, const Con
   m.hidden = H;
   m.inter = c.inter;
   m.n_experts = c.n_experts;
-  m.expert_residency_step = 16;
+  m.expert_residency_step = 8;
   m.top_k = c.top_k;
   m.conv = c.conv;
   m.gating = 1;  // sigmoid

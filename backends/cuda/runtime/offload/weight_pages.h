@@ -23,6 +23,7 @@ class WeightPages {
     friend class WeightPages;
     uint64_t device = 0;
     bool granular = false;
+    size_t host_mapped = 0;
     std::vector<uint64_t> host;
     size_t host_slots() const { return granular ? host.size() : 1; }
     size_t host_granule() const { return bytes / host_slots(); }
@@ -44,7 +45,7 @@ class WeightPages {
   WeightPages(const WeightPages&) = delete;
   WeightPages& operator=(const WeightPages&) = delete;
   ~WeightPages();
-  void bind(std::span<const Placement> placement);
+  void bind(std::span<const Placement> placement, bool map_host_for_upload = true);
   uint8_t* data() const { return reinterpret_cast<uint8_t*>(object_); }
   uint8_t* host_data() const { return reinterpret_cast<uint8_t*>(host_); }
   std::span<const Chunk> chunks() const { return chunks_; }
@@ -54,6 +55,8 @@ class WeightPages {
   // for a canonical copy; a resident chunk with a cache needs no D2H transfer.
   void pin(size_t chunk);
   bool has_host(size_t chunk) const;
+  void map_host_on_read();
+  void copy_to(uint8_t* dest, size_t bytes, cudaStream_t stream) const;
   void measure(cudaStream_t stream, WeightPageTiming* to_device, WeightPageTiming* to_host) const;
 
   static void move(std::span<const Change> changes, std::span<WeightPages* const> pool, cudaStream_t stream,

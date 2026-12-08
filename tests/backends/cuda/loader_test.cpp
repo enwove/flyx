@@ -6514,7 +6514,7 @@ void resource_oom_and_retry() {
   reset_resource_faults();
 }
 
-void whole_layer_moves(const char* path, const char* logits_prefix) {
+void whole_layer_moves(const char* path, const char* logits_prefix, int expert_start = -1, int expert_target = -1) {
   ModelFile file;
   std::string err;
   require(file.open(path, &err), err.c_str());
@@ -6547,13 +6547,19 @@ void whole_layer_moves(const char* path, const char* logits_prefix) {
       const size_t step = stride && page ? page / std::gcd(page, stride) : e;
       const size_t kept = mapped ? (e / 2 / step) * step : e;
       streamed[i].resident_experts = resident[i].resident_experts = int(kept);
+      if (expert_start >= 0) {
+        require(mapped && expert_target >= 0 && expert_target < expert_start && size_t(expert_start) <= e,
+                "explicit expert prefix requires a smaller, valid mapped target");
+        resident[i].resident_experts = expert_start;
+        streamed[i].resident_experts = expert_target;
+      }
       const std::pair weights{moe.gate_up >= 0 ? moe.gate_up : moe.gate, moe.down};
       if (mapped && (changed_expert_layer < 0 || changed_expert_weights == weights)) {
         if (changed_expert_layer < 0) {
           changed_expert_layer = int(i);
           changed_expert_weights = weights;
         }
-        streamed[i].resident_experts = kept ? 0 : int(std::min(step, e));
+        if (expert_start < 0) streamed[i].resident_experts = kept ? 0 : int(std::min(step, e));
       }
     }
   }
@@ -6592,7 +6598,8 @@ void whole_layer_moves(const char* path, const char* logits_prefix) {
   };
   using Trace = std::pair<std::vector<int32_t>, std::vector<float>>;
   auto capture = [&](const std::vector<flyx_layer_residency>& start_layout, bool move) {
-    constexpr int ctx = 512, rounds = 4;
+    constexpr int ctx = 512, logit_rounds = 4;
+    const int rounds = expert_start < 0 ? logit_rounds : 255;
     flyx_open_layout_options opts{};
     opts.open.options = "expert_path=mapped,expert_hybrid=0,expert_adapt=0,expert_profile=0,"
                         "expert_prefill_min=0,expert_gather=0,head_cert=0,head_w12=0,graphs=1";
@@ -6645,6 +6652,7 @@ void whole_layer_moves(const char* path, const char* logits_prefix) {
         flyx_round_result r{};
         require(api->read(seq, &r) == 0 && r.n_tokens == 1, "read greedy token");
         result.first.push_back(r.tokens[0]);
+        if (result.first.size() > size_t(logit_rounds + 1)) return;
         const size_t at = result.second.size();
         result.second.resize(at + size_t(d.vocab));
         require(api->logits(seq, 0, result.second.data() + at) == 0, "read all float32 logits");
@@ -9985,9 +9993,10 @@ void decode_once_workspace_conditional() {
 int main(int argc, char** argv) {
   using namespace flyx::cuda;
   try {
-    if ((argc == 3 || argc == 4) && std::string_view(argv[1]) == "whole-layer-moves") {
+    if ((argc == 3 || argc == 4 || argc == 6) && std::string_view(argv[1]) == "whole-layer-moves") {
       std::setvbuf(stdout, nullptr, _IONBF, 0);
-      whole_layer_moves(argv[2], argc == 4 ? argv[3] : nullptr);
+      whole_layer_moves(argv[2], argc >= 4 ? argv[3] : nullptr,
+                        argc == 6 ? std::stoi(argv[4]) : -1, argc == 6 ? std::stoi(argv[5]) : -1);
       return 0;
     }
     if (argc > 1 && std::string(argv[1]) == "decode-once") {

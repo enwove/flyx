@@ -491,6 +491,9 @@ void LayerRing::place_bands(flyx_bmodel* m) {
     band.users = users;
     band.kind = kinds[size_t(users.front())];
     const bool resident = !images[size_t(users.front())].host;
+    std::sort(allocations.begin(), allocations.end(), [](const auto& a, const auto& b) {
+      return a.front().second->offset < b.front().second->offset;
+    });
     size_t bytes = 0;
     for (const auto& references : allocations) {
       bytes = checkpoint_align(bytes);
@@ -505,7 +508,7 @@ void LayerRing::place_bands(flyx_bmodel* m) {
     if (!resident && !cached)
       throw OutOfHostMemory("the paged dense weight backing needs " + std::to_string(capacity) + " pinned bytes");
     const WeightPages::Placement placement{capacity, resident, cached, true};
-    band.pages.bind(std::span<const WeightPages::Placement>(&placement, 1));
+    band.pages.bind(std::span<const WeightPages::Placement>(&placement, 1), false);
     if (cached) {
       m->host_bytes += capacity;
       m->pinned_bytes += capacity;
@@ -529,6 +532,19 @@ void LayerRing::place_bands(flyx_bmodel* m) {
       m->host_bytes -= image.bytes;
       m->pinned_bytes -= image.bytes;
       image.host = image.planes.front().band->pages.host_data();
+    }
+    image.initial_host_read = image.host_read && image.host;
+    for (const auto& plane : image.planes) {
+      if (!image.runs.empty()) {
+        auto& run = image.runs.back();
+        const auto next = checkpoint_align(run.destination + run.bytes);
+        if (run.band == plane.band && next == plane.offset &&
+            run.source + next - run.destination == plane.band_offset) {
+          run.bytes = next - run.destination + plane.bytes;
+          continue;
+        }
+      }
+      image.runs.push_back({plane.band, plane.band_offset, plane.offset, plane.bytes});
     }
     image.bind_fixed();
   }
@@ -559,8 +575,11 @@ LayerRing::Move LayerRing::prepare_move(flyx_bmodel* m, std::span<const WeightLa
   for (auto& band : bands_) {
     const bool device = std::any_of(band.users.begin(), band.users.end(),
                                     [&](int block) { return !move.to_host[size_t(block)]; });
-    if (std::all_of(band.users.begin(), band.users.end(), [&](int block) {
-          return !move.to_host[size_t(block)] && !images[size_t(block)].host;
+    // A shared band retained by another reader can stage directly from
+    // VRAM. A mapped embedding may already have captured its host alias.
+    if (device && std::none_of(band.users.begin(), band.users.end(), [&](int block) {
+          const auto& image = images[size_t(block)];
+          return image.host_read && (image.host || move.to_host[size_t(block)]);
         }))
       move.pinned_donors.push_back(&band.pages);
     if (device != band.pages.chunks().front().resident())
@@ -606,6 +625,11 @@ void LayerRing::publish_move(flyx_bmodel* m, Move& move) noexcept {
     image.host = move.to_host[size_t(block)] ? image.planes.front().band->pages.host_data() : nullptr;
     image.bind_fixed();
   }
+  // A host gather binds a different pointer. Keep the original graph warm
+  // while the embedding is placed away from its open-time location.
+  changed_host_read_ = std::any_of(images.begin(), images.end(), [](const Image& image) {
+    return image.host_read && image.initial_host_read != bool(image.host);
+  });
   for (size_t i = 0; i < images.size(); ++i) {
     auto& image = images[i];
     if (!image.host || image.host_read) continue;
@@ -674,12 +698,12 @@ StagingRing<2>::Lease LayerRing::lease_node(int block, bool round, cudaStream_t 
   if (image.movable)
     return {*ring_, size_t(image.slot), compute, [&](uint8_t* dest, size_t, cudaStream_t stream) {
       if (sample) CK(cudaEventRecord(image.sample_start, stream));
-      for (const auto& plane : image.planes) {
-        const auto& pages = plane.band->pages;
+      for (const auto& run : image.runs) {
+        const auto& pages = run.band->pages;
         // Another resident reader may keep a shared band on the device even
         // where this block stages its own image.
         const auto* source = pages.has_host(0) ? pages.host_data() : pages.data();
-        CK(cudaMemcpyAsync(dest + plane.offset, source + plane.band_offset, plane.bytes, cudaMemcpyDefault, stream));
+        CK(cudaMemcpyAsync(dest + run.destination, source + run.source, run.bytes, cudaMemcpyDefault, stream));
       }
       if (sample) CK(cudaEventRecord(image.sample_end, stream));
     }};

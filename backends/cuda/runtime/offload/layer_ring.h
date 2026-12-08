@@ -48,6 +48,10 @@ struct LayerRing {
     size_t plane, offset;
     std::function<void(uint8_t*)> set;
   };
+  struct CopyRun {
+    Band* band;
+    size_t source, destination, bytes;
+  };
   struct Image {
     uint8_t* host = nullptr;
     std::vector<uint8_t> pageable;
@@ -57,16 +61,20 @@ struct LayerRing {
     bool sample_pending = false, sample_round = false;
     std::vector<Fixup> fixups;
     std::vector<Plane> planes;
+    std::vector<CopyRun> runs;
     HostBuffer pinned;
     bool movable = false;
     bool host_read = false;
+    bool initial_host_read = false;
     void bind_image(uint8_t* base) const {
       for (const auto& fix : fixups) fix.set(base + fix.offset);
     }
     void bind_fixed() const {
       for (const auto& fix : fixups) {
         const auto& plane = planes[fix.plane];
-        fix.set(plane.band->pages.data() + plane.band_offset + fix.offset - plane.offset);
+        const auto& pages = plane.band->pages;
+        const auto base = host_read && host && pages.has_host(0) ? pages.host_data() : pages.data();
+        fix.set(base + plane.band_offset + fix.offset - plane.offset);
       }
     }
   };
@@ -85,7 +93,7 @@ struct LayerRing {
   bool host_resident(size_t i) const { return images.at(i).host != nullptr; }
   bool wraps_node(size_t i) const { return host_resident(i) && !images.at(i).host_read; }
   bool active() const { return ring_ != nullptr; }
-  bool has_movable_staging() const { return !weight_layers_.empty() && active(); }
+  bool has_movable_staging() const { return !weight_layers_.empty() && (active() || changed_host_read_); }
   bool movable(size_t i) const { return images.at(i).movable; }
   StagingRing<2>::Lease lease_node(int block, bool round, cudaStream_t compute);
   void archive(flyx_bmodel* m, int block);
@@ -107,6 +115,7 @@ struct LayerRing {
   std::vector<WeightLayer> weight_layers_;
   std::deque<Band> bands_;
   bool bounce_;
+  bool changed_host_read_ = false;
   std::array<size_t, 2> capacities{};
   std::array<DeviceBuffer, 2> buffers_;
   std::unique_ptr<StagingRing<2>> ring_;

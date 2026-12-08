@@ -25,6 +25,7 @@ struct MappedExpertPair {
     size_t first = 0, bytes = 0;
     const std::vector<uint8_t>* hot = nullptr;
     const uint8_t* source = nullptr;
+    const WeightPages* paged = nullptr;
     uint8_t* dest = nullptr;
     void upload(cudaStream_t stream) const;
   };
@@ -179,6 +180,7 @@ public:
   // A round is about to be submitted on `stream`: the moves a prompt's end left due go first (quiescent, the request
   // still the only one), after its first token has gone out.
   void start_rounds(cudaStream_t stream);
+  void read_in_place(const MappedExpertPair& pair);
   void close(const flyx_seq* seq) noexcept;
   void report(FILE* out) const;
   // After the load's placement: the CPU's workers, the host reads of the pages they take and the share of the
@@ -346,7 +348,8 @@ private:
   uint64_t decode_routes_ = 0, decode_cold_ = 0, decode_cpu_cold_ = 0;  // decode_counts
   double redistribute_seconds_ = 0;               // switch_counts
   uint64_t redistributed_ = 0;
-  bool failed_ = false, pending_ = false, verbose_ = false;
+  std::atomic<bool> failed_{false};
+  bool pending_ = false, verbose_ = false;
   double observed_rows_ = 0;  // decaying decode rows observed (nonzero: the warm placement has served some)
   std::filesystem::path profile_;
   uint64_t fingerprint_ = kFingerprintSeed;
@@ -356,6 +359,7 @@ private:
        user_started_ = false;
   mutable std::shared_mutex pages_mu_;  // shared across submission, exclusive across sync, remap and map publication
   mutable std::mutex mutex_;
+  std::atomic<bool> deferred_host_maps_{false};
   std::mutex save_mu_;  // one profile merge at a time (save_profile); taken before mutex_, never while holding it
   std::atomic<int> max_rows_{0};
   std::unique_ptr<HybridPool> hybrid_;
