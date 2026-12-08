@@ -3,10 +3,9 @@
 
 Each prompt's record carries "decode_round_ms" (milliseconds, one entry per counted decode round, in order) with its
 mean/median/min/max, and the run's totals carry the run-wide mean/median/min/max over every prompt's rounds plus
-"decode_rounds".  The entries time each decode round's own backend execution alone (the launch call plus its read),
-excluding prefill, post-prefill host work (--plan-trace serialization, JSON) and prompt-end teardown, so traced and
-untraced runs report the same per-round times.  Existing fields ("rounds", "round_ms", "decode_ms", per-prompt
-"rounds" and "trace") are preserved unchanged.
+"decode_rounds". On the synchronous CPU backend used here, timing the round's launch and read calls excludes prefill,
+post-prefill host work (--plan-trace serialization, JSON) and prompt-end teardown. Existing fields ("rounds",
+"round_ms", "decode_ms", per-prompt "rounds" and "trace") are preserved unchanged.
 
 Covers both bench modes (the built-in prompts and --prompts) under both the default planner and the new planner
 (FLYX_USE_NEW_PLANNER=1), and traced vs untraced runs.

@@ -1004,16 +1004,11 @@ bool Generation::round(bool wait, bool* busy) {
   const bool idle = read_ms_ > 0 && launch_idle_[0] && launched_at < kUntimed;
   const bool timed = alone_ && !batched_ && (behind || idle);
   const uint64_t epoch_at_launch = launch_epoch_[0];
-  // The round's own backend execution alone (GenerateResult::decode_round_ms): the launch call's time plus the read
-  // call's time, measured tightly around those two calls.  Everything else in the decode window (prefill leftovers,
-  // post-prefill host work such as plan-trace serialization, the host's bookkeeping between launch and read, prompt-end
-  // teardown) falls outside both windows, so traced and untraced runs report the same entries.
   const double launch_dur = launch_dur_ms_[0];
   const double read_start = os::now_ms();
   flyx_round_result r{};
   if (api_->read(s_->seq(), &r) != 0) return fail(std::string("read: ") + api_->last_error(), true);
   const double read_at = os::now_ms();
-  const double read_dur = read_at - read_start;
   const bool again = again_;
   again_ = false;
   const RoundChoice was = launched_[0];
@@ -1029,7 +1024,8 @@ bool Generation::round(bool wait, bool* busy) {
   const long ran = was.lookup ? long(was.index) : ran_as(was, r);
   // The clock's time for the round (0: it tells none): the fixed rounds' costs learn it, and the chooser holds a
   // drafter's adaptive rounds to plain decoding by it (RoundChooser::result).
-  const double took = timed && unshared && r.n_tokens > 0 ? read_at - (behind ? read_ms_ : launched_at) : 0.0;
+  const double round_start = behind ? read_ms_ : launched_at;
+  const double took = timed && unshared && r.n_tokens > 0 ? read_at - round_start : 0.0;
   if (took > 0 && ran >= 0 && was.measures_fixed_cost(e_->model()))
     if (RoundCosts* costs = was.lookup ? e_->lookup_costs() : e_->round_costs())
       costs->observe(size_t(ran), ran_at, took);
@@ -1038,7 +1034,13 @@ bool Generation::round(bool wait, bool* busy) {
     s_->record(r, was.lookup ? -1 : static_cast<int>(was.index));
     flyx_usage& u = result_.usage;
     ++u.rounds;
-    result_.decode_round_ms.push_back(launch_dur + read_dur);
+    // The prefill read has synchronized the first decode round's starting point. An asynchronous round starts at
+    // its launch or behind the previous completion. Timing the read call alone loses work done during host
+    // bookkeeping. On cpu_ref, launch finishes the round and a subsequent launch can finish before this read, so
+    // use only this round's calls. For shared or batched work the call times are the available measurement.
+    const bool use_interval = alone_ && !batched_ && unshared && launched_at < kUntimed &&
+                              e_->backend_name() != "cpu_ref";
+    result_.decode_round_ms.push_back(use_interval ? read_at - round_start : launch_dur + (read_at - read_start));
     u.accepted_drafts += r.n_accepted;
     const int drafted = was.adaptive && r.n_drafts > 0 ? r.n_drafts : was.width;
     u.drafted += drafted;

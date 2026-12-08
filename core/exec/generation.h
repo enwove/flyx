@@ -147,14 +147,12 @@ struct GenerateResult {
   // Rounds of each of the engine's rounds to choose from (Engine::widths(), round_name()), and the drafts they
   // accepted: what the speculation controller chose (lookup rounds apart).
   std::vector<int> round_choices, round_accepted;
-  // Clean per-round decode device time, milliseconds, one entry per counted decode round (usage.rounds), in order.
-  // Each entry is the round's own backend execution alone: the api_->launch call's time plus the matching api_->read
-  // call's time, measured tightly around those two calls.  It excludes everything else in the decode window: the
-  // prefill, post-prefill host work (prompt-end checkpointing, plan-shadow and plan-trace serialization, JSON), the
-  // host's round bookkeeping between launch and read, and prompt-end teardown.  Traced and untraced runs report the
-  // same entries.  Recorded for every counted round whether or not the generation runs alone (unlike the RoundCosts
-  // `took` sample, which needs the device to itself): beside other generations a batched round's read waits for its
-  // batch, so its entry includes that wait.
+  // Milliseconds per counted decode round (usage.rounds), in order. For asynchronous rounds with the device to
+  // themselves, the interval ends at read return and starts at launch, or at the previous read return if queued
+  // behind it. Host bookkeeping during device execution is covered by that interval. A delayed read can extend it
+  // past device completion. The synchronous CPU reference backend uses the sum of the launch and read call times
+  // because the following round can finish inside its own launch before this round is read. Shared rounds also use
+  // the call times. Externally launched batches have only the read call time, which can include a wait for the batch.
   std::vector<double> decode_round_ms;
 };
 
@@ -344,8 +342,7 @@ class Generation {
   // rounds began or the device was last shared); alone: set_alone().
   static constexpr double kUntimed = 1e300;
   double launch_ms_[FLYX_MAX_IN_FLIGHT] = {};
-  // ... and how long each in-flight round's own api_->launch call took (its backend execution on a synchronous
-  // backend; the enqueue on an asynchronous one), carried to its read where decode_round_ms is recorded.
+  // ... and the launch call time, carried to the read for synchronous or shared timing.
   double launch_dur_ms_[FLYX_MAX_IN_FLIGHT] = {};
   int launch_at_[FLYX_MAX_IN_FLIGHT] = {};
   bool launch_idle_[FLYX_MAX_IN_FLIGHT] = {};

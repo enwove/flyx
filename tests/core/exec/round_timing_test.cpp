@@ -1,14 +1,10 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Clean per-round decode device time (GenerateResult::decode_round_ms):
-// one entry per counted decode round, each the round's own backend execution
-// alone (its api_->launch call plus its matching api_->read call, timed
-// tightly around those two calls).  The entries exclude the prefill, the
-// post-prefill host work (prompt-end checkpointing, plan-shadow and
-// --plan-trace serialization, JSON) and prompt-end teardown, so traced and
-// untraced runs report the same per-round times.
+// Per-round decode timing on the synchronous CPU reference and a simulated asynchronous device.
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <memory>
 #include <string>
 #include <vector>
@@ -57,6 +53,43 @@ void delegate_fake_clock() {
   delegated.launch = fake_launch;
   delegated.read = fake_read;
   flyx_test_delegate(&delegated);
+}
+
+constexpr double kDeviceRoundMs = 45.0;
+
+struct AsyncClock {
+  double device_done = 0;
+  std::deque<double> completions;
+  std::vector<double> read_waits;
+  size_t max_in_flight = 0;
+};
+
+AsyncClock* g_async = nullptr;
+
+int async_launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
+  const int rc = g_cpu->launch(p, s, g);
+  if (rc == 0 && g_async) {
+    // Enqueue without advancing the host clock. The device starts when it has the work and the previous round ends.
+    g_async->device_done = std::max(g_fake_now, g_async->device_done) + kDeviceRoundMs;
+    g_async->completions.push_back(g_async->device_done);
+    g_async->max_in_flight = std::max(g_async->max_in_flight, g_async->completions.size());
+  }
+  return rc;
+}
+
+int async_read(flyx_seq* s, flyx_round_result* r) {
+  if (g_async && !g_async->completions.empty()) {
+    const double start = g_fake_now;
+    g_fake_now = std::max(g_fake_now, g_async->completions.front());
+    g_async->completions.pop_front();
+    g_async->read_waits.push_back(g_fake_now - start);
+  }
+  return g_cpu->read(s, r);
+}
+
+int async_ready(flyx_seq* s) {
+  if (g_async && !g_async->completions.empty()) return g_async->completions.front() <= g_fake_now;
+  return g_cpu->ready(s);
 }
 
 bool load_engine(const char* model, const EngineOptions& eo, Engine* engine, std::string* err) {
@@ -157,6 +190,93 @@ void test_round_timing_excludes_overhead(const char* model, bool speculative) {
   flyx_test_delegate(g_cpu);
 }
 
+void test_round_timing_async(const char* model) {
+  auto delegated = *g_cpu;
+  delegated.name = "test-async";
+  delegated.prefill = fake_prefill;
+  delegated.launch = async_launch;
+  delegated.read = async_read;
+  delegated.ready = async_ready;
+  flyx_test_delegate(&delegated);
+  const os::ScopedNowMsForTest scoped(fake_now_fn);
+
+  EngineOptions eo;
+  eo.backend = "test-host-kv";
+  eo.max_ctx = 256;
+  eo.speculative = false;
+  eo.lookup = false;
+  Engine engine;
+  std::string err;
+  g_fake_now = 1000000.0;
+  if (!load_engine(model, eo, &engine, &err)) {
+    check(false, "load engine for asynchronous round timing: " + err);
+    return;
+  }
+
+  for (double host_ms : {0.5, 15.0}) {
+    Session s(&engine);
+    if (!s.init(&err)) {
+      check(false, "session init: " + err);
+      return;
+    }
+    GenerateRequest rq;
+    rq.prompt = engine.tokenizer().encode("one two three four five six seven eight ");
+    rq.max_new_tokens = 8;
+    rq.ignore_eos = true;
+    rq.on_round = [host_ms](int, int) { g_fake_now += host_ms; };
+
+    AsyncClock clock;
+    GenerateResult res;
+    g_async = &clock;
+    const int rc = generate(s, rq, [](std::string_view, const int32_t*, int) { return true; }, &res, &err);
+    g_async = nullptr;
+    const std::string run = std::to_string(host_ms) + " ms host work per round";
+    check(rc == 0, "asynchronous generation runs with " + run + ": " + err);
+    if (rc != 0) return;
+    check(clock.max_in_flight == 2 && clock.completions.empty(), "two rounds in flight and all results read");
+    check(res.usage.rounds > 1 && res.decode_round_ms.size() == size_t(res.usage.rounds) &&
+              clock.read_waits.size() == res.decode_round_ms.size(),
+          "one sample per asynchronous round, including pipelined rounds");
+    check(std::all_of(res.decode_round_ms.begin(), res.decode_round_ms.end(),
+                      [](double ms) { return ms == kDeviceRoundMs; }),
+          "every round reports 45 ms with " + run);
+    // Launches take zero host time, so the old launch-plus-read formula was exactly these residual waits.
+    check(clock.read_waits.size() > 1 && clock.read_waits.front() == kDeviceRoundMs &&
+              std::all_of(clock.read_waits.begin() + 1, clock.read_waits.end(),
+                          [host_ms](double ms) { return ms == kDeviceRoundMs - host_ms; }),
+          "the old formula loses the host work from every pipelined round with " + run);
+  }
+
+  Session s(&engine);
+  if (!s.init(&err)) {
+    check(false, "session init for batched round timing: " + err);
+    return;
+  }
+  GenerateRequest rq;
+  rq.prompt = engine.tokenizer().encode("one two three four ");
+  rq.max_new_tokens = 4;
+  rq.ignore_eos = true;
+  Generation gen(&s, rq, {});
+  gen.set_batched(true);
+  AsyncClock clock;
+  g_async = &clock;
+  while (!gen.done()) {
+    Generation::NextRound next;
+    if (gen.next_round(&next)) {
+      if (async_launch(next.plan, s.seq(), &next.g) != 0) {
+        gen.launch_failed(delegated.last_error());
+        break;
+      }
+      gen.launched(next);
+    }
+    gen.advance(true);
+  }
+  g_async = nullptr;
+  check(!gen.failed(), "externally launched rounds run: " + gen.error());
+  check(!clock.read_waits.empty() && gen.result().decode_round_ms == clock.read_waits,
+        "externally launched rounds report only their read times");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -179,5 +299,6 @@ int main(int argc, char** argv) {
   test_round_timing_plain(argv[1]);
   test_round_timing_excludes_overhead(argv[1], false);
   test_round_timing_excludes_overhead(argv[1], true);
+  test_round_timing_async(argv[1]);
   return flyx::test::finish("round_timing_test");
 }
