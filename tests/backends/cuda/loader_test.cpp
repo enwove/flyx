@@ -303,8 +303,8 @@ void oom_paths() {
       p = nullptr;
       const int rc = lower(&m, &over, &p);
       if (p) plan_free(p);
-      require(rc != 0 && !p && g_error.find("take 16384 at most") != std::string::npos,
-              "a prefill pass of 16,385 rows refused at lowering, naming the cap (#124's message)");
+      require(rc != 0 && !p && g_error.find("16384 rows") != std::string::npos,
+              "a prefill pass above the configured launch limit refuses and names the limit");
     }
     m.prefill_launch_rows = launch_rows;
   }
