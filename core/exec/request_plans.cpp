@@ -2027,6 +2027,7 @@ bool counts_differ_between_layers(const std::vector<plan::LayerResidency>& layer
 struct ObservedP7State {
   plan::ChosenCandidate candidate;
   int gpu_layers = 0;
+  int gpu_experts_per_layer = 0;
 };
 
 std::optional<ObservedP7State> read_observed_p7_candidate(
@@ -2043,24 +2044,27 @@ std::optional<ObservedP7State> read_observed_p7_candidate(
   int obs_experts = fallback_experts;
   interfaces::PrefillOrder obs_order = fallback_order;
   interfaces::ColdExpertPath obs_cold = fallback_cold;
+  std::vector<int32_t> split;
+  bool split_as_named = false;
   if (flyx_backend_has_opened_placement(api)) {
     flyx_opened_placement op{};
     if (api->opened_placement(bm, &op) != 0) return std::nullopt;
     if (!decode_observed_order(op.prefill_order, &obs_order)) return std::nullopt;
     if (!decode_observed_cold_path(op.cold_path, &obs_cold)) return std::nullopt;
     obs_layers = op.gpu_layers;
+    if (api->opened_expert_split && !expected_layers_res.empty()) {
+      split.resize(expected_layers_res.size());
+      if (api->opened_expert_split(bm, split.data(), uint32_t(split.size())) != 0) return std::nullopt;
+      split_as_named = std::equal(split.begin(), split.end(), expected_layers_res.begin(),
+                                  [](int32_t count, const auto& expected) {
+                                    return count == expected.resident_experts;
+                                  });
+    }
     if (op.gpu_experts_per_layer >= 0) {
       obs_experts = op.gpu_experts_per_layer;
-    } else if (api->opened_expert_split && !expected_layers_res.empty()) {
-      std::vector<int32_t> split(expected_layers_res.size(), 0);
-      if (api->opened_expert_split(bm, split.data(), uint32_t(split.size())) != 0) return std::nullopt;
+    } else if (!split.empty()) {
       obs_experts = *std::max_element(split.begin(), split.end());
-      // Layers each holding what the plan named are the plan: its one count names them (a layer an exact load kept
-      // whole holds more than the others, so the most any holds is not it).
-      bool as_named = true;
-      for (size_t l = 0; as_named && l < split.size(); ++l)
-        as_named = split[l] == expected_layers_res[l].resident_experts;
-      if (as_named && fallback_experts <= obs_experts) obs_experts = fallback_experts;
+      if (split_as_named && fallback_experts <= obs_experts) obs_experts = fallback_experts;
     }
     if (observed_backend_epoch_out && op.placement_epoch > last_backend_epoch) {
       *observed_backend_epoch_out = op.placement_epoch;
@@ -2069,11 +2073,21 @@ std::optional<ObservedP7State> read_observed_p7_candidate(
 
   ObservedP7State state;
   state.gpu_layers = obs_layers;
+  state.gpu_experts_per_layer = obs_experts;
   state.candidate.present = true;
   state.candidate.device_bytes = mi.weights;
+  const int placement_layers = split_as_named ? int(split.size()) : obs_layers;
   state.candidate.placement =
-      plan::make_uniform_plan(std::max(1, obs_layers), obs_layers > 0, obs_experts, obs_rows, obs_cold,
+      plan::make_uniform_plan(std::max(1, placement_layers), obs_layers > 0, obs_experts, obs_rows, obs_cold,
                               obs_order, own_row_buffers);
+  // Keep the verified per-layer placement for the next planner lookup. The aggregate in the quote ID
+  // only identifies the reservation; after a loan it cannot stand in for the device's split.
+  if (split_as_named && state.candidate.placement.layers.size() == split.size()) {
+    for (size_t l = 0; l < split.size(); ++l) {
+      state.candidate.placement.layers[l].resident_experts = split[l];
+      state.candidate.placement.layers[l].dense_on_device = expected_layers_res[l].dense_on_device;
+    }
+  }
   state.candidate.candidate_id = plan::format_candidate_id(
       obs_layers, obs_experts, obs_layout.device_positions, obs_layout.copy_host,
       obs_layout.strata_from, obs_order, obs_cold, borrow_target, obs_rows);
@@ -2087,7 +2101,7 @@ bool observed_candidate_matches(const ObservedP7State& obs, int expected_layers,
                                 const std::vector<int32_t>& expected_copy_host) {
   if (!obs.candidate.present) return false;
   if (obs.gpu_layers != expected_layers ||
-      plan::plan_min_resident_experts(obs.candidate.placement) != expected_experts ||
+      obs.gpu_experts_per_layer != expected_experts ||
       (expected_rows > 0 && obs.candidate.placement.rows_per_pass != expected_rows) ||
       obs.candidate.placement.order != expected_order ||
       plan::plan_cold_path(obs.candidate.placement) != expected_cold ||

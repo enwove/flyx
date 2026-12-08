@@ -1458,6 +1458,28 @@ int main() {
                   !e.new_planner_deferred_return().has_value() && e.new_planner_deferred_return_fence_bytes() == 0,
               "Section 3 loan: quiescent settle_return restores R0 (E8) and clears fence to 0 (" + done_settle.reason +
                   ")");
+
+        g_rep.api.set_expert_residency_layers = [](flyx_bmodel*, const int32_t* counts, uint32_t count,
+                                                  flyx_residency_cost* cost) {
+          if (count != 2) return -1;
+          g_rep.bound_experts.assign(counts, counts + count);
+          g_rep.gpu_experts = std::max(counts[0], counts[1]);
+          ++g_rep.epoch;
+          if (cost) *cost = {};
+          return 0;
+        };
+        auto uneven = loan_req;
+        uneven.gpu_experts_per_layer = 6;
+        uneven.layer_residency = e.loaded_layer_residency();
+        uneven.layer_residency.at(0).resident_experts = 4;
+        uneven.layer_residency.at(1).resident_experts = 6;
+        const auto uneven_res = e.plan_replace(s, uneven);
+        check(uneven_res.status == plan::ApplyStatus::applied &&
+                  g_rep.bound_experts == std::vector<int32_t>{4, 6} &&
+                  plan::plan_min_resident_experts(uneven_res.active.placement) == 4 &&
+                  plan::plan_max_resident_experts(uneven_res.active.placement) == 6,
+              "A replacement publishes the verified uneven split for the next lookup (" + uneven_res.reason + ")");
+        if (uneven_res.status == plan::ApplyStatus::applied) (void)e.settle_replace_return(false);
       }
     }
   }
