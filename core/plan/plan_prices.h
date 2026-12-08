@@ -325,7 +325,9 @@ struct GeneratedLayoutTrace {
   bool priced_ok = false;
   bool priced_whole_graph = false;  // true when "whole_graph", false when "stage_sum"
   std::string missing;
+  std::vector<std::string> missing_abilities;
   std::vector<std::string> kept_items;
+  std::optional<OffloadPlan> request_layout;
   bool operator==(const GeneratedLayoutTrace&) const = default;
 };
 

@@ -981,7 +981,7 @@ bool Generation::step4_prepare_prefill_once(int align, const flyx_seq_limits& li
   const bool trace_on = e_->plan_trace_writer() && e_->plan_trace_writer()->enabled();
   const uint64_t unit_id = e_->step4_next_unit_id();
   const auto res = e_->pick_step4_unit_plan(key, step4_pick_scratch_, unit_id, 0, &split_in,
-                                            nullptr, /*trace_success=*/false, /*plain_decode_graph=*/false, {kv});
+                                            nullptr, /*trace_success=*/false, /*plain_decode_graph=*/false, {kv}, s_->seq());
   if (!res.picked.plan) {
     std::string why = std::string("new planner prefill refused: ") + plan::no_plan_reason_name(res.picked.no_plan);
     for (const auto& ev : step4_pick_scratch_.evaluated) {

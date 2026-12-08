@@ -354,7 +354,8 @@ PlanPricesManager::PickUnitResult PlanPricesManager::lookup_unit(const plan::Wor
                                                                  const plan::SplitInput& split_input,
                                                                  plan::PickScratch& scratch, plan::SessionKvState session_kv,
                                                                  const plan::PlanFacts* loan_facts,
-                                                                 const plan::OffloadPlan* opened) const {
+                                                                 const plan::OffloadPlan* opened,
+                                                                 bool can_change_residency) const {
   const auto t0 = std::chrono::steady_clock::now();
   PickUnitResult out;
   out.snapshot = snapshot_.load(std::memory_order_acquire);
@@ -366,7 +367,7 @@ PlanPricesManager::PickUnitResult PlanPricesManager::lookup_unit(const plan::Wor
   } else {
     const size_t load_candidates = out.prices->candidates.size();
     scratch.generated_layouts.clear();
-    if (loan_facts && opened && scratch.own_row_room_bytes) {
+    if (can_change_residency && loan_facts && opened && scratch.own_row_room_bytes) {
       auto prices = plan::build_request_prefill_prices(*out.prices, *loan_facts, *opened, *scratch.own_row_room_bytes,
                                                      key, split_input, session_kv);
       if (prices) {
@@ -379,6 +380,7 @@ PlanPricesManager::PickUnitResult PlanPricesManager::lookup_unit(const plan::Wor
       for (const auto& ev : scratch.evaluated) {
         if (!ev.plan || ev.candidate_index < 0 || size_t(ev.candidate_index) < load_candidates) continue;
         auto& layout = scratch.generated_layouts.emplace_back();
+        layout.request_layout = *ev.plan;
         layout.width = ev.plan->rows_per_pass;
         layout.order = ev.plan->order;
         layout.resident_dense_layers = plan::plan_dense_layer_count(*ev.plan);
@@ -390,6 +392,10 @@ PlanPricesManager::PickUnitResult PlanPricesManager::lookup_unit(const plan::Wor
         layout.priced_ok = ev.ok;
         layout.missing = ev.missing;
       }
+    }
+    if (loan_facts && opened && scratch.own_row_room_bytes && out.prices->domain.collect_trace) {
+      plan::trace_optimal_prefill_loans(*out.prices, *loan_facts, *opened, *scratch.own_row_room_bytes,
+                                       key, split_input, session_kv, scratch);
     }
   }
   const auto t1 = std::chrono::steady_clock::now();

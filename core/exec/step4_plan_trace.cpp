@@ -447,7 +447,12 @@ std::string format_unit_trace(const UnitTraceRecord& rec, const plan::PlanPrices
     append_json_escaped(os, gl.missing);
     os << ",\"priced_ok\":" << (gl.priced_ok ? "true" : "false")
        << ",\"pricing_method\":\"" << (gl.priced_whole_graph ? "whole_graph" : "stage_sum") << '"'
-       << ",\"kept_items\":[";
+       << ",\"missing_abilities\":[";
+    for (size_t k = 0; k < gl.missing_abilities.size(); ++k) {
+      if (k > 0) os << ',';
+      append_json_escaped(os, gl.missing_abilities[k]);
+    }
+    os << "],\"request_layout\":" << plan::format_request_layout_json(gl.request_layout) << ",\"kept_items\":[";
     for (size_t k = 0; k < gl.kept_items.size(); ++k) {
       if (k > 0) os << ',';
       append_json_escaped(os, gl.kept_items[k]);

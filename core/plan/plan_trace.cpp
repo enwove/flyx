@@ -65,6 +65,31 @@ std::string format_move_parts_json(const MoveCostBreakdown& breakdown) {
   return out + "]";
 }
 
+std::string format_request_layout_json(const std::optional<OffloadPlan>& layout) {
+  if (!layout) return "null";
+  std::string out = "{\"layers\":[";
+  for (size_t l = 0; l < layout->layers.size(); ++l) {
+    if (l) out += ',';
+    const auto& layer = layout->layers[l];
+    out += std::string("{\"dense_on_device\":") + (layer.dense_on_device ? "true" : "false") +
+           ",\"resident_experts\":" + std::to_string(layer.resident_experts) + '}';
+  }
+  auto append_moves = [&](const MoveList& moves) {
+    for (size_t i = 0; i < moves.steps.size(); ++i) {
+      if (i) out += ',';
+      const auto& step = moves.steps[i];
+      out += std::string("{\"action\":\"") + move_action_name(step.action) + "\",\"layer\":" +
+             std::to_string(step.layer) + ",\"bytes\":" + std::to_string(step.bytes) +
+             ",\"has_host_copy\":" + (step.has_host_copy ? "true" : "false") + '}';
+    }
+  };
+  out += "],\"moves_before\":[";
+  append_moves(layout->moves_before);
+  out += "],\"moves_after\":[";
+  append_moves(layout->moves_after);
+  return out + "]}";
+}
+
 namespace {
 
 std::string plan_json(const OffloadPlan& p) {
@@ -471,6 +496,8 @@ std::string format_lookup_trace(const PlanPrices& prices, const WorkKey& key, co
          ",\"move_back_parts\":" + format_move_parts_json(gl.move_back_parts) +
          ",\"priced_ok\":" + std::string(gl.priced_ok ? "true" : "false") +
          ",\"pricing_method\":\"" + std::string(gl.priced_whole_graph ? "whole_graph" : "stage_sum") + "\"" +
+         ",\"missing_abilities\":" + string_array_json(gl.missing_abilities) +
+         ",\"request_layout\":" + format_request_layout_json(gl.request_layout) +
          ",\"kept_items\":" + string_array_json(gl.kept_items);
     if (!gl.missing.empty()) j += ",\"missing\":\"" + json_escape(gl.missing) + "\"";
     j += "}";

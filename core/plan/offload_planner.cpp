@@ -401,6 +401,7 @@ void record_generated_traces(const BuiltDualPrices& bundle, const PickScratch& e
     assign_string_in_place(tr.transfer_missing, lay.transfer_missing);
     tr.priced_whole_graph = whole_graph;
     tr.from_executable = is_opt && cand_idx < bundle.opt_from_exec.size() && bundle.opt_from_exec[cand_idx] != 0;
+    assign_string_vec_in_place(tr.missing_abilities, lay.missing_abilities);
     assign_string_vec_in_place(tr.kept_items, lay.kept_items);
     // Built once with the bundle (same lists, facts, state and TimeSource as the prices' own move pricing):
     // copied in place so a steady-state lookup allocates nothing.
@@ -619,6 +620,58 @@ std::optional<PlanPrices> build_request_prefill_prices(const PlanPrices& base, c
   domain.compile_hot_decode = false;
   return PlanPrices::build(domain, plans, overlays, *base.lookup_pricer, *base.lookup_moves, base.lookup_chooser,
                            nullptr, "request_prefill");
+}
+
+void trace_optimal_prefill_loans(const PlanPrices& base, const PlanFacts& facts, const OffloadPlan& opened,
+                                uint64_t device_room, const WorkKey& key, const SplitInput& split,
+                                SessionKvState session_kv, PickScratch& scratch) {
+  if (!base.lookup_pricer || !base.lookup_moves) return;
+  using Mode = LayoutGenerator::SolveMode;
+  const auto layouts = LayoutGenerator::prefill_loans(facts, opened, device_room, key, split, session_kv, Mode::optimal);
+  PlanState state;
+  state.residency = base.baked.residency;
+  state.session_kv = session_kv;
+  state.cached_graph_plans = base.baked.cached_graph_plans;
+  const auto& move = *base.lookup_moves;
+  const auto& pricer = *base.lookup_pricer;
+  for (const auto& layout : layouts) {
+    if (layout.missing_abilities.empty()) continue;
+    auto& trace = scratch.generated_layouts.emplace_back();
+    trace.request_layout = layout.plan;
+    trace.optimal = true;
+    trace.width = layout.width;
+    trace.order = layout.order;
+    trace.missing_abilities = layout.missing_abilities;
+    trace.resident_dense_layers = plan_dense_layer_count(layout.plan);
+    for (const auto& layer : layout.plan.layers) trace.resident_experts_total += layer.resident_experts;
+    PlanTrafficOverlay bill;
+    for (size_t l = 0; l < opened.layers.size(); ++l) {
+      if (!opened.layers[l].dense_on_device || layout.plan.layers[l].dense_on_device) continue;
+      auto& layer = bill.layer_overlays.emplace_back();
+      layer.layer = int(l);
+      layer.weight_upload_bytes = double(facts.memory.layers[l].dense_bytes);
+      layer.weight_pageable_host = facts.memory.layers[l].dense_host_class == HostMemoryClass::pageable;
+      trace.stream_bytes += facts.memory.layers[l].dense_bytes;
+    }
+    const auto move_out = move.price_move_list(layout.plan.moves_before, facts, state, &layout.plan, false, true,
+                                                nullptr, &trace.move_out_parts);
+    const auto move_back = move.price_move_list(layout.plan.moves_after, facts, state, nullptr, false, true,
+                                                 nullptr, &trace.move_back_parts);
+    if (!move_out.ok || !move_back.ok) {
+      trace.missing = !move_out.ok ? move_out.missing : move_back.missing;
+      continue;
+    }
+    const PrecomputedMove precomputed{true, move_out.proven && move_back.proven, move_out.ms, move_back.ms,
+                                      move_out.noise_ms, move_back.noise_ms, {}};
+    const auto price = price_detailed(base.baked, layout.plan, key, session_kv, pricer, move, split.rules, false,
+                                       &bill, nullptr, nullptr, &precomputed);
+    trace.priced_ok = price.total.ok && price.total.proven;
+    trace.missing = price.total.missing;
+    trace.total_ms = price.total.ms;
+    trace.move_out_ms = price.move_out_ms;
+    trace.pass_ms = price.pass_ms;
+    trace.move_back_ms = price.move_back_ms;
+  }
 }
 
 struct OffloadPlanner::Impl {

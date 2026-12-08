@@ -270,12 +270,13 @@ const char* LayoutGenerator::implementation_name() { return "ranked_by_time_save
 
 std::vector<LayoutGenerator::Layout> LayoutGenerator::prefill_loans(
     const PlanFacts& facts, const OffloadPlan& opened, uint64_t device_room, const WorkKey& key,
-    const SplitInput& split, SessionKvState session_kv) {
+    const SplitInput& split, SessionKvState session_kv, SolveMode mode) {
   std::vector<Layout> out;
-  if (!facts.abilities.move_experts_at_runtime || !facts.abilities.per_layer_expert_counts ||
-      key.kind != BatchKind::single || split.decode_round || opened.layers.size() != facts.memory.layers.size()) {
+  if (key.kind != BatchKind::single || split.decode_round || opened.layers.size() != facts.memory.layers.size()) {
     return out;
   }
+  const bool ideal = mode == SolveMode::optimal;
+  const bool move_experts = facts.abilities.move_experts_at_runtime && facts.abilities.per_layer_expert_counts;
 
   const TimeSource time(facts.speed_table, key.kind);
   std::vector<LayerResidency> home;
@@ -298,9 +299,28 @@ std::vector<LayoutGenerator::Layout> LayoutGenerator::prefill_loans(
     std::vector<RankedItem> items;
     for (size_t l = 0; l < layers.size(); ++l) {
       const auto& layer = layers[l];
+      if (layer.shared_residency_layer >= 0 && size_t(layer.shared_residency_layer) != l) continue;
+      if (home[l].dense_on_device && layer.dense_bytes &&
+          (ideal || backend_can_move_at_runtime(facts.abilities, layer.kind, false))) {
+        double read_ms = dense_non_resident_pass_ms(layer, passes, time, nullptr);
+        for (const auto alias : aliases[l]) {
+          const double visit = dense_non_resident_pass_ms(layers[alias], passes, time, nullptr);
+          if (read_ms < 0 || visit < 0) { read_ms = -1; break; }
+          read_ms += visit;
+        }
+        const double drop = dense_move_ms(layer, false, time, nullptr);
+        const double back = dense_move_ms(layer, true, time, nullptr);
+        if (read_ms >= 0 && drop >= 0 && back >= 0) {
+          RankedItem item;
+          item.layer = int(l);
+          item.bytes = layer.dense_bytes;
+          item.score_per_byte = (read_ms + drop + back) / double(item.bytes);
+          items.push_back(item);
+        }
+      }
+
       const int held = home[l].resident_experts;
-      if (!layer.experts_movable || !layer.one_expert_bytes || held <= 0 ||
-          (layer.shared_residency_layer >= 0 && size_t(layer.shared_residency_layer) != l)) continue;
+      if ((!ideal && !move_experts) || !layer.experts_movable || !layer.one_expert_bytes || held <= 0) continue;
       const int quantum = std::max(1, layer.expert_move_granularity);
       const uint64_t bytes = uint64_t(quantum) * layer.one_expert_bytes;
       double read_ms = evaluate_layer_cold_path(facts, int(l), layer, quantum, passes, time, SolveMode::executable,
@@ -323,10 +343,11 @@ std::vector<LayoutGenerator::Layout> LayoutGenerator::prefill_loans(
       for (int end = held; end > 0;) {
         const int start = (end - 1) / quantum * quantum;
         const uint64_t item_bytes = uint64_t(end - start) * layer.one_expert_bytes;
-        const double drop_ms = expert_move_ms(layer, item_bytes, false, false, time, nullptr);
-        const double return_ms = expert_move_ms(layer, item_bytes, true, false, time, nullptr);
+        const double drop_ms = expert_move_ms(layer, item_bytes, false, !move_experts, time, nullptr);
+        const double return_ms = expert_move_ms(layer, item_bytes, true, !move_experts, time, nullptr);
         if (drop_ms < 0 || return_ms < 0) break;
         RankedItem item;
+        item.kind = RankedItem::Kind::expert_chunk;
         item.layer = int(l);
         item.expert_offset = start;
         item.expert_count = end - start;
@@ -340,27 +361,49 @@ std::vector<LayoutGenerator::Layout> LayoutGenerator::prefill_loans(
       return a.score_per_byte < b.score_per_byte;
     });
 
-    Layout loan;
-    loan.plan = opened;
-    uint64_t released = 0;
-    for (const auto& item : items) {
-      const size_t l = size_t(item.layer);
-      // Chunks have the same score within one layer except at a partial top unit.
-      if (loan.plan.layers[l].resident_experts != item.expert_offset + item.expert_count) continue;
-      loan.plan.layers[l].resident_experts = item.expert_offset;
-      for (const size_t alias : aliases[l]) loan.plan.layers[alias].resident_experts = item.expert_offset;
-      released += item.bytes;
-      if (released >= ws.bytes - device_room) break;
-    }
-    if (released < ws.bytes - device_room) continue;
-    loan.width = loan.plan.rows_per_pass = ws.rows_per_pass;
-    loan.order = ws.order;
-    loan.workspace_bytes = ws.bytes;
-    loan.fits_vram = true;
-    loan.plan.own_row_buffers = true;
-    loan.plan.moves_before = build_moves_before(home, loan.plan.layers, facts, true, ws.bytes, false);
-    loan.plan.moves_after = build_moves_after(loan.plan.layers, home, facts, true, ws.bytes, false);
-    out.push_back(std::move(loan));
+    const auto dense = std::find_if(items.begin(), items.end(), [](const auto& item) {
+      return item.kind == RankedItem::Kind::dense_layer;
+    });
+    auto pack = [&](bool stream_dense) {
+      Layout loan;
+      loan.plan = opened;
+      loan.mode = mode;
+      uint64_t released = 0;
+      auto release = [&](const RankedItem& item) {
+        const size_t l = size_t(item.layer);
+        if (item.kind == RankedItem::Kind::dense_layer) {
+          if (!loan.plan.layers[l].dense_on_device) return;
+          loan.plan.layers[l].dense_on_device = false;
+          for (const size_t alias : aliases[l]) loan.plan.layers[alias].dense_on_device = false;
+          if (!backend_can_move_at_runtime(facts.abilities, layers[l].kind, false))
+            push_missing_unique(loan.missing_abilities, missing_ability_for_layer(layers[l].kind, false));
+          if (!layers[l].direct_weight_access && !facts.memory.ring_slots_always_reserved)
+            loan.ring_bytes = facts.memory.ring_slot_bytes * uint64_t(std::max(1, facts.memory.weight_buffer_slots));
+        } else {
+          if (loan.plan.layers[l].resident_experts != item.expert_offset + item.expert_count) return;
+          loan.plan.layers[l].resident_experts = item.expert_offset;
+          for (const size_t alias : aliases[l]) loan.plan.layers[alias].resident_experts = item.expert_offset;
+          if (!move_experts) push_missing_unique(loan.missing_abilities, "runtime_expert_move");
+        }
+        released += item.bytes;
+      };
+      if (stream_dense && dense != items.end()) release(*dense);
+      for (const auto& item : items) {
+        if (released >= ws.bytes - device_room + loan.ring_bytes) break;
+        release(item);
+      }
+      if (released < ws.bytes - device_room + loan.ring_bytes) return;
+      loan.width = loan.plan.rows_per_pass = ws.rows_per_pass;
+      loan.order = ws.order;
+      loan.workspace_bytes = ws.bytes;
+      loan.fits_vram = true;
+      loan.plan.own_row_buffers = true;
+      loan.plan.moves_before = build_moves_before(home, loan.plan.layers, facts, true, ws.bytes, ideal);
+      loan.plan.moves_after = build_moves_after(loan.plan.layers, home, facts, true, ws.bytes, ideal);
+      if (out.empty() || !same_plan_layout(out.back().plan, loan.plan)) out.push_back(std::move(loan));
+    };
+    pack(false);
+    if (dense != items.end()) pack(true);
   }
   return out;
 }

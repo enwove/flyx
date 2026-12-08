@@ -194,7 +194,8 @@ class PlanPricesManager {
   PickUnitResult lookup_unit(const plan::WorkKey& key, const plan::SplitInput& split_input,
                              plan::PickScratch& scratch, plan::SessionKvState session_kv = {},
                              const plan::PlanFacts* loan_facts = nullptr,
-                             const plan::OffloadPlan* opened = nullptr) const;
+                             const plan::OffloadPlan* opened = nullptr,
+                             bool can_change_residency = false) const;
   PickUnitResult lookup_unit(const plan::WorkKey& key, plan::PickScratch& scratch,
                              bool decode_round = false, bool plain_decode_graph = false,
                              plan::SessionKvState session_kv = {}) const noexcept;

@@ -1405,8 +1405,84 @@ void test_request_prefill_loans_drop_only_the_ranked_items_that_make_room() {
         "winning request loan reserves exactly its own layer returns");
 }
 
+void test_request_prefill_loans_price_the_fin4_open_layout() {
+  constexpr uint64_t mib = 1ull << 20;
+  constexpr uint64_t room = 325 * mib;
+  constexpr int n_layers = 48;
+  PlanFacts facts;
+  facts.abilities.move_experts_at_runtime = true;
+  facts.abilities.per_layer_expert_counts = true;
+  facts.memory.shared_row_buffers = 256;
+  facts.memory.ring_slot_bytes = 16 * mib;
+  facts.memory.layers.resize(n_layers);
+  OffloadPlan opened = make_uniform_plan(n_layers, true, 128, 256);
+  BakedState baked;
+  baked.layer_static.resize(n_layers);
+  for (size_t l = 0; l < opened.layers.size(); ++l) {
+    auto& layer = facts.memory.layers[l];
+    layer.experts = 128;
+    layer.top_k = 8;
+    layer.dense_bytes = 32 * mib;
+    layer.one_expert_bytes = 8 * mib;
+    layer.expert_move_granularity = 32;
+    layer.experts_movable = l < 6 || l >= 42;
+    if (layer.experts_movable) opened.layers[l].resident_experts = 64;
+    baked.residency.push_back({true, opened.layers[l].resident_experts, 32784});
+    baked.layer_static[l].experts = 128;
+    baked.layer_static[l].top_k = 8;
+  }
+  baked.shared_row_buffers = opened.rows_per_pass;
+  baked.cached_graph_plans = {opened};
+  setup_pcie_and_fixed_costs(facts.speed_table, 32 * mib);
+  interfaces::LayerDims dims;
+  dims.hidden = 64;
+  attach_synthetic_model(facts, dims, 10.0);
+  add_dense_compute_series(facts.speed_table, "mm_test", dims, 10.0, 30.0, 0.01);
+  for (const int width : {4096, 8192}) {
+    const uint64_t bytes = 26 * mib + uint64_t(width) * 606208;
+    facts.memory.workspaces.push_back({width, opened.order, bytes});
+    record_row_buffer_point(facts.speed_table, false, double(bytes), 1.0, 1.0, 2, nullptr);
+    record_row_buffer_point(facts.speed_table, true, double(bytes), 1.0, 1.0, 2, nullptr);
+  }
+  const PassPricer pricer(baked, facts.speed_table, BatchKind::single, facts.layer_work, 2);
+  const MoveCost moves(pricer.time_source());
+  const PlanDomain domain{.rows_max = 32768, .ctx_max = 32784, .plain_mode = true};
+  std::string error;
+  const auto base = PlanPrices::build(domain, {opened}, pricer, moves, choose, &error);
+  check(base.has_value(), "fin4 opened layout prices: " + error);
+  if (!base) return;
+  const auto key = make_single_key(32768);
+  SplitInput split;
+  PickScratch scratch;
+  const auto prices = build_request_prefill_prices(*base, facts, opened, room, key, split, {});
+  check(prices && prices->candidates.size() == 3, "fin4 32K lookup adds two ranked expert loans to stay");
+  if (!prices || prices->candidates.size() != 3) return;
+  for (const auto& loan : std::span<const OffloadPlan>(prices->candidates).subspan(1)) {
+    check(plan_dense_layer_count(loan) == n_layers && plan_min_resident_experts(loan) < 64,
+          "executable " + std::to_string(loan.rows_per_pass) + "-row candidate drops only resident expert units");
+  }
+  const auto picked = pick_offload_plan(*prices, key, split, scratch);
+  const auto other = std::find_if(scratch.evaluated.begin(), scratch.evaluated.end(), [](const auto& e) {
+    return e.ok && e.plan && e.plan->rows_per_pass == 4096;
+  });
+  check(picked.plan && picked.plan->rows_per_pass == 8192 && other != scratch.evaluated.end() &&
+        picked.total_ms < other->total_ms && picked.move_back_ms > 0,
+        "fin4 ranking compares both prices and includes the upload before decode");
+  trace_optimal_prefill_loans(*prices, facts, opened, room, key, split, {}, scratch);
+  for (const int width : {4096, 8192}) {
+    const auto alternative = std::find_if(scratch.generated_layouts.begin(), scratch.generated_layouts.end(),
+                                          [&](const auto& layout) {
+      return layout.optimal && layout.width == width && layout.resident_dense_layers < n_layers;
+    });
+    check(alternative != scratch.generated_layouts.end() && alternative->priced_ok && alternative->stream_bytes > 0 &&
+          alternative->missing_abilities == std::vector<std::string>{"runtime_whole_layer_move"},
+          "fin4 optimal prices and names the unavailable dense move at width " + std::to_string(width));
+  }
+}
+
 int main() {
   test_request_prefill_loans_drop_only_the_ranked_items_that_make_room();
+  test_request_prefill_loans_price_the_fin4_open_layout();
   test_fixed_width_fills_vram();
   test_even_spacing_of_streamed_layers();
   test_12_item_exhaustive_comparison();

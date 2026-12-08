@@ -577,7 +577,8 @@ class Engine {
                                                                exec::UnitTraceRecord* deferred_trace_out = nullptr,
                                                                bool trace_success = true,
                                                                bool plain_decode_graph = false,
-                                                               plan::SessionKvState session_kv = {}) const;
+                                                               plan::SessionKvState session_kv = {},
+                                                               flyx_seq* prefill_seq = nullptr) const;
   void step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult& res, const plan::WorkKey& key,
                             const plan::SplitInput& split, const plan::PickScratch& scratch,
                             exec::UnitTraceRecord& rec, plan::SessionKvState session_kv) const;
