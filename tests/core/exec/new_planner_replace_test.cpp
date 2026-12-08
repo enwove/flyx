@@ -1473,13 +1473,28 @@ int main() {
         uneven.layer_residency = e.loaded_layer_residency();
         uneven.layer_residency.at(0).resident_experts = 4;
         uneven.layer_residency.at(1).resident_experts = 6;
-        const auto uneven_res = e.plan_replace(s, uneven);
-        check(uneven_res.status == plan::ApplyStatus::applied &&
-                  g_rep.bound_experts == std::vector<int32_t>{4, 6} &&
-                  plan::plan_min_resident_experts(uneven_res.active.placement) == 4 &&
-                  plan::plan_max_resident_experts(uneven_res.active.placement) == 6,
-              "A replacement publishes the verified uneven split for the next lookup (" + uneven_res.reason + ")");
-        if (uneven_res.status == plan::ApplyStatus::applied) (void)e.settle_replace_return(false);
+        for (int request = 1; request <= 2; ++request) {
+          if (request == 2) {
+            // Reproduce a boundary promotion that redistributed the same total across layers.
+            g_rep.bound_experts = {7, 9};
+            const auto drift = e.plan_replace(s, uneven);
+            check(drift.status == plan::ApplyStatus::rejected && !drift.moved &&
+                      drift.reason.find("split") != std::string::npos &&
+                      drift.reason.find("stale quote epoch") == std::string::npos,
+                  "A second request reports the exact placement mismatch (" + drift.reason + ")");
+            g_rep.bound_experts = {8, 8};
+          }
+          const auto uneven_res = e.plan_replace(s, uneven);
+          check(uneven_res.status == plan::ApplyStatus::applied &&
+                    g_rep.bound_experts == std::vector<int32_t>{4, 6} &&
+                    plan::plan_min_resident_experts(uneven_res.active.placement) == 4 &&
+                    plan::plan_max_resident_experts(uneven_res.active.placement) == 6,
+                "Each sequential wide loan publishes the verified uneven split (" + uneven_res.reason + ")");
+          if (uneven_res.status != plan::ApplyStatus::applied) break;
+          const auto settled = e.settle_replace_return(false);
+          check(settled.status == plan::ApplyStatus::applied && g_rep.bound_experts == std::vector<int32_t>{8, 8},
+                "Each wide loan restores the initial expert placement before the next request");
+        }
       }
     }
   }

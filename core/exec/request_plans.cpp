@@ -2835,14 +2835,13 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
     if (!room || api_->memory(bm_, &mi) != 0) return std::nullopt;
     plan::ApplyBackend::Snapshot snap;
     if (!*moved_flag) {
-      if (!verify_split_state(cur_experts, new_planner_.layer_residency, held_before, cur_experts, nullptr, nullptr)) {
-        snap.candidate.present = false;
-      } else {
-        snap.quote_version = q.quote_version;
-        snap.quote_id = q.quote_id;
-        snap.candidate = new_planner_.active;
-        snap.candidate.device_bytes = mi.weights;
-      }
+      if (!verify_split_state(cur_experts, new_planner_.layer_residency, held_before, cur_experts, nullptr,
+                              &move_detail))
+        return std::nullopt;
+      snap.quote_version = q.quote_version;
+      snap.quote_id = q.quote_id;
+      snap.candidate = new_planner_.active;
+      snap.candidate.device_bytes = mi.weights;
     } else {
       const auto observed = read_observed(&next_backend_epoch);
       if (!observed) {

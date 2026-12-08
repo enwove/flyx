@@ -789,6 +789,8 @@ void ExpertAddressSpace::rank_experts(bool upload) {
 
 std::pair<std::vector<ExpertAddressSpace::Page>, std::vector<ExpertAddressSpace::Page>>
 ExpertAddressSpace::rank_pages(bool priced) {
+  // Exact placement owns each layer's page count. Adaptive expert order can still change within its slots.
+  if (exact_layer_counts_) return {};
   std::vector<Page> device, host;
   size_t order = 0;
   auto payload_hot = [&](int weight, size_t slot) {
