@@ -104,10 +104,11 @@ void rejects_samples_outside_the_working_clock_band() {
   check(!clock_sample_admitted(reference, reference, {-1, -1}), "missing readings cannot validate a known reference");
   check(clock_sample_admitted({-1, -1}, {-1, -1}, {-1, -1}), "GPU backends without NVML still measure");
 
-  WorkingClockPlateau plateau;
-  check(!plateau.observe(low_sm, 0) && !plateau.observe(low_sm, 80),
-        "a short idle clock plateau cannot establish working clocks");
-  check(!plateau.observe(stable, 100) && !plateau.observe(reference, 130) && plateau.observe(reference, 145),
+  WorkingClockPlateau plateau({3090, 14001});
+  check(!plateau.observe({787, 405}, 0) && !plateau.observe({787, 405}, 125) &&
+            !plateau.observe(low_sm, 250) && !plateau.observe(low_memory, 375),
+        "even steady idle readings cannot establish working clocks");
+  check(!plateau.observe(stable, 400) && !plateau.observe(reference, 430) && plateau.observe(reference, 445),
         "both clocks must settle under sustained work before setting a reference");
 }
 

@@ -1188,7 +1188,8 @@ int startup_measure_clocked_stages(flyx_bmodel* m, const flyx_startup_stage_req*
 
       const auto initial = current;
       const auto start = Clock::now();
-      WorkingClockPlateau plateau;
+      const auto limits = has_reference ? flyx_startup_gpu_clocks{-1, -1} : device_working_clock_limits();
+      WorkingClockPlateau plateau(limits);
       bool ready = false;
       do {
         // Use this probe's private scratch to keep compute and memory busy without changing the loaded weights
@@ -1206,8 +1207,11 @@ int startup_measure_clocked_stages(flyx_bmodel* m, const flyx_startup_stage_req*
       const double ramp_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
       clocks->warmup_ms += ramp_ms;
       record_sample("clock_ramp", ramp_ms, ramp_ms, initial, current, -1);
-      if (!ready)
-        throw std::runtime_error("startup clocks did not reach steady working SM and memory clocks");
+      if (!ready) {
+        throw std::runtime_error("startup clocks did not reach the working band at " +
+            std::to_string(current.sm_clock_mhz) + " MHz SM and " + std::to_string(current.mem_clock_mhz) +
+            " MHz memory");
+      }
       if (!has_reference) clocks->steady = current;
       return current;
     };

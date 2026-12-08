@@ -35,6 +35,7 @@
 
 #include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/commit_room.h"
+#include "backends/cuda/runtime/startup_clock.h"
 #include "core/interfaces/options.h"
 
 namespace flyx::cuda {
@@ -66,6 +67,8 @@ struct Nvml {
   int (*power)(NvmlDevice*, unsigned int*);        // milliwatts
   int (*power_limit)(NvmlDevice*, unsigned int*);  // milliwatts
   int (*clock)(NvmlDevice*, int, unsigned int*);   // MHz
+  int (*max_clock)(NvmlDevice*, int, unsigned int*) = nullptr;
+  int (*applications_clock)(NvmlDevice*, int, unsigned int*) = nullptr;
   int (*pcie_gen)(NvmlDevice*, unsigned int*);
   int (*pcie_width)(NvmlDevice*, unsigned int*);
   int (*fan)(NvmlDevice*, unsigned int*);          // percent
@@ -151,6 +154,8 @@ void open_nvml() {
   bind(lib, "nvmlDeviceGetDisplayActive", &n.display_active);
   bind(lib, "nvmlDeviceGetDisplayMode", &n.display_mode);
   bind(lib, "nvmlDeviceGetMigMode", &n.mig_mode);
+  bind(lib, "nvmlDeviceGetMaxClockInfo", &n.max_clock);
+  bind(lib, "nvmlDeviceGetApplicationsClock", &n.applications_clock);
   g_ready = all && n.init() == 0 && n.by_bus_id(g_bus_id.c_str(), &n.dev) == 0;
 }
 
@@ -415,6 +420,19 @@ flyx_startup_gpu_clocks device_clocks() {
   if (n.clock(n.dev, kClockSm, &value) == 0) out.sm_clock_mhz = int(value);
   if (n.clock(n.dev, kClockMem, &value) == 0) out.mem_clock_mhz = int(value);
   return out;
+}
+
+flyx_startup_gpu_clocks device_working_clock_limits() {
+  std::lock_guard<std::mutex> lock(g_nvml_mu);
+  const Nvml& n = g_nvml;
+  if (!g_ready) return {-1, -1};
+  const auto read_limit = [&](int kind) {
+    unsigned int mhz = 0;
+    if (n.applications_clock && n.applications_clock(n.dev, kind, &mhz) == 0 && mhz > 0) return int(mhz);
+    if (n.max_clock && n.max_clock(n.dev, kind, &mhz) == 0 && mhz > 0) return int(mhz);
+    return -1;
+  };
+  return {read_limit(kClockSm), read_limit(kClockMem)};
 }
 
 int device_stats(flyx_device_stats* out) {

@@ -9,7 +9,9 @@ namespace flyx::cuda {
 
 inline constexpr double kClockRampMinimumMs = 120;
 inline constexpr double kClockPlateauMs = 40;
-inline constexpr double kClockRampLimitMs = 500;
+inline constexpr double kClockRampLimitMs = 2000;
+
+flyx_startup_gpu_clocks device_working_clock_limits();
 
 inline bool observed_clocks(flyx_startup_gpu_clocks clocks) {
   return clocks.sm_clock_mhz > 0 && clocks.mem_clock_mhz > 0;
@@ -30,17 +32,27 @@ inline bool clock_sample_admitted(flyx_startup_gpu_clocks reference, flyx_startu
 
 class WorkingClockPlateau {
  public:
+  explicit WorkingClockPlateau(flyx_startup_gpu_clocks limits) : limits_(limits) {}
+
   bool observe(flyx_startup_gpu_clocks current, double active_ms) {
-    if (!observed_clocks(current) || !at_working_clocks(candidate_, current) ||
-        !at_working_clocks(current, candidate_)) {
+    // An unchanged NVML reading can still be the idle P-state. Require the
+    // working memory band and allow SM boost to settle below its advertised peak.
+    const bool working = observed_clocks(current) &&
+        int64_t(current.mem_clock_mhz) * 100 >= int64_t(limits_.mem_clock_mhz) * 95 &&
+        int64_t(current.sm_clock_mhz) * 100 >= int64_t(limits_.sm_clock_mhz) * 80;
+    if (!working) {
+      candidate_ = {-1, -1};
+      return false;
+    }
+    if (!at_working_clocks(candidate_, current) || !at_working_clocks(current, candidate_)) {
       candidate_ = current;
       started_ms_ = active_ms;
     }
-    return observed_clocks(current) && active_ms >= kClockRampMinimumMs &&
-           active_ms - started_ms_ >= kClockPlateauMs;
+    return active_ms >= kClockRampMinimumMs && active_ms - started_ms_ >= kClockPlateauMs;
   }
 
  private:
+  flyx_startup_gpu_clocks limits_;
   flyx_startup_gpu_clocks candidate_{-1, -1};
   double started_ms_ = 0;
 };
