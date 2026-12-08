@@ -427,7 +427,11 @@ void record_generated_traces(const BuiltDualPrices& bundle, const PickScratch& e
         tr.move_out_ms = ev.move_out_ms;
         tr.pass_ms = ev.pass_ms;
         tr.move_back_ms = ev.move_back_ms;
-        assign_string_in_place(tr.missing, ev.pruned ? "pruned by price lower bound" : ev.missing);
+        if (ev.excluded) {
+          assign_string_in_place(tr.missing, "not at the forced width");
+        } else {
+          assign_string_in_place(tr.missing, ev.pruned ? "pruned by price lower bound" : ev.missing);
+        }
         break;
       }
     }

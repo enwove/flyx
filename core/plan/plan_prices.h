@@ -367,6 +367,7 @@ struct PickScratch {
     double lower_bound_ms = 0.0;
     bool ok = false;
     bool pruned = false;
+    bool excluded = false;  // not at SplitInput::only_rows_per_pass: never priced or bounded (pruned is set too)
     bool feasible_unpriced = false;
     bool sampled = false;
     bool measured_decode_graph = false;
