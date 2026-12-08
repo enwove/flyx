@@ -293,7 +293,12 @@ std::vector<Op> ops() {
           return [=, &b](int R) { attn_res_mix(bank, depth, cur, q, nq, R, H, out, b.st, nq == 4); };
         });
   }
-  add("loop_ctrl", "loop_ctrl_prep_bf16 + bf16 64x4608 + k_loop_ctrl_up_apply (<=16 rows: loop_control)", [](Bench& b) {
+  // A controller's own launches: what a pass runs where the GPU's table names the down GEMM's configuration
+  // ([[prefill_tc]]: loop_ctrl_down_ruled).  A pass without such a rule runs a block's controllers together (option
+  // loop_ctrl_stack), which `cuda_bench loopstack` times against these launches.
+  const char* const own_launches = "a controller's own launches: loop_ctrl_prep_bf16 + bf16 64x4608 + "
+                                   "k_loop_ctrl_up_apply (<=16 rows: loop_control)";
+  add("loop_ctrl", own_launches, [](Bench& b) {
     float* cur = b.mem.floats(size_t(b.most) * H, 31u, -1.f, 2.f);
     float* msg = b.mem.floats(size_t(b.most) * H, 33u, -1.f, 2.f);
     std::vector<bf16*> down, gf;
