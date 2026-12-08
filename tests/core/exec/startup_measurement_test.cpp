@@ -11,6 +11,7 @@
 
 #include "core/os/os.h"
 #include "core/exec/step4_plan_trace.h"
+#include "core/interfaces/atomic_file.h"
 #include "core/os/path.h"
 #include "core/plan/memory_table.h"
 #include "core/plan/time_source.h"
@@ -1140,6 +1141,24 @@ void test_one_stage_one_axis_and_per_model_cache() {
     exec::StartupMeasurementReport rep_b2;
     check(exec::run_startup_measurement(sc, ops_b2, ob, &sp_b2, &rep_b2), "ModelB warm reload ok");
     check(kb2 == 0 && pb2 == 0 && rb2 == 0 && gb2 == 0, "ModelB warm reload hits both GPU and per-model caches");
+
+    bool wrote_old_cache = false;
+    for (const auto& entry : std::filesystem::directory_iterator(os::to_path(cdir))) {
+      if (!entry.path().filename().string().starts_with("startup-model-")) continue;
+      auto contents = interfaces::read_small_file(entry.path(), 1u << 20);
+      if (!contents || contents->find("model=ModelB.flyx") == std::string::npos) continue;
+      constexpr std::string_view marker = "\"residency_probe_version\":1,";
+      const size_t pos = contents->find(marker);
+      if (pos == std::string::npos) break;
+      contents->erase(pos, marker.size());
+      wrote_old_cache = interfaces::write_file_atomic(entry.path(), *contents);
+      break;
+    }
+    plan::SpeedTable migrated;
+    exec::StartupMeasurementReport migrated_report;
+    check(wrote_old_cache && exec::run_startup_measurement(sc, ops_b2, ob, &migrated, &migrated_report) &&
+              kb2 == 0 && pb2 == 0 && rb2 > 0 && gb2 == 0,
+          "a sparse residency cache remeasures moves while retaining its other calibrated scopes");
 
     // 3. allow_vram_skip_wide records wide-row VRAM skip without failing startup when >=2 narrower points exist.
     const auto sc_w = exec::collect_scopes_to_measure(baked, cands, test_layer_work, 8, 64, plan::PassDtypes{}, t_sizes,

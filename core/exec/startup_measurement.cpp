@@ -25,6 +25,7 @@ namespace {
 
 constexpr size_t kMaxStartupCacheBytes = 16u << 20;
 constexpr double kMaxStartupBudgetMs = 300000.0;
+constexpr int kResidencyProbeCacheVersion = 1;
 
 double block_stage_sum_tolerance_ms(size_t n_stages, double event_overhead_ms) {
   const double ov = std::max(0.004, event_overhead_ms);
@@ -1120,6 +1121,7 @@ bool save_model_startup_measurements(const std::string& cache_dir, const std::st
     res.push_back({{"direction", int(rs.direction)}, {"points", std::move(pts)}});
   }
   j["residency_series"] = std::move(res);
+  j["residency_probe_version"] = kResidencyProbeCacheVersion;
   auto encode_pts = [](const std::vector<plan::ResidencySeries::Point>& pts_in) {
     nlohmann::json arr = nlohmann::json::array();
     for (const auto& p : pts_in) {
@@ -1154,7 +1156,9 @@ bool load_model_startup_measurements(const std::string& cache_dir, const std::st
   load_measurement_series_json(j, *speed);
   speed->graph_capture_ms = speed_value_from_json(j.value("graph_capture_ms", nlohmann::json{}));
   speed->residency_series.clear();
-  if (j.contains("residency_series") && j["residency_series"].is_array()) {
+  // Old probe caches kept a subset of the measured ladder and can omit every small intermediate move.
+  if (j.value("residency_probe_version", 0) == kResidencyProbeCacheVersion &&
+      j.contains("residency_series") && j["residency_series"].is_array()) {
     for (const auto& rs : j["residency_series"]) {
       if (!rs.is_object()) continue;
       const auto dir = static_cast<plan::ResidencySeries::Direction>(rs.value("direction", 0));
