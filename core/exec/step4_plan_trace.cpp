@@ -328,14 +328,17 @@ std::string format_unit_trace(const UnitTraceRecord& rec, const plan::PlanPrices
       const auto& b = rec.priced_pass_breakdowns[i];
       if (i > 0) os << ',';
       os << "{\"context_pos\":" << b.context_pos << ",\"rows\":" << b.rows << ",\"pass_ms\":" << b.pass_ms
-         << ",\"stages\":[";
+         << ",\"timeline_ms\":" << b.timeline_ms << ",\"stages\":[";
       for (size_t k = 0; k < b.stages.size(); ++k) {
         const auto& st = b.stages[k];
         if (k > 0) os << ',';
-        os << "{\"kernel\":";
+        os << "{\"stage_id\":";
+        append_json_escaped(os, st.stage_id);
+        os << ",\"kernel\":";
         append_json_escaped(os, st.kernel);
         os << ",\"device\":" << st.device << ",\"calls\":" << st.calls << ",\"ms\":" << st.ms
-           << ",\"bytes\":" << st.bytes << ",\"flops\":" << st.flops << '}';
+           << ",\"bytes\":" << st.bytes << ",\"flops\":" << st.flops
+           << ",\"exposed_transfer_ms\":" << st.exposed_transfer_ms << '}';
       }
       os << "]}";
     }

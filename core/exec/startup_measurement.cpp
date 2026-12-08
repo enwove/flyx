@@ -1773,6 +1773,8 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
         if (context_pos < 0) req.context_pos = -context_pos;  // partial top_k override for moe_merge
       } else if (single_stage && expected_stage_ids[0] == "moe_gpu_act") {
         req.bypass_cold_cpu = 3;
+      } else if (single_stage && expected_stage_ids[0] == "moe_router") {
+        req.bypass_cold_cpu = 4;
       } else if (single_stage && expected_stage_ids[0] == "moe_gpu" && context_pos < 0) {
         req.bypass_cold_cpu = 10 + (-context_pos);  // partial top_k override for moe_gpu
         req.context_pos = 0;
@@ -1970,6 +1972,7 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
       else if (sid.rfind("attn_", 0) == 0 || sid == "qsa_index") kind = "attn";
       else if (sid == "moe_merge") kind = "moe_merge";
       else if (sid == "moe_gpu_act") kind = "moe_gpu_act";
+      else if (sid == "moe_router") kind = "moe_router";
       else if (sid.rfind("moe_", 0) == 0) kind = "moe";
       else if (sid == "ffn") kind = "ffn";
       char buf[320];

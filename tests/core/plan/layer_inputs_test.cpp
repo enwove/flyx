@@ -73,11 +73,31 @@ void unknown_layer() {
   check(in.gpu_kv_positions == 0, "unknown layer: no KV boundary");
 }
 
+void staged_experts_use_the_proposed_placement() {
+  auto b = baked();
+  auto& st = b.layer_static.front();
+  st.stage_min_rows = 1024;
+  st.prefill_copy_by_resident_count = {{0, {3072, 0, 2048}}, {4, {1536, 0, 1024}}, {8, {0, 0, 0}}};
+  auto p = plan();
+  const auto narrow = plan::layer_inputs_for(p, b, 0);
+  check(narrow.cold_access_mode == interfaces::ColdExpertAccessMode::route_gather, "narrow paths keep their own mechanics");
+  p.rows_per_pass = 4096;
+  const auto partial = plan::layer_inputs_for(p, b, 0);
+  check(partial.cold_access_mode == interfaces::ColdExpertAccessMode::staged_projection_hold &&
+        partial.staged_gate_bytes == 1536 && partial.staged_down_bytes == 1024,
+        "wide passes use the backend's measured copy geometry for their own count");
+  p.layers.front().resident_experts = 0;
+  const auto loan = plan::layer_inputs_for(p, b, 0);
+  check(loan.staged_gate_bytes == 3072 && loan.staged_down_bytes == 2048 && loan.gpu_kv_positions == 2048,
+        "further expert drops change only the mapped expert projection copies");
+}
+
 }  // namespace
 
 int main() {
   moE_layer();
   resident_counts();
   unknown_layer();
+  staged_experts_use_the_proposed_placement();
   return flyx::test::finish("layer_inputs_test");
 }

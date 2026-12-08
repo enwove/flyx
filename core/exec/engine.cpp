@@ -7642,7 +7642,7 @@ void Engine::step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult
       }
     }
   };
-  // Where a prefill pass's priced milliseconds go: every stage of every layer priced alone, summed by kernel.
+  // Replay the same dependencies for diagnostics, preserving transfer stages with no kernel name.
   auto populate_prefill_breakdown = [&](const plan::PassShape& ps, double pass_ms) {
     if (!res.prices->lookup_pricer.has_value() || ps.phase == plan::WorkPhase::decode || ps.rows <= 16) return;
     const auto& pricer = *res.prices->lookup_pricer;
@@ -7652,22 +7652,31 @@ void Engine::step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult
     bd.context_pos = ps.context_pos;
     bd.rows = ps.rows;
     bd.pass_ms = pass_ms;
-    for (const auto& layer : layers) {
-      for (const auto& stage : layer.stages) {
-        const auto price = pricer.time_source().stage_ms(stage, plan::stage_work(stage), pricer.baked().cpu_threads,
-                                                         ps.rows, ps.context_pos, ps.context_pos + ps.rows);
-        auto it = std::find_if(bd.stages.begin(), bd.stages.end(), [&](const auto& x) {
-          return x.kernel == stage.kernel && x.device == int(stage.device);
-        });
-        if (it == bd.stages.end()) {
-          bd.stages.push_back({stage.kernel, int(stage.device), 0, 0.0, 0.0, 0.0});
-          it = bd.stages.end() - 1;
-        }
-        ++it->calls;
-        it->ms += price.ok ? price.ms : 0.0;
-        it->bytes += stage.bytes;
-        it->flops += stage.flops;
+    const std::vector<plan::ChunkView> chunks{{ps.context_pos, ps.context_pos + ps.rows, ps.rows, &layers, 0, ps.group_id}};
+    const auto& time = pricer.time_source();
+    const auto timeline = plan::price_chunks(chunks, rec.chosen_plan, pricer.buffer_count(), pricer.filtered_speed(),
+                                              time.index(), nullptr, ps.phase, "unit", "unit",
+                                              pricer.baked().cpu_threads, nullptr, &time, nullptr, false, nullptr, true);
+    if (!timeline.ok) return;
+    bd.timeline_ms = timeline.ms;
+    for (const auto& event : timeline.events) {
+      if (event.layer < 0 || size_t(event.layer) >= layers.size()) continue;
+      const auto& work = layers[size_t(event.layer)].stages;
+      if (event.stage_idx < 0 || size_t(event.stage_idx) >= work.size()) continue;
+      const auto& stage = work[size_t(event.stage_idx)];
+      auto it = std::find_if(bd.stages.begin(), bd.stages.end(), [&](const auto& sum) {
+        return sum.stage_id == stage.stage_id && sum.kernel == stage.kernel && sum.device == int(stage.device);
+      });
+      if (it == bd.stages.end()) {
+        bd.stages.push_back({stage.stage_id, stage.kernel, int(stage.device)});
+        it = bd.stages.end() - 1;
       }
+      const double ms = event.end_ms - event.start_ms;
+      ++it->calls;
+      it->ms += ms;
+      it->bytes += event.bytes;
+      it->flops += stage.flops;
+      if (event.is_exposed_transfer) it->exposed_transfer_ms += ms;
     }
     rec.priced_pass_breakdowns.push_back(std::move(bd));
   };
@@ -7689,6 +7698,7 @@ void Engine::step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult
     ps.group_id = run.group_id;
     ps.emit_head = true;
     populate_decode_boundary_stages(ps, rec.priced_pass_ms);
+    populate_prefill_breakdown(ps, rec.priced_pass_ms);
   } else if (res.prices->lookup_pricer.has_value() && !rec.split_runs.empty()) {
     constexpr size_t kMaxTracedPasses = 512;
     for (const auto& run : rec.split_runs) {
@@ -11761,6 +11771,20 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     runtime_baked.split_rules.align = std::max(1, prefill_align_);
     runtime_baked.split_rules.base_chunk = prefill_base();
     runtime_baked.layer_static = req.layer_static;
+    if (flyx_backend_has_expert_prefill_copy(api_) &&
+        last_decode_facts.memory.layers.size() == runtime_baked.layer_static.size()) {
+      for (size_t l = 0; l < runtime_baked.layer_static.size(); ++l) {
+        auto& layer = runtime_baked.layer_static[l];
+        for (const auto& [count, device_bytes] : last_decode_facts.memory.layers[l].expert_device_pages_by_count) {
+          std::array<uint64_t, 3> bytes{};
+          int32_t min_rows = 0;
+          if (api_->expert_prefill_copy(bm_, int32_t(l), count, &min_rows, bytes.data()) != 0) continue;
+          layer.prefill_copy_by_resident_count.emplace_back(count, bytes);
+          layer.stage_min_rows = min_rows;
+          layer.separate_gate_up = layer.separate_gate_up || bytes[1] != 0;
+        }
+      }
+    }
     runtime_baked.memory_table_version = new_planner_.table ? new_planner_.table->current_quote_version() : 1;
     runtime_baked.speed_table_version = new_planner_speed_.version;
 

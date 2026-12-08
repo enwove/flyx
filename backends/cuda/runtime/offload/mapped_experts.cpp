@@ -514,6 +514,31 @@ int ExpertAddressSpace::layer_device_page_bytes(const MappedExpertPair& layer, i
   return 0;
 }
 
+int ExpertAddressSpace::layer_prefill_copy_bytes(const MappedExpertPair& layer, int count, int32_t* min_rows,
+                                                 uint64_t bytes[3]) const {
+  std::shared_lock<std::shared_mutex> pages(pages_mu_);
+  const int experts = layer.gate.mat.n_experts;
+  if (!exact_layer_counts_ || count < 0 || count > experts || layer.stage_min_rows == INT_MAX) return 1;
+  *min_rows = layer.stage_min_rows;
+  const std::array<const MappedExpertPair::Projection*, 3> projections{&layer.gate, &layer.up, &layer.down};
+  for (size_t k = 0; k < projections.size(); ++k) {
+    bytes[k] = 0;
+    for (const auto& prompt : projections[k]->planes) {
+      if (!prompt.bytes) continue;
+      const auto plane = std::find_if(planes_.begin(), planes_.end(),
+                                      [&](const Plane& p) { return &p.hot == prompt.hot; });
+      if (plane == planes_.end()) return 1;
+      const size_t resident = exact_plane_device_pages(plane->hot.size(), plane->stride, plane->layer_max_stride,
+                                                         size_t(experts), size_t(count), granule_);
+      // Match PromptPlane::upload, including the fallback that copies a whole projection plane.
+      const size_t copied = prompt.view.va ? prompt.bytes - std::min(prompt.bytes, size_mul(resident, granule_))
+                                           : prompt.bytes;
+      bytes[k] = size_add(bytes[k], copied);
+    }
+  }
+  return 0;
+}
+
 int ExpertAddressSpace::layer_expert_host_copy(const MappedExpertPair& layer, int expert) const {
   std::shared_lock<std::shared_mutex> pages(pages_mu_);
   const int n = layer.gate.mat.n_experts;

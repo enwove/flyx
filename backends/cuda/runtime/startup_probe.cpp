@@ -850,13 +850,12 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
 
     RowBufs round_bufs{};
     RowBufs* use_bufs = nullptr;
+    std::unique_lock<std::mutex> shared_prefill(m->prefill_mu, std::defer_lock);
     if (is_round) {
       round_bufs = alloc_probe_round_rows(m, R, &s);
       round_bufs.post_out = nullptr;  // flush shortconv inline inside the timed block
       use_bufs = &round_bufs;
     } else {
-      // A probe owns its rows. Resizing the live slab also changes the model's
-      // workspace and can evict the sequence whose staging is mapped over it.
       {
         std::lock_guard<std::mutex> lock(m->lent_pages.mu);
         if (m->lent_pages.on) {
@@ -864,13 +863,21 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
           return fail(out->error);
         }
       }
-      const int rc = alloc_loan_prefill(m, &dummy_plan, R);
-      if (rc != 0) {
-        out->vram_skipped = rc == FLYX_ERR_OOM;
-        copy_err(out->error, g_error);
-        return out->vram_skipped ? 0 : rc;
+      shared_prefill.lock();
+      if (m->prefill_rows >= R && !m->prefill_lm_active && !m->prefill_owner && !m->prefill_dirty) {
+        if (m->prefill_ev) CK(cudaStreamWaitEvent(s.st, m->prefill_ev, 0));
+        use_bufs = &m->prefill_bufs;
+      } else {
+        shared_prefill.unlock();
+        // Never resize the live slab: a sequence can own its backing pages.
+        const int rc = alloc_loan_prefill(m, &dummy_plan, R);
+        if (rc != 0) {
+          out->vram_skipped = rc == FLYX_ERR_OOM;
+          copy_err(out->error, g_error);
+          return out->vram_skipped ? 0 : rc;
+        }
+        use_bufs = &dummy_plan.loan_bufs;
       }
-      use_bufs = &dummy_plan.loan_bufs;
     }
 
     RowView rv = rows_of(&s, use_bufs);
@@ -1090,6 +1097,7 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
       ps.v = rv;
       ps.res = &res_state;
       ps.bypass_cold_cpu = (req->bypass_cold_cpu != 0) && !held_probe.owner;
+      ps.probe_moe_router_only = req->bypass_cold_cpu == 4;
       if (held_probe.owner) {
         ps.sub = 0;
         ps.subs = 2;  // hold the view until the probe object releases it

@@ -2982,6 +2982,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     moe_route(rv.b.proj, f.router_bias, R, E, K, f.gating_sigmoid, f.norm_weights, f.norm_eps, f.route_scale,
               rv.b.moe_idx, rv.b.moe_w, L, f.router_logit_b);
   }
+  if (ps.probe_moe_router_only) return;
   const bool router_kept_scratch =
       router_staged || ((f.router.round.f32 || f.router.round.b16) && (R <= 16 || L.round_rows));
 

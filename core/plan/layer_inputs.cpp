@@ -10,8 +10,9 @@ interfaces::LayerPlacementInput layer_inputs_for(const OffloadPlan& plan, const 
   interfaces::LayerPlacementInput in;
   const int n_layers = std::max(int(baked.residency.size()), int(plan.layers.size()));
   const LayerResidency res = baked.residency_for(layer);
-  const LayerStatic st =
-      (layer >= 0 && layer < int(baked.layer_static.size())) ? baked.layer_static[size_t(layer)] : LayerStatic{};
+  static const LayerStatic empty;
+  const LayerStatic& st =
+      (layer >= 0 && layer < int(baked.layer_static.size())) ? baked.layer_static[size_t(layer)] : empty;
 
   int plan_layer = layer;
   if (st.shared_residency_layer >= 0 && size_t(st.shared_residency_layer) < plan.layers.size()) {
@@ -44,6 +45,15 @@ interfaces::LayerPlacementInput layer_inputs_for(const OffloadPlan& plan, const 
   in.staged_gate_bytes = st.staged_gate_bytes;
   in.staged_up_bytes = st.staged_up_bytes;
   in.staged_down_bytes = st.staged_down_bytes;
+  if (in.cold_access_mode == interfaces::ColdExpertAccessMode::staged_projection_hold) {
+    for (const auto& [count, bytes] : st.prefill_copy_by_resident_count) {
+      if (count != resident) continue;
+      in.staged_gate_bytes = double(bytes[0]);
+      in.staged_up_bytes = double(bytes[1]);
+      in.staged_down_bytes = double(bytes[2]);
+      break;
+    }
+  }
   in.cold_backing_pages = st.cold_backing_pages;
   in.has_head_last_only = st.has_head_last_only;
 

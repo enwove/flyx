@@ -2145,6 +2145,7 @@ struct Pass {
   const AttnBlock* next_fused_attn = nullptr;  // the attention right after this node, on its fused producers
   StageProbeHook stage_probe{};                // optional per-stage device-event probe (null in normal serving)
   bool bypass_cold_cpu = false;                // startup probe: measure GPU expert kernels without CPU handoff
+  bool probe_moe_router_only = false;         // startup probe: stop before expert GEMMs or transfers
   int moe_probe_k = 0;                         // startup probe: partial top_k override (0 = normal f.top_k)
   // Startup probe of a mapped layer's MoE (bypass_cold_cpu): the [R, top_k] expert ids the GPU GEMMs take instead of the
   // router's, naming only experts whose pages are on the device (null: the router's).  The probe's identical rows route

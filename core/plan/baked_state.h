@@ -59,6 +59,7 @@ struct LayerStatic {
   // without scheduling a whole-weight layer upload.
   bool direct_weight_access = false;
   int shared_residency_layer = -1;  // two uses of the same weight table share one residency
+  std::vector<std::pair<int, std::array<uint64_t, 3>>> prefill_copy_by_resident_count;
   bool operator==(const LayerStatic&) const = default;
 };
 

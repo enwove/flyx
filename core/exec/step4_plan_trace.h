@@ -175,17 +175,20 @@ struct UnitTraceRecord {
   // A prefill pass's priced stage times by kernel (the stage sum before the schedule overlaps anything), for the
   // first pass of the first run and its last pass: where a pass's priced milliseconds are spent.
   struct PricedStageSum {
+    std::string stage_id;
     std::string kernel;
     int device = 0;  // interfaces::WorkStage::Device
     int calls = 0;
     double ms = 0;
     double bytes = 0;
     double flops = 0;
+    double exposed_transfer_ms = 0;
   };
   struct PricedPassBreakdown {
     int context_pos = 0;
     int rows = 0;
     double pass_ms = 0;
+    double timeline_ms = 0;
     std::vector<PricedStageSum> stages;
   };
   std::vector<PricedPassBreakdown> priced_pass_breakdowns;

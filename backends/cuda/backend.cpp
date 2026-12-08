@@ -2019,6 +2019,26 @@ int expert_device_page_bytes(flyx_bmodel* m, int32_t layer, int32_t count, uint6
   }
 }
 
+int expert_prefill_copy(flyx_bmodel* m, int32_t layer, int32_t count, int32_t* min_rows, uint64_t bytes[3]) {
+  if (!m || !min_rows || !bytes || device_lost() || !m->offload || !m->offload->maps_experts()) return 1;
+  try {
+    const auto layers = collect_target_layers(m);
+    if (layer < 0 || size_t(layer) >= layers.size()) return 1;
+    for (int block : layers[size_t(layer)]) {
+      const auto* moe = std::get_if<MoeBlock>(&m->blocks[size_t(block)]);
+      if (!moe || !moe->mapped) continue;
+      auto& runtime = *m->offload;
+      const ColdWorkPlan p = runtime.cold_executor().plan_work(
+          {CpuWorkKind::cold_expert, moe, moe->mapped->stage_min_rows, true});
+      if (!p.supported || !p.read_mapped_pages || !p.stage_mapped_prefill) return 1;
+      return runtime.mapped_experts().layer_prefill_copy_bytes(*moe->mapped, count, min_rows, bytes);
+    }
+    return 1;
+  } catch (const std::exception& e) {
+    return fail_exception(e, "expert prefill copy: ");
+  }
+}
+
 // Authoritative post-open placement observation (ABI 90): inspects the open
 // model's live blocks, per-layer bound residency pages/matrices, layer-major
 // layout, device weight bytes, and backend-owned epoch (never falls back to
@@ -2165,6 +2185,7 @@ const flyx_backend_api kApi = {
     backend_abilities, prefill_workspace,
     set_expert_residency_layers,
     expert_device_page_bytes,
+    expert_prefill_copy,
 };
 
 }  // namespace flyx::cuda

@@ -1719,7 +1719,7 @@ typedef struct {
   int32_t repeats;
   int32_t force_round;     /* 1: decode/round kernel side (< switch), 0: prefill kernel side (>= switch) */
   int32_t fused;           /* 1: serving fused path */
-  int32_t bypass_cold_cpu; /* 1: compute GPU experts only; 2: measure moe_merge kernel alone */
+  int32_t bypass_cold_cpu; /* 1: GPU expert compute; 2: merge only; 3: activations only; 4: router only */
 } flyx_startup_stage_req;
 
 /* Additional ABI-90 startup requests use negative force_round, keeping the
@@ -2192,6 +2192,9 @@ typedef struct flyx_backend_api {
    * Return nonzero for unsupported counts and layers. The difference between two quotes is the move's page bytes.
    * It omits permanently resident planes and carries no assumptions about host copies. */
   int (*expert_device_page_bytes)(flyx_bmodel* m, int32_t layer, int32_t count, uint64_t* out);
+  /* Optional. For a mapped expert layer at an exact resident count, return the minimum prefill rows
+   * for staged projections and their copy bytes, ordered gate (or gate/up together), up, down. */
+  int (*expert_prefill_copy)(flyx_bmodel* m, int32_t layer, int32_t count, int32_t* min_rows, uint64_t bytes[3]);
 } flyx_backend_api;
 
 /* ABI compatibility: ABI 88 and 89 backends keep working cleanly via size-checked optional hooks.
@@ -2313,6 +2316,11 @@ static inline int flyx_backend_has_expert_device_page_bytes(const flyx_backend_a
          api->struct_size >= (uint32_t)(offsetof(flyx_backend_api, expert_device_page_bytes) +
                                        sizeof(api->expert_device_page_bytes)) &&
          api->expert_device_page_bytes;
+}
+
+static inline int flyx_backend_has_expert_prefill_copy(const flyx_backend_api* api) {
+  return api && api->struct_size >= (uint32_t)(offsetof(flyx_backend_api, expert_prefill_copy) +
+                                               sizeof(api->expert_prefill_copy)) && api->expert_prefill_copy;
 }
 
 static inline int flyx_backend_has_prefill_workspace(const flyx_backend_api* api) {
