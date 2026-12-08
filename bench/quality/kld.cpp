@@ -103,8 +103,12 @@ int compare_prefill(Engine& e, const std::vector<std::string>& texts, const std:
     return std::unique_ptr<flyx_plan, decltype(api->plan_free)>(p, api->plan_free);
   };
   auto layer = lower();
+  // The CUDA per-launch cap (16,384 rows) bounds a sub-pass and a pass_by_pass pass, not a layer_by_layer pass, which
+  // may be as wide as the context: the reference arm takes the widest pass_by_pass pass there is, the same bits.
+  const int pass_width = std::min(width, 16384);
   prog.order = FLYX_PROGRAM_ORDER_PASS_BY_PASS;
   prog.sub_rows = 0;
+  prog.max_rows = pass_width;
   auto pass = lower();
   flyx_plan* round = nullptr;
   for (size_t i = 0; i < e.widths().size(); ++i)
@@ -117,7 +121,7 @@ int compare_prefill(Engine& e, const std::vector<std::string>& texts, const std:
     std::vector<std::vector<float>> logits;
   };
   using Clock = std::chrono::steady_clock;
-  auto run = [&](flyx_plan* plan, const std::vector<int32_t>& prompt, int depth) {
+  auto run = [&](flyx_plan* plan, int arm_width, const std::vector<int32_t>& prompt, int depth) {
     Session s(&e);
     std::string err;
     if (!s.init(&err)) throw std::runtime_error("session: " + err);
@@ -129,7 +133,7 @@ int compare_prefill(Engine& e, const std::vector<std::string>& texts, const std:
     g.limit = ctx;
     flyx_round_result reply{};
     for (int at = 0; at < depth;) {
-      const int rows = std::min(width, depth - at);
+      const int rows = std::min(arm_width, depth - at);
       if (api->prefill(plan, s.seq(), prompt.data() + at, rows, at + rows == depth ? &g : nullptr))
         throw std::runtime_error(api->last_error());
       at += rows;
@@ -154,7 +158,8 @@ int compare_prefill(Engine& e, const std::vector<std::string>& texts, const std:
     for (int depth : depths) {
       if (depth < 1 || int(prompt.size()) < depth || int64_t(depth) + tokens + FLYX_MAX_ROWS > ctx)
         throw std::runtime_error("prompt or context too short for " + std::to_string(depth) + " rows");
-      const Result base = run(pass.get(), prompt, depth), candidate = run(layer.get(), prompt, depth);
+      const Result base = run(pass.get(), pass_width, prompt, depth),
+                   candidate = run(layer.get(), width, prompt, depth);
       flyx_opened_placement after{};
       if (api->opened_placement(e.bmodel(), &after)) throw std::runtime_error(api->last_error());
       if (after.placement_epoch != placement.placement_epoch) throw std::runtime_error("placement changed during comparison");
@@ -263,10 +268,10 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
-  if (sub_rows != 0 && (sub_rows < 1 || depths.empty() || ctx <= 0 || prefill_chunk <= sub_rows ||
+  if (sub_rows != 0 && (sub_rows < 1 || depths.empty() || ctx <= 0 || prefill_chunk < 1 ||
                         tokens < 1 || !images.empty() || !save.empty() || !ref.empty())) {
-    std::fprintf(stderr, "kld: prefill comparison requires text, --start, --ctx, --tokens and --prefill-chunk wider "
-                         "than --prefill-sub-rows\n");
+    std::fprintf(stderr, "kld: prefill comparison requires text, --start, --ctx, --tokens and --prefill-chunk (sub_rows <= width; "
+                         "sub_rows == width runs one sub-pass per layer)\n");
     return 2;
   }
   if (texts.empty() || (sub_rows == 0 && save.empty() == ref.empty())) {
@@ -282,7 +287,8 @@ int main(int argc, char** argv) {
   o.lookup = false;
   o.max_ctx = ctx > 0 ? ctx : (!images.empty() ? std::max(2048, tokens + 1024) : start + tokens + 64);
   o.ctx_given = true;
-  if (prefill_chunk > 0) o.prefill_chunk = prefill_chunk;
+  // A prefill comparison loads at a pass the backend takes whole; the layer_by_layer arm lowers its own wider one.
+  if (prefill_chunk > 0) o.prefill_chunk = sub_rows != 0 ? std::min(prefill_chunk, 16384) : prefill_chunk;
   o.activations = activations;
   if (!kv.empty()) o.kv = kv == "fp8" ? FLYX_KV_FP8 : FLYX_KV_16;
   if (!kv_method.empty()) o.kv_method = kv_method;
