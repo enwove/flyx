@@ -35,6 +35,7 @@
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
+#include "backends/cuda/runtime/offload/offload_runtime.h"
 #include "backends/cuda/runtime/probe_routes.h"
 #include "flyx/gemm_tables.inc"
 
@@ -955,15 +956,36 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
     CK(create_event_flags(&stage_end, cudaEventDefault));
     CK(create_event_flags(&block_end, cudaEventDefault));
 
-    // A mapped layer's cold experts are not "GPU experts": measure the GEMMs on pairs spread over the experts that
-    // are on the device (Pass::probe_routes), as bypass_cold_cpu says.
+    struct HeldProbeProjections {
+      ExpertAddressSpace* owner = nullptr;
+      ~HeldProbeProjections() {
+        try {
+          if (owner) owner->release_prefill();
+        } catch (...) {
+        }
+      }
+    } held_probe;
+    // A staged prompt copies each host plane into device slots once. Keep those same slots across the probe's
+    // samples so the GPU stage measures the prompt's staged GEMMs. The plan bills the copies independently.
     const int* device_routes = nullptr;
     if (req->bypass_cold_cpu == 1 && !is_round) {
       const auto* mf = std::get_if<MoeBlock>(&blk);
       if (mf && mf->mapped && mf->mapped->resident && mf->top_k > 0 && mf->n_experts > 0) {
+        if (R >= mf->mapped->stage_min_rows && m->offload) {
+          const auto plan = m->offload->cold_executor().plan_work({CpuWorkKind::cold_expert, mf, R, true});
+          if (plan.supported && plan.read_mapped_pages && plan.stage_mapped_prefill &&
+              mf->mapped->owner->hold_prefill(*mf, s.st)) {
+            held_probe.owner = mf->mapped->owner;
+          }
+        }
         std::vector<uint8_t> on_device(size_t(mf->n_experts));
-        CK(cudaMemcpy(on_device.data(), mf->mapped->resident, on_device.size(), cudaMemcpyDeviceToHost));
-        const std::vector<int> routes = probe_routes(on_device, R, mf->top_k);
+        if (!held_probe.owner)
+          CK(cudaMemcpy(on_device.data(), mf->mapped->resident, on_device.size(), cudaMemcpyDeviceToHost));
+        const std::vector<int> routes = probe_routes(on_device, R, mf->top_k, held_probe.owner != nullptr);
+        if (routes.empty()) {
+          copy_err(out->error, "startup_measure_stages: no device-backed expert operands for the GPU probe");
+          return 0;
+        }
         if (!routes.empty()) {
           int* dev_routes = s.alloc<int>(routes.size());
           CK(cudaMemcpyAsync(dev_routes, routes.data(), routes.size() * sizeof(int), cudaMemcpyHostToDevice, s.st));
@@ -1062,7 +1084,11 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
       ps.round = is_round;
       ps.v = rv;
       ps.res = &res_state;
-      ps.bypass_cold_cpu = (req->bypass_cold_cpu != 0);
+      ps.bypass_cold_cpu = (req->bypass_cold_cpu != 0) && !held_probe.owner;
+      if (held_probe.owner) {
+        ps.sub = 0;
+        ps.subs = 2;  // hold the view until the probe object releases it
+      }
       ps.moe_probe_k = (req->bypass_cold_cpu >= 10) ? (req->bypass_cold_cpu - 10) : 0;
       ps.probe_routes = device_routes;
       if (with_probe) ps.stage_probe = {&StageCollector::on_enter, &collector};
@@ -1112,7 +1138,7 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
         scrub_out = s.alloc<int>(size_t(scrub_rows));
       }
     }
-    const int n_warm = (R <= 64) ? 2 : 1;
+    const int n_warm = (R <= 64 || held_probe.owner) ? 2 : 1;
     for (int w = 0; w < n_warm; ++w) {
       if (w + 1 == n_warm) {
         collector.reset();

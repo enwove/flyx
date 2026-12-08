@@ -167,7 +167,7 @@ public:
   // A layer-major pass's MoE node (plan.cpp, LayerMajor): each projection's cold pages staged to the prompt slots once
   // for all its sub-passes, whose prefill() calls read them there; each slot is released after the last sub-pass's
   // use (or here, at the latest).
-  void hold_prefill(const MoeBlock& block, cudaStream_t stream);
+  bool hold_prefill(const MoeBlock& block, cudaStream_t stream);
   void release_prefill();
   void open();
   // A sole request's prompt has run (its last pass): rank the experts by the mixture of its routes and the prior its

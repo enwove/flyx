@@ -16,10 +16,11 @@ namespace flyx::cuda {
 // [rows, top_k] expert ids, pair i (row i / top_k, slot i % top_k) on the (i mod n)th of the n experts with
 // on_device[e] != 0: every expert gets pairs / n pairs or one more, and a row's top_k experts differ where n >= top_k.
 // Empty where no expert is on the device, or rows or top_k is not positive.
-inline std::vector<int> probe_routes(std::span<const uint8_t> on_device, int rows, int top_k) {
+inline std::vector<int> probe_routes(std::span<const uint8_t> on_device, int rows, int top_k,
+                                     bool projections_staged = false) {
   std::vector<int> hot;
   for (size_t e = 0; e < on_device.size(); ++e)
-    if (on_device[e]) hot.push_back(int(e));
+    if (projections_staged || on_device[e]) hot.push_back(int(e));
   if (hot.empty() || rows <= 0 || top_k <= 0) return {};
   std::vector<int> routes(size_t(rows) * size_t(top_k));
   for (size_t i = 0; i < routes.size(); ++i) routes[i] = hot[i % hot.size()];

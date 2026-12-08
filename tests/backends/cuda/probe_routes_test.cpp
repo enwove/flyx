@@ -67,6 +67,17 @@ void refuses_nothing_on_the_device() {
   check(probe_routes({}, 4096, 8).empty(), "probe_routes({}, 4096, 8).empty()");
 }
 
+void uses_device_staging_when_every_expert_is_cold() {
+  const std::vector<uint8_t> cold(128, 0);
+  for (int rows : {4096, 16384}) {
+    const auto routes = probe_routes(cold, rows, 8, true);
+    std::vector<int> counts(cold.size(), 0);
+    for (int expert : routes) ++counts[size_t(expert)];
+    check(std::all_of(counts.begin(), counts.end(), [&](int n) { return n == rows * 8 / int(cold.size()); }),
+          "the held prompt projections distribute GPU work over all experts");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -74,5 +85,6 @@ int main() {
   spreads_pairs_evenly();
   keeps_a_rows_experts_apart();
   refuses_nothing_on_the_device();
+  uses_device_staging_when_every_expert_is_cold();
   return flyx::test::finish("probe_routes_test");
 }

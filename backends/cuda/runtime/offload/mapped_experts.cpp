@@ -147,10 +147,10 @@ void ExpertAddressSpace::init_prefill(flyx_bmodel* model, const std::array<size_
   }
 }
 
-void ExpertAddressSpace::hold_prefill(const MoeBlock& f, cudaStream_t stream) {
+bool ExpertAddressSpace::hold_prefill(const MoeBlock& f, cudaStream_t stream) {
   release_prefill();
   const bool separate = f.mapped->separate;
-  if (separate && !prefill_ring_.capacity(2)) return;
+  if (separate && !prefill_ring_.capacity(2)) return false;
   PrefillHold hold;
   hold.pipe = std::make_unique<StagingRing<3>::Pipeline>(prefill_ring_, stream);
   hold.pair = f.mapped;
@@ -162,6 +162,7 @@ void ExpertAddressSpace::hold_prefill(const MoeBlock& f, cudaStream_t stream) {
     });
   }
   hold_ = std::move(hold);
+  return true;
 }
 
 void ExpertAddressSpace::release_prefill() {
