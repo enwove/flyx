@@ -152,6 +152,14 @@ struct DecodeRoundMixEntry {
   bool operator==(const DecodeRoundMixEntry&) const = default;
 };
 
+struct DecodeRoundMeasurement {
+  std::vector<LayerPlan> layers;
+  int round_width = 0;
+  int highest_context = 0;
+  double max_ms = 0.0;
+  uint64_t samples = 0;
+};
+
 struct RouterLayerProfile {
   int layer = 0;
   // >= 0: measured per-expert hit rate (from >= 2 units); < 0: use Section 6 physical bound.
@@ -181,6 +189,7 @@ struct PlanFacts {
   PlanRouterProfile router_profile;
   BackendAbilities abilities;
   std::vector<DecodeRoundMixEntry> decode_round_mix;
+  std::vector<DecodeRoundMeasurement> decode_round_measurements;
   uint64_t decode_round_mix_version = 1;
 
   // Pricing context (model work formulas & runtime dtypes/split rules).

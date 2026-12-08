@@ -1567,6 +1567,7 @@ void test_drafter_weights_are_reserved_before_target_residency() {
   facts.memory.vram_budget_bytes = 200 * mib;
   facts.memory.committed_state_bytes = 55 * mib;
   facts.memory.workspaces.push_back({1, interfaces::PrefillOrder::pass_by_pass, 5 * mib});
+  facts.memory.workspaces.push_back({32768, interfaces::PrefillOrder::layer_by_layer, 100 * mib, 8192});
   facts.memory.layers.resize(3);
   for (auto& layer : facts.memory.layers) layer.dense_bytes = 40 * mib;
   facts.memory.ring_slots_always_reserved = true;
@@ -1579,8 +1580,75 @@ void test_drafter_weights_are_reserved_before_target_residency() {
     return std::count_if(layers.begin(), layers.end(), [](const auto& layer) { return layer.dense_on_device; });
   };
   check(plain.ok && drafted.ok && resident(baseline) == 3 && resident(companion) == 2 &&
-        drafted.reserved_fixed_state_bytes - plain.reserved_fixed_state_bytes == 40 * mib,
-        "draft weights are budgeted outside the target layers, beside the quoted session state");
+        drafted.reserved_fixed_state_bytes - plain.reserved_fixed_state_bytes == 40 * mib &&
+        drafted.reserved_workspace_bytes == 5 * mib,
+        "decode fills the room beside the drafter, committed state and decode workspace");
+}
+
+void test_measured_decode_placement_pays_both_residency_changes() {
+  constexpr uint64_t mib = 1ull << 20;
+  PlanFacts facts;
+  auto& layer = facts.memory.layers.emplace_back();
+  layer.experts = 3;
+  layer.top_k = 1;
+  layer.one_expert_bytes = 2 * mib;
+  layer.expert_has_host_copy = false;
+  layer.expert_device_pages_by_count = {{0, 0}, {1, 2 * mib}, {2, 4 * mib}, {3, 6 * mib}};
+  facts.abilities.move_experts_at_runtime = facts.abilities.per_layer_expert_counts = true;
+  facts.memory.workspaces.push_back({512, interfaces::PrefillOrder::pass_by_pass, 6 * mib, 512});
+  setup_pcie_and_fixed_costs(facts.speed_table, 16 * mib);
+  for (const bool free : {false, true}) {
+    record_row_buffer_point(facts.speed_table, free, 3 * mib, 0.75, 0.75, 2, nullptr);
+    record_row_buffer_point(facts.speed_table, free, 6 * mib, 1.0, 1.0, 2, nullptr);
+  }
+  interfaces::LayerDims dims;
+  dims.hidden = 64;
+  attach_synthetic_model(facts, dims, 10.0);
+  add_dense_compute_series(facts.speed_table, "mm_test", dims, 10.0, 10.0, 0.01);
+  auto opened = make_uniform_plan(1, true, 1, 256);
+  BakedState baked;
+  baked.residency = {{true, 1, 512}};
+  baked.shared_row_buffers = opened.rows_per_pass;
+  baked.layer_static.resize(1);
+  baked.layer_static.front().experts = 3;
+  baked.layer_static.front().top_k = 1;
+  const PassPricer pricer(baked, facts.speed_table, BatchKind::single, facts.layer_work, 2);
+  const MoveCost moves(pricer.time_source());
+  const PlanDomain domain{.rows_max = 512, .ctx_max = 1024, .plain_mode = true};
+  std::string missing;
+  const auto base = PlanPrices::build(domain, {opened}, pricer, moves, choose, &missing);
+  check(base.has_value(), "opened placement has a measured price table: " + missing);
+  if (!base) return;
+  const auto filled = fill_decode_expert_room(facts, opened, 4 * mib);
+  check(filled.front().resident_experts == 3 &&
+        fill_decode_expert_room(facts, opened, 4 * mib - 1).front().resident_experts == 2,
+        "decode uses every represented page that fits in live room after fixed allocations");
+  auto dropped = opened.layers;
+  dropped.front().resident_experts = 0;
+  facts.decode_round_measurements = {{opened.layers, 1, 512, 10.0, 3}, {filled, 1, 512, 2.0, 3},
+                                      {dropped, 1, 512, 30.0, 3}};
+  SplitInput split;
+  split.only_rows_per_pass = 512;
+  split.expected_decode_tokens = 64;
+  const auto key = make_single_key(512);
+  const auto prices = build_request_prefill_prices(*base, facts, opened, 4 * mib, key, split, {});
+  check(prices.has_value(), "the placement-dependent measured round prices enter the request table");
+  if (!prices) return;
+  PickScratch scratch;
+  const auto picked = pick_offload_plan(*prices, key, split, scratch);
+  std::string diagnostic;
+  for (const auto& candidate : scratch.evaluated) {
+    if (!candidate.plan || candidate.excluded) continue;
+    diagnostic += " [decode=" + std::to_string(candidate.plan->expected_decode_ms) +
+                  ", restore=" + std::to_string(candidate.plan->post_decode_restore_ms) +
+                  ", back=" + std::to_string(candidate.move_back_ms) +
+                  ", total=" + std::to_string(candidate.total_ms) + ", missing=" + candidate.missing + "]";
+  }
+  check(picked.plan && picked.plan->decode_layers == filled && picked.plan->expected_decode_ms == 128.0 &&
+        picked.move_back_ms > 1.0 && picked.plan->post_decode_restore_ms > 0.0 &&
+        picked.total_ms >= picked.move_out_ms + picked.pass_ms + picked.move_back_ms + 128.0 +
+                               picked.plan->post_decode_restore_ms - 1e-9,
+        "the fastest measured decode placement wins with the exact inbound and final restore moves billed" + diagnostic);
 }
 
 void test_explicit_loans_rank_only_exposed_expert_pages() {
@@ -1657,6 +1725,7 @@ void test_explicit_moves_charge_one_dense_graph_capture() {
 }
 
 int main() {
+  test_measured_decode_placement_pays_both_residency_changes();
   test_explicit_loans_rank_only_exposed_expert_pages();
   test_explicit_moves_charge_one_dense_graph_capture();
   test_explicit_shapes_need_joint_device_room();

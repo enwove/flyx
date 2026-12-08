@@ -1204,6 +1204,60 @@ std::vector<LayoutGenerator::Layout> LayoutGenerator::layouts(const PlanFacts& f
   return layouts(facts, state, wk, sp, mode, missing);
 }
 
+std::vector<LayerPlan> fill_decode_expert_room(const PlanFacts& facts, const OffloadPlan& opened,
+                                               uint64_t device_room) {
+  const auto& memory = facts.memory.layers;
+  auto layers = opened.layers;
+  if (!facts.abilities.move_experts_at_runtime || !facts.abilities.per_layer_expert_counts ||
+      memory.size() != layers.size()) return layers;
+  const auto& mix = facts.decode_round_mix;
+  CompressedSplit rounds;
+  if (mix.empty()) rounds.runs.push_back({0, 1, 1, 0, WorkPhase::decode, true, {}});
+  for (const auto& entry : mix)
+    rounds.runs.push_back({0, entry.round_width, int(std::min<uint64_t>(entry.rounds, std::numeric_limits<int>::max())), 0,
+                           WorkPhase::decode, true, {}});
+  const TimeSource time(facts.speed_table, BatchKind::single);
+  std::vector<double> saved(memory.size(), -1.0);
+  for (size_t l = 0; l < memory.size(); ++l) {
+    const auto& layer = memory[l];
+    if (!layer.experts_movable || layer.expert_device_pages_by_count.empty()) continue;
+    const auto share = layer.shared_residency_layer;
+    const size_t owner = share >= 0 ? size_t(share) : l;
+    const auto value = evaluate_layer_cold_path(facts, int(l), layer, 1, rounds, time,
+                                                LayoutGenerator::SolveMode::executable, layers[l].cold_path);
+    if (owner < saved.size() && value.per_expert_chunk_pass_ms >= 0.0)
+      saved[owner] = std::max(0.0, saved[owner]) + value.per_expert_chunk_pass_ms;
+  }
+  while (device_room) {
+    size_t best = layers.size();
+    int count = 0;
+    uint64_t bytes = 0;
+    double score = -1;
+    for (size_t l = 0; l < memory.size(); ++l) {
+      const auto& layer = memory[l];
+      if (saved[l] < 0.0 || layer.shared_residency_layer >= 0) continue;
+      const int held = layers[l].resident_experts;
+      const auto& exact = layer.expert_device_pages_by_count;
+      const auto next = std::upper_bound(exact.begin(), exact.end(), held,
+                                        [](int n, const auto& point) { return n < point.first; });
+      if (next == exact.end()) continue;
+      const uint64_t cost = layer.expert_move_bytes(held, next->first);
+      if (!cost || cost > device_room) continue;
+      const double per_byte = saved[l] * (next->first - held) / double(cost);
+      if (per_byte <= score) continue;
+      best = l;
+      count = next->first;
+      bytes = cost;
+      score = per_byte;
+    }
+    if (best == layers.size()) break;
+    for (size_t l = 0; l < layers.size(); ++l)
+      if (l == best || memory[l].shared_residency_layer == int(best)) layers[l].resident_experts = count;
+    device_room -= bytes;
+  }
+  return layers;
+}
+
 std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutReport* report) {
   DecodeLayoutReport local;
   auto fail = [&](const std::string& reason, const std::string& scope = "") -> std::vector<LayerResidency> {
@@ -1231,7 +1285,7 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
   double total_tokens = 0.0;
   for (const auto& m : mix) {
     if (m.round_width > w_max) w_max = m.round_width;
-    total_tokens += double(m.rounds) * double(std::max<uint64_t>(1, m.accepted_tokens));
+    total_tokens += double(m.accepted_tokens);
   }
   if (total_tokens <= 0.0) total_tokens = 1.0;
   local.decode_width_max = w_max;

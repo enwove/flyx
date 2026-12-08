@@ -1005,7 +1005,7 @@ bool Generation::step4_prepare_prefill_once(int align, const flyx_seq_limits& li
     split_in.cuts = std::span<const int>(cuts_.data() + cut_, cuts_.size() - cut_);
   }
   split_in.has_prefill_snapshot = (api_->prefill_snapshot != nullptr);
-  split_in.expected_decode_tokens = req_.prefill_only ? 0 : std::max(0, g_.limit - n_);
+  split_in.expected_decode_tokens = req_.prefill_only ? 0 : std::max(0, g_.limit - n_ - 1);
 
   step4_prefill_trace_active_ = false;
   step4_prefill_trace_ = {};
@@ -1220,6 +1220,17 @@ bool Generation::step4_finish_prefill_return(bool publish_now) {
     ShapeMoveReport move;
     std::string why;
     ok = e_->end_planned_shape(*s_, nullptr, {}, &move, &why);
+    if (auto* trace = e_->plan_trace_writer(); trace && trace->enabled()) {
+      constexpr const char* kinds[] = {"dense_layer", "embed", "head", "routed_expert"};
+      nlohmann::json by_kind = nlohmann::json::object();
+      for (int k = 0; k < FLYX_WEIGHT_KINDS; ++k) {
+        by_kind[kinds[k]] = {{"to_host_bytes", move.to_host[k].bytes}, {"to_host_ms", move.to_host[k].ms},
+                             {"to_device_bytes", move.to_device[k].bytes}, {"to_device_ms", move.to_device[k].ms}};
+      }
+      trace->write_raw_line(nlohmann::json{{"type", "post_decode_restore"}, {"generation_id", step4_gen_id_},
+                                          {"ok", ok}, {"wall_ms", move.wall_ms}, {"call_ms", move.call_ms},
+                                          {"by_kind", by_kind}}.dump());
+    }
     if (!ok) log::error("flyx: post-decode placement restore refused: %s", why.c_str());
   } else if (step4_prefill_loan_) {
     did_return = true;
@@ -1662,8 +1673,11 @@ bool Generation::round(bool wait, bool* busy) {
     u.accepted_drafts += r.n_accepted;
     const int drafted = was.adaptive && r.n_drafts > 0 ? r.n_drafts : was.width;
     u.drafted += drafted;
-    if (was_step4_valid) {
-      const int obs_rows = 1 + std::max(0, drafted);
+    const int obs_rows = 1 + std::max(0, drafted);
+    if (step4_planned_decode_) {
+      e_->step4_record_decode_timing(obs_rows, ran_at, r.n_tokens, took, step4_prefill_plan_.decode_layers);
+    } else if (was_step4_valid) {
+      e_->step4_record_decode_timing(obs_rows, ran_at, r.n_tokens, took, was_step4_plan.layers);
       if (took > 0.0) {
         for (auto& entry : step4_decode_cache_) {
           if (entry.rows == obs_rows && entry.plain_decode_graph == was_plain_graph) {
@@ -1674,7 +1688,7 @@ bool Generation::round(bool wait, bool* busy) {
           }
         }
       }
-      e_->step4_record_round_observation(obs_rows, r.n_tokens, took, was_step4_plan);
+      e_->step4_record_round_observation(obs_rows, was_step4_plan);
     }
     if (req_.on_round) req_.on_round(drafted, r.n_accepted);
     if (req_.on_round_detail)

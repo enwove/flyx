@@ -272,6 +272,7 @@ std::string format_unit_trace(const UnitTraceRecord& rec, const plan::PlanPrices
      << ",\"order\":\"" << order_name(rec.chosen_plan.order) << '"'
      << ",\"sub_rows\":" << rec.chosen_plan.sub_rows
      << ",\"expected_decode_ms\":" << rec.chosen_plan.expected_decode_ms
+     << ",\"post_decode_restore_ms\":" << rec.chosen_plan.post_decode_restore_ms
      << ",\"carried_bytes_per_row\":" << rec.chosen_plan.carried_bytes_per_row
      << ",\"carried_state_bytes\":" << rec.chosen_plan.carried_bytes_per_row * uint64_t(rec.chosen_plan.rows_per_pass)
      << ",\"own_row_buffers\":" << (rec.chosen_plan.own_row_buffers ? "true" : "false")

@@ -653,7 +653,9 @@ class Engine {
                                            interfaces::ColdExpertPath cold_path, flyx_plan* fallback_default,
                                            std::string* err);
   void step4_record_captured_graph(const plan::OffloadPlan& plan);
-  void step4_record_round_observation(int rows, int accepted_tokens, double elapsed_ms, const plan::OffloadPlan& plan);
+  void step4_record_round_observation(int rows, const plan::OffloadPlan& plan);
+  void step4_record_decode_timing(int rows, int context, int accepted, double ms,
+                                  const std::vector<plan::LayerPlan>& layers);
   void step4_record_prefill_observation(int rows, double elapsed_ms, const plan::OffloadPlan& plan);
   void step4_flush_round_distribution();
   void step4_clear_plan_cache();
@@ -1380,6 +1382,7 @@ class Engine {
   std::string step4_cache_dir_;
   exec::StartupCacheIdentity step4_cache_id_;
   exec::RoundDistribution step4_round_dist_;
+  std::vector<plan::DecodeRoundMeasurement> step4_decode_timings_;
   std::vector<plan::OffloadPlan> step4_captured_graphs_;
   mutable std::atomic<uint64_t> step4_next_unit_id_{1};
   mutable std::atomic<uint64_t> step4_next_gen_id_{1};

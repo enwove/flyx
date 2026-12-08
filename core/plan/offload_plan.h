@@ -64,6 +64,7 @@ struct OffloadPlan {
   // The chosen placement for decode, when different from the opened layout.
   std::vector<LayerPlan> decode_layers;
   double expected_decode_ms = 0.0;
+  double post_decode_restore_ms = 0.0;
   bool operator==(const OffloadPlan&) const = default;
 };
 

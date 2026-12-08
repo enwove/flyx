@@ -1853,6 +1853,7 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
       if (mc.plan.rows_per_pass != pl.rows_per_pass || mc.plan.order != pl.order || !res_eq ||
           mc.plan.sub_rows != pl.sub_rows || mc.plan.own_row_buffers != pl.own_row_buffers || mc.has_cached_graph != raw_cached[i] ||
           mc.plan.decode_layers != pl.decode_layers || mc.plan.expected_decode_ms != pl.expected_decode_ms ||
+          mc.plan.post_decode_restore_ms != pl.post_decode_restore_ms ||
           !(mc.move == raw_moves[i])) {
         continue;
       }
@@ -1883,7 +1884,8 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
       mc.effective_w = eff_w;
       mc.has_cached_graph = raw_cached[i];
       mc.move = raw_moves[i];
-      mc.move_total_ms = raw_moves[i].move_out_ms + raw_moves[i].move_back_ms + pl.expected_decode_ms;
+      mc.move_total_ms = raw_moves[i].move_out_ms + raw_moves[i].move_back_ms + pl.expected_decode_ms +
+                         pl.post_decode_restore_ms;
       mc.move_noise_ms = raw_moves[i].move_out_noise_ms + raw_moves[i].move_back_noise_ms;
       mc.layer_inputs = out.raw_layer_inputs[i];
       mc.placement_id = raw_pkeys[i];

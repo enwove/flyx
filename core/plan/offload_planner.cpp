@@ -115,6 +115,7 @@ void copy_plan_in_place(OffloadPlan& dst, const OffloadPlan& src) {
   dst.carried_bytes_per_row = src.carried_bytes_per_row;
   dst.decode_layers = src.decode_layers;
   dst.expected_decode_ms = src.expected_decode_ms;
+  dst.post_decode_restore_ms = src.post_decode_restore_ms;
 }
 
 void assign_string_in_place(std::string& dst, const std::string& src) { dst.assign(src.data(), src.size()); }
@@ -645,6 +646,16 @@ std::optional<PlanPrices> build_request_prefill_prices(const PlanPrices& base, c
     uint64_t accepted = 0;
     for (const auto& entry : mix) {
       if (entry.round_width <= 0 || !entry.accepted_tokens) continue;
+      const auto measured = std::find_if(facts.decode_round_measurements.begin(), facts.decode_round_measurements.end(),
+          [&](const DecodeRoundMeasurement& m) {
+            return m.samples >= 2 && m.round_width == entry.round_width && m.highest_context >= context_end &&
+                   m.layers == placement.layers;
+          });
+      if (measured != facts.decode_round_measurements.end()) {
+        time += measured->max_ms * double(entry.rounds);
+        accepted += entry.accepted_tokens;
+        continue;
+      }
       const PassShape pass{context_end, entry.round_width, WorkPhase::decode};
       round.rows_per_pass = entry.round_width;
       const auto price = pricer.pass_time(round, pass, nullptr, &bill);
@@ -656,6 +667,9 @@ std::optional<PlanPrices> build_request_prefill_prices(const PlanPrices& base, c
     return result;
   };
   const auto home_decode = decode_time(opened);
+  auto filled = opened;
+  if (split.expected_decode_tokens > 0) filled.layers = fill_decode_expert_room(facts, opened, device_room);
+  const auto filled_decode = filled.layers != opened.layers ? decode_time(filled) : std::nullopt;
   std::vector<OffloadPlan> plans = base.candidates;
   std::vector<PlanTrafficOverlay> overlays = base.overlays;
   overlays.resize(plans.size());
@@ -676,22 +690,29 @@ std::optional<PlanPrices> build_request_prefill_prices(const PlanPrices& base, c
     bill.return_reload_bytes = bill.evict_bytes;
     bill.return_fence_bytes = bill.evict_bytes;
     bill.invalidates_graph = bill.return_invalidates_graph = false;
-    if (prefill.sub_rows && split.expected_decode_tokens > 0 && home_decode && prefill.layers != opened.layers) {
+    if (prefill.sub_rows && split.expected_decode_tokens > 0 && home_decode &&
+        (prefill.layers != opened.layers || filled_decode)) {
       auto to_residency = [](const std::vector<LayerPlan>& layers) {
         std::vector<LayerResidency> result;
         for (const auto& layer : layers) result.push_back({layer.dense_on_device, layer.resident_experts, 0});
         return result;
       };
       auto offer_decode = [&](const OffloadPlan& round, double cost) {
+        const auto restore_moves = build_moves_after(round.layers, to_residency(opened.layers), facts,
+                                                      false, 0, false);
+        const auto restore = mover.price_move_list(restore_moves, facts, current, nullptr, false, false);
+        if (!restore.ok || !restore.proven) return;
         auto offer = prefill;
         offer.decode_layers = round.layers;
         offer.expected_decode_ms = cost;
+        offer.post_decode_restore_ms = restore.ms;
         offer.moves_after = build_moves_after(prefill.layers, to_residency(round.layers), facts, true,
                                               loan.workspace_bytes, false);
         plans.push_back(std::move(offer));
         overlays.push_back(bill);
       };
-      if (const auto stay = decode_time(prefill)) {
+      if (filled_decode) offer_decode(filled, *filled_decode);
+      if (const auto stay = prefill.layers != opened.layers ? decode_time(prefill) : std::nullopt) {
         offer_decode(prefill, *stay);
         OffloadPlan partial = prefill;
         // A sparse return restores independently profitable items. Rank those

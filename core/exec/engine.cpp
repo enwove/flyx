@@ -7447,6 +7447,17 @@ exec::PlanPricesManager::PickUnitResult Engine::pick_step4_unit_plan(const plan:
       append_prefill_workspaces(*exact_width_facts, key.rows);
       loans = &*exact_width_facts;
     }
+    {
+      std::lock_guard<std::mutex> lock(step4_cache_mu_);
+      if (!step4_decode_timings_.empty()) {
+        if (!exact_width_facts) exact_width_facts = *loans;
+        exact_width_facts->decode_round_measurements = step4_decode_timings_;
+        exact_width_facts->decode_round_mix.clear();
+        for (const auto& round : step4_round_dist_.entries)
+          exact_width_facts->decode_round_mix.push_back({round.round_width, round.rounds, round.accepted_tokens});
+        loans = &*exact_width_facts;
+      }
+    }
     ResidencyFacts observed;
     if (shape_executor().residency_facts(&observed, nullptr) && observed.available &&
         observed.current.size() == loans->memory.layers.size()) {
@@ -7948,12 +7959,7 @@ void Engine::step4_record_captured_graph(const plan::OffloadPlan& plan) {
   }
 }
 
-void Engine::step4_record_round_observation(int rows, int accepted_tokens, double elapsed_ms,
-                                            const plan::OffloadPlan& plan) {
-  {
-    std::lock_guard<std::mutex> lock(step4_cache_mu_);
-    step4_round_dist_.record(std::max(1, rows), std::max(0, accepted_tokens));
-  }
+void Engine::step4_record_round_observation(int rows, const plan::OffloadPlan& plan) {
   step4_record_captured_graph(plan);
   if (!step4_sink_ || !step4_prices_mgr_ || !step4_runtime_baked_) return;
   bool pushed_any = false;
@@ -7991,7 +7997,6 @@ void Engine::step4_record_round_observation(int rows, int accepted_tokens, doubl
       }
     }
   }
-  (void)elapsed_ms;
   if (pushed_any) {
     plan::BakedState updated_baked;
     plan::SpeedTable updated_speed;
@@ -8017,6 +8022,21 @@ void Engine::step4_record_prefill_observation(int rows, double elapsed_ms, const
   (void)rows;
   (void)elapsed_ms;
   step4_record_captured_graph(plan);
+}
+
+void Engine::step4_record_decode_timing(int rows, int context, int accepted, double ms,
+                                        const std::vector<plan::LayerPlan>& layers) {
+  std::lock_guard<std::mutex> lock(step4_cache_mu_);
+  step4_round_dist_.record(rows, accepted);
+  if (layers.empty() || !(ms > 0) || !std::isfinite(ms)) return;
+  for (auto& point : step4_decode_timings_) {
+    if (point.round_width != rows || point.layers != layers) continue;
+    point.highest_context = std::max(point.highest_context, context);
+    point.max_ms = std::max(point.max_ms, ms);
+    ++point.samples;
+    return;
+  }
+  step4_decode_timings_.push_back({layers, rows, context, ms, 1});
 }
 
 void Engine::step4_flush_round_distribution() {
@@ -10385,7 +10405,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         const uint64_t ws_val = std::max(r0_est.min_runtime_bytes, ws_pre);
         res_facts.memory.workspaces.push_back(
             plan::WorkspaceSize{res_facts.memory.decode_draft_cap_rows, interfaces::PrefillOrder::pass_by_pass, ws_val});
-        if (opt_.prefill_chunk > 0 && opt_.prefill_chunk != res_facts.memory.decode_draft_cap_rows) {
+        if (!api_->layer_residency && opt_.prefill_chunk > 0 && opt_.prefill_chunk != res_facts.memory.decode_draft_cap_rows) {
           const uint64_t ws_wide = std::max(r0_est.min_runtime_bytes,
               new_planner_sat_add(r0_est.prefill_fixed_bytes,
                                   new_planner_sat_mul(uint64_t(opt_.prefill_chunk), r0_est.prefill_row_bytes)));
@@ -10395,7 +10415,9 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         const uint64_t total_sess = new_planner_sat_mul(r0_est.session_bytes, eff_sessions);
         res_facts.memory.committed_state_bytes = total_sess > total_kv_bytes ? total_sess - total_kv_bytes : 0;
       }
-      res_facts.memory.reserve_pass_rows = opt_.prefill_chunk > 0 ? opt_.prefill_chunk : 0;
+      // Movable layouts acquire request workspace after releasing weights. The
+      // steady decode layout only reserves its own workspace and session state.
+      res_facts.memory.reserve_pass_rows = !api_->layer_residency ? std::max(0, opt_.prefill_chunk) : 0;
       res_facts.memory.layers.resize(size_t(n_layers));
       // What an exact split may hold per layer.  A mapped split is accepted only at expert counts that end on a page
       // (the backend refuses the others), so each layer's items move in the smallest accepted count; the backend's
@@ -11849,6 +11871,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   step4_sink_ = std::make_unique<exec::LiveMeasurementSink>();
   step4_layout_facts_.reset();
   step4_loan_facts_.reset();
+  step4_decode_timings_.clear();
   step4_runtime_dtypes_ = req.dtypes;
   step4_captured_graphs_.clear();
 
@@ -12776,6 +12799,57 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
           startup_rep.scopes_measured += 2;
           ++new_planner_speed_.version;
           measured_loan_buffers = true;
+        }
+      }
+      if (can_make_room && api_->layer_residency && api_->prefill_workspace) {
+        plan::PlanFacts exact;
+        for (int64_t rows = 512; rows <= opt_.max_ctx; rows *= 2) append_prefill_workspaces(exact, int(rows));
+        std::sort(exact.memory.workspaces.begin(), exact.memory.workspaces.end(), [](const auto& a, const auto& b) {
+          return a.bytes > b.bytes;
+        });
+        const auto executor = shape_executor();
+        for (const auto& ws : exact.memory.workspaces) {
+          if (ws.order != interfaces::PrefillOrder::layer_by_layer) continue;
+          const double bytes = double(ws.bytes);
+          const plan::TimeSource time(new_planner_speed_, plan::BatchKind::single);
+          if (time.row_buffer_alloc_ms(bytes).ok && time.row_buffer_free_ms(bytes).ok) continue;
+          const auto sub = exec::query_prefill_workspace(api_, bm_, ws.sub_rows, interfaces::PrefillOrder::pass_by_pass);
+          if (!sub || (ws.bytes > sub->workspace_budget_bytes &&
+                       !make_room_for(ws.sub_rows, ws.bytes - std::min(ws.bytes, sub->workspace_bytes)))) {
+            startup_rep.scopes_skipped_for_vram.push_back("layer_major_row_buffers(" +
+                std::to_string(ws.rows_per_pass) + "," + std::to_string(ws.sub_rows) + "," + std::to_string(ws.bytes) + ")");
+            continue;
+          }
+          ForcedShape shape;
+          shape.width = ws.rows_per_pass;
+          shape.sub_rows = ws.sub_rows;
+          shape.order = ws.order;
+          double alloc_min = std::numeric_limits<double>::infinity(), alloc_max = 0;
+          double free_min = std::numeric_limits<double>::infinity(), free_max = 0;
+          constexpr int repeats = 3;
+          int samples = 0;
+          for (; samples < repeats; ++samples) {
+            flyx_plan* handle = nullptr;
+            const double start = os::now_ms();
+            if (!executor.lower_prefill(shape, true, &handle, nullptr)) break;
+            const double allocated = os::now_ms();
+            api_->plan_free(handle);
+            const double alloc_ms = std::max(1e-4, allocated - start);
+            const double free_ms = std::max(1e-4, os::now_ms() - allocated);
+            alloc_min = std::min(alloc_min, alloc_ms);
+            alloc_max = std::max(alloc_max, alloc_ms);
+            free_min = std::min(free_min, free_ms);
+            free_max = std::max(free_max, free_ms);
+          }
+          if (samples == repeats &&
+              plan::record_row_buffer_point(new_planner_speed_, false, bytes, alloc_min, alloc_max, samples, nullptr) &&
+              plan::record_row_buffer_point(new_planner_speed_, true, bytes, free_min, free_max, samples, nullptr)) {
+            startup_rep.scopes_measured += 2;
+            ++new_planner_speed_.version;
+            measured_loan_buffers = true;
+            if (opt_.verbose) log::info("flyx: measured layer workspace (%d rows, %d sub-rows, %llu bytes)",
+                                        ws.rows_per_pass, ws.sub_rows, (unsigned long long)ws.bytes);
+          }
         }
       }
       if (!restore_home()) {

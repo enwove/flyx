@@ -133,4 +133,8 @@ class LayoutGenerator {
 // 1-token prior on first load). Pure: no backend calls, no clocks.
 std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutReport* report = nullptr);
 
+// Add expert pages that fit in the live room of the opened decode layout.
+std::vector<LayerPlan> fill_decode_expert_room(const PlanFacts& facts, const OffloadPlan& opened,
+                                               uint64_t device_room);
+
 }  // namespace flyx::plan
