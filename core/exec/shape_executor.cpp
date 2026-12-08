@@ -5,6 +5,9 @@
 #include <chrono>
 #include <cstring>
 
+#include "core/os/os.h"
+#include "core/plan/budget.h"
+
 namespace flyx {
 
 namespace {
@@ -308,10 +311,31 @@ bool ShapeExecutor::graph_captures(uint64_t* captures, double* seconds) const {
 }
 
 bool ShapeExecutor::lower_prefill(const ForcedShape& shape, bool temporary, flyx_plan** out, std::string* err) const {
+  *out = nullptr;
   if (!shape_rows_ok(shape, err)) return false;
+  if (temporary && api_->prefill_workspace && api_->memory) {
+    PrefillWorkspaceQuote workspace;
+    if (!prefill_workspace(shape.width, shape.order, shape.sub_rows, &workspace, err)) return false;
+    flyx_memory_info live{};
+    if (api_->memory(bm_, &live) != 0) {
+      if (err) *err = backend_error(api_, "prefill device memory");
+      return false;
+    }
+    if (live.total) {
+      const uint64_t reserve = plan::effective_device_reserve(live.total, os::gpu_memory_paged(), device_reserve_,
+                                                              live.reserve_floor);
+      const uint64_t room = live.free - std::min(live.free, reserve);
+      if (workspace.device_bytes > room) {
+        if (err) *err = "prefill workspace shortfall " + std::to_string(workspace.device_bytes - room) +
+                        " B: needs " + std::to_string(workspace.device_bytes) + " B with " + std::to_string(room) +
+                        " B available (" + std::to_string(live.free) + " B physical free, " +
+                        std::to_string(reserve) + " B device reserve after residency change)";
+        return false;
+      }
+    }
+  }
   flyx_program prog = program_for(shape.width, shape.order, shape.sub_rows);
   prog.temporary = temporary ? 1 : 0;
-  *out = nullptr;
   if (api_->lower(bm_, &prog, out) != 0) {
     if (err) *err = backend_error(api_, "lower prefill");
     return false;

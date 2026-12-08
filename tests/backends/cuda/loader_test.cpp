@@ -2911,9 +2911,9 @@ void copy_ring_auto() {
           "copy-node overhead can outweigh the saved DMA even without stage-ahead");
   require(wddm_budget_reserve(1200 * mb, 1800 * mb, 900 * mb, 256 * mb) == 556 * mb &&
               wddm_budget_reserve(1200 * mb, 2400 * mb, 900 * mb, 256 * mb) == 256 * mb &&
-              wddm_budget_reserve(1200 * mb, 0, 900 * mb, 256 * mb) == 256 * mb &&
+              wddm_budget_reserve(1200 * mb, 0, 900 * mb, 256 * mb) == 1200 * mb &&
               wddm_budget_reserve(1200 * mb, 900 * mb, 1000 * mb, 256 * mb) == 1200 * mb,
-          "WDDM's local budget holds back unbudgeted free memory, with no change where the budget is unavailable");
+          "WDDM's local budget holds back unbudgeted free memory, including a reported zero budget");
   require(pool_owned(10 * mb, 64 * mb, 0, 2 << 20) == 64 * mb && pool_owned(100 * mb, 64 * mb, 0, 1) == 100 * mb &&
               pool_owned(100 * mb, 64 * mb, 20 * mb, 1) == 80 * mb &&
               pool_owned(100 * mb, 64 * mb, 50 * mb, 1) == 64 * mb,

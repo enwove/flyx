@@ -100,8 +100,9 @@ struct PrefillWorkspaceQuote {
 class ShapeExecutor {
  public:
   // `prefill_nodes` outlive the executor (Model::prefill_program()).
-  ShapeExecutor(const flyx_backend_api* api, flyx_bmodel* bm, std::span<const flyx_node> prefill_nodes)
-      : api_(api), bm_(bm), nodes_(prefill_nodes) {}
+  ShapeExecutor(const flyx_backend_api* api, flyx_bmodel* bm, std::span<const flyx_node> prefill_nodes,
+                int64_t device_reserve = -1)
+      : api_(api), bm_(bm), nodes_(prefill_nodes), device_reserve_(device_reserve) {}
 
   // Whether the backend reports and applies per-layer residency, what can move at runtime, and the layers now.
   bool residency_facts(ResidencyFacts* out, std::string* err) const;
@@ -132,7 +133,7 @@ class ShapeExecutor {
   // what it read before a transaction to bill the recapture the transaction caused.  False: the backend has none.
   bool graph_captures(uint64_t* captures, double* seconds) const;
 
-  // Lowers the prefill plan of `shape` (explicit order, width and sub_rows; the caller frees it with plan_free).
+  // After residency lands, checks that the temporary workspace fits beside the allocations still held, then lowers.
   bool lower_prefill(const ForcedShape& shape, bool temporary, flyx_plan** out, std::string* err) const;
 
   // The program `shape` names, for the backend's quote and lowering.
@@ -143,6 +144,7 @@ class ShapeExecutor {
   const flyx_backend_api* api_;
   flyx_bmodel* bm_;
   std::span<const flyx_node> nodes_;
+  int64_t device_reserve_;
 };
 
 // Why two residencies differ: moves counted by kind (layers[0] embed, layers.back() head).

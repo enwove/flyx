@@ -250,7 +250,6 @@ int host_pinned(uint64_t* usage, uint64_t* cap) {
 }
 
 uint64_t wddm_budget_reserve(uint64_t free, uint64_t budget, uint64_t used, uint64_t allocator_floor) {
-  if (!budget) return allocator_floor;
   const uint64_t available = budget - std::min(budget, used);
   const uint64_t unbudgeted = free - std::min(free, available);
   return std::max(allocator_floor, unbudgeted + std::min(allocator_floor, free - unbudgeted));

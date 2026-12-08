@@ -2089,7 +2089,10 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
   out->total = tot;
   out->process = gpu_process_memory();
   out->reserve_floor = device_reserve_floor();
-  if (m->opt.wddm_budget) out->reserve_floor = wddm_budget_reserve(fr, out->reserve_floor);
+  // A temporary shape on a movable model must stay inside the live local segment budget, even when a CUDA
+  // allocation would succeed by paging device allocations into the shared segment.
+  if (m->opt.wddm_budget || !m->opt.layer_residency.empty())
+    out->reserve_floor = wddm_budget_reserve(fr, out->reserve_floor);
   out->speed = head_speed_bytes(m);
   out->trimmable = out->speed + draft_speed_bytes(m);
   out->granularity = vmm_piece_bytes();

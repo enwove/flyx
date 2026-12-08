@@ -11,7 +11,7 @@ namespace flyx {
 
 ShapeExecutor Engine::shape_executor() const {
   if (shape_nodes_.empty() && model_) shape_nodes_ = model_->prefill_program();
-  return ShapeExecutor(api_, bm_, std::span<const flyx_node>(shape_nodes_));
+  return ShapeExecutor(api_, bm_, std::span<const flyx_node>(shape_nodes_), opt_.vram_reserve);
 }
 
 bool Engine::set_forced_shape(const ForcedShape& shape, std::string* err) {
@@ -123,7 +123,10 @@ std::optional<int> Engine::begin_forced_shape_locked(Session& s, std::string* no
     if (out_move.moved) {
       ShapeMoveReport back;
       std::string back_err;
-      if (!ex.apply_residency(forced_.default_layers, &back, &back_err)) err += "; and the residency could not be restored: " + back_err;
+      if (!ex.apply_residency(facts.current, &back, &back_err)) {
+        err += "; restoring the initial residency failed: " + back_err;
+        isolate_plan_residency(err);
+      }
     }
     forced_.report = rep;
     return refuse(err);

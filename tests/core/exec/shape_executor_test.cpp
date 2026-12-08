@@ -26,6 +26,9 @@ struct Fake {
   int residency_calls = 0;
   int apply_calls = 0;
   int refuse_apply = 0;  // the backend refuses the transaction (state untouched)
+  flyx_memory_info live{};
+  uint64_t workspace_bytes = 0;
+  int lower_calls = 0;
   flyx_program last_workspace_program{};
   int last_lower_sub_rows = -1, last_lower_order = -1, last_lower_temporary = -1, last_lower_rows = -1;
   int max_pass_by_pass = 16384, min_sub_rows = 48;
@@ -77,12 +80,13 @@ int prefill_workspace(flyx_bmodel*, const flyx_program* program, uint64_t* bytes
   if (program->order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER && program->max_rows > program->sub_rows &&
       program->sub_rows < fake.min_sub_rows)
     return -1;
-  *bytes = uint64_t(program->max_rows) * 100;
+  *bytes = fake.workspace_bytes ? fake.workspace_bytes : uint64_t(program->max_rows) * 100;
   *carried = program->order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER ? 4096 : 0;
   return 0;
 }
 
 int lower(flyx_bmodel*, const flyx_program* program, flyx_plan** out) {
+  ++fake.lower_calls;
   fake.last_lower_sub_rows = program->sub_rows;
   fake.last_lower_order = program->order;
   fake.last_lower_temporary = program->temporary;
@@ -93,11 +97,17 @@ int lower(flyx_bmodel*, const flyx_program* program, flyx_plan** out) {
 
 const char* last_error() { return "fake refusal"; }
 
+int memory(flyx_bmodel*, flyx_memory_info* out) {
+  *out = fake.live;
+  return 0;
+}
+
 flyx_backend_api make_api() {
   flyx_backend_api api{};
   api.layer_residency = layer_residency;
   api.residency_abilities = residency_abilities;
   api.prefill_workspace = prefill_workspace;
+  api.memory = memory;
   api.lower = lower;
   api.last_error = last_error;
   return api;
@@ -120,7 +130,7 @@ void reset() {
 int main() {
   const flyx_backend_api api = make_api();
   auto* bm = reinterpret_cast<flyx_bmodel*>(&fake);
-  const ShapeExecutor ex(&api, bm, fake.nodes);
+  const ShapeExecutor ex(&api, bm, fake.nodes, /*device_reserve=*/0);
 
   // The facts: what moves at runtime and the residency now.
   reset();
@@ -243,6 +253,30 @@ int main() {
     CHECK(ex.lower_prefill(l, true, &plan, &err) && plan);
     CHECK(fake.last_lower_order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER && fake.last_lower_sub_rows == 4096 &&
           fake.last_lower_temporary == 1 && fake.last_lower_rows == 32768);
+  }
+
+  {
+    // The live post-move query already includes the session and shared workspace. A second request can
+    // lose local-budget room with the same workspace, weights, and physical free memory.
+    ForcedShape shape;
+    shape.width = 16384;
+    shape.order = interfaces::PrefillOrder::layer_by_layer;
+    shape.sub_rows = 4096;
+    fake.workspace_bytes = 3531603968;
+    fake.live.total = 16771973120;
+    fake.live.free = 4000000000;
+    fake.live.reserve_floor = 440000000;
+    const int before = fake.lower_calls;
+    flyx_plan* handle = nullptr;
+    CHECK(ex.lower_prefill(shape, true, &handle, &err) && handle && fake.lower_calls == before + 1);
+    fake.live.reserve_floor = 680000000;
+    CHECK(!ex.lower_prefill(shape, true, &handle, &err) && !handle && fake.lower_calls == before + 1);
+    CHECK(err.find("shortfall 211603968 B") != std::string::npos);
+    CHECK(err.find("3320000000 B available") != std::string::npos);
+    fake.live.reserve_floor = fake.live.free - fake.workspace_bytes;
+    CHECK(ex.lower_prefill(shape, true, &handle, &err) && handle && fake.lower_calls == before + 2);
+    fake.live = {};
+    fake.workspace_bytes = 0;
   }
 
   // A backend without residency hooks: nothing is available, and a named layer refuses.
