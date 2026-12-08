@@ -3360,7 +3360,7 @@ bool launch_rel_flash(const float* q, const float* r, KvRef kv, const float* rel
                                            : Out{nullptr, nullptr, nullptr};
   if constexpr (HD == 128) {
     if (opts(L).attn_gqa_block && nkv > 0 && nh == 3 * nkv &&
-        !rel_flash_heads(opts(L).tuning, nh, nkv, HD, FP8, d_rel, window, rows)) {  // the GPU's table: a block a head
+        !rel_flash_heads(opts(L).tuning, nh, nkv, HD, FP8, d_rel, rel_extent, window, rows)) {  // the GPU's table: a block a head
       const size_t smem = rel_flash_gqa3_smem(d_rel);
       static const bool ready_gqa3 = set_dynamic_smem(k_rel_flash_prefill_gqa3<FP8>, rel_flash_gqa3_smem(64));
       (void)ready_gqa3;

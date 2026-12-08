@@ -2,7 +2,8 @@
 // A GPU's own choices between prompt-pass kernels or shapes that give the same bits, by shape and the pass's rows
 // (its table's [[rel_flash_heads]], [[route_pass]], [[prefill_tc]] and [[q8_0_tiles]]; sku: KernelOptions::tuning).
 // No table, no rule: the kernel's own choice.  A rule names the shape it was measured on whole, dtypes and window
-// included: any other shape (a binary16 cache, another d_rel or window, float32 router weights) keeps the kernel's own.
+// included: any other shape (a binary16 cache, another d_rel, rel_extent or window, float32 router weights) keeps the
+// kernel's own.
 #pragma once
 
 #include "flyx/gemm_tables.inc"
@@ -10,13 +11,14 @@
 namespace flyx::cuda {
 
 // Relative attention's prompt passes one query head a block (k_rel_flash_prefill) instead of a K/V head's three
-// (k_rel_flash_prefill_gqa3), for a cache of one dtype (fp8: the 8-bit cache, else binary16), d_rel and the exact
-// window (0: the full context).
-inline constexpr bool rel_flash_heads(int sku, int nh, int nkv, int hd, bool fp8, int d_rel, int window, int rows) {
+// (k_rel_flash_prefill_gqa3), for a cache of one dtype (fp8: the 8-bit cache, else binary16), d_rel, the effective
+// rel_extent (the bias table's rows: the work of a pass's relative bias) and the exact window (0: the full context).
+inline constexpr bool rel_flash_heads(int sku, int nh, int nkv, int hd, bool fp8, int d_rel, int rel_extent, int window,
+                                      int rows) {
   for (int i = 0; i < tables::kRelFlashHeadsCount; ++i) {
     const auto& r = tables::kRelFlashHeads[i];
     if (r.sku == sku && r.nh == nh && r.nkv == nkv && r.hd == hd && r.fp8 == int(fp8) && r.d_rel == d_rel &&
-        r.window == window && r.lo <= rows && rows <= r.hi)
+        r.rel_extent == rel_extent && r.window == window && r.lo <= rows && rows <= r.hi)
       return true;
   }
   return false;

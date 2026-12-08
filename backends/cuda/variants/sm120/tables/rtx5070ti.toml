@@ -24,7 +24,7 @@ expert_prefill_rows = 32
 # Inkling-2's relative attention, one query head a block instead of a K/V head's three: the grouped kernel's 240
 # registers a thread leave one block an SM.  Sliding window 1024, rows grouped / per head: 128 181 / 113, 512 357 /
 # 234, 1024 706 / 387, 4096 2767 / 1487, 16384 10788 / 5783; full context (16K before the pass) 1024 4864 / 3887,
-# 16384 101777 / 78899 (FP8 cache, d_rel 16; a binary16 cache, another d_rel or window keeps the grouped kernel).
+# 16384 101777 / 78899 (FP8 cache, d_rel 16; a binary16 cache, another d_rel, rel_extent or window keeps the grouped kernel).
 # Full-context passes of 129-256 rows keep the grouped kernel (64K of context: 4381 / 4963).
 [[rel_flash_heads]]
 nh = 24
@@ -32,6 +32,7 @@ nkv = 8
 hd = 128
 kv = "fp8"
 d_rel = 16
+rel_extent = 1024
 window = 1024
 rows = [17, 1048576]
 
@@ -41,6 +42,7 @@ nkv = 8
 hd = 128
 kv = "fp8"
 d_rel = 16
+rel_extent = 1024
 window = 0
 rows = [17, 128]
 
@@ -50,6 +52,7 @@ nkv = 8
 hd = 128
 kv = "fp8"
 d_rel = 16
+rel_extent = 1024
 window = 0
 rows = [257, 1048576]
 

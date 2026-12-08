@@ -199,6 +199,7 @@ nkv = 8
 hd = 128
 kv = "fp8"
 d_rel = 16
+rel_extent = 1024
 window = 1024
 rows = [17, 1048576]
 
@@ -208,6 +209,7 @@ nkv = 8
 hd = 128
 kv = "fp8"
 d_rel = 16
+rel_extent = 1024
 window = 0
 rows = [17, 128]
 
@@ -230,8 +232,8 @@ k = 2304
 rows = [384, 1048576]
 """
 text, err = generate({"a": OWN + PREFILL_SHAPES, "b": INHERITS})
-check(text and entries(text, "kRelFlashHeads") == ["{0, 24, 8, 128, 1, 16, 1024, 17, 1048576}",
-                                              "{0, 24, 8, 128, 1, 16, 0, 17, 128}"]
+check(text and entries(text, "kRelFlashHeads") == ["{0, 24, 8, 128, 1, 16, 1024, 1024, 17, 1048576}",
+                                              "{0, 24, 8, 128, 1, 16, 1024, 0, 17, 128}"]
       and entries(text, "kRoutePass") == ["{0, 128, 2304, 1, 561, 1120, 16}"]
       and entries(text, "kPrefillTc") == ["{0, 64, 4608, 257, 4096, 6}"]
       and entries(text, "kQ8_0Tiles") == ["{0, 6528, 2304, 384, 1048576}"],
@@ -245,8 +247,10 @@ for before, after, error in [
     ('weights = "bf16"', 'weights = "fp16"', 'takes weights = "float32" or "bf16"'),
     ("d_rel = 16", "d_rel = 65", "d_rel within 1..64"),
     ("window = 1024", "window = -1", "takes integers"),
+    ("rel_extent = 1024", "rel_extent = 0", "rel_extent >= 1"),
+    ("rel_extent = 1024\n", "", "rel_flash_heads takes nh, nkv, hd, kv, d_rel, rel_extent, window, rows"),
     ("hd = 128", "hd = 256", "the grouped kernel's shapes"),
-    ('kv = "fp8"\n', "", "rel_flash_heads takes nh, nkv, hd, kv, d_rel, window, rows"),
+    ('kv = "fp8"\n', "", "rel_flash_heads takes nh, nkv, hd, kv, d_rel, rel_extent, window, rows"),
     ('weights = "bf16"\n', "", "route_pass takes experts, k, weights, rows, rows_a_block"),
     ("rows = [561, 1120]", "rows = [256, 1120]", "within 257.."),
     ("rows_a_block = 16", "rows_a_block = 12", "rows_a_block 8, 16 or 24"),
@@ -949,8 +953,8 @@ if text is not None:
           ], "RTX 5070 Ti emits the five measured FP8 decode ranges")
     # The prompt-pass rules name the shapes they were measured on whole (prefill_shapes.h compares every field): the
     # lookups below are the header's, on the committed table's rows.
-    def rel_flash_heads(sku, nh, nkv, hd, fp8, d_rel, window, rows):
-        return any(r[:7] == [sku, nh, nkv, hd, int(fp8), d_rel, window] and r[7] <= rows <= r[8]
+    def rel_flash_heads(sku, nh, nkv, hd, fp8, d_rel, rel_extent, window, rows):
+        return any(r[:8] == [sku, nh, nkv, hd, int(fp8), d_rel, rel_extent, window] and r[8] <= rows <= r[9]
                    for r in (list(map(int, e.strip("{}").split(","))) for e in entries(text, "kRelFlashHeads")))
 
     def route_pass_rows_a_block(sku, experts, k, bf16, rows):
@@ -961,16 +965,23 @@ if text is not None:
         return 0
 
     for window, rows in ((1024, 17), (1024, 561), (1024, 1 << 20), (0, 17), (0, 128), (0, 257), (0, 1 << 20)):
-        check(rel_flash_heads(sid, 24, 8, 128, True, 16, window, rows),
-              f"RTX 5070 Ti: FP8 cache, d_rel 16, window {window}, {rows} rows takes a block a head")
-    for what, shape in (("a binary16 cache", (False, 16, 1024)), ("d_rel 32", (True, 32, 1024)),
-                        ("d_rel 8", (True, 8, 0)), ("window 512", (True, 16, 512)), ("window 2048", (True, 16, 2048)),
-                        ("window 1023", (True, 16, 1023)), ("a binary16 full context", (False, 16, 0))):
+        check(rel_flash_heads(sid, 24, 8, 128, True, 16, 1024, window, rows),
+              f"RTX 5070 Ti: FP8 cache, d_rel 16, rel_extent 1024, window {window}, {rows} rows takes a block a head")
+    for what, shape in (("a binary16 cache", (False, 16, 1024, 1024)), ("d_rel 32", (True, 32, 1024, 1024)),
+                        ("d_rel 8", (True, 8, 1024, 0)), ("window 512", (True, 16, 1024, 512)),
+                        ("window 2048", (True, 16, 1024, 2048)), ("window 1023", (True, 16, 1024, 1023)),
+                        ("a binary16 full context", (False, 16, 1024, 0)),
+                        ("rel_extent 4096, window 1024", (True, 16, 4096, 1024)),
+                        ("rel_extent 4096, full context", (True, 16, 4096, 0)),
+                        ("rel_extent 512, window 1024", (True, 16, 512, 1024)),
+                        ("rel_extent 512, full context", (True, 16, 512, 0)),
+                        ("rel_extent 0", (True, 16, 0, 0))):
         check(not rel_flash_heads(sid, 24, 8, 128, *shape, 1024), f"RTX 5070 Ti: {what} keeps the grouped kernel")
-    check(not rel_flash_heads(sid, 24, 8, 128, True, 16, 0, 200) and not rel_flash_heads(sid, 24, 8, 128, True, 16, 0, 129)
-          and not rel_flash_heads(sid, 24, 8, 128, True, 16, 0, 256),
+    check(not rel_flash_heads(sid, 24, 8, 128, True, 16, 1024, 0, 200)
+          and not rel_flash_heads(sid, 24, 8, 128, True, 16, 1024, 0, 129)
+          and not rel_flash_heads(sid, 24, 8, 128, True, 16, 1024, 0, 256),
           "RTX 5070 Ti: full-context passes of 129-256 rows keep the grouped kernel")
-    check(not rel_flash_heads(sid - 1 if sid else sid + 1, 24, 8, 128, True, 16, 1024, 1024),
+    check(not rel_flash_heads(sid - 1 if sid else sid + 1, 24, 8, 128, True, 16, 1024, 1024, 1024),
           "another GPU's table: no relative attention rule")
     check([route_pass_rows_a_block(sid, 128, 2304, True, n) for n in (561, 1120, 1121, 1680, 1681, 2240, 2241, 1 << 20)]
           == [16, 16, 24, 24, 16, 16, 24, 24], "RTX 5070 Ti: the bf16 router's measured rows a block")
