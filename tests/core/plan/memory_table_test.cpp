@@ -387,6 +387,64 @@ bool near(double a, double b, double eps = 1e-6) { return std::fabs(a - b) <= ep
 int main() {
   flyx::test::print_passes = true;
 
+  {  // A picked plan never exceeds admission: a move out of the open layout fits the room or is no candidate.
+    plan::MemoryNeeded::CandidateQuote q;
+    q.committed_sessions = 1;
+    q.candidate_id = "wide";
+    q.prior_candidate_id = std::string("home");
+    q.workspace_bytes = 2500;
+    q.upload_bytes = uint64_t{0};
+    q.download_bytes = uint64_t{0};
+    check(!q.fits_room_for_move(1000), "a wider stay needing 2500 workspace bytes does not fit 1000");
+    check(q.fits_room_for_move(2500), "the same move fits a room of exactly its workspace");
+    q.borrow_target = std::string("borrow");
+    q.download_bytes = uint64_t{2000};
+    check(q.fits_room_for_move(500), "a loan's shrink gives its dropped bytes back before the workspace is taken");
+    check(!q.fits_room_for_move(400), "a loan still needs its workspace after the bytes its shrink gives back");
+    q.return_bytes = uint64_t{2000};
+    check(q.fits_room_for_move(500),
+          "a loan's fenced return does not coexist with its workspace: the wide plan is freed before the experts return");
+    check(!q.fits_room_for_move(400), "a loan's workspace still needs its room after the shrink's bytes");
+    q.upload_bytes = uint64_t{300};
+    check(!q.fits_room_for_move(250), "a loan's own upload must fit the room before it shrinks anything");
+    check(q.fits_room_for_move(800), "a loan fits the room when its upload and fence ride beside the dropped bytes");
+    q.return_bytes = uint64_t{2400};
+    std::string why;
+    check(!q.fits_room_for_move(500, &why) && why.find("upload 300") != std::string::npos &&
+              why.find("workspace 2500") != std::string::npos && why.find("return 2400") != std::string::npos &&
+              why.find("session growth") != std::string::npos,
+          "a refused move names its upload, workspace, session growth and return bytes (" + why + ")");
+    q.upload_bytes = uint64_t{0};
+    q.return_bytes = uint64_t{2000};
+    q.return_bytes.reset();
+    q.prior_candidate_id = std::string("wide");
+    q.borrow_target.reset();
+    check(q.fits_room_for_move(0), "a stay moves nothing and fits any room");
+  }
+  {  // The 32K case of the 5070 Ti run: 310 MB of room after the session's bytes, 512 rows' workspace 336 MB, the
+     // loan gives 17.6 GB of experts back and fences the same bytes for their return.
+    constexpr uint64_t mb = 1ull << 20;
+    plan::MemoryNeeded::CandidateQuote q;
+    q.committed_sessions = 1;
+    q.candidate_id = "loan512";
+    q.prior_candidate_id = std::string("home");
+    q.borrow_target = std::string("borrow");
+    q.workspace_bytes = 26 * mb + 606208ull * 512;
+    q.upload_bytes = uint64_t{0};
+    q.download_bytes = 17600 * mb;
+    q.return_bytes = 17600 * mb;
+    check(q.fits_room_for_move(310 * mb), "a 512-row loan fits the 310 MB room: its dropped experts pay the workspace");
+    q.workspace_bytes = 26 * mb + 606208ull * 8192;
+    check(q.fits_room_for_move(310 * mb), "an 8192-row loan fits too: 5 GB of workspace against 17.6 GB given back");
+    q.workspace_bytes = 26 * mb + 606208ull * 32768;
+    check(!q.fits_room_for_move(310 * mb), "a 32768-row workspace of 19.9 GB exceeds 17.6 GB + 310 MB");
+    q.prior_candidate_id = std::string("home");
+    q.borrow_target.reset();
+    q.workspace_bytes = 26 * mb + 606208ull * 512;
+    q.return_bytes.reset();
+    check(!q.fits_room_for_move(310 * mb), "the same 512-row workspace without a loan has no bytes to pay it");
+  }
+
   {  // Full model-scoped cells: target, drafter, MTP row with its own KV.
     plan::MemoryEntry target;
     target.layer = 0;
@@ -3915,6 +3973,9 @@ int main() {
         std::string aerr;
         check(!tbl_f2.admit_plan(qf2->candidates[0].quote_version, qf2->candidates[0].quote_id, &aerr) && aerr.find("return exceed backend") != std::string::npos,
               "Round 5 Finding 2: 100 upload + 20 workspace + 100 return fence = 220 > 200 refuses in admit_plan before move");
+        check(aerr.find("upload 100,") != std::string::npos && aerr.find("workspace 20,") != std::string::npos &&
+                  aerr.find("return 100;") != std::string::npos && aerr.find("offered 200 bytes") != std::string::npos,
+              "Round 5 Finding 2: the refusal names its four byte terms and the bytes the backend offered (" + aerr + ")");
       }
       dyn_free = 220;
       const auto qf2_ok = tbl_f2.memory_needed(req_f2, nullptr);
@@ -4307,8 +4368,10 @@ int main() {
     // Blocking 4: Ordered shrink credit in BOTH check_plan and apply_plan.
     // Pass: 60 free + 100 shrink = 160 >= 80 workspace + 60 return fence = 140.
     // Fail: 60 free + 100 shrink = 160 < 120 workspace + 60 return fence = 180.
-    for (const uint64_t ws_bytes : {uint64_t{80}, uint64_t{120}}) {
-      const bool expect_pass = (ws_bytes == 80);
+    // A borrow's wide plan is freed before its experts return, so its 60 fenced bytes never sit beside the
+    // workspace: the workspace needs only the 60 free plus the 100 its shrink gives back.
+    for (const uint64_t ws_bytes : {uint64_t{80}, uint64_t{120}, uint64_t{170}}) {
+      const bool expect_pass = (ws_bytes <= 160);
       SnapBackend be_b4;
       be_b4.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
         plan::MemoryTable::AvailableMemory s;
@@ -4359,7 +4422,7 @@ int main() {
                                             &aerr);
         check(c_ok == expect_pass && a_ok == expect_pass && moved == expect_pass,
               std::string("Blocking 4 (ws=") + std::to_string(ws_bytes) + "): check_plan & apply_plan " +
-                  (expect_pass ? "admit 80+60<=60+100" : "refuse 120+60>60+100") +
+                  (expect_pass ? "admit a workspace within 60+100" : "refuse 170>60+100") +
                   " (c=" + cerr + ", a=" + aerr + ")");
       }
     }

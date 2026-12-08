@@ -1,6 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/exec/post_open_quotes.h"
 
+#include "core/plan/plan_facts.h"
+
 #include <algorithm>
 #include <climits>
 
@@ -20,8 +22,19 @@ std::vector<plan::LayerResidency> build_layer_residency(const PostOpenQuoteGrid&
   std::vector<plan::LayerResidency> res = grid.r0_layer_residency;
   for (size_t l = 0; l < res.size(); ++l) {
     res[l].dense_on_device = (int(l) < grid.gpu_layers);
+    // A stay (the target is R0's most or more) is the layout the model holds: no layer moves.
+    if (target_experts >= grid.r0_experts) continue;
+    if (grid.keep_whole_layers && l < grid.layer_expert_counts.size() && grid.layer_expert_counts[l] > 0 &&
+        grid.r0_layer_residency[l].resident_experts >= grid.layer_expert_counts[l]) {
+      continue;  // kept whole at load: its experts stay
+    }
     if (l < grid.layer_expert_counts.size() && grid.layer_expert_counts[l] > 0) {
-      res[l].resident_experts = std::clamp(target_experts, 0, grid.layer_expert_counts[l]);
+      // A quote at or below R0 only gives experts up, never takes more than the layer holds at R0: the count a layer
+      // keeps at R0 stays unless the target is below it.
+      res[l].resident_experts = std::min(
+          grid.r0_layer_residency[l].resident_experts,
+          plan::expert_count_on_unit(target_experts, grid.layer_expert_counts[l],
+                                     l < grid.layer_expert_quantum.size() ? grid.layer_expert_quantum[l] : 1));
     } else if (grid.layer_expert_counts.empty()) {
       res[l].resident_experts = std::max(0, target_experts);
     } else {
@@ -177,7 +190,16 @@ PostOpenQuoteReport issue_post_open_quotes(const plan::MemoryTable& table, const
           } else {
             // Loan outward quote: matches request_plans.cpp:3856 ("borrow" tag + positive return fence).
             qr.borrow_target = std::string("borrow");
-            const uint64_t rb = grid.loan_return_bytes ? grid.loan_return_bytes(e) : 0;
+            uint64_t rb = 0;
+            if (grid.layer_expert_range_bytes) {
+              for (size_t l = 0; l < qr.layer_residency.size() && l < grid.r0_layer_residency.size(); ++l) {
+                const int home = grid.r0_layer_residency[l].resident_experts;
+                const int target = qr.layer_residency[l].resident_experts;
+                if (target >= home) continue;
+                const uint64_t b = grid.layer_expert_range_bytes(l, target, home);
+                rb = b > UINT64_MAX - rb ? UINT64_MAX : rb + b;
+              }
+            }
             qr.return_bytes = std::max(grid.min_loan_return_bytes, rb);
             std::string qerr;
             const auto outward = quote_one(qr, grid.r0_experts, shared_w, &qerr);

@@ -17,6 +17,7 @@ std::optional<plan::BackendAbilities> query_backend_abilities(const flyx_backend
   a.move_embed_head_at_runtime = reported.embed.can_move_at_runtime && reported.head.can_move_at_runtime;
   a.move_experts_at_runtime = reported.routed_expert.can_move_at_runtime;
   a.per_layer_expert_counts = reported.per_layer_expert_counts;
+  a.whole_layer_experts_fixed = reported.whole_layer_experts_fixed;
   a.per_layer_expert_counts_at_load = reported.routed_expert.can_place_at_load && flyx_backend_has_exact_load(api);
   a.dense_prefix_only_at_load = reported.dense_layer.load_granularity == FLYX_PLACEMENT_LAYER_SUFFIX;
   a.supported_cold_paths.clear();

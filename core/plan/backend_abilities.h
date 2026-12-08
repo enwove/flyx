@@ -20,6 +20,7 @@ struct BackendAbilities {
   bool move_experts_at_runtime = false;
   bool per_layer_expert_counts = false;          // runtime per-layer expert counts
   bool per_layer_expert_counts_at_load = false;  // load-time per-layer expert counts
+  bool whole_layer_experts_fixed = false;        // a layer the load kept wholly resident cannot give experts up later
   bool per_layer_cold_path = false;
   bool dense_prefix_only_at_load = false;
   std::vector<interfaces::ColdExpertPath> supported_cold_paths = {interfaces::ColdExpertPath::gpu_reads_ram};

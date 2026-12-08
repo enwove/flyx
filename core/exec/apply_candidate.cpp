@@ -494,7 +494,10 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
             const uint64_t fence =
                 is_settle ? 0 : std::max(req.reservation.return_bytes, confirm_need->return_fence);
             if (is_settle) pre_shrink_need = inc;
-            peak_device_need = sat_add(inc, fence);
+            // A borrow's wide plan is freed before its experts come back: its fence coexists with the upload and the
+            // session growth, not with the borrowed workspace (the memory table's own rule, fence_coexisting_peak).
+            const uint64_t fence_base = q.borrow_target.has_value() ? pre_shrink_need : inc;
+            peak_device_need = std::max(inc, sat_add(fence_base, fence));
             if (!is_settle && q.borrow_target.has_value() && *confirm->device_free != UINT64_MAX) {
               post_shrink_avail = sat_add(*confirm->device_free, q.download_bytes.value_or(0));
             }

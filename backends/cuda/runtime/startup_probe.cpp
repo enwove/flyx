@@ -447,6 +447,8 @@ int backend_abilities(flyx_bmodel* m, flyx_backend_abilities* out) try {
       out->routed_expert.can_move_at_runtime = 1;
       out->routed_expert.move_granularity = FLYX_PLACEMENT_EXPERT_PAGE;
       out->routed_expert_page_bytes = vmm_granularity();
+      out->per_layer_expert_counts = 1;  // set_expert_residency_layers: each layer's own count
+      out->whole_layer_experts_fixed = 1;  // ... and it refuses a layer the load kept resident (runner.cpp)
     }
   }
   report_prefill_widths(m, *out);

@@ -518,7 +518,8 @@ PricedTime MoveCost::ms(const BakedState& from, const OffloadPlan& to, const Pla
     const TransferBound grow =
         time_->residency_change_ms(ResidencySeries::Direction::grow, double(reload_bytes));
     if (!grow.ok) {
-      out.missing = grow.missing;
+      out.missing = grow.missing + " [quoted move R0 E" + std::to_string(r0) + " -> E" + std::to_string(to_e) +
+                    ", width " + std::to_string(to.rows_per_pass) + ", evict " + std::to_string(evict_bytes) + " bytes]";
       return out;
     }
     ms += grow.ms;
@@ -616,7 +617,8 @@ PricedTime MoveCost::ms(const OffloadPlan& from, const BakedState& to, const Pla
     const TransferBound grow =
         time_->residency_change_ms(ResidencySeries::Direction::grow, double(reload_bytes));
     if (!grow.ok) {
-      out.missing = grow.missing;
+      out.missing = grow.missing + " [quoted return E" + std::to_string(from_e) + " -> E" + std::to_string(r_end) +
+                    ", width " + std::to_string(from.rows_per_pass) + ", evict " + std::to_string(evict_bytes) + " bytes]";
       return out;
     }
     ms += grow.ms;

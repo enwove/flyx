@@ -328,6 +328,78 @@ void test_ceil_oscillation_2_vs_3() {
   }
 }
 
+// A plan with its own row buffers allocates them when it runs: where the device room read now cannot hold them, the pick
+// takes the plan on the shared buffers (the 4K request after a 32K one on the 5070 Ti: 322 MiB asked, 255 MiB left).
+void test_own_row_limit_refuses_what_the_room_no_longer_holds() {
+  BakedState baked;
+  baked.residency = {{true, 0, 128}};
+  baked.layer_static = {{0, 0, 1024.0}};
+  baked.shared_row_buffers = 2;
+  OffloadPlan narrow = make_plan(0, 2);
+  OffloadPlan wide = make_plan(0, 3);
+  wide.own_row_buffers = true;
+  baked.cached_graph_plans = {narrow, wide};
+
+  SpeedTable st;
+  add_fixed_costs(st);
+  interfaces::LayerDims dims;
+  dims.hidden = 64;
+  add_linear_gpu_series(st, "k_w2", dims, BatchKind::single, 0.0, 1.0, 1000.0, 2.0);
+  add_linear_gpu_series(st, "k_w3", dims, BatchKind::single, 0.0, 1.0, 1000.0, 3.0);
+  LayerWorkFn lw_fn = [dims](int layer, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+    interfaces::LayerWork lw;
+    lw.layer_index = layer;
+    interfaces::WorkStage s;
+    s.stage_id = "op";
+    s.device = interfaces::WorkStage::Device::gpu;
+    s.precision = FLYX_DT_BF16;
+    s.kernel = (in.shape.rows_per_pass == 2) ? "k_w2" : "k_w3";
+    s.flops = 10.0;
+    s.dims = dims;
+    lw.stages.push_back(s);
+    lw.valid = true;
+    return lw;
+  };
+  PassPricer pricer(baked, st, BatchKind::single, lw_fn);
+  MoveCost moves(pricer.time_source());
+  PlanDomain dom;
+  dom.kind = BatchKind::single;
+  dom.rows_max = 60;
+  dom.ctx_max = 128;
+  const std::vector<OffloadPlan> plans = {narrow, wide};
+  std::string missing;
+  auto prices = PlanPrices::build(dom, plans, pricer, moves, choose, &missing, "own-row-limit");
+  check(prices.has_value(), "own row limit: builds (" + missing + ")");
+  if (!prices) return;
+
+  SplitInput si;
+  si.rules = baked.split_rules;
+  PickScratch open_room;
+  prices->init_scratch(open_room);
+  const PickedPlan wide_pick = pick_offload_plan(*prices, make_single_key(3), si, open_room);
+  check(wide_pick.plan != nullptr && wide_pick.plan->rows_per_pass == 3 && wide_pick.plan->own_row_buffers,
+        "own row limit: with the room it was quoted for, 3 rows run in one pass on their own buffers");
+
+  PickScratch short_room;
+  prices->init_scratch(short_room);
+  short_room.own_row_limit = 2;
+  const PickedPlan narrow_pick = pick_offload_plan(*prices, make_single_key(3), si, short_room);
+  check(narrow_pick.plan != nullptr && narrow_pick.plan->rows_per_pass == 2 && !narrow_pick.plan->own_row_buffers,
+        "own row limit: a room that holds 2 rows of buffers takes the shared-buffer plan");
+  bool refused_named = false;
+  for (const auto& ev : short_room.evaluated)
+    if (ev.plan && ev.plan->own_row_buffers && !ev.ok && ev.missing.find("do not fit the device room now") != std::string::npos)
+      refused_named = true;
+  check(refused_named, "own row limit: the wide plan is refused naming the room, not priced");
+
+  PickScratch exact_room;
+  prices->init_scratch(exact_room);
+  exact_room.own_row_limit = 3;
+  const PickedPlan exact_pick = pick_offload_plan(*prices, make_single_key(3), si, exact_room);
+  check(exact_pick.plan != nullptr && exact_pick.plan->own_row_buffers,
+        "own row limit: a room that holds exactly 3 rows of buffers keeps the wide plan");
+}
+
 // Case 6: Interior third critical path (lines 2-p, 1.4, and p on [0, 2] and scaled [0, 200]).
 // Case 8: Tied witnesses at endpoints.
 void test_interior_third_critical_path_and_tied_witnesses() {
@@ -1799,6 +1871,7 @@ void test_item3_item6_mixed_storage_and_pass_layers() {
 
 int main() {
   test_ceil_oscillation_2_vs_3();
+  test_own_row_limit_refuses_what_the_room_no_longer_holds();
   test_interior_third_critical_path_and_tied_witnesses();
   test_fixed_path_nonlinear_leaf();
   test_context_boundary_tail31_and_charged_moves();

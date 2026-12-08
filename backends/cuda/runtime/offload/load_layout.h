@@ -5,6 +5,7 @@
 #include <string>
 #include <utility>
 
+#include "backends/cuda/runtime/offload/exact_expert_split.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/offload/layer_ring.h"
 #include "backends/cuda/runtime/offload/expert_order.h"
@@ -14,22 +15,6 @@ namespace flyx::cuda {
 // projections first): each layer's cold experts at `gpu_experts` a layer.  The load sizes each layer's pages by it
 // (plan_offload), and a residency change at quiescence moves the pages to it (ExpertAddressSpace::set_resident).
 std::vector<int> mapped_cold_split(int experts, int routed, size_t layers, int gpu_experts);
-// Complete resident slots of a mapped MoE layer at `hot` requested experts out of `experts`, anchored to the layer's
-// widest expert plane (`max_stride`): the whole experts that fit in floor(hot * max_stride / granule) device pages.
-// Every plane of the layer then takes enough device pages (ceil(slots * stride / granule)) to keep those exact `slots`
-// experts resident across gate, up, down, and scale planes together.
-inline size_t mapped_layer_resident_slots(size_t max_stride, size_t experts, size_t hot, size_t granule) {
-  if (!hot || !max_stride || !granule) return 0;
-  if (hot >= experts) return experts;
-  const size_t pages = size_mul(hot, max_stride) / granule;
-  return std::min(experts, size_mul(pages, granule) / max_stride);
-}
-inline size_t mapped_plane_device_pages(size_t total_pages, size_t stride, size_t experts, size_t resident_slots,
-                                        size_t granule) {
-  if (!resident_slots || !stride || !granule) return 0;
-  if (resident_slots >= experts) return total_pages;
-  return std::min(total_pages, size_add(size_mul(resident_slots, stride), granule - 1) / granule);
-}
 // Whether the CPU path's kernels compute the layer's cold experts: a stored gate|up, or gate and up run apart, of SiTU
 // or SwiGLU with no expert bias, the experts taking their format's inputs or 8-bit ones (the GPU's kernels take any
 // layer); cpu_refusal: what of these the layer lacks ("gate and up stacked at load", "the clamped SwiGLU", "expert

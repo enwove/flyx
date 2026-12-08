@@ -21,6 +21,16 @@
 
 namespace flyx::plan {
 
+// The count a layer can hold of the `count` a uniform plan names: all of its `experts` when the count reaches them,
+// else the largest multiple of the layer's `quantum` (experts per move unit) not above it. Layers of different expert
+// shapes end a unit on different counts, so one count for every layer means each layer's own below it.
+inline int expert_count_on_unit(int count, int experts, int quantum) {
+  if (experts <= 0) return 0;
+  if (count >= experts) return experts;
+  const int q = quantum > 1 ? quantum : 1;
+  return count <= 0 ? 0 : count / q * q;
+}
+
 // Per-layer memory description in PlanFacts (transformer layers, embed, head).
 struct PlanLayerMemory {
   interfaces::LayerKind kind = interfaces::LayerKind::transformer;
@@ -35,6 +45,7 @@ struct PlanLayerMemory {
   int top_k = 0;
   uint64_t one_expert_bytes = 0;
   int expert_move_granularity = 1;    // experts per move unit (>= 1)
+  bool experts_movable = true;        // false: the load kept every expert on the device and mapped none (no count can change)
   bool expert_has_host_copy = true;
   HostMemoryClass expert_host_class = HostMemoryClass::pinned;
   bool expert_on_disk = false;
@@ -69,6 +80,10 @@ struct PlanMemoryFacts {
   int committed_sessions = 1;
   int kv_chunk_positions = 64;
   int decode_draft_cap_rows = 1;
+  // > 0: the widest pass the layout must leave room for beside decode's (a load asked for a pass width, or a startup
+  // probe of wide passes): decode_layout reserves that width's workspace, so the experts it ranks out are the ones
+  // that least cost decode, layer by layer.
+  int reserve_pass_rows = 0;
   std::vector<PlanLayerMemory> layers;
   std::vector<WorkspaceSize> workspaces;
   std::vector<LayerStatic> layer_static;
@@ -155,6 +170,11 @@ struct PlanFacts {
   LayerWorkFn layer_work;
   LayerWorkBranchPointsFn branch_points;
   std::optional<LayerWorkBranchPointsFn> branch_points_opt;
+
+  // Where a transfer's time was never measured (a first startup, before its transfer scopes ran), price every byte the
+  // same: items then rank by how often a round reads them alone, which the rate does not change while time grows
+  // with bytes.  False: an unmeasured transfer refuses the layout (the default, whose ranking is by measured time).
+  bool price_unmeasured_transfers_by_bytes = false;
 
   // Optional forced-layout hooks (0 / -1 = normal solver).
   int forced_width = 0;

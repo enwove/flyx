@@ -312,6 +312,10 @@ struct MemoryNeeded {
     // + return fence) from already-loaded stays (zero incremental delta + return fence)
     // and post-open transitions (incremental upload + new workspace + session growth
     // + return fence).
+    // Whether a move out of the open model's layout into this candidate fits `room` device bytes: the move-time peaks
+    // admission enforces (upload + session growth, then that + the new workspace after the bytes a loan's shrink gives
+    // back). A pre-open candidate or a stay moves nothing and fits.
+    bool fits_room_for_move(uint64_t room, std::string* refuse_reason = nullptr) const;
     bool fits_vram(uint64_t free_vram, std::optional<uint64_t> return_fence_override = std::nullopt,
                    std::optional<int> override_sessions = std::nullopt,
                    std::string* refuse_reason = nullptr) const;
@@ -525,6 +529,9 @@ class MemoryTable {
   struct ObservedCandidateSizing {
     QuoteRequest request;
     std::optional<MainModelMemory> main_model_memory;
+    // Why main_model_memory is absent (the backend estimate refused this placement, or its dense cells could not be
+    // priced): the load refusal names it instead of only saying a quote is missing.
+    std::string main_model_memory_missing;
     std::optional<std::vector<MemoryEntry>> dense_host_cells;
     std::optional<uint64_t> dense_pinned_staging_bytes;
     std::optional<flyx_seq_size> seq_size;

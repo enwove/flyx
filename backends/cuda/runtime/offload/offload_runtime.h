@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdio>
+#include <map>
 #include <memory>
 #include <shared_mutex>
 #include <cuda_runtime_api.h>
@@ -38,6 +39,9 @@ class OffloadRuntime {
   // set_expert_residency (ABI 62): 1 refused (a request open), 2 never for this load (no mapped experts), 0 moved
   // (experts -1: would move, nothing moved).
   int set_expert_residency(flyx_bmodel* m, int experts, flyx_residency_cost* out);
+  // ABI 91: each mapped layer (its weights' key) takes its own count; 2 where no experts are mapped.
+  int set_expert_residency_layers(flyx_bmodel* m, const std::map<std::pair<int, int>, int>& layer_hot,
+                                  flyx_residency_cost* out);
   // A failure in the host side of sequence's round visits (expert_cpu_driver, cold_driver.h) since the last call:
   // thrown here, once.
   void take_cold_error(const flyx_seq* sequence);

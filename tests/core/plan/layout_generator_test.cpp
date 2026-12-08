@@ -1052,6 +1052,117 @@ void test_decode_layout_keeps_eligible_dense_prefix() {
         "a high-ranked later layer stays eligible after its lower-ranked predecessor fits");
 }
 
+// A looped model reads one expert table at several layers, and a mapped split holds experts in whole pages: the
+// ranking moves each table in its granularity and every layer reading it gets the same count, and the pass width a
+// load reserves comes out of what is left.
+void test_decode_layout_shares_expert_tables_and_reserves_pass_width() {
+  constexpr uint64_t kMB = 1ull << 20;
+  PlanFacts facts;
+  facts.abilities.per_layer_expert_counts_at_load = true;
+  facts.memory.layers.resize(4);
+  for (int l = 0; l < 4; ++l) {
+    auto& lm = facts.memory.layers[size_t(l)];
+    lm.experts = 8;
+    lm.top_k = 2;
+    lm.one_expert_bytes = 10 * kMB;
+    lm.expert_move_granularity = 4;
+    if (l >= 2) lm.shared_residency_layer = l - 2;  // layers 2 and 3 read the tables of layers 0 and 1
+  }
+  facts.memory.workspaces = {{1, interfaces::PrefillOrder::pass_by_pass, 0},
+                             {4096, interfaces::PrefillOrder::pass_by_pass, 100 * kMB}};
+  facts.memory.vram_budget_bytes = 130 * kMB;  // three 40 MB chunks of the two tables, with 10 MB to spare
+  setup_pcie_and_fixed_costs(facts.speed_table, 100.0 * kMB, 0.0);
+
+  DecodeLayoutReport report;
+  auto layers = decode_layout(facts, &report);
+  check(report.ok && layers.size() == 4, "shared expert tables: the layout is found: " + report.refusal_reason);
+  int owners = 0;
+  for (int l = 0; l < 4; ++l) {
+    check(layers[size_t(l)].resident_experts % 4 == 0, "expert counts follow the granularity");
+    if (l < 2) owners += layers[size_t(l)].resident_experts;
+  }
+  check(layers[2].resident_experts == layers[0].resident_experts &&
+            layers[3].resident_experts == layers[1].resident_experts,
+        "layers reading one expert table hold the same count");
+  check(owners == 12, "the room holds three chunks of the two tables (shared layers cost nothing more): " +
+                          std::to_string(owners));
+
+  facts.memory.reserve_pass_rows = 4096;
+  report = {};
+  layers = decode_layout(facts, &report);
+  check(!report.ok || layers[0].resident_experts + layers[1].resident_experts == 0,
+        "reserving a 4096-row pass leaves no room for the 130 MB tables' chunks beside its 100 MB workspace");
+  facts.memory.vram_budget_bytes = 150 * kMB;  // 100 MB workspace, one 40 MB chunk, 10 MB spare
+  layers = decode_layout(facts, &report);
+  check(report.ok && layers[0].resident_experts + layers[1].resident_experts == 4,
+        "with the 4096-row workspace reserved one chunk fits");
+}
+
+// Before a first startup has measured its transfers the chooser refuses; asked to price every byte the same it ranks by
+// how often a round reads an item, which the rate does not change, and each layer keeps its own count.
+void test_decode_layout_ranks_unmeasured_transfers_by_bytes() {
+  constexpr uint64_t kMB = 1ull << 20;
+  PlanFacts facts;
+  facts.abilities.per_layer_expert_counts_at_load = true;
+  facts.memory.layers.resize(2);
+  for (int l = 0; l < 2; ++l) {
+    auto& lm = facts.memory.layers[size_t(l)];
+    lm.experts = 8;
+    lm.top_k = 2;
+    lm.one_expert_bytes = 10 * kMB;
+    lm.expert_move_granularity = 4;
+  }
+  facts.memory.vram_budget_bytes = 100 * kMB;  // 2.5 chunks of 40 MB
+  DecodeLayoutReport report;
+  decode_layout(facts, &report);
+  check(!report.ok && !report.missing_scope.empty(), "an unmeasured transfer refuses the layout");
+  facts.price_unmeasured_transfers_by_bytes = true;
+  report = {};
+  const auto layers = decode_layout(facts, &report);
+  check(report.ok && layers.size() == 2, "priced by bytes the layout is found: " + report.refusal_reason);
+  check(layers[0].resident_experts % 4 == 0 && layers[1].resident_experts % 4 == 0,
+        "each layer's count follows the granularity");
+  check(layers[0].resident_experts + layers[1].resident_experts == 8, "two chunks of 40 MB fit in 100 MB");
+}
+
+
+// A layer the load kept whole holds all its experts whatever the room says (no count of it can change after the load);
+// the layers that can move share what is left, in the units of their own shape.
+void test_decode_layout_keeps_unmovable_layers_resident() {
+  constexpr uint64_t kMB = 1ull << 20;
+  PlanFacts facts;
+  facts.abilities.per_layer_expert_counts_at_load = true;
+  facts.memory.layers.resize(3);
+  for (int l = 0; l < 3; ++l) {
+    auto& lm = facts.memory.layers[size_t(l)];
+    lm.experts = 8;
+    lm.top_k = 2;
+    lm.one_expert_bytes = 10 * kMB;
+    lm.expert_move_granularity = 4;
+  }
+  facts.memory.layers[0].experts_movable = false;  // kept whole by the load: 80 MB that no count of it changes
+  facts.memory.vram_budget_bytes = 160 * kMB;      // the whole layer, then two chunks of 40 MB
+  setup_pcie_and_fixed_costs(facts.speed_table, 100.0 * kMB, 0.0);
+  DecodeLayoutReport report;
+  const auto layers = decode_layout(facts, &report);
+  check(report.ok && layers.size() == 3, "an unmovable layer: the layout is found: " + report.refusal_reason);
+  check(layers[0].resident_experts == 8, "the layer the load kept whole keeps all its experts");
+  check(layers[1].resident_experts % 4 == 0 && layers[2].resident_experts % 4 == 0,
+        "the other layers follow their granularity");
+  check(layers[1].resident_experts + layers[2].resident_experts == 8, "what the whole layer leaves holds two chunks");
+}
+
+void test_expert_count_on_unit() {
+  check(expert_count_on_unit(0, 128, 64) == 0, "no experts stay none");
+  check(expert_count_on_unit(32, 128, 64) == 0, "a count below a unit of the layer's shape is none of them");
+  check(expert_count_on_unit(32, 128, 32) == 32, "a count on the layer's unit stays");
+  check(expert_count_on_unit(100, 128, 64) == 64, "a count between units is the unit below");
+  check(expert_count_on_unit(128, 128, 64) == 128 && expert_count_on_unit(200, 128, 64) == 128,
+        "a count reaching the experts holds all of them");
+  check(expert_count_on_unit(5, 0, 4) == 0, "a layer without routed experts holds none");
+  check(expert_count_on_unit(5, 8, 1) == 5, "a unit of one keeps the count");
+}
+
 }  // namespace
 
 // An embed/head read in place from host memory never passes through the weight ring. Optimal must not reserve the
@@ -1230,6 +1341,10 @@ int main() {
   test_optimal_vs_executable_gap_and_trace();
   test_qwen38_64_layer_walkthrough();
   test_decode_layout_keeps_eligible_dense_prefix();
+  test_decode_layout_shares_expert_tables_and_reserves_pass_width();
+  test_decode_layout_ranks_unmeasured_transfers_by_bytes();
+  test_decode_layout_keeps_unmovable_layers_resident();
+  test_expert_count_on_unit();
   test_optimal_from_executable_is_marked();
   test_optimal_keeps_what_executable_keeps_beside_direct_access_embed();
   return flyx::test::finish("layout_generator");

@@ -289,12 +289,23 @@ struct StartupProbeOps {
 // (startup_measure_pcie, startup_measure_event_overhead, startup_measure_graph_capture,
 // startup_measure_cpu_moe, startup_measure_stages, set_expert_residency). Refuses
 // explicitly if unavailable (never fabricates).
+// The load's experts layer by layer (an exact load places each layer apart): the residency probes give up whole layers'
+// experts, a layer or more at a time, and return them. Empty: one count for every layer (experts_home).
+struct ResidencyHomeLayers {
+  std::vector<int> counts;   // each layer's count at the load
+  std::vector<int> experts;  // each layer's expert count (0: none)
+  std::vector<int> group;    // layers sharing one expert table (a looped model's visits) share a group >= 0; -1: alone
+  std::vector<uint64_t> unit_bytes;  // device bytes of one move unit of each layer (empty: not told)
+  std::vector<int> quantum;  // experts per move unit of each layer (empty: no unit smaller than a layer is probed)
+  std::function<int(const std::vector<int>&, flyx_residency_cost*)> apply;  // the backend's per-layer change
+};
+
 StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx_bmodel* bm_for_residency = nullptr,
                                                int experts_home = -1,
                                                const flyx_model_desc* probe_model_desc = nullptr,
                                                const flyx_open_options* probe_open_opts = nullptr,
                                                std::function<int(const plan::KernelScope&)> find_rep_block = nullptr,
-                                               int probe_max_ctx = 0);
+                                               int probe_max_ctx = 0, ResidencyHomeLayers home_layers = {});
 
 // Persisted fill-as-run (round_width, accepted_tokens) distribution for
 // Section 9 load residency, keyed by GPU + driver + build + model + drafter.

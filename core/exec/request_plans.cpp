@@ -1955,6 +1955,27 @@ bool decode_observed_cold_path(int abi_cold, interfaces::ColdExpertPath* out) {
   return false;
 }
 
+// Whether two layer lists keep different expert counts on some layer.
+bool resident_counts_differ(const std::vector<plan::LayerResidency>& a, const std::vector<plan::LayerResidency>& b) {
+  if (a.size() != b.size()) return true;
+  for (size_t l = 0; l < a.size(); ++l)
+    if (a[l].resident_experts != b[l].resident_experts) return true;
+  return false;
+}
+// Whether the layers that have routed experts keep different counts of them: the one-count model of the weights
+// (plan_verify_residency) then does not describe the split, and the per-layer check (opened_expert_split) does.
+bool counts_differ_between_layers(const std::vector<plan::LayerResidency>& layers,
+                                  const std::vector<Engine::NewPlannerLayerMeta>& meta) {
+  int first = -1;
+  for (size_t l = 0; l < layers.size() && l < meta.size(); ++l) {
+    if (meta[l].n_experts <= 0) continue;
+    const int c = std::min(layers[l].resident_experts, meta[l].n_experts);
+    if (first < 0) first = c;
+    else if (c != first) return true;
+  }
+  return false;
+}
+
 struct ObservedP7State {
   plan::ChosenCandidate candidate;
   int gpu_layers = 0;
@@ -1986,6 +2007,12 @@ std::optional<ObservedP7State> read_observed_p7_candidate(
       std::vector<int32_t> split(expected_layers_res.size(), 0);
       if (api->opened_expert_split(bm, split.data(), uint32_t(split.size())) != 0) return std::nullopt;
       obs_experts = *std::max_element(split.begin(), split.end());
+      // Layers each holding what the plan named are the plan: its one count names them (a layer an exact load kept
+      // whole holds more than the others, so the most any holds is not it).
+      bool as_named = true;
+      for (size_t l = 0; as_named && l < split.size(); ++l)
+        as_named = split[l] == expected_layers_res[l].resident_experts;
+      if (as_named && fallback_experts <= obs_experts) obs_experts = fallback_experts;
     }
     if (observed_backend_epoch_out && op.placement_epoch > last_backend_epoch) {
       *observed_backend_epoch_out = op.placement_epoch;
@@ -2040,7 +2067,8 @@ bool observed_candidate_matches(const ObservedP7State& obs, int expected_layers,
 
 plan::MemoryTable::ObservedCandidateSizing Engine::new_planner_observe_post_open_sizing(
     const plan::QuoteRequest& q, const plan::MemoryTable::SizingInputs& inputs,
-    std::optional<int> prior_layers, std::optional<int> prior_experts, uint64_t prior_ws) const {
+    std::optional<int> prior_layers, std::optional<int> prior_experts, uint64_t prior_ws,
+    bool temporary_row_buffers) const {
   plan::MemoryTable::ObservedCandidateSizing obs_c;
   obs_c.request = q;
 
@@ -2093,8 +2121,13 @@ plan::MemoryTable::ObservedCandidateSizing Engine::new_planner_observe_post_open
       if (new_planner_.exact_load && api_->estimate_load_layout) {
         const flyx_open_layout_options exact{oo, counts.data(), uint32_t(counts.size())};
         flyx_dense_stream_estimate dse{};
+        // An open model's own pins are in the process's pinned budget the room is read from (what is left of it): a layout
+        // of this same model is sized against that room plus the pins the model holds, which the backend counts when it
+        // is not given the room. Only a model not yet open (pre-open quotes) is sized against the room it is given.
+        const bool model_is_open = bm_ != nullptr && !rq.pre_open;
         const int rc =
-            new_planner_.pinned_load && inputs.free_pinned_ram_bytes && api_->estimate_load_layout_with_pinned_room
+            new_planner_.pinned_load && inputs.free_pinned_ram_bytes && api_->estimate_load_layout_with_pinned_room &&
+                    !model_is_open
                 ? api_->estimate_load_layout_with_pinned_room(
                       &model_->desc(), &exact, free_vram, total_vram, *inputs.free_pinned_ram_bytes, &est, &dse)
                 : api_->estimate_load_layout(&model_->desc(), &exact, free_vram, total_vram, &est, &dse);
@@ -2174,10 +2207,12 @@ plan::MemoryTable::ObservedCandidateSizing Engine::new_planner_observe_post_open
   if (dst_ws.has_value()) {
     if (prior_ws == UINT64_MAX) {
       obs_c.workspace_quote = uint64_t{0};
-    } else if (q.borrow_target.has_value() || q.rows_per_pass > prefill_chunk_) {
+    } else if ((q.borrow_target.has_value() && (temporary_row_buffers || q.rows_per_pass > prefill_chunk_)) ||
+               q.rows_per_pass > prefill_chunk_) {
       // Section 3 loan or wider stay with own_row_buffers (temporary=1):
       // temporary wide row buffers coexist with the shared workspace until freed,
-      // so bill the full temporary workspace.
+      // so bill the full temporary workspace. A loan that only drops experts, in passes no wider than the shared
+      // workspace and with no row buffers of its own, allocates no workspace.
       obs_c.workspace_quote = *dst_ws;
     } else if (q.rows_per_pass == prefill_chunk_) {
       obs_c.workspace_quote = uint64_t{0};
@@ -2194,6 +2229,7 @@ plan::MemoryTable::ObservedCandidateSizing Engine::new_planner_observe_post_open
   std::optional<plan::MemoryTable::MainModelMemory> src_main;
   std::optional<flyx_seq_size> src_seq;
   std::optional<uint64_t> src_ws;
+  bool same_weights_placed = false;
   if (!q.pre_open && q.current_candidate_id.has_value()) {
     plan::QuoteRequest prior_rq = q;
     if (q.source_layout.has_value()) prior_rq.layout = *q.source_layout;
@@ -2203,7 +2239,8 @@ plan::MemoryTable::ObservedCandidateSizing Engine::new_planner_observe_post_open
     prior_rq.current_candidate_id = std::nullopt;
     prior_rq.source_layout = std::nullopt;
     prior_rq.layer_residency = new_planner_.layer_residency;
-    if (prior_experts.has_value()) {
+    // An exact load's layers hold their own counts (the one scalar names only the most any of them keeps).
+    if (prior_experts.has_value() && !new_planner_.exact_load) {
       for (size_t l = 0; l < prior_rq.layer_residency.size(); ++l) {
         if (l < new_planner_.layer_meta.size() && new_planner_.layer_meta[l].n_experts > 0) {
           prior_rq.layer_residency[l].resident_experts =
@@ -2235,14 +2272,23 @@ plan::MemoryTable::ObservedCandidateSizing Engine::new_planner_observe_post_open
     observe_single(prior_rq, &src_main, &src_seq, &src_ws);
     obs_c.prior_main_model_memory = src_main;
     obs_c.prior_seq_size = src_seq;
+    // Two layouts that put the same experts and dense layers on the device differ in no weight that moves: what their
+    // estimates differ by (the row buffers' pieces, the arena's rounding) is not a move's bytes.
+    same_weights_placed = prior_rq.gpu_layers == q.gpu_layers &&
+                          prior_rq.layer_residency.size() == q.layer_residency.size() &&
+                          !q.layer_residency.empty();
+    for (size_t l = 0; same_weights_placed && l < q.layer_residency.size(); ++l) {
+      same_weights_placed = prior_rq.layer_residency[l].dense_on_device == q.layer_residency[l].dense_on_device &&
+                            prior_rq.layer_residency[l].resident_experts == q.layer_residency[l].resident_experts;
+    }
   }
 
   if (dst_main && src_main) {
     const uint64_t d_w = dst_main->device_bytes;
     const uint64_t s_w = src_main->device_bytes;
     obs_c.move_bytes = std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{
-        s_w > d_w ? s_w - d_w : uint64_t{0},
-        d_w > s_w ? d_w - s_w : uint64_t{0}};
+        !same_weights_placed && s_w > d_w ? s_w - d_w : uint64_t{0},
+        !same_weights_placed && d_w > s_w ? d_w - s_w : uint64_t{0}};
   } else if (dst_main) {
     obs_c.move_bytes = std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{uint64_t{0}, uint64_t{0}};
   }
@@ -2305,7 +2351,7 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
     if (picked.outward_quote) picked_outward_quote = *picked.outward_quote;
     out.picked_plan = *picked.plan;
 
-    const int picked_exp = plan::plan_min_resident_experts(*table_picked_plan);
+    const int picked_exp = plan::plan_max_resident_experts(*table_picked_plan);
     const auto picked_cold = plan::plan_cold_path(*table_picked_plan);
     if (target.gpu_experts_per_layer >= 0 && target.gpu_experts_per_layer != picked_exp) {
       return reject("conflicting target override: gpu_experts_per_layer=" +
@@ -2382,7 +2428,7 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
   const int tgt_experts =
       target.gpu_experts_per_layer >= 0
           ? target.gpu_experts_per_layer
-          : (table_picked_plan ? plan::plan_min_resident_experts(*table_picked_plan) : cur_experts);
+          : (table_picked_plan ? plan::plan_max_resident_experts(*table_picked_plan) : cur_experts);
   const int tgt_rows = target.rows_per_pass > 0
                            ? target.rows_per_pass
                            : (table_picked_plan ? table_picked_plan->rows_per_pass : cur_rows);
@@ -2398,14 +2444,37 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
 
   std::vector<plan::LayerResidency> tgt_layer_res =
       !target.layer_residency.empty() ? target.layer_residency : new_planner_.layer_residency;
-  if (target.layer_residency.empty() && !tgt_layer_res.empty()) {
+  // A picked plan whose experts differ between layers names each layer's own count; otherwise the one count says it.
+  bool tgt_names_each_layer = !target.layer_residency.empty();
+  if (target.layer_residency.empty() && table_picked_plan) {
+    if (auto per_layer = new_planner_residency_of_plan(*table_picked_plan); !per_layer.empty()) {
+      tgt_layer_res = std::move(per_layer);
+      tgt_names_each_layer = true;
+    }
+  }
+  const bool layout_is_live =
+      same_p7_kv_layout(dest_layout, dest_dev_pos, dest_copy_host, live_session_layout, live_session_dev_pos,
+                        live_session_copy_host) &&
+      same_p7_kv_layout(dest_layout, dest_dev_pos, dest_copy_host, new_planner_.current_layout,
+                        new_planner_.kv_dev_pos, new_planner_.kv_copy_host);
+  if (!tgt_names_each_layer && !tgt_layer_res.empty()) {
     for (int l = 0; l < int(tgt_layer_res.size()); ++l) {
       tgt_layer_res[size_t(l)].dense_on_device = (l < tgt_layers);
       if (l < int(new_planner_.layer_meta.size()) && new_planner_.layer_meta[size_t(l)].n_experts > 0) {
-        tgt_layer_res[size_t(l)].resident_experts =
-            std::clamp(tgt_experts, 0, new_planner_.layer_meta[size_t(l)].n_experts);
+        // A layer an exact load kept whole is mapped to none: its experts stay.
+        const int n = new_planner_.layer_meta[size_t(l)].n_experts;
+        if (!new_planner_layer_experts_fixed(size_t(l))) {
+          // A loan only gives experts up: a layer that holds fewer than the target keeps what it holds.
+          const int unit = plan::expert_count_on_unit(tgt_experts, n, new_planner_.layer_meta[size_t(l)].expert_quantum);
+          tgt_layer_res[size_t(l)].resident_experts =
+              target.borrow_target.has_value()
+                  ? std::min(new_planner_.layer_residency[size_t(l)].resident_experts, unit)
+                  : unit;
+        }
       }
-      tgt_layer_res[size_t(l)].kv_device_positions = dest_layout.device_positions;
+      // Each layer keeps the positions its cache has on the device (the layout's per-cache arrays name them, its scalar
+      // is their least) unless the destination layout is another one.
+      if (!layout_is_live) tgt_layer_res[size_t(l)].kv_device_positions = dest_layout.device_positions;
     }
   }
 
@@ -2451,7 +2520,14 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
     if (!target.move_requested) {
       return reject("loan outward move requires move_requested=true");
     }
-    if (tgt_experts > cur_experts) {
+    // Layer by layer where the open model's layers hold their own counts (one scalar names only the most any keeps).
+    bool grows = tgt_experts > cur_experts;
+    if (new_planner_.exact_load && tgt_layer_res.size() == new_planner_.layer_residency.size()) {
+      grows = false;
+      for (size_t l = 0; l < tgt_layer_res.size(); ++l)
+        grows = grows || tgt_layer_res[l].resident_experts > new_planner_.layer_residency[l].resident_experts;
+    }
+    if (grows) {
       return reject("loan outward move cannot grow experts above current residency");
     }
   }
@@ -2506,23 +2582,34 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
   qr.pre_open = false;
   qr.return_bytes = eff_return_bytes;
 
-  const auto snap_before = new_planner_live_available(new_planner_.has_device_budget);
-  if (!snap_before) return reject("live resource snapshot unavailable before replace");
-  {
-    plan::MemoryTable::ObservedSizing obs;
-    obs.candidates.push_back(
-        new_planner_observe_post_open_sizing(qr, snap_before->sizing_inputs(), cur_layers, cur_experts, cur_ws));
-    new_planner_.table->set_observed_sizing(std::move(obs));
-  }
+  // The quote is made against the room read just before it.  Where the room read after it is smaller (the operating
+  // system's memory moves between reads), the quote is made again against the smaller room, a few times, and refused
+  // after that: a quote never stands on room the machine no longer has.
+  constexpr int kQuoteAttempts = 4;
   std::string quote_err;
-  const auto snap_after = new_planner_live_available(new_planner_.has_device_budget);
-  const auto quoted = new_planner_.table->memory_needed(qr, snap_before, &quote_err, snap_after ? &snap_after : nullptr);
+  decltype(new_planner_live_available(false)) snap_before;
+  decltype(new_planner_.table->memory_needed(qr, snap_before, &quote_err, nullptr)) quoted;
+  for (int attempt = 0; attempt < kQuoteAttempts; ++attempt) {
+    snap_before = new_planner_live_available(new_planner_.has_device_budget);
+    if (!snap_before) return reject("live resource snapshot unavailable before replace");
+    {
+      plan::MemoryTable::ObservedSizing obs;
+      obs.candidates.push_back(
+          new_planner_observe_post_open_sizing(qr, snap_before->sizing_inputs(), cur_layers, cur_experts, cur_ws, tgt_own_row_buffers));
+      new_planner_.table->set_observed_sizing(std::move(obs));
+    }
+    quote_err.clear();
+    const auto snap_after = new_planner_live_available(new_planner_.has_device_budget);
+    quoted = new_planner_.table->memory_needed(qr, snap_before, &quote_err, snap_after ? &snap_after : nullptr);
+    if (quoted && !quoted->candidates.empty()) break;
+    if (quote_err.find("epoch advanced, re-quote required") == std::string::npos) break;
+  }
   if (!quoted || quoted->candidates.empty()) {
     return reject(quote_err.empty() ? "memory_needed refused replacement quote" : quote_err);
   }
   const plan::MemoryNeeded::CandidateQuote q = quoted->candidates.front();
   if (table_picked_plan.has_value()) {
-    if (q.gpu_experts_per_layer != plan::plan_min_resident_experts(*table_picked_plan) ||
+    if (q.gpu_experts_per_layer != plan::plan_max_resident_experts(*table_picked_plan) ||
         q.rows_per_pass != table_picked_plan->rows_per_pass || q.order != table_picked_plan->order ||
         q.cold_path != plan::plan_cold_path(*table_picked_plan) ||
         (picked_outward_quote.valid() && q.candidate_id != picked_outward_quote.candidate_id)) {
@@ -2552,7 +2639,7 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
     if (chk_b) {
       chk_sizing = plan::MemoryTable::BoundSizing{
           chk_b->sizing_inputs(),
-          new_planner_observe_post_open_sizing(qr, chk_b->sizing_inputs(), cur_layers, cur_experts, cur_ws)};
+          new_planner_observe_post_open_sizing(qr, chk_b->sizing_inputs(), cur_layers, cur_experts, cur_ws, tgt_own_row_buffers)};
     }
     const auto chk_a = new_planner_live_available(new_planner_.has_device_budget);
     std::string chk_err;
@@ -2642,7 +2729,10 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
       if (why) *why = "memory() query failed during residency verification";
       return false;
     }
-    if (!plan_verify_residency(exp_cap, mi, ref_experts, ref_mi, why)) return false;
+    if (!counts_differ_between_layers(layers, new_planner_.layer_meta) &&
+        !counts_differ_between_layers(new_planner_.layer_residency, new_planner_.layer_meta) &&
+        !plan_verify_residency(exp_cap, mi, ref_experts, ref_mi, why))
+      return false;
     if (!new_planner_verify_expert_split(exp_cap, layers, why)) return false;
     if (out_mi) *out_mi = mi;
     return true;
@@ -2663,7 +2753,7 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
   plan::ApplyBackend backend;
   backend.memory_table = new_planner_.table.get();
   backend.observe_sizing = [&](const plan::QuoteRequest& rq, const plan::MemoryTable::SizingInputs& si) {
-    return new_planner_observe_post_open_sizing(rq, si, cur_layers, cur_experts, cur_ws);
+    return new_planner_observe_post_open_sizing(rq, si, cur_layers, cur_experts, cur_ws, tgt_own_row_buffers);
   };
   backend.barrier_held = [&]() -> bool {
     return !areq.another_request_open && backend_barrier_ok();
@@ -2753,9 +2843,10 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
         std::string rw;
         (void)set_pass_rows(cur_rows, &rw);
       }
-      if (moved_so_far != cur_experts && api_->set_expert_residency) {
+      if ((moved_so_far != cur_experts || resident_counts_differ(tgt_layer_res, new_planner_.layer_residency)) &&
+          api_->set_expert_residency) {
         flyx_residency_cost back{};
-        const int rrc = api_->set_expert_residency(bm_, cur_experts, &back);
+        const int rrc = new_planner_set_residency(cur_experts, new_planner_.layer_residency, &back);
         if (rrc != 0) {
           if (!effective_in_place && !s.seq()) {
             std::string ae;
@@ -2806,11 +2897,11 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
       if (!w_ok) return restore_after_failure(rw, active_experts, held_before, cur_experts);
     }
 
-    if (tgt_experts != cur_experts) {
+    if (tgt_experts != cur_experts || resident_counts_differ(tgt_layer_res, new_planner_.layer_residency)) {
       if (!api_->set_expert_residency)
         return restore_after_failure("backend lacks set_expert_residency", cur_experts, held_before, cur_experts);
       flyx_residency_cost cost{};
-      const int mrc = api_->set_expert_residency(bm_, tgt_experts, &cost);
+      const int mrc = new_planner_set_residency(tgt_experts, tgt_layer_res, &cost);
       move_residency_ms += cost.ms;
       moved_pages += cost.pages;
       if (mrc > 0) {
@@ -3233,7 +3324,9 @@ Engine::NewPlannerReplaceResult Engine::settle_replace_return(bool another_reque
     auto split_fn = [&](flyx_memory_info* out_mi) {
       flyx_memory_info mi{};
       if (api_->memory(bm_, &mi) != 0 ||
-          !plan_verify_residency(tgt_experts, mi, cur_experts, held_before) ||
+          (!counts_differ_between_layers(def.target_layer_residency, new_planner_.layer_meta) &&
+           !counts_differ_between_layers(new_planner_.layer_residency, new_planner_.layer_meta) &&
+           !plan_verify_residency(tgt_experts, mi, cur_experts, held_before)) ||
           !new_planner_verify_expert_split(tgt_experts, def.target_layer_residency, nullptr)) {
         return false;
       }
@@ -3305,10 +3398,10 @@ Engine::NewPlannerReplaceResult Engine::settle_replace_return(bool another_reque
       std::string rw;
       if (!set_pass_rows(tgt_rows, &rw)) return 1;
     }
-    if (tgt_experts != cur_experts) {
+    if (tgt_experts != cur_experts || resident_counts_differ(def.target_layer_residency, new_planner_.layer_residency)) {
       if (!api_->set_expert_residency) return -1;
       flyx_residency_cost rc_cost{};
-      const int rc = api_->set_expert_residency(bm_, tgt_experts, &rc_cost);
+      const int rc = new_planner_set_residency(tgt_experts, def.target_layer_residency, &rc_cost);
       if (rc == 1 || rc == 2) {
         if (prefill_chunk_ != cur_rows) {
           std::string rw;

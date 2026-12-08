@@ -711,7 +711,15 @@ class Engine {
     uint64_t kv_bytes_per_pos = 0;
     int kv_window = 0;
     int kv_token_budget = 0;
+    int expert_quantum = 1;  // experts per move unit the backend accepts for this layer's expert shape
   };
+  // The target layers' residency a plan names where its experts differ between layers (the current layers' dense and
+  // K/V placement kept); empty where they are the same on every layer (the uniform count says it all).
+  std::vector<plan::LayerResidency> new_planner_residency_of_plan(const plan::OffloadPlan& plan) const;
+  // Whether the plan puts any layer's dense weights or experts anywhere but where the open model has them now.
+  bool new_planner_plan_changes_residency(const plan::OffloadPlan& plan) const;
+  // The load kept this layer's experts wholly resident and the backend cannot change a layer it kept whole.
+  bool new_planner_layer_experts_fixed(size_t layer) const;
   struct NewPlannerReplaceRequest {
     int gpu_layers = -1;
     int gpu_experts_per_layer = -1;
@@ -1334,6 +1342,7 @@ class Engine {
     int max_experts = 0;
     bool has_device_budget = false;
     bool exact_load = false;
+    bool whole_layers_fixed = false;  // backend ability: a layer the load kept whole cannot give experts up
     bool pinned_load = false;
     int vdev_abi = 0;
     int vquant_abi = 0;
@@ -1369,6 +1378,11 @@ class Engine {
   std::optional<plan::MemoryTable::AvailableMemory> new_planner_live_available(bool has_device_budget) const;
   std::vector<int32_t> new_planner_layer_experts(int cap, const std::vector<plan::LayerResidency>& layers,
                                                    int max_experts, const std::vector<NewPlannerLayerMeta>& meta) const;
+  // Moves the residency to `layers`' own per-layer expert counts where they differ between layers and the backend takes
+  // them (flyx_backend_abilities::per_layer_expert_counts: set_expert_residency_layers); else to `uniform_experts` a
+  // layer (set_expert_residency).  Returns as set_expert_residency does.
+  int new_planner_set_residency(int uniform_experts, const std::vector<plan::LayerResidency>& layers,
+                                flyx_residency_cost* out) const;
   flyx_open_options new_planner_build_open_opts(int gpu_layers, int gpu_experts, int ctx,
                                                 interfaces::ColdExpertPath cold_path, interfaces::PrefillOrder order,
                                                 const plan::KvTiers& tiers, int vdev_abi, int vquant_abi, int dw_abi,
@@ -1378,7 +1392,8 @@ class Engine {
                                        std::string* why) const;
   plan::MemoryTable::ObservedCandidateSizing new_planner_observe_post_open_sizing(
       const plan::QuoteRequest& q, const plan::MemoryTable::SizingInputs& inputs,
-      std::optional<int> prior_layers, std::optional<int> prior_experts, uint64_t prior_ws) const;
+      std::optional<int> prior_layers, std::optional<int> prior_experts, uint64_t prior_ws,
+      bool temporary_row_buffers = false) const;
   void trace_plan_event(const std::string& json_line) const;
   static std::string trace_json_escape(const std::string& s);
   mutable std::mutex host_keep_mu_;

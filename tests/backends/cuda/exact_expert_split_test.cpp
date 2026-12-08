@@ -3,6 +3,7 @@
 #include "backends/cuda/runtime/offload/expert_order.h"
 
 #include <array>
+#include <string>
 
 #include "tests/common/check.h"
 
@@ -63,6 +64,60 @@ int main() {
     refused = true;
   }
   check(refused, "an out-of-range per-layer expert count refuses");
+
+  // A per-layer exact request lands on the quoted count or moves no page. Two expert shapes as in the Inkling file:
+  // an NVFP4 layer (2,654,208-byte widest plane) and a Q8_0 layer (5,570,560-byte), 128 experts, 2 MiB pages.
+  {
+    using flyx::cuda::exact_plane_device_pages;
+    using flyx::cuda::leading_resident_experts;
+    using flyx::cuda::mapped_layer_resident_slots;
+    using flyx::cuda::plane_wanted_pages;
+    constexpr size_t page = size_t(2) << 20, experts = 128;
+    struct Shape {
+      const char* name;
+      size_t widest, narrow;
+      size_t quantum;
+    };
+    for (const Shape shape : {Shape{"NVFP4", 2654208, 1327104, 64}, Shape{"Q8_0", 5570560, 2818048, 32}}) {
+      size_t quantum = 0;
+      for (size_t c = 1; c < experts && !quantum; ++c)
+        if (exact_mapped_expert_count(experts, c, shape.widest, page)) quantum = c;
+      check(quantum == shape.quantum, std::string(shape.name) + " layer: the smallest count ending on a page is " +
+                                          std::to_string(shape.quantum) + ", read from the layer's own strides");
+      const size_t total[2] = {(experts * shape.widest + page - 1) / page, (experts * shape.narrow + page - 1) / page};
+      const size_t strides[2] = {shape.widest, shape.narrow};
+      // The request's pages by the formula, plane by plane.
+      auto lands_on = [&](size_t want) {
+        size_t pages[2];
+        for (int i = 0; i < 2; ++i)
+          pages[i] = exact_plane_device_pages(total[i], strides[i], shape.widest, experts, want, page);
+        return leading_resident_experts(pages, strides, experts, page);
+      };
+      check(lands_on(shape.quantum) == shape.quantum && lands_on(2 * shape.quantum) == 2 * shape.quantum &&
+                lands_on(experts) == experts && lands_on(0) == 0,
+            std::string(shape.name) + " layer: aligned counts land on exactly the quoted experts");
+      check(lands_on(shape.quantum / 2) != shape.quantum / 2,
+            std::string(shape.name) + " layer: half a quantum lands elsewhere, so it is refused before a page moves");
+
+      // The drift of the 5070 Ti run: pages left where an earlier change stopped (26 experts' worth) while the split the
+      // pages were last set to names the full count. The formula's difference moves nothing and lands on 26; naming the
+      // pages outright lands on the quote.
+      const size_t quoted = 2 * shape.quantum;
+      size_t held[2], relative[2], exact[2];
+      for (int i = 0; i < 2; ++i) {
+        held[i] = (26 * strides[i] + page - 1) / page;
+        const size_t formula = exact_plane_device_pages(total[i], strides[i], shape.widest, experts, quoted, page);
+        relative[i] = size_t(plane_wanted_pages(false, formula, formula, held[i], 0, 0));
+        exact[i] = size_t(plane_wanted_pages(true, formula, formula, held[i], 0, 0));
+      }
+      check(leading_resident_experts(relative, strides, experts, page) < quoted,
+            std::string(shape.name) + " layer: a plane that drifted below its formula stays below it when moved by difference");
+      check(leading_resident_experts(exact, strides, experts, page) == quoted,
+            std::string(shape.name) + " layer: the exact request names its pages and lands on the quoted " +
+                std::to_string(quoted));
+    }
+    check(mapped_layer_resident_slots(5570560, experts, 32, page) == 32, "Q8_0 slots at one quantum");
+  }
 
   // Unit-scoped (D, T) router_hits: counts MUST stay scoped to the active residency unit
   // and never leak or get reclassified across residency changes.

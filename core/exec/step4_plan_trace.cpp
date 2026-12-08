@@ -85,6 +85,11 @@ std::string format_startup_trace(const StartupTraceRecord& rec) {
        << ",\"free_before\":" << point.free_before << ",\"free_after\":" << point.free_after
        << ",\"alloc_ms\":" << point.alloc_ms << ",\"free_ms\":" << point.free_ms << '}';
   }
+  os << "],\"width_notes\":[";
+  for (size_t i = 0; i < rec.width_notes.size(); ++i) {
+    if (i > 0) os << ',';
+    append_json_escaped(os, rec.width_notes[i]);
+  }
   os << "],\"preopen_refusal\":";
   append_json_escaped(os, rec.preopen_refusal);
   os << ",\"midpoints\":[";
@@ -316,6 +321,25 @@ std::string format_unit_trace(const UnitTraceRecord& rec, const plan::PlanPrices
       os << ':' << rec.priced_boundary_stages[i].second;
     }
     os << '}';
+  }
+  if (!rec.priced_pass_breakdowns.empty()) {
+    os << ",\"pass_breakdowns\":[";
+    for (size_t i = 0; i < rec.priced_pass_breakdowns.size(); ++i) {
+      const auto& b = rec.priced_pass_breakdowns[i];
+      if (i > 0) os << ',';
+      os << "{\"context_pos\":" << b.context_pos << ",\"rows\":" << b.rows << ",\"pass_ms\":" << b.pass_ms
+         << ",\"stages\":[";
+      for (size_t k = 0; k < b.stages.size(); ++k) {
+        const auto& st = b.stages[k];
+        if (k > 0) os << ',';
+        os << "{\"kernel\":";
+        append_json_escaped(os, st.kernel);
+        os << ",\"device\":" << st.device << ",\"calls\":" << st.calls << ",\"ms\":" << st.ms
+           << ",\"bytes\":" << st.bytes << ",\"flops\":" << st.flops << '}';
+      }
+      os << "]}";
+    }
+    os << ']';
   }
   os << "},\"critical_path\":{\"exposed_transfers\":" << rec.exposed_transfers
      << ",\"hidden_transfers\":" << rec.hidden_transfers << '}'

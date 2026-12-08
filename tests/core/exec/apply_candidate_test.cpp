@@ -4495,6 +4495,187 @@ int main() {
   }
 
   {
+    // Width and placement are chosen together: after a load that leaves little room (the 5070 Ti run at 32K: 1076 MiB
+    // free, 766 MiB of it for the session still to open, 310 MiB for a move), every wider pass is quoted with the
+    // experts its loan gives back, and the quotes whose workspace the dropped experts pay for pass the room. The pass
+    // widths 512 to 4096 come with 16..48 experts a layer given up, none of them held to the widths that fit beside
+    // the experts the load kept.
+    constexpr uint64_t mib = 1ull << 20;
+    constexpr uint64_t gib = 1ull << 30;
+    constexpr uint64_t expert_bytes = 48 * mib;
+    const uint64_t free_vram = 1076 * mib, session = 766 * mib, room = free_vram - session;
+    test::FakeSizingProvider provider;
+    provider.resource_snapshot = [=]() -> std::optional<plan::MemoryTable::AvailableMemory> {
+      return avail_snap(free_vram, 16 * gib, 16 * gib);
+    };
+    provider.main_model_memory = [=](const plan::QuoteRequest& qr) {
+      plan::MemoryTable::MainModelMemory m;
+      m.device_bytes = uint64_t(std::max(0, qr.gpu_experts_per_layer)) * expert_bytes + 1 * gib;
+      return m;
+    };
+    provider.seq_size = [=](const plan::QuoteRequest& qr) {
+      flyx_seq_size s{};
+      s.device = session;
+      s.device_positions = qr.layout.device_positions;
+      s.copies = qr.layout.copy_host;
+      s.strata_from = qr.layout.strata_from;
+      return s;
+    };
+    provider.workspace_quote = [=](const plan::QuoteRequest& qr) -> std::optional<uint64_t> {
+      if (!qr.borrow_target.has_value() && qr.rows_per_pass <= 256) return uint64_t{0};
+      return 26 * mib + 606208ull * uint64_t(qr.rows_per_pass);  // the Inkling file's 606,208 bytes a row
+    };
+    provider.move_bytes = [=](const plan::QuoteRequest& qr) {
+      uint64_t src = 64;
+      if (qr.current_candidate_id.has_value()) {
+        int l = 0, e = 0;
+        if (std::sscanf(qr.current_candidate_id->c_str(), "L%d/E%d/", &l, &e) == 2) src = uint64_t(std::max(0, e));
+      }
+      const uint64_t dst = uint64_t(std::max(0, qr.gpu_experts_per_layer));
+      return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{
+          src > dst ? (src - dst) * expert_bytes : 0, dst > src ? (dst - src) * expert_bytes : 0};
+    };
+    std::vector<plan::MemoryEntry> entries;
+    for (int e = 0; e < 128; ++e) {
+      plan::MemoryEntry me;
+      me.layer = 0;
+      me.expert = e;
+      me.kind = plan::MemoryEntry::Kind::moe_expert;
+      me.location = plan::MemoryLocation::gpu;
+      me.bytes = expert_bytes;
+      entries.push_back(me);
+    }
+    test::ObservedMemoryTable table(provider, entries);
+    const flyx_seq_layout lay{8192, 8192, 0, 0, 0, 0};
+    const auto order = interfaces::PrefillOrder::pass_by_pass;
+    const auto cold = interfaces::ColdExpertPath::gpu_reads_ram;
+    const std::string start_id = plan::format_candidate_id(1, 64, 8192, 0, 0, order, cold, std::nullopt, 256);
+
+    exec::PostOpenQuoteGrid grid;
+    grid.gpu_layers = 1;
+    grid.r0_experts = 64;
+    grid.shared_row_buffers = 256;
+    grid.committed_sessions = 1;
+    grid.start_candidate_id = start_id;
+    grid.end_candidate_id = start_id;
+    grid.layout = lay;
+    grid.r0_layer_residency = {plan::LayerResidency{true, 64, 8192}};
+    grid.layer_expert_counts = {128};
+    grid.legal_widths = {256, 512, 1024, 2048, 4096};
+    grid.expert_grid = {0, 16, 32, 48, 64};
+    grid.cold_paths = {cold};
+    grid.orders = {order};
+    grid.layer_expert_range_bytes = [=](size_t, int from, int to) { return uint64_t(std::max(0, to - from)) * expert_bytes; };
+    grid.observe_sizing = [&](const plan::QuoteRequest& qr, const plan::MemoryTable::SizingInputs&, int, int) {
+      return test::observe_candidate(provider, qr, table.entries(), {});
+    };
+    const auto rep = exec::issue_post_open_quotes(table, grid, avail_snap(free_vram, 16 * gib, 16 * gib));
+    check(rep.loan_outward_quoted == 16 && rep.loan_refused == 0,
+          "joint widths: every width above the shared 256 is quoted with each expert drop (16 loan quotes, got " +
+              std::to_string(rep.loan_outward_quoted) + "; " + rep.first_refusal + ")");
+
+    auto loan_fits = [&](int e, int w, std::string* why = nullptr) {
+      const std::string id = plan::format_candidate_id(1, e, 8192, 0, 0, order, cold, std::string("borrow"), w);
+      const auto& issued = table.mt.issued_quotes();
+      for (const auto& issued_quote : issued)
+        if (issued_quote.second.candidate_id == id) return issued_quote.second.fits_room_for_move(room, why);
+      if (why) *why = "no quote " + id;
+      return false;
+    };
+    std::string why;
+    const bool wide_fit = loan_fits(48, 512, &why) && loan_fits(48, 1024) && loan_fits(32, 2048) && loan_fits(16, 4096);
+    check(wide_fit, "joint widths: 512, 1024, 2048 and 4096 rows each pass the 310 MiB room with the drop that pays for them (" +
+                        why + ")");
+    check(loan_fits(0, 4096), "joint widths: giving every expert up pays for 4096 rows");
+    check(!loan_fits(48, 2048, &why) && why.find("workspace 1268776960") != std::string::npos &&
+              why.find("return 805306368") != std::string::npos,
+          "joint widths: a drop too small for its workspace is refused naming upload, workspace, growth and return (" + why +
+              ")");
+    check(!loan_fits(32, 4096), "joint widths: 32 dropped experts (1536 MiB) cannot pay a 2394 MiB workspace");
+  }
+
+  {
+    // A loan's return fence is what the loan gives up where it can move experts, layer by layer: a layer the load kept
+    // whole adds nothing (the 5070 Ti run: fences of 13.6 to 24.2 GB beside the 3.5 GB the device offered refused every
+    // loan wider than 512 rows, because the fence summed the whole layers' experts the loan never moves).
+    constexpr uint64_t mib = 1ull << 20;
+    constexpr uint64_t gib = 1ull << 30;
+    constexpr uint64_t expert_bytes = 48 * mib;
+    test::FakeSizingProvider provider;
+    provider.resource_snapshot = [=]() -> std::optional<plan::MemoryTable::AvailableMemory> {
+      return avail_snap(8 * gib, 16 * gib, 16 * gib);
+    };
+    provider.main_model_memory = [=](const plan::QuoteRequest& qr) {
+      plan::MemoryTable::MainModelMemory m;
+      m.device_bytes = uint64_t(std::max(0, qr.gpu_experts_per_layer)) * expert_bytes + 1 * gib;
+      return m;
+    };
+    provider.seq_size = [=](const plan::QuoteRequest& qr) {
+      flyx_seq_size s{};
+      s.device = 128 * mib;
+      s.device_positions = qr.layout.device_positions;
+      s.copies = qr.layout.copy_host;
+      s.strata_from = qr.layout.strata_from;
+      return s;
+    };
+    provider.workspace_quote = [=](const plan::QuoteRequest& qr) -> std::optional<uint64_t> {
+      return qr.rows_per_pass <= 256 ? uint64_t{0} : 26 * mib + 606208ull * uint64_t(qr.rows_per_pass);
+    };
+    std::vector<plan::MemoryEntry> entries;
+    for (int l = 0; l < 3; ++l)
+      for (int e = 0; e < 128; ++e) {
+        plan::MemoryEntry me;
+        me.layer = l;
+        me.expert = e;
+        me.kind = plan::MemoryEntry::Kind::moe_expert;
+        me.location = plan::MemoryLocation::gpu;
+        me.bytes = expert_bytes;
+        entries.push_back(me);
+      }
+    test::ObservedMemoryTable table(provider, entries);
+    const flyx_seq_layout lay{8192, 8192, 0, 0, 0, 0};
+    const auto order = interfaces::PrefillOrder::pass_by_pass;
+    const auto cold = interfaces::ColdExpertPath::gpu_reads_ram;
+    const std::string start_id = plan::format_candidate_id(3, 64, 8192, 0, 0, order, cold, std::nullopt, 256);
+    exec::PostOpenQuoteGrid grid;
+    grid.gpu_layers = 3;
+    grid.r0_experts = 64;
+    grid.shared_row_buffers = 256;
+    grid.committed_sessions = 1;
+    grid.start_candidate_id = start_id;
+    grid.end_candidate_id = start_id;
+    grid.layout = lay;
+    grid.keep_whole_layers = true;
+    grid.r0_layer_residency = {plan::LayerResidency{true, 64, 8192}, plan::LayerResidency{true, 64, 8192},
+                               plan::LayerResidency{true, 128, 8192}};  // layer 2 kept whole at load
+    grid.layer_expert_counts = {128, 128, 128};
+    grid.legal_widths = {256, 1024};
+    grid.expert_grid = {16, 64};
+    grid.cold_paths = {cold};
+    grid.orders = {order};
+    grid.layer_expert_range_bytes = [=](size_t layer, int from, int to) {
+      uint64_t sum = 0;
+      for (const auto& en : entries)
+        if (size_t(en.layer) == layer && en.expert >= from && en.expert < to) sum += en.bytes;
+      return sum;
+    };
+    grid.observe_sizing = [&](const plan::QuoteRequest& qr, const plan::MemoryTable::SizingInputs&, int, int) {
+      return test::observe_candidate(provider, qr, table.entries(), {});
+    };
+    const auto rep = exec::issue_post_open_quotes(table, grid, avail_snap(8 * gib, 16 * gib, 16 * gib));
+    check(rep.loan_outward_quoted == 1 && rep.loan_refused == 0,
+          "loan fence: the 1024-row loan with 16 experts a layer is quoted (" + rep.first_refusal + ")");
+    const std::string id = plan::format_candidate_id(3, 16, 8192, 0, 0, order, cold, std::string("borrow"), 1024);
+    std::optional<uint64_t> fence;
+    for (const auto& issued : table.mt.issued_quotes())
+      if (issued.second.candidate_id == id) fence = issued.second.return_bytes;
+    check(fence.has_value() && *fence == 2 * uint64_t(64 - 16) * expert_bytes,
+          "loan fence: two shrinkable layers' 48 dropped experts each (" + std::to_string(2 * 48 * 48) +
+              " MiB), the whole layer adds none (got " + (fence ? std::to_string(*fence / mib) : std::string("no quote")) +
+              " MiB)");
+  }
+
+  {
     // Section 3 / Step B: borrow_target validation accepts valid non-empty
     // round-trip targets and rejects empty ones; shared post_open_quotes helper
     // issues stay + loan outward + loan return quotes using live free_vram, and
@@ -4585,7 +4766,7 @@ int main() {
     grid.expert_grid = {2, 4};
     grid.cold_paths = {interfaces::ColdExpertPath::gpu_reads_ram};
     grid.orders = {interfaces::PrefillOrder::pass_by_pass};
-    grid.loan_return_bytes = [=](int e) { return uint64_t(std::max(0, 4 - e)) * expert_step_bytes; };
+    grid.layer_expert_range_bytes = [=](size_t, int from, int to) { return uint64_t(std::max(0, to - from)) * expert_step_bytes; };
     grid.observe_sizing = [&](const plan::QuoteRequest& qr, const plan::MemoryTable::SizingInputs& si, int, int) {
       return test::observe_candidate(provider, qr, table.entries(), {});
     };

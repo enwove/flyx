@@ -1622,6 +1622,7 @@ struct DelegatedBackendState {
   std::vector<int32_t> bound_experts;
   std::vector<int32_t> partial_expert_quote;
   bool refuse_partial_experts = false;
+  std::vector<int32_t> layer_quantum;  // non-empty: layer l takes counts below 8 only in multiples of layer_quantum[l]
   int32_t observed_order = FLYX_OBSERVED_ORDER_PASS_BY_PASS;
   int32_t observed_cold_path = FLYX_OBSERVED_COLD_GPU_READS_RAM;
   int placement_calls = 0;  // B1 flip test: counts opened_placement calls (non-capturing lambdas use global g_del)
@@ -3825,21 +3826,34 @@ void b7_exact_moe_split_e2e() {
   host.available = host.host_available = 16ull << 30;
   os::ScopedHostMemoryForTest host_room([host] { return host; });
 
-  for (int probe : {0, 1, 2, 3}) {
-    const std::vector<int32_t> expected = probe == 1 ? std::vector<int32_t>{6, 8} : std::vector<int32_t>{7, 7};
-    opts.gpu_experts = probe == 1 ? -1 : 7;
+  // Probes 4 and 5: the two layers' experts end a move unit on different counts (a Q8_0 layer's, an NVFP4 layer's: 32 and
+  // 64 of 128 in the Inkling file), which only the backend's estimate says, layer by layer. Layer 0 here takes multiples
+  // of 4 and layer 1 multiples of 2. Probe 4: the chooser would take [7,8] and quotes [4,8]; probe 5 leaves room for
+  // one of layer 0's 4-expert units not at all and three of layer 1's 2-expert units: [0,6]. One quantum for both layers
+  // (or the wrong layer's) would quote [6,8] or [0,4], counts the backend refuses or the plan would never reach.
+  for (int probe : {0, 1, 2, 3, 4, 5}) {
+    const std::vector<int32_t> expected = probe == 1   ? std::vector<int32_t>{6, 8}
+                                          : probe == 4 ? std::vector<int32_t>{4, 8}
+                                          : probe == 5 ? std::vector<int32_t>{0, 6}
+                                                       : std::vector<int32_t>{7, 7};
+    opts.gpu_experts = (probe == 1 || probe >= 4) ? -1 : 7;
     reset_delegated(cpu_api);
     g_del.gpu_mode = true;
     g_del.refuse_partial_experts = probe == 2;
+    if (probe >= 4) g_del.layer_quantum = {4, 2};
     constexpr uint64_t mib = 1ull << 20;
     g_del.mem_total = 256 * mib;
-    g_del.mem_used = g_del.mem_total - (probe == 1 ? 129 : 160) * mib;
+    // Probe 1 leaves the chooser room for [6,8] and not for [7,8]: it prices the model's own experts (8.2 MiB in layer 0,
+    // 4.1 MiB in layer 1), 49 MiB of dense layers, the 16 MiB pass workspace and the session's bytes.
+    g_del.mem_used = g_del.mem_total - (probe == 1 ? 150 : probe == 4 ? 158 : probe == 5 ? 92 : 160) * mib;
     g_del.post_open_workspace = 16 * mib;
     g_del.post_open_seq_device = 1 * mib;
     g_del.api.estimate_load_layout = [](const flyx_model_desc*, const flyx_open_layout_options* layout,
                                         uint64_t, uint64_t, flyx_load_estimate* out, flyx_dense_stream_estimate* dense) {
       if (layout->n_layer_gpu_experts != 2) return -1;
       const int32_t* counts = layout->layer_gpu_experts;
+      for (size_t l = 0; l < g_del.layer_quantum.size(); ++l)
+        if (counts[l] < 8 && counts[l] % g_del.layer_quantum[l] != 0) return -1;
       if (counts[0] < 8 || counts[1] < 8) {
         g_del.partial_expert_quote = {counts[0], counts[1]};
         if (g_del.refuse_partial_experts) return -1;
@@ -3909,14 +3923,14 @@ void b7_exact_moe_split_e2e() {
                 err.find("per-layer expert residency differs") != std::string::npos,
             "B7: legacy-style [6,8] redistribution is detected after a [7,7] quote (" + err + ")");
     } else {
-      if (!loaded) {
+      const auto& layers = engine.loaded_layer_residency();
+      if (!loaded || g_del.partial_expert_quote != expected) {
         std::ifstream trace(opts.plan_trace_path);
         for (std::string line; std::getline(trace, line);) {
           const auto event = nlohmann::json::parse(line);
           if (event.value("type", "") == "decode_layout") err += " (chooser: " + line + ")";
         }
       }
-      const auto& layers = engine.loaded_layer_residency();
       check(loaded && g_del.open_calls == 1 && g_del.partial_expert_quote == expected &&
                 g_del.bound_experts == expected && layers.size() == 2 &&
                 layers[0].resident_experts == expected[0] && layers[1].resident_experts == expected[1],

@@ -1,4 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+#include <cstdio>
 #include "core/exec/generation.h"
 
 #include <algorithm>
@@ -1021,7 +1022,9 @@ bool Generation::step4_prepare_prefill_once(int align, const flyx_seq_limits& li
   const int cur_experts = plan::plan_min_resident_experts(active_cand.placement);
   step4_prefill_handle_ = nullptr;
   step4_prefill_loan_ = false;
-  const int prefill_tgt_experts = plan::plan_min_resident_experts(step4_prefill_plan_);
+  // The scalar names the most experts any layer keeps (as the backend's observation does); the per-layer counts below
+  // say each layer's own.
+  const int prefill_tgt_experts = plan::plan_max_resident_experts(step4_prefill_plan_);
   const bool prefill_has_residency_moves = std::any_of(
       step4_prefill_plan_.moves_before.steps.begin(), step4_prefill_plan_.moves_before.steps.end(),
       [](const plan::MoveStep& st) {
@@ -1049,6 +1052,7 @@ bool Generation::step4_prepare_prefill_once(int align, const flyx_seq_limits& li
         active_cand.placement.rows_per_pass > 0 ? active_cand.placement.rows_per_pass : e_->prefill_base();
     Engine::NewPlannerReplaceRequest rreq;
     rreq.gpu_experts_per_layer = prefill_tgt_experts;
+    rreq.layer_residency = e_->new_planner_residency_of_plan(step4_prefill_plan_);
     rreq.rows_per_pass = step4_prefill_plan_.rows_per_pass;
     rreq.own_row_buffers = step4_prefill_plan_.own_row_buffers;
     rreq.in_place = true;
@@ -1342,7 +1346,7 @@ bool Generation::launch(const RoundChoice& round, bool masked, bool again) {
                          seq_size.host_mapped == 0 && seq_size.copies == 0;
     if (!step4_pick_decode_plan(round, plain_decode_graph, &chosen_plan, &decode_trace, &has_decode_trace)) return false;
     has_step4_plan = true;
-    const int decode_tgt_experts = plan::plan_min_resident_experts(chosen_plan);
+    const int decode_tgt_experts = plan::plan_max_resident_experts(chosen_plan);
     const bool decode_has_residency_moves = std::any_of(
         chosen_plan.moves_before.steps.begin(), chosen_plan.moves_before.steps.end(),
         [](const plan::MoveStep& st) {
@@ -1351,7 +1355,7 @@ bool Generation::launch(const RoundChoice& round, bool masked, bool again) {
                  st.action == plan::MoveStep::Action::drop_dense_layer ||
                  st.action == plan::MoveStep::Action::bring_in_dense_layer;
         });
-    if (decode_has_residency_moves) {
+    if (decode_has_residency_moves && e_->new_planner_plan_changes_residency(chosen_plan)) {
       if (in_flight_ > 0) {
         if (has_decode_trace) e_->step4_write_unit_trace(decode_trace);
         fail("new planner decode replace refused: residency change requested while rounds are in flight", false);
@@ -1359,6 +1363,7 @@ bool Generation::launch(const RoundChoice& round, bool masked, bool again) {
       }
       Engine::NewPlannerReplaceRequest rreq;
       rreq.gpu_experts_per_layer = decode_tgt_experts;
+      rreq.layer_residency = e_->new_planner_residency_of_plan(chosen_plan);
       rreq.rows_per_pass = e_->prefill_base();
       rreq.own_row_buffers = chosen_plan.own_row_buffers;
       rreq.in_place = true;

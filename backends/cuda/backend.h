@@ -2281,6 +2281,11 @@ bool nvfp4_inputs(const flyx_model_desc& desc, bool* on, std::string* err);
 void reserve_prefill_inputs(flyx_bmodel* m, size_t embed_rows, size_t position_rows);
 int request_boundary(flyx_seq* s, int32_t begin);
 int set_expert_residency(flyx_bmodel* m, int32_t experts_per_layer, flyx_residency_cost* out);
+// ABI 91: the same with every target layer's own count (a layer without routed experts: 0); n_layers 0 asks only.
+int set_expert_residency_layers(flyx_bmodel* m, const int32_t* experts_per_layer, uint32_t n_layers,
+                                flyx_residency_cost* out);
+// The target layers' block indices in layer order (a mixer and the feed-forward it holds), draft blocks left out.
+std::vector<std::vector<int>> collect_target_layers(const flyx_bmodel* m);
 // runtime/plan_facts.cpp: the plan chooser's figures (ABI 67).
 int plan_facts(flyx_bmodel* m, flyx_plan_facts* out);
 // The hybrid's online take restarted between requests (ABI 68).

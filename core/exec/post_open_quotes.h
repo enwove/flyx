@@ -34,6 +34,9 @@ struct PostOpenQuoteGrid {
 
   std::vector<plan::LayerResidency> r0_layer_residency;
   std::vector<int> layer_expert_counts;  // per-layer expert upper bound (0 on dense layers)
+  std::vector<int> layer_expert_quantum;  // per-layer experts per move unit (empty: 1)
+  // A layer that holds all its experts at R0 was mapped to none by an exact load, so no quote may change its count.
+  bool keep_whole_layers = false;
 
   std::vector<int> legal_widths;  // engine's legal widths (no hardcoded list)
   std::vector<int> expert_grid;   // expert counts to quote (r0_experts -> stay, < r0_experts -> loan)
@@ -50,9 +53,11 @@ struct PostOpenQuoteGrid {
       const plan::QuoteRequest&, const plan::MemoryTable::SizingInputs&, int prior_experts, int prior_rows)>
       observe_sizing;
 
-  // Optional callback returning exact return_bytes (bytes to reload loan_experts -> r0_experts).
-  // When null or 0, falls back to min_loan_return_bytes (1 MiB minimum positive fence).
-  std::function<uint64_t(int loan_experts)> loan_return_bytes;
+  // Optional callback giving the bytes of one layer's experts [from_expert, to_expert): what a move gives up or takes back
+  // there. A loan's return fence is the sum of it over every layer the loan shrinks, each from its own target to the count
+  // the layer holds at R0 (build_layer_residency), so a layer the loan cannot move (kept whole) adds nothing and the fence
+  // never exceeds what the backend can be asked to give back. When null or the sum is 0, min_loan_return_bytes stands.
+  std::function<uint64_t(size_t layer, int from_expert, int to_expert)> layer_expert_range_bytes;
   uint64_t min_loan_return_bytes = uint64_t{1} << 20;
 };
 

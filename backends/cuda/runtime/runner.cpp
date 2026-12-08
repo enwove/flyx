@@ -8,6 +8,9 @@
 #include <cstddef>
 #include <cstring>
 #include <exception>
+#include <map>
+#include <stdexcept>
+#include <variant>
 #include <string>
 #include <thread>
 #include <utility>
@@ -19,6 +22,7 @@
 #include "backends/cuda/runtime/ple_io.h"
 #include "backends/cuda/runtime/strata_snapshot.h"
 #include "backends/cuda/runtime/window_ring.h"
+#include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "backends/cuda/runtime/offload/split_round.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "core/interfaces/startup_probe.h"
@@ -766,6 +770,41 @@ int set_expert_residency(flyx_bmodel* m, int32_t experts_per_layer, flyx_residen
   *out = {};
   if (!m->offload) return 2;  // every expert resident: nothing mapped to move
   return guarded([&] { return m->offload->set_expert_residency(m, experts_per_layer, out); });
+}
+
+int set_expert_residency_layers(flyx_bmodel* m, const int32_t* experts_per_layer, uint32_t n_layers,
+                                flyx_residency_cost* out) {
+  if (!m || !out || (n_layers && !experts_per_layer))
+    return fail("set_expert_residency_layers: a null model, result or count array");
+  *out = {};
+  if (!m->offload) return 2;  // every expert resident: nothing mapped to move
+  if (!n_layers) return guarded([&] { return m->offload->set_expert_residency(m, -1, out); });
+  return guarded([&] {
+    const std::vector<std::vector<int>> layers = collect_target_layers(m);
+    if (layers.size() != n_layers) return fail("set_expert_residency_layers: wrong target layer count");
+    // Each layer's count by the mapped weights that name it; layers sharing one table must agree.
+    std::map<std::pair<int, int>, int> wanted;
+    for (size_t l = 0; l < layers.size(); ++l) {
+      if (experts_per_layer[l] < 0) return fail("set_expert_residency_layers: a negative count");
+      for (int bi : layers[l]) {
+        const auto* moe = std::get_if<MoeBlock>(&m->blocks[size_t(bi)]);
+        if (!moe) continue;
+        if (!moe->mapped) {
+          if (experts_per_layer[l] != moe->n_experts)
+            return fail("set_expert_residency_layers: a layer whose experts the load kept resident");
+          continue;
+        }
+        const auto [it, added] = wanted.emplace(moe->mapped->weights, experts_per_layer[l]);
+        if (!added && it->second != experts_per_layer[l])
+          return fail("set_expert_residency_layers: shared expert weights require matching counts");
+      }
+    }
+    try {
+      return m->offload->set_expert_residency_layers(m, wanted, out);
+    } catch (const std::invalid_argument& e) {
+      return fail(e.what());
+    }
+  });
 }
 
 int host_copy_rate(flyx_bmodel* m, double* bytes_per_ms) {

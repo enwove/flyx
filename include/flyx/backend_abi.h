@@ -77,8 +77,11 @@ extern "C" {
  *         0/NULL = scalar broadcast); optional flyx_backend_api::expert_host_copy (per routed expert host-copy
  *         existence) and flyx_backend_api::router_hits (per MoE layer D/T plus per-expert counts); plus size-checked
  *         optional exact-load/pinned-load tail and optional startup measurement & concurrent RAM probe tail
- *         (offload-plan.md Section 11b / Section 5 item e; NULL when unimplemented; off unless called). */
-#define FLYX_BACKEND_ABI_VERSION 90u
+ *         (offload-plan.md Section 11b / Section 5 item e; NULL when unimplemented; off unless called).
+ * ABI 91: optional flyx_backend_api::set_expert_residency_layers (a residency change with every layer's own count; the
+ *         flyx_backend_abilities::per_layer_expert_counts bit says the backend takes it).  ABI 88 to 90 tables stay
+ *         accepted: they end before it. */
+#define FLYX_BACKEND_ABI_VERSION 91u
 #define FLYX_BACKEND_ABI_VERSION_MIN 88u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
@@ -1804,6 +1807,9 @@ typedef struct {
   int32_t n_prefill_widths;
   /* Sorted measurement ladder for the backend's launch widths, independent of workspace fit. */
   int32_t prefill_widths[2 * 24 + FLYX_MAX_WIDE_ROWS + 1];
+  /* ABI 91, appended so an older backend leaves it zero: a layer whose experts the load kept wholly resident cannot
+   * give them up through set_expert_residency_layers (it refuses before moving a page). */
+  int32_t whole_layer_experts_fixed;
 } flyx_backend_abilities;
 
 typedef struct {
@@ -2173,6 +2179,15 @@ typedef struct flyx_backend_api {
    * additional scratch still belong in admission. Use startup_query_switches for the kernel names at each width. */
   int (*backend_abilities)(flyx_bmodel* m, flyx_backend_abilities* out);
   int (*prefill_workspace)(flyx_bmodel* m, int32_t rows, int32_t order, flyx_prefill_workspace* out);
+  /* ABI 91, optional: set_expert_residency with each layer's own count.  `experts_per_layer` holds one count for every
+   * target layer in layer order (zero for a layer without routed experts), as the exact load's layer_gpu_experts do;
+   * n_layers 0 with a null array asks only, as set_expert_residency(-1) does.  Layers that read one shared expert
+   * table take one count, a layer the load kept resident takes its expert count, and an exact load's counts align to
+   * its page granularity; a count the backend cannot take fails with a negative code and nothing moves.  Returns and
+   * *out as set_expert_residency's.  Where it is present the backend reports
+   * flyx_backend_abilities::per_layer_expert_counts. */
+  int (*set_expert_residency_layers)(flyx_bmodel* m, const int32_t* experts_per_layer, uint32_t n_layers,
+                                     flyx_residency_cost* out);
 } flyx_backend_api;
 
 /* ABI compatibility: ABI 88 and 89 backends keep working cleanly via size-checked optional hooks.
@@ -2189,7 +2204,7 @@ static inline int flyx_backend_abi_compatible(const flyx_backend_api* api) {
     return api->struct_size >=
            (uint32_t)(offsetof(flyx_backend_api, free_pinned_ram_bytes) + sizeof(api->free_pinned_ram_bytes));
   }
-  if (api->abi_version == FLYX_BACKEND_ABI_VERSION) {
+  if (api->abi_version == 90u || api->abi_version == FLYX_BACKEND_ABI_VERSION) {
     return api->struct_size >= (uint32_t)(offsetof(flyx_backend_api, router_hits) + sizeof(api->router_hits));
   }
   return 0;
@@ -2280,6 +2295,13 @@ static inline int flyx_backend_has_abilities(const flyx_backend_api* api) {
   return api && api->abi_version >= 90u &&
          api->struct_size >= (uint32_t)(offsetof(flyx_backend_api, backend_abilities) + sizeof(api->backend_abilities)) &&
          api->backend_abilities;
+}
+
+static inline int flyx_backend_has_residency_layers(const flyx_backend_api* api) {
+  return api && api->abi_version >= 91u &&
+         api->struct_size >= (uint32_t)(offsetof(flyx_backend_api, set_expert_residency_layers) +
+                                       sizeof(api->set_expert_residency_layers)) &&
+         api->set_expert_residency_layers;
 }
 
 static inline int flyx_backend_has_prefill_workspace(const flyx_backend_api* api) {

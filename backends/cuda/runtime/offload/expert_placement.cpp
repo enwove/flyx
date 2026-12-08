@@ -270,6 +270,11 @@ int OffloadRuntime::set_expert_residency(flyx_bmodel* m, int experts, flyx_resid
   return mapped_ ? mapped_->set_resident(m, experts, out) : 2;  // cold experts on the CPU or exchanged
 }
 
+int OffloadRuntime::set_expert_residency_layers(flyx_bmodel* m, const std::map<std::pair<int, int>, int>& layer_hot,
+                                                flyx_residency_cost* out) {
+  return mapped_ ? mapped_->set_resident_layers(m, layer_hot, out) : 2;
+}
+
 void OffloadRuntime::take_cold_error(const flyx_seq* sequence) {
   if (cold_ && cold_->driver) cold_->driver->take_error(sequence);
 }

@@ -128,6 +128,12 @@ public:
   // request is open; 2 where it never moves (residency changes off, or pages failed); experts -1 asks only (0: it would
   // move); FLYX_ERR_OOM, the device short part way (the pages moved so far stand); 0 moved, *out what it moved.
   int set_resident(flyx_bmodel* model, int experts, flyx_residency_cost* out);
+  // The same change with each layer's own count (a layer is its histogram's key: its gate|up and down weights), as the
+  // exact load sets them: a layer that keeps every page must be asked for every expert; an exact load's counts must
+  // align to the page granularity (exact_mapped_expert_count).  A layer not named keeps what it holds.  Refusals as
+  // set_resident's; an unusable count throws std::invalid_argument.
+  int set_resident_layers(flyx_bmodel* model, const std::map<std::pair<int, int>, int>& layer_hot,
+                          flyx_residency_cost* out);
   // Reads only (ABI 66, expert_cold_routes): for n = 0 .. n_out - 1, the distinct experts off the device that `rows`
   // independent rows route to at set_resident(n)'s split (split_at), each layer's experts ranked by the scores the
   // placement ranks by (Histogram::order.scores), a row taking expert e as often as top_k times its share of the
@@ -228,6 +234,12 @@ private:
   std::map<int, int> ups_;  // a layer's separately stored up, by its gate
   // Each paged weight's experts on the device at `experts` a layer, and its experts (set_resident's split).
   std::map<int, std::pair<int, int>> split_at(int experts) const;
+  // set_resident_layers' state: the per-weight split the pages were last set to (empty: a scalar count's, count_), the
+  // split an exact load made (each layer's planned count), and the one routine both requests run.
+  std::map<int, std::pair<int, int>> last_split_;
+  std::map<int, std::pair<int, int>> initial_exact_split() const;
+  int set_resident_split(flyx_bmodel* model, int experts, const std::map<int, std::pair<int, int>>* explicit_split,
+                         flyx_residency_cost* out);
   std::vector<ExpertGroup> split_;
   // set_resident: the split the pages were last set to (-1: the load's, the open's gpu_experts), each plane's pages a
   // change that stopped part way moved since, and what the plane's range cut off its last target (signed): the

@@ -4,6 +4,7 @@
 #include "backends/cuda/regions/layers.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/offload/hybrid_cache.h"
+#include "backends/cuda/runtime/offload/exact_expert_split.h"
 #include "core/interfaces/atomic_file.h"
 
 #include <algorithm>
@@ -1227,6 +1228,72 @@ int ExpertAddressSpace::cold_routes(int rows, double* out, int n_out) {
 }
 
 int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_residency_cost* out) {
+  return set_resident_split(model, experts, nullptr, out);
+}
+
+int ExpertAddressSpace::set_resident_layers(flyx_bmodel* model, const std::map<std::pair<int, int>, int>& layer_hot,
+                                            flyx_residency_cost* out) {
+  // Each layer (its histogram's key) takes its own count; a layer not named keeps the count its pages hold.  The
+  // split is the per-weight form set_resident's formula reads: gate|up, down and a separately stored up share it.
+  std::map<int, std::pair<int, int>> split;
+  {
+    std::lock_guard lock(mutex_);
+    split = !last_split_.empty() ? last_split_ : exact_layer_counts_ ? initial_exact_split() : split_at(count_ < 0 ? model->opt.gpu_experts : count_);
+    for (const auto& [key, want] : layer_hot) {
+      const auto h = histograms_.find(key);
+      if (h == histograms_.end()) throw std::invalid_argument("expert residency: a layer without mapped experts");
+      const int n = int(h->second.order.id.size());
+      if (want < 0 || want > n) throw std::invalid_argument("expert residency: a count outside the layer's experts");
+      size_t stride = 0;
+      bool paged = false;
+      for (const Plane& p : planes_)
+        if (p.weight == key.first) {
+          paged = paged || !p.hot.empty();
+          stride = std::max(stride, p.layer_max_stride);
+        }
+      if (!paged && want != n)
+        throw std::invalid_argument("expert residency: a layer the load kept resident cannot give experts");
+      if (exact_layer_counts_ && paged && !exact_mapped_expert_count(size_t(n), size_t(want), stride, granule_))
+        throw std::invalid_argument("expert residency: a count not aligned to the mapped page granularity (" +
+                                    std::to_string(want) + " of " + std::to_string(n) + " experts at stride " +
+                                    std::to_string(stride) + " bytes, page " + std::to_string(granule_) + " bytes)");
+      if (exact_layer_counts_ && paged) {
+        // What the pages of every plane of the layer land on at this count, known before any page moves: the quoted
+        // count or no change at all.
+        std::vector<size_t> pages, strides;
+        for (const Plane& p : planes_) {
+          if (p.hot.empty() || !holds(key, p.weight)) continue;
+          pages.push_back(exact_plane_device_pages(p.hot.size(), p.stride, p.layer_max_stride, size_t(n), size_t(want),
+                                                   granule_));
+          strides.push_back(p.stride);
+        }
+        const size_t lands = leading_resident_experts(pages, strides, size_t(n), granule_);
+        if (lands != size_t(want))
+          throw std::invalid_argument("expert residency: the layer's pages land on " + std::to_string(lands) +
+                                      " of its experts, not the " + std::to_string(want) + " asked (of " +
+                                      std::to_string(n) + ")");
+      }
+      split[key.first] = split[key.second] = {want, n};
+      if (const auto up = ups_.find(key.first); up != ups_.end()) split[up->second] = split[key.first];
+    }
+  }
+  return set_resident_split(model, 0, &split, out);
+}
+
+std::map<int, std::pair<int, int>> ExpertAddressSpace::initial_exact_split() const {
+  // What the exact load set: each layer's planned resident count of its experts.
+  std::map<int, std::pair<int, int>> hot;
+  for (const auto& [key, h] : histograms_) {
+    const int n = int(h.order.id.size());
+    hot[key.first] = hot[key.second] = {std::min(h.planned, n), n};
+    if (const auto up = ups_.find(key.first); up != ups_.end()) hot[up->second] = hot[key.first];
+  }
+  return hot;
+}
+
+int ExpertAddressSpace::set_resident_split(flyx_bmodel* model, int experts,
+                                           const std::map<int, std::pair<int, int>>* explicit_split,
+                                           flyx_residency_cost* out) {
   const auto started = std::chrono::steady_clock::now();
   std::unique_lock pages(pages_mu_);
   std::lock_guard lock(mutex_);
@@ -1278,15 +1345,28 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
   if (count_ < 0) count_ = model->opt.gpu_experts;
   if (stopped_pages_.size() != planes_.size()) stopped_pages_.assign(planes_.size(), 0);
   if (clamped_pages_.size() != planes_.size()) clamped_pages_.assign(planes_.size(), 0);
-  const auto split = split_at(experts), was = split_at(count_);
+  // A per-layer request names every weight's count; the last per-layer split (or the exact load's) is where its pages
+  // were.  `experts` is only the scalar request's.
+  const bool per_layer = explicit_split != nullptr;
+  const auto split = per_layer ? *explicit_split : split_at(experts);
+  const auto was = !last_split_.empty() ? last_split_
+                   : (exact_layer_counts_ && per_layer) ? initial_exact_split()
+                                                        : split_at(count_);
+  const int split_default = per_layer ? INT_MAX : experts;
+  const int was_default = (per_layer || !last_split_.empty()) ? INT_MAX : count_;
   std::vector<size_t> targets(planes_.size(), 0), had(planes_.size(), 0);
   std::vector<int64_t> wanted(planes_.size(), 0);
   for (size_t i = 0; i < planes_.size(); ++i) {
     const Plane& plane = planes_[i];
     if (plane.hot.empty()) continue;
     had[i] = size_t(std::count(plane.hot.begin(), plane.hot.end(), uint8_t(1)));
-    wanted[i] = int64_t(formula(split, experts, plane)) - int64_t(formula(was, count_, plane)) + int64_t(had[i]) +
-                clamped_pages_[i] - stopped_pages_[i];
+    // An exact per-layer request names every plane's pages by the load's formula (a plane the request does not name
+    // keeps what it holds); the other requests move a plane by the formula's change.
+    const bool named = !per_layer || !exact_layer_counts_ || split.find(plane.weight) != split.end();
+    wanted[i] = !named ? int64_t(had[i])
+                       : plane_wanted_pages(per_layer && exact_layer_counts_, formula(split, split_default, plane),
+                                            formula(was, was_default, plane), had[i], clamped_pages_[i],
+                                            stopped_pages_[i]);
     targets[i] = size_t(std::clamp<int64_t>(wanted[i], 0, int64_t(plane.hot.size())));
   }
   try {
@@ -1431,7 +1511,12 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
     throw;
   }
   if (refusal.empty() && !short_of_room) {
-    count_ = experts;
+    if (per_layer) {
+      last_split_ = split;
+    } else {
+      count_ = experts;
+      last_split_.clear();
+    }
     std::fill(stopped_pages_.begin(), stopped_pages_.end(), 0);
     for (size_t i = 0; i < planes_.size(); ++i) clamped_pages_[i] = wanted[i] - int64_t(targets[i]);
   } else {
@@ -1458,7 +1543,7 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
   out->ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
   if (verbose_)
     std::fprintf(stderr, "flyx-cuda: %u expert pages moved for %d resident experts a layer in %.1f ms\n", moved,
-                 experts, out->ms);
+                 per_layer ? -1 : experts, out->ms);
   if (!refusal.empty()) return fail("expert residency: " + refusal + "; the pages moved before it stand");
   if (short_of_room)
     return fail_oom("expert residency: " + room_why + "; the " + std::to_string(moved) +

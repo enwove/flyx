@@ -8,10 +8,12 @@
 #include <cstdio>
 #include <filesystem>
 #include <limits>
+#include <map>
 #include <sstream>
 
 #include "core/interfaces/atomic_file.h"
 #include "core/interfaces/startup_probe.h"
+#include "core/os/log.h"
 #include "core/os/os.h"
 #include "core/os/path.h"
 #include "core/plan/layer_inputs.h"
@@ -1293,7 +1295,7 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
                                                int experts_home, const flyx_model_desc* probe_model_desc,
                                                const flyx_open_options* probe_open_opts,
                                                std::function<int(const plan::KernelScope&)> find_rep_block,
-                                               int probe_max_ctx) {
+                                               int probe_max_ctx, ResidencyHomeLayers home_layers) {
   (void)probe_model_desc;
   (void)probe_open_opts;
   StartupProbeOps ops;
@@ -1362,10 +1364,54 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
   auto res_cache = std::make_shared<SharedResidencySamples>();
   res_cache->tiers.resize(2);
 
-  ops.measure_residency = [api, bm_for_residency, experts_home, res_cache](plan::ResidencySeries::Direction dir,
-                                                                           double bytes, int repeats) -> ProbePointResult {
+  ops.measure_residency = [api, bm_for_residency, experts_home_arg = experts_home, res_cache,
+                           home_layers = std::move(home_layers)](plan::ResidencySeries::Direction dir, double bytes,
+                                                                 int repeats) -> ProbePointResult {
     ProbePointResult r;
-    if (!api || !bm_for_residency || !api->set_expert_residency || experts_home <= 0 || !(bytes > 0)) {
+    // Layer by layer, a change names how many of the layers that hold some of their experts on the device give them
+    // up (each all of its own, in whole units): its size is the bytes of those layers, one layer's the smallest and
+    // every layer's the largest.  A layer the load kept whole or put wholly on the host stays as loaded.
+    const bool per_layer = !home_layers.counts.empty() && home_layers.apply != nullptr;
+    int experts_home = experts_home_arg;
+    std::vector<std::vector<size_t>> movable;  // layers moving together (one expert table's visits are one)
+    if (per_layer) {
+      std::map<int, size_t> of_group;
+      for (size_t l = 0; l < home_layers.counts.size() && l < home_layers.experts.size(); ++l) {
+        if (!(home_layers.counts[l] > 0 && home_layers.counts[l] < home_layers.experts[l])) continue;
+        const int g = l < home_layers.group.size() ? home_layers.group[l] : -1;
+        if (g >= 0) {
+          const auto [it, fresh] = of_group.try_emplace(g, movable.size());
+          if (fresh) movable.emplace_back();
+          movable[it->second].push_back(l);
+        } else {
+          movable.push_back({l});
+        }
+      }
+      experts_home = int(movable.size());  // a "count" here is the number of such layers still holding theirs
+    }
+    // `partial`: the smallest change a plan can ask, one unit of experts off each layer of the first group, not all of them.
+    auto set_residency = [&](int target, flyx_residency_cost* cost, bool partial = false) -> int {
+      if (!per_layer) return api->set_expert_residency(bm_for_residency, target, cost);
+      std::vector<int> counts = home_layers.counts;
+      if (partial) {
+        // The group whose unit is the fewest bytes: the least a plan can ask of the device.
+        size_t pick = 0;
+        for (size_t i = 1; i < movable.size() && !home_layers.unit_bytes.empty(); ++i) {
+          const uint64_t a = movable[i].front() < home_layers.unit_bytes.size() ? home_layers.unit_bytes[movable[i].front()] : 0;
+          const uint64_t b = movable[pick].front() < home_layers.unit_bytes.size() ? home_layers.unit_bytes[movable[pick].front()] : 0;
+          if (a > 0 && (b == 0 || a < b)) pick = i;
+        }
+        for (size_t l : movable[pick]) {
+          const int q = l < home_layers.quantum.size() ? std::max(1, home_layers.quantum[l]) : 1;
+          counts[l] = std::max(0, counts[l] - q);
+        }
+        return home_layers.apply(counts, cost);
+      }
+      for (size_t i = size_t(std::max(0, target)); i < movable.size(); ++i)
+        for (size_t l : movable[i]) counts[l] = 0;
+      return home_layers.apply(counts, cost);
+    };
+    if (!api || !bm_for_residency || (!per_layer && !api->set_expert_residency) || experts_home <= 0 || !(bytes > 0)) {
       r.error = "residency probe unavailable";
       return r;
     }
@@ -1380,11 +1426,12 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
       }
       auto restore_home = [&]() {
         flyx_residency_cost noop{};
-        return api->set_expert_residency(bm_for_residency, experts_home, &noop) == 0;
+        return set_residency(experts_home, &noop) == 0;
       };
-      auto run_delta = [&](int delta, SharedResidencySamples::Tier* out_t, int target_samples) -> bool {
-        const int away = std::max(0, experts_home - std::min(experts_home, delta));
-        if (away == experts_home) return false;
+      auto run_delta = [&](int delta, SharedResidencySamples::Tier* out_t, int target_samples,
+                           bool partial = false) -> bool {
+        const int away = partial ? experts_home : std::max(0, experts_home - std::min(experts_home, delta));
+        if (away == experts_home && !partial) return false;
         double s_min = std::numeric_limits<double>::infinity();
         double s_max = 0.0;
         double g_min = std::numeric_limits<double>::infinity();
@@ -1394,17 +1441,23 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
         int got = 0;
         for (int rep = 0; rep < target_samples; ++rep) {
           flyx_residency_cost down{}, up{};
-          if (api->set_expert_residency(bm_for_residency, away, &down) != 0) {
+          if (set_residency(away, &down, partial) != 0) {
+            log::info("flyx: residency probe: delta %d (to %d of %d) refused by the backend", delta, away, experts_home);
             (void)restore_home();
             return false;
           }
-          if (api->set_expert_residency(bm_for_residency, experts_home, &up) != 0) {
+          if (set_residency(experts_home, &up) != 0) {
+            log::info("flyx: residency probe: delta %d, change back refused by the backend", delta);
             return false;
           }
           if (down.pages <= 0 || down.bytes == 0 || up.bytes == 0 || !(down.ms > 0) || !(up.ms > 0)) {
+            log::info("flyx: residency probe: delta %d moved %u pages, %llu bytes down, %llu up", delta,
+                      unsigned(down.pages), (unsigned long long)down.bytes, (unsigned long long)up.bytes);
             return false;
           }
           if (s_bytes > 0 && (double(down.bytes) != s_bytes || double(up.bytes) != g_bytes)) {
+            log::info("flyx: residency probe: delta %d moved %llu then %llu bytes down", delta,
+                      (unsigned long long)s_bytes, (unsigned long long)down.bytes);
             return false;
           }
           s_bytes = double(down.bytes);
@@ -1438,21 +1491,31 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
 
       // 1. Discover smallest delta that moves >= 1 VMM page.
       int small_d = 0;
-      for (int try_d = 1; try_d <= experts_home; try_d *= 2) {
+      // A plan may ask less than a whole layer group's experts: one unit of them is the smallest change, and the series
+      // is only read between its points, so the small tier is that change where the backend takes it.
+      const bool unit_small = per_layer && !movable.empty() && !home_layers.quantum.empty() &&
+                              run_delta(1, &res_cache->tiers[0], n, /*partial=*/true);
+      if (unit_small) {
+        flyx_residency_cost noop{};
+        (void)set_residency(experts_home, &noop);
+      }
+      for (int try_d = 1; !unit_small && try_d <= experts_home; try_d *= 2) {
         const int away = std::max(0, experts_home - try_d);
         flyx_residency_cost down{}, up{};
-        if (api->set_expert_residency(bm_for_residency, away, &down) != 0) {
+        if (set_residency(away, &down) != 0) {
+          log::info("flyx: residency probe: moving %d of %d layers' experts away refused by the backend", try_d,
+                    experts_home);
           (void)restore_home();
           break;
         }
-        const bool restored = (api->set_expert_residency(bm_for_residency, experts_home, &up) == 0);
+        const bool restored = (set_residency(experts_home, &up) == 0);
         if (!restored) break;
         if (down.pages > 0 && down.bytes > 0) {
           small_d = try_d;
           break;
         }
       }
-      if (small_d <= 0 || !run_delta(small_d, &res_cache->tiers[0], n)) {
+      if (!unit_small && (small_d <= 0 || !run_delta(small_d, &res_cache->tiers[0], n))) {
         res_cache->error = "residency small_delta probe failed to move any page";
         r.error = res_cache->error;
         return r;
@@ -1460,17 +1523,20 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
 
       // 2. Discover genuinely distinct large_delta moving strictly more bytes than small_delta.
       // Section 11b Item 9: large residency delta uses 2 timed samples (minimum required) to save first-boot latency.
-      int large_d = std::min(experts_home, std::max(small_d * 4, std::max(small_d + 1, experts_home / 4)));
+      // The series is only ever read between its points (a size past the last is never extrapolated), and a plan's
+      // moves add up over every layer it changes: the large point is the whole change (every expert away), or the
+      // largest the host room takes, so any change a plan asks for lies inside the series.
+      int large_d = experts_home;
       bool got_large = false;
-      while (large_d > small_d && large_d <= experts_home) {
+      while (large_d > small_d) {
         if (run_delta(large_d, &res_cache->tiers[1], 2) &&
             res_cache->tiers[1].shrink_bytes > res_cache->tiers[0].shrink_bytes &&
             res_cache->tiers[1].grow_bytes > res_cache->tiers[0].grow_bytes) {
           got_large = true;
           break;
         }
-        if (large_d == experts_home) break;
-        large_d = std::min(experts_home, large_d * 2);
+        (void)restore_home();
+        large_d = large_d - std::max(1, (large_d - small_d) / 2);
       }
       if (!got_large) {
         res_cache->error = "residency large_delta probe failed to produce a distinct larger byte size";
@@ -2501,6 +2567,9 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
         continue;
       }
       const ProbePointResult pr = ops.measure_residency(dir, bytes, req_samples);
+      if (!pr.ok && !pr.error.empty()) log::info("flyx: residency probe (%s %.0f bytes): %s",
+                                                  dir == plan::ResidencySeries::Direction::shrink ? "shrink" : "grow",
+                                                  bytes, pr.error.c_str());
       const double actual_bytes = (pr.measured_bytes > 0) ? pr.measured_bytes : bytes;
       if (!pr.ok || pr.sample_count < req_samples || !(actual_bytes > 0) || !(pr.min_ms > 0) ||
           !(pr.max_ms >= pr.min_ms)) {
@@ -2811,17 +2880,28 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
         return false;
       }
       int verified_rows = 0;
+      int vram_skipped_rows = 0;
       for (int r : active_rows) {
         const int ctx = active_ctxs.front();
         const std::string row_label = format_kernel_scope(entry.scope, r, entry.depends_on_context ? ctx : 0);
         if (opts.allow_vram_skip_wide &&
             std::find(report->scopes_skipped_for_vram.begin(), report->scopes_skipped_for_vram.end(), row_label) !=
                 report->scopes_skipped_for_vram.end()) {
+          ++vram_skipped_rows;
           continue;
         }
         const double exact_w = entry.max_work_for(r, ctx);
         const double w = exact_w > 0 ? exact_w : probe_work_coord(entry.scope, entry.depends_on_context, r, ctx);
         const auto b = ts_batch.stage_ms(entry.scope, w, r, ctx);
+        if (!b.ok && opts.allow_vram_skip_wide && r != active_rows.front()) {
+          // A wide row whose measurement contradicted the narrower ones (rule (a) dropped its point) prices nothing:
+          // the widths it would price stay unmeasured, as for a row the VRAM could not hold. The narrowest row of a
+          // series, the default run's, still refuses the whole startup.
+          log::info("flyx: startup measurement: %s dropped (%s)", row_label.c_str(), b.missing.c_str());
+          report->scopes_skipped_for_vram.push_back(row_label);
+          ++vram_skipped_rows;
+          continue;
+        }
         if (!b.ok) {
           report->ok = false;
           report->missing_scopes.push_back(b.missing);
@@ -2831,11 +2911,28 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
         }
         ++verified_rows;
       }
+      // A series whose every row is a VRAM-skipped wide row (the wide half of a split scope, on a model whose
+      // weights leave no room for wide passes: Inkling-2's experts and dense layers stay resident) has no point
+      // to verify: the widths it would price stay unmeasured and are listed in scopes_skipped_for_vram.
+      if (verified_rows == 0 && vram_skipped_rows == int(active_rows.size())) continue;
+      // Wide rows the VRAM could not hold (listed in scopes_skipped_for_vram) leave a series fewer than two points:
+      // it prices the widths it did measure and nothing beyond them, and the widths it lacks stay unmeasured. That is
+      // not a refusal of the whole startup (the narrow widths, the default run, need none of them).
+      if (vram_skipped_rows > 0 && verified_rows < 2) continue;
       if (opts.allow_vram_skip_wide && !entry.depends_on_context && verified_rows < 2) {
         report->ok = false;
         const std::string lbl = format_kernel_scope(entry.scope);
         report->missing_scopes.push_back(lbl + " (<2 non-VRAM-skipped points)");
-        report->refusal_reason = "startup measurement refused: <2 points remained after VRAM skips: " + lbl;
+        std::string rows_text;
+        for (int r : active_rows) rows_text += (rows_text.empty() ? "" : ",") + std::to_string(r);
+        std::string skipped_text;
+        for (int r : active_rows)
+          if (std::find(report->scopes_skipped_for_vram.begin(), report->scopes_skipped_for_vram.end(),
+                        format_kernel_scope(entry.scope, r, 0)) != report->scopes_skipped_for_vram.end())
+            skipped_text += (skipped_text.empty() ? "" : ",") + std::to_string(r);
+        report->refusal_reason = "startup measurement refused: <2 points remained after VRAM skips: " + lbl +
+                                 " (batch=" + std::to_string(int(target_batch)) + ", rows=[" + rows_text +
+                                 "], verified=" + std::to_string(verified_rows) + ", skipped rows [" + skipped_text + "])";
         return false;
       }
     }

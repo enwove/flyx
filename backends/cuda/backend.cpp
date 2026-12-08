@@ -2147,6 +2147,7 @@ const flyx_backend_api kApi = {
     startup_measure_stages, startup_measure_cpu_moe, startup_measure_graph_capture,
     startup_measure_concurrent_ram,
     backend_abilities, prefill_workspace,
+    set_expert_residency_layers,
 };
 
 }  // namespace flyx::cuda

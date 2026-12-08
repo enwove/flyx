@@ -50,6 +50,8 @@ struct StartupTraceRecord {
   std::vector<StartupRowBufferTrace> preopen_row_buffers;
   std::string preopen_refusal;
   std::vector<StartupMidpoint> midpoints;
+  // What the wide widths took: the per-layer residency a width was measured under, or why none leaves it room (bytes).
+  std::vector<std::string> width_notes;
 };
 
 struct LoadCapabilityTraceRecord {
@@ -170,6 +172,23 @@ struct UnitTraceRecord {
   double priced_decode_graph_ms = 0;
   bool priced_whole_graph = false;
   std::vector<std::pair<std::string, double>> priced_boundary_stages;
+  // A prefill pass's priced stage times by kernel (the stage sum before the schedule overlaps anything), for the
+  // first pass of the first run and its last pass: where a pass's priced milliseconds are spent.
+  struct PricedStageSum {
+    std::string kernel;
+    int device = 0;  // interfaces::WorkStage::Device
+    int calls = 0;
+    double ms = 0;
+    double bytes = 0;
+    double flops = 0;
+  };
+  struct PricedPassBreakdown {
+    int context_pos = 0;
+    int rows = 0;
+    double pass_ms = 0;
+    std::vector<PricedStageSum> stages;
+  };
+  std::vector<PricedPassBreakdown> priced_pass_breakdowns;
 
   int exposed_transfers = 0;
   int hidden_transfers = 0;

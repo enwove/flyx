@@ -981,8 +981,17 @@ TransferBound TimeSource::residency_change_ms(ResidencySeries::Direction directi
   }
   const TwoRuleSeriesBound b = evaluate_two_rule_series_bound(*ls, bytes, collect_basis);
   if (!b.ok) {
+    char range[200];
+    if (ls->points.empty())
+      std::snprintf(range, sizeof range, "no measured point");
+    else
+      std::snprintf(range, sizeof range, "measured %.0f..%.0f bytes in %zu points", ls->points.front().work,
+                    ls->points.back().work, ls->points.size());
+    char asked[48];
+    std::snprintf(asked, sizeof asked, "%.0f", bytes);
     out.missing = std::string("unmeasured scope: residency_change_ms ") + name +
-                  " series has no boundable point for these bytes (need sample_count >= 2)";
+                  " series has no boundable point for these bytes (need sample_count >= 2): " +
+                  std::string(asked) + " bytes asked, " + range;
     return out;
   }
   out.ok = true;

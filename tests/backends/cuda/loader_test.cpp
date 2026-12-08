@@ -936,6 +936,33 @@ void mapped_plane_alignment() {
     require(api->set_expert_residency(m, 3, &cost) == 0 && cost.pages > 0 && m->bytes == initial_bytes,
             "shrink residency 6 -> 3 restores exact initial bytes");
     check_prefix(expect_r3, "set_resident(3) restores slots 0..2 resident across every plane");
+    // The per-layer entry (ABI 91): the same counts a layer at a time move the same pages, and the counts come back.
+    require(flyx_backend_has_residency_layers(api), "the CUDA backend takes per-layer residency counts");
+    const size_t target_layers = collect_target_layers(m).size();
+    require(target_layers > 0, "the model has target layers");
+    {
+      std::vector<int32_t> want(target_layers, 0);
+      for (size_t l = 0; l < target_layers; ++l)
+        for (int bi : collect_target_layers(m)[l])
+          if (std::holds_alternative<MoeBlock>(m->blocks[size_t(bi)])) want[l] = 6;
+      require(api->set_expert_residency_layers(m, want.data(), uint32_t(want.size()), &cost) == 0 && cost.pages > 0,
+              "per-layer grow 3 -> 6");
+      check_prefix(expect_r6, "per-layer 6 keeps slots 0..5 resident across every plane");
+      require(api->set_expert_residency_layers(m, want.data(), uint32_t(want.size()), &cost) == 0 && cost.pages == 0,
+              "the same per-layer counts again move no page");
+      for (auto& w : want)
+        if (w) w = 3;
+      require(api->set_expert_residency_layers(m, want.data(), uint32_t(want.size()), &cost) == 0 && cost.pages > 0 &&
+                  m->bytes == initial_bytes,
+              "per-layer shrink 6 -> 3 restores exact initial bytes");
+      check_prefix(expect_r3, "per-layer 3 restores slots 0..2 resident across every plane");
+      for (auto& w : want)
+        if (w) w = int32_t(E) + 1;
+      require(api->set_expert_residency_layers(m, want.data(), uint32_t(want.size()), &cost) < 0,
+              "a count past the layer's experts is refused");
+      require(api->set_expert_residency_layers(m, nullptr, 0, &cost) == 0, "no counts asks only");
+      check_prefix(expect_r3, "a refused count moved nothing");
+    }
     api->close(m);
   }
 

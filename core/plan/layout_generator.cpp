@@ -721,7 +721,8 @@ void LayoutGenerator::layouts_into(const PlanFacts& facts, const PlanState& stat
           const int g = (mode == SolveMode::optimal) ? std::max(1, lm.expert_move_granularity)
                                                      : std::max(1, lm.expert_move_granularity);
           const bool movable =
-              (mode == SolveMode::optimal) || backend_can_move_at_runtime(facts.abilities, lm.kind, true);
+              lm.experts_movable &&
+              ((mode == SolveMode::optimal) || backend_can_move_at_runtime(facts.abilities, lm.kind, true));
           const bool ideal_move = !backend_can_move_at_runtime(facts.abilities, lm.kind, true);
           for (int k = 0; k < lm.experts; k += g) {
             const int cnt = std::min(g, lm.experts - k);
@@ -1049,7 +1050,7 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
     local.used_plain_decode_prior = true;
   }
 
-  int w_max = std::max(1, facts.memory.decode_draft_cap_rows);
+  int w_max = std::max({1, facts.memory.decode_draft_cap_rows, facts.memory.reserve_pass_rows});
   double total_tokens = 0.0;
   for (const auto& m : mix) {
     if (m.round_width > w_max) w_max = m.round_width;
@@ -1075,7 +1076,7 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
     shared_owner[size_t(l)] = (sh >= 0 && sh < n_layers) ? sh : l;
     const auto& lm = facts.memory.layers[size_t(l)];
     if (shared_owner[size_t(l)] == l) max_all_resident += lm.dense_bytes;
-    max_all_resident += uint64_t(lm.experts) * lm.one_expert_bytes;
+    if (shared_owner[size_t(l)] == l) max_all_resident += uint64_t(lm.experts) * lm.one_expert_bytes;
     if (lm.has_kv && lm.kv_bytes_per_pos > 0 && max_ctx > 0) {
       max_all_resident += uint64_t(max_ctx) * lm.kv_bytes_per_pos * uint64_t(sess_count);
     }
@@ -1126,6 +1127,7 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
     if (bytes == 0) return 0.0;
     const TransferBound tb = time.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_h2d, cls, double(bytes));
     if (!tb.ok) {
+      if (facts.price_unmeasured_transfers_by_bytes) return double(bytes) * 1e-9;
       if (miss) *miss = tb.missing;
       return -1.0;
     }
@@ -1220,8 +1222,22 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
     for (int l = 0; l < n_layers; ++l) {
       const auto& lm = facts.memory.layers[size_t(l)];
       if (lm.experts <= 0 || lm.one_expert_bytes == 0) continue;
+      if (shared_owner[size_t(l)] != l) continue;  // the owner's items carry every layer reading these experts
+      if (!lm.experts_movable) {
+        // Experts the load kept whole stay as they are: their bytes are fixed, no item moves them.
+        res[size_t(l)].resident_experts = lm.experts;
+        const uint64_t whole = uint64_t(lm.experts) * lm.one_expert_bytes;
+        forced_bytes += whole;
+        mandatory_weight_bytes += whole;
+        continue;
+      }
       const int g = std::max(1, lm.expert_move_granularity);
-      const double hit = layer_expert_hit_rate(facts, l, lm);
+      // A looped model reads one expert table at several layers: one residency, its benefit the sum over the visits.
+      std::vector<double> hits;
+      for (int ll = 0; ll < n_layers; ++ll) {
+        if (shared_owner[size_t(ll)] == l && facts.memory.layers[size_t(ll)].experts > 0)
+          hits.push_back(layer_expert_hit_rate(facts, ll, facts.memory.layers[size_t(ll)]));
+      }
       for (int k = 0; k < lm.experts; k += g) {
         const int cnt = std::min(g, lm.experts - k);
         const uint64_t b = uint64_t(cnt) * lm.one_expert_bytes;
@@ -1229,9 +1245,11 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
         const double chunk_ms = read_pcie_ms(lm.expert_host_class, b, &miss);
         if (chunk_ms < 0.0) return fail("unmeasured scope in decode_layout: " + miss, miss);
         double sum_ms = 0.0;
-        for (const auto& rm : mix) {
-          const double p_round = std::min(1.0, double(rm.round_width) * hit);
-          sum_ms += double(rm.rounds) * p_round * chunk_ms;
+        for (const double hit : hits) {
+          for (const auto& rm : mix) {
+            const double p_round = std::min(1.0, double(rm.round_width) * hit);
+            sum_ms += double(rm.rounds) * p_round * chunk_ms;
+          }
         }
         const double tie_decay = 1.0 - 1e-12 * double(k + 1);
         items.push_back(DecodeItem{DecodeItem::Kind::expert_chunk, l, cnt, b,
@@ -1325,7 +1343,10 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
 
   for (int l = 0; l < n_layers; ++l) {
     const int owner = shared_owner[size_t(l)];
-    if (owner != l) res[size_t(l)].dense_on_device = res[size_t(owner)].dense_on_device;
+    if (owner != l) {
+      res[size_t(l)].dense_on_device = res[size_t(owner)].dense_on_device;
+      res[size_t(l)].resident_experts = std::min(facts.memory.layers[size_t(l)].experts, res[size_t(owner)].resident_experts);
+    }
   }
 
   local.ok = true;

@@ -123,6 +123,10 @@ struct BakedState {
   // wider than this needs row buffers of its own (own_row_buffers). 0 =
   // unknown (candidates refuse: the flag changes execution).
   int shared_row_buffers = 0;
+  // The device bytes a move from the start residency may use at once: the live free VRAM less the session bytes the
+  // load has yet to open. A quoted move whose upload, workspace and session growth peak above it (after the bytes its
+  // own shrink frees) can never be admitted, so it is no candidate. Unset: no room known, none is dropped.
+  std::optional<uint64_t> device_room_for_moves;
   // Hard pass-splitting rules the price and the executor share (prefill_align,
   // seq_limits, fresh_passes/first_long_pass region).
   PassRules split_rules;
