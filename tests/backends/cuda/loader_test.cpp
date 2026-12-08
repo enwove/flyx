@@ -5595,12 +5595,13 @@ void prefill_quote_dry_sizing() {
 
 // The model of decode_once_quote_dry_sizing: one MLP layer of Qwen3.8-27B's shapes (hidden 5,120, inter 17,408) in
 // IQ3_XXS with 8-bit inputs, gate and up packed into one N = 34,816 matrix as bind makes it, at a short context.
-void describe_decode_once_mlp(flyx_bmodel& m) {
+void describe_decode_once_mlp(flyx_bmodel& m, int lora_rank = 0) {
   m.hidden = 5120;
   m.max_ctx = 4096;
   MlpBlock mlp;
   mlp.hidden = 5120;
   mlp.inter = 17408;
+  mlp.lora.rank = lora_rank;  // padded, as block_lora holds it
   mlp.w_gu.blk.push_back(BlockMat{reinterpret_cast<const uint8_t*>(0x1000), nullptr, FLYX_DT_GGML_IQ3_XXS, 34816, true});
   mlp.w_down.blk.push_back(BlockMat{reinterpret_cast<const uint8_t*>(0x1000), nullptr, FLYX_DT_GGML_IQ3_XXS, 5120, true});
   m.blocks = {mlp};
@@ -5653,8 +5654,44 @@ void decode_once_quote_dry_sizing() {
 }
 
 // The same layer as the load estimate sees it: gate and up as two weights of N = 17,408, which bind packs into one
-// N = 34,816 matrix (stack_run_end), through estimate_load's shape model and its quote.  Needs a device to read the
-// tuning table's GPU from (resolve_tuning queries device 0), so it is skipped where none is visible.
+// N = 34,816 matrix (stack_run_end), as a model description, with `lora_rank` on its three linears (0: none).
+struct DecodeOnceDesc {
+  static constexpr int H = 5120, I = 17408, V = 1024;
+  flyx_tensor_view gate, up, down;
+  flyx_weight weights[3];
+  flyx_block blocks[1]{};
+  flyx_model_desc desc{};
+  explicit DecodeOnceDesc(int lora_rank) {
+    auto view = [&](const char* name, int rows, int cols) {
+      const size_t bytes = size_t(rows) * size_t(cols) / 256 * size_t(flyx_block_bytes(FLYX_DT_GGML_IQ3_XXS));
+      return flyx_tensor_view{name, FLYX_DT_GGML_IQ3_XXS, 2, {rows, cols}, nullptr, bytes, nullptr, 0, nullptr};
+    };
+    gate = view("gate", I, H);
+    up = view("up", I, H);
+    down = view("down", H, I);
+    weights[0] = {&gate};
+    weights[1] = {&up};
+    weights[2] = {&down};
+    for (flyx_weight& w : weights) w.activations = FLYX_ACT_Q8;
+    blocks[0].kind = FLYX_BLOCK_MLP;
+    blocks[0].mlp.hidden = H;
+    blocks[0].mlp.inter = I;
+    blocks[0].mlp.gate = 0;
+    blocks[0].mlp.up = 1;
+    blocks[0].mlp.down = 2;
+    for (flyx_lora& l : blocks[0].mlp.lora) l = {-1, -1, lora_rank, lora_rank ? 1.f : 0.f};  // no tensors: sized by rank
+    desc.hidden = H;
+    desc.vocab = V;
+    desc.weights = weights;
+    desc.n_weights = 3;
+    desc.blocks = blocks;
+    desc.n_blocks = 1;
+  }
+};
+
+// Through estimate_load's shape model and its quote.  Needs a device to read the tuning table's GPU from
+// (resolve_tuning queries device 0), so it is skipped where none is visible; the same quote on the host is
+// lora_decode_once_estimate_quote's.
 void decode_once_estimate_quote() {
   size_t free_b = 0, total_b = 0;
   if (!gpu_memory(&free_b, &total_b)) {
@@ -5664,34 +5701,13 @@ void decode_once_estimate_quote() {
   }
   const int target = gemm_tuning_named("rtx5070ti");
   require(target >= 0, "the tuning tables name the RTX 5070 Ti");
-  constexpr int H = 5120, I = 17408, V = 1024;
-  auto view = [&](const char* name, int rows, int cols) {
-    const size_t bytes = size_t(rows) * size_t(cols) / 256 * size_t(flyx_block_bytes(FLYX_DT_GGML_IQ3_XXS));
-    return flyx_tensor_view{name, FLYX_DT_GGML_IQ3_XXS, 2, {rows, cols}, nullptr, bytes, nullptr, 0, nullptr};
-  };
-  const flyx_tensor_view gate = view("gate", I, H), up = view("up", I, H), down = view("down", H, I);
-  flyx_weight weights[3] = {{&gate}, {&up}, {&down}};
-  for (flyx_weight& w : weights) w.activations = FLYX_ACT_Q8;
-  flyx_block blocks[1]{};
-  blocks[0].kind = FLYX_BLOCK_MLP;
-  blocks[0].mlp.hidden = H;
-  blocks[0].mlp.inter = I;
-  blocks[0].mlp.gate = 0;
-  blocks[0].mlp.up = 1;
-  blocks[0].mlp.down = 2;
-  flyx_model_desc desc{};
-  desc.hidden = H;
-  desc.vocab = V;
-  desc.weights = weights;
-  desc.n_weights = 3;
-  desc.blocks = blocks;
-  desc.n_blocks = 1;
+  DecodeOnceDesc layer(0);
   flyx_open_options opts{};
   opts.max_ctx = 4096;
   opts.options = "tuning=rtx5070ti";
   const uint64_t room = uint64_t(80) * 1000000000;
   flyx_load_estimate est{};
-  require(estimate_load(&desc, &opts, room, room, &est) == 0 && est.prefill_row_bytes > 0,
+  require(estimate_load(&layer.desc, &opts, room, room, &est) == 0 && est.prefill_row_bytes > 0,
           "estimate the layer with gate and up apart");
   BackendOptions bo;
   bo.kernels.tuning = target;
@@ -5701,6 +5717,54 @@ void decode_once_estimate_quote() {
     const uint64_t quoted = est.prefill_fixed_bytes + uint64_t(w) * est.prefill_row_bytes;
     require(quoted >= prefill_rows_bytes(&real, w),
             "the estimate's quote bounds the bytes of the bound matrices (gate|up packed) at every sampled width");
+  }
+}
+
+// A model with adapters on its MLP is sized by its shapes like one without (the adapters' rank is all a pass's row
+// buffers read of them), so the estimate's quote holds decode-once's staging: where it was sized by nothing the engine
+// quoted a generic floor, short of the staging's step on this layer (IQ3_XXS gate|up 34,816 x 5,120, rank 8: 480 MiB
+// of buffers at 1,024 rows against a floor of 288).  The host reads no device: the tuning table is chosen, as estimate_load does before it sizes.
+void lora_decode_once_estimate_quote() {
+  const int target = gemm_tuning_named("rtx5070ti");
+  require(target >= 0, "the tuning tables name the RTX 5070 Ti");
+  constexpr int rank = 8;
+  BackendOptions tuned, untuned;
+  tuned.kernels.tuning = target;
+  untuned.kernels.tuning = -1;
+  DecodeOnceDesc plain(0), adapted(rank);
+  flyx_open_options opts{};
+  opts.max_ctx = 4096;
+  uint64_t plain_fixed = 0, plain_row = 0, fixed = 0, row = 0, defaults_fixed = 0, defaults_row = 0;
+  require(estimate_prefill_quote(plain.desc, tuned, &opts, &plain_fixed, &plain_row),
+          "a model without adapters is sized by its shapes");
+  require(estimate_prefill_quote(adapted.desc, tuned, &opts, &fixed, &row),
+          "a model with adapters on its MLP is sized by its shapes too (no generic floor)");
+  require(estimate_prefill_quote(adapted.desc, untuned, &opts, &defaults_fixed, &defaults_row),
+          "the same model without a decode-once table is sized");
+  flyx_bmodel real(tuned), real_plain(tuned);
+  describe_decode_once_mlp(real, rank);
+  describe_decode_once_mlp(real_plain);
+  const int min_gu = gemm_blocks_decode_once_min_rows(target, FLYX_DT_GGML_IQ3_XXS, 34816, 5120);
+  const size_t stage_gu = gemm_blocks_decode_once_codes_bytes(FLYX_DT_GGML_IQ3_XXS, 34816, 5120) +
+                          gemm_blocks_decode_once_scales_bytes(FLYX_DT_GGML_IQ3_XXS, 34816, 5120);
+  // The adapters' rows are in what a pass's buffers are sized by (the rank, as bind pads it), in the model the quote
+  // is checked against as in the one it describes.
+  require(real.need.lora == 2 * rank && real.need.lora_part > 0 && real_plain.need.lora == 0,
+          "the adapted layer's row needs hold the adapters' scratch");
+  for (const int w : {16, 17, 256, 384, min_gu, 512, 513, 1024, 2048, 4096}) {
+    const uint64_t quoted = fixed + uint64_t(w) * row;
+    require(quoted >= prefill_rows_bytes(&real, w),
+            "the estimate's quote of the adapted layer bounds its real prefill bytes at every sampled width");
+    require(prefill_rows_bytes(&real, w) >= prefill_rows_bytes(&real_plain, w), "adapters take no bytes out of a pass");
+  }
+  // The staging: in the quote from gate|up's crossover on (the quote at 1,024 rows holds the untuned one's bytes and
+  // the staging, to the granularity), and the plain layer's quote is no more than the adapted one's.
+  for (const int w : {min_gu, 1024, 4096}) {
+    const uint64_t with_stage = fixed + uint64_t(w) * row, without = defaults_fixed + uint64_t(w) * defaults_row;
+    require(with_stage + vmm_granularity() >= without + stage_gu,
+            "the quote of an adapted layer holds decode-once's staging from the crossover on");
+    require(with_stage >= plain_fixed + uint64_t(w) * plain_row,
+            "adapters add rows to the quote, never take staging out of it");
   }
 }
 
@@ -9704,6 +9768,7 @@ int main(int argc, char** argv) {
       prefill_quote_dry_sizing();
       decode_once_quote_dry_sizing();
       decode_once_estimate_quote();
+      lora_decode_once_estimate_quote();
       stack_runs();
       std::printf("cuda_loader_test prefill-quote: ok\n");
       return 0;
@@ -9789,6 +9854,7 @@ int main(int argc, char** argv) {
     decode_once_workspace_conditional();
     decode_once_quote_dry_sizing();
     decode_once_estimate_quote();
+    lora_decode_once_estimate_quote();
     stack_runs();
     certified_head_capability();
     trimmable_and_granularity();

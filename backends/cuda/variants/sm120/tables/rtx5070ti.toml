@@ -120,11 +120,19 @@ partial_history = true
 # Decode-once + exact f32-scaled int8 GEMM crossovers on RTX 5070 Ti (Qwen3.8-27B UD-IQ3_XXS, 0 bit diffs): one rule
 # for each of the 48 unique (dtype, N, K) shapes of the 9 MINS=0 types that the 7-median L2-flushed sweeps measured
 # (bench_sub32_m7, bench_sub16_m7, bench_edges); a shape the sweeps did not measure has no rule and keeps blocks_q8.
-# Each min_rows is the sweeps' crossover of its shape, on a 128-row BM tile edge (128*k + 1). At the edge row the new
-# path beats the old one in total time (IQ3_XXS gate|up at 385 rows: 1.3729 ms against 1.4099 ms); that is all a rule
-# says. It does not say the new path is faster at every row count from there up (a few sweep points are level or
-# slower), nor that the time per row falls across the switch: IQ3_XXS gate|up goes 2.9153 us/row at 384 rows to 3.5660
-# at 385 on either path, as the 385th row starts a second tile. Rules (a) and (b) are compared over full tiles apart.
+# Each min_rows sits on a 128-row BM tile edge (128*k + 1), and what backs it differs by shape:
+#  * Two shapes were measured at their switch row itself, the same width on both paths (bench_edges.csv): IQ3_XXS
+#    gate|up (N 34,816, K 5,120) at 385 rows, 1.3729 ms new against 1.4099 ms old (3.5660 against 3.6621 us/row; one
+#    run), and IQ3_XXS down (N 5,120, K 17,408) at 513 rows, 0.9124 ms against 1.0023 ms (four runs). One row below
+#    each, at 384 and 512 rows, the new path is behind (3.3367 against 2.9153 us/row; 0.8897 against 0.8459 ms).
+#  * The other 46 shapes were measured only at the sweeps' widths (256, 384, 512, 640, 768, 896, 1,024, 1,536, 2,048
+#    and 4,096 rows), the tile edges themselves not among them: each of their rules places the switch on the 128*k + 1
+#    edge between the sampled widths where the new path is behind and where it is ahead. That is a comparison of
+#    adjacent full tiles, not a measurement at the row the rule switches on.
+# A rule says the new path is not slower from its min_rows on in the sampled widths (a few sweep points are level or
+# slower), not that it is faster at every row count above it, nor that the time per row falls across the switch: gate|up
+# goes from 2.9153 to 3.6621 us/row on the old path and from 3.3367 to 3.5660 on the new at 385 rows, as the 385th row
+# starts a fourth 128-row tile on either path.
 [[blocks_decode_once]]
 types = ["IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ2_S"]
 n = 34816

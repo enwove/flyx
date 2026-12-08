@@ -146,6 +146,14 @@ void test_attention_family() {
     }
 }
 
+// --filter blocks: the block weights' tests together with decode-once's (its own GEMM and the PDL race of its shared
+// staging), which the full run makes as separate calls.
+void test_blocks_family() {
+  test_blocks();
+  test_blocks_decode_once();
+  test_blocks_decode_once_pdl();
+}
+
 int report_result() {
   std::printf("%s (%d failures)\n", g_fail ? "FAILED" : "PASSED", g_fail);
   return g_fail ? 1 : 0;
@@ -167,7 +175,7 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "separate_gate_up") == 0) filtered_test = test_moe_separate_gate_up;
     if (std::strcmp(argv[2], "hybrid_gate_up") == 0) filtered_test = test_hybrid_gate_up;
     if (std::strcmp(argv[2], "qsa") == 0) filtered_test = test_qsa_all;
-    if (std::strcmp(argv[2], "blocks") == 0) filtered_test = test_blocks;
+    if (std::strcmp(argv[2], "blocks") == 0) filtered_test = test_blocks_family;
     if (std::strcmp(argv[2], "hc") == 0) filtered_test = test_hc;
     if (std::strcmp(argv[2], "gpt_oss") == 0) filtered_test = test_gpt_oss;
     if (std::strcmp(argv[2], "gemma4") == 0) filtered_test = test_gemma4;
@@ -200,7 +208,7 @@ int main(int argc, char** argv) {
      // holds them (test_fused_producers takes the other layout too)
     // the block GEMMs' and the attention's tests stage prompt passes in 8 bits, LoopCtrl's runs a prompt pass's GEMM,
     // gpt_oss's takes the whole of it for its passes
-    const bool small = filtered_test && filtered_test != test_attention_family && filtered_test != test_blocks &&
+    const bool small = filtered_test && filtered_test != test_attention_family && filtered_test != test_blocks_family &&
                        filtered_test != test_rel_attention &&
                        filtered_test != test_inkling2_loop_ctrl && filtered_test != test_gpt_oss;
     const int rows = small ? 16 : 1024, width = small ? 5120 : 16384;

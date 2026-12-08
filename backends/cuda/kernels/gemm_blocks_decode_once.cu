@@ -430,9 +430,12 @@ __global__ void __launch_bounds__(32 * WM * WN, 1)
 
 // CTA order of stage 2: a band of `swizzle_m` consecutive 128-row tiles of the activations is taken against every N
 // tile before the next band (the band and tn mapping at the top of k_gemm_q8_f32_pass).  Each activation tile (a_tile: 128 rows of int8 codes plus a
-// float scale per 32 values) is then read by every N tile of its band, and a CTA wave of resident CTAs (one per SM,
-// __launch_bounds__(.., 1)) shares one weight tile among `swizzle_m` CTAs: the band's activations must stay in the L2
-// while the wave streams the weights, so a taller band is better until the L2 cannot hold it.
+// float scale per 32 values) is then read by every N tile of its band, and a CTA wave of resident CTAs shares one
+// weight tile among `swizzle_m` CTAs: the band's activations must stay in the L2 while the wave streams the weights,
+// so a taller band is better until the L2 cannot hold it.  The wave is one CTA a SM by shared memory, not by the
+// launch bound (`__launch_bounds__(.., 1)` is a minimum the compiler plans registers for, no cap on residency): a
+// CTA's DecodeOnceSmem<128, 128, 2, 4, SUB> is 73,760 bytes (SUB 32) or 77,856 (SUB 16) and the driver keeps 1 KiB
+// of each CTA's, so two need 149,568 or 157,760 bytes against the 102,400 of an sm_120 SM (100 KiB).
 //
 // What the budget is made of (no sweep of it was run: the order of tiles moves no bit, each tile's sums are the
 // same, and the crossovers in the GPU's table were measured with this rule):

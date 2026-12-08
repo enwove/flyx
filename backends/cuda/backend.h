@@ -2164,6 +2164,11 @@ int estimate_load_layout_with_pinned_room(const flyx_model_desc* desc, const fly
                                          flyx_load_estimate* out, flyx_dense_stream_estimate* dense);
 int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, uint64_t free_vram,
                   uint64_t total_vram, flyx_load_estimate* out);
+// The prefill buffers' quote estimate_load reports (prefill_fixed_bytes + rows x prefill_row_bytes) of a description
+// sized by its blocks' shapes, with `bo` as the open resolves it (the tuning table chosen): reads no device, so the
+// tests check the estimate's quote on the host.  False where the description is not sized by shape (no estimate then).
+bool estimate_prefill_quote(const flyx_model_desc& desc, const BackendOptions& bo, const flyx_open_options* opts,
+                            uint64_t* fixed, uint64_t* row);
 // The estimate's memo of which float matrices keep a float32 copy (lin_f32), emptied when a model closes.
 void forget_f32_copies();
 // The DV block i's selector token tables (DvBlock::sel_ta, sel_tb: [vocab][sel_rank] float32 each, counted with the
