@@ -85,6 +85,21 @@ interfaces::LayerPlacementInput layer_inputs_for(const OffloadPlan& plan, const 
   // resolves the measured mean or bound per pass; transfers default whole.
   in.copy_chunks = std::max(1, st.copy_chunks);
   in.copy_ring_slots = std::max(0, st.copy_ring_slots);
+  // A round with no layer streaming weights runs as one graph and stages the copy chunks ahead of the layers.
+  bool round_splits = false;
+  for (int l = 0; l < n_layers && !round_splits; ++l) {
+    const LayerStatic sl =
+        (size_t(l) < baked.layer_static.size()) ? baked.layer_static[size_t(l)] : LayerStatic{};
+    if (sl.direct_weight_access) continue;
+    const bool l_dense = (size_t(l) < plan.layers.size()) ? plan.layers[size_t(l)].dense_on_device
+                                                          : baked.residency_for(l).dense_on_device;
+    const int l_experts = std::max(0, sl.experts);
+    const int l_resident = (size_t(l) < plan.layers.size())
+                               ? std::max(0, std::min(plan.layers[size_t(l)].resident_experts, l_experts))
+                               : l_experts;
+    round_splits = !l_dense || l_resident < l_experts;
+  }
+  in.copy_staged_ahead = !round_splits;
 
   // Streaming flags and memory classes for non-resident layers.
   const bool layer_off_device = !lp.dense_on_device;

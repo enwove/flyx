@@ -7,7 +7,9 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <functional>
 #include <limits>
+#include <map>
 #include <sstream>
 
 #include "core/interfaces/atomic_file.h"
@@ -521,6 +523,10 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
   const int probe_ctx_hi = std::max(64, clamped_ctx);
   double min_pcie_stage_bytes = std::numeric_limits<double>::infinity();
   double max_pcie_stage_bytes = 0.0;
+  // Total bytes each distinct PCIe stage size moves across the candidates. The ladder below measures the dominant
+  // sizes themselves: a stage between two ladder points is otherwise bounded by scaling the smaller point
+  // proportionally, which prices a fixed-overhead-dominated 4 MiB point onto every multi-MiB chunk.
+  std::map<uint64_t, double> pcie_stage_total_bytes;
   if (layer_work && n_layers > 0) {
     for (const auto& cand : candidates) {
       for (int l = 0; l < n_layers; ++l) {
@@ -613,6 +619,7 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
                 if (st.bytes > 0.0 && std::isfinite(st.bytes)) {
                   min_pcie_stage_bytes = std::min(min_pcie_stage_bytes, st.bytes);
                   max_pcie_stage_bytes = std::max(max_pcie_stage_bytes, st.bytes);
+                  pcie_stage_total_bytes[uint64_t(std::ceil(st.bytes / 4096.0)) * 4096ull] += st.bytes;
                 }
               }
             }
@@ -843,6 +850,25 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
   if (max_pcie_stage_bytes > 0.0 && std::isfinite(max_pcie_stage_bytes)) {
     push_unique_pos(out.transfer_bytes, std::ceil(max_pcie_stage_bytes));
   }
+  {
+    // At most kDominantStageSizes extra points, largest total traffic first, skipping sizes the ladder already holds.
+    constexpr size_t kDominantStageSizes = 4;
+    std::vector<std::pair<double, uint64_t>> ranked;
+    for (const auto& [size, total] : pcie_stage_total_bytes) ranked.emplace_back(total, size);
+    std::sort(ranked.begin(), ranked.end(), std::greater<>());
+    size_t added = 0;
+    for (const auto& [total, size] : ranked) {
+      if (added >= kDominantStageSizes) break;
+      const double sz = double(size);
+      bool held = false;
+      for (double x : out.transfer_bytes) {
+        if (std::fabs(x - sz) <= 0.01 * sz) held = true;
+      }
+      if (held) continue;
+      out.transfer_bytes.push_back(sz);
+      ++added;
+    }
+  }
   std::sort(out.transfer_bytes.begin(), out.transfer_bytes.end());
 
   if (!out.transfer_bytes.empty()) {
@@ -869,7 +895,7 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
 }
 
 std::string startup_cache_key(const StartupCacheIdentity& id) {
-  return "startup_v4|" + sanitize(id.gpu_name) + "|" + std::to_string(id.mem_total) + "|sm" +
+  return "startup_v5|" + sanitize(id.gpu_name) + "|" + std::to_string(id.mem_total) + "|sm" +
          std::to_string(id.sm_major) + "." + std::to_string(id.sm_minor) + "x" + std::to_string(id.sm_count) + "|" +
          sanitize(id.driver_version) + "|" + sanitize(id.backend_name) + "|" + sanitize(id.backend_build);
 }

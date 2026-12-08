@@ -942,6 +942,7 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
       sc.work_input.placement.refine_selection = input_ptr->refine_selection;
       sc.work_input.placement.copy_chunks = input_ptr->copy_chunks;
       sc.work_input.placement.copy_ring_slots = input_ptr->copy_ring_slots;
+      sc.work_input.placement.copy_staged_ahead = input_ptr->copy_staged_ahead;
       sc.work_input.placement.refine_fetch_per_row = -1.0;
       sc.work_input.placement.refine_transfers_per_pass = 1;
       // Scenario B refinement fetch resolution (measured mean or bound):

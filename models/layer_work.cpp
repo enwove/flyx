@@ -501,7 +501,9 @@ int emit_attention_tail(WorkContext& ctx, int front, int index, const AttnTraffi
                            ctx.stage_pool, ctx.dims);
         out.stages[size_t(cs)].pinned_host = true;
         out.stages[size_t(cs)].needs_copy_start = true;
-        out.stages[size_t(cs)].depends_on.push_back(front);
+        // Staged ahead, a chunk needs its ring slot and nothing of the layer's own work; a split round starts it
+        // only when the layer's front has run.
+        if (!in.placement.copy_staged_ahead) out.stages[size_t(cs)].depends_on.push_back(front);
         if (slots > 0) {
           // One ring mechanism, copy instance: the chunk waits for its
           // round-robin slot; the slot frees only when the scan consumes

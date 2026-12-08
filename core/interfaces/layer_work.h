@@ -187,6 +187,10 @@ struct LayerPlacementInput {
   // modeled as an explicit edge (see copy_stage_h2d in models/layer_work.cpp).
   int copy_chunks = 1;
   int copy_ring_slots = 0;
+  // The round stages its copy chunks ahead on the copy stream: a chunk waits for its ring slot, not for the layer
+  // before it. False where the round runs split (a layer streams weights), because the backend then launches each
+  // layer's span as a graph of its own and starts nothing ahead (backends/cuda/regions/plan.cpp forward_nodes).
+  bool copy_staged_ahead = false;
   // Expert placement: resident experts of this layer, the cold experts, and
   // how the cold ones compute. On a MoE layer both lists must be explicit,
   // disjoint, and cover 0..n_experts-1 together: residency is never invented
