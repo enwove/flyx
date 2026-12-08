@@ -197,8 +197,8 @@ void RoundChooser::candidates(const std::vector<int32_t>& tokens, int in_flight,
                   size_t(pref_drafter) < stoppers_.size() && run_width_ > stoppers_[size_t(pref_drafter)].max_width());
   const bool past_adaptive = in_wide_run && pref_drafter >= 0 && size_t(pref_drafter) < stoppers_.size() &&
                              (*widths_)[pref] > stoppers_[size_t(pref_drafter)].max_width();
-  const bool use_adaptive = adaptive_on_ && pref_drafter >= 0 && !spec_.is_tree(pref) && !spec_.keeps_state(pref) &&
-                            stop_policy(pref_drafter) != nullptr && !past_adaptive;
+  const bool use_adaptive = !forced && adaptive_on_ && pref_drafter >= 0 && !spec_.is_tree(pref) &&
+                            !spec_.keeps_state(pref) && stop_policy(pref_drafter) != nullptr && !past_adaptive;
   if (use_adaptive) {
     // Scored as the widest plan it reaches where the controller prefers a wider one: it verifies no more drafts.
     const int reach = stoppers_[size_t(pref_drafter)].max_width();
@@ -388,6 +388,7 @@ void RoundChooser::trace_choice(const RoundChoice& choice, int context, int in_f
                 {"in_flight", in_flight}, {"round", choice.index}, {"width", choice.width},
                 {"drafter", choice.drafter}, {"lookup", choice.lookup}, {"adaptive", choice.adaptive},
                 {"cycle", !cycle_.empty()}, {"controller", controller}, {"forced", forced}, {"untried", untried},
+                {"retry_credit_ms", spec_.retry_credit_ms()}, {"plain_results", spec_.plain_results()},
                 {"plans", std::move(plans)}};
   if (choice.adaptive) {
     const flyx_stop_policy& p = *stop_policy(choice.drafter);
