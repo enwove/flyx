@@ -3293,6 +3293,8 @@ void test_moe_expert_tasks() {
     const bool nvfp4 = dtype == FLYX_DT_GGML_NVFP4;
     const char* name = nvfp4 ? "NVFP4" : block_type(dtype).name;
     for (int K : {2304, 1152, 4096, 96}) {
+      // (Long cases: K = 1152, whose lanes are 2304's kind, and 4096.  A K of a type is 274 checks.)
+      if (!g_long_cases && (K == 1152 || K == 4096)) continue;
       seed("inkling2_moe_expert_tasks_weights", dtype * 8192 + K);
       const int ldx = K + 3;
       float* x = up(randv(size_t(R) * ldx, 0.125));

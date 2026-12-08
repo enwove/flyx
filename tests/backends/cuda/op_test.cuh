@@ -27,6 +27,12 @@ using Vec = std::vector<double>;
 
 inline int g_fail = 0;
 
+// The families' long cases: a kernel's further shapes (a model's own sizes), the sizes whose float64 reference takes
+// seconds, the sweeps of every row count or configuration.  cuda_op_test --smoke (ctest's cuda_ops, which the quick
+// preset takes) leaves them out: every family runs there, on its shorter cases.  Every other run has them (ctest's
+// cuda_ops_whole: the run without an argument).  A new case that takes long goes under this.
+inline bool g_long_cases = true;
+
 // Every test draws its inputs from a sequence of its own, seeded by its name and parameters (FNV-1a of them), so a
 // test added, changed or reordered leaves the other tests' inputs as they were.  FLYX_OPS_SEED=S gives every
 // test other inputs (a tolerance is for any inputs, not for one set).

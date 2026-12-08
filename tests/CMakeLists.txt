@@ -1037,11 +1037,14 @@ if(TARGET flyx-cuda)
   target_include_directories(cuda_op_test PRIVATE ${CUDAToolkit_INCLUDE_DIRS})  # cold_driver.cpp's runtime calls
   add_dependencies(cuda_op_test flyx_gemm_tables)  # op_test_gemm.cu reads the generated tables
   set_target_properties(cuda_op_test PROPERTIES CUDA_ARCHITECTURES "${FLYX_CUDA_ARCHS}")
-  # cuda_ops, a smoke test (quick takes it): every family of the op tests but the long ones (--smoke), which
-  # cuda_ops_inkling2_rounds runs: Inkling-2's sublayer boundary and relative attention on the rows of rounds of
-  # several sequences, a round's relative attention with the lean key loop and with far key tiles.
+  # cuda_ops, a smoke test (quick takes it): every family of the op tests without its long cases, and without the
+  # long families (--smoke).  cuda_ops_whole is the run without an argument, which has them all: the long cases
+  # (g_long_cases in the families: a kernel's further shapes, the sizes whose float64 reference takes seconds, the
+  # sweeps of every row count or configuration) and the long families (Inkling-2's sublayer boundary and relative
+  # attention on the rows of rounds of several sequences, a round's relative attention with the lean key loop and
+  # with far key tiles).
   add_test(NAME cuda_ops COMMAND cuda_op_test --smoke)
-  add_test(NAME cuda_ops_inkling2_rounds COMMAND cuda_op_test --filter inkling2_rounds)
+  add_test(NAME cuda_ops_whole COMMAND cuda_op_test)
   add_dependencies(inkling2_test flyx-cuda)
   # A smoke test (quick takes it): the CUDA run without its long cases (--smoke: rounds of several sequences,
   # Inkling-2-Mini's head shape, the file of Q8_0 projections, the loop controllers of gate rank 32, a ring's
