@@ -2684,7 +2684,8 @@ bool moe_route_pass(const float* x, int ldx, RoundWeight W, int rows, int n_expe
     using T16 = std::integral_constant<int, 16>;
     using T24 = std::integral_constant<int, 24>;
     // the GPU table's rows a block for the shape, else the cuts above (the same bits at any)
-    const int ruled = route_pass_rows_a_block(opts(L).tuning, n_experts, K, rows);
+    constexpr bool kBf16 = std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(w)>>, bf16>;
+    const int ruled = route_pass_rows_a_block(opts(L).tuning, n_experts, K, kBf16, rows);
     const int rt = ruled ? ruled : rows < 1536 ? 8 : rows < 3072 ? 16 : 24;
     if (rt == 8) run(T8{}, std::integral_constant<int, NS ? NS : 4>{}, w);
     else if (rt == 16) run(T16{}, std::integral_constant<int, NS ? NS : 3>{}, w);

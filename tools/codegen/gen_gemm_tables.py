@@ -37,10 +37,13 @@ with one warp per row and no split-window state. Only the named SKU uses them.
 [[rel_flash_heads]], [[route_pass]], [[prefill_tc]] and [[q8_0_tiles]] name,
 for one shape and a band of a prompt pass's rows, which of two kernels or shapes
 with the same bits the named SKU takes: relative attention one head a block
-instead of the grouped three-head kernel (context "sliding" or "full"); the rows
-a block of the router's one-launch pass; a bf16 GEMM's tensor-core configuration
+instead of the grouped three-head kernel (for one cache dtype kv = "fp8" or
+"binary16", d_rel and the exact window, 0 for the full context); the rows a block
+of the router's one-launch pass (for one weight dtype, weights = "bf16" or
+"float32": the kernels' stagings differ); a bf16 GEMM's tensor-core configuration
 (kTcConfigs); a wide Q8_0 projection on gemm_q8_0_pass's tiles instead of the
-TMA kernel.  Only the named SKU uses them.
+TMA kernel.  Only the named SKU uses them, and only for a shape it names whole:
+a dtype, d_rel or window it does not name keeps the kernel's own choice.
 [[strata_placement]] entries spread the resident low-bit copies across the
 interior layers of a measured host-to-device transfer layout.
 
@@ -827,12 +830,14 @@ def blocks_decode_once_rules(path, table, sid):
 
 # section -> (shape keys, value keys, the least rows a band may start at)
 PREFILL_SHAPE_SECTIONS = {
-    "rel_flash_heads": (("nh", "nkv", "hd", "context"), (), MIN_PASS_ROWS),
-    "route_pass": (("experts", "k"), ("rows_a_block",), 257),  # fewer rows: linear_f32_pass and moe_route
+    "rel_flash_heads": (("nh", "nkv", "hd", "kv", "d_rel", "window"), (), MIN_PASS_ROWS),
+    "route_pass": (("experts", "k", "weights"), ("rows_a_block",), 257),  # fewer rows: linear_f32_pass and moe_route
     "prefill_tc": (("n", "k"), ("cfg",), MIN_PASS_ROWS),
     "q8_0_tiles": (("n", "k"), (), MIN_PASS_ROWS),
 }
 TC_CONFIGS = 8  # gemm_prefill.cu kTcTiles
+# the keys naming a dtype: their values, in the order of the 0 / 1 the tables emit (prefill_shapes.h's bool)
+PREFILL_SHAPE_DTYPES = {"kv": ("binary16", "fp8"), "weights": ("float32", "bf16")}
 
 
 def prefill_shape_rules(path, table, sid, section):
@@ -850,17 +855,20 @@ def prefill_shape_rules(path, table, sid, section):
         if (not isinstance(rows, list) or len(rows) != 2 or any(type(r) is not int for r in rows)
                 or not rows_from <= rows[0] <= rows[1] <= INF):
             raise SystemExit(f"{path}: {section} takes rows = [lo, hi] within {rows_from}..{INF}")
+        for f in shape_keys:
+            if f in PREFILL_SHAPE_DTYPES and rule[f] not in PREFILL_SHAPE_DTYPES[f]:
+                names = " or ".join(f'"{v}"' for v in PREFILL_SHAPE_DTYPES[f])
+                raise SystemExit(f"{path}: {section} takes {f} = {names}")
         if any(type(rule[f]) is not int or not 0 <= rule[f] <= INF for f in (*shape_keys, *value_keys)
-               if f != "context"):
+               if f not in PREFILL_SHAPE_DTYPES):
             raise SystemExit(f"{path}: {section} takes integers")
         if section == "rel_flash_heads":
-            if rule["context"] not in ("sliding", "full"):
-                raise SystemExit(f'{path}: rel_flash_heads takes context = "sliding" or "full"')
             if rule["hd"] != 128 or rule["nkv"] < 1 or rule["nh"] != 3 * rule["nkv"]:
                 raise SystemExit(f"{path}: rel_flash_heads takes the grouped kernel's shapes (nh = 3 nkv, hd 128)")
-            shape = (rule["nh"], rule["nkv"], rule["hd"], int(rule["context"] == "sliding"))
-        else:
-            shape = tuple(rule[f] for f in shape_keys)
+            if not 1 <= rule["d_rel"] <= 64:
+                raise SystemExit(f"{path}: rel_flash_heads takes d_rel within 1..64 (launch_rel_flash)")
+        shape = tuple(PREFILL_SHAPE_DTYPES[f].index(rule[f]) if f in PREFILL_SHAPE_DTYPES else rule[f]
+                      for f in shape_keys)
         if section == "route_pass" and (not 33 <= rule["experts"] <= 128 or rule["k"] < 8 or rule["k"] % 8
                                         or rule["rows_a_block"] not in (8, 16, 24)):
             raise SystemExit(f"{path}: route_pass takes 33..128 experts, k % 8 == 0 and rows_a_block 8, 16 or 24")
@@ -1170,8 +1178,8 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out.append("// A GPU's own choices between kernels or shapes that give the same bits, by shape and a pass's rows")
     out.append("// (variants/prefill_shapes.h).")
     for section, name, members in (
-            ("rel_flash_heads", "RelFlashHeads", "sku, nh, nkv, hd, sliding, lo, hi"),
-            ("route_pass", "RoutePass", "sku, experts, k, lo, hi, rows_a_block"),
+            ("rel_flash_heads", "RelFlashHeads", "sku, nh, nkv, hd, fp8, d_rel, window, lo, hi"),
+            ("route_pass", "RoutePass", "sku, experts, k, bf16, lo, hi, rows_a_block"),
             ("prefill_tc", "PrefillTc", "sku, n, k, lo, hi, cfg"),
             ("q8_0_tiles", "Q8_0Tiles", "sku, n, k, lo, hi")):
         entries = (prefill_shapes or {}).get(section, [])

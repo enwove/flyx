@@ -22,12 +22,15 @@ std::vector<uint8_t> bytes_of(const T* p, size_t n) {
 }
 
 // Inkling-2's relative attention (24 query heads, 8 K/V heads x 128, FP8 cache, window 1024 or the full context),
-// into float32 rows and into the output projection's 8-bit rows.
+// into float32 rows and into the output projection's 8-bit rows.  Passes of 17..33 rows after 1007..1009 tokens
+// (the bias table's extent 1024 reached by the pass's own rows: a pass's last warp holds rows past its end, which
+// take no relative bias and read no uninitialized register, under compute-sanitizer too) also run against the
+// kernel without attn_full_tiles, whose bits they must give.
 void test_rel_flash(int tuned, const KernelOptions& base, const Scratch& scratch) {
   constexpr int nh = 24, nkv = 8, hd = 128, dr = 16, extent = 1024, q_dim = nh * hd, kv_dim = nkv * hd;
   for (const int window : {1024, 0}) {
-    for (const int ctx : {0, 1500}) {
-      for (const int rows : {17, 33, 64, 65, 128, 129, 256, 257, 384, 561}) {
+    for (const int ctx : {0, 1007, 1008, 1009, 1500}) {
+      for (const int rows : {17, 18, 31, 33, 64, 65, 128, 129, 256, 257, 384, 561}) {
         seed("rel_flash_heads", window, ctx, rows);
         const size_t pos = size_t(ctx) + rows + 16;
         float* q = up(randv(size_t(rows) * q_dim, 0.3));
@@ -51,9 +54,10 @@ void test_rel_flash(int tuned, const KernelOptions& base, const Scratch& scratch
         DevParams* P = params(ctx);
         float* out = dev<float>(size_t(rows) * q_dim);
         float* part = dev<float>(attention_partial_floats(FLYX_MAX_ROWS, nh, hd, 8));
-        auto run = [&](int tuning, bool q8) {
+        auto run = [&](int tuning, bool q8, bool full_tiles = true) {
           KernelOptions o = base;
           o.tuning = tuning;
+          o.attn_full_tiles = full_tiles;
           Launch L;
           L.scratch = &scratch;
           L.opt = &o;
@@ -67,9 +71,11 @@ void test_rel_flash(int tuned, const KernelOptions& base, const Scratch& scratch
         };
         const std::string tag = std::string(window ? "sliding" : "full") + " ctx " + std::to_string(ctx) + " rows " +
                                 std::to_string(rows) +
-                                (rel_flash_heads(tuned, nh, nkv, hd, window > 0, rows) ? " (a block a head)" : "");
+                                (rel_flash_heads(tuned, nh, nkv, hd, true, dr, window, rows) ? " (a block a head)" : "");
         check("rel_flash_heads, float32 rows, " + tag, run(tuned, false) == run(-1, false));
         check("rel_flash_heads, 8-bit rows, " + tag, run(tuned, true) == run(-1, true));
+        if (rows <= 33 && ctx >= 1007 && ctx <= 1009)
+          check("rel_flash_heads, full tiles against none, " + tag, run(-1, false) == run(-1, false, false));
         for (void* p : {static_cast<void*>(q), static_cast<void*>(r), static_cast<void*>(bias),
                         static_cast<void*>(sink), static_cast<void*>(gate), static_cast<void*>(dk),
                         static_cast<void*>(dv), static_cast<void*>(ks), static_cast<void*>(vs), static_cast<void*>(P),
@@ -85,21 +91,24 @@ void test_route_pass(int tuned, const KernelOptions& base, const Scratch& scratc
   constexpr int E = 128, K = 2304, top = 8, most = 3361;
   seed("route_pass", E, K);
   float* x = up(randv(size_t(most) * K));
-  bf16* w = up_bf16(randv(size_t(E) * K, 0.02));
+  const Vec weights = randv(size_t(E) * K, 0.02);
+  bf16* w = up_bf16(weights);
+  float* w32 = up(weights);
   float* bias = up(randv(E, 0.02));
   float* logits = dev<float>(size_t(most) * E);
   int* idx = dev<int>(size_t(most) * top);
   float* ew = dev<float>(size_t(most) * top);
   for (const int rows : {257, 560, 561, 1120, 1121, 1680, 1681, 2240, 2241, 3361}) {
-    auto run = [&](int tuning) {
+    auto run = [&](int tuning, bool f32 = false) {
       KernelOptions o = base;
       o.tuning = tuning;
       Launch L;
       L.scratch = &scratch;
       L.opt = &o;
       CK(cudaMemset(idx, 0xff, size_t(rows) * top * 4));
-      const bool took = moe_route_pass(x, K, RoundWeight{nullptr, w}, rows, E, K, top, bias, true, true, 1e-20f, 8.f,
-                                       idx, ew, logits, L, nullptr);
+      const RoundWeight weight = f32 ? RoundWeight{w32, nullptr} : RoundWeight{nullptr, w};
+      const bool took = moe_route_pass(x, K, weight, rows, E, K, top, bias, true, true, 1e-20f, 8.f, idx, ew, logits, L,
+                                       nullptr);
       auto v = bytes_of(idx, size_t(rows) * top);
       const auto weights = bytes_of(ew, size_t(rows) * top);
       v.insert(v.end(), weights.begin(), weights.end());
@@ -107,10 +116,13 @@ void test_route_pass(int tuned, const KernelOptions& base, const Scratch& scratc
       return v;
     };
     check("route_pass rows " + std::to_string(rows) + " (" +
-              std::to_string(route_pass_rows_a_block(tuned, E, K, rows)) + " rows a block by the table)",
+              std::to_string(route_pass_rows_a_block(tuned, E, K, true, rows)) + " rows a block by the table)",
           run(tuned) == run(-1));
+    // float32 weights were not measured: the table's rule does not apply to them, whatever the rows
+    check("route_pass float32 weights rows " + std::to_string(rows) + " (the kernel's own cuts)",
+          run(tuned, true) == run(-1, true));
   }
-  for (void* p : {static_cast<void*>(x), static_cast<void*>(w), static_cast<void*>(bias), static_cast<void*>(logits),
+  for (void* p : {static_cast<void*>(x), static_cast<void*>(w), static_cast<void*>(w32), static_cast<void*>(bias), static_cast<void*>(logits),
                   static_cast<void*>(idx), static_cast<void*>(ew)})
     CK(cudaFree(p));
 }
@@ -189,10 +201,20 @@ void test_prefill_shapes() {
   std::printf("the GPU table's prompt-pass shapes (rtx5070ti), against the kernels without them\n");
   const int tuned = gemm_tuning_named("rtx5070ti");
   check("an rtx5070ti table", tuned >= 0);
+  // a rule names the shape it was measured on whole: no other cache dtype, d_rel or window, no float32 router weights
+  check("a shape the table did not measure keeps the kernel's own choice",
+        !rel_flash_heads(tuned, 24, 8, 128, false, 16, 1024, 1024) &&  // a binary16 cache
+            !rel_flash_heads(tuned, 24, 8, 128, true, 32, 1024, 1024) &&  // another d_rel
+            !rel_flash_heads(tuned, 24, 8, 128, true, 16, 512, 1024) &&   // another window
+            !rel_flash_heads(tuned, 24, 8, 128, true, 16, 2048, 1024) &&
+            !route_pass_rows_a_block(tuned, 128, 2304, false, 1024) &&  // float32 weights
+            !route_pass_rows_a_block(tuned, 128, 2304, false, 2241));
   check("its rules choose, and no table's none",
-        rel_flash_heads(tuned, 24, 8, 128, true, 1024) && !rel_flash_heads(-1, 24, 8, 128, true, 1024) &&
-            rel_flash_heads(tuned, 24, 8, 128, false, 1024) && !rel_flash_heads(tuned, 24, 8, 128, false, 200) &&
-            route_pass_rows_a_block(tuned, 128, 2304, 1024) == 16 && route_pass_rows_a_block(-1, 128, 2304, 1024) == 0 &&
+        rel_flash_heads(tuned, 24, 8, 128, true, 16, 1024, 1024) &&
+            !rel_flash_heads(-1, 24, 8, 128, true, 16, 1024, 1024) &&
+            rel_flash_heads(tuned, 24, 8, 128, true, 16, 0, 1024) && !rel_flash_heads(tuned, 24, 8, 128, true, 16, 0, 200) &&
+            route_pass_rows_a_block(tuned, 128, 2304, true, 1024) == 16 &&
+            route_pass_rows_a_block(-1, 128, 2304, true, 1024) == 0 &&
             prefill_tc_cfg(tuned, 64, 4608, 1024) == 6 && prefill_tc_cfg(-1, 64, 4608, 1024) == -1 &&
             q8_0_tiles(tuned, 6528, 2304, 1024) && !q8_0_tiles(tuned, 1024, 2304, 1024) &&
             !q8_0_tiles(-1, 6528, 2304, 1024));

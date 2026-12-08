@@ -24,52 +24,64 @@ expert_prefill_rows = 32
 # Inkling-2's relative attention, one query head a block instead of a K/V head's three: the grouped kernel's 240
 # registers a thread leave one block an SM.  Sliding window 1024, rows grouped / per head: 128 181 / 113, 512 357 /
 # 234, 1024 706 / 387, 4096 2767 / 1487, 16384 10788 / 5783; full context (16K before the pass) 1024 4864 / 3887,
-# 16384 101777 / 78899.  Full-context passes of 129-256 rows keep the grouped kernel (64K of context: 4381 / 4963).
+# 16384 101777 / 78899 (FP8 cache, d_rel 16; a binary16 cache, another d_rel or window keeps the grouped kernel).
+# Full-context passes of 129-256 rows keep the grouped kernel (64K of context: 4381 / 4963).
 [[rel_flash_heads]]
 nh = 24
 nkv = 8
 hd = 128
-context = "sliding"
+kv = "fp8"
+d_rel = 16
+window = 1024
 rows = [17, 1048576]
 
 [[rel_flash_heads]]
 nh = 24
 nkv = 8
 hd = 128
-context = "full"
+kv = "fp8"
+d_rel = 16
+window = 0
 rows = [17, 128]
 
 [[rel_flash_heads]]
 nh = 24
 nkv = 8
 hd = 128
-context = "full"
+kv = "fp8"
+d_rel = 16
+window = 0
 rows = [257, 1048576]
 
-# The router's one-launch pass, 128 experts over 2304: the rows a block that cover the pass in the fewest waves of
+# The router's one-launch pass, 128 experts over 2304 in bf16 (the measured weights; float32 weights keep the kernel's
+# own cuts): the rows a block that cover the pass in the fewest waves of
 # 70 blocks.  8 / 16 / 24 rows a block: 560 rows 35.2 / 41.6 / 58.5, 561 62.6 / 41.8 / 59.3, 1120 66.6 / 41.8 / 54.4,
 # 1121 91.3 / 76.6 / 54.4, 1681 119.0 / 80.5 / 100.3, 2241 150.7 / 115.2 / 106.6, 16384 825.6 / 581.3 / 516.1.
 [[route_pass]]
 experts = 128
 k = 2304
+weights = "bf16"
 rows = [561, 1120]
 rows_a_block = 16
 
 [[route_pass]]
 experts = 128
 k = 2304
+weights = "bf16"
 rows = [1121, 1680]
 rows_a_block = 24
 
 [[route_pass]]
 experts = 128
 k = 2304
+weights = "bf16"
 rows = [1681, 2240]
 rows_a_block = 16
 
 [[route_pass]]
 experts = 128
 k = 2304
+weights = "bf16"
 rows = [2241, 1048576]
 rows_a_block = 24
 
