@@ -2987,6 +2987,8 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     if (f.gate_up.n_experts < E) CK(cudaMemsetAsync(rv.b.moe_idx, 0, size_t(R) * K * sizeof(int), st));
   }
   probe_stage(ps, "moe_gpu", st);
+  if (ps.probe_routes)
+    CK(cudaMemcpyAsync(rv.b.moe_idx, ps.probe_routes, size_t(R) * K * sizeof(int), cudaMemcpyDeviceToDevice, st));
   // The unified cold-path entry point (cold_work_executor.h): every cold-expert execution (decode and prefill:
   // mapped, cpu, hybrid) flows through ColdWorkExecutor::dispatch and refuses unsupported mechanics explicitly.
   auto run_gpu_moe = [&](const ColdWorkPlan& plan) {

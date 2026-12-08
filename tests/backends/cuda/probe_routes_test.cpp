@@ -1,0 +1,78 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// The routes of a startup probe of a mapped layer's MoE GEMMs (backends/cuda/runtime/probe_routes.h): only experts on
+// the device, spread evenly, a row's experts apart.
+#include "backends/cuda/runtime/probe_routes.h"
+#include "tests/common/check.h"
+
+#include <algorithm>
+#include <map>
+#include <set>
+#include <vector>
+
+namespace {
+
+using flyx::cuda::probe_routes;
+using flyx::test::check;
+
+// Inkling-2-Mini's shape: 256 experts of which the first 64 are on the device, 8 per row.
+std::vector<uint8_t> first_n_on_device(size_t experts, size_t n) {
+  std::vector<uint8_t> v(experts, 0);
+  for (size_t e = 0; e < n; ++e) v[e] = 1;
+  return v;
+}
+
+void names_only_experts_on_the_device() {
+  // Resident experts need not be the first ones: the page holes any split leaves.
+  std::vector<uint8_t> on(256, 0);
+  for (size_t e : {3u, 17u, 18u, 40u, 41u, 99u, 130u, 200u, 201u, 255u}) on[e] = 1;
+  const auto routes = probe_routes(on, 4096, 8);
+  check(routes.size() == size_t(4096) * 8, "routes.size() == size_t(4096) * 8");
+  for (int e : routes) check(e >= 0 && e < 256 && on[size_t(e)], "e >= 0 && e < 256 && on[size_t(e)]");
+}
+
+void spreads_pairs_evenly() {
+  for (int rows : {1, 2, 17, 512, 4096}) {
+    const auto on = first_n_on_device(256, 64);
+    const auto routes = probe_routes(on, rows, 8);
+    std::map<int, int> per_expert;
+    for (int e : routes) ++per_expert[e];
+    const int pairs = rows * 8;
+    int lo = pairs, hi = 0;
+    for (int e = 0; e < 64; ++e) {
+      const int n = per_expert.count(e) ? per_expert[e] : 0;
+      lo = std::min(lo, n);
+      hi = std::max(hi, n);
+    }
+    check(hi - lo <= 1, "hi - lo <= 1");  // pairs / 64 or one more
+    check(per_expert.size() == size_t(std::min(pairs, 64)), "per_expert.size() == size_t(std::min(pairs, 64))");
+  }
+}
+
+void keeps_a_rows_experts_apart() {
+  const auto routes = probe_routes(first_n_on_device(256, 64), 4096, 8);
+  for (size_t r = 0; r < 4096; ++r) {
+    std::set<int> row(routes.begin() + ptrdiff_t(r * 8), routes.begin() + ptrdiff_t(r * 8 + 8));
+    check(row.size() == 8, "row.size() == 8");
+  }
+  // Fewer experts on the device than top_k: a row repeats one (the probe still times the kernel on resident pages).
+  const auto few = probe_routes(first_n_on_device(256, 3), 4, 8);
+  check(few.size() == 32, "few.size() == 32");
+  for (int e : few) check(e >= 0 && e < 3, "e >= 0 && e < 3");
+}
+
+void refuses_nothing_on_the_device() {
+  check(probe_routes(std::vector<uint8_t>(256, 0), 4096, 8).empty(), "probe_routes(std::vector<uint8_t>(256, 0), 4096, 8).empty()");
+  check(probe_routes(first_n_on_device(256, 64), 0, 8).empty(), "probe_routes(first_n_on_device(256, 64), 0, 8).empty()");
+  check(probe_routes(first_n_on_device(256, 64), 4096, 0).empty(), "probe_routes(first_n_on_device(256, 64), 4096, 0).empty()");
+  check(probe_routes({}, 4096, 8).empty(), "probe_routes({}, 4096, 8).empty()");
+}
+
+}  // namespace
+
+int main() {
+  names_only_experts_on_the_device();
+  spreads_pairs_evenly();
+  keeps_a_rows_experts_apart();
+  refuses_nothing_on_the_device();
+  return flyx::test::finish("probe_routes_test");
+}

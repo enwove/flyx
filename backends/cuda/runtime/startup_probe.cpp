@@ -35,6 +35,7 @@
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
+#include "backends/cuda/runtime/probe_routes.h"
 #include "flyx/gemm_tables.inc"
 
 namespace flyx::cuda {
@@ -952,6 +953,24 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
     CK(create_event_flags(&stage_end, cudaEventDefault));
     CK(create_event_flags(&block_end, cudaEventDefault));
 
+    // A mapped layer's cold experts are not "GPU experts": measure the GEMMs on pairs spread over the experts that
+    // are on the device (Pass::probe_routes), as bypass_cold_cpu says.
+    const int* device_routes = nullptr;
+    if (req->bypass_cold_cpu == 1 && !is_round) {
+      const auto* mf = std::get_if<MoeBlock>(&blk);
+      if (mf && mf->mapped && mf->mapped->resident && mf->top_k > 0 && mf->n_experts > 0) {
+        std::vector<uint8_t> on_device(size_t(mf->n_experts));
+        CK(cudaMemcpy(on_device.data(), mf->mapped->resident, on_device.size(), cudaMemcpyDeviceToHost));
+        const std::vector<int> routes = probe_routes(on_device, R, mf->top_k);
+        if (!routes.empty()) {
+          int* dev_routes = s.alloc<int>(routes.size());
+          CK(cudaMemcpyAsync(dev_routes, routes.data(), routes.size() * sizeof(int), cudaMemcpyHostToDevice, s.st));
+          CK(cudaStreamSynchronize(s.st));
+          device_routes = dev_routes;
+        }
+      }
+    }
+
     auto run_block = [&](bool with_probe) {
       if (req->bypass_cold_cpu == 2) {
         const auto* mf = std::get_if<MoeBlock>(&blk);
@@ -1037,6 +1056,7 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
       ps.res = &res_state;
       ps.bypass_cold_cpu = (req->bypass_cold_cpu != 0);
       ps.moe_probe_k = (req->bypass_cold_cpu >= 10) ? (req->bypass_cold_cpu - 10) : 0;
+      ps.probe_routes = device_routes;
       if (with_probe) ps.stage_probe = {&StageCollector::on_enter, &collector};
 
       const bool wrapped = m->offload && m->offload->wraps_node(size_t(req->block_index));
