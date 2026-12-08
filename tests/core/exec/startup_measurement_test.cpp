@@ -93,6 +93,31 @@ std::vector<plan::OffloadPlan> make_candidates() {
   return {p1, p2};
 }
 
+void test_resident_experts_contribute_startup_work() {
+  const auto baked = make_baked(1);
+  const auto opened = plan::make_uniform_plan(2, true, 8, 8);
+  const auto work = [](int layer, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+    interfaces::LayerWork result;
+    const auto& rows = in.expert_rows->rows_per_expert[size_t(layer)];
+    double pairs = 0;
+    for (const double count : rows) pairs += count;
+    if (pairs == 0) return result;
+    auto& stage = result.stages.emplace_back();
+    stage.stage_id = "moe_gpu";
+    stage.kernel = "resident_moe";
+    stage.dims = make_dims(512);
+    stage.device = interfaces::WorkStage::Device::gpu;
+    stage.work_axis = interfaces::WorkStage::WorkAxis::flops;
+    stage.flops = pairs;
+    return result;
+  };
+  const auto scopes = exec::collect_scopes_to_measure(baked, {opened}, work, 8, 64, {}, {}, {}, false);
+  const auto stage = std::find_if(scopes.kernels.begin(), scopes.kernels.end(),
+                                  [](const auto& k) { return k.scope.kernel == "resident_moe"; });
+  check(stage != scopes.kernels.end() && stage->aliases.front().max_work_for(1, 0) == 2.0,
+        "startup must sample all routed pairs in a fully resident layer");
+}
+
 exec::StartupProbeOps make_healthy_ops(int* kernel_calls, int* pcie_calls, int* res_calls, int* graph_calls) {
   exec::StartupProbeOps ops;
   ops.now_ms = [fake_now = 0.0]() mutable {
@@ -1589,6 +1614,7 @@ void test_remeasure_cold_start_work_contradiction() {
 }  // namespace
 
 int main() {
+  test_resident_experts_contribute_startup_work();
   test_scope_dedup_and_measurement();
   test_persistence_and_incremental_reload();
   test_refusals_vram_skip_and_contradiction();

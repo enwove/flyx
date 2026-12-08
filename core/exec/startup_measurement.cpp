@@ -364,9 +364,13 @@ void build_expert_row_counts_for_shape(const plan::BakedState& baked, const inte
   const int cold_n = static_cast<int>(place.cold_expert_indices.size());
   const int top_k =
       (size_t(layer_idx) < baked.layer_static.size()) ? std::max(1, baked.layer_static[size_t(layer_idx)].top_k) : 1;
-  const int d = std::min(cold_n, r * top_k);
-  out_rc.rows_per_expert[size_t(layer_idx)] =
-      plan::bound_rows_per_expert(experts, place.cold_expert_indices, plan::ExpertTouch{d, double(r) * double(top_k)});
+  const int64_t pairs = int64_t(r) * top_k;
+  const int distinct_cold = int(std::min<int64_t>(cold_n, pairs));
+  const double cold_pairs = double(std::min(pairs, int64_t(distinct_cold) * r));
+  // Every routed pair needs compute, even when the placement has no cold experts.
+  plan::bound_rows_per_expert_into(experts, top_k, r, place.gpu_experts, place.cold_expert_indices,
+                                   plan::ExpertTouch{distinct_cold, cold_pairs, plan::ExpertTouchKind::physical_bound},
+                                   out_rc.rows_per_expert[size_t(layer_idx)]);
   out_rc.counted_by = interfaces::BytesCountedBy::bound;
 }
 
