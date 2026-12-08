@@ -1097,9 +1097,10 @@ int alloc_loan_prefill(flyx_bmodel* m, flyx_plan* p, int rows) {
   try {
     auto align256 = [](size_t bytes) { return (bytes + 255) / 256 * 256; };
     total = prefill_set_bytes(m, rows, 0);  // laid out as one pass: a temporary plan runs no layer-major passes
-    base = keeping ? lent_pages_range(total, pieces.get(), &m->lent_pages) : device_pieces(total, pieces.get());
+    base = keeping ? lent_pages_range(total, pieces.get(), &m->lent_pages)
+                   : loan_pieces(total, pieces.get(), m->loan_va);
     if (keeping) m->lent_pages.free_kept();  // what the buffers leave: the loan's lent bytes less its workspace
-    held = pieces->bytes;
+    held = pieces->mapped;
     if (!base) {
       pieces.reset();
       base = device_malloc(total);

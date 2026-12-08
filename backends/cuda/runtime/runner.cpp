@@ -2353,6 +2353,16 @@ int startup_measure_pass_work(flyx_bmodel* m, const flyx_startup_stage_req& req,
       std::snprintf(out.stages[0].stage_id, sizeof(out.stages[0].stage_id), "row_buffer_alloc_ms");
       std::snprintf(out.stages[1].stage_id, sizeof(out.stages[1].stage_id), "row_buffer_free_ms");
       const int repeats = std::max(3, req.repeats);
+      {
+        // The first loan of a model reserves the address range every later loan reuses (LoanVa): the series is what a
+        // loan costs once the range exists, and serving's loans find it so (a request's first one is this model's).
+        flyx_plan warm{};
+        if (const int rc = alloc_loan_prefill(m, &warm, req.rows); rc != 0) {
+          out.vram_skipped = rc == FLYX_ERR_OOM;
+          return rc;
+        }
+        free_loan_prefill(m, &warm);
+      }
       for (int rep = 0; rep < repeats; ++rep) {
         flyx_plan probe{};
         const auto start = Clock::now();

@@ -805,10 +805,29 @@ struct LentPages {
 // Device memory as one address range mapped from pieces of kPieceBytes (the last one shorter), so Windows places it
 // as it does allocations that small (kPiecesFloor); freed with the object.  alias: one piece of the granularity
 // mapped at every offset, for a sequence that is only captured, never run (graphs.cpp count_round_graphs).
+// The address range a model's prefill loans reuse.  cuMemAddressReserve costs 60 to 140 ms whatever the range's size
+// while the process holds gigabytes of pinned host memory (cudaHostAlloc: a model with layers offloaded holds them
+// there; 12 GB held, RTX 5070 Ti, Windows 11 26300, driver 610.88: 66 to 150 ms, 1 GB: 4 ms, none: 0.1 ms), and a
+// loan reserved its range afresh every time.  The first loan reserves the device's whole size of addresses, the loans
+// after it map their pieces into it and give it back unmapped (addresses only: no device memory).
+struct LoanVa {
+  std::mutex mu;
+  unsigned long long va = 0;
+  size_t bytes = 0;
+  LoanVa() = default;
+  LoanVa(const LoanVa&) = delete;
+  LoanVa& operator=(const LoanVa&) = delete;
+  ~LoanVa() { drop(); }
+  bool take(size_t want, unsigned long long* out_va, size_t* out_bytes);  // the cached range if it holds `want`
+  void give(unsigned long long range, size_t range_bytes);                // keeps the larger of it and the cached
+  void drop();                                                            // the cached range freed (runtime/tiers.cpp)
+};
+
 struct DevicePieces {
   unsigned long long va = 0;
-  size_t bytes = 0;   // the range's, a multiple of the granularity
+  size_t bytes = 0;   // the range's, a multiple of the granularity (a loan's: the whole range it reuses)
   size_t mapped = 0;  // of it mapped so far (what release unmaps)
+  std::shared_ptr<LoanVa> va_cache;  // release() gives the range back to it instead of freeing it (loan_pieces)
   std::vector<unsigned long long> handles;
   bool granule_mappings = false;
   LentPages* lent = nullptr;  // release() gives the handles to it while it keeps pages (lent_pages_range)
@@ -823,6 +842,8 @@ struct DevicePieces {
 // (device_room, pieces_floor) or the driver refuses a piece.  device_alias: the same range over one piece of physical
 // memory.
 void* device_pieces(size_t bytes, DevicePieces* out);
+// device_pieces over `cache`'s address range (reserved by the first call, the device's whole size of addresses).
+void* loan_pieces(size_t bytes, DevicePieces* out, const std::shared_ptr<LoanVa>& cache);
 void* device_alias(size_t bytes, DevicePieces* out);
 void* expert_pages(size_t total, size_t resident, DevicePieces* out, std::span<const uint8_t> placement = {});
 // `bytes` of device memory a granule a page, the pages `lent` keeps first, new ones for the rest (device_room's for
@@ -1100,6 +1121,7 @@ struct flyx_bmodel : ModelAllocations {
   bool prefill_dirty = false;           // true when prefill_slab was written by a strata session since last prefill
   size_t prefill_bytes = 0;
   std::atomic<size_t> loan_prefill_bytes{0}; // temporary plan-owned wide prefill buffers currently allocated
+  std::shared_ptr<flyx::cuda::LoanVa> loan_va = std::make_shared<flyx::cuda::LoanVa>();  // addresses the loans reuse
   flyx::cuda::LentPages lent_pages;          // keep_lent_pages: a prefill loan's device pages between its moves
   int* prefill_tok_host = nullptr;           // pinned staging for passes wider than s->rows_cap (under prefill_mu)
   size_t prefill_tok_host_cap = 0;

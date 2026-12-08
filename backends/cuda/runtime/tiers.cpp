@@ -200,6 +200,41 @@ size_t vmm_piece_bytes() {
   return v.missing.empty() && v.gran > 0 ? piece_of(v) : kPieceBytes;
 }
 
+bool LoanVa::take(size_t want, unsigned long long* out_va, size_t* out_bytes) {
+  std::lock_guard<std::mutex> lock(mu);
+  if (!va || bytes < want) return false;
+  *out_va = va;
+  *out_bytes = bytes;
+  va = 0;
+  bytes = 0;
+  return true;
+}
+
+void LoanVa::give(unsigned long long range, size_t range_bytes) {
+  unsigned long long freed = 0;
+  size_t freed_bytes = 0;
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    if (!va || range_bytes > bytes) {
+      freed = va;
+      freed_bytes = bytes;
+      va = range;
+      bytes = range_bytes;
+    } else {
+      freed = range;
+      freed_bytes = range_bytes;
+    }
+  }
+  if (freed) vmm().address_free(CUdeviceptr(freed), freed_bytes);
+}
+
+void LoanVa::drop() {
+  std::lock_guard<std::mutex> lock(mu);
+  if (va) vmm().address_free(CUdeviceptr(va), bytes);
+  va = 0;
+  bytes = 0;
+}
+
 void DevicePieces::release() {
   if (!va && handles.empty()) return;
   const Vmm& v = vmm();
@@ -212,11 +247,15 @@ void DevicePieces::release() {
     } else {
       unmap_pieces(v, CUdeviceptr(va), mapped);
     }
-    v.address_free(CUdeviceptr(va), bytes);
+    if (va_cache)
+      va_cache->give(va, bytes);  // addresses only, reused by the next loan
+    else
+      v.address_free(CUdeviceptr(va), bytes);
   }
   for (unsigned long long h : handles)
     if (!lent || !lent->keep(h)) v.release(CUmemGenericAllocationHandle(h));
   handles.clear();
+  va_cache.reset();
   va = 0;
   bytes = mapped = 0;
   granule_mappings = false;
@@ -257,16 +296,29 @@ namespace {
 // memory, so an operation the driver refuses turns pieces off for the process (vmm_supported, pieces_floor); a range
 // with host pages (expert_pages) only loses its own use, and its experts run on the CPU instead.
 template <class Map>
-void* map_range(size_t bytes, DevicePieces* out, Map&& map, bool device_only = true) {
+void* map_range(size_t bytes, DevicePieces* out, Map&& map, bool device_only = true,
+                const std::shared_ptr<LoanVa>& cache = nullptr) {
   const Vmm& v = vmm();
   out->release();
   if (!v.missing.empty() || g_vmm_fallback.load(std::memory_order_relaxed) || bytes == 0) return nullptr;
   const size_t total = round_up(bytes, v.gran);
   try {
     CUdeviceptr va = 0;
-    piece_check(v.reserve(&va, total, v.gran, 0, 0), "reserving device addresses", total);
+    size_t reserved = total;
+    unsigned long long cached = 0;
+    if (cache && cache->take(total, &cached, &reserved)) {
+      va = CUdeviceptr(cached);
+    } else {
+      if (cache) {  // the first loan reserves the device's size of addresses, every loan after it reuses them
+        size_t free_now = 0, device_total = 0;
+        CK(cudaMemGetInfo(&free_now, &device_total));
+        reserved = std::max(total, round_up(device_total, v.gran));
+      }
+      piece_check(v.reserve(&va, reserved, v.gran, 0, 0), "reserving device addresses", reserved);
+    }
     out->va = va;
-    out->bytes = total;
+    out->bytes = reserved;
+    out->va_cache = cache;
     map(v, va, total);
     CUmemAccessDesc access{};
     access.location = {CU_MEM_LOCATION_TYPE_DEVICE, v.device};
@@ -345,6 +397,25 @@ void* device_pieces(size_t bytes, DevicePieces* out) {
       out->mapped += n;
     }
   });
+}
+
+void* loan_pieces(size_t bytes, DevicePieces* out, const std::shared_ptr<LoanVa>& cache) {
+  const Vmm& v = vmm();
+  if (!vmm_supported() || bytes == 0) return nullptr;
+  device_room(round_up(bytes, v.gran), floor_of(v));
+  return map_range(
+      bytes, out,
+      [&](const Vmm& v, CUdeviceptr va, size_t total) {
+        create_pieces(v, total, &out->handles, "allocating device memory in pieces");
+        const size_t piece = piece_of(v);
+        for (size_t i = 0; out->mapped < total; ++i) {
+          const size_t n = std::min(piece, total - out->mapped);
+          piece_check(v.map(va + out->mapped, n, 0, CUmemGenericAllocationHandle(out->handles[i]), 0),
+                      "mapping device memory in pieces", total);
+          out->mapped += n;
+        }
+      },
+      true, cache);
 }
 
 void copy_expert_pages(const DevicePieces& a, size_t ai, const DevicePieces& b, size_t bi, uint8_t* scratch) {
