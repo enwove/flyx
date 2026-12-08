@@ -1048,9 +1048,9 @@ if(TARGET flyx-cuda)
   add_dependencies(inkling2_test flyx-cuda)
   # A smoke test (quick takes it): the CUDA run without its long cases (--smoke: rounds of several sequences,
   # Inkling-2-Mini's head shape, the file of Q8_0 projections, the loop controllers of gate rank 32, a ring's
-  # checkpoints by position and after the reply; and, of the cases it keeps one form of, the other forms:
-  # `long_cases` in the test).  The two runs below have them, and whatever the GPU's table makes the default is one
-  # of the two: no third registration.
+  # checkpoints by position and after the reply, an adapter's parts on wide rounds, far key tiles and loop
+  # controllers; and, of the cases it keeps one form of, the other forms: `long_cases` in the test).  The two runs
+  # below have them, and whatever the GPU's table makes the default is one of the two: no third registration.
   flyx_register_test(inkling2_cuda inkling2_test ${CMAKE_BINARY_DIR}/inkling2_assets/cuda cuda --smoke)
   # The whole run with programmatic dependent launch on and off in every CUDA load (golden_cuda_pdl's and
   # golden_cuda_no_pdl's pair for this stack's kernels): a kernel that reads what the one before it wrote ahead of

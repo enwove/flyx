@@ -607,7 +607,8 @@ void test_lora() {
 // An adapter's own kernels (linear_lora on float32 rows): lora_down_round and lora_down_rows (u = x a^T, unscaled)
 // and lora_up / lora_up_rows (y += (u scale) b^T) against float64; a round's kernels a row's bits alone (R);
 // lora_down_rows split over K (part, rows <= part_rows) the bits of its one-pass grid; the SwiGLU taking the second
-// products (LoraGlu) lora_up's bits added before swiglu_split.  K a multiple of 256 and one past it by 64.
+// products (LoraGlu) lora_up's bits added before swiglu_split.  K a multiple of 256 and one past it by 64.  The rows
+// of a round (up to 16), of a wide round (17 to FLYX_MAX_WIDE_ROWS: the round's kernels still) and of a prompt pass.
 void test_lora_kernels() {
   std::printf("adapters (lora_down_round, lora_down_rows, lora_up, lora_up_rows, swiglu_split with LoraGlu)\n");
   for (const int K : {512, 320})
@@ -622,7 +623,7 @@ void test_lora_kernels() {
       bf16 *da = up_bf16(a), *db = up_bf16(b);
       const int part_rows = 128;
       float* part = dev<float>(size_t(lora_down_part_floats(n, K, part_rows)));
-      for (const int rows : {1, 3, 16, 40, 128, 200}) {
+      for (const int rows : {1, 3, 16, 17, 40, FLYX_MAX_WIDE_ROWS, 128, 200}) {
         const std::string rt = tag + ", " + std::to_string(rows) + " rows";
         const Vec x = randv(size_t(rows) * K);
         float *dx = up(x), *u1 = dev<float>(size_t(rows) * n), *u2 = dev<float>(size_t(rows) * n),
@@ -725,7 +726,9 @@ void test_lora_kernels() {
 // second products, an expert's own b on the row's shared first product u) and moe_lora_down (down's first product, an
 // expert's own a on its pair's activations, weighted by the routing) against ops/moe/ref.h's float64 moe_lora_gate_up
 // and moe_lora_down on random routes; each row the bits it has alone (R).  Up's u and y columns after gate's, as the
-// MoE layer keeps them.  Small experts, and (long cases) Inkling-2-Mini's (8 of 128, intermediate 1152).
+// MoE layer keeps them.  Small experts, and (long cases) Inkling-2-Mini's (8 of 128, intermediate 1152).  The rows
+// of a round, and of a wide round (17 and FLYX_MAX_WIDE_ROWS), whose rows the generic MoE layer hands these kernels
+// at once.
 namespace {
 void moe_lora_case(int E, int K, int I, int r, int rows) {
   seed("moe lora", r, rows * 1000 + I);
@@ -793,7 +796,7 @@ void moe_lora_case(int E, int K, int I, int r, int rows) {
 
 void test_moe_lora() {
   std::printf("routed experts' adapters (moe_lora_gate_up, moe_lora_down)\n");
-  for (const int rows : {1, 5, 40}) {
+  for (const int rows : {1, 5, 17, 40, FLYX_MAX_WIDE_ROWS}) {
     for (const int r : {8, 16}) {
       moe_lora_case(8, 3, 80, r, rows);
       if (g_long_cases) moe_lora_case(128, 8, 1152, r, rows);  // Inkling-2-Mini's: 8 of 128, intermediate 1152

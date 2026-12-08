@@ -237,11 +237,12 @@ inline void tally_drafts(Engine* e, flyx_plan* const* plans, flyx_seq* const* se
 // round, the other sequences' rows are refused.  most (more sequences than one call takes: launch_batch's
 // FLYX_MAX_ROWS): every round the call of all the sequences is refused first, naming the sequences, with nothing of
 // it run (the sequences' entries and states afterwards are those of their rounds alone), and the round then goes out
-// in calls of `most` sequences at most, in order.  Returns the rounds launched together (calls of two sequences and
-// more).
+// in calls of `most` sequences at most, in order.  said: each sequence's tokens of the rounds it ran with the others,
+// after the one its prompt's end chose (its reply so far, where no round is rewound or restored).  Returns the rounds
+// launched together (calls of two sequences and more).
 inline int shared_rounds(Engine* e, const std::vector<RoundMember>& members, const std::string& what, int rounds = 12,
                          int rewind_at = -1, int checkpoint_at = -1, int restore_at = -1, bool logits = false,
-                         size_t most = 0) {
+                         size_t most = 0, std::vector<std::vector<int32_t>>* said = nullptr) {
   const auto* api = e->api();
   const size_t n = members.size();
   const int vocab = e->model().desc().vocab;
@@ -314,6 +315,10 @@ inline int shared_rounds(Engine* e, const std::vector<RoundMember>& members, con
       for (Seq* q : {&alone[i], &together[i]})
         must(api->set_oracle(q->s->seq(), oracle[i].data(), int32_t(oracle[i].size())) == 0, "set_oracle");
   }
+  if (said) {
+    said->assign(n, {});
+    for (size_t i = 0; i < n; ++i) (*said)[i].push_back(together[i].next);
+  }
   // A sequence's rows of the last round's logits; false where the backend refuses one.
   auto head_rows = [&](flyx_seq* s, int count, std::vector<float>* out) {
     out->assign(size_t(count) * size_t(vocab), 0.f);
@@ -376,6 +381,8 @@ inline int shared_rounds(Engine* e, const std::vector<RoundMember>& members, con
       ++launched;
     }
     for (size_t i = 0; i < n; ++i) must(api->read(seqs[i], &b[i]) == 0, "a round's entry");
+    for (size_t i = 0; said && i < n; ++i)
+      (*said)[i].insert((*said)[i].end(), b[i].tokens, b[i].tokens + b[i].n_tokens);
     for (size_t i = 0; logits && i < n; ++i) {
       if (b[i].n_drafts != 0) continue;
       std::vector<float> lb;
