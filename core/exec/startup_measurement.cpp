@@ -1453,7 +1453,9 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
     if (!res_cache->probed) {
       res_cache->probed = true;
       flyx_residency_cost cap{};
-      if (api->set_expert_residency(bm_for_residency, -1, &cap) != 0) {
+      const int capability = per_layer ? home_layers.apply(home_layers.counts, &cap)
+                                       : api->set_expert_residency(bm_for_residency, -1, &cap);
+      if (capability != 0) {
         res_cache->error = "backend refused residency capability query";
         r.error = res_cache->error;
         return r;

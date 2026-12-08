@@ -1391,7 +1391,8 @@ void test_residency_ladder_reaches_the_largest_feasible_split() {
   constexpr uint64_t unit = 300000000;
   constexpr int owners = 18, limit = 16;
   flyx_backend_api api{};
-  api.set_expert_residency = [](flyx_bmodel*, int32_t, flyx_residency_cost*) { return 0; };
+  // The exact movable backing accepts whole-layout transactions only.
+  api.set_expert_residency = [](flyx_bmodel*, int32_t, flyx_residency_cost*) { return 2; };
   int dropped = 0;
   exec::ResidencyHomeLayers home;
   // One physical owner's expert allocation is visited twice by the execution program.

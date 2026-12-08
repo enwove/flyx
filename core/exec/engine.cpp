@@ -12100,6 +12100,9 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       if (api_->startup_measure_stages(bm_, &query, &placement) == 0 && placement.ok) {
         model_layer_offset = 1;
         runtime_baked.layer_static.resize(runtime_baked.residency.size());
+        for (auto& layer : runtime_baked.layer_static) {
+          if (layer.shared_residency_layer >= 0) ++layer.shared_residency_layer;
+        }
         plan::LayerStatic embed, head;
         embed.kind = interfaces::LayerKind::embed;
         head.kind = interfaces::LayerKind::head;
@@ -12187,7 +12190,8 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     exec::ResidencyProbeSizes r_sizes;
     // The most any layer holds: layers an exact load placed apart hold different counts, some none.
     const int active_exp = plan::plan_max_resident_experts(new_planner_.active.placement);
-    if (dyn_.on && max_experts > 0 && active_exp > 0) {
+    const bool probes_move_experts = dyn_.on || runtime_placement.can_move(FLYX_WEIGHT_ROUTED_EXPERT);
+    if (probes_move_experts && max_experts > 0 && active_exp > 0) {
       const double ub = t_sizes.single_expert_bytes;
       r_sizes.small_shrink_bytes = ub;
       r_sizes.large_shrink_bytes = std::max(ub * double(std::max(2, active_exp / 4)), widest_layer_experts_b);
@@ -12233,10 +12237,22 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       }
     }
 
-    auto lw_fn = [m = model_.get(), model_layer_offset, sk = new_planner_stage_kernels_, msw = step4_moe_prefill_min_rows_,
-                  gmax = step4_gdn_round_max_rows_](int layer, const interfaces::LayerWorkInput& in) {
+    auto model_inputs = [model_layer_offset](int layer, const interfaces::LayerWorkInput& in,
+                                              interfaces::ExpertRowCounts& routing) {
       interfaces::LayerWorkInput full = in;
       full.layer_index = layer - model_layer_offset;
+      if (model_layer_offset && in.expert_rows && in.kind == interfaces::LayerKind::transformer) {
+        routing = *in.expert_rows;
+        auto& rows = routing.rows_per_expert;
+        if (!rows.empty()) rows.erase(rows.begin(), rows.begin() + std::min<size_t>(model_layer_offset, rows.size()));
+        full.expert_rows = &routing;
+      }
+      return full;
+    };
+    auto lw_fn = [m = model_.get(), model_inputs, sk = new_planner_stage_kernels_, msw = step4_moe_prefill_min_rows_,
+                  gmax = step4_gdn_round_max_rows_](int layer, const interfaces::LayerWorkInput& in) {
+      interfaces::ExpertRowCounts routing;
+      auto full = model_inputs(layer, in, routing);
       full.shape.moe_prefill_min_rows = msw;
       full.shape.gdn_round_max_rows = gmax;
       if (full.stage_kernels.empty() && !full.stage_kernels_ref && !sk.empty()) full.stage_kernels_ref = &sk;
@@ -12244,13 +12260,13 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       work.layer_index = layer;
       return std::optional<interfaces::LayerWork>(std::move(work));
     };
-    plan::LayerWorkIntoFn live_lw_into = [m = model_.get(), model_layer_offset, sk = new_planner_stage_kernels_,
+    plan::LayerWorkIntoFn live_lw_into = [m = model_.get(), model_inputs, sk = new_planner_stage_kernels_,
                                           msw = step4_moe_prefill_min_rows_, gmax = step4_gdn_round_max_rows_](
                                              int layer, const interfaces::LayerWorkInput& in,
                                              interfaces::LayerWork& out_lw,
                                              std::vector<interfaces::WorkStage>* pool) -> bool {
-      interfaces::LayerWorkInput full = in;
-      full.layer_index = layer - model_layer_offset;
+      interfaces::ExpertRowCounts routing;
+      auto full = model_inputs(layer, in, routing);
       full.shape.moe_prefill_min_rows = msw;
       full.shape.gdn_round_max_rows = gmax;
       if (full.stage_kernels.empty() && !full.stage_kernels_ref && !sk.empty()) full.stage_kernels_ref = &sk;
@@ -12268,10 +12284,10 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       return startup_representative_block(mdesc, scope);
     };
 
-    const int home_exp = dyn_.on ? plan::plan_max_resident_experts(new_planner_.active.placement) : -1;
+    const int home_exp = probes_move_experts ? plan::plan_max_resident_experts(new_planner_.active.placement) : -1;
     const int probe_max_ctx = std::max(ctx_max_probe, w_max) + FLYX_MAX_ROWS;
     exec::ResidencyHomeLayers home_layers;
-    if (dyn_.on && new_planner_.exact_load && flyx_backend_has_residency_layers(api_) &&
+    if (probes_move_experts && new_planner_.exact_load && flyx_backend_has_residency_layers(api_) &&
         new_planner_.layer_residency.size() == new_planner_.layer_meta.size()) {
       const auto groups = new_planner_expert_layer_groups(model_->desc(), int(new_planner_.layer_meta.size()));
       for (size_t l = 0; l < new_planner_.layer_meta.size(); ++l) {
@@ -12301,7 +12317,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       int made_for = 0;              // the widest width the current layout was made for (0: the load layout)
       uint64_t made_margin = 0;      // the bytes beside its workspace that layout keeps free for a probe's own buffers
       bool dirty = false;            // a change of the load layout was asked (it may stand part way where the backend stopped)
-      std::map<int, std::string> infeasible;
+      std::map<std::pair<int, uint64_t>, std::string> infeasible;
       std::vector<std::string> notes;
     };
     auto wide_room = std::make_shared<WideRoom>();
@@ -12317,11 +12333,12 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     }
     auto make_room_for = [this, wide_room, can_make_room, &last_decode_facts](int rows, uint64_t margin) -> bool {
       if (!can_make_room || rows <= 0) return false;
-      if (const auto known = wide_room->infeasible.find(rows); known != wide_room->infeasible.end()) return false;
+      const auto room_key = std::pair{rows, margin};
+      if (wide_room->infeasible.contains(room_key)) return false;
       if (wide_room->made_for >= rows && wide_room->made_margin >= margin) return true;
       auto refuse = [&](const std::string& why) {
-        // A margin a probe asked for beyond the workspace is one more try, not the width's verdict.
-        if (margin == 0) wide_room->infeasible[rows] = why;
+        // A refusal with extra margin applies only to the probe that asked for it.
+        wide_room->infeasible[room_key] = why;
         wide_room->notes.push_back(std::to_string(rows) + " rows" + (margin ? " (+" + std::to_string(margin >> 20) + " MB beside the workspace)" : std::string()) + ": " + why);
         return false;
       };
