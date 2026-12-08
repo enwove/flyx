@@ -138,6 +138,7 @@
         "FLYX_DRAFT_TREES": "",
         "FLYX_ADAPTIVE": "",
         "FLYX_LEARN_COSTS": "",
+        "FLYX_SPEC_TRACE": "",
         "FLYX_STRATA_PROFILE_DIR": "",
         "FLYX_PLAN_SHADOW": "",
         "FLYX_PLAN": "",
