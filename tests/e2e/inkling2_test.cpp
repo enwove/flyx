@@ -889,7 +889,7 @@ struct LoadOpts {
   std::vector<std::string> drafter_files{};
   std::string backend_opts{};
   std::string activations{};
-  std::string projector;
+  std::string projector{};
   std::string vision_quant = "exact", vision_device = "disk";
   bool draft_trees = false;  // EngineOptions::draft_trees: the drafters' trees beside their chains
   int verbose = 0;           // EngineOptions::verbose: the backend's own report on stderr
@@ -7082,8 +7082,8 @@ int main(int argc, char** argv) {
         test_fused_rounds(heads_gguf, what, prompt, 1e-6, kCpuKlBf16Trunk, "", false, false);
         const std::string loop = "attn_round_lean=0,attn_round_ctas=48";
         const auto as_is = round_logits(heads_gguf, "head_cert=0", prompt, 4);
-        for (const std::string form : {loop, std::string("attn_round_lean=0"), std::string("attn_round_ctas=48"),
-                                       std::string("attn_round_ctas=5")})
+        for (const std::string& form : {loop, std::string("attn_round_lean=0"), std::string("attn_round_ctas=48"),
+                                        std::string("attn_round_ctas=5")})
           check(!as_is.empty() && as_is == round_logits(heads_gguf, "head_cert=0," + form, prompt, 4),
                 what + ": plain rounds' logits bit for bit with " + form);
         auto lean = load_engine(heads_gguf.string(), "cuda");
@@ -7202,7 +7202,7 @@ int main(int argc, char** argv) {
           test_fused_rounds(q8_gguf, q8_what, prompt, 0, kCpuKlMixed, q8x, false);
           test_fused_rounds(q8_gguf, q8_what + ", far tiles", past, 0, kCpuKlMixed, q8x + far_opt + ",", false, true,
                             64);
-          for (const std::string opts : {std::string(), far_opt}) {
+          for (const std::string& opts : {std::string(), far_opt}) {
             const std::string how = opts.empty() ? "" : ", far tiles";
             auto generic = load_engine(q8_gguf.string(), "cuda",
                                        {.backend_opts = opts.empty() ? "fusion=0" : opts + ",fusion=0"});

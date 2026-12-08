@@ -806,7 +806,7 @@ struct BatchRounds {
     unsigned long long ran[FLYX_MAX_ROWS]{};  // each sequence's seq_no at its last launch (BatchKey::seqs' order)
     bool by_sequence = false;  // BatchPass::by_sequence of the round it holds
     DraftGroups drafted{};     // BatchPass::drafted of the round it holds (a graph of a whole round: its drafting too)
-    std::vector<signed char> kernels;  // a graph of rows alone: BatchRounds::seq_kernels of the round it was made of
+    std::vector<signed char> kernels{};  // a graph of rows alone: BatchRounds::seq_kernels of the round it was made of
   };
   cudaStream_t st = nullptr;
   // The round's narrow GEMMs of a stack beside its wide ones (Launch::side); ahead of the rows' pass, every other
