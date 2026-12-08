@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // A GPU table's choices between prompt-pass kernels (variants/prefill_shapes.h: rtx5070ti's
-// [[rel_flash_heads]]) give a row the bits the kernel without the rule gives, at every
+// [[rel_flash_heads]], [[route_pass]]) give a row the bits the kernel without the rule gives, at every
 // band's edges.
 #include "backends/cuda/variants/prefill_shapes.h"
 #include "tests/backends/cuda/op_test.cuh"
@@ -80,6 +80,41 @@ void test_rel_flash(int tuned, const KernelOptions& base, const Scratch& scratch
   }
 }
 
+// The one-launch router pass of 128 experts over 2304, the top 8 by a sigmoid and a selection bias.
+void test_route_pass(int tuned, const KernelOptions& base, const Scratch& scratch) {
+  constexpr int E = 128, K = 2304, top = 8, most = 3361;
+  seed("route_pass", E, K);
+  float* x = up(randv(size_t(most) * K));
+  bf16* w = up_bf16(randv(size_t(E) * K, 0.02));
+  float* bias = up(randv(E, 0.02));
+  float* logits = dev<float>(size_t(most) * E);
+  int* idx = dev<int>(size_t(most) * top);
+  float* ew = dev<float>(size_t(most) * top);
+  for (const int rows : {257, 560, 561, 1120, 1121, 1680, 1681, 2240, 2241, 3361}) {
+    auto run = [&](int tuning) {
+      KernelOptions o = base;
+      o.tuning = tuning;
+      Launch L;
+      L.scratch = &scratch;
+      L.opt = &o;
+      CK(cudaMemset(idx, 0xff, size_t(rows) * top * 4));
+      const bool took = moe_route_pass(x, K, RoundWeight{nullptr, w}, rows, E, K, top, bias, true, true, 1e-20f, 8.f,
+                                       idx, ew, logits, L, nullptr);
+      auto v = bytes_of(idx, size_t(rows) * top);
+      const auto weights = bytes_of(ew, size_t(rows) * top);
+      v.insert(v.end(), weights.begin(), weights.end());
+      v.push_back(uint8_t(took));
+      return v;
+    };
+    check("route_pass rows " + std::to_string(rows) + " (" +
+              std::to_string(route_pass_rows_a_block(tuned, E, K, rows)) + " rows a block by the table)",
+          run(tuned) == run(-1));
+  }
+  for (void* p : {static_cast<void*>(x), static_cast<void*>(w), static_cast<void*>(bias), static_cast<void*>(logits),
+                  static_cast<void*>(idx), static_cast<void*>(ew)})
+    CK(cudaFree(p));
+}
+
 }  // namespace
 
 void test_prefill_shapes() {
@@ -90,7 +125,9 @@ void test_prefill_shapes() {
         rel_flash_heads(tuned, 24, 8, 128, true, 1024) &&
             !rel_flash_heads(-1, 24, 8, 128, true, 1024) &&
             rel_flash_heads(tuned, 24, 8, 128, false, 1024) &&
-            !rel_flash_heads(tuned, 24, 8, 128, false, 200));
+            !rel_flash_heads(tuned, 24, 8, 128, false, 200) &&
+            route_pass_rows_a_block(tuned, 128, 2304, 1024) == 16 &&
+            route_pass_rows_a_block(-1, 128, 2304, 1024) == 0);
   // the engine's options: every prompt-pass option as the backend has it
   const KernelOptions engine;
   constexpr int rows = 4400, k_max = 4608;
@@ -98,6 +135,7 @@ void test_prefill_shapes() {
   unsigned char* mem = dev<unsigned char>(bytes);
   const Scratch scratch = scratch_in(mem, bytes, rows, k_max);
   test_rel_flash(tuned, engine, scratch);
+  test_route_pass(tuned, engine, scratch);
   CK(cudaDeviceSynchronize());
   CK(cudaFree(mem));
 }

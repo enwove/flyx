@@ -46,6 +46,33 @@ hd = 128
 context = "full"
 rows = [257, 1048576]
 
+# The router's one-launch pass, 128 experts over 2304: the rows a block that cover the pass in the fewest waves of
+# 70 blocks.  8 / 16 / 24 rows a block: 560 rows 35.2 / 41.6 / 58.5, 561 62.6 / 41.8 / 59.3, 1120 66.6 / 41.8 / 54.4,
+# 1121 91.3 / 76.6 / 54.4, 1681 119.0 / 80.5 / 100.3, 2241 150.7 / 115.2 / 106.6, 16384 825.6 / 581.3 / 516.1.
+[[route_pass]]
+experts = 128
+k = 2304
+rows = [561, 1120]
+rows_a_block = 16
+
+[[route_pass]]
+experts = 128
+k = 2304
+rows = [1121, 1680]
+rows_a_block = 24
+
+[[route_pass]]
+experts = 128
+k = 2304
+rows = [1681, 2240]
+rows_a_block = 16
+
+[[route_pass]]
+experts = 128
+k = 2304
+rows = [2241, 1048576]
+rows_a_block = 24
+
 # cuda_bench tune strata_placement (309K host-copy decode).
 [[strata_placement]]
 copies = 16
