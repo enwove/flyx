@@ -12413,6 +12413,11 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
                                            preopen_prefill.scopes_skipped_for_vram.end());
         srec.width_shortfalls = startup_rep.width_shortfalls;
         srec.midpoints = startup_rep.midpoints;
+        srec.clock_observations = std::move(preopen_prefill.clock_observations);
+        srec.clock_observations.insert(srec.clock_observations.end(),
+            std::make_move_iterator(startup_rep.clock_observations.begin()),
+            std::make_move_iterator(startup_rep.clock_observations.end()));
+        srec.remeasured_contradictions = startup_rep.remeasured_contradictions;
         srec.width_notes = wide_room->notes;
         step4_plan_trace_->write_startup(srec);
       }

@@ -1494,6 +1494,9 @@ void test_remeasure_cold_start_work_contradiction() {
     const bool measured = exec::run_startup_measurement(scopes, ops, {}, &speed, &report);
     check(calls[1] == 2 && calls[2] == 2 && calls[4] == 1,
           "startup revisits both sides of the work contradiction once");
+    check(report.remeasured_contradictions.size() == 1 &&
+              report.remeasured_contradictions.front().samples.lo.min_ms == 1.5,
+          "the original bad pair is retained even when the new measurements recover");
     check(measured == transient, "only a repeatable physical contradiction refuses startup: " + report.refusal_reason);
     if (transient) {
       const auto bound = plan::TimeSource(speed, plan::BatchKind::single).stage_ms(scope, 1.0, 1, 0);

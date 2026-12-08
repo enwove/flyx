@@ -426,6 +426,7 @@ bool mxfp4_inputs(const flyx_model_desc& desc, bool packed_blocks, std::string* 
 inline constexpr int kBackendDevice = 0;
 // runtime/device_stats.cpp: NVML figures of the device probe() chose.
 void remember_device(int device);
+flyx_startup_gpu_clocks device_clocks();
 int device_stats(flyx_device_stats* out);
 // The card as flyx_device_info names it (ABI 78): NVML's total memory (nvidia-smi's memory.total; 0 without NVML)
 // and whether a display is active on it (nvmlDeviceGetDisplayActive, else nvmlDeviceGetDisplayMode; -1 unknown).
@@ -2200,7 +2201,8 @@ const RegionImpl* resolve(const flyx_bmodel* m, const flyx_node& n, const Block*
 extern const RegionImpl kGeneric;  // every node's generic implementation
 std::string node_name(const flyx_node& n, const Block* b);
 void forward(const Pass& ps, int copy_prefix = 0);
-int startup_measure_pass_work(flyx_bmodel*, const flyx_startup_stage_req&, flyx_startup_stages_result&);
+int startup_measure_pass_work(flyx_bmodel*, const flyx_startup_stage_req&, flyx_startup_stages_result&,
+                              flyx_startup_clock_sample_fn record = nullptr, void* clock_context = nullptr);
 std::pair<uint64_t, uint64_t> startup_prefill_room(flyx_bmodel* m, int rows);
 void forward_target(const Pass& ps, int copy_prefix = 0);
 void draft_step_range(const Pass& ps, int start, int end);
@@ -2407,6 +2409,8 @@ int startup_measure_event_overhead(int32_t repeats, flyx_startup_point_result* o
 int startup_measure_pcie(int32_t direction, int32_t pinned, uint64_t bytes, int32_t repeats,
                          flyx_startup_point_result* out);
 int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, flyx_startup_stages_result* out);
+int startup_measure_clocked_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, flyx_startup_stages_result* out,
+                                   flyx_startup_clock_report* clocks, flyx_startup_clock_sample_fn record, void* context);
 int startup_measure_cpu_moe(flyx_bmodel* m, int32_t block_index, int32_t rows, int32_t cpu_threads, int32_t repeats,
                             flyx_startup_point_result* out);
 int startup_measure_graph_capture(flyx_bmodel* m, int32_t repeats, flyx_startup_point_result* out);

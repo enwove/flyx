@@ -2357,8 +2357,8 @@ int launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   return submit_round(p, s, g);
 }
 
-int startup_measure_pass_work(flyx_bmodel* m, const flyx_startup_stage_req& req,
-                              flyx_startup_stages_result& out) {
+int startup_measure_pass_work(flyx_bmodel* m, const flyx_startup_stage_req& req, flyx_startup_stages_result& out,
+                              flyx_startup_clock_sample_fn record, void* clock_context) {
   out = {};
   return guarded([&] {
     if (req.force_round == FLYX_STARTUP_PASS_PLACEMENT) {
@@ -2421,6 +2421,14 @@ int startup_measure_pass_work(flyx_bmodel* m, const flyx_startup_stage_req& req,
       return 0;
     }
     m->startup_cold_probes = true;
+    const auto read_clocks = [&] { return record ? device_clocks() : flyx_startup_gpu_clocks{-1, -1}; };
+    const auto record_clocks = [&](const char* stage, double ms, flyx_startup_gpu_clocks before,
+                                   flyx_startup_gpu_clocks after) {
+      if (!record) return;
+      flyx_startup_clock_sample sample{before, after, ms, ms, {}, 1};
+      std::snprintf(sample.stage_id, sizeof(sample.stage_id), "%s", stage);
+      record(clock_context, &sample);
+    };
     const int repeats = std::max(3, req.repeats);
     const bool dispatch = req.force_round == FLYX_STARTUP_ROUND_DISPATCH;
     const bool full_graph = req.force_round == interfaces::startup_decode_graph;
@@ -2501,6 +2509,7 @@ int startup_measure_pass_work(flyx_bmodel* m, const flyx_startup_stage_req& req,
           CK(cudaStreamSynchronize(s->st));
           const uint64_t captures = s->graph_stats.captured;
           const uint64_t uncaptured = s->graph_stats.without_graph;
+          const auto before = i >= 0 ? read_clocks() : flyx_startup_gpu_clocks{-1, -1};
           if (i >= 0) CK(cudaEventRecord(replay.begin, s->st));
           if (const int status = launch(plain, s, &sample); status != 0) return status;
           if (i >= 0) {
@@ -2521,11 +2530,13 @@ int startup_measure_pass_work(flyx_bmodel* m, const flyx_startup_stage_req& req,
           float replay_ms = 0;
           CK(cudaEventElapsedTime(&replay_ms, replay.begin, replay.end));
           add_sample(0, "decode_graph", replay_ms + read_ms, i);
+          record_clocks("decode_graph", replay_ms + read_ms, before, read_clocks());
           continue;
         }
         double submit_ms = -1;
         const uint64_t cap_before = m->graph_captures.load(std::memory_order_relaxed);
         const uint64_t ns_before = m->graph_capture_ns.load(std::memory_order_relaxed);
+        const auto before = i >= 0 ? read_clocks() : flyx_startup_gpu_clocks{-1, -1};
         s->startup_graph_submit_ms = &submit_ms;
         const int rc = launch(plain, s, &sample);
         s->startup_graph_submit_ms = nullptr;
@@ -2547,6 +2558,7 @@ int startup_measure_pass_work(flyx_bmodel* m, const flyx_startup_stage_req& req,
         if (const int status = read_result(s, &token); status != 0) return status;
         const double read_ms = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
         add_sample(0, "dispatch", submit_ms + read_ms, i);
+        record_clocks("dispatch", submit_ms + read_ms, before, read_clocks());
       }
     } else {
       if (req.block_index < 0 || size_t(req.block_index) >= m->blocks.size() || req.rows <= 0)
@@ -2611,13 +2623,16 @@ int startup_measure_pass_work(flyx_bmodel* m, const flyx_startup_stage_req& req,
       for (int rep = -1; rep < repeats; ++rep) {
         markers.used = 0;
         set_params(s, 0, 0, 0);
+        const auto before = rep >= 0 ? read_clocks() : flyx_startup_gpu_clocks{-1, -1};
         run();
         CK(cudaEventSynchronize(markers.events[markers.used - 1]));
         if (rep < 0) continue;
+        const auto after = read_clocks();
         for (size_t j = 1; j < markers.used; ++j) {
           float ms = 0;
           CK(cudaEventElapsedTime(&ms, markers.events[j - 1], markers.events[j]));
           add_sample(int(j - 1), markers.names[j - 1], ms, rep);
+          record_clocks(markers.names[j - 1], ms, before, after);
         }
       }
     }

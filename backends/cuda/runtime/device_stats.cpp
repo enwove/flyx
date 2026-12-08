@@ -400,6 +400,23 @@ void card_of(uint64_t* mem_card, int32_t* display) {
     *display = state != 0 ? 1 : 0;
 }
 
+flyx_startup_gpu_clocks device_clocks() {
+  flyx_startup_gpu_clocks out{-1, -1};
+  {
+    std::lock_guard<std::mutex> lock(g_nvml_mu);
+    if (!g_tried && !g_bus_id.empty()) {
+      g_tried = true;
+      open_nvml();
+    }
+    if (!g_ready) return out;
+  }
+  const Nvml& n = g_nvml;
+  unsigned int value = 0;
+  if (n.clock(n.dev, kClockSm, &value) == 0) out.sm_clock_mhz = int(value);
+  if (n.clock(n.dev, kClockMem, &value) == 0) out.mem_clock_mhz = int(value);
+  return out;
+}
+
 int device_stats(flyx_device_stats* out) {
   *out = {};
   out->util = out->mem_util = out->temp_c = out->sm_clock_mhz = out->pcie_gen = out->pcie_width = out->fan =

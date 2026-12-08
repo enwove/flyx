@@ -64,6 +64,13 @@ void test_enabled_trace_end_to_end_fake_data() {
     st.cache_hit = false;
     st.cache_key = "RTX5070Ti|591.44|build";
     st.scopes_measured = 14;
+    exec::StartupClockObservation clocks;
+    clocks.scope = "gemm_bf16";
+    clocks.request.rows = 1;
+    clocks.report = {{2800, 12000}, 12.5, 1};
+    clocks.samples.push_back({{500, 6000}, {900, 6000}, 1.5, 1.4, "gemm", 0});
+    clocks.samples.push_back({{2800, 12000}, {2800, 12000}, 0.5, 0.4, "gemm", 1});
+    st.clock_observations.push_back(std::move(clocks));
     writer.write_startup(st);
   }
 
@@ -74,7 +81,7 @@ void test_enabled_trace_end_to_end_fake_data() {
     s1.axis = "rows";
     s1.bound_mode = "exact_point";
     s1.bound_ms = 0.42;
-    s1.points = {{1, 0.40, 0.42, 4}, {32, 0.78, 0.81, 4}};
+    s1.points = {{1, 0.40, 0.42, 4, 2800, 12000}, {32, 0.78, 0.81, 4}};
     writer.write_speed_series(s1);
 
     exec::SpeedSeriesTraceRecord s2;
@@ -212,7 +219,11 @@ void test_enabled_trace_end_to_end_fake_data() {
   check(lines.size() == 9, "read back 9 non-empty JSONL lines");
 
   assert_contains(lines[0], "\"type\":\"startup_measurement\"", "line 0 is startup_measurement");
+  assert_contains(lines[0], "\"rejected_samples\":1", "clock warm-up and rejection totals are traced");
+  assert_contains(lines[0], "\"mem_clock_mhz_after\":6000,\"accepted\":false",
+                  "the clocks of rejected measurements remain traceable");
   assert_contains(lines[1], "\"type\":\"speed_series\"", "line 1 is speed_series");
+  assert_contains(lines[1], "\"sm_clock_mhz\":2800,\"mem_clock_mhz\":12000", "the priced sample keeps both clocks");
   assert_contains(lines[2], "\"bound_mode\":\"two_rule_bound\"", "line 2 has two_rule_bound");
   assert_contains(lines[3], "\"type\":\"prices_telemetry\"", "line 3 is prices_telemetry");
   assert_contains(lines[3], "\"merged_candidates\":24", "line 3 has merged_candidates");

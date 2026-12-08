@@ -2,6 +2,7 @@
 // The routes of a startup probe of a mapped layer's MoE GEMMs (backends/cuda/runtime/probe_routes.h): only experts on
 // the device, spread evenly, a row's experts apart.
 #include "backends/cuda/runtime/probe_routes.h"
+#include "backends/cuda/runtime/startup_clock.h"
 #include "tests/common/check.h"
 
 #include <algorithm>
@@ -92,6 +93,24 @@ void uses_device_staging_when_every_expert_is_cold() {
   }
 }
 
+void rejects_samples_outside_the_working_clock_band() {
+  using namespace flyx::cuda;
+  const flyx_startup_gpu_clocks reference{2900, 13801};
+  const flyx_startup_gpu_clocks stable{2865, 13801};
+  const flyx_startup_gpu_clocks low_sm{800, 13801}, low_memory{2900, 7001};
+  check(clock_sample_admitted(reference, stable, reference), "ordinary SM boost-bin variation is accepted");
+  check(!clock_sample_admitted(reference, low_sm, reference), "a ramping SM before the sample rejects it");
+  check(!clock_sample_admitted(reference, reference, low_memory), "a memory clock drop after launch rejects it");
+  check(!clock_sample_admitted(reference, reference, {-1, -1}), "missing readings cannot validate a known reference");
+  check(clock_sample_admitted({-1, -1}, {-1, -1}, {-1, -1}), "GPU backends without NVML still measure");
+
+  WorkingClockPlateau plateau;
+  check(!plateau.observe(low_sm, 0) && !plateau.observe(low_sm, 80),
+        "a short idle clock plateau cannot establish working clocks");
+  check(!plateau.observe(stable, 100) && !plateau.observe(reference, 130) && plateau.observe(reference, 145),
+        "both clocks must settle under sustained work before setting a reference");
+}
+
 }  // namespace
 
 int main() {
@@ -101,5 +120,6 @@ int main() {
   refuses_nothing_on_the_device();
   decode_probe_routes_use_resident_experts_at_both_work_sizes();
   uses_device_staging_when_every_expert_is_cold();
+  rejects_samples_outside_the_working_clock_band();
   return flyx::test::finish("probe_routes_test");
 }

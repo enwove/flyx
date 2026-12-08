@@ -958,7 +958,7 @@ nlohmann::json measurement_series_json(const plan::SpeedTable& speed, bool model
                      {"max_ms", p.max_ms},
                      {"sample_count", p.sample_count},
                      {"bytes", p.bytes},
-                     {"sm_clock_mhz", p.sm_clock_mhz}});
+                     {"sm_clock_mhz", p.sm_clock_mhz}, {"mem_clock_mhz", p.mem_clock_mhz}});
     }
     s["points"] = std::move(pts);
     series.push_back(std::move(s));
@@ -998,6 +998,7 @@ void load_measurement_series_json(const nlohmann::json& j, plan::SpeedTable& spe
           p.sample_count = jp.value("sample_count", 0);
           p.bytes = jp.value("bytes", 0.0);
           p.sm_clock_mhz = jp.value("sm_clock_mhz", -1);
+          p.mem_clock_mhz = jp.value("mem_clock_mhz", -1);
           ms.points.push_back(p);
         }
       }
@@ -1739,9 +1740,45 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
     };
   }
   if (find_rep_block && flyx_backend_has_startup_probe(api) && api->startup_measure_stages && bm_for_residency) {
-    auto sm_clock = [api]() {
-      flyx_device_stats stats{};
-      return api->device_stats && api->device_stats(&stats) == 0 ? stats.sm_clock_mhz : -1;
+    auto clocks = std::make_shared<std::vector<StartupClockObservation>>();
+    auto steady_clocks = std::make_shared<flyx_startup_gpu_clocks>(flyx_startup_gpu_clocks{-1, -1});
+    ops.take_clock_observations = [clocks] {
+      std::vector<StartupClockObservation> out;
+      out.swap(*clocks);
+      return out;
+    };
+    auto measure_stages = [api, bm_for_residency, clocks, steady_clocks](const char* scope,
+        const flyx_startup_stage_req& req, flyx_startup_stages_result& out, BlockStageSample& sample) {
+      if (!flyx_backend_has_startup_clocked_stages(api)) {
+        const int rc = api->startup_measure_stages(bm_for_residency, &req, &out);
+        flyx_device_stats stats{};
+        if (api->device_stats && api->device_stats(&stats) == 0) {
+          sample.sm_clock_mhz = stats.sm_clock_mhz;
+          sample.mem_clock_mhz = stats.mem_clock_mhz;
+        }
+        return rc;
+      }
+      StartupClockObservation obs;
+      obs.scope = scope;
+      obs.request = req;
+      obs.report.steady = *steady_clocks;
+      const auto record = [](void* data, const flyx_startup_clock_sample* reading) {
+        static_cast<StartupClockObservation*>(data)->samples.push_back(*reading);
+      };
+      const int rc = api->startup_measure_clocked_stages(bm_for_residency, &req, &out, &obs.report, record, &obs);
+      *steady_clocks = obs.report.steady;
+      const auto reduce = [](int& current, int value) {
+        if (value > 0) current = current > 0 ? std::min(current, value) : value;
+      };
+      for (const auto& value : obs.samples) {
+        if (value.accepted != 1) continue;
+        for (const auto clocks : {value.before, value.after}) {
+          reduce(sample.sm_clock_mhz, clocks.sm_clock_mhz);
+          reduce(sample.mem_clock_mhz, clocks.mem_clock_mhz);
+        }
+      }
+      if (!obs.samples.empty() || obs.report.warmup_ms > 0) clocks->push_back(std::move(obs));
+      return rc;
     };
     ops.query_width_room = [api, bm_for_residency](int width) -> std::optional<StartupWidthRoom> {
       if (flyx_backend_has_prefill_workspace(api)) {
@@ -1759,7 +1796,7 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
       return StartupWidthRoom{width, std::bit_cast<uint64_t>(out.block_min_ms),
                               std::bit_cast<uint64_t>(out.block_max_ms)};
     };
-    ops.measure_pass_work = [api, bm_for_residency, sm_clock](int mode, int block, int rows, int context_pos, int repeats) {
+    ops.measure_pass_work = [api, measure_stages](int mode, int block, int rows, int context_pos, int repeats) {
       flyx_startup_stage_req req{};
       req.block_index = block;
       req.rows = rows;
@@ -1768,19 +1805,18 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
       req.force_round = mode;
       flyx_startup_stages_result out{};
       BlockStageSample sample;
-      if (api->startup_measure_stages(bm_for_residency, &req, &out) != 0 || !out.ok) {
+      if (measure_stages("pass_work", req, out, sample) != 0 || !out.ok) {
         sample.error = api->last_error ? api->last_error() : "fixed work probe failed";
         return sample;
       }
       sample.ok = true;
-      sample.sm_clock_mhz = sm_clock();
       for (int i = 0; i < out.n_stages && i < 16; ++i) {
         const auto& s = out.stages[i];
         sample.stages.push_back({s.stage_id, s.min_ms, s.max_ms, s.sample_count, {}});
       }
       return sample;
     };
-    auto run_stage_probe = [api, bm_for_residency, find_rep_block, probe_max_ctx, sm_clock](
+    auto run_stage_probe = [api, find_rep_block, probe_max_ctx, measure_stages](
                                int force_round, const plan::KernelScope& lead_scope,
                                const std::vector<std::string>& expected_stage_ids, int rows, int context_pos,
                                int repeats) -> BlockStageSample {
@@ -1814,7 +1850,7 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
       const int ctx_need = std::max(probe_max_ctx, std::max(0, context_pos) + rows + FLYX_MAX_ROWS + 64);
       req.probe_max_ctx = ctx_need;
       flyx_startup_stages_result out{};
-      if (api->startup_measure_stages(bm_for_residency, &req, &out) != 0) {
+      if (measure_stages(lead_scope.kernel.c_str(), req, out, sample) != 0) {
         sample.error = api->last_error ? api->last_error() : "startup_measure_stages failed";
         return sample;
       }
@@ -1827,7 +1863,6 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
       sample.max_sum_diff_ms = out.max_sum_diff_ms;
       sample.event_overhead_ms = out.event_overhead_ms;
       sample.sample_count = out.sample_count;
-      sample.sm_clock_mhz = sm_clock();
       if (out.error[0]) sample.error = out.error;
       for (int32_t i = 0; i < out.n_stages && i < 16; ++i) {
         BlockStageSample::Stage st;
@@ -1862,6 +1897,13 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
                              StartupMeasurementReport* report) {
   if (!speed || !report) return false;
   *report = StartupMeasurementReport{};
+  struct ClockObservations {
+    const StartupProbeOps& probes;
+    StartupMeasurementReport& report;
+    ~ClockObservations() {
+      if (probes.take_clock_observations) report.clock_observations = probes.take_clock_observations();
+    }
+  } record_clocks{ops, *report};
   report->branch_points = scopes.branch_points;
   const auto now_fn = ops.now_ms ? ops.now_ms : []() { return os::now_ms(); };
   const double start_ms = now_fn();
@@ -1939,7 +1981,7 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
         series.fixed_rows = point.rows;
       }
       series.points.push_back({point.rows, ctx, ctx, stage.work, measured->min_ms, measured->max_ms,
-                               measured->sample_count, 0, sample.sm_clock_mhz});
+                               measured->sample_count, 0, sample.sm_clock_mhz, sample.mem_clock_mhz});
       plan::insert_measurement_series(*speed, series, nullptr);
       ++report->scopes_measured;
       ++speed->version;
@@ -2196,6 +2238,7 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
               pt.max_ms = found_st->max_ms;
               pt.sample_count = found_st->sample_count;
               pt.sm_clock_mhz = bsample.sm_clock_mhz;
+              pt.mem_clock_mhz = bsample.mem_clock_mhz;
               per_entry_alias_pts[gi][ai].push_back(pt);
             }
             ++report->scopes_measured;
@@ -2226,6 +2269,11 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
         for (const auto& series : plan::build_measurement_series_index(trial)) {
           for (const auto& pair : series.contradictions) {
             if (pair.hi.max_ms >= pair.lo.min_ms) continue;
+            log::warn("flyx: startup work contradiction in %s: %d rows took %g..%g ms, %d rows took %g..%g ms. "
+                      "Remeasuring both.",
+                      ke.scope.kernel.c_str(), pair.lo.rows, pair.lo.min_ms, pair.lo.max_ms, pair.hi.rows,
+                      pair.hi.min_ms, pair.hi.max_ms);
+            report->remeasured_contradictions.push_back({ke.scope.kernel, pair});
             retry_rows.insert(pair.lo.rows);
             retry_rows.insert(pair.hi.rows);
           }
@@ -2250,6 +2298,7 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
               point.max_ms = measured->max_ms;
               point.sample_count = measured->sample_count;
               point.sm_clock_mhz = sample.sm_clock_mhz;
+              point.mem_clock_mhz = sample.mem_clock_mhz;
             }
           }
           log::info("flyx: startup remeasured %s rows %d: %g..%g ms",
@@ -2333,6 +2382,8 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
               pt.min_ms = found_st->min_ms;
               pt.max_ms = found_st->max_ms;
               pt.sample_count = found_st->sample_count;
+              pt.sm_clock_mhz = low_sample.sm_clock_mhz;
+              pt.mem_clock_mhz = low_sample.mem_clock_mhz;
               per_entry_alias_pts[gi][ai].push_back(pt);
             }
             ++report->scopes_measured;
@@ -2870,7 +2921,7 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
       ms.cpu_threads = probe.series->cpu_threads;
       ms.context_independent = true;
       ms.points.push_back({probe.rows, 0, 0, probe.work, point->min_ms, point->max_ms, point->sample_count,
-                           0, sample.sm_clock_mhz});
+                           0, sample.sm_clock_mhz, sample.mem_clock_mhz});
       plan::insert_measurement_series(*speed, ms, nullptr);
       ++speed->version;
       ++report->scopes_measured;

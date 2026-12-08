@@ -1776,7 +1776,7 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
         dst.scope = st.scope;
         dst.axis = st.axis;
         for (const auto& pt : st.points)
-          dst.points.push_back({pt.work, pt.min_ms, pt.max_ms, pt.sample_count, pt.sm_clock_mhz});
+          dst.points.push_back({pt.work, pt.min_ms, pt.max_ms, pt.sample_count, pt.sm_clock_mhz, pt.mem_clock_mhz});
         out.series.push_back(std::move(dst));
       }
     }
@@ -2078,7 +2078,7 @@ std::optional<PlanPrices> PlanPrices::build(const PlanDomain& domain, const std:
       dst.scope = st.scope;
       dst.axis = st.axis;
       for (const auto& pt : st.points)
-        dst.points.push_back({pt.work, pt.min_ms, pt.max_ms, pt.sample_count, pt.sm_clock_mhz});
+        dst.points.push_back({pt.work, pt.min_ms, pt.max_ms, pt.sample_count, pt.sm_clock_mhz, pt.mem_clock_mhz});
       out.series.push_back(std::move(dst));
     }
   }

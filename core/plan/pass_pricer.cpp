@@ -1925,7 +1925,7 @@ std::vector<SeriesTraceEntry> PassPricer::series_traces() const {
                   : (ls.varies == MeasurementSeries::Varies::context_length ? "context_length" : "bytes");
     for (const auto& p : ls.points) {
       const double work = ls.varies == MeasurementSeries::Varies::bytes ? (p.bytes > 0 ? p.bytes : p.work) : p.work;
-      st.points.push_back(SeriesTraceEntry::Point{work, p.min_ms, p.max_ms, p.sample_count, p.sm_clock_mhz});
+      st.points.push_back(SeriesTraceEntry::Point{work, p.min_ms, p.max_ms, p.sample_count, p.sm_clock_mhz, p.mem_clock_mhz});
     }
     out.push_back(std::move(st));
   }

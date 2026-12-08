@@ -101,6 +101,46 @@ std::string format_startup_trace(const StartupTraceRecord& rec) {
     os << ",\"lo_rows\":" << p.lo << ",\"hi_rows\":" << p.hi << ",\"rows\":" << p.midpoint
        << ",\"sm_clock_mhz\":" << p.sm_clock_mhz << ",\"reason\":\"interval_b_dropped\"}";
   }
+  os << "],\"clock_probes\":[";
+  for (size_t i = 0; i < rec.clock_observations.size(); ++i) {
+    if (i > 0) os << ',';
+    const auto& probe = rec.clock_observations[i];
+    os << "{\"scope\":";
+    append_json_escaped(os, probe.scope);
+    os << ",\"block\":" << probe.request.block_index << ",\"rows\":" << probe.request.rows
+       << ",\"context\":" << probe.request.context_pos << ",\"mode\":" << probe.request.force_round
+       << ",\"probe_work\":" << probe.request.bypass_cold_cpu
+       << ",\"steady_sm_clock_mhz\":" << probe.report.steady.sm_clock_mhz
+       << ",\"steady_mem_clock_mhz\":" << probe.report.steady.mem_clock_mhz
+       << ",\"clock_warmup_ms\":" << probe.report.warmup_ms
+       << ",\"rejected_samples\":" << probe.report.rejected_samples << ",\"samples\":[";
+    for (size_t j = 0; j < probe.samples.size(); ++j) {
+      if (j > 0) os << ',';
+      const auto& sample = probe.samples[j];
+      os << "{\"stage_id\":";
+      append_json_escaped(os, sample.stage_id);
+      os << ",\"stage_ms\":" << sample.stage_ms << ",\"block_ms\":" << sample.block_ms
+         << ",\"sm_clock_mhz\":" << sample.before.sm_clock_mhz
+         << ",\"mem_clock_mhz\":" << sample.before.mem_clock_mhz
+         << ",\"sm_clock_mhz_after\":" << sample.after.sm_clock_mhz
+         << ",\"mem_clock_mhz_after\":" << sample.after.mem_clock_mhz
+         << ",\"accepted\":" << (sample.accepted == 1 ? "true" : "false");
+      if (sample.accepted < 0) os << ",\"warmup\":true";
+      os << '}';
+    }
+    os << "]}";
+  }
+  os << "],\"remeasured_work_contradictions\":[";
+  for (size_t i = 0; i < rec.remeasured_contradictions.size(); ++i) {
+    if (i > 0) os << ',';
+    const auto& contradiction = rec.remeasured_contradictions[i];
+    const auto& pair = contradiction.samples;
+    os << "{\"scope\":";
+    append_json_escaped(os, contradiction.scope);
+    os << ",\"lo_rows\":" << pair.lo.rows << ",\"hi_rows\":" << pair.hi.rows
+       << ",\"lo_min_ms\":" << pair.lo.min_ms << ",\"lo_max_ms\":" << pair.lo.max_ms
+       << ",\"hi_min_ms\":" << pair.hi.min_ms << ",\"hi_max_ms\":" << pair.hi.max_ms << '}';
+  }
   os << "]}";
   return os.str();
 }
@@ -135,6 +175,7 @@ std::string format_speed_series_trace(const SpeedSeriesTraceRecord& rec) {
     os << "{\"work\":" << p.work << ",\"min_ms\":" << p.min_ms << ",\"max_ms\":" << p.max_ms
        << ",\"sample_count\":" << p.sample_count;
     if (p.sm_clock_mhz >= 0) os << ",\"sm_clock_mhz\":" << p.sm_clock_mhz;
+    if (p.mem_clock_mhz >= 0) os << ",\"mem_clock_mhz\":" << p.mem_clock_mhz;
     os << '}';
   }
   os << "]}";

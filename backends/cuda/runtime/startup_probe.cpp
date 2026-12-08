@@ -37,6 +37,7 @@
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "backends/cuda/runtime/offload/offload_runtime.h"
 #include "backends/cuda/runtime/probe_routes.h"
+#include "backends/cuda/runtime/startup_clock.h"
 #include "flyx/gemm_tables.inc"
 
 namespace flyx::cuda {
@@ -767,9 +768,12 @@ int startup_measure_pcie(int32_t direction, int32_t pinned, uint64_t bytes, int3
   }
 }
 
-int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, flyx_startup_stages_result* out) {
+int startup_measure_clocked_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, flyx_startup_stages_result* out,
+                                   flyx_startup_clock_report* clocks, flyx_startup_clock_sample_fn record,
+                                   void* clock_context) {
   if (!m || !req || !out) return fail("startup_measure_stages: null argument");
-  if (req->force_round < 0) return startup_measure_pass_work(m, *req, *out);
+  if (clocks) *clocks = {clocks->steady, 0, 0};
+  if (req->force_round < 0) return startup_measure_pass_work(m, *req, *out, record, clock_context);
   *out = {};
   if (device_lost()) return fail_device_lost();
   if (req->block_index < 0 || size_t(req->block_index) >= m->blocks.size() || req->rows <= 0 ||
@@ -1153,9 +1157,64 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
         scrub_out = s.alloc<int>(size_t(scrub_rows));
       }
     }
+    const auto read_clocks = [&] { return record ? device_clocks() : flyx_startup_gpu_clocks{-1, -1}; };
+    const auto read_stage_times = [&] {
+      std::vector<std::pair<std::string, double>> times;
+      for (size_t ti = 0; ti < collector.trans.size(); ++ti) {
+        const auto& transition = collector.trans[ti];
+        const cudaEvent_t end = ti + 1 < collector.trans.size() ? collector.trans[ti + 1].ev : stage_end;
+        float ms = 0;
+        CK(cudaEventElapsedTime(&ms, transition.ev, end));
+        const std::string id = remap_stage_id(transition.stage_id, *req, moe_switch);
+        auto same = std::find_if(times.begin(), times.end(), [&](const auto& point) { return point.first == id; });
+        if (same == times.end()) times.emplace_back(id, std::max(0.0, double(ms)));
+        else same->second += std::max(0.0, double(ms));
+      }
+      return times;
+    };
+    const auto record_sample = [&](std::string_view stage, double stage_ms, double block_ms,
+                                   flyx_startup_gpu_clocks before, flyx_startup_gpu_clocks after, int accepted) {
+      if (!record) return;
+      flyx_startup_clock_sample sample{before, after, block_ms, stage_ms, {}, accepted};
+      std::snprintf(sample.stage_id, sizeof(sample.stage_id), "%.*s", int(stage.size()), stage.data());
+      record(clock_context, &sample);
+    };
+    const auto prepare_clocks = [&] {
+      using Clock = std::chrono::steady_clock;
+      auto current = read_clocks();
+      if (!clocks || !observed_clocks(current)) return current;
+      const bool has_reference = observed_clocks(clocks->steady);
+      if (has_reference && at_working_clocks(clocks->steady, current)) return current;
+
+      const auto initial = current;
+      const auto start = Clock::now();
+      WorkingClockPlateau plateau;
+      bool ready = false;
+      do {
+        // Use this probe's private scratch to keep compute and memory busy without changing the loaded weights
+        // or retaining device memory across probes. Read the clocks while the queued work is running.
+        for (int i = 0; i < 16; ++i) {
+          if (scrub) argmax_rows(scrub, m->vocab, m->vocab, scrub_out, scrub_rows, scrub_vals, scrub_ids, s.st);
+          else run_block(false);
+        }
+        current = read_clocks();
+        CK(cudaStreamSynchronize(s.st));
+        const double elapsed = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        ready = has_reference ? at_working_clocks(clocks->steady, current) : plateau.observe(current, elapsed);
+        if (elapsed >= kClockRampLimitMs) break;
+      } while (!ready);
+      const double ramp_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+      clocks->warmup_ms += ramp_ms;
+      record_sample("clock_ramp", ramp_ms, ramp_ms, initial, current, -1);
+      if (!ready)
+        throw std::runtime_error("startup clocks did not reach steady working SM and memory clocks");
+      if (!has_reference) clocks->steady = current;
+      return current;
+    };
     const int n_warm = (R <= 64 || held_probe.owner) ? 2 : 1;
     for (int w = 0; w < n_warm; ++w) {
-      if (w + 1 == n_warm) {
+      if (w + 1 == n_warm || (record && R <= FLYX_MAX_ROWS)) {
+        const auto before = read_clocks();
         collector.reset();
         GateOpen opener{gate.host};
         *gate.host = 0;
@@ -1164,6 +1223,12 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
         run_block(true);
         *gate.host = 1;
         CK(cudaEventSynchronize(block_end));
+        if (record) {
+          const auto after = read_clocks();
+          float block_ms = 0;
+          CK(cudaEventElapsedTime(&block_ms, block_begin, block_end));
+          for (const auto& [stage, ms] : read_stage_times()) record_sample(stage, ms, block_ms, before, after, -1);
+        }
         collector.reset();
       } else {
         run_block(false);
@@ -1214,7 +1279,9 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
     out->sum_min_ms = std::numeric_limits<double>::infinity();
     out->sum_max_ms = 0.0;
 
-    for (int rep = 0; rep < n; ++rep) {
+    int accepted = 0;
+    for (int attempt = 0; accepted < n && attempt < 2 * n + 4; ++attempt) {
+      const auto before = prepare_clocks();
       // Evict using reads, like the preceding model blocks. Writing a buffer
       // here would leave dirty cache lines for the measured block to evict.
       if (scrub) argmax_rows(scrub, m->vocab, m->vocab, scrub_out, scrub_rows, scrub_vals, scrub_ids, s.st);
@@ -1235,20 +1302,16 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
       float blk_ms_f = 0.0f;
       CK(cudaEventElapsedTime(&blk_ms_f, block_begin, block_end));
       const double blk_ms = std::max(1e-5, double(blk_ms_f));
-
-      std::vector<std::pair<std::string, double>> iter_stages;
-      for (size_t ti = 0; ti < collector.trans.size(); ++ti) {
-        const cudaEvent_t ev0 = collector.trans[ti].ev;
-        const cudaEvent_t ev1 = (ti + 1 < collector.trans.size()) ? collector.trans[ti + 1].ev : stage_end;
-        float dt_f = 0.0f;
-        CK(cudaEventElapsedTime(&dt_f, ev0, ev1));
-        const double dt = std::max(0.0, double(dt_f));
-        const std::string mapped = remap_stage_id(collector.trans[ti].stage_id, *req, moe_switch);
-        auto it = std::find_if(iter_stages.begin(), iter_stages.end(), [&](const auto& p) { return p.first == mapped; });
-        if (it == iter_stages.end()) iter_stages.emplace_back(mapped, dt);
-        else it->second += dt;
+      const auto after = read_clocks();
+      const auto iter_stages = read_stage_times();
+      const bool admitted = !clocks || clock_sample_admitted(clocks->steady, before, after);
+      for (const auto& [stage, ms] : iter_stages) record_sample(stage, ms, blk_ms, before, after, admitted ? 1 : 0);
+      if (!admitted) {
+        ++clocks->rejected_samples;
+        continue;
       }
 
+      ++accepted;
       double sum_ms = 0.0;
       for (const auto& [sid, dt] : iter_stages) {
         sum_ms += dt;
@@ -1267,6 +1330,7 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
       out->sum_max_ms = std::max(out->sum_max_ms, sum_ms);
       out->max_sum_diff_ms = std::max(out->max_sum_diff_ms, std::abs(sum_ms - blk_ms));
     }
+    if (accepted != n) throw std::runtime_error("startup clock drops prevented enough steady timing samples");
 
     const int32_t limit = std::min<int32_t>(int32_t(accums.size()), 16);
     out->n_stages = limit;
@@ -1324,6 +1388,10 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
     copy_err(out->error, e.what());
     return fail_exception(e, "startup_measure_stages: ");
   }
+}
+
+int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, flyx_startup_stages_result* out) {
+  return startup_measure_clocked_stages(m, req, out, nullptr, nullptr, nullptr);
 }
 
 int startup_measure_cpu_moe(flyx_bmodel* m, int32_t block_index, int32_t rows, int32_t cpu_threads, int32_t repeats,

@@ -235,6 +235,19 @@ struct BlockStageSample {
   std::vector<Stage> stages;
   std::string error;
   int sm_clock_mhz = -1;
+  int mem_clock_mhz = -1;
+};
+
+struct StartupClockObservation {
+  std::string scope;
+  flyx_startup_stage_req request{};
+  flyx_startup_clock_report report{};
+  std::vector<flyx_startup_clock_sample> samples;
+};
+
+struct StartupWorkContradiction {
+  std::string scope;
+  plan::SeriesContradiction samples;
 };
 
 struct StartupWidthRoom {
@@ -256,6 +269,7 @@ bool validate_block_stage_sample(const BlockStageSample& sample, int min_repeats
 
 // Plain-data probe callbacks supplied by core/exec (never inside core/plan).
 struct StartupProbeOps {
+  std::function<std::vector<StartupClockObservation>()> take_clock_observations;
   std::function<BlockStageSample(int mode, int block, int rows, int context_pos, int repeats)> measure_pass_work;
   std::function<std::optional<StartupWidthRoom>(int width)> query_width_room;
   std::function<ProbePointResult(const plan::KernelScope& scope, int rows, int context_pos, int repeats,
@@ -423,6 +437,8 @@ struct ResidencyDeltaRecord {
 };
 
 struct StartupMeasurementReport {
+  std::vector<StartupClockObservation> clock_observations;
+  std::vector<StartupWorkContradiction> remeasured_contradictions;
   bool ok = false;
   std::string refusal_reason;
   std::vector<std::string> missing_scopes;

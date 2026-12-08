@@ -53,6 +53,7 @@ struct SeriesTraceEntry {
     double max_ms = 0;
     int sample_count = 0;
     int sm_clock_mhz = -1;
+    int mem_clock_mhz = -1;
     bool operator==(const Point&) const = default;
   };
   std::vector<Point> points;

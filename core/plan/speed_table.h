@@ -172,6 +172,7 @@ struct MeasurementSeries {
     int sample_count = 0;    // < 2: unknown noise; cannot bound, convict, or authorize
     double bytes = 0;        // exact byte count observed (when varies == bytes)
     int sm_clock_mhz = -1;    // device telemetry, where available
+    int mem_clock_mhz = -1;
   };
 
   Varies varies = Varies::rows;

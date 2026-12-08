@@ -2186,6 +2186,7 @@ const flyx_backend_api kApi = {
     set_expert_residency_layers,
     expert_device_page_bytes,
     expert_prefill_copy,
+    startup_measure_clocked_stages,
 };
 
 }  // namespace flyx::cuda

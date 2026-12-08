@@ -1752,6 +1752,28 @@ typedef struct {
 } flyx_startup_stages_result;
 
 typedef struct {
+  int32_t sm_clock_mhz;
+  int32_t mem_clock_mhz;
+} flyx_startup_gpu_clocks;
+
+typedef struct {
+  flyx_startup_gpu_clocks before;
+  flyx_startup_gpu_clocks after;
+  double block_ms;
+  double stage_ms;
+  char stage_id[32];
+  int32_t accepted;
+} flyx_startup_clock_sample;
+
+typedef void (*flyx_startup_clock_sample_fn)(void*, const flyx_startup_clock_sample*);
+
+typedef struct {
+  flyx_startup_gpu_clocks steady;
+  double warmup_ms;
+  int32_t rejected_samples;
+} flyx_startup_clock_report;
+
+typedef struct {
   char stage_id[32];
   char kernel_name[48];
   int32_t row_lo;
@@ -2195,6 +2217,10 @@ typedef struct flyx_backend_api {
   /* Optional. For a mapped expert layer at an exact resident count, return the minimum prefill rows
    * for staged projections and their copy bytes, ordered gate (or gate/up together), up, down. */
   int (*expert_prefill_copy)(flyx_bmodel* m, int32_t layer, int32_t count, int32_t* min_rows, uint64_t bytes[3]);
+  /* Optional timing probe with device clock readings for each event-timed repeat. */
+  int (*startup_measure_clocked_stages)(flyx_bmodel* m, const flyx_startup_stage_req* req,
+                                        flyx_startup_stages_result* out, flyx_startup_clock_report* clocks,
+                                        flyx_startup_clock_sample_fn record, void* context);
 } flyx_backend_api;
 
 /* ABI compatibility: ABI 88 and 89 backends keep working cleanly via size-checked optional hooks.
@@ -2321,6 +2347,11 @@ static inline int flyx_backend_has_expert_device_page_bytes(const flyx_backend_a
 static inline int flyx_backend_has_expert_prefill_copy(const flyx_backend_api* api) {
   return api && api->struct_size >= (uint32_t)(offsetof(flyx_backend_api, expert_prefill_copy) +
                                                sizeof(api->expert_prefill_copy)) && api->expert_prefill_copy;
+}
+
+static inline int flyx_backend_has_startup_clocked_stages(const flyx_backend_api* api) {
+  return api && api->struct_size >= (uint32_t)(offsetof(flyx_backend_api, startup_measure_clocked_stages) +
+      sizeof(api->startup_measure_clocked_stages)) && api->startup_measure_clocked_stages;
 }
 
 static inline int flyx_backend_has_prefill_workspace(const flyx_backend_api* api) {

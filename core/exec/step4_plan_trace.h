@@ -50,6 +50,8 @@ struct StartupTraceRecord {
   std::vector<StartupRowBufferTrace> preopen_row_buffers;
   std::string preopen_refusal;
   std::vector<StartupMidpoint> midpoints;
+  std::vector<StartupClockObservation> clock_observations;
+  std::vector<StartupWorkContradiction> remeasured_contradictions;
   // What the wide widths took: the per-layer residency a width was measured under, or why none leaves it room (bytes).
   std::vector<std::string> width_notes;
 };
