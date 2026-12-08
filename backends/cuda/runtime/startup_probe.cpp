@@ -980,8 +980,14 @@ int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, fl
         const int probe_k = (req->context_pos > 0 && req->context_pos < mf->top_k) ? req->context_pos : mf->top_k;
         if (with_probe) collector.record(block_begin, s.st);
         if (with_probe) StageCollector::on_enter(&collector, "moe_merge", s.st);
+        // The pass's own sum: binary16 pairs where its layer writes them, and the float4 form moe_down launches
+        // (option moe_q8_fast), not the float32 pairs' scalar kernel
+        MoeScratch pairs16_store;
+        const MoeScratch* msc = rv.b.moe_sc.pairs ? &rv.b.moe_sc : nullptr;
+        const MoeScratch* view = moe_pairs16_view(*mf, msc, is_round, R, rv.L, pairs16_store);
         moe_sum_slots(rv.b.moe_sc.down_buf, rv.b.moe_w, R, probe_k, mf->hidden, rv.b.x,
-                      !mf->post_conv && !mf->body_only, s.st);
+                      !mf->post_conv && !mf->body_only, s.st, opts(rv.L).moe_q8_fast && !rv.L.round_rows,
+                      view ? view->down16 : nullptr);
         if (with_probe) {
           collector.record(stage_end, s.st);
           collector.record(block_end, s.st);

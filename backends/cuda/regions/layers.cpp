@@ -10,6 +10,7 @@
 #include "backends/cuda/runtime/offload/offload_runtime.h"
 
 #include "backends/cuda/regions/layers.h"
+#include "backends/cuda/runtime/moe_pairs16.h"
 
 namespace flyx::cuda {
 
@@ -2467,6 +2468,29 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
   hc_rows(hc.phase, b.x, b.hc_wide, b.hc_norm, b.hc_inject, b.proj, R, C, H, st);
 }
 
+const MoeScratch* moe_pairs16_view(const MoeBlock& f, const MoeScratch* msc, bool round, int rows, const Launch& L,
+                                   MoeScratch& store) {
+  if (!msc) return msc;
+  DownPairsLayer d;
+  d.down_biases = f.down_b != nullptr;
+  d.resident_down = f.down.n_experts > 0;
+  d.has_cold_down = f.cold_down != nullptr;
+  d.resident_nvfp4 = f.down.q != nullptr;
+  d.resident_packed = f.down.packed();
+  d.resident_dtype = d.resident_packed ? f.down.blk.dtype : -1;
+  d.resident_q8 = d.resident_packed && f.down.blk.q8;
+  if (f.cold_down) {
+    d.cold_nvfp4 = f.cold_down->nvfp4;
+    d.cold_q8 = f.cold_down->q8;
+    d.cold_dtype = f.cold_down->dtype;
+  }
+  const auto fmt = down_pairs_format(opts(L).moe_pairs_f16, round, rows, FLYX_MAX_ROWS, d);
+  if (!fmt || !moe_down_pairs16(fmt->nvfp4, fmt->dtype, fmt->q8, rows, f.top_k, f.hidden, f.inter, msc, L)) return msc;
+  store = *msc;
+  store.down16 = reinterpret_cast<__half*>(msc->down_buf);
+  return &store;
+}
+
 // The hybrid cold experts (weight-offload.md): a round on a sequence's own stream whose layer has the CPU kernel for
 // its gate|up type hands some of its host experts' gate|up to the CPU, and its 8-bit inputs are staged (by the norm,
 // or here) before they go.  A round none of whose visits would give the CPU any (the layer's table for its rows, up to
@@ -2970,18 +2994,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   // generic paths round the same pairs the same way.  A layer with down biases keeps float32 pairs: the sums of
   // binary16 pairs add no biases (moe.cu launch_weighted_sum).
   MoeScratch msc16;
-  if (msc && opts(L).moe_pairs_f16 && !ps.round && R > FLYX_MAX_ROWS && !f.down_b) {
-    const bool resident = f.down.n_experts > 0 || !f.cold_down;
-    const bool nvfp4 = resident ? f.down.q != nullptr : f.cold_down->nvfp4;
-    const int dtype =
-        resident ? (f.down.packed() ? f.down.blk.dtype : -1) : (f.cold_down->q8 ? f.cold_down->dtype : -1);
-    const bool q8 = resident ? f.down.packed() && f.down.blk.q8 : f.cold_down->q8;
-    if (moe_down_pairs16(nvfp4, dtype, q8, R, K, H, I, msc, L)) {
-      msc16 = *msc;
-      msc16.down16 = reinterpret_cast<__half*>(msc->down_buf);
-      msc = &msc16;
-    }
-  }
+  msc = moe_pairs16_view(f, msc, ps.round, R, L, msc16);
   if (ps.bypass_cold_cpu && f.cold_gu && !f.mapped) {
     if (f.gate_up.n_experts <= 0) return;
     if (f.gate_up.n_experts < E) CK(cudaMemsetAsync(rv.b.moe_idx, 0, size_t(R) * K * sizeof(int), st));

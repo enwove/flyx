@@ -21,6 +21,11 @@ inline void embed_tokens(const EmbedBlock& e, const int* tokens, float* x, int r
 // inputs in the scratch, and a model whose every residual add is a W4A4 GEMM (layers.cpp).  The fused producers
 // keep the rows in bf16 in RowBufs::x's memory (residual16, x16_of); the generic ops (fusion=0) keep them as float32
 // rows of bf16 values, each add's sum rounded once (add_rows_bf16): the same bits (AGENTS.md rule 2).
+// A prompt pass's MoE layer on binary16 down pairs (option moe_pairs_f16; runtime/moe_pairs16.h): msc with
+// MoeScratch::down16 set, in store, where every expert kernel of the pass writes them so; else msc itself.  The startup
+// probe's moe_merge asks it too, so it times the sum the pass runs.
+const MoeScratch* moe_pairs16_view(const MoeBlock& f, const MoeScratch* msc, bool round, int rows, const Launch& L,
+                                   MoeScratch& store);
 bool residual16_pass(const Pass& ps);
 bool residual16(const Pass& ps);
 // The model's part of it, decided once (flyx_bmodel::res16): open_model reports it (-v).
