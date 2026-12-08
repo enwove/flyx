@@ -879,7 +879,6 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
       sc.work_input.placement.cold_path = input_ptr->cold_path;
       sc.work_input.placement.cpu_cold_share = input_ptr->cpu_cold_share;
       sc.work_input.placement.cold_access_mode = input_ptr->cold_access_mode;
-      sc.work_input.placement.hold_cold_projections = input_ptr->hold_cold_projections;
       sc.work_input.placement.separate_gate_up = input_ptr->separate_gate_up;
       sc.work_input.placement.staged_gate_bytes = input_ptr->staged_gate_bytes;
       sc.work_input.placement.staged_up_bytes = input_ptr->staged_up_bytes;

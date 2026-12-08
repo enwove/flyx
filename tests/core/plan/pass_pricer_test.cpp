@@ -1998,6 +1998,112 @@ void executor_model_b_layer_major_order_and_group_drain() {
   check(g1_min_start >= g0_max_end - 1e-9, "item b group 1 strictly waits for group 0 full drain");
 }
 
+// Staged expert planes ahead of the router, pass by pass: layer L+1's three plane copies start as soon as layer L's
+// expert GEMMs release the StagingRing<3> slots and run under L+1's attention and router, so a pass costs its GPU
+// stages plus the first layer's copy only, not every layer's copy after its router.
+void staged_planes_overlap_next_layer_compute() {
+  const interfaces::LayerDims ld = dims();
+  plan::SpeedTable sp;
+  sp.version = 1;
+  std::string diag;
+  auto add_gpu = [&](const char* k, double work, double ms) {
+    plan::MeasurementSeries s;
+    s.varies = plan::MeasurementSeries::Varies::rows;
+    s.device = interfaces::WorkStage::Device::gpu;
+    s.precision = FLYX_DT_BF16;
+    s.kernel = k;
+    s.dims = ld;
+    s.context_independent = true;
+    s.points.push_back({1, 0, 0, work, ms, ms, 4, 0});
+    s.points.push_back({4, 0, 0, work * 4.0, ms * 4.0, ms * 4.0, 4, 0});
+    check(plan::insert_measurement_series(sp, s, &diag), "staged planes gpu series inserts");
+  };
+  add_gpu("k_pre", 100.0, 6.0);
+  add_gpu("k_router", 50.0, 0.5);
+  add_gpu("k_moe_gpu", 200.0, 4.0);
+  {
+    plan::MeasurementSeries h2d;
+    h2d.varies = plan::MeasurementSeries::Varies::bytes;
+    h2d.device = interfaces::WorkStage::Device::pcie_h2d;
+    h2d.host_memory_class = plan::HostMemoryClass::pinned;
+    h2d.points.push_back({0, 0, 0, 1e6, 0.02, 0.02, 4, 1e6});
+    h2d.points.push_back({0, 0, 0, 200e6, 4.0, 4.0, 4, 200e6});
+    check(plan::insert_measurement_series(sp, h2d, &diag), "staged planes h2d series inserts");
+  }
+  sp.copy_start_ms = {0.0, plan::TimeCountedBy::measurement, 4, "copy", false};
+  sp.sync_ms = {0.0, plan::TimeCountedBy::measurement, 4, "sync", false};
+  sp.shared_ram_bytes_per_ms = {1e12, plan::TimeCountedBy::measurement, 4, "ram", false};
+
+  constexpr int kLayers = 4;
+  std::vector<interfaces::LayerWork> lws(kLayers);
+  for (int l = 0; l < kLayers; ++l) {
+    lws[size_t(l)].layer_index = l;
+    lws[size_t(l)].rows = 1;
+    auto& st = lws[size_t(l)].stages;
+    interfaces::WorkStage pre;
+    pre.stage_id = "attn_gpu";
+    pre.device = interfaces::WorkStage::Device::gpu;
+    pre.kernel = "k_pre";
+    pre.flops = 100.0;
+    pre.waits_for_prev_layer_gpu = l > 0;
+    pre.dims = ld;
+    st.push_back(pre);
+    interfaces::WorkStage rt;
+    rt.stage_id = "moe_router";
+    rt.device = interfaces::WorkStage::Device::gpu;
+    rt.kernel = "k_router";
+    rt.flops = 50.0;
+    rt.dims = ld;
+    st.push_back(rt);
+    const char* names[3] = {"moe_hold_gate", "moe_hold_up", "moe_hold_down"};
+    const int slots[3] = {0, 2, 1};
+    for (int h = 0; h < 3; ++h) {
+      interfaces::WorkStage up;  // 100 MB = 2 ms each, 6 ms a layer: under the 6.5 ms of attention and router
+      up.stage_id = names[h];
+      up.device = interfaces::WorkStage::Device::pcie_h2d;
+      up.bytes = 100e6;
+      up.pinned_host = true;
+      up.is_expert_hold_upload = true;
+      up.is_weight_upload_group = true;
+      up.expert_hold_slot = slots[h];
+      up.dims = ld;
+      st.push_back(up);
+    }
+    interfaces::WorkStage mg;
+    mg.stage_id = "moe_gpu";
+    mg.device = interfaces::WorkStage::Device::gpu;
+    mg.kernel = "k_moe_gpu";
+    mg.flops = 200.0;
+    mg.depends_on = {1, 2, 3, 4};
+    mg.releases_expert_hold = true;
+    mg.expert_hold_release_mask = 0x7u;
+    mg.dims = ld;
+    st.push_back(mg);
+  }
+  const auto idx = plan::build_measurement_series_index(sp);
+  plan::TimeSource ts(sp, plan::BatchKind::single);
+  const plan::OffloadPlan p = plan::make_uniform_plan(kLayers, false, 0, 1);
+  std::vector<plan::ChunkView> chunk = {{0, 1, 1, &lws, 0, 0}};
+  const plan::PhasePrice r = plan::price_chunks(chunk, p, kLayers, sp, idx, nullptr, plan::WorkPhase::prefill, "sp",
+                                                "sp", 1, nullptr, &ts, nullptr, false, nullptr, true);
+  check(r.ok, "staged planes pass prices");
+  const double gpu_ms = kLayers * (6.0 + 0.5 + 4.0);
+  const double first_layer_copy_exposed = 0.0;  // layer 0's copies run under its own attention and router
+  check(near(r.ms, gpu_ms + first_layer_copy_exposed, 1e-6),
+        "staged planes: a pass costs its GPU stages, every layer's plane copies hidden under compute");
+  for (const auto& ev : r.events) {
+    if (ev.stage_id != "moe_hold_gate" || ev.layer == 0) continue;
+    double prev_release = 0.0;
+    double router_start = 0.0;
+    for (const auto& o : r.events) {
+      if (o.layer == ev.layer - 1 && o.stage_id == "moe_gpu") prev_release = o.end_ms;
+      if (o.layer == ev.layer && o.stage_id == "moe_router") router_start = o.start_ms;
+    }
+    check(near(ev.start_ms, prev_release, 1e-9) && ev.start_ms < router_start,
+          "staged planes: layer L+1's copy starts at layer L's slot release, before L+1's router");
+  }
+}
+
 // Section 5 Table item d: Mapped projection hold vs route-dependent gather on
 // the same sparse route (DMA issue time relative to router, bytes per plane/page,
 // StagingRing<3> lease lifetime across sub-passes).
@@ -2484,6 +2590,7 @@ int main() {
   executor_model_a_dense_weight_slots();
   executor_model_b_layer_major_order_and_group_drain();
   executor_model_d_mapped_projection_hold_vs_gather();
+  staged_planes_overlap_next_layer_compute();
   executor_model_e_shared_ram_concurrent_cpu_dma();
   cached_layout_mixed_precision_embed_head_and_moe();
   return flyx::test::finish("pass_pricer_test");

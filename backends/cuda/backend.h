@@ -2146,6 +2146,11 @@ struct Pass {
   StageProbeHook stage_probe{};                // optional per-stage device-event probe (null in normal serving)
   bool bypass_cold_cpu = false;                // startup probe: measure GPU expert kernels without CPU handoff
   int moe_probe_k = 0;                         // startup probe: partial top_k override (0 = normal f.top_k)
+  // Startup probe of a mapped layer's MoE (bypass_cold_cpu): the [R, top_k] expert ids the GPU GEMMs take instead of the
+  // router's, naming only experts whose pages are on the device (null: the router's).  The probe's identical rows route
+  // every pair to the same few experts, and a cold one's pages are read over the host link, which is a transfer's time
+  // and not the kernel's.
+  const int* probe_routes = nullptr;
   int width() const { return accept_width >= 0 ? accept_width : p->width; }
   bool reads_copy(const KvBuf& kb) const { return round && kb.kq && strata != kStrataNone; }
   bool reads_cache(const KvBuf& kb) const { return !reads_copy(kb) || strata == kStrataBoth; }

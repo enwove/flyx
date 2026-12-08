@@ -330,7 +330,6 @@ bool layer_inputs_equivalent(const interfaces::LayerPlacementInput& a, const int
          a.has_head_last_only == b.has_head_last_only &&
          a.weight_upload_bytes == b.weight_upload_bytes && a.host_staging_bytes == b.host_staging_bytes &&
          a.disk_read_bytes == b.disk_read_bytes &&
-         a.hold_cold_projections == b.hold_cold_projections &&
          a.separate_gate_up == b.separate_gate_up &&
          a.cpu_cold_share == b.cpu_cold_share &&
          std::fabs(a.staged_gate_bytes - b.staged_gate_bytes) <= 1e-6 &&

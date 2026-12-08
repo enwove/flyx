@@ -8,6 +8,7 @@
 // windows, disjoint GPU/CPU splits, single KV write-back, dense FFN + MoE
 // rows_per_expert, combined stage order, placement sensitivity), refusal on
 // missing quotes/residency/routing, and estimate tagging.
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -1677,7 +1678,7 @@ int main() {
 
     // Section 5 Table item d: staged_projection_hold vs route_gather vs direct_mapped vs predicted_prefetch.
     {
-      auto run_mode = [&](interfaces::ColdExpertAccessMode mode, bool hold) {
+      auto run_mode = [&](interfaces::ColdExpertAccessMode mode) {
         interfaces::LayerWorkInput in;
         in.layer_index = 0;
         in.shape.rows = 2;
@@ -1685,7 +1686,6 @@ int main() {
         in.placement.gpu_kv_positions = 4096;
         in.placement.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
         in.placement.cold_access_mode = mode;
-        in.placement.hold_cold_projections = hold;
         in.placement.separate_gate_up = true;
         in.placement.staged_gate_bytes = 8e6;
         in.placement.staged_up_bytes = 8e6;
@@ -1705,7 +1705,7 @@ int main() {
         return models::build_layer_work(in, moe_d);
       };
 
-      const auto w_hold = run_mode(interfaces::ColdExpertAccessMode::staged_projection_hold, true);
+      const auto w_hold = run_mode(interfaces::ColdExpertAccessMode::staged_projection_hold);
       const auto* hg = find_stage(w_hold, "moe_hold_gate");
       const auto* hu = find_stage(w_hold, "moe_hold_up");
       const auto* hd = find_stage(w_hold, "moe_hold_down");
@@ -1715,19 +1715,32 @@ int main() {
                 hg->bytes == 8e6 && w_hold.moe_cold_backing_pages == 12 && mg->releases_expert_hold &&
                 mg->expert_hold_release_mask == 0x7u,
             "item d held staging: pre-router full-plane DMA on StagingRing<3> slots 0/2/1 with release mask 0x7");
+      // Whole planes do not depend on what the router chose, so their copies never wait for it, whatever order the
+      // prefill runs in: the copy stream runs layer L+1's planes while layer L computes, and only the consumer waits.
+      bool router_first_free = true;
+      for (const auto* h : {hg, hu, hd}) {
+        for (int d : h->depends_on) router_first_free = router_first_free && w_hold.stages[size_t(d)].stage_id != "moe_router";
+      }
+      bool consumer_waits = true;
+      for (const auto* h : {hg, hu, hd}) {
+        const int idx = int(h - w_hold.stages.data());
+        consumer_waits = consumer_waits && std::find(mg->depends_on.begin(), mg->depends_on.end(), idx) != mg->depends_on.end();
+      }
+      check(router_first_free && consumer_waits,
+            "item d staged planes never wait for the router; the expert GEMMs wait for all three planes");
 
-      const auto w_gath = run_mode(interfaces::ColdExpertAccessMode::route_gather, false);
+      const auto w_gath = run_mode(interfaces::ColdExpertAccessMode::route_gather);
       const auto* ga = find_stage(w_gath, "moe_cold_h2d");
       check(w_gath.valid && ga && !ga->depends_on.empty() && !ga->is_expert_hold_upload &&
                 std::fabs(ga->bytes - 2.0 * moe_d.moe_expert_one_bytes) <= 1e-6,
             "item d route_gather: post-router sparse active bytes only");
 
-      const auto w_dir = run_mode(interfaces::ColdExpertAccessMode::direct_mapped, false);
+      const auto w_dir = run_mode(interfaces::ColdExpertAccessMode::direct_mapped);
       const auto* dm = find_stage(w_dir, "moe_direct_mapped");
       check(w_dir.valid && dm && !dm->needs_copy_start && !dm->depends_on.empty(),
             "item d direct_mapped: post-router mapped read without copy_start");
 
-      const auto w_pref = run_mode(interfaces::ColdExpertAccessMode::predicted_prefetch, false);
+      const auto w_pref = run_mode(interfaces::ColdExpertAccessMode::predicted_prefetch);
       const auto* pf = find_stage(w_pref, "moe_prefetch_h2d");
       const auto* pm = find_stage(w_pref, "moe_cold_h2d");
       check(w_pref.valid && pf && pm && pf->depends_on.empty() && !pm->depends_on.empty(),

@@ -40,8 +40,6 @@ interfaces::LayerPlacementInput layer_inputs_for(const OffloadPlan& plan, const 
        lp.cold_path == interfaces::ColdExpertPath::gpu_and_cpu)) {
     in.cold_access_mode = interfaces::ColdExpertAccessMode::staged_projection_hold;
   }
-  in.hold_cold_projections = (plan.order == interfaces::PrefillOrder::layer_by_layer) &&
-                             (in.cold_access_mode == interfaces::ColdExpertAccessMode::staged_projection_hold);
   in.separate_gate_up = st.separate_gate_up;
   in.staged_gate_bytes = st.staged_gate_bytes;
   in.staged_up_bytes = st.staged_up_bytes;
