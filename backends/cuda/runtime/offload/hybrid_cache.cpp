@@ -106,6 +106,10 @@ uint64_t hybrid_cache_key(const std::string& machine, const HybridCacheKernel& k
   const int64_t kwords[] = {kernel.fusion ? 1 : 0, kernel.moe_dp4a, int64_t(tuning.size())};
   h = fingerprint_bytes(h, kwords, sizeof(kwords));
   h = fingerprint_bytes(h, tuning.data(), tuning.size());
+  if (kernel.moe_expert_tasks >= 0 || kernel.moe_expert_spread >= 0) {  // the options in place of the table's rules
+    const int64_t whole[] = {kernel.moe_expert_tasks, kernel.moe_expert_spread};
+    h = fingerprint_bytes(h, whole, sizeof(whole));
+  }
   for (const auto& e : shapes) {
     const int64_t words[] = {e.dtype, e.N, e.K, e.host, e.separate};
     h = fingerprint_bytes(h, words, sizeof(words));

@@ -22,6 +22,10 @@ void SplitRound::end(const Pass& ps) {
     CK(cudaStreamWaitEvent(ps.v.L.st, ps.s->expert_side.join));
     ps.res->expert_work = false;
   }
+  if (ps.res && ps.res->ahead_work) {
+    CK(cudaStreamWaitEvent(ps.v.L.st, ps.s->ahead_side.join));
+    ps.res->ahead_work = false;
+  }
   auto& step = steps_.back();
   capturing_ = false;
   CK(cudaStreamEndCapture(ps.v.L.st, &step.graph));

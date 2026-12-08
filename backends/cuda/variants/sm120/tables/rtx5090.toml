@@ -5,9 +5,159 @@ sku = "rtx5090"
 devices = ["NVIDIA GeForce RTX 5090"]
 # Programmatic dependent launch verified on Qwen3.8-27B UD-Q4_K_XL (+0.9% plain, +2.3% MTP, +0.3% DFlash2).
 pdl = true
+# The outputs a block of loop_control's gate kernel takes (kernels/inkling2.cu: loop_gate_outs), by a launch's rows
+# times its controllers: two from 6, four from 16.  The RTX 5090's own counts: no table inherits them and a GPU that
+# runs this table as its architecture's takes none.  `cuda_bench loopctl 1,2,3,4,6,8,12,16,24,32` (what it times:
+# rtxpro6000.toml), 2026-12-04, RTX 5090 32 GB, 600 W, driver 595.112.07, us a visit with 1 / 2 / 4 outputs a block,
+# the second of two runs (a row's order the same in both; one controller within 0.03 us from 2 rows, three
+# controllers 0.1 to 0.9 us apart).  An attention block's three controllers on 1 row 4.0 / 4.2 / 4.6, 2 rows 4.8 / 4.5
+# / 5.0, 3 rows 6.0 / 5.6 / 5.8, 4 rows 6.7 / 5.9 / 6.0, 6 rows 8.0 / 6.6 / 6.4, 8 rows 9.4 / 7.2 / 6.7, 12 rows 14.1
+# / 10.1 / 8.8, 16 rows 16.3 / 13.6 / 10.5, 24 rows 22.5 / 17.0 / 13.7, 32 rows 28.7 / 23.1 / 20.4.  A MoE block's one
+# controller on 2 rows 3.1 / 3.1 / 3.5, 4 rows 4.4 / 4.4 / 4.8, 6 rows 4.9 / 4.7 / 5.1, 8 rows 5.5 / 4.7 / 5.2, 12
+# rows 6.5 / 5.6 / 5.6, 16 rows 7.3 / 6.0 / 5.9, 24 rows 9.0 / 7.0 / 6.2, 32 rows 11.8 / 9.1 / 8.4.  Without
+# programmatic dependents (`FLYX_BENCH_PDL=0`) a visit takes 0.9 to 1.8 us more with three controllers, 0.3 to 0.8
+# with one, and the router 0.2 to 0.4.
+loop_gate_two = 6
+loop_gate_four = 16
 # The table of every sm_120 GPU without one of its own: on an RTX PRO 6000 Blackwell (QUASAR's NVFP4
 # 27B) plain decoding 66.5 -> 77.7 tok/s and DFlash2 229 -> 258 against the defaults (docs/perf/2026-11-20-modal-tables.md).
 architectures = ["12.0"]
+# The experts a round of more rows asks L2 for ahead of a sparse MoE (regions/layers.cpp: rel_attn_layer): six on
+# this card, where the option's own is every top_k expert (eight of this model's) and stays so on a GPU that runs
+# this table as its architecture's; a one-row round keeps the option's four guesses.  Measured on Inkling-2-Mini
+# NVFP4 (ggml-org's GGUF) with its DSpark drafter, 2026-12-03, RTX 5090 32 GB, driver 595.112.07: `FLYX_ADAPTIVE=0
+# flyx bench MODEL --backend cuda --no-vision --ctx 131072 --prompts SET -n 256 --temperature 0 --cycle K
+# --backend-opt OPTION=N`, SET twelve prompts with thinking on as token ids (the first two of
+# bench/prompts/chat_short.jsonl and of each of the five sets bench/prompts/eval_sets.py writes, rendered as
+# inkling2_think8.jsonl's are), the settings taking turns in every repetition, in reverse order in every other one;
+# ms a round, the median (a run repeats within 0.011); the same answers in every run.
+# Rounds of 2 / 4 / 8 rows (--cycle 1 / 3 / 5), two repetitions, prefetch_k 5 / 6 / 7 / 8: 5.348 / 5.331 / 5.347 /
+# 5.366, 6.924 / 6.896 / 6.905 / 6.916 and 9.226 / 9.207 / 9.225 / 9.242 (4 experts: 5.391 / 6.961 / 9.260; none,
+# expert_prefetch=0: 5.654 / 7.191 / 9.447): 6 are 0.2 to 0.7% under 8 in every repetition of three runs, the third
+# the build with this entry against prefetch_k=8.  The planes (option prefetch, 3 its own): of 6 experts the codes
+# alone (prefetch=1) take 5.375 / 6.936 / 9.246 (0.4 to 0.8% over), of 8 experts 5.359 / 6.916 / 9.226 against 5.367
+# / 6.920 / 9.248 (0.06 to 0.23% under), of 8 all four planes (prefetch=15) 5.440 / 7.011 / 9.383.
+# The default policy's rounds (`flyx bench MODEL --backend cuda --no-vision --ctx 131072 --prompts SET36 -n 512
+# --temperature 0`, 36 prompts made the same way, 6 experts against 8, five pairs in turns, the same answers): every
+# kind of drafted round is shorter with 6, five runs against five without overlap (rounds of 1 / 2 / 3 / 5 / 7
+# drafts: 5.456 / 6.317 / 6.986 / 8.276 / 9.218 against 5.495 / 6.345 / 7.009 / 8.306 / 9.258 ms); the runs' decode
+# speed is level (383.4 against 383.1 tok/s; a side's runs are 0.4 and 0.9% apart, with the plain rounds they took).
+# One-row rounds (--cycle 0), four repetitions, guess_k 3 / 4 / 5 / 6: 4.094 / 4.056 / 4.053 / 4.076 (5 within 0.16%
+# of 4: no count for them here), 4.313 with guess=0, 4.109 with the requests held until the output projection is
+# done (expert_prefetch=1).
+prefetch_experts = 6
+# The blocks a launch's weights are asked of L2 from ahead of it (blocks_ahead; regions/layers.cpp: rel_attn_layer asks
+# for a relative attention block's input projections as the block starts): the RTX 5090's own count, which a GPU that
+# runs this table as its architecture's does not take (it asks none).  Measured on Inkling-2-Mini NVFP4 (ggml-org's
+# GGUF) with its DSpark drafter, 2026-12-04, RTX 5090 32 GB, 600 W, driver 595.112.07, CUDA 13.0: `FLYX_ADAPTIVE=0
+# flyx bench MODEL --ctx max --prompts SET -n 256 --temperature 0 --cycle K --backend-opt ahead_blocks=N` (SET and K
+# as the head of rtxpro6000.toml says; the counts in turns, twice, the same answers), ms a round, the mean of the
+# two.  N = 0 / 4 / 6 / 8 / 10, rounds of 1 row: 4.062 / 3.973 / 3.872 / 3.843 / 3.879; 2 rows: 5.289 / 5.242 /
+# 5.165 / 5.131 / 5.166; 4 rows: 6.845 / 6.769 / 6.673 / 6.660 / 6.698; 8 rows: 9.121 / 8.943 / 8.891 / 8.889 /
+# 8.948.
+ahead_blocks = 8
+# A wide round's rows (17 to 64: one session's given rows, or several sessions' together) on Inkling-2-Mini NVFP4's
+# Q8_0 projections, 2026-12-04, RTX 5090 32 GB, driver 595.112.07, 600 W, us.  The GEMMs on packed weights with 8-bit
+# inputs, 32 rows a launch and then the rest against 16 rows a launch (`cuda_bench group Q8_0 2304
+# 6528:0,24:0,1024:1,1024:2 ROWS`, `cuda_bench round Q8_0 SHAPE ROWS`): the attention's group at 24 / 32 / 48 rows 26.7
+# / 27.6 / 41.4 against 29.7 / 31.1 / 44.9; 6528x2304 15.4 / 15.9 / 26.2 against 23.0 / 24.7 / 35.2; 2304x3072 9.1 /
+# 9.7 / 16.3 against 13.6 / 14.8 / 21.5; the head 201024x2304 399 / 404 / 759 against 729 / 711 / 1,075.  A table's
+# own rows, which no table inherits (the RTX 5070's says none) and which the sm_120 GPUs that run this table as their
+# architecture's do not take (16 rows a launch there).
+blocks_round_wide = 32
+# The relative attention's blocks a row and KV head in a wide round: as many as three waves of the 340 blocks that
+# run at once hold, 5 at least (5 from 22 rows on), and no block of the grid beyond them.  `cuda_bench relround
+# POSITION 12 200 L1C3,L1C4,L1C5,L1C6 all KV 8` (8 sequences) against the same with `FLYX_BENCH_TUNING=rtx5070` (this
+# table's rules without the two keys: the rule of a round of 16 rows), us a visit of a sliding-window layer at
+# position 500 / of a global layer at position 2000, 2026-12-04, driver 595.112.07, binary16 K/V: 24 rows 30.7 / 83.9
+# against 35.4 / 84.9; 32 rows 39.2 / 109.3 against 45.2 / 124.0; 40 rows 48.1 / 135.6 against 56.4 / 137.7 (3
+# blocks: 46.3 / 135.8); 48 rows 59.4 / 162.8 against 66.3 / 185.4 (3 blocks: 58.6 / 171.9).  FP8 K/V, a
+# sliding-window layer at position 500: 24 rows 32.9 against 37.8, 32 rows 42.3 against 48.7, 48 rows 64.0 against
+# 71.6.  At positions 2000 and 8000 a sliding-window layer is 5 to 9% faster than by the rule of 16 rows and a
+# global layer 0 to 12%, with either cache.  A table's own values as well: the RTX 5090's alone.
+rel_round_wide_waves = 3
+rel_round_wide_least = 5
+# A round's relative-position attention on a layer without a sliding window (Inkling-2-Mini's head shape, a cache of a
+# slot a position): a row takes its key tiles of 32 keys that lie wholly beyond the bias extent on binary16 tensor
+# cores where they number 128 or more (kernels/inkling2.cu: k_rel_round_far; option attn_round_far).  The one key of a
+# table that changes output bits: such a row has other bits than the float32 kernel gives it.  So it is this GPU's
+# alone, as the RTX PRO 6000 Blackwell Server Edition's is that GPU's: no table inherits it, and an sm_120 GPU that
+# runs this table as its architecture's takes none and keeps the float32 kernel alone.  128 is the count the kernel's
+# accuracy was held with (docs/design/numerics.md: on the RTX PRO 6000 Blackwell, over binary16 caches and over FP8
+# caches, this GPU's by default; the kernel's sums are in one order whatever the GPU). `cuda_bench relround CTX 0 200
+# L1C0F0,L1C0F1 global all` (a round of 1, 2, 4, 8 and 16 rows whose first row has (CTX - 1023) / 32 far tiles: the
+# float32 kernel alone against every far tile on tensor cores), 2026-12-05, RTX 5090 32 GB, driver 595.112.07, 575 W,
+# the median of three runs (their ratios 1.5 points apart at most), us a global visit, alone -> with the far tiles.
+# FP8 caches (this GPU's): two rows level at 128 tiles (20.46 -> 20.49), 9% faster at 160, 16 to 23% from 192 tiles to
+# 250K keys (651.99 -> 500.56); four rows gain from 48 tiles (31.74 -> 24.56 at 128, 1,368.5 -> 513.7 at 250K), eight
+# from 16, sixteen from 4 (117.18 -> 48.54 at 128, 4,854.1 -> 554.2 at 250K).  One row does not gain on this GPU:
+# 14.75 -> 17.96 at 128 tiles and 18.27 -> 19.47 at 160, 4 to 10% faster from 192 to 768 tiles (22.71 -> 20.48, 58.55
+# -> 56.33), level to 2,048, and 5 to 7% slower at 132K and 250K keys (251.56 -> 268.75, 474.38 -> 499.12).  Binary16
+# caches (`--kv 16`): one row 8% faster at 96 and 128 tiles (22.56 -> 20.80) and 0.5 to 5% slower from 160 tiles on
+# (620.3 -> 623.4 at 250K keys); two rows 3 to 17% faster from 32 tiles, four 24 to 47% from 128, sixteen 58 to 85%.
+# A row's count cannot go by its round's rows (the row would have other bits drafted than plain), so the count is the
+# one the rounds of two rows and more gain from.
+# Verified end to end on Inkling-2-Mini-NVFP4 (ggml-org's GGUF), FP8 caches: `flyx bench MODEL [--no-spec] --prompts
+# DOCUMENTS --backend cuda --no-vision --ctx max --temperature 0 -n 128` with and without `--backend-opt
+# attn_round_far=0`, one build, the two taking turns, two or three pairs, four documents after a warm-up, 2026-12-05,
+# driver 595.112.07, tok/s of the decode without the count -> with it.  After documents of 28K to 47K tokens: with the
+# DSpark drafter 274.8 -> 318.3 (10.2 -> 9.6 ms a round; the other bits give other answers, of 2.81 -> 3.05 tokens a
+# round), plain (`--no-spec`) 208.2 -> 206.4 (the pairs -0.9%, -1.6%, +1.4%).  After documents of 113K to 167K tokens
+# read exactly (`--kv-method exact --ctx 262144`): with the drafter 206.8 -> 291.4, plain 152.7 -> 152.0.  By default
+# (`--kv-method auto`) a load with the drafter reads K/V exactly up to 65,536 tokens without the count and up to
+# 141,950 with it, a plain load up to 141,950 either way, and three of those four documents are longer: with the
+# drafter 286.1 -> 296.9 (the document of 113K tokens 245.8 -> 279.1), plain 168.8 -> 169.0.
+attn_round_far = 128
+# Its prompt passes (more than 16 rows) take those tiles on a kernel of their own, which carries no bias and hands its
+# softmax state to the pass's other kernel (k_rel_flash_prefill_far; option attn_far_tiles), where the pass's rows
+# times the keys its last row has beyond the bias extent number 2^20 or more (rel_far_pass; option attn_far_pairs).
+# The same bits whatever the count.  A table's own count as well: a GPU without one keeps every pass on one kernel.
+# With this count the GPU's prefill is faster end to end than with 2^27 (`--backend-opt attn_far_pairs=134217728`):
+# `flyx bench MODEL [--no-spec] --prompts DOCUMENTS --backend cuda --no-vision --ctx max --temperature 0 -n 128` on
+# Inkling-2-Mini-NVFP4 (ggml-org's GGUF), FP8 caches, a build of each count taking turns, two pairs, the same answers
+# in every run, 2026-12-05, RTX 5090 32 GB, driver 595.112.07, 2^20 against 2^27: prompt processing of four documents
+# of 3.6K to 5.1K tokens 932.1 against 940.4 ms, of 28K to 47K tokens 9,239.8 against 9,520.0 ms, of 113K to 167K
+# tokens 53,687.9 against 53,926.3 ms; with the DSpark drafter loaded 999.5 against 1,002.8, 9,784.6 against 10,173.1
+# and 56,112.2 against 57,314.2 ms.  The kernels alone, `cuda_bench relflash ROWS
+# POSITION` (a pass of ROWS rows whose last row has POSITION + ROWS - 1024 far keys; passes of 32 to 4,096 rows, 64 to
+# 131,072 far keys), the same day and card, the median of three runs, ms a global visit on one kernel -> with the far
+# kernel beside it, behind this table's block (a head a block), FP8 caches: 1,024 rows at 1,024 / 2,048 / 4,096 /
+# 32,768 / 131,072 far keys 0.272 -> 0.286 / 0.392 -> 0.362 / 0.632 -> 0.516 / 3.953 -> 2.661 / 15.317 -> 10.007;
+# 2,048 rows at 2,048 / 4,096 / 65,536 far keys 0.529 -> 0.532 / 0.901 -> 0.841 / 12.003 -> 10.052; 4,096 rows at
+# 4,096 / 32,768 / 131,072 far keys 1.346 -> 1.249 / 11.276 -> 9.852 / 45.805 -> 39.805.  On this GPU the gain goes by
+# the pass's rows, not by the product: a pass of 512 rows is 3 to 9% slower with the far kernel at every depth (9.411
+# -> 9.871 at 131,072 far keys) and one of 32 to 256 rows 6 to 39% (64 rows at 32,768 far keys 1.837 -> 2.523), as a
+# head's block walks a short pass's keys faster than the far kernel's block of three heads; binary16 caches the same
+# picture (1,024 rows at 4,096 far keys 0.604 -> 0.504; 256 rows at 131,072 8.043 -> 9.381).  So with 2^20 a short
+# pass deep in a context (a turn of some hundred tokens after a long one) pays those percent of its global visits, and
+# 2^27, the smallest power of two from which no measured pass loses, gives up the passes of 1,024 rows and more below
+# it, which a document's prefill is made of: the numbers above.
+attn_far_pairs = 1048576
+
+# Inkling-2-Mini's relative-position attention in prompt passes (24 query heads over 8 KV heads, head dim 128): a head
+# a block.  `cuda_bench tune rel_flash`, 2026-12-03, RTX 5090 32 GB, driver 595.112.07, a sliding-window pass of 4096
+# rows, the median of six samples of 20 launches, two runs: binary16 caches 0.569 ms a launch, against 0.589 with a KV
+# head's three query heads and 64 rows of each a block and 1.161 with 32 rows of them; FP8 caches 0.602, against 0.634
+# to 0.635 and 1.129.  Verified end to end on Inkling-2-Mini-NVFP4 (ggml-org's GGUF; `flyx bench MODEL --no-spec
+# --ctx max -n 128`, FP8 caches, the build with this entry and the build without it taking turns, two pairs, the same
+# answers in every run): prompt processing of four documents of 3.6K to 5.1K tokens 1,177.5 -> 1,070.0 ms, of 28K to
+# 47K tokens 11,224.5 -> 10,176.8 ms, of 113K to 167K tokens 61,745 -> 57,546 ms.
+# The RTX 5090's own entries, both: no table inherits them, and an sm_120 GPU that runs this table as its
+# architecture's takes neither (rel_flash_heads by the launch's options) and keeps a KV head's group with 32 rows of
+# each head a block, as a GPU without a table does (`attn_gqa_block=1`).
+[[rel_flash]]
+fp8 = false
+nh = 24
+nkv = 8
+hd = 128
+heads = 1
+
+[[rel_flash]]
+fp8 = true
+nh = 24
+nkv = 8
+hd = 128
+heads = 1
 
 [[gemm]]  # attention q|k|v
 format = "nvfp4"

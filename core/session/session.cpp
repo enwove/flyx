@@ -434,6 +434,7 @@ void Session::advanced(const std::vector<int32_t>& prompt, int pos,
 void Session::record(const flyx_round_result& r, int round) {
   if (trace) trace->push_back(r);
   if (trace && trace_rounds) trace_rounds->push_back(round);
+  if (trace && trace_ms) trace_ms->push_back(os::now_ms());
   tokens_.insert(tokens_.end(), r.tokens, r.tokens + r.n_tokens);
   state_pos_ = r.position;
 }

@@ -6,6 +6,8 @@
 //   accumulating each group in ascending K order with exact integer products and identical float32 fmaf order,
 //   then combines the 32 streams via the fixed balanced binary tree (xor 1, 2, 4, 8, 16):
 //     * k_moe_blocks_q8_dp4a: 8 warps/block, C=1,2,4 columns/warp, U=1,2 prefetched units, pre-staged q8.
+//     * k_moe_blocks_q8_expert: the dp4a kernel with a whole expert a task (moe.cu's moe_expert_tasks): 8
+//       warps/block, a lane's units of the block's weight rows loaded and decoded once for every pair of the expert.
 //     * k_moe_blocks_q8_mma:  INT8 tensor cores (mma.m16n8k32), 16 rows x 8 cols per 4-warp tile, 2-buffer
 //       cp.async span pipeline, compacted per-expert 16-row work tiles in sufficiently dense prefill.
 //     * k_moe_blocks_q8_wide: the same MMAs, FMAs and tree from a task's 16 or 32 rows staged over all of K once.
@@ -371,6 +373,236 @@ __global__ void __launch_bounds__(32 * (kNoLocalTable<F> && DIRECT_R1 ? 4 : kMoe
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
   }
 #endif
+}
+
+// ---- A whole expert a task (moe.cu's moe_expert_tasks): its weights read once, its pairs a row at a time ----------
+// The dp4a tile above takes at most four pairs a task and decodes a unit of its weights once for them, so an expert
+// with more pairs is read and decoded once every four, and SiTU is evaluated once per pair and column in one lane of
+// a warp: a round of several sequences reads and decodes its much-used experts several times.  Here a task is every
+// pair of an expert (32 at most: group_tasks with kMoeExpertRows; an expert in more rows than that takes one more
+// task): a block's lanes load all their units of the block's weight rows at once (UL = ceil(K / 1024) of them a
+// lane: lane l the units l, l + 32, ...), decode each once into registers, and then take the task's pairs one after
+// the other over those registers: per pair and column the same exact integer sums, the same fused multiply-adds in
+// ascending K a lane and the same xor tree as moe_dp4a_tile, so the same bits whatever the task holds.  Pair b's
+// sums wait in lane b until the task's pairs are through; then every lane finishes its pair (the expert's gain,
+// SiTU) and stores it: one activation a warp for all the task's pairs.
+template <class F, int NC, int UL>
+struct MoeExpertUnits {  // a lane's units of NC weight rows, as loaded
+  static constexpr bool EXT_SCALE = !kNoExternalScale<F>;
+  typename F::Unit raw[UL][NC];
+  uint32_t d0[EXT_SCALE ? UL : 1][EXT_SCALE ? NC : 1];
+  uint32_t d1[EXT_SCALE && F::kScales > 1 ? UL : 1][EXT_SCALE && F::kScales > 1 ? NC : 1];
+};
+
+// The loads of the lane's units of the weight rows wn[c], dn[c] (c < NC): nothing an earlier kernel writes.
+template <class F, int NC, int UL>
+__device__ __forceinline__ void moe_expert_load(MoeExpertUnits<F, NC, UL>& un, const uint8_t* const* wn,
+                                                const uint16_t* const* dn, int K) {
+  static constexpr int GROUPS = F::kValues / 32;
+  static constexpr bool EXT_SCALE = !kNoExternalScale<F>;
+  const int lane = threadIdx.x & 31, units = K >> 5, G = lane % GROUPS;
+#pragma unroll
+  for (int i = 0; i < UL; ++i) {
+    const int u = lane + 32 * i;
+    if (u >= units) break;
+    const size_t blk = size_t(u / GROUPS);
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+      un.raw[i][c] = block_unit<F>(wn[c], dn[c], blk, G);
+      if constexpr (EXT_SCALE) {
+        un.d0[i][c] = dn[c][blk * F::kScales];
+        if constexpr (F::kScales > 1) un.d1[i][c] = dn[c][blk * F::kScales + 1];
+      }
+    }
+  }
+}
+
+// The sums of the pairs pairs[0 .. n) (n <= 32) over the loaded units of NC weight rows: pair b's NC sums over the 32
+// lanes into lane b's keep[], its pair's index into that lane's *keep_pid.
+template <class F, bool IS_DOWN, int NC, int UL, class Local = typename F::Local>
+__device__ __forceinline__ void moe_expert_sums(const MoeExpertUnits<F, NC, UL>& un, const Tables& T,
+                                                const Local& local, const int8_t* __restrict__ q8_a,
+                                                const float* __restrict__ q8_d, const float* __restrict__ q8_s, int K,
+                                                const int* pairs, int n, int top_k, float* keep, int* keep_pid) {
+  static constexpr int GROUPS = F::kValues / 32, SUB = F::kSub;
+  static constexpr bool MINS = F::kFlatRun != 0;
+  static constexpr bool EXT_SCALE = !kNoExternalScale<F>;
+  const int lane = threadIdx.x & 31, units = K >> 5, G = lane % GROUPS;
+
+  uint32_t w[UL][NC][8];
+  float f[UL][NC][2], m[UL][NC][2];
+#pragma unroll
+  for (int i = 0; i < UL; ++i) {
+    if (lane + 32 * i >= units) break;
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+      float fu[2], mu[2];
+      fu[1] = mu[0] = mu[1] = 0.f;
+      F::unit_codes(T, local, un.raw[i][c], G, w[i][c]);
+      float sd0 = 0.f, sd1 = 0.f;
+      if constexpr (EXT_SCALE) {
+        sd0 = scale_bits<F>(un.d0[i][c]);
+        if constexpr (F::kScales > 1) sd1 = scale_bits<F>(un.d1[i][c]);
+      }
+      F::unit_factors(un.raw[i][c], G, sd0, sd1, fu, mu);
+      f[i][c][0] = fu[0], f[i][c][1] = fu[1];
+      m[i][c][0] = mu[0], m[i][c][1] = mu[1];
+    }
+  }
+
+  for (int b = 0; b < n; ++b) {
+    const int pid = pairs[b];
+    const int rid = IS_DOWN ? pid : (pid / top_k);
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.f;
+#pragma unroll
+    for (int i = 0; i < UL; ++i) {
+      const int u = lane + 32 * i;
+      if (u >= units) break;
+      const size_t group = size_t(rid) * units + u;
+      const int8_t* ar = q8_a + size_t(rid) * K + size_t(u) * 32;
+      const uint4 lo = *reinterpret_cast<const uint4*>(ar), hi = *reinterpret_cast<const uint4*>(ar + 16);
+      const float dx = q8_d[group];
+      float2 ds = make_float2(0.f, 0.f);
+      if constexpr (MINS) ds = *reinterpret_cast<const float2*>(q8_s + group * 2);
+#pragma unroll
+      for (int c = 0; c < NC; ++c) {
+        int s0 = 0;
+        s0 = __dp4a(int(w[i][c][0]), int(lo.x), s0);
+        s0 = __dp4a(int(w[i][c][1]), int(lo.y), s0);
+        s0 = __dp4a(int(w[i][c][2]), int(lo.z), s0);
+        s0 = __dp4a(int(w[i][c][3]), int(lo.w), s0);
+        int s1 = (SUB == 32) ? s0 : 0;
+        s1 = __dp4a(int(w[i][c][4]), int(hi.x), s1);
+        s1 = __dp4a(int(w[i][c][5]), int(hi.y), s1);
+        s1 = __dp4a(int(w[i][c][6]), int(hi.z), s1);
+        s1 = __dp4a(int(w[i][c][7]), int(hi.w), s1);
+        if constexpr (SUB == 32) s0 = s1;
+        float& ac = acc[c];
+        ac = fmaf(float(s0), dx * f[i][c][0], ac);
+        if constexpr (MINS) ac = fmaf(SUB == 16 ? ds.x : (ds.x + ds.y), m[i][c][0], ac);
+        if constexpr (SUB == 16) {
+          ac = fmaf(float(s1), dx * f[i][c][1], ac);
+          if constexpr (MINS) ac = fmaf(ds.y, m[i][c][1], ac);
+        }
+      }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+      const float sum = warp_tree_sum(acc[c]);  // every lane the same bits
+      if (lane == b) keep[c] = sum;
+    }
+    if (lane == b) *keep_pid = pid;
+  }
+}
+
+// A block: a task and 8 warps of columns from col0 on: a fused gate/up pair a warp, else NCP columns a warp.  NCP:
+// the weight rows a pass over the pairs takes at once (a fused pair: both, or 1: the gate row and then the up row).
+template <class F, bool FUSE_ACT, bool IS_DOWN, int UL, int NCP, class Local = typename F::Local>
+__device__ __forceinline__ void moe_expert_task(
+    const Tables& T, const Local& local, const int8_t* __restrict__ q8_a, const float* __restrict__ q8_d,
+    const float* __restrict__ q8_s, const uint8_t* __restrict__ W, const uint16_t* __restrict__ D,
+    const float* __restrict__ RS, const uint8_t* __restrict__ W_up, const uint16_t* __restrict__ D_up,
+    const float* __restrict__ RS_up, int N_exp, int I_or_H, int K, int e, int n, const int* pairs, int col0,
+    int top_k, float situ_beta, float situ_linear_beta, float* __restrict__ out, int ld_out,
+    bf16* __restrict__ act_bf16, bool exact_situ) {
+  static constexpr int C = FUSE_ACT ? 1 : NCP;     // output columns a warp
+  static constexpr int ROWS = FUSE_ACT ? 2 : NCP;  // weight rows a warp
+  const int lane = threadIdx.x & 31;
+  const int N_work = FUSE_ACT ? I_or_H : N_exp;
+  if (col0 >= N_work) return;
+  const size_t blocks = size_t(K / F::kValues);
+  const uint8_t* wn[ROWS];
+  const uint16_t* dn[ROWS];
+#pragma unroll
+  for (int c = 0; c < C; ++c) {
+    const int n0 = min(col0 + c, N_exp - 1);
+    const size_t r0 = size_t(e) * N_exp + n0;
+    wn[c] = W + r0 * blocks * F::kStride;
+    dn[c] = D + r0 * blocks * F::kScales;
+    if constexpr (FUSE_ACT) {
+      if (W_up) {
+        wn[C + c] = W_up + r0 * blocks * F::kStride;
+        dn[C + c] = D_up + r0 * blocks * F::kScales;
+      } else {
+        const int n1 = min(col0 + c + I_or_H, N_exp - 1);
+        const size_t r1 = size_t(e) * N_exp + n1;
+        wn[C + c] = W + r1 * blocks * F::kStride;
+        dn[C + c] = D + r1 * blocks * F::kScales;
+      }
+    }
+  }
+  float keep[ROWS];
+  int keep_pid = 0;
+#pragma unroll
+  for (int c = 0; c < ROWS; ++c) keep[c] = 0.f;
+#pragma unroll
+  for (int p = 0; p < ROWS / NCP; ++p) {
+    MoeExpertUnits<F, NCP, UL> un;
+    moe_expert_load<F, NCP, UL>(un, wn + p * NCP, dn + p * NCP, K);
+    moe_expert_sums<F, IS_DOWN, NCP, UL>(un, T, local, q8_a, q8_d, q8_s, K, pairs, n, top_k, keep + p * NCP,
+                                         &keep_pid);
+  }
+  if (lane < n) {
+    const float rs = RS ? RS[e] : 1.f;
+    const size_t out_row = size_t(keep_pid) * ld_out;
+#pragma unroll
+    for (int c = 0; c < C; ++c) {
+      if (col0 + c >= N_work) continue;
+      const float g = keep[c] * rs;
+      if constexpr (FUSE_ACT) {
+        const float rs_u = W_up ? (RS_up ? RS_up[e] : 1.f) : rs;
+        const float v = moe_situ(g, keep[C + c] * rs_u, situ_beta, situ_linear_beta, exact_situ);
+        if (act_bf16) act_bf16[out_row + col0 + c] = __float2bfloat16_rn(v);
+        else out[out_row + col0 + c] = v;
+      } else {
+        out[out_row + col0 + c] = g;
+      }
+    }
+  }
+}
+
+// The grid: (task slots, column blocks) where the block type has no local table, else (column blocks, task slots);
+// a slot of an expert that takes several (moe_blocks_ops.h: kMoeExpertParts) takes its share of the column blocks
+// in the grid's first rows of them and none after.  MINB: the blocks an SM the kernel is compiled to fit (its
+// registers a thread at most 65536 / (256 MINB); 0: as they come): what an SM gets through goes with the warps it
+// holds, and the units a lane keeps decoded are most of a thread's registers.
+template <class F, bool FUSE_ACT, bool IS_DOWN, int UL, int NCP, int MINB>
+__global__ void __launch_bounds__(32 * kMoeDp4aWarps, MINB)
+    k_moe_blocks_q8_expert(Tables T, const int8_t* __restrict__ q8_a, const float* __restrict__ q8_d,
+                           const float* __restrict__ q8_s, const uint8_t* __restrict__ W,
+                           const uint16_t* __restrict__ D, const float* __restrict__ RS,
+                           const uint8_t* __restrict__ W_up, const uint16_t* __restrict__ D_up,
+                           const float* __restrict__ RS_up, int N_exp, int I_or_H, int K, const MoeTask* tasks,
+                           const int* n_tasks, const int* pairs, int top_k, float situ_beta, float situ_linear_beta,
+                           float* __restrict__ out, int ld_out, bf16* __restrict__ act_bf16, int exact_situ) {
+  pdl_trigger();
+  pdl_wait();
+  constexpr bool SWAP = kNoLocalTable<F>;
+  const int task = int(SWAP ? blockIdx.x : blockIdx.y);
+  if (task >= *n_tasks) return;
+  const MoeTask tk = tasks[task];
+  // The slot's column block: part j of m slots takes j, j + m, ... (kMoeTaskPartShift); past the last: none.
+  const int nb = tk.nb & 0xFF, part = (tk.nb >> kMoeTaskPartShift) & 0xFF;
+  const int parts = ((tk.nb >> kMoeTaskPartsShift) & 0xFF) + 1;
+  const int cb = int(SWAP ? blockIdx.y : blockIdx.x) * parts + part;
+  const int col0 = (cb * kMoeDp4aWarps + int(threadIdx.x >> 5)) * (FUSE_ACT ? 1 : NCP);
+  if constexpr (kNoLocalTable<F>) {
+    typename F::Local local{};
+    moe_expert_task<F, FUSE_ACT, IS_DOWN, UL, NCP>(T, local, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up, N_exp,
+                                                   I_or_H, K, tk.expert, nb, pairs + tk.p0, col0, top_k, situ_beta,
+                                                   situ_linear_beta, out, ld_out, act_bf16, exact_situ != 0);
+  } else {
+    __shared__ typename F::Local local;
+    if constexpr (!std::is_same_v<F, FQ8_0>) {  // Q8_0's units are their bytes: no table
+      F::tables(T, local);
+      __syncthreads();
+    }
+    moe_expert_task<F, FUSE_ACT, IS_DOWN, UL, NCP>(T, local, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up, N_exp,
+                                                   I_or_H, K, tk.expert, nb, pairs + tk.p0, col0, top_k, situ_beta,
+                                                   situ_linear_beta, out, ld_out, act_bf16, exact_situ != 0);
+  }
 }
 
 // ---- INT8 Tensor Core mma.m16n8k32 grouped MoE kernel (BM = 16 rows/task, CT sets of 8 cols/block: kMoeMmaCT) ----
@@ -1795,6 +2027,40 @@ void launch_mmq_q8_0_fast(const ExpertMat& W, int I_or_H, int K, int top_k, floa
                         situ_beta, situ_linear_beta, out, ld_out, int(fuse));
 }
 
+// The whole-expert tasks' launch (k_moe_blocks_q8_expert): sc's tasks hold up to kMoeExpertRows pairs of their expert
+// (group_tasks), K is at most 1024 kMoeExpertUnits.
+template <class F, bool FUSE_ACT, bool IS_DOWN>
+void launch_expert_q8(const Tables& T, const ExpertMat& W, int I_or_H, int K, int top_k, float situ_beta,
+                      float situ_linear_beta, float* out, int ld_out, const MoeScratch* sc, int max_tiles,
+                      const Launch& L, bf16* act_bf16, bool exact_situ, const ExpertMat* W_up) {
+  const int N_exp = IS_DOWN ? I_or_H : W.N;
+  const int N_work = FUSE_ACT ? I_or_H : N_exp;
+  const uint8_t* w_up_d = W_up ? W_up->blk.data : nullptr;
+  const uint16_t* d_up_d = W_up ? W_up->blk.scales : nullptr;
+  const float* rs_up_d = W_up ? W_up->rs : nullptr;
+  const int units = ceil_div(K, 1024);
+  if (K % 32 != 0 || units > kMoeExpertUnits)
+    throw std::logic_error("moe dp4a: whole-expert tasks of K = " + std::to_string(K));
+  auto run = [&](auto kernel, int ncp) {
+    const int nx = ceil_div(N_work, kMoeDp4aWarps * (FUSE_ACT ? 1 : ncp));
+    const dim3 grid = kNoLocalTable<F> ? dim3(max_tiles, nx) : dim3(nx, max_tiles);
+    launch_dependent(kernel, grid, dim3(32 * kMoeDp4aWarps), L, T, sc->q8_a, sc->q8_d, sc->q8_s, W.blk.data,
+                     W.blk.scales, W.rs, w_up_d, d_up_d, rs_up_d, N_exp, I_or_H, K, sc->tasks, sc->n_tasks, sc->pairs,
+                     top_k, situ_beta, situ_linear_beta, out, ld_out, act_bf16, int(exact_situ));
+  };
+  // The weight rows a pass takes: a fused pair's two; else two columns a warp where a lane holds two units a column,
+  // one where it holds more.
+  if constexpr (FUSE_ACT) {
+    if (units <= 2) run(k_moe_blocks_q8_expert<F, true, IS_DOWN, 2, 2, kMoeExpertFuseBlocks>, 2);
+    else if (units == 3) run(k_moe_blocks_q8_expert<F, true, IS_DOWN, 3, 2, kMoeExpertFuseBlocks>, 2);
+    else run(k_moe_blocks_q8_expert<F, true, IS_DOWN, 4, 2, kMoeExpertFuseBlocks>, 2);
+  } else {
+    if (units <= 2) run(k_moe_blocks_q8_expert<F, false, IS_DOWN, 2, 2, kMoeExpertBlocks>, 2);
+    else if (units == 3) run(k_moe_blocks_q8_expert<F, false, IS_DOWN, 3, 1, kMoeExpertBlocks>, 1);
+    else run(k_moe_blocks_q8_expert<F, false, IS_DOWN, 4, 1, kMoeExpertBlocks>, 1);
+  }
+}
+
 // A moe_dp4a configuration's tile: C output columns a warp (gate/up pairs fused), U units a lane has in flight; 0 and
 // 0, the original tiles: one pair a warp fused, two columns otherwise, the original prefetch depth and grouped loop.
 template <int CFG, int C, int U>
@@ -1818,6 +2084,20 @@ void launch_dp4a_q8(int cfg, const Tables& T, const ExpertMat& W, int I_or_H, in
   const float* rs_up_d = W_up ? W_up->rs : nullptr;
   const int bank_first = bank.first >= 0 ? bank.first : 0;
   const int bank_count = bank.first >= 0 ? bank.count : 0;
+  if (cfg & kMoeDp4aExpertTasks) {  // moe.cu's moe_expert_tasks: two rows or more, their tasks whole experts
+    if constexpr (moe_expert_tasks_type(F::kDtype)) {
+      if (rows < 2) throw std::logic_error("moe dp4a: whole-expert tasks of one row");
+      // (the whole-expert kernel's fused activation is SiTU's of the two betas: moe.cu gives a GEMM that fuses one
+      // of another kind, this launcher's MACT instance, no whole-expert tasks)
+      if constexpr (MACT) throw std::logic_error("moe dp4a: whole-expert tasks with an activation of its own");
+      launch_expert_q8<F, FUSE_ACT, IS_DOWN>(T, W, I_or_H, K, top_k, moe_situ_beta(mact), moe_situ_linear_beta(mact),
+                                             out, ld_out, sc, max_tiles, L, act_bf16, exact_situ, W_up);
+      return;
+    } else {
+      throw std::logic_error("moe dp4a: whole-expert tasks are not compiled for block type " +
+                             std::to_string(F::kDtype));
+    }
+  }
   auto run = [&](auto tile, auto direct) {
     constexpr bool DIRECT_R1 = decltype(direct)::value;
     constexpr int CFG = decltype(tile)::cfg;

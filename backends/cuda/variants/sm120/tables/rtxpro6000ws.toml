@@ -8,6 +8,11 @@
 sku = "rtxpro6000ws"
 devices = ["NVIDIA RTX PRO 6000 Blackwell Workstation Edition"]
 inherit = "rtxpro6000"
+# The rows a launch of a wide round's packed GEMMs takes (blocks_round_wide), the blocks its relative attention
+# gives a row and KV head (rel_round_wide_waves, rel_round_wide_least) and the rows a round of several sessions
+# takes in all (batch_rows) are a table's own, not inherited: the Server Edition's were measured on that card alone,
+# so this one keeps 16 rows a launch, the rule of a round of 16 rows and rounds of several sessions of 16 rows until
+# its own are timed.
 
 [[gemm]]  # bf16 34816x5120
 format = "bf16"

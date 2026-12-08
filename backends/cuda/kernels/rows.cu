@@ -134,18 +134,60 @@ __global__ void __launch_bounds__(512) k_rmsnorm_q8(const float* x, int ldx, con
   }
 }
 
+// k_rmsnorm_q8<None> for the rows of up to kRoundGroupInputs inputs at once, grid (rows, ceil(n / 512), inputs): input
+// blockIdx.z's row blockIdx.x through that input's norm, written as the staged row inputs' rows before it and its
+// own (a group launch's layout, gemm_blocks_round_group).  A block does for its row what k_rmsnorm_q8's does: its bits.
+struct NormInputs {
+  const float* x[kRoundGroupInputs];
+  const float* w[kRoundGroupInputs];
+  int ldx[kRoundGroupInputs];
+  float offset[kRoundGroupInputs], eps[kRoundGroupInputs];
+};
+__global__ void __launch_bounds__(512) k_rmsnorm_q8_inputs(NormInputs in, Out o, int n) {
+  pdl_trigger();
+  // The block's input, its members picked in registers: an index into the by-value argument would have every thread
+  // copy the inputs to its stack first.
+  static_assert(kRoundGroupInputs == 3);
+  const int g = blockIdx.z;
+  const float *x = in.x[0], *w = in.w[0];
+  int ldx = in.ldx[0];
+  float offset = in.offset[0], eps = in.eps[0];
+  if (g == 1) x = in.x[1], w = in.w[1], ldx = in.ldx[1], offset = in.offset[1], eps = in.eps[1];
+  if (g == 2) x = in.x[2], w = in.w[2], ldx = in.ldx[2], offset = in.offset[2], eps = in.eps[2];
+  const float* xr = x + size_t(blockIdx.x) * ldx;
+  const int grp = int(blockIdx.y) * 16 + int(threadIdx.x >> 5), i = 32 * grp + (threadIdx.x & 31);
+  const float wi = i < n ? w[i] : 0.f;
+  float xi = 0.f;
+  const float inv = rms_inv_spread(xr, n, eps, int(blockIdx.y), i, &xi);
+  if (i < n) put_q8<false, true>(o, g * int(gridDim.x) + int(blockIdx.x), grp, rms_value(xi, inv, offset, wi));
+}
+
 // The same spread for a round's few rows in any other form (float32, or bf16 parts for the skinny GEMMs): grid (rows,
 // ceil(n / 512)), every block the row's 1 / rms as k_rmsnorm does, then a value a thread: the bits of k_rmsnorm,
 // which ran a round's one row on one SM.
-__global__ void __launch_bounds__(512) k_rmsnorm_spread(const float* x, int ldx, const float* w, float offset,
-                                                        float eps, Out o, int ldy, int n) {
-  pdl_trigger();
-  const float* xr = x + size_t(blockIdx.x) * ldx;
+// (One function for the kernel of consecutive rows and the kernel of rows picked from x: output row blockIdx.x
+// from xr.)
+__device__ __forceinline__ void rmsnorm_spread_row(const float* xr, const float* w, float offset, float eps, Out o,
+                                                   int ldy, int n) {
   const int i = int(blockIdx.y) * 512 + int(threadIdx.x);
   const float wi = i < n ? w[i] : 0.f;
   float xi = 0.f;
   const float inv = rms_inv_spread(xr, n, eps, int(blockIdx.y), i, &xi);
   if (i < n) put<true>(o, size_t(blockIdx.x) * ldy + i, size_t(blockIdx.x) * n + i, rms_value(xi, inv, offset, wi));
+}
+__global__ void __launch_bounds__(512) k_rmsnorm_spread(const float* x, int ldx, const float* w, float offset,
+                                                        float eps, Out o, int ldy, int n) {
+  pdl_trigger();
+  rmsnorm_spread_row(x + size_t(blockIdx.x) * ldx, w, offset, eps, o, ldy, n);
+}
+// The same for rows picked from x: output row blockIdx.x is the norm of x's row at.row[blockIdx.x].
+struct RowsAt {
+  int row[kDraftGroupRows];
+};
+__global__ void __launch_bounds__(512) k_rmsnorm_spread_at(const float* x, int ldx, RowsAt at, const float* w,
+                                                           float offset, float eps, Out o, int ldy, int n) {
+  pdl_trigger();
+  rmsnorm_spread_row(x + size_t(at.row[blockIdx.x]) * ldx, w, offset, eps, o, ldy, n);
 }
 
 __global__ void k_embed(const int* tokens, const bf16* E, int H, float* x) {
@@ -369,11 +411,23 @@ void rmsnorm(const float* x, int ldx, const float* w, float offset, float eps, f
   else k_rmsnorm<<<rows, 512, 0, st>>>(x, ldx, w, offset, eps, Out{y, nullptr, nullptr}, ldy, n);
 }
 
+void rmsnorm_rows(const float* x, int ldx, const int* at, const float* w, float offset, float eps, float* y, int ldy,
+                  int rows, int n, cudaStream_t st) {
+  if (rows < 1 || rows > kDraftGroupRows)
+    throw std::runtime_error("rmsnorm_rows: expected 1.." + std::to_string(kDraftGroupRows) + " rows");
+  RowsAt ra{};
+  std::copy(at, at + rows, ra.row);
+  Out o{};
+  o.y = y;
+  // The block size and the tiles of k_rmsnorm_spread, which rmsnorm launches for as many rows: the same sums.
+  k_rmsnorm_spread_at<<<dim3(rows, ceil_div(n, 512)), 512, 0, st>>>(x, ldx, ra, w, offset, eps, o, ldy, n);
+}
+
 void rmsnorm_split(const float* x, int ldx, const float* w, float offset, float eps, int rows, int n,
                    const Launch& L, bool q8, float* also) {
   Out o = split_out(L, rows, n, q8);
   o.also = also;
-  if (q8 && rows <= 16)
+  if (q8 && (rows <= 16 || L.round_rows))  // a round's rows, a wide round's too: the round's layout
     k_rmsnorm_q8<Q8Also::None><<<dim3(rows, ceil_div(n, 512)), 512, 0, L.st>>>(x, ldx, w, offset, eps, o, n, n);
   else if (rows <= 16)
     k_rmsnorm_spread<<<dim3(rows, ceil_div(n, 512)), 512, 0, L.st>>>(x, ldx, w, offset, eps, o, n, n);
@@ -390,6 +444,35 @@ void rmsnorm_q8_split(const float* x, int ldx, const float* w, float offset, flo
   o.mid = parts.mid;
   o.lo = parts.lo;
   k_rmsnorm_q8<Q8Also::Split><<<dim3(rows, ceil_div(n, 512)), 512, 0, L.st>>>(x, ldx, w, offset, eps, o, n, n);
+}
+
+void rmsnorm_q8_inputs(const NormRows* in, int inputs, int rows, int n, const Launch& L) {
+  if (inputs < 1 || inputs > kRoundGroupInputs || rows < 1 || rows > (L.round_rows ? FLYX_MAX_WIDE_ROWS : 16) ||
+      n <= 0 || n % 32)
+    throw std::runtime_error("rmsnorm_q8_inputs: expected a round's rows of complete Q8 groups of up to 3 inputs");
+  // The inputs' rows one after the other, laid out as a round's (split_out's q8 rows of each input); a wide round's
+  // rows a part after the other, a launch a part, as its group's launches read them (round_parts).
+  const Scratch& sc = scratch(L);
+  check_fits(size_t(inputs) * rows * n, sc.q8_round_cap, "a group's inputs in 8 bits");
+  RoundPart parts[kRoundParts16];
+  const int n_parts = round_parts(rows, L, parts);
+  for (int p = 0; p < n_parts; ++p) {
+    const size_t before = size_t(inputs) * parts[p].row0 * n;  // the values of the parts before
+    NormInputs ni{};
+    for (int g = 0; g < inputs; ++g) {
+      ni.x[g] = in[g].x + size_t(parts[p].row0) * in[g].ldx;
+      ni.w[g] = in[g].w;
+      ni.ldx[g] = in[g].ldx;
+      ni.offset[g] = in[g].offset;
+      ni.eps[g] = in[g].eps;
+    }
+    Out o{};  // the 8-bit rows alone, each member by its name
+    o.q8 = sc.q8 + before;
+    o.q8_d = sc.q8_scale + before / 32;
+    o.q8_sums = sc.q8_sums + before / 16;
+    o.q8_k = n;
+    k_rmsnorm_q8_inputs<<<dim3(parts[p].rows, ceil_div(n, 512), inputs), 512, 0, L.st>>>(ni, o, n);
+  }
 }
 
 void rmsnorm_moe_q8(const float* x, int ldx, const float* w, float offset, float eps, float* y, int ldy, int rows,

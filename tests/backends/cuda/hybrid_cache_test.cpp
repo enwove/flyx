@@ -67,6 +67,9 @@ int main() {
                      hybrid_cache_key(machine, {false, -1, "rtx5070ti"}, entries) != key &&
                      hybrid_cache_key(machine, {true, 0, "rtx5070ti"}, entries) != key &&
                      hybrid_cache_key(machine, {true, -1, "rtx4090"}, entries) != key &&
+                     hybrid_cache_key(machine, {true, -1, "rtx5070ti", 2, -1}, entries) != key &&
+                     hybrid_cache_key(machine, {true, -1, "rtx5070ti", -1, 0}, entries) != key &&
+                     hybrid_cache_key(machine, {true, -1, "rtx5070ti", -1, -1}, entries) == key &&
                      hybrid_cache_key(machine, {true, -1, ""}, entries) ==
                          hybrid_cache_key(machine, {true, -1, "defaults"}, entries) &&
                      hybrid_cache_key(machine, {true, -1, "defaults"}, entries) != key;

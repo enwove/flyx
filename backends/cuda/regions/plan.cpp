@@ -640,6 +640,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
   }
   if (res_state.ple_prefetched) ple_prefetch_discard(cur);
   if (res_state.expert_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->expert_side.join, 0));
+  if (res_state.ahead_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->ahead_side.join, 0));
   flush_pending_hc_scatter(cur);
   flush_pending_post_conv(cur, true);
   s->qsa_stage_end(ps.v.L.st);
@@ -850,15 +851,17 @@ void forward_layer_major(const Pass& ps) {
     }
     if (prof) CK(cudaEventRecord(s->prof_ev[i + 1], s->st));
   }
-  bool expert_work = false;
+  bool expert_work = false, ahead_work = false;
   for (int j = 0; j < subs; ++j) {
     at(j);
     expert_work = expert_work || res[size_t(j)].expert_work;
+    ahead_work = ahead_work || res[size_t(j)].ahead_work;
     flush_pending_post_conv(sub[size_t(j)], true);
   }
   s->position = pos0;
   s->P = P0;
   if (expert_work) CK(cudaStreamWaitEvent(st, s->expert_side.join, 0));
+  if (ahead_work) CK(cudaStreamWaitEvent(st, s->ahead_side.join, 0));
   s->stage_end(st);
   if (pageable && ps.pages_flushed) *ps.pages_flushed = true;
   if (!prof) return;
@@ -1207,11 +1210,11 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
     return fail("prefill passes of " + std::to_string(prog->max_rows) + " rows: the CUDA backend's passes take " +
                 std::to_string(kMaxPrefillRows) + " at most (--prefill-chunk 1 to " + std::to_string(kMaxPrefillRows) +
                 ")");
-  if (prog->max_rows < 1 || (prog->phase == FLYX_PHASE_ROUND && prog->max_rows > m->wide_rows) ||
+  if (prog->max_rows < 1 || (prog->phase == FLYX_PHASE_ROUND && prog->max_rows > m->given_rows) ||
       prog->max_rows > (layered ? kMaxLayerMajorRows : kMaxPrefillRows))
     return fail("bad row count");
-  // A wide round (more rows than FLYX_MAX_ROWS): given drafts in a chain or a tree, the generic regions on every row's
-  // 1..16-row bits (Launch::round_rows).
+  // A wide round (more rows than FLYX_MAX_ROWS): given drafts in a chain or a tree, every row its 1..16-row bits
+  // (Launch::round_rows), on the generic regions and the layers that take a wide round's rows themselves (below).
   const bool wide = prog->phase == FLYX_PHASE_ROUND && prog->max_rows > FLYX_MAX_ROWS;
   auto p = std::make_unique<flyx_plan>();
   p->m = m;
@@ -1240,7 +1243,7 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
     }
     if (n.kind == FLYX_NODE_RES_RESET && n.arg0 > m->need.max_bank)
       return fail("lower: RES_RESET bank depth exceeds model max_bank");
-    if (n.kind == FLYX_NODE_GIVEN) most = m->wide_rows - 1;
+    if (n.kind == FLYX_NODE_GIVEN) most = m->given_rows - 1;
     // A wide round's drafts are given (a chain or a tree), or DV's tree (its kernels draft up to 63).
     if (wide && n.kind == FLYX_NODE_DRAFT && !(b && std::holds_alternative<DvBlock>(*b)))
       return fail("lower: a wide round verifies given drafts or DV's tree");
@@ -1275,11 +1278,15 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
     // A wide round runs generic regions (each GEMM via Launch::round_rows), except Hyper-Connection layers whose
     // fused up-mix kernel (hc_up_mix / hc_up_mix_q8) uses warp-level float32/dp4a dots rather than the generic
     // 3-plane GEMM and handles L.round_rows (R > FLYX_MAX_ROWS) without staging so wide and narrow rounds stay
-    // bit-identical under fusion=1 (Gate 4).
+    // bit-identical under fusion=1 (Gate 4), and relative attention and MoE blocks, whose fused layers take a wide
+    // round's rows (rel_attn_layer, moe_layer: the boundaries, the norms and the producers in 8 bits a row a block,
+    // the GEMMs on them a part of the rows a launch) or run the generic layer themselves.
     const bool wide_hc = wide && ((n.kind == FLYX_NODE_RUN && b && std::holds_alternative<HcBlock>(*b)) ||
                                   (n.kind == FLYX_NODE_CONTEXT && b && std::holds_alternative<MtpBlock>(*b) &&
                                    std::get<MtpBlock>(*b).has_hc));
-    p->impl.push_back(wide && !wide_hc ? &kGeneric : resolve(m, n, b, p->max_rows));
+    const bool wide_rel = wide && n.kind == FLYX_NODE_RUN && b &&
+                          (std::holds_alternative<RelAttnBlock>(*b) || std::holds_alternative<MoeBlock>(*b));
+    p->impl.push_back(wide && !wide_hc && !wide_rel ? &kGeneric : resolve(m, n, b, p->max_rows));
     if (p->impl.back() != &kGeneric) ++used[node_name(n, b) + ": " + p->impl.back()->name];
   }
   if (prog->phase == FLYX_PHASE_ROUND && prog->width > most)

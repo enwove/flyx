@@ -131,8 +131,18 @@ inline constexpr int kNvfp4RoundsMma = 0, kNvfp4RoundsVec = 1, kNvfp4RoundsQ8 = 
 // GPU order, expert_cpu_order=gpu).  Another arithmetic contract, not a tuning.  A load resolves it with the rounds
 // (resolve_nvfp4_decode: exact on an NVFP4 expert file under the q8 rounds unless given, else fast).
 inline constexpr int kSituFast = 0, kSituExact = 1;
+// The most block rows of a group of drafting sequences whose kernels run together (DSpark in a round of several
+// sequences, regions/batch_rel.cpp; KernelOptions::draft_group_rows): the rows a launch of the drafter's projections
+// takes with a row's own bits (the 1..16-row kernels).  A drafting sequence has two of them and more (its anchor's
+// and a draft's), so a group has kDraftGroupSeqs sequences at most.
+constexpr int kDraftGroupRows = 16;
+constexpr int kDraftGroupSeqs = kDraftGroupRows / 2;
 struct KernelOptions {
   int tuning = -1;            // GEMM tuning table (gemm_tuning_for), -1 = the defaults
+  int tuning_arch = 0;        // the compute capability whose table `tuning` is where the GPU runs it as an
+                              // architecture's (gemm_tuning_auto's arch_cc: a GPU no table names); 0: the GPU's own
+                              // table, or the one the options name.  A table's rules that are its own GPU's
+                              // measurements ([[rel_flash]]: own_table) hold only then
   bool row_gemms = false;     // every GEMM on the CUDA-core row path (debugging)
   int attention = kAttnAuto;  // kAttnSplit: no tensor-core prefill; kAttnPerHead: no KV-head grouping (and no FP8 K/V)
   bool pdl = false;           // programmatic dependent launch (launch_dependent); the backend: the GPU table's
@@ -151,10 +161,16 @@ struct KernelOptions {
                               // numbers; -1: moe_bf16_pass's default, the GPU table's: gemm_tuning_moe_bf16_k64)
   int moe_dp4a = -1;          // measurement: every packed expert dp4a GEMM of a type that compiles it in this
                               // configuration (moe_dp4a_name); -1: the tables' rules (moe_gate_up_dp4a)
+  int moe_expert_tasks = -1;  // the rows from which a staged packed expert dp4a GEMM takes whole experts as its
+                              // tasks (moe_expert_tasks); 0: never; -1: the GPU's tuning table's.  Same bits
+  int moe_expert_spread = -1;  // the pairs from which a whole-expert task can take its task slots in parts
+                               // (moe_expert_spread); 0: one slot a task; -1: the GPU's tuning table's.  Same bits
   bool side_stream = true;    // a round's narrow GEMMs of a stack on the launch's side stream (gemm_blocks_staged_runs)
   int lora_lanes = 0;         // measurement: an adapter's second product with this many lanes an output (lora_lanes)
   bool lora_glu = true;       // the SwiGLU takes gate's and up's adapter products, for ranks of one lane (LoraGlu)
   bool log_shapes = false;    // the backend prints every GEMM shape once
+  bool verbose = false;       // a verbose load's launches: a launcher that leaves an option's kernel for its
+                              // fallback says so once (launch_took); set from the load, not an option
   bool prefill_fp4 = false;   // NVFP4 weights in prefill GEMMs take NVFP4 activations (W4A4, sm_120a; gemm_w4a4):
                               // set from the model's weights (FLYX_ACT_NVFP4_BF16), not an option
   bool head_fp8 = false;      // the target's output head in FP8 (e4m3 per row; gemm_fp8_skinny)
@@ -200,8 +216,28 @@ struct KernelOptions {
   int stage_window = 16384;   // FLYX_KV_STRATA / AUTO: a staging's positions, a multiple of kFlashWindowAlign; a
                               // prefill whose keys go past them reads them a window at a time
   // Inkling-2 (the options' legacy environment spellings: backend.cpp's kEnvAliases).
+  bool attn_round_lean = true; // a round's relative attention at head dim 128, three query heads a KV head and
+                              // relative dim 16 (k_rel_round_gqa): the key loop without a test a key, two keys'
+                              // logits summed abreast, the cache's slots stepped from key to key.  Same bits
+  int attn_round_ctas = 0;    // ... the blocks a row's splits of one KV head are dealt over, 1 to the splits (48); 0:
+                              // by the row's kind, the launch's rows and the blocks the GPU runs at once
+                              // (rel_round_ctas).  Same bits
+  int attn_round_far = 0;     // ... a row of a layer without a sliding window takes its key tiles of 32 keys that lie
+                              // wholly beyond the bias extent on binary16 tensor cores (k_rel_round_far) where they
+                              // number this many or more (the row's own position decides), and the float32 kernel
+                              // the keys after them; 0: every key the float32 kernel.  Other bits for such a row,
+                              // so 0 but on the GPUs whose own table names the tiles they were measured and their
+                              // accuracy held with (gemm_tuning_attn_far; the backend, unless option attn_round_far
+                              // says)
   int sc_cluster = 8;         // a fused sublayer's float4 row over a cluster of this many blocks, 4 or 8 (sm_90 and
                               // later, where the device fits it); 1: one block a row.  Same bits
+  int loop_gate_outs = 0;     // loop_control: the outputs a block of its gate kernel takes, 1, 2 or 4; 0: by the
+                              // launch's rows times its controllers where loop_gate_two or loop_gate_four names a
+                              // count, else two for several controllers on four rows and more (loop_gate_outs()).
+                              // Same bits
+  int loop_gate_two = 0;      // the rows times controllers of a loop_control launch from which a gate block takes
+  int loop_gate_four = 0;     // two outputs, and four (0: no count); the backend: the GPU's own table's
+                              // (gemm_tuning_loop_gate)
   bool moe_vec = false;       // NVFP4 experts: float32 inputs and column-at-a-time vector kernels at every width,
                               // instead of bf16 inputs on tensor cores (another arithmetic contract, not a tuning)
   int moe_situ = kSituFast;   // the experts' activation in the 8-bit rounds and passes of 16 rows or fewer
@@ -219,14 +255,45 @@ struct KernelOptions {
   int warm = kWarmAll;        // rounds: L2 warming on the expert stream, a mask: the next MoE's router (1), loop
                               // controller (2), residual query and norm (4); the next attention's small weights
                               // (16).  0: none.  Same bits
-  int expert_prefetch = 2;    // the next MoE's experts guessed from the residual and prefetched on the expert stream:
-                              // 0 never, 2 rounds of 2 or more rows, any other value every round.  Same bits
-  int guess = 5;              // ... a one-row round's guess from the mixed residual: the planes it prefetches (low 4
-                              // bits: gate|up codes 1, scales 2, down codes 4, scales 8); 0: none.  Same bits
-  int guess_k = 4;            // ... of the best-scored this many experts (0: all top_k).  Same bits
+  int expert_prefetch = 2;    // rounds that prefetch the next MoE's experts, guessed from the first row's mixed
+                              // residual on the expert stream, once the attention's output projection is done: 0
+                              // none, 2 rounds of 2 or more rows, any other value every round (a one-row round's
+                              // guess below then stays out).  Where the boundary before the attention is not the
+                              // fused one, a round of 2 or more rows guesses from the first row's residual before
+                              // the mix and a one-row round does not guess.  Same bits
+  int prefetch = 3;           // ... the planes they ask for (low 4 bits: gate|up codes 1, scales 2, down codes 4,
+                              // scales 8); 0: none.  These planes and the requests' place were timed against the
+                              // others on an RTX PRO 6000 Blackwell and an RTX 5090 (their tables' heads).  Same bits
+  int prefetch_k = 0;         // ... of the best-scored this many experts (0: top_k); the backend: the GPU's own
+                              // table's where it says (gemm_tuning_prefetch_experts) unless option prefetch_k does.
+                              // Same bits
+  int guess = 5;              // a one-row round's guess, requested as its attention ends: the planes it prefetches
+                              // (low 4 bits as prefetch's); 0: none.  Same bits
+  int guess_k = 4;            // ... of the best-scored this many experts (0: all top_k); the backend: the GPU's own
+                              // table's where it says (gemm_tuning_guess_experts) unless option guess_k does.  Same bits
   bool side_loop_msg = true;  // side stream (with side_stream): the loop messages beside the sublayer's mix
   bool side_companion = true; // ... a sink or tap projection beside the wide GEMM that shares its input
   bool side_kv = true;        // ... a sliding-window round's K and V projections beside the q path
+  bool side_drafts = true;    // ... a shared round's groups of drafting sequences by turns there and on the round's
+                              // stream, adjacent groups side by side (regions/batch_rel.cpp).  Same drafts
+  int draft_group_rows = kDraftGroupRows;  // the most block rows of such a group: a round's drafting sequences
+                              // are one group where their rows fit one.  Same drafts
+  int round_wide = 0;         // a wide round's rows (17 and more) of a GEMM on packed weights with 8-bit inputs: the
+                              // rows a launch takes, 16 (a launch of the rules' kernel every 16 rows, each reading
+                              // the weights) or up to kRoundWideRows (the split kernel's launch, a slice of 16 rows
+                              // an MMA: the weights read once); 0: 16; the backend: the GPU's own table's where
+                              // it says (gemm_tuning_round_wide) unless option round_wide does.  Same bits
+  int rel_wide_waves = 0;     // a wide round's relative attention (rel_round_ctas): the waves of blocks its launch
+                              // takes, 0: the rule of a round of 16 rows or fewer; and
+  int rel_wide_least = 1;     // the least blocks it gives a row and KV head.  The backend and cuda_bench: the GPU's
+                              // own table's (gemm_tuning_rel_round_wide_waves, _least).  Same bits
+  bool attn_group = true;     // a round's relative attention block whose input projections are all packed with 8-bit
+                              // inputs (q|gate|rel, sink, k, v, a global block's taps): each input's norm staged
+                              // once and the projections in one launch (gemm_blocks_round_group).  Same bits
+  int ahead_blocks = 0;       // the blocks of threads weights are asked of L2 from ahead of a launch (blocks_ahead:
+                              // the input projections' of a block that attn_group takes, as the block starts), 0:
+                              // none are asked; the backend: the GPU's own table's (gemm_tuning_ahead_blocks) unless
+                              // option ahead_blocks says.  Same bits
   int index_prec = 2;         // materialized QSA group_keys precision: 0 = fp32, 1 = fp16, 2 = fp8 (IndexPrec)
   // Prompt-pass MoE options, each the same bits as without it (decode rounds untouched), on by default:
   bool moe_stage_once = true;  // CPU path's staged pass: a projection's inputs staged once for all its banks, and
@@ -235,6 +302,9 @@ struct KernelOptions {
                                 // the weighted sums of the down pairs in float4
   bool moe_w4a4_fast = true;   // moe_nvfp4=2's input quantization (moe_quant_a4): one pass, values in registers,
                                 // sm_120a e2m1x2 conversions
+  bool moe_w4a4_tma = true;    // moe_nvfp4=2's expert GEMM (moe_w4a4): its tiles from a three-stage ring four
+                                // producer warps fill (TMA for the weights' codes and, where their rows fit its
+                                // boxes, scales), eight consumer warps on the MMAs
   bool moe_group_wide = true;   // a prompt pass's routed pairs grouped into expert tiles by 1024 threads, the
                                 // experts' ids read once in one batch (group_tasks)
   bool moe_pairs_f16 = false;   // a prompt pass's MoE down pairs in binary16 where its expert kernels write them so
@@ -245,14 +315,26 @@ struct KernelOptions {
                                    // in bf16 by their producers, float4 ShortConv and LoopCtrl apply
   bool attn_rb_stage = true;      // relative attention's prefill: a key tile's bias rows staged in shared memory
   bool attn_kv_prefetch = true;   // ... FP8 caches: the next key tile's rows read during this tile's compute
-  bool attn_gqa_block = true;      // ... a block takes a key/value head's whole query group (each key tile read once)
+  int attn_gqa_block = 1;          // ... a block takes a key/value head's whole query group (each key tile read once):
+                                   // 1 with 32 rows of each head, or as the GPU's table says for the shape
+                                   // ([[rel_flash]]); 2 with 64 rows of each head (the wide kernel); 0 a head a block
   bool attn_full_tiles = true;     // ... a warp's key tiles whose pairs are all in range and all or none biased: the
                                    // logits without a branch a pair
-  bool attn_prep_warp = true;      // ... its prep (clips, norms, K/V cache writes): a warp a (row, head), no barriers
+  bool attn_far_tiles = true;      // ... a global layer's key tiles beyond the bias extent on a kernel without the bias
+                                   // (12 warps a block), its softmax state handed to the other (RelWindow::far_state)
+  int attn_far_pairs = 0;          // ... in the passes whose rows times the keys their last row has beyond the bias
+                                   // extent number this many or more (rel_far_pass); 0: in no pass.  The backend: the
+                                   // GPU's own table's (gemm_tuning_attn_far) unless option attn_far_pairs says
+  bool attn_prep_warp = true;      // ... its prep (clips, norms, K/V cache writes, a low-bit copy on the range grid):
+                                   // a warp a (row, head), no barriers
   bool attn_out_q8 = true;         // ... FP8 caches: the flash kernel writes the out projection's 8-bit rows
   bool attn_res_lean = true;       // Inkling-2 prompt passes: the Block Attention Residuals mixes of four queries in
                                    // a kernel that fits two blocks an SM
   bool loop_ctrl_up_fuse = true;   // Inkling-2 prompt passes: LoopCtrl's up projection and its apply in one kernel
+  bool loop_ctrl_stack = true;     // ... a block's controllers together: their inputs normed once into bf16 planes,
+                                   // their down projections in one launch
+  bool attn_res_planes = true;     // ... a looped attention block's Block Attention Residuals mixes also write
+                                   // the unit-RMS bf16 planes its controllers read
   bool proj_norm_q8 = true;        // ... its q (and global k, v) projections and their companions: the norm writes the
                                    // 8-bit rows both GEMMs read, staged once
   bool q8_tma = true;              // Q8_0 weights' prefill GEMM on 8-bit inputs: TMA-fed warp-specialized tiles
@@ -290,7 +372,8 @@ struct Scratch {
   float* row_scale = nullptr;
   float* run_sums = nullptr;
   // ... or, with inputs in 8 bits (W.q8), the rows as int8 [rows][K] and a scale per 32 [rows][K / 32]; a
-  // round's (up to 16 rows, q8_round_cap values) laid out for its kernel, with the scale times the sum of each
+  // round's (up to 16 rows, q8_round_cap values; a group launch's inputs one after the other, gemm_blocks_round_group)
+  // laid out for its kernel, with the scale times the sum of each
   // 16 integers [rows][K / 16].  Between GEMMs on the same stream, draft_pick's partitioned selector may reuse
   // q8 (up to q8_round_cap bytes) as temporary per-row candidate pool keys/indices.
   int8_t* q8 = nullptr;
@@ -315,11 +398,13 @@ struct Scratch {
   size_t side_parts_cap = 0;
   int* side_count = nullptr;
   size_t side_count_cap = 0;
-  // A round's GLU written by its gate|up GEMM (Launch::glu): 8-bit rows laid out as a round's q8 (q8_round_cap
-  // values, their scales and sums), which the down GEMM reads (glu_inputs) while q8 is still the gate|up GEMM's input.
+  // A round's GLU written by its gate|up GEMM (Launch::glu): 8-bit rows laid out as a round's q8 (q8_glu_cap values,
+  // 16 rows of the scratch's widest K whatever q8 holds; their scales and sums), which the down GEMM reads
+  // (glu_inputs) while q8 is still the gate|up GEMM's input.
   int8_t* q8_glu = nullptr;
   float* q8_glu_scale = nullptr;
   float* q8_glu_sums = nullptr;
+  size_t q8_glu_cap = 0;
   // The prefill rows in NVFP4 (gemm_w4a4): codes [rows][K/2], block scales [rows][K/16], row factors [rows].
   uint8_t *q4 = nullptr, *q4_scale = nullptr;
   float* q4_inv = nullptr;
@@ -340,12 +425,22 @@ struct Scratch {
 // room for the runs of K of prefill GEMMs in 8 bits side by side (else they
 // take them in turn).  planes_at: where the 1..16-row GEMMs' planes lie (a
 // session's round set's first, carved where its arena starts: build_seq).
+// room: what the scratch holds beyond that, each by its name (ScratchRoom).
 // scratch_carve() does no device work; scratch_in() also sets the tiles'
 // counters to zero, which memory that starts zeroed already has.
+struct ScratchRoom {
+  // The values a round stages in 8 bits at most (Scratch::q8_round_cap), where that is more than 16 rows of k_max (a
+  // group launch's inputs: gemm_blocks_round_group; a wide round's rows).
+  size_t round_q8 = 0;
+  // The rows a wide round's launch of the split kernel takes at once (kRoundWideRows at most; 0: none past 16): the
+  // partial sums of that many rows (Scratch::round_parts_cap).
+  int wide_rows = 0;
+};
 size_t scratch_bytes(int rows, int k_max, bool q8_parts = true, bool f32_rows = false, bool need_glu = true,
-                     bool need_q4 = true, size_t planes_at = kPlanesStaged);
+                     bool need_q4 = true, size_t planes_at = kPlanesStaged, const ScratchRoom& room = {});
 Scratch scratch_carve(void* mem, size_t bytes, int rows, int k_max, bool q8_parts = true, bool f32_rows = false,
-                      bool need_glu = true, bool need_q4 = true, size_t planes_at = kPlanesStaged);
+                      bool need_glu = true, bool need_q4 = true, size_t planes_at = kPlanesStaged,
+                      const ScratchRoom& room = {});
 Scratch scratch_in(void* mem, size_t bytes, int rows, int k_max, bool q8_parts = true, bool f32_rows = false,
                    size_t planes_at = kPlanesStaged);
 // A round's gate|up rows gu [rows][ld] (gate columns 0..I-1, up I..2I-1): the GEMM that writes them also leaves
@@ -390,10 +485,30 @@ struct Launch {
 };
 // The launch's options (the defaults when it has none).
 const KernelOptions& opts(const Launch& L);
-// The scratch whose 8-bit rows are the GLU a gate|up GEMM left (Launch::glu): the down GEMM's input.
+// Which kernel a launcher with a fallback launched.  A launcher that has an option's kernel and another for where
+// the device, the driver or the launch's planes do not take it counts each launch under the name of the path it
+// took (launch_took), with the reason where the launch left the option's kernel (`why`): the first such
+// launch of a path whose options are a verbose load's (KernelOptions::verbose) is said on stderr, once a process:
+// "flyx-cuda: <path>, a fallback: <why>".  A test holds a launch to the kernel it means to check by the
+// counts (path_taken).  A launch captured in a graph counts at its capture, not when the graph runs.
+struct PathTaken {
+  long launches = 0;   // the launches counted under the path
+  long fell_back = 0;  // those of them that left an option's kernel for it
+  bool said = false;   // one of those was said
+};
+void launch_took(const Launch& L, const char* path, const char* why = nullptr);
+PathTaken path_taken(const char* path);
+// The scratch whose 8-bit rows are the GLU a gate|up GEMM left (Launch::glu): the down GEMM's input.  Its
+// q8_round_cap is those rows' room (Scratch::q8_glu_cap).
 Scratch glu_inputs(const Scratch& s);
 // The scratch of a launch on the side stream: the same rows, the split kernel's sums and counters of its own.
 Scratch side_scratch(const Scratch& s);
+// The scratch whose 8-bit rows are input `input` of a group's (gemm_blocks_round_group: `rows` rows of K values an
+// input, one input after the other): what a launch of one run on those rows takes.
+Scratch group_input(const Scratch& s, int input, int rows, int K);
+// The scratch whose 8-bit rows are a round's from row `row0` on (rows of K values, one after the other): what a
+// launch on some of a wide round's rows takes.
+Scratch round_rows_from(const Scratch& s, size_t row0, int K);
 // Both the current device and its kernel image support sm_90 instructions.
 bool sm90_or_newer();
 // Cache per-kernel cluster feasibility for KernelOptions::sc_cluster before a sequence captures its first round.
@@ -538,6 +653,10 @@ size_t gemm_tuning_nvfp4_planes_at(int tuning);
 bool gemm_tuning_compiled_for(int tuning, int cc);
 // Whether kernels launch as programmatic dependents on the GPU of this table unless the options say.
 bool gemm_tuning_pdl(int tuning);
+// The blocks a launch's weights are asked of L2 from at once on the GPU this table names (blocks_ahead; the table's
+// own ahead_blocks, which no table inherits): the count its rounds were timed with.  0, none are asked: without a
+// table, where it says none, and on a GPU that runs the table as an architecture's (arch_cc: gemm_tuning_auto's).
+int gemm_tuning_ahead_blocks(int tuning, int arch_cc = 0);
 int gemm_tuning_expert_prefill(int tuning);
 // Automatic prefill passes wider than the engine's own for a model of MXFP4 pass experts (mxfp4_pass_model) on the
 // GPU of this table (its wide_prefill rules, inherited as a family): the rule an expert's rows of such a pass fall in
@@ -553,6 +672,24 @@ bool gemm_tuning_bf16_pass_classes(int tuning, int rows);
 // The rows from which Q8_0 linears' prompt passes with 8-bit inputs take gemm_q8_0_pass on the GPU of this table (its
 // q8_0_pass rule, inherited as a family, else the defaults').
 int gemm_tuning_q8_0_pass_rows(int tuning);
+// The guessed experts a round asks L2 for before a sparse MoE on the GPU of this table, a one-row round (its
+// guess_experts) and a round of more rows (its prefetch_experts): the table's own, 0 without a table or where it
+// says none.  They are for the GPUs the table names: one that runs it as its architecture's table takes none
+// (take_table_counts, backend.h).
+int gemm_tuning_guess_experts(int tuning);
+int gemm_tuning_prefetch_experts(int tuning);
+// The rows times controllers of a loop_control launch from which a block of its gate kernel takes two outputs and
+// four on the GPU this table names (its loop_gate_two and loop_gate_four, a table's own, which no table inherits):
+// the rule its visits were timed with.  0, no count: without a table, where it names none, and on a GPU that runs the
+// table as an architecture's (arch_cc: gemm_tuning_auto's).
+void gemm_tuning_loop_gate(int tuning, int arch_cc, int* two, int* four);
+// The far key tiles of relative-position attention on the GPU this table names: the tiles from which a round's row
+// takes them on binary16 tensor cores (its attn_round_far: other bits for such a row, so a table names it for the
+// GPUs it was timed on, with the count its accuracy was held with, and for no other) and the rows times far keys
+// from which a prompt pass takes them on a kernel of their own (its attn_far_pairs: the same bits).  A table's own
+// counts, which no table inherits.  0, never: without a table, where it names none, and on a GPU that runs the
+// table as an architecture's (arch_cc: gemm_tuning_auto's).
+void gemm_tuning_attn_far(int tuning, int arch_cc, int* round_far, int* far_pairs);
 // Whether the 1..16-row bf16 GEMM takes the least carveout that keeps its occupancy (KernelOptions::skinny_l1) on the
 // GPU of this table where the rule that serves it does not say: the table's default.
 bool gemm_tuning_skinny_l1(int tuning);
@@ -574,6 +711,10 @@ int gemm_tuning_auto(const char* device_name, int device_cc, int code_cc, int* a
 // table by architecture which one: "(this architecture's: sm_120)" on a device of that architecture, "(the loaded
 // code's architecture's: sm_80)" on another.
 std::string gemm_tuning_label(int tuning, int arch_cc, int device_cc);
+// The table whose own rules a launch's GPU takes (one GPU's measurements, which no table inherits and which a launch
+// reads by the table): its tuning table, or -1, none, where the GPU runs that table as an architecture's
+// (KernelOptions::tuning_arch).
+inline int own_table(const KernelOptions& o) { return o.tuning_arch ? -1 : o.tuning; }
 // The configuration index a GEMM gets (fmt 0 = bf16, 1 = nvfp4, 2 = w12; 17..64 rows on k_gemm_skinny_mt, a
 // kMtConfigs index: 3 = a round's, 4 = a drafting pass's) with a tuning table; listed = false, as a shape no table
 // lists (the rules for the rest, whatever the tables list: cuda_bench place).
@@ -718,6 +859,45 @@ bool gemm_q8_0_pass_takes(int tuning, const BlockMat& W, int K, int rows);
 void gemm_q8_0_pass(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L,
                     int mbar = -1, int runs = 0, const float* bias = nullptr);
 int gemm_blocks_q8_default(int tuning, int dtype, int N, int rows);
+// A wide round's rows (17 to FLYX_MAX_WIDE_ROWS, Launch::round_rows) with inputs in 8 bits: blocks_stage stages them
+// as a round's, one row after the other, where the scratch holds them (Scratch::q8_round_cap), and
+// gemm_blocks_staged runs them a part a launch (round_parts: KernelOptions::round_wide rows a part, the last part
+// the rest), a part of more than 16 rows the split kernel's launch with a slice of 16 rows an MMA (kRoundWideRows at
+// most: the weights read once), a part of 16 rows or fewer by the rules.  Every row has the bits of a round of 1..16
+// rows.  gemm_blocks_round_q8_wide (benchmarks and tests): 17..kRoundWideRows rows in one such launch; false, nothing
+// run, where the type's kernel is not compiled for the loaded code's architecture
+// (gemm_blocks_round_kernel_compiled: kernel 3 at these rows) or the launch has no room (a block's shared memory for
+// its share of the rows, the scratch's partial sums); gemm_blocks_staged then runs the part 16 rows a launch.
+// gemm_tuning_round_wide: the rows a launch takes on the GPUs tuning table `tuning` names (the table's own
+// blocks_round_wide, which no table inherits; 16 without a table or where it says none).  It is for the GPUs the
+// table names: one that runs it as its architecture's table takes 16 (take_table_counts, backend.h).
+constexpr int kRoundWideRows = 32;
+// The bit of a type's tensor-core round kernels (tables' kReachRoundTc) that says the split kernel of a wide round's
+// rows is compiled for an architecture (blocks_round_wide; bits 0 to 11 are the rounds' of 16 rows or fewer).
+constexpr int kRoundWideTcBit = 12;
+constexpr int kRoundParts16 = FLYX_MAX_WIDE_ROWS / 16;  // the most parts of a round
+struct RoundPart {
+  int row0 = 0, rows = 0;  // its first row and its rows
+};
+// The rows a launch of a wide round takes (16 to kRoundWideRows), and the parts of a round of `rows` rows
+// (parts[kRoundParts16]; their number): one part up to 16 rows.
+int round_wide_rows(const Launch& L);
+int round_parts(int rows, const Launch& L, RoundPart* parts);
+bool gemm_blocks_round_q8_wide(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate,
+                               const Launch& L);
+int gemm_tuning_round_wide(int tuning);
+// The waves of blocks a wide round's relative attention launch takes on the GPUs tuning table `tuning` names (the
+// table's own rel_round_wide_waves, which no table inherits: KernelOptions::rel_wide_waves, rel_round_ctas in
+// kernels/inkling2.cu); 0 without a table or where it says none: the rule of a round of 16 rows or fewer.  _least:
+// the least blocks such a launch gives a row and KV head (the table's own rel_round_wide_least; 1 where it says
+// none).  They are for the GPUs the table names as well (take_table_counts).
+int gemm_tuning_rel_round_wide_waves(int tuning);
+int gemm_tuning_rel_round_wide_least(int tuning);
+// The rows a round of several sequences takes in all on the GPUs this table names (the table's own batch_rows, which
+// no table inherits: the limit its served rounds were timed with); FLYX_MAX_ROWS without a table or where it says
+// none.  It is for the GPUs the table names: one that runs it as its architecture's table takes FLYX_MAX_ROWS
+// (take_table_counts, backend.h).
+int gemm_tuning_batch_rows(int tuning);
 // Rounds (1..16 rows) with inputs in 8 bits on rows staged by blocks_stage(..., true): kernel 0 dp4a, 1 the integer
 // tensor cores with the rows in the MMA's first operand, 2 with the columns there (8 rows; more: kernel 1), 3 and 4
 // the streams split among blocks of threads (rows, columns there), 5 among a block's warps (the types
@@ -747,6 +927,56 @@ bool gemm_blocks_round_q8_stack_cfg(int cfg, const BlockMat* W, int n, int K, fl
                                     bool accumulate, const Launch& L);
 int gemm_blocks_round_default(int tuning, int dtype, int N, int rows);
 int gemm_blocks_round_default_kernel(int tuning, int dtype, int N, int rows);
+// A round's GEMMs on several weights of one block type in one launch: run i's columns
+// y[r ldy + n] = sum_k a(x)[r, k] W[n, k] over the rows of one of the launch's `inputs` staged inputs, each run into
+// rows of its own.  The scratch holds the inputs as a round of inputs x rows rows, input g's row r the staged row
+// g rows + r (each input's rows as blocks_stage or a producer in 8 bits leaves them: group_input).  A column is
+// computed as its run's own launch computes it (gemm_blocks_staged on the input's rows: the same streams, order and
+// tree), so its bits are that launch's.  One launch where the runs' block type is compiled for it and the rules'
+// kernel for the type, the round's rows and the runs' columns together is one the group has (dp4a not in windows,
+// the streams split among blocks: gemm_blocks_round_group_takes); a launch a run elsewhere.  A wide round's rows
+// (17 and more): a part of them a launch (round_parts), the scratch holding the parts one after the other, each as a
+// round of inputs x the part's rows (part p's row r of input g: the staged row inputs p.row0 + g p.rows + r -
+// p.row0); a part of more than 16 rows the split kernel's launch where a block's share of every input's rows fits
+// its shared memory.
+constexpr int kRoundGroupRuns = 6, kRoundGroupInputs = 3;
+struct RoundGroupRun {
+  BlockMat W;          // [W.rows][K], its inputs in 8 bits (W.q8)
+  int input = 0;       // which of the launch's inputs its rows are
+  float* y = nullptr;  // its columns [rows][ldy]
+  int ldy = 0;
+};
+// asked: the runs' weights were asked of L2 ahead (blocks_ahead), so the launch sends none of them before it waits
+// for the kernel before it: loads of bytes still on their way would hold up that kernel's (the same bits either way).
+void gemm_blocks_round_group(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L,
+                             bool asked = false);
+bool gemm_blocks_round_group_takes(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L);
+// Bytes of weights a later launch reads, asked of L2 ahead of it on L's stream: where the bus is idle before that
+// launch (the kernels before it read little), the launch then finds its weights in L2 instead of waiting for them.
+// The ranges go in pieces of 16 KB from KernelOptions::ahead_blocks blocks, as many as the GPU's bus keeps up with;
+// the kernel ends once its pieces are in, so the stream is one no other work queues on.  False, nothing launched:
+// no blocks to ask from (ahead_blocks 0), a GPU before sm_90, no bytes.  Changes no result.
+struct AheadRanges {
+  static constexpr int kMax = 2 * kRoundGroupRuns;
+  const void* p[kMax] = {};
+  size_t n[kMax] = {};
+  int count = 0;
+  void add(const void* ptr, size_t bytes) {
+    if (ptr && bytes && count < kMax) p[count] = ptr, n[count++] = bytes;
+  }
+  void add(const BlockMat& W, int K);  // a packed [W.rows][K]: its payloads, then its scales
+};
+bool blocks_ahead(const AheadRanges& r, const Launch& L);
+// The block types whose runs one launch takes.
+bool gemm_blocks_round_group_compiled(int dtype);
+// Benchmarks and tests: the runs in one launch of the dp4a kernel in configuration cfg (rows: at most its own), or of
+// the kernel that splits the streams among blocks (columns: the columns in the MMA's first operand, up to 8 rows).
+// False, and nothing run: the type or the configuration is not compiled for groups (a configuration in windows is
+// not), or the launch has no room (the split kernel's shared memory and partial sums).  The same bits.
+bool gemm_blocks_round_group_cfg(int cfg, const RoundGroupRun* runs, int n, int inputs, int K, int rows,
+                                 const Launch& L, bool asked = false);
+bool gemm_blocks_round_group_split(bool columns, const RoundGroupRun* runs, int n, int inputs, int K, int rows,
+                                   const Launch& L, bool asked = false);
 struct BlocksConfig {
   int nt, nw, kw;  // tiles of 8 columns a warp; warps that share a window; runs of K at once
 };
@@ -787,11 +1017,18 @@ __host__ __device__ inline size_t sign_scale_at(int n, int g, int K) {
 }
 size_t sign_head_bytes(int N, int K);  // bits and scales
 void make_sign_head(const bf16* W, int N, int K, SignHead* h, cudaStream_t st);
+// One row: float32 activations on CUDA cores; two rows and more: bf16 activations on tensor cores, a row's bits the
+// same at any count; exact_1row: each of several rows the bits of a launch of its own (one row's).
 void gemm_sign_rough(const float* x, int ldx, const SignHead& h, int N, int K, float* y, int ldy, int rows,
                      const Launch& L, bool exact_1row = false);
-// y[n] += rough(x, h)[n] + (bias ? bias[n] : 0) for 1 row, L2-caching h for small tables reused across steps.
+// The rows as a launch of two and more scores them (bf16 activations on tensor cores), a launch of one row too: a
+// row has the bits it has among several, whatever rows run with it.
+void gemm_sign_rough_rows(const float* x, int ldx, const SignHead& h, int N, int K, float* y, int ldy, int rows,
+                          const Launch& L);
+// y[r][n] += rough(x[r], h)[n] + (bias ? bias[n] : 0) for r < rows (x ldx apart, y ldy apart), L2-caching h for small
+// tables reused across steps: each row the bits of a launch of its own, whatever rows run with it.
 void gemm_sign_rough_add(const float* x, int ldx, const SignHead& h, const float* bias, int N, int K, float* y,
-                         int ldy, const Launch& L);
+                         int ldy, const Launch& L, int rows = 1);
 // Shared two-stage candidate-set primitives over rough [rows][ld] (ld >= max(V, kDraftPickFloats)), a row's
 // candidates laid out where its rough scores were ([cap] indices, [cap] exact scores, the count): select the `want`
 // best per row with their ties (kDraftCands in kDraftCandCap; more in a wider layout, as draft_pick takes them),
@@ -799,6 +1036,10 @@ void gemm_sign_rough_add(const float* x, int ldx, const SignHead& h, const float
 // candidate vector + bias + softcap, and pick top-k with prob/margin.
 void draft_select_cands(float* rough, int ld, int V, int rows, const Launch& L, int want = kDraftCands,
                         int cap = kDraftCandCap);
+// How many of `rows` rows a caller gives draft_select_cands at a time so that every launch scans its rows spread
+// over the GPU (the partitioned selector, which takes the rows the launch's scratch holds): `rows` where one launch
+// takes them all, or where no launch is partitioned.  Any split selects the same candidates for a row.
+int draft_select_rows(const Launch& L, int V, int rows);
 // draft_pick from rough scores already in `rough` (rows x ld, ld >= max(V, kDraftPickFloats)): the `want` best of
 // each row's V (and their ties, up to kDraftCandCap; want <= kDraftCands) scored exactly with the bf16 rows of W
 // [V, K] against x, then their top k (draft_pick_topk).  EAGLE-4's candidate head, its rough scores low-rank.
@@ -811,6 +1052,26 @@ void draft_combine_cands(const float* add, int ld_add, const float* bias, float 
 void draft_pick_topk(float* rough, int ld, int rows, int k, int* idx, float* val, cudaStream_t st,
                      float* prob = nullptr, float* margin = nullptr, const DevParams* P = nullptr, int pos_add = 0,
                      const DevGen* G = nullptr, int cap = kDraftCandCap);
+// A group of drafting sequences whose kernels run together, a launch of each for all of them (DSpark's draft steps;
+// a round of several sequences: regions/batch_rel.cpp; kDraftGroupRows block rows, kDraftGroupSeqs sequences at
+// most): each sequence's own values, an entry a sequence, which a launch takes by value.
+struct DSparkSeq {
+  const DevParams* P;  // its position, anchor and oracle
+  const DevGen* G;     // its sampling parameters (a sampled draft's noise)
+  const float* hring;  // its hidden ring
+  const int* oracle;   // the test oracle's drafts by position
+  int* drafts;         // its drafts, one a step
+  float* prob;         // each draft's confidence and margin (null: not kept)
+  float* margin;
+};
+struct DSparkSeqs {
+  DSparkSeq e[kDraftGroupSeqs];
+};
+// draft_pick_topk's best candidate (k = 1) of `rows` rows, a row a sequence (row r: seqs.e[first + r]): chosen at
+// that sequence's position + pos_add with its sampling parameters, into idx[r], its confidence and margin into the
+// sequence's prob[at] and margin[at].  Each row what draft_pick_topk gives it as the one row of a launch.
+void draft_pick_topk_seqs(float* rough, int ld, int rows, const DSparkSeqs& seqs, int first, int pos_add, int at,
+                          int* idx, cudaStream_t st);
 // k past kDraftCands (a wide walk's, up to kWalkMax): that many candidates scored exactly, as far as the rows' room
 // allows.
 void draft_pick(const float* x, int ldx, const SignHead& h, const bf16* W, int V, int K, int rows, int k, int* idx,
@@ -832,6 +1093,10 @@ void rmsnorm(const float* x, int ldx, const float* w, float offset, float eps, f
 // The same of bf16 rows (a prefill pass's bf16 residual): the values of the float32 rows they convert to.
 void rmsnorm(const bf16* x, int ldx, const float* w, float offset, float eps, float* y, int ldy, int rows, int n,
              cudaStream_t st);
+// rmsnorm of 1..kDraftGroupRows rows picked from x (a group's drafts among its block rows): y's row r is the norm of
+// x's row at[r] (host memory), rmsnorm's bits.
+void rmsnorm_rows(const float* x, int ldx, const int* at, const float* w, float offset, float eps, float* y, int ldy,
+                  int rows, int n, cudaStream_t st);
 
 // x[r] = E[tokens[r]] for r < rows.
 void embed(const int* tokens, const bf16* E, int H, float* x, int rows, cudaStream_t st);
@@ -1116,7 +1381,8 @@ __host__ __device__ inline void attn_split_range(int total, int split, int split
   *ke = total < *ks + chunk ? total : *ks + chunk;
 }
 // Key splits of a round's attention (the partials' slots): the tensor-core kernel uses up to 64, the float32 ones up
-// to kAttnCoresSplits (fewer at short contexts).
+// to kAttnCoresSplits (fewer at short contexts); a relative attention's round kernel its 48 and the 16 of its far
+// key tiles after them (kRelRoundPartSplits).
 constexpr int kRoundSplits = 64;
 // A round's key splits for an attention layer of head dim hd over nkv K/V heads: kRoundSplits, but at head dim 512
 // (Gemma 4's global layers: one to four K/V heads, up to a few GB of them a token at 200K keys) one wave of the rows
@@ -1899,11 +2165,48 @@ void tap_copy(const bf16* x, int H, float* feats, int ld_feats, int slot, int ro
 void draft_ctx_kv(const float* kv, int ld, const float* k_norms, float eps, double theta, int layers, int nkv, int hd,
                   int rows, const DevParams* P, int pos_sel, bool skip_if_noop, kv16* dK, kv16* dV,
                   size_t layer_stride, cudaStream_t st, int ring = 0);
+// draft_ctx_kv of several sequences' rows in one launch (a round of several sequences, regions/batch_rel.cpp): an
+// entry a sequence, which a launch takes by value: its parameters, its rows [first, first + rows) of kv, its caches
+// with their layer stride and ring; the other operands are draft_ctx_kv's.  Each sequence's cache rows what
+// draft_ctx_kv writes for its rows alone.  kCtxSeqs sequences a launch (more: launches in turn).
+constexpr int kCtxSeqs = FLYX_MAX_ROWS;
+struct CtxKvSeq {
+  const DevParams* P;
+  kv16* dK;
+  kv16* dV;
+  size_t layer_stride;
+  int first, rows, ring;
+};
+struct CtxKvSeqs {
+  CtxKvSeq e[kCtxSeqs];
+};
+void draft_ctx_kv_seqs(const CtxKvSeq* seqs, int n, const float* kv, int ld, const float* k_norms, float eps,
+                       double theta, int layers, int nkv, int hd, int pos_sel, bool skip_if_noop, cudaStream_t st);
 // Compare drafts with choices, advance P, write the ring entry.  With a
 // penalty in G the tokens emitted are counted in `reply`.
 void accept(DevParams* P, const DevGen* G, const int* drafts, const int* choice, int width,
             flyx_round_result* ring, Reply reply, cudaStream_t st, const float* draft_prob = nullptr,
             const float* draft_margin = nullptr);
+// accept of several sequences in one launch (a round of several sequences on a stack of relative-position attention,
+// regions/batch_rel.cpp, whose sequences hold no gated delta net): an entry a sequence, accept's operands for it,
+// which a launch takes by value; each sequence's parameters, ring entry and reply counts what accept gives it.
+// kAcceptSeqs sequences a launch (more: launches in turn).
+struct AcceptSeq {
+  DevParams* P;
+  const DevGen* G;
+  const int* drafts;
+  const int* choice;
+  flyx_round_result* ring;
+  Reply reply;
+  const float* draft_prob;  // null: not kept
+  const float* draft_margin;
+  int width;
+};
+constexpr int kAcceptSeqs = 8;
+struct AcceptSeqs {
+  AcceptSeq e[kAcceptSeqs];
+};
+void accept_seqs(const AcceptSeq* seqs, int n, cudaStream_t st);
 // A round's accept by ops::accept_tree: the rows of a tree (tree non-null; writes tree->taken), else a chain; with
 // the request's relaxed rules when logits and stats (row_stats) are given, else exact matching.  The same ring entry
 // and position bookkeeping as accept().  ld 0: logits holds each draft's logit in its parent's row (child_logits: a
@@ -1919,7 +2222,7 @@ void accept_tree(DevParams* P, const DevGen* G, const int* drafts, const int* ch
 void row_stats(const float* logits, int ld, int V, int rows, const DevGen* G, float* stats, cudaStream_t st);
 // z[c - 1] = logits[(parent(c) - from) * ld + drafts[c - 1]] for every draft c (1..width) whose parent row (tree,
 // else c - 1) is one of the rows from .. from + rows - 1 the logits hold: what accept_tree's relaxed rules read of a
-// wide round's logits, gathered as its head goes 16 rows at a time.
+// wide round's logits, gathered as its choice goes 16 rows at a time.
 void child_logits(const float* logits, int ld, int from, int rows, const int* drafts, int width, const TreeRows* tree,
                   float* z, cudaStream_t st);
 // After a tree round's accept, the accepted path's rows to rows 0 .. n_taken, so what runs after sees a chain: the
@@ -2028,6 +2331,18 @@ void mtp_gather(const DevParams* P, int pos_sel, bool skip_if_noop, const float*
 // hring[(base + r) % kHring] = hn[r] for the last kHring of `rows` rows.
 void hring_put(const DevParams* P, int pos_sel, bool skip_if_noop, const float* hn, int ldh, int rows, float* hring,
                int H, cudaStream_t st);
+// hring_put of several sequences' rows in one launch, an entry a sequence as draft_ctx_kv_seqs': its parameters, its
+// rows [first, first + rows) of hn and its ring, which holds what hring_put writes for its rows alone.
+struct HringSeq {
+  const DevParams* P;
+  float* hring;
+  int first, rows;
+};
+struct HringSeqs {
+  HringSeq e[kCtxSeqs];
+};
+void hring_put_seqs(const HringSeq* seqs, int n, int pos_sel, bool skip_if_noop, const float* hn, int ldh, int H,
+                    cudaStream_t st);
 // out = the hidden row 0 of mtp_gather reads: h0, else hring's at base - 1 (EAGLE-4's residual of a draft step).
 void pair_hidden(const DevParams* P, int pos_sel, const float* h0, const float* hring, int H, float* out,
                  cudaStream_t st);
@@ -2096,8 +2411,9 @@ bool gemm_on_glu_bf16(const uint8_t* Q, const uint8_t* S, const float* RS, int N
 // bits as the unfused pair.  attention() with out == nullptr does the same.
 // q8: for GGML block weights whose inputs are 8 bits, the output in 8 bits
 // where the block kernels read it (blocks_stage's work, the same bits; the
-// width a multiple of 32, of 64 for SwiGLU); gemm_presplit then stages nothing.  also: the same values in float32
-// [rows][n] beside them (a block's adapters read those; null: none).
+// width a multiple of 32, of 64 for SwiGLU); gemm_presplit then stages nothing.  A wide round's rows
+// (Launch::round_rows, 17 to FLYX_MAX_WIDE_ROWS) in 8 bits too, laid out as a round's.  also: the same values in
+// float32 [rows][n] beside them (a block's adapters read those; null: none).
 void rmsnorm_split(const float* x, int ldx, const float* w, float offset, float eps, int rows, int n, const Launch& L,
                    bool q8 = false, float* also = nullptr);
 // The same of bf16 rows (a prefill pass's bf16 residual), more than 16 rows.
@@ -2107,6 +2423,17 @@ void rmsnorm_split(const bf16* x, int ldx, const float* w, float offset, float e
 // (rmsnorm_split's q8 rows) and as the skinny GEMM's three bf16 parts, which lie apart in the scratch.
 void rmsnorm_q8_split(const float* x, int ldx, const float* w, float offset, float eps, int rows, int n,
                       const Launch& L);
+// A round's 1..16 rows (n % 32 == 0) of up to kRoundGroupInputs inputs, each through its own norm, in 8 bits in one
+// launch: input g's rows the staged rows g rows .. of the scratch (rmsnorm_split's q8 rows of each input, the same
+// bits), as a group launch reads them (gemm_blocks_round_group).  A wide round's rows (Launch::round_rows): a part of
+// them a launch, the parts one after the other in the scratch (round_parts), as its group's launches read them.
+struct NormRows {
+  const float* x = nullptr;  // [rows][ldx]
+  int ldx = 0;
+  const float* w = nullptr;
+  float offset = 0.f, eps = 0.f;
+};
+void rmsnorm_q8_inputs(const NormRows* in, int inputs, int rows, int n, const Launch& L);
 // An MLP's adapters' second products on gate and up (lora_up's, the same bits) taken by the SwiGLU as it reads them:
 // u [rows][ldu] (gate's at 0, up's at rank, unscaled), gate and up their b's [I, rank].  rank 0: none.
 struct LoraGlu {
@@ -2298,6 +2625,19 @@ void softcap_rows(float* logits, int ld, int V, int rows, float cap, cudaStream_
 // fits two blocks an SM.
 void attn_res_mix(const float* bank, int n_blocks, const float* cur, const float* queries, int n_queries, int rows,
                   int H, float* out, cudaStream_t st, bool lean = false);
+// Option attn_res_planes (prompt passes): attn_res_mix of 1 to 4 queries (out [n_queries, rows, H]) in a kernel that
+// also writes each query's unit-RMS row (eps 1e-6) in bf16, loop_ctrl_prep_planes's plane of it, in unit[q] [rows][H]
+// (null: that query has none): what a looped block's controllers read.  The same bits as attn_res_mix followed by
+// loop_ctrl_prep_planes.  Whether it takes these rows: more than 16, H % 4 == 0 and up to 5120, bank, cur, queries and
+// out 16-byte aligned (attn_res_mix's float4 rows), and a block of the device has the shared memory for four mixed
+// rows.
+struct MixPlanes {
+  bf16* unit[4] = {};
+};
+bool attn_res_mix_planes_takes(const float* bank, const float* cur, const float* queries, const float* out, int rows,
+                               int H, const Launch& L);
+void attn_res_mix_planes(const float* bank, int n_blocks, const float* cur, const float* queries, int n_queries,
+                         int rows, int H, float* out, const MixPlanes& planes, cudaStream_t st, bool lean = false);
 
 // Cross-pass loop gate controller prep and apply (ops/attnres/ref.h):
 //   prep:  cat_out [rows, 2*H] = [rmsnorm(cur, 1e-6) | rmsnorm(msg, 1e-6)]
@@ -2321,6 +2661,28 @@ void loop_ctrl_up_apply(const float* gate, const bf16* W, int rank, const float*
 // loop_ctrl_apply_norm's norm on rows v [rows][H] the apply already wrote: its bits.
 void loop_ctrl_norm_rows(const float* v, const float* norm_w, float norm_offset, float norm_eps, int rows, int H,
                          float* y, int ldy, cudaStream_t st, bf16* abuf = nullptr);
+// Option loop_ctrl_stack (prompt passes): a block's controllers, up to kLoopCtrls over the same rows, together.
+constexpr int kLoopCtrls = 3;
+// The unit-RMS rows (eps 1e-6) of n inputs src[i] [rows][H] in bf16 planes dst[i] [rows][H], each
+// loop_ctrl_prep_bf16's half of its input: controllers that share an input share its plane.
+struct LoopPlanes {
+  const float* src[2 * kLoopCtrls] = {};
+  bf16* dst[2 * kLoopCtrls] = {};
+};
+void loop_ctrl_prep_planes(const LoopPlanes& p, int n, int rows, int H, cudaStream_t st);
+// The controllers' down projections in one launch: gate[c] [rows][rank] = [cur[c] | msg[c]] down[c]^T, cur[c] and
+// msg[c] those planes, down[c] [rank][2 H] in bf16.  An output adds its 32-wide tiles of the 2 H inputs in turn from
+// zero, 16 inputs an MMA: gemm_tc's sums, the bits of gemm_presplit on loop_ctrl_prep_bf16's rows.
+struct LoopDown {
+  const bf16* cur[kLoopCtrls] = {};
+  const bf16* msg[kLoopCtrls] = {};
+  const bf16* w[kLoopCtrls] = {};
+  float* gate[kLoopCtrls] = {};
+};
+// Whether loop_ctrl_down takes these controllers: where gemm_presplit takes k_gemm_tc for a down projection (more
+// than 16 rows, not a round's or a draft's), H % 32 == 0, every plane, weight and gate 16-byte aligned.
+bool loop_ctrl_down_takes(const LoopDown& d, int n, int rank, int rows, int H, const Launch& L);
+void loop_ctrl_down(const LoopDown& d, int n, int rank, int rows, int H, cudaStream_t st);
 // A row-major matrix for a float32 dot product. Exactly one pointer is set on a bound weight.
 // b16 holds the high words when every float32 value in the matrix has a zero low word.
 struct RoundWeight {
@@ -2331,10 +2693,12 @@ struct RoundWeight {
 // rows in two launches (an attention block's q, k and v at once), with float32 inputs, weights and sums:
 //   gate = down . [rmsnorm(cur, 1e-6) | rmsnorm(msg, 1e-6)]            [rank]
 //   out  = cur - tanh(forget . gate) * cur + tanh(gain . gate) * msg   [H]
-// A gate output is a block of 256 threads, each its inputs 256 apart in order, then the block's tree (cur's half and
+// A gate output is a block's 128 threads, each its inputs 128 apart in order, then the block's tree (cur's half and
 // msg's half apart, each times its norm's scale); an output a warp, its lanes 32 of the rank apart, then their tree.
-// A row has the same bits whatever rows and controllers run with it.  out may be its own controller's cur; no
-// controller's out may be another's cur or msg.
+// A row has the same bits whatever rows and controllers run with it, and whatever outputs a gate block takes
+// (loop_gate_outs).  out may be its own controller's cur; no controller's out may be another's cur or msg.  The two
+// kernels are programmatic dependents of the kernels before them where L's options say (pdl): in their 8-element
+// forms (H and rank multiples of 8, the rank no more than 128, aligned) they ask for their weights before they wait.
 constexpr int kLoopGates = 3;
 struct LoopGate {
   const float *cur = nullptr, *msg = nullptr;  // [rows][H]
@@ -2345,7 +2709,20 @@ struct LoopGate {
 // sums of squares.
 __host__ __device__ constexpr size_t loop_row_floats(int rank) { return 2 * size_t(rank) + 2; }
 // scratch: n * rows * loop_row_floats(rank) floats.
-void loop_control(const LoopGate* g, int n, int rows, int H, int rank, float* scratch, cudaStream_t st);
+void loop_control(const LoopGate* g, int n, int rows, int H, int rank, float* scratch, const Launch& L);
+// The outputs a block of loop_control's gate kernel takes for `rows` rows of `n` controllers of this rank (down_f32:
+// a controller's down matrix is in float32), 1, 2 or 4, as loop_control launches it: KernelOptions::loop_gate_outs
+// where it names a count; else by the products rows * n from which a block takes two and four outputs
+// (KernelOptions::loop_gate_two and loop_gate_four: the GPU's own table's, loop_gate_two and loop_gate_four in
+// variants/<arch>/tables/<sku>.toml), where neither names a count two for several controllers on four rows and
+// more, else one, and of either rule two at most with a down matrix in float32.  No more outputs than the rank.
+int loop_gate_outs(const Launch& L, int rows, int n, int rank, bool down_f32);
+// A sparse MoE's router of more than 128 outputs as rounds run it: y[r][n] = sum_k W[n][k] x[r][k], linear_f32's sums
+// (below: an output a warp) bit for bit from a kernel that is a programmatic dependent of the kernel before it where
+// L's options say (pdl): with 8-element chunks (K a multiple of 8, aligned) a lane asks for the weights of its chunks
+// at once, before it waits for the rows.  On 128 outputs or fewer its sums are not linear_f32's (eight warps an
+// output there): gemm_router leaves those routers to linear_f32.
+void router_f32(const float* x, int ldx, RoundWeight W, int N, int K, float* y, int ldy, int rows, const Launch& L);
 // y[r][n] (+)= sum_k W[n][k] x[r][k] with the exact float32 values of W [N][K] (a sparse MoE's router, an
 // attention sink, a dynamic-tap projection, as rounds run them): an output a warp, its lanes 32 values of K apart in
 // order, then their tree; where N <= 128 an output 8 warps, each every 8th run of K, their trees summed in order.  A
@@ -2373,6 +2750,20 @@ void shortconv_pass(const float* x, int ldx, const float* w, const float* dyn, f
 void shortconv_fold(const ShortConvLayer* layers, int n, size_t win_stride, size_t replay_stride, int in_sel,
                     int out_sel, int replay_sel, int channels, int conv, const DevParams* P, int rows,
                     const int* rows_dev, bool skip_if_noop, cudaStream_t st);
+// shortconv_fold of several sequences in one launch (a round of several sequences, regions/batch_rel.cpp): an entry
+// a sequence, which a launch takes by value: its `n` layers (laid out alike for all of them: the strides, channels
+// and conv) and its parameters; each one folded to the rows its last round accepted (its P->last_n + 1), its windows
+// what shortconv_fold with rows_dev = &P->last_n writes them.  kFoldSeqs sequences a launch (more: launches in turn).
+struct FoldSeq {
+  const ShortConvLayer* layers;
+  const DevParams* P;
+};
+constexpr int kFoldSeqs = FLYX_MAX_ROWS;
+struct FoldSeqs {
+  FoldSeq e[kFoldSeqs];
+};
+void shortconv_fold_seqs(const FoldSeq* seqs, int n_seqs, int n, size_t win_stride, size_t replay_stride, int in_sel,
+                         int out_sel, int replay_sel, int channels, int conv, bool skip_if_noop, cudaStream_t st);
 
 // Optional fused K/V ShortConv parameters for rel_attn_prep in rounds (replaces 2 separate shortconv_pass launches).
 struct KvShortConv {
@@ -2387,10 +2778,12 @@ struct KvShortConv {
   int ch_total = 0, conv = 0;
 };
 
-// Fused Inkling-2 sublayer boundary for rounds (1..16 rows, H <= 5120):
+// Fused Inkling-2 sublayer boundary for rounds (1..16 rows, a wide round's up to FLYX_MAX_WIDE_ROWS except with the
+// norm in three bf16 parts; H <= 5120):
 // shortconv_pass(post_raw) + residual update (+ optional res_push to bank) + attn_res_mix (+ optional rmsnorm).
-// Runs 1 block (512 threads) per row (zero redundant ShortConv/bank reads), bit-identical to
-// separate shortconv_pass + res_push + attn_res_mix + rmsnorm(_q8_split / _moe_q8).
+// A row runs on 512 threads: one block, or on sm_90 and later a float4 row over a cluster of blocks
+// (KernelOptions::sc_cluster of them).  Bit-identical to separate shortconv_pass + res_push + attn_res_mix +
+// rmsnorm(_q8_split / _moe_q8; AttnQ8: rmsnorm_split's rows in 8 bits alone, for projections that all read them so).
 struct SublayerPostConv {
   const float* post_raw = nullptr;
   const float* conv_w = nullptr;
@@ -2403,13 +2796,34 @@ struct SublayerPostConv {
   int ch_off = 0, ch_total = 0, conv = 0;
   bool res_push = false;
 };
-enum class SublayerNorm { None, F32, MoeQ8, AttnQ8Split };
+enum class SublayerNorm { None, F32, MoeQ8, AttnQ8Split, AttnQ8 };
 struct MoeScratch;
 void shortconv_res_mix_norm(const SublayerPostConv& sc, const float* x_src, float* x_dst, float* bank, int n_blocks,
                             const float* queries, int n_queries, float* mix_out, SublayerNorm norm_mode,
                             const float* norm_w, float norm_offset, float norm_eps, float* norm_y, int ldy,
                             const MoeScratch* msc, bool moe_mins, const DevParams* P, int rows, int H,
                             const Launch& L);
+// shortconv_res_mix_norm of a round's rows for several sequences in one launch, the table as rel_attn_prep_seqs' (an
+// entry a row: the RelSeq of the row's sequence, rows 0: none, the row left alone; the host's copy and the device's,
+// written before the launch runs).  Row r of a sequence is row first + r of the launch's `rows` rows: of post_raw,
+// x_src, x_dst, each bank block (blocks `rows` rows apart), each query's rows of mix_out (queries `rows` rows apart)
+// and the norm's outputs (norm_y, the MoE scratch's 8-bit rows, the launch's split_out rows), convolved through its
+// sequence's window and replay (RelSeq::win, replay) by its next_sel and skip with its parameters; sc gives post_raw,
+// the weights, the strides, in_sel, replay_sel, the channels, conv and res_push (its win, replay, next_sel and skip
+// are not read).  Each row, replay row and window the bits shortconv_res_mix_norm gives in a launch of the sequence's
+// own rows.  Nothing of the table picks the kernel or a launch parameter (the host checks its entries, the kernel
+// reads them): the launch is the same for every table, which a caller that keeps it for other tables relies on.
+struct RelSeq;
+void shortconv_res_mix_norm_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const SublayerPostConv& sc,
+                                 const float* x_src, float* x_dst, float* bank, int n_blocks, const float* queries,
+                                 int n_queries, float* mix_out, SublayerNorm norm_mode, const float* norm_w,
+                                 float norm_offset, float norm_eps, float* norm_y, int ldy, const MoeScratch* msc,
+                                 bool moe_mins, int H, const Launch& L);
+// The blocks a float4 row of shortconv_res_mix_norm (seqs: of shortconv_res_mix_norm_seqs) runs over on this device
+// under option sc_cluster = requested, for the kernel of this norm mode, query count and H: the cluster's size, or 1
+// where the row takes one block (an image or a device before sm_90, a size other than 4 and 8, a kernel the device
+// does not run over that many blocks).  A row that is not float4s takes one block whatever the option.
+int sublayer_cluster(SublayerNorm norm_mode, int n_queries, int H, int requested, bool seqs);
 
 // Relative-position-bias attention prep & attention (ops/attention/ref.h: l2_clip, log_pos_scale, attend_rel).
 // prep: clips Q (with q_clip_w) and R (with r_clip_w), applies global log_pos_scale tau to Q & R, clips K,
@@ -2423,20 +2837,108 @@ void rel_attn_prep(const float* q_in, int ldq, const float* k_in, int ldk, const
 // Precompute relative-position bias table out[r, h, dist] = dot(rel_bias[dist], r_q[r, h]) for Strata attention.
 void rel_bias_table(const float* r_q, const float* rel_bias, int nh, int d_rel, int rel_extent, int rows, float* out,
                     cudaStream_t st);
+// The query heads a block of rel_attention's prompt-pass kernel takes at a head shape, over binary16 caches or FP8
+// ones, on the GPU of tuning table `tuning`, where that table names the shape ([[rel_flash]]: 1, or a KV head's whole
+// group, 3), and in *rows the rows of each head a block (64 a head alone; the group 32, or 64: the wide kernel); 0:
+// it names none (or `tuning` is no table), and the kernel takes what option attn_gqa_block says.  Every choice gives
+// the same bits.
+int rel_flash_heads(int tuning, bool fp8, int nh, int nkv, int hd, int* rows = nullptr);
+// The same for a launch's options, which is what launch_rel_flash asks: the entry of the table whose own rules the
+// launch's GPU takes (own_table), so a GPU that runs a table as its architecture's takes none of that table's entries.
+inline int rel_flash_heads(const KernelOptions& o, bool fp8, int nh, int nkv, int hd, int* rows = nullptr) {
+  return rel_flash_heads(own_table(o), fp8, nh, nkv, hd, rows);
+}
 // Prefill window state for windowed host-RAM staged rel_attention (mirrors FlashWindow).
 struct RelWindow {
   int k_lo = 0, k_hi = INT_MAX;
   float* state = nullptr;  // [rows][nh][kFlashStateFloats(hd)]: M, L, A[hd] carried across windows
   bool first = true, last = true;
+  // A prompt pass without key windows (state null) whose rows have keys beyond the bias extent: room for the rows'
+  // softmax state, [rows][nh][kFlashStateFloats(hd)], with which the far key tiles run on a kernel of their own
+  // (option attn_far_tiles; rel_far_pass says which passes gain).  Null: every tile on one kernel.  The same bits.
+  float* far_state = nullptr;
 };
+// Whether a prompt pass of `rows` rows from `position` takes the far kernel on the launch's GPU: its rows times the
+// keys its last row has beyond the bias extent are the launch's attn_far_pairs or more (KernelOptions: the pairs
+// from which the second launch pays on that GPU, its own table's; 0: no pass does).  A group of 16 rows without far
+// keys takes no part in it.
+bool rel_far_pass(const Launch& L, int position, int rows, int rel_extent, int window);
+// The splits of a round's partials with which rel_attention's kernel at head dim 128 has room for a row's far key
+// tiles (option attn_round_far): its 48 near splits and the 16 far ones after them.
+constexpr int kRelRoundPartSplits = 64;
+static_assert(kRoundSplits >= kRelRoundPartSplits, "a round's partials hold rel_attention's far partials too");
 // Causal relative-position-bias attention with per-query sink, virtual 0 sink, optional sliding window & ring KV,
 // optional prefill key windowing, and optional sigmoid(gate) multiply. out == nullptr writes fused split_out.
-// q8 (a round's 1..16 rows, out == nullptr, no window state): the outputs in 8 bits where the output projection
-// reads them, a warp a group of 32 within a head, not as bf16 parts.
+// q8 (a round's rows: 1..16, or a wide round's, Launch::round_rows; out == nullptr, no window state): the outputs
+// in 8 bits where the output projection reads them, a warp a group of 32 within a head, not as bf16 parts.
+// `partial` holds attention_partial_floats(rows, nh, hd, splits) floats.  A round's launch at head dim 128, three
+// query heads a KV head and relative dim 16 over a cache of a slot a position takes a row's far key tiles on tensor
+// cores (option attn_round_far) only with kRelRoundPartSplits splits or more: the far partials follow the 48 near
+// ones there.  With fewer splits every key of such a row goes to the float32 kernel: other bits for that row.
 void rel_attention(const float* q, const float* r, KvRef kv, const float* rel_bias, const float* sink, int ld_sink,
                    const float* gate, int ld_gate, int nh, int nkv, int hd, int d_rel, int rel_extent, int window,
                    int rows, const DevParams* P, float* out, int ld_out, float* partial, int splits, const Launch& L,
                    int pos_add = 0, const RelWindow& win = {}, bool q8 = false);
+// A sequence of a round of several (rel_attn_prep_seqs, rel_attention_seqs): its rows [first, first + rows) of the
+// launch's row buffers, the cache its rows' K/V go to and its attention reads, its parameters, and its fused K/V
+// ShortConv's window and replay buffers with their selectors (KvShortConv's win, replay, next_sel and skip).
+struct RelSeq {
+  KvRef kv;
+  const DevParams* P = nullptr;
+  float* win = nullptr;
+  float* replay = nullptr;
+  int first = 0, rows = 0;
+  int next_sel = -1, skip = 0;
+};
+// rel_attn_prep of a round's rows (positions from P->position on) for several sequences in one launch.  The launch's
+// table has an entry a row: entry r the RelSeq of the sequence row r belongs to (rows 0: none, the row's blocks do
+// nothing).  `seqs` is the host's copy of it, `dev` the same entries in device memory, written before the launch
+// runs: the kernels read their row's entry there, so their parameters name no sequence.  Row r of a sequence is
+// row first + r of q_in, k_in, v_in, r_in, q_out, r_out and of kv_sc's dynamic taps, at position P->position + r,
+// its K/V into its sequence's cache; kv_sc gives the weights, strides, channels and in_sel / replay_sel of the fused
+// K/V ShortConv, each sequence its own window, replay, next_sel and skip.  Each row the bits rel_attn_prep gives it
+// in a launch of its sequence's own.  false (nothing ran): sequences one launch does not take together (FP8 and
+// binary16 caches, low-bit copies of different layouts).  What of the table picks its kernel or a launch parameter
+// is part of rel_seqs_kernels.
+bool rel_attn_prep_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const float* q_in, int ldq, const float* k_in,
+                        int ldk, const float* v_in, int ldv, const float* r_in, int ldr, const float* q_clip_w,
+                        const float* r_clip_w, float qk_clip, float rel_clip, float v_eps, int log_floor,
+                        float log_alpha, int nh, int nkv, int hd, int d_rel, bool is_swa, float* q_out, float* r_out,
+                        cudaStream_t st, const KvShortConv* kv_sc = nullptr);
+// rel_attention of a round's rows (no prompt pass's kernels, no key windows) for several sequences in one launch of
+// each of its kernels, the table as rel_attn_prep_seqs': row r of a sequence is row first + r of q, r, sink, gate,
+// the partials and the output (out, or with out == nullptr the fused split_out of the launch's rows: q8 as
+// rel_attention's), at position P->position + r over its sequence's keys.  Each row the bits rel_attention gives it
+// in a launch of its sequence's own (the same kernels and splits; the per-head kernel with one row a block, which
+// gives a row the same bits as four).  false (nothing ran): FP8 and binary16 caches together; a head dim
+// rel_attention does not take; or, where a sequence's own launch would take far key tiles on tensor cores (option
+// attn_round_far: rel_attention's condition), caches of a slot a position together with ring caches, whose launch
+// has no far kernel.  What of the table picks its kernels or a launch parameter is part of rel_seqs_kernels.
+bool rel_attention_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const float* q, const float* r,
+                        const float* rel_bias, const float* sink, int ld_sink, const float* gate, int ld_gate, int nh,
+                        int nkv, int hd, int d_rel, int rel_extent, int window, float* out, int ld_out, float* partial,
+                        int splits, const Launch& L, bool q8 = false);
+
+// What of a table (the host's copy, `rows` entries) picks the kernels and launch parameters of rel_attn_prep_seqs
+// and of rel_attention_seqs with `splits` splits: its sequences' caches' kind (FP8 or binary16, with a low-bit copy
+// or without, the copy's layout, a slot a position, a ring or both kinds, the lean key loop's or not).  Tables of
+// equal values launch the same kernels, to read their own entries: a caller that keeps a launch for other tables (a
+// graph of a round's rows) keeps it for those.  -1: sequences neither takes together (they return false); rings
+// beside caches of a slot a position, which rel_attention_seqs alone refuses where a sequence's own launch would
+// take far key tiles, have a value of their own.  A launcher of several sequences' rows that comes to pick a kernel
+// or a launch parameter by something else of its table gives that a part of this value in the same change.
+int rel_seqs_kernels(const RelSeq* seqs, int rows, int hd, int splits);
+
+// shortconv_pass of a round's rows (1..FLYX_MAX_ROWS) for several sequences in one launch, the table as
+// rel_attn_prep_seqs' (an entry a row, the host's copy and the device's): row r of a sequence is row first + r of x,
+// dyn, out and res_src, convolved through the sequence's own window and replay (RelSeq::win, replay) by its next_sel
+// and skip, with its parameters; the other operands are shortconv_pass's.  Each row, replay row and window the bits
+// shortconv_pass gives in a launch of the sequence's own.  Nothing of the table picks the kernel or a launch
+// parameter: the launch is the same for every table.
+void shortconv_pass_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const float* x, int ldx, const float* w,
+                         const float* dyn, size_t win_stride, int in_sel, size_t replay_stride, int replay_sel,
+                         int ch_off, int ch_total, int C, int conv, int n_heads, float* out, int ldo, cudaStream_t st,
+                         bool accumulate = false, const float* res_src = nullptr);
 
 // Sparse MoE routing, SiTU activation, and row-independent expert GEMMs (ops/moe/ref.h, ops/activation/ref.h).
 struct ExpertMat {
@@ -2452,7 +2954,8 @@ struct ExpertMat {
 struct MoeTask {
   int expert;  // expert index in [0, n_experts)
   int p0;      // starting index in pairs[]
-  int nb;      // count of pairs in this tile (1..BM)
+  int nb;      // count of pairs in this tile (1..BM); a whole-expert task's (moe_blocks_ops.h: kMoeTaskPartShift) holds
+               // its pairs in the low byte and, above it, which of the tile's task slots it is and how many they are
 };
 // How a GEMM's (row, expert) pairs go into tasks: the experts in n classes by the rows each has, class k the experts of
 // more than hi[k - 1] rows and at most hi[k] (the last: the rest), in tasks of tok[k] rows, at off[k] of
@@ -2538,6 +3041,14 @@ struct MoeAct;
 void moe_w4a4(bool paired, bool is_down, const uint8_t* planes, int a_rows, const ExpertMat& W, int I_or_H, int K,
               int top_k, const MoeAct& mact, bool fuse, float* out, int ld_out, const MoeScratch* sc, int max_tiles,
               const Launch& L, bool out16 = false);
+// The kernel a moe_w4a4 launch took (launch_took's paths): option moe_w4a4_tma's ring with the experts' scales in
+// TMA boxes (K a multiple of 256) or through cp.async, or the cp.async tiles: the option off, or a fallback where
+// the driver or the device does not run the ring, the experts' codes do not fit its boxes or the GEMM fuses an
+// activation the ring has no kernel of (gpt-oss's: moe_act_base).  The ring with the scales through cp.async is a
+// fallback where K is a multiple of 256 and the boxes do not take their plane.
+inline constexpr const char* kMoeW4a4Ring = "moe_w4a4 on the ring with the experts' scales in TMA boxes";
+inline constexpr const char* kMoeW4a4RingCp = "moe_w4a4 on the ring with the experts' scales by cp.async";
+inline constexpr const char* kMoeW4a4Tiles = "moe_w4a4 on its cp.async tiles";
 // The rows of x in 8 bits where the expert GEMMs on packed blocks read them (sc.q8_a): a scale per 32 values and
 // the integers in place, not in round_q8_at's order; mins: also the scale times the sum of each 16 integers, which
 // a format with minima takes (moe_q8_mins).
@@ -2550,11 +3061,10 @@ void rmsnorm_moe_q8(const float* x, int ldx, const float* w, float offset, float
 void moe_guess_scores(const float* x, const float* norm_w, float norm_offset, const bf16* router_b16,
                       const float* router_f32, const float* bias, bool sigmoid, int E, int H, float* scores,
                       cudaStream_t st);
-// Prefetch only immutable expert planes from private scores. Negative planes selects all top_k;
-// otherwise the bits choose gate/up codes/scales and down codes/scales for the guess_k best-scored experts
-// (KernelOptions::guess_k; 0 or less: all top_k).
+// Prefetch only immutable expert planes from private scores: of the n best-scored experts (0 or less: all top_k), the
+// planes the bits of `planes` name (gate|up codes 1, their scales 2, down codes 4, their scales 8).
 void moe_prefetch(const float* scores, int E, int top_k, int H, int I, const ExpertMat& gu, const ExpertMat& down,
-                  int planes, int guess_k, cudaStream_t st);
+                  int planes, int n, cudaStream_t st);
 // Byte ranges for L2 (l2_warm): asks L2 for them on st and returns; changes no result.
 struct L2Ranges {
   const void* p[8] = {};
@@ -2627,10 +3137,20 @@ extern const int kMoeDp4aConfigCount;
 const char* moe_dp4a_name(int cfg);
 bool moe_dp4a_compiled(int dtype, int cfg, bool fused_gate_up = true, int rows = 2);
 int moe_gate_up_dp4a(int tuning, int dtype, int rows);
+// Whether a staged packed expert dp4a GEMM of `rows` rows over W (inputs of K values) takes every pair of an expert
+// in one task, its weights read and decoded once however many pairs it has, instead of the dp4a tile's tasks of four
+// pairs: from the rows KernelOptions::moe_expert_tasks names, else the GPU's tuning table's for W's block type
+// (moe_expert_tasks in variants/<arch>/tables/<sku>.toml), up to FLYX_MAX_WIDE_ROWS rows (the calls the rules are
+// measured on: a round's and a wide round's), a block type the kernel is compiled for and K it holds in registers.
+// Such a task of many pairs can take two task slots of the grid (KernelOptions::moe_expert_spread, else the table's
+// moe_expert_spread for the block type: moe_blocks_ops.h).  The same bits either way.
+bool moe_expert_tasks(const Launch& L, const ExpertMat& W, int rows, int K);
 // What one of a fused round's MoE kernels may leave for the next without a staging launch between them, the
 // round's 1..16 rows in one chunk of the scratch.  moe_round_q8: the gate|up GEMM on W reads rows staged in 8 bits
-// (q8_ready below: staged already, by rmsnorm_moe_q8); moe_round_bf16_down: the NVFP4 down GEMM in MMA mode (L's
-// options without moe_vec) reads bf16 rows (act_bf16 below: where the gate|up GEMM wrote them).
+// (q8_ready below: staged already, by rmsnorm_moe_q8), up to most_rows of them: a wide round's rows
+// (FLYX_MAX_WIDE_ROWS) only for the layer that stages those and runs the pair on them (regions/layers.cpp:
+// moe_layer's wide round; every other caller's rows are a round of 16's); moe_round_bf16_down: the NVFP4 down GEMM
+// in MMA mode (L's options without moe_vec) reads bf16 rows (act_bf16 below: where the gate|up GEMM wrote them).
 bool moe_q8_mins(const ExpertMat& W);
 // The kernels the options give NVFP4 experts' rounds: moe_vec's vector kernels, else moe_nvfp4_rounds.
 inline int nvfp4_rounds_of(const KernelOptions& k) { return k.moe_vec ? kNvfp4RoundsVec : k.moe_nvfp4_rounds; }
@@ -2649,9 +3169,11 @@ bool moe_situ_exact(const Launch& L, int rows, const ExpertMat& W);
 // its S plane the scales, two e4m3 bytes a 32-value block, its gains): what moe_bank_gate_up and moe_bank_down run
 // in a call moe_nvfp4_rounds_kind gives kNvfp4RoundsQ8.  Other mats unchanged.
 ExpertMat nvfp4_q8_view(const ExpertMat& W);
-bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc);
+bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc,
+                  int most_rows = FLYX_MAX_ROWS);
 // The same for the kernels a call of these options takes: NVFP4 experts too where their rounds take 8-bit inputs.
-bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L);
+bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L,
+                  int most_rows = FLYX_MAX_ROWS);
 bool moe_round_q8_down(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L);
 bool moe_round_bf16_down(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L);
 // gate_up over selected experts eidx [rows, top_k]: fuse_act=false writes [rows*top_k, 2*I];
@@ -2664,8 +3186,9 @@ bool moe_round_bf16_down(const ExpertMat& W, int rows, int top_k, int K, const M
 // span as the 4-byte words holding them, up to 19 bytes past the last row's last, so the storage holds 20 bytes past
 // the scales; and each chunk of sc's chunk_rows rows starts its scales on a 4-byte word (chunk_rows top_k I / 32 a
 // multiple of 4 where rows > chunk_rows: refused otherwise).
-// Returns the rows a work tile holds of the grouping by expert it leaves in sc for all `rows` at once (0: none),
-// what moe_down takes as `grouped` for the same eidx and rows.
+// Returns what moe_down takes as `grouped` for the same eidx and rows: 0, or the grouping by expert it leaves in sc
+// for all `rows` at once, the rows a work tile holds in the low byte and, above it, the pairs from which a whole-expert
+// tile took its task slots in parts (moe_expert_tasks; 0: every tile one slot).
 // SwiGLU directly into MoeScratch's contiguous 8-bit layout (sc.q8_a/q8_d/q8_s) for packed expert down projections
 // (I % 32 == 0, and I % 128 == 0 when mins is true; bit-identical to swiglu followed by moe_stage_q8).
 void swiglu_moe_q8(const float* gu, int ld_gu, int I, int rows, const MoeScratch& sc, bool mins, cudaStream_t st);
@@ -2774,7 +3297,7 @@ void moe_bf16_pass(bool is_down, const bf16* xa, const ExpertMat& W, int N, int 
 // act8 (with moe_mxfp4_act8_staged): its input staged already, as moe_gate_up's act8 leaves it (its storage and
 // chunks, for this K), read in place of act.
 // grouped: moe_gate_up's return for these eidx and rows, sc untouched since; its work tiles are taken where they are
-// the ones this GEMM would group (0: group them here).
+// the ones this GEMM would group (0: group them here), those with task slots in parts by a whole-expert kernel alone.
 // q8_ready: sc->q8_a/q8_d/q8_s already holds the staged 8-bit activations (e.g. from swiglu_moe_q8).
 // Reduce unweighted GPU and CPU slots in the router's original order.
 // pairs16 (a prompt pass's MoeScratch::down16): the slots in binary16 there instead, the same FMAs on their values.
@@ -2968,16 +3491,54 @@ void dspark_prep_block(const DevParams* P, const float* anchor_emb, const float*
 void dspark_block_attention(const float* q, const kv16* Kc, const kv16* Vc, int nh, int nkv, int hd, int B, int window,
                             float scale, const DevParams* P, float* out, int ld_out, float* partial, int splits,
                             const Launch& L, int ring = 0);
-// Pack Markov RNN input [state (Rk) | w1_row (Rk, untouched if null) | hidden_i (H) | f_rnn (H)] into joint_out.
-void dspark_markov_pack(const DevParams* P, const float* state, const float* w1_row, const float* hidden_i,
-                        const float* hring, int Rk, int H, float* joint_out, cudaStream_t st);
-// Markov RNN gate update: joint = joint_out + joint_bias -> update state [Rk] in place and write markov_out [Rk].
+// The blocks of several sequences in one launch of each kernel (a group of a round's sequences that draft together,
+// regions/batch_rel.cpp): the sequences' block rows one after the other in the launch's rows, an entry a sequence,
+// which a launch takes by value: its parameters, its rows of the launch (first, rows) and, for a layer's attention,
+// its drafter cache of that layer, the layer's window, the cache's ring and sink.  A sequence's rows are what the
+// launches of that sequence alone give.
+struct DSparkBlockSeq {
+  const DevParams* P;
+  kv16* K;
+  kv16* V;
+  int first, rows;
+  int window, ring, sink;
+};
+struct DSparkBlockSeqs {
+  int n;
+  DSparkBlockSeq e[kDraftGroupSeqs];
+};
+// Sequence i's anchor (its P->anchor) into tokens[i]: the rows of the anchors' embedding.
+void dspark_anchors(const DSparkBlockSeqs& seqs, int* tokens, cudaStream_t st);
+// dspark_prep_block of every sequence's block: its rows of dx (from row `first`), from anchor_emb's row i (ld_emb
+// apart), with prev_out[i] and state_out's row i (markov_rank apart).
+void dspark_prep_block_seqs(const DSparkBlockSeqs& seqs, const float* anchor_emb, int ld_emb, const float* tok_norm_w,
+                            float eps, const float* mask_embd, int H, float* dx, int* prev_out, float* state_out,
+                            int markov_rank, cudaStream_t st);
+// attn_prep of every sequence's block rows (qkv's rows [q heads | k | v] at the column offsets, the rotary over the
+// whole head): a sequence's row at its position + (the row within its block), q into q_out's rows, K and V into the
+// sequence's binary16 cache (saturating; its ring's slot where it has one).
+void dspark_attn_prep_seqs(const float* qkv, int ld, int q_off, int k_off, int v_off, const float* q_norm,
+                           const float* k_norm, float norm_offset, float eps, double theta, int nh, int nkv, int hd,
+                           const DSparkBlockSeqs& seqs, float* q_out, cudaStream_t st);
+// dspark_block_attention of every sequence's block rows, each over its own cache from its own position; q, out and
+// partial hold the launch's rows.
+void dspark_block_attention_seqs(const float* q, int nh, int nkv, int hd, const DSparkBlockSeqs& seqs, float scale,
+                                 float* out, int ld_out, float* partial, int splits, const Launch& L);
+// The draft steps' kernels take `rows` sequences in a launch, a row a sequence (row r: seqs.e[first + r]; the
+// sequences' state, joint and Markov rows one after the other): a row is what a launch of that sequence alone gives.
+// Pack the Markov RNN's input rows [state (Rk) | w1_row (Rk, untouched if w1_rows is null) | hidden (H) | f_rnn (H:
+// the sequence's hidden ring at its position - 1)] into joint_out, 2 Rk + 2 H a row.
+void dspark_markov_pack(const DSparkSeqs& seqs, int first, int rows, const float* state, const float* w1_rows,
+                        const float* hidden, int Rk, int H, float* joint_out, cudaStream_t st);
+// Markov RNN gate update: joint = joint_out + joint_bias -> update state [rows][Rk] in place and write markov_out
+// [rows][Rk] (joint_out 3 Rk a row).
 void dspark_markov_gate(const float* joint_out, const float* joint_bias, int Rk, float* state, float* markov_out,
-                        cudaStream_t st);
+                        cudaStream_t st, int rows = 1);
 // Combine base + bias + w2_b (nullable), apply optional softcap, write to out (may alias base).
 void dspark_combine_logits(const float* base, const float* bias, const float* w2_b, int V, float softcap, float* out,
                            cudaStream_t st);
-// Commit step's picked token (or oracle when P->oracle_len > 0) to drafts[step] and prev_tok.
-void dspark_pick_step(const DevParams* P, const int* oracle, int step, int* prev_tok, int* drafts, cudaStream_t st);
+// Commit each sequence's picked token prev_tok[r] (or its oracle's when its P->oracle_len > 0) to its drafts[step]
+// and prev_tok[r].
+void dspark_pick_step(const DSparkSeqs& seqs, int first, int rows, int step, int* prev_tok, cudaStream_t st);
 
 }  // namespace flyx::cuda

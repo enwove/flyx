@@ -222,9 +222,11 @@ class Session {
   bool cancel_requested() const { return cancel_.load(); }
   void clear_cancel() { cancel_.store(false); }
 
-  // Testing hook: every ring entry, when set; and with trace_rounds, the round each was (record()'s `round`).
+  // Testing hook: every ring entry, when set; with trace_rounds, the round each was (record()'s `round`); with
+  // trace_ms, when each was recorded (os::now_ms()).
   std::vector<flyx_round_result>* trace = nullptr;
   std::vector<int>* trace_rounds = nullptr;
+  std::vector<double>* trace_ms = nullptr;
 
  private:
   // The slot a new checkpoint takes: an empty one, else the least recently used one neither kept nor the system's;

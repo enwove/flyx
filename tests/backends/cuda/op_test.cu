@@ -2,6 +2,8 @@
 // Every CUDA kernel against the float64 reference ops (ops/ops.h).
 //
 //   cuda_op_test            run all checks, exit 1 on any failure
+//   cuda_op_test --smoke    all but the long families (ctest's cuda_ops, a smoke test: the quick preset takes it)
+//   cuda_op_test --filter inkling2_rounds          the long families (ctest's cuda_ops_inkling2_rounds)
 //   cuda_op_test --filter attention                 the attention kernels, fp8 grouped and split-KV included
 //   cuda_op_test --filter ple                      hash, packed row decoding and PLE fusion
 //   cuda_op_test --filter attn_res_mix              AttnRes mixes (standalone)
@@ -23,9 +25,36 @@
 using namespace flyx::optest;
 
 namespace {
+void test_shortconv() {
+  test_inkling2_shortconv();
+  test_inkling2_shortconv_seqs();
+  test_inkling2_accept_seqs();
+  test_inkling2_shortconv_fold_seqs();
+  test_inkling2_context_seqs();
+}
+
 void test_rel_attention() {
   test_inkling2_rel_prep_kv_sc();
   test_inkling2_rel_attn();
+  test_inkling2_rel_seqs();
+  test_inkling2_rel_round();
+  test_inkling2_rel_round_far();
+}
+
+void test_sublayer_boundary() {
+  test_inkling2_sublayer_fusion();
+  test_inkling2_sublayer_seqs();
+}
+
+// The run's long families, Inkling-2's rounds: the sublayer boundary and the relative attention on the rows of
+// rounds of several sequences, and a round's relative attention with the lean key loop and with far key tiles.
+// --smoke runs every family but these and --filter inkling2_rounds these alone, so the two together are the run
+// without an argument.  A new long family goes into this list (or one like it), not among main()'s calls.
+void test_inkling2_rounds() {
+  test_inkling2_sublayer_seqs();
+  test_inkling2_rel_seqs();
+  test_inkling2_rel_round();
+  test_inkling2_rel_round_far();
 }
 
 void test_qsa_all() {
@@ -154,30 +183,34 @@ int report_result() {
 
 int main(int argc, char** argv) {
   void (*filtered_test)() = nullptr;
+  const bool smoke = argc == 2 && std::strcmp(argv[1], "--smoke") == 0;
   if (argc == 3 && std::strcmp(argv[1], "--filter") == 0) {
     if (std::strcmp(argv[2], "attention") == 0) filtered_test = test_attention_family;
     if (std::strcmp(argv[2], "ple") == 0) filtered_test = test_ple;
     if (std::strcmp(argv[2], "attn_res_mix") == 0) filtered_test = test_inkling2_attn_res;
-    if (std::strcmp(argv[2], "shortconv_res_mix_norm") == 0) filtered_test = test_inkling2_sublayer_fusion;
+    if (std::strcmp(argv[2], "shortconv_res_mix_norm") == 0) filtered_test = test_sublayer_boundary;
     if (std::strcmp(argv[2], "inkling2_rel_attn") == 0) filtered_test = test_rel_attention;
+    if (std::strcmp(argv[2], "inkling2_rounds") == 0) filtered_test = test_inkling2_rounds;
     if (std::strcmp(argv[2], "inkling2_moe") == 0) filtered_test = test_inkling2_moe;
     if (std::strcmp(argv[2], "inkling2_loop_ctrl") == 0) filtered_test = test_inkling2_loop_ctrl;
-    if (std::strcmp(argv[2], "inkling2_shortconv") == 0) filtered_test = test_inkling2_shortconv;
+    if (std::strcmp(argv[2], "inkling2_shortconv") == 0) filtered_test = test_shortconv;
     if (std::strcmp(argv[2], "moe_prompt_fast") == 0) filtered_test = test_moe_prompt_fast;
     if (std::strcmp(argv[2], "separate_gate_up") == 0) filtered_test = test_moe_separate_gate_up;
     if (std::strcmp(argv[2], "hybrid_gate_up") == 0) filtered_test = test_hybrid_gate_up;
     if (std::strcmp(argv[2], "qsa") == 0) filtered_test = test_qsa_all;
     if (std::strcmp(argv[2], "blocks") == 0) filtered_test = test_blocks;
+    if (std::strcmp(argv[2], "blocks_round_wide") == 0) filtered_test = test_blocks_round_wide;
     if (std::strcmp(argv[2], "hc") == 0) filtered_test = test_hc;
     if (std::strcmp(argv[2], "gpt_oss") == 0) filtered_test = test_gpt_oss;
     if (std::strcmp(argv[2], "gemma4") == 0) filtered_test = test_gemma4;
     if (std::strcmp(argv[2], "moe_lora") == 0) filtered_test = test_moe_lora;
   }
-  if (argc != 1 && !filtered_test) {
+  if (argc != 1 && !filtered_test && !smoke) {
     std::fprintf(stderr,
-                 "usage: cuda_op_test [--filter attention|ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
+                 "usage: cuda_op_test [--smoke|--filter inkling2_rounds|"
+                 "attention|ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
                  "inkling2_loop_ctrl|inkling2_shortconv|moe_prompt_fast|"
-                 "separate_gate_up|hybrid_gate_up|qsa|blocks|hc|gpt_oss|gemma4|moe_lora]\n");
+                 "separate_gate_up|hybrid_gate_up|qsa|blocks|blocks_round_wide|hc|gpt_oss|gemma4|moe_lora]\n");
     return 2;
   }
   // A nonfinite element between two matching ones must not disappear in the max-error reduction.
@@ -202,7 +235,8 @@ int main(int argc, char** argv) {
     // gpt_oss's takes the whole of it for its passes
     const bool small = filtered_test && filtered_test != test_attention_family && filtered_test != test_blocks &&
                        filtered_test != test_rel_attention &&
-                       filtered_test != test_inkling2_loop_ctrl && filtered_test != test_gpt_oss;
+                       filtered_test != test_inkling2_loop_ctrl && filtered_test != test_gpt_oss &&
+                       filtered_test != test_inkling2_rounds;
     const int rows = small ? 16 : 1024, width = small ? 5120 : 16384;
     const size_t bytes = scratch_bytes(rows, width, !small, false, true, true, 0);
     static Scratch sc = scratch_in(dev<unsigned char>(bytes), bytes, rows, width, !small, false, 0);
@@ -213,10 +247,13 @@ int main(int argc, char** argv) {
   // on, or names moe_nvfp4=2, against these.
   static const KernelOptions generic = [] {
     KernelOptions o;
-    o.moe_stage_once = o.moe_q8_fast = o.moe_w4a4_fast = false;
+    o.moe_stage_once = o.moe_q8_fast = o.moe_w4a4_fast = o.moe_w4a4_tma = false;
     o.prefill_proj_fuse = o.attn_rb_stage = o.attn_kv_prefetch = false;
-    o.attn_gqa_block = o.attn_full_tiles = o.attn_prep_warp = o.q8_tma = false;
+    o.attn_full_tiles = o.attn_far_tiles = o.attn_prep_warp = o.q8_tma = false;
+    o.attn_gqa_block = 0;
     o.proj_norm_q8 = o.attn_out_q8 = o.loop_ctrl_up_fuse = o.moe_group_wide = o.attn_res_lean = false;
+    o.loop_ctrl_stack = false;
+    o.attn_res_planes = false;
     o.moe_pairs_f16 = false;  // float32 pairs: the generic form (its own test checks binary16 pairs)
     o.moe_nvfp4 = 1;
     return o;
@@ -243,7 +280,10 @@ int main(int argc, char** argv) {
   test_blocks_round_stacks();
   test_blocks_round_glu();
   test_blocks_round_side();
+  test_blocks_round_group();
+  test_blocks_round_wide();
   test_rmsnorm();
+  test_rmsnorm_q8_inputs();
   test_round_rows_bf16();
   test_attention_family();
   test_quantize_nvfp4();
@@ -309,11 +349,15 @@ int main(int argc, char** argv) {
   test_inkling2_attn_res();
   test_inkling2_loop_ctrl();
   test_inkling2_loop_control();
+  test_inkling2_router_f32();
   test_inkling2_linear_f32();
   test_linear_f32_pass();
-  test_inkling2_shortconv();
+  test_shortconv();
   test_inkling2_sublayer_fusion();
-  test_rel_attention();
+  test_inkling2_rel_prep_kv_sc();
+  test_inkling2_rel_attn();
+  if (smoke) std::printf("cuda_op_test --smoke: the families of --filter inkling2_rounds do not run\n");
+  else test_inkling2_rounds();
   test_inkling2_rel_strata();
   test_inkling2_moe();
   test_moe_prompt_fast();

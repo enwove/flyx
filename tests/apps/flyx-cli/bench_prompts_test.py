@@ -2,9 +2,10 @@
 """flyx bench --prompts on the tiny model (float64 backend): each line's prompt as the template renders it (a question
 with --suffix the same as its message written out; token ids as given), every prompt's generated tokens and rounds in
 the record (a round whose last token, the end token, was a draft marked so), the drafted run's answers those of plain
-decoding (tests/e2e/check_dv.py, which refuses a drafted run as plain decoding), the record on stdout with --json
-alone, a bad line refused by its number before any prompt runs, and an output file that cannot be written before the
-model loads; the built-in prompts' --json as before; --cycle's rounds past the engine's refused at load; both
+decoding (tests/e2e/check_dv.py, which refuses a drafted run as plain decoding), its rounds read by kind
+(bench/ab/rounds_by_kind.py), the record on stdout with --json alone, a bad line refused by its number before any
+prompt runs, and an output file that cannot be written before the model loads; the built-in prompts' --json as
+before; --cycle's rounds past the engine's refused at load; both
 records list what the (elastic) load changed to fit the device.
 
     python tests/apps/flyx-cli/bench_prompts_test.py FLYX ASSETS TEMPLATE   (TEMPLATE: tests/core/render/templates/
@@ -23,8 +24,10 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "e2e"))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "common"))
+sys.path.insert(0, os.path.join(HERE, "..", "..", "..", "bench", "ab"))
 
 import check_dv  # noqa: E402
+import rounds_by_kind  # noqa: E402
 from check import check, finish  # noqa: E402
 
 FLYX, ASSETS, TEMPLATE = sys.argv[1:4]
@@ -90,17 +93,31 @@ with tempfile.TemporaryDirectory() as tmp:
     accepted = 0
     for p in ps:
         stopped = p["finish"] == "stop"
-        check(len(p["trace"]) == p["rounds"] and all(len(step) == 4 and -1 <= step[3] < len(rec["rounds"])
-                                                     for step in p["trace"]),
-              f"prompt {p['i']}: [tokens, accepted, last a draft, the round it was (-1 lookup)] a round")
+        check(len(p["trace"]) == p["rounds"] and all(len(step) == 5 and -1 <= step[3] < len(rec["rounds"])
+                                                     and step[4] >= step[1] for step in p["trace"]),
+              f"prompt {p['i']}: [tokens, accepted, last a draft, the round it was (-1 lookup), drafts verified] a "
+              "round")
+        ms = p["trace_ms"]
+        check(len(ms) == p["rounds"] and all(0 <= a <= b for a, b in zip([0.0] + ms, ms)),
+              f"prompt {p['i']}: when the host had each round, in order")
         check(p["new_tokens"] == len(p["ids"]) - stopped and p["new_tokens"] <= 64,
               f"prompt {p['i']}: the generated tokens, the end token after them when it ended")
-        check(1 + sum(n for n, _, _, _ in p["trace"]) >= len(p["ids"])
-              and all(n == a + 1 and not last for n, a, last, _ in p["trace"][:-1]),
+        check(1 + sum(n for n, _, _, _, _ in p["trace"]) >= len(p["ids"])
+              and all(n == a + 1 and not last for n, a, last, _, _ in p["trace"][:-1]),
               f"prompt {p['i']}: the rounds gave those tokens, each its accepted drafts and one more, a draft last "
               "only in the last")
-        accepted += sum(a for _, a, _, _ in p["trace"])
+        accepted += sum(a for _, a, _, _, _ in p["trace"])
     check(accepted > 0, "the drafted run accepted drafts")
+    check(len(rec["round_drafters"]) == len(rec["rounds"]) == len(rec["widths"])
+          and all(d >= -1 and (d == -1) == (name == str(w))
+                  for d, name, w in zip(rec["round_drafters"], rec["rounds"], rec["widths"])),
+          "each round offered: its drafter beside its name and width, -1 plain decoding's",
+          (rec["round_drafters"], rec["rounds"], rec["widths"]))
+    # bench/ab/rounds_by_kind.py reads the record: every round one kind, its time the gap between two reads.
+    _, rate, _, _, counted, kinds, _ = rounds_by_kind.summarize([drafted], 0)[0]
+    check(counted == sum(p["rounds"] for p in ps) == sum(k[0] for k in kinds.values()) and rate > 0
+          and any(k.startswith("lookup ") for k in kinds),
+          "rounds_by_kind: every round of the record under one kind, the lookup rounds among them", sorted(kinds))
     check(ps[3]["ids"] == STOP_ANSWER and [step[:3] for step in ps[3]["trace"]] == [[15, 14, 1]],
           "the end token accepted as a draft: the round's 15 tokens, 14 accepted drafts, its last token a draft",
           (ps[3]["ids"], ps[3]["trace"]))

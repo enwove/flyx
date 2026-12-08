@@ -247,10 +247,11 @@ __global__ void __launch_bounds__(256) k_stage_q8(const void* x, int ldx, int K,
   }
 }
 
-// 1..16 rows with inputs in 8 bits, for the rounds' kernel (gemm_blocks_round.cu): each row rounded as above, its
-// integers where round_q8_at puts them, d [rows][K / 32], and d times the sum of each 16 integers [rows][K / 16]
-// (what a sub-group's minimum takes of a row; the prefill kernel computes the same products itself).  A warp a
-// group of 32, kStageGroups groups a block of threads: a round's few rows still fill the GPU.
+// A round's rows (1..16, or a wide round's) with inputs in 8 bits, for the rounds' kernel (gemm_blocks_round.cu):
+// each row rounded as above, its integers where round_q8_at puts them, d [rows][K / 32], and d times the sum of each
+// 16 integers [rows][K / 16] (what a sub-group's minimum takes of a row; the prefill kernel computes the same
+// products itself).  A warp a group of 32, kStageGroups groups a block of threads: a round's few rows still fill the
+// GPU.
 constexpr int kStageGroups = 4;
 template <bool FLOATS>
 __global__ void __launch_bounds__(32) k_stage_q8_round_fast(const void* x, int ldx, int K, int8_t* q, float* d,
@@ -330,7 +331,7 @@ void check_input(const void* x, int ldx, int K) {
 template <bool FLOATS>
 void stage(const void* x, int ldx, int K, int rows, bool q8, const Launch& L) {
   const Scratch& sc = scratch(L);
-  if (rows > 16 && q8) {
+  if (rows > 16 && q8 && !L.round_rows) {
     check_fits(size_t(rows) * K, sc.abuf_cap, "a GEMM on block weights with inputs in 8 bits");
     launch_dependent(k_stage_q8<FLOATS>, dim3(rows), dim3(256), L, x, ldx, K, sc.q8, sc.q8_scale, opts(L).act_group,
                      opts(L).act_fp4);
@@ -552,10 +553,10 @@ void gemm_blocks_staged(const BlockMat& W, int K, float* y, int ldy, int rows, b
   if (rows > 16 && W.q8 && gemm_q8_0_pass_takes(tuning, W, K, rows) &&
       (bias || !(opts(L).q8_tma && K % kWindow == 0 && gemm_q8_0_tma_supported())))
     return gemm_q8_0_pass(W, K, y, ldy, rows, accumulate, L, -1, 0, bias);
-  if (rows > 16 && W.q8)
+  if (rows > 16 && W.q8 && !L.round_rows)
     ops.q8(default_q8_config(tuning, W.dtype, W.rows, rows), W, K, y, ldy, rows, accumulate, L, -1, 0);
-  else if (rows > 16) ops.rows(W, K, y, ldy, rows, accumulate, L);
-  else if (W.q8) gemm_blocks_round_q8(W, K, y, ldy, rows, accumulate, L);
+  else if (rows > 16 && !W.q8) ops.rows(W, K, y, ldy, rows, accumulate, L);
+  else if (W.q8) gemm_blocks_round_q8(W, K, y, ldy, rows, accumulate, L);  // (a wide round's rows too)
   else if (!ops.skinny(default_config(tuning, W.rows, rows), W, K, y, ldy, rows, accumulate, L)) unfit(W.rows, rows);
   if (bias) add_bias(y, ldy, bias, rows, W.rows, L.st);
 }

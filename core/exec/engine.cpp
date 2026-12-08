@@ -6149,6 +6149,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     if (opt_.verbose) log::info("flyx: the record of plain decoding's load holds at this open (%s)", why.c_str());
   }
   wanted_ctx_ = asked_ctx;
+  batch_rows_ = api_->batch_rows ? std::clamp(int(api_->batch_rows(bm_)), FLYX_MAX_ROWS, FLYX_MAX_WIDE_ROWS)
+                                 : FLYX_MAX_ROWS;
   if (budget_.layout.device_positions < opt_.max_ctx ||
       (budget_.layout.copy_host > 0 && full_session_.size.copies > 0)) {
     measure_link_rate();

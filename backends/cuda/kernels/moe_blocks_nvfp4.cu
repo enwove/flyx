@@ -6,7 +6,8 @@
 // exact integer sum of doubled e2m1 codes times those inputs, one fmaf(float(sum), d * (e4m3 scale / 2), lane) a
 // group, lane l of a warp taking the 32-value units l, l + 32, ... in ascending K, the xor tree 1, 2, 4, 8, 16, then
 // the expert's gain.  Only the dp4a kernels and the hybrid's finish are compiled for the type: longer prompt passes
-// keep the tensor cores (moe_nvfp4_rounds_kind), and a wide round of more than 16 rows takes the dp4a tile's tasks.
+// keep the tensor cores (moe_nvfp4_rounds_kind), and a wide round of more than 16 rows takes the dp4a kernels'
+// tasks as a narrower one does (the tile's, or whole experts: moe.cu's moe_expert_tasks).
 #include "backends/cuda/kernels/moe_blocks_impl.cuh"
 
 namespace flyx::cuda {
@@ -65,7 +66,8 @@ struct FNvfp4Planes {
 using F = FNvfp4Planes;
 
 // The staged rounds' kernels only: every caller stages the rows in 8 bits (moe_bank_gate_up, rmsnorm_moe_q8) and
-// groups two or more rows into the dp4a tile's tasks, never into the tensor cores' (MoeBlockOps::rounds_only).
+// groups two or more rows into the dp4a kernels' tasks (the tile's, or whole experts), never into the tensor cores'
+// (MoeBlockOps::rounds_only).
 void nvfp4_q8_gu(const float*, int, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                  MoeAct mact, bool fuse_act, float* out, int ld_out, const MoeScratch* sc, int max_tiles, int mma,
                  int dp4a, const Launch& L, bf16* act_bf16, bool exact_situ, BankRange bank, const ExpertMat* W_up) {

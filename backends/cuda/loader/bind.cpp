@@ -1032,6 +1032,16 @@ RelAttnBlock rel_attn(WeightLoader& L, const flyx_rel_attn_block& b, const State
   a.w_sink = L.lin_f32(b.sink_proj);
   if (b.k_conv_proj >= 0) a.w_k_conv_proj = L.lin_f32(b.k_conv_proj);
   if (b.v_conv_proj >= 0) a.w_v_conv_proj = L.lin_f32(b.v_conv_proj);
+  {
+    std::vector<const Lin*> in = {&a.w_qgr, &a.w_sink, &a.w_k, &a.w_v};
+    if (b.k_conv_proj >= 0) in.push_back(&a.w_k_conv_proj);
+    if (b.v_conv_proj >= 0) in.push_back(&a.w_v_conv_proj);
+    a.in_group = a.stacked_qgr && (b.k_conv_proj >= 0) == (b.v_conv_proj >= 0) &&
+                 std::all_of(in.begin(), in.end(), [&](const Lin* w) {
+                   return w->blk.size() == 1 && w->blk[0].q8 && w->blk[0].dtype == a.w_qgr.blk[0].dtype;
+                 }) &&
+                 gemm_blocks_round_group_compiled(a.w_qgr.blk[0].dtype);
+  }
   a.rel_bias = L.vec(b.rel_bias);
   a.q_clip_w = L.vec(b.q_clip_w);
   a.rel_clip_w = L.vec(b.rel_clip_w);
@@ -2339,13 +2349,16 @@ struct RuntimeShape {
 
 // The shape model's least session at opts->max_ctx beside 256-row passes and its growth a row past them (a session's
 // window rings and staging hold a pass's rows: alloc_state's rows_cap, the model's prefill_rows), and its prefill
-// buffers' line in the rows (prefill_rows_bytes): each the line through 256 and 1,024 rows.  nullopt: not sized this
-// way.
+// buffers' line in the rows (prefill_rows_bytes): each the line through 256 and 1,024 rows.  offloaded: the open
+// makes the model an offload runtime (layers streamed, experts mapped or left to the CPU), with which its batches
+// run a sequence at a time (serial_batch_model): its sessions hold no round of several sequences' rows.  nullopt:
+// not sized this way.
 std::optional<RuntimeShape> shape_runtime(const flyx_model_desc& d, BackendOptions bo, const flyx_open_options* opts,
                                           int ple_placement, const DraftQuants& dq, DraftQuant hc_dq,
                                           const std::vector<char>& is_mtp_blk,
-                                          std::optional<uint64_t> free_after_weights) try {
+                                          std::optional<uint64_t> free_after_weights, bool offloaded) try {
   if (!opts || opts->max_ctx <= 0) return std::nullopt;
+  if (offloaded) bo.batch_rows = FLYX_MAX_ROWS;  // (the shape model has no offload runtime for settle_rows to see)
   std::string why;
   if (!nvfp4_inputs(d, &bo.kernels.prefill_fp4, &why)) return std::nullopt;
   bo.keep_expert_archive = bo.expert_prefill_min != 0;
@@ -3215,9 +3228,13 @@ static int estimate_load_impl(const flyx_model_desc* desc, const flyx_open_optio
     bo = BackendOptions{};
     if (estimate_options(*desc, opts, &bo, held_pinned, free_vram, exact) != 0) return -1;
   }
-  // The open's tuning table: a session's round scratch holds its NVFP4 planes that far in (gemm_tuning_nvfp4_planes_at).
+  // The open's tuning table (a session's round scratch holds its NVFP4 planes that far in:
+  // gemm_tuning_nvfp4_planes_at) and its counts (a session's buffers hold the rows of a round of several sequences:
+  // settle_rows).
   std::string err;
-  if (!resolve_tuning(&bo, &err)) return fail(err);
+  int arch_cc = 0;
+  if (!resolve_tuning(&bo, &err, &arch_cc)) return fail(err);
+  take_table_counts(&bo, arch_cc);
 
   if (desc->n_weights < 0 || (desc->n_weights && !desc->weights) || desc->n_blocks < 0 ||
       (desc->n_blocks && !desc->blocks))
@@ -3724,8 +3741,9 @@ static int estimate_load_impl(const flyx_model_desc* desc, const flyx_open_optio
       cudaGetLastError();
     }
   }
+  const bool offloaded = !offload.stream.blocks.empty() || offload.cold.pairs || offload.direct;  // as bind makes it
   if (const auto r = shape_runtime(*desc, bo, opts, out->ple_placement ? out->ple_placement : FLYX_PLE_GPU, q, hc_dq,
-                                   is_mtp_blk, free_after_weights)) {
+                                   is_mtp_blk, free_after_weights, offloaded)) {
     out->session_bytes = r->session;
     out->session_row_bytes = r->session_row;
     out->prefill_fixed_bytes = r->prefill_fixed;

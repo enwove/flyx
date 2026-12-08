@@ -176,7 +176,219 @@ void test_rmsnorm() {
              down(y1, size_t(r) * n), 0);
     }
   }
+  {  // rmsnorm_rows: rows picked from x in any order (one twice), each rmsnorm's bits of that row
+    const int at[6] = {3, 0, 4, 4, 1, 2};
+    float *dx = up(x), *dw = up(w), *y_all = dev<float>(x.size()), *y_at = dev<float>(size_t(6) * (n + 3));
+    rmsnorm(dx, n, dw, 1.f, 1e-6f, y_all, n, rows, n, 0);
+    rmsnorm_rows(dx, n, at, dw, 1.f, 1e-6f, y_at, n + 3, 6, n, 0);
+    const Vec all = down(y_all, x.size()), picked = down(y_at, size_t(6) * (n + 3));
+    Vec got(size_t(6) * n), want(size_t(6) * n);
+    for (int r = 0; r < 6; ++r) {
+      std::copy_n(&picked[size_t(r) * (n + 3)], n, &got[size_t(r) * n]);
+      std::copy_n(&all[size_t(at[r]) * n], n, &want[size_t(r) * n]);
+    }
+    expect("rmsnorm_rows (6 picked rows): rmsnorm's bits", got, want, 0);
+    // as many rows as a launch takes (a group's: kDraftGroupRows), and one more refused
+    int most[kDraftGroupRows + 1];
+    for (int r = 0; r <= kDraftGroupRows; ++r) most[r] = (3 * r + 1) % rows;
+    float* y_most = dev<float>(size_t(kDraftGroupRows) * n);
+    rmsnorm_rows(dx, n, most, dw, 1.f, 1e-6f, y_most, n, kDraftGroupRows, n, 0);
+    const Vec full = down(y_most, size_t(kDraftGroupRows) * n);
+    Vec want_full(full.size());
+    for (int r = 0; r < kDraftGroupRows; ++r) std::copy_n(&all[size_t(most[r]) * n], n, &want_full[size_t(r) * n]);
+    expect("rmsnorm_rows (" + std::to_string(kDraftGroupRows) + " picked rows): rmsnorm's bits", full, want_full, 0);
+    bool refused = false;
+    try {
+      rmsnorm_rows(dx, n, most, dw, 1.f, 1e-6f, y_most, n, kDraftGroupRows + 1, n, 0);
+    } catch (const std::runtime_error&) {
+      refused = true;
+    }
+    std::printf("  %-4s %-48s\n", refused ? "ok" : "FAIL", "rmsnorm_rows: a row past a launch's refused");
+    g_fail += !refused;
+    for (float* p : {dx, dw, y_all, y_at, y_most}) CK(cudaFree(p));
+  }
   both_layouts(16, 5408, test_rmsnorm_q8_split);
+}
+
+// rmsnorm_q8_inputs: every input's rows in 8 bits, one input after the other in the scratch, are the integers,
+// scales and half-group sums rmsnorm_split leaves of that input alone, and those blocks_stage makes of rmsnorm's
+// float32 rows (which are float64's within tolerance, and whose rounding is ops::round_q8's); for one to three
+// inputs of 1, 5 and 16 rows, each input its own rows (their stride past n), norm weights, offset and epsilon; a
+// row's bits whatever rows and inputs run with it.  A wide round's 17, 33 and 48 rows: an input's rows staged at
+// once (rmsnorm_split) are its rows staged 16 at a time, and the three inputs' rows a part of the rows a launch
+// (16 rows a part and the rows a wide launch takes) are each input's own.
+void test_rmsnorm_q8_inputs() {
+  std::printf("rmsnorm_q8_inputs\n");
+  constexpr int kInputs = kRoundGroupInputs, R = 16;
+  const int n = 2304;  // ends in a short span of Q8 groups
+  const int ldx[kInputs] = {n, n + 7, n + 32};
+  const float offset[kInputs] = {0.f, 1.f, 0.5f}, eps[kInputs] = {1e-6f, 1e-5f, 3.f};
+  seed("rmsnorm_q8_inputs");
+  Vec x[kInputs], w[kInputs];
+  float *dx[kInputs], *dw[kInputs];
+  for (int g = 0; g < kInputs; ++g) {
+    x[g] = randv(size_t(R) * ldx[g]), w[g] = randv(n, 0.3);
+    for (double& v : x[g]) v = float(v);
+    for (double& v : w[g]) v = float(v);
+    std::fill_n(w[g].begin(), 32, -double(offset[g]));  // a group of zeros
+    dx[g] = up(x[g]), dw[g] = up(w[g]);
+  }
+  float* h = dev<float>(size_t(R) * n);
+  const Scratch& sc = *TL.scratch;
+  // The first `count` staged values, their scales and their sums: any bytes but the producers'.
+  auto poison = [&](size_t count) {
+    CK(cudaMemset(sc.q8, 0x80, count));
+    CK(cudaMemset(sc.q8_scale, 0xff, count / 32 * sizeof(float)));
+    CK(cudaMemset(sc.q8_sums, 0xff, count / 16 * sizeof(float)));
+  };
+  // The staged rows from row `first` on: `rows` rows of n values.
+  auto staged = [&](int first, int rows) {
+    CK(cudaDeviceSynchronize());
+    const size_t at = size_t(first) * n, count = size_t(rows) * n;
+    Q8Rows r;
+    r.q.resize(count), r.d.resize(count / 32), r.sums.resize(count / 16);
+    CK(cudaMemcpy(r.q.data(), sc.q8 + at, count, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(r.d.data(), sc.q8_scale + at / 32, r.d.size() * 4, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(r.sums.data(), sc.q8_sums + at / 16, r.sums.size() * 4, cudaMemcpyDeviceToHost));
+    return r;
+  };
+  Q8Rows of_16[kInputs];  // each input's 16 rows, staged alone
+  for (int rows : {16, 1, 5}) {
+    Q8Rows alone[kInputs];
+    bool as_staged = true, as_reference = true, rows_of_16 = true;
+    for (int g = 0; g < kInputs; ++g) {
+      poison(size_t(rows) * n);
+      rmsnorm_split(dx[g], ldx[g], dw[g], offset[g], eps[g], rows, n, TL, true);
+      alone[g] = staged(0, rows);
+      if (rows == 16) of_16[g] = alone[g];
+      rows_of_16 = rows_of_16 && std::equal(alone[g].q.begin(), alone[g].q.end(), of_16[g].q.begin()) &&
+                   std::memcmp(alone[g].d.data(), of_16[g].d.data(), alone[g].d.size() * 4) == 0 &&
+                   std::memcmp(alone[g].sums.data(), of_16[g].sums.data(), alone[g].sums.size() * 4) == 0;
+      rmsnorm(dx[g], ldx[g], dw[g], offset[g], eps[g], h, n, rows, n, TL.st);
+      const Vec norm = down(h, size_t(rows) * n);
+      poison(size_t(rows) * n);
+      blocks_stage(h, n, n, rows, TL, true);
+      as_staged = as_staged && alone[g] == staged(0, rows);
+      as_reference = as_reference && alone[g] == reference_round_q8(norm, n);
+      if (rows == 16) {
+        Vec want(size_t(rows) * n);
+        for (int r = 0; r < rows; ++r)
+          ops::rmsnorm(x[g].data() + size_t(r) * ldx[g], w[g].data(), n, eps[g], offset[g],
+                       want.data() + size_t(r) * n);
+        expect("input " + std::to_string(g) + "'s float32 rows against float64", norm, want, 1e-5);
+      }
+    }
+    const std::string tag = " (" + std::to_string(rows) + " rows)";
+    std::printf("  %-4s an input alone: the 8-bit rows of rmsnorm then blocks_stage%s\n", as_staged ? "ok" : "FAIL",
+                tag.c_str());
+    std::printf("  %-4s an input alone: ops::round_q8 of rmsnorm's float32 rows%s\n", as_reference ? "ok" : "FAIL",
+                tag.c_str());
+    std::printf("  %-4s an input alone: the first rows of its 16%s\n", rows_of_16 ? "ok" : "FAIL", tag.c_str());
+    g_fail += !as_staged + !as_reference + !rows_of_16;
+    for (int inputs = 1; inputs <= kInputs; ++inputs) {
+      NormRows in[kInputs];
+      for (int g = 0; g < inputs; ++g) in[g] = NormRows{dx[g], ldx[g], dw[g], offset[g], eps[g]};
+      poison(size_t(inputs) * rows * n);
+      rmsnorm_q8_inputs(in, inputs, rows, n, TL);
+      CK(cudaGetLastError());
+      bool same = true;
+      for (int g = 0; g < inputs; ++g) same = same && staged(g * rows, rows) == alone[g];
+      std::printf("  %-4s %d inputs of %d rows: each input's rows those of the input alone\n", same ? "ok" : "FAIL",
+                  inputs, rows);
+      g_fail += !same;
+    }
+  }
+  // A wide round's rows (Launch::round_rows): an input's rows staged at once are its rows staged 16 at a time, and
+  // the inputs' rows a part of the rows a launch (round_parts: the option's rows a part, each part's inputs one
+  // after the other) are each input's own, with the option at 16 and at the rows a wide launch takes.
+  {
+    constexpr int kWide = 48;
+    Vec xw[kInputs];
+    float* dxw[kInputs];
+    for (int g = 0; g < kInputs; ++g) {
+      xw[g] = randv(size_t(kWide) * ldx[g]);
+      dxw[g] = up(xw[g]);
+    }
+    ScratchRoom room;
+    room.round_q8 = size_t(kInputs) * kWide * n;
+    const size_t bytes = scratch_bytes(16, n, true, false, true, true, kPlanesStaged, room);
+    unsigned char* mem = dev<unsigned char>(bytes);
+    const Scratch wide = scratch_carve(mem, bytes, 16, n, true, false, true, true, kPlanesStaged, room);
+    // The staged rows from row `first` on of the wide scratch.
+    auto rows_at = [&](int first, int rows) {
+      CK(cudaDeviceSynchronize());
+      const size_t at = size_t(first) * n, count = size_t(rows) * n;
+      Q8Rows r;
+      r.q.resize(count), r.d.resize(count / 32), r.sums.resize(count / 16);
+      CK(cudaMemcpy(r.q.data(), wide.q8 + at, count, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(r.d.data(), wide.q8_scale + at / 32, r.d.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(r.sums.data(), wide.q8_sums + at / 16, r.sums.size() * 4, cudaMemcpyDeviceToHost));
+      return r;
+    };
+    auto wipe = [&] {
+      CK(cudaMemset(wide.q8, 0x80, room.round_q8));
+      CK(cudaMemset(wide.q8_scale, 0xff, room.round_q8 / 32 * sizeof(float)));
+      CK(cudaMemset(wide.q8_sums, 0xff, room.round_q8 / 16 * sizeof(float)));
+    };
+    for (int rows : {17, 33, kWide}) {
+      Q8Rows alone[kInputs];
+      bool at_once = true;
+      for (int g = 0; g < kInputs; ++g) {
+        Launch L16 = TL;  // 16 rows a launch, each on its own rows of the scratch
+        wipe();
+        for (int r0 = 0; r0 < rows; r0 += 16) {
+          const Scratch from = round_rows_from(wide, size_t(r0), n);
+          L16.scratch = &from;
+          rmsnorm_split(dxw[g] + size_t(r0) * ldx[g], ldx[g], dw[g], offset[g], eps[g], std::min(16, rows - r0), n,
+                        L16, true);
+        }
+        alone[g] = rows_at(0, rows);
+        Launch LW = TL;
+        LW.scratch = &wide;
+        LW.round_rows = true;
+        wipe();
+        rmsnorm_split(dxw[g], ldx[g], dw[g], offset[g], eps[g], rows, n, LW, true);
+        at_once = at_once && rows_at(0, rows) == alone[g];
+      }
+      std::printf("  %-4s a wide round's %d rows of an input at once: its rows 16 at a time\n",
+                  at_once ? "ok" : "FAIL", rows);
+      g_fail += !at_once;
+      for (int take : {16, kRoundWideRows}) {
+        KernelOptions o = opts(TL);
+        o.round_wide = take;
+        Launch LW = TL;
+        LW.opt = &o;
+        LW.scratch = &wide;
+        LW.round_rows = true;
+        RoundPart parts[kRoundParts16];
+        const int n_parts = round_parts(rows, LW, parts);
+        NormRows in[kInputs];
+        for (int g = 0; g < kInputs; ++g) in[g] = NormRows{dxw[g], ldx[g], dw[g], offset[g], eps[g]};
+        wipe();
+        rmsnorm_q8_inputs(in, kInputs, rows, n, LW);
+        CK(cudaGetLastError());
+        bool same = true;
+        for (int p = 0; p < n_parts; ++p)
+          for (int g = 0; g < kInputs; ++g) {
+            const Q8Rows got = rows_at(kInputs * parts[p].row0 + g * parts[p].rows, parts[p].rows);
+            const size_t at = size_t(parts[p].row0) * n, count = size_t(parts[p].rows) * n;
+            same = same && std::equal(got.q.begin(), got.q.end(), alone[g].q.begin() + ptrdiff_t(at)) &&
+                   std::memcmp(got.d.data(), alone[g].d.data() + at / 32, count / 32 * 4) == 0 &&
+                   std::memcmp(got.sums.data(), alone[g].sums.data() + at / 16, count / 16 * 4) == 0;
+          }
+        std::printf("  %-4s %d inputs of a wide round's %d rows, %d rows a part (parts: %d): each part's rows of an "
+                    "input those of the input alone\n", same ? "ok" : "FAIL", kInputs, rows, take, n_parts);
+        g_fail += !same;
+      }
+    }
+    for (int g = 0; g < kInputs; ++g) CK(cudaFree(dxw[g]));
+    CK(cudaFree(mem));
+  }
+  for (int g = 0; g < kInputs; ++g) {
+    CK(cudaFree(dx[g]));
+    CK(cudaFree(dw[g]));
+  }
+  CK(cudaFree(h));
 }
 
 // round_rows_bf16: each value of the rows, in place, ops::round_bf16's (nearest even, ties and signed zeros

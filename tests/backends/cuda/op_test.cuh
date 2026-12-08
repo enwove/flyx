@@ -179,7 +179,7 @@ std::vector<uint8_t> random_blocks(const BlockType& bt, size_t n);
 BlockMat up_blocks(int dtype, const std::vector<uint8_t>& file, int rows, bool host = false);
 
 // The test scratch's rows x K in 8 bits as a fused producer or blocks_stage left them: the integers, the scales
-// and (up to 16 rows) a round's sums.
+// and a round's sums (up to 16 rows; round: a wide round's rows, Launch::round_rows, which have them too).
 struct Q8Rows {
   std::vector<int8_t> q;
   std::vector<float> d, sums;
@@ -190,15 +190,17 @@ struct Q8Rows {
     return q == o.q && same_bits(d, o.d) && same_bits(sums, o.sums);
   }
 };
-inline Q8Rows q8_rows(int rows, int K) {
+inline Q8Rows q8_rows(int rows, int K, bool round = false) {
   CK(cudaDeviceSynchronize());
   const Scratch& sc = *TL.scratch;
+  if (round && size_t(rows) * K > sc.q8_round_cap)
+    throw std::logic_error("the test scratch holds no such round in 8 bits");
   Q8Rows r;
   r.q.resize(size_t(rows) * K);
   r.d.resize(size_t(rows) * K / 32);
   CK(cudaMemcpy(r.q.data(), sc.q8, r.q.size(), cudaMemcpyDeviceToHost));
   CK(cudaMemcpy(r.d.data(), sc.q8_scale, r.d.size() * 4, cudaMemcpyDeviceToHost));
-  if (rows <= 16) {
+  if (rows <= 16 || round) {
     r.sums.resize(size_t(rows) * K / 16);
     CK(cudaMemcpy(r.sums.data(), sc.q8_sums, r.sums.size() * 4, cudaMemcpyDeviceToHost));
   }
@@ -378,6 +380,9 @@ void test_q8_0_pass();
 void test_blocks_round_stacks();
 void test_blocks_round_glu();
 void test_blocks_round_side();
+void test_blocks_round_group();
+void test_blocks_round_wide();
+void test_rmsnorm_q8_inputs();
 void test_attention(int hd, int rot, int nh, int nkv, int rows, int ctx, bool causal, double theta, int window = 0,
                     bool qk_norm = true);
 void test_attention_staged(int nh, int nkv, int ctx);
@@ -446,12 +451,21 @@ void test_inkling2_softcap();
 void test_inkling2_attn_res();
 void test_inkling2_loop_ctrl();
 void test_inkling2_loop_control();
+void test_inkling2_router_f32();
 void test_inkling2_linear_f32();
 void test_linear_f32_pass();
 void test_inkling2_shortconv();
+void test_inkling2_shortconv_seqs();
+void test_inkling2_accept_seqs();
+void test_inkling2_shortconv_fold_seqs();
+void test_inkling2_context_seqs();
 void test_inkling2_sublayer_fusion();
+void test_inkling2_sublayer_seqs();
 void test_inkling2_rel_prep_kv_sc();
 void test_inkling2_rel_attn();
+void test_inkling2_rel_seqs();
+void test_inkling2_rel_round();
+void test_inkling2_rel_round_far();
 void test_inkling2_rel_strata();
 void test_inkling2_moe();
 void test_moe_prompt_fast();

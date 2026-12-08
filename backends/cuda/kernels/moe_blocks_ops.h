@@ -93,9 +93,40 @@ constexpr bool moe_mmq_type(int dtype) {
   }
 }
 
-// dp4a: the moe_dp4a configuration of the dp4a kernel, one compiled for the type (moe_dp4a_cfg_compiled).  mma: the
-// rows of a tensor-core task (moe.cu's moe_mma_rows): 64 the prompt passes' kernel, 16 or 32 (the type's mma_rows)
-// the kernels with the rounds' bits on the tasks sc holds, 0 the dp4a kernel.
+// Whole-expert tasks of the staged dp4a GEMMs (k_moe_blocks_q8_expert, moe.cu's moe_expert_tasks): a task every pair
+// of its expert, the expert's weights read and decoded once for them.  The block types it is compiled for (the
+// experts of the files it is measured on: NVFP4's planes in 8 bits, Q8_0); the units of 32 values a lane of it holds
+// decoded in registers, so K is at most 1024 times that; the pairs of a task at most (a lane a pair: an expert in more
+// rows of a call takes another task).  The dp4a tile's bits.
+constexpr bool moe_expert_tasks_type(int dtype) {
+  return dtype == FLYX_DT_GGML_NVFP4 || dtype == FLYX_DT_GGML_Q8_0;
+}
+constexpr int kMoeExpertUnits = 4;
+constexpr int kMoeExpertRows = 32;
+// The blocks an SM its kernels are compiled to fit (their registers a thread): a fused gate/up pair's (two weight
+// rows' units a lane), the others'.  Set on an RTX PRO 6000 Blackwell Server Edition at Inkling-2-Mini's shape
+// (NVFP4 planes, K of 2,304 and 1,152; `cuda_bench roundexp` over recorded routes, 2026-12-04): the fused kernel as
+// the compiler lays it out holds two blocks an SM and took 210.1 / 297.9 / 376.4 us a visit of 8 x 2 / 8 x 4 / 8 x 6
+// rows, held to three 200.3 / 284.8 / 351.9.
+constexpr int kMoeExpertFuseBlocks = 3, kMoeExpertBlocks = 4;
+// The bit of MoeBlockOps' `dp4a` that says the call's tasks are whole experts (above the configuration's index).
+constexpr int kMoeDp4aExpertTasks = 1 << 8;
+// A whole-expert task's MoeTask::nb: its pairs in the low byte.  An expert of more pairs than most of its call's can
+// take kMoeExpertParts task slots (moe.cu's group_tasks, `spread`): the slot's part j in bits 8 to 15, the parts m
+// less one in bits 16 to 23, and the slot takes the column blocks j, j + m, ... of the grid's (the m slots every
+// column block once).  Such an expert's blocks last longer than the others' (a block takes all its pairs), and a
+// grid starts its blocks in order: in one slot the expert's last blocks start with the grid's last and the kernel
+// ends when they do; in m slots they are all started in the first m-th of the grid.  A tile's further slots are
+// ones the grid of one slot a tile leaves without a task (moe.cu's group_spread_from), so the grid is the same.
+// Only the whole-expert kernel reads the parts (moe.cu's tiles_serve hands such tiles to no other); the dp4a tile's
+// and the tensor-core kernels' entries hold their pairs alone.
+constexpr int kMoeExpertParts = 2;
+constexpr int kMoeTaskPartShift = 8, kMoeTaskPartsShift = 16;
+
+// dp4a: the moe_dp4a configuration of the dp4a kernel, one compiled for the type (moe_dp4a_cfg_compiled), with
+// kMoeDp4aExpertTasks where the call's tasks are whole experts.  mma: the rows of a tensor-core task (moe.cu's
+// moe_mma_rows): 64 the prompt passes' kernel, 16 or 32 (the type's mma_rows) the kernels with the rounds' bits on
+// the tasks sc holds, 0 the dp4a kernels.
 struct MoeBlockOps {
   bool mins;  // F::kFlatRun != 0 (requires q8_s half-group sums during staging)
   bool mmq;   // moe_mmq_type: the prompt kernel is compiled for the type
@@ -111,8 +142,9 @@ struct MoeBlockOps {
   void (*hybrid_finish)(const HybridFinish& a, bool fuse_act, int pairs, cudaStream_t st);
   // Whole-expert hybrid down finish (hybrid.cu): coalesced copy when in time, dp4a down when late (NVFP4/Q8_0/Q4_K/IQ3_XXS).
   void (*hybrid_finish_down)(const HybridFinish& a, int pairs, cudaStream_t st) = nullptr;
-  // Only the staged dp4a kernels (NVFP4's planes in 8 bits, moe_blocks_nvfp4.cu): rounds and passes of 16 rows or
-  // fewer, the dp4a tile's tasks whatever their density (moe_mma_rows does not apply).
+  // Only the staged dp4a kernels (NVFP4's planes in 8 bits, moe_blocks_nvfp4.cu): rounds, wide ones too, and passes
+  // of 16 rows or fewer, on the dp4a kernels' tasks (the tile's, or whole experts) whatever their density
+  // (moe_mma_rows does not apply).
   bool rounds_only = false;
   // The rows of a task of the tensor-core kernels with the rounds' bits for M (row, expert) pairs over n_experts,
   // rows of K values: 16, or 32 where the wide kernel takes two tiles a task (moe_blocks_impl.cuh, moe_wide_rows).

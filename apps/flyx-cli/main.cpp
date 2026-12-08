@@ -666,10 +666,12 @@ bool last_token_drafted(const flyx_round_result& r) {
 
 // bench --prompts FILE.jsonl: every prompt of a set in a fresh session, one after another, until the model's end
 // token (or -n).  A line a prompt on stderr, then the totals; the JSON record (--json) has every prompt's tokens and
-// the generated ones, and every round's [tokens, accepted drafts, its last token a draft, the round it was] (the
-// ring's, as `run --rounds` writes them; the round an index into the record's "rounds", -1 a lookup round), for
-// scoring the answers and counting rounds the way other implementations count theirs (tests/e2e/check_dv.py).  When
-// a prompt fails to run, the record still has the prompts before it, and the error.
+// the generated ones, and every round's [tokens, accepted drafts, its last token a draft, the round it was, the
+// drafts it verified] (the ring's, as `run --rounds` writes them; the round an index into the record's "rounds",
+// "widths" and "round_drafters" (-1: plain decoding's), -1 a lookup round) and when the host had it ("trace_ms",
+// milliseconds after the prefill's token), for scoring the answers and counting rounds the way other implementations
+// count theirs (tests/e2e/check_dv.py) and for a round's time by what it was (bench/ab/rounds_by_kind.py).  When a
+// prompt fails to run, the record still has the prompts before it, and the error.
 int cmd_bench_prompts(const Args& a) {
   std::ifstream in(os::to_path(a.prompts), std::ios::binary);
   if (!in) return std::fprintf(stderr, "error: cannot read %s\n", a.prompts.c_str()), 1;
@@ -745,6 +747,7 @@ int cmd_bench_prompts(const Args& a) {
                            {"drafter", e->drafter()},
                            {"drafter_refused", e->refused()},
                            {"widths", e->widths()},
+                           {"round_drafters", e->round_drafters()},
                            {"rounds", round_names},
                            {"round_ms", e->round_ms()},
                            {"load_adjustments", load_adjustments(*e)},
@@ -795,8 +798,10 @@ int cmd_bench_prompts(const Args& a) {
     };
     std::vector<flyx_round_result> trace;
     std::vector<int> which;
+    std::vector<double> when;
     s.trace = &trace;
     s.trace_rounds = &which;
+    s.trace_ms = &when;
     GenerateResult res;
     if (!s.init(&err) || generate(s, gen, sink, &res, &err) != 0) {
       const std::string error = a.prompts + " line " + std::to_string(line_of[i]) + ": " + err;
@@ -805,14 +810,19 @@ int cmd_bench_prompts(const Args& a) {
     }
     s.trace = nullptr;
     s.trace_rounds = nullptr;
+    s.trace_ms = nullptr;
     if (res.stop_token >= 0) ids.push_back(res.stop_token), ++ended;
     // The ring's entries after the prefill's (which gave the first token): one a round, in order, the rounds
     // still in flight when the reply ended included, as usage.rounds counts them; each its tokens, its drafts
-    // accepted, whether its last token was a draft, and the round it was (an index into "rounds"; -1 a lookup round).
-    nlohmann::json steps = nlohmann::json::array();
-    for (size_t k = 1; k < trace.size(); ++k)
+    // accepted, whether its last token was a draft, the round it was (an index into "rounds"; -1 a lookup round), and
+    // the drafts it verified (an adaptive round's: those its stop chose).
+    // "trace_ms": when the host had each of those rounds, in milliseconds after the prefill's token.
+    nlohmann::json steps = nlohmann::json::array(), steps_ms = nlohmann::json::array();
+    for (size_t k = 1; k < trace.size(); ++k) {
       steps.push_back({trace[k].n_tokens, trace[k].n_accepted, last_token_drafted(trace[k]) ? 1 : 0,
-                       k < which.size() ? which[k] : -3});
+                       k < which.size() ? which[k] : -3, trace[k].n_drafts});
+      steps_ms.push_back(k < when.size() ? std::round((when[k] - when[0]) * 1000.0) / 1000.0 : -1.0);
+    }
     const flyx_usage& u = res.usage;
     const char* finish_reason = u.finish_reason == FLYX_FINISH_STOP     ? "stop"
                                 : u.finish_reason == FLYX_FINISH_LENGTH ? "length"
@@ -859,7 +869,8 @@ int cmd_bench_prompts(const Args& a) {
                                    {"finish", finish_reason},
                                    {"prompt_ids", gen.prompt},
                                    {"ids", ids},
-                                   {"trace", steps}}
+                                   {"trace", steps},
+                                   {"trace_ms", steps_ms}}
                         .dump());
   }
   return finish("");

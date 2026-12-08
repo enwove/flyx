@@ -446,6 +446,102 @@ __global__ void __launch_bounds__(32 * WM * WN) k_gemm_tc(const bf16* __restrict
   }
 }
 
+// ---- LoopCtrl's down projections of a prompt pass, a block's controllers in one launch --------------------
+// gate[c] [M][N] = [cur[c] | msg[c]] W[c]^T (kernels.cuh LoopDown): k_gemm_tc's sums, an output its 32-wide k-tiles
+// in turn from zero and 16 k an MMA, on an input whose two halves are read from bf16 planes [M][H] of their own
+// (H % 32 == 0: a k-tile lies in one plane), so the bits of k_gemm_tc on the concatenated rows.  Grid (M / 64, N / 64,
+// controllers): a block 64 rows x 64 columns of one controller, four warps of 64 rows x 16 columns, kLdStages
+// pipeline stages: the weights are read once a pass, from DRAM, and a launch's time is a block's walk over K (the
+// rows only add blocks), so a block keeps three k-tiles on their way while it multiplies one.
+constexpr int kLdBM = 64, kLdBN = 64, kLdStages = 4;
+struct LoopDownSmem {
+  bf16 a[kLdStages][kLdBM][kTcLd];
+  bf16 b[kLdStages][kLdBN][kTcLd];
+};
+
+__global__ void __launch_bounds__(128) k_loop_ctrl_down(LoopDown d, int N, int H, int M) {
+  pdl_trigger();
+  constexpr int ST = kLdStages, WN = 4, THREADS = 32 * WN, NI = kLdBN / WN / 8, CP = kLdBM * 4 / THREADS;
+  extern __shared__ __align__(16) unsigned char smem_raw[];
+  auto& sm = *reinterpret_cast<LoopDownSmem*>(smem_raw);
+  const int tid = threadIdx.x, wn = tid >> 5, lane = tid & 31;
+  const int c = blockIdx.z, m0 = blockIdx.x * kLdBM, n0 = blockIdx.y * kLdBN;
+  // (the controller's pointers by constant index, selected: an index known only at run time makes every thread copy
+  // the parameter to its stack)
+  const bf16 *cur = d.cur[0], *msg = d.msg[0], *W = d.w[0];
+  float* gate = d.gate[0];
+#pragma unroll
+  for (int k = 1; k < kLoopCtrls; ++k)
+    if (c == k) cur = d.cur[k], msg = d.msg[k], W = d.w[k], gate = d.gate[k];
+  const int half = H / kTcBK, ktiles = 2 * half;
+
+  auto load_stage = [&](int stage, int kt) {  // 16-byte copies: CP a thread of the input tile and of the weight tile
+    const bf16* a = kt < half ? cur + kt * kTcBK : msg + (kt - half) * kTcBK;
+    const bf16* w = W + kt * kTcBK;
+#pragma unroll
+    for (int i = 0; i < CP; ++i) {
+      const int idx = tid + i * THREADS, r = idx >> 2, k = (idx & 3) * 8;
+      const bool row = m0 + r < M, col = n0 + r < N;
+      cp_async16(&sm.a[stage][r][tc_swz(r, k)], row ? a + size_t(m0 + r) * H + k : a, row);
+      cp_async16(&sm.b[stage][r][tc_swz(r, k)], col ? w + size_t(n0 + r) * (2 * H) + k : w, col);
+    }
+  };
+
+  float acc[4][NI][4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i)
+#pragma unroll
+    for (int j = 0; j < NI; ++j)
+#pragma unroll
+      for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.f;
+
+#pragma unroll
+  for (int s = 0; s < ST - 1; ++s) {
+    if (s < ktiles) load_stage(s, s);
+    cp_async_commit();
+  }
+  for (int kt = 0; kt < ktiles; ++kt) {
+    const int stage = kt % ST;
+    cp_async_wait<ST - 2>();
+    __syncthreads();
+    {  // tile kt + ST - 1 into the stage the last iteration read
+      const int nk = kt + ST - 1;
+      if (nk < ktiles) load_stage(nk % ST, nk);
+      cp_async_commit();
+    }
+#pragma unroll
+    for (int ks = 0; ks < kTcBK; ks += 16) {
+      uint32_t af[4][4], bfr[NI][2];
+#pragma unroll
+      for (int mi = 0; mi < 4; ++mi) {
+        const int r = mi * 16 + (lane & 15), k = ks + (lane >> 4) * 8;
+        ldmatrix_x4(af[mi], &sm.a[stage][r][tc_swz(r, k)]);
+      }
+#pragma unroll
+      for (int ni = 0; ni < NI; ++ni) {
+        const int r = wn * (kLdBN / WN) + ni * 8 + (lane & 7), k = ks + ((lane >> 3) & 1) * 8;
+        ldmatrix_x2(bfr[ni], &sm.b[stage][r][tc_swz(r, k)]);
+      }
+#pragma unroll
+      for (int mi = 0; mi < 4; ++mi)
+#pragma unroll
+        for (int ni = 0; ni < NI; ++ni) mma_bf16(acc[mi][ni], af[mi], bfr[ni]);
+    }
+  }
+  cp_async_wait<0>();
+  const int g = lane >> 2, t = lane & 3;
+#pragma unroll
+  for (int mi = 0; mi < 4; ++mi)
+#pragma unroll
+    for (int ni = 0; ni < NI; ++ni)
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        const int r = m0 + mi * 16 + g + (e >> 1) * 8;
+        const int col = n0 + wn * (kLdBN / WN) + ni * 8 + 2 * t + (e & 1);
+        if (r < M && col < N) gate[size_t(r) * N + col] = acc[mi][ni][e];
+      }
+}
+
 }  // namespace
 
 void gemm_mma(const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows, bool accumulate,
@@ -783,6 +879,25 @@ void gemm_on_glu(const bf16* W, const uint8_t* Q, const uint8_t* S, const float*
     return gemm_w4a4(sc.q4, sc.q4_scale, sc.q4_inv, Q, S, RS, N, K, y, ldy, M, accumulate, L.st);
   }
   tc_rows(-1, sc.glu, W, Q, S, RS, N, K, y, ldy, M, accumulate, L);
+}
+
+bool loop_ctrl_down_takes(const LoopDown& d, int n, int rank, int rows, int H, const Launch& L) {
+  if (n < 1 || n > kLoopCtrls || rank < 1 || H < kTcBK || H % kTcBK) return false;
+  if (rows <= 16 || L.round_rows || L.draft || opts(L).row_gemms) return false;
+  uintptr_t bits = 0;
+  for (int c = 0; c < n; ++c) {
+    if (!d.cur[c] || !d.msg[c] || !d.w[c] || !d.gate[c]) return false;
+    bits |= reinterpret_cast<uintptr_t>(d.cur[c]) | reinterpret_cast<uintptr_t>(d.msg[c]) |
+            reinterpret_cast<uintptr_t>(d.w[c]) | reinterpret_cast<uintptr_t>(d.gate[c]);
+  }
+  return (bits & 15u) == 0;
+}
+
+void loop_ctrl_down(const LoopDown& d, int n, int rank, int rows, int H, cudaStream_t st) {
+  static const bool attr = set_dynamic_smem(k_loop_ctrl_down, sizeof(LoopDownSmem), true);
+  (void)attr;
+  const dim3 grid(ceil_div(rows, kLdBM), ceil_div(rank, kLdBN), n);
+  k_loop_ctrl_down<<<grid, 128, sizeof(LoopDownSmem), st>>>(d, rank, H, rows);
 }
 
 }  // namespace flyx::cuda

@@ -38,6 +38,11 @@ void gemm_presplit(const Lin& W, int N, int K, float* y, int ldy, int rows, bool
   if (bias) add_bias(y, ldy, bias, rows, N, L.st);
 }
 
+void gemm_group(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L, bool asked) {
+  for (int i = 0; i < n; ++i) log_shape(L.opt, "blocks", runs[i].W.rows, K, rows);
+  gemm_blocks_round_group(runs, n, inputs, K, rows, L, asked);
+}
+
 void gemm_glu_presplit(const Lin& W, int I, int K, int rows, const Launch& L) {
   log_shape(L.opt, W.q ? "nvfp4" : "bf16", 2 * I, K, rows);
   gemm_glu_staged(W.w, W.q, W.s, W.rs, I, K, rows, L);
@@ -70,6 +75,13 @@ void gemm(const float* x, int ldx, const Lin& W, int N, int K, float* y, int ldy
       gemm_fp4_rows(x, ldx, W.q, W.s, W.rs, N, K, y, ldy, rows, accumulate, L);
     } else if (!W.packed()) {  // bf16: k_gemm_skinny_mt, the weights read once a 16-row tile (gemm's round rows)
       flyx::cuda::gemm(x, ldx, W.w, N, K, y, ldy, rows, accumulate, L);
+    } else if (W.blk[0].q8 && K % 32 == 0 && rows <= FLYX_MAX_WIDE_ROWS && L.scratch &&
+               size_t(rows) * size_t(K) <= L.scratch->q8_round_cap) {
+      // Packed blocks with inputs in 8 bits, where the scratch holds the round's rows: staged once, and the
+      // round's kernels on them in as few launches as take them (gemm_blocks_staged:
+      // KernelOptions::round_wide).
+      blocks_stage(x, ldx, K, rows, L, true);
+      gemm_packed(W, K, y, ldy, rows, accumulate, L, nullptr);  // (the bias: add_b below, the same adds)
     } else {
       for (int r0 = 0; r0 < rows; r0 += 16)
         gemm(x + size_t(r0) * ldx, ldx, W, N, K, y + size_t(r0) * ldy, ldy, std::min(16, rows - r0), accumulate, L);
@@ -100,6 +112,18 @@ void draft_logits(const HeadBlock& h, const float* x, int ldx, float* y, int row
     gemm_blocks(x, ldx, h.wb, h.hidden, y, h.vocab, rows, false, L);
   else
     gemm(x, ldx, h.w, h.vocab, h.hidden, y, h.vocab, rows, false, L);
+}
+
+// A sparse MoE's router of more than 128 outputs where gemm reads its exact float32 weights (linear_f32: a round's
+// rows, a pass of 16 or fewer): the same sums from router_f32, whose kernel asks for its weights before it waits for
+// the rows.  False, and nothing launched, for any other weight or pass and for a router of 128 outputs or fewer:
+// the router is gemm's then (128 or fewer: linear_f32's k_linear_f32_split, eight warps an output and another order
+// of sums than router_f32's).
+bool gemm_router(const float* x, int ldx, const Lin& W, int N, int K, float* y, int ldy, int rows, const Launch& L) {
+  if (N <= 128 || !(W.round.f32 || W.round.b16) || !(rows <= 16 || L.round_rows)) return false;
+  log_shape(L.opt, "f32", N, K, rows);
+  router_f32(x, ldx, W.round, N, K, y, ldy, rows, L);
+  return true;
 }
 
 }  // namespace flyx::cuda

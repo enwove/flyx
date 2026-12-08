@@ -513,6 +513,25 @@ void nvfp4_case(int E, int top_k, int H, int I) {
         }
       const Vec y = down(d_y, want_y.size());
       expect("gpt-oss NVFP4 experts' output " + tag, y, want_y, 5e-5);
+      if (mode == Mode::fp4_inputs && H % 128 == 0) {
+        // Option moe_w4a4_tma: the ring has no kernel of gpt-oss's activation, so a fused gate|up GEMM with the
+        // option on is the cp.async tiles', each launch counted as a fallback (launch_took), with the tiles' bits.
+        KernelOptions tma_opts = a4_opts;
+        tma_opts.moe_w4a4_tma = true;
+        Launch LT = L;
+        LT.opt = &tma_opts;
+        const PathTaken before = path_taken(kMoeW4a4Tiles);
+        moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, true, d_again, I, &msc, LT);
+        const PathTaken after = path_taken(kMoeW4a4Tiles);
+        const long launches = after.launches - before.launches, fell = after.fell_back - before.fell_back;
+        const bool tiles = launches > 0 && fell == launches;
+        std::printf("  %-4s gpt-oss NVFP4 experts' fused activation with moe_w4a4_tma %s: %ld launches on the "
+                    "cp.async tiles, %ld of them fallbacks\n",
+                    tiles ? "ok" : "FAIL", tag.c_str(), launches, fell);
+        g_fail += !tiles;
+        expect("gpt-oss NVFP4 experts' fused activation with moe_w4a4_tma, the tiles' bits " + tag,
+               down(d_again, pairs * I), fused, 0.0);
+      }
       if (mode == Mode::fp4_inputs) continue;
       // without a scratch: the gate|up GEMM a row at a time (the vector kernels' pairs alone), the down GEMM's sum and
       // its biases in one kernel

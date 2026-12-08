@@ -562,9 +562,10 @@ __device__ flyx_round_result* new_entry(DevParams* P, flyx_round_result* ring) {
   return e;
 }
 
-__global__ void k_accept(DevParams* P, const DevGen* G, const int* drafts, const int* choice, int width,
-                         flyx_round_result* ring, Reply reply, const float* draft_prob, const float* draft_margin) {
-  pdl_trigger();
+// A sequence's accept of a chain round: k_accept's, and k_accept_seqs' for its sequence (the same code in both).
+__device__ __forceinline__ void accept_round(DevParams* P, const DevGen* G, const int* drafts, const int* choice,
+                                             int width, flyx_round_result* ring, Reply reply,
+                                             const float* draft_prob, const float* draft_margin) {
   flyx_round_result* e = new_entry(P, ring);
   if (P->stopped) {
     P->noop = 1;
@@ -599,6 +600,18 @@ __global__ void k_accept(DevParams* P, const DevGen* G, const int* drafts, const
   e->position = P->position;
 }
 
+__global__ void k_accept(DevParams* P, const DevGen* G, const int* drafts, const int* choice, int width,
+                         flyx_round_result* ring, Reply reply, const float* draft_prob, const float* draft_margin) {
+  pdl_trigger();
+  accept_round(P, G, drafts, choice, width, ring, reply, draft_prob, draft_margin);
+}
+
+// grid: sequences; block 1.  Sequence blockIdx.x's accept (accept_seqs: sequences without a gated delta net).
+__global__ void k_accept_seqs(const __grid_constant__ AcceptSeqs t) {
+  pdl_trigger();
+  const AcceptSeq& q = t.e[blockIdx.x];
+  accept_round(q.P, q.G, q.drafts, q.choice, q.width, q.ring, q.reply, q.draft_prob, q.draft_margin);
+}
 
 // grid: rows; block 1024.  A row's distribution for the relaxed acceptance rules (ops::relaxed_qualifies): with
 // z = (logit - max) / T (T = 1 when greedy), stats[3 r ..] = {max, Z = sum exp(z), H = log Z - sum(exp(z) z) / Z}.
@@ -777,6 +790,15 @@ void accept(DevParams* P, const DevGen* G, const int* drafts, const int* choice,
             flyx_round_result* ring, Reply reply, cudaStream_t st, const float* draft_prob,
             const float* draft_margin) {
   k_accept<<<1, 1, 0, st>>>(P, G, drafts, choice, width, ring, reply, draft_prob, draft_margin);
+}
+
+void accept_seqs(const AcceptSeq* seqs, int n, cudaStream_t st) {
+  for (int at = 0; at < n; at += kAcceptSeqs) {
+    const int m = std::min(kAcceptSeqs, n - at);
+    AcceptSeqs t{};
+    std::copy(seqs + at, seqs + at + m, t.e);
+    k_accept_seqs<<<m, 1, 0, st>>>(t);
+  }
 }
 
 void accept_tree(DevParams* P, const DevGen* G, const int* drafts, const int* choice, int width,

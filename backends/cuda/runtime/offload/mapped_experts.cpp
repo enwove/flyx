@@ -2154,7 +2154,8 @@ void ExpertAddressSpace::measured_takes(flyx_bmodel* model, CpuIsa isa) {
   if (shapes.empty()) return;
   const auto folder = hybrid_cache_folder(o.expert_hybrid_cache);
   const char* tuning = gemm_tuning_name(o.kernels.tuning);
-  const HybridCacheKernel kernel{o.fusion, o.kernels.moe_dp4a, tuning ? tuning : "defaults"};
+  const HybridCacheKernel kernel{o.fusion, o.kernels.moe_dp4a, tuning ? tuning : "defaults", o.kernels.moe_expert_tasks,
+                                 o.kernels.moe_expert_spread};
   const uint64_t key =
       hybrid_cache_key(hybrid_machine(hybrid_->threads(), isa, o.expert_hybrid_wait_us, o.cpu_brand), kernel, shapes);
   const auto file = folder.empty() ? folder : hybrid_cache_file(folder, key);
