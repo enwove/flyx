@@ -113,7 +113,7 @@ The switch saves `lan_access` in `serve.json`. It takes effect on the next launc
 
 | Flag | Values | Default | Behavior |
 |---|---|---|---|
-| `--host` | IP / hostname | saved LAN setting, initially `127.0.0.1` | Sets the listen address for this launch. `flyx serve --host 0.0.0.0` listens on every IPv4 interface. |
+| `--host` | IP / hostname | saved LAN setting, initially `127.0.0.1` | Sets the listen address for this launch. `flyx serve --host 0.0.0.0` listens on every IPv4 interface. The port goes in `--port`: an address with a port (`0.0.0.0:3456`, `[::]:3456`) is refused. |
 | `--port` | `0..65535` | `8080` | With `--port 0`, the OS assigns a free port and the server prints the dashboard URL at startup. If omitted and 8080 is held by another program, picks the next free port automatically (if held by an existing `flyx serve`, Explorer launches open its dashboard). |
 | `--name` | string | filename / HF name | Model ID reported in `/v1/models` and responses. |
 | `--models-dir` | `DIR` (repeatable) | none | Extra local directories scanned (depth 6) for `.gguf`/`.flyx` in `/v1/hub/cached` and dashboard (never deleted by `flyx`). |
