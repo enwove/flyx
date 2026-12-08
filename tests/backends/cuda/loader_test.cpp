@@ -5593,6 +5593,133 @@ void prefill_quote_dry_sizing() {
   }
 }
 
+// The model of decode_once_quote_dry_sizing: one MLP layer of Qwen3.8-27B's shapes (hidden 5,120, inter 17,408) in
+// IQ3_XXS with 8-bit inputs, gate and up packed into one N = 34,816 matrix as bind makes it, at a short context.
+void describe_decode_once_mlp(flyx_bmodel& m) {
+  m.hidden = 5120;
+  m.max_ctx = 4096;
+  MlpBlock mlp;
+  mlp.hidden = 5120;
+  mlp.inter = 17408;
+  mlp.w_gu.blk.push_back(BlockMat{reinterpret_cast<const uint8_t*>(0x1000), nullptr, FLYX_DT_GGML_IQ3_XXS, 34816, true});
+  mlp.w_down.blk.push_back(BlockMat{reinterpret_cast<const uint8_t*>(0x1000), nullptr, FLYX_DT_GGML_IQ3_XXS, 5120, true});
+  m.blocks = {mlp};
+  m.need = row_needs(&m);
+  m.need.q8 = true;
+}
+
+// prefill_rows_quote against the real dry sizing at every width of a model whose weights take decode-once at the
+// 5070 Ti's crossovers (385 rows for gate|up, 513 for down): the staging (191 MiB) is a step the line through 256 and
+// 1,024 rows does not follow, and the quote must bound the bytes at each width, short contexts included (4,096
+// positions reach none of split-KV's bands).  The model is described on the host: no device memory, no kernel.
+void decode_once_quote_dry_sizing() {
+  const int target = gemm_tuning_named("rtx5070ti");
+  require(target >= 0, "the tuning tables name the RTX 5070 Ti");
+  const int min_gu = gemm_blocks_decode_once_min_rows(target, FLYX_DT_GGML_IQ3_XXS, 34816, 5120);
+  const int min_down = gemm_blocks_decode_once_min_rows(target, FLYX_DT_GGML_IQ3_XXS, 5120, 17408);
+  require(min_gu == 385 && min_down == 513, "the 5070 Ti's IQ3_XXS crossovers: gate|up 385 rows, down 513");
+  BackendOptions tuned, untuned;
+  tuned.kernels.tuning = target;
+  untuned.kernels.tuning = -1;
+  flyx_bmodel m(tuned), defaults(untuned);
+  describe_decode_once_mlp(m);
+  describe_decode_once_mlp(defaults);
+  const size_t stage_gu = gemm_blocks_decode_once_codes_bytes(FLYX_DT_GGML_IQ3_XXS, 34816, 5120) +
+                          gemm_blocks_decode_once_scales_bytes(FLYX_DT_GGML_IQ3_XXS, 34816, 5120);
+  uint64_t fixed = 0, per_row = 0;
+  prefill_rows_quote(&m, &fixed, &per_row);
+  const int w_max = std::min(kMaxPrefillRows, std::max(4096, m.max_ctx));
+  int under_at = 0;
+  uint64_t under_by = 0;
+  for (int w = 1; w <= w_max && !under_at; ++w) {
+    const uint64_t quoted = fixed + uint64_t(w) * per_row, real = prefill_rows_bytes(&m, w);
+    if (quoted < real) under_at = w, under_by = real - quoted;
+  }
+  if (under_at)
+    std::fprintf(stderr, "the quote %llu + w x %llu is %llu bytes short at %d rows\n",
+                 static_cast<unsigned long long>(fixed), static_cast<unsigned long long>(per_row),
+                 static_cast<unsigned long long>(under_by), under_at);
+  require(!under_at, "prefill_rows_quote bounds prefill_rows_bytes at every width from 1 to the widest pass");
+  for (const int w : {16, 17, 256, 384, 385, 512, 513, 1024, 4096}) {
+    require(fixed + uint64_t(w) * per_row >= prefill_rows_bytes(&m, w), "the quote bounds the sampled widths");
+    const size_t extra = prefill_rows_bytes(&m, w) - prefill_rows_bytes(&defaults, w);
+    require((w < min_gu) == (extra == 0) && (w < min_gu || extra + vmm_granularity() > stage_gu),
+            "the staging of gate|up is in the real bytes from its crossover on and only there");
+  }
+  // The step is gate|up's at 385 rows (one buffer, the largest matrix's; down's at 513 needs less and adds nothing).
+  require(prefill_rows_bytes(&m, 385) - prefill_rows_bytes(&m, 384) + vmm_granularity() > stage_gu &&
+              prefill_rows_bytes(&m, 513) == prefill_rows_bytes(&m, 512),
+          "the staging steps in at gate|up's 385 rows, once");
+}
+
+// The same layer as the load estimate sees it: gate and up as two weights of N = 17,408, which bind packs into one
+// N = 34,816 matrix (stack_run_end), through estimate_load's shape model and its quote.  Needs a device to read the
+// tuning table's GPU from (resolve_tuning queries device 0), so it is skipped where none is visible.
+void decode_once_estimate_quote() {
+  size_t free_b = 0, total_b = 0;
+  if (!gpu_memory(&free_b, &total_b)) {
+    cudaGetLastError();
+    std::printf("decode_once_estimate_quote: no device visible, skipped\n");
+    return;
+  }
+  const int target = gemm_tuning_named("rtx5070ti");
+  require(target >= 0, "the tuning tables name the RTX 5070 Ti");
+  constexpr int H = 5120, I = 17408, V = 1024;
+  auto view = [&](const char* name, int rows, int cols) {
+    const size_t bytes = size_t(rows) * size_t(cols) / 256 * size_t(flyx_block_bytes(FLYX_DT_GGML_IQ3_XXS));
+    return flyx_tensor_view{name, FLYX_DT_GGML_IQ3_XXS, 2, {rows, cols}, nullptr, bytes, nullptr, 0, nullptr};
+  };
+  const flyx_tensor_view gate = view("gate", I, H), up = view("up", I, H), down = view("down", H, I);
+  flyx_weight weights[3] = {{&gate}, {&up}, {&down}};
+  for (flyx_weight& w : weights) w.activations = FLYX_ACT_Q8;
+  flyx_block blocks[1]{};
+  blocks[0].kind = FLYX_BLOCK_MLP;
+  blocks[0].mlp.hidden = H;
+  blocks[0].mlp.inter = I;
+  blocks[0].mlp.gate = 0;
+  blocks[0].mlp.up = 1;
+  blocks[0].mlp.down = 2;
+  flyx_model_desc desc{};
+  desc.hidden = H;
+  desc.vocab = V;
+  desc.weights = weights;
+  desc.n_weights = 3;
+  desc.blocks = blocks;
+  desc.n_blocks = 1;
+  flyx_open_options opts{};
+  opts.max_ctx = 4096;
+  opts.options = "tuning=rtx5070ti";
+  const uint64_t room = uint64_t(80) * 1000000000;
+  flyx_load_estimate est{};
+  require(estimate_load(&desc, &opts, room, room, &est) == 0 && est.prefill_row_bytes > 0,
+          "estimate the layer with gate and up apart");
+  BackendOptions bo;
+  bo.kernels.tuning = target;
+  flyx_bmodel real(bo);
+  describe_decode_once_mlp(real);
+  for (const int w : {16, 17, 256, 384, 385, 512, 513, 1024, 2048, 4096}) {
+    const uint64_t quoted = est.prefill_fixed_bytes + uint64_t(w) * est.prefill_row_bytes;
+    require(quoted >= prefill_rows_bytes(&real, w),
+            "the estimate's quote bounds the bytes of the bound matrices (gate|up packed) at every sampled width");
+  }
+}
+
+// stack_run_end: the matrices lin_stack packs from a stack's members, which the load estimate's shape model mirrors.
+void stack_runs() {
+  const std::vector<int> types = {FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_IQ3_S, FLYX_DT_GGML_IQ3_S,
+                                  FLYX_DT_BF16,         FLYX_DT_F32,          FLYX_DT_GGML_IQ3_XXS};
+  const std::vector<bool> kept = {true, true, true, true, false, false, true};
+  auto runs = [&](size_t n) {
+    std::vector<size_t> ends;
+    for (size_t i = 0; i < n;) ends.push_back(i = stack_run_end(i, n, [&](size_t j) { return kept[j]; },
+                                                               [&](size_t j) { return types[j]; }));
+    return ends;
+  };
+  require((runs(7) == std::vector<size_t>{2, 4, 6, 7}),
+          "a stack's members of one type pack into one matrix, the ones not kept as blocks into one run");
+  require((runs(2) == std::vector<size_t>{2}), "gate and up of one type are one matrix");
+}
+
 void packed_drafter(bool compact) {
   constexpr int cols = 64;
   std::vector<uint8_t> data(68);  // two zero Q8_0 blocks
@@ -9575,6 +9702,9 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && std::string_view(argv[1]) == "prefill-quote") {
       prefill_quote_dry_sizing();
+      decode_once_quote_dry_sizing();
+      decode_once_estimate_quote();
+      stack_runs();
       std::printf("cuda_loader_test prefill-quote: ok\n");
       return 0;
     }
@@ -9657,6 +9787,9 @@ int main(int argc, char** argv) {
     staging_width();
     staging_file_ranges();
     decode_once_workspace_conditional();
+    decode_once_quote_dry_sizing();
+    decode_once_estimate_quote();
+    stack_runs();
     certified_head_capability();
     trimmable_and_granularity();
     strata_scratch_rows();

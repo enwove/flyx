@@ -116,7 +116,7 @@ else()
   target_sources(flyx_cuda_kernels PRIVATE kernels/gemm_w4a4_none.cu kernels/moe_mxfp4_mxfp8_none.cu)
 endif()
 
-set_source_files_properties(${FLYX_CUDA_TABLE_SOURCES} runtime/state.cpp runtime/startup_probe.cpp
+set_source_files_properties(${FLYX_CUDA_TABLE_SOURCES} runtime/state.cpp
                             PROPERTIES OBJECT_DEPENDS ${FLYX_GEMM_TABLES})
 
 # Host code only: built by the C++ compiler, kernels come from the static library.

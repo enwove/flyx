@@ -748,8 +748,8 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
     const bool q8 = weights_[first].activations == FLYX_ACT_Q8;
     for (size_t i = 0; i < ws.size();) {
       const bool kept = form(ws[i]) == kBlocks;
-      size_t end = i + 1;
-      while (end < ws.size() && (kept ? t(ws[end])->dtype == t(ws[i])->dtype : form(ws[end]) != kBlocks)) ++end;
+      const size_t end = stack_run_end(
+          i, ws.size(), [&](size_t j) { return form(ws[j]) == kBlocks; }, [&](size_t j) { return t(ws[j])->dtype; });
       std::vector<int> run(ws.begin() + i, ws.begin() + end);
       std::vector<RowOrder> run_orders;
       for (size_t j = i; j < end; ++j) run_orders.push_back(j < orders.size() ? orders[j] : RowOrder{});

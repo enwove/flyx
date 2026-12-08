@@ -241,6 +241,7 @@ int main(int argc, char** argv) {
   test_blocks();
   test_q8_0_pass();
   test_blocks_decode_once();
+  test_blocks_decode_once_pdl();
   test_blocks_round_stacks();
   test_blocks_round_glu();
   test_blocks_round_side();

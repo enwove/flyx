@@ -899,8 +899,11 @@ if text is not None:
           "non-target SKU (RTX 5090) keeps partial_history = 0 on all [[flash_gqa]] rules", rtx5090_gqa)
     do_all = entries(text, "kBlocksDecodeOnce")
     do_5070 = [r for r in do_all if r.startswith(f"{{{sid},")]
-    check(len(do_5070) == 50 and len(do_all) == 50,
-          "RTX 5070 Ti alone emits all 50 measured decode-once shape rules", (len(do_5070), len(do_all)))
+    check(len(do_5070) == 48 and len(do_all) == 48,
+          "RTX 5070 Ti alone emits its 48 measured decode-once shape rules", (len(do_5070), len(do_all)))
+    check(not any(r.startswith((f"{{{sid}, FLYX_DT_GGML_IQ2_XS, 34816, 5120,", f"{{{sid}, FLYX_DT_GGML_IQ1_M, 34816, 5120,"))
+                  for r in do_5070),
+          "RTX 5070 Ti has no decode-once rule for IQ2_XS or IQ1_M at 34816 x 5120 (not measured)")
     check(f"{{{sid}, FLYX_DT_GGML_IQ3_XXS, 34816, 5120, 385}}" in do_5070 and
           f"{{{sid}, FLYX_DT_GGML_IQ3_XXS, 5120, 17408, 513}}" in do_5070,
           "RTX 5070 Ti keeps IQ3_XXS gate|up (385) and down (513) crossovers distinct", do_5070[:6])

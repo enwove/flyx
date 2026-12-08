@@ -1818,19 +1818,34 @@ const uint8_t kShaped[1] = {0};
 // The kind of weight bind makes of the description's weights `ws` stacked (WeightLoader::lin_stack's reading of them).
 Lin shape_lin(const flyx_model_desc& d, const BackendOptions& o, const std::vector<int>& ws) {
   Lin l;
-  for (const int w : ws) {
-    if (w < 0 || w >= d.n_weights || !d.weights[w].t) continue;
-    const flyx_tensor_view& t = *d.weights[w].t;
-    if (t.dtype == FLYX_DT_NVFP4 || t.dtype == FLYX_DT_GGML_NVFP4) {
-      l.q = const_cast<uint8_t*>(kShaped);
-    } else if (o.packed_blocks && t.ndim == 2 && blocks_supported(t.dtype, int(t.shape[1]))) {
+  std::vector<int> have;
+  for (const int w : ws)
+    if (w >= 0 && w < d.n_weights && d.weights[w].t) have.push_back(w);
+  if (have.empty()) return l;
+  const int64_t k0 = d.weights[have[0]].t->shape[1];
+  auto nvfp4 = [&](size_t i) {
+    const int dt = d.weights[have[i]].t->dtype;
+    return dt == FLYX_DT_NVFP4 || dt == FLYX_DT_GGML_NVFP4;
+  };
+  auto kept = [&](size_t i) {
+    const flyx_tensor_view& t = *d.weights[have[i]].t;
+    return !nvfp4(i) && o.packed_blocks && t.ndim == 2 && t.shape[1] == k0 && blocks_supported(t.dtype, int(t.shape[1]));
+  };
+  // The matrices lin_stack packs: consecutive members of one type are one matrix (gate and up of a layer: N = 2 x inter).
+  for (size_t i = 0; i < have.size();) {
+    const size_t end = stack_run_end(i, have.size(), kept, [&](size_t j) { return d.weights[have[j]].t->dtype; });
+    if (kept(i)) {
       BlockMat b;
       b.data = kShaped;
-      b.dtype = t.dtype;
-      b.rows = int(t.shape[0]);
-      b.q8 = d.weights[w].activations == FLYX_ACT_Q8;
+      b.dtype = d.weights[have[i]].t->dtype;
+      b.q8 = d.weights[have[i]].activations == FLYX_ACT_Q8;
+      for (size_t j = i; j < end; ++j) b.rows += int(d.weights[have[j]].t->shape[0]);
       l.blk.push_back(b);
+    } else {
+      for (size_t j = i; j < end; ++j)
+        if (nvfp4(j)) l.q = const_cast<uint8_t*>(kShaped);
     }
+    i = end;
   }
   return l;
 }

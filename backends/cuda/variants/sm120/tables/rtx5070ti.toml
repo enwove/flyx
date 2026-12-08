@@ -117,12 +117,16 @@ keys = 32832
 hb = 2
 partial_history = true
 
-# Equal-work decode-once + exact f32-scaled int8 GEMM crossovers on RTX 5070 Ti (Qwen3.8-27B UD-IQ3_XXS,
-# 7-median L2-flushed sweeps across all 48 unique (dtype, N, K) shapes in the 9 MINS=0 types, 0 bit diffs).
-# Boundaries sit on 128-row BM tile edges (128*k + 1) so Rule (a) total monotonicity and Rule (b) per-row
-# non-increase hold across every switch, keeping per-shape crossovers (e.g. gate|up vs down) distinct.
+# Decode-once + exact f32-scaled int8 GEMM crossovers on RTX 5070 Ti (Qwen3.8-27B UD-IQ3_XXS, 0 bit diffs): one rule
+# for each of the 48 unique (dtype, N, K) shapes of the 9 MINS=0 types that the 7-median L2-flushed sweeps measured
+# (bench_sub32_m7, bench_sub16_m7, bench_edges); a shape the sweeps did not measure has no rule and keeps blocks_q8.
+# Each min_rows is the sweeps' crossover of its shape, on a 128-row BM tile edge (128*k + 1). At the edge row the new
+# path beats the old one in total time (IQ3_XXS gate|up at 385 rows: 1.3729 ms against 1.4099 ms); that is all a rule
+# says. It does not say the new path is faster at every row count from there up (a few sweep points are level or
+# slower), nor that the time per row falls across the switch: IQ3_XXS gate|up goes 2.9153 us/row at 384 rows to 3.5660
+# at 385 on either path, as the 385th row starts a second tile. Rules (a) and (b) are compared over full tiles apart.
 [[blocks_decode_once]]
-types = ["IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ2_S", "IQ2_XS", "IQ1_M"]
+types = ["IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ2_S"]
 n = 34816
 k = 5120
 min_rows = 385

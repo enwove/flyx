@@ -59,6 +59,14 @@ __global__ void __launch_bounds__(256, 2)
   __shared__ __align__(16) typename F::Local local;
   F::tables(T, local);
   __syncthreads();
+  // The staging buffers (Scratch::w_stage_q8 / w_stage_scale) are one allocation every decode-once matrix of a pass
+  // shares, stream-ordered: this kernel writes what the previous matrix's k_gemm_q8_f32_pass reads, and that kernel
+  // calls pdl_trigger() on entry, so under PDL this one may start while it still runs.  Nothing below (a weight, a
+  // store to the staging) may run before pdl_wait(): it returns once the grid before this one has completed and
+  // flushed, and that grid in turn ran its own pdl_wait() before it read the staging, so completion chains back through
+  // every earlier kernel (the activations stage 2 reads come from before it).  Only the table set-up above, which
+  // reads nothing an earlier kernel wrote, overlaps the tail of the kernel before.
+  pdl_wait();
 
   const int tid = int(threadIdx.x), lane = tid & 31, t = lane & 3;
   const size_t blocks_per_cta = size_t(blockDim.x >> 2);  // 64 superblocks per CTA per step
@@ -420,13 +428,29 @@ __global__ void __launch_bounds__(32 * WM * WN, 1)
 #endif
 }
 
+// CTA order of stage 2: a band of `swizzle_m` consecutive 128-row tiles of the activations is taken against every N
+// tile before the next band (the band and tn mapping at the top of k_gemm_q8_f32_pass).  Each activation tile (a_tile: 128 rows of int8 codes plus a
+// float scale per 32 values) is then read by every N tile of its band, and a CTA wave of resident CTAs (one per SM,
+// __launch_bounds__(.., 1)) shares one weight tile among `swizzle_m` CTAs: the band's activations must stay in the L2
+// while the wave streams the weights, so a taller band is better until the L2 cannot hold it.
+//
+// What the budget is made of (no sweep of it was run: the order of tiles moves no bit, each tile's sums are the
+// same, and the crossovers in the GPU's table were measured with this rule):
+//  * the band's activations, swizzle_m x a_tile (Qwen3.8's K = 5,120: 0.70 MiB a tile; K = 17,408: 2.39 MiB);
+//  * the wave's weight tiles, (SMs / swizzle_m) x 0.70 to 0.78 MiB (K = 5,120): about 3 MiB for a band of 16 on 70 SMs;
+//  * the 128 x 128 float outputs in flight (64 KiB a CTA, 4.4 MiB for 70) and the next bands' lines the hardware
+//    fetches ahead.
+// Those last two and the L2's hashed placement (a reuse set fills sets unevenly, so it holds less than its nominal
+// size) leave the activations under half of the L2: 45% of it, a power-of-two band.  On the RTX 5070 Ti (48 MiB L2:
+// 21.6 MiB) K = 5,120 takes a band of 16 tiles (11.25 MiB) and K = 17,408 a band of 8 (19.1 MiB).
+constexpr size_t kSwizzleL2Percent = 45;
+
 int choose_swizzle_m(int M, int K) {
   const int m_tiles = ceil_div(M, 128);
   const size_t l2 = decode_once_l2_bytes();
   if (l2 == 0) return 1;
-  // Keep swizzle_m activation tiles <= 45% of L2 so activations stay L2-resident across N tiles.
   const size_t a_tile = size_t(128) * (size_t(K) + size_t(K / 32) * sizeof(float));
-  const size_t budget = (l2 * 45) / 100;
+  const size_t budget = (l2 * kSwizzleL2Percent) / 100;
   int cap = 1;
   while (size_t(cap * 2) * a_tile <= budget && cap * 2 <= m_tiles) cap *= 2;
   return std::max(1, std::min(cap, m_tiles));
