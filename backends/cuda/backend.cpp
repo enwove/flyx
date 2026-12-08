@@ -1480,6 +1480,15 @@ static bool head_scores_wide(const flyx_bmodel* m) {
 
 // The rows of a wide round a model's head scores at once: the round's widest where its head scores a wide round's
 // rows at once; else 16, the head 16 rows at a time.
+// Whether a description has a relative attention with an adapter on one of its linears (flyx_rel_attn_block::lora).
+static bool rel_adapters(const flyx_model_desc& d) {
+  for (int i = 0; i < d.n_blocks; ++i)
+    if (d.blocks[i].kind == FLYX_BLOCK_REL_ATTN)
+      for (const flyx_lora& l : d.blocks[i].rel_attn.lora)
+        if (l.rank > 0) return true;
+  return false;
+}
+
 static int head_wide_rows(const flyx_bmodel* m) {
   return m->wide_rows > FLYX_MAX_ROWS && head_scores_wide(m) ? m->wide_rows : FLYX_MAX_ROWS;
 }
@@ -1696,6 +1705,12 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
     // table of its architecture names blocks_round_wide); 16 where it has none.
     if (resolved.round_wide_given && !gemm_blocks_round_kernel_compiled(FLYX_DT_GGML_Q8_0, 3, kRoundWideRows))
       resolved.kernels.round_wide = 16;
+    // The far key tiles of a round's row (attn_round_far) change the bits of the rows that take them, and a table
+    // names its count with the accuracy held on the model as its file has it.  A stack with an adapter on a relative
+    // attention's linears, which the tiles' queries and keys come from, takes the table's count by the option alone:
+    // without it every key of its rounds' rows stays in the float32 kernel.
+    const int far_table = resolved.kernels.attn_round_far;
+    if (!resolved.attn_round_far_given && far_table > 0 && rel_adapters(*desc)) resolved.kernels.attn_round_far = 0;
     m = std::make_unique<flyx_bmodel>(std::move(resolved));
     m->draft_experts = std::move(held_draft_experts);
     m->auto_from = auto_from;
@@ -1715,6 +1730,12 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
       std::fprintf(stderr, "flyx-cuda: options %s; tuning table %s\n", describe(m->opt).c_str(), table.c_str());
       if (!nvfp4_decode.empty()) std::fprintf(stderr, "flyx-cuda: NVFP4 decode %s\n", nvfp4_decode.c_str());
       if (!expert_path.empty()) std::fprintf(stderr, "flyx-cuda: expert path %s\n", expert_path.c_str());
+      // (tests/e2e/inkling2_test.cpp reads this line)
+      if (far_table != m->opt.kernels.attn_round_far)
+        std::fprintf(stderr,
+                     "flyx-cuda: attn_round_far=0: a relative attention with adapters takes the table's far key tiles "
+                     "(attn_round_far=%d) by the option alone\n",
+                     far_table);
       std::fprintf(stderr, "flyx-cuda: kernel modules loaded with %s\n", configure_module_loading());
     }
   }

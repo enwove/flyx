@@ -1591,11 +1591,12 @@ void test_round_tails(Engine& e, Engine* small, const std::string& tag, int out)
   }
 }
 // The logits of n greedy plain rounds after the prompt, on the CUDA backend under these options (lora: with that
-// adapter's directory; chunk: the engine's prompt chunk, the prompt one pass: no longer than it).
+// adapter's directory; chunk: the engine's prompt chunk, the prompt in passes of it; max_ctx: the engine's context).
 std::vector<float> round_logits(const std::filesystem::path& path, const std::string& opts,
                                 const std::vector<int32_t>& prompt, int n, const std::string& lora = "",
-                                int chunk = 32) {
-  auto e = load_engine(path.string(), "cuda", {.prefill_chunk = chunk, .backend_opts = opts, .lora = lora});
+                                int chunk = 32, int max_ctx = 512) {
+  auto e = load_engine(path.string(), "cuda",
+                       {.max_ctx = max_ctx, .prefill_chunk = chunk, .backend_opts = opts, .lora = lora});
   Session s(e.get());
   std::string err;
   if (!s.init(&err)) throw std::runtime_error("session init: " + err);
@@ -1604,8 +1605,13 @@ std::vector<float> round_logits(const std::filesystem::path& path, const std::st
   flyx_gen_params plain{};
   plain.top_p = 1.f;
   flyx_round_result r{};
-  if (api->prefill(e->prefill_plan(), s.seq(), prompt.data(), int(prompt.size()), &plain) || api->read(s.seq(), &r))
-    throw std::runtime_error(api->last_error());
+  const int count = int(prompt.size());
+  for (int done = 0, rows = 0; done < count; done += rows) {
+    rows = std::min(chunk, count - done);
+    if (api->prefill(e->prefill_plan(), s.seq(), prompt.data() + done, rows, done + rows == count ? &plain : nullptr))
+      throw std::runtime_error(api->last_error());
+  }
+  if (api->read(s.seq(), &r)) throw std::runtime_error(api->last_error());
   std::vector<float> logits;
   for (int i = 0; i < n; ++i) {
     if (api->launch(e->round_plan(0), s.seq(), &plain) || api->read(s.seq(), &r))
@@ -7049,13 +7055,18 @@ int forced_round_matches(Engine& e, const std::vector<int32_t>& prompt, const st
 // The far key tiles of a round's rows on tensor cores (option attn_round_far: other bits for the rows that take
 // them) with an adapter, on the file of Inkling-2-Mini's head shape after a prompt past position 47, where this
 // file's rows have such tiles from the first.  With all of an adapter and with it on the attention's linears alone
-// (the generic attention layer, whose rows take the tiles as the fused layer's do), at the options' defaults (the
-// tiles the GPU's table names) and with the tiles from the first (attn_round_far=1): the prompt's choice and a
+// (the generic attention layer, whose rows take the tiles as the fused layer's do), at the options' defaults and with
+// the tiles from the first (attn_round_far=1): the prompt's choice and a
 // round's rows against the float64 backend with the same adapter, teacher-forced (this file's criterion against
 // the reference: main()), and the fused boundaries decode the generic layers' tokens.  The option moves the logits
 // of the rounds after the prompt (its rows took the far kernel), and a wide lookup round's rows with the tiles
-// leave what plain rounds leave.  Past 4,300 tokens, where a GPU whose table names far tiles takes them at its
-// value, the fused boundaries decode the generic layers' tokens.
+// leave what plain rounds leave.
+// The table's count, past 4,300 tokens (where a GPU whose table names far tiles takes them at its value): a stack
+// with an adapter on the attention's linears takes the count by the option alone.  At the options' defaults its
+// rounds' logits are those of attn_round_far=0 bit for bit and the load says so with -v where the table names a
+// count (which the load without an adapter prints among its options), and with the count named by the option they
+// are others; with an adapter on the routed experts alone the defaults are the table's count, as without one.
+// Either way the fused boundaries decode the generic layers' tokens.
 void test_lora_far_tiles(const std::filesystem::path& dir, const TinySpec& heads,
                          const std::filesystem::path& model) {
   std::printf("Inkling-2 Mini's heads with an adapter: the far key tiles of a round's rows\n");
@@ -7091,13 +7102,49 @@ void test_lora_far_tiles(const std::filesystem::path& dir, const TinySpec& heads
     check(!with.empty() && with != round_logits(model, "head_cert=0,attn_round_far=0", past, 4, lora, 64),
           what + ": option attn_round_far moves the logits of the rounds past the bias extent");
     test_wide_round_rows(model, what + ", far tiles", past, far_opt, FLYX_KV_16, lora);
-    auto fused = load_engine(model.string(), "cuda", {.max_ctx = 5120, .prefill_chunk = 1024, .lora = lora});
-    auto generic = load_engine(model.string(), "cuda",
-                               {.max_ctx = 5120, .prefill_chunk = 1024, .backend_opts = "fusion=0", .lora = lora});
-    const auto got = fresh_gen(*fused, far_past, 16);
-    check(got.size() == 16 && same_tokens(fresh_gen(*generic, far_past, 16), got),
-          what + ", past 4,300 tokens (the far tiles the GPU's table names): 16 tokens, the fused layers == the "
-                 "generic layers");
+  }
+  // The count this GPU's table names: the options a load without an adapter prints.
+  int table_far = 0;
+  {
+    StderrCapture log(dir / "lora_far_tiles.log");
+    (void)load_engine(model.string(), "cuda", {.verbose = 1});
+    const std::string said = log.finish();
+    if (const size_t at = said.find("attn_round_far="); at != std::string::npos)
+      table_far = std::atoi(said.c_str() + at + std::strlen("attn_round_far="));
+  }
+  const std::string named = "attn_round_far=" + std::to_string(table_far);
+  const char* const note = "attn_round_far=0: a relative attention with adapters";
+  auto rounds = [&](const std::string& opts, const std::string& lora) {
+    return round_logits(model, opts.empty() ? "head_cert=0" : "head_cert=0," + opts, far_past, 2, lora, 1024, 5120);
+  };
+  for (const AdapterPart& part : {kOnAll, kOnAttention, kOnExperts}) {
+    const bool taken = std::string(part.tag) == kOnExperts.tag;  // the stack takes the table's count
+    const std::string what = std::string("Mini's heads, ") + part.what + ", past 4,300 tokens";
+    const std::string lora = write_adapter_part(dir, "tinker_adapter_mini_heads", heads, 9011, part);
+    StderrCapture log(dir / "lora_far_tiles.log");
+    std::vector<int32_t> got, generic;
+    {
+      auto e = load_engine(model.string(), "cuda",
+                           {.max_ctx = 5120, .prefill_chunk = 1024, .verbose = 1, .lora = lora});
+      auto g = load_engine(model.string(), "cuda",
+                           {.max_ctx = 5120, .prefill_chunk = 1024, .backend_opts = "fusion=0", .lora = lora});
+      got = fresh_gen(*e, far_past, 16);
+      generic = fresh_gen(*g, far_past, 16);
+    }
+    const bool said = log.finish().find(note) != std::string::npos;
+    check(got.size() == 16 && same_tokens(generic, got),
+          what + ": 16 tokens, the fused layers == the generic layers");
+    const auto as_is = rounds("", lora), none = rounds("attn_round_far=0", lora);
+    if (taken) {
+      check(!as_is.empty() && !said && as_is == rounds(named, lora) && (table_far == 0 || as_is != none),
+            what + ": the stack takes the far tiles its GPU's table names (" + named + ")");
+    } else {
+      check(!as_is.empty() && as_is == none && said == (table_far > 0),
+            what + ": without the option the stack takes no far key tile, its rounds' logits those of "
+                   "attn_round_far=0 bit for bit" + (table_far > 0 ? " (the load says so)" : ""));
+      if (table_far > 0)
+        check(rounds(named, lora) != none, what + ": the option gives the stack the table's count (" + named + ")");
+    }
   }
 }
 
