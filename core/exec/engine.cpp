@@ -10146,24 +10146,15 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
 
       // Ensure PCIe H2D/D2H rates are measured before choose_residency (requires no open bm_).
       plan::TimeSource pre_ts(new_planner_speed_, plan::BatchKind::single);
-      const auto h2d_chk = pre_ts.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_h2d,
-                                                   plan::HostMemoryClass::pinned, 16.0 * 1024.0 * 1024.0);
-      const auto tiny_h2d = pre_ts.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_h2d,
-                                                       plan::HostMemoryClass::pinned, 512.0);
-      const auto tiny_d2h = pre_ts.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_d2h,
-                                                       plan::HostMemoryClass::pinned, 512.0);
-      double largest_expert_table = 0;
-      for (const auto& lm : last_layer_meta)
-        largest_expert_table = std::max(largest_expert_table, double(lm.per_expert_bytes) * lm.n_experts);
-      const auto expert_h2d = pre_ts.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_h2d,
-                                                     plan::HostMemoryClass::pinned, largest_expert_table);
-      if ((!h2d_chk.ok || !tiny_h2d.ok || !tiny_d2h.ok || (largest_expert_table > 0 && !expert_h2d.ok)) &&
-          api_->startup_measure_pcie) {
+      plan::TimeSource fused_ts(new_planner_speed_, plan::BatchKind::fused_decode);
+      if (api_->startup_measure_pcie) {
         double max_exp_b = 4.0 * 1024.0 * 1024.0;
         double max_layer_b = 32.0 * 1024.0 * 1024.0;
+        double largest_expert_table = 0;
         for (const auto& lm : last_layer_meta) {
           if (lm.per_expert_bytes > 0) max_exp_b = std::max(max_exp_b, double(lm.per_expert_bytes));
           if (lm.dense_bytes > 0) max_layer_b = std::max(max_layer_b, double(lm.dense_bytes));
+          largest_expert_table = std::max(largest_expert_table, double(lm.per_expert_bytes) * lm.n_experts);
         }
         const double high = std::max({max_layer_b * 2.0, 64.0 * 1024.0 * 1024.0, largest_expert_table});
         const double pre_sizes[] = {512.0, 2048.0, 4096.0, 16384.0, max_exp_b, max_layer_b, high};
@@ -10177,6 +10168,8 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
             ms.host_memory_class = (pin == 1) ? plan::HostMemoryClass::pinned : plan::HostMemoryClass::pageable;
             for (double sz : pre_sizes) {
               if (pin == 0 && (sz == 512.0 || sz == 2048.0 || sz == 16384.0)) continue;
+              if (pre_ts.pcie_transfer_ms(ms.device, ms.host_memory_class, sz).ok &&
+                  fused_ts.pcie_transfer_ms(ms.device, ms.host_memory_class, sz).ok) continue;
               flyx_startup_point_result pr{};
               if (api_->startup_measure_pcie(dir, pin, static_cast<uint64_t>(sz), 3, &pr) == 0 && pr.ok &&
                   pr.sample_count >= 3 && pr.min_ms > 0.0 && pr.max_ms >= pr.min_ms) {
@@ -10185,9 +10178,12 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
               }
             }
             if (!ms.points.empty()) {
-              std::string diag;
-              plan::insert_measurement_series(new_planner_speed_, ms, &diag);
-              ++new_planner_speed_.version;
+              // The isolated DMA uses the same CUDA copy for either request shape.
+              for (const auto batch : {plan::BatchKind::single, plan::BatchKind::fused_decode}) {
+                ms.batch = batch;
+                if (plan::insert_measurement_series(new_planner_speed_, ms, nullptr))
+                  ++new_planner_speed_.version;
+              }
             }
           }
         }
