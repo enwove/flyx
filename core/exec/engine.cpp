@@ -12120,6 +12120,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         home_layers.experts.push_back(new_planner_.layer_meta[l].n_experts);
         home_layers.group.push_back(l < groups.size() ? groups[l] : -1);
         home_layers.quantum.push_back(new_planner_.layer_meta[l].expert_quantum);
+        home_layers.movable.push_back(!new_planner_layer_experts_fixed(l));
         uint64_t expert_bytes = 0;
         for (const auto& en : new_planner_.entries)
           if (en.kind == plan::MemoryEntry::Kind::moe_expert && en.layer == int(l) && en.bytes > 0) {
@@ -12170,9 +12171,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       };
       plan::PlanFacts facts = last_decode_facts;
       for (size_t l = 0; l < facts.memory.layers.size() && l < wide_room->home.size(); ++l)
-        facts.memory.layers[l].experts_movable =
-            !(new_planner_.whole_layers_fixed && new_planner_.layer_meta[l].n_experts > 0 &&
-              wide_room->home[l] >= new_planner_.layer_meta[l].n_experts);
+        facts.memory.layers[l].experts_movable = !new_planner_layer_experts_fixed(l);
       facts.memory.reserve_pass_rows = rows;
       facts.price_unmeasured_transfers_by_bytes = true;
       const uint64_t base_budget = facts.memory.vram_budget_bytes;
@@ -12193,7 +12192,8 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         // it), so what its ranked items would free is made up by the next round's lower budget.
         for (size_t l = 0; l < layout.size(); ++l) {
           const int n = new_planner_.layer_meta[l].n_experts;
-          counts[l] = n <= 0 ? 0 : wide_room->home[l] >= n ? n : std::min(layout[l].resident_experts, wide_room->home[l]);
+          counts[l] = n <= 0 ? 0 : new_planner_layer_experts_fixed(l) ? wide_room->home[l]
+                                      : std::min(layout[l].resident_experts, wide_room->home[l]);
         }
         flyx_residency_cost cost{};
         wide_room->dirty = true;

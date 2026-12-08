@@ -876,13 +876,12 @@ RelAttnBlock rel_attn(WeightLoader& L, const flyx_rel_attn_block& b, const State
 }
 
 void bind_mapped_moe(WeightLoader& L, const flyx_moe_block& b, const LoadLayout& plan, MoeBlock* block) {
-  if (!plan.direct) return;
   // Gate and up apart (gate_up -1): run apart (separate_gate_up) or stacked at load (gpt-oss's), the gate naming the
   // layer's mapped planes either way.
   const int gate = b.gate_up < 0 ? b.gate : b.gate_up;
+  if (!plan.mapped_experts[size_t(gate)]) return;
   const int up = b.separate_gate_up ? b.up : -1;
   const int hot = plan.hot[gate];
-  if (hot >= b.n_experts) return;
   auto& mapped = L.model()->offload->mapped_experts();
   const std::array views{L.t(b.router), b.router_bias >= 0 ? L.t(b.router_bias) : nullptr, L.t(gate), L.t(b.down)};
   const auto* up_view = b.gate_up < 0 ? L.t(b.up) : nullptr;
@@ -898,14 +897,15 @@ void bind_mapped_moe(WeightLoader& L, const flyx_moe_block& b, const LoadLayout&
 
 // Queues the reads of a MoE block's expert tensors as moe() copies them (WeightLoader::expert_ahead).
 void moe_ahead(WeightLoader& L, const flyx_moe_block& b, const LoadLayout& plan) {
+  const bool mapped = plan.mapped_experts[size_t(b.gate_up >= 0 ? b.gate_up : b.gate)];
   if (b.separate_gate_up) {
-    for (const int w : {b.gate, b.up, b.down}) L.expert_ahead(w, plan.hot[b.gate], plan.direct);
+    for (const int w : {b.gate, b.up, b.down}) L.expert_ahead(w, plan.hot[b.gate], mapped);
   } else if (b.gate_up >= 0) {
-    L.expert_ahead(b.gate_up, plan.hot[b.gate_up], plan.direct);
-    L.expert_ahead(b.down, plan.hot[b.down], plan.direct);
+    L.expert_ahead(b.gate_up, plan.hot[b.gate_up], mapped);
+    L.expert_ahead(b.down, plan.hot[b.down], mapped);
   } else {  // gate and up stored apart, stacked at load (gpt-oss's)
-    L.expert_ahead({b.gate, b.up}, plan.hot[b.gate], plan.direct);
-    L.expert_ahead(b.down, plan.hot[b.gate], plan.direct);
+    L.expert_ahead({b.gate, b.up}, plan.hot[b.gate], mapped);
+    L.expert_ahead(b.down, plan.hot[b.gate], mapped);
   }
 }
 
@@ -932,6 +932,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
   if (b.router_logit_b >= 0) f.router_logit_b = L.vec(b.router_logit_b);
   expect((b.gate_up >= 0) != (b.gate >= 0) && (b.gate >= 0) == (b.up >= 0),
          "an MoE block names its gate and up fused or apart, one way");
+  const bool mapped = plan.mapped_experts[size_t(b.gate_up >= 0 ? b.gate_up : b.gate)];
   const size_t E = size_t(b.n_experts), I = size_t(b.inter), H = size_t(b.hidden);
   std::vector<float> gu_b;  // an expert's gate then up biases, as its fused rows
   if (b.gate_b >= 0 || b.up_b >= 0) {
@@ -952,7 +953,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
   // The experts' biases on the device, the GEMMs reading them by the slot a route maps to: where the layer maps
   // experts, beside its pages as rows that move with their experts' slots (ExpertAddressSpace::rows, named by the
   // projection they follow: gate_rows for the gate|up biases, the down for the down's); else in model memory.
-  auto biases = [&](int gate_rows, bool mapped) {
+  auto biases = [&](int gate_rows) {
     auto beside = [&](const std::vector<float>& v, int weight) {
       const size_t bytes = v.size() * sizeof(float), row = v.size() / E;
       auto& mapped_experts = L.model()->offload->mapped_experts();
@@ -978,29 +979,29 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
     const int hot = plan.hot[b.gate];
     if (hot < b.n_experts && (plan.hot[b.up] != hot || plan.hot[b.down] != hot))
       throw std::logic_error("separately stored gate, up and down must share one expert split");
-    f.gate_up = L.expert_mat(b.gate, hot, plan.direct, f.cold_gu, !plan.cold.bounce, plan.layer_max_stride[size_t(b.gate)]);
-    f.up = L.expert_mat(b.up, hot, plan.direct, f.cold_up, !plan.cold.bounce, plan.layer_max_stride[size_t(b.up)]);
-    f.down = L.expert_mat(b.down, hot, plan.direct, f.cold_down, !plan.cold.bounce, plan.layer_max_stride[size_t(b.down)]);
-    biases(b.gate, plan.direct && hot < b.n_experts);
+    f.gate_up = L.expert_mat(b.gate, hot, mapped, f.cold_gu, !plan.cold.bounce, plan.layer_max_stride[size_t(b.gate)]);
+    f.up = L.expert_mat(b.up, hot, mapped, f.cold_up, !plan.cold.bounce, plan.layer_max_stride[size_t(b.up)]);
+    f.down = L.expert_mat(b.down, hot, mapped, f.cold_down, !plan.cold.bounce, plan.layer_max_stride[size_t(b.down)]);
+    biases(b.gate);
   } else if (b.gate_up >= 0) {
-    f.gate_up = L.expert_mat(b.gate_up, plan.hot[b.gate_up], plan.direct, f.cold_gu, !plan.cold.bounce,
+    f.gate_up = L.expert_mat(b.gate_up, plan.hot[b.gate_up], mapped, f.cold_gu, !plan.cold.bounce,
                              plan.layer_max_stride[size_t(b.gate_up)]);
-    f.down = L.expert_mat(b.down, plan.hot[b.down], plan.direct, f.cold_down, !plan.cold.bounce,
+    f.down = L.expert_mat(b.down, plan.hot[b.down], mapped, f.cold_down, !plan.cold.bounce,
                           plan.layer_max_stride[size_t(b.down)]);
-    biases(b.gate_up, plan.direct && plan.hot[b.gate_up] < b.n_experts);
+    biases(b.gate_up);
   } else {
     // Gate and up stored apart, stacked here as one gate|up matrix (the gate naming its planes): its cold experts take
     // mapped pages as a stored gate|up's do; off the mapped path the layer stays whole on the device
     // (LoadLayout::kept_whole: the CPU path computes no stack made at load).
     const int hot = plan.hot[b.gate];
-    if (hot < b.n_experts && (!plan.direct || plan.hot[b.up] != hot || plan.hot[b.down] != hot))
+    if (hot < b.n_experts && (!mapped || plan.hot[b.up] != hot || plan.hot[b.down] != hot))
       throw std::logic_error("gate and up stacked at load take cold experts only on mapped pages, all at one split");
     std::shared_ptr<ColdMatrix> gate_cold, down_cold;
-    f.gate_up = L.expert_mat(std::vector<int>{b.gate, b.up}, hot, plan.direct, gate_cold, !plan.cold.bounce,
+    f.gate_up = L.expert_mat(std::vector<int>{b.gate, b.up}, hot, mapped, gate_cold, !plan.cold.bounce,
                              plan.layer_max_stride[size_t(b.gate)]);
-    f.down = L.expert_mat(b.down, hot, plan.direct, down_cold, !plan.cold.bounce,
+    f.down = L.expert_mat(b.down, hot, mapped, down_cold, !plan.cold.bounce,
                           plan.layer_max_stride[size_t(b.down)]);
-    biases(b.gate, plan.direct && hot < b.n_experts);
+    biases(b.gate);
   }
   bind_mapped_moe(L, b, plan, &f);
   // The clamped SwiGLU and expert biases (gpt-oss's) have the expert kernels' instances of their own on MXFP4 blocks,

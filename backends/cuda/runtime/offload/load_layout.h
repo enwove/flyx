@@ -47,6 +47,7 @@ struct LoadLayout {
   StreamEstimate stream;
   ColdShape cold;
   std::vector<char> experts;
+  std::vector<char> mapped_experts;  // projections with runtime-addressable expert pages
   std::vector<int> hot; // resident slots of each physical expert projection
   std::vector<size_t> layer_max_stride;  // widest expert plane stride (bytes/expert) of each projection's MoE layer
   std::vector<ExpertGroup> groups;  // the mapped path's, split by mapped_cold_split

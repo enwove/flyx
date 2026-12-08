@@ -3186,6 +3186,21 @@ void route_budget_and_ticket() {
     require(grouped == blocks.size(), "every mapped layer in a group a residency change splits");
   }
 
+  if (expert_pages_supported()) {
+    auto exact = options;
+    exact.gpu_experts = experts;
+    exact.expert_adapt = true;
+    exact.layer_gpu_experts.assign(blocks.size(), experts);
+    const auto full = plan_offload(desc, exact, 0, 64ull << 20);
+    require(full.direct && full.mapped_expert_bytes > 0 && full.prefill_slots[0] && full.prefill_slots[1],
+            "a full mapped exact split reserves staging and uses VMM-backed expert planes");
+    for (const auto& blk : blocks) {
+      require(full.mapped_experts[blk.moe.gate_up] && full.mapped_experts[blk.moe.down] &&
+                  full.hot[blk.moe.gate_up] == experts && full.hot[blk.moe.down] == experts,
+              "each owner is completely resident and remains movable");
+    }
+  }
+
   // Windows lends a process a pinned (non-local) budget that does not follow the RAM free; pinned_host_mb stands in
   // for it here.  Mapped experts whose host pages do not fit it take the CPU path, its cold experts in pageable
   // memory and only its staging pinned, rather than fail the open; a budget that holds them keeps the mapped path.

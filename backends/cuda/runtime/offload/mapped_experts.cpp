@@ -390,7 +390,7 @@ void ExpertAddressSpace::attach(flyx_bmodel* model, MoeBlock& block, int gate, i
     h.gather[0] = false;
     h.gather[1] = cold_routes && !h.biased;
     const int configured = model->opt.expert_prefill_min;
-    if (model->opt.keep_expert_archive && cold_routes)
+    if (model->opt.keep_expert_archive && (cold_routes || (exact_layer_counts_ && model->opt.expert_adapt)))
       mapped.stage_min_rows =
           std::max(2, configured < 0 ? rows_per_expert_route(block.n_experts, block.top_k) : configured);
   }

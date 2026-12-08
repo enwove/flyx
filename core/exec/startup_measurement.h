@@ -298,6 +298,7 @@ struct ResidencyHomeLayers {
   std::vector<int> group;    // layers sharing one expert table (a looped model's visits) share a group >= 0; -1: alone
   std::vector<uint64_t> unit_bytes;  // device bytes of one move unit of each layer (empty: not told)
   std::vector<int> quantum;  // experts per move unit of each layer (empty: no unit smaller than a layer is probed)
+  std::vector<bool> movable;  // empty: legacy backends only lend partially resident layers
   std::function<int(const std::vector<int>&, flyx_residency_cost*)> apply;  // the backend's per-layer change
 };
 

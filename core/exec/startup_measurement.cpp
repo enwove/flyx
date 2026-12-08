@@ -1380,7 +1380,9 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
     if (per_layer) {
       std::map<int, size_t> of_group;
       for (size_t l = 0; l < home_layers.counts.size() && l < home_layers.experts.size(); ++l) {
-        if (!(home_layers.counts[l] > 0 && home_layers.counts[l] < home_layers.experts[l])) continue;
+        const bool can_move = home_layers.movable.empty() ? home_layers.counts[l] < home_layers.experts[l]
+                                                         : home_layers.movable[l];
+        if (home_layers.counts[l] <= 0 || !can_move) continue;
         const int g = l < home_layers.group.size() ? home_layers.group[l] : -1;
         if (g >= 0) {
           const auto [it, fresh] = of_group.try_emplace(g, movable.size());
