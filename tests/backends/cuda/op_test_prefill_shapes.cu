@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// A GPU table's choices between prompt-pass kernels (variants/prefill_shapes.h: rtx5070ti's
-// [[rel_flash_heads]], [[route_pass]], [[prefill_tc]]) give a row the bits the kernel without the rule gives, at every
+// A GPU table's choices between prompt-pass kernels (variants/prefill_shapes.h: rtx5070ti's [[rel_flash_heads]],
+// [[route_pass]], [[prefill_tc]] and [[q8_0_tiles]]) give a row the bits the kernel without the rule gives, at every
 // band's edges.
 #include "backends/cuda/variants/prefill_shapes.h"
 #include "tests/backends/cuda/op_test.cuh"
@@ -146,6 +146,43 @@ void test_prefill_tc(int tuned, const KernelOptions& base, const Scratch& scratc
   CK(cudaFree(y));
 }
 
+// Wide Q8_0 projections: the table's pass tiles against the TMA kernel, with the same table's runs of K.
+void test_q8_tiles(int tuned, const KernelOptions& base, const Scratch& scratch) {
+  const std::pair<int, int> shapes[] = {{6528, 2304}, {2304, 3072}};
+  for (const auto& [N, K] : shapes) {
+    seed("q8_0_tiles", N, K);
+    const BlockType& bt = block_type(FLYX_DT_GGML_Q8_0);
+    BlockMat W = up_blocks(bt.dtype, random_blocks(bt, size_t(N) * K / 32), N);
+    W.q8 = true;
+    float* x = up(randv(size_t(1025) * K));
+    float* y = dev<float>(size_t(1025) * N);
+    const float* start = up(randv(size_t(1025) * N, 0.5));
+    for (const int rows : {383, 384, 767, 768, 1025}) {
+      for (const bool accumulate : {false, true}) {
+        KernelOptions o = base;
+        o.tuning = tuned;
+        Launch L;
+        L.scratch = &scratch;
+        L.opt = &o;
+        auto run = [&](bool ruled) {
+          CK(cudaMemcpy(y, start, size_t(rows) * N * 4, cudaMemcpyDeviceToDevice));
+          blocks_stage(x, K, K, rows, L, true);
+          if (ruled) gemm_blocks_staged(W, K, y, N, rows, accumulate, L);
+          else gemm_blocks_q8_cfg(gemm_blocks_q8_default(tuned, bt.dtype, N, rows), W, K, y, N, rows, accumulate, L, -1,
+                                  0);
+          return bytes_of(y, size_t(rows) * N);
+        };
+        check("q8_0_tiles " + std::to_string(N) + "x" + std::to_string(K) + " rows " + std::to_string(rows) +
+                  (accumulate ? " onto y" : "") + (q8_0_tiles(tuned, N, K, rows) ? " (pass tiles)" : ""),
+              run(true) == run(false));
+      }
+    }
+    CK(cudaFree(x));
+    CK(cudaFree(y));
+    CK(cudaFree(const_cast<float*>(start)));
+  }
+}
+
 }  // namespace
 
 void test_prefill_shapes() {
@@ -153,14 +190,12 @@ void test_prefill_shapes() {
   const int tuned = gemm_tuning_named("rtx5070ti");
   check("an rtx5070ti table", tuned >= 0);
   check("its rules choose, and no table's none",
-        rel_flash_heads(tuned, 24, 8, 128, true, 1024) &&
-            !rel_flash_heads(-1, 24, 8, 128, true, 1024) &&
-            rel_flash_heads(tuned, 24, 8, 128, false, 1024) &&
-            !rel_flash_heads(tuned, 24, 8, 128, false, 200) &&
-            route_pass_rows_a_block(tuned, 128, 2304, 1024) == 16 &&
-            route_pass_rows_a_block(-1, 128, 2304, 1024) == 0 &&
-            prefill_tc_cfg(tuned, 64, 4608, 1024) == 6 &&
-            prefill_tc_cfg(-1, 64, 4608, 1024) == -1);
+        rel_flash_heads(tuned, 24, 8, 128, true, 1024) && !rel_flash_heads(-1, 24, 8, 128, true, 1024) &&
+            rel_flash_heads(tuned, 24, 8, 128, false, 1024) && !rel_flash_heads(tuned, 24, 8, 128, false, 200) &&
+            route_pass_rows_a_block(tuned, 128, 2304, 1024) == 16 && route_pass_rows_a_block(-1, 128, 2304, 1024) == 0 &&
+            prefill_tc_cfg(tuned, 64, 4608, 1024) == 6 && prefill_tc_cfg(-1, 64, 4608, 1024) == -1 &&
+            q8_0_tiles(tuned, 6528, 2304, 1024) && !q8_0_tiles(tuned, 1024, 2304, 1024) &&
+            !q8_0_tiles(-1, 6528, 2304, 1024));
   // the engine's options: every prompt-pass option as the backend has it
   const KernelOptions engine;
   constexpr int rows = 4400, k_max = 4608;
@@ -170,6 +205,7 @@ void test_prefill_shapes() {
   test_rel_flash(tuned, engine, scratch);
   test_route_pass(tuned, engine, scratch);
   test_prefill_tc(tuned, engine, scratch);
+  test_q8_tiles(tuned, engine, scratch);
   CK(cudaDeviceSynchronize());
   CK(cudaFree(mem));
 }

@@ -88,6 +88,20 @@ k = 4608
 rows = [4097, 1048576]
 cfg = 5
 
+# Inkling-2's wide Q8_0 projections on gemm_q8_0_pass's tiles of 128 x 128 instead of the TMA kernel.  TMA / tiles:
+# the stacked q | gate | rel (6528 x 2304) 320 rows 71.2 / 83.8, 512 106.3 / 88.7, 1024 204.5 / 169.5, 32768 6530 /
+# 5313; the out projection (2304 x 3072) 512 rows 73.6 / 86.2, 768 102.2 / 92.8, 4096 461.0 / 380.6, 32768 3694 /
+# 2666.  Its K and V (1024 x 2304) stay on the TMA kernel, the faster at every row count.
+[[q8_0_tiles]]
+n = 6528
+k = 2304
+rows = [384, 1048576]
+
+[[q8_0_tiles]]
+n = 2304
+k = 3072
+rows = [768, 1048576]
+
 # cuda_bench tune strata_placement (309K host-copy decode).
 [[strata_placement]]
 copies = 16

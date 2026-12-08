@@ -26,6 +26,7 @@
 
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/gemm_blocks_impl.cuh"
+#include "backends/cuda/variants/prefill_shapes.h"
 #include "flyx/gemm_tables.inc"
 
 namespace flyx::cuda {
@@ -549,8 +550,10 @@ void gemm_blocks_staged(const BlockMat& W, int K, float* y, int ldy, int rows, b
   // windows, sm_120a): launch_q8 tries that kernel first, for these passes as for every other. A linear's bias keeps
   // the pass kernel, which adds it in its epilogue: gpt-oss-20b's out projection (K 4096) on q8_tma and add_bias took
   // its 4K-, 16K- and 64K-token prompts 4%, 3% and 2% longer (RTX PRO 6000).
+  // The GPU table may keep a shape's passes on these tiles where the TMA kernel would run them (q8_0_tiles).
   if (rows > 16 && W.q8 && gemm_q8_0_pass_takes(tuning, W, K, rows) &&
-      (bias || !(opts(L).q8_tma && K % kWindow == 0 && gemm_q8_0_tma_supported())))
+      (bias || q8_0_tiles(tuning, W.rows, K, rows) ||
+       !(opts(L).q8_tma && K % kWindow == 0 && gemm_q8_0_tma_supported())))
     return gemm_q8_0_pass(W, K, y, ldy, rows, accumulate, L, -1, 0, bias);
   if (rows > 16 && W.q8 && gemm_blocks_decode_once_takes(tuning, W, K, rows, L.scratch))
     return gemm_blocks_decode_once(W, K, y, ldy, rows, accumulate, L, 0, bias);
