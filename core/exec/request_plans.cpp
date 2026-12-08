@@ -56,6 +56,33 @@ constexpr double kObserved = 0.3;       // a request's weight in the EWMAs of it
 constexpr size_t kRefusedMoves = 8;     // the undone or refused moves remembered (plan_refused)
 constexpr size_t kRecentMoves = 8;      // the moves' measurements a move's price follows (their lower median)
 
+template <typename ReadRoom, typename ObserveSizing>
+std::optional<plan::MemoryNeeded> quote_residency_change(plan::MemoryTable& table, const plan::QuoteRequest& request,
+                                                       ReadRoom read_room, ObserveSizing observe_sizing,
+                                                       std::string* why) {
+  constexpr int kQuoteAttempts = 4;
+  for (int attempt = 0; attempt < kQuoteAttempts; ++attempt) {
+    const auto before = read_room();
+    if (!before) {
+      *why = "live resource snapshot unavailable before residency quote";
+      return std::nullopt;
+    }
+    const auto inputs = before->sizing_inputs();
+    plan::MemoryTable::ObservedSizing obs;
+    obs.candidates.push_back(observe_sizing(inputs));
+    table.set_observed_sizing(std::move(obs));
+    const auto after = read_room();
+    why->clear();
+    // Host headroom can tick while sizing. The latest room can use the same observation if its inputs still match.
+    // The apply barrier separately sizes and checks the issued bill against live resources before moving pages.
+    const bool after_sized = after && before->resource_version == after->resource_version &&
+                             inputs == after->sizing_inputs();
+    auto quoted = table.memory_needed(request, after_sized ? after : before, why, after_sized ? nullptr : &after);
+    if (quoted || why->find("epoch advanced, re-quote required") == std::string::npos) return quoted;
+  }
+  return std::nullopt;
+}
+
 // The load's pass probe's measurements (Engine::time_borrow_passes), kept between loads of a configuration in the strata
 // profile cache's directory as the pass compute probe's are: a file a configuration, named by its key's hash, holding
 // the key, then a line a timed pass ("pass rows experts ms") and one a temporary plan ("ws rows bytes alloc_ms
@@ -2644,28 +2671,12 @@ Engine::NewPlannerReplaceResult Engine::plan_replace(Session& s, const NewPlanne
   qr.pre_open = false;
   qr.return_bytes = eff_return_bytes;
 
-  // The quote is made against the room read just before it.  Where the room read after it is smaller (the operating
-  // system's memory moves between reads), the quote is made again against the smaller room, a few times, and refused
-  // after that: a quote never stands on room the machine no longer has.
-  constexpr int kQuoteAttempts = 4;
   std::string quote_err;
-  decltype(new_planner_live_available(false)) snap_before;
-  decltype(new_planner_.table->memory_needed(qr, snap_before, &quote_err, nullptr)) quoted;
-  for (int attempt = 0; attempt < kQuoteAttempts; ++attempt) {
-    snap_before = new_planner_live_available(new_planner_.has_device_budget);
-    if (!snap_before) return reject("live resource snapshot unavailable before replace");
-    {
-      plan::MemoryTable::ObservedSizing obs;
-      obs.candidates.push_back(
-          new_planner_observe_post_open_sizing(qr, snap_before->sizing_inputs(), cur_layers, cur_experts, cur_ws, tgt_own_row_buffers));
-      new_planner_.table->set_observed_sizing(std::move(obs));
-    }
-    quote_err.clear();
-    const auto snap_after = new_planner_live_available(new_planner_.has_device_budget);
-    quoted = new_planner_.table->memory_needed(qr, snap_before, &quote_err, snap_after ? &snap_after : nullptr);
-    if (quoted && !quoted->candidates.empty()) break;
-    if (quote_err.find("epoch advanced, re-quote required") == std::string::npos) break;
-  }
+  const auto quoted = quote_residency_change(
+      *new_planner_.table, qr, [&] { return new_planner_live_available(new_planner_.has_device_budget); },
+      [&](const auto& inputs) {
+        return new_planner_observe_post_open_sizing(qr, inputs, cur_layers, cur_experts, cur_ws, tgt_own_row_buffers);
+      }, &quote_err);
   if (!quoted || quoted->candidates.empty()) {
     return reject(quote_err.empty() ? "memory_needed refused replacement quote" : quote_err);
   }
@@ -3318,29 +3329,17 @@ Engine::NewPlannerReplaceResult Engine::settle_replace_return(bool another_reque
   qr.pre_open = false;
   qr.return_bytes = fence.return_bytes;
 
-  const auto snap_before = new_planner_live_available(new_planner_.has_device_budget);
-  if (!snap_before) {
-    out.status = plan::ApplyStatus::rejected;
-    out.reason = "live resource snapshot unavailable for settle";
-    return out;
-  }
   const uint64_t prior_ws =
       (tgt_rows == cur_rows) ? UINT64_MAX
                              : (workspace_at_.count(cur_rows) ? workspace_at_.at(cur_rows) : budget_.workspace.bytes());
   new_planner_.table->advance_quote_version();
-  {
-    plan::MemoryTable::ObservedSizing obs;
-    obs.candidates.push_back(
-        new_planner_observe_post_open_sizing(qr, snap_before->sizing_inputs(), cur_layers, cur_experts, prior_ws));
-    new_planner_.table->set_observed_sizing(std::move(obs));
-  }
   std::string qerr;
-  const auto snap_after = new_planner_live_available(new_planner_.has_device_budget);
-  const auto quoted = new_planner_.table->memory_needed(qr, snap_before, &qerr, snap_after ? &snap_after : nullptr);
+  const auto quoted = quote_residency_change(
+      *new_planner_.table, qr, [&] { return new_planner_live_available(new_planner_.has_device_budget); },
+      [&](const auto& inputs) { return new_planner_observe_post_open_sizing(qr, inputs, cur_layers, cur_experts, prior_ws); },
+      &qerr);
   if (!quoted || quoted->candidates.empty()) {
-    out.status = plan::ApplyStatus::rejected;
-    out.reason = qerr;
-    return out;
+    return reject_settle_unexecutable(qerr.empty() ? "memory_needed refused return quote" : qerr);
   }
   const plan::MemoryNeeded::CandidateQuote sq = quoted->candidates.front();
   const auto need = sq.memory_to_reserve(&qerr);

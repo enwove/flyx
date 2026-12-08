@@ -244,6 +244,7 @@ struct ReplaceDelegateState {
   flyx_backend_api api{};
   uint64_t mem_total = 256ull << 20;
   uint64_t mem_free = 160ull << 20;
+  uint64_t size_query_device_tick = 0;
   uint64_t weights_per_expert = 4ull << 20;
   uint64_t base_dense_bytes = 8ull << 20;
   uint64_t ws_bytes = 16ull << 20;
@@ -361,6 +362,8 @@ void reset_replace_delegate(const flyx_backend_api* base) {
   };
   g_rep.api.layer_ready = [](flyx_bmodel*, int32_t) -> int { return 1; };
   g_rep.api.seq_size = [](flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out) -> int {
+    g_rep.mem_free -= std::min(g_rep.mem_free, g_rep.size_query_device_tick);
+    g_rep.size_query_device_tick = 0;
     const int rc = g_rep.base->seq_size(m, layout, out);
     if (rc == 0) {
       out->device = g_rep.seq_device_bytes;
@@ -1449,6 +1452,7 @@ int main() {
               "Section 3 loan: settle while another request is open defers (return_later) (" + busy_settle.reason + ")");
 
         // 15d: settle at quiescence grows back 4 -> 8 via settle_return and clears deferred_return + fence.
+        g_rep.size_query_device_tick = 4096;
         const auto done_settle = e.settle_replace_return(/*another_request_open=*/false);
         check(done_settle.status == plan::ApplyStatus::applied && done_settle.applied_via_l4 && done_settle.moved &&
                   !done_settle.return_reserved && g_rep.gpu_experts == 8 &&
