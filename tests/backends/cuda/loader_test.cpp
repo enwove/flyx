@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <random>
@@ -6513,6 +6514,235 @@ void resource_oom_and_retry() {
   reset_resource_faults();
 }
 
+void whole_layer_moves(const char* path, const char* logits_prefix) {
+  ModelFile file;
+  std::string err;
+  require(file.open(path, &err), err.c_str());
+  interfaces::ModelOptions model_options{};
+  model_options.drafter = "none";
+  const auto model = models::open(file, model_options, &err);
+  require(model != nullptr, err.c_str());
+  const auto* api = flyx_backend_get_api();
+  const auto& d = model->desc();
+  const auto layers = weight_layers(d, std::vector<char>(size_t(d.n_blocks)));
+  std::vector<flyx_layer_residency> resident(layers.size(), {1, 0});
+  std::vector<flyx_layer_residency> streamed = resident;
+  const bool mapped = expert_pages_supported();
+  bool has_moe = false;
+  int changed_expert_layer = -1;
+  std::pair<int, int> changed_expert_weights{-1, -1};
+  for (size_t i = 0; i < layers.size(); ++i) {
+    for (int block : layers[i].blocks) {
+      const auto& b = d.blocks[block];
+      if (b.kind != FLYX_BLOCK_MOE) continue;
+      has_moe = true;
+      const auto& moe = b.moe;
+      const size_t e = size_t(moe.n_experts);
+      size_t stride = 0;
+      for (const auto& part : bound_experts(d, moe, true))
+        for (size_t n : {part.layout.payload_bytes(), part.layout.scale_bytes(), part.layout.e8_bytes(),
+                         part.layout.expert_scales * sizeof(float)})
+          stride = std::max(stride, n / e);
+      const size_t page = vmm_granularity();
+      const size_t step = stride && page ? page / std::gcd(page, stride) : e;
+      const size_t kept = mapped ? (e / 2 / step) * step : e;
+      streamed[i].resident_experts = resident[i].resident_experts = int(kept);
+      const std::pair weights{moe.gate_up >= 0 ? moe.gate_up : moe.gate, moe.down};
+      if (mapped && (changed_expert_layer < 0 || changed_expert_weights == weights)) {
+        if (changed_expert_layer < 0) {
+          changed_expert_layer = int(i);
+          changed_expert_weights = weights;
+        }
+        streamed[i].resident_experts = kept ? 0 : int(std::min(step, e));
+      }
+    }
+  }
+  if (logits_prefix && has_moe) require(changed_expert_layer >= 0, "real MoE run requires mapped experts");
+  streamed.front().dense_on_device = 0;
+  streamed[1].dense_on_device = 0;
+  streamed.back().dense_on_device = 0;
+  if (layers.size() > 4) streamed[layers.size() - 2].dense_on_device = 0;
+  if (logits_prefix) {
+    std::ofstream layout_file(std::string(logits_prefix) + "-placement.csv");
+    layout_file << "layer,kind,start_dense_on_device,start_resident_experts,target_dense_on_device,"
+                  "target_resident_experts\n";
+    for (size_t i = 0; i < layers.size(); ++i)
+      layout_file << i << ',' << layers[i].kind << ',' << resident[i].dense_on_device << ','
+                  << resident[i].resident_experts << ',' << streamed[i].dense_on_device << ','
+                  << streamed[i].resident_experts << '\n';
+    require(bool(layout_file), "write exact initial and requested placements");
+  }
+  auto expect_layout = [&](flyx_bmodel* m, const std::vector<flyx_layer_residency>& want) {
+    std::vector<flyx_layer_residency> actual(want.size());
+    require(api->layer_residency(m, nullptr, uint32_t(actual.size()), actual.data(), nullptr) == 0,
+            "observe layer residency");
+    for (size_t i = 0; i < want.size(); ++i)
+      require(actual[i].dense_on_device == want[i].dense_on_device &&
+                  actual[i].resident_experts == want[i].resident_experts, "exact observed placement");
+  };
+  auto print_moves = [&](const char* name, int layer, const flyx_layer_residency_cost& cost) {
+    for (int kind = 0; kind < FLYX_WEIGHT_KINDS; ++kind) {
+      const auto& down = cost.to_host[kind];
+      const auto& up = cost.to_device[kind];
+      if (down.bytes || up.bytes)
+        std::printf("move %s layer=%d kind=%d to_host_bytes=%llu to_host_ms=%.6f to_device_bytes=%llu "
+                    "to_device_ms=%.6f wall_ms=%.6f\n", name, layer, kind, (unsigned long long)down.bytes, down.ms,
+                    (unsigned long long)up.bytes, up.ms, cost.ms);
+    }
+  };
+  using Trace = std::pair<std::vector<int32_t>, std::vector<float>>;
+  auto capture = [&](const std::vector<flyx_layer_residency>& start_layout, bool move) {
+    constexpr int ctx = 512, rounds = 4;
+    flyx_open_layout_options opts{};
+    opts.open.options = "expert_path=mapped,expert_hybrid=0,expert_adapt=0,expert_profile=0,"
+                        "expert_prefill_min=0,expert_gather=0,head_cert=0,head_w12=0,graphs=1";
+    opts.open.max_ctx = ctx;
+    opts.open.verbose = logits_prefix ? 1 : 0;
+    opts.layer_residency = start_layout.data();
+    opts.n_layer_residency = uint32_t(start_layout.size());
+    flyx_bmodel* m = nullptr;
+    const auto start = std::chrono::steady_clock::now();
+    require(api->open_layout(&d, &opts, &m) == 0, "open exact weight placement");
+    std::unique_ptr<flyx_bmodel, decltype(api->close)> model_handle(m, api->close);
+    std::printf("load %s seconds=%.3f\n", move ? "resident" : "streamed",
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+    expect_layout(m, start_layout);
+    flyx_residency_abilities abilities{};
+    require(api->residency_abilities(m, &abilities) == 0 &&
+                abilities.can_move_at_runtime[FLYX_WEIGHT_DENSE_LAYER] &&
+                abilities.can_move_at_runtime[FLYX_WEIGHT_EMBED] && abilities.can_move_at_runtime[FLYX_WEIGHT_HEAD],
+            "report movable blocks");
+    if (!move && logits_prefix)
+      for (uint32_t layer = 0; layer < abilities.layer_count; ++layer) {
+        flyx_layer_residency_cost measured{};
+        require(api->measure_layer_move(m, layer, &measured) == 0, "measure real weight transfer");
+        print_moves("startup", int(layer), measured);
+      }
+    const int rows = std::max(32, api->prefill_align(m));
+    const auto prefill_nodes = model->prefill_program();
+    const auto round_nodes = model->round_program(0, -1, false);
+    const flyx_program prefill_program{FLYX_PHASE_PREFILL, 0, rows, int32_t(prefill_nodes.size()), prefill_nodes.data()};
+    const flyx_program round_program{FLYX_PHASE_ROUND, 0, 1, int32_t(round_nodes.size()), round_nodes.data()};
+    flyx_plan *prefill = nullptr, *round = nullptr;
+    require(api->lower(m, &prefill_program, &prefill) == 0, "lower prefill");
+    std::unique_ptr<flyx_plan, decltype(api->plan_free)> prefill_handle(prefill, api->plan_free);
+    require(api->lower(m, &round_program, &round) == 0, "lower round");
+    std::unique_ptr<flyx_plan, decltype(api->plan_free)> round_handle(round, api->plan_free);
+    flyx_seq* seq = nullptr;
+    const flyx_seq_layout seq_layout{ctx, ctx, FLYX_KV_READ_ALL};
+    require(api->seq_new_in(m, &seq_layout, &seq) == 0, "new sequence");
+    std::unique_ptr<flyx_seq, decltype(api->seq_free)> seq_handle(seq, api->seq_free);
+    std::vector<int32_t> tokens(size_t(rows), 0);
+    for (int i = 0; i < rows; ++i) tokens[i] = (7 * i + 3) % std::min(d.vocab, 300);
+    auto run = [&](const char* name) {
+      require(api->rewind(seq, 0, 0) == 1, "rewind the same session");
+      require(api->request_boundary(seq, 1) == 0, "begin request");
+      flyx_gen_params gen{};
+      gen.top_p = 1.f;
+      gen.limit = ctx;
+      Trace result;
+      auto read = [&] {
+        flyx_round_result r{};
+        require(api->read(seq, &r) == 0 && r.n_tokens == 1, "read greedy token");
+        result.first.push_back(r.tokens[0]);
+        const size_t at = result.second.size();
+        result.second.resize(at + size_t(d.vocab));
+        require(api->logits(seq, 0, result.second.data() + at) == 0, "read all float32 logits");
+      };
+      require(api->prefill(prefill, seq, tokens.data(), rows, &gen) == 0, "prefill exact placement");
+      read();
+      flyx_plan_facts before{}, after{};
+      flyx_graph_stats graphs_before{};
+      require(api->graph_stats(seq, &graphs_before) == 0, "read sequence graphs before decode");
+      require(api->plan_facts(m, &before) == 0, "read graph counters before decode");
+      for (int i = 0; i < rounds; ++i) {
+        require(api->launch(round, seq, &gen) == 0, "launch decode at exact placement");
+        read();
+      }
+      require(api->plan_facts(m, &after) == 0, "read graph counters after decode");
+      flyx_graph_stats graphs{};
+      require(api->graph_stats(seq, &graphs) == 0, "read sequence graphs");
+      require(after.graph_captures > before.graph_captures && graphs.from_graph > graphs_before.from_graph,
+              "capture and replay a graph at this residency");
+      require(api->request_boundary(seq, 0) == 0, "end request");
+      std::printf("output %s tokens=", name);
+      for (const int tok : result.first) std::printf("%d,", tok);
+      std::printf(" captures=%llu capture_ms=%.6f graph_rounds=%llu\n",
+                  (unsigned long long)(after.graph_captures - before.graph_captures),
+                  (after.capture_seconds - before.capture_seconds) * 1e3,
+                  (unsigned long long)(graphs.from_graph - graphs_before.from_graph));
+      if (logits_prefix) {
+        std::ofstream raw(std::string(logits_prefix) + "-" + name + ".f32", std::ios::binary);
+        raw.write(reinterpret_cast<const char*>(result.second.data()), result.second.size() * sizeof(float));
+        require(bool(raw), "write raw logits");
+      }
+      return result;
+    };
+    if (!move) return run("load-streamed");
+    const Trace before = run("load-resident");
+    flyx_layer_residency_cost cost{};
+    auto apply = [&](const std::vector<flyx_layer_residency>& target) {
+      return api->layer_residency(m, target.data(), uint32_t(target.size()), nullptr, &cost);
+    };
+    auto invalid = streamed;
+    invalid.back().resident_experts = 1;
+    flyx_opened_placement before_refusal{}, after_refusal{};
+    require(api->opened_placement(m, &before_refusal) == 0, "observe before refusal");
+    require(apply(invalid) != 0 && cost.ms == 0, "invalid expert target refuses whole transaction");
+    require(api->request_boundary(seq, 1) == 0 && apply(streamed) == 1 && cost.ms == 0,
+            "open request refuses before changing weights");
+    require(api->request_boundary(seq, 0) == 0, "close request used for refusal check");
+    refuse_room = true;
+    const int refused = apply(streamed);
+    refuse_room = false;
+    require(refused == FLYX_ERR_OOM && cost.ms == 0, "staging allocation failure refuses whole transaction");
+    expect_layout(m, resident);
+    require(api->opened_placement(m, &after_refusal) == 0 &&
+                before_refusal.placement_epoch == after_refusal.placement_epoch &&
+                before_refusal.device_weight_bytes == after_refusal.device_weight_bytes,
+            "refusals preserve placement version and bytes");
+    if (changed_expert_layer >= 0) {
+      expert_copy_fault_for_test(1, 1, cudaErrorMemoryAllocation);
+      const int copy_refused = apply(streamed);
+      expert_copy_fault_for_test(0, 0, 0);
+      require(copy_refused != 0 && cost.ms == 0, "expert copy refusal leaves the dense move unpublished");
+      expect_layout(m, resident);
+    }
+    require(apply(streamed) == 0, "move dense layers, embed, head and experts together");
+    const uint64_t host_expert_pages =
+        changed_expert_layer < 0 ? 0 : cost.to_host[FLYX_WEIGHT_ROUTED_EXPERT].bytes / vmm_granularity();
+    print_moves("apply-streamed", -1, cost);
+    expect_layout(m, streamed);
+    const Trace result = run("moved-streamed");
+    require(api->request_boundary(seq, 1) == 0 && api->request_boundary(seq, 2) == 0,
+            "enter the sole live request's quiescence barrier");
+    require(apply(resident) == 0, "move weights back to original placement");
+    require(api->request_boundary(seq, 0) == 0, "end request after restoring placement");
+    print_moves("apply-resident", -1, cost);
+    expect_layout(m, resident);
+    if (host_expert_pages >= 2) {
+      // The first driver calls create all host destinations. The following
+      // calls remap the old VAs. Refuse after the first page has been rebound.
+      vmm_fault_for_test(int(host_expert_pages) + 4, 1, CUDA_ERROR_OUT_OF_MEMORY);
+      const int remap_refused = apply(streamed);
+      vmm_fault_for_test(0, 0, 0);
+      require(remap_refused != 0 && cost.ms == 0, "remap refusal rolls back the whole transaction");
+      expect_layout(m, resident);
+    }
+    const Trace restored = run("moved-resident");
+    require(before.first == restored.first &&
+                std::memcmp(before.second.data(), restored.second.data(), before.second.size() * sizeof(float)) == 0,
+            "original placement recovered bit for bit in the same session");
+    return result;
+  };
+  const Trace at_load = capture(streamed, false);
+  const Trace at_request = capture(resident, true);
+  require(at_load.first == at_request.first &&
+              std::memcmp(at_load.second.data(), at_request.second.data(), at_load.second.size() * sizeof(float)) == 0,
+          "load and live move give identical logits and greedy tokens");
+  std::printf("parity tokens=%zu logits=%zu KL=0 bitwise=1\n", at_load.first.size(), at_load.second.size());
+}
+
 // A session's host arena in pages of its own, registered (flyx_seq::host_arena_alloc's fallback), as kernels read it:
 // at its host address.  Every K/V position and every low-bit copy in host memory (FLYX_KV_STRATA, no device positions,
 // every copy hosted: their codes and grids carved from the arena), the copies staged by DMA (the default) and by the
@@ -9736,6 +9966,11 @@ void decode_once_workspace_conditional() {
 int main(int argc, char** argv) {
   using namespace flyx::cuda;
   try {
+    if ((argc == 3 || argc == 4) && std::string_view(argv[1]) == "whole-layer-moves") {
+      std::setvbuf(stdout, nullptr, _IONBF, 0);
+      whole_layer_moves(argv[2], argc == 4 ? argv[3] : nullptr);
+      return 0;
+    }
     if (argc > 1 && std::string(argv[1]) == "decode-once") {
       decode_once_workspace_conditional();
       std::printf("cuda_loader_test decode-once: ok\n");

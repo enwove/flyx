@@ -326,6 +326,7 @@ struct BackendOptions {
   std::string expert_cpu_refusal;
   bool expert_direct_given = false, expert_hybrid_given = false;
   std::vector<int32_t> layer_gpu_experts;  // exact-load target layer counts; empty uses the scalar cap
+  std::vector<flyx_layer_residency> layer_residency;
   int gpu_experts = INT_MAX;  // resident expert IDs [0, gpu_experts) at each MoE layer
   bool packed_blocks = true;     // blocks=bf16 clears it
   int hc_quant = 0;              // hc_quant=0 (off, default), 1 (force Q8_0), auto (-1: Q8_0 on quantized models)
@@ -527,6 +528,7 @@ struct RowBufs {
   float* ctrl_scratch = nullptr;  // loop_control's (rounds, and passes of FLYX_MAX_ROWS rows or fewer)
   float *rel_q = nullptr, *rel_btab = nullptr, *sink = nullptr, *kv_conv = nullptr, *kv_dyn = nullptr;
   float *post_raw = nullptr, *post_out = nullptr;
+  float* pending_post_conv_weights = nullptr;
   int* moe_idx = nullptr;
   int gather_rows = -1;
   size_t part_floats = 0;       // round attention partials deferred to build_seq's transient scratch pool
@@ -570,6 +572,7 @@ struct RowNeeds {
   int hc_streams = 0, index_proj = 0, index_group = 0, index_keep = 0;
   int max_bank = 0, max_loop_rank = 0;      // Inkling-2 AttnRes bank depth & loop gate rank
   int rel_q = 0, max_rel_nh = 0, max_rel_extent = 0, sink = 0, kv_dim = 0, kv_dyn = 0;
+  size_t pending_post_conv_weights = 0;
   int moe_experts = 0, moe_topk = 0, moe_inter = 0;
   bool moe_nvfp4 = false;                   // NVFP4 expert planes: a prefill scratch holds their FP4 inputs
   size_t moe_mmq_inputs = 0;  // largest staged input per prompt token among eligible expert projections
@@ -740,6 +743,7 @@ struct BatchRounds {
   cudaEvent_t done = nullptr;  // the last batch round: the sequences' streams wait for it
   std::map<BatchKey, CachedGraph> graphs;
   std::map<BatchKey, uint32_t> hits;  // launches seen before graph capture
+  uint64_t residency_version = 0;
   bool graphs_ok = true;
   long launched = 0, captured = 0, rows = 0, sequences = 0;  // batches of two sequences and more (verbose report)
   std::mutex mu;
@@ -870,6 +874,7 @@ void exchange_expert_backing(DevicePieces& a, size_t ai, DevicePieces& b, size_t
 // refuses for memory throws OutOfDeviceMemory (to_device) or OutOfHostMemory with the page as it was, as a refused
 // piece does: CUDA keeps no such error, and WDDM refuses a copy while the machine's memory is short.
 void relocate_expert_page(DevicePieces& pieces, size_t page, bool to_device, LentPages* lent = nullptr);
+void copy_prepared_expert_page(const DevicePieces& source, size_t index, DevicePieces& destination, bool to_device);
 // The batch's VA remains owned by the model if cleanup is refused. Its mapped pages form a prefix.
 struct ExpertRelocationStaging {
   unsigned long long address = 0;
@@ -1154,6 +1159,13 @@ struct flyx_bmodel : ModelAllocations {
   std::atomic<uint64_t> graph_captures{0}, graph_capture_ns{0};
   std::atomic<uint64_t> plan_epoch{0};  // the last plan plan_apply applied (ABI 64)
   std::atomic<uint64_t> opened_epoch{0};  // ABI 90: backend-owned monotonic epoch assigned on open / residency change
+  // Submissions keep this shared until every reader has been enqueued. The
+  // residency writer then drains the streams before replacing backing.
+  mutable std::shared_mutex residency_mu;
+  unsigned open_requests = 0;
+  std::atomic<const flyx_seq*> residency_barrier{nullptr};
+  bool residency_failed = false;
+  uint64_t dense_residency_version = 0;
   // Cached machine rates and key for plan_facts(): populated once per model so per-request calls do not re-probe.
   std::mutex plan_rates_mu;
   bool plan_rates_ready = false;
@@ -1604,6 +1616,7 @@ struct flyx_seq {
   } meta[FLYX_ROUND_SLOTS];
 
   bool graphs = true;
+  bool residency_request_open = false;
   // A round's graph per plan and what its head does: 1 the certified head
   // (greedy rounds with head_cert), 2 the penalties before the choice.
   struct RoundGraph {
@@ -1615,6 +1628,7 @@ struct flyx_seq {
     uint64_t gather_gen = 0;      // OffloadRuntime::gather_gen() when this graph was captured
   };
   std::map<std::pair<const flyx_plan*, int>, RoundGraph> graph;
+  uint64_t graph_residency_version = 0;
   // Its graphs' bytes and its shares of batch graphs, within its room.  Atomic: a batch graph dropped
   // by another batch's capture, on whatever thread drives that batch, gives its share back to every sequence it held.
   std::atomic<size_t> graph_held{0};
@@ -2276,6 +2290,11 @@ bool nvfp4_inputs(const flyx_model_desc& desc, bool* on, std::string* err);
 void reserve_prefill_inputs(flyx_bmodel* m, size_t embed_rows, size_t position_rows);
 int request_boundary(flyx_seq* s, int32_t begin);
 int set_expert_residency(flyx_bmodel* m, int32_t experts_per_layer, flyx_residency_cost* out);
+int layer_residency(flyx_bmodel* m, const flyx_layer_residency* target, uint32_t count,
+                    flyx_layer_residency* observed, flyx_layer_residency_cost* cost);
+int residency_abilities(flyx_bmodel* m, flyx_residency_abilities* out);
+int measure_layer_move(flyx_bmodel* m, uint32_t layer, flyx_layer_residency_cost* cost);
+bool read_weight_residency_options(const flyx_open_layout_options* exact, BackendOptions* out);
 // runtime/plan_facts.cpp: the plan chooser's figures (ABI 67).
 int plan_facts(flyx_bmodel* m, flyx_plan_facts* out);
 // The hybrid's online take restarted between requests (ABI 68).

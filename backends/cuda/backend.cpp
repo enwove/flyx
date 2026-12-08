@@ -1385,6 +1385,11 @@ void settle_rows(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint64_
                             std::min(FLYX_MAX_WIDE_ROWS, block<DvBlock>(m, m->dv_block).tree_width + 1));
 }
 
+static void advance_placement_epoch(flyx_bmodel& model) {
+  static std::atomic<uint64_t> epoch{0};
+  model.opened_epoch.store(epoch.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+}
+
 static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out,
                            const flyx_open_layout_options* exact,
                            std::optional<uint64_t> free_pinned_ram_bytes = std::nullopt) {
@@ -1425,10 +1430,7 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
     }
     if (!resolve_options(opts ? opts->options : nullptr, &resolved, &err)) return fail("options: " + err);
     if (!apply_weight_caps(opts, &resolved)) return fail("GPU residency cap exceeds INT_MAX");
-    if (exact && exact->n_layer_gpu_experts) {
-      if (!exact->layer_gpu_experts) return fail("missing exact layer expert counts");
-      resolved.layer_gpu_experts.assign(exact->layer_gpu_experts, exact->layer_gpu_experts + exact->n_layer_gpu_experts);
-    }
+    if (!read_weight_residency_options(exact, &resolved)) return fail("invalid exact layer residency");
     // Draft-only experts held in fewer bits: everything below (the estimate, the plan, bind) reads their new views.
     try {
       auto de = std::make_shared<DraftExperts>();
@@ -1579,7 +1581,9 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
     init_qsa_stage_shape(m.get());
     // The buffers rounds need, before the copies of the head kept only for speed: those take what room is left
     // (device_malloc) and go without where none is.
-    if (!m->offload || m->offload->allows_batched_rounds()) alloc_batch(m.get());  // rounds of several sequences
+    if (!m->offload || m->offload->allows_batched_rounds() ||
+        (!m->opt.layer_residency.empty() && !m->offload->experts()))
+      alloc_batch(m.get());  // a different residency can enable batching on this same model
     CK(create_event_flags(&m->prefill_ev, cudaEventDisableTiming));
     t[4] = load_clock();
     make_head_fp8(m.get());
@@ -1662,8 +1666,7 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
                  t[5] - t[0], t[1] - t[0], t[2] - t[1], L.file_bytes / 1e9, L.pack_s, L.copy_s, L.read_s, t[3] - t[2],
                  t[4] - t[3], t[5] - t[4]);
   }
-  static std::atomic<uint64_t> g_opened_epoch{0};
-  m->opened_epoch.store(g_opened_epoch.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+  advance_placement_epoch(*m);
   note_open_model(m.get(), true);
   *out = m.release();
   forget_on_fail.armed = false;
@@ -1952,6 +1955,7 @@ std::vector<std::vector<int>> collect_target_layers(const flyx_bmodel* m) {
 int layer_ready(flyx_bmodel* m, int32_t layer) {
   if (!m || layer < 0) return 0;
   if (device_lost()) return fail_device_lost();
+  std::shared_lock lock(m->residency_mu);
   const std::vector<std::vector<int>> target_layers = collect_target_layers(m);
   if (layer >= int(target_layers.size())) return 0;
   auto lin_ready = [](const Lin& l) { return l.w != nullptr || l.q != nullptr || l.packed(); };
@@ -1980,8 +1984,7 @@ int layer_ready(flyx_bmodel* m, int32_t layer) {
   return 1;
 }
 
-static int observed_moe_experts(flyx_bmodel* m, const MoeBlock& moe, int block) {
-  if (m->offload && m->offload->layers() && m->offload->layers()->wraps_node(size_t(block))) return 0;
+static int observed_moe_experts(flyx_bmodel* m, const MoeBlock& moe) {
   if (moe.mapped) {
     return m->offload && m->offload->maps_experts()
                ? m->offload->mapped_experts().layer_resident_experts(*moe.mapped)
@@ -2000,6 +2003,7 @@ static int observed_moe_experts(flyx_bmodel* m, const MoeBlock& moe, int block) 
 
 int opened_expert_split(flyx_bmodel* m, int32_t* out, uint32_t count) {
   if (!m || !out || device_lost()) return fail("opened_expert_split: unavailable model or output");
+  std::shared_lock lock(m->residency_mu);
   const auto layers = collect_target_layers(m);
   if (layers.size() != count) return fail("opened_expert_split: wrong target layer count");
   for (size_t l = 0; l < layers.size(); ++l) {
@@ -2007,7 +2011,7 @@ int opened_expert_split(flyx_bmodel* m, int32_t* out, uint32_t count) {
     for (int b : layers[l]) {
       const auto* moe = std::get_if<MoeBlock>(&m->blocks[size_t(b)]);
       if (!moe) continue;
-      out[l] = observed_moe_experts(m, *moe, b);
+      out[l] = observed_moe_experts(m, *moe);
       if (out[l] < 0) return fail("opened_expert_split: unknown layer residency");
     }
   }
@@ -2021,6 +2025,7 @@ int opened_expert_split(flyx_bmodel* m, int32_t* out, uint32_t count) {
 int opened_placement(flyx_bmodel* m, flyx_opened_placement* out) {
   if (!m || !out) return fail("opened_placement: null model or output");
   if (device_lost()) return fail_device_lost();
+  std::shared_lock lock(m->residency_mu);
   *out = {};
   const std::vector<std::vector<int>> target_layers = collect_target_layers(m);
   auto offloaded_node = [&](int bi) {
@@ -2046,7 +2051,7 @@ int opened_placement(flyx_bmodel* m, flyx_opened_placement* out) {
       const auto* moe = std::get_if<MoeBlock>(&blk);
       if (!moe) continue;
       ++moe_layers;
-      const int layer_res = observed_moe_experts(m, *moe, bi);
+      const int layer_res = observed_moe_experts(m, *moe);
       if (layer_res < 0) {
         any_unknown = true;
       } else if (first_resident < 0) {
@@ -2078,24 +2083,156 @@ int opened_placement(flyx_bmodel* m, flyx_opened_placement* out) {
   return 0;
 }
 
+static LayerRing* movable_layers(flyx_bmodel* m) {
+  return m->offload && !m->opt.layer_residency.empty() ? m->offload->layers() : nullptr;
+}
+
+static bool can_move_layer(const LayerRing& ring, const WeightLayer& layer) {
+  return !layer.blocks.empty() && std::all_of(layer.blocks.begin(), layer.blocks.end(),
+                                             [&](int block) { return ring.movable(size_t(block)); });
+}
+
+int residency_abilities(flyx_bmodel* m, flyx_residency_abilities* out) {
+  if (!m || !out) return fail("residency_abilities: null model or output");
+  std::shared_lock lock(m->residency_mu);
+  *out = {};
+  if (auto* ring = movable_layers(m); ring && !m->residency_failed) {
+    out->layer_count = uint32_t(ring->weight_layers().size());
+    for (const auto& layer : ring->weight_layers())
+      if (can_move_layer(*ring, layer)) out->can_move_at_runtime[layer.kind] = true;
+    out->can_move_at_runtime[FLYX_WEIGHT_ROUTED_EXPERT] =
+        m->offload->maps_experts() && m->offload->mapped_experts().allows_exact_moves();
+  }
+  return 0;
+}
+
+static std::vector<flyx_layer_residency> read_layer_residency(flyx_bmodel* m, const LayerRing& ring) {
+  std::vector<flyx_layer_residency> current;
+  current.reserve(ring.weight_layers().size());
+  for (const auto& layer : ring.weight_layers()) {
+    flyx_layer_residency placement{1, 0};
+    for (int block : layer.blocks) {
+      if (ring.wraps_node(size_t(block))) placement.dense_on_device = 0;
+      if (const auto* moe = std::get_if<MoeBlock>(&m->blocks[size_t(block)]))
+        placement.resident_experts = observed_moe_experts(m, *moe);
+    }
+    current.push_back(placement);
+  }
+  return current;
+}
+
+int layer_residency(flyx_bmodel* m, const flyx_layer_residency* target, uint32_t count,
+                    flyx_layer_residency* observed, flyx_layer_residency_cost* cost) try {
+  if (!m || (target ? !cost : !observed)) return fail("layer_residency: missing input or output");
+  const auto start = std::chrono::steady_clock::now();
+  if (cost) *cost = {};
+  if (device_lost()) return fail_device_lost();
+  std::unique_lock lock(m->residency_mu);
+  auto* ring = movable_layers(m);
+  if (!ring) return 2;
+  if (m->residency_failed) return fail("layer_residency: previous driver failure quarantined this model");
+  const auto& layers = ring->weight_layers();
+  if (count != layers.size()) return fail("layer_residency: wrong layer count");
+  const auto current = read_layer_residency(m, *ring);
+  if (!target) {
+    std::copy(current.begin(), current.end(), observed);
+    return 0;
+  }
+  if (m->open_requests > 1 || (m->open_requests == 1 && !m->residency_barrier.load())) return 1;
+  std::vector<std::pair<const MappedExpertPair*, int>> experts;
+  for (size_t i = 0; i < layers.size(); ++i) {
+    const auto& to = target[i];
+    if ((to.dense_on_device != 0 && to.dense_on_device != 1) || to.resident_experts < 0)
+      return fail("layer_residency: invalid target");
+    if (!to.dense_on_device && !can_move_layer(*ring, layers[i]))
+      return fail("layer_residency: weights used outside their staging lease");
+    if (to.resident_experts == current[i].resident_experts) continue;
+    bool found = false;
+    for (const int block : layers[i].blocks) {
+      const auto* moe = std::get_if<MoeBlock>(&m->blocks[size_t(block)]);
+      if (!moe) continue;
+      if (!moe->mapped || to.resident_experts > moe->n_experts)
+        return fail("layer_residency: layer has no such movable expert count");
+      experts.emplace_back(moe->mapped, to.resident_experts);
+      found = true;
+    }
+    if (!found) return fail("layer_residency: experts requested for a dense layer");
+  }
+  if (!experts.empty() && !m->offload->mapped_experts().allows_exact_moves())
+    return fail("layer_residency: this expert backing cannot move transactionally");
+  auto move = ring->prepare_move(m, layers, {target, count});
+  if (!move.changes.empty() || !experts.empty()) {
+    // A shared submission lock covers enqueuing. Draining under the exclusive
+    // lock makes the previous addresses and contents safe to replace.
+    CK(cudaDeviceSynchronize());
+    flyx_layer_residency_cost measured{};
+    auto copy_dense = [&] { ring->copy_move(move, measured); };
+    if (experts.empty())
+      copy_dense();
+    else
+      m->offload->mapped_experts().move_exact(m, experts, move.host_bytes, measured, copy_dense);
+    ring->publish_move(m, move);
+    if (!move.changes.empty()) {
+      ++m->dense_residency_version;
+      // Split captures have a driver allocation for each span. A whole
+      // graph's earlier count cannot size them, even with the same kernels.
+      std::lock_guard graph_lock(m->graph_mu);
+      for (auto& [_, graph] : m->round_graphs) {
+        graph.bytes = 0;
+        graph.counted = false;
+      }
+    }
+    advance_placement_epoch(*m);
+    // Destroy superseded backing before reporting the transaction's wall time.
+    move.ring.reset();
+    move = {};
+    measured.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    *cost = measured;
+  }
+  if (observed) std::copy_n(target, count, observed);
+  return 0;
+} catch (const std::exception& e) {
+  return fail_exception(e, "layer_residency: ");
+}
+
+int measure_layer_move(flyx_bmodel* m, uint32_t layer, flyx_layer_residency_cost* cost) try {
+  if (!m || !cost) return fail("measure_layer_move: missing model or output");
+  *cost = {};
+  if (device_lost()) return fail_device_lost();
+  std::unique_lock lock(m->residency_mu);
+  auto* ring = movable_layers(m);
+  if (!ring || m->residency_failed) return 2;
+  if (layer >= ring->weight_layers().size()) return fail("measure_layer_move: layer out of range");
+  if (m->open_requests) return 1;
+  const auto& weights = ring->weight_layers()[layer];
+  if (!can_move_layer(*ring, weights)) return 2;
+  const auto start = std::chrono::steady_clock::now();
+  CK(cudaDeviceSynchronize());
+  flyx_layer_residency_cost measured{};
+  ring->measure_move(m, weights, measured);
+  measured.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+  *cost = measured;
+  return 0;
+} catch (const std::exception& e) {
+  return fail_exception(e, "measure_layer_move: ");
+}
+
 // ABI 90 (PR 4) read-only observation hooks: inspect actual per-layer/per-expert backing and router hit counters.
 int expert_host_copy(flyx_bmodel* m, int32_t layer, int32_t expert) {
   if (!m || layer < 0 || expert < 0) return -1;
   if (device_lost()) return -1;
+  std::shared_lock lock(m->residency_mu);
   const std::vector<std::vector<int>> target_layers = collect_target_layers(m);
   if (layer >= int(target_layers.size())) return -1;
   const MoeBlock* moe = nullptr;
-  int moe_bi = -1;
   for (int bi : target_layers[size_t(layer)]) {
     if (const auto* blk = std::get_if<MoeBlock>(&m->blocks[size_t(bi)])) {
       moe = blk;
-      moe_bi = bi;
       break;
     }
   }
   if (!moe || expert >= moe->n_experts) return -1;
   OffloadRuntime* o = m->offload.get();
-  if (o && o->layers() && o->layers()->wraps_node(size_t(moe_bi))) return 1;
   if (moe->mapped != nullptr) {
     if (!o || !o->maps_experts()) return -1;
     return o->mapped_experts().layer_expert_host_copy(*moe->mapped, expert);
@@ -2114,6 +2251,7 @@ int router_hits(flyx_bmodel* m, int32_t layer, uint64_t* out_distinct, uint64_t*
   if (!m || layer < 0) return -1;
   if (n_per_expert < 0 || (n_per_expert > 0 && !per_expert)) return -1;
   if (device_lost()) return -1;
+  std::shared_lock lock(m->residency_mu);
   const std::vector<std::vector<int>> target_layers = collect_target_layers(m);
   if (layer >= int(target_layers.size())) return -1;
   const MoeBlock* moe = nullptr;
@@ -2154,6 +2292,9 @@ const flyx_backend_api kApi = {
     opened_expert_split,
     estimate_load_layout_with_pinned_room,
     open_layout_with_pinned_room,
+    layer_residency,
+    residency_abilities,
+    measure_layer_move,
 };
 
 }  // namespace flyx::cuda

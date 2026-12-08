@@ -22,7 +22,7 @@ class OffloadRuntime {
  public:
   OffloadRuntime();
   ~OffloadRuntime();
-  bool allows_graphs() const { return !layers_ && !cold_; }
+  bool allows_graphs() const;
   bool allows_batched_rounds() const { return allows_graphs(); }
   void on_session_open(flyx_bmodel* m, cudaStream_t stream = nullptr);
   void on_session_close(flyx_bmodel* m, const flyx_seq* sequence = nullptr);

@@ -3858,6 +3858,14 @@ const flyx_backend_api kApi = {
     opened_placement,
     expert_host_copy,
     router_hits,
+    nullptr,  // estimate_load_layout
+    nullptr,  // open_layout
+    nullptr,  // opened_expert_split
+    nullptr,  // estimate_load_layout_with_pinned_room
+    nullptr,  // open_layout_with_pinned_room
+    nullptr,  // layer_residency: no device weights
+    nullptr,  // residency_abilities
+    nullptr,  // measure_layer_move
 };
 
 }  // namespace

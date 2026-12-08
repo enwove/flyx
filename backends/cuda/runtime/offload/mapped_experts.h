@@ -128,6 +128,9 @@ public:
   // request is open; 2 where it never moves (residency changes off, or pages failed); experts -1 asks only (0: it would
   // move); FLYX_ERR_OOM, the device short part way (the pages moved so far stand); 0 moved, *out what it moved.
   int set_resident(flyx_bmodel* model, int experts, flyx_residency_cost* out);
+  bool allows_exact_moves() const;
+  void move_exact(flyx_bmodel* model, std::span<const std::pair<const MappedExpertPair*, int>> target,
+                  size_t dense_host_bytes, flyx_layer_residency_cost& cost, const std::function<void()>& copy_dense);
   // Reads only (ABI 66, expert_cold_routes): for n = 0 .. n_out - 1, the distinct experts off the device that `rows`
   // independent rows route to at set_resident(n)'s split (split_at), each layer's experts ranked by the scores the
   // placement ranks by (Histogram::order.scores), a row taking expert e as often as top_k times its share of the
@@ -222,6 +225,7 @@ private:
   bool read_profile();
   bool preordered_load_ = false;
   bool exact_layer_counts_ = false;
+  bool movable_ = false;
   // The layer (its histogram's key: gate|up or gate, and down) holds `weight`: one of those two or its separately
   // stored up.  Every page move and expert move of a layer takes all of its weights' planes.
   bool holds(std::pair<int, int> layer, int weight) const;

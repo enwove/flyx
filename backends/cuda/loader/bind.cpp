@@ -1062,7 +1062,7 @@ void bind_mapped_moe(WeightLoader& L, const flyx_moe_block& b, const LoadLayout&
   const int gate = b.gate_up < 0 ? b.gate : b.gate_up;
   const int up = b.separate_gate_up ? b.up : -1;
   const int hot = plan.hot[gate];
-  if (hot >= b.n_experts) return;
+  if (hot >= b.n_experts && !plan.movable_experts[gate]) return;
   auto& mapped = L.model()->offload->mapped_experts();
   const std::array views{L.t(b.router), b.router_bias >= 0 ? L.t(b.router_bias) : nullptr, L.t(gate), L.t(b.down)};
   const auto* up_view = b.gate_up < 0 ? L.t(b.up) : nullptr;
@@ -1078,14 +1078,16 @@ void bind_mapped_moe(WeightLoader& L, const flyx_moe_block& b, const LoadLayout&
 
 // Queues the reads of a MoE block's expert tensors as moe() copies them (WeightLoader::expert_ahead).
 void moe_ahead(WeightLoader& L, const flyx_moe_block& b, const LoadLayout& plan) {
+  const int gate = b.gate_up >= 0 ? b.gate_up : b.gate;
+  const bool mapped = plan.direct && (plan.hot[gate] < b.n_experts || plan.movable_experts[gate]);
   if (b.separate_gate_up) {
-    for (const int w : {b.gate, b.up, b.down}) L.expert_ahead(w, plan.hot[b.gate], plan.direct);
+    for (const int w : {b.gate, b.up, b.down}) L.expert_ahead(w, plan.hot[b.gate], mapped);
   } else if (b.gate_up >= 0) {
-    L.expert_ahead(b.gate_up, plan.hot[b.gate_up], plan.direct);
-    L.expert_ahead(b.down, plan.hot[b.down], plan.direct);
+    L.expert_ahead(b.gate_up, plan.hot[b.gate_up], mapped);
+    L.expert_ahead(b.down, plan.hot[b.down], mapped);
   } else {  // gate and up stored apart, stacked at load (gpt-oss's)
-    L.expert_ahead({b.gate, b.up}, plan.hot[b.gate], plan.direct);
-    L.expert_ahead(b.down, plan.hot[b.gate], plan.direct);
+    L.expert_ahead({b.gate, b.up}, plan.hot[b.gate], mapped);
+    L.expert_ahead(b.down, plan.hot[b.gate], mapped);
   }
 }
 
@@ -1169,22 +1171,24 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
     if (b.down_b >= 0) f.down_b = mapped ? beside(L.host_f32(b.down_b), b.down) : L.vec(b.down_b);
   };
   f.separate_gate_up = b.separate_gate_up != 0;
+  const int gate = b.gate_up >= 0 ? b.gate_up : b.gate;
+  const bool mapped = plan.direct && (plan.hot[gate] < b.n_experts || plan.movable_experts[gate]);
   if (f.separate_gate_up) {
     expect(b.gate >= 0 && (b.act == FLYX_MOE_SWIGLU || b.act == FLYX_MOE_SITU) && b.gate_b < 0 && b.up_b < 0,
            "an MoE block's separately run gate and up: SwiGLU or SiTU without biases");
     const int hot = plan.hot[b.gate];
     if (hot < b.n_experts && (plan.hot[b.up] != hot || plan.hot[b.down] != hot))
       throw std::logic_error("separately stored gate, up and down must share one expert split");
-    f.gate_up = L.expert_mat(b.gate, hot, plan.direct, f.cold_gu, !plan.cold.bounce, plan.layer_max_stride[size_t(b.gate)]);
-    f.up = L.expert_mat(b.up, hot, plan.direct, f.cold_up, !plan.cold.bounce, plan.layer_max_stride[size_t(b.up)]);
-    f.down = L.expert_mat(b.down, hot, plan.direct, f.cold_down, !plan.cold.bounce, plan.layer_max_stride[size_t(b.down)]);
-    biases(b.gate, plan.direct && hot < b.n_experts);
+    f.gate_up = L.expert_mat(b.gate, hot, mapped, f.cold_gu, !plan.cold.bounce, plan.layer_max_stride[size_t(b.gate)]);
+    f.up = L.expert_mat(b.up, hot, mapped, f.cold_up, !plan.cold.bounce, plan.layer_max_stride[size_t(b.up)]);
+    f.down = L.expert_mat(b.down, hot, mapped, f.cold_down, !plan.cold.bounce, plan.layer_max_stride[size_t(b.down)]);
+    biases(b.gate, mapped);
   } else if (b.gate_up >= 0) {
-    f.gate_up = L.expert_mat(b.gate_up, plan.hot[b.gate_up], plan.direct, f.cold_gu, !plan.cold.bounce,
+    f.gate_up = L.expert_mat(b.gate_up, plan.hot[b.gate_up], mapped, f.cold_gu, !plan.cold.bounce,
                              plan.layer_max_stride[size_t(b.gate_up)]);
-    f.down = L.expert_mat(b.down, plan.hot[b.down], plan.direct, f.cold_down, !plan.cold.bounce,
+    f.down = L.expert_mat(b.down, plan.hot[b.down], mapped, f.cold_down, !plan.cold.bounce,
                           plan.layer_max_stride[size_t(b.down)]);
-    biases(b.gate_up, plan.direct && plan.hot[b.gate_up] < b.n_experts);
+    biases(b.gate_up, mapped);
   } else {
     // Gate and up stored apart, stacked here as one gate|up matrix (the gate naming its planes): its cold experts take
     // mapped pages as a stored gate|up's do; off the mapped path the layer stays whole on the device
@@ -1195,11 +1199,11 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
     // Their per-expert scales may differ: the stack takes gate's (first_scales), the routed weights up's over them
     // (up_over_gate above).
     std::shared_ptr<ColdMatrix> gate_cold, down_cold;
-    f.gate_up = L.expert_mat(std::vector<int>{b.gate, b.up}, hot, plan.direct, gate_cold, !plan.cold.bounce,
+    f.gate_up = L.expert_mat(std::vector<int>{b.gate, b.up}, hot, mapped, gate_cold, !plan.cold.bounce,
                              plan.layer_max_stride[size_t(b.gate)], true);
-    f.down = L.expert_mat(b.down, hot, plan.direct, down_cold, !plan.cold.bounce,
+    f.down = L.expert_mat(b.down, hot, mapped, down_cold, !plan.cold.bounce,
                           plan.layer_max_stride[size_t(b.down)]);
-    biases(b.gate, plan.direct && hot < b.n_experts);
+    biases(b.gate, mapped);
   }
   bind_mapped_moe(L, b, plan, &f);
   // The clamped SwiGLU and expert biases (gpt-oss's) have the expert kernels' instances of their own on MXFP4 blocks,
@@ -1530,8 +1534,9 @@ bool token_table_on_host(const flyx_model_desc& d, int table, int embed) {
 
 // Such a table where token_table_on_host says, into e: packed GGML blocks kept packed (e.blk), else bf16 (e.table).
 // what names it in a refusal of the host memory.
-void place_token_table(WeightLoader& L, const flyx_model_desc& d, int table, EmbedBlock& e, const char* what) {
-  const bool host = token_table_on_host(d, table, L.model()->opt.embed);
+void place_token_table(WeightLoader& L, const flyx_model_desc& d, int table, EmbedBlock& e, const char* what,
+                       bool movable = false) {
+  const bool host = !movable && token_table_on_host(d, table, L.model()->opt.embed);
   try {
     if (L.packable(table)) e.blk = host ? L.pack_host(table) : L.pack(table);
     else e.table = host ? L.mat_host(table) : L.mat(table);
@@ -2519,6 +2524,37 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
   // Identify drafter blocks up front so Pass 1 binds all target, vision, and DV blocks first.
   // That establishes target precision and remaining GPU VRAM before Pass 2 stream-quantizes drafter weights.
   const std::vector<char> is_draft = drafter_blocks(d).draft;
+  const bool movable_weights = !m->opt.layer_residency.empty();
+  auto move_layers = movable_weights ? weight_layers(d, is_draft) : std::vector<WeightLayer>{};
+  std::vector<int> move_layer(size_t(d.n_blocks), -1);
+  if (movable_weights) {
+    expect(move_layers.size() == m->opt.layer_residency.size(), "wrong exact weight layer count");
+    for (size_t l = 0; l < move_layers.size(); ++l) {
+      const auto& layer = move_layers[l];
+      expect(m->opt.layer_residency[l].dense_on_device || !layer.blocks.empty(), "no weights in this layer");
+      for (const int block : layer.blocks) move_layer[size_t(block)] = int(l);
+    }
+  }
+  auto keep = [&](int block) { if (block >= 0) move_layer.at(size_t(block)) = -1; };
+  for (int i = 0; movable_weights && i < d.n_blocks; ++i) {
+    const auto& b = d.blocks[i];
+    // These references execute inside another node, without a staging lease
+    // of their own. A layer containing one cannot be staged independently.
+    switch (b.kind) {
+      case FLYX_BLOCK_MOE: if (b.moe.has_mlp) keep(b.moe.mlp); break;
+      case FLYX_BLOCK_MTP: keep(b.mtp.embed); keep(b.mtp.head); break;
+      case FLYX_BLOCK_DFLASH2: keep(b.dflash2.embed); keep(b.dflash2.head); break;
+      case FLYX_BLOCK_DSPINE: keep(b.dspine.embed); keep(b.dspine.head); break;
+      case FLYX_BLOCK_DSPARK: keep(b.dspark.embed); keep(b.dspark.head); break;
+      case FLYX_BLOCK_EAGLE4: keep(b.eagle4.embed); break;
+      case FLYX_BLOCK_KV_SHARED_MTP: keep(b.kv_shared_mtp.embed); keep(b.kv_shared_mtp.head);
+        keep(b.kv_shared_mtp.target_head); break;
+      case FLYX_BLOCK_DV: keep(b.dv.embed); keep(b.dv.head); break;
+      case FLYX_BLOCK_DV_LAYER: keep(b.dv_layer.attn); keep(b.dv_layer.mlp); break;
+      case FLYX_BLOCK_HEAD: if (m->opt.kernels.head_fp8) keep(i); break;
+      default: break;
+    }
+  }
   auto ref = [&](int owner, int j, int kind, const char* what) {
     expect(j >= 0 && j < d.n_blocks && d.blocks[j].kind == kind,
            "block " + std::to_string(owner) + " names no " + what + " block");
@@ -2547,7 +2583,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
     const int kind = d.blocks[i].kind;
     if (is_draft[size_t(i)] || (kind != FLYX_BLOCK_EMBED && kind != FLYX_BLOCK_PER_LAYER_INPUT)) continue;
     const int w = kind == FLYX_BLOCK_EMBED ? d.blocks[i].embed.table : d.blocks[i].per_layer_input.table;
-    if (!token_table_on_host(d, w, m->opt.embed)) continue;
+    if ((movable_weights && kind == FLYX_BLOCK_EMBED) || !token_table_on_host(d, w, m->opt.embed)) continue;
     const auto* t = L.t(w);
     if (L.packable(w)) {
       const BlockLayout lo = blocks_layout(t->dtype);
@@ -2588,10 +2624,12 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
     }
   }
   const auto& streamed = offload.stream.blocks;
-  if (!streamed.empty() || offload.cold.pairs || offload.direct) m->offload = std::make_unique<OffloadRuntime>();
+  if (movable_weights || !streamed.empty() || offload.cold.pairs || offload.direct)
+    m->offload = std::make_unique<OffloadRuntime>();
   bool experts_reordered = false;  // mapped experts copied in the order of a profile (expert_load_order)
 #ifdef _WIN32
-  if (offload.direct && m->opt.expert_load_order && m->opt.expert_adapt && m->opt.expert_profile != "0") {
+  if (!movable_weights && offload.direct && m->opt.expert_load_order && m->opt.expert_adapt &&
+      m->opt.expert_profile != "0") {
     experts_reordered = true;
     // Match the binder's target-then-drafter order for the profile fingerprint and page-score ties.
     for (bool draft : {false, true})
@@ -2603,9 +2641,10 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
   }
 #endif
   std::unique_ptr<WeightLoader> streaming;
-  if (!streamed.empty()) {
-    m->offload->init_layers(size_t(d.n_blocks), offload.bounce_layers);
-    streaming = std::make_unique<WeightLoader>(m,d);
+  if (movable_weights || !streamed.empty()) {
+    auto& ring = m->offload->init_layers(size_t(d.n_blocks), !movable_weights && offload.bounce_layers);
+    ring.set_weight_layers(move_layers);
+    streaming = std::make_unique<WeightLoader>(m, d);
   }
   AdapterCarve carve;
   for (int i = 0; i < d.n_blocks; ++i) {
@@ -2623,8 +2662,15 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
       in[0] = b.head.hidden, out[0] = b.head.vocab;
       pieces = block_adapters(L, &b.head.lora, 1, in, out);
     }
+    // The loader carves all adapters into shared allocations, including ones
+    // used by another layer. A layer cannot release a slice independently.
+    if (!pieces.empty()) keep(i);
     for (const auto& p : pieces) carve.size(p);
   }
+  for (size_t l = 0; l < move_layers.size(); ++l)
+    if (!m->opt.layer_residency[l].dense_on_device)
+      for (const int block : move_layers[l].blocks)
+        expect(move_layer[size_t(block)] >= 0, "layer has weights used outside a staging lease");
   if (carve.left) carve.next = m->alloc<bf16>(carve.left);
 
   std::vector<int> host_ple;                            // PLE blocks whose table stays off the GPU
@@ -2639,25 +2685,28 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
   if (L.reads_file() && !experts_reordered)
     for (int i = 0; i < d.n_blocks; ++i)
       if (!is_draft[size_t(i)] && d.blocks[i].kind == FLYX_BLOCK_MOE)
-        moe_ahead(streaming && streamed[size_t(i)] ? *streaming : L, d.blocks[i].moe, offload);
+        moe_ahead(move_layer[size_t(i)] >= 0 ? *streaming : L, d.blocks[i].moe, offload);
   // Pass 1: target, DV, and vision blocks.
   for (int i = 0; i < d.n_blocks; ++i) {
     if (is_draft[size_t(i)]) continue;
     const flyx_block& b = d.blocks[i];
-    const bool archive = streaming && streamed[size_t(i)];
-    WeightLoader& layers = archive ? *streaming : L;
-    m->packing = !archive;
+    const bool archive = !streamed.empty() && streamed[size_t(i)];
+    const int movable = move_layer[size_t(i)];
+    WeightLoader& layers = archive || movable >= 0 ? *streaming : L;
+    m->packing = !archive && movable < 0;
     switch (b.kind) {
       case FLYX_BLOCK_EMBED: {
         EmbedBlock e;
         e.hidden = b.embed.hidden;
         e.vocab = b.embed.vocab;
         e.has_norm = b.embed.has_norm != 0;
-        if (e.has_norm) e.norm = norm(L, b.embed.norm);
+        if (e.has_norm) e.norm = norm(layers, b.embed.norm);
         if (b.embed.scale > 0.f) e.scale = b.embed.scale;
         expect(e.scale == 1.f || !e.has_norm, "an embedding scaled and normed");
         const uint64_t pinned_before = m->pinned_bytes;
-        place_token_table(L, d, b.embed.table, e, "the embedding");
+        // A direct drafter reference keeps its embedding on the device in
+        // the movable layout. Its allowed placement still has to be exact.
+        place_token_table(layers, d, b.embed.table, e, "the embedding", movable_weights);
         unplanned_pins += m->pinned_bytes - pinned_before;
         put_block(m, i, std::move(e));
         break;
@@ -2715,12 +2764,12 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
         expect(h.hidden == m->hidden || drafters_own, "head hidden width does not match model hidden width");
         h.vocab = b.head.vocab_out > 0 ? b.head.vocab_out : b.head.vocab;
         h.softcap = b.head.softcap;
-        h.norm = head_norm(L, b.head.norm);
-        if (L.packable(b.head.w)) {
-          h.wb = L.pack(b.head.w);  // a tied head: the embedding's blocks
+        h.norm = head_norm(layers, b.head.norm);
+        if (layers.packable(b.head.w)) {
+          h.wb = layers.pack(b.head.w);  // a tied head: the embedding's blocks
           h.wb.rows = h.vocab;      // truncate padded output rows to vocab_out
         } else {
-          h.w = L.mat(b.head.w);
+          h.w = layers.mat(b.head.w);
         }
         const int in = b.head.hidden, out = b.head.vocab;  // its adapter's b: every row of w's
         h.lora = block_lora(L, &b.head.lora, 1, &in, &out, carve);
@@ -2755,9 +2804,9 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
         put_block(m, i, std::move(p));
         break;
       }
-      case FLYX_BLOCK_REL_ATTN: put_block(m, i, rel_attn(L, b.rel_attn, sm, carve)); break;
+      case FLYX_BLOCK_REL_ATTN: put_block(m, i, rel_attn(layers, b.rel_attn, sm, carve)); break;
       case FLYX_BLOCK_MOE:
-        put_block(m, i, moe(L, b.moe, sm, offload, carve, d));
+        put_block(m, i, moe(layers, b.moe, sm, offload, carve, d));
         break;
       case FLYX_BLOCK_DV: {
         const int e = ref(i, b.dv.embed, FLYX_BLOCK_EMBED, "embedding");
@@ -2781,6 +2830,11 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
     if (archive) {
       streaming->finish_stream_block();
       m->offload->layers()->archive(m, i);
+    }
+    if (movable >= 0) {
+      const bool resident = m->opt.layer_residency[size_t(movable)].dense_on_device != 0;
+      streaming->finish_stream_block(true, !resident);
+      m->offload->layers()->bind_movable(m, i, resident);
     }
     L.trim_read();
     if (streaming) streaming->trim_read();
@@ -3179,6 +3233,26 @@ int resolve_vision_device(const flyx_model_desc& desc, const BackendOptions& opt
 
 // The options an estimate prices: the open's, resolved as open_model resolves them (draft weights, the residency caps,
 // the core's CPU ledger, the NVFP4 decode and the cold-expert path).  -1 (with the error set) where they do not parse.
+bool read_weight_residency_options(const flyx_open_layout_options* exact, BackendOptions* out) {
+  if (!exact) return true;
+  if (exact->n_layer_residency) {
+    if (!exact->layer_residency || exact->n_layer_residency < 2 || exact->n_layer_gpu_experts) return false;
+    const auto* first = exact->layer_residency;
+    const auto* end = first + exact->n_layer_residency;
+    if (first->resident_experts || end[-1].resident_experts) return false;
+    for (auto* layer = first; layer != end; ++layer) {
+      if ((layer->dense_on_device != 0 && layer->dense_on_device != 1) || layer->resident_experts < 0) return false;
+      if (layer != first && layer != end - 1) out->layer_gpu_experts.push_back(layer->resident_experts);
+    }
+    out->layer_residency.assign(first, end);
+    out->gpu_layers = INT_MAX;
+  } else if (exact->n_layer_gpu_experts) {
+    if (!exact->layer_gpu_experts) return false;
+    out->layer_gpu_experts.assign(exact->layer_gpu_experts, exact->layer_gpu_experts + exact->n_layer_gpu_experts);
+  }
+  return true;
+}
+
 static int estimate_options(const flyx_model_desc& desc, const flyx_open_options* opts, BackendOptions* out,
                             size_t held_pinned = 0, uint64_t free_vram = 0,
                             const flyx_open_layout_options* exact = nullptr) {
@@ -3198,10 +3272,7 @@ static int estimate_options(const flyx_model_desc& desc, const flyx_open_options
   std::string err;
   if (!resolve_options(opts ? opts->options : nullptr, &bo, &err)) return -1;
   if (!apply_weight_caps(opts, &bo)) return fail("GPU residency cap exceeds INT_MAX");
-  if (exact && exact->n_layer_gpu_experts) {
-    if (!exact->layer_gpu_experts) return fail("missing exact layer expert counts");
-    bo.layer_gpu_experts.assign(exact->layer_gpu_experts, exact->layer_gpu_experts + exact->n_layer_gpu_experts);
-  }
+  if (!read_weight_residency_options(exact, &bo)) return fail("invalid exact layer residency");
   if (opts) {  // the core's CPU ledger (ABI 65), as open_model takes it: the rates' machine key and threads
     bo.cpu_cap = opts->cpu_cap;
     bo.cpu_brand = opts->cpu_brand ? opts->cpu_brand : "";
@@ -3222,6 +3293,9 @@ static int estimate_load_impl(const flyx_model_desc* desc, const flyx_open_optio
   if (!desc || !out) return -1;
   *out = {};
   if (dense) *dense = {};
+  // The scalar estimate accounts for the shared weight arena. The exact
+  // movable representation has separately owned allocations and staging.
+  if (exact && exact->n_layer_residency) return fail("movable layer layouts require bound weight measurements");
   if (opts && opts->verbose) set_commit_room_verbose(true);
   BackendOptions bo{};
   const size_t held_pinned = open_models_pinned();

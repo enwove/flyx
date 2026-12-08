@@ -5,6 +5,13 @@
 
 namespace flyx::cuda {
 
+// Describes staged nodes independently of model architecture or execution width.
+struct WeightLayer {
+  flyx_weight_kind kind;
+  std::vector<int> blocks;
+};
+std::vector<WeightLayer> weight_layers(const flyx_model_desc& desc, std::span<const char> draft);
+
 // A target attention or GDN mixer starts a dense layer. Its MLP and preceding HC mixes use the same residency policy.
 // Companions can refer to their internal blocks directly, so those blocks always stay resident.  Names no block where
 // layer streaming does not take the description (stream_refusal(desc), load_layout.h), whatever `resident` asks.
@@ -17,6 +24,14 @@ struct StreamEstimate {
 StreamEstimate estimate_stream(const flyx_model_desc& d, const std::vector<char>& draft, const BackendOptions& options);
 
 struct LayerRing {
+  struct FreeDevice { void operator()(uint8_t* p) const noexcept { if (p) cudaFree(p); } };
+  struct FreeHost { void operator()(uint8_t* p) const noexcept { if (p) cudaFreeHost(p); } };
+  using DeviceBuffer = std::unique_ptr<uint8_t, FreeDevice>;
+  using HostBuffer = std::unique_ptr<uint8_t, FreeHost>;
+  struct Plane {
+    void* loaded;
+    size_t offset, bytes;
+  };
   struct Image {
     uint8_t* host = nullptr;
     std::vector<uint8_t> pageable;
@@ -24,20 +39,51 @@ struct LayerRing {
     int slot = 0;
     CudaEvent sample_start, sample_end;
     bool sample_pending = false, sample_round = false;
-    std::vector<std::function<void(uint8_t*)>> fixups;  // released once both slot addresses are known
+    std::vector<std::function<void(uint8_t*)>> fixups;
+    std::vector<Plane> planes;
+    DeviceBuffer device;
+    HostBuffer pinned;
+    bool movable = false;
+  };
+  struct Move {
+    struct Change {
+      int block;
+      flyx_weight_kind kind;
+      DeviceBuffer device;
+      HostBuffer host;
+    };
+    std::vector<Change> changes;
+    std::vector<int> slots;
+    size_t host_bytes = 0;
+    std::array<size_t, 2> capacities{};
+    std::array<DeviceBuffer, 2> buffers;
+    std::unique_ptr<StagingRing<2>> ring;
   };
   LayerRing(size_t blocks, bool bounce, OffloadStats& stats) : images(blocks), bounce_(bounce), stats_(stats) {}
   void finish_samples();
   bool wraps_node(size_t i) const { return images.at(i).host != nullptr; }
+  bool active() const { return ring_ != nullptr; }
+  bool movable(size_t i) const { return images.at(i).movable; }
   StagingRing<2>::Lease lease_node(int block, bool round, cudaStream_t compute);
   void archive(flyx_bmodel* m, int block);
   void allocate(flyx_bmodel* m);
+  void bind_movable(flyx_bmodel* m, int block, bool resident);
+  Move prepare_move(flyx_bmodel* m, std::span<const WeightLayer> layers,
+                    std::span<const flyx_layer_residency> target);
+  void copy_move(Move& move, flyx_layer_residency_cost& cost);
+  void publish_move(flyx_bmodel* m, Move& move) noexcept;
+  void measure_move(flyx_bmodel* m, const WeightLayer& layer, flyx_layer_residency_cost& cost) const;
+  void set_weight_layers(std::vector<WeightLayer> layers) { weight_layers_ = std::move(layers); }
+  const std::vector<WeightLayer>& weight_layers() const { return weight_layers_; }
 
  private:
+  void describe(flyx_bmodel* m, int block, bool whole);
   std::vector<Image> images;
+  std::vector<WeightLayer> weight_layers_;
   bool bounce_;
   std::array<size_t, 2> capacities{};
-  StagingRing<2> ring_;
+  std::array<DeviceBuffer, 2> buffers_;
+  std::unique_ptr<StagingRing<2>> ring_;
   std::mutex stats_mutex_;
   size_t next = 0, total = 0;
   OffloadStats& stats_;

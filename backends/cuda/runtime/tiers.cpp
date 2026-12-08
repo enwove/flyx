@@ -639,6 +639,14 @@ void relocate_expert_page(DevicePieces& pieces, size_t page, bool to_device, Len
   commit_expert_page(v, pieces, page, fresh, to_device, lent);
 }
 
+void copy_prepared_expert_page(const DevicePieces& source, size_t index, DevicePieces& destination, bool to_device) {
+  const size_t bytes = vmm_granularity();
+  copy_page_bytes(reinterpret_cast<void*>(destination.va), reinterpret_cast<const void*>(source.va + index * bytes),
+                  bytes, nullptr);
+  if (const cudaError_t copied = copies_done(); copied != cudaSuccess)
+    copy_refused("copying a prepared expert page", copied, to_device);
+}
+
 int ExpertRelocationStaging::clear() {
   if (!address) return CUDA_SUCCESS;
   const Vmm& v = vmm();

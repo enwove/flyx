@@ -20,6 +20,7 @@
 #include "backends/cuda/runtime/window_ring.h"
 #include "backends/cuda/runtime/offload/split_round.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
+#include "backends/cuda/runtime/offload/layer_ring.h"
 #include "ops/vision/ref.h"
 
 namespace flyx::cuda {
@@ -495,6 +496,9 @@ void check_idle(flyx_seq* s, bool recover = false) {
 
 int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* sample) {
   if (!s) return no_sequence("prefill_ex");
+  std::shared_lock residency(s->m->residency_mu);
+  if (s->m->residency_failed) return fail("prefill: unusable weight residency");
+  s->m->residency_barrier.store(nullptr);
   if (!in || !in->tokens) return fail("prefill_ex: missing tokens");
   const int32_t n = in->n;
   const int sample_last = sample != nullptr;
@@ -720,12 +724,22 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
 
 int request_boundary(flyx_seq* s, int32_t begin) {
   if (!s) return begin == 2 ? 1 : 0;
+  std::unique_lock residency(s->m->residency_mu, std::defer_lock);
+  const bool exact = !s->m->opt.layer_residency.empty();
+  if (exact) residency.lock();
   if (begin == 2) {  // the sole open request's prefill quiescence barrier (ABI 75): it moves and bills nothing itself
+    if (exact) {
+      if (s->m->open_requests != 1 || !s->residency_request_open || s->m->residency_failed) return 1;
+      s->m->residency_barrier.store(s);
+      return 0;
+    }
     if (!s->m->offload) return 1;  // no barrier: nothing here moves residency
     return guarded([&] { return s->m->offload->request_boundary(2, s->st) ? 0 : 1; });
   }
   if (!s->qsa_layers.empty()) guarded([&] { return s->qsa_collect(), 0; });  // the last request's reuse distances
   return guarded([&] {
+    if (exact && (begin != 0) == s->residency_request_open)
+      return fail("request_boundary: duplicate request begin or end");
     if (begin && s->m->opt.bus_bill) {
       const auto* o = s->m->offload.get();
       const uint32_t path = !o ? 0 : o->maps_experts() ? (o->hybrid() ? 2 : 1) : o->experts() ? 3 : 0;
@@ -738,6 +752,12 @@ int request_boundary(flyx_seq* s, int32_t begin) {
       s->bus_bill->mark(s);
     }
     if (s->m->offload) s->m->offload->request_boundary(begin != 0 ? 1 : 0, s->st);
+    if (exact) {
+      s->m->residency_barrier.store(nullptr);
+      s->residency_request_open = begin != 0;
+      if (begin) ++s->m->open_requests;
+      else if (s->m->open_requests) --s->m->open_requests;
+    }
     if (s->bus_bill) s->bus_bill->charge(s, FLYX_BUS_MAINTENANCE);
     if (!begin && s->bus_bill) {
       s->bus_bill->publish(s->m->verbose);
@@ -2105,9 +2125,45 @@ static int validate_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
 // than one valid round has already been submitted. Do not recheck the latch mid-batch.
 // take_cold: a failure of the sequence's earlier rounds' cold experts fails this launch.  A batch's members leave it
 // to read (launch_batch checked each before the first went out), which reports it after the rounds it belongs to.
+static void retire_batch_graphs(flyx_bmodel& m) {
+  if (!m.batch) return;
+  auto& b = *m.batch;
+  std::lock_guard lock(b.mu);
+  if (b.residency_version == m.dense_residency_version) return;
+  const auto started = std::chrono::steady_clock::now();
+  const bool retired = !b.graphs.empty();
+  bool synced = true;  // the residency writer drained the device before changing the version
+  for (auto it = b.graphs.begin(); it != b.graphs.end();) it = drop_batch_graph(b, it, &synced);
+  b.hits.clear();
+  b.residency_version = m.dense_residency_version;
+  b.graphs_ok = true;
+  if (retired)
+    m.graph_capture_ns.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                             std::chrono::steady_clock::now() - started).count()),
+                                std::memory_order_relaxed);
+}
+
 static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, bool take_cold = true) {
   s->snap_pos = -1;  // rounds write the round slots
   return guarded([&] {
+    if (s->graph_residency_version != s->m->dense_residency_version) {
+      retire_batch_graphs(*s->m);
+      const auto started = std::chrono::steady_clock::now();
+      const bool retired = !s->graph.empty();
+      for (auto it = s->graph.begin(); it != s->graph.end();) {
+        if (it->second.exec) CK(cudaGraphExecDestroy(it->second.exec));
+        s->graph_held -= it->second.bytes;
+        it = s->graph.erase(it);
+      }
+      s->graph_residency_version = s->m->dense_residency_version;
+      s->graph_retry = 0;
+      s->graphs = s->m->opt.graphs;
+      s->stop_graph_failed = false;
+      if (retired)
+        s->m->graph_capture_ns.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                     std::chrono::steady_clock::now() - started).count()),
+                                        std::memory_order_relaxed);
+    }
     if (s->m->offload) {
       if (take_cold) s->m->offload->take_cold_error(s);
       // A prompt end's expert moves, after its first token went out and before the rounds they pay for (no page lock
@@ -2188,6 +2244,10 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
       } else {
         s->graphs = false;
       }
+      s->m->graph_captures.fetch_add(1, std::memory_order_relaxed);
+      s->m->graph_capture_ns.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                   std::chrono::steady_clock::now() - capture_start).count()),
+                                      std::memory_order_relaxed);
     }
     if (it == s->graph.end() && !page_exact && s->graphs && s->m->allows_graphs() && s->seq_no >= s->graph_retry) {
       cudaGraphExec_t exec = nullptr;
@@ -2301,6 +2361,10 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
 }
 
 int launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
+  if (!s) return no_sequence("launch");
+  std::shared_lock residency(s->m->residency_mu);
+  if (s->m->residency_failed) return fail("launch: unusable weight residency");
+  s->m->residency_barrier.store(nullptr);
   if (const int rc = validate_round(p, s, g)) return rc;
   return submit_round(p, s, g);
 }
@@ -2358,6 +2422,9 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
   }
   if (n == 1) return launch(plans[0], seqs[0], gens[0]);
   flyx_bmodel* m = seqs[0]->m;
+  std::shared_lock residency(m->residency_mu);
+  if (m->residency_failed) return fail("launch_batch: unusable weight residency");
+  m->residency_barrier.store(nullptr);
   auto validate = [&](int i) {
     if (plans[i]->phase != FLYX_PHASE_ROUND || seqs[i]->m != m)
       return fail("launch_batch: round plans of the sequences' model");
@@ -2372,7 +2439,8 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
   // Offloaded models submit on each sequence's stream so every round uses its host or copy dependencies, and
   // run_batch's row-by-row blocks have no QSA indexer (nor its cache of a K/V in host memory), MoE or PLE: such
   // models' rounds run one after the other, as do those of a block batch_takes refuses.
-  if (!m->batch || m->need.max_bank > 0 || m->need.hc_streams > 0 || m->dspark_block >= 0 || m->need.index_proj > 0 ||
+  if (!m->batch || (m->offload && !m->offload->allows_batched_rounds()) ||
+      m->need.max_bank > 0 || m->need.hc_streams > 0 || m->dspark_block >= 0 || m->need.index_proj > 0 ||
       m->need.index_group || m->need.moe_experts > 0 || m->need.ple_embed > 0 || !batch_takes(plans[0]))
     return launch_serial_batch(
         n, validate, [&](int i) { return submit_round(plans[i], seqs[i], gens[i], false); },
@@ -2398,6 +2466,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     any_qsa = any_qsa || !seqs[ord[i]]->qsa_layers.empty();
   }
   return guarded([&] {
+    if (m->dense_residency_version) retire_batch_graphs(*m);
     // Lock order: the expert page lock, then prefill_mu before B.mu (make_graph_room acquires B.mu while launch() may
     // hold prefill_mu).
     auto reads = m->offload ? m->offload->expert_reads() : std::shared_lock<std::shared_mutex>();
@@ -2473,6 +2542,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       if (B.hits.size() >= BatchRounds::kMaxHitEntries && B.hits.find(key) == B.hits.end()) B.hits.clear();
       const uint32_t seen = ++B.hits[key];
       if (seen >= BatchRounds::kGraphWarmHits) {
+        const auto started = std::chrono::steady_clock::now();
         B.hits.erase(key);
         ++B.captured;
         Captured c;
@@ -2517,6 +2587,10 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
           B.graphs_ok = false;                              // canvas pass: the next capture with it inline
           if (m->verbose) std::fprintf(stderr, "flyx-cuda: batch graph capture failed, running batches eagerly\n");
         }
+        m->graph_captures.fetch_add(1, std::memory_order_relaxed);
+        m->graph_capture_ns.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                  std::chrono::steady_clock::now() - started).count()),
+                                     std::memory_order_relaxed);
       }
     }
     if (it != B.graphs.end()) {
@@ -3219,16 +3293,21 @@ int replay_head(flyx_plan* p, flyx_seq* s, const flyx_gen_params* sample) {
     if (s->ple_failed.load(std::memory_order_acquire)) return 0;
     return s->head_pos > 0 ? s->head_pos : 0;
   }
+  std::shared_lock residency(s->m->residency_mu);
+  if (s->m->residency_failed) return fail("replay_head: unusable weight residency");
+  s->m->residency_barrier.store(nullptr);
   if (!p || p->phase != FLYX_PHASE_PREFILL) return fail("replay_head: not a prefill plan");
   return guarded([&] {
     check_idle(s);
     if (s->head_pos <= 0 || s->head_pos != s->position || !s->head_h) return 1;
     if (!flyx_room(s->position, s->max_ctx)) return fail("context is full");
     const HeadBlock* hb = nullptr;
+    int head_block = -1;
     for (size_t i = 0; i < p->nodes.size(); ++i) {
       if (p->nodes[i].kind == FLYX_NODE_RUN && p->nodes[i].arg0 && p->block[i]) {
         if (const auto* h = std::get_if<HeadBlock>(p->block[i])) {
           hb = h;
+          head_block = p->nodes[i].block;
           break;
         }
       }
@@ -3239,7 +3318,15 @@ int replay_head(flyx_plan* p, flyx_seq* s, const flyx_gen_params* sample) {
     RowView rv = rows_of(s, nullptr);
     CK(cudaMemcpyAsync(rv.b.h, s->head_h, size_t(hb->hidden) * sizeof(float), cudaMemcpyDeviceToDevice, s->st));
     const int V = hb->vocab;
-    head_gemm(*hb, rv, 1, certified(s, sample), s->cert, s->m->opt.kernels);
+    auto project = [&] { head_gemm(*hb, rv, 1, certified(s, sample), s->cert, s->m->opt.kernels); };
+    if (s->m->offload && s->m->offload->wraps_node(size_t(head_block))) {
+      auto lease = s->m->offload->lease_node(head_block, false, s->st);
+      lease.wait();
+      project();
+      lease.release();
+    } else {
+      project();
+    }
     if (hb->softcap > 0.f) softcap_rows(rv.logits, V, V, 1, hb->softcap, s->st);
     if (penalized(sample)) penalize_rows(rv.logits, V, V, 1, s->G, s->reply, nullptr, s->st, nullptr);
     choose_rows(rv.logits, V, V, 1, s->P, 0, s->G, s->mask, s->cz, s->ci, s->argv, s->argi, rv.b.choice, s->st,

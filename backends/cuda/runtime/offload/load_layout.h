@@ -79,6 +79,7 @@ struct LoadLayout {
   ColdShape cold;
   std::vector<char> experts;
   std::vector<int> hot; // resident slots of each physical expert projection
+  std::vector<char> movable_experts;  // also map fully resident projections so they can be evicted later
   std::vector<size_t> layer_max_stride;  // widest expert plane stride (bytes/expert) of each projection's MoE layer
   std::vector<ExpertGroup> groups;  // the mapped path's, split by mapped_cold_split
   std::vector<int> placement_blocks;  // a placed layer's first MoE block (a program can visit its weights again)

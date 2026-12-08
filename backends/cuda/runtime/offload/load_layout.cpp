@@ -442,7 +442,11 @@ static LoadLayout make_plan(const flyx_model_desc& d, const BackendOptions& o) {
   const bool any_cold = std::any_of(d.blocks, d.blocks + d.n_blocks, [&](const flyx_block& b) {
     return b.kind == FLYX_BLOCK_MOE && requested_hot(b.moe) < b.moe.n_experts && cold_refusal(b.moe).empty();
   });
-  const bool mapped = any_cold && o.expert_direct && expert_pages_supported();
+  const bool movable = !o.layer_residency.empty();
+  const bool has_experts = std::any_of(d.blocks, d.blocks + d.n_blocks, [](const flyx_block& b) {
+    return b.kind == FLYX_BLOCK_MOE;
+  });
+  const bool mapped = (any_cold || (movable && has_experts)) && o.expert_direct && expert_pages_supported();
   if (exact && any_cold && o.expert_direct && !mapped)
     throw std::runtime_error("exact expert split requires mapped expert pages");
   for (int i = 0; i < d.n_blocks; ++i) {
@@ -484,6 +488,7 @@ static LoadLayout make_plan(const flyx_model_desc& d, const BackendOptions& o) {
     link(f.down, first(f));
   }
   plan.hot.assign(size_t(d.n_weights), o.gpu_experts);
+  plan.movable_experts.assign(size_t(d.n_weights), 0);
   std::set<int> seen;
   std::map<std::pair<int, int>, std::vector<const flyx_moe_block*>> groups;
   for (int i = 0; i < d.n_blocks; ++i) {
@@ -496,7 +501,10 @@ static LoadLayout make_plan(const flyx_model_desc& d, const BackendOptions& o) {
         throw std::runtime_error("exact expert split is unavailable for this layer: " + cold_refusal(f));
       if (hot < f.n_experts && (!own(f) || (!mapped && !cpu_computes_experts(d, f))))
         throw std::runtime_error("exact expert split is unavailable for this layer");
-      for (int w : projections(f)) plan.hot[w] = hot;
+      for (int w : projections(f)) {
+        plan.hot[w] = hot;
+        plan.movable_experts[w] = movable && mapped && requested[w] >= 0 && own(f) && cold_refusal(f).empty();
+      }
       continue;
     }
     // Every expert stays on the device: on every path where none takes the layer (cold_refusal: mapped pages
@@ -570,13 +578,34 @@ static LoadLayout make_plan(const flyx_model_desc& d, const BackendOptions& o) {
     for (const auto& bound : bounds)
       for (const int w : bound.weights)
         plan.layer_max_stride[size_t(w)] = std::max(plan.layer_max_stride[size_t(w)], max_stride);
+    const bool can_move = plan.movable_experts[first(f)];
     if (plan.hot[first(f)] < f.n_experts) {
-      if (exact && mapped && !exact_mapped_expert_count(e, size_t(plan.hot[first(f)]), max_stride, vmm_granularity()))
+      if (exact && mapped && !can_move &&
+          !exact_mapped_expert_count(e, size_t(plan.hot[first(f)]), max_stride, vmm_granularity()))
         throw std::runtime_error("exact expert split is not aligned to the mapped page granularity");
       if (mapped)
         plan.direct = true;
       else
         plan.cold.include(f.hidden, f.inter, f.top_k);
+    }
+    if (can_move) {
+      plan.direct = true;
+      const size_t page = vmm_granularity();
+      const size_t requested = size_t(plan.hot[first(f)]);
+      size_t complete = e;
+      for (const auto& bound : bounds)
+        for (const size_t bytes : {bound.layout.payload_bytes(), bound.layout.scale_bytes(), bound.layout.e8_bytes(),
+                                   bound.layout.expert_scales * sizeof(float)}) {
+          const size_t stride = bytes / e;
+          if (!stride || (bytes < page && max_stride >= (page + e - 1) / e)) continue;
+          const size_t pages = mapped_plane_device_pages((bytes + page - 1) / page, stride, e, requested, page);
+          complete = std::min(complete, size_mul(pages, page) / stride);
+        }
+      // Each prefix needs all pages intersecting it. If every plane's
+      // minimum such prefix also covers the next slot, that slot cannot be
+      // kept cold at the driver's allocation granularity.
+      if (complete != requested)
+        throw std::runtime_error("exact expert count cannot be represented by mapped pages");
     }
     for (const auto& bound : bounds) {
       const int w = bound.weights.front();
@@ -595,13 +624,14 @@ static LoadLayout make_plan(const flyx_model_desc& d, const BackendOptions& o) {
       const auto& src = weight(w);
       const auto& layout = bound.layout;
       const size_t hot = std::min(e, size_t(plan.hot[w]));
-      if (plan.direct && hot < e) {
+      if (plan.direct && (hot < e || plan.movable_experts[w])) {
         const size_t granule = vmm_granularity();
         plan.largest_plane = std::max(plan.largest_plane, layout.payload_bytes());
-        const size_t slots = mapped_layer_resident_slots(plan.layer_max_stride[size_t(w)], e, hot, granule);
+        const size_t slots = can_move ? hot : mapped_layer_resident_slots(plan.layer_max_stride[size_t(w)], e, hot, granule);
         for (size_t bytes : {layout.payload_bytes(), layout.scale_bytes(), layout.e8_bytes(),
                              layout.expert_scales * sizeof(float)}) {
-          if (bytes < granule && hot) {
+          if (bytes < granule &&
+              (plan.movable_experts[w] ? max_stride >= (granule + e - 1) / e : hot != 0)) {
             plan.resident_expert_bytes = size_add(plan.resident_expert_bytes, bytes);
             continue;
           }

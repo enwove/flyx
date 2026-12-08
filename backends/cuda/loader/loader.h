@@ -104,7 +104,7 @@ class WeightLoader {
   // Wait for any in-flight asynchronous packed-weight copies and release the staging buffers and worker pool; the
   // weights read since the last trim_read leave the working set, and finish waits for every trim.
   void finish();
-  void finish_stream_block();
+  void finish_stream_block(bool private_vectors = false, bool wait = true);
   // The file pages of the weights asked for (t) since the last call leave this process's working set
   // (MappedPageTrimmer: on a thread of its own, while the load reads on).  bind calls it once a block is bound, when
   // the copies have read them: a weight two blocks share is uploaded once (mats_, packs_, lins_, experts_), and one

@@ -602,31 +602,43 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
     // (a skipped node reads none of what this one would leave for it)
     const bool next_is_run = i + 1 < end && ps.p->nodes[i + 1].kind == FLYX_NODE_RUN &&
                              ps.p->block[i + 1] != nullptr && !skipped(i + 1);
+    const bool next_streamed =
+        next_is_run && s->m->offload && s->m->offload->wraps_node(size_t(ps.p->nodes[i + 1].block));
     cur.next_block = next_is_run ? ps.p->block[i + 1] : nullptr;
     cur.next_fused = next_is_run && ps.p->impl[i + 1] != &kGeneric;
-    cur.next_moe = (next_is_run && std::holds_alternative<MoeBlock>(*ps.p->block[i + 1]))
+    cur.next_moe = (next_is_run && !next_streamed && std::holds_alternative<MoeBlock>(*ps.p->block[i + 1]))
                        ? &std::get<MoeBlock>(*ps.p->block[i + 1])
                        : nullptr;
-    cur.next_attn = (next_is_run && std::holds_alternative<RelAttnBlock>(*ps.p->block[i + 1]))
+    cur.next_attn = (next_is_run && !next_streamed && std::holds_alternative<RelAttnBlock>(*ps.p->block[i + 1]))
                         ? &std::get<RelAttnBlock>(*ps.p->block[i + 1])
                         : nullptr;
     // The attention whose norm this node's producers may compute (moe_down's NextNorm): a resident one alone, as a
     // streamed attention's weights are its own node's lease (LayerRing::archive), whatever of them the ring takes.
-    const bool next_streamed =
-        next_is_run && s->m->offload && s->m->offload->wraps_node(size_t(ps.p->nodes[i + 1].block));
     cur.next_fused_attn = (next_is_run && !next_streamed && ps.p->impl[i + 1] != &kGeneric &&
                            std::holds_alternative<AttnBlock>(*ps.p->block[i + 1]))
                               ? &std::get<AttnBlock>(*ps.p->block[i + 1])
                               : nullptr;
     if (s->m->offload && nd.kind == FLYX_NODE_RUN && s->m->offload->wraps_node(size_t(nd.block))) {
+      auto staged_node = [&] {
+        ps.p->impl[i]->fn(cur, nd, blk);
+        auto& pending = res_state.pending;
+        // The next node may fuse the pending convolution, by which time
+        // another stream is free to reuse this layer's staging slot.
+        if (pending.conv_w && cur.v.b.pending_post_conv_weights &&
+            pending.conv_w != cur.v.b.pending_post_conv_weights) {
+          CK(cudaMemcpyAsync(cur.v.b.pending_post_conv_weights, pending.conv_w,
+                             size_t(s->m->hidden) * pending.conv * sizeof(float), cudaMemcpyDeviceToDevice, cur.v.L.st));
+          pending.conv_w = cur.v.b.pending_post_conv_weights;
+        }
+      };
       if (cur.split) {
         cur.split->begin_layer(cur, nd.block);
-        ps.p->impl[i]->fn(cur, nd, blk);
+        staged_node();
         cur.split->end_layer(cur);
       } else {
         auto lease = s->m->offload->lease_node(nd.block, ps.round, cur.v.L.st);
         lease.wait();
-        ps.p->impl[i]->fn(cur, nd, blk);
+        staged_node();
         lease.release();
       }
     } else if (nd.kind == FLYX_NODE_DRAFT && ps.round && ps.p->adaptive() && ps.accept_width >= 0) {

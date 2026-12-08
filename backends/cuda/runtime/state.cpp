@@ -170,6 +170,8 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       ks({f->hidden, f->inter, f->lora.rank});
     } else if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
       has_rel_attn = true;
+      if (!m->opt.layer_residency.empty() && r->post_conv)
+        n.pending_post_conv_weights = std::max(n.pending_post_conv_weights, size_t(r->hidden) * r->conv);
       const int q_dim = r->nh * r->hd, kv_dim = r->nkv * r->hd;
       n.proj = std::max({n.proj, 2 * q_dim + r->nh * r->d_rel, kv_dim, r->nh});
       n.act = std::max({n.act, q_dim, kv_dim});
@@ -187,6 +189,8 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       lora_part(3, r->lora.rank, r->hidden, q_dim);
       ks({r->hidden, q_dim, 2 * r->hidden, r->loop_rank, r->lora.rank});
     } else if (const auto* e = std::get_if<MoeBlock>(&blk)) {
+      if (!m->opt.layer_residency.empty() && e->post_conv)
+        n.pending_post_conv_weights = std::max(n.pending_post_conv_weights, size_t(e->hidden) * e->conv);
       n.proj = std::max({n.proj, e->n_experts, 2 * e->shared_inter});
       n.act = std::max(n.act, e->shared_inter);
       if (e->shared_inter) {
@@ -482,6 +486,7 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
     b->post_raw = f(size_t(R) * H);
     if (!prefill) b->post_out = f(size_t(R) * H);
   }
+  if (!prefill && n.pending_post_conv_weights) b->pending_post_conv_weights = f(n.pending_post_conv_weights);
   if (n.moe_experts > 0) {
     b->moe_idx = static_cast<int*>(alloc(size_t(R) * n.moe_topk * sizeof(int)));
     if (n.lora_moe) b->lora_ids = static_cast<int*>(alloc(size_t(R) * n.moe_topk * sizeof(int)));
@@ -1955,6 +1960,7 @@ int seq_bytes(flyx_bmodel* m, int32_t max_ctx, uint64_t* out) {
 int memory(flyx_bmodel* m, flyx_memory_info* out) {
   *out = {};
   if (device_lost()) return fail_device_lost();  // an engine asks after a failure (FLYX_ERR_DEVICE)
+  std::shared_lock residency(m->residency_mu);
   out->weights = m->bytes;
   {
     std::lock_guard<std::mutex> lock(m->prefill_mu);

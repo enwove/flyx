@@ -89,7 +89,8 @@ extern "C" {
  *         and the head.  The blocks change their layout again.  A backend of any other ABI is refused
  *         (flyx_backend_abi_compatible): the core and its backends are built together, at one ABI, and none reads an
  *         older table. */
-#define FLYX_BACKEND_ABI_VERSION 92u
+/* ABI 93: exact whole-layer weight residency and directional move measurements. */
+#define FLYX_BACKEND_ABI_VERSION 93u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1508,6 +1509,11 @@ typedef struct {
   const flyx_file_reads* file_reads;
 } flyx_open_options;
 
+typedef struct {
+  int32_t dense_on_device;  /* 0: streamed from host, 1: resident */
+  int32_t resident_experts;
+} flyx_layer_residency;
+
 /* ABI 90 exact-load extension. The original open and estimate hooks keep
  * their existing argument sizes. Counts follow target layer order, with zero
  * for layers without routed experts. A zero count of entries uses scalar caps.
@@ -1523,6 +1529,11 @@ typedef struct {
   flyx_open_options open;
   const int32_t* layer_gpu_experts;
   uint32_t n_layer_gpu_experts;
+  /* ABI 93: if supplied, bind movable weights to this exact placement. Entries
+   * are embed, target layers as above, then head. Embed and head have zero
+   * experts. This replaces both scalar caps and layer_gpu_experts. */
+  const flyx_layer_residency* layer_residency;
+  uint32_t n_layer_residency;
 } flyx_open_layout_options;
 
 /* Transfer payload and reusable capacity for the dense layer stream. Both
@@ -1602,6 +1613,30 @@ typedef struct {
   uint32_t pages;
   double ms;
 } flyx_residency_cost;
+
+typedef enum {
+  FLYX_WEIGHT_DENSE_LAYER = 0,
+  FLYX_WEIGHT_EMBED = 1,
+  FLYX_WEIGHT_HEAD = 2,
+  FLYX_WEIGHT_ROUTED_EXPERT = 3,
+  FLYX_WEIGHT_KINDS = 4
+} flyx_weight_kind;
+
+typedef struct {
+  uint64_t bytes;
+  double ms;
+} flyx_weight_move;
+
+typedef struct {
+  flyx_weight_move to_host[FLYX_WEIGHT_KINDS], to_device[FLYX_WEIGHT_KINDS];
+  double ms;  /* wall time, including synchronization and publishing */
+} flyx_layer_residency_cost;
+
+typedef struct {
+  /* Indexed by flyx_weight_kind. Actual availability on this open model. */
+  uint8_t can_move_at_runtime[FLYX_WEIGHT_KINDS];
+  uint32_t layer_count;
+} flyx_residency_abilities;
 
 /* ABI 75 (see the version note): what a session's own state lets one prefill pass take
  * (seq_limits).  max_rows: the most rows a prefill / prefill_ex pass may take on the session, whatever rows its plan
@@ -2152,7 +2187,9 @@ typedef struct flyx_backend_api {
    * layer's experts (hot-expert ranking); returns non-zero when unknown or on error. NULL = unknown. */
   int (*router_hits)(flyx_bmodel* m, int32_t layer, uint64_t* out_distinct, uint64_t* out_rows,
                      uint64_t* per_expert, int32_t n_per_expert);
-  /* ABI 90: optional. Success quotes/binds the exact supplied split. */
+  /* ABI 90: optional. Success quotes/binds the exact supplied split.
+   * The estimated placement may be refused where the backend needs to
+   * inspect bound weight allocations (ABI 93 layer_residency). */
   int (*estimate_load_layout)(const flyx_model_desc* desc, const flyx_open_layout_options* opts,
                               uint64_t free_vram, uint64_t total_vram, flyx_load_estimate* out,
                               flyx_dense_stream_estimate* dense);
@@ -2167,6 +2204,18 @@ typedef struct flyx_backend_api {
                                              flyx_load_estimate* out, flyx_dense_stream_estimate* dense);
   int (*open_layout_with_pinned_room)(const flyx_model_desc* desc, const flyx_open_layout_options* opts,
                                     uint64_t free_pinned_ram_bytes, flyx_bmodel** out);
+  /* ABI 93: query with target NULL and an observed array of layer_count entries.
+   * With a target, count must equal the full ordered layer count and cost must
+   * be non-null. The model must be quiescent, as for request_boundary(2).
+   * Success publishes the exact target and the actual transfer cost.
+   * Refusal leaves every layer and all existing execution state as it was.
+   * For asynchronous graph recapture, plan_facts reports capture separately. */
+  int (*layer_residency)(flyx_bmodel* m, const flyx_layer_residency* target, uint32_t count,
+                        flyx_layer_residency* observed, flyx_layer_residency_cost* cost);
+  int (*residency_abilities)(flyx_bmodel* m, flyx_residency_abilities* out);
+  /* Startup probe: measure one real movable layer's transfer bytes and time
+   * in both directions using its bound representation, without publishing. */
+  int (*measure_layer_move)(flyx_bmodel* m, uint32_t layer, flyx_layer_residency_cost* cost);
 } flyx_backend_api;
 
 /* A backend of this ABI, its whole table: the core and its backends are built together, and a table of any other ABI

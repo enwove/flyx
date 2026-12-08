@@ -11,6 +11,7 @@
 #include <exception>
 
 #include "backends/cuda/loader/exact_bf16.h"
+#include "backends/cuda/runtime/offload/layer_ring.h"
 
 namespace flyx::cuda {
 
@@ -109,13 +110,19 @@ bool is_drafter_only_head(const flyx_bmodel* m, size_t idx) {
     if (j != idx && std::holds_alternative<HeadBlock>(m->blocks[j])) return true;
   return false;
 }
+
+bool movable_head(const flyx_bmodel* m, size_t idx) {
+  // A movable head keeps its canonical projection. The optional certified
+  // and lossless copies have different storage and independent trim hooks.
+  return !m->opt.layer_residency.empty() && m->offload && m->offload->layers()->movable(idx);
+}
 }  // namespace
 
 void make_head_fp8(flyx_bmodel* m) {
   auto& ko = m->opt.kernels;
   if (!ko.head_fp8 && !ko.head_cert) return;
   for (size_t bi = 0; bi < m->blocks.size(); ++bi) {
-    if (is_drafter_only_head(m, bi)) continue;
+    if (is_drafter_only_head(m, bi) || movable_head(m, bi)) continue;
     Block& b = m->blocks[bi];
     if (auto* h = std::get_if<HeadBlock>(&b); h && h->w && h->hidden % 32 == 0 && !h->w8) {
       if (h->lora) {  // its scores w's alone, which the adapter moves: the whole head
@@ -161,7 +168,7 @@ void make_head_fp8(flyx_bmodel* m) {
 void make_head_w12(flyx_bmodel* m) {
   if (!m->opt.kernels.head_w12) return;
   for (size_t bi = 0; bi < m->blocks.size(); ++bi) {
-    if (is_drafter_only_head(m, bi)) continue;
+    if (is_drafter_only_head(m, bi) || movable_head(m, bi)) continue;
     Block& b = m->blocks[bi];
     if (auto* h = std::get_if<HeadBlock>(&b); h && h->w && h->hidden % 64 == 0 && h->hidden < 65536 && !h->w12.hi) {
       const int N = h->vocab, K = h->hidden;
@@ -211,6 +218,7 @@ void make_head_w12(flyx_bmodel* m) {
 // Nothing that changes a result goes: head_fp8's copy, the user's choice, stays.
 uint64_t trim(flyx_bmodel* m, uint64_t bytes) {
   try {
+    std::unique_lock residency(m->residency_mu);
     CK(cudaDeviceSynchronize());
     const size_t before = m->bytes;
     auto heads = [&](const std::function<void(HeadBlock&)>& fn) {
@@ -467,12 +475,16 @@ void WeightLoader::parallel_rows(size_t n, const std::function<void(size_t, size
   pool_->run(n, fn);
 }
 
-void WeightLoader::finish_stream_block() {
-  if (staging_) CK(cudaStreamSynchronize(staging_->st));
+void WeightLoader::finish_stream_block(bool private_vectors, bool wait) {
+  if (wait && staging_) CK(cudaStreamSynchronize(staging_->st));
   // The next block gets private planes. Their immutable copies in host RAM may use the same device slot.
   lins_.clear();
   mats_.clear();
   packs_.clear();
+  if (private_vectors) {
+    vecs_.clear();
+    round_weights_.clear();
+  }
 }
 
 void WeightLoader::finish() {
@@ -848,7 +860,7 @@ WeightLoader::ExpertCopy WeightLoader::expert_copy(const std::vector<int>& ws, i
   const auto layout = expert_layout(weights_[w], m_->opt.packed_blocks);
   ExpertCopy c;
   c.all = size_t(v->shape[0]);
-  c.direct = size_t(hot) < c.all && mapped;
+  c.direct = mapped && (size_t(hot) < c.all || !m_->opt.layer_residency.empty());
   c.E = c.direct ? c.all : std::min(c.all, size_t(hot));
   c.N = size_t(v->shape[1]);
   c.K = size_t(v->shape[2]);

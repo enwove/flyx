@@ -897,6 +897,8 @@ if(TARGET flyx-cuda)
   # position and copy of the tiny model's session in host memory, the tokens of the driver's allocation.
   flyx_register_test(cuda_host_arena_hosted cuda_loader_test host-arena-hosted ${ASSETS}/tiny.flyx)
   set_tests_properties(cuda_host_arena_hosted PROPERTIES FIXTURES_REQUIRED assets)
+  flyx_register_test(cuda_whole_layer_moves cuda_loader_test whole-layer-moves ${ASSETS}/tiny.flyx)
+  set_tests_properties(cuda_whole_layer_moves PROPERTIES FIXTURES_REQUIRED assets)
   # The page-locked room is the smaller of DXGI's borrow and the machine's remaining commit: a session the commit room
   # cannot hold is short of it, so the load places a shorter context instead of reserving one the driver refuses.
   flyx_register_test(cuda_pinned_commit_bound cuda_loader_test pinned-commit)
