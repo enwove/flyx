@@ -1039,10 +1039,11 @@ if(TARGET flyx-cuda)
   set_target_properties(cuda_op_test PROPERTIES CUDA_ARCHITECTURES "${FLYX_CUDA_ARCHS}")
   # cuda_ops, a smoke test (quick takes it): every family of the op tests but DV's without its long cases, and
   # without the long families (--smoke).  cuda_ops_whole is the run without an argument, which has them all: the
-  # long cases (g_long_cases in the families: a kernel's further shapes, the sizes whose float64 reference takes
-  # seconds, the sweeps of every row count or configuration), DV's family (DV is not in production: quick takes
-  # none of its tests) and the long families (Inkling-2's sublayer boundary and relative attention on the rows of
-  # rounds of several sequences, a round's relative attention with the lean key loop and with far key tiles).
+  # long cases (g_long_cases in the families: a kernel's further shapes at a model's own sizes, the sizes whose
+  # float64 reference takes about a second or more, the sweeps of every row count, type or configuration), DV's
+  # family (DV is not in production: quick takes none of its tests) and the long families (Inkling-2's sublayer
+  # boundary and relative attention on the rows of rounds of several sequences, a round's relative attention with
+  # the lean key loop and with far key tiles).
   add_test(NAME cuda_ops COMMAND cuda_op_test --smoke)
   add_test(NAME cuda_ops_whole COMMAND cuda_op_test)
   add_dependencies(inkling2_test flyx-cuda)
@@ -1223,8 +1224,9 @@ endif()
 
 # Labels flyx_finish_test_labels cannot infer (the registering functions give golden, gpu_serial, server and tools;
 # the CUDA block gpu).  smoke: the golden and GPU tests quick runs too.  quick takes as long as its longest tests,
-# cuda_ops (about 35 s on an RTX 5070 Ti) and golden_cuda_pdl (24 to 30 s): the others a few seconds each, so that
-# they run beside those two (the gguf_cuda runs, as long as them or longer, would set quick's time instead).  The
+# and the longest smoke tests are cuda_ops and inkling2_cuda (about 41 s and 31 s on an RTX PRO 6000 beside the
+# preset's other tests) and golden_cuda_pdl (about 35 to 40 s): the others 13 s or less each, so that they run
+# beside those three (the gguf_cuda runs, longer than them, would set the smoke tests' time instead).  The
 # second architecture against transformers (gate 3, from its .flyx and its GGUF file), and on the GPU every kernel
 # against float64 (gate 1), the tiny Qwen3.5 (MTP, DFlash2, sampling: gates 3 and 4), Qwen3 against transformers
 # fused and generic (gates 2 and 3), Llama against transformers and its NVFP4 copy (NVFP4 on CUDA: gate 3), packed
