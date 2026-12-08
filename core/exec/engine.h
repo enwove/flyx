@@ -16,6 +16,7 @@
 
 #include "core/exec/apply_candidate.h"
 #include "core/exec/plan_shadow.h"
+#include "core/exec/shape_executor.h"
 #include "core/exec/telemetry.h"
 #include "core/exec/thinking_budget.h"
 #include "core/grammar/grammar.h"
@@ -154,6 +155,10 @@ struct EngineOptions {
   // flyx use all free VRAM / pinnable RAM on a dedicated machine or headless VM).
   int64_t vram_reserve = -1;
   int64_t ram_reserve = -1;
+  // Open with every layer's dense weights, embed, head and routed experts bound as independently movable allocations
+  // (flyx_open_layout_options::layer_residency), so that the executor can move them while the model is open
+  // (Engine::set_forced_shape).  The placement is the one the caps name; a load without it cannot move dense weights.
+  bool movable_residency = false;
   int gpu_experts = -1;  // resident routed experts per layer (-1: elastic placement)
   int gpu_layers = -1;   // resident target layers (-1: elastic placement)
   // Whether an elastic load fits expert residency and session K/V together ("auto", "on", "off"; empty = "auto").
@@ -487,7 +492,43 @@ class Engine {
   void note_sequence_made(double ms);
   bool can_time_borrow_pass(const Session& s, int rows) const;
   bool owns_prefill_borrow(const Session& s) const { return borrow_.owner.load(std::memory_order_acquire) == &s; }
-  // Another session's generation holds a borrow: a request starting on `s` asks it to yield and waits for its next pass boundary.
+
+  // ---- Executor: a request forced to a 2D shape (core/exec/shape_executor.h, core/exec/forced_shape.cpp) ----
+  //
+  // set_forced_shape names the shape the next requests run as; the executor chooses nothing.  At each request's
+  // open (before its request boundary) the residency moves from where it is to the shape's layers in one backend
+  // transaction, the prefill plan is lowered for the shape's width, order and sub_rows, and the request prefills on
+  // it; at the end of the prefill the plan is freed and, for DecodeLayout::return_to_default, the residency moves back
+  // to what it was before the first forced request.  A shape the backend cannot land exactly is refused at once, or
+  // at the request's open, before anything has moved.  The planner does not run while a shape is forced.
+  struct ForcedShapeReport {
+    bool ran = false;
+    ForcedShape shape;
+    std::string refused;  // why the shape or its return was refused (empty: none)
+    ShapeMoveReport out_move, back_move;
+    PrefillWorkspaceQuote workspace;
+    double lower_ms = 0, free_ms = 0;
+    // Device and host memory (flyx_memory_info::process; the process's page-locked host memory) read before the
+    // move, after the move and the lowering, when the prefill ended, and after the return; peak is their largest.
+    uint64_t device_process_bytes[4] = {0, 0, 0, 0};
+    uint64_t peak_device_process_bytes = 0;
+    uint64_t pinned_host_bytes[4] = {0, 0, 0, 0};
+    uint64_t peak_pinned_host_bytes = 0;
+    uint64_t graph_captures = 0;  // round graphs captured since the first move of this request, read at its end
+    double graph_capture_ms = 0;
+    bool returned = false;
+  };
+  bool set_forced_shape(const ForcedShape& shape, std::string* err);
+  void clear_forced_shape();
+  bool forced_shape_active() const { return forced_.active.load(std::memory_order_acquire); }
+  bool owns_forced_shape(const Session& s) const { return forced_.owner.load(std::memory_order_acquire) == &s; }
+  ForcedShapeReport forced_shape_report() const;
+  // The executor over the loaded model's prefill program, and the facts the planner reads through it (valid until
+  // the engine is destroyed).
+  ShapeExecutor shape_executor() const;
+  // Ends a request's forced shape: frees its plan, then moves back where its decode layout says (end_prefill_borrow
+  // does this for every exit of a generation).  False if the return was refused or torn.
+  bool end_forced_shape(Session& s, bool inside_request);  // Another session's generation holds a borrow: a request starting on `s` asks it to yield and waits for its next pass boundary.
   bool borrow_held_elsewhere(const Session& s) const {
     const Session* owner = borrow_.owner.load(std::memory_order_acquire);
     return owner && owner != &s;
@@ -984,6 +1025,30 @@ class Engine {
   PrefillBorrow borrow_;
   mutable std::mutex borrow_mu_;
 
+  // The request forced to a shape (set_forced_shape): the shape, the session whose request runs it, its plan and the
+  // residency to return to.  Guarded by borrow_mu_ like the borrow it stands beside; owner and active are atomic.
+  struct ForcedShapeState {
+    std::atomic<bool> active{false};
+    std::atomic<const Session*> owner{nullptr};
+    ForcedShape shape;
+    flyx_plan* plan = nullptr;
+    int width = 0;
+    std::vector<LayerShape> default_layers;  // the residency before the first forced request
+    bool has_default = false;
+    bool return_due = false;  // a return end_forced_shape could not make inside its request
+    ForcedShapeReport report;
+    uint64_t captures_before = 0;
+    double capture_s_before = 0;
+  };
+  ForcedShapeState forced_;
+  mutable std::vector<flyx_node> shape_nodes_;
+  // The forced shape's open and return, under borrow_mu_ then session_mu_ (open_request's locks).
+  std::optional<int> begin_forced_shape_locked(Session& s, std::string* note);
+  bool settle_forced_return_locked(std::string* note);
+  void note_forced_memory(int point);
+  // The per-layer residency a movable open binds for the placement `oo`'s scalar caps name (engine.cpp).
+  bool movable_open_layout(const flyx_open_options& oo, std::vector<flyx_layer_residency>* layers,
+                           std::vector<int32_t>* experts) const;
   struct ExpertArithmetic {
     int experts;
     bool cpu_arithmetic;

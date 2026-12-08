@@ -33,6 +33,7 @@ Start here when deploying, integrating, or modifying `flyx`. Each document below
 - [docs/design/weight-offload.md](docs/design/weight-offload.md): CUDA expert placement, CPU expert execution and dense layer streaming.
 - [docs/design/2d-offload.md](docs/design/2d-offload.md): Unified layer-by-expert 2D offload refactor: measurement, ledger, selector, and execution layers with the landing order.
 - [docs/design/offload-plan.md](docs/design/offload-plan.md): OffloadPlan design: one rule from rows to plan to execution (lookup key, candidates, pricing, table, expert counts, KV residency, plan trace, seams).
+- [docs/design/executor-2d.md](docs/design/executor-2d.md): The 2D shape executor: per-layer dense and expert residency applied in one backend transaction, explicit pass order, width and sub_rows, forced shapes for `flyx bench`, and the facts the planner reads.
 - [docs/design/numerics.md](docs/design/numerics.md): Machine-verified (`tools/check_numerics.py`) per-kernel precision contract, bitwise equivalence classes, and comparison against `llama.cpp`.
 - [docs/design/gguf.md](docs/design/gguf.md): GGUF container reader, metadata keys, model layout flags, and packed GGML block execution.
 - [docs/design/tree-verification.md](docs/design/tree-verification.md): Bitwise-exact speculative tree verification on hybrid attention + GDN models, DFlash2 dynamic trees, and tree rounds of up to 64 rows on attention-only models.

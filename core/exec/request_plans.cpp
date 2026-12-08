@@ -1200,6 +1200,10 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
     *note = iso_why;
     return false;
   }
+  if (forced_shape_active()) {  // the executor runs the shape it was told: no plan of the engine's own
+    *note = "forced shape";
+    return false;
+  }
   {
     std::lock_guard<std::mutex> lock(plan_mu_);
     ++dyn_.boundary;
@@ -3314,12 +3318,14 @@ uint64_t Engine::borrow_workspace_at(int rows) const {
 }
 
 flyx_plan* Engine::active_prefill_plan(const Session& s) const {
+  if (owns_forced_shape(s)) return forced_.plan;
   if (!owns_prefill_borrow(s)) return plans_.prefill;
   std::lock_guard<std::mutex> lock(borrow_mu_);
   return borrow_.wide_plan ? borrow_.wide_plan : plans_.prefill;
 }
 
 int Engine::active_prefill_chunk(const Session& s) const {
+  if (owns_forced_shape(s)) return forced_.width;  // exactly the shape's width, narrower or wider than the load's
   const int own = s.pass_rows();  // the engine's passes, no wider than the session's sequence was made for
   if (!owns_prefill_borrow(s)) return own;
   std::lock_guard<std::mutex> lock(borrow_mu_);
@@ -3418,6 +3424,12 @@ void Engine::note_live_plan_applied() {
 }
 
 int Engine::active_prefill_end(const Session& s, int pos, int tokens, int next_cut) const {
+  if (owns_forced_shape(s)) {
+    // Passes of at most the shape's width from the alignment grid; the width is a multiple of the alignment
+    // (set_forced_shape), so every pass after the first starts where a fresh prefill would reproduce it.
+    const int start = pos / prefill_align_ * prefill_align_;
+    return std::min(tokens, start + forced_.width);
+  }
   const int wide = active_prefill_chunk(s);
   if (wide <= s.pass_rows()) return prefill_end(pos, tokens, next_cut, s.pass_rows());
   if (plan::use_new_planner()) {
@@ -4323,7 +4335,16 @@ std::optional<int> Engine::open_request(Session& s, int from, int to, bool wait,
     }
     if (settle != SettleAttempt::kApplied) return std::nullopt;
   }
-  if (from < to) {
+  if (forced_shape_active() && !owns_forced_shape(s)) {
+    if (forced_.return_due) {  // a return the last close could not make comes first (no request is open here)
+      std::string settle_note;
+      if (!settle_forced_return_locked(&settle_note)) {
+        if (note) *note = settle_note;
+        return FLYX_ERR_DEVICE;
+      }
+    }
+    if (const auto rc = begin_forced_shape_locked(s, note); rc && *rc != 0) return *rc;
+  } else if (from < to && !owns_forced_shape(s)) {
     const BorrowAttempt attempt = begin_prefill_borrow_locked(s, from, to, note);
     if (attempt == BorrowAttempt::kIsolated) {
       s.discard_after_isolation(borrow_.isolated_reason);
@@ -4588,7 +4609,8 @@ Engine::SettleAttempt Engine::settle_borrow_via_l4_locked(bool another_request_o
 }
 
 bool Engine::end_prefill_borrow(Session& s, bool inside_request) {
-  if (!owns_prefill_borrow(s)) return !borrow_.isolated.load(std::memory_order_acquire);
+  const bool forced_ok = end_forced_shape(s, inside_request);
+  if (!owns_prefill_borrow(s)) return forced_ok && !borrow_.isolated.load(std::memory_order_acquire);
   BorrowSessionLocks locks = acquire_borrow_session_locks(true);
 
   // Rule 1: drain submitted prefill work before the move.
@@ -4661,11 +4683,15 @@ bool Engine::end_prefill_borrow(Session& s, bool inside_request) {
     ++shadow_version_;
     if (plan_shadow_) plan_shadow_->advance_shadow_version();
   }
-  return settle != SettleAttempt::kIsolated;
+  return settle != SettleAttempt::kIsolated && forced_ok;
 }
 
 bool Engine::settle_borrow_return() {
   BorrowSessionLocks locks = acquire_borrow_session_locks(true);
+  if (forced_.return_due && forced_.owner.load(std::memory_order_acquire) == nullptr) {
+    std::string forced_note;
+    if (!settle_forced_return_locked(&forced_note)) log::warn("flyx: %s", forced_note.c_str());
+  }
   if (borrow_.isolated.load(std::memory_order_acquire)) return false;
   if (!borrow_return_due()) return true;
   std::string note;

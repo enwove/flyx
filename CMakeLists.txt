@@ -230,6 +230,8 @@ add_library(flyx_core STATIC
   core/exec/telemetry.cpp
   core/exec/plan_shadow.cpp
   core/exec/apply_candidate.cpp
+  core/exec/shape_executor.cpp
+  core/exec/forced_shape.cpp
   core/resources/ledger.cpp
   core/resources/cpu_budget.cpp
   core/resources/core_ledger.cpp
@@ -303,7 +305,7 @@ add_custom_command(OUTPUT ${FLYX_DASHBOARD_CPP}
                            ${CMAKE_SOURCE_DIR}/cmake/embed_files.cmake
                    COMMENT "Building the dashboard in" VERBATIM)
 set(FLYX_CLI_SOURCES
-    apps/flyx-cli/main.cpp apps/flyx-cli/monitor.cpp apps/flyx-cli/pack.cpp
+    apps/flyx-cli/main.cpp apps/flyx-cli/monitor.cpp apps/flyx-cli/pack.cpp apps/flyx-cli/shape_flags.cpp
     apps/flyx-server/main.cpp apps/flyx-server/http_util.cpp apps/flyx-server/openai_chat.cpp
     apps/flyx-server/openai_responses.cpp apps/flyx-server/anthropic_messages.cpp
     apps/flyx-server/telemetry.cpp apps/flyx-server/model_host.cpp apps/flyx-server/manage.cpp

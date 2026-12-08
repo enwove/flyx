@@ -432,7 +432,7 @@ bool Generation::prefill(bool wait) {
   while (cut_ < cuts_.size() && cuts_[cut_] <= pos_) ++cut_;
   int end = 0;
   int crossed = -1;
-  if (plan::use_new_planner()) {
+  if (plan::use_new_planner() && !e_->owns_forced_shape(*s_)) {
     const int wide = e_->active_prefill_chunk(*s_);
     const flyx_seq_limits lim = e_->pass_limits(*s_);
     plan::PassRules split_rules;
@@ -789,7 +789,7 @@ bool Generation::finish_prefill() {
   if (rejected(r, false) >= 0) return fail("the first token does not fit the reply's grammar", true);
   // Free the temporary wide workspace and restore borrowed expert pages before decode begins so decode runs at full
   // base residency; include the return time honestly in prefill_ms rather than decode_ms.
-  if (e_->owns_prefill_borrow(*s_)) {
+  if (e_->owns_prefill_borrow(*s_) || e_->owns_forced_shape(*s_)) {
     if (!e_->end_prefill_borrow(*s_, request_started_)) {
       std::string iso_why;
       (void)e_->borrow_isolated(&iso_why);
@@ -1023,6 +1023,7 @@ bool Generation::round(bool wait, bool* busy) {
   if (took > 0 && ran >= 0 && was.measures_fixed_cost(e_->model()))
     if (RoundCosts* costs = was.lookup ? e_->lookup_costs() : e_->round_costs())
       costs->observe(size_t(ran), ran_at, took);
+  const double previous_read_ms = read_ms_ > 0 ? read_ms_ : decoding_ms_;
   read_ms_ = read_at;
   if (r.n_tokens > 0) {
     s_->record(r, was.lookup ? -1 : static_cast<int>(was.index));
@@ -1032,6 +1033,9 @@ bool Generation::round(bool wait, bool* busy) {
     const int drafted = was.adaptive && r.n_drafts > 0 ? r.n_drafts : was.width;
     u.drafted += drafted;
     if (req_.on_round) req_.on_round(drafted, r.n_accepted);
+    if (req_.on_round_detail)
+      req_.on_round_detail({drafted + 1, drafted, r.n_accepted, r.n_tokens,
+                            was.lookup ? -1 : static_cast<int>(was.index), took, read_at - previous_read_ms});
     if (was.lookup) {
       ++result_.lookup_rounds;
       result_.lookup_accepted += r.n_accepted;

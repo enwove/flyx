@@ -40,6 +40,7 @@
 #include "apps/common/version.h"
 #include "apps/flyx-cli/monitor.h"
 #include "apps/flyx-cli/pack.h"
+#include "apps/flyx-cli/shape_flags.h"
 #include "core/exec/engine.h"
 #include "core/exec/request.h"
 #include "core/exec/telemetry.h"
@@ -77,6 +78,7 @@ struct Args {
   std::vector<std::string> images;   // run --image FILE (repeatable)
   std::vector<std::string> read_files;  // -f FILE, --chat-template FILE: read as the command line is parsed
   std::vector<std::string> command;  // the command line, for a prompt set's record
+  apps::ShapeFlags shape;   // bench --shape-*: the 2D shape a request is forced to (apps/flyx-cli/shape_flags.h)
   EngineOptions engine;     // the engine's options (apps/common/engine_flags.h)
   apps::SamplingOverrides sampling_overrides;
   SamplingParams sampling;  // greedy unless --temperature
@@ -127,9 +129,10 @@ constexpr int kPromptSetMaxNew = 512;
                "  --strict             bench: refuse elastic load adjustments (fail instead of adapting to VRAM)\n"
                "  --rounds FILE        run: every round the device gave, a JSON line each (position, tokens, drafts,\n"
                "                       accepted)\n"
-               "  -v                   verbose\n"
+               "%s"
+                "  -v                   verbose\n"
                "the engine:\n%s",
-               apps::engine_flags_help(EngineOptions{}.max_ctx).c_str());
+               apps::shape_flags_help().c_str(), apps::engine_flags_help(EngineOptions{}.max_ctx).c_str());
   std::exit(asked ? 0 : 2);
 }
 
@@ -192,7 +195,9 @@ Args parse(int argc, char** argv) {
       if (a.cmd != "bench") bad_usage("--strict applies to bench");
       a.strict = true;
     } else if (s == "--rounds") a.rounds = next();
-    else if (apps::engine_flag(s, next, &a.engine)) {
+    else if (apps::shape_flag(s, next, &a.shape)) {
+      if (a.cmd != "bench") bad_usage(s + " applies to bench");
+    } else if (apps::engine_flag(s, next, &a.engine)) {
       if (s == "--chat-template") a.read_files.push_back(argv[i]);  // next() moved i to its file
       continue;
     } else if (a.extra.empty() && !s.empty() && s[0] != '-') a.extra = s;
@@ -334,6 +339,7 @@ std::unique_ptr<Engine> load(const Args& a) {
   EngineOptions o = a.engine;
   o.verbose = a.verbose;
   o.elastic_load = !a.strict;
+  if (a.shape.given || a.shape.facts) o.movable_residency = true;  // dense weights move only where the open bound them so
   auto e = std::make_unique<Engine>();
   std::string err;
   if (!e->load(a.model, o, &err)) {
@@ -664,6 +670,31 @@ bool last_token_drafted(const flyx_round_result& r) {
   return true;
 }
 
+// bench --shape-*: forces the 2D shape every request of the run takes (Engine::set_forced_shape) and writes the
+// executor's facts (--shape-facts) into the record.  False, an error printed: the shape cannot be run exactly.
+bool setup_shape(Engine& e, const Args& a, nlohmann::json* record) {
+  if (a.shape.facts) {
+    const nlohmann::json facts = apps::shape_facts_json(e);
+    if (record) (*record)["shape_facts"] = facts;
+    const std::string text = facts.dump(1) + "\n";
+    if (!a.shape.facts_file.empty()) {
+      std::ofstream f(os::to_path(a.shape.facts_file), std::ios::binary);
+      f << text;
+      if (!f) return std::fprintf(stderr, "error: cannot write %s\n", a.shape.facts_file.c_str()), false;
+    } else if (!a.json) {
+      std::fwrite(text.data(), 1, text.size(), stdout);
+      std::fflush(stdout);
+    }
+  }
+  if (!a.shape.given) return true;
+  ForcedShape shape;
+  std::string err;
+  if (!apps::build_forced_shape(e, a.shape, &shape, &err) || !e.set_forced_shape(shape, &err))
+    return std::fprintf(stderr, "error: forced shape: %s\n", err.c_str()), false;
+  if (record) (*record)["shape"] = apps::forced_shape_json(shape);
+  return true;
+}
+
 // bench --prompts FILE.jsonl: every prompt of a set in a fresh session, one after another, until the model's end
 // token (or -n).  A line a prompt on stderr, then the totals; the JSON record (--json) has every prompt's tokens and
 // the generated ones, and every round's [tokens, accepted drafts, its last token a draft, the round it was] (the
@@ -700,6 +731,8 @@ int cmd_bench_prompts(const Args& a) {
 
   auto e = load(a);
   print_load_adjustments(*e);
+  nlohmann::json shape_record = nlohmann::json::object();
+  if (!setup_shape(*e, a, &shape_record)) return 1;
   const int max_new = a.n_given ? a.n : kPromptSetMaxNew;
   // The prompts as tokens (a fresh session's: no history to continue), each one the engine can run.  Each stays with
   // its PreparedRequest, which owns the reply grammar its GenerateRequest points to: a chat without thinking has one
@@ -750,6 +783,14 @@ int cmd_bench_prompts(const Args& a) {
                            {"load_adjustments", load_adjustments(*e)},
                            {"plans_off", plan_switch_off(*e)},
                            {"device_before", print_device(*e, "before")}};
+  for (auto& [key, value] : shape_record.items()) record[key] = value;
+  {
+    flyx_memory_info mem{};
+    const flyx_backend_api* api = e->api();
+    if (api->memory && api->memory(e->bmodel(), &mem) == 0)
+      record["memory"] = {{"weights", mem.weights}, {"workspace", mem.workspace}, {"free", mem.free},
+                          {"total", mem.total}, {"process", mem.process}};
+  }
   std::vector<std::string> lines;  // a prompt's record each
   long tok = 0, rounds = 0, ended = 0;
   double ms = 0;
@@ -798,7 +839,13 @@ int cmd_bench_prompts(const Args& a) {
     s.trace = &trace;
     s.trace_rounds = &which;
     GenerateResult res;
-    if (!s.init(&err) || generate(s, gen, sink, &res, &err) != 0) {
+    // Every round read: rows verified, drafts accepted, tokens, the round plan, its cost and the time since the last.
+    nlohmann::json round_detail = nlohmann::json::array();
+    GenerateRequest timed_gen = gen;
+    timed_gen.on_round_detail = [&round_detail](const GenerateRequest::RoundDetail& r) {
+      round_detail.push_back({r.rows, r.accepted, r.tokens, r.round, r.took_ms, r.interval_ms});
+    };
+    if (!s.init(&err) || generate(s, timed_gen, sink, &res, &err) != 0) {
       const std::string error = a.prompts + " line " + std::to_string(line_of[i]) + ": " + err;
       std::fprintf(stderr, "error: %s\n", error.c_str());
       return finish(error);
@@ -856,6 +903,9 @@ int cmd_bench_prompts(const Args& a) {
                                    {"round_ms_learned", learned},
                                    {"plan", plan},
                                    {"plan_changes", plan_changes_since(*e, epoch)},
+                                   {"round_detail_rows_accepted_tokens_round_tookms_intervalms", round_detail},
+                                   {"forced_shape", a.shape.given ? apps::forced_report_json(e->forced_shape_report())
+                                                                  : nlohmann::json(nullptr)},
                                    {"finish", finish_reason},
                                    {"prompt_ids", gen.prompt},
                                    {"ids", ids},
@@ -871,6 +921,9 @@ int cmd_bench(const Args& a) {
   if (!open_record(a, &out)) return 1;
   auto e = load(a);
   print_load_adjustments(*e);
+  nlohmann::json shape_record = nlohmann::json::object();
+  if (!setup_shape(*e, a, &shape_record)) return 1;
+  if (a.shape.facts && !a.shape.given && !a.json) return 0;  // facts alone
   std::vector<std::string> round_names;
   for (size_t i = 0; i < e->widths().size(); ++i) round_names.push_back(e->round_name(i));
   nlohmann::json record = {{"model", a.model},
@@ -887,6 +940,7 @@ int cmd_bench(const Args& a) {
                            {"plans_off", plan_switch_off(*e)},
                            {"device_before", print_device(*e, "before")},
                            {"prompts", nlohmann::json::array()}};
+  for (auto& [key, value] : shape_record.items()) record[key] = value;
   const char* prompts[] = {
       "Write a Python function that parses an ISO 8601 date string without using datetime, with tests.",
       "Explain how a CPU cache works to a new engineer, with a concrete example of a cache miss.",

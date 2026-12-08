@@ -106,6 +106,14 @@ struct GenerateRequest {
   std::function<void(int done, int total)> on_prefill;
   // Monitoring: called as each round is read, with the drafts it verified (its width) and the ones accepted.
   std::function<void(int drafted, int accepted)> on_round;
+  // Every round read, with its numbers for a measurement (flyx bench): rows verified (1 + drafts), drafts accepted,
+  // tokens emitted, the round plan chosen (-1: a lookup round), the clock's cost of the round (0 where it tells
+  // none), and the time since the previous round was read (the first: since the rounds began).
+  struct RoundDetail {
+    int rows = 0, drafted = 0, accepted = 0, tokens = 0, round = 0;
+    double took_ms = 0, interval_ms = 0;
+  };
+  std::function<void(const RoundDetail&)> on_round_detail;
   // Optional multimodal prefill payload (empty for text-only requests).
   std::vector<interfaces::MediaSpan> media_spans;
   std::vector<float> prompt_embeds;          // [prompt_embed_rows.size() * hidden], row-major

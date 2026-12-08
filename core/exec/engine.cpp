@@ -4748,7 +4748,19 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     }
     open_oo.file_reads = file_reads ? file_reads->abi() : nullptr;
     invalidate_new_planner_wall_quotes();
-    if (const int rc = api_->open(&model_->desc(), &open_oo, &bm_); rc != 0) {
+    // EngineOptions::movable_residency: the open binds every layer's dense weights, embed, head and routed experts as
+    // independently movable allocations (flyx_open_layout_options::layer_residency), so that layer_residency can move
+    // them at a request's boundary.  The same placement the scalar caps name.
+    std::vector<flyx_layer_residency> movable_layers;
+    std::vector<int32_t> movable_experts;
+    const bool open_movable = opt_.movable_residency && flyx_backend_has_exact_load(api_) &&
+                              movable_open_layout(open_oo, &movable_layers, &movable_experts);
+    // The per-layer expert counts are in layer_residency; a count array beside it is invalid.
+    const flyx_open_layout_options movable_exact{open_oo, nullptr, 0, movable_layers.data(),
+                                                 uint32_t(movable_layers.size())};
+    const int open_rc = open_movable ? api_->open_layout(&model_->desc(), &movable_exact, &bm_)
+                                     : api_->open(&model_->desc(), &open_oo, &bm_);
+    if (const int rc = open_rc; rc != 0) {
       attempt_err = std::string("backend open: ") + api_->last_error();
       ok = false;
       oom = rc == FLYX_ERR_OOM;
@@ -9955,6 +9967,33 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     }
   }
 
+  return true;
+}
+
+bool Engine::movable_open_layout(const flyx_open_options& oo, std::vector<flyx_layer_residency>* layers,
+                                 std::vector<int32_t>* experts) const {
+  int n_layers = 0, max_experts = 0;
+  std::vector<LoadLayerMeta> meta;
+  if (!model_) return false;
+  build_target_entries_for_load(*model_, plan::MemoryLocation::pinned_ram, opt_.kv == FLYX_KV_FP8, &n_layers,
+                                &max_experts, &meta);
+  if (n_layers <= 0 || meta.size() != size_t(n_layers)) return false;
+  const int cap_experts = oo.gpu_experts_plus_one > 0 ? int(oo.gpu_experts_plus_one) - 1 : INT32_MAX;
+  const int cap_layers = oo.gpu_layers_plus_one > 0 ? int(oo.gpu_layers_plus_one) - 1 : INT32_MAX;
+  layers->clear();
+  experts->clear();
+  // The embedding streams from host unless the options keep it on the device (embed=gpu): where the backend places it by
+  // itself (embed=host, what a tight device takes), an exact layout otherwise puts it on the device and the open overshoots
+  // the room the scalar fit left.
+  // A neural drafter reads the target's embedding directly, outside a staging lease: it keeps the embedding resident.
+  const bool drafted = model_drafters_str(*model_) != "none";
+  layers->push_back({drafted || opt_.backend_options.find("embed=gpu") != std::string::npos ? 1 : 0, 0});  // embed
+  for (int l = 0; l < n_layers; ++l) {
+    const int n = meta[size_t(l)].n_experts > 0 ? std::min(meta[size_t(l)].n_experts, cap_experts) : 0;
+    layers->push_back({l < cap_layers ? 1 : 0, n});
+    if (max_experts > 0) experts->push_back(n);
+  }
+  layers->push_back({1, 0});  // head
   return true;
 }
 
