@@ -192,6 +192,63 @@ for before, after, error in [
     _, err = generate({"a": OWN + ATTENTION_ROWS.replace(before, after)})
     check(err is not None and error in err, f"refused attention rows rule with {after}", err)
 
+PREFILL_SHAPES = """
+[[rel_flash_heads]]
+nh = 24
+nkv = 8
+hd = 128
+context = "sliding"
+rows = [17, 1048576]
+
+[[rel_flash_heads]]
+nh = 24
+nkv = 8
+hd = 128
+context = "full"
+rows = [17, 128]
+
+[[route_pass]]
+experts = 128
+k = 2304
+rows = [561, 1120]
+rows_a_block = 16
+
+[[prefill_tc]]
+n = 64
+k = 4608
+rows = [257, 4096]
+cfg = 6
+
+[[q8_0_tiles]]
+n = 6528
+k = 2304
+rows = [384, 1048576]
+"""
+text, err = generate({"a": OWN + PREFILL_SHAPES, "b": INHERITS})
+check(text and entries(text, "kRelFlashHeads") == ["{0, 24, 8, 128, 1, 17, 1048576}", "{0, 24, 8, 128, 0, 17, 128}"]
+      and entries(text, "kRoutePass") == ["{0, 128, 2304, 561, 1120, 16}"]
+      and entries(text, "kPrefillTc") == ["{0, 64, 4608, 257, 4096, 6}"]
+      and entries(text, "kQ8_0Tiles") == ["{0, 6528, 2304, 384, 1048576}"],
+      "a table's prompt-pass shapes, its own alone (none for the table that inherits it)", err)
+text, err = generate({"a": 'sku = "a"\n', "b": INHERITS})
+check(text and all(f"k{n}Count = 0;" in text for n in ("RelFlashHeads", "RoutePass", "PrefillTc", "Q8_0Tiles")),
+      "no table's prompt-pass shapes: no rule", err)
+for before, after, error in [
+    ('context = "full"', 'context = "sliding"', "overlapping rel_flash_heads range"),
+    ('context = "full"', 'context = "half"', 'takes context = "sliding" or "full"'),
+    ("hd = 128\ncontext = \"full\"", "hd = 256\ncontext = \"full\"", "the grouped kernel's shapes"),
+    ("rows = [561, 1120]", "rows = [256, 1120]", "within 257.."),
+    ("rows_a_block = 16", "rows_a_block = 12", "rows_a_block 8, 16 or 24"),
+    ("experts = 128", "experts = 256", "33..128 experts"),
+    ("cfg = 6", "cfg = 8", "cfg below 8"),
+    ("rows = [257, 4096]", "rows = [16, 4096]", "within 17.."),
+    ("n = 6528", "n = 512", "n >= 1024"),
+    ("k = 2304\nrows = [384", "k = 2300\nrows = [384", "k % 64 == 0"),
+    ("cfg = 6", "config = 6", "prefill_tc takes n, k, rows, cfg"),
+]:
+    _, err = generate({"a": OWN + PREFILL_SHAPES.replace(before, after, 1)})
+    check(err is not None and error in err, f"refused prompt-pass shape rule with {after!r}", err)
+
 FLASH_SPLIT = """
 [[flash_gqa_split]]
 nh = 24

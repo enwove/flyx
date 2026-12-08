@@ -34,6 +34,13 @@ A table's optional [[flash_gqa]] entries select heads per block
 for FP8 attention by the exact head shape, row count and staged key-window length.
 [[attention_rows]] entries select launch bounds by row range for FP8 attention
 with one warp per row and no split-window state. Only the named SKU uses them.
+[[rel_flash_heads]], [[route_pass]], [[prefill_tc]] and [[q8_0_tiles]] name,
+for one shape and a band of a prompt pass's rows, which of two kernels or shapes
+with the same bits the named SKU takes: relative attention one head a block
+instead of the grouped three-head kernel (context "sliding" or "full"); the rows
+a block of the router's one-launch pass; a bf16 GEMM's tensor-core configuration
+(kTcConfigs); a wide Q8_0 projection on gemm_q8_0_pass's tiles instead of the
+TMA kernel.  Only the named SKU uses them.
 [[strata_placement]] entries spread the resident low-bit copies across the
 interior layers of a measured host-to-device transfer layout.
 
@@ -818,6 +825,57 @@ def blocks_decode_once_rules(path, table, sid):
     return rules
 
 
+# section -> (shape keys, value keys, the least rows a band may start at)
+PREFILL_SHAPE_SECTIONS = {
+    "rel_flash_heads": (("nh", "nkv", "hd", "context"), (), MIN_PASS_ROWS),
+    "route_pass": (("experts", "k"), ("rows_a_block",), 257),  # fewer rows: linear_f32_pass and moe_route
+    "prefill_tc": (("n", "k"), ("cfg",), MIN_PASS_ROWS),
+    "q8_0_tiles": (("n", "k"), (), MIN_PASS_ROWS),
+}
+TC_CONFIGS = 8  # gemm_prefill.cu kTcTiles
+
+
+def prefill_shape_rules(path, table, sid, section):
+    """A table's [[section]] entries as rows (sid, *shape, lo, hi, *values): shapes and row bands a GPU's own."""
+    shape_keys, value_keys, rows_from = PREFILL_SHAPE_SECTIONS[section]
+    entries = table.get(section, [])
+    if not isinstance(entries, list):
+        raise SystemExit(f"{path}: {section} takes an array of tables")
+    fields = (*shape_keys, "rows", *value_keys)
+    rules = []
+    for rule in entries:
+        if not isinstance(rule, dict) or set(rule) != set(fields):
+            raise SystemExit(f"{path}: {section} takes {', '.join(fields)}")
+        rows = rule["rows"]
+        if (not isinstance(rows, list) or len(rows) != 2 or any(type(r) is not int for r in rows)
+                or not rows_from <= rows[0] <= rows[1] <= INF):
+            raise SystemExit(f"{path}: {section} takes rows = [lo, hi] within {rows_from}..{INF}")
+        if any(type(rule[f]) is not int or not 0 <= rule[f] <= INF for f in (*shape_keys, *value_keys)
+               if f != "context"):
+            raise SystemExit(f"{path}: {section} takes integers")
+        if section == "rel_flash_heads":
+            if rule["context"] not in ("sliding", "full"):
+                raise SystemExit(f'{path}: rel_flash_heads takes context = "sliding" or "full"')
+            if rule["hd"] != 128 or rule["nkv"] < 1 or rule["nh"] != 3 * rule["nkv"]:
+                raise SystemExit(f"{path}: rel_flash_heads takes the grouped kernel's shapes (nh = 3 nkv, hd 128)")
+            shape = (rule["nh"], rule["nkv"], rule["hd"], int(rule["context"] == "sliding"))
+        else:
+            shape = tuple(rule[f] for f in shape_keys)
+        if section == "route_pass" and (not 33 <= rule["experts"] <= 128 or rule["k"] < 8 or rule["k"] % 8
+                                        or rule["rows_a_block"] not in (8, 16, 24)):
+            raise SystemExit(f"{path}: route_pass takes 33..128 experts, k % 8 == 0 and rows_a_block 8, 16 or 24")
+        if section == "prefill_tc" and (rule["n"] < 1 or rule["k"] < 32 or rule["k"] % 32 or rule["cfg"] >= TC_CONFIGS):
+            raise SystemExit(f"{path}: prefill_tc takes n, k % 32 == 0 and cfg below {TC_CONFIGS}")
+        if section == "q8_0_tiles" and (rule["n"] < 1024 or rule["k"] < 64 or rule["k"] % 64):
+            raise SystemExit(f"{path}: q8_0_tiles takes n >= 1024 and k % 64 == 0 (gemm_q8_0_pass_takes)")
+        lo, hi = rows
+        head = (sid, *shape)
+        if any(r[:len(head)] == head and r[len(head)] <= hi and lo <= r[len(head) + 1] for r in rules):
+            raise SystemExit(f"{path}: overlapping {section} range {rows}")
+        rules.append((*head, lo, hi, *(rule[f] for f in value_keys)))
+    return rules
+
+
 def strata_placement_rules(path, table, sid):
     fields = ("copies", "host", "bits", "nkv", "hd", "min_capacity", "edge_host")
     rules = []
@@ -1003,7 +1061,8 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families):
 
 
 def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_placement=(), sku_archs=None,
-         expert_prefill=(), attention_rows=(), flash_gqa_split=(), gdn=(), blocks_decode_once=()) -> str:
+         expert_prefill=(), attention_rows=(), flash_gqa_split=(), gdn=(), blocks_decode_once=(),
+         prefill_shapes=None) -> str:
     """families: (sku, {family: rules}), the skus' first, the defaults (sku -1) last; archs: (cc, sku)."""
     out = ["// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0",
            "// Generated by tools/codegen/gen_gemm_tables.py from backends/cuda/variants: do not edit.", "#pragma once", "",
@@ -1108,6 +1167,22 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
         out.append("    {-1, -1, 0, 0, 0},")
     out.append("};")
     out.append(f"inline constexpr int kBlocksDecodeOnceCount = {len(blocks_decode_once)};")
+    out.append("// A GPU's own choices between kernels or shapes that give the same bits, by shape and a pass's rows")
+    out.append("// (variants/prefill_shapes.h).")
+    for section, name, members in (
+            ("rel_flash_heads", "RelFlashHeads", "sku, nh, nkv, hd, sliding, lo, hi"),
+            ("route_pass", "RoutePass", "sku, experts, k, lo, hi, rows_a_block"),
+            ("prefill_tc", "PrefillTc", "sku, n, k, lo, hi, cfg"),
+            ("q8_0_tiles", "Q8_0Tiles", "sku, n, k, lo, hi")):
+        entries = (prefill_shapes or {}).get(section, [])
+        struct = name + "Rule"
+        out.append(f"struct {struct} {{ int {members}; }};")
+        out.append(f"inline constexpr {struct} k{name}[] = {{")
+        out += [f"    {{{', '.join(str(v) for v in r)}}}," for r in entries]
+        if not entries:
+            out.append("    {" + ", ".join(["-1"] + ["0"] * members.count(",")) + "},")
+        out.append("};")
+        out.append(f"inline constexpr int k{name}Count = {len(entries)};")
     out.append("struct StrataPlacement { int sku, copies, host, bits, nkv, hd, min_capacity, edge_host; };")
     out.append("inline constexpr StrataPlacement kStrataPlacement[] = {")
     out += [f"    {{{', '.join(str(v) for v in r)}}}," for r in strata_placement]
@@ -1306,6 +1381,7 @@ def main(argv=None) -> int:
 
     skus, sku_archs, rules, families, archs, flash_gqa, strata_placement = [], [], [], [], [], [], []
     expert_prefill, attention_rows, flash_gqa_split, gdn, blocks_decode_once = [], [], [], [], []
+    prefill_shapes = {section: [] for section in PREFILL_SHAPE_SECTIONS}
     tables = [(p, _load_toml(p)) for p in sorted(a.tables)]
     names = [t["sku"] for _, t in tables]
     if len(set(names)) != len(names):
@@ -1346,6 +1422,8 @@ def main(argv=None) -> int:
         flash_gqa += flash_gqa_rules(path, t, sid)
         gdn += gdn_rules(path, t, sid)
         attention_rows += attention_rows_rules(path, t, sid)
+        for section in PREFILL_SHAPE_SECTIONS:
+            prefill_shapes[section] += prefill_shape_rules(path, t, sid, section)
         flash_gqa_split += flash_gqa_split_rules(path, t, sid)
         blocks_decode_once += blocks_decode_once_rules(path, t, sid)
         strata_placement += strata_placement_rules(path, t, sid)
@@ -1383,7 +1461,7 @@ def main(argv=None) -> int:
 
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     text = emit(c, skus, rules, families, archs, flash_gqa, strata_placement, sku_archs, expert_prefill,
-                attention_rows, flash_gqa_split, gdn, blocks_decode_once)
+                attention_rows, flash_gqa_split, gdn, blocks_decode_once, prefill_shapes)
     existing = None
     if os.path.exists(a.out):
         with open(a.out, encoding="utf-8") as f:
