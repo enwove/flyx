@@ -1220,36 +1220,35 @@ int work_moe_ffn(WorkContext& ctx, int dep) {
         out.moe_staged_gate_bytes = gate_b;
         out.moe_staged_up_bytes = up_b;
         out.moe_staged_down_bytes = down_b;
-        const bool held = in.placement.hold_cold_projections;
+        // Whole planes are staged whatever the router chose, so their copies need nothing from this layer's router
+        // (the copy stream runs them ahead, into the StagingRing<3> slots the previous layer's expert GEMMs
+        // released), in every prefill order, not only while a layer-major group holds them across sub-passes.
         if (gate_b > 0.0) {
           moe_hold_gate = add_stage(ctx, "moe_hold_gate", WorkStage::Device::pcie_h2d, gate_b, 0,
                                     in.shape.weight_dtype, WorkStage::WorkAxis::bytes);
           out.stages[size_t(moe_hold_gate)].pinned_host = true;
           out.stages[size_t(moe_hold_gate)].needs_copy_start = true;
-          out.stages[size_t(moe_hold_gate)].is_expert_hold_upload = held;
-          out.stages[size_t(moe_hold_gate)].is_weight_upload_group = held;
+          out.stages[size_t(moe_hold_gate)].is_expert_hold_upload = true;
+          out.stages[size_t(moe_hold_gate)].is_weight_upload_group = true;
           out.stages[size_t(moe_hold_gate)].expert_hold_slot = 0;
-          if (!held) out.stages[size_t(moe_hold_gate)].depends_on.push_back(router);
         }
         if (in.placement.separate_gate_up && up_b > 0.0) {
           moe_hold_up = add_stage(ctx, "moe_hold_up", WorkStage::Device::pcie_h2d, up_b, 0, in.shape.weight_dtype,
                                   WorkStage::WorkAxis::bytes);
           out.stages[size_t(moe_hold_up)].pinned_host = true;
           out.stages[size_t(moe_hold_up)].needs_copy_start = true;
-          out.stages[size_t(moe_hold_up)].is_expert_hold_upload = held;
-          out.stages[size_t(moe_hold_up)].is_weight_upload_group = held;
+          out.stages[size_t(moe_hold_up)].is_expert_hold_upload = true;
+          out.stages[size_t(moe_hold_up)].is_weight_upload_group = true;
           out.stages[size_t(moe_hold_up)].expert_hold_slot = 2;
-          if (!held) out.stages[size_t(moe_hold_up)].depends_on.push_back(router);
         }
         if (down_b > 0.0) {
           moe_hold_down = add_stage(ctx, "moe_hold_down", WorkStage::Device::pcie_h2d, down_b, 0,
                                     in.shape.weight_dtype, WorkStage::WorkAxis::bytes);
           out.stages[size_t(moe_hold_down)].pinned_host = true;
           out.stages[size_t(moe_hold_down)].needs_copy_start = true;
-          out.stages[size_t(moe_hold_down)].is_expert_hold_upload = held;
-          out.stages[size_t(moe_hold_down)].is_weight_upload_group = held;
+          out.stages[size_t(moe_hold_down)].is_expert_hold_upload = true;
+          out.stages[size_t(moe_hold_down)].is_weight_upload_group = true;
           out.stages[size_t(moe_hold_down)].expert_hold_slot = 1;
-          if (!held) out.stages[size_t(moe_hold_down)].depends_on.push_back(router);
         }
         break;
       }
@@ -1300,8 +1299,7 @@ int work_moe_ffn(WorkContext& ctx, int dep) {
     if (moe_hold_gate >= 0) out.stages[size_t(moe_gpu)].depends_on.push_back(moe_hold_gate);
     if (moe_hold_up >= 0) out.stages[size_t(moe_gpu)].depends_on.push_back(moe_hold_up);
     if (moe_hold_down >= 0) out.stages[size_t(moe_gpu)].depends_on.push_back(moe_hold_down);
-    if (in.placement.cold_access_mode == interfaces::ColdExpertAccessMode::staged_projection_hold &&
-        in.placement.hold_cold_projections) {
+    if (in.placement.cold_access_mode == interfaces::ColdExpertAccessMode::staged_projection_hold) {
       out.stages[size_t(moe_gpu)].releases_expert_hold = true;
       out.stages[size_t(moe_gpu)].expert_hold_release_mask = in.placement.separate_gate_up ? 0x7u : 0x3u;
     }

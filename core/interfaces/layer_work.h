@@ -167,7 +167,6 @@ struct LayerPlacementInput {
   // Section 5 item d (mapped projection hold): distinguishes route-dependent
   // gathers, direct mapped loads, full staged projections, and predicted prefetch.
   ColdExpertAccessMode cold_access_mode = ColdExpertAccessMode::route_gather;
-  bool hold_cold_projections = false;  // true in layer_by_layer hold_prefill: upload before router, hold across sub-passes
   bool separate_gate_up = false;       // true when gate and up are separate planes (3 StagingRing slots: 0=gate, 2=up, 1=down)
   double staged_gate_bytes = -1.0;     // cold backing page bytes for gate (or gate|up) plane (<0: derive from all cold experts)
   double staged_up_bytes = -1.0;       // cold backing page bytes for separate up plane (<0: derive when separate_gate_up)
