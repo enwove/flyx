@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // A GPU table's choices between prompt-pass kernels (variants/prefill_shapes.h: rtx5070ti's
-// [[rel_flash_heads]], [[route_pass]]) give a row the bits the kernel without the rule gives, at every
+// [[rel_flash_heads]], [[route_pass]], [[prefill_tc]]) give a row the bits the kernel without the rule gives, at every
 // band's edges.
 #include "backends/cuda/variants/prefill_shapes.h"
 #include "tests/backends/cuda/op_test.cuh"
@@ -115,6 +115,37 @@ void test_route_pass(int tuned, const KernelOptions& base, const Scratch& scratc
     CK(cudaFree(p));
 }
 
+// The loop controllers' down projection (bf16, 64 x 4608) on a pass's bf16 rows.
+void test_prefill_tc(int tuned, const KernelOptions& base, const Scratch& scratch) {
+  constexpr int N = 64, K = 4608, most = 4400;
+  seed("prefill_tc", N, K);
+  bf16* w = up_bf16(randv(size_t(N) * K, 0.02));
+  {
+    const Vec rows = randv(size_t(most) * K);
+    bf16* x = up_bf16(rows);
+    CK(cudaMemcpy(scratch.abuf, x, rows.size() * sizeof(bf16), cudaMemcpyDeviceToDevice));
+    CK(cudaFree(x));
+  }
+  float* y = dev<float>(size_t(most) * N);
+  for (const int rows : {17, 256, 257, 1024, 4096, 4097, 4400}) {
+    auto run = [&](int tuning) {
+      KernelOptions o = base;
+      o.tuning = tuning;
+      Launch L;
+      L.scratch = &scratch;
+      L.opt = &o;
+      CK(cudaMemset(y, 0, size_t(rows) * N * 4));
+      gemm_presplit(w, N, K, y, N, rows, false, L);
+      return bytes_of(y, size_t(rows) * N);
+    };
+    check("prefill_tc rows " + std::to_string(rows) + " (configuration " +
+              std::to_string(prefill_tc_cfg(tuned, N, K, rows)) + " by the table)",
+          run(tuned) == run(-1));
+  }
+  CK(cudaFree(w));
+  CK(cudaFree(y));
+}
+
 }  // namespace
 
 void test_prefill_shapes() {
@@ -127,7 +158,9 @@ void test_prefill_shapes() {
             rel_flash_heads(tuned, 24, 8, 128, false, 1024) &&
             !rel_flash_heads(tuned, 24, 8, 128, false, 200) &&
             route_pass_rows_a_block(tuned, 128, 2304, 1024) == 16 &&
-            route_pass_rows_a_block(-1, 128, 2304, 1024) == 0);
+            route_pass_rows_a_block(-1, 128, 2304, 1024) == 0 &&
+            prefill_tc_cfg(tuned, 64, 4608, 1024) == 6 &&
+            prefill_tc_cfg(-1, 64, 4608, 1024) == -1);
   // the engine's options: every prompt-pass option as the backend has it
   const KernelOptions engine;
   constexpr int rows = 4400, k_max = 4608;
@@ -136,6 +169,7 @@ void test_prefill_shapes() {
   const Scratch scratch = scratch_in(mem, bytes, rows, k_max);
   test_rel_flash(tuned, engine, scratch);
   test_route_pass(tuned, engine, scratch);
+  test_prefill_tc(tuned, engine, scratch);
   CK(cudaDeviceSynchronize());
   CK(cudaFree(mem));
 }

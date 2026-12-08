@@ -73,6 +73,21 @@ k = 2304
 rows = [2241, 1048576]
 rows_a_block = 24
 
+# Inkling-2's loop controllers' down projection (64 x 4608): 64 x 32 tiles in k-tiles of 64 (6) past the 256 rows
+# where tc_auto_config leaves them, 64 x 64 (5) past 4096.  Auto / 6 / 5: 257 rows 63.0 / 41.6 / 49.8, 1024 72.7 /
+# 49.6 / 54.1, 4096 219.5 / 166.7 / 169.8, 8192 435.5 / 418.4 / 360.1, 32768 2231.7 / 1897.7 / 1527.4.
+[[prefill_tc]]
+n = 64
+k = 4608
+rows = [257, 4096]
+cfg = 6
+
+[[prefill_tc]]
+n = 64
+k = 4608
+rows = [4097, 1048576]
+cfg = 5
+
 # cuda_bench tune strata_placement (309K host-copy decode).
 [[strata_placement]]
 copies = 16

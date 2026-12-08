@@ -13,6 +13,7 @@
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
 #include "backends/cuda/kernels/gemm_internal.h"
+#include "backends/cuda/variants/prefill_shapes.h"
 
 namespace flyx::cuda {
 namespace {
@@ -703,6 +704,8 @@ const bf16* to_abuf(const float* x, int ldx, int K, int M, const Launch& L) {
 void tc_rows(int cfg, const bf16* a, const bf16* W, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K,
              float* y, int ldy, int M, bool accumulate, const Launch& L, bf16* glu = nullptr) {
   const int act = glu ? L.glu_act : 0;
+  // the GPU table's configuration for a bf16 shape (every configuration gives a row the same bits)
+  if (cfg < 0 && !Q) cfg = prefill_tc_cfg(opts(L).tuning, N, K, M);
   if (Q) launch_tc_by<true>(cfg, a, nullptr, Q, S, RS, N, K, y, ldy, M, accumulate, L.st, glu, act);
   else launch_tc_by<false>(cfg, a, W, nullptr, nullptr, nullptr, N, K, y, ldy, M, accumulate, L.st, glu, act);
 }
