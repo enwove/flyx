@@ -9986,7 +9986,7 @@ bool Engine::movable_open_layout(const flyx_open_options& oo, std::vector<flyx_l
   // itself (embed=host, what a tight device takes), an exact layout otherwise puts it on the device and the open overshoots
   // the room the scalar fit left.
   // A neural drafter reads the target's embedding directly, outside a staging lease: it keeps the embedding resident.
-  const bool drafted = model_drafters_str(*model_) != "none";
+  const bool drafted = model_->drafters() > 0;
   layers->push_back({drafted || opt_.backend_options.find("embed=gpu") != std::string::npos ? 1 : 0, 0});  // embed
   for (int l = 0; l < n_layers; ++l) {
     const int n = meta[size_t(l)].n_experts > 0 ? std::min(meta[size_t(l)].n_experts, cap_experts) : 0;
