@@ -899,6 +899,9 @@ TransferBound TimeSource::transfer_ms(interfaces::WorkStage::Device direction, H
       out.ms = exact_ms;
       out.noise_ms = exact_noise;
       out.sample_count = exact_count;
+      out.seg_tag = 1;
+      out.min_ms = exact_ms - exact_noise;
+      out.max_ms = exact_ms;
       out.seg_w_lo = bytes;
       out.seg_w_hi = bytes;
       return out;
@@ -914,6 +917,14 @@ TransferBound TimeSource::transfer_ms(interfaces::WorkStage::Device direction, H
       out.linear_interp_ms = b.linear_interp_ms;
       out.seg_w_lo = b.seg_w_lo;
       out.seg_w_hi = b.seg_w_hi;
+      out.seg_tag = b.seg_tag;
+      out.min_ms = b.min_ms;
+      out.max_ms = b.max_ms;
+      out.rule_b_dropped = b.rule_b_dropped;
+      out.bracket_lo_work = b.bracket_lo_work;
+      out.bracket_lo_ms = b.bracket_lo_ms;
+      out.bracket_hi_work = b.bracket_hi_work;
+      out.bracket_hi_ms = b.bracket_hi_ms;
       if (collect_basis) out.basis = b.basis;
       return out;
     }
@@ -980,6 +991,14 @@ TransferBound TimeSource::residency_change_ms(ResidencySeries::Direction directi
   out.sample_count = b.sample_count;
   out.seg_w_lo = b.seg_w_lo;
   out.seg_w_hi = b.seg_w_hi;
+  out.seg_tag = b.seg_tag;
+  out.min_ms = b.min_ms;
+  out.max_ms = b.max_ms;
+  out.rule_b_dropped = b.rule_b_dropped;
+  out.bracket_lo_work = b.bracket_lo_work;
+  out.bracket_lo_ms = b.bracket_lo_ms;
+  out.bracket_hi_work = b.bracket_hi_work;
+  out.bracket_hi_ms = b.bracket_hi_ms;
   if (collect_basis) out.basis = b.basis;
   return out;
 }
@@ -1013,6 +1032,14 @@ TransferBound TimeSource::row_buffer_alloc_ms(double bytes, bool collect_basis, 
   out.sample_count = b.sample_count;
   out.seg_w_lo = b.seg_w_lo;
   out.seg_w_hi = b.seg_w_hi;
+  out.seg_tag = b.seg_tag;
+  out.min_ms = b.min_ms;
+  out.max_ms = b.max_ms;
+  out.rule_b_dropped = b.rule_b_dropped;
+  out.bracket_lo_work = b.bracket_lo_work;
+  out.bracket_lo_ms = b.bracket_lo_ms;
+  out.bracket_hi_work = b.bracket_hi_work;
+  out.bracket_hi_ms = b.bracket_hi_ms;
   if (collect_basis) out.basis = b.basis;
   return out;
 }
@@ -1046,8 +1073,44 @@ TransferBound TimeSource::row_buffer_free_ms(double bytes, bool collect_basis, b
   out.sample_count = b.sample_count;
   out.seg_w_lo = b.seg_w_lo;
   out.seg_w_hi = b.seg_w_hi;
+  out.seg_tag = b.seg_tag;
+  out.min_ms = b.min_ms;
+  out.max_ms = b.max_ms;
+  out.rule_b_dropped = b.rule_b_dropped;
+  out.bracket_lo_work = b.bracket_lo_work;
+  out.bracket_lo_ms = b.bracket_lo_ms;
+  out.bracket_hi_work = b.bracket_hi_work;
+  out.bracket_hi_ms = b.bracket_hi_ms;
   if (collect_basis) out.basis = b.basis;
   return out;
+}
+
+std::string transfer_sample_text(const TransferBound& bound, double bytes) {
+  if (!bound.ok) return "none";
+  auto provider = [&] {
+    return "(min_ms=" + fmt_scope_num(bound.min_ms) + ", max_ms=" + fmt_scope_num(bound.max_ms) +
+           ", n=" + std::to_string(bound.sample_count) + ")";
+  };
+  if (bound.seg_tag == 1) {
+    return "exact point bytes=" + std::to_string(uint64_t(bytes)) + " max_ms=" + fmt_scope_num(bound.ms) + " " + provider();
+  }
+  if (bound.seg_tag == 0) {
+    // Fixed cost (graph capture) or a zero-byte move: nothing bracketed.
+    return bound.basis.empty() ? provider() : bound.basis + " " + provider();
+  }
+  const bool rule_b = bound.seg_tag == 2;
+  std::string text = rule_b ? "rule(b)" : "rule(a)";
+  if (bound.bracket_hi_work > 0) {
+    text += " over [bytes=" + std::to_string(uint64_t(bound.bracket_lo_work)) + " (" +
+            fmt_scope_num(bound.bracket_lo_ms) + " ms), bytes=" + std::to_string(uint64_t(bound.bracket_hi_work)) +
+            " (" + fmt_scope_num(bound.bracket_hi_ms) + " ms)]";
+  } else if (!bound.basis.empty()) {
+    text = bound.basis;
+  }
+  text += rule_b ? " ray from lo " : " cap from hi ";
+  text += "= " + fmt_scope_num(bound.ms) + " ms at bytes=" + std::to_string(uint64_t(bytes)) + " " + provider();
+  if (bound.rule_b_dropped) text += " [rule(b) dropped]";
+  return text;
 }
 
 TransferBound TimeSource::graph_capture_ms(bool collect_basis) const {
@@ -1060,6 +1123,8 @@ TransferBound TimeSource::graph_capture_ms(bool collect_basis) const {
   out.ms = speed_->graph_capture_ms.value;
   out.noise_ms = std::max(0.0, speed_->graph_capture_ms.spread_ms);
   out.sample_count = speed_->graph_capture_ms.sample_count;
+  out.max_ms = out.ms;
+  out.min_ms = std::max(0.0, out.ms - out.noise_ms);
   if (collect_basis) out.basis = "measured fixed cost";
   return out;
 }

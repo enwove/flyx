@@ -40,6 +40,33 @@ std::string num(double v) {
   return buf;
 }
 
+// Full round-trip precision: a move's parts must sum to its total when parsed back.
+std::string num_exact(double v) {
+  char buf[40];
+  std::snprintf(buf, sizeof(buf), "%.17g", v);
+  return buf;
+}
+
+}  // namespace
+
+std::string format_move_parts_json(const MoveCostBreakdown& breakdown) {
+  std::string out = "[";
+  for (size_t i = 0; i < breakdown.parts.size(); ++i) {
+    const auto& part = breakdown.parts[i];
+    if (i) out += ",";
+    out += "{\"kind\":\"" + json_escape(part.kind) + "\",\"action\":\"" + json_escape(part.action) +
+           "\",\"series\":\"" + json_escape(part.series) + "\",\"count\":" + std::to_string(part.count);
+    if (part.kind == "experts") out += ",\"experts\":" + std::to_string(part.experts);
+    out += ",\"bytes\":" + std::to_string(part.bytes);
+    if (part.action == "drop") out += std::string(",\"has_host_copy\":") + (part.has_host_copy ? "true" : "false");
+    out += ",\"ms\":" + num_exact(part.ms) + ",\"gb_per_s\":" + num_exact(part.gb_per_s) +
+           ",\"sample\":\"" + json_escape(part.sample) + "\"}";
+  }
+  return out + "]";
+}
+
+namespace {
+
 std::string plan_json(const OffloadPlan& p) {
   char buf[256];
   std::snprintf(
@@ -437,6 +464,8 @@ std::string format_lookup_trace(const PlanPrices& prices, const WorkKey& key, co
          ",\"move_out_ms\":" + num(gl.move_out_ms) +
          ",\"pass_ms\":" + num(gl.pass_ms) +
          ",\"move_back_ms\":" + num(gl.move_back_ms) +
+         ",\"move_out_parts\":" + format_move_parts_json(gl.move_out_parts) +
+         ",\"move_back_parts\":" + format_move_parts_json(gl.move_back_parts) +
          ",\"priced_ok\":" + std::string(gl.priced_ok ? "true" : "false") +
          ",\"pricing_method\":\"" + std::string(gl.priced_whole_graph ? "whole_graph" : "stage_sum") + "\"" +
          ",\"kept_items\":" + string_array_json(gl.kept_items);

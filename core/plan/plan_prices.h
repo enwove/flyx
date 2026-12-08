@@ -313,6 +313,12 @@ struct GeneratedLayoutTrace {
   double move_out_ms = 0.0;
   double pass_ms = 0.0;
   double move_back_ms = 0.0;
+  // Where move_out_ms / move_back_ms came from, line by line (workspace alloc/free, each kind of item
+  // dropped or brought back, graph capture), with the measured series and exact sample behind each. Report
+  // only: filled while tracing, from the same move lists and TimeSource the prices were read with; empty
+  // when the layout's moves could not be priced. Each list's parts sum to its move_*_ms.
+  MoveCostBreakdown move_out_parts;
+  MoveCostBreakdown move_back_parts;
   bool priced_ok = false;
   bool priced_whole_graph = false;  // true when "whole_graph", false when "stage_sum"
   std::string missing;

@@ -57,8 +57,25 @@ struct TransferBound {
   std::string basis;  // exact point or two-rule bound (residency; empty for raw copies)
   double seg_w_lo = 0;
   double seg_w_hi = 0;
+  // Which sample provided `ms` (trace only; pricing never reads these):
+  // seg_tag 1 = exact point, 2 = rule (b) ray from the lower bracket, 3 = rule (a) cap from the bracket.
+  // min_ms/max_ms/sample_count describe the providing point; rule_b_dropped says the bracketing
+  // interval lost its rule (b) ray (so rule (a) alone bounds it).
+  int seg_tag = 0;
+  double min_ms = 0;
+  double max_ms = 0;
+  bool rule_b_dropped = false;
+  double bracket_lo_work = 0;  // interior bound: the healthy points it lies between (0 for an exact point)
+  double bracket_lo_ms = 0;
+  double bracket_hi_work = 0;
+  double bracket_hi_ms = 0;
   bool operator==(const TransferBound&) const = default;
 };
+
+// One-line explanation of the sample behind a transfer bound at `bytes`: the exact point (with min/max/n),
+// or rule (b) / rule (a) over the bracketing points, with "[rule(b) dropped]" when the bracket lost its ray.
+// Report-only text for the plan trace; a bound without a measured series says "none".
+std::string transfer_sample_text(const TransferBound& bound, double bytes);
 
 // One batch kind's view of the canonical store: the kind-filtered logical
 // series index plus this kind's block samples. Build once per table build and

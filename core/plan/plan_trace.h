@@ -32,6 +32,11 @@ std::vector<std::string> candidate_assumed_values(const PlanPrices& prices, cons
 // series read with measured points, value bases, build time, and memory bytes.
 std::string format_prices_built_trace(const PlanPrices& prices, double build_ms);
 
+// JSON array of a move list's priced parts (one object per part: kind, action, series, count, [experts],
+// bytes, [has_host_copy on drops], ms, gb_per_s, sample); ms at full round-trip precision so the parts
+// parse back to the list's total. Shared by every generated_layouts writer.
+std::string format_move_parts_json(const MoveCostBreakdown& breakdown);
+
 // Lookup record (Section 8 R5): input (batch kind, request context/rows, cuts),
 // split runs and fragments, every candidate's total or pruning lower bound,
 // plan picked and certified vs cheapest-priceable status, price parts, winner

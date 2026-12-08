@@ -211,6 +211,9 @@ struct BuiltDualPrices {
   std::vector<uint8_t> exec_whole_graph;
   std::vector<double> opt_compute_ms;
   std::vector<uint8_t> opt_whole_graph;
+  // Trace only (opts.collect_trace): per layout, where its move_out / move_back ms came from.
+  std::vector<std::pair<MoveCostBreakdown, MoveCostBreakdown>> exec_move_parts;
+  std::vector<std::pair<MoveCostBreakdown, MoveCostBreakdown>> opt_move_parts;
   std::optional<PlanPrices> exec_prices;
   std::optional<PlanPrices> opt_prices;
   PickScratch opt_scratch;
@@ -314,6 +317,24 @@ void build_dual_prices_bundle(const PlanFacts& facts, const PlanState& state, co
   compute_layout_balance_metrics(facts, pricer, key, state.session_kv, split, out.opt_layouts, out.opt_compute_ms);
   compute_whole_graph_flags(facts, key, out.exec_layouts, out.exec_whole_graph);
   compute_whole_graph_flags(facts, key, out.opt_layouts, out.opt_whole_graph);
+  out.exec_move_parts.clear();
+  out.opt_move_parts.clear();
+  if (opts.collect_trace) {
+    // An optimal layout may move weights at runtime the backend cannot yet (ideal PCIe); the executable ones may not.
+    auto explain = [&](const std::vector<LayoutGenerator::Layout>& lays, bool optimal,
+                       std::vector<std::pair<MoveCostBreakdown, MoveCostBreakdown>>& parts_out) {
+      parts_out.resize(lays.size());
+      for (size_t i = 0; i < lays.size(); ++i) {
+        const OffloadPlan& plan = lays[i].plan;
+        (void)move_cost.price_move_list(plan.moves_before, facts, state, &plan, true, optimal, nullptr,
+                                        &parts_out[i].first);
+        (void)move_cost.price_move_list(plan.moves_after, facts, state, nullptr, false, optimal, nullptr,
+                                        &parts_out[i].second);
+      }
+    };
+    explain(out.exec_layouts, false, out.exec_move_parts);
+    explain(out.opt_layouts, true, out.opt_move_parts);
+  }
 
   std::vector<OffloadPlan> exec_plans;
   exec_plans.reserve(out.exec_layouts.size());
@@ -374,6 +395,16 @@ void record_generated_traces(const BuiltDualPrices& bundle, const PickScratch& e
     assign_string_in_place(tr.transfer_missing, lay.transfer_missing);
     tr.priced_whole_graph = whole_graph;
     assign_string_vec_in_place(tr.kept_items, lay.kept_items);
+    // Built once with the bundle (same lists, facts, state and TimeSource as the prices' own move pricing):
+    // copied in place so a steady-state lookup allocates nothing.
+    const auto& parts = is_opt ? bundle.opt_move_parts : bundle.exec_move_parts;
+    if (cand_idx < parts.size()) {
+      tr.move_out_parts = parts[cand_idx].first;
+      tr.move_back_parts = parts[cand_idx].second;
+    } else {
+      tr.move_out_parts.parts.clear();
+      tr.move_back_parts.parts.clear();
+    }
 
     tr.priced_ok = false;
     tr.total_ms = 0.0;

@@ -486,6 +486,11 @@ TwoRuleSeriesBound evaluate_two_rule_series_bound(const LogicalMeasurementSeries
       const auto& hi = ls.points[hii];
       const double bound_a = std::max(lo.max_ms, hi.max_ms);
       const bool dropped = is_dropped(loi, hii);
+      out.rule_b_dropped = dropped;
+      out.bracket_lo_work = lo.work;
+      out.bracket_lo_ms = lo.max_ms;
+      out.bracket_hi_work = hi.work;
+      out.bracket_hi_ms = hi.max_ms;
       const double scale = (lo.work > 0) ? (w / lo.work) : 1.0;
       const double bound_b = dropped ? bound_a : lo.max_ms * scale;
       out.ok = true;

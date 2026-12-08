@@ -359,6 +359,12 @@ struct TwoRuleSeriesBound {
   double seg_w_lo = 0;  // closed affine segment [seg_w_lo, seg_w_hi] on which bound_ms & noise_ms are affine
   double seg_w_hi = 0;
   int seg_tag = 0;      // 1 = exact point, 2 = rule(b) linear ray, 3 = rule(a) flat cap
+  bool rule_b_dropped = false;  // bracketing interval had its rule (b) ray dropped (rule (a) cap alone)
+  // Bracketing healthy points of an interior bound (both 0 for an exact point): where the rules read from.
+  double bracket_lo_work = 0;
+  double bracket_lo_ms = 0;
+  double bracket_hi_work = 0;
+  double bracket_hi_ms = 0;
   std::string basis;
 };
 

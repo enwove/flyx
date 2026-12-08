@@ -5,7 +5,9 @@
 // Same-residency return (B -> R0 when B == R0) costs 0 (never double-charges).
 // Non-same-residency return checks destination R0's cache state.
 #include <cmath>
+#include <cstdint>
 #include <string>
+#include <vector>
 
 #include "core/plan/move_cost.h"
 #include "core/plan/plan_facts.h"
@@ -290,6 +292,311 @@ void serving_loan_uses_serving_measurements() {
   check(between.ok && near(between.ms, 200), "a wider pre-open point supplies the cap when the ray is contradicted");
 }
 
+// ---------------------------------------------------------------------------
+// MoveCostBreakdown: where each move list's ms came from. Report only: the parts of a list sum to the
+// PricedTime, and a nullptr breakdown prices exactly the same.
+// ---------------------------------------------------------------------------
+
+bool contains(const std::string& text, const char* needle) { return text.find(needle) != std::string::npos; }
+
+const plan::MoveCostPart* find_part(const plan::MoveCostBreakdown& b, const char* kind, const char* action,
+                                    const char* series = nullptr, int has_host_copy = -1) {
+  for (const auto& part : b.parts) {
+    if (part.kind == kind && part.action == action && (!series || part.series == series) &&
+        (has_host_copy < 0 || part.has_host_copy == (has_host_copy != 0))) {
+      return &part;
+    }
+  }
+  return nullptr;
+}
+
+void check_breakdown_sums(const plan::PricedTime& priced, const plan::MoveCostBreakdown& b, const std::string& label) {
+  check(priced.ok, label + ": list priced");
+  check(near(b.sum_ms(), priced.ms), label + ": parts sum to the list's ms (" + std::to_string(b.sum_ms()) + " vs " +
+                                         std::to_string(priced.ms) + ")");
+}
+
+plan::MoveStep step_of(plan::MoveStep::Action action, int layer, uint64_t bytes, bool has_host_copy,
+                       bool ideal = false) {
+  plan::MoveStep step;
+  step.action = action;
+  step.layer = layer;
+  step.bytes = bytes;
+  step.has_host_copy = has_host_copy;
+  step.ideal_pcie = ideal;
+  return step;
+}
+
+void install_pcie(plan::SpeedTable& speed, interfaces::WorkStage::Device device, plan::HostMemoryClass lane,
+                  const std::vector<std::pair<double, double>>& bytes_ms) {
+  plan::MeasurementSeries series;
+  series.varies = plan::MeasurementSeries::Varies::bytes;
+  series.device = device;
+  series.host_memory_class = lane;
+  for (const auto& [bytes, ms] : bytes_ms) series.points.push_back({0, 0, 0, bytes, ms, ms, 3, bytes});
+  check(plan::insert_measurement_series(speed, series, nullptr), "install a PCIe series");
+}
+
+// Serving loan: the sample behind a workspace allocation is the exact point, the rule (b) ray, or the rule (a)
+// cap; across the serving -> pre-open seam the contradicted rule (b) ray is dropped and says so.
+void breakdown_serving_row_buffer_samples() {
+  plan::PlanFacts facts;
+  for (bool release : {false, true}) {
+    // Serving ladder: 1000 B -> 6 ms (3 ms for the free), 4000 B -> 12 ms (6 ms).
+    const double k = release ? 0.5 : 1.0;
+    check(plan::record_row_buffer_point(facts.speed_table, release, 1000, 6 * k, 6 * k, 3, nullptr, true),
+          "serving ladder low point");
+    check(plan::record_row_buffer_point(facts.speed_table, release, 4000, 12 * k, 12 * k, 3, nullptr, true),
+          "serving ladder high point");
+  }
+  const plan::TimeSource time(facts.speed_table, plan::BatchKind::single);
+  const plan::MoveCost moves(time);
+
+  auto alloc_at = [&](uint64_t bytes) {
+    plan::MoveList list;
+    list.steps.push_back(step_of(plan::MoveStep::Action::alloc_row_buffers, -1, bytes, false));
+    plan::MoveCostBreakdown parts;
+    const auto priced = moves.price_move_list(list, facts, {}, nullptr, false, false, nullptr, &parts);
+    check_breakdown_sums(priced, parts, "alloc " + std::to_string(bytes));
+    check(parts.parts.size() == 1, "one workspace part");
+    return std::make_pair(priced, parts);
+  };
+
+  {
+    const auto [priced, parts] = alloc_at(1000);
+    const auto* p = find_part(parts, "row_buffer_alloc", "alloc", "serving_row_buffer_alloc");
+    check(p && p->bytes == 1000 && near(p->ms, 6.0) && p->count == 1, "exact serving point: bytes, ms, series");
+    check(p && contains(p->sample, "exact point bytes=1000 max_ms=6") && contains(p->sample, "min_ms=6") &&
+              contains(p->sample, "n=3"),
+          "exact point sample names max_ms with min_ms and n: " + (p ? p->sample : std::string("missing")));
+  }
+  {
+    const auto [priced, parts] = alloc_at(1500);
+    const auto* p = find_part(parts, "row_buffer_alloc", "alloc", "serving_row_buffer_alloc");
+    check(p && near(p->ms, 9.0) && contains(p->sample, "rule(b)") && contains(p->sample, "ray from lo") &&
+              !contains(p->sample, "dropped"),
+          "interior point under the rule (b) ray says rule(b) from lo: " + (p ? p->sample : std::string("missing")));
+  }
+  {
+    const auto [priced, parts] = alloc_at(3900);
+    const auto* p = find_part(parts, "row_buffer_alloc", "alloc", "serving_row_buffer_alloc");
+    check(p && near(p->ms, 12.0) && contains(p->sample, "rule(a)") && contains(p->sample, "cap from hi") &&
+              !contains(p->sample, "dropped"),
+          "near the high point the rule (a) cap is tighter: " + (p ? p->sample : std::string("missing")));
+  }
+  {
+    // A free of the same loan uses the serving free series.
+    plan::MoveList list;
+    list.steps.push_back(step_of(plan::MoveStep::Action::free_row_buffers, -1, 1000, false));
+    plan::MoveCostBreakdown parts;
+    const auto priced = moves.price_move_list(list, facts, {}, nullptr, false, false, nullptr, &parts);
+    check_breakdown_sums(priced, parts, "serving free");
+    const auto* p = find_part(parts, "row_buffer_free", "free", "serving_row_buffer_free");
+    check(p && near(p->ms, 3.0) && contains(p->sample, "exact point"), "serving free reads the serving free series");
+  }
+
+  // The seam: one serving point (1000 B -> 6 ms) plus wider pre-open points (4000 B -> 200 ms). The ray from the
+  // serving point is contradicted by the pre-open regime, so rule (b) is dropped and the cap prices it.
+  plan::PlanFacts seam;
+  check(plan::record_row_buffer_point(seam.speed_table, false, 1000, 90, 90, 3, nullptr), "pre-open low point");
+  check(plan::record_row_buffer_point(seam.speed_table, false, 4000, 200, 200, 3, nullptr), "pre-open high point");
+  check(plan::record_row_buffer_point(seam.speed_table, false, 1000, 6, 6, 3, nullptr, true), "serving point");
+  const plan::TimeSource seam_time(seam.speed_table, plan::BatchKind::single);
+  const plan::MoveCost seam_moves(seam_time);
+  plan::MoveList list;
+  list.steps.push_back(step_of(plan::MoveStep::Action::alloc_row_buffers, -1, 2000, false));
+  plan::MoveCostBreakdown parts;
+  const auto priced = seam_moves.price_move_list(list, seam, {}, nullptr, false, false, nullptr, &parts);
+  check_breakdown_sums(priced, parts, "seam");
+  const auto* p = find_part(parts, "row_buffer_alloc", "alloc", "serving_row_buffer_alloc");
+  check(p && near(p->ms, 200.0) && contains(p->sample, "rule(a)") && contains(p->sample, "[rule(b) dropped]"),
+        "across the serving -> pre-open seam rule(a) prices it and rule(b) is reported dropped: " +
+            (p ? p->sample : std::string("missing")));
+  check(p && p->sample.find("bytes=1000") != std::string::npos && p->sample.find("bytes=4000") != std::string::npos,
+        "the sample names the bracketing points");
+}
+
+// A layout that moves weights (ideal PCIe) uses the layout-independent pre-open workspace series.
+void breakdown_preopen_row_buffers_when_ideal_pcie() {
+  plan::PlanFacts facts;
+  facts.memory.layers.resize(1);
+  for (bool release : {false, true}) {
+    check(plan::record_row_buffer_point(facts.speed_table, release, 1000, 90, 90, 3, nullptr), "pre-open low");
+    check(plan::record_row_buffer_point(facts.speed_table, release, 4000, 200, 200, 3, nullptr), "pre-open high");
+    // A serving series exists too; the moved weights must not read it.
+    check(plan::record_row_buffer_point(facts.speed_table, release, 1000, 6, 6, 3, nullptr, true), "serving");
+  }
+  const plan::TimeSource time(facts.speed_table, plan::BatchKind::single);
+  const plan::MoveCost moves(time);
+
+  plan::MoveList before;
+  before.steps.push_back(step_of(plan::MoveStep::Action::drop_dense_layer, 0, 1000, true, true));
+  before.steps.push_back(step_of(plan::MoveStep::Action::alloc_row_buffers, -1, 1000, false));
+  plan::MoveCostBreakdown out_parts;
+  const auto out = moves.price_move_list(before, facts, {}, nullptr, false, true, nullptr, &out_parts);
+  check_breakdown_sums(out, out_parts, "ideal outward");
+  const auto* alloc = find_part(out_parts, "row_buffer_alloc", "alloc", "preopen_row_buffer_alloc");
+  check(alloc && near(alloc->ms, 90.0) && contains(alloc->sample, "exact point bytes=1000 max_ms=90"),
+        "ideal outward allocation reads the pre-open series");
+  check(!find_part(out_parts, "row_buffer_alloc", "alloc", "serving_row_buffer_alloc"), "no serving allocation part");
+
+  plan::MoveList after;
+  after.steps.push_back(step_of(plan::MoveStep::Action::free_row_buffers, -1, 4000, false));
+  after.steps.push_back(step_of(plan::MoveStep::Action::bring_in_dense_layer, 0, 1000, true, true));
+  plan::MoveCostBreakdown back_parts;
+  // The bring-in needs a PCIe series; the free is read first.
+  install_pcie(facts.speed_table, interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pinned,
+               {{1000, 1.0}, {4000, 2.0}});
+  const plan::TimeSource time2(facts.speed_table, plan::BatchKind::single);
+  const plan::MoveCost moves2(time2);
+  const auto back = moves2.price_move_list(after, facts, {}, nullptr, false, true, nullptr, &back_parts);
+  check_breakdown_sums(back, back_parts, "ideal return");
+  const auto* free_part = find_part(back_parts, "row_buffer_free", "free", "preopen_row_buffer_free");
+  check(free_part && near(free_part->ms, 200.0) && contains(free_part->sample, "exact point bytes=4000"),
+        "ideal return free reads the pre-open free series");
+}
+
+// Dropped items: a host copy makes the drop free ("host_copy_free"); without one the drop is a D2H copy. Brought-back
+// items carry bytes, ms, GB/s, series and sample, per kind (embed, head, dense layer).
+void breakdown_dense_head_embed_moves() {
+  plan::PlanFacts facts;
+  facts.memory.layers.resize(5);
+  facts.memory.layers[0].kind = interfaces::LayerKind::embed;
+  for (int l = 1; l <= 3; ++l) facts.memory.layers[size_t(l)].kind = interfaces::LayerKind::transformer;
+  facts.memory.layers[4].kind = interfaces::LayerKind::head;
+  facts.memory.layers[4].dense_host_class = plan::HostMemoryClass::pageable;
+  install_pcie(facts.speed_table, interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pinned,
+               {{1000, 1.0}, {4000, 2.0}});
+  install_pcie(facts.speed_table, interfaces::WorkStage::Device::pcie_d2h, plan::HostMemoryClass::pinned,
+               {{1000, 3.0}, {4000, 5.0}});
+  install_pcie(facts.speed_table, interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pageable,
+               {{1000, 4.0}, {4000, 8.0}});
+  install_pcie(facts.speed_table, interfaces::WorkStage::Device::pcie_d2h, plan::HostMemoryClass::pageable,
+               {{1000, 6.0}, {4000, 9.0}});
+  const plan::TimeSource time(facts.speed_table, plan::BatchKind::single);
+  const plan::MoveCost moves(time);
+  using Action = plan::MoveStep::Action;
+
+  plan::MoveList before;
+  before.steps.push_back(step_of(Action::drop_dense_layer, 1, 1000, true, true));   // host copy: free
+  before.steps.push_back(step_of(Action::drop_dense_layer, 2, 1000, true, true));   // host copy: free
+  before.steps.push_back(step_of(Action::drop_dense_layer, 3, 1500, false, true));  // D2H, rule (b)
+  before.steps.push_back(step_of(Action::drop_dense_layer, 4, 4000, false, true));  // head D2H, exact, pageable
+  before.steps.push_back(step_of(Action::drop_dense_layer, 0, 1000, true, true));   // embed, host copy
+  plan::MoveCostBreakdown out_parts;
+  bool ideal = false;
+  const auto out = moves.price_move_list(before, facts, {}, nullptr, false, true, &ideal, &out_parts);
+  check(ideal, "dropping dense layers at runtime is the ideal PCIe lane");
+  check_breakdown_sums(out, out_parts, "dense drops");
+  check(near(out.ms, 4.5 + 9.0), "only the two copies without a host copy cost anything (rule(b) 4.5 + exact 9)");
+
+  const auto* host = find_part(out_parts, "dense_layer", "drop", "none (host copy)", 1);
+  check(host && host->count == 2 && host->bytes == 2000 && host->ms == 0.0 && host->sample == "host_copy_free",
+        "host-copy dense drops are priced exactly 0.0 with sample host_copy_free");
+  const auto* d2h = find_part(out_parts, "dense_layer", "drop", "pcie_d2h/pinned", 0);
+  check(d2h && d2h->count == 1 && d2h->bytes == 1500 && near(d2h->ms, 4.5),
+        "a drop without a host copy is a pinned D2H copy priced by the rule (b) ray (3.0 ms * 1.5)");
+  check(d2h && contains(d2h->sample, "rule(b)") && !contains(d2h->sample, "dropped") &&
+            near(d2h->gb_per_s, 1500.0 / (4.5 * 1e6)),
+        "the D2H copy names its rule and has a rate: " + (d2h ? d2h->sample : std::string("missing")));
+  const auto* head = find_part(out_parts, "head", "drop", "pcie_d2h/pageable", 0);
+  check(head && head->bytes == 4000 && near(head->ms, 9.0) && contains(head->sample, "exact point bytes=4000 max_ms=9"),
+        "the head drops over the pageable D2H series with its exact point");
+  check(head && near(head->gb_per_s, 4000.0 / (9.0 * 1e6)), "gb_per_s = bytes / (ms * 1e6)");
+  const auto* embed = find_part(out_parts, "embed", "drop", "none (host copy)", 1);
+  check(embed && embed->count == 1 && embed->ms == 0.0, "the embed is its own kind");
+
+  plan::MoveList after;
+  after.steps.push_back(step_of(Action::bring_in_dense_layer, 1, 1000, true, true));  // exact
+  after.steps.push_back(step_of(Action::bring_in_dense_layer, 2, 1500, true, true));  // rule (b)
+  after.steps.push_back(step_of(Action::bring_in_dense_layer, 4, 4000, true, true));  // head, pageable, exact
+  after.steps.push_back(step_of(Action::bring_in_dense_layer, 0, 1000, true, true));  // embed, exact
+  plan::MoveCostBreakdown back_parts;
+  const auto back = moves.price_move_list(after, facts, {}, nullptr, false, true, nullptr, &back_parts);
+  check_breakdown_sums(back, back_parts, "dense returns");
+  const auto* dense = find_part(back_parts, "dense_layer", "bring_in", "pcie_h2d/pinned");
+  check(dense && dense->count == 2 && dense->bytes == 2500 && near(dense->ms, 1.0 + 1.5) &&
+            near(dense->gb_per_s, 2500.0 / (dense->ms * 1e6)),
+        "two dense layers share one pinned H2D line with summed bytes, ms and rate");
+  check(dense && contains(dense->sample, "exact point bytes=1000") && contains(dense->sample, "rule(b)"),
+        "the line lists the exact point and the rule (b) sample: " + (dense ? dense->sample : std::string("missing")));
+  const auto* head_back = find_part(back_parts, "head", "bring_in", "pcie_h2d/pageable");
+  check(head_back && head_back->bytes == 4000 && near(head_back->ms, 8.0) &&
+            near(head_back->gb_per_s, 4000.0 / (8.0 * 1e6)) && contains(head_back->sample, "exact point"),
+        "the head returns over the pageable H2D series");
+  check(find_part(back_parts, "embed", "bring_in", "pcie_h2d/pinned"), "the embed returns as its own kind");
+
+  // Many different samples in one line are summarized by kind with the range they span.
+  plan::MoveList many;
+  for (int i = 0; i < 5; ++i) {
+    many.steps.push_back(step_of(Action::bring_in_dense_layer, 1 + (i % 3), uint64_t(1000 + 200 * i), true, true));
+  }
+  plan::MoveCostBreakdown many_parts;
+  const auto many_priced = moves.price_move_list(many, facts, {}, nullptr, false, true, nullptr, &many_parts);
+  check_breakdown_sums(many_priced, many_parts, "five different dense returns");
+  const auto* many_line = find_part(many_parts, "dense_layer", "bring_in", "pcie_h2d/pinned");
+  check(many_line && many_line->count == 5 &&
+            many_line->sample == "1 exact, 4 rule(b) over bytes [1000 (1 ms), 1800 (1.8 ms)]",
+        "five different samples are summarized by kind and range: " +
+            (many_line ? many_line->sample : std::string("missing")));
+
+  // A nullptr breakdown prices the same list to the same bits.
+  const auto plain = moves.price_move_list(before, facts, {}, nullptr, false, true);
+  check(plain == out, "a breakdown never changes the price");
+}
+
+// Experts: the batched residency calls and host-copy drops; graph capture when the destination graph is uncached.
+void breakdown_experts_and_graph_capture() {
+  plan::PlanFacts facts;
+  facts.speed_table = speed_with_residency();
+  facts.abilities.graph_widths = {64};
+  const plan::TimeSource time(facts.speed_table, plan::BatchKind::single);
+  const plan::MoveCost moves(time);
+  using Action = plan::MoveStep::Action;
+  plan::MoveStep drop = step_of(Action::drop_experts, 0, 1 << 20, false);
+  drop.from_experts = 4;
+  drop.to_experts = 8;
+  plan::MoveStep host_drop = step_of(Action::drop_experts, 1, 1 << 20, true);
+  host_drop.from_experts = 4;
+  host_drop.to_experts = 6;
+  plan::MoveList before;
+  before.steps = {drop, host_drop};
+  const plan::OffloadPlan destination = plan(8);
+  plan::MoveCostBreakdown parts;
+  const auto priced = moves.price_move_list(before, facts, {}, &destination, true, false, nullptr, &parts);
+  check_breakdown_sums(priced, parts, "experts and capture");
+  const auto* shrink = find_part(parts, "experts", "drop", "residency_shrink", 0);
+  check(shrink && shrink->count == 1 && shrink->experts == 4 && shrink->bytes == (1u << 20) && near(shrink->ms, 0.5) &&
+            contains(shrink->sample, "exact point bytes=1048576"),
+        "batched expert evict is one residency_shrink line with its exact point");
+  const auto* hosted = find_part(parts, "experts", "drop", "none (host copy)", 1);
+  check(hosted && hosted->experts == 2 && hosted->ms == 0.0 && hosted->sample == "host_copy_free",
+        "an expert drop with a host copy is priced 0 (host_copy_free)");
+  const auto* capture = find_part(parts, "graph_capture", "capture", "graph_capture_fixed_cost");
+  check(capture && near(capture->ms, 0.5) && contains(capture->sample, "measured fixed cost"),
+        "an uncached destination graph charges graph_capture once");
+
+  plan::MoveStep grow = step_of(Action::bring_in_experts, 0, 1 << 20, true);
+  grow.from_experts = 4;
+  grow.to_experts = 8;
+  plan::MoveList after;
+  after.steps = {grow};
+  plan::MoveCostBreakdown back_parts;
+  const auto back = moves.price_move_list(after, facts, {}, nullptr, false, false, nullptr, &back_parts);
+  check_breakdown_sums(back, back_parts, "expert return");
+  const auto* grown = find_part(back_parts, "experts", "bring_in", "residency_grow");
+  check(grown && near(grown->ms, 0.7) && near(grown->gb_per_s, double(1 << 20) / (0.7 * 1e6)),
+        "expert return is a residency_grow line with its rate");
+
+  // A refusal leaves no half-built breakdown.
+  plan::MoveList bad;
+  bad.steps = {step_of(Action::drop_dense_layer, 0, 1000, false, true)};
+  plan::MoveCostBreakdown refused;
+  refused.parts.push_back({});
+  const auto refusal = moves.price_move_list(bad, facts, {}, nullptr, false, false, nullptr, &refused);
+  check(!refusal.ok && refused.parts.empty(), "a refused list clears the breakdown");
+}
+
 }  // namespace
 
 int main() {
@@ -299,5 +606,9 @@ int main() {
   own_row_buffers_measured_alloc_and_free();
   dense_returns_are_priced_per_item();
   serving_loan_uses_serving_measurements();
+  breakdown_serving_row_buffer_samples();
+  breakdown_preopen_row_buffers_when_ideal_pcie();
+  breakdown_dense_head_embed_moves();
+  breakdown_experts_and_graph_capture();
   return flyx::test::finish("move_cost_test");
 }

@@ -7,10 +7,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <limits>
 #include <string>
 #include <vector>
+
+#include <nlohmann/json.hpp>
 
 #include "core/plan/move_cost.h"
 #include "core/plan/offload_planner.h"
@@ -578,6 +581,61 @@ void test_balance_w_star_and_trace() {
   }
 }
 
+// Parses a lookup trace and checks every generated layout's move_out_parts / move_back_parts against the
+// layout's own move_*_ms: the lists parse, carry their fields, and sum to the totals within 1e-9.
+nlohmann::ordered_json check_move_parts_in_trace(const std::string& jsonl, const PickScratch& sc,
+                                                 const std::string& label) {
+  nlohmann::ordered_json doc = nlohmann::ordered_json::parse(jsonl, nullptr, false);
+  check(!doc.is_discarded() && doc.contains("generated_layouts"), label + ": the lookup trace parses as JSON");
+  if (doc.is_discarded() || !doc.contains("generated_layouts")) return doc;
+  const auto& layouts = doc["generated_layouts"];
+  check(layouts.size() == sc.generated_layouts.size(), label + ": one trace entry per generated layout");
+  size_t priced = 0;
+  for (size_t i = 0; i < layouts.size() && i < sc.generated_layouts.size(); ++i) {
+    const auto& gl = sc.generated_layouts[i];
+    for (const char* dir : {"move_out", "move_back"}) {
+      const auto& parts = layouts[i][std::string(dir) + "_parts"];
+      check(parts.is_array(), label + ": " + dir + "_parts is an array");
+      double sum = 0.0;
+      for (const auto& part : parts) {
+        for (const char* key : {"kind", "action", "series", "count", "bytes", "ms", "gb_per_s", "sample"}) {
+          check(part.contains(key), label + ": part has " + key);
+        }
+        sum += part["ms"].get<double>();
+        if (part["ms"].get<double>() > 0) {
+          check(std::fabs(part["gb_per_s"].get<double>() -
+                          double(part["bytes"].get<uint64_t>()) / (part["ms"].get<double>() * 1e6)) < 1e-12,
+                label + ": gb_per_s = bytes / (ms * 1e6)");
+        }
+      }
+      const double total = std::string(dir) == "move_out" ? gl.move_out_ms : gl.move_back_ms;
+      if (gl.priced_ok) {
+        check(std::fabs(sum - total) <= 1e-9, label + ": layout " + std::to_string(i) + " " + dir +
+                                                  " parts sum " + std::to_string(sum) + " == " +
+                                                  std::to_string(total));
+      }
+    }
+    if (gl.priced_ok) ++priced;
+  }
+  check(priced > 0, label + ": some layout priced");
+  return doc;
+}
+
+const nlohmann::ordered_json* find_trace_part(const nlohmann::ordered_json& layout, const char* list,
+                                               const char* kind, const char* action) {
+  for (const auto& part : layout[list]) {
+    if (part["kind"] == kind && part["action"] == action) return &part;
+  }
+  return nullptr;
+}
+
+const nlohmann::ordered_json* find_optimal_layout(const nlohmann::ordered_json& doc, int width) {
+  for (const auto& layout : doc["generated_layouts"]) {
+    if (layout["optimal"].get<bool>() && layout["width"].get<int>() == width) return &layout;
+  }
+  return nullptr;
+}
+
 // -----------------------------------------------------------------------------
 // Test 5: Optimal vs Executable gap when runtime whole-layer move is missing
 // -----------------------------------------------------------------------------
@@ -661,6 +719,67 @@ void test_optimal_vs_executable_gap_and_trace() {
           "trace emits missing_actions runtime_whole_layer_move");
     check(jsonl.find("\"optimal_plan\":{") != std::string::npos, "trace emits optimal_plan");
 
+    // Where each layout's moves cost came from: the optimal width-64 layout drops two dense layers at runtime (their
+    // host copies make the drops free) and returns them over the pinned H2D series.
+    {
+      const auto doc = check_move_parts_in_trace(jsonl, sc, "gap trace");
+      const auto* wide = find_optimal_layout(doc, 64);
+      check(wide != nullptr, "the optimal width-64 layout is traced");
+      if (wide) {
+        const auto* drop = find_trace_part(*wide, "move_out_parts", "dense_layer", "drop");
+        check(drop && (*drop)["count"] == 2 && (*drop)["bytes"].get<uint64_t>() == 400 * kMB &&
+                  (*drop)["has_host_copy"].get<bool>() && (*drop)["ms"].get<double>() == 0.0 &&
+                  (*drop)["series"] == "none (host copy)" && (*drop)["sample"] == "host_copy_free",
+              "dense drops with a host copy: 2 layers, 400 MB, ms 0.0, host_copy_free");
+        const auto* back = find_trace_part(*wide, "move_back_parts", "dense_layer", "bring_in");
+        check(back && (*back)["count"] == 2 && (*back)["bytes"].get<uint64_t>() == 400 * kMB &&
+                  (*back)["series"] == "pcie_h2d/pinned" && (*back)["ms"].get<double>() > 0 &&
+                  (*back)["gb_per_s"].get<double>() > 0 &&
+                  (*back)["sample"].get<std::string>().find("rule(") != std::string::npos,
+              "dense returns: series, bytes, ms, GB/s and rule sample");
+        const auto* graph = find_trace_part(*wide, "move_out_parts", "graph_capture", "capture");
+        (void)graph;  // present only where the destination graph is uncached
+        if (std::getenv("FLYX_PRINT_MOVE_PARTS")) {
+          std::cout << "[MOVE_PARTS_SAMPLE] move_out_parts=" << (*wide)["move_out_parts"].dump()
+                    << " move_back_parts=" << (*wide)["move_back_parts"].dump() << "\n";
+        }
+      }
+      // The executable width-16 layout keeps S: no moves at all.
+      for (const auto& layout : doc["generated_layouts"]) {
+        if (!layout["optimal"].get<bool>() && layout["width"].get<int>() == 16) {
+          check(layout["move_out_parts"].empty() || layout["move_out_ms"].get<double>() >= 0.0,
+                "the executable layout's parts list parses");
+        }
+      }
+    }
+
+    // The same scenario without host copies: the drops are real D2H copies on the pinned series.
+    {
+      PlanFacts no_copy = facts;
+      for (auto& lm : no_copy.memory.layers) lm.dense_has_host_copy = false;
+      ++no_copy.memory.version;
+      OffloadPlanner planner2;
+      PickScratch sc2;
+      OffloadPlanner::init_scratch(no_copy, sc2);
+      const PickedPlan picked2 = planner2.pick_offload_plan(no_copy, state, key, split, sc2);
+      check(picked2.plan != nullptr, "the no-host-copy scenario solves");
+      const std::string jsonl2 = format_lookup_trace(*tbl, key, split, picked2, sc2, 25.0);
+      const auto doc2 = check_move_parts_in_trace(jsonl2, sc2, "no host copy trace");
+      const auto* wide = find_optimal_layout(doc2, 64);
+      check(wide != nullptr, "the optimal width-64 layout is traced without host copies");
+      if (wide) {
+        const auto* drop = find_trace_part(*wide, "move_out_parts", "dense_layer", "drop");
+        check(drop && !(*drop)["has_host_copy"].get<bool>() && (*drop)["series"] == "pcie_d2h/pinned" &&
+                  (*drop)["ms"].get<double>() > 0 && (*drop)["bytes"].get<uint64_t>() == 400 * kMB &&
+                  (*drop)["sample"].get<std::string>().find("rule(") != std::string::npos,
+              "dense drops without a host copy are D2H copies with bytes, ms and a rule sample");
+        if (std::getenv("FLYX_PRINT_MOVE_PARTS")) {
+          std::cout << "[MOVE_PARTS_SAMPLE_NO_HOST_COPY] move_out_parts=" << (*wide)["move_out_parts"].dump()
+                    << " move_back_parts=" << (*wide)["move_back_parts"].dump() << "\n";
+        }
+      }
+    }
+
     // Price the executable workspace and make the optimal workspace exceed
     // the measured allocation ladder.
     facts.memory.shared_row_buffers = 16;
@@ -678,6 +797,44 @@ void test_optimal_vs_executable_gap_and_trace() {
     const std::string unknown_trace = format_lookup_trace(*tbl, key, split, unknown, sc, 25.0);
     check(unknown_trace.find("\"gap_status\":\"unknown\",\"gap_ms\":null") != std::string::npos,
           "an unpriced optimal layout emits a null gap");
+    // An unpriced layout traces empty parts: nothing half-priced is explained.
+    {
+      const auto doc = check_move_parts_in_trace(unknown_trace, sc, "unpriced optimal trace");
+      const auto* wide = find_optimal_layout(doc, 64);
+      check(wide && !(*wide)["priced_ok"].get<bool>() && (*wide)["move_out_parts"].empty(),
+            "the unpriced optimal layout lists no move_out parts");
+    }
+
+    // Cover the wide workspace with the measured ladder (pre-open series: the optimal layout moves weights):
+    // the optimal width-64 layout now allocates and frees its own row buffers, and the trace says from which
+    // series and sample.
+    for (bool release : {false, true}) {
+      record_row_buffer_point(facts.speed_table, release, 80 * kMB, 0.1, 0.1, 3, nullptr);
+      record_row_buffer_point(facts.speed_table, release, 160 * kMB, 0.2, 0.2, 3, nullptr);
+      record_row_buffer_point(facts.speed_table, release, 320 * kMB, 0.4, 0.4, 3, nullptr);
+    }
+    ++facts.speed_table.version;
+    const auto covered = planner.pick_offload_plan(facts, state, key, split, sc);
+    check(covered.plan != nullptr, "the covered ladder solves");
+    const std::string covered_trace = format_lookup_trace(*tbl, key, split, covered, sc, 25.0);
+    const auto covered_doc = check_move_parts_in_trace(covered_trace, sc, "workspace trace");
+    const auto* wide = find_optimal_layout(covered_doc, 64);
+    check(wide && (*wide)["priced_ok"].get<bool>(), "the optimal width-64 layout prices once the ladder covers it");
+    if (wide) {
+      const auto* alloc = find_trace_part(*wide, "move_out_parts", "row_buffer_alloc", "alloc");
+      check(alloc && (*alloc)["series"] == "preopen_row_buffer_alloc" &&
+                (*alloc)["bytes"].get<uint64_t>() == 280 * kMB && (*alloc)["ms"].get<double>() > 0 &&
+                (*alloc)["sample"].get<std::string>().find("rule(") != std::string::npos,
+            "workspace allocation: pre-open series, 280 MB, ms and a rule sample");
+      const auto* release = find_trace_part(*wide, "move_back_parts", "row_buffer_free", "free");
+      check(release && (*release)["series"] == "preopen_row_buffer_free" &&
+                (*release)["bytes"].get<uint64_t>() == 280 * kMB && (*release)["ms"].get<double>() > 0,
+            "workspace free: pre-open series, 280 MB, ms");
+      if (std::getenv("FLYX_PRINT_MOVE_PARTS")) {
+        std::cout << "[MOVE_PARTS_SAMPLE_WORKSPACE] move_out_parts=" << (*wide)["move_out_parts"].dump()
+                  << " move_back_parts=" << (*wide)["move_back_parts"].dump() << "\n";
+      }
+    }
   }
 }
 

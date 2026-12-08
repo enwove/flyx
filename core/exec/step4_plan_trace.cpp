@@ -7,6 +7,7 @@
 #include <limits>
 #include <sstream>
 
+#include "core/plan/plan_trace.h"
 #include "core/plan/split_passes.h"
 
 namespace flyx::exec {
@@ -413,6 +414,8 @@ std::string format_unit_trace(const UnitTraceRecord& rec, const plan::PlanPrices
        << ",\"move_out_ms\":" << gl.move_out_ms
        << ",\"pass_ms\":" << gl.pass_ms
        << ",\"move_back_ms\":" << gl.move_back_ms
+       << ",\"move_out_parts\":" << plan::format_move_parts_json(gl.move_out_parts)
+       << ",\"move_back_parts\":" << plan::format_move_parts_json(gl.move_back_parts)
        << ",\"missing\":";
     append_json_escaped(os, gl.missing);
     os << ",\"priced_ok\":" << (gl.priced_ok ? "true" : "false")

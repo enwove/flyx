@@ -3,7 +3,11 @@
 #include "core/plan/move_cost.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <string>
+#include <vector>
 
 namespace flyx::plan {
 
@@ -75,7 +79,8 @@ PricedTime validated_graph_capture(const TimeSource* time, const char* context_r
   return out;
 }
 
-PricedTime validated_row_buffer_move(const TimeSource* time, bool is_free, uint64_t workspace_bytes, bool serving) {
+PricedTime validated_row_buffer_move(const TimeSource* time, bool is_free, uint64_t workspace_bytes, bool serving,
+                                     TransferBound* bound_out = nullptr) {
   PricedTime out;
   const char* leg = is_free ? "return" : "outward";
   const char* fn = is_free ? "row_buffer_free_ms" : "row_buffer_alloc_ms";
@@ -93,6 +98,7 @@ PricedTime validated_row_buffer_move(const TimeSource* time, bool is_free, uint6
     out.missing = b.missing;
     return out;
   }
+  if (bound_out) *bound_out = b;
   out.ok = true;
   out.ms = b.ms;
   out.noise_ms = b.noise_ms;
@@ -100,12 +106,146 @@ PricedTime validated_row_buffer_move(const TimeSource* time, bool is_free, uint6
   return out;
 }
 
+// Trace-only accumulator behind MoveCostBreakdown. Built and touched only when a caller asks for a breakdown.
+class BreakdownBuilder {
+ public:
+  // `bound` (when the line was priced from a measured lookup) names the sample; otherwise `sample` is the
+  // fixed explanation ("host_copy_free", ...).
+  void add(const char* kind, const char* action, const std::string& series, bool has_host_copy, uint64_t count,
+           uint64_t bytes, uint64_t experts, double ms, const TransferBound* bound, double sample_bytes,
+           const char* sample) {
+    Entry* e = nullptr;
+    for (auto& cand : entries_) {
+      if (cand.part.kind == kind && cand.part.action == action && cand.part.series == series &&
+          cand.part.has_host_copy == has_host_copy) {
+        e = &cand;
+        break;
+      }
+    }
+    if (!e) {
+      entries_.emplace_back();
+      e = &entries_.back();
+      e->part.kind = kind;
+      e->part.action = action;
+      e->part.series = series;
+      e->part.has_host_copy = has_host_copy;
+    }
+    e->part.count += count;
+    e->part.experts += experts;
+    e->part.bytes += bytes;
+    e->part.ms += ms;
+    Sample rec;
+    rec.bytes = double(bytes);
+    rec.ms = ms;
+    if (bound) {
+      rec.category = bound->seg_tag == 3 && bound->rule_b_dropped ? 4 : bound->seg_tag;
+      rec.text = transfer_sample_text(*bound, sample_bytes);
+    } else {
+      rec.category = 0;
+      rec.text = sample;
+    }
+    e->samples.push_back(std::move(rec));
+  }
+
+  MoveCostBreakdown finish() {
+    MoveCostBreakdown out;
+    out.parts.reserve(entries_.size());
+    for (auto& e : entries_) {
+      e.part.gb_per_s = e.part.ms > 0 ? double(e.part.bytes) / (e.part.ms * 1e6) : 0.0;
+      e.part.sample = summarize(e.samples);
+      out.parts.push_back(std::move(e.part));
+    }
+    return out;
+  }
+
+ private:
+  struct Sample {
+    int category = 0;  // 0 fixed text, 1 exact, 2 rule(b), 3 rule(a), 4 rule(a) with rule(b) dropped
+    double bytes = 0;
+    double ms = 0;
+    std::string text;
+  };
+  struct Entry {
+    MoveCostPart part;
+    std::vector<Sample> samples;
+  };
+
+  static std::string num(double v) {
+    char buf[48];
+    std::snprintf(buf, sizeof(buf), "%.6g", v);
+    return buf;
+  }
+
+  // Few distinct samples: list each with its count. Many: counts per kind of sample and the range read.
+  static std::string summarize(const std::vector<Sample>& samples) {
+    struct Distinct {
+      std::string text;
+      size_t count = 0;
+      bool measured = false;  // a measured sample: its count is worth saying; fixed text ("host_copy_free") is not
+    };
+    std::vector<Distinct> distinct;
+    for (const auto& s : samples) {
+      auto it = std::find_if(distinct.begin(), distinct.end(), [&](const auto& d) { return d.text == s.text; });
+      if (it == distinct.end()) {
+        distinct.push_back({s.text, 1, s.category != 0});
+      } else {
+        ++it->count;
+      }
+    }
+    if (distinct.size() <= 3) {
+      std::string out;
+      for (const auto& d : distinct) {
+        if (!out.empty()) out += "; ";
+        out += (d.measured && d.count > 1 ? std::to_string(d.count) + "x " : std::string()) + d.text;
+      }
+      return out;
+    }
+    static const char* const kNames[] = {"fixed", "exact", "rule(b)", "rule(a)", "rule(a) [rule(b) dropped]"};
+    size_t counts[5] = {};
+    double lo_bytes = samples.front().bytes, hi_bytes = lo_bytes, lo_ms = samples.front().ms, hi_ms = lo_ms;
+    for (const auto& s : samples) {
+      ++counts[s.category];
+      lo_bytes = std::min(lo_bytes, s.bytes);
+      hi_bytes = std::max(hi_bytes, s.bytes);
+      lo_ms = std::min(lo_ms, s.ms);
+      hi_ms = std::max(hi_ms, s.ms);
+    }
+    std::string out;
+    for (int c = 0; c < 5; ++c) {
+      if (counts[c] == 0) continue;
+      if (!out.empty()) out += ", ";
+      out += std::to_string(counts[c]) + " " + kNames[c];
+    }
+    return out + " over bytes [" + std::to_string(uint64_t(lo_bytes)) + " (" + num(lo_ms) + " ms), " +
+           std::to_string(uint64_t(hi_bytes)) + " (" + num(hi_ms) + " ms)]";
+  }
+
+  std::vector<Entry> entries_;
+};
+
+const char* dense_item_kind(const PlanFacts& facts, int layer) {
+  if (layer >= 0 && size_t(layer) < facts.memory.layers.size()) {
+    switch (facts.memory.layers[size_t(layer)].kind) {
+      case interfaces::LayerKind::embed: return "embed";
+      case interfaces::LayerKind::head: return "head";
+      case interfaces::LayerKind::transformer: break;
+    }
+  }
+  return "dense_layer";
+}
+
+std::string pcie_series_name(bool grow, HostMemoryClass lane) {
+  return std::string(grow ? "pcie_h2d/" : "pcie_d2h/") + (lane == HostMemoryClass::pinned ? "pinned" : "pageable");
+}
+
 }  // namespace
 
 PricedTime MoveCost::price_move_list(const MoveList& moves, const PlanFacts& facts, const PlanState& state,
                                      const OffloadPlan* destination_graph_plan, bool check_graph_capture,
-                                     bool allow_ideal_pcie, bool* used_ideal_pcie_out) const {
+                                     bool allow_ideal_pcie, bool* used_ideal_pcie_out,
+                                     MoveCostBreakdown* breakdown_out) const {
   if (used_ideal_pcie_out) *used_ideal_pcie_out = false;
+  if (breakdown_out) breakdown_out->parts.clear();
   PricedTime out;
   if (!time_) {
     out.missing = "unmeasured scope: MoveCost has no TimeSource";
@@ -121,13 +261,34 @@ PricedTime MoveCost::price_move_list(const MoveList& moves, const PlanFacts& fac
     return step.ideal_pcie;
   }) && !facts.speed_table.serving_row_buffer_alloc_points.empty();
 
+  // Report-only: nothing below touches `parts` unless the caller asked for a breakdown.
+  BreakdownBuilder parts;
+  const bool want_parts = breakdown_out != nullptr;
+  auto delta_experts = [](const MoveStep& step) {
+    return uint64_t(std::abs(step.to_experts - step.from_experts));
+  };
+
   // The measured expert residency call batches its moves. Dense and ideal
   // PCIe moves use distinct transfers for the items in the move list.
   uint64_t expert_evict_bytes = 0;
   uint64_t expert_reload_bytes = 0;
+  uint64_t expert_evict_items = 0;
+  uint64_t expert_reload_items = 0;
+  uint64_t expert_evict_count = 0;
+  uint64_t expert_reload_count = 0;
   bool used_ideal_pcie = false;
   auto charge_transfer = [&](const MoveStep& step, bool grow, bool expert) {
-    if (step.bytes == 0 || (!grow && step.has_host_copy)) return true;
+    const char* kind = expert ? "experts" : dense_item_kind(facts, step.layer);
+    const char* action = grow ? "bring_in" : "drop";
+    const uint64_t experts = expert ? delta_experts(step) : 0;
+    if (step.bytes == 0 || (!grow && step.has_host_copy)) {
+      if (want_parts) {
+        const bool zero = step.bytes == 0;
+        parts.add(kind, action, zero ? "none (zero bytes)" : "none (host copy)", step.has_host_copy, 1, step.bytes,
+                  experts, 0.0, nullptr, 0.0, zero ? "zero_bytes_free" : "host_copy_free");
+      }
+      return true;
+    }
     HostMemoryClass lane = HostMemoryClass::pinned;
     if (step.layer >= 0 && size_t(step.layer) < facts.memory.layers.size()) {
       const auto& lm = facts.memory.layers[size_t(step.layer)];
@@ -142,6 +303,10 @@ PricedTime MoveCost::price_move_list(const MoveList& moves, const PlanFacts& fac
     total_ms += tb.ms;
     total_noise += tb.noise_ms;
     proven = proven && tb.sample_count >= 2;
+    if (want_parts) {
+      parts.add(kind, action, pcie_series_name(grow, lane), step.has_host_copy, 1, step.bytes, experts, tb.ms, &tb,
+                double(step.bytes), "");
+    }
     return true;
   };
 
@@ -157,6 +322,14 @@ PricedTime MoveCost::price_move_list(const MoveList& moves, const PlanFacts& fac
           if (!charge_transfer(step, false, true)) return out;
         } else if (!step.has_host_copy && step.bytes > 0) {
           expert_evict_bytes += step.bytes;
+          if (want_parts) {
+            expert_evict_items += delta_experts(step);
+            ++expert_evict_count;
+          }
+        } else if (want_parts) {
+          parts.add("experts", "drop", step.bytes == 0 ? "none (zero bytes)" : "none (host copy)", step.has_host_copy,
+                    1, step.bytes, delta_experts(step), 0.0, nullptr, 0.0,
+                    step.bytes == 0 ? "zero_bytes_free" : "host_copy_free");
         }
         break;
       case MoveStep::Action::bring_in_experts:
@@ -169,6 +342,10 @@ PricedTime MoveCost::price_move_list(const MoveList& moves, const PlanFacts& fac
           if (!charge_transfer(step, true, true)) return out;
         } else if (step.bytes > 0) {
           expert_reload_bytes += step.bytes;
+          if (want_parts) {
+            expert_reload_items += delta_experts(step);
+            ++expert_reload_count;
+          }
         }
         break;
       case MoveStep::Action::drop_dense_layer:
@@ -187,23 +364,27 @@ PricedTime MoveCost::price_move_list(const MoveList& moves, const PlanFacts& fac
         used_ideal_pcie = used_ideal_pcie || step.ideal_pcie;
         if (!charge_transfer(step, true, false)) return out;
         break;
-      case MoveStep::Action::alloc_row_buffers: {
-        if (serving || !facts.speed_table.row_buffer_alloc_points.empty()) {
-          const PricedTime rb = validated_row_buffer_move(time_, false, step.bytes, serving);
-          if (!rb.ok) return rb;
-          total_ms += rb.ms;
-          total_noise += rb.noise_ms;
-          proven = proven && rb.proven;
-        }
-        break;
-      }
+      case MoveStep::Action::alloc_row_buffers:
       case MoveStep::Action::free_row_buffers: {
-        if (serving || !facts.speed_table.row_buffer_free_points.empty()) {
-          const PricedTime rb = validated_row_buffer_move(time_, true, step.bytes, serving);
-          if (!rb.ok) return rb;
+        const bool is_free = step.action == MoveStep::Action::free_row_buffers;
+        const bool measured = is_free ? !facts.speed_table.row_buffer_free_points.empty()
+                                      : !facts.speed_table.row_buffer_alloc_points.empty();
+        if (serving || measured) {
+          TransferBound bound;
+          const PricedTime rb = validated_row_buffer_move(time_, is_free, step.bytes, serving, &bound);
+          if (!rb.ok) {
+            if (breakdown_out) breakdown_out->parts.clear();
+            return rb;
+          }
           total_ms += rb.ms;
           total_noise += rb.noise_ms;
           proven = proven && rb.proven;
+          if (want_parts) {
+            const std::string series = std::string(serving ? "serving" : "preopen") +
+                                       (is_free ? "_row_buffer_free" : "_row_buffer_alloc");
+            parts.add(is_free ? "row_buffer_free" : "row_buffer_alloc", is_free ? "free" : "alloc", series, false, 1,
+                      step.bytes, 0, rb.ms, &bound, double(step.bytes), "");
+          }
         }
         break;
       }
@@ -220,6 +401,11 @@ PricedTime MoveCost::price_move_list(const MoveList& moves, const PlanFacts& fac
     total_ms += shrink.ms;
     total_noise += shrink.noise_ms;
     proven = proven && (shrink.sample_count >= 2);
+    if (want_parts) {
+      // One batched call prices every expert drop of the list: the part is that one lookup.
+      parts.add("experts", "drop", "residency_shrink", false, expert_evict_count, expert_evict_bytes,
+                expert_evict_items, shrink.ms, &shrink, double(expert_evict_bytes), "");
+    }
   }
   if (expert_reload_bytes > 0) {
     const TransferBound grow =
@@ -231,6 +417,10 @@ PricedTime MoveCost::price_move_list(const MoveList& moves, const PlanFacts& fac
     total_ms += grow.ms;
     total_noise += grow.noise_ms;
     proven = proven && (grow.sample_count >= 2);
+    if (want_parts) {
+      parts.add("experts", "bring_in", "residency_grow", false, expert_reload_count, expert_reload_bytes,
+                expert_reload_items, grow.ms, &grow, double(expert_reload_bytes), "");
+    }
   }
   if (used_ideal_pcie_out) *used_ideal_pcie_out = used_ideal_pcie;
 
@@ -244,6 +434,9 @@ PricedTime MoveCost::price_move_list(const MoveList& moves, const PlanFacts& fac
         total_ms += cap.ms;
         total_noise += cap.noise_ms;
         proven = proven && (cap.sample_count >= 2);
+        if (want_parts) {
+          parts.add("graph_capture", "capture", "graph_capture_fixed_cost", false, 1, 0, 0, cap.ms, &cap, 0.0, "");
+        }
       } else {
         out.missing = "unmeasured scope: graph_capture_ms for an uncached graph width";
         return out;
@@ -255,6 +448,7 @@ PricedTime MoveCost::price_move_list(const MoveList& moves, const PlanFacts& fac
   out.ms = total_ms;
   out.noise_ms = total_noise;
   out.proven = proven;
+  if (want_parts) *breakdown_out = parts.finish();
   return out;
 }
 
