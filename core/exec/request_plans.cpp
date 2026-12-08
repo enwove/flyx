@@ -14,6 +14,7 @@
 // session never takes a long conversation's copies (a short device is a keep).  Every plan gives the same tokens:
 // expert pages and K/V positions read the same bits wherever they are on the mapped path.
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <iterator>
@@ -438,6 +439,10 @@ plan::PlanPoint Engine::plan_point(const plan::SessionPlan& session, int experts
 }
 
 std::vector<int> Engine::plan_widths() const {
+  // A per-request forced width (bench --prompts "prefill_chunk") is the single forced-width path shared with
+  // --prefill-chunk: only this width is priced, so the request runs at it through plan_move -> set_pass_rows ->
+  // plan::lower_prefill, exactly as the load's forced width does.
+  if (const int forced = per_request_forced_rows_.load(std::memory_order_acquire); forced > 0) return {forced};
   std::vector<int> w;
   if (dyn_.widths && dyn_.base_rows > FLYX_MAX_ROWS)
     for (int r = dyn_.base_rows; r <= std::min(opt_.max_ctx, 4096); r *= 2) w.push_back(r);
@@ -527,6 +532,39 @@ bool Engine::set_pass_rows(int rows, std::string* err) {
   budget_.session_host_bytes = priced.size.host;
   budget_.session_host_mapped = priced.size.host_mapped;
   return changed;
+}
+
+bool Engine::apply_per_request_prefill_chunk(int rows, std::string* err) {
+  if (rows <= 0 || rows > INT_MAX) {
+    if (err) *err = "prefill_chunk_override must be in 1..INT_MAX";
+    return false;
+  }
+  if (backend_max_prefill_rows() > 0 && rows > backend_max_prefill_rows()) {
+    if (err)
+      *err = "prefill passes of " + std::to_string(rows) + " rows: past the backend's pass limit of " +
+             std::to_string(backend_max_prefill_rows()) + " rows";
+    return false;
+  }
+  per_request_forced_rows_.store(rows, std::memory_order_release);
+  // The same lowering --prefill-chunk uses at load (set_pass_rows -> plan::lower_prefill); plan_boundary's
+  // plan_widths() is now just this width, so its plan_move (if any) keeps it through the same path.
+  std::string why;
+  if (!set_pass_rows(rows, &why)) {
+    if (err) *err = why.empty() ? "prefill passes of " + std::to_string(rows) + " rows: refused" : why;
+    return false;
+  }
+  return true;
+}
+
+bool Engine::restore_prefill_chunk(int saved_rows, std::string* err) {
+  per_request_forced_rows_.store(0, std::memory_order_release);
+  if (saved_rows <= 0 || saved_rows == prefill_chunk_) return true;
+  std::string why;
+  if (!set_pass_rows(saved_rows, &why)) {
+    if (err) *err = why.empty() ? "could not restore prefill passes of " + std::to_string(saved_rows) + " rows" : why;
+    return false;
+  }
+  return true;
 }
 
 std::string Engine::plan_text(const plan::PlanPoint& p) const { return layout_text(p.experts, p); }

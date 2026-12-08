@@ -309,6 +309,9 @@ bool prepare_request(Engine& e, const Session& s, const Request& rq, const Rende
   *out = {};
   out->gen = rq.gen;
   GenerateRequest& gen = out->gen;
+  // Bench --prompts per-request controls: plumbing from Request into the single forced-width / prefix-reuse path.
+  gen.prefill_chunk_override = rq.prefill_chunk_override;
+  gen.prefix_reuse = rq.prefix_reuse;
   if (!rq.chat && !rq.tokens.empty()) {
     gen.prompt = rq.tokens;
     gen.checkpoints = token_positions(e.tokenizer(), gen.prompt, rc.boundaries);

@@ -273,6 +273,8 @@ flyx_add_unit_test(load_fit_test core/plan/load_fit_test.cpp)
 flyx_add_unit_test(file_fit_test core/plan/file_fit_test.cpp)
 flyx_add_unit_test(prefill_borrow_test core/plan/prefill_borrow_test.cpp)
 flyx_add_unit_test(prefill_chunk_test core/exec/prefill_chunk_test.cpp)
+flyx_add_unit_test(bench_per_request_width_test core/exec/bench_per_request_width_test.cpp)
+add_dependencies(bench_per_request_width_test flyx-cpu_ref)
 flyx_add_unit_test(golden_test e2e/golden_test.cpp)
 flyx_add_unit_test(gguf_test core/modelfile/gguf_test.cpp)
 flyx_add_unit_test(ggml_test ops/dtype/ggml_test.cpp)
@@ -703,6 +705,10 @@ add_test(NAME request COMMAND request_test ${ASSETS}/tiny.flyx
                                  ${CMAKE_SOURCE_DIR}/tests/core/render/templates/qwen3.5.jinja
                                  ${ASSETS}/tiny_llama.flyx ${ASSETS}/tiny_gpt_oss.gguf)
 set_tests_properties(request PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
+# Bench --prompts per-request width and prefix-reuse (CPU-only side lane): the single forced-width path and no
+# leak, plus prefix_reuse plumbing, on the tiny model (cpu_ref backend).
+add_test(NAME bench_per_request_width COMMAND bench_per_request_width_test ${ASSETS}/tiny.flyx)
+set_tests_properties(bench_per_request_width PROPERTIES FIXTURES_REQUIRED assets)
 add_test(NAME ref_sums COMMAND sums_test)
 add_test(NAME vision COMMAND vision_test)
 set_tests_properties(vision PROPERTIES WORKING_DIRECTORY "$<TARGET_FILE_DIR:vision_test>")
@@ -736,6 +742,11 @@ flyx_add_py_test(converter ${CMAKE_SOURCE_DIR}/tests/python/convert/convert_test
 # flyx bench --prompts: each line's prompt, the generated tokens and rounds in the record (an end token accepted as a
 # draft marked), drafted answers plain's, bad prompts and output paths refused before anything runs.
 flyx_add_py_test(bench_prompts ${CMAKE_SOURCE_DIR}/tests/apps/flyx-cli/bench_prompts_test.py
+                 ARGS $<TARGET_FILE:flyx-cli> ${ASSETS} ${CMAKE_SOURCE_DIR}/tests/core/render/templates/qwen3.5.jinja
+                 FIXTURES assets)
+# flyx bench --prompts per-request controls (CPU-only side lane): "prefill_chunk" and "prefix_reuse" parsed with
+# line numbers, recorded per prompt, bad values refused before anything runs.
+flyx_add_py_test(bench_per_request_width_cli ${CMAKE_SOURCE_DIR}/tests/apps/flyx-cli/bench_per_request_width_test.py
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS} ${CMAKE_SOURCE_DIR}/tests/core/render/templates/qwen3.5.jinja
                  FIXTURES assets)
 # The same where a chat without thinking carries a reply grammar (the tiny Inkling-2 model inkling2_cpu_ref writes):

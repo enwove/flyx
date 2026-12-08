@@ -130,10 +130,12 @@ class Session {
   // or before the common prefix, a snapshot in the store (set_store) that
   // holds more of it than those, else nothing.  Returns the number of prompt
   // tokens in the state, or -1 with *err; *how says which it was.  fresh: how a fresh prefill of `prompt` under the
-  // request's own boundaries ends its passes (round_tail; none: not known).
+  // request's own boundaries ends its passes (round_tail; none: not known).  allow_reuse false (bench --prompts
+  // "prefix_reuse": false): skips all prefix-cache lookup/reuse (live state, checkpoints, stored snapshots,
+  // replay_head) and prefills from token 0; the device is rewound there first.
   int prepare(const std::vector<int32_t>& prompt, std::string* how, std::string* err,
               const std::vector<interfaces::MediaSpan>* media = nullptr, bool allow_replay = true,
-              FreshPasses fresh = {});
+              FreshPasses fresh = {}, bool allow_reuse = true);
   // The rows of the first of passes, each of more than a round's rows and at most `chunk`, that prefill `rows` rows:
   // as many as it can take while the rest still go in such passes, 0 where no such passes can (numerics.md: K).
   static int first_long_pass(int64_t rows, int chunk);
