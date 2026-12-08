@@ -2124,10 +2124,11 @@ __global__ void __launch_bounds__(128 * HG)
 
     // FT (option attn_full_tiles): where every (row, key) pair of this warp's tile is in range and the bias applies to
     // all of them (from the staged rows) or to none, the logits below are computed without a branch per pair: the same
-    // operations on the same values, so the same bits, but the pairs' bias chains can interleave.
-    const int q_lo = base + wrow0, q_hi = q_lo + 15;
-    const bool full = FT && wrow0 + 15 < rows && k0 + KT - 1 <= q_lo && k0 + KT - 1 < kwin &&
-                      (window <= 0 || k0 >= q_hi - window + 1);
+    // operations on the same values, so the same bits, but the pairs' bias chains can interleave.  Only the pass's own
+    // rows have to be in range: a pass's last warp may hold rows past its end, whose values no one reads (their queries
+    // are zeros, their outputs are not written), and one branchy warp would hold its whole block at its pace.
+    const int q_lo = base + wrow0, q_hi = base + min(wrow0 + 15, rows - 1);
+    const bool full = FT && k0 + KT - 1 <= q_lo && k0 + KT - 1 < kwin && (window <= 0 || k0 >= q_hi - window + 1);
     const bool full_bias = full && use_rel && stage_rb && q_hi - k0 < rel_extent;
     const bool full_plain = full && (!use_rel || q_lo - (k0 + KT - 1) >= rel_extent);
 
@@ -2148,9 +2149,10 @@ __global__ void __launch_bounds__(128 * HG)
 
     const bool tile_has_rel =
         use_rel && (base + wrow0) < (k0 + KT - 1 + rel_extent) && (base + wrow0 + 15) >= k0;
-    const bool tile_full_causal =
-        (wrow0 + 15 < rows) && (k0 >= (window > 0 ? max(0, base + wrow0 + 15 - window + 1) : 0)) &&
-        (k0 + KT - 1 <= base + wrow0) && (k0 + KT <= kwin);
+    // every pair of the warp's own rows (FT: those of the pass alone, as above)
+    const bool tile_full_causal = (FT || wrow0 + 15 < rows) &&
+                                  (k0 >= (window > 0 ? max(0, q_hi - window + 1) : 0)) && (k0 + KT - 1 <= q_lo) &&
+                                  (k0 + KT <= kwin);
 
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
