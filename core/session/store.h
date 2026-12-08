@@ -24,6 +24,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -108,6 +109,11 @@ class SnapshotStore {
   static constexpr uint64_t kPieceBytes = uint64_t(32) << 20;
   // A snapshot larger than the budget goes to and from its file through this many pieces (128 MB), held only then.
   static constexpr size_t kBounce = 4;
+  // Stream a whole checkpoint through bounded host pieces. The first piece stays available to every backend call.
+  // For a read, `io` fills the piece before it goes to the backend. For a write, `io` receives the captured bytes.
+  using PieceIO = std::function<bool(void*, size_t, std::string*)>;
+  static int transfer_checkpoint(const flyx_backend_api* api, flyx_seq* seq, uint64_t bytes, uint64_t piece,
+                                 int slot, int expected, int32_t anchor, const PieceIO& io, std::string* err);
   // Host memory the store holds: its snapshots' pieces and the spare ones it keeps for the next (within budget()).
   uint64_t reserved() const { return reserved_; }
   // Space available for a new snapshot without displacing any existing checkpoint.

@@ -96,6 +96,10 @@ class Session {
   // allocated (the session keeps its sequence).
   bool detach(Parked* out, std::string* err, uint64_t host_room = UINT64_MAX);
   bool save_state(Parked* out, std::string* err, uint64_t host_room = UINT64_MAX);
+  // A complete text prompt's checkpoint with its pre-head vector, before any decode round runs.
+  int prefill_checkpoint(const std::vector<int32_t>& prompt, std::string* err);
+  // Adopt the prompt represented by a whole snapshot loaded into a fresh sequence.
+  bool adopt_prefill(const std::vector<int32_t>& prompt, std::string* err);
   void release_sequence();
   bool attach(const plan::SessionPlan& to, Parked& parked, const std::vector<int32_t>& next, Relayout* out,
               std::string* err, InitFailure* failure = nullptr);

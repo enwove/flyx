@@ -298,6 +298,7 @@ class Engine {
   const plan::SpeedTable& new_planner_speed_table() const { return new_planner_speed_; }
   const std::vector<plan::LayerResidency>& loaded_layer_residency() const { return loaded_layer_residency_; }
   const ModelFile& model_file() const { return file_; }
+  uint64_t model_files_id() const { return files_id_; }
   const flyx_backend_api* api() const { return api_; }
   const std::string& backend_name() const { return backend_name_; }
   const flyx_device_info& device() const { return device_; }

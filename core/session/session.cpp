@@ -89,6 +89,41 @@ int Session::pass_rows() const {
   return seq_rows_ > 0 ? std::min(seq_rows_, e_->prefill_chunk()) : e_->prefill_chunk();
 }
 
+int Session::prefill_checkpoint(const std::vector<int32_t>& prompt, std::string* err) {
+  const int pos = static_cast<int>(prompt.size());
+  const auto* api = e_->api();
+  if (!seq_ || pos <= 0 || state_pos_ != pos || !media_.empty() || common_prefix(prompt) != prompt.size() ||
+      !api->replay_head || api->replay_head(e_->prefill_plan(), seq_, nullptr) != pos) {
+    *err = "the complete text prompt and its head are not available for a snapshot";
+    return -1;
+  }
+  const auto [slot, at] = checkpoint_for(prompt, pos, {}, /*require_head=*/true);
+  if (slot >= 0 && at == pos) return slot;
+  // An aligned pass can leave an intra-pass checkpoint selected. Rewind at the live position to select its
+  // state instead, keeping the first token already sampled as the next input.
+  const int32_t anchor = tokens_.size() > prompt.size() ? tokens_[pos] : 0;
+  if (api->rewind(seq_, pos, anchor) != 1 || !take_checkpoint(prompt, pos, false)) {
+    *err = "could not checkpoint the complete prefill";
+    return -1;
+  }
+  const auto [exact, end] = checkpoint_for(prompt, pos, {}, /*require_head=*/true);
+  if (exact >= 0 && end == pos) return exact;
+  *err = "the checkpoint did not capture the complete prefill and its head";
+  return -1;
+}
+
+bool Session::adopt_prefill(const std::vector<int32_t>& prompt, std::string* err) {
+  const auto* api = e_->api();
+  const int pos = static_cast<int>(prompt.size());
+  if (!seq_ || state_pos_ != 0 || !tokens_.empty() || pos <= 0 || !api->replay_head ||
+      api->replay_head(e_->prefill_plan(), seq_, nullptr) != pos) {
+    reset_after_error();
+    return *err = "snapshot does not contain a usable head for the complete prompt", false;
+  }
+  advanced(prompt, pos);
+  return true;
+}
+
 bool Session::detach(Parked* out, std::string* err, uint64_t host_room) {
   if (!save_state(out, err, host_room)) return false;
   release_sequence();

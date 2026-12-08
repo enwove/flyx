@@ -251,6 +251,7 @@ bool Generation::start() {
   fresh_ = fresh_passes();
   int reused = s_->prepare(prompt, &result_.reuse, &err, media, true, fresh_);
   if (reused < 0) return fail(err, true);
+  if (req_.require_prefill_reuse && reused != n_) return fail("saved prefill does not hold the complete prompt", true);
   // The request's plan (Engine::plan_boundary), its prefix reuse known: before its request boundary opens, as the
   // backend moves expert residency at quiescence alone.  Its time counts in the request's, the first token's too.
   const bool moved = e_->plan_boundary(*s_, req_, reused, &result_.plan_note);
@@ -262,6 +263,8 @@ bool Generation::start() {
     if (!s_->seq()) return fail("the request's plan left the session no sequence (" + s_->init_error() + ")", false);
     reused = s_->prepare(prompt, &result_.reuse, &err, media, true, fresh_);
     if (reused < 0) return fail(err, true);
+    if (req_.require_prefill_reuse && reused != n_)
+      return fail("request placement did not retain the saved prefill", true);
   }
   result_.plan = e_->plan_facts(s_->plan());
   pos_ = reused;
@@ -335,6 +338,7 @@ bool Generation::admit(bool wait) {
       phase_ = Phase::kFinishPrefill;
       return true;
     }
+    if (req_.require_prefill_reuse) return fail("saved prefill has no usable prompt head", true);
     std::string err;
     reused = s_->prepare(prompt, &result_.reuse, &err, media, /*allow_replay=*/false, fresh_);
     if (reused < 0) return fail(err, true);
@@ -813,6 +817,10 @@ bool Generation::finish_prefill() {
   // 27B) stay off the time to the first token.
   const bool more = deliver(r);
   checkpoint_prompt_end();
+  if (req_.save_prefill) {
+    std::string err;
+    if (!req_.save_prefill(*s_, &err)) return fail(std::move(err), false);
+  }
   decoding_ms_ = os::now_ms();
 
   // Rounds.  Which one to launch, and how many may be in flight, is the

@@ -72,6 +72,8 @@ struct GenerateRequest {
   int32_t system_end = 0;                 // system instructions and tools precede the first user
   int max_new_tokens = 0;                 // 0 = until a stop or the context is full
   bool prefill_only = false;              // prepare the prompt's reusable state without choosing an output token
+  bool require_prefill_reuse = false;     // an imported prompt must replay its head without prefilling any rows
+  std::function<bool(Session&, std::string*)> save_prefill;  // capture prompt-end state before timing decode
   bool park_previous = false;             // another conversation is giving up this slot
   int share_system_prefix = -1;           // last client-marked system boundary another resident slot can use
   bool ignore_eos = false;

@@ -442,17 +442,6 @@ bool SnapshotStore::put(const flyx_backend_api* api, flyx_seq* seq, int slot, co
 
 // The pieces a snapshot goes through to or from its file: the first (the header, given with every call) and kBounce
 // for the others, of the backend's page-locked memory where it gives some; false when there is none to be had.
-namespace {
-bool bounce_pieces(const flyx_backend_api* api, uint64_t piece, size_t n, HostBuffer* head,
-                   std::vector<HostBuffer>* rest) {
-  *head = HostBuffer(api, piece);
-  for (size_t i = 0; head->get() && i < std::min(SnapshotStore::kBounce, n - 1); ++i) {
-    rest->emplace_back(api, piece);
-    if (!rest->back().get()) return false;
-  }
-  return head->get() != nullptr;
-}
-}  // namespace
 
 bool SnapshotStore::put_on_disk(const flyx_backend_api* api, flyx_seq* seq, int slot, int begin, uint64_t bytes,
                                 int expect, Entry* e, std::string* why) {
@@ -514,44 +503,61 @@ bool SnapshotStore::put_on_disk(const flyx_backend_api* api, flyx_seq* seq, int 
 
 int SnapshotStore::load_in_parts(const flyx_backend_api* api, flyx_seq* seq, const Entry& e, int32_t anchor,
                                  std::string* err) {
-  const size_t n = pieces_for(e.bytes, e.piece);
   {
     // An unrelated write may still hold the store's transfer budget. Reads use the same bounded allowance.
     std::unique_lock<std::mutex> lock(mu_);
     cv_.wait(lock, [&] { return staged_ == 0; });
   }
-  HostBuffer head;
-  std::vector<HostBuffer> bounce;
-  if (!bounce_pieces(api, e.piece, n, &head, &bounce))
-    return *err = "no host memory to read a snapshot back from disk", -1;
   os::RandomAccessFile f;
   if (!f.open(e.file, e.bytes, err, os::RandomAccessFile::kReadExisting)) return -1;
-  auto read = [&](size_t i, void* p) {
-    const uint64_t off = uint64_t(i) * e.piece;
-    return f.read_at(off, p, size_t(std::min(e.piece, e.bytes - off)), err);
+  uint64_t offset = 0;
+  auto read = [&](void* p, size_t size, std::string* why) {
+    if (!f.read_at(offset, p, size, why)) return false;
+    offset += size;
+    return true;
   };
-  // Each call reads the header and sets the state the pieces it is given hold; the last one completes it.
-  std::vector<void*> at(n, nullptr);
-  at[0] = head.get();
-  bool ok = read(0, head.get());
-  int pos = -1;
-  for (size_t c0 = 1; ok;) {
-    const size_t c1 = std::min(n, c0 + bounce.size());
-    for (size_t i = c0; ok && i < c1; ++i) ok = read(i, at[i] = bounce[i - c0].get());
-    if (!ok) break;
-    const flyx_host_pieces src{at.data(), static_cast<int32_t>(n), 0, e.piece};
-    pos = api->snapshot_load(seq, &src, e.bytes, anchor);
-    if (pos < 0) {
-      *err = api->last_error();
-      ok = false;
-      break;
-    }
-    for (size_t i = c0; i < c1; ++i) at[i] = nullptr;
-    if (c1 >= n) break;
-    c0 = c1;
+  return transfer_checkpoint(api, seq, e.bytes, e.piece, -1, static_cast<int>(e.prefix.size()), anchor, read, err);
+}
+
+int SnapshotStore::transfer_checkpoint(const flyx_backend_api* api, flyx_seq* seq, uint64_t bytes, uint64_t piece,
+                                       int slot, int expected, int32_t anchor, const PieceIO& io, std::string* err) {
+  const bool save = slot >= 0;
+  const uint64_t n = bytes / piece + (bytes % piece != 0);
+  if (n == 0 || n > INT32_MAX) return *err = "invalid snapshot size", -1;
+  HostBuffer head(api, std::min(bytes, piece));
+  if (!head.get()) return *err = "no host memory for the snapshot header", -1;
+  std::vector<HostBuffer> bounce;
+  for (size_t i = 1; i <= std::min<uint64_t>(kBounce, n - 1); ++i) {
+    bounce.emplace_back(api, std::min(piece, bytes - i * piece));
+    if (!bounce.back().get()) return *err = "no host memory for snapshot staging", -1;
   }
-  f.close();
-  return ok ? pos : -1;
+  std::vector<void*> at(size_t(n), nullptr);
+  at[0] = head.get();
+  auto transfer = [&](uint64_t i) { return io(at[i], size_t(std::min(piece, bytes - i * piece)), err); };
+  if (!save && !transfer(0)) return -1;
+  int pos = -1;
+  for (uint64_t first = 1;;) {
+    const uint64_t end = std::min(n, first + bounce.size());
+    for (uint64_t i = first; i < end; ++i) {
+      at[i] = bounce[i - first].get();
+      if (!save && !transfer(i)) return -1;
+    }
+    const flyx_host_pieces pieces{at.data(), static_cast<int32_t>(n), 0, piece};
+    pos = save ? api->snapshot_save(seq, slot, 0, &pieces, bytes) : api->snapshot_load(seq, &pieces, bytes, anchor);
+    if (pos != expected) {
+      const char* detail = pos < 0 ? api->last_error() : nullptr;
+      return *err = detail && *detail ? detail : "snapshot does not end at the expected position", -1;
+    }
+    if (save) {
+      if (first == 1 && !transfer(0)) return -1;
+      for (uint64_t i = first; i < end; ++i)
+        if (!transfer(i)) return -1;
+    }
+    if (end == n) break;
+    std::fill(at.begin() + first, at.begin() + end, nullptr);
+    first = end;
+  }
+  return pos;
 }
 
 bool SnapshotStore::take(const flyx_backend_api* api, size_t n, std::vector<HostBuffer>* out, const Entry* restore) {
