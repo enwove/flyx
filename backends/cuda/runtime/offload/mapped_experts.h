@@ -8,6 +8,7 @@
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/runtime/offload/load_layout.h"
 #include "backends/cuda/runtime/offload/staging_ring.h"
+#include "backends/cuda/runtime/offload/weight_pages.h"
 
 #include <array>
 #include <deque>
@@ -24,6 +25,7 @@ struct MappedExpertPair {
     size_t first = 0, bytes = 0;
     const std::vector<uint8_t>* hot = nullptr;
     const uint8_t* source = nullptr;
+    const WeightPages* paged = nullptr;
     uint8_t* dest = nullptr;
     void upload(cudaStream_t stream) const;
   };
@@ -101,6 +103,8 @@ public:
                       const std::array<const flyx_tensor_view*, 4>& views, int up,
                       const flyx_tensor_view* up_view, const uint16_t* expert_prior);
   void prepare_load();
+  void describe_move_step(int weight, int step);
+  void cache_movable_pages(flyx_bmodel* model, size_t pinned_headroom, std::optional<uint64_t> admitted_room);
   std::span<const int> load_order(int weight) const;
   // `experts` rows of `bytes` in all, one an expert of the layer `weight` names (one of its projections' weights), in
   // model memory: a placement or an exchange that moves an expert to another slot moves its row with it, so the row
@@ -129,8 +133,10 @@ public:
   // move); FLYX_ERR_OOM, the device short part way (the pages moved so far stand); 0 moved, *out what it moved.
   int set_resident(flyx_bmodel* model, int experts, flyx_residency_cost* out);
   bool allows_exact_moves() const;
+  int expert_move_room(uint64_t* bytes) const;
   void move_exact(flyx_bmodel* model, std::span<const std::pair<const MappedExpertPair*, int>> target,
-                  size_t dense_host_bytes, flyx_layer_residency_cost& cost, const std::function<void()>& copy_dense);
+                  flyx_layer_residency_cost& cost, std::span<const WeightPages::Change> dense,
+                  std::span<WeightPages* const> dense_donors);
   // Reads only (ABI 66, expert_cold_routes): for n = 0 .. n_out - 1, the distinct experts off the device that `rows`
   // independent rows route to at set_resident(n)'s split (split_at), each layer's experts ranked by the scores the
   // placement ranks by (Histogram::order.scores), a row taking expert e as often as top_k times its share of the
@@ -175,6 +181,7 @@ public:
   // A round is about to be submitted on `stream`: the moves a prompt's end left due go first (quiescent, the request
   // still the only one), after its first token has gone out.
   void start_rounds(cudaStream_t stream);
+  void read_in_place(const MappedExpertPair& pair);
   void close(const flyx_seq* seq) noexcept;
   void report(FILE* out) const;
   // After the load's placement: the CPU's workers, the host reads of the pages they take and the share of the
@@ -202,6 +209,7 @@ public:
 private:
   struct Plane {
     DevicePieces memory;
+    std::unique_ptr<WeightPages> paged;
     int weight = 0;
     size_t stride = 0;
     size_t layer_max_stride = 0;  // widest expert plane stride of this plane's layer (aligned initial / set_resident sizing)
@@ -232,6 +240,8 @@ private:
   // stored up.  Every page move and expert move of a layer takes all of its weights' planes.
   bool holds(std::pair<int, int> layer, int weight) const;
   std::map<int, int> ups_;  // a layer's separately stored up, by its gate
+  std::map<int, int> move_steps_;
+  CudaStream move_stream_;
   // Each paged weight's experts on the device at `experts` a layer, and its experts (set_resident's split).
   std::map<int, std::pair<int, int>> split_at(int experts) const;
   std::vector<ExpertGroup> split_;
@@ -341,7 +351,8 @@ private:
   uint64_t decode_routes_ = 0, decode_cold_ = 0, decode_cpu_cold_ = 0;  // decode_counts
   double redistribute_seconds_ = 0;               // switch_counts
   uint64_t redistributed_ = 0;
-  bool failed_ = false, pending_ = false, verbose_ = false;
+  std::atomic<bool> failed_{false};
+  bool pending_ = false, verbose_ = false;
   double observed_rows_ = 0;  // decaying decode rows observed (nonzero: the warm placement has served some)
   std::filesystem::path profile_;
   uint64_t fingerprint_ = kFingerprintSeed;
@@ -351,6 +362,7 @@ private:
        user_started_ = false;
   mutable std::shared_mutex pages_mu_;  // shared across submission, exclusive across sync, remap and map publication
   mutable std::mutex mutex_;
+  std::atomic<bool> deferred_host_maps_{false};
   std::mutex save_mu_;  // one profile merge at a time (save_profile); taken before mutex_, never while holding it
   std::atomic<int> max_rows_{0};
   std::unique_ptr<HybridPool> hybrid_;

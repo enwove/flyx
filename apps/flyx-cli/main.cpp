@@ -875,11 +875,13 @@ int cmd_bench_prompts(const Args& a) {
     timed_gen.on_round_detail = [&round_detail](const GenerateRequest::RoundDetail& r) {
       round_detail.push_back({r.rows, r.accepted, r.tokens, r.round, r.took_ms, r.interval_ms});
     };
+    const double request_started_s = os::unix_seconds();
     if ((!s.seq() && !s.init(&err)) || generate(s, timed_gen, sink, &res, &err) != 0) {
       const std::string error = a.prompts + " line " + std::to_string(line_of[i]) + ": " + err;
       std::fprintf(stderr, "error: %s\n", error.c_str());
       return finish(error);
     }
+    const double request_finished_s = os::unix_seconds();
     s.trace = nullptr;
     s.trace_rounds = nullptr;
     if (res.stop_token >= 0) ids.push_back(res.stop_token), ++ended;
@@ -895,9 +897,10 @@ int cmd_bench_prompts(const Args& a) {
                                 : u.finish_reason == FLYX_FINISH_LENGTH ? "length"
                                                                         : "other";
     std::fprintf(stderr,
-                 "%4zu/%zu | prompt %3d tok | prefill %6.1f ms | %3d tok %7.1f ms = %6.1f tok/s | %.2f tok/round "
+                 "%4zu/%zu | prompt %3d tok | plan %6.1f ms | prefill %6.1f ms | %3d tok %7.1f ms = %6.1f tok/s | %.2f tok/round "
                  "| %s\n",
-                 i + 1, prepared.size(), u.prompt_tokens, u.prefill_ms, u.new_tokens, u.decode_ms,
+                 i + 1, prepared.size(), u.prompt_tokens, res.plan_ms, std::max(0.0, u.prefill_ms - res.plan_ms),
+                 u.new_tokens, u.decode_ms,
                  u.decode_ms > 0 ? (u.new_tokens - 1) * 1000.0 / u.decode_ms : 0,
                  u.rounds ? double(u.new_tokens - 1) / u.rounds : 0, finish_reason);
     tok += u.new_tokens - 1;
@@ -919,8 +922,11 @@ int cmd_bench_prompts(const Args& a) {
         plan = nlohmann::json::parse(plan_record_json(r), nullptr, false);
     }
     lines.push_back(nlohmann::json{{"i", i},
+                                   {"request_started_unix_s", request_started_s},
+                                   {"request_finished_unix_s", request_finished_s},
                                    {"prompt_tokens", u.prompt_tokens},
-                                   {"prefill_ms", u.prefill_ms},
+                                   {"plan_ms", res.plan_ms},
+                                   {"prefill_ms", std::max(0.0, u.prefill_ms - res.plan_ms)},
                                    {"prefill_chunk", gen.prefill_chunk_override > 0 ? gen.prefill_chunk_override
                                                                                     : e->prefill_chunk()},
                                    {"prefix_reuse", gen.prefix_reuse},
@@ -1012,7 +1018,8 @@ int cmd_bench(const Args& a) {
     ms += u.decode_ms;
     rounds += u.rounds;
     record["prompts"].push_back({{"prompt_tokens", u.prompt_tokens},
-                                 {"prefill_ms", u.prefill_ms},
+                                 {"plan_ms", res.plan_ms},
+                                 {"prefill_ms", std::max(0.0, u.prefill_ms - res.plan_ms)},
                                  {"new_tokens", u.new_tokens},
                                  {"decode_ms", u.decode_ms},
                                  {"rounds", u.rounds},

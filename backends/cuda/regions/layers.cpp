@@ -3250,6 +3250,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   // The unified cold-path entry point (cold_work_executor.h): every cold-expert execution (decode and prefill:
   // mapped, cpu, hybrid) flows through ColdWorkExecutor::dispatch and refuses unsupported mechanics explicitly.
   auto run_gpu_moe = [&](const ColdWorkPlan& plan) {
+    if (f.mapped) f.mapped->owner->read_in_place(*f.mapped);
     // Biases are indexed by experts, which the gathered copies' ids are not: such a layer reads its mapped pages
     const bool gather = !ps.probe_routes && ps.round && R >= 1 && R <= rv.b.gather_rows && f.mapped &&
                         !f.act.bias && !f.down_b && f.mapped->gather_for(R) && R * K <= E;
@@ -3419,7 +3420,10 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
             cold_item, f.mapped != nullptr, f.cold_gu != nullptr, can_mapped_prefill, can_beside,
             [&] { f.mapped->owner->prefill(ps, f, msc, down_out, moe_sum_adds(f), fused); },
             [&] { hybrid_experts(ps, f, msc, down_out, moe_sum_adds(f), fused); },
-            [&](const ColdWorkPlan& plan) { gathered_experts(ps, f, msc, down_out, fused, round_q8, plan); },
+            [&](const ColdWorkPlan& plan) {
+              f.mapped->owner->read_in_place(*f.mapped);
+              gathered_experts(ps, f, msc, down_out, fused, round_q8, plan);
+            },
             run_gpu_moe, [&] { run_gpu_moe(cold_plan); }, &dispatch_err)) {
       throw std::runtime_error("cold_work_executor: " + dispatch_err);
     }

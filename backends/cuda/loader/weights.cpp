@@ -475,15 +475,23 @@ void WeightLoader::parallel_rows(size_t n, const std::function<void(size_t, size
   pool_->run(n, fn);
 }
 
-void WeightLoader::finish_stream_block(bool private_vectors, bool wait) {
-  if (wait && staging_) CK(cudaStreamSynchronize(staging_->st));
+void WeightLoader::select_resident_cache(bool resident) {
+  if (using_resident_cache_ == resident) return;
+  // A host image releases the device allocations it used during binding.
+  // Resident images may share their allocations with other resident images.
+  std::swap(dense_, saved_dense_);
+  using_resident_cache_ = resident;
+}
+
+void WeightLoader::finish_stream_block(bool private_vectors) {
+  if (staging_) CK(cudaStreamSynchronize(staging_->st));
   // The next block gets private planes. Their immutable copies in host RAM may use the same device slot.
-  lins_.clear();
-  mats_.clear();
-  packs_.clear();
+  dense_.lins.clear();
+  dense_.mats.clear();
+  dense_.packs.clear();
   if (private_vectors) {
-    vecs_.clear();
-    round_weights_.clear();
+    dense_.vecs.clear();
+    dense_.round_weights.clear();
   }
 }
 
@@ -659,11 +667,11 @@ void WeightLoader::put_bf16(bf16* dst, int w, const RowOrder& order, bool host) 
 }
 
 bf16* WeightLoader::mat(int w) {
-  auto it = mats_.find(w);
-  if (it != mats_.end()) return it->second;
+  auto it = dense_.mats.find(w);
+  if (it != dense_.mats.end()) return it->second;
   bf16* p = m_->alloc<bf16>(numel(t(w)));
   put_bf16(p, w);
-  return mats_[w] = p;
+  return dense_.mats[w] = p;
 }
 
 bf16* WeightLoader::mat_host(int w) {
@@ -710,7 +718,7 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
   for (const auto& o : orders)
     if (o) any_order = true;
   if (!any_order) {
-    if (auto it = lins_.find(ws); it != lins_.end()) {
+    if (auto it = dense_.lins.find(ws); it != dense_.lins.end()) {
       if (rows_out) {
         int r = 0;
         for (int w : ws) r += int(t(w)->shape[0]);
@@ -781,7 +789,7 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
       i = end;
     }
     if (rows_out) *rows_out = rows;
-    if (!any_order) lins_[ws] = L;
+    if (!any_order) dense_.lins[ws] = L;
     return L;
   }
   // NVFP4, ModelOpt's or GGML's (repacked: ggml_nvfp4_planes).
@@ -792,7 +800,7 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
                                ") to be a positive multiple of 8");
     L.w = (!any_order && ws.size() == 1) ? mat(ws[0]) : stack(ws, rows_out, orders);
     if (rows_out && !any_order && ws.size() == 1) *rows_out = int(t(ws[0])->shape[0]);
-    if (!any_order) lins_[ws] = L;
+    if (!any_order) dense_.lins[ws] = L;
     return L;
   }
   size_t rows = 0;
@@ -841,7 +849,7 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
     r0 += nr;
   }
   if (rows_out) *rows_out = int(rows);
-  if (!any_order) lins_[ws] = L;
+  if (!any_order) dense_.lins[ws] = L;
   return L;
 }
 
@@ -1257,7 +1265,7 @@ Lin WeightLoader::pack_quantize_nvfp4(const std::vector<int>& ws, int* rows_out,
   L.rs = m_->alloc<float>(rows);
 
   // Stream each tensor in bounded row chunks (~16 MiB float32 staging) directly into NVFP4 without
-  // touching WeightLoader::packs_ or allocating full-matrix packed buffers alongside the output.
+  // touching the packed weight cache or allocating full-matrix packed buffers alongside the output.
   if (!staging_) staging_ = std::make_unique<LoadStaging>();
   if (!packed_scratch_) packed_scratch_ = std::make_unique<PackedQuantScratch>();
   cudaStream_t st = staging_->st;
@@ -1319,7 +1327,7 @@ Lin WeightLoader::lin_stack_quant(const std::vector<int>& ws, DraftQuant q, int*
 
   // Pre-quantized GGML block weights: keep packed unless NVFP4 was requested AND streaming into NVFP4
   // meaningfully shrinks the additional GPU bytes needed (never inflating 2-3 bpw or ~4.5-5 bpw Q4_K_M,
-  // and never releasing shared WeightLoader::packs_ entries).
+  // and never releasing shared packed weight cache entries).
   bool all_packable = true;
   for (int w : ws) all_packable = all_packable && packable(w) && t(w)->shape[1] == t(ws[0])->shape[1];
   if (all_packable) {
@@ -1336,8 +1344,8 @@ Lin WeightLoader::lin_stack_quant(const std::vector<int>& ws, DraftQuant q, int*
       for (size_t j = i; j < end; ++j) run_rows += size_t(t(ws[j])->shape[0]);
       rows += run_rows;
       const bool has_order = i < orders.size() && bool(orders[i]);
-      // A single-tensor run already cached in packs_ costs 0 extra GPU bytes if kept packed.
-      const bool cached = (end - i == 1) && !has_order && packs_.find(ws[i]) != packs_.end();
+      // A single-tensor run already cached costs 0 extra GPU bytes if kept packed.
+      const bool cached = (end - i == 1) && !has_order && dense_.packs.contains(ws[i]);
       if (!cached)
         added_packed_bytes += run_rows * per_row * (size_t(lo.stride) + size_t(lo.scales) * sizeof(uint16_t));
       i = end;
@@ -1464,7 +1472,7 @@ std::vector<float> WeightLoader::host_f32(int w) const {
 }
 
 RoundWeight WeightLoader::round_weight(int w, const bf16* prefill) {
-  if (auto it = round_weights_.find(w); it != round_weights_.end()) return it->second;
+  if (auto it = dense_.round_weights.find(w); it != dense_.round_weights.end()) return it->second;
   const auto* v = t(w);
   if (v->ndim != 2) throw std::runtime_error(std::string(v->name) + ": not a matrix");
   const size_t n = numel(v);
@@ -1490,7 +1498,7 @@ RoundWeight WeightLoader::round_weight(int w, const bf16* prefill) {
     upload_staged(p, high.data(), n * sizeof(bf16));
     weight.b16 = p;
   }
-  return round_weights_[w] = weight;
+  return dense_.round_weights[w] = weight;
 }
 
 Lin WeightLoader::lin_f32(int w) {
@@ -1502,8 +1510,8 @@ Lin WeightLoader::lin_f32(int w) {
 }
 
 float* WeightLoader::vec(int w) {
-  if (auto it = vecs_.find(w); it != vecs_.end()) return it->second;
-  return vecs_[w] = put(host_f32(w));
+  if (auto it = dense_.vecs.find(w); it != dense_.vecs.end()) return it->second;
+  return dense_.vecs[w] = put(host_f32(w));
 }
 
 float* WeightLoader::vecs(const std::vector<int>& ws) {
@@ -1859,9 +1867,9 @@ VisionLin WeightLoader::vision_lin_stack(const std::vector<int>& ws, int* rows_o
 // then holds the bytes the file has, not the 16 bits a weight of bf16.
 BlockMat WeightLoader::pack(int w, const RowOrder& order) {
   if (!order)
-    if (auto it = packs_.find(w); it != packs_.end()) return it->second;
+    if (auto it = dense_.packs.find(w); it != dense_.packs.end()) return it->second;
   const BlockMat b = pack_run({w}, {order});
-  if (!order) packs_[w] = b;
+  if (!order) dense_.packs[w] = b;
   return b;
 }
 

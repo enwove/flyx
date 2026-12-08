@@ -777,7 +777,7 @@ static LoadLayout make_plan(const flyx_model_desc& d, const BackendOptions& o) {
   }
   // Where layer streaming does not take the description (stream_refusal) streamed_blocks names no block and every
   // layer stays on the device; a cap below the target's layers is told why at load.
-  plan.stream = estimate_stream(d, draft, o);
+  if (!movable) plan.stream = estimate_stream(d, draft, o);
   if (const char* why = o.gpu_layers != INT_MAX ? stream_refusal(d) : nullptr) {
     int layers = 0;
     for (int i = 0; i < d.n_blocks; ++i)

@@ -110,12 +110,14 @@ struct SplitInput {
   int only_rows_per_pass = 0;
   int expected_decode_tokens = 0;
   std::optional<uint64_t> pinned_move_room;
+  std::optional<uint64_t> pinned_expert_move_room;
 
   bool operator==(const SplitInput& o) const {
     if (!(rules == o.rules) || has_prefill_snapshot != o.has_prefill_snapshot ||
         decode_round != o.decode_round || isolate_last_pass != o.isolate_last_pass ||
         plain_decode_graph != o.plain_decode_graph || only_rows_per_pass != o.only_rows_per_pass ||
-        expected_decode_tokens != o.expected_decode_tokens || pinned_move_room != o.pinned_move_room || cuts.size() != o.cuts.size()) {
+        expected_decode_tokens != o.expected_decode_tokens || pinned_move_room != o.pinned_move_room ||
+        pinned_expert_move_room != o.pinned_expert_move_room || cuts.size() != o.cuts.size()) {
       return false;
     }
     for (size_t i = 0; i < cuts.size(); ++i) {

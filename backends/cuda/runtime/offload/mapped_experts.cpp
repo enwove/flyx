@@ -81,6 +81,10 @@ ExpertMat MappedExpertPair::Projection::copies(uint8_t* buffer, int pairs, Gathe
 
 void MappedExpertPair::PromptPlane::upload(cudaStream_t stream) const {
   if (!bytes) return;
+  if (paged) {
+    paged->copy_to(dest, bytes, stream);
+    return;
+  }
   if (!view.va) {
     CK(cudaMemcpyAsync(dest, source, bytes, cudaMemcpyDeviceToDevice, stream));
     return;
@@ -126,9 +130,10 @@ void ExpertAddressSpace::init_prefill(flyx_bmodel* model, const std::array<size_
         p.hot = &it->hot;
         p.slot = &prefill_backing_[i];
         p.source = it->data;
+        p.paged = it->paged.get();
         first = size_add(first, it->hot.size());
         if (first > slots[i] / granule_) throw std::logic_error("expert projection exceeds prefill slot");
-        if (backing[i]) {
+        if (backing[i] && !it->paged) {
           std::vector<unsigned long long> handles(it->hot.size());
           for (size_t j = 0; j < handles.size(); ++j)
             handles[j] = it->hot[j] ? it->memory.handles[j] : p.slot->handles[p.first + j];
@@ -249,6 +254,12 @@ void ExpertAddressSpace::describe_weight(int weight, size_t experts, size_t hot,
   }
 }
 
+void ExpertAddressSpace::describe_move_step(int weight, int step) {
+  const int prefix_step = std::max(1, step);
+  auto [it, added] = move_steps_.try_emplace(weight, prefix_step);
+  if (!added && it->second != prefix_step) throw std::invalid_argument("shared experts disagree on the residency grid");
+}
+
 void* ExpertAddressSpace::allocate(flyx_bmodel* model, int weight, size_t bytes, size_t experts, size_t hot,
                                    size_t layer_max_stride) {
   if (!bytes) return nullptr;
@@ -270,16 +281,91 @@ void* ExpertAddressSpace::allocate(flyx_bmodel* model, int weight, size_t bytes,
     return plane.data;
   }
   const size_t device = std::count(plane.hot.begin(), plane.hot.end(), uint8_t(1)) * granule_;
-  const auto placement = planned ? std::span<const uint8_t>(plane.hot) : std::span<const uint8_t>{};
-  auto* address = expert_pages(bytes, device, &plane.memory, placement);
-  if (!address) throw std::runtime_error("mapped expert pages unavailable");
+  const size_t total = plane.hot.size() * granule_;
+  if (auto step = move_steps_.find(weight); step != move_steps_.end()) {
+    std::vector<size_t> cuts{0, device, total};
+    for (size_t prefix = size_t(step->second); prefix < experts; prefix += size_t(step->second))
+      cuts.push_back(granule_ * mapped_plane_device_pages(plane.hot.size(), plane.stride, experts, prefix, granule_));
+    std::sort(cuts.begin(), cuts.end());
+    cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+    std::vector<WeightPages::Placement> placement;
+    placement.reserve(cuts.size() - 1);
+    for (size_t i = 1; i < cuts.size(); ++i) {
+      const bool resident = cuts[i] <= device;
+      // GPU handles follow the prefix grid. Their optional host caches
+      // can lend individual pages to a wider temporary cold prefix.
+      placement.push_back({cuts[i] - cuts[i - 1], resident, false, resident});
+    }
+    if (device) device_room(device, pieces_floor());
+    plane.paged = std::make_unique<WeightPages>();
+    plane.paged->bind(placement);
+    plane.data = plane.paged->data();
+  } else {
+    const auto placement = planned ? std::span<const uint8_t>(plane.hot) : std::span<const uint8_t>{};
+    plane.data = static_cast<uint8_t*>(expert_pages(bytes, device, &plane.memory, placement));
+    if (!plane.data) throw std::runtime_error("mapped expert pages unavailable");
+  }
   model->bytes = size_add(model->bytes, device);
-  const size_t pinned = plane.memory.bytes - device;
+  const size_t pinned = total - device;
   model->pinned_bytes = size_add(model->pinned_bytes, pinned);
   model->host_bytes = size_add(
       model->host_bytes, size_add(pinned, size_mul(plane.hot.size(), sizeof(uint8_t) + sizeof(unsigned long long))));
-  plane.data = static_cast<uint8_t*>(address);
-  return address;
+  return plane.data;
+}
+
+void ExpertAddressSpace::cache_movable_pages(flyx_bmodel* model, size_t pinned_headroom,
+                                             std::optional<uint64_t> admitted_room) {
+  struct Cache {
+    WeightPages* plane;
+    size_t index, expert_end;
+  };
+  std::vector<Cache> order;
+  bool any = false;
+  for (auto& plane : planes_) {
+    if (!plane.paged) continue;
+    any = true;
+    for (size_t i = 0; i < plane.paged->chunks().size(); ++i) {
+      const auto& chunk = plane.paged->chunks()[i];
+      if (chunk.resident())
+        order.push_back({plane.paged.get(), i, (chunk.offset + chunk.bytes) / plane.stride});
+    }
+  }
+  if (!any) return;
+  move_stream_.create();
+  const uint64_t before = query_pinned_budget(model->opt);
+  DevicePieces headroom;
+  // The session's paged storage and the canonical pool use the same driver
+  // allocation. A cudaHostAlloc probe does not reserve this WDDM quota.
+  // Keep the same minimum reserve as pinned_left for WDDM's later session
+  // allocations, whose plan can require more pages than the open-time quote.
+#ifdef _WIN32
+  pinned_headroom = size_add(pinned_headroom, size_t(512) << 20);
+#endif
+  try {
+    if (!expert_pages(std::max(pinned_headroom, granule_), 0, &headroom)) return;
+    CK(cudaMemset(reinterpret_cast<void*>(headroom.va), 0, headroom.bytes));
+    CK(cudaDeviceSynchronize());
+  } catch (const OutOfHostMemory&) {
+    return;
+  }
+  std::stable_sort(order.begin(), order.end(), [](const Cache& a, const Cache& b) { return a.expert_end > b.expert_end; });
+  uint64_t room = query_pinned_budget(model->opt);
+  const uint64_t held = size_add(model->pinned_bytes, headroom.bytes);
+  if (model->opt.pinned_host_mb >= 0) room -= std::min(room, held);
+  else room = std::min(room, before - std::min<uint64_t>(before, headroom.bytes));
+  if (admitted_room) room = std::min(room, *admitted_room - std::min(*admitted_room, held));
+  for (const auto& item : order) {
+    const size_t bytes = item.plane->chunks()[item.index].bytes;
+    if (bytes > room) continue;
+    try {
+      item.plane->pin(item.index);
+    } catch (const OutOfHostMemory&) {
+      break;  // the OS can tighten its live budget while the weights are loading
+    }
+    room -= bytes;
+    model->pinned_bytes += bytes;
+    model->host_bytes = size_add(model->host_bytes, bytes);
+  }
 }
 
 void* ExpertAddressSpace::rows(flyx_bmodel* model, int weight, size_t bytes, size_t experts) {
@@ -510,6 +596,13 @@ int ExpertAddressSpace::layer_device_page_bytes(const MappedExpertPair& layer, i
         ? mapped_plane_device_pages(plane.hot.size(), plane.stride, size_t(n), size_t(count), granule_)
         : exact_plane_device_pages(plane.hot.size(), plane.stride, plane.layer_max_stride,
                                    size_t(n), size_t(count), granule_);
+    if (plane.paged) {
+      const size_t offset = resident * granule_;
+      const auto chunks = plane.paged->chunks();
+      const auto boundary = std::lower_bound(chunks.begin(), chunks.end(), offset,
+                                            [](const auto& chunk, size_t value) { return chunk.offset < value; });
+      if (offset != plane.paged->bytes() && (boundary == chunks.end() || boundary->offset != offset)) return 1;
+    }
     counts.push_back(resident);
     strides.push_back(plane.stride);
     bytes = size_add(bytes, size_mul(resident, granule_));
@@ -552,25 +645,25 @@ int ExpertAddressSpace::layer_expert_host_copy(const MappedExpertPair& layer, in
   const int slot = it->second.order.slot[size_t(expert)];
   if (slot < 0 || slot >= n) return -1;
   bool any_paged = false;
-  bool any_device = false;
   for (const auto& plane : planes_) {
     if (!holds(layer.weights, plane.weight)) continue;
     if (plane.hot.empty()) continue;  // wholly device-resident small plane (no host copy)
     any_paged = true;
     const size_t first = size_t(slot) * plane.stride / granule_;
     const size_t last = (size_t(slot + 1) * plane.stride - 1) / granule_;
-    for (size_t p = first; p <= last; ++p) {
-      if (plane.hot[p]) {
-        any_device = true;
-        break;
+    if (plane.paged) {
+      const auto chunks = plane.paged->chunks();
+      for (size_t i = 0; i < chunks.size(); ++i) {
+        const auto& chunk = chunks[i];
+        if (chunk.offset >= (last + 1) * granule_) break;
+        if (chunk.offset + chunk.bytes > first * granule_ && !plane.paged->has_host(i)) return 0;
       }
+    } else {
+      for (size_t p = first; p <= last; ++p)
+        if (plane.hot[p]) return 0;
     }
-    if (any_device) break;
   }
-  if (!any_paged) return 0;
-  // Evicting a resident mapped page relocates its physical handle between device and host (relocate_expert_page),
-  // so only mapped experts whose pages are all backed in host RAM have a host copy (0 eviction copies).
-  return any_device ? 0 : 1;
+  return any_paged ? 1 : 0;
 }
 
 int ExpertAddressSpace::layer_router_hits(const MappedExpertPair& layer, uint64_t* out_distinct, uint64_t* out_rows,
@@ -1525,28 +1618,34 @@ bool ExpertAddressSpace::allows_exact_moves() const {
   return movable_ && !failed_ && !hybrid_;
 }
 
+int ExpertAddressSpace::expert_move_room(uint64_t* out) const {
+  std::shared_lock pages(pages_mu_);
+  if (!out || !allows_exact_moves()) return 1;
+  *out = 0;
+  bool pooled = false;
+  for (const auto& plane : planes_) {
+    if (!plane.paged) continue;
+    pooled = true;
+    *out += plane.paged->reclaimable_pinned_bytes();
+  }
+  return pooled ? 0 : 1;
+}
+
 void ExpertAddressSpace::move_exact(flyx_bmodel* model,
                                    std::span<const std::pair<const MappedExpertPair*, int>> target,
-                                   size_t dense_host_bytes, flyx_layer_residency_cost& cost,
-                                   const std::function<void()>& copy_dense) {
+                                   flyx_layer_residency_cost& cost, std::span<const WeightPages::Change> dense,
+                                   std::span<WeightPages* const> dense_donors) {
   std::unique_lock pages(pages_mu_);
   std::lock_guard lock(mutex_);
   if (!allows_exact_moves()) throw std::invalid_argument("this expert backing does not support exact moves");
-  struct PageChange {
-    Plane* plane;
-    size_t index;
-    bool to_device;
-    std::unique_ptr<DevicePieces> destination;
-  };
   struct TableChange {
     Histogram* histogram;
     std::vector<uint8_t> before, after;
     RouterHitUnitTracker router_unit;
   };
-  std::vector<PageChange> moves;
+  std::vector<WeightPages::Change> moves(dense.begin(), dense.end());
   std::vector<TableChange> tables;
   std::map<std::pair<int, int>, int> counts;
-  size_t host_bytes = 0;
   for (const auto& [pair, count] : target) {
     auto [it, inserted] = counts.emplace(pair->weights, count);
     if (!inserted) {
@@ -1561,11 +1660,21 @@ void ExpertAddressSpace::move_exact(flyx_bmodel* model,
       if (p.hot.empty() || !holds(pair->weights, p.weight)) continue;
       const size_t keep = mapped_plane_device_pages(p.hot.size(), p.stride, e, size_t(count), granule_);
       complete = std::min(complete, size_mul(keep, granule_) / p.stride);
-      for (size_t page = 0; page < p.hot.size(); ++page) {
-        if (bool(p.hot[page]) == (page < keep)) continue;
-        moves.push_back({&p, page, page < keep, {}});
-        if (page >= keep) host_bytes = size_add(host_bytes, granule_);
-      }
+      if (!p.paged) throw std::logic_error("exact expert plane was not bound to fixed weight pages");
+      const size_t current = size_t(std::count(p.hot.begin(), p.hot.end(), uint8_t(1)));
+      if (current == keep) continue;
+      const auto chunks = p.paged->chunks();
+      auto boundary = [&](size_t pages) {
+        const size_t offset = pages * granule_;
+        if (offset == p.paged->bytes()) return chunks.size();
+        const auto at = std::lower_bound(chunks.begin(), chunks.end(), offset,
+                                         [](const auto& chunk, size_t value) { return chunk.offset < value; });
+        if (at == chunks.end() || at->offset != offset)
+          throw std::invalid_argument("expert count splits a physical handle on its residency grid");
+        return size_t(at - chunks.begin());
+      };
+      moves.push_back({p.paged.get(), boundary(std::min(current, keep)), boundary(std::max(current, keep)),
+                       keep > current, FLYX_WEIGHT_ROUTED_EXPERT});
     }
     if (complete != size_t(count))
       throw std::invalid_argument("expert count cannot be represented by mapped pages");
@@ -1586,83 +1695,46 @@ void ExpertAddressSpace::move_exact(flyx_bmodel* model,
     }
     tables.push_back(std::move(table));
   }
-  uint64_t room = query_pinned_budget(model->opt);
-  if (model->opt.pinned_host_mb >= 0) {
-    const size_t already_pinned = size_add(model->pinned_bytes.load(std::memory_order_relaxed), dense_host_bytes);
-    room -= std::min<uint64_t>(room, already_pinned);
-  }
-  // No source backing is released to fund a destination. Check the peak
-  // commitment, then ask the driver for every page before copying any weight.
-  if (host_bytes > room || (host_bytes && !ensure_commit_headroom(host_bytes)))
-    throw OutOfHostMemory("requested expert pages exceed available page-locked host memory");
-  for (auto& page : moves) {
-    page.destination = std::make_unique<DevicePieces>();
-    if (!expert_pages(granule_, page.to_device ? granule_ : 0, page.destination.get()))
-      throw std::runtime_error("unable to reserve the expert page destinations");
-  }
-  copy_dense();
-  auto timed = [&](const PageChange& page, auto&& operation) {
-    const auto start = std::chrono::steady_clock::now();
-    operation();
-    auto& direction = (page.to_device ? cost.to_device : cost.to_host)[FLYX_WEIGHT_ROUTED_EXPERT];
-    direction.ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+  bool restore_failed = false;
+  size_t published = 0;
+  auto publish = [&] {
+    try {
+      for (const auto& table : tables) {
+        ++published;
+        CK(cudaMemcpy(table.histogram->resident, table.after.data(), table.after.size(), cudaMemcpyHostToDevice));
+      }
+    } catch (...) {
+      while (published) {
+        const auto& table = tables[--published];
+        restore_failed |= cudaMemcpy(table.histogram->resident, table.before.data(), table.before.size(),
+                                     cudaMemcpyHostToDevice) != cudaSuccess;
+      }
+      throw;
+    }
   };
-  for (auto& page : moves) timed(page, [&] {
-    copy_prepared_expert_page(page.plane->memory, page.index, *page.destination, page.to_device);
-    (page.to_device ? cost.to_device : cost.to_host)[FLYX_WEIGHT_ROUTED_EXPERT].bytes += granule_;
-  });
-  size_t mapped = 0, published = 0;
+  WeightPageTiming timing[2][FLYX_WEIGHT_KINDS]{};
+  std::vector<WeightPages*> pool;
+  for (auto& plane : planes_)
+    if (plane.paged) pool.push_back(plane.paged.get());
+  pool.insert(pool.end(), dense_donors.begin(), dense_donors.end());
   try {
-    for (auto& page : moves) timed(page, [&] {
-      auto& p = *page.plane;
-      const auto fresh = page.destination->handles.front();
-      ++mapped;  // Restore this page too if the driver refuses a map or access update.
-      replace_expert_view_page(p.memory, page.index, fresh);
-      for (auto* view : p.views)
-        replace_expert_view_page(view->view, page.index,
-                                 page.to_device ? fresh : view->slot->handles[view->first + page.index]);
-    });
-    for (const auto& table : tables) {
-      ++published;
-      CK(cudaMemcpy(table.histogram->resident, table.after.data(), table.after.size(), cudaMemcpyHostToDevice));
-    }
+    WeightPages::move(moves, pool, move_stream_, timing, publish, &restore_failed);
   } catch (...) {
-    bool restored = true;
-    while (published) {
-      const auto& table = tables[--published];
-      restored &= cudaMemcpy(table.histogram->resident, table.before.data(), table.before.size(),
-                             cudaMemcpyHostToDevice) == cudaSuccess;
-    }
-    while (mapped) {
-      const auto& page = moves[--mapped];
-      auto& p = *page.plane;
-      const auto old = p.memory.handles[page.index];
-      restored &= remap_expert_page(p.memory, page.index, old);
-      for (auto* view : p.views)
-        restored &= remap_expert_page(view->view, page.index,
-                                     page.to_device ? view->slot->handles[view->first + page.index] : old);
-    }
-    if (!restored) {
-      failed_ = model->residency_failed = true;
-      throw std::runtime_error("device refused restoration of the original expert mappings");
-    }
+    if (restore_failed) failed_ = model->residency_failed = true;
     throw;
   }
-  for (auto& page : moves) {
-    auto& p = *page.plane;
-    const bool device = page.to_device;
-    std::swap(p.memory.handles[page.index], page.destination->handles.front());
-    p.hot[page.index] = device;
-    if (device) {
-      model->bytes += granule_;
-      model->pinned_bytes -= granule_;
-      model->host_bytes -= granule_;
-    } else {
-      model->bytes -= granule_;
-      model->pinned_bytes += granule_;
-      model->host_bytes += granule_;
+  for (const auto& move : moves) {
+    if (move.kind != FLYX_WEIGHT_ROUTED_EXPERT) continue;
+    if (!move.to_device) deferred_host_maps_.store(true, std::memory_order_release);
+    auto plane = std::find_if(planes_.begin(), planes_.end(), [&](const Plane& p) { return p.paged.get() == move.plane; });
+    for (size_t i = move.first; i < move.end; ++i) {
+      const auto& chunk = move.plane->chunks()[i];
+      std::fill_n(plane->hot.begin() + chunk.offset / granule_, chunk.bytes / granule_, uint8_t(move.to_device));
+      if (move.to_device) model->bytes += chunk.bytes;
+      else model->bytes -= chunk.bytes;
     }
   }
+  WeightPages::report(model, timing, cost);
   for (auto& table : tables) table.histogram->router_unit = std::move(table.router_unit);
 }
 
@@ -1781,6 +1853,20 @@ void ExpertAddressSpace::finish_prompt(cudaStream_t stream, int decode_limit, in
 }
 
 void ExpertAddressSpace::start_rounds(cudaStream_t stream) {
+  if (deferred_host_maps_.load(std::memory_order_acquire)) {
+    auto pages = reading();
+    std::lock_guard lock(mutex_);
+    if (deferred_host_maps_.load(std::memory_order_relaxed)) {
+      try {
+        for (auto& plane : planes_)
+          if (plane.paged) plane.paged->map_host_on_read();
+      } catch (...) {
+        failed_ = true;
+        throw;
+      }
+      deferred_host_maps_.store(false, std::memory_order_release);
+    }
+  }
   if (!move_due_.load(std::memory_order_acquire)) return;
   std::unique_lock pages(pages_mu_);
   std::lock_guard lock(mutex_);
@@ -1809,6 +1895,21 @@ void ExpertAddressSpace::start_rounds(cudaStream_t stream) {
     for (auto [gather, value] : held)
       if (gather->exchange(value, std::memory_order_relaxed) != value) restored = true;
     if (restored) gather_gen_.fetch_add(1, std::memory_order_relaxed);
+  } catch (...) {
+    failed_ = true;
+    throw;
+  }
+}
+
+void ExpertAddressSpace::read_in_place(const MappedExpertPair& pair) {
+  if (!deferred_host_maps_.load(std::memory_order_acquire)) return;
+  // The caller holds the shared page lock across submission. Serialize the
+  // lazy installation between readers, before they queue an in-place kernel.
+  std::lock_guard lock(mutex_);
+  if (failed_) throw std::runtime_error("mapped expert placement failed");
+  try {
+    for (auto& plane : planes_)
+      if (plane.paged && holds(pair.weights, plane.weight)) plane.paged->map_host_on_read();
   } catch (...) {
     failed_ = true;
     throw;
@@ -2078,7 +2179,7 @@ std::string hybrid_machine(int threads, CpuIsa isa, int wait_us, const std::stri
 
 void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
   const auto& o = model->opt;
-  if (!o.expert_hybrid || pairs_.empty() || hybrid_) return;
+  if (!o.expert_hybrid || pairs_.empty() || hybrid_ || movable_) return;
   // The fast whole-expert dots cap the SIMD from expert_simd (cold_fast_isa); the pool refuses the rest.
   const CpuIsa widest = cold_fast_isa();
   const CpuIsa isa =

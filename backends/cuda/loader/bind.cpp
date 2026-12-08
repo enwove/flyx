@@ -1170,6 +1170,13 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
     if (b.down_b >= 0) f.down_b = mapped ? beside(L.host_f32(b.down_b), b.down) : L.vec(b.down_b);
   };
   f.separate_gate_up = b.separate_gate_up != 0;
+  const int gate = b.gate_up >= 0 ? b.gate_up : b.gate;
+  if (mapped && plan.movable_experts[gate]) {
+    auto& pages = L.model()->offload->mapped_experts();
+    pages.describe_move_step(gate, b.expert_residency_step);
+    pages.describe_move_step(b.down, b.expert_residency_step);
+    if (f.separate_gate_up) pages.describe_move_step(b.up, b.expert_residency_step);
+  }
   if (f.separate_gate_up) {
     expect(b.gate >= 0 && (b.act == FLYX_MOE_SWIGLU || b.act == FLYX_MOE_SITU) && b.gate_b < 0 && b.up_b < 0,
            "an MoE block's separately run gate and up: SwiGLU or SiTU without biases");
@@ -2561,6 +2568,8 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
   const DraftQuant hc_dq = resolve_hc_quant(m->opt, tq);
 
   auto offload = plan_offload(d, m->opt, 0, 0, free_pinned_ram_bytes);
+  if (movable_weights && offload.direct && m->opt.expert_hybrid)
+    throw std::invalid_argument("exact movable expert residency requires expert_hybrid=0");
   m->layer_major_model_refusal = offload.layer_major_refusal;
   m->can_place_dense_layers = !streamed_blocks(d, is_draft, 0).empty();
   m->can_place_experts = offload.can_place_experts;
@@ -2582,7 +2591,11 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
     const int kind = d.blocks[i].kind;
     if (is_draft[size_t(i)] || (kind != FLYX_BLOCK_EMBED && kind != FLYX_BLOCK_PER_LAYER_INPUT)) continue;
     const int w = kind == FLYX_BLOCK_EMBED ? d.blocks[i].embed.table : d.blocks[i].per_layer_input.table;
-    if ((movable_weights && kind == FLYX_BLOCK_EMBED) || !token_table_on_host(d, w, m->opt.embed)) continue;
+    const int movable = move_layer[size_t(i)];
+    const bool exact_embed = kind == FLYX_BLOCK_EMBED && movable_weights;
+    const bool host = exact_embed ? movable >= 0 && !m->opt.layer_residency[size_t(movable)].dense_on_device
+                                  : token_table_on_host(d, w, m->opt.embed);
+    if (!host) continue;
     const auto* t = L.t(w);
     if (L.packable(w)) {
       const BlockLayout lo = blocks_layout(t->dtype);
@@ -2691,7 +2704,10 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
     const flyx_block& b = d.blocks[i];
     const bool archive = !streamed.empty() && streamed[size_t(i)];
     const int movable = move_layer[size_t(i)];
+    const bool resident = movable < 0 || m->opt.layer_residency[size_t(movable)].dense_on_device;
+    const bool host_embed = b.kind == FLYX_BLOCK_EMBED && !resident;
     WeightLoader& layers = archive || movable >= 0 ? *streaming : L;
+    if (archive || movable >= 0) layers.select_resident_cache(!archive && resident);
     m->packing = !archive && movable < 0;
     switch (b.kind) {
       case FLYX_BLOCK_EMBED: {
@@ -2706,9 +2722,11 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
         const uint64_t pinned_before = m->pinned_bytes;
         // A direct drafter reference keeps its embedding on the device in
         // the movable layout. Its allowed placement still has to be exact.
-        place_token_table(layers, d, b.embed.table, e, "the embedding", movable_weights);
-        unplanned_pins += m->pinned_bytes - pinned_before;
+        if (!host_embed) place_token_table(layers, d, b.embed.table, e, "the embedding", movable_weights);
         put_block(m, i, std::move(e));
+        if (host_embed)
+          m->offload->layers()->bind_host_embed(m, i, layers, b.embed.table, d.weights[b.embed.table].activations);
+        unplanned_pins += m->pinned_bytes - pinned_before;
         break;
       }
       case FLYX_BLOCK_PLE: {
@@ -2832,9 +2850,8 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
       m->offload->layers()->archive(m, i);
     }
     if (movable >= 0) {
-      const bool resident = m->opt.layer_residency[size_t(movable)].dense_on_device != 0;
-      streaming->finish_stream_block(true, !resident);
-      m->offload->layers()->bind_movable(m, i, resident);
+      if (!resident) streaming->finish_stream_block(true);
+      if (!host_embed) m->offload->layers()->bind_movable(m, i, resident);
     }
     L.trim_read();
     if (streaming) streaming->trim_read();

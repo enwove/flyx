@@ -91,7 +91,8 @@ extern "C" {
  *         (flyx_backend_abi_compatible): the core and its backends are built together, at one ABI, and none reads an
  *         older table. */
 /* ABI 94 merges the planner measurement hooks with ABI 93. ABI 93: exact whole-layer weight residency, directional move measurements, explicit prefill sub-pass width and a prefill workspace quote. */
-#define FLYX_BACKEND_ABI_VERSION 94u
+/* ABI 95 adds the reusable pinned expert budget and separates copied bytes from remapped backing. */
+#define FLYX_BACKEND_ABI_VERSION 95u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1016,7 +1017,7 @@ typedef struct {
   int32_t has_out_norm;
   flyx_norm out_norm;
   int32_t out_scale;
-  int32_t pad1;
+  int32_t expert_residency_step;  /* movable expert prefixes, 0: any exact prefix */
   /* ABI 92: the routed experts' own adapters on gate, up and down (flyx_linear's order from FLYX_LIN_GATE; a PEFT
    * adapter: --lora), one rank and scale on those that have one, rank 0 on the others.  Expert e's
    *   gate_e(h) = W_gate[e] h + scale b[e] (a h)        a [rank, H] every expert's, b [E, I, rank] an expert's own
@@ -1611,7 +1612,7 @@ typedef struct {
   uint64_t wide_prefill_free;
 } flyx_load_estimate;
 
-/* ABI 62: what a residency change moved (set_expert_residency): the bytes copied between device and host memory, the
+/* ABI 62: what a residency change moved (set_expert_residency): the bytes of changed backing, the
  * pages whose backing moved, and the milliseconds it took (copies, remaps and the residency's publication). */
 typedef struct {
   uint64_t bytes;
@@ -1630,6 +1631,7 @@ typedef enum {
 typedef struct {
   uint64_t bytes;
   double ms;
+  uint64_t backing_bytes;  /* nonzero when virtual backing changes, including bytes with an existing host copy */
 } flyx_weight_move;
 
 typedef struct {
@@ -2433,6 +2435,9 @@ typedef struct flyx_backend_api {
   int (*startup_measure_clocked_stages)(flyx_bmodel* m, const flyx_startup_stage_req* req,
                                         flyx_startup_stages_result* out, flyx_startup_clock_report* clocks,
                                         flyx_startup_clock_sample_fn record, void* context);
+  /* Optional read-only limit on expert backing bytes that can become host-resident in one shrink.
+   * Counts the pool already allocated, including mirrors of resident pages, before any new host allocation. */
+  int (*expert_move_room)(flyx_bmodel* m, uint64_t* bytes);
 } flyx_backend_api;
 
 /* A backend of this ABI, its whole table: the core and its backends are built together, and a table of any other ABI

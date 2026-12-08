@@ -6739,7 +6739,7 @@ void resource_oom_and_retry() {
   reset_resource_faults();
 }
 
-void whole_layer_moves(const char* path, const char* logits_prefix) {
+void whole_layer_moves(const char* path, const char* logits_prefix, int expert_start = -1, int expert_target = -1) {
   ModelFile file;
   std::string err;
   require(file.open(path, &err), err.c_str());
@@ -6772,13 +6772,19 @@ void whole_layer_moves(const char* path, const char* logits_prefix) {
       const size_t step = stride && page ? page / std::gcd(page, stride) : e;
       const size_t kept = mapped ? (e / 2 / step) * step : e;
       streamed[i].resident_experts = resident[i].resident_experts = int(kept);
+      if (expert_start >= 0) {
+        require(mapped && expert_target >= 0 && expert_target < expert_start && size_t(expert_start) <= e,
+                "explicit expert prefix requires a smaller, valid mapped target");
+        resident[i].resident_experts = expert_start;
+        streamed[i].resident_experts = expert_target;
+      }
       const std::pair weights{moe.gate_up >= 0 ? moe.gate_up : moe.gate, moe.down};
       if (mapped && (changed_expert_layer < 0 || changed_expert_weights == weights)) {
         if (changed_expert_layer < 0) {
           changed_expert_layer = int(i);
           changed_expert_weights = weights;
         }
-        streamed[i].resident_experts = kept ? 0 : int(std::min(step, e));
+        if (expert_start < 0) streamed[i].resident_experts = kept ? 0 : int(std::min(step, e));
       }
     }
   }
@@ -6809,7 +6815,7 @@ void whole_layer_moves(const char* path, const char* logits_prefix) {
     for (int kind = 0; kind < FLYX_WEIGHT_KINDS; ++kind) {
       const auto& down = cost.to_host[kind];
       const auto& up = cost.to_device[kind];
-      if (down.bytes || up.bytes)
+      if (down.bytes || up.bytes || down.ms || up.ms)
         std::printf("move %s layer=%d kind=%d to_host_bytes=%llu to_host_ms=%.6f to_device_bytes=%llu "
                     "to_device_ms=%.6f wall_ms=%.6f\n", name, layer, kind, (unsigned long long)down.bytes, down.ms,
                     (unsigned long long)up.bytes, up.ms, cost.ms);
@@ -6817,7 +6823,8 @@ void whole_layer_moves(const char* path, const char* logits_prefix) {
   };
   using Trace = std::pair<std::vector<int32_t>, std::vector<float>>;
   auto capture = [&](const std::vector<flyx_layer_residency>& start_layout, bool move) {
-    constexpr int ctx = 512, rounds = 4;
+    constexpr int ctx = 512, logit_rounds = 4;
+    const int rounds = expert_start < 0 ? logit_rounds : 255;
     flyx_open_layout_options opts{};
     opts.open.options = "expert_path=mapped,expert_hybrid=0,expert_adapt=0,expert_profile=0,"
                         "expert_prefill_min=0,expert_gather=0,head_cert=0,head_w12=0,graphs=1";
@@ -6859,7 +6866,7 @@ void whole_layer_moves(const char* path, const char* logits_prefix) {
     std::unique_ptr<flyx_seq, decltype(api->seq_free)> seq_handle(seq, api->seq_free);
     std::vector<int32_t> tokens(size_t(rows), 0);
     for (int i = 0; i < rows; ++i) tokens[i] = (7 * i + 3) % std::min(d.vocab, 300);
-    auto run = [&](const char* name) {
+    auto run = [&](const char* name, bool staged, bool warm = false) {
       require(api->rewind(seq, 0, 0) == 1, "rewind the same session");
       require(api->request_boundary(seq, 1) == 0, "begin request");
       flyx_gen_params gen{};
@@ -6870,6 +6877,7 @@ void whole_layer_moves(const char* path, const char* logits_prefix) {
         flyx_round_result r{};
         require(api->read(seq, &r) == 0 && r.n_tokens == 1, "read greedy token");
         result.first.push_back(r.tokens[0]);
+        if (result.first.size() > size_t(logit_rounds + 1)) return;
         const size_t at = result.second.size();
         result.second.resize(at + size_t(d.vocab));
         require(api->logits(seq, 0, result.second.data() + at) == 0, "read all float32 logits");
@@ -6887,8 +6895,13 @@ void whole_layer_moves(const char* path, const char* logits_prefix) {
       require(api->plan_facts(m, &after) == 0, "read graph counters after decode");
       flyx_graph_stats graphs{};
       require(api->graph_stats(seq, &graphs) == 0, "read sequence graphs");
-      require(after.graph_captures > before.graph_captures && graphs.from_graph > graphs_before.from_graph,
-              "capture and replay a graph at this residency");
+      if (staged) {
+        require(after.graph_captures == before.graph_captures, "staging keeps the resident graph cached");
+      } else {
+        require(graphs.from_graph > graphs_before.from_graph, "replay a graph at resident placement");
+        require(warm ? after.graph_captures == before.graph_captures : after.graph_captures > before.graph_captures,
+                "returning to resident weight addresses reuses the original graph");
+      }
       require(api->request_boundary(seq, 0) == 0, "end request");
       std::printf("output %s tokens=", name);
       for (const int tok : result.first) std::printf("%d,", tok);
@@ -6903,8 +6916,8 @@ void whole_layer_moves(const char* path, const char* logits_prefix) {
       }
       return result;
     };
-    if (!move) return run("load-streamed");
-    const Trace before = run("load-resident");
+    if (!move) return run("load-streamed", true);
+    const Trace before = run("load-resident", false);
     flyx_layer_residency_cost cost{};
     auto apply = [&](const std::vector<flyx_layer_residency>& target) {
       return api->layer_residency(m, target.data(), uint32_t(target.size()), nullptr, &cost);
@@ -6934,27 +6947,29 @@ void whole_layer_moves(const char* path, const char* logits_prefix) {
       expect_layout(m, resident);
     }
     require(apply(streamed) == 0, "move dense layers, embed, head and experts together");
-    const uint64_t host_expert_pages =
-        changed_expert_layer < 0 ? 0 : cost.to_host[FLYX_WEIGHT_ROUTED_EXPERT].bytes / vmm_granularity();
+    if (changed_expert_layer >= 0) {
+      const auto& down = cost.to_host[FLYX_WEIGHT_ROUTED_EXPERT];
+      require(down.backing_bytes > 0 && down.backing_bytes >= down.bytes,
+              "expert eviction reports changed backing even with an existing host copy");
+    }
     print_moves("apply-streamed", -1, cost);
     expect_layout(m, streamed);
-    const Trace result = run("moved-streamed");
+    const Trace result = run("moved-streamed", true);
     require(api->request_boundary(seq, 1) == 0 && api->request_boundary(seq, 2) == 0,
             "enter the sole live request's quiescence barrier");
     require(apply(resident) == 0, "move weights back to original placement");
     require(api->request_boundary(seq, 0) == 0, "end request after restoring placement");
     print_moves("apply-resident", -1, cost);
     expect_layout(m, resident);
-    if (host_expert_pages >= 2) {
-      // The first driver calls create all host destinations. The following
-      // calls remap the old VAs. Refuse after the first page has been rebound.
-      vmm_fault_for_test(int(host_expert_pages) + 4, 1, CUDA_ERROR_OUT_OF_MEMORY);
+    if (changed_expert_layer >= 0) {
+      // Refuse the next unmap after the first fixed range has been rebound.
+      vmm_fault_for_test(3, 1, CUDA_ERROR_OUT_OF_MEMORY);
       const int remap_refused = apply(streamed);
       vmm_fault_for_test(0, 0, 0);
       require(remap_refused != 0 && cost.ms == 0, "remap refusal rolls back the whole transaction");
       expect_layout(m, resident);
     }
-    const Trace restored = run("moved-resident");
+    const Trace restored = run("moved-resident", false, true);
     require(before.first == restored.first &&
                 std::memcmp(before.second.data(), restored.second.data(), before.second.size() * sizeof(float)) == 0,
             "original placement recovered bit for bit in the same session");
@@ -10208,9 +10223,10 @@ void decode_once_workspace_conditional() {
 int main(int argc, char** argv) {
   using namespace flyx::cuda;
   try {
-    if ((argc == 3 || argc == 4) && std::string_view(argv[1]) == "whole-layer-moves") {
+    if ((argc == 3 || argc == 4 || argc == 6) && std::string_view(argv[1]) == "whole-layer-moves") {
       std::setvbuf(stdout, nullptr, _IONBF, 0);
-      whole_layer_moves(argv[2], argc == 4 ? argv[3] : nullptr);
+      whole_layer_moves(argv[2], argc >= 4 ? argv[3] : nullptr,
+                        argc == 6 ? std::stoi(argv[4]) : -1, argc == 6 ? std::stoi(argv[5]) : -1);
       return 0;
     }
     if (argc > 1 && std::string(argv[1]) == "decode-once") {

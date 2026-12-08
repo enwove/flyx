@@ -1666,6 +1666,16 @@ void test_explicit_loans_rank_only_exposed_expert_pages() {
   const auto candidates = LayoutGenerator::prefill_loans(facts, opened, 0, make_single_key(32768), {}, {});
   check(candidates.size() == 1 && candidates.front().plan.layers[0].resident_experts == 0,
         "the cheap inner page spans become eligible once the exposed page moves");
+
+  layer.expert_has_host_copy = true;
+  SplitInput split;
+  split.pinned_move_room = 0;
+  split.pinned_expert_move_room = 32 * mib;
+  check(LayoutGenerator::prefill_loans(facts, opened, 0, make_single_key(32768), split, {}).empty(),
+        "mirrored pages also occupy the pool after a drop");
+  split.pinned_expert_move_room = 34 * mib;
+  check(LayoutGenerator::prefill_loans(facts, opened, 0, make_single_key(32768), split, {}).size() == 1,
+        "the reserved pool permits exact expert page releases without new pinned allocations");
 }
 
 void test_explicit_moves_charge_one_dense_graph_capture() {

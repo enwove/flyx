@@ -224,7 +224,7 @@ double dense_move_ms(const PlanLayerMemory& lm, bool grow, const TimeSource& tim
 double expert_move_ms(const PlanLayerMemory& lm, uint64_t bytes, bool grow, bool use_ideal_pcie,
                       const TimeSource& time, std::string* missing_out) {
   if (bytes == 0) return 0.0;
-  if (!grow && lm.expert_has_host_copy) return 0.0;
+  if (!grow && lm.expert_has_host_copy && (use_ideal_pcie || lm.expert_device_pages_by_count.empty())) return 0.0;
   if (use_ideal_pcie) {
     const auto dev = grow ? interfaces::WorkStage::Device::pcie_h2d : interfaces::WorkStage::Device::pcie_d2h;
     const TransferBound tb = time.pcie_transfer_ms(dev, lm.expert_host_class, double(bytes));
@@ -385,18 +385,22 @@ std::vector<LayoutGenerator::Layout> LayoutGenerator::prefill_loans(
       loan.mode = mode;
       uint64_t released = 0;
       uint64_t pinned = 0;
+      uint64_t expert_released = 0;
       auto release = [&](const RankedItem& item) {
         const size_t l = size_t(item.layer);
         const bool dense = item.kind == RankedItem::Kind::dense_layer;
         if (dense ? !loan.plan.layers[l].dense_on_device
                   : loan.plan.layers[l].resident_experts != item.expert_offset + item.expert_count) return false;
         const bool host_copy = dense ? layers[l].dense_has_host_copy : layers[l].expert_has_host_copy;
-        if (!host_copy && split.pinned_move_room &&
+        const bool uses_pool = !dense && split.pinned_expert_move_room.has_value();
+        if (uses_pool && item.bytes > *split.pinned_expert_move_room - expert_released) return false;
+        if (!uses_pool && !host_copy && split.pinned_move_room &&
             item.bytes > *split.pinned_move_room - std::min(pinned, *split.pinned_move_room)) return false;
         if (dense && ws.sub_rows && !layers[l].direct_weight_access && !facts.memory.ring_slots_always_reserved &&
             facts.memory.ring_slot_bytes * uint64_t(std::max(1, facts.memory.weight_buffer_slots)) > device_room)
           return false;
-        if (!host_copy) pinned += item.bytes;
+        if (uses_pool) expert_released += item.bytes;
+        else if (!host_copy) pinned += item.bytes;
         if (dense) {
           loan.plan.layers[l].dense_on_device = false;
           for (const size_t alias : aliases[l]) loan.plan.layers[alias].dense_on_device = false;

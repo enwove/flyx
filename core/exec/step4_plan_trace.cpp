@@ -261,6 +261,7 @@ std::string format_unit_trace(const UnitTraceRecord& rec, const plan::PlanPrices
   os << ",\"run_price_mode\":";
   append_json_escaped(os, rec.run_price_mode.empty() ? "exact" : rec.run_price_mode);
   os << ",\"lookup_ns\":" << rec.lookup_ns
+     << ",\"plan_ms\":" << rec.plan_ms
      << ",\"steps_taken\":" << rec.steps_taken
      << ",\"op_count\":" << rec.op_count
      << ",\"pruned_count\":" << rec.pruned_count
@@ -284,7 +285,17 @@ std::string format_unit_trace(const UnitTraceRecord& rec, const plan::PlanPrices
   int cp_priced[3] = {0, 0, 0};
   int cp_unpriced[3] = {0, 0, 0};
   int cp_pruned[3] = {0, 0, 0};
-  os << "},\"chosen_layout\":" << plan::format_request_layout_json(rec.chosen_plan) << ",\"candidates\":[";
+  os << "},\"chosen_layout\":" << plan::format_request_layout_json(rec.chosen_plan) << ",\"decode_residency\":[";
+  for (size_t i = 0; i < rec.decode_residency.size(); ++i) {
+    if (i) os << ',';
+    const auto& layer = rec.decode_residency[i];
+    os << "{\"dense_on_device\":" << (layer.dense_on_device ? "true" : "false")
+       << ",\"resident_experts\":" << layer.resident_experts << '}';
+  }
+  os << ']';
+  if (rec.decode_pinned_process_bytes)
+    os << ",\"decode_pinned_process_bytes\":" << *rec.decode_pinned_process_bytes;
+  os << ",\"candidates\":[";
   for (size_t i = 0; i < rec.candidates.size(); ++i) {
     if (i > 0) os << ',';
     const auto& c = rec.candidates[i];
@@ -412,8 +423,10 @@ std::string format_unit_trace(const UnitTraceRecord& rec, const plan::PlanPrices
     for (int k = 0; k < FLYX_WEIGHT_KINDS; ++k) {
       if (k) os << ',';
       os << '"' << names[k] << "\":{\"to_host_bytes\":" << move.to_host[k].bytes
+         << ",\"to_host_backing_bytes\":" << move.to_host[k].backing_bytes
          << ",\"to_host_ms\":" << move.to_host[k].ms
          << ",\"to_device_bytes\":" << move.to_device[k].bytes
+         << ",\"to_device_backing_bytes\":" << move.to_device[k].backing_bytes
          << ",\"to_device_ms\":" << move.to_device[k].ms << '}';
     }
     os << '}';

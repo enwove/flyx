@@ -204,6 +204,9 @@ struct UnitTraceRecord {
   double actual_pass_ms = 0.0;
   double actual_move_back_ms = 0.0;
   double actual_total_ms = 0.0;
+  double plan_ms = 0.0;
+  std::vector<LayerShape> decode_residency;
+  std::optional<uint64_t> decode_pinned_process_bytes;
   ShapeMoveReport move_out_by_kind;
   ShapeMoveReport move_back_by_kind;
   uint64_t actual_weight_bytes_out = 0;

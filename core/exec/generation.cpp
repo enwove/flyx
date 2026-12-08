@@ -1013,8 +1013,11 @@ bool Generation::step4_prepare_prefill_once(int align, const flyx_seq_limits& li
   step4_prefill_owns_handle_ = false;
   const bool trace_on = e_->plan_trace_writer() && e_->plan_trace_writer()->enabled();
   const uint64_t unit_id = e_->step4_next_unit_id();
+  const double plan_start = os::now_ms();
   const auto res = e_->pick_step4_unit_plan(key, step4_pick_scratch_, unit_id, 0, &split_in,
                                             nullptr, /*trace_success=*/false, /*plain_decode_graph=*/false, {kv}, s_->seq());
+  const double plan_ms = os::now_ms() - plan_start;
+  result_.plan_ms += plan_ms;
   if (!res.picked.plan) {
     std::string why = std::string("new planner prefill refused: ") + plan::no_plan_reason_name(res.picked.no_plan);
     for (const auto& ev : step4_pick_scratch_.evaluated) {
@@ -1028,6 +1031,7 @@ bool Generation::step4_prepare_prefill_once(int align, const flyx_seq_limits& li
   if (trace_on) {
     step4_prefill_trace_active_ = true;
     step4_prefill_trace_.unit_id = unit_id;
+    step4_prefill_trace_.plan_ms = plan_ms;
     step4_prefill_trace_pick_.emplace(PrefillTracePick{res, key, kv[0], split_in});
   }
   step4_prefill_plan_ = *res.picked.plan;
@@ -1292,6 +1296,11 @@ bool Generation::step4_finish_prefill_return(bool publish_now) {
     step4_prefill_handle_ = nullptr;
   }
   if (step4_prefill_trace_active_) {
+    ResidencyFacts observed;
+    if (ok && !publish_now && e_->shape_executor().residency_facts(&observed, nullptr)) {
+      step4_prefill_trace_.decode_residency = std::move(observed.current);
+      step4_prefill_trace_.decode_pinned_process_bytes = observed.pinned_process_bytes;
+    }
     if (flyx_memory_info after_return{}; observe_return && api_->memory(e_->bmodel(), &after_return) == 0) {
       step4_prefill_trace_.actual_weight_bytes_back = after_return.weights > before_return.weights
           ? after_return.weights - before_return.weights : before_return.weights - after_return.weights;
@@ -1309,7 +1318,7 @@ bool Generation::step4_finish_prefill_return(bool publish_now) {
     for (const auto& po : step4_prefill_trace_.pass_outcomes) pass_sum += po.actual_ms;
     if (pass_sum <= 0.0 && result_.usage.prefill_ms > 0.0) {
       pass_sum = std::max(
-          0.0, result_.usage.prefill_ms - step4_prefill_trace_.actual_move_out_ms -
+          0.0, result_.usage.prefill_ms - result_.plan_ms - step4_prefill_trace_.actual_move_out_ms -
                    step4_prefill_trace_.actual_move_back_ms);
     }
     step4_prefill_trace_.actual_pass_ms = pass_sum;

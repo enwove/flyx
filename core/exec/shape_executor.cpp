@@ -97,6 +97,11 @@ std::vector<LayerShape> shape_layers_from(const std::vector<LayerShape>& base, s
 bool ShapeExecutor::residency_facts(ResidencyFacts* out, std::string* err) const {
   *out = {};
   if (!api_ || !bm_ || !api_->layer_residency || !api_->residency_abilities) return true;
+  uint64_t held = 0, cap = 0;
+  if (api_->host_pinned && api_->host_pinned(&held, &cap) == 0) {
+    out->pinned_process_bytes = held;
+    if (cap) out->pinned_budget_bytes = cap;
+  }
   if (api_->residency_abilities(bm_, &out->abilities) != 0) {
     if (err) *err = backend_error(api_, "residency_abilities");
     return false;
@@ -280,8 +285,8 @@ bool ShapeExecutor::apply_residency(const std::vector<LayerShape>& layers, Shape
   rep.call_ms = steady_ms() - t0;
   rep.moved = true;
   for (int k = 0; k < FLYX_WEIGHT_KINDS; ++k) {
-    rep.to_host[k] = {cost.to_host[k].bytes, cost.to_host[k].ms};
-    rep.to_device[k] = {cost.to_device[k].bytes, cost.to_device[k].ms};
+    rep.to_host[k] = {cost.to_host[k].bytes, cost.to_host[k].ms, cost.to_host[k].backing_bytes};
+    rep.to_device[k] = {cost.to_device[k].bytes, cost.to_device[k].ms, cost.to_device[k].backing_bytes};
   }
   rep.wall_ms = cost.ms;
   // The residency the backend now holds is exactly the target.

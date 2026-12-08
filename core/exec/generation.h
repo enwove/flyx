@@ -136,6 +136,7 @@ struct GenerateRequest {
 
 struct GenerateResult {
   flyx_usage usage{};
+  double plan_ms = 0.0;  // wall time spent choosing the prefill plan, included in usage.prefill_ms
   std::string stop_string;                // the stop string that ended the generation, if any
   int32_t stop_token = -1;                // the stop token that ended it, if any
   // The tokens the model chose: the reply's, and the stop token that ended it (a round chose that one too).  The

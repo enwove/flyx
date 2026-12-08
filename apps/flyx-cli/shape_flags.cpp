@@ -210,6 +210,8 @@ nlohmann::json shape_facts_json(const Engine& e) {
   j["residency_available"] = facts.available;
   j["can_move_at_runtime"] = can;
   j["layer_count"] = facts.current.size();
+  if (facts.pinned_budget_bytes) j["pinned_budget_bytes"] = *facts.pinned_budget_bytes;
+  if (facts.pinned_process_bytes) j["pinned_process_bytes"] = *facts.pinned_process_bytes;
   nlohmann::json current = nlohmann::json::array();
   for (const auto& l : facts.current) current.push_back({l.dense_on_device ? 1 : 0, l.resident_experts});
   j["current_dense_on_device_and_resident_experts"] = current;

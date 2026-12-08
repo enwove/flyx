@@ -1588,6 +1588,12 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
     make_head_fp8(m.get());
     make_head_w12(m.get());
     CK(cudaDeviceSynchronize());
+    if (m->offload && m->offload->maps_experts() && !m->opt.layer_residency.empty()) {
+      const flyx_seq_layout session{m->max_ctx, INT32_MAX, FLYX_KV_READ_ALL};
+      flyx_seq_size quote{};
+      if (const int rc = seq_size(m.get(), &session, &quote); rc != 0) return rc;
+      m->offload->mapped_experts().cache_movable_pages(m.get(), size_t(quote.pinned), free_pinned_ram_bytes);
+    }
     t[5] = load_clock();
   } catch (const OutOfDeviceMemory& e) {
     // Not the free memory at the start: on Windows that leaves out what other programs hold until the GPU runs short.
@@ -2147,7 +2153,7 @@ static std::vector<flyx_layer_residency> read_layer_residency(flyx_bmodel* m, co
   for (const auto& layer : ring.weight_layers()) {
     flyx_layer_residency placement{1, 0};
     for (int block : layer.blocks) {
-      if (ring.wraps_node(size_t(block))) placement.dense_on_device = 0;
+      if (ring.host_resident(size_t(block))) placement.dense_on_device = 0;
       if (const auto* moe = std::get_if<MoeBlock>(&m->blocks[size_t(block)]))
         placement.resident_experts = observed_moe_experts(m, *moe);
     }
@@ -2201,22 +2207,11 @@ int layer_residency(flyx_bmodel* m, const flyx_layer_residency* target, uint32_t
     // lock makes the previous addresses and contents safe to replace.
     CK(cudaDeviceSynchronize());
     flyx_layer_residency_cost measured{};
-    auto copy_dense = [&] { ring->copy_move(move, measured); };
     if (experts.empty())
-      copy_dense();
+      ring->copy_move(m, move, measured);
     else
-      m->offload->mapped_experts().move_exact(m, experts, move.host_bytes, measured, copy_dense);
+      m->offload->mapped_experts().move_exact(m, experts, measured, move.pages, move.pinned_donors);
     ring->publish_move(m, move);
-    if (!move.changes.empty()) {
-      ++m->dense_residency_version;
-      // Split captures have a driver allocation for each span. A whole
-      // graph's earlier count cannot size them, even with the same kernels.
-      std::lock_guard graph_lock(m->graph_mu);
-      for (auto& [_, graph] : m->round_graphs) {
-        graph.bytes = 0;
-        graph.counted = false;
-      }
-    }
     advance_placement_epoch(*m);
     // Destroy superseded backing before reporting the transaction's wall time.
     move.ring.reset();
@@ -2228,6 +2223,13 @@ int layer_residency(flyx_bmodel* m, const flyx_layer_residency* target, uint32_t
   return 0;
 } catch (const std::exception& e) {
   return fail_exception(e, "layer_residency: ");
+}
+
+static int expert_move_room(flyx_bmodel* m, uint64_t* bytes) {
+  if (!m || !bytes || device_lost()) return 1;
+  std::shared_lock lock(m->residency_mu);
+  auto* offload = m->offload.get();
+  return offload && offload->maps_experts() ? offload->mapped_experts().expert_move_room(bytes) : 1;
 }
 
 int measure_layer_move(flyx_bmodel* m, uint32_t layer, flyx_layer_residency_cost* cost) try {
@@ -2339,6 +2341,7 @@ const flyx_backend_api kApi = {
     expert_device_page_bytes,
     expert_prefill_copy,
     startup_measure_clocked_stages,
+    expert_move_room,
 };
 
 }  // namespace flyx::cuda

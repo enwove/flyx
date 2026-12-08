@@ -2,8 +2,13 @@
 #pragma once
 
 #include "backends/cuda/runtime/offload/staging_ring.h"
+#include "backends/cuda/runtime/offload/weight_pages.h"
+
+#include <deque>
 
 namespace flyx::cuda {
+
+class WeightLoader;
 
 // Describes staged nodes independently of model architecture or execution width.
 struct WeightLayer {
@@ -28,9 +33,24 @@ struct LayerRing {
   struct FreeHost { void operator()(uint8_t* p) const noexcept { if (p) cudaFreeHost(p); } };
   using DeviceBuffer = std::unique_ptr<uint8_t, FreeDevice>;
   using HostBuffer = std::unique_ptr<uint8_t, FreeHost>;
+  struct Band {
+    WeightPages pages;
+    std::vector<int> users;
+    flyx_weight_kind kind;
+  };
   struct Plane {
     void* loaded;
     size_t offset, bytes;
+    Band* band = nullptr;
+    size_t band_offset = 0;
+  };
+  struct Fixup {
+    size_t plane, offset;
+    std::function<void(uint8_t*)> set;
+  };
+  struct CopyRun {
+    Band* band;
+    size_t source, destination, bytes;
   };
   struct Image {
     uint8_t* host = nullptr;
@@ -39,38 +59,50 @@ struct LayerRing {
     int slot = 0;
     CudaEvent sample_start, sample_end;
     bool sample_pending = false, sample_round = false;
-    std::vector<std::function<void(uint8_t*)>> fixups;
+    std::vector<Fixup> fixups;
     std::vector<Plane> planes;
-    DeviceBuffer device;
+    std::vector<CopyRun> runs;
     HostBuffer pinned;
     bool movable = false;
+    bool host_read = false;
+    bool initial_host_read = false;
+    void bind_image(uint8_t* base) const {
+      for (const auto& fix : fixups) fix.set(base + fix.offset);
+    }
+    void bind_fixed() const {
+      for (const auto& fix : fixups) {
+        const auto& plane = planes[fix.plane];
+        const auto& pages = plane.band->pages;
+        const auto base = host_read && host && pages.has_host(0) ? pages.host_data() : pages.data();
+        fix.set(base + plane.band_offset + fix.offset - plane.offset);
+      }
+    }
   };
   struct Move {
-    struct Change {
-      int block;
-      flyx_weight_kind kind;
-      DeviceBuffer device;
-      HostBuffer host;
-    };
-    std::vector<Change> changes;
+    std::vector<int> changes;
+    std::vector<WeightPages::Change> pages;
+    std::vector<WeightPages*> pinned_donors;
+    std::vector<bool> to_host;
     std::vector<int> slots;
-    size_t host_bytes = 0;
     std::array<size_t, 2> capacities{};
     std::array<DeviceBuffer, 2> buffers;
     std::unique_ptr<StagingRing<2>> ring;
   };
   LayerRing(size_t blocks, bool bounce, OffloadStats& stats) : images(blocks), bounce_(bounce), stats_(stats) {}
   void finish_samples();
-  bool wraps_node(size_t i) const { return images.at(i).host != nullptr; }
+  bool host_resident(size_t i) const { return images.at(i).host != nullptr; }
+  bool wraps_node(size_t i) const { return host_resident(i) && !images.at(i).host_read; }
   bool active() const { return ring_ != nullptr; }
+  bool has_movable_staging() const { return !weight_layers_.empty() && (active() || changed_host_read_); }
   bool movable(size_t i) const { return images.at(i).movable; }
   StagingRing<2>::Lease lease_node(int block, bool round, cudaStream_t compute);
   void archive(flyx_bmodel* m, int block);
   void allocate(flyx_bmodel* m);
   void bind_movable(flyx_bmodel* m, int block, bool resident);
+  void bind_host_embed(flyx_bmodel* m, int block, WeightLoader& loader, int weight, int activations);
   Move prepare_move(flyx_bmodel* m, std::span<const WeightLayer> layers,
                     std::span<const flyx_layer_residency> target);
-  void copy_move(Move& move, flyx_layer_residency_cost& cost);
+  void copy_move(flyx_bmodel* m, Move& move, flyx_layer_residency_cost& cost);
   void publish_move(flyx_bmodel* m, Move& move) noexcept;
   void measure_move(flyx_bmodel* m, const WeightLayer& layer, flyx_layer_residency_cost& cost) const;
   void set_weight_layers(std::vector<WeightLayer> layers) { weight_layers_ = std::move(layers); }
@@ -78,12 +110,16 @@ struct LayerRing {
 
  private:
   void describe(flyx_bmodel* m, int block, bool whole);
+  void place_bands(flyx_bmodel* m);
   std::vector<Image> images;
   std::vector<WeightLayer> weight_layers_;
+  std::deque<Band> bands_;
   bool bounce_;
+  bool changed_host_read_ = false;
   std::array<size_t, 2> capacities{};
   std::array<DeviceBuffer, 2> buffers_;
   std::unique_ptr<StagingRing<2>> ring_;
+  CudaStream move_stream_;
   std::mutex stats_mutex_;
   size_t next = 0, total = 0;
   OffloadStats& stats_;

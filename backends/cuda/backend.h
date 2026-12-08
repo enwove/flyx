@@ -744,7 +744,6 @@ struct BatchRounds {
   cudaEvent_t done = nullptr;  // the last batch round: the sequences' streams wait for it
   std::map<BatchKey, CachedGraph> graphs;
   std::map<BatchKey, uint32_t> hits;  // launches seen before graph capture
-  uint64_t residency_version = 0;
   bool graphs_ok = true;
   long launched = 0, captured = 0, rows = 0, sequences = 0;  // batches of two sequences and more (verbose report)
   std::mutex mu;
@@ -845,6 +844,8 @@ void* expert_pages(size_t total, size_t resident, DevicePieces* out, std::span<c
 void* lent_pages_range(size_t bytes, DevicePieces* out, LentPages* lent);
 // A contiguous view of existing granule handles. The mappings borrow their backing.
 void* expert_page_view(const std::vector<unsigned long long>& handles, DevicePieces* out);
+cudaError_t movable_weight_copy_done(cudaStream_t stream);
+int movable_weight_remap_fault();
 // Device memory a model's weights are carved from while it binds them (ModelAllocations::packing): one range of
 // addresses as large as the device, reserved at the first carve and mapped in pieces as the carving reaches them, so
 // each weight takes what it asks, 256-byte aligned.  cudaMalloc gives each allocation of 2 MiB or more whole 2 MiB
@@ -1173,7 +1174,6 @@ struct flyx_bmodel : ModelAllocations {
   unsigned open_requests = 0;
   std::atomic<const flyx_seq*> residency_barrier{nullptr};
   bool residency_failed = false;
-  uint64_t dense_residency_version = 0;
   // Cached machine rates and key for plan_facts(): populated once per model so per-request calls do not re-probe.
   std::mutex plan_rates_mu;
   bool plan_rates_ready = false;
@@ -1638,7 +1638,6 @@ struct flyx_seq {
     uint64_t gather_gen = 0;      // OffloadRuntime::gather_gen() when this graph was captured
   };
   std::map<std::pair<const flyx_plan*, int>, RoundGraph> graph;
-  uint64_t graph_residency_version = 0;
   // Its graphs' bytes and its shares of batch graphs, within its room.  Atomic: a batch graph dropped
   // by another batch's capture, on whatever thread drives that batch, gives its share back to every sequence it held.
   std::atomic<size_t> graph_held{0};

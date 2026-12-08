@@ -330,7 +330,9 @@ PricedTime MoveCost::price_move_list(const MoveList& moves, const PlanFacts& fac
         if (step.ideal_pcie) {
           used_ideal_pcie = true;
           if (!charge_transfer(step, false, true)) return out;
-        } else if (!step.has_host_copy && step.bytes > 0) {
+        } else if (step.bytes > 0 && (!step.has_host_copy ||
+                   (size_t(step.layer) < facts.memory.layers.size() &&
+                    !facts.memory.layers[size_t(step.layer)].expert_device_pages_by_count.empty()))) {
           expert_evict_bytes += step.bytes;
           if (want_parts) {
             expert_evict_items += delta_experts(step);

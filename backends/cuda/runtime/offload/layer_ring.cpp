@@ -6,6 +6,8 @@
 #include "backends/cuda/runtime/commit_room.h"
 #include "backends/cuda/runtime/offload/load_layout.h"
 
+#include <set>
+
 namespace flyx::cuda {
 std::vector<WeightLayer> weight_layers(const flyx_model_desc& desc, std::span<const char> draft) {
   std::vector<WeightLayer> layers{{FLYX_WEIGHT_EMBED, {}}};
@@ -222,6 +224,7 @@ void LayerRing::describe(flyx_bmodel* m, int index, bool whole) {
     size_t offset = 0;
     const auto same = std::find_if(image.planes.begin(), image.planes.end(),
                                    [&](const Plane& p) { return p.loaded == it->first; });
+    const size_t plane_index = size_t(same - image.planes.begin());
     if (same == image.planes.end()) {
       offset = checkpoint_align(image.bytes);
       image.bytes = size_add(offset, bytes);
@@ -230,10 +233,10 @@ void LayerRing::describe(flyx_bmodel* m, int index, bool whole) {
       if (bytes != same->bytes) throw std::runtime_error("inconsistent shared layer plane size");
       offset = same->offset;
     }
-    image.fixups.emplace_back([field = &ptr, offset = offset + within](uint8_t* base) {
+    image.fixups.push_back({plane_index, offset + within, [field = &ptr](uint8_t* address) {
       using Pointer = std::remove_reference_t<decltype(*field)>;
-      *field = reinterpret_cast<Pointer>(base + offset);
-    });
+      *field = reinterpret_cast<Pointer>(address);
+    }});
   };
   auto packed = [&](BlockMat& b) { plane(b.data); plane(b.scales); plane(b.e8); };
   auto round = [&](RoundWeight& w) { plane(w.b16); plane(w.f32); };
@@ -359,29 +362,90 @@ static uint64_t pinned_room(const flyx_bmodel* m) {
   return room;
 }
 
-static LayerRing::HostBuffer allocate_image(size_t bytes) {
+static LayerRing::HostBuffer allocate_image(size_t bytes, uint8_t** device_alias = nullptr) {
   void* buffer = nullptr;
-  const cudaError_t rc = cudaHostAlloc(&buffer, bytes, cudaHostAllocDefault);
+  const cudaError_t rc = cudaHostAlloc(&buffer, bytes, device_alias ? cudaHostAllocMapped : cudaHostAllocDefault);
   if (rc == cudaErrorMemoryAllocation) {
     cudaGetLastError();
     throw OutOfHostMemory("page-locked backing for streamed weights");
   }
   CK(rc);
-  return LayerRing::HostBuffer(static_cast<uint8_t*>(buffer));
+  LayerRing::HostBuffer image(static_cast<uint8_t*>(buffer));
+  if (device_alias) {
+    void* mapped = nullptr;
+    CK(cudaHostGetDevicePointer(&mapped, image.get(), 0));
+    *device_alias = static_cast<uint8_t*>(mapped);
+  }
+  return image;
+}
+
+void LayerRing::bind_host_embed(flyx_bmodel* m, int index, WeightLoader& loader, int weight, int activations) {
+  auto& image = images.at(size_t(index));
+  auto& embed = std::get<EmbedBlock>(m->blocks.at(size_t(index)));
+  describe(m, index, true);  // The norm has already been bound. The table is laid out directly on the host.
+  auto append = [&](auto& field, size_t bytes) {
+    const size_t offset = checkpoint_align(image.bytes);
+    if (bytes) {
+      image.fixups.push_back({image.planes.size(), offset, [field = &field](uint8_t* address) {
+        using Pointer = std::remove_reference_t<decltype(*field)>;
+        *field = reinterpret_cast<Pointer>(address);
+      }});
+      image.planes.push_back({nullptr, offset, bytes});
+      image.bytes = size_add(offset, bytes);
+    }
+    return offset;
+  };
+  const bool packed = loader.packable(weight);
+  const auto* tensor = loader.t(weight);
+  size_t data = 0, scales = 0;
+  if (packed) {
+    const auto layout = blocks_layout(tensor->dtype);
+    const size_t rows = size_t(tensor->shape[0]);
+    const size_t blocks = size_mul(rows, size_t(tensor->shape[1]) / size_t(layout.values));
+    blocks_init();
+    embed.blk = block_mat(nullptr, nullptr, tensor->dtype, int(rows), activations);
+    data = append(embed.blk.data, size_mul(blocks, size_t(layout.stride)));
+    scales = append(embed.blk.scales, size_mul(blocks, size_t(layout.scales) * sizeof(uint16_t)));
+  } else {
+    data = append(embed.table, size_mul(WeightLoader::numel(tensor), sizeof(bf16)));
+  }
+  if (image.bytes > pinned_room(m) || !ensure_commit_headroom(image.bytes))
+    throw OutOfHostMemory("page-locked backing for the embedding exceeds the available host memory");
+  uint8_t* alias = nullptr;
+  image.pinned = allocate_image(image.bytes, &alias);
+  image.host = image.pinned.get();
+  for (auto& plane : image.planes) {
+    if (!plane.loaded) continue;
+    CK(cudaMemcpy(image.host + plane.offset, plane.loaded, plane.bytes, cudaMemcpyDeviceToHost));
+    m->release(plane.loaded, plane.bytes);
+    plane.loaded = nullptr;
+  }
+  if (packed)
+    loader.pack_rows(weight, {}, image.host + data, reinterpret_cast<uint16_t*>(image.host + scales), true);
+  else
+    loader.put_bf16(reinterpret_cast<bf16*>(image.host + data), weight, {}, true);
+  image.bind_image(alias);
+  image.movable = image.host_read = true;
+  m->host_bytes = size_add(m->host_bytes, image.bytes);
+  m->pinned_bytes += image.bytes;
 }
 
 void LayerRing::bind_movable(flyx_bmodel* m, int index, bool resident) {
   auto& image = images.at(size_t(index));
   describe(m, index, true);
   image.movable = true;
-  if (m->verbose) {
+  // An embedding gathers only the requested rows. Kernels can read its
+  // mapped host image directly without a lease for the full table.
+  image.host_read = std::holds_alternative<EmbedBlock>(m->blocks[size_t(index)]);
+  if (m->verbose && !image.host_read) {
     image.sample_start.create(cudaEventDefault);
     image.sample_end.create(cudaEventDefault);
   }
   if (resident) return;
   if (image.bytes > pinned_room(m) || !ensure_commit_headroom(image.bytes))
     throw OutOfHostMemory("page-locked backing for streamed weights exceeds the available host memory");
-  image.pinned = allocate_image(image.bytes);
+  uint8_t* alias = nullptr;
+  image.pinned = allocate_image(image.bytes, image.host_read ? &alias : nullptr);
   image.host = image.pinned.get();
   for (auto& p : image.planes) {
     CK(cudaMemcpy(image.host + p.offset, p.loaded, p.bytes, cudaMemcpyDeviceToHost));
@@ -390,45 +454,138 @@ void LayerRing::bind_movable(flyx_bmodel* m, int index, bool resident) {
   }
   m->host_bytes = size_add(m->host_bytes, image.bytes);
   m->pinned_bytes += image.bytes;
+  if (image.host_read) {
+    image.bind_image(alias);
+    return;
+  }
   image.slot = int(next++ % 2);
   capacities[image.slot] = std::max(capacities[image.slot], image.bytes);
   total = size_add(total, image.bytes);
+}
+
+void LayerRing::place_bands(flyx_bmodel* m) {
+  using Reference = std::pair<int, Plane*>;
+  std::map<void*, std::vector<Reference>> shared;
+  std::map<std::vector<int>, std::vector<std::vector<Reference>>> groups;
+  std::vector<flyx_weight_kind> kinds(images.size(), FLYX_WEIGHT_DENSE_LAYER);
+  for (const auto& layer : weight_layers_)
+    for (const int block : layer.blocks) kinds[size_t(block)] = layer.kind;
+  for (int i = 0; i < int(images.size()); ++i) {
+    auto& image = images[size_t(i)];
+    if (!image.movable) continue;
+    for (auto& plane : image.planes) {
+      if (plane.loaded) shared[plane.loaded].emplace_back(i, &plane);
+      else groups[{i}].push_back({{i, &plane}});
+    }
+  }
+  for (auto& [_, references] : shared) {
+    std::vector<int> users;
+    users.reserve(references.size());
+    for (const auto& [block, plane] : references) users.push_back(block);
+    groups[users].push_back(std::move(references));
+  }
+  move_stream_.create();
+  const size_t granule = vmm_granularity();
+  for (auto& [users, allocations] : groups) {
+    auto& band = bands_.emplace_back();
+    band.users = users;
+    band.kind = kinds[size_t(users.front())];
+    const bool resident = !images[size_t(users.front())].host;
+    std::sort(allocations.begin(), allocations.end(), [](const auto& a, const auto& b) {
+      return a.front().second->offset < b.front().second->offset;
+    });
+    size_t bytes = 0;
+    for (const auto& references : allocations) {
+      bytes = checkpoint_align(bytes);
+      for (const auto& [_, plane] : references) {
+        plane->band = &band;
+        plane->band_offset = bytes;
+      }
+      bytes = size_add(bytes, references.front().second->bytes);
+    }
+    const size_t capacity = size_add(bytes, granule - 1) / granule * granule;
+    const bool cached = capacity <= pinned_room(m) && ensure_commit_headroom(capacity);
+    if (!resident && !cached)
+      throw OutOfHostMemory("the paged dense weight backing needs " + std::to_string(capacity) + " pinned bytes");
+    const WeightPages::Placement placement{capacity, resident, cached, true};
+    band.pages.bind(std::span<const WeightPages::Placement>(&placement, 1), false);
+    if (cached) {
+      m->host_bytes += capacity;
+      m->pinned_bytes += capacity;
+    }
+    if (resident) m->bytes += capacity;
+    for (const auto& references : allocations) {
+      auto& [block, plane] = references.front();
+      const void* source = plane->loaded ? plane->loaded : images[size_t(block)].host + plane->offset;
+      if (cached)
+        CK(cudaMemcpy(band.pages.host_data() + plane->band_offset, source, plane->bytes, cudaMemcpyDefault));
+      if (resident)
+        CK(cudaMemcpy(band.pages.data() + plane->band_offset, source, plane->bytes, cudaMemcpyDefault));
+      if (plane->loaded) m->release(plane->loaded, plane->bytes);
+      for (const auto& [_, reference] : references) reference->loaded = nullptr;
+    }
+  }
+  for (auto& image : images) {
+    if (!image.movable) continue;
+    if (image.pinned) {
+      image.pinned.reset();
+      m->host_bytes -= image.bytes;
+      m->pinned_bytes -= image.bytes;
+      image.host = image.planes.front().band->pages.host_data();
+    }
+    image.initial_host_read = image.host_read && image.host;
+    for (const auto& plane : image.planes) {
+      if (!image.runs.empty()) {
+        auto& run = image.runs.back();
+        const auto next = checkpoint_align(run.destination + run.bytes);
+        if (run.band == plane.band && next == plane.offset &&
+            run.source + next - run.destination == plane.band_offset) {
+          run.bytes = next - run.destination + plane.bytes;
+          continue;
+        }
+      }
+      image.runs.push_back({plane.band, plane.band_offset, plane.offset, plane.bytes});
+    }
+    image.bind_fixed();
+  }
 }
 
 LayerRing::Move LayerRing::prepare_move(flyx_bmodel* m, std::span<const WeightLayer> layers,
                                         std::span<const flyx_layer_residency> target) {
   Move move;
   move.slots.resize(images.size(), -1);
-  size_t next_slot = 0, host_bytes = 0;
+  move.to_host.resize(images.size(), false);
+  size_t next_slot = 0;
   for (size_t i = 0; i < layers.size(); ++i) {
     const bool to_host = !target[i].dense_on_device;
     for (const int block : layers[i].blocks) {
       const auto& image = images[size_t(block)];
+      move.to_host[size_t(block)] = to_host;
       if (to_host) {
         if (!image.movable) throw std::invalid_argument("layer has weights used outside a staging lease");
-        const int slot = int(next_slot++ % move.capacities.size());
-        move.slots[size_t(block)] = slot;
-        move.capacities[slot] = std::max(move.capacities[slot], image.bytes);
+        if (!image.host_read) {
+          const int slot = int(next_slot++ % move.capacities.size());
+          move.slots[size_t(block)] = slot;
+          move.capacities[slot] = std::max(move.capacities[slot], image.bytes);
+        }
       }
-      if (to_host != bool(image.host)) {
-        move.changes.push_back({block, layers[i].kind, {}, {}});
-        if (to_host) host_bytes = size_add(host_bytes, image.bytes);
-      }
+      if (to_host != bool(image.host)) move.changes.push_back(block);
     }
   }
-  if (move.changes.empty()) return move;
-  move.host_bytes = host_bytes;
-  // Keep every source allocation live until all destinations and the new
-  // staging slots are allocated. Peak memory is current plus destinations.
-  if (host_bytes > pinned_room(m) || (host_bytes && !ensure_commit_headroom(host_bytes)))
-    throw OutOfHostMemory("the requested layer moves exceed the available page-locked host memory");
-  for (auto& change : move.changes) {
-    const auto& image = images[size_t(change.block)];
-    if (move.slots[size_t(change.block)] < 0)
-      change.device.reset(static_cast<uint8_t*>(device_malloc(image.bytes)));
-    else
-      change.host = allocate_image(image.bytes);
+  for (auto& band : bands_) {
+    const bool device = std::any_of(band.users.begin(), band.users.end(),
+                                    [&](int block) { return !move.to_host[size_t(block)]; });
+    // A shared band retained by another reader can stage directly from
+    // VRAM. A mapped embedding may already have captured its host alias.
+    if (device && std::none_of(band.users.begin(), band.users.end(), [&](int block) {
+          const auto& image = images[size_t(block)];
+          return image.host_read && (image.host || move.to_host[size_t(block)]);
+        }))
+      move.pinned_donors.push_back(&band.pages);
+    if (device != band.pages.chunks().front().resident())
+      move.pages.push_back({&band.pages, 0, 1, device, band.kind});
   }
+  if (move.changes.empty()) return move;
   if (move.capacities != capacities && next_slot) {
     move.ring = std::make_unique<StagingRing<2>>();
     for (size_t slot = 0; slot < move.capacities.size(); ++slot)
@@ -438,22 +595,16 @@ LayerRing::Move LayerRing::prepare_move(flyx_bmodel* m, std::span<const WeightLa
   return move;
 }
 
-void LayerRing::copy_move(Move& move, flyx_layer_residency_cost& cost) {
-  for (auto& change : move.changes) {
-    const auto& image = images[size_t(change.block)];
-    const auto start = std::chrono::steady_clock::now();
-    auto& direction = change.host ? cost.to_host[change.kind] : cost.to_device[change.kind];
-    for (const auto& p : image.planes) {
-      if (change.host) {
-        const void* src = image.device ? image.device.get() + p.offset : p.loaded;
-        CK(cudaMemcpy(change.host.get() + p.offset, src, p.bytes, cudaMemcpyDeviceToHost));
-      } else {
-        CK(cudaMemcpy(change.device.get() + p.offset, image.host + p.offset, p.bytes, cudaMemcpyHostToDevice));
-      }
-      direction.bytes += p.bytes;
-    }
-    direction.ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+void LayerRing::copy_move(flyx_bmodel* m, Move& move, flyx_layer_residency_cost& cost) {
+  WeightPageTiming timing[2][FLYX_WEIGHT_KINDS]{};
+  bool restore_failed = false;
+  try {
+    WeightPages::move(move.pages, move.pinned_donors, move_stream_, timing, [] {}, &restore_failed);
+  } catch (...) {
+    if (restore_failed) m->residency_failed = true;
+    throw;
   }
+  WeightPages::report(m, timing, cost);
 }
 
 void LayerRing::publish_move(flyx_bmodel* m, Move& move) noexcept {
@@ -465,73 +616,42 @@ void LayerRing::publish_move(flyx_bmodel* m, Move& move) noexcept {
     m->bytes = m->bytes - capacities[0] - capacities[1] + move.capacities[0] + move.capacities[1];
     capacities = move.capacities;
   }
-  for (auto& change : move.changes) {
-    auto& image = images[size_t(change.block)];
-    if (change.host) {
-      if (image.device) {
-        m->bytes -= image.bytes;
-        change.device = std::move(image.device);
-      } else {
-        for (auto& p : image.planes) {
-          cudaFree(p.loaded);
-          m->allocs.erase(p.loaded);
-          m->bytes -= p.bytes;
-          p.loaded = nullptr;
-        }
-      }
-      image.pinned = std::move(change.host);
-      image.host = image.pinned.get();
-      m->pinned_bytes += image.bytes;
-      m->host_bytes += image.bytes;
-    } else {
-      image.device = std::move(change.device);
-      change.host = std::move(image.pinned);
-      image.host = nullptr;
-      m->pinned_bytes -= image.bytes;
-      m->host_bytes -= image.bytes;
-      m->bytes += image.bytes;
-      for (auto& fix : image.fixups) fix(image.device.get());
-    }
+  for (const auto& page : move.pages) {
+    if (page.to_device) m->bytes += page.plane->bytes();
+    else m->bytes -= page.plane->bytes();
   }
+  for (int block : move.changes) {
+    auto& image = images[size_t(block)];
+    image.host = move.to_host[size_t(block)] ? image.planes.front().band->pages.host_data() : nullptr;
+    image.bind_fixed();
+  }
+  // A host gather binds a different pointer. Keep the original graph warm
+  // while the embedding is placed away from its open-time location.
+  changed_host_read_ = std::any_of(images.begin(), images.end(), [](const Image& image) {
+    return image.host_read && image.initial_host_read != bool(image.host);
+  });
   for (size_t i = 0; i < images.size(); ++i) {
     auto& image = images[i];
-    if (!image.host) continue;
+    if (!image.host || image.host_read) continue;
     image.slot = move.slots[i];
-    for (auto& fix : image.fixups) fix(ring_->device(size_t(image.slot)));
+    image.bind_image(ring_->device(size_t(image.slot)));
   }
 }
 
-void LayerRing::measure_move(flyx_bmodel* m, const WeightLayer& layer, flyx_layer_residency_cost& cost) const {
-  size_t capacity = 0;
-  for (const int block : layer.blocks) capacity = std::max(capacity, images[size_t(block)].bytes);
-  if (capacity > pinned_room(m) || !ensure_commit_headroom(capacity))
-    throw OutOfHostMemory("the layer move sample needs one pinned image");
-  const auto host = allocate_image(capacity);
-  const DeviceBuffer device(static_cast<uint8_t*>(device_malloc(capacity)));
-  for (const int block : layer.blocks) {
-    const auto& image = images[size_t(block)];
-    auto copy = [&](bool to_device) {
-      const auto start = std::chrono::steady_clock::now();
-      auto& direction = (to_device ? cost.to_device : cost.to_host)[layer.kind];
-      for (const auto& p : image.planes) {
-        const uint8_t* saved = image.device ? image.device.get() + p.offset : static_cast<const uint8_t*>(p.loaded);
-        if (to_device) {
-          const auto* src = (image.host ? image.host : host.get()) + p.offset;
-          CK(cudaMemcpy(device.get() + p.offset, src, p.bytes, cudaMemcpyHostToDevice));
-        } else {
-          const auto* src = image.host ? device.get() + p.offset : saved;
-          CK(cudaMemcpy(host.get() + p.offset, src, p.bytes, cudaMemcpyDeviceToHost));
-        }
-        direction.bytes += p.bytes;
-      }
-      direction.ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-    };
-    copy(image.host != nullptr);
-    copy(image.host == nullptr);
-  }
+void LayerRing::measure_move(flyx_bmodel*, const WeightLayer& layer, flyx_layer_residency_cost& cost) const {
+  WeightPageTiming device, host;
+  std::set<const Band*> measured;
+  for (const int block : layer.blocks)
+    for (const auto& plane : images[size_t(block)].planes)
+      if (measured.insert(plane.band).second)
+        plane.band->pages.measure(move_stream_, &device, &host);
+  cost.to_device[layer.kind] = {device.copied, device.create + device.map + device.access + device.copy + device.sync,
+                               device.backing};
+  cost.to_host[layer.kind] = {host.copied, host.unmap + host.release, host.backing};
 }
 
 void LayerRing::allocate(flyx_bmodel* m) {
+  if (!weight_layers_.empty()) place_bands(m);
   if (!capacities[0] && !capacities[1]) return;
   ring_ = std::make_unique<StagingRing<2>>();
   if (!weight_layers_.empty()) {
@@ -542,8 +662,8 @@ void LayerRing::allocate(flyx_bmodel* m) {
   ring_->allocate(m, capacities, bounce_, nullptr, {buffers_[0].get(), buffers_[1].get()});
   const size_t ring_bytes = size_add(capacities[0], capacities[1]);
   for (auto& image : images) {
-    if (!image.host) continue;
-    for (auto& fix : image.fixups) fix(ring_->device(image.slot));
+    if (!image.host || image.host_read) continue;
+    image.bind_image(ring_->device(image.slot));
     if (!image.movable) image.fixups.clear();
     if (image.host && m->verbose && !image.movable) {
       image.sample_start.create(cudaEventDefault);
@@ -576,6 +696,18 @@ StagingRing<2>::Lease LayerRing::lease_node(int block, bool round, cudaStream_t 
     image.sample_round = round;
     image.sample_pending = true;
   }
+  if (image.movable)
+    return {*ring_, size_t(image.slot), compute, [&](uint8_t* dest, size_t, cudaStream_t stream) {
+      if (sample) CK(cudaEventRecord(image.sample_start, stream));
+      for (const auto& run : image.runs) {
+        const auto& pages = run.band->pages;
+        // Another resident reader may keep a shared band on the device even
+        // where this block stages its own image.
+        const auto* source = pages.has_host(0) ? pages.host_data() : pages.data();
+        CK(cudaMemcpyAsync(dest + run.destination, source + run.source, run.bytes, cudaMemcpyDefault, stream));
+      }
+      if (sample) CK(cudaEventRecord(image.sample_end, stream));
+    }};
   return {*ring_,
           size_t(image.slot),
           image.host,

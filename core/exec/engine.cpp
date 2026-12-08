@@ -7472,6 +7472,9 @@ exec::PlanPricesManager::PickUnitResult Engine::pick_step4_unit_plan(const plan:
   if (split_input && loans) {
     if (const auto host = new_planner_live_available(new_planner_.has_device_budget))
       prefill_split.pinned_move_room = host->pinned_host_budget;
+    uint64_t pool_room = 0;
+    if (api_->expert_move_room && api_->expert_move_room(bm_, &pool_room) == 0)
+      prefill_split.pinned_expert_move_room = pool_room;
   }
   // Temporary placement changes shared weights. Only the backend can certify that no other open request reads them.
   const bool can_change_residency = loans && prefill_seq && api_->request_boundary &&
@@ -12334,12 +12337,12 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         home_layers.counts.push_back(new_planner_.layer_residency[l].resident_experts);
         home_layers.experts.push_back(new_planner_.layer_meta[l].n_experts);
         home_layers.group.push_back(l < groups.size() ? groups[l] : -1);
-        home_layers.quantum.push_back(new_planner_.layer_meta[l].expert_quantum);
         home_layers.movable.push_back(!new_planner_layer_experts_fixed(l));
         const auto& layers = last_decode_facts.memory.layers;
-        const int quantum = std::max(1, new_planner_.layer_meta[l].expert_quantum);
-        home_layers.unit_bytes.push_back(l < layers.size() ? layers[l].expert_move_bytes(
-            0, std::min(quantum, layers[l].experts)) : 0);
+        const int home = home_layers.counts.back();
+        const int preceding = home > 0 && l < layers.size() ? layers[l].previous_expert_count(home) : home;
+        home_layers.quantum.push_back(home - preceding);
+        home_layers.unit_bytes.push_back(l < layers.size() ? layers[l].expert_move_bytes(home, preceding) : 0);
       }
       home_layers.apply = [this](const std::vector<int>& counts, flyx_residency_cost* cost) {
         const std::vector<int32_t> c32(counts.begin(), counts.end());
@@ -12407,6 +12410,12 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
           const int n = new_planner_.layer_meta[l].n_experts;
           counts[l] = n <= 0 ? 0 : new_planner_layer_experts_fixed(l) ? wide_room->home[l]
                                       : std::min(layout[l].resident_experts, wide_room->home[l]);
+          const auto& exact = facts.memory.layers[l].expert_device_pages_by_count;
+          if (!exact.empty()) {
+            const auto at = std::upper_bound(exact.begin(), exact.end(), counts[l],
+                                             [](int count, const auto& item) { return count < item.first; });
+            counts[l] = at == exact.begin() ? 0 : std::prev(at)->first;
+          }
         }
         flyx_residency_cost cost{};
         wide_room->dirty = true;
@@ -12926,6 +12935,9 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         probe_facts.memory.workspaces = {ws};
         plan::SplitInput split;
         split.pinned_move_room = live->pinned_host_budget;
+        uint64_t pool_room = 0;
+        if (api_->expert_move_room && api_->expert_move_room(bm_, &pool_room) == 0)
+          split.pinned_expert_move_room = pool_room;
         const auto layouts = plan::LayoutGenerator::prefill_loans(probe_facts, home, room,
                                                                   plan::make_single_key(ws.rows_per_pass), split, {});
         if (layouts.empty()) { skip("the joint placement cannot fit beside the committed sequence"); continue; }
