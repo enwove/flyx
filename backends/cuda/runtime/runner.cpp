@@ -503,10 +503,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
   const int32_t n = in->n;
   const int sample_last = sample != nullptr;
   if (p->phase != FLYX_PHASE_PREFILL) return fail("not a prefill plan");
-  // A pass of the shared buffers takes the session's pass_cap at most; a temporary plan's (a prefill loan's) runs as one
-  // up to what its rings hold (seq_limits' max_rows).
-  if (n <= 0 || n > p->max_rows || n > (p->loan_alloc ? s->max_pass_rows : s->pass_cap))
-    return fail("prefill chunk size out of range");
+  if (n <= 0 || n > p->max_rows) return fail("prefill chunk size out of range");
   // A snapshot prefill_snapshot asked for further back than the session's rings keep its window (seq_limits'
   // max_snap_lag): refused, never dropped (its checkpoint would hold the pass end's state).
   const int align = s->m->prefill_align;
@@ -529,13 +526,19 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     auto reads = m->offload ? m->offload->expert_reads() : std::shared_lock<std::shared_mutex>();
     std::unique_lock<std::mutex> lock(m->prefill_mu);
     if (device_lost()) return fail_device_lost();  // A slab resize may have failed while we waited.
-    RowBufs* bufs = p->loan_alloc ? &p->loan_bufs : &m->prefill_bufs;
-    if (!p->loan_alloc) {
+    const int sub_rows = layer_major_rows_of(p);
+    if ((!p->owned_prefill_alloc && n > s->pass_cap) ||
+        (p->owned_prefill_alloc && (sub_rows ? std::min(n, sub_rows) : n) > s->max_pass_rows))
+      return fail("prefill chunk size out of range for the session's cache rings");
+    if (p->pass_by_pass && !p->owned_prefill_alloc && m->layer_major.sub_rows > 0 && n > m->layer_major.sub_rows)
+      return fail("prefill: the shared buffers are laid out for smaller sub-passes");
+    RowBufs* bufs = p->owned_prefill_alloc ? &p->owned_prefill_bufs : &m->prefill_bufs;
+    if (!p->owned_prefill_alloc) {
       save_prefill_owner(m);
       m->prefill_owner = nullptr;
     }
     CK(cudaStreamWaitEvent(s->st, m->prefill_ev, 0));
-    if (!p->loan_alloc && m->prefill_dirty && m->prefill_zero_ptr && m->prefill_zero_bytes > 0) {
+    if (!p->owned_prefill_alloc && m->prefill_dirty && m->prefill_zero_ptr && m->prefill_zero_bytes > 0) {
       CK(cudaMemsetAsync(m->prefill_zero_ptr, 0, m->prefill_zero_bytes, s->st));
       m->prefill_dirty = false;
     }
@@ -577,15 +580,16 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     ps.v = rows_of(s, bufs);  // the prefill buffers it borrows
     // A layer-major pass (LayerMajor): each sub-pass's embedding rows counted from its first row, the embeds of
     // sub-pass j at [embed_lo[j], embed_lo[j + 1]) (rows in ascending order, as the engine gives them).
-    const int sub_rows = layer_major_rows_of(p);  // 0: the pass runs as one (a temporary plan's always)
-    const int subs = sub_rows > 0 && n > sub_rows ? layer_major_subs(n, sub_rows) : 0;
+    const bool split = sub_rows > 0 && n > sub_rows;
     std::vector<int> embed_lo;
     std::vector<int32_t> sub_rows_of;  // kept alive until the copy below is done (sync_stream at the end)
     if (in->n_embeds > 0) {
       for (int i = 0; i < in->n_embeds; ++i)
         if (in->embed_rows[i] < 0 || in->embed_rows[i] >= n) return fail("prefill_ex: embed_row out of range");
       const int32_t* rows = in->embed_rows;
-      if (subs) {
+      if (split) {
+        const auto boundaries = layer_major_boundaries(n, layer_major_of(p), s->position);
+        const int subs = int(boundaries.size()) - 1;
         for (int i = 1; i < in->n_embeds; ++i)
           if (in->embed_rows[i] <= in->embed_rows[i - 1])
             return fail("prefill_ex: a layer-major pass's embed rows must ascend");
@@ -594,7 +598,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
         int i = 0;
         for (int j = 0; j < subs; ++j) {
           embed_lo[size_t(j)] = i;
-          const int lo = layer_major_first(n, subs, j), hi = layer_major_first(n, subs, j + 1);
+          const int lo = boundaries[size_t(j)], hi = boundaries[size_t(j) + 1];
           for (; i < in->n_embeds && in->embed_rows[i] < hi; ++i) sub_rows_of[size_t(i)] = in->embed_rows[i] - lo;
         }
         embed_lo[size_t(subs)] = i;
@@ -608,7 +612,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
       ps.embeds = m->prefill_embeds;
       ps.embed_rows = m->prefill_embed_rows;
       ps.n_embeds = in->n_embeds;
-      if (subs) ps.embed_lo = embed_lo.data();
+      if (split) ps.embed_lo = embed_lo.data();
     }
     bool pages_flushed = false;
     ps.pages_flushed = &pages_flushed;

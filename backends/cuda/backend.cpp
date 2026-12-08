@@ -2295,6 +2295,7 @@ const flyx_backend_api kApi = {
     layer_residency,
     residency_abilities,
     measure_layer_move,
+    prefill_workspace,
 };
 
 }  // namespace flyx::cuda

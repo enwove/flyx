@@ -986,16 +986,16 @@ bool copy_ring_buys(size_t positions_bytes, size_t whole_more, size_t copy_bytes
 struct LayerMajor {
   int sub_rows = 0;  // 0: a pass runs as one (no layer-major buffers)
   int slots = 0;     // the sub-passes of the widest pass
+  int alignment = 1;  // internal cuts must preserve the recurrent kernel's absolute chunk grid
   // The AttnRes bank's, the prelude's and the loop bank's entries the prefill program keeps (layer_major_depths).
   int res_depth = 0, prelude_depth = 0, loop_depth = 0;
   bool depths = false;          // the depths were counted (a prefill plan was lowered)
   int auto_sub = 0;             // option auto: the sub-passes' rows prefill_rows_like chose (0: none yet)
   DevParams* params = nullptr;  // a sub-pass's device parameters (P moved to its first row), `slots` of them
 };
-// The sub-passes of a layer-major pass of `rows` rows at most `sub_rows` each: as many as that takes, of nearly equal
-// rows (the first rows % subs one more), more than 16 each where rows > sub_rows >= kMinLayerMajorSubRows.
-inline int layer_major_subs(int rows, int sub_rows) { return (rows + sub_rows - 1) / sub_rows; }
-inline int layer_major_first(int rows, int subs, int j) { return int(int64_t(rows) * j / subs); }
+// A layer-major pass cuts on the recurrence grid and keeps both sides on the prefill arithmetic path.
+inline int layer_major_subs(int64_t rows, int sub_rows) { return int((rows + sub_rows - 1) / sub_rows); }
+std::vector<int> layer_major_boundaries(int rows, const LayerMajor& lm, int position);
 
 }  // namespace flyx::cuda
 
@@ -1081,7 +1081,8 @@ struct flyx_bmodel : ModelAllocations {
   // The rows the shared prefill buffers hold: the widest prefill plan alive (prefill_plans).  A wider plan replaces
   // them; with VMM (prefill_slab) a narrower one replaces them too once no wider plan is alive (ensure_prefill_rows).
   int prefill_rows = 0;
-  std::multiset<int> prefill_plans;  // the rows of every prefill plan alive (lower, plan_free; under prefill_mu)
+  std::multiset<int> prefill_plans;  // shared prefill widths (lower, plan_free; under prefill_mu)
+  std::multiset<int> owned_prefill_widths;  // independent non-temporary plans' sub-pass widths, for new sequences
   int prefill_align = 1;  // gdn_chunk_align() when every GDN block takes the chunked prefill recurrence
   int res16 = -1;         // residual16(): whether the model's prefill passes may keep the residual in bf16 (-1: unknown)
   // The most rows a round may have: FLYX_MAX_WIDE_ROWS where lookup rounds may be wide (open_model), else
@@ -1109,7 +1110,7 @@ struct flyx_bmodel : ModelAllocations {
   flyx_seq* prefill_owner = nullptr;    // session whose strata pool currently occupies prefill_slab (under prefill_mu)
   bool prefill_dirty = false;           // true when prefill_slab was written by a strata session since last prefill
   size_t prefill_bytes = 0;
-  std::atomic<size_t> loan_prefill_bytes{0}; // temporary plan-owned wide prefill buffers currently allocated
+  std::atomic<size_t> owned_prefill_bytes{0}; // temporary plan-owned wide prefill buffers currently allocated
   flyx::cuda::LentPages lent_pages;          // keep_lent_pages: a prefill loan's device pages between its moves
   int* prefill_tok_host = nullptr;           // pinned staging for passes wider than s->rows_cap (under prefill_mu)
   size_t prefill_tok_host_cap = 0;
@@ -1309,11 +1310,14 @@ struct flyx_plan {
   bool earlier_checkpoints = false;  // flyx_program's: a stop may verify a checkpoint before the one it drafted to
   bool adaptive() const { return checkpoints.size() > 1; }
   // A temporary plan's own prefill buffers (flyx_program::temporary: a prefill loan's), freed on plan_free without
-  // touching the shared ones: in device pieces where the driver maps them (loan_pieces), else one allocation.
-  void* loan_alloc = nullptr;
-  size_t loan_bytes = 0;
-  std::unique_ptr<flyx::cuda::DevicePieces> loan_pieces;
-  flyx::cuda::RowBufs loan_bufs{};
+  // touching the shared ones: in device pieces where the driver maps them (owned_prefill_pieces), else one allocation.
+  flyx::cuda::LayerMajor owned_layer_major;
+  bool pass_by_pass = false;
+  bool temporary = false;
+  void* owned_prefill_alloc = nullptr;
+  size_t owned_prefill_bytes = 0;
+  std::unique_ptr<flyx::cuda::DevicePieces> owned_prefill_pieces;
+  flyx::cuda::RowBufs owned_prefill_bufs{};
 };
 
 namespace flyx::cuda {
@@ -2150,6 +2154,7 @@ struct Pass {
   uint8_t hybrid_down = 0;
   // A layer-major pass's sub-pass (LayerMajor): its index and the pass's count; -1 and 0 for a pass of its own.
   int sub = -1, subs = 0;
+  int enclosing_rows = 0, enclosing_position = 0;  // the pass's attention reduction, shared by its sub-passes
   // A layer-major pass's multimodal rows (runner.cpp): sub-pass j's embeds are [embed_lo[j], embed_lo[j + 1]) of
   // embeds, their rows (embed_rows) counted from the sub-pass's first row; null where the pass has none.
   const int* embed_lo = nullptr;
@@ -2242,14 +2247,11 @@ int max_drafts(const Block& drafter);  // most drafts a round of this drafter ca
 // runs on the buffers then.
 int ensure_prefill_rows(flyx_bmodel* m, int rows, std::optional<bool> force_layer_major = std::nullopt);
 bool layer_major_model_takes(flyx_bmodel* m, std::string* why = nullptr);
-// Whether the model's prefill passes may run layer-major (option prefill_layer_major, LayerMajor): no, with why, where
-// a pass stages nothing (every weight resident), for a prefill alignment above 1 (GDN's intra-pass snapshots), a bf16
-// residual, or blocks whose row buffers carried from node to node it does not lay out (hyper-connections, PLE, MTP,
-// EAGLE-4, DV, adapters).
+// Whether the legacy opt-in layer-major prefill option can be used on this model.
 bool layer_major_takes(flyx_bmodel* m, std::string* why);
 // Sub-pass `slot` of a layer-major pass, its first row the pass's `first_row`: the prefill buffers with the ones a
 // node leaves to the next in its slot (LayerMajor).
-RowBufs layer_major_slot(const flyx_bmodel* m, const RowBufs& b, int slot, int first_row);
+RowBufs layer_major_slot(const flyx_bmodel* m, const LayerMajor& lm, const RowBufs& b, int slot, int first_row);
 // The ABI's prefill_rows_like (70): the rows of a layer-major pass whose buffers take no more than a plain pass of
 // `rows` rows; `rows` where passes run as one or no prefill plan was lowered yet.
 int32_t prefill_rows_like(flyx_bmodel* m, int32_t rows, int32_t given);
@@ -2265,9 +2267,15 @@ int free_pinned_ram_bytes(uint64_t* out_room);
 int layer_major_sub_rows(const flyx_bmodel* m);
 // The sub-passes' rows plan p's passes run in: the shared buffers' layer-major layout (LayerMajor::sub_rows), 0 for a
 // temporary plan (a prefill loan's own row buffers hold no layer-major banks: its passes run as one).
-inline int layer_major_rows_of(const flyx_plan* p) { return p->loan_alloc ? 0 : p->m->layer_major.sub_rows; }
-int alloc_loan_prefill(flyx_bmodel* m, flyx_plan* p, int rows);
-void free_loan_prefill(flyx_bmodel* m, flyx_plan* p);
+inline const LayerMajor& layer_major_of(const flyx_plan* p) {
+  return p->owned_prefill_alloc ? p->owned_layer_major : p->m->layer_major;
+}
+inline int layer_major_rows_of(const flyx_plan* p) { return p->pass_by_pass ? 0 : layer_major_of(p).sub_rows; }
+LayerMajor prefill_layout(const flyx_bmodel* m, int rows, int sub_rows, LayerMajor lm);
+size_t prefill_layout_bytes(const flyx_bmodel* m, int rows, const LayerMajor& lm, uint64_t* carried_bytes_per_row);
+int prefill_workspace(flyx_bmodel* m, const flyx_program* prog, uint64_t* bytes, uint64_t* carried_bytes_per_row);
+int alloc_prefill_buffers(flyx_bmodel* m, flyx_plan* p, int rows);
+void free_prefill_buffers(flyx_bmodel* m, flyx_plan* p);
 // The device bytes ensure_prefill_rows takes for passes of `rows` rows (the buffers alloc_rows lays out, in the
 // granularity's pieces), allocating nothing.
 size_t prefill_rows_bytes(const flyx_bmodel* m, int rows);

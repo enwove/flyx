@@ -1845,16 +1845,13 @@ void test_layer_major_prefill(const std::filesystem::path& dir, const TinySpec& 
         check(tokens.size() == 8 && fresh_gen(*layered, prompt, 8) == tokens,
               "layer-major: the greedy tokens of passes of 64" + what);
         if (fusion == ",fusion=1" && !drafted) {
-          // With every expert resident a pass stages nothing: the option keeps plain passes (layer_major_takes).
           flyx_memory_info one{}, lm{};
           auto whole = engine(320, "");
           const bool read = whole->api()->memory(whole->bmodel(), &one) == 0 &&
                             layered->api()->memory(layered->bmodel(), &lm) == 0;
-          const bool staged = !place.opts.empty();
-          check(read && (staged ? lm.workspace < one.workspace : lm.workspace == one.workspace),
-                std::string("layer-major: a pass of 320 rows' buffers take ") + (staged ? "less than" : "what") +
-                    " a plain pass's (" + std::to_string(lm.workspace) + (staged ? " < " : " == ") +
-                    std::to_string(one.workspace) + " bytes)" + what);
+          check(read && lm.workspace < one.workspace,
+                "layer-major: a pass of 320 rows' buffers take less than a plain pass's (" +
+                    std::to_string(lm.workspace) + " < " + std::to_string(one.workspace) + " bytes)" + what);
         }
       }
 

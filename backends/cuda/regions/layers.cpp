@@ -1484,11 +1484,18 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
       const auto& options = opts(L);
       if (!ps.round && !L.round_rows && !tree && R > FLYX_MAX_ROWS && !kb.vk && kv.fp8() && !kv.ring &&
           !a.window && !a.sinks && options.attention != kAttnSplit) {
-        const auto config = flash_gqa_split_config(options.tuning, nh, nkv, hd, R, s->position, s->m->max_ctx);
-        if (config.splits >= 2 && attention_partial_floats(R, nh, hd, config.splits) <= rv.b.part_cap_floats)
-          split_prefill = attention_flash_gqa_split(config.heads_per_block, q_rows, kv, nh, nkv, hd, R, s->position,
+        // The reduction's K cuts belong to the enclosing pass. Splitting the query rows for execution cannot
+        // change the prefix or the split count used to compute any row of that pass.
+        const int rows = ps.enclosing_rows ? ps.enclosing_rows : R;
+        const int prefix = ps.enclosing_rows ? ps.enclosing_position : s->position;
+        const auto config = flash_gqa_split_config(options.tuning, nh, nkv, hd, rows, prefix, s->m->max_ctx);
+        if (config.splits >= 2) {
+          if (attention_partial_floats(R, nh, hd, config.splits) > rv.b.part_cap_floats)
+            throw std::logic_error("cuda: the prefill attention split exceeds its workspace");
+          split_prefill = attention_flash_gqa_split(config.heads_per_block, q_rows, kv, nh, nkv, hd, R, prefix,
                                                     config.splits, scale, s->P, gate, rv.ld_proj, out, nh * hd,
                                                     rv.b.part, L);
+        }
       }
       if (!split_prefill)
         attention(q_rows, kv, nh, nkv, hd, R, true, 0, scale, s->P, gate, rv.ld_proj, out, nh * hd, rv.b.part,
