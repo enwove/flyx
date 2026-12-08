@@ -121,7 +121,12 @@ constexpr int kPromptSetMaxNew = 512;
                "                       {\"question\": \"...\"} one user message, the question then --suffix; chats\n"
                "                       without thinking. Every prompt is checked before the first runs. The record\n"
                "                       has each prompt's tokens, its answer's (the end token last) and every\n"
-               "                       round's [tokens, accepted drafts, 1 when its last token was a draft]\n"
+               "                       round's [tokens, accepted drafts, 1 when its last token was a draft].\n"
+               "                       Each object may also carry \"prefill_chunk\": N (1..INT_MAX, this request's\n"
+               "                       prefill pass width through the same forced-width path as --prefill-chunk,\n"
+               "                       restored after so nothing leaks to the next request) and \"prefix_reuse\":\n"
+               "                       bool (default true; false prefills from token 0, skipping prefix-cache\n"
+               "                       lookup/reuse for a repeated prompt).\n"
                "  --suffix S           bench --prompts: after each question (\\n in S a newline, \\\\ a backslash)\n"
                "  --limit N            bench --prompts: the set's first N prompts\n"
                "  --strict             bench: refuse elastic load adjustments (fail instead of adapting to VRAM)\n"
@@ -624,7 +629,10 @@ const char* kv_name(int kv) {
 bool prompt_set_request(const ojson& j, const std::string& suffix, Request* rq, std::string* err) {
   rq->chat_options.enable_thinking = false;
   rq->split_output = false;
+  rq->prefill_chunk_override = 0;
+  rq->prefix_reuse = true;
   if (!j.is_object()) return *err = "not a JSON object", false;
+  bool have_prompt = false;
   if (j.contains("ids")) {
     const ojson& ids = j["ids"];
     if (!ids.is_array() || ids.empty()) return *err = "\"ids\" is not a list of token ids", false;
@@ -634,14 +642,29 @@ bool prompt_set_request(const ojson& j, const std::string& suffix, Request* rq, 
       rq->tokens.push_back(t.get<int32_t>());
     }
     rq->chat = false;
-    return true;
-  }
-  if (j.contains("messages")) return messages_from_openai(j["messages"], &rq->messages, err);
-  if (j.contains("question") && j["question"].is_string()) {
+    have_prompt = true;
+  } else if (j.contains("messages")) {
+    if (!messages_from_openai(j["messages"], &rq->messages, err)) return false;
+    have_prompt = true;
+  } else if (j.contains("question") && j["question"].is_string()) {
     rq->messages = {msg("user", j["question"].get<std::string>() + suffix)};
-    return true;
+    have_prompt = true;
   }
-  return *err = "a line needs \"ids\", \"messages\" or \"question\" (a string)", false;
+  if (!have_prompt) return *err = "a line needs \"ids\", \"messages\" or \"question\" (a string)", false;
+  // Optional per-request controls (documented in usage: --prompts): validated with line numbers like the prompt.
+  if (j.contains("prefill_chunk")) {
+    const ojson& pc = j["prefill_chunk"];
+    if (!pc.is_number_integer()) return *err = "\"prefill_chunk\" is not a positive integer", false;
+    const int64_t v = pc.get<int64_t>();
+    if (v < 1 || v > INT_MAX) return *err = "\"prefill_chunk\" is not in 1..INT_MAX", false;
+    rq->prefill_chunk_override = int(v);
+  }
+  if (j.contains("prefix_reuse")) {
+    const ojson& pr = j["prefix_reuse"];
+    if (!pr.is_boolean()) return *err = "\"prefix_reuse\" is not a boolean", false;
+    rq->prefix_reuse = pr.get<bool>();
+  }
+  return true;
 }
 
 // Whether a round's last token was one of its drafts.  A draft that is the target's choice and a stop token ends the
@@ -844,6 +867,9 @@ int cmd_bench_prompts(const Args& a) {
     lines.push_back(nlohmann::json{{"i", i},
                                    {"prompt_tokens", u.prompt_tokens},
                                    {"prefill_ms", u.prefill_ms},
+                                   {"prefill_chunk", gen.prefill_chunk_override > 0 ? gen.prefill_chunk_override
+                                                                                    : e->prefill_chunk()},
+                                   {"prefix_reuse", gen.prefix_reuse},
                                    {"new_tokens", u.new_tokens},
                                    {"decode_ms", u.decode_ms},
                                    {"rounds", u.rounds},

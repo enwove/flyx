@@ -102,6 +102,13 @@ struct GenerateRequest {
   // template drop the thinking of the turns since that message, so the next
   // question's prompt differs from the session right after it.
   int32_t keep_checkpoint = -1;
+  // Bench --prompts per-request forced prefill width (0: the load's width, else 1..INT_MAX): this request's
+  // passes run at this width through the same forced-width path as --prefill-chunk (Engine::set_pass_rows via
+  // plan_widths / plan_move), restored after so nothing leaks to the next request.
+  int prefill_chunk_override = 0;
+  // Bench --prompts per-request prefix reuse (default true): false prefills from token 0, skipping prefix-cache
+  // lookup/reuse for this request (Session::prepare with allow_reuse=false).
+  bool prefix_reuse = true;
   // Monitoring: called as the prompt goes to the device with the tokens done
   // (the first call: those reused) and the prompt's length.
   std::function<void(int done, int total)> on_prefill;
@@ -313,6 +320,12 @@ class Generation {
                                    // the first token is the kept one
   bool replayed_first_ = false;    // prompt was reused whole; first token came from replay_head instead of prefill
   bool prefill_borrowed_ = false;    // this generation used a temporary wide prefill borrow
+  // Bench per-request forced width (GenerateRequest::prefill_chunk_override): saved load width and whether the
+  // single forced-width path (Engine::apply_per_request_prefill_chunk) was applied; restored in finish_up/fail
+  // so nothing leaks to the next request.
+  int saved_prefill_chunk_ = 0;
+  bool applied_forced_width_ = false;
+  void restore_forced_width();
   FreshPasses fresh_;              // fresh_passes()
   int tail_start_ = -1;            // the last pass computed as a round: where its round tail starts, the prompt's
                                    // restore point in place of its end (-1: none; Session::round_tail)

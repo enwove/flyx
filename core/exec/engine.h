@@ -420,6 +420,19 @@ class Engine {
   // Rows per prefill pass: the option, as a multiple of prefill_align().
   int prefill_chunk() const { return prefill_chunk_; }
   int unmerged_chunk() const { return unmerged_chunk_; }
+  // Bench --prompts per-request forced width (GenerateRequest::prefill_chunk_override): the single forced-width
+  // path shared with --prefill-chunk.  0: none (the load's width).  While set, plan_widths() is just this width
+  // (default planner) and the new-planner prefill pick is filtered to it, both lowered through the same
+  // plan::lower_prefill via set_pass_rows.  Only for sequential use (bench: one generation at a time); the
+  // holder restores the load's width after the request so nothing leaks to the next one.
+  int per_request_forced_rows() const { return per_request_forced_rows_.load(std::memory_order_acquire); }
+  // Applies a per-request forced width through the same lowering as --prefill-chunk (set_pass_rows).  False with
+  // *err where the backend refuses the width; the flag is still set so plan_widths() stays forced (the caller
+  // restores).  Only while sole generation (bench); concurrent use is refused.
+  bool apply_per_request_prefill_chunk(int rows, std::string* err);
+  // Restores the load's width after a per-request override, through the same lowering.  False with *err where the
+  // backend refuses; the flag is cleared regardless so the next request is not forced.
+  bool restore_prefill_chunk(int saved_rows, std::string* err);
   // The load's own pass size, of which wider passes join whole ones (prefill_end): where a prompt's passes end in a
   // pass of a round's rows or fewer (a round's bits, numerics.md: K) goes by it, whatever width the passes join to.
   int prefill_base() const { return unmerged_chunk_ ? unmerged_chunk_ : prefill_chunk_; }
@@ -1163,6 +1176,7 @@ class Engine {
   std::unique_ptr<interfaces::Model> model_;          // the file as blocks, with the drafters in use
   flyx_bmodel* bm_ = nullptr;
   int prefill_align_ = 1, prefill_chunk_ = 1024;
+  mutable std::atomic<int> per_request_forced_rows_{0};  // bench per-request forced width (0: none), see above
   bool has_full_width_sample_ = true;
   int unmerged_chunk_ = 0;  // The load's own chunk where wider passes join it (prefill_base()).
   bool layer_major_widened_ = false;  // layer_major_passes widened prefill_chunk_ beyond the plain-pass workspace fit

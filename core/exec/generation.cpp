@@ -2,6 +2,7 @@
 #include "core/exec/generation.h"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <random>
 
@@ -36,6 +37,7 @@ Generation::~Generation() {
   clear_pending_shadow_pass();
   step4_finish_prefill_return();
   step4_flush_decode_cache();
+  restore_forced_width();
   const bool clean_end = e_->end_prefill_borrow(*s_, request_started_);
   if (request_started_ && s_->seq()) api_->request_boundary(s_->seq(), 0);
   const bool clean_settle = e_->settle_borrow_return();  // a borrow's return the backend refused while this request was open
@@ -155,6 +157,7 @@ std::string prompt_too_long(size_t tokens, int max_ctx) {
 bool Generation::fail(std::string msg, bool reset) {
   clear_pending_shadow_pass();
   const bool clean_loan = step4_finish_prefill_return();
+  restore_forced_width();
   const bool clean_end = e_->end_prefill_borrow(*s_, request_started_);
   error_ = std::move(msg);
   failed_ = true;
@@ -169,6 +172,17 @@ bool Generation::fail(std::string msg, bool reset) {
   }
   phase_ = Phase::kDone;
   return false;
+}
+
+void Generation::restore_forced_width() {
+  if (!applied_forced_width_) return;
+  applied_forced_width_ = false;
+  std::string err;
+  // Back through the same lowering (set_pass_rows -> plan::lower_prefill); a failure is logged and the engine stays
+  // at the forced width, so the next request re-forces or reports rather than silently running wide.
+  if (!e_->restore_prefill_chunk(saved_prefill_chunk_, &err))
+    log::warn("flyx: restoring prefill passes of %d rows after a per-request override: %s", saved_prefill_chunk_,
+              err.c_str());
 }
 
 bool Generation::cancelled() const {
@@ -209,6 +223,19 @@ bool Generation::start() {
   // chooses, is never the budget's to refuse.
   if (req_.thinking_budget == 0) return fail(kZeroThinkingBudget, false);
   if (s_->capacity() < request_capacity(*e_, req_)) return fail("request exceeds the allocated sequence capacity", false);
+  // Bench per-request forced width: the single forced-width path shared with --prefill-chunk
+  // (Engine::apply_per_request_prefill_chunk -> set_pass_rows -> plan::lower_prefill).  Applied before fresh
+  // passes and the plan boundary so both see the forced width; restored in finish_up/fail/destructor.
+  if (req_.prefill_chunk_override > 0) {
+    if (req_.prefill_chunk_override < 1 || req_.prefill_chunk_override > INT_MAX)
+      return fail("prefill_chunk_override must be in 1..INT_MAX", false);
+    saved_prefill_chunk_ = e_->prefill_chunk();
+    if (req_.prefill_chunk_override != saved_prefill_chunk_) {
+      std::string err2;
+      if (!e_->apply_per_request_prefill_chunk(req_.prefill_chunk_override, &err2)) return fail(err2, false);
+      applied_forced_width_ = true;
+    }
+  }
 
   auto finite = [](float v, float fallback = 0.f) { return std::isfinite(v) ? v : fallback; };
   g_ = {};
@@ -255,7 +282,7 @@ bool Generation::start() {
   started_ms_ = os::now_ms();
   std::string err;
   fresh_ = fresh_passes();
-  int reused = s_->prepare(prompt, &result_.reuse, &err, media, true, fresh_);
+  int reused = s_->prepare(prompt, &result_.reuse, &err, media, true, fresh_, req_.prefix_reuse);
   if (reused < 0) return fail(err, true);
   // The request's plan (Engine::plan_boundary), its prefix reuse known: before its request boundary opens, as the
   // backend moves expert residency at quiescence alone.  Its time counts in the request's, the first token's too.
@@ -266,7 +293,7 @@ bool Generation::start() {
   }
   if (moved) {
     if (!s_->seq()) return fail("the request's plan left the session no sequence (" + s_->init_error() + ")", false);
-    reused = s_->prepare(prompt, &result_.reuse, &err, media, true, fresh_);
+    reused = s_->prepare(prompt, &result_.reuse, &err, media, true, fresh_, req_.prefix_reuse);
     if (reused < 0) return fail(err, true);
   }
   result_.plan = e_->plan_facts(s_->plan());
@@ -342,7 +369,7 @@ bool Generation::admit(bool wait) {
       return true;
     }
     std::string err;
-    reused = s_->prepare(prompt, &result_.reuse, &err, media, /*allow_replay=*/false, fresh_);
+    reused = s_->prepare(prompt, &result_.reuse, &err, media, /*allow_replay=*/false, fresh_, req_.prefix_reuse);
     if (reused < 0) return fail(err, true);
     if (!req_.prefill_only && penalized() && api_->set_reply(s_->seq(), nullptr, 0) != 0)
       return fail(std::string("set_reply: ") + api_->last_error(), true);
@@ -1670,6 +1697,7 @@ bool Generation::finish_up() {
               req_.media_spans.empty() ? nullptr : &req_.media_spans,
               req_.rendered_text.empty() ? nullptr : &req_.rendered_text,
               req_.rendered_images.empty() ? nullptr : &req_.rendered_images, &req_.prompt_encoding);
+  restore_forced_width();
   phase_ = Phase::kDone;
   return false;
 }
