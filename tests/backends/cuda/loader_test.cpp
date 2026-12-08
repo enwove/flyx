@@ -938,12 +938,12 @@ void mapped_plane_alignment() {
     check_prefix(expect_r3, "set_resident(3) restores slots 0..2 resident across every plane");
     // The per-layer entry (ABI 91): the same counts a layer at a time move the same pages, and the counts come back.
     require(flyx_backend_has_residency_layers(api), "the CUDA backend takes per-layer residency counts");
-    const size_t target_layers = collect_target_layers(m).size();
-    require(target_layers > 0, "the model has target layers");
+    const auto layers = collect_target_layers(m);
+    require(!layers.empty(), "the model has target layers");
     {
-      std::vector<int32_t> want(target_layers, 0);
-      for (size_t l = 0; l < target_layers; ++l)
-        for (int bi : collect_target_layers(m)[l])
+      std::vector<int32_t> want(layers.size(), 0);
+      for (size_t l = 0; l < layers.size(); ++l)
+        for (int bi : layers[l])
           if (std::holds_alternative<MoeBlock>(m->blocks[size_t(bi)])) want[l] = 6;
       require(api->set_expert_residency_layers(m, want.data(), uint32_t(want.size()), &cost) == 0 && cost.pages > 0,
               "per-layer grow 3 -> 6");
