@@ -2,6 +2,7 @@
 // Kernel timings for the shapes of Qwen3.5-4B (the numbers behind the tuning tables).
 //
 //   cuda_bench gemm        weight bandwidth of each GEMM path by row count
+//   cuda_bench inkling     Inkling-2-Mini NVFP4's prompt-pass ops over 1..32768 rows (inkling_prefill.cu)
 //   cuda_bench skinny      every compiled skinny configuration, per shape and row count
 //   cuda_bench fp4         the same for NVFP4 weights
 //   cuda_bench tune [FAMILIES] [FILE...]  measure every family, print this GPU's tuning table (TOML; tune.cu)
@@ -88,6 +89,8 @@
 
 using namespace flyx::cuda;
 using namespace flyx::bench;
+
+int bench_inkling(int argc, char** argv, const KernelOptions& base);  // inkling_prefill.cu
 
 namespace flyx::bench {
 Scratch g_bench_scratch;
@@ -3787,6 +3790,7 @@ int main(int argc, char** argv) {
     return 0;
   }
   if (what == "paging") return bench_paging(argc, argv);  // the device's memory as it is, no scratch beside it
+  if (what == "inkling") return bench_inkling(argc, argv, g_bench_opts);  // its own buffers, for passes to 32K rows
   {
     void* mem = nullptr;
     // K up to Gemma 4 31B's MLP down projection (21504; Qwen3.8-27B's is 17408).
