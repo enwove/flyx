@@ -34,6 +34,9 @@ inline int g_fail = 0;
 // argument).  A new case that takes long goes under this.
 inline bool g_long_cases = true;
 
+// Whether a Linux process's GPU is a Windows host's (WSL2; op_test_host.cpp, by core/os).
+bool windows_hosts_gpu();
+
 // Every test draws its inputs from a sequence of its own, seeded by its name and parameters (FNV-1a of them), so a
 // test added, changed or reordered leaves the other tests' inputs as they were.  FLYX_OPS_SEED=S gives every
 // test other inputs (a tolerance is for any inputs, not for one set).

@@ -741,9 +741,9 @@ void rows_late(float* dst, const float* src, size_t n, int spins = 400000) {
   CK(cudaDeviceSynchronize());
   k_rows_late<<<32, 256, 0, late_stream()>>>(dst, src, n, spins);
 }
-// Whether the device is a Windows display device, its work scheduled under WDDM (not TCC): CUDA lets a stream's
-// programmatic dependent start before the kernel before it ends and never promises it, and such a driver may run it
-// after.
+// Whether the device's work is scheduled under WDDM: a Windows display device (not TCC), or a Windows host's GPU in
+// a Linux process (WSL2).  CUDA lets a stream's programmatic dependent start before the kernel before it ends and
+// never promises it, and such a driver may run it after.
 bool wddm_device() {
 #if defined(_WIN32)
   int dev = 0, tcc = 0;
@@ -751,7 +751,7 @@ bool wddm_device() {
   CK(cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, dev));
   return tcc == 0;
 #else
-  return false;
+  return windows_hosts_gpu();
 #endif
 }
 // Whether a dependent launched after rows_late starts before the rows are written: so on sm_90 and later, where the

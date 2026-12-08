@@ -1019,7 +1019,7 @@ if(TARGET flyx-cuda)
                  backends/cuda/op_test_dv.cu backends/cuda/op_test_vision.cu
                  backends/cuda/op_test_inkling2.cu backends/cuda/op_test_dspine.cu backends/cuda/op_test_separate.cu
                  backends/cuda/op_test_hybrid.cu backends/cuda/op_test_gpt_oss.cu backends/cuda/op_test_gemma4.cu
-                 backends/cuda/op_test_prefill_shapes.cu
+                 backends/cuda/op_test_prefill_shapes.cu backends/cuda/op_test_host.cpp
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/hybrid_pool.cpp
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_work_executor.cpp
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_pool.cpp
@@ -1034,7 +1034,8 @@ if(TARGET flyx-cuda)
     set_source_files_properties(${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_q8.cpp
                                 PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
   endif()
-  target_link_libraries(cuda_op_test PRIVATE flyx_cuda_kernels)
+  # flyx_core: core/os, for what the tests ask of the host (op_test_host.cpp)
+  target_link_libraries(cuda_op_test PRIVATE flyx_cuda_kernels flyx_core)
   target_include_directories(cuda_op_test PRIVATE ${CUDAToolkit_INCLUDE_DIRS})  # cold_driver.cpp's runtime calls
   add_dependencies(cuda_op_test flyx_gemm_tables)  # op_test_gemm.cu reads the generated tables
   set_target_properties(cuda_op_test PROPERTIES CUDA_ARCHITECTURES "${FLYX_CUDA_ARCHS}")
