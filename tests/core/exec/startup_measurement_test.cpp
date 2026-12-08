@@ -504,6 +504,25 @@ void test_section_11b_rules() {
           "Rule 4 refusal reports fewer than 2 distinct residency points");
   }
 
+  // Multiple requested sizes may land on one page-aligned split. Distinct actual points still price the series.
+  {
+    auto rounded = scopes;
+    rounded.residency_shrink_bytes = rounded.residency_grow_bytes = {1.0, 2.0, 3.0};
+    auto ops = make_healthy_ops(nullptr, nullptr, nullptr, nullptr);
+    ops.measure_residency = [](plan::ResidencySeries::Direction, double bytes, int repeats) {
+      exec::ProbePointResult r;
+      r.ok = true;
+      r.sample_count = repeats;
+      r.measured_bytes = bytes < 3.0 ? 2.0 : 4.0;
+      r.min_ms = r.max_ms = r.measured_bytes;
+      return r;
+    };
+    plan::SpeedTable speed;
+    exec::StartupMeasurementReport report;
+    check(exec::run_startup_measurement(rounded, ops, {}, &speed, &report),
+          "two distinct rounded deltas satisfy the residency coverage check: " + report.refusal_reason);
+  }
+
   // Rule 6: row-switched kernels receive active row subsets on each side of the boundary.
   {
     auto switched_lw = [](int layer, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {

@@ -2613,10 +2613,9 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
           break;
         }
       }
-      if (dup) {
-        report->missing_scopes.push_back(residency_scope_text(dir, actual_bytes) + " (duplicate byte size)");
-        continue;
-      }
+      // More than one requested size can round to the same physical placement.
+      // Record it once. Coverage below is verified from the distinct real deltas.
+      if (dup) continue;
       recorded_bytes.push_back(actual_bytes);
       std::string diag;
       plan::record_residency_point(*speed, dir, actual_bytes, pr.min_ms, pr.max_ms, pr.sample_count, &diag);
