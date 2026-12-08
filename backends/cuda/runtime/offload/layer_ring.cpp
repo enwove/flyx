@@ -359,29 +359,93 @@ static uint64_t pinned_room(const flyx_bmodel* m) {
   return room;
 }
 
-static LayerRing::HostBuffer allocate_image(size_t bytes) {
+static LayerRing::HostBuffer allocate_image(size_t bytes, uint8_t** device_alias = nullptr) {
   void* buffer = nullptr;
-  const cudaError_t rc = cudaHostAlloc(&buffer, bytes, cudaHostAllocDefault);
+  const cudaError_t rc = cudaHostAlloc(&buffer, bytes, device_alias ? cudaHostAllocMapped : cudaHostAllocDefault);
   if (rc == cudaErrorMemoryAllocation) {
     cudaGetLastError();
     throw OutOfHostMemory("page-locked backing for streamed weights");
   }
   CK(rc);
-  return LayerRing::HostBuffer(static_cast<uint8_t*>(buffer));
+  LayerRing::HostBuffer image(static_cast<uint8_t*>(buffer));
+  if (device_alias) {
+    void* mapped = nullptr;
+    CK(cudaHostGetDevicePointer(&mapped, image.get(), 0));
+    *device_alias = static_cast<uint8_t*>(mapped);
+  }
+  return image;
+}
+
+void LayerRing::bind_host_embed(flyx_bmodel* m, int index, WeightLoader& loader, int weight, int activations) {
+  auto& image = images.at(size_t(index));
+  auto& embed = std::get<EmbedBlock>(m->blocks.at(size_t(index)));
+  describe(m, index, true);  // The norm has already been bound. The table is laid out directly on the host.
+  auto append = [&](auto& field, size_t bytes) {
+    const size_t offset = checkpoint_align(image.bytes);
+    if (bytes) {
+      image.planes.push_back({nullptr, offset, bytes});
+      image.bytes = size_add(offset, bytes);
+      image.fixups.emplace_back([field = &field, offset](uint8_t* base) {
+        using Pointer = std::remove_reference_t<decltype(*field)>;
+        *field = reinterpret_cast<Pointer>(base + offset);
+      });
+    }
+    return offset;
+  };
+  const bool packed = loader.packable(weight);
+  const auto* tensor = loader.t(weight);
+  size_t data = 0, scales = 0;
+  if (packed) {
+    const auto layout = blocks_layout(tensor->dtype);
+    const size_t rows = size_t(tensor->shape[0]);
+    const size_t blocks = size_mul(rows, size_t(tensor->shape[1]) / size_t(layout.values));
+    blocks_init();
+    embed.blk = block_mat(nullptr, nullptr, tensor->dtype, int(rows), activations);
+    data = append(embed.blk.data, size_mul(blocks, size_t(layout.stride)));
+    scales = append(embed.blk.scales, size_mul(blocks, size_t(layout.scales) * sizeof(uint16_t)));
+  } else {
+    data = append(embed.table, size_mul(WeightLoader::numel(tensor), sizeof(bf16)));
+  }
+  if (image.bytes > pinned_room(m) || !ensure_commit_headroom(image.bytes))
+    throw OutOfHostMemory("page-locked backing for the embedding exceeds the available host memory");
+  uint8_t* alias = nullptr;
+  image.pinned = allocate_image(image.bytes, &alias);
+  image.host = image.pinned.get();
+  for (auto& plane : image.planes) {
+    if (!plane.loaded) continue;
+    CK(cudaMemcpy(image.host + plane.offset, plane.loaded, plane.bytes, cudaMemcpyDeviceToHost));
+    m->release(plane.loaded, plane.bytes);
+    plane.loaded = nullptr;
+  }
+  if (packed)
+    loader.pack_rows(weight, {}, image.host + data, reinterpret_cast<uint16_t*>(image.host + scales), true);
+  else
+    loader.put_bf16(reinterpret_cast<bf16*>(image.host + data), weight, {}, true);
+  for (auto& fix : image.fixups) fix(alias);
+  image.movable = image.host_read = true;
+  m->host_bytes = size_add(m->host_bytes, image.bytes);
+  m->pinned_bytes += image.bytes;
 }
 
 void LayerRing::bind_movable(flyx_bmodel* m, int index, bool resident) {
   auto& image = images.at(size_t(index));
   describe(m, index, true);
   image.movable = true;
-  if (m->verbose) {
+  // An embedding gathers only the requested rows. Kernels can read its
+  // mapped host image directly without a lease for the full table.
+  image.host_read = std::holds_alternative<EmbedBlock>(m->blocks[size_t(index)]);
+  if (m->verbose && !image.host_read) {
     image.sample_start.create(cudaEventDefault);
     image.sample_end.create(cudaEventDefault);
   }
-  if (resident) return;
+  if (resident) {
+    for (const auto& plane : image.planes) ++loaded_users_[plane.loaded];
+    return;
+  }
   if (image.bytes > pinned_room(m) || !ensure_commit_headroom(image.bytes))
     throw OutOfHostMemory("page-locked backing for streamed weights exceeds the available host memory");
-  image.pinned = allocate_image(image.bytes);
+  uint8_t* alias = nullptr;
+  image.pinned = allocate_image(image.bytes, image.host_read ? &alias : nullptr);
   image.host = image.pinned.get();
   for (auto& p : image.planes) {
     CK(cudaMemcpy(image.host + p.offset, p.loaded, p.bytes, cudaMemcpyDeviceToHost));
@@ -390,6 +454,10 @@ void LayerRing::bind_movable(flyx_bmodel* m, int index, bool resident) {
   }
   m->host_bytes = size_add(m->host_bytes, image.bytes);
   m->pinned_bytes += image.bytes;
+  if (image.host_read) {
+    for (auto& fix : image.fixups) fix(alias);
+    return;
+  }
   image.slot = int(next++ % 2);
   capacities[image.slot] = std::max(capacities[image.slot], image.bytes);
   total = size_add(total, image.bytes);
@@ -406,9 +474,11 @@ LayerRing::Move LayerRing::prepare_move(flyx_bmodel* m, std::span<const WeightLa
       const auto& image = images[size_t(block)];
       if (to_host) {
         if (!image.movable) throw std::invalid_argument("layer has weights used outside a staging lease");
-        const int slot = int(next_slot++ % move.capacities.size());
-        move.slots[size_t(block)] = slot;
-        move.capacities[slot] = std::max(move.capacities[slot], image.bytes);
+        if (!image.host_read) {
+          const int slot = int(next_slot++ % move.capacities.size());
+          move.slots[size_t(block)] = slot;
+          move.capacities[slot] = std::max(move.capacities[slot], image.bytes);
+        }
       }
       if (to_host != bool(image.host)) {
         move.changes.push_back({block, layers[i].kind, {}, {}});
@@ -424,10 +494,10 @@ LayerRing::Move LayerRing::prepare_move(flyx_bmodel* m, std::span<const WeightLa
     throw OutOfHostMemory("the requested layer moves exceed the available page-locked host memory");
   for (auto& change : move.changes) {
     const auto& image = images[size_t(change.block)];
-    if (move.slots[size_t(change.block)] < 0)
+    if (image.host)
       change.device.reset(static_cast<uint8_t*>(device_malloc(image.bytes)));
     else
-      change.host = allocate_image(image.bytes);
+      change.host = allocate_image(image.bytes, image.host_read ? &change.host_alias : nullptr);
   }
   if (move.capacities != capacities && next_slot) {
     move.ring = std::make_unique<StagingRing<2>>();
@@ -473,9 +543,13 @@ void LayerRing::publish_move(flyx_bmodel* m, Move& move) noexcept {
         change.device = std::move(image.device);
       } else {
         for (auto& p : image.planes) {
-          cudaFree(p.loaded);
-          m->allocs.erase(p.loaded);
-          m->bytes -= p.bytes;
+          auto owner = loaded_users_.find(p.loaded);
+          if (--owner->second == 0) {
+            cudaFree(p.loaded);
+            m->allocs.erase(p.loaded);
+            m->bytes -= p.bytes;
+            loaded_users_.erase(owner);
+          }
           p.loaded = nullptr;
         }
       }
@@ -483,6 +557,8 @@ void LayerRing::publish_move(flyx_bmodel* m, Move& move) noexcept {
       image.host = image.pinned.get();
       m->pinned_bytes += image.bytes;
       m->host_bytes += image.bytes;
+      if (image.host_read)
+        for (auto& fix : image.fixups) fix(change.host_alias);
     } else {
       image.device = std::move(change.device);
       change.host = std::move(image.pinned);
@@ -495,7 +571,7 @@ void LayerRing::publish_move(flyx_bmodel* m, Move& move) noexcept {
   }
   for (size_t i = 0; i < images.size(); ++i) {
     auto& image = images[i];
-    if (!image.host) continue;
+    if (!image.host || image.host_read) continue;
     image.slot = move.slots[i];
     for (auto& fix : image.fixups) fix(ring_->device(size_t(image.slot)));
   }
@@ -542,7 +618,7 @@ void LayerRing::allocate(flyx_bmodel* m) {
   ring_->allocate(m, capacities, bounce_, nullptr, {buffers_[0].get(), buffers_[1].get()});
   const size_t ring_bytes = size_add(capacities[0], capacities[1]);
   for (auto& image : images) {
-    if (!image.host) continue;
+    if (!image.host || image.host_read) continue;
     for (auto& fix : image.fixups) fix(ring_->device(image.slot));
     if (!image.movable) image.fixups.clear();
     if (image.host && m->verbose && !image.movable) {

@@ -2112,7 +2112,7 @@ static std::vector<flyx_layer_residency> read_layer_residency(flyx_bmodel* m, co
   for (const auto& layer : ring.weight_layers()) {
     flyx_layer_residency placement{1, 0};
     for (int block : layer.blocks) {
-      if (ring.wraps_node(size_t(block))) placement.dense_on_device = 0;
+      if (ring.host_resident(size_t(block))) placement.dense_on_device = 0;
       if (const auto* moe = std::get_if<MoeBlock>(&m->blocks[size_t(block)]))
         placement.resident_experts = observed_moe_experts(m, *moe);
     }

@@ -104,10 +104,11 @@ class WeightLoader {
   // Wait for any in-flight asynchronous packed-weight copies and release the staging buffers and worker pool; the
   // weights read since the last trim_read leave the working set, and finish waits for every trim.
   void finish();
-  void finish_stream_block(bool private_vectors = false, bool wait = true);
+  void select_resident_cache(bool resident);
+  void finish_stream_block(bool private_vectors = false);
   // The file pages of the weights asked for (t) since the last call leave this process's working set
   // (MappedPageTrimmer: on a thread of its own, while the load reads on).  bind calls it once a block is bound, when
-  // the copies have read them: a weight two blocks share is uploaded once (mats_, packs_, lins_, experts_), and one
+  // the copies have read them: a weight two blocks share is uploaded once, and one
   // asked for again is noted again.
   void trim_read();
   // Clears those notes, trimming nothing: for weights a block's binding reads again (and so notes again).
@@ -233,11 +234,15 @@ class WeightLoader {
   mutable std::vector<int> read_;            // t(w) since trim_read, each once
   mutable std::vector<bool> noted_;          // in read_
   MappedPageTrimmer trimmer_;                // trim_read's
-  std::unordered_map<int, bf16*> mats_;      // matrices uploaded once (a tied head is the embedding)
-  std::unordered_map<int, BlockMat> packs_;  // block weights packed once
-  std::unordered_map<int, float*> vecs_;     // 1D/small float vectors uploaded once (shared across loop passes)
-  std::unordered_map<int, RoundWeight> round_weights_;  // one decision and upload across all loop passes
-  std::map<std::vector<int>, Lin> lins_;     // stacked/single linears uploaded once (shared across loop passes)
+  struct DenseCache {
+    std::unordered_map<int, bf16*> mats;      // matrices uploaded once (a tied head is the embedding)
+    std::unordered_map<int, BlockMat> packs;  // block weights packed once
+    std::unordered_map<int, float*> vecs;     // 1D/small float vectors uploaded once (shared across loop passes)
+    std::unordered_map<int, RoundWeight> round_weights;
+    std::map<std::vector<int>, Lin> lins;     // linears uploaded once (shared across loop passes)
+  };
+  DenseCache dense_, saved_dense_;
+  bool using_resident_cache_ = false;
   std::unordered_map<int, std::shared_ptr<ColdMatrix>> cold_experts_;
   std::map<std::vector<int>, std::string> mixed_;  // lin_stack's stacks of several formats, for finish()'s report
   std::map<std::vector<int>, ExpertMat> experts_;  // 3D expert tensors uploaded once (shared across loop passes)

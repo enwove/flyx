@@ -5,6 +5,8 @@
 
 namespace flyx::cuda {
 
+class WeightLoader;
+
 // Describes staged nodes independently of model architecture or execution width.
 struct WeightLayer {
   flyx_weight_kind kind;
@@ -44,6 +46,7 @@ struct LayerRing {
     DeviceBuffer device;
     HostBuffer pinned;
     bool movable = false;
+    bool host_read = false;
   };
   struct Move {
     struct Change {
@@ -51,6 +54,7 @@ struct LayerRing {
       flyx_weight_kind kind;
       DeviceBuffer device;
       HostBuffer host;
+      uint8_t* host_alias = nullptr;
     };
     std::vector<Change> changes;
     std::vector<int> slots;
@@ -61,13 +65,15 @@ struct LayerRing {
   };
   LayerRing(size_t blocks, bool bounce, OffloadStats& stats) : images(blocks), bounce_(bounce), stats_(stats) {}
   void finish_samples();
-  bool wraps_node(size_t i) const { return images.at(i).host != nullptr; }
+  bool host_resident(size_t i) const { return images.at(i).host != nullptr; }
+  bool wraps_node(size_t i) const { return host_resident(i) && !images.at(i).host_read; }
   bool active() const { return ring_ != nullptr; }
   bool movable(size_t i) const { return images.at(i).movable; }
   StagingRing<2>::Lease lease_node(int block, bool round, cudaStream_t compute);
   void archive(flyx_bmodel* m, int block);
   void allocate(flyx_bmodel* m);
   void bind_movable(flyx_bmodel* m, int block, bool resident);
+  void bind_host_embed(flyx_bmodel* m, int block, WeightLoader& loader, int weight, int activations);
   Move prepare_move(flyx_bmodel* m, std::span<const WeightLayer> layers,
                     std::span<const flyx_layer_residency> target);
   void copy_move(Move& move, flyx_layer_residency_cost& cost);
@@ -80,6 +86,7 @@ struct LayerRing {
   void describe(flyx_bmodel* m, int block, bool whole);
   std::vector<Image> images;
   std::vector<WeightLayer> weight_layers_;
+  std::unordered_map<void*, size_t> loaded_users_;
   bool bounce_;
   std::array<size_t, 2> capacities{};
   std::array<DeviceBuffer, 2> buffers_;
