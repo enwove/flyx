@@ -286,9 +286,10 @@ void oom_paths() {
     require(m.loan_prefill_bytes.load() == 0, "a temporary plan's pieces freed with it");
   }
 
-  // The pass cap, 16,384 rows (kMaxPrefillRows): a prefill loan's widest pass on real checkpoints was 13,312 rows.  A
-  // temporary plan of the cap lowers; one row more is refused, shared or temporary.
+  // Test a device that reports a 16,384-row launch limit, including shared and temporary plans.
   {
+    const int launch_rows = m.prefill_launch_rows;
+    m.prefill_launch_rows = 16384;
     flyx_program at_cap = prefill;
     at_cap.max_rows = 16384;
     at_cap.temporary = 1;
@@ -305,6 +306,7 @@ void oom_paths() {
       require(rc != 0 && !p && g_error.find("take 16384 at most") != std::string::npos,
               "a prefill pass of 16,385 rows refused at lowering, naming the cap (#124's message)");
     }
+    m.prefill_launch_rows = launch_rows;
   }
 
   // A session's device arena, in pieces where the driver maps memory (device_pieces) or else one allocation, and the
