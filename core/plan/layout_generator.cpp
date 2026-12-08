@@ -6,6 +6,7 @@
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <queue>
 #include <string>
 
 #include "core/plan/move_cost.h"
@@ -301,7 +302,13 @@ std::vector<LayoutGenerator::Layout> LayoutGenerator::prefill_loans(
     if (!passes.valid || passes.runs.empty()) continue;
     const uint64_t needed = ws.bytes - std::min(ws.bytes, device_room);
 
-    std::vector<RankedItem> items;
+    struct Release {
+      RankedItem item;
+      int next = -1;
+    };
+    std::vector<Release> items;
+    std::vector<int> first_releases;
+    int cheapest_dense = -1;
     for (size_t l = 0; l < layers.size(); ++l) {
       const auto& layer = layers[l];
       if (layer.shared_residency_layer >= 0 && size_t(layer.shared_residency_layer) != l) continue;
@@ -320,7 +327,11 @@ std::vector<LayoutGenerator::Layout> LayoutGenerator::prefill_loans(
           item.layer = int(l);
           item.bytes = layer.dense_bytes;
           item.score_per_byte = (read_ms + drop + back) / double(item.bytes);
-          items.push_back(item);
+          const int index = int(items.size());
+          if (cheapest_dense < 0 || item.score_per_byte < items[cheapest_dense].item.score_per_byte)
+            cheapest_dense = index;
+          first_releases.push_back(index);
+          items.push_back({item});
         }
       }
 
@@ -345,6 +356,7 @@ std::vector<LayoutGenerator::Layout> LayoutGenerator::prefill_loans(
       if (read_ms < 0) continue;
 
       // Every item's cost is the work it adds to this request plus its outward and return moves.
+      int previous = -1;
       for (int end = held; end > 0;) {
         const int start = layer.previous_expert_count(end);
         const uint64_t item_bytes = layer.expert_move_bytes(end, start);
@@ -359,17 +371,14 @@ std::vector<LayoutGenerator::Layout> LayoutGenerator::prefill_loans(
         item.expert_count = end - start;
         item.bytes = item_bytes;
         item.score_per_byte = read_ms / double(bytes) + (drop_ms + return_ms) / double(item_bytes);
-        items.push_back(item);
+        const int index = int(items.size());
+        if (previous < 0) first_releases.push_back(index);
+        else items[previous].next = index;
+        items.push_back({item});
+        previous = index;
         end = start;
       }
     }
-    std::stable_sort(items.begin(), items.end(), [](const RankedItem& a, const RankedItem& b) {
-      return a.score_per_byte < b.score_per_byte;
-    });
-
-    const auto dense = std::find_if(items.begin(), items.end(), [](const auto& item) {
-      return item.kind == RankedItem::Kind::dense_layer;
-    });
     auto pack = [&](bool stream_dense) {
       Layout loan;
       loan.plan = opened;
@@ -380,12 +389,13 @@ std::vector<LayoutGenerator::Layout> LayoutGenerator::prefill_loans(
         const size_t l = size_t(item.layer);
         const bool dense = item.kind == RankedItem::Kind::dense_layer;
         if (dense ? !loan.plan.layers[l].dense_on_device
-                  : loan.plan.layers[l].resident_experts != item.expert_offset + item.expert_count) return;
+                  : loan.plan.layers[l].resident_experts != item.expert_offset + item.expert_count) return false;
         const bool host_copy = dense ? layers[l].dense_has_host_copy : layers[l].expert_has_host_copy;
         if (!host_copy && split.pinned_move_room &&
-            item.bytes > *split.pinned_move_room - std::min(pinned, *split.pinned_move_room)) return;
+            item.bytes > *split.pinned_move_room - std::min(pinned, *split.pinned_move_room)) return false;
         if (dense && ws.sub_rows && !layers[l].direct_weight_access && !facts.memory.ring_slots_always_reserved &&
-            facts.memory.ring_slot_bytes * uint64_t(std::max(1, facts.memory.weight_buffer_slots)) > device_room) return;
+            facts.memory.ring_slot_bytes * uint64_t(std::max(1, facts.memory.weight_buffer_slots)) > device_room)
+          return false;
         if (!host_copy) pinned += item.bytes;
         if (dense) {
           loan.plan.layers[l].dense_on_device = false;
@@ -400,11 +410,21 @@ std::vector<LayoutGenerator::Layout> LayoutGenerator::prefill_loans(
           if (!move_experts) push_missing_unique(loan.missing_abilities, "runtime_expert_move");
         }
         released += item.bytes;
+        return true;
       };
-      if (stream_dense && dense != items.end()) release(*dense);
-      for (const auto& item : items) {
-        if (released >= needed + loan.ring_bytes) break;
-        release(item);
+      if (stream_dense && cheapest_dense >= 0) release(items[cheapest_dense].item);
+      using RankedRelease = std::pair<double, int>;
+      std::priority_queue<RankedRelease, std::vector<RankedRelease>, std::greater<>> ready;
+      for (const int index : first_releases) ready.emplace(items[index].item.score_per_byte, index);
+      // A layer can release only its currently exposed expert pages. A larger
+      // inner page group can rank ahead of its predecessor but remains backed
+      // until the predecessor has moved.
+      while (!ready.empty() && released < needed + loan.ring_bytes) {
+        const int index = ready.top().second;
+        ready.pop();
+        const auto& candidate = items[index];
+        if (release(candidate.item) && candidate.next >= 0)
+          ready.emplace(items[candidate.next].item.score_per_byte, candidate.next);
       }
       if (released < needed + loan.ring_bytes) return;
       loan.width = loan.plan.rows_per_pass = ws.rows_per_pass;
@@ -419,7 +439,7 @@ std::vector<LayoutGenerator::Layout> LayoutGenerator::prefill_loans(
       if (out.empty() || !same_plan_layout(out.back().plan, loan.plan)) out.push_back(std::move(loan));
     };
     pack(false);
-    if (!ws.sub_rows && dense != items.end()) pack(true);
+    if (!ws.sub_rows && cheapest_dense >= 0) pack(true);
   }
   return out;
 }

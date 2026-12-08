@@ -2838,7 +2838,9 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
 
   // Record winner's split for trace inspection (only when not on fast 1-pass scalar decode path,
   // or materialize the 1-pass SplitRun cheaply without allocating!).
-  const int win_eff_w = effective_width(win.plan->rows_per_pass, split_input.rules);
+  const bool explicit_workspace = win.plan->sub_rows > 0;
+  const int win_eff_w = explicit_workspace ? win.plan->rows_per_pass
+                                           : effective_width(win.plan->rows_per_pass, split_input.rules);
   const bool win_single_pass =
       win.measured_decode_graph ||
       (simple_single_pass_shape && win_eff_w >= r_rows &&
@@ -2856,12 +2858,8 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
                                                   RunForm::direct_schedule);
   } else {
     scratch.picked_compiled = !plain_mode;
-    for (size_t i = 0; i < scratch.split_cache_used; ++i) {
-      if (scratch.split_cache[i].plan_width == win.plan->rows_per_pass) {
-        scratch.winner_split = scratch.split_cache[i].split;
-        break;
-      }
-    }
+    const size_t split_idx = get_cached_split_idx(win.plan->rows_per_pass, explicit_workspace);
+    scratch.winner_split = scratch.split_cache[split_idx].split;
   }
 
   return make_picked_plan(prices, win.plan, win.candidate_index, opt, scratch);

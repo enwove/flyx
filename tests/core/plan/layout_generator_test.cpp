@@ -1583,6 +1583,23 @@ void test_drafter_weights_are_reserved_before_target_residency() {
         "draft weights are budgeted outside the target layers, beside the quoted session state");
 }
 
+void test_explicit_loans_rank_only_exposed_expert_pages() {
+  constexpr uint64_t mib = 1ull << 20;
+  PlanFacts facts;
+  auto& layer = facts.memory.layers.emplace_back();
+  layer.experts = 2;
+  layer.top_k = 1;
+  layer.one_expert_bytes = 8 * mib;
+  layer.expert_device_pages_by_count = {{0, 0}, {1, 32 * mib}, {2, 34 * mib}};
+  facts.memory.workspaces.push_back({32768, interfaces::PrefillOrder::layer_by_layer, 33 * mib, 2048, 1024});
+  facts.abilities.move_experts_at_runtime = facts.abilities.per_layer_expert_counts = true;
+  setup_pcie_and_fixed_costs(facts.speed_table, 16 * mib, 10.0);
+  const auto opened = make_uniform_plan(1, true, 2, 512);
+  const auto candidates = LayoutGenerator::prefill_loans(facts, opened, 0, make_single_key(32768), {}, {});
+  check(candidates.size() == 1 && candidates.front().plan.layers[0].resident_experts == 0,
+        "the cheap inner page spans become eligible once the exposed page moves");
+}
+
 void test_explicit_moves_charge_one_dense_graph_capture() {
   constexpr uint64_t mib = 1ull << 20;
   PlanFacts facts;
@@ -1628,9 +1645,19 @@ void test_explicit_moves_charge_one_dense_graph_capture() {
         "measured dense moves plus one recapture before decoding");
   check(routed_bill.ok && routed_bill.move_out_ms == routed_out.ms && routed_bill.move_back_ms == routed_back.ms,
         "expert-only moves use their own directional series and retain round graphs");
+
+  SplitInput geometry;
+  geometry.rules.max_rows = 256;
+  PickScratch scratch;
+  prices->init_scratch(scratch);
+  const auto picked = pick_offload_plan(*prices, make_single_key(512), geometry, scratch);
+  check(picked.plan && scratch.winner_split.valid && scratch.winner_split.total_rows == 512 &&
+            scratch.winner_split.total_passes == 1,
+        "the winning explicit shape hands its own cached split to the executor");
 }
 
 int main() {
+  test_explicit_loans_rank_only_exposed_expert_pages();
   test_explicit_moves_charge_one_dense_graph_capture();
   test_explicit_shapes_need_joint_device_room();
   test_drafter_weights_are_reserved_before_target_residency();
