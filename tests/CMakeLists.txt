@@ -1226,7 +1226,7 @@ endif()
 
 # Labels flyx_finish_test_labels cannot infer (the registering functions give golden, gpu_serial, server and tools;
 # the CUDA block gpu).  smoke: the golden and GPU tests quick runs too.  quick takes as long as its longest tests,
-# and the longest smoke tests are cuda_ops and inkling2_cuda (about 41 s and 31 s on an RTX PRO 6000 beside the
+# and the longest smoke tests are cuda_ops and inkling2_cuda (about 42 s and 30 s on an RTX PRO 6000 beside the
 # preset's other tests) and golden_cuda_pdl (about 35 to 40 s): the others 13 s or less each, so that they run
 # beside those three (the gguf_cuda runs, longer than them, would set the smoke tests' time instead).  The
 # second architecture against transformers (gate 3, from its .flyx and its GGUF file), and on the GPU every kernel

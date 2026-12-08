@@ -61,9 +61,9 @@ or needing DV's assets) outside `tests/dv.cmake`. Labels are only ever appended
 A new test usually needs nothing: its tier and aspects follow from where and how it is registered. Label it by hand
 when that is not enough: a test registered outside the CUDA block that takes the CUDA backend (`gpu`), a golden run
 not made by `flyx_add_golden_test` (`golden`), a new smoke test (keep them a few seconds each: `quick` takes as long as
-its longest tests, and the longest smoke tests are `cuda_ops`, about 41 s on an RTX PRO 6000 beside the preset's other
-tests (29 s by itself; about 15 s more in a build's first run, when the driver loads its kernels), `inkling2_cuda`,
-about 31 s (24 s by itself), and `golden_cuda_pdl`, about 35 to 40 s; the other smoke tests take 13 s or less each).
+its longest tests, and the longest smoke tests are `cuda_ops`, about 42 s on an RTX PRO 6000 beside the preset's other
+tests (34 s by itself; about 13 s more in a build's first run, when the driver loads its kernels), `inkling2_cuda`,
+about 30 s (26 s by itself), and `golden_cuda_pdl`, about 35 to 40 s; the other smoke tests take 13 s or less each).
 The inference cannot see how long a test takes: a slow test inferred `tiny` lands in `quick`, so look at its time in
 the JUnit report (`ctest --output-junit`): `python tools/check_test_tiers.py REPORT.xml` names every quick test over
 20 s (the nightly CI runs warn of them).
