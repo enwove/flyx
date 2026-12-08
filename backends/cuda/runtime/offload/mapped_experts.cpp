@@ -575,6 +575,17 @@ bool ExpertAddressSpace::resident(std::pair<int, int> pair, size_t slot) const {
   return true;
 }
 
+size_t ExpertAddressSpace::host_bytes(std::pair<int, int> pair, size_t slot) const {
+  size_t bytes = 0;
+  for (const auto& plane : planes_) {
+    if (plane.hot.empty() || !holds(pair, plane.weight)) continue;
+    const size_t begin = slot * plane.stride, end = begin + plane.stride;
+    for (size_t p = begin / granule_; p < plane.hot.size() && p * granule_ < end; ++p)
+      if (!plane.hot[p]) bytes += std::min(end, (p + 1) * granule_) - std::max(begin, p * granule_);
+  }
+  return bytes;
+}
+
 int ExpertAddressSpace::layer_resident_experts(const MappedExpertPair& layer) const {
   std::shared_lock<std::shared_mutex> pages(pages_mu_);
   const auto it = histograms_.find(layer.weights);
@@ -722,6 +733,10 @@ void ExpertAddressSpace::count_resident(size_t routes) {
 // Base placement keeps the device counters until its next observation.
 // Record only the increment since the last request; a prefix-only turn can leave both counters intact.
 bool ExpertAddressSpace::record_decode(std::pair<int, int> pair, Histogram& h) {
+  const auto hybrid_layer = verbose_ && h.cpu_ok
+                                ? std::find_if(pairs_.begin(), pairs_.end(),
+                                               [&](const MappedExpertPair& layer) { return layer.weights == pair; })
+                                : pairs_.end();
   bool changed = false;
   // The CPU path's residents for the same routes: the layer's planned count, first by heat (else the prior).
   std::vector<char> cpu_hot(h.decode.size(), 0);
@@ -739,7 +754,14 @@ bool ExpertAddressSpace::record_decode(std::pair<int, int> pair, Histogram& h) {
     const uint32_t delta = h.decode[i] - h.recorded[i];
     // A user request's decode routes as the placement served them (decode_counts: the plan chooser's).
     decode_routes_ += delta;
-    if (delta && !resident(pair, h.order.slot[i])) decode_cold_ += delta;
+    if (delta && !resident(pair, h.order.slot[i])) {
+      decode_cold_ += delta;
+      if (verbose_) {
+        request_host_routes_ += delta;
+        request_host_bytes_ += delta * uint64_t(host_bytes(pair, h.order.slot[i]));
+        if (hybrid_layer != pairs_.end() && cpu_readable(*hybrid_layer, h.order.slot[i])) request_cpu_routes_ += delta;
+      }
+    }
     if (delta && h.planned > 0 && !cpu_hot[i]) decode_cpu_cold_ += delta;
     h.heat[i] = add_routes(h.heat[i], delta);
     h.unsaved[i] = add_routes(h.unsaved[i], delta);
@@ -2191,6 +2213,12 @@ bool ExpertAddressSpace::request_boundary(int begin, cudaStream_t stream) {
         }
         pending_ = false;
       }
+      if (verbose_ && request_host_routes_)
+        std::fprintf(stderr, "flyx-cuda: decode expert weights: %llu cold routes, %llu CPU-readable gate/up routes, "
+                             "%llu host-resident bytes\n",
+                     (unsigned long long)request_host_routes_, (unsigned long long)request_cpu_routes_,
+                     (unsigned long long)request_host_bytes_);
+      request_host_bytes_ = request_cpu_routes_ = request_host_routes_ = 0;
     } catch (...) {
       failed_ = true;
       throw;
@@ -2879,25 +2907,15 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
   // there (at least one), against the same visit with all on device experts: gate/up with activation, then down.
   const int n = have_both ? std::clamp(int(std::lround(top_k * host_share)), 1, top_k) : top_k;
   constexpr int kMeasureReps = 9;
-  auto slot_host_bytes = [&](int slot) -> size_t {
-    size_t bytes = 0;
-    for (const auto& plane : planes_) {
-      if (plane.hot.empty() || !holds(layer->weights, plane.weight)) continue;
-      const size_t begin = size_t(slot) * plane.stride, end = begin + plane.stride;
-      for (size_t p = begin / granule_; p < plane.hot.size() && p * granule_ < end; ++p)
-        if (!plane.hot[p]) bytes += std::min(end, (p + 1) * granule_) - std::max(begin, p * granule_);
-    }
-    return bytes;
-  };
-  double host_bytes = 0;  // mean host-resident bytes per timed host route (payload + host-resident scale pages)
+  double host_route_bytes = 0;  // mean host-resident bytes per timed host route (payload and scales)
   if (!host.empty()) {
     size_t timed_routes = 0;
     for (int i = 2; i < kMeasureReps + 2; ++i)
       for (int p = 0; p < n; ++p) {
-        host_bytes += double(slot_host_bytes(host[(size_t(i) * n + p) % host.size()]));
+        host_route_bytes += double(host_bytes(layer->weights, host[(size_t(i) * n + p) % host.size()]));
         ++timed_routes;
       }
-    if (timed_routes) host_bytes /= double(timed_routes);
+    if (timed_routes) host_route_bytes /= double(timed_routes);
   }
   // A layer with expert biases never gathers: its copies have no room in gather_bytes, and its single-row gather is not
   // timed (select_gather keeps it off whatever another layer's timing finds).
@@ -3105,9 +3123,9 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
     };
     if (have_both) {
       const double none = direct_ms(0), some = direct_ms(n);
-      if (none > 0 && some > none && host_bytes > 0) {
-        read_ms_per_byte_ = (some - none) / (double(n) * host_bytes);
-        measured_host_bytes_ = host_bytes;
+      if (none > 0 && some > none && host_route_bytes > 0) {
+        read_ms_per_byte_ = (some - none) / (double(n) * host_route_bytes);
+        measured_host_bytes_ = host_route_bytes;
       }
       double g_none = -1, g_some = -1;
       if (can_gather) {
@@ -3124,9 +3142,11 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
       }
       if (verbose_) {
         std::fprintf(stderr, "flyx-cuda: decode reads host expert pages in place at %.1f GB/s (a one-row visit, %s "
-                             "and down, %d of its %d routes on host experts: %.1f us against %.1f us)\n",
+                             "and down, %d of its %d routes on host experts: %.1f us against %.1f us; "
+                             "%zu host slots, %.0f bytes per host route)\n",
                      read_ms_per_byte_ > 0 ? 1e-6 / read_ms_per_byte_ : 0.,
-                     layer->separate ? "gate, up" : "gate|up", n, top_k, 1e3 * some, 1e3 * none);
+                     layer->separate ? "gate, up" : "gate|up", n, top_k, 1e3 * some, 1e3 * none, host.size(),
+                     host_route_bytes);
         if (can_gather && g_none > 0 && g_some > 0)
           std::fprintf(stderr, "flyx-cuda: single-row gather %s: %.1f us against %.1f us at %d/%d host routes "
                                "(%.1f us against %.1f us all-device; save %.1f us/cold, overhead %.1f us)\n",

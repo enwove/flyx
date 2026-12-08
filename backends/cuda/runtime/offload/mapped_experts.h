@@ -282,6 +282,7 @@ private:
     std::vector<double> mix_prompt, mix_prior;
   };
   bool resident(std::pair<int, int> pair, size_t slot) const;
+  size_t host_bytes(std::pair<int, int> pair, size_t slot) const;
   bool cpu_readable(const MappedExpertPair& layer, size_t slot, bool whole_pair = false, int target = -1) const;
   // Every page of the slot's gate|up payload on the device.
   bool device_resident(const MappedExpertPair& layer, size_t slot) const;
@@ -355,6 +356,7 @@ private:
   size_t granule_ = 0, sessions_ = 0;
   uint64_t hits_ = 0, slots_ = 0, full_routes_ = 0;
   uint64_t decode_routes_ = 0, decode_cold_ = 0, decode_cpu_cold_ = 0;  // decode_counts
+  uint64_t request_host_bytes_ = 0, request_cpu_routes_ = 0, request_host_routes_ = 0;
   double redistribute_seconds_ = 0;               // switch_counts
   uint64_t redistributed_ = 0;
   std::atomic<bool> failed_{false};
