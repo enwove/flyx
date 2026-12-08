@@ -1613,6 +1613,10 @@ std::vector<float> round_logits(const std::filesystem::path& path, const std::st
 // The CPU path's ggml arithmetic against resident experts on the tiny models (8-bit inputs on NVFP4 and Q8_0): measured
 // 0.0047 on the BF16 trunk and 0.0004 on mixed weights (RTX 5070 Ti, AVX2 and AVX-512 the same bits).
 constexpr double kCpuKlBf16Trunk = 1e-2, kCpuKlMixed = 1e-3;
+// The same on the file whose every dense projection, sink and tap is Q8_0 (section 4b's): its 8-bit inputs put a
+// quantization boundary in every layer, which the last bits of a CPU expert sum can cross; measured 0.0327
+// (RTX PRO 6000), every row's top-1 the resident one.
+constexpr double kCpuKlQ8Proj = 5e-2;
 
 // Gate 2 on every row of a round: a fused round's producers, each writing what
 // the next GEMM reads, against the generic layers.  All of a four-row round's
@@ -6617,7 +6621,7 @@ double max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
 // the CPU path's placement keeping the adapted layers' experts on the GPU, fused or generic (Gate 2), drafted (Gate 4).
 void test_lora(const std::filesystem::path& dir, const TinySpec& base, const std::string& backend,
                const std::vector<int32_t>& prompt, const std::filesystem::path& bf16_gguf,
-               const std::filesystem::path& dspark) {
+               const std::filesystem::path& dspark, bool long_cases) {
   std::printf("Inkling-2 with an adapter as Tinker saves one (%s)\n", backend.c_str());
   TinySpec spec = base;
   spec.f32_linears = true;
@@ -6680,8 +6684,8 @@ void test_lora(const std::filesystem::path& dir, const TinySpec& base, const std
           std::string("Gate 4: cuda --lora DSpark sampled+penalties == plain ") + opts);
   }
   // Rounds of several sequences with the adapter (launch_batch): each sequence what it gets alone, one after the other
-  // (serial_batch_model: the shared rounds' kernels take no adapter).
-  {
+  // (serial_batch_model: the shared rounds' kernels take no adapter).  A long case.
+  if (long_cases) {
     StderrCapture log(dir / "lora_shared_rounds.log");
     {
       auto e = load_engine(bf16_gguf.string(), "cuda", {.prefill_chunk = 32, .verbose = 1, .lora = lora});
@@ -6848,7 +6852,7 @@ int main(int argc, char** argv) {
           "cpu_ref DFlash2 HF dir greedy == cpu_ref plain");
     check(same_tokens(fresh_gen(*ref_both, prompt, 24, false), ref_greedy),
           "cpu_ref DSpark + DFlash2 (--drafter all) greedy == cpu_ref plain");
-    test_lora(dir, spec, backend, prompt, bf16_gguf, dspark_bf16);
+    test_lora(dir, spec, backend, prompt, bf16_gguf, dspark_bf16, long_cases);
     // A MoE that routes each row to more experts than the CUDA kernels take (65 of 72; moe_route keeps 64): cpu_ref
     // runs it, and the CUDA load refuses it before allocating anything, saying why.
     {
@@ -8225,11 +8229,11 @@ int main(int argc, char** argv) {
         // expert placement: the group launch (and, without it, a launch a projection) against the generic layers (the
         // CPU path's own arithmetic against the resident logits by its KL).
         const std::string q8x = "moe_nvfp4_rounds=q8,moe_situ=exact,";
-        test_fused_rounds(path, "Q8_0 projections", prompt, 0, kCpuKlMixed, q8x, false);
-        test_fused_rounds(path, "Q8_0 projections, a launch each", prompt, 0, kCpuKlMixed, q8x + "attn_group=0,",
+        test_fused_rounds(path, "Q8_0 projections", prompt, 0, kCpuKlQ8Proj, q8x, false);
+        test_fused_rounds(path, "Q8_0 projections, a launch each", prompt, 0, kCpuKlQ8Proj, q8x + "attn_group=0,",
                           false);
         // (The weights asked of L2 ahead on every GPU of sm_90 or later, not only where the GPU's table says so.)
-        test_fused_rounds(path, "Q8_0 projections, asked ahead", prompt, 0, kCpuKlMixed, q8x + "ahead_blocks=8,",
+        test_fused_rounds(path, "Q8_0 projections, asked ahead", prompt, 0, kCpuKlQ8Proj, q8x + "ahead_blocks=8,",
                           false);
         // Every row of rounds of 1, 4, 8 and 16 rows (their drafts given: the generic layers' greedy tokens, all
         // accepted): the logits of the generic layers bit for bit, with the group launch, without it and without

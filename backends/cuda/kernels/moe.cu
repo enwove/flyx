@@ -2495,8 +2495,9 @@ int moe_expert_spread(const Launch& L, const ExpertMat& W) {
 }
 
 // The rows of a task of a packed expert GEMM's chunk of rc rows over W: the tensor cores' (moe_mma_rows: the prompt
-// kernel's 64 always; the 16-row kernel's unless the chunk takes whole experts), else every pair of an expert
-// (moe_expert_tasks), else the dp4a tile's four.  *mma: the tensor cores' rows, 0 on dp4a; *expert: whole experts.
+// kernel's 64 always; the rounds' bits' 16 or 32, MoeBlockOps::mma_rows, unless the chunk takes whole experts), else
+// every pair of an expert (moe_expert_tasks), else the dp4a tile's four.  *mma: the tensor cores' rows, 0 on dp4a;
+// *expert: whole experts.
 // *spread: the pairs from which a whole expert's tile takes kMoeExpertParts task slots (moe_expert_spread; 0: none).
 int moe_task_rows(const Launch& L, const ExpertMat& W, int rc, int K, int mma_rows, int* mma, bool* expert,
                   int* spread) {

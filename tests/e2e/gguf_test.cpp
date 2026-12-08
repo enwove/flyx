@@ -799,13 +799,49 @@ void gemma4_dense(const std::string& dir, const std::string& backend) {
   }
 }
 
+// Wide lookup rounds (backend option wide=1: 31, 47 and 63 given drafts, rows past FLYX_MAX_ROWS) with plain
+// decoding's own continuation as their drafts, every row accepted: whether they give its tokens (`rounds`: how many
+// ran).
+bool wide_lookup_tokens(Engine& plain, Engine& wide, const std::vector<int32_t>& prompt, int* rounds) {
+  std::vector<size_t> ks;
+  for (size_t k = 0; k < wide.lookup_widths().size(); ++k)
+    if (wide.lookup_widths()[k] >= FLYX_MAX_ROWS) ks.push_back(k);
+  *rounds = 0;
+  if (ks.empty()) return false;
+  const std::vector<int32_t> ref = tokens_of(plain, prompt, 200);
+  Session s(&wide);
+  std::string error;
+  if (!s.init(&error)) throw std::runtime_error(error);
+  generate_tokens(s, prompt, 1);  // the prompt and ref[0], the next round's anchor
+  size_t at = 1;                  // ref[at]: the token after the anchor
+  for (int i = 0;; ++i) {
+    const size_t k = ks[size_t(i) % ks.size()];
+    const int w = wide.lookup_widths()[k];
+    if (at + size_t(w) + 1 > ref.size()) break;
+    std::vector<int32_t> d(ref.begin() + std::ptrdiff_t(at), ref.begin() + std::ptrdiff_t(at) + w);
+    flyx_gen_params g{};
+    g.top_p = 1.f;
+    g.drafts = d.data();
+    g.n_drafts = w;
+    g.drafts_at = int32_t(prompt.size() + at);
+    flyx_round_result r{};
+    if (wide.api()->launch(wide.lookup_plan(k), s.seq(), &g) != 0 || wide.api()->read(s.seq(), &r) != 0) return false;
+    for (int t = 0; t < r.n_tokens; ++t)
+      if (at + size_t(t) >= ref.size() || r.tokens[t] != ref[at + size_t(t)]) return false;
+    at += size_t(r.n_tokens);
+    ++*rounds;
+  }
+  return *rounds > 0;
+}
+
 // Gemma 4 with experts beside every MLP (26B-A4B's layers, tiny_gemma4_moe.gguf): transformers' tokens on float32
 // weights, from the GGUF file and from transformers' layout through python/convert (tiny_gemma4_moe_f32.flyx: its MoE
 // rules, models/gemma4's .flyx names of the experts), and its tokens teacher forced in passes of 64 rows (bf16 tensor
 // cores) and on Q8_0 weights (half-precision inputs).  A row's experts are the router's two best of eight: of the
 // hundreds of choices a case makes some nearly tie, and the rounding of an input moves an expert there, which can move
 // a token.  Prompt lookup's rounds and the unfused kernels give plain decoding's tokens; the float64 backend's,
-// teacher forced, at 8-bit inputs.
+// teacher forced, at 8-bit inputs.  On CUDA, wide lookup rounds (wide=1: the generic MoE layer on every row, the MLP
+// beside the experts included) give plain decoding's tokens, on the Q8_0 file and the float32 one.
 void gemma4_moe(const std::string& dir, const std::string& backend) {
   const std::string moe = dir + "/tiny_gemma4_moe.gguf", moe32 = dir + "/tiny_gemma4_moe_f32.gguf";
   std::ifstream fm(dir + "/golden_gemma4_moe.json"), fm32(dir + "/golden_gemma4_moe_f32.json");
@@ -840,6 +876,18 @@ void gemma4_moe(const std::string& dir, const std::string& backend) {
     const int agree = forced_agreement(*q8_exact, p, want);
     check(agree + 2 >= int(want.size()), "tiny gemma4_moe: transformers' tokens teacher forced, at " +
                                          std::to_string(agree) + " of " + std::to_string(want.size()));
+  }
+  if (backend != "cpu_ref") {
+    const auto p = gm.at("cases")[0].at("prompt").get<std::vector<int32_t>>();
+    for (const std::string& file : {moe, moe32}) {
+      auto plain = engine(file, backend);
+      auto wide = engine(file, backend, {.speculative = true, .drafter = "none", .options = "wide=1", .lookup = true});
+      int rounds = 0;
+      const bool same = wide_lookup_tokens(*plain, *wide, p, &rounds);
+      check(same, "tiny gemma4 MoE (" + std::filesystem::path(file).filename().string() +
+                      "): wide lookup rounds of 31 to 63 drafts give plain decoding's tokens (" +
+                      std::to_string(rounds) + " rounds)");
+    }
   }
   auto m_plain = engine(moe, backend);
   auto m_lookup = engine(moe, backend, {.speculative = true, .drafter = "none", .lookup = true});

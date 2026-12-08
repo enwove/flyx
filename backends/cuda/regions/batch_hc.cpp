@@ -123,7 +123,7 @@ void attn_seqs(const Pass& ps, const AttnBlock& a, bool fused) {
       own.st = st;
       s->stage_before(kb, 0, q.rows, st);
       attention(qb, kb.staged(), nh, nkv, hd, q.rows, true, 0, 1.f / std::sqrt(float(hd)), s->P, gate, v.ld_proj, out,
-                w, s->own.part, kRoundSplits, own);
+                w, s->own.part, round_splits(hd, nkv), own);  // a row's splits its round alone's
     }
   });
 }

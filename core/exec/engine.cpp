@@ -229,6 +229,12 @@ std::string nvfp4_adjustment(const interfaces::Model& m) {
   return subject + " weights quantized to NVFP4 (4-bit) to save VRAM";
 }
 
+// The rows a round of several sequences takes in all on the model the backend opened (flyx_backend_api::batch_rows),
+// FLYX_MAX_ROWS where it says nothing.
+int backend_batch_rows(const flyx_backend_api* api, flyx_bmodel* bm) {
+  return api->batch_rows ? std::clamp(int(api->batch_rows(bm)), FLYX_MAX_ROWS, FLYX_MAX_WIDE_ROWS) : FLYX_MAX_ROWS;
+}
+
 }  // namespace
 
 bool recommended_drafters(const nlohmann::json& d, std::vector<std::string>* out) {
@@ -1788,6 +1794,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     host_pageable_budget_ = 0;
   };
   if (api_) close_attempt();
+  batch_rows_ = FLYX_MAX_ROWS;  // until a load's open says (both load paths ask the backend once it is open)
   borrow_.tainted = false;
   borrow_.isolated_reason.clear();
   borrow_.isolated.store(false, std::memory_order_release);
@@ -6149,8 +6156,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     if (opt_.verbose) log::info("flyx: the record of plain decoding's load holds at this open (%s)", why.c_str());
   }
   wanted_ctx_ = asked_ctx;
-  batch_rows_ = api_->batch_rows ? std::clamp(int(api_->batch_rows(bm_)), FLYX_MAX_ROWS, FLYX_MAX_WIDE_ROWS)
-                                 : FLYX_MAX_ROWS;
+  batch_rows_ = backend_batch_rows(api_, bm_);
   if (budget_.layout.device_positions < opt_.max_ctx ||
       (budget_.layout.copy_host > 0 && full_session_.size.copies > 0)) {
     measure_link_rate();
@@ -9742,6 +9748,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   budget_.host_budget = host_ledger_.budget();
   budget_.host_pageable_budget = host_pageable_budget_;
   wanted_ctx_ = opt_.max_ctx;
+  batch_rows_ = backend_batch_rows(api_, bm_);
   loaded_open_ = build_open_opts(out.winner.gpu_layers, out.winner.gpu_experts_per_layer, opt_.max_ctx);
   loaded_open_text_ = clean_backend_opts;
   loaded_open_.options = nullptr;
