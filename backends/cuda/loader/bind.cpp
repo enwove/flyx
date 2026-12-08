@@ -2551,7 +2551,8 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
       case FLYX_BLOCK_MTP: keep(b.mtp.embed); keep(b.mtp.head); break;
       case FLYX_BLOCK_DFLASH2: keep(b.dflash2.embed); keep(b.dflash2.head); break;
       case FLYX_BLOCK_DSPINE: keep(b.dspine.embed); keep(b.dspine.head); break;
-      case FLYX_BLOCK_DSPARK: keep(b.dspark.embed); keep(b.dspark.head); break;
+      // DSpark's token gather can read the embedding's stable pinned alias.
+      case FLYX_BLOCK_DSPARK: keep(b.dspark.head); break;
       case FLYX_BLOCK_EAGLE4: keep(b.eagle4.embed); break;
       case FLYX_BLOCK_KV_SHARED_MTP: keep(b.kv_shared_mtp.embed); keep(b.kv_shared_mtp.head);
         keep(b.kv_shared_mtp.target_head); break;
@@ -2720,8 +2721,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
         if (b.embed.scale > 0.f) e.scale = b.embed.scale;
         expect(e.scale == 1.f || !e.has_norm, "an embedding scaled and normed");
         const uint64_t pinned_before = m->pinned_bytes;
-        // A direct drafter reference keeps its embedding on the device in
-        // the movable layout. Its allowed placement still has to be exact.
+        // Host placement installs a directly readable pinned alias for row gathers.
         if (!host_embed) place_token_table(layers, d, b.embed.table, e, "the embedding", movable_weights);
         put_block(m, i, std::move(e));
         if (host_embed)

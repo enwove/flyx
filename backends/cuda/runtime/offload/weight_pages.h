@@ -65,7 +65,8 @@ class WeightPages {
 
   static void move(std::span<const Change> changes, std::span<WeightPages* const> pool, cudaStream_t stream,
                    WeightPageTiming (&out)[2][FLYX_WEIGHT_KINDS],
-                   const std::function<void()>& publish, bool* restore_failed);
+                   const std::function<void()>& publish, bool* restore_failed,
+                   const std::function<void()>& prepare = {});
   static void report(flyx_bmodel* model, const WeightPageTiming (&timing)[2][FLYX_WEIGHT_KINDS],
                      flyx_layer_residency_cost& cost);
 

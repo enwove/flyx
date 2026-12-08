@@ -203,8 +203,10 @@ size_t WeightPages::exchange_slots(size_t a, size_t b, size_t bytes, uint8_t* de
     return *std::prev(std::upper_bound(chunks_.begin(), chunks_.end(), offset,
                                        [](size_t at, const Chunk& chunk) { return at < chunk.offset; }));
   };
+  bool queued = false;
   auto copy = [&](void* dest, const void* src, size_t n) {
     CK(cudaMemcpyAsync(dest, src, n, cudaMemcpyDefault, stream));
+    queued = true;
   };
   struct HostSwap { size_t x, y, bytes; };
   std::vector<HostSwap> cached;
@@ -250,7 +252,7 @@ size_t WeightPages::exchange_slots(size_t a, size_t b, size_t bytes, uint8_t* de
     }
     offset += n;
   }
-  CK(cudaStreamSynchronize(stream));
+  if (queued) CK(cudaStreamSynchronize(stream));
   for (const auto& swap : cached) {
     auto* x = host_data() + swap.x;
     auto* y = host_data() + swap.y;
@@ -369,7 +371,7 @@ void WeightPages::measure(cudaStream_t stream, WeightPageTiming* to_device, Weig
 
 void WeightPages::move(std::span<const Change> changes, std::span<WeightPages* const> pool, cudaStream_t stream,
                        WeightPageTiming (&out)[2][FLYX_WEIGHT_KINDS], const std::function<void()>& publish,
-                       bool* restore_failed) {
+                       bool* restore_failed, const std::function<void()>& prepare) {
   const auto wall_start = Clock::now();
   const auto& api = driver();
   int device = 0;
@@ -464,6 +466,7 @@ void WeightPages::move(std::span<const Change> changes, std::span<WeightPages* c
       page.fresh = create(page.chunk->bytes, false, device);
       page.timing->create += elapsed(start);
     }
+    if (prepare) prepare();
     for (auto& change : host_changes) {
       auto start = Clock::now();
       check(api.unmap(change.old_slot.address(), granule), "reclaiming a pinned slot");

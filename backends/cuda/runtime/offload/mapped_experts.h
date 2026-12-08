@@ -312,9 +312,13 @@ private:
   void move_refused(const PageMoveRefused& e);
   unsigned refused_moves_ = 0, moves_wait_ = 0;
   void rank_experts(bool upload);
+  struct SlotSwap { std::pair<int, int> weights; int a, b; };
+  struct SwapTraffic { size_t host = 0, device_to_host = 0; };
+  void exchange_paged_slots(const SlotSwap& swap, uint8_t* host_scratch, SwapTraffic& traffic);
   // ColdPrompt's swaps: in each layer, the experts in slots whose pages are all on the device for higher scoring ones
-  // in slots that are not, the swaps `rows` rows repay; the bytes swapped.
-  size_t exchange_experts(double rows);
+  // in slots that are not, the swaps `rows` rows repay; the bytes swapped. A restore scores the destination
+  // layout but exchanges the current slots, leaving the table unpublished until the restore commits.
+  size_t exchange_experts(double rows, std::vector<SlotSwap>* restoring = nullptr);
   void schedule_paged_adapt(double rows);
   // At a sole request's prompt end: the scores, the mixture of its prompt's routes and the prior (h.heat) by the
   // weight its prompt's length was fitted to (the session's on `stream` where it has fitted one, else this machine's);

@@ -550,6 +550,18 @@ void LayerRing::place_bands(flyx_bmodel* m) {
   }
 }
 
+std::array<uint8_t*, 2> LayerRing::Buffers::allocate(const std::array<size_t, 2>& capacity) {
+  std::array<uint8_t*, 2> pointers{};
+  for (size_t i = 0; i < capacity.size(); ++i) {
+    if (!capacity[i]) continue;
+    // Like the prefill and K/V pools, these temporary slots use small VMM
+    // pieces, whose WDDM device-placement reserve is lower than cudaMalloc's.
+    pointers[i] = static_cast<uint8_t*>(device_pieces(capacity[i], &pieces[i]));
+    if (!pointers[i]) throw OutOfDeviceMemory("movable layer staging requires device VMM pieces");
+  }
+  return pointers;
+}
+
 LayerRing::Move LayerRing::prepare_move(flyx_bmodel* m, std::span<const WeightLayer> layers,
                                         std::span<const flyx_layer_residency> target) {
   Move move;
@@ -587,10 +599,9 @@ LayerRing::Move LayerRing::prepare_move(flyx_bmodel* m, std::span<const WeightLa
   }
   if (move.changes.empty()) return move;
   if (move.capacities != capacities && next_slot) {
+    move.buffers = std::make_unique<Buffers>();
     move.ring = std::make_unique<StagingRing<2>>();
-    for (size_t slot = 0; slot < move.capacities.size(); ++slot)
-      if (move.capacities[slot]) move.buffers[slot].reset(static_cast<uint8_t*>(device_malloc(move.capacities[slot])));
-    move.ring->allocate(m, move.capacities, false, nullptr, {move.buffers[0].get(), move.buffers[1].get()});
+    move.ring->allocate(m, move.capacities, false, nullptr, move.buffers->allocate(move.capacities));
   }
   return move;
 }
@@ -611,9 +622,11 @@ void LayerRing::publish_move(flyx_bmodel* m, Move& move) noexcept {
   if (move.changes.empty()) return;
   finish_samples();
   if (move.capacities != capacities) {
+    const size_t old_bytes = buffers_ ? buffers_->bytes() : 0;
+    const size_t new_bytes = move.buffers ? move.buffers->bytes() : 0;
     ring_.swap(move.ring);
     buffers_.swap(move.buffers);
-    m->bytes = m->bytes - capacities[0] - capacities[1] + move.capacities[0] + move.capacities[1];
+    m->bytes = m->bytes - old_bytes + new_bytes;
     capacities = move.capacities;
   }
   for (const auto& page : move.pages) {
@@ -653,12 +666,13 @@ void LayerRing::allocate(flyx_bmodel* m) {
   if (!weight_layers_.empty()) place_bands(m);
   if (!capacities[0] && !capacities[1]) return;
   ring_ = std::make_unique<StagingRing<2>>();
+  std::array<uint8_t*, 2> pointers{};
   if (!weight_layers_.empty()) {
-    for (size_t i = 0; i < capacities.size(); ++i)
-      if (capacities[i]) buffers_[i].reset(static_cast<uint8_t*>(device_malloc(capacities[i])));
-    m->bytes = size_add(m->bytes, size_add(capacities[0], capacities[1]));
+    buffers_ = std::make_unique<Buffers>();
+    pointers = buffers_->allocate(capacities);
+    m->bytes = size_add(m->bytes, buffers_->bytes());
   }
-  ring_->allocate(m, capacities, bounce_, nullptr, {buffers_[0].get(), buffers_[1].get()});
+  ring_->allocate(m, capacities, bounce_, nullptr, pointers);
   const size_t ring_bytes = size_add(capacities[0], capacities[1]);
   for (auto& image : images) {
     if (!image.host || image.host_read) continue;
