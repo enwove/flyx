@@ -369,7 +369,6 @@ void bench_roundexp(int argc, char** argv) {
   };
 
   // The filler's cycles for its microseconds: the clock's rate from two lengths.
-  double filler_ms = 0;
   if (filler_us > 0) {
     cycles = 100000;
     cudaGraphExec_t e1 = capture(0);
