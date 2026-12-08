@@ -943,6 +943,7 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
       sc.work_input.placement.copy_chunks = input_ptr->copy_chunks;
       sc.work_input.placement.copy_ring_slots = input_ptr->copy_ring_slots;
       sc.work_input.placement.copy_staged_ahead = input_ptr->copy_staged_ahead;
+      sc.work_input.placement.kv_full_precision_rows = input_ptr->kv_full_precision_rows;
       sc.work_input.placement.refine_fetch_per_row = -1.0;
       sc.work_input.placement.refine_transfers_per_pass = 1;
       // Scenario B refinement fetch resolution (measured mean or bound):
@@ -962,7 +963,9 @@ PricedTime PassPricer::passes_time(const OffloadPlan& plan, std::span<const Pass
         }
         const double bound_pr =
             refine_selected_per_row(span_end, input_ptr->refine_selection);
-        if (bound_pr > 0.0 && shape.rows > 0) {
+        if (span_end <= std::max(0, input_ptr->kv_full_precision_rows)) {
+          sc.work_input.placement.refine_fetch_per_row = 0.0;
+        } else if (bound_pr > 0.0 && shape.rows > 0) {
           const RefineFetch rf = rfetch_.fetch(l, shape.rows, bound_pr);
           if (rf.fetched_per_row >= 0.0) {
             sc.work_input.placement.refine_fetch_per_row = rf.fetched_per_row;

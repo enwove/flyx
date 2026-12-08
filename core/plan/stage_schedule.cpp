@@ -154,18 +154,8 @@ std::optional<double> price_transfer_stage(const interfaces::WorkStage& stage, c
           return std::nullopt;
         }
         if (transfer_bound_out) *transfer_bound_out = tb;
+        // DMA series measure the complete transfer, including its startup.
         ms += tb.ms;
-        if (stage.needs_copy_start) {
-          if (!is_measured_fixed_cost(speed.copy_start_ms)) {
-            if (fail) {
-              *fail = "unmeasured scope: fixed cost copy_start_ms, stage=" + stage.stage_id +
-                      ", layer=" + std::to_string(layer) + ", phase=" + phase_name(phase);
-            }
-            return std::nullopt;
-          }
-          ms += speed.copy_start_ms.value;
-          if (transfer_bound_out) transfer_bound_out->noise_ms += std::max(0.0, speed.copy_start_ms.spread_ms);
-        }
       }
       break;
     }
@@ -243,7 +233,7 @@ std::optional<double> price_transfer_stage(const interfaces::WorkStage& stage, c
 }
 
 // Measured transfer bus floor for a single transfer stage (without failing when
-// fixed copy_start_ms or sync_ms are unmeasured).
+// a fixed synchronization cost is unmeasured).
 double transfer_bus_floor_ms(const interfaces::WorkStage& stage, const SpeedTable& speed,
                              const std::vector<LogicalMeasurementSeries>& series_index,
                              const TimeSource* time_source) {
@@ -275,9 +265,6 @@ double transfer_bus_floor_ms(const interfaces::WorkStage& stage, const SpeedTabl
         double tms = 0;
         if (!lookup_floor(stage.device, mem_class, &tms)) return 0.0;
         floor += tms;
-        if (stage.needs_copy_start && is_measured_fixed_cost(speed.copy_start_ms)) {
-          floor += speed.copy_start_ms.value;
-        }
       }
       break;
     }
