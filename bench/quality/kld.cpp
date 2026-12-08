@@ -9,6 +9,7 @@
 //       [--ctx N]               context length (default: auto)
 //       [--prefill-chunk N]     prefill chunk size (default: auto)
 //       [--prefill-sub-rows N]  compare both explicit CUDA orders at each --start depth, without --save or --ref
+//       [--prefill-ref-width N] the pass_by_pass reference arm's pass rows (default: the width, at most 16384); the load takes it
 //       [--workspace-csv FILE]  quote every width through --ctx in the layer-major comparison
 //       [--mmproj FILE]         multimodal vision projector GGUF
 //       [--lora DIR]            a LoRA adapter as Hugging Face PEFT saves it (EngineOptions::lora_file)
@@ -70,7 +71,7 @@ double percentile(std::vector<double> v, double q) {
 
 // Run both orders on the same open model, so each expert and dense layer keeps the same placement.
 int compare_prefill(Engine& e, const std::vector<std::string>& texts, const std::vector<int>& depths, int width,
-                    int sub_rows, int ctx, int tokens, const std::string& workspace_csv) {
+                    int sub_rows, int ref_width, int ctx, int tokens, const std::string& workspace_csv) {
   const auto* api = e.api();
   if (!api->prefill_workspace || !api->opened_placement)
     throw std::runtime_error("backend cannot quote explicit prefill workspace or report placement");
@@ -105,7 +106,7 @@ int compare_prefill(Engine& e, const std::vector<std::string>& texts, const std:
   auto layer = lower();
   // The CUDA per-launch cap (16,384 rows) bounds a sub-pass and a pass_by_pass pass, not a layer_by_layer pass, which
   // may be as wide as the context: the reference arm takes the widest pass_by_pass pass there is, the same bits.
-  const int pass_width = std::min(width, 16384);
+  const int pass_width = ref_width > 0 ? ref_width : std::min(width, 16384);
   prog.order = FLYX_PROGRAM_ORDER_PASS_BY_PASS;
   prog.sub_rows = 0;
   prog.max_rows = pass_width;
@@ -180,10 +181,10 @@ int compare_prefill(Engine& e, const std::vector<std::string>& texts, const std:
         }
         total_kl += std::max(0., kl);
       }
-      std::printf("prefill_compare text=%s depth=%d width=%d sub_rows=%d pass_by_pass_ms=%.3f layer_by_layer_ms=%.3f "
+      std::printf("prefill_compare text=%s depth=%d width=%d sub_rows=%d pass_by_pass_width=%d pass_by_pass_ms=%.3f layer_by_layer_ms=%.3f "
                   "kl_mean=%.17g max_logit_diff=%.17g exact_logits=%d/%d greedy_tokens=%d/%d "
                   "pass_by_pass_start_epoch_ms=%lld layer_by_layer_start_epoch_ms=%lld\n",
-                  path.c_str(), depth, width, sub_rows, base.ms, candidate.ms, total_kl / tokens, max_logit_diff,
+                  path.c_str(), depth, width, sub_rows, pass_width, base.ms, candidate.ms, total_kl / tokens, max_logit_diff,
                   exact, tokens, same_tokens, tokens, static_cast<long long>(base.start_epoch_ms),
                   static_cast<long long>(candidate.start_epoch_ms));
       for (const auto* result : {&base, &candidate}) {
@@ -225,7 +226,7 @@ int main(int argc, char** argv) {
   std::string save, ref, activations, backend_options, kv, kv_method;
   std::string mmproj, lora, vision_device, vision_quant, prompt_text = "Describe this image in detail.";
   double kv_ram = -1;
-  int tokens = 1024, start = 32, ctx = 0, prefill_chunk = 0, sub_rows = 0;
+  int tokens = 1024, start = 32, ctx = 0, prefill_chunk = 0, sub_rows = 0, ref_width = 0;
   std::vector<int> depths;
   std::string workspace_csv;
   bool enable_thinking = true;
@@ -255,6 +256,7 @@ int main(int argc, char** argv) {
     else if (k == "--ctx") ctx = std::atoi(v.c_str());
     else if (k == "--prefill-chunk") prefill_chunk = std::atoi(v.c_str());
     else if (k == "--prefill-sub-rows") sub_rows = std::atoi(v.c_str());
+    else if (k == "--prefill-ref-width") ref_width = std::atoi(v.c_str());
     else if (k == "--workspace-csv") workspace_csv = v;
     else if (k == "--save") save = v;
     else if (k == "--ref") ref = v;
@@ -288,7 +290,8 @@ int main(int argc, char** argv) {
   o.max_ctx = ctx > 0 ? ctx : (!images.empty() ? std::max(2048, tokens + 1024) : start + tokens + 64);
   o.ctx_given = true;
   // A prefill comparison loads at a pass the backend takes whole; the layer_by_layer arm lowers its own wider one.
-  if (prefill_chunk > 0) o.prefill_chunk = sub_rows != 0 ? std::min(prefill_chunk, 16384) : prefill_chunk;
+  if (prefill_chunk > 0)
+    o.prefill_chunk = sub_rows != 0 ? (ref_width > 0 ? ref_width : std::min(prefill_chunk, 16384)) : prefill_chunk;
   o.activations = activations;
   if (!kv.empty()) o.kv = kv == "fp8" ? FLYX_KV_FP8 : FLYX_KV_16;
   if (!kv_method.empty()) o.kv_method = kv_method;
@@ -310,7 +313,7 @@ int main(int argc, char** argv) {
     std::printf("load_ms=%.3f\n",
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - load_begin).count());
     try {
-      return compare_prefill(e, texts, depths, prefill_chunk, sub_rows, ctx, tokens, workspace_csv);
+      return compare_prefill(e, texts, depths, prefill_chunk, sub_rows, ref_width, ctx, tokens, workspace_csv);
     } catch (const std::exception& ex) {
       std::fprintf(stderr, "kld: %s\n", ex.what());
       return 1;
