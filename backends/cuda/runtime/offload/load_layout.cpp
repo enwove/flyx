@@ -578,7 +578,8 @@ static LoadLayout make_plan(const flyx_model_desc& d, const BackendOptions& o) {
         plan.layer_max_stride[size_t(w)] = std::max(plan.layer_max_stride[size_t(w)], max_stride);
     const bool can_move = plan.movable_experts[first(f)];
     const bool has_cold = plan.hot[first(f)] < f.n_experts;
-    const bool can_lend_full = (movable || o.expert_adapt) && requested[size_t(first(f))] >= 0 && own(f) && mapped &&
+    const bool can_lend_full = exact && mapped && (movable || o.expert_adapt) &&
+        requested[size_t(first(f))] >= 0 && own(f) &&
         std::any_of(bounds.begin(), bounds.end(), [](const auto& b) {
           return b.layout.payload_bytes() >= vmm_granularity();
         });
