@@ -2207,13 +2207,16 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
     ev.move_back_ms = mc.move.move_back_ms;
     ev.lower_bound_ms = mc.move_total_ms;
 
-    if (scratch.own_row_limit > 0 && mc.plan.own_row_buffers && mc.plan.rows_per_pass > scratch.own_row_limit &&
+    const PlanTrafficOverlay* quote =
+        prices.has_overlays ? &prices.overlays[size_t(mc.canonical_index)] : nullptr;
+    if (scratch.own_row_room_bytes && mc.plan.own_row_buffers && quote &&
+        quote->workspace_bytes > *scratch.own_row_room_bytes &&
         !std::any_of(mc.plan.moves_before.steps.begin(), mc.plan.moves_before.steps.end(), [](const MoveStep& st) {
           return st.action == MoveStep::Action::drop_experts || st.action == MoveStep::Action::bring_in_experts ||
                  st.action == MoveStep::Action::drop_dense_layer || st.action == MoveStep::Action::bring_in_dense_layer;
         })) {
-      ev.missing = "own row buffers of " + std::to_string(mc.plan.rows_per_pass) +
-                   " rows do not fit the device room now (" + std::to_string(scratch.own_row_limit) + " rows at most)";
+      ev.missing = "own row buffers do not fit the device room now (" + std::to_string(quote->workspace_bytes) +
+                   " bytes needed, " + std::to_string(*scratch.own_row_room_bytes) + " bytes available)";
       scratch.evaluated.push_back(ev);
       continue;
     }

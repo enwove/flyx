@@ -7415,26 +7415,18 @@ exec::PlanPricesManager::PickUnitResult Engine::pick_step4_unit_plan(const plan:
     prefill_split = *split_input;
     prefill_split.isolate_last_pass = pass_layers;
   }
-  // A plan with its own row buffers allocates them when it runs. The room it was quoted against was read at the load
-  // (or the last move); the machine has moved since (decode swaps experts in, a session grows), so the widest such
-  // plan is bounded by the room now, read live: past it a plan is infeasible, not a request that fails in the backend.
-  scratch.own_row_limit = 0;
+  // The temporary buffers coexist with the session and the shared workspace. Read the allocator's room now.
+  scratch.own_row_room_bytes.reset();
   if (split_input && new_planner_.has_device_budget) {
-    const auto live = new_planner_live_available(true);
-    if (live && live->free_vram_known) {
-      int lo = 0, hi = std::max(prefill_chunk_, opt_.max_ctx);
-      while (lo < hi) {
-        const int mid = lo + (hi - lo + 1) / 2;
-        if (borrow_workspace_at(mid) <= live->free_vram) {
-          lo = mid;
-        } else {
-          hi = mid - 1;
-        }
-      }
-      scratch.own_row_limit = std::max(1, lo);
+    if (flyx_memory_info live{}; api_ && api_->memory && api_->memory(bm_, &live) == 0 && live.total > 0) {
+      const uint64_t reserve = plan::effective_device_reserve(live.total, os::gpu_memory_paged(), opt_.vram_reserve,
+                                                             live.reserve_floor);
+      scratch.own_row_room_bytes = live.free - std::min(live.free, reserve);
     }
   }
-  const auto res = split_input ? step4_prices_mgr_->lookup_unit(key, prefill_split, scratch, session_kv)
+  const auto* loans = step4_loan_facts_ && generations() <= 1 ? &*step4_loan_facts_ : nullptr;
+  const auto res = split_input ? step4_prices_mgr_->lookup_unit(key, prefill_split, scratch, session_kv, loans,
+                                                                &new_planner_.active.placement)
                                : step4_prices_mgr_->lookup_unit(key, scratch, decode_round, plain_decode_graph, session_kv);
   const bool trace_on = step4_plan_trace_ && step4_plan_trace_->enabled();
   if (res.picked.no_plan != plan::NoPlanReason::none) {
@@ -7564,6 +7556,7 @@ void Engine::step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult
     }
     step4_plan_trace_->write_lookup(*res.prices, key, effective_split, picked, trace, res.lookup_ns / 1000.0, session_kv);
   } else {
+    rec.generated_layouts = scratch.generated_layouts;
     step4_plan_trace_->write_lookup(*res.prices, key, effective_split, res.picked, scratch, res.lookup_ns / 1000.0, session_kv);
   }
   rec.set_work(key, session_kv);
@@ -11706,6 +11699,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   }
   step4_sink_ = std::make_unique<exec::LiveMeasurementSink>();
   step4_layout_facts_.reset();
+  step4_loan_facts_.reset();
   step4_runtime_dtypes_ = req.dtypes;
   step4_captured_graphs_.clear();
 
@@ -11742,6 +11736,11 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     QuotedPlanSet qset;
     std::vector<int> legal_probe_widths;
     const auto live_abilities = exec::query_backend_abilities(api_, bm_);
+    const bool rank_request_loans = new_planner_.exact_load && opt_.gpu_experts < 0 && live_abilities &&
+                                    live_abilities->move_experts_at_runtime && live_abilities->per_layer_expert_counts &&
+                                    !model_->pass_layers().enabled() && !last_decode_facts.memory.layers.empty() &&
+                                    last_decode_facts.memory.layers.size() == new_planner_.layer_residency.size() &&
+                                    new_planner_.layer_residency.size() == new_planner_.layer_meta.size();
     const bool backend_ladder_only = live_abilities && !live_abilities->kernel_widths.empty();
     const int max_backend_rows = live_abilities && live_abilities->max_prefill_rows > 0
                                      ? live_abilities->max_prefill_rows : backend_max_prefill_rows();
@@ -11816,7 +11815,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         qgrid.legal_widths.erase(std::unique(qgrid.legal_widths.begin(), qgrid.legal_widths.end()),
                                  qgrid.legal_widths.end());
       }
-      if (max_experts > 0 && qgrid.r0_experts > 0 && opt_.gpu_experts < 0) {
+      if (!rank_request_loans && max_experts > 0 && qgrid.r0_experts > 0 && opt_.gpu_experts < 0) {
         qgrid.expert_grid = {0, qgrid.r0_experts / 4, qgrid.r0_experts / 2, (3 * qgrid.r0_experts) / 4,
                              qgrid.r0_experts};
       } else {
@@ -12511,6 +12510,22 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     fused_dom.plain_mode = false;
 
     const auto buf_slots = new_planner_.table ? new_planner_.table->weight_buffer_slots() : req.buffer_count;
+    if (rank_request_loans) {
+      auto& facts = step4_loan_facts_.emplace();
+      facts.abilities = *live_abilities;
+      facts.memory.layers = last_decode_facts.memory.layers;
+      facts.memory.shared_row_buffers = runtime_baked.shared_row_buffers;
+      facts.speed_table = new_planner_speed_;
+      facts.forced_width = opt_.prefill_chunk;
+      for (size_t l = 0; l < facts.memory.layers.size(); ++l)
+        facts.memory.layers[l].experts_movable = !new_planner_layer_experts_fixed(l);
+      const auto order = new_planner_.active.placement.order;
+      for (const int w : scopes.rows) {
+        if (w <= facts.memory.shared_row_buffers || w > engine_max_rows) continue;
+        if (const auto ws = exec::query_prefill_workspace(api_, bm_, w, order))
+          facts.memory.workspaces.push_back({w, order, ws->workspace_bytes});
+      }
+    }
     if (live_abilities && model_layer_offset && max_experts == 0 && step4_plan_trace_) {
       const auto shared = exec::query_prefill_workspace(api_, bm_, runtime_baked.shared_row_buffers,
                                                         interfaces::PrefillOrder::pass_by_pass);

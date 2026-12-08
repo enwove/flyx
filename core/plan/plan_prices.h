@@ -404,10 +404,8 @@ struct PickScratch {
   PassPricerScratch pricing;
   std::vector<JoinStats> winner_joins;
 
-  // Set by the caller before a pick: the widest plan with its own row buffers and no residency move that the device
-  // room holds now (0: no limit). Such a plan allocates its buffers when it runs, so a room the machine no longer has
-  // makes it infeasible, not a failed request; a plan that moves residency is admitted by its own move.
-  int own_row_limit = 0;
+  // Live device bytes after reserve and the already-open session. Row allocations use their full quoted bytes.
+  std::optional<uint64_t> own_row_room_bytes;
 
   int steps_taken = 0;
   int op_count = 0;

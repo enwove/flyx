@@ -5,6 +5,7 @@
 #include <chrono>
 
 #include "core/os/os.h"
+#include "core/plan/offload_planner.h"
 
 namespace flyx::exec {
 
@@ -351,7 +352,9 @@ std::shared_ptr<const plan::PlanPrices> PlanPricesManager::current_prices(plan::
 
 PlanPricesManager::PickUnitResult PlanPricesManager::lookup_unit(const plan::WorkKey& key,
                                                                  const plan::SplitInput& split_input,
-                                                                 plan::PickScratch& scratch, plan::SessionKvState session_kv) const noexcept {
+                                                                 plan::PickScratch& scratch, plan::SessionKvState session_kv,
+                                                                 const plan::PlanFacts* loan_facts,
+                                                                 const plan::OffloadPlan* opened) const {
   const auto t0 = std::chrono::steady_clock::now();
   PickUnitResult out;
   out.snapshot = snapshot_.load(std::memory_order_acquire);
@@ -361,7 +364,33 @@ PlanPricesManager::PickUnitResult PlanPricesManager::lookup_unit(const plan::Wor
   if (!out.prices || !out.prices->valid) {
     out.picked = plan::PickedPlan{nullptr, plan::NoPlanReason::no_table};
   } else {
+    const size_t load_candidates = out.prices->candidates.size();
+    scratch.generated_layouts.clear();
+    if (loan_facts && opened && scratch.own_row_room_bytes) {
+      auto prices = plan::build_request_prefill_prices(*out.prices, *loan_facts, *opened, *scratch.own_row_room_bytes,
+                                                     key, split_input, session_kv);
+      if (prices) {
+        out.request_prices = std::make_shared<plan::PlanPrices>(std::move(*prices));
+        out.prices = out.request_prices.get();
+      }
+    }
     out.picked = plan::pick_offload_plan(*out.prices, key, split_input, scratch, session_kv);
+    if (out.request_prices && out.prices->domain.collect_trace) {
+      for (const auto& ev : scratch.evaluated) {
+        if (!ev.plan || ev.candidate_index < 0 || size_t(ev.candidate_index) < load_candidates) continue;
+        auto& layout = scratch.generated_layouts.emplace_back();
+        layout.width = ev.plan->rows_per_pass;
+        layout.order = ev.plan->order;
+        layout.resident_dense_layers = plan::plan_dense_layer_count(*ev.plan);
+        for (const auto& layer : ev.plan->layers) layout.resident_experts_total += layer.resident_experts;
+        layout.total_ms = ev.total_ms;
+        layout.move_out_ms = ev.move_out_ms;
+        layout.pass_ms = ev.pass_ms;
+        layout.move_back_ms = ev.move_back_ms;
+        layout.priced_ok = ev.ok;
+        layout.missing = ev.missing;
+      }
+    }
   }
   const auto t1 = std::chrono::steady_clock::now();
   out.lookup_ns = std::chrono::duration<double, std::nano>(t1 - t0).count();
@@ -374,6 +403,7 @@ PlanPricesManager::PickUnitResult PlanPricesManager::lookup_unit(const plan::Wor
                                                                  bool decode_round,
                                                                  bool plain_decode_graph, plan::SessionKvState session_kv) const noexcept {
   const auto t0 = std::chrono::steady_clock::now();
+  scratch.generated_layouts.clear();
   PickUnitResult out;
   out.snapshot = snapshot_.load(std::memory_order_acquire);
   out.prices = out.snapshot

@@ -527,7 +527,8 @@ PricedTime MoveCost::ms(const BakedState& from, const OffloadPlan& to, const Pla
     proven = proven && (grow.sample_count >= 2);
   }
   if (to.own_row_buffers) {
-    const PricedTime rb = validated_row_buffer_move(time_, false, quote ? quote->workspace_bytes : 0, true);
+    // An expert loan can allocate widths the opened layout could not measure in service.
+    const PricedTime rb = validated_row_buffer_move(time_, false, quote ? quote->workspace_bytes : 0, evict_bytes == 0);
     if (!rb.ok) return rb;
     ms += rb.ms;
     noise_ms += rb.noise_ms;
@@ -596,7 +597,7 @@ PricedTime MoveCost::ms(const OffloadPlan& from, const BakedState& to, const Pla
   double noise_ms = 0;
   bool proven = true;
   if (from.own_row_buffers) {
-    const PricedTime rb = validated_row_buffer_move(time_, true, quote ? quote->workspace_bytes : 0, true);
+    const PricedTime rb = validated_row_buffer_move(time_, true, quote ? quote->workspace_bytes : 0, reload_bytes == 0);
     if (!rb.ok) return rb;
     ms += rb.ms;
     noise_ms += rb.noise_ms;

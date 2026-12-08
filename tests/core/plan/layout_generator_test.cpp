@@ -1333,7 +1333,80 @@ void test_optimal_from_executable_is_marked() {
         "a cached lookup reports the same optimal_from_executable");
 }
 
+void test_request_prefill_loans_drop_only_the_ranked_items_that_make_room() {
+  constexpr uint64_t mib = 1ull << 20;
+  PlanFacts facts;
+  facts.abilities.move_experts_at_runtime = true;
+  facts.abilities.per_layer_expert_counts = true;
+  facts.memory.shared_row_buffers = 512;
+  facts.memory.workspaces = {{4096, interfaces::PrefillOrder::pass_by_pass, 544 * mib},
+                             {8192, interfaces::PrefillOrder::pass_by_pass, 704 * mib}};
+  facts.memory.layers.resize(4);
+  for (auto& layer : facts.memory.layers) {
+    layer.experts = 64;
+    layer.one_expert_bytes = 2 * mib;
+    layer.expert_move_granularity = 32;
+    layer.top_k = 8;
+  }
+  facts.memory.layers[0].experts_movable = false;
+  facts.memory.layers[2].expert_move_granularity = 16;
+  facts.memory.layers[3] = facts.memory.layers[2];
+  facts.memory.layers[3].shared_residency_layer = 2;
+  setup_pcie_and_fixed_costs(facts.speed_table, 10 * mib);
+  const auto home = make_uniform_plan(4, true, 64, 512);
+  const auto loans = LayoutGenerator::prefill_loans(facts, home, 512 * mib, make_single_key(32768), {}, {});
+  check(loans.size() == 2, "request lookup has both wide loan candidates above room at the opened placement");
+  if (loans.size() != 2) return;
+  const auto& plan4k = loans[0].plan;
+  const auto& plan8k = loans[1].plan;
+  check(plan4k.layers[0] == home.layers[0] && plan8k.layers[0] == home.layers[0], "fixed experts stay resident");
+  check(plan4k.layers[1].resident_experts == 32 && plan4k.layers[2].resident_experts == 64 &&
+        plan4k.layers[3].resident_experts == 64, "cheaper layer contributes one move unit to the narrow loan");
+  check(plan8k.layers[1].resident_experts == 0 && plan8k.layers[2].resident_experts == 32 &&
+        plan8k.layers[3].resident_experts == 32, "the wider loan takes the next ranked units and preserves shared weights");
+  check(plan8k.moves_before.steps.size() == 3 && plan8k.moves_before.steps[0].bytes == 128 * mib &&
+        plan8k.moves_before.steps[1].bytes == 64 * mib && plan8k.moves_before.steps.back().bytes == 704 * mib,
+        "workspace fits the sum of distinct allocations, with the aliased bytes billed once");
+  check(LayoutGenerator::prefill_loans(facts, home, 447 * mib, make_single_key(32768), {}, {}).size() == 1,
+        "one MiB short after all movable experts rules out the wider loan");
+
+  BakedState baked;
+  baked.layer_static.resize(home.layers.size());
+  for (auto& layer : baked.layer_static) {
+    layer.experts = 64;
+    layer.top_k = 8;
+  }
+  baked.residency.assign(home.layers.size(), {true, 64, 0});
+  baked.shared_row_buffers = 512;
+  baked.cached_graph_plans.push_back(home);
+  interfaces::LayerDims dims;
+  dims.hidden = 64;
+  attach_synthetic_model(facts, dims, 10.0);
+  add_dense_compute_series(facts.speed_table, "mm_test", dims, 10.0, 30.0, 0.01);
+  for (const auto& ws : facts.memory.workspaces) {
+    record_row_buffer_point(facts.speed_table, false, double(ws.bytes), 1.0, 1.0, 2, nullptr);
+    record_row_buffer_point(facts.speed_table, true, double(ws.bytes), 1.0, 1.0, 2, nullptr);
+  }
+  const PassPricer pricer(baked, facts.speed_table, BatchKind::single, facts.layer_work);
+  const MoveCost move(pricer.time_source());
+  const PlanDomain domain{.rows_max = 32768, .ctx_max = 32784, .plain_mode = true};
+  std::string missing;
+  const auto base = PlanPrices::build(domain, {home}, pricer, move, choose, &missing);
+  check(base.has_value(), "serving prices build with only the opened layout: " + missing);
+  if (!base) return;
+  const auto key = make_single_key(32768);
+  const auto both = build_request_prefill_prices(*base, facts, home, 512 * mib, key, {}, {});
+  check(both && both->candidates.size() == 3, "request-time ranked layouts enter the same price comparison as stay plans");
+  if (!both) return;
+  PickScratch scratch;
+  scratch.own_row_room_bytes = 512 * mib;
+  const auto picked = pick_offload_plan(*both, key, {}, scratch);
+  check(picked.plan && picked.plan->rows_per_pass == 8192 && picked.return_fence_bytes == 192 * mib,
+        "winning request loan reserves exactly its own layer returns");
+}
+
 int main() {
+  test_request_prefill_loans_drop_only_the_ranked_items_that_make_room();
   test_fixed_width_fills_vram();
   test_even_spacing_of_streamed_layers();
   test_12_item_exhaustive_comparison();

@@ -155,6 +155,7 @@ class PlanPricesManager {
 
   struct PickUnitResult {
     std::shared_ptr<const Snapshot> snapshot;
+    std::shared_ptr<const plan::PlanPrices> request_prices;
     const plan::PlanPrices* prices = nullptr;
     plan::PickedPlan picked;
     double lookup_ns = 0.0;
@@ -191,7 +192,9 @@ class PlanPricesManager {
   // Zero-alloc lookup on current immutable PlanPrices via pick_offload_plan,
   // holding snapshot alive and returning explicit NoPlanReason on refusal.
   PickUnitResult lookup_unit(const plan::WorkKey& key, const plan::SplitInput& split_input,
-                             plan::PickScratch& scratch, plan::SessionKvState session_kv = {}) const noexcept;
+                             plan::PickScratch& scratch, plan::SessionKvState session_kv = {},
+                             const plan::PlanFacts* loan_facts = nullptr,
+                             const plan::OffloadPlan* opened = nullptr) const;
   PickUnitResult lookup_unit(const plan::WorkKey& key, plan::PickScratch& scratch,
                              bool decode_round = false, bool plain_decode_graph = false,
                              plan::SessionKvState session_kv = {}) const noexcept;

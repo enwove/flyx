@@ -22,6 +22,11 @@
 
 namespace flyx::plan {
 
+std::optional<PlanPrices> build_request_prefill_prices(const PlanPrices& base, const PlanFacts& facts,
+                                                       const OffloadPlan& opened, uint64_t device_room,
+                                                       const WorkKey& key, const SplitInput& split,
+                                                       SessionKvState session_kv);
+
 class OffloadPlanner {
  public:
   struct Options {

@@ -576,6 +576,51 @@ PickedPlan run_dual_lookup(BuiltDualPrices& bundle, const WorkKey& key, SessionK
 
 }  // namespace
 
+std::optional<PlanPrices> build_request_prefill_prices(const PlanPrices& base, const PlanFacts& facts,
+                                                       const OffloadPlan& opened, uint64_t device_room,
+                                                       const WorkKey& key, const SplitInput& split,
+                                                       SessionKvState session_kv) {
+  if (!base.lookup_pricer || !base.lookup_moves) return std::nullopt;
+  auto layouts = LayoutGenerator::prefill_loans(facts, opened, device_room, key, split, session_kv);
+  if (layouts.empty()) return std::nullopt;
+
+  // Preserve the opened plan's KV and independent traffic. Its expert counts and move bills are replaced below.
+  PlanTrafficOverlay home;
+  for (size_t i = 0; i < base.overlays.size(); ++i) {
+    if (base.candidates[i].layers == opened.layers && !base.overlays[i].is_load_candidate) {
+      home = base.overlays[i];
+      break;
+    }
+  }
+  std::vector<OffloadPlan> plans = base.candidates;
+  std::vector<PlanTrafficOverlay> overlays = base.overlays;
+  overlays.resize(plans.size());
+  for (auto& loan : layouts) {
+    PlanTrafficOverlay bill = home;
+    bill.workspace_bytes = loan.workspace_bytes;
+    bill.evict_bytes = 0;
+    for (const auto& step : loan.plan.moves_before.steps) {
+      if (step.action == MoveStep::Action::drop_experts) bill.evict_bytes += step.bytes;
+    }
+    bill.reload_bytes = 0;
+    bill.return_evict_bytes = 0;
+    bill.return_reload_bytes = bill.evict_bytes;
+    bill.return_fence_bytes = bill.evict_bytes;
+    bill.invalidates_graph = bill.return_invalidates_graph = true;
+    bill.outward_quote = {};
+    bill.return_quote = {};
+    for (auto& layer : bill.layer_overlays) {
+      layer.resident_experts = loan.plan.layers[size_t(layer.layer)].resident_experts;
+    }
+    plans.push_back(std::move(loan.plan));
+    overlays.push_back(std::move(bill));
+  }
+  PlanDomain domain = base.domain;
+  domain.compile_hot_decode = false;
+  return PlanPrices::build(domain, plans, overlays, *base.lookup_pricer, *base.lookup_moves, base.lookup_chooser,
+                           nullptr, "request_prefill");
+}
+
 struct OffloadPlanner::Impl {
   Options opts;
   FactsStateStamp stamp;

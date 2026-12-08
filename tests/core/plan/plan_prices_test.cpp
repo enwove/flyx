@@ -330,7 +330,9 @@ void test_ceil_oscillation_2_vs_3() {
 
 // A plan with its own row buffers allocates them when it runs: where the device room read now cannot hold them, the pick
 // takes the plan on the shared buffers (the 4K request after a 32K one on the 5070 Ti: 322 MiB asked, 255 MiB left).
-void test_own_row_limit_refuses_what_the_room_no_longer_holds() {
+void test_own_row_room_refuses_what_the_room_no_longer_holds() {
+  constexpr uint64_t workspace = 337641472;
+  constexpr uint64_t available = uint64_t{511 - 256} << 20;
   BakedState baked;
   baked.residency = {{true, 0, 128}};
   baked.layer_static = {{0, 0, 1024.0}};
@@ -342,6 +344,10 @@ void test_own_row_limit_refuses_what_the_room_no_longer_holds() {
 
   SpeedTable st;
   add_fixed_costs(st);
+  record_row_buffer_point(st, false, double(workspace / 2), 0.05, 0.05, 2, nullptr);
+  record_row_buffer_point(st, true, double(workspace / 2), 0.05, 0.05, 2, nullptr);
+  record_row_buffer_point(st, false, double(workspace), 0.1, 0.1, 2, nullptr);
+  record_row_buffer_point(st, true, double(workspace), 0.1, 0.1, 2, nullptr);
   interfaces::LayerDims dims;
   dims.hidden = 64;
   add_linear_gpu_series(st, "k_w2", dims, BatchKind::single, 0.0, 1.0, 1000.0, 2.0);
@@ -367,8 +373,10 @@ void test_own_row_limit_refuses_what_the_room_no_longer_holds() {
   dom.rows_max = 60;
   dom.ctx_max = 128;
   const std::vector<OffloadPlan> plans = {narrow, wide};
+  std::vector<PlanTrafficOverlay> overlays(2);
+  overlays[1].workspace_bytes = workspace;
   std::string missing;
-  auto prices = PlanPrices::build(dom, plans, pricer, moves, choose, &missing, "own-row-limit");
+  auto prices = PlanPrices::build(dom, plans, overlays, pricer, moves, choose, &missing, "own-row-room");
   check(prices.has_value(), "own row limit: builds (" + missing + ")");
   if (!prices) return;
 
@@ -377,24 +385,30 @@ void test_own_row_limit_refuses_what_the_room_no_longer_holds() {
   PickScratch open_room;
   prices->init_scratch(open_room);
   const PickedPlan wide_pick = pick_offload_plan(*prices, make_single_key(3), si, open_room);
+  std::string wide_diagnostic;
+  for (const auto& ev : open_room.evaluated)
+    if (ev.plan && ev.plan->own_row_buffers)
+      wide_diagnostic = ev.missing + " total=" + std::to_string(ev.total_ms);
   check(wide_pick.plan != nullptr && wide_pick.plan->rows_per_pass == 3 && wide_pick.plan->own_row_buffers,
-        "own row limit: with the room it was quoted for, 3 rows run in one pass on their own buffers");
+        "own row limit: with the room it was quoted for, 3 rows run in one pass on their own buffers (" +
+            wide_diagnostic + ")");
 
   PickScratch short_room;
   prices->init_scratch(short_room);
-  short_room.own_row_limit = 2;
+  short_room.own_row_room_bytes = available;
   const PickedPlan narrow_pick = pick_offload_plan(*prices, make_single_key(3), si, short_room);
   check(narrow_pick.plan != nullptr && narrow_pick.plan->rows_per_pass == 2 && !narrow_pick.plan->own_row_buffers,
         "own row limit: a room that holds 2 rows of buffers takes the shared-buffer plan");
   bool refused_named = false;
   for (const auto& ev : short_room.evaluated)
-    if (ev.plan && ev.plan->own_row_buffers && !ev.ok && ev.missing.find("do not fit the device room now") != std::string::npos)
+    if (ev.plan && ev.plan->own_row_buffers && !ev.ok &&
+        ev.missing.find("337641472 bytes needed, 267386880 bytes available") != std::string::npos)
       refused_named = true;
   check(refused_named, "own row limit: the wide plan is refused naming the room, not priced");
 
   PickScratch exact_room;
   prices->init_scratch(exact_room);
-  exact_room.own_row_limit = 3;
+  exact_room.own_row_room_bytes = workspace;
   const PickedPlan exact_pick = pick_offload_plan(*prices, make_single_key(3), si, exact_room);
   check(exact_pick.plan != nullptr && exact_pick.plan->own_row_buffers,
         "own row limit: a room that holds exactly 3 rows of buffers keeps the wide plan");
@@ -1871,7 +1885,7 @@ void test_item3_item6_mixed_storage_and_pass_layers() {
 
 int main() {
   test_ceil_oscillation_2_vs_3();
-  test_own_row_limit_refuses_what_the_room_no_longer_holds();
+  test_own_row_room_refuses_what_the_room_no_longer_holds();
   test_interior_third_critical_path_and_tied_witnesses();
   test_fixed_path_nonlinear_leaf();
   test_context_boundary_tail31_and_charged_moves();

@@ -120,6 +120,12 @@ class LayoutGenerator {
 
   static std::vector<Layout> layouts(const PlanFacts& facts, const PlanState& state,
                                      SolveMode mode = SolveMode::executable, std::string* missing = nullptr);
+
+  // In-session loans preserve the opened dense/KV placement and may give up
+  // only expert units the backend can return to that placement.
+  static std::vector<Layout> prefill_loans(const PlanFacts& facts, const OffloadPlan& opened,
+                                         uint64_t device_room, const WorkKey& key, const SplitInput& split,
+                                         SessionKvState session_kv);
 };
 
 // Section 9: Compute decode layout R0 (and admission KV boundaries) by running the

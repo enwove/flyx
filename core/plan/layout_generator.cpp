@@ -124,7 +124,8 @@ struct ColdPathEval {
 
 ColdPathEval evaluate_layer_cold_path(const PlanFacts& facts, int layer, const PlanLayerMemory& lm, int chunk_experts,
                                       const CompressedSplit& split, const TimeSource& time,
-                                      LayoutGenerator::SolveMode mode) {
+                                      LayoutGenerator::SolveMode mode,
+                                      std::optional<interfaces::ColdExpertPath> fixed_path = {}) {
   ColdPathEval best;
   if (lm.experts <= 0 || lm.one_expert_bytes == 0 || chunk_experts <= 0) {
     best.per_expert_chunk_pass_ms = 0.0;
@@ -186,7 +187,9 @@ ColdPathEval evaluate_layer_cold_path(const PlanFacts& facts, int layer, const P
   };
 
   std::vector<interfaces::ColdExpertPath> candidates;
-  if (mode == LayoutGenerator::SolveMode::optimal) {
+  if (fixed_path) {
+    candidates.push_back(*fixed_path);
+  } else if (mode == LayoutGenerator::SolveMode::optimal) {
     candidates = {interfaces::ColdExpertPath::gpu_reads_ram, interfaces::ColdExpertPath::gpu_and_cpu,
                   interfaces::ColdExpertPath::cpu};
   } else {
@@ -264,6 +267,103 @@ void push_missing_unique(std::vector<std::string>& dst, const std::string& msg) 
 }  // namespace
 
 const char* LayoutGenerator::implementation_name() { return "ranked_by_time_saved_per_byte"; }
+
+std::vector<LayoutGenerator::Layout> LayoutGenerator::prefill_loans(
+    const PlanFacts& facts, const OffloadPlan& opened, uint64_t device_room, const WorkKey& key,
+    const SplitInput& split, SessionKvState session_kv) {
+  std::vector<Layout> out;
+  if (!facts.abilities.move_experts_at_runtime || !facts.abilities.per_layer_expert_counts ||
+      key.kind != BatchKind::single || split.decode_round || opened.layers.size() != facts.memory.layers.size()) {
+    return out;
+  }
+
+  const TimeSource time(facts.speed_table, key.kind);
+  std::vector<LayerResidency> home;
+  for (const auto& layer : opened.layers) home.push_back({layer.dense_on_device, layer.resident_experts, 0});
+  const auto& layers = facts.memory.layers;
+  std::vector<std::vector<size_t>> aliases(layers.size());
+  for (size_t l = 0; l < layers.size(); ++l) {
+    const int owner = layers[l].shared_residency_layer;
+    if (owner >= 0 && size_t(owner) != l && size_t(owner) < layers.size()) aliases[size_t(owner)].push_back(l);
+  }
+
+  for (const auto& ws : facts.memory.workspaces) {
+    if (ws.order != opened.order || ws.rows_per_pass <= facts.memory.shared_row_buffers ||
+        (facts.forced_width > 0 && ws.rows_per_pass != facts.forced_width) || ws.bytes <= device_room ||
+        (!facts.forced_width && ws.rows_per_pass > key.rows)) continue;
+    CompressedSplit passes;
+    split_passes_compressed_into(key, ws.rows_per_pass, split, passes, session_kv);
+    if (!passes.valid || passes.runs.empty()) continue;
+
+    std::vector<RankedItem> items;
+    for (size_t l = 0; l < layers.size(); ++l) {
+      const auto& layer = layers[l];
+      const int held = home[l].resident_experts;
+      if (!layer.experts_movable || !layer.one_expert_bytes || held <= 0 ||
+          (layer.shared_residency_layer >= 0 && size_t(layer.shared_residency_layer) != l)) continue;
+      const int quantum = std::max(1, layer.expert_move_granularity);
+      const uint64_t bytes = uint64_t(quantum) * layer.one_expert_bytes;
+      double read_ms = evaluate_layer_cold_path(facts, int(l), layer, quantum, passes, time, SolveMode::executable,
+                                               opened.layers[l].cold_path)
+                           .per_expert_chunk_pass_ms;
+      if (read_ms < 0) continue;
+      for (const size_t alias : aliases[l]) {
+        const auto& tied = layers[alias];
+        const auto price = evaluate_layer_cold_path(facts, int(alias), tied, quantum, passes, time, SolveMode::executable,
+                                                    opened.layers[alias].cold_path);
+        if (!tied.experts_movable || home[alias].resident_experts != held || price.per_expert_chunk_pass_ms < 0) {
+          read_ms = -1;
+          break;
+        }
+        read_ms += price.per_expert_chunk_pass_ms;
+      }
+      if (read_ms < 0) continue;
+
+      // Every item's cost is the work it adds to this request plus its outward and return moves.
+      for (int end = held; end > 0;) {
+        const int start = (end - 1) / quantum * quantum;
+        const uint64_t item_bytes = uint64_t(end - start) * layer.one_expert_bytes;
+        const double drop_ms = expert_move_ms(layer, item_bytes, false, false, time, nullptr);
+        const double return_ms = expert_move_ms(layer, item_bytes, true, false, time, nullptr);
+        if (drop_ms < 0 || return_ms < 0) break;
+        RankedItem item;
+        item.layer = int(l);
+        item.expert_offset = start;
+        item.expert_count = end - start;
+        item.bytes = item_bytes;
+        item.score_per_byte = read_ms / double(bytes) + (drop_ms + return_ms) / double(item_bytes);
+        items.push_back(item);
+        end = start;
+      }
+    }
+    std::stable_sort(items.begin(), items.end(), [](const RankedItem& a, const RankedItem& b) {
+      return a.score_per_byte < b.score_per_byte;
+    });
+
+    Layout loan;
+    loan.plan = opened;
+    uint64_t released = 0;
+    for (const auto& item : items) {
+      const size_t l = size_t(item.layer);
+      // Chunks have the same score within one layer except at a partial top unit.
+      if (loan.plan.layers[l].resident_experts != item.expert_offset + item.expert_count) continue;
+      loan.plan.layers[l].resident_experts = item.expert_offset;
+      for (const size_t alias : aliases[l]) loan.plan.layers[alias].resident_experts = item.expert_offset;
+      released += item.bytes;
+      if (released >= ws.bytes - device_room) break;
+    }
+    if (released < ws.bytes - device_room) continue;
+    loan.width = loan.plan.rows_per_pass = ws.rows_per_pass;
+    loan.order = ws.order;
+    loan.workspace_bytes = ws.bytes;
+    loan.fits_vram = true;
+    loan.plan.own_row_buffers = true;
+    loan.plan.moves_before = build_moves_before(home, loan.plan.layers, facts, true, ws.bytes, false);
+    loan.plan.moves_after = build_moves_after(loan.plan.layers, home, facts, true, ws.bytes, false);
+    out.push_back(std::move(loan));
+  }
+  return out;
+}
 
 MoveList build_moves_before(const std::vector<LayerResidency>& from_S, const std::vector<LayerPlan>& to_L,
                             const PlanFacts& facts, bool own_row_buffers, uint64_t workspace_bytes,
