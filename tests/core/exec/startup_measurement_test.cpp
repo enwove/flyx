@@ -1461,6 +1461,47 @@ void test_residency_ladder_reaches_the_largest_feasible_split() {
         "the warm load reuses measured physical coverage below the nominal full shrink size: " + warm.refusal_reason);
 }
 
+void test_remeasure_cold_start_work_contradiction() {
+  using namespace flyx;
+  const plan::KernelScope scope{"gpu_test", {}, interfaces::WorkStage::Device::gpu, FLYX_DT_BF16, 1};
+  exec::ScopesToMeasure scopes;
+  scopes.rows = {1, 2, 4};
+  scopes.measure_event_overhead = false;
+  exec::ScopesToMeasure::KernelEntry entry;
+  entry.scope = scope;
+  entry.stage_id = "ffn";
+  entry.rows = scopes.rows;
+  for (int r : scopes.rows) entry.point_works.push_back({r, 0, double(r)});
+  scopes.kernels.push_back(entry);
+
+  for (bool transient : {true, false}) {
+    int calls[5]{};
+    exec::StartupProbeOps ops;
+    ops.measure_block_stages = [&](const plan::KernelScope&, const std::vector<std::string>&, int rows, int,
+                                   int repeats, uint64_t) {
+      const int count = ++calls[rows];
+      const double ms = rows == 1 && (!transient || count == 1) ? 1.50 : 0.1 * rows;
+      exec::BlockStageSample sample;
+      sample.ok = true;
+      sample.sample_count = repeats;
+      sample.block_min_ms = sample.sum_min_ms = ms;
+      sample.block_max_ms = sample.sum_max_ms = ms;
+      sample.stages.push_back({entry.stage_id, ms, ms, repeats, scope.kernel});
+      return sample;
+    };
+    plan::SpeedTable speed;
+    exec::StartupMeasurementReport report;
+    const bool measured = exec::run_startup_measurement(scopes, ops, {}, &speed, &report);
+    check(calls[1] == 2 && calls[2] == 2 && calls[4] == 1,
+          "startup revisits both sides of the work contradiction once");
+    check(measured == transient, "only a repeatable physical contradiction refuses startup: " + report.refusal_reason);
+    if (transient) {
+      const auto bound = plan::TimeSource(speed, plan::BatchKind::single).stage_ms(scope, 1.0, 1, 0);
+      check(bound.ok && bound.ms == 0.1, "the new interval replaces the inconsistent cold-start interval");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1475,5 +1516,6 @@ int main() {
   test_backend_ladder_ignores_serving_boundary();
   test_serving_row_buffer_ladder_reaches_below_512_rows();
   test_residency_ladder_reaches_the_largest_feasible_split();
+  test_remeasure_cold_start_work_contradiction();
   return flyx::test::finish("startup_measurement_test");
 }

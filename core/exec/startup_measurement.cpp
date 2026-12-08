@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <limits>
 #include <map>
+#include <set>
 #include <sstream>
 
 #include "core/interfaces/atomic_file.h"
@@ -91,6 +92,11 @@ bool same_structural_scope(const plan::KernelScope& a, const plan::KernelScope& 
   if (a.kernel != b.kernel || a.device != b.device || a.precision != b.precision) return false;
   if (a.device == interfaces::WorkStage::Device::cpu && a.cpu_threads != b.cpu_threads) return false;
   return structural_dims_key(a.dims) == structural_dims_key(b.dims);
+}
+
+std::string_view declared_backend_kernel(std::string_view kernel) {
+  if (kernel.ends_with("_l2") || kernel.ends_with("_l3")) kernel.remove_suffix(3);
+  return kernel;
 }
 
 const interfaces::WorkStage* find_matching_stage(const std::vector<interfaces::WorkStage>& stages,
@@ -2161,12 +2167,7 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
             }
             // Section 11b Rule 10: verify the executed kernel/graph matches what layer_work declared for this row count.
             if (!found_st->executed_kernel.empty()) {
-              std::string decl_k = ke.scope.kernel;
-              if (decl_k.size() > 3 &&
-                  (decl_k.compare(decl_k.size() - 3, 3, "_l2") == 0 ||
-                   decl_k.compare(decl_k.size() - 3, 3, "_l3") == 0)) {
-                decl_k.resize(decl_k.size() - 3);
-              }
+              const std::string decl_k(declared_backend_kernel(ke.scope.kernel));
               if (found_st->executed_kernel != decl_k) {
                 report->missing_scopes.push_back(
                     format_kernel_scope(ke.scope, r, ke.depends_on_context ? ctx : 0) +
@@ -2206,6 +2207,56 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
     for (size_t group = 0; group < groups.size(); ++group) {
       const auto& bg = groups[group].second;
       auto& per_entry_alias_pts = group_points[group];
+      // Revisit inconsistent cold-start samples after the complete stage sweep. Compare the same
+      // work again and submit those new intervals to the normal physical validation below.
+      for (size_t gi = 0; gi < bg.indices.size(); ++gi) {
+        const auto& ke = scopes.kernels[bg.indices[gi]];
+        auto& alias_points = per_entry_alias_pts[gi];
+        if (ke.depends_on_context || alias_points.front().size() < 2) continue;
+        plan::MeasurementSeries observed;
+        observed.kernel = ke.scope.kernel;
+        observed.dims = ke.scope.dims;
+        observed.device = ke.scope.device;
+        observed.precision = ke.scope.precision;
+        observed.cpu_threads = ke.scope.cpu_threads;
+        observed.points = alias_points.front();
+        plan::SpeedTable trial;
+        trial.measurement_series.push_back(std::move(observed));
+        std::set<int> retry_rows;
+        for (const auto& series : plan::build_measurement_series_index(trial)) {
+          for (const auto& pair : series.contradictions) {
+            if (pair.hi.max_ms >= pair.lo.min_ms) continue;
+            retry_rows.insert(pair.lo.rows);
+            retry_rows.insert(pair.hi.rows);
+          }
+        }
+        for (int r : retry_rows) {
+          if (!budget_ok()) break;
+          const uint64_t free_vram = ops.query_free_vram ? ops.query_free_vram() : 0;
+          const auto sample = block_probe_fn(ke.scope, {ke.stage_id}, r, 0, repeats, free_vram);
+          std::string error;
+          if (sample.vram_skipped || !validate_block_stage_sample(sample, repeats, report->event_overhead_ms, &error))
+            continue;
+          const auto measured = std::find_if(sample.stages.begin(), sample.stages.end(),
+                                             [&](const auto& item) { return item.stage_id == ke.stage_id; });
+          if (measured == sample.stages.end() || measured->sample_count < repeats ||
+              !(measured->max_ms >= measured->min_ms && measured->min_ms >= 0)) continue;
+          if (!measured->executed_kernel.empty() &&
+              measured->executed_kernel != declared_backend_kernel(ke.scope.kernel)) continue;
+          for (auto& points : alias_points) {
+            for (auto& point : points) {
+              if (point.rows != r) continue;
+              point.min_ms = measured->min_ms;
+              point.max_ms = measured->max_ms;
+              point.sample_count = measured->sample_count;
+              point.sm_clock_mhz = sample.sm_clock_mhz;
+            }
+          }
+          log::info("flyx: startup remeasured %s rows %d: %g..%g ms",
+                    ke.scope.kernel.c_str(), r, measured->min_ms, measured->max_ms);
+          ++report->scopes_measured;
+        }
+      }
       // Lower-end work coverage for partial-share MoE GPU stages (moe_gpu, moe_merge):
       // when a candidate (e.g. gpu_and_cpu at 0.5 share) asks this segment for less work
       // than a full top_k launch at r_min, measure the real smaller pair count so the
