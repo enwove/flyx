@@ -7064,11 +7064,12 @@ int forced_round_matches(Engine& e, const std::vector<int32_t>& prompt, const st
 // A table's count, past 4,300 tokens (where a round's rows take far tiles at the count a table names): a stack with
 // an adapter on the attention's linears takes the count by the option alone.  With the RTX PRO 6000 Blackwell Server
 // Edition's table named (tuning=rtxpro6000, whose count the load without an adapter prints among its options with
-// -v; a build without that table's kernels for the loaded code refuses the name), so that the rule is held on every
-// GPU that table's kernels run on: without the option the stack's rounds' logits are those of attn_round_far=0 bit
-// for bit and the load says so with -v, and with the count named by the option they are others; with an adapter on
-// the routed experts alone the stack takes the table's count, as without one.  Each way, the option's too, the fused
-// boundaries decode the generic layers' tokens.
+// -v), so that the rule is held on every GPU that table's kernels run on: without the option the stack's rounds'
+// logits are those of attn_round_far=0 bit for bit and the load says so with -v, and with the count named by the
+// option they are others; with an adapter on the routed experts alone the stack takes the table's count, as without
+// one.  Each way, the option's too, the fused boundaries decode the generic layers' tokens.  A build without that
+// table's kernels for the loaded code refuses the name: there the fused boundaries are held to the generic layers'
+// tokens after the same prompt with the GPU's own table, and the checks of the count are passed over.
 void test_lora_far_tiles(const std::filesystem::path& dir, const TinySpec& heads,
                          const std::filesystem::path& model) {
   std::printf("Inkling-2 Mini's heads with an adapter: the far key tiles of a round's rows\n");
@@ -7106,7 +7107,7 @@ void test_lora_far_tiles(const std::filesystem::path& dir, const TinySpec& heads
     test_wide_round_rows(model, what + ", far tiles", past, far_opt, FLYX_KV_16, lora);
   }
   // The count the named table has: the options a load without an adapter prints.
-  const std::string table = "tuning=rtxpro6000";
+  std::string table = "tuning=rtxpro6000";
   int table_far = 0;
   {
     StderrCapture log(dir / "lora_far_tiles.log");
@@ -7120,41 +7121,54 @@ void test_lora_far_tiles(const std::filesystem::path& dir, const TinySpec& heads
     const std::string said = log.finish();
     if (!loaded) {
       std::printf("  (this build has no kernels of table rtxpro6000 for the loaded code: an adapted stack's far key "
-                  "tiles under a table's count are not checked here)\n");
-      return;
-    }
-    if (const size_t at = said.find("attn_round_far="); at != std::string::npos)
+                  "tiles under a table's count are not checked here, its fused layers after the long prompt with "
+                  "this GPU's table)\n");
+      table.clear();
+    } else if (const size_t at = said.find("attn_round_far="); at != std::string::npos) {
       table_far = std::atoi(said.c_str() + at + std::strlen("attn_round_far="));
+    }
   }
-  check(table_far > 0, "the named table has a count of far key tiles (" + table + ": attn_round_far=" +
-                           std::to_string(table_far) + ")");
-  if (table_far <= 0) return;
+  const bool counted = !table.empty();  // the checks of the named table's count run
+  if (counted) {
+    check(table_far > 0, "the named table has a count of far key tiles (" + table + ": attn_round_far=" +
+                             std::to_string(table_far) + ")");
+    if (table_far <= 0) return;
+  }
   const std::string named = "attn_round_far=" + std::to_string(table_far);
   const char* const note = "attn_round_far=0: a relative attention with adapters";
+  // opts after the table's name, where the build takes it
+  auto tabled = [&](const std::string& opts) {
+    return table.empty() || opts.empty() ? table + opts : table + "," + opts;
+  };
   auto rounds = [&](const std::string& opts, const std::string& lora) {
-    return round_logits(model, "head_cert=0," + table + (opts.empty() ? "" : "," + opts), far_past, 2, lora, 1024,
-                        5120);
+    const std::string scored = opts.empty() ? "head_cert=0" : "head_cert=0," + opts;
+    return round_logits(model, tabled(scored), far_past, 2, lora, 1024, 5120);
   };
   // 16 tokens after the long prompt: whether the fused layers decode the generic layers', with opts after the
   // table's name (verbose: the fused load's report on stderr)
   auto fused_generic = [&](const std::string& opts, const std::string& lora, int verbose) {
-    const std::string with = table + (opts.empty() ? "" : "," + opts);
     auto e = load_engine(
         model.string(), "cuda",
-        {.max_ctx = 5120, .prefill_chunk = 1024, .backend_opts = with, .verbose = verbose, .lora = lora});
-    auto g = load_engine(model.string(), "cuda",
-                         {.max_ctx = 5120, .prefill_chunk = 1024, .backend_opts = with + ",fusion=0", .lora = lora});
+        {.max_ctx = 5120, .prefill_chunk = 1024, .backend_opts = tabled(opts), .verbose = verbose, .lora = lora});
+    auto g = load_engine(
+        model.string(), "cuda",
+        {.max_ctx = 5120,
+         .prefill_chunk = 1024,
+         .backend_opts = tabled(opts.empty() ? "fusion=0" : opts + ",fusion=0"),
+         .lora = lora});
     const auto got = fresh_gen(*e, far_past, 16);
     return got.size() == 16 && same_tokens(fresh_gen(*g, far_past, 16), got);
   };
   for (const AdapterPart& part : {kOnAll, kOnAttention, kOnExperts}) {
     const bool taken = std::string(part.tag) == kOnExperts.tag;  // the stack takes the table's count
-    const std::string what = std::string("Mini's heads, ") + part.what + ", past 4,300 tokens, " + table;
+    const std::string what = std::string("Mini's heads, ") + part.what + ", past 4,300 tokens, " +
+                             (counted ? table : std::string("this GPU's table"));
     const std::string lora = write_adapter_part(dir, "tinker_adapter_mini_heads", heads, 9011, part);
     StderrCapture log(dir / "lora_far_tiles.log");
     const bool same = fused_generic("", lora, 1);
     const bool said = log.finish().find(note) != std::string::npos;
     check(same, what + ": 16 tokens, the fused layers == the generic layers");
+    if (!counted) continue;
     const auto as_is = rounds("", lora), none = rounds("attn_round_far=0", lora);
     if (taken) {
       check(!as_is.empty() && !said && as_is == rounds(named, lora) && as_is != none,
