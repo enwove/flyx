@@ -561,6 +561,47 @@ void real_load_trace_success_and_off() {
           &res, &err);
       check(rc == 0 && tokens_off == tokens_on, "e2e gen OFF vs ON: greedy tokens match identically");
     }
+    // (5b) The speculation chooser on the FLYX_USE_NEW_PLANNER=1 load path starts from rounds timed on the lowered
+    // plans, as the other load path's: no 1.0 ms stand-ins (they made a DSpark chooser always pick its widest round).
+    for (const char* planner : {"1", static_cast<const char*>(nullptr)}) {
+      ScopedEnv guard(env::kUseNewPlanner, planner);
+      const std::string arm = planner ? "new planner" : "default planner";
+      EngineOptions eo;
+      eo.backend = "cpu_ref";
+      eo.max_ctx = 128;
+      eo.ctx_given = true;
+      eo.prefill_chunk = 64;
+      eo.speculative = true;
+      eo.lookup = true;
+      eo.ram_reserve = 0;
+      Engine e;
+      if (planner) e.set_speed_table_for_test(speed, stage_kernels);
+      std::string err;
+      check(e.load(model_path, eo, &err), "spec chooser " + arm + ": Engine::load succeeds (" + err + ")");
+      check(!e.lookup_widths().empty(), "spec chooser " + arm + ": lookup rounds give the chooser a choice");
+      check(e.round_costs_timed() && e.round_costs() != nullptr,
+            "spec chooser " + arm + ": every round timed at load and costs chosen");
+      bool all_stand_in = true;
+      for (double ms : e.round_ms()) all_stand_in = all_stand_in && ms == 1.0;
+      check(!all_stand_in, "spec chooser " + arm + ": round_ms is a timing, not the 1.0 ms stand-ins");
+      Session s(&e);
+      check(s.init(&err), "spec chooser " + arm + ": Session::init succeeds (" + err + ")");
+      GenerateRequest req;
+      req.prompt = {1, 2, 3, 4};
+      req.max_new_tokens = 6;
+      req.ignore_eos = true;
+      req.sampling.temperature = 0.0f;
+      GenerateResult res;
+      std::vector<int32_t> tokens_spec;
+      const int rc = generate(
+          s, req,
+          [&](std::string_view, const int32_t* toks, int n) {
+            tokens_spec.insert(tokens_spec.end(), toks, toks + n);
+            return true;
+          },
+          &res, &err);
+      check(rc == 0 && tokens_spec == tokens_on, "spec chooser " + arm + ": greedy tokens match plain decoding");
+    }
   }
 
   // (6) FLYX_USE_NEW_PLANNER=1 on cpu_ref WITHOUT startup measurement support and WITHOUT injected SpeedTable

@@ -3,6 +3,7 @@
 // and device memory account).  Sessions are core/session/session.h.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <deque>
@@ -361,6 +362,13 @@ class Engine {
   // plan and no lookup rounds (no costs choose among them: round_ms() is no timing).
   RoundCosts* round_costs() const { return opt_.learn_costs && costs_chosen_ ? &round_costs_ : nullptr; }
   RoundCosts* lookup_costs() const { return opt_.learn_costs && costs_chosen_ ? &lookup_costs_ : nullptr; }
+  // Whether the chooser has a cost for every round it may pick: one round (nothing to choose), or every round plan
+  // timed at load (time_load_rounds) with costs chosen.  A chooser over untimed rounds would compare stand-ins.
+  bool round_costs_timed() const {
+    if (plans_.widths.size() <= 1 && plans_.given.empty()) return true;
+    return costs_chosen_ && round_timed_.size() == plans_.widths.size() &&
+           std::all_of(round_timed_.begin(), round_timed_.end(), [](bool timed) { return timed; });
+  }
   // The generations under way on this engine's sessions (Generation's lifetime, any thread: sessions may generate at
   // once through the C API), and a count of their beginnings and ends: a round's cost is learned only where its
   // generation was the only one from its launch to its read.
@@ -1202,6 +1210,9 @@ class Engine {
   bool joint_lowered_ = false;
   bool load_backend(std::string* err);
   bool build_and_calibrate_plans(double* t_plans, double* t_rounds, std::string* err);
+  // Times every round plan on the lowered plans (spec::time_rounds) and seeds the chooser's costs (RoundCosts): the
+  // one place round_ms_, round_timed_, round_ms_per_token_ and costs_chosen_ are set, for both load paths.
+  bool time_load_rounds(std::string* err);
   bool layer_major_passes(std::string* err);  // after the elastic fit: prefill_rows_like
   bool round_refused(int rc, std::string* err);
   size_t plain_round() const;  // plain decoding's round among plans_.rounds (SIZE_MAX: none)

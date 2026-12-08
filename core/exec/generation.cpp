@@ -3,6 +3,7 @@
 #include "core/exec/generation.h"
 
 #include <algorithm>
+#include <cassert>
 #include <climits>
 #include <cmath>
 #include <random>
@@ -913,6 +914,9 @@ bool Generation::finish_prefill() {
   // Rounds.  Which one to launch, and how many may be in flight, is the
   // session's RoundChooser's to say (core/speculation/chooser.h).
   RoundChooser& rounds = s_->rounds();
+  // Bit-exact output hides a chooser running on stand-in costs (all widths 1.0 ms: every round the widest), so fail
+  // loudly in debug builds where the load did not time the rounds it may choose (Engine::time_load_rounds).
+  assert(e_->round_costs_timed() && "speculation chooser entered with untimed round costs");
   if (!rounds.configured())
     rounds.configure(&e_->widths(), &e_->round_drafters(), &e_->round_ms(), &e_->lookup_widths(), &e_->round_trunks(),
                      &e_->lookup_ms(), &e_->adaptive_checkpoints(), &e_->round_ms_per_token(), e_->round_ms_at(),

@@ -1290,6 +1290,15 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
   for (int d = 0; d < model_->drafters(); ++d)
     if (d != refused) drafter_ += (drafter_.empty() ? "" : "+") + std::string(model_->drafter_name(d));
   if (drafter_.empty()) drafter_ = "none";
+  *t_plans = os::now_ms();
+  if (!time_load_rounds(err)) return false;
+  *t_rounds = os::now_ms();
+  return true;
+}
+
+// The rounds' costs the speculation chooser starts from, timed on this load's lowered plans (both load paths):
+// never a placeholder, so a chooser never compares widths it has no cost for.
+bool Engine::time_load_rounds(std::string* err) {
   round_ms_.assign(plans_.widths.size(), 1.0);
   round_timed_.assign(plans_.widths.size(), false);
   round_ms_per_token_.assign(plans_.widths.size(), 0.0);
@@ -1305,7 +1314,6 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
                              ? -1
                              : std::min(plans_.widths[i], chain > 0 ? chain : plans_.widths[i]);
     }
-  *t_plans = os::now_ms();
   // The rounds are timed where this prompt ends, on the drafts that follow it.  Prose, not a count: after "1, 2, 3, 4,
   // 5, 6," the drafts are digits and commas, and a sparse-MoE target routes a round of those few tokens to few experts,
   // so its wide rounds timed cheap (Inkling-2-Mini: 2 -> 3 drafts +0.7 ms timed, +1.5 ms on chat prompts).  A tokenizer
@@ -1413,7 +1421,6 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
   for (size_t k = 1; k < lookup_narrower.size(); ++k) lookup_narrower[k] = int(k - 1);
   round_costs_.reset(round_ms_, &round_ms_per_token_, round_ms_at_, &narrower);
   lookup_costs_.reset(lookup_ms_, nullptr, round_ms_at_, &lookup_narrower);
-  *t_rounds = os::now_ms();
   return true;
 }
 
@@ -11722,21 +11729,16 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     if (d != refused) drafter_ += (drafter_.empty() ? "" : "+") + std::string(model_->drafter_name(d));
   }
   if (drafter_.empty()) drafter_ = "none";
-  round_ms_.assign(plans_.widths.size(), 1.0);
-  round_timed_.assign(plans_.widths.size(), false);
-  round_ms_per_token_.assign(plans_.widths.size(), 0.0);
-  round_tokens_.resize(plans_.widths.size());
-  round_ms_at_ = round_ms_again_at_ = 0;
-  round_trunks_.assign(plans_.widths.size(), 0);
-  for (size_t i = 0; i < plans_.widths.size(); ++i) {
-    if (plans_.drafter_trees[i]) {
-      const int chain = model_->block_drafts(plans_.drafters[i]);
-      round_trunks_[i] = model_->drafts_trees(plans_.drafters[i])
-                             ? -1
-                             : std::min(plans_.widths[i], chain > 0 ? chain : plans_.widths[i]);
+  // The speculation chooser starts from the rounds' timed costs on these lowered plans, as the other load path's.
+  {
+    std::string round_err;
+    if (!time_load_rounds(&round_err)) {
+      req.teardown_open();
+      emit_trace_refusal(round_err);
+      if (err) *err = round_err;
+      return false;
     }
   }
-  costs_chosen_ = false;
   has_full_width_sample_ = true;
   if (drafter_ != "none" && api_->draft_weights) {
     if (const char* dw = api_->draft_weights(bm_); dw && *dw) active_draft_weights_ = dw;
