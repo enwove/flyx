@@ -7738,9 +7738,9 @@ int main(int argc, char** argv) {
         // The same head shape on the layout of ggml-org's Inkling-2-Mini NVFP4 file (every dense projection, sink and
         // tap Q8_0 beside NVFP4 and Q8_0 experts: section 4b's), where the attention's last kernel writes the output
         // projection's 8-bit rows.  Fused against generic logits at every expert placement, bit for bit (the CPU
-        // path's own arithmetic against the resident logits by its KL), without far tiles and with them from the first
-        // after a prompt past position 47; DSpark's rounds against plain decoding, greedy and sampled; a wide round's
-        // rows.
+        // path's own arithmetic against the resident logits by its KL; the mapped path's on a larger file bit for
+        // bit), without far tiles and with them from the first after a prompt past position 47; DSpark's rounds
+        // against plain decoding, greedy and sampled; a wide round's rows.
         {
           TinySpec packed = heads;
           packed.gguf_experts = true;
@@ -7756,6 +7756,21 @@ int main(int argc, char** argv) {
           test_fused_rounds(q8_gguf, q8_what, prompt, 0, kCpuKlMixed, q8x, false);
           test_fused_rounds(q8_gguf, q8_what + ", far tiles", past, 0, kCpuKlMixed, q8x + far_opt + ",", false, true,
                             64);
+          // The same on a larger file of the layout, whose expert planes reach the 2 MiB granule the mapped path maps
+          // (on the file above expert_path=mapped takes the CPU path's arithmetic): every placement's logits the
+          // resident ones bit for bit.
+          {
+            TinySpec larger = packed;
+            larger.H = 512;
+            larger.inter = 1024;
+            larger.n_experts = 8;
+            const auto larger_gguf = dir / "tiny_inkling2_mini_heads_q8_proj_mapped.gguf";
+            write_tiny_inkling2(larger_gguf, larger, true, 2008);
+            const std::string mapped = "expert_path=mapped," + q8x;
+            test_fused_rounds(larger_gguf, q8_what + ", mapped", prompt, 0, 0, mapped, true);
+            test_fused_rounds(larger_gguf, q8_what + ", mapped, far tiles", past, 0, 0, mapped + far_opt + ",", true,
+                              true, 64);
+          }
           for (const std::string& opts : {std::string(), far_opt}) {
             const std::string how = opts.empty() ? "" : ", far tiles";
             auto generic = load_engine(q8_gguf.string(), "cuda",
@@ -8806,6 +8821,23 @@ int main(int argc, char** argv) {
         // (The weights asked of L2 ahead on every GPU of sm_90 or later, not only where the GPU's table says so.)
         test_fused_rounds(path, "Q8_0 projections, asked ahead", prompt, 0, kCpuKlMixed, q8x + "ahead_blocks=8,",
                           false);
+        // The same rounds on a larger file of the layout, whose expert planes reach the 2 MiB granule the mapped path
+        // maps (on the file above expert_path=mapped takes the CPU path's arithmetic): every placement's logits the
+        // resident ones bit for bit.
+        {
+          TinySpec larger = packed;
+          larger.H = 512;
+          larger.inter = 1024;
+          larger.n_experts = 8;
+          const auto larger_path = dir / "tiny_inkling2_q8_proj_mapped.gguf";
+          write_tiny_inkling2(larger_path, larger, true, 2006);
+          const std::string mapped = "expert_path=mapped," + q8x;
+          test_fused_rounds(larger_path, "Q8_0 projections, mapped", prompt, 0, 0, mapped, true);
+          test_fused_rounds(larger_path, "Q8_0 projections, mapped, a launch each", prompt, 0, 0,
+                            mapped + "attn_group=0,", true);
+          test_fused_rounds(larger_path, "Q8_0 projections, mapped, asked ahead", prompt, 0, 0,
+                            mapped + "ahead_blocks=8,", true);
+        }
         // Every row of rounds of 1, 4, 8 and 16 rows (their drafts given: the generic layers' greedy tokens, all
         // accepted): the logits of the generic layers bit for bit, with the group launch, without it and without
         // graphs.
