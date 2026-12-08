@@ -2779,6 +2779,8 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
 void close_model(flyx_bmodel* m) { delete as_m(m); }
 
 int lower(flyx_bmodel* bm, const flyx_program* prog, flyx_plan** out) {
+  if (prog->order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER || prog->sub_rows != 0)
+    return fail("lower: CPU reference runs whole prefill passes");
   if (prog->n_checkpoints > 0) return fail("adaptive rounds: not in this backend");
   // ABI 90 (PR 4): the program names the exact path; cpu_ref computes the same bits on every path, so it
   // accepts any in-range value and never auto-chooses (zero decisions). Out-of-range values are refused.
@@ -3858,6 +3860,12 @@ const flyx_backend_api kApi = {
     opened_placement,
     expert_host_copy,
     router_hits,
+    nullptr,  // estimate_load_layout
+    nullptr,  // open_layout
+    nullptr,  // opened_expert_split
+    nullptr,  // estimate_load_layout_with_pinned_room
+    nullptr,  // open_layout_with_pinned_room
+    nullptr,  // prefill_workspace: CPU reference does not quote a GPU workspace
 };
 
 }  // namespace

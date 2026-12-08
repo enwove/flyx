@@ -378,12 +378,21 @@ MoeStage moe_stage_size(const flyx_bmodel* m, int R, bool prefill) {
 // else a session's round set.  `lm`: a layer-major prefill set (LayerMajor), R its sub-passes' rows: the buffers a
 // node leaves to a later node hold lm->slots sub-passes' rows (layer_major_slot), the banks at lm's depths.
 template <class Alloc>
-void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& alloc, const LayerMajor* lm = nullptr) {
+void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& alloc, const LayerMajor* lm = nullptr, uint64_t* carried_bytes = nullptr,
+                int enclosing_rows = 0) {
   const RowNeeds& n = m->need;
   const int H = m->hidden;
   auto align_f = [](size_t floats) { return (floats + 63) / 64 * 64; };
   auto f = [&](size_t count) { return static_cast<float*>(alloc(count * sizeof(float))); };
   const size_t slots = lm ? size_t(lm->slots) : 1;
+  // Count the carried fields at the same place they are allocated. Padding and DevParams are separate.
+  auto across_layers = [&](size_t bytes_per_row) {
+    if (carried_bytes) *carried_bytes += bytes_per_row;
+    return slots * size_t(R) * bytes_per_row;
+  };
+  auto carry_floats = [&](size_t floats_per_row) {
+    return static_cast<float*>(alloc(across_layers(floats_per_row * sizeof(float))));
+  };
   const size_t res_depth = lm ? size_t(std::max(lm->res_depth, 1)) : size_t(n.max_bank);
   const size_t prelude_depth = lm ? size_t(std::max(lm->prelude_depth, 1)) : size_t(n.max_bank);
   const size_t loop_depth = lm ? size_t(std::max(lm->loop_depth, 1)) : size_t(n.max_bank);
@@ -402,13 +411,13 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   // A round set's scratch first, its GEMMs' planes first in it (lay_out): a session's arena starts with its round set
   // (build_seq), which puts them at the same places in the arena whatever the context and the passes.
   if (!prefill) carve_scratch();
-  b->tokens = static_cast<int*>(alloc(slots * size_t(R) * sizeof(int)));
+  b->tokens = static_cast<int*>(alloc(across_layers(sizeof(int))));
   b->choice = static_cast<int*>(alloc(size_t(R) * sizeof(int)));
   if (n.mtp && !prefill) {  // a batched MTP step's candidates (mtp_choose)
     b->mcand = static_cast<int*>(alloc(size_t(R) * ops::kMtpCands * sizeof(int)));
     b->mval = f(size_t(R) * ops::kMtpCands);
   }
-  b->x = f(slots * size_t(R) * H);
+  b->x = carry_floats(H);
   if (n.ple_heads) {
     b->ple_ids = static_cast<int*>(alloc(size_t(R) * n.ple_heads * sizeof(int)));
     b->ple_embed = f(size_t(R) * n.ple_embed);
@@ -441,7 +450,9 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
       if (prefill && flash && !a->window && !a->sinks && a->index_state < 0 && a->kv >= 0 &&
           size_t(a->kv) < m->states.kv.size() && m->states.kv[a->kv].fp8) {
         part = std::max(part,
-                        flash_gqa_split_partial_floats(m->opt.kernels.tuning, a->nh, a->nkv, a->hd, R, m->max_ctx));
+                        flash_gqa_split_partial_floats(m->opt.kernels.tuning, a->nh, a->nkv, a->hd,
+                                                       enclosing_rows ? enclosing_rows : R, m->max_ctx,
+                                                       enclosing_rows ? R : 0));
       }
       if (prefill && a->index_state >= 0)
         part = std::max(part, attention_partial_floats(std::min(R, FLYX_MAX_ROWS), a->nh, a->hd, kQsaDecodeSplits));
@@ -454,17 +465,17 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
       part = std::max(part, attention_partial_floats(ds->block, ds->nh, ds->hd, kRoundSplits));
     }
   }
-  if (n.feats) b->feats = f(slots * size_t(R) * n.feats);  // DFlash2/DSpark taps survive across layers
-  if (n.per_layer) b->pli = f(slots * size_t(R) * n.per_layer);  // every layer reads its slice
+  if (n.feats) b->feats = carry_floats(n.feats);  // DFlash2/DSpark taps survive across layers
+  if (n.per_layer) b->pli = carry_floats(n.per_layer);  // every layer reads its slice
   if (n.max_bank > 0) {
-    b->res_bank = f(slots * res_depth * R * H);
+    b->res_bank = carry_floats(res_depth * H);
     b->attn_in = f(size_t(3) * R * H);
     if (n.max_loop_rank > 0) {
-      b->prelude_cur = f(slots * size_t(R) * H);
-      b->prelude_blocks = f(slots * prelude_depth * R * H);
-      b->loop_bank = f(slots * loop_depth * R * H);
-      b->loop_bank_out = f(slots * size_t(R) * H);
-      b->loop_msg = f(slots * size_t(4) * R * H);  // a looped attention's four messages: the MoE after it reads one
+      b->prelude_cur = carry_floats(H);
+      b->prelude_blocks = carry_floats(prelude_depth * H);
+      b->loop_bank = carry_floats(loop_depth * H);
+      b->loop_bank_out = carry_floats(H);
+      b->loop_msg = carry_floats(size_t(4) * H);  // a looped attention's four messages: the MoE after it reads one
       b->ctrl_cat = f(size_t(R) * 2 * H);
       b->ctrl_gate = f(size_t(R) * n.max_loop_rank);
       b->ctrl_gf = f(size_t(R) * 2 * H);
@@ -644,15 +655,7 @@ bool layer_major_model_takes(flyx_bmodel* m, std::string* why) {
     if (why) *why = reason;
     return false;
   };
-  // Its gain is what a pass stages (offloaded experts, streamed layers) read once instead of a sub-pass at a time; with
-  // every weight resident it would only split the pass's launches.
-  if (!m->offload || !(m->offload->experts() || m->offload->maps_experts() || m->offload->layers()))
-    return no("every weight is resident: a pass stages nothing to share between sub-passes");
   if (m->layer_major_model_refusal) return no(m->layer_major_model_refusal);
-  if (residual16_model(m)) return no("a bf16 residual");
-  for (const Block& blk : m->blocks)
-    if (const auto* a = std::get_if<AttnBlock>(&blk); a && (a->sinks || a->window))
-      return no("attention blocks' sinks or sliding windows (gpt-oss's)");
   return true;
 }
 
@@ -669,8 +672,7 @@ int layer_major_sub_rows(const flyx_bmodel* m) {
   return o == kLayerMajorAuto ? m->layer_major.auto_sub : std::max(o, 0);
 }
 
-RowBufs layer_major_slot(const flyx_bmodel* m, const RowBufs& b, int slot, int first_row) {
-  const LayerMajor& lm = m->layer_major;
+RowBufs layer_major_slot(const flyx_bmodel* m, const LayerMajor& lm, const RowBufs& b, int slot, int first_row) {
   const RowNeeds& n = m->need;
   const size_t R = size_t(lm.sub_rows), H = size_t(m->hidden), j = size_t(slot);
   RowBufs v = b;
@@ -734,16 +736,43 @@ void reserve_prefill_inputs(flyx_bmodel* m, size_t embed_rows, size_t position_r
   }
 }
 
-namespace {
-// The bytes ensure_prefill_rows allocates for passes of up to `rows` rows (before the VMM granularity), laid out
-// layer-major in sub-passes of `sub` rows, or as one (sub 0).
-size_t prefill_set_bytes(const flyx_bmodel* m, int rows, int sub) {
-  LayerMajor lm = m->layer_major;
-  lm.sub_rows = lm.slots = 0;
-  if (sub > 0 && rows > sub) {
-    lm.sub_rows = sub;
-    lm.slots = layer_major_subs(rows, sub);
+LayerMajor prefill_layout(const flyx_bmodel* m, int rows, int sub_rows, LayerMajor lm) {
+  lm.sub_rows = sub_rows > 0 && rows > sub_rows ? sub_rows : 0;
+  lm.alignment = m->prefill_align;
+  lm.slots = 0;
+  lm.params = nullptr;
+  // An unaligned start can shorten the first sub-pass by up to alignment - 1 rows.
+  if (lm.sub_rows) lm.slots = layer_major_subs(int64_t(rows) + lm.alignment - 1, lm.sub_rows);
+  return lm;
+}
+
+std::vector<int> layer_major_boundaries(int rows, const LayerMajor& lm, int position) {
+  std::vector<int> ends{0};
+  // Use the requested width unless a cut would split a GDN chunk or leave a tail using round kernels.
+  for (int at = 0; rows - at > lm.sub_rows;) {
+    const int offset = int((int64_t(position) + at + lm.sub_rows) % lm.alignment);
+    int end = at + lm.sub_rows - offset;
+    const int missing = FLYX_MAX_ROWS + 1 - (rows - end);
+    if (missing > 0) end -= layer_major_subs(missing, lm.alignment) * lm.alignment;
+    ends.push_back(end);
+    at = end;
   }
+  ends.push_back(rows);
+  return ends;
+}
+
+namespace {
+template<class Alloc>
+void carve_prefill(const flyx_bmodel* m, int rows, LayerMajor* lm, RowBufs* buffers, Alloc&& take,
+                   uint64_t* carried_bytes = nullptr) {
+  alloc_rows(m, lm->sub_rows ? lm->sub_rows : rows, true, buffers, take, lm->sub_rows ? lm : nullptr,
+             carried_bytes, lm->sub_rows ? rows : 0);
+  if (lm->sub_rows) lm->params = static_cast<DevParams*>(take(size_t(lm->slots) * sizeof(DevParams)));
+}
+}  // namespace
+
+size_t prefill_layout_bytes(const flyx_bmodel* m, int rows, const LayerMajor& layout, uint64_t* carried_bytes) {
+  LayerMajor lm = layout;
   size_t total = 0;
   RowBufs probe{};
   auto count = [&](size_t bytes) {
@@ -751,9 +780,14 @@ size_t prefill_set_bytes(const flyx_bmodel* m, int rows, int sub) {
     total += (bytes + 255) / 256 * 256;
     return reinterpret_cast<void*>(uintptr_t(256) + off);
   };
-  alloc_rows(m, lm.sub_rows ? lm.sub_rows : rows, true, &probe, count, lm.sub_rows ? &lm : nullptr);
-  if (lm.sub_rows) count(size_t(lm.slots) * sizeof(DevParams));
+  if (carried_bytes) *carried_bytes = 0;
+  carve_prefill(m, rows, &lm, &probe, count, carried_bytes);
   return total;
+}
+
+namespace {
+size_t prefill_set_bytes(const flyx_bmodel* m, int rows, int sub) {
+  return prefill_layout_bytes(m, rows, prefill_layout(m, rows, sub, m->layer_major), nullptr);
 }
 
 size_t qsa_stage_layout_bytes(const flyx_bmodel* m) {
@@ -785,36 +819,22 @@ size_t qsa_stage_layout_bytes(const flyx_bmodel* m) {
 }
 
 LayerMajor layer_major_for_rows(flyx_bmodel* m, int rows, std::optional<bool> force_layer_major = std::nullopt) {
-  LayerMajor lm = m->layer_major;
-  lm.sub_rows = lm.slots = 0;
-  lm.params = nullptr;
-  if (force_layer_major.has_value() && !*force_layer_major) return lm;
-  const bool eligible =
-      force_layer_major.has_value() ? layer_major_model_takes(m, nullptr) : layer_major_takes(m, nullptr);
-  int sub = layer_major_sub_rows(m);
-  if (force_layer_major.has_value() && *force_layer_major && sub <= 0) {
-    sub = m->layer_major.auto_sub > 0 ? m->layer_major.auto_sub : std::min(rows, kMaxPrefillRows);
-  }
-  if (sub > 0 && rows > sub && eligible) {
-    lm.sub_rows = sub;
-    lm.slots = layer_major_subs(rows, sub);
-  }
-  return lm;
+  if (force_layer_major == false || !layer_major_takes(m, nullptr))
+    return prefill_layout(m, rows, 0, m->layer_major);
+  return prefill_layout(m, rows, layer_major_sub_rows(m), m->layer_major);
 }
 
 // The buffers of `rows` rows carved from `base`, the scratch header a strata session's use dirties noted, and the
 // multimodal staging where the model has vision blocks (so memory() reports it before planning).
 void carve_prefill_rows(flyx_bmodel* m, int rows, void* base, LayerMajor lm) {
-  const int R = lm.sub_rows ? lm.sub_rows : rows;
   size_t off = 0;
   auto carve = [&](size_t bytes) {
     void* q = bytes ? static_cast<unsigned char*>(base) + off : nullptr;
     off += (bytes + 255) / 256 * 256;
     return q;
   };
-  alloc_rows(m, R, true, &m->prefill_bufs, carve, lm.sub_rows ? &lm : nullptr);
+  carve_prefill(m, rows, &lm, &m->prefill_bufs, carve);
   if (lm.sub_rows) {
-    lm.params = static_cast<DevParams*>(carve(size_t(lm.slots) * sizeof(DevParams)));
     // The kernel a layer-major pass starts with, run once now: its module's lazy load took 1.5 s of the first
     // pass's host time on an RTX 5070 Ti (Linux, CUDA 13.0), the GPU idle.
     params_at(lm.params, lm.params, 0, nullptr);
@@ -1098,21 +1118,27 @@ int32_t prefill_rows_like(flyx_bmodel* m, int32_t rows, int32_t given) {
     const size_t budget = prefill_set_bytes(m, rows, 0);
     if (o == kLayerMajorAuto) {
       // The widest sub-passes whose pass of kLayerMajorAutoSubs of them fits the plain pass's memory.
-      int lo = kMinLayerMajorSubRows - 1, hi = std::min(rows, kMaxPrefillRows);
+      const int align = m->prefill_align;
+      const int minimum = layer_major_subs(kMinLayerMajorSubRows, align);
+      int lo = minimum - 1, hi = std::min(rows, kMaxPrefillRows) / align;
       while (lo < hi) {
         const int mid = lo + (hi - lo + 1) / 2;
-        if (prefill_set_bytes(m, kLayerMajorAutoSubs * mid, mid) <= budget) lo = mid;
+        const int sub = mid * align;
+        if (prefill_set_bytes(m, kLayerMajorAutoSubs * sub, sub) <= budget) lo = mid;
         else hi = mid - 1;
       }
-      if (lo < kMinLayerMajorSubRows || kLayerMajorAutoSubs * lo <= rows) return rows;
-      m->layer_major.auto_sub = lo;
-      return std::min(kLayerMajorAutoSubs * lo, kMaxLayerMajorRows);
+      const int sub = lo * align;
+      if (lo < minimum || kLayerMajorAutoSubs * sub <= rows) return rows;
+      m->layer_major.auto_sub = sub;
+      return std::min(kLayerMajorAutoSubs * sub, kMaxLayerMajorRows);
     }
+    const int sub = layer_major_sub_rows(m);
+    if (sub <= 0 || sub % m->prefill_align) return rows;
     int lo = rows, hi = kMaxLayerMajorRows;
-    if (lo >= hi || prefill_set_bytes(m, lo, o) > budget) return rows;
+    if (lo >= hi || prefill_set_bytes(m, lo, sub) > budget) return rows;
     while (lo < hi) {  // the bytes grow with the rows
       const int mid = lo + (hi - lo + 1) / 2;
-      if (prefill_set_bytes(m, mid, o) <= budget) lo = mid;
+      if (prefill_set_bytes(m, mid, sub) <= budget) lo = mid;
       else hi = mid - 1;
     }
     return lo;
@@ -1166,7 +1192,7 @@ int ensure_prefill_rows(flyx_bmodel* m, int rows, std::optional<bool> force_laye
 // 37K-token prompt, RTX 5070 Ti: 2048, 1536 and 1024 rows after lending 9, 8 and 5 experts a layer).  While the lent
 // pages are kept (keep_lent_pages), over them first, what they do not cover in new pages of the granularity, and what
 // of them the buffers leave freed: no device memory a lend freed is taken again (LentPages).
-int alloc_loan_prefill(flyx_bmodel* m, flyx_plan* p, int rows) {
+int alloc_prefill_buffers(flyx_bmodel* m, flyx_plan* p, int rows) {
   std::lock_guard<std::mutex> lock(m->prefill_mu);
   void* base = nullptr;
   size_t total = 0, held = 0;
@@ -1174,11 +1200,10 @@ int alloc_loan_prefill(flyx_bmodel* m, flyx_plan* p, int rows) {
   bool keeping = false;
   {
     std::lock_guard<std::mutex> kept(m->lent_pages.mu);
-    keeping = m->lent_pages.on;
+    keeping = p->temporary && m->lent_pages.on;
   }
   try {
-    auto align256 = [](size_t bytes) { return (bytes + 255) / 256 * 256; };
-    total = prefill_set_bytes(m, rows, 0);  // laid out as one pass: a temporary plan runs no layer-major passes
+    total = prefill_layout_bytes(m, rows, p->owned_layer_major, nullptr);
     base = keeping ? lent_pages_range(total, pieces.get(), &m->lent_pages) : device_pieces(total, pieces.get());
     if (keeping) m->lent_pages.free_kept();  // what the buffers leave: the loan's lent bytes less its workspace
     held = pieces->bytes;
@@ -1189,9 +1214,9 @@ int alloc_loan_prefill(flyx_bmodel* m, flyx_plan* p, int rows) {
     }
     CK(cudaMemset(base, 0, total));
     size_t off = 0;
-    alloc_rows(m, rows, true, &p->loan_bufs, [&](size_t bytes) {
+    carve_prefill(m, rows, &p->owned_layer_major, &p->owned_prefill_bufs, [&](size_t bytes) {
       void* q = bytes ? static_cast<unsigned char*>(base) + off : nullptr;
-      off += align256(bytes);
+      off += (bytes + 255) / 256 * 256;
       return q;
     });
     CK(cudaDeviceSynchronize());
@@ -1200,38 +1225,38 @@ int alloc_loan_prefill(flyx_bmodel* m, flyx_plan* p, int rows) {
       pieces.reset();  // (its release unmaps what it mapped)
     else if (base)
       cudaFree(base);
-    p->loan_alloc = nullptr;
-    p->loan_bytes = 0;
-    p->loan_bufs = {};
+    p->owned_prefill_alloc = nullptr;
+    p->owned_prefill_bytes = 0;
+    p->owned_prefill_bufs = {};
     const bool oom = dynamic_cast<const OutOfDeviceMemory*>(&e) != nullptr;
     return (oom ? fail_oom : fail)(std::string("loan prefill buffers: ") + e.what());
   }
-  p->loan_alloc = base;
-  p->loan_bytes = held;
-  p->loan_pieces = std::move(pieces);
-  m->loan_prefill_bytes.fetch_add(held, std::memory_order_relaxed);
+  p->owned_prefill_alloc = base;
+  p->owned_prefill_bytes = held;
+  p->owned_prefill_pieces = std::move(pieces);
+  m->owned_prefill_bytes.fetch_add(held, std::memory_order_relaxed);
   return 0;
 }
 
-void free_loan_prefill(flyx_bmodel* m, flyx_plan* p) {
-  if (!p || !p->loan_alloc) return;
+void free_prefill_buffers(flyx_bmodel* m, flyx_plan* p) {
+  if (!p || !p->owned_prefill_alloc) return;
   if (m) {
     std::lock_guard<std::mutex> lock(m->prefill_mu);
     if (m->prefill_ev) cudaEventSynchronize(m->prefill_ev);
-    if (p->loan_pieces)
-      p->loan_pieces.reset();
+    if (p->owned_prefill_pieces)
+      p->owned_prefill_pieces.reset();
     else
-      cudaFree(p->loan_alloc);
-    m->loan_prefill_bytes.fetch_sub(p->loan_bytes, std::memory_order_relaxed);
-  } else if (p->loan_pieces) {
-    p->loan_pieces->lent = nullptr;  // no model: its pages freed
-    p->loan_pieces.reset();
+      cudaFree(p->owned_prefill_alloc);
+    m->owned_prefill_bytes.fetch_sub(p->owned_prefill_bytes, std::memory_order_relaxed);
+  } else if (p->owned_prefill_pieces) {
+    p->owned_prefill_pieces->lent = nullptr;  // no model: its pages freed
+    p->owned_prefill_pieces.reset();
   } else {
-    cudaFree(p->loan_alloc);
+    cudaFree(p->owned_prefill_alloc);
   }
-  p->loan_alloc = nullptr;
-  p->loan_bytes = 0;
-  p->loan_bufs = {};
+  p->owned_prefill_alloc = nullptr;
+  p->owned_prefill_bytes = 0;
+  p->owned_prefill_bufs = {};
 }
 
 int keep_lent_pages(flyx_bmodel* m, int32_t on) {
@@ -1958,7 +1983,7 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
   out->weights = m->bytes;
   {
     std::lock_guard<std::mutex> lock(m->prefill_mu);
-    out->workspace = m->prefill_bytes + m->loan_prefill_bytes.load(std::memory_order_relaxed) +
+    out->workspace = m->prefill_bytes + m->owned_prefill_bytes.load(std::memory_order_relaxed) +
                      m->qsa_stage_held.load(std::memory_order_acquire) +
                      m->prefill_embeds_cap * sizeof(float) +
                      m->prefill_embed_rows_cap * sizeof(int32_t) +
@@ -2990,6 +3015,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   // A layer-major pass writes its rows to a ring a sub-pass at a time (LayerMajor): the rings hold a sub-pass's rows.
   s->pass_cap = prefill_rows;
   s->rows_cap = sub_rows ? std::min(prefill_rows, std::max(sub_rows, FLYX_MAX_ROWS)) : prefill_rows;
+  if (!m->owned_prefill_widths.empty()) s->rows_cap = std::max(s->rows_cap, *m->owned_prefill_widths.rbegin());
   s->profile = m->opt.profile;
   s->graphs = m->opt.graphs;
   if (!s->dry) {

@@ -2154,6 +2154,7 @@ const flyx_backend_api kApi = {
     opened_expert_split,
     estimate_load_layout_with_pinned_room,
     open_layout_with_pinned_room,
+    prefill_workspace,
 };
 
 }  // namespace flyx::cuda

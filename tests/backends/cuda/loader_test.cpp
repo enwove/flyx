@@ -282,12 +282,12 @@ void oom_paths() {
     allocation_error = cudaErrorMemoryAllocation;
     const int rc = lower(&m, &wide, &tmp);
     allocation_error = cudaSuccess;
-    const size_t held = m.loan_prefill_bytes.load();
-    require(rc == 0 && tmp && tmp->loan_pieces && tmp->loan_bytes == held && held % vmm_granularity() == 0 &&
+    const size_t held = m.owned_prefill_bytes.load();
+    require(rc == 0 && tmp && tmp->owned_prefill_pieces && tmp->owned_prefill_bytes == held && held % vmm_granularity() == 0 &&
                 m.prefill_rows <= 32,
             "a temporary plan's buffers in device pieces, one allocation refused");
     if (tmp) plan_free(tmp);
-    require(m.loan_prefill_bytes.load() == 0, "a temporary plan's pieces freed with it");
+    require(m.owned_prefill_bytes.load() == 0, "a temporary plan's pieces freed with it");
   }
 
   // The pass cap, 16,384 rows (kMaxPrefillRows): a prefill loan's widest pass on real checkpoints was 13,312 rows.  A
@@ -1054,8 +1054,8 @@ void mapped_plane_alignment() {
     }
     size_t rooms = room_calls;
     flyx_plan* tmp = nullptr;
-    require(api->lower(m, &wide, &tmp) == 0 && tmp && tmp->loan_pieces, "a loan's temporary plan lowers");
-    const auto& ws = tmp->loan_pieces->handles;
+    require(api->lower(m, &wide, &tmp) == 0 && tmp && tmp->owned_prefill_pieces, "a loan's temporary plan lowers");
+    const auto& ws = tmp->owned_prefill_pieces->handles;
     require(!ws.empty() && ws.size() <= lent, "the fixture's workspace fits in the lent pages");
     require(std::all_of(ws.begin(), ws.end(), [&](unsigned long long h) { return lent_handles.count(h) != 0; }),
             "the workspace maps the lent device pages");
@@ -9400,7 +9400,24 @@ void explicit_program_order_overrides_option() {
   flyx_opened_placement placed{};
   require(api->opened_placement(m, &placed) == 0, "Blocking3: opened_placement after lower");
   require(placed.prefill_order == FLYX_OBSERVED_ORDER_PASS_BY_PASS && !m->prefill_lm_active,
-          "Blocking3: explicit PASS_BY_PASS overrides prefill_layer_major=4");
+          "Blocking3: explicit PASS_BY_PASS overrides prefill_layer_major=64");
+  flyx_program layered = prog;
+  layered.order = FLYX_PROGRAM_ORDER_LAYER_BY_LAYER;
+  layered.sub_rows = 48;
+  uint64_t workspace = 0, carried = 0;
+  require(api->prefill_workspace(m, &layered, &workspace, &carried) == 0 &&
+              carried == sizeof(int) + H * sizeof(float),
+          "the exact quote includes all carried row fields");
+  for (int temporary : {0, 1}) {
+    layered.temporary = temporary;
+    flyx_plan* other = nullptr;
+    require(api->lower(m, &layered, &other) == 0 && other != nullptr,
+            "lower the requested layer-major layout on an all-resident model");
+    require(other->owned_layer_major.sub_rows == 48 && other->owned_layer_major.params && other->owned_prefill_bytes == workspace,
+            "both owned and temporary layer-major buffers match their exact quote");
+    require(!m->prefill_lm_active, "lowering an independent plan leaves the shared pass-by-pass layout alone");
+    api->plan_free(other);
+  }
   api->plan_free(plan);
   api->close(m);
 }

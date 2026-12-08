@@ -71,14 +71,16 @@ inline constexpr bool flash_gqa_split_has_reachable(int sku, int nh, int nkv, in
 
 // Peak float count required across all reachable split-KV bands for (max_rows, max_ctx).
 // Returns 0 when max_ctx < prefix_min (e.g. ctx = 4096 with prefix_min = 6144) or on GPUs without rules.
-inline constexpr size_t flash_gqa_split_partial_floats(int sku, int nh, int nkv, int hd, int max_rows, int max_ctx) {
+inline constexpr size_t flash_gqa_split_partial_floats(int sku, int nh, int nkv, int hd, int max_rows, int max_ctx,
+                                                            int sub_rows = 0) {
   if (sku < 0) return 0;
   size_t need = 0;
   for (const auto& rule : tables::kFlashGqaSplit) {
     if (rule.sku == sku && rule.nh == nh && rule.nkv == nkv && rule.hd == hd) {
       const int rows = flash_gqa_split_reachable_rows(rule, max_rows, max_ctx);
       if (rows > 0) {
-        const size_t floats = flash_gqa_split_floats(rows, nh, hd, rule.splits);
+        const size_t floats = flash_gqa_split_floats(sub_rows > 0 ? std::min(rows, sub_rows) : rows,
+                                                    nh, hd, rule.splits);
         if (floats > need) need = floats;
       }
     }

@@ -702,40 +702,41 @@ class ExpertNodeHold {
 // A layer-major pass (LayerMajor): every node over the sub-passes in turn, each sub-pass a pass of its own rows at its
 // own position (s->position and s->P moved to it), with its slot of the buffers a node leaves to the next and its own
 // AttnRes counters.  A streamed layer's weights are leased and an offloaded MoE's cold experts staged once a node.
-// The attentions' stagings are ordered node by node, a node's sub-passes in turn, each item copying ahead what was
-// written before its own sub-pass.  A session with pageable K/V (whose GPU tail ring holds a sub-pass's rows) moves
+// The attentions stage after the earlier sub-pass's cache writes. A session with pageable K/V moves
 // each pageable cache's rows of a sub-pass to host memory right after its attention's sub-pass, and stages in turn on
 // the pass's stream (no copy ahead: the next sub-pass's staging reads host memory the flush before it wrote).
 void forward_layer_major(const Pass& ps) {
   auto* s = ps.s;
   const flyx_bmodel* m = s->m;
-  const LayerMajor& lm = m->layer_major;
+  const LayerMajor& lm = layer_major_of(ps.p);
   const cudaStream_t st = ps.v.L.st;
-  const int rows = ps.rows, subs = layer_major_subs(rows, lm.sub_rows), H = m->hidden;
+  const int H = m->hidden, pos0 = s->position, snap = s->pass_snap;
+  const auto first = layer_major_boundaries(ps.rows, lm, pos0);
+  const int subs = int(first.size()) - 1;
   if (subs > lm.slots || !lm.params) throw std::logic_error("cuda: a layer-major pass past its buffers");
-  std::vector<int> first(static_cast<size_t>(subs) + 1);
-  for (int j = 0; j <= subs; ++j) first[size_t(j)] = layer_major_first(rows, subs, j);
-  const int pos0 = s->position;
   DevParams* const P0 = s->P;
   struct Restore {
     flyx_seq* s;
-    int position;
+    int position, snapshot;
     DevParams* P;
     ~Restore() {
       s->position = position;
+      s->pass_snap = snapshot;
       s->P = P;
     }
-  } restore{s, pos0, P0};
+  } restore{s, pos0, snap, P0};
   std::vector<ResState> res(static_cast<size_t>(subs));
   std::vector<Pass> sub(static_cast<size_t>(subs), ps);
   for (int j = 0; j < subs; ++j) {
     Pass& q = sub[size_t(j)];
     q.rows = first[size_t(j) + 1] - first[size_t(j)];
     if (q.rows <= FLYX_MAX_ROWS) throw std::logic_error("cuda: a layer-major sub-pass of a round's rows");
-    q.v.b = layer_major_slot(m, ps.v.b, j, first[size_t(j)]);
+    q.v.b = layer_major_slot(m, lm, ps.v.b, j, first[size_t(j)]);
     q.sample_last = ps.sample_last && j + 1 == subs;
     q.sub = j;
     q.subs = subs;
+    q.enclosing_rows = ps.rows;
+    q.enclosing_position = pos0;
     q.embed_lo = nullptr;
     if (ps.embed_lo) {
       const int lo = ps.embed_lo[j], hi = ps.embed_lo[j + 1];
@@ -752,6 +753,9 @@ void forward_layer_major(const Pass& ps) {
   auto at = [&](int j) {
     s->position = pos0 + first[size_t(j)];
     s->P = lm.params + j;
+    // A recurrent layer saves exactly the sub-pass containing the checkpoint. At a cut the next sub-pass
+    // saves its input state, which is the preceding sub-pass's output state.
+    s->pass_snap = snap >= s->position && snap < s->position + sub[size_t(j)].rows ? snap : -1;
   };
   const size_t nodes = ps.p->nodes.size();
   const bool pageable = !s->page_layers.empty();
@@ -771,39 +775,9 @@ void forward_layer_major(const Pass& ps) {
       s->prof_ev.push_back(e);
     }
   if (prof) CK(cudaEventRecord(s->prof_ev[0], s->st));
-  // The attentions' stagings in the order they read them: node by node, its sub-passes in turn (forward_nodes'
-  // stage_kv at each sub-pass's position and rows; a prefill reads no copy).
-  std::vector<flyx_seq::StageItem> staged;
-  int parity = 0;
-  for (size_t i = 0; i < nodes && !pageable; ++i) {
-    const int kv_idx = kv_of(i);
-    if (kv_idx < 0) continue;
-    const KvBuf& kb = s->kv[size_t(kv_idx)];
-    if (!kb.vk) continue;
-    for (int j = 0; j < subs; ++j) {
-      at(j);
-      const int r = sub[size_t(j)].rows;
-      if (const int windows = s->windows(kb, r)) {
-        const int from = s->window_from(kb), len = s->window_len(kb), end_pos = s->position + r;
-        for (int w = 0; w < windows; ++w) {
-          const int w0 = from + w * len;
-          flyx_seq::StageItem x{kv_idx, false, w0, std::min(end_pos, w0 + len), parity};
-          x.pass_at = s->position;
-          x.pass_params = s->P;
-          staged.push_back(x);
-          parity = kb.wslot[1] >= 0 ? parity ^ 1 : 0;
-        }
-      } else if (!s->reads_direct(kb, r, false)) {
-        flyx_seq::StageItem x{kv_idx, false};
-        x.pass_at = s->position;
-        x.pass_params = s->P;
-        staged.push_back(x);
-      }
-    }
-  }
-  s->position = pos0;
-  s->P = P0;
-  s->stage_begin(std::move(staged), st);
+  // Earlier sub-passes write into the same cache a later one reads. A copy launched ahead on another
+  // stream (including a different staging parity) could read that range before its producer writes it.
+  s->stage_begin({}, st);
   // A MoE node's cold experts start their copies as soon as the MoE node before it let their slots go (after its last
   // sub-pass's use of each), beside the nodes between them: the attention over every sub-pass.
   auto moe_at = [&](size_t from) {
@@ -876,8 +850,8 @@ void forward_layer_major(const Pass& ps) {
 }  // namespace
 
 void forward(const Pass& ps, int copy_prefix) {
-  const int sub_rows = layer_major_rows_of(ps.p);
-  if (!ps.round && ps.sub < 0 && sub_rows > 0 && ps.rows > sub_rows) return forward_layer_major(ps);
+  const int sub_rows = ps.round ? 0 : layer_major_rows_of(ps.p);
+  if (ps.sub < 0 && sub_rows > 0 && ps.rows > sub_rows) return forward_layer_major(ps);
   forward_nodes(ps, 0, ps.p->nodes.size(), copy_prefix);
 }
 
@@ -1114,10 +1088,10 @@ namespace {
 // The AttnRes bank's, the prelude's and the loop bank's deepest entries a prefill plan keeps (the counters
 // run_node and the attentions keep: RES_RESET, a pushing attention, LOOP_PRELUDE, LOOP_NEXT): a layer-major pass's
 // slots hold these, not RowNeeds::max_bank.
-void layer_major_depths(const flyx_plan& p, LayerMajor* lm) {
+int layer_major_depths(flyx_bmodel* m, const flyx_program& prog, LayerMajor* lm) {
   int res = 0, prelude = 0, loop = 0;
-  for (size_t i = 0; i < p.nodes.size(); ++i) {
-    const flyx_node& n = p.nodes[i];
+  for (int i = 0; i < prog.n_nodes; ++i) {
+    const flyx_node& n = prog.nodes[i];
     if (n.kind == FLYX_NODE_RES_RESET) {
       res = prelude = loop = 0;
     } else if (n.kind == FLYX_NODE_LOOP_PRELUDE) {
@@ -1125,15 +1099,64 @@ void layer_major_depths(const flyx_plan& p, LayerMajor* lm) {
     } else if (n.kind == FLYX_NODE_LOOP_NEXT) {
       loop = std::max(0, res - (prelude + 1));
       res = prelude;
-    } else if (n.kind == FLYX_NODE_RUN && p.block[i]) {
-      if (const auto* a = std::get_if<RelAttnBlock>(p.block[i]); a && a->res_push) ++res;
+    } else if (n.kind == FLYX_NODE_RUN) {
+      std::string err;
+      const Block* block = block_of(m, n, &err);
+      if (!err.empty()) return fail("prefill layout: " + err);
+      if (const auto* a = block ? std::get_if<RelAttnBlock>(block) : nullptr; a && a->res_push) ++res;
     }
     lm->res_depth = std::max(lm->res_depth, res);
     lm->prelude_depth = std::max(lm->prelude_depth, prelude);
     lm->loop_depth = std::max(lm->loop_depth, loop);
   }
+  lm->depths = true;
+  return 0;
+}
+
+bool prefill_sub_rows_valid(int rows, int sub_rows, int alignment) {
+  if (rows <= sub_rows) return true;
+  // Both sides of a cut must use the prefill kernels. An aligned cut may have to move by one
+  // chunk when it would leave a tail on the round kernels.
+  const int minimum = 2 * FLYX_MAX_ROWS + alignment;
+  return sub_rows >= minimum && sub_rows % alignment == 0;
+}
+
+int explicit_prefill_layout(flyx_bmodel* m, const flyx_program& prog, LayerMajor* out) {
+  if (prog.phase != FLYX_PHASE_PREFILL || prog.max_rows < 1 ||
+      prog.n_nodes < 1 || !prog.nodes)
+    return fail("prefill layout: invalid prefill program");
+  if (prog.order == FLYX_PROGRAM_ORDER_PASS_BY_PASS) {
+    if (prog.sub_rows != 0 || prog.max_rows > kMaxPrefillRows)
+      return fail("prefill layout: invalid pass_by_pass width");
+    return 0;
+  }
+  if (prog.order != FLYX_PROGRAM_ORDER_LAYER_BY_LAYER)
+    return fail("prefill layout: an explicit order is required");
+  std::string reason;
+  if (!layer_major_model_takes(m, &reason)) return fail("prefill layout: " + reason);
+  if ((m->max_ctx > 0 && prog.max_rows > m->max_ctx) || prog.sub_rows <= 0 || prog.sub_rows > kMaxPrefillRows)
+    return fail("prefill layout: pass exceeds context or sub-pass exceeds kernel row capacity");
+  if (!prefill_sub_rows_valid(prog.max_rows, prog.sub_rows, m->prefill_align))
+    return fail("prefill layout: sub_rows cannot keep both sides of a cut on the prefill kernels and alignment");
+  if (const int rc = layer_major_depths(m, prog, out); rc != 0) return rc;
+  *out = prefill_layout(m, prog.max_rows, prog.sub_rows, *out);
+  return 0;
 }
 }  // namespace
+
+int prefill_workspace(flyx_bmodel* m, const flyx_program* prog, uint64_t* bytes, uint64_t* carried_bytes_per_row) {
+  if (!m || !prog || !bytes || !carried_bytes_per_row) return fail("prefill_workspace: missing argument");
+  try {
+    LayerMajor lm;
+    if (const int rc = explicit_prefill_layout(m, *prog, &lm); rc != 0) return rc;
+    const size_t layout_bytes = prefill_layout_bytes(m, prog->max_rows, lm, carried_bytes_per_row);
+    const size_t gran = vmm_supported() ? vmm_granularity() : 1;
+    *bytes = (layout_bytes + gran - 1) / gran * gran;
+    return 0;
+  } catch (const std::exception& e) {
+    return fail_exception(e, "prefill_workspace: ");
+  }
+}
 
 int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
   // ABI 90 (PR 4): the program names the exact path. 0/auto keeps the backend's old heuristic (default-off
@@ -1142,13 +1165,11 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
     return fail("lower: no such cold_path");
   if (prog->order < FLYX_PROGRAM_ORDER_AUTO || prog->order > FLYX_PROGRAM_ORDER_LAYER_BY_LAYER)
     return fail("lower: no such order");
-  if (prog->order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER) {
-    if (prog->phase != FLYX_PHASE_PREFILL)
-      return fail("lower: layer_by_layer order is only valid for prefill programs");
-    if (prog->temporary)
-      return fail("lower: layer_by_layer order is unsupported on temporary prefill plans");
-    if (!layer_major_model_takes(m, nullptr))
-      return fail("lower: layer_by_layer order on a model whose passes run as one");
+  LayerMajor explicit_layout;
+  const bool explicit_layer = prog->order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER;
+  if (!explicit_layer && prog->sub_rows != 0) return fail("lower: sub_rows requires layer_by_layer order");
+  if (explicit_layer) {
+    if (const int rc = explicit_prefill_layout(m, *prog, &explicit_layout); rc != 0) return rc;
   }
   if (prog->cold_path != FLYX_PROGRAM_COLD_AUTO && m->offload) {
     const OffloadRuntime* o = m->offload.get();
@@ -1195,20 +1216,22 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
     return 0;
   }
   // A layer-major prefill pass (LayerMajor) holds more rows: its sub-passes are kMaxPrefillRows at most.
-  // A temporary plan (a prefill loan's) runs its passes as one unless explicitly rejected above.
-  // ABI 90 explicit order overrides the option: pass_by_pass forces one pass, layer_by_layer requires model support.
+  // An explicit order overrides the legacy option. Explicit layer-major plans keep their exact layout
+  // alongside shared legacy buffers so lowering or running another plan cannot reconfigure them.
   const bool layer_major_auto = prog->phase == FLYX_PHASE_PREFILL && !prog->temporary && layer_major_takes(m, nullptr);
   const bool layer_major = prog->phase == FLYX_PHASE_PREFILL &&
                            (prog->order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER ||
                             (prog->order == FLYX_PROGRAM_ORDER_AUTO && layer_major_auto));
-  const bool layered =
-      layer_major && (prog->order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER || layer_major_sub_rows(m) > 0);
+  const int legacy_sub_rows = layer_major_sub_rows(m);
+  const bool layered = layer_major && (explicit_layer || legacy_sub_rows > 0);
+  if (!explicit_layer && layered && !prefill_sub_rows_valid(prog->max_rows, legacy_sub_rows, m->prefill_align))
+    return fail("lower: prefill_layer_major sub-pass width does not fit the recurrence alignment");
   if (prog->phase == FLYX_PHASE_PREFILL && !layered && prog->max_rows > kMaxPrefillRows)
     return fail("prefill passes of " + std::to_string(prog->max_rows) + " rows: the CUDA backend's passes take " +
                 std::to_string(kMaxPrefillRows) + " at most (--prefill-chunk 1 to " + std::to_string(kMaxPrefillRows) +
                 ")");
   if (prog->max_rows < 1 || (prog->phase == FLYX_PHASE_ROUND && prog->max_rows > m->wide_rows) ||
-      prog->max_rows > (layered ? kMaxLayerMajorRows : kMaxPrefillRows))
+      (!explicit_layer && prog->max_rows > (layered ? kMaxLayerMajorRows : kMaxPrefillRows)))
     return fail("bad row count");
   // A wide round (more rows than FLYX_MAX_ROWS): given drafts in a chain or a tree, the generic regions on every row's
   // 1..16-row bits (Launch::round_rows).
@@ -1218,6 +1241,8 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
   p->phase = prog->phase;
   p->width = prog->width;
   p->max_rows = prog->max_rows;
+  p->temporary = prog->temporary != 0;
+  p->pass_by_pass = prog->order == FLYX_PROGRAM_ORDER_PASS_BY_PASS;
   p->nodes.assign(prog->nodes, prog->nodes + prog->n_nodes);
   std::map<std::string, int> used;
   int most = 0;  // drafts the round may verify: up to a full round of given ones, else what its drafter proposes
@@ -1330,12 +1355,22 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
     // A temporary plan (a prefill loan's) has row buffers of its own: growing the shared ones while sessions live would
     // keep the old pieces mapped beside the new until every session let go of them (ensure_prefill_rows).  It is not
     // one of prefill_plans: the shared buffers' rows are the other plans'.
-    if (prog->temporary) {
-      if (const int rc = alloc_loan_prefill(m, p.get(), prog->max_rows); rc != 0) return rc;
+    if (prog->temporary || explicit_layer) {
+      p->owned_layer_major = explicit_layout;
+      if (const int rc = alloc_prefill_buffers(m, p.get(), prog->max_rows); rc != 0) return rc;
+      if (!p->temporary) {
+        try {
+          std::lock_guard<std::mutex> lock(m->prefill_mu);
+          m->owned_prefill_widths.insert(explicit_layout.sub_rows ? explicit_layout.sub_rows : p->max_rows);
+        } catch (const std::exception& e) {
+          free_prefill_buffers(m, p.get());
+          return fail_exception(e, "lower: remember prefill sub-pass width: ");
+        }
+      }
     } else {
       if (layer_major) {
         LayerMajor depths = m->layer_major;
-        layer_major_depths(*p, &depths);
+        if (const int rc = layer_major_depths(m, *prog, &depths); rc != 0) return rc;
         if (depths.res_depth != m->layer_major.res_depth || depths.prelude_depth != m->layer_major.prelude_depth ||
             depths.loop_depth != m->layer_major.loop_depth) {
           std::lock_guard<std::mutex> lock(m->prefill_mu);
@@ -1350,14 +1385,8 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
         if (!layer_major_takes(m, &why))
           std::fprintf(stderr, "flyx-cuda: prefill passes run as one, not layer-major: %s\n", why.c_str());
       }
-      const std::optional<bool> force_lm =
-          prog->order == FLYX_PROGRAM_ORDER_AUTO
-              ? std::nullopt
-              : std::optional<bool>(prog->order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER);
+      const std::optional<bool> force_lm = p->pass_by_pass ? std::optional<bool>(false) : std::nullopt;
       if (const int rc = ensure_prefill_rows(m, prog->max_rows, force_lm); rc != 0) return rc;
-      if (prog->order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER && !m->prefill_lm_active)
-        return fail("lower: layer_by_layer order did not activate layer-major prefill buffers for max_rows=" +
-                    std::to_string(prog->max_rows));
       if (m->verbose && m->layer_major.sub_rows)
         std::fprintf(stderr,
                      "flyx-cuda: prefill passes of up to %d rows layer-major in sub-passes of %d rows (banks %d/%d/%d)\n",
@@ -1390,8 +1419,14 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
 
 void plan_free(flyx_plan* p) {
   if (p && p->phase == FLYX_PHASE_ROUND) forget_graphs(p->m, p);
-  if (p && p->loan_alloc) {
-    free_loan_prefill(p->m, p);
+  if (p && p->owned_prefill_alloc) {
+    if (!p->temporary) {
+      const int width = p->owned_layer_major.sub_rows ? p->owned_layer_major.sub_rows : p->max_rows;
+      std::lock_guard<std::mutex> lock(p->m->prefill_mu);
+      auto& widths = p->m->owned_prefill_widths;
+      if (const auto at = widths.find(width); at != widths.end()) widths.erase(at);
+    }
+    free_prefill_buffers(p->m, p);
   } else if (p && p->phase == FLYX_PHASE_PREFILL && p->m) {  // the buffers keep its rows until a narrower plan is lowered
     std::lock_guard<std::mutex> lock(p->m->prefill_mu);
     if (const auto it = p->m->prefill_plans.find(p->max_rows); it != p->m->prefill_plans.end())

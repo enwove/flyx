@@ -89,7 +89,7 @@ extern "C" {
  *         and the head.  The blocks change their layout again.  A backend of any other ABI is refused
  *         (flyx_backend_abi_compatible): the core and its backends are built together, at one ABI, and none reads an
  *         older table. */
-#define FLYX_BACKEND_ABI_VERSION 92u
+#define FLYX_BACKEND_ABI_VERSION 93u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1166,7 +1166,9 @@ typedef struct {
   int32_t earlier_checkpoints;
   /* ABI 75: a prefill plan of its own (a prefill loan's wider passes): nonzero, its row buffers are its
    * own, allocated and zeroed by lower and freed by plan_free, and the load's shared prefill buffers and width are left
-   * as they are (the sessions keep reading them).  0: the plan borrows the load's buffers, grown to max_rows. */
+   * as they are (the sessions keep reading them). 0: a pass-by-pass or auto plan borrows the load's buffers,
+   * grown to max_rows. An explicit layer-by-layer plan owns its row buffers for the requested layout.
+   * Only a temporary plan may use retained expert pages. */
   int32_t temporary;
   /* ABI 90 (PR 4): the exact execution path the backend runs (0 = auto: the backend's old heuristic, as before;
    * nonzero: the backend executes exactly this path and never auto-chooses another). cold_path: 0 auto,
@@ -1174,6 +1176,8 @@ typedef struct {
    * these (auto), so default-off behavior is identical. */
   int32_t cold_path;
   int32_t order;
+  /* ABI 93: maximum rows per sub-pass for explicit layer_by_layer. Required in that order, zero otherwise. */
+  int32_t sub_rows;
 } flyx_program;
 /* flyx_program ABI 90 path values (0 = auto in each axis). */
 enum {
@@ -2167,6 +2171,12 @@ typedef struct flyx_backend_api {
                                              flyx_load_estimate* out, flyx_dense_stream_estimate* dense);
   int (*open_layout_with_pinned_room)(const flyx_model_desc* desc, const flyx_open_layout_options* opts,
                                     uint64_t free_pinned_ram_bytes, flyx_bmodel** out);
+  /* ABI 93: quote the exact prefill row layout of a loaded model and explicit program, without allocating.
+   * device_bytes includes per-buffer alignment and device page rounding for one row buffer set. Separately shared
+   * staging, per-sequence caches and other live plans are billed independently. carried_bytes_per_row counts the
+   * fields that keep a slot per sub-pass. */
+  int (*prefill_workspace)(flyx_bmodel* m, const flyx_program* program, uint64_t* device_bytes,
+                           uint64_t* carried_bytes_per_row);
 } flyx_backend_api;
 
 /* A backend of this ABI, its whole table: the core and its backends are built together, and a table of any other ABI
