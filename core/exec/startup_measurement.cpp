@@ -165,7 +165,7 @@ bool has_transfer_point(const std::vector<plan::LogicalMeasurementSeries>& index
 }
 
 bool has_residency_series_pair(const plan::SpeedTable& speed, plan::ResidencySeries::Direction dir,
-                               int min_small_samples, size_t min_points) {
+                               int min_small_samples, size_t min_points, double largest_required = 0.0) {
   for (const auto& rs : speed.residency_series) {
     if (rs.direction != dir) continue;
     std::vector<plan::ResidencySeries::Point> sorted = rs.points;
@@ -185,6 +185,7 @@ bool has_residency_series_pair(const plan::SpeedTable& speed, plan::ResidencySer
       if (!dup) uniq.push_back(p);
     }
     if (uniq.size() < min_points) continue;
+    if (uniq.back().bytes < largest_required && !near_val(uniq.back().bytes, largest_required)) continue;
     if (uniq[0].sample_count < min_small_samples) continue;
     const int min_large_samples = std::min(min_small_samples, 2);
     size_t valid_count = 1;
@@ -886,13 +887,17 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
     out.concurrent_ram_cpu_threads = std::max(1, baked.cpu_threads);
   }
 
-  push_unique_pos(out.residency_shrink_bytes, residency_sizes.small_shrink_bytes);
-  push_unique_pos(out.residency_shrink_bytes, residency_sizes.large_shrink_bytes);
-  std::sort(out.residency_shrink_bytes.begin(), out.residency_shrink_bytes.end());
-
-  push_unique_pos(out.residency_grow_bytes, residency_sizes.small_grow_bytes);
-  push_unique_pos(out.residency_grow_bytes, residency_sizes.large_grow_bytes);
-  std::sort(out.residency_grow_bytes.begin(), out.residency_grow_bytes.end());
+  auto residency_sizes_for = [&](std::vector<double>& out_sizes, double smallest, double largest) {
+    push_unique_pos(out_sizes, smallest);
+    const int bins = std::max(1, residency_sizes.subdivisions);
+    for (int i = 1; i <= bins; ++i) {
+      const double bytes = largest * i / bins;
+      if (bytes > smallest) push_unique_pos(out_sizes, bytes);
+    }
+    std::sort(out_sizes.begin(), out_sizes.end());
+  };
+  residency_sizes_for(out.residency_shrink_bytes, residency_sizes.small_shrink_bytes, residency_sizes.large_shrink_bytes);
+  residency_sizes_for(out.residency_grow_bytes, residency_sizes.small_grow_bytes, residency_sizes.large_grow_bytes);
 
   out.measure_graph_capture = measure_graph_capture;
   return out;
@@ -1340,8 +1345,6 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
   // and {up.bytes, up.ms} directly from flyx_residency_cost, NEVER scaling rates onto synthetic sizes.
   struct SharedResidencySamples {
     struct Tier {
-      bool measured = false;
-      int delta = 0;
       double shrink_bytes = 0;
       uint32_t shrink_pages = 0;
       bool shrink_host_mirror = false;
@@ -1355,14 +1358,14 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
       int graph_invalidations = 0;
       int sample_count = 0;
     };
-    std::vector<Tier> tiers;  // [0]=small_delta, [1]=large_delta
+    std::vector<Tier> tiers;  // whole measurements, smallest first
     double small_req_bytes[2] = {0.0, 0.0};  // requested bytes mapped to small tier per direction
     bool probed = false;
     bool probe_ok = false;
     std::string error;
   };
   auto res_cache = std::make_shared<SharedResidencySamples>();
-  res_cache->tiers.resize(2);
+  res_cache->tiers.resize(1);
 
   ops.measure_residency = [api, bm_for_residency, experts_home_arg = experts_home, res_cache,
                            home_layers = std::move(home_layers)](plan::ResidencySeries::Direction dir, double bytes,
@@ -1471,8 +1474,6 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
           ++got;
         }
         if (got < target_samples || !(s_bytes > 0) || !(g_bytes > 0)) return false;
-        out_t->measured = true;
-        out_t->delta = delta;
         out_t->shrink_bytes = s_bytes;
         out_t->shrink_pages = s_pages;
         out_t->shrink_host_mirror = (s_bytes < g_bytes);
@@ -1521,28 +1522,50 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
         return r;
       }
 
-      // 2. Discover genuinely distinct large_delta moving strictly more bytes than small_delta.
-      // Section 11b Item 9: large residency delta uses 2 timed samples (minimum required) to save first-boot latency.
-      // The series is only ever read between its points (a size past the last is never extrapolated), and a plan's
-      // moves add up over every layer it changes: the large point is the whole change (every expert away), or the
-      // largest the host room takes, so any change a plan asks for lies inside the series.
-      int large_d = experts_home;
-      bool got_large = false;
-      while (large_d > small_d) {
-        if (run_delta(large_d, &res_cache->tiers[1], 2) &&
-            res_cache->tiers[1].shrink_bytes > res_cache->tiers[0].shrink_bytes &&
-            res_cache->tiers[1].grow_bytes > res_cache->tiers[0].grow_bytes) {
-          got_large = true;
-          break;
+      // Find the largest round trip the host can hold. If the full delta fails, bisect the attempted
+      // cumulative placement instead of keeping the first successful half as the price ceiling.
+      SharedResidencySamples::Tier large;
+      int largest = experts_home;
+      bool large_measured = run_delta(largest, &large, 2);
+      if (!large_measured && restore_home()) {
+        int refused = largest;
+        largest = 0;
+        while (refused - largest > 1) {
+          const int delta = largest + (refused - largest) / 2;
+          SharedResidencySamples::Tier trial;
+          if (run_delta(delta, &trial, 1)) largest = delta;
+          else if (restore_home()) refused = delta;
+          else {
+            r.error = res_cache->error = "residency probe could not restore its opening layout";
+            return r;
+          }
         }
-        (void)restore_home();
-        large_d = large_d - std::max(1, (large_d - small_d) / 2);
+        large_measured = largest > 0 && run_delta(largest, &large, 2);
       }
-      if (!got_large) {
+      if (!large_measured ||
+          large.shrink_bytes <= res_cache->tiers[0].shrink_bytes || large.grow_bytes <= res_cache->tiers[0].grow_bytes) {
+        (void)restore_home();
         res_cache->error = "residency large_delta probe failed to produce a distinct larger byte size";
         r.error = res_cache->error;
         return r;
       }
+      if (per_layer) {
+        // Sample the physical progression, with the largest verified placement as its outer bound.
+        for (int part = 1; part <= 3; ++part) {
+          const int delta = (largest * part + 3) / 4;
+          if (delta <= std::max(1, small_d) || delta >= largest) continue;
+          SharedResidencySamples::Tier middle;
+          if (run_delta(delta, &middle, 2)) {
+            const auto& previous = res_cache->tiers.back();
+            if (middle.shrink_bytes > previous.shrink_bytes && middle.grow_bytes > previous.grow_bytes)
+              res_cache->tiers.push_back(middle);
+          } else if (!restore_home()) {
+            r.error = res_cache->error = "residency probe could not restore its opening layout";
+            return r;
+          }
+        }
+      }
+      res_cache->tiers.push_back(large);
       res_cache->probe_ok = true;
     }
 
@@ -1558,7 +1581,13 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
     } else if (std::abs(bytes - res_cache->small_req_bytes[di]) <= res_cache->small_req_bytes[di] * 0.05) {
       ti = 0;
     } else {
-      ti = 1;
+      ti = per_layer
+               ? size_t(std::lower_bound(res_cache->tiers.begin(), res_cache->tiers.end(), bytes,
+                                        [&](const auto& tier, double size) {
+                                          return (di == 0 ? tier.shrink_bytes : tier.grow_bytes) < size;
+                                        }) - res_cache->tiers.begin())
+               : res_cache->tiers.size() - 1;
+      ti = std::min(ti, res_cache->tiers.size() - 1);
     }
     const auto& t = res_cache->tiers[ti];
     r.ok = true;
@@ -2550,11 +2579,12 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
     }
   }
 
-  // 3. Measure residency_change_ms at two genuinely distinct real deltas (small & large shrink and grow).
+  // 3. Measure distinct real shrink and grow deltas across the residence that a request may lend.
   auto measure_residency_list = [&](plan::ResidencySeries::Direction dir, const std::vector<double>& sizes) {
     if (sizes.empty()) return;
     const size_t need_pts = std::max<size_t>(2, sizes.size());
-    if (has_residency_series_pair(*speed, dir, repeats, need_pts)) {
+    const double largest_required = sizes.size() > 2 ? sizes.back() : 0.0;
+    if (has_residency_series_pair(*speed, dir, repeats, need_pts, largest_required)) {
       report->scopes_reused_from_cache += static_cast<int>(need_pts);
       return;
     }

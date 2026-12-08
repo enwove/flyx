@@ -10152,15 +10152,21 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
                                                        plan::HostMemoryClass::pinned, 512.0);
       const auto tiny_d2h = pre_ts.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_d2h,
                                                        plan::HostMemoryClass::pinned, 512.0);
-      if ((!h2d_chk.ok || !tiny_h2d.ok || !tiny_d2h.ok) && api_->startup_measure_pcie) {
+      double largest_expert_table = 0;
+      for (const auto& lm : last_layer_meta)
+        largest_expert_table = std::max(largest_expert_table, double(lm.per_expert_bytes) * lm.n_experts);
+      const auto expert_h2d = pre_ts.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_h2d,
+                                                     plan::HostMemoryClass::pinned, largest_expert_table);
+      if ((!h2d_chk.ok || !tiny_h2d.ok || !tiny_d2h.ok || (largest_expert_table > 0 && !expert_h2d.ok)) &&
+          api_->startup_measure_pcie) {
         double max_exp_b = 4.0 * 1024.0 * 1024.0;
         double max_layer_b = 32.0 * 1024.0 * 1024.0;
         for (const auto& lm : last_layer_meta) {
           if (lm.per_expert_bytes > 0) max_exp_b = std::max(max_exp_b, double(lm.per_expert_bytes));
           if (lm.dense_bytes > 0) max_layer_b = std::max(max_layer_b, double(lm.dense_bytes));
         }
-        const double pre_sizes[] = {512.0, 2048.0, 4096.0, 16384.0, max_exp_b, max_layer_b,
-                                    std::max(max_layer_b * 2.0, 64.0 * 1024.0 * 1024.0)};
+        const double high = std::max({max_layer_b * 2.0, 64.0 * 1024.0 * 1024.0, largest_expert_table});
+        const double pre_sizes[] = {512.0, 2048.0, 4096.0, 16384.0, max_exp_b, max_layer_b, high};
         for (int dir = 0; dir <= 1; ++dir) {
           for (int pin = 0; pin <= 1; ++pin) {
             plan::MeasurementSeries ms;
@@ -12031,6 +12037,24 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       r_sizes.large_shrink_bytes = std::max(ub * double(std::max(2, active_exp / 4)), widest_layer_experts_b);
       r_sizes.small_grow_bytes = ub;
       r_sizes.large_grow_bytes = r_sizes.large_shrink_bytes;
+      if (new_planner_.exact_load && flyx_backend_has_residency_layers(api_) &&
+          last_decode_facts.memory.layers.size() == new_planner_.layer_residency.size()) {
+        double smallest = std::numeric_limits<double>::infinity(), total = 0;
+        for (size_t l = 0; l < last_decode_facts.memory.layers.size(); ++l) {
+          const auto& layer = last_decode_facts.memory.layers[l];
+          if (layer.shared_residency_layer >= 0 && size_t(layer.shared_residency_layer) != l) continue;
+          const int held = new_planner_.layer_residency[l].resident_experts;
+          if (new_planner_layer_experts_fixed(l) || held <= 0 || !layer.one_expert_bytes) continue;
+          const int quantum = std::max(1, layer.expert_move_granularity);
+          smallest = std::min(smallest, double(std::min(held, quantum)) * layer.one_expert_bytes);
+          total += double(held) * layer.one_expert_bytes;
+        }
+        if (total > 0) {
+          r_sizes.small_shrink_bytes = r_sizes.small_grow_bytes = smallest;
+          r_sizes.large_shrink_bytes = r_sizes.large_grow_bytes = total;
+          r_sizes.subdivisions = 4;
+        }
+      }
     }
 
     exec::HardwareCacheInfo hw_cache{sw.gpu_l2_cache_bytes, sw.cpu_l3_cache_bytes, {}};

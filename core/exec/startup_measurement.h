@@ -163,8 +163,8 @@ struct ScopesToMeasure {
   std::vector<BranchPoint> branch_points;      // Section 5 switch / token_budget / L2-L3 cache edges
   std::vector<plan::TransferScope> transfers;  // PCIe h2d/d2h x pinned/pageable
   std::vector<double> transfer_bytes;   // real transfer sizes: single expert, single layer, max batch
-  std::vector<double> residency_shrink_bytes;  // two sizes: small and large shrink
-  std::vector<double> residency_grow_bytes;    // two sizes: small and large grow
+  std::vector<double> residency_shrink_bytes;
+  std::vector<double> residency_grow_bytes;
   bool measure_graph_capture = false;
   bool measure_event_overhead = true;
   bool measure_concurrent_ram = false;
@@ -186,6 +186,7 @@ struct ResidencyProbeSizes {
   double large_shrink_bytes = 0;
   double small_grow_bytes = 0;
   double large_grow_bytes = 0;
+  int subdivisions = 1;
 };
 
 // Collects and deduplicates every KernelScope used by candidate LayerWork

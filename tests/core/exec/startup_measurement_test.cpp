@@ -1345,6 +1345,62 @@ void test_serving_row_buffer_ladder_reaches_below_512_rows() {
         "quoted widths alone leave the 384-row serving alloc unpriced (the defect)");
 }
 
+void test_residency_ladder_reaches_the_largest_feasible_split() {
+  constexpr uint64_t unit = 300000000;
+  constexpr int owners = 18, limit = 16;
+  flyx_backend_api api{};
+  api.set_expert_residency = [](flyx_bmodel*, int32_t, flyx_residency_cost*) { return 0; };
+  int dropped = 0;
+  exec::ResidencyHomeLayers home;
+  // One physical owner's expert allocation is visited twice by the execution program.
+  for (int o = 0; o < owners; ++o) {
+    for (int visit = 0; visit < 2; ++visit) {
+      home.counts.push_back(64);
+      home.experts.push_back(128);
+      home.group.push_back(o);
+      home.unit_bytes.push_back(unit);
+      home.quantum.push_back(64);
+    }
+  }
+  home.apply = [&](const std::vector<int>& target, flyx_residency_cost* cost) {
+    int next = 0;
+    for (size_t l = 0; l < target.size(); l += 2) {
+      check(target[l] == target[l + 1], "every physical owner has one allocation");
+      if (!target[l]) ++next;
+    }
+    if (next > limit) return 2;
+    const int changed = std::abs(dropped - next);
+    cost->bytes = unit * changed;
+    cost->pages = uint32_t(150 * changed);
+    cost->ms = changed ? 3.0 + 130.0 * changed : 0;
+    dropped = next;
+    return 0;
+  };
+  const auto ops = exec::make_backend_startup_probe_ops(
+      &api, reinterpret_cast<flyx_bmodel*>(&dropped), 64, nullptr, nullptr, nullptr, 0, std::move(home));
+  const exec::ResidencyProbeSizes sizes{double(unit), double(unit * owners), double(unit), double(unit * owners), 4};
+  const auto scopes = exec::collect_scopes_to_measure({}, {}, test_layer_work, 1, 1, {}, {}, sizes, false);
+  const auto check_direction = [&](plan::ResidencySeries::Direction direction, const std::vector<double>& requests) {
+    plan::SpeedTable speed;
+    check(requests.size() == 5, "startup requests intermediate residency sizes");
+    for (double bytes : requests) {
+      const auto point = ops.measure_residency(direction, bytes, 2);
+      check(point.ok && dropped == 0, "a residency sample restores the exact opening placement");
+      if (point.ok)
+        plan::record_residency_point(speed, direction, point.measured_bytes, point.min_ms, point.max_ms,
+                                     point.sample_count, nullptr);
+    }
+    const plan::TimeSource time(speed, plan::BatchKind::single);
+    const auto near_mid = time.residency_change_ms(direction, 1.43e9);
+    check(near_mid.ok && near_mid.ms < 800, "the mid-size bill uses nearby measured moves");
+    check(time.residency_change_ms(direction, 4729802752.0).ok, "the wide move has a measured bound");
+    check(!time.residency_change_ms(direction, double(unit * (limit + 1))).ok,
+          "the series stops at the last successful physical split");
+  };
+  check_direction(plan::ResidencySeries::Direction::shrink, scopes.residency_shrink_bytes);
+  check_direction(plan::ResidencySeries::Direction::grow, scopes.residency_grow_bytes);
+}
+
 }  // namespace
 
 int main() {
@@ -1358,5 +1414,6 @@ int main() {
   test_probe_uses_exact_weight_storage_representative();
   test_backend_ladder_ignores_serving_boundary();
   test_serving_row_buffer_ladder_reaches_below_512_rows();
+  test_residency_ladder_reaches_the_largest_feasible_split();
   return flyx::test::finish("startup_measurement_test");
 }
