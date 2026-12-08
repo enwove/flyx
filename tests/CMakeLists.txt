@@ -422,6 +422,8 @@ flyx_add_unit_test(session_budget_test core/session/budget_test.cpp flyx-test-ho
 add_dependencies(session_budget_test flyx-cpu_ref)
 flyx_add_unit_test(generation_test core/exec/generation_test.cpp flyx-test-host-kv)
 add_dependencies(generation_test flyx-cpu_ref)
+flyx_add_unit_test(round_timing_test core/exec/round_timing_test.cpp flyx-test-host-kv)
+add_dependencies(round_timing_test flyx-cpu_ref)
 flyx_add_unit_test(elastic_load_test core/exec/elastic_load_test.cpp flyx-test-host-kv)
 add_dependencies(elastic_load_test flyx-cpu_ref)
 # Its main runner is one function whose blocks MSVC gives each its own stack slots (about 870 KB, an Engine in
@@ -733,6 +735,11 @@ flyx_add_py_test(converter ${CMAKE_SOURCE_DIR}/tests/python/convert/convert_test
 flyx_add_py_test(bench_prompts ${CMAKE_SOURCE_DIR}/tests/apps/flyx-cli/bench_prompts_test.py
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS} ${CMAKE_SOURCE_DIR}/tests/core/render/templates/qwen3.5.jinja
                  FIXTURES assets)
+# flyx bench --json's clean per-round decode time: one entry per counted round (both bench modes, both planners,
+# traced or not), the existing rounds/decode_ms schema preserved.
+flyx_add_py_test(bench_round_time ${CMAKE_SOURCE_DIR}/tests/apps/flyx-cli/bench_round_time_test.py
+                 ARGS $<TARGET_FILE:flyx-cli> ${ASSETS} ${CMAKE_SOURCE_DIR}/tests/core/render/templates/qwen3.5.jinja
+                 FIXTURES assets)
 # The same where a chat without thinking carries a reply grammar (the tiny Inkling-2 model inkling2_cpu_ref writes):
 # every prompt of the set keeps its grammar until it runs, and its reply is held to it.
 flyx_add_py_test(bench_prompts_grammar ${CMAKE_SOURCE_DIR}/tests/apps/flyx-cli/bench_prompts_grammar_test.py
@@ -805,6 +812,9 @@ add_test(NAME session_host_budget COMMAND session_budget_test ${ASSETS}/tiny.fly
 # of it on its own thread while the backend's close is held up there, and the backend holds one model at a time.
 flyx_register_test(model_host model_host_test ${ASSETS}/tiny.flyx)
 add_test(NAME generation_edges COMMAND generation_test ${ASSETS}/tiny.flyx)
+# Clean per-round decode device time (GenerateResult::decode_round_ms): one entry per counted round, prefill and
+# post-prefill host overhead in none of them.
+add_test(NAME round_timing COMMAND round_timing_test ${ASSETS}/tiny.flyx)
 flyx_register_test(elastic_load elastic_load_test ${ASSETS}/tiny.flyx)
 # Per-request plans on the tiny Inkling-2 MoE model (core/exec/request_plans.cpp): a long request moves to fewer experts
 # and its K/V on the GPU, a follow-up stays, the tokens are the load's plan's.
@@ -875,7 +885,7 @@ set_tests_properties(tokenizer tokenizer_minicpm5 chat chat_qwen35 reply_grammar
                      scheduler_interrupted_prewarm scheduler_session_budget scheduler_mixed_capacity
                      scheduler_reassigned_prewarm scheduler_repeated_prewarm scheduler_marked_system scheduler_session_keys
                      scheduler_device_failure scheduler_seq_refused
-                     session_host_budget generation_edges elastic_load speed_copies capi
+                     session_host_budget generation_edges round_timing elastic_load speed_copies capi
                      model_host
                      llama_models PROPERTIES FIXTURES_REQUIRED assets)
 # Its section 14 packs a file from the GGUF assets.

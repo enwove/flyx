@@ -664,11 +664,51 @@ bool last_token_drafted(const flyx_round_result& r) {
   return true;
 }
 
+// Clean per-round decode time (GenerateResult::decode_round_ms) as bench --json summary fields: the mean, median,
+// minimum and maximum over the rounds given (0 where there are none).  The per-round array itself goes into the
+// record beside them, one entry per counted decode round.  Existing fields ("rounds", "round_ms", "decode_ms", the
+// per-prompt "rounds" count and "trace") are untouched, so tools parsing them keep working.
+void decode_round_summary(const std::vector<double>& ms, double* mean, double* median, double* min, double* max) {
+  if (ms.empty()) {
+    *mean = *median = *min = *max = 0;
+    return;
+  }
+  double sum = 0, lo = ms[0], hi = ms[0];
+  for (double x : ms) {
+    sum += x;
+    lo = std::min(lo, x);
+    hi = std::max(hi, x);
+  }
+  std::vector<double> sorted = ms;
+  std::sort(sorted.begin(), sorted.end());
+  const size_t n = sorted.size();
+  *mean = sum / double(n);
+  *median = n % 2 ? sorted[n / 2] : 0.5 * (sorted[n / 2 - 1] + sorted[n / 2]);
+  *min = lo;
+  *max = hi;
+}
+
+// Adds a prompt's clean per-round decode time to its bench --json object: "decode_round_ms" (milliseconds, one entry
+// per counted decode round, in order) and its mean/median/min/max.  The entries exclude prefill, post-prefill host
+// work (plan-shadow and --plan-trace serialization, JSON) and prompt-end teardown, so traced and untraced runs report
+// the same per-round times.
+void add_decode_round_ms(nlohmann::json& obj, const std::vector<double>& ms) {
+  double mean, median, lo, hi;
+  decode_round_summary(ms, &mean, &median, &lo, &hi);
+  obj["decode_round_ms"] = ms;
+  obj["decode_round_ms_mean"] = mean;
+  obj["decode_round_ms_median"] = median;
+  obj["decode_round_ms_min"] = lo;
+  obj["decode_round_ms_max"] = hi;
+}
+
 // bench --prompts FILE.jsonl: every prompt of a set in a fresh session, one after another, until the model's end
 // token (or -n).  A line a prompt on stderr, then the totals; the JSON record (--json) has every prompt's tokens and
 // the generated ones, and every round's [tokens, accepted drafts, its last token a draft, the round it was] (the
 // ring's, as `run --rounds` writes them; the round an index into the record's "rounds", -1 a lookup round), for
-// scoring the answers and counting rounds the way other implementations count theirs (tests/e2e/check_dv.py).  When
+// scoring the answers and counting rounds the way other implementations count theirs (tests/e2e/check_dv.py), and
+// each prompt's clean per-round decode time ("decode_round_ms", one entry per counted decode round, with its
+// mean/median/min/max; free of --plan-trace post-prefill host-write overhead).  When
 // a prompt fails to run, the record still has the prompts before it, and the error.
 int cmd_bench_prompts(const Args& a) {
   std::ifstream in(os::to_path(a.prompts), std::ios::binary);
@@ -753,6 +793,7 @@ int cmd_bench_prompts(const Args& a) {
   std::vector<std::string> lines;  // a prompt's record each
   long tok = 0, rounds = 0, ended = 0;
   double ms = 0;
+  std::vector<double> all_round_ms;  // every prompt's clean per-round decode time, for the run's summary
   const double cpu0 = os::process_usage().cpu_seconds, wall0 = os::now_ms();
   // The totals, then the record (with `error` when a prompt failed: the prompts before it).
   auto finish = [&](const std::string& error) {
@@ -762,6 +803,15 @@ int cmd_bench_prompts(const Args& a) {
     record["decode_tok_s"] = tok_s;
     record["tokens_per_round"] = per_round;
     record["cpu_us_per_round"] = rounds ? cpu_ms * 1000.0 / rounds : 0;
+    {  // the run's clean per-round decode time across every prompt (free of --plan-trace host-write overhead)
+      double mean, median, lo, hi;
+      decode_round_summary(all_round_ms, &mean, &median, &lo, &hi);
+      record["decode_rounds"] = all_round_ms.size();
+      record["decode_round_ms_mean"] = mean;
+      record["decode_round_ms_median"] = median;
+      record["decode_round_ms_min"] = lo;
+      record["decode_round_ms_max"] = hi;
+    }
     record["cpu_core_percent"] = wall_ms > 0 ? 100.0 * cpu_ms / wall_ms : 0;
     record["wall_s"] = wall_ms / 1000.0;
     if (!error.empty()) record["error"] = error;
@@ -826,6 +876,7 @@ int cmd_bench_prompts(const Args& a) {
     tok += u.new_tokens - 1;
     ms += u.decode_ms;
     rounds += u.rounds;
+    all_round_ms.insert(all_round_ms.end(), res.decode_round_ms.begin(), res.decode_round_ms.end());
     // What the rounds cost by now at the context this reply ended at, learned from the rounds read (null: the load's
     // costs throughout, FLYX_LEARN_COSTS=0, or nothing to choose among: one plan, no lookup).
     nlohmann::json learned = nullptr;
@@ -841,7 +892,7 @@ int cmd_bench_prompts(const Args& a) {
       if (r.present && r.outputs == u.new_tokens && r.prompt_start + r.prompt_rows == u.prompt_tokens)
         plan = nlohmann::json::parse(plan_record_json(r), nullptr, false);
     }
-    lines.push_back(nlohmann::json{{"i", i},
+    nlohmann::json prompt_rec{{"i", i},
                                    {"prompt_tokens", u.prompt_tokens},
                                    {"prefill_ms", u.prefill_ms},
                                    {"new_tokens", u.new_tokens},
@@ -859,8 +910,9 @@ int cmd_bench_prompts(const Args& a) {
                                    {"finish", finish_reason},
                                    {"prompt_ids", gen.prompt},
                                    {"ids", ids},
-                                   {"trace", steps}}
-                        .dump());
+                                   {"trace", steps}};
+    add_decode_round_ms(prompt_rec, res.decode_round_ms);
+    lines.push_back(prompt_rec.dump());
   }
   return finish("");
 }
@@ -894,6 +946,7 @@ int cmd_bench(const Args& a) {
       "juliet, kilo, lima, mike, november, oscar, papa, quebec, romeo, sierra, tango, uniform, victor, whiskey.",
   };
   double tok = 0, ms = 0, rounds = 0;
+  std::vector<double> all_round_ms;  // every prompt's clean per-round decode time, for the run's summary
   // The process's CPU time (all threads) against wall time, over the requests together: os::process_usage, since
   // std::clock is wall time with MSVC (every wait 100% a core), and on Windows it counts whole clock ticks of 15.6 ms,
   // so one reading for the run rather than one a request.
@@ -924,18 +977,21 @@ int cmd_bench(const Args& a) {
     tok += std::max(0, u.new_tokens - 1);
     ms += u.decode_ms;
     rounds += u.rounds;
-    record["prompts"].push_back({{"prompt_tokens", u.prompt_tokens},
-                                 {"prefill_ms", u.prefill_ms},
-                                 {"new_tokens", u.new_tokens},
-                                 {"decode_ms", u.decode_ms},
-                                 {"rounds", u.rounds},
-                                 {"drafted", u.drafted},
-                                 {"accepted_drafts", u.accepted_drafts},
-                                 {"drafter_rounds", res.drafter_rounds},
-                                 {"round_choices", res.round_choices},
-                                 {"round_accepted", res.round_accepted},
-                                 {"lookup_rounds", res.lookup_rounds},
-                                 {"plan_changes", plan_changes_since(*e, epoch)}});
+    all_round_ms.insert(all_round_ms.end(), res.decode_round_ms.begin(), res.decode_round_ms.end());
+    nlohmann::json prompt_rec{{"prompt_tokens", u.prompt_tokens},
+                              {"prefill_ms", u.prefill_ms},
+                              {"new_tokens", u.new_tokens},
+                              {"decode_ms", u.decode_ms},
+                              {"rounds", u.rounds},
+                              {"drafted", u.drafted},
+                              {"accepted_drafts", u.accepted_drafts},
+                              {"drafter_rounds", res.drafter_rounds},
+                              {"round_choices", res.round_choices},
+                              {"round_accepted", res.round_accepted},
+                              {"lookup_rounds", res.lookup_rounds},
+                              {"plan_changes", plan_changes_since(*e, epoch)}};
+    add_decode_round_ms(prompt_rec, res.decode_round_ms);
+    record["prompts"].push_back(std::move(prompt_rec));
     record["device_after"] = print_device(*e, "after ");
   }
   // CPU time of the whole run (prefill and the requests' setup included), charged to the rounds.
@@ -947,6 +1003,15 @@ int cmd_bench(const Args& a) {
     record["tokens_per_round"] = per_round;
     record["cpu_us_per_round"] = cpu_us;
     record["cpu_core_percent"] = core;
+    {  // the run's clean per-round decode time across every prompt (free of --plan-trace host-write overhead)
+      double mean, median, lo, hi;
+      decode_round_summary(all_round_ms, &mean, &median, &lo, &hi);
+      record["decode_rounds"] = all_round_ms.size();
+      record["decode_round_ms_mean"] = mean;
+      record["decode_round_ms_median"] = median;
+      record["decode_round_ms_min"] = lo;
+      record["decode_round_ms_max"] = hi;
+    }
     if (!write_record(record.dump(1) + "\n", a, out)) return 1;
     if (a.json_file.empty()) return 0;  // the record is all of stdout
   }

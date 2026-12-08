@@ -906,7 +906,9 @@ bool Generation::launch(const RoundChoice& round, bool masked, bool again) {
     fail(std::string("launch: ") + api_->last_error(), true);
     return false;
   }
+  const double launched_end = os::now_ms();
   launch_ms_[in_flight_] = alone_ && !batched_ ? launching : kUntimed;
+  launch_dur_ms_[in_flight_] = launched_end - launching;
   launch_at_[in_flight_] = static_cast<int>(s_->tokens().size());
   launch_idle_[in_flight_] = in_flight_ == 0;
   launched_[in_flight_++] = round;
@@ -1002,15 +1004,23 @@ bool Generation::round(bool wait, bool* busy) {
   const bool idle = read_ms_ > 0 && launch_idle_[0] && launched_at < kUntimed;
   const bool timed = alone_ && !batched_ && (behind || idle);
   const uint64_t epoch_at_launch = launch_epoch_[0];
+  // The round's own backend execution alone (GenerateResult::decode_round_ms): the launch call's time plus the read
+  // call's time, measured tightly around those two calls.  Everything else in the decode window (prefill leftovers,
+  // post-prefill host work such as plan-trace serialization, the host's bookkeeping between launch and read, prompt-end
+  // teardown) falls outside both windows, so traced and untraced runs report the same entries.
+  const double launch_dur = launch_dur_ms_[0];
+  const double read_start = os::now_ms();
   flyx_round_result r{};
   if (api_->read(s_->seq(), &r) != 0) return fail(std::string("read: ") + api_->last_error(), true);
   const double read_at = os::now_ms();
+  const double read_dur = read_at - read_start;
   const bool again = again_;
   again_ = false;
   const RoundChoice was = launched_[0];
   const int ran_at = launch_at_[0];
   std::copy(launched_ + 1, launched_ + in_flight_, launched_);
   std::copy(launch_ms_ + 1, launch_ms_ + in_flight_, launch_ms_);
+  std::copy(launch_dur_ms_ + 1, launch_dur_ms_ + in_flight_, launch_dur_ms_);
   std::copy(launch_at_ + 1, launch_at_ + in_flight_, launch_at_);
   std::copy(launch_idle_ + 1, launch_idle_ + in_flight_, launch_idle_);
   std::copy(launch_epoch_ + 1, launch_epoch_ + in_flight_, launch_epoch_);
@@ -1028,6 +1038,7 @@ bool Generation::round(bool wait, bool* busy) {
     s_->record(r, was.lookup ? -1 : static_cast<int>(was.index));
     flyx_usage& u = result_.usage;
     ++u.rounds;
+    result_.decode_round_ms.push_back(launch_dur + read_dur);
     u.accepted_drafts += r.n_accepted;
     const int drafted = was.adaptive && r.n_drafts > 0 ? r.n_drafts : was.width;
     u.drafted += drafted;
