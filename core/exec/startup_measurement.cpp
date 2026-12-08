@@ -165,7 +165,8 @@ bool has_transfer_point(const std::vector<plan::LogicalMeasurementSeries>& index
 }
 
 bool has_residency_series_pair(const plan::SpeedTable& speed, plan::ResidencySeries::Direction dir,
-                               int min_small_samples, size_t min_points, double largest_required = 0.0) {
+                               int min_small_samples, size_t min_points, double largest_required = 0.0,
+                               double smallest_required = 0.0) {
   for (const auto& rs : speed.residency_series) {
     if (rs.direction != dir) continue;
     std::vector<plan::ResidencySeries::Point> sorted = rs.points;
@@ -186,6 +187,8 @@ bool has_residency_series_pair(const plan::SpeedTable& speed, plan::ResidencySer
     }
     if (uniq.size() < min_points) continue;
     if (uniq.back().bytes < largest_required && !near_val(uniq.back().bytes, largest_required)) continue;
+    if (smallest_required > 0.0 && uniq.front().bytes > smallest_required &&
+        !near_val(uniq.front().bytes, smallest_required)) continue;
     if (uniq[0].sample_count < min_small_samples) continue;
     const int min_large_samples = std::min(min_small_samples, 2);
     size_t valid_count = 1;
@@ -1366,8 +1369,21 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
   };
   auto res_cache = std::make_shared<SharedResidencySamples>();
   res_cache->tiers.resize(1);
+  auto residency_point = [](const SharedResidencySamples::Tier& tier, plan::ResidencySeries::Direction dir) {
+    const bool shrink = dir == plan::ResidencySeries::Direction::shrink;
+    ProbePointResult r;
+    r.ok = true;
+    r.measured_bytes = shrink ? tier.shrink_bytes : tier.grow_bytes;
+    r.measured_pages = shrink ? tier.shrink_pages : tier.grow_pages;
+    r.host_mirror_present = shrink ? tier.shrink_host_mirror : tier.grow_host_mirror;
+    r.graph_invalidations = tier.graph_invalidations;
+    r.min_ms = shrink ? tier.shrink_min_ms : tier.grow_min_ms;
+    r.max_ms = shrink ? tier.shrink_max_ms : tier.grow_max_ms;
+    r.sample_count = tier.sample_count;
+    return r;
+  };
 
-  ops.measure_residency = [api, bm_for_residency, experts_home_arg = experts_home, res_cache,
+  ops.measure_residency = [api, bm_for_residency, experts_home_arg = experts_home, res_cache, residency_point,
                            home_layers = std::move(home_layers)](plan::ResidencySeries::Direction dir, double bytes,
                                                                  int repeats) -> ProbePointResult {
     ProbePointResult r;
@@ -1552,10 +1568,15 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
         return r;
       }
       if (per_layer) {
-        // Sample the physical progression, with the largest verified placement as its outer bound.
+        // Sample small request loans before sampling fractions of the full movable range.
+        std::vector<int> deltas{1, 2, 3};
         for (int part = 1; part <= 3; ++part) {
-          const int delta = (largest * part + 3) / 4;
-          if (delta <= std::max(1, small_d) || delta >= largest) continue;
+          deltas.push_back((largest * part + 3) / 4);
+        }
+        std::sort(deltas.begin(), deltas.end());
+        deltas.erase(std::unique(deltas.begin(), deltas.end()), deltas.end());
+        for (int delta : deltas) {
+          if (delta <= small_d || delta >= largest) continue;
           SharedResidencySamples::Tier middle;
           if (run_delta(delta, &middle, 2)) {
             const auto& previous = res_cache->tiers.back();
@@ -1591,17 +1612,16 @@ StartupProbeOps make_backend_startup_probe_ops(const flyx_backend_api* api, flyx
                : res_cache->tiers.size() - 1;
       ti = std::min(ti, res_cache->tiers.size() - 1);
     }
-    const auto& t = res_cache->tiers[ti];
-    r.ok = true;
-    r.measured_bytes = (dir == plan::ResidencySeries::Direction::shrink) ? t.shrink_bytes : t.grow_bytes;
-    r.measured_pages = (dir == plan::ResidencySeries::Direction::shrink) ? t.shrink_pages : t.grow_pages;
-    r.host_mirror_present =
-        (dir == plan::ResidencySeries::Direction::shrink) ? t.shrink_host_mirror : t.grow_host_mirror;
-    r.graph_invalidations = t.graph_invalidations;
-    r.min_ms = (dir == plan::ResidencySeries::Direction::shrink) ? t.shrink_min_ms : t.grow_min_ms;
-    r.max_ms = (dir == plan::ResidencySeries::Direction::shrink) ? t.shrink_max_ms : t.grow_max_ms;
-    r.sample_count = t.sample_count;
-    return r;
+    return residency_point(res_cache->tiers[ti], dir);
+  };
+  ops.measure_residency_ladder = [probe = ops.measure_residency, res_cache, residency_point](
+                                    plan::ResidencySeries::Direction dir, double smallest, int repeats) {
+    ProbePointResult first = probe(dir, smallest, repeats);
+    if (!first.ok) return std::vector<ProbePointResult>{std::move(first)};
+    std::vector<ProbePointResult> points;
+    points.reserve(res_cache->tiers.size());
+    for (const auto& tier : res_cache->tiers) points.push_back(residency_point(tier, dir));
+    return points;
   };
 
   ops.measure_kernel = [api, bm_for_residency](const plan::KernelScope& scope, int rows, int context_pos,
@@ -2605,20 +2625,15 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
   auto measure_residency_list = [&](plan::ResidencySeries::Direction dir, const std::vector<double>& sizes) {
     if (sizes.empty()) return;
     const size_t need_pts = std::max<size_t>(2, sizes.size());
-    const double largest_required = sizes.size() > 2 ? sizes.back() : 0.0;
-    if (has_residency_series_pair(*speed, dir, repeats, need_pts, largest_required)) {
+    const double largest_required = opts.residency_cache_cover_bytes ? double(*opts.residency_cache_cover_bytes)
+                                    : sizes.size() > 2 ? sizes.back() : 0.0;
+    const double smallest_required = opts.residency_cache_cover_bytes ? sizes.front() : 0.0;
+    if (has_residency_series_pair(*speed, dir, repeats, need_pts, largest_required, smallest_required)) {
       report->scopes_reused_from_cache += static_cast<int>(need_pts);
       return;
     }
     std::vector<double> recorded_bytes;
-    for (size_t si = 0; si < sizes.size(); ++si) {
-      const double bytes = sizes[si];
-      const int req_samples = (si == 0) ? repeats : std::min(repeats, 2);
-      if (!budget_ok() || !ops.measure_residency) {
-        report->missing_scopes.push_back(residency_scope_text(dir, bytes));
-        continue;
-      }
-      const ProbePointResult pr = ops.measure_residency(dir, bytes, req_samples);
+    auto record = [&](const ProbePointResult& pr, double bytes, int req_samples) {
       if (!pr.ok && !pr.error.empty()) log::info("flyx: residency probe (%s %.0f bytes): %s",
                                                   dir == plan::ResidencySeries::Direction::shrink ? "shrink" : "grow",
                                                   bytes, pr.error.c_str());
@@ -2626,7 +2641,7 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
       if (!pr.ok || pr.sample_count < req_samples || !(actual_bytes > 0) || !(pr.min_ms > 0) ||
           !(pr.max_ms >= pr.min_ms)) {
         report->missing_scopes.push_back(residency_scope_text(dir, bytes));
-        continue;
+        return;
       }
       bool dup = false;
       for (double prev : recorded_bytes) {
@@ -2637,7 +2652,7 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
       }
       // More than one requested size can round to the same physical placement.
       // Record it once. Coverage below is verified from the distinct real deltas.
-      if (dup) continue;
+      if (dup) return;
       recorded_bytes.push_back(actual_bytes);
       std::string diag;
       plan::record_residency_point(*speed, dir, actual_bytes, pr.min_ms, pr.max_ms, pr.sample_count, &diag);
@@ -2656,6 +2671,23 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
           pr.graph_invalidations, pr.sample_count});
       ++speed->version;
       ++report->scopes_measured;
+    };
+    if (ops.measure_residency_ladder && budget_ok()) {
+      const auto points = ops.measure_residency_ladder(dir, sizes.front(), repeats);
+      for (size_t i = 0; i < points.size(); ++i) {
+        record(points[i], points[i].measured_bytes > 0.0 ? points[i].measured_bytes : sizes.front(),
+               i == 0 ? repeats : std::min(repeats, 2));
+      }
+      return;
+    }
+    for (size_t si = 0; si < sizes.size(); ++si) {
+      const double bytes = sizes[si];
+      if (!budget_ok() || !ops.measure_residency) {
+        report->missing_scopes.push_back(residency_scope_text(dir, bytes));
+        continue;
+      }
+      const int req_samples = (si == 0) ? repeats : std::min(repeats, 2);
+      record(ops.measure_residency(dir, bytes, req_samples), bytes, req_samples);
     }
   };
   measure_residency_list(plan::ResidencySeries::Direction::shrink, scopes.residency_shrink_bytes);

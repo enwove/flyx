@@ -12291,6 +12291,8 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       };
       if (probe_ops.measure_pcie) probe_ops.measure_pcie = at_home(probe_ops.measure_pcie);
       if (probe_ops.measure_residency) probe_ops.measure_residency = at_home(probe_ops.measure_residency);
+      if (probe_ops.measure_residency_ladder)
+        probe_ops.measure_residency_ladder = at_home(probe_ops.measure_residency_ladder);
       if (probe_ops.measure_graph_capture) probe_ops.measure_graph_capture = at_home(probe_ops.measure_graph_capture);
       if (probe_ops.measure_event_overhead) probe_ops.measure_event_overhead = at_home(probe_ops.measure_event_overhead);
       if (probe_ops.measure_concurrent_ram) probe_ops.measure_concurrent_ram = at_home(probe_ops.measure_concurrent_ram);
@@ -12357,6 +12359,29 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         if (width <= w_max) probe_opts.legal_widths.push_back(width);
       }
       probe_opts.committed_sequence_device_bytes = real_loaded_size.device * uint64_t(std::max(1, session_limit));
+    }
+    if (rank_request_loans && r_sizes.large_shrink_bytes > 0.0) {
+      const auto live = new_planner_live_available(has_device_budget);
+      if (live && live->free_vram_known) {
+        const uint64_t total = uint64_t(r_sizes.large_shrink_bytes);
+        const uint64_t room = live->free_vram - std::min(live->free_vram, probe_opts.committed_sequence_device_bytes);
+        uint64_t required = 0;
+        for (int width : probe_opts.legal_widths) {
+          if (width <= runtime_baked.shared_row_buffers) continue;
+          const auto ws = exec::query_prefill_workspace(api_, bm_, width, interfaces::PrefillOrder::pass_by_pass);
+          if (!ws || ws->workspace_bytes <= room) continue;
+          const uint64_t need = ws->workspace_bytes - room;
+          if (need <= total) required = std::max(required, need);
+        }
+        uint64_t quantum = 0;
+        for (const auto& layer : last_decode_facts.memory.layers) {
+          const auto& points = layer.expert_device_pages_by_count;
+          for (size_t i = 1; i < points.size(); ++i)
+            quantum = std::max(quantum, points[i].second - points[i - 1].second);
+        }
+        // A cached ladder only needs to cover physically reachable workspaces and the rounding of the final move.
+        probe_opts.residency_cache_cover_bytes = required + std::min(quantum, total - required);
+      }
     }
 
     exec::StartupMeasurementReport startup_rep;

@@ -274,6 +274,8 @@ struct StartupProbeOps {
       measure_pcie;
   std::function<ProbePointResult(plan::ResidencySeries::Direction direction, double bytes, int repeats)>
       measure_residency;
+  std::function<std::vector<ProbePointResult>(plan::ResidencySeries::Direction direction, double smallest, int repeats)>
+      measure_residency_ladder;
   std::function<ProbePointResult(int repeats)> measure_graph_capture;
   std::function<ProbePointResult(int repeats)> measure_event_overhead;
   // Optional ABI 91 concurrent host RAM contention probe (Section 5 item e):
@@ -379,6 +381,7 @@ struct StartupMeasurementOptions {
   bool allow_vram_skip_wide = false;  // record wide-row VRAM skips in scopes_skipped_for_vram without failing load
   std::vector<int> legal_widths;
   uint64_t committed_sequence_device_bytes = 0;
+  std::optional<uint64_t> residency_cache_cover_bytes;
 };
 
 struct StageSumCheckRecord {

@@ -1422,6 +1422,24 @@ void test_residency_ladder_reaches_the_largest_feasible_split() {
   };
   check_direction(plan::ResidencySeries::Direction::shrink, scopes.residency_shrink_bytes);
   check_direction(plan::ResidencySeries::Direction::grow, scopes.residency_grow_bytes);
+  auto ladder_ops = make_healthy_ops(nullptr, nullptr, nullptr, nullptr);
+  ladder_ops.measure_residency_ladder = ops.measure_residency_ladder;
+  plan::SpeedTable speed;
+  exec::StartupMeasurementReport measured, warm;
+  exec::StartupMeasurementOptions options;
+  options.residency_cache_cover_bytes = 4729802752ull;
+  const bool cold_ok = exec::run_startup_measurement(scopes, ladder_ops, options, &speed, &measured);
+  check(cold_ok && dropped == 0,
+        "startup publishes all measured residency tiers and restores the starting layout: " + measured.refusal_reason);
+  const plan::TimeSource time(speed, plan::BatchKind::single);
+  for (const auto dir : {plan::ResidencySeries::Direction::shrink, plan::ResidencySeries::Direction::grow}) {
+    const auto exact = time.residency_change_ms(dir, double(2 * unit));
+    check(exact.ok && !exact.is_bound && exact.ms == 263.0,
+          "a two-unit request uses the small physical sample even when no nominal ladder size requested it");
+  }
+  const bool warm_ok = exec::run_startup_measurement(scopes, ladder_ops, options, &speed, &warm);
+  check(warm_ok && warm.scopes_measured == 0,
+        "the warm load reuses measured physical coverage below the nominal full shrink size: " + warm.refusal_reason);
 }
 
 }  // namespace
