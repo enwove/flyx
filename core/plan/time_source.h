@@ -128,8 +128,8 @@ class TimeSource {
 
   // Measured temporary own_row_buffers lifecycle (plan_lower(temporary=1) alloc and
   // plan_free release), keyed by workspace_bytes.
-  TransferBound row_buffer_alloc_ms(double bytes, bool collect_basis = true, bool serving = false) const;
-  TransferBound row_buffer_free_ms(double bytes, bool collect_basis = true, bool serving = false) const;
+  TransferBound row_buffer_alloc_ms(double bytes, bool collect_basis = true) const;
+  TransferBound row_buffer_free_ms(double bytes, bool collect_basis = true) const;
 
   // Measured CUDA graph capture fixed cost (TimeCountedBy::measurement checked).
   TransferBound graph_capture_ms(bool collect_basis = true) const;
@@ -219,8 +219,6 @@ class TimeSource {
   std::vector<std::pair<ResidencySeries::Direction, LogicalMeasurementSeries>> residency_index_;
   std::optional<LogicalMeasurementSeries> row_buffer_alloc_index_;
   std::optional<LogicalMeasurementSeries> row_buffer_free_index_;
-  std::optional<LogicalMeasurementSeries> serving_row_buffer_alloc_index_;
-  std::optional<LogicalMeasurementSeries> serving_row_buffer_free_index_;
 };
 
 }  // namespace flyx::plan

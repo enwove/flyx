@@ -75,7 +75,7 @@ PricedTime validated_graph_capture(const TimeSource* time, const char* context_r
   return out;
 }
 
-PricedTime validated_row_buffer_move(const TimeSource* time, bool is_free, uint64_t workspace_bytes, bool serving) {
+PricedTime validated_row_buffer_move(const TimeSource* time, bool is_free, uint64_t workspace_bytes) {
   PricedTime out;
   const char* leg = is_free ? "return" : "outward";
   const char* fn = is_free ? "row_buffer_free_ms" : "row_buffer_alloc_ms";
@@ -87,8 +87,8 @@ PricedTime validated_row_buffer_move(const TimeSource* time, bool is_free, uint6
     out.missing = std::string("unmeasured scope: own_row_buffers ") + leg + " move requires workspace_bytes";
     return out;
   }
-  const TransferBound b = is_free ? time->row_buffer_free_ms(double(workspace_bytes), true, serving)
-                                  : time->row_buffer_alloc_ms(double(workspace_bytes), true, serving);
+  const TransferBound b = is_free ? time->row_buffer_free_ms(double(workspace_bytes), true)
+                                  : time->row_buffer_alloc_ms(double(workspace_bytes), true);
   if (!b.ok) {
     out.missing = b.missing;
     return out;
@@ -115,12 +115,6 @@ PricedTime MoveCost::price_move_list(const MoveList& moves, const PlanFacts& fac
   double total_ms = 0.0;
   double total_noise = 0.0;
   bool proven = true;
-  // A loan over the opened weights uses serving measurements. A hypothetical
-  // layout that moves those weights uses the layout-independent measurements.
-  const bool serving = std::none_of(moves.steps.begin(), moves.steps.end(), [](const MoveStep& step) {
-    return step.ideal_pcie;
-  }) && !facts.speed_table.serving_row_buffer_alloc_points.empty();
-
   // The measured expert residency call batches its moves. Dense and ideal
   // PCIe moves use distinct transfers for the items in the move list.
   uint64_t expert_evict_bytes = 0;
@@ -188,8 +182,8 @@ PricedTime MoveCost::price_move_list(const MoveList& moves, const PlanFacts& fac
         if (!charge_transfer(step, true, false)) return out;
         break;
       case MoveStep::Action::alloc_row_buffers: {
-        if (serving || !facts.speed_table.row_buffer_alloc_points.empty()) {
-          const PricedTime rb = validated_row_buffer_move(time_, false, step.bytes, serving);
+        if (!facts.speed_table.row_buffer_alloc_points.empty()) {
+          const PricedTime rb = validated_row_buffer_move(time_, false, step.bytes);
           if (!rb.ok) return rb;
           total_ms += rb.ms;
           total_noise += rb.noise_ms;
@@ -198,8 +192,8 @@ PricedTime MoveCost::price_move_list(const MoveList& moves, const PlanFacts& fac
         break;
       }
       case MoveStep::Action::free_row_buffers: {
-        if (serving || !facts.speed_table.row_buffer_free_points.empty()) {
-          const PricedTime rb = validated_row_buffer_move(time_, true, step.bytes, serving);
+        if (!facts.speed_table.row_buffer_free_points.empty()) {
+          const PricedTime rb = validated_row_buffer_move(time_, true, step.bytes);
           if (!rb.ok) return rb;
           total_ms += rb.ms;
           total_noise += rb.noise_ms;
@@ -269,7 +263,7 @@ PricedTime MoveCost::ms(const BakedState& from, const OffloadPlan& to, const Pla
   const bool cached = has_cached_graph_shape(from.cached_graph_plans, to);
   if (residency_matches_plan(from.residency, to.layers)) {
     if (to.own_row_buffers) {
-      return validated_row_buffer_move(time_, false, quote ? quote->workspace_bytes : 0, true);
+      return validated_row_buffer_move(time_, false, quote ? quote->workspace_bytes : 0);
     }
     if (cached) {
       out.ok = true;
@@ -332,7 +326,7 @@ PricedTime MoveCost::ms(const BakedState& from, const OffloadPlan& to, const Pla
     proven = proven && (grow.sample_count >= 2);
   }
   if (to.own_row_buffers) {
-    const PricedTime rb = validated_row_buffer_move(time_, false, quote ? quote->workspace_bytes : 0, true);
+    const PricedTime rb = validated_row_buffer_move(time_, false, quote ? quote->workspace_bytes : 0);
     if (!rb.ok) return rb;
     ms += rb.ms;
     noise_ms += rb.noise_ms;
@@ -363,7 +357,7 @@ PricedTime MoveCost::ms(const OffloadPlan& from, const BakedState& to, const Pla
   const std::vector<LayerResidency>& end_res = to.effective_end_residency();
   if (residency_matches_plan(end_res, from.layers)) {
     if (from.own_row_buffers) {
-      return validated_row_buffer_move(time_, true, quote ? quote->workspace_bytes : 0, true);
+      return validated_row_buffer_move(time_, true, quote ? quote->workspace_bytes : 0);
     }
     out.ok = true;
     out.ms = 0;
@@ -401,7 +395,7 @@ PricedTime MoveCost::ms(const OffloadPlan& from, const BakedState& to, const Pla
   double noise_ms = 0;
   bool proven = true;
   if (from.own_row_buffers) {
-    const PricedTime rb = validated_row_buffer_move(time_, true, quote ? quote->workspace_bytes : 0, true);
+    const PricedTime rb = validated_row_buffer_move(time_, true, quote ? quote->workspace_bytes : 0);
     if (!rb.ok) return rb;
     ms += rb.ms;
     noise_ms += rb.noise_ms;

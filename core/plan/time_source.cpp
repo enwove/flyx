@@ -558,26 +558,6 @@ TimeSource::TimeSource(const SpeedTable& speed, BatchKind kind) : speed_(&speed)
   if (!speed.row_buffer_free_points.empty()) {
     row_buffer_free_index_ = build_bytes_series(speed.row_buffer_free_points);
   }
-  auto serving_rows = [&](const auto& serving, const auto& independent) {
-    auto points = serving;
-    // Keep the wide pre-open points as brackets where the serving load cannot
-    // measure the entire ladder. Smaller pre-open points use a different
-    // allocation regime and can contradict the serving measurements.
-    const auto widest = std::max_element(serving.begin(), serving.end(),
-                                         [](const auto& a, const auto& b) { return a.bytes < b.bytes; });
-    for (const auto& p : independent) {
-      if (p.bytes > widest->bytes) points.push_back(p);
-    }
-    return build_bytes_series(points);
-  };
-  if (!speed.serving_row_buffer_alloc_points.empty()) {
-    serving_row_buffer_alloc_index_ = serving_rows(speed.serving_row_buffer_alloc_points,
-                                                  speed.row_buffer_alloc_points);
-  }
-  if (!speed.serving_row_buffer_free_points.empty()) {
-    serving_row_buffer_free_index_ = serving_rows(speed.serving_row_buffer_free_points,
-                                                 speed.row_buffer_free_points);
-  }
 }
 
 StageBound TimeSource::stage_ms(const interfaces::WorkStage& stage, double axis, int cpu_threads, int query_rows,
@@ -984,7 +964,7 @@ TransferBound TimeSource::residency_change_ms(ResidencySeries::Direction directi
   return out;
 }
 
-TransferBound TimeSource::row_buffer_alloc_ms(double bytes, bool collect_basis, bool serving) const {
+TransferBound TimeSource::row_buffer_alloc_ms(double bytes, bool collect_basis) const {
   TransferBound out;
   if (!(bytes > 0) || !std::isfinite(bytes)) {
     if (bytes == 0) {
@@ -995,8 +975,7 @@ TransferBound TimeSource::row_buffer_alloc_ms(double bytes, bool collect_basis, 
     out.missing = "unmeasured scope: non-positive or non-finite row_buffer_alloc bytes";
     return out;
   }
-  const auto& index = serving && serving_row_buffer_alloc_index_ ? serving_row_buffer_alloc_index_
-                                                               : row_buffer_alloc_index_;
+  const auto& index = row_buffer_alloc_index_;
   if (!index) {
     out.missing = "unmeasured scope: row_buffer_alloc_ms has no measured series";
     return out;
@@ -1017,7 +996,7 @@ TransferBound TimeSource::row_buffer_alloc_ms(double bytes, bool collect_basis, 
   return out;
 }
 
-TransferBound TimeSource::row_buffer_free_ms(double bytes, bool collect_basis, bool serving) const {
+TransferBound TimeSource::row_buffer_free_ms(double bytes, bool collect_basis) const {
   TransferBound out;
   if (!(bytes > 0) || !std::isfinite(bytes)) {
     if (bytes == 0) {
@@ -1028,8 +1007,7 @@ TransferBound TimeSource::row_buffer_free_ms(double bytes, bool collect_basis, b
     out.missing = "unmeasured scope: non-positive or non-finite row_buffer_free bytes";
     return out;
   }
-  const auto& index = serving && serving_row_buffer_free_index_ ? serving_row_buffer_free_index_
-                                                              : row_buffer_free_index_;
+  const auto& index = row_buffer_free_index_;
   if (!index) {
     out.missing = "unmeasured scope: row_buffer_free_ms has no measured series";
     return out;

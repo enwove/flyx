@@ -1321,28 +1321,122 @@ void test_serving_row_buffer_ladder_reaches_below_512_rows() {
   plan::SpeedTable speed;
   for (const auto& probe : probes) {
     const double ms = 1.0 + double(probe.workspace_bytes) / double(kMiB) * 0.02;
-    check(plan::record_row_buffer_point(speed, false, double(probe.workspace_bytes), ms, ms * 1.1, 3, nullptr, true) &&
-              plan::record_row_buffer_point(speed, true, double(probe.workspace_bytes), ms, ms * 1.1, 3, nullptr, true),
-          "serving point recorded at " + std::to_string(probe.rows) + " rows");
+    check(plan::record_row_buffer_point(speed, false, double(probe.workspace_bytes), ms, ms * 1.1, 3, nullptr) &&
+              plan::record_row_buffer_point(speed, true, double(probe.workspace_bytes), ms, ms * 1.1, 3, nullptr),
+          "row-buffer point recorded at " + std::to_string(probe.rows) + " rows");
   }
   const plan::TimeSource time(speed, plan::BatchKind::single);
   for (int width : ladder) {
     const auto bytes = workspace(width);
     if (!bytes || *bytes <= shared || width == 16384) continue;
-    const auto alloc = time.row_buffer_alloc_ms(double(*bytes), false, true);
-    const auto release = time.row_buffer_free_ms(double(*bytes), false, true);
+    const auto alloc = time.row_buffer_alloc_ms(double(*bytes), false);
+    const auto release = time.row_buffer_free_ms(double(*bytes), false);
     check(alloc.ok && release.ok, "serving alloc and free are priced at " + std::to_string(width) + " rows");
   }
   // The old series (quoted widths only) left 384 rows unpriced.
   plan::SpeedTable quoted_only;
   for (int width : {512, 1024, 2048, 4096, 8192}) {
     const double bytes = double(*workspace(width));
-    plan::record_row_buffer_point(quoted_only, false, bytes, 10.0, 11.0, 3, nullptr, true);
-    plan::record_row_buffer_point(quoted_only, true, bytes, 10.0, 11.0, 3, nullptr, true);
+    plan::record_row_buffer_point(quoted_only, false, bytes, 10.0, 11.0, 3, nullptr);
+    plan::record_row_buffer_point(quoted_only, true, bytes, 10.0, 11.0, 3, nullptr);
   }
   const plan::TimeSource quoted_time(quoted_only, plan::BatchKind::single);
-  check(!quoted_time.row_buffer_alloc_ms(double(*workspace(384)), false, true).ok,
+  check(!quoted_time.row_buffer_alloc_ms(double(*workspace(384)), false).ok,
         "quoted widths alone leave the 384-row serving alloc unpriced (the defect)");
+}
+
+// The cache check that skips the pre-open probe looks for the one-row, non-round embedding pass. The backend's ladder
+// does not report row 1 (it starts at 16 here), and the ladder alone left the point unmeasured: the next start re-entered
+// the whole pre-open probe. The point is a pass probe only: a kernel ladder row 1 would move the L2 splits.
+void test_one_row_embed_pass_is_collected_beside_the_backend_ladder() {
+  auto baked = make_baked(4);
+  plan::LayerStatic embed;
+  embed.kind = interfaces::LayerKind::embed;
+  baked.layer_static.insert(baked.layer_static.begin(), embed);
+  baked.residency.insert(baked.residency.begin(), plan::LayerResidency{true, 0, 0});
+  plan::OffloadPlan shape = plan::make_uniform_plan(3, true, 4, 8);
+  const auto work = [](int l, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+    if (in.kind != interfaces::LayerKind::embed) {
+      auto result = test_layer_work(l, in);
+      result->stages.resize(1);
+      return result;
+    }
+    interfaces::LayerWork w;
+    w.layer_index = l;
+    w.rows = in.shape.rows;
+    interfaces::WorkStage st;
+    st.stage_id = "embed_device";
+    st.kernel = std::string(in.shape.decode_round ? "round_" : "prefill_") + "embed_device";
+    st.device = interfaces::WorkStage::Device::gpu;
+    st.precision = FLYX_DT_BF16;
+    st.work_axis = interfaces::WorkStage::WorkAxis::bytes;
+    st.bytes = 4096.0 * double(in.shape.rows);
+    st.dims = make_dims(512);
+    st.measurement_rows = in.shape.rows;
+    w.stages.push_back(std::move(st));
+    return w;
+  };
+  const exec::HardwareCacheInfo hw{0, 0, {16, 64, 512}, true};
+  const auto scopes = exec::collect_scopes_to_measure(baked, {shape}, work, 4096, 4112, {}, {}, {}, false, 0, 0, hw);
+  const auto embed_point = [&](int rows, bool round) {
+    return std::find_if(scopes.pass_layers.begin(), scopes.pass_layers.end(), [&](const auto& pass) {
+      return pass.mode == FLYX_STARTUP_PASS_EMBED && pass.rows == rows && pass.round == round;
+    });
+  };
+  const auto one = embed_point(1, false);
+  check(one != scopes.pass_layers.end(), "the one-row non-round embedding pass is collected");
+  check(one != scopes.pass_layers.end() && one->stages.size() == 1 &&
+            one->stages.front().scope.kernel == "prefill_embed_device",
+        "the one-row pass measures the prefill embedding kernel the cache check looks for");
+  check(embed_point(512, false) != scopes.pass_layers.end(), "the ladder's own embedding passes stay");
+  check(!std::binary_search(scopes.rows.begin(), scopes.rows.end(), 1),
+        "row 1 stays out of the kernel ladder (it would move the L2 splits)");
+  check(std::none_of(scopes.kernels.begin(), scopes.kernels.end(), [](const auto& ke) {
+          return std::find(ke.rows.begin(), ke.rows.end(), 1) != ke.rows.end();
+        }),
+        "no kernel scope gains a one-row point");
+  const auto again = exec::collect_scopes_to_measure(baked, {shape}, work, 4096, 4112, {}, {}, {}, false, 0, 0,
+                                                     exec::HardwareCacheInfo{0, 0, {1, 16, 64, 512}, true});
+  check(std::count_if(again.pass_layers.begin(), again.pass_layers.end(), [](const auto& pass) {
+          return pass.mode == FLYX_STARTUP_PASS_EMBED && pass.rows == 1 && !pass.round;
+        }) == 1,
+        "a ladder that reports row 1 gets the one-row pass once");
+}
+
+// A row-buffer point at bytes the series holds replaces it, and a cache written twice and loaded keeps one point per
+// size: the newest complete measurement is the evidence, not the maximum of every session that ever ran.
+void test_row_buffer_points_replace_across_sessions() {
+  const auto dir = std::filesystem::temp_directory_path() / "flyx_row_buffer_replace_test";
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  const std::string cache_dir = dir.string();
+  const std::string key = "row-buffer-replace";
+  constexpr double kMiB = 1048576.0;
+  plan::SpeedTable first;
+  for (bool is_free : {false, true}) {
+    check(plan::record_row_buffer_point(first, is_free, 4976 * kMiB, 85.0, 190.0, 3, nullptr), "first session point");
+    check(plan::record_row_buffer_point(first, is_free, 170 * kMiB, 3.0, 3.2, 3, nullptr), "first session narrow point");
+  }
+  check(exec::save_model_startup_measurements(cache_dir, key, first, nullptr), "first session saves");
+  plan::SpeedTable second;
+  check(exec::load_model_startup_measurements(cache_dir, key, &second, nullptr), "second session loads");
+  check(second.row_buffer_alloc_points.size() == 2 && second.row_buffer_free_points.size() == 2,
+        "the load keeps one point per size");
+  for (bool is_free : {false, true})
+    check(plan::record_row_buffer_point(second, is_free, 4976 * kMiB, 84.0, 86.0, 3, nullptr), "second session point");
+  check(second.row_buffer_alloc_points.size() == 2 && second.row_buffer_free_points.size() == 2,
+        "a re-measured size replaces its point, nothing stacks");
+  const auto wide = std::find_if(second.row_buffer_alloc_points.begin(), second.row_buffer_alloc_points.end(),
+                                 [](const auto& p) { return p.bytes == 4976 * kMiB; });
+  check(wide != second.row_buffer_alloc_points.end() && wide->min_ms == 84.0 && wide->max_ms == 86.0,
+        "the newest session's interval is the point (the old 190 ms spike is gone)");
+  check(exec::save_model_startup_measurements(cache_dir, key, second, nullptr), "second session saves");
+  plan::SpeedTable third;
+  check(exec::load_model_startup_measurements(cache_dir, key, &third, nullptr), "third session loads");
+  const plan::TimeSource time(third, plan::BatchKind::single);
+  const auto at_wide = time.row_buffer_alloc_ms(4976 * kMiB, false);
+  check(at_wide.ok && at_wide.ms == 86.0, "the exact width prices at the newest session's max");
+  std::filesystem::remove_all(dir);
 }
 
 }  // namespace
@@ -1358,5 +1452,7 @@ int main() {
   test_probe_uses_exact_weight_storage_representative();
   test_backend_ladder_ignores_serving_boundary();
   test_serving_row_buffer_ladder_reaches_below_512_rows();
+  test_one_row_embed_pass_is_collected_beside_the_backend_ladder();
+  test_row_buffer_points_replace_across_sessions();
   return flyx::test::finish("startup_measurement_test");
 }

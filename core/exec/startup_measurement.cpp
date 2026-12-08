@@ -674,6 +674,10 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
       };
       if (embed) {
         for (int rows : out.rows) add_probe(FLYX_STARTUP_PASS_EMBED, rows, false);
+        // The one-row prompt pass is a pass whatever the backend's ladder reports, and the cache check that skips the
+        // pre-open probe looks for it: a cold start must leave it measured, or the next start measures again.
+        // It is a pass probe only: it adds no row to the kernel ladders (a row there moves the L2 splits).
+        if (!std::binary_search(out.rows.begin(), out.rows.end(), 1)) add_probe(FLYX_STARTUP_PASS_EMBED, 1, false);
       } else {
         add_probe(FLYX_STARTUP_ROUND_DISPATCH, 1, true);
         add_probe(FLYX_STARTUP_PREFILL_TAIL, 1, false);
@@ -897,7 +901,7 @@ ScopesToMeasure collect_scopes_to_measure(const plan::BakedState& baked,
 }
 
 std::string startup_cache_key(const StartupCacheIdentity& id) {
-  return "startup_v4|" + sanitize(id.gpu_name) + "|" + std::to_string(id.mem_total) + "|sm" +
+  return "startup_v5|" + sanitize(id.gpu_name) + "|" + std::to_string(id.mem_total) + "|sm" +
          std::to_string(id.sm_major) + "." + std::to_string(id.sm_minor) + "x" + std::to_string(id.sm_count) + "|" +
          sanitize(id.driver_version) + "|" + sanitize(id.backend_name) + "|" + sanitize(id.backend_build);
 }
@@ -1060,8 +1064,6 @@ bool load_startup_measurements(const std::string& cache_dir, const std::string& 
   loaded.layout_independent_prefill_widths = speed->layout_independent_prefill_widths;
   loaded.row_buffer_alloc_points = speed->row_buffer_alloc_points;
   loaded.row_buffer_free_points = speed->row_buffer_free_points;
-  loaded.serving_row_buffer_alloc_points = speed->serving_row_buffer_alloc_points;
-  loaded.serving_row_buffer_free_points = speed->serving_row_buffer_free_points;
 
   load_measurement_series_json(j, loaded);
   if (j.contains("concurrent_ram_profiles") && j["concurrent_ram_profiles"].is_array()) {
@@ -1120,8 +1122,6 @@ bool save_model_startup_measurements(const std::string& cache_dir, const std::st
   j["layout_independent_prefill_widths"] = speed.layout_independent_prefill_widths;
   j["row_buffer_alloc_points"] = encode_pts(speed.row_buffer_alloc_points);
   j["row_buffer_free_points"] = encode_pts(speed.row_buffer_free_points);
-  j["serving_row_buffer_alloc_points"] = encode_pts(speed.serving_row_buffer_alloc_points);
-  j["serving_row_buffer_free_points"] = encode_pts(speed.serving_row_buffer_free_points);
   const std::string path = model_startup_cache_path(cache_dir, model_key);
   if (!interfaces::write_file_atomic(os::to_path(path), j.dump())) {
     if (err) *err = "failed to write per-model startup cache: " + path;
@@ -1168,21 +1168,17 @@ bool load_model_startup_measurements(const std::string& cache_dir, const std::st
   }
   speed->row_buffer_alloc_points.clear();
   speed->row_buffer_free_points.clear();
-  speed->serving_row_buffer_alloc_points.clear();
-  speed->serving_row_buffer_free_points.clear();
-  auto decode_pts = [&](const char* field, bool is_free, bool serving = false) {
+  auto decode_pts = [&](const char* field, bool is_free) {
     if (!j.contains(field) || !j[field].is_array()) return;
     for (const auto& jp : j[field]) {
       if (!jp.is_object()) continue;
       std::string diag;
       plan::record_row_buffer_point(*speed, is_free, jp.value("bytes", 0.0), jp.value("min_ms", 0.0),
-                                    jp.value("max_ms", 0.0), jp.value("sample_count", 0), &diag, serving);
+                                    jp.value("max_ms", 0.0), jp.value("sample_count", 0), &diag);
     }
   };
   decode_pts("row_buffer_alloc_points", false);
   decode_pts("row_buffer_free_points", true);
-  decode_pts("serving_row_buffer_alloc_points", false, true);
-  decode_pts("serving_row_buffer_free_points", true, true);
   ++speed->version;
   return true;
 }

@@ -3,6 +3,7 @@
 // canonical series store. Exact points price at max_ms; between points the
 // two-rule bound applies; sample_count < 2 never bounds; unmeasured refuses
 // naming the exact scope. single vs fused_decode series never cross-apply.
+#include <algorithm>
 #include <cmath>
 #include <string>
 #include <vector>
@@ -341,6 +342,47 @@ void running_attention_needs_positive_measurement() {
 
 }  // namespace
 
+// The row-buffer loan series is one condition and one point per size. The measured ladder of serving's loan is linear
+// (about 17 ms a GiB, no fixed cost to speak of); a point from a regime with a fixed floor stitched onto its wide end
+// (4,978 MiB at 190 ms against 85) made the per-byte rule contradict the points below it and priced the widths between
+// at the flat ceiling. A re-measure of a size replaces its point: the newest complete session is the evidence.
+void row_buffer_series_is_one_condition_and_replaces() {
+  constexpr double kMiB = 1024.0 * 1024.0;
+  const double mibs[] = {38, 170, 622, 1244, 2490, 3168, 4978, 9954};
+  plan::SpeedTable speed;
+  for (double mib : mibs) {
+    const double ms = 0.4 + mib / 1024.0 * 17.0;
+    check(plan::record_row_buffer_point(speed, false, mib * kMiB, ms, ms * 1.04, 3, nullptr), "alloc point");
+    check(plan::record_row_buffer_point(speed, true, mib * kMiB, ms * 0.9, ms * 0.95, 3, nullptr), "free point");
+  }
+  {
+    const plan::TimeSource time(speed, plan::BatchKind::single);
+    for (double mib : {50.0, 400.0, 1000.0, 2000.0, 2800.0, 3500.0, 4200.0, 6500.0, 8000.0, 9954.0}) {
+      const auto alloc = time.row_buffer_alloc_ms(mib * kMiB, false);
+      const auto release = time.row_buffer_free_ms(mib * kMiB, false);
+      const double line = 0.4 + mib / 1024.0 * 17.0;
+      check(alloc.ok && release.ok, "alloc and free are priced at " + std::to_string(int(mib)) + " MiB");
+      check(alloc.ok && alloc.ms >= line * 0.95 && alloc.ms <= (0.4 + 9954.0 / 1024.0 * 17.0) * 1.04,
+            "alloc at " + std::to_string(int(mib)) + " MiB stays under the ladder's own ceiling");
+    }
+    const auto mid = time.row_buffer_alloc_ms(7000 * kMiB, false);
+    check(mid.ok && mid.ms < 180.0, "7,000 MiB is not priced at a floored 190 ms");
+  }
+  // The other regime's wide point, stitched on, contradicts the line below it.
+  plan::SpeedTable stitched = speed;
+  check(plan::record_row_buffer_point(stitched, false, 4978 * kMiB, 189.0, 197.0, 3, nullptr), "stitched point");
+  check(stitched.row_buffer_alloc_points.size() == speed.row_buffer_alloc_points.size(),
+        "a point at a size the series holds replaces it, it does not stack");
+  const auto replaced = std::find_if(stitched.row_buffer_alloc_points.begin(), stitched.row_buffer_alloc_points.end(),
+                                     [&](const auto& p) { return p.bytes == 4978 * kMiB; });
+  check(replaced != stitched.row_buffer_alloc_points.end() && replaced->max_ms == 197.0 && replaced->min_ms == 189.0,
+        "the latest interval is the point, whole (the max is not taken across sessions)");
+  check(plan::record_row_buffer_point(stitched, false, 4978 * kMiB, 84.0, 86.0, 3, nullptr), "newest session point");
+  const plan::TimeSource newest(stitched, plan::BatchKind::single);
+  const auto at = newest.row_buffer_alloc_ms(4978 * kMiB, false);
+  check(at.ok && at.ms == 86.0, "the newest session's max prices the width; the older spike is gone");
+}
+
 int main() {
   stage_lookups();
   kind_isolation();
@@ -350,5 +392,6 @@ int main() {
   jump_discontinuity_breaks_monotone_interval();
   two_rule_non_extrapolation_regression();
   running_attention_needs_positive_measurement();
+  row_buffer_series_is_one_condition_and_replaces();
   return flyx::test::finish("time_source_test");
 }

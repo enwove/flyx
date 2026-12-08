@@ -10550,14 +10550,31 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
                                                                &preopen_prefill);
     if (!kernels_covered) preopen_refusal = preopen_prefill.refusal_reason;
 
+    // A row-buffer width the cache already holds under two or more samples stays as measured: a partly warm cache
+    // that misses one kernel scope measures that scope alone, never the whole row-buffer ladder again.
+    const auto row_buffer_cached = [&](double bytes) {
+      const auto has = [bytes](const auto& points) {
+        return std::any_of(points.begin(), points.end(),
+                           [bytes](const auto& p) { return p.bytes == bytes && p.sample_count >= 2; });
+      };
+      return has(new_planner_speed_.row_buffer_alloc_points) && has(new_planner_speed_.row_buffer_free_points);
+    };
+    bool widest_row_buffer_covered = false;
     for (int width : preopen_widths) {
       if (width % align != 0) continue;
       const auto ws = exec::query_prefill_workspace(api_, probe.get(), width, interfaces::PrefillOrder::pass_by_pass);
       if (!ws) continue;
+      if (row_buffer_cached(double(ws->workspace_bytes))) {
+        ++preopen_prefill.scopes_reused_from_cache;
+        widest_row_buffer_covered = width == w_max;
+        continue;
+      }
       flyx_startup_stage_req request{};
       request.force_round = FLYX_STARTUP_ROW_BUFFERS;
       request.rows = width;
-      request.repeats = 3;
+      // Seven repeats: a loan's cost is near-linear in bytes, so a few repeats' spread can put a wider point's best
+      // under a narrower point's worst per byte by noise alone; the wider spread keeps the series' rules honest.
+      request.repeats = 7;
       flyx_startup_stages_result result{};
       if (api_->startup_measure_stages(probe.get(), &request, &result) != 0 || !result.ok || result.n_stages != 2) {
         preopen_prefill.scopes_skipped_for_vram.push_back("pre-open row buffers at " + std::to_string(width) +
@@ -10575,9 +10592,10 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
                                       std::bit_cast<uint64_t>(result.sum_max_ms), alloc.max_ms, release.max_ms});
         preopen_prefill.scopes_measured += 2;
         ++new_planner_speed_.version;
+        widest_row_buffer_covered = width == w_max;
       }
     }
-    if (kernels_covered && !preopen_row_buffers.empty() && preopen_row_buffers.back().width == w_max) {
+    if (kernels_covered && widest_row_buffer_covered) {
       new_planner_speed_.layout_independent_prefill_widths = preopen_widths;
     }
     if (preopen_prefill.scopes_measured > 0 && !step4_cache_dir_.empty()) {
@@ -11705,8 +11723,9 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         ++i;
       }
     }
-    // Measure the serving loan lifecycle at ladder points that fit over the
-    // opened weights. A streamed probe has a different allocation cost.
+    // The pre-open probe (or the cache) normally holds the row-buffer series for every ladder width, one condition
+    // end to end; a quoted width between two of its points is priced from them. Only when no series exists (the
+    // probe was refused) is the whole ladder measured here, over the opened weights, again as one condition.
     {
       struct RbProbeTarget {
         uint64_t workspace_bytes = 0;
@@ -11769,21 +11788,20 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       }
       std::sort(rb_targets.begin(), rb_targets.end(),
                 [](const RbProbeTarget& a, const RbProbeTarget& b) { return a.workspace_bytes < b.workspace_bytes; });
-      if (!rb_targets.empty()) {
+      if (!rb_targets.empty() && new_planner_speed_.row_buffer_alloc_points.empty() &&
+          new_planner_speed_.row_buffer_free_points.empty()) {
         bool rb_measured_any = false;
-        constexpr int kRbReps = 3;
+        bool rb_warmed = false;
+        constexpr int kRbReps = 7;
         const double rb_t0 = os::now_ms();
         for (const auto& tgt : rb_targets) {
           const double bytes = double(tgt.workspace_bytes);
-          const auto cached = [bytes](const auto& points) {
-            return std::any_of(points.begin(), points.end(), [bytes](const auto& p) {
-              return p.bytes == bytes && p.sample_count >= 2;
-            });
-          };
-          if (cached(new_planner_speed_.serving_row_buffer_alloc_points) &&
-              cached(new_planner_speed_.serving_row_buffer_free_points)) {
-            ++startup_rep.scopes_reused_from_cache;
-            continue;
+          if (!rb_warmed) {
+            // The model's first loan reserves the address range the later loans reuse; the series is a loan's cost
+            // once it exists, which every request's loan finds (these probes were this model's first).
+            rb_warmed = true;
+            std::string warm_err;
+            if (flyx_plan* warm = step4_get_or_lower_prefill_plan(tgt.plan, tgt.rows, &warm_err)) api_->plan_free(warm);
           }
           double alloc_min = std::numeric_limits<double>::infinity();
           double alloc_max = 0.0;
@@ -11814,9 +11832,9 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
           if (done_reps == kRbReps) {
             std::string diag;
             const bool ok_a = plan::record_row_buffer_point(new_planner_speed_, false, bytes, alloc_min, alloc_max,
-                                                            done_reps, &diag, true);
+                                                            done_reps, &diag);
             const bool ok_f = plan::record_row_buffer_point(new_planner_speed_, true, bytes, free_min, free_max,
-                                                            done_reps, &diag, true);
+                                                            done_reps, &diag);
             if (ok_a && ok_f) {
               ++new_planner_speed_.version;
               rb_measured_any = true;

@@ -229,9 +229,14 @@ bool record_residency_point(SpeedTable& speed, ResidencySeries::Direction direct
                             double max_ms, int sample_count, std::string* diagnostic);
 
 // Validated insert entry for temporary own_row_buffers alloc/free points
-// (plan_lower(temporary=1) and plan_free), keyed by workspace_bytes.
+// (plan_lower(temporary=1) and plan_free), keyed by workspace_bytes. Every point
+// is one condition: a loan beside resident mapped memory, as serving makes it.
+// A point at bytes the series already holds REPLACES it: the newest complete
+// measurement of the same bytes under the same condition is the evidence, and an
+// older session's spike must not outlive it (taking max_ms across sessions would
+// let one noisy session raise the bound forever).
 bool record_row_buffer_point(SpeedTable& speed, bool is_free, double bytes, double min_ms, double max_ms,
-                             int sample_count, std::string* diagnostic, bool serving = false);
+                             int sample_count, std::string* diagnostic);
 
 // Section 5 item e: joint class-specific service evidence for concurrent host
 // RAM users (CPU cold experts + PCIe H2D/D2H DMA, and concurrent H2D + D2H)
@@ -285,8 +290,6 @@ struct SpeedTable {
   std::vector<int> layout_independent_prefill_widths;  // cached pre-open measurement anchors
   std::vector<ResidencySeries::Point> row_buffer_alloc_points;
   std::vector<ResidencySeries::Point> row_buffer_free_points;
-  std::vector<ResidencySeries::Point> serving_row_buffer_alloc_points;
-  std::vector<ResidencySeries::Point> serving_row_buffer_free_points;
   // Section 5 item e: joint class-specific concurrent CPU+DMA & H2D+D2H profiles.
   std::vector<ConcurrentRamProfile> concurrent_ram_profiles;
 };

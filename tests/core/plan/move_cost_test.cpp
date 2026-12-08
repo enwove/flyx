@@ -260,34 +260,53 @@ void dense_returns_are_priced_per_item() {
         "two 2000-byte return transfers are each bounded by the 2000-byte ladder endpoint");
 }
 
-void serving_loan_uses_serving_measurements() {
+// One measured series prices every width, and the same series prices a layout that moves weights and one that does
+// not: serving's loan and the pre-open probe's are one condition (a probe beside one mapped granule held, as serving
+// holds its weights and shared buffers). The ladder is linear, 17 ms a GiB with half a millisecond of fixed cost, from
+// 38 MiB to 9,952 MiB (the widths of a 32K prompt on Qwen3.8-27B); no rule may drop anywhere along it, and nothing
+// brackets the wide end with a point from another condition.
+void one_row_buffer_condition_prices_the_whole_ladder() {
+  constexpr double kMiB = 1024.0 * 1024.0;
+  const double ladder[] = {38, 97, 170, 316, 622, 1244, 2490, 3168, 4978, 7000, 9954};
   plan::PlanFacts facts;
   for (bool release : {false, true}) {
-    check(plan::record_row_buffer_point(facts.speed_table, release, 1000, 90, 90, 3, nullptr),
-          "record independent small loan");
-    check(plan::record_row_buffer_point(facts.speed_table, release, 4000, 200, 200, 3, nullptr),
-          "record independent wide loan");
-    const double ms = release ? 3 : 6;
-    check(plan::record_row_buffer_point(facts.speed_table, release, 1000, ms, ms, 3, nullptr, true),
-          "record serving loan at the same bytes");
+    for (double mib : ladder) {
+      const double ms = 0.5 + mib / 1024.0 * (release ? 16.0 : 17.0);
+      check(plan::record_row_buffer_point(facts.speed_table, release, mib * kMiB, ms, ms * 1.05, 3, nullptr),
+            "record one-condition loan point");
+    }
   }
   const plan::TimeSource time(facts.speed_table, plan::BatchKind::single);
   const plan::MoveCost moves(time);
+  double last_ms = 0.0;
+  for (double mib : {38.0, 150.0, 500.0, 1000.0, 3000.0, 4000.0, 4978.0, 6000.0, 8000.0, 9954.0}) {
+    plan::MoveStep alloc;
+    alloc.action = plan::MoveStep::Action::alloc_row_buffers;
+    alloc.bytes = uint64_t(mib * kMiB);
+    plan::MoveList list;
+    list.steps.push_back(alloc);
+    const auto price = moves.price_move_list(list, facts, {}, nullptr, false, false);
+    const double line = 0.5 + mib / 1024.0 * 17.0;
+    check(price.ok && price.ms >= line && price.ms <= line * 1.05 * 1.6 + 1.0,
+          "a width between two points prices near the line, at " + std::to_string(int(mib)) + " MiB");
+    check(price.ok && price.ms >= last_ms, "alloc price never falls as the width grows");
+    last_ms = price.ms;
+  }
   plan::MoveStep alloc;
   alloc.action = plan::MoveStep::Action::alloc_row_buffers;
-  alloc.bytes = 1000;
+  alloc.bytes = uint64_t(4000 * kMiB);
   plan::MoveList before;
   before.steps.push_back(alloc);
-  auto serving = moves.price_move_list(before, facts, {}, nullptr, false, false);
-  check(serving.ok && near(serving.ms, 6), "executable layout pays serving allocation");
+  const auto executable = moves.price_move_list(before, facts, {}, nullptr, false, false);
   plan::MoveStep drop;
   drop.action = plan::MoveStep::Action::drop_dense_layer;
   drop.ideal_pcie = true;
   before.steps.insert(before.steps.begin(), drop);
-  auto hypothetical = moves.price_move_list(before, facts, {}, nullptr, false, true);
-  check(hypothetical.ok && near(hypothetical.ms, 90), "layout that moves weights uses the independent allocation");
-  auto between = time.row_buffer_alloc_ms(2000, false, true);
-  check(between.ok && near(between.ms, 200), "a wider pre-open point supplies the cap when the ray is contradicted");
+  const auto hypothetical = moves.price_move_list(before, facts, {}, nullptr, false, true);
+  check(executable.ok && !executable.missing.size(), "executable layout prices its loan");
+  check(hypothetical.ok && near(hypothetical.ms, executable.ms),
+        "a layout that moves weights prices its loan from the same series, never from a second loan series");
+  check(executable.ok && executable.ms < 100.0, "a 4,000 MiB loan is not priced at a floored pre-open value");
 }
 
 }  // namespace
@@ -298,6 +317,6 @@ int main() {
   return_graph_matches_exact_destination_shape();
   own_row_buffers_measured_alloc_and_free();
   dense_returns_are_priced_per_item();
-  serving_loan_uses_serving_measurements();
+  one_row_buffer_condition_prices_the_whole_ladder();
   return flyx::test::finish("move_cost_test");
 }

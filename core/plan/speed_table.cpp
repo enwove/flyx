@@ -263,7 +263,7 @@ bool record_residency_point(SpeedTable& speed, ResidencySeries::Direction direct
 }
 
 bool record_row_buffer_point(SpeedTable& speed, bool is_free, double bytes, double min_ms, double max_ms,
-                             int sample_count, std::string* diagnostic, bool serving) {
+                             int sample_count, std::string* diagnostic) {
   if (!(bytes > 0) || !std::isfinite(bytes)) {
     if (diagnostic) *diagnostic = "rejected row_buffer point: non-positive or non-finite bytes";
     return false;
@@ -278,9 +278,14 @@ bool record_row_buffer_point(SpeedTable& speed, bool is_free, double bytes, doub
     if (diagnostic) *diagnostic = "rejected row_buffer point: negative sample_count";
     return false;
   }
-  auto& dst = serving ? (is_free ? speed.serving_row_buffer_free_points : speed.serving_row_buffer_alloc_points)
-                      : (is_free ? speed.row_buffer_free_points : speed.row_buffer_alloc_points);
-  dst.push_back(ResidencySeries::Point{bytes, min_ms, max_ms, sample_count});
+  auto& dst = is_free ? speed.row_buffer_free_points : speed.row_buffer_alloc_points;
+  const ResidencySeries::Point point{bytes, min_ms, max_ms, sample_count};
+  const auto same = std::find_if(dst.begin(), dst.end(), [bytes](const auto& p) { return p.bytes == bytes; });
+  if (same != dst.end()) {
+    *same = point;
+  } else {
+    dst.push_back(point);
+  }
   return true;
 }
 
