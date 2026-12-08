@@ -7477,6 +7477,8 @@ void Engine::step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult
     plan::PickScratch trace = scratch;
     trace.generated_layouts = std::move(analysis.generated_layouts);
     trace.w_star = analysis.w_star;
+    trace.optimal_picked = analysis.optimal_picked;
+    trace.optimal_from_executable = analysis.optimal_from_executable;
     trace.picked_width_balance = analysis.picked_width_balance;
     trace.balance_compute_saved_ms = analysis.balance_compute_saved_ms;
     trace.balance_extra_return_ms = analysis.balance_extra_return_ms;
@@ -7492,6 +7494,8 @@ void Engine::step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult
     rec.gap_known = comparison.gap ? comparison.gap->known : comparison.optimal_plan != nullptr;
     if (picked.optimal_plan) rec.optimal_plan = *picked.optimal_plan;
     rec.optimal_total_ms = picked.optimal_total_ms;
+    rec.optimal_picked = analysis.optimal_picked;
+    rec.optimal_from_executable = analysis.optimal_from_executable;
     if (picked.gap) {
       rec.has_gap = picked.gap->has_gap;
       rec.gap_ms = picked.gap->gap_ms;

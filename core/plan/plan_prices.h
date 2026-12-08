@@ -319,6 +319,9 @@ struct GeneratedLayoutTrace {
   // when the layout's moves could not be priced. Each list's parts sum to its move_*_ms.
   MoveCostBreakdown move_out_parts;
   MoveCostBreakdown move_back_parts;
+  // Optimal layouts only: this layout is an Executable layout the Optimal generator did not produce, appended
+  // so Optimal never prices above Executable (build_dual_prices_bundle).
+  bool from_executable = false;
   bool priced_ok = false;
   bool priced_whole_graph = false;  // true when "whole_graph", false when "stage_sum"
   std::string missing;
@@ -421,6 +424,11 @@ struct PickScratch {
   double optimal_move_out_ms = 0.0;
   double optimal_pass_ms = 0.0;
   double optimal_move_back_ms = 0.0;
+  // The Optimal solve produced a winner, and whether that winner is an appended Executable layout (see
+  // GeneratedLayoutTrace::from_executable). True means the Optimal generator itself offered nothing at or below
+  // that price: a gap in the generator that Optimal <= Executable would otherwise hide.
+  bool optimal_picked = false;
+  bool optimal_from_executable = false;
   int w_star = 0;                  // narrowest width with T(w) <= C(w) (0 = none)
   int picked_width_balance = 0;    // 0 = none, 1 = at_w_star, 2 = past_w_star, -1 = below_w_star
   double balance_compute_saved_ms = 0.0;

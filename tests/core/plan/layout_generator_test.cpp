@@ -719,6 +719,20 @@ void test_optimal_vs_executable_gap_and_trace() {
           "trace emits missing_actions runtime_whole_layer_move");
     check(jsonl.find("\"optimal_plan\":{") != std::string::npos, "trace emits optimal_plan");
 
+    // The optimal winner (width 64, shedding layers at runtime) came from the Optimal generator, not from an
+    // appended Executable layout: the trace says so, on the lookup and on the layout entry.
+    check(sc.optimal_picked && !sc.optimal_from_executable, "gap scenario: the Optimal generator produced the optimal winner");
+    {
+      const auto flag_doc = nlohmann::ordered_json::parse(jsonl, nullptr, false);
+      check(!flag_doc.is_discarded() && flag_doc["optimal_picked"] == true &&
+                flag_doc["optimal_from_executable"] == false,
+            "gap trace: optimal_picked true, optimal_from_executable false");
+      bool any_appended = false;
+      for (const auto& layout : flag_doc["generated_layouts"]) any_appended = any_appended || layout["from_executable"] == true;
+      // The width-16 executable layout equals the generator's own width-16 optimum, so nothing was appended.
+      check(!any_appended, "gap trace: no layout was appended from the executable set");
+    }
+
     // Where each layout's moves cost came from: the optimal width-64 layout drops two dense layers at runtime (their
     // host copies make the drops free) and returns them over the pinned H2D series.
     {
@@ -1116,6 +1130,98 @@ void test_optimal_keeps_what_executable_keeps_beside_direct_access_embed() {
   }
 }
 
+// Optimal holds every Executable layout, so Optimal <= Executable by construction. When the Optimal generator
+// offers nothing at or below the Executable layout's price, the appended Executable layout wins Optimal and the
+// trace says so (optimal_from_executable), so a gap in the generator never goes silent.
+void test_optimal_from_executable_is_marked() {
+  constexpr uint64_t kMB = 1ull << 20;
+  PlanFacts facts;
+  facts.memory.version = 1;
+  // 64 transformer layers (100 MB, every third 160 MB) plus a 100 MB embed and head read through the ring like any
+  // layer. Executable cannot move them at runtime, so it keeps the opened embed/head; the Optimal fill ranks them
+  // among the layers and, with this budget, ends on a layout that prices above the one Executable keeps.
+  facts.memory.vram_budget_bytes = 9300 * kMB;
+  facts.memory.ring_slot_bytes = 100 * kMB;
+  facts.memory.weight_buffer_slots = 2;
+  facts.memory.shared_row_buffers = 512;
+  facts.memory.workspaces = {
+      {512, interfaces::PrefillOrder::pass_by_pass, 500 * kMB},
+      {4096, interfaces::PrefillOrder::pass_by_pass, 1500 * kMB},
+      {8192, interfaces::PrefillOrder::pass_by_pass, 3000 * kMB},
+  };
+  const int n_total = 66;
+  facts.memory.layers.resize(n_total);
+  facts.memory.layers[0] = {interfaces::LayerKind::embed, 0, 100 * kMB, true, HostMemoryClass::pinned, false, false};
+  for (int l = 1; l <= 64; ++l) {
+    PlanLayerMemory lm;
+    lm.kind = interfaces::LayerKind::transformer;
+    lm.layer_index = l;
+    lm.dense_bytes = (l % 3 == 0 ? 160 : 100) * kMB;
+    facts.memory.layers[size_t(l)] = lm;
+  }
+  facts.memory.layers[65] = {interfaces::LayerKind::head, 65, 100 * kMB, true, HostMemoryClass::pinned, false, false};
+  facts.memory.layers[0].embed_row_bytes = 1.0e3;
+  facts.abilities.place_whole_layer_at_load = true;
+  facts.abilities.move_whole_layer_at_runtime = false;
+  facts.abilities.place_embed_head_at_load = true;
+  facts.abilities.move_embed_head_at_runtime = false;
+  facts.abilities.kernel_widths = {512, 4096, 8192};
+  facts.abilities.supported_orders = {interfaces::PrefillOrder::pass_by_pass};
+  setup_pcie_and_fixed_costs(facts.speed_table, 50.0 * kMB, 0.01);
+  interfaces::LayerDims dims;
+  dims.hidden = 4096;
+  add_dense_compute_series(facts.speed_table, "mm_test", dims, 1e6, 0.50, 0.0005);
+  attach_synthetic_model(facts, dims, 1e6);
+
+  PlanState state;
+  state.residency.assign(size_t(n_total), LayerResidency{true, 0, 0});
+  state.residency[0] = LayerResidency{false, 0, 0};  // embed read from host, head and layers opened
+  WorkKey key{BatchKind::single, 4096, 0, {}};
+  SplitInput split;
+  OffloadPlanner planner;
+  PickScratch sc;
+  OffloadPlanner::init_scratch(facts, sc);
+  const PickedPlan picked = planner.pick_offload_plan(facts, state, key, split, sc);
+  check(picked.plan != nullptr && picked.optimal_plan != nullptr,
+        "appended-layout scenario solves (" + planner.last_missing_detail() + ")");
+  if (!picked.plan || !picked.optimal_plan) return;
+  check(sc.optimal_picked && sc.optimal_from_executable,
+        "only the appended Executable layout won Optimal: optimal_from_executable is true");
+  check(picked.optimal_total_ms <= picked.total_ms + 1e-9, "Optimal is not above Executable");
+
+  BakedState bk;
+  bk.residency = state.residency;
+  for (int l = 0; l < n_total; ++l) bk.layer_static.push_back(facts.memory.effective_layer_static(l));
+  TimeSource ts(facts.speed_table, BatchKind::single);
+  PassPricer pr(bk, facts.speed_table, BatchKind::single, facts.layer_work,
+                 std::optional<int>(facts.memory.weight_buffer_slots), facts.dtypes);
+  MoveCost mc(ts);
+  std::vector<OffloadPlan> ev_plans = {*picked.plan};
+  std::string build_missing;
+  auto tbl = PlanPrices::build(PlanDomain{BatchKind::single, 4096, 4096, true, false, true, true}, ev_plans, pr, mc,
+                               choose, &build_missing, "t", nullptr, state.residency, {},
+                               LayoutGenerator::implementation_name(), &facts, &state, false);
+  check(tbl.has_value(), "appended-layout trace prices build: " + build_missing);
+  if (!tbl) return;
+  const std::string jsonl = format_lookup_trace(*tbl, key, split, picked, sc, 1.0);
+  const auto doc = nlohmann::ordered_json::parse(jsonl, nullptr, false);
+  check(!doc.is_discarded() && doc["optimal_picked"] == true && doc["optimal_from_executable"] == true,
+        "trace: optimal_picked true, optimal_from_executable true");
+  size_t appended = 0;
+  for (const auto& layout : doc["generated_layouts"]) {
+    if (layout["from_executable"] == true) {
+      ++appended;
+      check(layout["optimal"] == true, "only Optimal layouts are marked from_executable");
+    }
+  }
+  check(appended >= 1, "the appended layout is marked in generated_layouts");
+
+  // A second lookup of the same unit reuses the cached prices and reports the same flag.
+  const PickedPlan again = planner.pick_offload_plan(facts, state, key, split, sc);
+  check(again.plan != nullptr && sc.optimal_picked && sc.optimal_from_executable,
+        "a cached lookup reports the same optimal_from_executable");
+}
+
 int main() {
   test_fixed_width_fills_vram();
   test_even_spacing_of_streamed_layers();
@@ -1124,6 +1230,7 @@ int main() {
   test_optimal_vs_executable_gap_and_trace();
   test_qwen38_64_layer_walkthrough();
   test_decode_layout_keeps_eligible_dense_prefix();
+  test_optimal_from_executable_is_marked();
   test_optimal_keeps_what_executable_keeps_beside_direct_access_embed();
   return flyx::test::finish("layout_generator");
 }

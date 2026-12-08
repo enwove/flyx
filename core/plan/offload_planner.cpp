@@ -211,6 +211,8 @@ struct BuiltDualPrices {
   std::vector<uint8_t> exec_whole_graph;
   std::vector<double> opt_compute_ms;
   std::vector<uint8_t> opt_whole_graph;
+  // Per optimal layout: 1 when it is an executable layout appended to the Optimal set, 0 when the Optimal generator produced it.
+  std::vector<uint8_t> opt_from_exec;
   // Trace only (opts.collect_trace): per layout, where its move_out / move_back ms came from.
   std::vector<std::pair<MoveCostBreakdown, MoveCostBreakdown>> exec_move_parts;
   std::vector<std::pair<MoveCostBreakdown, MoveCostBreakdown>> opt_move_parts;
@@ -305,12 +307,16 @@ void build_dual_prices_bundle(const PlanFacts& facts, const PlanState& state, co
   }
   // Optimal is the executable layouts and whatever the backend cannot yet do: its search holds every
   // executable layout, so its price is never above the executable pick and a gap is never negative.
+  out.opt_from_exec.assign(out.opt_layouts.size(), 0);
   for (const auto& exec_layout : out.exec_layouts) {
     const bool held = std::any_of(out.opt_layouts.begin(), out.opt_layouts.end(), [&](const auto& opt_layout) {
       return opt_layout.width == exec_layout.width && opt_layout.order == exec_layout.order &&
              same_plan_layout(opt_layout.plan, exec_layout.plan);
     });
-    if (!held) out.opt_layouts.push_back(exec_layout);
+    if (!held) {
+      out.opt_layouts.push_back(exec_layout);
+      out.opt_from_exec.push_back(1);
+    }
   }
 
   compute_layout_balance_metrics(facts, pricer, key, state.session_kv, split, out.exec_layouts, out.exec_compute_ms);
@@ -394,6 +400,7 @@ void record_generated_traces(const BuiltDualPrices& bundle, const PickScratch& e
     tr.transfer_ms = lay.transfer_ms;
     assign_string_in_place(tr.transfer_missing, lay.transfer_missing);
     tr.priced_whole_graph = whole_graph;
+    tr.from_executable = is_opt && cand_idx < bundle.opt_from_exec.size() && bundle.opt_from_exec[cand_idx] != 0;
     assign_string_vec_in_place(tr.kept_items, lay.kept_items);
     // Built once with the bundle (same lists, facts, state and TimeSource as the prices' own move pricing):
     // copied in place so a steady-state lookup allocates nothing.
@@ -484,6 +491,8 @@ PickedPlan run_dual_lookup(BuiltDualPrices& bundle, const WorkKey& key, SessionK
   }
 
   PickedPlan exec_pick = flyx::plan::pick_offload_plan(*bundle.exec_prices, key, split, scratch, session_kv);
+  scratch.optimal_picked = false;
+  scratch.optimal_from_executable = false;
   scratch.gap.known = false;
   scratch.gap.has_gap = false;
   scratch.gap.missing_actions.clear();
@@ -521,6 +530,8 @@ PickedPlan run_dual_lookup(BuiltDualPrices& bundle, const WorkKey& key, SessionK
       exec_pick.optimal_total_ms = opt_pick.total_ms;
 
       const size_t opt_idx = size_t(std::max(0, bundle.opt_scratch.picked_candidate_index));
+      scratch.optimal_picked = true;
+      scratch.optimal_from_executable = opt_idx < bundle.opt_from_exec.size() && bundle.opt_from_exec[opt_idx] != 0;
       if (opt_idx < bundle.opt_layouts.size()) {
         assign_string_vec_in_place(scratch.gap.missing_actions, bundle.opt_layouts[opt_idx].missing_abilities);
       }

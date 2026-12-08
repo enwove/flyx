@@ -187,6 +187,10 @@ struct UnitTraceRecord {
   std::optional<plan::OffloadPlan> optimal_plan;
   double optimal_total_ms = 0.0;
   bool gap_known = false;
+  // The Optimal solve's winner, and whether it is an Executable layout appended to the Optimal set (a gap in the
+  // Optimal generator that Optimal <= Executable would otherwise hide).
+  bool optimal_picked = false;
+  bool optimal_from_executable = false;
   bool has_gap = false;
   double gap_ms = 0.0;
   std::vector<std::string> missing_actions;

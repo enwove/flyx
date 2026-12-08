@@ -365,7 +365,9 @@ std::string format_unit_trace(const UnitTraceRecord& rec, const plan::PlanPrices
   os << ",\"optimal_total_ms\":";
   if (rec.gap_known) os << rec.optimal_total_ms;
   else os << "null";
-  os << ",\"has_gap\":" << (rec.has_gap ? "true" : "false")
+  os << ",\"optimal_picked\":" << (rec.optimal_picked ? "true" : "false")
+     << ",\"optimal_from_executable\":" << (rec.optimal_from_executable ? "true" : "false")
+     << ",\"has_gap\":" << (rec.has_gap ? "true" : "false")
      << ",\"gap_status\":\"" << (rec.gap_known ? "known" : "unknown") << "\",\"gap_ms\":";
   if (rec.gap_known) os << rec.gap_ms;
   else os << "null";
@@ -403,6 +405,7 @@ std::string format_unit_trace(const UnitTraceRecord& rec, const plan::PlanPrices
        << ",\"order\":\"" << order_name(gl.order) << '"'
        << ",\"resident_dense_layers\":" << gl.resident_dense_layers
        << ",\"resident_experts_total\":" << gl.resident_experts_total
+       << ",\"from_executable\":" << (gl.from_executable ? "true" : "false")
        << ",\"stream_bytes\":" << gl.stream_bytes
        << ",\"compute_ms\":" << gl.compute_ms
        << ",\"transfer_ms\":";

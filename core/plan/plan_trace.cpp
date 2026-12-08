@@ -328,6 +328,8 @@ std::string format_lookup_trace(const PlanPrices& prices, const WorkKey& key, co
   }
   j += "],\"no_plan_reason\":\"" + std::string(no_plan_reason_name(picked.no_plan)) + "\"";
   j += ",\"optimality\":\"" + std::string(optimality_status_name(picked.optimality)) + "\"";
+  j += std::string(",\"optimal_picked\":") + (scratch.optimal_picked ? "true" : "false") +
+       ",\"optimal_from_executable\":" + (scratch.optimal_from_executable ? "true" : "false");
   bool winner_whole_graph = false;
   for (const auto& ev : scratch.evaluated) {
     if (ev.candidate_index == scratch.picked_candidate_index && ev.measured_decode_graph) {
@@ -456,6 +458,7 @@ std::string format_lookup_trace(const PlanPrices& prices, const WorkKey& key, co
          ",\"resident_experts_total\":" + std::to_string(gl.resident_experts_total) +
          ",\"embed_on_device\":" + std::string(gl.embed_on_device ? "true" : "false") +
          ",\"head_on_device\":" + std::string(gl.head_on_device ? "true" : "false") +
+         ",\"from_executable\":" + std::string(gl.from_executable ? "true" : "false") +
          ",\"stream_bytes\":" + std::to_string(gl.stream_bytes) +
          ",\"compute_ms\":" + num(gl.compute_ms) +
          ",\"transfer_ms\":" + (gl.transfer_ms ? num(*gl.transfer_ms) : std::string("null")) +

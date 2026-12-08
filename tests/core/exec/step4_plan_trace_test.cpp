@@ -331,6 +331,21 @@ void test_distinct_runner_up_tie_label_and_decode_reuse() {
   assert_contains(uj, "\"cpu\":{\"priced\":1,\"unpriced\":1,\"pruned\":0}",
                   "cpu emits priced=1 unpriced=1 pruned=0");
   assert_contains(uj, "\"why_lost\":\"tie decided by canonical order\"", "unit trace emits canonical tie label");
+  assert_contains(uj, "\"optimal_picked\":false,\"optimal_from_executable\":false",
+                  "unit trace says no optimal winner by default");
+  {
+    exec::UnitTraceRecord appended = rec;
+    appended.optimal_picked = true;
+    appended.optimal_from_executable = true;
+    plan::GeneratedLayoutTrace gl;
+    gl.optimal = true;
+    gl.from_executable = true;
+    appended.generated_layouts.push_back(gl);
+    const std::string aj = exec::format_unit_trace(appended);
+    assert_contains(aj, "\"optimal_picked\":true,\"optimal_from_executable\":true",
+                    "unit trace marks an optimal winner that is an appended executable layout");
+    assert_contains(aj, "\"from_executable\":true", "unit trace marks the appended layout entry");
+  }
 
   // 2b. Multi-pass streamed unit: layer_by_layer IS distinct from pass_by_pass and strictly higher ms gets
   //     "higher total priced ms"; no-distinct-candidate unit gets "no distinct priceable runner-up".
