@@ -7443,7 +7443,9 @@ exec::PlanPricesManager::PickUnitResult Engine::pick_step4_unit_plan(const plan:
     if (flyx_memory_info live{}; api_ && api_->memory && api_->memory(bm_, &live) == 0 && live.total > 0) {
       const uint64_t reserve = plan::effective_device_reserve(live.total, os::gpu_memory_paged(), opt_.vram_reserve,
                                                              live.reserve_floor);
-      scratch.own_row_room_bytes = live.free - std::min(live.free, reserve);
+      // Signed: a reserve above free memory (an overcommitted WDDM local budget) is a deficit the request's releases
+      // must cover before the temporary workspace fits, as ShapeExecutor::lower_prefill measures after they land.
+      scratch.own_row_room_bytes = plan::signed_device_room(live.free, reserve);
     }
   }
   const auto* loans = step4_loan_facts_ ? &*step4_loan_facts_ : nullptr;

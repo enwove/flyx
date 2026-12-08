@@ -249,10 +249,13 @@ int host_pinned(uint64_t* usage, uint64_t* cap) {
   return 0;
 }
 
+// Usable room is min(free, available) - allocator_floor, so the reserve is free less that room. It exceeds `free` when
+// the local budget is overcommitted: the excess is the room the process must release before a new allocation fits.
+// A release of n backed bytes adds n to both free and available, so room after a release is this signed room plus n.
 uint64_t wddm_budget_reserve(uint64_t free, uint64_t budget, uint64_t used, uint64_t allocator_floor) {
   const uint64_t available = budget - std::min(budget, used);
   const uint64_t unbudgeted = free - std::min(free, available);
-  return std::max(allocator_floor, unbudgeted + std::min(allocator_floor, free - unbudgeted));
+  return unbudgeted + allocator_floor;
 }
 
 uint64_t wddm_budget_reserve([[maybe_unused]] uint64_t free, uint64_t allocator_floor) {

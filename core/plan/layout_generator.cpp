@@ -271,9 +271,12 @@ void push_missing_unique(std::vector<std::string>& dst, const std::string& msg) 
 const char* LayoutGenerator::implementation_name() { return "ranked_by_time_saved_per_byte"; }
 
 std::vector<LayoutGenerator::Layout> LayoutGenerator::prefill_loans(
-    const PlanFacts& facts, const OffloadPlan& opened, uint64_t device_room, const WorkKey& key,
+    const PlanFacts& facts, const OffloadPlan& opened, int64_t signed_room, const WorkKey& key,
     const SplitInput& split, SessionKvState session_kv, SolveMode mode) {
   std::vector<Layout> out;
+  // Room now, and the deficit every release covers before it adds room (a reserve above free memory).
+  const uint64_t device_room = signed_room > 0 ? uint64_t(signed_room) : 0;
+  const uint64_t deficit = signed_room < 0 ? uint64_t(-signed_room) : 0;
   if (key.kind != BatchKind::single || split.decode_round || opened.layers.size() != facts.memory.layers.size()) {
     return out;
   }
@@ -300,7 +303,7 @@ std::vector<LayoutGenerator::Layout> LayoutGenerator::prefill_loans(
     if (ws.sub_rows) geometry.rules = explicit_workspace_rules(split.rules, ws.rows_per_pass);
     split_passes_compressed_into(key, ws.rows_per_pass, geometry, passes, session_kv);
     if (!passes.valid || passes.runs.empty()) continue;
-    const uint64_t needed = ws.bytes - std::min(ws.bytes, device_room);
+    const uint64_t needed = ws.bytes - std::min(ws.bytes, device_room) + deficit;
 
     struct Release {
       RankedItem item;
@@ -1262,21 +1265,25 @@ std::vector<LayerPlan> fill_decode_expert_room(const PlanFacts& facts, const Off
 }
 
 std::vector<LayerPlan> uniform_decode_expert_layout(const PlanFacts& facts, const OffloadPlan& opened,
-                                                    uint64_t device_room) {
+                                                    int64_t signed_room) {
   const auto& memory = facts.memory.layers;
   if (!facts.abilities.move_experts_at_runtime || !facts.abilities.per_layer_expert_counts ||
       memory.size() != opened.layers.size()) return {};
   std::vector<size_t> owners;
   int top = 0;
+  uint64_t held = 0;
   for (size_t l = 0; l < memory.size(); ++l) {
     const auto& layer = memory[l];
     if (!layer.experts_movable || layer.shared_residency_layer >= 0 || layer.expert_device_pages_by_count.size() < 2)
       continue;
     owners.push_back(l);
     top = std::max(top, layer.experts);
-    device_room += layer.expert_move_bytes(0, opened.layers[l].resident_experts);
+    held += layer.expert_move_bytes(0, opened.layers[l].resident_experts);
   }
   if (owners.empty()) return {};
+  const uint64_t deficit = signed_room < 0 ? uint64_t(-signed_room) : 0;
+  if (deficit > held) return {};
+  const uint64_t device_room = held - deficit + (signed_room > 0 ? uint64_t(signed_room) : 0);
   auto layers = opened.layers;
   for (int target = top; target >= 0; --target) {
     uint64_t remaining = device_room;

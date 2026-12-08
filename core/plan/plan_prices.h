@@ -408,7 +408,8 @@ struct PickScratch {
   std::vector<JoinStats> winner_joins;
 
   // Live device bytes after reserve and the already-open session. Row allocations use their full quoted bytes.
-  std::optional<uint64_t> own_row_room_bytes;
+  // Negative: the reserve already exceeds free memory, and a request's releases must first cover that deficit.
+  std::optional<int64_t> own_row_room_bytes;
 
   int steps_taken = 0;
   int op_count = 0;

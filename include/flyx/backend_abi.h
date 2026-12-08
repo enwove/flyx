@@ -1695,7 +1695,9 @@ typedef struct {
    * runtime's own (ABI 37).  0 where the system does not tell a process's share. */
   uint64_t process;
   /* Minimum free device bytes at the time of this report (ABI 53; 0 when unconstrained). Includes the allocator's
-   * floor and any live system memory budget. Use this reading for placement after discovery. */
+   * floor and any live system memory budget. Use this reading for placement after discovery. It exceeds `free` when
+   * the process is over that budget: free - reserve_floor is then the (negative) room, which releasing n backed
+   * device bytes raises by n. */
   uint64_t reserve_floor;
   /* Of `weights`, what trim() gives back before anything drafts read: copies only the target's own rounds read, to
    * run faster (ABI 54).  The engine gives them back rather than put K/V of the context it was asked for in host

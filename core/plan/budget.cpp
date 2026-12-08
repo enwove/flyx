@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <limits>
 
 #include "core/interfaces/memory_policy.h"
 #include "core/os/os.h"
@@ -21,6 +22,11 @@ uint64_t effective_device_reserve(uint64_t total_vram, bool gpu_paged, int64_t o
                                   uint64_t paid) {
   const uint64_t wanted = override_bytes >= 0 ? uint64_t(override_bytes) : device_reserve(total_vram, gpu_paged);
   return std::max(wanted - std::min(wanted, paid), min_floor);
+}
+
+int64_t signed_device_room(uint64_t free, uint64_t reserve) {
+  constexpr uint64_t kMax = uint64_t(std::numeric_limits<int64_t>::max());
+  return free >= reserve ? int64_t(std::min(free - reserve, kMax)) : -int64_t(std::min(reserve - free, kMax));
 }
 
 GpuHeld held_of(const flyx_memory_info& mi) {

@@ -1006,7 +1006,9 @@ bool Generation::step4_prepare_prefill_once(int align, const flyx_seq_limits& li
     split_in.cuts = std::span<const int>(cuts_.data() + cut_, cuts_.size() - cut_);
   }
   split_in.has_prefill_snapshot = (api_->prefill_snapshot != nullptr);
-  split_in.expected_decode_tokens = req_.prefill_only ? 0 : std::max(0, g_.limit - n_ - 1);
+  // Rounds after the prefill's token: g_.limit is the last position (n_ + max_new_ - 1), and each of the
+  // max_new_ - 1 later tokens takes one round (255 for -n 256, as the bench's rounds count shows).
+  split_in.expected_decode_tokens = req_.prefill_only ? 0 : std::max(0, g_.limit - n_);
   split_in.uniform_decode_experts = req_.uniform_decode_experts;
 
   step4_prefill_trace_active_ = false;

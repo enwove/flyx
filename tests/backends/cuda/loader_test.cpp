@@ -2911,9 +2911,14 @@ void copy_ring_auto() {
           "copy-node overhead can outweigh the saved DMA even without stage-ahead");
   require(wddm_budget_reserve(1200 * mb, 1800 * mb, 900 * mb, 256 * mb) == 556 * mb &&
               wddm_budget_reserve(1200 * mb, 2400 * mb, 900 * mb, 256 * mb) == 256 * mb &&
-              wddm_budget_reserve(1200 * mb, 0, 900 * mb, 256 * mb) == 1200 * mb &&
-              wddm_budget_reserve(1200 * mb, 900 * mb, 1000 * mb, 256 * mb) == 1200 * mb,
-          "WDDM's local budget holds back unbudgeted free memory, including a reported zero budget");
+              wddm_budget_reserve(1200 * mb, 0, 900 * mb, 256 * mb) == 1456 * mb &&
+              wddm_budget_reserve(1200 * mb, 900 * mb, 1000 * mb, 256 * mb) == 1456 * mb,
+          "WDDM's local budget holds back unbudgeted free memory and the allocator floor, including a zero budget");
+  // Overcommitted below the floor: 100 MB of budget left against a 256 MB floor is 156 MB of deficit, which a release
+  // of 500 backed MB turns into 344 MB of room (the signed room plus the release, as a request plan counts it).
+  require(wddm_budget_reserve(1200 * mb, 1000 * mb, 900 * mb, 256 * mb) == 1356 * mb &&
+              wddm_budget_reserve(1700 * mb, 1000 * mb, 400 * mb, 256 * mb) == 1356 * mb,
+          "a reserve above free memory keeps the deficit a release must cover first");
   require(pool_owned(10 * mb, 64 * mb, 0, 2 << 20) == 64 * mb && pool_owned(100 * mb, 64 * mb, 0, 1) == 100 * mb &&
               pool_owned(100 * mb, 64 * mb, 20 * mb, 1) == 80 * mb &&
               pool_owned(100 * mb, 64 * mb, 50 * mb, 1) == 64 * mb,

@@ -23,11 +23,11 @@
 namespace flyx::plan {
 
 std::optional<PlanPrices> build_request_prefill_prices(const PlanPrices& base, const PlanFacts& facts,
-                                                       const OffloadPlan& opened, uint64_t device_room,
+                                                       const OffloadPlan& opened, int64_t device_room,
                                                        const WorkKey& key, const SplitInput& split,
                                                        SessionKvState session_kv);
 void trace_optimal_prefill_loans(const PlanPrices& base, const PlanFacts& facts, const OffloadPlan& opened,
-                                uint64_t device_room, const WorkKey& key, const SplitInput& split,
+                                int64_t device_room, const WorkKey& key, const SplitInput& split,
                                 SessionKvState session_kv, PickScratch& scratch);
 
 class OffloadPlanner {

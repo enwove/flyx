@@ -123,8 +123,9 @@ class LayoutGenerator {
 
   // In-session loans preserve KV placement. The ideal solve can also price moves
   // the backend lacks, using the same ranked allocation items and pass geometry.
+  // `device_room` is signed (plan::signed_device_room): a negative room is a deficit the releases cover first.
   static std::vector<Layout> prefill_loans(const PlanFacts& facts, const OffloadPlan& opened,
-                                         uint64_t device_room, const WorkKey& key, const SplitInput& split,
+                                         int64_t device_room, const WorkKey& key, const SplitInput& split,
                                          SessionKvState session_kv, SolveMode mode = SolveMode::executable);
 };
 
@@ -136,7 +137,8 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
 // Add expert pages that fit in the live room of the opened decode layout.
 std::vector<LayerPlan> fill_decode_expert_room(const PlanFacts& facts, const OffloadPlan& opened,
                                                uint64_t device_room);
+// The largest common expert count the opened expert bytes plus the signed live room hold.
 std::vector<LayerPlan> uniform_decode_expert_layout(const PlanFacts& facts, const OffloadPlan& opened,
-                                                    uint64_t device_room);
+                                                    int64_t device_room);
 
 }  // namespace flyx::plan

@@ -587,7 +587,7 @@ PickedPlan run_dual_lookup(BuiltDualPrices& bundle, const WorkKey& key, SessionK
 }  // namespace
 
 std::optional<PlanPrices> build_request_prefill_prices(const PlanPrices& base, const PlanFacts& facts,
-                                                       const OffloadPlan& opened, uint64_t device_room,
+                                                       const OffloadPlan& opened, int64_t device_room,
                                                        const WorkKey& key, const SplitInput& split,
                                                        SessionKvState session_kv) {
   if (!base.lookup_pricer || !base.lookup_moves) return std::nullopt;
@@ -683,7 +683,8 @@ std::optional<PlanPrices> build_request_prefill_prices(const PlanPrices& base, c
   };
   const auto home_decode = decode_time(opened);
   auto filled = opened;
-  if (split.expected_decode_tokens > 0) filled.layers = fill_decode_expert_room(facts, opened, device_room);
+  if (split.expected_decode_tokens > 0)
+    filled.layers = fill_decode_expert_room(facts, opened, device_room > 0 ? uint64_t(device_room) : 0);
   const auto filled_decode = filled.layers != opened.layers ? decode_time(filled) : std::nullopt;
   auto uniform = opened;
   if (split.expected_decode_tokens > 0) uniform.layers = uniform_decode_expert_layout(facts, opened, device_room);
@@ -784,7 +785,7 @@ std::optional<PlanPrices> build_request_prefill_prices(const PlanPrices& base, c
 }
 
 void trace_optimal_prefill_loans(const PlanPrices& base, const PlanFacts& facts, const OffloadPlan& opened,
-                                uint64_t device_room, const WorkKey& key, const SplitInput& split,
+                                int64_t device_room, const WorkKey& key, const SplitInput& split,
                                 SessionKvState session_kv, PickScratch& scratch) {
   if (!base.lookup_pricer || !base.lookup_moves) return;
   using Mode = LayoutGenerator::SolveMode;

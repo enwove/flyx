@@ -15,6 +15,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "core/plan/budget.h"
 #include "core/plan/move_cost.h"
 #include "core/plan/offload_planner.h"
 #include "core/plan/pass_pricer.h"
@@ -1438,6 +1439,52 @@ void test_request_loan_counts_physical_expert_pages() {
         "drop and return agree with the byte range of the measured VMM transaction");
 }
 
+// The spill-default-spec-off refusal (raw/spill-verify-final.err:459): free 594,313,216 B against a live WDDM reserve
+// 47,185,920 B larger. The old room clamped that deficit to zero, so a loan released exactly the 5,089,787,904 B
+// workspace and the executor, measuring after the release, found 47,185,920 B short. A negative room is now a deficit
+// every release covers first.
+void test_request_loan_covers_a_reserve_deficit_first() {
+  constexpr uint64_t mib = 1ull << 20;
+  constexpr int64_t deficit = 45 * int64_t(mib);
+  PlanFacts facts;
+  facts.abilities.move_experts_at_runtime = true;
+  facts.abilities.per_layer_expert_counts = true;
+  facts.memory.shared_row_buffers = 512;
+  facts.memory.layers.resize(2);
+  for (auto& layer : facts.memory.layers) {
+    layer.experts = 64;
+    layer.top_k = 8;
+    layer.one_expert_bytes = 2 * mib;
+    layer.expert_move_granularity = 32;
+  }
+  // Each layer releases 64 MiB in one quantum: one layer covers a 64 MiB workspace at zero room.
+  facts.memory.workspaces = {{4096, interfaces::PrefillOrder::pass_by_pass, 64 * mib}};
+  setup_pcie_and_fixed_costs(facts.speed_table, 64.0 * double(mib));
+  const auto home = make_uniform_plan(2, true, 32, 512);
+  const auto key = make_single_key(4096);
+  auto released = [&](const LayoutGenerator::Layout& loan) {
+    uint64_t bytes = 0;
+    for (const auto& step : loan.plan.moves_before.steps)
+      if (step.action == MoveStep::Action::drop_experts) bytes += step.bytes;
+    return bytes;
+  };
+  const auto at_zero = LayoutGenerator::prefill_loans(facts, home, 0, key, {}, {});
+  check(at_zero.size() == 1 && released(at_zero.front()) == 64 * mib, "zero room: one quantum makes the room");
+  const auto short_room = LayoutGenerator::prefill_loans(facts, home, -deficit, key, {}, {});
+  check(short_room.size() == 1 && released(short_room.front()) == 128 * mib &&
+            released(short_room.front()) >= 64 * mib + uint64_t(deficit),
+        "a reserve deficit takes a second quantum, so free less reserve after the release holds the workspace");
+  facts.memory.workspaces.front().bytes = 128 * mib - uint64_t(deficit);
+  check(LayoutGenerator::prefill_loans(facts, home, -deficit, key, {}, {}).size() == 1,
+        "the deficit plus the workspace exactly at both quanta fits");
+  facts.memory.workspaces.front().bytes += 1;
+  check(LayoutGenerator::prefill_loans(facts, home, -deficit, key, {}, {}).empty(),
+        "one byte past the releases after the deficit refuses the loan");
+  // Signed room for the trace's figures.
+  check(signed_device_room(594313216, 641499136) == -47185920 && signed_device_room(10, 4) == 6,
+        "signed room keeps the deficit the executor measures");
+}
+
 void test_request_prefill_loans_price_the_fin4_open_layout() {
   constexpr uint64_t mib = 1ull << 20;
   constexpr uint64_t room = 325 * mib;
@@ -1859,6 +1906,7 @@ int main() {
   test_drafter_weights_are_reserved_before_target_residency();
   test_request_prefill_loans_drop_only_the_ranked_items_that_make_room();
   test_request_loan_counts_physical_expert_pages();
+  test_request_loan_covers_a_reserve_deficit_first();
   test_request_prefill_loans_price_the_fin4_open_layout();
   test_fixed_width_fills_vram();
   test_even_spacing_of_streamed_layers();

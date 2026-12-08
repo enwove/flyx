@@ -2254,7 +2254,7 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
     const PlanTrafficOverlay* quote =
         prices.has_overlays ? &prices.overlays[size_t(mc.canonical_index)] : nullptr;
     if (scratch.own_row_room_bytes && mc.plan.own_row_buffers && quote &&
-        quote->workspace_bytes > *scratch.own_row_room_bytes &&
+        int64_t(quote->workspace_bytes) > *scratch.own_row_room_bytes &&
         !std::any_of(mc.plan.moves_before.steps.begin(), mc.plan.moves_before.steps.end(), [](const MoveStep& st) {
           return st.action == MoveStep::Action::drop_experts || st.action == MoveStep::Action::bring_in_experts ||
                  st.action == MoveStep::Action::drop_dense_layer || st.action == MoveStep::Action::bring_in_dense_layer;
