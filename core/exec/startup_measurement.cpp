@@ -2742,6 +2742,10 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
       report->scopes_reused_from_cache += static_cast<int>(need_pts);
       return;
     }
+    // A refreshed ladder times one live placement throughout. Combining it
+    // with a nearby byte count from a different opening can contradict Rule
+    // (a): those moves can touch different allocations and host pages.
+    std::erase_if(speed->residency_series, [dir](const auto& series) { return series.direction == dir; });
     std::vector<double> recorded_bytes;
     auto record = [&](const ProbePointResult& pr, double bytes, int req_samples) {
       if (!pr.ok && !pr.error.empty()) log::info("flyx: residency probe (%s %.0f bytes): %s",

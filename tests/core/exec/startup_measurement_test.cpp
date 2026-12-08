@@ -1462,6 +1462,38 @@ void test_residency_ladder_reaches_the_largest_feasible_split() {
         "the warm load reuses measured physical coverage below the nominal full shrink size: " + warm.refusal_reason);
 }
 
+void test_refresh_replaces_cached_residency_ladder() {
+  using Direction = plan::ResidencySeries::Direction;
+  exec::ScopesToMeasure scopes;
+  scopes.measure_event_overhead = false;
+  scopes.residency_grow_bytes = {2e6, 5e9};
+  auto ops = make_healthy_ops(nullptr, nullptr, nullptr, nullptr);
+  ops.measure_residency_ladder = [](Direction, double, int repeats) {
+    std::vector<exec::ProbePointResult> points;
+    for (const auto& [bytes, ms] : {std::pair{2e6, 2.0}, std::pair{5e9, 3000.0}}) {
+      auto& pt = points.emplace_back();
+      pt.ok = true;
+      pt.sample_count = repeats;
+      pt.measured_bytes = bytes;
+      pt.min_ms = pt.max_ms = ms;
+    }
+    return points;
+  };
+
+  plan::SpeedTable speed;
+  plan::record_residency_point(speed, Direction::grow, 2e6, 2.0, 2.0, 3, nullptr);
+  plan::record_residency_point(speed, Direction::grow, 4.99e9, 4200.0, 4200.0, 3, nullptr);
+  exec::StartupMeasurementOptions options;
+  options.residency_cache_cover_bytes = 5'000'000'000ull;
+  exec::StartupMeasurementReport report;
+  check(exec::run_startup_measurement(scopes, ops, options, &speed, &report),
+        "a fresh move ladder replaces cached observations from a different opening: " + report.refusal_reason);
+  const plan::TimeSource time(speed, plan::BatchKind::single);
+  const auto last = time.residency_change_ms(Direction::grow, 5e9);
+  check(last.ok && last.ms == 3000.0 && speed.residency_series.front().points.size() == 2,
+        "only the coherent fresh grow series authorizes the wider loans");
+}
+
 void test_remeasure_cold_start_work_contradiction() {
   using namespace flyx;
   const plan::KernelScope scope{"gpu_test", {}, interfaces::WorkStage::Device::gpu, FLYX_DT_BF16, 1};
@@ -1520,6 +1552,7 @@ int main() {
   test_backend_ladder_ignores_serving_boundary();
   test_serving_row_buffer_ladder_reaches_below_512_rows();
   test_residency_ladder_reaches_the_largest_feasible_split();
+  test_refresh_replaces_cached_residency_ladder();
   test_remeasure_cold_start_work_contradiction();
   return flyx::test::finish("startup_measurement_test");
 }
