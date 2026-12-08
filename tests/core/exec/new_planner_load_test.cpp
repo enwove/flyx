@@ -1433,6 +1433,114 @@ plan::SpeedTable build_real_model_speed_table(const std::string& model_path, int
   return speed;
 }
 
+// Bench per-request "prefill_chunk" under FLYX_USE_NEW_PLANNER=1 (the audit's two defects): the forced width is
+// only held, never lowered ahead of the request's plan (set_pass_rows -> lower_prefill would put the wide pass's
+// buffers on top of the decode residency before moves_before has made room), the pick is held to it, a width the
+// table has no candidate at is refused (never another width), and nothing leaks to the next request.
+void per_request_forced_width_new_planner() {
+  const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path() / "flyx-new-planner-forced-width";
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+  std::filesystem::create_directories(tmp_dir, ec);
+  struct Cleanup {
+    std::filesystem::path dir;
+    ~Cleanup() {
+      std::error_code e;
+      std::filesystem::remove_all(dir, e);
+    }
+  } cleanup{tmp_dir};
+  const std::string model_path = (tmp_dir / "tiny_llama_forced.flyx").string();
+  check(flyx::testing::write_file(model_path, build_tiny_decoder_flyx()), "forced width: write tiny Llama .flyx file");
+  ScopedEnv strata_guard(env::kStrataProfileDir, (tmp_dir / "strata_cache").string().c_str());
+
+  EngineOptions eo;
+  eo.backend = "cpu_ref";
+  eo.max_ctx = 128;
+  eo.ctx_given = true;
+  eo.prefill_chunk = 64;
+  eo.speculative = false;
+  const std::vector<std::pair<std::string, std::string>> stage_kernels = {
+      {"attn_qkv", "cpu_ref"}, {"attn_gpu", "cpu_ref"}, {"attn_o", "cpu_ref"}, {"kv_writeback", "cpu_ref"},
+      {"ffn", "cpu_ref"},
+  };
+  const plan::SpeedTable speed = build_real_model_speed_table(model_path, 1, 64, 128, stage_kernels, /*gpu_layers=*/0);
+
+  auto run = [&](Engine& e, int forced, std::vector<int32_t>* out, std::string* err) {
+    Session s(&e);
+    if (!s.init(err)) return -1;
+    GenerateRequest rq;
+    rq.prompt = {1, 2, 3, 4, 5, 6, 7, 8};
+    rq.max_new_tokens = 4;
+    rq.ignore_eos = true;
+    rq.prefill_chunk_override = forced;
+    GenerateResult res;
+    return generate(s, rq, [&](std::string_view, const int32_t* t, int n) {
+      if (out) out->insert(out->end(), t, t + n);
+      return true;
+    }, &res, err);
+  };
+
+  // Default planner: the width is lowered at apply (the existing eager path) and restored.
+  {
+    ScopedEnv off_guard(env::kUseNewPlanner, nullptr);
+    Engine e;
+    std::string err;
+    check(e.load(model_path, eo, &err), "forced width default planner: loads (" + err + ")");
+    check(!e.per_request_width_deferred(), "default planner: the width is lowered at apply");
+    check(e.apply_per_request_prefill_chunk(32, &err), "default planner: apply 32 (" + err + ")");
+    check(e.prefill_chunk() == 32, "default planner: apply lowers the forced width eagerly");
+    check(e.restore_prefill_chunk(64, &err), "default planner: restore (" + err + ")");
+    check(e.prefill_chunk() == 64 && e.per_request_forced_rows() == 0, "default planner: restored, nothing held");
+  }
+
+  ScopedEnv on_guard(env::kUseNewPlanner, "1");
+  Engine e;
+  e.set_speed_table_for_test(speed, stage_kernels);
+  std::string err;
+  if (!e.load(model_path, eo, &err)) {
+    check(false, "forced width new planner: loads (" + err + ")");
+    return;
+  }
+  check(e.new_planner_active() && e.per_request_width_deferred(), "new planner: the forced width is held, not lowered");
+  std::vector<int32_t> base_tokens;
+  check(run(e, 0, &base_tokens, &err) == 0 && !base_tokens.empty(), "new planner: an unforced request runs (" + err + ")");
+
+  // (a) apply never lowers: the engine's width and buffers stay at the decode residency's; restore clears the hold.
+  {
+    std::string why;
+    check(e.apply_per_request_prefill_chunk(32, &why), "new planner: apply 32 holds the width (" + why + ")");
+    check(e.per_request_forced_rows() == 32, "new planner: the forced width is held");
+    check(e.prefill_chunk() == 64, "new planner: apply did NOT lower prefill buffers at 32 rows (no eager lower_prefill)");
+    check(e.restore_prefill_chunk(64, &why), "new planner: restore (" + why + ")");
+    check(e.per_request_forced_rows() == 0 && e.prefill_chunk() == 64, "new planner: restored, nothing held");
+    check(!e.apply_per_request_prefill_chunk(0, &why) && e.per_request_forced_rows() == 0,
+          "new planner: an invalid width is refused and holds nothing");
+  }
+  // The table is the load's one width (--prefill-chunk 64): forcing it picks it and gives the unforced tokens, and
+  // the load's width is untouched afterwards.
+  {
+    std::vector<int32_t> tokens;
+    check(run(e, 64, &tokens, &err) == 0, "new planner: a request forced to the table's width runs (" + err + ")");
+    check(tokens == base_tokens, "new planner: forced to the table's width gives the unforced tokens");
+    check(e.per_request_forced_rows() == 0 && e.prefill_chunk() == 64, "new planner: no state held after a forced request");
+  }
+  // A width with no candidate in the table: refused cleanly, never another width; nothing held after the refusal.
+  {
+    std::vector<int32_t> tokens;
+    err.clear();
+    const int rc = run(e, 32, &tokens, &err);
+    check(rc != 0 && tokens.empty(), "new planner: a forced width the table has no candidate at is refused");
+    check(e.per_request_forced_rows() == 0 && e.prefill_chunk() == 64,
+          "new planner: nothing held or lowered after a refused forced request");
+  }
+  // No leak to the following request: it runs unforced, at the table's width, with the same tokens.
+  {
+    std::vector<int32_t> tokens;
+    check(run(e, 0, &tokens, &err) == 0, "new planner: the request after a refusal runs (" + err + ")");
+    check(tokens == base_tokens, "new planner: no forced width leaks to the next request");
+  }
+}
+
 void real_engine_load_cpu_ref_end_to_end() {
   const std::filesystem::path tmp_dir =
       std::filesystem::temp_directory_path() / "flyx-new-planner-cpu-e2e";
@@ -5224,6 +5332,7 @@ int main() {
   blocking4_post_open_readiness_and_disk_only();
   backlog5_and_6_originating_reason_and_borrow_helper();
   real_engine_load_cpu_ref_end_to_end();
+  per_request_forced_width_new_planner();
   blocking1_round2_live_headroom_and_opened_bill();
   blocking2_round2_drafter_loop_no_reopen_and_fatal_errors();
   blocking3_round2_disk_probe_per_layer_and_required_teardown();

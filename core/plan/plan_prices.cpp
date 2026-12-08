@@ -2130,6 +2130,19 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
     return PickedPlan{nullptr, NoPlanReason::no_table, OptimalityStatus::none};
   }
 
+  // A forced width (SplitInput::only_rows_per_pass) with no candidate at it is refused before any pricing.
+  const int only_w = split_input.only_rows_per_pass;
+  if (only_w > 0) {
+    bool any_at_width = false;
+    for (const MergedCandidate& mc : prices.merged_candidates) {
+      if (mc.plan.rows_per_pass == only_w) {
+        any_at_width = true;
+        break;
+      }
+    }
+    if (!any_at_width) return PickedPlan{nullptr, NoPlanReason::rows_out_of_range, OptimalityStatus::none};
+  }
+
   const int c_pos = int(filled);
   const int r_rows = key.rows;
   const bool plain_mode = prices.domain.plain_mode;
@@ -2206,6 +2219,15 @@ PickedPlan pick_offload_plan(const PlanPrices& prices, const WorkKey& key, const
     ev.move_out_ms = mc.move.move_out_ms;
     ev.move_back_ms = mc.move.move_back_ms;
     ev.lower_bound_ms = mc.move_total_ms;
+
+    if (only_w > 0 && mc.plan.rows_per_pass != only_w) {
+      // Not at the forced width: excluded before any bound or price, so it never raises or lowers the incumbent
+      // (one evaluated entry per merged candidate keeps best_merged_idx an index into `evaluated`).
+      ev.pruned = true;
+      ev.excluded = true;  // no message: a literal this long would allocate in steady state
+      scratch.evaluated.push_back(std::move(ev));
+      continue;
+    }
 
     const PlanTrafficOverlay* quote =
         prices.has_overlays ? &prices.overlays[size_t(mc.canonical_index)] : nullptr;

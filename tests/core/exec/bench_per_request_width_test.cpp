@@ -5,6 +5,9 @@
 //       and is restored after so nothing leaks to the next request;
 //   (c) "prefix_reuse": false prefills from token 0 on a repeated prompt (Session::prepare allow_reuse=false),
 //       while true reuses the prefix.
+//   Under FLYX_USE_NEW_PLANNER=1 the width is held, never lowered ahead of the plan (the pick is held to it, a width
+//       with no candidate is refused, nothing leaks): tests/core/exec/new_planner_load_test.cpp
+//       (per_request_forced_width_new_planner) and tests/core/plan/plan_prices_test.cpp (SplitInput::only_rows_per_pass).
 //   (a) JSONL parsing itself is covered by the CLI test (bench_per_request_width_test.py); here the Request and
 //       GenerateRequest defaults and prepare_request plumbing are checked (omitted -> defaults).
 //

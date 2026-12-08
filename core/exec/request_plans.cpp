@@ -441,7 +441,8 @@ plan::PlanPoint Engine::plan_point(const plan::SessionPlan& session, int experts
 std::vector<int> Engine::plan_widths() const {
   // A per-request forced width (bench --prompts "prefill_chunk") is the single forced-width path shared with
   // --prefill-chunk: only this width is priced, so the request runs at it through plan_move -> set_pass_rows ->
-  // plan::lower_prefill, exactly as the load's forced width does.
+  // plan::lower_prefill, exactly as the load's forced width does (under FLYX_USE_NEW_PLANNER=1 the request's own
+  // pick is held to it and lowered after its moves_before instead: per_request_width_deferred()).
   if (const int forced = per_request_forced_rows_.load(std::memory_order_acquire); forced > 0) return {forced};
   std::vector<int> w;
   if (dyn_.widths && dyn_.base_rows > FLYX_MAX_ROWS)
@@ -546,8 +547,13 @@ bool Engine::apply_per_request_prefill_chunk(int rows, std::string* err) {
     return false;
   }
   per_request_forced_rows_.store(rows, std::memory_order_release);
-  // The same lowering --prefill-chunk uses at load (set_pass_rows -> plan::lower_prefill); plan_boundary's
-  // plan_widths() is now just this width, so its plan_move (if any) keeps it through the same path.
+  // FLYX_USE_NEW_PLANNER=1: the request's pick is held to this width (pick_step4_unit_plan), and its own moves_before ->
+  // lower_prefill_with_plan -> passes -> moves_after lowers the buffers after the experts the pass needs room from
+  // have left the device, and the decode residency returns after.  Lowering the width's buffers here, on top of the
+  // decode residency, is what OOMs a wide pass, so nothing is lowered now.
+  if (per_request_width_deferred()) return true;
+  // The default planner: the same lowering --prefill-chunk uses at load (set_pass_rows -> plan::lower_prefill);
+  // plan_boundary's plan_widths() is now just this width, so its plan_move (if any) keeps it through the same path.
   std::string why;
   if (!set_pass_rows(rows, &why)) {
     if (err) *err = why.empty() ? "prefill passes of " + std::to_string(rows) + " rows: refused" : why;
@@ -558,6 +564,8 @@ bool Engine::apply_per_request_prefill_chunk(int rows, std::string* err) {
 
 bool Engine::restore_prefill_chunk(int saved_rows, std::string* err) {
   per_request_forced_rows_.store(0, std::memory_order_release);
+  // Under the new planner nothing is lowered at apply, so the width is the load's and this is a no-op; where
+  // plan_boundary's own move did leave another width, it goes back the same way.
   if (saved_rows <= 0 || saved_rows == prefill_chunk_) return true;
   std::string why;
   if (!set_pass_rows(saved_rows, &why)) {
@@ -566,6 +574,8 @@ bool Engine::restore_prefill_chunk(int saved_rows, std::string* err) {
   }
   return true;
 }
+
+bool Engine::per_request_width_deferred() const { return plan::use_new_planner() && new_planner_active(); }
 
 std::string Engine::plan_text(const plan::PlanPoint& p) const { return layout_text(p.experts, p); }
 

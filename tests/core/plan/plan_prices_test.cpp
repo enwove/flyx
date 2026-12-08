@@ -414,6 +414,102 @@ void test_own_row_room_refuses_what_the_room_no_longer_holds() {
         "own row limit: a room that holds exactly 3 rows of buffers keeps the wide plan");
 }
 
+// Bench per-request forced width (SplitInput::only_rows_per_pass): on the 2-vs-3 table, forcing the width the
+// unconstrained pick would not take picks the cheapest candidate AT that width (never pruned by the cheaper width),
+// a width with no candidate is refused with rows_out_of_range (no fallback), and the same scratch gives the
+// unconstrained pick again straight after (nothing leaks between lookups).
+void test_forced_rows_per_pass_filters_before_pruning() {
+  BakedState baked;
+  baked.residency = {{true, 0, 128}};
+  baked.layer_static = {{0, 0, 1024.0}};
+  baked.shared_row_buffers = 4;
+  baked.cached_graph_plans = {make_plan(0, 2), make_plan(0, 3)};
+
+  SpeedTable st;
+  add_fixed_costs(st);
+  interfaces::LayerDims dims;
+  dims.hidden = 64;
+  add_linear_gpu_series(st, "k_w2", dims, BatchKind::single, 0.0, 1.0, 1000.0, 2.0);
+  add_linear_gpu_series(st, "k_w3", dims, BatchKind::single, 0.0, 1.0, 1000.0, 3.0);
+  LayerWorkFn lw_fn = [dims](int layer, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+    interfaces::LayerWork lw;
+    lw.layer_index = layer;
+    interfaces::WorkStage s;
+    s.stage_id = "op";
+    s.device = interfaces::WorkStage::Device::gpu;
+    s.precision = FLYX_DT_BF16;
+    s.kernel = (in.shape.rows_per_pass == 2) ? "k_w2" : "k_w3";
+    s.flops = 10.0;
+    s.dims = dims;
+    lw.stages.push_back(s);
+    lw.valid = true;
+    return lw;
+  };
+  PassPricer pricer(baked, st, BatchKind::single, lw_fn);
+  MoveCost moves(pricer.time_source());
+  PlanDomain dom;
+  dom.kind = BatchKind::single;
+  dom.rows_max = 60;
+  dom.ctx_max = 128;
+  const std::vector<OffloadPlan> plans = {make_plan(0, 2), make_plan(0, 3)};
+  std::string missing;
+  auto prices = PlanPrices::build(dom, plans, pricer, moves, choose, &missing, "forced-width");
+  check(prices.has_value(), "forced-width table builds (" + missing + ")");
+  if (!prices) return;
+
+  PickScratch sc;
+  prices->init_scratch(sc);
+  int strictly_cheaper_elsewhere = 0;
+  int pruned_by_bound_when_free = 0;
+  for (int r = 1; r <= 60; ++r) {
+    SplitInput free_si;
+    free_si.rules = baked.split_rules;
+    const PickedPlan free_pick = pick_offload_plan(*prices, make_single_key(r), free_si, sc);
+    check(free_pick.plan != nullptr, "unconstrained pick at r=" + std::to_string(r));
+    const double free_ms = sc.picked_total_ms;
+    for (const auto& ev : sc.evaluated)
+      if (ev.pruned && !ev.excluded) ++pruned_by_bound_when_free;
+    for (const int forced : {2, 3}) {
+      SplitInput si = free_si;
+      si.only_rows_per_pass = forced;
+      const PickedPlan p = pick_offload_plan(*prices, make_single_key(r), si, sc);
+      const std::string at = " at r=" + std::to_string(r) + " forced " + std::to_string(forced);
+      check(p.plan != nullptr && p.no_plan == NoPlanReason::none && p.plan->rows_per_pass == forced,
+            "the forced pick is at the forced width" + at);
+      if (!p.plan) continue;
+      check(sc.evaluated.size() == prices->merged_candidates.size(), "one evaluated entry per candidate" + at);
+      for (const auto& ev : sc.evaluated) {
+        if (ev.plan && ev.plan->rows_per_pass != forced)
+          check(ev.pruned && ev.excluded && !ev.ok && !ev.feasible_unpriced, "another width is excluded, not priced" + at);
+        else
+          check(ev.ok && !ev.pruned, "the candidate at the forced width is fully priced (never pruned)" + at);
+      }
+      check(sc.picked_total_ms >= free_ms - 1e-9, "the forced pick is never cheaper than the free one" + at);
+      if (sc.picked_total_ms > free_ms + 1e-9) ++strictly_cheaper_elsewhere;
+      // The winner's split is the forced width's own.
+      check(sc.winner_split.valid && sc.winner_split.total_rows == r, "the winner split covers the rows" + at);
+    }
+  }
+  check(pruned_by_bound_when_free > 0, "the unconstrained pick prunes candidates by bound (what a post-filter would lose)");
+  check(strictly_cheaper_elsewhere > 0, "some rows have a strictly faster width than the forced one (the case)");
+  // A width the table has no candidate at: refused, never another width.
+  for (const int bad : {1, 4, 8192}) {
+    SplitInput si;
+    si.rules = baked.split_rules;
+    si.only_rows_per_pass = bad;
+    const PickedPlan p = pick_offload_plan(*prices, make_single_key(10), si, sc);
+    check(p.plan == nullptr && p.no_plan == NoPlanReason::rows_out_of_range,
+          "forced width " + std::to_string(bad) + " with no candidate is refused (rows_out_of_range)");
+  }
+  // Nothing leaks: the next lookup without the force is the unconstrained pick again.
+  SplitInput free_si;
+  free_si.rules = baked.split_rules;
+  const PickedPlan again = pick_offload_plan(*prices, make_single_key(4), free_si, sc);
+  check(again.plan != nullptr && again.plan->rows_per_pass == 2, "an unforced lookup after forced ones picks w=2 at r=4");
+  check(!(SplitInput{} == [] { SplitInput x; x.only_rows_per_pass = 3; return x; }()),
+        "SplitInput equality sees the forced width");
+}
+
 // Case 6: Interior third critical path (lines 2-p, 1.4, and p on [0, 2] and scaled [0, 200]).
 // Case 8: Tied witnesses at endpoints.
 void test_interior_third_critical_path_and_tied_witnesses() {
@@ -1886,6 +1982,7 @@ void test_item3_item6_mixed_storage_and_pass_layers() {
 int main() {
   test_ceil_oscillation_2_vs_3();
   test_own_row_room_refuses_what_the_room_no_longer_holds();
+  test_forced_rows_per_pass_filters_before_pruning();
   test_interior_third_critical_path_and_tied_witnesses();
   test_fixed_path_nonlinear_leaf();
   test_context_boundary_tail31_and_charged_moves();

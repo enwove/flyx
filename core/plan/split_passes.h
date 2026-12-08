@@ -99,11 +99,16 @@ struct SplitInput {
   bool decode_round = false;  // runtime dispatches this unit as a round, even at one row
   bool isolate_last_pass = false;
   bool plain_decode_graph = false;  // the request matches the measured one-row sampler and graph shape
+  // Prefill only (bench per-request width): > 0 evaluates and may pick only the candidates whose rows_per_pass is
+  // this width.  The others are excluded before any price or bound is taken, so no candidate at this width is
+  // pruned by a cheaper one at another width; none at it is a refusal (rows_out_of_range), never a fallback.
+  int only_rows_per_pass = 0;
 
   bool operator==(const SplitInput& o) const {
     if (!(rules == o.rules) || has_prefill_snapshot != o.has_prefill_snapshot ||
         decode_round != o.decode_round || isolate_last_pass != o.isolate_last_pass ||
-        plain_decode_graph != o.plain_decode_graph || cuts.size() != o.cuts.size()) {
+        plain_decode_graph != o.plain_decode_graph || only_rows_per_pass != o.only_rows_per_pass ||
+        cuts.size() != o.cuts.size()) {
       return false;
     }
     for (size_t i = 0; i < cuts.size(); ++i) {

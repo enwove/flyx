@@ -433,6 +433,10 @@ class Engine {
   // Restores the load's width after a per-request override, through the same lowering.  False with *err where the
   // backend refuses; the flag is cleared regardless so the next request is not forced.
   bool restore_prefill_chunk(int saved_rows, std::string* err);
+  // True where the per-request width is only held (per_request_forced_rows) and lowered by the request's own plan
+  // (FLYX_USE_NEW_PLANNER=1 with the new planner loaded: after its moves_before, never eagerly); false: the default
+  // planner's set_pass_rows lowering at apply and restore.
+  bool per_request_width_deferred() const;
   // The load's own pass size, of which wider passes join whole ones (prefill_end): where a prompt's passes end in a
   // pass of a round's rows or fewer (a round's bits, numerics.md: K) goes by it, whatever width the passes join to.
   int prefill_base() const { return unmerged_chunk_ ? unmerged_chunk_ : prefill_chunk_; }

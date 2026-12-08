@@ -7416,6 +7416,12 @@ exec::PlanPricesManager::PickUnitResult Engine::pick_step4_unit_plan(const plan:
     prefill_split = *split_input;
     prefill_split.isolate_last_pass = pass_layers;
   }
+  // Bench per-request forced width (FLYX_USE_NEW_PLANNER=1): the pick runs over the candidates at that width only
+  // (SplitInput::only_rows_per_pass), the others excluded before any price or bound so none at it is pruned by a
+  // cheaper one at another width.  Prefill only: decode rounds keep their own widths.  A forced width with no
+  // feasible candidate is refused by the pick itself (rows_out_of_range / no_table), never a fallback to another
+  // width, and the one trace record below is the only one written.
+  if (split_input) prefill_split.only_rows_per_pass = per_request_forced_rows_.load(std::memory_order_acquire);
   // The temporary buffers coexist with the session and the shared workspace. Read the allocator's room now.
   scratch.own_row_room_bytes.reset();
   if (split_input && new_planner_.has_device_budget) {
@@ -7432,73 +7438,6 @@ exec::PlanPricesManager::PickUnitResult Engine::pick_step4_unit_plan(const plan:
   const auto res = split_input ? step4_prices_mgr_->lookup_unit(key, prefill_split, scratch, session_kv, loans,
                                                                 &new_planner_.active.placement, can_change_residency)
                                : step4_prices_mgr_->lookup_unit(key, scratch, decode_round, plain_decode_graph, session_kv);
-  // Bench per-request forced width (FLYX_USE_NEW_PLANNER=1): the same forced-width path as --prefill-chunk's
-  // single legal width, applied at lookup.  --prefill-chunk builds PlanPrices with only that width; a per-request
-  // override filters the already-built table to only that width and takes the cheapest feasible there, through the
-  // same pricing (evaluated total_ms).  Prefill only: decode rounds keep their own widths.  A forced width with no
-  // feasible candidate is refused (no silent fallback to another width).
-  if (split_input) {
-    if (const int forced = per_request_forced_rows_.load(std::memory_order_acquire); forced > 0) {
-      if (res.picked.no_plan == plan::NoPlanReason::none && res.picked.plan &&
-          res.picked.plan->rows_per_pass != forced) {
-        const plan::OffloadPlan* best = nullptr;
-        double best_ms = 0;
-        bool have_best = false;
-        int best_idx = -1;
-        for (size_t i = 0; i < scratch.evaluated.size(); ++i) {
-          const auto& ev = scratch.evaluated[i];
-          if (!ev.ok || !ev.plan || ev.plan->rows_per_pass != forced) continue;
-          if (!have_best || ev.total_ms < best_ms) {
-            have_best = true;
-            best = ev.plan;
-            best_ms = ev.total_ms;
-            best_idx = int(i);
-          }
-        }
-        if (!have_best) {
-          exec::PlanPricesManager::PickUnitResult refused = res;
-          refused.picked = plan::PickedPlan{nullptr, plan::NoPlanReason::rows_out_of_range};
-          log::error("flyx: Step 4 unit %llu prefill refused: no feasible candidate at forced width %d (rows=%d)",
-                     static_cast<unsigned long long>(unit_id), forced, key.rows);
-          return refused;
-        }
-        // Take the cheapest feasible at the forced width, through the same pricing; recompute its pass split
-        // (moves_before -> passes -> moves_after still apply, and the caller returns to decode layout after).
-        auto forced_res = res;
-        forced_res.picked.plan = best;
-        forced_res.picked.total_ms = best_ms;
-        if (best_idx >= 0) {
-          const auto& ev = scratch.evaluated[size_t(best_idx)];
-          forced_res.picked.move_out_ms = ev.move_out_ms;
-          forced_res.picked.pass_ms = ev.pass_ms;
-          forced_res.picked.move_back_ms = ev.move_back_ms;
-          forced_res.picked.noise_ms = ev.noise_ms;
-          scratch.picked_candidate_index = ev.candidate_index;
-          scratch.picked_merged_index = ev.merged_index;
-          scratch.picked_total_ms = ev.total_ms;
-          scratch.picked_move_out_ms = ev.move_out_ms;
-          scratch.picked_pass_ms = ev.pass_ms;
-          scratch.picked_move_back_ms = ev.move_back_ms;
-          scratch.picked_noise_ms = ev.noise_ms;
-        }
-        scratch.winner_split.clear();
-        plan::split_passes_compressed_into(key, forced, prefill_split, scratch.winner_split, session_kv);
-        plan::expand_compressed_split_into(scratch.winner_split, scratch.passes.passes);
-        if (trace_success && step4_plan_trace_ && step4_plan_trace_->enabled() && forced_res.prices) {
-          exec::UnitTraceRecord rec;
-          rec.unit_id = unit_id;
-          rec.draft_tokens = draft_tokens;
-          step4_trace_unit_pick(forced_res, key, prefill_split, scratch, rec, session_kv);
-          if (deferred_trace_out) {
-            *deferred_trace_out = std::move(rec);
-          } else {
-            step4_plan_trace_->write_unit(rec, forced_res.prices);
-          }
-        }
-        return forced_res;
-      }
-    }
-  }
   const bool trace_on = step4_plan_trace_ && step4_plan_trace_->enabled();
   if (res.picked.no_plan != plan::NoPlanReason::none) {
     const char* why = plan::no_plan_reason_name(res.picked.no_plan);

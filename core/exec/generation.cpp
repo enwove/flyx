@@ -231,10 +231,13 @@ bool Generation::start() {
     if (req_.prefill_chunk_override < 1 || req_.prefill_chunk_override > INT_MAX)
       return fail("prefill_chunk_override must be in 1..INT_MAX", false);
     saved_prefill_chunk_ = e_->prefill_chunk();
-    if (req_.prefill_chunk_override != saved_prefill_chunk_) {
+    // The new planner holds the width at its pick even where it equals the load's (it may price others); the default
+    // planner has nothing to lower at the load's own width.  The flag is set before the apply: a refused lowering
+    // leaves the engine's forced width set, and fail() restores it.
+    if (req_.prefill_chunk_override != saved_prefill_chunk_ || e_->per_request_width_deferred()) {
       std::string err2;
-      if (!e_->apply_per_request_prefill_chunk(req_.prefill_chunk_override, &err2)) return fail(err2, false);
       applied_forced_width_ = true;
+      if (!e_->apply_per_request_prefill_chunk(req_.prefill_chunk_override, &err2)) return fail(err2, false);
     }
   }
 
