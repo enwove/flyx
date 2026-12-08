@@ -1369,6 +1369,11 @@ void test_request_prefill_loans_drop_only_the_ranked_items_that_make_room() {
         "workspace fits the sum of distinct allocations, with the aliased bytes billed once");
   check(LayoutGenerator::prefill_loans(facts, home, 447 * mib, make_single_key(32768), {}, {}).size() == 1,
         "one MiB short after all movable experts rules out the wider loan");
+  SplitInput forced;
+  forced.only_rows_per_pass = 8192;
+  const auto forced_tail = LayoutGenerator::prefill_loans(facts, home, 512 * mib, make_single_key(4096), forced, {});
+  check(forced_tail.size() == 1 && forced_tail[0].plan.rows_per_pass == 8192,
+        "the forced width may allocate a larger buffer than the only pass needs");
 
   BakedState baked;
   baked.layer_static.resize(home.layers.size());

@@ -198,6 +198,8 @@ struct UnitTraceRecord {
   double actual_pass_ms = 0.0;
   double actual_move_back_ms = 0.0;
   double actual_total_ms = 0.0;
+  uint64_t actual_weight_bytes_out = 0;
+  uint64_t actual_weight_bytes_back = 0;
   std::vector<ExecutorResidencyCall> residency_calls;
   std::vector<ExecutorPassOutcome> pass_outcomes;
   std::vector<RouterTraceEntry> router_observations;

@@ -1096,11 +1096,18 @@ bool Generation::step4_prepare_prefill_once(int align, const flyx_seq_limits& li
     } else {
       rreq.why = "step4 prefill";
     }
+    flyx_memory_info before_move{};
+    const bool observe_move = step4_prefill_trace_active_ && api_->memory &&
+                              api_->memory(e_->bmodel(), &before_move) == 0;
     const double mv_t0 = step4_prefill_trace_active_ ? os::now_ms() : 0.0;
     const auto rres = e_->plan_replace(*s_, rreq);
     if (step4_prefill_trace_active_) {
       const double mv_ms = std::max(0.0, os::now_ms() - mv_t0);
       step4_prefill_trace_.actual_move_out_ms += mv_ms;
+      if (flyx_memory_info after_move{}; observe_move && api_->memory(e_->bmodel(), &after_move) == 0) {
+        step4_prefill_trace_.actual_weight_bytes_out = before_move.weights > after_move.weights
+            ? before_move.weights - after_move.weights : after_move.weights - before_move.weights;
+      }
       step4_prefill_trace_.residency_calls.push_back(exec::ExecutorResidencyCall{
           prefill_tgt_experts, rres.relayout_bytes, 0, mv_ms,
           rres.status == plan::ApplyStatus::applied ? 0 : 1, rres.published_quote_id, rres.status});
@@ -1168,6 +1175,9 @@ void Generation::step4_complete_pending_last_pass() {
 
 bool Generation::step4_finish_prefill_return(bool publish_now) {
   bool ok = true;
+  flyx_memory_info before_return{};
+  const bool observe_return = step4_prefill_trace_active_ && (step4_prefill_loan_ || step4_prefill_moved_) &&
+                              api_->memory && api_->memory(e_->bmodel(), &before_return) == 0;
   const double ret_t0 = step4_prefill_trace_active_ ? os::now_ms() : 0.0;
   bool did_return = false;
   if (step4_prefill_loan_) {
@@ -1230,6 +1240,10 @@ bool Generation::step4_finish_prefill_return(bool publish_now) {
     step4_prefill_handle_ = nullptr;
   }
   if (step4_prefill_trace_active_) {
+    if (flyx_memory_info after_return{}; observe_return && api_->memory(e_->bmodel(), &after_return) == 0) {
+      step4_prefill_trace_.actual_weight_bytes_back = after_return.weights > before_return.weights
+          ? after_return.weights - before_return.weights : before_return.weights - after_return.weights;
+    }
     if (step4_last_pass_pending_) {
       if (s_ && s_->seq() && api_->ready) {
         while (api_->ready(s_->seq()) == 0) os::sleep_us(50);

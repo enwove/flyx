@@ -238,7 +238,7 @@ std::string format_unit_trace(const UnitTraceRecord& rec, const plan::PlanPrices
   int cp_priced[3] = {0, 0, 0};
   int cp_unpriced[3] = {0, 0, 0};
   int cp_pruned[3] = {0, 0, 0};
-  os << "},\"candidates\":[";
+  os << "},\"chosen_layout\":" << plan::format_request_layout_json(rec.chosen_plan) << ",\"candidates\":[";
   for (size_t i = 0; i < rec.candidates.size(); ++i) {
     if (i > 0) os << ',';
     const auto& c = rec.candidates[i];
@@ -358,6 +358,8 @@ std::string format_unit_trace(const UnitTraceRecord& rec, const plan::PlanPrices
   os << "],\"actual\":{\"move_out_ms\":" << rec.actual_move_out_ms
      << ",\"pass_ms\":" << rec.actual_pass_ms
      << ",\"move_back_ms\":" << rec.actual_move_back_ms
+     << ",\"weight_bytes_out\":" << rec.actual_weight_bytes_out
+     << ",\"weight_bytes_back\":" << rec.actual_weight_bytes_back
      << ",\"total_ms\":" << rec.actual_total_ms << '}'
      << ",\"residency_calls\":[";
   for (size_t i = 0; i < rec.residency_calls.size(); ++i) {

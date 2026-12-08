@@ -289,12 +289,14 @@ std::vector<LayoutGenerator::Layout> LayoutGenerator::prefill_loans(
   }
 
   for (const auto& ws : facts.memory.workspaces) {
+    const int forced_width = split.only_rows_per_pass > 0 ? split.only_rows_per_pass : facts.forced_width;
     if (ws.order != opened.order || ws.rows_per_pass <= facts.memory.shared_row_buffers ||
-        (facts.forced_width > 0 && ws.rows_per_pass != facts.forced_width) || ws.bytes <= device_room ||
-        (!facts.forced_width && ws.rows_per_pass > key.rows)) continue;
+        (forced_width > 0 && ws.rows_per_pass != forced_width) ||
+        (forced_width == 0 && (ws.bytes <= device_room || ws.rows_per_pass > key.rows))) continue;
     CompressedSplit passes;
     split_passes_compressed_into(key, ws.rows_per_pass, split, passes, session_kv);
     if (!passes.valid || passes.runs.empty()) continue;
+    const uint64_t needed = ws.bytes - std::min(ws.bytes, device_room);
 
     std::vector<RankedItem> items;
     for (size_t l = 0; l < layers.size(); ++l) {
@@ -389,10 +391,10 @@ std::vector<LayoutGenerator::Layout> LayoutGenerator::prefill_loans(
       };
       if (stream_dense && dense != items.end()) release(*dense);
       for (const auto& item : items) {
-        if (released >= ws.bytes - device_room + loan.ring_bytes) break;
+        if (released >= needed + loan.ring_bytes) break;
         release(item);
       }
-      if (released < ws.bytes - device_room + loan.ring_bytes) return;
+      if (released < needed + loan.ring_bytes) return;
       loan.width = loan.plan.rows_per_pass = ws.rows_per_pass;
       loan.order = ws.order;
       loan.workspace_bytes = ws.bytes;

@@ -12559,6 +12559,103 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     }
     write_startup_trace();
 
+    if (step4_plan_trace_ && step4_plan_trace_->enabled() &&
+        last_decode_facts.memory.layers.size() == new_planner_.layer_residency.size()) {
+      using Json = nlohmann::json;
+      Json raw{{"type", "raw_load_facts"}, {"device", device_.name}, {"context", loaded_layout.max_ctx},
+               {"prefill_shared_rows", runtime_baked.shared_row_buffers}};
+      const auto& layers = last_decode_facts.memory.layers;
+      const auto& residency = new_planner_.layer_residency;
+      uint64_t kv_device_bytes = 0;
+      raw["owners"] = Json::array();
+      for (size_t l = 0; l < layers.size(); ++l) {
+        const auto& layer = layers[l];
+        kv_device_bytes += uint64_t(std::max(0, residency[l].kv_device_positions)) * layer.kv_bytes_per_pos;
+        if (layer.shared_residency_layer >= 0 && size_t(layer.shared_residency_layer) != l) continue;
+        Json visits = Json::array({l});
+        for (size_t alias = 0; alias < layers.size(); ++alias)
+          if (alias != l && layers[alias].shared_residency_layer == int(l)) visits.push_back(alias);
+        Json chunks = Json::array();
+        const int quantum = std::max(1, layer.expert_move_granularity);
+        for (int begin = 0; begin < layer.experts; begin += quantum) {
+          Json mirrors = Json::array();
+          for (int e = begin; e < std::min(layer.experts, begin + quantum); ++e) {
+            const int mirror = flyx_backend_has_expert_host_copy(api_) ? api_->expert_host_copy(bm_, int32_t(l), e) : -1;
+            if (mirror < 0) mirrors.push_back(nullptr);
+            else mirrors.push_back(mirror != 0);
+          }
+          chunks.push_back({{"begin_expert", begin}, {"host_copy_by_expert", std::move(mirrors)}});
+        }
+        raw["owners"].push_back({{"owner", l}, {"executed_layers", std::move(visits)},
+                                 {"dense_bytes", layer.dense_bytes}, {"expert_count", layer.experts},
+                                 {"bytes_per_expert", layer.one_expert_bytes}, {"move_quantum", quantum},
+                                 {"opened_resident_experts", residency[l].resident_experts},
+                                 {"opened_dense_on_device", residency[l].dense_on_device},
+                                 {"expert_moves_available", !new_planner_layer_experts_fixed(l)},
+                                 {"expert_chunks", std::move(chunks)}});
+      }
+      raw["session"] = {{"device_kv_payload_bytes", kv_device_bytes}, {"device_bytes", real_loaded_size.device},
+                         {"host_bytes", real_loaded_size.host}, {"pinned_bytes", real_loaded_size.pinned},
+                         {"committed_sessions", std::max(1, session_limit)}};
+      if (flyx_memory_info live{}; api_->memory && api_->memory(bm_, &live) == 0) {
+        const uint64_t reserve = plan::effective_device_reserve(live.total, os::gpu_memory_paged(), opt_.vram_reserve,
+                                                               live.reserve_floor);
+        raw["device_memory"] = {{"total_bytes", live.total}, {"free_bytes", live.free}, {"reserve_bytes", reserve},
+                               {"allocator_floor_bytes", live.reserve_floor}, {"granularity_bytes", live.granularity},
+                               {"opened_weight_bytes", live.weights}, {"opened_workspace_bytes", live.workspace},
+                               {"load_budget_bytes", last_decode_facts.memory.vram_budget_bytes}};
+      }
+      uint64_t pinned_used = 0, pinned_cap = 0;
+      if (api_->host_pinned && api_->host_pinned(&pinned_used, &pinned_cap) == 0)
+        raw["host_pinned"] = {{"used_bytes", pinned_used}, {"budget_bytes", pinned_cap}};
+      if (const auto live = new_planner_live_available(has_device_budget); live && live->pinned_host_budget)
+        raw["host_pinned"]["room_bytes"] = *live->pinned_host_budget;
+      raw["workspace"] = Json::array();
+      const int cap = max_backend_rows > 0 ? std::min(max_backend_rows, opt_.max_ctx) : opt_.max_ctx;
+      for (int64_t width = 1; width <= cap; width *= 2) {
+        Json point{{"rows", width}, {"bytes", nullptr}};
+        if (const auto ws = exec::query_prefill_workspace(api_, bm_, int(width), new_planner_.active.placement.order)) {
+          point["bytes"] = ws->workspace_bytes;
+          point["backend_workspace_budget_bytes"] = ws->workspace_budget_bytes;
+        }
+        raw["workspace"].push_back(std::move(point));
+      }
+      raw["pci_measurements"] = Json::array();
+      using Device = interfaces::WorkStage::Device;
+      for (const auto& series : new_planner_speed_.measurement_series) {
+        if (series.device != Device::pcie_h2d && series.device != Device::pcie_d2h) continue;
+        for (const auto& p : series.points)
+          raw["pci_measurements"].push_back({{"direction", series.device == Device::pcie_h2d ? "h2d" : "d2h"},
+              {"pinned", series.host_memory_class == plan::HostMemoryClass::pinned}, {"bytes", p.bytes},
+              {"min_ms", p.min_ms}, {"max_ms", p.max_ms}, {"samples", p.sample_count}});
+      }
+      if (flyx_plan_facts rates{}; api_->plan_facts && api_->plan_facts(bm_, &rates) == 0) {
+        raw["mapped_read"] = {{"cpu_threads", rates.n_ddr > 0 ? rates.ddr[0].cpu_threads : 0},
+                              {"gpu_read_bytes_per_second", rates.n_ddr > 0 ? Json(rates.ddr[0].gpu_read) : Json(nullptr)},
+                              {"pinned_copy_bytes_per_second", rates.link}};
+      }
+      raw["residency_measurements"] = Json::array();
+      uint64_t max_shrink_bytes = 0;
+      for (const auto& series : new_planner_speed_.residency_series) {
+        const bool shrink = series.direction == plan::ResidencySeries::Direction::shrink;
+        for (const auto& p : series.points) {
+          if (shrink) max_shrink_bytes = std::max(max_shrink_bytes, uint64_t(p.bytes));
+          raw["residency_measurements"].push_back({{"direction", shrink ? "shrink" : "grow"}, {"bytes", p.bytes},
+              {"min_ms", p.min_ms}, {"max_ms", p.max_ms}, {"samples", p.sample_count}});
+        }
+      }
+      raw["max_measured_shrink_bytes"] = max_shrink_bytes;
+      raw["remap_observations"] = Json::array();
+      for (const auto& p : startup_rep.residency_deltas) {
+        raw["remap_observations"].push_back({{"direction", p.direction == plan::ResidencySeries::Direction::shrink ?
+              "shrink" : "grow"}, {"bytes", p.bytes}, {"pages", p.pages}, {"host_mirror_present", p.host_mirror_present},
+              {"remap_and_publication_est_ms", p.remap_and_pub_est_ms}, {"measured_max_ms", p.max_ms}});
+      }
+      raw["missing_startup_scopes"] = startup_rep.missing_scopes;
+      raw["startup_scopes_skipped_for_vram"] = startup_rep.scopes_skipped_for_vram;
+      trace_append_line(opt_.plan_trace_path, raw.dump());
+    }
+
     runtime_baked.speed_table_version = new_planner_speed_.version;
     plan::PlanDomain single_dom;
     single_dom.kind = plan::BatchKind::single;
