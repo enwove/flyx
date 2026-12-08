@@ -483,6 +483,22 @@ void real_load_trace_success_and_off() {
           },
           &res, &err);
       check(rc == 0 && tokens_on.size() == 6, "e2e gen ON: generated 6 greedy tokens (" + err + ")");
+
+      ForcedShape forced;
+      forced.width = 16;
+      check(e.set_forced_shape(forced, &err), "e2e gen ON: forced shape opens (" + err + ")");
+      req.prefix_reuse = false;
+      std::vector<int32_t> tokens_forced;
+      const int forced_rc = generate(
+          s, req,
+          [&](std::string_view, const int32_t* toks, int n) {
+            tokens_forced.insert(tokens_forced.end(), toks, toks + n);
+            return true;
+          },
+          &res, &err);
+      const auto forced_report = e.forced_shape_report();
+      check(forced_rc == 0 && forced_report.ran && forced_report.refused.empty() && tokens_forced == tokens_on,
+            "e2e gen ON: forced prefill handle runs and preserves greedy tokens (" + err + ")");
     }
     check(fs::exists(trace_e2e), "e2e gen ON: trace file written");
     {

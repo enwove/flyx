@@ -472,7 +472,8 @@ bool Generation::prefill(bool wait) {
   while (cut_ < cuts_.size() && cuts_[cut_] <= pos_) ++cut_;
   int end = 0;
   int crossed = -1;
-  if (plan::use_new_planner() && !e_->owns_forced_shape(*s_)) {
+  const bool use_request_prefill_plan = plan::use_new_planner() && !e_->owns_forced_shape(*s_);
+  if (use_request_prefill_plan) {
     const flyx_seq_limits lim = e_->pass_limits(*s_);
     if (!step4_prefill_picked_) {
       if (!step4_prepare_prefill_once(align, lim)) return false;
@@ -592,10 +593,10 @@ bool Generation::prefill(bool wait) {
     shadow_sub =
         e_->begin_shadow_pass_timing(*s_, pos_, end - pos_, prefill_borrowed_, shadow_.shadow_version);
   }
-  const bool trace_prefill_pass = plan::use_new_planner() && step4_prefill_trace_active_;
+  const bool trace_prefill_pass = use_request_prefill_plan && step4_prefill_trace_active_;
   const double step4_pass_t0 = trace_prefill_pass ? os::now_ms() : 0.0;
   const double submitted = (epoch || shadow_sub) ? os::now_ms() : 0;
-  flyx_plan* active_pf_plan = plan::use_new_planner() ? step4_prefill_handle_ : e_->active_prefill_plan(*s_);
+  flyx_plan* active_pf_plan = use_request_prefill_plan ? step4_prefill_handle_ : e_->active_prefill_plan(*s_);
   if (!active_pf_plan) return fail("new planner prefill refused: no lowered prefill plan handle", false);
   bool waited_for_pass = false;
   if (!multimodal) {
