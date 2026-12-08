@@ -1478,8 +1478,6 @@ static bool head_scores_wide(const flyx_bmodel* m) {
   return true;
 }
 
-// The rows of a wide round a model's head scores at once: the round's widest where its head scores a wide round's
-// rows at once; else 16, the head 16 rows at a time.
 // Whether a description has a relative attention with an adapter on one of its linears (flyx_rel_attn_block::lora).
 static bool rel_adapters(const flyx_model_desc& d) {
   for (int i = 0; i < d.n_blocks; ++i)
@@ -1489,6 +1487,8 @@ static bool rel_adapters(const flyx_model_desc& d) {
   return false;
 }
 
+// The rows of a wide round a model's head scores at once: the round's widest where its head scores a wide round's
+// rows at once; else 16, the head 16 rows at a time.
 static int head_wide_rows(const flyx_bmodel* m) {
   return m->wide_rows > FLYX_MAX_ROWS && head_scores_wide(m) ? m->wide_rows : FLYX_MAX_ROWS;
 }
