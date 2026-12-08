@@ -32,6 +32,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
 #include <fcntl.h>
@@ -50,6 +51,7 @@
 #include "core/plan/plans.h"
 #include "core/render/chat.h"
 #include "core/session/store.h"
+#include "flyx/backend_abi.h"
 #include "models/inkling2/inkling2.h"
 #include "nlohmann/json.hpp"
 #include "tests/common/check.h"
@@ -2155,6 +2157,74 @@ void test_mapped_residency(const std::filesystem::path& dir, const std::vector<i
           "request_boundary(2) with a second request open is not set (1), and set_expert_residency refuses (1)");
   }
   check(fresh_gen(*e, prompt, 12) == want, "after the refusal and barrier round trip: full residency's tokens");
+}
+
+// Item (e): the decode GPU expert scope of a layer with zero resident experts must time device-resident GEMMs, not
+// host pages in place over PCIe. Load the mapped tiny model with no expert resident, run the decode GPU expert
+// probe, and check it reports resident-level timing, frees its scratch (model memory unchanged) and leaves the
+// block serving intact (generation still matches), against the fully resident probe of the same layer.
+void test_all_cold_decode_probe(const std::filesystem::path& dir, const std::vector<int32_t>& prompt) {
+  const auto path = dir / "tiny_inkling2_mapped.gguf";  // written by test_mapped_experts
+  const std::string options = "head_cert=0,blocks=packed,expert_profile=0";
+  auto e = load_engine(path.string(), "cuda", {.speculative = false, .backend_opts = options + ",gpu_experts=0"});
+  const auto* api = e->api();
+  check(api->set_expert_residency && api->startup_measure_stages,
+        "the CUDA backend moves mapped residency and measures startup stages");
+  if (!api->set_expert_residency || !api->startup_measure_stages) return;
+  int moe_bi = -1;
+  const auto& desc = e->model().desc();
+  for (int i = 0; i < desc.n_blocks; ++i)
+    if (desc.blocks[i].kind == FLYX_BLOCK_MOE) {
+      moe_bi = i;
+      break;
+    }
+  check(moe_bi >= 0, "the tiny mapped model has an MoE block to probe");
+  if (moe_bi < 0) return;
+  flyx_residency_cost cost{};
+  check(api->set_expert_residency(e->bmodel(), 0, &cost) == 0,
+        "all-cold probe: the mapped path holds zero resident experts");
+  const auto want = fresh_gen(*e, prompt, 12);
+  auto probe_decode_gpu = [&](const char* tag) {
+    flyx_startup_stage_req req{};
+    req.block_index = moe_bi;
+    req.rows = 1;
+    req.context_pos = 0;
+    req.repeats = 3;
+    req.force_round = 1;
+    req.fused = 1;
+    req.bypass_cold_cpu = 1;
+    req.probe_max_ctx = 64;
+    flyx_startup_stages_result out{};
+    const int rc = api->startup_measure_stages(e->bmodel(), &req, &out);
+    check(rc == 0 && out.ok, std::string(tag) + ": the decode GPU expert probe measures cleanly (rc " +
+                                     std::to_string(rc) + "): " + (out.error[0] ? out.error : ""));
+    double moe_min = -1.0, moe_max = -1.0;
+    for (int s = 0; s < out.n_stages; ++s)
+      if (std::string(out.stages[s].stage_id) == "moe_gpu") {
+        moe_min = out.stages[s].min_ms;
+        moe_max = out.stages[s].max_ms;
+      }
+    check(moe_min > 0.0 && moe_max > 0.0,
+          std::string(tag) + ": the probe reports a moe_gpu decode stage (" + std::to_string(moe_min) + " to " +
+              std::to_string(moe_max) + " ms)");
+    return std::pair(moe_min, moe_max);
+  };
+  flyx_memory_info before{}, after{};
+  check(api->memory(e->bmodel(), &before) == 0, "all-cold probe: model memory reads cleanly");
+  const auto cold = probe_decode_gpu("all cold");
+  check(api->memory(e->bmodel(), &after) == 0 && after.weights == before.weights &&
+            after.workspace == before.workspace && after.workspace_kept == before.workspace_kept,
+        "all-cold probe: the scratch is freed, model memory unchanged (" + std::to_string(after.weights >> 20) +
+            " MiB weights)");
+  check(fresh_gen(*e, prompt, 12) == want, "all-cold probe: generation still matches (block restored)");
+  flyx_residency_cost up{};
+  check(api->set_expert_residency(e->bmodel(), 8, &up) == 0, "all-cold probe: residency returns to all resident");
+  const auto hot = probe_decode_gpu("all resident");
+  check(cold.second <= 4.0 * hot.second && cold.first <= 4.0 * hot.first,
+        "all-cold probe: resident-level timing, not PCIe in-place reads (cold " + std::to_string(cold.first) +
+            "/" + std::to_string(cold.second) + " ms vs resident " + std::to_string(hot.first) + "/" +
+            std::to_string(hot.second) + " ms)");
+  check(fresh_gen(*e, prompt, 12) == want, "all-cold probe: generation still matches at full residency");
 }
 
 // The mapped expert path: experts past the split stay in host pages behind the GPU addresses the resident ones have,
@@ -4997,6 +5067,18 @@ int main(int argc, char** argv) {
       test_unresolved_layer_major_limit(dir);
       return flyx::test::finish("inkling2_layer_major_limit");
     }
+    if (argc == 4 && backend == "cuda" && std::string_view(argv[3]) == "--all-cold-probe") {
+      // Item (e) targeted run: only the mapped tiny model plus the all-cold decode probe check.
+      TinySpec wide;  // the mapped path's planes span VMM pages (test_mapped_experts)
+      wide.H = 256;
+      wide.inter = 512;
+      wide.n_experts = 8;
+      write_tiny_inkling2(dir / "tiny_inkling2_mapped.gguf", wide, false, 2004);
+      std::vector<int32_t> prompt;
+      for (int i = 0; i < 20; ++i) prompt.push_back(10 + (i * 7) % 240);
+      test_all_cold_decode_probe(dir, prompt);
+      return flyx::test::finish("inkling2_all_cold_probe");
+    }
     const TinySpec spec;
     const auto bf16_gguf = dir / "tiny_inkling2_bf16.gguf";
     const auto mixed_gguf = dir / "tiny_inkling2_mixed.gguf";
@@ -5500,6 +5582,7 @@ int main(int argc, char** argv) {
       test_mapped_experts(dir, spec, prompt);
       test_learned_cache_modes(dir, prompt);
       test_mapped_residency(dir, prompt);
+      test_all_cold_decode_probe(dir, prompt);
       test_unresolved_layer_major_limit(dir);
       test_layer_major_prefill(dir, spec);
       test_sole_request_placement(dir, spec, prompt);

@@ -768,6 +768,126 @@ int startup_measure_pcie(int32_t direction, int32_t pinned, uint64_t bytes, int3
   }
 }
 
+namespace {
+
+// Item (e): a decode GPU expert scope must time compute on device-resident operands. When a mapped MoE layer keeps
+// no expert on the device, the probe stages top_k experts' exact-format operands into a temporary device buffer and
+// swaps the block's ExpertMats to it for its samples, then restores the block and frees the buffer. The staged
+// copies come from the layer's own mapped planes: slot-major planes keep slots [0, staged) contiguous, so plain
+// device-to-device copies stage every format the backend serves (packed GGML blocks, NVFP4 planes, bf16 rows,
+// per-expert gains) with its exact shape. No magic constants, no model names, no host-operand fallback: geometry
+// the staging does not understand is refused, and a genuinely failed allocation throws OutOfDeviceMemory (the
+// probe's vram_skipped path reports it).
+struct AllColdDecodeStaging {
+  MoeBlock* block = nullptr;
+  ExpertMat saved_gate{};
+  ExpertMat saved_up{};
+  ExpertMat saved_down{};
+  void* scratch = nullptr;
+  AllColdDecodeStaging() = default;
+  AllColdDecodeStaging(const AllColdDecodeStaging&) = delete;
+  AllColdDecodeStaging& operator=(const AllColdDecodeStaging&) = delete;
+  ~AllColdDecodeStaging() {
+    if (block) {
+      block->gate_up = saved_gate;
+      block->up = saved_up;
+      block->down = saved_down;
+    }
+    if (scratch) cudaFree(scratch);
+  }
+};
+
+// Stage `staged` experts' operands of an all-cold mapped MoE layer into one temporary device buffer, point the
+// block's ExpertMats at the staged copies, and arm `out` to restore the block and free the buffer at scope exit.
+// The probe routes the caller builds over [0, staged) then index only the staged device buffer: no kernel the probe
+// runs can reach the layer's mapped (host) pages. Returns false (nothing staged, nothing swapped) where the layer
+// is not a fully mapped MoE layer of one consistent expert count; throws OutOfDeviceMemory where the scratch
+// genuinely does not fit. Staging copies run on `stream` ahead of the timed kernels, so PCIe time is not measured;
+// PCIe bytes stay billed exactly once, in moe_cold_h2d.
+bool stage_all_cold_decode_operands(MoeBlock& block, int staged, cudaStream_t stream, AllColdDecodeStaging& out) {
+  const MappedExpertPair* mapped = block.mapped;
+  if (!mapped || !mapped->resident || staged <= 0 || staged > block.n_experts) return false;
+  if (mapped->gate.mat.n_experts != block.n_experts || mapped->down.mat.n_experts != block.n_experts) return false;
+  if (mapped->separate && mapped->up.mat.n_experts != block.n_experts) return false;
+  // Make lazily mapped host pages readable before the staging copies.
+  mapped->owner->read_in_place(*mapped);
+  const size_t gate_bytes = mapped->gate.gather_bytes(staged);
+  const size_t up_bytes = mapped->separate ? mapped->up.gather_bytes(staged) : 0;
+  const size_t down_bytes = mapped->down.gather_bytes(staged);
+  size_t bytes = size_add(gate_bytes, size_add(up_bytes, down_bytes));
+  device_room(bytes, device_reserve_floor());
+  uint8_t* const scratch = static_cast<uint8_t*>(device_malloc(bytes));
+  out.scratch = scratch;  // the guard frees the buffer even if a copy below throws
+  // Stage one projection's first `staged` experts contiguously: slot-major planes keep slots [0, staged) in one
+  // run, so plain device-to-device copies stage the exact format and shape with no gather kernel. Mirrors
+  // MappedExpertPair::Projection::copies' plane layout (payload, scales, E8M0 exponents, per-expert gains), whose
+  // gather_bytes sizes this buffer.
+  auto stage_projection = [&](const MappedExpertPair::Projection& proto, const ExpertMat& src, uint8_t* buf,
+                              ExpertMat& dst) -> bool {
+    const int n = src.n_experts;
+    if (n <= 0) return false;
+    const int payload_planes = (src.w != nullptr) + (src.q != nullptr) + (src.blk.data != nullptr);
+    if (payload_planes != 1 || proto.payload == 0 || proto.payload % size_t(n) != 0) return false;
+    const int scale_planes = (src.s != nullptr) + (src.blk.scales != nullptr);
+    if (scale_planes > 1 || (scale_planes == 0 && proto.scales != 0) ||
+        (scale_planes == 1 && (proto.scales == 0 || proto.scales % size_t(n) != 0)))
+      return false;
+    if ((src.blk.e8 != nullptr) != (proto.e8 != 0)) return false;
+    if (src.blk.e8 && proto.e8 % size_t(n) != 0) return false;
+    const void* payload_src = src.w ? (const void*)src.w : src.q ? (const void*)src.q : (const void*)src.blk.data;
+    const void* scales_src = src.s ? (const void*)src.s : (const void*)src.blk.scales;
+    const size_t payload_per = proto.payload / size_t(n);
+    const size_t scales_per = scale_planes ? proto.scales / size_t(n) : 0;
+    const size_t e8_per = src.blk.e8 ? proto.e8 / size_t(n) : 0;
+    const size_t scales_at = checkpoint_align(size_mul(size_t(staged), payload_per));
+    const size_t e8_at = scales_at + checkpoint_align(size_mul(size_t(staged), scales_per));
+    const size_t gains_at = e8_at + checkpoint_align(size_mul(size_t(staged), e8_per));
+    CK(cudaMemcpyAsync(buf, payload_src, size_mul(size_t(staged), payload_per), cudaMemcpyDeviceToDevice, stream));
+    if (scales_src)
+      CK(cudaMemcpyAsync(buf + scales_at, scales_src, size_mul(size_t(staged), scales_per),
+                         cudaMemcpyDeviceToDevice, stream));
+    if (src.blk.e8)
+      CK(cudaMemcpyAsync(buf + e8_at, src.blk.e8, size_mul(size_t(staged), e8_per), cudaMemcpyDeviceToDevice,
+                         stream));
+    if (src.rs)
+      CK(cudaMemcpyAsync(buf + gains_at, src.rs, size_mul(size_t(staged), sizeof(float)), cudaMemcpyDeviceToDevice,
+                         stream));
+    dst = src;
+    dst.n_experts = staged;
+    if (dst.w) dst.w = reinterpret_cast<const bf16*>(buf);
+    if (dst.q) dst.q = buf;
+    if (dst.blk.data) {
+      dst.blk.data = buf;
+      dst.blk.rows = staged * dst.N;
+    }
+    if (dst.s) dst.s = buf + scales_at;
+    if (dst.blk.scales) dst.blk.scales = reinterpret_cast<const uint16_t*>(buf + scales_at);
+    if (dst.blk.e8) dst.blk.e8 = buf + e8_at;
+    if (dst.rs) dst.rs = reinterpret_cast<const float*>(buf + gains_at);
+    return true;
+  };
+  // Arm the guard before swapping: a throw below still restores the block.
+  out.block = &block;
+  out.saved_gate = block.gate_up;
+  out.saved_up = block.up;
+  out.saved_down = block.down;
+  uint8_t* cursor = scratch;
+  ExpertMat staged_gate{}, staged_up{}, staged_down{};
+  if (!stage_projection(mapped->gate, block.gate_up, cursor, staged_gate)) return false;
+  cursor += gate_bytes;
+  if (mapped->separate) {
+    if (!stage_projection(mapped->up, block.up, cursor, staged_up)) return false;
+    cursor += up_bytes;
+  }
+  if (!stage_projection(mapped->down, block.down, cursor, staged_down)) return false;
+  block.gate_up = staged_gate;
+  if (mapped->separate) block.up = staged_up;
+  block.down = staged_down;
+  return true;
+}
+
+}  // namespace
+
 int startup_measure_clocked_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, flyx_startup_stages_result* out,
                                    flyx_startup_clock_report* clocks, flyx_startup_clock_sample_fn record,
                                    void* clock_context) {
@@ -983,6 +1103,9 @@ int startup_measure_clocked_stages(flyx_bmodel* m, const flyx_startup_stage_req*
     } held_probe;
     // A staged prompt copies each host plane into device slots once. Keep those same slots across the probe's
     // samples so the GPU stage measures the prompt's staged GEMMs. The plan bills the copies independently.
+    // Item (e): an all-cold decode scope's staged device operands below live until the function returns, so every
+    // timed sample measures device-resident GEMMs; the guard restores the block and frees the buffer at scope exit.
+    AllColdDecodeStaging all_cold_staging;
     const int* device_routes = nullptr;
     const int probe_k = req->bypass_cold_cpu >= 10 ? req->bypass_cold_cpu - 10 : 0;
     if (req->bypass_cold_cpu == 1 || probe_k > 0) {
@@ -1001,10 +1124,30 @@ int startup_measure_clocked_stages(flyx_bmodel* m, const flyx_startup_stage_req*
           }
         }
         const int top_k = probe_k > 0 ? std::min(probe_k, mf->top_k) : mf->top_k;
-        const std::vector<int> routes = probe_routes(on_device, R, top_k, held_probe.owner != nullptr);
-        if (routes.empty() && !is_round && probe_k == 0) {
-          copy_err(out->error, "startup_measure_stages: no device-backed expert operands for the GPU probe");
-          return 0;
+        std::vector<int> routes;
+        if (is_round && no_resident) {
+          // Item (e): every expert of this layer/format is cold on host. Time the decode GEMMs on staged
+          // device-resident operands of this exact format and shape, never on host pages in place over PCIe (whose
+          // bytes moe_cold_h2d already bills once). Refuse the scope when staging genuinely fails.
+          MoeBlock* staged_block = std::get_if<MoeBlock>(&m->blocks[size_t(req->block_index)]);
+          const int staged = std::min(top_k, mf->n_experts);
+          if (!staged_block || staged_block != mf ||
+              !stage_all_cold_decode_operands(*staged_block, staged, s.st, all_cold_staging)) {
+            copy_err(out->error, "startup_measure_stages: all-cold decode probe cannot stage device operands");
+            return 0;
+          }
+          const std::vector<uint8_t> staged_hot(size_t(staged), uint8_t(1));
+          routes = probe_routes(staged_hot, R, top_k, true);
+          if (routes.empty()) {
+            copy_err(out->error, "startup_measure_stages: all-cold decode probe staged no device routes");
+            return 0;
+          }
+        } else {
+          routes = probe_routes(on_device, R, top_k, held_probe.owner != nullptr);
+          if (routes.empty() && !is_round && probe_k == 0) {
+            copy_err(out->error, "startup_measure_stages: no device-backed expert operands for the GPU probe");
+            return 0;
+          }
         }
         if (!routes.empty()) {
           int* dev_routes = s.alloc<int>(routes.size());

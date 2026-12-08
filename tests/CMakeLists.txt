@@ -1051,6 +1051,9 @@ if(TARGET flyx-cuda)
   add_test(NAME cuda_ops COMMAND cuda_op_test)
   add_dependencies(inkling2_test flyx-cuda)
   flyx_register_test(inkling2_cuda inkling2_test ${CMAKE_BINARY_DIR}/inkling2_assets/cuda cuda)
+  # Item (e): the all-cold decode probe on its own mapped tiny model (no shared fixtures, its own work dir).
+  flyx_register_test(inkling2_all_cold_probe inkling2_test ${CMAKE_BINARY_DIR}/inkling2_assets/cuda-allcold cuda
+                     --all-cold-probe)
 
   add_test(NAME scheduler_cuda COMMAND scheduler_test ${ASSETS}/tiny.flyx cuda)
   set_tests_properties(scheduler_cuda PROPERTIES FIXTURES_REQUIRED assets)

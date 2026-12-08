@@ -93,6 +93,40 @@ void uses_device_staging_when_every_expert_is_cold() {
   }
 }
 
+// Item (e): with zero resident experts the decode probe stages S = min(top_k, n_experts) device slots and routes
+// over them. Every routed pair must index only the staged device buffer, spread evenly, with a row's experts apart
+// wherever the staged slots cover top_k.
+void all_cold_staged_routes_index_only_staged_device_slots() {
+  for (int staged : {1, 3, 8}) {
+    const std::vector<uint8_t> slots(size_t(staged), 1);
+    for (int rows : {1, 2, 16, 17}) {
+      const auto routes = probe_routes(slots, rows, 8, true);
+      check(routes.size() == size_t(rows) * 8, "staged routes cover rows * top_k pairs");
+      for (int e : routes) check(e >= 0 && e < staged, "a staged route indexes only the staged device buffer");
+      std::map<int, int> per_expert;
+      for (int e : routes) ++per_expert[e];
+      int lo = rows * 8, hi = 0;
+      for (int e = 0; e < staged; ++e) {
+        const int n = per_expert.count(e) ? per_expert[e] : 0;
+        lo = std::min(lo, n);
+        hi = std::max(hi, n);
+      }
+      check(hi - lo <= 1, "staged pairs spread evenly over the staged device slots");
+      check(int(per_expert.size()) == std::min(rows * 8, staged), "staged pairs reach every staged slot in turn");
+      if (staged >= 8) {
+        for (int r = 0; r < rows; ++r) {
+          std::set<int> row(routes.begin() + ptrdiff_t(r * 8), routes.begin() + ptrdiff_t(r * 8 + 8));
+          check(row.size() == 8, "a row's staged experts stay apart where the staged slots cover top_k");
+        }
+      }
+    }
+  }
+  // A single staged slot still times the kernel on a device operand, every pair on it.
+  const auto one = probe_routes(std::vector<uint8_t>{1}, 4, 8, true);
+  check(one.size() == 32 && std::all_of(one.begin(), one.end(), [](int e) { return e == 0; }),
+        "one staged slot takes every pair");
+}
+
 void rejects_samples_outside_the_working_clock_band() {
   using namespace flyx::cuda;
   const flyx_startup_gpu_clocks reference{2900, 13801};
@@ -121,6 +155,7 @@ int main() {
   refuses_nothing_on_the_device();
   decode_probe_routes_use_resident_experts_at_both_work_sizes();
   uses_device_staging_when_every_expert_is_cold();
+  all_cold_staged_routes_index_only_staged_device_slots();
   rejects_samples_outside_the_working_clock_band();
   return flyx::test::finish("probe_routes_test");
 }
