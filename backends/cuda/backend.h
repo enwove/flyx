@@ -254,6 +254,7 @@ struct BackendOptions {
   bool expert_adapt = true, expert_integer = true;
   bool expert_load_order = false, expert_relocate_batch = false;
   bool expert_gather = true;
+  int expert_probe_rounds = 0;  // report routed hits once at this decode round in each request
   bool expert_overlap = true;  // gathered rounds copy only host-resident experts, beside the device-resident GEMMs
   // Local decode route cache: auto, 0 (disabled), or a directory.
   std::string expert_profile = "auto";
@@ -1621,6 +1622,7 @@ struct flyx_seq {
 
   bool graphs = true;
   bool residency_request_open = false;
+  int expert_probe_rounds = 0;
   // A round's graph per plan and what its head does: 1 the certified head
   // (greedy rounds with head_cert), 2 the penalties before the choice.
   struct RoundGraph {

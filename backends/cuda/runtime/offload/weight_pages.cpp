@@ -59,9 +59,14 @@ uint64_t create(size_t bytes, bool host, int device) {
   return handle;
 }
 
-void access(uintptr_t at, size_t bytes, int device) {
-  const CUmemAccessDesc permissions{{CU_MEM_LOCATION_TYPE_DEVICE, device}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE};
-  check(driver().access(at, bytes, &permissions, 1), "setting access for a contiguous range");
+std::array<CUmemAccessDesc, 2> permissions(int device) {
+  return {{{{CU_MEM_LOCATION_TYPE_DEVICE, device}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE},
+           {{CU_MEM_LOCATION_TYPE_HOST, 0}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE}}};
+}
+
+void access(uintptr_t at, size_t bytes, int device, bool cpu = false) {
+  const auto mode = permissions(device);
+  check(driver().access(at, bytes, mode.data(), cpu ? mode.size() : 1), "setting access for a contiguous range");
 }
 
 uintptr_t reserve(size_t bytes) {
@@ -164,7 +169,7 @@ void WeightPages::map_host_on_read() {
       }
       const size_t offset = chunks_[first].offset;
       const auto& last = chunks_[at - 1];
-      access(object_ + offset, last.offset + last.bytes - offset, device);
+      access(object_ + offset, last.offset + last.bytes - offset, device, cpu_access_);
     } catch (...) {
       for (size_t i = first; i < at; ++i) {
         auto& chunk = chunks_[i];
@@ -175,6 +180,86 @@ void WeightPages::map_host_on_read() {
       throw;
     }
   }
+}
+
+void WeightPages::enable_cpu_access() {
+  int device = 0;
+  CK(cudaGetDevice(&device));
+  for (const auto& chunk : chunks_) {
+    if (std::all_of(chunk.host.begin(), chunk.host.begin() + chunk.host_slots(), [](uint64_t h) { return h != 0; }))
+      access(host_ + chunk.offset, chunk.bytes, device, true);
+    if (!chunk.resident() && chunk.host_mapped)
+      access(object_ + chunk.offset, chunk.bytes, device, true);
+  }
+  cpu_access_ = true;
+}
+
+size_t WeightPages::exchange_slots(size_t a, size_t b, size_t bytes, uint8_t* device_scratch,
+                                   uint8_t* host_scratch, cudaStream_t stream,
+                                   std::atomic<size_t>& pending_host_bytes, size_t& copied_to_host) {
+  if (!cpu_access_ || a + bytes > bytes_ || b + bytes > bytes_)
+    throw std::logic_error("expert exchange outside CPU-accessible paged backing");
+  auto chunk_at = [&](size_t offset) -> const Chunk& {
+    return *std::prev(std::upper_bound(chunks_.begin(), chunks_.end(), offset,
+                                       [](size_t at, const Chunk& chunk) { return at < chunk.offset; }));
+  };
+  auto copy = [&](void* dest, const void* src, size_t n) {
+    CK(cudaMemcpyAsync(dest, src, n, cudaMemcpyDefault, stream));
+  };
+  struct HostSwap { size_t x, y, bytes; };
+  std::vector<HostSwap> cached;
+  size_t host_bytes = 0;
+  for (size_t offset = 0; offset < bytes;) {
+    const size_t x = a + offset, y = b + offset;
+    const auto& first = chunk_at(x);
+    const auto& second = chunk_at(y);
+    const size_t xp = (x - first.offset) / first.host_granule();
+    const size_t yp = (y - second.offset) / second.host_granule();
+    const size_t n = std::min({bytes - offset, granule_,
+                               first.offset + (xp + 1) * first.host_granule() - x,
+                               second.offset + (yp + 1) * second.host_granule() - y});
+    const bool xc = first.host[xp] != 0, yc = second.host[yp] != 0;
+    auto* xd = data() + x;
+    auto* yd = data() + y;
+    auto* xh = host_data() + x;
+    auto* yh = host_data() + y;
+    if (xc && yc) {
+      if (first.resident()) copy(xd, yh, n);
+      if (second.resident()) copy(yd, xh, n);
+      cached.push_back({x, y, n});
+      host_bytes += 2 * n;
+      pending_host_bytes.store(host_bytes, std::memory_order_release);
+    } else {
+      // A slot without a mirror is resident. Evacuation into the other
+      // slot's backing comes from device scratch after the incoming DMA.
+      if (xc) {
+        copy(device_scratch, yd, n);
+        copy(yd, xh, n);
+        if (first.resident()) copy(xd, device_scratch, n);
+        copy(xh, device_scratch, n);
+        copied_to_host += n;
+      } else {
+        copy(device_scratch, xd, n);
+        copy(xd, yc ? yh : yd, n);
+        if (second.resident()) copy(yd, device_scratch, n);
+        if (yc) {
+          copy(yh, device_scratch, n);
+          copied_to_host += n;
+        }
+      }
+    }
+    offset += n;
+  }
+  CK(cudaStreamSynchronize(stream));
+  for (const auto& swap : cached) {
+    auto* x = host_data() + swap.x;
+    auto* y = host_data() + swap.y;
+    std::memcpy(host_scratch, x, swap.bytes);
+    std::memcpy(x, y, swap.bytes);
+    std::memcpy(y, host_scratch, swap.bytes);
+  }
+  pending_host_bytes.store(0, std::memory_order_release);
+  return host_bytes;
 }
 
 void WeightPages::copy_to(uint8_t* dest, size_t bytes, cudaStream_t stream) const {
@@ -215,7 +300,7 @@ void WeightPages::pin(size_t index) {
       chunk.host[i] = create(grain, true, device);
       check(api.map(at + i * grain, grain, 0, chunk.host[i], 0), "mapping load-time pinned backing");
     }
-    access(at, chunk.bytes, device);
+    access(at, chunk.bytes, device, cpu_access_);
     CK(cudaMemcpy(reinterpret_cast<void*>(at), data() + chunk.offset, chunk.bytes, cudaMemcpyDefault));
   } catch (...) {
     for (size_t i = 0; i < chunk.host_slots(); ++i) {
@@ -399,7 +484,7 @@ void WeightPages::move(std::span<const Change> changes, std::span<WeightPages* c
         ++at;
       const size_t bytes = (at - begin) * granule;
       const auto start = Clock::now();
-      access(first.new_slot.address(), bytes, device);
+      access(first.new_slot.address(), bytes, device, first.new_slot.plane->cpu_access_);
       first.timing->access += elapsed(start);
       for (size_t i = begin; i < at; ++i) host_changes[i].copied = true;
       const auto& slot = first.new_slot;
@@ -473,7 +558,7 @@ void WeightPages::move(std::span<const Change> changes, std::span<WeightPages* c
       const auto at = page.plane->object_ + chunk.offset;
       if (page.mapped) restored &= api.unmap(at, chunk.bytes) == CUDA_SUCCESS;
       if (page.object_unmapped) {
-        const CUmemAccessDesc permissions{{CU_MEM_LOCATION_TYPE_DEVICE, device}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE};
+        const auto mode = permissions(device);
         if (page.to_device) {
           const size_t grain = chunk.host_granule();
           for (size_t i = 0; i < chunk.host_slots(); ++i)
@@ -481,7 +566,8 @@ void WeightPages::move(std::span<const Change> changes, std::span<WeightPages* c
         } else {
           restored &= api.map(at, chunk.bytes, 0, chunk.device, 0) == CUDA_SUCCESS;
         }
-        restored &= api.access(at, chunk.bytes, &permissions, 1) == CUDA_SUCCESS;
+        restored &= api.access(at, chunk.bytes, mode.data(), page.to_device && page.plane->cpu_access_ ? 2 : 1) ==
+                    CUDA_SUCCESS;
       }
       if (page.fresh) restored &= api.release(page.fresh) == CUDA_SUCCESS;
     }
@@ -492,9 +578,9 @@ void WeightPages::move(std::span<const Change> changes, std::span<WeightPages* c
         change.new_slot.handle() = 0;
       }
       const auto& slot = change.old_slot;
-      const CUmemAccessDesc permissions{{CU_MEM_LOCATION_TYPE_DEVICE, device}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE};
+      const auto mode = permissions(device);
       restored &= api.map(slot.address(), granule, 0, slot.handle(), 0) == CUDA_SUCCESS;
-      restored &= api.access(slot.address(), granule, &permissions, 1) == CUDA_SUCCESS;
+      restored &= api.access(slot.address(), granule, mode.data(), slot.plane->cpu_access_ ? 2 : 1) == CUDA_SUCCESS;
       if (restored && change.copied)
         restored &= cudaMemcpy(reinterpret_cast<void*>(slot.address()),
                                slot.plane->data() + slot.chunk->offset + slot.index * granule,

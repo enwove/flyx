@@ -14,6 +14,7 @@
 #include <deque>
 #include <map>
 #include <shared_mutex>
+#include <thread>
 
 namespace flyx::cuda {
 // Every round sees stable projection addresses. At quiescence, equally sized pages can exchange
@@ -103,6 +104,7 @@ public:
                       const std::array<const flyx_tensor_view*, 4>& views, int up,
                       const flyx_tensor_view* up_view, const uint16_t* expert_prior);
   void prepare_load();
+  void set_movable(bool movable) { movable_ = movable; }
   void describe_move_step(int weight, int step);
   void cache_movable_pages(flyx_bmodel* model, size_t pinned_headroom, std::optional<uint64_t> admitted_room);
   std::span<const int> load_order(int weight) const;
@@ -194,6 +196,8 @@ public:
   double measured_host_bytes() const { return measured_host_bytes_; }
   HybridPool* hybrid() { return hybrid_.get(); }
   bool has_hybrid_down() const { return hybrid_down_; }
+  void wait_for_adapt(bool report_move = false);
+  void report_first_decode_routes(int rounds) const;
   // The widest hybrid layer's inputs and gate|up columns (a sequence's mailbox takes them).
   int hybrid_K() const { return hybrid_K_; }
   int hybrid_N() const { return hybrid_N_; }
@@ -278,7 +282,7 @@ private:
     std::vector<double> mix_prompt, mix_prior;
   };
   bool resident(std::pair<int, int> pair, size_t slot) const;
-  bool cpu_readable(const MappedExpertPair& layer, size_t slot, bool whole_pair = false) const;
+  bool cpu_readable(const MappedExpertPair& layer, size_t slot, bool whole_pair = false, int target = -1) const;
   // Every page of the slot's gate|up payload on the device.
   bool device_resident(const MappedExpertPair& layer, size_t slot) const;
   // The CPU's take on the layer for rounds of `rows` rows, measured (mapped_experts.cpp); note: what it measured.
@@ -311,6 +315,7 @@ private:
   // ColdPrompt's swaps: in each layer, the experts in slots whose pages are all on the device for higher scoring ones
   // in slots that are not, the swaps `rows` rows repay; the bytes swapped.
   size_t exchange_experts(double rows);
+  void schedule_paged_adapt(double rows);
   // At a sole request's prompt end: the scores, the mixture of its prompt's routes and the prior (h.heat) by the
   // weight its prompt's length was fitted to (the session's on `stream` where it has fitted one, else this machine's);
   // the distributions kept for the fit.
@@ -368,10 +373,14 @@ private:
   struct ScaleCopy {
     const uint8_t* device = nullptr;
     size_t bytes = 0;
+    uint16_t* address = nullptr;
     std::vector<uint16_t> host;
   };
   std::deque<ScaleCopy> scale_copies_;
   void refresh_scale_copies() noexcept;
+  std::mutex adapt_mu_;
+  std::jthread adapt_thread_;
+  std::atomic<size_t> pending_adapt_bytes_{0};
   int hybrid_K_ = 0, hybrid_N_ = 0;
   bool hybrid_down_ = false;
   int hybrid_kept_ = -1;   // the row classes with the hybrid's kernels at the last placement, for the verbose report

@@ -55,6 +55,10 @@ class WeightPages {
   // for a canonical copy; a resident chunk with a cache needs no D2H transfer.
   void pin(size_t chunk);
   bool has_host(size_t chunk) const;
+  void enable_cpu_access();
+  size_t exchange_slots(size_t a, size_t b, size_t bytes, uint8_t* device_scratch,
+                        uint8_t* host_scratch, cudaStream_t stream, std::atomic<size_t>& pending_host_bytes,
+                        size_t& copied_to_host);
   void map_host_on_read();
   void copy_to(uint8_t* dest, size_t bytes, cudaStream_t stream) const;
   void measure(cudaStream_t stream, WeightPageTiming* to_device, WeightPageTiming* to_host) const;
@@ -69,6 +73,7 @@ class WeightPages {
   std::vector<Chunk> chunks_;
   uintptr_t object_ = 0, host_ = 0;
   size_t bytes_ = 0, granule_ = 0;
+  bool cpu_access_ = false;
 };
 
 }  // namespace flyx::cuda

@@ -2570,8 +2570,6 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
   const DraftQuant hc_dq = resolve_hc_quant(m->opt, tq);
 
   auto offload = plan_offload(d, m->opt, 0, 0, free_pinned_ram_bytes);
-  if (movable_weights && offload.direct && m->opt.expert_hybrid)
-    throw std::invalid_argument("exact movable expert residency requires expert_hybrid=0");
   m->layer_major_model_refusal = offload.layer_major_refusal;
   m->cpu_expert_arithmetic = offload.cold.pairs && cpu_path_moves_tokens(d, m->opt, offload);
   if (m->cpu_expert_arithmetic) say_cpu_path(offload.cpu_why);
@@ -2639,10 +2637,14 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
   if (movable_weights || !streamed.empty() || offload.cold.pairs || offload.direct)
     m->offload = std::make_unique<OffloadRuntime>();
   bool experts_reordered = false;  // mapped experts copied in the order of a profile (expert_load_order)
+  bool preordered = movable_weights && m->opt.expert_hybrid;
 #ifdef _WIN32
-  if (!movable_weights && offload.direct && m->opt.expert_load_order && m->opt.expert_adapt &&
+  preordered |= !movable_weights && m->opt.expert_load_order;
+#endif
+  if (preordered && offload.direct && m->opt.expert_adapt &&
       m->opt.expert_profile != "0") {
     experts_reordered = true;
+    m->offload->mapped_experts().set_movable(movable_weights);
     // Match the binder's target-then-drafter order for the profile fingerprint and page-score ties.
     for (bool draft : {false, true})
       for (int i = 0; i < d.n_blocks; ++i)
@@ -2651,7 +2653,6 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
     m->offload->mapped_experts().prepare_load();
     L.forget_read();  // the routers' fingerprints: their blocks read them again (moe)
   }
-#endif
   std::unique_ptr<WeightLoader> streaming;
   if (movable_weights || !streamed.empty()) {
     auto& ring = m->offload->init_layers(size_t(d.n_blocks), !movable_weights && offload.bounce_layers);

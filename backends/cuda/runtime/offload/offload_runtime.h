@@ -32,6 +32,7 @@ class OffloadRuntime {
   void finish_prompt(cudaStream_t stream, int decode_limit, int context_room = -1);
   // A round is about to be submitted on `stream` (ExpertAddressSpace::start_rounds).
   void start_rounds(cudaStream_t stream);
+  void report_first_decode_routes(int rounds);
   // A request's begin (1) or end (0), or the sole open request's prefill quiescence barrier (2): false where the
   // barrier was not set (another request open, or no mapped residency to move), true otherwise.
   bool request_boundary(int begin, cudaStream_t stream);
