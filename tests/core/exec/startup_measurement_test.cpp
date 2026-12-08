@@ -1270,6 +1270,32 @@ void test_probe_uses_exact_weight_storage_representative() {
         "measured points retain the observed clock");
 }
 
+void test_workspace_shortfall_retains_measured_wide_scope() {
+  exec::ScopesToMeasure scopes;
+  scopes.measure_event_overhead = false;
+  scopes.rows = {8192, 16384};
+  auto& entry = scopes.kernels.emplace_back();
+  entry.scope = {"large_working_set", {}, interfaces::WorkStage::Device::gpu, FLYX_DT_BF16, 1};
+  entry.rows = scopes.rows;
+  entry.point_works = {{8192, 0, 8192.0}, {16384, 0, 16384.0}};
+  auto ops = make_healthy_ops(nullptr, nullptr, nullptr, nullptr);
+  ops.query_width_room = [](int rows) -> std::optional<exec::StartupWidthRoom> {
+    return exec::StartupWidthRoom{rows, uint64_t(rows) * 1024, uint64_t(8192) * 1024};
+  };
+  exec::StartupMeasurementOptions options;
+  options.legal_widths = scopes.rows;
+  options.allow_vram_skip_wide = true;
+  exec::StartupMeasurementReport report;
+  plan::SpeedTable speed;
+  check(exec::run_startup_measurement(scopes, ops, options, &speed, &report),
+        "a workspace shortfall keeps the feasible member of the split kernel scope");
+  const plan::TimeSource time(speed, plan::BatchKind::single);
+  check(report.width_shortfalls.size() == 1 && report.width_shortfalls.front().width == 16384 &&
+            time.stage_ms(entry.scope, 8192, 8192, 0).ok &&
+            !time.stage_ms(entry.scope, 16384, 16384, 0).ok,
+        "preflight records the refused width and only the measured row has a bound");
+}
+
 void test_backend_ladder_ignores_serving_boundary() {
   auto candidates = make_candidates();
   candidates.resize(1);
@@ -1549,6 +1575,7 @@ int main() {
   test_one_stage_one_axis_and_per_model_cache();
   test_non_grid_tail_and_exact_width_shortfall();
   test_probe_uses_exact_weight_storage_representative();
+  test_workspace_shortfall_retains_measured_wide_scope();
   test_backend_ladder_ignores_serving_boundary();
   test_serving_row_buffer_ladder_reaches_below_512_rows();
   test_residency_ladder_reaches_the_largest_feasible_split();

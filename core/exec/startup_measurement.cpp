@@ -3052,14 +3052,18 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
     for (const auto& entry : scopes.kernels) {
       const auto& raw_rows = entry.rows.empty() ? scopes.rows : entry.rows;
       std::vector<int> active_rows;
+      bool width_room_skip = false;
       for (int r : raw_rows) {
-        if (r <= row_cap && !width_skipped(r)) active_rows.push_back(r);
+        if (r > row_cap) continue;
+        if (width_skipped(r)) width_room_skip = true;
+        else active_rows.push_back(r);
       }
       if (active_rows.empty()) continue;
       const auto& active_ctxs =
           entry.depends_on_context ? (entry.context_points.empty() ? scopes.context_points : entry.context_points)
                                    : std::vector<int>{0};
-      if (!entry.depends_on_context && active_rows.size() < 2) {
+      const bool allowed_width_skip = opts.allow_vram_skip_wide && width_room_skip;
+      if (!entry.depends_on_context && active_rows.size() < 2 && !allowed_width_skip) {
         report->ok = false;
         const std::string lbl = format_kernel_scope(entry.scope);
         report->missing_scopes.push_back(lbl + " (<2 points)");
@@ -3124,7 +3128,7 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
       // Wide rows the VRAM could not hold (listed in scopes_skipped_for_vram) leave a series fewer than two points:
       // it prices the widths it did measure and nothing beyond them, and the widths it lacks stay unmeasured. That is
       // not a refusal of the whole startup (the narrow widths, the default run, need none of them).
-      if (vram_skipped_rows > 0 && verified_rows < 2) continue;
+      if ((allowed_width_skip || vram_skipped_rows > 0) && verified_rows < 2) continue;
       if (opts.allow_vram_skip_wide && !entry.depends_on_context && verified_rows < 2) {
         report->ok = false;
         const std::string lbl = format_kernel_scope(entry.scope);
