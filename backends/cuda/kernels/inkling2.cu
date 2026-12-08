@@ -623,18 +623,6 @@ __global__ void __launch_bounds__(128)
   bf16* sf = sg + kLcCols * ld;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   const int m0 = blockIdx.y * kLcRows, n0 = blockIdx.x * kLcCols;
-  // The thread's cur and msg values first: their way from memory overlaps the up projection.
-  float2 cv[8][2], mv[8][2];
-#pragma unroll
-  for (int ni = 0; ni < 8; ++ni)
-#pragma unroll
-    for (int h = 0; h < 2; ++h) {
-      const int r = m0 + warp * 16 + g + 8 * h, c = n0 + ni * 8 + 2 * t;
-      if (r >= rows || c >= H) continue;
-      const size_t at = size_t(r) * H + c;
-      cv[ni][h] = *reinterpret_cast<const float2*>(cur + at);
-      mv[ni][h] = *reinterpret_cast<const float2*>(msg + at);
-    }
   for (int i = tid; i < kLcRows * rank / 2; i += 128) {  // the gate rows in bf16 (rows past the pass: zeros)
     const int r = i / (rank / 2), c = 2 * (i % (rank / 2));
     float2 v = make_float2(0.f, 0.f);
@@ -675,10 +663,11 @@ __global__ void __launch_bounds__(128)
     for (int h = 0; h < 2; ++h) {
       const int r = m0 + warp * 16 + g + 8 * h, c = n0 + ni * 8 + 2 * t;
       if (r >= rows || c >= H) continue;
-      const float2 x = cv[ni][h], m = mv[ni][h];
-      const float v0 = __fmaf_rn(tanhf(ag[ni][2 * h]), m.x, __fmaf_rn(-tanhf(af[ni][2 * h]), x.x, x.x));
-      const float v1 = __fmaf_rn(tanhf(ag[ni][2 * h + 1]), m.y, __fmaf_rn(-tanhf(af[ni][2 * h + 1]), x.y, x.y));
-      *reinterpret_cast<float2*>(out + size_t(r) * H + c) = make_float2(v0, v1);
+      const size_t at = size_t(r) * H + c;
+      const float2 cv = *reinterpret_cast<const float2*>(cur + at), mv = *reinterpret_cast<const float2*>(msg + at);
+      const float v0 = __fmaf_rn(tanhf(ag[ni][2 * h]), mv.x, __fmaf_rn(-tanhf(af[ni][2 * h]), cv.x, cv.x));
+      const float v1 = __fmaf_rn(tanhf(ag[ni][2 * h + 1]), mv.y, __fmaf_rn(-tanhf(af[ni][2 * h + 1]), cv.y, cv.y));
+      *reinterpret_cast<float2*>(out + at) = make_float2(v0, v1);
     }
 }
 
