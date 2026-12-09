@@ -610,20 +610,10 @@ bool rel_round_target(const flyx_plan* p) {
 // the prefill buffers, no row past the switch to a low-bit copy).
 bool rel_shares(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens, int n) {
   if (!seqs[0]->m->batch->seq_dev) return false;
-  int rows = 0;
-  for (int i = 0; i < n; ++i) {
-    const flyx_plan* p = plans[i];
-    const flyx_seq* s = seqs[i];
-    if (!gens[i] || p->phase != FLYX_PHASE_ROUND || p->tree || p->adaptive() || relaxed(gens[i])) return false;
-    if (i == 0 ? !rel_round_target(p) : !same_target(plans[0], p)) return false;
-    if (s->strata_phase(p->width + 1) != kStrataNone || !s->page_layers.empty() || s->uses_shared_prefill())
-      return false;
-    for (const KvBuf& kb : s->kv)
-      if (kb.vk || kb.pageable || kb.qsa_host()) return false;
-    if (p->width + 1 > FLYX_MAX_ROWS) return false;
-    rows += p->width + 1;
-  }
-  return rows <= seqs[0]->m->batch->seq_rows;
+  for (int i = 0; i < n; ++i)
+    if (plans[i]->width + 1 > FLYX_MAX_ROWS) return false;
+  const int rows = shared_round_rows(plans, seqs, gens, n, rel_round_target);
+  return rows >= 0 && rows <= seqs[0]->m->batch->seq_rows;
 }
 
 }  // namespace

@@ -240,6 +240,14 @@ extern const SharedStack kHcStack;
 // A model's stack of a shared round: the one of its AttnRes bank, else the one of its hyper-connection streams;
 // null for a model with neither, whose rounds are run_batch's own row-by-row blocks from end to end.
 const SharedStack* shared_stack(const flyx_bmodel* m);
+// What every stack holds a shared round's sequences to (SharedStack::shares), and their rows together: each with
+// its request, a round's plan with a chain of a fixed width under the plain acceptance rule (no tree, adaptive or
+// relaxed round), the first one's target one the stack's shared round runs (target) and the others' the same nodes,
+// its attention reading its K/V on the device and exactly this round (no cache in tiers, in pageable memory or
+// behind a QSA cache in host memory, no pool shared with the prefill buffers, no row past the switch to a low-bit
+// copy).  -1 where one is not; else the rounds' rows in all, for the stack to hold to what its round takes.
+int shared_round_rows(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens, int n,
+                      bool (*target)(const flyx_plan* p));
 // Whether these sequences' rounds run as one: the model's stack says (SharedStack::shares); without a stack,
 // run_batch's own blocks take any rounds launch_batch validates.
 bool shares_round(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens, int n);

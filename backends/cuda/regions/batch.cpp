@@ -617,6 +617,23 @@ const SharedStack* shared_stack(const flyx_bmodel* m) {
   return nullptr;
 }
 
+int shared_round_rows(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens, int n,
+                      bool (*target)(const flyx_plan* p)) {
+  int rows = 0;
+  for (int i = 0; i < n; ++i) {
+    const flyx_plan* p = plans[i];
+    const flyx_seq* s = seqs[i];
+    if (!gens[i] || p->phase != FLYX_PHASE_ROUND || p->tree || p->adaptive() || relaxed(gens[i])) return -1;
+    if (i == 0 ? !target(p) : !same_target(plans[0], p)) return -1;
+    if (s->strata_phase(p->width + 1) != kStrataNone || !s->page_layers.empty() || s->uses_shared_prefill())
+      return -1;
+    for (const KvBuf& kb : s->kv)
+      if (kb.vk || kb.pageable || kb.qsa_host()) return -1;
+    rows += p->width + 1;
+  }
+  return rows;
+}
+
 bool shares_round(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens, int n) {
   const SharedStack* stack = shared_stack(seqs[0]->m);
   return !stack || stack->shares(plans, seqs, gens, n);
