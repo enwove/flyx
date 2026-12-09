@@ -2173,6 +2173,135 @@ void test_expert_range_and_disjoint_pin_peak() {
   EXPECT(rt.device_pool().peak_lent_bytes() == 4 * g);
 }
 
+// Streaming arena Case A5: mixed resident + streamed expert groups (fixed VA + arena offsets side-by-side in a
+// device base-pointer table), plus prefill -> decode publish retiring the prefill streaming arena so decode pins
+// reuse its handles without a VRAM spike.
+void test_stream_arena_mixed_resident_streamed_and_decode_retire() {
+  PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
+  const size_t g = rt.device_pool().granule();
+
+  using namespace flyx::interfaces;
+  ResourceManifest m;
+  auto add = [&](const char* name, ObjectKind kind, int owner_idx, int part, uint32_t e0, uint32_t ec) {
+    ResourceObject o;
+    o.name = name;
+    o.kind = kind;
+    o.owner = {kind == ObjectKind::embed_weights || kind == ObjectKind::head_weights ? OwnerKind::model
+                                                                                     : OwnerKind::layer,
+               owner_idx};
+    o.part = part;
+    o.expert_first = e0;
+    o.expert_count = ec;
+    o.bytes = g;
+    return m.add_object(std::move(o));
+  };
+  const int emb = add("embed", ObjectKind::embed_weights, 0, 0, 0, 0);
+  const int d0 = add("L0_dense", ObjectKind::dense_weights, 0, 0, 0, 0);
+  const int eg0 = add("L0_eg0", ObjectKind::expert_group, 0, 0, 0, 8);
+  const int eg1 = add("L0_eg1", ObjectKind::expert_group, 0, 1, 8, 8);
+  const int head = add("head", ObjectKind::head_weights, 0, 0, 0, 0);
+
+  ResourceStep s_emb, s_l0, s_head;
+  s_emb.kind = StepKind::embed;
+  s_emb.name = "embed";
+  s_emb.uses.push_back({emb, 0, g, Access::read, 0, 0, 0, 0});
+  s_l0.kind = StepKind::layer;
+  s_l0.name = "L0";
+  s_l0.visit = 0;
+  s_l0.physical_layer = 0;
+  s_l0.uses.push_back({d0, 0, g, Access::read, 0, 0, 0, 0});
+  s_l0.uses.push_back({eg0, 0, g, Access::read, 0, 0, 0, 0});
+  s_l0.uses.push_back({eg1, 0, g, Access::read, 0, 0, 0, 0});
+  s_head.kind = StepKind::head;
+  s_head.name = "head";
+  s_head.uses.push_back({head, 0, g, Access::read, 0, 0, 0, 0});
+  m.steps = {s_emb, s_l0, s_head};
+  m.visits = 1;
+
+  // Prefill: eg0 resident (fixed VA), while embed, d0, eg1, head stream through the streaming arena.
+  flyx::plan::WalkPlan wp_pre = flyx::plan::floor_plan(m);
+  wp_pre.keep[size_t(eg0)] = flyx::plan::Keep::resident;
+  const auto wr_pre = flyx::plan::walk(m, wp_pre);
+  EXPECT(wr_pre.valid);
+  ManifestRequest req_pre;
+  req_pre.phase = ManifestPhase::prefill;
+  req_pre.rows = 8;
+  req_pre.pass_rows = 8;
+  const auto flat_pre = flyx::plan::flatten_resource_plan(m, wr_pre, req_pre, 0, nullptr, &wp_pre);
+  rt.load_plan(flat_pre.c_plan());
+  const size_t arena_pre = rt.stream_arena_mapped_bytes();
+  EXPECT(arena_pre > 0);
+
+  uint32_t* hbuf[5] = {};
+  for (int i = 0; i < 5; ++i) {
+    CK(cudaHostAlloc(reinterpret_cast<void**>(&hbuf[i]), g, cudaHostAllocDefault));
+    for (size_t w = 0; w < g / 4; ++w) hbuf[i][w] = uint32_t(0xA0000000u + (i << 20)) + uint32_t(w);
+    const int tid = rt.find_object_by_key(flat_pre.objects[size_t(i)].key);
+    rt.objects().bind_external_host(tid, reinterpret_cast<uint8_t*>(hbuf[i]), true, g);
+  }
+  const int tid_eg0 = rt.find_object_by_key(flat_pre.objects[size_t(eg0)].key);
+  const int tid_eg1 = rt.find_object_by_key(flat_pre.objects[size_t(eg1)].key);
+  const int tid_d0 = rt.find_object_by_key(flat_pre.objects[size_t(d0)].key);
+  CudaStream compute;
+  compute.create();
+  rt.load_resident_contents(tid_eg0, reinterpret_cast<uint8_t*>(hbuf[eg0]), g, compute);
+  CK(cudaStreamSynchronize(compute));
+
+  // Simulate device expert base pointer table updated asynchronously at step L0.
+  const uint8_t** dev_bases = nullptr;
+  CK(cudaMalloc(reinterpret_cast<void**>(&dev_bases), 2 * sizeof(const uint8_t*)));
+  const uint8_t** host_bases = nullptr;
+  CK(cudaHostAlloc(reinterpret_cast<void**>(&host_bases), 2 * sizeof(const uint8_t*), cudaHostAllocDefault));
+
+  rt.executor().reset_stats();
+  rt.executor().start_pass(rt.lists(), compute);
+  rt.executor().begin_step(0);
+  rt.executor().end_step(0);
+
+  rt.executor().begin_step(1);  // L0: eg0 on fixed VA, eg1 and d0 in streaming arena.
+  const uint8_t* p_eg0 = rt.objects().current_device_ptr(tid_eg0);
+  const uint8_t* p_eg1 = rt.objects().current_device_ptr(tid_eg1);
+  const uint8_t* p_d0 = rt.objects().current_device_ptr(tid_d0);
+  EXPECT(p_eg0 == rt.objects().get(tid_eg0).fixed_device_ptr());
+  EXPECT(p_eg1 >= rt.objects().stream_arena_ptr() && p_eg1 < rt.objects().stream_arena_ptr() + arena_pre);
+  EXPECT(p_d0 >= rt.objects().stream_arena_ptr() && p_d0 < rt.objects().stream_arena_ptr() + arena_pre);
+  host_bases[0] = p_eg0;
+  host_bases[1] = p_eg1;
+  CK(cudaMemcpyAsync(dev_bases, host_bases, 2 * sizeof(const uint8_t*), cudaMemcpyHostToDevice, compute));
+  const uint8_t* readback_bases[2] = {};
+  CK(cudaMemcpyAsync(readback_bases, dev_bases, 2 * sizeof(const uint8_t*), cudaMemcpyDeviceToHost, compute));
+  uint32_t w0 = 0, w1 = 0, wd = 0;
+  CK(cudaMemcpyAsync(&w0, p_eg0, 4, cudaMemcpyDeviceToHost, compute));
+  CK(cudaMemcpyAsync(&w1, p_eg1, 4, cudaMemcpyDeviceToHost, compute));
+  CK(cudaMemcpyAsync(&wd, p_d0, 4, cudaMemcpyDeviceToHost, compute));
+  CK(cudaStreamSynchronize(compute));
+  EXPECT(readback_bases[0] == p_eg0 && readback_bases[1] == p_eg1);
+  EXPECT(w0 == 0xA0200000u && w1 == 0xA0300000u && wd == 0xA0100000u);
+  rt.executor().end_step(1);
+
+  rt.executor().begin_step(2);
+  rt.executor().end_step(2);
+  rt.executor().finish_pass();
+  EXPECT(rt.executor().stats().vmm.map_calls == 0 && rt.executor().stats().vmm.unmap_calls == 0);
+
+  // Transition to decode (phase 1): all 5 objects resident -> prefill streaming arena retires before new pins.
+  flyx::plan::WalkPlan wp_dec = flyx::plan::floor_plan(m);
+  for (size_t i = 0; i < m.objects.size(); ++i) wp_dec.keep[i] = flyx::plan::Keep::resident;
+  const auto wr_dec = flyx::plan::walk(m, wp_dec);
+  EXPECT(wr_dec.valid);
+  ManifestRequest req_dec;
+  req_dec.phase = ManifestPhase::decode;
+  req_dec.rows = 1;
+  const auto flat_dec = flyx::plan::flatten_resource_plan(m, wr_dec, req_dec, 0, nullptr, &wp_dec);
+  rt.load_plan(flat_dec.c_plan());
+  EXPECT(rt.stream_arena_mapped_bytes() == 0);
+  EXPECT(rt.objects().total_mapped_device_bytes() == 5 * g);
+
+  CK(cudaFreeHost(host_bases));
+  CK(cudaFree(dev_bases));
+  for (int i = 0; i < 5; ++i) CK(cudaFreeHost(hbuf[i]));
+}
+
 }  // namespace
 
 int main() {
@@ -2211,6 +2340,7 @@ int main() {
   test_stream_arena_looped_offset_reuse_and_wb_hazard();
   test_decode_plan_streamed_refused();
   test_expert_range_and_disjoint_pin_peak();
+  test_stream_arena_mixed_resident_streamed_and_decode_retire();
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);
     return 1;

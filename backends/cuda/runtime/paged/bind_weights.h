@@ -6,6 +6,8 @@
 
 #include "flyx/backend_abi.h"
 
+#include <cuda_runtime.h>
+
 #include <vector>
 
 struct flyx_bmodel;
@@ -40,5 +42,14 @@ std::vector<flyx_layer_residency> read_paged_weight_residency(const flyx_bmodel*
 
 // Called when PagedRuntime::load_plan(nullptr) drops all resident pins.
 void on_paged_plan_cleared(flyx_bmodel* m);
+
+// Refresh streamed weight pointers (expert_group dev_bases + paged_groups, dense_weights, embed_weights,
+// head_weights) from ObjectTable for the active step on compute stream `st`. Called from PagedPassScope::begin_step
+// after StepExecutor::begin_step has bound the step's streaming-arena offsets and ordered `st` after pull_done_.
+void rebind_step_weight_pointers(flyx_bmodel* m, int step_kind, int physical_layer, cudaStream_t st);
+
+// Restore every weight block pointer and expert dev_bases table to its plan-publish fixed-VA / host_read baseline
+// on stream `st` when a prefill pass finishes.
+void restore_fixed_weight_pointers(flyx_bmodel* m, cudaStream_t st);
 
 }  // namespace flyx::cuda::paged

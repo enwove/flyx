@@ -93,6 +93,7 @@ PagedPassScope::~PagedPassScope() {
         }
       }
       if (seq_) restore_fixed_kv_pointers(m_, seq_);
+      if (has_paged_weights(m_)) restore_fixed_weight_pointers(m_, st_);
       if (release_on_exit_ && !has_paged_weights(m_) && m_->paged->device_pool().lent_bytes() == 0) {
         m_->paged->device_pool().trim(0, &direct_vmm_);
       }
@@ -129,6 +130,12 @@ PagedPassScope::~PagedPassScope() {
   } catch (...) {
     if (plan_active_ && m_->paged) m_->paged->executor().abort_pass();
     if (plan_active_ && seq_) restore_fixed_kv_pointers(m_, seq_);
+    if (plan_active_ && has_paged_weights(m_)) {
+      try {
+        restore_fixed_weight_pointers(m_, st_);
+      } catch (...) {
+      }
+    }
   }
 }
 
@@ -164,10 +171,15 @@ uint8_t* PagedPassScope::begin_step(int kind, int visit, int slice, size_t min_w
         m_->paged->objects().map_device(ws_id, min_ws_bytes, &direct_vmm_);
       }
       refresh_ws_base(prev_mapped);
-      // Refresh this visit's paged K/V and ShortConv pointers on the sequence from ObjectTable so kernels read
-      // the active streaming-arena addresses (or fixed VA when resident).
+      // Refresh this step's paged K/V, ShortConv, and streamed weight pointers (expert_group dev_bases +
+      // paged_groups, dense_weights, embed_weights, head_weights) from ObjectTable so kernels read the
+      // active streaming-arena addresses (or fixed VA when resident).
       if (seq_ && kind == FLYX_RES_STEP_LAYER && visit >= 0) {
         rebind_step_kv_pointers(m_, seq_, visit);
+      }
+      if (has_paged_weights(m_)) {
+        const int phys = steps[step_idx].physical_layer >= 0 ? steps[step_idx].physical_layer : visit;
+        rebind_step_weight_pointers(m_, kind, phys, st_);
       }
       // A recurrent_state range the walk allocated (no host copy precedes it) starts as the zero state
       // the old arena allocation was memset to: the first ShortConv rows read that history. Zeroing is

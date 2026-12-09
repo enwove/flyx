@@ -183,6 +183,7 @@ struct DenseObject {
   std::vector<LayerRing::PagedFixup> fixups;
   HostSlab host;
   size_t packed_bytes = 0;
+  uint8_t* baseline_base = nullptr;  // fixed-VA / host_read baseline set by bind_paged_weights
   uint8_t* last_bound_base = nullptr;
   bool currently_resident = false;
 };
@@ -205,9 +206,15 @@ struct ExpertLayer {
   int group_experts = 0;
   ExpertAddressSpace::PagedGroupLayout layout;
   std::vector<ExpertGroupEntry> groups;
+  static constexpr int kDevBasesSlots = 8;  // pinned host ring for zero-stall async dev_bases updates on compute stream
   const uint8_t** dev_bases = nullptr;   // device [n_groups]
   const uint8_t** dev_hosts = nullptr;   // device [n_groups]
   uint8_t* dev_resident = nullptr;       // device [n_experts]
+  const uint8_t** host_bases_ring = nullptr;       // cudaHostAlloc [kDevBasesSlots * n_groups]
+  cudaEvent_t base_slot_done[kDevBasesSlots] = {}; // compute-stream completion fence per ring slot
+  uint8_t base_slot_pending[kDevBasesSlots] = {};
+  int next_base_slot = 0;
+  std::vector<const uint8_t*> baseline_bases;  // fixed-VA / host_read baseline set by bind_paged_weights
   std::vector<const uint8_t*> last_bases;
   std::vector<uint8_t> last_resident;
   int resident_experts = 0;
@@ -226,10 +233,22 @@ struct ExpertLayer {
         dev_bases(std::exchange(o.dev_bases, nullptr)),
         dev_hosts(std::exchange(o.dev_hosts, nullptr)),
         dev_resident(std::exchange(o.dev_resident, nullptr)),
+        host_bases_ring(std::exchange(o.host_bases_ring, nullptr)),
+        next_base_slot(std::exchange(o.next_base_slot, 0)),
+        baseline_bases(std::move(o.baseline_bases)),
         last_bases(std::move(o.last_bases)),
         last_resident(std::move(o.last_resident)),
-        resident_experts(o.resident_experts) {}
+        resident_experts(o.resident_experts) {
+    for (int s = 0; s < kDevBasesSlots; ++s) {
+      base_slot_done[s] = std::exchange(o.base_slot_done[s], nullptr);
+      base_slot_pending[s] = std::exchange(o.base_slot_pending[s], 0);
+    }
+  }
   ~ExpertLayer() {
+    for (int s = 0; s < kDevBasesSlots; ++s) {
+      if (base_slot_done[s]) cudaEventDestroy(base_slot_done[s]);
+    }
+    if (host_bases_ring) cudaFreeHost(host_bases_ring);
     if (dev_bases) cudaFree(dev_bases);
     if (dev_hosts) cudaFree(dev_hosts);
     if (dev_resident) cudaFree(dev_resident);
@@ -264,6 +283,10 @@ struct PagedWeightsState {
   std::vector<DenseObject> dense_objs;
   std::vector<ExpertLayer> expert_layers;
   std::unordered_map<int, size_t> block_to_dense;     // block index -> dense_objs index
+  std::unordered_map<int, size_t> phys_to_dense;      // physical layer -> dense_objs index
+  std::unordered_map<int, size_t> phys_to_expert;     // physical layer -> expert_layers index
+  int embed_obj_idx = -1;
+  int head_obj_idx = -1;
   std::unordered_map<int, size_t> resident_populated; // table id -> logical_bytes already populated in VRAM (M4)
 
   ~PagedWeightsState() {
@@ -423,6 +446,9 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
 
     const size_t idx = st.dense_objs.size();
     for (int blk : obj.blocks) st.block_to_dense[blk] = idx;
+    if (kind == ObjectClass::embed_weights) st.embed_obj_idx = int(idx);
+    else if (kind == ObjectClass::head_weights) st.head_obj_idx = int(idx);
+    else if (kind == ObjectClass::dense_weights && phys_layer >= 0) st.phys_to_dense[phys_layer] = idx;
     st.dense_objs.push_back(std::move(obj));
   };
 
@@ -555,6 +581,13 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
       CK(cudaMalloc(reinterpret_cast<void**>(&pe.el.dev_bases), size_t(n_groups) * sizeof(const uint8_t*)));
       CK(cudaMalloc(reinterpret_cast<void**>(&pe.el.dev_hosts), size_t(n_groups) * sizeof(const uint8_t*)));
       CK(cudaMalloc(reinterpret_cast<void**>(&pe.el.dev_resident), size_t(pe.el.n_experts) * sizeof(uint8_t)));
+      CK(cudaHostAlloc(reinterpret_cast<void**>(&pe.el.host_bases_ring),
+                       size_t(ExpertLayer::kDevBasesSlots) * size_t(n_groups) * sizeof(const uint8_t*),
+                       cudaHostAllocDefault));
+      for (int s = 0; s < ExpertLayer::kDevBasesSlots; ++s) {
+        CK(cudaEventCreateWithFlags(&pe.el.base_slot_done[s], cudaEventDisableTiming));
+        pe.el.base_slot_pending[s] = 0;
+      }
       std::vector<const uint8_t*> host_ptrs(static_cast<size_t>(n_groups), nullptr);
       for (int gi = 0; gi < n_groups; ++gi) host_ptrs[size_t(gi)] = pe.el.groups[size_t(gi)].host.ptr();
       CK(cudaMemcpyAsync(pe.el.dev_hosts, host_ptrs.data(), size_t(n_groups) * sizeof(const uint8_t*),
@@ -582,6 +615,7 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
         moe.paged_gather_multi = pe.el.layout.gather_multi;
         moe.paged_groups.resize(size_t(n_groups));
       }
+      st.phys_to_expert[pe.el.physical_layer] = st.expert_layers.size();
       st.expert_layers.push_back(std::move(pe.el));
     };
 
@@ -719,19 +753,22 @@ void bind_paged_weights(flyx_bmodel* m) {
     return true;
   };
 
-  // 1. Populate resident dense/embed/head objects and rebind their block pointers.
+  // 1. Populate resident dense/embed/head objects and rebind their block pointers to fixed-VA / host_read baselines.
+  //    Streamed objects stay on their fixed-VA placeholder here and are rebound to streaming-arena addresses at each
+  //    prefill step by rebind_step_weight_pointers().
   for (auto& obj : st.dense_objs) {
     const auto& rec = tbl.get(obj.tid);
     const bool resident = populate_if_resident(obj.tid, obj.host);
     const bool streamed = !resident && streamed_tids.count(obj.tid) != 0;
     uint8_t* target_base = nullptr;
     if (resident || streamed) {
-      target_base = rec.device_ptr();
+      target_base = rec.fixed_device_ptr();
     } else {
       // host_read (or phase-2 reservation before decode plan): point at GPU-accessible host slab if available.
-      target_base = obj.host.gpu_accessible ? rec.host_ptr() : rec.device_ptr();
+      target_base = obj.host.gpu_accessible ? rec.host_ptr() : rec.fixed_device_ptr();
     }
     obj.currently_resident = resident;
+    obj.baseline_base = target_base;
     if (target_base != obj.last_bound_base) {
       for (const auto& fix : obj.fixups) fix.set(target_base + fix.offset);
       obj.last_bound_base = target_base;
@@ -755,13 +792,13 @@ void bind_paged_weights(flyx_bmodel* m) {
       const bool host_read = !resident && !streamed;
       uint8_t* base = nullptr;
       if (resident || streamed) {
-        base = rec.device_ptr();
+        base = rec.fixed_device_ptr();
       } else {
         if (!ge.host.gpu_accessible && !lists.steps.empty()) {
           throw std::logic_error("paged bind_weights: host_read expert_group " + rec.name +
                                  " is not in GPU-accessible pinned memory");
         }
-        base = ge.host.gpu_accessible ? rec.host_ptr() : rec.device_ptr();
+        base = ge.host.gpu_accessible ? rec.host_ptr() : rec.fixed_device_ptr();
       }
       cur_bases[size_t(gi)] = base;
 
@@ -789,6 +826,7 @@ void bind_paged_weights(flyx_bmodel* m) {
     }
 
     el.resident_experts = res_experts;
+    el.baseline_bases = cur_bases;
     for (int blk : el.moe_blocks) {
       auto& moe = std::get<MoeBlock>(m->blocks[size_t(blk)]);
       moe.paged_groups = new_groups;
@@ -879,8 +917,8 @@ bool plan_changes_paged_weights(const flyx_bmodel* m, const flyx_resource_plan* 
     if (will_res != obj.currently_resident) return true;
     if (will_res && it->second != rec.logical_bytes) return true;
     const bool will_stream = !will_res && next_streamed.count(obj.tid) != 0;
-    uint8_t* will_base = (will_res || will_stream) ? rec.device_ptr()
-                                                   : (obj.host.gpu_accessible ? rec.host_ptr() : rec.device_ptr());
+    uint8_t* will_base = (will_res || will_stream) ? rec.fixed_device_ptr()
+                                                   : (obj.host.gpu_accessible ? rec.host_ptr() : rec.fixed_device_ptr());
     if (will_base != obj.last_bound_base) return true;
   }
   for (const auto& el : st.expert_layers) {
@@ -895,8 +933,9 @@ bool plan_changes_paged_weights(const flyx_bmodel* m, const flyx_resource_plan* 
       if (will_res != was_res) return true;
       if (will_res && it->second != rec.logical_bytes) return true;
       const bool will_stream = !will_res && next_streamed.count(ge.tid) != 0;
-      uint8_t* will_base = (will_res || will_stream) ? rec.device_ptr()
-                                                     : (ge.host.gpu_accessible ? rec.host_ptr() : rec.device_ptr());
+      uint8_t* will_base = (will_res || will_stream)
+                               ? rec.fixed_device_ptr()
+                               : (ge.host.gpu_accessible ? rec.host_ptr() : rec.fixed_device_ptr());
       if (will_base != el.last_bases[size_t(gi)]) return true;
     }
   }
@@ -906,6 +945,14 @@ bool plan_changes_paged_weights(const flyx_bmodel* m, const flyx_resource_plan* 
 void drain_paged_weight_streams(flyx_bmodel* m) {
   if (!m || !m->paged_weights) return;
   if (m->paged_weights->copy_stream) CK(cudaStreamSynchronize(m->paged_weights->copy_stream));
+  for (auto& el : m->paged_weights->expert_layers) {
+    for (int s = 0; s < ExpertLayer::kDevBasesSlots; ++s) {
+      if (el.base_slot_pending[s]) {
+        CK(cudaEventSynchronize(el.base_slot_done[s]));
+        el.base_slot_pending[s] = 0;
+      }
+    }
+  }
 }
 
 int is_paged_expert_gpu_host_accessible(const flyx_bmodel* m, const MoeBlock* moe, int expert) {
@@ -963,6 +1010,133 @@ std::vector<flyx_layer_residency> read_paged_weight_residency(const flyx_bmodel*
 void on_paged_plan_cleared(flyx_bmodel* m) {
   if (!m || !m->paged_weights) return;
   m->paged_weights->resident_populated.clear();
+}
+
+namespace {
+
+// Upload a new expert-group base pointer table into el.dev_bases asynchronously on `stream` using the per-layer
+// pinned host ring, keeping stream-ordered writes after prior kernels on `stream` and ahead of this step's kernels
+// without host stalls or cross-loop races on the host staging buffer.
+void upload_expert_bases_async(ExpertLayer& el, const std::vector<const uint8_t*>& bases, cudaStream_t stream) {
+  const int n_groups = int(el.groups.size());
+  if (n_groups <= 0 || !el.dev_bases || !el.host_bases_ring) return;
+  const int slot = el.next_base_slot;
+  el.next_base_slot = (slot + 1) % ExpertLayer::kDevBasesSlots;
+  if (el.base_slot_pending[slot]) {
+    CK(cudaEventSynchronize(el.base_slot_done[slot]));
+    el.base_slot_pending[slot] = 0;
+  }
+  const uint8_t** slot_ptr = el.host_bases_ring + size_t(slot) * size_t(n_groups);
+  const size_t bytes = size_t(n_groups) * sizeof(const uint8_t*);
+  std::memcpy(slot_ptr, bases.data(), bytes);
+  CK(cudaMemcpyAsync(el.dev_bases, slot_ptr, bytes, cudaMemcpyHostToDevice, stream));
+  CK(cudaEventRecord(el.base_slot_done[slot], stream));
+  el.base_slot_pending[slot] = 1;
+}
+
+void apply_expert_bases(flyx_bmodel* m, ExpertLayer& el, const std::vector<const uint8_t*>& bases,
+                        cudaStream_t stream) {
+  const int n_groups = int(el.groups.size());
+  for (int blk : el.moe_blocks) {
+    auto& moe = std::get<MoeBlock>(m->blocks[size_t(blk)]);
+    for (int gi = 0; gi < n_groups && gi < int(moe.paged_groups.size()); ++gi) {
+      const auto& ge = el.groups[size_t(gi)];
+      auto& pg = moe.paged_groups[size_t(gi)];
+      uint8_t* base = const_cast<uint8_t*>(bases[size_t(gi)]);
+      pg.gate_up = ge.layout.gu_template;
+      pg.down = ge.layout.dn_template;
+      pg.gate_up.n_experts = ge.count;
+      pg.down.n_experts = ge.count;
+      if (pg.gate_up.blk.data) pg.gate_up.blk.rows = ge.count * pg.gate_up.N;
+      if (pg.down.blk.data) pg.down.blk.rows = ge.count * pg.down.N;
+      bind_expert_mat(pg.gate_up, base, ge.layout.gu_data_off, ge.layout.gu_scales_off, ge.layout.gu_rs_off,
+                      ge.layout.has_rs);
+      bind_expert_mat(pg.down, base, ge.layout.dn_data_off, ge.layout.dn_scales_off, ge.layout.dn_rs_off,
+                      ge.layout.has_rs);
+    }
+    if (!moe.paged_groups.empty()) {
+      const auto& g0 = moe.paged_groups[0];
+      moe.gate_up = g0.gate_up;
+      moe.gate_up.n_experts = el.n_experts;
+      if (moe.gate_up.blk.data) moe.gate_up.blk.rows = el.n_experts * moe.gate_up.N;
+      moe.down = g0.down;
+      moe.down.n_experts = el.n_experts;
+      if (moe.down.blk.data) moe.down.blk.rows = el.n_experts * moe.down.N;
+    }
+  }
+  upload_expert_bases_async(el, bases, stream);
+  el.last_bases = bases;
+}
+
+uint8_t* resolve_step_weight_base(const PagedRuntime& rt, const ObjectTable& tbl, int tid, size_t packed_bytes,
+                                  const HostSlab& host) {
+  const auto& rec = tbl.get(tid);
+  if (rec.is_arena_bound()) {
+    return tbl.current_device_ptr(tid, 0, packed_bytes);
+  }
+  if (is_object_resident(rt, tid) || rec.mapped_bytes > 0) {
+    return rec.fixed_device_ptr();
+  }
+  return host.gpu_accessible ? rec.host_ptr() : rec.fixed_device_ptr();
+}
+
+void rebind_dense_obj(DenseObject& obj, const PagedRuntime& rt, const ObjectTable& tbl) {
+  uint8_t* target = resolve_step_weight_base(rt, tbl, obj.tid, obj.packed_bytes, obj.host);
+  if (target != obj.last_bound_base) {
+    for (const auto& fix : obj.fixups) fix.set(target + fix.offset);
+    obj.last_bound_base = target;
+  }
+}
+
+}  // namespace
+
+void rebind_step_weight_pointers(flyx_bmodel* m, int step_kind, int physical_layer, cudaStream_t st) {
+  if (!has_paged_weights(m) || !m->paged) return;
+  const PagedRuntime& rt = *m->paged;
+  const ObjectTable& tbl = rt.objects();
+  PagedWeightsState& wst = *m->paged_weights;
+
+  if (step_kind == FLYX_RES_STEP_EMBED) {
+    if (wst.embed_obj_idx >= 0) rebind_dense_obj(wst.dense_objs[size_t(wst.embed_obj_idx)], rt, tbl);
+    return;
+  }
+  if (step_kind == FLYX_RES_STEP_HEAD) {
+    if (wst.head_obj_idx >= 0) rebind_dense_obj(wst.dense_objs[size_t(wst.head_obj_idx)], rt, tbl);
+    return;
+  }
+  if (step_kind != FLYX_RES_STEP_LAYER || physical_layer < 0) return;
+
+  if (auto dit = wst.phys_to_dense.find(physical_layer); dit != wst.phys_to_dense.end()) {
+    rebind_dense_obj(wst.dense_objs[dit->second], rt, tbl);
+  }
+  if (auto eit = wst.phys_to_expert.find(physical_layer); eit != wst.phys_to_expert.end()) {
+    ExpertLayer& el = wst.expert_layers[eit->second];
+    const int n_groups = int(el.groups.size());
+    std::vector<const uint8_t*> cur_bases(size_t(n_groups), nullptr);
+    for (int gi = 0; gi < n_groups; ++gi) {
+      const auto& ge = el.groups[size_t(gi)];
+      cur_bases[size_t(gi)] = resolve_step_weight_base(rt, tbl, ge.tid, ge.packed_bytes, ge.host);
+    }
+    if (cur_bases != el.last_bases) {
+      apply_expert_bases(m, el, cur_bases, st ? st : wst.copy_stream);
+    }
+  }
+}
+
+void restore_fixed_weight_pointers(flyx_bmodel* m, cudaStream_t st) {
+  if (!has_paged_weights(m)) return;
+  PagedWeightsState& wst = *m->paged_weights;
+  for (auto& obj : wst.dense_objs) {
+    if (obj.baseline_base && obj.last_bound_base != obj.baseline_base) {
+      for (const auto& fix : obj.fixups) fix.set(obj.baseline_base + fix.offset);
+      obj.last_bound_base = obj.baseline_base;
+    }
+  }
+  for (auto& el : wst.expert_layers) {
+    if (!el.baseline_bases.empty() && el.last_bases != el.baseline_bases) {
+      apply_expert_bases(m, el, el.baseline_bases, st ? st : wst.copy_stream);
+    }
+  }
 }
 
 }  // namespace flyx::cuda::paged
