@@ -35,8 +35,9 @@ class PagedRuntime {
   // Existing objects keep their fixed VA ranges; oversize objects or workspace throw std::out_of_range.
   // Refuses to replace lists while StepExecutor::in_pass() is true. Resident pins are acquired (and size deltas
   // grown) before the lists commit, so a pin failure leaves the previous plan live (M-7); dropped pins and shrink
-  // deltas are retired right after the commit.
-  void load_plan(const flyx_resource_plan* plan);
+  // deltas are retired right after the commit. When `preserve_resident_kv` is true, any resident persistent
+  // kv_exact / recurrent_state object being retired is saved to pinned host backing before its fixed VA is unmapped.
+  void load_plan(const flyx_resource_plan* plan, bool preserve_resident_kv = false);
 
   // Resident contents are the class wiring's to load (this runtime only maps/pins). After a successful load_plan
   // these expose where a pin lives and how large it is, and load_resident_contents fills it from a host buffer.

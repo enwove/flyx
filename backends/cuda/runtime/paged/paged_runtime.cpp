@@ -174,13 +174,39 @@ void PagedRuntime::load_resident_contents(int tid, const uint8_t* host_src, size
                      stream));
 }
 
-void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
+void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resident_kv) {
   if (executor_.in_pass()) {
     throw std::logic_error("paged PagedRuntime::load_plan: cannot replace plan while a pass is active");
   }
   // Direct-mapped K/V ranges (bind_kv.h) belong to the outgoing lists' regime: release them before
   // any plan mutation (their streams are drained by the caller contract of a publish, as reads are
-  // complete when plans publish between requests).
+  // complete when plans publish between requests). When a live session has written state onto those
+  // fixed VAs (e.g. an unaligned layer-major pass transitioning to decode or a continuation chunk),
+  // preserve its persistent KV/ShortConv ranges in pinned host backing before unmapping them.
+  if (preserve_resident_kv && !direct_holds_.empty()) {
+    cudaStream_t save_st = nullptr;
+    try {
+      for (const auto& [tid, end_bytes] : direct_held_end_) {
+        if (end_bytes == 0) continue;
+        const ObjectRecord& rec = table_.get(tid);
+        if (!rec.persistent || !rec.device_ptr()) continue;
+        if (rec.kind != ObjectClass::kv_exact && rec.kind != ObjectClass::recurrent_state) continue;
+        const size_t len = std::min(end_bytes, rec.va_bytes);
+        if (len == 0 || !rec.device_range_mapped(0, len)) continue;
+        table_.ensure_host_backing_range(tid, 0, len, &load_vmm_stats_);
+        if (!save_st) CK(cudaStreamCreateWithFlags(&save_st, cudaStreamNonBlocking));
+        CK(cudaMemcpyAsync(table_.get(tid).host_ptr(), rec.device_ptr(), len, cudaMemcpyDeviceToHost, save_st));
+        table_.add_host_valid_range(tid, 0, len);
+      }
+      if (save_st) {
+        CK(cudaStreamSynchronize(save_st));
+        CK(cudaStreamDestroy(save_st));
+      }
+    } catch (...) {
+      if (save_st) (void)cudaStreamDestroy(save_st);
+      throw;
+    }
+  }
   release_direct_kv_holds();
   if (!plan) {
     retire_resident_holds();
@@ -723,6 +749,59 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
         planned_resident_holds.push_back(resident_holds_[i]);  // unmigrated class: leave its pin alone (M-8)
       } else {
         to_retire.push_back(resident_holds_[i]);
+      }
+    }
+
+    // Before retiring any resident persistent object (e.g. decode KV/ShortConv pins when switching back to a
+    // continuation prefill pass with pos_begin > 0, or while another live session owns the paged KV slots),
+    // save ranges back to pinned host backing so tokens written on-device during decode or loaded via
+    // snapshot_load survive. Fresh single-session prefill passes (pos_begin == 0, preserve_resident_kv == false)
+    // emit zero KV/ShortConv pulls, so this copies 0 bytes on fresh prompts.
+    {
+      std::unordered_map<int, std::vector<std::pair<size_t, size_t>>> incoming_pulls;
+      auto record_pulls = [&](const std::vector<StepPiece>& ps) {
+        for (const auto& p : ps) {
+          if (p.bytes > 0 && p.object >= 0) incoming_pulls[p.object].push_back({p.offset, p.offset + p.bytes});
+        }
+      };
+      record_pulls(next_lists.pull_before_first);
+      for (const auto& st : next_lists.steps) record_pulls(st.pull_for_next);
+
+      cudaStream_t save_st = nullptr;
+      try {
+        for (const auto& old : to_retire) {
+          const ObjectRecord& rec = table_.get(old.object);
+          if (!rec.persistent || !rec.device_ptr()) continue;
+          const auto it = incoming_pulls.find(old.object);
+          const bool save_whole =
+              preserve_resident_kv &&
+              (rec.kind == ObjectClass::kv_exact || rec.kind == ObjectClass::recurrent_state);
+          if (it == incoming_pulls.end() && !save_whole) continue;
+          auto save_span = [&](size_t lo, size_t hi) {
+            const size_t clamped_lo = std::max(lo, old.offset);
+            const size_t clamped_hi = std::min(hi, old.offset + old.bytes);
+            if (clamped_hi <= clamped_lo) return;
+            const size_t len = clamped_hi - clamped_lo;
+            if (!rec.device_range_mapped(clamped_lo, len)) return;
+            table_.ensure_host_backing_range(old.object, clamped_lo, len, &load_vmm_stats_);
+            if (!save_st) CK(cudaStreamCreateWithFlags(&save_st, cudaStreamNonBlocking));
+            CK(cudaMemcpyAsync(table_.get(old.object).host_ptr() + clamped_lo, rec.device_ptr() + clamped_lo, len,
+                               cudaMemcpyDeviceToHost, save_st));
+            table_.add_host_valid_range(old.object, clamped_lo, len);
+          };
+          if (save_whole) {
+            save_span(old.offset, old.offset + old.bytes);
+          } else {
+            for (const auto& [lo, hi] : it->second) save_span(lo, hi);
+          }
+        }
+        if (save_st) {
+          CK(cudaStreamSynchronize(save_st));
+          CK(cudaStreamDestroy(save_st));
+        }
+      } catch (...) {
+        if (save_st) (void)cudaStreamDestroy(save_st);
+        throw;
       }
     }
 

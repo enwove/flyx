@@ -1308,6 +1308,11 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
 // The rounds' costs the speculation chooser starts from, timed on this load's lowered plans (both load paths):
 // never a placeholder, so a chooser never compares widths it has no cost for.
 bool Engine::time_load_rounds(std::string* err) {
+  // Reserve ObjectTable fixed VAs (phase 3: no weight migration, no KV pins) BEFORE calibration prefill/round
+  // passes if reserve_load_resource_vas has not already done so for this bmodel.
+  if (bm_ != resource_plan_bm_ || active_resource_phase_ < 0) {
+    if (!reserve_load_resource_vas(err)) return false;
+  }
   round_ms_.assign(plans_.widths.size(), 1.0);
   round_timed_.assign(plans_.widths.size(), false);
   round_ms_per_token_.assign(plans_.widths.size(), 0.0);
@@ -6469,7 +6474,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // pass a prompt in the context runs (the passes' rows, or the context's longest prompt where that is shorter:
   // prompt_limit), the passes' alignment and the rows the load's rounds already prefilled (the calibration prompt's).
   const double warm_t0 = os::now_ms();
-  if (!publish_load_resource_manifest(err)) return false;
+  if ((bm_ != resource_plan_bm_ || active_resource_phase_ < 0 || active_resource_phase_ == 3) &&
+      !publish_load_resource_manifest(err))
+    return false;
   if (opt_.warm_prefill && api_->warm_prefill_rows) {
     constexpr int kMostWarmPasses = 32;
     int32_t rows[kMostWarmPasses] = {};
@@ -13751,7 +13758,7 @@ bool Engine::movable_open_layout(const flyx_open_options& oo, std::vector<flyx_l
 
 bool Engine::reserve_load_resource_vas(std::string* err) {
   if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_)) return true;
-  if (active_resource_phase_ >= 0) return true;
+  if (bm_ == resource_plan_bm_ && active_resource_phase_ >= 0) return true;
 
   const int max_prefill = std::min(std::max(opt_.max_ctx, 1), backend_max_prefill_rows());
   const bool spec = (drafter_ != "none" && model_->drafters() > 0);
@@ -13835,6 +13842,7 @@ bool Engine::reserve_load_resource_vas(std::string* err) {
     return true;
   }
   resource_active_classes_mask_ = active_mask;
+  resource_plan_bm_ = bm_;
   active_resource_phase_ = 3;
   if (measured_vmm.granule_bytes > 0 && measured_vmm.map_ms_per_granule > 0.0 &&
       measured_vmm.unmap_ms_per_granule > 0.0 && measured_vmm.access_ms_per_granule > 0.0) {
@@ -14042,6 +14050,7 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
     return true;
   }
   resource_active_classes_mask_ = active_mask;
+  resource_plan_bm_ = bm_;
   active_resource_phase_ = 2;
   if (measured_vmm.granule_bytes > 0 && measured_vmm.map_ms_per_granule > 0.0 &&
       measured_vmm.unmap_ms_per_granule > 0.0 && measured_vmm.access_ms_per_granule > 0.0) {
@@ -14201,7 +14210,10 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
     if ((o.kind == interfaces::ObjectKind::kv_exact || o.kind == interfaces::ObjectKind::recurrent_state) &&
         o.owner.kind == interfaces::OwnerKind::visit) {
       wp.keep[size_t(o.id)] = plan::Keep::resident;
-    } else if (o.kind == interfaces::ObjectKind::row_result) {
+    } else if (o.kind == interfaces::ObjectKind::kv_exact || o.kind == interfaces::ObjectKind::recurrent_state ||
+               o.kind == interfaces::ObjectKind::row_result) {
+      // Non-visit K/V (e.g. drafter K/V) and decode row results live in fixed-address sequence buffers for
+      // captured CUDA graphs, never streamed through the prefill streaming arena.
       wp.keep[size_t(o.id)] = plan::Keep::lent;
     }
   }
@@ -14256,13 +14268,15 @@ bool Engine::ensure_decode_resource_plan(std::string* err) {
 }
 
 bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::PrefillOrder order, int sub_rows,
-                                                     std::span<const LayerShape> layers, std::string* err) {
+                                                     std::span<const LayerShape> layers, std::string* err,
+                                                     int64_t pos_begin) {
   if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_) || width <= 0) return true;
   interfaces::ManifestRequest req;
   req.phase = interfaces::ManifestPhase::prefill;
   req.rows = width;
   req.pass_rows = width;
-  req.context = std::max<int64_t>(opt_.max_ctx, width);
+  req.pos_begin = std::max<int64_t>(pos_begin, 0);
+  req.context = std::max<int64_t>(opt_.max_ctx, req.pos_begin + width);
   req.speculation = (drafter_ != "none" && model_->drafters() > 0);
   req.kv_fp8 = (opt_.kv == FLYX_KV_FP8);
   req.kv_draft = (opt_.kv_method != "exact");
@@ -14335,14 +14349,15 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
   }
   active_resource_phase_ = 0;
   active_prefill_res_rows_ = width;
+  active_prefill_res_pos_ = req.pos_begin;
   active_prefill_res_order_ = order;
   active_prefill_res_sub_ = sub_rows;
   active_prefill_res_layers_.assign(target.begin(), target.end());
   return true;
 }
 
-bool Engine::publish_prefill_resource_plan(const Session& s, int rows, const plan::OffloadPlan* planned,
-                                           std::string* err) {
+bool Engine::publish_prefill_resource_plan(const Session& s, int rows, int64_t pos_begin,
+                                           const plan::OffloadPlan* planned, std::string* err) {
   if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_) || rows <= 0) return true;
   interfaces::PrefillOrder order = interfaces::PrefillOrder::pass_by_pass;
   int sub_rows = 0;
@@ -14359,12 +14374,13 @@ bool Engine::publish_prefill_resource_plan(const Session& s, int rows, const pla
   }
   const auto target = layers.empty() ? std::span<const LayerShape>(default_resource_layers_)
                                      : std::span<const LayerShape>(layers);
-  if (active_resource_phase_ == 0 && active_prefill_res_rows_ == rows && active_prefill_res_order_ == order &&
-      active_prefill_res_sub_ == sub_rows &&
+  const int64_t pos0 = std::max<int64_t>(pos_begin, 0);
+  if (active_resource_phase_ == 0 && active_prefill_res_rows_ == rows && active_prefill_res_pos_ == pos0 &&
+      active_prefill_res_order_ == order && active_prefill_res_sub_ == sub_rows &&
       (hand_plan_ || layer_shapes_equal(target, active_prefill_res_layers_))) {
     return true;
   }
-  return publish_prefill_resource_plan_for_shape(rows, order, sub_rows, layers, err);
+  return publish_prefill_resource_plan_for_shape(rows, order, sub_rows, layers, err, pos0);
 }
 
 }  // namespace flyx

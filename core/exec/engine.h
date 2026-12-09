@@ -478,7 +478,7 @@ class Engine {
   flyx_plan* active_prefill_plan(const Session& s) const;
   int active_prefill_chunk(const Session& s) const;
   int active_prefill_end(const Session& s, int pos, int tokens, int next_cut) const;
-  // ABI 100: reserve ObjectTable fixed VAs + probe VMM costs before load calibration rounds run (phase 2, zero
+  // ABI 100: reserve ObjectTable fixed VAs + probe VMM costs before load calibration rounds run (phase 3, zero
   // physical prewarm and no weight migration), then validate --resource-plan and publish initial decode residency.
   bool reserve_load_resource_vas(std::string* err = nullptr);
   bool publish_load_resource_manifest(std::string* err = nullptr);
@@ -486,10 +486,11 @@ class Engine {
   // this shape, the walk is invalid, or set_resource_plan rejects it — the caller must fail the request with
   // that reason rather than run on stale lists.  True when nothing was published because no backend hook or
   // manifest applies (the pass runs as it always did).
-  bool publish_prefill_resource_plan(const Session& s, int rows, const plan::OffloadPlan* planned,
+  bool publish_prefill_resource_plan(const Session& s, int rows, int64_t pos_begin, const plan::OffloadPlan* planned,
                                      std::string* err = nullptr);
   bool publish_prefill_resource_plan_for_shape(int width, interfaces::PrefillOrder order, int sub_rows,
-                                               std::span<const LayerShape> layers, std::string* err = nullptr);
+                                               std::span<const LayerShape> layers, std::string* err = nullptr,
+                                               int64_t pos_begin = 0);
   bool publish_decode_resource_plan(std::span<const LayerShape> layers, std::string* err = nullptr);
   bool ensure_decode_resource_plan(std::string* err = nullptr);
   bool has_paged_resource_plan() const { return !default_resource_layers_.empty(); }
@@ -1368,6 +1369,8 @@ class Engine {
     shadow_snapshot_.gpu_layers = -1;
     shadow_snapshot_.gpu_experts_per_layer = -1;
     if (plan::use_new_planner() && plan_shadow_) plan_shadow_->advance_shadow_version(true);
+    resource_plan_bm_ = nullptr;
+    active_resource_phase_ = -1;
   }
   // ONE owned, generation-checked snapshot for shadow (P6). Bumped on retry/
   // reopen, live apply, borrow/return, and request-boundary
@@ -1545,8 +1548,10 @@ class Engine {
   std::optional<plan::HandPlan> hand_plan_;
   std::string resource_plan_error_;
   std::vector<LayerShape> default_resource_layers_;
+  const flyx_bmodel* resource_plan_bm_ = nullptr;
   int active_resource_phase_ = -1;
   int active_prefill_res_rows_ = 0;
+  int64_t active_prefill_res_pos_ = 0;
   int active_prefill_res_sub_ = 0;
   interfaces::PrefillOrder active_prefill_res_order_ = interfaces::PrefillOrder::pass_by_pass;
   std::vector<LayerShape> active_prefill_res_layers_;

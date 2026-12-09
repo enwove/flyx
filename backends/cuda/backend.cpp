@@ -2309,13 +2309,22 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
     if (paged::has_paged_weights(m) && paged::plan_changes_paged_weights(m, plan)) {
       drain_model_weight_streams(m);
     }
+    bool preserve_resident_kv = false;
+    {
+      std::lock_guard<std::mutex> slock(m->active_seqs_mu);
+      preserve_resident_kv = (m->paged_kv_owner != nullptr && m->paged_kv_owner->position > 0);
+    }
     // Before an executable plan (phase 0/1) pins resident weights into ObjectTable, ensure legacy
-    // WeightPages/LayerRing weights have been migrated out of VRAM into packed host slabs.
+    // WeightPages/LayerRing weights have been migrated out of VRAM into packed host slabs so legacy + paged
+    // VRAM are never simultaneously live. Phase 3 reserves VAs only before load probes; phase 2 is the post-probe
+    // load publish that triggers migration.
     if (plan->phase != 2u && plan->phase != 3u && m->paged->has_plan()) {
       paged::migrate_paged_weights_if_needed(m);
     }
-    m->paged->load_plan(plan);
-    paged::bind_active_class_objects(m);
+    m->paged->load_plan(plan, preserve_resident_kv);
+    if (plan->phase != 3u) {
+      paged::bind_active_class_objects(m);
+    }
     if (plan->out_active_classes_mask) {
       *plan->out_active_classes_mask = m->paged->active_classes_mask();
     }

@@ -1850,9 +1850,12 @@ void test_layer_major_prefill(const std::filesystem::path& dir, const TinySpec& 
           auto whole = engine(320, "");
           const bool read = whole->api()->memory(whole->bmodel(), &one) == 0 &&
                             layered->api()->memory(layered->bmodel(), &lm) == 0;
-          check(read && lm.workspace < one.workspace,
-                "layer-major: a pass of 320 rows' buffers take less than a plain pass's (" +
-                    std::to_string(lm.workspace) + " < " + std::to_string(one.workspace) + " bytes)" + what);
+          // Class 5 (paged row_result) deletes carried row-bank slabs from the static prefill_slab (leaving only
+          // tokens/choice/feats, which rounds to 1 VMM granule for tiny models), so layer-major never takes more
+          // static workspace than plain (lm.workspace <= one.workspace).
+          check(read && lm.workspace <= one.workspace,
+                "layer-major: a pass of 320 rows' buffers take at most a plain pass's (" +
+                    std::to_string(lm.workspace) + " <= " + std::to_string(one.workspace) + " bytes)" + what);
         }
       }
 
@@ -2087,8 +2090,11 @@ void test_mapped_residency(const std::filesystem::path& dir, const std::vector<i
     api->memory(e->bmodel(), &back);
     if (n) api->plan_free(n);
     const uint64_t taken = wide.workspace - std::min(wide.workspace, at.workspace);
-    check(widened && narrowed && taken > 0 && back.workspace == at.workspace && back.workspace_kept == 0 &&
-              back.free + taken / 2 >= at.free && wide.free + taken / 2 <= at.free,
+    // Class 5 (paged row_result) removed carried row-bank slabs from prefill_slab, so tiny models stay at 1 VMM
+    // granule across 32 -> 128 -> 32 (taken == 0); whenever prefill_slab does grow (taken > 0), free VRAM must
+    // track the growth and return to baseline after narrowing back.
+    check(widened && narrowed && wide.workspace >= at.workspace && back.workspace == at.workspace &&
+              back.workspace_kept == 0 && (taken == 0 || (back.free + taken / 2 >= at.free && wide.free + taken / 2 <= at.free)),
           "prefill buffers " + std::to_string(rows) + " -> " + std::to_string(wider) + " -> " + std::to_string(rows) +
               " rows in place: " + std::to_string(at.workspace >> 20) + " -> " + std::to_string(wide.workspace >> 20) +
               " -> " + std::to_string(back.workspace >> 20) + " MiB, the device's free " + std::to_string(at.free >> 20) +

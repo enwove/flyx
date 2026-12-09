@@ -706,9 +706,12 @@ bool is_q8_block_weight(int32_t dt) {
 // Fill per-physical-layer weight byte counts and dtypes from "blk.<n>." weights in the model description.
 void populate_layer_weights(const flyx_model_desc& d, std::vector<PhysicalLayerSpec>* layers) {
   const int n_phys = int(layers->size());
+  bool model_has_q8 = false;
   for (int w = 0; w < d.n_weights; ++w) {
     const flyx_weight& weight = d.weights[w];
-    if (!weight.t || !weight.t->name || std::strncmp(weight.t->name, "blk.", 4) != 0) continue;
+    if (!weight.t || !weight.t->name) continue;
+    if (is_q8_block_weight(weight.t->dtype)) model_has_q8 = true;
+    if (std::strncmp(weight.t->name, "blk.", 4) != 0) continue;
     char* dot = nullptr;
     const long p = std::strtol(weight.t->name + 4, &dot, 10);
     if (!dot || *dot != '.' || p < 0 || p >= n_phys) continue;
@@ -717,9 +720,11 @@ void populate_layer_weights(const flyx_model_desc& d, std::vector<PhysicalLayerS
     const uint64_t bytes = view_bytes(weight.t) + view_bytes(weight.scale) + view_bytes(weight.scale2);
     if (std::strstr(suffix, "_exps") != nullptr) {
       ls.expert_bytes += bytes;
-      if (std::strstr(suffix, "gate_up_exps.weight") != nullptr) {
+      if (std::strstr(suffix, "gate_up_exps.weight") != nullptr ||
+          std::strstr(suffix, "gate_exps.weight") != nullptr) {
         ls.expert_dtype = static_cast<flyx_dtype>(weight.t->dtype);
       }
+      if (is_q8_block_weight(weight.t->dtype)) ls.has_q8_dense = true;
     } else if (is_moe_dense_suffix(suffix)) {
       ls.moe_dense_bytes += bytes;
       if (is_q8_block_weight(weight.t->dtype)) ls.has_q8_dense = true;
@@ -727,6 +732,9 @@ void populate_layer_weights(const flyx_model_desc& d, std::vector<PhysicalLayerS
       ls.attn_dense_bytes += bytes;
       if (is_q8_block_weight(weight.t->dtype)) ls.has_q8_dense = true;
     }
+  }
+  if (model_has_q8) {
+    for (auto& ls : *layers) ls.has_q8_dense = true;
   }
 }
 

@@ -626,7 +626,7 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
         }
         mapped_exp.copy_group_to_host(*pe.old_pair, entry.layout, entry.first_expert, entry.count, entry.host_ptr,
                                       entry.slab_bytes, st.copy_stream);
-        tbl.bind_external_host(entry.tid, entry.host_ptr, /*has_copy=*/true, entry.slab_bytes);
+        tbl.bind_external_host(entry.tid, entry.host_ptr, /*has_copy=*/true, entry.slab_bytes, layer_base);
       }
     };
 

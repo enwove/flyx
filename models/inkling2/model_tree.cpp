@@ -93,7 +93,8 @@ bool is_q8_block_dtype(int32_t dt) {
 
 // Compute attention leaf workspace ops using shared op_sizing functions (zero magic constants).
 std::vector<WorkspaceOp> attention_workspace_ops(const PhysicalLayerSpec& l, int hidden, int loop_rank, int rows,
-                                                 bool prefill, bool include_compact_loop_msg_scratch) {
+                                                 bool prefill, bool include_compact_loop_msg_scratch,
+                                                 bool model_has_q8_gemm) {
   const uint64_t r = u(rows), H = u(hidden);
   const uint64_t nh = u(l.n_heads), hd = u(l.head_dim), kv_dim = u(l.n_kv) * hd, q_dim = nh * hd;
   const bool global = l.window == 0;
@@ -119,7 +120,9 @@ std::vector<WorkspaceOp> attention_workspace_ops(const PhysicalLayerSpec& l, int
     // Attention mixes 4 loop messages (layers.cpp:1948), consumes [0..2] inside Attention, and outputs [3] to MoE.
     attn_items.push_back({"attention loop messages (q,k,v)", 3 * r * H * sizeof(float)});
   }
-  attn_items.push_back({"GEMM staging", op_sizing::gemm_scratch_bytes(rows, int(attn_k_max), l.has_q8_dense)});
+  // Backend scratch_bytes uses model-wide RowNeeds::q8 (true whenever any dense or expert weight is a GGML block type).
+  attn_items.push_back(
+      {"GEMM staging", op_sizing::gemm_scratch_bytes(rows, int(attn_k_max), l.has_q8_dense || model_has_q8_gemm)});
 
   std::vector<WorkspaceOp> ops;
   if (looped) {
@@ -136,12 +139,13 @@ std::vector<WorkspaceOp> attention_workspace_ops(const PhysicalLayerSpec& l, int
 
 // Compute MoE leaf workspace ops using shared op_sizing functions (zero magic constants).
 WorkspaceOp moe_workspace_op(const PhysicalLayerSpec& l, int hidden, int loop_rank, int rows, bool prefill,
-                             bool per_layer_dtype, bool model_has_q8_experts) {
+                             bool per_layer_dtype, bool model_has_q8_experts, bool model_has_q8_gemm) {
   const uint64_t r = u(rows), H = u(hidden);
   const uint64_t top_k = u(l.top_k), inter = u(l.inter);
   const bool looped = loop_rank > 0;
   const uint64_t moe_k_max = looped ? 2 * H : H;
-  const uint64_t moe_scratch = op_sizing::gemm_scratch_bytes(rows, int(moe_k_max), l.has_q8_dense);
+  const uint64_t moe_scratch =
+      op_sizing::gemm_scratch_bytes(rows, int(moe_k_max), l.has_q8_dense || model_has_q8_gemm);
   const uint64_t moe_stage =
       op_sizing::moe_stage_bytes(rows, hidden, l.top_k, l.inter, prefill, l.expert_dtype,
                                  !per_layer_dtype && model_has_q8_experts);
@@ -279,9 +283,13 @@ bool read_inkling_tree_spec(const ModelFile& file, InklingTreeSpec* out, std::st
       const char* suffix = dot + 1;
       if (std::strstr(suffix, "_exps") != nullptr) {
         ls.expert_bytes += tv->nbytes;
-        if (std::strstr(suffix, "gate_up_exps.weight") != nullptr) {
+        if (std::strstr(suffix, "gate_up_exps.weight") != nullptr ||
+            std::strstr(suffix, "gate_exps.weight") != nullptr) {
           ls.expert_dtype = static_cast<flyx_dtype>(tv->dtype);
         }
+        // Any GGML block-quantized expert tensor (e.g. Q8_0 down alongside NVFP4 gate_up) makes
+        // backend RowNeeds::q8 true, adding 24 MiB kQ8PrefillPartsFloats to GEMM scratch.
+        if (is_q8_block_dtype(tv->dtype)) ls.has_q8_dense = true;
       } else if (is_moe_dense_tensor(suffix)) {
         ls.moe_dense_bytes += tv->nbytes;
         if (is_q8_block_dtype(tv->dtype)) ls.has_q8_dense = true;
@@ -289,6 +297,9 @@ bool read_inkling_tree_spec(const ModelFile& file, InklingTreeSpec* out, std::st
         ls.attn_dense_bytes += tv->nbytes;
         if (is_q8_block_dtype(tv->dtype)) ls.has_q8_dense = true;
       }
+    }
+    if (is_q8_block_dtype(embed->dtype) || (head_w && is_q8_block_dtype(head_w->dtype))) {
+      for (auto& ls : out->layers) ls.has_q8_dense = true;
     }
     return true;
   } catch (const std::exception& e) {
@@ -360,8 +371,11 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec) {
 
   const int H = spec.hidden;
   bool model_has_q8_experts = false;
-  for (const auto& ls : spec.layers)
+  bool model_has_q8_gemm = false;
+  for (const auto& ls : spec.layers) {
     if (ls.expert_dtype != FLYX_DT_NVFP4 && ls.expert_dtype != FLYX_DT_GGML_NVFP4) model_has_q8_experts = true;
+    if (ls.has_q8_dense || is_q8_block_dtype(ls.expert_dtype)) model_has_q8_gemm = true;
+  }
 
   ModuleNode root = make_node("Inkling-2", ModuleKind::model);
   root.dims.hidden = H;
@@ -429,6 +443,7 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec) {
     kv.sink = 0;
     kv.ring_pad = 0;
     kv.ring_session_rows_cap = op_sizing::kDefaultRingSessionRowsCap;
+    // RelAttnBlock supports FP8 K/V on both global and sliding-window layers (backends/cuda/loader/bind.cpp:132,1050).
     kv.allow_fp8 = true;
     kv.is_draft_2bit = false;
     attn.states.push_back({"kv_exact", kv, ObjectKind::kv_exact, true, 0});
@@ -446,8 +461,8 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec) {
     if (in_loop) {
       attn.outputs.push_back({"loop_msg_ffn", HiddenVector{H, FLYX_DT_F32}, ObjectKind::row_result, false, 3});
     }
-    attn.scratch_fn = [ls, H](int rows, bool prefill) {
-      return attention_workspace_ops(ls, H, 0, rows, prefill, false);
+    attn.scratch_fn = [ls, H, model_has_q8_gemm](int rows, bool prefill) {
+      return attention_workspace_ops(ls, H, 0, rows, prefill, false, model_has_q8_gemm);
     };
     layer.children.push_back(std::move(attn));
 
@@ -471,8 +486,8 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec) {
 
     moe.inputs.push_back({"attn_out", HiddenVector{H, FLYX_DT_F32}, ObjectKind::row_result, false, 2});
     moe.outputs.push_back({"hidden_out", HiddenVector{H, FLYX_DT_F32}, ObjectKind::row_result, false, 0});
-    moe.scratch_fn = [ls, H, model_has_q8_experts](int rows, bool prefill) -> std::vector<WorkspaceOp> {
-      return {moe_workspace_op(ls, H, 0, rows, prefill, false, model_has_q8_experts)};
+    moe.scratch_fn = [ls, H, model_has_q8_experts, model_has_q8_gemm](int rows, bool prefill) -> std::vector<WorkspaceOp> {
+      return {moe_workspace_op(ls, H, 0, rows, prefill, false, model_has_q8_experts, model_has_q8_gemm)};
     };
 
     // Per-expert leaves packed back-to-back in physical layer p's expert VA range (packed_group_id = p).
@@ -580,7 +595,7 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec) {
     ModuleNode head = make_node("head", ModuleKind::head);
     head.dims.hidden = H;
     head.dims.inter = spec.vocab_unpadded;
-    head.dims.hc = !spec.layers.empty() ? spec.layers[0].has_q8_dense : true;
+    head.dims.hc = model_has_q8_gemm;
     WeightBlock hw;
     hw.name = "head";
     hw.kind = ObjectKind::head_weights;
@@ -622,8 +637,8 @@ std::vector<WorkspaceOp> inkling_visit_workspace_ops(const VisitShape& v, int hi
   ls.inter = v.inter;
   ls.expert_dtype = FLYX_DT_GGML_Q8_0;
   ls.has_q8_dense = true;
-  std::vector<WorkspaceOp> ops = attention_workspace_ops(ls, hidden, v.loop_rank, rows, prefill, false);
-  ops.push_back(moe_workspace_op(ls, hidden, v.loop_rank, rows, prefill, per_layer_moe_stage_dtype, true));
+  std::vector<WorkspaceOp> ops = attention_workspace_ops(ls, hidden, v.loop_rank, rows, prefill, false, true);
+  ops.push_back(moe_workspace_op(ls, hidden, v.loop_rank, rows, prefill, per_layer_moe_stage_dtype, true, true));
   return ops;
 }
 
@@ -651,6 +666,7 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
   std::map<int, std::vector<int>> phys_layer_ancestors;
   std::map<int, PhysicalLayerSpec> phys_specs;
   bool model_has_q8_experts = false;
+  bool model_has_q8_gemm = false;
 
   int core_start_visit = -1;
   auto record_layer_visit = [&](const ModuleNode& layer, const std::vector<int>& anc, int pass, bool in_loop,
@@ -691,6 +707,7 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
       phys_specs[layer.physical_layer] = uv.spec;
       if (uv.spec.expert_dtype != FLYX_DT_NVFP4 && uv.spec.expert_dtype != FLYX_DT_GGML_NVFP4)
         model_has_q8_experts = true;
+      if (uv.spec.has_q8_dense || is_q8_block_dtype(uv.spec.expert_dtype)) model_has_q8_gemm = true;
     }
     if (is_prelude_entry && core_start_visit < 0) core_start_visit = uv.visit;
     visits.push_back(std::move(uv));
@@ -963,7 +980,8 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
       const bool fp8 = uv.kv_spec.uses_fp8(req);
       const uint64_t prow = uint64_t(std::max(uv.kv_spec.n_kv, 0)) * uint64_t(std::max(uv.kv_spec.head_dim, 0)) * (fp8 ? 1 : 2);
       const uint64_t srow = fp8 ? uint64_t(std::max(uv.kv_spec.n_kv, 0)) * sizeof(float) : 0;
-      const uint64_t plane_bytes = uint64_t(std::max<int64_t>(uv.kv_spec.total_slots(req), 0)) * (prow + srow);
+      const int64_t slots = std::max<int64_t>(uv.kv_spec.total_slots(req), 0);
+      const uint64_t plane_bytes = uint64_t(slots) * (prow + srow);
       // Each K/V plane object is addressed in CUDA by a single base pointer (KvBuf::k/v, with
       // KvBuf::ks/vs at scale_base), so all spans touched in a step (sink, wrapped ring segments,
       // and FP8 scales) share slice 0: the walk takes their contiguous physical bounding box and
@@ -973,6 +991,15 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
                                   true, 0, vprov);
       kv_obj_v[size_t(v)] = add_obj("K/V" + at + " V", ObjectKind::kv_exact, {OwnerKind::visit, v}, plane_bytes,
                                     slices, true, 1, vprov);
+      if (prefill && req.pos_begin > 0 && slots > 0) {
+        // Earlier passes/turns wrote [0, prev_slots) data (+ scales when FP8) into host backing; walk() must pull
+        // that prefix into the streaming arena rather than treating step 0 as a fresh allocate.
+        const int64_t prev_slots = std::min<int64_t>(req.pos_begin, slots);
+        const uint64_t prior_bytes =
+            fp8 ? (uint64_t(slots) * prow + uint64_t(prev_slots) * srow) : (uint64_t(prev_slots) * prow);
+        m.objects[size_t(kv_obj[size_t(v)])].prior_host_valid_bytes = prior_bytes;
+        m.objects[size_t(kv_obj_v[size_t(v)])].prior_host_valid_bytes = prior_bytes;
+      }
     }
     if (req.kv_draft && uv.kv_spec.is_global()) {
       KvCache dk = uv.kv_spec;
@@ -982,8 +1009,13 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
           add_obj("2-bit draft" + at, ObjectKind::kv_draft, {OwnerKind::visit, v}, dk.capacity_bytes(req), 1, true, 0,
                   vprov);
     }
-    sc_obj[size_t(v)] = add_obj("ShortConv" + at, ObjectKind::recurrent_state, {OwnerKind::visit, v},
-                                uv.sc_spec.capacity_bytes(req), 1, true, 0, vprov);
+    const uint64_t sc_bytes = uv.sc_spec.capacity_bytes(req);
+    sc_obj[size_t(v)] =
+        add_obj("ShortConv" + at, ObjectKind::recurrent_state, {OwnerKind::visit, v}, sc_bytes, 1, true, 0, vprov);
+    if (prefill && req.pos_begin > 0) {
+      // Continuation passes read prior ShortConv history written back by earlier chunks/turns, never zero-allocated.
+      m.objects[size_t(sc_obj[size_t(v)])].prior_host_valid_bytes = sc_bytes;
+    }
   }
 
   // ---- 5. Producer-consumer AttnRes bank and loop-state edges across unfolded visits
@@ -1175,7 +1207,8 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
       ctx.slice = s;
       ctx.rows = co.rows[size_t(s)];
       ctx.slice_row_begin = begin_of(s);
-      ctx.pos_end = prefill ? int64_t(c) * chunk_rows_all + ctx.slice_row_begin + ctx.rows : req.context;
+      ctx.pos_end =
+          prefill ? req.pos_begin + int64_t(c) * chunk_rows_all + ctx.slice_row_begin + ctx.rows : req.context;
       ctx.pos_begin = ctx.pos_end - ctx.rows;
       ctx.visit = v;
       ctx.pass = pass;
@@ -1333,9 +1366,11 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
       if (gather >= 0) st.uses.push_back({gather, 0, m.objects[size_t(gather)].bytes, Access::read_write, 0, 0, 0, 0});
       if (ring >= 0) st.uses.push_back({ring, 0, m.objects[size_t(ring)].bytes, Access::read_write, 0, 0, 0, 0});
 
-      st.workspace_ops = attention_workspace_ops(uv.spec, H, uv.active_loop_rank, ctx.rows, prefill, false);
+      st.workspace_ops =
+          attention_workspace_ops(uv.spec, H, uv.active_loop_rank, ctx.rows, prefill, false, model_has_q8_gemm);
       st.workspace_ops.push_back(moe_workspace_op(uv.spec, H, uv.active_loop_rank, ctx.rows, prefill,
-                                                  opts.per_layer_moe_stage_dtype, model_has_q8_experts));
+                                                  opts.per_layer_moe_stage_dtype, model_has_q8_experts,
+                                                  model_has_q8_gemm));
       if (uv.active_loop_rank > 0) st.workspace_carry_bytes = 4ull * u(ctx.rows) * u(H) * sizeof(float);
       finalize_split(split, ctx.rows);
       push_step(std::move(st), std::move(split));
@@ -1378,7 +1413,7 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
       if (ring >= 0) st.uses.push_back({ring, 0, m.objects[size_t(ring)].bytes, Access::read_write, 0, 0, 0, 0});
 
       st.workspace_ops = attention_workspace_ops(uv.spec, H, uv.active_loop_rank, ctx.rows, prefill,
-                                                 opts.compact_loop_msg_in_leaf_mode);
+                                                 opts.compact_loop_msg_in_leaf_mode, model_has_q8_gemm);
       st.workspace_carry_bytes = 0;
       finalize_split(split, ctx.rows);
       push_step(std::move(st), std::move(split));
@@ -1441,7 +1476,7 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
       if (ring >= 0) st.uses.push_back({ring, 0, m.objects[size_t(ring)].bytes, Access::read_write, 0, 0, 0, 0});
 
       st.workspace_ops = {moe_workspace_op(uv.spec, H, uv.active_loop_rank, ctx.rows, prefill,
-                                           opts.per_layer_moe_stage_dtype, model_has_q8_experts)};
+                                           opts.per_layer_moe_stage_dtype, model_has_q8_experts, model_has_q8_gemm)};
       st.workspace_carry_bytes = 0;
       finalize_split(split, ctx.rows);
       push_step(std::move(st), std::move(split));
@@ -1514,8 +1549,10 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
           st.uses.push_back({drafter_kv[ki], 0, d_seen, Access::read_write, d_wb, 0, 0, d_seen - d_wb});
         }
         for (int t : co.taps) add_hv_use(st, t, hv_hidden, ctx, Access::read);
-        const uint64_t ws_b = u(ctx.rows) * (u(dh) + 2 * u(dnkv) * u(dhd)) * sizeof(float) * u(dlayers);
-        st.workspace_ops = {{"context", ws_b, {{"context", ws_b}}}};
+        const uint64_t ctx_bufs = u(ctx.rows) * (u(dh) + 2 * u(dnkv) * u(dhd)) * sizeof(float) * u(dlayers);
+        const uint64_t ctx_scratch = op_sizing::gemm_scratch_bytes(ctx.rows, std::max(dh, H), model_has_q8_gemm);
+        const uint64_t ws_b = ctx_bufs + ctx_scratch;
+        st.workspace_ops = {{"context", ws_b, {{"context", ctx_bufs}, {"GEMM staging", ctx_scratch}}}};
         finalize_split(split, ctx.rows);
         push_step(std::move(st), std::move(split));
       }

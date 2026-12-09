@@ -522,6 +522,10 @@ void classify_node_workspace(const flyx_bmodel* m, const flyx_node& nd, const Bl
     }
     return;
   }
+  if (nd.kind == FLYX_NODE_CONTEXT && blk && std::holds_alternative<DSparkBlock>(*blk)) {
+    *kind = WorkspaceOpKind::drafter_context;
+    return;
+  }
   if (nd.kind != FLYX_NODE_RUN || !blk) return;
   if (const auto* e = std::get_if<EmbedBlock>(blk)) {
     *kind = e->has_norm ? WorkspaceOpKind::res_mix : WorkspaceOpKind::embed;
@@ -733,6 +737,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
           opened_step = true;
         } else {
           paged_pass.map_workspace_only(need_ws);
+          if (paged_pass.rows_active()) cur.v.b.x = cur.res->x_cur;
         }
         paged_pass.bind_op(s->m, op_r, ps.enclosing_rows, kind, is_global, has_loop, moe_e, &cur);
       } else {

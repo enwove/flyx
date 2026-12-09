@@ -106,6 +106,11 @@ struct ObjectRecord {
   std::vector<uint64_t> host_granules;
   uint8_t* external_host = nullptr;
   size_t external_host_bytes = 0;  // length of the bound external buffer (0 when none bound); ranges past it are refused
+  // Identity of the underlying host allocation backing external_host (defaults to external_host itself; callers that
+  // sub-slice one contiguous allocation, such as a packed expert layer slab, pass the slab base). CUDA's
+  // cudaMemcpyAsync rejects a single transfer spanning two separate cudaHostAlloc allocations even when WDDM places
+  // them at adjacent virtual addresses, so StepExecutor::issue_pull only coalesces pieces sharing host_alloc_base().
+  const uint8_t* external_host_alloc_base = nullptr;
 
   // Sorted, disjoint, merged [begin, end) byte intervals valid in host memory / dirty on device.
   std::vector<std::pair<size_t, size_t>> host_valid;
@@ -114,6 +119,10 @@ struct ObjectRecord {
   uint8_t* fixed_device_ptr() const { return reinterpret_cast<uint8_t*>(device_va); }
   uint8_t* device_ptr() const { return reinterpret_cast<uint8_t*>(device_va); }
   uint8_t* host_ptr() const { return external_host ? external_host : reinterpret_cast<uint8_t*>(host_va); }
+  const uint8_t* host_alloc_base() const {
+    return external_host ? (external_host_alloc_base ? external_host_alloc_base : external_host)
+                         : reinterpret_cast<const uint8_t*>(host_va);
+  }
   bool is_mapped() const { return mapped_bytes > 0; }
   bool is_arena_bound() const { return !arena_bindings.empty(); }
   bool has_host_copy() const { return !host_valid.empty() && host_ptr() != nullptr; }
@@ -138,7 +147,8 @@ class ObjectTable {
   // length and is required whenever host_ptr is non-null: host ranges past it are refused (they would write past
   // the caller's pinned allocation), so there is no "assume it spans the VA" default. Passing a null host_ptr
   // (with has_copy=false) unbinds. Throws if has_copy is true and host_ptr is null.
-  void bind_external_host(int id, uint8_t* host_ptr, bool has_copy, size_t valid_bytes = 0);
+  void bind_external_host(int id, uint8_t* host_ptr, bool has_copy, size_t valid_bytes = 0,
+                          const uint8_t* alloc_base = nullptr);
 
   // Update logical byte size (must fit within reserved va_bytes).
   void set_logical_bytes(int id, size_t bytes);

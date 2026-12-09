@@ -1994,7 +1994,8 @@ void test_stream_arena_coalesced_expert_copies() {
     uint32_t* dst = host_packed + size_t(e) * (exp_bytes / 4);
     for (size_t i = 0; i < exp_bytes / 4; ++i) dst[i] = uint32_t(0xE0000000u + (e << 20)) + uint32_t(i);
     const int tid = rt.find_object_by_key(flat.objects[size_t(e)].key);
-    rt.objects().bind_external_host(tid, reinterpret_cast<uint8_t*>(dst), true, exp_bytes);
+    rt.objects().bind_external_host(tid, reinterpret_cast<uint8_t*>(dst), true, exp_bytes,
+                                    reinterpret_cast<const uint8_t*>(host_packed));
   }
 
   CudaStream compute;

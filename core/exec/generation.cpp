@@ -601,7 +601,7 @@ bool Generation::prefill(bool wait) {
   if (!active_pf_plan) return fail("new planner prefill refused: no lowered prefill plan handle", false);
   {
     std::string publish_err;
-    if (!e_->publish_prefill_resource_plan(*s_, end - pos_, use_request_prefill_plan ? &step4_prefill_plan_ : nullptr,
+    if (!e_->publish_prefill_resource_plan(*s_, end - pos_, pos_, use_request_prefill_plan ? &step4_prefill_plan_ : nullptr,
                                            &publish_err))
       return fail(publish_err, false);  // F-12: a refused resource plan fails the request, never stale lists
   }

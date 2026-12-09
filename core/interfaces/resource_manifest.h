@@ -59,6 +59,9 @@ struct ResourceObject {
   // manifest/model tree so residency walks and backend binders never assume a fixed group size (0 for other kinds).
   uint32_t expert_first = 0;
   uint32_t expert_count = 0;
+  // Prefix [0, prior_host_valid_bytes) already valid in host memory before step 0 of this manifest (e.g.
+  // persistent KV/ShortConv written back by earlier chunks or decode turns before a continuation prefill pass).
+  uint64_t prior_host_valid_bytes = 0;
 };
 
 inline uint64_t default_object_key(ObjectKind kind, ObjectOwner owner, int part) {
@@ -144,6 +147,7 @@ struct ManifestRequest {
   int pass_rows = 0;        // prefill: rows of one pass (chunk); 0: all of them
   int sub_rows = 0;         // layer-by-layer: rows of one sub-batch; 0: the pass's
   int64_t context = 0;      // KV positions the sessions holds at the end of the request (cap)
+  int64_t pos_begin = 0;    // prefill: starting KV position for this pass (0 for fresh prompt; >0 for continuation chunks/turns)
   int round_rows = 0;       // decode: rows of one round (width + 1)
   bool speculation = false; // a drafter takes part (feature taps exist; the drafter is a step)
   bool kv_draft = false;    // the 2-bit draft of the K/V is kept (strata)

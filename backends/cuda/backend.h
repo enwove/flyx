@@ -1200,6 +1200,10 @@ struct flyx_bmodel : ModelAllocations {
   // Live sessions bound to this model, drained selectively on paged weight transitions (B3: no cudaDeviceSynchronize).
   std::mutex active_seqs_mu;
   std::vector<flyx_seq*> active_seqs;
+  // Sole live session currently bound to ObjectTable's single-sequence kv_exact / recurrent_state objects
+  // (guarded by active_seqs_mu). A second concurrent session cannot share those mutable buffers without aliasing
+  // the first session's KV cache and ShortConv history, so it keeps private per-sequence allocations until released.
+  flyx_seq* paged_kv_owner = nullptr;
   // Cached machine rates and key for plan_facts(): populated once per model so per-request calls do not re-probe.
   std::mutex plan_rates_mu;
   bool plan_rates_ready = false;
@@ -1743,6 +1747,9 @@ struct flyx_seq {
   // capture_only: a sequence whose rounds are captured, never run (graphs.cpp count_round_graphs): its device arena
   // one piece of physical memory under all its addresses (device_alias), not zeroed.
   bool capture_only = false;
+  // True when this sequence may bind its K/V and ShortConv planes to ObjectTable's single-sequence paged objects
+  // (decided once before dry-run + real allocation so both passes match).
+  bool allow_paged_kv = true;
   size_t dry_bytes = 0, dry_host_bytes = 0;
   size_t dry_mapped_bytes = 0;  // of dry_host_bytes: the K/V's host parts, mapped for the device only (tiered_alloc)
   size_t dry_pageable_bytes = 0;  // of dry_host_bytes: the K/V's pageable layers (pageable_alloc_raw), never pinned
@@ -2337,7 +2344,7 @@ size_t prefill_carried_bytes(const flyx_bmodel* m, int rows, const LayerMajor& l
 size_t prefill_layout_bytes(const flyx_bmodel* m, int rows, const LayerMajor& lm, uint64_t* carried_bytes_per_row);
 
 // Class 1 (paged per-layer workspace): op-specific temporary workspace views over one fixed-VA range in PagedRuntime.
-enum class WorkspaceOpKind : uint8_t { generic = 0, embed, rel_attn, moe, res_mix, head, tap };
+enum class WorkspaceOpKind : uint8_t { generic = 0, embed, rel_attn, moe, res_mix, head, tap, drafter_context };
 size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, WorkspaceOpKind kind, bool is_global,
                                bool has_loop, int moe_experts, void* base, RowBufs* b);
 size_t prefill_max_workspace_bytes(const flyx_bmodel* m, int R, int enclosing_rows);
