@@ -108,9 +108,23 @@ std::vector<WorkspaceOp> attention_workspace_ops(const PhysicalLayerSpec& l, int
       looped ? std::max<uint64_t>({2 * H, q_dim, u(model_k_max)}) : std::max<uint64_t>(H, q_dim);
 
   const auto a256 = [](uint64_t b) { return op_sizing::align_up(b, op_sizing::kBufferAlignBytes); };
+  std::vector<WorkspaceItem> loop_items;
+  uint64_t ctrl_total_b = 0;
+  if (looped) {
+    const uint64_t ctrl_half = a256(r * 2 * H * sizeof(float));
+    loop_items = {
+        {"concatenated inputs", ctrl_half},
+        {"gated inputs", ctrl_half},
+        {"gate", a256(r * u(loop_rank) * sizeof(float))},
+        {"gate scratch", a256(op_sizing::loop_control_gate_scratch_bytes(rows, loop_rank))},
+    };
+    ctrl_total_b = items_total(loop_items);
+  }
+  const uint64_t proj_b = a256(r * proj * sizeof(float));
+  const uint64_t act_b = a256(r * q_dim * sizeof(float));
+  const uint64_t shared_proj_b = std::max(proj_b + act_b, ctrl_total_b);
   std::vector<WorkspaceItem> attn_items = {
-      {"projections", a256(r * proj * sizeof(float))},
-      {"attention output rows", a256(r * q_dim * sizeof(float))},
+      {"projections and output rows (or loop control)", shared_proj_b},
       {"queries", a256(r * q_buf_dim * sizeof(float))},
       {"split-K partials",
        a256(op_sizing::rel_attention_partial_bytes(rows, l.n_heads, l.head_dim, l.d_rel, prefill))},
@@ -138,12 +152,7 @@ std::vector<WorkspaceOp> attention_workspace_ops(const PhysicalLayerSpec& l, int
 
   std::vector<WorkspaceOp> ops;
   if (looped) {
-    std::vector<WorkspaceItem> loop_items = {
-        {"concatenated and gated inputs", a256(r * (2 * H + 2 * H) * sizeof(float))},
-        {"gate", a256(r * u(loop_rank) * sizeof(float))},
-        {"gate scratch", a256(op_sizing::loop_control_gate_scratch_bytes(rows, loop_rank))},
-    };
-    ops.push_back({"loop control", items_total(loop_items), std::move(loop_items)});
+    ops.push_back({"loop control", ctrl_total_b, std::move(loop_items)});
   }
   ops.push_back({"attention", items_total(attn_items), std::move(attn_items)});
   return ops;
@@ -164,11 +173,18 @@ WorkspaceOp moe_workspace_op(const PhysicalLayerSpec& l, int hidden, int loop_ra
       op_sizing::moe_stage_bytes(rows, hidden, l.top_k, l.inter, prefill, l.expert_dtype,
                                  !per_layer_dtype && model_has_q8_experts);
   const auto a256 = [](uint64_t b) { return op_sizing::align_up(b, op_sizing::kBufferAlignBytes); };
+  uint64_t ctrl_total_b = 0;
+  if (looped) {
+    const uint64_t ctrl_half = a256(r * 2 * H * sizeof(float));
+    ctrl_total_b = ctrl_half + ctrl_half + a256(r * u(loop_rank) * sizeof(float)) +
+                   a256(op_sizing::loop_control_gate_scratch_bytes(rows, loop_rank));
+  }
+  const uint64_t gu_b = a256(r * top_k * std::max<uint64_t>(2 * inter, H) * sizeof(float));
   std::vector<WorkspaceItem> moe_items = {
       {"router logits", a256(r * u(l.n_experts) * sizeof(float))},
       {"expert ids", a256(r * top_k * sizeof(int32_t))},
       {"expert weights", a256(r * top_k * sizeof(float))},
-      {"gate|up rows per pair (down aliases them)", a256(r * top_k * std::max<uint64_t>(2 * inter, H) * sizeof(float))},
+      {"gate|up rows per pair (down or loop control aliases them)", std::max(gu_b, ctrl_total_b)},
       {"activated rows per pair", a256(r * top_k * inter * sizeof(float))},
       {"pairs and tasks", op_sizing::moe_pairs_and_tasks_bytes(rows, l.top_k)},
       {"staged expert inputs", a256(moe_stage)},
