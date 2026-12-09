@@ -941,6 +941,13 @@ if(TARGET flyx-cuda)
   add_executable(draft_experts_test backends/cuda/draft_experts_test.cpp)
   target_link_libraries(draft_experts_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_draft_experts draft_experts_test)
+  # Paged VMM pool, fixed-VA object table, and walk-driven step executor.
+  add_executable(paged_test backends/cuda/paged_test.cpp backends/cuda/paged_test.cu
+                 ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
+  target_link_libraries(paged_test PRIVATE flyx_cuda_host flyx_core)
+  set_target_properties(paged_test PROPERTIES CUDA_ARCHITECTURES "${FLYX_CUDA_ARCHS}")
+  flyx_register_test(cuda_paged paged_test)
+  set_tests_properties(cuda_paged PROPERTIES SKIP_RETURN_CODE 77)
   # vision_room against encode_vision's allocations on the tiny VLM, the device's free memory set (the same hooks).
   add_executable(cuda_vision_room_test backends/cuda/vision_room_test.cpp ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
   target_compile_definitions(cuda_vision_room_test PRIVATE FLYX_TEST_DEVICE_ALLOC)
