@@ -3,6 +3,7 @@
 // moe_w4a4.cu, gemm_q8_tma.cu need sm_120a).
 #include <cstdlib>
 
+#include "backends/cuda/kernels/expert_groups.h"
 #include "backends/cuda/kernels/kernels.cuh"
 
 namespace flyx::cuda {
@@ -26,6 +27,10 @@ size_t moe_a4_bytes(int, int) { return 0; }
 void moe_quant_a4(const float*, int, int, int, uint8_t*, const Launch&) { std::abort(); }
 void moe_w4a4(bool, bool, const uint8_t*, int, const ExpertMat&, int, int, int, const MoeAct&, bool, float*, int,
               const MoeScratch*, int, const Launch&, bool) {
+  std::abort();
+}
+void moe_w4a4_grouped(bool, bool, const uint8_t*, int, const ExpertMat&, const ExpertGroupTable&, int, int, int,
+                      const MoeAct&, bool, float*, int, const MoeScratch*, int, const Launch&, bool) {
   std::abort();
 }
 

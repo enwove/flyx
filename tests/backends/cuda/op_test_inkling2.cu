@@ -4176,24 +4176,45 @@ void test_inkling2_moe() {
         check_grouped_experts("nvfp4 q8 exact_situ", w_gu, nvfp4_down, lg, /*force_G=*/1);
       }
       {
-        // Prefill (R=37): single-launch grouped NVFP4 BF16-MMA (G=E/4 and G=1, fused & unfused) AND M2 per-group
-        // fallback loop + moe_sum_slots(fast=true/false) must all be bit-identical to unified moe_gate_up / moe_down.
-        Launch lm = TL;
-        lm.opt = &mma_opts;
-        if (moe_grouped_nvfp4_mma_takes(w_gu, R, top_k, H, &msc, lm) &&
-            moe_grouped_nvfp4_mma_takes(nvfp4_down, R, top_k, I, &msc, lm)) {
-          const size_t M_all = size_t(R) * top_k;
+        // Prefill (R=37): single-launch grouped NVFP4 (BF16-MMA moe_nvfp4=1, plus W4A4 moe_nvfp4=2 including down16 on
+        // sm_120a; G=E/4 and G=1, fused & unfused) AND M2 per-group fallback loop + moe_sum_slots(fast=true/false)
+        // must all be bit-identical to unified moe_gate_up / moe_down.
+        const size_t M_all = size_t(R) * top_k;
+        const size_t gu_q_s = size_t(w_gu.N) * H / 2, gu_s_s = size_t(w_gu.N) * H / 16;
+        const size_t dn_q_s = size_t(nvfp4_down.N) * I / 2, dn_s_s = size_t(nvfp4_down.N) * I / 16;
+        auto align256 = [](size_t n) { return (n + 255) / 256 * 256; };
+
+        auto check_grouped_prefill = [&](const char* kind_tag, int nvfp4_mode, bool use_down16) {
+          KernelOptions ko = mma_opts;
+          ko.moe_nvfp4 = nvfp4_mode;
+          Launch lm = TL;
+          lm.opt = &ko;
+          MoeScratch sc_local = msc;
+          uint8_t* a4_tmp = nullptr;
+          if (nvfp4_mode == 2) {
+            if (!moe_w4a4_supported() || (H % 128 != 0) || (I % 128 != 0)) return;
+            const size_t need_a4 = std::max(moe_a4_bytes(R, H), moe_a4_bytes(int(M_all), I));
+            if (!sc_local.a4 || sc_local.a4_bytes < need_a4) {
+              a4_tmp = dev<uint8_t>(need_a4);
+              sc_local.a4 = a4_tmp;
+              sc_local.a4_bytes = need_a4;
+            }
+          }
+          if (use_down16) sc_local.down16 = reinterpret_cast<__half*>(sc_local.down_buf);
+          if (!moe_grouped_nvfp4_takes(w_gu, R, top_k, H, &sc_local, lm) ||
+              !moe_grouped_nvfp4_takes(nvfp4_down, R, top_k, I, &sc_local, lm)) {
+            if (a4_tmp) cudaFree(a4_tmp);
+            return;
+          }
           float* raw_u = dev<float>(M_all * 2 * I);
           float* act_u = dev<float>(M_all * I);
           float* y_u = dev<float>(size_t(R) * H);
-          moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, false, raw_u, 2 * I, &msc,
+          moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, false, raw_u, 2 * I,
+                      &sc_local, lm);
+          moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_u, I, &sc_local,
                       lm);
-          moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_u, I, &msc, lm);
-          moe_down(act_u, I, nvfp4_down, d_eidx, d_ew, R, top_k, H, I, y_u, H, false, &msc, lm);
+          moe_down(act_u, I, nvfp4_down, d_eidx, d_ew, R, top_k, H, I, y_u, H, false, &sc_local, lm);
 
-          const size_t gu_q_s = size_t(w_gu.N) * H / 2, gu_s_s = size_t(w_gu.N) * H / 16;
-          const size_t dn_q_s = size_t(nvfp4_down.N) * I / 2, dn_s_s = size_t(nvfp4_down.N) * I / 16;
-          auto align256 = [](size_t n) { return (n + 255) / 256 * 256; };
           for (int G : {E / 4, 1}) {
             const int n_groups = E / G;
             const size_t gu_d_off = 0;
@@ -4230,12 +4251,13 @@ void test_inkling2_moe() {
             float* act_g = dev<float>(M_all * I);
             float* y_g = dev<float>(size_t(R) * H);
             moe_bank_gate_up_grouped_nvfp4(d_x, H, w_gu, gu_gt, d_eidx, R, top_k, I, H,
-                                           MoeAct{FLYX_MOE_SITU, beta, lb}, false, raw_g, 2 * I, &msc, lm);
+                                           MoeAct{FLYX_MOE_SITU, beta, lb}, false, raw_g, 2 * I, &sc_local, lm);
             const int gtok = moe_bank_gate_up_grouped_nvfp4(d_x, H, w_gu, gu_gt, d_eidx, R, top_k, I, H,
-                                                            MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_g, I, &msc, lm);
-            moe_bank_down_grouped_nvfp4(act_g, I, nvfp4_down, dn_gt, d_eidx, d_ew, R, top_k, H, I, y_g, H, false, &msc,
-                                        lm, gtok);
-            const std::string gt_tag = "nvfp4 mma R=37 G=" + std::to_string(G);
+                                                            MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_g, I, &sc_local,
+                                                            lm);
+            moe_bank_down_grouped_nvfp4(act_g, I, nvfp4_down, dn_gt, d_eidx, d_ew, R, top_k, H, I, y_g, H, false,
+                                        &sc_local, lm, gtok);
+            const std::string gt_tag = std::string(kind_tag) + " R=37 G=" + std::to_string(G);
             expect_bits("grouped gate|up raw == unified " + gt_tag, down(raw_g, M_all * 2 * I),
                         down(raw_u, M_all * 2 * I));
             expect_bits("grouped gate|up SiTU == unified " + gt_tag, down(act_g, M_all * I), down(act_u, M_all * I));
@@ -4244,41 +4266,49 @@ void test_inkling2_moe() {
             for (uint8_t* p : d_grps) cudaFree(p);
           }
 
-          // M2: per-group fallback loop + moe_sum_slots(fast=true and fast=false) on NVFP4 BF16-MMA (non-uniform split).
-          float* act_loop = dev<float>(M_all * I);
-          float* y_fast = dev<float>(size_t(R) * H);
-          float* y_slow = dev<float>(size_t(R) * H);
-          const std::vector<std::pair<int, int>> splits = {{0, 3}, {3, 1}, {4, E - 4}};
-          MoeStaged gu_st = MoeStaged::none, dn_st = MoeStaged::none;
-          for (const auto& [first_e, cnt] : splits) {
-            ExpertMat gg = w_gu;
-            gg.n_experts = cnt;
-            gg.q = w_gu.q + size_t(first_e) * gu_q_s;
-            gg.s = w_gu.s + size_t(first_e) * gu_s_s;
-            if (gg.rs) gg.rs = w_gu.rs + first_e;
-            moe_bank_gate_up(d_x, H, gg, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_loop, I,
-                             &msc, lm, false, nullptr, BankRange{first_e, cnt, &gu_st});
+          if (nvfp4_mode == 1) {
+            // M2: per-group fallback loop + moe_sum_slots(fast=true and fast=false) on NVFP4 BF16-MMA (non-uniform split).
+            float* act_loop = dev<float>(M_all * I);
+            float* y_fast = dev<float>(size_t(R) * H);
+            float* y_slow = dev<float>(size_t(R) * H);
+            const std::vector<std::pair<int, int>> splits = {{0, 3}, {3, 1}, {4, E - 4}};
+            MoeStaged gu_st = MoeStaged::none, dn_st = MoeStaged::none;
+            for (const auto& [first_e, cnt] : splits) {
+              ExpertMat gg = w_gu;
+              gg.n_experts = cnt;
+              gg.q = w_gu.q + size_t(first_e) * gu_q_s;
+              gg.s = w_gu.s + size_t(first_e) * gu_s_s;
+              if (gg.rs) gg.rs = w_gu.rs + first_e;
+              moe_bank_gate_up(d_x, H, gg, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_loop, I,
+                               &sc_local, lm, false, nullptr, BankRange{first_e, cnt, &gu_st});
+            }
+            for (const auto& [first_e, cnt] : splits) {
+              ExpertMat gd = nvfp4_down;
+              gd.n_experts = cnt;
+              gd.q = nvfp4_down.q + size_t(first_e) * dn_q_s;
+              gd.s = nvfp4_down.s + size_t(first_e) * dn_s_s;
+              if (gd.rs) gd.rs = nvfp4_down.rs + first_e;
+              moe_bank_down(act_loop, I, gd, d_eidx, d_ew, R, top_k, H, I, y_fast, H, false, &sc_local, lm, nullptr, 0,
+                            {BankRange{first_e, cnt, &dn_st}, true});
+            }
+            moe_sum_slots(sc_local.down_buf, d_ew, R, top_k, H, y_fast, false, lm.st, /*fast=*/true);
+            moe_sum_slots(sc_local.down_buf, d_ew, R, top_k, H, y_slow, false, lm.st, /*fast=*/false);
+            expect_bits("prefill fallback loop gate|up == unified nvfp4 mma R=37", down(act_loop, M_all * I),
+                        down(act_u, M_all * I));
+            expect_bits("prefill fallback loop down (fast sum) == unified nvfp4 mma R=37", down(y_fast, size_t(R) * H),
+                        down(y_u, size_t(R) * H));
+            expect_bits("prefill fallback loop down (slow sum) == unified nvfp4 mma R=37", down(y_slow, size_t(R) * H),
+                        down(y_u, size_t(R) * H));
+            for (void* q : {(void*)act_loop, (void*)y_fast, (void*)y_slow}) cudaFree(q);
           }
-          for (const auto& [first_e, cnt] : splits) {
-            ExpertMat gd = nvfp4_down;
-            gd.n_experts = cnt;
-            gd.q = nvfp4_down.q + size_t(first_e) * dn_q_s;
-            gd.s = nvfp4_down.s + size_t(first_e) * dn_s_s;
-            if (gd.rs) gd.rs = nvfp4_down.rs + first_e;
-            moe_bank_down(act_loop, I, gd, d_eidx, d_ew, R, top_k, H, I, y_fast, H, false, &msc, lm, nullptr, 0,
-                          {BankRange{first_e, cnt, &dn_st}, true});
-          }
-          moe_sum_slots(msc.down_buf, d_ew, R, top_k, H, y_fast, false, lm.st, /*fast=*/true);
-          moe_sum_slots(msc.down_buf, d_ew, R, top_k, H, y_slow, false, lm.st, /*fast=*/false);
-          expect_bits("prefill fallback loop gate|up == unified nvfp4 mma R=37", down(act_loop, M_all * I),
-                      down(act_u, M_all * I));
-          expect_bits("prefill fallback loop down (fast sum) == unified nvfp4 mma R=37", down(y_fast, size_t(R) * H),
-                      down(y_u, size_t(R) * H));
-          expect_bits("prefill fallback loop down (slow sum) == unified nvfp4 mma R=37", down(y_slow, size_t(R) * H),
-                      down(y_u, size_t(R) * H));
-          for (void* q : {(void*)raw_u, (void*)act_u, (void*)y_u, (void*)act_loop, (void*)y_fast, (void*)y_slow})
-            cudaFree(q);
-        }
+
+          for (void* q : {(void*)raw_u, (void*)act_u, (void*)y_u}) cudaFree(q);
+          if (a4_tmp) cudaFree(a4_tmp);
+        };
+
+        check_grouped_prefill("nvfp4 mma", 1, false);
+        check_grouped_prefill("nvfp4 w4a4", 2, false);
+        check_grouped_prefill("nvfp4 w4a4 down16", 2, true);
       }
 
       // The CPU path's fast dots (Gate 4) on the same rows: its quantizer gives the staged rows; its dots over

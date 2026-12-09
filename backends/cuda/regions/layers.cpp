@@ -3269,10 +3269,10 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
         !f.separate_gate_up && !f.act.bias && !f.down_b && !f.lora && f.paged_group_bases_dev &&
         f.paged_group_experts > 0 && moe_grouped_dp4a_takes(f.gate_up, R, K, H, msc, L) &&
         moe_grouped_dp4a_takes(f.down, R, K, I, msc, L);
-    const bool use_grouped_nvfp4_mma =
+    const bool use_grouped_nvfp4 =
         !use_grouped_dp4a && !f.separate_gate_up && !f.act.bias && !f.down_b && !f.lora && f.paged_group_bases_dev &&
-        f.paged_group_experts > 0 && moe_grouped_nvfp4_mma_takes(f.gate_up, R, K, H, msc, L) &&
-        moe_grouped_nvfp4_mma_takes(f.down, R, K, I, msc, L);
+        f.paged_group_experts > 0 && moe_grouped_nvfp4_takes(f.gate_up, R, K, H, msc, L) &&
+        moe_grouped_nvfp4_takes(f.down, R, K, I, msc, L);
     if (use_grouped_dp4a) {
       const bool pre_q8 = staged_ok && ps.round && x_staged_moe_q8 &&
                           (!moe_q8_mins(f.gate_up) || x_staged_moe_mins) && moe_round_q8(f.gate_up, R, K, H, msc, L);
@@ -3352,9 +3352,9 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
         moe_bank_down_grouped(rv.b.moe_act, I, f.down, gt_dn, rv.b.moe_idx, rv.b.moe_w, R, K, H, I, down_out, H,
                               moe_sum_adds(f), msc, L, nullptr, grouped, {BankRange{}, false}, false);
       }
-    } else if (use_grouped_nvfp4_mma) {
-      // Single-launch grouped NVFP4 BF16-MMA prefill across all E experts (bit-identical to unified moe_gate_up/down,
-      // eliminating the 32-launch / 32-group_tasks per-group loop on NVFP4 visits).
+    } else if (use_grouped_nvfp4) {
+      // Single-launch grouped NVFP4 prefill across all E experts (W4A4 on sm_120a with moe_nvfp4=2, else BF16-MMA;
+      // bit-identical to unified moe_gate_up/down, eliminating the 32-launch / 32-group_tasks per-group loop).
       const int grouped = moe_bank_gate_up_grouped_nvfp4(moe_in, H, f.gate_up, gt_gu, rv.b.moe_idx, R, K, I, H, f.act,
                                                          fused, fused ? rv.b.moe_act : rv.b.moe_gu,
                                                          fused ? I : 2 * I, msc, L);
@@ -3364,7 +3364,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
       moe_bank_down_grouped_nvfp4(rv.b.moe_act, I, f.down, gt_dn, rv.b.moe_idx, rv.b.moe_w, R, K, H, I, down_out, H,
                                   moe_sum_adds(f), msc, L, grouped);
     } else {
-      // Non-NVFP4-MMA prefill (e.g. Q8_0 coda visits) or non-uniform group fallback: loop over all paged expert_group
+      // Non-NVFP4 prefill (e.g. Q8_0 coda visits) or non-uniform group fallback: loop over all paged expert_group
       // objects, quantizing inputs once via shared MoeStaged and running one final weighted reduction.
       MoeStaged gu_staged = MoeStaged::none;
       MoeStaged dn_staged = MoeStaged::none;
