@@ -259,7 +259,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
       throw std::invalid_argument(std::string("paged PagedRuntime::load_plan: object '") + (fo.name ? fo.name : "") +
                                   "' declares keep=resident with resident=0");
     }
-    if (fo.keep == FLYX_RES_KEEP_HOST_READ && fo.host_pageable != 0) {
+    if (fo.keep == FLYX_RES_KEEP_HOST_READ && fo.host_pageable > 0) {
       throw std::invalid_argument(std::string("paged PagedRuntime::load_plan: object '") + (fo.name ? fo.name : "") +
                                   "' declares keep=host_read with host_pageable=1 (host_read requires pinned memory)");
     }
@@ -305,6 +305,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
     const uint64_t key = fo.key ? fo.key : fallback_key(fo);
     auto it = key_to_id_.find(key);
     int tid = -1;
+    const int8_t stated_tier = fo.host_pageable < 0 ? int8_t(-1) : (fo.host_pageable != 0 ? int8_t(1) : int8_t(0));
     if (it == key_to_id_.end()) {
       ObjectDesc d;
       d.name = fo.name ? fo.name : "";
@@ -317,16 +318,21 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
       d.key = key;
       d.slices = std::max<int>(fo.slices, 1);
       d.persistent = fo.persistent != 0;
-      d.host_pageable = fo.host_pageable != 0;
+      d.host_pageable = (stated_tier > 0);
+      d.planned_host_pageable = stated_tier;
       d.bytes = size_t(fo.bytes);
       d.va_bytes = size_t(std::max(fo.max_bytes, fo.bytes));
       tid = table_.add_object(d);
       key_to_id_.emplace(key, tid);
     } else {
       tid = it->second;
+      const bool has_ext = table_.get(tid).external_host != nullptr;
       table_.set_logical_bytes(tid, size_t(fo.bytes));
-      if (plan->phase == 2u || fo.keep != FLYX_RES_KEEP_RESIDENT) {
-        table_.set_host_pageable(tid, fo.host_pageable != 0);
+      table_.set_planned_host_pageable(tid, stated_tier);
+      // Keep ObjectRecord::host_pageable describing the actual host slab: never overwrite from plans that state
+      // no tier (< 0, floor/decode plans) or once a host slab is bound (bind_weights updates it on a re-tier move).
+      if (stated_tier >= 0 && !has_ext && (plan->phase == 2u || fo.keep != FLYX_RES_KEEP_RESIDENT)) {
+        table_.set_host_pageable(tid, stated_tier != 0);
       }
     }
     tid_keep[tid] = fo.keep;

@@ -2325,6 +2325,12 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
   }
 }
 
+static int legacy_migratable_host_bytes(flyx_bmodel* m, uint64_t* out_bytes) {
+  if (!out_bytes) return fail("legacy_migratable_host_bytes: null out_bytes");
+  *out_bytes = m ? paged::legacy_migratable_host_bytes(m) : 0;
+  return 0;
+}
+
 int measure_layer_move(flyx_bmodel* m, uint32_t layer, flyx_layer_residency_cost* cost) try {
   if (!m || !cost) return fail("measure_layer_move: missing model or output");
   *cost = {};
@@ -2440,6 +2446,7 @@ const flyx_backend_api kApi = {
     startup_measure_clocked_stages,
     expert_move_room,
     set_resource_plan,
+    legacy_migratable_host_bytes,
 };
 
 }  // namespace flyx::cuda

@@ -176,6 +176,7 @@ class StepExecutor {
   // Pull dirtiness clears queued per ring slot, applied once that slot's event has completed (M-5).
   void queue_pull_clears(size_t slot, const std::vector<StepPiece>& pieces);
   void commit_pending_pull_clears(size_t slot);
+  void reclaim_completed_pulls();
   void commit_all_pull_clears();  // after the copy stream has drained
   // Release every range acquired during this pass, newest first (best effort, never throws). Resident holds are
   // PagedRuntime-owned and deliberately not in this list. Used by abort_pass (silent) and start_pass cleanup.

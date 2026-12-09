@@ -91,6 +91,6 @@ bool check_hand_plan_shape(const HandPlan& plan, const interfaces::ManifestReque
 // with WalkOptions::detail; without it the breakdown is by placement category.
 bool check_hand_plan_fit(const WalkResult& walk_result, const interfaces::ResourceManifest& manifest,
                          uint64_t device_budget_bytes, uint64_t pinned_budget_bytes, std::string* err,
-                         uint64_t ram_budget_bytes = 0);
+                         uint64_t ram_budget_bytes = 0, uint64_t legacy_freed_host_bytes = 0);
 
 }  // namespace flyx::plan

@@ -103,7 +103,9 @@ extern "C" {
 /* ABI 104: streaming arena for Keep::streamed objects (DESIGN_paged-inkling.md §12.2): flyx_res_keep enum and
  * flyx_res_object::keep, flyx_res_piece::arena_offset and copy_group (coalesced H2D spans), and
  * flyx_resource_plan::stream_arena_bytes / stream_arena_align / out_active_classes_mask. */
-#define FLYX_BACKEND_ABI_VERSION 104u
+/* ABI 105: expose legacy_migratable_host_bytes so RAM fit credits legacy host caches that paged migration
+ * releases layer-by-layer rather than double-charging old and new weight copies during load. */
+#define FLYX_BACKEND_ABI_VERSION 105u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -2135,7 +2137,8 @@ typedef struct {
   uint64_t bytes;        /* logical bytes for this request */
   uint64_t max_bytes;    /* max VA span reserved once across planner shapes */
   const char* name;
-  int32_t host_pageable; /* ABI 102: 1 = host copy lives in pageable RAM, staged into the pinned ring before pulls */
+  int32_t host_pageable; /* ABI 102: -1 = unspecified by plan (keep existing tier; host_read implies pinned),
+                          * 0 = pinned host copy, 1 = pageable host copy staged into the pinned ring before pulls */
   uint32_t expert_first; /* ABI 103: expert_group first routed expert id in this object (0 otherwise) */
   uint32_t expert_count; /* ABI 103: expert_group routed expert count in this object (0 otherwise) */
   int32_t keep;          /* ABI 104: flyx_res_keep (resident, streamed, lent, host_read) */
@@ -2596,6 +2599,9 @@ typedef struct flyx_backend_api {
    * per-step workspace bytes) so the backend executes directly from the manifest without making placement decisions.
    * plan == NULL clears the active step plan. Returns 0 on success, negative on error. */
   int (*set_resource_plan)(flyx_bmodel* m, const flyx_resource_plan* plan);
+  /* ABI 105: optional. Return the legacy host weight bytes currently held by `m` that paged migration will free
+   * layer-by-layer (0 if unoffloaded or already migrated). */
+  int (*legacy_migratable_host_bytes)(flyx_bmodel* m, uint64_t* out_bytes);
 } flyx_backend_api;
 
 /* A backend of this ABI, its whole table: the core and its backends are built together, and a table of any other ABI

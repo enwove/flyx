@@ -13884,7 +13884,11 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
       if (api_->host_pinned(&usage, &cap) == 0 && cap > 0) pinned_budget = cap;
     }
     const uint64_t ram_available = os::system_memory().available;
-    if (!plan::check_hand_plan_fit(check_wr, check_m, vram_budget, pinned_budget, &why, ram_available)) {
+    uint64_t legacy_freed = 0;
+    if (api_->legacy_migratable_host_bytes) {
+      (void)api_->legacy_migratable_host_bytes(bm_, &legacy_freed);
+    }
+    if (!plan::check_hand_plan_fit(check_wr, check_m, vram_budget, pinned_budget, &why, ram_available, legacy_freed)) {
       resource_plan_error_ = why;
       if (err) *err = why;
       return false;
@@ -14136,6 +14140,12 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
     resource_plan_error_ = berr ? berr : "set_resource_plan failed";
     if (err) *err = resource_plan_error_;
     return false;
+  }
+  for (const auto& o : manifest.objects) {
+    if (wp.keep[size_t(o.id)] == plan::Keep::host_read) {
+      const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
+      session_pinned_keys_.insert(k);
+    }
   }
   active_resource_phase_ = 1;
   active_prefill_res_rows_ = 0;

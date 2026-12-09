@@ -89,18 +89,20 @@ size_t compute_stage_ring_bytes(const StepLists& lists) {
     }
   };
 
+  const int ahead = std::max(1, lists.pull_ahead);
   emit_stage(lists.stage_before_first);
   emit_pull(lists.pull_before_first, slot_for(-1));
   for (size_t s = 0; s < lists.steps.size(); ++s) {
+    const int64_t done_issuer = int64_t(s) - int64_t(ahead);
+    if (done_issuer >= -1) emit_reclaim(slot_for(done_issuer));
     const int cur = slot_for(int64_t(s));
-    emit_reclaim(cur);
     emit_stage(lists.steps[s].stage);
     emit_pull(lists.steps[s].pull_for_next, cur);
   }
 
   const size_t max_piece_aligned = align_up(max_piece);
   const size_t lo = std::max(size_t(ring_slots) * max_piece_aligned, peak_live);
-  const size_t hi = std::max(lo, peak_live + 2 * max_piece_aligned);
+  size_t hi = std::max(lo, peak_live + 2 * max_piece_aligned);
 
   struct LiveSpan {
     size_t off = 0;
@@ -154,6 +156,7 @@ size_t compute_stage_ring_bytes(const StepLists& lists) {
   };
 
   if (fits(lo)) return lo;
+  while (!fits(hi)) hi *= 2;
   size_t l = align == 1 ? lo : (lo / align);
   size_t h = align == 1 ? hi : ((hi + align - 1) / align);
   while (l < h) {
@@ -161,7 +164,12 @@ size_t compute_stage_ring_bytes(const StepLists& lists) {
     if (fits(mid * align)) h = mid;
     else l = mid + 1;
   }
-  return h * align;
+  const size_t res = h * align;
+  if (!fits(res)) {
+    throw std::logic_error("paged compute_stage_ring_bytes: binary search result (" + std::to_string(res) +
+                           " B) does not fit ring schedule");
+  }
+  return res;
 }
 
 StepExecutor::StepExecutor(ObjectTable& table) : table_(table) {}
@@ -280,6 +288,8 @@ size_t StepExecutor::alloc_stage_space(size_t aligned_len) {
   };
 
   size_t off = 0;
+  if (try_alloc(&off)) return off;
+  reclaim_completed_pulls();
   while (!try_alloc(&off)) {
     if (stage_live_.empty()) {
       throw std::runtime_error("paged StepExecutor::issue_stage: staging ring buffer exhausted");
@@ -452,6 +462,26 @@ void StepExecutor::commit_pending_pull_clears(size_t slot) {
     pending_pull_clears_[slot].clear();
   }
   if (has_stage) reclaim_stage_slot(int(slot));
+}
+
+void StepExecutor::reclaim_completed_pulls() {
+  for (size_t slot = 0; slot < pull_done_.size(); ++slot) {
+    bool has_stage = false;
+    for (const auto& e : stage_live_) {
+      if (e.pull_slot == int(slot)) {
+        has_stage = true;
+        break;
+      }
+    }
+    const bool has_clears = slot < pending_pull_clears_.size() && !pending_pull_clears_[slot].empty();
+    if (!has_clears && !has_stage) continue;
+    const cudaError_t q = cudaEventQuery(pull_done_[slot]);
+    if (q == cudaSuccess) {
+      commit_pending_pull_clears(slot);
+    } else if (q != cudaErrorNotReady) {
+      CK(q);
+    }
+  }
 }
 
 void StepExecutor::commit_all_pull_clears() {
@@ -702,7 +732,8 @@ void StepExecutor::issue_pull(const std::vector<StepPiece>& pieces, cudaEvent_t 
       const uint8_t* src_ptr = rec.host_ptr() + p.offset;
       bool from_stage = false;
       for (auto it = stage_pending_.begin(); it != stage_pending_.end(); ++it) {
-        if (it->piece.object == p.object && it->piece.offset == p.offset && it->piece.bytes == p.bytes) {
+        if (it->piece.object == p.object && it->piece.slice == p.slice && it->piece.offset == p.offset &&
+            it->piece.bytes == p.bytes) {
           wait_stage(it->seq);
           src_ptr = stage_buf_ + it->ring_off;
           from_stage = true;
@@ -711,22 +742,27 @@ void StepExecutor::issue_pull(const std::vector<StepPiece>& pieces, cudaEvent_t 
           break;
         }
       }
+      if (rec.host_pageable && !from_stage) {
+        throw std::logic_error("paged StepExecutor::issue_pull: pageable object '" + rec.name + "' slice " +
+                               std::to_string(p.slice) + " [" + std::to_string(p.offset) + ", " +
+                               std::to_string(p.offset + p.bytes) +
+                               ") has no matching staged piece (refusing direct pull from pageable memory)");
+      }
       resolved.push_back({&p, src_ptr, from_stage});
     }
 
     auto same_host_alloc = [](const ResolvedPull& a, const ResolvedPull& b) -> bool {
       if (a.staged && b.staged) return true;  // both inside single contiguous stage_buf_
       if (a.staged != b.staged) return false;
-      if (a.piece->object == b.piece->object) return true;
       unsigned long long id_a = 0, id_b = 0;
       const auto& drv = vmm::driver();
-      if (drv.pointer_get_attr(&id_a, CU_POINTER_ATTRIBUTE_BUFFER_ID, reinterpret_cast<CUdeviceptr>(a.src)) ==
-              CUDA_SUCCESS &&
-          drv.pointer_get_attr(&id_b, CU_POINTER_ATTRIBUTE_BUFFER_ID, reinterpret_cast<CUdeviceptr>(b.src)) ==
+      if (drv.pointer_get_attr(&id_a, CU_POINTER_ATTRIBUTE_BUFFER_ID, reinterpret_cast<CUdeviceptr>(a.src)) !=
+              CUDA_SUCCESS ||
+          drv.pointer_get_attr(&id_b, CU_POINTER_ATTRIBUTE_BUFFER_ID, reinterpret_cast<CUdeviceptr>(b.src)) !=
               CUDA_SUCCESS) {
-        return id_a == id_b;
+        return false;  // fail closed: never coalesce across host pointers whose BUFFER_ID cannot be verified
       }
-      return true;
+      return id_a == id_b;
     };
 
     size_t i = 0;
@@ -1047,8 +1083,8 @@ void StepExecutor::begin_step(size_t step_index) {
       }
     }
 
-    // 3b. Reclaim completed staging ring slots from ring_size steps ago before emitting this step's stage pieces.
-    if (step_index >= ahead) commit_pending_pull_clears(cur);
+    // 3b. Reclaim staging ring space for any pull that already completed on copy_stream_.
+    reclaim_completed_pulls();
 
     // 3c. Stage this step's pageable pieces into the pinned ring (CPU thread, overlapped with compute).
     issue_stage(step.stage);
@@ -1283,6 +1319,15 @@ void StepExecutor::finish_pass() {
   // Commit any trailing async write-backs now that copy_stream_ has drained.
   for (size_t slot = 0; slot < wb_pending_.size(); ++slot) commit_pending_wb(slot);
   commit_all_pull_clears();
+  const size_t unconsumed_stage_count = stage_pending_.size();
+  std::string unconsumed_stage_desc;
+  if (unconsumed_stage_count > 0) {
+    const auto& first_stage = stage_pending_.front().piece;
+    const auto& rec = table_.get(first_stage.object);
+    unconsumed_stage_desc = "'" + rec.name + "' slice " + std::to_string(first_stage.slice) + " [" +
+                            std::to_string(first_stage.offset) + ", " +
+                            std::to_string(first_stage.offset + first_stage.bytes) + ")";
+  }
   stop_stage_pool();
   release_stage_ring();
 
@@ -1320,6 +1365,10 @@ void StepExecutor::finish_pass() {
     } catch (...) {
     }
   }
+  if (unconsumed_stage_count > 0) {
+    throw std::logic_error("paged StepExecutor::finish_pass: " + std::to_string(unconsumed_stage_count) +
+                           " staged piece(s) were never consumed by a pull; first: " + unconsumed_stage_desc);
+  }
   if (!leftover.empty()) {
     stats_.unreleased_pass_acquisitions += leftover.size();
     stats_.unreleased_pass_bytes += leftover_bytes;
@@ -1344,6 +1393,10 @@ void StepExecutor::finish_pass() {
   current_step_ = 0;
   state_ = PassState::Idle;
 
+  if (unconsumed_stage_count > 0) {
+    throw std::logic_error("paged StepExecutor::finish_pass: " + std::to_string(unconsumed_stage_count) +
+                           " staged piece(s) were never consumed by a pull; first: " + unconsumed_stage_desc);
+  }
   if (!leftover.empty()) {
     const PassAcquisition& first = leftover.front();
     const auto& rec = table_.get(first.piece.object);

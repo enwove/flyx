@@ -787,6 +787,36 @@ LayerRing::PagedImageCopy LayerRing::extract_blocks_for_paged(flyx_bmodel* m, st
   return out;
 }
 
+size_t LayerRing::release_resident_host_caches(flyx_bmodel* m) {
+  size_t total_freed = 0;
+  for (auto& band : bands_) {
+    if (!band.pages.bytes()) continue;
+    const size_t freed = band.pages.release_resident_host_caches();
+    total_freed += freed;
+  }
+  if (total_freed > 0 && m) {
+    m->host_bytes = m->host_bytes >= total_freed ? m->host_bytes - total_freed : 0;
+    const size_t prev = m->pinned_bytes.load(std::memory_order_relaxed);
+    m->pinned_bytes.store(prev >= total_freed ? prev - total_freed : 0, std::memory_order_relaxed);
+  }
+  return total_freed;
+}
+
+size_t LayerRing::paged_migratable_host_bytes() const {
+  size_t total = 0;
+  for (const auto& band : bands_) {
+    if (band.pages.bytes()) total += band.pages.pinned_bytes();
+  }
+  for (const auto& img : images) {
+    if (img.pinned) {
+      total += img.bytes;
+    } else if (!img.pageable.empty()) {
+      total += img.bytes;
+    }
+  }
+  return total;
+}
+
 void LayerRing::release_paged_blocks(flyx_bmodel* m, std::span<const int> blocks) {
   finish_samples();
   if (ring_) {
@@ -807,9 +837,11 @@ void LayerRing::release_paged_blocks(flyx_bmodel* m, std::span<const int> blocks
       m->host_bytes = m->host_bytes >= img.bytes ? m->host_bytes - img.bytes : 0;
       const size_t prev = m->pinned_bytes.load(std::memory_order_relaxed);
       m->pinned_bytes.store(prev >= img.bytes ? prev - img.bytes : 0, std::memory_order_relaxed);
+    } else if (!img.pageable.empty()) {
+      m->host_bytes = m->host_bytes >= img.bytes ? m->host_bytes - img.bytes : 0;
     }
     img.host = nullptr;
-    img.pageable.clear();
+    std::vector<uint8_t>().swap(img.pageable);
     img.planes.clear();
     img.runs.clear();
     img.fixups.clear();

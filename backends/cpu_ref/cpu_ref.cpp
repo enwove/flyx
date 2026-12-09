@@ -3882,6 +3882,7 @@ const flyx_backend_api kApi = {
     nullptr,  // startup_measure_clocked_stages
     nullptr,  // expert_move_room
     nullptr,  // set_resource_plan
+    nullptr,  // legacy_migratable_host_bytes
 };
 
 }  // namespace

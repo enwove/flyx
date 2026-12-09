@@ -124,18 +124,22 @@ uint64_t compute_stage_ring_bytes(const WalkResult& r, int pull_ahead, uint64_t 
     }
   };
 
+  const int ahead = std::max(1, pull_ahead);
   emit_stage(r.stage_before_first);
   emit_pull(r.pull_before_first, slot_for(-1));
   for (size_t s = 0; s < r.steps.size(); ++s) {
+    // Reclaim the batch whose H2D pull finishes for step s (issuer = s - pull_ahead), leaving only the
+    // stage_ahead unpulled batches plus pull_ahead in-flight pulls in the ring rather than waiting for slot reuse.
+    const int64_t done_issuer = int64_t(s) - int64_t(ahead);
+    if (done_issuer >= -1) emit_reclaim(slot_for(done_issuer));
     const int cur = slot_for(int64_t(s));
-    emit_reclaim(cur);
     emit_stage(r.steps[s].stage);
     emit_pull(r.steps[s].pull_for_next, cur);
   }
 
   const uint64_t max_piece_aligned = align_up(max_stage_piece_bytes);
   const uint64_t lo = std::max(uint64_t(ring_slots) * max_piece_aligned, peak_live);
-  const uint64_t hi = std::max(lo, peak_live + 2 * max_piece_aligned);
+  uint64_t hi = std::max(lo, peak_live + 2 * max_piece_aligned);
 
   struct LiveSpan {
     uint64_t off = 0;
@@ -193,6 +197,7 @@ uint64_t compute_stage_ring_bytes(const WalkResult& r, int pull_ahead, uint64_t 
   };
 
   if (fits(lo)) return lo;
+  while (!fits(hi)) hi *= 2;
   uint64_t l = align == 1 ? lo : (lo / align);
   uint64_t h = align == 1 ? hi : ((hi + align - 1) / align);
   while (l < h) {
@@ -200,7 +205,12 @@ uint64_t compute_stage_ring_bytes(const WalkResult& r, int pull_ahead, uint64_t 
     if (fits(mid * align)) h = mid;
     else l = mid + 1;
   }
-  return h * align;
+  const uint64_t res = h * align;
+  if (!fits(res)) {
+    throw std::logic_error("compute_stage_ring_bytes: binary search result (" + std::to_string(res) +
+                           " B) does not fit ring schedule");
+  }
+  return res;
 }
 
 }  // namespace
@@ -348,11 +358,16 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
   std::vector<int> host_first_pull(m.objects.size(), kNoStep), host_last_pull(m.objects.size(), -1);
   std::vector<int> host_first_use(m.objects.size(), kNoStep), host_last_use(m.objects.size(), -1);
   uint64_t max_stage_piece_bytes = 0;
+  auto is_weight_kind = [](ObjectKind k) {
+    return k == ObjectKind::dense_weights || k == ObjectKind::expert_group || k == ObjectKind::embed_weights ||
+           k == ObjectKind::head_weights || k == ObjectKind::drafter_weights;
+  };
   for (const ResourceObject& o : m.objects) {
     if (plan.keep[size_t(o.id)] == Keep::resident) {
       r.resident_bytes += o.bytes;
       for (size_t s = 0; s < n; ++s) item(int(s), o.id, 0, Keep::resident, false, o.bytes);
-    } else if (plan.keep[size_t(o.id)] == Keep::host_read) {
+    }
+    if (plan.keep[size_t(o.id)] == Keep::host_read || is_weight_kind(o.kind)) {
       needs_host[size_t(o.id)] = 1;
     }
   }
@@ -582,10 +597,6 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
   // final), and the walk frees it there via release_host. host_bytes_ever_needed stays the plain sum for callers
   // that need the ever-touched total; the peak is the number pinned-pool sizing and fit checks must use.
   {
-    auto is_weight_kind = [](ObjectKind k) {
-      return k == ObjectKind::dense_weights || k == ObjectKind::expert_group || k == ObjectKind::embed_weights ||
-             k == ObjectKind::head_weights || k == ObjectKind::drafter_weights;
-    };
     std::vector<std::array<uint64_t, 12>> host_by_step(n);
     for (auto& a : host_by_step) a.fill(0);
     for (const ResourceObject& o : m.objects) {
@@ -841,10 +852,11 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
     fo.slices = o.slices;
     fo.persistent = o.persistent ? 1 : 0;
     fo.resident = (walk_plan && k == Keep::resident) ? 1 : 0;
-    fo.host_pageable = (walk_plan && o.id >= 0 && size_t(o.id) < walk_plan->host_pageable.size() &&
-                        walk_plan->host_pageable[size_t(o.id)] != 0)
-                           ? 1
-                           : 0;
+    if (walk_plan && o.id >= 0 && size_t(o.id) < walk_plan->host_pageable.size()) {
+      fo.host_pageable = walk_plan->host_pageable[size_t(o.id)] != 0 ? 1 : 0;
+    } else {
+      fo.host_pageable = -1;
+    }
     fo.keep = keep_to_abi(k);
     fo.key = key;
     fo.bytes = o.bytes;

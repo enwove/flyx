@@ -318,6 +318,13 @@ void fit_refusals_name_the_peak() {
     check(contains(err, "private pageable") && contains(err, "500 bytes") && contains(err, "499 bytes") &&
               contains(err, "shortfall 1 bytes"),
           "the RAM refusal names private pageable bytes, available RAM and shortfall: " + err);
+    check(plan::check_hand_plan_fit(pw, m, 220, 300, &err, 200, 300),
+          "legacy bytes freed by migration credit against final private bytes (500 - 300 <= 200)");
+    check(!plan::check_hand_plan_fit(pw, m, 220, 300, &err, 199, 300),
+          "net need exceeding available RAM refuses even after crediting legacy freed bytes");
+    check(contains(err, "legacy freed 300 bytes") && contains(err, "net need 200 bytes") &&
+              contains(err, "shortfall 1 bytes"),
+          "net RAM refusal names final private, legacy freed, net need, available, shortfall: " + err);
     check(plan::check_hand_plan_fit(pw, m, 220, 300, &err, 0), "a 0 RAM budget is unchecked");
     pw.private_pageable_bytes = 0;
     check(plan::check_hand_plan_fit(pw, m, 220, 300, &err, 100),
