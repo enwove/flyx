@@ -118,7 +118,12 @@ struct HostSlab {
           vmm::driver().free_va(vmm_va, rounded);
           vmm_va = 0;
         }
-        if (require_pinned) throw;
+        if (require_pinned && m && m->verbose) {
+          std::fprintf(stderr,
+                       "flyx-cuda: paged weights: pinned host allocation failed for %.1f MiB; falling back to pageable "
+                       "host slab (walk plan will stream instead of host_read)\n",
+                       double(rounded) / double(1 << 20));
+        }
       }
     }
 
@@ -187,6 +192,7 @@ struct ExpertGroupEntry {
   int part = 0;
   int first_expert = 0;
   int count = 0;
+  ExpertAddressSpace::PagedGroupLayout layout;
   HostSlab host;
   size_t packed_bytes = 0;
 };
@@ -257,8 +263,8 @@ struct PagedWeightsState {
   cudaStream_t copy_stream = nullptr;
   std::vector<DenseObject> dense_objs;
   std::vector<ExpertLayer> expert_layers;
-  std::unordered_map<int, size_t> block_to_dense;  // block index -> dense_objs index
-  std::unordered_set<int> resident_populated;      // table ids whose VRAM contents are already copied
+  std::unordered_map<int, size_t> block_to_dense;     // block index -> dense_objs index
+  std::unordered_map<int, size_t> resident_populated; // table id -> logical_bytes already populated in VRAM (M4)
 
   ~PagedWeightsState() {
     if (copy_stream) cudaStreamDestroy(copy_stream);
@@ -280,9 +286,25 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
   st.host_granule = vmm::granularity(/*host=*/true, st.device);
   CK(create_stream_flags(&st.copy_stream, cudaStreamNonBlocking));
 
-  // Release the legacy fixed expert prefill staging ring (~1 GiB VRAM) and optional resident-chunk host caches
-  // (~8-9 GiB pinned RAM on legacy WeightPages) before allocating paged HostSlabs.
-  if (m->offload->maps_experts()) {
+  // Release legacy resident-chunk host caches (~8-9 GiB pinned RAM on legacy WeightPages) only after checking
+  // whether all expert layers can migrate (M3: separate gate/up layers stay unpaged on MappedExpertPair).
+  const auto has_separate_experts = [&]() -> bool {
+    if (!m->offload->maps_experts()) return false;
+    for (const auto& blk : m->blocks) {
+      if (const auto* moe = std::get_if<MoeBlock>(&blk); moe && moe->mapped && moe->mapped->separate) return true;
+    }
+    return false;
+  }();
+  const bool migrate_experts = m->offload->maps_experts() && !has_separate_experts;
+  if (has_separate_experts) {
+    // M3: fail-soft when a model keeps separate gate and up expert matrices instead of refusing the model.
+    rt.set_active_classes_mask(rt.active_classes_mask() & ~object_class_bit(ObjectClass::expert_group));
+    if (m->verbose) {
+      std::fprintf(stderr,
+                   "flyx-cuda: paged bind_weights: leaving expert_group unpaged (separate gate/up matrices)\n");
+    }
+  }
+  if (migrate_experts) {
     m->offload->mapped_experts().release_prefill_ring(m);
     m->offload->mapped_experts().release_resident_host_caches(m);
   }
@@ -336,8 +358,8 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
 
   // Collect manifest weight objects from ObjectTable.
   int embed_tid = -1, head_tid = -1;
-  std::map<int, int> dense_tids;                     // physical layer -> tid
-  std::map<int, std::vector<std::pair<int, int>>> expert_tids;  // physical layer -> [(part, tid)]
+  std::map<int, int> dense_tids;               // physical layer -> tid
+  std::map<int, std::vector<int>> expert_tids; // physical layer -> [tid] sorted by manifest expert_first
   for (int tid = 0; tid < int(tbl.size()); ++tid) {
     const auto& rec = tbl.get(tid);
     if (!rec.active) continue;
@@ -345,9 +367,16 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
     else if (rec.kind == ObjectClass::head_weights) head_tid = tid;
     else if (rec.kind == ObjectClass::dense_weights && rec.owner_kind == 1) dense_tids[rec.owner_index] = tid;
     else if (rec.kind == ObjectClass::expert_group && rec.owner_kind == 1)
-      expert_tids[rec.owner_index].emplace_back(rec.part, tid);
+      expert_tids[rec.owner_index].push_back(tid);
   }
-  for (auto& [p, vec] : expert_tids) std::sort(vec.begin(), vec.end());
+  for (auto& [p, vec] : expert_tids) {
+    std::sort(vec.begin(), vec.end(), [&](int a, int b) {
+      const auto& ra = tbl.get(a);
+      const auto& rb = tbl.get(b);
+      if (ra.expert_first != rb.expert_first) return ra.expert_first < rb.expert_first;
+      return ra.part < rb.part;
+    });
+  }
 
   // Helper to migrate one dense/embed/head object (across all visits sharing physical layer) from LayerRing
   // into a HostSlab and immediately free its Band(s).
@@ -409,22 +438,22 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
   //    - Phase B: remaining layers (all-resident in VRAM, 0 old pinned RAM left), allocating across all Phase-B
   //      layers from highest `part` index down to 0 so streamed upper parts always get pinned VMM before lower
   //      resident parts spill to pageable host overflow.
-  if (m->offload->maps_experts() && !expert_tids.empty()) {
+  if (migrate_experts && !expert_tids.empty()) {
     auto& mapped_exp = m->offload->mapped_experts();
     struct PendingExpert {
       int p = -1;
       int init_res = 0;
       const MappedExpertPair* old_pair = nullptr;
-      const std::vector<std::pair<int, int>>* parts = nullptr;
+      const std::vector<int>* tids = nullptr;
       ExpertLayer el;
     };
     std::vector<PendingExpert> phase_a, phase_b;
-    for (const auto& [p, parts] : expert_tids) {
+    for (const auto& [p, tids] : expert_tids) {
       if (p < 0 || size_t(p) >= phys_wls.size())
         throw std::out_of_range("paged bind_weights: expert_group layer " + std::to_string(p) + " out of range");
       PendingExpert pe;
       pe.p = p;
-      pe.parts = &parts;
+      pe.tids = &tids;
       pe.el.physical_layer = p;
       pe.el.weight_layers = phys_wls[size_t(p)];
       for (int wl : pe.el.weight_layers) {
@@ -440,28 +469,58 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
       if (!moe0.mapped)
         throw std::logic_error("paged bind_weights: MoeBlock for layer " + std::to_string(p) + " is not mapped");
       pe.old_pair = moe0.mapped;
-      const int n_groups = int(parts.size());
+      const int n_groups = int(tids.size());
       const int E = moe0.n_experts;
-      const int G = (E + n_groups - 1) / n_groups;
       const int wl0 = pe.el.weight_layers.front();
       pe.init_res =
           size_t(wl0) < m->opt.layer_residency.size() ? m->opt.layer_residency[size_t(wl0)].resident_experts : 0;
       pe.el.n_experts = E;
-      pe.el.group_experts = G;
-      pe.el.layout = mapped_exp.describe_paged_group(*pe.old_pair, G);
       pe.el.groups.resize(size_t(n_groups));
+
+      // B2: Read expert_first and expert_count solely from the manifest objects (never part * constant or E / n_groups).
+      // Single-launch grouped kernels assume uniform group size G (so g = e / G, local_e = e % G with shared plane
+      // offsets); any non-uniform split sets group_experts = 0 and runs the per-group loop using each group's own layout.
+      int covered = 0;
+      int uniform_g = -1;
+      bool uniform = (n_groups > 0);
+      for (int gi = 0; gi < n_groups; ++gi) {
+        const auto& rec = tbl.get(tids[size_t(gi)]);
+        if (rec.expert_count == 0) {
+          throw std::logic_error("paged bind_weights: expert_group '" + rec.name +
+                                 "' has expert_count == 0 (manifest must declare exact [expert_first, expert_count))");
+        }
+        if (int(rec.expert_first) != covered || int(rec.expert_first + rec.expert_count) > E) {
+          throw std::logic_error("paged bind_weights: expert_group '" + rec.name + "' range [" +
+                                 std::to_string(rec.expert_first) + ", " +
+                                 std::to_string(rec.expert_first + rec.expert_count) +
+                                 ") is not contiguous at expected offset " + std::to_string(covered) + " of " +
+                                 std::to_string(E));
+        }
+        const int cnt = int(rec.expert_count);
+        if (uniform_g < 0) uniform_g = cnt;
+        else if (cnt != uniform_g) uniform = false;
+        covered += cnt;
+      }
+      if (covered != E) {
+        throw std::logic_error("paged bind_weights: layer " + std::to_string(p) + " expert_group objects cover " +
+                               std::to_string(covered) + " of " + std::to_string(E) + " experts");
+      }
+      pe.el.group_experts = uniform ? uniform_g : 0;
+      if (uniform) pe.el.layout = mapped_exp.describe_paged_group(*pe.old_pair, uniform_g);
       if (pe.init_res < E) phase_a.push_back(std::move(pe));
       else phase_b.push_back(std::move(pe));
     }
 
     auto copy_one_group = [&](PendingExpert& pe, int gi, bool require_pinned) {
-      const int part = (*pe.parts)[size_t(gi)].first;
-      const int tid = (*pe.parts)[size_t(gi)].second;
-      const int G = pe.el.group_experts;
-      const int first_exp = part * G;
-      const int count = std::min(G, pe.el.n_experts - first_exp);
+      const int tid = (*pe.tids)[size_t(gi)];
       const auto& rec = tbl.get(tid);
-      const size_t need = pe.el.layout.group_bytes;
+      const int first_exp = int(rec.expert_first);
+      const int count = int(rec.expert_count);
+      const ExpertAddressSpace::PagedGroupLayout lo =
+          (pe.el.group_experts > 0 && count == pe.el.group_experts)
+              ? pe.el.layout
+              : mapped_exp.describe_paged_group(*pe.old_pair, count);
+      const size_t need = lo.group_bytes;
       if (need > rec.logical_bytes) {
         throw std::out_of_range("paged bind_weights: " + rec.name + " packed bytes (" + std::to_string(need) +
                                 ") exceed manifest logical_bytes (" + std::to_string(rec.logical_bytes) + ")");
@@ -469,9 +528,10 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
       const size_t slab_bytes = std::max(need, rec.logical_bytes);
       auto& entry = pe.el.groups[size_t(gi)];
       entry.tid = tid;
-      entry.part = part;
+      entry.part = rec.part;
       entry.first_expert = first_exp;
       entry.count = count;
+      entry.layout = lo;
       entry.packed_bytes = need;
       entry.host.allocate(m, slab_bytes, require_pinned, st.device, st.host_granule);
       if (slab_bytes > need) {
@@ -480,7 +540,7 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
         else
           std::memset(entry.host.ptr() + need, 0, slab_bytes - need);
       }
-      mapped_exp.copy_group_to_host(*pe.old_pair, pe.el.layout, first_exp, count, entry.host.ptr(), slab_bytes,
+      mapped_exp.copy_group_to_host(*pe.old_pair, entry.layout, first_exp, count, entry.host.ptr(), slab_bytes,
                                     st.copy_stream);
       tbl.bind_external_host(tid, entry.host.ptr(), /*has_copy=*/true, slab_bytes);
     };
@@ -529,11 +589,11 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
     for (auto& pe : phase_a) {
       const int n_groups = int(pe.el.groups.size());
       for (int gi = n_groups - 1; gi >= 0; --gi) {
-        const int first_exp = (*pe.parts)[size_t(gi)].first * pe.el.group_experts;
+        const int first_exp = int(tbl.get((*pe.tids)[size_t(gi)]).expert_first);
         if (first_exp >= pe.init_res) copy_one_group(pe, gi, /*require_pinned=*/true);
       }
       for (int gi = n_groups - 1; gi >= 0; --gi) {
-        const int first_exp = (*pe.parts)[size_t(gi)].first * pe.el.group_experts;
+        const int first_exp = int(tbl.get((*pe.tids)[size_t(gi)]).expert_first);
         if (first_exp < pe.init_res) copy_one_group(pe, gi, /*require_pinned=*/false);
       }
       CK(cudaStreamSynchronize(st.copy_stream));
@@ -631,10 +691,12 @@ void bind_paged_weights(flyx_bmodel* m) {
     }
   }
 
-  // Drop resident_populated entries for any object that is no longer resident after load_plan.
+  // Drop resident_populated entries for any object that is no longer resident or whose logical size changed (M4).
   for (auto it = st.resident_populated.begin(); it != st.resident_populated.end();) {
-    const int tid = *it;
-    if (!is_object_resident(rt, tid) || tbl.get(tid).mapped_bytes < tbl.get(tid).logical_bytes)
+    const int tid = it->first;
+    const size_t populated_bytes = it->second;
+    const auto& rec = tbl.get(tid);
+    if (!is_object_resident(rt, tid) || rec.mapped_bytes < rec.logical_bytes || populated_bytes != rec.logical_bytes)
       it = st.resident_populated.erase(it);
     else
       ++it;
@@ -646,10 +708,11 @@ void bind_paged_weights(flyx_bmodel* m) {
 
   auto populate_if_resident = [&](int tid, const HostSlab& host) -> bool {
     if (!is_object_resident(rt, tid)) return false;
-    if (!st.resident_populated.count(tid)) {
-      const size_t n = tbl.get(tid).logical_bytes;
+    const size_t n = tbl.get(tid).logical_bytes;
+    auto it = st.resident_populated.find(tid);
+    if (it == st.resident_populated.end() || it->second != n) {
       copy_resident_object(rt, tid, host.ptr(), n, st.copy_stream);
-      st.resident_populated.insert(tid);
+      st.resident_populated[tid] = n;
       any_copy = true;
       resident_copied_bytes += n;
     }
@@ -707,16 +770,16 @@ void bind_paged_weights(flyx_bmodel* m) {
       pg.count = ge.count;
       pg.resident = resident;
       pg.host_read = host_read;
-      pg.gate_up = el.layout.gu_template;
-      pg.down = el.layout.dn_template;
+      pg.gate_up = ge.layout.gu_template;
+      pg.down = ge.layout.dn_template;
       pg.gate_up.n_experts = ge.count;
       pg.down.n_experts = ge.count;
       if (pg.gate_up.blk.data) pg.gate_up.blk.rows = ge.count * pg.gate_up.N;
       if (pg.down.blk.data) pg.down.blk.rows = ge.count * pg.down.N;
-      bind_expert_mat(pg.gate_up, base, el.layout.gu_data_off, el.layout.gu_scales_off, el.layout.gu_rs_off,
-                      el.layout.has_rs);
-      bind_expert_mat(pg.down, base, el.layout.dn_data_off, el.layout.dn_scales_off, el.layout.dn_rs_off,
-                      el.layout.has_rs);
+      bind_expert_mat(pg.gate_up, base, ge.layout.gu_data_off, ge.layout.gu_scales_off, ge.layout.gu_rs_off,
+                      ge.layout.has_rs);
+      bind_expert_mat(pg.down, base, ge.layout.dn_data_off, ge.layout.dn_scales_off, ge.layout.dn_rs_off,
+                      ge.layout.has_rs);
 
       if (resident) {
         res_experts += ge.count;
@@ -772,6 +835,99 @@ void bind_paged_weights(flyx_bmodel* m) {
 
 bool has_paged_weights(const flyx_bmodel* m) {
   return m && m->paged_weights && m->paged_weights->migrated;
+}
+
+bool plan_changes_paged_weights(const flyx_bmodel* m, const flyx_resource_plan* plan) {
+  if (!has_paged_weights(m) || !m->paged) return false;
+  if (!plan) return true;
+  if (plan->phase == 2u) return false;  // VA reservation only: keeps resident pins and bound bases untouched.
+  const PagedRuntime& rt = *m->paged;
+  const ObjectTable& tbl = rt.objects();
+  const PagedWeightsState& st = *m->paged_weights;
+
+  std::unordered_map<int, uint64_t> next_resident_bytes;
+  std::vector<int> manifest_to_tid(plan->n_objects, -1);
+  for (uint32_t i = 0; i < plan->n_objects; ++i) {
+    const flyx_res_object& fo = plan->objects[i];
+    const uint64_t key = fo.key ? fo.key
+                                : ((uint64_t(uint32_t(fo.kind)) << 56) | (uint64_t(uint32_t(fo.owner_kind)) << 48) |
+                                   (uint64_t(uint32_t(fo.owner_index) & 0xFFFFFFu) << 24) |
+                                   uint64_t(uint32_t(fo.part) & 0xFFFFFFu));
+    const int tid = rt.find_object_by_key(key);
+    if (fo.id >= 0 && uint32_t(fo.id) < manifest_to_tid.size()) manifest_to_tid[size_t(fo.id)] = tid;
+    else manifest_to_tid[i] = tid;
+    if (tid >= 0 && fo.resident != 0 && fo.bytes > 0) next_resident_bytes[tid] = fo.bytes;
+  }
+  std::unordered_set<int> next_streamed;
+  auto mark_piece = [&](const flyx_res_piece& fp) {
+    if (fp.bytes == 0 || fp.object < 0 || size_t(fp.object) >= manifest_to_tid.size()) return;
+    const int tid = manifest_to_tid[size_t(fp.object)];
+    if (tid >= 0) next_streamed.insert(tid);
+  };
+  for (uint32_t i = 0; i < plan->n_pull_before_first; ++i) mark_piece(plan->pull_before_first[i]);
+  for (uint32_t i = 0; i < plan->n_steps; ++i) {
+    const auto& fs = plan->steps[i];
+    for (uint32_t k = 0; k < fs.pull_count && uint64_t(fs.pull_offset) + k < plan->n_pieces; ++k) {
+      mark_piece(plan->pieces[fs.pull_offset + k]);
+    }
+  }
+
+  for (const auto& obj : st.dense_objs) {
+    const auto& rec = tbl.get(obj.tid);
+    const auto it = next_resident_bytes.find(obj.tid);
+    const bool will_res = (it != next_resident_bytes.end());
+    if (will_res != obj.currently_resident) return true;
+    if (will_res && it->second != rec.logical_bytes) return true;
+    const bool will_stream = !will_res && next_streamed.count(obj.tid) != 0;
+    uint8_t* will_base = (will_res || will_stream) ? rec.device_ptr()
+                                                   : (obj.host.gpu_accessible ? rec.host_ptr() : rec.device_ptr());
+    if (will_base != obj.last_bound_base) return true;
+  }
+  for (const auto& el : st.expert_layers) {
+    const int n_groups = int(el.groups.size());
+    if (int(el.last_bases.size()) != n_groups) return true;
+    for (int gi = 0; gi < n_groups; ++gi) {
+      const auto& ge = el.groups[size_t(gi)];
+      const auto& rec = tbl.get(ge.tid);
+      const auto it = next_resident_bytes.find(ge.tid);
+      const bool will_res = (it != next_resident_bytes.end());
+      const bool was_res = is_object_resident(rt, ge.tid);
+      if (will_res != was_res) return true;
+      if (will_res && it->second != rec.logical_bytes) return true;
+      const bool will_stream = !will_res && next_streamed.count(ge.tid) != 0;
+      uint8_t* will_base = (will_res || will_stream) ? rec.device_ptr()
+                                                     : (ge.host.gpu_accessible ? rec.host_ptr() : rec.device_ptr());
+      if (will_base != el.last_bases[size_t(gi)]) return true;
+    }
+  }
+  return false;
+}
+
+void drain_paged_weight_streams(flyx_bmodel* m) {
+  if (!m || !m->paged_weights) return;
+  if (m->paged_weights->copy_stream) CK(cudaStreamSynchronize(m->paged_weights->copy_stream));
+}
+
+int is_paged_expert_gpu_host_accessible(const flyx_bmodel* m, const MoeBlock* moe, int expert) {
+  if (!has_paged_weights(m) || !moe || expert < 0) return -1;
+  const auto& st = *m->paged_weights;
+  for (const auto& el : st.expert_layers) {
+    bool match = false;
+    for (int blk : el.moe_blocks) {
+      if (&std::get<MoeBlock>(m->blocks[size_t(blk)]) == moe) {
+        match = true;
+        break;
+      }
+    }
+    if (!match) continue;
+    for (const auto& ge : el.groups) {
+      if (expert >= ge.first_expert && expert < ge.first_expert + ge.count) {
+        return ge.host.gpu_accessible ? 1 : 0;
+      }
+    }
+    return -1;
+  }
+  return -1;
 }
 
 bool is_paged_block_dense_resident(const flyx_bmodel* m, int block_index) {

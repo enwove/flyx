@@ -105,11 +105,12 @@ PagedPassScope::~PagedPassScope() {
         std::fprintf(stderr,
                      "flyx-cuda: paged pass (%s): steps=%zu maps=%llu (%llu g, %.3f ms) unmaps=%llu (%llu g, %.3f ms) "
                      "access=%llu (%.3f ms) creates=%llu (%.3f ms) total_vmm=%.3f ms pass_peak_ws=%.1f MiB "
-                     "direct_grows=%llu pool_peak_lent=%.1f MiB\n",
+                     "pass_peak_lent=%.1f MiB direct_grows=%llu pool_peak_lent=%.1f MiB\n",
                      plan_active_ ? "manifest" : "direct", cursor_, (unsigned long long)maps, (unsigned long long)m_g,
                      map_ms, (unsigned long long)unmaps, (unsigned long long)u_g, unmap_ms, (unsigned long long)acc,
                      acc_ms, (unsigned long long)creates, create_ms, map_ms + unmap_ms + acc_ms + create_ms,
-                     double(pass_peak_ws_bytes_) / double(1 << 20), (unsigned long long)direct_grows_,
+                     double(pass_peak_ws_bytes_) / double(1 << 20),
+                     double(pass_peak_lent_bytes_) / double(1 << 20), (unsigned long long)direct_grows_,
                      double(m_->paged->device_pool().peak_lent_bytes()) / double(1 << 20));
       }
     }
@@ -125,6 +126,8 @@ void PagedPassScope::refresh_ws_base(size_t prev_mapped) {
     last_zeroed_sc_ = nullptr;  // newly mapped pages may hold non-zero contents
   }
   if (rec.mapped_bytes > pass_peak_ws_bytes_) pass_peak_ws_bytes_ = rec.mapped_bytes;
+  const size_t lent = m_->paged->device_pool().lent_bytes();
+  if (lent > pass_peak_lent_bytes_) pass_peak_lent_bytes_ = lent;
   base_ = rec.device_ptr();
 }
 

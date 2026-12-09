@@ -2113,9 +2113,11 @@ typedef struct {
   int32_t persistent;
   int32_t resident;    /* 1 = keep the whole object mapped for the whole walk (reuses ABI 100 pad, size unchanged) */
   uint64_t key;        /* model-assigned stable cross-shape identity */
-  uint64_t bytes;      /* logical bytes for this request */
-  uint64_t max_bytes;  /* max VA span reserved once across planner shapes */
+  uint64_t bytes;        /* logical bytes for this request */
+  uint64_t max_bytes;    /* max VA span reserved once across planner shapes */
   const char* name;
+  uint32_t expert_first; /* expert_group: first routed expert id in this object (0 for non-expert objects) */
+  uint32_t expert_count; /* expert_group: routed expert count in this object (0 for non-expert objects) */
 } flyx_res_object;
 
 typedef struct {

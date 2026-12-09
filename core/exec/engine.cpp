@@ -13903,12 +13903,14 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
 
 namespace {
 void apply_layer_residency_to_walk(const interfaces::ResourceManifest& manifest, std::span<const LayerShape> layers,
-                                   int expert_group_size, bool decode_phase, plan::WalkPlan* wp) {
+                                   bool decode_phase, const flyx_backend_api* api, flyx_bmodel* bm,
+                                   plan::WalkPlan* wp) {
   if (layers.size() < 2 || !wp) return;
-  const int g = std::max(expert_group_size, 1);
-  // Map physical_layer -> LayerShape using manifest.steps (which records visit -> physical_layer for looped models
-  // where layers[1..V] is indexed by visit while weight objects are owned by physical_layer).
+  // Map physical_layer -> (LayerShape, first target-layer visit) using manifest.steps (which records
+  // visit -> physical_layer for looped models where layers[1..V] is indexed by visit while weight objects
+  // are owned by physical_layer).
   std::unordered_map<int, LayerShape> phys_shape;
+  std::unordered_map<int, int> phys_visit;
   const size_t n_visits = layers.size() - 2;
   for (const auto& st : manifest.steps) {
     if (st.kind != interfaces::StepKind::layer || st.physical_layer < 0 || st.visit < 0 ||
@@ -13918,22 +13920,29 @@ void apply_layer_residency_to_walk(const interfaces::ResourceManifest& manifest,
     auto it = phys_shape.find(st.physical_layer);
     if (it == phys_shape.end()) {
       phys_shape.emplace(st.physical_layer, ls);
+      phys_visit.emplace(st.physical_layer, st.visit);
     } else {
       it->second.dense_on_device = it->second.dense_on_device || ls.dense_on_device;
       it->second.resident_experts = std::min(it->second.resident_experts, ls.resident_experts);
     }
   }
-  auto lookup_phys = [&](int p, LayerShape* out) -> bool {
+  auto lookup_phys = [&](int p, LayerShape* out, int* visit_out) -> bool {
     if (auto it = phys_shape.find(p); it != phys_shape.end()) {
       *out = it->second;
+      if (visit_out) {
+        auto vit = phys_visit.find(p);
+        *visit_out = vit != phys_visit.end() ? vit->second : p;
+      }
       return true;
     }
     if (p >= 0 && size_t(p) < n_visits) {
       *out = layers[size_t(p) + 1];
+      if (visit_out) *visit_out = p;
       return true;
     }
     return false;
   };
+  const bool can_query_host_copy = api && bm && flyx_backend_has_expert_host_copy(api);
   for (const auto& o : manifest.objects) {
     if (o.id < 0 || size_t(o.id) >= wp->keep.size()) continue;
     if (o.kind == interfaces::ObjectKind::embed_weights) {
@@ -13943,19 +13952,50 @@ void apply_layer_residency_to_walk(const interfaces::ResourceManifest& manifest,
           layers.back().dense_on_device ? plan::Keep::resident : (decode_phase ? plan::Keep::host_read : plan::Keep::streamed);
     } else if (o.kind == interfaces::ObjectKind::dense_weights && o.owner.kind == interfaces::OwnerKind::layer) {
       LayerShape ls{};
-      if (lookup_phys(o.owner.index, &ls)) {
+      if (lookup_phys(o.owner.index, &ls, nullptr)) {
         wp->keep[size_t(o.id)] = ls.dense_on_device ? plan::Keep::resident : plan::Keep::streamed;
       }
     } else if (o.kind == interfaces::ObjectKind::expert_group && o.owner.kind == interfaces::OwnerKind::layer) {
+      if (o.expert_count == 0) {
+        throw std::logic_error("apply_layer_residency_to_walk: expert_group '" + o.name +
+                               "' has expert_count == 0 (manifest must declare exact [expert_first, expert_count))");
+      }
       LayerShape ls{};
-      if (lookup_phys(o.owner.index, &ls)) {
-        const int first_expert = o.part * g;
-        const bool resident = first_expert < ls.resident_experts;
-        wp->keep[size_t(o.id)] =
-            resident ? plan::Keep::resident : (decode_phase ? plan::Keep::host_read : plan::Keep::streamed);
+      int visit_idx = -1;
+      if (lookup_phys(o.owner.index, &ls, &visit_idx)) {
+        // Group-size independent: residency follows the manifest's declared expert_first directly (never part * const).
+        const bool resident = int(o.expert_first) < ls.resident_experts;
+        if (resident) {
+          wp->keep[size_t(o.id)] = plan::Keep::resident;
+        } else if (decode_phase) {
+          // GPU kernels can only read host_read objects directly from GPU-accessible pinned memory; until the
+          // pageable staging tier lands, demote any pageable-backed object to streamed in the walk plan (B5).
+          bool gpu_host_ok = true;
+          if (can_query_host_copy && visit_idx >= 0) {
+            const int hc = api->expert_host_copy(bm, visit_idx, int(o.expert_first));
+            if (hc == 0) gpu_host_ok = false;
+          }
+          if (gpu_host_ok) {
+            wp->keep[size_t(o.id)] = plan::Keep::host_read;
+          } else {
+            wp->keep[size_t(o.id)] = plan::Keep::streamed;
+            log::warn("flyx: decode resource walk demoted %s from host_read to streamed (host slab is pageable)",
+                      o.name.c_str());
+          }
+        } else {
+          wp->keep[size_t(o.id)] = plan::Keep::streamed;
+        }
       }
     }
   }
+}
+
+bool layer_shapes_equal(std::span<const LayerShape> a, std::span<const LayerShape> b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (a[i].dense_on_device != b[i].dense_on_device || a[i].resident_experts != b[i].resident_experts) return false;
+  }
+  return true;
 }
 }  // namespace
 
@@ -13976,7 +14016,7 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
 
   plan::WalkPlan wp = plan::floor_plan(manifest);
   const auto target = layers.empty() ? std::span<const LayerShape>(default_resource_layers_) : layers;
-  apply_layer_residency_to_walk(manifest, target, req.expert_group, /*decode_phase=*/true, &wp);
+  apply_layer_residency_to_walk(manifest, target, /*decode_phase=*/true, api_, bm_, &wp);
 
   plan::WalkOptions wopt;
   wopt.vmm = resource_vmm_cost_;
@@ -13995,6 +14035,7 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
   }
   active_resource_phase_ = 1;
   active_prefill_res_rows_ = 0;
+  active_prefill_res_layers_.clear();
   return true;
 }
 
@@ -14034,6 +14075,7 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
   // walk, or a backend-rejected plan fails the request with the reason (see generation.cpp) rather than
   // silently running on stale lists or floor placement.
   plan::WalkPlan wp = plan::floor_plan(manifest);
+  const auto target = layers.empty() ? std::span<const LayerShape>(default_resource_layers_) : layers;
   if (hand_plan_) {
     std::string why;
     if (!plan::check_hand_plan_shape(*hand_plan_, req, &why) ||
@@ -14043,8 +14085,7 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
       return false;
     }
   } else {
-    const auto target = layers.empty() ? std::span<const LayerShape>(default_resource_layers_) : layers;
-    apply_layer_residency_to_walk(manifest, target, req.expert_group, /*decode_phase=*/false, &wp);
+    apply_layer_residency_to_walk(manifest, target, /*decode_phase=*/false, api_, bm_, &wp);
   }
   plan::WalkOptions wopt;
   wopt.vmm = resource_vmm_cost_;
@@ -14065,6 +14106,7 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
   active_prefill_res_rows_ = width;
   active_prefill_res_order_ = order;
   active_prefill_res_sub_ = sub_rows;
+  active_prefill_res_layers_.assign(target.begin(), target.end());
   return true;
 }
 
@@ -14084,8 +14126,11 @@ bool Engine::publish_prefill_resource_plan(const Session& s, int rows, const pla
     sub_rows = forced_.shape.sub_rows;
     layers = forced_.shape.layers;
   }
+  const auto target = layers.empty() ? std::span<const LayerShape>(default_resource_layers_)
+                                     : std::span<const LayerShape>(layers);
   if (active_resource_phase_ == 0 && active_prefill_res_rows_ == rows && active_prefill_res_order_ == order &&
-      active_prefill_res_sub_ == sub_rows) {
+      active_prefill_res_sub_ == sub_rows &&
+      (hand_plan_ || layer_shapes_equal(target, active_prefill_res_layers_))) {
     return true;
   }
   return publish_prefill_resource_plan_for_shape(rows, order, sub_rows, layers, err);

@@ -274,6 +274,8 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
       d.owner_kind = fo.owner_kind;
       d.owner_index = fo.owner_index;
       d.part = fo.part;
+      d.expert_first = fo.expert_first;
+      d.expert_count = fo.expert_count;
       d.key = key;
       d.slices = std::max<int>(fo.slices, 1);
       d.persistent = fo.persistent != 0;
@@ -483,10 +485,14 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
     }
   }
 
-  // Phase 4b (before commit): acquire/grow the new resident pins so a pin failure leaves the previous plan live
-  // (M-7). Same-size pins are kept untouched (contents survive); a size change resizes in place by acquiring or
-  // releasing only the delta granules, preserving the overlapping contents (M-3). Shrink deltas and dropped pins
-  // are retired after the commit below, so rolling back a failed pin attempt restores the old pins exactly.
+  // Phase 4b (before commit): transition resident pins without transient old-union-new VRAM spikes (M5) while
+  // preserving atomic rollback on failure (M-7).
+  // 1. Pre-validate every object that will need a new or grown interval acquire (e.g. reject whole_prefix mode
+  //    conflicts before mutating any existing hold).
+  // 2. Retire dropped pins and shrink deltas FIRST so their 1-granule handles return to dev_pool_'s free list and
+  //    are immediately reused by new pins (eliminating the decode-union-prefill peak spike).
+  // 3. Acquire new pins and grow deltas; on failure, release rollback_acquired and re-acquire retired_before from
+  //    dev_pool_'s free list (trim has not run yet, so those exact handles are still cached).
   struct PendingShrink {
     int object = -1;
     size_t offset = 0;
@@ -494,60 +500,86 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
     StepPiece old_piece;
   };
   std::vector<StepPiece> planned_resident_holds;
-  std::vector<StepPiece> retire_resident_after;
-  std::vector<PendingShrink> shrink_resident_after;
   if (!keep_resident_holds) {
     auto granule_end = [&](size_t bytes) { return vmm::round_up(bytes, gran); };
-    std::vector<StepPiece> rollback_acquired;
+    std::vector<StepPiece> to_acquire;
+    std::vector<StepPiece> to_retire;
+    std::vector<PendingShrink> to_shrink;
     std::vector<char> old_used(resident_holds_.size(), 0);
-    try {
-      for (const auto& piece : next_resident) {
-        int old_idx = -1;
-        for (size_t i = 0; i < resident_holds_.size(); ++i) {
-          if (!old_used[i] && resident_holds_[i].object == piece.object) {
-            old_idx = int(i);
-            break;
-          }
-        }
-        if (old_idx < 0) {
-          table_.acquire_device_range(piece.object, piece.offset, piece.bytes, nullptr);
-          rollback_acquired.push_back(piece);
-          planned_resident_holds.push_back(piece);
-          continue;
-        }
-        old_used[size_t(old_idx)] = 1;
-        const StepPiece old_piece = resident_holds_[size_t(old_idx)];
-        planned_resident_holds.push_back(piece);
-        if (old_piece.offset != 0) {
-          retire_resident_after.push_back(old_piece);
-          table_.acquire_device_range(piece.object, piece.offset, piece.bytes, nullptr);
-          rollback_acquired.push_back(piece);
-        } else if (piece.bytes > old_piece.bytes) {
-          const size_t d0 = granule_end(old_piece.bytes);
-          const size_t d1 = granule_end(piece.bytes);
-          if (d1 > d0) {
-            const StepPiece delta{piece.object, 0, d1 - d0, d0};
-            table_.acquire_device_range(delta.object, delta.offset, delta.bytes, nullptr);
-            rollback_acquired.push_back(delta);
-          }
-        } else if (piece.bytes < old_piece.bytes) {
-          const size_t d0 = granule_end(piece.bytes);
-          const size_t d1 = granule_end(old_piece.bytes);
-          if (d1 > d0) shrink_resident_after.push_back({piece.object, d0, d1 - d0, old_piece});
+    for (const auto& piece : next_resident) {
+      int old_idx = -1;
+      for (size_t i = 0; i < resident_holds_.size(); ++i) {
+        if (!old_used[i] && resident_holds_[i].object == piece.object) {
+          old_idx = int(i);
+          break;
         }
       }
-      for (size_t i = 0; i < resident_holds_.size(); ++i) {
-        if (old_used[i]) continue;
-        if (!is_active(resident_holds_[i].object)) {
-          planned_resident_holds.push_back(resident_holds_[i]);  // unmigrated class: leave its pin alone (M-8)
-        } else {
-          retire_resident_after.push_back(resident_holds_[i]);
+      if (old_idx < 0) {
+        if (table_.get(piece.object).map_mode == DeviceMapMode::whole_prefix) {
+          throw std::logic_error("paged PagedRuntime::load_plan: cannot pin object '" + table_.get(piece.object).name +
+                                 "' while mapped in whole_prefix mode");
         }
+        to_acquire.push_back(piece);
+        planned_resident_holds.push_back(piece);
+        continue;
+      }
+      old_used[size_t(old_idx)] = 1;
+      const StepPiece old_piece = resident_holds_[size_t(old_idx)];
+      planned_resident_holds.push_back(piece);
+      if (old_piece.offset != 0) {
+        to_retire.push_back(old_piece);
+        to_acquire.push_back(piece);
+      } else if (piece.bytes > old_piece.bytes) {
+        const size_t d0 = granule_end(old_piece.bytes);
+        const size_t d1 = granule_end(piece.bytes);
+        if (d1 > d0) to_acquire.push_back({piece.object, 0, d1 - d0, d0});
+      } else if (piece.bytes < old_piece.bytes) {
+        const size_t d0 = granule_end(piece.bytes);
+        const size_t d1 = granule_end(old_piece.bytes);
+        if (d1 > d0) to_shrink.push_back({piece.object, d0, d1 - d0, old_piece});
+      }
+    }
+    for (size_t i = 0; i < resident_holds_.size(); ++i) {
+      if (old_used[i]) continue;
+      if (!is_active(resident_holds_[i].object)) {
+        planned_resident_holds.push_back(resident_holds_[i]);  // unmigrated class: leave its pin alone (M-8)
+      } else {
+        to_retire.push_back(resident_holds_[i]);
+      }
+    }
+
+    std::vector<StepPiece> retired_before;
+    std::vector<PendingShrink> shrunk_before;
+    std::vector<StepPiece> rollback_acquired;
+    try {
+      for (const auto& old : to_retire) {
+        table_.release_device_range(old.object, old.offset, old.bytes, nullptr);
+        retired_before.push_back(old);
+      }
+      for (const auto& shrink : to_shrink) {
+        table_.release_device_range(shrink.object, shrink.offset, shrink.bytes, nullptr);
+        shrunk_before.push_back(shrink);
+      }
+      for (const auto& acq : to_acquire) {
+        table_.acquire_device_range(acq.object, acq.offset, acq.bytes, nullptr);
+        rollback_acquired.push_back(acq);
       }
     } catch (...) {
       for (auto it = rollback_acquired.rbegin(); it != rollback_acquired.rend(); ++it) {
         try {
           table_.release_device_range(it->object, it->offset, it->bytes, nullptr);
+        } catch (...) {
+        }
+      }
+      for (auto it = shrunk_before.rbegin(); it != shrunk_before.rend(); ++it) {
+        try {
+          table_.acquire_device_range(it->object, it->offset, it->bytes, nullptr);
+        } catch (...) {
+        }
+      }
+      for (auto it = retired_before.rbegin(); it != retired_before.rend(); ++it) {
+        try {
+          table_.acquire_device_range(it->object, it->offset, it->bytes, nullptr);
         } catch (...) {
         }
       }
@@ -565,27 +597,6 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
   plan_order_ = plan->order;
   has_plan_ = true;
   if (!keep_resident_holds) resident_holds_ = planned_resident_holds;
-
-  // Phase 4c (after commit): retire dropped pins and shrink deltas deferred from phase 4b. A failed retirement
-  // keeps the old hold recorded so the next load retries it. Phase 2 (load VA reservation) skips all of this.
-  if (!keep_resident_holds) {
-    for (const auto& old : retire_resident_after) {
-      try {
-        table_.release_device_range(old.object, old.offset, old.bytes, nullptr);
-      } catch (...) {
-        resident_holds_.push_back(old);  // still pinned; retry the retirement on the next load
-      }
-    }
-    for (const auto& shrink : shrink_resident_after) {
-      try {
-        table_.release_device_range(shrink.object, shrink.offset, shrink.bytes, nullptr);
-      } catch (...) {
-        for (auto& held : resident_holds_) {
-          if (held.object == shrink.object) held = shrink.old_piece;  // retry the shrink on the next load
-        }
-      }
-    }
-  }
 
   // Prewarm to the simulated peaks (phase 4a already refused any peak over a pool cap, so this never silently
   // under-caps), and release any excess idle handles left over from a larger previous plan (e.g. decode -> prefill)

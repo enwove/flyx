@@ -328,5 +328,38 @@ int main() {
     }
   }
 
+  {  // B2: expert_group objects carry exact [expert_first, expert_count) at both G=8 and G=1 (per-expert objects).
+    for (int g : {8, 1}) {
+      ManifestRequest req;
+      req.rows = 1;
+      req.phase = ManifestPhase::decode;
+      req.context = 64;
+      req.expert_group = g;
+      const ResourceManifest m = build_manifest(L, req);
+      const size_t n_phys = L.dense_bytes.size();
+      std::vector<std::vector<std::pair<uint32_t, uint32_t>>> ranges(n_phys);
+      for (const auto& o : m.objects) {
+        if (o.kind != ObjectKind::expert_group) continue;
+        check(o.owner.kind == OwnerKind::layer && o.owner.index >= 0 && size_t(o.owner.index) < n_phys,
+              "expert_group owner valid at G=" + std::to_string(g));
+        ranges[size_t(o.owner.index)].emplace_back(o.expert_first, o.expert_count);
+      }
+      const int E = L.visits[0].n_experts;
+      bool ok = true;
+      for (size_t p = 0; p < n_phys; ++p) {
+        const auto& r = ranges[p];
+        const int expect_groups = (E + g - 1) / g;
+        if (int(r.size()) != expect_groups) ok = false;
+        uint32_t cur = 0;
+        for (const auto& [first, count] : r) {
+          if (first != cur || count == 0 || int(count) > g) ok = false;
+          cur += count;
+        }
+        if (int(cur) != E) ok = false;
+      }
+      check(ok, "expert_group [expert_first, expert_count) contiguous and exact at G=" + std::to_string(g));
+    }
+  }
+
   return flyx::test::finish("inkling2_manifest_test");
 }

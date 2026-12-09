@@ -546,6 +546,8 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
     fo.bytes = o.bytes;
     fo.max_bytes = max_b;
     fo.name = out.names[i].c_str();
+    fo.expert_first = o.expert_first;
+    fo.expert_count = o.expert_count;
     out.objects.push_back(fo);
   }
   auto add_pieces = [&](const std::vector<Piece>& src, uint32_t* off, uint32_t* cnt) {

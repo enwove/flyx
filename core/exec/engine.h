@@ -1545,6 +1545,7 @@ class Engine {
   int active_prefill_res_rows_ = 0;
   int active_prefill_res_sub_ = 0;
   interfaces::PrefillOrder active_prefill_res_order_ = interfaces::PrefillOrder::pass_by_pass;
+  std::vector<LayerShape> active_prefill_res_layers_;
 };
 
 // Registers a backend linked directly into the executable (used by standalone single-file builds).

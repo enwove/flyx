@@ -187,9 +187,17 @@ ResourceManifest build_manifest(const Layout& L, const interfaces::ManifestReque
       const int n = std::min(g, E - first);
       const uint64_t bytes = L.expert_bytes[size_t(p)] * u(n) / u(E);
       group_bytes[size_t(p)].push_back(bytes);
-      groups[size_t(p)].push_back(add("L" + std::to_string(p) + " experts " + std::to_string(first) + "-" +
-                                          std::to_string(first + n - 1),
-                                      ObjectKind::expert_group, {OwnerKind::layer, p}, bytes, 1, false, part));
+      ResourceObject eo;
+      eo.name = "L" + std::to_string(p) + " experts " + std::to_string(first) + "-" + std::to_string(first + n - 1);
+      eo.kind = ObjectKind::expert_group;
+      eo.owner = {OwnerKind::layer, p};
+      eo.bytes = bytes;
+      eo.slices = 1;
+      eo.persistent = false;
+      eo.part = part;
+      eo.expert_first = uint32_t(first);
+      eo.expert_count = uint32_t(n);
+      groups[size_t(p)].push_back(m.add_object(std::move(eo)));
     }
   }
 

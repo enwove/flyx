@@ -2261,6 +2261,24 @@ static int expert_move_room(flyx_bmodel* m, flyx_expert_move_room* room) {
   return offload && offload->maps_experts() ? offload->mapped_experts().expert_move_room(room) : 1;
 }
 
+static void drain_model_weight_streams(flyx_bmodel* m) {
+  if (!m) return;
+  if (m->paged) m->paged->executor().drain();
+  paged::drain_paged_weight_streams(m);
+  if (m->batch) {
+    if (m->batch->st) CK(cudaStreamSynchronize(m->batch->st));
+    if (m->batch->side.st) CK(cudaStreamSynchronize(m->batch->side.st));
+  }
+  std::lock_guard<std::mutex> slock(m->active_seqs_mu);
+  for (flyx_seq* seq : m->active_seqs) {
+    if (!seq) continue;
+    if (seq->st) CK(cudaStreamSynchronize(seq->st));
+    if (seq->side.st) CK(cudaStreamSynchronize(seq->side.st));
+    if (seq->expert_side.st) CK(cudaStreamSynchronize(seq->expert_side.st));
+    if (seq->gather_side.st) CK(cudaStreamSynchronize(seq->gather_side.st));
+  }
+}
+
 static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
   if (!m) return fail("set_resource_plan: null model");
   if (device_lost()) return fail_device_lost();
@@ -2269,6 +2287,7 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
     std::unique_lock<std::shared_mutex> residency(m->residency_mu);
     std::lock_guard<std::mutex> lock(m->prefill_mu);
     if (!plan) {
+      if (paged::has_paged_weights(m)) drain_model_weight_streams(m);
       if (m->paged) m->paged->load_plan(nullptr);
       paged::on_paged_plan_cleared(m);
       return 0;
@@ -2285,8 +2304,11 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
       m->paged.reset(new paged::PagedRuntime(/*device=*/-1, paged::kActivePagedClasses, std::move(on_dev),
                                              std::move(on_host), /*register_audit=*/true));
     }
-    // Drain GPU before changing resident pins or bound weight pointers.
-    if (paged::has_paged_weights(m)) CK(cudaDeviceSynchronize());
+    // Drain only the streams on this model that can access migrating weight objects, and only when the resident
+    // pin set or bound weight base pointers actually change (B3: never cudaDeviceSynchronize).
+    if (paged::has_paged_weights(m) && paged::plan_changes_paged_weights(m, plan)) {
+      drain_model_weight_streams(m);
+    }
     m->paged->load_plan(plan);
     paged::bind_active_class_objects(m);
     // In decode (phase 1), trim excess idle pages left over from prefill workspace/streaming so decode KV & graphs
@@ -2341,6 +2363,10 @@ int expert_host_copy(flyx_bmodel* m, int32_t layer, int32_t expert) {
   if (moe->mapped != nullptr) {
     if (!o || !o->maps_experts()) return -1;
     return o->mapped_experts().layer_expert_host_copy(*moe->mapped, expert);
+  }
+  if (paged::has_paged_weights(m) && !moe->paged_groups.empty()) {
+    const int hc = paged::is_paged_expert_gpu_host_accessible(m, moe, expert);
+    if (hc >= 0) return hc;
   }
   if (moe->cold_gu != nullptr) {
     if (!o) return -1;
