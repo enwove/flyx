@@ -114,15 +114,23 @@ sub-batch is a shape mismatch. `--resource-plan` is accepted as the same flag as
 Measured peaks on the current manifest (Inkling-2-Mini-NVFP4.gguf, walk with detail, context 33280, no
 speculation; `hand_plan_test` prints the same breakdown when `FLYX_HAND_PLAN_MODEL` names the file):
 
-- Ring-2 (one 32768-row batch): peak **12,234,950,400 bytes (11,668.2 MiB)** at step 30
+- Ring-2 (one 32768-row batch): peak **12,232,722,176 bytes (11,666.0 MiB)** at step 30
   (`visit 29 L17 pass 1`). Live there, by kind: workspace 7,917,797,376 bytes (7,551.0 MiB), row_result
   3,019,898,880 (2,880.0 MiB), expert_group 1,146,619,904 (1,093.5 MiB), dense_weights 79,093,504
-  (75.4 MiB), kv_exact 71,434,240 (68.1 MiB), recurrent_state 106,496 (0.1 MiB). By placement: streamed
-  3,400,174,976 bytes, prefetch 916,978,048, workspace 7,917,797,376, resident/lent 0; host-backed
-  objects 23,943,735,296 bytes. (Step 1 reported 12,372 MiB for this placement before the read-after-write
-  pull split and the peak step's row-slice change; see the walk commit.)
-- Sub-8192 floor (same pass in 8192-row sub-batches): peak **4,849,167,104 bytes (4,624.5 MiB)** at step 183
-  (`visit 44 L20 sub-batch 3`).
+  (75.4 MiB), kv_exact 69,206,016 (66.0 MiB), recurrent_state 106,496 (0.1 MiB). By placement: streamed
+  3,400,174,976 bytes, prefetch 914,749,824, workspace 7,917,797,376, resident/lent 0; host-backed
+  objects 23,943,735,296 bytes.
+- Sub-8192 floor (same pass in 8192-row sub-batches): peak **4,874,526,464 bytes (4,648.7 MiB)** at step 191
+  (`visit 46 L22 sub-batch 3`).
+
+Window-layer K/V follows the backend layout (`KvRef::slot_of`): position p lives in slot p % ring_slots
+(sink 0) when the ring is smaller than the context cap, else slot = p. A step reads only positions that
+exist before it (global: [0, pos_end); window: [max(0, pos_begin - window + 1), pos_end)) plus its own
+rows, and writes its rows at their positions; a range that wraps the ring is two slot intervals (slices
+0 and 1), never a pretended-contiguous prefix. Visit-0 KV on a fresh 32768-row prompt therefore pulls
+nothing: before the manifest fix the embedding step pulled 136,445,952 bytes of `K/V visit 0 (L0)`
+(2,228,224 bytes of it after the walk's read-after-write split), rows that do not exist yet; after, the
+whole 134,217,728-byte KV range at offset 0 is allocated at the visit step and written back after it.
 
 Visit-0 KV at 32768 rows, before/after the read-after-write fix (embedding step's `pull_for_next`, and the
 visit step's lists): before, the step pulled `K/V visit 0 (L0)` 136,445,952 bytes and `ShortConv visit 0
