@@ -208,6 +208,7 @@ add_library(flyx_core STATIC
   core/plan/residency.cpp
   core/plan/hand_plan.cpp
   core/plan/resource_walk.cpp
+  core/plan/stream_arena.cpp
   core/plan/series_bound.cpp
   core/plan/split_passes.cpp
   core/plan/stage_schedule.cpp
