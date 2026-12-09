@@ -16,27 +16,8 @@
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
 #include "backends/cuda/variants/prefill_shapes.h"
-#include "flyx/gemm_tables.inc"
 
 namespace flyx::cuda {
-
-int rel_flash_block(int tuning, bool fp8, int nh, int nkv, int hd, int* rows) {
-  for (const tables::RelFlashRule& r : tables::kRelFlash)
-    if (r.sku == tuning && r.fp8 == int(fp8) && r.nh == nh && r.nkv == nkv && r.hd == hd) {
-      if (rows) *rows = r.rows;
-      return r.heads;
-    }
-  return 0;
-}
-
-int rel_flash_block(const KernelOptions& o, bool fp8, int nh, int nkv, int hd, int d_rel, int rel_extent, int window,
-                    int pass_rows, int* rows) {
-  if (rel_flash_heads(o.tuning, nh, nkv, hd, fp8, d_rel, rel_extent, window, pass_rows)) {
-    if (rows) *rows = 64;
-    return 1;
-  }
-  return rel_flash_block(own_table(o), fp8, nh, nkv, hd, rows);
-}
 
 bool rel_far_pass(const Launch& L, int position, int rows, int rel_extent, int window) {
   const long long far_keys = (long long)position + rows - rel_extent, pairs = opts(L).attn_far_pairs;
@@ -5272,21 +5253,20 @@ bool launch_rel_flash(const float* q, const float* r, KvRef kv, const float* rel
   const Out dst = (!win.state || win.last) ? (out ? Out{out, nullptr, nullptr} : split_out(L, rows, nh * HD, q8))
                                            : Out{nullptr, nullptr, nullptr};
   if constexpr (HD == 128) {
-    // Option attn_gqa_block: a KV head's query group in one block, 32 rows of each head, unless this GPU's table gives
-    // the pass another block (rel_flash_block: a head a block, or the group with 64 rows of each head, the wide
-    // kernel); 2: the wide kernel.  It runs where it can read its rows four values at a time (16-byte aligned
-    // queries; with a bias d_rel 16 and aligned r_q and bias rows; a gate's rows by aligned pairs).
-    int table_rows = 0;
-    const int table_heads =
-        nkv > 0 && nh == 3 * nkv && opts(L).attn_gqa_block == 1
-            ? rel_flash_block(opts(L), FP8, nh, nkv, HD, d_rel, rel_extent, window, rows, &table_rows)
-            : 0;
+    // The pass's block, as option attn_gqa_block counts them: 0 a head (the kernels below), 1 a KV head's query group
+    // with 32 rows of each head, 2 the group with 64 rows of each (the wide kernel).  The option's 1 takes the block
+    // this GPU's table gives the pass (rel_flash_block: the group's 32 rows without a rule).  The wide kernel runs
+    // where it can read its rows four values at a time (16-byte aligned queries; with a bias d_rel 16 and aligned r_q
+    // and bias rows; a gate's rows by aligned pairs), and the group's 32 rows take its pass elsewhere.
+    const KernelOptions& o = opts(L);
+    const int block = !(nkv > 0 && nh == 3 * nkv) ? 0
+                      : o.attn_gqa_block != 1     ? o.attn_gqa_block
+                      : rel_flash_block(o.tuning, own_table(o), nh, nkv, HD, FP8, d_rel, rel_extent, window, rows);
     const bool rel = rel_bias && d_rel > 0 && rel_extent > 0;
     auto aligned = [](const void* p, uintptr_t bytes) { return (reinterpret_cast<uintptr_t>(p) & (bytes - 1)) == 0; };
     const bool wide_fits = aligned(q, 16) && (!rel || (d_rel == 16 && aligned(rel_bias, 16) && aligned(r, 16))) &&
                            (!gate || (aligned(gate, 8) && ld_gate % 2 == 0));
-    if (nkv > 0 && nh == 3 * nkv && (opts(L).attn_gqa_block == 2 || (table_heads == 3 && table_rows == kRelFarRows)) &&
-        wide_fits) {
+    if (block == 2 && wide_fits) {
       static const bool ready_wide = set_dynamic_smem(k_rel_flash_prefill_wide<FP8>, rel_flash_wide_smem(true));
       if (ready_wide) {
         k_rel_flash_prefill_wide<FP8><<<dim3(nkv, ceil_div(rows, kRelFarRows)), kRelFarThreads,
@@ -5296,7 +5276,7 @@ bool launch_rel_flash(const float* q, const float* r, KvRef kv, const float* rel
         return true;
       }
     }
-    if (opts(L).attn_gqa_block != 0 && nkv > 0 && nh == 3 * nkv && table_heads != 1) {
+    if (block != 0) {
       const size_t smem = rel_flash_gqa3_smem(d_rel);
       static const bool ready_gqa3 = set_dynamic_smem(k_rel_flash_prefill_gqa3<FP8>, rel_flash_gqa3_smem(64));
       (void)ready_gqa3;

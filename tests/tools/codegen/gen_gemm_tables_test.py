@@ -294,34 +294,35 @@ check(text and entries(text, "kFlashGqaSplit") == [
           "{0, 24, 4, 256, 8192, 17, 728, 2, 7}",
           "{0, 24, 4, 256, 8192, 729, 1048576, 2, 2}",
       ], "grouped split-KV attention emits non-overlapping row bands per SKU and shape", err)
-REL_FLASH = """
-[[rel_flash]]
-fp8 = false
+REL_FLASH_BLOCK = """
+[[rel_flash_block]]
 nh = 24
 nkv = 8
 hd = 128
-heads = 1
+kv = "binary16"
+rows = [17, 2147483647]
+attn_gqa_block = 0
 """
-REL_FLASH_FP8 = REL_FLASH.replace("fp8 = false", "fp8 = true").replace("heads = 1", "heads = 3")
-text, err = generate({"a": OWN + REL_FLASH + REL_FLASH_FP8, "b": INHERITS})
-check(text and entries(text, "kRelFlash") == ["{0, 0, 24, 8, 128, 1, 64}", "{0, 1, 24, 8, 128, 3, 32}"],
-      "a relative-position attention rule names one SKU, one cache type and one head shape", err)
-text, err = generate({"a": OWN + REL_FLASH.replace("heads = 1", "heads = 3\nrows = 64")})
-check(text and entries(text, "kRelFlash") == ["{0, 0, 24, 8, 128, 3, 64}"],
-      "a relative-position attention rule may give the group 64 rows of each head", err)
+REL_FLASH_BLOCK_FP8 = REL_FLASH_BLOCK.replace('"binary16"', '"fp8"').replace("attn_gqa_block = 0", "attn_gqa_block = 2")
+text, err = generate({"a": OWN + REL_FLASH_BLOCK + REL_FLASH_BLOCK_FP8, "b": INHERITS})
+check(text and entries(text, "kRelFlashBlock") == [f"{{0, 24, 8, 128, 0, 17, {INF}, 0}}",
+                                              f"{{0, 24, 8, 128, 1, 17, {INF}, 2}}"]
+      and "kRelFlashBlockCount = 2;" in text,
+      "a relative attention block names one SKU, one head shape and one cache dtype (none for the table that "
+      "inherits it)", err)
+text, err = generate({"a": OWN + REL_FLASH_BLOCK.replace("[17, 2147483647]", "[17, 256]")
+                      + REL_FLASH_BLOCK.replace("[17, 2147483647]", "[257, 4096]").replace("block = 0", "block = 1")})
+check(text and entries(text, "kRelFlashBlock") == ["{0, 24, 8, 128, 0, 17, 256, 0}",
+                                              "{0, 24, 8, 128, 0, 257, 4096, 1}"],
+      "a relative attention block may differ by the pass's rows", err)
 text, err = generate({"a": OWN, "b": INHERITS})
-check(text and entries(text, "kRelFlash") == ["{-1, 0, 0, 0, 0, 0, 0}"], "tables without such a rule leave none", err)
-# A table gives a head shape's block over one cache in [[rel_flash]] or in [[rel_flash_heads]]: PREFILL_SHAPES names
-# the FP8 cache, REL_FLASH the binary16 one.
-text, err = generate({"a": OWN + PREFILL_SHAPES + REL_FLASH})
-check(text and len(entries(text, "kRelFlashHeads")) == 2 and entries(text, "kRelFlash") == ["{0, 0, 24, 8, 128, 1, 64}"],
-      "a table's two sections of relative attention's blocks, each a cache of its own", err)
-_, err = generate({"a": OWN + PREFILL_SHAPES + REL_FLASH_FP8})
-check(err is not None and "rel_flash and rel_flash_heads both name the head shape (24, 8, 128) over FP8 caches" in err,
-      "refused a head shape and cache named in both sections of relative attention's blocks", err)
-text, err = generate({"a": OWN + PREFILL_SHAPES, "c": 'sku = "c"\n' + REL_FLASH_FP8})
-check(text and len(entries(text, "kRelFlashHeads")) == 2 and len(entries(text, "kRelFlash")) == 1,
-      "two tables may each name the shape in a section of their own", err)
+check(text and "kRelFlashBlockCount = 0;" in text, "tables without such a rule leave none", err)
+# One table may name a head shape and cache in [[rel_flash_heads]] (PREFILL_SHAPES: the FP8 cache) and in
+# [[rel_flash_block]]: a pass the first names takes its head a block, any other the second's block (prefill_shapes.h).
+text, err = generate({"a": OWN + PREFILL_SHAPES + REL_FLASH_BLOCK_FP8})
+check(text and len(entries(text, "kRelFlashHeads")) == 2
+      and entries(text, "kRelFlashBlock") == [f"{{0, 24, 8, 128, 1, 17, {INF}, 2}}"],
+      "a table's two sections of relative attention's blocks may name one head shape and cache", err)
 
 PLACEMENT = """
 [[strata_placement]]
@@ -1006,16 +1007,19 @@ refusals = {
     "two grouped attention winners for one shape": (FLASH + FLASH.replace("hb = 2", "hb = 6"), "duplicate flash_gqa"),
     "split-KV configuration with too many partitions": (FLASH_SPLIT.replace("splits = 7", "splits = 9"), "not compiled"),
     "split-KV configuration with overlapping shape": (FLASH_SPLIT + FLASH_SPLIT, "overlapping flash_gqa_split"),
-    "a relative-position attention block shape that is not compiled": (REL_FLASH.replace("heads = 1", "heads = 2"),
-                                                                       "rel_flash configuration is not compiled"),
-    "a relative-position attention block of a head with 32 rows": (REL_FLASH + "rows = 32\n",
-                                                                   "rel_flash configuration is not compiled"),
-    "a relative-position attention rule for a head shape without its kernels": (
-        REL_FLASH.replace("nkv = 8", "nkv = 6"), "rel_flash configuration is not compiled"),
-    "two relative-position attention rules for one shape and cache type": (
-        REL_FLASH + REL_FLASH.replace("heads = 1", "heads = 3"), "duplicate rel_flash"),
-    "a relative-position attention rule without its cache type": (REL_FLASH.replace("fp8 = false\n", ""),
-                                                                  "rel_flash takes fp8"),
+    "a relative attention block the option does not count": (
+        REL_FLASH_BLOCK.replace("attn_gqa_block = 0", "attn_gqa_block = 3"), "attn_gqa_block 0, 1 or 2"),
+    "a relative attention block for a round's rows": (
+        REL_FLASH_BLOCK.replace("[17, 2147483647]", "[16, 2147483647]"),
+        "rel_flash_block takes rows = [lo, hi] within 17.."),
+    "a relative attention block for a head shape without its kernels": (
+        REL_FLASH_BLOCK.replace("nkv = 8", "nkv = 6"), "rel_flash_block takes the grouped kernel's shapes"),
+    "two relative attention blocks for one shape, cache dtype and row": (
+        REL_FLASH_BLOCK + REL_FLASH_BLOCK.replace("attn_gqa_block = 0", "attn_gqa_block = 2"),
+        "overlapping rel_flash_block range"),
+    "a relative attention block without its cache dtype": (
+        REL_FLASH_BLOCK.replace('kv = "binary16"\n', ""),
+        "rel_flash_block takes nh, nkv, hd, kv, rows, attn_gqa_block"),
     "pdl that is not true or false": ('pdl = "yes"\n', "pdl takes true or false"),
     "skinny_l1 that is not true or false": ("skinny_l1 = 1\n", "skinny_l1 takes true or false"),
     "moe_bf16_k64 that is not true or false": ('moe_bf16_k64 = "yes"\n', "moe_bf16_k64 takes true or false"),

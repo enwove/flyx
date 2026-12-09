@@ -198,8 +198,47 @@ void test_prefill_shape_scope() {
   check(route_pass_rows_a_block(s_5070ti, 128, 2048, true, 1024) == 0, "5070 Ti: another router k: no rule");
 }
 
+// Relative attention's block in a prompt pass, as option attn_gqa_block counts the blocks (0 a head, 1 a K/V head's
+// three query heads with 32 rows of each, 2 with 64): [[rel_flash_block]] names the heads and the cache's dtype alone,
+// is read from the launch's own table (none where the GPU runs the table as its architecture's, and none inherited),
+// and gives way to [[rel_flash_heads]] for the passes that section names.
+void test_rel_flash_block() {
+  using namespace flyx::cuda;
+  const int s_5070ti = find_sku("rtx5070ti"), s_5090 = find_sku("rtx5090");
+  const int s_pro = find_sku("rtxpro6000"), s_pro_ws = find_sku("rtxpro6000ws");
+  for (const bool fp8 : {false, true}) {
+    for (const int rows : {17, 4096, 1 << 20, 2147483647}) {
+      for (const int window : {1024, 0, 96}) {
+        check(rel_flash_block(s_pro, s_pro, 24, 8, 128, fp8, 16, 1024, window, rows) == 2,
+              "PRO 6000 Server Edition: the group with 64 rows of each head");
+        check(rel_flash_block(s_5090, s_5090, 24, 8, 128, fp8, 16, 1024, window, rows) == 0, "5090: a head a block");
+        check(rel_flash_block(s_5090, -1, 24, 8, 128, fp8, 16, 1024, window, rows) == 1,
+              "the 5090's table as its architecture's: no rule");
+      }
+      check(rel_flash_block(s_pro, s_pro, 24, 8, 128, fp8, 8, 32, 32, rows) == 2 &&
+                rel_flash_block(s_5090, s_5090, 24, 8, 128, fp8, 8, 32, 32, rows) == 0,
+            "a rule holds for every d_rel, rel_extent and window");
+      check(rel_flash_block(s_pro, s_pro, 6, 2, 128, fp8, 16, 1024, 1024, rows) == 1 &&
+                rel_flash_block(s_5090, s_5090, 12, 4, 128, fp8, 16, 1024, 1024, rows) == 1,
+            "another head shape: no rule");
+      check(rel_flash_block(s_pro_ws, s_pro_ws, 24, 8, 128, fp8, 16, 1024, 1024, rows) == 1,
+            "PRO 6000 Workstation Edition: the Server Edition's rule is not inherited");
+      check(rel_flash_block(-1, -1, 24, 8, 128, fp8, 16, 1024, 1024, rows) == 1, "no table: no rule");
+    }
+    check(rel_flash_block(s_pro, s_pro, 24, 8, 128, fp8, 16, 1024, 1024, 16) == 1, "a round's rows: no rule");
+  }
+  // the 5070 Ti's [[rel_flash_heads]], asked of the table the GPU runs
+  check(rel_flash_block(s_5070ti, s_5070ti, 24, 8, 128, true, 16, 1024, 1024, 561) == 0 &&
+            rel_flash_block(s_5070ti, -1, 24, 8, 128, true, 16, 1024, 1024, 561) == 0,
+        "5070 Ti: a pass [[rel_flash_heads]] names takes a head a block");
+  check(rel_flash_block(s_5070ti, s_5070ti, 24, 8, 128, true, 16, 1024, 0, 200) == 1 &&
+            rel_flash_block(s_5070ti, s_5070ti, 24, 8, 128, false, 16, 1024, 1024, 561) == 1,
+        "5070 Ti: a pass no section names: no rule");
+}
+
 int main() {
   test_prefill_shape_scope();
+  test_rel_flash_block();
   test_non_target_gpu_isolation();
   test_split_kv_reachability_and_quote();
   std::printf("tuning_workspace_test: %s (%d checks, %d failures)\n", g_fail ? "FAILED" : "PASSED", g_checks, g_fail);

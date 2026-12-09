@@ -126,21 +126,23 @@ attn_far_pairs = 1048576
 # them by the prompt processing of documents (`flyx bench MODEL --no-spec --ctx max -n 128`, FP8 caches, the builds
 # taking turns, the same answers in every run).
 # The RTX 5090's own entries, both: no table inherits them, and an sm_120 GPU that runs this table as its
-# architecture's takes neither (rel_flash_block by the launch's options) and keeps a KV head's group with 32 rows of
+# architecture's takes neither (rel_flash_block by the launch's own table) and keeps a KV head's group with 32 rows of
 # each head a block, as a GPU without a table does (`attn_gqa_block=1`).
-[[rel_flash]]
-fp8 = false
+[[rel_flash_block]]
 nh = 24
 nkv = 8
 hd = 128
-heads = 1
+kv = "binary16"
+rows = [17, 2147483647]  # every prompt pass
+attn_gqa_block = 0  # a head a block
 
-[[rel_flash]]
-fp8 = true
+[[rel_flash_block]]
 nh = 24
 nkv = 8
 hd = 128
-heads = 1
+kv = "fp8"
+rows = [17, 2147483647]
+attn_gqa_block = 0
 
 [[gemm]]  # attention q|k|v
 format = "nvfp4"

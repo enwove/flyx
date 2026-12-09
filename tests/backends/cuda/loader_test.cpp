@@ -36,6 +36,7 @@
 #include "backends/cuda/runtime/offload/host_handoff.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "backends/cuda/variants/flash_gqa_split.h"
+#include "backends/cuda/variants/prefill_shapes.h"
 #include "core/modelfile/readers.h"
 #include "core/os/os.h"
 #include "core/plan/budget.h"
@@ -8776,8 +8777,8 @@ void tuning_attn_far() {
 // expert GEMMs (moe_expert_tasks, moe_expert_spread: a table that serves an architecture's GPUs names none, the
 // generator refuses it), the options' own counts of guessed
 // experts (guess_experts, prefetch_experts), no block that asks L2 ahead (ahead_blocks), the kernel's rule for the
-// loop gate's outputs (loop_gate_two, loop_gate_four), no [[rel_flash]] entry (the prompt-pass kernel's block is a
-// KV head's group with 32 rows of each head, as on a GPU without a table), the options' own launches of a wide
+// loop gate's outputs (loop_gate_two, loop_gate_four), no [[rel_flash_block]] entry (the prompt-pass kernel's block
+// is a KV head's group with 32 rows of each head, as on a GPU without a table), the options' own launches of a wide
 // round (blocks_round_wide, rel_round_wide_waves, rel_round_wide_least) and FLYX_MAX_ROWS rows a round of several
 // sequences (batch_rows).  The RTX 5090 itself, by its name, takes each of them from the same table.
 void tuning_unlisted_device() {
@@ -8807,16 +8808,19 @@ void tuning_unlisted_device() {
   require(named.kernels.loop_gate_two == 6 && named.kernels.loop_gate_four == 16,
           "the RTX 5090: its table's counts for the loop gate's outputs");
   // the prompt-pass kernel's block at Inkling-2-Mini's head shape (24 query heads over 8 KV heads of 128), asked as
-  // launch_rel_flash asks it, by the launch's options: the table has the entry, an unlisted GPU does not take it
-  // (a pass of 4,096 rows on a sliding-window layer and on a full-context one)
+  // launch_rel_flash asks it, of the table the GPU runs and of the launch's own: the table has the entry (0: a head
+  // a block), an unlisted GPU does not take it (1: a pass of 4,096 rows on a sliding-window layer and on a
+  // full-context one)
+  auto block = [](const KernelOptions& k, bool fp8, int window) {
+    return rel_flash_block(k.tuning, own_table(k), 24, 8, 128, fp8, 16, 1024, window, 4096);
+  };
   for (bool fp8 : {false, true})
     for (int window : {1024, 0}) {
-      int rows = -1;
-      require(rel_flash_block(named.kernels, fp8, 24, 8, 128, 16, 1024, window, 4096, &rows) == 1 && rows == 64,
-              "the RTX 5090: its table's [[rel_flash]] entry, a head a block");
-      require(rel_flash_block(unlisted.kernels.tuning, fp8, 24, 8, 128) == 1 &&
-                  rel_flash_block(unlisted.kernels, fp8, 24, 8, 128, 16, 1024, window, 4096) == 0,
-              "an unlisted GPU: no [[rel_flash]] entry of the table it runs (the group's block of 32 rows)");
+      require(block(named.kernels, fp8, window) == 0,
+              "the RTX 5090: its table's [[rel_flash_block]] entry, a head a block");
+      require(rel_flash_block(table, table, 24, 8, 128, fp8, 16, 1024, window, 4096) == 0 &&
+                  block(unlisted.kernels, fp8, window) == 1,
+              "an unlisted GPU: no [[rel_flash_block]] entry of the table it runs (the group's block of 32 rows)");
     }
   // the whole-expert tasks of the staged expert GEMMs, which moe_expert_tasks reads by the table a launch's GPU runs:
   // the RTX PRO 6000 Blackwell Server Edition's table names NVFP4's from two rows, the table an unlisted GPU runs none

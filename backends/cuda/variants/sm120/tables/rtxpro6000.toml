@@ -160,21 +160,21 @@ moe_bf16_k64 = true
 # samples of 20 launches of a sliding-window pass of 4096 rows, over binary16 caches and over FP8 ones.  End to end
 # they are held against a head a block by the prefill of prompts (`flyx bench --no-spec --ctx max -n 16` with and
 # without `--backend-opt attn_gqa_block=0`, runs in turns, the same answers; `--kv fp8`: over FP8 caches).
-[[rel_flash]]
-fp8 = false
+[[rel_flash_block]]
 nh = 24
 nkv = 8
 hd = 128
-heads = 3
-rows = 64
+kv = "binary16"
+rows = [17, 2147483647]  # every prompt pass
+attn_gqa_block = 2  # the three heads with 64 rows of each
 
-[[rel_flash]]
-fp8 = true
+[[rel_flash_block]]
 nh = 24
 nkv = 8
 hd = 128
-heads = 3
-rows = 64
+kv = "fp8"
+rows = [17, 2147483647]
+attn_gqa_block = 2
 
 [[gemm]]  # qwen3-8b attention q|k|v
 format = "bf16"

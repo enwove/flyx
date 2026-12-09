@@ -142,7 +142,7 @@ struct KernelOptions {
   int tuning_arch = 0;        // the compute capability whose table `tuning` is where the GPU runs it as an
                               // architecture's (gemm_tuning_auto's arch_cc: a GPU no table names); 0: the GPU's own
                               // table, or the one the options name.  A table's rules that are its own GPU's
-                              // measurements ([[rel_flash]]: own_table) hold only then
+                              // measurements ([[rel_flash_block]]: own_table) hold only then
   bool row_gemms = false;     // every GEMM on the CUDA-core row path (debugging)
   int attention = kAttnAuto;  // kAttnSplit: no tensor-core prefill; kAttnPerHead: no KV-head grouping (and no FP8 K/V)
   bool pdl = false;           // programmatic dependent launch (launch_dependent); the backend: the GPU table's
@@ -316,8 +316,8 @@ struct KernelOptions {
   bool attn_rb_stage = true;      // relative attention's prefill: a key tile's bias rows staged in shared memory
   bool attn_kv_prefetch = true;   // ... FP8 caches: the next key tile's rows read during this tile's compute
   int attn_gqa_block = 1;          // ... a block takes a key/value head's whole query group (each key tile read once):
-                                   // 1 with 32 rows of each head, or as the GPU's table says for the shape
-                                   // ([[rel_flash]]); 2 with 64 rows of each head (the wide kernel); 0 a head a block
+                                   // 1 with 32 rows of each head, or the block the GPU's table gives the pass
+                                   // (rel_flash_block); 2 with 64 rows of each head (the wide kernel); 0 a head a block
   bool attn_full_tiles = true;     // ... a warp's key tiles whose pairs are all in range and all or none biased: the
                                    // logits without a branch a pair
   bool attn_far_tiles = true;      // ... a global layer's key tiles beyond the bias extent on a kernel without the bias
@@ -2860,19 +2860,6 @@ void rel_attn_prep(const float* q_in, int ldq, const float* k_in, int ldk, const
 // Precompute relative-position bias table out[r, h, dist] = dot(rel_bias[dist], r_q[r, h]) for Strata attention.
 void rel_bias_table(const float* r_q, const float* rel_bias, int nh, int d_rel, int rel_extent, int rows, float* out,
                     cudaStream_t st);
-// The query heads a block of rel_attention's prompt-pass kernel takes at a head shape, over binary16 caches or FP8
-// ones, on the GPU of tuning table `tuning`, where that table names the shape ([[rel_flash]]: 1, or a KV head's whole
-// group, 3), and in *rows the rows of each head a block (64 a head alone; the group 32, or 64: the wide kernel); 0:
-// it names none (or `tuning` is no table).  Every choice gives the same bits.
-int rel_flash_block(int tuning, bool fp8, int nh, int nkv, int hd, int* rows = nullptr);
-// A pass's block by its launch's options, launch_rel_flash's one lookup of the GPU's table: a head a block where the
-// table the GPU runs names the pass's shape whole and its rows ([[rel_flash_heads]], variants/prefill_shapes.h: the
-// cache's type, d_rel, the effective rel_extent and the exact window too), else the [[rel_flash]] entry of the table
-// whose own rules the launch's GPU takes (own_table: a GPU that runs a table as its architecture's takes none of that
-// table's entries); 0: neither, and the kernel takes what option attn_gqa_block says.  A table names a head shape and
-// cache in one of the two sections (gen_gemm_tables.py refuses both).
-int rel_flash_block(const KernelOptions& o, bool fp8, int nh, int nkv, int hd, int d_rel, int rel_extent, int window,
-                    int pass_rows, int* rows = nullptr);
 // Prefill window state for windowed host-RAM staged rel_attention (mirrors FlashWindow).
 struct RelWindow {
   int k_lo = 0, k_hi = INT_MAX;

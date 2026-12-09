@@ -960,9 +960,9 @@ void tune_rel_flash_cache(bool fp8) {
     std::printf(" median %.4f\n", median[c]);
     if (median[c] < median[best]) best = c;
   }
-  std::printf("[[rel_flash]]\nfp8 = %s\nnh = %d\nnkv = %d\nhd = %d\nheads = %d\n", fp8 ? "true" : "false", nh, nkv, hd,
-              heads[best]);
-  if (heads[best] == 3 && block_rows[best] == 64) std::printf("rows = 64\n");
+  // The entry: the fastest block, as the option counts it, for every prompt pass at the head shape over this cache.
+  std::printf("[[rel_flash_block]]\nnh = %d\nnkv = %d\nhd = %d\nkv = \"%s\"\nrows = [17, %ld]\nattn_gqa_block = %d\n",
+              nh, nkv, hd, fp8 ? "fp8" : "binary16", kInf, option[best]);
   for (void* p : {(void*)q, (void*)out, (void*)r, (void*)sink, (void*)bias, K, V, (void*)params, (void*)scales})
     CK(cudaFree(p));
 }
