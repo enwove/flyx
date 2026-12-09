@@ -1778,11 +1778,13 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
   };
   std::unordered_map<int, HostInfo> host_by_tid;
   for (const auto& d : st.dense_objs) {
-    if (d.host.ptr()) host_by_tid[d.tid] = {d.host.ptr(), d.host.gpu_accessible};
+    const uint8_t* ptr = d.host.ptr() ? d.host.ptr() : tbl.get(d.tid).host_ptr();
+    if (ptr) host_by_tid[d.tid] = {ptr, d.host.gpu_accessible};
   }
   for (const auto& el : st.expert_layers) {
     for (const auto& ge : el.groups) {
-      if (ge.host_ptr) host_by_tid[ge.tid] = {ge.host_ptr, ge.gpu_accessible};
+      const uint8_t* ptr = ge.host_ptr ? ge.host_ptr : tbl.get(ge.tid).host_ptr();
+      if (ptr) host_by_tid[ge.tid] = {ptr, ge.gpu_accessible};
     }
   }
 

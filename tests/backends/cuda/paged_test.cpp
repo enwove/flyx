@@ -4192,6 +4192,153 @@ void test_workspace_in_arena_flag_and_shape_match() {
   EXPECT(!rt.owns_prefill_workspace_in_arena(32768, 16384));
 }
 
+// Persistent stage ring reuse, warm dev_pool retention across decode->prefill, and tail-of-pass async
+// decode-resident weight preload strictly within idle VRAM headroom (zero extra cuMemCreate).
+void test_persistent_stage_ring_and_tail_decode_preload() {
+  flyx_bmodel bm;
+  bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
+  PagedRuntime& rt = *bm.paged;
+  const size_t g = rt.device_pool().granule();
+  const size_t w_bytes = 2 * g;  // 4 MiB per layer
+
+  using namespace flyx::interfaces;
+  auto make_manifest = [&](ManifestPhase phase) {
+    ResourceManifest m;
+    for (int L = 0; L < 3; ++L) {
+      ResourceObject o;
+      o.name = "layer " + std::to_string(L) + " dense";
+      o.kind = ObjectKind::dense_weights;
+      o.owner = {OwnerKind::layer, L};
+      o.part = 0;
+      o.bytes = w_bytes;
+      m.add_object(std::move(o));
+    }
+    m.visits = 3;
+    for (int L = 0; L < 3; ++L) {
+      ResourceStep st;
+      st.kind = StepKind::layer;
+      st.visit = L;
+      st.physical_layer = L;
+      st.rows = (phase == ManifestPhase::decode) ? 1 : 16;
+      st.uses.push_back({L, 0, w_bytes, Access::read, 0, 0, 0, 0});
+      m.steps.push_back(std::move(st));
+    }
+    return m;
+  };
+
+  // 1. Publish decode plan (phase 1): all 3 layers resident -> dev_pool_ creates 6g handles.
+  const ResourceManifest dec_m = make_manifest(ManifestPhase::decode);
+  const auto dec_wp = flyx::plan::keep_everything(dec_m, flyx::plan::Keep::resident);
+  flyx::plan::WalkOptions dec_wo;
+  dec_wo.include_workspace_in_arena = false;
+  dec_wo.held_granule_bytes = g;
+  const auto dec_wr = flyx::plan::walk(dec_m, dec_wp, dec_wo);
+  EXPECT(dec_wr.valid);
+  ManifestRequest dec_req;
+  dec_req.phase = ManifestPhase::decode;
+  dec_req.round_rows = 1;
+  flyx::plan::StreamArenaOptions dec_ao;
+  dec_ao.include_workspace = false;
+  const auto dec_ap = flyx::plan::plan_stream_arena(dec_m, dec_wp, dec_wr, dec_ao);
+  const auto dec_flat = flyx::plan::flatten_resource_plan(dec_m, dec_wr, dec_req, 0, nullptr, &dec_wp, &dec_ap);
+  rt.load_plan(dec_flat.c_plan());
+  EXPECT(rt.device_pool().created_bytes() == 6 * g);
+  EXPECT(rt.last_decode_resident_holds().size() == 3);
+
+  // Bind pageable host slabs with distinct byte patterns for all 3 layers.
+  std::vector<std::vector<uint8_t>> host_slabs(3, std::vector<uint8_t>(w_bytes, 0));
+  std::vector<int> tids(3, -1);
+  std::vector<uint8_t*> dummy_ptrs(3, nullptr);
+  std::vector<PagedDenseTestBinding> dense_descs;
+  for (int L = 0; L < 3; ++L) {
+    std::memset(host_slabs[size_t(L)].data(), 0xA0 + L, w_bytes);
+    tids[size_t(L)] = rt.find_object_by_key(dec_m.objects[size_t(L)].key);
+    EXPECT(tids[size_t(L)] >= 0);
+    rt.objects().bind_external_host(tids[size_t(L)], host_slabs[size_t(L)].data(), true, w_bytes);
+    rt.objects().set_host_pageable(tids[size_t(L)], true);
+    PagedDenseTestBinding d;
+    d.tid = tids[size_t(L)];
+    d.kind = int(ObjectClass::dense_weights);
+    d.layer_index = L;
+    d.packed_bytes = w_bytes;
+    d.target_ptr = &dummy_ptrs[size_t(L)];
+    d.gpu_accessible = false;
+    dense_descs.push_back(d);
+  }
+  install_paged_weight_bindings_for_test(&bm, dense_descs, {});
+
+  // 2. Publish prefill plan (phase 0): all 3 layers streamed from pageable slabs, arena = 4g -> 2g idle headroom.
+  const ResourceManifest pre_m = make_manifest(ManifestPhase::prefill);
+  flyx::plan::WalkPlan pre_wp = flyx::plan::floor_plan(pre_m);
+  pre_wp.pull_ahead = 1;
+  pre_wp.stage_ahead = 1;
+  pre_wp.host_pageable.assign(3, 1);
+  flyx::plan::WalkOptions pre_wo;
+  pre_wo.include_workspace_in_arena = true;
+  pre_wo.held_granule_bytes = g;
+  const auto pre_wr = flyx::plan::walk(pre_m, pre_wp, pre_wo);
+  EXPECT(pre_wr.valid);
+  ManifestRequest pre_req;
+  pre_req.phase = ManifestPhase::prefill;
+  pre_req.rows = 16;
+  pre_req.pass_rows = 16;
+  flyx::plan::StreamArenaOptions pre_ao;
+  pre_ao.include_workspace = true;
+  const auto pre_ap = flyx::plan::plan_stream_arena(pre_m, pre_wp, pre_wr, pre_ao);
+  const auto pre_flat = flyx::plan::flatten_resource_plan(pre_m, pre_wr, pre_req, 0, nullptr, &pre_wp, &pre_ap);
+  rt.load_plan(pre_flat.c_plan());
+  // dev_pool_ kept all 6g created handles warm across decode -> prefill, leaving 2g idle headroom for tail preload.
+  EXPECT(rt.device_pool().created_bytes() == 6 * g);
+  EXPECT(rt.simulated_peak_dev_bytes() == 4 * g);
+  EXPECT(rt.device_pool().free_bytes() == 2 * g);
+  const size_t ring_bytes = rt.executor().stage_ring_bytes();
+  EXPECT(ring_bytes > 0);
+
+  CudaStream compute;
+  compute.create();
+  {
+    PagedPassScope scope(&bm, compute, 16, 0, /*layer_major=*/false, /*active=*/true, /*release_on_exit=*/true);
+    EXPECT(scope.plan_active());
+    for (int L = 0; L < 3; ++L) {
+      scope.begin_step(FLYX_RES_STEP_LAYER, L, 0, 0);
+      scope.issue_next_pull();
+      EXPECT(read_device_u32(dummy_ptrs[size_t(L)]) == (uint32_t(0xA0 + L) * 0x01010101u));
+      scope.end_step();
+    }
+  }
+  // Stage ring stayed persistent after finish_pass, and layer 0 (finished at step 0, fits in 2g headroom) was
+  // tail-preloaded into its fixed VA with zero extra cuMemCreate.
+  EXPECT(rt.executor().stage_ring_bytes() == ring_bytes);
+  EXPECT(rt.device_pool().created_bytes() == 6 * g);
+  EXPECT(rt.is_resident_object(tids[0]));
+  drain_paged_weight_streams(&bm);
+  EXPECT(read_device_u32(rt.resident_device_ptr(tids[0])) == 0xA0A0A0A0u);
+
+  // 3. Back-to-back prefill pass without decode publish cleanly unpins leftover tail-preloaded object before start_pass.
+  {
+    PagedPassScope scope(&bm, compute, 16, 0, /*layer_major=*/false, /*active=*/true, /*release_on_exit=*/true);
+    EXPECT(scope.plan_active());
+    for (int L = 0; L < 3; ++L) {
+      scope.begin_step(FLYX_RES_STEP_LAYER, L, 0, 0);
+      scope.issue_next_pull();
+      EXPECT(read_device_u32(dummy_ptrs[size_t(L)]) == (uint32_t(0xA0 + L) * 0x01010101u));
+      scope.end_step();
+    }
+  }
+  EXPECT(rt.executor().stage_ring_bytes() == ring_bytes);
+  EXPECT(rt.is_resident_object(tids[0]));
+  drain_paged_weight_streams(&bm);
+  EXPECT(read_device_u32(rt.resident_device_ptr(tids[0])) == 0xA0A0A0A0u);
+
+  // 4. Subsequent decode publish keeps the preloaded w0 pin intact (zero extra cuMemCreate, exact bytes intact).
+  rt.reset_load_vmm_stats();
+  rt.load_plan(dec_flat.c_plan());
+  EXPECT(rt.device_pool().created_bytes() == 6 * g);
+  EXPECT(rt.load_vmm_stats().create_calls == 0);
+  EXPECT(rt.load_vmm_stats().map_granules == 4);  // only w1 (2g) + w2 (2g); w0 (2g) was already pinned!
+  EXPECT(read_device_u32(rt.resident_device_ptr(tids[0])) == 0xA0A0A0A0u);
+}
+
 }  // namespace
 
 int main() {
@@ -4260,6 +4407,7 @@ int main() {
   run("test_direct_unaligned_row_pass_bounded_by_live_roots", test_direct_unaligned_row_pass_bounded_by_live_roots);
   run("test_decode_sim_skips_phantom_lent_row_granules", test_decode_sim_skips_phantom_lent_row_granules);
   run("test_workspace_in_arena_flag_and_shape_match", test_workspace_in_arena_flag_and_shape_match);
+  run("test_persistent_stage_ring_and_tail_decode_preload", test_persistent_stage_ring_and_tail_decode_preload);
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);
     return 1;
