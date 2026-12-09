@@ -1522,7 +1522,12 @@ int prefill_workspace(flyx_bmodel* m, const flyx_program* prog, uint64_t* bytes,
   try {
     LayerMajor lm;
     if (const int rc = explicit_prefill_layout(m, *prog, &lm); rc != 0) return rc;
-    const size_t layout_bytes = prefill_layout_bytes(m, prog->max_rows, lm, carried_bytes_per_row);
+    // When the active prefill PagedRuntime places per-step workspace inside the streaming arena, that arena
+    // already holds carve_prefill_workspace; lower_prefill only allocates the carried buffers.
+    const bool ws_in_arena = m->paged && m->paged->owns_prefill_workspace_in_arena(prog->max_rows, lm.sub_rows);
+    const size_t layout_bytes = ws_in_arena
+                                    ? prefill_carried_bytes(m, prog->max_rows, lm, carried_bytes_per_row)
+                                    : prefill_layout_bytes(m, prog->max_rows, lm, carried_bytes_per_row);
     const size_t gran = vmm_supported() ? vmm_granularity() : 1;
     *bytes = (layout_bytes + gran - 1) / gran * gran;
     return 0;

@@ -1760,9 +1760,11 @@ int alloc_prefill_buffers(flyx_bmodel* m, flyx_plan* p, int rows) {
     keeping = p->temporary && m->lent_pages.on;
   }
   try {
-    // Allocate ONLY carried buffers in owned_prefill_alloc; per-step temporaries map on demand in PagedRuntime.
+    // Allocate ONLY carried buffers in owned_prefill_alloc; per-step temporaries map on demand in PagedRuntime
+    // (or live in stream_arena when workspace_in_arena is active).
+    const bool ws_in_arena = m->paged && m->paged->owns_prefill_workspace_in_arena(rows, p->owned_layer_major.sub_rows);
     total = prefill_carried_bytes(m, rows, p->owned_layer_major, nullptr);
-    const size_t need_all = prefill_layout_bytes(m, rows, p->owned_layer_major, nullptr);
+    const size_t need_all = ws_in_arena ? total : prefill_layout_bytes(m, rows, p->owned_layer_major, nullptr);
     if (!keeping) {
       const size_t gran = vmm_granularity();
       device_room((need_all + gran - 1) / gran * gran, pieces_floor());

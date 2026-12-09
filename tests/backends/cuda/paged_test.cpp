@@ -4129,6 +4129,66 @@ void test_decode_sim_skips_phantom_lent_row_granules() {
   EXPECT(rt.simulated_peak_dev_bytes() == wr.held_peak_bytes);
 }
 
+void test_workspace_in_arena_flag_and_shape_match() {
+  using namespace flyx::interfaces;
+  PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
+  const size_t g = rt.device_pool().granule();
+
+  ResourceManifest m;
+  ResourceObject w;
+  w.name = "w0";
+  w.kind = ObjectKind::dense_weights;
+  w.owner = {OwnerKind::layer, 0};
+  w.bytes = g;
+  const int w_id = m.add_object(std::move(w));
+
+  ResourceStep s0;
+  s0.kind = StepKind::layer;
+  s0.visit = 0;
+  s0.rows = 16384;
+  s0.workspace_carry_bytes = g;
+  s0.uses.push_back({w_id, 0, g, Access::read, 0, 0, 0, 0});
+  m.steps = {s0};
+
+  flyx::plan::WalkPlan wp = flyx::plan::floor_plan(m);
+
+  flyx::plan::WalkOptions wo_uni;
+  wo_uni.include_workspace_in_arena = true;
+  wo_uni.held_granule_bytes = g;
+  const auto wr_uni = flyx::plan::walk(m, wp, wo_uni);
+  EXPECT(wr_uni.valid);
+
+  ManifestRequest req;
+  req.phase = ManifestPhase::prefill;
+  req.order = ManifestOrder::layer_by_layer;
+  req.rows = 32768;
+  req.sub_rows = 16384;
+
+  flyx::plan::StreamArenaOptions ao_uni;
+  ao_uni.include_workspace = true;
+  const auto ap_uni = flyx::plan::plan_stream_arena(m, wp, wr_uni, ao_uni);
+  const auto flat_uni = flyx::plan::flatten_resource_plan(m, wr_uni, req, 0, nullptr, &wp, &ap_uni);
+  rt.load_plan(flat_uni.c_plan());
+  EXPECT(rt.workspace_in_arena());
+  EXPECT(rt.owns_prefill_workspace_in_arena(32768, 16384));
+  EXPECT(!rt.owns_prefill_workspace_in_arena(32768, 8192));
+  EXPECT(!rt.owns_prefill_workspace_in_arena(16384, 16384));
+
+  // Separate fixed-VA workspace (include_workspace_in_arena=false) must NOT claim workspace_in_arena.
+  flyx::plan::WalkOptions wo_sep;
+  wo_sep.include_workspace_in_arena = false;
+  wo_sep.held_granule_bytes = g;
+  const auto wr_sep = flyx::plan::walk(m, wp, wo_sep);
+  EXPECT(wr_sep.valid);
+  flyx::plan::StreamArenaOptions ao_sep;
+  ao_sep.include_workspace = false;
+  const auto ap_sep = flyx::plan::plan_stream_arena(m, wp, wr_sep, ao_sep);
+  const auto flat_sep = flyx::plan::flatten_resource_plan(m, wr_sep, req, 0, nullptr, &wp, &ap_sep);
+  rt.load_plan(flat_sep.c_plan());
+  EXPECT(!rt.workspace_in_arena());
+  EXPECT(!rt.owns_prefill_workspace_in_arena(32768, 16384));
+}
+
 }  // namespace
 
 int main() {
@@ -4196,6 +4256,7 @@ int main() {
   run("test_unified_transient_arena_workspace_and_vmm_zero", test_unified_transient_arena_workspace_and_vmm_zero);
   run("test_direct_unaligned_row_pass_bounded_by_live_roots", test_direct_unaligned_row_pass_bounded_by_live_roots);
   run("test_decode_sim_skips_phantom_lent_row_granules", test_decode_sim_skips_phantom_lent_row_granules);
+  run("test_workspace_in_arena_flag_and_shape_match", test_workspace_in_arena_flag_and_shape_match);
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);
     return 1;

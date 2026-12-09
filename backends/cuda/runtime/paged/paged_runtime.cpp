@@ -455,6 +455,8 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
   }
 
   const bool ws_active = (active_classes_mask_ & object_class_bit(ObjectClass::workspace)) != 0;
+  bool saw_ws_in_arena = false;
+  bool saw_ws_outside_arena = false;
   next_lists.steps.reserve(plan->n_steps);
   for (uint32_t i = 0; i < plan->n_steps; ++i) {
     const flyx_res_step& fs = plan->steps[i];
@@ -469,6 +471,12 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
     e.workspace_arena_offset = (fs.workspace_arena_offset == FLYX_RES_NO_ARENA_OFFSET)
                                    ? kNoArenaOffset
                                    : size_t(fs.workspace_arena_offset);
+    if (!is_load_va_phase && ws_active && e.workspace_bytes > 0) {
+      if (e.workspace_arena_offset != kNoArenaOffset)
+        saw_ws_in_arena = true;
+      else
+        saw_ws_outside_arena = true;
+    }
     if (!is_load_va_phase && ws_active && e.workspace_bytes > 0 && e.workspace_arena_offset != kNoArenaOffset) {
       if (plan->phase == 1u) {
         throw std::invalid_argument("paged PagedRuntime::load_plan: decode plan places workspace in streaming arena "
@@ -870,6 +878,9 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
   plan_sub_rows_ = plan->sub_rows;
   plan_order_ = plan->order;
   plan_phase_ = plan->phase;
+  workspace_in_arena_ =
+      (!is_load_va_phase && ws_active && saw_ws_in_arena && !saw_ws_outside_arena && workspace_id_ >= 0 &&
+       needed_arena_bytes > 0);
   has_plan_ = true;
   if (!keep_resident_holds) resident_holds_ = planned_resident_holds;
 

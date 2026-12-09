@@ -81,6 +81,13 @@ class PagedRuntime {
   int plan_rows() const { return plan_rows_; }
   int plan_sub_rows() const { return plan_sub_rows_; }
   int plan_order() const { return plan_order_; }
+  bool workspace_in_arena() const { return workspace_in_arena_; }
+  bool owns_prefill_workspace_in_arena(int rows, int sub_rows) const {
+    if (!has_plan_ || plan_phase_ != 0u || !workspace_in_arena_ || rows != plan_rows_) return false;
+    const int eff_sub = (sub_rows > 0 && sub_rows < rows) ? sub_rows : rows;
+    const int plan_eff_sub = (plan_sub_rows_ > 0 && plan_sub_rows_ < plan_rows_) ? plan_sub_rows_ : plan_rows_;
+    return eff_sub == plan_eff_sub;
+  }
 
   PagePool& device_pool() { return dev_pool_; }
   PagePool& host_pool() { return host_pool_; }
@@ -118,6 +125,7 @@ class PagedRuntime {
   int workspace_id_ = -1;
   size_t workspace_va_bytes_ = 0;
   bool has_plan_ = false;
+  bool workspace_in_arena_ = false;
   uint32_t plan_phase_ = 2u;
   int pull_ahead_ = 1;
   std::vector<StepPiece> resident_holds_;
