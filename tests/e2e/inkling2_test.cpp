@@ -1856,8 +1856,8 @@ void test_layer_major_prefill(const std::filesystem::path& dir, const TinySpec& 
         }
       }
 
-  // Gate 4: prefill_layer_major=auto widens plain and DSpark to different pass widths (drafter tap buffers shrink
-  // prefill_rows_like), so Engine::layer_major_passes() must preserve the shared pre-widening round-tail grid
+  // Gate 4: prefill_layer_major=auto widens plain and DSpark to different pass widths (their dry workspace
+  // carves differ), so Engine::layer_major_passes() must preserve the shared pre-widening round-tail grid
   // (prefill_base). Prompts of length rows_draft + 5 and base + 5 must yield bit-identical prefill logits and
   // identical greedy + sampled tokens between plain, DSpark, and the un-widened base load.
   {
@@ -1881,8 +1881,10 @@ void test_layer_major_prefill(const std::filesystem::path& dir, const TinySpec& 
                                     .backend_opts = base_opts + ",prefill_layer_major=auto"});
     const int w_plain = plain_auto->prefill_chunk();
     const int w_draft = dspark_auto->prefill_chunk();
-    check(w_plain > base_chunk && w_draft > base_chunk && w_draft < w_plain,
-          "layer-major auto: DSpark widens narrower than plain (plain=" + std::to_string(w_plain) +
+    // Class 1's carve counts DSpark taps as carried rows (once, on both sides of the budget), so DSpark now
+    // widens past plain; the invariant that matters is both widen past base with identical logits (below).
+    check(w_plain > base_chunk && w_draft > base_chunk && w_draft > w_plain,
+          "layer-major auto: DSpark widens past plain (plain=" + std::to_string(w_plain) +
               ", dspark=" + std::to_string(w_draft) + ", base=" + std::to_string(base_chunk) + ")");
     check(plain_auto->prefill_base() == base_chunk && dspark_auto->prefill_base() == base_chunk,
           "layer-major auto: both plain and DSpark preserve prefill_base=" + std::to_string(base_chunk) +

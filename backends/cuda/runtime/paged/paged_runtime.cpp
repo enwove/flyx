@@ -104,8 +104,10 @@ int PagedRuntime::ensure_workspace_va(size_t va_bytes) {
   const size_t rounded = vmm::round_up(va_bytes, dev_pool_.granule());
   if (workspace_id_ >= 0) {
     if (rounded > workspace_va_bytes_) {
-      throw std::out_of_range("paged PagedRuntime: workspace need (" + std::to_string(rounded) +
-                              " B) exceeds load-time reserved VA (" + std::to_string(workspace_va_bytes_) + " B)");
+      // Between passes nothing is mapped on the workspace, so its reservation may grow to the newest need (a
+      // small first publish must not strand later, larger shapes — the load grid publishes in arbitrary order).
+      table_.grow_device_va(workspace_id_, rounded);
+      workspace_va_bytes_ = rounded;
     }
     return workspace_id_;
   }
@@ -251,7 +253,8 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
                               std::to_string(plan->max_workspace_bytes) + " B)");
     }
   }
-  if (workspace_id_ >= 0 && plan->max_workspace_bytes > 0) {
+  // Executable plans must fit the reservation made so far; phase-2 load publishes may grow it (phase 2 below).
+  if (workspace_id_ >= 0 && plan->max_workspace_bytes > 0 && plan->phase != 2u) {
     const size_t ws_rounded = vmm::round_up(size_t(plan->max_workspace_bytes), gran);
     if (ws_rounded > workspace_va_bytes_) {
       throw std::out_of_range("paged PagedRuntime::load_plan: workspace need (" + std::to_string(ws_rounded) +
