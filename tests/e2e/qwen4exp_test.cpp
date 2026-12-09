@@ -30,7 +30,7 @@
 #include "models/qwen4exp/qwen4exp.h"
 #include "nlohmann/json.hpp"
 #include "tests/common/check.h"
-#include "tests/e2e/shared_rounds.h"
+#include "tests/common/shared_rounds.h"
 
 using namespace flyx;
 using flyx::test::check;

@@ -32,7 +32,7 @@
 
 #include "backends/cuda/backend.h"
 #include "core/exec/engine.h"
-#include "tests/e2e/shared_rounds.h"
+#include "tests/common/shared_rounds.h"
 
 extern "C" const flyx_backend_api* flyx_backend_get_api(void);
 

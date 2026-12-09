@@ -1881,7 +1881,7 @@ void close_model(flyx_bmodel* m) {
   if (!m) return;
   note_open_model(m, false);
   const auto& batch = m->batch;
-  // (tests/e2e/shared_rounds.h reads this line: the rounds of several sequences, those from graphs and the graphs,
+  // (tests/common/shared_rounds.h reads this line: the rounds of several sequences, those from graphs and the graphs,
   // those a launch a sequence, and a DSpark drafter's groups)
   if (batch && m->verbose && batch->launched) {
     std::fprintf(stderr,

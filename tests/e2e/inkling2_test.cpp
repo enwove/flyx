@@ -56,7 +56,7 @@
 #include "models/inkling2/inkling2.h"
 #include "nlohmann/json.hpp"
 #include "tests/common/check.h"
-#include "tests/e2e/shared_rounds.h"
+#include "tests/common/shared_rounds.h"
 #include "tests/common/borrow_test_helpers.h"
 
 using namespace flyx;
