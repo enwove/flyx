@@ -294,21 +294,22 @@ void oom_paths() {
   // Test a device that reports a 16,384-row launch limit, including shared and temporary plans.
   {
     const int launch_rows = m.prefill_launch_rows;
-    m.prefill_launch_rows = 16384;
+    const int configured_launch_rows = 16384;
+    m.prefill_launch_rows = configured_launch_rows;
     flyx_program at_cap = prefill;
-    at_cap.max_rows = 16384;
+    at_cap.max_rows = configured_launch_rows;
     at_cap.temporary = 1;
     flyx_plan* p = nullptr;
     require(lower(&m, &at_cap, &p) == 0 && p, "a temporary plan of 16,384 rows lowers");
     plan_free(p);
     flyx_program over = prefill;
-    over.max_rows = 16385;
+    over.max_rows = configured_launch_rows + 1;
     for (const int temporary : {0, 1}) {
       over.temporary = temporary;
       p = nullptr;
       const int rc = lower(&m, &over, &p);
       if (p) plan_free(p);
-      require(rc != 0 && !p && g_error.find("16384 rows") != std::string::npos,
+      require(rc != 0 && !p && g_error.find(std::to_string(configured_launch_rows) + " at most") != std::string::npos,
               "a prefill pass above the configured launch limit refuses and names the limit");
     }
     m.prefill_launch_rows = launch_rows;
@@ -952,8 +953,19 @@ void mapped_plane_alignment() {
       for (size_t l = 0; l < layers.size(); ++l)
         for (int bi : layers[l])
           if (std::holds_alternative<MoeBlock>(m->blocks[size_t(bi)])) want[l] = 6;
-      require(api->set_expert_residency_layers(m, want.data(), uint32_t(want.size()), &cost) == 0 && cost.pages > 0,
-              "per-layer grow 3 -> 6");
+      flyx_residency_abilities rab{};
+      require(api->residency_abilities && api->residency_abilities(m, &rab) == 0, "query residency abilities");
+      if (!rab.can_move_at_runtime[FLYX_WEIGHT_ROUTED_EXPERT]) {
+        // No layer placement rode this open, so the backing is not movable per layer: the entry
+        // answers 2 ("this load can never make it") and nothing moves. Per-layer moves on a
+        // placed open are covered by whole-layer-moves.
+        require(api->set_expert_residency_layers(m, want.data(), uint32_t(want.size()), &cost) == 2,
+                "per-layer moves refused without an open-time layer placement");
+        check_prefix(expect_r3, "a refused per-layer grow moved nothing");
+      } else {
+        require(api->set_expert_residency_layers(m, want.data(), uint32_t(want.size()), &cost) == 0 &&
+                    cost.pages > 0,
+                "per-layer grow 3 -> 6");
       check_prefix(expect_r6, "per-layer 6 keeps slots 0..5 resident across every plane");
       require(api->set_expert_residency_layers(m, want.data(), uint32_t(want.size()), &cost) == 0 && cost.pages == 0,
               "the same per-layer counts again move no page");
@@ -969,6 +981,7 @@ void mapped_plane_alignment() {
               "a count past the layer's experts is refused");
       require(api->set_expert_residency_layers(m, nullptr, 0, &cost) == 0, "no counts asks only");
       check_prefix(expect_r3, "a refused count moved nothing");
+      }
     }
     api->close(m);
   }
@@ -4531,29 +4544,35 @@ void backend_abilities_report() {
   const auto* api = flyx_backend_get_api();
   flyx_backend_api old_api = *api;
   old_api.struct_size = offsetof(flyx_backend_api, backend_abilities);
-  require(flyx_backend_abi_compatible(&old_api) && !flyx_backend_has_abilities(&old_api) &&
+  require(!flyx_backend_abi_compatible(&old_api) && !flyx_backend_has_abilities(&old_api) &&
               !flyx_backend_has_prefill_workspace_budget(&old_api),
-          "older ABI 90 tables have no abilities or workspace extension");
+          "a truncated table is refused whole and reports no abilities or workspace extension");
   require(flyx_backend_has_abilities(api) && flyx_backend_has_prefill_workspace_budget(api), "CUDA provides both queries");
   flyx_bmodel model;
   model.hidden = 32;
   model.vocab = 64;
   model.max_ctx = 32768 + FLYX_MAX_ROWS;
   flyx_backend_abilities abilities{};
+  // The widest pass-by-pass pass this synthetic model fits is its context bound capped by the
+  // backend's reported launch limit (its workspace is a few megabytes against the whole budget).
   require(flyx_backend_query_abilities(api, &model, &abilities) == 0 &&
               abilities.orders == (1u << FLYX_PROGRAM_ORDER_PASS_BY_PASS) &&
-              abilities.max_pass_by_pass_rows == 32768 && abilities.n_graph_widths == 0,
-          "workspace can reach the context bound and no graph width is invented");
+              abilities.max_pass_by_pass_rows ==
+                  std::min(model.max_ctx - FLYX_MAX_ROWS, abilities.prefill_launch_rows) &&
+              abilities.n_graph_widths == 0,
+          "workspace can reach the context bound (capped by the launch limit) and no graph width is invented");
   flyx_prefill_workspace room{};
-  require(api->prefill_workspace_budget(&model, 32768, FLYX_PROGRAM_ORDER_PASS_BY_PASS, &room) == 0 &&
+  require(api->prefill_workspace_budget(&model, abilities.prefill_launch_rows, FLYX_PROGRAM_ORDER_PASS_BY_PASS,
+                                        &room) == 0 &&
               room.workspace_bytes <= room.workspace_budget_bytes &&
-              api->prefill_workspace_budget(&model, abilities.prefill_launch_rows + 1,
-                                     FLYX_PROGRAM_ORDER_PASS_BY_PASS, &room) != 0,
-          "workspace query permits a 32768-row pass and refuses a physically unsupported width");
+              api->prefill_workspace_budget(&model, model.prefill_launch_rows + 1,
+                                            FLYX_PROGRAM_ORDER_PASS_BY_PASS, &room) != 0,
+          "workspace query permits a launch-limit pass and refuses a width past the launch grid limit");
   model.max_ctx = 4096 + FLYX_MAX_ROWS;
   flyx_backend_abilities shorter{};
   require(flyx_backend_query_abilities(api, &model, &shorter) == 0 &&
-              shorter.max_pass_by_pass_rows == 4096 &&
+              shorter.max_pass_by_pass_rows ==
+                  std::min(model.max_ctx - FLYX_MAX_ROWS, shorter.prefill_launch_rows) &&
               shorter.n_prefill_widths == abilities.n_prefill_widths &&
               std::equal(shorter.prefill_widths, shorter.prefill_widths + shorter.n_prefill_widths,
                          abilities.prefill_widths),
