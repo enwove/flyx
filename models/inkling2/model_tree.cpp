@@ -1552,7 +1552,6 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
       const int dh = drafter_node->dims.hidden;
       const int dnkv = drafter_node->dims.n_kv;
       const int dhd = drafter_node->dims.head_dim;
-      const int dlayers = std::max(drafter_node->dims.n_experts, 1);
       for (int s = 0; s < S; ++s) {
         const StepContext ctx = make_step_ctx(s, -1, 0);
         ResourceStep st;
@@ -1571,12 +1570,13 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
         }
         for (int t : co.taps) add_hv_use(st, t, hv_hidden, ctx, Access::read);
         const uint64_t cx_b =
-            op_sizing::align_up(u(ctx.rows) * u(dh) * sizeof(float) * u(dlayers), op_sizing::kBufferAlignBytes);
-        const uint64_t ckv_b = op_sizing::align_up(u(ctx.rows) * 2 * u(dnkv) * u(dhd) * sizeof(float) * u(dlayers),
-                                                   op_sizing::kBufferAlignBytes);
+            op_sizing::align_up(u(ctx.rows) * u(dh) * sizeof(float), op_sizing::kBufferAlignBytes);
+        const uint64_t ckv_b =
+            op_sizing::align_up(u(ctx.rows) * 2 * u(dnkv) * u(dhd) * sizeof(float), op_sizing::kBufferAlignBytes);
         const uint64_t hp_b = op_sizing::align_up(u(ctx.rows) * u(H) * sizeof(float), op_sizing::kBufferAlignBytes);
         const uint64_t ctx_bufs = cx_b + ckv_b + hp_b;
-        const uint64_t ctx_scratch = op_sizing::gemm_scratch_bytes(ctx.rows, std::max(dh, H), model_has_q8_gemm);
+        const uint64_t ctx_scratch =
+            op_sizing::gemm_scratch_bytes(ctx.rows, std::max({dh, H, model_k_max}), model_has_q8_gemm);
         const uint64_t ws_b = ctx_bufs + ctx_scratch;
         st.workspace_ops = {{"context", ws_b, {{"context", ctx_bufs}, {"GEMM staging", ctx_scratch}}}};
         finalize_split(split, ctx.rows);
