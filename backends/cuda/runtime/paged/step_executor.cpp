@@ -4,6 +4,7 @@
 #include "backends/cuda/runtime/paged/vmm.h"
 
 #include <algorithm>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -11,7 +12,117 @@ namespace flyx::cuda::paged {
 
 StepExecutor::StepExecutor(ObjectTable& table) : table_(table) {}
 
-StepExecutor::~StepExecutor() { drain(); }
+StepExecutor::~StepExecutor() {
+  drain();
+  try {
+    stop_stage_pool();
+    release_stage_ring();
+  } catch (...) {
+  }
+}
+
+void StepExecutor::ensure_stage_pool() {
+  if (!stage_ring_.empty() || !lists_) return;
+  size_t slot_bytes = 0;
+  for (const auto& p : lists_->stage_before_first) slot_bytes = std::max(slot_bytes, p.bytes);
+  for (const auto& st : lists_->steps)
+    for (const auto& p : st.stage) slot_bytes = std::max(slot_bytes, p.bytes);
+  if (slot_bytes == 0) return;
+  const int slots = pull_ahead_ + 1;
+  stage_ring_.reserve(size_t(slots));
+  for (int i = 0; i < slots; ++i) {
+    uint8_t* ptr = nullptr;
+    CK(cudaHostAlloc(reinterpret_cast<void**>(&ptr), slot_bytes, cudaHostAllocDefault));
+    stage_ring_.push_back(ptr);
+  }
+  slot_pull_event_.assign(size_t(slots), -1);
+  stage_next_slot_ = 0;
+  if (!stage_running_) {
+    stage_stop_ = false;
+    stage_thread_ = std::thread([this] {
+      for (;;) {
+        StageJob job;
+        {
+          std::unique_lock<std::mutex> lock(stage_mu_);
+          stage_cv_.wait(lock, [this] { return stage_stop_ || !stage_queue_.empty(); });
+          if (stage_queue_.empty()) return;
+          job = stage_queue_.front();
+          stage_queue_.pop();
+        }
+        if (job.bytes > 0) std::memcpy(job.dst, job.src, job.bytes);
+        {
+          std::lock_guard<std::mutex> lock(stage_mu_);
+          stage_done_.insert(job.seq);
+        }
+        stage_done_cv_.notify_all();
+      }
+    });
+    stage_running_ = true;
+  }
+}
+
+void StepExecutor::issue_stage(const std::vector<StepPiece>& pieces) {
+  if (pieces.empty()) return;
+  ensure_stage_pool();
+  if (stage_ring_.empty()) {
+    throw std::logic_error("paged StepExecutor::issue_stage: stage pieces but no staging ring (no lists?)");
+  }
+  for (const auto& p : pieces) {
+    if (p.bytes == 0) continue;
+    if (p.object < 0) throw std::invalid_argument("paged StepExecutor::issue_stage: negative object id");
+    const auto& rec = table_.get(p.object);
+    if (p.offset > rec.va_bytes || p.bytes > rec.va_bytes - p.offset)
+      throw std::out_of_range("paged StepExecutor::issue_stage: range exceeds VA for " + rec.name);
+    if (!rec.host_ptr())
+      throw std::logic_error("paged StepExecutor::issue_stage: no host copy to stage for " + rec.name);
+    const int slot = stage_next_slot_++ % int(stage_ring_.size());
+    if (slot_pull_event_[size_t(slot)] >= 0) {
+      // The previous pull from this slot must complete before the CPU overwrites it.
+      CK(cudaEventSynchronize(pull_done_[size_t(slot_pull_event_[size_t(slot)])]));
+      slot_pull_event_[size_t(slot)] = -1;
+    }
+    StageJob job;
+    job.seq = stage_next_seq_++;
+    job.src = rec.host_ptr() + p.offset;
+    job.dst = stage_ring_[size_t(slot)];
+    job.bytes = p.bytes;
+    stage_pending_.push_back({p, slot, job.seq});
+    {
+      std::lock_guard<std::mutex> lock(stage_mu_);
+      stage_queue_.push(job);
+    }
+    stage_cv_.notify_one();
+    ++stats_.stage_ops;
+    stats_.stage_bytes += p.bytes;
+  }
+}
+
+void StepExecutor::wait_stage(uint64_t seq) {
+  std::unique_lock<std::mutex> lock(stage_mu_);
+  stage_done_cv_.wait(lock, [this, seq] { return stage_done_.count(seq) > 0; });
+}
+
+void StepExecutor::stop_stage_pool() {
+  if (!stage_running_) return;
+  {
+    std::lock_guard<std::mutex> lock(stage_mu_);
+    stage_stop_ = true;
+  }
+  stage_cv_.notify_all();
+  if (stage_thread_.joinable()) stage_thread_.join();
+  stage_running_ = false;
+  stage_stop_ = false;
+}
+
+void StepExecutor::release_stage_ring() {
+  for (uint8_t* ptr : stage_ring_) {
+    if (ptr) (void)cudaFreeHost(ptr);
+  }
+  stage_ring_.clear();
+  slot_pull_event_.clear();
+  stage_pending_.clear();
+  stage_next_slot_ = 0;
+}
 
 void StepExecutor::drain() noexcept {
   if (streams_ready_) (void)cudaStreamSynchronize(copy_stream_);
@@ -223,12 +334,24 @@ void StepExecutor::issue_pull(const std::vector<StepPiece>& pieces, cudaEvent_t 
 
   // Phase 3: enqueue H2D copies and count only issued copies. A failure here must not strand the phase-2 acquires:
   // drain the copy stream (copies already issued are in flight into those ranges), then roll every acquire back.
+  // A piece the walk staged waits for its pinned-ring copy and H2Ds from the slot; the slot frees when this pull's
+  // event completes (tracked per slot, synced before reuse).
+  std::vector<StagePending> consumed_stages;
   try {
     for (const auto& p : pieces) {
       if (p.bytes == 0) continue;
       const auto& rec = table_.get(p.object);
-      CK(cudaMemcpyAsync(rec.device_ptr() + p.offset, rec.host_ptr() + p.offset, p.bytes, cudaMemcpyHostToDevice,
-                         copy_stream_));
+      const uint8_t* src_ptr = rec.host_ptr() + p.offset;
+      for (auto it = stage_pending_.begin(); it != stage_pending_.end(); ++it) {
+        if (it->piece.object == p.object && it->piece.offset == p.offset && it->piece.bytes == p.bytes) {
+          wait_stage(it->seq);
+          src_ptr = stage_ring_[size_t(it->slot)];
+          consumed_stages.push_back(*it);
+          stage_pending_.erase(it);
+          break;
+        }
+      }
+      CK(cudaMemcpyAsync(rec.device_ptr() + p.offset, src_ptr, p.bytes, cudaMemcpyHostToDevice, copy_stream_));
       stats_.h2d_bytes += p.bytes;
       ++stats_.pull_ops;
     }
@@ -238,6 +361,9 @@ void StepExecutor::issue_pull(const std::vector<StepPiece>& pieces, cudaEvent_t 
       (void)cudaStreamSynchronize(copy_stream_);
     } catch (...) {
     }
+    for (const auto& c : consumed_stages) {
+      if (c.slot >= 0 && size_t(c.slot) < slot_pull_event_.size()) slot_pull_event_[size_t(c.slot)] = -1;
+    }
     for (auto it = acquired.rbegin(); it != acquired.rend(); ++it) {
       try {
         table_.release_device_range(it->object, it->offset, it->bytes, nullptr);
@@ -245,6 +371,11 @@ void StepExecutor::issue_pull(const std::vector<StepPiece>& pieces, cudaEvent_t 
       }
     }
     throw;
+  }
+  for (const auto& c : consumed_stages) {
+    if (c.slot >= 0 && size_t(c.slot) < slot_pull_event_.size()) {
+      slot_pull_event_[size_t(c.slot)] = find_pull_slot(done_event);
+    }
   }
 
   // The copies land after any earlier device-resident version of these ranges: once they complete, device matches
@@ -367,6 +498,7 @@ void StepExecutor::start_pass(const StepLists& lists, cudaStream_t compute_strea
 
   const size_t pf_slot = slot_for_issuer(-1);
   try {
+    issue_stage(lists.stage_before_first);
     if (!lists.pull_before_first.empty()) {
       if (time_events_) CK(cudaEventRecord(timed_h2d_[0].start, copy_stream_));
       issue_pull(lists.pull_before_first, pull_done_[pf_slot]);
@@ -386,6 +518,8 @@ void StepExecutor::start_pass(const StepLists& lists, cudaStream_t compute_strea
       commit_all_pull_clears();
     } catch (...) {
     }
+    stop_stage_pool();
+    release_stage_ring();
     release_pass_acquisitions();
     tracking_step_ = -1;
     lists_ = nullptr;
@@ -455,6 +589,9 @@ void StepExecutor::begin_step(size_t step_index) {
         pull_pending_[issuer_slot] = 0;
       }
     }
+
+    // 3b. Stage this step's pageable pieces into the pinned ring (CPU thread, overlapped with compute).
+    issue_stage(step.stage);
 
     // 4. Issue this step's pull_for_next on copy_stream_ so the H2D for step step_index+pull_ahead overlaps with
     // the compute between here and there.
@@ -643,6 +780,8 @@ void StepExecutor::finish_pass() {
   // Commit any trailing async write-backs now that copy_stream_ has drained.
   for (size_t slot = 0; slot < wb_pending_.size(); ++slot) commit_pending_wb(slot);
   commit_all_pull_clears();
+  stop_stage_pool();
+  release_stage_ring();
 
   if (time_events_) {
     auto sum_spans = [](const std::vector<TimedSpan>& spans) -> double {
@@ -716,6 +855,11 @@ void StepExecutor::abort_pass() noexcept {
   drain();
   try {
     commit_all_pull_clears();
+  } catch (...) {
+  }
+  try {
+    stop_stage_pool();
+    release_stage_ring();
   } catch (...) {
   }
   // Hand back every range this pass pulled or allocated and never released, newest first, so an aborted pass

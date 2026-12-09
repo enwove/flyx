@@ -24,9 +24,11 @@ void PagedPassScope::build_active_lists() {
   };
   active_lists_ = {};
   active_lists_.pull_ahead = src.pull_ahead;  // the executor ring must match the walk's emission depth (M-1/fixes)
+  active_lists_.stage_ahead = src.stage_ahead;
   active_lists_.workspace_object =
       (mask & object_class_bit(ObjectClass::workspace)) != 0 ? src.workspace_object : -1;
   filter(src.pull_before_first, &active_lists_.pull_before_first);
+  filter(src.stage_before_first, &active_lists_.stage_before_first);
   active_lists_.steps.reserve(src.steps.size());
   for (const auto& st : src.steps) {
     StepEntry e;
@@ -42,6 +44,7 @@ void PagedPassScope::build_active_lists() {
     filter(st.write_back, &e.write_back);
     filter(st.release, &e.release);
     filter(st.release_host, &e.release_host);
+    filter(st.stage, &e.stage);
     active_lists_.steps.push_back(std::move(e));
   }
 }

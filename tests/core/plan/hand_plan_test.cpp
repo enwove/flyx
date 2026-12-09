@@ -309,6 +309,16 @@ void fit_refusals_name_the_peak() {
             contains(err, "shortfall 1 bytes"),
         "the pinned refusal names need, budget and shortfall: " + err);
   check(plan::check_hand_plan_fit(wr, m, 0, 0, &err), "a 0 budget is unchecked");
+  {  // Pageable copies count against available RAM, not the pinned cap (fabricated walk result).
+    plan::WalkResult pw = wr;
+    pw.pageable_bytes = 500;
+    check(plan::check_hand_plan_fit(pw, m, 220, 300, &err, 500), "pageable bytes exactly at the RAM budget fit");
+    check(!plan::check_hand_plan_fit(pw, m, 220, 300, &err, 499), "one byte over the RAM budget refuses");
+    check(contains(err, "pageable") && contains(err, "500 bytes") && contains(err, "499 bytes") &&
+              contains(err, "shortfall 1 bytes"),
+          "the RAM refusal names pageable bytes, available RAM and shortfall: " + err);
+    check(plan::check_hand_plan_fit(pw, m, 220, 300, &err, 0), "a 0 RAM budget is unchecked");
+  }
 }
 
 // Inkling-2's manifest builder on a small synthetic layout (inkling2_manifest_test's: 2 prelude layers, 2 core
@@ -381,6 +391,11 @@ void ring2_on_inkling_manifest(const std::string& plans_dir) {
         "tools/plans/inkling2-32k-sub8192-floor.json loads (" + err + ")");
   check(sub8192.shape.rows == 32768 && sub8192.shape.sub_rows == 8192 && sub8192.pull_ahead == 1,
         "sub-8192 floor: 32768 rows in 8192-row sub-batches, pull_ahead 1");
+  HandPlan pageable;
+  check(plan::load_hand_plan_file(plans_dir + "/inkling2-32k-ring2-pageable.json", &pageable, &err),
+        "tools/plans/inkling2-32k-ring2-pageable.json loads (" + err + ")");
+  check(pageable.pull_ahead == 1 && pageable.stage_ahead == 2,
+        "ring-2 pageable: pull_ahead 1 (device ring of 2), stage_ahead 2");
 
   ManifestRequest base;
   base.context = 33280;  // the step-1 walk's context for a 32768-row prompt
@@ -422,6 +437,28 @@ void ring2_on_inkling_manifest(const std::string& plans_dir) {
     check(sub_wr.valid && sub_wr.peak_bytes == sub_floor_wr.peak_bytes,
           "sub-8192 floor's peak equals floor_plan's at that sub-batch");
     check(sub_wr.steps.size() > wr.steps.size(), "sub-8192 has more steps than the one-batch ring-2");
+    {  // The pageable variant on the same synthetic manifest: weights pageable, stages emitted ahead of pulls.
+      plan::WalkPlan pwp;
+      check(plan::build_hand_plan_walk(pageable, m, &pwp, &err), "pageable ring-2 builds (" + err + ")");
+      bool weights_pageable = pwp.stage_ahead == 2;
+      for (size_t i = 0; i < m.objects.size(); ++i) {
+        const auto k = m.objects[i].kind;
+        const bool w = k == ObjectKind::dense_weights || k == ObjectKind::expert_group ||
+                       k == ObjectKind::embed_weights || k == ObjectKind::head_weights;
+        weights_pageable &= !w || (pwp.host_pageable.size() == m.objects.size() && pwp.host_pageable[i] == 1);
+      }
+      check(weights_pageable, "pageable ring-2: every weight object's host tier is pageable");
+      plan::WalkOptions popt;
+      popt.stage_bw_bytes_per_ms = 27700000.0;
+      const auto pwr = plan::walk(m, pwp, popt);
+      check(pwr.valid && pwr.pageable_bytes > 0 && pwr.stage_ring_bytes > 0 && pwr.stage_ms_total > 0.0,
+            "pageable ring-2 walk stages and prices its pulls");
+      std::printf("hand_plan_test inkling2(synthetic) ring-2-pageable: device peak %llu B, pinned host peak %llu B "
+                  "(step %d, ring %llu B), pageable %llu B, stage %.3f ms\n",
+                  (unsigned long long)pwr.peak_bytes, (unsigned long long)pwr.host_peak_bytes, pwr.host_peak_step,
+                  (unsigned long long)pwr.stage_ring_bytes, (unsigned long long)pwr.pageable_bytes,
+                  pwr.stage_ms_total);
+    }
   }
 
   // The real model, when the caller names one: its own manifest at the ring-2 shape, priced by the same walk.
@@ -446,6 +483,29 @@ void ring2_on_inkling_manifest(const std::string& plans_dir) {
       check(wr.peak_bytes == floor_wr.peak_bytes && wr.peak_step == floor_wr.peak_step,
             "ring-2's peak on the real manifest equals the walk's own number for that placement");
       print_peak_breakdown("hand_plan_test inkling2(real model) ring-2", m, wr);
+      {  // The pageable variant on the real manifest: report device peak, pinned host peak and pageable bytes.
+        plan::WalkPlan pwp;
+        check(plan::build_hand_plan_walk(pageable, m, &pwp, &err), "pageable ring-2 builds on the real manifest (" + err + ")");
+        plan::WalkOptions popt;
+        popt.detail = true;
+        popt.stage_bw_bytes_per_ms = 27700000.0;  // measured one-thread pageable->pinned bandwidth (home)
+        const auto pwr = plan::walk(m, pwp, popt);
+        check(pwr.valid, "pageable ring-2 walk is valid on the real manifest");
+        std::printf("hand_plan_test inkling2(real model) ring-2-pageable: device peak %llu B (step %d), pinned host "
+                    "peak %llu B (step %d, ring %llu B), pageable %llu B, stage %.1f ms\n",
+                    (unsigned long long)pwr.peak_bytes, pwr.peak_step, (unsigned long long)pwr.host_peak_bytes,
+                    pwr.host_peak_step, (unsigned long long)pwr.stage_ring_bytes,
+                    (unsigned long long)pwr.pageable_bytes, pwr.stage_ms_total);
+        std::printf("hand_plan_test inkling2(real model) ring-2-pageable: pinned peak by kind dense=%llu experts=%llu "
+                    "embed=%llu head=%llu kv=%llu rows=%llu staging=%llu\n",
+                    (unsigned long long)pwr.host_peak_by_kind[size_t(ObjectKind::dense_weights)],
+                    (unsigned long long)pwr.host_peak_by_kind[size_t(ObjectKind::expert_group)],
+                    (unsigned long long)pwr.host_peak_by_kind[size_t(ObjectKind::embed_weights)],
+                    (unsigned long long)pwr.host_peak_by_kind[size_t(ObjectKind::head_weights)],
+                    (unsigned long long)pwr.host_peak_by_kind[size_t(ObjectKind::kv_exact)],
+                    (unsigned long long)pwr.host_peak_by_kind[size_t(ObjectKind::row_result)],
+                    (unsigned long long)pwr.host_peak_by_kind[size_t(ObjectKind::staging)]);
+      }
     }
   } else {
     std::printf("hand_plan_test: FLYX_HAND_PLAN_MODEL unset; the real-model ring-2 walk is skipped (the "

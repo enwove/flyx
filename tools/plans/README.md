@@ -41,11 +41,17 @@ Fields:
   next step is pulled while this one computes, a ring of 2 visits.
   `ring_visits` (integer >= 2) is accepted as the same depth spelled the owner's way: pull_ahead =
   ring_visits − 1 ("keep x visits" is a ring of x). Both present must agree.
+- `stage_ahead` (integer, default 0 = `pull_ahead`): for pageable objects (below), how many steps before the
+  pull is issued their copy into the pinned staging ring starts. The walk emits a `stage` entry that many steps
+  ahead of the step whose `pull_for_next` reads the slot; the executor's one CPU copy thread runs it and the
+  pull waits for it. The ring holds `pull_ahead` + 1 slots of the largest staged piece and counts in the pinned peak.
 - `default_keep` (or `default`): `resident`, `streamed`, `lent` or `host_read` for every object no rule
   matches. Default `streamed`.
 - `rules` (array, in file order): each rule has `kind` (required) and `keep` (required), plus optional
   `hold_between_uses` (0, 1, true or false; only streamed objects read it: hold a piece across a reuse gap
-  instead of releasing and re-pulling it), and selectors `layers`, `visits`, `parts` (each `"all"` or an
+  instead of releasing and re-pulling it), `host` (`pinned`, the default, or `pageable`: the object's host copy
+  lives in ordinary RAM and is staged into the pinned ring before each pull; pageable bytes count against
+  available RAM, not the pinned cap), and selectors `layers`, `visits`, `parts` (each `"all"` or an
   array of non-negative integers; absent means `"all"`). All given selectors must match (logical AND):
   `layers` matches objects owned by that physical layer, `visits` objects owned by that logical visit,
   `parts` the `part` siblings of a kind. Later rules win, per field they set: a later rule that sets only

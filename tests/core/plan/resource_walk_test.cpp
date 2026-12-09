@@ -518,5 +518,40 @@ int main() {
       for (const auto& p : st.release_host) kv_or_w_released = kv_or_w_released || p.object == kv || p.object == w;
     check(!kv_or_w_released, "persistent objects and weights never release host backing mid-pass");
   }
+  {
+    // Pageable tier: a pageable object's pulls are staged stage_ahead steps before the pull issue, its bytes
+    // leave the pinned peak, and the pinned staging ring ((pull_ahead+1) slots of the largest piece) joins it.
+    ResourceManifest m;
+    const int w = add(m, "w", ObjectKind::dense_weights, OwnerKind::layer, 0, 200);
+    const int kv = add(m, "kv", ObjectKind::kv_exact, OwnerKind::visit, 0, 100, 1, true);
+    const auto rd = [](int o, uint64_t b) { return StepUse{o, 0, b, Access::read, 0, 0, 0, 0}; };
+    for (int s = 0; s < 6; ++s) {
+      std::vector<StepUse> uses = {rd(kv, 100)};
+      if (s == 2 || s == 5) uses.push_back(rd(w, 200));
+      m.steps.push_back(step("s", 0, uses));
+    }
+    plan::WalkPlan wp = plan::floor_plan(m);
+    wp.host_pageable.assign(m.objects.size(), 0);
+    wp.host_pageable[size_t(w)] = 1;
+    wp.pull_ahead = 2;
+    wp.stage_ahead = 3;
+    plan::WalkOptions o;
+    o.stage_bw_bytes_per_ms = 1000.0;  // 200 B pieces price at 0.2 ms
+    const auto r = plan::walk(m, wp, o);
+    check(r.valid, "pageable walk is valid");
+    // w used at steps 2 and 5: pulls issue at steps 0 and 3; stages issue 3 steps earlier: before-first and step 0.
+    check(r.stage_before_first.size() == 1 && r.stage_before_first[0].object == w &&
+              r.stage_before_first[0].bytes == 200,
+          "first pageable pull is staged before the pass");
+    check(r.steps[0].stage.size() == 1 && r.steps[0].stage[0].object == w,
+          "second pageable pull is staged at step 0 (pull_step 3 - stage_ahead 3)");
+    check(r.stage_ms_total > 0.39 && r.stage_ms_total < 0.41, "stage time priced at the measured bandwidth");
+    check(r.pageable_bytes == 200, "pageable whole-object bytes counted against RAM");
+    check(r.stage_ring_bytes == 3 * 200, "staging ring is (pull_ahead+1) slots of the largest staged piece");
+    check(r.host_peak_bytes == 100 + 600, "pinned peak is persistent KV plus the staging ring, not the pageable object");
+    check(r.host_peak_by_kind[size_t(ObjectKind::dense_weights)] == 0 &&
+              r.host_peak_by_kind[size_t(ObjectKind::staging)] == 600,
+          "pinned peak by kind: ring under staging, pageable weights excluded");
+  }
   return test::finish("resource_walk_test");
 }

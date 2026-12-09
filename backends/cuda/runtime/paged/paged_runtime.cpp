@@ -203,6 +203,12 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
   if (plan->n_pull_before_first > 0 && !plan->pull_before_first) {
     throw std::invalid_argument("paged PagedRuntime::load_plan: null pull_before_first array");
   }
+  if (plan->n_stage_before_first > 0 && !plan->stage_before_first) {
+    throw std::invalid_argument("paged PagedRuntime::load_plan: null stage_before_first array");
+  }
+  if (plan->stage_ahead < 0) {
+    throw std::invalid_argument("paged PagedRuntime::load_plan: stage_ahead must be at least 0");
+  }
   if (plan->n_pieces > 0 && !plan->pieces) {
     throw std::invalid_argument("paged PagedRuntime::load_plan: null pieces array");
   }
@@ -324,9 +330,14 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
   StepLists next_lists;
   next_lists.workspace_object = workspace_id_;
   next_lists.pull_ahead = pull_ahead;
+  next_lists.stage_ahead = plan->stage_ahead;
   next_lists.pull_before_first.reserve(plan->n_pull_before_first);
   for (uint32_t i = 0; i < plan->n_pull_before_first; ++i) {
     next_lists.pull_before_first.push_back(translate(plan->pull_before_first[i]));
+  }
+  next_lists.stage_before_first.reserve(plan->n_stage_before_first);
+  for (uint32_t i = 0; i < plan->n_stage_before_first; ++i) {
+    next_lists.stage_before_first.push_back(translate(plan->stage_before_first[i]));
   }
 
   next_lists.steps.reserve(plan->n_steps);
@@ -353,6 +364,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
     copy_range(fs.write_back_offset, fs.write_back_count, &e.write_back);
     copy_range(fs.release_offset, fs.release_count, &e.release);
     copy_range(fs.host_release_offset, fs.host_release_count, &e.release_host);
+    copy_range(fs.stage_offset, fs.stage_count, &e.stage);
 
     // Reject release overlapping pull_for_next on the same object & granule range.
     for (const auto& r : e.release) {
@@ -477,7 +489,14 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
         }
       }
     }
-    host_prewarm_bytes = host_peak;
+    // The pinned staging ring ((pull_ahead + 1) slots of the largest staged piece) is live for the whole pass
+    // alongside the write-back backing, so it adds to both the prewarm target and the cap check.
+    size_t max_stage_piece = 0;
+    for (const auto& p : next_lists.stage_before_first) max_stage_piece = std::max(max_stage_piece, p.bytes);
+    for (const auto& st : next_lists.steps)
+      for (const auto& p : st.stage) max_stage_piece = std::max(max_stage_piece, p.bytes);
+    const size_t stage_ring_bytes = max_stage_piece > 0 ? size_t(pull_ahead + 1) * max_stage_piece : 0;
+    host_prewarm_bytes = host_peak + stage_ring_bytes;
     const size_t dev_cap = dev_pool_.cap_bytes();
     if (dev_cap < std::numeric_limits<size_t>::max() && peak_dev_bytes > dev_cap) {
       throw std::out_of_range("paged PagedRuntime::load_plan: simulated device peak (" +

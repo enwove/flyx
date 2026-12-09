@@ -1716,6 +1716,69 @@ void test_external_length_required() {
   CK(cudaFreeHost(buf));
 }
 
+// Pageable tier (executor): pulls of pageable objects wait for their pinned-ring stage (one CPU copy thread),
+// H2D from the slot, and slots recycle across pulls. Source buffers are plain pageable malloc memory.
+void test_pageable_stage_pull() {
+  PagePool dev_pool(/*host=*/false);
+  PagePool host_pool(/*host=*/true);
+  const size_t g = dev_pool.granule();
+  const size_t bytes = 2 * g;
+  ObjectTable table(dev_pool, host_pool, /*register_audit=*/false);
+
+  auto make_pageable = [&](const char* name, uint32_t seed) {
+    uint32_t* buf = static_cast<uint32_t*>(std::malloc(bytes));
+    EXPECT(buf != nullptr);
+    for (size_t i = 0; i < bytes / sizeof(uint32_t); ++i) buf[i] = seed + uint32_t(i);
+    ObjectDesc d;
+    d.name = name;
+    d.kind = ObjectClass::dense_weights;
+    d.va_bytes = bytes;
+    d.bytes = bytes;
+    const int id = table.add_object(d);
+    table.bind_external_host(id, reinterpret_cast<uint8_t*>(buf), true, bytes);
+    return std::pair<int, uint32_t*>{id, buf};
+  };
+  auto [a, ha] = make_pageable("pageable_a", 0xA1000000u);
+  auto [b, hb] = make_pageable("pageable_b", 0xB2000000u);
+
+  StepLists lists;
+  lists.pull_ahead = 1;
+  lists.stage_before_first.push_back({a, 0, bytes, 0});
+  lists.pull_before_first.push_back({a, 0, bytes, 0});
+  StepEntry s0, s1, s2;
+  s0.stage.push_back({b, 0, bytes, 0});
+  s0.pull_for_next.push_back({b, 0, bytes, 0});
+  s0.release.push_back({a, 0, bytes, 0});
+  s1.stage.push_back({a, 0, bytes, 0});
+  s1.pull_for_next.push_back({a, 0, bytes, 0});
+  s1.release.push_back({b, 0, bytes, 0});
+  s2.release.push_back({a, 0, bytes, 0});
+  lists.steps = {s0, s1, s2};
+
+  CudaStream compute;
+  compute.create();
+  StepExecutor exec(table);
+  exec.start_pass(lists, compute);
+  exec.begin_step(0);
+  EXPECT(read_device_u32(table.get(a).device_ptr()) == 0xA1000000u);
+  EXPECT(read_device_u32(table.get(a).device_ptr() + bytes - 4) == 0xA1000000u + uint32_t(bytes / 4 - 1));
+  exec.end_step(0);
+  exec.begin_step(1);
+  EXPECT(read_device_u32(table.get(b).device_ptr()) == 0xB2000000u);
+  EXPECT(read_device_u32(table.get(b).device_ptr() + bytes - 4) == 0xB2000000u + uint32_t(bytes / 4 - 1));
+  exec.end_step(1);
+  exec.begin_step(2);
+  EXPECT(read_device_u32(table.get(a).device_ptr()) == 0xA1000000u);
+  exec.end_step(2);
+  exec.finish_pass();
+  EXPECT(exec.stats().stage_ops == 3);
+  EXPECT(exec.stats().stage_bytes == 3 * bytes);
+  EXPECT(table.total_mapped_device_bytes() == 0 && dev_pool.lent_bytes() == 0);
+
+  std::free(ha);
+  std::free(hb);
+}
+
 }  // namespace
 
 int main() {
@@ -1748,6 +1811,7 @@ int main() {
   test_pin_failure_leaves_old_plan_live();
   test_mask_gates_resident_collection();
   test_external_length_required();
+  test_pageable_stage_pull();
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);
     return 1;

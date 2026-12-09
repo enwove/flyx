@@ -36,6 +36,9 @@ struct WalkPlan {
   std::vector<Keep> keep;                      // per object id
   std::vector<uint8_t> hold_between_uses;      // per object id (empty: release between runs)
   int pull_ahead = 1;                          // how many steps ahead to issue H2D pulls (>= 1)
+  std::vector<uint8_t> host_pageable;          // per object id (empty: all pinned): host copy lives in pageable RAM,
+                                               // staged into the pinned ring before its pull (one CPU copy thread)
+  int stage_ahead = 0;                         // steps before the pull issue to stage pageable pieces (0 = pull_ahead)
 };
 
 // Every object on the card for the whole walk; used where a manifest is checked against a backend that keeps all.
@@ -73,6 +76,8 @@ struct StepWalk {
   std::vector<Piece> release;        // pieces that leave the card after this step
   std::vector<Piece> write_back;     // pieces of host-resident objects this step changed (D2H before release)
   std::vector<Piece> release_host;   // whole objects whose host backing is freed after this step (non-persistent, last use)
+  std::vector<Piece> stage;          // pageable pieces to copy into the pinned staging ring at this step (CPU thread)
+  double stage_ms = 0.0;             // priced stage time at this step (WalkOptions::stage_bw_bytes_per_ms)
   std::vector<LiveItem> live;        // when WalkOptions::detail
   // VMM mapping counts and priced time under uniform 1-granule pool handles (populated when WalkOptions::vmm is set).
   uint32_t vmm_map_calls = 0;
@@ -110,11 +115,19 @@ struct VmmCostModel {
 struct WalkOptions {
   bool detail = false;  // fill StepWalk::live
   std::optional<VmmCostModel> vmm;  // nullopt: VMM overhead unpriced; when set, must be valid()
+  // Measured pageable->pinned staging bandwidth in bytes/ms (one CPU copy thread saturates DRAM bandwidth:
+  // 27,700,000 B/ms = 27.7 GB/s measured on the home DDR5-6000 box). 0 = stage time unpriced; < 0 refused.
+  // Callers pass a load-time measurement or per-machine table entry, never a hard-coded constant in core.
+  double stage_bw_bytes_per_ms = 0.0;
 };
 
 struct WalkResult {
   std::vector<StepWalk> steps;
   std::vector<Piece> pull_before_first;  // the first step's pieces: nothing runs before them
+  std::vector<Piece> stage_before_first;  // pageable pieces to stage before the first pull (same timing as pull_before_first)
+  double stage_ms_total = 0.0;
+  uint64_t stage_ring_bytes = 0;  // (pull_ahead + 1) pinned staging slots of the largest staged piece; in the pinned peak
+  uint64_t pageable_bytes = 0;    // whole-object bytes whose host copies live in pageable RAM (against RAM, not the pinned cap)
   std::vector<ReuseGap> gaps;
   int peak_step = -1;
   uint64_t peak_bytes = 0;
@@ -144,6 +157,7 @@ struct FlatResourcePlan {
   std::vector<flyx_res_step> steps;
   std::vector<flyx_res_piece> pull_before_first;
   std::vector<flyx_res_piece> pieces;
+  std::vector<flyx_res_piece> stage_before_first;
   flyx_resource_plan header{};
 
   FlatResourcePlan() = default;
@@ -153,6 +167,7 @@ struct FlatResourcePlan {
         steps(o.steps),
         pull_before_first(o.pull_before_first),
         pieces(o.pieces),
+        stage_before_first(o.stage_before_first),
         header(o.header) {
     rebind_pointers();
   }
@@ -162,6 +177,7 @@ struct FlatResourcePlan {
         steps(std::move(o.steps)),
         pull_before_first(std::move(o.pull_before_first)),
         pieces(std::move(o.pieces)),
+        stage_before_first(std::move(o.stage_before_first)),
         header(o.header) {
     rebind_pointers();
   }
@@ -172,6 +188,7 @@ struct FlatResourcePlan {
     steps = o.steps;
     pull_before_first = o.pull_before_first;
     pieces = o.pieces;
+    stage_before_first = o.stage_before_first;
     header = o.header;
     rebind_pointers();
     return *this;
@@ -183,6 +200,7 @@ struct FlatResourcePlan {
     steps = std::move(o.steps);
     pull_before_first = std::move(o.pull_before_first);
     pieces = std::move(o.pieces);
+    stage_before_first = std::move(o.stage_before_first);
     header = o.header;
     rebind_pointers();
     return *this;
@@ -198,6 +216,8 @@ struct FlatResourcePlan {
     header.n_pull_before_first = uint32_t(pull_before_first.size());
     header.pieces = pieces.empty() ? nullptr : pieces.data();
     header.n_pieces = uint32_t(pieces.size());
+    header.stage_before_first = stage_before_first.empty() ? nullptr : stage_before_first.data();
+    header.n_stage_before_first = uint32_t(stage_before_first.size());
   }
 
   const flyx_resource_plan* c_plan() const { return &header; }

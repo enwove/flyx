@@ -97,7 +97,9 @@ extern "C" {
  * step-list structs plus optional flyx_backend_api::set_resource_plan so the backend executes from the manifest. */
 /* ABI 101: flyx_res_step gains host_release_offset/count (appended; existing field offsets unchanged) so the walk
  * can say when a non-persistent object's host backing is freed, instead of the executor inferring it. */
-#define FLYX_BACKEND_ABI_VERSION 101u
+/* ABI 102: pageable host tier, all appended: flyx_res_object::host_pageable, flyx_res_step stage_offset/count, and
+ * flyx_resource_plan stage_before_first/stage_ahead. Existing field offsets unchanged. */
+#define FLYX_BACKEND_ABI_VERSION 102u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -2118,6 +2120,8 @@ typedef struct {
   uint64_t bytes;      /* logical bytes for this request */
   uint64_t max_bytes;  /* max VA span reserved once across planner shapes */
   const char* name;
+  int32_t host_pageable;  /* ABI 102: 1 = host copy lives in pageable RAM, staged into the pinned ring before pulls */
+  int32_t pad_host;
 } flyx_res_object;
 
 typedef struct {
@@ -2141,6 +2145,7 @@ typedef struct {
   uint32_t write_back_offset, write_back_count;
   uint32_t release_offset, release_count;
   uint32_t host_release_offset, host_release_count;  /* ABI 101: whole-object host-backing releases after this step */
+  uint32_t stage_offset, stage_count;  /* ABI 102: pageable pieces to copy into the pinned staging ring at this step */
 } flyx_res_step;
 
 /* Measured per-granule VMM costs reported by the backend during set_resource_plan (ABI 100). */
@@ -2173,6 +2178,10 @@ typedef struct {
   uint32_t n_pieces;
   uint32_t pad3;
   flyx_res_vmm_cost* out_vmm_cost;  /* optional: if non-NULL, backend fills measured per-granule VMM costs */
+  const flyx_res_piece* stage_before_first;  /* ABI 102: pageable pieces staged before the first pull */
+  uint32_t n_stage_before_first;
+  int32_t stage_ahead;  /* ABI 102: steps before the pull issue a stage is emitted (informational; lists carry it) */
+  int32_t pad_stage;
 } flyx_resource_plan;
 
 typedef struct flyx_backend_api {

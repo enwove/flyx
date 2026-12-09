@@ -13834,7 +13834,8 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
       uint64_t usage = 0, cap = 0;
       if (api_->host_pinned(&usage, &cap) == 0 && cap > 0) pinned_budget = cap;
     }
-    if (!plan::check_hand_plan_fit(check_wr, check_m, vram_budget, pinned_budget, &why)) {
+    const uint64_t ram_available = os::system_memory().available;
+    if (!plan::check_hand_plan_fit(check_wr, check_m, vram_budget, pinned_budget, &why, ram_available)) {
       resource_plan_error_ = why;
       if (err) *err = why;
       return false;

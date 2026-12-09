@@ -6,8 +6,14 @@
 #include "backends/cuda/runtime/offload/staging_ring.h"
 #include "backends/cuda/runtime/paged/object_table.h"
 
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <mutex>
+#include <queue>
+#include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace flyx::cuda::paged {
@@ -32,12 +38,15 @@ struct StepEntry {
   std::vector<StepPiece> write_back;
   std::vector<StepPiece> release;
   std::vector<StepPiece> release_host;  // whole objects whose host backing is freed after this step (walk-driven)
+  std::vector<StepPiece> stage;         // pageable pieces to copy into the pinned staging ring at this step
 };
 
 struct StepLists {
   int workspace_object = -1;  // ObjectTable id for the shared fixed-VA step workspace (-1 if none)
   int pull_ahead = 1;         // steps ahead to issue pull_for_next pieces (>= 1); step i's pull targets step i+pull_ahead
+  int stage_ahead = 0;        // steps before the pull issue a stage is emitted (informational; lists carry timing)
   std::vector<StepPiece> pull_before_first;
+  std::vector<StepPiece> stage_before_first;
   std::vector<StepEntry> steps;
 };
 // Resident objects are not executor lists: PagedRuntime pins them at load_plan time (see paged_runtime.h) and the
@@ -54,6 +63,8 @@ struct StepExecStats {
   uint64_t release_ops = 0;
   uint64_t unreleased_pass_acquisitions = 0;  // acquisitions finish_pass had to retire itself (a walk bug; see M-2)
   uint64_t unreleased_pass_bytes = 0;
+  uint64_t stage_ops = 0;     // pageable->pinned staging copies issued
+  uint64_t stage_bytes = 0;
   double h2d_ms = 0.0;
   double d2h_ms = 0.0;
   double compute_ms = 0.0;
@@ -129,6 +140,15 @@ class StepExecutor {
   // (Re)create the pull/compute/write-back event ring with pull_ahead + 1 slots. Slot index is the issuing step mod
   // ring size; pull_before_first counts as issued by step -1. Called at start_pass while idle.
   void ensure_ring(int pull_ahead);
+  // Pageable staging: one CPU thread copies pageable ranges into a fixed pinned ring ((pull_ahead + 1) slots of the
+  // largest staged piece, cudaHostRegister-in-place was measured and rejected: it counts against the same pinned
+  // budget and unregister stalls streams). A pull matching a staged piece waits for its copy, H2Ds from the slot,
+  // and the slot frees when that pull's event completes. No policy: the walk's lists alone drive both sides.
+  void ensure_stage_pool();
+  void issue_stage(const std::vector<StepPiece>& pieces);
+  void wait_stage(uint64_t seq);
+  void stop_stage_pool();
+  void release_stage_ring();
   size_t slot_for_issuer(int64_t issuer) const;
   int find_pull_slot(cudaEvent_t done_event) const;  // ring slot owning done_event, or -1
   void resize_workspace_for(size_t target_bytes);
@@ -179,6 +199,30 @@ class StepExecutor {
   // loudly if anything remains (M-2).
   std::vector<PassAcquisition> pass_acquisitions_;
   int tracking_step_ = -1;  // issuing step stamped onto acquisitions made right now (begin_step/start_pass set it)
+
+  struct StageJob {
+    uint64_t seq = 0;
+    const uint8_t* src = nullptr;
+    uint8_t* dst = nullptr;
+    size_t bytes = 0;
+  };
+  struct StagePending {
+    StepPiece piece;
+    int slot = -1;
+    uint64_t seq = 0;
+  };
+  std::vector<uint8_t*> stage_ring_;       // pinned staging slots (cudaHostAlloc)
+  std::vector<int> slot_pull_event_;       // per slot: pull_done ring slot whose completion frees it (-1 = free)
+  int stage_next_slot_ = 0;
+  std::deque<StagePending> stage_pending_;
+  std::thread stage_thread_;
+  std::mutex stage_mu_;
+  std::condition_variable stage_cv_, stage_done_cv_;
+  std::queue<StageJob> stage_queue_;
+  std::unordered_set<uint64_t> stage_done_;
+  bool stage_stop_ = false;
+  bool stage_running_ = false;
+  uint64_t stage_next_seq_ = 0;
 
   // Per-pass deferred timing spans: recorded asynchronously during the pass and read once in finish_pass() so
   // time_events=true never injects host synchronization observer effects between steps.

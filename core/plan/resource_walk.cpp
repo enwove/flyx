@@ -76,6 +76,11 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
   if (!plan.hold_between_uses.empty() && plan.hold_between_uses.size() != m.objects.size())
     return invalid("hold_between_uses does not match the objects");
   if (plan.pull_ahead < 1) return invalid("pull_ahead must be at least 1");
+  if (plan.stage_ahead < 0) return invalid("stage_ahead must be at least 0 (0 = pull_ahead)");
+  if (!plan.host_pageable.empty() && plan.host_pageable.size() != m.objects.size())
+    return invalid("host_pageable does not match the objects");
+  if (options.stage_bw_bytes_per_ms < 0.0)
+    return invalid("stage bandwidth must be positive when given (measured, never hard-coded)");
   if (options.vmm.has_value() && !options.vmm->valid())
     return invalid("VMM cost model requires positive granule_bytes and per-granule timings");
 
@@ -180,6 +185,7 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
   std::vector<int> host_first_wb(m.objects.size(), kNoStep), host_last_wb(m.objects.size(), -1);
   std::vector<int> host_first_pull(m.objects.size(), kNoStep), host_last_pull(m.objects.size(), -1);
   std::vector<int> host_first_use(m.objects.size(), kNoStep), host_last_use(m.objects.size(), -1);
+  uint64_t max_stage_piece_bytes = 0;
   for (const ResourceObject& o : m.objects) {
     if (plan.keep[size_t(o.id)] == Keep::resident) {
       r.resident_bytes += o.bytes;
@@ -336,8 +342,27 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
         r.steps[size_t(run.a)].h2d_before += pull_bytes;
         r.h2d_total += pull_bytes;
         const int pull_step = run.a - plan.pull_ahead;
+        const bool pageable = !plan.host_pageable.empty() && plan.host_pageable[size_t(key.first)] != 0;
+        const int stage_ahead_eff = plan.stage_ahead > 0 ? plan.stage_ahead : plan.pull_ahead;
         for (const Interval& p : pull_intervals) {
           const uint64_t plen = p.second - p.first;
+          if (pageable) {
+            // Stage into the pinned ring stage_ahead steps before the pull is issued (before the pass when
+            // there is no earlier step); the pull then reads the ring slot, never pageable memory directly.
+            const int stage_step = pull_step - stage_ahead_eff;
+            max_stage_piece_bytes = std::max(max_stage_piece_bytes, plen);
+            const double sms = options.stage_bw_bytes_per_ms > 0.0
+                                   ? double(plen) / options.stage_bw_bytes_per_ms
+                                   : 0.0;
+            r.stage_ms_total += sms;
+            if (stage_step < 0) {
+              r.stage_before_first.push_back({key.first, key.second, plen, p.first});
+              if (n > 0) r.steps[0].stage_ms += sms;
+            } else {
+              r.steps[size_t(stage_step)].stage.push_back({key.first, key.second, plen, p.first});
+              r.steps[size_t(stage_step)].stage_ms += sms;
+            }
+          }
           if (pull_step < 0) {
             r.pull_before_first.push_back({key.first, key.second, plen, p.first});
             if (run.a > 0) {
@@ -404,6 +429,10 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
     for (const ResourceObject& o : m.objects) {
       if (!needs_host[size_t(o.id)] || o.bytes == 0 || n == 0) continue;
       r.host_bytes_ever_needed += o.bytes;
+      if (!plan.host_pageable.empty() && plan.host_pageable[size_t(o.id)] != 0) {
+        r.pageable_bytes += o.bytes;  // sits in pageable RAM whole-pass; staged through the pinned ring instead
+        continue;
+      }
       int b = 0, e = int(n) - 1;
       if (!o.persistent && !is_weight_kind(o.kind)) {
         if (host_first_wb[size_t(o.id)] < kNoStep) {
@@ -420,6 +449,12 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
         r.steps[size_t(e)].release_host.push_back({o.id, 0, o.bytes, 0});
       }
       for (int s = b; s <= e; ++s) host_by_step[size_t(s)][size_t(o.kind)] += o.bytes;
+    }
+    // The pinned staging ring lives for the whole pass: (pull_ahead + 1) slots of the largest staged piece,
+    // counted in the pinned peak under staging.
+    r.stage_ring_bytes = max_stage_piece_bytes > 0 ? uint64_t(plan.pull_ahead + 1) * max_stage_piece_bytes : 0;
+    if (r.stage_ring_bytes > 0) {
+      for (size_t s = 0; s < n; ++s) host_by_step[s][size_t(ObjectKind::staging)] += r.stage_ring_bytes;
     }
     for (size_t s = 0; s < n; ++s) {
       uint64_t total = 0;
@@ -592,6 +627,10 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
                    walk_plan->keep[size_t(o.id)] == Keep::resident)
                       ? 1
                       : 0;
+    fo.host_pageable = (walk_plan && o.id >= 0 && size_t(o.id) < walk_plan->host_pageable.size() &&
+                        walk_plan->host_pageable[size_t(o.id)] != 0)
+                           ? 1
+                           : 0;
     fo.key = key;
     fo.bytes = o.bytes;
     fo.max_bytes = max_b;
@@ -639,6 +678,7 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
       add_pieces(ws.write_back, &fs.write_back_offset, &fs.write_back_count);
       add_pieces(ws.release, &fs.release_offset, &fs.release_count);
       add_pieces(ws.release_host, &fs.host_release_offset, &fs.host_release_count);
+      add_pieces(ws.stage, &fs.stage_offset, &fs.stage_count);
     }
     out.steps.push_back(fs);
   }
@@ -660,6 +700,17 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
   out.header.pieces = out.pieces.empty() ? nullptr : out.pieces.data();
   out.header.n_pieces = uint32_t(out.pieces.size());
   out.header.out_vmm_cost = nullptr;
+  for (const auto& p : walk_result.stage_before_first) {
+    flyx_res_piece fp{};
+    fp.object = p.object;
+    fp.slice = p.slice;
+    fp.bytes = p.bytes;
+    fp.offset = p.offset;
+    out.stage_before_first.push_back(fp);
+  }
+  out.header.stage_before_first = out.stage_before_first.empty() ? nullptr : out.stage_before_first.data();
+  out.header.n_stage_before_first = uint32_t(out.stage_before_first.size());
+  out.header.stage_ahead = walk_plan ? walk_plan->stage_ahead : 0;
   return out;
 }
 

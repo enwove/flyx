@@ -24,6 +24,12 @@ const char* order_name(ManifestOrder o) {
   return o == ManifestOrder::layer_by_layer ? "layer_by_layer" : "pass_by_pass";
 }
 
+bool parse_host(const std::string& s, HostTier* out) {
+  if (s == "pinned") return *out = HostTier::pinned, true;
+  if (s == "pageable") return *out = HostTier::pageable, true;
+  return false;
+}
+
 bool parse_keep(const std::string& s, Keep* out) {
   if (s == "resident") return *out = Keep::resident, true;
   if (s == "streamed") return *out = Keep::streamed, true;
@@ -188,8 +194,9 @@ bool parse_hand_plan_json(const std::string& text, HandPlan* out, std::string* e
   }
   if (!j.is_object()) return fail(err, "hand plan root must be a JSON object");
 
-  static const char* const kTopKeys[] = {"name", "model", "description", "comment", "shape", "pull_ahead",
-                                         "ring_visits", "default_keep", "default", "rules"};
+  static const char* const kTopKeys[] = {"name",    "model",      "description", "comment",    "shape",
+                                         "pull_ahead", "ring_visits", "stage_ahead", "default_keep", "default",
+                                         "rules"};
   for (const auto& [k, v] : j.items()) {
     bool known = false;
     for (const char* key : kTopKeys) known |= k == key;
@@ -253,6 +260,7 @@ bool parse_hand_plan_json(const std::string& text, HandPlan* out, std::string* e
     return fail(err, "hand plan pull_ahead (" + std::to_string(pull_ahead) + ") and ring_visits (" +
                          std::to_string(ring_visits) + ") disagree: pull_ahead is ring_visits - 1");
   out->pull_ahead = pull_ahead != 0 ? pull_ahead : (ring_visits != 0 ? ring_visits - 1 : 1);
+  if (!int_field(j, "stage_ahead", 0, 1000000, &out->stage_ahead, err, "hand plan")) return false;
   // Deeper pull-ahead is fine: the executor waits on a ring of pull_ahead + 1 event slots, indexed by the step
   // that issued each pull. (The runtime still refuses a depth beyond the step count at load.)
 
@@ -279,8 +287,8 @@ bool parse_hand_plan_json(const std::string& text, HandPlan* out, std::string* e
       ++index;
       if (!rj.is_object()) return fail(err, where + " must be an object");
       for (const auto& [k, v] : rj.items()) {
-        if (k != "kind" && k != "keep" && k != "hold_between_uses" && k != "layers" && k != "visits" &&
-            k != "parts")
+        if (k != "kind" && k != "keep" && k != "hold_between_uses" && k != "host" && k != "layers" &&
+            k != "visits" && k != "parts")
           return fail(err, where + " unknown key '" + k + "'");
         (void)v;
       }
@@ -294,6 +302,11 @@ bool parse_hand_plan_json(const std::string& text, HandPlan* out, std::string* e
       const auto keep_it = rj.find("keep");
       if (keep_it == rj.end() || !keep_it->is_string() || !parse_keep(keep_it->get<std::string>(), &rule.keep))
         return fail(err, where + " 'keep' must be resident|streamed|lent|host_read");
+      if (const auto host_it = rj.find("host"); host_it != rj.end()) {
+        rule.has_host = true;
+        if (!host_it->is_string() || !parse_host(host_it->get<std::string>(), &rule.host))
+          return fail(err, where + " 'host' must be pinned|pageable");
+      }
       if (const auto hold_it = rj.find("hold_between_uses"); hold_it != rj.end()) {
         rule.has_hold_between_uses = true;
         if (hold_it->is_boolean())
@@ -370,7 +383,9 @@ bool build_hand_plan_walk(const HandPlan& plan, const ResourceManifest& manifest
   WalkPlan wp;
   wp.keep.assign(manifest.objects.size(), plan.default_keep);
   wp.hold_between_uses.assign(manifest.objects.size(), 0);
+  wp.host_pageable.assign(manifest.objects.size(), 0);
   wp.pull_ahead = plan.pull_ahead;
+  wp.stage_ahead = plan.stage_ahead;
   for (const HandPlanRule& rule : plan.rules) {
     for (const auto& o : manifest.objects) {
       if (o.kind != rule.kind) continue;
@@ -383,6 +398,7 @@ bool build_hand_plan_walk(const HandPlan& plan, const ResourceManifest& manifest
       if (rule.has_parts && !contains(rule.parts, o.part)) continue;
       wp.keep[size_t(o.id)] = rule.keep;
       if (rule.has_hold_between_uses) wp.hold_between_uses[size_t(o.id)] = rule.hold_between_uses;
+      if (rule.has_host) wp.host_pageable[size_t(o.id)] = rule.host == HostTier::pageable ? 1 : 0;
     }
   }
 
@@ -428,7 +444,7 @@ bool check_hand_plan_shape(const HandPlan& plan, const ManifestRequest& actual, 
 }
 
 bool check_hand_plan_fit(const WalkResult& wr, const ResourceManifest& m, uint64_t device_budget_bytes,
-                         uint64_t pinned_budget_bytes, std::string* err) {
+                         uint64_t pinned_budget_bytes, std::string* err, uint64_t ram_budget_bytes) {
   if (!wr.valid)
     return fail(err, std::string("hand plan walk failed: ") + (wr.error ? wr.error : "invalid manifest"));
   if (device_budget_bytes > 0 && wr.peak_bytes > device_budget_bytes)
@@ -440,6 +456,10 @@ bool check_hand_plan_fit(const WalkResult& wr, const ResourceManifest& m, uint64
                          std::to_string(wr.host_peak_step) + ": live host-backed peak " +
                          fmt_bytes(wr.host_peak_bytes) + ", budget " + fmt_bytes(pinned_budget_bytes) +
                          ", shortfall " + fmt_bytes(wr.host_peak_bytes - pinned_budget_bytes));
+  if (ram_budget_bytes > 0 && wr.pageable_bytes > ram_budget_bytes)
+    return fail(err, "hand plan does not fit available RAM for its pageable host copies: pageable bytes " +
+                         fmt_bytes(wr.pageable_bytes) + ", available " + fmt_bytes(ram_budget_bytes) +
+                         ", shortfall " + fmt_bytes(wr.pageable_bytes - ram_budget_bytes));
   return true;
 }
 

@@ -24,6 +24,10 @@ struct HandPlanShape {
                      // the same steps as pass_by_pass); pass_by_pass: 0 (the pass's rows)
 };
 
+// Where an object's host copy lives: pinned memory (counts against the pinned cap) or pageable RAM (counts
+// against available RAM; staged into the pinned ring before each pull).
+enum class HostTier : uint8_t { pinned = 0, pageable = 1 };
+
 // One placement rule.  A rule matches the objects of `kind` its selectors name (layers: the objects owned by that
 // physical layer, visits: by that logical visit, parts: part siblings); a selector that is absent (or "all" in the
 // file) matches any.  Rules apply in file order: later rules win, per field they set.
@@ -32,6 +36,8 @@ struct HandPlanRule {
   Keep keep = Keep::streamed;
   bool has_hold_between_uses = false;
   uint8_t hold_between_uses = 0;
+  bool has_host = false;
+  HostTier host = HostTier::pinned;
   bool has_layers = false;
   std::vector<int> layers;
   bool has_visits = false;
@@ -47,6 +53,7 @@ struct HandPlan {
   int pull_ahead = 1;  // steps ahead a pull is issued; 1 is a ring of 2 visits (the owner's "keep x visits" is x - 1);
                        // the executor waits on a pull_ahead + 1 event ring indexed by issuing step
   Keep default_keep = Keep::streamed;
+  int stage_ahead = 0;  // steps before the pull issue to stage pageable pieces (0 = pull_ahead)
   std::vector<HandPlanRule> rules;
 };
 
@@ -77,6 +84,7 @@ bool check_hand_plan_shape(const HandPlan& plan, const interfaces::ManifestReque
 // A budget of 0 is unchecked (the engine does not know one).  For the by-kind breakdown of the peak step, walk
 // with WalkOptions::detail; without it the breakdown is by placement category.
 bool check_hand_plan_fit(const WalkResult& walk_result, const interfaces::ResourceManifest& manifest,
-                         uint64_t device_budget_bytes, uint64_t pinned_budget_bytes, std::string* err);
+                         uint64_t device_budget_bytes, uint64_t pinned_budget_bytes, std::string* err,
+                         uint64_t ram_budget_bytes = 0);
 
 }  // namespace flyx::plan
