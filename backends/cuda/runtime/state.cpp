@@ -978,6 +978,22 @@ size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, 
     return off;
   }
 
+  if (kind == WorkspaceOpKind::drafter_context) {
+    // DSpark prefill context projection reads only scratch, cx (R x n.cx), and ckv (R x n.ckv).
+    carve_scratch_k(scratch_rows, n.k_max);
+    float* cx = n.cx ? f(size_t(R) * size_t(n.cx)) : nullptr;
+    float* ckv = n.ckv ? f(size_t(R) * size_t(n.ckv)) : nullptr;
+    float* hp = f(size_t(R) * size_t(H));
+    if (b) {
+      b->cx = cx;
+      b->act = cx;
+      b->ckv = ckv;
+      b->proj = ckv;
+      b->h = hp;
+    }
+    return off;
+  }
+
   // WorkspaceOpKind::generic (all other blocks and non-manifest models).
   if (n.max_bank > 0 && n.max_loop_rank > 0) {
     float* lm_ptr = f(size_t(4) * size_t(R) * size_t(H));
@@ -1165,6 +1181,11 @@ size_t prefill_max_workspace_bytes(const flyx_bmodel* m, int R, int enclosing_ro
     } else if (std::holds_alternative<EmbedBlock>(blk) || std::holds_alternative<HeadBlock>(blk)) {
       peak = std::max(peak, carve_prefill_workspace(m, R, enclosing_rows, WorkspaceOpKind::res_mix, false, false, 0,
                                                     nullptr, nullptr));
+    } else if (std::holds_alternative<DSparkBlock>(blk)) {
+      peak = std::max(peak, carve_prefill_workspace(m, R, enclosing_rows, WorkspaceOpKind::drafter_context, false,
+                                                    false, 0, nullptr, nullptr));
+    } else if (std::holds_alternative<DSparkLayer>(blk)) {
+      // DSpark layers run only in decode rounds, never in prefill workspace.
     } else {
       only_rel_moe = false;
     }
@@ -2353,14 +2374,23 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
   const uint64_t pinned_budget = kv_pinned_budget(m->opt);
   // Dry-run first to measure the exact arena sizes so the real build performs one device and one host allocation
   // instead of hundreds of per-layer cudaMalloc/cudaHostAlloc calls.
+  // Decide once whether this sequence may bind ObjectTable's single-sequence paged KV/ShortConv slots
+  // so dry-run sizing and real allocation choose the identical layout.
+  bool allow_paged_kv = false;
+  {
+    std::lock_guard<std::mutex> slock(m->active_seqs_mu);
+    allow_paged_kv = !capture_only && (m->paged_kv_owner == nullptr);
+  }
   flyx_seq probe;
   if (!take_method(m, layout, &probe)) return fail("seq_new: a K/V layout this backend does not read");
   probe.dry = true;
+  probe.allow_paged_kv = allow_paged_kv;
   probe.pinned_budget = pinned_budget;
   apply_layout_boundaries(layout, &probe);
   auto s = std::make_unique<flyx_seq>();
   if (!take_method(m, layout, s.get())) return fail("seq_new: a K/V layout this backend does not read");
   s->capture_only = capture_only;
+  s->allow_paged_kv = allow_paged_kv;
   s->pinned_budget = pinned_budget;
   apply_layout_boundaries(layout, s.get());
   try {
@@ -2389,6 +2419,14 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
   {
     std::lock_guard<std::mutex> slock(m->active_seqs_mu);
     m->active_seqs.push_back(s.get());
+    if (allow_paged_kv && m->paged_kv_owner == nullptr) {
+      bool any_paged = false;
+      for (const KvBuf& kb : s->kv)
+        if (kb.paged_k_id >= 0) any_paged = true;
+      for (const ShortConvBuf& sc : s->sconv)
+        if (sc.paged) any_paged = true;
+      if (any_paged) m->paged_kv_owner = s.get();
+    }
   }
   *out = s.release();
   return 0;
@@ -3108,7 +3146,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     // pointers are their fixed VAs and the walk's lists map them per step. A cache the manifest does
     // not cover (a drafter's, a QSA cache's cells, a strata copy's host tiers) keeps its allocation.
     const paged::PagedKvPlanes planes =
-        (!qsa && !mtp.on && !k.draft && k.layers == 1 && !(strata && tiered_cache(m, k)))
+        (s->allow_paged_kv && !qsa && !mtp.on && !k.draft && k.layers == 1 && !(strata && tiered_cache(m, k)))
             ? paged::paged_kv_planes(m, target_ord_of[size_t(kv_idx)], positions,
                                      size_t(k.nkv) * size_t(k.hd) * elem, k.fp8,
                                      k.fp8 ? size_t(k.nkv) * sizeof(float) : 0, b.swa_ring)
@@ -3541,7 +3579,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       b.r_stride = size_t(m->wide_rows) * size_t(sc.channels);
       const size_t win_bytes = size_t(FLYX_ROUND_SLOTS) * b.w_stride * sizeof(float);
       int sc_tid = -1;
-      if (uint8_t* win = paged::paged_recurrent_win(m, sconv_visit[i], win_bytes, &sc_tid)) {
+      if (uint8_t* win = s->allow_paged_kv ? paged::paged_recurrent_win(m, sconv_visit[i], win_bytes, &sc_tid) : nullptr) {
         b.win = reinterpret_cast<float*>(win);
         b.paged = true;
         b.paged_visit = sconv_visit[i];
@@ -4025,6 +4063,8 @@ void seq_free(flyx_seq* s) {
     std::lock_guard<std::mutex> slock(s->m->active_seqs_mu);
     auto& v = s->m->active_seqs;
     v.erase(std::remove(v.begin(), v.end(), s), v.end());
+    if (s->m->paged_kv_owner == s) const_cast<flyx_bmodel*>(s->m)->paged_kv_owner = nullptr;
+    if (s->m->paged && s->m->paged->direct_seq() == s) s->m->paged->set_direct_seq(nullptr);
   }
   auto* m = s && !s->capture_only ? s->m : nullptr;
   if (m && m->offload) m->offload->on_session_close(m, s);

@@ -15,11 +15,30 @@ namespace flyx::cuda::paged {
 void PagedPassScope::build_active_lists() {
   const auto& src = m_->paged->lists();
   const auto& objs = m_->paged->objects();
-  const uint32_t mask = m_->paged->active_classes_mask();
+  uint32_t mask = m_->paged->active_classes_mask();
+  // When a second concurrent sequence runs a paged pass with its own private KV/ShortConv buffers,
+  // exclude kv_exact and recurrent_state from the executor's lists so it cannot overwrite the
+  // paged_kv_owner sequence's ObjectTable backing.
+  if (seq_ != nullptr) {
+    bool owns_kv = true;
+    {
+      std::lock_guard<std::mutex> slock(m_->active_seqs_mu);
+      if (m_->paged_kv_owner != nullptr && m_->paged_kv_owner != seq_) owns_kv = false;
+    }
+    if (!owns_kv) {
+      mask &= ~object_class_bit(ObjectClass::kv_exact);
+      mask &= ~object_class_bit(ObjectClass::recurrent_state);
+    }
+  }
   auto filter = [&](const std::vector<StepPiece>& in, std::vector<StepPiece>* out) {
     out->clear();
     for (const auto& p : in) {
-      if (p.object >= 0 && (mask & object_class_bit(objs.get(p.object).kind)) != 0) {
+      if (p.object < 0) continue;
+      const ObjectRecord& rec = objs.get(p.object);
+      // bind_kv.cpp binds only target visit K/V planes (FLYX_RES_OWNER_VISIT); drafter K/V stays in the
+      // session's own arena and has no host backing in ObjectTable.
+      if (rec.kind == ObjectClass::kv_exact && rec.owner_kind != FLYX_RES_OWNER_VISIT) continue;
+      if ((mask & object_class_bit(rec.kind)) != 0) {
         out->push_back(p);
       }
     }
@@ -80,8 +99,14 @@ PagedPassScope::PagedPassScope(flyx_bmodel* m, cudaStream_t st, int pass_rows, i
 void PagedPassScope::attach_row_states(ResState* states, const int* slice_first_rows, const int* slice_rows,
                                        int count) {
   if (!active_ || !m_ || !states || !slice_first_rows || !slice_rows || count <= 0) return;
-  if (!has_paged_row_results(m_)) return;
-  if (!resolve_paged_hidden_objects(m_, /*chunk=*/0, &hidden_ids_)) return;
+  if (!has_paged_row_results(m_) || !resolve_paged_hidden_objects(m_, /*chunk=*/0, &hidden_ids_)) {
+    if (m_->need.max_bank > 0) {
+      throw std::logic_error(
+          "PagedPassScope::attach_row_states: banked model requires published row_result objects in ObjectTable "
+          "(prefill carried row-bank slabs are deleted; publish the load/prefill resource manifest first)");
+    }
+    return;
+  }
 
   const size_t row_bytes = size_t(m_->hidden) * sizeof(float);
   row_states_.assign(size_t(count), PagedRowState{});

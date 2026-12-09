@@ -172,11 +172,49 @@ void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool 
     if (bytes == 0) return;
     CK(cudaMemcpyAsync(save ? host : dev, save ? dev : host, bytes, cudaMemcpyDefault, s->st));
   };
+  // Paged ShortConv and SWA K/V objects may be unmapped on the device between streamed prefill passes
+  // (mid-prefill checkpoints run before decode pins them), with their canonical bytes sitting in
+  // ObjectTable's pinned host backing from prefill write-backs. Route saves from whichever backing is live
+  // (device when resident/mapped, else host_valid), and route restores to device (when mapped) and host
+  // (when unmapped or already host-backed) so subsequent streamed prefill pulls see the restored state.
+  auto move_paged = [&](int tid, size_t offset, void* ckpt_host, size_t bytes) {
+    if (bytes == 0) return;
+    auto* m = const_cast<flyx_bmodel*>(s->m);
+    auto& objs = m->paged->objects();
+    const auto& rec = objs.get(tid);
+    const bool dev_mapped = rec.device_range_mapped(offset, bytes);
+    if (save) {
+      if (dev_mapped) {
+        CK(cudaMemcpyAsync(ckpt_host, rec.device_ptr() + offset, bytes, cudaMemcpyDeviceToHost, s->st));
+      } else if (rec.host_range_valid(offset, bytes)) {
+        CK(cudaMemcpyAsync(ckpt_host, rec.host_ptr() + offset, bytes, cudaMemcpyHostToHost, s->st));
+      } else {
+        throw std::logic_error("paged checkpoint save: '" + rec.name + "' range [" + std::to_string(offset) + ", " +
+                               std::to_string(offset + bytes) + ") has neither mapped device pages nor valid host copy");
+      }
+    } else {
+      if (dev_mapped) {
+        CK(cudaMemcpyAsync(rec.device_ptr() + offset, ckpt_host, bytes, cudaMemcpyHostToDevice, s->st));
+      }
+      if (!dev_mapped || rec.has_host_copy()) {
+        objs.ensure_host_backing_range(tid, offset, bytes);
+        CK(cudaMemcpyAsync(rec.host_ptr() + offset, ckpt_host, bytes, cudaMemcpyHostToHost, s->st));
+        objs.add_host_valid_range(tid, offset, bytes);
+      }
+    }
+  };
   for (auto& g : s->gdn) {
     move(g.ckp_S[c], g.S + sl * g.s_stride, g.s_stride * sizeof(float));
     move(g.ckp_win[c], g.win + sl * g.w_stride, g.w_stride * sizeof(float));
   }
-  for (auto& sc : s->sconv) move(sc.ckp_win[c], sc.win + sl * sc.w_stride, sc.w_stride * sizeof(float));
+  for (auto& sc : s->sconv) {
+    const size_t bytes = size_t(sc.w_stride) * sizeof(float);
+    if (sc.paged && sc.paged_obj_id >= 0 && s->m->paged) {
+      move_paged(sc.paged_obj_id, size_t(sl) * bytes, sc.ckp_win[c], bytes);
+    } else {
+      move(sc.ckp_win[c], sc.win + sl * sc.w_stride, bytes);
+    }
+  }
   for (auto& ib : s->index_bufs) {
     const int tail = pos % ib.group;
     if (tail <= 0) continue;
@@ -192,12 +230,22 @@ void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool 
       const KvSpec& ks = s->m->states.kv[i];
       const size_t elem = ks.fp8 ? 1 : sizeof(kv16);
       const size_t bytes = size_t(n_slots) * size_t(ks.nkv) * size_t(ks.hd) * elem;
-      move(kb.ckp_k[c], kb.k, bytes);
-      move(kb.ckp_v[c], kb.v, bytes);
-      if (ks.fp8) {
-        const size_t sbytes = size_t(n_slots) * size_t(ks.nkv) * sizeof(float);
-        move(kb.ckp_ks[c], kb.ks, sbytes);
-        move(kb.ckp_vs[c], kb.vs, sbytes);
+      if (kb.paged_k_id >= 0 && kb.paged_v_id >= 0 && s->m->paged) {
+        move_paged(kb.paged_k_id, 0, kb.ckp_k[c], bytes);
+        move_paged(kb.paged_v_id, 0, kb.ckp_v[c], bytes);
+        if (ks.fp8) {
+          const size_t sbytes = size_t(n_slots) * size_t(ks.nkv) * sizeof(float);
+          move_paged(kb.paged_k_id, kb.paged_k_scale_off, kb.ckp_ks[c], sbytes);
+          move_paged(kb.paged_v_id, kb.paged_v_scale_off, kb.ckp_vs[c], sbytes);
+        }
+      } else {
+        move(kb.ckp_k[c], kb.k, bytes);
+        move(kb.ckp_v[c], kb.v, bytes);
+        if (ks.fp8) {
+          const size_t sbytes = size_t(n_slots) * size_t(ks.nkv) * sizeof(float);
+          move(kb.ckp_ks[c], kb.ks, sbytes);
+          move(kb.ckp_vs[c], kb.vs, sbytes);
+        }
       }
     } else if (kb.qsa_ckp_rows() > 0) {
       const QsaCache& qc = kb.qsa;

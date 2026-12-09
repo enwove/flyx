@@ -193,9 +193,10 @@ bool ensure_direct_kv_mapped(const flyx_bmodel* m, const flyx_seq* s, cudaStream
   PagedRuntime& rt = *m->paged;
   const ObjectTable& table = rt.objects();
   // Holds outlive the sequence that acquired them (load calibration's scratch sequence frees its seq
-  // while the holds persist until the next load_plan). A different sequence's first direct pass must
-  // not read the previous sequence's ShortConv history: zero the recurrent windows on a change.
-  const bool seq_changed = rt.direct_seq() != s;
+  // while the holds persist until the next load_plan). A different sequence — or any fresh sequence
+  // starting at position 0 (including one whose heap address reuses a freed sequence) — must not
+  // read the previous sequence's ShortConv history: zero the recurrent windows on a change or pos 0.
+  const bool zero_sconv = (rt.direct_seq() != s) || (s->position == 0);
   bool any = false;
   for (const KvBuf& kb : s->kv) {
     const int64_t positions = kb.ring > 0 ? kb.ring : s->cap;
@@ -221,7 +222,7 @@ bool ensure_direct_kv_mapped(const flyx_bmodel* m, const flyx_seq* s, cudaStream
     if (tid < 0) continue;
     const size_t win_bytes = size_t(FLYX_ROUND_SLOTS) * sc.w_stride * sizeof(float);
     rt.ensure_direct_range(tid, off + win_bytes, stream, /*zero=*/true);
-    if (seq_changed && stream) CK(cudaMemsetAsync(sc.win, 0, win_bytes, stream));
+    if (zero_sconv && stream) CK(cudaMemsetAsync(sc.win, 0, win_bytes, stream));
     any = true;
   }
   if (any) rt.set_direct_seq(s);

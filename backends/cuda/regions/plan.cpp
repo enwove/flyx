@@ -522,6 +522,10 @@ void classify_node_workspace(const flyx_bmodel* m, const flyx_node& nd, const Bl
     }
     return;
   }
+  if (nd.kind == FLYX_NODE_CONTEXT && blk && std::holds_alternative<DSparkBlock>(*blk)) {
+    *kind = WorkspaceOpKind::drafter_context;
+    return;
+  }
   if (nd.kind != FLYX_NODE_RUN || !blk) return;
   if (const auto* e = std::get_if<EmbedBlock>(blk)) {
     *kind = e->has_norm ? WorkspaceOpKind::res_mix : WorkspaceOpKind::embed;
@@ -651,6 +655,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
   const int single_rows = ps.rows;
   paged_pass.attach_row_states(&res_state, &zero_first, &single_rows, 1);
   int visit_idx = 0;
+  bool paired_visit_open = false;
   for (size_t i = begin; i < end; ++i) {
     const flyx_node& nd = ps.p->nodes[i];
     const Block* blk = ps.p->block[i];
@@ -703,30 +708,35 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
         } else if (kind == WorkspaceOpKind::rel_attn) {
           paged_pass.begin_step(FLYX_RES_STEP_LAYER, visit_idx, 0, need_ws);
           paged_pass.bind_row_step(FLYX_RES_STEP_LAYER, visit_idx, 0, has_loop, &cur);
+          paired_visit_open = paired_moe;
+          if (!paired_moe) ++visit_idx;
           opened_step = !paired_moe && !next_is_tap(i);  // when paired with MoeBlock, end_step runs after MoeBlock(+taps)
-        } else if (kind == WorkspaceOpKind::moe && paged_pass.active_step_index() >= 0) {
-          // Second half of paired (RelAttn, Moe) visit: keep the active step open through any trailing TAP.
+        } else if (kind == WorkspaceOpKind::moe && paired_visit_open) {
+          // Second half of paired (RelAttn, Moe) visit: runs on both published plans and direct api->prefill so
+          // visit_idx and cur.v.b.x always stay synchronized with ResState::x_cur.
+          paired_visit_open = false;
           if (paged_pass.rows_active()) cur.v.b.x = cur.res->x_cur;
-          opened_step = !next_is_tap(i);
+          opened_step = (paged_pass.active_step_index() >= 0) && !next_is_tap(i);
           ++visit_idx;
         } else if (kind == WorkspaceOpKind::res_mix) {
           paged_pass.begin_step(FLYX_RES_STEP_HEAD, -1, 0, need_ws);
           paged_pass.bind_row_step(FLYX_RES_STEP_HEAD, -1, 0, /*need_loop=*/false, &cur);
           opened_step = !next_is_tap(i) && !head_follows_after_taps(i);
-        } else if (kind == WorkspaceOpKind::tap && paged_pass.active_step_index() >= 0) {
+        } else if (kind == WorkspaceOpKind::tap) {
           if (paged_pass.rows_active()) cur.v.b.x = cur.res->x_cur;
-          opened_step = !next_is_tap(i) && !head_follows_after_taps(i);
-        } else if (kind == WorkspaceOpKind::head && paged_pass.active_step_index() >= 0) {
+          opened_step = (paged_pass.active_step_index() >= 0) && !next_is_tap(i) && !head_follows_after_taps(i);
+        } else if (kind == WorkspaceOpKind::head) {
           // The head op carves past the res_mix need that opened this step (scratch + h): grow the mapping to the
           // head extent before bind_op carves into it (map_workspace_only maps at least need_ws when smaller).
           paged_pass.map_workspace_only(need_ws);
           if (paged_pass.rows_active()) cur.v.b.x = cur.res->x_cur;
-          opened_step = true;
+          opened_step = (paged_pass.active_step_index() >= 0);
         } else if (nd.kind == FLYX_NODE_CONTEXT && blk && std::holds_alternative<DSparkBlock>(*blk)) {
           paged_pass.begin_step(FLYX_RES_STEP_DRAFTER_CONTEXT, -1, 0, need_ws);
           opened_step = true;
         } else {
           paged_pass.map_workspace_only(need_ws);
+          if (paged_pass.rows_active()) cur.v.b.x = cur.res->x_cur;
         }
         paged_pass.bind_op(s->m, op_r, ps.enclosing_rows, kind, is_global, has_loop, moe_e, &cur);
       } else {

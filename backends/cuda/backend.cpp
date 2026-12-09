@@ -2309,7 +2309,12 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
     if (paged::has_paged_weights(m) && paged::plan_changes_paged_weights(m, plan)) {
       drain_model_weight_streams(m);
     }
-    m->paged->load_plan(plan);
+    bool preserve_resident_kv = false;
+    {
+      std::lock_guard<std::mutex> slock(m->active_seqs_mu);
+      preserve_resident_kv = (m->paged_kv_owner != nullptr && m->paged_kv_owner->position > 0);
+    }
+    m->paged->load_plan(plan, preserve_resident_kv);
     paged::bind_active_class_objects(m);
     if (plan->out_active_classes_mask) {
       *plan->out_active_classes_mask = m->paged->active_classes_mask();
