@@ -5458,6 +5458,45 @@ RelRoundCtas rel_round_ctas(const Launch& L, bool fp8, bool lean, int rows, int 
   return dealt;
 }
 
+// The near splits of a round's launch (k_rel_round_gqa): the caller's, at most kAttnRelMaxSplits.
+int rel_round_slots(int splits) { return std::min(std::max(1, splits), kAttnRelMaxSplits); }
+
+// What a launch of the grouped round kernel settles on the host before its kernels go out, the same for one
+// sequence's rows (dispatch_rel_attention) and for the rows of several (dispatch_rel_attention_seqs): the near
+// splits; the counters its blocks merge a row by; whether the key loop is the lean one; the blocks a row's splits
+// are dealt over and the grid; and the far rule's `least` (rel_round_far_least).  steps: the launch's caches take
+// the lean key loop (rel_round_steps); slot_a_position: none of them is a ring.
+struct RelRoundLaunch {
+  int slots = 1;
+  // Split GEMMs and attention use these zero-between-launch counters on the same stream.  Some scratch layouts
+  // omit them (nullptr): in that case the identical warp reduction runs in a stream-ordered second kernel.
+  int* counts = nullptr;
+  bool lean = false;
+  RelRoundCtas dealt{};
+  dim3 grid;
+  int least = 0;
+  // Whether the near kernel goes abreast of the far kernel, as a programmatic dependent of it, where dependent
+  // launches are on (KernelOptions::pdl: the GPU's table, or the option): the blocks that merge a row wait for
+  // that kernel (rel_round_gqa_block).  The far kernel itself is an ordinary launch, so the rows the prep wrote (q,
+  // r, the sink, this round's K/V) are complete before either kernel starts: the near kernel reads them before its
+  // wait.  With the reducer kernel, and without dependent launches, the launches go one after the other.
+  bool abreast(const RelRoundFar& round_far, const Launch& L) const {
+    return round_far.least > 0 && counts && opts(L).pdl;
+  }
+};
+RelRoundLaunch rel_round_launch(const Launch& L, bool fp8, bool steps, bool slot_a_position, int rows, int nkv,
+                                int rel_extent, int window, int splits) {
+  RelRoundLaunch s;
+  s.slots = rel_round_slots(splits);
+  const bool on_side = L.side && L.st == L.side->st;
+  if (!on_side && L.scratch && L.scratch->round_count_cap >= size_t(rows) * nkv) s.counts = L.scratch->round_count;
+  s.lean = opts(L).attn_round_lean && steps;
+  s.dealt = rel_round_ctas(L, fp8, s.lean, rows, nkv, s.slots);
+  s.grid = dim3(rows, nkv, std::max(s.dealt.brief, s.dealt.stream));
+  s.least = rel_round_far_least(L, slot_a_position, rel_extent, window, splits, s.slots);
+  return s;
+}
+
 template <int HD>
 void dispatch_rel_attention(const float* q, const float* r, KvRef kv, const float* rel_bias, const float* sink,
                             int ld_sink, const float* gate, int ld_gate, int nh, int nkv, int d_rel, int rel_extent,
@@ -5482,43 +5521,30 @@ void dispatch_rel_attention(const float* q, const float* r, KvRef kv, const floa
                                            : Out{nullptr, nullptr, nullptr};
   if constexpr (HD == 128) {
     if (!win.state && rel_round_shape(L, HD, nh, nkv, d_rel)) {
-      const int slots = std::min(std::max(1, splits), kAttnRelMaxSplits);
-      const bool on_side = L.side && L.st == L.side->st;
-      // Split GEMMs and attention use these zero-between-launch counters on the same stream. Some scratch
-      // layouts omit them. In that case the identical warp reduction runs in a stream-ordered second kernel.
-      int* counts = (!on_side && L.scratch && L.scratch->round_count_cap >= size_t(rows) * nkv)
-                        ? L.scratch->round_count
-                        : nullptr;
-      const bool lean = opts(L).attn_round_lean && rel_round_steps(kv, slots);
-      const RelRoundCtas dealt = rel_round_ctas(L, kv.fp8(), lean, rows, nkv, slots);
-      const dim3 grid(rows, nkv, std::max(dealt.brief, dealt.stream));
-      const int least = rel_round_far_least(L, kv.ring <= 0, rel_extent, window, splits, slots);
+      const RelRoundLaunch rl =
+          rel_round_launch(L, kv.fp8(), rel_round_steps(kv, rel_round_slots(splits)), kv.ring <= 0, rows, nkv,
+                           rel_extent, window, splits);
       const RelRoundFar round_far =
           kv.fp8() ? launch_rel_round_far<true>(q, kv, sink, ld_sink, nh, nkv, rel_extent, rows, scale, P, pos_add,
-                                                partial, slots, least, L)
+                                                partial, rl.slots, rl.least, L)
                    : launch_rel_round_far<false>(q, kv, sink, ld_sink, nh, nkv, rel_extent, rows, scale, P, pos_add,
-                                                 partial, slots, least, L);
-      // Abreast of the far kernel where programmatic dependent launches are on (KernelOptions::pdl: the GPU's
-      // table, or the option), a dependent of it: the blocks that merge a row wait for that kernel
-      // (rel_round_gqa_block).  The far kernel itself is an ordinary launch, so the rows the prep wrote (q, r, the
-      // sink, this round's K/V) are complete before either kernel starts: k_rel_round_gqa reads them before its
-      // wait.  With the reducer kernel, and without dependent launches, the launches go one after the other.
-      const bool abreast = round_far.least > 0 && counts && opts(L).pdl;
+                                                 partial, rl.slots, rl.least, L);
+      const bool abreast = rl.abreast(round_far, L);
 #define FLYX_REL_ROUND(FP8_, LEAN_)                                                                                    \
-  launch_dependent_if(abreast, k_rel_round_gqa<FP8_, LEAN_>, grid, dim3(32 * kRelRoundWarps), 0, L.st, q, r, kv,       \
+  launch_dependent_if(abreast, k_rel_round_gqa<FP8_, LEAN_>, rl.grid, dim3(32 * kRelRoundWarps), 0, L.st, q, r, kv,    \
                       rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, rel_extent, window, scale, P, pos_add, partial, \
-                      slots, counts, dst, ld_out, dealt, round_far)
+                      rl.slots, rl.counts, dst, ld_out, rl.dealt, round_far)
       if (kv.fp8()) {
-        if (lean) FLYX_REL_ROUND(true, true);
+        if (rl.lean) FLYX_REL_ROUND(true, true);
         else FLYX_REL_ROUND(true, false);
       } else {
-        if (lean) FLYX_REL_ROUND(false, true);
+        if (rl.lean) FLYX_REL_ROUND(false, true);
         else FLYX_REL_ROUND(false, false);
       }
 #undef FLYX_REL_ROUND
-      if (!counts)
-        k_rel_round_combine<<<dim3(nkv, rows), 96, 0, L.st>>>(partial, gate, ld_gate, nh, rel_extent, window, slots, P,
-                                                              pos_add, round_far, dst, ld_out);
+      if (!rl.counts)
+        k_rel_round_combine<<<dim3(nkv, rows), 96, 0, L.st>>>(partial, gate, ld_gate, nh, rel_extent, window, rl.slots,
+                                                              P, pos_add, round_far, dst, ld_out);
       return;
     }
   }
@@ -5591,36 +5617,29 @@ void dispatch_rel_attention_seqs(const RelSeq* seqs, bool fp8, const float* q, c
   else dst = split_out(L, rows, nh * HD, q8);
   if constexpr (HD == 128) {
     if (rel_round_shape(L, HD, nh, nkv, d_rel)) {
-      const int slots = std::min(std::max(1, splits), kAttnRelMaxSplits);
-      const bool on_side = L.side && L.st == L.side->st;
-      int* counts = (!on_side && L.scratch && L.scratch->round_count_cap >= size_t(rows) * nkv)
-                        ? L.scratch->round_count
-                        : nullptr;
-      const bool lean = opts(L).attn_round_lean && steps;
-      const RelRoundCtas dealt = rel_round_ctas(L, fp8, lean, rows, nkv, slots);
-      const dim3 grid(rows, nkv, std::max(dealt.brief, dealt.stream));
-      const int least = rel_round_far_least(L, slot_a_position, rel_extent, window, splits, slots);
+      const RelRoundLaunch rl =
+          rel_round_launch(L, fp8, steps, slot_a_position, rows, nkv, rel_extent, window, splits);
       const RelRoundFar round_far =
           fp8 ? launch_rel_round_far_seqs<true>(seqs, q, sink, ld_sink, nh, nkv, rel_extent, rows, scale, partial,
-                                                slots, least, L)
+                                                rl.slots, rl.least, L)
               : launch_rel_round_far_seqs<false>(seqs, q, sink, ld_sink, nh, nkv, rel_extent, rows, scale, partial,
-                                                 slots, least, L);
-      const bool abreast = round_far.least > 0 && counts && opts(L).pdl;  // as dispatch_rel_attention
+                                                 rl.slots, rl.least, L);
+      const bool abreast = rl.abreast(round_far, L);
 #define FLYX_REL_ROUND_SEQS(FP8_, LEAN_)                                                                               \
-  launch_dependent_if(abreast, k_rel_round_gqa_seqs<FP8_, LEAN_>, grid, dim3(32 * kRelRoundWarps), 0, L.st, seqs, q,  \
-                      r, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, rel_extent, window, scale, partial, slots,   \
-                      counts, dst, ld_out, dealt, round_far)
+  launch_dependent_if(abreast, k_rel_round_gqa_seqs<FP8_, LEAN_>, rl.grid, dim3(32 * kRelRoundWarps), 0, L.st, seqs,  \
+                      q, r, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, rel_extent, window, scale, partial,       \
+                      rl.slots, rl.counts, dst, ld_out, rl.dealt, round_far)
       if (fp8) {
-        if (lean) FLYX_REL_ROUND_SEQS(true, true);
+        if (rl.lean) FLYX_REL_ROUND_SEQS(true, true);
         else FLYX_REL_ROUND_SEQS(true, false);
       } else {
-        if (lean) FLYX_REL_ROUND_SEQS(false, true);
+        if (rl.lean) FLYX_REL_ROUND_SEQS(false, true);
         else FLYX_REL_ROUND_SEQS(false, false);
       }
 #undef FLYX_REL_ROUND_SEQS
-      if (!counts)
+      if (!rl.counts)
         k_rel_round_combine_seqs<<<dim3(nkv, rows), 96, 0, L.st>>>(seqs, partial, gate, ld_gate, nh, rel_extent,
-                                                                   window, slots, round_far, dst, ld_out);
+                                                                   window, rl.slots, round_far, dst, ld_out);
       return;
     }
   }
@@ -6510,7 +6529,7 @@ RelSeqsRound rel_seqs_round(const RelSeq* seqs, int rows, int slots) {
 int rel_seqs_kernels(const RelSeq* seqs, int rows, int hd, int splits) {
   const RelSeqsKind kind = rel_seqs_kind(seqs, rows, hd, "rel_seqs_kernels");
   if (kind.mixed_fp8 || kind.mixed_copy) return -1;
-  const RelSeqsRound round = rel_seqs_round(seqs, rows, std::min(std::max(1, splits), kAttnRelMaxSplits));
+  const RelSeqsRound round = rel_seqs_round(seqs, rows, rel_round_slots(splits));
   return kind.number() | round.number() << RelSeqsKind::kBits;
 }
 
@@ -6570,7 +6589,7 @@ bool rel_attention_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const f
   if (kind.mixed_fp8 || (hd != 32 && hd != 64 && hd != 128 && hd != 256)) return false;
   if (!kind.any) return true;
   const float scale = 1.f / std::sqrt(float(hd));
-  const int slots = std::min(std::max(1, splits), kAttnRelMaxSplits);
+  const int slots = rel_round_slots(splits);
   const RelSeqsRound round = rel_seqs_round(seqs, rows, slots);
   // The far kernel is a launch's for every sequence or for none: where a sequence over a cache of a slot a position
   // would take far tiles in a launch of its own and another's cache is a ring, the sequences are not taken together
