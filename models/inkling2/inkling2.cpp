@@ -858,6 +858,8 @@ interfaces::ResourceManifest Inkling2::resource_manifest(const interfaces::Manif
       const auto& df = blk.dflash2;
       spec.extra_k_max = std::max({spec.extra_k_max, df.hidden, df.inter, df.n_heads * df.head_dim,
                                    df.n_taps * d.hidden});
+      spec.extra_cx = std::max(spec.extra_cx, df.hidden);
+      spec.extra_ckv = std::max(spec.extra_ckv, df.layers * 2 * df.n_kv * df.head_dim);
       if (df.q8_weights || is_q8_weight(df.fc) || is_q8_weight(df.sel_hid)) spec.extra_q8_gemm = true;
       for (int i = 0; i < df.layers; ++i) {
         const auto& l = d.blocks[df.first_layer + i].dflash2_layer;
@@ -868,6 +870,8 @@ interfaces::ResourceManifest Inkling2::resource_manifest(const interfaces::Manif
       const auto& sp = blk.dspine;
       spec.extra_k_max = std::max({spec.extra_k_max, sp.hidden, sp.inter, sp.n_heads * sp.head_dim,
                                    sp.n_taps * d.hidden, sp.code, sp.rank});
+      spec.extra_cx = std::max(spec.extra_cx, sp.hidden);
+      spec.extra_ckv = std::max(spec.extra_ckv, sp.layers * 2 * sp.n_kv * sp.head_dim);
       if (is_q8_weight(sp.fc)) spec.extra_q8_gemm = true;
       for (int i = 0; i < sp.layers; ++i) {
         const auto& l = d.blocks[sp.first_layer + i].dspine_layer;

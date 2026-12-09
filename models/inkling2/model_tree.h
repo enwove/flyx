@@ -67,6 +67,8 @@ struct InklingTreeSpec {
   std::vector<TapShape> taps;
   DrafterShape drafter;
   int extra_k_max = 0;
+  int extra_cx = 0;
+  int extra_ckv = 0;
   bool extra_q8_gemm = false;
 };
 

@@ -409,6 +409,8 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec) {
   root.dims.loop_rank = spec.gate_rank;
   root.dims.hc = model_has_q8_gemm;
   root.dims.qsa_index_dim = spec.extra_k_max;
+  root.dims.gdn_nk = spec.extra_cx;
+  root.dims.gdn_nv = spec.extra_ckv;
   root.inputs.push_back({"tokens", TokenIds{0, FLYX_DT_I32}, ObjectKind::row_result, false, 0});
   root.outputs.push_back({"probabilities", Probabilities{spec.vocab_unpadded, FLYX_DT_F32}, ObjectKind::row_result,
                           false, 0});
@@ -1632,10 +1634,10 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
           st.uses.push_back({drafter_kv[ki], 0, d_seen, Access::read_write, d_wb, 0, 0, d_seen - d_wb});
         }
         for (int t : co.taps) add_hv_use(st, t, hv_hidden, ctx, Access::read);
-        const uint64_t cx_b =
-            op_sizing::align_up(u(ctx.rows) * u(dh) * sizeof(float), op_sizing::kBufferAlignBytes);
-        const uint64_t ckv_b =
-            op_sizing::align_up(u(ctx.rows) * 2 * u(dnkv) * u(dhd) * sizeof(float), op_sizing::kBufferAlignBytes);
+        const uint64_t eff_cx = std::max(u(dh), u(tree.dims.gdn_nk));
+        const uint64_t eff_ckv = std::max(2 * u(dnkv) * u(dhd), u(tree.dims.gdn_nv));
+        const uint64_t cx_b = op_sizing::align_up(u(ctx.rows) * eff_cx * sizeof(float), op_sizing::kBufferAlignBytes);
+        const uint64_t ckv_b = op_sizing::align_up(u(ctx.rows) * eff_ckv * sizeof(float), op_sizing::kBufferAlignBytes);
         const uint64_t hp_b = op_sizing::align_up(u(ctx.rows) * u(H) * sizeof(float), op_sizing::kBufferAlignBytes);
         const uint64_t ctx_bufs = cx_b + ckv_b + hp_b;
         const uint64_t ctx_scratch =
