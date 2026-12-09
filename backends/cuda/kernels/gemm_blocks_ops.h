@@ -75,9 +75,9 @@ RoundStackFn round_stack_ops_iq_high(const int* dtype, int n);
 // 8 rows).  false: nothing run (a configuration in windows or not compiled for the type, a split launch without
 // room); nullptr for a type not compiled for groups.  A block's projections that read several inputs (Inkling-2's
 // relative attention: q|gate|rel and the sink, k, v and a global block's taps, each through its own norm or loop
-// controller) were a launch each, and each launch its own staging of the row: 9 to 15 launches a block for bytes
-// one launch streams.  Compiled for Q8_0, which the files whose experts alone are quantized lower keep for every
-// dense projection (ggml-org's Inkling-2-Mini NVFP4).
+// controller) go out in one launch, each run reading its own input, so the round stages its rows once and streams
+// the block's weight bytes once.  Compiled for Q8_0, which the files whose experts alone are quantized lower keep
+// for every dense projection (ggml-org's Inkling-2-Mini NVFP4).
 using RoundGroupFn = bool (*)(int kernel, int cfg, const RoundGroupRun* runs, int n, int inputs, int K, int rows,
                               const Launch& L, bool asked);
 RoundGroupFn round_group_ops(int dtype);
