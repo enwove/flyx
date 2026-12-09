@@ -1287,8 +1287,10 @@ typedef struct {
   /* Minimum free device bytes at discovery (ABI 53; 0 when unconstrained). May include a live system memory budget
    * beside the allocator's floor. The planner clamps any smaller --vram-reserve to this value for the initial fit. */
   uint64_t reserve_floor;
-  /* Maximum rows a FLYX_PHASE_PREFILL program accepts in lower() (ABI 66; 0 = unlimited).  Filled by probe().
-   * Core clamps automatic and widened prefill pass widths to it when > 0. */
+  /* Launch-grid ceiling (ABI 66; 0 = unlimited), filled by probe(): the most rows a single kernel
+   * launch can place, one row per grid.y or grid.z entry, before any opened model's narrower
+   * kernel limits. This is not a prefill pass limit: lower() takes pass-by-pass passes up to the
+   * opened model's flyx_backend_abilities::prefill_launch_rows. */
   int32_t max_prefill_rows;
   /* The card as a model repository's flyx-tiers.json names the cards it was measured on (ABI 78): whether a display
    * is active on it (1), none is (0) or that is unknown (-1), and its whole memory as nvidia-smi's memory.total says
@@ -2109,7 +2111,7 @@ typedef struct {
   int32_t part;
   int32_t slices;
   int32_t persistent;
-  int32_t pad0;
+  int32_t resident;    /* 1 = keep the whole object mapped for the whole walk (reuses ABI 100 pad, size unchanged) */
   uint64_t key;        /* model-assigned stable cross-shape identity */
   uint64_t bytes;      /* logical bytes for this request */
   uint64_t max_bytes;  /* max VA span reserved once across planner shapes */
@@ -2157,7 +2159,7 @@ typedef struct {
   uint64_t max_workspace_bytes;
   const flyx_res_object* objects;
   uint32_t n_objects;
-  uint32_t pad0;
+  int32_t pull_ahead;  /* steps ahead to issue H2D pulls (>= 1); 0 = legacy default 1 (reuses ABI 100 pad, size unchanged) */
   const flyx_res_step* steps;
   uint32_t n_steps;
   uint32_t pad1;

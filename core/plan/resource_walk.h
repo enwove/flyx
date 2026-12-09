@@ -7,8 +7,11 @@
 //
 // A piece is (object, slice): what one use touches.  Placements:
 //   resident   on the card for the whole walk, the object's bytes once.
-//   streamed   in host memory; a run of consecutive steps that use the piece pulls it in (copied during the step
-//              before), and releases it after the run; a run that wrote it writes it back first (D2H).
+//   streamed   in host memory; a run of consecutive steps that use the piece pulls in only the part of its read
+//              union that was host-valid before the run (written back by an earlier run, or read before the run's
+//              first write) and allocates the rest on the device at the run's first step with no H2D — growing
+//              KV and ShortConv state are produced during the run, so no host copy of them can exist at its start.
+//              The run releases every interval it mapped; a run that wrote the piece writes it back first (D2H).
 //   lent       on the card from its first use to its last, no PCIe: lent from the pool between layers.
 //   host_read  never on the card; each use reads its bytes in place over PCIe.
 // A streamed piece used again later is released and pulled again (`hold_between_uses` 0) or held (1): the walk
@@ -196,8 +199,12 @@ struct FlatResourcePlan {
   flyx_resource_plan* mutable_c_plan() { return &header; }
 };
 
+// When walk_plan is given, its placements ride along: Keep::resident becomes flyx_res_object::resident (the backend
+// pins those ranges at load) and its pull_ahead becomes the plan header's (the executor sizes its event ring from
+// it). Without it, resident is 0 everywhere and pull_ahead is 0 (the runtime's legacy default of 1).
 FlatResourcePlan flatten_resource_plan(const interfaces::ResourceManifest& manifest, const WalkResult& walk_result,
                                        const interfaces::ManifestRequest& req, uint64_t max_workspace_bytes = 0,
-                                       const std::unordered_map<uint64_t, uint64_t>* max_object_bytes = nullptr);
+                                       const std::unordered_map<uint64_t, uint64_t>* max_object_bytes = nullptr,
+                                       const WalkPlan* walk_plan = nullptr);
 
 }  // namespace flyx::plan

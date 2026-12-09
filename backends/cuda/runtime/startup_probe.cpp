@@ -38,6 +38,7 @@
 #include "backends/cuda/runtime/offload/offload_runtime.h"
 #include "backends/cuda/runtime/probe_routes.h"
 #include "backends/cuda/runtime/startup_clock.h"
+#include "backends/cuda/variants/gdn_tuning.h"
 #include "flyx/gemm_tables.inc"
 
 namespace flyx::cuda {
@@ -469,6 +470,14 @@ int backend_abilities(flyx_bmodel* m, flyx_backend_abilities* out) try {
 
 namespace {
 
+// The fused GDN round's row limit on this device for this model: the kernel's own row cap
+// (kGdnRoundRows in backends/cuda/kernels/gdn.cu) bounded by the GPU's measured tuning crossover.
+constexpr int kGdnRoundKernelRows = 8;
+
+int gdn_round_max_rows_for(const flyx_bmodel* m) {
+  return sm90_or_newer() ? std::min(kGdnRoundKernelRows, gdn_tuning(m->opt.kernels.tuning).round_max_rows) : 0;
+}
+
 void report_stage_ranges(flyx_bmodel* m, flyx_startup_switch_info* out) {
   out->attn_decode_max_rows = FLYX_MAX_ROWS;
   out->moe_prefill_min_rows = query_moe_switch_rows(m);
@@ -582,7 +591,9 @@ void report_stage_ranges(flyx_bmodel* m, flyx_startup_switch_info* out) {
       push_range("ple", "cuda_ple", 1, kInf);
     }
   }
-  if (!has_gdn) out->gdn_round_max_rows = sm90_or_newer() ? 3 : 0;
+  // The ABI's legacy switch field also describes the device on models with no GDN layers (whose
+  // stage ranges above are restricted to the kernels the opened model can use): the tuning limit.
+  if (!has_gdn) out->gdn_round_max_rows = gdn_round_max_rows_for(m);
 }
 
 }  // namespace
@@ -591,9 +602,6 @@ int startup_query_switches(flyx_bmodel* m, flyx_startup_switch_info* out) {
   if (!m || !out) return fail("startup_query_switches: null argument");
   *out = {};
   report_stage_ranges(m, out);
-  // The ABI's legacy switch field also describes the device on models with no GDN layers. Stage ranges above
-  // are restricted to the kernels that the opened model can use.
-  if (m->states.gdn.empty()) out->gdn_round_max_rows = sm90_or_newer() ? 8 : 0;
   int dev = 0;
   cudaDeviceProp prop{};
   if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
@@ -1099,7 +1107,7 @@ int startup_measure_clocked_stages(flyx_bmodel* m, const flyx_startup_stage_req*
       res_state.res_n = std::clamp(req->residual_bank_depth, 0, m->need.max_bank);
       res_state.loop_n = std::max(0, req->loop_bank_depth);
       if (use_batch_block && s2_opt.has_value()) {
-        const int gdn_max = sm90_or_newer() ? 3 : 0;
+        const int gdn_max = gdn_round_max_rows_for(m);
         const bool gdn_single_seq_non_round =
             std::holds_alternative<GdnBlock>(blk) && gdn_max > 0 && R == gdn_max + 1;
         const bool gdn_non_round =

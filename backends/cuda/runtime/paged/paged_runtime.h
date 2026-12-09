@@ -8,6 +8,8 @@
 #include "backends/cuda/runtime/paged/step_executor.h"
 #include "flyx/backend_abi.h"
 
+#include <cuda_runtime.h>
+
 #include <cstdint>
 #include <limits>
 #include <unordered_map>
@@ -29,8 +31,17 @@ class PagedRuntime {
 
   // Load or update the resource object table and step lists from ABI 100 flat structs.
   // Existing objects keep their fixed VA ranges; oversize objects or workspace throw std::out_of_range.
-  // Refuses to replace lists while StepExecutor::in_pass() is true.
+  // Refuses to replace lists while StepExecutor::in_pass() is true. Resident pins are acquired (and size deltas
+  // grown) before the lists commit, so a pin failure leaves the previous plan live (M-7); dropped pins and shrink
+  // deltas are retired right after the commit.
   void load_plan(const flyx_resource_plan* plan);
+
+  // Resident contents are the class wiring's to load (this runtime only maps/pins). After a successful load_plan
+  // these expose where a pin lives and how large it is, and load_resident_contents fills it from a host buffer.
+  bool is_resident_object(int tid) const;
+  size_t resident_bytes_for_object(int tid) const;  // pinned bytes for tid (0 when not resident)
+  const uint8_t* resident_device_ptr(int tid) const;  // fixed VA of the pin (nullptr when not resident)
+  void load_resident_contents(int tid, const uint8_t* host_src, size_t bytes, cudaStream_t stream);
 
   // Reserve (or verify) the single fixed-VA step workspace object of at least `va_bytes`.
   int ensure_workspace_va(size_t va_bytes);
@@ -47,6 +58,9 @@ class PagedRuntime {
   void set_active_classes_mask(uint32_t mask) { active_classes_mask_ = mask; }
 
   bool has_plan() const { return has_plan_; }
+  int plan_pull_ahead() const { return pull_ahead_; }
+  // Whole-object ranges (object, 0, logical bytes) pinned as resident at load_plan; the executor never releases them.
+  const std::vector<StepPiece>& resident_pieces() const { return resident_holds_; }
   int workspace_object() const { return workspace_id_; }
   size_t workspace_va_bytes() const { return workspace_va_bytes_; }
   uint64_t plan_peak_bytes() const { return peak_bytes_; }
@@ -63,6 +77,8 @@ class PagedRuntime {
 
  private:
   void probe_vmm_cost();
+  // Release every held resident range, newest first (best effort, never throws).
+  void retire_resident_holds() noexcept;
 
   PagePool dev_pool_;
   PagePool host_pool_;
@@ -78,6 +94,8 @@ class PagedRuntime {
   int workspace_id_ = -1;
   size_t workspace_va_bytes_ = 0;
   bool has_plan_ = false;
+  int pull_ahead_ = 1;
+  std::vector<StepPiece> resident_holds_;
   uint64_t peak_bytes_ = 0;
   int plan_rows_ = 0;
   int plan_sub_rows_ = 0;

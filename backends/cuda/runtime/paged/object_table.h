@@ -56,8 +56,14 @@ struct ObjectDesc {
   int slices = 1;
   bool persistent = false;
   uint8_t* external_host = nullptr;
+  size_t external_host_bytes = 0;  // required when external_host is set: the bound buffer's exact length
   bool has_host_copy = false;
 };
+
+// How an object's device pages are mapped: either as one whole prefix (map_device, e.g. the step workspace) or as
+// refcounted byte intervals (acquire/release_device_range, e.g. pieces). The two modes must never be mixed on one
+// object: map_device computes its prefix length from the mapped granule count, which is meaningless for intervals.
+enum class DeviceMapMode : uint8_t { none = 0, whole_prefix = 1, interval = 2 };
 
 struct ObjectRecord {
   bool active = false;
@@ -77,6 +83,7 @@ struct ObjectRecord {
 
   uintptr_t device_va = 0;
   size_t mapped_bytes = 0;
+  DeviceMapMode map_mode = DeviceMapMode::none;  // whole_prefix, interval, or none (nothing mapped)
   // Indexed by granule slot [0, va_bytes / granule): 0 = unmapped, non-zero = lent 1-granule handle.
   std::vector<uint64_t> device_granules;
   std::vector<uint32_t> device_refs;
@@ -85,6 +92,7 @@ struct ObjectRecord {
   size_t host_mapped_bytes = 0;
   std::vector<uint64_t> host_granules;
   uint8_t* external_host = nullptr;
+  size_t external_host_bytes = 0;  // length of the bound external buffer (0 when none bound); ranges past it are refused
 
   // Sorted, disjoint, merged [begin, end) byte intervals valid in host memory / dirty on device.
   std::vector<std::pair<size_t, size_t>> host_valid;
@@ -111,8 +119,10 @@ class ObjectTable {
   // Reserve a fixed VA range for one object. Returns its object id.
   int add_object(const ObjectDesc& desc);
 
-  // Attach an external pinned host buffer (e.g. WeightPages::host_data()).
-  // Throws if has_copy is true and host_ptr is null.
+  // Attach an external pinned host buffer (e.g. WeightPages::host_data()). valid_bytes is the buffer's exact
+  // length and is required whenever host_ptr is non-null: host ranges past it are refused (they would write past
+  // the caller's pinned allocation), so there is no "assume it spans the VA" default. Passing a null host_ptr
+  // (with has_copy=false) unbinds. Throws if has_copy is true and host_ptr is null.
   void bind_external_host(int id, uint8_t* host_ptr, bool has_copy, size_t valid_bytes = 0);
 
   // Update logical byte size (must fit within reserved va_bytes).
@@ -128,18 +138,22 @@ class ObjectTable {
   // Clears host_valid unless external_host is bound.
   void release_host_backing(int id, VmmStats* stats = nullptr);
 
-  // Interval-granular device mapping with per-granule refcounts (for pieces / slices).
+  // Interval-granular device mapping with per-granule refcounts (for pieces / slices). Puts the object in interval
+  // mode: map_device on the same object throws while it is in that mode. Fully releasing every range returns the
+  // object to mode none, where either mode may start again.
   // Precondition: no GPU stream is accessing granules being unmapped.
   void acquire_device_range(int id, size_t offset, size_t bytes, VmmStats* stats = nullptr);
   void release_device_range(int id, size_t offset, size_t bytes, VmmStats* stats = nullptr);
 
-  // Delta-map prefix [0, round_up(target_bytes)) for prefix-only objects (e.g. step workspace).
+  // Delta-map prefix [0, round_up(target_bytes)) for prefix-only objects (e.g. step workspace). Puts the object in
+  // whole-prefix mode: interval acquires on the same object throw while it is in that mode.
   // No-op (0 driver calls) when round_up(target_bytes) == mapped_bytes.
   // Shrink unmaps strictly [target, old) and NEVER discards retained [0, target).
   // Precondition: no GPU stream is accessing the tail being unmapped on shrink.
   void map_device(int id, size_t target_bytes, VmmStats* stats = nullptr);
 
-  // Unmap all mapped device granules for `id` and return them to device_pool_. Never touches host_pool_.
+  // Force-unmap every mapped device granule for `id` (either mode) and return them to device_pool_, clearing all
+  // refcounts. This is the teardown path; per-piece releases stay with release_device_range. Never touches host_pool_.
   // Precondition: no GPU stream is accessing `id`.
   void unmap_device(int id, VmmStats* stats = nullptr);
 
@@ -164,6 +178,9 @@ class ObjectTable {
 
  private:
   void register_audit_for(int id);
+  // Unmap mapped runs within granule range [first_g, end_g), returning each run's pool handles right after its unmap
+  // (so a throwing unmap cannot strand handles), and zeroing their slots/refcounts. Updates mapped_bytes per run.
+  void force_unmap_granule_range(ObjectRecord& rec, size_t first_g, size_t end_g, VmmStats* stats);
 
   PagePool& device_pool_;
   PagePool& host_pool_;

@@ -3,10 +3,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
 
+#include "backends/cuda/variants/gdn_tuning.h"
 #include "core/exec/engine.h"
 #include "core/exec/startup_measurement.h"
 #include "flyx/backend_abi.h"
@@ -22,6 +24,20 @@ int find_first_block_of_kind(const interfaces::Model& model, flyx_block_kind kin
     if (d.blocks[i].kind == kind) return i;
   }
   return -1;
+}
+
+// The tuning SKU the backend resolves for this device (gemm_tuning_for in
+// backends/cuda/kernels/gemm.cu): the table naming the device, else its architecture's table.
+int tuning_sku_for(const flyx_device_info& di) {
+  namespace t = flyx::cuda::tables;
+  int sku = -1;
+  for (int s = 0; s < t::kSkuCount; ++s)
+    for (int d = 0; d < t::kSkus[s].n_devices; ++d)
+      if (std::strcmp(t::kSkus[s].devices[d], di.name) == 0) sku = s;
+  const int cc = di.sm_major * 10 + di.sm_minor;
+  for (int i = 0; sku < 0 && i < t::kArchTableCount; ++i)
+    if (t::kArchTables[i].cc == cc) sku = t::kArchTables[i].sku;
+  return sku;
 }
 
 }  // namespace
@@ -51,9 +67,13 @@ int main(int argc, char** argv) {
     check(api->startup_query_switches(bm, &sw) == 0, "startup_query_switches ok");
     flyx_device_info di{};
     if (api->probe) api->probe(&di);
-    const int expected_gdn_round_max = (di.sm_major >= 9) ? 3 : 0;
+    // The backend's own limit for this device: its GDN tuning crossover bounded by the kernel cap
+    // (kGdnRoundRows in backends/cuda/kernels/gdn.cu), on SM90+ only.
+    const int expected_gdn_round_max =
+        di.sm_major >= 9 ? std::min(8, flyx::cuda::gdn_tuning(tuning_sku_for(di)).round_max_rows) : 0;
     check(sw.gdn_round_max_rows == expected_gdn_round_max && sw.attn_decode_max_rows == FLYX_MAX_ROWS,
-          "switch thresholds match backend kernel limits (gdn_round<=3 on SM90+, attn_decode<=FLYX_MAX_ROWS)");
+          "switch thresholds match backend kernel limits (gdn_round at the device tuning limit on "
+          "SM90+, attn_decode<=FLYX_MAX_ROWS)");
     check(sw.gpu_l2_cache_bytes > 0, "startup_query_switches reports real GPU L2 cache size");
 
     flyx_startup_point_result ev{};

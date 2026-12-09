@@ -1451,7 +1451,10 @@ int prefill_workspace_budget(flyx_bmodel* m, int32_t rows, int32_t order, flyx_p
     sub = explicit_layer_major_sub_rows(m);
     if (sub <= 0 || rows <= sub || rows > layer_major_group_limit(m))
       return fail("prefill_workspace: unsupported layer_by_layer width");
-  } else if (order != FLYX_PROGRAM_ORDER_PASS_BY_PASS || rows <= 0 || rows > m->prefill_launch_rows) {
+  } else if (order != FLYX_PROGRAM_ORDER_PASS_BY_PASS || rows <= 0 ||
+             rows > std::min(m->prefill_launch_rows, kMaxPrefillRows)) {
+    // The pass-by-pass limit lower() enforces (also abilities' prefill_launch_rows), so a
+    // successful quote implies lower() accepts the width.
     return fail("prefill_workspace: unsupported order or pass width");
   }
   *out = {workspace_bytes(m, rows, sub), workspace_budget(m)};
@@ -3224,6 +3227,15 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       s->mtp_window = KvRef{s->alloc<uint8_t>(bytes), s->alloc<uint8_t>(bytes),
                             k.fp8 ? s->alloc<float>(w) : nullptr, k.fp8 ? s->alloc<float>(w) : nullptr};
       s->P_window = s->alloc<DevParams>(1);
+    }
+    if (std::getenv("FLYX_PRINT_KV_RING") && k.window > 0) {  // TEMP-VERIFY (Part B sink/ring_pad check)
+      const int eff_ring = b.pageable ? b.page_ring : b.ring;
+      const int eff_sink = b.pageable ? b.device_positions : b.sink;
+      const int eff_pad = b.pageable ? b.page_ring_base - b.device_positions : (b.qsa_host() ? b.qsa.slots * b.qsa.group : 0);
+      std::fprintf(stderr,
+                   "KV_RING backend kv=%d window=%d sink=%d ring=%d ring_pad=%d pageable=%d qsa=%d cap=%d rows_cap=%d wide_rows=%d positions=%d\n",
+                   int(s->kv.size()), k.window, eff_sink, eff_ring, eff_pad, int(b.pageable), int(b.qsa_host()), s->cap,
+                   s->rows_cap, m->wide_rows, positions);
     }
     s->kv.push_back(b);
   }

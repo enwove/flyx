@@ -236,19 +236,12 @@ void bind_expert_mat(ExpertMat& mat, uint8_t* base, size_t data_off, size_t scal
   if (has_rs && mat.rs) mat.rs = reinterpret_cast<float*>(base + rs_off);
 }
 
-// Helper for checking whether an object is pinned resident in PagedRuntime.
-// Replaced by rt.is_resident_object(tid) once pmzzs/paged-runtime-fixes is merged.
 bool is_object_resident(const PagedRuntime& rt, int tid) {
-  (void)rt;
-  (void)tid;
-  return false;
+  return rt.is_resident_object(tid);
 }
 
 void copy_resident_object(PagedRuntime& rt, int tid, const uint8_t* host_src, size_t bytes, cudaStream_t stream) {
-  const auto& rec = rt.objects().get(tid);
-  if (bytes > rec.mapped_bytes)
-    throw std::out_of_range("paged bind_weights: resident object " + rec.name + " mapped bytes < host bytes");
-  CK(cudaMemcpyAsync(rec.device_ptr(), host_src, bytes, cudaMemcpyHostToDevice, stream));
+  rt.load_resident_contents(tid, host_src, bytes, stream);
 }
 
 }  // namespace

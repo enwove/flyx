@@ -50,6 +50,7 @@
 #include "core/plan/plans.h"
 #include "core/render/chat.h"
 #include "core/session/store.h"
+#include "flyx/backend_abi.h"
 #include "models/inkling2/inkling2.h"
 #include "nlohmann/json.hpp"
 #include "tests/common/check.h"
@@ -6427,11 +6428,12 @@ int main(int argc, char** argv) {
         }
       }
 
-      // ---- 7. Numerics Contract Class K: prefill pass width invariance (256..max_prefill_rows) ----
-      // Prefill borrows and wide passes scale up to the backend's reported max_prefill_rows (16,384 on CUDA).
+      // ---- 7. Numerics Contract Class K: prefill pass width invariance (256..prefill_launch_rows) ----
+      // Prefill borrows and wide passes scale up to the opened model's reported prefill launch limit
+      // (flyx_backend_abilities::prefill_launch_rows, the widest pass-by-pass pass lower() takes).
       // First verify 256..4096 on a 4300-token prompt (tail 204 > 16) across BF16, mixed-quant F16 KV, and FP8 KV;
-      // then verify wide passes up to max_prefill_rows on a (max_prefill_rows + 204)-token prompt against w=256.
-      std::printf("Inkling-2 Class K: prefill width invariance (256..max_prefill_rows)\n");
+      // then verify wide passes up to that limit on a (limit + 204)-token prompt against w=256.
+      std::printf("Inkling-2 Class K: prefill width invariance (256..prefill_launch_rows)\n");
       {
         std::vector<int32_t> k_prompt(4300);
         for (size_t i = 0; i < k_prompt.size(); ++i)
@@ -6458,7 +6460,13 @@ int main(int argc, char** argv) {
           for (const int w : kWidths) {
             auto eng = load_engine(tc.path, "cuda",
                                    {.max_ctx = 5120, .prefill_chunk = w, .kv = tc.kv, .kv_method = "exact"});
-            if (!reported_max_rows) reported_max_rows = eng->device().max_prefill_rows;
+            if (!reported_max_rows) {
+              flyx_backend_abilities abilities{};
+              check(flyx_backend_query_abilities(eng->api(), eng->bmodel(), &abilities) == 0 &&
+                        abilities.prefill_launch_rows > 0,
+                    "Class K: the backend reports the model's prefill launch limit");
+              reported_max_rows = abilities.prefill_launch_rows;
+            }
             check(eng->prefill_chunk() == w,
                   std::string("Class K ") + tc.tag + " w=" + std::to_string(w) + ": prefill_chunk honored");
 
@@ -6514,17 +6522,18 @@ int main(int argc, char** argv) {
           }
         }
 
-        // Wide Class K sweep up to backend-reported max_prefill_rows (16,384 on CUDA).
-        check(reported_max_rows >= 16384,
-              "CUDA reports max_prefill_rows >= 16384 (got " + std::to_string(reported_max_rows) + ")");
+        // Wide Class K sweep up to the backend-reported prefill launch limit.
+        check(reported_max_rows > 4096,
+              "CUDA reports a prefill launch limit past the narrow sweep (got " +
+                  std::to_string(reported_max_rows) + ")");
         if (reported_max_rows > 4096) {
           const int max_w = reported_max_rows;
           const int wide_ctx = max_w + 512;
           std::vector<int32_t> long_prompt(size_t(max_w + 204));
           for (size_t i = 0; i < long_prompt.size(); ++i)
             long_prompt[i] = int32_t(10 + (i * 37 + (i / 17) * 13) % 240);
-          std::vector<int> wide_widths{256, 8192, 16384};
-          if (max_w >= 32768) wide_widths.push_back(32768);
+          std::vector<int> wide_widths{256};
+          if (max_w >= 8192) wide_widths.push_back(8192);
           if (wide_widths.back() != max_w) wide_widths.push_back(max_w);
 
           for (const auto& tc : cases) {
@@ -6584,11 +6593,11 @@ int main(int argc, char** argv) {
                     "Class K wide mixed f16 DSpark w=" + std::to_string(max_w) + ": prefill_chunk honored");
               check(same_tokens(fresh_gen(*eng_ds, long_prompt, 16, false), ref_tokens),
                     "Class K wide mixed f16 Gate 4: DSpark w=" + std::to_string(max_w) + " == plain w=256");
-              // Exceeding max_prefill_rows must be rejected by lower().
+              // Exceeding the prefill launch limit must be rejected by lower().
               flyx_plan* bad = nullptr;
               check(flyx::plan::lower_prefill(eng_ds->api(), eng_ds->bmodel(), eng_ds->model(), max_w + 1, &bad) != 0 &&
                         bad == nullptr,
-                    "lower_prefill(max_prefill_rows + 1) rejected");
+                    "lower_prefill(prefill_launch_rows + 1) rejected");
 
               // Temporary wide prefill plan lowered while a narrow session is live: allocates plan-owned
               // borrow buffers without disturbing base workspace, runs on the narrow session (including SWA ring

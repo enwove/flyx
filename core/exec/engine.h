@@ -35,7 +35,7 @@
 #include "core/plan/prefill_borrow.h"
 #include "core/plan/request_plan.h"
 #include "core/plan/residency.h"
-#include "core/plan/resource_plan_file.h"
+#include "core/plan/hand_plan.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/speed_table.h"
 #include "core/os/os.h"
@@ -241,9 +241,10 @@ struct EngineOptions {
   // choose_residency, admission/refusal, opened-placement verification, PlanPrices build/lookup, units, P7 moves).
   // Empty (default OFF, zero overhead).
   std::string plan_trace_path;
-  // Hand-written JSON resource plan file (--resource-plan FILE): specifies shape, per-layer dense and expert-group
-  // residency, and pull-ahead depth. Empty: default floor placement.
-  std::string resource_plan_path;
+  // Hand-written JSON plan file (--resource-plan-file FILE, tools/plans/README.md): the shape, per-object
+  // placement and pull-ahead the resource walk runs. Empty: floor_plan(). A file that does not fit, or whose
+  // shape a request does not run, is refused (see publish_load_resource_manifest).
+  std::string resource_plan_file;
 };
 
 // Fills the options the caller left unset from the environment: FLYX_BACKEND,
@@ -458,7 +459,9 @@ class Engine {
   // The load's own pass size, of which wider passes join whole ones (prefill_end): where a prompt's passes end in a
   // pass of a round's rows or fewer (a round's bits, numerics.md: K) goes by it, whatever width the passes join to.
   int prefill_base() const { return unmerged_chunk_ ? unmerged_chunk_ : prefill_chunk_; }
-  // Maximum rows per prefill pass reported by the backend (flyx_device_info::max_prefill_rows; 0 = unlimited).
+  // The device's launch-grid ceiling (flyx_device_info::max_prefill_rows; 0 = unlimited), used only to
+  // bound automatic pass sizing. User-requested widths are validated against the opened model's
+  // abilities instead (plan::user_prefill_width_refused).
   int backend_max_prefill_rows() const {
     return device_.max_prefill_rows > 0 ? device_.max_prefill_rows : INT32_MAX;
   }
@@ -476,9 +479,14 @@ class Engine {
   int active_prefill_chunk(const Session& s) const;
   int active_prefill_end(const Session& s, int pos, int tokens, int next_cut) const;
   // ABI 100: publish the model's resource object table at load and step lists before each prefill pass.
-  // Returns false with *err if a user-supplied --resource-plan file fails parsing, manifest validation, or fit check.
+  // Returns false with *err if a user-supplied --resource-plan-file fails parsing, manifest validation, or fit check.
   bool publish_load_resource_manifest(std::string* err = nullptr);
-  void publish_prefill_resource_plan(const Session& s, int rows, const plan::OffloadPlan* planned);
+  // Publishes one prefill pass's step lists.  Fatal (F-12): false with *err when the hand plan is refused for
+  // this shape, the walk is invalid, or set_resource_plan rejects it — the caller must fail the request with
+  // that reason rather than run on stale lists.  True when nothing was published because no backend hook or
+  // manifest applies (the pass runs as it always did).
+  bool publish_prefill_resource_plan(const Session& s, int rows, const plan::OffloadPlan* planned,
+                                     std::string* err = nullptr);
   bool publish_prefill_resource_plan_for_shape(int width, interfaces::PrefillOrder order, int sub_rows,
                                                std::span<const LayerShape> layers, std::string* err = nullptr);
   bool publish_decode_resource_plan(std::span<const LayerShape> layers, std::string* err = nullptr);
@@ -1530,7 +1538,7 @@ class Engine {
   std::atomic<bool> host_keep_measured_{false};
   // Backend-measured per-granule VMM costs reported by ABI 100 set_resource_plan (F-08), plus last error (F-12).
   std::optional<plan::VmmCostModel> resource_vmm_cost_;
-  std::optional<plan::ResourcePlanFile> resource_plan_file_;
+  std::optional<plan::HandPlan> hand_plan_;
   std::string resource_plan_error_;
   std::vector<LayerShape> default_resource_layers_;
   int active_resource_phase_ = -1;

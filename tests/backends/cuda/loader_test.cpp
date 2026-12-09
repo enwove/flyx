@@ -294,21 +294,22 @@ void oom_paths() {
   // Test a device that reports a 16,384-row launch limit, including shared and temporary plans.
   {
     const int launch_rows = m.prefill_launch_rows;
-    m.prefill_launch_rows = 16384;
+    const int configured_launch_rows = 16384;
+    m.prefill_launch_rows = configured_launch_rows;
     flyx_program at_cap = prefill;
-    at_cap.max_rows = 16384;
+    at_cap.max_rows = configured_launch_rows;
     at_cap.temporary = 1;
     flyx_plan* p = nullptr;
     require(lower(&m, &at_cap, &p) == 0 && p, "a temporary plan of 16,384 rows lowers");
     plan_free(p);
     flyx_program over = prefill;
-    over.max_rows = 16385;
+    over.max_rows = configured_launch_rows + 1;
     for (const int temporary : {0, 1}) {
       over.temporary = temporary;
       p = nullptr;
       const int rc = lower(&m, &over, &p);
       if (p) plan_free(p);
-      require(rc != 0 && !p && g_error.find("16384 rows") != std::string::npos,
+      require(rc != 0 && !p && g_error.find(std::to_string(configured_launch_rows) + " at most") != std::string::npos,
               "a prefill pass above the configured launch limit refuses and names the limit");
     }
     m.prefill_launch_rows = launch_rows;
@@ -952,8 +953,19 @@ void mapped_plane_alignment() {
       for (size_t l = 0; l < layers.size(); ++l)
         for (int bi : layers[l])
           if (std::holds_alternative<MoeBlock>(m->blocks[size_t(bi)])) want[l] = 6;
-      require(api->set_expert_residency_layers(m, want.data(), uint32_t(want.size()), &cost) == 0 && cost.pages > 0,
-              "per-layer grow 3 -> 6");
+      flyx_residency_abilities rab{};
+      require(api->residency_abilities && api->residency_abilities(m, &rab) == 0, "query residency abilities");
+      if (!rab.can_move_at_runtime[FLYX_WEIGHT_ROUTED_EXPERT]) {
+        // No layer placement rode this open, so the backing is not movable per layer: the entry
+        // answers 2 ("this load can never make it") and nothing moves. Per-layer moves on a
+        // placed open are covered by whole-layer-moves.
+        require(api->set_expert_residency_layers(m, want.data(), uint32_t(want.size()), &cost) == 2,
+                "per-layer moves refused without an open-time layer placement");
+        check_prefix(expect_r3, "a refused per-layer grow moved nothing");
+      } else {
+        require(api->set_expert_residency_layers(m, want.data(), uint32_t(want.size()), &cost) == 0 &&
+                    cost.pages > 0,
+                "per-layer grow 3 -> 6");
       check_prefix(expect_r6, "per-layer 6 keeps slots 0..5 resident across every plane");
       require(api->set_expert_residency_layers(m, want.data(), uint32_t(want.size()), &cost) == 0 && cost.pages == 0,
               "the same per-layer counts again move no page");
@@ -969,6 +981,7 @@ void mapped_plane_alignment() {
               "a count past the layer's experts is refused");
       require(api->set_expert_residency_layers(m, nullptr, 0, &cost) == 0, "no counts asks only");
       check_prefix(expect_r3, "a refused count moved nothing");
+      }
     }
     api->close(m);
   }
@@ -4531,29 +4544,38 @@ void backend_abilities_report() {
   const auto* api = flyx_backend_get_api();
   flyx_backend_api old_api = *api;
   old_api.struct_size = offsetof(flyx_backend_api, backend_abilities);
-  require(flyx_backend_abi_compatible(&old_api) && !flyx_backend_has_abilities(&old_api) &&
+  require(!flyx_backend_abi_compatible(&old_api) && !flyx_backend_has_abilities(&old_api) &&
               !flyx_backend_has_prefill_workspace_budget(&old_api),
-          "older ABI 90 tables have no abilities or workspace extension");
+          "a truncated table is refused whole and reports no abilities or workspace extension");
   require(flyx_backend_has_abilities(api) && flyx_backend_has_prefill_workspace_budget(api), "CUDA provides both queries");
   flyx_bmodel model;
   model.hidden = 32;
   model.vocab = 64;
   model.max_ctx = 32768 + FLYX_MAX_ROWS;
   flyx_backend_abilities abilities{};
+  // The widest pass-by-pass pass this synthetic model fits is its context bound capped by the
+  // backend's reported launch limit (its workspace is a few megabytes against the whole budget).
   require(flyx_backend_query_abilities(api, &model, &abilities) == 0 &&
               abilities.orders == (1u << FLYX_PROGRAM_ORDER_PASS_BY_PASS) &&
-              abilities.max_pass_by_pass_rows == 32768 && abilities.n_graph_widths == 0,
-          "workspace can reach the context bound and no graph width is invented");
+              abilities.max_pass_by_pass_rows ==
+                  std::min(model.max_ctx - FLYX_MAX_ROWS, abilities.prefill_launch_rows) &&
+              abilities.n_graph_widths == 0,
+          "workspace can reach the context bound (capped by the launch limit) and no graph width is invented");
   flyx_prefill_workspace room{};
-  require(api->prefill_workspace_budget(&model, 32768, FLYX_PROGRAM_ORDER_PASS_BY_PASS, &room) == 0 &&
+  require(api->prefill_workspace_budget(&model, abilities.prefill_launch_rows, FLYX_PROGRAM_ORDER_PASS_BY_PASS,
+                                        &room) == 0 &&
               room.workspace_bytes <= room.workspace_budget_bytes &&
               api->prefill_workspace_budget(&model, abilities.prefill_launch_rows + 1,
-                                     FLYX_PROGRAM_ORDER_PASS_BY_PASS, &room) != 0,
-          "workspace query permits a 32768-row pass and refuses a physically unsupported width");
+                                            FLYX_PROGRAM_ORDER_PASS_BY_PASS, &room) != 0 &&
+              (model.prefill_launch_rows <= abilities.prefill_launch_rows ||
+               api->prefill_workspace_budget(&model, model.prefill_launch_rows,
+                                             FLYX_PROGRAM_ORDER_PASS_BY_PASS, &room) != 0),
+          "workspace query permits a launch-limit pass and refuses a width past the limit lower() enforces");
   model.max_ctx = 4096 + FLYX_MAX_ROWS;
   flyx_backend_abilities shorter{};
   require(flyx_backend_query_abilities(api, &model, &shorter) == 0 &&
-              shorter.max_pass_by_pass_rows == 4096 &&
+              shorter.max_pass_by_pass_rows ==
+                  std::min(model.max_ctx - FLYX_MAX_ROWS, shorter.prefill_launch_rows) &&
               shorter.n_prefill_widths == abilities.n_prefill_widths &&
               std::equal(shorter.prefill_widths, shorter.prefill_widths + shorter.n_prefill_widths,
                          abilities.prefill_widths),
@@ -4627,21 +4649,26 @@ void prefill_32768(const char* path, int gpu_layers) {
               !abilities.dense_layer.can_move_at_runtime && !abilities.embed.can_move_at_runtime &&
               !abilities.head.can_move_at_runtime && !abilities.routed_expert.nonresident_paths &&
               !abilities.routed_expert.can_move_at_runtime && !abilities.per_layer_expert_counts &&
-              abilities.orders == (1u << FLYX_PROGRAM_ORDER_PASS_BY_PASS) &&
-              !abilities.layer_by_layer_sub_pass_rows && abilities.n_graph_widths == 1 &&
+              abilities.orders == ((1u << FLYX_PROGRAM_ORDER_PASS_BY_PASS) |
+                                   (1u << FLYX_PROGRAM_ORDER_LAYER_BY_LAYER)) &&
+              abilities.layer_by_layer_sub_pass_rows > 0 && abilities.n_graph_widths == 1 &&
               abilities.graph_widths[0] == 1,
-          "streamed dense GDN model has only pass-by-pass order and load-time layer placement");
+          "streamed dense GDN model reports both prefill orders, load-time layer placement, and no runtime moves");
   std::printf("gpu_layers=%d grid_rows=%d workspace_rows=%d streamed split graph widths: 1\n",
               gpu_layers, abilities.prefill_launch_rows, abilities.max_pass_by_pass_rows);
-  require(abilities.max_pass_by_pass_rows >= rows, "reported workspace fits 32768 rows");
+  // A 32768-row pass runs layer-by-layer below (its sub-passes at the launch limit); pass-by-pass
+  // the backend reports only up to its launch limit, and the measurement ladder reaches it.
+  require(abilities.max_pass_by_pass_rows > 0 && abilities.max_pass_by_pass_rows <= abilities.prefill_launch_rows,
+          "reported pass-by-pass workspace is bounded by the launch limit");
   require(abilities.n_prefill_widths > 0 &&
-              abilities.prefill_widths[abilities.n_prefill_widths - 1] == abilities.prefill_launch_rows &&
-              std::binary_search(abilities.prefill_widths, abilities.prefill_widths + abilities.n_prefill_widths, rows),
-          "the stable measurement ladder includes 32768 and reaches the launch limit");
+              abilities.prefill_widths[abilities.n_prefill_widths - 1] == abilities.prefill_launch_rows,
+          "the stable measurement ladder reaches the launch limit");
   flyx_prefill_workspace workspace{};
-  checked(api->prefill_workspace_budget(m.get(), rows, FLYX_PROGRAM_ORDER_PASS_BY_PASS, &workspace), "query wide workspace");
+  checked(api->prefill_workspace_budget(m.get(), abilities.prefill_launch_rows, FLYX_PROGRAM_ORDER_PASS_BY_PASS,
+                                        &workspace),
+          "query launch-limit workspace");
   require(workspace.workspace_bytes <= workspace.workspace_budget_bytes, "wide workspace fits the byte ledger");
-  std::printf("rows=%d workspace_bytes=%llu workspace_budget_bytes=%llu\n", rows,
+  std::printf("rows=%d workspace_bytes=%llu workspace_budget_bytes=%llu\n", abilities.prefill_launch_rows,
               (unsigned long long)workspace.workspace_bytes, (unsigned long long)workspace.workspace_budget_bytes);
 
   flyx_startup_switch_info switches{};
@@ -4660,9 +4687,10 @@ void prefill_32768(const char* path, int gpu_layers) {
   std::vector<int32_t> prompt(rows);
   for (int i = 0; i < rows; ++i) prompt[size_t(i)] = 100 + i % 89;
   const auto nodes = model->prefill_program();
-  auto run = [&](int chunk) {
+  auto run = [&](int chunk, int32_t order, int32_t sub_rows) {
     flyx_program program{FLYX_PHASE_PREFILL, 0, chunk, int32_t(nodes.size()), nodes.data()};
-    program.order = FLYX_PROGRAM_ORDER_PASS_BY_PASS;
+    program.order = order;
+    program.sub_rows = sub_rows;
     flyx_plan* plan = nullptr;
     checked(api->lower(m.get(), &program, &plan), "lower wide prefill");
     std::unique_ptr<flyx_plan, decltype(api->plan_free)> pf(plan, api->plan_free);
@@ -4691,14 +4719,18 @@ void prefill_32768(const char* path, int gpu_layers) {
     std::printf("executed %d pass(es) of %d rows; tokens %d %d\n", rows / chunk, chunk, tokens[0], tokens[1]);
     return std::make_pair(std::move(tokens), std::move(logits));
   };
-  const auto split = run(rows / 2);
-  const auto single = run(rows);
+  const auto split = run(rows / 2, FLYX_PROGRAM_ORDER_PASS_BY_PASS, 0);
+  // The 32768-row pass this subtest exists for: explicit layer-by-layer, sub-passes at a
+  // backend-reported width (a slice of the launch limit, keeping both sides of every cut
+  // on the prefill kernels).
+  const int sub_rows = std::min(abilities.prefill_launch_rows, rows / 8);
+  const auto single = run(rows, FLYX_PROGRAM_ORDER_LAYER_BY_LAYER, sub_rows);
   checked(flyx_backend_query_abilities(api, m.get(), &abilities), "query captured split graph widths");
   require(abilities.n_captured_graph_widths == 1 && abilities.captured_graph_widths[0] == 1,
           "streamed decode captured its split round graph");
   require(split.first == single.first &&
               std::memcmp(split.second.data(), single.second.data(), split.second.size() * sizeof(float)) == 0,
-          "32768-row prefill and two 16384-row passes produce bit-identical logits and tokens");
+          "32768-row layer-by-layer prefill and two 16384-row pass-by-pass passes produce bit-identical logits and tokens");
   std::printf("bit-identical %zu logits and %zu tokens\n", single.second.size(), single.first.size());
 }
 
