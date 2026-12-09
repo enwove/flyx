@@ -197,22 +197,36 @@ ResourceManifest build_manifest(const Layout& L, const interfaces::ManifestReque
   }
 
   // ---- per visit: K/V, draft, ShortConv state
-  std::vector<int> kv(size_t(V) + 0), kv_draft(size_t(V), -1), conv(size_t(V) + 0);
-  std::vector<uint64_t> kv_row(size_t(V) + 0);
+  // K/V is two objects per visit (K with its scales, V with its scales): the backend's KvRef holds
+  // one pointer per plane (backends/cuda/blocks.h KvBuf: k, v, ks, vs are separate planes indexed by
+  // slot), and each object lays its scale plane after all its position slots ([plane slots][scale
+  // slots]), so the walk's per-step ranges and the kernels' slot indexing name the same bytes. A
+  // position's row is kvd bytes per plane (FP8: 1 B/elem, else binary16) plus, FP8 only, n_kv floats
+  // of scale per plane.
+  struct KvPlanes {
+    int k = -1, v = -1;
+  };
+  std::vector<KvPlanes> kv(size_t(V) + 0);
+  std::vector<int> kv_draft(size_t(V), -1), conv(size_t(V) + 0);
+  std::vector<uint64_t> kv_plane_row(size_t(V) + 0), kv_scale_row(size_t(V) + 0);
   std::vector<int64_t> kv_slots(size_t(V) + 0);
   std::vector<bool> kv_ring(size_t(V), false);  // window layer kept as a ring of slots (backend slot_of: p % slots)
+  // The backend's ring span (window_ring_slots, backends/cuda/runtime/window_ring.h): the window plus
+  // max(FLYX_ROUND_SLOTS*FLYX_MAX_ROWS + wide_rows, rows_cap) in whole 64s, where rows_cap is a fresh
+  // sequence's prefill width (kRingSessionRowsCap above). The manifest mirrors that fallback so the
+  // ring it declares is the ring the kernels' slot_of walks.
   for (int v = 0; v < V; ++v) {
     const VisitShape& s = L.visits[size_t(v)];
     const bool global = s.window == 0;
     const uint64_t kvd = u(s.n_kv) * u(s.head_dim);
+    kv_plane_row[size_t(v)] = kvd * (req.kv_fp8 ? 1 : 2);
+    kv_scale_row[size_t(v)] = req.kv_fp8 ? u(s.n_kv) * kF32 : 0;
     if (global) {
-      kv_row[size_t(v)] = req.kv_fp8 ? 2 * kvd + 2 * u(s.n_kv) * kF32 : 2 * kvd * 2;  // K, V (+ per-head scales)
       kv_slots[size_t(v)] = kv_cap;
     } else {  // a ring: the window plus the backend session rows cap its ring is sized with, in whole 64s
-              // (window_ring_slots in backends/cuda/runtime/window_ring.h, fed by the session rows_cap above —
-              // NOT this request's sub_rows/pass_rows: measured at the 32768 load, backend ring 1280 = round64(1024+256)
-              // while a sub_rows-fed span would claim 9216)
-      kv_row[size_t(v)] = 2 * kvd * 2;
+              // (window_ring_slots, fed by kRingSessionRowsCap — NOT this request's sub_rows/pass_rows:
+              // measured at the 32768 load, backend ring 1280 = round64(1024+256), while a sub_rows-fed
+              // span would claim 9216)
       const int64_t span = std::max<int64_t>(int64_t(kRoundSlots) * kMaxRows + std::max(req.round_rows, kMaxRows),
                                              kRingSessionRowsCap);
       const int64_t ring_slots = (s.window + span + 63) / 64 * 64;
@@ -220,17 +234,25 @@ ResourceManifest build_manifest(const Layout& L, const interfaces::ManifestReque
       kv_ring[size_t(v)] = ring_slots < kv_cap;  // else a slot a position (KvRef::slot_of with ring 0)
     }
     const std::string at = " visit " + std::to_string(v) + " (L" + std::to_string(s.physical_layer) + ")";
-    // A ring visit's step uses at most two slot intervals (its read range can wrap the ring), one per slice.
-    kv[size_t(v)] = add("K/V" + at, ObjectKind::kv_exact, {OwnerKind::visit, v},
-                        u(kv_slots[size_t(v)]) * kv_row[size_t(v)], kv_ring[size_t(v)] ? 2 : 1, true);
+    // A ring visit's step uses at most three slices per plane (a whole-ring read plus two wrapped
+    // write intervals); a linear visit one.
+    const int kv_slices = kv_ring[size_t(v)] ? 3 : 1;
+    const uint64_t slots_b = u(kv_slots[size_t(v)]);
+    kv[size_t(v)].k = add("K/V" + at + " K", ObjectKind::kv_exact, {OwnerKind::visit, v},
+                          slots_b * (kv_plane_row[size_t(v)] + kv_scale_row[size_t(v)]), kv_slices, true, 0);
+    kv[size_t(v)].v = add("K/V" + at + " V", ObjectKind::kv_exact, {OwnerKind::visit, v},
+                          slots_b * (kv_plane_row[size_t(v)] + kv_scale_row[size_t(v)]), kv_slices, true, 1);
     if (req.kv_draft && global) {  // 2-bit codes of K and V, and a 16-bit scale and offset per group of 16 values
       const uint64_t codes = 2 * kvd * 2 / 8, grids = 2 * kvd / 16 * 4;
       kv_draft[size_t(v)] = add("2-bit draft" + at, ObjectKind::kv_draft, {OwnerKind::visit, v},
                                 u(kv_slots[size_t(v)]) * (codes + grids), 1, true);
     }
     const uint64_t channels = 2 * kvd + 2 * H;
+    // The backend's ShortConv window (ShortConvBuf::win, runtime/state.cpp): FLYX_ROUND_SLOTS slots of
+    // the last conv-1 rows' inputs per channel. The round replay inputs are decode-only scratch the
+    // prefill steps never read, so they are not part of this object.
     conv[size_t(v)] = add("ShortConv" + at, ObjectKind::recurrent_state, {OwnerKind::visit, v},
-                          channels * u(s.conv) * kF32, 1, true);
+                          u(int64_t(kRoundSlots)) * u(std::max(s.conv - 1, 0)) * channels * kF32, 1, true);
   }
 
   // ---- dependencies between visits: which visits' outputs each visit reads (the bank and the loop state)
@@ -326,60 +348,87 @@ ResourceManifest build_manifest(const Layout& L, const interfaces::ManifestReque
       // `window` positions each row reads, [max(0, pos_begin - window + 1), pos_end) over the step.  Only rows
       // before pos_begin exist before the step; the step writes its own rows at their positions.  A ring visit
       // (slots < cap) places position p in slot p % slots (sink 0), so a range can wrap into two slot intervals:
-      // emit one use per interval (slice 0 then 1), never a pretended-contiguous prefix.  Linear (global, and a
-      // window layer whose ring would hold the whole context): slot = position, one interval.
+      // emit one use per interval (slice 0 then 1), never a pretended-contiguous prefix; a range covering the
+      // whole ring is the ring itself (slice 0, plus the write intervals as slices 1 and 2 when the step writes
+      // fewer positions than the ring holds).  Linear (global, and a window layer whose ring would hold the
+      // whole context): slot = position, one interval.  Every interval is emitted once per plane object.
       const int64_t pos_end = prefill ? int64_t(c) * chunk_rows_all + row_begin + r : req.context;
       const int64_t pos_begin = pos_end - r;
-      const uint64_t row = kv_row[size_t(v)];
       const int64_t read_lo = sh.window > 0 ? std::max<int64_t>(0, pos_begin - sh.window + 1) : 0;
+      struct KvInterval {
+        int slice;
+        int64_t slot_begin, len, write_begin, write_len;  // positions, in slot space
+        Access access;
+      };
+      std::vector<KvInterval> kv_ivs;
       if (kv_ring[size_t(v)]) {
         const int64_t slots = kv_slots[size_t(v)];
-        struct Interval {
-          int64_t slot_begin, len, write_begin, write_len;  // positions, in slot space
-        };
-        // Merge segments by slot_begin: a read range longer than the ring wraps it repeatedly, but in slot space
-        // it is still at most two intervals (from read_lo % slots, and from 0 after the first wrap) — the object
-        // has exactly those two slices. Repeated wraps land on the same slot interval and merge into it.
-        std::vector<Interval> ivs;
-        int64_t at = read_lo;
-        while (at < pos_end) {
-          const int64_t slot = at % slots;
-          const int64_t len = std::min(pos_end - at, slots - slot);
-          const int64_t wb = std::max(at, pos_begin), we = std::min(at + len, pos_end);
-          const int64_t w_begin = wb > at ? wb % slots : slot;
-          const int64_t w_len = we > wb ? we - wb : 0;
-          bool merged = false;
-          for (auto& iv : ivs) {
-            if (iv.slot_begin != slot) continue;
-            iv.len = std::max(iv.len, len);
-            if (w_len > 0) {
-              if (iv.write_len == 0 || w_begin < iv.write_begin) iv.write_begin = w_begin;
-              iv.write_len = std::max(iv.write_len, w_begin + w_len - iv.write_begin);
-            }
-            merged = true;
-            break;
+        auto write_ivs = [&](int64_t from_pos) {
+          std::vector<KvInterval> out;
+          int64_t at = from_pos;
+          while (at < pos_end) {
+            const int64_t slot = at % slots;
+            const int64_t len = std::min(pos_end - at, slots - slot);
+            out.push_back({0, slot, len, slot, len, Access::write});
+            at += len;
           }
-          if (!merged) ivs.push_back({slot, len, w_begin, w_len});
-          at += len;
-        }
-        for (size_t i = 0; i < ivs.size(); ++i) {
-          const Interval& iv = ivs[i];
-          StepUse use;
-          use.object = kv[size_t(v)];
-          use.slice = int(i);
-          use.bytes = u(iv.len) * row;
-          use.access = iv.write_len > 0 ? Access::read_write : Access::read;
-          use.write_bytes = u(iv.write_len) * row;
-          use.offset = u(iv.slot_begin) * row;
-          use.write_offset = u(iv.write_begin) * row;
-          st.uses.push_back(use);
+          return out;
+        };
+        if (pos_end - read_lo >= slots) {
+          if (r >= slots) {
+            kv_ivs.push_back({0, 0, slots, 0, slots, Access::read_write});
+          } else {
+            kv_ivs.push_back({0, 0, slots, 0, 0, Access::read});
+            const auto ws = write_ivs(pos_begin);
+            for (size_t i = 0; i < ws.size(); ++i) kv_ivs.push_back({int(1 + i), ws[i].slot_begin, ws[i].len, ws[i].slot_begin,
+                                                                     ws[i].len, Access::write});
+          }
+        } else {
+          int64_t at = read_lo;
+          int slice = 0;
+          while (at < pos_end) {
+            const int64_t slot = at % slots;
+            const int64_t len = std::min(pos_end - at, slots - slot);
+            const int64_t wb = std::max(at, pos_begin), we = std::min(at + len, pos_end);
+            const int64_t wl = we > wb ? we - wb : 0;
+            kv_ivs.push_back({slice++, slot, len, wl > 0 ? wb % slots : slot, wl,
+                              wl > 0 ? Access::read_write : Access::read});
+            at += len;
+          }
         }
       } else {
         const int64_t seen = std::min<int64_t>(pos_end, kv_slots[size_t(v)]);
         const int64_t from = std::min(read_lo, seen);
-        const int64_t written = std::max<int64_t>(0, std::min(pos_end, seen) - std::max(pos_begin, from));
-        st.uses.push_back({kv[size_t(v)], 0, u(seen - from) * row, Access::read_write, u(written) * row, 0,
-                           u(from) * row, u(std::max<int64_t>(0, pos_begin)) * row});
+        const int64_t wb = std::max<int64_t>(pos_begin, from);
+        const int64_t written = std::max<int64_t>(0, std::min(pos_end, seen) - wb);
+        kv_ivs.push_back({0, from, seen - from, wb, written, Access::read_write});
+      }
+      {
+        // One use per plane segment: the data plane at [slot*row) and (FP8) its scale plane after all
+        // slots, [slots*row + slot*scale_row). The walk unions the segments of one slice into the
+        // contiguous range the executor maps.
+        const KvPlanes& pl = kv[size_t(v)];
+        const uint64_t prow = kv_plane_row[size_t(v)], srow = kv_scale_row[size_t(v)];
+        const uint64_t scale_base = u(kv_slots[size_t(v)]) * prow;
+        for (const auto& iv : kv_ivs) {
+          if (iv.len <= 0) continue;
+          for (int object : {pl.k, pl.v})
+            for (int plane = 0; plane < 2; ++plane) {
+              if (plane == 1 && srow == 0) continue;
+              const uint64_t row = plane == 0 ? prow : srow;
+              const uint64_t base = plane == 0 ? 0 : scale_base;
+              StepUse use;
+              use.object = object;
+              use.slice = iv.slice;
+              use.bytes = u(iv.len) * row;
+              use.access = iv.access;
+              use.write_bytes = u(iv.write_len) * row;
+              use.read_in_place_bytes = 0;
+              use.offset = base + u(iv.slot_begin) * row;
+              use.write_offset = base + u(iv.write_begin) * row;
+              st.uses.push_back(use);
+            }
+        }
       }
       if (kv_draft[size_t(v)] >= 0) {
         const uint64_t draft_row = m.objects[size_t(kv_draft[size_t(v)])].bytes / u(kv_slots[size_t(v)]);

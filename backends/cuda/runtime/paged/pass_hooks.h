@@ -28,7 +28,7 @@ namespace flyx::cuda::paged {
 class PagedPassScope {
  public:
   PagedPassScope(flyx_bmodel* m, cudaStream_t st, int pass_rows, int sub_rows, bool layer_major, bool active,
-                 bool release_on_exit);
+                 bool release_on_exit, const flyx_seq* seq = nullptr);
   PagedPassScope(const PagedPassScope&) = delete;
   PagedPassScope& operator=(const PagedPassScope&) = delete;
   ~PagedPassScope();
@@ -59,6 +59,7 @@ class PagedPassScope {
   bool active_ = false;
   bool release_on_exit_ = false;
   bool plan_active_ = false;
+  bool direct_kv_ = false;  // bound caches mapped whole (no matching plan); held by the runtime
   size_t cursor_ = 0;
   int active_step_ = -1;
   uint8_t* base_ = nullptr;

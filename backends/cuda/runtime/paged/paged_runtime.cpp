@@ -41,6 +41,7 @@ PagedRuntime::~PagedRuntime() {
   // Drain every stream owned by the executor BEFORE unmapping any VMM VA ranges (F-04).
   executor_.drain();
   retire_resident_holds();
+  release_direct_kv_holds();
   table_.release_all_device();
 }
 
@@ -177,6 +178,10 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
   if (executor_.in_pass()) {
     throw std::logic_error("paged PagedRuntime::load_plan: cannot replace plan while a pass is active");
   }
+  // Direct-mapped K/V ranges (bind_kv.h) belong to the outgoing lists' regime: release them before
+  // any plan mutation (their streams are drained by the caller contract of a publish, as reads are
+  // complete when plans publish between requests).
+  release_direct_kv_holds();
   if (!plan) {
     retire_resident_holds();
     lists_ = {};

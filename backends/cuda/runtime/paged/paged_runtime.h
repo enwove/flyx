@@ -15,6 +15,8 @@
 #include <unordered_map>
 #include <vector>
 
+struct flyx_seq;
+
 namespace flyx::cuda::paged {
 
 constexpr uint32_t object_class_bit(ObjectClass c) { return 1u << uint32_t(c); }
@@ -75,6 +77,16 @@ class PagedRuntime {
   StepExecutor& executor() { return executor_; }
   const StepLists& lists() const { return lists_; }
 
+  // Direct-mapped K/V ranges (bind_kv.h): whole-cache ranges a sequence without a matching published
+  // plan (load calibration) runs on. Held until the next load_plan, which releases them before any
+  // other plan mutation. ensure grows an object's held range to `bytes` (zeroing it on first acquire
+  // when `zero`); returns the held end.
+  size_t ensure_direct_range(int tid, size_t bytes, cudaStream_t stream, bool zero);
+  void release_direct_kv_holds();
+  bool has_direct_kv_holds() const { return !direct_holds_.empty(); }
+  const flyx_seq* direct_seq() const { return direct_seq_; }
+  void set_direct_seq(const flyx_seq* s) { direct_seq_ = s; }
+
  private:
   void probe_vmm_cost();
   // Release every held resident range, newest first (best effort, never throws).
@@ -96,6 +108,9 @@ class PagedRuntime {
   bool has_plan_ = false;
   int pull_ahead_ = 1;
   std::vector<StepPiece> resident_holds_;
+  std::vector<StepPiece> direct_holds_;                 // ranges acquired by ensure_direct_range, in order
+  std::unordered_map<int, size_t> direct_held_end_;     // object id -> mapped end held directly
+  const flyx_seq* direct_seq_ = nullptr;                // sequence the direct holds were mapped for
   uint64_t peak_bytes_ = 0;
   int plan_rows_ = 0;
   int plan_sub_rows_ = 0;

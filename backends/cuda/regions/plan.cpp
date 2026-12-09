@@ -643,7 +643,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
   auto next = visits.begin();
   bool skipped_any = false;
   auto* bm = const_cast<flyx_bmodel*>(s->m);
-  paged::PagedPassScope paged_pass(bm, cur.v.L.st, ps.rows, 0, /*layer_major=*/false, !ps.round, ps.p->temporary);
+  paged::PagedPassScope paged_pass(bm, cur.v.L.st, ps.rows, 0, /*layer_major=*/false, !ps.round, ps.p->temporary, s);
   int visit_idx = 0;
   for (size_t i = begin; i < end; ++i) {
     const flyx_node& nd = ps.p->nodes[i];
@@ -933,7 +933,7 @@ void forward_layer_major(const Pass& ps) {
   for (int j = 0; j < subs; ++j) max_sub_rows = std::max(max_sub_rows, sub[size_t(j)].rows);
   auto* bm = const_cast<flyx_bmodel*>(m);
   paged::PagedPassScope paged_pass(bm, st, ps.rows, lm.sub_rows, /*layer_major=*/true, /*active=*/true,
-                                   ps.p->temporary);
+                                   ps.p->temporary, s);
   int visit_idx = 0;
   for (size_t i = 0; i < nodes; ++i) {
     const flyx_node& nd = ps.p->nodes[i];

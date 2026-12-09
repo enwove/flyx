@@ -2661,8 +2661,21 @@ size_t checkpoint_slot_bytes(const flyx_bmodel* m, const flyx_seq* s) {
     const int g = std::max(1, ix.group);
     add(size_mul(size_mul(size_t(g), size_t(ix.dim + 3)), sizeof(float)));
   }
+  int target_ord = 0;
   for (size_t i = 0; i < m->states.kv.size(); ++i) {
-    if (const int ring = swa_ring_slots(m, s, i)) {
+    // A bound window cache's ring is the manifest's slot count (alloc_state overrides b.ring to it),
+    // so its checkpoint slot is sized by the same count, not the sequence-width formula.
+    int ring = swa_ring_slots(m, s, i);
+    if (!m->states.kv[i].draft && m->states.kv[i].window > 0 && m->states.kv[i].layers == 1) {
+      const KvSpec& k = m->states.kv[i];
+      if (const int64_t slots = paged::paged_kv_slots(
+              m, target_ord, size_t(k.nkv) * size_t(k.hd) * (k.fp8 ? 1 : sizeof(kv16)), k.fp8,
+              k.fp8 ? size_t(k.nkv) * sizeof(float) : 0);
+          slots > 0)
+        ring = int(slots);
+    }
+    if (!m->states.kv[i].draft) ++target_ord;
+    if (ring) {
       const KvSpec& k = m->states.kv[i];
       const size_t heads = size_mul(ring, k.nkv);
       add(size_mul(size_mul(heads, k.hd), k.fp8 ? 1 : sizeof(kv16)), 2);
@@ -3025,6 +3038,26 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
         }
       }
     }
+    if (!mtp.on && !k.draft && k.window > 0 && k.layers == 1) {
+      // Class 2 (paged K/V): a bound window cache's ring is the manifest's slot count (bind_kv.h
+      // paged_kv_slots), not swa_ring_slots' sequence-width formula — the width varies with the
+      // widest permanent plan lowered before this sequence existed, and the walk maps the manifest's
+      // ring. Slots at or past this sequence's cap stay linear (a slot a position).
+      const int ord = target_ord_of[int(s->kv.size())];
+      const int64_t slots = paged::paged_kv_slots(
+          m, ord, size_t(k.nkv) * size_t(k.hd) * (k.fp8 ? 1 : sizeof(kv16)), k.fp8,
+          k.fp8 ? size_t(k.nkv) * sizeof(float) : 0);
+      if (slots > 0) {
+        if (slots < s->cap) {
+          b.swa_ring = true;
+          b.ring = positions = int(slots);
+        } else {
+          b.swa_ring = false;
+          b.ring = 0;
+          positions = s->cap;
+        }
+      }
+    }
     if (b.swa_ring) {
       const int win = b.window > 0 ? b.window : k.window;
       s->ring_snap_cap = std::min(s->ring_snap_cap, std::max(s->rows_cap, b.ring - win - b.sink));
@@ -3077,7 +3110,27 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     b.layer_stride = size_t(positions) * k.nkv * k.hd;
     const size_t n = size_t(k.layers) * b.layer_stride;
     const size_t elem = k.fp8 ? 1 : sizeof(kv16);
-    if (tiered_cache(m, k)) {  // in tiers when the layout says
+    // Class 2 (paged K/V): a target visit's planes are ObjectTable objects (bind_kv.h); the cache's
+    // pointers are their fixed VAs and the walk's lists map them per step. A cache the manifest does
+    // not cover (a drafter's, a QSA cache's cells, a strata copy's host tiers) keeps its allocation.
+    const paged::PagedKvPlanes planes =
+        (!qsa && !mtp.on && !k.draft && k.layers == 1 && !(strata && tiered_cache(m, k)))
+            ? paged::paged_kv_planes(m, target_ord_of[size_t(kv_idx)], positions,
+                                     size_t(k.nkv) * size_t(k.hd) * elem, k.fp8,
+                                     k.fp8 ? size_t(k.nkv) * sizeof(float) : 0, b.swa_ring)
+            : paged::PagedKvPlanes{};
+    if (planes.bound) {
+      b.row = size_t(k.nkv) * k.hd * elem;
+      b.k = planes.k;
+      b.v = planes.v;
+      b.device_positions = positions;
+      b.cap = s->cap;
+      if (s->dry) {  // the paged pool owns these bytes; seq_size still prices the cache whole
+        const size_t plane_bytes = size_t(positions) * b.row;
+        s->dry_bytes = size_add(s->dry_bytes, checkpoint_align(plane_bytes));
+        s->dry_bytes = size_add(s->dry_bytes, checkpoint_align(plane_bytes));
+      }
+    } else if (tiered_cache(m, k)) {  // in tiers when the layout says
       b.row = size_t(k.nkv) * k.hd * elem;
       const int parity = m->opt.kernels.stage_ahead ? tiered_of_row[b.row]++ % 2 : 0;
       const int scale_floats = k.fp8 ? k.nkv : 0;  // the scales go where the positions go
@@ -3166,6 +3219,14 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       b.vs = s->alloc<float>(dev);
       b.ks_host = s->host_alloc<float>(size_t(s->cap) * k.nkv);
       b.vs_host = s->host_alloc<float>(size_t(s->cap) * k.nkv);
+    } else if (planes.bound && k.fp8) {  // the scales are paged planes of their own (bind_kv.h)
+      b.ks = planes.ks;
+      b.vs = planes.vs;
+      if (s->dry) {
+        const size_t scale_bytes = size_t(positions) * size_t(k.nkv) * sizeof(float);
+        s->dry_bytes = size_add(s->dry_bytes, checkpoint_align(scale_bytes));
+        s->dry_bytes = size_add(s->dry_bytes, checkpoint_align(scale_bytes));
+      }
     } else if (k.fp8) {
       b.ks = s->alloc<float>(size_t(k.layers) * positions * k.nkv);
       b.vs = s->alloc<float>(size_t(k.layers) * positions * k.nkv);
@@ -3461,15 +3522,35 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       CK(cudaStreamSynchronize(s->st));
     }
   }
-  for (const ShortConvSpec& sc : m->states.sconv) {
-    ShortConvBuf b;
-    b.conv = sc.conv;
-    b.channels = sc.channels;
-    b.w_stride = size_t(sc.conv - 1) * size_t(sc.channels);
-    b.r_stride = size_t(m->wide_rows) * size_t(sc.channels);
-    b.win = s->alloc<float>(FLYX_ROUND_SLOTS * b.w_stride);
-    b.replay = s->alloc<float>(kGdnReplaySlots * b.r_stride);
-    s->sconv.push_back(b);
+  {
+    // Class 2 (paged recurrent state): a visit's ShortConv window is its recurrent_state object's VA
+    // (bind_kv.h); the round replay inputs stay the sequence's own allocation (decode-only scratch).
+    // Visit indices follow the target attention blocks in block order, as the manifest's visits do.
+    std::vector<int> sconv_visit(m->states.sconv.size(), -1);
+    int visit_ord = 0;
+    for (const Block& blk : m->blocks) {
+      int sc_idx = -1;
+      if (const auto* r = std::get_if<RelAttnBlock>(&blk)) sc_idx = r->sconv;
+      if (sc_idx >= 0 && size_t(sc_idx) < sconv_visit.size()) sconv_visit[size_t(sc_idx)] = visit_ord++;
+    }
+    for (size_t i = 0; i < m->states.sconv.size(); ++i) {
+      const ShortConvSpec& sc = m->states.sconv[i];
+      ShortConvBuf b;
+      b.conv = sc.conv;
+      b.channels = sc.channels;
+      b.w_stride = size_t(sc.conv - 1) * size_t(sc.channels);
+      b.r_stride = size_t(m->wide_rows) * size_t(sc.channels);
+      const size_t win_bytes = size_t(FLYX_ROUND_SLOTS) * b.w_stride * sizeof(float);
+      if (uint8_t* win = paged::paged_recurrent_win(m, sconv_visit[i], win_bytes)) {
+        b.win = reinterpret_cast<float*>(win);
+        b.paged = true;
+        if (s->dry) s->dry_bytes = size_add(s->dry_bytes, checkpoint_align(win_bytes));
+      } else {
+        b.win = s->alloc<float>(FLYX_ROUND_SLOTS * b.w_stride);
+      }
+      b.replay = s->alloc<float>(kGdnReplaySlots * b.r_stride);
+      s->sconv.push_back(b);
+    }
   }
   if (!s->sconv.empty()) {
     bool sc_alike = true;
