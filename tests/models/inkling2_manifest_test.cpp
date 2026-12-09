@@ -299,15 +299,15 @@ int main() {
             "second pass: chunk 1 visit 0 follows its embedding");
       const auto r = plan::walk(m, plan::floor_plan(m));
       check(r.valid, "second pass walk is valid");
-      // chunk 1 reads positions [493, 1000) over a 320-slot ring: the read wraps the whole ring (merged slot
-      // intervals [173,320) and [0,320)) and writes [500,1000) over it too. Slice 0's piece is still live from
-      // chunk 0's run (no pull, no new allocation); slice 1's full-ring piece allocates at chunk 1.
+      // chunk 1 reads positions [493, 1000) over a 320-slot ring and writes [500, 1000) over it too: the read spans
+      // more than the whole ring period, so KvCache::valid_spans emits ONE non-overlapping full-ring span [0, 320)
+      // (no double-counted second slice).  Chunk 0 wrote [0, 320) back to host, so chunk 1 pulls it once and allocates
+      // no duplicate slice.
       const auto pull = pieces_named(m, r.steps[size_t(embc1)].pull_for_next, "K/V visit 0 (L0)");
-      check(pull.size() == 1 && pull[0].slice == 0 && pull[0].offset == 173ull * 128 && pull[0].bytes == 147ull * 128,
-            "second pass: slice 0's [173,320) (host-valid from chunk 0's write-back) is pulled for chunk 1");
+      check(pull.size() == 1 && pull[0].slice == 0 && pull[0].offset == 0 && pull[0].bytes == 320ull * 128,
+            "second pass: full 320-slot ring [0,320) (host-valid from chunk 0's write-back) is pulled once for chunk 1");
       const auto alloc = pieces_named(m, r.steps[size_t(v0c1)].allocate, "K/V visit 0 (L0)");
-      check(alloc.size() == 1 && alloc[0].offset == 0 && alloc[0].bytes == 320ull * 128,
-            "second pass: slice 1's full 320-slot ring allocated at slot 0");
+      check(alloc.empty(), "second pass: no overlapping duplicate ring allocation at chunk 1");
       // global layer (visit 1, 80 B/row): chunk 1 allocates its [500,1000) tail at offset 500*80.
       const int v1c1 = find_step(m, "visit 1 L1 chunk 1");
       const auto g_alloc = pieces_named(m, r.steps[size_t(v1c1)].allocate, "K/V visit 1 (L1)");

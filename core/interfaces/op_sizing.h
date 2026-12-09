@@ -166,7 +166,7 @@ inline uint64_t gemm_scratch_bytes(int rows, int k_max, bool q8_parts = true, bo
     }
     end = std::max(end, std::max(cblk.at, cfp.at));
   }
-  return end;
+  return align_up(end, kBufferAlignBytes);
 }
 
 // ---- Attention scratch (mirrors attention.cu:1080, kernels.cuh:1138,1557, state.cpp:465,760) -
@@ -265,11 +265,13 @@ inline uint64_t moe_stage_bytes(int rows, int hidden, int top_k, int inter, bool
   return std::max(moe_bf16_stage_bytes(chunk_bf16), moe_q8_stage_bytes(pass_elems));
 }
 
-// MoE pairs + compacted tasks + task class counts (mirrors state.cpp:936-939 & kernels.cuh:2470-2479).
+// MoE pairs + compacted tasks + task class counts (mirrors state.cpp:780,936-939 & kernels.cuh:2470-2479).
 inline uint64_t moe_pairs_and_tasks_bytes(int rows, int top_k) {
   if (rows <= 0 || top_k <= 0) return 0;
   const uint64_t pairs = uint64_t(rows) * uint64_t(top_k);
-  return pairs * sizeof(int32_t) + pairs * kMoeTaskBytes + uint64_t(kMoeTaskClasses) * sizeof(int32_t);
+  return align_up(pairs * sizeof(int32_t), kBufferAlignBytes) +
+         align_up(pairs * kMoeTaskBytes, kBufferAlignBytes) +
+         align_up(uint64_t(kMoeTaskClasses) * sizeof(int32_t), kBufferAlignBytes);
 }
 
 // Expected fraction of an expert group touched by `rows` uniformly routed rows (top_k of n_experts).

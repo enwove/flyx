@@ -29,6 +29,7 @@
 #include "models/inkling2/manifest.h"
 #include "models/inkling2/model_tree.h"
 #include "tests/common/check.h"
+#include "tests/models/inkling2_legacy_manifest_ref.h"
 
 using namespace flyx;
 using flyx::test::check;
@@ -264,9 +265,9 @@ void test_op_sizing_formulas() {
   check(pre_part == 16ull * 24 * 8 * (128 + 2) * 4, "Prefill flash partials cap at 16 rows x 8 splits");
   check(dec_part == 8ull * 24 * 64 * (128 + 2) * 4, "Decode partials use 64 splits (kRoundSplits)");
 
-  // MoE pairs & tasks: sizeof(MoeTask) == 12 (not 16) + 3 class counts
-  check(op_sizing::moe_pairs_and_tasks_bytes(32768, 8) == 32768ull * 8 * (4 + 12) + 3 * 4,
-        "MoE pairs & tasks uses sizeof(MoeTask) = 12 + kMoeTaskClasses * 4");
+  // MoE pairs & tasks: sizeof(MoeTask) == 12 (not 16) + 3 class counts, each aligned to 256 B (state.cpp:780,936-939)
+  check(op_sizing::moe_pairs_and_tasks_bytes(32768, 8) == 32768ull * 8 * (4 + 12) + 256,
+        "MoE pairs & tasks uses sizeof(MoeTask) = 12 + kMoeTaskClasses * 4 (256-byte take() alignment)");
 
   // MoE NVFP4 W4A4 vs Q8 MMQ staging at 32768 rows (Inkling-2-Mini dims)
   const uint64_t nvfp4_stage = op_sizing::moe_stage_bytes(32768, 2304, 8, 1152, true, FLYX_DT_GGML_NVFP4, false);
@@ -603,13 +604,19 @@ void test_mode_a_regression_synthetic() {
 
   ManifestGenOptions mode_a;
   mode_a.granularity = StepGranularity::layer_visit;
+  mode_a.expert_group_size = 8;
+  mode_a.per_layer_moe_stage_dtype = false;
   for (const auto& c : cases) {
-    const ResourceManifest ref = inkling2::build_manifest(L, c.req);
-    const GeneratedManifest gen = inkling2::generate_manifest(tree, c.req, mode_a);
-    const auto summary = compare_mode_a_vs_manifest_cpp(c.name, ref, gen.manifest,
+    const ResourceManifest legacy_ref = flyx::test::legacy_inkling2::build_manifest(L, c.req);
+    const ResourceManifest from_entry = inkling2::build_manifest(L, c.req);
+    const GeneratedManifest from_tree = inkling2::generate_manifest(tree, c.req, mode_a);
+    check(from_entry.objects.size() == from_tree.manifest.objects.size() &&
+              from_entry.steps.size() == from_tree.manifest.steps.size(),
+          std::string("manifest.cpp entry point delegates solely to tree on ") + c.name);
+    const auto summary = compare_mode_a_vs_manifest_cpp(c.name, legacy_ref, from_entry,
                                                         c.req.phase == ManifestPhase::prefill, false);
     check(summary.unexpected_diffs == 0, std::string("Mode A synthetic regression clean on ") + c.name);
-    const auto wr = plan::walk(gen.manifest, plan::floor_plan(gen.manifest));
+    const auto wr = plan::walk(from_entry, plan::floor_plan(from_entry));
     check(wr.valid, std::string("walk() valid on Mode A synthetic ") + c.name);
   }
 }
@@ -720,8 +727,77 @@ void run_real_model_suite(const std::string& plans_dir, const std::string& gguf_
     }
   }
 
-  // ---- 1. Mode A regression on all 4 shapes
-  std::printf("\n--- Mode A Regression vs manifest.cpp ---\n");
+  // Build legacy Layout matching bd14a5244 Inkling2::resource_manifest for regression comparison against the old
+  // hand-written builder (tests/models/inkling2_legacy_manifest_ref.h).
+  inkling2::Layout legacy_layout;
+  legacy_layout.hidden = spec.hidden;
+  legacy_layout.vocab = spec.vocab_unpadded;
+  legacy_layout.core_start = spec.core_start;
+  legacy_layout.core_end = spec.core_end;
+  legacy_layout.n_passes = spec.n_passes;
+  legacy_layout.embed_bytes = spec.embed_bytes;
+  legacy_layout.head_bytes = spec.head_tied ? 0 : spec.head_bytes;
+  legacy_layout.taps = spec.taps;
+  legacy_layout.drafter = spec.drafter;
+  for (const auto& ls : spec.layers) {
+    legacy_layout.dense_bytes.push_back(ls.attn_dense_bytes + ls.moe_dense_bytes);
+    legacy_layout.expert_bytes.push_back(ls.expert_bytes);
+  }
+  auto push_legacy_visit = [&](int p, int pass) {
+    const auto& ls = spec.layers[size_t(p)];
+    inkling2::VisitShape vs;
+    vs.physical_layer = p;
+    vs.pass = pass;
+    vs.res_push = ls.res_push;
+    vs.window = ls.window;
+    vs.loop_rank = (pass > 0 && p >= spec.core_start && p < spec.core_end) ? spec.gate_rank : 0;
+    vs.n_heads = ls.n_heads;
+    vs.n_kv = ls.n_kv;
+    vs.head_dim = ls.head_dim;
+    vs.d_rel = ls.d_rel;
+    vs.conv = ls.conv;
+    vs.n_experts = ls.n_experts;
+    vs.top_k = ls.top_k;
+    vs.inter = ls.inter;
+    legacy_layout.visits.push_back(vs);
+  };
+  for (int p = 0; p < spec.core_start; ++p) push_legacy_visit(p, 0);
+  for (int pass = 0; pass < spec.n_passes; ++pass)
+    for (int p = spec.core_start; p < spec.core_end; ++p) push_legacy_visit(p, pass);
+  for (int p = spec.core_end; p < int(spec.layers.size()); ++p) push_legacy_visit(p, 0);
+
+  auto manifests_identical = [](const ResourceManifest& a, const ResourceManifest& b) -> bool {
+    if (a.visits != b.visits || a.objects.size() != b.objects.size() || a.steps.size() != b.steps.size()) return false;
+    for (size_t i = 0; i < a.objects.size(); ++i) {
+      const auto& oa = a.objects[i];
+      const auto& ob = b.objects[i];
+      if (oa.name != ob.name || oa.kind != ob.kind || oa.owner.kind != ob.owner.kind ||
+          oa.owner.index != ob.owner.index || oa.bytes != ob.bytes || oa.slices != ob.slices ||
+          oa.persistent != ob.persistent || oa.part != ob.part || oa.key != ob.key)
+        return false;
+    }
+    for (size_t i = 0; i < a.steps.size(); ++i) {
+      const auto& sa = a.steps[i];
+      const auto& sb = b.steps[i];
+      if (sa.kind != sb.kind || sa.name != sb.name || sa.visit != sb.visit ||
+          sa.physical_layer != sb.physical_layer || sa.chunk != sb.chunk || sa.slice != sb.slice ||
+          sa.rows != sb.rows || sa.workspace_carry_bytes != sb.workspace_carry_bytes ||
+          sa.workspace_bytes() != sb.workspace_bytes() || sa.uses.size() != sb.uses.size())
+        return false;
+      for (size_t u = 0; u < sa.uses.size(); ++u) {
+        const auto& ua = sa.uses[u];
+        const auto& ub = sb.uses[u];
+        if (ua.object != ub.object || ua.slice != ub.slice || ua.bytes != ub.bytes || ua.access != ub.access ||
+            ua.write_bytes != ub.write_bytes || ua.read_in_place_bytes != ub.read_in_place_bytes ||
+            ua.offset != ub.offset || ua.write_offset != ub.write_offset)
+          return false;
+      }
+    }
+    return true;
+  };
+
+  // ---- 1. Mode A regression on all 4 shapes (production Inkling2::resource_manifest vs bd14a5244 legacy reference)
+  std::printf("\n--- Mode A Regression: Tree-backed Inkling2::resource_manifest vs bd14a5244 legacy manifest.cpp ---\n");
   struct ShapeCase {
     const char* name;
     ManifestRequest req;
@@ -766,20 +842,24 @@ void run_real_model_suite(const std::string& plans_dir, const std::string& gguf_
 
   ManifestGenOptions mode_a_opts;
   mode_a_opts.granularity = StepGranularity::layer_visit;
-  mode_a_opts.per_layer_moe_stage_dtype = true;
+  mode_a_opts.expert_group_size = 8;
+  mode_a_opts.per_layer_moe_stage_dtype = false;  // matches paged CUDA backend global moe_stage_size
   for (const auto& sc : shapes) {
-    const ResourceManifest ref = opened->resource_manifest(sc.req);
-    const GeneratedManifest gen = inkling2::generate_manifest(tree, sc.req, mode_a_opts);
-    const auto sum = compare_mode_a_vs_manifest_cpp(sc.name, ref, gen.manifest,
+    const ResourceManifest legacy_ref = flyx::test::legacy_inkling2::build_manifest(legacy_layout, sc.req);
+    const ResourceManifest prod_m = opened->resource_manifest(sc.req);
+    const GeneratedManifest direct_gen = inkling2::generate_manifest(tree, sc.req, mode_a_opts);
+    check(manifests_identical(prod_m, direct_gen.manifest),
+          std::string("Inkling2::resource_manifest matches Mode A tree generator identically on ") + sc.name);
+    const auto sum = compare_mode_a_vs_manifest_cpp(sc.name, legacy_ref, prod_m,
                                                     sc.req.phase == ManifestPhase::prefill, true);
     check(sum.unexpected_diffs == 0, std::string("Real Mode A regression clean on ") + sc.name);
 
     // Print detailed workspace item diffs for representative steps (visit 0 SWA, visit 5 Global, visit 18 Looped SWA,
     // visit 29 Looped Global, visit 44 Q8 MoE, head)
-    for (int idx : {0, 1, 6, 19, 30, 45, int(ref.steps.size()) - 1}) {
-      if (idx < 0 || size_t(idx) >= ref.steps.size()) continue;
-      const auto& rs = ref.steps[size_t(idx)];
-      const auto& gs = gen.manifest.steps[size_t(idx)];
+    for (int idx : {0, 1, 6, 19, 30, 45, int(legacy_ref.steps.size()) - 1}) {
+      if (idx < 0 || size_t(idx) >= legacy_ref.steps.size()) continue;
+      const auto& rs = legacy_ref.steps[size_t(idx)];
+      const auto& gs = prod_m.steps[size_t(idx)];
       if (rs.workspace_bytes() != gs.workspace_bytes()) {
         std::printf("    ws[%d '%s']: ref=%llu (%.2f MiB) vs tree=%llu (%.2f MiB) delta=%lld B\n", idx, rs.name.c_str(),
                     (unsigned long long)rs.workspace_bytes(), double(rs.workspace_bytes()) / double(1ull << 20),
@@ -789,7 +869,7 @@ void run_real_model_suite(const std::string& plans_dir, const std::string& gguf_
     }
   }
 
-  // ---- 2. Ring-2 32K walk: manifest.cpp vs Tree Mode A vs Tree Mode B (group 8 and group 1)
+  // ---- 2. Ring-2 32K & sub-32768 / sub-8192 floor walks: bd14a5244 legacy vs Tree Mode A (global stage) vs Mode B
   plan::HandPlan ring2;
   check(plan::load_hand_plan_file(plans_dir + "/inkling2-32k-ring2.json", &ring2, &err), "load ring2 plan");
   ManifestRequest base;
@@ -807,22 +887,28 @@ void run_real_model_suite(const std::string& plans_dir, const std::string& gguf_
     return wr;
   };
 
-  run_ring2("manifest.cpp (baseline) ring-2 32K", opened->resource_manifest(ring_req));
+  const ResourceManifest legacy_ring = flyx::test::legacy_inkling2::build_manifest(legacy_layout, ring_req);
+  const ResourceManifest prod_ring = opened->resource_manifest(ring_req);
+  run_ring2("bd14a5244 legacy manifest.cpp ring-2 32K", legacy_ring);
+  run_ring2("Tree Mode A (production, global moe_stage, g=8) ring-2 32K", prod_ring);
 
-  ManifestGenOptions a8{StepGranularity::layer_visit, 8, true, true, true};
-  run_ring2("Tree Mode A (g=8, per-layer stage) ring-2 32K", inkling2::generate_manifest(tree, ring_req, a8).manifest);
+  // Also compare floor placement at 32K sub 32768 (same request as ring-2 under floor_plan)
+  print_walk_report("bd14a5244 legacy floor sub-32768 32K", legacy_ring,
+                    plan::walk(legacy_ring, plan::floor_plan(legacy_ring), wo));
+  print_walk_report("Tree Mode A (production, global moe_stage) floor sub-32768 32K", prod_ring,
+                    plan::walk(prod_ring, plan::floor_plan(prod_ring), wo));
 
-  ManifestGenOptions b8{StepGranularity::leaf, 8, true, true, true};
+  ManifestGenOptions b8{StepGranularity::leaf, 8, true, true, false};
   const auto gb8 = inkling2::generate_manifest(tree, ring_req, b8);
-  run_ring2("Tree Mode B (g=8, split dense, compact loop_msg) ring-2 32K", gb8.manifest);
+  run_ring2("Tree Mode B (g=8, global moe_stage, split dense, compact loop_msg) ring-2 32K", gb8.manifest);
 
-  ManifestGenOptions b8_fullmsg{StepGranularity::leaf, 8, true, false, true};
-  run_ring2("Tree Mode B (g=8, split dense, 4-slice loop_msg) ring-2 32K",
+  ManifestGenOptions b8_fullmsg{StepGranularity::leaf, 8, true, false, false};
+  run_ring2("Tree Mode B (g=8, global moe_stage, split dense, 4-slice loop_msg) ring-2 32K",
             inkling2::generate_manifest(tree, ring_req, b8_fullmsg).manifest);
 
-  ManifestGenOptions b1{StepGranularity::leaf, 1, true, true, true};
+  ManifestGenOptions b1{StepGranularity::leaf, 1, true, true, false};
   const auto gb1 = inkling2::generate_manifest(tree, ring_req, b1);
-  run_ring2("Tree Mode B (g=1 per-expert, compact loop_msg) ring-2 32K", gb1.manifest);
+  run_ring2("Tree Mode B (g=1 per-expert, global moe_stage, compact loop_msg) ring-2 32K", gb1.manifest);
 
   // Mode B with hold_between_uses=1 on row_result (avoids releasing/re-pulling loop_in across the 1-step MoE gap).
   {
@@ -833,7 +919,8 @@ void run_real_model_suite(const std::string& plans_dir, const std::string& gguf_
       if (gb8.manifest.objects[i].kind == ObjectKind::row_result) wp_hold.hold_between_uses[i] = 1;
     const auto wr_hold = plan::walk(gb8.manifest, wp_hold, wo);
     check(wr_hold.valid, "ring2 Mode B hold row_result walk valid");
-    print_walk_report("Tree Mode B (g=8, compact loop_msg, hold row_result) ring-2 32K", gb8.manifest, wr_hold);
+    print_walk_report("Tree Mode B (g=8, global moe_stage, compact loop_msg, hold row_result) ring-2 32K", gb8.manifest,
+                      wr_hold);
   }
 
   // Print Mode B per-visit attention vs MoE live bytes around peak (visit 28, 29, 46, 47) to show expert overlap.
@@ -860,16 +947,17 @@ void run_real_model_suite(const std::string& plans_dir, const std::string& gguf_
     }
   }
 
-  // Also check sub-8192 Mode A vs Mode B for completeness!
+  // Also compare sub-8192 floor: bd14a5244 legacy vs Tree Mode A (production) vs Tree Mode B
   ManifestRequest sub8192 = ring_req;
   sub8192.sub_rows = 8192;
-  const auto sub_ref = opened->resource_manifest(sub8192);
-  const auto sub_a8 = inkling2::generate_manifest(tree, sub8192, a8);
+  const auto sub_legacy = flyx::test::legacy_inkling2::build_manifest(legacy_layout, sub8192);
+  const auto sub_prod = opened->resource_manifest(sub8192);
   const auto sub_b8 = inkling2::generate_manifest(tree, sub8192, b8);
-  print_walk_report("manifest.cpp floor sub-8192 32K", sub_ref, plan::walk(sub_ref, plan::floor_plan(sub_ref), wo));
-  print_walk_report("Tree Mode A floor sub-8192 32K", sub_a8.manifest,
-                    plan::walk(sub_a8.manifest, plan::floor_plan(sub_a8.manifest), wo));
-  print_walk_report("Tree Mode B floor sub-8192 32K", sub_b8.manifest,
+  print_walk_report("bd14a5244 legacy floor sub-8192 32K", sub_legacy,
+                    plan::walk(sub_legacy, plan::floor_plan(sub_legacy), wo));
+  print_walk_report("Tree Mode A (production, global moe_stage) floor sub-8192 32K", sub_prod,
+                    plan::walk(sub_prod, plan::floor_plan(sub_prod), wo));
+  print_walk_report("Tree Mode B (global moe_stage) floor sub-8192 32K", sub_b8.manifest,
                     plan::walk(sub_b8.manifest, plan::floor_plan(sub_b8.manifest), wo));
 
   // ---- 3. Packed vs unpacked VMM granule count for g=1 vs g=8

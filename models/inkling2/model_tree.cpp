@@ -472,7 +472,7 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec) {
     moe.inputs.push_back({"attn_out", HiddenVector{H, FLYX_DT_F32}, ObjectKind::row_result, false, 2});
     moe.outputs.push_back({"hidden_out", HiddenVector{H, FLYX_DT_F32}, ObjectKind::row_result, false, 0});
     moe.scratch_fn = [ls, H, model_has_q8_experts](int rows, bool prefill) -> std::vector<WorkspaceOp> {
-      return {moe_workspace_op(ls, H, 0, rows, prefill, true, model_has_q8_experts)};
+      return {moe_workspace_op(ls, H, 0, rows, prefill, false, model_has_q8_experts)};
     };
 
     // Per-expert leaves packed back-to-back in physical layer p's expert VA range (packed_group_id = p).
@@ -603,6 +603,28 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec) {
   }
 
   return root;
+}
+
+std::vector<WorkspaceOp> inkling_visit_workspace_ops(const VisitShape& v, int hidden, int rows, bool prefill,
+                                                     bool per_layer_moe_stage_dtype) {
+  PhysicalLayerSpec ls;
+  ls.physical_layer = v.physical_layer;
+  ls.is_swa = v.window > 0;
+  ls.window = v.window;
+  ls.res_push = v.res_push;
+  ls.n_heads = v.n_heads;
+  ls.n_kv = v.n_kv;
+  ls.head_dim = v.head_dim;
+  ls.d_rel = v.d_rel;
+  ls.conv = v.conv;
+  ls.n_experts = v.n_experts;
+  ls.top_k = v.top_k;
+  ls.inter = v.inter;
+  ls.expert_dtype = FLYX_DT_GGML_Q8_0;
+  ls.has_q8_dense = true;
+  std::vector<WorkspaceOp> ops = attention_workspace_ops(ls, hidden, v.loop_rank, rows, prefill, false);
+  ops.push_back(moe_workspace_op(ls, hidden, v.loop_rank, rows, prefill, per_layer_moe_stage_dtype, true));
+  return ops;
 }
 
 GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestRequest& req, const ManifestGenOptions& opts,

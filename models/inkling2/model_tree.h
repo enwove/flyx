@@ -74,6 +74,10 @@ InklingTreeSpec spec_from_layout(const Layout& layout);
 // Build the nested ModuleNode tree for Inkling-2-Mini.
 interfaces::ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec);
 
+// Compute one visit's workspace ops (loop control, attention, moe) directly from shared op-sizing formulas.
+std::vector<interfaces::WorkspaceOp> inkling_visit_workspace_ops(const VisitShape& v, int hidden, int rows,
+                                                                 bool prefill, bool per_layer_moe_stage_dtype = false);
+
 // Traverse a model tree for `request` and emit a ResourceManifest + provenance + per-step CPU/GPU compute splits.
 // When `placement` is provided, rules attach to tree nodes and inherit down subtrees; objects placed at
 // ObjectLocation::host_compute are split out of GPU StepUses into StepComputeSplit::cpu_objects so the walk never

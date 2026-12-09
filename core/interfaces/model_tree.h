@@ -555,9 +555,11 @@ struct ManifestGenOptions {
   // Mode B: carry only loop_msg[3] (1 x R x H) on the Attention -> MoE edge (what MoE actually reads at
   // backends/cuda/regions/layers.cpp:3146) rather than all 4 slices (4 x R x H).
   bool compact_loop_msg_in_leaf_mode = true;
-  // When true, use the per-layer expert dtype (NVFP4 W4A4 vs Q8 MMQ) for MoE input staging; when false, use the
-  // model-wide conservative max matching today's RowNeeds in backends/cuda/runtime/state.cpp:348-380.
-  bool per_layer_moe_stage_dtype = true;
+  // When false (default, matching what the paged CUDA backend actually maps in backends/cuda/runtime/state.cpp:348-380,
+  // 940 and backends/cuda/runtime/paged/pass_hooks.cpp:141-146), MoE input staging uses the model-global moe_stage_size
+  // (396 MiB at 32K / 99 MiB at 8192 on Inkling-2-Mini-NVFP4, because L20-L23 use Q8 MMQ).  When true, sizes per-layer
+  // (325 MiB on NVFP4 layers L0-L19, 396 MiB on Q8 layers L20-L23) for what-if projections.
+  bool per_layer_moe_stage_dtype = false;
 };
 
 // Where each generated ResourceObject came from in the model tree (1:1 with ResourceManifest::objects).
