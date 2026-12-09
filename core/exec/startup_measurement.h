@@ -397,6 +397,10 @@ struct StartupMeasurementOptions {
   bool persist_on_success = true;
   bool measure_fused_decode = false;
   bool allow_vram_skip_wide = false;  // record wide-row VRAM skips in scopes_skipped_for_vram without failing load
+  bool scopes_optional = false;  // nothing in the run consumes these scopes (e.g. a hand plan drives placement):
+                                 // missing/refused samples are reported (with machine load) but never refuse the
+                                 // load, and a partial table is never persisted. Where a scope IS consumed, the
+                                 // sanity checks stay strict — an unused planner path must not block a run.
   std::vector<int> legal_widths;
   uint64_t committed_sequence_device_bytes = 0;
   std::optional<uint64_t> residency_cache_cover_bytes;

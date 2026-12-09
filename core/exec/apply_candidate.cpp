@@ -405,12 +405,34 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
           if (sizing && available(*confirm).sizing_inputs() != sizing->inputs) {
             size_at(*confirm);
             auto after_sizing = backend.snapshot();
-            if (!backend.barrier_held() || !after_sizing || !same_source(*after_sizing) ||
-                !available(*after_sizing).sizing_inputs().same_device_room(sizing->inputs)) {
+            if (!backend.barrier_held() || !after_sizing || !same_source(*after_sizing)) {
               if (refuse_reason) *refuse_reason = "live headroom changed during final sizing: nothing moved";
               return false;
             }
-            if (available(*after_sizing).sizing_inputs() != sizing->inputs) {
+            const auto after_inputs = available(*after_sizing).sizing_inputs();
+            if (!after_inputs.same_device_room(sizing->inputs)) {
+              // Device room moved between confirm sizing and now. Derivation: the sized need was computed
+              // against room R0 (sizing->inputs). Growth (R1 >= R0 free bytes, same total) can never make
+              // that need unsafe — it fits a fortiori — so growth must not refuse. A shrink (or a total
+              // change) may invalidate it: re-admit the sized need against the new room and refuse only if
+              // it no longer fits there. (Desktop free VRAM fluctuates by tens of MiB at any time; exact
+              // equality refused growth and tiny shrinks alike, for no physical reason.) The sized bill is
+              // layout-derived, not room-derived, so it is kept; only the bound sizing inputs are
+              // re-pointed at the new room for the re-admission equality checks.
+              const std::optional<uint64_t> before_room = sizing->inputs.device_free;
+              const std::optional<uint64_t> after_room = after_inputs.device_free;
+              const bool grew = before_room && after_room && *after_room >= *before_room &&
+                                after_inputs.device_total == sizing->inputs.device_total;
+              sizing->inputs = after_inputs;
+              if (!grew && !admit(*after_sizing)) {
+                if (refuse_reason)
+                  *refuse_reason = "live headroom changed during final sizing (device room " +
+                                   std::to_string(before_room.value_or(0)) + " -> " +
+                                   std::to_string(after_room.value_or(0)) +
+                                   " B free) and the sized need no longer fits: " + apply_err;
+                return false;
+              }
+            } else if (after_inputs != sizing->inputs) {
               if (!admit(*confirm)) {
                 if (refuse_reason) *refuse_reason = apply_err;
                 return false;
