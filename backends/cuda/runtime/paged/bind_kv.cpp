@@ -184,9 +184,12 @@ void bind_paged_kv(const flyx_bmodel* m) {
       const uint8_t* host = rec.host_ptr();
       if (!host) continue;
       // Only the ranges a prefill write-back committed: positions the decode rounds since wrote (and
-      // ranges never written) keep whatever the pinned pages already hold.
+      // ranges never written) keep whatever the pinned pages already hold. The whole committed range
+      // copies (clamped to the VA reservation, which the pin's granule rounding covers): a decode
+      // plan's logical bytes can be smaller than the prefill layout's extent (its slots come from
+      // the decode context), and truncating to them would cut the scale planes' tail.
       for (const auto& [begin, end] : rec.host_valid) {
-        const size_t lo = begin, hi = end < piece.bytes ? end : piece.bytes;
+        const size_t lo = begin, hi = end < rec.va_bytes ? end : rec.va_bytes;
         if (hi <= lo) continue;
         CK(cudaMemcpyAsync(rec.device_ptr() + lo, host + lo, hi - lo, cudaMemcpyHostToDevice, stream));
         copied += hi - lo;
