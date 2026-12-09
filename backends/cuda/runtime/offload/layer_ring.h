@@ -130,6 +130,11 @@ struct LayerRing {
                                           size_t copy_cap, cudaStream_t stream) const;
   // Release LayerRing's staging ring and every Band whose users have all been migrated to paged objects.
   void release_paged_blocks(flyx_bmodel* m, std::span<const int> blocks);
+  // Stable identity key for grouping visits that share the same physical dense bands (e.g. looped core layers).
+  const void* first_band_key(int block) const {
+    if (block < 0 || size_t(block) >= images.size() || images[size_t(block)].planes.empty()) return nullptr;
+    return images[size_t(block)].planes.front().band;
+  }
 
  private:
   void describe(flyx_bmodel* m, int block, bool whole);

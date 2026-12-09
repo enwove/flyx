@@ -637,6 +637,25 @@ size_t WeightPages::reclaimable_pinned_bytes() const {
   return bytes;
 }
 
+size_t WeightPages::release_resident_host_caches() noexcept {
+  if (!host_ || chunks_.empty()) return 0;
+  const auto& api = driver();
+  size_t freed = 0;
+  for (auto& chunk : chunks_) {
+    if (!chunk.resident()) continue;
+    const size_t g = chunk.host_granule();
+    const size_t slots = chunk.host_slots();
+    for (size_t s = 0; s < slots; ++s) {
+      if (!chunk.host[s]) continue;
+      (void)api.unmap(host_ + chunk.offset + s * g, g);
+      (void)api.release(chunk.host[s]);
+      chunk.host[s] = 0;
+      freed += g;
+    }
+  }
+  return freed;
+}
+
 void WeightPages::report(flyx_bmodel* model, const WeightPageTiming (&timing)[2][FLYX_WEIGHT_KINDS],
                          flyx_layer_residency_cost& cost) {
   constexpr const char* names[] = {"dense_layer", "embed", "head", "routed_expert"};

@@ -13906,7 +13906,34 @@ void apply_layer_residency_to_walk(const interfaces::ResourceManifest& manifest,
                                    int expert_group_size, bool decode_phase, plan::WalkPlan* wp) {
   if (layers.size() < 2 || !wp) return;
   const int g = std::max(expert_group_size, 1);
-  const size_t n_phys = layers.size() - 2;  // layers[0]=embed, layers[1..n_phys]=dense+experts, layers.back()=head
+  // Map physical_layer -> LayerShape using manifest.steps (which records visit -> physical_layer for looped models
+  // where layers[1..V] is indexed by visit while weight objects are owned by physical_layer).
+  std::unordered_map<int, LayerShape> phys_shape;
+  const size_t n_visits = layers.size() - 2;
+  for (const auto& st : manifest.steps) {
+    if (st.kind != interfaces::StepKind::layer || st.physical_layer < 0 || st.visit < 0 ||
+        size_t(st.visit) >= n_visits)
+      continue;
+    const LayerShape& ls = layers[size_t(st.visit) + 1];
+    auto it = phys_shape.find(st.physical_layer);
+    if (it == phys_shape.end()) {
+      phys_shape.emplace(st.physical_layer, ls);
+    } else {
+      it->second.dense_on_device = it->second.dense_on_device || ls.dense_on_device;
+      it->second.resident_experts = std::min(it->second.resident_experts, ls.resident_experts);
+    }
+  }
+  auto lookup_phys = [&](int p, LayerShape* out) -> bool {
+    if (auto it = phys_shape.find(p); it != phys_shape.end()) {
+      *out = it->second;
+      return true;
+    }
+    if (p >= 0 && size_t(p) < n_visits) {
+      *out = layers[size_t(p) + 1];
+      return true;
+    }
+    return false;
+  };
   for (const auto& o : manifest.objects) {
     if (o.id < 0 || size_t(o.id) >= wp->keep.size()) continue;
     if (o.kind == interfaces::ObjectKind::embed_weights) {
@@ -13915,16 +13942,15 @@ void apply_layer_residency_to_walk(const interfaces::ResourceManifest& manifest,
       wp->keep[size_t(o.id)] =
           layers.back().dense_on_device ? plan::Keep::resident : (decode_phase ? plan::Keep::host_read : plan::Keep::streamed);
     } else if (o.kind == interfaces::ObjectKind::dense_weights && o.owner.kind == interfaces::OwnerKind::layer) {
-      const int p = o.owner.index;
-      if (p >= 0 && size_t(p) < n_phys) {
-        wp->keep[size_t(o.id)] =
-            layers[size_t(p) + 1].dense_on_device ? plan::Keep::resident : plan::Keep::streamed;
+      LayerShape ls{};
+      if (lookup_phys(o.owner.index, &ls)) {
+        wp->keep[size_t(o.id)] = ls.dense_on_device ? plan::Keep::resident : plan::Keep::streamed;
       }
     } else if (o.kind == interfaces::ObjectKind::expert_group && o.owner.kind == interfaces::OwnerKind::layer) {
-      const int p = o.owner.index;
-      if (p >= 0 && size_t(p) < n_phys) {
+      LayerShape ls{};
+      if (lookup_phys(o.owner.index, &ls)) {
         const int first_expert = o.part * g;
-        const bool resident = first_expert < layers[size_t(p) + 1].resident_experts;
+        const bool resident = first_expert < ls.resident_experts;
         wp->keep[size_t(o.id)] =
             resident ? plan::Keep::resident : (decode_phase ? plan::Keep::host_read : plan::Keep::streamed);
       }

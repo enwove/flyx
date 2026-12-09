@@ -3721,6 +3721,20 @@ void ExpertAddressSpace::release_prefill_ring(flyx_bmodel* model) {
   }
 }
 
+void ExpertAddressSpace::release_resident_host_caches(flyx_bmodel* model) {
+  std::unique_lock pages(pages_mu_);
+  std::lock_guard lock(mutex_);
+  size_t total_freed = 0;
+  for (auto& pl : planes_) {
+    if (pl.paged) total_freed += pl.paged->release_resident_host_caches();
+  }
+  if (total_freed > 0) {
+    model->host_bytes = model->host_bytes >= total_freed ? model->host_bytes - total_freed : 0;
+    const size_t prev = model->pinned_bytes.load(std::memory_order_relaxed);
+    model->pinned_bytes.store(prev >= total_freed ? prev - total_freed : 0, std::memory_order_relaxed);
+  }
+}
+
 void ExpertAddressSpace::release_layer_planes(flyx_bmodel* model, const MappedExpertPair& pair) {
   std::unique_lock pages(pages_mu_);
   std::lock_guard lock(mutex_);

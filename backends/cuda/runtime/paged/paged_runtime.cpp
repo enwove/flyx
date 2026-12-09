@@ -588,9 +588,15 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
   }
 
   // Prewarm to the simulated peaks (phase 4a already refused any peak over a pool cap, so this never silently
-  // under-caps). Serving then makes zero cuMemCreate calls for the active classes.
+  // under-caps), and release any excess idle handles left over from a larger previous plan (e.g. decode -> prefill)
+  // so unmigrated allocations (such as Class 5 carried row buffers) see the freed VRAM immediately.
   if (simulate_pools) {
-    if (peak_dev_bytes > dev_pool_.created_bytes()) dev_pool_.prewarm(peak_dev_bytes);
+    if (peak_dev_bytes > dev_pool_.created_bytes()) {
+      dev_pool_.prewarm(peak_dev_bytes);
+    } else if (dev_pool_.created_bytes() > peak_dev_bytes) {
+      const size_t lent = dev_pool_.lent_bytes();
+      dev_pool_.trim(peak_dev_bytes > lent ? (peak_dev_bytes - lent) : 0);
+    }
     if (host_prewarm_bytes > host_pool_.created_bytes()) host_pool_.prewarm(host_prewarm_bytes);
   }
 }
