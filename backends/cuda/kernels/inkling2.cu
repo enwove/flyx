@@ -5967,6 +5967,26 @@ void shortconv_pass(const float* x, int ldx, const float* w, const float* dyn, f
       conv, n_heads, P, rows, tile_rows, out, ldo, int(accumulate), res_src);
 }
 
+namespace {
+// Whether entry r of a round's table (entry r the sequence of row r) is a whole sequence's: the sequence's rows lie
+// in the round's, row r among them, and every one of them names the same sequence, with the same fields as `same`
+// compares them.
+template <class Same>
+bool whole_seq_rows(const RelSeq* seqs, int rows, int r, Same same) {
+  const RelSeq& e = seqs[r];
+  bool whole = e.first >= 0 && e.first <= r && r < e.first + e.rows && e.first + e.rows <= rows;
+  for (int i = 0; whole && i < e.rows; ++i) {
+    const RelSeq& o = seqs[e.first + i];
+    whole = o.first == e.first && o.rows == e.rows && same(o, e);
+  }
+  return whole;
+}
+// What a ShortConv launch reads of a row's sequence.
+bool same_conv_seq(const RelSeq& o, const RelSeq& e) {
+  return o.P == e.P && o.win == e.win && o.replay == e.replay && o.next_sel == e.next_sel && o.skip == e.skip;
+}
+}  // namespace
+
 void shortconv_pass_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const float* x, int ldx, const float* w,
                          const float* dyn, size_t win_stride, int in_sel, size_t replay_stride, int replay_sel,
                          int ch_off, int ch_total, int C, int conv, int n_heads, float* out, int ldo, cudaStream_t st,
@@ -5978,13 +5998,8 @@ void shortconv_pass_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const 
   for (int r = 0; r < rows; ++r) {  // every row of a sequence names it, and it has a window
     const RelSeq& e = seqs[r];
     if (e.rows <= 0) continue;
-    bool whole = e.first >= 0 && e.first <= r && r < e.first + e.rows && e.first + e.rows <= rows && e.P && e.win;
-    for (int i = 0; whole && i < e.rows; ++i) {
-      const RelSeq& o = seqs[e.first + i];
-      whole = o.first == e.first && o.rows == e.rows && o.P == e.P && o.win == e.win && o.replay == e.replay &&
-              o.next_sel == e.next_sel && o.skip == e.skip;
-    }
-    if (!whole) throw std::invalid_argument("shortconv_pass_seqs: the table's entries are not whole sequences' rows");
+    if (!e.P || !e.win || !whole_seq_rows(seqs, rows, r, same_conv_seq))
+      throw std::invalid_argument("shortconv_pass_seqs: the table's entries are not whole sequences' rows");
   }
   const int tile_rows = std::max(16, conv - 1);  // shortconv_pass's: a round's rows are one tile
   k_shortconv_pass_seqs<<<dim3(ceil_div(C, 256), rows), 256, 0, st>>>(
@@ -6086,13 +6101,7 @@ void shortconv_res_mix_norm_seqs(const RelSeq* seqs, const RelSeq* dev, int rows
   for (int r = 0; r < rows; ++r) {
     const RelSeq& e = seqs[r];
     if (e.rows <= 0) continue;
-    bool whole = e.first >= 0 && e.first <= r && r < e.first + e.rows && e.first + e.rows <= rows;
-    for (int i = 0; whole && i < e.rows; ++i) {
-      const RelSeq& o = seqs[e.first + i];
-      whole = o.first == e.first && o.rows == e.rows && o.P == e.P && o.win == e.win && o.replay == e.replay &&
-              o.next_sel == e.next_sel && o.skip == e.skip;
-    }
-    if (!whole)
+    if (!whole_seq_rows(seqs, rows, r, same_conv_seq))
       throw std::invalid_argument("shortconv_res_mix_norm_seqs: the table's entries are not whole sequences' rows");
     if (!e.P || !e.win)
       throw std::invalid_argument("shortconv_res_mix_norm_seqs: a sequence without its parameters or its window");
@@ -6459,12 +6468,11 @@ RelSeqsKind rel_seqs_kind(const RelSeq* seqs, int rows, int hd, const char* what
   for (int r = 0; r < rows; ++r) {
     const RelSeq& e = seqs[r];
     if (e.rows <= 0) continue;
-    bool whole = e.first >= 0 && e.first <= r && r < e.first + e.rows && e.first + e.rows <= rows && e.P;
-    for (int i = 0; whole && i < e.rows; ++i) {  // every row of the sequence names it
-      const RelSeq& o = seqs[e.first + i];
-      whole = o.first == e.first && o.rows == e.rows && o.P == e.P && o.kv.k == e.kv.k && o.kv.v == e.kv.v;
-    }
-    if (!whole) throw std::invalid_argument(std::string(what) + ": the table's entries are not whole sequences' rows");
+    const auto same_cache = [](const RelSeq& o, const RelSeq& s) {
+      return o.P == s.P && o.kv.k == s.kv.k && o.kv.v == s.kv.v;
+    };
+    if (!e.P || !whole_seq_rows(seqs, rows, r, same_cache))
+      throw std::invalid_argument(std::string(what) + ": the table's entries are not whole sequences' rows");
     const bool fp8 = e.kv.fp8(), copy = e.kv.kq != nullptr;
     const bool compact = copy && hd == 256 && e.kv.bits == 3 && e.kv.words == 24;
     if (k.any && fp8 != k.fp8) k.mixed_fp8 = true;
