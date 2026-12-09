@@ -253,13 +253,8 @@ bool parse_hand_plan_json(const std::string& text, HandPlan* out, std::string* e
     return fail(err, "hand plan pull_ahead (" + std::to_string(pull_ahead) + ") and ring_visits (" +
                          std::to_string(ring_visits) + ") disagree: pull_ahead is ring_visits - 1");
   out->pull_ahead = pull_ahead != 0 ? pull_ahead : (ring_visits != 0 ? ring_visits - 1 : 1);
-  // The walk supports deeper pull-ahead, the executor does not yet: its double buffer has two slots indexed by
-  // step parity and there is no event ring yet, so a pull issued more than one step ahead would be waited on in
-  // the wrong slot.  Refuse here, at the plan file, until the executor grows an event ring.
-  if (out->pull_ahead > 1)
-    return fail(err, "hand plan pull_ahead must be 1 (got " + std::to_string(out->pull_ahead) +
-                         "): the executor double buffer has two slots indexed by step parity and there is no "
-                         "event ring yet, so pulls more than one step ahead cannot be waited on correctly");
+  // Deeper pull-ahead is fine: the executor waits on a ring of pull_ahead + 1 event slots, indexed by the step
+  // that issued each pull. (The runtime still refuses a depth beyond the step count at load.)
 
   // default_keep (canonical), or "default"
   std::optional<Keep> default_keep;
@@ -329,10 +324,6 @@ bool build_hand_plan_walk(const HandPlan& plan, const ResourceManifest& manifest
                           std::string* err) {
   if (!out) return fail(err, "hand plan: no output walk plan");
   if (plan.pull_ahead < 1) return fail(err, "hand plan pull_ahead must be at least 1");
-  if (plan.pull_ahead > 1)
-    return fail(err, "hand plan pull_ahead must be 1 (got " + std::to_string(plan.pull_ahead) +
-                         "): the executor double buffer has two slots indexed by step parity and there is no "
-                         "event ring yet, so pulls more than one step ahead cannot be waited on correctly");
 
   // Every selector must name objects the manifest has, of the rule's kind.  A kind-only rule over a kind this
   // manifest (this phase, this shape) does not carry matches nothing and is allowed: e.g. a workspace/staging

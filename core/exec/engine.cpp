@@ -13848,7 +13848,8 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
 
   plan::WalkOptions wopt;
   wopt.vmm = resource_vmm_cost_;
-  const plan::WalkResult wr = plan::walk(manifest, plan::floor_plan(manifest), wopt);
+  const plan::WalkPlan floor_wp = plan::floor_plan(manifest);
+  const plan::WalkResult wr = plan::walk(manifest, floor_wp, wopt);
   if (!wr.valid) {
     resource_plan_error_ = wr.error ? wr.error : "invalid resource walk";
     log::warn("flyx: load resource walk failed: %s", resource_plan_error_.c_str());
@@ -13859,7 +13860,7 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
     return true;
   }
   plan::FlatResourcePlan flat =
-      plan::flatten_resource_plan(manifest, wr, primary_req, max_ws_bytes, &max_obj_bytes);
+      plan::flatten_resource_plan(manifest, wr, primary_req, max_ws_bytes, &max_obj_bytes, &floor_wp);
   flat.mutable_c_plan()->phase = 2u;  // load-time VA reservation + VMM cost probe (no physical pool prewarm)
   flyx_res_vmm_cost measured_vmm{};
   flat.mutable_c_plan()->out_vmm_cost = &measured_vmm;
@@ -13940,7 +13941,7 @@ bool Engine::publish_prefill_resource_plan(const Session& s, int rows, const pla
     if (err) *err = std::string("prefill resource walk failed: ") + resource_plan_error_;
     return false;
   }
-  const plan::FlatResourcePlan flat = plan::flatten_resource_plan(manifest, wr, req);
+  const plan::FlatResourcePlan flat = plan::flatten_resource_plan(manifest, wr, req, 0, nullptr, &wp);
   if (api_->set_resource_plan(bm_, flat.c_plan()) != 0) {
     const char* berr = api_->last_error ? api_->last_error() : "set_resource_plan failed";
     resource_plan_error_ = berr ? berr : "set_resource_plan failed";

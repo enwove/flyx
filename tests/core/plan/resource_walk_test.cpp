@@ -429,8 +429,7 @@ int main() {
     check(!plan::walk(oob, plan::floor_plan(oob)).valid, "out-of-bounds use offset is refused");
   }
   {
-    // pull_ahead > 1: the earlier pull stays live for the extra steps (walk alone; the plan file refuses
-    // pull_ahead > 1 until the executor has an event ring — see the plan-file tests).
+    // pull_ahead > 1: the earlier pull stays live for the extra steps (the executor event ring serves it).
     ResourceManifest m = three_layers();
     plan::WalkPlan wp = plan::keep_everything(m, plan::Keep::streamed);
     wp.pull_ahead = 2;
@@ -446,6 +445,39 @@ int main() {
     check(wr.host_bytes_needed == 300, "pull_ahead=2 host bytes are the three streamed layers");
     wp.pull_ahead = 0;
     check(!plan::walk(m, wp).valid, "pull_ahead=0 is refused");
+  }
+  {
+    // flatten carries placements (M-1): Keep::resident -> fo.resident, WalkPlan::pull_ahead -> the header (the
+    // backend pins residents at load and sizes its event ring from pull_ahead). The walk prices each resident
+    // object's map once at step 0 and never unmaps it.
+    ResourceManifest m;
+    const int resident_obj = add(m, "res", ObjectKind::dense_weights, OwnerKind::layer, 0, 100);
+    const int streamed_obj = add(m, "str", ObjectKind::dense_weights, OwnerKind::layer, 1, 200);
+    m.steps.push_back(step("s0", 0,
+                           {{resident_obj, 0, 100, Access::read, 0, 0, 0, 0},
+                            {streamed_obj, 0, 200, Access::read, 0, 0, 0, 0}}));
+    m.steps.push_back(step("s1", 0, {{resident_obj, 0, 100, Access::read, 0, 0, 0, 0}}));
+    plan::WalkPlan wp = plan::keep_everything(m, plan::Keep::streamed);
+    wp.keep[size_t(resident_obj)] = plan::Keep::resident;
+    wp.pull_ahead = 2;
+    plan::WalkOptions o;
+    plan::VmmCostModel vm;
+    vm.granule_bytes = 20;
+    vm.map_ms_per_granule = 0.001;
+    vm.unmap_ms_per_granule = 0.10;
+    vm.access_ms_per_granule = 0.12;
+    o.vmm = vm;
+    const auto wr = plan::walk(m, wp, o);
+    check(wr.valid, "resident+streamed walk is valid");
+    check(wr.vmm_mapped_granules_total == wr.vmm_unmapped_granules_total + 5,
+          "resident 100B maps once (5 granules of 20B), never unmapped");
+    interfaces::ManifestRequest req;
+    req.rows = 8;
+    req.pass_rows = 8;
+    const auto flat = plan::flatten_resource_plan(m, wr, req, 0, nullptr, &wp);
+    check(flat.header.pull_ahead == 2, "flatten carries WalkPlan pull_ahead into the header");
+    check(flat.objects[size_t(resident_obj)].resident == 1 && flat.objects[size_t(streamed_obj)].resident == 0,
+          "flatten carries Keep::resident into fo.resident");
   }
   return test::finish("resource_walk_test");
 }

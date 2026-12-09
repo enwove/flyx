@@ -35,10 +35,9 @@ Fields:
   visit (`sub_rows >= rows`) runs the same steps as `pass_by_pass`, so the shape check treats the two
   spellings as the same shape.
 - `pull_ahead` (integer, default 1): how many steps ahead a pull is issued, copied into
-  `WalkPlan::pull_ahead`. `pull_ahead` > 1 is **refused** by the plan file loader: the walk supports it (a
-  deeper pull-ahead keeps the earlier pull live for the extra steps, and the walk's live bytes and peak
-  count it), but the executor's double buffer has two slots indexed by step parity and there is no event
-  ring yet, so a pull issued more than one step ahead would be waited on in the wrong slot. 1 means the
+  `WalkPlan::pull_ahead`. A deeper pull-ahead keeps the earlier pull live for the extra steps (the walk's
+  live bytes and peak count it); the executor waits on a ring of `pull_ahead` + 1 event slots indexed by the
+  issuing step, so any depth works (the backend refuses a depth beyond the step count at load). 1 means the
   next step is pulled while this one computes, a ring of 2 visits.
   `ring_visits` (integer >= 2) is accepted as the same depth spelled the owner's way: pull_ahead =
   ring_visits − 1 ("keep x visits" is a ring of x). Both present must agree.

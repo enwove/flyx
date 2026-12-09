@@ -199,8 +199,12 @@ struct FlatResourcePlan {
   flyx_resource_plan* mutable_c_plan() { return &header; }
 };
 
+// When walk_plan is given, its placements ride along: Keep::resident becomes flyx_res_object::resident (the backend
+// pins those ranges at load) and its pull_ahead becomes the plan header's (the executor sizes its event ring from
+// it). Without it, resident is 0 everywhere and pull_ahead is 0 (the runtime's legacy default of 1).
 FlatResourcePlan flatten_resource_plan(const interfaces::ResourceManifest& manifest, const WalkResult& walk_result,
                                        const interfaces::ManifestRequest& req, uint64_t max_workspace_bytes = 0,
-                                       const std::unordered_map<uint64_t, uint64_t>* max_object_bytes = nullptr);
+                                       const std::unordered_map<uint64_t, uint64_t>* max_object_bytes = nullptr,
+                                       const WalkPlan* walk_plan = nullptr);
 
 }  // namespace flyx::plan

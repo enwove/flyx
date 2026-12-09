@@ -458,6 +458,13 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
 
     if (price_vmm) {
       if (s == 0) {
+        // Resident objects are mapped once at load (the backend pins them before step 0) and never unmapped by
+        // the walk, so their maps are priced here, at step 0, exactly once.
+        for (const auto& o : m.objects) {
+          if (plan.keep[size_t(o.id)] == Keep::resident && o.bytes > 0) {
+            sim_acquire(Piece{o.id, 0, o.bytes, 0}, w);
+          }
+        }
         for (const auto& p : r.pull_before_first) sim_acquire(p, w);
       }
       // Workspace delta remapping (uniform 1-granule handles, exact prefix preserve on shrink).
@@ -509,7 +516,8 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
 
 FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const WalkResult& walk_result,
                                        const interfaces::ManifestRequest& req, uint64_t max_workspace_bytes,
-                                       const std::unordered_map<uint64_t, uint64_t>* max_object_bytes) {
+                                       const std::unordered_map<uint64_t, uint64_t>* max_object_bytes,
+                                       const WalkPlan* walk_plan) {
   FlatResourcePlan out;
   out.names.reserve(manifest.objects.size());
   out.objects.reserve(manifest.objects.size());
@@ -530,6 +538,10 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
     fo.part = o.part;
     fo.slices = o.slices;
     fo.persistent = o.persistent ? 1 : 0;
+    fo.resident = (walk_plan && o.id >= 0 && size_t(o.id) < walk_plan->keep.size() &&
+                   walk_plan->keep[size_t(o.id)] == Keep::resident)
+                      ? 1
+                      : 0;
     fo.key = key;
     fo.bytes = o.bytes;
     fo.max_bytes = max_b;
@@ -586,6 +598,7 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
   out.header.sub_rows = req.sub_rows;
   out.header.order = req.order == interfaces::ManifestOrder::layer_by_layer ? 1 : 0;
   out.header.peak_bytes = walk_result.peak_bytes;
+  out.header.pull_ahead = walk_plan ? walk_plan->pull_ahead : 0;
   out.header.max_workspace_bytes = max_ws;
   out.header.objects = out.objects.empty() ? nullptr : out.objects.data();
   out.header.n_objects = uint32_t(out.objects.size());
