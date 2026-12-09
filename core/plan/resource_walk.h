@@ -129,6 +129,9 @@ struct WalkOptions {
   uint32_t stream_arena_kind_mask = ~0u;
   // Pack per-step workspace [s, s] into the same pre-mapped transient arena (false for decode plans).
   bool include_workspace_in_arena = true;
+  // Pack prefill Keep::lent lifetimes (e.g. run c's non-evicting row_result slices) into the same pre-mapped
+  // transient arena so allocate/release issue zero per-step cuMemMap/cuMemUnmap calls (false for decode plans).
+  bool include_lent_in_arena = false;
   // Granule size for computing granule-rounded held_peak_bytes when `vmm` is nullopt (default 2 MiB CUDA VMM granule).
   uint64_t held_granule_bytes = 2ull << 20;
   // Decode plans keep row_result buffers in the sequence round arena (never mapped through ObjectTable); exclude

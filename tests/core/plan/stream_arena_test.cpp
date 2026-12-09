@@ -606,6 +606,84 @@ void test_workspace_in_arena_reclaims_temporal_slack() {
         "unified temporal-slack held_peak_bytes matches backend publish sim byte-for-byte");
 }
 
+// Prefill Keep::lent row_result slices pack into the unified transient arena (zero per-step VMM map/unmap,
+// walk held_peak_bytes matches backend publish sim byte-for-byte).
+void test_lent_rows_packed_in_prefill_arena() {
+  ResourceManifest m;
+  const uint64_t MiB = 1ull << 20;
+  auto add_obj = [&](const char* name, ObjectKind k, OwnerKind ok, int idx, uint64_t bytes) {
+    ResourceObject o;
+    o.name = name;
+    o.kind = k;
+    o.owner = {ok, idx};
+    o.bytes = bytes;
+    return m.add_object(o);
+  };
+  const int w0 = add_obj("L0", ObjectKind::dense_weights, OwnerKind::layer, 0, 4 * MiB);
+  const int w1 = add_obj("L1", ObjectKind::dense_weights, OwnerKind::layer, 1, 4 * MiB);
+  const int r0 = add_obj("row0", ObjectKind::row_result, OwnerKind::visit, 0, 12 * MiB);
+  const int r1 = add_obj("row1", ObjectKind::row_result, OwnerKind::visit, 1, 12 * MiB);
+
+  ResourceStep s0, s1, s2;
+  s0.kind = StepKind::layer;
+  s0.visit = 0;
+  s0.physical_layer = 0;
+  s0.workspace_carry_bytes = 2 * MiB;
+  s0.uses = {{w0, 0, 4 * MiB, Access::read, 0, 0, 0, 0}, {r0, 0, 12 * MiB, Access::write, 12 * MiB, 0, 0, 0}};
+  s1.kind = StepKind::layer;
+  s1.visit = 1;
+  s1.physical_layer = 1;
+  s1.workspace_carry_bytes = 2 * MiB;
+  s1.uses = {{w1, 0, 4 * MiB, Access::read, 0, 0, 0, 0},
+             {r0, 0, 12 * MiB, Access::read, 0, 0, 0, 0},
+             {r1, 0, 12 * MiB, Access::write, 12 * MiB, 0, 0, 0}};
+  s2.kind = StepKind::head;
+  s2.visit = -1;
+  s2.physical_layer = -1;
+  s2.uses = {{r1, 0, 12 * MiB, Access::read, 0, 0, 0, 0}};
+  m.steps = {s0, s1, s2};
+
+  plan::WalkPlan wp = plan::floor_plan(m);
+  wp.keep[size_t(r0)] = plan::Keep::lent;
+  wp.keep[size_t(r1)] = plan::Keep::lent;
+
+  plan::VmmCostModel vm;
+  vm.granule_bytes = 2 * MiB;
+  vm.map_ms_per_granule = 0.05;
+  vm.unmap_ms_per_granule = 0.05;
+  vm.access_ms_per_granule = 0.01;
+
+  plan::WalkOptions wo_sep;
+  wo_sep.vmm = vm;
+  wo_sep.include_workspace_in_arena = true;
+  wo_sep.include_lent_in_arena = false;
+  const auto wr_sep = plan::walk(m, wp, wo_sep);
+
+  plan::WalkOptions wo_lent;
+  wo_lent.vmm = vm;
+  wo_lent.include_workspace_in_arena = true;
+  wo_lent.include_lent_in_arena = true;
+  const auto wr_lent = plan::walk(m, wp, wo_lent);
+  check(wr_sep.valid && wr_lent.valid, "lent-in-arena walks valid");
+  check(wr_sep.vmm_unmap_calls_total > 0, "unarena'd lent rows issue per-step unmaps");
+  check(wr_lent.vmm_unmap_calls_total == 0, "arena-packed lent rows issue zero per-step unmaps");
+
+  plan::StreamArenaOptions ao;
+  ao.include_workspace = true;
+  ao.include_lent = true;
+  const auto ap = plan::plan_stream_arena(m, wp, wr_lent, ao);
+  std::string verr;
+  check(ap.valid && plan::validate_stream_arena(m, wp, wr_lent, ap, &verr),
+        "lent-in-arena validates: " + verr);
+  ManifestRequest req;
+  req.rows = 16;
+  req.pass_rows = 16;
+  const auto flat = plan::flatten_resource_plan(m, wr_lent, req, 0, nullptr, &wp, &ap);
+  check(wr_lent.held_peak_bytes ==
+            plan::simulate_flat_plan_held_peak(*flat.c_plan(), ~0u, plan::kLegacyVmmGranuleBytes),
+        "lent-in-arena held_peak_bytes matches backend publish sim byte-for-byte");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -616,6 +694,7 @@ int main(int argc, char** argv) {
   test_contiguous_raw_split_and_kind_mask();
   test_walk_masked_arena_parity();
   test_workspace_in_arena_reclaims_temporal_slack();
+  test_lent_rows_packed_in_prefill_arena();
 
   if (argc > 2 && argv[2][0] != '\0') {
     run_real_model_suite(plans_dir, argv[2]);

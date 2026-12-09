@@ -683,6 +683,7 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
   StreamArenaOptions arena_opt;
   arena_opt.object_kind_mask = options.stream_arena_kind_mask;
   arena_opt.include_workspace = options.include_workspace_in_arena;
+  arena_opt.include_lent = options.include_lent_in_arena;
   const StreamArenaPlan arena = plan_stream_arena(m, plan, r, arena_opt);
   if (arena.valid) {
     r.stream_arena_bytes = arena.arena_bytes;
@@ -733,6 +734,7 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
     }
   };
   auto is_active_lent_piece = [&](const Piece& p) -> bool {
+    if (options.include_lent_in_arena) return false;
     if (p.bytes == 0 || p.object < 0 || size_t(p.object) >= m.objects.size()) return false;
     if (plan.keep[size_t(p.object)] != Keep::lent) return false;
     if (options.exclude_decode_lent_rows && m.objects[size_t(p.object)].kind == interfaces::ObjectKind::row_result)
@@ -808,7 +810,8 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
   for (size_t s = 0; s < n; ++s) {
     StepWalk& w = r.steps[s];
     const uint64_t unarena_ws = ws_in_arena ? 0 : w.workspace_bytes;
-    w.arena_live_bytes = w.resident_bytes + w.lent_bytes + r.stream_arena_bytes + unarena_ws;
+    const uint64_t unarena_lent = options.include_lent_in_arena ? 0 : w.lent_bytes;
+    w.arena_live_bytes = w.resident_bytes + unarena_lent + r.stream_arena_bytes + unarena_ws;
     if (w.arena_live_bytes > r.arena_peak_bytes || r.arena_peak_step < 0) {
       r.arena_peak_bytes = w.arena_live_bytes;
       r.arena_peak_step = int(s);
@@ -867,13 +870,15 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
         prev_ws_g = ws_g;
       }
 
-      // Only Keep::lent pieces map/unmap per step; Keep::streamed pieces copy into the pre-mapped transient arena
-      // with zero VMM calls.
-      for (const auto& p : w.allocate) {
-        if (plan.keep[size_t(p.object)] == Keep::lent) sim_acquire(p, w);
-      }
-      for (const auto& p : w.release) {
-        if (plan.keep[size_t(p.object)] == Keep::lent) sim_release(p, w);
+      // Only unarena'd Keep::lent pieces map/unmap per step; streamed and arena-packed lent pieces live in the
+      // pre-mapped transient arena with zero VMM calls.
+      if (!options.include_lent_in_arena) {
+        for (const auto& p : w.allocate) {
+          if (plan.keep[size_t(p.object)] == Keep::lent) sim_acquire(p, w);
+        }
+        for (const auto& p : w.release) {
+          if (plan.keep[size_t(p.object)] == Keep::lent) sim_release(p, w);
+        }
       }
 
       // finish_pass() unmaps remaining workspace after the final step (only if workspace was outside the arena).

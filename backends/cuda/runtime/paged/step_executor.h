@@ -118,8 +118,10 @@ class StepExecutor {
   // Optional per-step GPU + host + staging-thread JSON trace path (empty = disabled, zero overhead).
   // When multiple passes run in one process, writes both <stem>.pass<k>.json and <path> (latest pass).
   void set_trace_path(std::string path) {
-    trace_path_ = std::move(path);
-    trace_pass_index_ = 0;
+    if (trace_path_ != path) {
+      trace_path_ = std::move(path);
+      trace_pass_index_ = 0;
+    }
   }
   bool trace_enabled() const { return trace_enabled_; }
   void add_trace_rebind_ms(size_t step_index, double ms) {

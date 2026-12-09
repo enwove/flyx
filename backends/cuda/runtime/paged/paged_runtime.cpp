@@ -941,14 +941,14 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
   }
 
   // Prewarm to the simulated peaks (phase 4a already refused any peak over a pool cap, so this never silently
-  // under-caps). When all classes are paged (kAllObjectClasses), keep decode's created device granules warm in
-  // dev_pool_ across prefill (phase 0) instead of trimming 2,000+ handles before prefill and cuMemCreate-ing them
-  // right back on decode publish; trim only when unmigrated classes still need raw VRAM or on decode (phase 1).
+  // under-caps). When Class 5 (row_result) is active, there are no unmigrated prefill carried row buffers needing raw
+  // VRAM outside PagedRuntime, so keep decode's created device granules warm in dev_pool_ across prefill (phase 0)
+  // instead of releasing thousands of handles before prefill and cuMemCreate-ing them right back on decode publish.
+  const bool rows_paged = (active_classes_mask_ & object_class_bit(ObjectClass::row_result)) != 0u;
   if (simulate_pools) {
     if (peak_dev_bytes > dev_pool_.created_bytes()) {
       dev_pool_.prewarm(peak_dev_bytes);
-    } else if (dev_pool_.created_bytes() > peak_dev_bytes &&
-               (plan->phase != 0u || active_classes_mask_ != kAllObjectClasses)) {
+    } else if (dev_pool_.created_bytes() > peak_dev_bytes && (plan->phase != 0u || !rows_paged)) {
       const size_t lent = dev_pool_.lent_bytes();
       dev_pool_.trim(peak_dev_bytes > lent ? (peak_dev_bytes - lent) : 0);
     }

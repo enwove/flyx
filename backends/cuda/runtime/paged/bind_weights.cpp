@@ -301,7 +301,7 @@ bool is_object_resident(const PagedRuntime& rt, int tid) {
 // cudaHostAlloc/cudaFreeHost churn.
 struct ResidentCopyRing {
   static constexpr int kSlots = 2;
-  static constexpr size_t kChunkBytes = size_t(32) << 20;
+  static constexpr size_t kChunkBytes = size_t(64) << 20;
   static constexpr size_t kParallelThreshold = size_t(4) << 20;
 
   uint8_t* buf[kSlots] = {nullptr, nullptr};
@@ -1038,9 +1038,13 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
     const ProcessMemorySample pm = sample_process_memory();
     const size_t cur_ws = size_t(pm.working_set_bytes);
     const size_t avail_phys = size_t(pm.avail_phys_bytes);
-    const size_t pinned_headroom_needed = rt.reserved_host_pool_bytes() + (size_t(1) << 30);
+    // pinned_total (migrated pinned weight slabs) is already allocated and deducted from avail_phys; only the
+    // remaining unallocated pinned peak (host_pool KV/row scratch + staging ring) plus 1 GiB OS reserve needs room.
+    const size_t rem_pinned_need =
+        rt.reserved_host_pool_bytes() > pinned_total ? (rt.reserved_host_pool_bytes() - pinned_total) : 0;
+    const size_t pinned_headroom_needed = rem_pinned_need + (size_t(1) << 30);
     // Physical RAM already backing this process's working set plus free/standby physical RAM minus the
-    // pinned/OS reserve bounds how much private pageable weight RAM may be locked in the working set.
+    // remaining pinned/OS reserve bounds how much private pageable weight RAM may be locked in the working set.
     const size_t lock_budget =
         (cur_ws + avail_phys > pinned_headroom_needed)
             ? std::min(pageable_total, cur_ws + avail_phys - pinned_headroom_needed)

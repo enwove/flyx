@@ -55,6 +55,9 @@ struct StreamArenaOptions {
   // Pack each step's workspace as a transient [s, s] lifetime in the same pre-mapped arena (gated also by
   // object_kind_mask & kWorkspaceClassBit). Set false for decode plans, which do not use the streaming arena.
   bool include_workspace = true;
+  // Pack Keep::lent prefill lifetimes (e.g. run c's non-evicting row_result slices) into the same pre-mapped
+  // transient arena so allocate/release emit zero per-step cuMemMap/cuMemUnmap calls. Set false for decode plans.
+  bool include_lent = false;
 };
 
 // One live span of a streamed piece (object, slice, piece_offset, bytes) inside the streaming arena.
@@ -95,6 +98,7 @@ struct StreamArenaPlan {
   StreamArenaStrategy strategy = StreamArenaStrategy::largest_first;
   uint32_t object_kind_mask = ~0u;
   bool include_workspace = false;
+  bool include_lent = false;
 
   std::vector<StreamLifetime> lifetimes;
   std::vector<uint64_t> step_workspace_offsets;  // per step: aligned offset in arena, or ~0ull when outside arena / 0 B

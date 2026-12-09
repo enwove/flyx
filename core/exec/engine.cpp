@@ -14067,6 +14067,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     }
     detail.stream_arena_kind_mask = resource_active_classes_mask_;
     detail.include_workspace_in_arena = true;
+    detail.include_lent_in_arena = true;
     const plan::WalkResult check_wr = plan::walk(check_m, wp, detail);
     if (!check_wr.valid) {
       why = std::string("hand plan walk failed: ") + (check_wr.error ? check_wr.error : "invalid manifest");
@@ -14157,7 +14158,8 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   plan::FlatResourcePlan flat =
       plan::flatten_resource_plan(manifest, wr, primary_req, max_ws_bytes, &max_obj_bytes, &load_wp);
   flat.mutable_c_plan()->phase = 2u;  // load-time VA reservation + VMM cost probe (no physical pool prewarm)
-  if (hand_plan_host_peak > flat.mutable_c_plan()->host_peak_bytes) {
+  if (hand_plan_) {
+    // Use the validated hand plan's exact pinned peak (never the unoptimized floor_plan's ~18 GiB peak).
     flat.mutable_c_plan()->host_peak_bytes = hand_plan_host_peak;
   }
   flyx_res_vmm_cost measured_vmm{};
@@ -14524,6 +14526,7 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
   if (vmm_gran > 0) wopt.held_granule_bytes = vmm_gran;
   wopt.stream_arena_kind_mask = resource_active_classes_mask_;
   wopt.include_workspace_in_arena = true;
+  wopt.include_lent_in_arena = true;
   const plan::WalkResult wr = plan::walk(manifest, wp, wopt);
   if (!wr.valid) {
     resource_plan_error_ = wr.error ? wr.error : "invalid resource walk";
@@ -14533,6 +14536,7 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
   plan::StreamArenaOptions arena_opt;
   arena_opt.object_kind_mask = resource_active_classes_mask_;
   arena_opt.include_workspace = true;
+  arena_opt.include_lent = true;
   const plan::StreamArenaPlan arena_plan = plan::plan_stream_arena(manifest, wp, wr, arena_opt);
   std::string arena_why;
   if (!arena_plan.valid || !plan::validate_stream_arena(manifest, wp, wr, arena_plan, &arena_why)) {

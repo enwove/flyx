@@ -91,6 +91,10 @@ bool kind_in_mask(ObjectKind k, uint32_t mask) {
   return bit < 32u && (mask & (1u << bit)) != 0u;
 }
 
+bool keep_in_arena(Keep k, bool include_lent) {
+  return k == Keep::streamed || (include_lent && k == Keep::lent);
+}
+
 // Simulate per-object 2 MiB VMM granule map/unmap refcounts for streamed pieces (mirrors resource_walk.cpp).
 void count_legacy_vmm_granules(const ResourceManifest& m, const WalkPlan& wp, const WalkResult& walk, uint64_t gran,
                                uint32_t object_kind_mask, uint64_t* out_mapped, uint64_t* out_unmapped) {
@@ -146,6 +150,7 @@ StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
   plan.object_kind_mask = options.object_kind_mask;
   const bool pack_workspace = options.include_workspace && ((options.object_kind_mask & kWorkspaceClassBit) != 0u);
   plan.include_workspace = pack_workspace;
+  plan.include_lent = options.include_lent;
   const int n_steps = int(walk.steps.size());
   plan.step_pull_copies.resize(size_t(n_steps));
   plan.step_workspace_offsets.assign(size_t(n_steps), ~uint64_t(0));
@@ -153,11 +158,11 @@ StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
   count_legacy_vmm_granules(m, wp, walk, options.legacy_vmm_granule_bytes, options.object_kind_mask,
                             &plan.legacy_vmm_mapped_granules, &plan.legacy_vmm_unmapped_granules);
 
-  // ---- 2. Extract exact [acquire_step, release_step] lifetimes for every Keep::streamed piece in object_kind_mask
+  // ---- 2. Extract exact [acquire_step, release_step] lifetimes for every arena-packed piece in object_kind_mask
   std::map<PieceKey, std::deque<int>> open_by_key;
   auto open_piece = [&](const Piece& p, int acquire_step, bool from_pull) -> bool {
     if (p.object < 0 || size_t(p.object) >= m.objects.size()) return false;
-    if (wp.keep[size_t(p.object)] != Keep::streamed) return true;  // resident / lent / host_read skip arena
+    if (!keep_in_arena(wp.keep[size_t(p.object)], options.include_lent)) return true;  // resident / host_read / unarena'd lent skip arena
     if (!kind_in_mask(m.objects[size_t(p.object)].kind, options.object_kind_mask)) return true;
     if (p.bytes == 0) return true;
     StreamLifetime lt;
@@ -189,7 +194,7 @@ StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
     }
     for (const Piece& p : sw.release) {
       if (p.object < 0 || size_t(p.object) >= m.objects.size()) return fail_plan("step release references invalid id");
-      if (wp.keep[size_t(p.object)] != Keep::streamed ||
+      if (!keep_in_arena(wp.keep[size_t(p.object)], options.include_lent) ||
           !kind_in_mask(m.objects[size_t(p.object)].kind, options.object_kind_mask) || p.bytes == 0)
         continue;
       const PieceKey key{p.object, p.slice, p.offset, p.bytes};
@@ -537,7 +542,8 @@ bool validate_stream_arena(const ResourceManifest& m, const WalkPlan& wp, const 
   std::map<int, uint64_t> block_min_offset;
   for (const StreamLifetime& lt : plan.lifetimes) {
     if (lt.object < 0 || size_t(lt.object) >= m.objects.size()) return fail("lifetime has invalid object id");
-    if (wp.keep[size_t(lt.object)] != Keep::streamed) return fail("non-streamed object placed in streaming arena");
+    if (!keep_in_arena(wp.keep[size_t(lt.object)], plan.include_lent))
+      return fail("non-streamed object placed in streaming arena");
     if (!kind_in_mask(m.objects[size_t(lt.object)].kind, plan.object_kind_mask))
       return fail("filtered-out object kind placed in streaming arena");
     if (lt.first_live_step < 0 || lt.release_step < lt.first_live_step || lt.release_step >= n_steps) {
@@ -579,10 +585,11 @@ bool validate_stream_arena(const ResourceManifest& m, const WalkPlan& wp, const 
   if (plan.object_kind_mask == ~0u) {
     for (int s = 0; s < n_steps; ++s) {
       const uint64_t want = walk.steps[size_t(s)].streamed_bytes + walk.steps[size_t(s)].prefetch_bytes +
+                            (plan.include_lent ? walk.steps[size_t(s)].lent_bytes : 0) +
                             (plan.include_workspace ? walk.steps[size_t(s)].workspace_bytes : 0);
       if (step_sum[size_t(s)] != want) {
         return fail("step " + std::to_string(s) + " transient live sum (" + std::to_string(step_sum[size_t(s)]) +
-                    ") != walk streamed+prefetch+workspace (" + std::to_string(want) + ")");
+                    ") != walk streamed+prefetch+lent+workspace (" + std::to_string(want) + ")");
       }
     }
   }
