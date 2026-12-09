@@ -614,27 +614,33 @@ int main() {
               std::to_string(r.stage_ring_bytes) + ")");
   }
   {
-    // S1: resident weight slabs are allocated at their recorded tier and must be counted in host accounting
-    // (pageable_bytes / private_pageable_bytes when host=pageable, host_peak_bytes when host=pinned).
+    // Unified host-copy rule: un-evicted resident weights need 0 host copy; resident weights moved off GPU
+    // in another session phase (`moves_off_device_in_other_phase=1`) allocate at their recorded tier and
+    // count in private_pageable_bytes (host=pageable) or host_peak_bytes (host=pinned).
     ResourceManifest m;
     const int w = add(m, "w_res", ObjectKind::dense_weights, OwnerKind::layer, 0, 4096);
     const auto rd = [](int o, uint64_t b) { return StepUse{o, 0, b, Access::read, 0, 0, 0, 0}; };
     m.steps.push_back(step("s0", 0, {rd(w, 4096)}));
     plan::WalkPlan wp = plan::floor_plan(m);
     wp.keep[size_t(w)] = plan::Keep::resident;
-
     wp.host_pageable.assign(m.objects.size(), 1);
+    const auto r_unmoved = plan::walk(m, wp);
+    check(r_unmoved.valid && r_unmoved.resident_bytes == 4096 && r_unmoved.pageable_bytes == 0 &&
+              r_unmoved.private_pageable_bytes == 0 && r_unmoved.host_peak_bytes == 0,
+          "session-resident weight with no other-phase eviction counts 0 host bytes");
+
+    wp.moves_off_device_in_other_phase = {1};
     const auto r_pg = plan::walk(m, wp);
     check(r_pg.valid && r_pg.resident_bytes == 4096 && r_pg.pageable_bytes == 4096 &&
               r_pg.private_pageable_bytes == 4096 && r_pg.host_peak_bytes == 0,
-          "S1: resident pageable weight counts in pageable_bytes and private_pageable_bytes");
+          "S1+solver: other-phase-evicted resident pageable weight counts in pageable_bytes and private_pageable_bytes");
 
     wp.host_pageable[size_t(w)] = 0;
     const auto r_pin = plan::walk(m, wp);
     check(r_pin.valid && r_pin.resident_bytes == 4096 && r_pin.pageable_bytes == 0 &&
               r_pin.host_peak_bytes == 4096 &&
               r_pin.host_peak_by_kind[size_t(ObjectKind::dense_weights)] == 4096,
-          "S1: resident pinned weight counts in host_peak_bytes and host_peak_by_kind");
+          "S1+solver: other-phase-evicted resident pinned weight counts in host_peak_bytes and host_peak_by_kind");
   }
   {
     // S4/S5: variable-size multi-piece ring sizing (mixed alignment & wrap gaps across pull_ahead=1/2, stage_ahead=2/3)
@@ -787,9 +793,9 @@ int main() {
     const auto r = plan::walk(m, wp);
     check(r.valid, "multi-piece pageable walk is valid");
     check(r.stage_before_first.size() == 4, "all 4 expert groups staged together before first step");
-    // 4 x 200 = 800 B simultaneously live + 200 B wrap slack = 1000 B (strictly > (pull_ahead+1)*200 = 400 B).
-    check(r.stage_ring_bytes == 4 * 200 + 200,
-          "multi-piece staging ring holds full in-flight batch + wrap slack (1000 B)");
+    // 4 x 200 = 800 B staged consecutively before step 0 without wrapping (strictly > (pull_ahead+1)*200 = 400 B).
+    check(r.stage_ring_bytes == 4 * 200,
+          "multi-piece staging ring holds full in-flight batch (800 B)");
   }
   {
     // S2: decode Keep::lent row_result pieces live in the seq round arena (never ObjectTable), so decode walk +

@@ -2186,6 +2186,9 @@ void test_pageable_guards_and_variable_size_ring() {
     compute.create();
     rt.executor().reset_stats();
     rt.executor().start_pass(rt.lists(), compute);
+    // Walk's stage_ring_bytes must equal both backend's compute_stage_ring_bytes and the actual
+    // allocated StepExecutor::stage_ring_bytes() byte for byte.
+    EXPECT(flyx::cuda::paged::compute_stage_ring_bytes(rt.lists()) == wr.stage_ring_bytes);
     size_t next_obj = 0;
     for (int s = 0; s < 10; ++s) {
       rt.executor().begin_step(size_t(s));
@@ -2204,6 +2207,7 @@ void test_pageable_guards_and_variable_size_ring() {
       }
       rt.executor().end_step(size_t(s));
     }
+    EXPECT(rt.executor().stage_ring_bytes() == wr.stage_ring_bytes);
     rt.executor().finish_pass();
     EXPECT(rt.executor().stats().stage_bytes == total_staged);
     for (uint8_t* b : bufs) std::free(b);

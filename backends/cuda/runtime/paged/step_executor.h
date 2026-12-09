@@ -128,6 +128,7 @@ class StepExecutor {
 
   const StepExecStats& stats() const { return stats_; }
   void reset_stats() { stats_.reset(); }
+  size_t stage_ring_bytes() const { return stage_buf_bytes_; }
   cudaStream_t copy_stream() const { return copy_stream_; }
 
   using StageBytesCallback = std::function<void(int64_t)>;

@@ -99,9 +99,9 @@ void verify_json_roundtrip_and_fit(const ResourceManifest& m, const ResidencySol
     }
   }
   check(tier_match, std::string(label) + ": host_pageable[] round-trips bit-for-bit on streamed objects");
-  check(plan::check_hand_plan_fit(res.walk_result, m, budgets.device_bytes, budgets.pinned_bytes, &err,
-                                  budgets.ram_bytes),
-        std::string(label) + ": passes check_hand_plan_fit (" + err + ")");
+  const bool fit_ok =
+      plan::check_hand_plan_fit(res.walk_result, m, budgets.device_bytes, budgets.pinned_bytes, &err, budgets.ram_bytes);
+  check(fit_ok, std::string(label) + ": passes check_hand_plan_fit (" + err + ")");
   if (budgets.device_bytes > 0) {
     check(res.held_vram_bytes <= budgets.device_bytes, std::string(label) + ": held VRAM <= device budget");
   }
@@ -206,6 +206,7 @@ void test_exact_solver_and_json_roundtrip() {
   in.candidate_pull_ahead = {1};
   in.candidate_stage_ahead = {1};
   in.plan_name = "exact-toy";
+  in.held_granule_bytes = 1;
 
   const auto res = plan::solve_prefill_residency(in);
   check(res.ok && res.search_method == "exact_branch_and_bound", "exact branch-and-bound used on small manifest");
@@ -244,6 +245,7 @@ void test_pinned_tier_shrinks_stage_ring() {
   in.speeds.stage_bytes_per_ms = 25.0;
   in.candidate_pull_ahead = {1};
   in.candidate_stage_ahead = {1};
+  in.held_granule_bytes = 1;
 
   const auto res = plan::solve_prefill_residency(in);
   check(res.ok, "solver finds pinned-embed + pageable-layers solution under tight pinned budget: " + res.error);
@@ -270,6 +272,7 @@ void test_tight_ram_solved_by_gpu_residency() {
   in.budgets.device_bytes = 2000;
   in.budgets.pinned_bytes = 500;
   in.budgets.ram_bytes = 500;
+  in.held_granule_bytes = 1;
   in.speeds.step_compute_ms = {10.0, 10.0, 10.0, 10.0};
   in.speeds.pcie_h2d_bytes_per_ms = 50.0;
   in.speeds.pcie_d2h_bytes_per_ms = 50.0;
@@ -346,6 +349,7 @@ void test_monotonic_device_budget_sweep_synthetic() {
   in.speeds.stage_bytes_per_ms = 10000.0;
   in.candidate_pull_ahead = {1};
   in.candidate_stage_ahead = {1};
+  in.held_granule_bytes = 1;
 
   // Sweep device budget from generous down to below floor.
   const uint64_t hi = floor_wr.arena_peak_bytes + 512 * 1024;
@@ -452,6 +456,7 @@ void test_joint_shape_and_residency_tradeoff() {
   in.budgets.ram_bytes = 8192ull << 10;
   in.candidate_pull_ahead = {1};
   in.candidate_stage_ahead = {1};
+  in.held_granule_bytes = 1;
   const auto wide_res = plan::solve_prefill_residency(in);
   check(wide_res.ok, "joint wide solve succeeded (" + wide_res.error + ")");
   check(wide_res.evaluated_shapes.size() >= 4, "joint solve evaluated multiple candidate shapes");
@@ -553,6 +558,7 @@ void test_row_result_hold_decision() {
   in.speeds.stage_bytes_per_ms = in.speeds.pcie_h2d_bytes_per_ms;
   in.candidate_pull_ahead = {1};
   in.candidate_stage_ahead = {1};
+  in.held_granule_bytes = 1;
 
   // Fixed spill baseline (optimize_row_result_hold = false).
   in.optimize_row_result_hold = false;
@@ -618,8 +624,10 @@ void test_row_result_hold_decision() {
   wp_h0.hold_between_uses[3] = 1;
   plan::WalkPlan wp_both = wp_h0;
   wp_both.hold_between_uses[4] = 1;
-  const uint64_t held_h0 = plan::walk(m3, wp_h0).arena_peak_bytes;
-  const uint64_t held_both = plan::walk(m3, wp_both).arena_peak_bytes;
+  plan::WalkOptions wo1;
+  wo1.held_granule_bytes = 1;
+  const uint64_t held_h0 = plan::walk(m3, wp_h0, wo1).arena_peak_bytes;
+  const uint64_t held_both = plan::walk(m3, wp_both, wo1).arena_peak_bytes;
   check(held_both > held_h0, "3-slice holding both row_results requires strictly more held VRAM than holding one");
 
   ResidencySolverInput in3 = in;

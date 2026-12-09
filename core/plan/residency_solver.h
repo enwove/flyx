@@ -189,6 +189,8 @@ struct ResidencySolverInput {
   std::string model_name;
   // Mask passed to WalkOptions::stream_arena_kind_mask (~0u = all kinds).
   uint32_t stream_arena_kind_mask = ~0u;
+  // Granule size passed to WalkOptions::held_granule_bytes (default 2 MiB CUDA VMM granule).
+  uint64_t held_granule_bytes = 2ull << 20;
 };
 
 struct ResidencySolverResult {

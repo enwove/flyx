@@ -580,6 +580,48 @@ void ring2_on_inkling_manifest(const std::string& plans_dir) {
                     (unsigned long long)pwr.host_peak_by_kind[size_t(ObjectKind::kv_exact)],
                     (unsigned long long)pwr.host_peak_by_kind[size_t(ObjectKind::row_result)],
                     (unsigned long long)pwr.host_peak_by_kind[size_t(ObjectKind::staging)]);
+        // Composition test on the real Inkling-2-Mini manifest covering all three host-copy rules:
+        // (1) Session-resident weights (L0-L3 resident in both prefill & decode) get zero host copy;
+        // (2) A prefill-resident weight evicted by decode (L4 moves_off_device_in_other_phase=1) gets a host
+        //     copy following its plan tier (pageable -> private_pageable_bytes);
+        // (3) Decode host_read objects (embed + L20-23 cold experts) stay pinned via apply_pinned_object_keys,
+        //     and check_hand_plan_fit charges only net private bytes (private - min(private, legacy_freed)).
+        {
+          plan::WalkPlan comp = pwp;
+          comp.moves_off_device_in_other_phase.assign(m.objects.size(), 0);
+          uint64_t stayed_res_bytes = 0;
+          uint64_t evicted_res_bytes = 0;
+          for (const auto& o : m.objects) {
+            if (o.owner.kind == OwnerKind::layer && o.owner.index >= 0 && o.owner.index <= 3 &&
+                (o.kind == ObjectKind::dense_weights || o.kind == ObjectKind::expert_group)) {
+              comp.keep[size_t(o.id)] = Keep::resident;
+              stayed_res_bytes += o.bytes;
+            } else if (o.owner.kind == OwnerKind::layer && o.owner.index == 4 &&
+                       (o.kind == ObjectKind::dense_weights || o.kind == ObjectKind::expert_group)) {
+              comp.keep[size_t(o.id)] = Keep::resident;
+              comp.moves_off_device_in_other_phase[size_t(o.id)] = 1;
+              comp.host_pageable[size_t(o.id)] = 1;
+              evicted_res_bytes += o.bytes;
+            }
+          }
+          plan::apply_pinned_object_keys(m, dec_pinned, &comp);
+          const auto cwr = plan::walk(m, comp, popt);
+          check(cwr.valid, "real-manifest 3-rule host-copy composition walk is valid");
+          check(stayed_res_bytes > 0 && evicted_res_bytes > 0 &&
+                    cwr.other_phase_host_bytes == evicted_res_bytes,
+                "real manifest: session-resident L0-3 get 0 host copy while other-phase-evicted L4 gets exact host copy");
+          const uint64_t expected_priv = uwr.private_pageable_bytes - stayed_res_bytes;
+          check(cwr.private_pageable_bytes == expected_priv,
+                "real manifest: composition keeps L4 private-pageable, L0-3 host-free, and decode host_read pinned");
+          const uint64_t dev_ok = cwr.held_peak_bytes;
+          const uint64_t pin_ok = cwr.host_peak_bytes;
+          const uint64_t legacy_freed = 8ull << 30;
+          const uint64_t net_priv = cwr.private_pageable_bytes - std::min(cwr.private_pageable_bytes, legacy_freed);
+          check(plan::check_hand_plan_fit(cwr, m, dev_ok, pin_ok, &err, net_priv, legacy_freed),
+                "real manifest: net private RAM fit passes at exact net_priv with legacy_freed credit (" + err + ")");
+          check(!plan::check_hand_plan_fit(cwr, m, dev_ok, pin_ok, &err, net_priv - 1, legacy_freed),
+                "real manifest: net private RAM fit refuses at net_priv - 1");
+        }
       }
     }
   } else {

@@ -35,9 +35,13 @@ uint64_t ceil_granules(uint64_t bytes, uint64_t gran) {
   return (bytes + gran - 1) / gran;
 }
 
+uint64_t held_vram_of(const WalkResult& wr) {
+  return wr.held_peak_bytes > 0 ? wr.held_peak_bytes : wr.arena_peak_bytes;
+}
+
 bool fits_budgets(const WalkResult& wr, const PrefillBudgets& budgets) {
   if (!wr.valid) return false;
-  if (budgets.device_bytes > 0 && wr.arena_peak_bytes > budgets.device_bytes) return false;
+  if (budgets.device_bytes > 0 && held_vram_of(wr) > budgets.device_bytes) return false;
   if (budgets.pinned_bytes > 0 && wr.host_peak_bytes > budgets.pinned_bytes) return false;
   const uint64_t private_ram = wr.host_peak_bytes + wr.private_pageable_bytes;
   if (budgets.ram_bytes > 0 && private_ram > budgets.ram_bytes) return false;
@@ -61,7 +65,7 @@ bool better_plan(const PassTiming& a_t, const WalkResult& a_w, const PassTiming&
   const uint64_t a_ram = private_ram_of(a_w);
   const uint64_t b_ram = private_ram_of(b_w);
   if (a_ram != b_ram) return a_ram < b_ram;
-  if (a_w.arena_peak_bytes != b_w.arena_peak_bytes) return a_w.arena_peak_bytes < b_w.arena_peak_bytes;
+  if (held_vram_of(a_w) != held_vram_of(b_w)) return held_vram_of(a_w) < held_vram_of(b_w);
   return a_w.host_peak_bytes < b_w.host_peak_bytes;
 }
 
@@ -1240,6 +1244,7 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
   WalkOptions wopt;
   wopt.vmm = input.speeds.vmm;
   wopt.stream_arena_kind_mask = input.stream_arena_kind_mask;
+  wopt.held_granule_bytes = input.held_granule_bytes;
   wopt.stage_bw_bytes_per_ms = input.speeds.stage_bytes_per_ms;
 
   EvaluatedPlan global_best;
@@ -1296,7 +1301,7 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
           return c_ram <= b_ram;
         };
         auto dev_fits = [&](const EvaluatedPlan& cand) {
-          return input.budgets.device_bytes == 0 || cand.wr.arena_peak_bytes <= input.budgets.device_bytes;
+          return input.budgets.device_bytes == 0 || held_vram_of(cand.wr) <= input.budgets.device_bytes;
         };
         auto pinned_fits = [&](const EvaluatedPlan& cand) {
           return input.budgets.pinned_bytes == 0 || cand.wr.host_peak_bytes <= input.budgets.pinned_bytes;
@@ -1321,10 +1326,10 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
           }
           // Fast floor refusal when even emptying the entire streaming arena cannot fit device_bytes.
           if (input.budgets.device_bytes > 0 &&
-              cur.wr.arena_peak_bytes > input.budgets.device_bytes + cur.wr.stream_arena_bytes) {
+              held_vram_of(cur.wr) > input.budgets.device_bytes + cur.wr.stream_arena_bytes) {
             std::ostringstream ss;
             ss << "pull_ahead=" << pull_ahead << " floor non-arena VRAM ("
-               << (cur.wr.arena_peak_bytes - cur.wr.stream_arena_bytes) << " B, held=" << cur.wr.arena_peak_bytes
+               << (held_vram_of(cur.wr) - cur.wr.stream_arena_bytes) << " B, held=" << held_vram_of(cur.wr)
                << " B) exceeds device budget (" << input.budgets.device_bytes << " B)";
             last_infeasible_reason = ss.str();
             return cur;
@@ -1338,7 +1343,7 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
               hold_flags[size_t(id)] = 0;
               EvaluatedPlan cand = evaluate_residency(m, classes, meta, res_counts, hold_flags, pull_ahead, stage_ahead,
                                                       input, wopt, &out.walks_evaluated);
-              if (cand.wr.valid && cand.wr.arena_peak_bytes < cur.wr.arena_peak_bytes) {
+              if (cand.wr.valid && held_vram_of(cand.wr) < held_vram_of(cur.wr)) {
                 cur = std::move(cand);
               } else {
                 hold_flags[size_t(id)] = 1;
@@ -1412,9 +1417,8 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
               if (!cand.timing.valid || !dev_fits(cand) || !pinned_fits(cand) || !ram_ok_or_improved(cand, cur)) return;
               const double dt = cur.timing.total_ms - cand.timing.total_ms;
               if (dt <= kMsEps) return;
-              const uint64_t dv = cand.wr.arena_peak_bytes > cur.wr.arena_peak_bytes
-                                      ? (cand.wr.arena_peak_bytes - cur.wr.arena_peak_bytes)
-                                      : 0;
+              const uint64_t dv =
+                  held_vram_of(cand.wr) > held_vram_of(cur.wr) ? (held_vram_of(cand.wr) - held_vram_of(cur.wr)) : 0;
               const double density = (dv == 0) ? (1e30 + dt) : (dt / double(dv));
               if (density > best_density + 1e-18 ||
                   (std::abs(density - best_density) <= 1e-18 && (best_g >= 0 || best_rr >= 0) &&
@@ -1642,7 +1646,7 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
         } else {
           std::ostringstream ss;
           ss << "pull_ahead=" << pull_ahead << " stage_ahead=" << stage_ahead << " infeasible: held_vram="
-             << cur.wr.arena_peak_bytes << "/" << input.budgets.device_bytes
+             << held_vram_of(cur.wr) << "/" << input.budgets.device_bytes
              << " pinned=" << cur.wr.host_peak_bytes << "/" << input.budgets.pinned_bytes
              << " ram=" << private_ram_of(cur.wr) << "/" << input.budgets.ram_bytes;
           last_infeasible_reason = ss.str();
@@ -1668,7 +1672,7 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
   out.walk_plan = std::move(global_best.wp);
   out.walk_result = std::move(global_best.wr);
   out.timing = std::move(global_best.timing);
-  out.held_vram_bytes = out.walk_result.arena_peak_bytes;
+  out.held_vram_bytes = held_vram_of(out.walk_result);
   out.pinned_peak_bytes = out.walk_result.host_peak_bytes;
   out.private_host_ram_bytes = private_ram_of(out.walk_result);
   out.row_result_pinned_peak_bytes = out.walk_result.host_peak_by_kind[size_t(ObjectKind::row_result)];
