@@ -301,6 +301,7 @@ int ObjectTable::add_object(const ObjectDesc& desc) {
     rec.host_granules.assign(n_granules, 0);
     rec.external_host = desc.external_host;
     rec.external_host_bytes = desc.external_host_bytes;  // exact bound-buffer length (required when bound, M-6)
+    rec.external_host_alloc_base = desc.external_host;
     rec.map_mode = DeviceMapMode::none;
     rec.host_valid.clear();
     rec.dirty_ranges.clear();
@@ -322,7 +323,8 @@ int ObjectTable::add_object(const ObjectDesc& desc) {
   return id;
 }
 
-void ObjectTable::bind_external_host(int id, uint8_t* host_ptr, bool has_copy, size_t valid_bytes) {
+void ObjectTable::bind_external_host(int id, uint8_t* host_ptr, bool has_copy, size_t valid_bytes,
+                                     const uint8_t* alloc_base) {
   auto& rec = get(id);
   if (has_copy && !host_ptr) {
     throw std::invalid_argument("paged ObjectTable::bind_external_host: has_copy requires non-null host_ptr for " +
@@ -340,6 +342,7 @@ void ObjectTable::bind_external_host(int id, uint8_t* host_ptr, bool has_copy, s
   // Remember the buffer's length so host ranges past it can be refused instead of overflowing the caller's pinned
   // allocation. The length is always explicit (M-6); a null bind records no buffer.
   rec.external_host_bytes = host_ptr ? valid_bytes : 0;
+  rec.external_host_alloc_base = host_ptr ? (alloc_base ? alloc_base : host_ptr) : nullptr;
   rec.host_valid.clear();
   if (has_copy) {
     add_interval(rec.host_valid, 0, rec.external_host_bytes);

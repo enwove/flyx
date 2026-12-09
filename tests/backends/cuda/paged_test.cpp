@@ -1714,6 +1714,7 @@ void test_mask_gates_resident_collection() {
 
     auto dropped = flat;
     dropped.objects[0].resident = 0;
+    dropped.objects[0].keep = FLYX_RES_KEEP_STREAMED;
     rt.set_active_classes_mask(0);
     rt.load_plan(dropped.c_plan());
     EXPECT(rt.resident_pieces().size() == 1);  // inactive class: pin carried, not retired under it
@@ -1988,7 +1989,8 @@ void test_stream_arena_coalesced_expert_copies() {
     uint32_t* dst = host_packed + size_t(e) * (exp_bytes / 4);
     for (size_t i = 0; i < exp_bytes / 4; ++i) dst[i] = uint32_t(0xE0000000u + (e << 20)) + uint32_t(i);
     const int tid = rt.find_object_by_key(flat.objects[size_t(e)].key);
-    rt.objects().bind_external_host(tid, reinterpret_cast<uint8_t*>(dst), true, exp_bytes);
+    rt.objects().bind_external_host(tid, reinterpret_cast<uint8_t*>(dst), true, exp_bytes,
+                                    reinterpret_cast<const uint8_t*>(host_packed));
   }
 
   CudaStream compute;
@@ -3107,41 +3109,56 @@ int main() {
     std::printf("paged_test: no CUDA device, skipping\n");
     return 77;
   }
-  test_page_pool_edge_cases();
-  test_delta_remap_and_shrink_preservation();
-  test_pull_without_host_copy_throws();
-  test_nonzero_offsets_slices_and_partial_writeback();
-  test_async_overlap_untimed_and_deferred_timing();
-  test_release_pull_overlap_rejected();
-  test_error_injection_and_state_machine();
-  test_unmap_without_pinned_destination();
-  test_paged_runtime_walk_integration_and_stats_parity();
-  test_audit_enabled_lifecycle();
-  test_resident_objects_pinned_at_load();
-  test_abort_pass_releases_acquisitions();
-  test_dirty_tracking_and_persistent_guard();
-  test_external_host_length_checked();
-  test_map_mode_exclusivity();
-  test_prewarm_refuses_over_cap_plan();
-  test_pull_ahead_ring();
-  test_finish_pass_refuses_unreleased_acquisitions();
-  test_pull_clears_dirty_on_completion();
-  test_pull_ahead_bounds();
-  test_resident_resize_preserves_contents();
-  test_pin_failure_leaves_old_plan_live();
-  test_mask_gates_resident_collection();
-  test_external_length_required();
-  test_pageable_stage_pull();
-  test_stream_arena_zero_vmm_and_grow_at_publish();
-  test_stream_arena_coalesced_expert_copies();
-  test_stream_arena_looped_offset_reuse_and_wb_hazard();
-  test_decode_plan_streamed_refused();
-  test_expert_range_and_disjoint_pin_peak();
-  test_stream_arena_mixed_resident_streamed_and_decode_retire();
-  test_stream_arena_rebind_kv_and_weights_end_to_end();
-  test_stream_arena_overlap_guard();
-  test_stream_arena_rebind_row_pointers_and_restore();
-  test_stream_arena_row_multislice_and_host_release_sync();
+  auto run = [&](const char* name, void (*fn)()) {
+    try {
+      fn();
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "EXCEPTION in %s: %s\n", name, e.what());
+      (void)cudaGetLastError();
+      ++g_failed;
+    } catch (...) {
+      std::fprintf(stderr, "UNKNOWN EXCEPTION in %s\n", name);
+      (void)cudaGetLastError();
+      ++g_failed;
+    }
+  };
+  run("test_page_pool_edge_cases", test_page_pool_edge_cases);
+  run("test_delta_remap_and_shrink_preservation", test_delta_remap_and_shrink_preservation);
+  run("test_pull_without_host_copy_throws", test_pull_without_host_copy_throws);
+  run("test_nonzero_offsets_slices_and_partial_writeback", test_nonzero_offsets_slices_and_partial_writeback);
+  run("test_async_overlap_untimed_and_deferred_timing", test_async_overlap_untimed_and_deferred_timing);
+  run("test_release_pull_overlap_rejected", test_release_pull_overlap_rejected);
+  run("test_error_injection_and_state_machine", test_error_injection_and_state_machine);
+  run("test_unmap_without_pinned_destination", test_unmap_without_pinned_destination);
+  run("test_paged_runtime_walk_integration_and_stats_parity", test_paged_runtime_walk_integration_and_stats_parity);
+  run("test_audit_enabled_lifecycle", test_audit_enabled_lifecycle);
+  run("test_resident_objects_pinned_at_load", test_resident_objects_pinned_at_load);
+  run("test_abort_pass_releases_acquisitions", test_abort_pass_releases_acquisitions);
+  run("test_dirty_tracking_and_persistent_guard", test_dirty_tracking_and_persistent_guard);
+  run("test_external_host_length_checked", test_external_host_length_checked);
+  run("test_map_mode_exclusivity", test_map_mode_exclusivity);
+  run("test_prewarm_refuses_over_cap_plan", test_prewarm_refuses_over_cap_plan);
+  run("test_pull_ahead_ring", test_pull_ahead_ring);
+  run("test_finish_pass_refuses_unreleased_acquisitions", test_finish_pass_refuses_unreleased_acquisitions);
+  run("test_pull_clears_dirty_on_completion", test_pull_clears_dirty_on_completion);
+  run("test_pull_ahead_bounds", test_pull_ahead_bounds);
+  run("test_resident_resize_preserves_contents", test_resident_resize_preserves_contents);
+  run("test_pin_failure_leaves_old_plan_live", test_pin_failure_leaves_old_plan_live);
+  run("test_mask_gates_resident_collection", test_mask_gates_resident_collection);
+  run("test_external_length_required", test_external_length_required);
+  run("test_pageable_stage_pull", test_pageable_stage_pull);
+  run("test_stream_arena_zero_vmm_and_grow_at_publish", test_stream_arena_zero_vmm_and_grow_at_publish);
+  run("test_stream_arena_coalesced_expert_copies", test_stream_arena_coalesced_expert_copies);
+  run("test_stream_arena_looped_offset_reuse_and_wb_hazard", test_stream_arena_looped_offset_reuse_and_wb_hazard);
+  run("test_decode_plan_streamed_refused", test_decode_plan_streamed_refused);
+  run("test_expert_range_and_disjoint_pin_peak", test_expert_range_and_disjoint_pin_peak);
+  run("test_stream_arena_mixed_resident_streamed_and_decode_retire",
+      test_stream_arena_mixed_resident_streamed_and_decode_retire);
+  run("test_stream_arena_rebind_kv_and_weights_end_to_end", test_stream_arena_rebind_kv_and_weights_end_to_end);
+  run("test_stream_arena_overlap_guard", test_stream_arena_overlap_guard);
+  run("test_stream_arena_rebind_row_pointers_and_restore", test_stream_arena_rebind_row_pointers_and_restore);
+  run("test_stream_arena_row_multislice_and_host_release_sync",
+      test_stream_arena_row_multislice_and_host_release_sync);
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);
     return 1;

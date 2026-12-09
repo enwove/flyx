@@ -428,6 +428,7 @@ void StepExecutor::issue_pull(const std::vector<StepPiece>& pieces, cudaEvent_t 
   struct ResolvedPull {
     const StepPiece* piece = nullptr;
     const uint8_t* src = nullptr;
+    const uint8_t* alloc_base = nullptr;  // distinct CUDA host allocations cannot be merged into one cudaMemcpyAsync
   };
   std::vector<ResolvedPull> resolved;
   resolved.reserve(bound.size());
@@ -435,39 +436,52 @@ void StepExecutor::issue_pull(const std::vector<StepPiece>& pieces, cudaEvent_t 
     for (const auto& p : bound) {
       const auto& rec = table_.get(p.object);
       const uint8_t* src_ptr = rec.host_ptr() + p.offset;
+      const uint8_t* alloc_base = rec.host_alloc_base();
       for (auto it = stage_pending_.begin(); it != stage_pending_.end(); ++it) {
         if (it->piece.object == p.object && it->piece.offset == p.offset && it->piece.bytes == p.bytes) {
           wait_stage(it->seq);
           src_ptr = stage_ring_[size_t(it->slot)];
+          alloc_base = src_ptr;  // each stage_ring_ slot is its own cudaHostAlloc
           consumed_stages.push_back(*it);
           stage_pending_.erase(it);
           break;
         }
       }
-      resolved.push_back({&p, src_ptr});
+      resolved.push_back({&p, src_ptr, alloc_base});
     }
 
     size_t i = 0;
     while (i < resolved.size()) {
       const StepPiece& first = *resolved[i].piece;
       const uint8_t* run_src = resolved[i].src;
+      const uint8_t* run_alloc_base = resolved[i].alloc_base;
       const size_t run_arena_off = first.arena_offset;
       size_t run_bytes = first.bytes;
       size_t run_pieces = 1;
       size_t j = i + 1;
-      // Coalesce consecutive members sharing a copy_group >= 0 whose host sources and arena offsets are back-to-back.
+      // Coalesce consecutive members sharing a copy_group >= 0 whose host sources lie inside the SAME underlying
+      // host allocation (required by CUDA's UVA extent check on WDDM) and whose arena offsets are back-to-back.
       if (first.copy_group >= 0) {
         while (j < resolved.size()) {
           const StepPiece& next = *resolved[j].piece;
           if (next.copy_group != first.copy_group) break;
           if (next.arena_offset != run_arena_off + run_bytes) break;
+          if (resolved[j].alloc_base != run_alloc_base) break;
           if (resolved[j].src != run_src + run_bytes) break;
           run_bytes += next.bytes;
           ++run_pieces;
           ++j;
         }
       }
-      CK(cudaMemcpyAsync(arena_base + run_arena_off, run_src, run_bytes, cudaMemcpyHostToDevice, copy_stream_));
+      const cudaError_t ce =
+          cudaMemcpyAsync(arena_base + run_arena_off, run_src, run_bytes, cudaMemcpyHostToDevice, copy_stream_);
+      if (ce != cudaSuccess) {
+        throw std::runtime_error("paged StepExecutor::issue_pull: cudaMemcpyAsync(dst=" +
+                                 std::to_string(uintptr_t(arena_base + run_arena_off)) + ", src=" +
+                                 std::to_string(uintptr_t(run_src)) + ", bytes=" + std::to_string(run_bytes) +
+                                 ", pieces=" + std::to_string(run_pieces) + ", obj=" +
+                                 table_.get(first.object).name + "): " + cudaGetErrorString(ce));
+      }
       stats_.h2d_bytes += run_bytes;
       stats_.pull_pieces += run_pieces;
       ++stats_.pull_ops;
