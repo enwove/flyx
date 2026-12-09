@@ -138,13 +138,13 @@ void shortconv_seqs(const Pass& ps, int sconv, const float* x, int ldx, const fl
 }
 
 void sublayer_seqs(const Pass& ps, int sconv, const SublayerPostConv& sc, const float* x_src, float* x_dst,
-                   const float* queries, int n_queries, float* mix_out, SublayerNorm norm_mode, const Norm& norm,
-                   float* norm_y, const MoeScratch* msc, bool moe_mins) {
+                   const float* queries, int n_queries, float* mix_out, SublayerNorm norm_mode, const float* norm_w,
+                   float norm_offset, float norm_eps, float* norm_y, const MoeScratch* msc, bool moe_mins) {
   const BatchPass& bp = *ps.batch;
   const int H = ps.s->m->hidden;
   shortconv_res_mix_norm_seqs(table_of(bp, bp.seqs, sconv), table_of(bp, bp.seqs_dev, sconv), ps.rows, sc, x_src, x_dst,
                               ps.v.b.res_bank, ps.res->res_n, queries, n_queries, mix_out, norm_mode,
-                              norm_mode == SublayerNorm::None ? nullptr : norm.w, norm.offset, norm.eps, norm_y, H, msc,
+                              norm_mode == SublayerNorm::None ? nullptr : norm_w, norm_offset, norm_eps, norm_y, H, msc,
                               moe_mins, H, ps.v.L);
 }
 

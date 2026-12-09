@@ -1016,11 +1016,7 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
     if (!ps.round && R > 16 && !g.w_in.packed() && prefill_rows_bf16(L, g.w_in.q, H))  // the fused path's bf16 rows
       round_rows_bf16(rv.b.proj, rv.ld_proj, g.n_in(), R, st);
   }
-  if (ps.batch) {  // a round of several sequences: each one's mixer on its own rows and state (regions/batch_hc.cpp)
-    if (gdn_seqs(ps, g, fused_mixer)) gemm_presplit(g.w_out, H, vd, rv.b.x, H, R, !g.body_only, L);
-    else gdn_out_project(rv, g, R, fused, false);
-    return;
-  }
+  if (ps.batch) return gdn_seqs(ps, g, fused);  // a round of several sequences: the rest in regions/batch_hc.cpp
   const float* b = rv.b.proj + C + vd;
   const float* a = b + gd.nv;
   // Plain decoding (no drafts) always keeps its one row: the pass writes the
@@ -1304,15 +1300,8 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
     const int width = (a.index_heads + 1) * a.index_dim;
     norm_project(rv.b.x, rv.b.h, rv.b.index_proj, width, R, a.norm, a.index_in, width, H, L, fused);
   }
-  if (ps.batch) {  // a round of several sequences: each one's rows at its positions over its own cache (batch_hc.cpp)
-    if (a.index_state >= 0 && a.body_only && !index_proj_done) {
-      const int width = (a.index_heads + 1) * a.index_dim;
-      gemm(rv.b.x, H, a.index_in, width, H, rv.b.index_proj, width, R, false, L);
-    }
-    attn_seqs(ps, a, fused);
-    gemm(rv.b.act, nh * hd, a.w_out, H, nh * hd, rv.b.x, H, R, !a.body_only, L);
-    return;
-  }
+  // (a round of several sequences: the rest in regions/batch_hc.cpp)
+  if (ps.batch) return attn_seqs(ps, a, fused, index_proj_done);
   const KvBuf& kb = s->kv[size_t(a.kv)];
   // A block reading another's K/V (kv_shared: Gemma 4's E2B / E4B) preps q alone, over what its source layer wrote
   // this pass: no K/V heads and no cache to write (the bind gives it no k norm, bias or v norm either)
@@ -1860,6 +1849,44 @@ SublayerPostConv make_sublayer_post_conv(const Pass& ps, const PendingPostConv& 
                           kSlotCur, pend.ch_off, sc.channels, pend.conv, pend.res_push};
 }
 
+// The ShortConv of the pass's rows x (ldx apart; C channels from ch_off of ShortConv state `sconv`; dyn: a global
+// layer's taps, n_heads x conv a row) into out, through the sequence's window and replay: a prompt pass writes the
+// window it reads (fast: shortconv_pass's kernel of option prefill_proj_fuse), plain decoding the next window, a
+// round with drafts the replay.  A round of several sequences: each one's rows through its own (shortconv_seqs,
+// regions/batch_rel.cpp), in one launch for all of them (one_launch: the convolution a fused layer left pending,
+// flush_pending_post_conv) or a launch a sequence.
+void shortconv_rows(const Pass& ps, int sconv, const float* x, int ldx, const float* w, const float* dyn, int n_heads,
+                    int ch_off, int C, int conv, float* out, int ldo, bool accumulate, const float* res_src, bool fast,
+                    bool one_launch) {
+  if (ps.batch)
+    return shortconv_seqs(ps, sconv, x, ldx, w, dyn, n_heads, ch_off, C, conv, out, ldo, accumulate, res_src,
+                          one_launch);
+  auto* s = ps.s;
+  ShortConvBuf& sc = s->sconv[size_t(sconv)];
+  const bool direct = ps.round && ps.p->width == 0;
+  const int next_sel = ps.round ? (direct ? kSlotNext : -1) : kSlotCur;
+  const int skip = ps.round && direct ? kSkipIfStopped : kSkipNever;
+  float* rep = ps.round ? sc.replay : nullptr;
+  const size_t rep_stride = ps.round ? sc.r_stride : 0;
+  shortconv_pass(x, ldx, w, dyn, sc.win, sc.w_stride, kSlotCur, next_sel, skip, rep, rep_stride, kSlotCur, ch_off,
+                 sc.channels, C, conv, n_heads, s->P, ps.rows, out, ldo, ps.v.L.st, accumulate, res_src, fast);
+}
+
+// The fused sublayer boundary of a round's rows (shortconv_res_mix_norm: the pending ShortConv `sc` of state `sconv`,
+// the residual's step from x_src to x_dst, the bank's push, the mix by `queries` and the norm).  A round of several
+// sequences: each one's rows through its own window and replay (sublayer_seqs, regions/batch_rel.cpp).
+void sublayer_boundary(const Pass& ps, int sconv, const SublayerPostConv& sc, const float* x_src, float* x_dst,
+                       const float* queries, int n_queries, float* mix_out, SublayerNorm norm_mode,
+                       const float* norm_w, float norm_offset, float norm_eps, float* norm_y, const MoeScratch* msc,
+                       bool moe_mins) {
+  if (ps.batch)
+    return sublayer_seqs(ps, sconv, sc, x_src, x_dst, queries, n_queries, mix_out, norm_mode, norm_w, norm_offset,
+                         norm_eps, norm_y, msc, moe_mins);
+  const int H = ps.s->m->hidden;
+  shortconv_res_mix_norm(sc, x_src, x_dst, ps.v.b.res_bank, ps.res->res_n, queries, n_queries, mix_out, norm_mode,
+                         norm_w, norm_offset, norm_eps, norm_y, H, msc, moe_mins, ps.s->P, ps.rows, H, ps.v.L);
+}
+
 void rel_attn_windows(const Pass& ps, const RelAttnBlock& a, const KvBuf& kb, int windows, float* out, int ld_out) {
   const RowView& rv = ps.v;
   auto* s = ps.s;
@@ -1897,28 +1924,17 @@ void flush_pending_post_conv(const Pass& ps, bool require_in_x) {
   const size_t row_bytes = size_t(R) * size_t(H) * sizeof(float);
   if (ps.res->pending.post_raw) {
     const PendingPostConv pend = ps.res->pending;
-    const SublayerPostConv spc = make_sublayer_post_conv(ps, pend);
     const bool fast_sc = !ps.round && s->m->opt.fusion && opts(rv.L).prefill_proj_fuse;
     float* dst = require_in_x ? rv.b.x : x_cur;
-    if (ps.batch) {  // a round of several sequences: each one's rows through its own window (regions/batch_rel.cpp)
-      if (pend.res_push) {
-        CK(cudaMemcpyAsync(rv.b.res_bank + size_t(ps.res->res_n) * R * H, x_cur, row_bytes, cudaMemcpyDeviceToDevice,
-                           st));
-        ++ps.res->res_n;
-      }
-      shortconv_seqs(ps, pend.sconv, pend.post_raw, H, pend.conv_w, nullptr, 0, pend.ch_off, H, pend.conv, dst, H,
-                     !pend.res_push, pend.res_push || dst == x_cur ? nullptr : x_cur, true);
-    } else if (pend.res_push) {
+    if (pend.res_push) {
       CK(cudaMemcpyAsync(rv.b.res_bank + size_t(ps.res->res_n) * R * H, x_cur, row_bytes, cudaMemcpyDeviceToDevice,
                          st));
       ++ps.res->res_n;
-      shortconv_pass(spc.post_raw, H, spc.conv_w, nullptr, spc.win, spc.win_stride, spc.in_sel, spc.next_sel, spc.skip,
-                     spc.replay, spc.replay_stride, spc.replay_sel, spc.ch_off, spc.ch_total, H, spc.conv, 0, s->P, R,
-                     dst, H, st, false, nullptr, fast_sc);
+      shortconv_rows(ps, pend.sconv, pend.post_raw, H, pend.conv_w, nullptr, 0, pend.ch_off, H, pend.conv, dst, H,
+                     false, nullptr, fast_sc, true);
     } else {
-      shortconv_pass(spc.post_raw, H, spc.conv_w, nullptr, spc.win, spc.win_stride, spc.in_sel, spc.next_sel, spc.skip,
-                     spc.replay, spc.replay_stride, spc.replay_sel, spc.ch_off, spc.ch_total, H, spc.conv, 0, s->P, R,
-                     dst, H, st, true, dst == x_cur ? nullptr : x_cur, fast_sc);
+      shortconv_rows(ps, pend.sconv, pend.post_raw, H, pend.conv_w, nullptr, 0, pend.ch_off, H, pend.conv, dst, H,
+                     true, dst == x_cur ? nullptr : x_cur, fast_sc, true);
     }
     ps.res->pending = {};
     ps.res->x_cur = dst;
@@ -2131,7 +2147,6 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   }
 
   const bool has_pending = ps.res && ps.res->pending.post_raw != nullptr;
-  // (A round of several sequences: the boundary's kernel with the round's tables, sublayer_seqs.)
   const bool can_fuse_sub = has_pending && boundary_round && a.res_query && rv.b.post_out && H <= 5120 &&
                             (ps.res->res_n + int(ps.res->pending.res_push) + 1) <= 64;
   if (can_fuse_sub) {
@@ -2151,15 +2166,10 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     const bool mix_normed = fuse_q_norm || group_norm;
     const SublayerNorm nmode =
         fuse_q_norm ? SublayerNorm::AttnQ8Split : group_norm ? SublayerNorm::AttnQ8 : SublayerNorm::None;
-    float* mix_out = (mix_normed && is_swa) ? nullptr : rv.b.attn_in;
-    if (ps.batch) {
-      sublayer_seqs(ps, pend.sconv, spc, x_src, x_dst, a.res_query, nq, mix_out, nmode, a.q_norm_in, nullptr, nullptr,
-                    false);
-    } else {
-      shortconv_res_mix_norm(spc, x_src, x_dst, rv.b.res_bank, ps.res->res_n, a.res_query, nq, mix_out, nmode,
-                             mix_normed ? a.q_norm_in.w : nullptr, a.q_norm_in.offset, a.q_norm_in.eps, nullptr, H,
-                             nullptr, false, s->P, R, H, L);
-    }
+    sublayer_boundary(ps, pend.sconv, spc, x_src, x_dst, a.res_query, nq,
+                      (mix_normed && is_swa) ? nullptr : rv.b.attn_in, nmode,
+                      mix_normed ? a.q_norm_in.w : nullptr, a.q_norm_in.offset, a.q_norm_in.eps, nullptr, nullptr,
+                      false);
     if (pend.res_push) ++ps.res->res_n;
     ps.res->pending = {};
     ps.res->x_cur = x_dst;
@@ -2412,13 +2422,9 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
       lora_after(rv, a.lora, a.lora.a_in + size_t(lin) * a.lora.rank * H, lin, 1, &kv_dim, &col, rv.b.h, H, raw_dst,
                  kv_dim, R, ldu);
     }
-    if (!fuse_kv_sc && ps.batch) {
-      shortconv_seqs(ps, a.sconv, rv.b.act, kv_dim, conv, dyn, nkv, offset, kv_dim, a.conv,
-                     rv.b.kv_conv + size_t(R) * offset, kv_dim, false, nullptr, false);
-    } else if (!fuse_kv_sc) {
-      shortconv_pass(rv.b.act, kv_dim, conv, dyn, sc.win, sc.w_stride, kSlotCur, next_sel, skip, rep, rep_stride,
-                     kSlotCur, offset, sc.channels, kv_dim, a.conv, nkv, s->P, R, rv.b.kv_conv + size_t(R) * offset,
-                     kv_dim, st, false, nullptr, fast_sc);
+    if (!fuse_kv_sc) {
+      shortconv_rows(ps, a.sconv, rv.b.act, kv_dim, conv, dyn, nkv, offset, kv_dim, a.conv,
+                     rv.b.kv_conv + size_t(R) * offset, kv_dim, false, nullptr, fast_sc, false);
     }
   };
   float* k_dyn = is_swa ? nullptr : rv.b.kv_dyn;
@@ -2476,24 +2482,22 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   }
   // The output projection's 8-bit rows from the attention's last kernel (a warp a group of 32 within a head); a
   // round that reads a low-bit copy ends in that copy's attention, which writes float32 rows.
-  // (A round of several sequences: rel_attn_seqs says what its attention wrote, the out projection's input rows or
-  // float32 rows for it to stage.)
-  const bool q8_rows = round_q8 && a.w_o.q8_inputs() && hd % 32 == 0 &&
-                       (!wide || size_t(R) * q_dim <= L.scratch->q8_round_cap);
-  const bool q8_out = q8_rows && !ps.reads_copy(kb) && !ps.batch;
+  bool q8_out = round_q8 && a.w_o.q8_inputs() && hd % 32 == 0 &&
+                (!wide || size_t(R) * q_dim <= L.scratch->q8_round_cap) && !ps.reads_copy(kb);
   const KvShortConv kv_sc{a.k_conv, a.v_conv, k_dyn, v_dyn, sc.win, sc.w_stride, kSlotCur, next_sel, skip, rep,
                           rep_stride, kSlotCur, sc.channels, a.conv};
   const int swa_span = kb.swa_ring ? std::max(1, kb.ring - a.window) : R;
   const bool chunk_swa = !ps.round && kb.swa_ring && R > swa_span && !fuse_kv_sc && !use_stage && !kb.vk &&
                          !ps.reads_copy(kb) && !q8_out;
-  const bool split = !chunk_swa && fused && !wide && !a.w_o.q8_inputs() && q_dim % 64 == 0 && !ps.batch &&
-                     (R <= FLYX_MAX_ROWS || !ps.round);
+  bool split = !chunk_swa && fused && !wide && !a.w_o.q8_inputs() && q_dim % 64 == 0 &&
+               (R <= FLYX_MAX_ROWS || !ps.round);
   // Option attn_out_q8 (prompt passes): the flash kernel writes those 8-bit rows as well (not across prefill windows
   // or sliding-window sub-chunks, whose float32 rows the out projection quantizes to the same bits).
-  bool q8_flash = false, seqs_staged = false;
+  bool q8_flash = false;
   if (ps.batch) {
-    seqs_staged = rel_attn_seqs(ps, a, k_dyn, v_dyn, fuse_kv_sc, fused, q8_rows,
-                                fused && R <= FLYX_MAX_ROWS && !a.w_o.q8_inputs() && q_dim % 64 == 0);
+    // A round of several sequences (regions/batch_rel.cpp): its attention writes the out projection's input rows as
+    // q8_out and split say where one launch attends every sequence's rows, else float32 rows for that projection.
+    if (!rel_attn_seqs(ps, a, k_dyn, v_dyn, fuse_kv_sc, fused, q8_out, split)) q8_out = split = false;
   } else if (chunk_swa) {
     // Sub-chunk prep + attention within the SWA ring's headroom so parallel writes never overwrite live window keys;
     // keep every sub-chunk > FLYX_MAX_ROWS when R > FLYX_MAX_ROWS so launch_rel_flash stays bit-identical (Class K).
@@ -2588,7 +2592,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   }
 
   ask_experts(false);
-  if (split || q8_out || q8_flash || seqs_staged) gemm_presplit(a.w_o, H, q_dim, rv.b.post_raw, H, R, false, L);
+  if (split || q8_out || q8_flash) gemm_presplit(a.w_o, H, q_dim, rv.b.post_raw, H, R, false, L);
   else gemm(rv.b.act, q_dim, a.w_o, H, q_dim, rv.b.post_raw, H, R, false, L);
   if (a.lora) {  // o's adapter on the gated attention's float32 rows
     const int col = 0;
@@ -2602,26 +2606,15 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     return;
   }
   float* x_cur = (ps.res && ps.res->x_cur) ? ps.res->x_cur : rv.b.x;
-  if (ps.batch) {
-    if (a.res_push) {
-      const size_t row_bytes = size_t(R) * size_t(H) * sizeof(float);
-      CK(cudaMemcpyAsync(rv.b.res_bank + size_t(ps.res->res_n) * R * H, x_cur, row_bytes, cudaMemcpyDeviceToDevice,
-                         st));
-      ++ps.res->res_n;
-    }
-    shortconv_seqs(ps, a.sconv, rv.b.post_raw, H, a.post_conv, nullptr, 0, 2 * kv_dim, H, a.conv, x_cur, H,
-                   !a.res_push, nullptr, false);
-  } else if (a.res_push) {
+  if (a.res_push) {
     const size_t row_bytes = size_t(R) * size_t(H) * sizeof(float);
     CK(cudaMemcpyAsync(rv.b.res_bank + size_t(ps.res->res_n) * R * H, x_cur, row_bytes, cudaMemcpyDeviceToDevice, st));
     ++ps.res->res_n;
-    shortconv_pass(rv.b.post_raw, H, a.post_conv, nullptr, sc.win, sc.w_stride, kSlotCur, next_sel, skip, rep,
-                   rep_stride, kSlotCur, 2 * kv_dim, sc.channels, H, a.conv, 0, s->P, R, x_cur, H, st, false, nullptr,
-                   fast_sc);
+    shortconv_rows(ps, a.sconv, rv.b.post_raw, H, a.post_conv, nullptr, 0, 2 * kv_dim, H, a.conv, x_cur, H, false,
+                   nullptr, fast_sc, false);
   } else {
-    shortconv_pass(rv.b.post_raw, H, a.post_conv, nullptr, sc.win, sc.w_stride, kSlotCur, next_sel, skip, rep,
-                   rep_stride, kSlotCur, 2 * kv_dim, sc.channels, H, a.conv, 0, s->P, R, x_cur, H, st, true, nullptr,
-                   fast_sc);
+    shortconv_rows(ps, a.sconv, rv.b.post_raw, H, a.post_conv, nullptr, 0, 2 * kv_dim, H, a.conv, x_cur, H, true,
+                   nullptr, fast_sc, false);
   }
 }
 
@@ -2780,10 +2773,7 @@ void ple_layer(const Pass& ps, const PleBlock& b) {
   hc_rmsnorm(buf.hc_wide, W, b.nq.w, b.nq.offset, b.nq.eps, buf.hc_norm, W, R, C, H, st);
   ple_gates(buf.act, buf.hc_norm, buf.h, H, C, R, buf.proj, st);
   hc_rmsnorm(buf.proj, W, b.nc.w, b.nc.offset, b.nc.eps, buf.ple_input, W + 1, R, C, H, st);
-  if (ps.batch) {
-    ple_convolve_seqs(ps, b);
-    return;
-  }
+  if (ps.batch) return ple_convolve_seqs(ps, b);  // (each sequence's rows through its own token window)
   const int snap = !ps.round && s->pass_snap >= 0 ? kSlotExplicit + s->snap_slot : -1;
   const int next = !ps.round ? kSlotCur : ps.width() == 0 ? kSlotNext : -1;
   ple_convolve(b.dims, window, b.conv, buf.proj, buf.ple_input, buf.hc_wide, buf.tokens, R, s->P, tree, ps.round, next,
@@ -3338,7 +3328,6 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   const float* cur = rv.b.x;
 
   const bool has_pending = ps.res && ps.res->pending.post_raw != nullptr;
-  // (A round of several sequences: the boundary's kernel with the round's tables, sublayer_seqs.)
   const bool can_fuse_sub = has_pending && fused_boundary && ps.round && f.res_query && rv.b.post_out && H <= 5120 &&
                             (ps.res->res_n + int(ps.res->pending.res_push) + 1) <= 64;
   if (can_fuse_sub) {
@@ -3348,14 +3337,9 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     float* x_dst = (x_src == rv.b.x) ? rv.b.post_out : rv.b.x;
     SublayerNorm nmode = SublayerNorm::None;
     if (f.loop_rank == 0) nmode = (round_q8 && H % 32 == 0) ? SublayerNorm::MoeQ8 : SublayerNorm::F32;
-    float* mix_out = nmode == SublayerNorm::None ? rv.b.attn_in : nullptr;
-    const bool q8_mins = moe_q8_mins(f.gate_up) || (f.separate_gate_up && moe_q8_mins(f.up));
-    if (ps.batch) {
-      sublayer_seqs(ps, pend.sconv, spc, x_src, x_dst, f.res_query, 1, mix_out, nmode, f.norm, rv.b.h, msc, q8_mins);
-    } else {
-      shortconv_res_mix_norm(spc, x_src, x_dst, rv.b.res_bank, ps.res->res_n, f.res_query, 1, mix_out, nmode,
-                             f.norm.w, f.norm.offset, f.norm.eps, rv.b.h, H, msc, q8_mins, s->P, R, H, L);
-    }
+    sublayer_boundary(ps, pend.sconv, spc, x_src, x_dst, f.res_query, 1,
+                      nmode == SublayerNorm::None ? rv.b.attn_in : nullptr, nmode, f.norm.w, f.norm.offset,
+                      f.norm.eps, rv.b.h, msc, moe_q8_mins(f.gate_up) || (f.separate_gate_up && moe_q8_mins(f.up)));
     if (pend.res_push) ++ps.res->res_n;
     ps.res->pending = {};
     ps.res->x_cur = x_dst;
@@ -3696,21 +3680,9 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
       return;
     }
     float* x_cur = (ps.res && ps.res->x_cur) ? ps.res->x_cur : rv.b.x;
-    if (ps.batch) {
-      shortconv_seqs(ps, f.sconv, rv.b.post_raw, H, f.post_conv, nullptr, 0, f.sconv_offset, H, f.conv, x_cur, H, true,
-                     nullptr, false);
-    } else {
-      ShortConvBuf& sc = s->sconv[size_t(f.sconv)];
-      const bool direct = ps.round && ps.p->width == 0;
-      const int next_sel = ps.round ? (direct ? kSlotNext : -1) : kSlotCur;
-      const int skip = ps.round && direct ? kSkipIfStopped : kSkipNever;
-      float* rep = ps.round ? sc.replay : nullptr;
-      const size_t rep_stride = ps.round ? sc.r_stride : 0;
-      const bool fast_sc = !ps.round && fused && opts(L).prefill_proj_fuse;
-      shortconv_pass(rv.b.post_raw, H, f.post_conv, nullptr, sc.win, sc.w_stride, kSlotCur, next_sel, skip, rep,
-                     rep_stride, kSlotCur, f.sconv_offset, sc.channels, H, f.conv, 0, s->P, R, x_cur, H, st, true,
-                     nullptr, fast_sc);
-    }
+    const bool fast_sc = !ps.round && fused && opts(L).prefill_proj_fuse;
+    shortconv_rows(ps, f.sconv, rv.b.post_raw, H, f.post_conv, nullptr, 0, f.sconv_offset, H, f.conv, x_cur, H, true,
+                   nullptr, fast_sc, false);
   } else if (mlp_y) {
     // Gemma 4's: the experts' output (in h: down_out) normed and added to the MLP's, the sum normed and added to x,
     // x then times the layer's scalar

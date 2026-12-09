@@ -152,8 +152,8 @@ void shortconv_seqs(const Pass& ps, int sconv, const float* x, int ldx, const fl
                     int ch_off, int C, int conv, float* out, int ldo, bool accumulate, const float* res_src,
                     bool one_launch);
 void sublayer_seqs(const Pass& ps, int sconv, const SublayerPostConv& sc, const float* x_src, float* x_dst,
-                   const float* queries, int n_queries, float* mix_out, SublayerNorm norm_mode, const Norm& norm,
-                   float* norm_y, const MoeScratch* msc, bool moe_mins);
+                   const float* queries, int n_queries, float* mix_out, SublayerNorm norm_mode, const float* norm_w,
+                   float norm_offset, float norm_eps, float* norm_y, const MoeScratch* msc, bool moe_mins);
 bool rel_attn_seqs(const Pass& ps, const RelAttnBlock& a, const float* k_dyn, const float* v_dyn, bool kv_conv,
                    bool one_launch, bool q8_rows, bool split_rows);
 // regions/batch_hc.cpp: a round of several sequences through a stack of hyper-connections.  Its layers run once on
@@ -162,13 +162,15 @@ bool rel_attn_seqs(const Pass& ps, const RelAttnBlock& a, const float* k_dyn, co
 // pass, a launch a sequence, with the launchers of a round of its own; the fused layers' on a stream a sequence
 // (BatchRounds::seq_sides: forked from the round's stream and joined back, so the round's graph runs the sequences
 // abreast), the generic layers' one after the other on the round's stream:
-// gdn_seqs: each sequence's gated delta net on its rows of the round's in-projection (proj): gdn_round into its rows
-// of the out projection's staged input where every sequence's rows take it (true), else its convolution, gates and
-// recurrence into its rows of the round's gdn_o (false: the gated norm and the out projection as gdn_out_project
-// runs them);
-// attn_seqs: rotary and the K/V append of each sequence's rows of the round's projections at its positions, then its
-// attention over its own cache into its float32 rows of the round's act: through its own index keys, group scores
-// and selection where the block has a QSA indexer (the round's index_proj), else over every position;
+// gdn_seqs: a gated delta net after gdn_layer's in-projection of the round's rows (proj).  Each sequence's mixer on
+// its rows: gdn_round into its rows of the out projection's staged input where every sequence's rows take it, else
+// its convolution, gates and recurrence into its rows of the round's gdn_o; then the out projection of every row (of
+// the staged rows, else as gdn_out_project runs the gated norm and it);
+// attn_seqs: an attention after attn_layer's in-projection of the round's rows.  A QSA body's index projection of
+// them where the layer has not staged it (index_projected false); rotary and the K/V append of each sequence's rows
+// at its positions, then its attention over its own cache into its float32 rows of the round's act: through its own
+// index keys, group scores and selection where the block has a QSA indexer (the round's index_proj), else over
+// every position; then the out projection of every row;
 // ple_hash_seqs, ple_convolve_seqs: a PLE block's table rows of each sequence's tokens and their convolution into
 // its rows of the wide residual, through its own token window (plain decoding writes the next window).
 // abreast: the launches of n of the round's sequences on their own state (each(j, st): the j-th one's, on st),
@@ -177,8 +179,8 @@ bool rel_attn_seqs(const Pass& ps, const RelAttnBlock& a, const float* k_dyn, co
 // of one another: each its rows of the round's buffers, its own state and its own scratch.  beside false, or a
 // model without those streams (any other stack): one after the other on the round's stream.
 void abreast(const BatchPass& bp, size_t n, bool beside, const std::function<void(size_t, cudaStream_t)>& each);
-bool gdn_seqs(const Pass& ps, const GdnBlock& g, bool fused);
-void attn_seqs(const Pass& ps, const AttnBlock& a, bool fused);
+void gdn_seqs(const Pass& ps, const GdnBlock& g, bool fused);
+void attn_seqs(const Pass& ps, const AttnBlock& a, bool fused, bool index_projected);
 void ple_hash_seqs(const Pass& ps, const PleBlock& b);
 void ple_convolve_seqs(const Pass& ps, const PleBlock& b);
 // The round's tables for regions/batch_rel.cpp's launches, an entry a row for each ShortConv state (the state of a

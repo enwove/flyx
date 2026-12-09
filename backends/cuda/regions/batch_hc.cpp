@@ -45,11 +45,11 @@ void abreast(const BatchPass& bp, size_t n, bool beside, const std::function<voi
   for (size_t j = 1; j < n; ++j) CK(cudaStreamWaitEvent(st, B.seq_sides[j - 1].join, 0));
 }
 
-bool gdn_seqs(const Pass& ps, const GdnBlock& g, bool fused) {
+void gdn_seqs(const Pass& ps, const GdnBlock& g, bool fused) {
   const BatchPass& bp = *ps.batch;
   const RowView& v = ps.v;
   const GdnDims gd = g.gd;
-  const int R = ps.rows, C = gd.C(), vd = g.v_width();
+  const int H = g.hidden, R = ps.rows, C = gd.C(), vd = g.v_width();
   const bool q8 = g.w_out.q8_inputs();
   // gdn_round where every sequence's rows take it, as gdn_layer asks of a sequence's own round.
   bool rounds = fused;
@@ -82,14 +82,17 @@ bool gdn_seqs(const Pass& ps, const GdnBlock& g, bool fused) {
     gdn_recur(sb.S, sb.s_stride, kSlotCur, next, bf, kSlotCur, s->P, v.b.gdn_o + size_t(bp.first[i]) * vd, q.rows,
               nullptr, direct ? kSkipIfStopped : kSkipNever, st);
   });
-  return rounds;
+  if (rounds) gemm_presplit(g.w_out, H, vd, v.b.x, H, R, !g.body_only, v.L);
+  else gdn_out_project(v, g, R, fused, false);
 }
 
-void attn_seqs(const Pass& ps, const AttnBlock& a, bool fused) {
+void attn_seqs(const Pass& ps, const AttnBlock& a, bool fused, bool index_projected) {
   const BatchPass& bp = *ps.batch;
   const RowView& v = ps.v;
-  const int nh = a.nh, nkv = a.nkv, hd = a.hd, w = nh * hd;
+  const int H = a.hidden, R = ps.rows, nh = a.nh, nkv = a.nkv, hd = a.hd, w = nh * hd;
   const int width = (a.index_heads + 1) * a.index_dim;
+  if (a.index_state >= 0 && a.body_only && !index_projected)
+    gemm(v.b.x, H, a.index_in, width, H, v.b.index_proj, width, R, false, v.L);
   abreast(bp, bp.seq.size(), fused, [&](size_t i, cudaStream_t st) {
     const Pass& q = bp.seq[i];
     flyx_seq* s = q.s;
@@ -126,6 +129,7 @@ void attn_seqs(const Pass& ps, const AttnBlock& a, bool fused) {
                 w, s->own.part, round_splits(hd, nkv), own);  // a row's splits its round alone's
     }
   });
+  gemm(v.b.act, w, a.w_out, H, w, v.b.x, H, R, !a.body_only, v.L);
 }
 
 void ple_hash_seqs(const Pass& ps, const PleBlock& b) {
