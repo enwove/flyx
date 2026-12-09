@@ -35,9 +35,12 @@ struct StepEntry {
 
 struct StepLists {
   int workspace_object = -1;  // ObjectTable id for the shared fixed-VA step workspace (-1 if none)
+  int pull_ahead = 1;         // steps ahead to issue pull_for_next pieces (>= 1); step i's pull targets step i+pull_ahead
   std::vector<StepPiece> pull_before_first;
   std::vector<StepEntry> steps;
 };
+// Resident objects are not executor lists: PagedRuntime pins them at load_plan time (see paged_runtime.h) and the
+// executor never acquires or releases them.
 
 struct StepExecStats {
   VmmStats vmm;       // device VMM operations (matches walk()'s VMM pricing 1-to-1)
@@ -88,10 +91,14 @@ class StepExecutor {
 
   // Two-phase pull helper: validates every piece (including valid host range), acquires all device pages atomically,
   // enqueues H2D copies on copy_stream_, and records done_event. Throws if any bytes > 0 piece lacks valid host copy.
+  // A failure while enqueuing (phase 3) drains the copy stream and rolls back every acquired range before rethrowing.
+  // Ranges acquired during a pass are tracked and released by abort_pass()/finish_pass(); a pull issued outside a
+  // pass stays the caller's to release.
   void issue_pull(const std::vector<StepPiece>& pieces, cudaEvent_t done_event);
 
   PassState state() const { return state_; }
   bool in_pass() const { return state_ != PassState::Idle; }
+  int pull_ahead() const { return pull_ahead_; }
 
   const StepExecStats& stats() const { return stats_; }
   void reset_stats() { stats_.reset(); }
@@ -111,18 +118,27 @@ class StepExecutor {
   };
 
   void ensure_streams();
+  // (Re)create the pull/compute/write-back event ring with pull_ahead + 1 slots. Slot index is the issuing step mod
+  // ring size; pull_before_first counts as issued by step -1. Called at start_pass while idle.
+  void ensure_ring(int pull_ahead);
+  size_t slot_for_issuer(int64_t issuer) const;
   void resize_workspace_for(size_t target_bytes);
   void issue_allocate(const std::vector<StepPiece>& pieces);
   void commit_pending_wb(size_t slot);
   void sync_and_commit_wb_for(const std::vector<StepPiece>& pieces);
+  // Release every range acquired during this pass, newest first (best effort, never throws). Resident holds are
+  // PagedRuntime-owned and deliberately not in this list.
+  void release_pass_acquisitions() noexcept;
+  void forget_acquisition(const StepPiece& piece);  // drop one tracked acquire matching `piece`, if present
   void check_no_release_pull_overlap(const std::vector<StepPiece>& release,
                                      const std::vector<StepPiece>& pull_for_next) const;
 
   ObjectTable& table_;
   CudaStream copy_stream_;
-  CudaEvent pull_done_[2];
-  CudaEvent compute_done_[2];
-  CudaEvent wb_done_[2];
+  // Event ring, pull_ahead + 1 slots each, indexed by issuing step (see slot_for_issuer).
+  std::vector<CudaEvent> pull_done_;
+  std::vector<CudaEvent> compute_done_;
+  std::vector<CudaEvent> wb_done_;
   bool streams_ready_ = false;
 
   PassState state_ = PassState::Idle;
@@ -131,9 +147,13 @@ class StepExecutor {
   const StepLists* lists_ = nullptr;
   cudaStream_t compute_stream_ = nullptr;
   bool time_events_ = false;
-  bool pull_pending_[2] = {false, false};
-  bool wb_pending_[2] = {false, false};
-  std::vector<PendingWriteBack> pending_wb_[2];
+  int pull_ahead_ = 1;
+  std::vector<uint8_t> pull_pending_;
+  std::vector<uint8_t> wb_pending_;
+  std::vector<std::vector<PendingWriteBack>> pending_wb_;
+  // Every device range this pass acquired via issue_pull/issue_allocate, in acquisition order. end_step's release
+  // pieces remove matching entries; abort_pass()/finish_pass() release whatever remains, newest first.
+  std::vector<StepPiece> pass_acquisitions_;
 
   // Per-pass deferred timing spans: recorded asynchronously during the pass and read once in finish_pass() so
   // time_events=true never injects host synchronization observer effects between steps.

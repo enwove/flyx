@@ -327,13 +327,15 @@ void test_nonzero_offsets_slices_and_partial_writeback() {
   exec.end_step(3);
   exec.finish_pass();
 
-  // Partial write-back + oversize pull MUST throw (F-05).
+  // Partial write-back + oversize pull MUST throw (F-05). Non-persistent here: this subcase releases the whole
+  // range after a partial write-back, which the persistent-dirty guard (now fed by begin_step) rightly refuses;
+  // that guard has its own case below.
   ObjectDesc kv_desc;
   kv_desc.name = "partial_kv";
   kv_desc.kind = ObjectClass::kv_exact;
   kv_desc.va_bytes = 4 * g;
   kv_desc.bytes = 4 * g;
-  kv_desc.persistent = true;
+  kv_desc.persistent = false;
   const int kv = table.add_object(kv_desc);
   {
     StepLists wb_lists;
@@ -859,6 +861,501 @@ void test_audit_enabled_lifecycle() {
   EXPECT(table.total_mapped_device_bytes() == 0);
 }
 
+// --- Hand-built flat plans for the runtime-level cases below ---
+
+void hand_add_object(flyx::plan::FlatResourcePlan& flat, const char* name, int kind, uint64_t key, uint64_t bytes,
+                     int resident = 0, int persistent = 0) {
+  flat.names.emplace_back(name);
+  flyx_res_object o{};
+  o.id = int(flat.objects.size());
+  o.kind = kind;
+  o.owner_kind = 1;
+  o.owner_index = o.id;
+  o.part = 0;
+  o.slices = 1;
+  o.persistent = persistent;
+  o.resident = resident;
+  o.key = key;
+  o.bytes = bytes;
+  o.max_bytes = bytes;
+  flat.objects.push_back(o);
+}
+
+flyx_res_piece hand_piece(int object, uint64_t bytes, uint64_t offset = 0) {
+  flyx_res_piece p{};
+  p.object = object;
+  p.slice = 0;
+  p.bytes = bytes;
+  p.offset = offset;
+  return p;
+}
+
+void hand_step(flyx::plan::FlatResourcePlan& flat, const std::vector<flyx_res_piece>& pull,
+               const std::vector<flyx_res_piece>& alloc, const std::vector<flyx_res_piece>& wb,
+               const std::vector<flyx_res_piece>& rel, uint64_t workspace = 0) {
+  flyx_res_step s{};
+  s.kind = 0;
+  s.workspace_bytes = workspace;
+  auto add = [&](const std::vector<flyx_res_piece>& src, uint32_t* off, uint32_t* cnt) {
+    *off = uint32_t(flat.pieces.size());
+    *cnt = uint32_t(src.size());
+    for (const auto& p : src) flat.pieces.push_back(p);
+  };
+  add(pull, &s.pull_offset, &s.pull_count);
+  add(alloc, &s.alloc_offset, &s.alloc_count);
+  add(wb, &s.write_back_offset, &s.write_back_count);
+  add(rel, &s.release_offset, &s.release_count);
+  flat.steps.push_back(s);
+}
+
+void hand_finish(flyx::plan::FlatResourcePlan& flat, int pull_ahead = 1, uint64_t max_workspace = 0) {
+  flat.header = flyx_resource_plan{};
+  flat.header.struct_size = uint32_t(sizeof(flyx_resource_plan));
+  flat.header.phase = 0;
+  flat.header.rows = 1;
+  flat.header.pass_rows = 1;
+  flat.header.sub_rows = 1;
+  flat.header.order = 0;
+  flat.header.pull_ahead = pull_ahead;
+  flat.header.max_workspace_bytes = max_workspace;
+  flat.rebind_pointers();
+}
+
+uint32_t read_device_u32(const uint8_t* ptr) {
+  uint32_t v = 0;
+  CK(cudaMemcpy(&v, ptr, sizeof(v), cudaMemcpyDeviceToHost));
+  return v;
+}
+
+// Case N-5: resident objects are pinned at load_plan (before step 0), counted in the pool prewarm, never released
+// by the executor, kept (not remapped) across a same-set re-publish, and retired when a plan drops them.
+void test_resident_objects_pinned_at_load() {
+  PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
+  const size_t g = rt.device_pool().granule();
+
+  flyx::plan::FlatResourcePlan flat;
+  hand_add_object(flat, "resident experts", /*kind=*/1, /*key=*/101, 2 * g, /*resident=*/1);
+  hand_add_object(flat, "dense", /*kind=*/0, /*key=*/102, 2 * g);
+  flat.pull_before_first.push_back(hand_piece(1, 2 * g));
+  hand_step(flat, {}, {}, {}, {hand_piece(1, 2 * g)});
+  hand_finish(flat, /*pull_ahead=*/2);
+
+  rt.load_plan(flat.c_plan());
+  EXPECT(rt.plan_pull_ahead() == 2 && rt.lists().pull_ahead == 2);
+  const int expert = rt.find_object_by_key(101);
+  EXPECT(expert >= 0);
+  EXPECT(rt.resident_pieces().size() == 1);
+  EXPECT(rt.objects().total_mapped_device_bytes() == 2 * g);  // pinned before step 0
+  EXPECT(rt.device_pool().created_bytes() == 4 * g);          // resident + prefetch peak prewarmed
+  EXPECT(rt.device_pool().lent_bytes() == 2 * g);
+
+  // Resident contents live on the device from load on.
+  CK(launch_fill_u32(reinterpret_cast<uint32_t*>(rt.objects().get(expert).device_ptr()), (2 * g) / 4, 0xE5000000u,
+                     nullptr));
+  CK(cudaDeviceSynchronize());
+
+  uint8_t* host_dense = nullptr;
+  CK(cudaHostAlloc(reinterpret_cast<void**>(&host_dense), 2 * g, cudaHostAllocDefault));
+  std::memset(host_dense, 0x11, 2 * g);
+  const int dense = rt.find_object_by_key(102);
+  rt.objects().bind_external_host(dense, host_dense, true, 2 * g);
+
+  CudaStream compute;
+  compute.create();
+  rt.executor().start_pass(rt.lists(), compute);
+  rt.executor().begin_step(0);
+  EXPECT(rt.objects().total_mapped_device_bytes() == 4 * g);  // resident pin + pulled dense
+  rt.executor().end_step(0);
+  rt.executor().finish_pass();
+  EXPECT(rt.objects().total_mapped_device_bytes() == 2 * g);  // executor released dense only, never the pin
+  EXPECT(rt.objects().get(expert).mapped_bytes == 2 * g);
+  EXPECT(read_device_u32(rt.objects().get(expert).device_ptr()) == 0xE5000000u);
+
+  // Re-publishing the same resident set keeps the pin (no remap, contents survive).
+  rt.load_plan(flat.c_plan());
+  EXPECT(rt.objects().total_mapped_device_bytes() == 2 * g);
+  EXPECT(read_device_u32(rt.objects().get(expert).device_ptr()) == 0xE5000000u);
+
+  // A plan that no longer marks the object resident retires the pin.
+  auto flat2 = flat;
+  flat2.objects[0].resident = 0;
+  rt.load_plan(flat2.c_plan());
+  EXPECT(rt.resident_pieces().empty());
+  EXPECT(rt.objects().total_mapped_device_bytes() == 0);
+
+  CK(cudaFreeHost(host_dense));
+}
+
+// Case N-2: aborting mid-pass releases every pull/allocate the pass acquired (but nothing held before the pass).
+void test_abort_pass_releases_acquisitions() {
+  PagePool dev_pool(/*host=*/false);
+  PagePool host_pool(/*host=*/true);
+  const size_t g = dev_pool.granule();
+  ObjectTable table(dev_pool, host_pool, /*register_audit=*/false);
+
+  uint32_t *ha = nullptr, *hb = nullptr;
+  CK(cudaHostAlloc(reinterpret_cast<void**>(&ha), g, cudaHostAllocDefault));
+  CK(cudaHostAlloc(reinterpret_cast<void**>(&hb), g, cudaHostAllocDefault));
+  std::memset(ha, 0xA0, g);
+  std::memset(hb, 0xB0, g);
+  auto add_ext = [&](const char* name, uint8_t* host) {
+    ObjectDesc d;
+    d.name = name;
+    d.kind = ObjectClass::dense_weights;
+    d.va_bytes = g;
+    d.bytes = g;
+    d.external_host = host;
+    d.has_host_copy = true;
+    return table.add_object(d);
+  };
+  const int a = add_ext("a", reinterpret_cast<uint8_t*>(ha));
+  const int b = add_ext("b", reinterpret_cast<uint8_t*>(hb));
+  ObjectDesc dc;
+  dc.name = "c_alloc";
+  dc.va_bytes = g;
+  dc.bytes = g;
+  const int c = table.add_object(dc);
+  ObjectDesc dx;
+  dx.name = "pre_pass_pin";
+  dx.va_bytes = g;
+  dx.bytes = g;
+  const int x = table.add_object(dx);
+  ObjectDesc dd;
+  dd.name = "no_host";
+  dd.va_bytes = g;
+  dd.bytes = g;
+  const int d = table.add_object(dd);
+
+  // Held before the pass (e.g. a resident pin): abort must return mapped bytes to exactly this.
+  table.acquire_device_range(x, 0, g);
+  EXPECT(table.total_mapped_device_bytes() == g);
+
+  CudaStream compute;
+  compute.create();
+  StepExecutor exec(table);
+  {
+    StepLists lists;
+    lists.pull_before_first.push_back({a, 0, g, 0});
+    StepEntry s0;
+    s0.pull_for_next.push_back({b, 0, g, 0});
+    s0.allocate.push_back({c, 0, g, 0});
+    s0.release.push_back({a, 0, g, 0});
+    lists.steps = {s0, StepEntry{}};
+    exec.start_pass(lists, compute);
+    exec.begin_step(0);
+    exec.end_step(0);
+    EXPECT(table.total_mapped_device_bytes() == 3 * g);  // pin + b pulled + c allocated
+    exec.begin_step(1);
+    exec.abort_pass();  // mid-pass abort, inside a step
+    EXPECT(table.total_mapped_device_bytes() == g);      // back to the pre-pass value, pin untouched
+    EXPECT(table.get(b).mapped_bytes == 0 && table.get(c).mapped_bytes == 0);
+    EXPECT(table.get(x).mapped_bytes == g);
+  }
+  {
+    // A begin_step that fails (pull with no host copy) leaves the pass Aborted; aborting still cleans up.
+    StepLists lists;
+    StepEntry s0;
+    s0.pull_for_next.push_back({d, 0, g, 0});
+    lists.steps = {s0};
+    exec.start_pass(lists, compute);
+    EXPECT(throws_type<std::logic_error>([&] { exec.begin_step(0); }));
+    EXPECT(exec.state() == PassState::Aborted);
+    exec.abort_pass();
+    EXPECT(table.total_mapped_device_bytes() == g);
+  }
+
+  table.release_device_range(x, 0, g);
+  EXPECT(table.total_mapped_device_bytes() == 0 && dev_pool.lent_bytes() == 0);
+  CK(cudaFreeHost(ha));
+  CK(cudaFreeHost(hb));
+}
+
+// Case N-3: begin_step marks allocate/write-back ranges dirty itself, so releasing a dirty persistent range
+// without its write-back is refused (and a partial write-back does not license releasing the rest).
+void test_dirty_tracking_and_persistent_guard() {
+  PagePool dev_pool(/*host=*/false);
+  PagePool host_pool(/*host=*/true);
+  const size_t g = dev_pool.granule();
+  ObjectTable table(dev_pool, host_pool, /*register_audit=*/false);
+  auto add_persistent = [&](const char* name) {
+    ObjectDesc d;
+    d.name = name;
+    d.kind = ObjectClass::kv_exact;
+    d.va_bytes = 2 * g;
+    d.bytes = 2 * g;
+    d.persistent = true;
+    return table.add_object(d);
+  };
+  const int no_wb = add_persistent("kv_no_wb");
+  const int with_wb = add_persistent("kv_with_wb");
+  const int partial = add_persistent("kv_partial");
+
+  CudaStream compute;
+  compute.create();
+  StepExecutor exec(table);
+
+  {  // allocate + release, no write-back piece anywhere: end_step must refuse.
+    StepLists lists;
+    StepEntry s0;
+    s0.allocate.push_back({no_wb, 0, 2 * g, 0});
+    s0.release.push_back({no_wb, 0, 2 * g, 0});
+    lists.steps = {s0};
+    exec.start_pass(lists, compute);
+    exec.begin_step(0);
+    EXPECT(table.get(no_wb).is_dirty());  // marked by begin_step, no manual mark_dirty call
+    EXPECT(table.get(no_wb).has_dirty_in(0, 2 * g));
+    CK(launch_fill_u32(reinterpret_cast<uint32_t*>(table.get(no_wb).device_ptr()), (2 * g) / 4, 0xD1000000u,
+                       compute));
+    EXPECT(throws_type<std::logic_error>([&] { exec.end_step(0); }));
+    EXPECT(table.get(no_wb).mapped_bytes == 2 * g);  // refused before any unmap
+    exec.abort_pass();
+    EXPECT(table.get(no_wb).mapped_bytes == 0);
+  }
+  {  // allocate + write-back + release: clean release, host copy valid afterwards.
+    StepLists lists;
+    StepEntry s0;
+    s0.allocate.push_back({with_wb, 0, 2 * g, 0});
+    s0.write_back.push_back({with_wb, 0, 2 * g, 0});
+    s0.release.push_back({with_wb, 0, 2 * g, 0});
+    lists.steps = {s0};
+    exec.start_pass(lists, compute);
+    exec.begin_step(0);
+    CK(launch_fill_u32(reinterpret_cast<uint32_t*>(table.get(with_wb).device_ptr()), (2 * g) / 4, 0xD2000000u,
+                       compute));
+    exec.end_step(0);
+    exec.finish_pass();
+    EXPECT(table.get(with_wb).host_range_valid(0, 2 * g));
+    EXPECT(!table.get(with_wb).is_dirty());
+    EXPECT(table.get(with_wb).mapped_bytes == 0);
+  }
+  {  // partial write-back + whole release: the unwritten-back tail is still dirty, so still refused.
+    StepLists lists;
+    StepEntry s0;
+    s0.allocate.push_back({partial, 0, 2 * g, 0});
+    s0.write_back.push_back({partial, 0, g, 0});
+    s0.release.push_back({partial, 0, 2 * g, 0});
+    lists.steps = {s0};
+    exec.start_pass(lists, compute);
+    exec.begin_step(0);
+    EXPECT(throws_type<std::logic_error>([&] { exec.end_step(0); }));
+    EXPECT(table.get(partial).mapped_bytes == 2 * g);
+    exec.abort_pass();
+    EXPECT(table.get(partial).mapped_bytes == 0);
+  }
+  EXPECT(table.total_mapped_device_bytes() == 0 && dev_pool.lent_bytes() == 0);
+}
+
+// Case N-4: an external host buffer shorter than the object bounds every host range; write-back past its end
+// throws instead of writing past the caller's pinned allocation.
+void test_external_host_length_checked() {
+  PagePool dev_pool(/*host=*/false);
+  PagePool host_pool(/*host=*/true);
+  const size_t g = dev_pool.granule();
+  ObjectTable table(dev_pool, host_pool, /*register_audit=*/false);
+
+  uint8_t* buf = nullptr;
+  CK(cudaHostAlloc(reinterpret_cast<void**>(&buf), 2 * g, cudaHostAllocDefault));
+  ObjectDesc d;
+  d.name = "short_ext";
+  d.kind = ObjectClass::kv_exact;
+  d.va_bytes = 4 * g;
+  d.bytes = 4 * g;
+  d.persistent = true;
+  const int obj = table.add_object(d);
+  table.bind_external_host(obj, buf, true, 2 * g);  // buffer is only the first 2g
+
+  EXPECT(table.get(obj).host_range_valid(0, 2 * g));
+  EXPECT(!table.get(obj).host_range_valid(2 * g, 2 * g));
+  EXPECT(!table.get(obj).host_range_valid(0, 4 * g));
+  EXPECT(throws_type<std::out_of_range>([&] { table.ensure_host_backing_range(obj, 2 * g, 2 * g); }));
+  EXPECT(throws_type<std::out_of_range>([&] { table.add_host_valid_range(obj, 2 * g, 2 * g); }));
+  EXPECT(throws_type<std::out_of_range>([&] { table.bind_external_host(obj, buf, true, 8 * g); }));
+  // The failed rebind above must not have replaced the recorded 2g length.
+  EXPECT(!table.get(obj).host_range_valid(0, 4 * g));
+
+  // End to end: a write-back piece past the buffer is refused in end_step before any D2H is enqueued.
+  CudaStream compute;
+  compute.create();
+  StepExecutor exec(table);
+  StepLists lists;
+  StepEntry s0;
+  s0.allocate.push_back({obj, 0, 4 * g, 0});
+  s0.write_back.push_back({obj, 0, 2 * g, 2 * g});
+  lists.steps = {s0};
+  exec.start_pass(lists, compute);
+  exec.begin_step(0);
+  EXPECT(throws_type<std::out_of_range>([&] { exec.end_step(0); }));
+  EXPECT(exec.stats().d2h_bytes == 0);
+  exec.abort_pass();
+  EXPECT(table.get(obj).mapped_bytes == 0);
+
+  CK(cudaFreeHost(buf));
+}
+
+// Case N-1: whole-prefix (map_device) and interval (acquire/release_device_range) mapping never mix on one
+// object; fully unmapping returns it to mode none, where either mode may start again.
+void test_map_mode_exclusivity() {
+  PagePool dev_pool(/*host=*/false);
+  PagePool host_pool(/*host=*/true);
+  const size_t g = dev_pool.granule();
+  ObjectTable table(dev_pool, host_pool, /*register_audit=*/false);
+  ObjectDesc d;
+  d.name = "mode_obj";
+  d.va_bytes = 8 * g;
+  d.bytes = 8 * g;
+  const int obj = table.add_object(d);
+  EXPECT(table.get(obj).map_mode == DeviceMapMode::none);
+
+  table.acquire_device_range(obj, 3 * g, g);  // interval slice away from the prefix
+  EXPECT(table.get(obj).map_mode == DeviceMapMode::interval);
+  EXPECT(throws_type<std::logic_error>([&] { table.map_device(obj, 4 * g); }));
+  EXPECT(throws_type<std::logic_error>([&] { table.map_device(obj, 0); }));
+  table.release_device_range(obj, 3 * g, g);
+  EXPECT(table.get(obj).map_mode == DeviceMapMode::none && table.get(obj).mapped_bytes == 0);
+
+  table.map_device(obj, 2 * g);
+  EXPECT(table.get(obj).map_mode == DeviceMapMode::whole_prefix);
+  EXPECT(throws_type<std::logic_error>([&] { table.acquire_device_range(obj, 0, g); }));
+  table.map_device(obj, g);  // shrink stays in whole-prefix mode
+  EXPECT(table.get(obj).map_mode == DeviceMapMode::whole_prefix && table.get(obj).mapped_bytes == g);
+  table.unmap_device(obj);
+  EXPECT(table.get(obj).map_mode == DeviceMapMode::none && table.get(obj).mapped_bytes == 0);
+
+  table.acquire_device_range(obj, 0, g);  // either mode may start again from none
+  EXPECT(table.get(obj).map_mode == DeviceMapMode::interval);
+  table.unmap_device(obj);  // force teardown works for interval mode too
+  EXPECT(table.get(obj).map_mode == DeviceMapMode::none && table.get(obj).mapped_bytes == 0);
+  EXPECT(dev_pool.lent_bytes() == 0);
+}
+
+// Case N-6: a plan whose simulated peak exceeds a pool cap is refused at load, naming the peak, its step, and
+// the shortfall (for both the device cap and the pinned-host cap).
+void test_prewarm_refuses_over_cap_plan() {
+  const size_t unlimited = std::numeric_limits<size_t>::max();
+  {
+    PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
+    const size_t g = rt.device_pool().granule();
+    rt.prewarm_pools(0, 0, /*dev_cap=*/4 * g, unlimited);
+    flyx::plan::FlatResourcePlan flat;
+    hand_add_object(flat, "dense4", /*kind=*/0, /*key=*/201, 4 * g);
+    flat.pull_before_first.push_back(hand_piece(0, 4 * g));
+    hand_step(flat, {}, {}, {}, {}, /*workspace=*/2 * g);  // peak at step 0: 4g pulled + 2g workspace = 6g
+    hand_finish(flat, 1, /*max_workspace=*/2 * g);
+
+    std::string msg;
+    bool caught = false;
+    try {
+      rt.load_plan(flat.c_plan());
+    } catch (const std::out_of_range& e) {
+      caught = true;
+      msg = e.what();
+    }
+    EXPECT(caught);
+    EXPECT(msg.find("exceeds device pool cap") != std::string::npos);
+    EXPECT(msg.find(std::to_string(6 * g)) != std::string::npos);         // the peak
+    EXPECT(msg.find("at step 0") != std::string::npos);                   // where it occurs
+    EXPECT(msg.find("by " + std::to_string(2 * g)) != std::string::npos);  // the shortfall
+    EXPECT(!rt.has_plan());                                                // refused, not half-loaded
+  }
+  {
+    PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
+    const size_t g = rt.device_pool().granule();
+    rt.prewarm_pools(0, 0, unlimited, /*host_cap=*/2 * g);
+    flyx::plan::FlatResourcePlan flat;
+    hand_add_object(flat, "kv4", /*kind=*/5, /*key=*/202, 4 * g, /*resident=*/0, /*persistent=*/1);
+    hand_step(flat, {}, {hand_piece(0, 4 * g)}, {hand_piece(0, 4 * g)}, {});
+    hand_finish(flat);
+
+    std::string msg;
+    bool caught = false;
+    try {
+      rt.load_plan(flat.c_plan());
+    } catch (const std::out_of_range& e) {
+      caught = true;
+      msg = e.what();
+    }
+    EXPECT(caught);
+    EXPECT(msg.find("exceeds host pool cap") != std::string::npos);
+    EXPECT(msg.find(std::to_string(4 * g)) != std::string::npos);
+    EXPECT(msg.find("at step 0") != std::string::npos);
+    EXPECT(msg.find("by " + std::to_string(2 * g)) != std::string::npos);
+    EXPECT(!rt.has_plan());
+  }
+}
+
+// Event ring: with pull_ahead k, step i's pull_for_next targets step i+k and each piece waits on its issuing
+// step's slot. Exercised for k = 1, 2, 3 with no per-step host synchronisation.
+void test_pull_ahead_ring() {
+  constexpr int kSteps = 6;
+  for (int k : {1, 2, 3}) {
+    std::vector<uint32_t*> hosts(kSteps, nullptr);
+    {
+      PagePool dev_pool(/*host=*/false);
+      PagePool host_pool(/*host=*/true);
+      const size_t g = dev_pool.granule();
+      const size_t bytes = g;
+      const size_t count = bytes / sizeof(uint32_t);
+      ObjectTable table(dev_pool, host_pool, /*register_audit=*/false);
+      std::vector<int> w_ids(kSteps, -1);
+      for (int i = 0; i < kSteps; ++i) {
+        CK(cudaHostAlloc(reinterpret_cast<void**>(&hosts[size_t(i)]), bytes, cudaHostAllocDefault));
+        for (size_t j = 0; j < count; ++j) hosts[size_t(i)][j] = uint32_t((i + 1) * 10000) + uint32_t(j);
+        ObjectDesc d;
+        d.name = "ring_w" + std::to_string(i);
+        d.kind = ObjectClass::dense_weights;
+        d.va_bytes = bytes;
+        d.bytes = bytes;
+        d.external_host = reinterpret_cast<uint8_t*>(hosts[size_t(i)]);
+        d.has_host_copy = true;
+        w_ids[size_t(i)] = table.add_object(d);
+      }
+      ObjectDesc ws_d;
+      ws_d.name = "ring_ws";
+      ws_d.kind = ObjectClass::workspace;
+      ws_d.va_bytes = bytes;
+      const int ws = table.add_object(ws_d);
+
+      StepLists lists;
+      lists.workspace_object = ws;
+      lists.pull_ahead = k;
+      for (int t = 0; t < kSteps; ++t) {
+        if (t < k) lists.pull_before_first.push_back({w_ids[size_t(t)], 0, bytes, 0});
+      }
+      for (int i = 0; i < kSteps; ++i) {
+        StepEntry e;
+        e.workspace_bytes = bytes;
+        e.release.push_back({w_ids[size_t(i)], 0, bytes, 0});
+        if (i + k < kSteps) e.pull_for_next.push_back({w_ids[size_t(i + k)], 0, bytes, 0});
+        lists.steps.push_back(std::move(e));
+      }
+
+      std::vector<uint32_t> results(kSteps, 0);
+      CudaStream compute;
+      compute.create();
+      StepExecutor exec(table);
+      exec.start_pass(lists, compute);
+      EXPECT(exec.pull_ahead() == k);
+      for (int i = 0; i < kSteps; ++i) {
+        exec.begin_step(size_t(i));
+        CK(launch_add_u32(reinterpret_cast<uint32_t*>(table.get(ws).device_ptr()),
+                          reinterpret_cast<const uint32_t*>(table.get(w_ids[size_t(i)]).device_ptr()), count, 11u,
+                          compute));
+        CK(cudaMemcpyAsync(&results[size_t(i)], table.get(ws).device_ptr(), sizeof(uint32_t),
+                           cudaMemcpyDeviceToHost, compute));
+        exec.end_step(size_t(i));  // no host sync inside the loop: waits ride on the ring events
+      }
+      exec.finish_pass();
+      for (int i = 0; i < kSteps; ++i) {
+        EXPECT(results[size_t(i)] == uint32_t((i + 1) * 10000) + 11u);
+      }
+      EXPECT(exec.stats().pull_ops == size_t(kSteps));
+      EXPECT(exec.stats().h2d_bytes == size_t(kSteps) * bytes);
+      EXPECT(table.total_mapped_device_bytes() == 0 && dev_pool.lent_bytes() == 0);
+    }
+    for (uint32_t* h : hosts) CK(cudaFreeHost(h));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -877,6 +1374,13 @@ int main() {
   test_unmap_without_pinned_destination();
   test_paged_runtime_walk_integration_and_stats_parity();
   test_audit_enabled_lifecycle();
+  test_resident_objects_pinned_at_load();
+  test_abort_pass_releases_acquisitions();
+  test_dirty_tracking_and_persistent_guard();
+  test_external_host_length_checked();
+  test_map_mode_exclusivity();
+  test_prewarm_refuses_over_cap_plan();
+  test_pull_ahead_ring();
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);
     return 1;

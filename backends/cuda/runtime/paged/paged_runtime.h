@@ -47,6 +47,9 @@ class PagedRuntime {
   void set_active_classes_mask(uint32_t mask) { active_classes_mask_ = mask; }
 
   bool has_plan() const { return has_plan_; }
+  int plan_pull_ahead() const { return pull_ahead_; }
+  // Whole-object ranges (object, 0, logical bytes) pinned as resident at load_plan; the executor never releases them.
+  const std::vector<StepPiece>& resident_pieces() const { return resident_holds_; }
   int workspace_object() const { return workspace_id_; }
   size_t workspace_va_bytes() const { return workspace_va_bytes_; }
   uint64_t plan_peak_bytes() const { return peak_bytes_; }
@@ -63,6 +66,8 @@ class PagedRuntime {
 
  private:
   void probe_vmm_cost();
+  // Release every held resident range, newest first (best effort, never throws).
+  void retire_resident_holds() noexcept;
 
   PagePool dev_pool_;
   PagePool host_pool_;
@@ -78,6 +83,8 @@ class PagedRuntime {
   int workspace_id_ = -1;
   size_t workspace_va_bytes_ = 0;
   bool has_plan_ = false;
+  int pull_ahead_ = 1;
+  std::vector<StepPiece> resident_holds_;
   uint64_t peak_bytes_ = 0;
   int plan_rows_ = 0;
   int plan_sub_rows_ = 0;

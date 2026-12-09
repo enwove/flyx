@@ -21,12 +21,57 @@ void StepExecutor::drain() noexcept {
 void StepExecutor::ensure_streams() {
   if (streams_ready_) return;
   copy_stream_.create();
-  for (int i = 0; i < 2; ++i) {
+  streams_ready_ = true;
+}
+
+size_t StepExecutor::slot_for_issuer(int64_t issuer) const {
+  const int64_t n = int64_t(pull_done_.size());
+  if (n <= 0) return 0;
+  int64_t slot = issuer % n;
+  if (slot < 0) slot += n;
+  return size_t(slot);
+}
+
+void StepExecutor::ensure_ring(int pull_ahead) {
+  ensure_streams();
+  const size_t want = size_t(pull_ahead) + 1;
+  pull_ahead_ = pull_ahead;
+  if (pull_done_.size() == want) return;
+  pull_done_.clear();
+  compute_done_.clear();
+  wb_done_.clear();
+  pull_done_.resize(want);
+  compute_done_.resize(want);
+  wb_done_.resize(want);
+  for (size_t i = 0; i < want; ++i) {
     pull_done_[i].create(cudaEventDisableTiming);
     compute_done_[i].create(cudaEventDisableTiming);
     wb_done_[i].create(cudaEventDisableTiming);
   }
-  streams_ready_ = true;
+  pull_pending_.assign(want, 0);
+  wb_pending_.assign(want, 0);
+  pending_wb_.assign(want, {});
+}
+
+void StepExecutor::release_pass_acquisitions() noexcept {
+  for (auto it = pass_acquisitions_.rbegin(); it != pass_acquisitions_.rend(); ++it) {
+    try {
+      table_.release_device_range(it->object, it->offset, it->bytes, &stats_.vmm);
+      ++stats_.release_ops;
+    } catch (...) {
+      // Best effort: one bad entry must not strand the rest of the pass's ranges.
+    }
+  }
+  pass_acquisitions_.clear();
+}
+
+void StepExecutor::forget_acquisition(const StepPiece& piece) {
+  for (auto it = pass_acquisitions_.rbegin(); it != pass_acquisitions_.rend(); ++it) {
+    if (it->object == piece.object && it->offset == piece.offset && it->bytes == piece.bytes) {
+      pass_acquisitions_.erase(std::next(it).base());
+      return;
+    }
+  }
 }
 
 void StepExecutor::commit_pending_wb(size_t slot) {
@@ -41,7 +86,7 @@ void StepExecutor::commit_pending_wb(size_t slot) {
 }
 
 void StepExecutor::sync_and_commit_wb_for(const std::vector<StepPiece>& pieces) {
-  for (size_t slot = 0; slot < 2; ++slot) {
+  for (size_t slot = 0; slot < wb_pending_.size(); ++slot) {
     if (!wb_pending_[slot]) continue;
     bool overlaps = false;
     for (const auto& p : pieces) {
@@ -111,16 +156,38 @@ void StepExecutor::issue_pull(const std::vector<StepPiece>& pieces, cudaEvent_t 
     throw;
   }
 
-  // Phase 3: enqueue H2D copies and count only issued copies.
-  for (const auto& p : pieces) {
-    if (p.bytes == 0) continue;
-    const auto& rec = table_.get(p.object);
-    CK(cudaMemcpyAsync(rec.device_ptr() + p.offset, rec.host_ptr() + p.offset, p.bytes, cudaMemcpyHostToDevice,
-                       copy_stream_));
-    stats_.h2d_bytes += p.bytes;
-    ++stats_.pull_ops;
+  // Phase 3: enqueue H2D copies and count only issued copies. A failure here must not strand the phase-2 acquires:
+  // drain the copy stream (copies already issued are in flight into those ranges), then roll every acquire back.
+  try {
+    for (const auto& p : pieces) {
+      if (p.bytes == 0) continue;
+      const auto& rec = table_.get(p.object);
+      CK(cudaMemcpyAsync(rec.device_ptr() + p.offset, rec.host_ptr() + p.offset, p.bytes, cudaMemcpyHostToDevice,
+                         copy_stream_));
+      stats_.h2d_bytes += p.bytes;
+      ++stats_.pull_ops;
+    }
+    if (done_event) CK(cudaEventRecord(done_event, copy_stream_));
+  } catch (...) {
+    try {
+      (void)cudaStreamSynchronize(copy_stream_);
+    } catch (...) {
+    }
+    for (auto it = acquired.rbegin(); it != acquired.rend(); ++it) {
+      try {
+        table_.release_device_range(it->object, it->offset, it->bytes, nullptr);
+      } catch (...) {
+      }
+    }
+    throw;
   }
-  if (done_event) CK(cudaEventRecord(done_event, copy_stream_));
+
+  // The copies land after any earlier device-resident version of these ranges: device now matches host, so the
+  // ranges are clean. (A step's compute writes re-dirty them when they are allocate/write-back pieces.)
+  for (const auto& p : acquired) {
+    table_.clear_dirty_range(p.object, p.offset, p.bytes);
+    pass_acquisitions_.push_back(p);
+  }
 }
 
 void StepExecutor::issue_allocate(const std::vector<StepPiece>& pieces) {
@@ -149,6 +216,7 @@ void StepExecutor::issue_allocate(const std::vector<StepPiece>& pieces) {
     }
     throw;
   }
+  for (const auto& p : acquired) pass_acquisitions_.push_back(p);
 }
 
 void StepExecutor::resize_workspace_for(size_t target_bytes) {
@@ -168,7 +236,10 @@ void StepExecutor::start_pass(const StepLists& lists, cudaStream_t compute_strea
   if (state_ != PassState::Idle) {
     throw std::logic_error("paged StepExecutor::start_pass: pass already active");
   }
-  ensure_streams();
+  if (lists.pull_ahead < 1) {
+    throw std::invalid_argument("paged StepExecutor::start_pass: pull_ahead must be at least 1");
+  }
+  ensure_ring(lists.pull_ahead);
   if (lists.workspace_object >= 0) (void)table_.get(lists.workspace_object);
   for (const auto& step : lists.steps) {
     check_no_release_pull_overlap(step.release, step.pull_for_next);
@@ -199,26 +270,33 @@ void StepExecutor::start_pass(const StepLists& lists, cudaStream_t compute_strea
   lists_ = &lists;
   compute_stream_ = compute_stream;
   time_events_ = time_events;
-  pull_pending_[0] = pull_pending_[1] = false;
-  wb_pending_[0] = wb_pending_[1] = false;
-  pending_wb_[0].clear();
-  pending_wb_[1].clear();
+  std::fill(pull_pending_.begin(), pull_pending_.end(), uint8_t(0));
+  std::fill(wb_pending_.begin(), wb_pending_.end(), uint8_t(0));
+  for (auto& pending : pending_wb_) pending.clear();
+  pass_acquisitions_.clear();  // tracking starts fresh; ranges from between passes are the caller's to release
 
+  const size_t pf_slot = slot_for_issuer(-1);
   try {
     if (!lists.pull_before_first.empty()) {
       if (time_events_) CK(cudaEventRecord(timed_h2d_[0].start, copy_stream_));
-      issue_pull(lists.pull_before_first, pull_done_[0]);
+      issue_pull(lists.pull_before_first, pull_done_[pf_slot]);
       if (time_events_) {
         CK(cudaEventRecord(timed_h2d_[0].end, copy_stream_));
         timed_h2d_[0].recorded = true;
       }
-      pull_pending_[0] = true;
+      pull_pending_[pf_slot] = 1;
     }
   } catch (...) {
+    // pull_before_first is itself atomic; this also covers a throwing timed-event record after it succeeded.
+    try {
+      (void)cudaStreamSynchronize(copy_stream_);
+    } catch (...) {
+    }
+    release_pass_acquisitions();
     lists_ = nullptr;
     compute_stream_ = nullptr;
     time_events_ = false;
-    pull_pending_[0] = pull_pending_[1] = false;
+    std::fill(pull_pending_.begin(), pull_pending_.end(), uint8_t(0));
     throw;
   }
 
@@ -240,11 +318,13 @@ void StepExecutor::begin_step(size_t step_index) {
   }
 
   const auto& step = lists_->steps[step_index];
-  const size_t cur = step_index & 1u;
-  const size_t nxt = (step_index + 1u) & 1u;
+  // Ring slot owned by this step as issuer (its pull_for_next and its write-back/compute events live here).
+  const size_t cur = slot_for_issuer(int64_t(step_index));
+  const size_t pf_slot = slot_for_issuer(-1);
+  const size_t ahead = size_t(pull_ahead_);
 
   try {
-    // Finalize any older write-back occupying slot `cur` before reusing wb_done_[cur].
+    // Finalize any older write-back occupying this slot before reusing it (a write-back from ring_size_ steps ago).
     if (wb_pending_[cur]) commit_pending_wb(cur);
 
     // 1. Delta-resize workspace for this step.
@@ -253,21 +333,43 @@ void StepExecutor::begin_step(size_t step_index) {
     // 2. Map write-only / lent pieces for this step (zero H2D).
     issue_allocate(step.allocate);
 
-    // 3. Ensure this step's prefetched objects have arrived before compute reads them.
-    if (pull_pending_[cur]) {
-      CK(cudaStreamWaitEvent(compute_stream_, pull_done_[cur], 0));
-      pull_pending_[cur] = false;
+    // 2b. This step's compute may write its allocate pieces and the ranges its write-back list names: mark both
+    // dirty now, before compute runs, so the persistent-release guard in end_step sees real dirtiness even when
+    // the write-back piece was omitted from the plan.
+    for (const auto& p : step.allocate) {
+      if (p.bytes > 0) table_.mark_dirty_range(p.object, p.offset, p.bytes);
+    }
+    for (const auto& p : step.write_back) {
+      if (p.bytes > 0) table_.mark_dirty_range(p.object, p.offset, p.bytes);
     }
 
-    // 4. Issue next step's pulls on copy_stream_ so H2D overlaps with this step's compute.
+    // 3. Ensure this step's prefetched objects have arrived before compute reads them. Steps before pull_ahead
+    // were served by pull_before_first (issuer -1, waited on by every such step); later steps wait on the slot of
+    // the step that issued their pull, pull_ahead steps earlier.
+    if (step_index < ahead) {
+      if (pull_pending_[pf_slot]) {
+        CK(cudaStreamWaitEvent(compute_stream_, pull_done_[pf_slot], 0));
+        const size_t pf_steps = std::min(ahead, lists_->steps.size());
+        if (step_index + 1 >= pf_steps) pull_pending_[pf_slot] = 0;
+      }
+    } else {
+      const size_t issuer_slot = slot_for_issuer(int64_t(step_index) - int64_t(ahead));
+      if (pull_pending_[issuer_slot]) {
+        CK(cudaStreamWaitEvent(compute_stream_, pull_done_[issuer_slot], 0));
+        pull_pending_[issuer_slot] = 0;
+      }
+    }
+
+    // 4. Issue this step's pull_for_next on copy_stream_ so the H2D for step step_index+pull_ahead overlaps with
+    // the compute between here and there.
     if (!step.pull_for_next.empty()) {
       if (time_events_) CK(cudaEventRecord(timed_h2d_[step_index + 1].start, copy_stream_));
-      issue_pull(step.pull_for_next, pull_done_[nxt]);
+      issue_pull(step.pull_for_next, pull_done_[cur]);
       if (time_events_) {
         CK(cudaEventRecord(timed_h2d_[step_index + 1].end, copy_stream_));
         timed_h2d_[step_index + 1].recorded = true;
       }
-      pull_pending_[nxt] = true;
+      pull_pending_[cur] = 1;
     }
 
     if (time_events_) CK(cudaEventRecord(timed_comp_[step_index].start, compute_stream_));
@@ -289,8 +391,7 @@ void StepExecutor::end_step(size_t step_index) {
   }
 
   const auto& step = lists_->steps[step_index];
-  const size_t cur = step_index & 1u;
-  const size_t nxt = (step_index + 1u) & 1u;
+  const size_t cur = slot_for_issuer(int64_t(step_index));
 
   try {
     if (time_events_) {
@@ -355,19 +456,19 @@ void StepExecutor::end_step(size_t step_index) {
         timed_d2h_[step_index].recorded = true;
       }
       CK(cudaEventRecord(wb_done_[cur], copy_stream_));
-      wb_pending_[cur] = true;
+      wb_pending_[cur] = 1;
     }
 
     if (has_rel) {
       // cuMemUnmap does not synchronize GPU streams: wait until compute AND any in-flight copy-stream work
-      // (write-back or prefetched H2D for step+1) have completed before unmapping.
+      // (write-back or prefetched H2Ds for the coming pull_ahead steps) have completed before unmapping.
       if (has_wb) {
-        // wb_done_[cur] sits on copy_stream_ after both pull_done_[nxt] and compute_done_[cur].
+        // wb_done_[cur] sits on copy_stream_ after every pull issued up to now and compute_done_[cur].
         commit_pending_wb(cur);
       } else {
         CK(cudaEventSynchronize(compute_done_[cur]));
-        if (pull_pending_[nxt]) {
-          CK(cudaEventSynchronize(pull_done_[nxt]));
+        for (size_t slot = 0; slot < pull_pending_.size(); ++slot) {
+          if (pull_pending_[slot]) CK(cudaEventSynchronize(pull_done_[slot]));
         }
       }
 
@@ -386,6 +487,7 @@ void StepExecutor::end_step(size_t step_index) {
         if (p.bytes == 0) continue;
         table_.release_device_range(p.object, p.offset, p.bytes, &stats_.vmm);
         ++stats_.release_ops;
+        forget_acquisition(p);  // this pass no longer owns the range; abort/finish must not release it again
       }
     }
   } catch (...) {
@@ -412,8 +514,7 @@ void StepExecutor::finish_pass() {
   if (compute_stream_) CK(cudaStreamSynchronize(compute_stream_));
 
   // Commit any trailing async write-backs now that copy_stream_ has drained.
-  commit_pending_wb(0);
-  commit_pending_wb(1);
+  for (size_t slot = 0; slot < wb_pending_.size(); ++slot) commit_pending_wb(slot);
 
   if (time_events_) {
     auto sum_spans = [](const std::vector<TimedSpan>& spans) -> double {
@@ -431,14 +532,17 @@ void StepExecutor::finish_pass() {
     stats_.compute_ms += sum_spans(timed_comp_);
   }
 
+  // Retire whatever this pass acquired that its steps never released (a well-formed walk releases all of it, so
+  // this is normally empty). Resident holds are runtime-owned and not tracked here.
+  release_pass_acquisitions();
+
   if (lists_ && lists_->workspace_object >= 0) {
     table_.unmap_device(lists_->workspace_object, &stats_.vmm);
   }
 
-  pull_pending_[0] = pull_pending_[1] = false;
-  wb_pending_[0] = wb_pending_[1] = false;
-  pending_wb_[0].clear();
-  pending_wb_[1].clear();
+  std::fill(pull_pending_.begin(), pull_pending_.end(), uint8_t(0));
+  std::fill(wb_pending_.begin(), wb_pending_.end(), uint8_t(0));
+  for (auto& pending : pending_wb_) pending.clear();
   timed_h2d_.clear();
   timed_d2h_.clear();
   timed_comp_.clear();
@@ -453,16 +557,18 @@ void StepExecutor::finish_pass() {
 void StepExecutor::abort_pass() noexcept {
   if (state_ == PassState::Idle) return;
   drain();
+  // Hand back every range this pass pulled or allocated and never released, newest first, so an aborted pass
+  // leaks no device references. Ranges held before the pass (e.g. PagedRuntime's resident pins) are untouched.
+  release_pass_acquisitions();
   if (lists_ && lists_->workspace_object >= 0) {
     try {
       table_.unmap_device(lists_->workspace_object, nullptr);
     } catch (...) {
     }
   }
-  pull_pending_[0] = pull_pending_[1] = false;
-  wb_pending_[0] = wb_pending_[1] = false;
-  pending_wb_[0].clear();
-  pending_wb_[1].clear();
+  std::fill(pull_pending_.begin(), pull_pending_.end(), uint8_t(0));
+  std::fill(wb_pending_.begin(), wb_pending_.end(), uint8_t(0));
+  for (auto& pending : pending_wb_) pending.clear();
   timed_h2d_.clear();
   timed_d2h_.clear();
   timed_comp_.clear();

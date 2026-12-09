@@ -2109,7 +2109,7 @@ typedef struct {
   int32_t part;
   int32_t slices;
   int32_t persistent;
-  int32_t pad0;
+  int32_t resident;    /* 1 = keep the whole object mapped for the whole walk (reuses ABI 100 pad, size unchanged) */
   uint64_t key;        /* model-assigned stable cross-shape identity */
   uint64_t bytes;      /* logical bytes for this request */
   uint64_t max_bytes;  /* max VA span reserved once across planner shapes */
@@ -2157,7 +2157,7 @@ typedef struct {
   uint64_t max_workspace_bytes;
   const flyx_res_object* objects;
   uint32_t n_objects;
-  uint32_t pad0;
+  int32_t pull_ahead;  /* steps ahead to issue H2D pulls (>= 1); 0 = legacy default 1 (reuses ABI 100 pad, size unchanged) */
   const flyx_res_step* steps;
   uint32_t n_steps;
   uint32_t pad1;

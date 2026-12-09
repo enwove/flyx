@@ -40,7 +40,18 @@ PagedRuntime::PagedRuntime(int device, uint32_t active_classes_mask, PagePool::B
 PagedRuntime::~PagedRuntime() {
   // Drain every stream owned by the executor BEFORE unmapping any VMM VA ranges (F-04).
   executor_.drain();
+  retire_resident_holds();
   table_.release_all_device();
+}
+
+void PagedRuntime::retire_resident_holds() noexcept {
+  for (auto it = resident_holds_.rbegin(); it != resident_holds_.rend(); ++it) {
+    try {
+      table_.release_device_range(it->object, it->offset, it->bytes, nullptr);
+    } catch (...) {
+    }
+  }
+  resident_holds_.clear();
 }
 
 void PagedRuntime::probe_vmm_cost() {
@@ -130,10 +141,18 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
     throw std::logic_error("paged PagedRuntime::load_plan: cannot replace plan while a pass is active");
   }
   if (!plan) {
+    retire_resident_holds();
     lists_ = {};
     manifest_to_table_.clear();
     has_plan_ = false;
     return;
+  }
+  // pull_ahead rides in the old ABI 100 pad: 0 is the legacy default written by plans built before the field
+  // existed, so it means 1. Anything else must be a real lookahead depth.
+  int pull_ahead = plan->pull_ahead;
+  if (pull_ahead == 0) pull_ahead = 1;
+  if (pull_ahead < 1) {
+    throw std::invalid_argument("paged PagedRuntime::load_plan: pull_ahead must be at least 1");
   }
   if (plan->struct_size != sizeof(flyx_resource_plan)) {
     throw std::invalid_argument("paged PagedRuntime::load_plan: unexpected flyx_resource_plan struct_size");
@@ -258,6 +277,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
 
   StepLists next_lists;
   next_lists.workspace_object = workspace_id_;
+  next_lists.pull_ahead = pull_ahead;
   next_lists.pull_before_first.reserve(plan->n_pull_before_first);
   for (uint32_t i = 0; i < plan->n_pull_before_first; ++i) {
     next_lists.pull_before_first.push_back(translate(plan->pull_before_first[i]));
@@ -303,27 +323,36 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
     next_lists.steps.push_back(std::move(e));
   }
 
-  // Commit translated plan.
-  manifest_to_table_.swap(next_manifest_to_table);
-  lists_ = std::move(next_lists);
-  peak_bytes_ = plan->peak_bytes;
-  plan_rows_ = plan->rows;
-  plan_sub_rows_ = plan->sub_rows;
-  plan_order_ = plan->order;
-  has_plan_ = true;
+  // Phase 3b: whole-object ranges this plan keeps resident. Only executable plans (phase 0/1) of currently migrated
+  // classes pin anything; phase 2 (load VA reservation) leaves any existing pins alone. A resident object's bytes
+  // are its logical bytes for this request, not the grid-max VA reservation.
+  auto is_active = [&](int tid) -> bool {
+    if (tid < 0) return false;
+    return (active_classes_mask_ & object_class_bit(table_.get(tid).kind)) != 0;
+  };
+  const bool simulate_pools = active_classes_mask_ != 0 && plan->phase != 2u;
+  const bool keep_resident_holds = plan->phase == 2u;
+  std::vector<StepPiece> next_resident;
+  if (!keep_resident_holds && simulate_pools) {
+    for (uint32_t i = 0; i < plan->n_objects; ++i) {
+      const flyx_res_object& fo = plan->objects[i];
+      if (fo.resident == 0 || fo.bytes == 0) continue;
+      const int tid = (fo.id >= 0 && uint32_t(fo.id) < next_manifest_to_table.size())
+                            ? next_manifest_to_table[size_t(fo.id)]
+                            : next_manifest_to_table[i];
+      if (tid >= 0 && is_active(tid)) next_resident.push_back({tid, 0, size_t(fo.bytes), 0});
+    }
+  }
 
-  // Phase 4: prewarm pools for currently migrated (active) classes on executable pass plans (phase 0=prefill,
-  // 1=decode) so serving makes zero cuMemCreate calls. Phase 2 (load VA reservation across candidate shapes) reserves
-  // VAs and reports measured VMM costs without prewarming physical pools to an unrunnable worst-case grid.
-  if (active_classes_mask_ != 0 && plan->phase != 2u) {
-    // Compute granule-rounded peak device granules for active classes across steps, and total host backing bytes
-    // needed by active write-back targets that do not already have external host pointers.
-    auto is_active = [&](int tid) -> bool {
-      if (tid < 0) return false;
-      return (active_classes_mask_ & object_class_bit(table_.get(tid).kind)) != 0;
-    };
-    size_t peak_dev_bytes = 0;
+  // Phase 4a: simulate the device peak (resident pins included, live at every step) and the pinned-host write-back
+  // footprint for the active classes, and refuse the plan here if either exceeds its pool cap. The caps are the
+  // VRAM / pinned-RAM budgets the caller configured; a plan over budget fails at load naming the peak, the step it
+  // occurs at, and the shortfall, instead of loading and throwing mid-pass.
+  size_t peak_dev_bytes = 0;
+  size_t host_prewarm_bytes = 0;
+  if (simulate_pools) {
     size_t cur_dev_bytes = 0;
+    int peak_step = 0;
     std::unordered_map<int, std::vector<uint32_t>> sim_refs;
     auto sim_add = [&](const StepPiece& p) {
       if (p.bytes == 0 || !is_active(p.object)) return;
@@ -342,39 +371,134 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
         if (refs[g] > 0 && --refs[g] == 0) cur_dev_bytes -= gran;
       }
     };
+    auto consider_peak = [&](int step) {
+      if (cur_dev_bytes > peak_dev_bytes) {
+        peak_dev_bytes = cur_dev_bytes;
+        peak_step = step;
+      }
+    };
+    for (const auto& p : next_resident) sim_add(p);
+    for (const auto& p : next_lists.pull_before_first) sim_add(p);
+    consider_peak(0);
     std::unordered_map<int, size_t> host_need_by_obj;
-    for (const auto& p : lists_.pull_before_first) sim_add(p);
+    size_t host_total = 0;
+    int host_exceed_step = -1;
     size_t cur_ws_bytes = 0;
     const bool ws_active = (active_classes_mask_ & object_class_bit(ObjectClass::workspace)) != 0;
-    for (const auto& st : lists_.steps) {
+    for (size_t si = 0; si < next_lists.steps.size(); ++si) {
+      const auto& st = next_lists.steps[si];
       if (ws_active) cur_ws_bytes = vmm::round_up(st.workspace_bytes, gran);
       for (const auto& p : st.allocate) sim_add(p);
       for (const auto& p : st.pull_for_next) sim_add(p);
-      peak_dev_bytes = std::max(peak_dev_bytes, cur_dev_bytes + cur_ws_bytes);
+      {
+        const size_t saved = peak_dev_bytes;
+        const size_t total = cur_dev_bytes + cur_ws_bytes;
+        if (total > saved) {
+          peak_dev_bytes = total;
+          peak_step = int(si);
+        }
+      }
       for (const auto& p : st.write_back) {
         if (p.bytes == 0 || !is_active(p.object)) continue;
         const auto& rec = table_.get(p.object);
         if (!rec.external_host) {
-          host_need_by_obj[p.object] =
-              std::max(host_need_by_obj[p.object], vmm::round_up(p.offset + p.bytes, gran));
+          const size_t need = vmm::round_up(p.offset + p.bytes, gran);
+          size_t& slot = host_need_by_obj[p.object];
+          if (need > slot) {
+            host_total += need - slot;
+            slot = need;
+          }
         }
+      }
+      if (host_exceed_step < 0 && host_pool_.cap_bytes() < std::numeric_limits<size_t>::max() &&
+          host_total > host_pool_.cap_bytes()) {
+        host_exceed_step = int(si);
       }
       for (const auto& p : st.release) sim_sub(p);
     }
-    size_t host_prewarm_bytes = 0;
-    for (const auto& [tid, need] : host_need_by_obj) {
-      (void)tid;
-      host_prewarm_bytes += need;
+    host_prewarm_bytes = host_total;
+    const size_t dev_cap = dev_pool_.cap_bytes();
+    if (dev_cap < std::numeric_limits<size_t>::max() && peak_dev_bytes > dev_cap) {
+      throw std::out_of_range("paged PagedRuntime::load_plan: simulated device peak (" +
+                              std::to_string(peak_dev_bytes) + " B at step " + std::to_string(peak_step) +
+                              ") exceeds device pool cap (" + std::to_string(dev_cap) + " B) by " +
+                              std::to_string(peak_dev_bytes - dev_cap) +
+                              " B; the cap is the VRAM budget for the active classes, so raise it or shrink the "
+                              "plan's live bytes at the peak step");
     }
-    // Prewarm only up to pool caps (if caps were explicitly set smaller, don't fail load on prewarm).
-    if (peak_dev_bytes > dev_pool_.created_bytes()) {
-      const size_t target = std::min(peak_dev_bytes, dev_pool_.cap_bytes());
-      if (target > dev_pool_.created_bytes()) dev_pool_.prewarm(target);
+    const size_t host_cap = host_pool_.cap_bytes();
+    if (host_cap < std::numeric_limits<size_t>::max() && host_prewarm_bytes > host_cap) {
+      const int step = host_exceed_step >= 0 ? host_exceed_step : int(next_lists.steps.size()) - 1;
+      throw std::out_of_range("paged PagedRuntime::load_plan: simulated pinned-host peak (" +
+                              std::to_string(host_prewarm_bytes) + " B at step " + std::to_string(step) +
+                              ") exceeds host pool cap (" + std::to_string(host_cap) + " B) by " +
+                              std::to_string(host_prewarm_bytes - host_cap) +
+                              " B; the cap is the pinned-RAM budget for write-back backing, so raise it or shrink "
+                              "the plan's write-back footprint");
     }
-    if (host_prewarm_bytes > host_pool_.created_bytes()) {
-      const size_t target = std::min(host_prewarm_bytes, host_pool_.cap_bytes());
-      if (target > host_pool_.created_bytes()) host_pool_.prewarm(target);
+  }
+
+  // Commit translated plan.
+  manifest_to_table_.swap(next_manifest_to_table);
+  lists_ = std::move(next_lists);
+  pull_ahead_ = pull_ahead;
+  peak_bytes_ = plan->peak_bytes;
+  plan_rows_ = plan->rows;
+  plan_sub_rows_ = plan->sub_rows;
+  plan_order_ = plan->order;
+  has_plan_ = true;
+
+  // Phase 4b (after commit): pin the new resident set and prewarm the pools to the simulated peaks. Phase 2
+  // (load VA reservation) skips both.
+  if (!keep_resident_holds) {
+    auto same_piece = [](const StepPiece& a, const StepPiece& b) {
+      return a.object == b.object && a.offset == b.offset && a.bytes == b.bytes;
+    };
+    // Retire pins the new plan no longer holds; keep (don't remap) pins it still holds at the same size, so a
+    // re-publish of the same resident set does not discard the pinned contents. A pin whose size changed is
+    // retired and re-acquired whole.
+    std::vector<StepPiece> kept;
+    for (const auto& old : resident_holds_) {
+      bool still = false;
+      for (const auto& np : next_resident) still = still || same_piece(old, np);
+      if (still) {
+        kept.push_back(old);
+      } else {
+        try {
+          table_.release_device_range(old.object, old.offset, old.bytes, nullptr);
+        } catch (...) {
+          kept.push_back(old);  // still pinned; retry the retirement on the next load
+        }
+      }
     }
+    resident_holds_ = kept;
+    std::vector<StepPiece> newly;
+    try {
+      for (const auto& piece : next_resident) {
+        bool held = false;
+        for (const auto& h : resident_holds_) held = held || same_piece(h, piece);
+        if (held) continue;
+        table_.acquire_device_range(piece.object, piece.offset, piece.bytes, nullptr);
+        newly.push_back(piece);
+        resident_holds_.push_back(piece);
+      }
+    } catch (...) {
+      for (auto it = newly.rbegin(); it != newly.rend(); ++it) {
+        try {
+          table_.release_device_range(it->object, it->offset, it->bytes, nullptr);
+        } catch (...) {
+        }
+      }
+      resident_holds_ = kept;
+      throw;
+    }
+  }
+
+  // Prewarm to the simulated peaks (phase 4a already refused any peak over a pool cap, so this never silently
+  // under-caps). Serving then makes zero cuMemCreate calls for the active classes.
+  if (simulate_pools) {
+    if (peak_dev_bytes > dev_pool_.created_bytes()) dev_pool_.prewarm(peak_dev_bytes);
+    if (host_prewarm_bytes > host_pool_.created_bytes()) host_pool_.prewarm(host_prewarm_bytes);
   }
 }
 
