@@ -8,6 +8,8 @@
 #include "backends/cuda/runtime/paged/step_executor.h"
 #include "flyx/backend_abi.h"
 
+#include <cuda_runtime.h>
+
 #include <cstdint>
 #include <limits>
 #include <unordered_map>
@@ -29,8 +31,17 @@ class PagedRuntime {
 
   // Load or update the resource object table and step lists from ABI 100 flat structs.
   // Existing objects keep their fixed VA ranges; oversize objects or workspace throw std::out_of_range.
-  // Refuses to replace lists while StepExecutor::in_pass() is true.
+  // Refuses to replace lists while StepExecutor::in_pass() is true. Resident pins are acquired (and size deltas
+  // grown) before the lists commit, so a pin failure leaves the previous plan live (M-7); dropped pins and shrink
+  // deltas are retired right after the commit.
   void load_plan(const flyx_resource_plan* plan);
+
+  // Resident contents are the class wiring's to load (this runtime only maps/pins). After a successful load_plan
+  // these expose where a pin lives and how large it is, and load_resident_contents fills it from a host buffer.
+  bool is_resident_object(int tid) const;
+  size_t resident_bytes_for_object(int tid) const;  // pinned bytes for tid (0 when not resident)
+  const uint8_t* resident_device_ptr(int tid) const;  // fixed VA of the pin (nullptr when not resident)
+  void load_resident_contents(int tid, const uint8_t* host_src, size_t bytes, cudaStream_t stream);
 
   // Reserve (or verify) the single fixed-VA step workspace object of at least `va_bytes`.
   int ensure_workspace_va(size_t va_bytes);

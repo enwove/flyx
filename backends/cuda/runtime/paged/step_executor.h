@@ -51,6 +51,8 @@ struct StepExecStats {
   uint64_t alloc_ops = 0;
   uint64_t write_back_ops = 0;
   uint64_t release_ops = 0;
+  uint64_t unreleased_pass_acquisitions = 0;  // acquisitions finish_pass had to retire itself (a walk bug; see M-2)
+  uint64_t unreleased_pass_bytes = 0;
   double h2d_ms = 0.0;
   double d2h_ms = 0.0;
   double compute_ms = 0.0;
@@ -81,6 +83,8 @@ class StepExecutor {
   void end_step(size_t step_index);
 
   // Complete the pass, drain streams, finalize deferred timings and pending write-backs, and unmap workspace.
+  // Throws std::logic_error (after retiring them and resetting to Idle) if the pass acquired ranges its steps
+  // never released: on the success path that list is non-empty only when the walk forgot a release (M-2).
   void finish_pass();
 
   // Deterministically abort a pass from any state without throwing (drains streams and unmaps workspace).
@@ -92,8 +96,10 @@ class StepExecutor {
   // Two-phase pull helper: validates every piece (including valid host range), acquires all device pages atomically,
   // enqueues H2D copies on copy_stream_, and records done_event. Throws if any bytes > 0 piece lacks valid host copy.
   // A failure while enqueuing (phase 3) drains the copy stream and rolls back every acquired range before rethrowing.
-  // Ranges acquired during a pass are tracked and released by abort_pass()/finish_pass(); a pull issued outside a
-  // pass stays the caller's to release.
+  // Ranges acquired during a pass are tracked and released by abort_pass(), and finish_pass() refuses loudly if any
+  // remain (M-2). A pull issued outside a pass stays the caller's to release. Pulled ranges' dirtiness is cleared
+  // when the copy completes (deferred per ring slot, M-5), not at enqueue; a pull with no ring event drains the
+  // copy stream first, so its clears are still completion-time.
   void issue_pull(const std::vector<StepPiece>& pieces, cudaEvent_t done_event);
 
   PassState state() const { return state_; }
@@ -122,14 +128,21 @@ class StepExecutor {
   // ring size; pull_before_first counts as issued by step -1. Called at start_pass while idle.
   void ensure_ring(int pull_ahead);
   size_t slot_for_issuer(int64_t issuer) const;
+  int find_pull_slot(cudaEvent_t done_event) const;  // ring slot owning done_event, or -1
   void resize_workspace_for(size_t target_bytes);
   void issue_allocate(const std::vector<StepPiece>& pieces);
   void commit_pending_wb(size_t slot);
   void sync_and_commit_wb_for(const std::vector<StepPiece>& pieces);
+  // Pull dirtiness clears queued per ring slot, applied once that slot's event has completed (M-5).
+  void queue_pull_clears(size_t slot, const std::vector<StepPiece>& pieces);
+  void commit_pending_pull_clears(size_t slot);
+  void commit_all_pull_clears();  // after the copy stream has drained
   // Release every range acquired during this pass, newest first (best effort, never throws). Resident holds are
-  // PagedRuntime-owned and deliberately not in this list.
+  // PagedRuntime-owned and deliberately not in this list. Used by abort_pass (silent) and start_pass cleanup.
   void release_pass_acquisitions() noexcept;
-  void forget_acquisition(const StepPiece& piece);  // drop one tracked acquire matching `piece`, if present
+  // Subtract a released piece from the tracked acquisitions, newest contributions first, splitting entries so
+  // partially overlapping acquires/releases stay exact (M-2).
+  void forget_acquisition(const StepPiece& piece);
   void check_no_release_pull_overlap(const std::vector<StepPiece>& release,
                                      const std::vector<StepPiece>& pull_for_next) const;
 
@@ -151,9 +164,19 @@ class StepExecutor {
   std::vector<uint8_t> pull_pending_;
   std::vector<uint8_t> wb_pending_;
   std::vector<std::vector<PendingWriteBack>> pending_wb_;
+  std::vector<std::vector<StepPiece>> pending_pull_clears_;
+  // One tracked acquisition contribution (may be a fragment of a piece after partial-overlap releases, see
+  // forget_acquisition). `step` is the issuing step (-1 for pull_before_first), `target_step` the step it serves.
+  struct PassAcquisition {
+    StepPiece piece;
+    int step = -1;
+    int target_step = -1;
+  };
   // Every device range this pass acquired via issue_pull/issue_allocate, in acquisition order. end_step's release
-  // pieces remove matching entries; abort_pass()/finish_pass() release whatever remains, newest first.
-  std::vector<StepPiece> pass_acquisitions_;
+  // pieces subtract from these entries; abort_pass() releases whatever remains (quietly), finish_pass() refuses
+  // loudly if anything remains (M-2).
+  std::vector<PassAcquisition> pass_acquisitions_;
+  int tracking_step_ = -1;  // issuing step stamped onto acquisitions made right now (begin_step/start_pass set it)
 
   // Per-pass deferred timing spans: recorded asynchronously during the pass and read once in finish_pass() so
   // time_events=true never injects host synchronization observer effects between steps.

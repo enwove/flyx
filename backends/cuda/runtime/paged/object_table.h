@@ -56,6 +56,7 @@ struct ObjectDesc {
   int slices = 1;
   bool persistent = false;
   uint8_t* external_host = nullptr;
+  size_t external_host_bytes = 0;  // required when external_host is set: the bound buffer's exact length
   bool has_host_copy = false;
 };
 
@@ -118,9 +119,10 @@ class ObjectTable {
   // Reserve a fixed VA range for one object. Returns its object id.
   int add_object(const ObjectDesc& desc);
 
-  // Attach an external pinned host buffer (e.g. WeightPages::host_data()). valid_bytes is the buffer's length:
-  // host ranges past it are refused (they would write past the caller's pinned allocation). 0 means the buffer
-  // spans the object's reserved VA. Throws if has_copy is true and host_ptr is null.
+  // Attach an external pinned host buffer (e.g. WeightPages::host_data()). valid_bytes is the buffer's exact
+  // length and is required whenever host_ptr is non-null: host ranges past it are refused (they would write past
+  // the caller's pinned allocation), so there is no "assume it spans the VA" default. Passing a null host_ptr
+  // (with has_copy=false) unbinds. Throws if has_copy is true and host_ptr is null.
   void bind_external_host(int id, uint8_t* host_ptr, bool has_copy, size_t valid_bytes = 0);
 
   // Update logical byte size (must fit within reserved va_bytes).

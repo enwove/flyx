@@ -213,6 +213,11 @@ int ObjectTable::add_object(const ObjectDesc& desc) {
     throw std::invalid_argument("paged ObjectTable::add_object: has_host_copy requires non-null external_host for " +
                                 desc.name);
   }
+  if (desc.external_host && desc.external_host_bytes == 0) {
+    throw std::invalid_argument("paged ObjectTable::add_object: external_host_bytes must state the bound buffer's "
+                                "exact length for " +
+                                desc.name + " (host ranges past the buffer would overflow the caller's allocation)");
+  }
   const int id = desc.id >= 0 ? desc.id : int(objects_.size());
   if (size_t(id) >= objects_.size()) {
     objects_.resize(size_t(id) + 1);
@@ -223,6 +228,10 @@ int ObjectTable::add_object(const ObjectDesc& desc) {
 
   const size_t gran = device_pool_.granule();
   const size_t va_bytes = vmm::round_up(std::max(desc.va_bytes, desc.bytes), gran);
+  if (desc.external_host_bytes > va_bytes) {
+    throw std::out_of_range("paged ObjectTable::add_object: external_host_bytes exceeds reserved VA (" +
+                            std::to_string(va_bytes) + ") for " + desc.name);
+  }
   const size_t n_granules = va_bytes / gran;
 
   uintptr_t reserved_va = 0;
@@ -250,15 +259,18 @@ int ObjectTable::add_object(const ObjectDesc& desc) {
     rec.host_mapped_bytes = 0;
     rec.host_granules.assign(n_granules, 0);
     rec.external_host = desc.external_host;
+    rec.external_host_bytes = desc.external_host_bytes;  // exact bound-buffer length (required when bound, M-6)
     rec.map_mode = DeviceMapMode::none;
     rec.host_valid.clear();
     rec.dirty_ranges.clear();
     if (desc.has_host_copy) {
       const size_t valid_len = desc.bytes > 0 ? desc.bytes : va_bytes;
-      rec.external_host_bytes = valid_len;  // the bound buffer holds exactly the valid copy
+      if (valid_len > rec.external_host_bytes) {
+        throw std::invalid_argument("paged ObjectTable::add_object: the valid host copy (" +
+                                    std::to_string(valid_len) + " B) exceeds the bound buffer (" +
+                                    std::to_string(rec.external_host_bytes) + " B) for " + desc.name);
+      }
       add_interval(rec.host_valid, 0, valid_len);
-    } else if (desc.external_host) {
-      rec.external_host_bytes = va_bytes;  // bound without a copy: assume it spans the reserved VA
     }
     register_audit_for(id);
   } catch (...) {
@@ -275,18 +287,18 @@ void ObjectTable::bind_external_host(int id, uint8_t* host_ptr, bool has_copy, s
     throw std::invalid_argument("paged ObjectTable::bind_external_host: has_copy requires non-null host_ptr for " +
                                 rec.name);
   }
+  if (host_ptr && valid_bytes == 0) {
+    throw std::invalid_argument("paged ObjectTable::bind_external_host: valid_bytes must state the bound buffer's "
+                                "exact length for " +
+                                rec.name + " (host ranges past the buffer would overflow the caller's allocation)");
+  }
   if (valid_bytes > rec.va_bytes) {
     throw std::out_of_range("paged ObjectTable::bind_external_host: valid_bytes exceeds VA for " + rec.name);
   }
   rec.external_host = host_ptr;
   // Remember the buffer's length so host ranges past it can be refused instead of overflowing the caller's pinned
-  // allocation. An explicit valid_bytes is the length; otherwise a copy spans the logical bytes and a bare bind
-  // spans the reserved VA.
-  rec.external_host_bytes = 0;
-  if (host_ptr) {
-    rec.external_host_bytes =
-        valid_bytes > 0 ? valid_bytes : (rec.logical_bytes > 0 ? rec.logical_bytes : rec.va_bytes);
-  }
+  // allocation. The length is always explicit (M-6); a null bind records no buffer.
+  rec.external_host_bytes = host_ptr ? valid_bytes : 0;
   rec.host_valid.clear();
   if (has_copy) {
     add_interval(rec.host_valid, 0, rec.external_host_bytes);
