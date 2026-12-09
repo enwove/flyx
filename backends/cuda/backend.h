@@ -2510,9 +2510,9 @@ bool resolve_tuning(BackendOptions* r, std::string* why);
 // the rows a round of several sequences takes (batch_rows), the rule for the loop gate's outputs (loop_gate_two,
 // loop_gate_four) and the blocks that ask L2 ahead (ahead_blocks).  A count is the measurement of the GPUs the table
 // names, so each is read by own_table (resolve_tuning's kernels.tuning_arch): a GPU that runs the table as its
-// architecture's has no table of its own and keeps the options' own, no far tile on tensor cores in a round, whose
-// rows then have the float32 kernel's bits on every such GPU.  open_model and estimate_load share it, so an estimate
-// sizes a session's rows (settle_rows) as the open does.
+// architecture's takes the accessors' answers for no table (the options' defaults; round_wide 16, a launch's rows
+// as with 0): no far tile on tensor cores in a round, whose rows then have the float32 kernel's bits on every such
+// GPU.  open_model and estimate_load share it: an estimate sizes a session's rows (settle_rows) as the open does.
 void take_table_counts(BackendOptions* r);
 // Whether a model's rounds of several sequences take a wide round's rows (more than FLYX_MAX_ROWS in all): a stack
 // of relative-position attention that shares rounds (rel_round_model), a head that scores a wide round's rows at
