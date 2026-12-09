@@ -7,6 +7,7 @@
 #include "backends/cuda/runtime/paged/vmm.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <stdexcept>
 
@@ -86,6 +87,9 @@ PagedPassScope::PagedPassScope(flyx_bmodel* m, cudaStream_t st, int pass_rows, i
                            (m_->paged->plan_order() == 1 && m_->paged->plan_sub_rows() >= pass_rows))));
     if (plan_matches && !m_->paged->executor().in_pass()) {
       build_active_lists();
+      if (!m_->opt.paged_step_trace.empty() && !m_->paged->executor().trace_enabled()) {
+        m_->paged->executor().set_trace_path(m_->opt.paged_step_trace);
+      }
       m_->paged->executor().start_pass(active_lists_, st_, /*time_events=*/m_->verbose != 0);
       plan_active_ = true;
     } else if (seq) {
@@ -192,9 +196,12 @@ uint8_t* PagedPassScope::begin_step(int kind, int visit, int slice, size_t min_w
     if (cursor_ < steps.size() && steps[cursor_].kind == kind && steps[cursor_].visit == visit &&
         steps[cursor_].slice == slice) {
       const size_t step_idx = cursor_;
-      m_->paged->executor().begin_step(step_idx);
+      m_->paged->executor().begin_step(step_idx, /*defer_pull_for_next=*/true);
       active_step_ = int(step_idx);
       ++cursor_;
+      const auto tr0 = m_->paged->executor().trace_enabled()
+                           ? std::chrono::steady_clock::now()
+                           : std::chrono::steady_clock::time_point{};
       const int ws_id = m_->paged->workspace_object();
       const auto& st_entry = steps[step_idx];
       const bool ws_in_arena =
@@ -241,6 +248,10 @@ uint8_t* PagedPassScope::begin_step(int kind, int visit, int slice, size_t min_w
             CK(cudaMemsetAsync(dst, 0, piece.bytes, st_));
           }
         }
+      if (m_->paged->executor().trace_enabled()) {
+        m_->paged->executor().add_trace_rebind_ms(
+            step_idx, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count());
+      }
       return base_;
     }
     if (has_paged_weights(m_) || strict_steps_) {
@@ -252,6 +263,11 @@ uint8_t* PagedPassScope::begin_step(int kind, int visit, int slice, size_t min_w
   base_ = map_prefill_workspace(m_, min_ws_bytes, st_);
   refresh_ws_base(prev_mapped);
   return base_;
+}
+
+void PagedPassScope::issue_next_pull() {
+  if (!active_ || !plan_active_ || active_step_ < 0 || !m_ || !m_->paged) return;
+  m_->paged->executor().issue_next_pull();
 }
 
 void PagedPassScope::end_step() {

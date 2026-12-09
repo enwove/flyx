@@ -10,12 +10,44 @@
 
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <mutex>
 #include <thread>
 #include <utility>
 
 namespace flyx::cuda {
+
+// Point-in-time process physical residency counters (Windows: K32GetProcessMemoryInfo + GlobalMemoryStatusEx;
+// elsewhere zeros). Used to diagnose working-set trims and hard/soft page faults on pageable weight slabs.
+struct ProcessMemorySample {
+  uint64_t working_set_bytes = 0;
+  uint64_t private_bytes = 0;
+  uint64_t page_faults = 0;
+  uint64_t avail_phys_bytes = 0;
+  uint64_t total_phys_bytes = 0;
+};
+ProcessMemorySample sample_process_memory();
+
+// Outcome of raising the process's working-set minimum so Windows' balance-set manager does not trim private
+// pageable weight slabs to Memory Compression (~6-7 GB/s) or the pagefile (~1-4 GB/s) when they fit in RAM.
+struct WorkingSetFloorResult {
+  bool ok = false;
+  bool hard_min = false;
+  size_t requested_min_bytes = 0;
+  size_t applied_min_bytes = 0;
+  uint32_t os_error = 0;
+};
+WorkingSetFloorResult set_working_set_floor(size_t min_bytes);
+
+// Locks/unlocks a private pageable range into the process working set (Windows VirtualLock/VirtualUnlock; does NOT
+// consume WDDM GPU pinned quota). Returns false if the OS denies the lock; callers fall back to prefetch_host_range.
+bool lock_working_set_range(void* p, size_t bytes);
+void unlock_working_set_range(void* p, size_t bytes) noexcept;
+
+// Advises the OS to fault a host range back into the process working set ahead of reading it
+// (Windows PrefetchVirtualMemory; no-op elsewhere or when already resident).
+void prefetch_host_range(const void* p, size_t bytes) noexcept;
 
 // Takes the whole pages inside [p, p + bytes) that belong to a read-only view of a file (Windows) out of this
 // process's working set, and returns their bytes.  Pages the range covers in part, private memory (the heap,

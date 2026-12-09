@@ -15,12 +15,92 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <psapi.h>
 #endif
 
 namespace flyx::cuda {
 
 #if defined(_WIN32)
 constexpr bool kTrimsPages = true;
+
+ProcessMemorySample sample_process_memory() {
+  ProcessMemorySample out;
+  PROCESS_MEMORY_COUNTERS_EX pmc{};
+  pmc.cb = sizeof(pmc);
+  if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
+    out.working_set_bytes = uint64_t(pmc.WorkingSetSize);
+    out.private_bytes = uint64_t(pmc.PrivateUsage);
+    out.page_faults = uint64_t(pmc.PageFaultCount);
+  }
+  MEMORYSTATUSEX ms{};
+  ms.dwLength = sizeof(ms);
+  if (GlobalMemoryStatusEx(&ms)) {
+    out.avail_phys_bytes = uint64_t(ms.ullAvailPhys);
+    out.total_phys_bytes = uint64_t(ms.ullTotalPhys);
+  }
+  return out;
+}
+
+WorkingSetFloorResult set_working_set_floor(size_t min_bytes) {
+  WorkingSetFloorResult res;
+  res.requested_min_bytes = min_bytes;
+  if (min_bytes == 0) {
+    res.ok = true;
+    return res;
+  }
+  const HANDLE proc = GetCurrentProcess();
+  SIZE_T cur_min = 0, cur_max = 0;
+  DWORD cur_flags = 0;
+  (void)GetProcessWorkingSetSizeEx(proc, &cur_min, &cur_max, &cur_flags);
+
+  MEMORYSTATUSEX ms{};
+  ms.dwLength = sizeof(ms);
+  const size_t kOsReserve = size_t(1) << 30;  // keep at least 1 GiB outside hard WS floor for OS kernel
+  size_t cap = min_bytes;
+  if (GlobalMemoryStatusEx(&ms) && ms.ullTotalPhys > kOsReserve) {
+    cap = std::min(min_bytes, size_t(ms.ullTotalPhys - kOsReserve));
+  }
+  const size_t target_min = std::max(size_t(cur_min), cap);
+  // Windows requires max >= min; keep HARDWS_MAX_DISABLE so normal growth past target_min is never capped.
+  const size_t target_max = std::max(size_t(cur_max), target_min + (size_t(512) << 20));
+  if (SetProcessWorkingSetSizeEx(proc, target_min, target_max,
+                                 QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE)) {
+    res.ok = true;
+    res.hard_min = true;
+    res.applied_min_bytes = target_min;
+    return res;
+  }
+  const DWORD hard_err = GetLastError();
+  // Fall back to soft minimum when the process token lacks privilege for HARDWS_MIN_ENABLE; a raised soft minimum
+  // still raises the VirtualLock quota so pageable weight slabs can stay locked in the working set.
+  if (SetProcessWorkingSetSizeEx(proc, target_min, target_max, 0)) {
+    res.ok = true;
+    res.hard_min = false;
+    res.applied_min_bytes = target_min;
+    res.os_error = uint32_t(hard_err);
+    return res;
+  }
+  res.os_error = uint32_t(GetLastError());
+  return res;
+}
+
+bool lock_working_set_range(void* p, size_t bytes) {
+  if (!p || bytes == 0) return true;
+  return VirtualLock(p, bytes) != 0;
+}
+
+void unlock_working_set_range(void* p, size_t bytes) noexcept {
+  if (!p || bytes == 0) return;
+  (void)VirtualUnlock(p, bytes);
+}
+
+void prefetch_host_range(const void* p, size_t bytes) noexcept {
+  if (!p || bytes == 0) return;
+  WIN32_MEMORY_RANGE_ENTRY range{};
+  range.VirtualAddress = const_cast<void*>(p);
+  range.NumberOfBytes = bytes;
+  (void)PrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0);
+}
 
 namespace {
 // The allocation holding an address (for a file, its whole view), read from the address space's tree alone.
@@ -70,6 +150,12 @@ size_t trim_mapped_pages(const void* p, size_t bytes) {
 }
 #else
 constexpr bool kTrimsPages = false;
+
+ProcessMemorySample sample_process_memory() { return {}; }
+WorkingSetFloorResult set_working_set_floor(size_t) { return {}; }
+bool lock_working_set_range(void*, size_t) { return false; }
+void unlock_working_set_range(void*, size_t) noexcept {}
+void prefetch_host_range(const void*, size_t) noexcept {}
 
 size_t trim_mapped_pages(const void*, size_t) { return 0; }
 #endif

@@ -14036,7 +14036,10 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
         if (decode_off_gpu_keys.count(k) != 0) wp.moves_off_device_in_other_phase[size_t(o.id)] = 1;
       }
     }
-    if (publish_initial_decode && !default_resource_layers_.empty()) {
+    // Any weight kept Keep::resident across both the validated hand plan and default decode never leaves the GPU
+    // during this session, so omit its host copy and pin+populate it directly into VRAM at load even when initial
+    // decode publication is deferred until after the first prefill.
+    if (!default_resource_layers_.empty()) {
       for (const auto& o : check_m.objects) {
         if (!is_weight_kind(o.kind)) continue;
         const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);

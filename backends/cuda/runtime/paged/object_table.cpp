@@ -114,6 +114,9 @@ bool ObjectRecord::host_range_valid(size_t offset, size_t bytes) const {
   // The bound external buffer's length is a hard bound: bytes past it are not in this allocation at all.
   if (external_host && external_host_bytes > 0 && offset + bytes > external_host_bytes) return false;
   if (!contains_interval(host_valid, offset, offset + bytes)) return false;
+  if (host_arena_ptr) {
+    return offset + bytes <= host_arena_bytes;
+  }
   if (!external_host) {
     const size_t first_g = offset / granule;
     const size_t end_g = (offset + bytes + granule - 1) / granule;
@@ -174,6 +177,7 @@ ObjectTable::~ObjectTable() {
     stream_arena_va_ = 0;
     stream_arena_va_bytes_ = 0;
   }
+  release_host_scratch_arena(nullptr);
   for (size_t i = 0; i < objects_.size(); ++i) {
     if (i < audit_tokens_.size() && audit_tokens_[i]) audit::dynamic_drop(audit_tokens_[i].get());
     auto& rec = objects_[i];
@@ -398,6 +402,39 @@ void ObjectTable::ensure_host_backing_range(int id, size_t offset, size_t bytes,
     return;
   }
 
+  // Non-persistent objects use a first-fit slice inside the pre-mapped pinned host scratch arena when available,
+  // avoiding per-step WDDM cuMemMap/cuMemSetAccess/cuMemUnmap stalls (~25-35 ms per step on 32K ring-2).
+  if (!rec.persistent && host_scratch_va_ && host_scratch_mapped_bytes_ > 0) {
+    const size_t need_end = offset + bytes;
+    if (rec.host_arena_ptr) {
+      if (need_end <= rec.host_arena_bytes) return;
+      // Cannot resize in place if a larger range is requested later; fall back to pool-backed host VA.
+    } else if (rec.host_mapped_bytes == 0) {
+      const size_t want_bytes =
+          vmm::round_up(std::max(need_end, rec.host_scratch_hint_bytes), size_t(256));
+      size_t cursor = 0;
+      bool placed = false;
+      for (const auto& iv : host_scratch_used_) {
+        if (iv.first >= cursor && iv.first - cursor >= want_bytes) {
+          placed = true;
+          break;
+        }
+        cursor = std::max(cursor, iv.second);
+      }
+      if (!placed && host_scratch_mapped_bytes_ >= cursor &&
+          host_scratch_mapped_bytes_ - cursor >= want_bytes) {
+        placed = true;
+      }
+      if (placed) {
+        rec.host_arena_off = cursor;
+        rec.host_arena_bytes = want_bytes;
+        rec.host_arena_ptr = reinterpret_cast<uint8_t*>(host_scratch_va_) + cursor;
+        add_interval(host_scratch_used_, cursor, cursor + want_bytes);
+        return;
+      }
+    }
+  }
+
   const size_t gran = host_pool_.granule();
   const size_t first_g = offset / gran;
   const size_t end_g = (offset + bytes + gran - 1) / gran;
@@ -464,6 +501,14 @@ void ObjectTable::ensure_host_backing_range(int id, size_t offset, size_t bytes,
 void ObjectTable::release_host_backing(int id, VmmStats* stats) {
   auto& rec = get(id);
   if (rec.external_host) return;
+  if (rec.host_arena_ptr) {
+    subtract_interval(host_scratch_used_, rec.host_arena_off, rec.host_arena_off + rec.host_arena_bytes);
+    rec.host_arena_ptr = nullptr;
+    rec.host_arena_off = 0;
+    rec.host_arena_bytes = 0;
+    rec.host_valid.clear();
+    return;
+  }
   if (!rec.host_va || rec.host_mapped_bytes == 0) {
     rec.host_valid.clear();
     return;
@@ -496,6 +541,101 @@ void ObjectTable::release_host_backing(int id, VmmStats* stats) {
     host_pool_.give_back(run_ret);
   }
   rec.host_valid.clear();
+}
+
+void ObjectTable::set_host_scratch_hint(int id, size_t bytes) {
+  get(id).host_scratch_hint_bytes = bytes;
+}
+
+void ObjectTable::ensure_host_scratch_arena(size_t target_bytes, VmmStats* stats) {
+  const size_t gran = host_pool_.granule();
+  const size_t want = vmm::round_up(target_bytes, gran);
+  if (want <= host_scratch_mapped_bytes_) return;
+  if (want > host_scratch_va_bytes_) {
+    if (!host_scratch_used_.empty()) {
+      throw std::logic_error("paged ObjectTable::ensure_host_scratch_arena: cannot grow VA while slices are live");
+    }
+    release_host_scratch_arena(stats);
+    host_scratch_va_ = vmm::reserve(want);
+    host_scratch_va_bytes_ = want;
+    host_scratch_granules_.assign(want / gran, 0);
+  }
+  const size_t old_g = host_scratch_mapped_bytes_ / gran;
+  const size_t new_g = want / gran;
+  const size_t add_g = new_g - old_g;
+  std::vector<uint64_t> fresh;
+  host_pool_.acquire_granules(add_g, &fresh, stats);
+  const auto& api = vmm::driver();
+  const int dev = host_pool_.device();
+  size_t mapped = 0;
+  try {
+    for (size_t i = 0; i < add_g; ++i) {
+      const size_t g = old_g + i;
+      const auto t0 = vmm::Clock::now();
+      vmm::check(api.map(host_scratch_va_ + g * gran, gran, 0, fresh[i], 0), "mapping pinned host scratch arena");
+      if (stats) {
+        stats->map_calls += 1;
+        stats->map_granules += 1;
+        stats->map_ms += vmm::elapsed_ms(t0);
+      }
+      host_scratch_granules_[g] = fresh[i];
+      ++mapped;
+    }
+    const auto t0 = vmm::Clock::now();
+    vmm::access(host_scratch_va_ + old_g * gran, add_g * gran, dev, /*cpu=*/true);
+    if (stats) {
+      stats->access_calls += 1;
+      stats->access_granules += add_g;
+      stats->access_ms += vmm::elapsed_ms(t0);
+    }
+  } catch (...) {
+    for (size_t i = 0; i < mapped; ++i) {
+      api.unmap(host_scratch_va_ + (old_g + i) * gran, gran);
+      host_scratch_granules_[old_g + i] = 0;
+    }
+    host_pool_.give_back(fresh);
+    throw;
+  }
+  host_scratch_mapped_bytes_ = want;
+}
+
+void ObjectTable::release_host_scratch_arena(VmmStats* stats) noexcept {
+  for (auto& rec : objects_) {
+    if (rec.host_arena_ptr) {
+      rec.host_arena_ptr = nullptr;
+      rec.host_arena_off = 0;
+      rec.host_arena_bytes = 0;
+      rec.host_valid.clear();
+    }
+  }
+  host_scratch_used_.clear();
+  const auto& api = vmm::driver();
+  const size_t gran = host_pool_.granule();
+  if (host_scratch_va_ && host_scratch_mapped_bytes_ > 0) {
+    const auto t0 = vmm::Clock::now();
+    api.unmap(host_scratch_va_, host_scratch_mapped_bytes_);
+    if (stats) {
+      stats->unmap_calls += 1;
+      stats->unmap_granules += host_scratch_mapped_bytes_ / gran;
+      stats->unmap_ms += vmm::elapsed_ms(t0);
+    }
+    std::vector<uint64_t> ret;
+    ret.reserve(host_scratch_granules_.size());
+    for (uint64_t h : host_scratch_granules_) {
+      if (h) ret.push_back(h);
+    }
+    host_scratch_granules_.clear();
+    host_scratch_mapped_bytes_ = 0;
+    try {
+      host_pool_.give_back(ret);
+    } catch (...) {
+    }
+  }
+  if (host_scratch_va_ && host_scratch_va_bytes_ > 0) {
+    api.free_va(host_scratch_va_, host_scratch_va_bytes_);
+    host_scratch_va_ = 0;
+    host_scratch_va_bytes_ = 0;
+  }
 }
 
 void ObjectTable::force_unmap_granule_range(ObjectRecord& rec, size_t first_g, size_t end_g, VmmStats* stats) {

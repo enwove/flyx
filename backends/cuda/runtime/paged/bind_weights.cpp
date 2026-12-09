@@ -7,6 +7,7 @@
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/vmm.h"
+#include "backends/cuda/runtime/working_set.h"
 
 #include <algorithm>
 #include <chrono>
@@ -46,6 +47,7 @@ struct HostSlab {
   uint8_t* pageable_ptr = nullptr;
   size_t logical_bytes = 0;
   bool gpu_accessible = false;
+  bool ws_locked = false;
   flyx_bmodel* owner = nullptr;
 
   HostSlab() = default;
@@ -58,6 +60,7 @@ struct HostSlab {
         pageable_ptr(std::exchange(o.pageable_ptr, nullptr)),
         logical_bytes(std::exchange(o.logical_bytes, 0)),
         gpu_accessible(std::exchange(o.gpu_accessible, false)),
+        ws_locked(std::exchange(o.ws_locked, false)),
         owner(std::exchange(o.owner, nullptr)) {}
   HostSlab& operator=(HostSlab&& o) noexcept {
     if (this != &o) {
@@ -68,6 +71,7 @@ struct HostSlab {
       pageable_ptr = std::exchange(o.pageable_ptr, nullptr);
       logical_bytes = std::exchange(o.logical_bytes, 0);
       gpu_accessible = std::exchange(o.gpu_accessible, false);
+      ws_locked = std::exchange(o.ws_locked, false);
       owner = std::exchange(o.owner, nullptr);
     }
     return *this;
@@ -157,6 +161,11 @@ struct HostSlab {
       vmm_bytes = 0;
     }
     if (pageable_ptr) {
+      const size_t aligned_bytes = (logical_bytes + 255) & ~size_t(255);
+      if (ws_locked) {
+        unlock_working_set_range(pageable_ptr, aligned_bytes);
+        ws_locked = false;
+      }
 #ifdef _WIN32
       _aligned_free(pageable_ptr);
 #else
@@ -164,7 +173,6 @@ struct HostSlab {
 #endif
       pageable_ptr = nullptr;
       if (owner) {
-        const size_t aligned_bytes = (logical_bytes + 255) & ~size_t(255);
         const size_t prev_pg = owner->pageable_weight_bytes.load(std::memory_order_relaxed);
         owner->pageable_weight_bytes.store(prev_pg >= aligned_bytes ? prev_pg - aligned_bytes : 0,
                                            std::memory_order_relaxed);
@@ -173,6 +181,7 @@ struct HostSlab {
     }
     logical_bytes = 0;
     gpu_accessible = false;
+    ws_locked = false;
     owner = nullptr;
   }
 };
@@ -793,33 +802,74 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
   }
 
   st.migrated = true;
-  if (m->verbose) {
-    size_t pinned_total = 0, pageable_total = 0, no_host_resident_total = 0;
-    auto tally = [&](const HostSlab& s) {
-      if (s.vmm_va) pinned_total += s.vmm_bytes;
-      else if (s.pageable_ptr) pageable_total += (s.logical_bytes + 255) & ~size_t(255);
-    };
-    for (const auto& d : st.dense_objs) {
-      tally(d.host);
-      if (!d.host.ptr() && rt.is_session_resident_object(d.tid)) no_host_resident_total += tbl.get(d.tid).logical_bytes;
+
+  // Raise Windows' working-set minimum and VirtualLock private pageable weight slabs (not WDDM GPU pinned memory)
+  // so Windows' balance-set trimmer cannot compress (6-7 GB/s) or page out (1.2-4.4 GB/s) late-pass slabs like
+  // L18-L23 while they fit in RAM. Leave at least the plan's pinned host_pool + stage_ring + 1 GiB OS reserve
+  // unlocked so cudaHostAlloc / cuMemCreate(HOST) never contend against VirtualLock.
+  size_t pinned_total = 0, pageable_total = 0, no_host_resident_total = 0;
+  auto tally = [&](const HostSlab& s) {
+    if (s.vmm_va) pinned_total += s.vmm_bytes;
+    else if (s.pageable_ptr) pageable_total += (s.logical_bytes + 255) & ~size_t(255);
+  };
+  for (const auto& d : st.dense_objs) {
+    tally(d.host);
+    if (!d.host.ptr() && rt.is_session_resident_object(d.tid)) no_host_resident_total += tbl.get(d.tid).logical_bytes;
+  }
+  for (const auto& el : st.expert_layers) {
+    tally(el.layer_host_pinned);
+    tally(el.layer_host_pageable);
+    for (const auto& ge : el.groups) {
+      tally(ge.owned_host);
+      if (!ge.host_ptr && rt.is_session_resident_object(ge.tid)) no_host_resident_total += ge.slab_bytes;
     }
-    for (const auto& el : st.expert_layers) {
-      tally(el.layer_host_pinned);
-      tally(el.layer_host_pageable);
-      for (const auto& ge : el.groups) {
-        tally(ge.owned_host);
-        if (!ge.host_ptr && rt.is_session_resident_object(ge.tid)) no_host_resident_total += ge.slab_bytes;
+  }
+  WorkingSetFloorResult ws_floor{};
+  size_t ws_locked_total = 0;
+  if (pageable_total > 0) {
+    const ProcessMemorySample pm = sample_process_memory();
+    const size_t cur_ws = size_t(pm.working_set_bytes);
+    const size_t avail_phys = size_t(pm.avail_phys_bytes);
+    const size_t pinned_headroom_needed = rt.reserved_host_pool_bytes() + (size_t(1) << 30);
+    // Physical RAM already backing this process's working set plus free/standby physical RAM minus the
+    // pinned/OS reserve bounds how much private pageable weight RAM may be locked in the working set.
+    const size_t lock_budget =
+        (cur_ws + avail_phys > pinned_headroom_needed)
+            ? std::min(pageable_total, cur_ws + avail_phys - pinned_headroom_needed)
+            : 0;
+    if (lock_budget > 0) {
+      const size_t floor_target = std::max(cur_ws, lock_budget) + (size_t(256) << 20);
+      ws_floor = set_working_set_floor(floor_target);
+      auto try_lock = [&](HostSlab& s) {
+        if (!s.pageable_ptr || s.ws_locked || s.logical_bytes == 0) return;
+        const size_t ab = (s.logical_bytes + 255) & ~size_t(255);
+        if (ws_locked_total + ab > lock_budget) return;
+        if (lock_working_set_range(s.pageable_ptr, ab)) {
+          s.ws_locked = true;
+          ws_locked_total += ab;
+        }
+      };
+      for (auto& d : st.dense_objs) try_lock(d.host);
+      for (auto& el : st.expert_layers) {
+        try_lock(el.layer_host_pageable);
+        for (auto& ge : el.groups) try_lock(ge.owned_host);
       }
     }
+  }
+  if (m->verbose) {
     sample_peak_host();
+    const ProcessMemorySample pm_after = sample_process_memory();
     std::fprintf(stderr,
                  "flyx-cuda: paged weights migrated: %zu dense/embed/head objects, %zu expert layers, "
                  "host_pinned=%.1f MiB, host_pageable=%.1f MiB, session_resident_no_host=%.1f MiB, "
+                 "ws_floor=%.1f MiB (hard=%d, err=%u), ws_locked=%.1f MiB, ws=%.1f MiB, avail_phys=%.1f MiB, "
                  "legacy_freed=%.1f MiB, peak_host=%.1f MiB, legacy_dev=%.1f MiB\n",
                  st.dense_objs.size(), st.expert_layers.size(), double(pinned_total) / double(1 << 20),
                  double(pageable_total) / double(1 << 20), double(no_host_resident_total) / double(1 << 20),
-                 double(legacy_before) / double(1 << 20), double(peak_host_bytes) / double(1 << 20),
-                 double(m->bytes) / double(1 << 20));
+                 double(ws_floor.applied_min_bytes) / double(1 << 20), int(ws_floor.hard_min), ws_floor.os_error,
+                 double(ws_locked_total) / double(1 << 20), double(pm_after.working_set_bytes) / double(1 << 20),
+                 double(pm_after.avail_phys_bytes) / double(1 << 20), double(legacy_before) / double(1 << 20),
+                 double(peak_host_bytes) / double(1 << 20), double(m->bytes) / double(1 << 20));
   }
 }
 

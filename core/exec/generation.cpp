@@ -856,7 +856,7 @@ bool Generation::finish_prefill() {
     // reused prompt ran no prefill (its pins are already resident with the live state).
     if (result_.usage.reused_tokens < n_) {
       std::string dec_err;
-      if (!e_->publish_decode_resource_plan({}, &dec_err)) return fail(dec_err, false);
+      if (!e_->ensure_decode_resource_plan(&dec_err)) return fail(dec_err, false);
     }
     if (!checkpoint_prompt_end()) return fail("could not checkpoint the prefilled prompt", true);
     step4_complete_pending_last_pass();
@@ -912,12 +912,10 @@ bool Generation::finish_prefill() {
   {
     std::string dec_err;
     // Prefill released each visit's K/V after its visit; the checkpoint below and every round read
-    // them again. Publish the decode plan (phase 1: resident pins filled from the host write-backs)
-    // here, with the borrow return, so its cost rides in prefill_ms like the return's does. Even on a
-    // fully reused prompt, verify the decode plan is active before entering decode rounds/graph capture.
-    if (result_.usage.reused_tokens < n_) {
-      if (!e_->publish_decode_resource_plan({}, &dec_err)) return fail(dec_err, false);
-    } else if (!e_->ensure_decode_resource_plan(&dec_err)) {
+    // them again. Ensure the decode plan (phase 1: resident pins filled from the host write-backs)
+    // is active here so its cost rides in prefill_ms, without re-publishing when end_prefill_borrow /
+    // forced_shape already transitioned active_resource_phase_ to 1 (avoids duplicate 650 MiB KV H2D).
+    if (!e_->ensure_decode_resource_plan(&dec_err)) {
       return fail(dec_err, false);
     }
   }

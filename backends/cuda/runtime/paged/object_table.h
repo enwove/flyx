@@ -115,6 +115,12 @@ struct ObjectRecord {
   // cudaMemcpyAsync rejects a single transfer spanning two separate cudaHostAlloc allocations even when WDDM places
   // them at adjacent virtual addresses, so StepExecutor::issue_pull only coalesces pieces sharing host_alloc_base().
   const uint8_t* external_host_alloc_base = nullptr;
+  // Pre-mapped pinned host scratch arena slice for non-persistent write-back objects (e.g. row_result): avoids
+  // per-step WDDM cuMemMap/cuMemSetAccess/cuMemUnmap during a pass.
+  uint8_t* host_arena_ptr = nullptr;
+  size_t host_arena_off = 0;
+  size_t host_arena_bytes = 0;
+  size_t host_scratch_hint_bytes = 0;
 
   // Sorted, disjoint, merged [begin, end) byte intervals valid in host memory / dirty on device.
   std::vector<std::pair<size_t, size_t>> host_valid;
@@ -122,11 +128,14 @@ struct ObjectRecord {
 
   uint8_t* fixed_device_ptr() const { return reinterpret_cast<uint8_t*>(device_va); }
   uint8_t* device_ptr() const { return reinterpret_cast<uint8_t*>(device_va); }
-  uint8_t* host_ptr() const { return external_host ? external_host : reinterpret_cast<uint8_t*>(host_va); }
+  uint8_t* host_ptr() const {
+    return external_host ? external_host : (host_arena_ptr ? host_arena_ptr : reinterpret_cast<uint8_t*>(host_va));
+  }
   const uint8_t* host_alloc_base() const {
     return external_host ? (external_host_alloc_base ? external_host_alloc_base : external_host)
-                         : reinterpret_cast<const uint8_t*>(host_va);
+                         : (host_arena_ptr ? host_arena_ptr : reinterpret_cast<const uint8_t*>(host_va));
   }
+  bool is_host_arena_backed() const { return host_arena_ptr != nullptr; }
   bool is_mapped() const { return mapped_bytes > 0; }
   bool is_arena_bound() const { return !arena_bindings.empty(); }
   bool has_host_copy() const { return !host_valid.empty() && host_ptr() != nullptr; }
@@ -172,6 +181,14 @@ class ObjectTable {
   // Release pool-backed pinned host pages for `id` back to host_pool_ (for objects whose valid copy is on device).
   // Clears host_valid unless external_host is bound.
   void release_host_backing(int id, VmmStats* stats = nullptr);
+
+  // Pre-mapped pinned host scratch arena for non-persistent write-back objects (e.g. row_result banks): mapped
+  // once at plan publish and reused across steps via first-fit slicing so per-step write_back / release_host
+  // perform zero WDDM cuMemMap/cuMemSetAccess/cuMemUnmap calls.
+  void ensure_host_scratch_arena(size_t target_bytes, VmmStats* stats = nullptr);
+  void release_host_scratch_arena(VmmStats* stats = nullptr) noexcept;
+  void set_host_scratch_hint(int id, size_t bytes);
+  size_t host_scratch_arena_mapped_bytes() const { return host_scratch_mapped_bytes_; }
 
   // Interval-granular device mapping with per-granule refcounts (for pieces / slices). Puts the object in interval
   // mode: map_device on the same object throws while it is in that mode. Fully releasing every range returns the
@@ -259,6 +276,12 @@ class ObjectTable {
   size_t stream_arena_live_bytes_ = 0;
   std::vector<uint64_t> stream_arena_granules_;
   std::unique_ptr<int> stream_arena_audit_token_;
+
+  uintptr_t host_scratch_va_ = 0;
+  size_t host_scratch_va_bytes_ = 0;
+  size_t host_scratch_mapped_bytes_ = 0;
+  std::vector<uint64_t> host_scratch_granules_;
+  std::vector<std::pair<size_t, size_t>> host_scratch_used_;  // sorted disjoint [off, end) slices in use
 };
 
 }  // namespace flyx::cuda::paged

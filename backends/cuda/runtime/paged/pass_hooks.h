@@ -37,6 +37,9 @@ class PagedPassScope {
   // active, and returns the step's workspace base (arena address when packed in the transient arena, or fixed VA).
   uint8_t* begin_step(int kind, int visit, int slice, size_t min_ws_bytes);
 
+  // Issue the deferred pull_for_next for the active step after its compute kernels have been enqueued.
+  void issue_next_pull();
+
   // End the current manifest step. Drives StepExecutor::end_step when a matching plan is active.
   void end_step();
 

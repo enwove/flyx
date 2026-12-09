@@ -509,6 +509,15 @@ const std::vector<OptionSpec>& option_specs() {
        [](const BackendOptions& o, const BackendOptions& def) -> std::string {
          return o.alloc_audit == def.alloc_audit ? std::string{} : "alloc_audit=" + o.alloc_audit;
        }},
+      {"paged_step_trace",
+       [](const std::string&, const std::string& val, BackendOptions* o, std::string*) {
+         o->paged_step_trace = val;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.paged_step_trace == def.paged_step_trace ? std::string{}
+                                                           : "paged_step_trace=" + o.paged_step_trace;
+       }},
       whole_opt("bus_bill", &BackendOptions::bus_bill),
       whole_opt("checkpoint_ahead", &BackendOptions::checkpoint_ahead),
       whole_opt("strata_warm", &BackendOptions::strata_warm),

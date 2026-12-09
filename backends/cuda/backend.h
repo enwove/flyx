@@ -226,6 +226,7 @@ struct BackendOptions {
   KernelOptions kernels;  // the ones launches consult
   bool ddr_probe = false;
   std::string alloc_audit;  // option alloc_audit=FILE: write every device allocation and the live set at each step to FILE
+  std::string paged_step_trace;  // option paged_step_trace=FILE: write per-step GPU/copy/stage/host timings to FILE
   int bus_bill = 0;  // measure one fixed-width round per this many decode launches
   // At a request's end, pin this many more of the session's checkpoint slots (the ones its next checkpoints take),
   // between requests, rather than at the next request's first checkpoints on its way to the first token (cudaHostAlloc

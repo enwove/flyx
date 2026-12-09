@@ -228,6 +228,8 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
   if (!plan) {
     retire_resident_holds();
     session_resident_tids_.clear();
+    table_.release_host_scratch_arena(nullptr);
+    executor_.release_stage_ring();
     lists_ = {};
     manifest_to_table_.clear();
     has_plan_ = false;
@@ -575,6 +577,11 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
   // and the pinned-host write-back footprint for the active classes, refusing here if either exceeds its pool cap.
   size_t peak_dev_bytes = 0;
   size_t host_prewarm_bytes = 0;
+  size_t sim_stage_ring_bytes = 0;
+  size_t non_pers_host_peak = 0;
+  size_t pers_host_total = 0;
+  std::unordered_map<int, size_t> non_pers_max_wb;
+  std::unordered_map<int, size_t> pers_max_wb;
   if (simulate_pools) {
     // Decode (phase 1) forbids streamed objects and needs the full VRAM budget for decode-resident weights and KV,
     // so publishing a decode plan retires the prefill streaming arena before acquiring decode pins (matching the
@@ -624,8 +631,10 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
     // grows to its furthest write-back end and is freed at its release_host step, so prewarm and the cap check
     // size to what is simultaneously live (49 transient row-results peak at ~7 live, not 49).
     std::unordered_map<int, size_t> host_live_by_obj;
+    std::unordered_map<int, size_t> non_pers_live_by_obj;
     size_t host_total = 0;
     size_t host_peak = 0;
+    size_t non_pers_live = 0;
     int host_exceed_step = -1;
     size_t cur_ws_bytes = 0;
     for (size_t si = 0; si < next_lists.steps.size(); ++si) {
@@ -642,15 +651,33 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
         if (p.bytes == 0 || !is_active(p.object)) continue;
         const auto& rec = table_.get(p.object);
         if (!rec.external_host) {
-          const size_t need = vmm::round_up(p.offset + p.bytes, gran);
+          const size_t raw_end = p.offset + p.bytes;
+          const size_t need = vmm::round_up(raw_end, gran);
           size_t& slot = host_live_by_obj[p.object];
           if (need > slot) {
             host_total += need - slot;
             slot = need;
           }
+          if (rec.persistent) {
+            size_t& pm = pers_max_wb[p.object];
+            if (raw_end > pm) {
+              pers_host_total += vmm::round_up(raw_end, gran) - vmm::round_up(pm, gran);
+              pm = raw_end;
+            }
+          } else {
+            size_t& nm = non_pers_max_wb[p.object];
+            if (raw_end > nm) nm = raw_end;
+            const size_t need_256 = vmm::round_up(raw_end, size_t(256));
+            size_t& nslot = non_pers_live_by_obj[p.object];
+            if (need_256 > nslot) {
+              non_pers_live += need_256 - nslot;
+              nslot = need_256;
+            }
+          }
         }
       }
       if (host_total > host_peak) host_peak = host_total;
+      if (non_pers_live > non_pers_host_peak) non_pers_host_peak = non_pers_live;
       if (host_exceed_step < 0 && host_pool_.cap_bytes() < std::numeric_limits<size_t>::max() &&
           host_total > host_pool_.cap_bytes()) {
         host_exceed_step = int(si);
@@ -662,11 +689,17 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
           host_total -= it->second;
           host_live_by_obj.erase(it);
         }
+        const auto nit = non_pers_live_by_obj.find(p.object);
+        if (nit != non_pers_live_by_obj.end()) {
+          non_pers_live -= nit->second;
+          non_pers_live_by_obj.erase(nit);
+        }
       }
     }
     // The pinned staging ring (StepExecutor allocates directly via cudaHostAlloc, so it adds to the cap check
     // without prewarming host_pool_ to avoid double-reserving pinned RAM).
     const size_t stage_ring_bytes = compute_stage_ring_bytes(next_lists);
+    sim_stage_ring_bytes = stage_ring_bytes;
     host_prewarm_bytes = host_peak;
     const size_t host_total_need = host_peak + stage_ring_bytes;
     const size_t dev_cap = dev_pool_.cap_bytes();
@@ -894,7 +927,35 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
       const size_t lent = dev_pool_.lent_bytes();
       dev_pool_.trim(peak_dev_bytes > lent ? (peak_dev_bytes - lent) : 0);
     }
-    if (host_prewarm_bytes > host_pool_.created_bytes()) host_pool_.prewarm(host_prewarm_bytes);
+    const size_t host_cap = host_pool_.cap_bytes();
+    const size_t host_pool_cap_after_stage =
+        (host_cap < std::numeric_limits<size_t>::max() && host_cap > sim_stage_ring_bytes)
+            ? (host_cap - sim_stage_ring_bytes)
+            : host_cap;
+    if (plan->phase == 1u || non_pers_host_peak == 0) {
+      table_.release_host_scratch_arena(nullptr);
+    }
+    const size_t desired_pool = std::max(host_prewarm_bytes, pers_host_total + non_pers_host_peak);
+    const size_t prewarm_target = std::min(desired_pool, host_pool_cap_after_stage);
+    if (prewarm_target > host_pool_.created_bytes()) host_pool_.prewarm(prewarm_target);
+    if (plan->phase == 0u) {
+      for (const auto& [tid, max_end] : non_pers_max_wb) table_.set_host_scratch_hint(tid, max_end);
+      // Pre-map the pinned host scratch arena once for non-persistent write-back objects (row_result) so per-step
+      // write_back / release_host perform zero WDDM cuMemMap/cuMemSetAccess/cuMemUnmap calls during the pass.
+      if (non_pers_host_peak > 0 && pers_host_total < host_pool_cap_after_stage) {
+        const size_t scratch_target = std::min(non_pers_host_peak, host_pool_cap_after_stage - pers_host_total);
+        if (scratch_target > 0) table_.ensure_host_scratch_arena(scratch_target, nullptr);
+      }
+      // Pre-map persistent KV/ShortConv write-back ranges once at plan publish (zero host VMM in end_step).
+      for (const auto& [tid, max_end] : pers_max_wb) {
+        if (max_end > 0) table_.ensure_host_backing_range(tid, 0, max_end, nullptr);
+      }
+      // Pre-allocate the pinned staging ring at plan publish (and keep it across prefill passes of the same
+      // capacity) so start_pass does not stall on cudaHostAlloc(2.6 GiB) or trigger first-touch faults mid-pass.
+      if (sim_stage_ring_bytes > 0) {
+        executor_.preallocate_stage_ring(lists_);
+      }
+    }
   }
 }
 

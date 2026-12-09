@@ -822,6 +822,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
       ps.p->impl[i]->fn(cur, nd, blk);
     }
     if (opened_step) {
+      paged_pass.issue_next_pull();
       flush_pending_post_conv(cur, false);
       paged_pass.end_step();
       row_scope.on_step_end(0);
@@ -1033,6 +1034,7 @@ void forward_layer_major(const Pass& ps) {
                              moe_next->n_experts, &cur);
           if (audit::on()) audit::step("moe", nd_moe.block, cur.rows);
           ps.p->impl[i + 1]->fn(cur, nd_moe, blk_moe);
+          paged_pass.issue_next_pull();
           for (size_t ti = i + 2; ti < tap_end; ++ti) {
             if (row_scope.rows_active()) cur.v.b.x = cur.res->x_cur;
             paged_pass.bind_op(m, cur.rows, ps.rows, WorkspaceOpKind::tap, false, false, 0, &cur);
@@ -1125,6 +1127,7 @@ void forward_layer_major(const Pass& ps) {
         if (audit::on())
           if (const char* kind = audit_step_kind(nd, blk)) audit::step(kind, nd.block, cur.rows);
         ps.p->impl[i]->fn(cur, nd, blk);
+        if (close_step) paged_pass.issue_next_pull();
         for (size_t ti = i + 1; ti < trailing_tap_end; ++ti) {
           if (row_scope.rows_active()) cur.v.b.x = cur.res->x_cur;
           paged_pass.bind_op(m, cur.rows, ps.rows, WorkspaceOpKind::tap, false, false, 0, &cur);
