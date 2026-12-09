@@ -55,7 +55,8 @@ struct ResourceObject {
   bool persistent = false;
   // Stable cross-shape identity key owned by the model (0: auto-derived from kind, owner, and part in add_object).
   uint64_t key = 0;
-  // Expert range held by an expert_group object (first expert index and count); 0 and 0 for every other object kind.
+  // For expert_group objects: exact routed-expert range [expert_first, expert_first + expert_count) declared by the
+  // manifest/model tree so residency walks and backend binders never assume a fixed group size (0 for other kinds).
   uint32_t expert_first = 0;
   uint32_t expert_count = 0;
 };

@@ -740,4 +740,101 @@ StagingRing<2>::Lease LayerRing::lease_node(int block, bool round, cudaStream_t 
           sample ? cudaEvent_t(image.sample_start) : nullptr,
           sample ? cudaEvent_t(image.sample_end) : nullptr};
 }
+
+LayerRing::PagedImageCopy LayerRing::extract_blocks_for_paged(flyx_bmodel* m, std::span<const int> blocks,
+                                                              uint8_t* copy_dst, size_t copy_cap,
+                                                              cudaStream_t stream) const {
+  (void)m;
+  PagedImageCopy out;
+  struct Key {
+    const Band* band;
+    size_t band_offset;
+    bool operator<(const Key& o) const {
+      return band != o.band ? band < o.band : band_offset < o.band_offset;
+    }
+  };
+  std::map<Key, size_t> placed;
+  for (int blk : blocks) {
+    if (blk < 0 || size_t(blk) >= images.size()) continue;
+    const auto& img = images[size_t(blk)];
+    if (img.host_read) out.host_read = true;
+    std::vector<size_t> plane_dst(img.planes.size(), 0);
+    for (size_t pi = 0; pi < img.planes.size(); ++pi) {
+      const auto& pl = img.planes[pi];
+      if (!pl.band) throw std::logic_error("LayerRing::extract_blocks_for_paged: unplaced band plane");
+      const Key key{pl.band, pl.band_offset};
+      auto it = placed.find(key);
+      if (it == placed.end()) {
+        const size_t dst_off = checkpoint_align(out.total_bytes);
+        const size_t end_off = size_add(dst_off, pl.bytes);
+        if (copy_dst) {
+          if (end_off > copy_cap) throw std::out_of_range("LayerRing::extract_blocks_for_paged: buffer too small");
+          pl.band->pages.copy_range_to(pl.band_offset, copy_dst + dst_off, pl.bytes, stream);
+        }
+        placed.emplace(key, dst_off);
+        plane_dst[pi] = dst_off;
+        out.total_bytes = end_off;
+      } else {
+        plane_dst[pi] = it->second;
+      }
+    }
+    for (const auto& fix : img.fixups) {
+      const auto& pl = img.planes[fix.plane];
+      const size_t within = fix.offset - pl.offset;
+      out.fixups.push_back({plane_dst[fix.plane] + within, fix.set});
+    }
+  }
+  return out;
+}
+
+void LayerRing::release_paged_blocks(flyx_bmodel* m, std::span<const int> blocks) {
+  finish_samples();
+  if (ring_) {
+    ring_.reset();
+    if (buffers_) {
+      const size_t b = buffers_->bytes();
+      m->bytes = m->bytes >= b ? m->bytes - b : 0;
+      buffers_.reset();
+    }
+    capacities = {};
+  }
+  std::set<int> released(blocks.begin(), blocks.end());
+  for (int blk : blocks) {
+    if (blk < 0 || size_t(blk) >= images.size()) continue;
+    auto& img = images[size_t(blk)];
+    if (img.pinned) {
+      img.pinned.reset();
+      m->host_bytes = m->host_bytes >= img.bytes ? m->host_bytes - img.bytes : 0;
+      const size_t prev = m->pinned_bytes.load(std::memory_order_relaxed);
+      m->pinned_bytes.store(prev >= img.bytes ? prev - img.bytes : 0, std::memory_order_relaxed);
+    }
+    img.host = nullptr;
+    img.pageable.clear();
+    img.planes.clear();
+    img.runs.clear();
+    img.fixups.clear();
+    img.movable = false;
+    img.host_read = false;
+    img.initial_host_read = false;
+  }
+  for (auto& band : bands_) {
+    if (!band.pages.bytes()) continue;
+    bool any_left = false;
+    for (int u : band.users) {
+      if (!released.count(u) && u >= 0 && size_t(u) < images.size() && !images[size_t(u)].planes.empty()) {
+        any_left = true;
+        break;
+      }
+    }
+    if (any_left) continue;
+    const size_t dev_b = (!band.pages.chunks().empty() && band.pages.chunks().front().resident()) ? band.pages.bytes() : 0;
+    const size_t pin_b = band.pages.pinned_bytes();
+    band.pages.clear();
+    m->bytes = m->bytes >= dev_b ? m->bytes - dev_b : 0;
+    m->host_bytes = m->host_bytes >= pin_b ? m->host_bytes - pin_b : 0;
+    const size_t prev = m->pinned_bytes.load(std::memory_order_relaxed);
+    m->pinned_bytes.store(prev >= pin_b ? prev - pin_b : 0, std::memory_order_relaxed);
+  }
+  changed_host_read_ = false;
+}
 }  // namespace flyx::cuda

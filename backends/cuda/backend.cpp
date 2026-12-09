@@ -2004,6 +2004,12 @@ int layer_ready(flyx_bmodel* m, int32_t layer) {
 }
 
 static int observed_moe_experts(flyx_bmodel* m, const MoeBlock& moe) {
+  if (!moe.paged_groups.empty()) {
+    int count = 0;
+    for (const auto& g : moe.paged_groups)
+      if (g.resident) count += g.count;
+    return count;
+  }
   if (moe.mapped) {
     return m->offload && m->offload->maps_experts()
                ? m->offload->mapped_experts().layer_resident_experts(*moe.mapped)
@@ -2153,15 +2159,21 @@ int residency_abilities(flyx_bmodel* m, flyx_residency_abilities* out) {
   *out = {};
   if (auto* ring = movable_layers(m); ring && !m->residency_failed) {
     out->layer_count = uint32_t(ring->weight_layers().size());
-    for (const auto& layer : ring->weight_layers())
-      if (can_move_layer(*ring, layer)) out->can_move_at_runtime[layer.kind] = true;
-    out->can_move_at_runtime[FLYX_WEIGHT_ROUTED_EXPERT] =
-        m->offload->maps_experts() && m->offload->mapped_experts().allows_exact_moves();
+    if (paged::has_paged_weights(m)) {
+      for (const auto& layer : ring->weight_layers()) out->can_move_at_runtime[layer.kind] = true;
+      out->can_move_at_runtime[FLYX_WEIGHT_ROUTED_EXPERT] = m->offload && m->offload->maps_experts();
+    } else {
+      for (const auto& layer : ring->weight_layers())
+        if (can_move_layer(*ring, layer)) out->can_move_at_runtime[layer.kind] = true;
+      out->can_move_at_runtime[FLYX_WEIGHT_ROUTED_EXPERT] =
+          m->offload->maps_experts() && m->offload->mapped_experts().allows_exact_moves();
+    }
   }
   return 0;
 }
 
 static std::vector<flyx_layer_residency> read_layer_residency(flyx_bmodel* m, const LayerRing& ring) {
+  if (paged::has_paged_weights(m)) return paged::read_paged_weight_residency(m);
   std::vector<flyx_layer_residency> current;
   current.reserve(ring.weight_layers().size());
   for (const auto& layer : ring.weight_layers()) {
@@ -2249,14 +2261,35 @@ static int expert_move_room(flyx_bmodel* m, flyx_expert_move_room* room) {
   return offload && offload->maps_experts() ? offload->mapped_experts().expert_move_room(room) : 1;
 }
 
+static void drain_model_weight_streams(flyx_bmodel* m) {
+  if (!m) return;
+  if (m->paged) m->paged->executor().drain();
+  paged::drain_paged_weight_streams(m);
+  if (m->batch) {
+    if (m->batch->st) CK(cudaStreamSynchronize(m->batch->st));
+    if (m->batch->side.st) CK(cudaStreamSynchronize(m->batch->side.st));
+  }
+  std::lock_guard<std::mutex> slock(m->active_seqs_mu);
+  for (flyx_seq* seq : m->active_seqs) {
+    if (!seq) continue;
+    if (seq->st) CK(cudaStreamSynchronize(seq->st));
+    if (seq->side.st) CK(cudaStreamSynchronize(seq->side.st));
+    if (seq->expert_side.st) CK(cudaStreamSynchronize(seq->expert_side.st));
+    if (seq->gather_side.st) CK(cudaStreamSynchronize(seq->gather_side.st));
+  }
+}
+
 static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
   if (!m) return fail("set_resource_plan: null model");
   if (device_lost()) return fail_device_lost();
   if (!vmm_supported()) return fail("set_resource_plan: CUDA VMM is not supported on this device");
   try {
+    std::unique_lock<std::shared_mutex> residency(m->residency_mu);
     std::lock_guard<std::mutex> lock(m->prefill_mu);
     if (!plan) {
+      if (paged::has_paged_weights(m)) drain_model_weight_streams(m);
       if (m->paged) m->paged->load_plan(nullptr);
+      paged::on_paged_plan_cleared(m);
       return 0;
     }
     if (!m->paged) {
@@ -2271,8 +2304,18 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
       m->paged.reset(new paged::PagedRuntime(/*device=*/-1, paged::kActivePagedClasses, std::move(on_dev),
                                              std::move(on_host), /*register_audit=*/true));
     }
+    // Drain only the streams on this model that can access migrating weight objects, and only when the resident
+    // pin set or bound weight base pointers actually change (B3: never cudaDeviceSynchronize).
+    if (paged::has_paged_weights(m) && paged::plan_changes_paged_weights(m, plan)) {
+      drain_model_weight_streams(m);
+    }
     m->paged->load_plan(plan);
     paged::bind_active_class_objects(m);
+    // In decode (phase 1), trim excess idle pages left over from prefill workspace/streaming so decode KV & graphs
+    // have full VRAM room while resident weight pins stay untouched.
+    if (plan->phase == 1u && m->paged) {
+      m->paged->device_pool().trim(0);
+    }
     return 0;
   } catch (const std::exception& e) {
     return fail_exception(e, "set_resource_plan: ");
@@ -2320,6 +2363,10 @@ int expert_host_copy(flyx_bmodel* m, int32_t layer, int32_t expert) {
   if (moe->mapped != nullptr) {
     if (!o || !o->maps_experts()) return -1;
     return o->mapped_experts().layer_expert_host_copy(*moe->mapped, expert);
+  }
+  if (paged::has_paged_weights(m) && !moe->paged_groups.empty()) {
+    const int hc = paged::is_paged_expert_gpu_host_accessible(m, moe, expert);
+    if (hc >= 0) return hc;
   }
   if (moe->cold_gu != nullptr) {
     if (!o) return -1;

@@ -512,6 +512,15 @@ enum RelLora { kRelLoraQ = 0, kRelLoraGate, kRelLoraRel, kRelLoraK, kRelLoraV, k
 // gpt-oss's with biases and its own activation).
 struct ColdMatrix;
 struct MappedExpertPair;
+// One paged expert_group object (Class 4) bound to a MoeBlock: fixed-VA device views (or host_read pointers)
+// for a contiguous slice of physical expert slots [first_expert, first_expert + count).
+struct PagedExpertGroup {
+  ExpertMat gate_up, down;
+  int first_expert = 0;
+  int count = 0;
+  bool resident = false;
+  bool host_read = false;
+};
 struct MoeBlock {
   bool body_only = false, separate_gate_up = false;
   int shared_inter = 0;
@@ -552,6 +561,21 @@ struct MoeBlock {
   // unfused (its sublayer boundaries fused: moe_layer) and on the GPU (resident or read from their mapped pages), never
   // on the CPU (load_layout.cpp cpu_refusal).
   Adapters lora;
+  // Paged Class 4 (expert_group) state, populated by paged::bind_paged_weights:
+  // when non-empty, moe_layer executes exclusively through paged_groups (no MappedExpertPair / prefill_ring_).
+  std::vector<PagedExpertGroup> paged_groups;
+  const uint8_t* const* paged_group_bases_dev = nullptr;  // device [n_groups] base ptrs (dev or host_read)
+  const uint8_t* const* paged_group_hosts_dev = nullptr;  // device [n_groups] GPU-mapped host ptrs (for gather)
+  const uint8_t* paged_resident_dev = nullptr;            // device [n_experts] 0/1 resident flags (for gather)
+  size_t paged_gu_data_off = 0, paged_gu_scales_off = 0, paged_gu_rs_off = 0;
+  size_t paged_dn_data_off = 0, paged_dn_scales_off = 0, paged_dn_rs_off = 0;
+  size_t paged_gu_data_stride = 0, paged_gu_scales_stride = 0;
+  size_t paged_dn_data_stride = 0, paged_dn_scales_stride = 0;
+  int paged_group_experts = 0;
+  bool paged_has_rs = false;
+  bool paged_gather_r1 = false;
+  bool paged_gather_multi = false;
+  bool paged_all_resident = false;
 };
 
 // DSpark companion drafter (Inkling-2): 3-layer DFlash with block-uniform SWA/Full + Markov RNN head.

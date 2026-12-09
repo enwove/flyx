@@ -155,9 +155,9 @@ void StepExecutor::ensure_ring(int pull_ahead) {
   compute_done_.resize(want);
   wb_done_.resize(want);
   for (size_t i = 0; i < want; ++i) {
-    pull_done_[i].create(cudaEventDisableTiming);
-    compute_done_[i].create(cudaEventDisableTiming);
-    wb_done_[i].create(cudaEventDisableTiming);
+    pull_done_[i].create(cudaEventDisableTiming | cudaEventBlockingSync);
+    compute_done_[i].create(cudaEventDisableTiming | cudaEventBlockingSync);
+    wb_done_[i].create(cudaEventDisableTiming | cudaEventBlockingSync);
   }
   pull_pending_.assign(want, 0);
   wb_pending_.assign(want, 0);
@@ -711,15 +711,31 @@ void StepExecutor::end_step(size_t step_index) {
       if (has_wb) {
         // wb_done_[cur] sits on copy_stream_ after every pull issued up to now and compute_done_[cur].
         commit_pending_wb(cur);
+        commit_all_pull_clears();
       } else {
         CK(cudaEventSynchronize(compute_done_[cur]));
+        // Only sync an in-flight pull slot if its pending pieces overlap any piece being released here (so a
+        // non-overlapping pull_for_next for the next visit is never stalled on the CPU before unmapping this visit).
+        const size_t gran = table_.granule();
         for (size_t slot = 0; slot < pull_pending_.size(); ++slot) {
-          if (pull_pending_[slot]) CK(cudaEventSynchronize(pull_done_[slot]));
+          if (!pull_pending_[slot] && pending_pull_clears_[slot].empty()) continue;
+          bool overlaps = false;
+          for (const auto& p : pending_pull_clears_[slot]) {
+            if (p.bytes == 0) continue;
+            const size_t p_g0 = p.offset / gran, p_g1 = (p.offset + p.bytes + gran - 1) / gran;
+            for (const auto& r : step.release) {
+              if (r.bytes == 0 || r.object != p.object) continue;
+              const size_t r_g0 = r.offset / gran, r_g1 = (r.offset + r.bytes + gran - 1) / gran;
+              if (r_g0 < p_g1 && p_g0 < r_g1) {
+                overlaps = true;
+                break;
+              }
+            }
+            if (overlaps) break;
+          }
+          if (overlaps) commit_pending_pull_clears(slot);
         }
       }
-      // Every in-flight pull has now completed (wb_done_ is copy-stream-ordered after them; the else branch synced
-      // them directly), so their deferred dirtiness clears are completion-time true before the guard below.
-      commit_all_pull_clears();
 
       // Two-phase persistent-dirty verification across ALL release pieces BEFORE unmapping piece 0.
       for (const auto& p : step.release) {

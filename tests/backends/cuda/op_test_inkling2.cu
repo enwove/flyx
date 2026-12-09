@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <tuple>
 #include "backends/cuda/kernels/block_layout.h"
+#include "backends/cuda/kernels/expert_groups.h"
 #include "backends/cuda/kernels/moe_blocks_ops.h"
 
 #include "backends/cuda/loader/exact_bf16.h"
@@ -2925,6 +2926,225 @@ void test_inkling2_moe() {
     TL.opt = vec ? &vec_opts : &mma_opts;
   };
   ExpertMat nvfp4_down{};
+  // Single-launch grouped-expert decode and grouped gather (backends/cuda/kernels/expert_groups.h): split the E
+  // experts across independent fixed-VA buffers (first half on device, second half in mapped pinned host memory
+  // simulating host_read) at any group size G (default E/4, and G=1 for per-expert objects, B2) and verify exact
+  // bit-identity against unified moe_gate_up / moe_down for R=1 (DIRECT_R1), R=4 (!DIRECT_R1), fused & unfused,
+  // and gathered decode (gather_copy_grouped + grouped in-place + copied scratch).
+  auto check_grouped_experts = [&](const std::string& tag, const ExpertMat& w_gu, const ExpertMat& w_dn,
+                                   const Launch& L, int force_G = 0) {
+    if (!moe_grouped_dp4a_takes(w_gu, 4, top_k, H, &msc, L) || !moe_grouped_dp4a_takes(w_dn, 4, top_k, I, &msc, L))
+      return;
+    const int G = force_G > 0 ? force_G : (E / 4);
+    const int n_groups = E / G;
+    const int dev_groups_n = n_groups / 2;
+    const std::string gtag = tag + " G=" + std::to_string(G);
+    auto align256 = [](size_t n) { return (n + 255) / 256 * 256; };
+    struct PlaneInfo {
+      const uint8_t* data = nullptr;
+      const uint8_t* scales = nullptr;
+      const uint8_t* rs = nullptr;
+      size_t data_stride = 0, scales_stride = 0, rs_stride = 0;
+    };
+    auto plane_of = [](const ExpertMat& w, int K) {
+      PlaneInfo p;
+      const size_t n = size_t(w.N) * K;
+      if (w.packed()) {
+        const BlockLayout l = blocks_layout(w.blk.dtype);
+        p.data = w.blk.data;
+        p.scales = reinterpret_cast<const uint8_t*>(w.blk.scales);
+        p.data_stride = n / l.values * l.stride;
+        p.scales_stride = n / l.values * l.scales * sizeof(uint16_t);
+      } else {
+        p.data = w.q;
+        p.scales = w.s;
+        p.data_stride = n / 2;
+        p.scales_stride = n / 16;
+      }
+      if (w.rs) {
+        p.rs = reinterpret_cast<const uint8_t*>(w.rs);
+        p.rs_stride = sizeof(float);
+      }
+      return p;
+    };
+    const PlaneInfo gu_p = plane_of(w_gu, H), dn_p = plane_of(w_dn, I);
+    const size_t gu_data_off = 0;
+    const size_t gu_scales_off = align256(gu_data_off + size_t(G) * gu_p.data_stride);
+    const size_t gu_rs_off = align256(gu_scales_off + size_t(G) * gu_p.scales_stride);
+    const size_t dn_data_off = align256(gu_rs_off + size_t(G) * gu_p.rs_stride);
+    const size_t dn_scales_off = align256(dn_data_off + size_t(G) * dn_p.data_stride);
+    const size_t dn_rs_off = align256(dn_scales_off + size_t(G) * dn_p.scales_stride);
+    const size_t group_bytes = align256(dn_rs_off + size_t(G) * dn_p.rs_stride);
+
+    std::vector<uint8_t*> dev_groups(n_groups, nullptr);
+    std::vector<uint8_t*> host_groups(n_groups, nullptr);
+    std::vector<const uint8_t*> h_bases(n_groups, nullptr), h_hosts(n_groups, nullptr);
+    for (int g = 0; g < n_groups; ++g) {
+      CK(cudaHostAlloc(reinterpret_cast<void**>(&host_groups[g]), group_bytes, cudaHostAllocMapped));
+      void* host_dev_ptr = nullptr;
+      CK(cudaHostGetDevicePointer(&host_dev_ptr, host_groups[g], 0));
+      h_hosts[g] = static_cast<const uint8_t*>(host_dev_ptr);
+      auto pack_to = [&](uint8_t* dst, cudaMemcpyKind kind) {
+        const size_t e0 = size_t(g) * G;
+        if (gu_p.data_stride)
+          CK(cudaMemcpy(dst + gu_data_off, gu_p.data + e0 * gu_p.data_stride, size_t(G) * gu_p.data_stride, kind));
+        if (gu_p.scales_stride)
+          CK(cudaMemcpy(dst + gu_scales_off, gu_p.scales + e0 * gu_p.scales_stride, size_t(G) * gu_p.scales_stride,
+                        kind));
+        if (gu_p.rs_stride)
+          CK(cudaMemcpy(dst + gu_rs_off, gu_p.rs + e0 * gu_p.rs_stride, size_t(G) * gu_p.rs_stride, kind));
+        if (dn_p.data_stride)
+          CK(cudaMemcpy(dst + dn_data_off, dn_p.data + e0 * dn_p.data_stride, size_t(G) * dn_p.data_stride, kind));
+        if (dn_p.scales_stride)
+          CK(cudaMemcpy(dst + dn_scales_off, dn_p.scales + e0 * dn_p.scales_stride, size_t(G) * dn_p.scales_stride,
+                        kind));
+        if (dn_p.rs_stride)
+          CK(cudaMemcpy(dst + dn_rs_off, dn_p.rs + e0 * dn_p.rs_stride, size_t(G) * dn_p.rs_stride, kind));
+      };
+      pack_to(host_groups[g], cudaMemcpyDeviceToHost);
+      if (g < dev_groups_n) {
+        dev_groups[g] = dev<uint8_t>(group_bytes);
+        pack_to(dev_groups[g], cudaMemcpyDeviceToDevice);
+        h_bases[g] = dev_groups[g];
+      } else {
+        h_bases[g] = h_hosts[g];  // host_read: mapped pinned host pointer
+      }
+    }
+    const uint8_t** d_bases = dev<const uint8_t*>(n_groups);
+    const uint8_t** d_hosts = dev<const uint8_t*>(n_groups);
+    CK(cudaMemcpy(d_bases, h_bases.data(), size_t(n_groups) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_hosts, h_hosts.data(), size_t(n_groups) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+    const ExpertGroupTable gu_gt{d_bases, gu_data_off, gu_scales_off, gu_rs_off, G, gu_p.rs_stride ? 1 : 0};
+    const ExpertGroupTable dn_gt{d_bases, dn_data_off, dn_scales_off, dn_rs_off, G, dn_p.rs_stride ? 1 : 0};
+
+    // 1. Direct single-launch grouped decode for R=1 (DIRECT_R1) and R=4 (!DIRECT_R1), fused and unfused.
+    for (int rows : {1, 4}) {
+      const int r0 = rows == 1 ? 19 : 0;
+      const size_t pair0 = size_t(r0) * top_k, M = size_t(rows) * top_k;
+      float* raw_ref = dev<float>(M * 2 * I);
+      float* raw_grp = dev<float>(M * 2 * I);
+      float* act_ref = dev<float>(M * I);
+      float* act_grp = dev<float>(M * I);
+      float* y_ref = dev<float>(size_t(rows) * H);
+      float* y_grp = dev<float>(size_t(rows) * H);
+      moe_gate_up(d_x + size_t(r0) * H, H, w_gu, d_eidx + pair0, rows, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb},
+                  false, raw_ref, 2 * I, &msc, L);
+      moe_bank_gate_up_grouped(d_x + size_t(r0) * H, H, w_gu, gu_gt, d_eidx + pair0, rows, top_k, I, H,
+                               MoeAct{FLYX_MOE_SITU, beta, lb}, false, raw_grp, 2 * I, &msc, L);
+      moe_gate_up(d_x + size_t(r0) * H, H, w_gu, d_eidx + pair0, rows, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb},
+                  true, act_ref, I, &msc, L);
+      const int g_tok = moe_bank_gate_up_grouped(d_x + size_t(r0) * H, H, w_gu, gu_gt, d_eidx + pair0, rows, top_k, I,
+                                                 H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_grp, I, &msc, L);
+      moe_down(act_ref, I, w_dn, d_eidx + pair0, d_ew + pair0, rows, top_k, H, I, y_ref, H, false, &msc, L);
+      moe_bank_down_grouped(act_grp, I, w_dn, dn_gt, d_eidx + pair0, d_ew + pair0, rows, top_k, H, I, y_grp, H, false,
+                            &msc, L, nullptr, g_tok);
+      const std::string rtag = gtag + " R=" + std::to_string(rows);
+      expect_bits("grouped gate|up raw == unified " + rtag, down(raw_grp, M * 2 * I), down(raw_ref, M * 2 * I));
+      expect_bits("grouped gate|up SiTU == unified " + rtag, down(act_grp, M * I), down(act_ref, M * I));
+      expect_bits("grouped down == unified " + rtag, down(y_grp, size_t(rows) * H), down(y_ref, size_t(rows) * H));
+      for (void* q : {(void*)raw_ref, (void*)raw_grp, (void*)act_ref, (void*)act_grp, (void*)y_ref, (void*)y_grp})
+        cudaFree(q);
+    }
+
+    // 2. Gathered grouped decode: resident groups 0..1 in VRAM, cold groups 2..3 on mapped host (copies=2 gathered
+    // via gather_copy_grouped, remaining cold experts read in place via host_read).
+    {
+      const int rows = 4, pairs = rows * top_k, copies = 2;
+      int r0 = 0;
+      for (int cand = 0; cand + rows <= R; ++cand) {
+        int res_mask = 0, cold_mask = 0;
+        for (int p = 0; p < pairs; ++p) {
+          const int e = eidx[size_t(cand) * top_k + p];
+          if (e < dev_groups_n * G) res_mask |= (1 << e);
+          else cold_mask |= (1 << e);
+        }
+        int cold_cnt = 0;
+        for (int b = 0; b < E; ++b) cold_cnt += (cold_mask >> b) & 1;
+        if (res_mask && cold_cnt >= 3) {
+          r0 = cand;
+          break;
+        }
+      }
+      const size_t pair0 = size_t(r0) * top_k;
+      std::vector<uint8_t> resident(E, 0);
+      for (int e = 0; e < dev_groups_n * G; ++e) resident[size_t(e)] = 1;
+      auto* d_resident = dev<uint8_t>(E);
+      CK(cudaMemcpy(d_resident, resident.data(), E, cudaMemcpyHostToDevice));
+      int* d_ids = dev<int>(pairs);
+      int* d_slot = dev<int>(pairs);
+      gather_plan(d_eidx + pair0, pairs, d_resident, E, copies, d_ids, d_slot, L.st);
+      auto build_gather = [&](const ExpertMat& w, const PlaneInfo& pi, size_t data_off, size_t scales_off,
+                              size_t rs_off, uint8_t** buf, GroupedGatherPlanes* planes) {
+        ExpertMat c = w;
+        *planes = {};
+        planes->group_experts = G;
+        const size_t b_data = align256(pi.data_stride * copies);
+        const size_t b_scales = align256(pi.scales_stride * copies);
+        const size_t b_rs = align256(pi.rs_stride * copies);
+        *buf = dev<uint8_t>(b_data + b_scales + b_rs + 256);
+        size_t at = 0;
+        auto add_plane = [&](size_t group_off, size_t stride, auto& dst_ptr) {
+          if (!stride) return;
+          const int blocks = int(std::min<size_t>(128, (stride + 2047) / 2048));
+          planes->plane[planes->count++] = {d_hosts, group_off, *buf + at, stride, blocks};
+          planes->blocks += blocks;
+          dst_ptr = reinterpret_cast<std::remove_reference_t<decltype(dst_ptr)>>(*buf + at);
+          at += align256(stride * copies);
+        };
+        if (w.packed()) {
+          add_plane(data_off, pi.data_stride, c.blk.data);
+          add_plane(scales_off, pi.scales_stride, c.blk.scales);
+          c.blk.rows = copies * c.N;
+        } else {
+          add_plane(data_off, pi.data_stride, c.q);
+          add_plane(scales_off, pi.scales_stride, c.s);
+        }
+        add_plane(rs_off, pi.rs_stride, c.rs);
+        c.n_experts = copies;
+        return c;
+      };
+      uint8_t *gu_buf = nullptr, *dn_buf = nullptr;
+      GroupedGatherPlanes gu_gp, dn_gp;
+      const ExpertMat gu_copies = build_gather(w_gu, gu_p, gu_data_off, gu_scales_off, gu_rs_off, &gu_buf, &gu_gp);
+      const ExpertMat dn_copies = build_gather(w_dn, dn_p, dn_data_off, dn_scales_off, dn_rs_off, &dn_buf, &dn_gp);
+      gather_copy_grouped(gu_gp, d_eidx + pair0, d_slot, pairs, L.st);
+      gather_copy_grouped(dn_gp, d_eidx + pair0, d_slot, pairs, L.st);
+      float* act_one = dev<float>(size_t(pairs) * I);
+      float* act_grp = dev<float>(size_t(pairs) * I);
+      float* y_one = dev<float>(size_t(rows) * H);
+      float* y_grp = dev<float>(size_t(rows) * H);
+      moe_gate_up(d_x + size_t(r0) * H, H, w_gu, d_eidx + pair0, rows, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb},
+                  true, act_one, I, &msc, L);
+      moe_down(act_one, I, w_dn, d_eidx + pair0, d_ew + pair0, rows, top_k, H, I, y_one, H, false, &msc, L);
+      const BankRange in_place{0, E}, copied{E, copies};
+      moe_bank_gate_up_grouped(d_x + size_t(r0) * H, H, w_gu, gu_gt, d_ids, rows, top_k, I, H,
+                               MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_grp, I, &msc, L, false, nullptr, in_place);
+      moe_bank_gate_up(d_x + size_t(r0) * H, H, gu_copies, d_ids, rows, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb},
+                       true, act_grp, I, &msc, L, true, nullptr, copied);
+      moe_bank_down_grouped(act_grp, I, w_dn, dn_gt, d_ids, d_ew + pair0, rows, top_k, H, I, y_grp, H, false, &msc, L,
+                            nullptr, 0, {in_place, true}, false);
+      moe_bank_down(act_grp, I, dn_copies, d_ids, d_ew + pair0, rows, top_k, H, I, y_grp, H, false, &msc, L, nullptr, 0,
+                    {copied, true}, nullptr, true);
+      moe_sum_slots(msc.down_buf, d_ew + pair0, rows, top_k, H, y_grp, false, L.st);
+      const std::vector<int> planned = down_i(d_ids, pairs);
+      if (std::none_of(planned.begin(), planned.end(), [&](int id) { return id >= E; }))
+        throw std::runtime_error("grouped gathered round test copies no expert");
+      expect_bits("grouped gathered gate|up == unified " + gtag, down(act_grp, size_t(pairs) * I),
+                  down(act_one, size_t(pairs) * I));
+      expect_bits("grouped gathered down == unified " + gtag, down(y_grp, size_t(rows) * H),
+                  down(y_one, size_t(rows) * H));
+      for (void* q : {(void*)d_resident, (void*)d_ids, (void*)d_slot, (void*)gu_buf, (void*)dn_buf, (void*)act_one,
+                      (void*)act_grp, (void*)y_one, (void*)y_grp})
+        cudaFree(q);
+    }
+
+    cudaFree(d_bases);
+    cudaFree(d_hosts);
+    for (int g = 0; g < n_groups; ++g) {
+      if (dev_groups[g]) cudaFree(dev_groups[g]);
+      if (host_groups[g]) cudaFreeHost(host_groups[g]);
+    }
+  };
   // prefill_bf16: the pass of R rows (a prefill pass) on bf16 tensor cores, its inputs rounded to bf16 (bf16 experts),
   // while rounds keep float32 inputs: the pass against its own reference and its rows against another pass's, the
   // rounds' rows against float64 on float32 inputs.
@@ -3632,6 +3852,57 @@ void test_inkling2_moe() {
         cudaFree(q);
     }
 
+    check_grouped_experts(label, w_gu, w_dn, TL);
+    if (label == "Q8_0") {
+      // B2: group size 1 (per-expert objects) on Q8_0 decode & gather.
+      check_grouped_experts(label, w_gu, w_dn, TL, /*force_G=*/1);
+      // M2: prefill per-group fallback loop (moe_bank_gate_up + moe_bank_down + moe_sum_slots fast=true & fast=false)
+      // against unified moe_gate_up / moe_down at R=37, including a non-uniform group split.
+      const size_t M_all = size_t(R) * top_k;
+      float* act_u = dev<float>(M_all * I);
+      float* y_u = dev<float>(size_t(R) * H);
+      float* act_loop = dev<float>(M_all * I);
+      float* y_fast = dev<float>(size_t(R) * H);
+      float* y_slow = dev<float>(size_t(R) * H);
+      moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_u, I, &msc, TL);
+      moe_down(act_u, I, w_dn, d_eidx, d_ew, R, top_k, H, I, y_u, H, false, &msc, TL);
+      const BlockLayout lo = blocks_layout(w_gu.blk.dtype);
+      const size_t gu_d_s = size_t(w_gu.N) * H / lo.values * lo.stride;
+      const size_t gu_s_s = size_t(w_gu.N) * H / lo.values * lo.scales;
+      const size_t dn_d_s = size_t(w_dn.N) * I / lo.values * lo.stride;
+      const size_t dn_s_s = size_t(w_dn.N) * I / lo.values * lo.scales;
+      // Non-uniform split covering all E experts: [3, 1, E - 4] exercises arbitrary manifest [expert_first, expert_count).
+      const std::vector<std::pair<int, int>> splits = {{0, 3}, {3, 1}, {4, E - 4}};
+      MoeStaged gu_st = MoeStaged::none, dn_st = MoeStaged::none;
+      for (const auto& [first_e, cnt] : splits) {
+        ExpertMat gg = w_gu;
+        gg.n_experts = cnt;
+        gg.blk.rows = cnt * gg.N;
+        gg.blk.data = w_gu.blk.data + size_t(first_e) * gu_d_s;
+        gg.blk.scales = w_gu.blk.scales + size_t(first_e) * gu_s_s;
+        moe_bank_gate_up(d_x, H, gg, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_loop, I, &msc,
+                         TL, false, nullptr, BankRange{first_e, cnt, &gu_st});
+      }
+      for (const auto& [first_e, cnt] : splits) {
+        ExpertMat gd = w_dn;
+        gd.n_experts = cnt;
+        gd.blk.rows = cnt * gd.N;
+        gd.blk.data = w_dn.blk.data + size_t(first_e) * dn_d_s;
+        gd.blk.scales = w_dn.blk.scales + size_t(first_e) * dn_s_s;
+        moe_bank_down(act_loop, I, gd, d_eidx, d_ew, R, top_k, H, I, y_fast, H, false, &msc, TL, nullptr, 0,
+                      {BankRange{first_e, cnt, &dn_st}, true});
+      }
+      moe_sum_slots(msc.down_buf, d_ew, R, top_k, H, y_fast, false, TL.st, /*fast=*/true);
+      moe_sum_slots(msc.down_buf, d_ew, R, top_k, H, y_slow, false, TL.st, /*fast=*/false);
+      expect_bits("prefill fallback loop gate|up == unified Q8_0 R=37", down(act_loop, M_all * I),
+                  down(act_u, M_all * I));
+      expect_bits("prefill fallback loop down (fast sum) == unified Q8_0 R=37", down(y_fast, size_t(R) * H),
+                  down(y_u, size_t(R) * H));
+      expect_bits("prefill fallback loop down (slow sum) == unified Q8_0 R=37", down(y_slow, size_t(R) * H),
+                  down(y_u, size_t(R) * H));
+      for (void* q : {(void*)act_u, (void*)y_u, (void*)act_loop, (void*)y_fast, (void*)y_slow}) cudaFree(q);
+    }
+
     // Also verify accumulate=true on moe_down.
     Vec bias_y = randv(size_t(H), 0.5);
     float* d_y_acc = up(bias_y);
@@ -3892,6 +4163,123 @@ void test_inkling2_moe() {
       std::printf("  %-4s nvfp4 q8 rounds: 16 rows or fewer staged in 8 bits, float32 down inputs\n",
                   kinds ? "ok" : "FAIL");
       if (!kinds) ++g_fail;
+      {
+        Launch lg = TL;
+        lg.opt = &q8_opts;
+        lg.round_rows = true;
+        check_grouped_experts("nvfp4 q8", w_gu, nvfp4_down, lg);
+        check_grouped_experts("nvfp4 q8", w_gu, nvfp4_down, lg, /*force_G=*/1);
+        KernelOptions exact_q8 = q8_opts;
+        exact_q8.moe_situ = kSituExact;
+        lg.opt = &exact_q8;
+        check_grouped_experts("nvfp4 q8 exact_situ", w_gu, nvfp4_down, lg);
+        check_grouped_experts("nvfp4 q8 exact_situ", w_gu, nvfp4_down, lg, /*force_G=*/1);
+      }
+      {
+        // Prefill (R=37): single-launch grouped NVFP4 BF16-MMA (G=E/4 and G=1, fused & unfused) AND M2 per-group
+        // fallback loop + moe_sum_slots(fast=true/false) must all be bit-identical to unified moe_gate_up / moe_down.
+        Launch lm = TL;
+        lm.opt = &mma_opts;
+        if (moe_grouped_nvfp4_mma_takes(w_gu, R, top_k, H, &msc, lm) &&
+            moe_grouped_nvfp4_mma_takes(nvfp4_down, R, top_k, I, &msc, lm)) {
+          const size_t M_all = size_t(R) * top_k;
+          float* raw_u = dev<float>(M_all * 2 * I);
+          float* act_u = dev<float>(M_all * I);
+          float* y_u = dev<float>(size_t(R) * H);
+          moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, false, raw_u, 2 * I, &msc,
+                      lm);
+          moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_u, I, &msc, lm);
+          moe_down(act_u, I, nvfp4_down, d_eidx, d_ew, R, top_k, H, I, y_u, H, false, &msc, lm);
+
+          const size_t gu_q_s = size_t(w_gu.N) * H / 2, gu_s_s = size_t(w_gu.N) * H / 16;
+          const size_t dn_q_s = size_t(nvfp4_down.N) * I / 2, dn_s_s = size_t(nvfp4_down.N) * I / 16;
+          auto align256 = [](size_t n) { return (n + 255) / 256 * 256; };
+          for (int G : {E / 4, 1}) {
+            const int n_groups = E / G;
+            const size_t gu_d_off = 0;
+            const size_t gu_s_off = align256(size_t(G) * gu_q_s);
+            const size_t gu_rs_off = align256(gu_s_off + size_t(G) * gu_s_s);
+            const size_t dn_d_off = align256(gu_rs_off + (w_gu.rs ? size_t(G) * sizeof(float) : 0));
+            const size_t dn_s_off = align256(dn_d_off + size_t(G) * dn_q_s);
+            const size_t dn_rs_off = align256(dn_s_off + size_t(G) * dn_s_s);
+            const size_t gbytes = align256(dn_rs_off + (nvfp4_down.rs ? size_t(G) * sizeof(float) : 0));
+            std::vector<uint8_t*> d_grps(n_groups, nullptr);
+            std::vector<const uint8_t*> h_bases(n_groups, nullptr);
+            for (int g = 0; g < n_groups; ++g) {
+              d_grps[g] = dev<uint8_t>(gbytes);
+              h_bases[g] = d_grps[g];
+              const size_t e0 = size_t(g) * G;
+              CK(cudaMemcpy(d_grps[g] + gu_d_off, w_gu.q + e0 * gu_q_s, size_t(G) * gu_q_s, cudaMemcpyDeviceToDevice));
+              CK(cudaMemcpy(d_grps[g] + gu_s_off, w_gu.s + e0 * gu_s_s, size_t(G) * gu_s_s, cudaMemcpyDeviceToDevice));
+              if (w_gu.rs)
+                CK(cudaMemcpy(d_grps[g] + gu_rs_off, w_gu.rs + e0, size_t(G) * sizeof(float),
+                              cudaMemcpyDeviceToDevice));
+              CK(cudaMemcpy(d_grps[g] + dn_d_off, nvfp4_down.q + e0 * dn_q_s, size_t(G) * dn_q_s,
+                            cudaMemcpyDeviceToDevice));
+              CK(cudaMemcpy(d_grps[g] + dn_s_off, nvfp4_down.s + e0 * dn_s_s, size_t(G) * dn_s_s,
+                            cudaMemcpyDeviceToDevice));
+              if (nvfp4_down.rs)
+                CK(cudaMemcpy(d_grps[g] + dn_rs_off, nvfp4_down.rs + e0, size_t(G) * sizeof(float),
+                              cudaMemcpyDeviceToDevice));
+            }
+            const uint8_t** d_bases = dev<const uint8_t*>(n_groups);
+            CK(cudaMemcpy(d_bases, h_bases.data(), size_t(n_groups) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+            const ExpertGroupTable gu_gt{d_bases, gu_d_off, gu_s_off, gu_rs_off, G, w_gu.rs ? 1 : 0};
+            const ExpertGroupTable dn_gt{d_bases, dn_d_off, dn_s_off, dn_rs_off, G, nvfp4_down.rs ? 1 : 0};
+            float* raw_g = dev<float>(M_all * 2 * I);
+            float* act_g = dev<float>(M_all * I);
+            float* y_g = dev<float>(size_t(R) * H);
+            moe_bank_gate_up_grouped_nvfp4(d_x, H, w_gu, gu_gt, d_eidx, R, top_k, I, H,
+                                           MoeAct{FLYX_MOE_SITU, beta, lb}, false, raw_g, 2 * I, &msc, lm);
+            const int gtok = moe_bank_gate_up_grouped_nvfp4(d_x, H, w_gu, gu_gt, d_eidx, R, top_k, I, H,
+                                                            MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_g, I, &msc, lm);
+            moe_bank_down_grouped_nvfp4(act_g, I, nvfp4_down, dn_gt, d_eidx, d_ew, R, top_k, H, I, y_g, H, false, &msc,
+                                        lm, gtok);
+            const std::string gt_tag = "nvfp4 mma R=37 G=" + std::to_string(G);
+            expect_bits("grouped gate|up raw == unified " + gt_tag, down(raw_g, M_all * 2 * I),
+                        down(raw_u, M_all * 2 * I));
+            expect_bits("grouped gate|up SiTU == unified " + gt_tag, down(act_g, M_all * I), down(act_u, M_all * I));
+            expect_bits("grouped down == unified " + gt_tag, down(y_g, size_t(R) * H), down(y_u, size_t(R) * H));
+            for (void* q : {(void*)raw_g, (void*)act_g, (void*)y_g, (void*)d_bases}) cudaFree(q);
+            for (uint8_t* p : d_grps) cudaFree(p);
+          }
+
+          // M2: per-group fallback loop + moe_sum_slots(fast=true and fast=false) on NVFP4 BF16-MMA (non-uniform split).
+          float* act_loop = dev<float>(M_all * I);
+          float* y_fast = dev<float>(size_t(R) * H);
+          float* y_slow = dev<float>(size_t(R) * H);
+          const std::vector<std::pair<int, int>> splits = {{0, 3}, {3, 1}, {4, E - 4}};
+          MoeStaged gu_st = MoeStaged::none, dn_st = MoeStaged::none;
+          for (const auto& [first_e, cnt] : splits) {
+            ExpertMat gg = w_gu;
+            gg.n_experts = cnt;
+            gg.q = w_gu.q + size_t(first_e) * gu_q_s;
+            gg.s = w_gu.s + size_t(first_e) * gu_s_s;
+            if (gg.rs) gg.rs = w_gu.rs + first_e;
+            moe_bank_gate_up(d_x, H, gg, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_loop, I,
+                             &msc, lm, false, nullptr, BankRange{first_e, cnt, &gu_st});
+          }
+          for (const auto& [first_e, cnt] : splits) {
+            ExpertMat gd = nvfp4_down;
+            gd.n_experts = cnt;
+            gd.q = nvfp4_down.q + size_t(first_e) * dn_q_s;
+            gd.s = nvfp4_down.s + size_t(first_e) * dn_s_s;
+            if (gd.rs) gd.rs = nvfp4_down.rs + first_e;
+            moe_bank_down(act_loop, I, gd, d_eidx, d_ew, R, top_k, H, I, y_fast, H, false, &msc, lm, nullptr, 0,
+                          {BankRange{first_e, cnt, &dn_st}, true});
+          }
+          moe_sum_slots(msc.down_buf, d_ew, R, top_k, H, y_fast, false, lm.st, /*fast=*/true);
+          moe_sum_slots(msc.down_buf, d_ew, R, top_k, H, y_slow, false, lm.st, /*fast=*/false);
+          expect_bits("prefill fallback loop gate|up == unified nvfp4 mma R=37", down(act_loop, M_all * I),
+                      down(act_u, M_all * I));
+          expect_bits("prefill fallback loop down (fast sum) == unified nvfp4 mma R=37", down(y_fast, size_t(R) * H),
+                      down(y_u, size_t(R) * H));
+          expect_bits("prefill fallback loop down (slow sum) == unified nvfp4 mma R=37", down(y_slow, size_t(R) * H),
+                      down(y_u, size_t(R) * H));
+          for (void* q : {(void*)raw_u, (void*)act_u, (void*)y_u, (void*)act_loop, (void*)y_fast, (void*)y_slow})
+            cudaFree(q);
+        }
+      }
 
       // The CPU path's fast dots (Gate 4) on the same rows: its quantizer gives the staged rows; its dots over
       // the planes times the gains approximate the raw gate|up and each pair's down rows within accumulation-order
