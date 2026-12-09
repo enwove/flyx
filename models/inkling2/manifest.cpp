@@ -51,34 +51,46 @@ std::vector<interfaces::WorkspaceOp> visit_workspace_ops(const VisitShape& v, in
   const uint64_t nq = global ? 3 : 1;  // the bank mix's queries: a global layer's q, k and v
   // Attention: its projections, the queries, the split-K partials and softmax state of the prompt kernels, the mixed
   // inputs, the relative-position and sink inputs, the dynamic K/V shortconv inputs, and 8-bit rows for the GEMMs.
+  using Items = std::vector<interfaces::WorkspaceItem>;
+  const auto total = [](const Items& items) {
+    uint64_t sum = 0;
+    for (const auto& it : items) sum += it.bytes;
+    return sum;
+  };
   const uint64_t proj = std::max<uint64_t>({2 * q_dim + nh * u(v.d_rel), kv_dim, nh});
-  uint64_t attn = r * proj * kF32;
-  attn += r * q_dim * kF32;                                                      // attention output rows
-  attn += r * q_dim * kF32;                                                      // queries
-  attn += (prefill ? r : std::min<uint64_t>(r, kMaxRows)) * nh * kPrefillSplits * (hd + 2) * kF32;  // partials
-  attn += r * nh * (hd + kFlashStateExtra) * kF32;                               // softmax state
-  attn += r * nq * H * kF32;                                                     // mixed inputs
-  attn += r * nh * u(v.d_rel) * kF32 + r * nh * kF32;                            // relative inputs, sinks
-  attn += r * 2 * kv_dim * kF32;                                                 // K/V shortconv inputs
-  if (global) attn += r * 2 * u(v.n_kv) * u(v.conv) * kF32;                      // dynamic shortconv taps
-  attn += r * std::max(H, q_dim) * (1 + 4 / 32.0);                               // 8-bit GEMM rows and scales
+  Items attn_items = {
+      {"projections", r * proj * kF32},
+      {"attention output rows", r * q_dim * kF32},
+      {"queries", r * q_dim * kF32},
+      {"split-K partials", (prefill ? r : std::min<uint64_t>(r, kMaxRows)) * nh * kPrefillSplits * (hd + 2) * kF32},
+      {"softmax state", r * nh * (hd + kFlashStateExtra) * kF32},
+      {"mixed inputs", r * nq * H * kF32},
+      {"relative inputs and sinks", r * nh * u(v.d_rel) * kF32 + r * nh * kF32},
+      {"K/V shortconv inputs", r * 2 * kv_dim * kF32},
+  };
+  if (global) attn_items.push_back({"dynamic shortconv taps", r * 2 * u(v.n_kv) * u(v.conv) * kF32});
+  attn_items.push_back({"8-bit GEMM rows and scales", uint64_t(double(r * std::max(H, q_dim)) * (1 + 4 / 32.0))});
   // MoE: the router's logits, the routes, the gate|up rows of every routed expert, the activated rows, the pairs,
   // the staged inputs of the expert GEMMs, and the mixed input.
   const uint64_t top_k = u(v.top_k), inter = u(v.inter);
-  uint64_t moe = r * u(v.n_experts) * kF32;
-  moe += r * top_k * (4 + kF32);                                                 // expert ids, weights
-  moe += r * top_k * std::max<uint64_t>(2 * inter, H) * kF32;                    // gate|up rows (down aliases them)
-  moe += r * top_k * inter * kF32;                                               // activated rows
-  moe += r * top_k * 4;                                                          // pairs
-  moe += r * std::max<uint64_t>(H, top_k * inter) * 2;                           // staged expert inputs, bf16 view
-  moe += r * H * kF32;                                                           // mixed input
+  const Items moe_items = {
+      {"router logits", r * u(v.n_experts) * kF32},
+      {"expert ids and weights", r * top_k * (4 + kF32)},
+      {"gate|up rows per pair (down aliases them)", r * top_k * std::max<uint64_t>(2 * inter, H) * kF32},
+      {"activated rows per pair", r * top_k * inter * kF32},
+      {"pairs", r * top_k * 4},
+      {"staged expert inputs (bf16 view)", r * std::max<uint64_t>(H, top_k * inter) * 2},
+      {"mixed input", r * H * kF32},
+  };
   std::vector<interfaces::WorkspaceOp> ops;
   if (v.loop_rank > 0) {
     // Loop control: the concatenated and gated inputs and the gate.
-    ops.push_back({"loop control", r * (2 * H + 2 * H + u(v.loop_rank)) * kF32});
+    const Items loop_items = {{"concatenated and gated inputs", r * (2 * H + 2 * H) * kF32},
+                              {"gate", r * u(v.loop_rank) * kF32}};
+    ops.push_back({"loop control", total(loop_items), loop_items});
   }
-  ops.push_back({"attention", attn});
-  ops.push_back({"moe", moe});
+  ops.push_back({"attention", total(attn_items), attn_items});
+  ops.push_back({"moe", total(moe_items), moe_items});
   return ops;
 }
 

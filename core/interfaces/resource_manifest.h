@@ -72,10 +72,16 @@ struct StepUse {
 
 enum class StepKind { layer, embed, head, drafter_context, drafter_round };
 
-// One op inside a step's workspace, for the per-op detail the audit shows.
+// One op inside a step's workspace, for the per-op detail the audit shows; its items name the buffers the op needs.
+struct WorkspaceItem {
+  std::string name;
+  uint64_t bytes = 0;
+};
+
 struct WorkspaceOp {
   std::string name;
   uint64_t bytes = 0;
+  std::vector<WorkspaceItem> items;  // what the op's bytes are made of (they sum to `bytes`)
 };
 
 struct ResourceStep {

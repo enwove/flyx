@@ -192,13 +192,22 @@ int main(int argc, char** argv) {
                {"workspace_carry", st.workspace_carry_bytes}, {"h2d_before", w.h2d_before}, {"d2h_after", w.d2h_after},
                {"host_read", w.host_read_bytes}};
     json ops = json::array();
-    for (const auto& op : st.workspace_ops) ops.push_back({{"name", op.name}, {"bytes", op.bytes}});
+    for (const auto& op : st.workspace_ops) {
+      json items = json::array();
+      for (const auto& it : op.items) items.push_back({{"name", it.name}, {"bytes", it.bytes}});
+      ops.push_back({{"name", op.name}, {"bytes", op.bytes}, {"items", items}});
+    }
     js["workspace_ops"] = ops;
     // live bytes by kind of object (the workspace apart): what the audit compares an allocation class against
     json by_kind = json::object();
     for (const auto& item : w.live)
       if (item.object >= 0) by_kind[kind_name(item.kind)] = by_kind.value(kind_name(item.kind), uint64_t(0)) + item.bytes;
     js["live_by_kind"] = by_kind;
+    json items = json::array();  // every live piece: [object, slice, how, prefetch, bytes]
+    for (const auto& item : w.live)
+      if (item.object >= 0)
+        items.push_back({manifest.objects[size_t(item.object)].name, item.slice, keep_name(item.how), item.prefetch, item.bytes});
+    js["live_items"] = items;
     js["pull_for_next"] = pieces_json(manifest, w.pull_for_next);
     js["release"] = pieces_json(manifest, w.release);
     js["write_back"] = pieces_json(manifest, w.write_back);
