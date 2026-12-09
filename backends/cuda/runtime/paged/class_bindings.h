@@ -7,6 +7,7 @@
 // is set in active_classes_mask and skips not-yet-migrated classes.
 #pragma once
 
+#include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 
 #include <cstdint>
@@ -15,19 +16,16 @@ struct flyx_bmodel;
 
 namespace flyx::cuda::paged {
 
-// Class 1 (per-layer workspace) is live on the paged fixed-VA ObjectTable and StepExecutor.
+// Classes 1, 3, and 4 (workspace, dense weights, expert groups, embed, head) are live on the paged executor.
 // Subsequent class commits OR in their class bit(s) here:
 //   Class 2 (K/V):            | object_class_bit(ObjectClass::kv_exact) | object_class_bit(ObjectClass::kv_draft)
-//   Class 3 (dense weights):  | object_class_bit(ObjectClass::dense_weights)
-//   Class 4 (expert groups):  | object_class_bit(ObjectClass::expert_group)
 //   Class 5 (row results):    | object_class_bit(ObjectClass::row_result) | object_class_bit(ObjectClass::feature_tap)
-constexpr uint32_t kActivePagedClasses = object_class_bit(ObjectClass::workspace);
+constexpr uint32_t kActivePagedClasses =
+    object_class_bit(ObjectClass::workspace) | object_class_bit(ObjectClass::dense_weights) |
+    object_class_bit(ObjectClass::expert_group) | object_class_bit(ObjectClass::embed_weights) |
+    object_class_bit(ObjectClass::head_weights);
 
 // Called by set_resource_plan right after PagedRuntime::load_plan(plan).
-// Each class commit binds its objects' fixed device VAs and pinned host sources (F-02) here via one helper call:
-//   Class 2 (K/V):            bind_paged_kv(m);
-//   Class 3-4 (weights):      bind_paged_weights(m);
-//   Class 5 (row results):    bind_paged_row_results(m);
-inline void bind_active_class_objects(flyx_bmodel* m) { (void)m; }
+inline void bind_active_class_objects(flyx_bmodel* m) { bind_paged_weights(m); }
 
 }  // namespace flyx::cuda::paged

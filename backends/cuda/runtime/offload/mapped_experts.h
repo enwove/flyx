@@ -202,7 +202,27 @@ public:
   // The widest hybrid layer's inputs and gate|up columns (a sequence's mailbox takes them).
   int hybrid_K() const { return hybrid_K_; }
   int hybrid_N() const { return hybrid_N_; }
-  // Authoritative read-only per-layer observation helpers (ABI 90): read strictly from bound per-layer pages.
+  // Paged Class 4 migration hooks: copy expert_group slices out of ExpertAddressSpace planes and
+  // release the old WeightPages / DevicePieces and prefill staging ring.
+  struct PagedGroupLayout {
+    ExpertMat gu_template, dn_template;
+    size_t gu_data_stride = 0, gu_scales_stride = 0;
+    size_t dn_data_stride = 0, dn_scales_stride = 0;
+    size_t gu_data_off = 0, gu_scales_off = 0, gu_rs_off = 0;
+    size_t dn_data_off = 0, dn_scales_off = 0, dn_rs_off = 0;
+    size_t group_bytes = 0;
+    bool has_rs = false;
+    bool gather_r1 = false;
+    bool gather_multi = false;
+  };
+  PagedGroupLayout describe_paged_group(const MappedExpertPair& pair, int group_experts) const;
+  void copy_group_to_host(const MappedExpertPair& pair, const PagedGroupLayout& layout, int first_expert, int count,
+                          uint8_t* dst, size_t dst_bytes, cudaStream_t stream) const;
+  // Release all WeightPages / DevicePieces backing the planes of `pair` (and clear its PromptPlane views).
+  void release_layer_planes(flyx_bmodel* model, const MappedExpertPair& pair);
+  // Release the fixed prefill staging ring (`prefill_backing_` + `prefill_ring_`).
+  void release_prefill_ring(flyx_bmodel* model);
+  bool paged_released() const { return paged_released_; }
   int layer_resident_experts(const MappedExpertPair& layer) const;
   int layer_device_page_bytes(const MappedExpertPair& layer, int count, uint64_t* out, uint64_t* unbacked) const;
   int layer_prefill_copy_bytes(const MappedExpertPair& layer, int count, int32_t* min_rows, uint64_t bytes[3]) const;
@@ -363,6 +383,7 @@ private:
   uint64_t request_host_bytes_ = 0, request_cpu_routes_ = 0, request_host_routes_ = 0;
   double redistribute_seconds_ = 0;               // switch_counts
   uint64_t redistributed_ = 0;
+  bool paged_released_ = false;
   std::atomic<bool> failed_{false};
   bool pending_ = false, verbose_ = false;
   double observed_rows_ = 0;  // decaying decode rows observed (nonzero: the warm placement has served some)

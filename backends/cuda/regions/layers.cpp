@@ -5,6 +5,7 @@
 #include <bit>
 
 #include "backends/cuda/kernels/attention_prefill.h"
+#include "backends/cuda/kernels/expert_groups.h"
 #include "backends/cuda/runtime/offload/cold_work_executor.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
@@ -3251,9 +3252,120 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   probe_stage(ps, "moe_gpu", st);
   if (ps.probe_routes)
     CK(cudaMemcpyAsync(rv.b.moe_idx, ps.probe_routes, size_t(R) * K * sizeof(int), cudaMemcpyDeviceToDevice, st));
-  // The unified cold-path entry point (cold_work_executor.h): every cold-expert execution (decode and prefill:
-  // mapped, cpu, hybrid) flows through ColdWorkExecutor::dispatch and refuses unsupported mechanics explicitly.
-  auto run_gpu_moe = [&](const ColdWorkPlan& plan) {
+  if (!f.paged_groups.empty()) {
+    // Paged Class 4 (expert_group) execution path: sole path for paged MoE layers (no MappedExpertPair / prefill_ring_).
+    const bool use_grouped_dp4a =
+        !f.separate_gate_up && !f.act.bias && !f.down_b && !f.lora && f.paged_group_bases_dev &&
+        f.paged_group_experts > 0 && moe_grouped_dp4a_takes(f.gate_up, R, K, H, msc, L) &&
+        moe_grouped_dp4a_takes(f.down, R, K, I, msc, L);
+    if (use_grouped_dp4a) {
+      const ExpertGroupTable gt_gu{f.paged_group_bases_dev, f.paged_gu_data_off, f.paged_gu_scales_off,
+                                   f.paged_gu_rs_off,       f.paged_group_experts, int(f.paged_has_rs)};
+      const ExpertGroupTable gt_dn{f.paged_group_bases_dev, f.paged_dn_data_off, f.paged_dn_scales_off,
+                                   f.paged_dn_rs_off,       f.paged_group_experts, int(f.paged_has_rs)};
+      const bool pre_q8 = staged_ok && ps.round && x_staged_moe_q8 &&
+                          (!moe_q8_mins(f.gate_up) || x_staged_moe_mins) && moe_round_q8(f.gate_up, R, K, H, msc, L);
+      const bool q8_in = round_q8 || pre_q8;
+      const int M = R * K;
+      const bool gather_ok = ps.round && !ps.probe_routes && R >= 1 && R <= rv.b.gather_rows && !f.paged_all_resident &&
+                             f.paged_resident_dev && f.paged_group_hosts_dev && rv.b.gather_slot && rv.b.gathered &&
+                             s->m->opt.expert_overlap && s->gather_side.st && st == s->st && M <= E &&
+                             M <= kGatherPlanPairs && (R > 1 ? f.paged_gather_multi : f.paged_gather_r1);
+      if (gather_ok) {
+        gather_plan(rv.b.moe_idx, M, f.paged_resident_dev, E, M, rv.b.gather_ids, rv.b.gather_slot, st);
+        auto make_copies = [&](const ExpertMat& tmpl, size_t data_off, size_t scales_off, size_t rs_off,
+                               size_t data_stride, size_t scales_stride, GroupedGatherPlanes* out) {
+          GroupedGatherPlanes& pl = *out;
+          pl = {};
+          pl.group_experts = f.paged_group_experts;
+          uint8_t* buf = rv.b.gathered;
+          const size_t scale_at = checkpoint_align(size_mul(data_stride, size_t(M)));
+          const size_t gains_at = scale_at + checkpoint_align(size_mul(scales_stride, size_t(M)));
+          auto add_plane = [&](auto& ptr, size_t g_off, size_t stride, size_t dst_off) {
+            if (!ptr || !stride) return;
+            const int blocks = int(std::min<size_t>(128, (stride + 2047) / 2048));
+            pl.plane[pl.count++] = {f.paged_group_hosts_dev, g_off, buf + dst_off, stride, blocks};
+            pl.blocks += blocks;
+            ptr = reinterpret_cast<std::remove_reference_t<decltype(ptr)>>(buf + dst_off);
+          };
+          ExpertMat c = tmpl;
+          c.n_experts = M;
+          if (c.blk.data) c.blk.rows = M * c.N;
+          add_plane(c.w, data_off, data_stride, 0);
+          add_plane(c.q, data_off, data_stride, 0);
+          add_plane(c.blk.data, data_off, data_stride, 0);
+          add_plane(c.s, scales_off, scales_stride, scale_at);
+          add_plane(c.blk.scales, scales_off, scales_stride, scale_at);
+          if (f.paged_has_rs) add_plane(c.rs, rs_off, sizeof(float), gains_at);
+          return c;
+        };
+        GroupedGatherPlanes gate_planes, down_planes;
+        const ExpertMat gate_copies = make_copies(f.gate_up, f.paged_gu_data_off, f.paged_gu_scales_off,
+                                                  f.paged_gu_rs_off, f.paged_gu_data_stride, f.paged_gu_scales_stride,
+                                                  &gate_planes);
+        const ExpertMat down_copies = make_copies(f.down, f.paged_dn_data_off, f.paged_dn_scales_off, f.paged_dn_rs_off,
+                                                  f.paged_dn_data_stride, f.paged_dn_scales_stride, &down_planes);
+        const SideStream& gs = s->gather_side;
+        auto copy_beside = [&](const GroupedGatherPlanes& planes, cudaEvent_t copied) {
+          CK(cudaEventRecord(gs.fork, st));
+          CK(cudaStreamWaitEvent(gs.st, gs.fork, 0));
+          gather_copy_grouped(planes, rv.b.moe_idx, rv.b.gather_slot, M, gs.st);
+          CK(cudaEventRecord(copied, gs.st));
+        };
+        const int* ids = rv.b.gather_ids;
+        MoeStaged gu_staged = q8_in ? (moe_q8_mins(f.gate_up) ? MoeStaged::q8_mins : MoeStaged::q8) : MoeStaged::none;
+        MoeStaged dn_staged = MoeStaged::none;
+        copy_beside(gate_planes, s->gather_gate);
+        moe_bank_gate_up_grouped(moe_in, H, f.gate_up, gt_gu, ids, R, K, I, H, f.act, fused,
+                                 fused ? rv.b.moe_act : rv.b.moe_gu, fused ? I : 2 * I, msc, L, q8_in, nullptr,
+                                 BankRange{0, E, &gu_staged});
+        CK(cudaStreamWaitEvent(st, s->gather_gate, 0));
+        moe_bank_gate_up(moe_in, H, gate_copies, ids, R, K, I, H, f.act, fused, fused ? rv.b.moe_act : rv.b.moe_gu,
+                         fused ? I : 2 * I, msc, L, /*q8_ready=*/true, nullptr, BankRange{E, M, &gu_staged});
+        copy_beside(down_planes, gs.join);
+        if (!fused)
+          moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, ids, rv.b.moe_act, I, M, st, moe_situ_exact(L, R, f.gate_up));
+        moe_bank_down_grouped(rv.b.moe_act, I, f.down, gt_dn, ids, rv.b.moe_w, R, K, H, I, down_out, H, false, msc, L,
+                              nullptr, 0, {BankRange{0, E, &dn_staged}, true}, false);
+        CK(cudaStreamWaitEvent(st, gs.join, 0));
+        moe_bank_down(rv.b.moe_act, I, down_copies, ids, rv.b.moe_w, R, K, H, I, down_out, H, false, msc, L, nullptr, 0,
+                      {BankRange{E, M, &dn_staged}, true}, nullptr, /*q8_ready=*/true);
+        moe_sum_slots(msc->down_buf, rv.b.moe_w, R, K, H, down_out, moe_sum_adds(f), st);
+      } else {
+        const int grouped = moe_bank_gate_up_grouped(moe_in, H, f.gate_up, gt_gu, rv.b.moe_idx, R, K, I, H, f.act,
+                                                     fused, fused ? rv.b.moe_act : rv.b.moe_gu, fused ? I : 2 * I, msc,
+                                                     L, q8_in, nullptr, BankRange{});
+        if (!fused)
+          moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, rv.b.moe_idx, rv.b.moe_act, I, R * K, st,
+                       moe_situ_exact(L, R, f.gate_up));
+        moe_bank_down_grouped(rv.b.moe_act, I, f.down, gt_dn, rv.b.moe_idx, rv.b.moe_w, R, K, H, I, down_out, H,
+                              moe_sum_adds(f), msc, L, nullptr, grouped, {BankRange{}, false}, false);
+      }
+    } else {
+      // Prefill (R > FLYX_MAX_ROWS) or non-dp4a fallback: loop over all paged expert_group objects,
+      // quantizing inputs once via shared MoeStaged and running one final weighted reduction.
+      MoeStaged gu_staged = MoeStaged::none;
+      MoeStaged dn_staged = MoeStaged::none;
+      for (const auto& g : f.paged_groups) {
+        const BankRange bank{g.first_expert, g.count, &gu_staged};
+        moe_bank_gate_up(moe_in, H, g.gate_up, rv.b.moe_idx, R, K, I, H, f.act, fused,
+                         fused ? rv.b.moe_act : rv.b.moe_gu, fused ? I : 2 * I, msc, L, /*q8_ready=*/false, nullptr,
+                         bank);
+      }
+      if (!fused)
+        moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, rv.b.moe_idx, rv.b.moe_act, I, R * K, st,
+                     moe_situ_exact(L, R, f.gate_up));
+      for (const auto& g : f.paged_groups) {
+        const BankRange bank{g.first_expert, g.count, &dn_staged};
+        moe_bank_down(rv.b.moe_act, I, g.down, rv.b.moe_idx, rv.b.moe_w, R, K, H, I, down_out, H, /*accumulate=*/false,
+                      msc, L, nullptr, 0, {bank, /*defer_reduce=*/true});
+      }
+      moe_sum_slots(msc->down_buf, rv.b.moe_w, R, K, H, down_out, moe_sum_adds(f), st, /*fast=*/true, msc->down16);
+    }
+  } else {
+    // The unified cold-path entry point (cold_work_executor.h): every cold-expert execution (decode and prefill:
+    // mapped, cpu, hybrid) flows through ColdWorkExecutor::dispatch and refuses unsupported mechanics explicitly.
+    auto run_gpu_moe = [&](const ColdWorkPlan& plan) {
     if (f.mapped) f.mapped->owner->read_in_place(*f.mapped);
     // Biases are indexed by experts, which the gathered copies' ids are not: such a layer reads its mapped pages
     const bool gather = !ps.probe_routes && ps.round && R >= 1 && R <= rv.b.gather_rows && f.mapped &&
@@ -3434,6 +3546,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   } else {
     run_gpu_moe(cold_plan);
   }
+  }  // end !f.paged_groups.empty()
   if (f.post_conv) {
     if (fused_boundary && ps.round && R <= FLYX_MAX_ROWS && ps.res && rv.b.post_out && H <= 5120) {
       ps.res->pending = PendingPostConv{rv.b.post_raw, f.post_conv, f.sconv, f.sconv_offset, f.conv, false};

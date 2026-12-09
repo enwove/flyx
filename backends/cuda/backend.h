@@ -1015,6 +1015,10 @@ class PagedRuntime;
 struct PagedRuntimeDeleter {
   void operator()(PagedRuntime* p) const noexcept;
 };
+struct PagedWeightsState;
+struct PagedWeightsDeleter {
+  void operator()(PagedWeightsState* p) const noexcept;
+};
 }  // namespace paged
 }  // namespace flyx::cuda
 
@@ -1067,6 +1071,7 @@ struct flyx_bmodel : ModelAllocations {
   explicit flyx_bmodel(flyx::cuda::BackendOptions options = {}) : opt(std::move(options)) {}
   flyx::cuda::DdrEnvelope ddr;
   std::unique_ptr<flyx::cuda::OffloadRuntime> offload;
+  std::unique_ptr<flyx::cuda::paged::PagedWeightsState, flyx::cuda::paged::PagedWeightsDeleter> paged_weights;
   std::unique_ptr<flyx::cuda::paged::PagedRuntime, flyx::cuda::paged::PagedRuntimeDeleter> paged;
   bool allows_graphs() const { return opt.graphs && (!offload || offload->allows_graphs()); }
   size_t vision_dev_bytes = 0, vision_host_bytes = 0, vision_disk_bytes = 0;

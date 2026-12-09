@@ -54,7 +54,9 @@ void WeightSwapTiming::report(size_t slots) const {
                submit_ms, fence_ms, host_ms, plan_ms);
 }
 
-WeightPages::~WeightPages() {
+WeightPages::~WeightPages() { clear(); }
+
+void WeightPages::clear() noexcept {
   audit::dynamic_drop(this);
   if (!object_) return;
   const auto& api = driver();
@@ -71,6 +73,25 @@ WeightPages::~WeightPages() {
   }
   if (host_) api.free_va(host_, bytes_);
   api.free_va(object_, bytes_);
+  chunks_.clear();
+  object_ = 0;
+  host_ = 0;
+  bytes_ = 0;
+  cpu_access_ = false;
+}
+
+void WeightPages::copy_range_to(size_t src_off, void* dest, size_t len, cudaStream_t stream) const {
+  if (!len) return;
+  auto* out = static_cast<uint8_t*>(dest);
+  for (size_t i = 0; i < chunks_.size(); ++i) {
+    const auto& chunk = chunks_[i];
+    if (chunk.offset + chunk.bytes <= src_off) continue;
+    if (chunk.offset >= src_off + len) break;
+    const size_t lo = std::max(src_off, chunk.offset);
+    const size_t hi = std::min(src_off + len, chunk.offset + chunk.bytes);
+    const uint8_t* src = (chunk.resident() ? data() : host_data()) + lo;
+    CK(cudaMemcpyAsync(out + (lo - src_off), src, hi - lo, cudaMemcpyDefault, stream));
+  }
 }
 
 void WeightPages::bind(std::span<const Placement> placement, bool map_host_for_upload) {

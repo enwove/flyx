@@ -7,6 +7,7 @@
 #include "backends/cuda/runtime/offload/layer_ring.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "backends/cuda/runtime/offload/split_round.h"
+#include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/runtime/paged/pass_hooks.h"
 #include "ops/vision/ref.h"
 
@@ -727,7 +728,9 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
     const bool next_is_run = i + 1 < end && ps.p->nodes[i + 1].kind == FLYX_NODE_RUN &&
                              ps.p->block[i + 1] != nullptr && !skipped(i + 1);
     const bool next_streamed =
-        next_is_run && s->m->offload && s->m->offload->wraps_node(size_t(ps.p->nodes[i + 1].block));
+        next_is_run &&
+        ((s->m->offload && s->m->offload->wraps_node(size_t(ps.p->nodes[i + 1].block))) ||
+         (paged::has_paged_weights(s->m) && !paged::is_paged_block_dense_resident(s->m, ps.p->nodes[i + 1].block)));
     cur.next_block = next_is_run ? ps.p->block[i + 1] : nullptr;
     cur.next_fused = next_is_run && ps.p->impl[i + 1] != &kGeneric;
     cur.next_moe = (next_is_run && !next_streamed && std::holds_alternative<MoeBlock>(*ps.p->block[i + 1]))
@@ -772,7 +775,10 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
     } else {
       ps.p->impl[i]->fn(cur, nd, blk);
     }
-    if (opened_step) paged_pass.end_step();
+    if (opened_step) {
+      flush_pending_post_conv(cur, false);
+      paged_pass.end_step();
+    }
     if (prof) CK(cudaEventRecord(s->prof_ev[i - begin + 1], s->st));
   }
   if (res_state.ple_prefetched) ple_prefetch_discard(cur);
@@ -804,7 +810,7 @@ class ExpertNodeHold {
  public:
   ExpertNodeHold(const Pass& first, const flyx_node& n, const Block* b) {
     const auto* f = n.kind == FLYX_NODE_RUN && b ? std::get_if<MoeBlock>(b) : nullptr;
-    if (!f || first.round) return;
+    if (!f || first.round || !f->paged_groups.empty()) return;
     const auto* offload = first.s->m->offload.get();
     const ColdWorkPlan cold_plan =
         offload ? offload->cold_executor().plan_work(ColdWorkItem{CpuWorkKind::cold_expert, f, first.rows, true})
@@ -965,6 +971,7 @@ void forward_layer_major(const Pass& ps) {
                              moe_next->n_experts, &cur);
           if (audit::on()) audit::step("moe", nd_moe.block, cur.rows);
           ps.p->impl[i + 1]->fn(cur, nd_moe, blk_moe);
+          flush_pending_post_conv(cur, false);
           paged_pass.end_step();
         }
       };
@@ -1036,7 +1043,10 @@ void forward_layer_major(const Pass& ps) {
           if (const char* kind = audit_step_kind(nd, blk)) audit::step(kind, nd.block, cur.rows);
         ps.p->impl[i]->fn(cur, nd, blk);
         if (flushed_kv >= 0) s->flush_page_layer(flushed_kv, s->position, cur.rows);
-        if (close_step) paged_pass.end_step();
+        if (close_step) {
+          flush_pending_post_conv(cur, false);
+          paged_pass.end_step();
+        }
       }
     };
     if (s->m->offload && nd.kind == FLYX_NODE_RUN && s->m->offload->wraps_node(size_t(nd.block))) {

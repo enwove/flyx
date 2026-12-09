@@ -2,6 +2,7 @@
 #include "backends/cuda/runtime/paged/pass_hooks.h"
 
 #include "backends/cuda/regions/layers.h"
+#include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/runtime/paged/vmm.h"
 
 #include <algorithm>
@@ -53,7 +54,9 @@ PagedPassScope::PagedPassScope(flyx_bmodel* m, cudaStream_t st, int pass_rows, i
     const bool plan_matches =
         m_->paged->has_plan() && !m_->paged->lists().steps.empty() && m_->paged->plan_rows() == pass_rows &&
         ((layer_major && m_->paged->plan_order() == 1 && m_->paged->plan_sub_rows() == sub_rows) ||
-         (!layer_major && m_->paged->plan_order() == 0));
+         (layer_major && sub_rows >= pass_rows && m_->paged->plan_order() == 0) ||
+         (!layer_major && (m_->paged->plan_order() == 0 ||
+                           (m_->paged->plan_order() == 1 && m_->paged->plan_sub_rows() >= pass_rows))));
     if (plan_matches && !m_->paged->executor().in_pass()) {
       build_active_lists();
       m_->paged->executor().start_pass(active_lists_, st_, /*time_events=*/m_->verbose != 0);
@@ -71,7 +74,7 @@ PagedPassScope::~PagedPassScope() {
       } else {
         m_->paged->executor().finish_pass();
       }
-      if (release_on_exit_ && m_->paged->device_pool().lent_bytes() == 0) {
+      if (release_on_exit_ && !has_paged_weights(m_) && m_->paged->device_pool().lent_bytes() == 0) {
         m_->paged->device_pool().trim(0, &direct_vmm_);
       }
     } else {
@@ -138,6 +141,11 @@ uint8_t* PagedPassScope::begin_step(int kind, int visit, int slice, size_t min_w
       }
       refresh_ws_base(prev_mapped);
       return base_;
+    }
+    if (has_paged_weights(m_)) {
+      throw std::logic_error("PagedPassScope::begin_step: step mismatch at cursor=" + std::to_string(cursor_) +
+                             " (expected kind=" + std::to_string(kind) + " visit=" + std::to_string(visit) +
+                             " slice=" + std::to_string(slice) + ")");
     }
   }
   base_ = map_prefill_workspace(m_, min_ws_bytes, st_);

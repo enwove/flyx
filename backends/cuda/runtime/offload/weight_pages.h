@@ -74,6 +74,8 @@ class WeightPages {
   void exchange_slots(std::span<const Exchange> swaps, size_t bytes, cudaStream_t stream, WeightSwapTiming& timing);
   void map_host_on_read();
   void copy_to(uint8_t* dest, size_t bytes, cudaStream_t stream) const;
+  void copy_range_to(size_t src_off, void* dest, size_t len, cudaStream_t stream) const;
+  void clear() noexcept;
   void measure(cudaStream_t stream, WeightPageTiming* to_device, WeightPageTiming* to_host) const;
 
   static void move(std::span<const Change> changes, std::span<WeightPages* const> pool, cudaStream_t stream,

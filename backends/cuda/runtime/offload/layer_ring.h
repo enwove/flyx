@@ -113,6 +113,24 @@ struct LayerRing {
   void set_weight_layers(std::vector<WeightLayer> layers) { weight_layers_ = std::move(layers); }
   const std::vector<WeightLayer>& weight_layers() const { return weight_layers_; }
 
+  // Paged Class 3 migration hooks: extract packed dense/embed/head planes + fixups from LayerRing bands
+  // and immediately destroy the old bands and staging ring so paged objects are the sole backing.
+  struct PagedFixup {
+    size_t offset = 0;
+    std::function<void(uint8_t*)> set;
+  };
+  struct PagedImageCopy {
+    std::vector<PagedFixup> fixups;
+    size_t total_bytes = 0;
+    bool host_read = false;
+  };
+  // Measure packed image size + fixups across `blocks` (deduplicating shared band planes).
+  // `copy_dst` (if non-null) receives the packed bytes asynchronously on `stream`.
+  PagedImageCopy extract_blocks_for_paged(flyx_bmodel* m, std::span<const int> blocks, uint8_t* copy_dst,
+                                          size_t copy_cap, cudaStream_t stream) const;
+  // Release LayerRing's staging ring and every Band whose users have all been migrated to paged objects.
+  void release_paged_blocks(flyx_bmodel* m, std::span<const int> blocks);
+
  private:
   void describe(flyx_bmodel* m, int block, bool whole);
   void place_bands(flyx_bmodel* m);
