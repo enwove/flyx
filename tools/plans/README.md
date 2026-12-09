@@ -34,8 +34,12 @@ Fields:
   one sub-batch (omitted means `rows`: one sub-batch a visit); for `pass_by_pass` it is 0. One sub-batch a
   visit (`sub_rows >= rows`) runs the same steps as `pass_by_pass`, so the shape check treats the two
   spellings as the same shape.
-- `pull_ahead` (integer >= 1, default 1): how many steps ahead a pull is issued, copied into
-  `WalkPlan::pull_ahead`. 1 means the next step is pulled while this one computes — a ring of 2 visits.
+- `pull_ahead` (integer, default 1): how many steps ahead a pull is issued, copied into
+  `WalkPlan::pull_ahead`. `pull_ahead` > 1 is **refused** by the plan file loader: the walk supports it (a
+  deeper pull-ahead keeps the earlier pull live for the extra steps, and the walk's live bytes and peak
+  count it), but the executor's double buffer has two slots indexed by step parity and there is no event
+  ring yet, so a pull issued more than one step ahead would be waited on in the wrong slot. 1 means the
+  next step is pulled while this one computes, a ring of 2 visits.
   `ring_visits` (integer >= 2) is accepted as the same depth spelled the owner's way: pull_ahead =
   ring_visits − 1 ("keep x visits" is a ring of x). Both present must agree.
 - `default_keep` (or `default`): `resident`, `streamed`, `lent` or `host_read` for every object no rule
@@ -74,9 +78,16 @@ and refuses the load if it does not fit: peak live bytes against the device budg
 reserve floor), host-backed bytes (`WalkResult::host_bytes_needed`) against the backend's pinned capacity.
 A refusal names the peak step, what is live there (by kind and by placement), the need, the budget and the
 shortfall. At each prefill publish, the request's actual shape must be the plan's shape
-(`check_hand_plan_shape`); a mismatch is refused (logged, nothing published from the hand plan) rather than
-run on floor placement. No silent fallback: without `--resource-plan-file`, the engine uses `floor_plan()`
-exactly as before.
+(`check_hand_plan_shape`); a mismatch — like any refused publish (invalid walk, backend-rejected plan) —
+fails the request with that reason (review finding F-12: `publish_prefill_resource_plan` returns the
+refusal to `generation.cpp`, which fails the request instead of running on stale lists). No silent
+fallback: without `--resource-plan-file`, the engine uses `floor_plan()` exactly as before.
+
+Read-after-write pulls: a streamed run pulls only the part of its read union that was host-valid before
+the run started (ranges an earlier run pulled or wrote back, plus `[read_begin, first_write_begin)`), and
+allocates the rest at its first step with no H2D, because those bytes are produced on the device during
+the run. Growing KV and ShortConv state therefore never ask the host for rows that do not exist there yet
+(F-01 residue).
 
 ## The two plans here
 
@@ -104,16 +115,21 @@ sub-batch is a shape mismatch. `--resource-plan` is accepted as the same flag as
 Measured peaks on the current manifest (Inkling-2-Mini-NVFP4.gguf, walk with detail, context 33280, no
 speculation; `hand_plan_test` prints the same breakdown when `FLYX_HAND_PLAN_MODEL` names the file):
 
-- Ring-2 (one 32768-row batch): peak **12,369,274,624 bytes (11,796.3 MiB)** at step 30
+- Ring-2 (one 32768-row batch): peak **12,234,950,400 bytes (11,668.2 MiB)** at step 30
   (`visit 29 L17 pass 1`). Live there, by kind: workspace 7,917,797,376 bytes (7,551.0 MiB), row_result
-  3,019,898,880 (2,880.0 MiB), expert_group 1,146,619,904 (1,093.5 MiB), kv_exact 205,651,968 (196.1 MiB),
-  dense_weights 79,093,504 (75.4 MiB), recurrent_state 212,992 (0.2 MiB). By placement: streamed
-  3,400,174,976 bytes, prefetch 1,051,302,272, workspace 7,917,797,376, resident/lent 0; host-backed
-  objects 23,943,735,296 bytes. (Step 1 reported 12,372 MiB for this placement; the current manifest's
-  peak step no longer holds visit 30's output and pending row slices — 2 × 288.0 MiB — live as prefetch,
-  which is the whole 576.0 MiB difference.)
-- Sub-8192 floor (same pass in 8192-row sub-batches): peak **4,914,478,848 bytes (4,686.8 MiB)** at step 191
-  (`visit 46 L22 sub-batch 3`).
+  3,019,898,880 (2,880.0 MiB), expert_group 1,146,619,904 (1,093.5 MiB), dense_weights 79,093,504
+  (75.4 MiB), kv_exact 71,434,240 (68.1 MiB), recurrent_state 106,496 (0.1 MiB). By placement: streamed
+  3,400,174,976 bytes, prefetch 916,978,048, workspace 7,917,797,376, resident/lent 0; host-backed
+  objects 23,943,735,296 bytes. (Step 1 reported 12,372 MiB for this placement before the read-after-write
+  pull split and the peak step's row-slice change; see the walk commit.)
+- Sub-8192 floor (same pass in 8192-row sub-batches): peak **4,849,167,104 bytes (4,624.5 MiB)** at step 183
+  (`visit 44 L20 sub-batch 3`).
+
+Visit-0 KV at 32768 rows, before/after the read-after-write fix (embedding step's `pull_for_next`, and the
+visit step's lists): before, the step pulled `K/V visit 0 (L0)` 136,445,952 bytes and `ShortConv visit 0
+(L0)` 106,496 bytes, asking the host for rows produced during visit 0; after, it pulls only the
+2,228,224-byte KV prefix that precedes the run's first write, allocates the remaining 134,217,728 bytes of
+KV and the whole ShortConv object at the visit step, and writes the KV back 134,217,728 bytes after it.
 
 ## Tests
 

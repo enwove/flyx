@@ -97,7 +97,7 @@ void parse_rules_and_precedence() {
   const char* json = R"({
     "model": "inkling2",
     "shape": {"rows": 1000, "order": "layer_by_layer", "sub_rows": 250},
-    "pull_ahead": 2,
+    "pull_ahead": 1,
     "default_keep": "streamed",
     "rules": [
       {"kind": "expert_group", "layers": [0], "parts": [0], "keep": "resident"},
@@ -113,12 +113,12 @@ void parse_rules_and_precedence() {
   check(plan.model == "inkling2" && plan.shape.rows == 1000 && plan.shape.sub_rows == 250 &&
             plan.shape.order == ManifestOrder::layer_by_layer,
         "shape and model are parsed");
-  check(plan.pull_ahead == 2 && plan.default_keep == Keep::streamed && plan.rules.size() == 5,
+  check(plan.pull_ahead == 1 && plan.default_keep == Keep::streamed && plan.rules.size() == 5,
         "pull-ahead, default and rules are parsed");
 
   plan::WalkPlan wp;
   check(plan::build_hand_plan_walk(plan, m, &wp, &err), "the walk plan builds (" + err + ")");
-  check(wp.pull_ahead == 2, "the walk plan carries pull_ahead");
+  check(wp.pull_ahead == 1, "the walk plan carries pull_ahead");
   check(wp.keep[size_t(dense0)] == Keep::host_read,
         "later rule wins for keep: dense layer 0 host_read over the earlier resident");
   check(!wp.hold_between_uses.empty() && wp.hold_between_uses[size_t(dense0)] == 1,
@@ -133,10 +133,15 @@ void parse_rules_and_precedence() {
   check(wp.keep[size_t(rows0)] == Keep::streamed, "row results keep the default");
   check(wp.keep[size_t(staging)] == Keep::lent, "workspace alias: staging objects lent");
 
-  // ring_visits is the owner's spelling of the same depth: ring of x visits is pull_ahead x - 1.
-  check(plan::parse_hand_plan_json(R"({"shape": {"rows": 8}, "ring_visits": 3})", &plan, &err) &&
-            plan.pull_ahead == 2,
-        "ring_visits 3 is pull_ahead 2");
+  // ring_visits is the owner's spelling of the same depth: ring of x visits is pull_ahead x - 1.  Depths
+  // beyond a ring of 2 are refused by the plan file until the executor has an event ring (the walk itself
+  // still supports them; resource_walk_test prices pull_ahead 2 there).
+  check(!plan::parse_hand_plan_json(R"({"shape": {"rows": 8}, "ring_visits": 3})", &plan, &err) &&
+            contains(err, "double buffer"),
+        "ring_visits 3 (pull_ahead 2) is refused: the executor double buffer has no event ring yet: " + err);
+  check(!plan::parse_hand_plan_json(R"({"shape": {"rows": 8}, "pull_ahead": 2})", &plan, &err) &&
+            contains(err, "double buffer") && contains(err, "event ring"),
+        "pull_ahead 2 is refused by the plan file with the event-ring reason: " + err);
   check(plan::parse_hand_plan_json(R"({"shape": {"rows": 8}, "ring_visits": 2, "pull_ahead": 1})", &plan, &err) &&
             plan.pull_ahead == 1,
         "ring_visits 2 with pull_ahead 1 agree (a ring of 2)");

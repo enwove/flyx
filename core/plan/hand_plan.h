@@ -44,7 +44,9 @@ struct HandPlan {
   std::string name;   // the file's "name", if any (informational)
   std::string model;  // the file's "model", if any (informational: core/plan knows no model names)
   HandPlanShape shape;
-  int pull_ahead = 1;  // steps ahead a pull is issued; 1 is a ring of 2 visits (the owner's "keep x visits" is x - 1)
+  int pull_ahead = 1;  // steps ahead a pull is issued; 1 is a ring of 2 visits (the owner's "keep x visits" is x - 1);
+                       // the plan file refuses > 1 until the executor has an event ring (its double buffer is
+                       // indexed by step parity) — the walk itself supports more
   Keep default_keep = Keep::streamed;
   std::vector<HandPlanRule> rules;
 };

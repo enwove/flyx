@@ -479,7 +479,12 @@ class Engine {
   // ABI 100: publish the model's resource object table at load and step lists before each prefill pass.
   // Returns false with *err if a user-supplied --resource-plan-file fails parsing, manifest validation, or fit check.
   bool publish_load_resource_manifest(std::string* err = nullptr);
-  void publish_prefill_resource_plan(const Session& s, int rows, const plan::OffloadPlan* planned);
+  // Publishes one prefill pass's step lists.  Fatal (F-12): false with *err when the hand plan is refused for
+  // this shape, the walk is invalid, or set_resource_plan rejects it — the caller must fail the request with
+  // that reason rather than run on stale lists.  True when nothing was published because no backend hook or
+  // manifest applies (the pass runs as it always did).
+  bool publish_prefill_resource_plan(const Session& s, int rows, const plan::OffloadPlan* planned,
+                                     std::string* err = nullptr);
   // Admit a prepared request, optionally taking a borrow. No result means the caller should retry admission.
   std::optional<int> open_request(Session& s, int from, int to, bool wait, bool* borrowed, std::string* note);
   // Captures submission-time pass identity/epoch before prefill runs and
