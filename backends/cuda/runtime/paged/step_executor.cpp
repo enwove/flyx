@@ -482,13 +482,6 @@ void StepExecutor::reclaim_completed_pulls() {
       CK(q);
     }
   }
-<<<<<<< HEAD
-  pending_pull_clears_[slot].clear();
-  stage_allocs_.erase(std::remove_if(stage_allocs_.begin(), stage_allocs_.end(),
-                                     [slot](const StageAlloc& a) { return a.pull_slot == int(slot); }),
-                      stage_allocs_.end());
-=======
->>>>>>> pmzzs/pageable-tier
 }
 
 void StepExecutor::commit_all_pull_clears() {

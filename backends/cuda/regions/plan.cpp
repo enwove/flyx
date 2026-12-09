@@ -737,7 +737,6 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
           opened_step = true;
         } else {
           paged_pass.map_workspace_only(need_ws);
-          if (paged_pass.rows_active()) cur.v.b.x = cur.res->x_cur;
         }
         paged_pass.bind_op(s->m, op_r, ps.enclosing_rows, kind, is_global, has_loop, moe_e, &cur);
       } else {

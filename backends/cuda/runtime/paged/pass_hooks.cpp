@@ -97,7 +97,6 @@ PagedPassScope::PagedPassScope(flyx_bmodel* m, cudaStream_t st, int pass_rows, i
   }
 }
 
-}
 PagedPassScope::~PagedPassScope() {
   if (!active_ || !m_) return;
   try {
