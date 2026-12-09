@@ -1672,7 +1672,6 @@ void drain_tail_preload_locked(flyx_bmodel* m) {
   }
   st.tail_schedule.clear();
   st.tail_cursor = 0;
-  st.tail_pinned_tids.clear();
   if (err) std::rethrow_exception(err);
   for (const auto& [tid, bytes] : completed) {
     st.resident_populated[tid] = bytes;

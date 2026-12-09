@@ -324,11 +324,11 @@ void test_nonzero_offsets_slices_and_partial_writeback() {
   // After step 1: slice 0 is unbound (2g live), slice 1 STILL bound!
   EXPECT(table.stream_arena_live_bytes() == 2 * g);
 
-  // Step 2: slice 1 data MUST still be intact in the arena! Pulling slice 0 commits step 1's write-back first.
+  // Step 2: slice 1 data MUST still be intact in the arena! Pulling slice 0 orders FIFO after step 1's D2H on
+  // copy_stream_ without stalling the host thread (slice 1 has not been written back yet: F-05).
   exec.begin_step(2);
-  EXPECT(table.get(rows).host_range_valid(0, 2 * g));
   EXPECT(!table.get(rows).host_range_valid(2 * g, 2 * g));
-  EXPECT(!table.get(rows).host_range_valid(0, 4 * g));  // partial WB must NOT claim full object valid (F-05)!
+  EXPECT(!table.get(rows).host_range_valid(0, 4 * g));
   uint32_t s1_word = 0;
   CK(cudaMemcpyAsync(&s1_word, table.current_device_ptr(rows, 2 * g, 2 * g), sizeof(uint32_t), cudaMemcpyDeviceToHost,
                      compute));
@@ -348,6 +348,9 @@ void test_nonzero_offsets_slices_and_partial_writeback() {
   EXPECT(s0_tail == 0xAAA00000u + uint32_t((2 * g) / 4 - 1));
   exec.end_step(3);
   exec.finish_pass();
+  EXPECT(table.get(rows).host_range_valid(0, 2 * g));
+  EXPECT(table.get(rows).host_range_valid(2 * g, 2 * g));
+  EXPECT(table.get(rows).host_range_valid(0, 4 * g));
   EXPECT(exec.stats().vmm.map_calls == 0 && exec.stats().vmm.unmap_calls == 0);
 
   // Partial write-back + oversize pull MUST throw (F-05).

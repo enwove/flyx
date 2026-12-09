@@ -330,34 +330,46 @@ bool StepExecutor::try_alloc_stage_space(size_t aligned_len, size_t batch_rem_by
   if (stage_live_.empty()) {
     stage_head_ = 0;
     stage_tail_ = 0;
+    *out_off = 0;
+    stage_tail_ = aligned_len;
+    return true;
   }
-  if (stage_tail_ >= stage_head_) {
+  // Ring is 100% full when live entries exist and tail has caught back up to head.
+  if (stage_tail_ == stage_head_) return false;
+  size_t cand = 0;
+  size_t next_tail = 0;
+  bool ok = false;
+  if (stage_tail_ > stage_head_) {
     // Keep consecutive pieces of the same batch back-to-back in stage_buf_ when pre-wrapping the whole batch
     // fits at [0, stage_head_), preserving H2D CoalescedCopy across staged expert groups.
     if (batch_rem_bytes > aligned_len && stage_buf_bytes_ - stage_tail_ < batch_rem_bytes &&
         stage_head_ >= batch_rem_bytes) {
-      *out_off = 0;
-      stage_tail_ = aligned_len;
-      return true;
+      cand = 0;
+      next_tail = aligned_len;
+      ok = true;
+    } else if (stage_buf_bytes_ - stage_tail_ >= aligned_len) {
+      cand = stage_tail_;
+      next_tail = stage_tail_ + aligned_len;
+      ok = true;
+    } else if (stage_head_ >= aligned_len) {
+      cand = 0;
+      next_tail = aligned_len;
+      ok = true;
     }
-    if (stage_buf_bytes_ - stage_tail_ >= aligned_len) {
-      *out_off = stage_tail_;
-      stage_tail_ += aligned_len;
-      return true;
-    }
-    if (stage_head_ >= aligned_len) {
-      *out_off = 0;
-      stage_tail_ = aligned_len;
-      return true;
-    }
-    return false;
+  } else if (stage_head_ - stage_tail_ >= aligned_len) {
+    cand = stage_tail_;
+    next_tail = stage_tail_ + aligned_len;
+    ok = true;
   }
-  if (stage_head_ - stage_tail_ >= aligned_len) {
-    *out_off = stage_tail_;
-    stage_tail_ += aligned_len;
-    return true;
+  if (!ok) return false;
+  // Defensive ring invariant: never hand out a range overlapping any live staged slot.
+  const size_t cand_end = cand + aligned_len;
+  for (const auto& e : stage_live_) {
+    if (cand < e.off + e.len && e.off < cand_end) return false;
   }
-  return false;
+  *out_off = cand;
+  stage_tail_ = next_tail;
+  return true;
 }
 
 size_t StepExecutor::alloc_stage_space(size_t aligned_len, size_t batch_rem_bytes) {
