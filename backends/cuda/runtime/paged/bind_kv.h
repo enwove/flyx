@@ -5,10 +5,13 @@
 // and copy these ranges, and this binding only names where the kernels' pointers live.
 #pragma once
 
+#include <cuda_runtime.h>
+
 #include <cstddef>
 #include <cstdint>
 
 struct flyx_bmodel;
+struct flyx_seq;
 
 namespace flyx::cuda::paged {
 
@@ -30,6 +33,12 @@ PagedKvPlanes paged_kv_planes(const flyx_bmodel* m, int visit, int64_t positions
 // The visit's ShortConv window VA (win_bytes the backend's win allocation takes), or nullptr when the
 // visit is not covered. Throws on a size disagreement, as above.
 uint8_t* paged_recurrent_win(const flyx_bmodel* m, int visit, size_t win_bytes);
+
+// Map (and hold) the ranges a bound sequence's caches touch, for a pass that runs without a matching
+// published plan (load calibration's scratch sequence: its prefill passes and rounds run directly on
+// the fixed VAs). Ranges grow to the sequence's cache sizes and stay held until the next load_plan
+// releases them; a recurrent window is zeroed when first mapped. Returns true when any range is held.
+bool ensure_direct_kv_mapped(const flyx_bmodel* m, const flyx_seq* s, cudaStream_t stream);
 
 // Called after every load_plan (class_bindings.h). A decode plan (phase 1) pins the visit K/V planes
 // and ShortConv windows resident whole; this fills the pinned ranges from the host ranges the prefill

@@ -79,6 +79,78 @@ uint8_t* paged_recurrent_win(const flyx_bmodel* m, int visit, size_t win_bytes) 
   return rec.device_ptr();
 }
 
+size_t PagedRuntime::ensure_direct_range(int tid, size_t bytes, cudaStream_t stream, bool zero) {
+  size_t& held = direct_held_end_[tid];
+  if (bytes <= held) return held;
+  const ObjectRecord& rec = table_.get(tid);
+  if (bytes > rec.va_bytes)
+    throw std::out_of_range("paged K/V binding: direct range for '" + rec.name + "' exceeds its VA");
+  const StepPiece piece{tid, 0, bytes - held, held};
+  table_.acquire_device_range(tid, piece.offset, piece.bytes);
+  direct_holds_.push_back(piece);
+  const size_t was = held;
+  held = bytes;
+  if (zero && was == 0 && stream)
+    CK(cudaMemsetAsync(rec.device_ptr(), 0, bytes, stream));
+  return held;
+}
+
+void PagedRuntime::release_direct_kv_holds() {
+  if (direct_holds_.empty()) return;
+  executor_.drain();
+  for (auto it = direct_holds_.rbegin(); it != direct_holds_.rend(); ++it) {
+    try {
+      table_.release_device_range(it->object, it->offset, it->bytes, nullptr);
+    } catch (...) {
+    }
+  }
+  direct_holds_.clear();
+  direct_held_end_.clear();
+}
+
+namespace {
+
+// The table id whose fixed VA is `ptr`, or -1 (an old-allocation pointer matches nothing).
+int find_by_va(const ObjectTable& table, const void* ptr) {
+  if (!ptr) return -1;
+  for (size_t i = 0; i < table.size(); ++i)
+    if (table.get(int(i)).device_ptr() == ptr) return int(i);
+  return -1;
+}
+
+}  // namespace
+
+bool ensure_direct_kv_mapped(const flyx_bmodel* m, const flyx_seq* s, cudaStream_t stream) {
+  if (!m || !m->paged || !s) return false;
+  PagedRuntime& rt = *m->paged;
+  const ObjectTable& table = rt.objects();
+  bool any = false;
+  for (const KvBuf& kb : s->kv) {
+    const int64_t positions = kb.ring > 0 ? kb.ring : s->cap;
+    if (positions <= 0 || kb.row == 0) continue;
+    const size_t plane_need = size_t(positions) * kb.row;
+    const size_t scale_need = size_t(positions) * size_t(kb.nkv) * sizeof(float);
+    const struct {
+      const void* ptr;
+      size_t need;
+    } planes[] = {{kb.k, plane_need}, {kb.v, plane_need}, {kb.ks, scale_need}, {kb.vs, scale_need}};
+    for (const auto& plane : planes) {
+      const int tid = find_by_va(table, plane.ptr);
+      if (tid < 0 || plane.need == 0) continue;
+      rt.ensure_direct_range(tid, plane.need, stream, /*zero=*/false);
+      any = true;
+    }
+  }
+  for (const ShortConvBuf& sc : s->sconv) {
+    if (!sc.paged || !sc.win) continue;
+    const int tid = find_by_va(table, sc.win);
+    if (tid < 0) continue;
+    rt.ensure_direct_range(tid, size_t(FLYX_ROUND_SLOTS) * sc.w_stride * sizeof(float), stream, /*zero=*/true);
+    any = true;
+  }
+  return any;
+}
+
 void bind_paged_kv(const flyx_bmodel* m) {
   if (!m || !m->paged) return;
   PagedRuntime& rt = *m->paged;

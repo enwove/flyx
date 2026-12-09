@@ -2,6 +2,7 @@
 #include "backends/cuda/runtime/paged/pass_hooks.h"
 
 #include "backends/cuda/regions/layers.h"
+#include "backends/cuda/runtime/paged/bind_kv.h"
 #include "backends/cuda/runtime/paged/vmm.h"
 
 #include <algorithm>
@@ -45,7 +46,7 @@ void PagedPassScope::build_active_lists() {
 }
 
 PagedPassScope::PagedPassScope(flyx_bmodel* m, cudaStream_t st, int pass_rows, int sub_rows, bool layer_major,
-                               bool active, bool release_on_exit)
+                               bool active, bool release_on_exit, const flyx_seq* seq)
     : m_(m), st_(st), active_(active), release_on_exit_(release_on_exit) {
   if (!active_ || !m_) return;
   if (m_->paged) {
@@ -58,6 +59,11 @@ PagedPassScope::PagedPassScope(flyx_bmodel* m, cudaStream_t st, int pass_rows, i
       build_active_lists();
       m_->paged->executor().start_pass(active_lists_, st_, /*time_events=*/m_->verbose != 0);
       plan_active_ = true;
+    } else if (seq) {
+      // No matching published plan (load calibration's scratch sequence): map the bound caches' ranges
+      // directly (bind_kv.h) and hold them until the next load_plan, as the workspace direct path
+      // below maps its VA. The step executor stays out of it.
+      direct_kv_ = ensure_direct_kv_mapped(m_, seq, st_);
     }
   }
 }
