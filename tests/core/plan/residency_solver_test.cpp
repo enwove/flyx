@@ -492,6 +492,151 @@ void test_joint_shape_and_residency_tradeoff() {
   }
 }
 
+// Verifies per-row_result hold_between_uses optimization, pinned peak elimination, and HandPlan JSON round-trip.
+void test_row_result_hold_decision() {
+  // 2-slice layer_by_layer manifest: embed + 2 layers, 2 slices each -> row_result objects have a 1-step gap
+  // between slice 0 write and slice 0 read (while slice 1 runs).
+  ResourceManifest m;
+  auto add_obj_ex = [&](int id, const char* name, ObjectKind kind, OwnerKind ok, int oidx, uint64_t bytes, int slices) {
+    ResourceObject o;
+    o.id = id;
+    o.name = name;
+    o.kind = kind;
+    o.owner = {ok, oidx};
+    o.bytes = bytes;
+    o.slices = slices;
+    o.persistent = false;
+    m.objects.push_back(std::move(o));
+  };
+  add_obj_ex(0, "embed_w", ObjectKind::embed_weights, OwnerKind::model, 0, 256ull << 10, 1);
+  add_obj_ex(1, "L0_w", ObjectKind::dense_weights, OwnerKind::layer, 0, 256ull << 10, 1);
+  add_obj_ex(2, "L1_w", ObjectKind::dense_weights, OwnerKind::layer, 1, 256ull << 10, 1);
+  add_obj_ex(3, "h0", ObjectKind::row_result, OwnerKind::model, 0, 512ull << 10, 2);
+  add_obj_ex(4, "h1", ObjectKind::row_result, OwnerKind::visit, 0, 512ull << 10, 2);
+
+  auto add_slice = [&](StepKind sk, const char* name, int visit, int phys, int slice, int w_id, int r_rr, int w_rr) {
+    ResourceStep st;
+    st.kind = sk;
+    st.name = name;
+    st.visit = visit;
+    st.physical_layer = phys;
+    st.slice = slice;
+    st.rows = 64;
+    st.uses.push_back({w_id, 0, 256ull << 10, Access::read, 0, 0, 0, 0});
+    if (r_rr >= 0) st.uses.push_back({r_rr, slice, 256ull << 10, Access::read, 0, 0, uint64_t(slice) * (256ull << 10), 0});
+    if (w_rr >= 0)
+      st.uses.push_back({w_rr, slice, 256ull << 10, Access::write, 256ull << 10, 0, uint64_t(slice) * (256ull << 10),
+                         uint64_t(slice) * (256ull << 10)});
+    st.workspace_ops = {{"ws", 128ull << 10, {{"ws", 128ull << 10}}}};
+    m.steps.push_back(std::move(st));
+  };
+  // Embed writes h0 (slices 0, 1); L0 reads h0 and writes h1 (slices 0, 1); L1 reads h0 and h1 (slices 0, 1).
+  add_slice(StepKind::embed, "embed s0", -1, -1, 0, 0, -1, 3);
+  add_slice(StepKind::embed, "embed s1", -1, -1, 1, 0, -1, 3);
+  add_slice(StepKind::layer, "L0 s0", 0, 0, 0, 1, 3, 4);
+  add_slice(StepKind::layer, "L0 s1", 0, 0, 1, 1, 3, 4);
+  add_slice(StepKind::layer, "L1 s0", 1, 1, 0, 2, 4, -1);
+  add_slice(StepKind::layer, "L1 s1", 1, 1, 1, 2, 4, -1);
+  // Also make L1 read h0 (bank read -> higher reuse on h0).
+  m.steps[4].uses.push_back({3, 0, 256ull << 10, Access::read, 0, 0, 0, 0});
+  m.steps[5].uses.push_back({3, 1, 256ull << 10, Access::read, 0, 0, 256ull << 10, 0});
+
+  ResidencySolverInput in;
+  in.manifest = &m;
+  in.shape = {128, ManifestOrder::layer_by_layer, 64};
+  in.budgets.device_bytes = 2560ull << 10;
+  in.budgets.pinned_bytes = 4096ull << 10;
+  in.budgets.ram_bytes = 8192ull << 10;
+  in.speeds.step_compute_ms.assign(m.steps.size(), 1.0);
+  in.speeds.pcie_h2d_bytes_per_ms = 256.0 * 1024.0 / 2.0;  // 2 ms per 256 KiB -> spills stall compute
+  in.speeds.pcie_d2h_bytes_per_ms = in.speeds.pcie_h2d_bytes_per_ms;
+  in.speeds.stage_bytes_per_ms = in.speeds.pcie_h2d_bytes_per_ms;
+  in.candidate_pull_ahead = {1};
+  in.candidate_stage_ahead = {1};
+
+  // Fixed spill baseline (optimize_row_result_hold = false).
+  in.optimize_row_result_hold = false;
+  const auto spilled = plan::solve_prefill_residency(in);
+  check(spilled.ok, "row_result spill baseline solved (" + spilled.error + ")");
+  check(spilled.walk_result.d2h_total > 0, "spilled row_result incurs D2H write-backs");
+  check(spilled.row_result_pinned_peak_bytes > 0, "spilled row_result counts against pinned host peak");
+
+  // Solver-decided hold (optimize_row_result_hold = true).
+  in.optimize_row_result_hold = true;
+  const auto held = plan::solve_prefill_residency(in);
+  check(held.ok, "row_result hold solve succeeded (" + held.error + ")");
+  check(held.held_row_result_objects == 2 && held.spilled_row_result_objects == 0,
+        "solver holds both row_result objects when VRAM permits");
+  check(held.walk_result.d2h_total == 0, "holding all row_result eliminates D2H completely");
+  check(held.row_result_pinned_peak_bytes == 0, "holding all row_result eliminates row_result pinned host peak");
+  check(held.timing.total_ms < spilled.timing.total_ms, "holding row_result strictly speeds up prefill");
+  verify_json_roundtrip_and_fit(m, held, in.budgets, "row_result_hold");
+
+  // 3-slice manifest where holding a row_result spans an extra idle step and competes directly for VRAM:
+  // verify partial hold (mixed hold_between_uses = 1 on one object, 0 on another) and JSON round-trip.
+  ResourceManifest m3;
+  auto add3 = [&](int id, const char* name, ObjectKind kind, OwnerKind ok, int oidx, uint64_t bytes, int slices) {
+    ResourceObject o;
+    o.id = id;
+    o.name = name;
+    o.kind = kind;
+    o.owner = {ok, oidx};
+    o.bytes = bytes;
+    o.slices = slices;
+    o.persistent = false;
+    m3.objects.push_back(std::move(o));
+  };
+  add3(0, "embed_w", ObjectKind::embed_weights, OwnerKind::model, 0, 256ull << 10, 1);
+  add3(1, "L0_w", ObjectKind::dense_weights, OwnerKind::layer, 0, 256ull << 10, 1);
+  add3(2, "L1_w", ObjectKind::dense_weights, OwnerKind::layer, 1, 256ull << 10, 1);
+  add3(3, "h0", ObjectKind::row_result, OwnerKind::model, 0, 768ull << 10, 3);
+  add3(4, "h1", ObjectKind::row_result, OwnerKind::visit, 0, 768ull << 10, 3);
+  auto add_s3 = [&](StepKind sk, const char* name, int visit, int phys, int slice, int w_id, int r_rr, int w_rr) {
+    ResourceStep st;
+    st.kind = sk;
+    st.name = name;
+    st.visit = visit;
+    st.physical_layer = phys;
+    st.slice = slice;
+    st.rows = 64;
+    st.uses.push_back({w_id, 0, 256ull << 10, Access::read, 0, 0, 0, 0});
+    if (r_rr >= 0) st.uses.push_back({r_rr, slice, 256ull << 10, Access::read, 0, 0, uint64_t(slice) * (256ull << 10), 0});
+    if (w_rr >= 0)
+      st.uses.push_back({w_rr, slice, 256ull << 10, Access::write, 256ull << 10, 0, uint64_t(slice) * (256ull << 10),
+                         uint64_t(slice) * (256ull << 10)});
+    st.workspace_ops = {{"ws", 128ull << 10, {{"ws", 128ull << 10}}}};
+    m3.steps.push_back(std::move(st));
+  };
+  for (int s = 0; s < 3; ++s) add_s3(StepKind::embed, "embed", -1, -1, s, 0, -1, 3);
+  for (int s = 0; s < 3; ++s) add_s3(StepKind::layer, "L0", 0, 0, s, 1, 3, 4);
+  for (int s = 0; s < 3; ++s) {
+    add_s3(StepKind::layer, "L1", 1, 1, s, 2, 4, -1);
+    m3.steps.back().uses.push_back({3, s, 256ull << 10, Access::read, 0, 0, uint64_t(s) * (256ull << 10), 0});
+  }
+  plan::WalkPlan wp_h0 = plan::floor_plan(m3);
+  wp_h0.hold_between_uses.assign(m3.objects.size(), 0);
+  wp_h0.hold_between_uses[3] = 1;
+  plan::WalkPlan wp_both = wp_h0;
+  wp_both.hold_between_uses[4] = 1;
+  const uint64_t held_h0 = plan::walk(m3, wp_h0).arena_peak_bytes;
+  const uint64_t held_both = plan::walk(m3, wp_both).arena_peak_bytes;
+  check(held_both > held_h0, "3-slice holding both row_results requires strictly more held VRAM than holding one");
+
+  ResidencySolverInput in3 = in;
+  in3.manifest = &m3;
+  in3.shape = {192, ManifestOrder::layer_by_layer, 64};
+  in3.budgets.device_bytes = held_h0;  // fits holding h0, refuses holding both h0 and h1
+  in3.speeds.step_compute_ms.assign(m3.steps.size(), 1.0);
+  in3.optimize_row_result_hold = true;
+  const auto mixed = plan::solve_prefill_residency(in3);
+  check(mixed.ok, "3-slice tight-VRAM mixed row_result solve succeeded (" + mixed.error + ")");
+  check(mixed.held_row_result_objects == 1 && mixed.spilled_row_result_objects == 1,
+        "tight VRAM holds 1 row_result (h0) and spills 1 (h1)");
+  check(mixed.walk_plan.hold_between_uses[3] == 1 && mixed.walk_plan.hold_between_uses[4] == 0,
+        "solver chooses higher-reuse h0 to hold when only one fits");
+  verify_json_roundtrip_and_fit(m3, mixed, in3.budgets, "row_result_mixed_hold");
+}
+
 std::vector<std::pair<std::string, std::string>> default_stage_kernels() {
   return {
       {"attn_qkv", "cuda_attn_qkv"},
@@ -875,7 +1020,7 @@ void test_real_inkling_model(const std::string& plans_dir) {
 
     std::printf("\n=== %s (rows=%d, ctx=%lld, 15109 MiB VRAM, 14.93 GB pinned, 28 GiB RAM) ===\n", title, req_rows,
                 static_cast<long long>(ctx_len));
-    std::printf("  %-18s | status |  total ms |   comp ms |  exp ms |  vmm ms |  res MiB | held MiB |  H2D MiB |  D2H MiB | privRAM MiB | ex/in/xr/xc/as\n",
+    std::printf("  %-18s | status |  total ms |   comp ms |  exp ms |  vmm ms |  res MiB | held MiB |  H2D MiB |  D2H MiB | privRAM MiB | rrH/S rrPin | ex/in/xr/xc/as\n",
                 "shape");
     for (const auto& s : res.evaluated_shapes) {
       const std::string lbl = format_shape_label(s.shape);
@@ -887,13 +1032,14 @@ void test_real_inkling_model(const std::string& plans_dir) {
                            s.shape.pass_rows == res.hand_plan.shape.pass_rows &&
                            s.shape.order == res.hand_plan.shape.order &&
                            s.shape.sub_rows == res.hand_plan.shape.sub_rows;
-      std::printf("  %-18s | %s | %9.1f | %9.1f | %7.1f | %7.1f | %8.1f | %8.1f | %8.1f | %8.1f | %11.1f | %d/%d/%d/%d/%d\n",
+      std::printf("  %-18s | %s | %9.1f | %9.1f | %7.1f | %7.1f | %8.1f | %8.1f | %8.1f | %8.1f | %11.1f | %2d/%2d %5.0f | %d/%d/%d/%d/%d\n",
                   lbl.c_str(), is_best ? " BEST " : "  ok  ", s.total_ms, s.compute_ms, s.exposed_transfer_ms,
                   s.vmm_pass_ms, double(s.resident_weight_bytes) / double(1ull << 20),
                   double(s.held_vram_bytes) / double(1ull << 20), double(s.h2d_total_bytes) / double(1ull << 20),
                   double(s.d2h_total_bytes) / double(1ull << 20),
-                  double(s.private_host_ram_bytes) / double(1ull << 20), s.speed_stats.exact_stages,
-                  s.speed_stats.interpolated_stages, s.speed_stats.extrapolated_rows_stages,
+                  double(s.private_host_ram_bytes) / double(1ull << 20), s.held_row_result_objects,
+                  s.spilled_row_result_objects, double(s.row_result_pinned_peak_bytes) / double(1ull << 20),
+                  s.speed_stats.exact_stages, s.speed_stats.interpolated_stages, s.speed_stats.extrapolated_rows_stages,
                   s.speed_stats.extrapolated_ctx_stages, s.speed_stats.extrapolated_attn_split_stages);
     }
     if (res.ok && out_env_var) {
@@ -1008,6 +1154,59 @@ void test_real_inkling_model(const std::string& plans_dir) {
     eval_fixed_rules_64k("32K solved residency reused @64K", solved.hand_plan, sh);
   }
 
+  // Direct 32K & 64K comparison: row_result spill-all (hold=0) vs solver-decided hold_between_uses on lbl s=16384.
+  auto compare_rr_hold = [&](const char* tag, int req_rows, int64_t ctx_len, int sub_rows) {
+    HandPlanShape sh = mk_shape(req_rows, req_rows, ManifestOrder::layer_by_layer, sub_rows);
+    ManifestRequest b;
+    b.context = ctx_len;
+    HandPlan hp;
+    hp.shape = sh;
+    const ResourceManifest tm = model->resource_manifest(plan::hand_plan_request(hp, b));
+    PrefillStepSpeeds sp;
+    std::string serr;
+    check(plan::extract_prefill_step_speeds(tm, speed, make_step_work(tm), 27700000.0, vmm_home, &sp, &serr),
+          std::string(tag) + " speeds extracted (" + serr + ")");
+    ResidencySolverInput rin;
+    rin.manifest = &tm;
+    rin.shape = sh;
+    rin.budgets = home_budgets;
+    rin.speeds = sp;
+    rin.moves_off_device_in_other_phase = build_decode_mask(tm);
+    rin.candidate_pull_ahead = {1};
+    rin.candidate_stage_ahead = {2};
+    rin.plan_name = std::string("inkling2-") + tag;
+    rin.model_name = "inkling2";
+
+    rin.optimize_row_result_hold = false;
+    const auto r_spill = plan::solve_prefill_residency(rin);
+    rin.optimize_row_result_hold = true;
+    const auto r_opt = plan::solve_prefill_residency(rin);
+    check(r_spill.ok && r_opt.ok, std::string(tag) + " spill vs opt both fit");
+    verify_json_roundtrip_and_fit(tm, r_opt, home_budgets, tag);
+
+    auto pr_row = [&](const char* mode, const ResidencySolverResult& r) {
+      std::printf("  %-18s %-10s | total=%7.1f ms (comp=%7.1f exp=%5.1f vmm=%5.1f) | res=%7.1f held=%7.1f | "
+                  "H2D=%8.1f D2H=%7.1f | pinned=%7.1f (rrPin=%6.1f) pg=%6.1f privRAM=%7.1f | rrHeld=%2d/%2d\n",
+                  tag, mode, r.timing.total_ms, r.timing.compute_total_ms, r.timing.exposed_transfer_total_ms,
+                  r.timing.vmm_pass_total_ms, double(r.resident_weight_bytes) / double(1ull << 20),
+                  double(r.held_vram_bytes) / double(1ull << 20), double(r.walk_result.h2d_total) / double(1ull << 20),
+                  double(r.walk_result.d2h_total) / double(1ull << 20), double(r.pinned_peak_bytes) / double(1ull << 20),
+                  double(r.row_result_pinned_peak_bytes) / double(1ull << 20),
+                  double(r.walk_result.pageable_bytes) / double(1ull << 20),
+                  double(r.private_host_ram_bytes) / double(1ull << 20), r.held_row_result_objects,
+                  r.held_row_result_objects + r.spilled_row_result_objects);
+    };
+    pr_row("spill(0)", r_spill);
+    pr_row("solver", r_opt);
+    std::fflush(stdout);
+  };
+  std::printf("\n=== Row-Result Hold vs Spill Comparison (32K & 64K, lbl sub_rows=16384 / 8192 / 32768) ===\n");
+  compare_rr_hold("32K lbl s=16384", 32768, 33280, 16384);
+  compare_rr_hold("32K lbl s=8192", 32768, 33280, 8192);
+  compare_rr_hold("64K lbl s=16384", 65536, 66048, 16384);
+  compare_rr_hold("64K lbl s=8192", 65536, 66048, 8192);
+  compare_rr_hold("64K lbl s=32768", 65536, 66048, 32768);
+
   // 3) 128K Joint Shape x Residency (context permitting: Inkling-2-Mini supports 1M ctx).
   ResidencySolverResult best_128k;
   run_joint_request("Joint 128K", 131072, 131584,
@@ -1032,6 +1231,7 @@ int main(int argc, char** argv) {
   test_tight_ram_solved_by_gpu_residency();
   test_monotonic_device_budget_sweep_synthetic();
   test_joint_shape_and_residency_tradeoff();
+  test_row_result_hold_decision();
   test_real_inkling_model(plans_dir);
   return test::finish("residency_solver_test");
 }

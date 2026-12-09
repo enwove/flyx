@@ -145,6 +145,9 @@ struct ShapeCandidateSummary {
   uint64_t stage_bytes_total = 0;
   int pull_ahead = 1;
   int stage_ahead = 0;
+  int held_row_result_objects = 0;
+  int spilled_row_result_objects = 0;
+  uint64_t row_result_pinned_peak_bytes = 0;
   size_t walks_evaluated = 0;
   SpeedExtractionStats speed_stats;
 };
@@ -178,6 +181,9 @@ struct ResidencySolverInput {
   // Candidate ring depths to search. Empty defaults to {1, 2} for pull_ahead and {1, 2} for stage_ahead.
   std::vector<int> candidate_pull_ahead;
   std::vector<int> candidate_stage_ahead;
+  // When true (default), per-object row_result hold_between_uses (hold on GPU vs spill to host and re-pull) is a
+  // solver decision variable competing for held VRAM alongside resident weights and shape.
+  bool optimize_row_result_hold = true;
   // Informational metadata stamped into the emitted HandPlan JSON.
   std::string plan_name = "solved-prefill";
   std::string model_name;
@@ -203,6 +209,9 @@ struct ResidencySolverResult {
   int resident_weight_objects = 0;
   int streamed_pinned_weight_objects = 0;
   int streamed_pageable_weight_objects = 0;
+  int held_row_result_objects = 0;
+  int spilled_row_result_objects = 0;
+  uint64_t row_result_pinned_peak_bytes = 0;
   size_t walks_evaluated = 0;
   SpeedExtractionStats speed_stats;
   std::vector<ShapeCandidateSummary> evaluated_shapes;
