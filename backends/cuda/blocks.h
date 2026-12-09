@@ -729,6 +729,7 @@ struct ShortConvBuf {
   float *win = nullptr, *replay = nullptr;  // FLYX_ROUND_SLOTS and kGdnReplaySlots slots each
   size_t w_stride = 0, r_stride = 0;        // floats per slot
   float* ckp_win[FLYX_CHECKPOINTS]{};       // host checkpoints
+  bool paged = false;  // win is the visit's paged recurrent_state VA (class 2), not arena memory
 };
 // Pre-cached materialized QSA group keys + bounded raw-key ring for incomplete tail groups and speculative trees.
 struct IndexBuf {

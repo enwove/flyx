@@ -343,8 +343,11 @@ void reset_state(flyx_seq* s, int anchor) {
     CK(cudaMemsetAsync(g.S, 0, FLYX_ROUND_SLOTS * g.s_stride * sizeof(float), s->st));
     CK(cudaMemsetAsync(g.win, 0, FLYX_ROUND_SLOTS * g.w_stride * sizeof(float), s->st));
   }
-  for (auto& sc : s->sconv)
-    CK(cudaMemsetAsync(sc.win, 0, FLYX_ROUND_SLOTS * sc.w_stride * sizeof(float), s->st));
+  for (auto& sc : s->sconv) {
+    // A paged window (class 2) is unmapped outside the executor's steps: its fresh zero comes from the
+    // allocate zeroing at the next pass's first step, not from a memset here.
+    if (!sc.paged) CK(cudaMemsetAsync(sc.win, 0, FLYX_ROUND_SLOTS * sc.w_stride * sizeof(float), s->st));
+  }
   for (auto& mt : s->meta) mt = {};
   s->rope_delta = 0;
   s->prev_pos3d_at = -1;

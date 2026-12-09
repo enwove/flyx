@@ -125,7 +125,7 @@ int main() {
     }
     check(dense == 5, "dense weights once per physical layer (not per visit)");
     check(groups == 5 * 2, "16 experts on the 8-expert grid: two groups a layer");
-    check(kv == 9, "K/V once per visit");
+    check(kv == 36, "K/V planes four per visit (K, V, and their FP8 scales)");
     uint64_t expert_sum = 0;
     for (const auto& o : m.objects)
       if (o.kind == ObjectKind::expert_group && o.owner.index == 3) expert_sum += o.bytes;
@@ -136,8 +136,8 @@ int main() {
     const auto& second = m.steps[5];  // visit 4 (layer 2, second pass)
     check(first.physical_layer == 2 && second.physical_layer == 2, "visits 2 and 4 are layer 2");
     check(step_reads(m, first, "L2 dense") && step_reads(m, second, "L2 dense"), "both read L2's dense weights");
-    check(step_reads(m, first, "K/V visit 2 (L2)") && !step_reads(m, second, "K/V visit 2 (L2)") &&
-              step_reads(m, second, "K/V visit 4 (L2)"),
+    check(step_reads(m, first, "K/V visit 2 (L2) K") && !step_reads(m, second, "K/V visit 2 (L2) K") &&
+              step_reads(m, second, "K/V visit 4 (L2) K"),
           "each visit reads its own K/V");
 
     // the bank and loop state: a pass's first visit starts from the prelude's last output; a looped visit reads the
@@ -173,13 +173,13 @@ int main() {
     ManifestRequest longer = req;
     longer.context = 5000;
     const ResourceManifest c = build_manifest(L, longer);
-    check(find_object(c, "K/V visit 1 (L1)")->bytes > find_object(b, "K/V visit 1 (L1)")->bytes,
+    check(find_object(c, "K/V visit 1 (L1) K")->bytes > find_object(b, "K/V visit 1 (L1) K")->bytes,
           "a global layer's K/V grows with the context");
-    check(find_object(c, "K/V visit 0 (L0)")->bytes == find_object(b, "K/V visit 0 (L0)")->bytes,
+    check(find_object(c, "K/V visit 0 (L0) K")->bytes == find_object(b, "K/V visit 0 (L0) K")->bytes,
           "a window layer's ring does not");
     ManifestRequest fp16 = req;
     fp16.kv_fp8 = false;
-    check(find_object(build_manifest(L, fp16), "K/V visit 1 (L1)")->bytes > find_object(b, "K/V visit 1 (L1)")->bytes,
+    check(find_object(build_manifest(L, fp16), "K/V visit 1 (L1) K")->bytes > find_object(b, "K/V visit 1 (L1) K")->bytes,
           "16-bit K/V is larger than FP8");
     ManifestRequest draft = req;
     draft.kv_draft = true;
@@ -269,7 +269,9 @@ int main() {
       return false;
     };
 
-    {  // fresh 32768-row prompt, one step a visit: visit 0 (window 8, 128 B/row) reads/writes only its own rows
+    {  // fresh 32768-row prompt, one step a visit: visit 0 (window 8) is a 320-slot ring (window plus the
+       // 256-row sequence span, in whole 64s), 32 B per K/V position; its step writes more rows than the
+       // ring holds, so it reads and writes the whole ring and pulls nothing (no earlier rows exist).
       ManifestRequest fresh;
       fresh.rows = 32768;
       fresh.pass_rows = 32768;
@@ -279,14 +281,15 @@ int main() {
       check(v0 > 0, "fresh 32768: visit 0 step exists");
       const auto r = plan::walk(m, plan::floor_plan(m));
       check(r.valid, "fresh 32768 walk is valid");
-      check(!any_pull_for(m, r, "K/V visit 0 (L0)"),
+      check(!any_pull_for(m, r, "K/V visit 0 (L0) K"),
             "fresh 32768: no KV pull at all for visit 0 (no earlier rows exist)");
-      const auto alloc = pieces_named(m, r.steps[size_t(v0)].allocate, "K/V visit 0 (L0)");
-      check(alloc.size() == 1 && alloc[0].bytes == 32768ull * 128 && alloc[0].offset == 0,
-            "fresh 32768: visit 0 KV allocated whole at slot 0");
+      const auto alloc = pieces_named(m, r.steps[size_t(v0)].allocate, "K/V visit 0 (L0) K");
+      check(alloc.size() == 1 && alloc[0].bytes == 320ull * 32 && alloc[0].offset == 0,
+            "fresh 32768: visit 0 K plane allocated whole-ring at slot 0");
     }
-    {  // second pass with existing context, window layer past its window: prefix pulled, tail allocated.
-       // rows 1000 in two 500-row chunks; visit 0's ring holds 512 slots at 128 B/row.
+    {  // second pass with existing context, window layer past its window: the ring is pulled whole (all
+       // of it was written back) and nothing is allocated. Rows 1000 in two 500-row chunks; visit 0's
+       // ring holds 320 slots at 32 B per K/V position.
       ManifestRequest second;
       second.rows = 1000;
       second.pass_rows = 500;
@@ -298,18 +301,16 @@ int main() {
             "second pass: chunk 1 visit 0 follows its embedding");
       const auto r = plan::walk(m, plan::floor_plan(m));
       check(r.valid, "second pass walk is valid");
-      // chunk 1 reads positions [493, 1000): slots [493,512) then [0,488); writes [500,1000).
-      const auto pull = pieces_named(m, r.steps[size_t(embc1)].pull_for_next, "K/V visit 0 (L0)");
-      check(pull.size() == 1 && pull[0].bytes == 7ull * 128 && pull[0].offset == 493ull * 128,
-            "second pass: only the 7 existing window rows [493,500) are pulled");
-      const auto alloc = pieces_named(m, r.steps[size_t(v0c1)].allocate, "K/V visit 0 (L0)");
-      check(alloc.size() == 2 && alloc[0].offset == 500ull * 128 && alloc[0].bytes == 12ull * 128 &&
-                alloc[1].offset == 0 && alloc[1].bytes == 488ull * 128,
-            "second pass: new rows allocated at slots [500,512) and wrapped [0,488)");
-      // global layer (visit 1, 80 B/row): chunk 1 allocates its [500,1000) tail at offset 500*80.
+      // chunk 1 reads positions [493, 1000), more than the ring's 320 slots: the whole ring, written back whole.
+      const auto pull = pieces_named(m, r.steps[size_t(embc1)].pull_for_next, "K/V visit 0 (L0) K");
+      check(pull.size() == 1 && pull[0].bytes == 320ull * 32 && pull[0].offset == 0,
+            "second pass: the written-back ring is pulled whole");
+      const auto alloc = pieces_named(m, r.steps[size_t(v0c1)].allocate, "K/V visit 0 (L0) K");
+      check(alloc.empty(), "second pass: no ring range is allocated (the pull covers it)");
+      // global layer (visit 1, 32 B per K/V position): chunk 1 allocates its [500,1000) tail at offset 500*32.
       const int v1c1 = find_step(m, "visit 1 L1 chunk 1");
-      const auto g_alloc = pieces_named(m, r.steps[size_t(v1c1)].allocate, "K/V visit 1 (L1)");
-      check(g_alloc.size() == 1 && g_alloc[0].offset == 500ull * 80 && g_alloc[0].bytes == 500ull * 80,
+      const auto g_alloc = pieces_named(m, r.steps[size_t(v1c1)].allocate, "K/V visit 1 (L1) K");
+      check(g_alloc.size() == 1 && g_alloc[0].offset == 500ull * 32 && g_alloc[0].bytes == 500ull * 32,
             "second pass global: new tail allocated at its position offset");
     }
     {  // a window layer whose position passes its window (fresh, 100 rows, window 8): reads only [0,100)
@@ -320,11 +321,11 @@ int main() {
       const ResourceManifest m = build_manifest(L, small);
       const int v0 = find_step(m, "visit 0 L0");
       const auto r = plan::walk(m, plan::floor_plan(m));
-      check(r.valid && !any_pull_for(m, r, "K/V visit 0 (L0)"),
+      check(r.valid && !any_pull_for(m, r, "K/V visit 0 (L0) K"),
             "window passed, fresh: no KV pulled for visit 0");
-      const auto alloc = pieces_named(m, r.steps[size_t(v0)].allocate, "K/V visit 0 (L0)");
-      check(alloc.size() == 1 && alloc[0].bytes == 100ull * 128 && alloc[0].offset == 0,
-            "window passed, fresh: visit 0 allocates its 100 rows at slot 0");
+      const auto alloc = pieces_named(m, r.steps[size_t(v0)].allocate, "K/V visit 0 (L0) K");
+      check(alloc.size() == 1 && alloc[0].bytes == 100ull * 32 && alloc[0].offset == 0,
+            "window passed, fresh: visit 0 K plane allocates its 100 rows at slot 0");
     }
   }
 

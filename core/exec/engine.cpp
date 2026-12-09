@@ -13951,4 +13951,48 @@ bool Engine::publish_prefill_resource_plan(const Session& s, int rows, const pla
   return true;
 }
 
+bool Engine::publish_decode_resource_plan(const Session& s, int64_t context_pos, std::string* err) {
+  (void)s;
+  if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_) || context_pos < 0) return true;
+  interfaces::ManifestRequest req;
+  req.phase = interfaces::ManifestPhase::decode;
+  req.rows = 0;
+  req.pass_rows = 0;
+  req.sub_rows = 0;
+  req.round_rows = FLYX_MAX_WIDE_ROWS;
+  req.context = context_pos + req.round_rows;
+  req.speculation = (drafter_ != "none" && model_->drafters() > 0);
+  req.kv_fp8 = (opt_.kv == FLYX_KV_FP8);
+  req.kv_draft = (opt_.kv_method != "exact");
+
+  const interfaces::ResourceManifest manifest = model_->resource_manifest(req);
+  if (manifest.objects.empty()) return true;
+
+  // The decode walk, with the visit K/V planes and ShortConv windows kept resident whole: prefill
+  // released each visit's cache after its visit, and every round reads them all again. Everything
+  // else stays streamed (its lists are not executed by a decode pass; the rounds run on the
+  // residency the borrow return restored).
+  plan::WalkPlan wp = plan::floor_plan(manifest);
+  for (const auto& o : manifest.objects)
+    if ((o.kind == interfaces::ObjectKind::kv_exact || o.kind == interfaces::ObjectKind::recurrent_state) &&
+        o.owner.kind == interfaces::OwnerKind::visit)
+      wp.keep[size_t(o.id)] = plan::Keep::resident;
+  plan::WalkOptions wopt;
+  wopt.vmm = resource_vmm_cost_;
+  const plan::WalkResult wr = plan::walk(manifest, wp, wopt);
+  if (!wr.valid) {
+    resource_plan_error_ = wr.error ? wr.error : "invalid resource walk";
+    if (err) *err = std::string("decode resource walk failed: ") + resource_plan_error_;
+    return false;
+  }
+  const plan::FlatResourcePlan flat = plan::flatten_resource_plan(manifest, wr, req, 0, nullptr, &wp);
+  if (api_->set_resource_plan(bm_, flat.c_plan()) != 0) {
+    const char* berr = api_->last_error ? api_->last_error() : "set_resource_plan failed";
+    resource_plan_error_ = berr ? berr : "set_resource_plan failed";
+    if (err) *err = std::string("set_resource_plan (decode): ") + resource_plan_error_;
+    return false;
+  }
+  return true;
+}
+
 }  // namespace flyx

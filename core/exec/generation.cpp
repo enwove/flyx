@@ -851,6 +851,13 @@ bool Generation::finish_prefill() {
   else complete_pending_shadow_pass();
   if (req_.prefill_only) {
     // No ring entry was requested. Capturing the end checkpoint waits for the last prefill pass.
+    // The checkpoint copies the prompt's K/V and ShortConv state, which the paged prefill released
+    // per visit: publish the decode plan (resident pins filled from the write-backs) first. A fully
+    // reused prompt ran no prefill (its pins are already resident with the live state).
+    if (result_.usage.reused_tokens < n_) {
+      std::string dec_err;
+      if (!e_->publish_decode_resource_plan(*s_, n_, &dec_err)) return fail(dec_err, false);
+    }
     if (!checkpoint_prompt_end()) return fail("could not checkpoint the prefilled prompt", true);
     step4_complete_pending_last_pass();
     if (!step4_finish_prefill_return() || !e_->end_prefill_borrow(*s_, request_started_)) {
@@ -903,6 +910,16 @@ bool Generation::finish_prefill() {
     return fail(iso_why, false);
   }
   result_.plan.experts = e_->plan_facts(s_->plan()).experts;
+  {
+    // Prefill released each visit's K/V after its visit; the checkpoint below and every round read
+    // them again. Publish the decode plan (phase 1: resident pins filled from the host write-backs)
+    // here, with the borrow return, so its cost rides in prefill_ms like the return's does. A fully
+    // reused prompt ran no prefill: its pins are already resident holding the live state.
+    if (result_.usage.reused_tokens < n_) {
+      std::string dec_err;
+      if (!e_->publish_decode_resource_plan(*s_, n_, &dec_err)) return fail(dec_err, false);
+    }
+  }
   result_.usage.prefill_ms = os::now_ms() - started_ms_;
   const bool multimodal = !req_.media_spans.empty() || !req_.prompt_embed_rows.empty() || req_.has_mrope;
   if (!multimodal && !prefill_borrowed_ && result_.usage.reused_tokens == 0 && !replayed_first_ && tail_start_ < 0 &&

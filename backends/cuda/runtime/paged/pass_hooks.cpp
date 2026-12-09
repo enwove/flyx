@@ -137,6 +137,15 @@ uint8_t* PagedPassScope::begin_step(int kind, int visit, int slice, size_t min_w
         m_->paged->objects().map_device(ws_id, min_ws_bytes, &direct_vmm_);
       }
       refresh_ws_base(prev_mapped);
+      // A recurrent_state range the walk allocated (no host copy precedes it) starts as the zero state
+      // the old arena allocation was memset to: the first ShortConv rows read that history. Zeroing is
+      // this step's binding, on the compute stream ahead of the step's kernels.
+      if (st_)
+        for (const StepPiece& piece : steps[step_idx].allocate) {
+          const ObjectRecord& rec = m_->paged->objects().get(piece.object);
+          if (rec.kind == ObjectClass::recurrent_state && piece.bytes > 0)
+            CK(cudaMemsetAsync(rec.device_ptr() + piece.offset, 0, piece.bytes, st_));
+        }
       return base_;
     }
   }

@@ -487,6 +487,11 @@ class Engine {
   // manifest applies (the pass runs as it always did).
   bool publish_prefill_resource_plan(const Session& s, int rows, const plan::OffloadPlan* planned,
                                      std::string* err = nullptr);
+  // Publish the decode resource plan (phase 1) at the prefill->decode switch: the walk's visit K/V
+  // planes and ShortConv windows resident whole, so the rounds read the prompt's state from the ranges
+  // the prefill write-backs committed. Fatal like the prefill publish (false with *err); true when no
+  // backend hook or manifest applies.
+  bool publish_decode_resource_plan(const Session& s, int64_t context_pos, std::string* err = nullptr);
   // Admit a prepared request, optionally taking a borrow. No result means the caller should retry admission.
   std::optional<int> open_request(Session& s, int from, int to, bool wait, bool* borrowed, std::string* note);
   // Captures submission-time pass identity/epoch before prefill runs and
