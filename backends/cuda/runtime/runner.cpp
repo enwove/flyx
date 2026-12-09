@@ -2411,7 +2411,7 @@ int launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   // calibration/startup-probe sequences that launch a decode round directly (e.g. startup_measure_graph_capture,
   // round_dispatch) have ObjectTable-bound KV/ShortConv fixed VAs with no physical pages yet: map them directly
   // for the probe sequence (released on seq_free).
-  if (s->m->paged && s->m->paged->plan_phase() == 2u) {
+  if (s->m->paged && (s->m->paged->plan_phase() == 2u || s->m->paged->plan_phase() == 3u)) {
     try {
       std::lock_guard<std::mutex> plock(s->m->prefill_mu);
       paged::ensure_direct_kv_mapped(s->m, s, s->st);

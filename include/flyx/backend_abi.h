@@ -2181,7 +2181,7 @@ typedef struct {
 
 typedef struct {
   uint32_t struct_size;
-  uint32_t phase;  /* 0 = prefill, 1 = decode, 2 = load VA reservation (reserve VA & probe VMM cost, no pool prewarm) */
+  uint32_t phase;  /* 0 = prefill, 1 = decode, 2 = load VA reservation + weight migration, 3 = early VA reservation only */
   int32_t rows;
   int32_t pass_rows;
   int32_t sub_rows;
@@ -2208,6 +2208,7 @@ typedef struct {
   uint64_t stream_arena_bytes;        /* ABI 103: pre-mapped streaming arena size from plan_stream_arena */
   uint64_t stream_arena_align;        /* ABI 103: base alignment of arena offsets (256 B) */
   uint32_t* out_active_classes_mask;  /* ABI 103: optional; if non-NULL, backend writes its active ObjectClass bitmask */
+  uint64_t host_peak_bytes;           /* ABI 105: walk's pinned host pool peak (KV/row write-backs + pageable stage ring) */
 } flyx_resource_plan;
 
 typedef struct flyx_backend_api {

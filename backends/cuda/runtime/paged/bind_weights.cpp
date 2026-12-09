@@ -93,7 +93,11 @@ struct HostSlab {
         const uint64_t used = m->pinned_bytes.load(std::memory_order_relaxed);
         room = room > used ? (room - used) : 0;
       }
-      use_pinned = (rounded + kPinnedOverflowReserve <= room) && ensure_commit_headroom(rounded);
+      // Keep at least the validated prefill plan's pinned host-pool peak (KV/row write-backs + pageable
+      // staging ring) unconsumed by optional Phase-B weight slabs so host_pool_ never OOMs mid-pass.
+      const size_t host_reserve =
+          std::max(kPinnedOverflowReserve, m->paged ? m->paged->reserved_host_pool_bytes() : size_t(0));
+      use_pinned = (rounded + host_reserve <= room) && ensure_commit_headroom(rounded);
     }
 
     if (use_pinned) {
@@ -273,8 +277,40 @@ bool is_object_resident(const PagedRuntime& rt, int tid) {
   return rt.is_resident_object(tid);
 }
 
-void copy_resident_object(PagedRuntime& rt, int tid, const uint8_t* host_src, size_t bytes, cudaStream_t stream) {
-  rt.load_resident_contents(tid, host_src, bytes, stream);
+void copy_resident_object(PagedRuntime& rt, int tid, const uint8_t* host_src, size_t bytes, bool host_gpu_accessible,
+                          uint8_t** stage_buf, size_t* stage_cap, cudaStream_t stream) {
+  if (bytes == 0) return;
+  if (host_gpu_accessible) {
+    rt.load_resident_contents(tid, host_src, bytes, stream);
+    return;
+  }
+  // Pageable host slab: copy via one reusable 32 MiB pinned staging chunk (syncing per chunk) rather than
+  // queuing hundreds of multi-megabyte pageable cudaMemcpyAsync calls onto nvcuda64.dll (WDDM internal
+  // pageable-staging allocations can exhaust commit/NULL-deref under tight RAM).
+  constexpr size_t kChunk = size_t(32) << 20;
+  const size_t need_buf = std::min(bytes, kChunk);
+  if (!*stage_buf || *stage_cap < need_buf) {
+    if (*stage_buf) {
+      CK(cudaStreamSynchronize(stream));
+      (void)cudaFreeHost(*stage_buf);
+      *stage_buf = nullptr;
+      *stage_cap = 0;
+    }
+    CK(cudaHostAlloc(reinterpret_cast<void**>(stage_buf), kChunk, cudaHostAllocDefault));
+    *stage_cap = kChunk;
+  }
+  uint8_t* dev_dst = const_cast<uint8_t*>(rt.resident_device_ptr(tid));
+  if (!dev_dst) {
+    throw std::logic_error("paged copy_resident_object: null resident device pointer for tid " + std::to_string(tid));
+  }
+  size_t off = 0;
+  while (off < bytes) {
+    const size_t chunk = std::min(bytes - off, *stage_cap);
+    std::memcpy(*stage_buf, host_src + off, chunk);
+    CK(cudaMemcpyAsync(dev_dst + off, *stage_buf, chunk, cudaMemcpyHostToDevice, stream));
+    CK(cudaStreamSynchronize(stream));
+    off += chunk;
+  }
 }
 
 }  // namespace
@@ -741,10 +777,10 @@ void bind_paged_weights(flyx_bmodel* m) {
     return;
   }
 
-  // Phase 2 (load-time VA reservation + VMM cost probe) populates ObjectTable fixed VAs only: defer
-  // weight migration until the first executable plan (phase 0 prefill or phase 1 decode) publishes so
-  // load-time calibration rounds and startup layer-move measurements still see opened WeightPages intact.
-  if (rt.plan_phase() == 2u) return;
+  // Phase 3 (early load VA reservation + VMM cost probe) populates ObjectTable fixed VAs only: defer
+  // weight migration until phase 2 (final load publish after startup probes/layer-move measurements) or
+  // an executable plan (phase 0/1) so load calibration rounds and measure_layer_move still see WeightPages.
+  if (rt.plan_phase() == 3u) return;
 
   if (!m->paged_weights) {
     m->paged_weights.reset(new PagedWeightsState());
@@ -780,13 +816,27 @@ void bind_paged_weights(flyx_bmodel* m) {
   bool any_copy = false;
   bool any_ptr_changed = false;
   size_t resident_copied_bytes = 0;
+  uint8_t* pageable_stage_buf = nullptr;
+  size_t pageable_stage_cap = 0;
+  struct PageableStageGuard {
+    uint8_t*& buf;
+    cudaStream_t st;
+    ~PageableStageGuard() {
+      if (buf) {
+        if (st) (void)cudaStreamSynchronize(st);
+        (void)cudaFreeHost(buf);
+        buf = nullptr;
+      }
+    }
+  } pageable_stage_guard{pageable_stage_buf, st.copy_stream};
 
-  auto populate_if_resident = [&](int tid, const uint8_t* host_ptr) -> bool {
+  auto populate_if_resident = [&](int tid, const uint8_t* host_ptr, bool host_gpu_accessible) -> bool {
     if (!is_object_resident(rt, tid)) return false;
     const size_t n = tbl.get(tid).logical_bytes;
     auto it = st.resident_populated.find(tid);
     if (it == st.resident_populated.end() || it->second != n) {
-      copy_resident_object(rt, tid, host_ptr, n, st.copy_stream);
+      copy_resident_object(rt, tid, host_ptr, n, host_gpu_accessible, &pageable_stage_buf, &pageable_stage_cap,
+                           st.copy_stream);
       st.resident_populated[tid] = n;
       any_copy = true;
       resident_copied_bytes += n;
@@ -799,7 +849,7 @@ void bind_paged_weights(flyx_bmodel* m) {
   //    prefill step by rebind_step_weight_pointers().
   for (auto& obj : st.dense_objs) {
     const auto& rec = tbl.get(obj.tid);
-    const bool resident = populate_if_resident(obj.tid, obj.host.ptr());
+    const bool resident = populate_if_resident(obj.tid, obj.host.ptr(), obj.host.gpu_accessible);
     const bool streamed = !resident && streamed_tids.count(obj.tid) != 0;
     uint8_t* target_base = nullptr;
     if (resident || streamed) {
@@ -832,7 +882,7 @@ void bind_paged_weights(flyx_bmodel* m) {
     for (int gi = 0; gi < n_groups; ++gi) {
       const auto& ge = el.groups[size_t(gi)];
       const auto& rec = tbl.get(ge.tid);
-      const bool resident = populate_if_resident(ge.tid, ge.host_ptr);
+      const bool resident = populate_if_resident(ge.tid, ge.host_ptr, el.layer_host.gpu_accessible);
       const bool streamed = !resident && streamed_tids.count(ge.tid) != 0;
       const bool host_read = !resident && !streamed;
       uint8_t* base = nullptr;
@@ -923,7 +973,7 @@ bool has_paged_weights(const flyx_bmodel* m) {
 bool plan_changes_paged_weights(const flyx_bmodel* m, const flyx_resource_plan* plan) {
   if (!has_paged_weights(m) || !m->paged) return false;
   if (!plan) return true;
-  if (plan->phase == 2u) return false;  // VA reservation only: keeps resident pins and bound bases untouched.
+  if (plan->phase == 2u || plan->phase == 3u) return false;  // VA reservation only: keeps resident pins and bound bases untouched.
   const PagedRuntime& rt = *m->paged;
   const ObjectTable& tbl = rt.objects();
   const PagedWeightsState& st = *m->paged_weights;

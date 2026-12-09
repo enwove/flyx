@@ -13315,27 +13315,35 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         plan::PlanPrices::build(single_dom, cand_plans, cand_overlays, single_pricer, single_moves, plan::choose,
                                 &build_missing, "load");
     const double build_ms = std::max(0.0, os::now_ms() - t0_build);
+    const auto& active_prefill = new_planner_.active.placement;
     if (!built_single || !built_single->valid) {
       const std::string ref_why =
           build_missing.empty() ? "PlanPrices::build refused after startup measurement" : build_missing;
-      log::error("flyx: %s", ref_why.c_str());
-      if (step4_plan_trace_ && step4_plan_trace_->enabled()) {
-        step4_plan_trace_->write_refusal("prices_build", ref_why, "");
+      if (!opt_.resource_plan_file.empty()) {
+        // Hand plan skipped startup measurement (d4341d7a0); nothing consumes PlanPrices when a hand plan drives
+        // placement, so skip PlanPrices::build and proceed directly to publish_load_resource_manifest.
+        log::info("flyx: hand plan given: skipping PlanPrices::build (%s)", ref_why.c_str());
+        step4_prices_mgr_.reset();
+        step4_runtime_baked_ = runtime_baked;
+      } else {
+        log::error("flyx: %s", ref_why.c_str());
+        if (step4_plan_trace_ && step4_plan_trace_->enabled()) {
+          step4_plan_trace_->write_refusal("prices_build", ref_why, "");
+        }
+        step4_clear_plan_cache();
+        plan::free_plans(api_, &plans_);
+        if (bm_) {
+          invalidate_new_planner_wall_quotes();
+          api_->close(bm_);
+          bm_ = nullptr;
+        }
+        if (err) *err = fit_refusal_reason("unmeasured_scope", ref_why);
+        return false;
       }
-      step4_clear_plan_cache();
-      plan::free_plans(api_, &plans_);
-      if (bm_) {
-        invalidate_new_planner_wall_quotes();
-        api_->close(bm_);
-        bm_ = nullptr;
-      }
-      if (err) *err = fit_refusal_reason("unmeasured_scope", ref_why);
-      return false;
-    }
+    } else {
 
     // Shared stay plans fit the placement and workspace already opened.
     // Lower their exact programs now so a first prefill only looks up the handle.
-    const auto& active_prefill = new_planner_.active.placement;
     for (const auto& candidate : built_single->merged_candidates) {
       const auto& p = candidate.plan;
       if (p.own_row_buffers || p.rows_per_pass > prefill_chunk_ ||
@@ -13455,6 +13463,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         },
         /*debounce_ms=*/25);
     step4_prices_mgr_->publish_initial(runtime_baked, std::move(single_ptr), std::move(fused_ptr), "load", build_ms);
+    }  // else (built_single valid)
     if (!publish_load_resource_manifest(err)) return false;
 
     // Block probes do not exercise embedding, the full prefill program, and
@@ -13810,7 +13819,7 @@ bool Engine::reserve_load_resource_vas(std::string* err) {
 
   plan::FlatResourcePlan flat =
       plan::flatten_resource_plan(manifest, wr, primary_req, max_ws_bytes, &max_obj_bytes, &floor_wp);
-  flat.mutable_c_plan()->phase = 2u;  // VA reservation + VMM cost probe only (no pool prewarm, no weight migration)
+  flat.mutable_c_plan()->phase = 3u;  // early VA reservation + VMM cost probe only (no pool prewarm, no weight migration)
   flyx_res_vmm_cost measured_vmm{};
   uint32_t active_mask = ~0u;
   flat.mutable_c_plan()->out_vmm_cost = &measured_vmm;
@@ -13826,7 +13835,7 @@ bool Engine::reserve_load_resource_vas(std::string* err) {
     return true;
   }
   resource_active_classes_mask_ = active_mask;
-  active_resource_phase_ = 2;
+  active_resource_phase_ = 3;
   if (measured_vmm.granule_bytes > 0 && measured_vmm.map_ms_per_granule > 0.0 &&
       measured_vmm.unmap_ms_per_granule > 0.0 && measured_vmm.access_ms_per_granule > 0.0) {
     plan::VmmCostModel vm;
@@ -13923,6 +13932,7 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
   // Validate a hand-written plan file at load: walk its own shape's manifest (detail on, for the refusal's
   // by-kind breakdown) and refuse it if the peak live bytes or the host-backed bytes exceed the budgets the
   // engine already knows (device total less the reserve floor; the backend's pinned capacity).
+  uint64_t hand_plan_host_peak = 0;
   if (hand_plan_) {
     const interfaces::ResourceManifest check_m =
         model_->resource_manifest(plan::hand_plan_request(*hand_plan_, primary_req));
@@ -13977,6 +13987,7 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
       if (err) *err = why;
       return false;
     }
+    hand_plan_host_peak = check_wr.host_peak_bytes;
     if (opt_.verbose) {
       log::info(
           "flyx: hand plan '%s' validated: held peak %.1f MiB (step %d, arena %.1f MiB, waste %.1f MiB), "
@@ -14013,6 +14024,9 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
   plan::FlatResourcePlan flat =
       plan::flatten_resource_plan(manifest, wr, primary_req, max_ws_bytes, &max_obj_bytes, &floor_wp);
   flat.mutable_c_plan()->phase = 2u;  // load-time VA reservation + VMM cost probe (no physical pool prewarm)
+  if (hand_plan_host_peak > flat.mutable_c_plan()->host_peak_bytes) {
+    flat.mutable_c_plan()->host_peak_bytes = hand_plan_host_peak;
+  }
   flyx_res_vmm_cost measured_vmm{};
   uint32_t active_mask = ~0u;
   flat.mutable_c_plan()->out_vmm_cost = &measured_vmm;

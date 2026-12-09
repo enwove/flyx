@@ -576,11 +576,40 @@ int main() {
           "second pageable pull is staged at step 0 (pull_step 3 - stage_ahead 3)");
     check(r.stage_ms_total > 0.39 && r.stage_ms_total < 0.41, "stage time priced at the measured bandwidth");
     check(r.pageable_bytes == 200, "pageable whole-object bytes counted against RAM");
-    check(r.stage_ring_bytes == 3 * 200, "staging ring is (pull_ahead+1) slots of the largest staged piece");
+    check(r.stage_ring_bytes == 3 * 200, "staging ring is peak in-flight staged bytes (400) + wrap slack (200)");
     check(r.host_peak_bytes == 100 + 600, "pinned peak is persistent KV plus the staging ring, not the pageable object");
     check(r.host_peak_by_kind[size_t(ObjectKind::dense_weights)] == 0 &&
               r.host_peak_by_kind[size_t(ObjectKind::staging)] == 600,
           "pinned peak by kind: ring under staging, pageable weights excluded");
+  }
+  {
+    // Multi-piece pageable stage batch: when one step stages 4 expert groups (4 x 200 = 800 B) for the next layer,
+    // the FIFO staging ring must hold all simultaneously in-flight batches plus wrap slack, never just
+    // (pull_ahead + 1) * single_piece (which would corrupt pieces 0..2 before issue_pull runs).
+    ResourceManifest m;
+    std::vector<int> g;
+    for (int i = 0; i < 4; ++i) {
+      ResourceObject o;
+      o.name = "L0 g" + std::to_string(i);
+      o.kind = ObjectKind::expert_group;
+      o.owner = {OwnerKind::layer, 0};
+      o.part = i;
+      o.bytes = 200;
+      g.push_back(m.add_object(o));
+    }
+    const auto rd = [](int o, uint64_t b) { return StepUse{o, 0, b, Access::read, 0, 0, 0, 0}; };
+    m.steps.push_back(step("s0", 0, {}));
+    m.steps.push_back(step("s1", 0, {rd(g[0], 200), rd(g[1], 200), rd(g[2], 200), rd(g[3], 200)}));
+    plan::WalkPlan wp = plan::floor_plan(m);
+    wp.host_pageable.assign(m.objects.size(), 1);
+    wp.pull_ahead = 1;
+    wp.stage_ahead = 1;
+    const auto r = plan::walk(m, wp);
+    check(r.valid, "multi-piece pageable walk is valid");
+    check(r.stage_before_first.size() == 4, "all 4 expert groups staged together before first step");
+    // 4 x 200 = 800 B simultaneously live + 200 B wrap slack = 1000 B (strictly > (pull_ahead+1)*200 = 400 B).
+    check(r.stage_ring_bytes == 4 * 200 + 200,
+          "multi-piece staging ring holds full in-flight batch + wrap slack (1000 B)");
   }
   {
     // S2: decode Keep::lent row_result pieces live in the seq round arena (never ObjectTable), so decode walk +

@@ -454,9 +454,56 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
       }
       for (int s = b; s <= e; ++s) host_by_step[size_t(s)][size_t(o.kind)] += o.bytes;
     }
-    // The pinned staging ring lives for the whole pass: (pull_ahead + 1) slots of the largest staged piece,
-    // counted in the pinned peak under staging.
-    r.stage_ring_bytes = max_stage_piece_bytes > 0 ? uint64_t(plan.pull_ahead + 1) * max_stage_piece_bytes : 0;
+    // The pinned staging ring lives for the whole pass: exact peak simultaneously-in-flight staged bytes
+    // (between stage issue and pull_done_ slot retirement) plus one max-batch wrap slack so every stage
+    // batch lands contiguously (enabling H2D copy coalescing) and no unpulled/in-flight slice is overwritten.
+    {
+      const size_t n_slots = size_t(plan.pull_ahead) + 1;
+      auto slot_of = [n_slots](int64_t issuer) -> size_t {
+        int64_t s = issuer % int64_t(n_slots);
+        if (s < 0) s += int64_t(n_slots);
+        return size_t(s);
+      };
+      std::vector<Piece> sim_unpulled;
+      std::vector<uint64_t> sim_slot_bytes(n_slots, 0);
+      uint64_t sim_unpulled_bytes = 0;
+      uint64_t peak_stage_live = 0;
+      uint64_t max_stage_piece = 0;
+      auto sim_stage = [&](const std::vector<Piece>& ps) {
+        for (const auto& p : ps) {
+          if (p.bytes == 0) continue;
+          sim_unpulled.push_back(p);
+          sim_unpulled_bytes += p.bytes;
+          if (p.bytes > max_stage_piece) max_stage_piece = p.bytes;
+        }
+        uint64_t total_live = sim_unpulled_bytes;
+        for (uint64_t b : sim_slot_bytes) total_live += b;
+        if (total_live > peak_stage_live) peak_stage_live = total_live;
+      };
+      auto sim_pull = [&](int64_t issuer, const std::vector<Piece>& ps) {
+        const size_t slot = slot_of(issuer);
+        sim_slot_bytes[slot] = 0;
+        for (const auto& p : ps) {
+          if (p.bytes == 0) continue;
+          for (auto it = sim_unpulled.begin(); it != sim_unpulled.end(); ++it) {
+            if (it->object == p.object && it->offset == p.offset && it->bytes == p.bytes) {
+              sim_unpulled_bytes -= it->bytes;
+              sim_slot_bytes[slot] += it->bytes;
+              sim_unpulled.erase(it);
+              break;
+            }
+          }
+        }
+      };
+      sim_stage(r.stage_before_first);
+      sim_pull(-1, r.pull_before_first);
+      for (size_t s = 0; s < n; ++s) {
+        sim_slot_bytes[slot_of(int64_t(s))] = 0;
+        sim_stage(r.steps[s].stage);
+        if (!r.steps[s].pull_for_next.empty()) sim_pull(int64_t(s), r.steps[s].pull_for_next);
+      }
+      r.stage_ring_bytes = peak_stage_live > 0 ? (peak_stage_live + max_stage_piece) : 0;
+    }
     if (r.stage_ring_bytes > 0) {
       for (size_t s = 0; s < n; ++s) host_by_step[s][size_t(ObjectKind::staging)] += r.stage_ring_bytes;
     }
@@ -942,6 +989,7 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
   out.header.stream_arena_bytes = (arena && arena->valid) ? arena->arena_bytes : 0;
   out.header.stream_arena_align = (arena && arena->valid) ? arena->alignment_bytes : kStreamArenaAlignBytes;
   out.header.out_active_classes_mask = nullptr;
+  out.header.host_peak_bytes = walk_result.host_peak_bytes;
   return out;
 }
 

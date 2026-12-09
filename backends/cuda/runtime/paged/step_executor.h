@@ -215,14 +215,26 @@ class StepExecutor {
     uint8_t* dst = nullptr;
     size_t bytes = 0;
   };
+  struct StageAlloc {
+    uint64_t id = 0;
+    size_t offset = 0;
+    size_t bytes = 0;
+    int pull_slot = -1;  // -1 while unpulled; pull_done_ slot once issue_pull started H2D from this slice
+  };
   struct StagePending {
     StepPiece piece;
-    int slot = -1;
+    uint64_t alloc_id = 0;
+    size_t buf_off = 0;
     uint64_t seq = 0;
   };
-  std::vector<uint8_t*> stage_ring_;       // pinned staging slots (cudaHostAlloc)
-  std::vector<int> slot_pull_event_;       // per slot: pull_done ring slot whose completion frees it (-1 = free)
-  int stage_next_slot_ = 0;
+  // Contiguous pinned FIFO staging ring (cudaHostAlloc): sized to exact simulated peak in-flight staged bytes
+  // plus one max-batch wrap slack so every stage batch lands contiguously (enabling H2D copy coalescing) and
+  // no unpulled or in-flight H2D slice is ever overwritten.
+  uint8_t* stage_buf_ = nullptr;
+  size_t stage_cap_ = 0;
+  size_t stage_tail_ = 0;
+  uint64_t stage_next_alloc_id_ = 1;
+  std::vector<StageAlloc> stage_allocs_;
   std::deque<StagePending> stage_pending_;
   std::thread stage_thread_;
   std::mutex stage_mu_;

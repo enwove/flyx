@@ -22,21 +22,62 @@ StepExecutor::~StepExecutor() {
 }
 
 void StepExecutor::ensure_stage_pool() {
-  if (!stage_ring_.empty() || !lists_) return;
-  size_t slot_bytes = 0;
-  for (const auto& p : lists_->stage_before_first) slot_bytes = std::max(slot_bytes, p.bytes);
-  for (const auto& st : lists_->steps)
-    for (const auto& p : st.stage) slot_bytes = std::max(slot_bytes, p.bytes);
-  if (slot_bytes == 0) return;
-  const int slots = pull_ahead_ + 1;
-  stage_ring_.reserve(size_t(slots));
-  for (int i = 0; i < slots; ++i) {
-    uint8_t* ptr = nullptr;
-    CK(cudaHostAlloc(reinterpret_cast<void**>(&ptr), slot_bytes, cudaHostAllocDefault));
-    stage_ring_.push_back(ptr);
+  if (stage_buf_ || !lists_) return;
+  // Compute exact peak simultaneously-in-flight staged bytes across the pass plus one max-batch wrap slack so
+  // every contiguous stage batch fits without splitting (preserving H2D copy coalescing) and no unpulled or
+  // in-flight H2D slice can ever be overwritten.
+  const size_t n_slots = size_t(std::max(1, pull_ahead_)) + 1;
+  std::deque<StepPiece> sim_unpulled;
+  std::vector<size_t> sim_slot_bytes(n_slots, 0);
+  size_t sim_unpulled_bytes = 0;
+  size_t peak_live = 0;
+  size_t max_piece = 0;
+  auto sim_stage = [&](const std::vector<StepPiece>& ps) {
+    for (const auto& p : ps) {
+      if (p.bytes == 0) continue;
+      sim_unpulled.push_back(p);
+      sim_unpulled_bytes += p.bytes;
+      if (p.bytes > max_piece) max_piece = p.bytes;
+    }
+    size_t total_live = sim_unpulled_bytes;
+    for (size_t b : sim_slot_bytes) total_live += b;
+    if (total_live > peak_live) peak_live = total_live;
+  };
+  auto sim_retire_slot = [&](int64_t issuer) {
+    sim_slot_bytes[slot_for_issuer(issuer)] = 0;
+  };
+  auto sim_pull = [&](int64_t issuer, const std::vector<StepPiece>& ps) {
+    const size_t slot = slot_for_issuer(issuer);
+    sim_slot_bytes[slot] = 0;
+    for (const auto& p : ps) {
+      if (p.bytes == 0) continue;
+      for (auto it = sim_unpulled.begin(); it != sim_unpulled.end(); ++it) {
+        if (it->object == p.object && it->offset == p.offset && it->bytes == p.bytes) {
+          sim_unpulled_bytes -= it->bytes;
+          sim_slot_bytes[slot] += it->bytes;
+          sim_unpulled.erase(it);
+          break;
+        }
+      }
+    }
+  };
+  sim_stage(lists_->stage_before_first);
+  sim_pull(-1, lists_->pull_before_first);
+  for (size_t si = 0; si < lists_->steps.size(); ++si) {
+    // Matches begin_step(si): commit_pending_pull_clears(slot(si)) runs before issue_stage(step.stage).
+    sim_retire_slot(int64_t(si));
+    sim_stage(lists_->steps[si].stage);
+    if (!lists_->steps[si].pull_for_next.empty()) {
+      sim_pull(int64_t(si), lists_->steps[si].pull_for_next);
+    }
   }
-  slot_pull_event_.assign(size_t(slots), -1);
-  stage_next_slot_ = 0;
+  if (peak_live == 0) return;
+  const size_t raw_cap = peak_live + max_piece;
+  stage_cap_ = (raw_cap + 4095u) & ~size_t(4095u);
+  CK(cudaHostAlloc(reinterpret_cast<void**>(&stage_buf_), stage_cap_, cudaHostAllocDefault));
+  stage_tail_ = 0;
+  stage_allocs_.clear();
+  stage_pending_.clear();
   if (!stage_running_) {
     stage_stop_ = false;
     stage_thread_ = std::thread([this] {
@@ -64,9 +105,10 @@ void StepExecutor::ensure_stage_pool() {
 void StepExecutor::issue_stage(const std::vector<StepPiece>& pieces) {
   if (pieces.empty()) return;
   ensure_stage_pool();
-  if (stage_ring_.empty()) {
+  if (!stage_buf_ || stage_cap_ == 0) {
     throw std::logic_error("paged StepExecutor::issue_stage: stage pieces but no staging ring (no lists?)");
   }
+  size_t batch_bytes = 0;
   for (const auto& p : pieces) {
     if (p.bytes == 0) continue;
     if (p.object < 0) throw std::invalid_argument("paged StepExecutor::issue_stage: negative object id");
@@ -75,18 +117,69 @@ void StepExecutor::issue_stage(const std::vector<StepPiece>& pieces) {
       throw std::out_of_range("paged StepExecutor::issue_stage: range exceeds VA for " + rec.name);
     if (!rec.host_ptr())
       throw std::logic_error("paged StepExecutor::issue_stage: no host copy to stage for " + rec.name);
-    const int slot = stage_next_slot_++ % int(stage_ring_.size());
-    if (slot_pull_event_[size_t(slot)] >= 0) {
-      // The previous pull from this slot must complete before the CPU overwrites it.
-      CK(cudaEventSynchronize(pull_done_[size_t(slot_pull_event_[size_t(slot)])]));
-      slot_pull_event_[size_t(slot)] = -1;
+    batch_bytes += p.bytes;
+  }
+  if (batch_bytes == 0) return;
+
+  // Keep consecutive pieces back-to-back in stage_buf_ when the whole batch fits without wrapping, or wrap
+  // per piece at the boundary so max_piece wrap slack suffices.
+  if (stage_tail_ + batch_bytes > stage_cap_) {
+    // Only pre-wrap the whole batch if [0, batch_bytes) doesn't collide with any unpulled entry.
+    bool can_prewrap = (batch_bytes <= stage_cap_);
+    for (const auto& a : stage_allocs_) {
+      if (a.pull_slot < 0 && a.offset < batch_bytes) {
+        can_prewrap = false;
+        break;
+      }
     }
+    if (can_prewrap) stage_tail_ = 0;
+  }
+
+  auto reserve_range = [&](size_t bytes) -> size_t {
+    if (bytes > stage_cap_) {
+      throw std::out_of_range("paged StepExecutor::issue_stage: piece (" + std::to_string(bytes) +
+                              " B) exceeds staging ring capacity (" + std::to_string(stage_cap_) + " B)");
+    }
+    if (stage_tail_ + bytes > stage_cap_) stage_tail_ = 0;
+    const size_t lo = stage_tail_;
+    const size_t hi = lo + bytes;
+    for (;;) {
+      int wait_slot = -1;
+      for (const auto& a : stage_allocs_) {
+        if (lo < a.offset + a.bytes && a.offset < hi) {
+          if (a.pull_slot < 0) {
+            throw std::logic_error("paged StepExecutor::issue_stage: staging ring overflow — range [" +
+                                   std::to_string(lo) + ", " + std::to_string(hi) +
+                                   ") overlaps unpulled staged entry [" + std::to_string(a.offset) + ", " +
+                                   std::to_string(a.offset + a.bytes) + ") in cap " + std::to_string(stage_cap_) +
+                                   " B");
+          }
+          wait_slot = a.pull_slot;
+          break;
+        }
+      }
+      if (wait_slot < 0) break;
+      CK(cudaEventSynchronize(pull_done_[size_t(wait_slot)]));
+      stage_allocs_.erase(std::remove_if(stage_allocs_.begin(), stage_allocs_.end(),
+                                         [wait_slot](const StageAlloc& a) { return a.pull_slot == wait_slot; }),
+                          stage_allocs_.end());
+    }
+    stage_tail_ = hi;
+    return lo;
+  };
+
+  for (const auto& p : pieces) {
+    if (p.bytes == 0) continue;
+    const auto& rec = table_.get(p.object);
+    const size_t dst_off = reserve_range(p.bytes);
+    const uint64_t aid = stage_next_alloc_id_++;
+    stage_allocs_.push_back({aid, dst_off, p.bytes, -1});
     StageJob job;
     job.seq = stage_next_seq_++;
     job.src = rec.host_ptr() + p.offset;
-    job.dst = stage_ring_[size_t(slot)];
+    job.dst = stage_buf_ + dst_off;
     job.bytes = p.bytes;
-    stage_pending_.push_back({p, slot, job.seq});
+    stage_pending_.push_back({p, aid, dst_off, job.seq});
     {
       std::lock_guard<std::mutex> lock(stage_mu_);
       stage_queue_.push(job);
@@ -115,13 +208,15 @@ void StepExecutor::stop_stage_pool() {
 }
 
 void StepExecutor::release_stage_ring() {
-  for (uint8_t* ptr : stage_ring_) {
-    if (ptr) (void)cudaFreeHost(ptr);
+  if (stage_buf_) {
+    (void)cudaFreeHost(stage_buf_);
+    stage_buf_ = nullptr;
   }
-  stage_ring_.clear();
-  slot_pull_event_.clear();
+  stage_cap_ = 0;
+  stage_tail_ = 0;
+  stage_allocs_.clear();
   stage_pending_.clear();
-  stage_next_slot_ = 0;
+  stage_done_.clear();
 }
 
 void StepExecutor::drain() noexcept {
@@ -188,6 +283,9 @@ void StepExecutor::commit_pending_pull_clears(size_t slot) {
     table_.clear_dirty_range(p.object, p.offset, p.bytes);
   }
   pending_pull_clears_[slot].clear();
+  stage_allocs_.erase(std::remove_if(stage_allocs_.begin(), stage_allocs_.end(),
+                                     [slot](const StageAlloc& a) { return a.pull_slot == int(slot); }),
+                      stage_allocs_.end());
 }
 
 void StepExecutor::commit_all_pull_clears() {
@@ -438,7 +536,7 @@ void StepExecutor::issue_pull(const std::vector<StepPiece>& pieces, cudaEvent_t 
       for (auto it = stage_pending_.begin(); it != stage_pending_.end(); ++it) {
         if (it->piece.object == p.object && it->piece.offset == p.offset && it->piece.bytes == p.bytes) {
           wait_stage(it->seq);
-          src_ptr = stage_ring_[size_t(it->slot)];
+          src_ptr = stage_buf_ + it->buf_off;
           consumed_stages.push_back(*it);
           stage_pending_.erase(it);
           break;
@@ -480,7 +578,9 @@ void StepExecutor::issue_pull(const std::vector<StepPiece>& pieces, cudaEvent_t 
     } catch (...) {
     }
     for (const auto& c : consumed_stages) {
-      if (c.slot >= 0 && size_t(c.slot) < slot_pull_event_.size()) slot_pull_event_[size_t(c.slot)] = -1;
+      stage_allocs_.erase(std::remove_if(stage_allocs_.begin(), stage_allocs_.end(),
+                                         [&c](const StageAlloc& a) { return a.id == c.alloc_id; }),
+                          stage_allocs_.end());
     }
     for (auto it = bound.rbegin(); it != bound.rend(); ++it) {
       try {
@@ -490,9 +590,20 @@ void StepExecutor::issue_pull(const std::vector<StepPiece>& pieces, cudaEvent_t 
     }
     throw;
   }
+  const int pull_slot = find_pull_slot(done_event);
   for (const auto& c : consumed_stages) {
-    if (c.slot >= 0 && size_t(c.slot) < slot_pull_event_.size()) {
-      slot_pull_event_[size_t(c.slot)] = find_pull_slot(done_event);
+    if (pull_slot >= 0) {
+      for (auto& a : stage_allocs_) {
+        if (a.id == c.alloc_id) {
+          a.pull_slot = pull_slot;
+          break;
+        }
+      }
+    } else {
+      // No ring slot (between-pass direct pull): copy_stream_ syncs right below, so retire immediately.
+      stage_allocs_.erase(std::remove_if(stage_allocs_.begin(), stage_allocs_.end(),
+                                         [&c](const StageAlloc& a) { return a.id == c.alloc_id; }),
+                          stage_allocs_.end());
     }
   }
 
@@ -787,14 +898,14 @@ void StepExecutor::begin_step(size_t step_index) {
       }
     }
 
-    // 3b. Stage this step's pageable pieces into the pinned ring (CPU thread, overlapped with compute).
+    // 3b. Retire the pull slot from ring_size_ steps ago before staging so completed H2D slices leave the
+    // staging ring ahead of this step's new staged bytes, then stage pageable pieces on the CPU copy thread.
+    commit_pending_pull_clears(cur);
     issue_stage(step.stage);
 
     // 4. Issue this step's pull_for_next on copy_stream_ so the H2D for step step_index+pull_ahead overlaps with
     // the compute between here and there.
     if (!step.pull_for_next.empty()) {
-      // This slot's previous pull (ring_size_ steps ago) must have completed before we overwrite its event.
-      commit_pending_pull_clears(cur);
       if (time_events_) CK(cudaEventRecord(timed_h2d_[step_index + 1].start, copy_stream_));
       issue_pull(step.pull_for_next, pull_done_[cur]);
       if (time_events_) {

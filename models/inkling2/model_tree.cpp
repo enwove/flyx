@@ -964,7 +964,11 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
       const uint64_t prow = uint64_t(std::max(uv.kv_spec.n_kv, 0)) * uint64_t(std::max(uv.kv_spec.head_dim, 0)) * (fp8 ? 1 : 2);
       const uint64_t srow = fp8 ? uint64_t(std::max(uv.kv_spec.n_kv, 0)) * sizeof(float) : 0;
       const uint64_t plane_bytes = uint64_t(std::max<int64_t>(uv.kv_spec.total_slots(req), 0)) * (prow + srow);
-      const int slices = uv.kv_spec.slice_count(req);
+      // Each K/V plane object is addressed in CUDA by a single base pointer (KvBuf::k/v, with
+      // KvBuf::ks/vs at scale_base), so all spans touched in a step (sink, wrapped ring segments,
+      // and FP8 scales) share slice 0: the walk takes their contiguous physical bounding box and
+      // the streaming arena places them as one linear block.
+      const int slices = 1;
       kv_obj[size_t(v)] = add_obj("K/V" + at + " K", ObjectKind::kv_exact, {OwnerKind::visit, v}, plane_bytes, slices,
                                   true, 0, vprov);
       kv_obj_v[size_t(v)] = add_obj("K/V" + at + " V", ObjectKind::kv_exact, {OwnerKind::visit, v}, plane_bytes,
@@ -1209,7 +1213,7 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
               if (plane == 1 && srow == 0) continue;
               const uint64_t row = plane == 0 ? prow : srow;
               const uint64_t base = plane == 0 ? 0 : scale_base;
-              st.uses.push_back({object, sp.slice, uint64_t(len) * row,
+              st.uses.push_back({object, 0, uint64_t(len) * row,
                                  sp.has_write ? Access::read_write : Access::read, uint64_t(w_len) * row, 0,
                                  base + uint64_t(slot_begin) * row, base + uint64_t(w_begin) * row});
             }

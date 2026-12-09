@@ -235,6 +235,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
   }
 
   // Phase 1: validate every object and step header BEFORE mutating ObjectTable or active lists.
+  const bool is_load_va_phase = (plan->phase == 2u || plan->phase == 3u);
   const size_t gran = dev_pool_.granule();
   std::unordered_set<uint64_t> seen_keys;
   seen_keys.reserve(plan->n_objects);
@@ -254,7 +255,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
                                   "' as streamed; captured CUDA graphs hold fixed pointers, so decode objects must be "
                                   "resident, lent, or host_read");
     }
-    if (plan->phase != 2u && fo.keep == FLYX_RES_KEEP_RESIDENT && fo.bytes > 0 && fo.resident == 0) {
+    if (!is_load_va_phase && fo.keep == FLYX_RES_KEEP_RESIDENT && fo.bytes > 0 && fo.resident == 0) {
       throw std::invalid_argument(std::string("paged PagedRuntime::load_plan: object '") + (fo.name ? fo.name : "") +
                                   "' declares keep=resident with resident=0");
     }
@@ -282,7 +283,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
     }
   }
   // Executable plans must fit the reservation made so far; phase-2 load publishes may grow it (phase 2 below).
-  if (workspace_id_ >= 0 && plan->max_workspace_bytes > 0 && plan->phase != 2u) {
+  if (workspace_id_ >= 0 && plan->max_workspace_bytes > 0 && !is_load_va_phase) {
     const size_t ws_rounded = vmm::round_up(size_t(plan->max_workspace_bytes), gran);
     if (ws_rounded > workspace_va_bytes_) {
       throw std::out_of_range("paged PagedRuntime::load_plan: workspace need (" + std::to_string(ws_rounded) +
@@ -359,7 +360,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
     sp.offset = size_t(fp.offset);
     sp.arena_offset = (fp.arena_offset == FLYX_RES_NO_ARENA_OFFSET) ? kNoArenaOffset : size_t(fp.arena_offset);
     sp.copy_group = fp.copy_group;
-    if (plan->phase != 2u && is_active(tid) && sp.bytes > 0) {
+    if (!is_load_va_phase && is_active(tid) && sp.bytes > 0) {
       const auto kit = tid_keep.find(tid);
       const bool obj_streamed = (kit != tid_keep.end() && kit->second == FLYX_RES_KEEP_STREAMED);
       if (sp.arena_offset != kNoArenaOffset) {
@@ -410,7 +411,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
     e.workspace_arena_offset = (fs.workspace_arena_offset == FLYX_RES_NO_ARENA_OFFSET)
                                    ? kNoArenaOffset
                                    : size_t(fs.workspace_arena_offset);
-    if (plan->phase != 2u && ws_active && e.workspace_bytes > 0 && e.workspace_arena_offset != kNoArenaOffset) {
+    if (!is_load_va_phase && ws_active && e.workspace_bytes > 0 && e.workspace_arena_offset != kNoArenaOffset) {
       if (plan->phase == 1u) {
         throw std::invalid_argument("paged PagedRuntime::load_plan: decode plan places workspace in streaming arena "
                                     "(captured CUDA graphs hold fixed pointers)");
@@ -478,8 +479,8 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
   // are its logical bytes for this request, not the grid-max VA reservation.
   // Pool simulation/prewarm stays gated on having any active class; resident collection is gated per object on
   // its own class bit only (M-8), so flipping the mask cannot conflate the two switches.
-  const bool simulate_pools = active_classes_mask_ != 0 && plan->phase != 2u;
-  const bool keep_resident_holds = plan->phase == 2u;
+  const bool simulate_pools = active_classes_mask_ != 0 && !is_load_va_phase;
+  const bool keep_resident_holds = is_load_va_phase;
   const size_t needed_arena_bytes = active_arena_end > 0 ? size_t(plan->stream_arena_bytes) : 0;
   std::vector<StepPiece> next_resident;
   if (!keep_resident_holds) {
@@ -586,13 +587,56 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
         }
       }
     }
-    // The pinned staging ring ((pull_ahead + 1) slots of the largest staged piece) is live for the whole pass
-    // alongside the write-back backing, so it adds to both the prewarm target and the cap check.
-    size_t max_stage_piece = 0;
-    for (const auto& p : next_lists.stage_before_first) max_stage_piece = std::max(max_stage_piece, p.bytes);
-    for (const auto& st : next_lists.steps)
-      for (const auto& p : st.stage) max_stage_piece = std::max(max_stage_piece, p.bytes);
-    const size_t stage_ring_bytes = max_stage_piece > 0 ? size_t(pull_ahead + 1) * max_stage_piece : 0;
+    // The pinned staging ring (exact simulated peak in-flight staged bytes + one max-batch wrap slack,
+    // matching StepExecutor::ensure_stage_pool) is live for the whole pass alongside write-back backing.
+    size_t stage_ring_bytes = 0;
+    {
+      const size_t n_slots = size_t(std::max(1, pull_ahead)) + 1;
+      auto slot_of = [n_slots](int64_t issuer) -> size_t {
+        int64_t s = issuer % int64_t(n_slots);
+        if (s < 0) s += int64_t(n_slots);
+        return size_t(s);
+      };
+      std::vector<StepPiece> sim_unpulled;
+      std::vector<size_t> sim_slot_bytes(n_slots, 0);
+      size_t sim_unpulled_bytes = 0, peak_stage_live = 0, max_stage_piece = 0;
+      auto sim_stage = [&](const std::vector<StepPiece>& ps) {
+        for (const auto& p : ps) {
+          if (p.bytes == 0) continue;
+          sim_unpulled.push_back(p);
+          sim_unpulled_bytes += p.bytes;
+          if (p.bytes > max_stage_piece) max_stage_piece = p.bytes;
+        }
+        size_t total_live = sim_unpulled_bytes;
+        for (size_t b : sim_slot_bytes) total_live += b;
+        if (total_live > peak_stage_live) peak_stage_live = total_live;
+      };
+      auto sim_pull = [&](int64_t issuer, const std::vector<StepPiece>& ps) {
+        const size_t slot = slot_of(issuer);
+        sim_slot_bytes[slot] = 0;
+        for (const auto& p : ps) {
+          if (p.bytes == 0) continue;
+          for (auto it = sim_unpulled.begin(); it != sim_unpulled.end(); ++it) {
+            if (it->object == p.object && it->offset == p.offset && it->bytes == p.bytes) {
+              sim_unpulled_bytes -= it->bytes;
+              sim_slot_bytes[slot] += it->bytes;
+              sim_unpulled.erase(it);
+              break;
+            }
+          }
+        }
+      };
+      sim_stage(next_lists.stage_before_first);
+      sim_pull(-1, next_lists.pull_before_first);
+      for (size_t si = 0; si < next_lists.steps.size(); ++si) {
+        sim_slot_bytes[slot_of(int64_t(si))] = 0;
+        sim_stage(next_lists.steps[si].stage);
+        if (!next_lists.steps[si].pull_for_next.empty()) sim_pull(int64_t(si), next_lists.steps[si].pull_for_next);
+      }
+      if (peak_stage_live > 0) {
+        stage_ring_bytes = (peak_stage_live + max_stage_piece + 4095u) & ~size_t(4095u);
+      }
+    }
     host_prewarm_bytes = host_peak + stage_ring_bytes;
     const size_t dev_cap = dev_pool_.cap_bytes();
     if (dev_cap < std::numeric_limits<size_t>::max() && peak_dev_bytes > dev_cap) {
@@ -624,7 +668,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
   //    new resident pins (eliminating the decode-union-prefill peak spike).
   // 3. Map/grow the streaming arena (grow-only across prefill publishes; never unmapped during a pass) and acquire
   //    new pins and grow deltas; on failure, roll back everything from dev_pool_'s still-cached free list.
-  if (plan->phase == 2u && plan->stream_arena_bytes > 0 && table_.stream_arena_mapped_bytes() == 0) {
+  if (is_load_va_phase && plan->stream_arena_bytes > 0 && table_.stream_arena_mapped_bytes() == 0) {
     table_.reserve_stream_arena_va(size_t(plan->stream_arena_bytes));
   }
   struct PendingShrink {
@@ -742,6 +786,9 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
   pull_ahead_ = pull_ahead;
   peak_bytes_ = plan->peak_bytes;
   if (simulate_pools) simulated_peak_dev_bytes_ = peak_dev_bytes;
+  if (plan->host_peak_bytes > reserved_host_pool_bytes_) {
+    reserved_host_pool_bytes_ = size_t(plan->host_peak_bytes);
+  }
   plan_rows_ = plan->rows;
   plan_sub_rows_ = plan->sub_rows;
   plan_order_ = plan->order;
