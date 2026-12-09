@@ -105,20 +105,23 @@ std::vector<WorkspaceOp> attention_workspace_ops(const PhysicalLayerSpec& l, int
   const uint64_t q_buf_dim = std::max<uint64_t>(q_dim, H);  // state.cpp:871 (qbuf aliases h)
   const uint64_t attn_k_max = looped ? std::max<uint64_t>(2 * H, q_dim) : std::max<uint64_t>(H, q_dim);
 
+  const auto a256 = [](uint64_t b) { return op_sizing::align_up(b, op_sizing::kBufferAlignBytes); };
   std::vector<WorkspaceItem> attn_items = {
-      {"projections", r * proj * sizeof(float)},
-      {"attention output rows", r * q_dim * sizeof(float)},
-      {"queries", r * q_buf_dim * sizeof(float)},
-      {"split-K partials", op_sizing::rel_attention_partial_bytes(rows, l.n_heads, l.head_dim, l.d_rel, prefill)},
-      {"softmax state", op_sizing::flash_state_bytes(rows, l.n_heads, l.head_dim)},
-      {"mixed inputs", r * nq * H * sizeof(float)},
-      {"relative inputs and sinks", r * nh * u(l.d_rel) * sizeof(float) + r * nh * sizeof(float)},
-      {"K/V shortconv inputs", r * 2 * kv_dim * sizeof(float)},
+      {"projections", a256(r * proj * sizeof(float))},
+      {"attention output rows", a256(r * q_dim * sizeof(float))},
+      {"queries", a256(r * q_buf_dim * sizeof(float))},
+      {"split-K partials",
+       a256(op_sizing::rel_attention_partial_bytes(rows, l.n_heads, l.head_dim, l.d_rel, prefill))},
+      {"softmax state", a256(op_sizing::flash_state_bytes(rows, l.n_heads, l.head_dim))},
+      {"mixed inputs", a256(r * nq * H * sizeof(float))},
+      {"relative inputs", a256(r * nh * u(l.d_rel) * sizeof(float))},
+      {"sinks", a256(r * nh * sizeof(float))},
+      {"K/V shortconv inputs", a256(r * 2 * kv_dim * sizeof(float))},
   };
-  if (global) attn_items.push_back({"dynamic shortconv taps", r * 2 * u(l.n_kv) * u(l.conv) * sizeof(float)});
+  if (global) attn_items.push_back({"dynamic shortconv taps", a256(r * 2 * u(l.n_kv) * u(l.conv) * sizeof(float))});
   if (looped && include_compact_loop_msg_scratch) {
     // Attention mixes 4 loop messages (layers.cpp:1948), consumes [0..2] inside Attention, and outputs [3] to MoE.
-    attn_items.push_back({"attention loop messages (q,k,v)", 3 * r * H * sizeof(float)});
+    attn_items.push_back({"attention loop messages (q,k,v)", a256(3 * r * H * sizeof(float))});
   }
   // Backend scratch_bytes uses model-wide RowNeeds::q8 (true whenever any dense or expert weight is a GGML block type).
   attn_items.push_back(
@@ -127,9 +130,9 @@ std::vector<WorkspaceOp> attention_workspace_ops(const PhysicalLayerSpec& l, int
   std::vector<WorkspaceOp> ops;
   if (looped) {
     std::vector<WorkspaceItem> loop_items = {
-        {"concatenated and gated inputs", r * (2 * H + 2 * H) * sizeof(float)},
-        {"gate", r * u(loop_rank) * sizeof(float)},
-        {"gate scratch", op_sizing::loop_control_gate_scratch_bytes(rows, loop_rank)},
+        {"concatenated and gated inputs", a256(r * (2 * H + 2 * H) * sizeof(float))},
+        {"gate", a256(r * u(loop_rank) * sizeof(float))},
+        {"gate scratch", a256(op_sizing::loop_control_gate_scratch_bytes(rows, loop_rank))},
     };
     ops.push_back({"loop control", items_total(loop_items), std::move(loop_items)});
   }
@@ -149,15 +152,17 @@ WorkspaceOp moe_workspace_op(const PhysicalLayerSpec& l, int hidden, int loop_ra
   const uint64_t moe_stage =
       op_sizing::moe_stage_bytes(rows, hidden, l.top_k, l.inter, prefill, l.expert_dtype,
                                  !per_layer_dtype && model_has_q8_experts);
+  const auto a256 = [](uint64_t b) { return op_sizing::align_up(b, op_sizing::kBufferAlignBytes); };
   std::vector<WorkspaceItem> moe_items = {
-      {"router logits", r * u(l.n_experts) * sizeof(float)},
-      {"expert ids and weights", r * top_k * (sizeof(int32_t) + sizeof(float))},
-      {"gate|up rows per pair (down aliases them)", r * top_k * std::max<uint64_t>(2 * inter, H) * sizeof(float)},
-      {"activated rows per pair", r * top_k * inter * sizeof(float)},
+      {"router logits", a256(r * u(l.n_experts) * sizeof(float))},
+      {"expert ids", a256(r * top_k * sizeof(int32_t))},
+      {"expert weights", a256(r * top_k * sizeof(float))},
+      {"gate|up rows per pair (down aliases them)", a256(r * top_k * std::max<uint64_t>(2 * inter, H) * sizeof(float))},
+      {"activated rows per pair", a256(r * top_k * inter * sizeof(float))},
       {"pairs and tasks", op_sizing::moe_pairs_and_tasks_bytes(rows, l.top_k)},
-      {"staged expert inputs", moe_stage},
-      {"mixed input", r * H * sizeof(float)},
-      {"normed input", r * H * sizeof(float)},
+      {"staged expert inputs", a256(moe_stage)},
+      {"mixed input", a256(r * H * sizeof(float))},
+      {"normed input", a256(r * H * sizeof(float))},
       {"GEMM staging", moe_scratch},
   };
   return {"moe", items_total(moe_items), std::move(moe_items)};
@@ -400,7 +405,7 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec) {
     emb.inputs.push_back({"tokens", TokenIds{0, FLYX_DT_I32}, ObjectKind::row_result, false, 0});
     emb.outputs.push_back({"hidden", HiddenVector{H, FLYX_DT_F32}, ObjectKind::row_result, false, 0});
     emb.scratch_fn = [H](int rows, bool) -> std::vector<WorkspaceOp> {
-      const uint64_t b = u(rows) * u(H) * sizeof(float);
+      const uint64_t b = op_sizing::align_up(u(rows) * u(H) * sizeof(float), op_sizing::kBufferAlignBytes);
       return {{"embed norm", b, {{"embed norm", b}}}};
     };
     root.children.push_back(std::move(emb));
@@ -607,10 +612,10 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec) {
                             false, 0});
     const bool q8_head = head.dims.hc;
     head.scratch_fn = [H, q8_head](int rows, bool prefill) -> std::vector<WorkspaceOp> {
-      const uint64_t mix_b = u(rows) * u(H) * sizeof(float);
+      const uint64_t mix_b = op_sizing::align_up(u(rows) * u(H) * sizeof(float), op_sizing::kBufferAlignBytes);
       const int head_rows = prefill ? 1 : rows;
       const uint64_t gemm_sc = op_sizing::gemm_scratch_bytes(head_rows, H, q8_head);
-      const uint64_t norm_h = u(head_rows) * u(H) * sizeof(float);
+      const uint64_t norm_h = op_sizing::align_up(u(head_rows) * u(H) * sizeof(float), op_sizing::kBufferAlignBytes);
       return {{"bank mix", mix_b, {{"bank mix", mix_b}}},
               {"head", gemm_sc + norm_h, {{"GEMM staging", gemm_sc}, {"normed input", norm_h}}}};
     };
@@ -1549,7 +1554,12 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
           st.uses.push_back({drafter_kv[ki], 0, d_seen, Access::read_write, d_wb, 0, 0, d_seen - d_wb});
         }
         for (int t : co.taps) add_hv_use(st, t, hv_hidden, ctx, Access::read);
-        const uint64_t ctx_bufs = u(ctx.rows) * (u(dh) + 2 * u(dnkv) * u(dhd)) * sizeof(float) * u(dlayers);
+        const uint64_t cx_b =
+            op_sizing::align_up(u(ctx.rows) * u(dh) * sizeof(float) * u(dlayers), op_sizing::kBufferAlignBytes);
+        const uint64_t ckv_b = op_sizing::align_up(u(ctx.rows) * 2 * u(dnkv) * u(dhd) * sizeof(float) * u(dlayers),
+                                                   op_sizing::kBufferAlignBytes);
+        const uint64_t hp_b = op_sizing::align_up(u(ctx.rows) * u(H) * sizeof(float), op_sizing::kBufferAlignBytes);
+        const uint64_t ctx_bufs = cx_b + ckv_b + hp_b;
         const uint64_t ctx_scratch = op_sizing::gemm_scratch_bytes(ctx.rows, std::max(dh, H), model_has_q8_gemm);
         const uint64_t ws_b = ctx_bufs + ctx_scratch;
         st.workspace_ops = {{"context", ws_b, {{"context", ctx_bufs}, {"GEMM staging", ctx_scratch}}}};
