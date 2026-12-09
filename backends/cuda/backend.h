@@ -138,7 +138,9 @@ inline void destroy_side(SideStream& s) {
 //   round_glu=0           a round's GLU in a kernel of its own, not in the gate|up GEMM (block weights, 8 bits)
 //   side_stream=0         a round's narrow GEMMs of a stack after its wide ones, not beside them on a second stream
 //   round_wide=16|32      a wide round's rows of a GEMM on packed weights in 8 bits a launch takes (the GPU table's
-//                         blocks_round_wide, else 16); the same bits
+//                         blocks_round_wide, else 16).  A release build compiles the kernel of a 32-row launch for
+//                         the architectures of the GPU tables that name blocks_round_wide and refuses 32 at the
+//                         load on another; FLYX_TUNE_CANDIDATES=ON has it on every architecture.  The same bits.
 //   batch_rows=16..64     the rows a round of several sequences takes in all (the GPU's own table's batch_rows, else
 //                         16), on a model whose shared rounds take a wide round's rows: its sessions are laid out
 //                         for them (16 on any other model, whatever the option says); the same bits
