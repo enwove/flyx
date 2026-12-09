@@ -9,6 +9,7 @@
 #include "backends/cuda/kernels/attention_prefill.h"
 #include "backends/cuda/kernels/moe_blocks_ops.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
+#include "backends/cuda/runtime/paged/bind_rows.h"
 #include "backends/cuda/runtime/paged/class_bindings.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/vmm.h"
@@ -403,11 +404,14 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   const size_t loop_depth = lm ? size_t(std::max(lm->loop_depth, 1)) : size_t(n.max_bank);
 
   if (prefill) {
-    // Carried prefill buffers only; all per-step temporaries (including loop_msg) are mapped on demand in the paged
-    // workspace (carve_prefill_workspace).
+    // Carried prefill buffers only; all per-step temporaries (including loop_msg) live in the paged workspace
+    // (carve_prefill_workspace). Class 5 (row_result) owns prefill x and every AttnRes/loop bank entry via the
+    // streaming arena / ObjectTable (bind_rows.h), so carried row-bank slabs (res_bank, prelude_*, loop_bank*) are
+    // deleted from prefill with no fallback; non-manifest models (n.max_bank == 0 && !has_paged_row_results) keep x.
+    const bool paged_rows = (n.max_bank > 0) || paged::has_paged_row_results(m);
     b->tokens = static_cast<int*>(alloc(across_layers(sizeof(int))));
     b->choice = static_cast<int*>(alloc(size_t(R) * sizeof(int)));
-    b->x = carry_floats(H);
+    if (!paged_rows) b->x = carry_floats(H);
     if (n.hc_streams) {
       b->hc_wide = f(size_t(R) * n.hc_streams * H);
       b->hc_norm = f(size_t(R) * n.hc_streams * H);
@@ -415,15 +419,6 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
     }
     if (n.feats) b->feats = carry_floats(n.feats);      // DFlash2/DSpark taps survive across layers
     if (n.per_layer) b->pli = carry_floats(n.per_layer);  // every layer reads its slice
-    if (n.max_bank > 0) {
-      b->res_bank = carry_floats(res_depth * H);
-      if (n.max_loop_rank > 0) {
-        b->prelude_cur = carry_floats(H);
-        b->prelude_blocks = carry_floats(prelude_depth * H);
-        b->loop_bank = carry_floats(loop_depth * H);
-        b->loop_bank_out = carry_floats(H);
-      }
-    }
     (void)enclosing_rows;
     return;
   }
@@ -629,14 +624,9 @@ RowBufs layer_major_slot(const flyx_bmodel* m, const LayerMajor& lm, const RowBu
   const size_t R = size_t(lm.sub_rows), H = size_t(m->hidden), j = size_t(slot);
   RowBufs v = b;
   v.tokens = b.tokens + first_row;
-  v.x = b.x + j * R * H;
+  if (b.x) v.x = b.x + j * R * H;
   if (b.feats) v.feats = b.feats + j * R * size_t(n.feats);
   if (b.pli) v.pli = b.pli + j * R * size_t(n.per_layer);
-  if (b.res_bank) v.res_bank = b.res_bank + j * size_t(std::max(lm.res_depth, 1)) * R * H;
-  if (b.prelude_cur) v.prelude_cur = b.prelude_cur + j * R * H;
-  if (b.prelude_blocks) v.prelude_blocks = b.prelude_blocks + j * size_t(std::max(lm.prelude_depth, 1)) * R * H;
-  if (b.loop_bank) v.loop_bank = b.loop_bank + j * size_t(std::max(lm.loop_depth, 1)) * R * H;
-  if (b.loop_bank_out) v.loop_bank_out = b.loop_bank_out + j * R * H;
   if (b.loop_msg) v.loop_msg = b.loop_msg + j * size_t(4) * R * H;
   return v;
 }

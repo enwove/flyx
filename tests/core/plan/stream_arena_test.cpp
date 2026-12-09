@@ -340,6 +340,41 @@ void run_real_model_suite(const std::string& plans_dir, const std::string& model
     check(plan::build_hand_plan_walk(ring2, g.manifest, &wp, &err), "ring2 Mode A g8");
     run_case("32K ring-2 Mode A (g=8)", g.manifest, wp);
   }
+  // 1b. 32K ring-2 pageable (Mode A g=8): compare active-class mask before Class 5 (Classes 1-4) vs after (Classes 1-5)
+  {
+    plan::HandPlan ring2_pg;
+    check(plan::load_hand_plan_file(plans_dir + "/inkling2-32k-ring2-pageable.json", &ring2_pg, &err),
+          "load ring2 pageable plan");
+    const ManifestRequest pg_req = plan::hand_plan_request(ring2_pg, base);
+    ManifestGenOptions opt;
+    opt.granularity = StepGranularity::layer_visit;
+    opt.expert_group_size = 8;
+    opt.per_layer_moe_stage_dtype = false;
+    const auto g = inkling2::generate_manifest(tree, pg_req, opt);
+    plan::WalkPlan wp;
+    check(plan::build_hand_plan_walk(ring2_pg, g.manifest, &wp, &err), "ring2 pageable Mode A g8");
+    run_case("32K ring-2 pageable Mode A (g=8)", g.manifest, wp);
+
+    const uint32_t mask_c14 = (1u << uint32_t(ObjectKind::kv_exact)) | (1u << uint32_t(ObjectKind::recurrent_state)) |
+                              (1u << uint32_t(ObjectKind::dense_weights)) | (1u << uint32_t(ObjectKind::expert_group)) |
+                              (1u << uint32_t(ObjectKind::embed_weights)) | (1u << uint32_t(ObjectKind::head_weights));
+    const uint32_t mask_c15 = mask_c14 | (1u << uint32_t(ObjectKind::row_result));
+    auto dump_mask = [&](const char* tag, uint32_t mask) {
+      plan::WalkOptions wmo = wo;
+      wmo.stream_arena_kind_mask = mask;
+      const plan::WalkResult wrm = plan::walk(g.manifest, wp, wmo);
+      check(wrm.valid, std::string("ring2 pageable walk valid (") + tag + ")");
+      const double mib = double(1ull << 20);
+      std::printf("  %-44s | vram_peak=%8.2f MiB (s%d) | arena_peak=%8.2f MiB (s%d) | arena=%8.2f MiB | "
+                  "pinned_peak=%8.2f MiB (s%d) | pageable=%8.2f MiB\n",
+                  tag, double(wrm.peak_bytes) / mib, wrm.peak_step, double(wrm.arena_peak_bytes) / mib,
+                  wrm.arena_peak_step, double(wrm.stream_arena_bytes) / mib, double(wrm.host_peak_bytes) / mib,
+                  wrm.host_peak_step, double(wrm.pageable_bytes) / mib);
+    };
+    dump_mask("ring2-pageable [before: Classes 1-4 mask]", mask_c14);
+    dump_mask("ring2-pageable [after:  Classes 1-5 mask]", mask_c15);
+    dump_mask("ring2-pageable [unmasked full manifest]", ~0u);
+  }
   // 2. 32K ring-2 Mode B (g=8 and g=1, default and hold_between_uses=1 on row_result)
   for (int eg : {8, 1}) {
     ManifestGenOptions opt;

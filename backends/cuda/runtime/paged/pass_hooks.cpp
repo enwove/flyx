@@ -52,13 +52,14 @@ void PagedPassScope::build_active_lists() {
 }
 
 PagedPassScope::PagedPassScope(flyx_bmodel* m, cudaStream_t st, int pass_rows, int sub_rows, bool layer_major,
-                               bool active, bool release_on_exit, flyx_seq* seq)
-    : m_(m), seq_(seq), st_(st), active_(active), release_on_exit_(release_on_exit) {
+                               bool active, bool release_on_exit, flyx_seq* seq, bool aligned_slices)
+    : m_(m), seq_(seq), st_(st), pass_rows_(pass_rows), active_(active), release_on_exit_(release_on_exit) {
   if (!active_ || !m_) return;
   if (m_->paged) {
     start_exec_vmm_ = m_->paged->executor().stats().vmm;
     const bool plan_matches =
-        m_->paged->has_plan() && !m_->paged->lists().steps.empty() && m_->paged->plan_rows() == pass_rows &&
+        aligned_slices && m_->paged->has_plan() && !m_->paged->lists().steps.empty() &&
+        m_->paged->plan_rows() == pass_rows &&
         ((layer_major && m_->paged->plan_order() == 1 && m_->paged->plan_sub_rows() == sub_rows) ||
          (layer_major && sub_rows >= pass_rows && m_->paged->plan_order() == 0) ||
          (!layer_major && (m_->paged->plan_order() == 0 ||
@@ -68,11 +69,75 @@ PagedPassScope::PagedPassScope(flyx_bmodel* m, cudaStream_t st, int pass_rows, i
       m_->paged->executor().start_pass(active_lists_, st_, /*time_events=*/m_->verbose != 0);
       plan_active_ = true;
     } else if (seq) {
-      // No matching published plan (load calibration's scratch sequence): map the bound caches' ranges
-      // directly (bind_kv.h) and hold them until the next load_plan, as the workspace direct path
-      // below maps its VA. The step executor stays out of it.
+      // No matching published plan (load calibration's scratch sequence or unaligned multi-slice cut): map the
+      // bound caches' ranges directly (bind_kv.h) and hold them until the next load_plan, as the workspace direct
+      // path below maps its VA. The step executor stays out of it.
       direct_kv_ = ensure_direct_kv_mapped(m_, seq, st_);
     }
+  }
+}
+
+void PagedPassScope::attach_row_states(ResState* states, const int* slice_first_rows, const int* slice_rows,
+                                       int count) {
+  if (!active_ || !m_ || !states || !slice_first_rows || !slice_rows || count <= 0) return;
+  if (!has_paged_row_results(m_)) return;
+  if (!resolve_paged_hidden_objects(m_, /*chunk=*/0, &hidden_ids_)) return;
+
+  const size_t row_bytes = size_t(m_->hidden) * sizeof(float);
+  row_states_.assign(size_t(count), PagedRowState{});
+  attached_states_.resize(size_t(count), nullptr);
+  slice_offsets_.resize(size_t(count), 0);
+  slice_bytes_.resize(size_t(count), 0);
+  for (int j = 0; j < count; ++j) {
+    attached_states_[size_t(j)] = &states[j];
+    slice_offsets_[size_t(j)] = size_t(slice_first_rows[j]) * row_bytes;
+    slice_bytes_[size_t(j)] = size_t(slice_rows[j]) * row_bytes;
+    states[j].paged_rows = &row_states_[size_t(j)];
+  }
+
+  if (!plan_active_) {
+    // No matching published plan (direct api->prefill, calibration scratch, or unaligned multi-slice cut): map
+    // hidden[0..V] directly on their fixed VAs for this pass and release them on pass exit.
+    const size_t total_bytes = size_t(pass_rows_) * row_bytes;
+    if (total_bytes == 0) return;
+    auto& objs = m_->paged->objects();
+    direct_row_bytes_ = total_bytes;
+    direct_row_objs_.reserve(hidden_ids_.size());
+    for (int tid : hidden_ids_) {
+      if (tid < 0) continue;
+      objs.acquire_device_range(tid, 0, total_bytes, &direct_vmm_);
+      direct_row_objs_.push_back(tid);
+    }
+  }
+}
+
+void PagedPassScope::bind_row_step(int kind, int visit, int slice, bool need_loop, Pass* p) {
+  if (!rows_active() || !p || !p->res || slice < 0 || size_t(slice) >= row_states_.size()) return;
+  rebind_step_row_pointers(m_, kind, visit, hidden_ids_, slice_offsets_[size_t(slice)], slice_bytes_[size_t(slice)],
+                           need_loop, p->res, &p->v.b);
+}
+
+void PagedPassScope::restore_and_release_rows() noexcept {
+  for (size_t j = 0; j < attached_states_.size(); ++j) {
+    if (!attached_states_[j]) continue;
+    try {
+      restore_fixed_row_pointers(m_, attached_states_[j], slice_offsets_[j]);
+    } catch (...) {
+    }
+    attached_states_[j]->paged_rows = nullptr;
+  }
+  attached_states_.clear();
+  if (!direct_row_objs_.empty() && m_ && m_->paged) {
+    if (st_) (void)cudaStreamSynchronize(st_);
+    auto& objs = m_->paged->objects();
+    for (auto it = direct_row_objs_.rbegin(); it != direct_row_objs_.rend(); ++it) {
+      try {
+        objs.release_device_range(*it, 0, direct_row_bytes_, &direct_vmm_);
+      } catch (...) {
+      }
+    }
+    direct_row_objs_.clear();
+    direct_row_bytes_ = 0;
   }
 }
 
@@ -94,10 +159,12 @@ PagedPassScope::~PagedPassScope() {
       }
       if (seq_) restore_fixed_kv_pointers(m_, seq_);
       if (has_paged_weights(m_)) restore_fixed_weight_pointers(m_, st_);
+      restore_and_release_rows();
       if (release_on_exit_ && !has_paged_weights(m_) && m_->paged->device_pool().lent_bytes() == 0) {
         m_->paged->device_pool().trim(0, &direct_vmm_);
       }
     } else {
+      restore_and_release_rows();
       unmap_prefill_workspace(m_, st_, release_on_exit_);
     }
 
@@ -136,6 +203,7 @@ PagedPassScope::~PagedPassScope() {
       } catch (...) {
       }
     }
+    restore_and_release_rows();
   }
 }
 
@@ -194,7 +262,7 @@ uint8_t* PagedPassScope::begin_step(int kind, int visit, int slice, size_t min_w
         }
       return base_;
     }
-    if (has_paged_weights(m_)) {
+    if (has_paged_weights(m_) || rows_active()) {
       throw std::logic_error("PagedPassScope::begin_step: step mismatch at cursor=" + std::to_string(cursor_) +
                              " (expected kind=" + std::to_string(kind) + " visit=" + std::to_string(visit) +
                              " slice=" + std::to_string(slice) + ")");

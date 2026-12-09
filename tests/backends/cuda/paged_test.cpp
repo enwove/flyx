@@ -4,6 +4,7 @@
 #include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/alloc_audit.h"
 #include "backends/cuda/runtime/paged/bind_kv.h"
+#include "backends/cuda/runtime/paged/bind_rows.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/runtime/paged/object_table.h"
 #include "backends/cuda/runtime/paged/page_pool.h"
@@ -2688,6 +2689,416 @@ void test_stream_arena_overlap_guard() {
   EXPECT(table.stream_arena_live_bytes() == 0);
 }
 
+// Class 5 (row results): end-to-end streaming-arena rebinding, spill/re-pull at a different arena offset,
+// resident fixed-VA stability, LOOP_PRELUDE/LOOP_NEXT logical-ID tracking, walk-driven release_host, and
+// pass-exit restore_fixed_row_pointers.
+void test_stream_arena_rebind_row_pointers_and_restore() {
+  flyx_bmodel bm;
+  bm.hidden = 256;
+  bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
+  PagedRuntime& rt = *bm.paged;
+  const size_t g = rt.device_pool().granule();
+  const int rows = 64;
+  const size_t row_bytes = size_t(rows) * size_t(bm.hidden) * sizeof(float);  // 64 KiB (256-byte aligned)
+
+  using namespace flyx::interfaces;
+  ResourceManifest m;
+  auto add = [&](const char* name, ObjectKind kind, OwnerKind ok, int idx, int part, size_t bytes) {
+    ResourceObject o;
+    o.name = name;
+    o.kind = kind;
+    o.owner = {ok, idx};
+    o.part = part;
+    o.bytes = bytes;
+    o.slices = 1;
+    o.persistent = false;
+    return m.add_object(std::move(o));
+  };
+
+  // hidden[0] (embed), hidden[1] (visit 0, resident fixed VA), hidden[2] (visit 1, streamed + spilled + re-pulled),
+  // hidden[3] (visit 2, streamed), hidden[4] (visit 3, streamed), plus a large blocker object forcing hidden[2]'s
+  // re-pull at step 4 (visit 3) to land at a different streaming-arena offset than its initial write at step 2.
+  const int h0 = add("embedding output", ObjectKind::row_result, OwnerKind::model, 0, 0, row_bytes);
+  const int h1 = add("output of visit 0", ObjectKind::row_result, OwnerKind::visit, 0, 0, row_bytes);
+  const int h2 = add("output of visit 1", ObjectKind::row_result, OwnerKind::visit, 1, 0, row_bytes);
+  const int h3 = add("output of visit 2", ObjectKind::row_result, OwnerKind::visit, 2, 0, row_bytes);
+  const int h4 = add("output of visit 3", ObjectKind::row_result, OwnerKind::visit, 3, 0, row_bytes);
+  const int blocker = add("arena_offset_blocker", ObjectKind::dense_weights, OwnerKind::layer, 99, 0, 4 * row_bytes);
+
+  // Steps: 0=embed(w h0), 1=v0(r h0, w h1), 2=v1(r h0,h1, w h2), 3=v2(r h0,h1,blocker, w h3; h2 NOT used -> spills!),
+  //        4=v3 looped(r h0,h1,h2,h3,blocker, w h4; h2 re-pulled at different offset!), 5=head(r h0,h1,h2,h4).
+  ResourceStep s0, s1, s2, s3, s4, s5;
+  s0.kind = StepKind::embed;
+  s0.name = "embed";
+  s0.rows = rows;
+  s0.uses = {{h0, 0, row_bytes, Access::write, row_bytes, 0, 0, 0}};
+
+  s1.kind = StepKind::layer;
+  s1.name = "v0";
+  s1.visit = 0;
+  s1.physical_layer = 0;
+  s1.rows = rows;
+  s1.uses = {{h0, 0, row_bytes, Access::read, 0, 0, 0, 0},
+             {h1, 0, row_bytes, Access::write, row_bytes, 0, 0, 0}};
+
+  s2.kind = StepKind::layer;
+  s2.name = "v1";
+  s2.visit = 1;
+  s2.physical_layer = 1;
+  s2.rows = rows;
+  s2.uses = {{h0, 0, row_bytes, Access::read, 0, 0, 0, 0},
+             {h1, 0, row_bytes, Access::read, 0, 0, 0, 0},
+             {h2, 0, row_bytes, Access::write, row_bytes, 0, 0, 0}};
+
+  s3.kind = StepKind::layer;
+  s3.name = "v2";
+  s3.visit = 2;
+  s3.physical_layer = 2;
+  s3.rows = rows;
+  s3.uses = {{h0, 0, row_bytes, Access::read, 0, 0, 0, 0},
+             {h1, 0, row_bytes, Access::read, 0, 0, 0, 0},
+             {h3, 0, row_bytes, Access::write, row_bytes, 0, 0, 0}};
+
+  s4.kind = StepKind::layer;
+  s4.name = "v3_looped";
+  s4.visit = 3;
+  s4.physical_layer = 1;
+  s4.rows = rows;
+  s4.uses = {{h0, 0, row_bytes, Access::read, 0, 0, 0, 0},
+             {h1, 0, row_bytes, Access::read, 0, 0, 0, 0},
+             {h2, 0, row_bytes, Access::read, 0, 0, 0, 0},
+             {h3, 0, row_bytes, Access::read, 0, 0, 0, 0},
+             {blocker, 0, 4 * row_bytes, Access::read, 0, 0, 0, 0},
+             {h4, 0, row_bytes, Access::write, row_bytes, 0, 0, 0}};
+
+  s5.kind = StepKind::head;
+  s5.name = "head";
+  s5.rows = rows;
+  s5.uses = {{h0, 0, row_bytes, Access::read, 0, 0, 0, 0},
+             {h1, 0, row_bytes, Access::read, 0, 0, 0, 0},
+             {h2, 0, row_bytes, Access::read, 0, 0, 0, 0},
+             {h4, 0, row_bytes, Access::read, 0, 0, 0, 0}};
+
+  m.steps = {s0, s1, s2, s3, s4, s5};
+  m.visits = 4;
+
+  flyx::plan::WalkPlan wp = flyx::plan::floor_plan(m);
+  wp.keep[size_t(h1)] = flyx::plan::Keep::resident;  // mixed: h1 resident fixed VA, others streamed in arena
+  const auto wr = flyx::plan::walk(m, wp);
+  EXPECT(wr.valid);
+  EXPECT(wr.d2h_total == row_bytes);  // h2 written back at step 2 (gap at step 3)
+  ManifestRequest req;
+  req.phase = ManifestPhase::prefill;
+  req.rows = rows;
+  req.pass_rows = rows;
+  const auto flat = flyx::plan::flatten_resource_plan(m, wr, req, g, nullptr, &wp);
+  rt.load_plan(flat.c_plan());
+
+  auto tid_of = [&](int oid) { return rt.find_object_by_key(flat.objects[size_t(oid)].key); };
+  uint8_t* blocker_host = nullptr;
+  CK(cudaHostAlloc(reinterpret_cast<void**>(&blocker_host), 4 * row_bytes, cudaHostAllocDefault));
+  std::memset(blocker_host, 0x77, 4 * row_bytes);
+  rt.objects().bind_external_host(tid_of(blocker), blocker_host, true, 4 * row_bytes);
+
+  CudaStream compute;
+  compute.create();
+  auto read_u32 = [&](const float* dev_ptr) {
+    uint32_t val = 0;
+    CK(cudaMemcpyAsync(&val, dev_ptr, 4, cudaMemcpyDeviceToHost, compute));
+    CK(cudaStreamSynchronize(compute));
+    return val;
+  };
+
+  uint8_t* const arena_lo = rt.objects().stream_arena_ptr();
+  uint8_t* const arena_hi = arena_lo + rt.stream_arena_mapped_bytes();
+  float* const h1_fixed = reinterpret_cast<float*>(rt.objects().get(tid_of(h1)).fixed_device_ptr());
+  float* const h4_fixed = reinterpret_cast<float*>(rt.objects().get(tid_of(h4)).fixed_device_ptr());
+
+  ResState res_state{};
+  Pass pass{};
+  pass.rows = rows;
+  pass.res = &res_state;
+  const int zero_first = 0;
+  float* h2_write_ptr = nullptr;
+  float* h2_repull_ptr = nullptr;
+
+  {
+    rt.executor().reset_stats();
+    PagedPassScope scope(&bm, compute, /*pass_rows=*/rows, /*sub_rows=*/0, /*layer_major=*/false, /*active=*/true,
+                         /*release_on_exit=*/false);
+    EXPECT(scope.plan_active());
+    scope.attach_row_states(&res_state, &zero_first, &rows, 1);
+    EXPECT(scope.rows_active() && res_state.paged_rows != nullptr);
+    auto* pr = res_state.paged_rows;
+
+    // Step 0: EMBED writes h0 into streaming arena.
+    scope.begin_step(FLYX_RES_STEP_EMBED, -1, 0, 0);
+    scope.bind_row_step(FLYX_RES_STEP_EMBED, -1, 0, false, &pass);
+    EXPECT(res_state.x_cur == pass.v.b.x);
+    EXPECT(reinterpret_cast<uint8_t*>(res_state.x_cur) >= arena_lo &&
+           reinterpret_cast<uint8_t*>(res_state.x_cur) < arena_hi);
+    CK(launch_fill_u32(reinterpret_cast<uint32_t*>(res_state.x_cur), row_bytes / 4, 0x50000000u, compute));
+    scope.end_step();
+
+    // Step 1: visit 0 pushes h0 to res_objs[0], writes h1 (resident fixed VA!).
+    scope.begin_step(FLYX_RES_STEP_LAYER, 0, 0, 0);
+    scope.bind_row_step(FLYX_RES_STEP_LAYER, 0, 0, false, &pass);
+    EXPECT(pr->visit_out == h1_fixed);  // resident object stays on fixed VA
+    EXPECT(read_u32(res_state.x_cur) == 0x50000000u);
+    pr->res_objs[res_state.res_n] = pr->x_cur_obj;
+    pr->res_ptrs.ptr[res_state.res_n] = res_state.x_cur;
+    ++res_state.res_n;
+    CK(launch_fill_u32(reinterpret_cast<uint32_t*>(pr->visit_out), row_bytes / 4, 0x51000000u, compute));
+    res_state.x_cur = pr->visit_out;
+    pr->x_cur_obj = pr->visit_out_obj;
+    scope.end_step();
+
+    // LOOP_PRELUDE between v0 and v1: save h1 + res_objs[0]=h0 by logical ID only.
+    pr->prelude_cur_obj = pr->x_cur_obj;
+    for (int k = 0; k < res_state.res_n; ++k) pr->prelude_objs[k] = pr->res_objs[k];
+    res_state.prelude_n = res_state.res_n;
+
+    // Step 2: visit 1 reads h0 (bank[0]) and h1 (x_cur), pushes h1 to bank[1], writes h2 into arena -> spills on end!
+    scope.begin_step(FLYX_RES_STEP_LAYER, 1, 0, 0);
+    scope.bind_row_step(FLYX_RES_STEP_LAYER, 1, 0, false, &pass);
+    EXPECT(res_state.x_cur == h1_fixed);
+    EXPECT(read_u32(pr->res_ptrs.ptr[0]) == 0x50000000u);
+    EXPECT(read_u32(res_state.x_cur) == 0x51000000u);
+    h2_write_ptr = pr->visit_out;
+    EXPECT(reinterpret_cast<uint8_t*>(h2_write_ptr) >= arena_lo &&
+           reinterpret_cast<uint8_t*>(h2_write_ptr) < arena_hi);
+    pr->res_objs[res_state.res_n] = pr->x_cur_obj;
+    pr->res_ptrs.ptr[res_state.res_n] = res_state.x_cur;
+    ++res_state.res_n;
+    CK(launch_fill_u32(reinterpret_cast<uint32_t*>(h2_write_ptr), row_bytes / 4, 0x52000000u, compute));
+    res_state.x_cur = h2_write_ptr;
+    pr->x_cur_obj = pr->visit_out_obj;
+    scope.end_step();
+
+    // LOOP_NEXT between v1 and v2: loop_bank_out_obj = h2, x_cur_obj = prelude_cur_obj (h1), res_n = 1 (h0).
+    pr->loop_bank_out_obj = pr->x_cur_obj;
+    res_state.loop_n = 0;
+    pr->x_cur_obj = pr->prelude_cur_obj;
+    for (int k = 0; k < res_state.prelude_n; ++k) pr->res_objs[k] = pr->prelude_objs[k];
+    res_state.res_n = res_state.prelude_n;
+
+    // Step 3: visit 2 (need_loop=false: h2 is spilled & unbound; stale loop_bank_out_obj must NOT be dereferenced).
+    scope.begin_step(FLYX_RES_STEP_LAYER, 2, 0, 0);
+    scope.bind_row_step(FLYX_RES_STEP_LAYER, 2, 0, /*need_loop=*/false, &pass);
+    EXPECT(res_state.x_cur == h1_fixed);
+    EXPECT(pr->loop_bank_out == nullptr);  // cleared when need_loop=false
+    pr->res_objs[res_state.res_n] = pr->x_cur_obj;
+    pr->res_ptrs.ptr[res_state.res_n] = res_state.x_cur;
+    ++res_state.res_n;
+    CK(launch_fill_u32(reinterpret_cast<uint32_t*>(pr->visit_out), row_bytes / 4, 0x53000000u, compute));
+    res_state.x_cur = pr->visit_out;
+    pr->x_cur_obj = pr->visit_out_obj;
+    scope.end_step();
+
+    // Step 4: visit 3 (need_loop=true): h2 has been re-pulled from pinned host RAM into the streaming arena!
+    scope.begin_step(FLYX_RES_STEP_LAYER, 3, 0, 0);
+    scope.bind_row_step(FLYX_RES_STEP_LAYER, 3, 0, /*need_loop=*/true, &pass);
+    h2_repull_ptr = pr->loop_bank_out;
+    EXPECT(h2_repull_ptr != nullptr);
+    EXPECT(h2_repull_ptr != h2_write_ptr);  // blocker occupied [0, 4x) at step 3, relocating h2's re-pull
+    EXPECT(reinterpret_cast<uint8_t*>(h2_repull_ptr) >= arena_lo &&
+           reinterpret_cast<uint8_t*>(h2_repull_ptr) < arena_hi);
+    EXPECT(read_u32(h2_write_ptr) == 0x77777777u);  // old arena slot was overwritten by blocker H2D pull
+    EXPECT(read_u32(pr->res_ptrs.ptr[0]) == 0x50000000u);
+    EXPECT(pr->res_ptrs.ptr[1] == h1_fixed && read_u32(pr->res_ptrs.ptr[1]) == 0x51000000u);
+    EXPECT(read_u32(h2_repull_ptr) == 0x52000000u);  // intact after spill + re-pull!
+    EXPECT(read_u32(res_state.x_cur) == 0x53000000u);
+    // Push h2 into res_objs for head step too (testing res_ptrs rebind on re-pulled object).
+    pr->res_objs[res_state.res_n] = pr->loop_bank_out_obj;
+    pr->res_ptrs.ptr[res_state.res_n] = h2_repull_ptr;
+    ++res_state.res_n;
+    CK(launch_fill_u32(reinterpret_cast<uint32_t*>(pr->visit_out), row_bytes / 4, 0x54000000u, compute));
+    res_state.x_cur = pr->visit_out;
+    pr->x_cur_obj = pr->visit_out_obj;
+    scope.end_step();
+
+    // Step 5: HEAD reads h0, h1 (fixed VA), h2 (re-pulled), and h4 (x_cur).
+    scope.begin_step(FLYX_RES_STEP_HEAD, -1, 0, 0);
+    scope.bind_row_step(FLYX_RES_STEP_HEAD, -1, 0, /*need_loop=*/false, &pass);
+    EXPECT(read_u32(pr->res_ptrs.ptr[0]) == 0x50000000u);
+    EXPECT(pr->res_ptrs.ptr[1] == h1_fixed && read_u32(pr->res_ptrs.ptr[1]) == 0x51000000u);
+    EXPECT(pr->res_ptrs.ptr[2] == h2_repull_ptr && read_u32(pr->res_ptrs.ptr[2]) == 0x52000000u);
+    EXPECT(read_u32(res_state.x_cur) == 0x54000000u);
+    scope.end_step();
+  }  // ~PagedPassScope calls finish_pass + restore_fixed_row_pointers
+
+  // Zero streamed VMM calls, arena fully unbound, host backing of h2 released by walk's release_host, and
+  // pass-exit restore returned res_state.x_cur to h4's fixed VA and cleared paged_rows.
+  EXPECT(rt.executor().stats().vmm.map_calls == 0);
+  EXPECT(rt.executor().stats().vmm.unmap_calls == 0);
+  EXPECT(rt.executor().stats().vmm.access_calls == 0);
+  EXPECT(rt.stream_arena_live_bytes() == 0);
+  EXPECT(rt.objects().get(tid_of(h2)).host_mapped_bytes == 0);
+  EXPECT(rt.host_pool().lent_bytes() == 0);
+  EXPECT(res_state.paged_rows == nullptr);
+  EXPECT(res_state.x_cur == h4_fixed);
+
+  // Direct unit check of restore_fixed_row_pointers with non-zero slice offset across all bank tables.
+  {
+    PagedRowState manual_pr{};
+    ResState manual_res{};
+    RowBufs manual_bufs{};
+    manual_res.paged_rows = &manual_pr;
+    manual_res.res_n = 2;
+    manual_res.loop_n = 1;
+    manual_pr.x_cur_obj = tid_of(h4);
+    manual_pr.visit_out_obj = tid_of(h3);
+    manual_pr.res_objs[0] = tid_of(h0);
+    manual_pr.res_objs[1] = tid_of(h1);
+    manual_pr.loop_objs[0] = tid_of(h2);
+    manual_pr.loop_bank_out_obj = tid_of(h3);
+    // Seed with arena pointers, then restore.
+    manual_res.x_cur = reinterpret_cast<float*>(arena_lo);
+    manual_bufs.x = reinterpret_cast<float*>(arena_lo);
+    manual_pr.visit_out = reinterpret_cast<float*>(arena_lo);
+    manual_pr.res_ptrs.ptr[0] = reinterpret_cast<float*>(arena_lo);
+    manual_pr.res_ptrs.ptr[1] = reinterpret_cast<float*>(arena_lo);
+    manual_pr.loop_ptrs.ptr[0] = reinterpret_cast<float*>(arena_lo);
+    manual_pr.loop_bank_out = reinterpret_cast<float*>(arena_lo);
+    const size_t slice_off = 4096;
+    restore_fixed_row_pointers(&bm, &manual_res, slice_off, &manual_bufs);
+    EXPECT(manual_res.x_cur == reinterpret_cast<float*>(rt.objects().get(tid_of(h4)).fixed_device_ptr() + slice_off));
+    EXPECT(manual_bufs.x == manual_res.x_cur);
+    EXPECT(manual_pr.visit_out == reinterpret_cast<float*>(rt.objects().get(tid_of(h3)).fixed_device_ptr() + slice_off));
+    EXPECT(manual_pr.res_ptrs.ptr[0] ==
+           reinterpret_cast<const float*>(rt.objects().get(tid_of(h0)).fixed_device_ptr() + slice_off));
+    EXPECT(manual_pr.res_ptrs.ptr[1] ==
+           reinterpret_cast<const float*>(rt.objects().get(tid_of(h1)).fixed_device_ptr() + slice_off));
+    EXPECT(manual_pr.loop_ptrs.ptr[0] ==
+           reinterpret_cast<const float*>(rt.objects().get(tid_of(h2)).fixed_device_ptr() + slice_off));
+    EXPECT(manual_pr.loop_bank_out ==
+           reinterpret_cast<float*>(rt.objects().get(tid_of(h3)).fixed_device_ptr() + slice_off));
+  }
+
+  CK(cudaFreeHost(blocker_host));
+}
+
+// Class 5 multi-slice (layer-by-layer) test: simultaneous slice-0 + slice-1 arena bindings during pull_ahead,
+// non-zero slice offsets, write-back -> re-pull -> walk-driven release_host syncing in-flight H2D pulls.
+void test_stream_arena_row_multislice_and_host_release_sync() {
+  flyx_bmodel bm;
+  bm.hidden = 256;
+  bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
+  PagedRuntime& rt = *bm.paged;
+  const size_t g = rt.device_pool().granule();
+  const int sub_rows = 32;
+  const int total_rows = 2 * sub_rows;
+  const size_t slice_bytes = size_t(sub_rows) * size_t(bm.hidden) * sizeof(float);  // 32 KiB per slice
+
+  using namespace flyx::interfaces;
+  ResourceManifest m;
+  auto add = [&](const char* name, OwnerKind ok, int idx) {
+    ResourceObject o;
+    o.name = name;
+    o.kind = ObjectKind::row_result;
+    o.owner = {ok, idx};
+    o.part = 0;
+    o.bytes = 2 * slice_bytes;
+    o.slices = 2;
+    o.persistent = false;
+    return m.add_object(std::move(o));
+  };
+  const int h0 = add("embedding output", OwnerKind::model, 0);
+  const int h1 = add("output of visit 0", OwnerKind::visit, 0);
+
+  // Layer-by-layer with S=2: embed(s0), embed(s1), v0(s0), v0(s1), head(s0), head(s1).
+  // h0 s0 written at step 0, skipped at step 1 (spills to host!), re-pulled at step 1 for step 2;
+  // h0 s1 written at step 1, skipped at step 2 (spills!), re-pulled at step 2 for step 3 -> release_host at step 3!
+  auto mk = [&](StepKind k, int v, int sl, std::vector<StepUse> uses) {
+    ResourceStep st;
+    st.kind = k;
+    st.visit = v;
+    st.physical_layer = v;
+    st.slice = sl;
+    st.rows = sub_rows;
+    st.uses = std::move(uses);
+    return st;
+  };
+  m.steps = {
+      mk(StepKind::embed, -1, 0, {{h0, 0, slice_bytes, Access::write, slice_bytes, 0, 0, 0}}),
+      mk(StepKind::embed, -1, 1, {{h0, 1, slice_bytes, Access::write, slice_bytes, 0, slice_bytes, slice_bytes}}),
+      mk(StepKind::layer, 0, 0,
+         {{h0, 0, slice_bytes, Access::read, 0, 0, 0, 0},
+          {h1, 0, slice_bytes, Access::write, slice_bytes, 0, 0, 0}}),
+      mk(StepKind::layer, 0, 1,
+         {{h0, 1, slice_bytes, Access::read, 0, 0, slice_bytes, 0},
+          {h1, 1, slice_bytes, Access::write, slice_bytes, 0, slice_bytes, slice_bytes}}),
+      mk(StepKind::head, -1, 0, {{h1, 0, slice_bytes, Access::read, 0, 0, 0, 0}}),
+      mk(StepKind::head, -1, 1, {{h1, 1, slice_bytes, Access::read, 0, 0, slice_bytes, 0}}),
+  };
+  m.visits = 1;
+
+  const flyx::plan::WalkPlan wp = flyx::plan::floor_plan(m);
+  const auto wr = flyx::plan::walk(m, wp);
+  EXPECT(wr.valid);
+  EXPECT(wr.d2h_total == 4 * slice_bytes);
+  ManifestRequest req;
+  req.phase = ManifestPhase::prefill;
+  req.order = ManifestOrder::layer_by_layer;
+  req.rows = total_rows;
+  req.pass_rows = total_rows;
+  req.sub_rows = sub_rows;
+  const auto flat = flyx::plan::flatten_resource_plan(m, wr, req, g, nullptr, &wp);
+  rt.load_plan(flat.c_plan());
+
+  CudaStream compute;
+  compute.create();
+  auto read_u32 = [&](const float* dev_ptr) {
+    uint32_t val = 0;
+    CK(cudaMemcpyAsync(&val, dev_ptr, 4, cudaMemcpyDeviceToHost, compute));
+    CK(cudaStreamSynchronize(compute));
+    return val;
+  };
+
+  ResState res[2]{};
+  Pass sub[2]{};
+  const int first_rows[2] = {0, sub_rows};
+  const int row_cnts[2] = {sub_rows, sub_rows};
+  for (int j = 0; j < 2; ++j) {
+    sub[j].rows = sub_rows;
+    sub[j].res = &res[j];
+  }
+
+  {
+    PagedPassScope scope(&bm, compute, total_rows, sub_rows, /*layer_major=*/true, /*active=*/true,
+                         /*release_on_exit=*/false);
+    EXPECT(scope.plan_active());
+    scope.attach_row_states(res, first_rows, row_cnts, 2);
+    for (int j = 0; j < 2; ++j) {
+      scope.begin_step(FLYX_RES_STEP_EMBED, -1, j, 0);
+      scope.bind_row_step(FLYX_RES_STEP_EMBED, -1, j, false, &sub[j]);
+      CK(launch_fill_u32(reinterpret_cast<uint32_t*>(res[j].x_cur), slice_bytes / 4, 0x60000000u + uint32_t(j),
+                         compute));
+      scope.end_step();
+    }
+    for (int j = 0; j < 2; ++j) {
+      scope.begin_step(FLYX_RES_STEP_LAYER, 0, j, 0);
+      scope.bind_row_step(FLYX_RES_STEP_LAYER, 0, j, false, &sub[j]);
+      EXPECT(read_u32(res[j].x_cur) == 0x60000000u + uint32_t(j));
+      CK(launch_fill_u32(reinterpret_cast<uint32_t*>(res[j].paged_rows->visit_out), slice_bytes / 4,
+                         0x61000000u + uint32_t(j), compute));
+      res[j].x_cur = res[j].paged_rows->visit_out;
+      res[j].paged_rows->x_cur_obj = res[j].paged_rows->visit_out_obj;
+      scope.end_step();
+    }
+    for (int j = 0; j < 2; ++j) {
+      scope.begin_step(FLYX_RES_STEP_HEAD, -1, j, 0);
+      scope.bind_row_step(FLYX_RES_STEP_HEAD, -1, j, false, &sub[j]);
+      EXPECT(read_u32(res[j].x_cur) == 0x61000000u + uint32_t(j));
+      scope.end_step();
+    }
+  }
+
+  EXPECT(rt.stream_arena_live_bytes() == 0);
+  EXPECT(rt.host_pool().lent_bytes() == 0);  // both h0 and h1 freed by walk's release_host
+  EXPECT(res[0].paged_rows == nullptr && res[1].paged_rows == nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -2729,6 +3140,8 @@ int main() {
   test_stream_arena_mixed_resident_streamed_and_decode_retire();
   test_stream_arena_rebind_kv_and_weights_end_to_end();
   test_stream_arena_overlap_guard();
+  test_stream_arena_rebind_row_pointers_and_restore();
+  test_stream_arena_row_multislice_and_host_release_sync();
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);
     return 1;

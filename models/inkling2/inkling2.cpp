@@ -590,8 +590,8 @@ std::vector<flyx_node> Inkling2::prefill_program() const {
   std::vector<flyx_node> p;
   p.push_back({FLYX_NODE_RUN, embed_, 0, 0});
   add_body(&p);
-  drafters_reg_.emit_contexts(&p);
   p.push_back({FLYX_NODE_RUN, head_, 1, 0});
+  drafters_reg_.emit_contexts(&p);
   return p;
 }
 

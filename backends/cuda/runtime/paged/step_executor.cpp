@@ -286,6 +286,24 @@ void StepExecutor::sync_and_commit_wb_for(const std::vector<StepPiece>& pieces) 
   }
 }
 
+void StepExecutor::sync_and_commit_pulls_for(const std::vector<StepPiece>& pieces) {
+  for (size_t slot = 0; slot < pending_pull_clears_.size(); ++slot) {
+    if (pending_pull_clears_[slot].empty()) continue;
+    bool overlaps = false;
+    for (const auto& p : pieces) {
+      if (p.bytes == 0) continue;
+      for (const auto& pull : pending_pull_clears_[slot]) {
+        if (pull.object == p.object) {
+          overlaps = true;
+          break;
+        }
+      }
+      if (overlaps) break;
+    }
+    if (overlaps) commit_pending_pull_clears(slot);
+  }
+}
+
 bool StepExecutor::dirty_covered_by_pending(int object, size_t offset, size_t bytes) const {
   if (bytes == 0) return true;
   const auto& rec = table_.get(object);
@@ -919,9 +937,12 @@ void StepExecutor::end_step(size_t step_index) {
     }
 
     if (has_hrel) {
-      // Free whole-object host backing the walk retired at this step, after any write-back into it has committed
-      // (sync_and_commit_wb_for is a no-op when the release block above already committed this step's write-back).
+      // Free whole-object host backing the walk retired at this step only after every copy-stream D2H writing into
+      // it AND every copy-stream H2D reading from it has completed (under the streaming arena, end_step releases
+      // device bindings without a host stall, so an H2D pull issued pull_ahead steps ago can still be reading the
+      // pinned host pages until its pull_done_ event completes).
       sync_and_commit_wb_for(step.release_host);
+      sync_and_commit_pulls_for(step.release_host);
       std::vector<int> freed;
       for (const auto& p : step.release_host) {
         if (p.bytes == 0) continue;

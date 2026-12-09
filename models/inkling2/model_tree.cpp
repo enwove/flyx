@@ -1456,37 +1456,7 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
       }
     }
 
-    // (d) Drafter context steps (prefill + speculation)
-    if (prefill && req.speculation && drafter_node && drafter_w >= 0) {
-      const int dh = drafter_node->dims.hidden;
-      const int dnkv = drafter_node->dims.n_kv;
-      const int dhd = drafter_node->dims.head_dim;
-      const int dlayers = std::max(drafter_node->dims.n_experts, 1);
-      for (int s = 0; s < S; ++s) {
-        const StepContext ctx = make_step_ctx(s, -1, 0);
-        ResourceStep st;
-        StepComputeSplit split;
-        st.kind = StepKind::drafter_context;
-        st.name = "drafter context" + (S > 1 ? " sub-batch " + std::to_string(s) : std::string()) + cn;
-        st.chunk = c;
-        st.slice = s;
-        st.rows = ctx.rows;
-        add_use_or_cpu(st, split, {drafter_w, 0, m.objects[size_t(drafter_w)].bytes, Access::read, 0, 0, 0, 0}, true);
-        for (size_t ki = 0; ki < drafter_kv.size(); ++ki) {
-          const uint64_t d_row = drafter_kv_specs[ki].row_bytes(req);
-          const uint64_t d_seen = std::min<uint64_t>(m.objects[size_t(drafter_kv[ki])].bytes, u(ctx.pos_end) * d_row);
-          const uint64_t d_wb = std::min<uint64_t>(u(ctx.rows) * d_row, d_seen);
-          st.uses.push_back({drafter_kv[ki], 0, d_seen, Access::read_write, d_wb, 0, 0, d_seen - d_wb});
-        }
-        for (int t : co.taps) add_hv_use(st, t, hv_hidden, ctx, Access::read);
-        const uint64_t ws_b = u(ctx.rows) * (u(dh) + 2 * u(dnkv) * u(dhd)) * sizeof(float) * u(dlayers);
-        st.workspace_ops = {{"context", ws_b, {{"context", ws_b}}}};
-        finalize_split(split, ctx.rows);
-        push_step(std::move(st), std::move(split));
-      }
-    }
-
-    // (e) Head steps
+    // (d) Head steps (runs RES_MIX + post-norm taps + HeadBlock before drafter_context reads those taps)
     if (head_node) {
       for (int s = 0; s < S; ++s) {
         const StepContext ctx = make_step_ctx(s, -1, 0);
@@ -1512,6 +1482,36 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
           ops[1].items.clear();
         }
         st.workspace_ops = std::move(ops);
+        finalize_split(split, ctx.rows);
+        push_step(std::move(st), std::move(split));
+      }
+    }
+
+    // (e) Drafter context steps (prefill + speculation, after head's post-norm taps)
+    if (prefill && req.speculation && drafter_node && drafter_w >= 0) {
+      const int dh = drafter_node->dims.hidden;
+      const int dnkv = drafter_node->dims.n_kv;
+      const int dhd = drafter_node->dims.head_dim;
+      const int dlayers = std::max(drafter_node->dims.n_experts, 1);
+      for (int s = 0; s < S; ++s) {
+        const StepContext ctx = make_step_ctx(s, -1, 0);
+        ResourceStep st;
+        StepComputeSplit split;
+        st.kind = StepKind::drafter_context;
+        st.name = "drafter context" + (S > 1 ? " sub-batch " + std::to_string(s) : std::string()) + cn;
+        st.chunk = c;
+        st.slice = s;
+        st.rows = ctx.rows;
+        add_use_or_cpu(st, split, {drafter_w, 0, m.objects[size_t(drafter_w)].bytes, Access::read, 0, 0, 0, 0}, true);
+        for (size_t ki = 0; ki < drafter_kv.size(); ++ki) {
+          const uint64_t d_row = drafter_kv_specs[ki].row_bytes(req);
+          const uint64_t d_seen = std::min<uint64_t>(m.objects[size_t(drafter_kv[ki])].bytes, u(ctx.pos_end) * d_row);
+          const uint64_t d_wb = std::min<uint64_t>(u(ctx.rows) * d_row, d_seen);
+          st.uses.push_back({drafter_kv[ki], 0, d_seen, Access::read_write, d_wb, 0, 0, d_seen - d_wb});
+        }
+        for (int t : co.taps) add_hv_use(st, t, hv_hidden, ctx, Access::read);
+        const uint64_t ws_b = u(ctx.rows) * (u(dh) + 2 * u(dnkv) * u(dhd)) * sizeof(float) * u(dlayers);
+        st.workspace_ops = {{"context", ws_b, {{"context", ws_b}}}};
         finalize_split(split, ctx.rows);
         push_step(std::move(st), std::move(split));
       }

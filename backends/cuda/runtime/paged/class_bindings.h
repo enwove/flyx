@@ -8,6 +8,7 @@
 #pragma once
 
 #include "backends/cuda/runtime/paged/bind_kv.h"
+#include "backends/cuda/runtime/paged/bind_rows.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 
@@ -17,23 +18,24 @@ struct flyx_bmodel;
 
 namespace flyx::cuda::paged {
 
-// Classes 1-4 (workspace, K/V planes + ShortConv window, dense weights, expert groups, embed, head) are live
-// on the paged fixed-VA ObjectTable and StepExecutor. The 2-bit draft copy (kv_draft) stays on its old
-// allocation: its Strata tile layout is not the per-position planes the exact cache's binding serves.
-// Subsequent class commits OR in their class bit(s) here:
-//   Class 5 (row results):    | object_class_bit(ObjectClass::row_result) | object_class_bit(ObjectClass::feature_tap)
+// Classes 1-5 (workspace, K/V planes + ShortConv window, dense weights, expert groups, embed, head, and row results)
+// are live on the paged ObjectTable, streaming arena, and StepExecutor.
+// Left inactive until their consumers switch to per-object layouts:
+//   - kv_draft: Strata tile layout differs from the exact cache's per-position planes.
+//   - feature_tap / drafter_weights: DSpark/DFlash2 contexts still read interleaved [R, n_taps * H] rv.b.feats.
 constexpr uint32_t kActivePagedClasses =
     object_class_bit(ObjectClass::workspace) | object_class_bit(ObjectClass::kv_exact) |
     object_class_bit(ObjectClass::recurrent_state) | object_class_bit(ObjectClass::dense_weights) |
     object_class_bit(ObjectClass::expert_group) | object_class_bit(ObjectClass::embed_weights) |
-    object_class_bit(ObjectClass::head_weights);
+    object_class_bit(ObjectClass::head_weights) | object_class_bit(ObjectClass::row_result);
 
 // Called by set_resource_plan right after PagedRuntime::load_plan(plan). Sequence allocations bind
 // their fixed VAs at sequence creation (bind_kv.h paged_kv_planes / paged_recurrent_win); this hook
-// fills a decode plan's resident pins from the host write-backs and binds weight planes.
+// fills a decode plan's resident pins from the host write-backs, binds weight planes, and prepares row bindings.
 inline void bind_active_class_objects(flyx_bmodel* m) {
   bind_paged_kv(m);
   bind_paged_weights(m);
+  bind_paged_rows(m);
 }
 
 }  // namespace flyx::cuda::paged

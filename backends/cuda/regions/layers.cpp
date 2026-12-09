@@ -6,6 +6,7 @@
 
 #include "backends/cuda/kernels/attention_prefill.h"
 #include "backends/cuda/kernels/expert_groups.h"
+#include "backends/cuda/kernels/inkling2_paged.h"
 #include "backends/cuda/runtime/offload/cold_work_executor.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
@@ -13,6 +14,7 @@
 
 #include "backends/cuda/regions/layers.h"
 #include "backends/cuda/runtime/moe_pairs16.h"
+#include "backends/cuda/runtime/paged/bind_rows.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 
 namespace flyx::cuda {
@@ -1946,6 +1948,10 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
                    L.side->st);
       CK(cudaEventRecord(L.side->join, L.side->st));
       loop_msg_side = true;
+    } else if (ps.res && ps.res->paged_rows) {
+      const auto* pr = ps.res->paged_rows;
+      attn_res_mix_ptrs(pr->loop_ptrs, ps.res->loop_n, pr->loop_bank_out, a.loop_msg_query, 4, R, H, rv.b.loop_msg, st,
+                        !ps.round && ko.attn_res_lean);
     } else {
       attn_res_mix(rv.b.loop_bank, ps.res->loop_n, rv.b.loop_bank_out, a.loop_msg_query, 4, R, H, rv.b.loop_msg, st,
                    !ps.round && ko.attn_res_lean);
@@ -2022,8 +2028,13 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     in_raw[0] = in_raw[1] = in_raw[2] = cur_x;
     if (a.res_query) {
       const int nq = a.res_queries();
-      attn_res_mix(rv.b.res_bank, ps.res->res_n, cur_x, a.res_query, nq, R, H, rv.b.attn_in, st,
-                   !ps.round && ko.attn_res_lean);
+      if (ps.res && ps.res->paged_rows) {
+        attn_res_mix_ptrs(ps.res->paged_rows->res_ptrs, ps.res->res_n, cur_x, a.res_query, nq, R, H, rv.b.attn_in, st,
+                          !ps.round && ko.attn_res_lean);
+      } else {
+        attn_res_mix(rv.b.res_bank, ps.res->res_n, cur_x, a.res_query, nq, R, H, rv.b.attn_in, st,
+                     !ps.round && ko.attn_res_lean);
+      }
       in_raw[0] = rv.b.attn_in;
       in_raw[1] = is_swa ? rv.b.attn_in : rv.b.attn_in + size_t(R) * H;
       in_raw[2] = is_swa ? rv.b.attn_in : rv.b.attn_in + size_t(2) * R * H;
@@ -2344,7 +2355,24 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     return;
   }
   float* x_cur = (ps.res && ps.res->x_cur) ? ps.res->x_cur : rv.b.x;
-  if (a.res_push) {
+  if (ps.res && ps.res->paged_rows) {
+    auto* pr = ps.res->paged_rows;
+    float* x_out = pr->visit_out ? pr->visit_out : x_cur;
+    if (a.res_push) {
+      pr->res_objs[ps.res->res_n] = pr->x_cur_obj;
+      pr->res_ptrs.ptr[ps.res->res_n] = x_cur;
+      ++ps.res->res_n;
+      shortconv_pass(rv.b.post_raw, H, a.post_conv, nullptr, sc.win, sc.w_stride, kSlotCur, next_sel, skip, rep,
+                     rep_stride, kSlotCur, 2 * kv_dim, sc.channels, H, a.conv, 0, s->P, R, x_out, H, st, false,
+                     nullptr, fast_sc);
+    } else {
+      shortconv_pass(rv.b.post_raw, H, a.post_conv, nullptr, sc.win, sc.w_stride, kSlotCur, next_sel, skip, rep,
+                     rep_stride, kSlotCur, 2 * kv_dim, sc.channels, H, a.conv, 0, s->P, R, x_out, H, st, true,
+                     x_out == x_cur ? nullptr : x_cur, fast_sc);
+    }
+    ps.res->x_cur = x_out;
+    if (pr->visit_out_obj >= 0) pr->x_cur_obj = pr->visit_out_obj;
+  } else if (a.res_push) {
     const size_t row_bytes = size_t(R) * size_t(H) * sizeof(float);
     CK(cudaMemcpyAsync(rv.b.res_bank + size_t(ps.res->res_n) * R * H, x_cur, row_bytes, cudaMemcpyDeviceToDevice, st));
     ++ps.res->res_n;
@@ -3109,8 +3137,13 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     const float* cur_x = (ps.res && ps.res->x_cur) ? ps.res->x_cur : rv.b.x;
     cur = cur_x;
     if (f.res_query) {
-      attn_res_mix(rv.b.res_bank, ps.res->res_n, cur_x, f.res_query, 1, R, H, rv.b.attn_in, st,
-                   !ps.round && opts(L).attn_res_lean);
+      if (ps.res && ps.res->paged_rows) {
+        attn_res_mix_ptrs(ps.res->paged_rows->res_ptrs, ps.res->res_n, cur_x, f.res_query, 1, R, H, rv.b.attn_in, st,
+                          !ps.round && opts(L).attn_res_lean);
+      } else {
+        attn_res_mix(rv.b.res_bank, ps.res->res_n, cur_x, f.res_query, 1, R, H, rv.b.attn_in, st,
+                     !ps.round && opts(L).attn_res_lean);
+      }
       cur = rv.b.attn_in;
     }
   }

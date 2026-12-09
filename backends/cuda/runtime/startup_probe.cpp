@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Section 11b startup measurement probes for the CUDA backend (ABI 90).
 #include "backends/cuda/backend.h"
+#include "backends/cuda/runtime/paged/bind_rows.h"
 
 #include <algorithm>
 #include <atomic>
@@ -909,6 +910,9 @@ int startup_measure_clocked_stages(flyx_bmodel* m, const flyx_startup_stage_req*
         }
       }
     } ws_guard{m, s.st, false};
+    paged::ProbeRowGuard row_guard;
+    paged::PagedRowState probe_row_state{};
+    bool probe_rows_active = false;
     if (!is_round) {
       WorkspaceOpKind pkind = WorkspaceOpKind::generic;
       bool pglobal = true, ploop = m->need.max_loop_rank > 0;
@@ -931,6 +935,13 @@ int startup_measure_clocked_stages(flyx_bmodel* m, const flyx_startup_stage_req*
         carve_prefill_workspace(m, R, 0, pkind, pglobal, ploop, pmoe_e, ws_base, &rv.b);
         rv.L.scratch = &rv.b.scratch;
         zero_workspace_counters(rv.b.scratch, s.st);
+        const int res_depth = std::clamp(req->residual_bank_depth, 0, m->need.max_bank);
+        const int loop_depth = std::max(0, req->loop_bank_depth);
+        float* px = nullptr;
+        if (row_guard.init(m, R, res_depth, loop_depth, &probe_row_state, &px, s.st)) {
+          rv.b.x = px;
+          probe_rows_active = true;
+        }
       } catch (const OutOfDeviceMemory& e) {
         out->vram_skipped = true;
         copy_err(out->error, e.what());
@@ -1104,6 +1115,7 @@ int startup_measure_clocked_stages(flyx_bmodel* m, const flyx_startup_stage_req*
       }
       ResState res_state{};
       res_state.x_cur = rv.b.x;
+      res_state.paged_rows = probe_rows_active ? &probe_row_state : nullptr;
       res_state.res_n = std::clamp(req->residual_bank_depth, 0, m->need.max_bank);
       res_state.loop_n = std::max(0, req->loop_bank_depth);
       if (use_batch_block && s2_opt.has_value()) {

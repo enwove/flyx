@@ -14041,10 +14041,16 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
   // The visit K/V planes and ShortConv windows stay resident whole for decode: prefill released each
   // visit's cache after its visit, and every round reads them all again (class 2's decode publish,
   // reconciled into this one decode publish that also carries the weights residency above).
-  for (const auto& o : manifest.objects)
+  // Decode row results (round_rows <= FLYX_MAX_ROWS) live in the sequence's fixed-address round arena
+  // for captured CUDA graphs, never streamed through the prefill streaming arena: mark them lent.
+  for (const auto& o : manifest.objects) {
     if ((o.kind == interfaces::ObjectKind::kv_exact || o.kind == interfaces::ObjectKind::recurrent_state) &&
-        o.owner.kind == interfaces::OwnerKind::visit)
+        o.owner.kind == interfaces::OwnerKind::visit) {
       wp.keep[size_t(o.id)] = plan::Keep::resident;
+    } else if (o.kind == interfaces::ObjectKind::row_result) {
+      wp.keep[size_t(o.id)] = plan::Keep::lent;
+    }
+  }
 
   plan::WalkOptions wopt;
   wopt.vmm = resource_vmm_cost_;

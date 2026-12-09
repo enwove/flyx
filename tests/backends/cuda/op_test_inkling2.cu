@@ -9,6 +9,7 @@
 #include <tuple>
 #include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/kernels/expert_groups.h"
+#include "backends/cuda/kernels/inkling2_paged.h"
 #include "backends/cuda/kernels/moe_blocks_ops.h"
 
 #include "backends/cuda/loader/exact_bf16.h"
@@ -178,6 +179,18 @@ void check_attn_res_mix(int H, int M, int nq, int R, int input_offset = 0, int o
                             (input_offset ? " shifted input" : "") + (output_offset ? " shifted output" : "") +
                             (special_values ? " special values" : "") + (lean ? " attn_res_lean" : "");
   expect_device_bits(label + " FMA order", dout, dref, count);
+
+  // Verify paged zero-copy pointer-bank variant (attn_res_mix_ptrs) is bit-identical to contiguous attn_res_mix.
+  {
+    PagedBankPtrs ptrs{};
+    for (int b = 0; b < nb; ++b) ptrs.ptr[b] = ds + size_t(b) * R * H;
+    float* dout_ptrs_base = dev<float>(output_offset + count);
+    float* dout_ptrs = dout_ptrs_base + output_offset;
+    attn_res_mix_ptrs(ptrs, nb, ds + size_t(nb) * R * H, dq, nq, R, H, dout_ptrs, 0, lean);
+    CK(cudaGetLastError());
+    expect_device_bits(label + " ptrs vs contiguous", dout_ptrs, dout, count);
+    cudaFree(dout_ptrs_base);
+  }
 
   if (!special_values) {
     Vec want(count), tmp(size_t(nq) * H);

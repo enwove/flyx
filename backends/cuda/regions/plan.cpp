@@ -2,11 +2,13 @@
 // Plans: which block a node runs, which blocks the kernels take, and the
 // implementation of each node (the generic one or a fused override that fits);
 // lower() resolves a program into a plan, forward() executes its nodes on a sequence (a prefill pass or a round).
+#include "backends/cuda/kernels/inkling2_paged.h"
 #include "backends/cuda/regions/layers.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/offload/layer_ring.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "backends/cuda/runtime/offload/split_round.h"
+#include "backends/cuda/runtime/paged/bind_rows.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/runtime/paged/pass_hooks.h"
 #include "ops/vision/ref.h"
@@ -645,6 +647,9 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
   bool skipped_any = false;
   auto* bm = const_cast<flyx_bmodel*>(s->m);
   paged::PagedPassScope paged_pass(bm, cur.v.L.st, ps.rows, 0, /*layer_major=*/false, !ps.round, ps.p->temporary, s);
+  const int zero_first = 0;
+  const int single_rows = ps.rows;
+  paged_pass.attach_row_states(&res_state, &zero_first, &single_rows, 1);
   int visit_idx = 0;
   for (size_t i = begin; i < end; ++i) {
     const flyx_node& nd = ps.p->nodes[i];
@@ -682,30 +687,58 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
             paired_moe = true;
           }
         }
+        const auto next_is_tap = [&](size_t idx) {
+          return idx + 1 < end && !skipped(idx + 1) && ps.p->nodes[idx + 1].kind == FLYX_NODE_TAP;
+        };
+        const auto head_follows_after_taps = [&](size_t idx) {
+          size_t k = idx + 1;
+          while (k < end && (skipped(k) || ps.p->nodes[k].kind == FLYX_NODE_TAP)) ++k;
+          return k < end && ps.p->nodes[k].kind == FLYX_NODE_RUN && ps.p->block[k] &&
+                 std::holds_alternative<HeadBlock>(*ps.p->block[k]);
+        };
         if (nd.kind == FLYX_NODE_RUN && blk && std::holds_alternative<EmbedBlock>(*blk)) {
           paged_pass.begin_step(FLYX_RES_STEP_EMBED, -1, 0, need_ws);
-          opened_step = true;
+          paged_pass.bind_row_step(FLYX_RES_STEP_EMBED, -1, 0, /*need_loop=*/false, &cur);
+          opened_step = !next_is_tap(i);
         } else if (kind == WorkspaceOpKind::rel_attn) {
           paged_pass.begin_step(FLYX_RES_STEP_LAYER, visit_idx, 0, need_ws);
-          opened_step = !paired_moe;  // when paired with MoeBlock, end_step runs after MoeBlock
+          paged_pass.bind_row_step(FLYX_RES_STEP_LAYER, visit_idx, 0, has_loop, &cur);
+          opened_step = !paired_moe && !next_is_tap(i);  // when paired with MoeBlock, end_step runs after MoeBlock(+taps)
         } else if (kind == WorkspaceOpKind::moe && paged_pass.active_step_index() >= 0) {
-          // Second half of paired (RelAttn, Moe) visit: keep the active step open until after MoeBlock.
-          opened_step = true;
+          // Second half of paired (RelAttn, Moe) visit: keep the active step open through any trailing TAP.
+          if (paged_pass.rows_active()) cur.v.b.x = cur.res->x_cur;
+          opened_step = !next_is_tap(i);
           ++visit_idx;
         } else if (kind == WorkspaceOpKind::res_mix) {
           paged_pass.begin_step(FLYX_RES_STEP_HEAD, -1, 0, need_ws);
-          const bool head_follows = (i + 1 < end && ps.p->nodes[i + 1].kind == FLYX_NODE_RUN && ps.p->block[i + 1] &&
-                                     std::holds_alternative<HeadBlock>(*ps.p->block[i + 1]));
-          opened_step = !head_follows;
+          paged_pass.bind_row_step(FLYX_RES_STEP_HEAD, -1, 0, /*need_loop=*/false, &cur);
+          opened_step = !next_is_tap(i) && !head_follows_after_taps(i);
+        } else if (kind == WorkspaceOpKind::tap && paged_pass.active_step_index() >= 0) {
+          if (paged_pass.rows_active()) cur.v.b.x = cur.res->x_cur;
+          opened_step = !next_is_tap(i) && !head_follows_after_taps(i);
         } else if (kind == WorkspaceOpKind::head && paged_pass.active_step_index() >= 0) {
           // The head op carves past the res_mix need that opened this step (scratch + h): grow the mapping to the
           // head extent before bind_op carves into it (map_workspace_only maps at least need_ws when smaller).
           paged_pass.map_workspace_only(need_ws);
+          if (paged_pass.rows_active()) cur.v.b.x = cur.res->x_cur;
+          opened_step = true;
+        } else if (nd.kind == FLYX_NODE_CONTEXT && blk && std::holds_alternative<DSparkBlock>(*blk)) {
+          paged_pass.begin_step(FLYX_RES_STEP_DRAFTER_CONTEXT, -1, 0, need_ws);
           opened_step = true;
         } else {
           paged_pass.map_workspace_only(need_ws);
         }
         paged_pass.bind_op(s->m, op_r, ps.enclosing_rows, kind, is_global, has_loop, moe_e, &cur);
+      } else {
+        if (paged_pass.rows_active()) cur.v.b.x = cur.res->x_cur;
+        if (nd.kind == FLYX_NODE_TAP && paged_pass.active_step_index() >= 0) {
+          const bool more_tap = i + 1 < end && !skipped(i + 1) && ps.p->nodes[i + 1].kind == FLYX_NODE_TAP;
+          size_t k = i + 1;
+          while (k < end && (skipped(k) || ps.p->nodes[k].kind == FLYX_NODE_TAP)) ++k;
+          const bool head_next = k < end && ps.p->nodes[k].kind == FLYX_NODE_RUN && ps.p->block[k] &&
+                                 std::holds_alternative<HeadBlock>(*ps.p->block[k]);
+          opened_step = !more_tap && !head_next;
+        }
       }
     }
     if (audit::on())
@@ -936,10 +969,18 @@ void forward_layer_major(const Pass& ps) {
   std::unique_ptr<ExpertNodeHold> hold;
   if (held < nodes) hold = std::make_unique<ExpertNodeHold>(sub.front(), ps.p->nodes[held], ps.p->block[held]);
   int max_sub_rows = 0;
-  for (int j = 0; j < subs; ++j) max_sub_rows = std::max(max_sub_rows, sub[size_t(j)].rows);
+  std::vector<int> sub_rows_vec(static_cast<size_t>(subs), 0);
+  for (int j = 0; j < subs; ++j) {
+    sub_rows_vec[size_t(j)] = sub[size_t(j)].rows;
+    max_sub_rows = std::max(max_sub_rows, sub[size_t(j)].rows);
+  }
   auto* bm = const_cast<flyx_bmodel*>(m);
+  // Manifest multi-slice offsets follow slice_rows(rows, sub_rows) from row 0; an unaligned follow-up turn shifts
+  // slice boundaries, so fall back to direct fixed-VA mapping when pos0 is not alignment-aligned on subs > 1.
+  const bool aligned_slices = (subs <= 1) || (pos0 % lm.alignment == 0);
   paged::PagedPassScope paged_pass(bm, st, ps.rows, lm.sub_rows, /*layer_major=*/true, /*active=*/true,
-                                   ps.p->temporary, s);
+                                   ps.p->temporary, s, aligned_slices);
+  paged_pass.attach_row_states(res.data(), first.data(), sub_rows_vec.data(), subs);
   int visit_idx = 0;
   for (size_t i = 0; i < nodes; ++i) {
     const flyx_node& nd = ps.p->nodes[i];
@@ -954,6 +995,8 @@ void forward_layer_major(const Pass& ps) {
     if (pair_visit) {
       const flyx_node& nd_moe = ps.p->nodes[i + 1];
       const Block* blk_moe = ps.p->block[i + 1];
+      size_t tap_end = i + 2;
+      while (tap_end < nodes && ps.p->nodes[tap_end].kind == FLYX_NODE_TAP) ++tap_end;
       const int flushed_kv = pageable ? kv_of(i) : -1;
       auto run_visit = [&] {
         for (int j = 0; j < subs; ++j) {
@@ -965,15 +1008,23 @@ void forward_layer_major(const Pass& ps) {
           const size_t ws_moe = carve_prefill_workspace(m, cur.rows, ps.rows, WorkspaceOpKind::moe, false,
                                                         moe_next->loop_rank > 0, moe_next->n_experts, nullptr, nullptr);
           paged_pass.begin_step(FLYX_RES_STEP_LAYER, visit_idx, j, std::max(ws_attn, ws_moe));
+          paged_pass.bind_row_step(FLYX_RES_STEP_LAYER, visit_idx, j, rel_blk->loop_rank > 0, &cur);
           paged_pass.bind_op(m, cur.rows, ps.rows, WorkspaceOpKind::rel_attn, rel_blk->window == 0,
                              rel_blk->loop_rank > 0, 0, &cur);
           if (audit::on()) audit::step("attn", nd.block, cur.rows);
           ps.p->impl[i]->fn(cur, nd, blk);
           if (flushed_kv >= 0) s->flush_page_layer(flushed_kv, s->position, cur.rows);
+          if (paged_pass.rows_active()) cur.v.b.x = cur.res->x_cur;
           paged_pass.bind_op(m, cur.rows, ps.rows, WorkspaceOpKind::moe, false, moe_next->loop_rank > 0,
                              moe_next->n_experts, &cur);
           if (audit::on()) audit::step("moe", nd_moe.block, cur.rows);
           ps.p->impl[i + 1]->fn(cur, nd_moe, blk_moe);
+          for (size_t ti = i + 2; ti < tap_end; ++ti) {
+            if (paged_pass.rows_active()) cur.v.b.x = cur.res->x_cur;
+            paged_pass.bind_op(m, cur.rows, ps.rows, WorkspaceOpKind::tap, false, false, 0, &cur);
+            if (audit::on()) audit::step("tap", ps.p->nodes[ti].block, cur.rows);
+            ps.p->impl[ti]->fn(cur, ps.p->nodes[ti], ps.p->block[ti]);
+          }
           flush_pending_post_conv(cur, false);
           paged_pass.end_step();
         }
@@ -990,11 +1041,11 @@ void forward_layer_major(const Pass& ps) {
       s->position = pos0;
       s->P = P0;
       if (prof) {
-        CK(cudaEventRecord(s->prof_ev[i + 1], s->st));
-        CK(cudaEventRecord(s->prof_ev[i + 2], s->st));
+        for (size_t k = i + 1; k <= tap_end; ++k) CK(cudaEventRecord(s->prof_ev[k], s->st));
       }
-      ++i;
-      if (i == held) {
+      const size_t moe_idx = i + 1;
+      i = tap_end - 1;
+      if (moe_idx == held) {
         hold.reset();
         held = moe_at(i + 1);
         if (held < nodes) hold = std::make_unique<ExpertNodeHold>(sub.front(), ps.p->nodes[held], ps.p->block[held]);
@@ -1009,10 +1060,15 @@ void forward_layer_major(const Pass& ps) {
     const bool last_only = nd.kind == FLYX_NODE_RUN && blk && nd.arg0 && std::holds_alternative<HeadBlock>(*blk);
     const bool is_embed = nd.kind == FLYX_NODE_RUN && blk && std::holds_alternative<EmbedBlock>(*blk);
     const bool is_res_mix = nd.kind == FLYX_NODE_RES_MIX;
+    size_t trailing_tap_end = i + 1;
+    if (is_embed || is_res_mix) {
+      while (trailing_tap_end < nodes && ps.p->nodes[trailing_tap_end].kind == FLYX_NODE_TAP) ++trailing_tap_end;
+    }
     const bool head_follows_mix =
-        is_res_mix && i + 1 < nodes && ps.p->nodes[i + 1].kind == FLYX_NODE_RUN && ps.p->block[i + 1] &&
-        std::holds_alternative<HeadBlock>(*ps.p->block[i + 1]);
+        is_res_mix && trailing_tap_end < nodes && ps.p->nodes[trailing_tap_end].kind == FLYX_NODE_RUN &&
+        ps.p->block[trailing_tap_end] && std::holds_alternative<HeadBlock>(*ps.p->block[trailing_tap_end]);
     const bool is_head = nd.kind == FLYX_NODE_RUN && blk && std::holds_alternative<HeadBlock>(*blk);
+    const bool is_dspark_ctx = nd.kind == FLYX_NODE_CONTEXT && blk && std::holds_alternative<DSparkBlock>(*blk);
     const int flushed_kv = pageable ? kv_of(i) : -1;
     WorkspaceOpKind ws_kind;
     bool ws_global = true, ws_loop = false, ws_leave = false;
@@ -1030,21 +1086,36 @@ void forward_layer_major(const Pass& ps) {
               carve_prefill_workspace(m, cur_op_r, ps.rows, ws_kind, ws_global, ws_loop, ws_moe_e, nullptr, nullptr);
           if (is_embed) {
             paged_pass.begin_step(FLYX_RES_STEP_EMBED, -1, j, need_ws);
+            paged_pass.bind_row_step(FLYX_RES_STEP_EMBED, -1, j, /*need_loop=*/false, &cur);
             close_step = true;
           } else if (is_res_mix) {
             paged_pass.begin_step(FLYX_RES_STEP_HEAD, -1, j, need_ws);
+            paged_pass.bind_row_step(FLYX_RES_STEP_HEAD, -1, j, /*need_loop=*/false, &cur);
             close_step = !(head_follows_mix && j + 1 == subs);
           } else if (is_head && paged_pass.active_step_index() >= 0) {
+            paged_pass.map_workspace_only(need_ws);
+            if (paged_pass.rows_active()) cur.v.b.x = cur.res->x_cur;
+            close_step = true;
+          } else if (is_dspark_ctx) {
+            paged_pass.begin_step(FLYX_RES_STEP_DRAFTER_CONTEXT, -1, j, need_ws);
             close_step = true;
           } else {
             paged_pass.map_workspace_only(need_ws);
           }
           paged_pass.bind_op(m, cur_op_r, ps.rows, ws_kind, ws_global, ws_loop, ws_moe_e, &cur);
+        } else if (paged_pass.rows_active()) {
+          cur.v.b.x = cur.res->x_cur;
         }
         if (!takes_pending) flush_pending_post_conv(cur, true);
         if (audit::on())
           if (const char* kind = audit_step_kind(nd, blk)) audit::step(kind, nd.block, cur.rows);
         ps.p->impl[i]->fn(cur, nd, blk);
+        for (size_t ti = i + 1; ti < trailing_tap_end; ++ti) {
+          if (paged_pass.rows_active()) cur.v.b.x = cur.res->x_cur;
+          paged_pass.bind_op(m, cur.rows, ps.rows, WorkspaceOpKind::tap, false, false, 0, &cur);
+          if (audit::on()) audit::step("tap", ps.p->nodes[ti].block, cur.rows);
+          ps.p->impl[ti]->fn(cur, ps.p->nodes[ti], ps.p->block[ti]);
+        }
         if (flushed_kv >= 0) s->flush_page_layer(flushed_kv, s->position, cur.rows);
         if (close_step) {
           flush_pending_post_conv(cur, false);
@@ -1062,12 +1133,16 @@ void forward_layer_major(const Pass& ps) {
     }
     s->position = pos0;
     s->P = P0;
+    if (prof) {
+      for (size_t k = i + 1; k <= trailing_tap_end; ++k) CK(cudaEventRecord(s->prof_ev[k], s->st));
+    }
+    i = trailing_tap_end - 1;
     if (i == held) {
       hold.reset();
       held = moe_at(i + 1);
       if (held < nodes) hold = std::make_unique<ExpertNodeHold>(sub.front(), ps.p->nodes[held], ps.p->block[held]);
     }
-    if (prof) CK(cudaEventRecord(s->prof_ev[i + 1], s->st));
+    continue;
   }
   bool expert_work = false;
   for (int j = 0; j < subs; ++j) {
@@ -1271,6 +1346,16 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
       ps.res->loop_n = 0;
       break;
     case FLYX_NODE_LOOP_PRELUDE: {
+      if (ps.res && ps.res->paged_rows) {
+        auto* pr = ps.res->paged_rows;
+        pr->prelude_cur_obj = pr->x_cur_obj;
+        for (int k = 0; k < ps.res->res_n; ++k) pr->prelude_objs[k] = pr->res_objs[k];
+        ps.res->prelude_n = ps.res->res_n;
+        break;
+      }
+      if (!ps.round) {
+        throw std::logic_error("cuda: prefill LOOP_PRELUDE requires paged row_result state (no carried-row slab fallback)");
+      }
       const size_t row_bytes = size_t(ps.rows) * size_t(s->m->hidden) * sizeof(float);
       CK(cudaMemcpyAsync(rv.b.prelude_cur, rv.b.x, row_bytes, cudaMemcpyDeviceToDevice, st));
       if (ps.res->res_n > 0)
@@ -1280,6 +1365,21 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
       break;
     }
     case FLYX_NODE_LOOP_NEXT: {
+      if (ps.res && ps.res->paged_rows) {
+        auto* pr = ps.res->paged_rows;
+        const int skip = ps.res->prelude_n + 1;
+        const int ln = std::max(0, ps.res->res_n - skip);
+        pr->loop_bank_out_obj = pr->x_cur_obj;
+        for (int k = 0; k < ln; ++k) pr->loop_objs[k] = pr->res_objs[skip + k];
+        ps.res->loop_n = ln;
+        pr->x_cur_obj = pr->prelude_cur_obj;
+        for (int k = 0; k < ps.res->prelude_n; ++k) pr->res_objs[k] = pr->prelude_objs[k];
+        ps.res->res_n = ps.res->prelude_n;
+        break;
+      }
+      if (!ps.round) {
+        throw std::logic_error("cuda: prefill LOOP_NEXT requires paged row_result state (no carried-row slab fallback)");
+      }
       const size_t row_bytes = size_t(ps.rows) * size_t(s->m->hidden) * sizeof(float);
       const int skip = ps.res->prelude_n + 1;
       const int ln = std::max(0, ps.res->res_n - skip);
@@ -1297,6 +1397,16 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
     }
     case FLYX_NODE_RES_MIX: {
       const int H = s->m->hidden;
+      if (ps.res && ps.res->paged_rows) {
+        float* cur_x = ps.res->x_cur ? ps.res->x_cur : rv.b.x;
+        attn_res_mix_ptrs(ps.res->paged_rows->res_ptrs, ps.res->res_n, cur_x, s->m->vec_weights.at(n.arg0), 1,
+                          ps.rows, H, rv.b.h, st);
+        CK(cudaMemcpyAsync(cur_x, rv.b.h, size_t(ps.rows) * size_t(H) * sizeof(float), cudaMemcpyDeviceToDevice, st));
+        break;
+      }
+      if (!ps.round) {
+        throw std::logic_error("cuda: prefill RES_MIX requires paged row_result state (no carried-row slab fallback)");
+      }
       attn_res_mix(rv.b.res_bank, ps.res->res_n, rv.b.x, s->m->vec_weights.at(n.arg0), 1, ps.rows, H, rv.b.h, st);
       CK(cudaMemcpyAsync(rv.b.x, rv.b.h, size_t(ps.rows) * size_t(H) * sizeof(float), cudaMemcpyDeviceToDevice, st));
       break;

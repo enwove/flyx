@@ -158,6 +158,8 @@ class StepExecutor {
   void issue_allocate(const std::vector<StepPiece>& pieces);
   void commit_pending_wb(size_t slot);
   void sync_and_commit_wb_for(const std::vector<StepPiece>& pieces);
+  // Sync any in-flight H2D pull slot reading an object in `pieces` before cuMemUnmap frees its pinned host pages.
+  void sync_and_commit_pulls_for(const std::vector<StepPiece>& pieces);
   // True iff every dirty sub-range of `object` inside [offset, offset + bytes) is already covered by an in-flight
   // D2H write-back or H2D pull clear on copy_stream_ (so releasing its arena binding needs no host stall).
   bool dirty_covered_by_pending(int object, size_t offset, size_t bytes) const;

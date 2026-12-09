@@ -14,6 +14,7 @@
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/inkling2_paged.h"
 #include "backends/cuda/kernels/kernels.cuh"
 #include "backends/cuda/variants/prefill_shapes.h"
 
@@ -112,6 +113,21 @@ struct AttnResRow {
   }
 };
 
+// Zero-copy AttnRes bank reader for paged row-result objects (Class 5): each bank entry points directly
+// to its producer visit's active row-result slice (streaming arena or fixed VA) rather than a contiguous copy.
+struct AttnResRowPaged {
+  const float* const* ptrs;
+  size_t row_offset;
+  size_t stride;
+  int n_blocks;
+  static constexpr const float* pushed = nullptr;
+  const float* cur;
+
+  __device__ __forceinline__ const float* state(int m) const {
+    return m < n_blocks ? ptrs[m] + row_offset : cur;
+  }
+};
+
 __device__ __forceinline__ float attn_res_dot(float a, float b, float sum) {
   return __fmaf_rn(a, b, sum);
 }
@@ -158,8 +174,8 @@ __device__ __forceinline__ void attn_res_state_dots(const T* src, const T* queri
 
 // CL > 1 (RowSpan): each state's values stay in the block of the warp that took them and every block copies all M,
 // so each takes the same softmax.
-template <int NQ, int CL = 1, bool Lean = false>
-__device__ __forceinline__ void attn_res_weights(const AttnResRow& row, int M, const float* queries, int H,
+template <int NQ, int CL = 1, bool Lean = false, class RowT = AttnResRow>
+__device__ __forceinline__ void attn_res_weights(const RowT& row, int M, const float* queries, int H,
                                                  bool vec4, float (&alpha)[NQ][kMaxResStates]) {
   const int lane = threadIdx.x & 31, warp = RowSpan<CL>::tid() >> 5;
   __shared__ float inv_own[kMaxResStates], dots[CL > 1 ? NQ : 1][kMaxResStates], inv_all[CL > 1 ? kMaxResStates : 1];
@@ -229,8 +245,8 @@ __device__ __forceinline__ void attn_res_add(float a, float4 v, float4& sum) {
 
 // The dot phase has finished reading cur. Each mixing thread owns its channels for the
 // whole state sweep, so it can replace them in-place with query zero in the fused kernel.
-template <int CL, class T, int NQ>
-__device__ __forceinline__ void attn_res_mix_channels(const AttnResRow& row, int M, int count,
+template <int CL, class T, int NQ, class RowT = AttnResRow>
+__device__ __forceinline__ void attn_res_mix_channels(const RowT& row, int M, int count,
                                                       const float (&alpha)[NQ][kMaxResStates],
                                                       T* out0, T* out, size_t query_stride) {
   constexpr int batch = 4;
@@ -265,8 +281,8 @@ __device__ __forceinline__ void attn_res_mix_channels(const AttnResRow& row, int
   }
 }
 
-template <int NQ, int CL = 1, bool Lean = false>
-__device__ __forceinline__ void attn_res_mix_row(const AttnResRow& row, const float* queries, int H, bool vec4,
+template <int NQ, int CL = 1, bool Lean = false, class RowT = AttnResRow>
+__device__ __forceinline__ void attn_res_mix_row(const RowT& row, const float* queries, int H, bool vec4,
                                                  float* out0, float* out) {
   const int M = row.n_blocks + int(row.pushed != nullptr) + 1;
   __shared__ float alpha[NQ][kMaxResStates];
@@ -305,6 +321,34 @@ __global__ void __launch_bounds__(512, 2)
     k_attn_res_mix_lean4(const float* __restrict__ bank, int n_blocks, const float* __restrict__ cur,
                          const float* __restrict__ queries, int q0, int rows, int H, float* __restrict__ out) {
   attn_res_mix_block<4, true>(bank, n_blocks, cur, queries, q0, rows, H, out);
+}
+
+template <int NQ, bool Lean>
+__device__ __forceinline__ void attn_res_mix_ptrs_block(const PagedBankPtrs& bank_ptrs, int n_blocks,
+                                                        const float* __restrict__ cur,
+                                                        const float* __restrict__ queries, int q0, int rows, int H,
+                                                        bool vec4, float* __restrict__ out) {
+  pdl_trigger();
+  const size_t offset = size_t(blockIdx.x) * H, stride = size_t(rows) * H;
+  const AttnResRowPaged row{bank_ptrs.ptr, offset, stride, n_blocks, cur + offset};
+  const int query = q0 + int(blockIdx.y);
+  float* dest = out + size_t(query) * stride + offset;
+  attn_res_mix_row<NQ, 1, Lean>(row, queries + size_t(query) * H, H, vec4, dest, dest);
+}
+
+template <int NQ>
+__global__ void __launch_bounds__(512)
+    k_attn_res_mix_ptrs(PagedBankPtrs bank_ptrs, int n_blocks, const float* __restrict__ cur,
+                        const float* __restrict__ queries, int q0, int rows, int H, bool vec4,
+                        float* __restrict__ out) {
+  attn_res_mix_ptrs_block<NQ, false>(bank_ptrs, n_blocks, cur, queries, q0, rows, H, vec4, out);
+}
+
+__global__ void __launch_bounds__(512, 2)
+    k_attn_res_mix_ptrs_lean4(PagedBankPtrs bank_ptrs, int n_blocks, const float* __restrict__ cur,
+                              const float* __restrict__ queries, int q0, int rows, int H, bool vec4,
+                              float* __restrict__ out) {
+  attn_res_mix_ptrs_block<4, true>(bank_ptrs, n_blocks, cur, queries, q0, rows, H, vec4, out);
 }
 
 // ---- loop_ctrl_prep, loop_ctrl_apply & loop_ctrl_apply_norm --------------------------------
@@ -3523,6 +3567,43 @@ void attn_res_mix(const float* bank, int n_blocks, const float* cur, const float
       case 2: k_attn_res_mix<2><<<rows, 512, 0, st>>>(bank, n_blocks, cur, queries, q0, rows, H, out); break;
       case 3: k_attn_res_mix<3><<<rows, 512, 0, st>>>(bank, n_blocks, cur, queries, q0, rows, H, out); break;
       default: k_attn_res_mix<4><<<rows, 512, 0, st>>>(bank, n_blocks, cur, queries, q0, rows, H, out); break;
+    }
+  }
+}
+
+void attn_res_mix_ptrs(const PagedBankPtrs& bank_ptrs, int n_blocks, const float* cur, const float* queries,
+                       int n_queries, int rows, int H, float* out, cudaStream_t st, bool lean) {
+  static_assert(kPagedBankMaxStates == kMaxResStates);
+  if (n_blocks < 0 || n_blocks >= kMaxResStates)
+    throw std::runtime_error("attn_res_mix_ptrs: bank depth exceeds kMaxResStates");
+  if (rows <= 0 || n_queries <= 0) return;
+  uintptr_t align_bits = reinterpret_cast<uintptr_t>(cur) | reinterpret_cast<uintptr_t>(queries);
+  for (int m = 0; m < n_blocks; ++m) align_bits |= reinterpret_cast<uintptr_t>(bank_ptrs.ptr[m]);
+  const bool vec4 = (H & 3) == 0 && (align_bits & 15u) == 0;
+  if (rows <= FLYX_MAX_ROWS) {
+    k_attn_res_mix_ptrs<1><<<dim3(rows, n_queries), 512, 0, st>>>(bank_ptrs, n_blocks, cur, queries, 0, rows, H, vec4,
+                                                                  out);
+    return;
+  }
+  for (int q0 = 0; q0 < n_queries; q0 += 4) {
+    const int nq = std::min(4, n_queries - q0);
+    if (lean && nq == 4) {
+      k_attn_res_mix_ptrs_lean4<<<rows, 512, 0, st>>>(bank_ptrs, n_blocks, cur, queries, q0, rows, H, vec4, out);
+      continue;
+    }
+    switch (nq) {
+      case 1:
+        k_attn_res_mix_ptrs<1><<<rows, 512, 0, st>>>(bank_ptrs, n_blocks, cur, queries, q0, rows, H, vec4, out);
+        break;
+      case 2:
+        k_attn_res_mix_ptrs<2><<<rows, 512, 0, st>>>(bank_ptrs, n_blocks, cur, queries, q0, rows, H, vec4, out);
+        break;
+      case 3:
+        k_attn_res_mix_ptrs<3><<<rows, 512, 0, st>>>(bank_ptrs, n_blocks, cur, queries, q0, rows, H, vec4, out);
+        break;
+      default:
+        k_attn_res_mix_ptrs<4><<<rows, 512, 0, st>>>(bank_ptrs, n_blocks, cur, queries, q0, rows, H, vec4, out);
+        break;
     }
   }
 }
