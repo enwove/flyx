@@ -9,28 +9,42 @@
 #include "flyx/backend_abi.h"
 
 #include <cstdint>
-#include <map>
-#include <tuple>
+#include <limits>
+#include <unordered_map>
 #include <vector>
 
 namespace flyx::cuda::paged {
 
+constexpr uint32_t object_class_bit(ObjectClass c) { return 1u << uint32_t(c); }
+constexpr uint32_t kAllObjectClasses = (1u << (kMaxObjectClass + 1)) - 1u;
+
 class PagedRuntime {
  public:
-  explicit PagedRuntime(int device = -1);
+  explicit PagedRuntime(int device = -1, uint32_t active_classes_mask = kAllObjectClasses,
+                        PagePool::BytesCallback on_dev_bytes = {}, PagePool::BytesCallback on_host_bytes = {},
+                        bool register_audit = true);
   PagedRuntime(const PagedRuntime&) = delete;
   PagedRuntime& operator=(const PagedRuntime&) = delete;
   ~PagedRuntime();
 
   // Load or update the resource object table and step lists from ABI 100 flat structs.
-  // Existing objects keep their fixed VA ranges; new objects reserve VA once.
+  // Existing objects keep their fixed VA ranges; oversize objects or workspace throw std::out_of_range.
+  // Refuses to replace lists while StepExecutor::in_pass() is true.
   void load_plan(const flyx_resource_plan* plan);
 
-  // Reserve (or ensure) the single fixed-VA step workspace object of at least `va_bytes`.
+  // Reserve (or verify) the single fixed-VA step workspace object of at least `va_bytes`.
   int ensure_workspace_va(size_t va_bytes);
 
-  // Lookup an object's table id by its manifest identity (-1 if absent).
-  int find_object(ObjectClass kind, int owner_kind, int owner_index, int part = 0) const;
+  // Prewarm and optionally cap device and host pools for the currently active classes' peak / host footprint.
+  void prewarm_pools(size_t dev_bytes, size_t host_bytes, size_t dev_cap = std::numeric_limits<size_t>::max(),
+                     size_t host_cap = std::numeric_limits<size_t>::max(), VmmStats* stats = nullptr);
+
+  // Lookup an object's table id by its stable model key (-1 if absent).
+  int find_object_by_key(uint64_t key) const;
+
+  const flyx_res_vmm_cost& vmm_cost() const { return vmm_cost_; }
+  uint32_t active_classes_mask() const { return active_classes_mask_; }
+  void set_active_classes_mask(uint32_t mask) { active_classes_mask_ = mask; }
 
   bool has_plan() const { return has_plan_; }
   int workspace_object() const { return workspace_id_; }
@@ -47,11 +61,8 @@ class PagedRuntime {
   StepExecutor& executor() { return executor_; }
   const StepLists& lists() const { return lists_; }
 
-  // Find the step index matching (kind, visit, slice) starting from `cursor` (-1 if none).
-  int find_step(int kind, int visit, int slice, size_t start_from = 0) const;
-
  private:
-  using ObjKey = std::tuple<uint8_t, int, int, int>;  // (kind, owner_kind, owner_index, part)
+  void probe_vmm_cost();
 
   PagePool dev_pool_;
   PagePool host_pool_;
@@ -59,7 +70,10 @@ class PagedRuntime {
   StepExecutor executor_;
   StepLists lists_;
 
-  std::map<ObjKey, int> key_to_id_;
+  uint32_t active_classes_mask_ = kAllObjectClasses;
+  flyx_res_vmm_cost vmm_cost_{};
+
+  std::unordered_map<uint64_t, int> key_to_id_;
   std::vector<int> manifest_to_table_;
   int workspace_id_ = -1;
   size_t workspace_va_bytes_ = 0;

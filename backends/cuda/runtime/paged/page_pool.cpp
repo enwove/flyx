@@ -4,182 +4,188 @@
 #include "backends/cuda/runtime/paged/vmm.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <stdexcept>
+#include <string>
 
 namespace flyx::cuda::paged {
 
-PagePool::PagePool(bool host, int device, size_t cap_bytes) : host_(host), cap_bytes_(cap_bytes) {
+PagePool::PagePool(bool host, int device, size_t cap_bytes, BytesCallback on_bytes_changed)
+    : host_(host), on_bytes_changed_(std::move(on_bytes_changed)), cap_bytes_(cap_bytes) {
   if (device < 0) {
     CK(cudaGetDevice(&device_));
   } else {
     device_ = device;
   }
-  granule_ = vmm_granularity();
-  if (granule_ == 0) throw std::runtime_error("paged PagePool: VMM granularity is 0");
-  class_bytes_ = {16 * granule_, 4 * granule_, granule_};
+  granule_ = vmm::granularity(host_, device_);
 }
 
 PagePool::~PagePool() {
   std::lock_guard<std::mutex> lock(mu_);
   const auto& api = vmm::driver();
-  for (size_t c = 0; c < kClasses; ++c) {
-    for (uint64_t h : free_[c]) {
-      if (h) api.release(h);
-    }
-    free_[c].clear();
+  size_t released = 0;
+  for (uint64_t h : free_) {
+    if (h) api.release(h);
+    released += granule_;
   }
-  created_bytes_ -= free_bytes_;
+  free_.clear();
+  if (!lent_handles_.empty()) {
+    std::fprintf(stderr,
+                 "flyx-cuda: paged PagePool (%s) destroyed with %zu handles still lent (%zu B) -- "
+                 "PagePool must outlive ObjectTable\n",
+                 host_ ? "host" : "device", lent_handles_.size(), lent_handles_.size() * granule_);
+    for (uint64_t h : lent_handles_) {
+      if (h) api.release(h);
+      released += granule_;
+    }
+    lent_handles_.clear();
+  }
+  if (released > 0) {
+    created_bytes_ -= std::min(created_bytes_, released);
+    notify_delta_locked(-int64_t(released));
+  }
   free_bytes_ = 0;
+  lent_bytes_ = 0;
 }
 
-size_t PagePool::class_index(size_t bytes) const {
-  for (size_t c = 0; c < kClasses; ++c) {
-    if (class_bytes_[c] == bytes) return c;
-  }
-  return kClasses;
+void PagePool::notify_delta_locked(int64_t delta) {
+  if (on_bytes_changed_ && delta != 0) on_bytes_changed_(delta);
 }
 
 size_t PagePool::release_idle_locked(size_t needed_bytes, VmmStats* stats) {
   const auto& api = vmm::driver();
   size_t freed = 0;
-  // Release larger idle blocks first when making room for a new allocation.
-  for (size_t c = 0; c < kClasses && freed < needed_bytes; ++c) {
-    while (!free_[c].empty() && freed < needed_bytes) {
-      const uint64_t h = free_[c].back();
-      free_[c].pop_back();
-      const size_t blk = class_bytes_[c];
-      const auto t0 = vmm::Clock::now();
-      api.release(h);
-      if (stats) {
-        stats->release_calls += 1;
-        stats->release_ms += vmm::elapsed_ms(t0);
-      }
-      free_bytes_ -= blk;
-      created_bytes_ -= blk;
-      freed += blk;
+  while (!free_.empty() && freed < needed_bytes) {
+    const uint64_t h = free_.back();
+    free_.pop_back();
+    const auto t0 = vmm::Clock::now();
+    api.release(h);
+    if (stats) {
+      stats->release_calls += 1;
+      stats->release_ms += vmm::elapsed_ms(t0);
     }
+    free_bytes_ -= granule_;
+    created_bytes_ -= granule_;
+    freed += granule_;
   }
+  if (freed > 0) notify_delta_locked(-int64_t(freed));
   return freed;
 }
 
-void PagePool::acquire(size_t bytes, std::vector<PageExtent>* out, VmmStats* stats) {
-  if (!out) throw std::invalid_argument("paged PagePool::acquire: null output");
-  const size_t want = vmm::round_up(bytes, granule_);
-  if (want == 0) return;
+void PagePool::acquire_granules(size_t count, std::vector<uint64_t>* out, VmmStats* stats) {
+  if (!out) throw std::invalid_argument("paged PagePool::acquire_granules: null output");
+  if (count == 0) return;
 
   std::lock_guard<std::mutex> lock(mu_);
-  std::vector<PageExtent> taken;
-  size_t remaining = want;
+  std::vector<uint64_t> taken;
+  taken.reserve(count);
+  size_t newly_created = 0;
   try {
-    // 1. Reuse already-pooled physical handles greedily (largest fitting class first).
-    for (size_t c = 0; c < kClasses && remaining > 0; ++c) {
-      const size_t blk = class_bytes_[c];
-      while (remaining >= blk && !free_[c].empty()) {
-        const uint64_t h = free_[c].back();
-        free_[c].pop_back();
-        free_bytes_ -= blk;
-        taken.push_back({h, blk});
-        remaining -= blk;
-      }
+    // 1. Reuse already-pooled 1-granule handles.
+    while (taken.size() < count && !free_.empty()) {
+      const uint64_t h = free_.back();
+      free_.pop_back();
+      free_bytes_ -= granule_;
+      taken.push_back(h);
     }
 
-    // 2. Create physical handles for whatever the free lists did not cover.
-    while (remaining > 0) {
-      size_t c = kClasses - 1;
-      for (size_t k = 0; k < kClasses; ++k) {
-        if (class_bytes_[k] <= remaining) {
-          c = k;
-          break;
-        }
+    // 2. Create physical handles for any remaining granules.
+    while (taken.size() < count) {
+      if (cap_bytes_ < std::numeric_limits<size_t>::max() && created_bytes_ + granule_ > cap_bytes_) {
+        const std::string detail = "paged pool cap reached (" + std::to_string(cap_bytes_) + " B, need +" +
+                                   std::to_string(granule_) + " B)";
+        if (host_) throw OutOfHostMemory(detail);
+        throw OutOfDeviceMemory(detail);
       }
-      const size_t blk = class_bytes_[c];
-      if (cap_bytes_ < std::numeric_limits<size_t>::max() && created_bytes_ + blk > cap_bytes_) {
-        const size_t over = created_bytes_ + blk - cap_bytes_;
-        release_idle_locked(over, stats);
-        if (created_bytes_ + blk > cap_bytes_) {
-          const std::string detail = "paged pool cap reached (" + std::to_string(cap_bytes_) + " B, need +" +
-                                     std::to_string(blk) + " B)";
-          if (host_) throw OutOfHostMemory(detail);
-          throw OutOfDeviceMemory(detail);
-        }
-      }
-      uint64_t h = 0;
       const auto t0 = vmm::Clock::now();
-      try {
-        h = vmm::create(blk, host_, device_);
-      } catch (const OutOfDeviceMemory&) {
-        if (host_ || release_idle_locked(blk, stats) == 0) throw;
-        h = vmm::create(blk, host_, device_);
-      } catch (const OutOfHostMemory&) {
-        if (!host_ || release_idle_locked(blk, stats) == 0) throw;
-        h = vmm::create(blk, host_, device_);
-      }
+      const uint64_t h = vmm::create(granule_, host_, device_);
       if (stats) {
         stats->create_calls += 1;
         stats->create_ms += vmm::elapsed_ms(t0);
       }
-      created_bytes_ += blk;
-      taken.push_back({h, blk});
-      remaining -= blk;
+      created_bytes_ += granule_;
+      newly_created += granule_;
+      taken.push_back(h);
     }
   } catch (...) {
-    // Roll back every block taken in this call.
-    for (const auto& p : taken) {
-      const size_t c = class_index(p.bytes);
-      if (c < kClasses) {
-        free_[c].push_back(p.handle);
-        free_bytes_ += p.bytes;
-      } else if (p.handle) {
-        vmm::driver().release(p.handle);
-        created_bytes_ -= p.bytes;
-      }
+    for (uint64_t h : taken) {
+      free_.push_back(h);
+      free_bytes_ += granule_;
     }
+    if (newly_created > 0) notify_delta_locked(int64_t(newly_created));
     throw;
   }
 
-  lent_bytes_ += want;
+  if (newly_created > 0) notify_delta_locked(int64_t(newly_created));
+  for (uint64_t h : taken) lent_handles_.insert(h);
+  lent_bytes_ += count * granule_;
   if (lent_bytes_ > peak_lent_bytes_) peak_lent_bytes_ = lent_bytes_;
   out->insert(out->end(), taken.begin(), taken.end());
 }
 
-void PagePool::give_back(PageExtent page) {
-  if (!page.handle || page.bytes == 0) return;
+void PagePool::give_back(uint64_t handle) {
+  if (!handle) return;
   std::lock_guard<std::mutex> lock(mu_);
-  const size_t c = class_index(page.bytes);
-  if (c < kClasses) {
-    free_[c].push_back(page.handle);
-    free_bytes_ += page.bytes;
-  } else {
-    vmm::driver().release(page.handle);
-    created_bytes_ -= page.bytes;
+  if (lent_handles_.erase(handle) == 0) {
+    throw std::logic_error("paged PagePool::give_back: double or unknown handle return");
   }
-  lent_bytes_ -= std::min(lent_bytes_, page.bytes);
+  free_.push_back(handle);
+  free_bytes_ += granule_;
+  lent_bytes_ -= granule_;
 }
 
-void PagePool::give_back(std::vector<PageExtent>& pages) {
-  if (pages.empty()) return;
+void PagePool::give_back(std::vector<uint64_t>& handles) {
+  if (handles.empty()) return;
   std::lock_guard<std::mutex> lock(mu_);
-  for (const auto& p : pages) {
-    if (!p.handle || p.bytes == 0) continue;
-    const size_t c = class_index(p.bytes);
-    if (c < kClasses) {
-      free_[c].push_back(p.handle);
-      free_bytes_ += p.bytes;
-    } else {
-      vmm::driver().release(p.handle);
-      created_bytes_ -= p.bytes;
+  // Two-phase: validate every handle before mutating free_ so a bad return leaves pool consistent.
+  std::unordered_set<uint64_t> seen;
+  seen.reserve(handles.size());
+  for (uint64_t h : handles) {
+    if (!h) continue;
+    if (!seen.insert(h).second || lent_handles_.find(h) == lent_handles_.end()) {
+      throw std::logic_error("paged PagePool::give_back: double or unknown handle return");
     }
-    lent_bytes_ -= std::min(lent_bytes_, p.bytes);
   }
-  pages.clear();
+  for (uint64_t h : handles) {
+    if (!h) continue;
+    lent_handles_.erase(h);
+    free_.push_back(h);
+    free_bytes_ += granule_;
+    lent_bytes_ -= granule_;
+  }
+  handles.clear();
 }
 
 void PagePool::prewarm(size_t bytes, VmmStats* stats) {
-  std::vector<PageExtent> tmp;
-  acquire(bytes, &tmp, stats);
-  give_back(tmp);
+  const size_t want = vmm::round_up(bytes, granule_);
+  if (want == 0) return;
   std::lock_guard<std::mutex> lock(mu_);
-  peak_lent_bytes_ = lent_bytes_;
+  if (cap_bytes_ < std::numeric_limits<size_t>::max() && want > cap_bytes_) {
+    const std::string detail =
+        "paged PagePool::prewarm: target (" + std::to_string(want) + " B) exceeds cap (" + std::to_string(cap_bytes_) +
+        " B)";
+    if (host_) throw OutOfHostMemory(detail);
+    throw OutOfDeviceMemory(detail);
+  }
+  size_t newly_created = 0;
+  try {
+    while (created_bytes_ < want) {
+      const auto t0 = vmm::Clock::now();
+      const uint64_t h = vmm::create(granule_, host_, device_);
+      if (stats) {
+        stats->create_calls += 1;
+        stats->create_ms += vmm::elapsed_ms(t0);
+      }
+      free_.push_back(h);
+      free_bytes_ += granule_;
+      created_bytes_ += granule_;
+      newly_created += granule_;
+    }
+  } catch (...) {
+    if (newly_created > 0) notify_delta_locked(int64_t(newly_created));
+    throw;
+  }
+  if (newly_created > 0) notify_delta_locked(int64_t(newly_created));
 }
 
 void PagePool::trim(size_t target_free_bytes, VmmStats* stats) {

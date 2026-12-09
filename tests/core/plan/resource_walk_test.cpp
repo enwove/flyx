@@ -227,14 +227,18 @@ int main() {
   {
     ResourceManifest m = three_layers();
     plan::WalkOptions o;
-    o.vmm_granule_bytes = 20;
-    o.vmm_map_ms_per_call = 0.01;
-    o.vmm_unmap_ms_per_call = 0.10;
-    o.vmm_access_ms_per_call = 0.02;
+    plan::VmmCostModel vm;
+    vm.granule_bytes = 20;
+    vm.map_ms_per_granule = 0.001;
+    vm.unmap_ms_per_granule = 0.10;
+    vm.access_ms_per_granule = 0.12;
+    o.vmm = vm;
     const auto r = plan::walk(m, plan::floor_plan(m), o);
     check(r.valid, "floor_plan walk is valid");
     check(r.vmm_map_calls_total > 0 && r.vmm_unmap_calls_total >= 3 && r.vmm_overhead_total_ms > 0.0,
           "vmm mapping overhead is counted per step");
+    check(r.vmm_mapped_granules_total == r.vmm_unmapped_granules_total,
+          "every mapped granule is unmapped by the end of the walk");
     interfaces::ManifestRequest req;
     req.rows = 128;
     req.pass_rows = 128;
@@ -245,6 +249,55 @@ int main() {
     check(cp->n_steps == m.steps.size(), "flat resource plan carries all steps");
     check(cp->n_pull_before_first == r.pull_before_first.size(), "flat resource plan carries pull_before_first");
     check(cp->peak_bytes == r.peak_bytes, "flat resource plan carries peak_bytes");
+
+    // Zero-timed VMM cost model is rejected (no silent 0.0 production pricing, F-08).
+    plan::WalkOptions bad_vmm;
+    bad_vmm.vmm = plan::VmmCostModel{20, 0.0, 0.1, 0.1};
+    check(!plan::walk(m, plan::floor_plan(m), bad_vmm).valid, "zero VMM cost is refused");
+  }
+  {
+    // Offsets and separate write offsets survive walk -> flatten (F-01), and floor_plan keeps graph/staging off PCIe.
+    ResourceManifest m;
+    const int kv = add(m, "kv", ObjectKind::kv_exact, OwnerKind::visit, 0, 1000, 1, true);
+    const int rows = add(m, "rows", ObjectKind::row_result, OwnerKind::visit, 0, 200, 2, false);
+    const int graph = add(m, "graph", ObjectKind::graph, OwnerKind::region, 0, 50, 1, false);
+    (void)graph;
+    m.steps.push_back(step("s0", 0,
+                           {
+                               {kv, 0, 600, Access::read_write, 200, 0, 0, 400},
+                               {rows, 0, 100, Access::write, 100, 0, 0, 0},
+                               {rows, 1, 100, Access::write, 100, 0, 100, 100},
+                           }));
+    m.steps.push_back(step("s1", 0, {{rows, 1, 100, Access::read, 0, 0, 100, 0}}));
+    const auto fp = plan::floor_plan(m);
+    check(fp.keep[size_t(graph)] == plan::Keep::resident, "floor_plan keeps graph resident (not streamed)");
+    const auto r = plan::walk(m, fp);
+    check(r.valid, "offset walk is valid");
+    check(r.steps[0].write_back.size() == 1 && r.steps[0].write_back[0].offset == 400 &&
+              r.steps[0].write_back[0].bytes == 200,
+          "KV write-back preserves tail write_offset=400, bytes=200");
+    check(r.steps[0].allocate.size() == 2 && r.steps[0].allocate[1].offset == 100 &&
+              r.steps[0].allocate[1].bytes == 100,
+          "write-only row_result slices emit allocate pieces with real slice offsets");
+    check(r.steps[1].release.size() == 1 && r.steps[1].release[0].offset == 100 &&
+              r.steps[1].release[0].bytes == 100,
+          "slice 1 release carries offset=100");
+    interfaces::ManifestRequest req;
+    const auto flat = plan::flatten_resource_plan(m, r, req);
+    const auto& fs0 = flat.steps[0];
+    check(fs0.write_back_count == 1 && flat.pieces[fs0.write_back_offset].offset == 400,
+          "flatten carries write_back offset");
+    check(fs0.alloc_count == 2 && flat.pieces[fs0.alloc_offset + 1].offset == 100,
+          "flatten carries allocate offset");
+
+    // Duplicate object keys and out-of-bounds offsets are refused.
+    ResourceManifest dup = three_layers();
+    dup.objects[1].key = dup.objects[0].key;
+    check(!plan::walk(dup, plan::floor_plan(dup)).valid, "duplicate object keys are refused");
+    ResourceManifest oob = three_layers();
+    oob.steps[0].uses[0].offset = 50;
+    oob.steps[0].uses[0].bytes = 60;
+    check(!plan::walk(oob, plan::floor_plan(oob)).valid, "out-of-bounds use offset is refused");
   }
   return test::finish("resource_walk_test");
 }

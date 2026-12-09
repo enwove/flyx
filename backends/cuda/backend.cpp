@@ -2249,13 +2249,27 @@ static int expert_move_room(flyx_bmodel* m, flyx_expert_move_room* room) {
 static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
   if (!m) return fail("set_resource_plan: null model");
   if (device_lost()) return fail_device_lost();
+  if (!vmm_supported()) return fail("set_resource_plan: CUDA VMM is not supported on this device");
   try {
     std::lock_guard<std::mutex> lock(m->prefill_mu);
     if (!plan) {
       if (m->paged) m->paged->load_plan(nullptr);
       return 0;
     }
-    if (!m->paged) m->paged.reset(new paged::PagedRuntime());
+    if (!m->paged) {
+      // Pre-Class-1: no class switched onto the paged pools yet (each class commit enables its class bit here so
+      // pools prewarm and cap only for migrated classes without double-counting unmigrated allocations).
+      auto on_dev = [m](int64_t delta) {
+        if (delta >= 0) m->paged_dev_bytes.fetch_add(size_t(delta), std::memory_order_relaxed);
+        else m->paged_dev_bytes.fetch_sub(size_t(-delta), std::memory_order_relaxed);
+      };
+      auto on_host = [m](int64_t delta) {
+        if (delta >= 0) m->pinned_bytes.fetch_add(size_t(delta), std::memory_order_relaxed);
+        else m->pinned_bytes.fetch_sub(size_t(-delta), std::memory_order_relaxed);
+      };
+      m->paged.reset(new paged::PagedRuntime(/*device=*/-1, /*active_classes_mask=*/0u, std::move(on_dev),
+                                             std::move(on_host), /*register_audit=*/true));
+    }
     m->paged->load_plan(plan);
     return 0;
   } catch (const std::exception& e) {

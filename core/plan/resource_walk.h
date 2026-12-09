@@ -16,7 +16,9 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "core/interfaces/resource_manifest.h"
@@ -34,13 +36,15 @@ struct WalkPlan {
 // Every object on the card for the whole walk; used where a manifest is checked against a backend that keeps all.
 WalkPlan keep_everything(const interfaces::ResourceManifest& m, Keep how = Keep::resident);
 
-// Floor placement: every object streamed from host memory (pull before use, release after; write-back only changed).
+// Floor placement: every host-backed object streamed (pull before use, release after; write-back only changed);
+// device-only kinds (`graph` -> resident, `staging` -> lent) stay on device without host pulls.
 WalkPlan floor_plan(const interfaces::ResourceManifest& m);
 
 struct Piece {
   int object = 0;
   int slice = 0;
   uint64_t bytes = 0;
+  uint64_t offset = 0;
 };
 
 struct LiveItem {
@@ -59,14 +63,18 @@ struct StepWalk {
   uint64_t h2d_before = 0;       // pulled before the step (copied during the step before)
   uint64_t d2h_after = 0;        // written back after it
   uint64_t host_read_bytes = 0;  // read in place over PCIe during it
-  std::vector<Piece> pull_for_next;  // pieces the next step needs that are not on the card now
+  std::vector<Piece> pull_for_next;  // pieces the next step reads from host (H2D)
+  std::vector<Piece> allocate;       // write-only or lent pieces mapped at this step with no H2D
   std::vector<Piece> release;        // pieces that leave the card after this step
   std::vector<Piece> write_back;     // pieces of host-resident objects this step changed (D2H before release)
   std::vector<LiveItem> live;        // when WalkOptions::detail
-  // VMM mapping cost of this step's pulls, releases, and workspace delta (0 when WalkOptions::vmm_granule_bytes == 0).
+  // VMM mapping counts and priced time under uniform 1-granule pool handles (populated when WalkOptions::vmm is set).
   uint32_t vmm_map_calls = 0;
   uint32_t vmm_unmap_calls = 0;
   uint32_t vmm_access_calls = 0;
+  uint32_t vmm_mapped_granules = 0;
+  uint32_t vmm_unmapped_granules = 0;
+  uint32_t vmm_access_granules = 0;
   double vmm_overhead_ms = 0.0;
 };
 
@@ -79,13 +87,23 @@ struct ReuseGap {
   uint64_t repull_h2d = 0, repull_d2h = 0;
 };
 
+// Backend-supplied measured per-granule VMM costs (uniform 1-granule PagePool handles; on WDDM cuMemUnmap and
+// cuMemSetAccess scale linearly with granule count rather than call count). All fields must be > 0 when supplied.
+struct VmmCostModel {
+  uint64_t granule_bytes = 0;
+  double map_ms_per_granule = 0.0;
+  double unmap_ms_per_granule = 0.0;
+  double access_ms_per_granule = 0.0;
+
+  bool valid() const {
+    return granule_bytes > 0 && map_ms_per_granule > 0.0 && unmap_ms_per_granule > 0.0 &&
+           access_ms_per_granule > 0.0;
+  }
+};
+
 struct WalkOptions {
   bool detail = false;  // fill StepWalk::live
-  // Optional VMM call cost model (measured per-call times in ms, with 16x/4x/1x granule block composition).
-  uint64_t vmm_granule_bytes = 2ull << 20;
-  double vmm_map_ms_per_call = 0.0;
-  double vmm_unmap_ms_per_call = 0.0;
-  double vmm_access_ms_per_call = 0.0;
+  std::optional<VmmCostModel> vmm;  // nullopt: VMM overhead unpriced; when set, must be valid()
 };
 
 struct WalkResult {
@@ -99,6 +117,9 @@ struct WalkResult {
   uint64_t vmm_map_calls_total = 0;
   uint64_t vmm_unmap_calls_total = 0;
   uint64_t vmm_access_calls_total = 0;
+  uint64_t vmm_mapped_granules_total = 0;
+  uint64_t vmm_unmapped_granules_total = 0;
+  uint64_t vmm_access_granules_total = 0;
   double vmm_overhead_total_ms = 0.0;
   bool valid = true;
   const char* error = nullptr;
@@ -115,10 +136,66 @@ struct FlatResourcePlan {
   std::vector<flyx_res_piece> pieces;
   flyx_resource_plan header{};
 
+  FlatResourcePlan() = default;
+  FlatResourcePlan(const FlatResourcePlan& o)
+      : names(o.names),
+        objects(o.objects),
+        steps(o.steps),
+        pull_before_first(o.pull_before_first),
+        pieces(o.pieces),
+        header(o.header) {
+    rebind_pointers();
+  }
+  FlatResourcePlan(FlatResourcePlan&& o) noexcept
+      : names(std::move(o.names)),
+        objects(std::move(o.objects)),
+        steps(std::move(o.steps)),
+        pull_before_first(std::move(o.pull_before_first)),
+        pieces(std::move(o.pieces)),
+        header(o.header) {
+    rebind_pointers();
+  }
+  FlatResourcePlan& operator=(const FlatResourcePlan& o) {
+    if (this == &o) return *this;
+    names = o.names;
+    objects = o.objects;
+    steps = o.steps;
+    pull_before_first = o.pull_before_first;
+    pieces = o.pieces;
+    header = o.header;
+    rebind_pointers();
+    return *this;
+  }
+  FlatResourcePlan& operator=(FlatResourcePlan&& o) noexcept {
+    if (this == &o) return *this;
+    names = std::move(o.names);
+    objects = std::move(o.objects);
+    steps = std::move(o.steps);
+    pull_before_first = std::move(o.pull_before_first);
+    pieces = std::move(o.pieces);
+    header = o.header;
+    rebind_pointers();
+    return *this;
+  }
+
+  void rebind_pointers() {
+    for (size_t i = 0; i < objects.size() && i < names.size(); ++i) objects[i].name = names[i].c_str();
+    header.objects = objects.empty() ? nullptr : objects.data();
+    header.n_objects = uint32_t(objects.size());
+    header.steps = steps.empty() ? nullptr : steps.data();
+    header.n_steps = uint32_t(steps.size());
+    header.pull_before_first = pull_before_first.empty() ? nullptr : pull_before_first.data();
+    header.n_pull_before_first = uint32_t(pull_before_first.size());
+    header.pieces = pieces.empty() ? nullptr : pieces.data();
+    header.n_pieces = uint32_t(pieces.size());
+  }
+
   const flyx_resource_plan* c_plan() const { return &header; }
+  flyx_resource_plan* mutable_c_plan() { return &header; }
 };
 
 FlatResourcePlan flatten_resource_plan(const interfaces::ResourceManifest& manifest, const WalkResult& walk_result,
-                                       const interfaces::ManifestRequest& req, uint64_t max_workspace_bytes = 0);
+                                       const interfaces::ManifestRequest& req, uint64_t max_workspace_bytes = 0,
+                                       const std::unordered_map<uint64_t, uint64_t>* max_object_bytes = nullptr);
 
 }  // namespace flyx::plan

@@ -13711,25 +13711,89 @@ bool Engine::movable_open_layout(const flyx_open_options& oo, std::vector<flyx_l
 
 void Engine::publish_load_resource_manifest() {
   if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_)) return;
-  interfaces::ManifestRequest req;
-  req.phase = interfaces::ManifestPhase::prefill;
-  req.order = interfaces::ManifestOrder::pass_by_pass;
-  const int max_step_rows = std::min(std::max(opt_.max_ctx, 1), std::min(backend_max_prefill_rows(), 16384));
-  req.rows = max_step_rows;
-  req.pass_rows = max_step_rows;
-  req.sub_rows = 0;
-  req.context = std::max<int64_t>(opt_.max_ctx, 1);
-  req.speculation = (drafter_ != "none" && model_->drafters() > 0);
-  req.kv_fp8 = (opt_.kv == FLYX_KV_FP8);
-  req.kv_draft = (opt_.kv_method != "exact");
-  const interfaces::ResourceManifest manifest = model_->resource_manifest(req);
+  resource_plan_error_.clear();
+
+  // Compute componentwise max object bytes and max workspace bytes across the candidate planner shape grid
+  // (pass-by-pass at max prefill rows, layer-by-layer sub-batched, and decode round) so fixed VA reservations cover
+  // the largest shape the planner can pick (F-07, F-14: uses backend_max_prefill_rows(), never hardcoded 16384).
+  const int max_prefill = std::min(std::max(opt_.max_ctx, 1), backend_max_prefill_rows());
+  const bool spec = (drafter_ != "none" && model_->drafters() > 0);
+  const bool kv_fp8 = (opt_.kv == FLYX_KV_FP8);
+  const bool kv_draft = (opt_.kv_method != "exact");
+
+  interfaces::ManifestRequest primary_req;
+  primary_req.phase = interfaces::ManifestPhase::prefill;
+  primary_req.order = interfaces::ManifestOrder::pass_by_pass;
+  primary_req.rows = max_prefill;
+  primary_req.pass_rows = max_prefill;
+  primary_req.sub_rows = 0;
+  primary_req.context = std::max<int64_t>(opt_.max_ctx, max_prefill);
+  primary_req.speculation = spec;
+  primary_req.kv_fp8 = kv_fp8;
+  primary_req.kv_draft = kv_draft;
+
+  interfaces::ResourceManifest manifest = model_->resource_manifest(primary_req);
   if (manifest.objects.empty()) return;
-  const plan::WalkResult wr = plan::walk(manifest, plan::floor_plan(manifest));
-  if (!wr.valid) return;
-  const plan::FlatResourcePlan flat = plan::flatten_resource_plan(manifest, wr, req);
-  if (api_->set_resource_plan(bm_, flat.c_plan()) != 0 && opt_.verbose) {
+
+  std::unordered_map<uint64_t, uint64_t> max_obj_bytes;
+  uint64_t max_ws_bytes = 0;
+  auto absorb = [&](const interfaces::ResourceManifest& m) {
+    for (const auto& o : m.objects) {
+      const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
+      uint64_t& slot = max_obj_bytes[k];
+      if (o.bytes > slot) slot = o.bytes;
+    }
+    for (const auto& st : m.steps) {
+      const uint64_t ws = st.workspace_bytes();
+      if (ws > max_ws_bytes) max_ws_bytes = ws;
+    }
+  };
+  absorb(manifest);
+
+  // Also absorb layer-by-layer sub-batched prefill and decode round shapes.
+  if (max_prefill > 8192) {
+    interfaces::ManifestRequest lbl_req = primary_req;
+    lbl_req.order = interfaces::ManifestOrder::layer_by_layer;
+    lbl_req.sub_rows = 8192;
+    absorb(model_->resource_manifest(lbl_req));
+  }
+  {
+    interfaces::ManifestRequest dec_req = primary_req;
+    dec_req.phase = interfaces::ManifestPhase::decode;
+    dec_req.order = interfaces::ManifestOrder::pass_by_pass;
+    dec_req.rows = 0;
+    dec_req.pass_rows = 0;
+    dec_req.sub_rows = 0;
+    dec_req.round_rows = FLYX_MAX_WIDE_ROWS;
+    absorb(model_->resource_manifest(dec_req));
+  }
+
+  plan::WalkOptions wopt;
+  wopt.vmm = resource_vmm_cost_;
+  const plan::WalkResult wr = plan::walk(manifest, plan::floor_plan(manifest), wopt);
+  if (!wr.valid) {
+    resource_plan_error_ = wr.error ? wr.error : "invalid resource walk";
+    log::warn("flyx: load resource walk failed: %s", resource_plan_error_.c_str());
+    return;
+  }
+  plan::FlatResourcePlan flat =
+      plan::flatten_resource_plan(manifest, wr, primary_req, max_ws_bytes, &max_obj_bytes);
+  flyx_res_vmm_cost measured_vmm{};
+  flat.mutable_c_plan()->out_vmm_cost = &measured_vmm;
+  if (api_->set_resource_plan(bm_, flat.c_plan()) != 0) {
     const char* err = api_->last_error ? api_->last_error() : "set_resource_plan failed";
-    log::info("flyx: set_resource_plan (load): %s", err ? err : "");
+    resource_plan_error_ = err ? err : "set_resource_plan failed";
+    log::warn("flyx: set_resource_plan (load): %s", resource_plan_error_.c_str());
+    return;
+  }
+  if (measured_vmm.granule_bytes > 0 && measured_vmm.map_ms_per_granule > 0.0 &&
+      measured_vmm.unmap_ms_per_granule > 0.0 && measured_vmm.access_ms_per_granule > 0.0) {
+    plan::VmmCostModel vm;
+    vm.granule_bytes = measured_vmm.granule_bytes;
+    vm.map_ms_per_granule = measured_vmm.map_ms_per_granule;
+    vm.unmap_ms_per_granule = measured_vmm.unmap_ms_per_granule;
+    vm.access_ms_per_granule = measured_vmm.access_ms_per_granule;
+    resource_vmm_cost_ = vm;
   }
 }
 
@@ -13764,12 +13828,19 @@ void Engine::publish_prefill_resource_plan(const Session& s, int rows, const pla
 
   const interfaces::ResourceManifest manifest = model_->resource_manifest(req);
   if (manifest.objects.empty()) return;
-  const plan::WalkResult wr = plan::walk(manifest, plan::floor_plan(manifest));
-  if (!wr.valid) return;
+  plan::WalkOptions wopt;
+  wopt.vmm = resource_vmm_cost_;
+  const plan::WalkResult wr = plan::walk(manifest, plan::floor_plan(manifest), wopt);
+  if (!wr.valid) {
+    resource_plan_error_ = wr.error ? wr.error : "invalid resource walk";
+    log::warn("flyx: prefill resource walk failed: %s", resource_plan_error_.c_str());
+    return;
+  }
   const plan::FlatResourcePlan flat = plan::flatten_resource_plan(manifest, wr, req);
-  if (api_->set_resource_plan(bm_, flat.c_plan()) != 0 && opt_.verbose) {
+  if (api_->set_resource_plan(bm_, flat.c_plan()) != 0) {
     const char* err = api_->last_error ? api_->last_error() : "set_resource_plan failed";
-    log::info("flyx: set_resource_plan (prefill): %s", err ? err : "");
+    resource_plan_error_ = err ? err : "set_resource_plan failed";
+    log::warn("flyx: set_resource_plan (prefill): %s", resource_plan_error_.c_str());
   }
 }
 

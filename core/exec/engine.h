@@ -35,6 +35,7 @@
 #include "core/plan/prefill_borrow.h"
 #include "core/plan/request_plan.h"
 #include "core/plan/residency.h"
+#include "core/plan/resource_walk.h"
 #include "core/plan/speed_table.h"
 #include "core/os/os.h"
 #include "core/render/chat.h"
@@ -1517,6 +1518,9 @@ class Engine {
   uint64_t host_keep_planned_host_ = 0, host_keep_planned_mapped_ = 0;
   uint64_t host_keep_max_extra_ = 0;
   std::atomic<bool> host_keep_measured_{false};
+  // Backend-measured per-granule VMM costs reported by ABI 100 set_resource_plan (F-08), plus last error (F-12).
+  std::optional<plan::VmmCostModel> resource_vmm_cost_;
+  std::string resource_plan_error_;
 };
 
 // Registers a backend linked directly into the executable (used by standalone single-file builds).

@@ -8,6 +8,67 @@
 #include <stdexcept>
 
 namespace flyx::cuda::paged {
+namespace {
+
+using Intervals = std::vector<std::pair<size_t, size_t>>;
+
+void add_interval(Intervals& list, size_t begin, size_t end) {
+  if (end <= begin) return;
+  list.push_back({begin, end});
+  std::sort(list.begin(), list.end());
+  size_t out = 0;
+  for (size_t i = 0; i < list.size(); ++i) {
+    if (out > 0 && list[i].first <= list[out - 1].second) {
+      list[out - 1].second = std::max(list[out - 1].second, list[i].second);
+    } else {
+      list[out++] = list[i];
+    }
+  }
+  list.resize(out);
+}
+
+void subtract_interval(Intervals& list, size_t begin, size_t end) {
+  if (end <= begin || list.empty()) return;
+  Intervals next;
+  next.reserve(list.size() + 1);
+  for (const auto& iv : list) {
+    if (iv.second <= begin || iv.first >= end) {
+      next.push_back(iv);
+    } else {
+      if (iv.first < begin) next.push_back({iv.first, begin});
+      if (iv.second > end) next.push_back({end, iv.second});
+    }
+  }
+  list.swap(next);
+}
+
+bool contains_interval(const Intervals& list, size_t begin, size_t end) {
+  if (end <= begin) return true;
+  for (const auto& iv : list) {
+    if (iv.first <= begin && iv.second >= end) return true;
+    if (iv.first > begin) break;
+  }
+  return false;
+}
+
+bool overlaps_interval(const Intervals& list, size_t begin, size_t end) {
+  if (end <= begin) return false;
+  for (const auto& iv : list) {
+    if (iv.first < end && iv.second > begin) return true;
+    if (iv.first >= end) break;
+  }
+  return false;
+}
+
+void check_range(const ObjectRecord& rec, size_t offset, size_t bytes, const char* op) {
+  if (offset > rec.va_bytes || bytes > rec.va_bytes - offset) {
+    throw std::out_of_range(std::string("paged ObjectTable::") + op + ": range [" + std::to_string(offset) + ", " +
+                            std::to_string(offset + bytes) + ") exceeds reserved VA (" + std::to_string(rec.va_bytes) +
+                            ") for " + rec.name);
+  }
+}
+
+}  // namespace
 
 const char* object_class_scope(ObjectClass kind) {
   switch (kind) {
@@ -28,28 +89,98 @@ const char* object_class_scope(ObjectClass kind) {
   return "other";
 }
 
+bool ObjectRecord::host_range_valid(size_t offset, size_t bytes) const {
+  if (bytes == 0) return true;
+  if (!host_ptr()) return false;
+  if (offset > va_bytes || bytes > va_bytes - offset) return false;
+  if (!contains_interval(host_valid, offset, offset + bytes)) return false;
+  if (!external_host) {
+    const size_t first_g = offset / granule;
+    const size_t end_g = (offset + bytes + granule - 1) / granule;
+    if (end_g > host_granules.size()) return false;
+    for (size_t g = first_g; g < end_g; ++g) {
+      if (!host_granules[g]) return false;
+    }
+  }
+  return true;
+}
+
+bool ObjectRecord::device_range_mapped(size_t offset, size_t bytes) const {
+  if (bytes == 0) return true;
+  if (!device_va || granule == 0) return false;
+  if (offset > va_bytes || bytes > va_bytes - offset) return false;
+  const size_t first_g = offset / granule;
+  const size_t end_g = (offset + bytes + granule - 1) / granule;
+  if (end_g > device_granules.size()) return false;
+  for (size_t g = first_g; g < end_g; ++g) {
+    if (!device_granules[g]) return false;
+  }
+  return true;
+}
+
+bool ObjectRecord::has_dirty_in(size_t offset, size_t bytes) const {
+  return overlaps_interval(dirty_ranges, offset, offset + bytes);
+}
+
 ObjectTable::ObjectTable(PagePool& device_pool, PagePool& host_pool, bool register_audit)
-    : device_pool_(device_pool), host_pool_(host_pool), register_audit_(register_audit) {}
+    : device_pool_(device_pool), host_pool_(host_pool), register_audit_(register_audit) {
+  if (device_pool_.granule() != host_pool_.granule()) {
+    throw std::invalid_argument("paged ObjectTable: device and host pools must share allocation granularity");
+  }
+}
 
 ObjectTable::~ObjectTable() {
   const auto& api = vmm::driver();
+  const size_t gran = device_pool_.granule();
   for (size_t i = 0; i < objects_.size(); ++i) {
     if (i < audit_tokens_.size() && audit_tokens_[i]) audit::dynamic_drop(audit_tokens_[i].get());
     auto& rec = objects_[i];
-    if (rec.mapped_bytes > 0 && rec.device_va) {
-      api.unmap(rec.device_va, rec.mapped_bytes);
+    if (!rec.active) continue;
+    // Unmap all mapped device granule runs and return handles.
+    if (rec.device_va && rec.mapped_bytes > 0) {
+      std::vector<uint64_t> ret;
+      size_t g = 0;
+      while (g < rec.device_granules.size()) {
+        if (!rec.device_granules[g]) {
+          ++g;
+          continue;
+        }
+        const size_t run_start = g;
+        while (g < rec.device_granules.size() && rec.device_granules[g]) {
+          ret.push_back(rec.device_granules[g]);
+          rec.device_granules[g] = 0;
+          rec.device_refs[g] = 0;
+          ++g;
+        }
+        api.unmap(rec.device_va + run_start * gran, (g - run_start) * gran);
+      }
       rec.mapped_bytes = 0;
+      device_pool_.give_back(ret);
     }
-    device_pool_.give_back(rec.device_pages);
     if (rec.device_va && rec.va_bytes > 0) {
       api.free_va(rec.device_va, rec.va_bytes);
       rec.device_va = 0;
     }
-    if (rec.host_mapped_bytes > 0 && rec.host_va) {
-      api.unmap(rec.host_va, rec.host_mapped_bytes);
+    // Unmap all mapped host granule runs and return handles.
+    if (rec.host_va && rec.host_mapped_bytes > 0) {
+      std::vector<uint64_t> ret;
+      size_t g = 0;
+      while (g < rec.host_granules.size()) {
+        if (!rec.host_granules[g]) {
+          ++g;
+          continue;
+        }
+        const size_t run_start = g;
+        while (g < rec.host_granules.size() && rec.host_granules[g]) {
+          ret.push_back(rec.host_granules[g]);
+          rec.host_granules[g] = 0;
+          ++g;
+        }
+        api.unmap(rec.host_va + run_start * gran, (g - run_start) * gran);
+      }
       rec.host_mapped_bytes = 0;
+      host_pool_.give_back(ret);
     }
-    host_pool_.give_back(rec.host_pages);
     if (rec.host_va && rec.va_bytes > 0) {
       api.free_va(rec.host_va, rec.va_bytes);
       rec.host_va = 0;
@@ -62,203 +193,436 @@ void ObjectTable::register_audit_for(int id) {
   const auto& rec = objects_[size_t(id)];
   auto token = std::make_unique<int>(id);
   const void* token_ptr = token.get();
-  audit_tokens_[size_t(id)] = std::move(token);
   const audit::Scope scope(object_class_scope(rec.kind), rec.name);
   audit::dynamic(token_ptr, "paged_object", [this, id]() -> size_t {
     return size_t(id) < objects_.size() ? objects_[size_t(id)].mapped_bytes : 0;
   });
+  audit_tokens_[size_t(id)] = std::move(token);
 }
 
 int ObjectTable::add_object(const ObjectDesc& desc) {
+  if (desc.has_host_copy && !desc.external_host) {
+    throw std::invalid_argument("paged ObjectTable::add_object: has_host_copy requires non-null external_host for " +
+                                desc.name);
+  }
   const int id = desc.id >= 0 ? desc.id : int(objects_.size());
   if (size_t(id) >= objects_.size()) {
     objects_.resize(size_t(id) + 1);
     audit_tokens_.resize(size_t(id) + 1);
   }
+  ObjectRecord& rec = objects_[size_t(id)];
+  if (rec.active) throw std::logic_error("paged ObjectTable: duplicate object id " + std::to_string(id));
+
   const size_t gran = device_pool_.granule();
   const size_t va_bytes = vmm::round_up(std::max(desc.va_bytes, desc.bytes), gran);
+  const size_t n_granules = va_bytes / gran;
 
-  ObjectRecord& rec = objects_[size_t(id)];
-  if (rec.device_va) throw std::logic_error("paged ObjectTable: duplicate object id " + std::to_string(id));
-  rec.id = id;
-  rec.name = desc.name;
-  rec.kind = desc.kind;
-  rec.owner_kind = desc.owner_kind;
-  rec.owner_index = desc.owner_index;
-  rec.part = desc.part;
-  rec.slices = std::max(desc.slices, 1);
-  rec.persistent = desc.persistent;
-  rec.va_bytes = va_bytes;
-  rec.logical_bytes = desc.bytes;
-  rec.external_host = desc.external_host;
-  rec.has_host_copy = desc.has_host_copy;
-  rec.dirty = false;
+  uintptr_t reserved_va = 0;
+  if (va_bytes > 0) reserved_va = vmm::reserve(va_bytes);
 
-  if (va_bytes > 0) rec.device_va = vmm::reserve(va_bytes);
-  register_audit_for(id);
+  try {
+    rec.active = true;
+    rec.id = id;
+    rec.name = desc.name;
+    rec.kind = desc.kind;
+    rec.owner_kind = desc.owner_kind;
+    rec.owner_index = desc.owner_index;
+    rec.part = desc.part;
+    rec.key = desc.key;
+    rec.slices = std::max(desc.slices, 1);
+    rec.persistent = desc.persistent;
+    rec.va_bytes = va_bytes;
+    rec.logical_bytes = desc.bytes;
+    rec.granule = gran;
+    rec.device_va = reserved_va;
+    rec.mapped_bytes = 0;
+    rec.device_granules.assign(n_granules, 0);
+    rec.device_refs.assign(n_granules, 0);
+    rec.host_va = 0;
+    rec.host_mapped_bytes = 0;
+    rec.host_granules.assign(n_granules, 0);
+    rec.external_host = desc.external_host;
+    rec.host_valid.clear();
+    rec.dirty_ranges.clear();
+    if (desc.has_host_copy) {
+      const size_t valid_len = desc.bytes > 0 ? desc.bytes : va_bytes;
+      add_interval(rec.host_valid, 0, valid_len);
+    }
+    register_audit_for(id);
+  } catch (...) {
+    if (reserved_va && va_bytes > 0) vmm::driver().free_va(reserved_va, va_bytes);
+    rec = ObjectRecord{};
+    throw;
+  }
   return id;
 }
 
-void ObjectTable::bind_external_host(int id, uint8_t* host_ptr, bool has_copy) {
+void ObjectTable::bind_external_host(int id, uint8_t* host_ptr, bool has_copy, size_t valid_bytes) {
   auto& rec = get(id);
+  if (has_copy && !host_ptr) {
+    throw std::invalid_argument("paged ObjectTable::bind_external_host: has_copy requires non-null host_ptr for " +
+                                rec.name);
+  }
   rec.external_host = host_ptr;
-  rec.has_host_copy = has_copy;
+  rec.host_valid.clear();
+  if (has_copy) {
+    const size_t len = valid_bytes > 0 ? valid_bytes : (rec.logical_bytes > 0 ? rec.logical_bytes : rec.va_bytes);
+    if (len > rec.va_bytes) {
+      throw std::out_of_range("paged ObjectTable::bind_external_host: valid_bytes exceeds VA for " + rec.name);
+    }
+    add_interval(rec.host_valid, 0, len);
+  }
 }
 
 void ObjectTable::set_logical_bytes(int id, size_t bytes) {
   auto& rec = get(id);
   if (bytes > rec.va_bytes)
-    throw std::out_of_range("paged ObjectTable: logical bytes exceed reserved VA for " + rec.name);
+    throw std::out_of_range("paged ObjectTable: logical bytes (" + std::to_string(bytes) + ") exceed reserved VA (" +
+                            std::to_string(rec.va_bytes) + ") for " + rec.name);
   rec.logical_bytes = bytes;
 }
 
-void ObjectTable::ensure_host_backing(int id, size_t bytes, VmmStats* stats) {
+void ObjectTable::ensure_host_backing_range(int id, size_t offset, size_t bytes, VmmStats* stats) {
   auto& rec = get(id);
-  if (rec.external_host) return;
+  if (bytes == 0 || rec.external_host) return;
+  check_range(rec, offset, bytes, "ensure_host_backing_range");
+
   const size_t gran = host_pool_.granule();
-  const size_t target = vmm::round_up(bytes, gran);
-  if (target == 0) return;
-  if (target > rec.va_bytes)
-    throw std::out_of_range("paged ObjectTable: host backing exceeds reserved VA for " + rec.name);
-  if (target <= rec.host_mapped_bytes) return;
+  const size_t first_g = offset / gran;
+  const size_t end_g = (offset + bytes + gran - 1) / gran;
+
+  size_t need_granules = 0;
+  for (size_t g = first_g; g < end_g; ++g) {
+    if (!rec.host_granules[g]) ++need_granules;
+  }
+  if (need_granules == 0) return;
 
   if (!rec.host_va) rec.host_va = vmm::reserve(rec.va_bytes);
 
-  const auto& api = vmm::driver();
-  const size_t old_mapped = rec.host_mapped_bytes;
-  const size_t delta = target - old_mapped;
-  std::vector<PageExtent> fresh;
-  host_pool_.acquire(delta, &fresh, stats);
+  std::vector<uint64_t> fresh;
+  host_pool_.acquire_granules(need_granules, &fresh, stats);
 
-  size_t mapped_delta = 0;
+  const auto& api = vmm::driver();
+  const int dev = host_pool_.device();
+  std::vector<size_t> mapped_slots;
+  mapped_slots.reserve(need_granules);
+
   try {
-    for (const auto& p : fresh) {
-      const auto t0 = vmm::Clock::now();
-      vmm::check(api.map(rec.host_va + old_mapped + mapped_delta, p.bytes, 0, p.handle, 0),
-                 "mapping pinned host backing");
-      if (stats) {
-        stats->map_calls += 1;
-        stats->map_ms += vmm::elapsed_ms(t0);
+    size_t f_idx = 0;
+    size_t g = first_g;
+    while (g < end_g) {
+      if (rec.host_granules[g]) {
+        ++g;
+        continue;
       }
-      mapped_delta += p.bytes;
-    }
-    const auto t0 = vmm::Clock::now();
-    vmm::access(rec.host_va + old_mapped, mapped_delta, host_pool_.device(), /*cpu=*/true);
-    if (stats) {
-      stats->access_calls += 1;
-      stats->access_ms += vmm::elapsed_ms(t0);
+      const size_t run_start = g;
+      while (g < end_g && !rec.host_granules[g]) {
+        const uint64_t h = fresh[f_idx++];
+        const auto t0 = vmm::Clock::now();
+        vmm::check(api.map(rec.host_va + g * gran, gran, 0, h, 0), "mapping pinned host backing");
+        if (stats) {
+          stats->map_calls += 1;
+          stats->map_granules += 1;
+          stats->map_ms += vmm::elapsed_ms(t0);
+        }
+        rec.host_granules[g] = h;
+        mapped_slots.push_back(g);
+        ++g;
+      }
+      const size_t run_granules = g - run_start;
+      const auto t0 = vmm::Clock::now();
+      vmm::access(rec.host_va + run_start * gran, run_granules * gran, dev, /*cpu=*/true);
+      if (stats) {
+        stats->access_calls += 1;
+        stats->access_granules += run_granules;
+        stats->access_ms += vmm::elapsed_ms(t0);
+      }
     }
   } catch (...) {
-    if (mapped_delta > 0) api.unmap(rec.host_va + old_mapped, mapped_delta);
+    for (size_t slot : mapped_slots) {
+      api.unmap(rec.host_va + slot * gran, gran);
+      rec.host_granules[slot] = 0;
+    }
     host_pool_.give_back(fresh);
     throw;
   }
 
-  rec.host_pages.insert(rec.host_pages.end(), fresh.begin(), fresh.end());
-  rec.host_mapped_bytes = old_mapped + mapped_delta;
+  rec.host_mapped_bytes += need_granules * gran;
+}
+
+void ObjectTable::release_host_backing(int id, VmmStats* stats) {
+  auto& rec = get(id);
+  if (rec.external_host) return;
+  if (!rec.host_va || rec.host_mapped_bytes == 0) {
+    rec.host_valid.clear();
+    return;
+  }
+  const auto& api = vmm::driver();
+  const size_t gran = host_pool_.granule();
+  std::vector<uint64_t> ret;
+  size_t g = 0;
+  while (g < rec.host_granules.size()) {
+    if (!rec.host_granules[g]) {
+      ++g;
+      continue;
+    }
+    const size_t run_start = g;
+    while (g < rec.host_granules.size() && rec.host_granules[g]) {
+      ret.push_back(rec.host_granules[g]);
+      rec.host_granules[g] = 0;
+      ++g;
+    }
+    const size_t run_granules = g - run_start;
+    const auto t0 = vmm::Clock::now();
+    vmm::check(api.unmap(rec.host_va + run_start * gran, run_granules * gran), "unmapping pinned host backing");
+    if (stats) {
+      stats->unmap_calls += 1;
+      stats->unmap_granules += run_granules;
+      stats->unmap_ms += vmm::elapsed_ms(t0);
+    }
+  }
+  rec.host_mapped_bytes = 0;
+  rec.host_valid.clear();
+  host_pool_.give_back(ret);
+}
+
+void ObjectTable::acquire_device_range(int id, size_t offset, size_t bytes, VmmStats* stats) {
+  auto& rec = get(id);
+  if (bytes == 0) return;
+  check_range(rec, offset, bytes, "acquire_device_range");
+
+  const size_t gran = device_pool_.granule();
+  const size_t first_g = offset / gran;
+  const size_t end_g = (offset + bytes + gran - 1) / gran;
+
+  size_t need_granules = 0;
+  for (size_t g = first_g; g < end_g; ++g) {
+    if (!rec.device_granules[g]) ++need_granules;
+  }
+
+  if (need_granules > 0) {
+    std::vector<uint64_t> fresh;
+    device_pool_.acquire_granules(need_granules, &fresh, stats);
+    const auto& api = vmm::driver();
+    const int dev = device_pool_.device();
+    std::vector<size_t> mapped_slots;
+    mapped_slots.reserve(need_granules);
+    try {
+      size_t f_idx = 0;
+      size_t g = first_g;
+      while (g < end_g) {
+        if (rec.device_granules[g]) {
+          ++g;
+          continue;
+        }
+        const size_t run_start = g;
+        while (g < end_g && !rec.device_granules[g]) {
+          const uint64_t h = fresh[f_idx++];
+          const auto t0 = vmm::Clock::now();
+          vmm::check(api.map(rec.device_va + g * gran, gran, 0, h, 0), "mapping device pages");
+          if (stats) {
+            stats->map_calls += 1;
+            stats->map_granules += 1;
+            stats->map_ms += vmm::elapsed_ms(t0);
+          }
+          rec.device_granules[g] = h;
+          mapped_slots.push_back(g);
+          ++g;
+        }
+        const size_t run_granules = g - run_start;
+        const auto t0 = vmm::Clock::now();
+        vmm::access(rec.device_va + run_start * gran, run_granules * gran, dev, /*cpu=*/false);
+        if (stats) {
+          stats->access_calls += 1;
+          stats->access_granules += run_granules;
+          stats->access_ms += vmm::elapsed_ms(t0);
+        }
+      }
+    } catch (...) {
+      for (size_t slot : mapped_slots) {
+        api.unmap(rec.device_va + slot * gran, gran);
+        rec.device_granules[slot] = 0;
+      }
+      device_pool_.give_back(fresh);
+      throw;
+    }
+    rec.mapped_bytes += need_granules * gran;
+  }
+
+  for (size_t g = first_g; g < end_g; ++g) {
+    rec.device_refs[g] += 1;
+  }
+}
+
+void ObjectTable::release_device_range(int id, size_t offset, size_t bytes, VmmStats* stats) {
+  auto& rec = get(id);
+  if (bytes == 0) return;
+  check_range(rec, offset, bytes, "release_device_range");
+
+  const size_t gran = device_pool_.granule();
+  const size_t first_g = offset / gran;
+  const size_t end_g = (offset + bytes + gran - 1) / gran;
+
+  // Two-phase: verify every granule in the range is currently held before unmapping any.
+  for (size_t g = first_g; g < end_g; ++g) {
+    if (rec.device_refs[g] == 0 || !rec.device_granules[g]) {
+      throw std::logic_error("paged ObjectTable::release_device_range: granule " + std::to_string(g) +
+                             " is not mapped for " + rec.name);
+    }
+  }
+
+  const auto& api = vmm::driver();
+  std::vector<uint64_t> ret;
+  size_t unmapped_granules = 0;
+
+  size_t g = first_g;
+  while (g < end_g) {
+    if (rec.device_refs[g] > 1) {
+      rec.device_refs[g] -= 1;
+      ++g;
+      continue;
+    }
+    // Contiguous run of granules dropping 1 -> 0: batch into one cuMemUnmap call.
+    const size_t run_start = g;
+    while (g < end_g && rec.device_refs[g] == 1) {
+      ++g;
+    }
+    const size_t run_granules = g - run_start;
+    const auto t0 = vmm::Clock::now();
+    vmm::check(api.unmap(rec.device_va + run_start * gran, run_granules * gran), "unmapping device pages");
+    if (stats) {
+      stats->unmap_calls += 1;
+      stats->unmap_granules += run_granules;
+      stats->unmap_ms += vmm::elapsed_ms(t0);
+    }
+    for (size_t s = run_start; s < g; ++s) {
+      ret.push_back(rec.device_granules[s]);
+      rec.device_granules[s] = 0;
+      rec.device_refs[s] = 0;
+    }
+    unmapped_granules += run_granules;
+  }
+
+  rec.mapped_bytes -= unmapped_granules * gran;
+  device_pool_.give_back(ret);
 }
 
 void ObjectTable::map_device(int id, size_t target_bytes, VmmStats* stats) {
   auto& rec = get(id);
   const size_t gran = device_pool_.granule();
   const size_t target = vmm::round_up(target_bytes, gran);
-  if (target > rec.va_bytes)
+  if (target > rec.va_bytes) {
     throw std::out_of_range("paged ObjectTable: target bytes (" + std::to_string(target) +
                             ") exceed reserved VA (" + std::to_string(rec.va_bytes) + ") for " + rec.name);
-  if (target == rec.mapped_bytes) return;  // exact match: zero driver calls
+  }
+  const size_t target_g = target / gran;
 
-  const auto& api = vmm::driver();
-  const int dev = device_pool_.device();
-
-  if (target > rec.mapped_bytes) {
-    const size_t old_mapped = rec.mapped_bytes;
-    const size_t delta = target - old_mapped;
-    std::vector<PageExtent> fresh;
-    device_pool_.acquire(delta, &fresh, stats);
-    size_t mapped_delta = 0;
-    try {
-      for (const auto& p : fresh) {
-        const auto t0 = vmm::Clock::now();
-        vmm::check(api.map(rec.device_va + old_mapped + mapped_delta, p.bytes, 0, p.handle, 0),
-                   "mapping device pages");
-        if (stats) {
-          stats->map_calls += 1;
-          stats->map_ms += vmm::elapsed_ms(t0);
-        }
-        mapped_delta += p.bytes;
+  // Determine current prefix length (map_device operates on contiguous prefix objects like workspace).
+  size_t cur_g = rec.mapped_bytes / gran;
+  if (target_g == cur_g) {
+    // Verify prefix actually occupies [0, cur_g) (no holes); if exact match, zero driver calls!
+    bool contiguous = true;
+    for (size_t g = 0; g < cur_g; ++g) {
+      if (!rec.device_granules[g]) {
+        contiguous = false;
+        break;
       }
-      const auto t0 = vmm::Clock::now();
-      vmm::access(rec.device_va + old_mapped, mapped_delta, dev, /*cpu=*/false);
-      if (stats) {
-        stats->access_calls += 1;
-        stats->access_ms += vmm::elapsed_ms(t0);
-      }
-    } catch (...) {
-      if (mapped_delta > 0) api.unmap(rec.device_va + old_mapped, mapped_delta);
-      device_pool_.give_back(fresh);
-      throw;
     }
-    rec.device_pages.insert(rec.device_pages.end(), fresh.begin(), fresh.end());
-    rec.mapped_bytes = old_mapped + mapped_delta;
+    if (contiguous) return;
+  }
+
+  if (target_g > cur_g) {
+    // Delta grow: map strictly [cur_g, target_g); retained prefix [0, cur_g) is untouched.
+    acquire_device_range(id, cur_g * gran, (target_g - cur_g) * gran, stats);
     return;
   }
 
-  // Shrink (target < rec.mapped_bytes): pop trailing extents that start at or overlap target.
-  size_t cur_end = rec.mapped_bytes;
-  size_t pop_start = cur_end;
-  size_t pop_count = 0;
-  while (pop_count < rec.device_pages.size() && pop_start > target) {
-    const size_t idx = rec.device_pages.size() - 1 - pop_count;
-    pop_start -= rec.device_pages[idx].bytes;
-    ++pop_count;
-  }
-  const size_t unmap_bytes = cur_end - pop_start;
-  {
+  // Delta shrink: unmap strictly [target_g, cur_g) in ONE batched cuMemUnmap; retained prefix [0, target_g) is NEVER
+  // discarded or remapped.
+  const auto& api = vmm::driver();
+  std::vector<uint64_t> ret;
+  size_t unmapped_granules = 0;
+  size_t g = target_g;
+  while (g < rec.device_granules.size()) {
+    if (!rec.device_granules[g]) {
+      ++g;
+      continue;
+    }
+    const size_t run_start = g;
+    while (g < rec.device_granules.size() && rec.device_granules[g]) ++g;
+    const size_t run_granules = g - run_start;
     const auto t0 = vmm::Clock::now();
-    vmm::check(api.unmap(rec.device_va + pop_start, unmap_bytes), "unmapping device pages");
+    vmm::check(api.unmap(rec.device_va + run_start * gran, run_granules * gran), "unmapping device pages");
     if (stats) {
       stats->unmap_calls += 1;
+      stats->unmap_granules += run_granules;
       stats->unmap_ms += vmm::elapsed_ms(t0);
     }
+    for (size_t s = run_start; s < g; ++s) {
+      ret.push_back(rec.device_granules[s]);
+      rec.device_granules[s] = 0;
+      rec.device_refs[s] = 0;
+    }
+    unmapped_granules += run_granules;
   }
-  std::vector<PageExtent> returned(rec.device_pages.end() - ptrdiff_t(pop_count), rec.device_pages.end());
-  rec.device_pages.resize(rec.device_pages.size() - pop_count);
-  rec.mapped_bytes = pop_start;
-  device_pool_.give_back(returned);
-
-  // If target cut inside a larger multi-granule block (pop_start < target), map the small remainder [pop_start, target).
-  if (pop_start < target) {
-    map_device(id, target, stats);
-  }
+  rec.mapped_bytes -= unmapped_granules * gran;
+  device_pool_.give_back(ret);
 }
 
 void ObjectTable::unmap_device(int id, VmmStats* stats) { map_device(id, 0, stats); }
 
-void ObjectTable::mark_dirty(int id, bool dirty) { get(id).dirty = dirty; }
+void ObjectTable::add_host_valid_range(int id, size_t offset, size_t bytes) {
+  auto& rec = get(id);
+  check_range(rec, offset, bytes, "add_host_valid_range");
+  add_interval(rec.host_valid, offset, offset + bytes);
+}
 
-void ObjectTable::mark_host_copy(int id, bool has_copy) { get(id).has_host_copy = has_copy; }
+void ObjectTable::clear_host_valid(int id) { get(id).host_valid.clear(); }
+
+void ObjectTable::mark_dirty_range(int id, size_t offset, size_t bytes) {
+  auto& rec = get(id);
+  check_range(rec, offset, bytes, "mark_dirty_range");
+  add_interval(rec.dirty_ranges, offset, offset + bytes);
+}
+
+void ObjectTable::clear_dirty_range(int id, size_t offset, size_t bytes) {
+  auto& rec = get(id);
+  subtract_interval(rec.dirty_ranges, offset, offset + bytes);
+}
+
+void ObjectTable::mark_dirty(int id, bool dirty) {
+  auto& rec = get(id);
+  if (!dirty) {
+    rec.dirty_ranges.clear();
+  } else {
+    const size_t len = rec.logical_bytes > 0 ? rec.logical_bytes : rec.va_bytes;
+    add_interval(rec.dirty_ranges, 0, len);
+  }
+}
 
 void ObjectTable::release_all_device(VmmStats* stats) {
   for (size_t i = 0; i < objects_.size(); ++i) {
-    if (objects_[i].mapped_bytes > 0) unmap_device(int(i), stats);
+    if (objects_[i].active && objects_[i].mapped_bytes > 0) unmap_device(int(i), stats);
   }
 }
 
 const ObjectRecord& ObjectTable::get(int id) const {
-  if (id < 0 || size_t(id) >= objects_.size())
+  if (id < 0 || size_t(id) >= objects_.size() || !objects_[size_t(id)].active)
     throw std::out_of_range("paged ObjectTable: invalid object id " + std::to_string(id));
   return objects_[size_t(id)];
 }
 
 ObjectRecord& ObjectTable::get(int id) {
-  if (id < 0 || size_t(id) >= objects_.size())
+  if (id < 0 || size_t(id) >= objects_.size() || !objects_[size_t(id)].active)
     throw std::out_of_range("paged ObjectTable: invalid object id " + std::to_string(id));
   return objects_[size_t(id)];
 }
 
 size_t ObjectTable::total_mapped_device_bytes() const {
   size_t total = 0;
-  for (const auto& rec : objects_) total += rec.mapped_bytes;
+  for (const auto& rec : objects_) {
+    if (rec.active) total += rec.mapped_bytes;
+  }
   return total;
 }
 

@@ -98,9 +98,11 @@ int main() {
 
     // one owner each, in range; weights belong to a layer, K/V and ShortConv to a visit, taps to the tapped visit
     std::set<std::string> names;
-    bool owners_ok = true, names_unique = true;
+    std::set<uint64_t> keys;
+    bool owners_ok = true, names_unique = true, keys_unique = true;
     for (const auto& o : m.objects) {
       names_unique = names_unique && names.insert(o.name).second;
+      keys_unique = keys_unique && o.key != 0 && keys.insert(o.key).second;
       switch (o.kind) {
         case ObjectKind::dense_weights:
         case ObjectKind::expert_group: owners_ok = owners_ok && o.owner.kind == OwnerKind::layer && o.owner.index < 5; break;
@@ -114,6 +116,7 @@ int main() {
     }
     check(owners_ok, "weights belong to layers, K/V and state to visits, embedding and head to the model");
     check(names_unique, "no two objects share a name (each is one object with one owner)");
+    check(keys_unique, "every object has a unique non-zero stable identity key");
     int dense = 0, groups = 0, kv = 0;
     for (const auto& o : m.objects) {
       dense += o.kind == ObjectKind::dense_weights;
@@ -208,6 +211,14 @@ int main() {
       for (const auto& p : step.pull_for_next)
         if (m.objects[size_t(p.object)].name == "L1 dense") dense1 += p.bytes;
     check(dense1 == 1000, "L1's dense weights are pulled once for three sub-batches");
+    // sub-batch 1 of embedding output carries its real byte offset (400 * 64 * 4 = 102400)
+    bool found_sb1_offset = false;
+    for (const auto& u : m.steps[1].uses) {
+      if (m.objects[size_t(u.object)].name == "embedding output" && u.slice == 1) {
+        found_sb1_offset = (u.offset == 400ull * 64 * 4 && u.write_offset == 400ull * 64 * 4);
+      }
+    }
+    check(found_sb1_offset, "sub-batch 1 row_result carries real byte offset");
   }
 
   {  // one decode round, with the drafter as its own step first

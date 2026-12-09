@@ -49,11 +49,21 @@ struct ResourceObject {
   ObjectKind kind = ObjectKind::dense_weights;
   ObjectOwner owner;
   uint64_t bytes = 0;  // the whole object, every slice of it
-  int part = 0;        // an expert group's index inside its layer
+  int part = 0;        // distinguishes sibling objects with the same (kind, owner)
   int slices = 1;      // a row result: the sub-batches (or chunks) its rows come in; bytes covers all of them
   // Written before the request's end and needed after it (KV, recurrent state): a streamed piece is written back.
   bool persistent = false;
+  // Stable cross-shape identity key owned by the model (0: auto-derived from kind, owner, and part in add_object).
+  uint64_t key = 0;
 };
+
+inline uint64_t default_object_key(ObjectKind kind, ObjectOwner owner, int part) {
+  const uint64_t k = uint64_t(uint8_t(kind)) & 0xFFu;
+  const uint64_t ok = uint64_t(uint8_t(owner.kind)) & 0xFFu;
+  const uint64_t oi = uint64_t(uint32_t(owner.index)) & 0xFFFFFFu;
+  const uint64_t pt = uint64_t(uint32_t(part)) & 0xFFFFFFu;
+  return (k << 56) | (ok << 48) | (oi << 24) | pt;
+}
 
 enum class Access : uint8_t { read = 1, write = 2, read_write = 3 };
 
@@ -68,6 +78,10 @@ struct StepUse {
   // The use reads this many bytes in place from host memory when the object is read in place (decode's experts:
   // the routed ones only); 0: `bytes`.
   uint64_t read_in_place_bytes = 0;
+  // Byte offset inside the object for this use's read/live span, and separate byte offset for its written span
+  // (e.g. KV reads [0, seen*row) and writes [(seen-r)*row, seen*row); row_result slice s lives at begin_of(s)*H*4).
+  uint64_t offset = 0;
+  uint64_t write_offset = 0;
 };
 
 enum class StepKind { layer, embed, head, drafter_context, drafter_round };
@@ -109,6 +123,7 @@ struct ResourceManifest {
   int visits = 0;  // logical visits in one execution of the layers (Inkling: 48)
   int add_object(ResourceObject o) {
     o.id = int(objects.size());
+    if (o.key == 0) o.key = default_object_key(o.kind, o.owner, o.part);
     objects.push_back(std::move(o));
     return objects.back().id;
   }

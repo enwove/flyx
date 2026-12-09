@@ -132,7 +132,7 @@ ResourceManifest build_manifest(const Layout& L, const interfaces::ManifestReque
                                       : kv_cap;
       const uint64_t row = 2ull * u(L.drafter.n_kv) * u(L.drafter.head_dim) * 2;  // K and V, binary16
       drafter_kv.push_back(add("drafter K/V " + std::to_string(i), ObjectKind::kv_exact, {OwnerKind::model, 0},
-                               u(positions) * row, 1, true));
+                               u(positions) * row, 1, true, i));
     }
   }
   int gather = -1, ring = -1, graph = -1;
@@ -144,11 +144,11 @@ ResourceManifest build_manifest(const Layout& L, const interfaces::ManifestReque
     }
     const int top_k = L.visits.empty() ? 0 : L.visits[0].top_k;
     gather = add("expert gather buffer", ObjectKind::staging, {OwnerKind::mover, 0},
-                 u(req.gather_rows) * u(top_k) * largest);
+                 u(req.gather_rows) * u(top_k) * largest, 1, false, 0);
   }
   if (req.ring_slots > 0)
     ring = add("layer streaming ring", ObjectKind::staging, {OwnerKind::mover, 0},
-               u(req.ring_slots) * req.ring_slot_bytes);
+               u(req.ring_slots) * req.ring_slot_bytes, 1, false, 1);
   if (!prefill)
     graph = add("round graph", ObjectKind::graph, {OwnerKind::region, 0},
                 kGraphBase + u(req.graph_kernel_nodes) * kGraphKernelBytes);
@@ -245,26 +245,35 @@ ResourceManifest build_manifest(const Layout& L, const interfaces::ManifestReque
     const std::vector<int> rows = lbl ? slice_rows(chunk_rows, req.sub_rows) : std::vector<int>{chunk_rows};
     const int S = int(rows.size());
     const std::string cn = chunks > 1 ? " chunk " + std::to_string(c) : "";
-    // row results: hidden[i], pending[v]
+    // row results: hidden[i], pending[v] (distinct `part` distinguishes hidden vs pending and chunks)
     std::vector<int> hidden(size_t(V) + 1), pending(size_t(V) + 0);
-    hidden[0] = add("embedding output" + cn, ObjectKind::row_result, {OwnerKind::model, 0}, u(chunk_rows) * H * kF32, S);
+    hidden[0] = add("embedding output" + cn, ObjectKind::row_result, {OwnerKind::model, 0}, u(chunk_rows) * H * kF32, S,
+                    false, c * 2);
     for (int v = 0; v < V; ++v) {
       hidden[size_t(v) + 1] = add("output of visit " + std::to_string(v) + cn, ObjectKind::row_result,
-                                  {OwnerKind::visit, v}, u(chunk_rows) * H * kF32, S);
+                                  {OwnerKind::visit, v}, u(chunk_rows) * H * kF32, S, false, c * 2);
       pending[size_t(v)] = add("pending rows of visit " + std::to_string(v) + cn, ObjectKind::row_result,
-                               {OwnerKind::visit, v}, u(chunk_rows) * H * kF32, S);
+                               {OwnerKind::visit, v}, u(chunk_rows) * H * kF32, S, false, c * 2 + 1);
     }
     std::vector<int> taps;
     if (req.speculation && L.drafter.present)
       for (size_t t = 0; t < L.taps.size(); ++t)
         taps.push_back(add("feature tap " + std::to_string(t) + cn, ObjectKind::feature_tap,
-                           {OwnerKind::visit, std::max(L.taps[t].after_visits - 1, 0)}, u(chunk_rows) * H * kF32, S));
-    auto tap_uses = [&](int after_visits, bool normed, int slice, uint64_t row_bytes, std::vector<StepUse>* uses) {
-      for (size_t t = 0; t < L.taps.size() && t < taps.size(); ++t)
-        if (L.taps[t].after_visits == after_visits && L.taps[t].normed == normed)
-          uses->push_back({taps[t], slice, row_bytes, Access::write, row_bytes});
+                           {OwnerKind::visit, std::max(L.taps[t].after_visits - 1, 0)}, u(chunk_rows) * H * kF32, S,
+                           false, c * int(L.taps.size()) + int(t)));
+    auto begin_of = [&](int s) {
+      int b = 0;
+      for (int i = 0; i < s; ++i) b += rows[size_t(i)];
+      return b;
     };
     auto slice_bytes = [&](int slice) { return u(rows[size_t(slice)]) * H * kF32; };
+    auto slice_offset = [&](int slice) { return u(begin_of(slice)) * H * kF32; };
+    auto tap_uses = [&](int after_visits, bool normed, int slice, uint64_t row_bytes, uint64_t row_off,
+                        std::vector<StepUse>* uses) {
+      for (size_t t = 0; t < L.taps.size() && t < taps.size(); ++t)
+        if (L.taps[t].after_visits == after_visits && L.taps[t].normed == normed)
+          uses->push_back({taps[t], slice, row_bytes, Access::write, row_bytes, 0, row_off, row_off});
+    };
 
     // steps of one visit for slice s
     auto layer_step = [&](int v, int s, int row_begin) {
@@ -280,10 +289,11 @@ ResourceManifest build_manifest(const Layout& L, const interfaces::ManifestReque
       st.slice = s;
       st.rows = r;
       const uint64_t sb = slice_bytes(s);
-      st.uses.push_back({dense[size_t(p)], 0, m.objects[size_t(dense[size_t(p)])].bytes, Access::read, 0, 0});
+      const uint64_t so = slice_offset(s);
+      st.uses.push_back({dense[size_t(p)], 0, m.objects[size_t(dense[size_t(p)])].bytes, Access::read, 0, 0, 0, 0});
       const double share = touched_share(r, sh.top_k, sh.n_experts);
       for (size_t g = 0; g < groups[size_t(p)].size(); ++g) {
-        StepUse use{groups[size_t(p)][g], 0, group_bytes[size_t(p)][g], Access::read, 0, 0};
+        StepUse use{groups[size_t(p)][g], 0, group_bytes[size_t(p)][g], Access::read, 0, 0, 0, 0};
         use.read_in_place_bytes = uint64_t(std::ceil(double(group_bytes[size_t(p)][g]) * share));
         st.uses.push_back(use);
       }
@@ -292,25 +302,29 @@ ResourceManifest build_manifest(const Layout& L, const interfaces::ManifestReque
       const uint64_t row = kv_row[size_t(v)];
       const int64_t seen = sh.window > 0 ? std::min<int64_t>(int64_t(sh.window) + r, kv_slots[size_t(v)])
                                          : std::min<int64_t>(pos_end, kv_slots[size_t(v)]);
-      st.uses.push_back({kv[size_t(v)], 0, u(seen) * row, Access::read_write, u(r) * row, 0});
-      if (kv_draft[size_t(v)] >= 0)
-        st.uses.push_back({kv_draft[size_t(v)], 0, u(std::min<int64_t>(pos_end, kv_slots[size_t(v)])) *
-                                                       (m.objects[size_t(kv_draft[size_t(v)])].bytes /
-                                                        u(kv_slots[size_t(v)])),
-                           Access::read_write, u(r) * (m.objects[size_t(kv_draft[size_t(v)])].bytes / u(kv_slots[size_t(v)])), 0});
+      const int64_t written = std::min<int64_t>(r, seen);
+      const uint64_t kv_write_off = u(seen - written) * row;
+      st.uses.push_back({kv[size_t(v)], 0, u(seen) * row, Access::read_write, u(written) * row, 0, 0, kv_write_off});
+      if (kv_draft[size_t(v)] >= 0) {
+        const uint64_t draft_row = m.objects[size_t(kv_draft[size_t(v)])].bytes / u(kv_slots[size_t(v)]);
+        const int64_t draft_seen = std::min<int64_t>(pos_end, kv_slots[size_t(v)]);
+        const int64_t draft_written = std::min<int64_t>(r, draft_seen);
+        st.uses.push_back({kv_draft[size_t(v)], 0, u(draft_seen) * draft_row, Access::read_write,
+                           u(draft_written) * draft_row, 0, 0, u(draft_seen - draft_written) * draft_row});
+      }
       st.uses.push_back({conv[size_t(v)], 0, m.objects[size_t(conv[size_t(v)])].bytes, Access::read_write,
-                         m.objects[size_t(conv[size_t(v)])].bytes, 0});
+                         m.objects[size_t(conv[size_t(v)])].bytes, 0, 0, 0});
       // rows in: the previous visit's output and pending rows (a looped pass starts from the prelude's last output)
-      st.uses.push_back({hidden[size_t(input_of[size_t(v)])], s, sb, Access::read, 0, 0});
-      if (v > 0 && input_of[size_t(v)] == v) st.uses.push_back({pending[size_t(v) - 1], s, sb, Access::read, 0, 0});
-      else if (v > 0) st.uses.push_back({pending[size_t(input_of[size_t(v)]) - 1], s, sb, Access::read, 0, 0});
-      for (int h : bank[size_t(v)]) st.uses.push_back({hidden[size_t(h)], s, sb, Access::read, 0, 0});
-      for (int h : loop_in[size_t(v)]) st.uses.push_back({hidden[size_t(h)], s, sb, Access::read, 0, 0});
-      st.uses.push_back({hidden[size_t(v) + 1], s, sb, Access::write, sb, 0});
-      st.uses.push_back({pending[size_t(v)], s, sb, Access::write, sb, 0});
-      tap_uses(v + 1, false, s, sb, &st.uses);
-      if (gather >= 0) st.uses.push_back({gather, 0, m.objects[size_t(gather)].bytes, Access::read_write, 0, 0});
-      if (ring >= 0) st.uses.push_back({ring, 0, m.objects[size_t(ring)].bytes, Access::read_write, 0, 0});
+      st.uses.push_back({hidden[size_t(input_of[size_t(v)])], s, sb, Access::read, 0, 0, so, 0});
+      if (v > 0 && input_of[size_t(v)] == v) st.uses.push_back({pending[size_t(v) - 1], s, sb, Access::read, 0, 0, so, 0});
+      else if (v > 0) st.uses.push_back({pending[size_t(input_of[size_t(v)]) - 1], s, sb, Access::read, 0, 0, so, 0});
+      for (int h : bank[size_t(v)]) st.uses.push_back({hidden[size_t(h)], s, sb, Access::read, 0, 0, so, 0});
+      for (int h : loop_in[size_t(v)]) st.uses.push_back({hidden[size_t(h)], s, sb, Access::read, 0, 0, so, 0});
+      st.uses.push_back({hidden[size_t(v) + 1], s, sb, Access::write, sb, 0, so, so});
+      st.uses.push_back({pending[size_t(v)], s, sb, Access::write, sb, 0, so, so});
+      tap_uses(v + 1, false, s, sb, so, &st.uses);
+      if (gather >= 0) st.uses.push_back({gather, 0, m.objects[size_t(gather)].bytes, Access::read_write, 0, 0, 0, 0});
+      if (ring >= 0) st.uses.push_back({ring, 0, m.objects[size_t(ring)].bytes, Access::read_write, 0, 0, 0, 0});
       st.workspace_ops = visit_workspace_ops(sh, L.hidden, r, prefill);
       if (sh.loop_rank > 0) st.workspace_carry_bytes = 4 * u(r) * H * kF32;  // the four loop messages, attention to MoE
       return st;
@@ -322,10 +336,14 @@ ResourceManifest build_manifest(const Layout& L, const interfaces::ManifestReque
       st.kind = StepKind::drafter_round;
       st.name = "drafter round";
       st.rows = d.block;
-      st.uses.push_back({drafter_w, 0, d.weight_bytes, Access::read, 0, 0});
-      for (int k : drafter_kv)
-        st.uses.push_back({k, 0, m.objects[size_t(k)].bytes, Access::read_write, u(d.block) * 2ull * u(d.n_kv) * u(d.head_dim) * 2, 0});
-      for (int t : taps) st.uses.push_back({t, 0, slice_bytes(0), Access::read, 0, 0});
+      st.uses.push_back({drafter_w, 0, d.weight_bytes, Access::read, 0, 0, 0, 0});
+      const uint64_t d_row = 2ull * u(d.n_kv) * u(d.head_dim) * 2;
+      for (int k : drafter_kv) {
+        const uint64_t d_bytes = m.objects[size_t(k)].bytes;
+        const uint64_t d_wb = std::min<uint64_t>(u(d.block) * d_row, d_bytes);
+        st.uses.push_back({k, 0, d_bytes, Access::read_write, d_wb, 0, 0, d_bytes - d_wb});
+      }
+      for (int t : taps) st.uses.push_back({t, 0, slice_bytes(0), Access::read, 0, 0, slice_offset(0), 0});
       const uint64_t B = u(d.block);
       const uint64_t proj = std::max<uint64_t>(u(d.n_heads + 2 * d.n_kv) * u(d.head_dim), 2 * u(d.inter));
       st.workspace_ops = {{"drafter block",
@@ -344,18 +362,15 @@ ResourceManifest build_manifest(const Layout& L, const interfaces::ManifestReque
         st.slice = s;
         st.rows = rows[size_t(s)];
         const uint64_t table = u(L.embed_bytes) / std::max<uint64_t>(u(L.vocab), 1) * u(rows[size_t(s)]);
-        StepUse use{embed_w, 0, L.embed_bytes, Access::read, 0, table};
+        StepUse use{embed_w, 0, L.embed_bytes, Access::read, 0, table, 0, 0};
         st.uses.push_back(use);
-        st.uses.push_back({hidden[0], s, slice_bytes(s), Access::write, slice_bytes(s), 0});
-        tap_uses(0, false, s, slice_bytes(s), &st.uses);
+        const uint64_t sb = slice_bytes(s);
+        const uint64_t so = slice_offset(s);
+        st.uses.push_back({hidden[0], s, sb, Access::write, sb, 0, so, so});
+        tap_uses(0, false, s, sb, so, &st.uses);
         m.steps.push_back(std::move(st));
       }
     }
-    auto begin_of = [&](int s) {
-      int b = 0;
-      for (int i = 0; i < s; ++i) b += rows[size_t(i)];
-      return b;
-    };
     if (lbl) {
       for (int v = 0; v < V; ++v)
         for (int s = 0; s < S; ++s) m.steps.push_back(layer_step(v, s, begin_of(s)));
@@ -364,6 +379,7 @@ ResourceManifest build_manifest(const Layout& L, const interfaces::ManifestReque
     }
     if (req.speculation && L.drafter.present && prefill) {  // the drafter takes the pass's rows as context
       const DrafterShape& d = L.drafter;
+      const uint64_t d_row = 2ull * u(d.n_kv) * u(d.head_dim) * 2;
       for (int s = 0; s < S; ++s) {
         ResourceStep st;
         st.kind = StepKind::drafter_context;
@@ -371,12 +387,15 @@ ResourceManifest build_manifest(const Layout& L, const interfaces::ManifestReque
         st.chunk = c;
         st.slice = s;
         st.rows = rows[size_t(s)];
-        st.uses.push_back({drafter_w, 0, d.weight_bytes, Access::read, 0, 0});
+        st.uses.push_back({drafter_w, 0, d.weight_bytes, Access::read, 0, 0, 0, 0});
         const uint64_t r = u(rows[size_t(s)]);
-        for (int k : drafter_kv)
-          st.uses.push_back({k, 0, std::min<uint64_t>(m.objects[size_t(k)].bytes, u(int64_t(c) * chunk_rows_all + begin_of(s) + rows[size_t(s)]) * 2ull * u(d.n_kv) * u(d.head_dim) * 2),
-                             Access::read_write, r * 2ull * u(d.n_kv) * u(d.head_dim) * 2, 0});
-        for (int t : taps) st.uses.push_back({t, s, slice_bytes(s), Access::read, 0, 0});
+        for (int k : drafter_kv) {
+          const uint64_t d_seen = std::min<uint64_t>(
+              m.objects[size_t(k)].bytes, u(int64_t(c) * chunk_rows_all + begin_of(s) + rows[size_t(s)]) * d_row);
+          const uint64_t d_wb = std::min<uint64_t>(r * d_row, d_seen);
+          st.uses.push_back({k, 0, d_seen, Access::read_write, d_wb, 0, 0, d_seen - d_wb});
+        }
+        for (int t : taps) st.uses.push_back({t, s, slice_bytes(s), Access::read, 0, 0, slice_offset(s), 0});
         st.workspace_ops = {{"context", r * (u(d.hidden) + 2 * u(d.n_kv) * u(d.head_dim)) * kF32 * u(std::max(d.layers, 1))}};
         m.steps.push_back(std::move(st));
       }
@@ -390,12 +409,13 @@ ResourceManifest build_manifest(const Layout& L, const interfaces::ManifestReque
       st.slice = s;
       st.rows = rows[size_t(s)];
       const uint64_t sb = slice_bytes(s);
-      for (int h : bank[size_t(V)]) st.uses.push_back({hidden[size_t(h)], s, sb, Access::read, 0, 0});
-      st.uses.push_back({hidden[size_t(V)], s, sb, Access::read, 0, 0});
-      st.uses.push_back({pending[size_t(V) - 1], s, sb, Access::read, 0, 0});
-      tap_uses(V, true, s, sb, &st.uses);
+      const uint64_t so = slice_offset(s);
+      for (int h : bank[size_t(V)]) st.uses.push_back({hidden[size_t(h)], s, sb, Access::read, 0, 0, so, 0});
+      st.uses.push_back({hidden[size_t(V)], s, sb, Access::read, 0, 0, so, 0});
+      st.uses.push_back({pending[size_t(V) - 1], s, sb, Access::read, 0, 0, so, 0});
+      tap_uses(V, true, s, sb, so, &st.uses);
       const bool last = s + 1 == S;
-      if (last) st.uses.push_back({head_w, 0, L.head_bytes, Access::read, 0, 0});
+      if (last) st.uses.push_back({head_w, 0, L.head_bytes, Access::read, 0, 0, 0, 0});
       const uint64_t head_rows = prefill ? 1 : u(rows[size_t(s)]);
       st.workspace_ops = {{"bank mix", u(rows[size_t(s)]) * H * kF32},
                           {"head", last ? head_rows * u(L.vocab) * kF32 * 3 : 0}};

@@ -2,7 +2,14 @@
 // Fixed-VA object table built from a model's resource manifest.
 //
 // Each object gets one virtual address range reserved once at load (cuMemAddressReserve), so kernels and CUDA graphs
-// keep fixed pointers across map/unmap cycles. Backing pages come from shared VRAM and pinned-host PagePools.
+// keep fixed pointers across map/unmap cycles. Backing pages come from shared VRAM and pinned-host PagePools (uniform
+// 1-granule handles) so arbitrary byte intervals can be mapped, shrunk, or released independently without discarding
+// retained bytes.
+//
+// Preconditions:
+// - Both PagePools must outlive ObjectTable.
+// - cuMemUnmap does NOT synchronize GPU streams; callers must drain every CUDA stream reading or writing a range
+//   before calling release_device_range, map_device (shrink), unmap_device, release_all_device, or destroying the table.
 #pragma once
 
 #include "backends/cuda/runtime/paged/page_pool.h"
@@ -11,6 +18,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace flyx::cuda::paged {
@@ -31,6 +39,8 @@ enum class ObjectClass : uint8_t {
   workspace = 12,
 };
 
+constexpr int kMaxObjectClass = int(ObjectClass::workspace);
+
 const char* object_class_scope(ObjectClass kind);
 
 struct ObjectDesc {
@@ -40,6 +50,7 @@ struct ObjectDesc {
   int owner_kind = 0;     // 0=model, 1=layer, 2=visit, 3=region, 4=mover
   int owner_index = 0;
   int part = 0;
+  uint64_t key = 0;       // model-assigned stable cross-shape identity
   size_t va_bytes = 0;    // max VA span to reserve once (rounded up to granule)
   size_t bytes = 0;       // logical size for the current request
   int slices = 1;
@@ -49,33 +60,45 @@ struct ObjectDesc {
 };
 
 struct ObjectRecord {
+  bool active = false;
   int id = 0;
   std::string name;
   ObjectClass kind = ObjectClass::dense_weights;
   int owner_kind = 0;
   int owner_index = 0;
   int part = 0;
+  uint64_t key = 0;
   int slices = 1;
   bool persistent = false;
 
   size_t va_bytes = 0;
   size_t logical_bytes = 0;
+  size_t granule = 0;
 
   uintptr_t device_va = 0;
   size_t mapped_bytes = 0;
-  std::vector<PageExtent> device_pages;
+  // Indexed by granule slot [0, va_bytes / granule): 0 = unmapped, non-zero = lent 1-granule handle.
+  std::vector<uint64_t> device_granules;
+  std::vector<uint32_t> device_refs;
 
   uintptr_t host_va = 0;
   size_t host_mapped_bytes = 0;
-  std::vector<PageExtent> host_pages;
+  std::vector<uint64_t> host_granules;
   uint8_t* external_host = nullptr;
 
-  bool has_host_copy = false;
-  bool dirty = false;
+  // Sorted, disjoint, merged [begin, end) byte intervals valid in host memory / dirty on device.
+  std::vector<std::pair<size_t, size_t>> host_valid;
+  std::vector<std::pair<size_t, size_t>> dirty_ranges;
 
   uint8_t* device_ptr() const { return reinterpret_cast<uint8_t*>(device_va); }
   uint8_t* host_ptr() const { return external_host ? external_host : reinterpret_cast<uint8_t*>(host_va); }
   bool is_mapped() const { return mapped_bytes > 0; }
+  bool has_host_copy() const { return !host_valid.empty() && host_ptr() != nullptr; }
+  bool is_dirty() const { return !dirty_ranges.empty(); }
+
+  bool host_range_valid(size_t offset, size_t bytes) const;
+  bool device_range_mapped(size_t offset, size_t bytes) const;
+  bool has_dirty_in(size_t offset, size_t bytes) const;
 };
 
 class ObjectTable {
@@ -88,27 +111,46 @@ class ObjectTable {
   // Reserve a fixed VA range for one object. Returns its object id.
   int add_object(const ObjectDesc& desc);
 
-  // Attach an external pinned host buffer (e.g. P1 WeightPages::host_data() or P2 host slot).
-  void bind_external_host(int id, uint8_t* host_ptr, bool has_copy);
+  // Attach an external pinned host buffer (e.g. WeightPages::host_data()).
+  // Throws if has_copy is true and host_ptr is null.
+  void bind_external_host(int id, uint8_t* host_ptr, bool has_copy, size_t valid_bytes = 0);
 
   // Update logical byte size (must fit within reserved va_bytes).
   void set_logical_bytes(int id, size_t bytes);
 
-  // Ensure pinned host backing of at least `bytes` exists (uses external_host if bound, else host_pool_).
-  void ensure_host_backing(int id, size_t bytes, VmmStats* stats = nullptr);
+  // Ensure pinned host backing covers [offset, offset + bytes) (uses external_host if bound, else host_pool_).
+  void ensure_host_backing_range(int id, size_t offset, size_t bytes, VmmStats* stats = nullptr);
+  void ensure_host_backing(int id, size_t bytes, VmmStats* stats = nullptr) {
+    ensure_host_backing_range(id, 0, bytes, stats);
+  }
 
-  // Delta-map device pages so [device_va, device_va + round_up(target_bytes)) is mapped.
+  // Release pool-backed pinned host pages for `id` back to host_pool_ (for objects whose valid copy is on device).
+  // Clears host_valid unless external_host is bound.
+  void release_host_backing(int id, VmmStats* stats = nullptr);
+
+  // Interval-granular device mapping with per-granule refcounts (for pieces / slices).
+  // Precondition: no GPU stream is accessing granules being unmapped.
+  void acquire_device_range(int id, size_t offset, size_t bytes, VmmStats* stats = nullptr);
+  void release_device_range(int id, size_t offset, size_t bytes, VmmStats* stats = nullptr);
+
+  // Delta-map prefix [0, round_up(target_bytes)) for prefix-only objects (e.g. step workspace).
   // No-op (0 driver calls) when round_up(target_bytes) == mapped_bytes.
-  // Batches cuMemUnmap and cuMemSetAccess to one call per contiguous delta range.
+  // Shrink unmaps strictly [target, old) and NEVER discards retained [0, target).
+  // Precondition: no GPU stream is accessing the tail being unmapped on shrink.
   void map_device(int id, size_t target_bytes, VmmStats* stats = nullptr);
 
-  // Unmap all device pages for `id` and return them to device_pool_. Never touches host_pool_.
+  // Unmap all mapped device granules for `id` and return them to device_pool_. Never touches host_pool_.
+  // Precondition: no GPU stream is accessing `id`.
   void unmap_device(int id, VmmStats* stats = nullptr);
 
+  void add_host_valid_range(int id, size_t offset, size_t bytes);
+  void clear_host_valid(int id);
+  void mark_dirty_range(int id, size_t offset, size_t bytes);
+  void clear_dirty_range(int id, size_t offset, size_t bytes);
   void mark_dirty(int id, bool dirty = true);
-  void mark_host_copy(int id, bool has_copy = true);
 
   // Unmap all objects' device pages and return them to device_pool_.
+  // Precondition: all GPU streams accessing any object have been drained.
   void release_all_device(VmmStats* stats = nullptr);
 
   const ObjectRecord& get(int id) const;

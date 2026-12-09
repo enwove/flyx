@@ -3,21 +3,29 @@
 
 #include <algorithm>
 #include <map>
+#include <unordered_set>
 #include <utility>
 
 namespace flyx::plan {
 namespace {
 
 using interfaces::Access;
+using interfaces::ObjectKind;
 using interfaces::ResourceManifest;
 using interfaces::ResourceObject;
 
 struct PieceUse {
   int step = 0;
-  uint64_t bytes = 0;
-  uint64_t write_bytes = 0;
+  uint64_t read_begin = 0;
+  uint64_t read_end = 0;
+  bool has_write = false;
+  uint64_t write_begin = 0;
+  uint64_t write_end = 0;
   uint64_t in_place = 0;
   uint8_t access = 0;
+
+  uint64_t bytes() const { return read_end - read_begin; }
+  uint64_t write_bytes() const { return has_write ? (write_end - write_begin) : 0; }
 };
 
 bool reads(uint8_t a) { return a & uint8_t(Access::read); }
@@ -30,6 +38,11 @@ WalkResult invalid(const char* why) {
   return r;
 }
 
+uint64_t ceil_granules(uint64_t bytes, uint64_t gran) {
+  if (bytes == 0 || gran == 0) return 0;
+  return (bytes + gran - 1) / gran;
+}
+
 }  // namespace
 
 WalkPlan keep_everything(const ResourceManifest& m, Keep how) {
@@ -39,35 +52,41 @@ WalkPlan keep_everything(const ResourceManifest& m, Keep how) {
 }
 
 WalkPlan floor_plan(const ResourceManifest& m) {
-  return keep_everything(m, Keep::streamed);
+  WalkPlan p;
+  p.keep.resize(m.objects.size(), Keep::streamed);
+  for (size_t i = 0; i < m.objects.size(); ++i) {
+    switch (m.objects[i].kind) {
+      case ObjectKind::graph:
+        p.keep[i] = Keep::resident;  // CUDA graphs exist only on device
+        break;
+      case ObjectKind::staging:
+        p.keep[i] = Keep::lent;  // mover scratch exists only on device while active
+        break;
+      default:
+        p.keep[i] = Keep::streamed;
+        break;
+    }
+  }
+  return p;
 }
-
-namespace {
-
-uint64_t round_up_gran(uint64_t bytes, uint64_t gran) {
-  if (bytes == 0 || gran == 0) return bytes;
-  return ((bytes + gran - 1) / gran) * gran;
-}
-
-// Block count under PagePool's 16x / 4x / 1x granule composition.
-uint32_t vmm_blocks_for(uint64_t bytes, uint64_t gran) {
-  if (bytes == 0 || gran == 0) return 0;
-  uint64_t rem = round_up_gran(bytes, gran) / gran;
-  uint32_t calls = uint32_t(rem / 16);
-  rem %= 16;
-  calls += uint32_t(rem / 4);
-  rem %= 4;
-  calls += uint32_t(rem);
-  return calls;
-}
-
-}  // namespace
 
 WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptions& options) {
   const size_t n = m.steps.size();
   if (plan.keep.size() != m.objects.size()) return invalid("the plan has no placement for some object");
   if (!plan.hold_between_uses.empty() && plan.hold_between_uses.size() != m.objects.size())
     return invalid("hold_between_uses does not match the objects");
+  if (options.vmm.has_value() && !options.vmm->valid())
+    return invalid("VMM cost model requires positive granule_bytes and per-granule timings");
+
+  // Verify every object has a unique stable identity key.
+  {
+    std::unordered_set<uint64_t> seen_keys;
+    seen_keys.reserve(m.objects.size());
+    for (const ResourceObject& o : m.objects) {
+      const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
+      if (!seen_keys.insert(k).second) return invalid("two objects share the same identity key");
+    }
+  }
 
   // The pieces and their uses, in step order (uses of one piece inside one step merge).
   std::map<std::pair<int, int>, std::vector<PieceUse>> pieces;
@@ -76,15 +95,56 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
       if (u.object < 0 || size_t(u.object) >= m.objects.size()) return invalid("a use names no object");
       const ResourceObject& o = m.objects[size_t(u.object)];
       if (u.slice < 0 || u.slice >= std::max(o.slices, 1)) return invalid("a use names a slice the object lacks");
+      if (u.offset > o.bytes || u.bytes > o.bytes - u.offset)
+        return invalid("a use range exceeds the object's bytes");
+
+      const uint64_t r_begin = u.offset;
+      const uint64_t r_end = u.offset + u.bytes;
+      const bool w = writes(uint8_t(u.access));
+      uint64_t w_begin = 0, w_end = 0;
+      if (w) {
+        const uint64_t wb = u.write_bytes ? u.write_bytes : u.bytes;
+        w_begin = (u.write_bytes == 0 && u.write_offset == 0) ? u.offset : u.write_offset;
+        if (w_begin > o.bytes || wb > o.bytes - w_begin)
+          return invalid("a use write range exceeds the object's bytes");
+        w_end = w_begin + wb;
+      }
+
       auto& list = pieces[{u.object, u.slice}];
       if (!list.empty() && list.back().step == int(s)) {
         PieceUse& p = list.back();
-        p.bytes = std::max(p.bytes, u.bytes);
-        p.write_bytes += u.write_bytes;
+        if (r_end > r_begin) {
+          if (p.read_end == p.read_begin) {
+            p.read_begin = r_begin;
+            p.read_end = r_end;
+          } else {
+            p.read_begin = std::min(p.read_begin, r_begin);
+            p.read_end = std::max(p.read_end, r_end);
+          }
+        }
+        if (w) {
+          if (!p.has_write) {
+            p.has_write = true;
+            p.write_begin = w_begin;
+            p.write_end = w_end;
+          } else {
+            p.write_begin = std::min(p.write_begin, w_begin);
+            p.write_end = std::max(p.write_end, w_end);
+          }
+        }
         p.in_place += u.read_in_place_bytes;
         p.access |= uint8_t(u.access);
       } else {
-        list.push_back({int(s), u.bytes, u.write_bytes, u.read_in_place_bytes, uint8_t(u.access)});
+        PieceUse pu;
+        pu.step = int(s);
+        pu.read_begin = r_begin;
+        pu.read_end = r_end;
+        pu.has_write = w;
+        pu.write_begin = w_begin;
+        pu.write_end = w_end;
+        pu.in_place = u.read_in_place_bytes;
+        pu.access = uint8_t(u.access);
+        list.push_back(pu);
       }
     }
   }
@@ -125,19 +185,31 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
     if (how == Keep::resident) continue;
     if (how == Keep::host_read) {
       for (const PieceUse& u : uses) {
-        const uint64_t b = u.in_place ? u.in_place : u.bytes;
+        const uint64_t b = u.in_place ? u.in_place : u.bytes();
         r.steps[size_t(u.step)].host_read_bytes += b;
         r.host_read_total += b;
       }
       continue;
     }
     if (how == Keep::lent) {
-      uint64_t bytes = 0;
-      for (const PieceUse& u : uses) bytes = std::max(bytes, u.bytes);
+      uint64_t r_begin = uses.front().read_begin, r_end = uses.front().read_end;
+      for (const PieceUse& u : uses) {
+        if (u.read_end > u.read_begin) {
+          if (r_end == r_begin) {
+            r_begin = u.read_begin;
+            r_end = u.read_end;
+          } else {
+            r_begin = std::min(r_begin, u.read_begin);
+            r_end = std::max(r_end, u.read_end);
+          }
+        }
+      }
+      const uint64_t bytes = r_end - r_begin;
       const int first = uses.front().step, last = uses.back().step;
       add(lent, first, last, bytes);
       for (int s = first; s <= last; ++s) item(s, key.first, key.second, Keep::lent, false, bytes);
-      r.steps[size_t(last)].release.push_back({key.first, key.second, bytes});
+      r.steps[size_t(first)].allocate.push_back({key.first, key.second, bytes, r_begin});
+      r.steps[size_t(last)].release.push_back({key.first, key.second, bytes, r_begin});
       continue;
     }
     // streamed: runs of steps, split where the piece is not used (or one run where the plan holds it)
@@ -155,42 +227,71 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
         runs.push_back({uses[i].step, uses[i].step, i, i});
       }
     }
-    std::vector<uint64_t> run_bytes(runs.size(), 0), run_write(runs.size(), 0);
+    std::vector<uint64_t> run_begin(runs.size(), 0), run_bytes(runs.size(), 0);
+    std::vector<uint64_t> run_w_begin(runs.size(), 0), run_w_bytes(runs.size(), 0);
     std::vector<bool> run_pulls(runs.size(), false), run_writes(runs.size(), false);
     for (size_t k = 0; k < runs.size(); ++k) {
+      uint64_t rb = 0, re = 0;
+      bool has_r = false;
+      uint64_t wb = 0, we = 0;
+      bool has_w = false;
       for (size_t i = runs[k].first_use; i <= runs[k].last_use; ++i) {
-        run_bytes[k] = std::max(run_bytes[k], uses[i].bytes);
-        if (writes(uses[i].access)) {
-          run_writes[k] = true;
-          run_write[k] += uses[i].write_bytes ? uses[i].write_bytes : uses[i].bytes;
+        if (uses[i].read_end > uses[i].read_begin) {
+          if (!has_r) {
+            rb = uses[i].read_begin;
+            re = uses[i].read_end;
+            has_r = true;
+          } else {
+            rb = std::min(rb, uses[i].read_begin);
+            re = std::max(re, uses[i].read_end);
+          }
+        }
+        if (uses[i].has_write) {
+          if (!has_w) {
+            wb = uses[i].write_begin;
+            we = uses[i].write_end;
+            has_w = true;
+          } else {
+            wb = std::min(wb, uses[i].write_begin);
+            we = std::max(we, uses[i].write_end);
+          }
         }
       }
+      run_begin[k] = rb;
+      run_bytes[k] = has_r ? (re - rb) : 0;
+      run_writes[k] = has_w;
+      run_w_begin[k] = wb;
+      run_w_bytes[k] = has_w ? (we - wb) : 0;
       run_pulls[k] = reads(uses[runs[k].first_use].access);
     }
     for (size_t k = 0; k < runs.size(); ++k) {
       const Run& run = runs[k];
       const uint64_t bytes = run_bytes[k];
+      const uint64_t off = run_begin[k];
       add(streamed, run.a, run.b, bytes);
       for (int s = run.a; s <= run.b; ++s) item(s, key.first, key.second, Keep::streamed, false, bytes);
       if (run_pulls[k]) {
         r.steps[size_t(run.a)].h2d_before += bytes;
         r.h2d_total += bytes;
         if (run.a == 0) {
-          r.pull_before_first.push_back({key.first, key.second, bytes});
+          r.pull_before_first.push_back({key.first, key.second, bytes, off});
         } else {
-          r.steps[size_t(run.a) - 1].pull_for_next.push_back({key.first, key.second, bytes});
+          r.steps[size_t(run.a) - 1].pull_for_next.push_back({key.first, key.second, bytes, off});
         }
+        if (run.a > 0) {  // beside the step before it: the pulled copy lands there while that step computes
+          add(prefetch, run.a - 1, run.a - 1, bytes);
+          item(run.a - 1, key.first, key.second, Keep::streamed, true, bytes);
+        }
+      } else {
+        // Write-only piece: mapped on device at run.a without H2D.
+        r.steps[size_t(run.a)].allocate.push_back({key.first, key.second, bytes, off});
       }
-      if (run.a > 0) {  // beside the step before it: the pulled copy lands there while that step computes
-        add(prefetch, run.a - 1, run.a - 1, bytes);
-        item(run.a - 1, key.first, key.second, Keep::streamed, true, bytes);
-      }
-      r.steps[size_t(run.b)].release.push_back({key.first, key.second, bytes});
+      r.steps[size_t(run.b)].release.push_back({key.first, key.second, bytes, off});
       const bool later = k + 1 < runs.size();
       if (run_writes[k] && (o.persistent || later)) {
-        r.steps[size_t(run.b)].d2h_after += run_write[k];
-        r.d2h_total += run_write[k];
-        r.steps[size_t(run.b)].write_back.push_back({key.first, key.second, run_write[k]});
+        r.steps[size_t(run.b)].d2h_after += run_w_bytes[k];
+        r.d2h_total += run_w_bytes[k];
+        r.steps[size_t(run.b)].write_back.push_back({key.first, key.second, run_w_bytes[k], run_w_begin[k]});
       }
     }
     // the gaps between uses, priced both ways, from the raw use sequence
@@ -199,17 +300,76 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
       ReuseGap g;
       g.from = uses[i].step;
       g.to = uses[i + 1].step;
-      g.piece = {key.first, key.second, std::max(uses[i].bytes, uses[i + 1].bytes)};
+      g.piece = {key.first, key.second, std::max(uses[i].bytes(), uses[i + 1].bytes()),
+                 std::min(uses[i].read_begin, uses[i + 1].read_begin)};
       g.hold_byte_steps = g.piece.bytes * uint64_t(g.to - g.from - 1);
-      g.repull_h2d = reads(uses[i + 1].access) ? uses[i + 1].bytes : 0;
-      g.repull_d2h = writes(uses[i].access) ? (uses[i].write_bytes ? uses[i].write_bytes : uses[i].bytes) : 0;
+      g.repull_h2d = reads(uses[i + 1].access) ? uses[i + 1].bytes() : 0;
+      g.repull_d2h = uses[i].has_write ? uses[i].write_bytes() : 0;
       r.gaps.push_back(g);
     }
   }
 
+  // Exact per-granule VMM state tracking matching ObjectTable + PagePool (uniform 1-granule handles).
+  const bool price_vmm = options.vmm.has_value();
+  const uint64_t gran = price_vmm ? options.vmm->granule_bytes : 0;
+  std::vector<std::vector<uint32_t>> gran_refs;
+  if (price_vmm) gran_refs.resize(m.objects.size());
+
+  auto sim_acquire = [&](const Piece& p, StepWalk& w) {
+    if (!price_vmm || p.bytes == 0) return;
+    auto& refs = gran_refs[size_t(p.object)];
+    const uint64_t first_g = p.offset / gran;
+    const uint64_t end_g = (p.offset + p.bytes + gran - 1) / gran;
+    if (refs.size() < end_g) refs.resize(size_t(end_g), 0);
+    uint32_t newly_mapped = 0;
+    uint32_t access_runs = 0;
+    bool in_run = false;
+    for (uint64_t g = first_g; g < end_g; ++g) {
+      if (refs[size_t(g)] == 0) {
+        ++newly_mapped;
+        if (!in_run) {
+          ++access_runs;
+          in_run = true;
+        }
+      } else {
+        in_run = false;
+      }
+      refs[size_t(g)] += 1;
+    }
+    w.vmm_map_calls += newly_mapped;
+    w.vmm_mapped_granules += newly_mapped;
+    w.vmm_access_calls += access_runs;
+    w.vmm_access_granules += newly_mapped;
+  };
+
+  auto sim_release = [&](const Piece& p, StepWalk& w) {
+    if (!price_vmm || p.bytes == 0) return;
+    auto& refs = gran_refs[size_t(p.object)];
+    const uint64_t first_g = p.offset / gran;
+    const uint64_t end_g = (p.offset + p.bytes + gran - 1) / gran;
+    uint32_t newly_unmapped = 0;
+    uint32_t unmap_runs = 0;
+    bool in_run = false;
+    for (uint64_t g = first_g; g < end_g && g < refs.size(); ++g) {
+      if (refs[size_t(g)] > 0) {
+        refs[size_t(g)] -= 1;
+        if (refs[size_t(g)] == 0) {
+          ++newly_unmapped;
+          if (!in_run) {
+            ++unmap_runs;
+            in_run = true;
+          }
+          continue;
+        }
+      }
+      in_run = false;
+    }
+    w.vmm_unmap_calls += unmap_runs;
+    w.vmm_unmapped_granules += newly_unmapped;
+  };
+
   int64_t run_lent = 0, run_streamed = 0, run_prefetch = 0;
-  uint64_t prev_ws_mapped = 0;
-  const uint64_t gran = options.vmm_granule_bytes;
+  uint64_t prev_ws_g = 0;
   for (size_t s = 0; s < n; ++s) {
     run_lent += lent[s];
     run_streamed += streamed[s];
@@ -222,36 +382,50 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
     w.workspace_bytes = m.steps[s].workspace_bytes();
     if (w.workspace_bytes) item(int(s), -1, 0, Keep::lent, false, w.workspace_bytes);
     w.live_bytes = w.resident_bytes + w.lent_bytes + w.streamed_bytes + w.prefetch_bytes + w.workspace_bytes;
-    if (gran > 0) {
-      // Workspace delta remapping cost.
-      const uint64_t ws_mapped = round_up_gran(w.workspace_bytes, gran);
-      if (ws_mapped > prev_ws_mapped) {
-        w.vmm_map_calls += vmm_blocks_for(ws_mapped - prev_ws_mapped, gran);
-        w.vmm_access_calls += 1;
-      } else if (ws_mapped < prev_ws_mapped) {
-        w.vmm_unmap_calls += 1;
-      }
-      prev_ws_mapped = ws_mapped;
-      // Pulls issued before step 0 (on step 0) and pull_for_next on step s.
+
+    if (price_vmm) {
       if (s == 0) {
-        for (const auto& p : r.pull_before_first) {
-          w.vmm_map_calls += vmm_blocks_for(p.bytes, gran);
-          w.vmm_access_calls += 1;
-        }
+        for (const auto& p : r.pull_before_first) sim_acquire(p, w);
       }
-      for (const auto& p : w.pull_for_next) {
-        w.vmm_map_calls += vmm_blocks_for(p.bytes, gran);
+      // Workspace delta remapping (uniform 1-granule handles, exact prefix preserve on shrink).
+      const uint64_t ws_g = ceil_granules(w.workspace_bytes, gran);
+      if (ws_g > prev_ws_g) {
+        const uint32_t delta = uint32_t(ws_g - prev_ws_g);
+        w.vmm_map_calls += delta;
+        w.vmm_mapped_granules += delta;
         w.vmm_access_calls += 1;
+        w.vmm_access_granules += delta;
+      } else if (ws_g < prev_ws_g) {
+        const uint32_t delta = uint32_t(prev_ws_g - ws_g);
+        w.vmm_unmap_calls += 1;
+        w.vmm_unmapped_granules += delta;
       }
-      w.vmm_unmap_calls += uint32_t(w.release.size());
-      w.vmm_overhead_ms = double(w.vmm_map_calls) * options.vmm_map_ms_per_call +
-                          double(w.vmm_unmap_calls) * options.vmm_unmap_ms_per_call +
-                          double(w.vmm_access_calls) * options.vmm_access_ms_per_call;
+      prev_ws_g = ws_g;
+
+      for (const auto& p : w.allocate) sim_acquire(p, w);
+      for (const auto& p : w.pull_for_next) sim_acquire(p, w);
+      for (const auto& p : w.release) sim_release(p, w);
+
+      // finish_pass() unmaps remaining workspace after the final step.
+      if (s + 1 == n && prev_ws_g > 0) {
+        w.vmm_unmap_calls += 1;
+        w.vmm_unmapped_granules += uint32_t(prev_ws_g);
+        prev_ws_g = 0;
+      }
+
+      const VmmCostModel& vm = *options.vmm;
+      w.vmm_overhead_ms = double(w.vmm_mapped_granules) * vm.map_ms_per_granule +
+                          double(w.vmm_unmapped_granules) * vm.unmap_ms_per_granule +
+                          double(w.vmm_access_granules) * vm.access_ms_per_granule;
       r.vmm_map_calls_total += w.vmm_map_calls;
       r.vmm_unmap_calls_total += w.vmm_unmap_calls;
       r.vmm_access_calls_total += w.vmm_access_calls;
+      r.vmm_mapped_granules_total += w.vmm_mapped_granules;
+      r.vmm_unmapped_granules_total += w.vmm_unmapped_granules;
+      r.vmm_access_granules_total += w.vmm_access_granules;
       r.vmm_overhead_total_ms += w.vmm_overhead_ms;
     }
+
     if (w.live_bytes > r.peak_bytes || r.peak_step < 0) {
       r.peak_bytes = w.live_bytes;
       r.peak_step = int(s);
@@ -261,13 +435,20 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
 }
 
 FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const WalkResult& walk_result,
-                                       const interfaces::ManifestRequest& req, uint64_t max_workspace_bytes) {
+                                       const interfaces::ManifestRequest& req, uint64_t max_workspace_bytes,
+                                       const std::unordered_map<uint64_t, uint64_t>* max_object_bytes) {
   FlatResourcePlan out;
   out.names.reserve(manifest.objects.size());
   out.objects.reserve(manifest.objects.size());
   for (const auto& o : manifest.objects) out.names.push_back(o.name);
   for (size_t i = 0; i < manifest.objects.size(); ++i) {
     const auto& o = manifest.objects[i];
+    const uint64_t key = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
+    uint64_t max_b = o.bytes;
+    if (max_object_bytes) {
+      const auto it = max_object_bytes->find(key);
+      if (it != max_object_bytes->end() && it->second > max_b) max_b = it->second;
+    }
     flyx_res_object fo{};
     fo.id = o.id;
     fo.kind = int32_t(o.kind);
@@ -276,8 +457,9 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
     fo.part = o.part;
     fo.slices = o.slices;
     fo.persistent = o.persistent ? 1 : 0;
+    fo.key = key;
     fo.bytes = o.bytes;
-    fo.max_bytes = o.bytes;
+    fo.max_bytes = max_b;
     fo.name = out.names[i].c_str();
     out.objects.push_back(fo);
   }
@@ -289,7 +471,7 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
       fp.object = p.object;
       fp.slice = p.slice;
       fp.bytes = p.bytes;
-      fp.offset = 0;
+      fp.offset = p.offset;
       out.pieces.push_back(fp);
     }
   };
@@ -298,7 +480,7 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
     fp.object = p.object;
     fp.slice = p.slice;
     fp.bytes = p.bytes;
-    fp.offset = 0;
+    fp.offset = p.offset;
     out.pull_before_first.push_back(fp);
   }
   uint64_t max_ws = max_workspace_bytes;
@@ -318,6 +500,7 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
     if (i < walk_result.steps.size()) {
       const auto& ws = walk_result.steps[i];
       add_pieces(ws.pull_for_next, &fs.pull_offset, &fs.pull_count);
+      add_pieces(ws.allocate, &fs.alloc_offset, &fs.alloc_count);
       add_pieces(ws.write_back, &fs.write_back_offset, &fs.write_back_count);
       add_pieces(ws.release, &fs.release_offset, &fs.release_count);
     }
@@ -339,6 +522,7 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
   out.header.n_pull_before_first = uint32_t(out.pull_before_first.size());
   out.header.pieces = out.pieces.empty() ? nullptr : out.pieces.data();
   out.header.n_pieces = uint32_t(out.pieces.size());
+  out.header.out_vmm_cost = nullptr;
   return out;
 }
 

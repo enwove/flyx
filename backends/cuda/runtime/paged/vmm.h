@@ -32,6 +32,8 @@ inline Fn driver_entry(const char* name) {
 }
 
 struct Driver {
+  decltype(&cuMemGetAllocationGranularity) granularity =
+      driver_entry<decltype(granularity)>("cuMemGetAllocationGranularity");
   decltype(&cuMemAddressReserve) reserve = driver_entry<decltype(reserve)>("cuMemAddressReserve");
   decltype(&cuMemAddressFree) free_va = driver_entry<decltype(free_va)>("cuMemAddressFree");
   decltype(&cuMemCreate) create = driver_entry<decltype(create)>("cuMemCreate");
@@ -49,6 +51,17 @@ inline const Driver& driver() {
 inline void check(CUresult code, const char* action) {
   if (code != CUDA_SUCCESS)
     throw std::runtime_error(std::string("paged VMM: ") + action + " (" + std::to_string(int(code)) + ")");
+}
+
+inline size_t granularity(bool host, int device) {
+  CUmemAllocationProp prop{};
+  prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+  prop.location =
+      host ? CUmemLocation{CU_MEM_LOCATION_TYPE_HOST, 0} : CUmemLocation{CU_MEM_LOCATION_TYPE_DEVICE, device};
+  size_t gran = 0;
+  check(driver().granularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM), "querying allocation granularity");
+  if (gran == 0) throw std::runtime_error("paged VMM: allocation granularity is 0");
+  return gran;
 }
 
 inline uint64_t create(size_t bytes, bool host, int device) {

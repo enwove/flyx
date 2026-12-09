@@ -2110,6 +2110,7 @@ typedef struct {
   int32_t slices;
   int32_t persistent;
   int32_t pad0;
+  uint64_t key;        /* model-assigned stable cross-shape identity */
   uint64_t bytes;      /* logical bytes for this request */
   uint64_t max_bytes;  /* max VA span reserved once across planner shapes */
   const char* name;
@@ -2132,9 +2133,18 @@ typedef struct {
   uint64_t workspace_bytes;
   uint64_t workspace_carry_bytes;
   uint32_t pull_offset, pull_count;
+  uint32_t alloc_offset, alloc_count;
   uint32_t write_back_offset, write_back_count;
   uint32_t release_offset, release_count;
 } flyx_res_step;
+
+/* Measured per-granule VMM costs reported by the backend during set_resource_plan (ABI 100). */
+typedef struct {
+  uint64_t granule_bytes;
+  double map_ms_per_granule;
+  double unmap_ms_per_granule;
+  double access_ms_per_granule;
+} flyx_res_vmm_cost;
 
 typedef struct {
   uint32_t struct_size;
@@ -2157,6 +2167,7 @@ typedef struct {
   const flyx_res_piece* pieces;
   uint32_t n_pieces;
   uint32_t pad3;
+  flyx_res_vmm_cost* out_vmm_cost;  /* optional: if non-NULL, backend fills measured per-granule VMM costs */
 } flyx_resource_plan;
 
 typedef struct flyx_backend_api {
