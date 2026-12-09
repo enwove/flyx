@@ -3209,7 +3209,7 @@ static int estimate_options(const flyx_model_desc& desc, const flyx_open_options
       bo.draft_weights = interfaces::DraftWeightsMode::kAuto;
   }
   std::string err;
-  if (!resolve_options(opts ? opts->options : nullptr, &bo, &err)) return -1;
+  if (!resolve_options(opts ? opts->options : nullptr, &bo, &err)) return fail("options: " + err);
   if (!apply_weight_caps(opts, &bo)) return fail("GPU residency cap exceeds INT_MAX");
   if (exact && exact->n_layer_gpu_experts) {
     if (!exact->layer_gpu_experts) return fail("missing exact layer expert counts");

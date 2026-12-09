@@ -6434,6 +6434,21 @@ void env_aliases() {
     std::string err;
     require(!parse_options(removed, &o, &err) && !err.empty(), removed);
   }
+  // An estimate refuses an option as the open does: its error is "options: " and the parser's words, whatever error
+  // the thread had left.
+  {
+    const flyx_model_desc empty{};
+    flyx_open_options opts{};
+    opts.options = "warm=8";
+    flyx_load_estimate est{};
+    BackendOptions o;
+    std::string err;
+    g_error = "an earlier error";
+    require(!parse_options(opts.options, &o, &err) && estimate_load(&empty, &opts, 0, 0, &est) != 0 &&
+                g_error == "options: " + err,
+            "a refused option at the estimate: the parser's words");
+    g_error.clear();
+  }
 
   // The process environment (no lookup given: std::getenv), read again at each load.
   auto put = [](const char* name, const char* value) {
