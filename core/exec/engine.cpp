@@ -1307,12 +1307,13 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
 // The rounds' costs the speculation chooser starts from, timed on this load's lowered plans (both load paths):
 // never a placeholder, so a chooser never compares widths it has no cost for.
 bool Engine::time_load_rounds(std::string* err) {
-  // Publish the load resource manifest (and decode residency pins) BEFORE calibration prefill/round passes:
+  // Publish the load resource manifest (phase-2 VA reservations) BEFORE calibration prefill/round passes:
   // Class 5 (row_result) owns prefill hidden/bank buffers via ObjectTable (zero carried-row slabs), so any
-  // api_->prefill call requires the model's manifest objects to be registered first.
+  // api_->prefill call requires the model's manifest objects to be registered first. Leave decode residency
+  // (weight migration and full-context KV pinning) until after wide-width room and startup measurement so
+  // MappedExperts and VRAM headroom remain available during load probes.
   if (bm_ != resource_plan_bm_ || active_resource_phase_ < 0) {
     if (!publish_load_resource_manifest(err)) return false;
-    if (!ensure_decode_resource_plan(err)) return false;
   }
   round_ms_.assign(plans_.widths.size(), 1.0);
   round_timed_.assign(plans_.widths.size(), false);
@@ -13448,7 +13449,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         },
         /*debounce_ms=*/25);
     step4_prices_mgr_->publish_initial(runtime_baked, std::move(single_ptr), std::move(fused_ptr), "load", build_ms);
-    if (!publish_load_resource_manifest(err)) return false;
+    if ((bm_ != resource_plan_bm_ || active_resource_phase_ < 0) && !publish_load_resource_manifest(err)) return false;
 
     // Block probes do not exercise embedding, the full prefill program, and
     // first-token sampling together. Use the regular calibration prompt on
@@ -13846,11 +13847,20 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
     const uint64_t vram_budget =
         device_.mem_total > device_.reserve_floor ? (device_.mem_total - device_.reserve_floor) : device_.mem_total;
     uint64_t pinned_budget = 0;
+    uint64_t pinned_usage = 0;
     if (api_->host_pinned) {
       uint64_t usage = 0, cap = 0;
-      if (api_->host_pinned(&usage, &cap) == 0 && cap > 0) pinned_budget = cap;
+      if (api_->host_pinned(&usage, &cap) == 0) {
+        pinned_usage = usage;
+        if (cap > 0) pinned_budget = cap;
+      }
     }
-    const uint64_t ram_available = os::system_memory().available;
+    // os::system_memory().available already deducts the legacy weight mirrors this process pinned during open()
+    // (which bind_paged_weights migrates and releases layer-by-layer); add pinned_usage back so check_hand_plan_fit
+    // compares the plan's total pageable footprint on the same basis as vram_budget and pinned_budget.
+    const auto sys_mem = os::system_memory();
+    const uint64_t ram_available =
+        sys_mem.total > 0 ? std::min(sys_mem.total, sys_mem.available + pinned_usage) : (sys_mem.available + pinned_usage);
     if (!plan::check_hand_plan_fit(check_wr, check_m, vram_budget, pinned_budget, &why, ram_available)) {
       resource_plan_error_ = why;
       if (err) *err = why;

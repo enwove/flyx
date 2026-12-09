@@ -2315,7 +2315,12 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
       preserve_resident_kv = (m->paged_kv_owner != nullptr && m->paged_kv_owner->position > 0);
     }
     m->paged->load_plan(plan, preserve_resident_kv);
-    paged::bind_active_class_objects(m);
+    // Phase-2 load publishes reserve fixed VA ranges in ObjectTable before load-time probes (time_load_rounds,
+    // wide-width room, startup_measurement); keep legacy MappedExperts intact until the first real prefill (phase 0)
+    // or decode (phase 1) plan commits.
+    if (plan->phase != 2u) {
+      paged::bind_active_class_objects(m);
+    }
     if (plan->out_active_classes_mask) {
       *plan->out_active_classes_mask = m->paged->active_classes_mask();
     }
