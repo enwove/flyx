@@ -70,7 +70,8 @@ using F = FNvfp4Planes;
 // (MoeBlockOps::rounds_only).
 void nvfp4_q8_gu(const float*, int, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                  MoeAct mact, bool fuse_act, float* out, int ld_out, const MoeScratch* sc, int max_tiles, int mma,
-                 int dp4a, const Launch& L, bf16* act_bf16, bool exact_situ, BankRange bank, const ExpertMat* W_up) {
+                 int dp4a, bool expert, const Launch& L, bf16* act_bf16, bool exact_situ, BankRange bank,
+                 const ExpertMat* W_up) {
   if (mma || !W.blk.q8 || !sc || !sc->q8_a || sc->q8_capacity() < size_t(rows) * size_t(K) ||
       (rows > 1 && (!sc->tasks || max_tiles <= 0)))
     throw std::logic_error("moe_gate_up: NVFP4 rounds in 8 bits take staged rows on the dp4a tile");
@@ -80,22 +81,22 @@ void nvfp4_q8_gu(const float*, int, const ExpertMat& W, const int* eidx, int row
     throw std::logic_error("moe_gate_up: NVFP4 rounds in 8 bits with the clamped SwiGLU or gate|up biases");
   const Tables T = block_tables();
   if (fuse_act)
-    launch_dp4a_q8<F, true, false>(dp4a, T, W, I, K, eidx, rows, top_k, mact, out, ld_out, sc, max_tiles, L, act_bf16,
-                                   exact_situ, bank, W_up);
+    launch_dp4a_q8<F, true, false>(dp4a, expert, T, W, I, K, eidx, rows, top_k, mact, out, ld_out, sc, max_tiles, L,
+                                   act_bf16, exact_situ, bank, W_up);
   else
-    launch_dp4a_q8<F, false, false>(dp4a, T, W, I, K, eidx, rows, top_k, mact, out, ld_out, sc, max_tiles, L, nullptr,
-                                    false, bank, nullptr);
+    launch_dp4a_q8<F, false, false>(dp4a, expert, T, W, I, K, eidx, rows, top_k, mact, out, ld_out, sc, max_tiles, L,
+                                    nullptr, false, bank, nullptr);
 }
 
 // down_buf's pairs: the weighted sum after it adds the down biases.
 bool nvfp4_q8_down(const float*, int, const ExpertMat& W, const int* eidx, const float*, int rows, int top_k, int H,
-                   int K, float*, int, bool, const MoeScratch* sc, int max_tiles, int mma, int dp4a, const Launch& L,
-                   BankRange bank, const float*) {
+                   int K, float*, int, bool, const MoeScratch* sc, int max_tiles, int mma, int dp4a, bool expert,
+                   const Launch& L, BankRange bank, const float*) {
   if (mma || !W.blk.q8 || !sc || !sc->q8_a || !sc->down_buf ||
       sc->q8_capacity() < size_t(rows) * size_t(top_k) * size_t(K) || (rows > 1 && (!sc->tasks || max_tiles <= 0)))
     throw std::logic_error("moe_down: NVFP4 rounds in 8 bits take staged rows on the dp4a tile");
-  launch_dp4a_q8<F, false, true>(dp4a, block_tables(), W, H, K, eidx, rows, top_k, MoeAct{}, sc->down_buf, H, sc,
-                                 max_tiles, L, nullptr, false, bank, nullptr);
+  launch_dp4a_q8<F, false, true>(dp4a, expert, block_tables(), W, H, K, eidx, rows, top_k, MoeAct{}, sc->down_buf, H,
+                                 sc, max_tiles, L, nullptr, false, bank, nullptr);
   return true;
 }
 

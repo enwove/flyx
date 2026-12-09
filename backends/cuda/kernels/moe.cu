@@ -1004,25 +1004,20 @@ void group_tasks(const int* eidx, int M, int E, const MoeTaskPlan& plan, const M
                                                                     sc->n_tasks);
 }
 
-// What moe_gate_up returns for the tiles it left (0: none; a plan of several classes: its code, negative,
-// moe_task_plan_code): the rows of a tile in the low byte, and above it the
-// pairs from which a whole-expert tile could take its task slots in parts (group_tasks' spread; 0: every tile one
-// slot).  Only tiles_serve reads it.
-constexpr int kGroupedSpreadShift = 8;
-int grouped_tiles(int bm, int spread) { return bm | (spread << kGroupedSpreadShift); }
-int grouped_rows(int grouped) { return grouped & ((1 << kGroupedSpreadShift) - 1); }
-int grouped_spread(int grouped) { return grouped >> kGroupedSpreadShift; }
+// What moe_gate_up returns for whole-expert tiles that could take their task slots in parts (group_tasks' spread), in
+// the place of the rows a tile holds: a code of their own, which no plan has (moe_task_plan_code: a tile's rows, or
+// the negative code of several classes' rows, -2^24 at the least).
+constexpr int kGroupedParts = INT_MIN;
 
-// Whether the tiles moe_gate_up left (`grouped`: its return; every one of `rows` rows in one chunk) serve a kernel
-// that takes `bm` rows a tile over the same rows: they are its tiles where both hold all the rows an expert can have,
-// as a row picks an expert once.  Tiles with task slots in parts serve a whole-expert kernel alone (`expert`): no
-// other kernel reads a slot's part of MoeTask::nb.  (Its grid holds them: group_tasks fills only the slots the
-// grid of one slot a tile leaves without a task.)
+// Whether the tiles moe_gate_up left (`grouped` the code of its plan, moe_task_plan_code, every one of `rows` rows in
+// one chunk) serve a kernel whose plan has code `bm` over the same rows: they are its tiles where both hold all the
+// rows an expert can have, as a row picks an expert once (one task an expert, the plans' tasks the same).  Tiles with
+// task slots in parts (kGroupedParts) serve a whole-expert kernel alone (`expert`): no other kernel reads a slot's
+// part of MoeTask::nb.  (Its grid holds them: group_tasks fills only the slots the grid of one slot a tile leaves
+// without a task.)
 bool tiles_serve(int grouped, int bm, int rows, bool expert = false) {
-  if (grouped == 0) return false;
-  if (grouped < 0 || bm < 0) return grouped == bm;  // a plan of several classes: its own tiles alone
-  const int tile = grouped_rows(grouped);
-  return (grouped_spread(grouped) == 0 || expert) && (tile == bm || (tile >= rows && bm >= rows));
+  if (grouped == kGroupedParts) return expert;
+  return grouped != 0 && (grouped == bm || (grouped > 0 && bm > 0 && grouped >= rows && bm >= rows));
 }
 
 // The tasks of MXFP4 experts with bf16 inputs: a pass's by their experts' rows and the GPU's table `tuning`
@@ -2495,17 +2490,19 @@ int moe_expert_spread(const Launch& L, const ExpertMat& W) {
   return from >= kMoeExpertParts ? from : 0;  // never more slots than pairs
 }
 
-// The rows of a task of a packed expert GEMM's chunk of rc rows over W: the tensor cores' (moe_mma_rows: the prompt
-// kernel's 64 always; the rounds' bits' 16 or 32, MoeBlockOps::mma_rows, unless the chunk takes whole experts), else
-// every pair of an expert (moe_expert_tasks), else the dp4a tile's four.  *mma: the tensor cores' rows, 0 on dp4a;
-// *expert: whole experts.
-// *spread: the pairs from which a whole expert's tile takes kMoeExpertParts task slots (moe_expert_spread; 0: none).
-int moe_task_rows(const Launch& L, const ExpertMat& W, int rc, int K, int mma_rows, int* mma, bool* expert,
-                  int* spread) {
-  *expert = mma_rows != kMoeMmqRows && moe_expert_tasks(L, W, rc, K);
-  *mma = *expert ? 0 : mma_rows;
-  *spread = *expert ? moe_expert_spread(L, W) : 0;
-  return *mma ? *mma : *expert ? kMoeExpertRows : 4;
+// The tasks of a packed expert GEMM's chunk of rc rows over W: the tensor cores' (mma_rows, what moe_mma_rows gives:
+// the prompt kernel's 64 always; the rounds' bits' 16 or 32, MoeBlockOps::mma_rows, unless the chunk takes whole
+// experts), else every pair of an expert (moe_expert_tasks), else the dp4a tile's four.
+struct MoeTaskRows {
+  int rows;     // the rows of a task
+  int mma;      // the tensor cores' rows; 0: a dp4a kernel
+  bool expert;  // whole experts
+  int spread;   // the pairs from which a whole expert's tile takes its task slots in parts (moe_expert_spread; 0: none)
+};
+MoeTaskRows moe_task_rows(const Launch& L, const ExpertMat& W, int rc, int K, int mma_rows) {
+  const bool expert = mma_rows != kMoeMmqRows && moe_expert_tasks(L, W, rc, K);
+  const int mma = expert ? 0 : mma_rows;
+  return {mma ? mma : expert ? kMoeExpertRows : 4, mma, expert, expert ? moe_expert_spread(L, W) : 0};
 }
 
 // A larger route group changes only the number of rows sharing weights. Preserve the old
@@ -3494,23 +3491,20 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
       const int M = rc * top_k;
       // The prompt kernel takes any matrix's raw columns as two halves (moe_blocks_gu), SiTU only of stacked gate|up
       // rows: separately stored gate and up (Qwen4Exp) take it unfused in prompt chunks and fused on dp4a in rounds.
-      int mma = 0, spread = 0;
-      bool expert = false;
-      const int bm = moe_task_rows(
+      const MoeTaskRows task = moe_task_rows(
           L, W, can_q8 && has_sc && (!fuse_act || moe_act_base(mact)) ? rc : 0, K,  // (whole experts: SiTU's GEMMs)
           (!W_up && can_q8 && has_sc && !ops->rounds_only)
               ? moe_mma_rows(L, pass_rows, rc, M, W.n_experts, mmq, *ops, K)
-              : 0,
-          &mma, &expert, &spread);
+              : 0);
       int mt = 0;
-      if ((rc > 1 || mma || (!can_q8 && first >= 0)) && has_sc) {
-        mt = max_work_tiles(M, W.n_experts, bm);
-        group_tasks(ec, M, W.n_experts, bm, sc, st, first, opts(L).moe_group_wide, spread);
-        grouped = rc == rows ? grouped_tiles(bm, spread) : 0;
+      if ((rc > 1 || task.mma || (!can_q8 && first >= 0)) && has_sc) {
+        mt = max_work_tiles(M, W.n_experts, task.rows);
+        group_tasks(ec, M, W.n_experts, task.rows, sc, st, first, opts(L).moe_group_wide, task.spread);
+        grouped = rc != rows ? 0 : task.spread ? kGroupedParts : task.rows;
       }
       // moe_situ=exact's sequence applies to SwiGLU and SiTU alone (moe_act_base): the others have no exact form.
-      ops->gu(xc, ldx, W, ec, rc, top_k, I, K, mact, fuse_act, oc, ld_out, sc, mt, mma,
-              moe_dp4a_cfg(opts(L), W.blk.dtype, rc, fuse_act) | (expert ? kMoeDp4aExpertTasks : 0), L, act_bf16,
+      ops->gu(xc, ldx, W, ec, rc, top_k, I, K, mact, fuse_act, oc, ld_out, sc, mt, task.mma,
+              moe_dp4a_cfg(opts(L), W.blk.dtype, rc, fuse_act), task.expert, L, act_bf16,
               moe_situ_exact(L, rows, W) && moe_act_base(mact), bank, W_up);
     }
     return grouped;
@@ -3744,19 +3738,17 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
       if (can_q8 && !q8_ready &&
           stage_inputs(dispatch.range.staged, ops->mins ? MoeStaged::q8_mins : MoeStaged::q8, rc, rows))
         stage_q8_dependent(ac, ld_act, K, M, *sc, ops->mins, L);
-      int mma = 0, spread = 0;
-      bool expert = false;
-      const int bm = moe_task_rows(
+      const MoeTaskRows task = moe_task_rows(
           L, W, can_q8 && has_sc ? rc : 0, K,
           can_q8 && has_sc && !ops->rounds_only ? moe_mma_rows(L, pass_rows, rc, M, W.n_experts, ops->mmq, *ops, K)
-                                                : 0,
-          &mma, &expert, &spread);
+                                                : 0);
       int mt = 0;
-      if ((rc > 1 || mma || (!can_q8 && first >= 0)) && has_sc) {
+      if ((rc > 1 || task.mma || (!can_q8 && first >= 0)) && has_sc) {
         // The gate|up GEMM's tiles serve where they are this kernel's (tiles_serve).
-        const bool serve = rc == rows && tiles_serve(grouped, bm, rc, expert);
-        mt = max_work_tiles(M, W.n_experts, bm);
-        if (!serve) group_tasks(ec, M, W.n_experts, bm, sc, st, first, opts(L).moe_group_wide, spread);
+        const bool serve = rc == rows && tiles_serve(grouped, task.rows, rc, task.expert);
+        mt = max_work_tiles(M, W.n_experts, task.rows);
+        if (!serve)
+          group_tasks(ec, M, W.n_experts, task.rows, sc, st, first, opts(L).moe_group_wide, task.spread);
       }
       // A deferred reduction reads every pair of the call's rows from down_buf: this chunk's at their own place.
       MoeScratch chunk_sc;
@@ -3768,9 +3760,8 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
         csc = &chunk_sc;
       }
       const bool wrote_buf =
-          ops->down(ac, ld_act, W, ec, ewc, rc, top_k, H, K, oc, ld_out, accumulate, csc, mt, mma,
-                    moe_dp4a_cfg(opts(L), W.blk.dtype, rc, false) | (expert ? kMoeDp4aExpertTasks : 0), L,
-                    dispatch.range, bias);
+          ops->down(ac, ld_act, W, ec, ewc, rc, top_k, H, K, oc, ld_out, accumulate, csc, mt, task.mma,
+                    moe_dp4a_cfg(opts(L), W.blk.dtype, rc, false), task.expert, L, dispatch.range, bias);
       if (wrote_buf && !dispatch.defer_reduce)
         launch_weighted_sum(sc->down_buf, ewc, rc, top_k, H, oc, ld_out, accumulate, L, packed_pdl(L), sc->down16,
                             ec, bias);

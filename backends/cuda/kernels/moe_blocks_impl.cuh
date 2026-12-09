@@ -2071,10 +2071,10 @@ struct MoeDp4aTile {
 };
 
 // The dp4a kernel in configuration `cfg` (moe.cu's moe_dp4a_cfg: the options', the rules' or the original tiles;
-// always one this build compiles for the type, op and row band, moe_dp4a_cfg_compiled).
+// always one this build compiles for the type, op and row band, moe_dp4a_cfg_compiled); `expert`: the whole experts'.
 template <class F, bool FUSE_ACT, bool IS_DOWN, bool MACT = false>
-void launch_dp4a_q8(int cfg, const Tables& T, const ExpertMat& W, int I_or_H, int K, const int* eidx, int rows,
-                    int top_k, MoeAct mact, float* out, int ld_out, const MoeScratch* sc, int max_tiles,
+void launch_dp4a_q8(int cfg, bool expert, const Tables& T, const ExpertMat& W, int I_or_H, int K, const int* eidx,
+                    int rows, int top_k, MoeAct mact, float* out, int ld_out, const MoeScratch* sc, int max_tiles,
                     const Launch& L, bf16* act_bf16, bool exact_situ = false, BankRange bank = {},
                     const ExpertMat* W_up = nullptr) {
   const int N_exp = IS_DOWN ? I_or_H : W.N;
@@ -2084,7 +2084,7 @@ void launch_dp4a_q8(int cfg, const Tables& T, const ExpertMat& W, int I_or_H, in
   const float* rs_up_d = W_up ? W_up->rs : nullptr;
   const int bank_first = bank.first >= 0 ? bank.first : 0;
   const int bank_count = bank.first >= 0 ? bank.count : 0;
-  if (cfg & kMoeDp4aExpertTasks) {  // moe.cu's moe_expert_tasks: two rows or more, their tasks whole experts
+  if (expert) {  // moe.cu's moe_expert_tasks: two rows or more, their tasks whole experts
     if constexpr (moe_expert_tasks_type(F::kDtype)) {
       if (rows < 2) throw std::logic_error("moe dp4a: whole-expert tasks of one row");
       // (the whole-expert kernel's fused activation is SiTU's of the two betas: moe.cu gives a GEMM that fuses one
@@ -2150,7 +2150,7 @@ void moe_blocks_own(bool own, const char* what, Run&& run) {
 template <class F>
 void moe_blocks_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                    MoeAct mact, bool fuse_act, float* out, int ld_out, const MoeScratch* sc, int max_tiles, int mma,
-                   int dp4a, const Launch& L, bf16* act_bf16, bool exact_situ, BankRange bank,
+                   int dp4a, bool expert, const Launch& L, bf16* act_bf16, bool exact_situ, BankRange bank,
                    const ExpertMat* W_up) {
   cudaStream_t st = L.st;
   const Tables T = block_tables();
@@ -2191,12 +2191,12 @@ void moe_blocks_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx,
         launch_mma_q8<F, false, false>(W, I, K, top_k, mact, out, ld_out, sc, max_tiles, mma, st);
     } else if (fuse_act) {
       moe_blocks_own<F>(own, "moe_gate_up", [&](auto o) {
-        launch_dp4a_q8<F, true, false, o.value>(dp4a, T, W, I, K, eidx, rows, top_k, mact, out, ld_out, sc, max_tiles,
-                                                L, act_bf16, exact_situ, bank, W_up);
+        launch_dp4a_q8<F, true, false, o.value>(dp4a, expert, T, W, I, K, eidx, rows, top_k, mact, out, ld_out, sc,
+                                                max_tiles, L, act_bf16, exact_situ, bank, W_up);
       });
     } else {
-      launch_dp4a_q8<F, false, false>(dp4a, T, W, I, K, eidx, rows, top_k, mact, out, ld_out, sc, max_tiles, L,
-                                      nullptr, false, bank, nullptr);
+      launch_dp4a_q8<F, false, false>(dp4a, expert, T, W, I, K, eidx, rows, top_k, mact, out, ld_out, sc, max_tiles,
+                                      L, nullptr, false, bank, nullptr);
     }
     return;
   }
@@ -2236,7 +2236,8 @@ void moe_blocks_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx,
 template <class F>
 bool moe_blocks_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows,
                      int top_k, int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc,
-                     int max_tiles, int mma, int dp4a, const Launch& L, BankRange bank, const float* bias) {
+                     int max_tiles, int mma, int dp4a, bool expert, const Launch& L, BankRange bank,
+                     const float* bias) {
   cudaStream_t st = L.st;
   const Tables T = block_tables();
   const bool has_q8 =
@@ -2266,7 +2267,7 @@ bool moe_blocks_down(const float* act, int ld_act, const ExpertMat& W, const int
     } else if (rows > 1 && mma) {
       launch_mma_q8<F, false, true>(W, H, K, top_k, MoeAct{}, sc->down_buf, H, sc, max_tiles, mma, st);
     } else {
-      launch_dp4a_q8<F, false, true>(dp4a, T, W, H, K, eidx, rows, top_k, MoeAct{}, sc->down_buf, H, sc,
+      launch_dp4a_q8<F, false, true>(dp4a, expert, T, W, H, K, eidx, rows, top_k, MoeAct{}, sc->down_buf, H, sc,
                                      max_tiles, L, nullptr, false, bank, nullptr);
     }
     return true;

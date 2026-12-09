@@ -109,8 +109,6 @@ constexpr int kMoeExpertRows = 32;
 // the compiler lays it out holds two blocks an SM and took 210.1 / 297.9 / 376.4 us a visit of 8 x 2 / 8 x 4 / 8 x 6
 // rows, held to three 200.3 / 284.8 / 351.9.
 constexpr int kMoeExpertFuseBlocks = 3, kMoeExpertBlocks = 4;
-// The bit of MoeBlockOps' `dp4a` that says the call's tasks are whole experts (above the configuration's index).
-constexpr int kMoeDp4aExpertTasks = 1 << 8;
 // A whole-expert task's MoeTask::nb: its pairs in the low byte.  An expert of more pairs than most of its call's can
 // take kMoeExpertParts task slots (moe.cu's group_tasks, `spread`): the slot's part j in bits 8 to 15, the parts m
 // less one in bits 16 to 23, and the slot takes the column blocks j, j + m, ... of the grid's (the m slots every
@@ -123,10 +121,10 @@ constexpr int kMoeDp4aExpertTasks = 1 << 8;
 constexpr int kMoeExpertParts = 2;
 constexpr int kMoeTaskPartShift = 8, kMoeTaskPartsShift = 16;
 
-// dp4a: the moe_dp4a configuration of the dp4a kernel, one compiled for the type (moe_dp4a_cfg_compiled), with
-// kMoeDp4aExpertTasks where the call's tasks are whole experts.  mma: the rows of a tensor-core task (moe.cu's
-// moe_mma_rows): 64 the prompt passes' kernel, 16 or 32 (the type's mma_rows) the kernels with the rounds' bits on
-// the tasks sc holds, 0 the dp4a kernels.
+// dp4a: the moe_dp4a configuration of the dp4a kernel, one compiled for the type (moe_dp4a_cfg_compiled).  expert:
+// the call's tasks are whole experts (moe.cu's moe_task_rows), which k_moe_blocks_q8_expert takes in the dp4a
+// tile's place.  mma: the rows of a tensor-core task (moe.cu's moe_mma_rows): 64 the prompt passes' kernel, 16 or 32
+// (the type's mma_rows) the kernels with the rounds' bits on the tasks sc holds, 0 the dp4a kernels.
 struct MoeBlockOps {
   bool mins;  // F::kFlatRun != 0 (requires q8_s half-group sums during staging)
   bool mmq;   // moe_mmq_type: the prompt kernel is compiled for the type
@@ -134,10 +132,11 @@ struct MoeBlockOps {
   // (moe_act_base: the others have no exact form).
   void (*gu)(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
              MoeAct mact, bool fuse_act, float* out, int ld_out, const MoeScratch* sc, int max_tiles, int mma,
-             int dp4a, const Launch& L, bf16* act_bf16, bool exact_situ, BankRange bank, const ExpertMat* W_up);
+             int dp4a, bool expert, const Launch& L, bf16* act_bf16, bool exact_situ, BankRange bank,
+             const ExpertMat* W_up);
   bool (*down)(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows, int top_k,
                int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc, int max_tiles, int mma,
-               int dp4a, const Launch& L, BankRange bank, const float* bias);
+               int dp4a, bool expert, const Launch& L, BankRange bank, const float* bias);
   // The hybrid cold experts' finish (hybrid.cu): only for the types the CPU computes with the GPU's bits.
   void (*hybrid_finish)(const HybridFinish& a, bool fuse_act, int pairs, cudaStream_t st);
   // Whole-expert hybrid down finish (hybrid.cu): coalesced copy when in time, dp4a down when late (NVFP4/Q8_0/Q4_K/IQ3_XXS).

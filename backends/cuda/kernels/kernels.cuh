@@ -3198,9 +3198,9 @@ bool moe_round_bf16_down(const ExpertMat& W, int rows, int top_k, int K, const M
 // span as the 4-byte words holding them, up to 19 bytes past the last row's last, so the storage holds 20 bytes past
 // the scales; and each chunk of sc's chunk_rows rows starts its scales on a 4-byte word (chunk_rows top_k I / 32 a
 // multiple of 4 where rows > chunk_rows: refused otherwise).
-// Returns what moe_down takes as `grouped` for the same eidx and rows: 0, or the grouping by expert it leaves in sc
-// for all `rows` at once, the rows a work tile holds in the low byte and, above it, the pairs from which a whole-expert
-// tile took its task slots in parts (moe_expert_tasks; 0: every tile one slot).
+// Returns the rows a work tile holds of the grouping by expert it leaves in sc for all `rows` at once (0: none; a code
+// of their own where whole-expert tiles took their task slots in parts, moe_expert_tasks), what moe_down takes as
+// `grouped` for the same eidx and rows.
 // SwiGLU directly into MoeScratch's contiguous 8-bit layout (sc.q8_a/q8_d/q8_s) for packed expert down projections
 // (I % 32 == 0, and I % 128 == 0 when mins is true; bit-identical to swiglu followed by moe_stage_q8).
 void swiglu_moe_q8(const float* gu, int ld_gu, int I, int rows, const MoeScratch& sc, bool mins, cudaStream_t st);
