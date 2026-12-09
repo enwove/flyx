@@ -51,6 +51,7 @@
 #include "core/os/os.h"
 #include "core/exec/plans.h"
 #include "core/plan/plans.h"
+#include "flyx/backend_abi.h"
 #include "nlohmann/json.hpp"
 #include "ops/dtype/ref.h"
 #include "tests/common/check.h"
@@ -2393,17 +2394,21 @@ void tier_mixes(const std::string& dir, const std::string& backend) {
   check(nan.find("not a positive finite number") != std::string::npos, "a NaN NAME.scale refused: " + nan);
 }
 
-// A prefill chunk of the backend's pass limit (flyx_device_info::max_prefill_rows) loads and one past it is refused at
-// load, the message naming the limit; a backend without a limit (0) has nothing to check.
+// A prefill chunk of the backend's pass limit -- the opened model's reported
+// flyx_backend_abilities::prefill_launch_rows, the widest pass-by-pass pass lower() takes -- loads and one past it is
+// refused at load, the message naming the limit; a backend reporting no finite limit (the cpu_ref fallback's
+// sentinel) has nothing to check.
 void prefill_chunk_range(const std::string& dir, const std::string& backend) {
-  EngineOptions probe;
-  probe.backend = backend;
-  std::string found, why;
-  flyx_device_info dev{};
-  if (!probe_device(probe, &found, &dev, &why)) return check(false, "probe the device: " + why);
-  const int cap = dev.max_prefill_rows;
-  if (cap <= 0) return;
   const std::string path = dir + "/tiny_gguf.gguf";
+  std::string why;
+  auto opened = engine(path, backend, {.prefill_chunk = 16, .max_ctx = 1024}, &why);
+  if (!opened) return check(false, "load tiny_gguf for its prefill launch limit: " + why);
+  flyx_backend_abilities abilities{};
+  if (flyx_backend_query_abilities(opened->api(), opened->bmodel(), &abilities) != 0)
+    return check(false, "query backend abilities for the prefill launch limit");
+  const int cap = abilities.prefill_launch_rows;
+  if (cap <= 0 || cap >= INT32_MAX - FLYX_MAX_ROWS) return;
+  opened.reset();
   const bool most = engine(path, backend, {.prefill_chunk = cap, .max_ctx = 1024}, &why) != nullptr;
   const std::string loaded = why;
   const bool past = !engine(path, backend, {.prefill_chunk = cap + 1, .max_ctx = 1024}, &why) &&
