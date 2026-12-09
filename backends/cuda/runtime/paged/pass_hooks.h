@@ -69,6 +69,7 @@ class PagedPassScope {
   VmmStats start_exec_vmm_{};
   VmmStats direct_vmm_{};
   size_t pass_peak_ws_bytes_ = 0;
+  size_t pass_peak_lent_bytes_ = 0;
   uint64_t direct_grows_ = 0;
 };
 

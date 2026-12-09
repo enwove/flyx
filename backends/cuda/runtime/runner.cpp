@@ -2218,7 +2218,8 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
     // staged layout the pass takes leases, so it cannot use those graphs.
     const auto* layers = s->m->offload ? s->m->offload->layers() : nullptr;
     const bool page_exact = audit || (layers && layers->has_movable_staging()) || s->has_page_exact(ps.strata, ps.rows);
-    const uint64_t ggen = s->m->offload ? s->m->offload->gather_gen() : 0;
+    const uint64_t ggen = (s->m->offload ? s->m->offload->gather_gen() : 0) ^
+                        s->m->opened_epoch.load(std::memory_order_relaxed);
     auto it = page_exact ? s->graph.end() : s->graph.find(key);
     // A rewind may shorten the safe prefix. As it grows, recapture at most once per kCopyPrefixSpan positions per
     // graph so a long generation also benefits (and its copy chunks hold what its rounds read: CopyPlan).  The old

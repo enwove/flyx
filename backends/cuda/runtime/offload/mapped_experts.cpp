@@ -155,6 +155,7 @@ void ExpertAddressSpace::init_prefill(flyx_bmodel* model, const std::array<size_
 }
 
 bool ExpertAddressSpace::hold_prefill(const MoeBlock& f, cudaStream_t stream) {
+  if (paged_released_) return false;
   release_prefill();
   const bool separate = f.mapped->separate;
   if (separate && !prefill_ring_.capacity(2)) return false;
@@ -1503,6 +1504,7 @@ int ExpertAddressSpace::cold_routes(int rows, double* out, int n_out) {
 }
 
 int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_residency_cost* out) {
+  if (paged_released_) return 2;
   const auto started = std::chrono::steady_clock::now();
   std::unique_lock pages(pages_mu_);
   std::lock_guard lock(mutex_);
@@ -1743,7 +1745,7 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
 }
 
 bool ExpertAddressSpace::allows_exact_moves() const {
-  return movable_ && !failed_;
+  return !paged_released_ && movable_ && !failed_;
 }
 
 int ExpertAddressSpace::expert_move_room(flyx_expert_move_room* out) const {
@@ -2134,6 +2136,7 @@ void ExpertAddressSpace::fit_prompt_mixture(cudaStream_t stream) {
 }
 
 void ExpertAddressSpace::finish_prompt(cudaStream_t stream, int decode_limit, int context_room) {
+  if (paged_released_) return;
   std::unique_lock pages(pages_mu_);
   std::lock_guard lock(mutex_);
   // One session, or one request among resident sessions: a server keeps a session for each conversation it has
@@ -2162,6 +2165,7 @@ void ExpertAddressSpace::finish_prompt(cudaStream_t stream, int decode_limit, in
 }
 
 void ExpertAddressSpace::start_rounds(cudaStream_t stream) {
+  if (paged_released_) return;
   if (deferred_host_maps_.load(std::memory_order_acquire)) {
     auto pages = reading();
     std::lock_guard lock(mutex_);
@@ -2226,6 +2230,11 @@ void ExpertAddressSpace::read_in_place(const MappedExpertPair& pair) {
 }
 
 void ExpertAddressSpace::open() {
+  if (paged_released_) {
+    std::lock_guard lock(mutex_);
+    ++sessions_;
+    return;
+  }
   wait_for_adapt();
   std::unique_lock pages(pages_mu_);
   std::lock_guard lock(mutex_);
@@ -2246,6 +2255,11 @@ void ExpertAddressSpace::open() {
 }
 
 void ExpertAddressSpace::close(const flyx_seq* seq) noexcept {
+  if (paged_released_) {
+    std::lock_guard lock(mutex_);
+    if (sessions_ > 0) --sessions_;
+    return;
+  }
   wait_for_adapt();
   std::unique_lock pages(pages_mu_);
   std::lock_guard lock(mutex_);
@@ -2292,6 +2306,7 @@ void ExpertAddressSpace::wait_for_adapt(bool report_move) {
 }
 
 bool ExpertAddressSpace::request_boundary(int begin, cudaStream_t stream) {
+  if (paged_released_) return true;
   if (!scratch_) return begin != 2;
   if (begin != 2) wait_for_adapt();
   if (begin == 2) {
@@ -3592,10 +3607,170 @@ HybridTake ExpertAddressSpace::calibrate_take(flyx_bmodel* model, const MappedEx
 }
 
 void ExpertAddressSpace::report(FILE* out) const {
+  if (paged_released_) return;
   if (verbose_ && slots_)
     std::fprintf(out, "flyx-cuda: decode expert cache hit rate %.2f%% (%llu/%llu routed slots)\n",
                  100. * hits_ / slots_, static_cast<unsigned long long>(hits_),
                  static_cast<unsigned long long>(slots_));
+}
+
+ExpertAddressSpace::PagedGroupLayout ExpertAddressSpace::describe_paged_group(const MappedExpertPair& pair,
+                                                                              int group_experts) const {
+  if (pair.separate) throw std::logic_error("paged expert_group: separate gate and up matrices are not supported yet");
+  if (group_experts <= 0) throw std::invalid_argument("paged expert_group: invalid group_experts");
+  PagedGroupLayout lo;
+  lo.gu_template = pair.gate.mat;
+  lo.dn_template = pair.down.mat;
+  lo.gu_template.n_experts = group_experts;
+  lo.dn_template.n_experts = group_experts;
+  if (lo.gu_template.blk.data) lo.gu_template.blk.rows = group_experts * lo.gu_template.N;
+  if (lo.dn_template.blk.data) lo.dn_template.blk.rows = group_experts * lo.dn_template.N;
+
+  const size_t n_exp = size_t(pair.gate.mat.n_experts);
+  lo.gu_data_stride = pair.gate.payload / n_exp;
+  lo.gu_scales_stride = pair.gate.scales / n_exp;
+  lo.dn_data_stride = pair.down.payload / n_exp;
+  lo.dn_scales_stride = pair.down.scales / n_exp;
+  lo.has_rs = (pair.gate.mat.rs != nullptr || pair.down.mat.rs != nullptr);
+  lo.gather_r1 = pair.gather_for(1);
+  lo.gather_multi = pair.gather_for(2);
+
+  // Pack in exact manifest byte layout: gu.data, gu.scales, dn.data, dn.scales, [gu.rs, dn.rs].
+  size_t off = 0;
+  lo.gu_data_off = off;
+  off = size_add(off, size_mul(size_t(group_experts), lo.gu_data_stride));
+  lo.gu_scales_off = off;
+  off = size_add(off, size_mul(size_t(group_experts), lo.gu_scales_stride));
+  lo.dn_data_off = off;
+  off = size_add(off, size_mul(size_t(group_experts), lo.dn_data_stride));
+  lo.dn_scales_off = off;
+  off = size_add(off, size_mul(size_t(group_experts), lo.dn_scales_stride));
+  if (lo.has_rs) {
+    lo.gu_rs_off = off;
+    if (pair.gate.mat.rs) off = size_add(off, size_t(group_experts) * sizeof(float));
+    lo.dn_rs_off = off;
+    if (pair.down.mat.rs) off = size_add(off, size_t(group_experts) * sizeof(float));
+  }
+  lo.group_bytes = off;
+  return lo;
+}
+
+void ExpertAddressSpace::copy_group_to_host(const MappedExpertPair& pair, const PagedGroupLayout& lo, int first_expert,
+                                            int count, uint8_t* dst, size_t dst_bytes, cudaStream_t stream) const {
+  if (lo.group_bytes > dst_bytes)
+    throw std::out_of_range("ExpertAddressSpace::copy_group_to_host: destination buffer too small");
+  auto copy_ptr = [&](int weight, const void* base_ptr, size_t stride, size_t dst_off) {
+    if (!base_ptr || !stride) return;
+    const size_t src_off = size_mul(size_t(first_expert), stride);
+    const size_t len = size_mul(size_t(count), stride);
+    for (const auto& pl : planes_) {
+      if (pl.weight == weight && pl.data == base_ptr) {
+        if (pl.paged) {
+          pl.paged->copy_range_to(src_off, dst + dst_off, len, stream);
+          return;
+        }
+        CK(cudaMemcpyAsync(dst + dst_off, pl.data + src_off, len, cudaMemcpyDefault, stream));
+        return;
+      }
+    }
+    CK(cudaMemcpyAsync(dst + dst_off, static_cast<const uint8_t*>(base_ptr) + src_off, len, cudaMemcpyDefault, stream));
+  };
+  const ExpertMat& gu = pair.gate.mat;
+  const ExpertMat& dn = pair.down.mat;
+  const void* gu_data = gu.w ? static_cast<const void*>(gu.w) : (gu.q ? static_cast<const void*>(gu.q) : static_cast<const void*>(gu.blk.data));
+  const void* gu_scales = gu.s ? static_cast<const void*>(gu.s) : static_cast<const void*>(gu.blk.scales);
+  const void* dn_data = dn.w ? static_cast<const void*>(dn.w) : (dn.q ? static_cast<const void*>(dn.q) : static_cast<const void*>(dn.blk.data));
+  const void* dn_scales = dn.s ? static_cast<const void*>(dn.s) : static_cast<const void*>(dn.blk.scales);
+  copy_ptr(pair.weights.first, gu_data, lo.gu_data_stride, lo.gu_data_off);
+  copy_ptr(pair.weights.first, gu_scales, lo.gu_scales_stride, lo.gu_scales_off);
+  copy_ptr(pair.weights.second, dn_data, lo.dn_data_stride, lo.dn_data_off);
+  copy_ptr(pair.weights.second, dn_scales, lo.dn_scales_stride, lo.dn_scales_off);
+  if (lo.has_rs) {
+    if (gu.rs) copy_ptr(pair.weights.first, gu.rs, sizeof(float), lo.gu_rs_off);
+    if (dn.rs) copy_ptr(pair.weights.second, dn.rs, sizeof(float), lo.dn_rs_off);
+  }
+}
+
+void ExpertAddressSpace::release_prefill_ring(flyx_bmodel* model) {
+  std::unique_lock pages(pages_mu_);
+  std::lock_guard lock(mutex_);
+  paged_released_ = true;
+  release_prefill();
+  if (prefill_ring_.stream()) CK(cudaStreamSynchronize(prefill_ring_.stream()));
+  for (auto& pair : pairs_) {
+    pair.stage_min_rows = INT_MAX;
+    auto clear_plane = [](MappedExpertPair::PromptPlane& p) {
+      p.view.release();
+      p.slot = nullptr;
+      p.first = p.bytes = 0;
+      p.hot = nullptr;
+      p.source = nullptr;
+      p.paged = nullptr;
+      p.dest = nullptr;
+    };
+    for (auto& p : pair.gate.planes) clear_plane(p);
+    for (auto& p : pair.up.planes) clear_plane(p);
+    for (auto& p : pair.down.planes) clear_plane(p);
+  }
+  for (size_t i = 0; i < prefill_backing_.size(); ++i) {
+    if (prefill_backing_[i].va) {
+      const size_t b = prefill_backing_[i].mapped;
+      prefill_backing_[i].release();
+      model->bytes = model->bytes >= b ? model->bytes - b : 0;
+    }
+  }
+}
+
+void ExpertAddressSpace::release_resident_host_caches(flyx_bmodel* model) {
+  std::unique_lock pages(pages_mu_);
+  std::lock_guard lock(mutex_);
+  size_t total_freed = 0;
+  for (auto& pl : planes_) {
+    if (pl.paged) total_freed += pl.paged->release_resident_host_caches();
+  }
+  if (total_freed > 0) {
+    model->host_bytes = model->host_bytes >= total_freed ? model->host_bytes - total_freed : 0;
+    const size_t prev = model->pinned_bytes.load(std::memory_order_relaxed);
+    model->pinned_bytes.store(prev >= total_freed ? prev - total_freed : 0, std::memory_order_relaxed);
+  }
+}
+
+void ExpertAddressSpace::release_layer_planes(flyx_bmodel* model, const MappedExpertPair& pair) {
+  std::unique_lock pages(pages_mu_);
+  std::lock_guard lock(mutex_);
+  paged_released_ = true;
+  for (auto& pl : planes_) {
+    if (!holds(pair.weights, pl.weight)) continue;
+    pl.views.clear();
+    if (pl.paged) {
+      size_t dev_b = 0;
+      for (const auto& ch : pl.paged->chunks())
+        if (ch.resident()) dev_b += ch.bytes;
+      const size_t pin_b = pl.paged->pinned_bytes();
+      pl.paged->clear();
+      pl.paged.reset();
+      model->bytes = model->bytes >= dev_b ? model->bytes - dev_b : 0;
+      model->host_bytes = model->host_bytes >= pin_b ? model->host_bytes - pin_b : 0;
+      const size_t prev = model->pinned_bytes.load(std::memory_order_relaxed);
+      model->pinned_bytes.store(prev >= pin_b ? prev - pin_b : 0, std::memory_order_relaxed);
+    } else if (pl.memory.va) {
+      const size_t dev_b = size_t(std::count(pl.hot.begin(), pl.hot.end(), uint8_t(1))) * granule_;
+      const size_t total_b = pl.hot.size() * granule_;
+      const size_t pin_b = total_b >= dev_b ? total_b - dev_b : 0;
+      pl.memory.release();
+      model->bytes = model->bytes >= dev_b ? model->bytes - dev_b : 0;
+      model->host_bytes = model->host_bytes >= pin_b ? model->host_bytes - pin_b : 0;
+      const size_t prev = model->pinned_bytes.load(std::memory_order_relaxed);
+      model->pinned_bytes.store(prev >= pin_b ? prev - pin_b : 0, std::memory_order_relaxed);
+    } else if (pl.data) {
+      if (auto it = model->allocs.find(pl.data); it != model->allocs.end()) {
+        model->release(it->first, it->second);
+      }
+    }
+    pl.data = nullptr;
+    pl.hot.clear();
+    pl.lent_pages.clear();
+  }
 }
 
 } // namespace flyx::cuda

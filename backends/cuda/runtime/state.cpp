@@ -2396,6 +2396,10 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
     const int rc = fail_exception(e, "seq_new: ");
     return rc == -1 && dynamic_cast<const OutOfHostMemory*>(&e) ? FLYX_ERR_HOST_OOM : rc;
   }
+  {
+    std::lock_guard<std::mutex> slock(m->active_seqs_mu);
+    m->active_seqs.push_back(s.get());
+  }
   *out = s.release();
   return 0;
 }
@@ -4026,6 +4030,11 @@ void seq_free(flyx_seq* s) {
         }
       it = uses ? B.hits.erase(it) : std::next(it);
     }
+  }
+  if (s && s->m) {
+    std::lock_guard<std::mutex> slock(s->m->active_seqs_mu);
+    auto& v = s->m->active_seqs;
+    v.erase(std::remove(v.begin(), v.end(), s), v.end());
   }
   auto* m = s && !s->capture_only ? s->m : nullptr;
   if (m && m->offload) m->offload->on_session_close(m, s);

@@ -2112,6 +2112,67 @@ void test_decode_plan_streamed_refused() {
   EXPECT(rt.stream_arena_mapped_bytes() == 0);
 }
 
+// Case B2 + M5: expert_first/expert_count round-trip at group size 1 (per-expert objects), and disjoint resident
+// pin transitions retire dropped pins before acquiring new ones so pool_peak_lent never spikes to old + new.
+void test_expert_range_and_disjoint_pin_peak() {
+  PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
+  const size_t g = rt.device_pool().granule();
+
+  flyx::interfaces::ResourceManifest m;
+  for (uint32_t e = 0; e < 8; ++e) {
+    flyx::interfaces::ResourceObject o;
+    o.name = "L0 expert " + std::to_string(e);
+    o.kind = flyx::interfaces::ObjectKind::expert_group;
+    o.owner = {flyx::interfaces::OwnerKind::layer, 0};
+    o.bytes = g;
+    o.part = int(e);
+    o.expert_first = e;
+    o.expert_count = 1;
+    m.add_object(std::move(o));
+  }
+  flyx::interfaces::ResourceStep st;
+  st.kind = flyx::interfaces::StepKind::layer;
+  st.visit = 0;
+  st.physical_layer = 0;
+  st.rows = 1;
+  for (int e = 0; e < 8; ++e) st.uses.push_back({e, 0, g, flyx::interfaces::Access::read, 0, 0, 0, 0});
+  m.steps.push_back(std::move(st));
+  m.visits = 1;
+
+  flyx::interfaces::ManifestRequest req;
+  req.phase = flyx::interfaces::ManifestPhase::decode;
+  req.rows = 1;
+
+  // Plan A: experts 0..3 resident (4 granules); experts 4..7 host_read.
+  flyx::plan::WalkPlan wp_a = flyx::plan::floor_plan(m);
+  for (int e = 0; e < 4; ++e) wp_a.keep[size_t(e)] = flyx::plan::Keep::resident;
+  for (int e = 4; e < 8; ++e) wp_a.keep[size_t(e)] = flyx::plan::Keep::host_read;
+  const auto wr_a = flyx::plan::walk(m, wp_a);
+  EXPECT(wr_a.valid);
+  const auto flat_a = flyx::plan::flatten_resource_plan(m, wr_a, req, 0, nullptr, &wp_a);
+  rt.load_plan(flat_a.c_plan());
+  EXPECT(rt.objects().total_mapped_device_bytes() == 4 * g);
+  EXPECT(rt.device_pool().peak_lent_bytes() == 4 * g);
+  for (uint32_t e = 0; e < 8; ++e) {
+    const int tid = rt.find_object_by_key(m.objects[e].key);
+    EXPECT(tid >= 0);
+    EXPECT(rt.objects().get(tid).expert_first == e);
+    EXPECT(rt.objects().get(tid).expert_count == 1u);
+  }
+
+  // Plan B: disjoint resident set — experts 4..7 resident (4 granules), experts 0..3 host_read.
+  // Dropped pins (0..3) must be retired before acquiring 4..7 so peak_lent stays 4 * g, never 8 * g.
+  flyx::plan::WalkPlan wp_b = flyx::plan::floor_plan(m);
+  for (int e = 0; e < 4; ++e) wp_b.keep[size_t(e)] = flyx::plan::Keep::host_read;
+  for (int e = 4; e < 8; ++e) wp_b.keep[size_t(e)] = flyx::plan::Keep::resident;
+  const auto wr_b = flyx::plan::walk(m, wp_b);
+  EXPECT(wr_b.valid);
+  const auto flat_b = flyx::plan::flatten_resource_plan(m, wr_b, req, 0, nullptr, &wp_b);
+  rt.load_plan(flat_b.c_plan());
+  EXPECT(rt.objects().total_mapped_device_bytes() == 4 * g);
+  EXPECT(rt.device_pool().peak_lent_bytes() == 4 * g);
+}
+
 }  // namespace
 
 int main() {
@@ -2149,6 +2210,7 @@ int main() {
   test_stream_arena_coalesced_expert_copies();
   test_stream_arena_looped_offset_reuse_and_wb_hazard();
   test_decode_plan_streamed_refused();
+  test_expert_range_and_disjoint_pin_peak();
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);
     return 1;

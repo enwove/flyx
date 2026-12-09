@@ -303,6 +303,8 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
       d.owner_kind = fo.owner_kind;
       d.owner_index = fo.owner_index;
       d.part = fo.part;
+      d.expert_first = fo.expert_first;
+      d.expert_count = fo.expert_count;
       d.key = key;
       d.slices = std::max<int>(fo.slices, 1);
       d.persistent = fo.persistent != 0;
@@ -464,10 +466,16 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
   size_t peak_dev_bytes = 0;
   size_t host_prewarm_bytes = 0;
   if (simulate_pools) {
+    // Decode (phase 1) forbids streamed objects and needs the full VRAM budget for decode-resident weights and KV,
+    // so publishing a decode plan retires the prefill streaming arena before acquiring decode pins (matching the
+    // decode walk's stream_arena_bytes == 0). Prefill publishes (phase 0) keep the arena mapped and grow-only.
+    const bool release_arena_for_decode = (plan->phase == 1u && needed_arena_bytes == 0);
     const size_t arena_mapped_target =
-        needed_arena_bytes > 0
-            ? std::max(table_.stream_arena_mapped_bytes(), vmm::round_up(needed_arena_bytes, gran))
-            : table_.stream_arena_mapped_bytes();
+        release_arena_for_decode
+            ? 0
+            : (needed_arena_bytes > 0
+                   ? std::max(table_.stream_arena_mapped_bytes(), vmm::round_up(needed_arena_bytes, gran))
+                   : table_.stream_arena_mapped_bytes());
     size_t cur_dev_bytes = 0;
     int peak_step = 0;
     std::unordered_map<int, std::vector<uint32_t>> sim_refs;
@@ -569,16 +577,18 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
     }
   }
 
-  // Phase 4b (before commit): reserve/map the streaming arena (grow-only at publish) and acquire/grow the new
-  // resident pins so any failure leaves the previous plan live (M-7).
+  // Phase 4b (before commit): reserve/grow the streaming arena and transition resident pins without transient
+  // old-union-new VRAM spikes (M5) while preserving atomic rollback on failure (M-7).
+  // 1. Pre-validate every object that will need a new or grown interval acquire (e.g. reject whole_prefix mode
+  //    conflicts before mutating any existing hold).
+  // 2. Retire dropped pins and shrink deltas FIRST (and on decode publish, retire the prefill streaming arena) so
+  //    their 1-granule handles return to dev_pool_'s free list and are immediately reused by the streaming arena or
+  //    new resident pins (eliminating the decode-union-prefill peak spike).
+  // 3. Map/grow the streaming arena (grow-only across prefill publishes; never unmapped during a pass) and acquire
+  //    new pins and grow deltas; on failure, roll back everything from dev_pool_'s still-cached free list.
   if (plan->phase == 2u && plan->stream_arena_bytes > 0 && table_.stream_arena_mapped_bytes() == 0) {
     table_.reserve_stream_arena_va(size_t(plan->stream_arena_bytes));
   }
-  const size_t prev_arena_mapped = table_.stream_arena_mapped_bytes();
-  if (simulate_pools && needed_arena_bytes > 0) {
-    table_.ensure_stream_arena(needed_arena_bytes, &load_vmm_stats_);
-  }
-
   struct PendingShrink {
     int object = -1;
     size_t offset = 0;
@@ -586,55 +596,76 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
     StepPiece old_piece;
   };
   std::vector<StepPiece> planned_resident_holds;
-  std::vector<StepPiece> retire_resident_after;
-  std::vector<PendingShrink> shrink_resident_after;
   if (!keep_resident_holds) {
     auto granule_end = [&](size_t bytes) { return vmm::round_up(bytes, gran); };
-    std::vector<StepPiece> rollback_acquired;
+    std::vector<StepPiece> to_acquire;
+    std::vector<StepPiece> to_retire;
+    std::vector<PendingShrink> to_shrink;
     std::vector<char> old_used(resident_holds_.size(), 0);
-    try {
-      for (const auto& piece : next_resident) {
-        int old_idx = -1;
-        for (size_t i = 0; i < resident_holds_.size(); ++i) {
-          if (!old_used[i] && resident_holds_[i].object == piece.object) {
-            old_idx = int(i);
-            break;
-          }
-        }
-        if (old_idx < 0) {
-          table_.acquire_device_range(piece.object, piece.offset, piece.bytes, &load_vmm_stats_);
-          rollback_acquired.push_back(piece);
-          planned_resident_holds.push_back(piece);
-          continue;
-        }
-        old_used[size_t(old_idx)] = 1;
-        const StepPiece old_piece = resident_holds_[size_t(old_idx)];
-        planned_resident_holds.push_back(piece);
-        if (old_piece.offset != 0) {
-          retire_resident_after.push_back(old_piece);
-          table_.acquire_device_range(piece.object, piece.offset, piece.bytes, &load_vmm_stats_);
-          rollback_acquired.push_back(piece);
-        } else if (piece.bytes > old_piece.bytes) {
-          const size_t d0 = granule_end(old_piece.bytes);
-          const size_t d1 = granule_end(piece.bytes);
-          if (d1 > d0) {
-            const StepPiece delta{piece.object, 0, d1 - d0, d0};
-            table_.acquire_device_range(delta.object, delta.offset, delta.bytes, &load_vmm_stats_);
-            rollback_acquired.push_back(delta);
-          }
-        } else if (piece.bytes < old_piece.bytes) {
-          const size_t d0 = granule_end(piece.bytes);
-          const size_t d1 = granule_end(old_piece.bytes);
-          if (d1 > d0) shrink_resident_after.push_back({piece.object, d0, d1 - d0, old_piece});
+    for (const auto& piece : next_resident) {
+      int old_idx = -1;
+      for (size_t i = 0; i < resident_holds_.size(); ++i) {
+        if (!old_used[i] && resident_holds_[i].object == piece.object) {
+          old_idx = int(i);
+          break;
         }
       }
-      for (size_t i = 0; i < resident_holds_.size(); ++i) {
-        if (old_used[i]) continue;
-        if (!is_active(resident_holds_[i].object)) {
-          planned_resident_holds.push_back(resident_holds_[i]);  // unmigrated class: leave its pin alone (M-8)
-        } else {
-          retire_resident_after.push_back(resident_holds_[i]);
+      if (old_idx < 0) {
+        if (table_.get(piece.object).map_mode == DeviceMapMode::whole_prefix) {
+          throw std::logic_error("paged PagedRuntime::load_plan: cannot pin object '" + table_.get(piece.object).name +
+                                 "' while mapped in whole_prefix mode");
         }
+        to_acquire.push_back(piece);
+        planned_resident_holds.push_back(piece);
+        continue;
+      }
+      old_used[size_t(old_idx)] = 1;
+      const StepPiece old_piece = resident_holds_[size_t(old_idx)];
+      planned_resident_holds.push_back(piece);
+      if (old_piece.offset != 0) {
+        to_retire.push_back(old_piece);
+        to_acquire.push_back(piece);
+      } else if (piece.bytes > old_piece.bytes) {
+        const size_t d0 = granule_end(old_piece.bytes);
+        const size_t d1 = granule_end(piece.bytes);
+        if (d1 > d0) to_acquire.push_back({piece.object, 0, d1 - d0, d0});
+      } else if (piece.bytes < old_piece.bytes) {
+        const size_t d0 = granule_end(piece.bytes);
+        const size_t d1 = granule_end(old_piece.bytes);
+        if (d1 > d0) to_shrink.push_back({piece.object, d0, d1 - d0, old_piece});
+      }
+    }
+    for (size_t i = 0; i < resident_holds_.size(); ++i) {
+      if (old_used[i]) continue;
+      if (!is_active(resident_holds_[i].object)) {
+        planned_resident_holds.push_back(resident_holds_[i]);  // unmigrated class: leave its pin alone (M-8)
+      } else {
+        to_retire.push_back(resident_holds_[i]);
+      }
+    }
+
+    const size_t prev_arena_mapped = table_.stream_arena_mapped_bytes();
+    std::vector<StepPiece> retired_before;
+    std::vector<PendingShrink> shrunk_before;
+    std::vector<StepPiece> rollback_acquired;
+    try {
+      for (const auto& old : to_retire) {
+        table_.release_device_range(old.object, old.offset, old.bytes, &load_vmm_stats_);
+        retired_before.push_back(old);
+      }
+      for (const auto& shrink : to_shrink) {
+        table_.release_device_range(shrink.object, shrink.offset, shrink.bytes, &load_vmm_stats_);
+        shrunk_before.push_back(shrink);
+      }
+      if (plan->phase == 1u && needed_arena_bytes == 0 && prev_arena_mapped > 0) {
+        // Release the prefill streaming arena at decode publish so decode-resident weights reuse its handles.
+        table_.unmap_stream_arena_tail(0);
+      } else if (simulate_pools && needed_arena_bytes > 0) {
+        table_.ensure_stream_arena(needed_arena_bytes, &load_vmm_stats_);
+      }
+      for (const auto& acq : to_acquire) {
+        table_.acquire_device_range(acq.object, acq.offset, acq.bytes, &load_vmm_stats_);
+        rollback_acquired.push_back(acq);
       }
     } catch (...) {
       for (auto it = rollback_acquired.rbegin(); it != rollback_acquired.rend(); ++it) {
@@ -643,7 +674,26 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
         } catch (...) {
         }
       }
-      table_.unmap_stream_arena_tail(prev_arena_mapped);
+      try {
+        if (table_.stream_arena_mapped_bytes() > prev_arena_mapped) {
+          table_.unmap_stream_arena_tail(prev_arena_mapped);
+        } else if (table_.stream_arena_mapped_bytes() < prev_arena_mapped) {
+          table_.ensure_stream_arena(prev_arena_mapped, nullptr);
+        }
+      } catch (...) {
+      }
+      for (auto it = shrunk_before.rbegin(); it != shrunk_before.rend(); ++it) {
+        try {
+          table_.acquire_device_range(it->object, it->offset, it->bytes, nullptr);
+        } catch (...) {
+        }
+      }
+      for (auto it = retired_before.rbegin(); it != retired_before.rend(); ++it) {
+        try {
+          table_.acquire_device_range(it->object, it->offset, it->bytes, nullptr);
+        } catch (...) {
+        }
+      }
       throw;
     }
   }
@@ -659,31 +709,16 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
   has_plan_ = true;
   if (!keep_resident_holds) resident_holds_ = planned_resident_holds;
 
-  // Phase 4c (after commit): retire dropped pins and shrink deltas deferred from phase 4b. A failed retirement
-  // keeps the old hold recorded so the next load retries it. Phase 2 (load VA reservation) skips all of this.
-  if (!keep_resident_holds) {
-    for (const auto& old : retire_resident_after) {
-      try {
-        table_.release_device_range(old.object, old.offset, old.bytes, nullptr);
-      } catch (...) {
-        resident_holds_.push_back(old);  // still pinned; retry the retirement on the next load
-      }
-    }
-    for (const auto& shrink : shrink_resident_after) {
-      try {
-        table_.release_device_range(shrink.object, shrink.offset, shrink.bytes, nullptr);
-      } catch (...) {
-        for (auto& held : resident_holds_) {
-          if (held.object == shrink.object) held = shrink.old_piece;  // retry the shrink on the next load
-        }
-      }
-    }
-  }
-
   // Prewarm to the simulated peaks (phase 4a already refused any peak over a pool cap, so this never silently
-  // under-caps). Serving then makes zero cuMemCreate calls for the active classes.
+  // under-caps), and release any excess idle handles left over from a larger previous plan (e.g. decode -> prefill)
+  // so unmigrated allocations (such as Class 5 carried row buffers) see the freed VRAM immediately.
   if (simulate_pools) {
-    if (peak_dev_bytes > dev_pool_.created_bytes()) dev_pool_.prewarm(peak_dev_bytes);
+    if (peak_dev_bytes > dev_pool_.created_bytes()) {
+      dev_pool_.prewarm(peak_dev_bytes);
+    } else if (dev_pool_.created_bytes() > peak_dev_bytes) {
+      const size_t lent = dev_pool_.lent_bytes();
+      dev_pool_.trim(peak_dev_bytes > lent ? (peak_dev_bytes - lent) : 0);
+    }
     if (host_prewarm_bytes > host_pool_.created_bytes()) host_pool_.prewarm(host_prewarm_bytes);
   }
 }

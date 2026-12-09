@@ -13,6 +13,7 @@
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/expert_groups.h"
 #include "backends/cuda/kernels/kernels.cuh"
 #include "backends/cuda/kernels/moe_act.cuh"
 
@@ -33,6 +34,11 @@ struct Smem {
   uint8_t sb[kStages][kBN][kKB / 8];
   int pid[kRows];
   int row[kRows];  // the planes' row of each (-1: none)
+  // CTA-uniform grouped-expert lookup (populated by tid == 0 only when GROUPED == true).
+  const uint8_t* g_q;
+  const uint8_t* g_s;
+  const float* g_rs;
+  int g_e;
 };
 
 // The 16-byte chunk c of tile row r at chunk c ^ ((r >> 1) & 3): the 8 rows an ldmatrix phase reads hit 8 bank groups.
@@ -132,13 +138,13 @@ __global__ void __launch_bounds__(128) k_moe_quant_a4(const float* x, int ldx, i
 // pair).  K % 128 == 0.
 // OUT16 (down, option moe_pairs_f16): the pairs in binary16 at out (MoeScratch::down16), each rounded once.  MACT: the
 // fused activation mact's (moe_act_of: gpt-oss's or GELU's), mact at the end where the other instances read none.
-template <int TERMS, bool PAIRED, bool OUT16 = false, bool MACT = false>
+template <int TERMS, bool PAIRED, bool OUT16 = false, bool MACT = false, bool GROUPED = false>
 __global__ void __launch_bounds__(kThreads, 1)
     k_moe_w4a4_tiles(const uint8_t* Aq, const uint8_t* As, const float* Ar, int a_rows,
                      const uint8_t* __restrict__ Q, const uint8_t* __restrict__ S, const float* __restrict__ RS,
                      int N_exp, int I_or_H, int K, const MoeTask* tasks, const int* n_tasks, const int* pairs,
                      int pairs_a_row, float situ_beta, float situ_linear_beta, float* __restrict__ out, int ld_out,
-                     int fuse, MoeAct mact) {
+                     int fuse, MoeAct mact, ExpertGroupTable gt = {}) {
   static_assert(!MACT || (PAIRED && !OUT16));
   pdl_trigger();
   pdl_wait();  // the planes, the experts and the tasks: the kernels before
@@ -154,7 +160,26 @@ __global__ void __launch_bounds__(kThreads, 1)
     sm.pid[tid] = pid;
     sm.row[tid] = pid < 0 ? -1 : pid / pairs_a_row;
   }
+  if constexpr (GROUPED) {
+    if (tid == 0) {
+      const int grp = e / gt.group_experts;
+      const int local_e = e - grp * gt.group_experts;
+      const uint8_t* base = gt.group_base[grp];
+      sm.g_q = base + gt.data_off;
+      sm.g_s = base + gt.scales_off;
+      sm.g_rs = gt.has_rs ? reinterpret_cast<const float*>(base + gt.rs_off) : nullptr;
+      sm.g_e = local_e;
+    }
+  }
   __syncthreads();
+
+  int we = e;
+  if constexpr (GROUPED) {
+    Q = sm.g_q;
+    S = sm.g_s;
+    RS = sm.g_rs;
+    we = sm.g_e;
+  }
 
   const int N_work = PAIRED ? I_or_H : N_exp;
   const int n0 = int(blockIdx.x) * (PAIRED ? kBN / 2 : kBN);      // the block's first output column
@@ -170,7 +195,7 @@ __global__ void __launch_bounds__(kThreads, 1)
     const int oc = n0 + (PAIRED ? (br & (kBN / 2 - 1)) : br);
     const int col = PAIRED && br >= kBN / 2 ? I_or_H + oc : oc;
     *ok = oc < N_work && col < N_exp;
-    return size_t(e) * N_exp + min(col, N_exp - 1);
+    return size_t(we) * N_exp + min(col, N_exp - 1);
   };
   auto load_stage = [&](int st, int kt) {
     for (int idx = tid; idx < TERMS * kRows * 4; idx += kThreads) {  // A codes: rows x 4 chunks a term
@@ -252,7 +277,7 @@ __global__ void __launch_bounds__(kThreads, 1)
   }
   cp_async_wait<0>();
   if (!live) return;
-  const float rs = RS ? RS[e] : 1.f;
+  const float rs = RS ? RS[we] : 1.f;
 #pragma unroll
   for (int mi = 0; mi < 4; ++mi) {
     if (mi >= slices) break;
@@ -418,12 +443,12 @@ __global__ void __launch_bounds__(THREADS)
   }
 }
 
-template <int TERMS, bool PAIRED, bool OUT16 = false, bool MACT = false>
+template <int TERMS, bool PAIRED, bool OUT16 = false, bool MACT = false, bool GROUPED = false>
 bool prepare_one() {
   cudaFuncAttributes a{};
-  const bool image = cudaFuncGetAttributes(&a, k_moe_w4a4_tiles<TERMS, PAIRED, OUT16, MACT>) == cudaSuccess;
+  const bool image = cudaFuncGetAttributes(&a, k_moe_w4a4_tiles<TERMS, PAIRED, OUT16, MACT, GROUPED>) == cudaSuccess;
   cudaGetLastError();
-  return image && cudaFuncSetAttribute(k_moe_w4a4_tiles<TERMS, PAIRED, OUT16, MACT>,
+  return image && cudaFuncSetAttribute(k_moe_w4a4_tiles<TERMS, PAIRED, OUT16, MACT, GROUPED>,
                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
                                        int(sizeof(Smem<TERMS>))) == cudaSuccess;
 }
@@ -433,20 +458,27 @@ bool prepare_one() {
 template <int TERMS>
 void launch_terms(bool paired, bool is_down, const uint8_t* q, const uint8_t* s, const float* inv, int a_rows,
                   const ExpertMat& W, int I_or_H, int K, int top_k, const MoeAct& mact, bool fuse, float* out,
-                  int ld_out, const MoeScratch* sc, int max_tiles, const Launch& L, bool out16) {
+                  int ld_out, const MoeScratch* sc, int max_tiles, const Launch& L, bool out16,
+                  const ExpertGroupTable* gt = nullptr) {
   const int N_work = paired ? I_or_H : W.N;
   const dim3 grid(ceil_div(N_work, paired ? kBN / 2 : kBN), max_tiles);
   const size_t smem = sizeof(Smem<TERMS>);
   const float beta = moe_situ_beta(mact), lbeta = moe_situ_linear_beta(mact);
+  const ExpertGroupTable tbl = gt ? *gt : ExpertGroupTable{};
   auto go = [&](auto kernel) {
     launch_dependent_smem(kernel, grid, dim3(kThreads), smem, L, q, s, inv, a_rows, W.q, W.s, W.rs, W.N, I_or_H, K,
                           sc->tasks, sc->n_tasks, sc->pairs, is_down ? 1 : top_k, beta, lbeta, out, ld_out,
-                          int(fuse), mact);
+                          int(fuse), mact, tbl);
   };
-  if (paired && fuse && !moe_act_base(mact)) go(k_moe_w4a4_tiles<TERMS, true, false, true>);
-  else if (paired) go(k_moe_w4a4_tiles<TERMS, true>);
-  else if (out16) go(k_moe_w4a4_tiles<TERMS, false, true>);
-  else go(k_moe_w4a4_tiles<TERMS, false>);
+  auto dispatch = [&](auto grp) {
+    constexpr bool G = grp.value;
+    if (paired && fuse && !moe_act_base(mact)) go(k_moe_w4a4_tiles<TERMS, true, false, true, G>);
+    else if (paired) go(k_moe_w4a4_tiles<TERMS, true, false, false, G>);
+    else if (out16) go(k_moe_w4a4_tiles<TERMS, false, true, false, G>);
+    else go(k_moe_w4a4_tiles<TERMS, false, false, false, G>);
+  };
+  if (tbl.group_base) dispatch(std::true_type{});
+  else dispatch(std::false_type{});
 }
 
 }  // namespace
@@ -457,8 +489,14 @@ bool moe_w4a4_supported() {
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
     cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-    return major == 12 && minor == 0 && prepare_one<kMoeA4Terms, true>() && prepare_one<kMoeA4Terms, false>() &&
-           prepare_one<kMoeA4Terms, false, true>() && prepare_one<kMoeA4Terms, true, false, true>();
+    return major == 12 && minor == 0 && prepare_one<kMoeA4Terms, true, false, false, false>() &&
+           prepare_one<kMoeA4Terms, false, false, false, false>() &&
+           prepare_one<kMoeA4Terms, false, true, false, false>() &&
+           prepare_one<kMoeA4Terms, true, false, true, false>() &&
+           prepare_one<kMoeA4Terms, true, false, false, true>() &&
+           prepare_one<kMoeA4Terms, false, false, false, true>() &&
+           prepare_one<kMoeA4Terms, false, true, false, true>() &&
+           prepare_one<kMoeA4Terms, true, false, true, true>();
   }();
   return ok;
 }
@@ -506,6 +544,20 @@ void moe_w4a4(bool paired, bool is_down, const uint8_t* planes, int a_rows, cons
     throw std::logic_error("moe_w4a4: binary16 pairs need an even row stride and 4-byte aligned rows");
   launch_terms<kMoeA4Terms>(paired, is_down, planes, s, inv, a_rows, W, I_or_H, K, top_k, mact, fuse, out, ld_out, sc,
                             max_tiles, L, out16 && is_down && !paired);
+}
+
+void moe_w4a4_grouped(bool paired, bool is_down, const uint8_t* planes, int a_rows, const ExpertMat& W,
+                      const ExpertGroupTable& gt, int I_or_H, int K, int top_k, const MoeAct& mact, bool fuse,
+                      float* out, int ld_out, const MoeScratch* sc, int max_tiles, const Launch& L, bool out16) {
+  if (!gt.group_base || gt.group_experts <= 0)
+    throw std::logic_error("moe_w4a4_grouped: missing ExpertGroupTable");
+  const size_t codes = size_t(kMoeA4Terms) * a_rows * (K / 2), scales = size_t(kMoeA4Terms) * a_rows * (K / 16);
+  const uint8_t* s = planes + (codes + 255) / 256 * 256;
+  const float* inv = reinterpret_cast<const float*>(s + (scales + 255) / 256 * 256);
+  if (out16 && ((ld_out & 1) || (reinterpret_cast<uintptr_t>(out) & 3)))
+    throw std::logic_error("moe_w4a4_grouped: binary16 pairs need an even row stride and 4-byte aligned rows");
+  launch_terms<kMoeA4Terms>(paired, is_down, planes, s, inv, a_rows, W, I_or_H, K, top_k, mact, fuse, out, ld_out, sc,
+                            max_tiles, L, out16 && is_down && !paired, &gt);
 }
 
 }  // namespace flyx::cuda

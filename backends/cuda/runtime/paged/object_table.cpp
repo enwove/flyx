@@ -267,6 +267,8 @@ int ObjectTable::add_object(const ObjectDesc& desc) {
     rec.owner_kind = desc.owner_kind;
     rec.owner_index = desc.owner_index;
     rec.part = desc.part;
+    rec.expert_first = desc.expert_first;
+    rec.expert_count = desc.expert_count;
     rec.key = desc.key;
     rec.slices = std::max(desc.slices, 1);
     rec.persistent = desc.persistent;

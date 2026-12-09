@@ -50,6 +50,8 @@ struct ObjectDesc {
   int owner_kind = 0;     // 0=model, 1=layer, 2=visit, 3=region, 4=mover
   int owner_index = 0;
   int part = 0;
+  uint32_t expert_first = 0;  // expert_group: first routed expert id declared by manifest
+  uint32_t expert_count = 0;  // expert_group: routed expert count declared by manifest
   uint64_t key = 0;       // model-assigned stable cross-shape identity
   size_t va_bytes = 0;    // max VA span to reserve once (rounded up to granule)
   size_t bytes = 0;       // logical size for the current request
@@ -81,6 +83,8 @@ struct ObjectRecord {
   int owner_kind = 0;
   int owner_index = 0;
   int part = 0;
+  uint32_t expert_first = 0;
+  uint32_t expert_count = 0;
   uint64_t key = 0;
   int slices = 1;
   bool persistent = false;

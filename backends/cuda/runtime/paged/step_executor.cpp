@@ -155,9 +155,9 @@ void StepExecutor::ensure_ring(int pull_ahead) {
   compute_done_.resize(want);
   wb_done_.resize(want);
   for (size_t i = 0; i < want; ++i) {
-    pull_done_[i].create(cudaEventDisableTiming);
-    compute_done_[i].create(cudaEventDisableTiming);
-    wb_done_[i].create(cudaEventDisableTiming);
+    pull_done_[i].create(cudaEventDisableTiming | cudaEventBlockingSync);
+    compute_done_[i].create(cudaEventDisableTiming | cudaEventBlockingSync);
+    wb_done_[i].create(cudaEventDisableTiming | cudaEventBlockingSync);
   }
   pull_pending_.assign(want, 0);
   wb_pending_.assign(want, 0);
@@ -859,16 +859,34 @@ void StepExecutor::end_step(size_t step_index) {
       }
 
       if (has_vmm_release) {
-        // Keep::lent VMM unmap does not synchronize GPU streams: drain compute + copy before cuMemUnmap.
+        // Keep::lent VMM unmap does not synchronize GPU streams: wait until compute AND any overlapping in-flight
+        // copy-stream work (write-back or prefetched H2Ds) have completed before cuMemUnmap.
         if (has_wb) {
           commit_pending_wb(cur);
+          commit_all_pull_clears();
         } else {
           CK(cudaEventSynchronize(compute_done_[cur]));
+          // Only sync an in-flight pull slot if its pending pieces overlap a VMM piece being released here.
+          const size_t gran = table_.granule();
           for (size_t slot = 0; slot < pull_pending_.size(); ++slot) {
-            if (pull_pending_[slot]) CK(cudaEventSynchronize(pull_done_[slot]));
+            if (!pull_pending_[slot] && pending_pull_clears_[slot].empty()) continue;
+            bool overlaps = false;
+            for (const auto& p : pending_pull_clears_[slot]) {
+              if (p.bytes == 0 || p.arena_offset != kNoArenaOffset) continue;
+              const size_t p_g0 = p.offset / gran, p_g1 = (p.offset + p.bytes + gran - 1) / gran;
+              for (const auto& r : step.release) {
+                if (r.bytes == 0 || r.arena_offset != kNoArenaOffset || r.object != p.object) continue;
+                const size_t r_g0 = r.offset / gran, r_g1 = (r.offset + r.bytes + gran - 1) / gran;
+                if (r_g0 < p_g1 && p_g0 < r_g1) {
+                  overlaps = true;
+                  break;
+                }
+              }
+              if (overlaps) break;
+            }
+            if (overlaps) commit_pending_pull_clears(slot);
           }
         }
-        commit_all_pull_clears();
       } else if (has_arena_release && !has_wb) {
         // Streamed arena release: zero VMM calls and zero host stall. Order copy_stream_ after compute_done_[cur]
         // on the GPU so a subsequent step's H2D pull reusing these arena offsets never overwrites unread compute data.

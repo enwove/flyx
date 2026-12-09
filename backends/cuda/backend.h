@@ -1015,6 +1015,10 @@ class PagedRuntime;
 struct PagedRuntimeDeleter {
   void operator()(PagedRuntime* p) const noexcept;
 };
+struct PagedWeightsState;
+struct PagedWeightsDeleter {
+  void operator()(PagedWeightsState* p) const noexcept;
+};
 }  // namespace paged
 }  // namespace flyx::cuda
 
@@ -1067,6 +1071,7 @@ struct flyx_bmodel : ModelAllocations {
   explicit flyx_bmodel(flyx::cuda::BackendOptions options = {}) : opt(std::move(options)) {}
   flyx::cuda::DdrEnvelope ddr;
   std::unique_ptr<flyx::cuda::OffloadRuntime> offload;
+  std::unique_ptr<flyx::cuda::paged::PagedWeightsState, flyx::cuda::paged::PagedWeightsDeleter> paged_weights;
   std::unique_ptr<flyx::cuda::paged::PagedRuntime, flyx::cuda::paged::PagedRuntimeDeleter> paged;
   bool allows_graphs() const { return opt.graphs && (!offload || offload->allows_graphs()); }
   size_t vision_dev_bytes = 0, vision_host_bytes = 0, vision_disk_bytes = 0;
@@ -1192,6 +1197,9 @@ struct flyx_bmodel : ModelAllocations {
   unsigned open_requests = 0;
   std::atomic<const flyx_seq*> residency_barrier{nullptr};
   bool residency_failed = false;
+  // Live sessions bound to this model, drained selectively on paged weight transitions (B3: no cudaDeviceSynchronize).
+  std::mutex active_seqs_mu;
+  std::vector<flyx_seq*> active_seqs;
   // Cached machine rates and key for plan_facts(): populated once per model so per-request calls do not re-probe.
   std::mutex plan_rates_mu;
   bool plan_rates_ready = false;

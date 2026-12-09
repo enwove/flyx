@@ -3,6 +3,7 @@
 
 #include "backends/cuda/regions/layers.h"
 #include "backends/cuda/runtime/paged/bind_kv.h"
+#include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/runtime/paged/vmm.h"
 
 #include <algorithm>
@@ -59,7 +60,9 @@ PagedPassScope::PagedPassScope(flyx_bmodel* m, cudaStream_t st, int pass_rows, i
     const bool plan_matches =
         m_->paged->has_plan() && !m_->paged->lists().steps.empty() && m_->paged->plan_rows() == pass_rows &&
         ((layer_major && m_->paged->plan_order() == 1 && m_->paged->plan_sub_rows() == sub_rows) ||
-         (!layer_major && m_->paged->plan_order() == 0));
+         (layer_major && sub_rows >= pass_rows && m_->paged->plan_order() == 0) ||
+         (!layer_major && (m_->paged->plan_order() == 0 ||
+                           (m_->paged->plan_order() == 1 && m_->paged->plan_sub_rows() >= pass_rows))));
     if (plan_matches && !m_->paged->executor().in_pass()) {
       build_active_lists();
       m_->paged->executor().start_pass(active_lists_, st_, /*time_events=*/m_->verbose != 0);
@@ -90,7 +93,7 @@ PagedPassScope::~PagedPassScope() {
         }
       }
       if (seq_) restore_fixed_kv_pointers(m_, seq_);
-      if (release_on_exit_ && m_->paged->device_pool().lent_bytes() == 0) {
+      if (release_on_exit_ && !has_paged_weights(m_) && m_->paged->device_pool().lent_bytes() == 0) {
         m_->paged->device_pool().trim(0, &direct_vmm_);
       }
     } else {
@@ -113,13 +116,13 @@ PagedPassScope::~PagedPassScope() {
         std::fprintf(stderr,
                      "flyx-cuda: paged pass (%s): steps=%zu maps=%llu (%llu g, %.3f ms) unmaps=%llu (%llu g, %.3f ms) "
                      "access=%llu (%.3f ms) creates=%llu (%.3f ms) total_vmm=%.3f ms pass_peak_ws=%.1f MiB "
-                     "arena=%.1f MiB direct_grows=%llu pool_peak_lent=%.1f MiB\n",
+                     "arena=%.1f MiB pass_peak_lent=%.1f MiB direct_grows=%llu pool_peak_lent=%.1f MiB\n",
                      plan_active_ ? "manifest" : "direct", cursor_, (unsigned long long)maps, (unsigned long long)m_g,
                      map_ms, (unsigned long long)unmaps, (unsigned long long)u_g, unmap_ms, (unsigned long long)acc,
                      acc_ms, (unsigned long long)creates, create_ms, map_ms + unmap_ms + acc_ms + create_ms,
                      double(pass_peak_ws_bytes_) / double(1 << 20),
                      double(m_->paged->stream_arena_mapped_bytes()) / double(1 << 20),
-                     (unsigned long long)direct_grows_,
+                     double(pass_peak_lent_bytes_) / double(1 << 20), (unsigned long long)direct_grows_,
                      double(m_->paged->device_pool().peak_lent_bytes()) / double(1 << 20));
       }
     }
@@ -136,6 +139,8 @@ void PagedPassScope::refresh_ws_base(size_t prev_mapped) {
     last_zeroed_sc_ = nullptr;  // newly mapped pages may hold non-zero contents
   }
   if (rec.mapped_bytes > pass_peak_ws_bytes_) pass_peak_ws_bytes_ = rec.mapped_bytes;
+  const size_t lent = m_->paged->device_pool().lent_bytes();
+  if (lent > pass_peak_lent_bytes_) pass_peak_lent_bytes_ = lent;
   base_ = rec.device_ptr();
 }
 
@@ -176,6 +181,11 @@ uint8_t* PagedPassScope::begin_step(int kind, int visit, int slice, size_t min_w
           }
         }
       return base_;
+    }
+    if (has_paged_weights(m_)) {
+      throw std::logic_error("PagedPassScope::begin_step: step mismatch at cursor=" + std::to_string(cursor_) +
+                             " (expected kind=" + std::to_string(kind) + " visit=" + std::to_string(visit) +
+                             " slice=" + std::to_string(slice) + ")");
     }
   }
   base_ = map_prefill_workspace(m_, min_ws_bytes, st_);

@@ -856,7 +856,7 @@ bool Generation::finish_prefill() {
     // reused prompt ran no prefill (its pins are already resident with the live state).
     if (result_.usage.reused_tokens < n_) {
       std::string dec_err;
-      if (!e_->publish_decode_resource_plan(*s_, n_, &dec_err)) return fail(dec_err, false);
+      if (!e_->publish_decode_resource_plan({}, &dec_err)) return fail(dec_err, false);
     }
     if (!checkpoint_prompt_end()) return fail("could not checkpoint the prefilled prompt", true);
     step4_complete_pending_last_pass();
@@ -909,6 +909,7 @@ bool Generation::finish_prefill() {
     s_->discard_after_isolation(iso_why);
     return fail(iso_why, false);
   }
+  e_->ensure_decode_resource_plan();
   result_.plan.experts = e_->plan_facts(s_->plan()).experts;
   {
     // Prefill released each visit's K/V after its visit; the checkpoint below and every round read
@@ -917,7 +918,7 @@ bool Generation::finish_prefill() {
     // reused prompt ran no prefill: its pins are already resident holding the live state.
     if (result_.usage.reused_tokens < n_) {
       std::string dec_err;
-      if (!e_->publish_decode_resource_plan(*s_, n_, &dec_err)) return fail(dec_err, false);
+      if (!e_->publish_decode_resource_plan({}, &dec_err)) return fail(dec_err, false);
     }
   }
   result_.usage.prefill_ms = os::now_ms() - started_ms_;

@@ -22,6 +22,7 @@
 
 #include "core/interfaces/model.h"
 #include "core/modelfile/modelfile.h"
+#include "core/plan/hand_plan.h"
 #include "core/plan/resource_walk.h"
 #include "nlohmann/json.hpp"
 
@@ -84,7 +85,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "usage: resource_report MODEL [options] --json OUT (see the file's head)\n");
     return 2;
   }
-  std::string model = argv[1], out, placement = "today", drafter;
+  std::string model = argv[1], out, placement = "today", drafter, plan_file;
   interfaces::ManifestRequest req;
   int experts_resident = 24;
   bool hold = false;
@@ -107,6 +108,7 @@ int main(int argc, char** argv) {
     else if (a == "--hold") hold = true;
     else if (a == "--gather-rows") req.gather_rows = std::atoi(next().c_str());
     else if (a == "--drafter") drafter = next();
+    else if (a == "--plan") plan_file = next();
     else if (a == "--json") out = next();
     else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
   }
@@ -128,6 +130,15 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "error: %s\n", err.c_str());
     return 1;
   }
+  plan::HandPlan hp;
+  if (!plan_file.empty()) {
+    if (!plan::load_hand_plan_file(plan_file, &hp, &err)) {
+      std::fprintf(stderr, "error: %s\n", err.c_str());
+      return 1;
+    }
+    req = plan::hand_plan_request(hp, req);
+    placement = hp.name.empty() ? plan_file : hp.name;
+  }
   const auto manifest = opened->resource_manifest(req);
   if (manifest.steps.empty()) {
     std::fprintf(stderr, "error: this model declares no resource manifest\n");
@@ -135,23 +146,30 @@ int main(int argc, char** argv) {
   }
 
   plan::WalkPlan wp;
-  wp.keep.resize(manifest.objects.size());
-  for (const auto& o : manifest.objects) {
-    plan::Keep k = plan::Keep::resident;
-    if (placement == "floor") {
-      k = plan::Keep::streamed;
-    } else if (placement == "today") {
-      switch (o.kind) {
-        case ObjectKind::expert_group: k = o.part * req.expert_group < experts_resident ? plan::Keep::resident : plan::Keep::host_read; break;
-        case ObjectKind::embed_weights: k = plan::Keep::host_read; break;
-        case ObjectKind::row_result:
-        case ObjectKind::feature_tap: k = plan::Keep::lent; break;
-        default: k = plan::Keep::resident;
-      }
+  if (!plan_file.empty()) {
+    if (!plan::build_hand_plan_walk(hp, manifest, &wp, &err)) {
+      std::fprintf(stderr, "error: %s\n", err.c_str());
+      return 1;
     }
-    wp.keep[size_t(o.id)] = k;
+  } else {
+    wp.keep.resize(manifest.objects.size());
+    for (const auto& o : manifest.objects) {
+      plan::Keep k = plan::Keep::resident;
+      if (placement == "floor") {
+        k = plan::Keep::streamed;
+      } else if (placement == "today") {
+        switch (o.kind) {
+          case ObjectKind::expert_group: k = o.part * req.expert_group < experts_resident ? plan::Keep::resident : plan::Keep::host_read; break;
+          case ObjectKind::embed_weights: k = plan::Keep::host_read; break;
+          case ObjectKind::row_result:
+          case ObjectKind::feature_tap: k = plan::Keep::lent; break;
+          default: k = plan::Keep::resident;
+        }
+      }
+      wp.keep[size_t(o.id)] = k;
+    }
+    if (hold) wp.hold_between_uses.assign(manifest.objects.size(), 1);
   }
-  if (hold) wp.hold_between_uses.assign(manifest.objects.size(), 1);
   plan::WalkOptions wo;
   wo.detail = true;
   const auto r = plan::walk(manifest, wp, wo);

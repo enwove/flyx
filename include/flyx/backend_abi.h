@@ -99,10 +99,11 @@ extern "C" {
  * can say when a non-persistent object's host backing is freed, instead of the executor inferring it. */
 /* ABI 102: pageable host tier, all appended: flyx_res_object::host_pageable, flyx_res_step stage_offset/count, and
  * flyx_resource_plan stage_before_first/stage_ahead. Existing field offsets unchanged. */
-/* ABI 103: streaming arena for Keep::streamed objects (DESIGN_paged-inkling.md §12.2): flyx_res_keep enum and
+/* ABI 103: flyx_res_object gains expert_first/expert_count (appended after host_pageable). */
+/* ABI 104: streaming arena for Keep::streamed objects (DESIGN_paged-inkling.md §12.2): flyx_res_keep enum and
  * flyx_res_object::keep, flyx_res_piece::arena_offset and copy_group (coalesced H2D spans), and
  * flyx_resource_plan::stream_arena_bytes / stream_arena_align / out_active_classes_mask. */
-#define FLYX_BACKEND_ABI_VERSION 103u
+#define FLYX_BACKEND_ABI_VERSION 104u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -2131,11 +2132,13 @@ typedef struct {
   int32_t persistent;
   int32_t resident;    /* 1 = keep the whole object mapped for the whole walk (reuses ABI 100 pad, size unchanged) */
   uint64_t key;        /* model-assigned stable cross-shape identity */
-  uint64_t bytes;      /* logical bytes for this request */
-  uint64_t max_bytes;  /* max VA span reserved once across planner shapes */
+  uint64_t bytes;        /* logical bytes for this request */
+  uint64_t max_bytes;    /* max VA span reserved once across planner shapes */
   const char* name;
-  int32_t host_pageable;  /* ABI 102: 1 = host copy lives in pageable RAM, staged into the pinned ring before pulls */
-  int32_t keep;           /* ABI 103: flyx_res_keep (resident, streamed, lent, host_read) */
+  int32_t host_pageable; /* ABI 102: 1 = host copy lives in pageable RAM, staged into the pinned ring before pulls */
+  uint32_t expert_first; /* ABI 103: expert_group first routed expert id in this object (0 otherwise) */
+  uint32_t expert_count; /* ABI 103: expert_group routed expert count in this object (0 otherwise) */
+  int32_t keep;          /* ABI 104: flyx_res_keep (resident, streamed, lent, host_read) */
 } flyx_res_object;
 
 typedef struct {

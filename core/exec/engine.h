@@ -487,11 +487,11 @@ class Engine {
   // manifest applies (the pass runs as it always did).
   bool publish_prefill_resource_plan(const Session& s, int rows, const plan::OffloadPlan* planned,
                                      std::string* err = nullptr);
-  // Publish the decode resource plan (phase 1) at the prefill->decode switch: the walk's visit K/V
-  // planes and ShortConv windows resident whole, so the rounds read the prompt's state from the ranges
-  // the prefill write-backs committed. Fatal like the prefill publish (false with *err); true when no
-  // backend hook or manifest applies.
-  bool publish_decode_resource_plan(const Session& s, int64_t context_pos, std::string* err = nullptr);
+  bool publish_prefill_resource_plan_for_shape(int width, interfaces::PrefillOrder order, int sub_rows,
+                                               std::span<const LayerShape> layers, std::string* err = nullptr);
+  bool publish_decode_resource_plan(std::span<const LayerShape> layers, std::string* err = nullptr);
+  void ensure_decode_resource_plan();
+  bool has_paged_resource_plan() const { return !default_resource_layers_.empty(); }
   // Admit a prepared request, optionally taking a borrow. No result means the caller should retry admission.
   std::optional<int> open_request(Session& s, int from, int to, bool wait, bool* borrowed, std::string* note);
   // Captures submission-time pass identity/epoch before prefill runs and
@@ -1542,6 +1542,12 @@ class Engine {
   uint32_t resource_active_classes_mask_ = ~0u;
   std::optional<plan::HandPlan> hand_plan_;
   std::string resource_plan_error_;
+  std::vector<LayerShape> default_resource_layers_;
+  int active_resource_phase_ = -1;
+  int active_prefill_res_rows_ = 0;
+  int active_prefill_res_sub_ = 0;
+  interfaces::PrefillOrder active_prefill_res_order_ = interfaces::PrefillOrder::pass_by_pass;
+  std::vector<LayerShape> active_prefill_res_layers_;
 };
 
 // Registers a backend linked directly into the executable (used by standalone single-file builds).
