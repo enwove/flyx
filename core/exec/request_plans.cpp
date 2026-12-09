@@ -567,12 +567,9 @@ bool Engine::apply_per_request_prefill_chunk(int rows, std::string* err) {
     if (err) *err = "prefill_chunk_override must be in 1..INT_MAX";
     return false;
   }
-  if (backend_max_prefill_rows() > 0 && rows > backend_max_prefill_rows()) {
-    if (err)
-      *err = "prefill passes of " + std::to_string(rows) + " rows: past the backend's pass limit of " +
-             std::to_string(backend_max_prefill_rows()) + " rows";
+  if (plan::user_prefill_width_refused(api_, bm_, opt_.backend_options, rows,
+                                       interfaces::PrefillOrder::pass_by_pass, /*explicit_order=*/false, err))
     return false;
-  }
   per_request_forced_rows_.store(rows, std::memory_order_release);
   // FLYX_USE_NEW_PLANNER=1: the request's pick is held to this width (pick_step4_unit_plan), and its own moves_before ->
   // lower_prefill_with_plan -> passes -> moves_after lowers the buffers after the experts the pass needs room from

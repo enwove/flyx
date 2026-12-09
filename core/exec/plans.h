@@ -18,6 +18,15 @@ void free_plans(const flyx_backend_api* api, Plans* plans);
 int lower_prefill(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model& model, int rows,
                   flyx_plan** out, bool temporary = false);
 
+// Whether a user-requested prefill width must be refused before lowering, against the opened model's
+// reported abilities (never the device grid ceiling): an explicit pass-by-pass width against
+// prefill_launch_rows, an explicit layer-by-layer width against max_layer_by_layer_rows where reported,
+// and an automatic-order width against the launch limit unless the layered path is reported available
+// for it (or layer-major passes were asked for, whose hard limits lower() enforces). On refusal `err`
+// names the limit and where it comes from.
+bool user_prefill_width_refused(const flyx_backend_api* api, flyx_bmodel* bm, const std::string& backend_options,
+                                int rows, interfaces::PrefillOrder order, bool explicit_order, std::string* err);
+
 // New planner (ABI 90): lower a prefill plan with explicit OffloadPlan cold_path, order, and own_row_buffers.
 int lower_prefill_with_plan(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model& model,
                             const OffloadPlan& plan, int rows, flyx_plan** out);
