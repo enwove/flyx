@@ -48,9 +48,11 @@ std::vector<interfaces::WorkspaceOp> visit_workspace_ops(const VisitShape& v, in
   const uint64_t r = u(rows), H = u(hidden);
   const uint64_t nh = u(v.n_heads), hd = u(v.head_dim), kv_dim = u(v.n_kv) * hd, q_dim = nh * hd;
   const bool global = v.window == 0;
-  const uint64_t nq = global ? 3 : 1;  // the bank mix's queries: a global layer's q, k and v
-  // Attention: its projections, the queries, the split-K partials and softmax state of the prompt kernels, the mixed
-  // inputs, the relative-position and sink inputs, the dynamic K/V shortconv inputs, and 8-bit rows for the GEMMs.
+  const bool looped = v.loop_rank > 0;
+  const uint64_t nq = (global || looped) ? 3 : 1;  // the bank mix's queries: global or looped layers write 3 slices
+  // Attention: its projections, the queries, the split-K partials (flash prefill reads <= FLYX_MAX_ROWS rows when
+  // d_rel <= 64), softmax state, mixed inputs, relative-position and sink inputs, K/V shortconv inputs, and GEMM
+  // staging (abuf + run_sums: 2.25 B/elem, or q8 + scales + parts).
   using Items = std::vector<interfaces::WorkspaceItem>;
   const auto total = [](const Items& items) {
     uint64_t sum = 0;
@@ -58,29 +60,41 @@ std::vector<interfaces::WorkspaceOp> visit_workspace_ops(const VisitShape& v, in
     return sum;
   };
   const uint64_t proj = std::max<uint64_t>({2 * q_dim + nh * u(v.d_rel), kv_dim, nh});
+  const uint64_t part_rows = (prefill && v.d_rel <= 64) ? std::min<uint64_t>(r, kMaxRows) : r;
+  const uint64_t attn_k_max = looped ? std::max<uint64_t>(2 * H, q_dim) : std::max<uint64_t>(H, q_dim);
+  // GEMM staging: max(abuf + run_sums = 2.25 B/elem, q8 + scales + split parts = 1.125 B/elem + 24 MiB).
+  // kQ8PartsFloats = 6 Mi floats (24 MiB) in backends/cuda/kernels/common/launch.cu.
+  constexpr uint64_t kQ8PartsBytes = 24ull << 20;
+  const uint64_t attn_scratch = std::max<uint64_t>(r * attn_k_max * 9 / 4, r * attn_k_max * 9 / 8 + kQ8PartsBytes);
   Items attn_items = {
       {"projections", r * proj * kF32},
       {"attention output rows", r * q_dim * kF32},
       {"queries", r * q_dim * kF32},
-      {"split-K partials", (prefill ? r : std::min<uint64_t>(r, kMaxRows)) * nh * kPrefillSplits * (hd + 2) * kF32},
+      {"split-K partials", part_rows * nh * kPrefillSplits * (hd + 2) * kF32},
       {"softmax state", r * nh * (hd + kFlashStateExtra) * kF32},
       {"mixed inputs", r * nq * H * kF32},
       {"relative inputs and sinks", r * nh * u(v.d_rel) * kF32 + r * nh * kF32},
       {"K/V shortconv inputs", r * 2 * kv_dim * kF32},
   };
   if (global) attn_items.push_back({"dynamic shortconv taps", r * 2 * u(v.n_kv) * u(v.conv) * kF32});
-  attn_items.push_back({"8-bit GEMM rows and scales", uint64_t(double(r * std::max(H, q_dim)) * (1 + 4 / 32.0))});
-  // MoE: the router's logits, the routes, the gate|up rows of every routed expert, the activated rows, the pairs,
-  // the staged inputs of the expert GEMMs, and the mixed input.
+  attn_items.push_back({"GEMM staging", attn_scratch});
+  // MoE: the router's logits, routes, gate|up rows (down aliases), activated rows, pairs & tasks, staged expert
+  // inputs (FP4/q8 input planes: 1.375 B/elem), mixed input (post_raw aliases), normed input, and GEMM staging.
   const uint64_t top_k = u(v.top_k), inter = u(v.inter);
+  const uint64_t moe_k_max = looped ? 2 * H : H;
+  const uint64_t moe_scratch = std::max<uint64_t>(r * moe_k_max * 9 / 4, r * moe_k_max * 9 / 8 + kQ8PartsBytes);
+  const uint64_t moe_stage = prefill ? (r * std::max<uint64_t>(H, top_k * inter) * 11 / 8)
+                                     : (r * std::max<uint64_t>(H, top_k * inter) * 2);
   const Items moe_items = {
       {"router logits", r * u(v.n_experts) * kF32},
       {"expert ids and weights", r * top_k * (4 + kF32)},
       {"gate|up rows per pair (down aliases them)", r * top_k * std::max<uint64_t>(2 * inter, H) * kF32},
       {"activated rows per pair", r * top_k * inter * kF32},
-      {"pairs", r * top_k * 4},
-      {"staged expert inputs (bf16 view)", r * std::max<uint64_t>(H, top_k * inter) * 2},
+      {"pairs and tasks", r * top_k * (4 + 16)},
+      {"staged expert inputs", moe_stage},
       {"mixed input", r * H * kF32},
+      {"normed input", r * H * kF32},
+      {"GEMM staging", moe_scratch},
   };
   std::vector<interfaces::WorkspaceOp> ops;
   if (v.loop_rank > 0) {
@@ -368,6 +382,7 @@ ResourceManifest build_manifest(const Layout& L, const interfaces::ManifestReque
         const uint64_t so = slice_offset(s);
         st.uses.push_back({hidden[0], s, sb, Access::write, sb, 0, so, so});
         tap_uses(0, false, s, sb, so, &st.uses);
+        st.workspace_ops = {{"embed norm", sb}};
         m.steps.push_back(std::move(st));
       }
     }

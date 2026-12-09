@@ -2322,7 +2322,18 @@ inline const LayerMajor& layer_major_of(const flyx_plan* p) {
 }
 inline int layer_major_rows_of(const flyx_plan* p) { return p->pass_by_pass ? 0 : layer_major_of(p).sub_rows; }
 LayerMajor prefill_layout(const flyx_bmodel* m, int rows, int sub_rows, LayerMajor lm);
+size_t prefill_carried_bytes(const flyx_bmodel* m, int rows, const LayerMajor& lm, uint64_t* carried_bytes_per_row);
 size_t prefill_layout_bytes(const flyx_bmodel* m, int rows, const LayerMajor& lm, uint64_t* carried_bytes_per_row);
+
+// Class 1 (paged per-layer workspace): op-specific temporary workspace views over one fixed-VA range in PagedRuntime.
+enum class WorkspaceOpKind : uint8_t { generic = 0, embed, rel_attn, moe, res_mix, head, tap };
+size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, WorkspaceOpKind kind, bool is_global,
+                               bool has_loop, int moe_experts, void* base, RowBufs* b);
+size_t prefill_max_workspace_bytes(const flyx_bmodel* m, int R, int enclosing_rows);
+void zero_workspace_counters(const Scratch& sc, cudaStream_t st);
+// Delta-maps the fixed-VA prefill workspace in m->paged to at least `bytes` (0 = unmap). Returns the fixed device VA.
+uint8_t* map_prefill_workspace(flyx_bmodel* m, size_t bytes, cudaStream_t wait_stream_on_shrink = nullptr);
+void unmap_prefill_workspace(flyx_bmodel* m, cudaStream_t wait_stream = nullptr, bool release_to_driver = false);
 int prefill_workspace(flyx_bmodel* m, const flyx_program* prog, uint64_t* bytes, uint64_t* carried_bytes_per_row);
 int alloc_prefill_buffers(flyx_bmodel* m, flyx_plan* p, int rows);
 void free_prefill_buffers(flyx_bmodel* m, flyx_plan* p);

@@ -888,6 +888,47 @@ int startup_measure_clocked_stages(flyx_bmodel* m, const flyx_startup_stage_req*
     rv.L.st = s.st;
     rv.L.side = s.side.st ? &s.side : nullptr;
     rv.L.round_rows = m->startup_cold_probes && is_round;
+    struct ProbeWsGuard {
+      flyx_bmodel* m = nullptr;
+      cudaStream_t st = nullptr;
+      bool active = false;
+      ~ProbeWsGuard() {
+        if (active) {
+          try {
+            unmap_prefill_workspace(m, st, /*release_to_driver=*/true);
+          } catch (...) {
+          }
+        }
+      }
+    } ws_guard{m, s.st, false};
+    if (!is_round) {
+      WorkspaceOpKind pkind = WorkspaceOpKind::generic;
+      bool pglobal = true, ploop = m->need.max_loop_rank > 0;
+      int pmoe_e = m->need.moe_experts;
+      if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
+        pkind = WorkspaceOpKind::rel_attn;
+        pglobal = (r->window == 0);
+        ploop = (r->loop_rank > 0);
+        pmoe_e = 0;
+      } else if (const auto* f = std::get_if<MoeBlock>(&blk); f && f->mlp < 0 && f->shared_inter == 0 && !f->router_in) {
+        pkind = WorkspaceOpKind::moe;
+        pglobal = false;
+        ploop = (f->loop_rank > 0);
+        pmoe_e = f->n_experts;
+      }
+      const size_t ws_need = carve_prefill_workspace(m, R, 0, pkind, pglobal, ploop, pmoe_e, nullptr, nullptr);
+      try {
+        uint8_t* ws_base = map_prefill_workspace(m, ws_need, s.st);
+        ws_guard.active = true;
+        carve_prefill_workspace(m, R, 0, pkind, pglobal, ploop, pmoe_e, ws_base, &rv.b);
+        rv.L.scratch = &rv.b.scratch;
+        zero_workspace_counters(rv.b.scratch, s.st);
+      } catch (const OutOfDeviceMemory& e) {
+        out->vram_skipped = true;
+        copy_err(out->error, e.what());
+        return 0;
+      }
+    }
     {
       // Initialize probe inputs directly on the device to avoid multi-hundred-MB
       // host allocations and PCIe transfers per wide startup probe.

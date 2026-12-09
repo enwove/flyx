@@ -1,0 +1,184 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+#include "backends/cuda/runtime/paged/pass_hooks.h"
+
+#include "backends/cuda/regions/layers.h"
+#include "backends/cuda/runtime/paged/vmm.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <stdexcept>
+
+namespace flyx::cuda::paged {
+
+void PagedPassScope::build_active_lists() {
+  const auto& src = m_->paged->lists();
+  const auto& objs = m_->paged->objects();
+  const uint32_t mask = m_->paged->active_classes_mask();
+  auto filter = [&](const std::vector<StepPiece>& in, std::vector<StepPiece>* out) {
+    out->clear();
+    for (const auto& p : in) {
+      if (p.object >= 0 && (mask & object_class_bit(objs.get(p.object).kind)) != 0) {
+        out->push_back(p);
+      }
+    }
+  };
+  active_lists_ = {};
+  active_lists_.workspace_object =
+      (mask & object_class_bit(ObjectClass::workspace)) != 0 ? src.workspace_object : -1;
+  filter(src.pull_before_first, &active_lists_.pull_before_first);
+  active_lists_.steps.reserve(src.steps.size());
+  for (const auto& st : src.steps) {
+    StepEntry e;
+    e.kind = st.kind;
+    e.visit = st.visit;
+    e.physical_layer = st.physical_layer;
+    e.chunk = st.chunk;
+    e.slice = st.slice;
+    e.rows = st.rows;
+    e.workspace_bytes = st.workspace_bytes;
+    filter(st.pull_for_next, &e.pull_for_next);
+    filter(st.allocate, &e.allocate);
+    filter(st.write_back, &e.write_back);
+    filter(st.release, &e.release);
+    active_lists_.steps.push_back(std::move(e));
+  }
+}
+
+PagedPassScope::PagedPassScope(flyx_bmodel* m, cudaStream_t st, int pass_rows, int sub_rows, bool layer_major,
+                               bool active, bool release_on_exit)
+    : m_(m), st_(st), active_(active), release_on_exit_(release_on_exit) {
+  if (!active_ || !m_) return;
+  if (m_->paged) {
+    start_exec_vmm_ = m_->paged->executor().stats().vmm;
+    const bool plan_matches =
+        m_->paged->has_plan() && !m_->paged->lists().steps.empty() && m_->paged->plan_rows() == pass_rows &&
+        ((layer_major && m_->paged->plan_order() == 1 && m_->paged->plan_sub_rows() == sub_rows) ||
+         (!layer_major && m_->paged->plan_order() == 0));
+    if (plan_matches && !m_->paged->executor().in_pass()) {
+      build_active_lists();
+      m_->paged->executor().start_pass(active_lists_, st_, /*time_events=*/m_->verbose != 0);
+      plan_active_ = true;
+    }
+  }
+}
+
+PagedPassScope::~PagedPassScope() {
+  if (!active_ || !m_) return;
+  try {
+    if (plan_active_ && m_->paged) {
+      if (active_step_ >= 0) {
+        m_->paged->executor().abort_pass();
+      } else {
+        m_->paged->executor().finish_pass();
+      }
+      if (release_on_exit_ && m_->paged->device_pool().lent_bytes() == 0) {
+        m_->paged->device_pool().trim(0, &direct_vmm_);
+      }
+    } else {
+      unmap_prefill_workspace(m_, st_, release_on_exit_);
+    }
+
+    if (m_->verbose && m_->paged) {
+      const auto& ev = m_->paged->executor().stats().vmm;
+      const uint64_t maps = (ev.map_calls - start_exec_vmm_.map_calls) + direct_vmm_.map_calls;
+      const uint64_t unmaps = (ev.unmap_calls - start_exec_vmm_.unmap_calls) + direct_vmm_.unmap_calls;
+      const uint64_t acc = (ev.access_calls - start_exec_vmm_.access_calls) + direct_vmm_.access_calls;
+      const uint64_t creates = (ev.create_calls - start_exec_vmm_.create_calls) + direct_vmm_.create_calls;
+      const uint64_t m_g = (ev.map_granules - start_exec_vmm_.map_granules) + direct_vmm_.map_granules;
+      const uint64_t u_g = (ev.unmap_granules - start_exec_vmm_.unmap_granules) + direct_vmm_.unmap_granules;
+      const double map_ms = (ev.map_ms - start_exec_vmm_.map_ms) + direct_vmm_.map_ms;
+      const double unmap_ms = (ev.unmap_ms - start_exec_vmm_.unmap_ms) + direct_vmm_.unmap_ms;
+      const double acc_ms = (ev.access_ms - start_exec_vmm_.access_ms) + direct_vmm_.access_ms;
+      const double create_ms = (ev.create_ms - start_exec_vmm_.create_ms) + direct_vmm_.create_ms;
+      if (maps || unmaps || acc || creates || plan_active_) {
+        std::fprintf(stderr,
+                     "flyx-cuda: paged pass (%s): steps=%zu maps=%llu (%llu g, %.3f ms) unmaps=%llu (%llu g, %.3f ms) "
+                     "access=%llu (%.3f ms) creates=%llu (%.3f ms) total_vmm=%.3f ms pass_peak_ws=%.1f MiB "
+                     "direct_grows=%llu pool_peak_lent=%.1f MiB\n",
+                     plan_active_ ? "manifest" : "direct", cursor_, (unsigned long long)maps, (unsigned long long)m_g,
+                     map_ms, (unsigned long long)unmaps, (unsigned long long)u_g, unmap_ms, (unsigned long long)acc,
+                     acc_ms, (unsigned long long)creates, create_ms, map_ms + unmap_ms + acc_ms + create_ms,
+                     double(pass_peak_ws_bytes_) / double(1 << 20), (unsigned long long)direct_grows_,
+                     double(m_->paged->device_pool().peak_lent_bytes()) / double(1 << 20));
+      }
+    }
+  } catch (...) {
+    if (plan_active_ && m_->paged) m_->paged->executor().abort_pass();
+  }
+}
+
+void PagedPassScope::refresh_ws_base(size_t prev_mapped) {
+  if (!m_ || !m_->paged || m_->paged->workspace_object() < 0) return;
+  const auto& rec = m_->paged->objects().get(m_->paged->workspace_object());
+  if (rec.mapped_bytes != prev_mapped) {
+    last_zeroed_sc_ = nullptr;  // newly mapped pages may hold non-zero contents
+  }
+  if (rec.mapped_bytes > pass_peak_ws_bytes_) pass_peak_ws_bytes_ = rec.mapped_bytes;
+  base_ = rec.device_ptr();
+}
+
+uint8_t* PagedPassScope::begin_step(int kind, int visit, int slice, size_t min_ws_bytes) {
+  if (!active_) return nullptr;
+  const size_t prev_mapped = (m_->paged && m_->paged->workspace_object() >= 0)
+                                 ? m_->paged->objects().get(m_->paged->workspace_object()).mapped_bytes
+                                 : 0;
+  if (plan_active_) {
+    const auto& steps = active_lists_.steps;
+    if (cursor_ < steps.size() && steps[cursor_].kind == kind && steps[cursor_].visit == visit &&
+        steps[cursor_].slice == slice) {
+      const size_t step_idx = cursor_;
+      m_->paged->executor().begin_step(step_idx);
+      active_step_ = int(step_idx);
+      ++cursor_;
+      const int ws_id = m_->paged->workspace_object();
+      const size_t mapped = ws_id >= 0 ? m_->paged->objects().get(ws_id).mapped_bytes : 0;
+      if (min_ws_bytes > mapped) {
+        ++direct_grows_;
+        m_->paged->objects().map_device(ws_id, min_ws_bytes, &direct_vmm_);
+      }
+      refresh_ws_base(prev_mapped);
+      return base_;
+    }
+  }
+  base_ = map_prefill_workspace(m_, min_ws_bytes, st_);
+  refresh_ws_base(prev_mapped);
+  return base_;
+}
+
+void PagedPassScope::end_step() {
+  if (!active_ || !plan_active_ || active_step_ < 0) return;
+  const size_t idx = size_t(active_step_);
+  active_step_ = -1;
+  m_->paged->executor().end_step(idx);
+}
+
+uint8_t* PagedPassScope::map_workspace_only(size_t bytes) {
+  if (!active_) return nullptr;
+  const size_t prev_mapped = (m_->paged && m_->paged->workspace_object() >= 0)
+                                 ? m_->paged->objects().get(m_->paged->workspace_object()).mapped_bytes
+                                 : 0;
+  if (plan_active_ && m_->paged && m_->paged->workspace_object() >= 0) {
+    const int ws_id = m_->paged->workspace_object();
+    const size_t target = vmm::round_up(bytes, m_->paged->objects().granule());
+    if (target < prev_mapped && st_) CK(cudaStreamSynchronize(st_));
+    m_->paged->objects().map_device(ws_id, target, &direct_vmm_);
+    refresh_ws_base(prev_mapped);
+    return base_;
+  }
+  base_ = map_prefill_workspace(m_, bytes, st_);
+  refresh_ws_base(prev_mapped);
+  return base_;
+}
+
+void PagedPassScope::bind_op(const flyx_bmodel* m, int R, int enclosing_rows, WorkspaceOpKind kind, bool is_global,
+                             bool has_loop, int moe_experts, Pass* p) {
+  if (!active_) return;
+  carve_prefill_workspace(m, R, enclosing_rows, kind, is_global, has_loop, moe_experts, base_, &p->v.b);
+  p->v.L.scratch = &p->v.b.scratch;
+  if (p->v.b.scratch.row_scale && p->v.b.scratch.row_scale != last_zeroed_sc_) {
+    zero_workspace_counters(p->v.b.scratch, st_);
+    last_zeroed_sc_ = p->v.b.scratch.row_scale;
+  }
+}
+
+}  // namespace flyx::cuda::paged

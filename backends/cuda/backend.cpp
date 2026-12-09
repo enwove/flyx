@@ -11,6 +11,7 @@
 //   committing the accepted rows and rolling back inside the last rounds are
 //   both folds of a saved state, never a recompute of the prompt.
 #include "backends/cuda/backend.h"
+#include "backends/cuda/runtime/paged/class_bindings.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/loader/draft_experts.h"
 #include "backends/cuda/runtime/host_link.h"
@@ -2220,6 +2221,8 @@ int layer_residency(flyx_bmodel* m, const flyx_layer_residency* target, uint32_t
     // A shared submission lock covers enqueuing. Draining under the exclusive
     // lock makes the previous addresses and contents safe to replace.
     CK(cudaDeviceSynchronize());
+    // Return idle paged workspace pages to the driver before weight residency grows.
+    unmap_prefill_workspace(m, nullptr, /*release_to_driver=*/true);
     flyx_layer_residency_cost measured{};
     if (experts.empty())
       ring->copy_move(m, move, measured);
@@ -2257,8 +2260,6 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
       return 0;
     }
     if (!m->paged) {
-      // Pre-Class-1: no class switched onto the paged pools yet (each class commit enables its class bit here so
-      // pools prewarm and cap only for migrated classes without double-counting unmigrated allocations).
       auto on_dev = [m](int64_t delta) {
         if (delta >= 0) m->paged_dev_bytes.fetch_add(size_t(delta), std::memory_order_relaxed);
         else m->paged_dev_bytes.fetch_sub(size_t(-delta), std::memory_order_relaxed);
@@ -2267,10 +2268,11 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
         if (delta >= 0) m->pinned_bytes.fetch_add(size_t(delta), std::memory_order_relaxed);
         else m->pinned_bytes.fetch_sub(size_t(-delta), std::memory_order_relaxed);
       };
-      m->paged.reset(new paged::PagedRuntime(/*device=*/-1, /*active_classes_mask=*/0u, std::move(on_dev),
+      m->paged.reset(new paged::PagedRuntime(/*device=*/-1, paged::kActivePagedClasses, std::move(on_dev),
                                              std::move(on_host), /*register_audit=*/true));
     }
     m->paged->load_plan(plan);
+    paged::bind_active_class_objects(m);
     return 0;
   } catch (const std::exception& e) {
     return fail_exception(e, "set_resource_plan: ");
