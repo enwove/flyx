@@ -271,12 +271,7 @@ Scratch side_scratch(const Scratch& s) {
 Scratch group_input(const Scratch& s, int input, int rows, int K) {
   const size_t at = size_t(input) * size_t(rows) * size_t(K);
   check_fits(at + size_t(rows) * size_t(K), s.q8_round_cap, "a group's input in 8 bits");
-  Scratch g = s;
-  g.q8 = s.q8 + at;
-  g.q8_scale = s.q8_scale + at / 32;
-  g.q8_sums = s.q8_sums + at / 16;
-  g.q8_round_cap = s.q8_round_cap - at;
-  return g;
+  return round_rows_from(s, size_t(input) * size_t(rows), K);  // (an input's rows after those of the inputs before)
 }
 
 Scratch round_rows_from(const Scratch& s, size_t row0, int K) {
