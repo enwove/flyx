@@ -7624,7 +7624,7 @@ int sublayer_q8_at(int unit, int units, int half) {
   const int span = unit >> 5, in_span = std::min(32, units - (span << 5));
   return (span << 10) + half * 16 * in_span + 16 * (unit & 31);
 }
-std::vector<uint8_t> sublayer_bytes(const void* p, size_t n) {
+std::vector<uint8_t> device_bytes(const void* p, size_t n) {
   CK(cudaDeviceSynchronize());
   std::vector<uint8_t> b(n);
   if (n) CK(cudaMemcpy(b.data(), p, n, cudaMemcpyDeviceToHost));
@@ -7699,8 +7699,8 @@ void sublayer_seqs_case(const SublayerSeqsCase& c, const std::vector<SublayerSeq
   auto next_sel = [&](int i) { return specs[size_t(i)].direct ? int(kSlotNext) : -1; };
   auto skip = [&](int i) { return specs[size_t(i)].direct ? int(kSkipIfStopped) : int(kSkipNever); };
   auto state_bytes = [&](const State& s) {
-    auto b = sublayer_bytes(s.win, FLYX_ROUND_SLOTS * w_stride * 4);
-    const auto r = sublayer_bytes(s.replay, kGdnReplaySlots * r_stride * 4);
+    auto b = device_bytes(s.win, FLYX_ROUND_SLOTS * w_stride * 4);
+    const auto r = device_bytes(s.replay, kGdnReplaySlots * r_stride * 4);
     b.insert(b.end(), r.begin(), r.end());
     return b;
   };
@@ -7741,18 +7741,18 @@ void sublayer_seqs_case(const SublayerSeqsCase& c, const std::vector<SublayerSeq
   auto rows_bytes = [&](const float* x, const float* bank_rows, const float* mix, const float* ny, const Scratch& sc,
                         int at, int rows, int total) {
     const size_t off = size_t(at) * H, len = size_t(rows) * H;
-    auto b = sublayer_bytes(x + off, len * 4);
+    auto b = device_bytes(x + off, len * 4);
     auto add = [&b](const std::vector<uint8_t>& v) { b.insert(b.end(), v.begin(), v.end()); };
-    if (c.push) add(sublayer_bytes(bank_rows + (size_t(nb) * total + size_t(at)) * H, len * 4));
+    if (c.push) add(device_bytes(bank_rows + (size_t(nb) * total + size_t(at)) * H, len * 4));
     if (mix_rows)
-      for (int q = q_lo; q < nq; ++q) add(sublayer_bytes(mix + (size_t(q) * total + size_t(at)) * H, len * 4));
-    if (y_rows) add(sublayer_bytes(ny + off, len * 4));
+      for (int q = q_lo; q < nq; ++q) add(device_bytes(mix + (size_t(q) * total + size_t(at)) * H, len * 4));
+    if (y_rows) add(device_bytes(ny + off, len * 4));
     if (q8) {
-      add(sublayer_bytes(sc.q8 + off, len));
-      add(sublayer_bytes(sc.q8_scale + off / 32, len / 32 * 4));
-      if (sums) add(sublayer_bytes(sc.q8_sums + off / 16, len / 16 * 4));
+      add(device_bytes(sc.q8 + off, len));
+      add(device_bytes(sc.q8_scale + off / 32, len / 32 * 4));
+      if (sums) add(device_bytes(sc.q8_sums + off / 16, len / 16 * 4));
     }
-    for (int pl = 0; pl < planes; ++pl) add(sublayer_bytes(sc.plane(pl, total, H, "the test") + off, len * 2));
+    for (int pl = 0; pl < planes; ++pl) add(device_bytes(sc.plane(pl, total, H, "the test") + off, len * 2));
     return b;
   };
 
@@ -7905,7 +7905,7 @@ void sublayer_seqs_case(const SublayerSeqsCase& c, const std::vector<SublayerSeq
     const Vec raw32 = f32(raw), cw32 = f32(cw), xsrc32 = f32(xsrc), q32 = f32(queries), nw32 = f32(nw);
     const Vec bank32 = f32(bank);
     const Vec x_got = down(x_all, elems), mix_got = down(mix_all, size_t(nq) * elems), ny_got = down(ny_all, elems);
-    const auto q8_bytes = sublayer_bytes(s_all.q8, elems);
+    const auto q8_bytes = device_bytes(s_all.q8, elems);
     std::vector<float> q8_d(elems / 32), q8_s(elems / 16);
     if (q8) CK(cudaMemcpy(q8_d.data(), s_all.q8_scale, q8_d.size() * 4, cudaMemcpyDeviceToHost));
     if (sums) CK(cudaMemcpy(q8_s.data(), s_all.q8_sums, q8_s.size() * 4, cudaMemcpyDeviceToHost));
@@ -8248,13 +8248,6 @@ struct RelSeqSpec {
   int copy = 0;
   int ring = -1;
 };
-
-std::vector<uint8_t> device_bytes(const void* p, size_t n) {
-  CK(cudaDeviceSynchronize());
-  std::vector<uint8_t> b(n);
-  if (n) CK(cudaMemcpy(b.data(), p, n, cudaMemcpyDeviceToHost));
-  return b;
-}
 
 void seqs_expect(const std::string& what, bool same) {
   std::printf("  %-4s %s\n", same ? "ok" : "FAIL", what.c_str());

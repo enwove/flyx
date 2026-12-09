@@ -572,6 +572,26 @@ inline long shared_rounds_by_sequence(const std::string& log) {
   return reported_before(log, " of them a launch a sequence");
 }
 
+// The DSpark drafting the backend reports of those rounds: the sequences that drafted together, their groups, and
+// the groups on the side stream (-1 where its report does not say); whether they are a test's tally of the rounds
+// it launched (as), and the two side by side for a check's name (counts).
+struct DraftsReported {
+  long drafted = -1, groups = -1, on_side = -1;
+  bool as(const DraftTally& t) const {
+    return t.seqs > 0 && drafted == t.seqs && groups == t.groups && on_side == t.on_side;
+  }
+  std::string counts(const DraftTally& t) const {
+    return std::to_string(drafted) + " sequences in " + std::to_string(groups) + " groups, " +
+           std::to_string(on_side) + " on the side stream; " + std::to_string(t.seqs) + ", " +
+           std::to_string(t.groups) + " and " + std::to_string(t.on_side) + " in " + std::to_string(t.rounds) +
+           " rounds launched";
+  }
+};
+inline DraftsReported drafting_reported(const std::string& log) {
+  return {reported_before(log, " drafting sequences in"), reported_before(log, " groups of them,"),
+          reported_before(log, " of those on the side stream")};
+}
+
 // The rounds of several sequences a model launched from a graph, and the graphs it captured for them, by the
 // backend's report as its model closes (verbose): -1 where it says neither.
 inline std::pair<long, long> shared_rounds_graphs(const std::string& log) {
@@ -779,6 +799,8 @@ using flyx::test::shared_rounds;
 using flyx::test::own_head_after_shared;
 using flyx::test::shared_rounds_reported;
 using flyx::test::shared_rounds_by_sequence;
+using flyx::test::DraftsReported;
+using flyx::test::drafting_reported;
 using flyx::test::shared_rounds_graphs;
 using flyx::test::mixed_rounds;
 using flyx::test::rounds_in_flight;

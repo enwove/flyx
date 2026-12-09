@@ -5213,21 +5213,15 @@ void test_wide_shared_rounds(const std::filesystem::path& dir, const std::string
   check(by_seq == (generic ? together : 0),
         "wide rounds" + tag + ": the fused layers' rounds one launch for every sequence's rows, the generic ones' a " +
             "launch a sequence (" + std::to_string(by_seq) + " of " + std::to_string(together) + ")");
-  const long drafted = reported_before(report, " drafting sequences in"),
-             groups = reported_before(report, " groups of them,"),
-             on_side = reported_before(report, " of those on the side stream");
-  const std::string counts = std::to_string(drafted) + " sequences in " + std::to_string(groups) + " groups, " +
-                             std::to_string(on_side) + " on the side stream; " + std::to_string(tally.seqs) + ", " +
-                             std::to_string(tally.groups) + " and " + std::to_string(tally.on_side) + " in " +
-                             std::to_string(tally.rounds) + " rounds launched";
+  const DraftsReported drafts = drafting_reported(report);
+  const std::string counts = drafts.counts(tally);
   if (two_stage)
-    check(tally.seqs > 0 && drafted == tally.seqs && groups == tally.groups && on_side == tally.on_side &&
-              threes_grouped,
+    check(drafts.as(tally) && threes_grouped,
           "wide rounds" + tag + ": the sequences that draft drafted together, in the fewest groups of 16 rows (" +
               counts + ")");
   else
-    check(drafted == 0 && groups == 0, "wide rounds" + tag + ": drafts that read the heads whole, a sequence its " +
-                                           "own (" + counts + ")");
+    check(drafts.drafted == 0 && drafts.groups == 0,
+          "wide rounds" + tag + ": drafts that read the heads whole, a sequence its own (" + counts + ")");
 }
 
 // A stack whose experts are not all on the GPU (gpu_experts: the rest in host memory) shares no round (its batches
@@ -5411,15 +5405,10 @@ void test_batch_rows_rounds(const std::filesystem::path& dir, const std::string&
               "rows together, in one launch for every sequence's rows (" + std::to_string(ran) + " of " +
               std::to_string(together) + ", " + std::to_string(by_seq) + " a launch a sequence)");
     if (two_stage) {
-      const long drafted = reported_before(report, " drafting sequences in"),
-                 groups = reported_before(report, " groups of them,"),
-                 on_side = reported_before(report, " of those on the side stream");
-      check(tally.seqs > 0 && drafted == tally.seqs && groups == tally.groups && on_side == tally.on_side,
+      const DraftsReported drafts = drafting_reported(report);
+      check(drafts.as(tally),
             "batch_rows" + tag + ": the sequences that draft drafted together, in the fewest groups of 16 rows (" +
-                std::to_string(drafted) + " sequences in " + std::to_string(groups) + " groups, " +
-                std::to_string(on_side) + " on the side stream; " + std::to_string(tally.seqs) + ", " +
-                std::to_string(tally.groups) + " and " + std::to_string(tally.on_side) + " in " +
-                std::to_string(tally.rounds) + " rounds launched)");
+                drafts.counts(tally) + ")");
       return;
     }
     if (!more.empty() || kv != FLYX_KV_16 || longer) return;  // (the rounds of 32 rows on another file or cache)
@@ -5881,14 +5870,9 @@ void test_shared_drafts(const std::filesystem::path& dir, const std::string& mod
               "sequence (" + std::to_string(by_seq) + " of " + std::to_string(together) + ")");
     // The drafting the backend reports is the grouping of the options: no sequence fell back to a draft of its own
     // plan's, and the groups and their streams are the ones named.
-    const long drafted = reported_before(report, " drafting sequences in"),
-               groups = reported_before(report, " groups of them,"),
-               on_side = reported_before(report, " of those on the side stream");
-    const std::string counts = std::to_string(drafted) + " sequences in " + std::to_string(groups) + " groups, " +
-                               std::to_string(on_side) + " on the side stream; " + std::to_string(tally.seqs) + ", " +
-                               std::to_string(tally.groups) + " and " + std::to_string(tally.on_side) + " in " +
-                               std::to_string(tally.rounds) + " rounds launched";
-    check(tally.seqs > 0 && drafted == tally.seqs && groups == tally.groups && on_side == tally.on_side,
+    const DraftsReported drafts = drafting_reported(report);
+    const std::string counts = drafts.counts(tally);
+    check(drafts.as(tally),
           what + ": the sequences that draft drafted together, in the groups and on the streams of the options (" +
               counts + ")");
     bool shape = tally.groups >= 3 * tally.rounds && tally.on_side >= tally.rounds;
