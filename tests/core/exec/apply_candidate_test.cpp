@@ -5203,6 +5203,128 @@ int main() {
     }
   }
 
+  {  // Final-sizing headroom: device-room growth proceeds, a shrink that still fits re-admits and proceeds,
+     // a shrink below the sized need refuses with both rooms named. (Sized need here is the 10 GiB quote.)
+    const auto cur = candidate("L8/E4/D2048/H0/S1024/R1024", 12ull << 30);
+    const auto want = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);
+    const uint64_t GIB = 1ull << 30;
+    for (const auto& tc : {std::tuple<uint64_t, bool>{24 * GIB, true}, {18 * GIB, true}, {(512ull << 20), false}}) {
+      const uint64_t after_room = std::get<0>(tc);
+      const bool expect_applied = std::get<1>(tc);
+      auto auth_q = quote_for(want.candidate_id, 7, 10ull << 30, cur.candidate_id);
+      test::FakeSizingProvider l2_be;
+      l2_be.resource_snapshot = []() -> std::optional<plan::MemoryTable::AvailableMemory> {
+        plan::MemoryTable::AvailableMemory s;
+        s.free_vram = 32ull << 30;
+        s.pinned_host_budget = 16ull << 30;
+        s.pageable_host_budget = 16ull << 30;
+        s.total_host_budget = 32ull << 30;
+        return s;
+      };
+      l2_be.main_model_memory = [auth_q](const plan::QuoteRequest&) -> std::optional<plan::MemoryTable::MainModelMemory> {
+        plan::MemoryTable::MainModelMemory m;
+        m.device_bytes = auth_q.device_bytes;
+        m.pinned_ram_bytes = auth_q.pinned_ram_bytes;
+        m.pageable_ram_bytes = auth_q.pageable_ram_bytes;
+        return m;
+      };
+      l2_be.seq_size = [](const plan::QuoteRequest& qr) -> std::optional<flyx_seq_size> {
+        flyx_seq_size s{};
+        s.device_positions = qr.layout.device_positions;
+        s.strata_from = qr.kv_full_precision_rows;
+        return s;
+      };
+      l2_be.workspace_quote = [](const plan::QuoteRequest&) -> std::optional<uint64_t> { return 0; };
+      l2_be.move_bytes = [](const plan::QuoteRequest&) {
+        return std::pair<std::optional<uint64_t>, std::optional<uint64_t>>{0ull, 0ull};
+      };
+      std::vector<plan::MemoryEntry> entries;
+      for (int l = 0; l < 8; ++l)
+        for (int e = 0; e < 2; ++e) {
+          plan::MemoryEntry me;
+          me.layer = l;
+          me.expert = e;
+          me.kind = plan::MemoryEntry::Kind::moe_expert;
+          me.location = plan::MemoryLocation::gpu;
+          me.bytes = 1;
+          entries.push_back(me);
+        }
+      test::ObservedMemoryTable reval_tbl(std::move(l2_be), std::move(entries));
+      plan::MemoryTableTestAccess::set_table_id(reval_tbl.mt, 0);
+      plan::MemoryTableTestAccess::set_epoch(reval_tbl.mt, 7);
+      plan::QuoteRequest qr;
+      qr.layout = {8192, 2048, FLYX_KV_READ_ALL, 0, 0, 1024};
+      qr.gpu_layers = 8;
+      qr.gpu_experts_per_layer = 2;
+      qr.rows_per_pass = 1024;
+      qr.kv_full_precision_rows = 1024;
+      qr.committed_sessions = 1;
+      qr.return_bytes = 1ull << 30;
+      qr.current_candidate_id = cur.candidate_id;
+      qr.source_layout = qr.layout;
+      const auto issued = reval_tbl.memory_needed(qr, nullptr);
+      check(issued.has_value(), "headroom setup quote issues");
+      const plan::MemoryNeeded::CandidateQuote* issued_want = nullptr;
+      if (issued)
+        for (const auto& c : issued->candidates)
+          if (c.candidate_id == want.candidate_id) issued_want = &c;
+      check(issued_want != nullptr, "headroom setup: issued quote contains the wanted candidate");
+
+      plan::ApplyRequest req;
+      req.current = cur;
+      req.desired = want;
+      req.reservation = reservation_for(want.candidate_id, 10ull << 30, 7, cur.candidate_id);
+      req.quote = issued_want ? std::optional<plan::MemoryNeeded::CandidateQuote>(*issued_want) : auth_q;
+      req.reservation.quote_id = req.quote->quote_id;
+      req.move_requested = true;
+      req.another_request_open = false;
+      req.quiescent = true;
+
+      auto b = ok_backend(cur, want, 7, 64ull << 30, 1, req.quote->quote_id);
+      b.memory_table = &reval_tbl;
+      b.observe_sizing = [&reval_tbl](const plan::QuoteRequest& qreq, const plan::MemoryTable::SizingInputs&) {
+        return test::observe_candidate(reval_tbl.prov, qreq, reval_tbl.entries(), reval_tbl.demoted_ids);
+      };
+      auto moved = std::make_shared<bool>(false);
+      int snap_calls = 0;
+      const std::optional<std::string> default_source = cur.candidate_id;
+      b.snapshot = [cur, want, after_room, moved, &snap_calls, default_source]() -> std::optional<plan::ApplyBackend::Snapshot> {
+        ++snap_calls;
+        // snap1 (before): 20 GiB room, no free-pinned read. snap2 (confirm): same 20 GiB room but a
+        // free-pinned read appears, so sizing inputs differ and final sizing runs at 20 GiB.
+        // snap3 (after final sizing): room becomes after_room (growth / fitting shrink / refusing shrink).
+        const uint64_t room = *moved ? (64ull << 30) : (snap_calls <= 2 ? (20ull << 30) : after_room);
+        plan::ApplyBackend::Snapshot s;
+        s.quote_version = *moved ? 8 : 7;
+        s.candidate = *moved ? want : cur;
+        s.quote_id = quote_for(s.candidate.candidate_id, s.quote_version, s.candidate.device_bytes, default_source).quote_id;
+        s.device_free = room;
+        s.device_free_before_reserve = room;
+        s.device_total = 64ull << 30;
+        s.host_pinned_free = 16ull << 30;
+        s.host_pageable_free = 16ull << 30;
+        if (snap_calls >= 2) s.free_pinned_ram_bytes = 16ull << 30;
+        s.committed_sessions = 1;
+        return s;
+      };
+      b.move = [moved] {
+        *moved = true;
+        return 0;
+      };
+      const plan::ApplyResult r = plan::apply_candidate(req, b);
+      const std::string tag = "headroom after=" + std::to_string(after_room / (1ull << 20)) + "MiB";
+      if (expect_applied) {
+        check(r.status == plan::ApplyStatus::applied && *moved, tag + ": proceeds (" + r.reason + ")");
+      } else {
+        check(r.status == plan::ApplyStatus::rejected && !*moved, tag + ": refuses without moving");
+        check(r.reason.find("changed during final sizing") != std::string::npos &&
+                  r.reason.find(std::to_string(20ull << 30)) != std::string::npos &&
+                  r.reason.find(std::to_string(512ull << 20)) != std::string::npos,
+              tag + ": refusal names both rooms: " + r.reason);
+      }
+    }
+  }
+
   return flyx::test::finish("apply_candidate_test");
 
 }

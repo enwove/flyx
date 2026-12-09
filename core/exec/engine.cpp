@@ -11125,6 +11125,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     options.budget_ms = 300000.0;
     options.allow_vram_skip_wide = true;
     options.legal_widths = preopen_widths;
+    options.scopes_optional = !opt_.resource_plan_file.empty();  // hand plan consumes no planner scopes
     const bool kernels_covered = exec::run_startup_measurement(scopes, ops, options, &new_planner_speed_,
                                                                &preopen_prefill);
     if (!kernels_covered) preopen_refusal = preopen_prefill.refusal_reason;
@@ -11159,7 +11160,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     if (kernels_covered && !preopen_row_buffers.empty() && preopen_row_buffers.back().width == w_max) {
       new_planner_speed_.layout_independent_prefill_widths = preopen_widths;
     }
-    if (preopen_prefill.scopes_measured > 0 && !step4_cache_dir_.empty()) {
+    if (preopen_prefill.scopes_measured > 0 && preopen_prefill.missing_scopes.empty() && !step4_cache_dir_.empty()) {
       exec::save_model_startup_measurements(step4_cache_dir_, model_key, new_planner_speed_, nullptr);
       exec::save_startup_measurements(step4_cache_dir_, exec::startup_cache_key(step4_cache_id_),
                                       new_planner_speed_, preopen_prefill.event_overhead_ms);
@@ -12678,7 +12679,14 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     }
 
     exec::StartupMeasurementReport startup_rep;
-    bool measured = exec::run_startup_measurement(scopes, probe_ops, probe_opts, &new_planner_speed_, &startup_rep);
+    // A hand plan drives placement itself: nothing in the run reads the planner kernel scopes this
+    // measurement fills, so do not measure them and do not let a noisy sample refuse the load.
+    bool measured = true;
+    if (!opt_.resource_plan_file.empty()) {
+      log::info("flyx: hand plan given: skipping startup measurement (no planner scopes consumed)");
+    } else {
+      measured = exec::run_startup_measurement(scopes, probe_ops, probe_opts, &new_planner_speed_, &startup_rep);
+    }
     log::info("flyx: wide-width room: %s (backend per-layer %d, exact load %d, max experts %d, facts layers %zu, "
               "residency %zu/%zu)",
               can_make_room ? "available" : "not available", int(flyx_backend_has_residency_layers(api_)),

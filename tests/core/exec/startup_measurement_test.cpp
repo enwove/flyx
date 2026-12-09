@@ -517,6 +517,42 @@ void test_section_11b_rules() {
           "Rule 1 refusal mentions block stage sum mismatch");
   }
 
+  // Optional scopes (hand plan): the same mismatch is advisory only — the load proceeds, the missing
+  // scopes and machine load are reported, and nothing is persisted from a partial table.
+  {
+    auto ops = make_healthy_ops(nullptr, nullptr, nullptr, nullptr);
+    ops.measure_block_stages = [](const plan::KernelScope&, const std::vector<std::string>& stages, int rows,
+                                  int ctx, int repeats, uint64_t) {
+      exec::BlockStageSample s;
+      s.ok = true;
+      s.sample_count = repeats;
+      double total_min = 0.0, total_max = 0.0;
+      for (const auto& sid : stages) {
+        const double base = 0.1 * rows + 0.001 * ctx;
+        s.stages.push_back({sid, base, base * 1.05, repeats});
+        total_min += base;
+        total_max += base * 1.05;
+      }
+      s.block_min_ms = total_min + 2.5;
+      s.block_max_ms = total_max + 2.5;
+      s.sum_min_ms = total_min;
+      s.sum_max_ms = total_max;
+      s.max_sum_diff_ms = 2.5;
+      return s;
+    };
+    plan::SpeedTable speed;
+    exec::StartupMeasurementReport rep;
+    exec::StartupMeasurementOptions opts;
+    opts.repeats = 3;
+    opts.scopes_optional = true;
+    check(exec::run_startup_measurement(scopes, ops, opts, &speed, &rep) && rep.ok && !rep.missing_scopes.empty(),
+          "optional scopes: a failing block sample loads with the scopes reported missing");
+    check(rep.refusal_reason.find("optional") != std::string::npos &&
+              rep.refusal_reason.find("machine load") != std::string::npos &&
+              rep.refusal_reason.find("mismatch") != std::string::npos,
+          "optional refusal names the scope diff and the machine load: " + rep.refusal_reason);
+  }
+
   // Rule 5 refusal: KV crossed off device during context-dependent stage measurement.
   {
     auto ops = make_healthy_ops(nullptr, nullptr, nullptr, nullptr);
