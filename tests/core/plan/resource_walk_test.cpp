@@ -3,7 +3,6 @@
 // pull, release and write-back lists, the peak step, and the gaps between uses.
 #include <vector>
 
-#include "core/plan/resource_plan_file.h"
 #include "core/plan/resource_walk.h"
 #include "tests/common/check.h"
 
@@ -301,69 +300,23 @@ int main() {
     check(!plan::walk(oob, plan::floor_plan(oob)).valid, "out-of-bounds use offset is refused");
   }
   {
-    // Hand-written resource plan file + pull_ahead + VRAM/pinned fit validation.
+    // pull_ahead > 1: the earlier pull stays live for the extra steps (hand_plan_test prices it by hand and
+    // covers the plan-file side; here the walk alone).
     ResourceManifest m = three_layers();
-    // Add 2 expert groups to layer 0.
-    ResourceObject g0, g1;
-    g0.name = "L0 e0";
-    g0.kind = ObjectKind::expert_group;
-    g0.owner = {OwnerKind::layer, 0};
-    g0.bytes = 50;
-    g0.part = 0;
-    g1 = g0;
-    g1.name = "L0 e1";
-    g1.part = 1;
-    const int eg0 = m.add_object(g0);
-    const int eg1 = m.add_object(g1);
-    m.steps[0].uses.push_back({eg0, 0, 50, Access::read});
-    m.steps[0].uses.push_back({eg1, 0, 50, Access::read});
-
-    plan::ResourcePlanFile pf;
-    std::string err;
-    const char* valid_json = R"({
-      "shape": {"width": 32768, "order": "layer_by_layer", "sub_rows": 8192},
-      "pull_ahead": 2,
-      "default": "streamed",
-      "dense": {"default": "streamed", "resident_layers": [0]},
-      "experts": {"default": "streamed", "resident_groups": {"0": [0]}}
-    })";
-    check(plan::parse_resource_plan_json(valid_json, &pf, &err), "valid hand-written plan JSON parses");
-    check(pf.pull_ahead == 2 && pf.width == 32768 && pf.sub_rows == 8192, "plan file shape & pull_ahead parsed");
-
-    plan::WalkPlan wp;
-    check(plan::build_walk_plan_from_file(pf, m, &wp, &err), "build_walk_plan_from_file succeeds");
-    check(wp.pull_ahead == 2, "WalkPlan carries pull_ahead=2");
-    check(wp.keep[0] == plan::Keep::resident && wp.keep[1] == plan::Keep::streamed, "dense layer 0 resident, layer 1 streamed");
-    check(wp.keep[size_t(eg0)] == plan::Keep::resident && wp.keep[size_t(eg1)] == plan::Keep::streamed,
-          "expert group 0 resident, group 1 streamed");
-
+    plan::WalkPlan wp = plan::keep_everything(m, plan::Keep::streamed);
+    wp.pull_ahead = 2;
     const auto wr = plan::walk(m, wp);
     check(wr.valid, "walk with pull_ahead=2 succeeds");
-    // Layer 2 (step 2) pulled 2 steps ahead -> pulled at step 0!
     check(wr.steps[0].pull_for_next.size() == 1 && wr.steps[0].pull_for_next[0].object == 2,
           "pull_ahead=2 issues layer 2 pull at step 0");
-    // Layer 1 (step 1) pulled 2 steps ahead -> pull_before_first!
     bool l1_before_first = false;
-    for (const auto& p : wr.pull_before_first) l1_before_first |= (p.object == 1);
+    for (const auto& piece : wr.pull_before_first) l1_before_first |= (piece.object == 1);
     check(l1_before_first, "pull_ahead=2 puts step 1 pull into pull_before_first");
-
-    // Fit checks: refuse VRAM overflow and pinned overflow with clear messages.
-    check(plan::check_resource_plan_fit(wr, wr.peak_bytes, wr.host_bytes_needed, &err), "exact budget fits");
-    check(!plan::check_resource_plan_fit(wr, wr.peak_bytes - 1, wr.host_bytes_needed, &err), "VRAM over-budget refused");
-    check(!plan::check_resource_plan_fit(wr, wr.peak_bytes, wr.host_bytes_needed - 1, &err), "pinned over-budget refused");
-
-    // Unknown keys and out-of-range layers/groups are refused.
-    check(!plan::parse_resource_plan_json(R"({"bogus": 1})", &pf, &err), "unknown top-level key refused");
-    check(!plan::parse_resource_plan_json(R"({"pull_ahead": 0})", &pf, &err), "pull_ahead=0 refused");
-    check(plan::parse_resource_plan_json(R"({"dense": {"resident_layers": [99]}})", &pf, &err), "parses layer 99");
-    check(!plan::build_walk_plan_from_file(pf, m, &wp, &err), "out-of-range dense layer refused against manifest");
-    check(plan::parse_resource_plan_json(R"({"experts": {"resident_groups": {"0": [7]}}})", &pf, &err), "parses group 7");
-    check(!plan::build_walk_plan_from_file(pf, m, &wp, &err), "out-of-range expert group refused against manifest");
-    // ring_visits = 3 sets pull_ahead = 2; ring_visits < 2 is refused.
-    check(plan::parse_resource_plan_json(R"({"ring_visits": 3})", &pf, &err) && pf.ring_visits == 3 &&
-              pf.pull_ahead == 2,
-          "ring_visits=3 sets pull_ahead=2");
-    check(!plan::parse_resource_plan_json(R"({"ring_visits": 1})", &pf, &err), "ring_visits=1 refused");
+    check(wr.steps[0].live_bytes == 310 && wr.peak_bytes == 310 && wr.peak_step == 0,
+          "pull_ahead=2 keeps the earlier pull live at step 0 (peak 310 there)");
+    check(wr.host_bytes_needed == 300, "pull_ahead=2 host bytes are the three streamed layers");
+    wp.pull_ahead = 0;
+    check(!plan::walk(m, wp).valid, "pull_ahead=0 is refused");
   }
   return test::finish("resource_walk_test");
 }

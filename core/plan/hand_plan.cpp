@@ -1,0 +1,444 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+#include "core/plan/hand_plan.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <fstream>
+#include <map>
+#include <optional>
+#include <sstream>
+
+#include <nlohmann/json.hpp>
+
+namespace flyx::plan {
+namespace {
+
+using interfaces::ManifestOrder;
+using interfaces::ManifestPhase;
+using interfaces::ManifestRequest;
+using interfaces::ObjectKind;
+using interfaces::OwnerKind;
+using interfaces::ResourceManifest;
+
+const char* order_name(ManifestOrder o) {
+  return o == ManifestOrder::layer_by_layer ? "layer_by_layer" : "pass_by_pass";
+}
+
+bool parse_keep(const std::string& s, Keep* out) {
+  if (s == "resident") return *out = Keep::resident, true;
+  if (s == "streamed") return *out = Keep::streamed, true;
+  if (s == "lent") return *out = Keep::lent, true;
+  if (s == "host_read") return *out = Keep::host_read, true;
+  return false;
+}
+
+std::string keep_name(Keep k) {
+  switch (k) {
+    case Keep::resident: return "resident";
+    case Keep::streamed: return "streamed";
+    case Keep::lent: return "lent";
+    case Keep::host_read: return "host_read";
+  }
+  return "?";
+}
+
+bool parse_kind(const std::string& s, ObjectKind* out) {
+  // The canonical names are the manifest kinds' own (hand_plan_object_kind_name).  Two words the owner wrote in
+  // the plan sketch are aliases: "dense" is dense_weights and "workspace" is staging (the mover's buffers; a
+  // step's workspace is not an object and the walk always counts it, lent from the pool for that step).
+  if (s == "dense_weights" || s == "dense") return *out = ObjectKind::dense_weights, true;
+  if (s == "expert_group") return *out = ObjectKind::expert_group, true;
+  if (s == "embed_weights") return *out = ObjectKind::embed_weights, true;
+  if (s == "head_weights") return *out = ObjectKind::head_weights, true;
+  if (s == "drafter_weights") return *out = ObjectKind::drafter_weights, true;
+  if (s == "kv_exact") return *out = ObjectKind::kv_exact, true;
+  if (s == "kv_draft") return *out = ObjectKind::kv_draft, true;
+  if (s == "recurrent_state") return *out = ObjectKind::recurrent_state, true;
+  if (s == "row_result") return *out = ObjectKind::row_result, true;
+  if (s == "feature_tap") return *out = ObjectKind::feature_tap, true;
+  if (s == "staging" || s == "workspace") return *out = ObjectKind::staging, true;
+  if (s == "graph") return *out = ObjectKind::graph, true;
+  return false;
+}
+
+std::string fmt_bytes(uint64_t bytes) {
+  char buf[96];
+  std::snprintf(buf, sizeof(buf), "%llu bytes (%.1f MiB)", static_cast<unsigned long long>(bytes),
+                double(bytes) / double(1ull << 20));
+  return buf;
+}
+
+bool fail(std::string* err, const std::string& why) {
+  if (err) *err = why;
+  return false;
+}
+
+// An integer field of `j[s]`; false (naming the field) when it is not an integer in [lo, hi].
+bool int_field(const nlohmann::json& j, const char* key, int lo, int hi, int* out, std::string* err,
+               const char* where) {
+  const auto it = j.find(key);
+  if (it == j.end()) return true;  // absent: the caller defaults it
+  if (!it->is_number_integer() || it->get<int64_t>() < lo || it->get<int64_t>() > hi)
+    return fail(err, std::string(where) + " '" + key + "' must be an integer between " + std::to_string(lo) +
+                         " and " + std::to_string(hi));
+  *out = int(it->get<int64_t>());
+  return true;
+}
+
+// A selector field: "all" (any) or a non-empty array of non-negative integers.
+bool parse_selector(const nlohmann::json& j, const char* key, const char* rule_where, bool* has,
+                    std::vector<int>* out, std::string* err) {
+  const auto it = j.find(key);
+  if (it == j.end()) return true;
+  if (it->is_string() && it->get<std::string>() == "all") return true;  // has stays false: any
+  if (!it->is_array() || it->empty())
+    return fail(err, std::string(rule_where) + " '" + key + "' must be \"all\" or a non-empty array of integers");
+  for (const auto& v : *it) {
+    if (!v.is_number_integer() || v.get<int64_t>() < 0 || v.get<int64_t>() > 1000000)
+      return fail(err, std::string(rule_where) + " '" + key + "' entries must be non-negative integers");
+    out->push_back(int(v.get<int64_t>()));
+  }
+  *has = true;
+  return true;
+}
+
+bool contains(const std::vector<int>& xs, int x) { return std::find(xs.begin(), xs.end(), x) != xs.end(); }
+
+// Effective sub-batch rows of a shape: sub_rows 0 (or >= rows) is one sub-batch a visit of `rows` rows.
+int effective_sub_rows(int rows, int sub_rows) { return sub_rows > 0 ? sub_rows : rows; }
+
+struct EffectiveShape {
+  int rows = 0;
+  int pass_rows = 0;
+  ManifestOrder order = ManifestOrder::pass_by_pass;
+  int sub_rows = 0;  // effective
+};
+
+EffectiveShape effective_shape(int rows, int pass_rows, ManifestOrder order, int sub_rows) {
+  EffectiveShape e;
+  e.rows = rows;
+  e.pass_rows = pass_rows > 0 ? pass_rows : rows;
+  e.order = order;
+  e.sub_rows = effective_sub_rows(rows, sub_rows);
+  // One sub-batch a visit runs the same steps in either order; name that one shape pass_by_pass so the two
+  // spellings compare equal (the engine's prefill publish already collapses them onto one manifest).
+  if (e.sub_rows >= rows) e.order = ManifestOrder::pass_by_pass;
+  return e;
+}
+
+std::string describe_shape(const EffectiveShape& e) {
+  std::ostringstream ss;
+  ss << "rows=" << e.rows << " pass_rows=" << e.pass_rows << " order=" << order_name(e.order)
+     << " sub_rows=" << e.sub_rows;
+  return ss.str();
+}
+
+// What is live at the walk's peak step, by kind (detail) or by placement category, for a refusal message.
+std::string live_at_peak(const WalkResult& wr, const ResourceManifest& m) {
+  std::ostringstream head;
+  int step = wr.peak_step;
+  if (step < 0 || size_t(step) >= wr.steps.size()) return "no steps";
+  if (size_t(step) < m.steps.size() && !m.steps[size_t(step)].name.empty())
+    head << "step " << step << " ('" << m.steps[size_t(step)].name << "')";
+  else
+    head << "step " << step;
+  const StepWalk& w = wr.steps[size_t(step)];
+  std::ostringstream ss;
+  ss << head.str() << ": resident " << fmt_bytes(w.resident_bytes) << ", lent " << fmt_bytes(w.lent_bytes)
+     << ", streamed " << fmt_bytes(w.streamed_bytes) << ", prefetch (pulled for a later step) "
+     << fmt_bytes(w.prefetch_bytes) << ", workspace " << fmt_bytes(w.workspace_bytes);
+  if (!w.live.empty()) {
+    std::map<std::string, uint64_t> by_kind;
+    for (const auto& item : w.live)
+      by_kind[item.object < 0 ? "workspace" : hand_plan_object_kind_name(item.kind)] += item.bytes;
+    ss << "; by kind:";
+    for (const auto& [kind, bytes] : by_kind) ss << " " << kind << " " << fmt_bytes(bytes) << ";";
+  }
+  return ss.str();
+}
+
+}  // namespace
+
+const char* hand_plan_object_kind_name(ObjectKind kind) {
+  switch (kind) {
+    case ObjectKind::dense_weights: return "dense_weights";
+    case ObjectKind::expert_group: return "expert_group";
+    case ObjectKind::embed_weights: return "embed_weights";
+    case ObjectKind::head_weights: return "head_weights";
+    case ObjectKind::drafter_weights: return "drafter_weights";
+    case ObjectKind::kv_exact: return "kv_exact";
+    case ObjectKind::kv_draft: return "kv_draft";
+    case ObjectKind::recurrent_state: return "recurrent_state";
+    case ObjectKind::row_result: return "row_result";
+    case ObjectKind::feature_tap: return "feature_tap";
+    case ObjectKind::staging: return "staging";
+    case ObjectKind::graph: return "graph";
+  }
+  return "?";
+}
+
+bool parse_hand_plan_json(const std::string& text, HandPlan* out, std::string* err) {
+  if (!out) return fail(err, "hand plan: no output");
+  *out = {};
+  nlohmann::json j;
+  try {
+    j = nlohmann::json::parse(text);
+  } catch (const std::exception& e) {
+    return fail(err, std::string("hand plan JSON parse error: ") + e.what());
+  }
+  if (!j.is_object()) return fail(err, "hand plan root must be a JSON object");
+
+  static const char* const kTopKeys[] = {"name", "model", "description", "comment", "shape", "pull_ahead",
+                                         "ring_visits", "default_keep", "default", "rules"};
+  for (const auto& [k, v] : j.items()) {
+    bool known = false;
+    for (const char* key : kTopKeys) known |= k == key;
+    if (!known) return fail(err, "hand plan unknown top-level key '" + k + "'");
+    (void)v;
+  }
+
+  if (const auto it = j.find("name"); it != j.end()) {
+    if (!it->is_string()) return fail(err, "hand plan 'name' must be a string");
+    out->name = it->get<std::string>();
+  }
+  if (const auto it = j.find("model"); it != j.end()) {
+    if (!it->is_string()) return fail(err, "hand plan 'model' must be a string");
+    out->model = it->get<std::string>();
+  }
+  for (const char* key : {"description", "comment"}) {
+    if (const auto it = j.find(key); it != j.end() && !it->is_string())
+      return fail(err, std::string("hand plan '") + key + "' must be a string");
+  }
+
+  // shape (required: a plan file names the shape its request runs as)
+  const auto shape_it = j.find("shape");
+  if (shape_it == j.end() || !shape_it->is_object()) return fail(err, "hand plan 'shape' must be an object");
+  const nlohmann::json& shape = *shape_it;
+  for (const auto& [k, v] : shape.items()) {
+    if (k != "rows" && k != "width" && k != "order" && k != "sub_rows")
+      return fail(err, "hand plan unknown shape key '" + k + "'");
+    (void)v;
+  }
+  int rows = 0;
+  if (!int_field(shape, "rows", 1, 1 << 30, &rows, err, "hand plan shape")) return false;
+  int width = 0;
+  if (!int_field(shape, "width", 1, 1 << 30, &width, err, "hand plan shape")) return false;
+  if (rows == 0 && width == 0) return fail(err, "hand plan shape.rows must be a positive integer");
+  if (rows != 0 && width != 0 && rows != width)
+    return fail(err, "hand plan shape.rows (" + std::to_string(rows) + ") and shape.width (" +
+                         std::to_string(width) + ") disagree");
+  out->shape.rows = rows != 0 ? rows : width;
+  if (const auto it = shape.find("order"); it != shape.end()) {
+    if (!it->is_string()) return fail(err, "hand plan shape.order must be a string");
+    const std::string order = it->get<std::string>();
+    if (order == "layer_by_layer")
+      out->shape.order = ManifestOrder::layer_by_layer;
+    else if (order == "pass_by_pass")
+      out->shape.order = ManifestOrder::pass_by_pass;
+    else
+      return fail(err, "hand plan shape.order '" + order + "' must be 'pass_by_pass' or 'layer_by_layer'");
+  }
+  int sub_rows = 0;
+  if (!int_field(shape, "sub_rows", 0, 1 << 30, &sub_rows, err, "hand plan shape")) return false;
+  if (out->shape.order == ManifestOrder::layer_by_layer)
+    out->shape.sub_rows = sub_rows > 0 ? sub_rows : out->shape.rows;
+  else
+    out->shape.sub_rows = 0;  // pass_by_pass: one pass a visit, whatever sub_rows spelled (0 or rows)
+
+  // pull_ahead (canonical), or ring_visits x with pull_ahead = x - 1 ("keep x visits" is a ring of x)
+  int pull_ahead = 0, ring_visits = 0;
+  if (!int_field(j, "pull_ahead", 1, 1000000, &pull_ahead, err, "hand plan")) return false;
+  if (!int_field(j, "ring_visits", 2, 1000001, &ring_visits, err, "hand plan")) return false;
+  if (pull_ahead != 0 && ring_visits != 0 && pull_ahead != ring_visits - 1)
+    return fail(err, "hand plan pull_ahead (" + std::to_string(pull_ahead) + ") and ring_visits (" +
+                         std::to_string(ring_visits) + ") disagree: pull_ahead is ring_visits - 1");
+  out->pull_ahead = pull_ahead != 0 ? pull_ahead : (ring_visits != 0 ? ring_visits - 1 : 1);
+
+  // default_keep (canonical), or "default"
+  std::optional<Keep> default_keep;
+  for (const char* key : {"default_keep", "default"}) {
+    const auto it = j.find(key);
+    if (it == j.end()) continue;
+    Keep keep{};
+    if (!it->is_string() || !parse_keep(it->get<std::string>(), &keep))
+      return fail(err, std::string("hand plan '") + key + "' must be resident|streamed|lent|host_read");
+    if (default_keep.has_value() && *default_keep != keep)
+      return fail(err, "hand plan default_keep and default disagree");
+    default_keep = keep;
+  }
+  if (default_keep.has_value()) out->default_keep = *default_keep;
+
+  // rules, in file order
+  if (const auto it = j.find("rules"); it != j.end()) {
+    if (!it->is_array()) return fail(err, "hand plan 'rules' must be an array");
+    int index = 0;
+    for (const auto& rj : *it) {
+      const std::string where = "hand plan rule " + std::to_string(index);
+      ++index;
+      if (!rj.is_object()) return fail(err, where + " must be an object");
+      for (const auto& [k, v] : rj.items()) {
+        if (k != "kind" && k != "keep" && k != "hold_between_uses" && k != "layers" && k != "visits" &&
+            k != "parts")
+          return fail(err, where + " unknown key '" + k + "'");
+        (void)v;
+      }
+      HandPlanRule rule;
+      const auto kind_it = rj.find("kind");
+      if (kind_it == rj.end() || !kind_it->is_string())
+        return fail(err, where + " 'kind' must be a string naming an object kind");
+      const std::string kind_word = kind_it->get<std::string>();
+      if (!parse_kind(kind_word, &rule.kind))
+        return fail(err, where + " names unknown object kind '" + kind_word + "'");
+      const auto keep_it = rj.find("keep");
+      if (keep_it == rj.end() || !keep_it->is_string() || !parse_keep(keep_it->get<std::string>(), &rule.keep))
+        return fail(err, where + " 'keep' must be resident|streamed|lent|host_read");
+      if (const auto hold_it = rj.find("hold_between_uses"); hold_it != rj.end()) {
+        rule.has_hold_between_uses = true;
+        if (hold_it->is_boolean())
+          rule.hold_between_uses = hold_it->get<bool>() ? 1 : 0;
+        else if (hold_it->is_number_integer() && (hold_it->get<int64_t>() == 0 || hold_it->get<int64_t>() == 1))
+          rule.hold_between_uses = uint8_t(hold_it->get<int64_t>());
+        else
+          return fail(err, where + " 'hold_between_uses' must be 0, 1, true or false");
+      }
+      if (!parse_selector(rj, "layers", where.c_str(), &rule.has_layers, &rule.layers, err)) return false;
+      if (!parse_selector(rj, "visits", where.c_str(), &rule.has_visits, &rule.visits, err)) return false;
+      if (!parse_selector(rj, "parts", where.c_str(), &rule.has_parts, &rule.parts, err)) return false;
+      out->rules.push_back(std::move(rule));
+    }
+  }
+  return true;
+}
+
+bool load_hand_plan_file(const std::string& path, HandPlan* out, std::string* err) {
+  std::ifstream in(path);
+  if (!in) return fail(err, "cannot open hand plan file '" + path + "'");
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  return parse_hand_plan_json(ss.str(), out, err);
+}
+
+bool build_hand_plan_walk(const HandPlan& plan, const ResourceManifest& manifest, WalkPlan* out,
+                          std::string* err) {
+  if (!out) return fail(err, "hand plan: no output walk plan");
+  if (plan.pull_ahead < 1) return fail(err, "hand plan pull_ahead must be at least 1");
+
+  // Every selector must name objects the manifest has, of the rule's kind.  A kind-only rule over a kind this
+  // manifest (this phase, this shape) does not carry matches nothing and is allowed: e.g. a workspace/staging
+  // rule on a prefill manifest with no mover buffers, or a graph rule where no graph is declared.
+  for (size_t i = 0; i < plan.rules.size(); ++i) {
+    const HandPlanRule& rule = plan.rules[i];
+    const std::string where =
+        "hand plan rule " + std::to_string(i) + " for kind '" + hand_plan_object_kind_name(rule.kind) + "'";
+    const auto has_object = [&](auto&& pred) {
+      for (const auto& o : manifest.objects)
+        if (o.kind == rule.kind && pred(o)) return true;
+      return false;
+    };
+    if (rule.has_layers) {
+      for (int layer : rule.layers) {
+        if (!has_object([&](const interfaces::ResourceObject& o) {
+              return o.owner.kind == OwnerKind::layer && o.owner.index == layer;
+            }))
+          return fail(err, where + " names layer " + std::to_string(layer) +
+                               ", but the manifest has no object of that kind for layer " +
+                               std::to_string(layer));
+      }
+    }
+    if (rule.has_visits) {
+      for (int visit : rule.visits) {
+        if (!has_object([&](const interfaces::ResourceObject& o) {
+              return o.owner.kind == OwnerKind::visit && o.owner.index == visit;
+            }))
+          return fail(err, where + " names visit " + std::to_string(visit) +
+                               ", but the manifest has no object of that kind for visit " +
+                               std::to_string(visit));
+      }
+    }
+    if (rule.has_parts) {
+      for (int part : rule.parts) {
+        if (!has_object([&](const interfaces::ResourceObject& o) { return o.part == part; }))
+          return fail(err, where + " names part " + std::to_string(part) +
+                               ", but the manifest has no object of that kind with part " +
+                               std::to_string(part));
+      }
+    }
+  }
+
+  WalkPlan wp;
+  wp.keep.assign(manifest.objects.size(), plan.default_keep);
+  wp.hold_between_uses.assign(manifest.objects.size(), 0);
+  wp.pull_ahead = plan.pull_ahead;
+  for (const HandPlanRule& rule : plan.rules) {
+    for (const auto& o : manifest.objects) {
+      if (o.kind != rule.kind) continue;
+      if (rule.has_layers &&
+          !(o.owner.kind == OwnerKind::layer && contains(rule.layers, o.owner.index)))
+        continue;
+      if (rule.has_visits &&
+          !(o.owner.kind == OwnerKind::visit && contains(rule.visits, o.owner.index)))
+        continue;
+      if (rule.has_parts && !contains(rule.parts, o.part)) continue;
+      wp.keep[size_t(o.id)] = rule.keep;
+      if (rule.has_hold_between_uses) wp.hold_between_uses[size_t(o.id)] = rule.hold_between_uses;
+    }
+  }
+
+  // A graph exists only on the device (floor_plan's reason); streaming or lending one would price host bytes for
+  // an object with no host copy.  Refuse, naming the object, rather than silently keeping it resident.
+  for (const auto& o : manifest.objects) {
+    if (o.kind == ObjectKind::graph && wp.keep[size_t(o.id)] != Keep::resident)
+      return fail(err, "hand plan leaves graph object '" + o.name + "' (id " + std::to_string(o.id) + ") " +
+                           keep_name(wp.keep[size_t(o.id)]) +
+                           ", but a CUDA graph exists only on the device: a rule must keep it resident");
+  }
+
+  *out = std::move(wp);
+  return true;
+}
+
+ManifestRequest hand_plan_request(const HandPlan& plan, const ManifestRequest& base) {
+  ManifestRequest req = base;
+  req.phase = ManifestPhase::prefill;
+  req.rows = plan.shape.rows;
+  req.pass_rows = plan.shape.rows;
+  req.order = plan.shape.order;
+  req.sub_rows = plan.shape.order == ManifestOrder::layer_by_layer
+                     ? effective_sub_rows(plan.shape.rows, plan.shape.sub_rows)
+                     : 0;
+  return req;
+}
+
+bool check_hand_plan_shape(const HandPlan& plan, const ManifestRequest& actual, std::string* err) {
+  const EffectiveShape want =
+      effective_shape(plan.shape.rows, plan.shape.rows, plan.shape.order, plan.shape.sub_rows);
+  if (actual.phase != ManifestPhase::prefill)
+    return fail(err, "hand plan shape mismatch: plan names a prefill shape (" + describe_shape(want) +
+                         "), but the request runs phase " +
+                         (actual.phase == ManifestPhase::decode ? "decode" : "unknown"));
+  const int actual_rows = actual.rows > 0 ? actual.rows : actual.pass_rows;
+  const EffectiveShape got = effective_shape(actual_rows, actual.pass_rows, actual.order, actual.sub_rows);
+  if (got.rows != want.rows || got.pass_rows != want.pass_rows || got.order != want.order ||
+      got.sub_rows != want.sub_rows)
+    return fail(err, "hand plan shape mismatch: plan names (" + describe_shape(want) +
+                         "), but the request actually runs (" + describe_shape(got) + ")");
+  return true;
+}
+
+bool check_hand_plan_fit(const WalkResult& wr, const ResourceManifest& m, uint64_t device_budget_bytes,
+                         uint64_t pinned_budget_bytes, std::string* err) {
+  if (!wr.valid)
+    return fail(err, std::string("hand plan walk failed: ") + (wr.error ? wr.error : "invalid manifest"));
+  if (device_budget_bytes > 0 && wr.peak_bytes > device_budget_bytes)
+    return fail(err, "hand plan does not fit the device budget at " + live_at_peak(wr, m) + ": peak live " +
+                         fmt_bytes(wr.peak_bytes) + " exceeds budget " + fmt_bytes(device_budget_bytes) +
+                         " by shortfall " + fmt_bytes(wr.peak_bytes - device_budget_bytes));
+  if (pinned_budget_bytes > 0 && wr.host_bytes_needed > pinned_budget_bytes)
+    return fail(err, "hand plan does not fit the pinned host budget at " + live_at_peak(wr, m) +
+                         ": host-backed objects need " + fmt_bytes(wr.host_bytes_needed) + ", budget " +
+                         fmt_bytes(pinned_budget_bytes) + ", shortfall " +
+                         fmt_bytes(wr.host_bytes_needed - pinned_budget_bytes));
+  return true;
+}
+
+}  // namespace flyx::plan

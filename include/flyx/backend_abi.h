@@ -2148,7 +2148,7 @@ typedef struct {
 
 typedef struct {
   uint32_t struct_size;
-  uint32_t phase;  /* 0 = prefill, 1 = decode, 2 = load VA reservation (reserve VA & probe VMM cost, no pool prewarm) */
+  uint32_t phase;  /* 0 = prefill, 1 = decode */
   int32_t rows;
   int32_t pass_rows;
   int32_t sub_rows;

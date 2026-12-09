@@ -312,10 +312,8 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
   plan_order_ = plan->order;
   has_plan_ = true;
 
-  // Phase 4: prewarm pools for currently migrated (active) classes on executable pass plans (phase 0=prefill,
-  // 1=decode) so serving makes zero cuMemCreate calls. Phase 2 (load VA reservation across candidate shapes) reserves
-  // VAs and reports measured VMM costs without prewarming physical pools to an unrunnable worst-case grid.
-  if (active_classes_mask_ != 0 && plan->phase != 2u) {
+  // Phase 4: prewarm pools at load for currently migrated (active) classes so serving makes zero cuMemCreate calls.
+  if (active_classes_mask_ != 0) {
     // Compute granule-rounded peak device granules for active classes across steps, and total host backing bytes
     // needed by active write-back targets that do not already have external host pointers.
     auto is_active = [&](int tid) -> bool {

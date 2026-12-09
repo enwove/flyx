@@ -13711,18 +13711,18 @@ bool Engine::movable_open_layout(const flyx_open_options& oo, std::vector<flyx_l
 
 bool Engine::publish_load_resource_manifest(std::string* err) {
   resource_plan_error_.clear();
-  resource_plan_file_.reset();
+  hand_plan_.reset();
 
-  // If the caller supplied a hand-written --resource-plan file, parse it first (even before checking backend hook).
-  if (!opt_.resource_plan_path.empty()) {
-    plan::ResourcePlanFile pf;
+  // If the caller supplied a hand-written plan file, parse it first (even before checking backend hook).
+  if (!opt_.resource_plan_file.empty()) {
+    plan::HandPlan hand_plan;
     std::string why;
-    if (!plan::load_resource_plan_file(opt_.resource_plan_path, &pf, &why)) {
+    if (!plan::load_hand_plan_file(opt_.resource_plan_file, &hand_plan, &why)) {
       resource_plan_error_ = why;
       if (err) *err = why;
       return false;
     }
-    resource_plan_file_ = std::move(pf);
+    hand_plan_ = std::move(hand_plan);
   }
 
   if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_)) return true;
@@ -13748,8 +13748,8 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
 
   interfaces::ResourceManifest manifest = model_->resource_manifest(primary_req);
   if (manifest.objects.empty()) {
-    if (resource_plan_file_) {
-      const std::string why = "resource plan file specified, but this model does not expose a resource manifest";
+    if (hand_plan_) {
+      const std::string why = "hand plan file specified, but this model does not expose a resource manifest";
       resource_plan_error_ = why;
       if (err) *err = why;
       return false;
@@ -13790,46 +13790,51 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
     absorb(model_->resource_manifest(dec_req));
   }
 
-  // Validate hand-written plan file against the manifest and VRAM/pinned budgets per the walk.
-  if (resource_plan_file_) {
-    interfaces::ManifestRequest check_req = primary_req;
-    if (resource_plan_file_->width > 0) {
-      check_req.rows = std::min(resource_plan_file_->width, max_prefill);
-      check_req.pass_rows = check_req.rows;
-    }
-    if (resource_plan_file_->order == "layer_by_layer" && resource_plan_file_->sub_rows > 0) {
-      check_req.order = interfaces::ManifestOrder::layer_by_layer;
-      check_req.sub_rows = resource_plan_file_->sub_rows;
-    } else if (resource_plan_file_->order == "pass_by_pass") {
-      check_req.order = interfaces::ManifestOrder::pass_by_pass;
-      check_req.sub_rows = 0;
-    }
-    const interfaces::ResourceManifest check_m = model_->resource_manifest(check_req);
+  // Validate a hand-written plan file at load: walk its own shape's manifest (detail on, for the refusal's
+  // by-kind breakdown) and refuse it if the peak live bytes or the host-backed bytes exceed the budgets the
+  // engine already knows (device total less the reserve floor; the backend's pinned capacity).
+  if (hand_plan_) {
+    const interfaces::ResourceManifest check_m =
+        model_->resource_manifest(plan::hand_plan_request(*hand_plan_, primary_req));
     absorb(check_m);
-    plan::WalkPlan wp;
-    std::string why;
-    if (!plan::build_walk_plan_from_file(*resource_plan_file_, check_m, &wp, &why)) {
+    if (check_m.objects.empty()) {
+      const std::string why = "hand plan file specified, but this model does not expose a resource manifest";
       resource_plan_error_ = why;
       if (err) *err = why;
       return false;
     }
-    const plan::WalkResult check_wr = plan::walk(check_m, wp);
-    const uint64_t vram_budget = device_.mem_total > device_.reserve_floor ? (device_.mem_total - device_.reserve_floor)
-                                                                           : device_.mem_total;
+    plan::WalkPlan wp;
+    std::string why;
+    if (!plan::build_hand_plan_walk(*hand_plan_, check_m, &wp, &why)) {
+      resource_plan_error_ = why;
+      if (err) *err = why;
+      return false;
+    }
+    plan::WalkOptions detail;
+    detail.detail = true;
+    const plan::WalkResult check_wr = plan::walk(check_m, wp, detail);
+    if (!check_wr.valid) {
+      why = std::string("hand plan walk failed: ") + (check_wr.error ? check_wr.error : "invalid manifest");
+      resource_plan_error_ = why;
+      if (err) *err = why;
+      return false;
+    }
+    const uint64_t vram_budget =
+        device_.mem_total > device_.reserve_floor ? (device_.mem_total - device_.reserve_floor) : device_.mem_total;
     uint64_t pinned_budget = 0;
     if (api_->host_pinned) {
       uint64_t usage = 0, cap = 0;
       if (api_->host_pinned(&usage, &cap) == 0 && cap > 0) pinned_budget = cap;
     }
-    if (!plan::check_resource_plan_fit(check_wr, vram_budget, pinned_budget, &why)) {
+    if (!plan::check_hand_plan_fit(check_wr, check_m, vram_budget, pinned_budget, &why)) {
       resource_plan_error_ = why;
       if (err) *err = why;
       return false;
     }
     if (opt_.verbose) {
-      log::info("flyx: resource plan '%s' validated: peak %.1f MiB (step %d), host %.1f MiB, pull_ahead=%d",
-                opt_.resource_plan_path.c_str(), double(check_wr.peak_bytes) / double(1ull << 20), check_wr.peak_step,
-                double(check_wr.host_bytes_needed) / double(1ull << 20), wp.pull_ahead);
+      log::info("flyx: hand plan '%s' validated: peak %.1f MiB (step %d), host %.1f MiB, pull_ahead=%d",
+                opt_.resource_plan_file.c_str(), double(check_wr.peak_bytes) / double(1ull << 20),
+                check_wr.peak_step, double(check_wr.host_bytes_needed) / double(1ull << 20), wp.pull_ahead);
     }
   }
 
@@ -13843,7 +13848,6 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
   }
   plan::FlatResourcePlan flat =
       plan::flatten_resource_plan(manifest, wr, primary_req, max_ws_bytes, &max_obj_bytes);
-  flat.mutable_c_plan()->phase = 2u;  // load-time VA reservation + VMM cost probe (no physical pool prewarm)
   flyx_res_vmm_cost measured_vmm{};
   flat.mutable_c_plan()->out_vmm_cost = &measured_vmm;
   if (api_->set_resource_plan(bm_, flat.c_plan()) != 0) {
@@ -13896,12 +13900,16 @@ void Engine::publish_prefill_resource_plan(const Session& s, int rows, const pla
   const interfaces::ResourceManifest manifest = model_->resource_manifest(req);
   if (manifest.objects.empty()) return;
 
+  // The one hook: with a hand plan file, its walk plan replaces floor_plan() here (load already parsed and
+  // fit-checked it); a request whose shape is not the plan's shape is refused (logged, nothing published)
+  // rather than silently run on floor placement.
   plan::WalkPlan wp = plan::floor_plan(manifest);
-  if (resource_plan_file_) {
+  if (hand_plan_) {
     std::string why;
-    if (!plan::build_walk_plan_from_file(*resource_plan_file_, manifest, &wp, &why)) {
+    if (!plan::check_hand_plan_shape(*hand_plan_, req, &why) ||
+        !plan::build_hand_plan_walk(*hand_plan_, manifest, &wp, &why)) {
       resource_plan_error_ = why;
-      log::warn("flyx: prefill resource plan file failed: %s", why.c_str());
+      log::warn("flyx: hand plan refused for this prefill: %s", why.c_str());
       return;
     }
   }

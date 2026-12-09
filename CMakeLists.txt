@@ -206,7 +206,7 @@ add_library(flyx_core STATIC
   core/plan/pass_pricer.cpp
   core/plan/price.cpp
   core/plan/residency.cpp
-  core/plan/resource_plan_file.cpp
+  core/plan/hand_plan.cpp
   core/plan/resource_walk.cpp
   core/plan/series_bound.cpp
   core/plan/split_passes.cpp
