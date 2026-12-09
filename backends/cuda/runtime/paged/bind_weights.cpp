@@ -492,20 +492,32 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
     obj.weight_layers.assign(wl_list.begin(), wl_list.end());
     obj.blocks = std::move(blocks);
     obj.packed_bytes = probe.total_bytes;
-    obj.host.allocate(m, slab_bytes, rec.host_pageable, st.device, st.host_granule);
-    if (slab_bytes > probe.total_bytes) {
-      // Zero-pad slack between packed weights and manifest logical_bytes so whole-object copies are deterministic.
-      if (obj.host.gpu_accessible)
-        CK(cudaMemsetAsync(obj.host.ptr() + probe.total_bytes, 0, slab_bytes - probe.total_bytes, st.copy_stream));
-      else
-        std::memset(obj.host.ptr() + probe.total_bytes, 0, slab_bytes - probe.total_bytes);
+    if (rt.is_session_resident_object(tid)) {
+      // Stays resident in every session plan: migrate directly into fixed-VA VRAM with no HostSlab allocation.
+      rt.pin_resident_object(tid, slab_bytes);
+      uint8_t* const dev_dst = const_cast<uint8_t*>(rt.resident_device_ptr(tid));
+      if (slab_bytes > probe.total_bytes) {
+        CK(cudaMemsetAsync(dev_dst + probe.total_bytes, 0, slab_bytes - probe.total_bytes, st.copy_stream));
+      }
+      auto copied = ring->extract_blocks_for_paged(m, obj.blocks, dev_dst, slab_bytes, st.copy_stream);
+      CK(cudaStreamSynchronize(st.copy_stream));
+      obj.fixups = std::move(copied.fixups);
+      st.resident_populated[tid] = slab_bytes;
+    } else {
+      obj.host.allocate(m, slab_bytes, rec.host_pageable, st.device, st.host_granule);
+      if (slab_bytes > probe.total_bytes) {
+        // Zero-pad slack between packed weights and manifest logical_bytes so whole-object copies are deterministic.
+        if (obj.host.gpu_accessible)
+          CK(cudaMemsetAsync(obj.host.ptr() + probe.total_bytes, 0, slab_bytes - probe.total_bytes, st.copy_stream));
+        else
+          std::memset(obj.host.ptr() + probe.total_bytes, 0, slab_bytes - probe.total_bytes);
+      }
+      auto copied = ring->extract_blocks_for_paged(m, obj.blocks, obj.host.ptr(), slab_bytes, st.copy_stream);
+      CK(cudaStreamSynchronize(st.copy_stream));
+      sample_peak_host();
+      obj.fixups = std::move(copied.fixups);
+      tbl.bind_external_host(tid, obj.host.ptr(), /*has_copy=*/true, slab_bytes);
     }
-    auto copied = ring->extract_blocks_for_paged(m, obj.blocks, obj.host.ptr(), slab_bytes, st.copy_stream);
-    CK(cudaStreamSynchronize(st.copy_stream));
-    sample_peak_host();
-    obj.fixups = std::move(copied.fixups);
-
-    tbl.bind_external_host(tid, obj.host.ptr(), /*has_copy=*/true, slab_bytes);
     ring->release_paged_blocks(m, obj.blocks);
     sample_peak_host();
 
@@ -603,12 +615,14 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
     }
 
     // Allocate up to two packed host slabs per physical layer (pinned VMM for rec.host_pageable==false,
-    // private pageable for rec.host_pageable==true), sliced strictly back-to-back per tier so StepExecutor
-    // coalesces adjacent pulls cleanly while obeying every group's plan tier.
+    // private pageable for rec.host_pageable==true), covering ONLY groups that move off GPU in at least one
+    // session plan; session-permanent resident groups migrate directly to fixed-VA VRAM with no host copy.
+    // Remaining groups per tier are sliced back-to-back so StepExecutor coalesces adjacent pulls cleanly.
     auto copy_packed_layer = [&](PendingExpert& pe) {
       const int n_groups = int(pe.el.groups.size());
       std::vector<size_t> group_off(size_t(n_groups), 0);
       std::vector<uint8_t> group_pageable(size_t(n_groups), 0);
+      std::vector<uint8_t> group_no_host(size_t(n_groups), 0);
       size_t total_pinned_bytes = 0;
       size_t total_pageable_bytes = 0;
       for (int gi = 0; gi < n_groups; ++gi) {
@@ -634,14 +648,19 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
         entry.layout = lo;
         entry.packed_bytes = need;
         entry.slab_bytes = slab_bytes;
-        entry.gpu_accessible = !rec.host_pageable;
-        group_pageable[size_t(gi)] = rec.host_pageable ? 1 : 0;
-        if (rec.host_pageable) {
-          group_off[size_t(gi)] = total_pageable_bytes;
-          total_pageable_bytes += slab_bytes;
+        if (rt.is_session_resident_object(tid)) {
+          group_no_host[size_t(gi)] = 1;
+          entry.gpu_accessible = false;
         } else {
-          group_off[size_t(gi)] = total_pinned_bytes;
-          total_pinned_bytes += slab_bytes;
+          entry.gpu_accessible = !rec.host_pageable;
+          group_pageable[size_t(gi)] = rec.host_pageable ? 1 : 0;
+          if (rec.host_pageable) {
+            group_off[size_t(gi)] = total_pageable_bytes;
+            total_pageable_bytes += slab_bytes;
+          } else {
+            group_off[size_t(gi)] = total_pinned_bytes;
+            total_pinned_bytes += slab_bytes;
+          }
         }
       }
 
@@ -651,6 +670,18 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
       uint8_t* const pageable_base = pe.el.layer_host_pageable.ptr();
       for (int gi = 0; gi < n_groups; ++gi) {
         auto& entry = pe.el.groups[size_t(gi)];
+        if (group_no_host[size_t(gi)]) {
+          rt.pin_resident_object(entry.tid, entry.slab_bytes);
+          uint8_t* const dev_dst = const_cast<uint8_t*>(rt.resident_device_ptr(entry.tid));
+          if (entry.slab_bytes > entry.packed_bytes) {
+            CK(cudaMemsetAsync(dev_dst + entry.packed_bytes, 0, entry.slab_bytes - entry.packed_bytes, st.copy_stream));
+          }
+          mapped_exp.copy_group_to_host(*pe.old_pair, entry.layout, entry.first_expert, entry.count, dev_dst,
+                                        entry.slab_bytes, st.copy_stream);
+          st.resident_populated[entry.tid] = entry.slab_bytes;
+          entry.host_ptr = nullptr;
+          continue;
+        }
         entry.host_ptr = (group_pageable[size_t(gi)] ? pageable_base : pinned_base) + group_off[size_t(gi)];
         if (entry.slab_bytes > entry.packed_bytes) {
           if (entry.gpu_accessible) {
@@ -662,7 +693,7 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
         }
         mapped_exp.copy_group_to_host(*pe.old_pair, entry.layout, entry.first_expert, entry.count, entry.host_ptr,
                                       entry.slab_bytes, st.copy_stream);
-        tbl.bind_external_host(entry.tid, entry.host_ptr, /*has_copy=*/true, entry.slab_bytes, layer_base);
+        tbl.bind_external_host(entry.tid, entry.host_ptr, /*has_copy=*/true, entry.slab_bytes);
       }
     };
 
@@ -724,48 +755,68 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
       sample_peak_host();
     }
 
-    // Phase B: remaining all-resident layers (tiers strictly obey tbl.get(tid).host_pageable).
-    for (auto& pe : phase_b) {
-      copy_packed_layer(pe);
-      CK(cudaStreamSynchronize(st.copy_stream));
-      sample_peak_host();
-      finalize_expert_layer(pe);
-      sample_peak_host();
+    // Phase B: all-resident layers (tiers strictly obey tbl.get(tid).host_pageable); migrate layers needing
+    // host copies first so legacy VRAM is freed before session-permanent resident layers pin fixed-VA VRAM directly.
+    auto layer_has_session_resident = [&](const PendingExpert& pe) {
+      for (int tid : *pe.tids) {
+        if (rt.is_session_resident_object(tid)) return true;
+      }
+      return false;
+    };
+    for (int pass = 0; pass < 2; ++pass) {
+      for (auto& pe : phase_b) {
+        if (layer_has_session_resident(pe) != (pass == 1)) continue;
+        copy_packed_layer(pe);
+        CK(cudaStreamSynchronize(st.copy_stream));
+        sample_peak_host();
+        finalize_expert_layer(pe);
+        sample_peak_host();
+      }
     }
   }
 
-  // 3. Migrate dense layers 0..P-1 and head (all visits sharing physical layer `p` merged into one object).
-  for (const auto& [p, tid] : dense_tids) {
-    if (p < 0 || size_t(p) >= phys_wls.size())
-      throw std::out_of_range("paged bind_weights: dense_weights layer " + std::to_string(p) + " out of range");
-    migrate_dense_obj(tid, ObjectClass::dense_weights, p, phys_wls[size_t(p)]);
-  }
-  if (head_wl >= 0) {
-    const int hw[1] = {head_wl};
-    migrate_dense_obj(head_tid, ObjectClass::head_weights, -1, hw);
+  // 3. Migrate dense layers 0..P-1 and head (host-backed first, then session-permanent resident).
+  for (int pass = 0; pass < 2; ++pass) {
+    for (const auto& [p, tid] : dense_tids) {
+      if (p < 0 || size_t(p) >= phys_wls.size())
+        throw std::out_of_range("paged bind_weights: dense_weights layer " + std::to_string(p) + " out of range");
+      if (rt.is_session_resident_object(tid) != (pass == 1)) continue;
+      migrate_dense_obj(tid, ObjectClass::dense_weights, p, phys_wls[size_t(p)]);
+    }
+    if (head_wl >= 0 && rt.is_session_resident_object(head_tid) == (pass == 1)) {
+      const int hw[1] = {head_wl};
+      migrate_dense_obj(head_tid, ObjectClass::head_weights, -1, hw);
+    }
   }
 
   st.migrated = true;
   if (m->verbose) {
-    size_t pinned_total = 0, pageable_total = 0;
+    size_t pinned_total = 0, pageable_total = 0, no_host_resident_total = 0;
     auto tally = [&](const HostSlab& s) {
       if (s.vmm_va) pinned_total += s.vmm_bytes;
       else if (s.pageable_ptr) pageable_total += (s.logical_bytes + 255) & ~size_t(255);
     };
-    for (const auto& d : st.dense_objs) tally(d.host);
+    for (const auto& d : st.dense_objs) {
+      tally(d.host);
+      if (!d.host.ptr() && rt.is_session_resident_object(d.tid)) no_host_resident_total += tbl.get(d.tid).logical_bytes;
+    }
     for (const auto& el : st.expert_layers) {
       tally(el.layer_host_pinned);
       tally(el.layer_host_pageable);
-      for (const auto& ge : el.groups) tally(ge.owned_host);
+      for (const auto& ge : el.groups) {
+        tally(ge.owned_host);
+        if (!ge.host_ptr && rt.is_session_resident_object(ge.tid)) no_host_resident_total += ge.slab_bytes;
+      }
     }
     sample_peak_host();
     std::fprintf(stderr,
                  "flyx-cuda: paged weights migrated: %zu dense/embed/head objects, %zu expert layers, "
-                 "host_pinned=%.1f MiB, host_pageable=%.1f MiB, legacy_freed=%.1f MiB, peak_host=%.1f MiB, "
-                 "legacy_dev=%.1f MiB\n",
+                 "host_pinned=%.1f MiB, host_pageable=%.1f MiB, session_resident_no_host=%.1f MiB, "
+                 "legacy_freed=%.1f MiB, peak_host=%.1f MiB, legacy_dev=%.1f MiB\n",
                  st.dense_objs.size(), st.expert_layers.size(), double(pinned_total) / double(1 << 20),
-                 double(pageable_total) / double(1 << 20), double(legacy_before) / double(1 << 20),
-                 double(peak_host_bytes) / double(1 << 20), double(m->bytes) / double(1 << 20));
+                 double(pageable_total) / double(1 << 20), double(no_host_resident_total) / double(1 << 20),
+                 double(legacy_before) / double(1 << 20), double(peak_host_bytes) / double(1 << 20),
+                 double(m->bytes) / double(1 << 20));
   }
 }
 
@@ -881,6 +932,13 @@ void bind_paged_weights(flyx_bmodel* m) {
     const auto& rec = tbl.get(obj.tid);
     const bool resident = is_object_resident(rt, obj.tid);
     const bool streamed = !resident && streamed_tids.count(obj.tid) != 0;
+    if (!obj.host.ptr()) {
+      if (!resident && !lists.steps.empty()) {
+        throw std::logic_error("paged bind_weights: object " + rec.name +
+                               " is session-resident with no host copy and cannot move off GPU");
+      }
+      continue;
+    }
     check_tier_invariant(rec, resident, streamed, !obj.host.gpu_accessible, "object");
   }
   for (const auto& el : st.expert_layers) {
@@ -888,6 +946,13 @@ void bind_paged_weights(flyx_bmodel* m) {
       const auto& rec = tbl.get(ge.tid);
       const bool resident = is_object_resident(rt, ge.tid);
       const bool streamed = !resident && streamed_tids.count(ge.tid) != 0;
+      if (!ge.host_ptr) {
+        if (!resident && !lists.steps.empty()) {
+          throw std::logic_error("paged bind_weights: expert_group " + rec.name +
+                                 " is session-resident with no host copy and cannot move off GPU");
+        }
+        continue;
+      }
       check_tier_invariant(rec, resident, streamed, !ge.gpu_accessible, "expert_group");
     }
   }
@@ -916,6 +981,10 @@ void bind_paged_weights(flyx_bmodel* m) {
       const bool resident = is_object_resident(rt, obj.tid);
       const bool streamed = !resident && streamed_tids.count(obj.tid) != 0;
       if (!resident && !streamed && !obj.host.gpu_accessible) {
+        if (!obj.host.ptr()) {
+          throw std::logic_error("paged bind_weights: object " + rec.name +
+                                 " has no host copy and cannot re-tier to pinned host");
+        }
         const size_t copy_bytes = obj.host.logical_bytes > 0 ? obj.host.logical_bytes : rec.logical_bytes;
         HostSlab next_host;
         next_host.allocate(m, copy_bytes, /*host_pageable=*/false, st.device, st.host_granule);
@@ -936,6 +1005,10 @@ void bind_paged_weights(flyx_bmodel* m) {
         const bool resident = is_object_resident(rt, ge.tid);
         const bool streamed = !resident && streamed_tids.count(ge.tid) != 0;
         if (!resident && !streamed && !ge.gpu_accessible) {
+          if (!ge.host_ptr) {
+            throw std::logic_error("paged bind_weights: expert_group " + tbl.get(ge.tid).name +
+                                   " has no host copy and cannot re-tier to pinned host");
+          }
           retier_idxs.push_back(gi);
           moving[size_t(gi)] = 1;
         }
@@ -1008,6 +1081,10 @@ void bind_paged_weights(flyx_bmodel* m) {
     const size_t n = tbl.get(tid).logical_bytes;
     auto it = st.resident_populated.find(tid);
     if (it == st.resident_populated.end() || it->second != n) {
+      if (!host_ptr) {
+        throw std::logic_error("paged bind_weights: resident object " + tbl.get(tid).name +
+                               " has no host copy (cannot repopulate after eviction)");
+      }
       copy_resident_object(rt, tid, host_ptr, n, host_gpu_accessible, &pageable_stage_buf, &pageable_stage_cap,
                            st.copy_stream);
       st.resident_populated[tid] = n;

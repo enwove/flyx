@@ -953,5 +953,31 @@ int main() {
     check(peak_live_objs <= 12 && peak_bytes <= 12ull * one_hidden_bytes && peak_bytes < whole_segment_bytes / 4,
           "B1: live-root direct row GC bounds peak mapped bytes to live-slice need (<= 12x288 MiB vs 49x288 MiB)");
   }
+  {
+    // Part 1 physics: a weight kept resident for the whole pass needs a host copy ONLY if another phase in the
+    // session (e.g. decode layout) moves it off the GPU.
+    ResourceManifest m;
+    const int w0 = add(m, "w0", ObjectKind::dense_weights, OwnerKind::layer, 0, 300);
+    const int w1 = add(m, "w1", ObjectKind::dense_weights, OwnerKind::layer, 1, 500);
+    const auto rd = [](int o, uint64_t b) { return StepUse{o, 0, b, Access::read, 0, 0, 0, 0}; };
+    m.steps.push_back(step("s0", 0, {rd(w0, 300)}));
+    m.steps.push_back(step("s1", 0, {rd(w1, 500)}));
+
+    plan::WalkPlan wp = plan::keep_everything(m, plan::Keep::resident);
+    const auto single = plan::walk(m, wp);
+    check(single.valid && single.resident_bytes == 800 && single.host_bytes_ever_needed == 0 &&
+              single.host_peak_bytes == 0 && single.pageable_bytes == 0 && single.other_phase_host_bytes == 0,
+          "resident weights need zero host copy when no other phase moves them off GPU");
+
+    wp.moves_off_device_in_other_phase = {0, 1};  // w1 moves off GPU in decode; w0 stays resident in both phases
+    const auto two_phase = plan::walk(m, wp);
+    check(two_phase.valid && two_phase.resident_bytes == 800 && two_phase.host_bytes_ever_needed == 500 &&
+              two_phase.host_peak_bytes == 500 && two_phase.pageable_bytes == 0 &&
+              two_phase.other_phase_host_bytes == 500,
+          "only the resident weight evicted by another phase counts a host copy");
+
+    wp.moves_off_device_in_other_phase = {0};
+    check(!plan::walk(m, wp).valid, "mismatched moves_off_device_in_other_phase length is refused");
+  }
   return test::finish("resource_walk_test");
 }

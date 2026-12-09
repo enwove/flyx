@@ -13933,6 +13933,7 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
     lbl_req.sub_rows = 8192;
     absorb(model_->resource_manifest(lbl_req));
   }
+  interfaces::ResourceManifest dec_manifest;
   {
     interfaces::ManifestRequest dec_req = primary_req;
     dec_req.phase = interfaces::ManifestPhase::decode;
@@ -13941,11 +13942,21 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
     dec_req.pass_rows = 0;
     dec_req.sub_rows = 0;
     dec_req.round_rows = FLYX_MAX_WIDE_ROWS;
-    absorb(model_->resource_manifest(dec_req));
+    dec_manifest = model_->resource_manifest(dec_req);
+    absorb(dec_manifest);
   }
 
-  // Query default decode residency before validating any hand plan: any object decode accesses directly from the GPU
-  // (Keep::host_read) must stay pinned for the entire session (no per-phase re-tiering between prefill and decode).
+  // Query default decode residency once before validating any hand plan:
+  // 1. Any weight kept Keep::resident across both the prefill plan and default decode never leaves the GPU
+  //    and needs NO host copy (solver branch); weights that decode moves off GPU (`decode_off_gpu_keys`)
+  //    keep a host copy across prefill too (`moves_off_device_in_other_phase`).
+  // 2. Any object decode accesses directly from the GPU (`Keep::host_read`) must stay pinned for the entire
+  //    session (`session_pinned_keys_`) so prefill/decode transitions never re-tier.
+  auto is_weight_kind = [](interfaces::ObjectKind k) {
+    return k == interfaces::ObjectKind::dense_weights || k == interfaces::ObjectKind::expert_group ||
+           k == interfaces::ObjectKind::embed_weights || k == interfaces::ObjectKind::head_weights ||
+           k == interfaces::ObjectKind::drafter_weights;
+  };
   default_resource_layers_.clear();
   active_resource_phase_ = -1;
   {
@@ -13954,24 +13965,19 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
       default_resource_layers_ = std::move(open_facts.current);
     }
   }
-  if (!default_resource_layers_.empty()) {
-    interfaces::ManifestRequest dec_pin_req = primary_req;
-    dec_pin_req.phase = interfaces::ManifestPhase::decode;
-    dec_pin_req.order = interfaces::ManifestOrder::pass_by_pass;
-    dec_pin_req.rows = 1;
-    dec_pin_req.pass_rows = 1;
-    dec_pin_req.sub_rows = 0;
-    dec_pin_req.round_rows = 1;
-    const interfaces::ResourceManifest dec_m = model_->resource_manifest(dec_pin_req);
-    if (!dec_m.objects.empty()) {
-      plan::WalkPlan dec_wp = plan::floor_plan(dec_m);
-      if (apply_layer_residency_to_walk(dec_m, default_resource_layers_, /*decode_phase=*/true, nullptr, nullptr,
-                                        &dec_wp, nullptr)) {
-        for (const auto& o : dec_m.objects) {
-          if (dec_wp.keep[size_t(o.id)] == plan::Keep::host_read) {
-            const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
-            session_pinned_keys_.insert(k);
-          }
+  std::unordered_set<uint64_t> decode_off_gpu_keys;
+  if (!default_resource_layers_.empty() && !dec_manifest.objects.empty()) {
+    plan::WalkPlan dec_wp = plan::floor_plan(dec_manifest);
+    if (apply_layer_residency_to_walk(dec_manifest, default_resource_layers_, /*decode_phase=*/true, nullptr, nullptr,
+                                      &dec_wp, nullptr)) {
+      for (const auto& o : dec_manifest.objects) {
+        const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
+        if (dec_wp.keep[size_t(o.id)] == plan::Keep::host_read) {
+          session_pinned_keys_.insert(k);
+        }
+        if (is_weight_kind(o.kind) && o.id >= 0 && size_t(o.id) < dec_wp.keep.size() &&
+            dec_wp.keep[size_t(o.id)] != plan::Keep::resident) {
+          decode_off_gpu_keys.insert(k);
         }
       }
     }
@@ -13982,6 +13988,7 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
   // budgets the engine already knows.
   uint64_t hand_plan_host_peak = 0;
   std::unordered_map<uint64_t, uint8_t> hand_pageable_by_key;
+  std::unordered_set<uint64_t> session_resident_keys;
   if (hand_plan_) {
     const interfaces::ResourceManifest check_m =
         model_->resource_manifest(plan::hand_plan_request(*hand_plan_, primary_req));
@@ -14004,6 +14011,22 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
       if (size_t(o.id) < wp.host_pageable.size()) {
         const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
         hand_pageable_by_key[k] = wp.host_pageable[size_t(o.id)];
+      }
+    }
+    if (!decode_off_gpu_keys.empty()) {
+      wp.moves_off_device_in_other_phase.assign(check_m.objects.size(), 0);
+      for (const auto& o : check_m.objects) {
+        const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
+        if (decode_off_gpu_keys.count(k) != 0) wp.moves_off_device_in_other_phase[size_t(o.id)] = 1;
+      }
+    }
+    if (!default_resource_layers_.empty()) {
+      for (const auto& o : check_m.objects) {
+        if (!is_weight_kind(o.kind)) continue;
+        const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
+        if (wp.keep[size_t(o.id)] == plan::Keep::resident && decode_off_gpu_keys.count(k) == 0) {
+          session_resident_keys.insert(k);
+        }
       }
     }
     plan::WalkOptions detail;
@@ -14050,14 +14073,15 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
       log::info(
           "flyx: hand plan '%s' validated: held peak %.1f MiB (step %d, arena %.1f MiB, waste %.1f MiB), "
           "logical peak %.1f MiB (step %d), pinned peak %.1f MiB (step %d, stage_ring %.1f MiB), "
-          "private pageable %.1f MiB, pull_ahead=%d, stage_ahead=%d",
+          "private pageable %.1f MiB, other-phase host %.1f MiB, pull_ahead=%d, stage_ahead=%d",
           opt_.resource_plan_file.c_str(), double(check_wr.held_peak_bytes) / double(1ull << 20),
           check_wr.held_peak_step, double(check_wr.stream_arena_bytes) / double(1ull << 20),
           double(check_wr.arena_packing_waste_bytes) / double(1ull << 20),
           double(check_wr.peak_bytes) / double(1ull << 20), check_wr.peak_step,
           double(check_wr.host_peak_bytes) / double(1ull << 20), check_wr.host_peak_step,
           double(check_wr.stage_ring_bytes) / double(1ull << 20),
-          double(check_wr.private_pageable_bytes) / double(1ull << 20), wp.pull_ahead, wp.stage_ahead);
+          double(check_wr.private_pageable_bytes) / double(1ull << 20),
+          double(check_wr.other_phase_host_bytes) / double(1ull << 20), wp.pull_ahead, wp.stage_ahead);
     }
   }
 
@@ -14076,6 +14100,18 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
         }
       }
       plan::apply_pinned_object_keys(manifest, session_pinned_keys_, &load_wp);
+    }
+    if (!decode_off_gpu_keys.empty()) {
+      load_wp.moves_off_device_in_other_phase.assign(manifest.objects.size(), 0);
+      for (const auto& o : manifest.objects) {
+        const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
+        if (decode_off_gpu_keys.count(k) != 0) load_wp.moves_off_device_in_other_phase[size_t(o.id)] = 1;
+      }
+    }
+    for (const auto& o : manifest.objects) {
+      if (!is_weight_kind(o.kind)) continue;
+      const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
+      if (session_resident_keys.count(k) != 0) load_wp.keep[size_t(o.id)] = plan::Keep::resident;
     }
   }
   const plan::WalkResult wr = plan::walk(manifest, load_wp, wopt);

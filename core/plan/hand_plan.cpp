@@ -123,12 +123,12 @@ struct EffectiveShape {
 EffectiveShape effective_shape(int rows, int pass_rows, ManifestOrder order, int sub_rows) {
   EffectiveShape e;
   e.rows = rows;
-  e.pass_rows = pass_rows > 0 ? pass_rows : rows;
+  e.pass_rows = (pass_rows > 0 && pass_rows < rows) ? pass_rows : rows;
   e.order = order;
-  e.sub_rows = effective_sub_rows(rows, sub_rows);
+  e.sub_rows = effective_sub_rows(e.pass_rows, sub_rows);
   // One sub-batch a visit runs the same steps in either order; name that one shape pass_by_pass so the two
   // spellings compare equal (the engine's prefill publish already collapses them onto one manifest).
-  if (e.sub_rows >= rows) e.order = ManifestOrder::pass_by_pass;
+  if (e.sub_rows >= e.pass_rows) e.order = ManifestOrder::pass_by_pass;
   return e;
 }
 
@@ -223,7 +223,7 @@ bool parse_hand_plan_json(const std::string& text, HandPlan* out, std::string* e
   if (shape_it == j.end() || !shape_it->is_object()) return fail(err, "hand plan 'shape' must be an object");
   const nlohmann::json& shape = *shape_it;
   for (const auto& [k, v] : shape.items()) {
-    if (k != "rows" && k != "width" && k != "order" && k != "sub_rows")
+    if (k != "rows" && k != "width" && k != "pass_rows" && k != "order" && k != "sub_rows")
       return fail(err, "hand plan unknown shape key '" + k + "'");
     (void)v;
   }
@@ -236,6 +236,10 @@ bool parse_hand_plan_json(const std::string& text, HandPlan* out, std::string* e
     return fail(err, "hand plan shape.rows (" + std::to_string(rows) + ") and shape.width (" +
                          std::to_string(width) + ") disagree");
   out->shape.rows = rows != 0 ? rows : width;
+  int pass_rows = 0;
+  if (!int_field(shape, "pass_rows", 0, 1 << 30, &pass_rows, err, "hand plan shape")) return false;
+  out->shape.pass_rows = (pass_rows > 0 && pass_rows < out->shape.rows) ? pass_rows : 0;
+  const int eff_pass = out->shape.pass_rows > 0 ? out->shape.pass_rows : out->shape.rows;
   if (const auto it = shape.find("order"); it != shape.end()) {
     if (!it->is_string()) return fail(err, "hand plan shape.order must be a string");
     const std::string order = it->get<std::string>();
@@ -249,9 +253,9 @@ bool parse_hand_plan_json(const std::string& text, HandPlan* out, std::string* e
   int sub_rows = 0;
   if (!int_field(shape, "sub_rows", 0, 1 << 30, &sub_rows, err, "hand plan shape")) return false;
   if (out->shape.order == ManifestOrder::layer_by_layer)
-    out->shape.sub_rows = sub_rows > 0 ? sub_rows : out->shape.rows;
+    out->shape.sub_rows = sub_rows > 0 ? std::min(sub_rows, eff_pass) : eff_pass;
   else
-    out->shape.sub_rows = 0;  // pass_by_pass: one pass a visit, whatever sub_rows spelled (0 or rows)
+    out->shape.sub_rows = 0;  // pass_by_pass: one pass a visit, whatever sub_rows spelled (0 or pass_rows)
 
   // pull_ahead (canonical), or ring_visits x with pull_ahead = x - 1 ("keep x visits" is a ring of x)
   int pull_ahead = 0, ring_visits = 0;
@@ -433,17 +437,19 @@ ManifestRequest hand_plan_request(const HandPlan& plan, const ManifestRequest& b
   ManifestRequest req = base;
   req.phase = ManifestPhase::prefill;
   req.rows = plan.shape.rows;
-  req.pass_rows = plan.shape.rows;
+  req.pass_rows =
+      (plan.shape.pass_rows > 0 && plan.shape.pass_rows < plan.shape.rows) ? plan.shape.pass_rows : plan.shape.rows;
   req.order = plan.shape.order;
   req.sub_rows = plan.shape.order == ManifestOrder::layer_by_layer
-                     ? effective_sub_rows(plan.shape.rows, plan.shape.sub_rows)
+                     ? effective_sub_rows(req.pass_rows, plan.shape.sub_rows)
                      : 0;
   return req;
 }
 
 bool check_hand_plan_shape(const HandPlan& plan, const ManifestRequest& actual, std::string* err) {
-  const EffectiveShape want =
-      effective_shape(plan.shape.rows, plan.shape.rows, plan.shape.order, plan.shape.sub_rows);
+  const int want_pass =
+      (plan.shape.pass_rows > 0 && plan.shape.pass_rows < plan.shape.rows) ? plan.shape.pass_rows : plan.shape.rows;
+  const EffectiveShape want = effective_shape(plan.shape.rows, want_pass, plan.shape.order, plan.shape.sub_rows);
   if (actual.phase != ManifestPhase::prefill)
     return fail(err, "hand plan shape mismatch: plan names a prefill shape (" + describe_shape(want) +
                          "), but the request runs phase " +

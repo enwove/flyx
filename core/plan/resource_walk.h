@@ -43,6 +43,8 @@ struct WalkPlan {
   std::vector<uint8_t> host_file_backed;       // per object id (empty: private RAM): host copy maps file bytes verbatim,
                                                // allocating zero private pageable RAM (still counts in pageable_bytes)
   int stage_ahead = 0;                         // steps before the pull issue to stage pageable pieces (0 = pull_ahead)
+  std::vector<uint8_t> moves_off_device_in_other_phase;  // per object id (empty: single-phase): 1 if another plan in
+                                                         // the session (e.g. decode layout) moves this object off GPU
 };
 
 // Every object on the card for the whole walk; used where a manifest is checked against a backend that keeps all.
@@ -158,6 +160,7 @@ struct WalkResult {
   uint64_t held_peak_bytes = 0;            // granule-rounded held VRAM peak matching PagedRuntime::load_plan Phase 4a
   int held_peak_step = -1;
   uint64_t host_bytes_ever_needed = 0;  // sum over objects that ever need host backing (NOT the live peak: see below)
+  uint64_t other_phase_host_bytes = 0;  // resident objects forced to keep a host copy because another phase moves them off GPU
   uint64_t host_peak_bytes = 0;         // peak live host-backed bytes at any step (the pinned-pool sizing number)
   int host_peak_step = -1;
   std::array<uint64_t, 12> host_peak_by_kind{};  // host_peak_bytes at host_peak_step, indexed by ObjectKind
