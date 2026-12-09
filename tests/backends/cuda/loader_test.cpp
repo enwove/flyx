@@ -5904,6 +5904,16 @@ void decode_once_quote_dry_sizing() {
                  static_cast<unsigned long long>(fixed), static_cast<unsigned long long>(per_row),
                  static_cast<unsigned long long>(under_by), under_at);
   require(!under_at, "prefill_rows_quote bounds prefill_rows_bytes at every width from 1 to the widest pass");
+  {  // The dense every-width sweep may raise fixed only by the granule bulge it finds over the sparse envelope,
+     // never by absorbing a plateau-faked slope (that inflated fixed by ~2.9 GB at 16384 rows).
+    uint64_t sparse_fixed = 0, sparse_row = 0;
+    prefill_linear_upper_envelope({256, 512, 1024, 2048, 4096}, w_max, vmm_granularity(),
+                                  [&](int w) { return uint64_t(prefill_rows_bytes(&m, w)); },
+                                  [&](int w) { return uint64_t(prefill_rows_bytes(&m, w)); }, &sparse_fixed,
+                                  &sparse_row);
+    require(fixed <= sparse_fixed + 16 * vmm_granularity(),
+            "dense quote fixed stays within the granule bulge of the sparse envelope");
+  }
   for (const int w : {16, 17, 256, 384, 385, 512, 513, 1024, 4096}) {
     require(fixed + uint64_t(w) * per_row >= prefill_rows_bytes(&m, w), "the quote bounds the sampled widths");
     const size_t extra = prefill_rows_bytes(&m, w) - prefill_rows_bytes(&defaults, w);
@@ -6024,7 +6034,9 @@ void lora_decode_once_estimate_quote() {
   // the staging, to the granularity), and the plain layer's quote is no more than the adapted one's.
   for (const int w : {min_gu, 1024, 4096}) {
     const uint64_t with_stage = fixed + uint64_t(w) * row, without = defaults_fixed + uint64_t(w) * defaults_row;
-    require(with_stage + vmm_granularity() >= without + stage_gu,
+    // Each quote may sit up to ~a granule per buffer above its real bytes (the dense-sweep bulge), and the two
+    // bulges differ; allow that difference (8 granules) on top of the staging step itself.
+    require(with_stage + 8 * vmm_granularity() >= without + stage_gu,
             "the quote of an adapted layer holds decode-once's staging from the crossover on");
     require(with_stage >= plain_fixed + uint64_t(w) * plain_row,
             "adapters add rows to the quote, never take staging out of it");

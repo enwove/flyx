@@ -129,15 +129,35 @@ inline void prefill_linear_upper_envelope(std::vector<int> widths, int w_max, ui
   for (size_t i = 0; i < widths.size(); ++i) vals[i] = upper_at(widths[i]);
 
   const uint64_t y_max = vals.back();
+  // per_row must be the real per-row slope, not a granule plateau between neighbouring widths: over a span of
+  // dw rows the aligned curve can sit flat for dw up to ~granule/slope rows, faking a slope near zero (with a
+  // dense every-width sweep the pair 16383/16384 collapsed per_row to 193,536 B/row and fixed absorbed ~2.9 GB).
+  // Restrict slope candidates to pairs at least min_span rows from w_max, where the plateau error is at most
+  // granule/min_span bytes per row (2 KiB/row at min_span 1024 against slopes of ~10^5 B/row), and round each
+  // candidate up so the chord still reaches y_max. The dense sweep below then raises fixed only by the actual
+  // bulge of the aligned curve above that line (about one granule per buffer, a few MB).
+  const int min_span = std::min(w_max, std::max(1, std::min(1024, w_max / 2)));
   uint64_t per_row = UINT64_MAX;
   for (size_t i = 0; i + 1 < widths.size(); ++i) {
     const uint64_t dw = uint64_t(w_max - widths[i]);
+    if (dw < uint64_t(min_span)) continue;
     if (y_max <= vals[i]) {
       per_row = 0;
       break;
     }
-    const uint64_t slope = (y_max - vals[i]) / dw;
+    const uint64_t slope = (y_max - vals[i] + dw - 1) / dw;
     if (slope < per_row) per_row = slope;
+  }
+  if (per_row == UINT64_MAX) {  // narrower than min_span: fall back to every pair
+    for (size_t i = 0; i + 1 < widths.size(); ++i) {
+      const uint64_t dw = uint64_t(w_max - widths[i]);
+      if (y_max <= vals[i]) {
+        per_row = 0;
+        break;
+      }
+      const uint64_t slope = (y_max - vals[i] + dw - 1) / dw;
+      if (slope < per_row) per_row = slope;
+    }
   }
   if (per_row == UINT64_MAX) per_row = 0;
 
